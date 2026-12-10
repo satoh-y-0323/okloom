@@ -57,6 +57,35 @@ export function createApp(store: TaskStore) {
       return;
     }
 
+    const rename = /^\/tasks\/(\d+)\/rename$/.exec(url.pathname);
+    if (method === "POST" && rename !== null) {
+      let form: URLSearchParams;
+      try {
+        form = await readForm(req);
+      } catch {
+        send(res, 413, "text/plain", "Payload Too Large");
+        return;
+      }
+      const id = Number(rename[1]);
+      const title = form.get("title") ?? "";
+      const result = store.rename(id, title);
+      if (!result.ok) {
+        if (result.reason === "not-found") {
+          send(res, 404, "text/plain", "Not Found");
+          return;
+        }
+        send(
+          res,
+          400,
+          "text/html",
+          renderPage(store.list(), { error: result.error, editing: { id, title } }),
+        );
+        return;
+      }
+      redirectHome(res);
+      return;
+    }
+
     const action = /^\/tasks\/(\d+)\/(toggle|delete)$/.exec(url.pathname);
     if (method === "POST" && action !== null) {
       const id = Number(action[1]);

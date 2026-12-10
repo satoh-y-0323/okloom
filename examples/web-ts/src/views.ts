@@ -21,16 +21,28 @@ const style = `
   li .title { flex: 1; }
   li.done .title { text-decoration: line-through; color: #656d76; }
   li form { margin: 0; }
+  details.rename summary { cursor: pointer; color: #0969da; font-size: 0.9rem; }
+  details.rename[open] form { display: flex; gap: 0.25rem; margin-top: 0.25rem; }
+  details.rename input { padding: 0.3rem; font-size: 0.9rem; }
   .empty, .summary { color: #656d76; }
 `;
 
-function renderTask(task: Task): string {
+function renderTask(task: Task, editing?: { id: number; title: string }): string {
   const title = escapeHtml(task.title);
+  const isEditing = editing?.id === task.id;
+  const editValue = escapeHtml(isEditing ? editing.title : task.title);
   return `<li class="${task.done ? "done" : ""}" data-testid="task">
       <form method="post" action="/tasks/${task.id}/toggle">
         <button type="submit" aria-label="${title} を${task.done ? "未完了に戻す" : "完了にする"}">${task.done ? "↺" : "✓"}</button>
       </form>
       <span class="title">${title}</span>
+      <details class="rename"${isEditing ? " open" : ""}>
+        <summary>編集</summary>
+        <form method="post" action="/tasks/${task.id}/rename">
+          <input name="title" aria-label="${title} の新しい題名" value="${editValue}">
+          <button type="submit" aria-label="${title} の題名を変更">変更</button>
+        </form>
+      </details>
       <form method="post" action="/tasks/${task.id}/delete">
         <button type="submit" aria-label="${title} を削除">削除</button>
       </form>
@@ -39,13 +51,13 @@ function renderTask(task: Task): string {
 
 export function renderPage(
   tasks: Task[],
-  options: { error?: string; title?: string } = {},
+  options: { error?: string; title?: string; editing?: { id: number; title: string } } = {},
 ): string {
   const remaining = tasks.filter((t) => !t.done).length;
   const list =
     tasks.length === 0
       ? `<p class="empty">タスクはまだありません</p>`
-      : `<ul>${tasks.map(renderTask).join("")}</ul>
+      : `<ul>${tasks.map((task) => renderTask(task, options.editing)).join("")}</ul>
     <p class="summary" data-testid="summary">残り ${remaining} 件 / 全 ${tasks.length} 件</p>`;
   const error =
     options.error === undefined

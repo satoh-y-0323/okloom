@@ -46,3 +46,36 @@ test("list の結果を書き換えてもストアは変わらない", () => {
   task.done = true;
   assert.equal(store.list()[0]?.done, false);
 });
+
+test("題名を変えると前後の空白を除いて保存し、完了の状態は変わらない", () => {
+  const store = createTaskStore();
+  store.add("牛乳をかう");
+  store.toggle(1);
+  const result = store.rename(1, "  牛乳を買う  ");
+  assert.deepEqual(result, { ok: true, task: { id: 1, title: "牛乳を買う", done: true } });
+  assert.deepEqual(store.list(), [{ id: 1, title: "牛乳を買う", done: true }]);
+  assert.equal(store.rename(1, "a".repeat(MAX_TITLE_LENGTH)).ok, true);
+});
+
+test("空の題名と長すぎる題名には変えない", () => {
+  const store = createTaskStore();
+  store.add("A");
+  for (const title of ["", "   ", "a".repeat(MAX_TITLE_LENGTH + 1)]) {
+    const result = store.rename(1, title);
+    assert.equal(result.ok, false);
+    assert.equal(!result.ok && result.reason, "invalid");
+  }
+  assert.deepEqual(store.list(), [{ id: 1, title: "A", done: false }]);
+});
+
+test("存在しない id の題名の変更は失敗する", () => {
+  const store = createTaskStore();
+  store.add("A");
+  const result = store.rename(999, "B");
+  assert.equal(result.ok, false);
+  assert.equal(!result.ok && result.reason, "not-found");
+  assert.deepEqual(
+    store.list().map((t) => t.title),
+    ["A"],
+  );
+});
