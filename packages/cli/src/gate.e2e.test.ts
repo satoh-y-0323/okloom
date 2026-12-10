@@ -12,6 +12,7 @@ import { after, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type * as Gate from "./gate.ts";
+import type * as OutputEncoding from "./output-encoding.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const built = join(packageDir, "dist", "gate.js");
@@ -20,6 +21,9 @@ after(() => rmSync(workDir, { recursive: true, force: true }));
 
 const { runGate, formatGateFeedback, formatGateReport }: typeof Gate = await import(
   pathToFileURL(built).href
+);
+const { systemFallbackEncoding }: typeof OutputEncoding = await import(
+  pathToFileURL(join(packageDir, "dist", "output-encoding.js")).href
 );
 
 // node --test の子だと分かる環境変数を、ゲートが動かすコマンドに渡さない
@@ -65,6 +69,12 @@ if (value === "slow") {
     writeFileSync("evidence/shots/home.png", "png");
   }
   if (value === "bad-e2e") { console.error("E2E: 期待した画面になりません"); process.exit(3); }
+  if (value === "cp932") {
+    // Windows の Python（pytest）のように、cp932 で日本語を書いて落ちる。UTF-8 の行も混ぜる
+    process.stdout.write(Buffer.from([0x45, 0x20, 0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea, 0x82, 0xcc, 0x83, 0x65, 0x83, 0x58, 0x83, 0x67, 0x0d, 0x0a]));
+    process.stdout.write("node: UTF-8 の行\\n");
+    process.exitCode = 1;
+  }
 }
 `;
 
@@ -116,7 +126,7 @@ function outDir(): string {
 function gate(
   repo: string,
   base: string,
-  extra: Partial<Pick<Gate.GateOptions, "timeoutMs" | "outDir">> = {},
+  extra: Partial<Pick<Gate.GateOptions, "timeoutMs" | "outDir" | "outputEncoding">> = {},
 ) {
   return runGate({
     worktreeDir: repo,
@@ -184,6 +194,41 @@ test("check が落ちたら、E2E に進まずに理由と出力を返す", asyn
     false,
   );
   assert.match(formatGateFeedback(result), /①型・lint・テスト[\s\S]*型エラー/);
+});
+
+const CP932_LINE = "E 日本語のテスト\r\n";
+
+/** cp932 で書いて落ちたときの、ログと出力の末尾と作業役への文章 */
+function assertCp932Readable(result: Gate.GateResult): void {
+  assert.equal(result.ok, false);
+  assert.equal(result.failure?.stage, "e2e");
+  assert.equal(result.failure?.kind, "command_failed");
+  const expected = `e2e: cp932\n${CP932_LINE}node: UTF-8 の行\n`;
+  assert.equal(readFileSync(join(result.outDir, "logs", "e2e-1.log"), "utf8"), expected);
+  assert.equal(result.failure?.outputTail, expected);
+  assert.match(formatGateFeedback(result), /E 日本語のテスト/);
+}
+
+test("cp932 で日本語を書いて落ちるコマンドも、ログと出力の末尾に日本語が正しく入る", async () => {
+  const { repo, base } = worked("cp932", "cp932");
+  assertCp932Readable(await gate(repo, base, { outputEncoding: "shift_jis" }));
+});
+
+test("Windows（cp932）では、文字コードを指定しなくても OS の既定の文字コードで読み直す", {
+  skip:
+    systemFallbackEncoding() === "shift_jis" ? false : "ANSI コードページが 932 の Windows だけ",
+}, async () => {
+  const { repo, base } = worked("cp932-default", "cp932");
+  assertCp932Readable(await gate(repo, base));
+});
+
+test("読み直さない設定（Windows 以外の既定）では、UTF-8 の行はそのまま、読めないバイトは U+FFFD になる", async () => {
+  const { repo, base } = worked("cp932-none", "cp932");
+  const result = await gate(repo, base, { outputEncoding: null });
+  assert.match(
+    result.failure?.outputTail ?? "",
+    /^e2e: cp932\nE \uFFFD[\s\S]*\nnode: UTF-8 の行\n$/,
+  );
 });
 
 test("E2E が落ちたら不合格。原因を読めるよう、それまでに出た証拠は集める", async () => {
