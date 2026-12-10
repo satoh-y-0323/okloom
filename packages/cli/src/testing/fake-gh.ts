@@ -13,9 +13,12 @@
  *   gh issue edit <番号> [--add-label <a,b>] [--remove-label <c>]
  *   gh issue comment <番号> --body-file -
  *   gh label create <名前> [--color <c>] [--description <d>] [--force]
+ *   gh pr create --base <b> --head <h> --title <t> --body-file -
+ *     （作業ディレクトリの git の origin に head のブランチが無ければ、本物と同じく失敗する）
  *
  * npm の依存を持たず、ビルドもしない。公開する tarball には入れない。
  */
+import { spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
 export type FakeGhIssue = {
@@ -28,10 +31,22 @@ export type FakeGhIssue = {
   comments?: string[];
 };
 
+export type FakeGhPullRequest = {
+  readonly number: number;
+  readonly base: string;
+  readonly head: string;
+  readonly title: string;
+  readonly body: string;
+  /** PR を作ったときの、リモートの head のコミット */
+  readonly headCommit: string;
+  readonly url: string;
+};
+
 export type FakeGhState = {
   /** 本物と同じく、ここにないラベルを Issue に付けようとすると失敗する */
   labels: Array<{ name: string; color?: string; description?: string }>;
   issues: FakeGhIssue[];
+  pullRequests?: FakeGhPullRequest[];
 };
 
 function fail(message: string): never {
@@ -129,6 +144,38 @@ function main(): void {
       fail("--body-file - で本文を標準入力から渡してください");
     }
     issue.comments = [...(issue.comments ?? []), readFileSync(0, "utf8")];
+  } else if (group === "pr" && command === "create") {
+    const base = one("--base") ?? fail("--base がありません");
+    const head = one("--head") ?? fail("--head がありません");
+    const title = one("--title") ?? fail("--title がありません");
+    if (one("--body-file") !== "-") {
+      fail("--body-file - で本文を標準入力から渡してください");
+    }
+    // 本物と同じく、head のブランチがリモートに無ければ PR を作れない
+    const remote = spawnSync("git", ["ls-remote", "--exit-code", "origin", `refs/heads/${head}`], {
+      encoding: "utf8",
+    });
+    if (remote.status !== 0) {
+      process.stderr.write(`pull request create failed: Head ref must be a branch (${head})\n`);
+      process.exit(1);
+    }
+    const pulls = state.pullRequests ?? [];
+    const number =
+      Math.max(0, ...state.issues.map((i) => i.number), ...pulls.map((p) => p.number)) + 1;
+    const url = `https://github.com/example/repo/pull/${number}`;
+    state.pullRequests = [
+      ...pulls,
+      {
+        number,
+        base,
+        head,
+        title,
+        body: readFileSync(0, "utf8"),
+        headCommit: remote.stdout.split("\t")[0] ?? "",
+        url,
+      },
+    ];
+    process.stdout.write(`${url}\n`);
   } else if (group === "label" && command === "create") {
     const name = positional[0] ?? fail("ラベルの名前がありません");
     const existing = state.labels.find((l) => l.name === name);

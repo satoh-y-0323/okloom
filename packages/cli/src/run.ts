@@ -1,13 +1,16 @@
 /**
- * `okloom run`：ラベルの付いた Issue を 1 件取り込み、worktree を作って作業役を起動する。
+ * `okloom run`：ラベルの付いた Issue を 1 件取り込み、作業役に実装させ、検証に合格したら PR を作る。
  *
  * 1. リモートのベースブランチを fetch し、ベースのコミットを確定する。設定はそのコミットから読む
  * 2. 設定のラベルがすべて付いた、開いている Issue を番号の小さい順に見る。取り込み中・人に回した
  *    印の付いたものは飛ばす。見出しの足りない Issue は、理由をコメントして人に回す
  * 3. 取り込み中の印を付け、ベースのコミットから新しいブランチと worktree を作る
  * 4. 作業役を `claude -p` で起動し、終わるまで待つ。作業役はコミットまで行う
- *
- * 検証ゲートと PR の作成は、この後の段（#23・#25）が行う。
+ * 5. 検証ゲート ①②（gate.ts）、合格なら ③ 評価役（evaluator.ts）で判定する
+ * 6. 不合格なら、落ちた理由を渡して同じ worktree で作業役を新しく起動し直す（4 に戻る）。
+ *    不合格が設定の maxFailures 回に達したか、作業役には直せない理由で止まったら、各回の理由を
+ *    Issue にコメントして人に回す
+ * 7. 合格したら、判定したコミットを push して PR を作り、取り込み中の印を外す
  */
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -18,8 +21,27 @@ import { parseArgs } from "node:util";
 import { type ClaudeRun, runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { ConfigError, type OkloomConfig, readConfigAtRef } from "./config.ts";
+import { type EvaluationResult, evaluate, formatEvaluationFeedback } from "./evaluator.ts";
+import {
+  formatGateFeedback,
+  type GateFailureKind,
+  type GateResult,
+  runGate,
+  STAGE_LABELS,
+} from "./gate.ts";
 import { GitHub, GitHubError, type Issue, LABEL_IN_PROGRESS, LABEL_NEEDS_HUMAN } from "./github.ts";
-import { buildWorkerPrompt, type IssueSections, parseIssueBody } from "./issue.ts";
+import {
+  buildWorkerPrompt,
+  type IssueSections,
+  type PreviousFailure,
+  parseIssueBody,
+} from "./issue.ts";
+import {
+  type AttemptRecord,
+  formatHandOffComment,
+  formatPullRequestBody,
+  pullRequestTitle,
+} from "./report.ts";
 
 /** 作業役のエージェント定義（プラグイン okloom の agents/worker.md） */
 export const WORKER_AGENT = "okloom:worker";
@@ -30,11 +52,21 @@ export const WORKER_AGENT = "okloom:worker";
 export const WORKER_ALLOWED_TOOLS: readonly string[] = ["Bash", "WebFetch", "WebSearch"];
 export const WORKER_TIMEOUT_MS = 60 * 60 * 1000;
 const REMOTE = "origin";
+/** 実行記録に残す PR の本文 */
+export const PR_BODY_FILE = "pr-body.md";
+/**
+ * 作業役には直せない検証ゲートの不合格。設定はベースのコミットから読むので作業役には直せず、
+ * git の失敗は環境のせい。どちらも直させずに人に回す
+ */
+const GATE_UNFIXABLE: ReadonlySet<GateFailureKind> = new Set(["config_invalid", "git_error"]);
 
 export const RUN_HELP = `使い方: okloom run [オプション]
 
-設定（.okloom/config.json）のラベルがすべて付いた Issue を 1 件取り込み、worktree を作って
-作業役を起動する。作業役はコミットまで行う。
+設定（.okloom/config.json）のラベルがすべて付いた Issue を 1 件取り込み、worktree で作業役に
+実装させる。検証（①型・lint・テスト ②E2E ③評価役）に合格したら push して PR を作る。
+不合格なら理由を渡して直させ、設定の maxFailures 回（既定 3）不合格なら Issue を人に回す。
+
+終了コード: 0 = PR を作った、または取り込む Issue がない。1 = 人に回した、または失敗した
 
 オプション:
   --project <dir>  リポジトリのルートからのプロジェクトのディレクトリ（既定: いまのディレクトリ）
@@ -96,14 +128,6 @@ export function missingHeadingsComment(missing: readonly string[]): string {
 ゴール・理由・完了条件をそれぞれ見出し（例: \`## ゴール\`）の下に書いてから、\`${LABEL_NEEDS_HUMAN}\` ラベルを外してください。次の \`okloom run\` で取り込みます。`;
 }
 
-export function workerFailedComment(runId: string, reason: string): string {
-  return `Okloom の作業役が終わりませんでした（実行 ID \`${runId}\`）。
-
-${reason}
-
-確かめてから \`${LABEL_NEEDS_HUMAN}\` ラベルを外すと、次の \`okloom run\` でもう一度取り込みます。`;
-}
-
 type RunOptions = {
   readonly project: string | undefined;
   readonly base: string | undefined;
@@ -112,7 +136,7 @@ type RunOptions = {
 
 /** 実行全体の記録（runs/<実行 ID>/run.json） */
 type RunSummary = {
-  readonly version: 1;
+  readonly version: 2;
   readonly runId: string;
   readonly startedAt: string;
   finishedAt: string | null;
@@ -122,16 +146,17 @@ type RunSummary = {
   readonly issue: { readonly number: number; readonly title: string; readonly url: string };
   readonly branch: string;
   readonly worktree: string;
-  status: "running" | "committed" | "no_commit" | "worker_failed";
-  worker: {
-    readonly record: string;
-    readonly outcome: string;
-    readonly reason: string | null;
-    readonly costUsd: number | null;
-    readonly sessionId: string | null;
-  } | null;
+  readonly maxFailures: number;
+  /**
+   * running：実行中、pr_created：合格して PR を作った、needs_human：検証に合格せず（または PR を
+   * 作れず）人に回した、worker_failed：作業役が終わらなかった（人に回したか、取り込む前に戻した）
+   */
+  status: "running" | "pr_created" | "needs_human" | "worker_failed";
+  /** 試行（作業役 → ①② → ③）ごとの記録。作業役・ゲート・評価役の記録は worker-<n>.json・gate-<n>/・evaluator-<n>/ */
+  readonly attempts: AttemptRecord[];
+  /** 終わったときの、ベースからのコミット（古い順） */
   commits: string[];
-  clean: boolean | null;
+  pullRequest: string | null;
 };
 
 function writeSummary(dir: string, summary: RunSummary): void {
@@ -228,7 +253,7 @@ async function execute(
   output.stdout(`worktree: ${worktree}\nブランチ: ${branch}\n`);
 
   const summary: RunSummary = {
-    version: 1,
+    version: 2,
     runId,
     startedAt: new Date().toISOString(),
     finishedAt: null,
@@ -238,75 +263,261 @@ async function execute(
     issue: { number: issue.number, title: issue.title, url: issue.url },
     branch,
     worktree,
+    maxFailures: config.maxFailures,
     status: "running",
-    worker: null,
+    attempts: [],
     commits: [],
-    clean: null,
+    pullRequest: null,
   };
   writeSummary(runDir, summary);
+
+  const finish = (status: RunSummary["status"]): void => {
+    const log = git(["rev-list", "--reverse", `${baseCommit}..HEAD`], worktree);
+    summary.commits = log === "" ? [] : log.split("\n");
+    summary.status = status;
+    summary.finishedAt = new Date().toISOString();
+    writeSummary(runDir, summary);
+  };
+  const handOff = (headline: string, status: RunSummary["status"], pushed = false): number => {
+    finish(status);
+    github.comment(
+      issue.number,
+      formatHandOffComment({ runId, branch, attempts: summary.attempts, headline, pushed }),
+    );
+    github.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN], remove: [LABEL_IN_PROGRESS] });
+    output.stderr(`${headline}\nIssue #${issue.number} を人に回しました。実行記録: ${runDir}\n`);
+    return 1;
+  };
 
   const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
-  const recordName = "worker-1.json";
-  const result = await runClaude({
-    cwd: workDir,
-    prompt: buildWorkerPrompt({
-      issue,
-      sections,
-      projectDir,
-      baseCommit,
-      branch,
-      checkCommands: config.check.commands,
-      e2eCommands: config.e2e.commands,
-      protectedPaths: config.protectedPaths,
-    }),
-    timeoutMs: WORKER_TIMEOUT_MS,
-    agent: WORKER_AGENT,
-    allowedTools: WORKER_ALLOWED_TOOLS,
-    permissionMode: "acceptEdits",
-    env: {
-      ...env,
-      OKLOOM_RUN_ID: runId,
-      OKLOOM_BASE_COMMIT: baseCommit,
-      OKLOOM_PROJECT_DIR: projectDir,
-    },
-    recordFile: join(runDir, recordName),
-  });
+  const failures: PreviousFailure[] = [];
+  for (let attempt = 1; ; attempt++) {
+    output.stdout(`${attempt} 回目：作業役を起動します\n`);
+    const recordName = `worker-${attempt}.json`;
+    // 前の回の会話は続けず（--resume しない）、毎回新しく起動して落ちた理由だけを渡す（decisions.md M1 #25）
+    const result = await runClaude({
+      cwd: workDir,
+      prompt: buildWorkerPrompt({
+        issue,
+        sections,
+        projectDir,
+        baseCommit,
+        branch,
+        checkCommands: config.check.commands,
+        e2eCommands: config.e2e.commands,
+        protectedPaths: config.protectedPaths,
+        previousFailures: failures,
+      }),
+      timeoutMs: WORKER_TIMEOUT_MS,
+      agent: WORKER_AGENT,
+      allowedTools: WORKER_ALLOWED_TOOLS,
+      permissionMode: "acceptEdits",
+      env: {
+        ...env,
+        OKLOOM_RUN_ID: runId,
+        OKLOOM_BASE_COMMIT: baseCommit,
+        OKLOOM_PROJECT_DIR: projectDir,
+      },
+      recordFile: join(runDir, recordName),
+    });
+    const headCommit = git(["rev-parse", "HEAD"], worktree);
+    const worker: AttemptRecord["worker"] = {
+      record: recordName,
+      outcome: result.ok ? "ok" : result.kind,
+      reason: result.ok ? null : result.reason,
+      costUsd: result.output?.costUsd ?? null,
+      sessionId: result.output?.sessionId ?? null,
+    };
 
-  const log = git(["rev-list", "--reverse", `${baseCommit}..HEAD`], worktree);
-  summary.commits = log === "" ? [] : log.split("\n");
-  summary.clean = git(["status", "--porcelain"], worktree) === "";
-  summary.worker = {
-    record: recordName,
-    outcome: result.ok ? "ok" : result.kind,
-    reason: result.ok ? null : result.reason,
-    costUsd: result.ok ? result.output.costUsd : (result.output?.costUsd ?? null),
-    sessionId: result.ok ? result.output.sessionId : (result.output?.sessionId ?? null),
-  };
-  summary.finishedAt = new Date().toISOString();
-
-  if (!result.ok) {
-    summary.status = "worker_failed";
-    writeSummary(runDir, summary);
-    output.stderr(`okloom: 作業役が失敗しました: ${result.reason}\n`);
-    if (isEnvironmentFailure(result)) {
-      // 作業は始まっていない。worktree とブランチを片付け、Issue を取り込む前に戻す
-      git(["worktree", "remove", "--force", worktree], repoRoot);
-      git(["branch", "-D", branch], repoRoot);
-      github.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
-      output.stderr(`Issue #${issue.number} を取り込む前に戻しました\n`);
-    } else {
-      github.comment(issue.number, workerFailedComment(runId, result.reason));
-      github.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN], remove: [LABEL_IN_PROGRESS] });
-      output.stderr(`Issue #${issue.number} を人に回しました。実行記録: ${runDir}\n`);
+    if (!result.ok) {
+      summary.attempts.push({
+        attempt,
+        worker,
+        headCommit,
+        gate: null,
+        evaluator: null,
+        outcome: "worker_failed",
+        feedback: `作業役が終わりませんでした（${result.kind}）: ${result.reason}`,
+      });
+      output.stderr(`okloom: 作業役が失敗しました: ${result.reason}\n`);
+      if (attempt === 1 && isEnvironmentFailure(result)) {
+        // 作業は始まっていない。worktree とブランチを片付け、Issue を取り込む前に戻す
+        finish("worker_failed");
+        git(["worktree", "remove", "--force", worktree], repoRoot);
+        git(["branch", "-D", branch], repoRoot);
+        github.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
+        output.stderr(`Issue #${issue.number} を取り込む前に戻しました\n`);
+        return 1;
+      }
+      return handOff(`Okloom の作業役が ${attempt} 回目で終わりませんでした。`, "worker_failed");
     }
-    return 1;
-  }
 
-  summary.status = summary.commits.length > 0 ? "committed" : "no_commit";
-  writeSummary(runDir, summary);
-  output.stdout(
-    `作業役が終わりました。コミット ${summary.commits.length} 件${summary.clean ? "" : "（コミットしていない変更あり）"}\n実行記録: ${runDir}\n`,
-  );
+    // ①② 検証ゲート
+    const gateDir = `gate-${attempt}`;
+    const gate = await runGate({
+      worktreeDir: worktree,
+      baseRef: baseCommit,
+      projectDir,
+      outDir: join(runDir, gateDir),
+      env,
+    });
+    const gateSummary: AttemptRecord["gate"] = {
+      dir: gateDir,
+      ok: gate.ok,
+      stage: gate.failure?.stage ?? null,
+      kind: gate.failure?.kind ?? null,
+      reason: gate.failure?.reason ?? null,
+    };
+    if (!gate.ok) {
+      const fixable = !GATE_UNFIXABLE.has(gate.failure.kind);
+      const feedback = formatGateFeedback(gate);
+      summary.attempts.push({
+        attempt,
+        worker,
+        headCommit,
+        gate: gateSummary,
+        evaluator: null,
+        outcome: fixable ? "gate_failed" : "blocked",
+        feedback,
+      });
+      output.stdout(
+        `${attempt} 回目：検証ゲートの「${STAGE_LABELS[gate.failure.stage]}」で不合格（${gate.failure.kind}）\n`,
+      );
+      if (!fixable) {
+        return handOff(
+          `検証ゲートが、作業役には直せない理由（${gate.failure.kind}）で止まりました。`,
+          "needs_human",
+        );
+      }
+      failures.push({ attempt, stage: "gate", feedback });
+    } else {
+      // ③ 評価役
+      const evaluatorDir = `evaluator-${attempt}`;
+      const evaluation = await evaluate({
+        issue,
+        sections,
+        worktreeDir: worktree,
+        baseRef: baseCommit,
+        projectDir,
+        gate,
+        outDir: join(runDir, evaluatorDir),
+        env,
+      });
+      const evaluatorSummary: AttemptRecord["evaluator"] = {
+        dir: evaluatorDir,
+        status: evaluation.status,
+        reason: evaluation.reason,
+        costUsd: evaluation.costUsd,
+      };
+      if (evaluation.passed) {
+        summary.attempts.push({
+          attempt,
+          worker,
+          headCommit,
+          gate: gateSummary,
+          evaluator: evaluatorSummary,
+          outcome: "passed",
+          feedback: null,
+        });
+        output.stdout(`${attempt} 回目：検証ゲートと評価役に合格しました\n`);
+        return await openPullRequest({
+          github,
+          output,
+          summary,
+          runDir,
+          headCommit,
+          gate,
+          evaluation,
+          workerSummary: result.output.result,
+          finish,
+          handOff,
+        });
+      }
+      const fixable = evaluation.status === "fail";
+      const feedback = formatEvaluationFeedback(evaluation);
+      summary.attempts.push({
+        attempt,
+        worker,
+        headCommit,
+        gate: gateSummary,
+        evaluator: evaluatorSummary,
+        outcome: fixable ? "evaluator_failed" : "blocked",
+        feedback,
+      });
+      output.stdout(`${attempt} 回目：評価役の判定で不合格（${evaluation.status}）\n`);
+      if (!fixable) {
+        return handOff(
+          `評価役が、作業役には直せない理由（${evaluation.status}）で判定できませんでした。`,
+          "needs_human",
+        );
+      }
+      failures.push({ attempt, stage: "evaluator", feedback });
+    }
+    writeSummary(runDir, summary);
+
+    if (failures.length >= config.maxFailures) {
+      return handOff(
+        `Okloom は作業役に ${failures.length} 回直させましたが、検証に合格しませんでした（上限 ${config.maxFailures} 回）。`,
+        "needs_human",
+      );
+    }
+  }
+}
+
+type PullRequestContext = {
+  readonly github: GitHub;
+  readonly output: Output;
+  readonly summary: RunSummary;
+  readonly runDir: string;
+  readonly headCommit: string;
+  readonly gate: GateResult;
+  readonly evaluation: EvaluationResult;
+  readonly workerSummary: string;
+  readonly finish: (status: RunSummary["status"]) => void;
+  readonly handOff: (headline: string, status: RunSummary["status"], pushed?: boolean) => number;
+};
+
+/** 合格したコミットを push して PR を作り、取り込み中の印を外す */
+async function openPullRequest(context: PullRequestContext): Promise<number> {
+  const { github, output, summary, runDir, headCommit } = context;
+  const { worktree, branch } = summary;
+  const range = `${summary.base.commit}..${headCommit}`;
+  const commits = git(["log", "--reverse", "--format=%H %s", range], worktree);
+  const changed = git(["diff", "--name-only", summary.base.commit, headCommit], worktree);
+  const body = formatPullRequestBody({
+    runId: summary.runId,
+    issue: summary.issue,
+    attempts: summary.attempts,
+    gate: context.gate,
+    evaluation: context.evaluation,
+    workerSummary: context.workerSummary,
+    commits: commits === "" ? [] : commits.split("\n"),
+    changedFiles: changed === "" ? [] : changed.split("\n"),
+  });
+  writeFileSync(join(runDir, PR_BODY_FILE), body);
+
+  let pushed = false;
+  try {
+    // 判定したコミットそのものを push する（worktree の HEAD がその後に動いていても載せない）
+    git(["push", "--quiet", REMOTE, `${headCommit}:refs/heads/${branch}`], worktree);
+    pushed = true;
+    summary.pullRequest = github.createPullRequest({
+      base: summary.base.branch,
+      head: branch,
+      title: pullRequestTitle(summary.issue),
+      body,
+    });
+  } catch (error) {
+    if (!(error instanceof RunError || error instanceof GitHubError)) throw error;
+    return context.handOff(
+      `検証には合格しましたが、${pushed ? "PR を作れませんでした" : "ブランチを push できませんでした"}: ${error.message}`,
+      "needs_human",
+      pushed,
+    );
+  }
+  context.finish("pr_created");
+  github.editLabels(summary.issue.number, { remove: [LABEL_IN_PROGRESS] });
+  output.stdout(`PR を作りました: ${summary.pullRequest}\n実行記録: ${runDir}\n`);
   return 0;
 }
 
