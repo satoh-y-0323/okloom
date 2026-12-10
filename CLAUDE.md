@@ -5,7 +5,23 @@
 Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転ハーネスです。
 名前は Omni（汎用）＋ Kaizen（改善）＋ Loom（自働化の織機）から取っています。MIT ライセンスの個人 OSS です。
 
-現在は設計段階です。構成図の正本は `docs/architecture.png`、その説明は `docs/architecture.md`、決定事項は `docs/decisions.md` にあります。
+現在は M0（土台）を進めています。構成図の正本は `docs/architecture.png`、その説明は `docs/architecture.md`、決定事項は `docs/decisions.md` にあります。
+
+## リポジトリの地図
+
+| 場所 | 中身 |
+|---|---|
+| `packages/cli/` | npm の CLI（パッケージ名 `okloom`）。ランナーと決定論の処理を置く |
+| `plugin/` | Claude Code プラグイン（スキル、エージェント定義、hook）。#3 で作る |
+| `examples/` | Okloom の試行と評価に使うサンプルアプリ（TypeScript の Web、Python の CLI）。#4・#5 で作る。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない |
+| `docs/` | 設計・決定事項・ロードマップ・参考文献 |
+
+## コマンド
+
+- `npm run check`：型チェック（tsc）→ lint とフォーマット（Biome）→ テスト（node:test）。変更したら通してからコミットする
+- `npm run format`：Biome で自動修正する
+- テストは `*.test.ts` に書き、Node が型を取り除いてそのまま実行する。そのため TypeScript は型を消すだけで動く書き方に限る（`enum`、`namespace` などは使わない。`tsconfig.json` の `erasableSyntaxOnly` で検出される）
+- 改行コードは LF（`.gitattributes`）。Markdown は Biome の整形対象外
 
 ## 作業の前に読むもの
 
