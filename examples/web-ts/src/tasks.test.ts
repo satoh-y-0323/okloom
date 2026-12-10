@@ -38,6 +38,20 @@ test("完了の切り替えと削除", () => {
   assert.equal(store.remove(1), false);
 });
 
+test("完了したタスクだけをまとめて削除する", () => {
+  const store = createTaskStore();
+  store.add("A");
+  store.add("B");
+  store.add("C");
+  assert.equal(store.removeCompleted(), 0);
+  assert.equal(store.list().length, 3);
+  store.toggle(1);
+  store.toggle(3);
+  assert.equal(store.removeCompleted(), 2);
+  assert.deepEqual(store.list(), [{ id: 2, title: "B", done: false }]);
+  assert.equal(store.removeCompleted(), 0);
+});
+
 test("list の結果を書き換えてもストアは変わらない", () => {
   const store = createTaskStore();
   store.add("A");

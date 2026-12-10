@@ -57,6 +57,12 @@ export function createApp(store: TaskStore) {
       return;
     }
 
+    if (method === "POST" && url.pathname === "/tasks/clear-completed") {
+      store.removeCompleted();
+      redirectHome(res);
+      return;
+    }
+
     const action = /^\/tasks\/(\d+)\/(toggle|delete)$/.exec(url.pathname);
     if (method === "POST" && action !== null) {
       const id = Number(action[1]);

@@ -44,6 +44,14 @@ export function createTaskStore() {
       tasks.splice(index, 1);
       return true;
     },
+
+    /** 完了したタスクをすべて削除し、削除した件数を返す。 */
+    removeCompleted(): number {
+      const before = tasks.length;
+      const kept = tasks.filter((t) => !t.done);
+      tasks.splice(0, tasks.length, ...kept);
+      return before - kept.length;
+    },
   };
 }
 

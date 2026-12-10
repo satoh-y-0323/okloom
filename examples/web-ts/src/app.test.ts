@@ -51,6 +51,44 @@ test("存在しないタスクの操作と未知のパスは 404", async () => {
   assert.equal((await fetch(`${base}/nowhere`)).status, 404);
 });
 
+test("完了したタスクがあるときだけ一括削除のボタンが出て、押すと完了だけが消える", async () => {
+  const own = createServer(createApp(createTaskStore()));
+  await new Promise<void>((resolve) => own.listen(0, resolve));
+  const ownBase = `http://localhost:${(own.address() as AddressInfo).port}`;
+  const post = (path: string, fields: Record<string, string> = {}) =>
+    fetch(ownBase + path, {
+      method: "POST",
+      body: new URLSearchParams(fields),
+      redirect: "manual",
+    });
+  const button = /完了したタスクを削除<\/button>/;
+  const page = async () => (await fetch(`${ownBase}/`)).text();
+  try {
+    assert.doesNotMatch(await page(), button);
+
+    await post("/tasks", { title: "A" });
+    await post("/tasks", { title: "B" });
+    await post("/tasks", { title: "C" });
+    assert.doesNotMatch(await page(), button);
+
+    await post("/tasks/1/toggle");
+    await post("/tasks/3/toggle");
+    const html = await page();
+    assert.match(html, button);
+    assert.match(html, /action="\/tasks\/clear-completed"/);
+
+    const res = await post("/tasks/clear-completed");
+    assert.equal(res.status, 303);
+    assert.equal(res.headers.get("location"), "/");
+
+    const tasks = await (await fetch(`${ownBase}/api/tasks`)).json();
+    assert.deepEqual(tasks, [{ id: 2, title: "B", done: false }]);
+    assert.doesNotMatch(await page(), button);
+  } finally {
+    own.close();
+  }
+});
+
 test("大きすぎる本文は 413", async () => {
   const res = await postForm("/tasks", { title: "a".repeat(20_000) });
   assert.equal(res.status, 413);

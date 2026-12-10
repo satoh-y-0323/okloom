@@ -22,6 +22,7 @@ const style = `
   li.done .title { text-decoration: line-through; color: #656d76; }
   li form { margin: 0; }
   .empty, .summary { color: #656d76; }
+  form.clear-completed { margin-top: 0.5rem; }
 `;
 
 function renderTask(task: Task): string {
@@ -42,11 +43,19 @@ export function renderPage(
   options: { error?: string; title?: string } = {},
 ): string {
   const remaining = tasks.filter((t) => !t.done).length;
+  const completed = tasks.length - remaining;
+  const clearCompleted =
+    completed === 0
+      ? ""
+      : `
+    <form class="clear-completed" method="post" action="/tasks/clear-completed">
+      <button type="submit">完了したタスクを削除</button>
+    </form>`;
   const list =
     tasks.length === 0
       ? `<p class="empty">タスクはまだありません</p>`
       : `<ul>${tasks.map(renderTask).join("")}</ul>
-    <p class="summary" data-testid="summary">残り ${remaining} 件 / 全 ${tasks.length} 件</p>`;
+    <p class="summary" data-testid="summary">残り ${remaining} 件 / 全 ${tasks.length} 件</p>${clearCompleted}`;
   const error =
     options.error === undefined
       ? ""
