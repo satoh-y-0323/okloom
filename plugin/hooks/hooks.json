@@ -1,6 +1,20 @@
 {
-  "description": "Okloom: keep the worker from stopping while checks fail or changes are uncommitted (only when started by the Okloom runner)",
+  "description": "Okloom: keep the worker from stopping while checks fail or changes are uncommitted, and from writing to protected paths (only when started by the Okloom runner)",
   "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/pre-tool-use.ts"],
+            "timeout": 60,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [

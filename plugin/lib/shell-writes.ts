@@ -1,0 +1,866 @@
+// Bash と PowerShell のコマンドの文字列から、ファイルを書き換えうるパス（書き込み先）を取り出す。PreToolUse hook が使う。
+//
+// シェルを動かさずに字句だけを見るので、判定できる範囲には限りがある（docs/decisions.md の M1 #27）。
+// 見るもの：リダイレクト、ファイルを書き換える代表的なコマンド（rm・mv・cp・sed -i・tee・git rm など）、
+// cd による作業ディレクトリの移動、bash -c・eval・$(...)・バッククォートの中身、heredoc、
+// node -e などのインラインのコードの中の文字列。
+// 迷うときは広く取る：展開できない変数やコマンドの置き換えは「どんな文字列にもなりうる」として、
+// ワイルドカード（ANY）で表す。書き込み先の照合（pre-tool-use-hook.ts）は、ワイルドカードが当たりうるなら止める。
+
+import { isAbsolute } from "node:path";
+
+/** 展開できない部分。`/` を含むどんな文字列にもなりうる。 */
+export const ANY = "\u0000";
+
+export type WriteTarget = {
+  /** 書き換えうるパス。`*`・`?`・`[` はグロブ、ANY は何にでもなりうる部分。 */
+  readonly path: string;
+  /** 相対パスの基準のディレクトリ（cd を反映したもの）。 */
+  readonly cwd: string;
+  /** どこで見つけたか（止める理由に載せる）。 */
+  readonly source: string;
+};
+
+export type AnalyzeOptions = {
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly home: string;
+  /** win32 なら Git Bash の `/c/...` を `C:/...` に読み替える。 */
+  readonly platform: string;
+};
+
+type Token =
+  | { readonly kind: "word"; readonly text: string }
+  | { readonly kind: "sep" }
+  | { readonly kind: "redirect"; readonly target: string; readonly op: string }
+  | { readonly kind: "heredoc"; readonly doc: { body: string } };
+
+type SimpleCommand = {
+  readonly words: string[];
+  readonly redirects: { readonly target: string; readonly op: string }[];
+  readonly heredocs: { body: string }[];
+};
+
+/** 何回まで入れ子（bash -c の中の bash -c など）を読むか。超えたら中身を ANY として扱う。 */
+const MAX_DEPTH = 8;
+
+/** `*`・`?`・`[` か ANY を含むか。 */
+function hasWildcardChar(text: string): boolean {
+  return /[*?[]/.test(text) || text.includes(ANY);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bash の字句解析
+
+type BashLexed = { readonly commands: SimpleCommand[]; readonly substitutions: string[] };
+
+function lexBash(src: string, lookup: (name: string) => string | undefined): BashLexed {
+  const tokens: Token[] = [];
+  const substitutions: string[] = [];
+  const vars = new Map<string, string>();
+  const pendingHeredocs: { delimiter: string; strip: boolean; doc: { body: string } }[] = [];
+  let word: string | null = null;
+  let atCommandStart = true;
+  let pendingRedirect: string | null = null;
+  let pendingHeredoc: { strip: boolean } | null = null;
+  let i = 0;
+
+  const expandVar = (name: string): string => vars.get(name) ?? lookup(name) ?? ANY;
+
+  const endWord = () => {
+    if (word === null) return;
+    const text = word;
+    word = null;
+    if (pendingHeredoc !== null) {
+      const doc = { body: "" };
+      pendingHeredocs.push({ delimiter: text, strip: pendingHeredoc.strip, doc });
+      tokens.push({ kind: "heredoc", doc });
+      pendingHeredoc = null;
+      return;
+    }
+    if (pendingRedirect !== null) {
+      tokens.push({ kind: "redirect", target: text, op: pendingRedirect });
+      pendingRedirect = null;
+      return;
+    }
+    const assignment = /^([A-Za-z_][A-Za-z0-9_]*)\+?=(.*)$/s.exec(text);
+    if (atCommandStart && assignment?.[1] !== undefined) {
+      vars.set(assignment[1], assignment[2] ?? "");
+    } else {
+      atCommandStart = false;
+    }
+    tokens.push({ kind: "word", text });
+  };
+  const append = (text: string) => {
+    word = (word ?? "") + text;
+  };
+  const separator = () => {
+    endWord();
+    pendingRedirect = null;
+    tokens.push({ kind: "sep" });
+    atCommandStart = true;
+  };
+
+  /** src[start] が開きかっこのとき、対応する閉じかっこの位置。見つからなければ末尾。 */
+  const matchParen = (start: number): number => {
+    let depth = 0;
+    for (let j = start; j < src.length; j++) {
+      const c = src[j];
+      if (c === "\\") {
+        j++;
+      } else if (c === "'") {
+        const end = src.indexOf("'", j + 1);
+        j = end === -1 ? src.length : end;
+      } else if (c === '"') {
+        j = matchDoubleQuote(j);
+      } else if (c === "(") {
+        depth++;
+      } else if (c === ")") {
+        depth--;
+        if (depth === 0) return j;
+      }
+    }
+    return src.length;
+  };
+  const matchDoubleQuote = (start: number): number => {
+    for (let j = start + 1; j < src.length; j++) {
+      if (src[j] === "\\") j++;
+      else if (src[j] === '"') return j;
+    }
+    return src.length;
+  };
+  const matchBacktick = (start: number): number => {
+    for (let j = start + 1; j < src.length; j++) {
+      if (src[j] === "\\") j++;
+      else if (src[j] === "`") return j;
+    }
+    return src.length;
+  };
+
+  /** `$` で始まる展開を読み、展開した文字列と次の位置を返す。 */
+  const readDollar = (start: number): [string, number] => {
+    const next = src[start + 1];
+    if (next === "(") {
+      const end = matchParen(start + 1);
+      const inner = src.slice(start + 2, end);
+      // $(( 算術 )) は数になるだけ。$( コマンド ) は中身もコマンドとして読む。
+      if (!inner.startsWith("(")) substitutions.push(inner);
+      return [ANY, end + 1];
+    }
+    if (next === "{") {
+      const end = src.indexOf("}", start + 2);
+      const inner = src.slice(start + 2, end === -1 ? src.length : end);
+      const name = /^[A-Za-z_][A-Za-z0-9_]*$/.test(inner) ? inner : null;
+      return [name === null ? ANY : expandVar(name), end === -1 ? src.length : end + 1];
+    }
+    if (next === "'") {
+      const end = src.indexOf("'", start + 2);
+      return [
+        src.slice(start + 2, end === -1 ? src.length : end),
+        end === -1 ? src.length : end + 1,
+      ];
+    }
+    const name = /^[A-Za-z_][A-Za-z0-9_]*/.exec(src.slice(start + 1))?.[0];
+    if (name !== undefined) return [expandVar(name), start + 1 + name.length];
+    if (next !== undefined && /[0-9@*#?$!-]/.test(next)) return [ANY, start + 2];
+    return ["$", start + 1];
+  };
+
+  /** 改行の後に、待っている heredoc の本文を読み飛ばす。i は改行の次を指す。 */
+  const readHeredocBodies = () => {
+    for (const heredoc of pendingHeredocs.splice(0)) {
+      const lines: string[] = [];
+      while (i < src.length) {
+        const end = src.indexOf("\n", i);
+        const line = src.slice(i, end === -1 ? src.length : end);
+        i = end === -1 ? src.length : end + 1;
+        const compared = heredoc.strip ? line.replace(/^\t+/, "") : line;
+        if (compared.replace(/\r$/, "") === heredoc.delimiter) break;
+        lines.push(line);
+      }
+      heredoc.doc.body = lines.join("\n");
+    }
+  };
+
+  while (i < src.length) {
+    const c = src[i] as string;
+    if (c === " " || c === "\t" || c === "\r") {
+      endWord();
+      i++;
+    } else if (c === "\n") {
+      separator();
+      i++;
+      readHeredocBodies();
+    } else if (c === "#" && word === null) {
+      const end = src.indexOf("\n", i);
+      i = end === -1 ? src.length : end;
+    } else if (c === "\\") {
+      if (src[i + 1] === "\n") i += 2;
+      else {
+        append(src[i + 1] ?? "");
+        i += 2;
+      }
+    } else if (c === "'") {
+      const end = src.indexOf("'", i + 1);
+      append(src.slice(i + 1, end === -1 ? src.length : end));
+      i = end === -1 ? src.length : end + 1;
+    } else if (c === '"') {
+      const end = matchDoubleQuote(i);
+      let j = i + 1;
+      let text = "";
+      while (j < end) {
+        const d = src[j] as string;
+        if (d === "\\" && /[$`"\\\n]/.test(src[j + 1] ?? "")) {
+          if (src[j + 1] !== "\n") text += src[j + 1];
+          j += 2;
+        } else if (d === "$") {
+          const [value, next] = readDollar(j);
+          text += value;
+          j = next;
+        } else if (d === "`") {
+          const close = Math.min(matchBacktick(j), end);
+          substitutions.push(src.slice(j + 1, close));
+          text += ANY;
+          j = close + 1;
+        } else {
+          text += d;
+          j++;
+        }
+      }
+      append(text);
+      i = end + 1;
+    } else if (c === "$") {
+      const [value, next] = readDollar(i);
+      append(value);
+      i = next;
+    } else if (c === "`") {
+      const end = matchBacktick(i);
+      substitutions.push(src.slice(i + 1, end));
+      append(ANY);
+      i = end + 1;
+    } else if (c === "~" && word === null && /^(\/|$|[\s;|&)])/.test(src.slice(i + 1, i + 2))) {
+      append(lookup("HOME") ?? ANY);
+      i++;
+    } else if (c === ">" || c === "<" || (c === "&" && src[i + 1] === ">")) {
+      // 直前の数字だけの語はファイル記述子の番号
+      if (word !== null && /^[0-9]+$/.test(word)) word = null;
+      endWord();
+      const op = /^(&>>|&>|>>|>\||>&|>\(|<<<|<<-|<<|<>|<&|<\(|>|<)/.exec(src.slice(i))?.[0] ?? c;
+      i += op.length;
+      if (op === ">(" || op === "<(") {
+        // プロセス置換。中身はコマンドとして読む。
+        const end = matchParen(i - 1);
+        substitutions.push(src.slice(i, end));
+        append(ANY);
+        i = end + 1;
+      } else if (op === "<<" || op === "<<-") {
+        pendingHeredoc = { strip: op === "<<-" };
+      } else if (op === ">&" || op === "<&") {
+        // 2>&1 や >&- はファイル記述子の複製。>&file は stdout と stderr をファイルへ。
+        const fd = /^\s*(?:[0-9]+|-)(?=$|[\s;|&)<>])/.exec(src.slice(i));
+        if (fd !== null) i += fd[0].length;
+        else if (op === ">&") pendingRedirect = op;
+      } else if (op === "<" || op === "<<<") {
+        pendingRedirect = "<";
+      } else {
+        pendingRedirect = op;
+      }
+    } else if (c === ";" || c === "|" || c === "&" || c === "(" || c === ")") {
+      separator();
+      i++;
+    } else {
+      append(c);
+      i++;
+    }
+  }
+  separator();
+
+  const commands: SimpleCommand[] = [];
+  let current: SimpleCommand = { words: [], redirects: [], heredocs: [] };
+  for (const token of tokens) {
+    if (token.kind === "sep") {
+      if (current.words.length + current.redirects.length + current.heredocs.length > 0) {
+        commands.push(current);
+      }
+      current = { words: [], redirects: [], heredocs: [] };
+    } else if (token.kind === "word") current.words.push(token.text);
+    else if (token.kind === "redirect") {
+      if (token.op !== "<") current.redirects.push({ target: token.target, op: token.op });
+    } else current.heredocs.push(token.doc);
+  }
+  return { commands, substitutions };
+}
+
+// ---------------------------------------------------------------------------------------------
+// PowerShell の字句解析（よく使う形だけ）
+
+function lexPowerShell(src: string, lookup: (name: string) => string | undefined): BashLexed {
+  const commands: SimpleCommand[] = [];
+  const substitutions: string[] = [];
+  let current: SimpleCommand = { words: [], redirects: [], heredocs: [] };
+  let word: string | null = null;
+  let pendingRedirect: string | null = null;
+  let i = 0;
+
+  const endWord = () => {
+    if (word === null) return;
+    if (pendingRedirect !== null) {
+      current.redirects.push({ target: word, op: pendingRedirect });
+      pendingRedirect = null;
+    } else current.words.push(word);
+    word = null;
+  };
+  const separator = () => {
+    endWord();
+    pendingRedirect = null;
+    if (current.words.length + current.redirects.length > 0) commands.push(current);
+    current = { words: [], redirects: [], heredocs: [] };
+  };
+  const append = (text: string) => {
+    word = (word ?? "") + text;
+  };
+  const matchParen = (start: number): number => {
+    let depth = 0;
+    for (let j = start; j < src.length; j++) {
+      const c = src[j];
+      if (c === "`") j++;
+      else if (c === "'") {
+        const end = src.indexOf("'", j + 1);
+        j = end === -1 ? src.length : end;
+      } else if (c === "(") depth++;
+      else if (c === ")") {
+        depth--;
+        if (depth === 0) return j;
+      }
+    }
+    return src.length;
+  };
+  const readVariable = (start: number): [string, number] => {
+    if (src[start + 1] === "(") {
+      const end = matchParen(start + 1);
+      substitutions.push(src.slice(start + 2, end));
+      return [ANY, end + 1];
+    }
+    if (src[start + 1] === "{") {
+      const end = src.indexOf("}", start + 2);
+      return [ANY, end === -1 ? src.length : end + 1];
+    }
+    const name = /^(?:env:)?[A-Za-z_][A-Za-z0-9_]*/i.exec(src.slice(start + 1))?.[0];
+    if (name === undefined) return ["$", start + 1];
+    const lower = name.toLowerCase();
+    const value = lower.startsWith("env:")
+      ? lookup(name.slice(4))
+      : lower === "home"
+        ? lookup("HOME")
+        : undefined;
+    return [value ?? ANY, start + 1 + name.length];
+  };
+
+  while (i < src.length) {
+    const c = src[i] as string;
+    if (c === " " || c === "\t" || c === "\r") {
+      endWord();
+      i++;
+    } else if (c === "\n" || c === ";" || c === "|" || c === "{" || c === "}") {
+      separator();
+      i++;
+    } else if (c === "&" && src[i + 1] === "&") {
+      separator();
+      i += 2;
+    } else if (c === "<" && src[i + 1] === "#") {
+      const end = src.indexOf("#>", i + 2);
+      i = end === -1 ? src.length : end + 2;
+    } else if (c === "#" && word === null) {
+      const end = src.indexOf("\n", i);
+      i = end === -1 ? src.length : end;
+    } else if (c === "`") {
+      append(src[i + 1] ?? "");
+      i += 2;
+    } else if (c === "'") {
+      let j = i + 1;
+      let text = "";
+      while (j < src.length) {
+        if (src[j] === "'" && src[j + 1] === "'") {
+          text += "'";
+          j += 2;
+        } else if (src[j] === "'") break;
+        else text += src[j++];
+      }
+      append(text);
+      i = j + 1;
+    } else if (c === '"') {
+      let j = i + 1;
+      let text = "";
+      while (j < src.length && src[j] !== '"') {
+        if (src[j] === "`") {
+          text += src[j + 1] ?? "";
+          j += 2;
+        } else if (src[j] === "$") {
+          const [value, next] = readVariable(j);
+          text += value;
+          j = next;
+        } else text += src[j++];
+      }
+      append(text);
+      i = j + 1;
+    } else if (c === "$") {
+      const [value, next] = readVariable(i);
+      append(value);
+      i = next;
+    } else if (c === "(") {
+      // (Join-Path a b) のような部分式。値は展開できないものとし、中身も別のコマンドとして読む。
+      const end = matchParen(i);
+      substitutions.push(src.slice(i + 1, end));
+      append(ANY);
+      i = end + 1;
+    } else if (c === ")") {
+      separator();
+      i++;
+    } else if (c === ">" || (/[0-9*]/.test(c) && word === null && /^[0-9*]>/.test(src.slice(i)))) {
+      endWord();
+      const op = /^[0-9*]?>>?(&[0-9])?/.exec(src.slice(i))?.[0] ?? ">";
+      i += op.length;
+      if (!/&[0-9]$/.test(op)) pendingRedirect = op;
+    } else {
+      append(c);
+      i++;
+    }
+  }
+  separator();
+  return { commands, substitutions };
+}
+
+// ---------------------------------------------------------------------------------------------
+// コマンドごとの書き込み先
+
+/** 引数をすべて書き込み先とみなすコマンド（オプションは除く）。 */
+const WRITE_ALL_OPERANDS = new Set([
+  "rm",
+  "rmdir",
+  "unlink",
+  "shred",
+  "truncate",
+  "touch",
+  "tee",
+  "mv",
+  "chmod",
+  "chown",
+  "chgrp",
+  "chattr",
+  "setfacl",
+  // PowerShell（小文字で比べる）
+  "remove-item",
+  "del",
+  "erase",
+  "rd",
+  "ri",
+  "set-content",
+  "sc",
+  "add-content",
+  "ac",
+  "clear-content",
+  "clc",
+  "clear-item",
+  "cli",
+  "out-file",
+  "new-item",
+  "ni",
+  "rename-item",
+  "ren",
+  "rni",
+  "move-item",
+  "move",
+  "mi",
+  "tee-object",
+  "set-itemproperty",
+  "sp",
+]);
+
+/** 最後の引数（または -t・--target-directory・-Destination の値）だけが書き込み先のコマンド。 */
+const WRITE_DESTINATION = new Set(["cp", "install", "ln", "rsync", "copy-item", "copy", "cpi"]);
+
+/** PowerShell で、値がパスではない引数。 */
+const POWERSHELL_VALUE_PARAMS = new Set([
+  "-value",
+  "-encoding",
+  "-itemtype",
+  "-type",
+  "-inputobject",
+  "-filter",
+  "-include",
+  "-exclude",
+  "-name",
+  "-propertytype",
+  "-stream",
+]);
+
+/** 前に付いても、後ろのコマンドを動かすだけのコマンド。 */
+const WRAPPERS = new Set([
+  "sudo",
+  "doas",
+  "env",
+  "command",
+  "builtin",
+  "exec",
+  "nohup",
+  "nice",
+  "ionice",
+  "time",
+  "timeout",
+  "stdbuf",
+  "xargs",
+  "then",
+  "do",
+  "else",
+  "elif",
+  "if",
+  "while",
+  "until",
+  "!",
+  "{",
+  "}",
+  "&",
+]);
+
+/** -e・-c などでコードを文字列で受け取るインタープリター。 */
+const INTERPRETERS = new Set([
+  "node",
+  "nodejs",
+  "deno",
+  "bun",
+  "python",
+  "python3",
+  "py",
+  "perl",
+  "ruby",
+  "php",
+  "osascript",
+]);
+
+const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "busybox"]);
+const POWERSHELLS = new Set(["pwsh", "powershell"]);
+
+function commandName(word: string): string {
+  const base = word.replaceAll("\\", "/").split("/").pop() ?? word;
+  return base.toLowerCase().replace(/\.(exe|cmd|bat)$/, "");
+}
+
+/** オプションでない引数。`--` の後はすべて引数。`--opt=value` は値を引数として返す。 */
+function operandsOf(args: readonly string[], powershell: boolean): string[] {
+  const operands: string[] = [];
+  let endOfOptions = false;
+  for (let k = 0; k < args.length; k++) {
+    const arg = args[k] as string;
+    if (endOfOptions) operands.push(arg);
+    else if (arg === "--") endOfOptions = true;
+    else if (powershell && /^\/[a-z?]$/i.test(arg)) {
+      // cmd のスイッチ（/q など）
+    } else if (powershell && arg.startsWith("-") && arg.length > 1) {
+      const colon = arg.indexOf(":");
+      if (colon !== -1) operands.push(arg.slice(colon + 1));
+      else if (POWERSHELL_VALUE_PARAMS.has(arg.toLowerCase())) k++;
+    } else if (arg.startsWith("--") && arg.includes("="))
+      operands.push(arg.slice(arg.indexOf("=") + 1));
+    else if (!arg.startsWith("-") || arg === "-") operands.push(arg);
+  }
+  return operands;
+}
+
+type Context = {
+  cwd: string;
+  readonly options: AnalyzeOptions;
+  readonly targets: WriteTarget[];
+  readonly depth: number;
+};
+
+function add(context: Context, path: string, source: string, cwd = context.cwd): void {
+  if (path === "" || path === "-") return;
+  if (/^\/dev\/(null|stdout|stderr|tty|fd\/[0-9]+)$/.test(path) || /^(nul|\$null)$/i.test(path)) {
+    return;
+  }
+  context.targets.push({ path: localPath(path, context.options), cwd, source });
+}
+
+/** Git Bash の `/c/x` と `~` を、Node のパスに直す。 */
+function localPath(path: string, options: AnalyzeOptions): string {
+  let result = path;
+  if (result === "~" || result.startsWith("~/") || result.startsWith("~\\")) {
+    result = options.home + result.slice(1);
+  }
+  if (options.platform === "win32") {
+    const drive = /^\/([A-Za-z])(\/|$)/.exec(result);
+    if (drive !== null) result = `${drive[1]}:/${result.slice(drive[0].length)}`;
+  }
+  return result;
+}
+
+/** インラインのコードの中の、文字列リテラルを書き込み先の候補にする（どう使うかは読まない）。 */
+function addCodeStrings(context: Context, code: string, source: string): void {
+  for (const match of code.matchAll(/'([^'\n]{1,500})'|"([^"\n]{1,500})"|`([^`\n]{1,500})`/g)) {
+    const literal = match[1] ?? match[2] ?? match[3] ?? "";
+    // 空白を含まないものだけ（パスかどうかは見分けない。保護されたパスに当たらなければ通る）
+    if (!/\s/.test(literal.trim()) && literal.trim() !== "") {
+      add(context, literal.trim().replace(/\\\\/g, "\\"), source);
+    }
+  }
+}
+
+function analyzeCommand(command: SimpleCommand, context: Context, powershell: boolean): void {
+  for (const redirect of command.redirects) {
+    add(context, redirect.target, `リダイレクト（${redirect.op}）`);
+  }
+
+  // 先頭の代入とラッパーを飛ばす
+  let k = 0;
+  const words = command.words;
+  while (k < words.length) {
+    const word = words[k] as string;
+    if (/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(word)) {
+      k++;
+      continue;
+    }
+    const name = commandName(word);
+    if (!WRAPPERS.has(name)) break;
+    k++;
+    // ラッパーのオプションと、その値らしいもの（timeout 10、nice -n 5 など）
+    while (k < words.length) {
+      const next = words[k] as string;
+      if (next.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(next)) {
+        k++;
+        if (/^-(n|u|g|s|k|I|L|P|d|E|C)$/.test(next) && k < words.length) k++;
+      } else if ((name === "timeout" || name === "nice") && /^[0-9.]+[smhd]?$/.test(next)) k++;
+      else break;
+    }
+  }
+  if (k >= words.length) {
+    for (const heredoc of command.heredocs) addCodeStrings(context, heredoc.body, "heredoc");
+    return;
+  }
+  const name = commandName(words[k] as string);
+  const args = words.slice(k + 1);
+  const isPowerShellCmd = powershell || name.includes("-");
+  const operands = () => operandsOf(args, isPowerShellCmd);
+
+  if (
+    name === "cd" ||
+    name === "pushd" ||
+    name === "set-location" ||
+    name === "sl" ||
+    name === "chdir" ||
+    name === "push-location"
+  ) {
+    const dir = operands()[0];
+    if (dir === undefined) context.cwd = context.options.home;
+    else if (dir !== "-") context.cwd = resolveLike(context.cwd, localPath(dir, context.options));
+    return;
+  }
+  if (WRITE_ALL_OPERANDS.has(name)) {
+    for (const operand of operands()) add(context, operand, name);
+    return;
+  }
+  if (WRITE_DESTINATION.has(name)) {
+    const target = destinationOf(args, isPowerShellCmd);
+    if (target !== undefined) add(context, target, name);
+    return;
+  }
+  if (name === "sed" || name === "perl" || name === "ruby") {
+    const inPlace = args.some((arg) => arg.startsWith("--in-place") || /^-[A-Za-z]*i/.test(arg));
+    if (inPlace) for (const operand of operands()) add(context, operand, `${name} -i`);
+    if (name !== "sed") analyzeInterpreter(name, args, command, context);
+    return;
+  }
+  if (name === "dd") {
+    for (const arg of args) if (arg.startsWith("of=")) add(context, arg.slice(3), "dd of=");
+    return;
+  }
+  if (name === "git") {
+    analyzeGit(args, context);
+    return;
+  }
+  if (name === "find") {
+    analyzeFind(args, context);
+    return;
+  }
+  if (SHELLS.has(name) || name === "eval" || name === "source") {
+    const index = args.findIndex((arg) => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
+    const script = name === "eval" ? args.join(" ") : index === -1 ? undefined : args[index + 1];
+    if (script !== undefined) nested(script, context, false, `${name} の中`);
+    for (const heredoc of command.heredocs)
+      nested(heredoc.body, context, false, `${name} の heredoc`);
+    return;
+  }
+  if (POWERSHELLS.has(name)) {
+    const index = args.findIndex((arg) => /^-(c|command|encodedcommand|e|ec)$/i.test(arg));
+    const script = index === -1 ? undefined : args.slice(index + 1).join(" ");
+    if (script !== undefined) {
+      if (/^-(encodedcommand|e|ec)$/i.test(args[index] ?? ""))
+        add(context, ANY, `${name} -EncodedCommand`);
+      else nested(script, context, true, `${name} の中`);
+    }
+    return;
+  }
+  if (name === "cmd") {
+    const index = args.findIndex((arg) => /^\/[ck]$/i.test(arg));
+    if (index !== -1) nested(args.slice(index + 1).join(" "), context, true, "cmd /c の中");
+    return;
+  }
+  if (INTERPRETERS.has(name)) {
+    analyzeInterpreter(name, args, command, context);
+    return;
+  }
+}
+
+function destinationOf(args: readonly string[], powershell: boolean): string | undefined {
+  for (let k = 0; k < args.length; k++) {
+    const arg = args[k] as string;
+    if (arg === "-t" || arg === "--target-directory" || /^-destination$/i.test(arg))
+      return args[k + 1];
+    if (arg.startsWith("--target-directory=")) return arg.slice("--target-directory=".length);
+    if (/^-destination:/i.test(arg)) return arg.slice(arg.indexOf(":") + 1);
+    if (/^-t./.test(arg) && !powershell) return arg.slice(2);
+  }
+  const operands = operandsOf(args, powershell);
+  return operands.length >= 2 ? operands[operands.length - 1] : undefined;
+}
+
+function analyzeInterpreter(
+  name: string,
+  args: readonly string[],
+  command: SimpleCommand,
+  context: Context,
+): void {
+  for (let k = 0; k < args.length; k++) {
+    const arg = args[k] as string;
+    if (
+      /^(-e|-c|-p|-E|-r|--eval|--print|-pe|-ne|-ie|-pie|-lne)$/.test(arg) ||
+      /^-[A-Za-z]*e$/.test(arg)
+    ) {
+      const code = args[k + 1];
+      if (code !== undefined) addCodeStrings(context, code, `${name} のインラインのコード`);
+      k++;
+    } else if (name === "deno" && arg === "eval") {
+      addCodeStrings(context, args.slice(k + 1).join(" "), "deno eval");
+    }
+  }
+  for (const heredoc of command.heredocs)
+    addCodeStrings(context, heredoc.body, `${name} の heredoc`);
+}
+
+function analyzeGit(args: readonly string[], context: Context): void {
+  let cwd = context.cwd;
+  let k = 0;
+  while (k < args.length && (args[k] as string).startsWith("-")) {
+    const arg = args[k] as string;
+    if (arg === "-C") {
+      cwd = resolveLike(cwd, localPath(args[k + 1] ?? "", context.options));
+      k += 2;
+    } else if (
+      arg === "-c" ||
+      arg === "--git-dir" ||
+      arg === "--work-tree" ||
+      arg === "--namespace"
+    )
+      k += 2;
+    else k++;
+  }
+  const sub = args[k];
+  const rest = args.slice(k + 1);
+  const dashdash = rest.indexOf("--");
+  const operands = operandsOf(rest, false);
+  if (sub === "rm" || sub === "mv") {
+    for (const operand of operands) add(context, operand, `git ${sub}`, cwd);
+  } else if (sub === "checkout") {
+    // ほかのコミットから取り出す形（git checkout <コミット> -- <パス>）だけ。HEAD や index に戻すのは書き換えにならない。
+    const before = operandsOf(dashdash === -1 ? rest : rest.slice(0, dashdash), false);
+    const paths = dashdash === -1 ? before.slice(1) : rest.slice(dashdash + 1);
+    const source = before[0];
+    if (source !== undefined && paths.length > 0) {
+      for (const path of paths) add(context, path, "git checkout <コミット> --", cwd);
+    }
+  } else if (sub === "restore") {
+    const hasSource = rest.some(
+      (arg) => arg === "-s" || arg.startsWith("--source") || /^-s./.test(arg),
+    );
+    if (hasSource) {
+      const filtered = rest.filter(
+        (_arg, index) => !(rest[index - 1] === "-s" || rest[index - 1] === "--source"),
+      );
+      for (const operand of operandsOf(filtered, false))
+        add(context, operand, "git restore --source", cwd);
+    }
+  }
+}
+
+/** find の -delete・-exec <書き換えるコマンド> は、探し始める場所を書き込み先とする。 */
+function analyzeFind(args: readonly string[], context: Context): void {
+  const starts: string[] = [];
+  let k = 0;
+  while (k < args.length && !/^[-(!]/.test(args[k] as string)) starts.push(args[k++] as string);
+  const rest = args.slice(k);
+  let writes = rest.includes("-delete");
+  for (let j = 0; j < rest.length; j++) {
+    if (/^-(exec|execdir|ok|okdir)$/.test(rest[j] as string)) {
+      const name = commandName(rest[j + 1] ?? "");
+      if (
+        WRITE_ALL_OPERANDS.has(name) ||
+        WRITE_DESTINATION.has(name) ||
+        name === "sed" ||
+        name === "perl"
+      )
+        writes = true;
+    }
+  }
+  if (writes)
+    for (const start of starts.length === 0 ? ["."] : starts)
+      add(context, start, "find -delete・-exec");
+}
+
+/** path.resolve と同じだが、ANY で始まるパスは（どこを指すかわからないので）そのまま返す。 */
+function resolveLike(cwd: string, path: string): string {
+  if (path.startsWith(ANY) || isAbsolute(path) || /^[A-Za-z]:[\\/]/.test(path)) return path;
+  return `${cwd.replace(/[\\/]+$/, "")}/${path}`;
+}
+
+function nested(script: string, context: Context, powershell: boolean, source: string): void {
+  if (context.depth >= MAX_DEPTH) {
+    add(context, ANY, `${source}（入れ子が深すぎる）`);
+    return;
+  }
+  const inner: Context = { ...context, depth: context.depth + 1 };
+  analyzeScript(script, inner, powershell);
+}
+
+function analyzeScript(script: string, context: Context, powershell: boolean): void {
+  const lookup = (name: string): string | undefined => {
+    if (name === "HOME") return context.options.env.HOME ?? context.options.home;
+    return context.options.env[name];
+  };
+  if (powershell && /\[(system\.)?io\./i.test(script)) {
+    // .NET を直接呼ぶ（[System.IO.File]::WriteAllText など）。引数の文字列を書き込み先の候補にする。
+    addCodeStrings(context, script, ".NET の呼び出し");
+  }
+  const lexed = powershell ? lexPowerShell(script, lookup) : lexBash(script, lookup);
+  for (const command of lexed.commands) analyzeCommand(command, context, powershell);
+  for (const substitution of lexed.substitutions) {
+    nested(substitution, context, powershell, "コマンドの置き換えの中");
+  }
+}
+
+/** Bash のコマンドの文字列から、書き込み先を取り出す。 */
+export function analyzeBash(command: string, options: AnalyzeOptions): WriteTarget[] {
+  const context: Context = { cwd: options.cwd, options, targets: [], depth: 0 };
+  analyzeScript(command, context, false);
+  return context.targets;
+}
+
+/** PowerShell のコマンドの文字列から、書き込み先を取り出す。 */
+export function analyzePowerShell(command: string, options: AnalyzeOptions): WriteTarget[] {
+  const context: Context = { cwd: options.cwd, options, targets: [], depth: 0 };
+  analyzeScript(command, context, true);
+  return context.targets;
+}
+
+/** パスにワイルドカードか、展開できない部分があるか。 */
+export function hasWildcard(path: string): boolean {
+  return hasWildcardChar(path);
+}

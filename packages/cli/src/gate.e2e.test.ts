@@ -254,6 +254,23 @@ test("保護されたパスと設定を変えたコミットは、コマンド�
   assert.equal(result.commands.length, 0);
 });
 
+test("保護されたパスの大文字小文字を変えた書き方と、リポジトリのルートの CI の定義も不合格", async () => {
+  const { repo, base } = worked("protected-case", "ok");
+  write(repo, {
+    "app/E2E.mjs": "console.log('別の名前で E2E を置き換えた')\n",
+    ".github/workflows/ci.yml": "on: push\n",
+  });
+  commit(repo, "大文字の名前と CI を足す");
+  const result = await gate(repo, base);
+
+  assert.equal(result.failure?.kind, "protected_path_changed");
+  // 大文字小文字を区別しないファイルシステム（Windows・macOS）では、e2e.mjs の書き換えになる
+  assert.deepEqual((result.failure?.paths ?? []).map((path) => path.toLowerCase()).sort(), [
+    ".github/workflows/ci.yml",
+    "e2e.mjs",
+  ]);
+});
+
 test("コミットされていない変更があれば不合格", async () => {
   const { repo, base } = worked("dirty", "ok");
   write(repo, { "app/src/value.txt": "bad-check\n", "app/src/new.txt": "new\n" });

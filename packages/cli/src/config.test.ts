@@ -37,13 +37,13 @@ test("最小の設定に既定値を埋める", () => {
     setup: [],
     check: { commands: ["npm run check"] },
     e2e: { commands: ["npm run e2e"], evidence: ["test-results/"] },
-    protectedPaths: [".okloom/"],
+    protectedPaths: [".okloom/", ".claude/"],
     issueLabels: ["okloom"],
     maxFailures: 3,
   });
 });
 
-test("書いた値をそのまま使う。.okloom/ は重ねない", () => {
+test("書いた値をそのまま使う。常に保護するパスは重ねない", () => {
   const result = validateConfig({
     ...minimal,
     setup: ["npm ci"],
@@ -52,7 +52,7 @@ test("書いた値をそのまま使う。.okloom/ は重ねない", () => {
   });
   assert.ok(result.ok);
   assert.deepEqual(result.config.setup, ["npm ci"]);
-  assert.deepEqual(result.config.protectedPaths, [".okloom/", "e2e/"]);
+  assert.deepEqual(result.config.protectedPaths, [".claude/", ".okloom/", "e2e/"]);
   assert.equal(result.config.maxFailures, 5);
 });
 
@@ -144,6 +144,28 @@ test("isProtectedPath は / で終わるものをディレクトリ、ほかを 
   assert.equal(isProtectedPath(config, "src/app.ts"), false);
 });
 
+test("isProtectedPath は書き方の違い（..・大文字小文字・Windows で無視される末尾）で回避できない", () => {
+  const result = validateConfig({ ...minimal, protectedPaths: ["e2e/", "package.json"] });
+  assert.ok(result.ok);
+  const { config } = result;
+  for (const path of [
+    "src/../e2e/a.ts",
+    "E2E/A.ts",
+    "e2e//a.ts",
+    "e2e",
+    "Package.Json",
+    "package.json.",
+    "package.json ",
+    "package.json::$DATA",
+    ".claude/settings.json",
+    ".OKLOOM/config.json",
+  ]) {
+    assert.equal(isProtectedPath(config, path), true, path);
+  }
+  assert.equal(isProtectedPath(config, "../e2e/a.ts"), false);
+  assert.equal(isProtectedPath(config, "src/e2e/a.ts"), false);
+});
+
 // --- ベースブランチから読む ---
 
 function git(cwd: string, ...args: string[]): string {
@@ -187,7 +209,7 @@ test("作業役が worktree で設定を変えても、ベースのコミット�
   // 1. 作業中のファイルを書き換える（保護を外し、上限を増やす）
   write(workConfig, { ...minimal, protectedPaths: [], maxFailures: 99 });
   assert.equal(read().maxFailures, 3);
-  assert.deepEqual(read().protectedPaths, [".okloom/"]);
+  assert.deepEqual(read().protectedPaths, [".okloom/", ".claude/"]);
 
   // 2. 作業役のブランチにコミットする
   git(worktree, "commit", "-q", "-am", "設定を書き換える");
