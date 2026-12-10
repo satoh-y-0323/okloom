@@ -13,6 +13,12 @@ export const CONFIG_FILE = ".okloom/config.json";
 /** 不合格の上限回数の既定値。 */
 export const DEFAULT_MAX_FAILURES = 3;
 
+/** Issue 1 件あたりの費用の上限（USD）の既定値。 */
+export const DEFAULT_MAX_COST_USD = 5;
+
+/** Issue 1 件あたりの時間の上限（分）の既定値。 */
+export const DEFAULT_MAX_MINUTES = 60;
+
 /**
  * プロジェクトのディレクトリの中で、設定に書かなくても常に保護するパス。
  * `.okloom/` は設定ファイル自身、`.claude/` は Claude Code の設定と hook（作業役はプロジェクトのディレクトリで起動する）。
@@ -48,6 +54,19 @@ export type OkloomConfig = {
    * すべての PR を人に回す。判定は packages/cli/src/approval.ts。
    */
   readonly approval: ApprovalRules | null;
+  /** Issue 1 件あたりの費用と時間の上限。書かなければ既定値。 */
+  readonly budget: BudgetLimits;
+};
+
+/**
+ * Issue 1 件あたりの費用と時間の上限。試行をまたいで数え、達したら次の起動をせずに人に回す。
+ * 数え方は packages/cli/src/budget.ts。
+ */
+export type BudgetLimits = {
+  /** 費用の上限（USD）。claude が返す費用（total_cost_usd）の合計で数える。 */
+  readonly maxCostUsd: number;
+  /** 時間の上限（分）。Issue を取り込んでから PR を作るまでの実時間（検証ゲートを含む）で数える。 */
+  readonly maxMinutes: number;
 };
 
 /** エスカレーション規則。どれかに当たったら、PR を自動マージせずに人に回す。 */
@@ -85,9 +104,12 @@ const KNOWN_KEYS = [
   "issueLabels",
   "maxFailures",
   "approval",
+  "budget",
 ];
 
 const APPROVAL_KEYS = ["maxChangedFiles", "maxChangedLines", "escalatePaths", "escalateLabels"];
+
+const BUDGET_KEYS = ["maxCostUsd", "maxMinutes"];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -208,6 +230,7 @@ export function validateConfig(value: unknown): ValidationResult {
     maxFailures = positiveInteger(value.maxFailures, "maxFailures", problems) ?? maxFailures;
   }
   const approval = value.approval === undefined ? null : approvalOf(value.approval, problems);
+  const budget = budgetOf(value.budget, problems);
 
   if (problems.length > 0) return { ok: false, problems };
   return {
@@ -224,6 +247,7 @@ export function validateConfig(value: unknown): ValidationResult {
       issueLabels,
       maxFailures,
       approval,
+      budget,
     },
   };
 }
@@ -235,6 +259,35 @@ function positiveInteger(value: unknown, at: string, problems: string[]): number
     return undefined;
   }
   return value;
+}
+
+/** 0 より大きい有限の数か。違えば理由を problems に足して undefined。 */
+function positiveNumber(value: unknown, at: string, problems: string[]): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    problems.push(`${at}: 0 より大きい数にしてください（いまの値: ${JSON.stringify(value)}）`);
+    return undefined;
+  }
+  return value;
+}
+
+/** `budget`（費用と時間の上限）を読む。書かなかった項目は既定値。 */
+function budgetOf(value: unknown, problems: string[]): BudgetLimits {
+  const limits = { maxCostUsd: DEFAULT_MAX_COST_USD, maxMinutes: DEFAULT_MAX_MINUTES };
+  if (value === undefined) return limits;
+  if (!isRecord(value)) {
+    problems.push("budget: オブジェクトにしてください");
+    return limits;
+  }
+  problems.push(...unknownKeys(value, BUDGET_KEYS, "budget."));
+  if (value.maxCostUsd !== undefined) {
+    limits.maxCostUsd =
+      positiveNumber(value.maxCostUsd, "budget.maxCostUsd", problems) ?? limits.maxCostUsd;
+  }
+  if (value.maxMinutes !== undefined) {
+    limits.maxMinutes =
+      positiveNumber(value.maxMinutes, "budget.maxMinutes", problems) ?? limits.maxMinutes;
+  }
+  return limits;
 }
 
 /** `approval`（エスカレーション規則）を読む。大きさの上限は書き忘れると規則が効かないので必須にする。 */

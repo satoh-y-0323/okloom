@@ -193,6 +193,8 @@ export function formatHandOffComment(input: HandOffInput): string {
     "",
     formatAttemptsTable(input.attempts),
     "",
+    costLine(input.attempts),
+    "",
   ];
   for (const a of input.attempts) {
     if (a.feedback === null) continue;
