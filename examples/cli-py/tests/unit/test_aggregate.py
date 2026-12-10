@@ -1,10 +1,12 @@
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
 from csvsum.aggregate import DataError, Row, aggregate, read_rows
-from csvsum.cli import render
+from csvsum.cli import main, render
 
+SALES = str(Path(__file__).resolve().parents[2] / "data" / "sales.csv")
 CSV = ["region,amount\n", "東京,100\n", "大阪,50.5\n", "東京,0.25\n"]
 
 
@@ -51,6 +53,38 @@ def test_aggregate_count() -> None:
 def test_aggregate_mean_rounds_half_even() -> None:
     rows = [Row("a", Decimal("0.125")), Row("a", Decimal("0.125"))]
     assert aggregate(rows, "mean") == [("a", Decimal("0.12"))]
+
+
+def test_aggregate_maximum_with_negative_and_decimal() -> None:
+    rows = [
+        Row("a", Decimal("-3")),
+        Row("a", Decimal("-1.25")),
+        Row("b", Decimal("0.5")),
+        Row("b", Decimal("-10")),
+        Row("b", Decimal("0.75")),
+    ]
+    assert aggregate(rows, "maximum") == [("a", Decimal("-1.25")), ("b", Decimal("0.75"))]
+
+
+def test_aggregate_maximum_is_independent_of_row_order() -> None:
+    assert aggregate(ROWS, "maximum") == [("a", Decimal("2")), ("b", Decimal("2"))]
+    assert aggregate(list(reversed(ROWS)), "maximum") == aggregate(ROWS, "maximum")
+
+
+def test_render_uses_agg_name_as_header() -> None:
+    result = [("東京", Decimal("900.50"))]
+    assert render(result, "region", "maximum", "csv") == "region,maximum\n東京,900.50\n"
+    assert '"maximum": "900.50"' in render(result, "region", "maximum", "json")
+
+
+def test_cli_maximum_on_sales(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main([SALES, "-g", "region", "-v", "amount", "-a", "maximum"]) == 0
+    assert capsys.readouterr().out == "region,maximum\n大阪,1200\n札幌,600\n東京,900.50\n"
+
+
+def test_cli_maximum_requires_value(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main([SALES, "-g", "region", "-a", "maximum"]) == 2
+    assert capsys.readouterr().err == "csvsum: --agg maximum には --value が必要です\n"
 
 
 def test_aggregate_is_independent_of_row_order() -> None:

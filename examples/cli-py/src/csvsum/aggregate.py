@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from typing import Literal
 
-type Agg = Literal["sum", "count", "mean"]
-AGGS: tuple[Agg, ...] = ("sum", "count", "mean")
+type Agg = Literal["sum", "count", "mean", "maximum"]
+AGGS: tuple[Agg, ...] = ("sum", "count", "mean", "maximum")
 
 _MEAN_PLACES = Decimal("0.01")
 
@@ -55,9 +55,13 @@ def aggregate(rows: Iterable[Row], agg: Agg) -> list[tuple[str, Decimal]]:
     """キーごとに集計し、キーの昇順で返す。同じ入力からは必ず同じ結果になる。"""
     sums: dict[str, Decimal] = {}
     counts: dict[str, int] = {}
+    maxima: dict[str, Decimal] = {}
     for row in rows:
         sums[row.key] = sums.get(row.key, Decimal(0)) + row.value
         counts[row.key] = counts.get(row.key, 0) + 1
+        current = maxima.get(row.key)
+        if current is None or row.value > current:
+            maxima[row.key] = row.value
 
     result: list[tuple[str, Decimal]] = []
     for key in sorted(sums):
@@ -69,4 +73,6 @@ def aggregate(rows: Iterable[Row], agg: Agg) -> list[tuple[str, Decimal]]:
             case "mean":
                 mean = sums[key] / counts[key]
                 result.append((key, mean.quantize(_MEAN_PLACES, rounding=ROUND_HALF_EVEN)))
+            case "maximum":
+                result.append((key, maxima[key]))
     return result
