@@ -1,0 +1,12 @@
+{
+  "name": "okloom",
+  "version": "0.0.0",
+  "description": "Skills, agent definitions and hooks for Okloom, a general-purpose, unattended agent harness for Claude Code",
+  "author": {
+    "name": "satoh-y-0323",
+    "url": "https://github.com/satoh-y-0323"
+  },
+  "homepage": "https://github.com/satoh-y-0323/okloom",
+  "repository": "https://github.com/satoh-y-0323/okloom",
+  "license": "MIT"
+}

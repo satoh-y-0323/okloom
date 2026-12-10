@@ -47,6 +47,14 @@
 | TypeScript の設定 | strict に加え `noUncheckedIndexedAccess`・`exactOptionalPropertyTypes`・`erasableSyntaxOnly` などを有効にする。`@types/node` は最低版に合わせて v22 系にする | 型で検出できる誤りを増やす。新しい Node にしかない API を誤って使わないようにする |
 | npm の設定 | `.npmrc` で `engine-strict=true`（対象外の Node では開発用の install が失敗する）と `save-exact=true`（依存の版を固定する）にする | 脆弱性が修正された Node で開発し、依存の版が知らないうちに変わらないようにする |
 
+## 2026-12-10（M0 #3 プラグイン）
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| プラグインの置き場所と登録 | リポジトリのルートに `.claude-plugin/marketplace.json`（マーケットプレイス名 `okloom`）を置き、`plugin/` のプラグイン `okloom` を相対パスで載せる。利用者は `claude plugin marketplace add satoh-y-0323/okloom` → `claude plugin install okloom@okloom` で入れる | リポジトリ 1 つで CLI とプラグインを出す方針（本体の配布の形）のまま、追加の配布先を持たずに済む。プラグインをサブディレクトリに置くと、取り込まれるのがプラグインの中身だけになり、CLI やサンプルアプリのファイルが利用者の手元に入らない |
+| 版番号の置き場所 | 版は `packages/cli/package.json` と `plugin/.claude-plugin/plugin.json` の 2 か所に書き、`marketplace.json` の項目には書かない。食い違いは `scripts/check-versions.ts` が `npm run check` の中で検出する | Claude Code は `plugin.json` の version を優先し、書いた版で利用者を固定する。書く場所を減らすほど上げ忘れが減る。2 か所は配布の仕組み上どちらも必要なので、そろえるのは人の注意ではなくチェックに任せる |
+| hook が呼ぶ判定処理の置き場所 | 判定処理は TypeScript のまま `plugin/` の中に置き、hook から `node` で直接動かす（ビルドしない）。書き方は「型を消すだけで動く」TypeScript に限り、Node の組み込みモジュールだけを使い、npm の依存を持たせない。型チェックと `node:test` のテストは `npm run check` に含める。CLI とコードを共有しない前提で始め、共有が要るとわかった時点で決め直す | プラグインは Git からそのまま取り込まれ、install の時にビルドも `npm install` も走らない。Node は node_modules の外にある `.ts` の型を取り除いてそのまま実行できるので（利用者に求める最低版の v22.24.0 以上では既定で有効）、ビルド済み JS をコミットして元の `.ts` との食い違いを見張る必要がない。npm の CLI を呼ぶ形は、CLI が入っていない環境や版が違う環境で hook が動かなくなり、`npx` の取得で hook が遅くなる。依存を持たせないのは、install 時に入れる手段がなく、依存を減らす方針（依存関係の脆弱性対応）にも合うため。最初の hook を作る M1 で、Git から入れたプラグインで実際に動くことを E2E で確かめる |
+
 ## 未決（次に決めること）
 
 - 戦略セレクタの判定ロジックを、最初はルールベースで作るか（ロードマップの M5 で決める）

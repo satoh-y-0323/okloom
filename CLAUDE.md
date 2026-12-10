@@ -12,7 +12,9 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 | 場所 | 中身 |
 |---|---|
 | `packages/cli/` | npm の CLI（パッケージ名 `okloom`）。ランナーと決定論の処理を置く |
-| `plugin/` | Claude Code プラグイン（スキル、エージェント定義、hook）。#3 で作る |
+| `plugin/` | Claude Code プラグイン `okloom`（スキル、エージェント定義、hook と hook が呼ぶ判定処理）。判定処理はビルドせず `.ts` のまま `node` で動かし、npm の依存を持たせない |
+| `.claude-plugin/` | このリポジトリをプラグインのマーケットプレイスにする `marketplace.json` |
+| `scripts/` | リポジトリのチェック用スクリプト（プラグインと CLI の版番号の一致など） |
 | `examples/` | Okloom の試行と評価に使うサンプルアプリ（TypeScript の Web、Python の CLI）。#4・#5 で作る。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない |
 | `docs/` | 設計・決定事項・ロードマップ・参考文献 |
 
@@ -20,6 +22,8 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 
 - `npm run check`：型チェック（tsc）→ lint とフォーマット（Biome）→ テスト（node:test）。変更したら通してからコミットする
 - `npm run format`：Biome で自動修正する
+- 版番号を上げるときは、`packages/cli/package.json` と `plugin/.claude-plugin/plugin.json` の両方を変える。食い違うと `npm run check` が止まる
+- プラグインを変えたら `claude plugin validate .` と `claude plugin validate ./plugin` で書式を確かめる
 - テストは `*.test.ts` に書き、Node が型を取り除いてそのまま実行する。そのため TypeScript は型を消すだけで動く書き方に限る（`enum`、`namespace` などは使わない。`tsconfig.json` の `erasableSyntaxOnly` で検出される）
 - 改行コードは LF（`.gitattributes`）。Markdown は Biome の整形対象外
 
