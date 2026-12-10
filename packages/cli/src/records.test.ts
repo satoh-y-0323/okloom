@@ -63,6 +63,12 @@ function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
     attempts: [attempt],
     commits: ["a".repeat(40)],
     pullRequest: "https://github.com/o/r/pull/55",
+    approval: {
+      autoMerge: false,
+      hits: [{ rule: "escalate_path", detail: "人に回すパス", items: ["CLAUDE.md"] }],
+      changedFiles: 2,
+      changedLines: 30,
+    },
     ...change,
   };
 }
@@ -96,12 +102,35 @@ test("古い版・版のない記録・形の崩れた記録は、理由を返�
     [{ ...runRecord("r"), startedAt: "きのう" }, /run.json.startedAt が時刻ではありません/],
     [{ ...runRecord("r"), status: "running" }, /status（running）と finishedAt が合いません/],
     [{ ...runRecord("r"), pullRequest: null }, /pr_created なのに pullRequest がありません/],
+    [
+      { ...runRecord("r"), approval: { autoMerge: true, hits: [] } },
+      /run.json.approval.changedFiles が数ではありません/,
+    ],
+    [
+      {
+        ...runRecord("r"),
+        approval: {
+          autoMerge: true,
+          hits: [{ rule: "issue_label", detail: "d", items: [] }],
+          changedFiles: 1,
+          changedLines: 1,
+        },
+      },
+      /approval.autoMerge と、当たった規則（hits）が合いません/,
+    ],
   ];
   for (const [value, reason] of cases) {
     const parsed = parseRunRecord(value);
     assert.equal(parsed.ok, false, JSON.stringify(value));
     if (!parsed.ok) assert.match(parsed.reason, reason);
   }
+});
+
+test("承認判定（approval）を足す前の版 3 の記録は、approval を null として読む", () => {
+  const { approval: _, ...old } = runRecord("r");
+  const parsed = parseRunRecord(old);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) assert.equal(parsed.value.approval, null);
 });
 
 test("知らない項目は無視して読む（同じ版のうちに項目を足せる）", () => {

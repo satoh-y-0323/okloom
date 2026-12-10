@@ -50,6 +50,7 @@ const config = {
   e2e: { commands: ["node e2e.mjs"], evidence: ["evidence/"] },
   protectedPaths: ["check.mjs", "e2e.mjs"],
   issueLabels: ["okloom", "example:app"],
+  approval: { maxChangedFiles: 5, maxChangedLines: 50, escalateLabels: ["security"] },
 };
 
 // ① は値が broken なら、② は値が e2e-broken なら落ちる。② は証拠を残す
@@ -329,6 +330,18 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.match(pr.body, /## 追加した依存とその理由\n\nなし/);
   assert.equal(readFileSync(join(runDir, "pr-body.md"), "utf8"), pr.body);
 
+  // 承認判定：規則に当たらないので自動マージしてよい。PR に印を付けず、判定を本文と実行記録に残す
+  assert.match(result.stdout, /承認判定：自動マージしてよい/);
+  assert.match(pr.body, /### 承認判定\n\n判定：\*\*自動マージしてよい\*\*/);
+  assert.match(pr.body, /差分の大きさ：1 ファイル、2 行/);
+  assert.deepEqual(pr.labels, []);
+  assert.deepEqual(summary.approval, {
+    autoMerge: true,
+    hits: [],
+    changedFiles: 1,
+    changedLines: 2,
+  });
+
   // 利用者の作業ツリーは変わらない
   assert.equal(git(["status", "--porcelain"], user), userStatusBefore);
   assert.equal(readFileSync(join(user, "app", "src", "value.txt"), "utf8").trim(), "base");
@@ -344,7 +357,7 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
 test("2 回目で合格：①の落ちた理由を渡して同じ worktree で直させ、PR に各回の結果を載せる", () => {
   const s = scenario(
     "second-pass",
-    [issueOf(7, "value を直す")],
+    [issueOf(7, "value を直す", ["okloom", "example:app", "security"])],
     [
       worker("broken"),
       worker("ok", ["## やり直し（2 回目）", "command_failed", "check: value is broken"]),
@@ -388,7 +401,18 @@ test("2 回目で合格：①の落ちた理由を渡して同じ worktree で�
   assert.match(pr.body, /\| 2 \| 完了 `[0-9a-f]{7}` \| 合格 \| 合格 \| 合格 \|/);
   assert.match(pr.body, /2 回目で合格/);
   assert.equal(pr.headCommit, git(["rev-parse", "HEAD"], summary.worktree));
-  assert.deepEqual(s.issue(7)?.labels, ["okloom", "example:app"]);
+  assert.deepEqual(s.issue(7)?.labels, ["okloom", "example:app", "security"]);
+
+  // 承認判定：Issue のラベルの規則に当たるので人に回す。PR に印を付け、当たった規則を本文と実行記録に残す
+  assert.match(result.stdout, /承認判定：人に回す（issue_label）/);
+  assert.deepEqual(pr.labels, ["okloom:needs-review"]);
+  assert.match(pr.body, /判定：\*\*人に回す\*\*[\s\S]*- `issue_label`：[^\n]*\n {2}- `security`/);
+  assert.equal(summary.approval.autoMerge, false);
+  assert.deepEqual(
+    summary.approval.hits.map((hit: { rule: string }) => hit.rule),
+    ["issue_label"],
+  );
+  assert.ok(s.state().labels.some((label) => label.name === "okloom:needs-review"));
 });
 
 test("3 回不合格：①・③・② の理由を順に渡し、上限で Issue にラベルとまとめのコメントを付けて止まる", () => {
@@ -434,6 +458,8 @@ test("3 回不合格：①・③・② の理由を順に渡し、上限で Issu
   );
   assert.doesNotMatch(remoteBranches(), new RegExp(summary.branch));
   assert.equal(summary.pullRequest, null);
+  // 合格していないので承認判定はしない
+  assert.equal(summary.approval, null);
 });
 
 test("取り込める Issue がなければ、作業役を起動せずに終わる", () => {

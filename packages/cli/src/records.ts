@@ -95,6 +95,22 @@ export type AttemptRecord = {
   readonly feedback: string | null;
 };
 
+/**
+ * 承認判定の結果（approval.ts の ApprovalDecision を写したもの）。規則の種類は approval.ts が正本で、
+ * ここには文字列として写す
+ */
+export type ApprovalRecord = {
+  /** true なら自動マージしてよい。false なら人に回した */
+  readonly autoMerge: boolean;
+  readonly hits: readonly {
+    readonly rule: string;
+    readonly detail: string;
+    readonly items: readonly string[];
+  }[];
+  readonly changedFiles: number;
+  readonly changedLines: number;
+};
+
 /** 実行全体の要約（run.json、版 3） */
 export type RunRecord = {
   readonly version: typeof RUN_RECORD_VERSION;
@@ -118,6 +134,11 @@ export type RunRecord = {
   readonly commits: readonly string[];
   /** 作った PR の URL */
   readonly pullRequest: string | null;
+  /**
+   * 承認判定（M2 #56 で足した項目）。検証に合格して判定したときだけ入る。合格していない実行と、
+   * この項目を足す前の記録は null（読むときは、無ければ null とみなす）
+   */
+  readonly approval: ApprovalRecord | null;
 };
 
 /** Stop hook の判定 1 回分（plugin/lib/stop-hook.ts の StopHookEvent のうち、読む側が使う項目） */
@@ -327,6 +348,24 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
   };
 }
 
+function approvalOf(value: unknown, path: string): ApprovalRecord {
+  const a = objectAt(value, path);
+  return {
+    autoMerge: booleanAt(a, "autoMerge", path),
+    hits: arrayAt(a, "hits", path).map((hit, i) => {
+      const h = objectAt(hit, `${path}.hits[${i}]`);
+      const hp = `${path}.hits[${i}]`;
+      return {
+        rule: stringAt(h, "rule", hp),
+        detail: stringAt(h, "detail", hp),
+        items: stringsAt(h, "items", hp),
+      };
+    }),
+    changedFiles: integerAt(a, "changedFiles", path, 0),
+    changedLines: integerAt(a, "changedLines", path, 0),
+  };
+}
+
 /**
  * run.json の中身（JSON.parse 済み）を検証する。版が違うもの・形が崩れたものは、理由を返す。
  * 知らない項目は無視する（同じ版のうちに項目を足しても、古い読み手が読めるように）
@@ -369,7 +408,20 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
       attempts: arrayAt(r, "attempts", p).map((a, i) => attemptOf(a, `${p}.attempts[${i}]`)),
       commits: stringsAt(r, "commits", p),
       pullRequest: nullableStringAt(r, "pullRequest", p),
+      approval:
+        r.approval === undefined || r.approval === null
+          ? null
+          : approvalOf(r.approval, `${p}.approval`),
     };
+    if (
+      record.approval !== null &&
+      record.approval.autoMerge !== (record.approval.hits.length === 0)
+    ) {
+      return {
+        ok: false,
+        reason: "run.json の approval.autoMerge と、当たった規則（hits）が合いません",
+      };
+    }
     if ((record.finishedAt === null) !== (record.status === "running")) {
       return {
         ok: false,

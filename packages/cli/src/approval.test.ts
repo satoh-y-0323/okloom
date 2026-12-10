@@ -1,0 +1,201 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  type ApprovalInput,
+  dependencyFiles,
+  type FileChange,
+  formatApprovalReport,
+  judgeApproval,
+  parseNumstat,
+} from "./approval.ts";
+import type { ApprovalRules } from "./config.ts";
+
+const change = (path: string, added = 1, deleted = 0): FileChange => ({ path, added, deleted });
+
+const baseRules: ApprovalRules = {
+  maxChangedFiles: 5,
+  maxChangedLines: 100,
+  escalatePaths: [],
+  escalateLabels: [],
+};
+
+/** どの規則にも当たらない入力 */
+const clean: ApprovalInput = {
+  rules: baseRules,
+  projectDir: ".",
+  changes: [change("src/a.ts", 10, 2), change("src/a.test.ts", 20)],
+  issueLabels: ["okloom", "self"],
+  e2e: { passedCommands: 1, evidenceFiles: 2 },
+};
+
+const rulesOf = (input: ApprovalInput): string[] => judgeApproval(input).hits.map((h) => h.rule);
+
+test("どの規則にも当たらなければ、自動マージしてよい", () => {
+  assert.deepEqual(judgeApproval(clean), {
+    autoMerge: true,
+    hits: [],
+    changedFiles: 2,
+    changedLines: 32,
+  });
+});
+
+test("E2E の証拠がなければ、規則に関係なく人に回す", () => {
+  assert.deepEqual(rulesOf({ ...clean, e2e: { passedCommands: 1, evidenceFiles: 0 } }), [
+    "e2e_evidence_missing",
+  ]);
+  assert.deepEqual(rulesOf({ ...clean, e2e: { passedCommands: 0, evidenceFiles: 3 } }), [
+    "e2e_evidence_missing",
+  ]);
+});
+
+test("設定に approval がなければ、すべて人に回す", () => {
+  const decision = judgeApproval({ ...clean, rules: null });
+  assert.equal(decision.autoMerge, false);
+  assert.deepEqual(
+    decision.hits.map((h) => h.rule),
+    ["not_configured"],
+  );
+});
+
+test("触ったら人に回すパス：ディレクトリとファイルの形、大文字小文字の違いも当たる", () => {
+  const rules = { ...baseRules, escalatePaths: ["CLAUDE.md", "src/secret/"] };
+  const hit = judgeApproval({
+    ...clean,
+    rules,
+    changes: [change("claude.md"), change("src/secret/key.ts"), change("src/a.ts")],
+  }).hits;
+  assert.deepEqual(hit, [
+    {
+      rule: "escalate_path",
+      detail: "人に回すパス（approval.escalatePaths）のファイルを変えています",
+      items: ["claude.md", "src/secret/key.ts"],
+    },
+  ]);
+  assert.deepEqual(rulesOf({ ...clean, rules, changes: [change("src/secretary.ts")] }), []);
+});
+
+test("触ったら人に回すパスは、プロジェクトのディレクトリから見る", () => {
+  const input: ApprovalInput = {
+    ...clean,
+    projectDir: "examples/web-ts",
+    rules: { ...baseRules, escalatePaths: ["src/db/"] },
+    changes: [change("examples/web-ts/src/db/schema.ts"), change("examples/web-ts/src/ui.ts")],
+  };
+  const [hit] = judgeApproval(input).hits;
+  assert.equal(hit?.rule, "escalate_path");
+  assert.deepEqual(hit?.items, ["examples/web-ts/src/db/schema.ts"]);
+});
+
+test("プロジェクトのディレクトリの外を変えたら人に回す", () => {
+  const input: ApprovalInput = {
+    ...clean,
+    projectDir: "examples/web-ts",
+    changes: [change("examples/web-ts/src/a.ts"), change("README.md"), change("examples/web-tsx")],
+  };
+  const [hit] = judgeApproval(input).hits;
+  assert.equal(hit?.rule, "outside_project");
+  assert.deepEqual(hit?.items, ["README.md", "examples/web-tsx"]);
+  // ルートのプロジェクトなら外はない
+  assert.deepEqual(rulesOf({ ...input, projectDir: "." }), []);
+});
+
+test("依存の定義ファイルを変えたら、規則に書かなくても人に回す", () => {
+  const [hit] = judgeApproval({
+    ...clean,
+    changes: [change("src/a.ts"), change("packages/cli/package.json"), change("uv.lock")],
+  }).hits;
+  assert.equal(hit?.rule, "dependency_files");
+  assert.deepEqual(hit?.items, ["packages/cli/package.json", "uv.lock"]);
+  assert.deepEqual(
+    dependencyFiles(["a/package.json", "uv.lock", "x/requirements-dev.txt", "src/package.ts"]),
+    ["a/package.json", "uv.lock", "x/requirements-dev.txt"],
+  );
+});
+
+test("変わったファイルの数が上限を超えたら人に回す（上限ちょうどは通す）", () => {
+  const changes = Array.from({ length: 5 }, (_, i) => change(`src/f${i}.ts`));
+  assert.deepEqual(rulesOf({ ...clean, changes }), []);
+  const decision = judgeApproval({ ...clean, changes: [...changes, change("src/f5.ts")] });
+  assert.deepEqual(
+    decision.hits.map((h) => h.rule),
+    ["too_many_files"],
+  );
+  assert.match(decision.hits[0]?.detail ?? "", /6 個で、上限（approval\.maxChangedFiles）の 5 個/);
+});
+
+test("変わった行の数（足した行と消した行の合計）が上限を超えたら人に回す", () => {
+  assert.deepEqual(rulesOf({ ...clean, changes: [change("src/a.ts", 60, 40)] }), []);
+  const decision = judgeApproval({ ...clean, changes: [change("src/a.ts", 60, 41)] });
+  assert.deepEqual(
+    decision.hits.map((h) => h.rule),
+    ["too_many_lines"],
+  );
+  assert.equal(decision.changedLines, 101);
+  // バイナリ（行数 null）は行に数えず、ファイルには数える
+  const binary = judgeApproval({
+    ...clean,
+    changes: [{ path: "a.png", added: null, deleted: null }],
+  });
+  assert.equal(binary.changedLines, 0);
+  assert.equal(binary.changedFiles, 1);
+});
+
+test("Issue に人に回すラベルが付いていたら人に回す", () => {
+  const rules = { ...baseRules, escalateLabels: ["security", "okloom:review"] };
+  assert.deepEqual(rulesOf({ ...clean, rules }), []);
+  const [hit] = judgeApproval({
+    ...clean,
+    rules,
+    issueLabels: ["okloom", "security"],
+  }).hits;
+  assert.equal(hit?.rule, "issue_label");
+  assert.deepEqual(hit?.items, ["security"]);
+});
+
+test("当たった規則はすべて、決まった順に返す", () => {
+  const decision = judgeApproval({
+    rules: {
+      maxChangedFiles: 1,
+      maxChangedLines: 1,
+      escalatePaths: ["src/"],
+      escalateLabels: ["x"],
+    },
+    projectDir: "app",
+    changes: [change("app/src/a.ts", 5), change("app/package.json"), change("docs/a.md")],
+    issueLabels: ["x"],
+    e2e: { passedCommands: 0, evidenceFiles: 0 },
+  });
+  assert.equal(decision.autoMerge, false);
+  assert.deepEqual(
+    decision.hits.map((h) => h.rule),
+    [
+      "e2e_evidence_missing",
+      "outside_project",
+      "dependency_files",
+      "escalate_path",
+      "too_many_files",
+      "too_many_lines",
+      "issue_label",
+    ],
+  );
+});
+
+test("git diff --numstat -z の出力を読む（バイナリ・空白や日本語を含むパス）", () => {
+  assert.deepEqual(parseNumstat("3\t1\tsrc/a.ts\0-\t-\timg/a b.png\0" + "0\t2\tdocs/日本語.md\0"), [
+    { path: "src/a.ts", added: 3, deleted: 1 },
+    { path: "img/a b.png", added: null, deleted: null },
+    { path: "docs/日本語.md", added: 0, deleted: 2 },
+  ]);
+  assert.deepEqual(parseNumstat(""), []);
+  assert.throws(() => parseNumstat("x\ty\0"), /git diff --numstat の出力を読めません/);
+});
+
+test("PR に載せる文章に、判定と当たった規則・根拠・差分の大きさを書く", () => {
+  const text = formatApprovalReport(
+    judgeApproval({ ...clean, rules: { ...baseRules, escalatePaths: ["src/"] } }),
+  );
+  assert.match(text, /^### 承認判定\n\n判定：\*\*人に回す\*\*/);
+  assert.match(text, /- `escalate_path`：.*\n {2}- `src\/a\.ts`\n {2}- `src\/a\.test\.ts`/);
+  assert.match(text, /差分の大きさ：2 ファイル、32 行/);
+  assert.match(formatApprovalReport(judgeApproval(clean)), /判定：\*\*自動マージしてよい\*\*/);
+});

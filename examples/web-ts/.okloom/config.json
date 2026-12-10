@@ -17,5 +17,9 @@
     "biome.json"
   ],
   "issueLabels": ["okloom", "example:web-ts"],
-  "maxFailures": 3
+  "maxFailures": 3,
+  "approval": {
+    "maxChangedFiles": 10,
+    "maxChangedLines": 300
+  }
 }

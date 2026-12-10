@@ -12,6 +12,8 @@ import { spawnSync } from "node:child_process";
 export const LABEL_IN_PROGRESS = "okloom:in-progress";
 /** 人に回した印。Okloom はこのラベルの付いた Issue を拾わない。人が外すと、また拾う */
 export const LABEL_NEEDS_HUMAN = "okloom:needs-human";
+/** 承認判定（approval.ts）で人に回した PR の印。自動マージしない */
+export const LABEL_NEEDS_REVIEW = "okloom:needs-review";
 
 /** Okloom が使うラベル。無ければ作る */
 export const OKLOOM_LABELS: ReadonlyArray<{
@@ -21,6 +23,11 @@ export const OKLOOM_LABELS: ReadonlyArray<{
 }> = [
   { name: LABEL_IN_PROGRESS, color: "1d76db", description: "Okloom が取り込んで作業中" },
   { name: LABEL_NEEDS_HUMAN, color: "d93f0b", description: "Okloom が人に回した" },
+  {
+    name: LABEL_NEEDS_REVIEW,
+    color: "fbca04",
+    description: "Okloom の承認判定で人に回した PR（自動マージしない）",
+  },
 ];
 
 export type Issue = {
@@ -184,13 +191,15 @@ export class GitHub {
     this.#gh(["issue", "comment", String(issue), "--body-file", "-"], body);
   }
 
-  /** PR を作り、URL を返す。ブランチ（head）は先に push しておく */
+  /** PR を作り、URL を返す。ブランチ（head）は先に push しておく。ラベルは先に作っておく */
   createPullRequest(pr: {
     readonly base: string;
     readonly head: string;
     readonly title: string;
     readonly body: string;
+    readonly labels?: readonly string[];
   }): string {
+    const labelArgs = (pr.labels ?? []).flatMap((label) => ["--label", label]);
     const stdout = this.#gh(
       [
         "pr",
@@ -201,6 +210,7 @@ export class GitHub {
         pr.head,
         "--title",
         pr.title,
+        ...labelArgs,
         "--body-file",
         "-",
       ],

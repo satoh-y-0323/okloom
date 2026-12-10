@@ -26,6 +26,8 @@
     "packages/cli/src/evaluator.e2e.test.ts",
     "packages/cli/src/config.ts",
     "packages/cli/src/config.test.ts",
+    "packages/cli/src/approval.ts",
+    "packages/cli/src/approval.test.ts",
     "scripts/check-versions.ts",
     "scripts/check-versions.test.ts",
     "scripts/shared-files.test.ts",
@@ -46,5 +48,16 @@
     "LICENSE"
   ],
   "issueLabels": ["okloom", "self"],
-  "maxFailures": 3
+  "maxFailures": 3,
+  "approval": {
+    "maxChangedFiles": 15,
+    "maxChangedLines": 400,
+    "escalatePaths": [
+      "CLAUDE.md",
+      "plugin/",
+      "packages/cli/src/run.ts",
+      "packages/cli/src/claude.ts",
+      "packages/cli/src/github.ts"
+    ]
+  }
 }

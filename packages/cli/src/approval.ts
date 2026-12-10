@@ -1,0 +1,222 @@
+/**
+ * 承認判定：検証に合格した変更を、自動でマージしてよいか、人に回すかを決める（docs/decisions.md「M2 #56」）。
+ *
+ * 判定はエージェントではなく、このファイルの決定論の規則（エスカレーション規則）で行う。
+ * `judgeApproval` は入力（設定の規則・差分・Issue のラベル・E2E の結果）だけから決める純粋な関数で、
+ * git を読むのは呼ぶ側（run.ts）。実際のマージは #57 で行う。
+ *
+ * 次のどれかに当たったら人に回す。当たったものはすべて返す（最初の 1 つで止めない）。
+ * - 規則に関係なく：E2E の証拠がない、設定に規則（approval）がない、プロジェクトの外を変えた、
+ *   依存の定義ファイルを変えた
+ * - 設定の規則：触ったら人に回すパス、ファイル数・行数の上限、Issue のラベル
+ */
+import { type ApprovalRules, matchesAnyProtectedPattern, normalizeRelativePath } from "./config.ts";
+
+/** 依存の定義ファイル。変わっていれば人に回し、PR の「追加した依存」に挙げる */
+const DEPENDENCY_FILES =
+  /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|pyproject\.toml|uv\.lock|poetry\.lock|Pipfile(\.lock)?|requirements[^/]*\.txt|go\.mod|go\.sum|Cargo\.toml|Cargo\.lock|Gemfile(\.lock)?|composer\.(json|lock)|pom\.xml|build\.gradle(\.kts)?)$/;
+
+export function dependencyFiles(paths: readonly string[]): string[] {
+  return paths.filter((path) => DEPENDENCY_FILES.test(path));
+}
+
+/** 当たった規則の種類。並びは PR に載せる順 */
+export const APPROVAL_RULES = [
+  /** E2E のコマンドが合格していないか、証拠が 1 つもない。規則に関係なく人に回す */
+  "e2e_evidence_missing",
+  /** 設定に approval がない。何も書かなければ、すべて人に回す */
+  "not_configured",
+  /** プロジェクトのディレクトリの外のファイルを変えた */
+  "outside_project",
+  /** 依存の定義ファイル（package.json・lock ファイルなど）を変えた */
+  "dependency_files",
+  /** 設定の approval.escalatePaths に当たるファイルを変えた */
+  "escalate_path",
+  /** 変わったファイルの数が approval.maxChangedFiles を超えた */
+  "too_many_files",
+  /** 変わった行の数が approval.maxChangedLines を超えた */
+  "too_many_lines",
+  /** Issue に approval.escalateLabels のラベルが付いている */
+  "issue_label",
+] as const;
+export type ApprovalRule = (typeof APPROVAL_RULES)[number];
+
+/** 変わったファイル 1 つ。行数は git が数えられない（バイナリ）とき null */
+export type FileChange = {
+  /** リポジトリのルートからのパス（`/` 区切り） */
+  readonly path: string;
+  readonly added: number | null;
+  readonly deleted: number | null;
+};
+
+export type ApprovalInput = {
+  /** 設定の approval。null なら設定に書いていない */
+  readonly rules: ApprovalRules | null;
+  /** リポジトリのルートから見たプロジェクトのディレクトリ。ルートなら `.` */
+  readonly projectDir: string;
+  /** ベースから判定したコミットまでに変わったファイル */
+  readonly changes: readonly FileChange[];
+  /** Issue のラベル */
+  readonly issueLabels: readonly string[];
+  /** 検証ゲート ② の結果 */
+  readonly e2e: {
+    /** 終了コード 0 で終わった E2E のコマンドの数 */
+    readonly passedCommands: number;
+    /** 集めた証拠のファイルの数 */
+    readonly evidenceFiles: number;
+  };
+};
+
+/** 当たった規則 1 つと、その根拠 */
+export type ApprovalHit = {
+  readonly rule: ApprovalRule;
+  /** 人が読む根拠の 1 文 */
+  readonly detail: string;
+  /** 当たったファイルやラベル（なければ空） */
+  readonly items: readonly string[];
+};
+
+export type ApprovalDecision = {
+  /** true なら自動マージしてよい。false なら人に回す */
+  readonly autoMerge: boolean;
+  /** 当たった規則。autoMerge が true なら空 */
+  readonly hits: readonly ApprovalHit[];
+  readonly changedFiles: number;
+  readonly changedLines: number;
+};
+
+/** プロジェクトのディレクトリからのパス。外なら null */
+function pathInProject(projectDir: string, path: string): string | null {
+  if (projectDir === ".") return path;
+  const project = normalizeRelativePath(projectDir) ?? "";
+  const normalized = normalizeRelativePath(path) ?? "";
+  if (!normalized.startsWith(`${project}/`)) return null;
+  return path.split("/").slice(project.split("/").length).join("/");
+}
+
+/** 承認判定。入力だけから決める */
+export function judgeApproval(input: ApprovalInput): ApprovalDecision {
+  const { rules, changes } = input;
+  const hits: ApprovalHit[] = [];
+  const paths = changes.map((change) => change.path);
+  const changedLines = changes.reduce(
+    (sum, change) => sum + (change.added ?? 0) + (change.deleted ?? 0),
+    0,
+  );
+
+  if (input.e2e.passedCommands === 0 || input.e2e.evidenceFiles === 0) {
+    hits.push({
+      rule: "e2e_evidence_missing",
+      detail: `E2E の証拠がありません（合格した E2E のコマンド ${input.e2e.passedCommands} 個、証拠 ${input.e2e.evidenceFiles} 件）`,
+      items: [],
+    });
+  }
+  if (rules === null) {
+    hits.push({
+      rule: "not_configured",
+      detail:
+        "設定（.okloom/config.json）にエスカレーション規則（approval）がないので、すべて人に回します",
+      items: [],
+    });
+  }
+  const outside = paths.filter((path) => pathInProject(input.projectDir, path) === null);
+  if (outside.length > 0) {
+    hits.push({
+      rule: "outside_project",
+      detail: `プロジェクトのディレクトリ（${input.projectDir}）の外のファイルを変えています`,
+      items: outside,
+    });
+  }
+  const deps = dependencyFiles(paths);
+  if (deps.length > 0) {
+    hits.push({
+      rule: "dependency_files",
+      detail:
+        "依存の定義ファイルを変えています（何を足したか・なぜかは Okloom には判定できません）",
+      items: deps,
+    });
+  }
+  if (rules !== null) {
+    const escalated = paths.filter((path) => {
+      const inProject = pathInProject(input.projectDir, path);
+      return inProject !== null && matchesAnyProtectedPattern(rules.escalatePaths, inProject);
+    });
+    if (escalated.length > 0) {
+      hits.push({
+        rule: "escalate_path",
+        detail: "人に回すパス（approval.escalatePaths）のファイルを変えています",
+        items: escalated,
+      });
+    }
+    if (changes.length > rules.maxChangedFiles) {
+      hits.push({
+        rule: "too_many_files",
+        detail: `変わったファイルが ${changes.length} 個で、上限（approval.maxChangedFiles）の ${rules.maxChangedFiles} 個を超えています`,
+        items: [],
+      });
+    }
+    if (changedLines > rules.maxChangedLines) {
+      hits.push({
+        rule: "too_many_lines",
+        detail: `変わった行が ${changedLines} 行で、上限（approval.maxChangedLines）の ${rules.maxChangedLines} 行を超えています`,
+        items: [],
+      });
+    }
+    const labels = input.issueLabels.filter((label) => rules.escalateLabels.includes(label));
+    if (labels.length > 0) {
+      hits.push({
+        rule: "issue_label",
+        detail: "Issue に人に回すラベル（approval.escalateLabels）が付いています",
+        items: labels,
+      });
+    }
+  }
+  return { autoMerge: hits.length === 0, hits, changedFiles: changes.length, changedLines };
+}
+
+/**
+ * `git diff --numstat -z --no-renames` の出力を読む。1 ファイルにつき `<足した行>\t<消した行>\t<パス>\0`。
+ * バイナリは行数が `-`。名前の変更は、消したファイルと足したファイルの 2 つとして数える（--no-renames）
+ */
+export function parseNumstat(output: string): FileChange[] {
+  const changes: FileChange[] = [];
+  for (const entry of output.split("\0")) {
+    if (entry.trim() === "") continue;
+    const match = /^(-|\d+)\t(-|\d+)\t(.+)$/s.exec(entry.replace(/^\n/, ""));
+    if (match === null) {
+      throw new Error(`git diff --numstat の出力を読めません: ${JSON.stringify(entry)}`);
+    }
+    const count = (value: string | undefined): number | null =>
+      value === undefined || value === "-" ? null : Number(value);
+    changes.push({ path: match[3] ?? "", added: count(match[1]), deleted: count(match[2]) });
+  }
+  return changes;
+}
+
+const ITEMS_SHOWN = 20;
+
+/** PR の本文に載せる、判定とその根拠 */
+export function formatApprovalReport(decision: ApprovalDecision): string {
+  const lines = [
+    "### 承認判定",
+    "",
+    decision.autoMerge
+      ? "判定：**自動マージしてよい**（エスカレーション規則のどれにも当たりませんでした）"
+      : "判定：**人に回す**（次のエスカレーション規則に当たりました）",
+    "",
+  ];
+  for (const hit of decision.hits) {
+    lines.push(`- \`${hit.rule}\`：${hit.detail}`);
+    for (const item of hit.items.slice(0, ITEMS_SHOWN)) {
+      lines.push(`  - \`${item}\``);
+    }
+    if (hit.items.length > ITEMS_SHOWN) {
+      lines.push(`  - ほか ${hit.items.length - ITEMS_SHOWN} 件`);
+    }
+  }
+  if (decision.hits.length > 0) lines.push("");
+  lines.push(
+    `差分の大きさ：${decision.changedFiles} ファイル、${decision.changedLines} 行（足した行と消した行の合計）`,
+  );
+  return lines.join("\n");
+}

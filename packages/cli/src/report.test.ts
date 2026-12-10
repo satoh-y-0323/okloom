@@ -6,7 +6,6 @@ import type { EvaluationResult } from "./evaluator.ts";
 import type { GateResult } from "./gate.ts";
 import type { AttemptRecord } from "./records.ts";
 import {
-  dependencyFiles,
   formatHandOffComment,
   formatPullRequestBody,
   PR_BODY_MAX_CHARS,
@@ -153,6 +152,18 @@ const input = {
   workerSummary: "並べ替えを足しました",
   commits: [`${"2".repeat(40)} 並べ替えを足す`],
   changedFiles: ["app/src/sort.ts", "app/package.json"],
+  approval: {
+    autoMerge: false,
+    hits: [
+      {
+        rule: "dependency_files" as const,
+        detail: "依存の定義ファイルを変えています",
+        items: ["app/package.json"],
+      },
+    ],
+    changedFiles: 2,
+    changedLines: 40,
+  },
 };
 
 test("PR の本文は PR テンプレートの見出しの順に並び、Issue・証拠・判定・各回の結果を載せる", () => {
@@ -183,16 +194,24 @@ test("PR の本文は PR テンプレートの見出しの順に並び、Issue�
   assert.match(body, /\$1\.75/);
   assert.match(body, /- `app\/package\.json`/);
   assert.match(body, /- `2222222` 並べ替えを足す/);
+  // 承認判定は「何で検証したか」の中に、判定と根拠を載せる
+  assert.match(
+    body,
+    /### 承認判定\n\n判定：\*\*人に回す\*\*.*\n\n- `dependency_files`：依存の定義ファイルを変えています\n {2}- `app\/package\.json`\n\n差分の大きさ：2 ファイル、40 行/,
+  );
+  assert.ok(body.indexOf("### 承認判定") > body.indexOf("## 何で検証したか（証拠）"));
+  assert.ok(body.indexOf("### 承認判定") < body.indexOf("## 追加した依存とその理由"));
   assert.equal(pullRequestTitle(input.issue), "並べ替え (#12)");
 });
 
 test("依存の定義ファイルが変わっていなければ、追加した依存は「なし」", () => {
-  const body = formatPullRequestBody({ ...input, changedFiles: ["app/src/sort.ts"] });
+  const body = formatPullRequestBody({
+    ...input,
+    changedFiles: ["app/src/sort.ts"],
+    approval: { autoMerge: true, hits: [], changedFiles: 1, changedLines: 3 },
+  });
   assert.match(body, /## 追加した依存とその理由\n\nなし/);
-  assert.deepEqual(
-    dependencyFiles(["a/package.json", "uv.lock", "x/requirements-dev.txt", "src/package.ts"]),
-    ["a/package.json", "uv.lock", "x/requirements-dev.txt"],
-  );
+  assert.match(body, /判定：\*\*自動マージしてよい\*\*/);
 });
 
 test("作業役の応答や証拠が多くても、本文は GitHub の上限に収まる", () => {
