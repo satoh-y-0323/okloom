@@ -3,15 +3,17 @@
  *
  * 1. リモートのベースブランチを fetch し、ベースのコミットを確定する。設定はそのコミットから読む
  * 2. 設定のラベルがすべて付いた、開いている Issue を番号の小さい順に見る。取り込み中・人に回した
- *    印の付いたものと、Okloom の PR が開いているものは飛ばす。見出しの足りない Issue は、理由を
- *    コメントして人に回す
+ *    印の付いたものと、Okloom の PR が開いているものは飛ばす。題名か本文を書き込み権限のない人が
+ *    書いた Issue（trust.ts）と、見出しの足りない Issue は、理由をコメントして人に回す。作業役と
+ *    評価役には、権限を確かめたときに読んだ題名と本文を渡す
  * 3. 取り込み中の印を付け、ベースのコミットから新しいブランチと worktree を作る
  * 4. 作業役を `claude -p` で起動し、終わるまで待つ。作業役はコミットまで行う
  * 5. 検証ゲート ①②（gate.ts）、合格なら ③ 評価役（evaluator.ts）で判定する
  * 6. 不合格なら、落ちた理由を渡して同じ worktree で作業役を新しく起動し直す（4 に戻る）。
  *    不合格が設定の maxFailures 回に達したか、作業役には直せない理由で止まったら、各回の理由を
  *    Issue にコメントして人に回す
- * 7. 合格したら、承認判定（approval.ts）で自動マージしてよいか人に回すかを決め、判定したコミットを
+ * 7. 合格したら、Issue を読み直して取り込んだ後に変わっていないかを確かめ、承認判定（approval.ts）で
+ *    自動マージしてよいか人に回すかを決め、判定したコミットを
  *    push して、判定と根拠を本文に載せた PR を作る。人に回すなら PR にラベルを付ける。取り込み中の印を外す
  * 8. 自動マージしてよい PR は、1 件ずつ、最新のベースと合わせて ①② をもう一度回してからマージし、
  *    マージ後のベースブランチでも ①② を回す（merge.ts）。`--no-merge` なら PR を作るところで止める
@@ -58,6 +60,16 @@ import {
   writeRunRecord,
 } from "./records.ts";
 import { formatHandOffComment, formatPullRequestBody, pullRequestTitle } from "./report.ts";
+import {
+  formatRejected,
+  issueDigest,
+  issueWriters,
+  judgeIssue,
+  type Permission,
+  readIssueEdit,
+  readPermissions,
+  untrustedIssueComment,
+} from "./trust.ts";
 
 /** 作業役のエージェント定義（プラグイン okloom の agents/worker.md） */
 export const WORKER_AGENT = "okloom:worker";
@@ -80,6 +92,8 @@ export const RUN_HELP = `使い方: okloom run [オプション]
 
 設定（.okloom/config.json）のラベルがすべて付いた Issue を 1 件取り込み、worktree で作業役に
 実装させる。検証（①型・lint・テスト ②E2E ③評価役）に合格したら push して PR を作る。
+題名か本文を書き込み権限のない人が書いた Issue は、ラベルが付いていても取り込まず、理由を
+コメントして ${LABEL_NEEDS_HUMAN} を付ける。
 PR には承認判定（設定の approval の規則で、自動マージしてよいか人に回すか）を載せ、人に回す
 ものには ${LABEL_NEEDS_REVIEW} ラベルを付ける。自動マージしてよい PR は、ほかの実行と重ならない
 よう 1 件ずつ、最新のベースブランチを取り込んで ①② をもう一度回し、GitHub のチェックを待ってから
@@ -200,9 +214,17 @@ class RunLog {
   }
 }
 
-type Picked = { readonly issue: Issue; readonly sections: IssueSections };
+type Picked = {
+  readonly issue: Issue;
+  readonly sections: IssueSections;
+  /** 権限を確かめたときの題名と本文の指紋（trust.ts の issueDigest） */
+  readonly digest: string;
+};
 
-/** Issue を選んで取り込み中の印を付ける。見出しの足りない Issue は人に回す */
+/**
+ * Issue を選んで取り込み中の印を付ける。書き込み権限のない人が書いた Issue と、見出しの足りない
+ * Issue は人に回す。返す Issue の題名と本文は、権限を確かめたときに読んだもの
+ */
 function pickIssue(github: GitHub, config: OkloomConfig, output: Output): Picked | undefined {
   const issues = github.listOpenIssues(config.issueLabels);
   const heads = issues.length === 0 ? [] : github.listOpenPullRequestHeads();
@@ -211,7 +233,21 @@ function pickIssue(github: GitHub, config: OkloomConfig, output: Output): Picked
     return undefined;
   }
   github.ensureLabels();
-  for (const issue of candidates) {
+  const permissions = new Map<string, Permission>();
+  for (const listed of candidates) {
+    // 入力の安全対策（decisions.md M2 #58）：書き手を読み、全員の権限を確かめる
+    const content = github.issueContent(listed.number);
+    if (content.state !== "OPEN") continue;
+    const trust = judgeIssue(content, readPermissions(github, issueWriters(content), permissions));
+    if (!trust.accepted) {
+      github.comment(listed.number, untrustedIssueComment(trust.rejected, LABEL_NEEDS_HUMAN));
+      github.editLabels(listed.number, { add: [LABEL_NEEDS_HUMAN] });
+      output.stdout(
+        `Issue #${listed.number} は書き込み権限のない人が書いているので取り込まず、人に回しました（${formatRejected(trust.rejected).join("、")}）\n`,
+      );
+      continue;
+    }
+    const issue: Issue = { ...listed, title: content.title, body: content.body, url: content.url };
     const parsed = parseIssueBody(issue.body);
     if (!parsed.ok) {
       github.comment(issue.number, missingHeadingsComment(parsed.missing));
@@ -222,7 +258,7 @@ function pickIssue(github: GitHub, config: OkloomConfig, output: Output): Picked
       continue;
     }
     github.editLabels(issue.number, { add: [LABEL_IN_PROGRESS] });
-    return { issue, sections: parsed.sections };
+    return { issue, sections: parsed.sections, digest: issueDigest(content) };
   }
   return undefined;
 }
@@ -279,7 +315,7 @@ async function execute(
     output.stdout(`取り込む Issue はありません（ラベル: ${config.issueLabels.join(", ")}）\n`);
     return 0;
   }
-  const { issue, sections } = picked;
+  const { issue, sections, digest } = picked;
 
   const runId = newRunId();
   const stateDir = repoStateDir(env, repoRoot);
@@ -353,6 +389,7 @@ async function execute(
     return await attemptLoop({
       issue,
       sections,
+      digest,
       config,
       projectDir,
       baseCommit,
@@ -381,6 +418,7 @@ async function execute(
 type LoopContext = {
   readonly issue: Issue;
   readonly sections: IssueSections;
+  readonly digest: string;
   readonly config: OkloomConfig;
   readonly projectDir: string;
   readonly baseCommit: string;
@@ -554,6 +592,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
           merge: context.merge,
           timing: context.timing,
           issueLabels: issue.labels,
+          issueDigest: context.digest,
           github,
           output,
           log,
@@ -604,6 +643,8 @@ type PullRequestContext = {
   readonly merge: boolean;
   readonly timing: MergeTiming;
   readonly issueLabels: readonly string[];
+  /** 取り込んだときの Issue の題名と本文の指紋 */
+  readonly issueDigest: string;
   readonly github: GitHub;
   readonly output: Output;
   readonly log: RunLog;
@@ -636,6 +677,8 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     projectDir: context.projectDir,
     changes,
     issueLabels: context.issueLabels,
+    // 取り込んだ後に Issue が書き換えられていれば人に回す（decisions.md M2 #58）
+    issueEdit: readIssueEdit(github, summary.issue.number, context.issueDigest),
     e2e,
   });
   log.update({ approval });
@@ -693,6 +736,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       branch,
       headCommit,
       issueNumber: summary.issue.number,
+      issueDigest: context.issueDigest,
       pullRequest,
       runDir,
       e2e,

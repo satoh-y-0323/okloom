@@ -31,6 +31,8 @@
     "packages/cli/src/merge.ts",
     "packages/cli/src/merge.test.ts",
     "packages/cli/src/merge.e2e.test.ts",
+    "packages/cli/src/trust.ts",
+    "packages/cli/src/trust.test.ts",
     "scripts/check-versions.ts",
     "scripts/check-versions.test.ts",
     "scripts/shared-files.test.ts",

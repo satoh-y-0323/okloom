@@ -1,4 +1,5 @@
-// Bash と PowerShell のコマンドの文字列から、ファイルを書き換えうるパス（書き込み先）を取り出す。PreToolUse hook が使う。
+// Bash と PowerShell のコマンドの文字列から、ファイルを書き換えうるパス（書き込み先）と、動かすコマンドの名前と引数を
+// 取り出す。PreToolUse hook が使う（コマンドは、作業役に許さないコマンドの判定に使う。docs/decisions.md の M2 #58）。
 //
 // シェルを動かさずに字句だけを見るので、判定できる範囲には限りがある（docs/decisions.md の M1 #27）。
 // 見るもの：リダイレクト、ファイルを書き換える代表的なコマンド（rm・mv・cp・sed -i・tee・git rm など）、
@@ -24,6 +25,12 @@ export type WriteTarget = {
    * 守る場所の中を指すときだけ止め、守る場所を含むディレクトリ（`"/"`・`"."` など）では止めない。
    */
   readonly candidate?: true;
+};
+
+/** 動かすコマンド 1 つ（前に付くラッパーを外したもの）。名前は小文字で、パスと `.exe` などを落とす。 */
+export type CommandUse = {
+  readonly name: string;
+  readonly args: readonly string[];
 };
 
 export type AnalyzeOptions = {
@@ -528,7 +535,7 @@ const WRAPPERS = new Set([
 ]);
 
 /** -e・-c などでコードを文字列で受け取るインタープリター。 */
-const INTERPRETERS = new Set([
+export const INTERPRETERS: ReadonlySet<string> = new Set([
   "node",
   "nodejs",
   "deno",
@@ -542,8 +549,8 @@ const INTERPRETERS = new Set([
   "osascript",
 ]);
 
-const SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "busybox"]);
-const POWERSHELLS = new Set(["pwsh", "powershell"]);
+export const SHELLS: ReadonlySet<string> = new Set(["bash", "sh", "zsh", "dash", "ksh", "busybox"]);
+export const POWERSHELLS: ReadonlySet<string> = new Set(["pwsh", "powershell"]);
 
 function commandName(word: string): string {
   const base = word.replaceAll("\\", "/").split("/").pop() ?? word;
@@ -575,6 +582,7 @@ type Context = {
   cwd: string;
   readonly options: AnalyzeOptions;
   readonly targets: WriteTarget[];
+  readonly commands: CommandUse[];
   readonly depth: number;
 };
 
@@ -650,6 +658,7 @@ function analyzeCommand(command: SimpleCommand, context: Context, powershell: bo
   }
   const name = commandName(words[k] as string);
   const args = words.slice(k + 1);
+  context.commands.push({ name, args });
   const isPowerShellCmd = powershell || name.includes("-");
   const operands = () => operandsOf(args, isPowerShellCmd);
 
@@ -758,15 +767,13 @@ function analyzeInterpreter(
     addCodeStrings(context, heredoc.body, `${name} の heredoc`);
 }
 
-function analyzeGit(args: readonly string[], context: Context): void {
-  let cwd = context.cwd;
+/** git のサブコマンドの位置（前に付くオプション `-C <dir>`・`-c <設定>` などを飛ばす）。 */
+export function gitSubcommandIndex(args: readonly string[]): number {
   let k = 0;
   while (k < args.length && (args[k] as string).startsWith("-")) {
     const arg = args[k] as string;
-    if (arg === "-C") {
-      cwd = resolveLike(cwd, localPath(args[k + 1] ?? "", context.options));
-      k += 2;
-    } else if (
+    if (
+      arg === "-C" ||
       arg === "-c" ||
       arg === "--git-dir" ||
       arg === "--work-tree" ||
@@ -774,6 +781,15 @@ function analyzeGit(args: readonly string[], context: Context): void {
     )
       k += 2;
     else k++;
+  }
+  return k;
+}
+
+function analyzeGit(args: readonly string[], context: Context): void {
+  let cwd = context.cwd;
+  const k = gitSubcommandIndex(args);
+  for (let j = 0; j < k; j++) {
+    if (args[j] === "-C") cwd = resolveLike(cwd, localPath(args[j + 1] ?? "", context.options));
   }
   const sub = args[k];
   const rest = args.slice(k + 1);
@@ -858,18 +874,31 @@ function analyzeScript(script: string, context: Context, powershell: boolean): v
   }
 }
 
+export type ShellAnalysis = {
+  readonly targets: WriteTarget[];
+  /** 動かすコマンド（入れ子の bash -c・$(...)・pwsh -c などの中も含む） */
+  readonly commands: CommandUse[];
+};
+
+/** シェルのコマンドの文字列から、書き込み先と動かすコマンドを取り出す。 */
+export function analyzeShell(
+  command: string,
+  options: AnalyzeOptions,
+  powershell: boolean,
+): ShellAnalysis {
+  const context: Context = { cwd: options.cwd, options, targets: [], commands: [], depth: 0 };
+  analyzeScript(command, context, powershell);
+  return { targets: context.targets, commands: context.commands };
+}
+
 /** Bash のコマンドの文字列から、書き込み先を取り出す。 */
 export function analyzeBash(command: string, options: AnalyzeOptions): WriteTarget[] {
-  const context: Context = { cwd: options.cwd, options, targets: [], depth: 0 };
-  analyzeScript(command, context, false);
-  return context.targets;
+  return analyzeShell(command, options, false).targets;
 }
 
 /** PowerShell のコマンドの文字列から、書き込み先を取り出す。 */
 export function analyzePowerShell(command: string, options: AnalyzeOptions): WriteTarget[] {
-  const context: Context = { cwd: options.cwd, options, targets: [], depth: 0 };
-  analyzeScript(command, context, true);
-  return context.targets;
+  return analyzeShell(command, options, true).targets;
 }
 
 /** パスにワイルドカードか、展開できない部分があるか。 */

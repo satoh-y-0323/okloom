@@ -11,6 +11,12 @@
  * それ以外は終了コード 2 で止まる（テストが、想定していない操作に気づける）。
  *   gh issue list --state open --limit <n> [--label <l>]... --json <fields>
  *   gh issue edit <番号> [--add-label <a,b>] [--remove-label <c>]
+ *   gh repo view [<o/r>] --json nameWithOwner（example/repo か、指定したもの）
+ *   gh api graphql -f query=<Issue の題名・本文・書き手の問い合わせ> -F owner=<o> -F name=<n> -F number=<番号>
+ *     （Issue の author・bodyEditors・titleEditors から、本物と同じ形で返す。問い合わせの中身は読まない）
+ *   gh api repos/<o>/<r>/collaborators/<ログイン名>/permission
+ *     （状態の permissions に従う。無ければ maintainer は admin、ほかは read（公開リポジトリの
+ *       collaborator でない人）。値が null なら本物と同じく HTTP 404）
  *   gh issue comment <番号> --body-file -
  *   gh label create <名前> [--color <c>] [--description <d>] [--force]
  *   gh pr list --state open --limit <n> --json headRefName
@@ -28,6 +34,8 @@
  *     （origin の bare リポジトリで squash のコミットを作り、ベースのブランチを進める。本文の
  *       `Closes #<番号>` の Issue を閉じる。状態の raceBeforeMerge があれば、先にベースをそこへ進める）
  *
+ * 状態の issueEdits で、ほかの人が Issue の題名や本文を書き換えたことにできる（取り込んだ後の書き換えの試験）。
+ *
  * origin は手元の bare リポジトリ（パス）であること。状態の読み書きは、同時に動く複数のランナーから
  * 呼ばれても壊れないよう、状態の隣の <状態>.lock で 1 つずつにする。
  *
@@ -36,10 +44,19 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
+/** Issue の書き手。文字列ならその名前の人（User） */
+export type FakeGhActor = string | { readonly login: string | null; readonly type: string };
+
 export type FakeGhIssue = {
   readonly number: number;
-  readonly title: string;
-  readonly body: string;
+  title: string;
+  body: string;
+  /** 作った人。既定は "maintainer" */
+  author?: FakeGhActor | null;
+  /** 本文を書き換えた人（古い順） */
+  bodyEditors?: FakeGhActor[];
+  /** 題名を変えた人（古い順） */
+  titleEditors?: FakeGhActor[];
   /** 既定は "OPEN" */
   state?: "OPEN" | "CLOSED";
   labels: string[];
@@ -72,7 +89,22 @@ export type FakeGhPullRequest = {
   mergeCommit?: string;
 };
 
+/**
+ * ほかの人が Issue を書き換える（取り込んだ後の書き換えの試験）。on のコマンド（`pr create`・`pr view`・
+ * `issue edit` など、gh の最初の 2 語）が最初に呼ばれた後に当て、使ったら消す
+ */
+export type FakeGhIssueEdit = {
+  readonly on: string;
+  readonly issue: number;
+  readonly title?: string;
+  readonly body?: string;
+  readonly editor: FakeGhActor;
+};
+
 export type FakeGhState = {
+  issueEdits?: FakeGhIssueEdit[];
+  /** ログイン名ごとのリポジトリへの権限。null なら、そういうユーザーはいない（HTTP 404） */
+  permissions?: Record<string, "admin" | "write" | "read" | null>;
   /** 本物と同じく、ここにないラベルを Issue に付けようとすると失敗する */
   labels: Array<{ name: string; color?: string; description?: string }>;
   issues: FakeGhIssue[];
@@ -191,11 +223,82 @@ function main(): void {
   withStateLock(statePath, () => handle(statePath));
 }
 
+function actorJson(actor: FakeGhActor | null): unknown {
+  if (actor === null) return null;
+  return typeof actor === "string"
+    ? { __typename: "User", login: actor }
+    : { __typename: actor.type, login: actor.login };
+}
+
+/** gh api（graphql と collaborators の権限だけ） */
+function handleApi(state: FakeGhState, args: readonly string[]): void {
+  const [endpoint, ...rest] = args;
+  if (endpoint === "graphql") {
+    const fields = new Map<string, string>();
+    for (let i = 0; i < rest.length; i += 2) {
+      if (rest[i] !== "-f" && rest[i] !== "-F") fail(`gh api graphql の引数が違います: ${rest[i]}`);
+      const [key = "", ...value] = (rest[i + 1] ?? "").split("=");
+      fields.set(key, value.join("="));
+    }
+    if (!(fields.get("query") ?? "").includes("userContentEdits")) {
+      fail("gh api graphql は Issue の書き手の問い合わせだけに対応しています");
+    }
+    const issue = findIssue(state, fields.get("number"));
+    const edits = (issue.bodyEditors ?? []).map((editor) => ({ editor: actorJson(editor) }));
+    const renames = (issue.titleEditors ?? []).map((actor) => ({ actor: actorJson(actor) }));
+    process.stdout.write(
+      `${JSON.stringify({
+        data: {
+          repository: {
+            issue: {
+              number: issue.number,
+              title: issue.title,
+              body: issue.body,
+              url: `https://github.com/example/repo/issues/${issue.number}`,
+              state: issue.state ?? "OPEN",
+              author: actorJson(issue.author === undefined ? "maintainer" : issue.author),
+              userContentEdits: { totalCount: edits.length, nodes: edits },
+              timelineItems: { totalCount: renames.length, nodes: renames },
+            },
+          },
+        },
+      })}\n`,
+    );
+    return;
+  }
+  const match = /^repos\/[^/]+\/[^/]+\/collaborators\/([^/]+)\/permission$/.exec(endpoint ?? "");
+  if (match === null || rest.length > 0) fail(`対応していない gh api です: ${args.join(" ")}`);
+  const login = match[1] ?? "";
+  const permissions = state.permissions ?? {};
+  const permission =
+    login in permissions ? permissions[login] : login === "maintainer" ? "admin" : "read";
+  if (permission === null || permission === undefined) {
+    process.stdout.write(`{"message":"${login} is not a user","status":"404"}`);
+    process.stderr.write(`gh: ${login} is not a user (HTTP 404)\n`);
+    process.exit(1);
+  }
+  process.stdout.write(
+    `${JSON.stringify({ permission, role_name: permission, user: { login } })}\n`,
+  );
+}
+
 function handle(statePath: string): void {
   const args = process.argv.slice(2);
   appendFileSync(`${statePath}.calls.jsonl`, `${JSON.stringify({ args, cwd: process.cwd() })}\n`);
   const state = JSON.parse(readFileSync(statePath, "utf8")) as FakeGhState;
   const [group, command, ...rest] = args;
+  if (group === "api") {
+    handleApi(state, args.slice(1));
+    return;
+  }
+  if (group === "repo" && command === "view") {
+    const json = rest.indexOf("--json");
+    if (rest[json + 1] !== "nameWithOwner")
+      fail("gh repo view は --json nameWithOwner だけに対応しています");
+    const repo = rest.find((arg, i) => i !== json && i !== json + 1) ?? "example/repo";
+    process.stdout.write(`${JSON.stringify({ nameWithOwner: repo })}\n`);
+    return;
+  }
   const { positional, named } = options(rest);
   const one = (name: string): string | undefined => named.get(name)?.at(-1);
 
@@ -425,6 +528,19 @@ function handle(statePath: string): void {
     state.labels = [...state.labels.filter((l) => l.name !== name), label];
   } else {
     fail(`対応していないコマンドです: ${args.join(" ")}`);
+  }
+  const edit = (state.issueEdits ?? []).find((e) => e.on === `${group} ${command}`);
+  if (edit !== undefined) {
+    state.issueEdits = (state.issueEdits ?? []).filter((e) => e !== edit);
+    const issue = findIssue(state, String(edit.issue));
+    if (edit.title !== undefined) {
+      issue.title = edit.title;
+      issue.titleEditors = [...(issue.titleEditors ?? []), edit.editor];
+    }
+    if (edit.body !== undefined) {
+      issue.body = edit.body;
+      issue.bodyEditors = [...(issue.bodyEditors ?? []), edit.editor];
+    }
   }
   writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
 }

@@ -25,6 +25,7 @@ const clean: ApprovalInput = {
   projectDir: ".",
   changes: [change("src/a.ts", 10, 2), change("src/a.test.ts", 20)],
   issueLabels: ["okloom", "self"],
+  issueEdit: null,
   e2e: { passedCommands: 1, evidenceFiles: 2 },
 };
 
@@ -163,6 +164,7 @@ test("当たった規則はすべて、決まった順に返す", () => {
     projectDir: "app",
     changes: [change("app/src/a.ts", 5), change("app/package.json"), change("docs/a.md")],
     issueLabels: ["x"],
+    issueEdit: { untrusted: [] },
     e2e: { passedCommands: 0, evidenceFiles: 0 },
   });
   assert.equal(decision.autoMerge, false);
@@ -176,8 +178,27 @@ test("当たった規則はすべて、決まった順に返す", () => {
       "too_many_files",
       "too_many_lines",
       "issue_label",
+      "issue_edited",
     ],
   );
+});
+
+test("取り込んだ後に Issue の題名か本文が変わっていたら、規則に関係なく人に回す（M2 #58）", () => {
+  const edited = judgeApproval({ ...clean, issueEdit: { untrusted: [] } });
+  assert.equal(edited.autoMerge, false);
+  assert.equal(edited.hits[0]?.rule, "issue_edited");
+  assert.match(edited.hits[0]?.detail ?? "", /取り込んだ後に Issue の題名か本文が変わりました/);
+  const untrusted = judgeApproval({
+    ...clean,
+    rules: null,
+    issueEdit: { untrusted: ["Issue の本文を書き換えた人 someone：権限なし"] },
+  });
+  assert.deepEqual(
+    untrusted.hits.map((hit) => hit.rule),
+    ["not_configured", "issue_edited"],
+  );
+  assert.match(untrusted.hits[1]?.detail ?? "", /書き込み権限のない人が/);
+  assert.deepEqual(untrusted.hits[1]?.items, ["Issue の本文を書き換えた人 someone：権限なし"]);
 });
 
 test("git diff --numstat -z の出力を読む（バイナリ・空白や日本語を含むパス）", () => {
