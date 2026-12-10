@@ -6,7 +6,7 @@
 // - 設定（ベースのコミットから読む）の protectedPaths。`.okloom/` と `.claude/` は常に入る（config.ts）
 // - リポジトリのルートから見た REPO_PROTECTED_PATHS（`.github/workflows/`・`.claude/`）
 // - git の管理領域（`.git`、worktree の git ディレクトリ、共通ディレクトリ。hook の記録もここにある）
-// - プラグイン自身、利用者の Claude Code の設定（`~/.claude`、CLAUDE_CONFIG_DIR）、ランナーの実行記録（`~/.okloom/repos/*/runs`）
+// - プラグイン自身、利用者の Claude Code の設定（`~/.claude`、CLAUDE_CONFIG_DIR）、M1 のランナーの実行記録（`~/.okloom/repos/*/runs`。M2 #54 からは git の管理領域に書く）
 // パスは絶対パスにして比べる。`..` を畳み、シンボリックリンクと Windows の短い名前は realpath で実体に直し、
 // 区切り文字と大文字小文字の違いは問わない。書き込み先が守る場所の中か、守る場所を含むディレクトリ（rm -rf の親など）なら止める。
 // 止めたときは記録（hook-common.ts の stateDirOf の下の pre-tool-use-hook.jsonl）に残す。止める回数に上限は設けない。
@@ -232,7 +232,7 @@ function placesOf(startDir: string, worker: WorkerEnv, env: Env, home: string): 
     .map((line) => line.trim())
     .filter((line) => line !== "");
   for (const dir of [join(repoRoot, ".git"), ...gitDirs]) {
-    addArea(areas, dir, "git の管理領域（履歴・設定と、Okloom の hook の記録）");
+    addArea(areas, dir, "git の管理領域（履歴・設定と、Okloom の実行記録）");
   }
 
   const outside: [string | undefined, string][] = [
@@ -241,7 +241,7 @@ function placesOf(startDir: string, worker: WorkerEnv, env: Env, home: string): 
     [env.CLAUDE_CONFIG_DIR, "利用者の Claude Code の設定（CLAUDE_CONFIG_DIR）"],
     [
       join(env.OKLOOM_HOME || join(home, ".okloom"), "repos", "*", "runs"),
-      "Okloom のランナーの実行記録",
+      "Okloom の M1 の実行記録（M2 #54 からは git の管理領域に書く）",
     ],
   ];
   const repoSegments = segmentsOf(realAbsolute(lexicalAbsolute(repoRoot, "/")));

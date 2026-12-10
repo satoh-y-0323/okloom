@@ -1,0 +1,259 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import {
+  type AttemptRecord,
+  parseRunRecord,
+  type RunRecord,
+  readRunRecords,
+  runsDirOf,
+  totalCostUsd,
+  writeRunRecord,
+} from "./records.ts";
+
+const root = mkdtempSync(join(tmpdir(), "okloom-records-"));
+after(() => rmSync(root, { recursive: true, force: true }));
+
+const attempt: AttemptRecord = {
+  attempt: 1,
+  startedAt: "2026-12-10T00:00:00.000Z",
+  finishedAt: "2026-12-10T00:02:00.000Z",
+  durationMs: 120_000,
+  worker: {
+    record: "worker-1.json",
+    outcome: "ok",
+    reason: null,
+    durationMs: 80_000,
+    numTurns: 7,
+    costUsd: 0.5,
+    sessionId: "s1",
+  },
+  headCommit: "a".repeat(40),
+  gate: { dir: "gate-1", ok: true, stage: null, kind: null, reason: null, durationMs: 20_000 },
+  evaluator: {
+    dir: "evaluator-1",
+    status: "pass",
+    reason: "ok",
+    durationMs: 20_000,
+    costUsd: 0.25,
+  },
+  outcome: "passed",
+  feedback: null,
+};
+
+function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
+  return {
+    version: 3,
+    runId,
+    repoRoot: "/repo",
+    projectDir: ".",
+    base: { branch: "main", commit: "b".repeat(40) },
+    issue: { number: 54, title: "記録", url: "https://github.com/o/r/issues/54" },
+    branch: `okloom/issue-54-${runId}`,
+    worktree: `/home/.okloom/repos/r-1/worktrees/${runId}`,
+    maxFailures: 3,
+    startedAt: "2026-12-10T00:00:00.000Z",
+    finishedAt: "2026-12-10T00:02:05.000Z",
+    durationMs: 125_000,
+    status: "pr_created",
+    reason: null,
+    attempts: [attempt],
+    commits: ["a".repeat(40)],
+    pullRequest: "https://github.com/o/r/pull/55",
+    ...change,
+  };
+}
+
+function write(path: string, content: unknown): void {
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, typeof content === "string" ? content : JSON.stringify(content));
+}
+
+test("版 3 の run.json は検証を通り、そのままの値で読める", () => {
+  const record = runRecord("r1");
+  const parsed = parseRunRecord(JSON.parse(JSON.stringify(record)));
+  assert.deepEqual(parsed, { ok: true, value: record });
+  assert.equal(totalCostUsd(record.attempts), 0.75);
+});
+
+test("古い版・版のない記録・形の崩れた記録は、理由を返す", () => {
+  const cases: [unknown, RegExp][] = [
+    [{ ...runRecord("r"), version: 2 }, /版 2 の記録です。読めるのは版 3 だけです/],
+    [{ runId: "r" }, /版のない記録です/],
+    [[], /run.json がオブジェクトではありません/],
+    [{ ...runRecord("r"), issue: { number: "54", title: "t", url: "u" } }, /run.json.issue.number/],
+    [{ ...runRecord("r"), status: "done" }, /run.json.status が .* のどれでもありません: done/],
+    [
+      {
+        ...runRecord("r"),
+        attempts: [{ ...attempt, worker: { ...attempt.worker, costUsd: "1" } }],
+      },
+      /run.json.attempts\[0\].worker.costUsd が数ではありません/,
+    ],
+    [{ ...runRecord("r"), startedAt: "きのう" }, /run.json.startedAt が時刻ではありません/],
+    [{ ...runRecord("r"), status: "running" }, /status（running）と finishedAt が合いません/],
+    [{ ...runRecord("r"), pullRequest: null }, /pr_created なのに pullRequest がありません/],
+  ];
+  for (const [value, reason] of cases) {
+    const parsed = parseRunRecord(value);
+    assert.equal(parsed.ok, false, JSON.stringify(value));
+    if (!parsed.ok) assert.match(parsed.reason, reason);
+  }
+});
+
+test("知らない項目は無視して読む（同じ版のうちに項目を足せる）", () => {
+  const parsed = parseRunRecord({ ...runRecord("r"), budgetUsd: 5 });
+  assert.equal(parsed.ok, true);
+});
+
+test("writeRunRecord は形の崩れた記録を書かない", () => {
+  const dir = join(root, "write");
+  mkdirSync(dir);
+  assert.throws(
+    () => writeRunRecord(dir, { ...runRecord("w"), status: "running" }),
+    /run.json の形が崩れています/,
+  );
+  writeRunRecord(dir, runRecord("w"));
+  assert.equal(readRunRecords(root, ["write"]).skipped[0]?.reason.includes("runId（w）"), true);
+});
+
+test("readRunRecords は、読めない実行と hook の記録の崩れた行を理由付きで飛ばし、ほかを読む", () => {
+  const runs = join(root, "runs");
+  write(join(runs, "1-good", "run.json"), runRecord("1-good"));
+  write(
+    join(runs, "1-good", "stop-hook.jsonl"),
+    [
+      {
+        time: "2026-12-10T00:01:00.000Z",
+        sessionId: "s1",
+        decision: "block",
+        blocks: 1,
+        problems: ["x"],
+      },
+      "{壊れた行",
+      {
+        time: "2026-12-10T00:01:30.000Z",
+        sessionId: "s1",
+        decision: "pass",
+        blocks: 1,
+        problems: [],
+      },
+    ]
+      .map((line) => (typeof line === "string" ? line : JSON.stringify(line)))
+      .join("\n"),
+  );
+  write(
+    join(runs, "1-good", "pre-tool-use-hook.jsonl"),
+    `${JSON.stringify({
+      time: "2026-12-10T00:00:30.000Z",
+      runId: "1-good",
+      sessionId: "s1",
+      toolName: "Bash",
+      toolUseId: "t1",
+      decision: "deny",
+      hits: [
+        { path: ".okloom/config.json", source: "リダイレクト", protectedBy: "常に保護するパス" },
+      ],
+      problems: [],
+    })}\n${JSON.stringify({ decision: "allow" })}\n`,
+  );
+  write(join(runs, "2-old", "run.json"), { version: 2, runId: "2-old" });
+  write(join(runs, "3-broken", "run.json"), "{");
+  write(join(runs, "4-hook-only", "stop-hook.jsonl"), "");
+  write(join(runs, "5-other-id", "run.json"), runRecord("someone-else"));
+  write(join(runs, "not-a-dir.txt"), "x");
+
+  const { runs: loaded, skipped } = readRunRecords(runs);
+  assert.deepEqual(
+    loaded.map((r) => r.run.runId),
+    ["1-good"],
+  );
+  const [good] = loaded;
+  assert.deepEqual(
+    good?.stopHook.map((line) => line.decision),
+    ["block", "pass"],
+  );
+  assert.deepEqual(good?.preToolUseHook[0]?.hits, [
+    { path: ".okloom/config.json", protectedBy: "常に保護するパス" },
+  ]);
+  assert.deepEqual(
+    skipped.map((s) => [s.runId, s.file, s.line]),
+    [
+      ["1-good", "stop-hook.jsonl", 2],
+      ["1-good", "pre-tool-use-hook.jsonl", 2],
+      ["2-old", "run.json", null],
+      ["3-broken", "run.json", null],
+      ["4-hook-only", "run.json", null],
+      ["5-other-id", "run.json", null],
+    ],
+  );
+  assert.match(skipped[2]?.reason ?? "", /版 2 の記録/);
+  assert.match(skipped[3]?.reason ?? "", /JSON として読めません/);
+  assert.match(skipped[4]?.reason ?? "", /run.json がありません/);
+  assert.match(skipped[5]?.reason ?? "", /ディレクトリの名前と違います/);
+
+  // 実行 ID を指定すると、その実行だけを読む
+  assert.deepEqual(
+    readRunRecords(runs, ["9-missing"]).skipped[0]?.reason,
+    "実行記録のディレクトリがありません",
+  );
+  assert.deepEqual(readRunRecords(join(root, "nowhere")), { runs: [], skipped: [] });
+});
+
+function git(cwd: string, ...args: string[]): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
+}
+
+test("readRunRecords は開始時刻の順、同じなら実行 ID の順に返す（同じ秒の実行の ID の順に頼らない）", () => {
+  const runs = join(root, "order");
+  // 同じ秒に始まった 2 回。乱数の部分で ID の順が実行の順と逆になる
+  const later = "20261210T000000Z-000000";
+  const earlier = "20261210T000000Z-ffffff";
+  const tie = "20261210T000000Z-888888";
+  write(join(runs, later, "run.json"), runRecord(later, { startedAt: "2026-12-10T00:00:00.900Z" }));
+  write(
+    join(runs, earlier, "run.json"),
+    runRecord(earlier, { startedAt: "2026-12-10T00:00:00.100Z" }),
+  );
+  write(join(runs, tie, "run.json"), runRecord(tie, { startedAt: "2026-12-10T00:00:00.900Z" }));
+  assert.deepEqual(
+    readRunRecords(runs).runs.map((r) => r.run.runId),
+    [earlier, later, tie],
+  );
+  assert.deepEqual(
+    readRunRecords(runs, [tie, later, earlier]).runs.map((r) => r.run.runId),
+    [earlier, later, tie],
+  );
+});
+
+test("置き場所は git の共通ディレクトリの下で、worktree の中からでも同じ", () => {
+  const repo = join(root, "repo");
+  mkdirSync(repo);
+  git(repo, "init", "--quiet");
+  git(
+    repo,
+    "-c",
+    "user.name=t",
+    "-c",
+    "user.email=t@example.com",
+    "commit",
+    "--quiet",
+    "--allow-empty",
+    "-m",
+    "init",
+  );
+  const worktree = join(root, "wt");
+  git(repo, "worktree", "add", "--quiet", "-b", "w", worktree);
+  const expected = join(realpathSync(repo), ".git", "okloom", "runs");
+  assert.equal(
+    realpathSync.native(join(runsDirOf(repo), "..", "..")),
+    realpathSync.native(join(expected, "..", "..")),
+  );
+  assert.equal(runsDirOf(worktree), runsDirOf(repo));
+  assert.throws(() => runsDirOf(tmpdir()), /git の共通ディレクトリがわかりません/);
+});

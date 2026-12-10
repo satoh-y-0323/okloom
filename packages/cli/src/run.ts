@@ -39,10 +39,13 @@ import {
 } from "./issue.ts";
 import {
   type AttemptRecord,
-  formatHandOffComment,
-  formatPullRequestBody,
-  pullRequestTitle,
-} from "./report.ts";
+  RUN_RECORD_VERSION,
+  type RunRecord,
+  type RunStatus,
+  runsDirOf,
+  writeRunRecord,
+} from "./records.ts";
+import { formatHandOffComment, formatPullRequestBody, pullRequestTitle } from "./report.ts";
 
 /** 作業役のエージェント定義（プラグイン okloom の agents/worker.md） */
 export const WORKER_AGENT = "okloom:worker";
@@ -76,7 +79,8 @@ export const RUN_HELP = `使い方: okloom run [オプション]
   -h, --help       この説明を表示する
 
 環境変数:
-  OKLOOM_HOME      worktree と実行記録の置き場所（既定: ~/.okloom）
+  OKLOOM_HOME      worktree の置き場所（既定: ~/.okloom）。実行記録は git の共通ディレクトリの
+                   下の okloom/runs/<実行 ID>/ に書く
   OKLOOM_CLAUDE    起動する claude のパス（既定: claude）
   OKLOOM_GH        起動する gh のパス（既定: gh）
 `;
@@ -109,8 +113,8 @@ export function newRunId(now: Date = new Date()): string {
 }
 
 /**
- * Okloom の状態の置き場所。リポジトリのルートの絶対パスごとに分ける。
- * Stop hook の記録（M1 #26）は別の場所（git の共通ディレクトリの下の okloom/runs/<実行 ID>/）にある
+ * 作業役の worktree の置き場所（その下の worktrees/<実行 ID>/）。リポジトリのルートの絶対パスごとに分ける。
+ * 実行記録はここではなく、git の共通ディレクトリの下に置く（records.ts の runsDirOf）
  */
 export function repoStateDir(env: NodeJS.ProcessEnv, repoRoot: string): string {
   const home = env.OKLOOM_HOME || join(homedir(), ".okloom");
@@ -147,33 +151,29 @@ type RunOptions = {
   readonly repo: string | undefined;
 };
 
-/** 実行全体の記録（runs/<実行 ID>/run.json） */
-type RunSummary = {
-  readonly version: 2;
-  readonly runId: string;
-  readonly startedAt: string;
-  finishedAt: string | null;
-  readonly repoRoot: string;
-  readonly projectDir: string;
-  readonly base: { readonly branch: string; readonly commit: string };
-  readonly issue: { readonly number: number; readonly title: string; readonly url: string };
-  readonly branch: string;
-  readonly worktree: string;
-  readonly maxFailures: number;
-  /**
-   * running：実行中、pr_created：合格して PR を作った、needs_human：検証に合格せず（または PR を
-   * 作れず）人に回した、worker_failed：作業役が終わらなかった（人に回したか、取り込む前に戻した）
-   */
-  status: "running" | "pr_created" | "needs_human" | "worker_failed";
-  /** 試行（作業役 → ①② → ③）ごとの記録。作業役・ゲート・評価役の記録は worker-<n>.json・gate-<n>/・evaluator-<n>/ */
-  readonly attempts: AttemptRecord[];
-  /** 終わったときの、ベースからのコミット（古い順） */
-  commits: string[];
-  pullRequest: string | null;
-};
+/** 書きかけの run.json。変えるたびに書き直す */
+class RunLog {
+  #record: RunRecord;
+  readonly #dir: string;
 
-function writeSummary(dir: string, summary: RunSummary): void {
-  writeFileSync(join(dir, "run.json"), `${JSON.stringify(summary, null, 2)}\n`);
+  constructor(dir: string, record: RunRecord) {
+    this.#dir = dir;
+    this.#record = record;
+    writeRunRecord(dir, record);
+  }
+
+  get record(): RunRecord {
+    return this.#record;
+  }
+
+  update(change: Partial<RunRecord>): void {
+    this.#record = { ...this.#record, ...change };
+    writeRunRecord(this.#dir, this.#record);
+  }
+
+  addAttempt(attempt: AttemptRecord): void {
+    this.update({ attempts: [...this.#record.attempts, attempt] });
+  }
 }
 
 type Picked = { readonly issue: Issue; readonly sections: IssueSections };
@@ -253,7 +253,7 @@ async function execute(
 
   const runId = newRunId();
   const stateDir = repoStateDir(env, repoRoot);
-  const runDir = join(stateDir, "runs", runId);
+  const runDir = join(runsDirOf(repoRoot), runId);
   const worktree = join(stateDir, "worktrees", runId);
   const branch = branchNameOf(issue.number, runId);
   try {
@@ -267,11 +267,9 @@ async function execute(
   output.stdout(`Issue #${issue.number}「${issue.title}」を取り込みました（実行 ID ${runId}）\n`);
   output.stdout(`worktree: ${worktree}\nブランチ: ${branch}\n`);
 
-  const summary: RunSummary = {
-    version: 2,
+  const log = new RunLog(runDir, {
+    version: RUN_RECORD_VERSION,
     runId,
-    startedAt: new Date().toISOString(),
-    finishedAt: null,
     repoRoot,
     projectDir,
     base: { branch: baseBranch, commit: baseCommit },
@@ -279,34 +277,107 @@ async function execute(
     branch,
     worktree,
     maxFailures: config.maxFailures,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    durationMs: null,
     status: "running",
+    reason: null,
     attempts: [],
     commits: [],
     pullRequest: null,
-  };
-  writeSummary(runDir, summary);
+  });
 
-  const finish = (status: RunSummary["status"]): void => {
-    const log = git(["rev-list", "--reverse", `${baseCommit}..HEAD`], worktree);
-    summary.commits = log === "" ? [] : log.split("\n");
-    summary.status = status;
-    summary.finishedAt = new Date().toISOString();
-    writeSummary(runDir, summary);
+  const finish = (status: Exclude<RunStatus, "running">, reason: string | null): void => {
+    let commits: string[] = [];
+    try {
+      const list = git(["rev-list", "--reverse", `${baseCommit}..HEAD`], worktree);
+      commits = list === "" ? [] : list.split("\n");
+    } catch {
+      // worktree が読めなくても、結末は残す
+    }
+    const finishedAt = new Date();
+    log.update({
+      status,
+      reason,
+      commits,
+      finishedAt: finishedAt.toISOString(),
+      durationMs: finishedAt.getTime() - Date.parse(log.record.startedAt),
+    });
   };
-  const handOff = (headline: string, status: RunSummary["status"], pushed = false): number => {
-    finish(status);
+  const handOff = (headline: string, pushed = false): number => {
+    finish("needs_human", headline);
     github.comment(
       issue.number,
-      formatHandOffComment({ runId, branch, attempts: summary.attempts, headline, pushed }),
+      formatHandOffComment({ runId, branch, attempts: log.record.attempts, headline, pushed }),
     );
     github.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN], remove: [LABEL_IN_PROGRESS] });
     output.stderr(`${headline}\nIssue #${issue.number} を人に回しました。実行記録: ${runDir}\n`);
     return 1;
   };
 
+  try {
+    return await attemptLoop({
+      issue,
+      sections,
+      config,
+      projectDir,
+      baseCommit,
+      branch,
+      worktree,
+      repoRoot,
+      runDir,
+      env,
+      github,
+      output,
+      log,
+      finish,
+      handOff,
+    });
+  } catch (error) {
+    // ランナー自身の失敗（git・gh など）。結末を記録に残してから、呼ぶ側に返す
+    if (log.record.status === "running") {
+      finish("failed", error instanceof Error ? error.message : String(error));
+    }
+    throw error;
+  }
+}
+
+type LoopContext = {
+  readonly issue: Issue;
+  readonly sections: IssueSections;
+  readonly config: OkloomConfig;
+  readonly projectDir: string;
+  readonly baseCommit: string;
+  readonly branch: string;
+  readonly worktree: string;
+  readonly repoRoot: string;
+  readonly runDir: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly github: GitHub;
+  readonly output: Output;
+  readonly log: RunLog;
+  readonly finish: (status: Exclude<RunStatus, "running">, reason: string | null) => void;
+  readonly handOff: (headline: string, pushed?: boolean) => number;
+};
+
+/** 作業役 → ①② → ③ を、合格するか人に回すまで繰り返す */
+async function attemptLoop(context: LoopContext): Promise<number> {
+  const { issue, sections, config, projectDir, baseCommit, branch, worktree, runDir, env } =
+    context;
+  const { github, output, log, finish, handOff } = context;
+  const runId = log.record.runId;
   const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
   const failures: PreviousFailure[] = [];
   for (let attempt = 1; ; attempt++) {
+    const attemptStartedAt = new Date();
+    const timing = (): Pick<AttemptRecord, "startedAt" | "finishedAt" | "durationMs"> => {
+      const now = new Date();
+      return {
+        startedAt: attemptStartedAt.toISOString(),
+        finishedAt: now.toISOString(),
+        durationMs: now.getTime() - attemptStartedAt.getTime(),
+      };
+    };
     output.stdout(`${attempt} 回目：作業役を起動します\n`);
     const recordName = `worker-${attempt}.json`;
     // 前の回の会話は続けず（--resume しない）、毎回新しく起動して落ちた理由だけを渡す（decisions.md M1 #25）
@@ -340,13 +411,16 @@ async function execute(
       record: recordName,
       outcome: result.ok ? "ok" : result.kind,
       reason: result.ok ? null : result.reason,
+      durationMs: result.record.durationMs,
+      numTurns: result.output?.numTurns ?? null,
       costUsd: result.output?.costUsd ?? null,
       sessionId: result.output?.sessionId ?? null,
     };
 
     if (!result.ok) {
-      summary.attempts.push({
+      log.addAttempt({
         attempt,
+        ...timing(),
         worker,
         headCommit,
         gate: null,
@@ -357,14 +431,17 @@ async function execute(
       output.stderr(`okloom: 作業役が失敗しました: ${result.reason}\n`);
       if (attempt === 1 && isEnvironmentFailure(result)) {
         // 作業は始まっていない。worktree とブランチを片付け、Issue を取り込む前に戻す
-        finish("worker_failed");
-        git(["worktree", "remove", "--force", worktree], repoRoot);
-        git(["branch", "-D", branch], repoRoot);
+        finish(
+          "returned",
+          `作業役が環境のせいで動けませんでした（${result.kind}）: ${result.reason}`,
+        );
+        git(["worktree", "remove", "--force", worktree], context.repoRoot);
+        git(["branch", "-D", branch], context.repoRoot);
         github.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
         output.stderr(`Issue #${issue.number} を取り込む前に戻しました\n`);
         return 1;
       }
-      return handOff(`Okloom の作業役が ${attempt} 回目で終わりませんでした。`, "worker_failed");
+      return handOff(`Okloom の作業役が ${attempt} 回目で終わりませんでした。`);
     }
 
     // ①② 検証ゲート
@@ -382,12 +459,14 @@ async function execute(
       stage: gate.failure?.stage ?? null,
       kind: gate.failure?.kind ?? null,
       reason: gate.failure?.reason ?? null,
+      durationMs: gate.durationMs,
     };
     if (!gate.ok) {
       const fixable = !GATE_UNFIXABLE.has(gate.failure.kind);
       const feedback = formatGateFeedback(gate);
-      summary.attempts.push({
+      log.addAttempt({
         attempt,
+        ...timing(),
         worker,
         headCommit,
         gate: gateSummary,
@@ -401,7 +480,6 @@ async function execute(
       if (!fixable) {
         return handOff(
           `検証ゲートが、作業役には直せない理由（${gate.failure.kind}）で止まりました。`,
-          "needs_human",
         );
       }
       failures.push({ attempt, stage: "gate", feedback });
@@ -422,11 +500,13 @@ async function execute(
         dir: evaluatorDir,
         status: evaluation.status,
         reason: evaluation.reason,
+        durationMs: evaluation.durationMs,
         costUsd: evaluation.costUsd,
       };
       if (evaluation.passed) {
-        summary.attempts.push({
+        log.addAttempt({
           attempt,
+          ...timing(),
           worker,
           headCommit,
           gate: gateSummary,
@@ -438,7 +518,7 @@ async function execute(
         return await openPullRequest({
           github,
           output,
-          summary,
+          log,
           runDir,
           headCommit,
           gate,
@@ -450,8 +530,9 @@ async function execute(
       }
       const fixable = evaluation.status === "fail";
       const feedback = formatEvaluationFeedback(evaluation);
-      summary.attempts.push({
+      log.addAttempt({
         attempt,
+        ...timing(),
         worker,
         headCommit,
         gate: gateSummary,
@@ -463,17 +544,14 @@ async function execute(
       if (!fixable) {
         return handOff(
           `評価役が、作業役には直せない理由（${evaluation.status}）で判定できませんでした。`,
-          "needs_human",
         );
       }
       failures.push({ attempt, stage: "evaluator", feedback });
     }
-    writeSummary(runDir, summary);
 
     if (failures.length >= config.maxFailures) {
       return handOff(
         `Okloom は作業役に ${failures.length} 回直させましたが、検証に合格しませんでした（上限 ${config.maxFailures} 回）。`,
-        "needs_human",
       );
     }
   }
@@ -482,19 +560,20 @@ async function execute(
 type PullRequestContext = {
   readonly github: GitHub;
   readonly output: Output;
-  readonly summary: RunSummary;
+  readonly log: RunLog;
   readonly runDir: string;
   readonly headCommit: string;
   readonly gate: GateResult;
   readonly evaluation: EvaluationResult;
   readonly workerSummary: string;
-  readonly finish: (status: RunSummary["status"]) => void;
-  readonly handOff: (headline: string, status: RunSummary["status"], pushed?: boolean) => number;
+  readonly finish: (status: Exclude<RunStatus, "running">, reason: string | null) => void;
+  readonly handOff: (headline: string, pushed?: boolean) => number;
 };
 
 /** 合格したコミットを push して PR を作り、取り込み中の印を外す */
 async function openPullRequest(context: PullRequestContext): Promise<number> {
-  const { github, output, summary, runDir, headCommit } = context;
+  const { github, output, log, runDir, headCommit } = context;
+  const summary = log.record;
   const { worktree, branch } = summary;
   const range = `${summary.base.commit}..${headCommit}`;
   const commits = git(["log", "--reverse", "--format=%H %s", range], worktree);
@@ -512,11 +591,12 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   writeFileSync(join(runDir, PR_BODY_FILE), body);
 
   let pushed = false;
+  let pullRequest: string;
   try {
     // 判定したコミットそのものを push する（worktree の HEAD がその後に動いていても載せない）
     git(["push", "--quiet", REMOTE, `${headCommit}:refs/heads/${branch}`], worktree);
     pushed = true;
-    summary.pullRequest = github.createPullRequest({
+    pullRequest = github.createPullRequest({
       base: summary.base.branch,
       head: branch,
       title: pullRequestTitle(summary.issue),
@@ -526,13 +606,13 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     if (!(error instanceof RunError || error instanceof GitHubError)) throw error;
     return context.handOff(
       `検証には合格しましたが、${pushed ? "PR を作れませんでした" : "ブランチを push できませんでした"}: ${error.message}`,
-      "needs_human",
       pushed,
     );
   }
-  context.finish("pr_created");
+  log.update({ pullRequest });
+  context.finish("pr_created", null);
   github.editLabels(summary.issue.number, { remove: [LABEL_IN_PROGRESS] });
-  output.stdout(`PR を作りました: ${summary.pullRequest}\n実行記録: ${runDir}\n`);
+  output.stdout(`PR を作りました: ${pullRequest}\n実行記録: ${runDir}\n`);
   return 0;
 }
 

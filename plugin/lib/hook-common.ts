@@ -48,8 +48,9 @@ export function git(cwd: string, args: readonly string[]): string {
 }
 
 /**
- * 回数と記録の置き場所。git の共通ディレクトリ（worktree をまたいで 1 つ）の下に置く。
- * 作業役の worktree の外で、git の管理にも入らず、作業役のコミットに混ざらない。ランナーはリポジトリから見つけられる。
+ * 回数と記録の置き場所。git の共通ディレクトリ（worktree をまたいで 1 つ）の下の okloom/runs/<実行 ID>/ で、
+ * ランナーの実行記録（run.json など）と同じ場所（packages/cli/src/records.ts の runsDirOf。decisions.md「M2 #54」）。
+ * 作業役の worktree の外で、git の管理にも入らず、作業役のコミットに混ざらない。ランナーの設定を知らなくても決まる。
  * 作業役からの書き込みは PreToolUse hook が止める（git の管理領域は常に保護する）。
  */
 export function stateDirOf(cwd: string, runId: string): string {

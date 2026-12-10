@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { readRunRecords, runsDirOf } from "./records.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
 
@@ -264,25 +265,38 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.doesNotMatch(workerCall.prompt, /## やり直し/);
   assert.equal(evaluatorCall.env.OKLOOM_RUN_ID, undefined);
 
-  // 実行記録は Okloom のホームの下（worktree の外、git の管理外）にある
+  // 実行記録は git の共通ディレクトリの下（worktree の外、git の管理外）に 1 か所にまとまり、版 3 として読める
   const runDir = runDirOf(result.stdout);
-  assert.ok(runDir.startsWith(join(home, "repos")), runDir);
-  const summary = JSON.parse(readFileSync(join(runDir, "run.json"), "utf8"));
+  assert.equal(runDir, join(runsDirOf(user), runId));
+  const read = readRunRecords(runsDirOf(user), [runId]);
+  assert.deepEqual(read.skipped, []);
+  const summary = read.runs[0]?.run;
+  assert.ok(summary);
+  assert.equal(summary.version, 3);
   assert.equal(summary.runId, runId);
   assert.equal(summary.status, "pr_created");
+  assert.equal(summary.reason, null);
+  assert.equal(summary.pullRequest, s.state().pullRequests?.[0]?.url);
+  assert.ok(summary.finishedAt !== null && summary.durationMs !== null && summary.durationMs >= 0);
   assert.equal(summary.projectDir, "app");
   assert.deepEqual(summary.base, { branch: "main", commit: baseCommit });
   assert.equal(summary.issue.number, 2);
   assert.equal(summary.attempts.length, 1);
-  assert.equal(summary.attempts[0].outcome, "passed");
-  assert.equal(summary.attempts[0].worker.costUsd, 0.5);
+  const [attempt] = summary.attempts;
+  assert.ok(attempt);
+  assert.equal(attempt.outcome, "passed");
+  assert.equal(attempt.worker.costUsd, 0.5);
+  assert.equal(attempt.evaluator?.costUsd, 0.25);
+  assert.ok(attempt.worker.durationMs >= 0 && attempt.durationMs >= attempt.worker.durationMs);
+  assert.ok(attempt.gate !== null && attempt.gate.durationMs > 0);
   assert.equal(summary.commits.length, 1);
   assert.ok(existsSync(join(runDir, "worker-1.json")));
   assert.ok(existsSync(join(runDir, "gate-1", "gate.json")));
   assert.ok(existsSync(join(runDir, "evaluator-1", "evaluation.json")));
 
-  // worktree：ベースのコミット（fetch したリモートの先端）から作ったブランチに、作業役のコミットがある
+  // worktree：Okloom のホームの下。ベースのコミット（fetch したリモートの先端）から作ったブランチに、作業役のコミットがある
   const worktree: string = summary.worktree;
+  assert.ok(worktree.startsWith(join(home, "repos")), worktree);
   assert.equal(workerCall.cwd, join(worktree, "app"));
   assert.equal(summary.branch, `okloom/issue-2-${runId}`);
   const head = git(["rev-parse", "HEAD"], worktree);
@@ -465,4 +479,24 @@ test("作業役が環境のせいで動けなければ Issue を戻し、claude 
   assert.match(comment, /error_max_turns/);
   assert.equal(s.calls().length, 2);
   assert.equal(s.state().pullRequests, undefined);
+
+  // 戻した実行（returned）と人に回した実行（needs_human）の結末と理由が記録に残る
+  // readRunRecords は開始時刻の順に返す（同じ秒の 2 回でも、実行 ID の順ではなく実行の順になる）
+  const runs = readRunRecords(runsDirOf(user)).runs.filter((r) => r.run.issue.number === 6);
+  assert.deepEqual(
+    runs.map((r) => r.run.status),
+    ["returned", "needs_human"],
+  );
+  assert.match(runs[0]?.run.reason ?? "", /not_logged_in/);
+  assert.match(runs[1]?.run.reason ?? "", /作業役が 1 回目で終わりませんでした/);
+  assert.equal(runs[1]?.run.attempts[0]?.outcome, "worker_failed");
+});
+
+test("この E2E で書いた実行記録は、どれも版 3 として読める", () => {
+  const { runs, skipped } = readRunRecords(runsDirOf(user));
+  assert.deepEqual(skipped, []);
+  assert.ok(runs.length >= 5, String(runs.length));
+  for (const { run } of runs) {
+    assert.notEqual(run.status, "running", run.runId);
+  }
 });
