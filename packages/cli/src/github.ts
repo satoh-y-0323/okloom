@@ -292,6 +292,19 @@ export class GitHub {
     this.#gh(["issue", "comment", String(issue), "--body-file", "-"], body);
   }
 
+  /** Issue が開いているか（OPEN・CLOSED） */
+  issueState(issue: number): string {
+    const raw = this.#json(["issue", "view", String(issue), "--json", "state"], "gh issue view");
+    const state = (raw as Record<string, unknown>).state;
+    if (typeof state !== "string") throw new GitHubError("gh issue view の state が読めません");
+    return state;
+  }
+
+  /** Issue を「完了」として閉じる */
+  closeIssue(issue: number): void {
+    this.#gh(["issue", "close", String(issue), "--reason", "completed"]);
+  }
+
   /** Issue のいまのラベル */
   issueLabels(issue: number): string[] {
     const raw = this.#json(["issue", "view", String(issue), "--json", "labels"], "gh issue view");

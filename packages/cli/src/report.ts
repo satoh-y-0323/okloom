@@ -267,6 +267,23 @@ const MERGE_ROUND_LABELS: Readonly<Record<MergeRoundOutcome, string>> = {
 };
 
 /** 自動マージの各巡の表 */
+/**
+ * 自動マージした後も開いていた Issue に付けるコメント。GitHub は既定のブランチへのマージでしか PR の
+ * `Closes #<番号>` で Issue を閉じないので、ほかのベースブランチでは Okloom が閉じる
+ */
+export function formatMergedIssueComment(input: {
+  readonly runId: string;
+  readonly pullRequest: string;
+  readonly baseBranch: string;
+  readonly mergeCommit: string;
+}): string {
+  return [
+    `Okloom が ${input.pullRequest} を \`${input.baseBranch}\` に自動マージしました（\`${input.mergeCommit.slice(0, 7)}\`、実行 ID \`${input.runId}\`）。`,
+    "",
+    `\`${input.baseBranch}\` はリポジトリの既定のブランチではないので、GitHub は PR の \`Closes\` でこの Issue を閉じません。取り込み直さないよう、Okloom が閉じます。`,
+  ].join("\n");
+}
+
 export function formatMergeRoundsTable(rounds: readonly MergeRoundRecord[]): string {
   const lines = ["| 巡 | ベース | 取り込んだコミット | ①② | 結末 |", "|---|---|---|---|---|"];
   for (const r of rounds) {

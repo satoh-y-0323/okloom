@@ -86,7 +86,12 @@ import {
   runsDirOf,
   writeRunRecord,
 } from "./records.ts";
-import { formatHandOffComment, formatPullRequestBody, pullRequestTitle } from "./report.ts";
+import {
+  formatHandOffComment,
+  formatMergedIssueComment,
+  formatPullRequestBody,
+  pullRequestTitle,
+} from "./report.ts";
 import {
   formatRejected,
   issueDigest,
@@ -1042,12 +1047,50 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     });
     log.update({ merge });
     if (merge.status === "base_failed") exitCode = 1;
+    if (merge.mergeCommit !== null) {
+      closeMergedIssue(github, output, {
+        issue: summary.issue.number,
+        runId: summary.runId,
+        pullRequest,
+        baseBranch: summary.base.branch,
+        mergeCommit: merge.mergeCommit,
+      });
+    }
   } else if (approval.autoMerge) {
     output.stdout("--no-merge なので、自動マージしません\n");
   }
   context.finish("pr_created", null);
   output.stdout(`実行記録: ${runDir}\n`);
   return exitCode;
+}
+
+/**
+ * 自動マージした Issue が開いたままなら、コメントして閉じる。既定のブランチ以外へのマージでは GitHub が
+ * PR の `Closes` で閉じないので、閉じないと次の実行が取り込み直す（マージ済みの PR は開いていないので
+ * 飛ばされない。decisions.md「M2 #62」）。失敗してもマージは済んでいるので、理由を出して進む
+ */
+function closeMergedIssue(
+  github: GitHub,
+  output: Output,
+  merged: {
+    readonly issue: number;
+    readonly runId: string;
+    readonly pullRequest: string;
+    readonly baseBranch: string;
+    readonly mergeCommit: string;
+  },
+): void {
+  try {
+    if (github.issueState(merged.issue) !== "OPEN") return;
+    github.comment(merged.issue, formatMergedIssueComment(merged));
+    github.closeIssue(merged.issue);
+    output.stdout(`Issue #${merged.issue} を閉じました（既定のブランチ以外へのマージのため）\n`);
+  } catch (error) {
+    if (!(error instanceof GitHubError)) throw error;
+    output.stderr(
+      `okloom: マージした Issue #${merged.issue} を閉じられませんでした。人が閉じてください: ${error.message}\n`,
+    );
+  }
 }
 
 /** `okloom run` の入口。終了コードを返す */
