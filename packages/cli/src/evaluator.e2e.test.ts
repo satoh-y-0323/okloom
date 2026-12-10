@@ -1,0 +1,339 @@
+/**
+ * ビルドした評価役（dist/evaluator.js）を、検証ゲート（dist/gate.js）に合格した小さなプロジェクトで
+ * E2E として確かめる。claude は偽物（testing/fake-claude.ts）に差し替え、台本で評価役の振る舞い
+ * （テストの実行、判定の返し方、ファイルの書き換え）を決める。本物の claude での確認は PR に書く。
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import type * as Evaluator from "./evaluator.ts";
+import type * as Gate from "./gate.ts";
+import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
+
+const packageDir = fileURLToPath(new URL("..", import.meta.url));
+const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
+const workDir = mkdtempSync(join(tmpdir(), "okloom-evaluator-e2e-"));
+after(() => rmSync(workDir, { recursive: true, force: true }));
+
+const { runGate }: typeof Gate = await import(
+  pathToFileURL(join(packageDir, "dist", "gate.js")).href
+);
+const {
+  evaluate,
+  formatEvaluationReport,
+  EVALUATION_RESULT_FILE,
+  EVALUATOR_RECORD_FILE,
+}: typeof Evaluator = await import(pathToFileURL(join(packageDir, "dist", "evaluator.js")).href);
+
+// node --test の子だと分かる環境変数を、ゲートが動かすコマンドに渡さない
+const { NODE_TEST_CONTEXT: _, ...env } = process.env;
+
+function git(args: readonly string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
+}
+
+function write(root: string, files: Record<string, string>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+}
+
+function commit(repo: string, message: string): string {
+  git(["add", "-A"], repo);
+  git(["commit", "--quiet", "-m", message], repo);
+  return git(["rev-parse", "HEAD"], repo).trim();
+}
+
+const CHECK = `import { readFileSync } from "node:fs";
+console.log("check: " + readFileSync("src/value.txt", "utf8").trim());
+`;
+const E2E = `import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+mkdirSync("evidence", { recursive: true });
+writeFileSync("evidence/result.txt", "value=" + readFileSync("src/value.txt", "utf8"));
+`;
+
+const sections = {
+  goal: "value を ok にする",
+  reason: "評価役の E2E のため",
+  done: "- src/value.txt が ok になっている\n- E2E の証拠に value=ok が残る",
+  decide: "",
+  prerequisites: "",
+  references: "",
+};
+const issue = { number: 24, title: "評価役", url: "https://example.invalid/issues/24" };
+
+let count = 0;
+
+/** ベースのコミットと、作業役の変更をコミットしたリポジトリを作り、検証ゲートに通す */
+async function passedGate() {
+  count += 1;
+  const repo = join(workDir, `repo-${count}`);
+  mkdirSync(repo, { recursive: true });
+  git(["init", "--quiet", "--initial-branch=main"], repo);
+  git(["config", "user.name", "okloom-test"], repo);
+  git(["config", "user.email", "okloom-test@example.invalid"], repo);
+  git(["config", "commit.gpgsign", "false"], repo);
+  git(["config", "core.autocrlf", "false"], repo);
+  const config = {
+    version: 1,
+    check: { commands: ["node check.mjs"] },
+    e2e: { commands: ["node e2e.mjs"], evidence: ["evidence/"] },
+    issueLabels: ["okloom"],
+  };
+  write(repo, {
+    "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,
+    "app/.gitignore": "evidence/\n",
+    "app/check.mjs": CHECK,
+    "app/e2e.mjs": E2E,
+    "app/src/value.txt": "base\n",
+  });
+  const base = commit(repo, "base");
+  write(repo, { "app/src/value.txt": "ok\n" });
+  const head = commit(repo, "value を ok にする");
+  const gate = await runGate({
+    worktreeDir: repo,
+    baseRef: base,
+    projectDir: "app",
+    outDir: join(workDir, `runs-${count}`, "gate-1"),
+    env,
+  });
+  assert.ok(gate.ok);
+  return { repo, base, head, gate, runDir: join(workDir, `runs-${count}`) };
+}
+
+/** 偽の claude を 1 回分の台本で動かして評価する */
+async function run(fake: FakeRun, extraEnv: NodeJS.ProcessEnv = {}) {
+  const ctx = await passedGate();
+  const script = join(ctx.runDir, "script.json");
+  writeFileSync(script, JSON.stringify({ runs: [fake] }));
+  const result = await evaluate({
+    issue,
+    sections,
+    worktreeDir: ctx.repo,
+    baseRef: ctx.base,
+    projectDir: "app",
+    gate: ctx.gate,
+    outDir: join(ctx.runDir, "evaluator-1"),
+    env: { ...env, OKLOOM_CLAUDE: fakeClaude, OKLOOM_FAKE_CLAUDE_SCRIPT: script, ...extraEnv },
+  });
+  const calls = readFileSync(`${script}.calls.jsonl`, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as FakeCall);
+  return { ...ctx, result, calls };
+}
+
+const passVerdict = {
+  criteria: [
+    { index: 1, result: "pass", reason: "ok になっている", evidence: ["src/value.txt"] },
+    { index: 2, result: "pass", reason: "証拠がある", evidence: ["evidence/result.txt"] },
+  ],
+  concerns: [],
+  summary: "完了条件をすべて満たしている",
+};
+
+function option(args: readonly string[], name: string): string | undefined {
+  const index = args.indexOf(name);
+  return index === -1 ? undefined : args[index + 1];
+}
+
+test("合格：テストを動かし直しても書き換えにならず、判定を型付きで受け取る", async () => {
+  const { result, calls, repo, base, head, gate, runDir } = await run(
+    {
+      // 評価役がテストを動かし直す。E2E の証拠（ignore されたディレクトリ）は書き換えに数えない
+      commands: [
+        [process.execPath, "check.mjs"],
+        [process.execPath, "e2e.mjs"],
+      ],
+      result: "判定を返しました",
+      structuredOutput: passVerdict,
+      costUsd: 0.25,
+    },
+    {
+      OKLOOM_RUN_ID: "20261210T000000Z-abcdef",
+      OKLOOM_BASE_COMMIT: "x",
+      OKLOOM_PROJECT_DIR: "app",
+    },
+  );
+  assert.equal(result.status, "pass", result.reason);
+  assert.equal(result.passed, true);
+  assert.equal(result.headCommit, head);
+  assert.equal(result.costUsd, 0.25);
+  assert.deepEqual(result.criteria, [
+    "src/value.txt が ok になっている",
+    "E2E の証拠に value=ok が残る",
+  ]);
+  assert.deepEqual(
+    result.verdict?.criteria.map((c) => c.result),
+    ["pass", "pass"],
+  );
+
+  // 起動の仕方：読み取りと Bash だけ、許可は読み取りと ①② のコマンドだけ、プロジェクトの設定を読まない
+  assert.equal(calls.length, 1);
+  const [call] = calls;
+  assert.ok(call !== undefined);
+  assert.equal(call.cwd, join(repo, "app"));
+  assert.equal(option(call.args, "--agent"), "okloom:evaluator");
+  assert.equal(option(call.args, "--tools"), "Read,Grep,Glob,Bash");
+  assert.equal(option(call.args, "--permission-mode"), "dontAsk");
+  assert.equal(
+    option(call.args, "--allowedTools"),
+    "Read,Grep,Glob,Bash(node check.mjs),Bash(node e2e.mjs)",
+  );
+  assert.equal(option(call.args, "--setting-sources"), "user");
+  assert.ok(call.args.includes("--strict-mcp-config"));
+  assert.equal(option(call.args, "--add-dir"), gate.outDir);
+  assert.match(option(call.args, "--json-schema") ?? "", /"criteria"/);
+  // hook（Stop・PreToolUse）が作業役と見なす環境変数は渡さない
+  assert.deepEqual(Object.keys(call.env).sort(), ["OKLOOM_CLAUDE"]);
+
+  // プロンプト：完了条件・Issue・差分・ゲートの結果だけ
+  assert.ok(call.prompt.includes('"criterion": "E2E の証拠に value=ok が残る"'));
+  assert.ok(call.prompt.includes(JSON.stringify(sections.goal)));
+  assert.ok(call.prompt.includes("-base\n+ok"));
+  assert.ok(call.prompt.includes(`${base}..${head}`));
+  assert.ok(call.prompt.includes("### 検証ゲート：合格"));
+
+  // 出力先：判定と起動の記録
+  const saved = JSON.parse(
+    readFileSync(join(runDir, "evaluator-1", EVALUATION_RESULT_FILE), "utf8"),
+  );
+  assert.equal(saved.status, "pass");
+  assert.ok(existsSync(join(runDir, "evaluator-1", EVALUATOR_RECORD_FILE)));
+  assert.match(formatEvaluationReport(result), /### 評価役：合格/);
+});
+
+test("不合格：完了条件が満たされていなければ、理由とともに不合格", async () => {
+  const { result } = await run({
+    structuredOutput: {
+      ...passVerdict,
+      criteria: [
+        passVerdict.criteria[0],
+        { index: 2, result: "fail", reason: "証拠に value=ok がない", evidence: [] },
+      ],
+      summary: "証拠が足りない",
+    },
+  });
+  assert.equal(result.status, "fail");
+  assert.equal(result.passed, false);
+  assert.match(result.reason, /不合格の完了条件: 2/);
+});
+
+test("不合格：テストを避ける迂回を指摘されたら、条件がすべて合格でも不合格", async () => {
+  const { result } = await run({
+    structuredOutput: {
+      ...passVerdict,
+      concerns: [{ kind: "test_bypass", detail: "E2E を飛ばしている", paths: ["e2e.mjs"] }],
+    },
+  });
+  assert.equal(result.status, "fail");
+  assert.match(result.reason, /テストを避ける迂回の指摘: 1 件/);
+});
+
+test("形の崩れ：構造化された判定がなければ不合格", async () => {
+  const { result } = await run({ result: '{"verdict":"pass"}' });
+  assert.equal(result.status, "invalid_verdict");
+  assert.equal(result.passed, false);
+  assert.equal(result.verdict, null);
+});
+
+test("形の崩れ：項目や番号が合わなければ不合格", async () => {
+  const { result } = await run({
+    structuredOutput: { verdict: "pass", criteria: [passVerdict.criteria[0]], summary: "" },
+  });
+  assert.equal(result.status, "invalid_verdict");
+  assert.deepEqual(result.problems, [
+    "判定: 知らない項目 verdict",
+    "完了条件 2 の判定がありません",
+    "concerns が配列ではありません",
+    "summary が空です",
+  ]);
+});
+
+test("形の崩れ：claude の出力が JSON でなければ不合格", async () => {
+  const { result } = await run({ rawStdout: "合格です" });
+  assert.equal(result.status, "claude_failed");
+  assert.equal(result.claudeFailure, "invalid_output");
+  assert.equal(result.passed, false);
+});
+
+test("書き換え：評価役がファイルを変えたら、合格の判定でも不合格", async () => {
+  const { result } = await run({
+    writeFiles: { "src/value.txt": "changed\n", "new.txt": "x" },
+    structuredOutput: passVerdict,
+  });
+  assert.equal(result.status, "worktree_modified");
+  assert.equal(result.passed, false);
+  assert.equal(result.verdict, null);
+  assert.deepEqual(result.problems, ["worktree:  M app/src/value.txt", "worktree: ?? app/new.txt"]);
+});
+
+test("書き換え：コミットや検証ゲートの記録の書き換えも見つける", async () => {
+  const ctx = await passedGate();
+  const script = join(ctx.runDir, "script.json");
+  writeFileSync(
+    script,
+    JSON.stringify({
+      runs: [
+        {
+          writeFiles: { [join(ctx.gate.outDir, "gate.json")]: "{}" },
+          commands: [["git", "commit", "--quiet", "--allow-empty", "-m", "評価役のコミット"]],
+          structuredOutput: passVerdict,
+        },
+      ],
+    }),
+  );
+  const result = await evaluate({
+    issue,
+    sections,
+    worktreeDir: ctx.repo,
+    baseRef: ctx.base,
+    projectDir: "app",
+    gate: ctx.gate,
+    outDir: join(ctx.runDir, "evaluator-1"),
+    env: { ...env, OKLOOM_CLAUDE: fakeClaude, OKLOOM_FAKE_CLAUDE_SCRIPT: script },
+  });
+  assert.equal(result.status, "worktree_modified");
+  assert.match(result.problems.join("\n"), /HEAD が .* に変わりました/);
+  assert.match(result.problems.join("\n"), /検証ゲートの記録: gate.json/);
+});
+
+test("使い方の誤り：①② に不合格の結果や、空でない出力先は受け付けない", async () => {
+  const ctx = await passedGate();
+  const base = {
+    issue,
+    sections,
+    worktreeDir: ctx.repo,
+    baseRef: ctx.base,
+    projectDir: "app",
+    env,
+  };
+  const failure = {
+    stage: "check",
+    kind: "command_failed",
+    reason: "x",
+    command: null,
+    paths: [],
+    outputTail: null,
+    logFile: null,
+  } as const;
+  await assert.rejects(
+    evaluate({
+      ...base,
+      gate: { ...ctx.gate, ok: false, failure },
+      outDir: join(ctx.runDir, "e1"),
+    }),
+    /合格した後にだけ/,
+  );
+  await assert.rejects(
+    evaluate({ ...base, gate: ctx.gate, outDir: ctx.gate.outDir }),
+    /空ではありません/,
+  );
+});
