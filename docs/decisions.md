@@ -94,6 +94,15 @@
 
 開発用の依存（2026-12-10 時点で PyPI に既知の脆弱性の登録がなく、公開から数日以上たった版）：ruff 0.17.6、mypy 2.4.1、pytest 9.2.0 と、その推移的依存。実行時の依存はない。
 
+## 2026-12-10（M0 #6 CI、サンプルアプリ）
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| サンプルアプリのジョブ | `ci.yml` に `example-web-ts`・`example-cli-py` の 2 つのジョブを足す。各サンプルのディレクトリで、README のコマンドどおりに依存を入れ、check と E2E を回す（web-ts：`npm ci` → `npm run check` → Playwright の Chromium を入れて `npm run e2e`。cli-py：`uv sync --locked` → ruff・ruff format の確認・mypy・単体テスト → `pytest tests/e2e`）。変更のあった場所に関係なく、PR ごとに毎回回す | M0 の完了条件「サンプルアプリ 2 つが check と E2E を持ち、どちらも通る」を PR 上の証拠にする。Okloom 本体の変更（プラグインやランナー）がサンプルでの動きに効くので、パスで絞らない |
+| サンプルの OS と版 | どちらも Ubuntu の 1 つだけにする。web-ts は Node 26.x、cli-py は `.python-version` の Python 3.14.11 | サンプルは利用者のアプリの代わりで、複数の版や OS への対応を売りにするものではない。Okloom 自身の Windows 対応はルートのジョブで確かめている。開発機（Windows）では各サンプルを作ったときに手元で確かめていて、cli-py は Linux で未確認だったので、Ubuntu で回す意味がある |
+| cli-py の Python の入れ方 | Python は `actions/setup-python` で `.python-version` の版を入れ、uv（0.13.13 に固定）はそれを使う。`UV_PYTHON_DOWNLOADS=never` で uv にダウンロードさせない | uv 0.13.13 の配布一覧には Linux 用の 3.14.11 がまだない（3.14.10 まで）。setup-python の配布（actions/python-versions）には 3.14.11 がある。uv の版を固定するのは、ルートの依存と同じく知らないうちに変わらないようにするため |
+| 追加した Actions | `actions/setup-python`（v7.1.0）・`astral-sh/setup-uv`（v10.4.2）。どちらもフル SHA で固定し、キャッシュは使わない | ルートのジョブと同じ方針（依存関係の脆弱性対応） |
+
 ## 未決（次に決めること）
 
 - 戦略セレクタの判定ロジックを、最初はルールベースで作るか（ロードマップの M5 で決める）
