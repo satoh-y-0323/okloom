@@ -111,6 +111,7 @@
 | cooldown | 通常の版の更新（version updates）は `cooldown.default-days: 7` で、公開から 7 日待って PR にする。minor と patch は 1 つの PR にまとめる | 乗っ取られたパッケージの悪意ある新版は、公開から数日のうちに見つかって取り下げられることが多い。脆弱性の修正は cooldown を受けないので、待つのは通常の更新だけになる。まとめるのは PR の数を減らして見落としを防ぐため |
 | 監査のワークフロー | `.github/workflows/audit.yml` を `ci.yml` と分けて置き、PR・main への push に加えて毎日（cron）と手動で回す。`npm audit --audit-level=low` と `uv audit --locked` で、既知の脆弱性が 1 件でもあれば失敗する。開発用の依存も対象にする | 変更がなくても、新しく公表された脆弱性に main で気づけるようにする。毎日回すのは監査だけにし、時間のかかる check と E2E は回さない。開発用の依存も CI や開発機で動くので、区別しない |
 | Python の監査の道具 | Issue では `pip-audit` の予定だったが、`uv audit`（uv 0.13.13 の組み込み、OSV を引く）に変える。実験的な機能なので `--preview-features audit-command` を付け、uv の版は固定のまま。動きが変わったら Dependabot の uv の更新 PR で気づける | `pip-audit` を CI で動かすには、それ自体と版の固定されていない推移的依存（10 個以上）を毎回入れることになり、依存を増やさない方針に反する。`uv audit` は追加の依存がなく、`uv.lock` をそのまま読める。既知の脆弱性がある版（requests 2.25.0）を入れたプロジェクトで、終了コード 1 になることを確かめた |
+| `@types/node` のメジャー更新 | Dependabot の npm の更新から、`@types/node` のメジャー更新だけを外す（`ignore`）。最低版の系列（v22）を上げるときに、人が合わせて上げる | 型は利用者に求める最低版の Node 22 に合わせている。v26 の型にすると、Node 22 にない API を使っても型チェックで気づけない。Dependabot が最初に作った更新 PR（#18・#19）で気づいた |
 | Dependabot の PR の検証 | 特別な扱いはせず、ほかの PR と同じく `ci.yml`（check・E2E）と `audit.yml` を通す。自動マージはまだしない | 依存の更新も、動作を変えうる変更であることは同じ。自動マージは M2 の承認判定ができてから決める |
 
 ## 未決（次に決めること）

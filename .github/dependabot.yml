@@ -11,6 +11,10 @@ updates:
       - "/examples/web-ts"
     schedule:
       interval: weekly
+    ignore:
+      # @types/node は利用者に求める最低版（Node 22）に合わせる。上げると Node 22 にない API を型チェックで見逃す
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
     cooldown:
       default-days: 7
     groups:
