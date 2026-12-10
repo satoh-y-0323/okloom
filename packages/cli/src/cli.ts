@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { checkNodeVersion } from "./node-version.ts";
+import { runCommand } from "./run.ts";
 
 export type Output = {
   readonly stdout: (text: string) => void;
@@ -7,6 +8,9 @@ export type Output = {
 };
 
 const HELP = `使い方: okloom <コマンド>
+
+コマンド:
+  run            Issue を 1 件取り込み、worktree で作業役を起動する
 
 オプション:
   -v, --version  版を表示する
@@ -28,8 +32,15 @@ function readOwnVersion(): string {
   throw new Error("package.json に version がありません");
 }
 
-/** CLI の本体。終了コードを返す。Node.js の版は呼び出し側から渡す（テストで差し替えるため）。 */
-export function run(args: readonly string[], nodeVersion: string, output: Output): number {
+/**
+ * CLI の本体。終了コードを返す（時間のかかるコマンドは Promise で返す）。
+ * Node.js の版は呼び出し側から渡す（テストで差し替えるため）。
+ */
+export function run(
+  args: readonly string[],
+  nodeVersion: string,
+  output: Output,
+): number | Promise<number> {
   const check = checkNodeVersion(nodeVersion);
   if (!check.ok) {
     output.stderr(`okloom: ${check.reason}\n`);
@@ -44,6 +55,9 @@ export function run(args: readonly string[], nodeVersion: string, output: Output
   if (first === undefined || first === "-h" || first === "--help") {
     output.stdout(HELP);
     return 0;
+  }
+  if (first === "run") {
+    return runCommand(args.slice(1), output);
   }
   output.stderr(`okloom: 不明なコマンドです: ${first}\n\n${HELP}`);
   return 1;
