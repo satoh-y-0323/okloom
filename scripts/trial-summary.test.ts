@@ -84,11 +84,51 @@ write(join(dir, "run.json"), {
       },
       outcome: "passed",
       feedback: null,
+      observed: [{ target: "e2e", kind: "command_failed", reason: "落ちたが observe" }],
+      reports: [{ role: "worker", target: "gate", detail: "d" }],
     },
   ],
   commits: ["1".repeat(40), "2".repeat(40)],
   pullRequest: "https://github.com/o/r/pull/42",
-  approval: null,
+  approval: { autoMerge: true, hits: [], changedFiles: 2, changedLines: 10 },
+  merge: {
+    status: "merged",
+    reason: null,
+    startedAt: "2026-12-10T00:04:00.000Z",
+    finishedAt: "2026-12-10T00:05:00.000Z",
+    lockWaitMs: 0,
+    rounds: [
+      {
+        round: 1,
+        base: "c".repeat(40),
+        commit: "3".repeat(40),
+        gate: {
+          dir: "merge-1",
+          ok: true,
+          stage: null,
+          kind: null,
+          reason: null,
+          durationMs: 5_000,
+        },
+        approval: { autoMerge: true, hits: [], changedFiles: 2, changedLines: 10 },
+        outcome: "merged",
+      },
+    ],
+    mergeCommit: "4".repeat(40),
+    afterMerge: {
+      commit: "4".repeat(40),
+      gate: { dir: "merge-1", ok: true, stage: null, kind: null, reason: null, durationMs: 5_000 },
+      issue: null,
+    },
+  },
+  budget: { maxCostUsd: 5, maxDurationMs: 3_600_000, exceeded: null },
+  modes: {
+    check: "enforce",
+    e2e: "observe",
+    evaluator: "enforce",
+    stopHook: "enforce",
+    preToolUseHook: "enforce",
+  },
 });
 const stop = (decision: string) =>
   JSON.stringify({
@@ -153,6 +193,7 @@ test("実行記録と hook の記録（同じ場所）から、試行ごとの�
         gate: "e2e/command_failed",
         gateSeconds: 9,
         evaluator: null,
+        observed: [],
       },
       {
         attempt: 2,
@@ -161,6 +202,7 @@ test("実行記録と hook の記録（同じ場所）から、試行ごとの�
         gate: "ok",
         gateSeconds: 8,
         evaluator: { status: "pass", seconds: 20, costUsd: 0.125 },
+        observed: ["e2e/command_failed"],
       },
     ],
     costUsd: 0.88,
@@ -168,6 +210,17 @@ test("実行記録と hook の記録（同じ場所）から、試行ごとの�
     stopHook: { block: 1, pass: 2 },
     preToolUseHook: { deny: 1 },
     deniedPaths: ["tests/e2e/x.py"],
+    approval: { autoMerge: true, hits: [] },
+    merge: {
+      status: "merged",
+      reason: null,
+      rounds: [{ round: 1, outcome: "merged", gate: "ok" }],
+      mergeCommit: "4".repeat(40),
+      afterMerge: "ok",
+    },
+    budget: { maxCostUsd: 5, exceeded: null },
+    nonEnforce: ["e2e=observe"],
+    reports: 1,
   });
   // 読めない記録は、理由を標準エラーに出して飛ばす
   assert.match(err, /20261209T000000Z-000000\/run.json: 版 2 の記録です/);
