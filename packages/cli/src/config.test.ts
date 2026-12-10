@@ -42,7 +42,46 @@ test("最小の設定に既定値を埋める", () => {
     maxFailures: 3,
     approval: null,
     budget: { maxCostUsd: 5, maxMinutes: 60 },
+    modes: {
+      check: "enforce",
+      e2e: "enforce",
+      evaluator: "enforce",
+      stopHook: "enforce",
+      preToolUseHook: "enforce",
+    },
   });
+});
+
+test("検証の段と hook のモード（modes）を読む。書かなかったものは enforce", () => {
+  const result = validateConfig({
+    ...minimal,
+    modes: { check: "observe", evaluator: "off", preToolUseHook: "observe" },
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.config.modes, {
+    check: "observe",
+    e2e: "enforce",
+    evaluator: "off",
+    stopHook: "enforce",
+    preToolUseHook: "observe",
+  });
+});
+
+test("modes の不正な値と知らない項目は示す", () => {
+  assert.match(problemsOf({ ...minimal, modes: "observe" }), /modes: オブジェクトにしてください/);
+  const problems = problemsOf({
+    ...minimal,
+    modes: { check: "warn", e2e: true, setup: "off" },
+  });
+  assert.match(problems, /modes\.setup: 知らない項目です/);
+  assert.match(
+    problems,
+    /modes\.check: off・observe・enforce のどれかにしてください（いまの値: "warn"）/,
+  );
+  assert.match(
+    problems,
+    /modes\.e2e: off・observe・enforce のどれかにしてください（いまの値: true）/,
+  );
 });
 
 test("費用と時間の上限（budget）を読む。書かなかった項目は既定値", () => {
@@ -198,6 +237,7 @@ test("ルート（Okloom 自身）の設定は正しく、検証の仕組みを�
     "packages/cli/src/approval.ts",
     "packages/cli/src/merge.ts",
     "packages/cli/src/budget.ts",
+    "packages/cli/src/verification.ts",
     "scripts/shared-files.test.ts",
     "package.json",
     "examples/web-ts/.okloom/config.json",

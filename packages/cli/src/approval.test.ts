@@ -8,7 +8,7 @@ import {
   judgeApproval,
   parseNumstat,
 } from "./approval.ts";
-import type { ApprovalRules } from "./config.ts";
+import { type ApprovalRules, DEFAULT_MODES } from "./config.ts";
 
 const change = (path: string, added = 1, deleted = 0): FileChange => ({ path, added, deleted });
 
@@ -27,6 +27,7 @@ const clean: ApprovalInput = {
   issueLabels: ["okloom", "self"],
   issueEdit: null,
   e2e: { passedCommands: 1, evidenceFiles: 2 },
+  modes: DEFAULT_MODES,
 };
 
 const rulesOf = (input: ApprovalInput): string[] => judgeApproval(input).hits.map((h) => h.rule);
@@ -166,12 +167,14 @@ test("当たった規則はすべて、決まった順に返す", () => {
     issueLabels: ["x"],
     issueEdit: { untrusted: [] },
     e2e: { passedCommands: 0, evidenceFiles: 0 },
+    modes: { ...DEFAULT_MODES, evaluator: "off" },
   });
   assert.equal(decision.autoMerge, false);
   assert.deepEqual(
     decision.hits.map((h) => h.rule),
     [
       "e2e_evidence_missing",
+      "verification_relaxed",
       "outside_project",
       "dependency_files",
       "escalate_path",
@@ -219,4 +222,26 @@ test("PR に載せる文章に、判定と当たった規則・根拠・差分�
   assert.match(text, /- `escalate_path`：.*\n {2}- `src\/a\.ts`\n {2}- `src\/a\.test\.ts`/);
   assert.match(text, /差分の大きさ：2 ファイル、32 行/);
   assert.match(formatApprovalReport(judgeApproval(clean)), /判定：\*\*自動マージしてよい\*\*/);
+});
+
+test("検証の段か hook が 1 つでも enforce でなければ、規則に関係なく人に回す（M2 #59）", () => {
+  for (const target of ["check", "e2e", "evaluator", "stopHook", "preToolUseHook"] as const) {
+    for (const mode of ["off", "observe"] as const) {
+      const decision = judgeApproval({ ...clean, modes: { ...DEFAULT_MODES, [target]: mode } });
+      assert.equal(decision.autoMerge, false, `${target}=${mode}`);
+      assert.deepEqual(decision.hits, [
+        {
+          rule: "verification_relaxed",
+          detail:
+            "検証の段か hook が enforce ではありません（設定の modes）。止めずに通した検証があるので、自動マージしません",
+          items: [`${target}=${mode}`],
+        },
+      ]);
+    }
+  }
+  const all = judgeApproval({
+    ...clean,
+    modes: { ...DEFAULT_MODES, check: "observe", preToolUseHook: "off" },
+  });
+  assert.deepEqual(all.hits[0]?.items, ["check=observe", "preToolUseHook=off"]);
 });

@@ -10,6 +10,10 @@
  * 4. setup → 5. check → 6. e2e：設定のコマンドを、プロジェクトのディレクトリで shell を通して順に動かす
  * 7. evidence：E2E が作った証拠を集め、1 つもなければ不合格
  *
+ * check（5）と e2e（6・7）は、設定の modes で off・observe・enforce を選べる（decisions.md「M2 #59」）。
+ * off は動かさない（両方 off なら setup も動かさない）。observe は動かすが、落ちても不合格にせず、
+ * 止めていたはずの理由を結果の observed に残して次の段に進む。1〜4 は常に enforce。
+ *
  * コマンドの出力は UTF-8 として読み、Windows では UTF-8 として読めない行を OS の既定の文字コードで読み直す
  * （output-encoding.ts）。
  * 結果・コマンドの出力・証拠は、呼ぶ側が渡した出力先のディレクトリ（実行記録の置き場所）に書く。
@@ -34,6 +38,7 @@ import {
   CONFIG_FILE,
   configPathInRepo,
   isProtectedPath,
+  type Mode,
   matchesAnyProtectedPattern,
   type OkloomConfig,
   REPO_PROTECTED_PATHS,
@@ -131,6 +136,12 @@ export type GateFailure = {
   readonly logFile: string | null;
 };
 
+/** observe の段で落ちたもの（止めていたはずのもの）。形は GateFailure と同じ */
+export type GateObservation = GateFailure;
+
+/** モードを選べる段（設定の modes の check と e2e） */
+export type GateModes = { readonly check: Mode; readonly e2e: Mode };
+
 type GateResultBase = {
   readonly startedAt: string;
   readonly finishedAt: string;
@@ -139,8 +150,14 @@ type GateResultBase = {
   readonly baseRef: string;
   readonly projectDir: string;
   readonly outDir: string;
-  /** 通った段（落ちた段は含まない） */
+  /** check と e2e のモード。設定を読めなければ enforce */
+  readonly modes: GateModes;
+  /** 通った段（落ちた段・off で動かさなかった段・observe で落ちた段は含まない） */
   readonly passedStages: readonly GateStage[];
+  /** off で動かさなかった段 */
+  readonly skippedStages: readonly GateStage[];
+  /** observe の段で落ちたもの。止めずに次の段に進んだ */
+  readonly observed: readonly GateObservation[];
   readonly commands: readonly CommandRun[];
   /** 集めた証拠。E2E が落ちたときも、作業役が原因を読めるよう集める */
   readonly evidence: readonly EvidenceFile[];
@@ -313,8 +330,11 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   if (outputEncoding !== null) new TextDecoder(outputEncoding);
 
   const passedStages: GateStage[] = [];
+  const skippedStages: GateStage[] = [];
+  const observed: GateObservation[] = [];
   const commands: CommandRun[] = [];
   let evidence: EvidenceFile[] = [];
+  let modes: GateModes = { check: "enforce", e2e: "enforce" };
 
   const finish = (failure: GateFailure | null): GateResult => {
     const finishedAt = new Date();
@@ -326,7 +346,10 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       baseRef: options.baseRef,
       projectDir: options.projectDir,
       outDir,
+      modes,
       passedStages,
+      skippedStages,
+      observed,
       commands,
       evidence,
     };
@@ -362,6 +385,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   } catch (error) {
     return fail("config", "config_invalid", error instanceof Error ? error.message : String(error));
   }
+  modes = { check: config.modes.check, e2e: config.modes.e2e };
   const tracked = git(["ls-files", "-z", "--", ...config.e2e.evidence.map(literal)], projectAbs);
   if (!tracked.ok) return fail("config", "git_error", tracked.error);
   const trackedEvidence = nulList(tracked.stdout);
@@ -413,7 +437,13 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   }
   passedStages.push("protected");
 
-  // 4〜6. コマンド
+  // 4〜6. コマンド。setup は、check と e2e のどちらかを動かすときだけ動かす（常に enforce）
+  const modeOf = (stage: CommandStage): Mode =>
+    stage === "setup"
+      ? modes.check === "off" && modes.e2e === "off"
+        ? "off"
+        : "enforce"
+      : modes[stage];
   const stages: readonly [CommandStage, readonly string[]][] = [
     ["setup", config.setup],
     ["check", config.check.commands],
@@ -421,6 +451,11 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   ];
   mkdirSync(join(outDir, "logs"), { recursive: true });
   for (const [stage, list] of stages) {
+    const mode = modeOf(stage);
+    if (mode === "off") {
+      skippedStages.push(stage);
+      continue;
+    }
     if (stage === "e2e") {
       // 作業役や前の実行が置いたファイルを証拠に数えないよう、E2E の前に消す
       for (const path of config.e2e.evidence) {
@@ -479,19 +514,35 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       if (failure !== null) break;
     }
     if (stage === "e2e") evidence = collectEvidence(projectAbs, outDir, config.e2e.evidence);
-    if (failure !== null) return finish(failure);
+    if (failure !== null) {
+      if (mode !== "observe") return finish(failure);
+      observed.push(failure);
+      continue;
+    }
     passedStages.push(stage);
   }
 
-  // 7. 証拠
-  if (evidence.length === 0) {
-    return fail(
-      "evidence",
-      "evidence_missing",
-      `E2E は通りましたが、証拠が 1 つもありません（置き場所: ${config.e2e.evidence.join(", ")}）。E2E が証拠を書き出すようにしてください`,
-    );
+  // 7. 証拠（e2e のモードに従う）
+  if (modes.e2e === "off") {
+    skippedStages.push("evidence");
+    return finish(null);
   }
-  passedStages.push("evidence");
+  if (evidence.length === 0) {
+    const missing: GateFailure = {
+      stage: "evidence",
+      kind: "evidence_missing",
+      reason: `E2E は通りましたが、証拠が 1 つもありません（置き場所: ${config.e2e.evidence.join(", ")}）。E2E が証拠を書き出すようにしてください`,
+      command: null,
+      paths: [],
+      outputTail: null,
+      logFile: null,
+    };
+    if (modes.e2e !== "observe") return finish(missing);
+    // E2E のコマンドが落ちたのを記録したなら、証拠がないことは重ねて記録しない
+    if (!observed.some((o) => o.stage === "e2e")) observed.push(missing);
+    return finish(null);
+  }
+  if (!observed.some((o) => o.stage === "e2e")) passedStages.push("evidence");
   return finish(null);
 }
 
@@ -565,6 +616,19 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
   const lines = [head, ""];
   if (!result.ok) lines.push(`理由: ${result.failure.reason}`, "");
   lines.push(`ベースのコミット: \`${result.baseRef}\``, "");
+  if (result.modes.check !== "enforce" || result.modes.e2e !== "enforce") {
+    lines.push(
+      `モード: ①型・lint・テスト \`${result.modes.check}\`、②E2E \`${result.modes.e2e}\`（enforce でない段は、落ちても不合格にしません）`,
+      "",
+    );
+  }
+  if (result.observed.length > 0) {
+    lines.push("**observe で止めなかったもの**（enforce なら不合格）:", "");
+    for (const o of result.observed) {
+      lines.push(`- ${STAGE_LABELS[o.stage]}（${o.kind}）：${cell(o.reason)}`);
+    }
+    lines.push("");
+  }
   if (result.commands.length > 0) {
     lines.push("| 段 | コマンド | 結果 | 時間 |", "|---|---|---|---|");
     for (const run of result.commands) {

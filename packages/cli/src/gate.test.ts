@@ -15,7 +15,10 @@ const base = {
   baseRef: "0123456789abcdef0123456789abcdef01234567",
   projectDir: "app",
   outDir: "/runs/1",
+  modes: { check: "enforce", e2e: "enforce" },
   passedStages: [],
+  skippedStages: [],
+  observed: [],
   commands: [],
   evidence: [],
 } as const;
@@ -82,4 +85,32 @@ test("コマンドの表の | はエスケープする", () => {
     formatGateReport(result),
     /\| ①型・lint・テスト \| `a \\\| b` \| 成功 \| 1\.5 秒 \|/,
   );
+});
+
+test("enforce でない段があれば、モードと、observe で止めなかったものを PR の本文に載せる", () => {
+  const result: GateResult = {
+    ...base,
+    ok: true,
+    failure: null,
+    modes: { check: "observe", e2e: "off" },
+    skippedStages: ["e2e", "evidence"],
+    observed: [
+      {
+        stage: "check",
+        kind: "command_failed",
+        reason: "npm test が失敗しました（終了コード 1）",
+        command: "npm test",
+        paths: [],
+        outputTail: "",
+        logFile: "logs/check-1.log",
+      },
+    ],
+  };
+  const report = formatGateReport(result);
+  assert.match(report, /モード: ①型・lint・テスト `observe`、②E2E `off`/);
+  assert.match(
+    report,
+    /\*\*observe で止めなかったもの\*\*（enforce なら不合格）:\n\n- ①型・lint・テスト（command_failed）：npm test が失敗しました/,
+  );
+  assert.doesNotMatch(formatGateReport({ ...base, ok: true, failure: null }), /モード:|observe/);
 });

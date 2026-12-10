@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_MODES } from "./config.ts";
 import type { EvaluationResult } from "./evaluator.ts";
 import type { GateResult } from "./gate.ts";
 import type { AttemptRecord } from "./records.ts";
@@ -25,6 +26,9 @@ function gate(evidenceCount = 1): GateResult {
     baseRef: base,
     projectDir: "app",
     outDir: "/runs/x/gate-2",
+    modes: { check: "enforce", e2e: "enforce" },
+    skippedStages: [],
+    observed: [],
     passedStages: ["config", "worktree", "protected", "setup", "check", "e2e", "evidence"],
     commands: [
       {
@@ -114,6 +118,7 @@ const attempts: AttemptRecord[] = [
     outcome: "gate_failed",
     feedback:
       "検証ゲートの「①型・lint・テスト」で不合格になりました（command_failed）。\n```\nerror\n```",
+    observed: [],
   },
   {
     attempt: 2,
@@ -140,6 +145,7 @@ const attempts: AttemptRecord[] = [
     },
     outcome: "passed",
     feedback: null,
+    observed: [],
   },
 ];
 
@@ -152,6 +158,12 @@ const input = {
   workerSummary: "並べ替えを足しました",
   commits: [`${"2".repeat(40)} 並べ替えを足す`],
   changedFiles: ["app/src/sort.ts", "app/package.json"],
+  verification: {
+    runId: "20261210T000000Z-abcdef",
+    methods: ["tests", "e2e", "evaluator"] as const,
+    modes: DEFAULT_MODES,
+    observed: [],
+  },
   approval: {
     autoMerge: false,
     hits: [
@@ -202,6 +214,65 @@ test("PR の本文は PR テンプレートの見出しの順に並び、Issue�
   assert.ok(body.indexOf("### 承認判定") > body.indexOf("## 何で検証したか（証拠）"));
   assert.ok(body.indexOf("### 承認判定") < body.indexOf("## 追加した依存とその理由"));
   assert.equal(pullRequestTitle(input.issue), "並べ替え (#12)");
+  // 検証の記録は、機械で読めるトレーラーの形で載せる
+  assert.match(
+    body,
+    /```text\nOkloom-Run: 20261210T000000Z-abcdef\nOkloom-Verified-By: tests, e2e, evaluator\nOkloom-Modes: check=enforce e2e=enforce evaluator=enforce stopHook=enforce preToolUseHook=enforce\nOkloom-Observed: none\n```/,
+  );
+  assert.ok(body.indexOf("### 検証の記録") > body.indexOf("## 何で検証したか（証拠）"));
+});
+
+test("enforce でない段は、何で検証したかに動かしていない・止めなかったことを書き、記録に残す", () => {
+  const observedGate: GateResult = {
+    ...gate(0),
+    modes: { check: "observe", e2e: "enforce" },
+    passedStages: ["config", "worktree", "protected", "setup", "e2e"],
+    observed: [
+      {
+        stage: "check",
+        kind: "command_failed",
+        reason: "npm run check が失敗しました",
+        command: "npm run check",
+        paths: [],
+        outputTail: "",
+        logFile: "logs/check-1.log",
+      },
+    ],
+  };
+  const [first, second] = attempts as [AttemptRecord, AttemptRecord];
+  const body = formatPullRequestBody({
+    ...input,
+    gate: observedGate,
+    evaluation: null,
+    attempts: [
+      first,
+      {
+        ...second,
+        evaluator: null,
+        observed: [{ target: "check", kind: "command_failed", reason: "落ちた" }],
+      },
+    ],
+    verification: {
+      runId: "r",
+      methods: [],
+      modes: { ...DEFAULT_MODES, check: "observe", evaluator: "off" },
+      observed: ["check"],
+    },
+  });
+  assert.match(
+    body,
+    /- テスト：`npm run check` を Okloom が動かして落ちましたが、observe なので止めませんでした/,
+  );
+  assert.match(body, /- その他：動かしていません（設定の modes で off）/);
+  assert.match(body, /### 評価役：動かしていません（設定の modes\.evaluator が off）/);
+  assert.match(body, /\*\*検証されていません\*\*/);
+  assert.match(body, /enforce でない段と hook：check（observe）、evaluator（off）/);
+  assert.match(body, /Okloom-Verified-By: none\n/);
+  assert.match(body, /Okloom-Observed: check\n/);
+  assert.match(
+    body,
+    /\| 2 \| 完了 `2222222` \| 合格（observe で止めず：command_failed） \| — \| 合格 \|/,
+  );
 });
 
 test("依存の定義ファイルが変わっていなければ、追加した依存は「なし」", () => {

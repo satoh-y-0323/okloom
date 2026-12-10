@@ -16,6 +16,13 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  MODE_TARGETS,
+  MODES,
+  type Mode,
+  type ModeTarget,
+  type VerificationModes,
+} from "./config.ts";
 
 /** run.json の版。形を変えたら上げ、decisions.md に書く */
 export const RUN_RECORD_VERSION = 3;
@@ -101,6 +108,28 @@ export type AttemptRecord = {
   readonly outcome: AttemptOutcome;
   /** 落ちた理由を作業役・人に向けて書いた文章。合格なら null */
   readonly feedback: string | null;
+  /**
+   * observe の段（check・e2e・evaluator）で止めなかったもの（M2 #59 で足した項目）。enforce なら
+   * 不合格だった理由。この項目を足す前の記録は空（読むときは、無ければ空とみなす）
+   */
+  readonly observed: readonly ObservationRecord[];
+};
+
+/** observe で止めなかったもの 1 つ（verification.ts の Observation） */
+export type ObservationRecord = {
+  /** 段か hook（config.ts の MODE_TARGETS） */
+  readonly target: ModeTarget;
+  /** 落ちた種類（gate.ts の GateFailureKind、evaluator.ts の EvaluationStatus） */
+  readonly kind: string;
+  readonly reason: string;
+};
+
+/** PR に残した検証の記録（verification.ts。M2 #59） */
+export type VerificationSummary = {
+  /** 動かして合格した方法（tests・e2e・evaluator）。空なら「なし」 */
+  readonly methods: readonly string[];
+  /** observe で止めなかったものがあった段と hook */
+  readonly observed: readonly ModeTarget[];
 };
 
 /**
@@ -219,6 +248,16 @@ export type RunRecord = {
    * （読むときは、無ければ null とみなす）。使った額と時間は attempts の各回の値を読む側で足す
    */
   readonly budget: BudgetRecord | null;
+  /**
+   * 検証の段と hook のモード（M2 #59 で足した項目）。実行を始めたときの設定の値。この項目を足す前の
+   * 記録は null（読むときは、無ければ null とみなす。その頃はすべて enforce）
+   */
+  readonly modes: VerificationModes | null;
+  /**
+   * PR に残した検証の記録（M2 #59 で足した項目）。PR を作ったときだけ入る。それ以外とこの項目を
+   * 足す前の記録は null
+   */
+  readonly verification: VerificationSummary | null;
 };
 
 /** 費用と時間の上限と、上限に達して止めたか（budget.ts） */
@@ -233,7 +272,8 @@ export type BudgetRecord = {
 export type StopHookLine = {
   readonly time: string;
   readonly sessionId: string;
-  readonly decision: "block" | "pass" | "over_limit" | "error";
+  /** observe：設定のモードが observe なので、条件を満たしていないが止めずに通した（M2 #59） */
+  readonly decision: "block" | "pass" | "over_limit" | "error" | "observe";
   readonly blocks: number;
   readonly problems: readonly string[];
 };
@@ -243,7 +283,8 @@ export type PreToolUseHookLine = {
   readonly time: string;
   readonly sessionId: string;
   readonly toolName: string;
-  readonly decision: "deny" | "error";
+  /** observe：設定のモードが observe なので、止めるはずのものを止めずに通した（M2 #59） */
+  readonly decision: "deny" | "error" | "observe";
   readonly hits: readonly { readonly path: string; readonly protectedBy: string }[];
   readonly problems: readonly string[];
 };
@@ -431,6 +472,40 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
     evaluator,
     outcome: oneOf(a, "outcome", path, ATTEMPT_OUTCOMES),
     feedback: nullableStringAt(a, "feedback", path),
+    observed:
+      a.observed === undefined
+        ? []
+        : arrayAt(a, "observed", path).map((item, i) => {
+            const op = `${path}.observed[${i}]`;
+            const o = objectAt(item, op);
+            return {
+              target: oneOf(o, "target", op, MODE_TARGETS),
+              kind: stringAt(o, "kind", op),
+              reason: stringAt(o, "reason", op),
+            };
+          }),
+  };
+}
+
+function modesOf(value: unknown, path: string): VerificationModes {
+  const m = objectAt(value, path);
+  const modes = {} as Record<ModeTarget, Mode>;
+  for (const target of MODE_TARGETS) modes[target] = oneOf(m, target, path, MODES);
+  return modes;
+}
+
+function verificationOf(value: unknown, path: string): VerificationSummary {
+  const v = objectAt(value, path);
+  return {
+    methods: stringsAt(v, "methods", path),
+    observed: stringsAt(v, "observed", path).map((target, i) => {
+      if (!(MODE_TARGETS as readonly string[]).includes(target)) {
+        throw new ShapeError(
+          `${path}.observed[${i}] が ${MODE_TARGETS.join("・")} のどれでもありません: ${target}`,
+        );
+      }
+      return target as ModeTarget;
+    }),
   };
 }
 
@@ -552,6 +627,11 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
       merge: r.merge === undefined || r.merge === null ? null : mergeOf(r.merge, `${p}.merge`),
       budget:
         r.budget === undefined || r.budget === null ? null : budgetOf(r.budget, `${p}.budget`),
+      modes: r.modes === undefined || r.modes === null ? null : modesOf(r.modes, `${p}.modes`),
+      verification:
+        r.verification === undefined || r.verification === null
+          ? null
+          : verificationOf(r.verification, `${p}.verification`),
     };
     if (
       record.approval !== null &&
@@ -598,8 +678,8 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
   }
 }
 
-const STOP_DECISIONS = ["block", "pass", "over_limit", "error"] as const;
-const PRE_TOOL_USE_DECISIONS = ["deny", "error"] as const;
+const STOP_DECISIONS = ["block", "pass", "over_limit", "error", "observe"] as const;
+const PRE_TOOL_USE_DECISIONS = ["deny", "error", "observe"] as const;
 
 function parseStopHookLine(value: unknown): StopHookLine {
   const o = objectAt(value, "行");

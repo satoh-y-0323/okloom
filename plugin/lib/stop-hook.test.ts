@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -20,7 +20,10 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 /** check が「ok.txt があれば通る」設定を、projectDir に置いたリポジトリを作る。ベースのコミット ID を返す。 */
-function makeRepo(projectDir = "."): { repo: string; base: string } {
+function makeRepo(
+  projectDir = ".",
+  extra: Record<string, unknown> = {},
+): { repo: string; base: string } {
   const repo = mkdtempSync(join(tmpdir(), "okloom-stop-"));
   tempDirs.push(repo);
   git(repo, "init", "-q", "-b", "main");
@@ -32,6 +35,7 @@ function makeRepo(projectDir = "."): { repo: string; base: string } {
       check: { commands: [`node -e "require('fs').accessSync('ok.txt')"`] },
       e2e: { commands: ["echo e2e"], evidence: ["out/"] },
       issueLabels: ["okloom"],
+      ...extra,
     }),
   );
   writeFileSync(join(repo, projectDir, "ok.txt"), "ok\n");
@@ -206,4 +210,35 @@ test("入力や ID が不正なら、止めずに理由を見せる", () => {
     assert.ok("systemMessage" in output);
     assert.match(output.systemMessage, /動けませんでした/);
   }
+});
+
+test("modes.stopHook が observe なら、満たしていなくても止めずに、止めていたはずの理由を記録する", () => {
+  const { repo, base } = makeRepo(".", { modes: { stopHook: "observe" } });
+  writeFileSync(join(repo, "new.txt"), "x");
+  for (let i = 0; i < 3; i++) {
+    assert.deepEqual(runStopHook(input(repo), { env: envOf(base) }), {});
+  }
+  const lines = events(repo);
+  assert.deepEqual(
+    lines.map((e) => [e.decision, e.blocks]),
+    [
+      ["observe", 0],
+      ["observe", 0],
+      ["observe", 0],
+    ],
+  );
+  assert.match(lines[0]?.problems[0] ?? "", /コミットしていない変更[\s\S]*new\.txt/);
+  // 止めていないので、止めた回数は数えない
+  assert.equal(existsSync(join(stateDirOf(repo, "run-1"), "stop-hook.json")), false);
+  // 満たしていれば、observe でも pass を記録する
+  rmSync(join(repo, "new.txt"));
+  runStopHook(input(repo), { env: envOf(base) });
+  assert.equal(events(repo).at(-1)?.decision, "pass");
+});
+
+test("modes.stopHook が off なら、確かめず記録もしない", () => {
+  const { repo, base } = makeRepo(".", { modes: { stopHook: "off" } });
+  writeFileSync(join(repo, "new.txt"), "x");
+  assert.deepEqual(runStopHook(input(repo), { env: envOf(base) }), {});
+  assert.equal(existsSync(join(stateDirOf(repo, "run-1"), "stop-hook.jsonl")), false);
 });

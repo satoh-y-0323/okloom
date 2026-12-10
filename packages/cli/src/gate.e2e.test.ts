@@ -196,6 +196,84 @@ test("check が落ちたら、E2E に進まずに理由と出力を返す", asyn
   assert.match(formatGateFeedback(result), /①型・lint・テスト[\s\S]*型エラー/);
 });
 
+test("check が observe なら、落ちても E2E に進んで合格にし、止めていたはずの理由を observed に残す", async () => {
+  const { repo, base } = worked("check-observe", "bad-check", { modes: { check: "observe" } });
+  const result = await gate(repo, base);
+
+  assert.ok(result.ok, formatGateFeedback(result));
+  assert.deepEqual(result.modes, { check: "observe", e2e: "enforce" });
+  assert.deepEqual(result.passedStages, [
+    "config",
+    "worktree",
+    "protected",
+    "setup",
+    "e2e",
+    "evidence",
+  ]);
+  assert.deepEqual(
+    result.observed.map((o) => [o.stage, o.kind, o.command]),
+    [["check", "command_failed", "node check.mjs"]],
+  );
+  assert.match(result.observed[0]?.outputTail ?? "", /型エラー/);
+  const saved = JSON.parse(readFileSync(join(result.outDir, "gate.json"), "utf8"));
+  assert.equal(saved.observed[0].stage, "check");
+  assert.match(
+    formatGateReport(result),
+    /observe で止めなかったもの[\s\S]*①型・lint・テスト（command_failed）/,
+  );
+});
+
+test("e2e が observe なら、E2E のコマンドが落ちても証拠がなくても合格にし、記録は 1 つにまとめる", async () => {
+  const e2eFail = worked("e2e-observe", "bad-e2e", { modes: { e2e: "observe" } });
+  const failed = await gate(e2eFail.repo, e2eFail.base);
+  assert.ok(failed.ok);
+  assert.deepEqual(
+    failed.observed.map((o) => [o.stage, o.kind]),
+    [["e2e", "command_failed"]],
+  );
+  assert.equal(failed.passedStages.includes("evidence"), false);
+
+  const { repo, base } = worked("evidence-observe", "no-evidence", { modes: { e2e: "observe" } });
+  const missing = await gate(repo, base);
+  assert.ok(missing.ok);
+  assert.deepEqual(
+    missing.observed.map((o) => [o.stage, o.kind]),
+    [["evidence", "evidence_missing"]],
+  );
+  assert.deepEqual(missing.passedStages.slice(-2), ["check", "e2e"]);
+});
+
+test("off の段は動かさない。check と e2e が両方 off なら setup も動かさない", async () => {
+  const checkOff = worked("check-off", "bad-check", { modes: { check: "off" } });
+  const result = await gate(checkOff.repo, checkOff.base);
+  assert.ok(result.ok, formatGateFeedback(result));
+  assert.deepEqual(result.skippedStages, ["check"]);
+  assert.deepEqual(
+    result.commands.map((run) => run.stage),
+    ["setup", "e2e"],
+  );
+  assert.deepEqual(result.observed, []);
+
+  const both = worked("both-off", "bad-e2e", { modes: { check: "off", e2e: "off" } });
+  const none = await gate(both.repo, both.base);
+  assert.ok(none.ok);
+  assert.deepEqual(none.commands, []);
+  assert.deepEqual(none.evidence, []);
+  assert.deepEqual(none.skippedStages, ["setup", "check", "e2e", "evidence"]);
+  assert.deepEqual(none.passedStages, ["config", "worktree", "protected"]);
+});
+
+test("モードに関係なく、保護されたパスを変えたコミットは不合格（ゲートの前の段は常に enforce）", async () => {
+  const { repo, base } = makeRepo("observe-protected", {
+    modes: { check: "off", e2e: "off" },
+  });
+  write(repo, { "app/e2e.mjs": "// 消した\n" });
+  commit(repo, "E2E を消す");
+  const result = await gate(repo, base);
+  assert.equal(result.ok, false);
+  assert.equal(result.failure?.kind, "protected_path_changed");
+});
+
 const CP932_LINE = "E 日本語のテスト\r\n";
 
 /** cp932 で書いて落ちたときの、ログと出力の末尾と作業役への文章 */

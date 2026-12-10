@@ -6,11 +6,17 @@
  * git を読むのは呼ぶ側（run.ts）。実際のマージは #57 で行う。
  *
  * 次のどれかに当たったら人に回す。当たったものはすべて返す（最初の 1 つで止めない）。
- * - 規則に関係なく：E2E の証拠がない、設定に規則（approval）がない、プロジェクトの外を変えた、
+ * - 規則に関係なく：E2E の証拠がない、検証の段か hook が enforce でない（M2 #59）、設定に規則（approval）がない、プロジェクトの外を変えた、
  *   依存の定義ファイルを変えた、取り込んだ後に Issue の題名か本文が変わった（M2 #58）
  * - 設定の規則：触ったら人に回すパス、ファイル数・行数の上限、Issue のラベル
  */
-import { type ApprovalRules, matchesAnyProtectedPattern, normalizeRelativePath } from "./config.ts";
+import {
+  type ApprovalRules,
+  MODE_TARGETS,
+  matchesAnyProtectedPattern,
+  normalizeRelativePath,
+  type VerificationModes,
+} from "./config.ts";
 
 /** 依存の定義ファイル。変わっていれば人に回し、PR の「追加した依存」に挙げる */
 const DEPENDENCY_FILES =
@@ -24,6 +30,8 @@ export function dependencyFiles(paths: readonly string[]): string[] {
 export const APPROVAL_RULES = [
   /** E2E のコマンドが合格していないか、証拠が 1 つもない。規則に関係なく人に回す */
   "e2e_evidence_missing",
+  /** 検証の段か hook のモード（設定の modes）が enforce でない。規則に関係なく人に回す（M2 #59） */
+  "verification_relaxed",
   /** 設定に approval がない。何も書かなければ、すべて人に回す */
   "not_configured",
   /** プロジェクトのディレクトリの外のファイルを変えた */
@@ -72,6 +80,8 @@ export type ApprovalInput = {
     /** 集めた証拠のファイルの数 */
     readonly evidenceFiles: number;
   };
+  /** 検証の段と hook のモード（設定の modes） */
+  readonly modes: VerificationModes;
 };
 
 /** 当たった規則 1 つと、その根拠 */
@@ -116,6 +126,15 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
       rule: "e2e_evidence_missing",
       detail: `E2E の証拠がありません（合格した E2E のコマンド ${input.e2e.passedCommands} 個、証拠 ${input.e2e.evidenceFiles} 件）`,
       items: [],
+    });
+  }
+  const relaxed = MODE_TARGETS.filter((target) => input.modes[target] !== "enforce");
+  if (relaxed.length > 0) {
+    hits.push({
+      rule: "verification_relaxed",
+      detail:
+        "検証の段か hook が enforce ではありません（設定の modes）。止めずに通した検証があるので、自動マージしません",
+      items: relaxed.map((target) => `${target}=${input.modes[target]}`),
     });
   }
   if (rules === null) {

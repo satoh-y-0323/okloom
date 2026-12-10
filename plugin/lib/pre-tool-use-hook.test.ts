@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -49,7 +50,7 @@ type Fixture = {
 };
 
 /** projectDir に、e2e/ と package.json を保護する設定を置いたリポジトリ。 */
-function makeRepo(projectDir = "."): Fixture {
+function makeRepo(projectDir = ".", extra: Record<string, unknown> = {}): Fixture {
   const repo = tempDir("okloom-pre-");
   const project = join(repo, projectDir);
   git(repo, "init", "-q", "-b", "main");
@@ -61,6 +62,7 @@ function makeRepo(projectDir = "."): Fixture {
       e2e: { commands: ["echo e2e"], evidence: ["out/"] },
       protectedPaths: ["e2e/", "package.json"],
       issueLabels: ["okloom"],
+      ...extra,
     }),
   );
   write(join(project, "e2e", "a.spec.ts"));
@@ -573,4 +575,56 @@ test("止めたコマンドを記録に残す", () => {
     line?.commands.map((c) => c.command),
     ["gh issue", "curl・sh"],
   );
+});
+
+function records(repo: Fixture, runId: string): PreToolUseEvent[] {
+  const file = join(stateDirOf(repo.repo, runId), RECORD_FILE);
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as PreToolUseEvent);
+}
+
+test("modes.preToolUseHook が observe なら、止めるはずのものを止めずに通し、記録に残す", () => {
+  const repo = makeRepo(".", { modes: { preToolUseHook: "observe" } });
+  const env = { OKLOOM_RUN_ID: "run-observe" };
+  assert.deepEqual(decide(repo, "Bash", { command: "rm e2e/a.spec.ts" }, { env }), {});
+  assert.deepEqual(decide(repo, "Bash", { command: "git push origin HEAD" }, { env }), {});
+  assert.deepEqual(
+    decide(repo, "Write", { file_path: join(repo.project, "src", "ok.ts") }, { env }),
+    {},
+  );
+  const lines = records(repo, "run-observe");
+  assert.deepEqual(
+    lines.map((line) => line.decision),
+    ["observe", "observe"],
+  );
+  assert.deepEqual(
+    lines[0]?.hits.map((hit) => [hit.path, hit.source]),
+    [["e2e/a.spec.ts", "rm"]],
+  );
+  assert.equal(lines[1]?.commands[0]?.command, "git push");
+});
+
+test("modes.preToolUseHook が off なら、判定も記録もしない", () => {
+  const repo = makeRepo(".", { modes: { preToolUseHook: "off" } });
+  const env = { OKLOOM_RUN_ID: "run-off" };
+  assert.deepEqual(decide(repo, "Bash", { command: "rm e2e/a.spec.ts" }, { env }), {});
+  assert.deepEqual(
+    decide(repo, "Write", { file_path: join(repo.repo, ".github", "workflows", "x.yml") }, { env }),
+    {},
+  );
+  assert.deepEqual(records(repo, "run-off"), []);
+});
+
+test("設定を読めないときは、モードに関係なく、常に保護するパスで止める（いままでどおり）", () => {
+  const repo = makeRepo(".", { modes: { preToolUseHook: "off" } });
+  const env = { OKLOOM_RUN_ID: "run-off-noconfig", OKLOOM_BASE_COMMIT: "0".repeat(40) };
+  assert.ok(
+    denied(
+      decide(repo, "Write", { file_path: join(repo.project, ".okloom", "config.json") }, { env }),
+    ),
+  );
+  assert.equal(records(repo, "run-off-noconfig")[0]?.decision, "deny");
 });
