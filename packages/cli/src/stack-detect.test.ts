@@ -37,17 +37,12 @@ function names(items: readonly Item[]): string[] {
 }
 
 function npmLocked(lockPath: string, name: string): string {
-  const lock = JSON.parse(
-    readFileSync(join(repoRoot, lockPath), "utf8"),
-  );
+  const lock = JSON.parse(readFileSync(join(repoRoot, lockPath), "utf8"));
   return lock.packages[`node_modules/${name}`].version;
 }
 
 function uvLocked(name: string): string {
-  const text = readFileSync(
-    join(repoRoot, "examples/cli-py/uv.lock"),
-    "utf8",
-  );
+  const text = readFileSync(join(repoRoot, "examples/cli-py/uv.lock"), "utf8");
   const match = new RegExp(
     `\\[\\[package\\]\\]\\r?\\nname = "${name}"\\r?\\nversion = "([^"]+)"`,
   ).exec(text);
