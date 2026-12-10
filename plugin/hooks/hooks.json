@@ -1,0 +1,17 @@
+{
+  "description": "Okloom: keep the worker from stopping while checks fail or changes are uncommitted (only when started by the Okloom runner)",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/stop.ts"],
+            "timeout": 1800
+          }
+        ]
+      }
+    ]
+  }
+}

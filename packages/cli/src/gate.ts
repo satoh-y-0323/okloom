@@ -58,7 +58,10 @@ export type GateOptions = {
   readonly baseRef: string;
   /** リポジトリのルートから見たプロジェクトのディレクトリ（`/` 区切り）。ルートなら `.` */
   readonly projectDir: string;
-  /** 結果と証拠を書く出力先。worktree の外の、存在しないか空のディレクトリ */
+  /**
+   * 結果と証拠を書く出力先。worktree の外の、存在しないか空のディレクトリ。実行記録の置き場所
+   * （`~/.okloom/repos/<リポジトリ名>-<ハッシュ>/runs/<実行 ID>/`）の下に試行ごとに作る（例：`gate-1/`）
+   */
   readonly outDir: string;
   /** 1 つのコマンドの時間の上限（ミリ秒）。段ごとに指定する。省略時は DEFAULT_COMMAND_TIMEOUT_MS */
   readonly timeoutMs?: { readonly setup?: number; readonly check?: number; readonly e2e?: number };

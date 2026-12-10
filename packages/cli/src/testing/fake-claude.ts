@@ -9,7 +9,7 @@
  *
  * 起動のたびに台本の runs を先頭から 1 つずつ使う。何回目かは、台本の隣に置く呼び出しの記録
  * （<台本>.calls.jsonl。1 回の起動につき 1 行）の行数で決める。テストはこの記録を読んで、
- * 渡された引数・作業ディレクトリ・プロンプトを確かめられる。
+ * 渡された引数・作業ディレクトリ・プロンプト・OKLOOM_ で始まる環境変数を確かめられる。
  *
  * npm の依存を持たず、ビルドもしない（Node が型を取り除いてそのまま動かす）。公開する tarball には入れない。
  */
@@ -68,6 +68,8 @@ export type FakeCall = {
   readonly args: readonly string[];
   readonly cwd: string;
   readonly prompt: string;
+  /** 渡された環境変数のうち、OKLOOM_ で始まるもの（OKLOOM_FAKE_ を除く） */
+  readonly env: Readonly<Record<string, string>>;
 };
 
 function fail(message: string): never {
@@ -180,7 +182,15 @@ function main(): void {
   const index = existsSync(callsFile)
     ? readFileSync(callsFile, "utf8").split("\n").filter(Boolean).length
     : 0;
-  const call: FakeCall = { args, cwd: process.cwd(), prompt };
+  const env = Object.fromEntries(
+    Object.entries(process.env).filter(
+      (entry): entry is [string, string] =>
+        entry[0].startsWith("OKLOOM_") &&
+        !entry[0].startsWith("OKLOOM_FAKE_") &&
+        entry[1] !== undefined,
+    ),
+  );
+  const call: FakeCall = { args, cwd: process.cwd(), prompt, env };
   appendFileSync(callsFile, `${JSON.stringify(call)}\n`);
 
   const run = script.runs[index];

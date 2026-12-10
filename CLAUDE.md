@@ -11,8 +11,8 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 
 | 場所 | 中身 |
 |---|---|
-| `packages/cli/` | npm の CLI（パッケージ名 `okloom`）。ランナーと決定論の処理を置く。`src/` を `tsc` で `dist/` にビルドして公開する。Node.js の対象版は `src/node-version.ts` が正本。`claude -p` の起動は `src/claude.ts` に集める。検証ゲート（①型・lint・テスト、②E2E と証拠）は `src/gate.ts`。テスト用の偽の claude は `src/testing/fake-claude.ts`（ビルドしない。環境変数 `OKLOOM_CLAUDE` と `OKLOOM_FAKE_CLAUDE_SCRIPT` で差し替える） |
-| `plugin/` | Claude Code プラグイン `okloom`（スキル、エージェント定義、hook と hook が呼ぶ判定処理）。判定処理はビルドせず `.ts` のまま `node` で動かし、npm の依存を持たせない。`plugin/lib/config.ts` はプロジェクトごとの設定の読み込みで、`packages/cli/src/config.ts` に同じ内容の写しを置く（食い違いは `scripts/shared-files.test.ts` が検出する。正本の plugin 側を直して写す） |
+| `packages/cli/` | npm の CLI（パッケージ名 `okloom`）。ランナーと決定論の処理を置く。`src/` を `tsc` で `dist/` にビルドして公開する。Node.js の対象版は `src/node-version.ts` が正本。`claude -p` の起動は `src/claude.ts` に集める。検証ゲート（①型・lint・テスト、②E2E と証拠）は `src/gate.ts`。テスト用の偽の claude は `src/testing/fake-claude.ts`（ビルドしない。環境変数 `OKLOOM_CLAUDE` と `OKLOOM_FAKE_CLAUDE_SCRIPT` で差し替える）。`okloom run`（Issue の取り込み・worktree・作業役の起動）は `src/run.ts`、GitHub の操作（`gh`）は `src/github.ts`、テスト用の偽の gh は `src/testing/fake-gh.ts`（`OKLOOM_GH` と `OKLOOM_FAKE_GH_STATE` で差し替える） |
+| `plugin/` | Claude Code プラグイン `okloom`（スキル、エージェント定義、hook と hook が呼ぶ判定処理）。作業役の定義は `plugin/agents/worker.md`。判定処理はビルドせず `.ts` のまま `node` で動かし、npm の依存を持たせない。`plugin/lib/config.ts` はプロジェクトごとの設定の読み込みで、`packages/cli/src/config.ts` に同じ内容の写しを置く（食い違いは `scripts/shared-files.test.ts` が検出する。正本の plugin 側を直して写す）。hook は `plugin/hooks/hooks.json` に書き、判定処理は `plugin/lib/` に置く。hook は環境変数 `OKLOOM_RUN_ID` があるとき（ランナーが作業役を起動したとき）だけ動く |
 | `.claude-plugin/` | このリポジトリをプラグインのマーケットプレイスにする `marketplace.json` |
 | `scripts/` | リポジトリのチェック用スクリプト（プラグインと CLI の版番号の一致など） |
 | `examples/` | Okloom の試行と評価に使うサンプルアプリ。`web-ts/`（TypeScript の Web、タスク一覧。Playwright の E2E）と `cli-py/`（Python の CLI、CSV の集計。uv で動かし、ゴールデンテストの E2E）。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない。コマンドは各ディレクトリの README にある。Okloom が読む設定は各ディレクトリの `.okloom/config.json` |
