@@ -5,6 +5,17 @@ The name combines **O**mni (general-purpose), **K**aizen (continuous improvement
 
 > Status: design phase. See [docs/architecture.md](docs/architecture.md) (Japanese).
 
+## Install the Claude Code plugin
+
+The plugin is still empty. This repository is its marketplace:
+
+```sh
+claude plugin marketplace add satoh-y-0323/okloom
+claude plugin install okloom@okloom
+```
+
+Inside a session, `/plugin install okloom --marketplace satoh-y-0323/okloom` does both in one step.
+
 ## Ideas
 
 - A thin core. Users plug in their own rules and process (stack pack → company → department → project).
