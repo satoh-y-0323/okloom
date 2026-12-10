@@ -1,0 +1,246 @@
+/**
+ * claude の起動部分を、偽の claude（src/testing/fake-claude.ts）で確かめる。
+ * 本物の claude は呼ばない。
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { buildArgs, type ClaudeOptions, parseOutput, runClaude } from "./claude.ts";
+import type { FakeCall, FakeScript } from "./testing/fake-claude.ts";
+
+const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
+const root = mkdtempSync(join(tmpdir(), "okloom-claude-"));
+after(() => rmSync(root, { recursive: true, force: true }));
+
+let counter = 0;
+
+/** 台本を書いた一時ディレクトリを作り、偽の claude を使う起動オプションを返す */
+function setup(script: FakeScript, options: Partial<ClaudeOptions> = {}) {
+  counter += 1;
+  const dir = join(root, String(counter));
+  const work = join(dir, "work");
+  const scriptFile = join(dir, "script.json");
+  const recordFile = join(dir, "runs", "worker.json");
+  mkdirSync(work, { recursive: true });
+  writeFileSync(scriptFile, JSON.stringify(script));
+  const run: ClaudeOptions = {
+    cwd: work,
+    prompt: "テスト用のプロンプト",
+    timeoutMs: 30_000,
+    command: fakeClaude,
+    env: { ...process.env, OKLOOM_FAKE_CLAUDE_SCRIPT: scriptFile },
+    recordFile,
+    ...options,
+  };
+  const calls = (): FakeCall[] =>
+    readFileSync(`${scriptFile}.calls.jsonl`, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as FakeCall);
+  return { work, recordFile, run, calls };
+}
+
+test("引数を組み立てる。プロンプトは引数に入れない", () => {
+  assert.deepEqual(
+    buildArgs({
+      cwd: ".",
+      prompt: "秘密のプロンプト",
+      timeoutMs: 1000,
+      agent: "okloom:worker",
+      allowedTools: ["Read", "Bash(git diff *)"],
+      permissionMode: "acceptEdits",
+      maxBudgetUsd: 1.5,
+    }),
+    [
+      "-p",
+      "--output-format",
+      "json",
+      "--agent",
+      "okloom:worker",
+      "--allowedTools",
+      "Read,Bash(git diff *)",
+      "--permission-mode",
+      "acceptEdits",
+      "--max-budget-usd",
+      "1.5",
+    ],
+  );
+  assert.deepEqual(buildArgs({ cwd: ".", prompt: "", timeoutMs: 1 }), [
+    "-p",
+    "--output-format",
+    "json",
+  ]);
+});
+
+test("本物の claude 2.1.341 が未ログインで返した JSON を読める", () => {
+  const stdout =
+    '{"duration_api_ms":0,"stop_reason":"stop_sequence","session_id":"3c595ae0-2e4e-4e39-888b-aca1ea08c6a3","total_cost_usd":0,"usage":{},"modelUsage":{},"permission_denials":[],"terminal_reason":"api_error","is_error":true,"num_turns":1,"subtype":"success","api_error_status":null,"api_error":"no_credential","result":"Not logged in · Please run /login","type":"result","duration_ms":347}';
+  assert.deepEqual(parseOutput(stdout)?.output, {
+    subtype: "success",
+    isError: true,
+    result: "Not logged in · Please run /login",
+    errors: [],
+    sessionId: "3c595ae0-2e4e-4e39-888b-aca1ea08c6a3",
+    costUsd: 0,
+    numTurns: 1,
+    durationMs: 347,
+    apiError: "no_credential",
+    apiErrorStatus: undefined,
+  });
+});
+
+test("形の違う出力は読まない", () => {
+  for (const stdout of ["", "not json", "[]", '{"type":"assistant"}', '{"type":"result"}']) {
+    assert.equal(parseOutput(stdout), undefined, stdout);
+  }
+});
+
+test("成功：作業ディレクトリでファイルを書き換え、結果を型付きで受け取る", async () => {
+  const { work, recordFile, run, calls } = setup({
+    version: "2.1.341 (Claude Code)",
+    runs: [
+      {
+        expect: {
+          agent: "okloom:worker",
+          allowedTools: "Read,Edit",
+          promptIncludes: ["プロンプト"],
+        },
+        writeFiles: { "src/hello.txt": "hello\n" },
+        result: "hello.txt を作りました",
+        costUsd: 0.0123,
+        sessionId: "11111111-2222-3333-4444-555555555555",
+      },
+    ],
+  });
+  const result = await runClaude({
+    ...run,
+    agent: "okloom:worker",
+    allowedTools: ["Read", "Edit"],
+  });
+
+  assert.ok(result.ok, result.ok ? "" : result.reason);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.output.result, "hello.txt を作りました");
+  assert.equal(result.output.costUsd, 0.0123);
+  assert.equal(result.output.sessionId, "11111111-2222-3333-4444-555555555555");
+  assert.equal(readFileSync(join(work, "src", "hello.txt"), "utf8"), "hello\n");
+
+  const [call] = calls();
+  assert.equal(call?.prompt, "テスト用のプロンプト");
+  assert.equal(call?.cwd, work);
+
+  // 実行記録に、起動のオプションと claude の版が残る
+  const record = JSON.parse(readFileSync(recordFile, "utf8"));
+  assert.deepEqual(record, result.record);
+  assert.equal(record.claudeVersion, "2.1.341 (Claude Code)");
+  assert.deepEqual(record.args, [
+    "-p",
+    "--output-format",
+    "json",
+    "--agent",
+    "okloom:worker",
+    "--allowedTools",
+    "Read,Edit",
+  ]);
+  assert.equal(record.outcome, "ok");
+  assert.equal(record.prompt, "テスト用のプロンプト");
+  assert.match(readFileSync(recordFile, "utf8"), /"session_id": "11111111-2222/);
+});
+
+test("台本の runs を起動ごとに順に使う", async () => {
+  const { run } = setup({ runs: [{ result: "1 回目" }, { result: "2 回目" }] });
+  const first = await runClaude(run);
+  const second = await runClaude(run);
+  assert.ok(first.ok && second.ok);
+  assert.equal(first.output.result, "1 回目");
+  assert.equal(second.output.result, "2 回目");
+  const third = await runClaude(run);
+  assert.equal(third.ok, false);
+  assert.match(third.ok ? "" : third.reason, /台本の runs を使い切りました/);
+});
+
+test("claude が見つからなければ理由を示して止まる", async () => {
+  const { run, recordFile } = setup({ runs: [] });
+  const result = await runClaude({ ...run, command: join(root, "no-such-claude") });
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.kind, "not_found");
+  assert.match(result.reason, /claude を起動できません/);
+  assert.match(result.reason, /OKLOOM_CLAUDE/);
+  assert.equal(JSON.parse(readFileSync(recordFile, "utf8")).outcome, "not_found");
+});
+
+test("ログインしていなければ理由を示して止まる", async () => {
+  const { run } = setup({
+    runs: [
+      { isError: true, apiError: "no_credential", result: "Not logged in · Please run /login" },
+    ],
+  });
+  const result = await runClaude(run);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.kind, "not_logged_in");
+  assert.equal(result.exitCode, 1);
+  assert.match(result.reason, /ログインしていない/);
+  assert.match(result.reason, /\/login/);
+});
+
+test("時間の上限を超えたら止めて、理由を示す", async () => {
+  const { run } = setup({ runs: [{ delayMs: 60_000, result: "遅すぎる" }] });
+  const started = Date.now();
+  const result = await runClaude({ ...run, timeoutMs: 1_500 });
+  assert.ok(Date.now() - started < 30_000, "止めるまでに時間がかかりすぎている");
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.kind, "timeout");
+  assert.match(result.reason, /時間の上限（2 秒）/);
+});
+
+test("JSON を返さずに異常終了したら、標準エラーを添えて止まる", async () => {
+  const { run } = setup({
+    runs: [{ rawStdout: "", stderr: "panic: something broke\n", exitCode: 3 }],
+  });
+  const result = await runClaude(run);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.kind, "crashed");
+  assert.match(result.reason, /終了コード 3/);
+  assert.match(result.reason, /panic: something broke/);
+  assert.match(result.record.stderrTail, /panic/);
+});
+
+test("終了コード 0 でも結果の JSON が壊れていれば止まる", async () => {
+  const { run } = setup({ runs: [{ rawStdout: "{broken", exitCode: 0 }] });
+  const result = await runClaude(run);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.kind, "invalid_output");
+});
+
+test("claude が失敗を返したら、種類と理由を示す", async () => {
+  const { run } = setup({
+    runs: [{ subtype: "error_max_turns", errors: ["Reached maximum number of turns (3)"] }],
+  });
+  const result = await runClaude(run);
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.kind, "error");
+  assert.equal(result.output?.subtype, "error_max_turns");
+  assert.match(result.reason, /error_max_turns/);
+  assert.match(result.reason, /Reached maximum number of turns/);
+});
+
+test("環境変数 OKLOOM_CLAUDE で偽の claude に差し替えられる", async () => {
+  const { run } = setup({ runs: [{ result: "差し替え" }] });
+  const { command: _, ...rest } = run;
+  const result = await runClaude({
+    ...rest,
+    env: { ...run.env, OKLOOM_CLAUDE: fakeClaude },
+  });
+  assert.ok(result.ok);
+  assert.equal(result.output.result, "差し替え");
+  assert.equal(result.record.command, fakeClaude);
+});

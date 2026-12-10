@@ -1,0 +1,410 @@
+/**
+ * 利用者の Claude Code を `claude -p --output-format json` で起動し、結果を型付きで受け取る。
+ * 作業役（#22）と評価役（#24）の起動はすべてここを通る。
+ *
+ * - プロンプトは標準入力で渡す。コマンドラインの長さの上限（Windows は約 32K 文字）と、引数の
+ *   クォートの違いを避けるため
+ * - 起動の前に `claude --version` を呼び、見つからないときはここで止める。版は実行記録に残す
+ * - 起動するコマンドは、`command` の指定、環境変数 OKLOOM_CLAUDE、`claude` の順に決める。
+ *   `.js`・`.ts` などで終わるパスは、いま動いている Node.js で起動する（テスト用の偽の claude）
+ */
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+
+export type ClaudeOptions = {
+  /** claude を起動する作業ディレクトリ */
+  readonly cwd: string;
+  /** 標準入力で渡すプロンプト */
+  readonly prompt: string;
+  /** 時間の上限（ミリ秒）。超えたらプロセスごと止める */
+  readonly timeoutMs: number;
+  /** 確認なしで使わせるツール（`--allowedTools`）。例：["Read", "Bash(git diff *)"] */
+  readonly allowedTools?: readonly string[];
+  /** 使うエージェント定義（`--agent`）。プラグインのエージェントは "okloom:worker" のように書く */
+  readonly agent?: string;
+  /** 権限モード（`--permission-mode`） */
+  readonly permissionMode?: "acceptEdits" | "auto" | "bypassPermissions" | "dontAsk" | "manual";
+  /** 費用の上限（`--max-budget-usd`） */
+  readonly maxBudgetUsd?: number;
+  /** 起動するコマンド。省略時は OKLOOM_CLAUDE、なければ "claude" */
+  readonly command?: string;
+  /** claude に渡す環境変数。省略時は process.env */
+  readonly env?: NodeJS.ProcessEnv;
+  /** 実行記録を書くファイル。省略時は書かない */
+  readonly recordFile?: string;
+};
+
+/** claude が返した結果。`is_error` が true でもここに入る（失敗の理由を読むため） */
+export type ClaudeOutput = {
+  /** "success"、"error_max_turns"、"error_during_execution"、"error_max_budget_usd" など */
+  readonly subtype: string;
+  readonly isError: boolean;
+  /** 最後の応答。エラーで終わった回には無いことがあり、そのときは空文字 */
+  readonly result: string;
+  /** エラーで終わった回の理由（`errors`） */
+  readonly errors: readonly string[];
+  readonly sessionId: string;
+  readonly costUsd: number;
+  readonly numTurns: number;
+  readonly durationMs: number;
+  /** API のエラーの種類（"no_credential" など）。無ければ undefined */
+  readonly apiError: string | undefined;
+  readonly apiErrorStatus: number | undefined;
+};
+
+export type ClaudeFailureKind =
+  /** claude のコマンドが見つからない */
+  | "not_found"
+  /** ログインしていない、または認証に失敗した */
+  | "not_logged_in"
+  /** 時間の上限を超えた */
+  | "timeout"
+  /** 結果の JSON を返さずに異常終了した */
+  | "crashed"
+  /** 終了コードは 0 だが、結果の JSON を読み取れない */
+  | "invalid_output"
+  /** claude が失敗を返した（ターン数や費用の上限、API のエラーなど） */
+  | "error";
+
+export type ClaudeRun =
+  | {
+      readonly ok: true;
+      readonly output: ClaudeOutput;
+      readonly exitCode: number;
+      readonly record: RunRecord;
+    }
+  | {
+      readonly ok: false;
+      readonly kind: ClaudeFailureKind;
+      /** 人が読む理由。そのまま Issue のコメントやログに出せる */
+      readonly reason: string;
+      /** claude が結果の JSON を返していれば、その中身 */
+      readonly output: ClaudeOutput | undefined;
+      readonly exitCode: number | null;
+      readonly record: RunRecord;
+    };
+
+/** 実行記録。1 回の起動につき 1 つ。M2 で予算や監査に広げる前提の最小の形 */
+export type RunRecord = {
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  readonly durationMs: number;
+  readonly cwd: string;
+  /** 実際に起動したコマンドと引数（プロンプトは標準入力なので含まない） */
+  readonly command: string;
+  readonly args: readonly string[];
+  /** `claude --version` の出力。見つからなかったときは null */
+  readonly claudeVersion: string | null;
+  readonly timeoutMs: number;
+  readonly prompt: string;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  /** "ok" または失敗の種類 */
+  readonly outcome: "ok" | ClaudeFailureKind;
+  readonly reason: string | null;
+  /** claude が返した JSON（読み取れたときだけ） */
+  readonly output: unknown;
+  /** 標準エラー出力の末尾 */
+  readonly stderrTail: string;
+};
+
+const VERSION_TIMEOUT_MS = 30_000;
+/** SIGTERM のあと、SIGKILL を送るまで待つ時間 */
+const KILL_GRACE_MS = 5_000;
+const STDERR_TAIL_CHARS = 4_000;
+const SCRIPT_EXTENSIONS = /\.(?:[cm]?js|[cm]?ts)$/i;
+
+type Invocation = { readonly file: string; readonly prefix: readonly string[] };
+
+function resolveCommand(options: ClaudeOptions): { readonly command: string } & Invocation {
+  const env = options.env ?? process.env;
+  const command = options.command ?? (env.OKLOOM_CLAUDE || undefined) ?? "claude";
+  if (SCRIPT_EXTENSIONS.test(command)) {
+    return { command, file: process.execPath, prefix: [command] };
+  }
+  return { command, file: command, prefix: [] };
+}
+
+/** claude に渡す引数を組み立てる。順番も含めて実行記録に残る */
+export function buildArgs(options: ClaudeOptions): string[] {
+  const args = ["-p", "--output-format", "json"];
+  if (options.agent !== undefined) {
+    args.push("--agent", options.agent);
+  }
+  if (options.allowedTools !== undefined && options.allowedTools.length > 0) {
+    args.push("--allowedTools", options.allowedTools.join(","));
+  }
+  if (options.permissionMode !== undefined) {
+    args.push("--permission-mode", options.permissionMode);
+  }
+  if (options.maxBudgetUsd !== undefined) {
+    args.push("--max-budget-usd", String(options.maxBudgetUsd));
+  }
+  return args;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** claude の標準出力を読む。形が違えば undefined */
+export function parseOutput(stdout: string): { output: ClaudeOutput; raw: unknown } | undefined {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(stdout);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(raw) || raw.type !== "result") {
+    return undefined;
+  }
+  const {
+    subtype,
+    is_error,
+    result,
+    errors,
+    session_id,
+    total_cost_usd,
+    num_turns,
+    duration_ms,
+    api_error,
+    api_error_status,
+  } = raw;
+  if (
+    typeof subtype !== "string" ||
+    typeof is_error !== "boolean" ||
+    typeof session_id !== "string" ||
+    typeof total_cost_usd !== "number" ||
+    (result !== undefined && typeof result !== "string") ||
+    (errors !== undefined && !(Array.isArray(errors) && errors.every((e) => typeof e === "string")))
+  ) {
+    return undefined;
+  }
+  return {
+    raw,
+    output: {
+      subtype,
+      isError: is_error,
+      result: result ?? "",
+      errors: errors ?? [],
+      sessionId: session_id,
+      costUsd: total_cost_usd,
+      numTurns: typeof num_turns === "number" ? num_turns : 0,
+      durationMs: typeof duration_ms === "number" ? duration_ms : 0,
+      apiError: typeof api_error === "string" ? api_error : undefined,
+      apiErrorStatus: typeof api_error_status === "number" ? api_error_status : undefined,
+    },
+  };
+}
+
+function isNotLoggedIn(output: ClaudeOutput): boolean {
+  return (
+    output.apiError === "no_credential" ||
+    output.apiError === "authentication_failed" ||
+    output.apiErrorStatus === 401
+  );
+}
+
+function tail(text: string): string {
+  return text.length > STDERR_TAIL_CHARS ? text.slice(-STDERR_TAIL_CHARS) : text;
+}
+
+function lastLine(text: string): string {
+  const lines = text.trim().split(/\r?\n/);
+  return lines.at(-1) ?? "";
+}
+
+/** `claude --version` を呼ぶ。見つからなければ null */
+function readVersion(
+  invocation: Invocation,
+  options: ClaudeOptions,
+): { version: string } | { error: string } {
+  const result = spawnSync(invocation.file, [...invocation.prefix, "--version"], {
+    cwd: options.cwd,
+    env: options.env ?? process.env,
+    encoding: "utf8",
+    timeout: VERSION_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  if (result.error !== undefined) {
+    return { error: result.error.message };
+  }
+  if (result.status !== 0) {
+    return { error: `終了コード ${result.status}: ${lastLine(result.stderr)}` };
+  }
+  return { version: result.stdout.trim() };
+}
+
+/** 子プロセスとその子孫を止める。Windows は taskkill、それ以外はプロセスグループに送る */
+function killTree(child: ChildProcess, signal: "SIGTERM" | "SIGKILL"): void {
+  if (child.pid === undefined) {
+    return;
+  }
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true });
+    return;
+  }
+  try {
+    process.kill(-child.pid, signal);
+  } catch {
+    // すでに終わっている
+  }
+}
+
+type Exit = {
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly timedOut: boolean;
+  readonly spawnError: Error | undefined;
+};
+
+function execute(invocation: Invocation, args: string[], options: ClaudeOptions): Promise<Exit> {
+  return new Promise((resolve) => {
+    const child = spawn(invocation.file, [...invocation.prefix, ...args], {
+      cwd: options.cwd,
+      env: options.env ?? process.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      // プロセスグループごと止めるため。Windows は taskkill /T で子孫を止める
+      detached: process.platform !== "win32",
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let spawnError: Error | undefined;
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    // claude が標準入力を読む前に終わると EPIPE になる。終了の扱いは close で行う
+    child.stdin.on("error", () => {});
+    child.stdin.end(options.prompt);
+
+    let killTimer: NodeJS.Timeout | undefined;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child, "SIGTERM");
+      killTimer = setTimeout(() => killTree(child, "SIGKILL"), KILL_GRACE_MS);
+    }, options.timeoutMs);
+
+    child.on("error", (error) => {
+      spawnError = error;
+    });
+    child.on("close", (exitCode, signal) => {
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      resolve({ exitCode, signal, stdout, stderr, timedOut, spawnError });
+    });
+  });
+}
+
+function writeRecord(file: string | undefined, record: RunRecord): void {
+  if (file === undefined) {
+    return;
+  }
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`);
+}
+
+/** claude -p を 1 回起動し、終わるまで待つ。失敗しても例外は投げず、理由を返す */
+export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
+  const startedAt = new Date();
+  const invocation = resolveCommand(options);
+  const args = buildArgs(options);
+
+  const finish = (
+    fields: Pick<RunRecord, "claudeVersion" | "exitCode" | "signal" | "output" | "stderrTail">,
+    outcome: RunRecord["outcome"],
+    reason: string | null,
+  ): RunRecord => {
+    const finishedAt = new Date();
+    const record: RunRecord = {
+      startedAt: startedAt.toISOString(),
+      finishedAt: finishedAt.toISOString(),
+      durationMs: finishedAt.getTime() - startedAt.getTime(),
+      cwd: options.cwd,
+      command: invocation.command,
+      args,
+      timeoutMs: options.timeoutMs,
+      prompt: options.prompt,
+      outcome,
+      reason,
+      ...fields,
+    };
+    writeRecord(options.recordFile, record);
+    return record;
+  };
+
+  const version = readVersion(invocation, options);
+  if ("error" in version) {
+    const reason = `claude を起動できません（${invocation.command}）: ${version.error}。Claude Code を入れて PATH を通すか、環境変数 OKLOOM_CLAUDE に claude のパスを指定してください。https://code.claude.com/docs/en/setup`;
+    const record = finish(
+      { claudeVersion: null, exitCode: null, signal: null, output: null, stderrTail: "" },
+      "not_found",
+      reason,
+    );
+    return { ok: false, kind: "not_found", reason, output: undefined, exitCode: null, record };
+  }
+
+  const exit = await execute(invocation, args, options);
+  const parsed = parseOutput(exit.stdout);
+  const base = {
+    claudeVersion: version.version,
+    exitCode: exit.exitCode,
+    signal: exit.signal,
+    output: parsed?.raw ?? null,
+    stderrTail: tail(exit.stderr),
+  };
+  const fail = (kind: ClaudeFailureKind, reason: string): ClaudeRun => ({
+    ok: false,
+    kind,
+    reason,
+    output: parsed?.output,
+    exitCode: exit.exitCode,
+    record: finish(base, kind, reason),
+  });
+
+  if (exit.spawnError !== undefined) {
+    return fail("crashed", `claude を起動できませんでした: ${exit.spawnError.message}`);
+  }
+  if (exit.timedOut) {
+    return fail(
+      "timeout",
+      `claude が時間の上限（${Math.round(options.timeoutMs / 1000)} 秒）を超えたので止めました`,
+    );
+  }
+  if (parsed === undefined) {
+    const detail = lastLine(exit.stderr) || lastLine(exit.stdout) || "出力なし";
+    if (exit.exitCode !== 0) {
+      const status =
+        exit.exitCode === null ? `シグナル ${exit.signal}` : `終了コード ${exit.exitCode}`;
+      return fail("crashed", `claude が異常終了しました（${status}）: ${detail}`);
+    }
+    return fail("invalid_output", `claude の出力を結果の JSON として読み取れません: ${detail}`);
+  }
+  const { output } = parsed;
+  if (isNotLoggedIn(output)) {
+    return fail(
+      "not_logged_in",
+      `claude にログインしていないか、認証に失敗しました（${output.result || output.apiError}）。ターミナルで claude を起動して /login でログインしてください`,
+    );
+  }
+  if (output.isError || exit.exitCode !== 0) {
+    const detail = [output.result, ...output.errors].filter((text) => text !== "").join(" / ");
+    return fail(
+      "error",
+      `claude が失敗を返しました（${output.subtype}、終了コード ${exit.exitCode}）: ${detail || "理由の記載なし"}`,
+    );
+  }
+  return {
+    ok: true,
+    output,
+    exitCode: exit.exitCode,
+    record: finish(base, "ok", null),
+  };
+}

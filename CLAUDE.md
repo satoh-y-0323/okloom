@@ -11,7 +11,7 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 
 | 場所 | 中身 |
 |---|---|
-| `packages/cli/` | npm の CLI（パッケージ名 `okloom`）。ランナーと決定論の処理を置く。`src/` を `tsc` で `dist/` にビルドして公開する。Node.js の対象版は `src/node-version.ts` が正本 |
+| `packages/cli/` | npm の CLI（パッケージ名 `okloom`）。ランナーと決定論の処理を置く。`src/` を `tsc` で `dist/` にビルドして公開する。Node.js の対象版は `src/node-version.ts` が正本。`claude -p` の起動は `src/claude.ts` に集める。テスト用の偽の claude は `src/testing/fake-claude.ts`（ビルドしない。環境変数 `OKLOOM_CLAUDE` と `OKLOOM_FAKE_CLAUDE_SCRIPT` で差し替える） |
 | `plugin/` | Claude Code プラグイン `okloom`（スキル、エージェント定義、hook と hook が呼ぶ判定処理）。判定処理はビルドせず `.ts` のまま `node` で動かし、npm の依存を持たせない |
 | `.claude-plugin/` | このリポジトリをプラグインのマーケットプレイスにする `marketplace.json` |
 | `scripts/` | リポジトリのチェック用スクリプト（プラグインと CLI の版番号の一致など） |
@@ -21,7 +21,7 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 ## コマンド
 
 - `npm run check`：型チェック（tsc）→ lint とフォーマット（Biome）→ プラグインと CLI の版番号の一致 → ビルド → テスト（node:test）。変更したら通してからコミットする
-- テストのうち `*.e2e.test.ts` は、ビルドした CLI を実際に起動する。`npm pack` した tarball を一時ディレクトリに入れ、`npx` で起動するところまで確かめる
+- テストのうち `*.e2e.test.ts` は、ビルドした CLI を実際に起動する。テストと CI では本物の `claude` を呼ばず、偽の claude を使う。`npm pack` した tarball を一時ディレクトリに入れ、`npx` で起動するところまで確かめる
 - `npm run format`：Biome で自動修正する
 - 版番号を上げるときは、`packages/cli/package.json` と `plugin/.claude-plugin/plugin.json` の両方を変える。食い違うと `npm run check` が止まる
 - プラグインを変えたら `claude plugin validate .` と `claude plugin validate ./plugin` で書式を確かめる
