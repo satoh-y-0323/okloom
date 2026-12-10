@@ -70,3 +70,10 @@ def aggregate(rows: Iterable[Row], agg: Agg) -> list[tuple[str, Decimal]]:
                 mean = sums[key] / counts[key]
                 result.append((key, mean.quantize(_MEAN_PLACES, rounding=ROUND_HALF_EVEN)))
     return result
+
+
+def top(result: Iterable[tuple[str, Decimal]], n: int) -> list[tuple[str, Decimal]]:
+    """集計値の大きい順に上位 n 件を返す。集計値が同じものはキーの昇順に並べる。"""
+    if n < 1:
+        raise ValueError("n は 1 以上にしてください")
+    return sorted(result, key=lambda item: (-item[1], item[0]))[:n]

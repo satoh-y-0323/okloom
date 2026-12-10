@@ -13,16 +13,30 @@ from decimal import Decimal
 from pathlib import Path
 from typing import cast
 
-from csvsum.aggregate import AGGS, Agg, DataError, aggregate, read_rows
+from csvsum.aggregate import AGGS, Agg, DataError, aggregate, read_rows, top
 
 EXIT_OK = 0
 EXIT_DATA_ERROR = 1
 
 
+def positive_int(text: str) -> int:
+    """--top の値を読む。1 以上の整数でなければ引数の誤り（終了コード 2）にする。"""
+    try:
+        number = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"1 以上の整数を指定してください: '{text}'") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"1 以上の整数を指定してください: '{text}'")
+    return number
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="csvsum",
-        description="CSV をキーの列ごとに集計する。結果はキーの昇順に並べる。",
+        description=(
+            "CSV をキーの列ごとに集計する。結果はキーの昇順に並べる"
+            "（--top のときは集計値の大きい順）。"
+        ),
     )
     parser.add_argument("input", help="入力の CSV ファイル（UTF-8、1 行目は見出し）。- で標準入力")
     parser.add_argument("-g", "--group-by", required=True, help="まとめる単位にする列")
@@ -31,6 +45,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("-f", "--format", choices=("csv", "json"), default="csv", help="出力の形式")
     parser.add_argument(
         "-o", "--output", type=Path, help="結果を書き出すファイル（既定: 標準出力）"
+    )
+    parser.add_argument(
+        "--top",
+        type=positive_int,
+        metavar="N",
+        help="集計値の大きい順に上位 N 件だけを出す（同じ値はキーの昇順）",
     )
     return parser
 
@@ -78,6 +98,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_DATA_ERROR
 
     result = aggregate(rows, agg)
+    if args.top is not None:
+        result = top(result, args.top)
     text = render(result, args.group_by, agg, args.format)
     if args.output is None:
         sys.stdout.write(text)
