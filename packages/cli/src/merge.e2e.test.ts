@@ -1,0 +1,548 @@
+/**
+ * ビルドした CLI（dist/okloom.js）の `okloom run` で、承認判定で自動マージしてよいとされた PR の
+ * 自動マージ（merge.ts）を通す。GitHub は偽の gh、claude は偽の claude、リモートは一時ディレクトリの
+ * bare リポジトリ。偽の gh の `pr merge` は bare リポジトリのベースブランチを本当に進める。
+ * 作業役の間に「ほかの PR が先にマージされた」ことは、作業役の台本の中で別の clone から
+ * ベースブランチに push して作る。本物の GitHub と claude には触れない。
+ */
+import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { type LoadedRun, readRunRecords, runsDirOf } from "./records.ts";
+import type { FakeRun } from "./testing/fake-claude.ts";
+import type { FakeGhCheck, FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
+
+const packageDir = fileURLToPath(new URL("..", import.meta.url));
+const entry = join(packageDir, "dist", "okloom.js");
+const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
+const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
+const workDir = mkdtempSync(join(tmpdir(), "okloom-merge-e2e-"));
+after(() => rmSync(workDir, { recursive: true, force: true }));
+
+const { NODE_TEST_CONTEXT: _, ...baseEnv } = process.env;
+
+function git(args: readonly string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+function identity(repo: string): void {
+  git(["config", "user.name", "okloom-test"], repo);
+  git(["config", "user.email", "okloom-test@example.invalid"], repo);
+  git(["config", "commit.gpgsign", "false"], repo);
+}
+
+function write(root: string, files: Record<string, string>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+}
+
+const configOf = (label: string) => ({
+  version: 1,
+  check: { commands: ["node check.mjs"] },
+  e2e: { commands: ["node e2e.mjs"], evidence: ["evidence/"] },
+  protectedPaths: ["check.mjs", "e2e.mjs"],
+  issueLabels: ["okloom", label],
+  approval: { maxChangedFiles: 5, maxChangedLines: 50, escalateLabels: ["security"] },
+});
+
+// ① は src/ のどれかが broken なら落ちる。src/rules.txt が no-ok なら、ok のファイルがあると落ちる
+// （ベースだけなら通り、PR と合わせると落ちる変更を作るため）。② は src/ の中身を証拠に書く
+const CHECK = `import { existsSync, readdirSync, readFileSync } from "node:fs";
+const values = readdirSync("src").map((name) => [name, readFileSync("src/" + name, "utf8").trim()]);
+if (values.some(([, value]) => value === "broken")) {
+  console.error("check: broken");
+  process.exit(1);
+}
+const rules = existsSync("src/rules.txt") ? readFileSync("src/rules.txt", "utf8").trim() : "";
+if (rules === "no-ok" && values.some(([, value]) => value === "ok")) {
+  console.error("check: ok is not allowed");
+  process.exit(1);
+}
+console.log("check: " + values.map(([name, value]) => name + "=" + value).join(" "));
+`;
+const E2E = `import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+mkdirSync("evidence", { recursive: true });
+const values = readdirSync("src").map((name) => name + "=" + readFileSync("src/" + name, "utf8").trim());
+writeFileSync("evidence/result.txt", values.join("\\n") + "\\n");
+`;
+
+const projectFiles = (dir: string, label: string): Record<string, string> => ({
+  [`${dir}/.okloom/config.json`]: `${JSON.stringify(configOf(label), null, 2)}\n`,
+  [`${dir}/.gitignore`]: "evidence/\n",
+  [`${dir}/check.mjs`]: CHECK,
+  [`${dir}/e2e.mjs`]: E2E,
+  [`${dir}/src/value.txt`]: "base\n",
+});
+
+const goodBody = (goal: string): string =>
+  `### ゴール\n\n${goal}\n\n### 理由\n\n使う人がいるため\n\n### 完了条件\n\n- src/value.txt が ok になっている\n`;
+
+/**
+ * 1 つのテスト用の、リモート（bare）・利用者の clone・「ほかの PR」を push する clone。
+ * プロジェクトは app（ラベル example:app）と app2（ラベル example:app2）
+ */
+function fixture(name: string) {
+  const dir = join(workDir, name);
+  const seed = join(dir, "seed");
+  const remote = join(dir, "remote.git");
+  const user = join(dir, "user");
+  const side = join(dir, "side");
+  mkdirSync(seed, { recursive: true });
+  git(["init", "--quiet", "--initial-branch=main"], seed);
+  identity(seed);
+  write(seed, {
+    "README.md": "# repo\n",
+    ...projectFiles("app", "example:app"),
+    ...projectFiles("app2", "example:app2"),
+  });
+  git(["add", "-A"], seed);
+  git(["commit", "--quiet", "-m", "init"], seed);
+  git(["clone", "--quiet", "--bare", seed, remote], dir);
+  git(["clone", "--quiet", remote, user], dir);
+  identity(user);
+  git(["clone", "--quiet", remote, side], dir);
+  identity(side);
+  const ghState = join(dir, "gh-state.json");
+  const remoteMain = () => git(["rev-parse", "refs/heads/main"], remote);
+  return {
+    dir,
+    remote,
+    user,
+    side,
+    ghState,
+    remoteMain,
+    /** 作業役の台本の中で push する「ほかの PR」のコミットを、side に作っておく */
+    sideCommit(files: Record<string, string>): string {
+      write(side, files);
+      git(["add", "-A"], side);
+      git(["commit", "--quiet", "-m", "ほかの PR"], side);
+      return git(["rev-parse", "HEAD"], side);
+    },
+    /** side のコミットをリモートの main に push する、作業役の台本のコマンド */
+    pushSide: (): string[] => ["git", "-C", side, "push", "--quiet", "origin", "HEAD:main"],
+    gh(issues: FakeGhIssue[], ci?: FakeGhCheck[]): void {
+      const labels = ["okloom", "example:app", "example:app2", "security"].map((n) => ({
+        name: n,
+      }));
+      const state: FakeGhState = { labels, issues, ...(ci === undefined ? {} : { ci }) };
+      writeFileSync(ghState, JSON.stringify(state));
+    },
+    state: (): FakeGhState => JSON.parse(readFileSync(ghState, "utf8")),
+    calls: (): string[][] =>
+      readFileSync(`${ghState}.calls.jsonl`, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => (JSON.parse(line) as { args: string[] }).args),
+  };
+}
+type Fixture = ReturnType<typeof fixture>;
+
+function worker(value: string, extra: string[][] = []): FakeRun {
+  return {
+    expect: { agent: "okloom:worker" },
+    writeFiles: { "src/value.txt": `${value}\n` },
+    commands: [
+      ["git", "add", "-A"],
+      ["git", "commit", "--quiet", "-m", `value を ${value}`],
+      ...extra,
+    ],
+    result: `value を ${value} にしました`,
+    costUsd: 0.5,
+  };
+}
+
+const evaluator: FakeRun = {
+  expect: { agent: "okloom:evaluator" },
+  structuredOutput: {
+    criteria: [{ index: 1, result: "pass", reason: "ok", evidence: ["src/value.txt"] }],
+    concerns: [],
+    summary: "完了条件を満たしている",
+  },
+  result: "判定しました",
+  costUsd: 0.25,
+};
+
+function runArgs(f: Fixture, project: string, runs: FakeRun[], script = "claude-script.json") {
+  const scriptPath = join(f.dir, script);
+  writeFileSync(scriptPath, JSON.stringify({ runs }));
+  return {
+    command: process.execPath,
+    args: [entry, "run"],
+    options: {
+      cwd: join(f.user, project),
+      encoding: "utf8" as const,
+      env: {
+        ...baseEnv,
+        OKLOOM_HOME: join(f.dir, "home"),
+        OKLOOM_GH: fakeGh,
+        OKLOOM_FAKE_GH_STATE: f.ghState,
+        OKLOOM_CLAUDE: fakeClaude,
+        OKLOOM_FAKE_CLAUDE_SCRIPT: scriptPath,
+        OKLOOM_MERGE_POLL_MS: "20",
+        OKLOOM_MERGE_SETTLE_MS: "0",
+        OKLOOM_MERGE_TIMEOUT_MS: "30000",
+      },
+    },
+  };
+}
+
+function runSync(f: Fixture, project: string, runs: FakeRun[]) {
+  const { command, args, options } = runArgs(f, project, runs);
+  return spawnSync(command, args, options);
+}
+
+function runAsync(
+  f: Fixture,
+  project: string,
+  runs: FakeRun[],
+  script: string,
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  const { command, args, options } = runArgs(f, project, runs, script);
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { cwd: options.cwd, env: options.env });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
+}
+
+const issueOf = (number: number, label = "example:app"): FakeGhIssue => ({
+  number,
+  title: `value を ok にする（${number}）`,
+  body: goodBody(`value を ok にする（${number}）`),
+  labels: ["okloom", label],
+});
+
+/** この clone の実行記録のうち、Issue の番号のもの */
+function runOf(f: Fixture, issue: number): LoadedRun["run"] {
+  const { runs, skipped } = readRunRecords(runsDirOf(f.user));
+  assert.deepEqual(skipped, []);
+  const found = runs.filter((r) => r.run.issue.number === issue);
+  assert.equal(found.length, 1);
+  const run = found[0]?.run;
+  assert.ok(run);
+  return run;
+}
+
+test("合格：進んだベースを merge で取り込んで ①② を回し直し、CI を待ってからマージし、マージ後のベースでも回す", () => {
+  assert.ok(existsSync(entry), `${entry} がありません。先に npm run build を実行してください`);
+  const f = fixture("pass");
+  const side = f.sideCommit({ "app/src/other.txt": "other\n" });
+  f.gh([issueOf(1)], [{ name: "ci", conclusion: "SUCCESS", pendingViews: 2 }]);
+  const result = runSync(f, "app", [worker("ok", [f.pushSide()]), evaluator]);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /承認判定：自動マージしてよい/);
+  assert.match(result.stdout, /自動マージ 1 巡目：ベース（[0-9a-f]{7}）を取り込みました/);
+  assert.match(result.stdout, /GitHub のチェックを待っています: ci/);
+  assert.match(result.stdout, /PR をマージしました/);
+  assert.match(result.stdout, /マージ後のベースブランチは検証ゲートに合格しました/);
+
+  const run = runOf(f, 1);
+  const main = f.remoteMain();
+  const [pr] = f.state().pullRequests ?? [];
+  assert.ok(pr);
+
+  // PR のブランチ：判定したコミットにベースを merge で取り込んだコミット（rebase も force push もしない）
+  const prHead = git(["rev-parse", `refs/heads/${run.branch}`], f.remote);
+  const judged = run.attempts.at(-1)?.headCommit;
+  assert.deepEqual(
+    git(["rev-list", "--parents", "-n", "1", prHead], f.remote).split(" ").slice(1),
+    [judged, side],
+  );
+
+  // マージ：squash で 1 つのコミットになり、親はベース、中身は両方の変更。実行 ID の印が残る
+  assert.equal(git(["rev-parse", `${main}^`], f.remote), side);
+  assert.equal(git(["show", `${main}:app/src/value.txt`], f.remote), "ok");
+  assert.equal(git(["show", `${main}:app/src/other.txt`], f.remote), "other");
+  assert.match(
+    git(["log", "-1", "--format=%B", main], f.remote),
+    new RegExp(`Okloom-Run: ${run.runId}`),
+  );
+  assert.ok(
+    f
+      .calls()
+      .some((args) =>
+        args.join(" ").startsWith(`pr merge ${pr.url} --squash --match-head-commit ${prHead}`),
+      ),
+  );
+  assert.equal(pr.state, "MERGED");
+  assert.deepEqual(pr.labels, []);
+  assert.equal(f.state().issues.find((i) => i.number === 1)?.state, "CLOSED");
+
+  // 記録：1 巡でマージし、取り込んだ後とマージ後の ①② はどちらも合格
+  assert.equal(run.status, "pr_created");
+  assert.equal(run.commits.length, 1);
+  const merge = run.merge;
+  assert.ok(merge);
+  assert.equal(merge.status, "merged");
+  assert.equal(merge.reason, null);
+  assert.equal(merge.mergeCommit, main);
+  assert.equal(merge.rounds.length, 1);
+  assert.deepEqual(
+    { ...merge.rounds[0], gate: merge.rounds[0]?.gate?.ok },
+    {
+      round: 1,
+      base: side,
+      commit: prHead,
+      gate: true,
+      approval: { autoMerge: true, hits: [], changedFiles: 1, changedLines: 2 },
+      outcome: "merged",
+    },
+  );
+  assert.equal(merge.afterMerge?.commit, main);
+  assert.equal(merge.afterMerge?.gate?.ok, true);
+  assert.equal(merge.afterMerge?.issue, null);
+  const runDir = join(runsDirOf(f.user), run.runId);
+  assert.ok(existsSync(join(runDir, "merge-1", "gate.json")));
+  assert.ok(existsSync(join(runDir, "after-merge", "gate.json")));
+  assert.match(
+    readFileSync(join(runDir, "merge-1", "evidence", "evidence", "result.txt"), "utf8"),
+    /other\.txt=other/,
+  );
+
+  // 順番の印は残らない。利用者の作業ツリーは変わらない
+  assert.equal(existsSync(join(runsDirOf(f.user), "..", "merge.lock")), false);
+  assert.equal(git(["status", "--porcelain"], f.user), "");
+});
+
+test("衝突：取り込むと衝突したらマージせず、PR に okloom:needs-review を付けて衝突したファイルをコメントする", () => {
+  const f = fixture("conflict");
+  const side = f.sideCommit({ "app/src/value.txt": "other\n" });
+  f.gh([issueOf(2)]);
+  const result = runSync(f, "app", [worker("ok", [f.pushSide()]), evaluator]);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(
+    result.stdout,
+    /自動マージをやめ、PR を人に回します: 最新のベースブランチ（`[0-9a-f]{7}`）を取り込むと衝突しました/,
+  );
+
+  const [pr] = f.state().pullRequests ?? [];
+  assert.ok(pr);
+  assert.equal(pr.state ?? "OPEN", "OPEN");
+  assert.deepEqual(pr.labels, ["okloom:needs-review"]);
+  assert.match(pr.comments?.[0] ?? "", /衝突したファイル:\n\n- `app\/src\/value\.txt`/);
+  assert.match(pr.comments?.[0] ?? "", /\| 1 \| `[0-9a-f]{7}` \| — \| — \| 衝突 \|/);
+  assert.equal(f.remoteMain(), side);
+  assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));
+  // Issue は人に回さない（PR が開いているので取り込み直さない）
+  assert.deepEqual(f.state().issues[0]?.labels, ["okloom", "example:app"]);
+
+  const run = runOf(f, 2);
+  assert.equal(run.status, "pr_created");
+  assert.equal(run.merge?.status, "needs_review");
+  assert.equal(run.merge?.mergeCommit, null);
+  assert.deepEqual(
+    run.merge?.rounds.map((r) => [r.outcome, r.commit]),
+    [["conflict", null]],
+  );
+  // 取り込みは途中でやめ、worktree に残さない。PR のブランチは判定したコミットのまま
+  assert.equal(git(["status", "--porcelain"], run.worktree), "");
+  assert.equal(
+    git(["rev-parse", `refs/heads/${run.branch}`], f.remote),
+    run.attempts.at(-1)?.headCommit,
+  );
+});
+
+test("取り込み後の不合格：取り込んだ後の ①② で落ちたらマージせず、落ちた理由を PR にコメントして人に回す", () => {
+  const f = fixture("gate-failed");
+  const side = f.sideCommit({ "app/src/rules.txt": "no-ok\n" });
+  f.gh([issueOf(3)]);
+  const result = runSync(f, "app", [worker("ok", [f.pushSide()]), evaluator]);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /取り込んだ後の検証ゲートで落ちました/);
+
+  const [pr] = f.state().pullRequests ?? [];
+  assert.ok(pr);
+  assert.deepEqual(pr.labels, ["okloom:needs-review"]);
+  assert.match(
+    pr.comments?.[0] ?? "",
+    /「①型・lint・テスト」で不合格[\s\S]*check: ok is not allowed/,
+  );
+  assert.equal(f.remoteMain(), side);
+  // 取り込んだコミットは push しない（PR のブランチは判定したコミットのまま）
+  const run = runOf(f, 3);
+  assert.equal(
+    git(["rev-parse", `refs/heads/${run.branch}`], f.remote),
+    run.attempts.at(-1)?.headCommit,
+  );
+  assert.equal(run.merge?.status, "needs_review");
+  const [round] = run.merge?.rounds ?? [];
+  assert.equal(round?.outcome, "gate_failed");
+  assert.equal(round?.gate?.dir, "merge-1");
+  assert.equal(round?.gate?.kind, "command_failed");
+  assert.equal(round?.approval, null);
+});
+
+test("人が止める：取り込んだ後に Issue に人に回すラベルが付けば、マージの直前の承認判定で人に回す", () => {
+  const f = fixture("escalated");
+  f.gh([issueOf(4)]);
+  // 作業役が動いている間に、人が Issue に security（設定の escalateLabels）を付ける
+  const label = [process.execPath, fakeGh, "issue", "edit", "4", "--add-label", "security"];
+  const result = runSync(f, "app", [worker("ok", [label]), evaluator]);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  // PR を作るときの判定は取り込んだときのラベルで行う（M2 #56）。マージの直前に読み直して当たる
+  assert.match(result.stdout, /承認判定：自動マージしてよい/);
+  assert.match(
+    result.stdout,
+    /マージの直前の承認判定で、人に回す規則に当たりました（issue_label）/,
+  );
+  const [pr] = f.state().pullRequests ?? [];
+  assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
+  const run = runOf(f, 4);
+  assert.equal(run.merge?.status, "needs_review");
+  // ベースは動いていないので ①② は回し直さない
+  assert.deepEqual(
+    run.merge?.rounds.map((r) => [r.outcome, r.gate, r.approval?.autoMerge]),
+    [["escalated", null, false]],
+  );
+});
+
+test("GitHub のチェックが落ちたら、マージせずに人に回す。--no-merge なら自動マージに進まない", () => {
+  const f = fixture("checks-failed");
+  f.gh([issueOf(5), issueOf(6)], [{ name: "test (windows)", conclusion: "FAILURE" }]);
+  const result = runSync(f, "app", [worker("ok"), evaluator]);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /GitHub のチェックが落ちました: test \(windows\)/);
+  const before = f.remoteMain();
+  assert.equal(runOf(f, 5).merge?.rounds[0]?.outcome, "checks_failed");
+  assert.deepEqual(f.state().pullRequests?.[0]?.labels, ["okloom:needs-review"]);
+
+  const { command, args, options } = runArgs(f, "app", [worker("ok"), evaluator], "second.json");
+  const noMerge = spawnSync(command, [...args, "--no-merge"], options);
+  assert.equal(noMerge.status, 0, noMerge.stderr + noMerge.stdout);
+  assert.match(noMerge.stdout, /--no-merge なので、自動マージしません/);
+  assert.equal(runOf(f, 6).merge, null);
+  assert.equal(f.remoteMain(), before);
+  assert.equal(f.calls().filter((a) => a[0] === "pr" && a[1] === "view").length > 0, true);
+});
+
+test("マージ後の不合格：マージの直前に入ったほかの変更と合わせて落ちたら、自動ではリバートせず Issue を作って知らせる", () => {
+  const f = fixture("after-merge-failed");
+  // ほかの clone のマージが、Okloom の確認（ベースが進んでいないこと）とマージの間に入る
+  const race = f.sideCommit({ "app/src/rules.txt": "no-ok\n" });
+  git(["push", "--quiet", "origin", "HEAD:refs/race/main"], f.side);
+  f.gh([issueOf(10)]);
+  writeFileSync(f.ghState, JSON.stringify({ ...f.state(), raceBeforeMerge: race }));
+  const result = runSync(f, "app", [worker("ok"), evaluator]);
+  assert.equal(result.status, 1, result.stderr + result.stdout);
+  assert.match(result.stdout, /PR をマージしました/);
+  assert.match(
+    result.stderr,
+    /マージ後のベースブランチ（main、[0-9a-f]{7}）の検証ゲートで落ちました。Issue を作りました: (\S+)/,
+  );
+
+  // main はリバートしない（両方の変更が入ったまま）
+  const main = f.remoteMain();
+  assert.equal(git(["rev-parse", `${main}^`], f.remote), race);
+  assert.equal(git(["show", `${main}:app/src/value.txt`], f.remote), "ok");
+
+  // Issue：タスクの見出しで、落ちた理由を載せ、人に回すラベルを付ける（Okloom は取り込まない）
+  const created = f.state().issues.find((i) => i.number !== 10);
+  assert.ok(created);
+  assert.equal(
+    created.title,
+    `main が、Okloom の自動マージの後の検証で落ちました（${main.slice(0, 7)}）`,
+  );
+  assert.deepEqual(created.labels, ["okloom:needs-human"]);
+  assert.match(
+    created.body,
+    /^## ゴール\n[\s\S]*\n## 理由\n[\s\S]*check: ok is not allowed[\s\S]*\n## 完了条件\n/,
+  );
+  assert.match(created.body, new RegExp(`リバートする|${main}`));
+
+  const run = runOf(f, 10);
+  assert.equal(run.status, "pr_created");
+  const merge = run.merge;
+  assert.ok(merge);
+  assert.equal(merge.status, "base_failed");
+  assert.match(merge.reason ?? "", /検証ゲートで落ちました/);
+  assert.equal(merge.mergeCommit, main);
+  assert.equal(merge.afterMerge?.commit, main);
+  assert.equal(merge.afterMerge?.gate?.ok, false);
+  assert.equal(merge.afterMerge?.gate?.kind, "command_failed");
+  assert.match(merge.afterMerge?.issue ?? "", /\/issues\/\d+$/);
+});
+
+test("順番待ち：ほかの実行がマージの順番を持っていれば、放すまで待ってからマージする", async () => {
+  const f = fixture("lock-wait");
+  f.gh([issueOf(7)]);
+  const lockPath = join(runsDirOf(f.user), "..", "merge.lock");
+  mkdirSync(dirname(lockPath), { recursive: true });
+  // このテストのプロセス（生きている）が持っている印
+  writeFileSync(lockPath, JSON.stringify({ pid: process.pid, host: hostname(), runId: "other" }));
+  const pending = runAsync(f, "app", [worker("ok"), evaluator], "claude-script.json");
+  // PR を作って順番待ちに入るまで待ってから、印を消す
+  const started = Date.now();
+  while (!(f.state().pullRequests ?? []).length && Date.now() - started < 20_000) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  rmSync(lockPath);
+  const result = await pending;
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /ほかの実行（other）のマージが終わるのを待っています/);
+  const run = runOf(f, 7);
+  assert.equal(run.merge?.status, "merged");
+  assert.ok((run.merge?.lockWaitMs ?? 0) >= 500, String(run.merge?.lockWaitMs));
+});
+
+test("同時に動く 2 つの okloom run（別のプロジェクト）は、マージが重ならず、後のものは先のマージを取り込む", async () => {
+  const f = fixture("concurrent");
+  f.gh(
+    [issueOf(8, "example:app"), issueOf(9, "example:app2")],
+    [{ name: "ci", conclusion: "SUCCESS", pendingViews: 10 }],
+  );
+  const first = runAsync(f, "app", [worker("ok"), evaluator], "script-app.json");
+  // 先の実行が Issue を取り込んだ（fetch を終えた）後に起動する。取り込みの fetch の重なりは M1 #22 の
+  // 前提の外で、ここで確かめたいのはマージの順番
+  const started = Date.now();
+  while (
+    !f
+      .state()
+      .issues.find((i) => i.number === 8)
+      ?.labels.includes("okloom:in-progress") &&
+    Date.now() - started < 30_000
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const second = runAsync(f, "app2", [worker("ok"), evaluator], "script-app2.json");
+  const results = await Promise.all([first, second]);
+  for (const result of results) {
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+  }
+  const runs = [runOf(f, 8), runOf(f, 9)].map((run) => {
+    const merge = run.merge;
+    assert.ok(merge);
+    assert.equal(merge.status, "merged", JSON.stringify(merge));
+    return {
+      acquired: Date.parse(merge.startedAt) + merge.lockWaitMs,
+      finished: Date.parse(merge.finishedAt),
+      merge,
+    };
+  });
+  runs.sort((a, b) => a.acquired - b.acquired);
+  const [earlier, later] = runs;
+  assert.ok(earlier && later);
+  // 後の実行が順番を取ったのは、先の実行がマージ後の検証まで終えた後
+  assert.ok(later.acquired >= earlier.finished, JSON.stringify(runs));
+  // main には両方の変更があり、後のマージの親は先のマージ
+  const main = f.remoteMain();
+  assert.equal(git(["show", `${main}:app/src/value.txt`], f.remote), "ok");
+  assert.equal(git(["show", `${main}:app2/src/value.txt`], f.remote), "ok");
+  assert.equal(later.merge.mergeCommit, main);
+  assert.equal(git(["rev-parse", `${main}^`], f.remote), earlier.merge.mergeCommit);
+});

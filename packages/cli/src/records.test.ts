@@ -69,8 +69,49 @@ function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
       changedFiles: 2,
       changedLines: 30,
     },
+    merge: null,
     ...change,
   };
+}
+
+const autoMergeApproval = { autoMerge: true, hits: [], changedFiles: 1, changedLines: 2 };
+const gateSummary = {
+  dir: "merge-1",
+  ok: true,
+  stage: null,
+  kind: null,
+  reason: null,
+  durationMs: 9_000,
+};
+
+/** 自動マージした記録 */
+function mergedRecord(runId: string): RunRecord {
+  return runRecord(runId, {
+    approval: autoMergeApproval,
+    merge: {
+      status: "merged",
+      reason: null,
+      startedAt: "2026-12-10T00:02:05.000Z",
+      finishedAt: "2026-12-10T00:03:00.000Z",
+      lockWaitMs: 1_500,
+      rounds: [
+        {
+          round: 1,
+          base: "c".repeat(40),
+          commit: "d".repeat(40),
+          gate: gateSummary,
+          approval: autoMergeApproval,
+          outcome: "merged",
+        },
+      ],
+      mergeCommit: "e".repeat(40),
+      afterMerge: {
+        commit: "e".repeat(40),
+        gate: { ...gateSummary, dir: "after-merge" },
+        issue: null,
+      },
+    },
+  });
 }
 
 function write(path: string, content: unknown): void {
@@ -118,6 +159,31 @@ test("古い版・版のない記録・形の崩れた記録は、理由を返�
       },
       /approval.autoMerge と、当たった規則（hits）が合いません/,
     ],
+    [
+      { ...mergedRecord("r"), approval: runRecord("r").approval },
+      /merge があるのに、PR がないか、承認判定が自動マージしてよいではありません/,
+    ],
+    [
+      { ...mergedRecord("r"), merge: { ...mergedRecord("r").merge, mergeCommit: null } },
+      /merge.status（merged）と、mergeCommit・afterMerge が合いません/,
+    ],
+    [
+      {
+        ...mergedRecord("r"),
+        merge: { ...mergedRecord("r").merge, status: "needs_review", afterMerge: null },
+      },
+      /merge.status（needs_review）と、mergeCommit・afterMerge が合いません/,
+    ],
+    [
+      {
+        ...mergedRecord("r"),
+        merge: {
+          ...mergedRecord("r").merge,
+          rounds: [{ ...mergedRecord("r").merge?.rounds[0], outcome: "rebased" }],
+        },
+      },
+      /run.json.merge.rounds\[0\].outcome が .* のどれでもありません: rebased/,
+    ],
   ];
   for (const [value, reason] of cases) {
     const parsed = parseRunRecord(value);
@@ -131,6 +197,15 @@ test("承認判定（approval）を足す前の版 3 の記録は、approval を
   const parsed = parseRunRecord(old);
   assert.equal(parsed.ok, true);
   if (parsed.ok) assert.equal(parsed.value.approval, null);
+});
+
+test("自動マージの記録（merge）を読む。足す前の版 3 の記録は、merge を null として読む", () => {
+  const merged = mergedRecord("r");
+  assert.deepEqual(parseRunRecord(merged), { ok: true, value: merged });
+  const { merge: _, ...old } = runRecord("r");
+  const parsed = parseRunRecord(old);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) assert.equal(parsed.value.merge, null);
 });
 
 test("知らない項目は無視して読む（同じ版のうちに項目を足せる）", () => {

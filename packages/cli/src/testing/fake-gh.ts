@@ -17,11 +17,24 @@
  *   gh pr create --base <b> --head <h> --title <t> [--label <l>]... --body-file -
  *     （ラベルが状態に無ければ、本物と同じく失敗する）
  *     （作業ディレクトリの git の origin に head のブランチが無ければ、本物と同じく失敗する）
+ *   gh issue view <番号> --json labels
+ *   gh issue create --title <t> [--label <l>]... --body-file -
+ *   gh pr view <URL> --json <fields>
+ *     （head は origin のブランチの先端を読む。mergeStateStatus は、ベースの先端を含めば CLEAN、
+ *       含まず衝突しなければ CLEAN、衝突すれば DIRTY。チェックは状態の ci に従う）
+ *   gh pr edit <URL> --add-label <a,b>
+ *   gh pr comment <URL> --body-file -
+ *   gh pr merge <URL> --squash --match-head-commit <sha> --body-file -
+ *     （origin の bare リポジトリで squash のコミットを作り、ベースのブランチを進める。本文の
+ *       `Closes #<番号>` の Issue を閉じる。状態の raceBeforeMerge があれば、先にベースをそこへ進める）
+ *
+ * origin は手元の bare リポジトリ（パス）であること。状態の読み書きは、同時に動く複数のランナーから
+ * 呼ばれても壊れないよう、状態の隣の <状態>.lock で 1 つずつにする。
  *
  * npm の依存を持たず、ビルドもしない。公開する tarball には入れない。
  */
 import { spawnSync } from "node:child_process";
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 export type FakeGhIssue = {
   readonly number: number;
@@ -31,6 +44,14 @@ export type FakeGhIssue = {
   state?: "OPEN" | "CLOSED";
   labels: string[];
   comments?: string[];
+};
+
+/** PR の head に付ける偽の CI のチェック */
+export type FakeGhCheck = {
+  readonly name: string;
+  readonly conclusion: "SUCCESS" | "FAILURE";
+  /** この回数の pr view までは IN_PROGRESS を返す（既定 0） */
+  readonly pendingViews?: number;
 };
 
 export type FakeGhPullRequest = {
@@ -45,6 +66,10 @@ export type FakeGhPullRequest = {
   readonly url: string;
   /** 既定は "OPEN" */
   state?: "OPEN" | "CLOSED" | "MERGED";
+  comments?: string[];
+  /** pr view で読まれた回数（偽の CI のため） */
+  views?: number;
+  mergeCommit?: string;
 };
 
 export type FakeGhState = {
@@ -52,6 +77,13 @@ export type FakeGhState = {
   labels: Array<{ name: string; color?: string; description?: string }>;
   issues: FakeGhIssue[];
   pullRequests?: FakeGhPullRequest[];
+  /** すべての PR の head に付ける偽の CI。無ければチェックなし */
+  ci?: FakeGhCheck[];
+  /**
+   * 次の pr merge の直前に、ベースのブランチをこのコミットに進める（ほかの clone のマージが、
+   * Okloom の確認とマージの間に入った競合を作る）。使ったら消す
+   */
+  raceBeforeMerge?: string;
 };
 
 function fail(message: string): never {
@@ -64,7 +96,7 @@ function options(args: readonly string[]): { positional: string[]; named: Map<st
   const named = new Map<string, string[]>();
   for (let i = 0; i < args.length; i++) {
     const arg = args[i] ?? "";
-    if (arg === "--force") {
+    if (arg === "--force" || arg === "--squash") {
       named.set(arg, [""]);
     } else if (arg.startsWith("--")) {
       const value = args[i + 1];
@@ -89,11 +121,77 @@ function findIssue(state: FakeGhState, number: string | undefined): FakeGhIssue 
   return issue;
 }
 
+function findPullRequest(state: FakeGhState, ref: string | undefined): FakeGhPullRequest {
+  const pr = (state.pullRequests ?? []).find(
+    (p) => p.url === ref || String(p.number) === ref || p.head === ref,
+  );
+  if (pr === undefined) {
+    process.stderr.write(`no pull requests found for ${ref}\n`);
+    process.exit(1);
+  }
+  return pr;
+}
+
+/** origin（手元の bare リポジトリ）に対する git */
+function remoteGit(args: readonly string[]): { status: number | null; stdout: string } {
+  const url = spawnSync("git", ["remote", "get-url", "origin"], { encoding: "utf8" });
+  if (url.status !== 0) fail("origin の URL がわかりません");
+  const result = spawnSync("git", [`--git-dir=${url.stdout.trim()}`, ...args], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "fake-gh",
+      GIT_AUTHOR_EMAIL: "fake-gh@example.invalid",
+      GIT_COMMITTER_NAME: "fake-gh",
+      GIT_COMMITTER_EMAIL: "fake-gh@example.invalid",
+    },
+  });
+  return { status: result.status, stdout: result.stdout.trim() };
+}
+
+function remoteRef(branch: string): string {
+  const result = remoteGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]);
+  return result.status === 0 ? result.stdout : "";
+}
+
+/** base と head を合わせた木。衝突すれば null */
+function mergedTree(base: string, head: string): string | null {
+  if (remoteGit(["merge-base", "--is-ancestor", base, head]).status === 0) {
+    return remoteGit(["rev-parse", `${head}^{tree}`]).stdout;
+  }
+  const result = remoteGit(["merge-tree", "--write-tree", base, head]);
+  return result.status === 0 ? (result.stdout.split("\n")[0] ?? null) : null;
+}
+
+/** 状態の読み書きを 1 つずつにする（同時に動くランナーのため） */
+function withStateLock(statePath: string, body: () => void): void {
+  const lock = `${statePath}.lock`;
+  const started = Date.now();
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      break;
+    } catch {
+      if (Date.now() - started > 30_000) fail(`状態の印が消えません: ${lock}`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+  try {
+    body();
+  } finally {
+    rmSync(lock, { recursive: true, force: true });
+  }
+}
+
 function main(): void {
   const statePath = process.env.OKLOOM_FAKE_GH_STATE;
   if (!statePath) {
     fail("OKLOOM_FAKE_GH_STATE に状態のパスを指定してください");
   }
+  withStateLock(statePath, () => handle(statePath));
+}
+
+function handle(statePath: string): void {
   const args = process.argv.slice(2);
   appendFileSync(`${statePath}.calls.jsonl`, `${JSON.stringify({ args, cwd: process.cwd() })}\n`);
   const state = JSON.parse(readFileSync(statePath, "utf8")) as FakeGhState;
@@ -128,7 +226,124 @@ function main(): void {
     process.stdout.write(`${JSON.stringify(found)}\n`);
     return;
   }
-  if (group === "issue" && command === "edit") {
+  if (group === "issue" && command === "view") {
+    if (one("--json") !== "labels") fail("gh issue view は --json labels だけに対応しています");
+    const issue = findIssue(state, positional[0]);
+    process.stdout.write(
+      `${JSON.stringify({ labels: issue.labels.map((name) => ({ id: `L_${name}`, name })) })}\n`,
+    );
+    return;
+  }
+  if (group === "pr" && command === "view") {
+    const pr = findPullRequest(state, positional[0]);
+    pr.views = (pr.views ?? 0) + 1;
+    const head = remoteRef(pr.head);
+    const base = remoteRef(pr.base);
+    const prState = pr.state ?? "OPEN";
+    const mergeable = prState !== "OPEN" || mergedTree(base, head) !== null;
+    const full: Record<string, unknown> = {
+      state: prState,
+      isDraft: false,
+      labels: (pr.labels ?? []).map((name) => ({ id: `L_${name}`, name })),
+      headRefOid: prState === "OPEN" ? head : pr.headCommit,
+      mergeStateStatus: mergeable ? "CLEAN" : "DIRTY",
+      reviewDecision: "",
+      statusCheckRollup: (state.ci ?? []).map((check) => {
+        const pending = (pr.views ?? 0) <= (check.pendingViews ?? 0);
+        return {
+          __typename: "CheckRun",
+          name: check.name,
+          status: pending ? "IN_PROGRESS" : "COMPLETED",
+          conclusion: pending ? "" : check.conclusion,
+        };
+      }),
+      mergeCommit: pr.mergeCommit === undefined ? null : { oid: pr.mergeCommit },
+    };
+    const fields = (one("--json") ?? fail("--json がありません")).split(",");
+    process.stdout.write(
+      `${JSON.stringify(Object.fromEntries(fields.map((field) => [field, full[field]])))}\n`,
+    );
+  } else if (group === "pr" && command === "edit") {
+    const pr = findPullRequest(state, positional[0]);
+    const added = (named.get("--add-label") ?? []).flatMap((value) => value.split(","));
+    if (added.length === 0) fail("gh pr edit は --add-label だけに対応しています");
+    for (const label of added) {
+      if (!state.labels.some((l) => l.name === label)) {
+        process.stderr.write(`'${label}' not found\n`);
+        process.exit(1);
+      }
+    }
+    const labels = pr.labels ?? [];
+    state.pullRequests = (state.pullRequests ?? []).map((p) =>
+      p === pr ? { ...p, labels: [...labels, ...added.filter((l) => !labels.includes(l))] } : p,
+    );
+  } else if (group === "pr" && command === "comment") {
+    const pr = findPullRequest(state, positional[0]);
+    if (one("--body-file") !== "-") {
+      fail("--body-file - で本文を標準入力から渡してください");
+    }
+    pr.comments = [...(pr.comments ?? []), readFileSync(0, "utf8")];
+  } else if (group === "pr" && command === "merge") {
+    const pr = findPullRequest(state, positional[0]);
+    if (!named.has("--squash")) fail("gh pr merge は --squash だけに対応しています");
+    if (one("--body-file") !== "-") {
+      fail("--body-file - で本文を標準入力から渡してください");
+    }
+    if ((pr.state ?? "OPEN") !== "OPEN") {
+      process.stderr.write(`Pull request #${pr.number} is not open\n`);
+      process.exit(1);
+    }
+    const head = remoteRef(pr.head);
+    const match = one("--match-head-commit");
+    if (match !== undefined && match !== head) {
+      process.stderr.write("GraphQL: Head branch was modified. Review and try the merge again.\n");
+      process.exit(1);
+    }
+    if (state.raceBeforeMerge !== undefined) {
+      const moved = remoteGit(["update-ref", `refs/heads/${pr.base}`, state.raceBeforeMerge]);
+      if (moved.status !== 0) fail("raceBeforeMerge のコミットにベースを進められません");
+      delete state.raceBeforeMerge;
+    }
+    const base = remoteRef(pr.base);
+    const tree = mergedTree(base, head);
+    if (tree === null) {
+      process.stderr.write("GraphQL: Pull Request is not mergeable\n");
+      process.exit(1);
+    }
+    const message = `${pr.title} (#${pr.number})\n\n${readFileSync(0, "utf8")}`;
+    const commit = remoteGit(["commit-tree", tree, "-p", base, "-m", message]);
+    if (commit.status !== 0) fail("squash のコミットを作れません");
+    if (remoteGit(["update-ref", `refs/heads/${pr.base}`, commit.stdout, base]).status !== 0) {
+      process.stderr.write("GraphQL: Base branch was modified. Review and try the merge again.\n");
+      process.exit(1);
+    }
+    pr.state = "MERGED";
+    pr.mergeCommit = commit.stdout;
+    for (const match of pr.body.matchAll(/Closes #(\d+)/g)) {
+      const issue = state.issues.find((i) => String(i.number) === match[1]);
+      if (issue !== undefined) issue.state = "CLOSED";
+    }
+  } else if (group === "issue" && command === "create") {
+    const title = one("--title") ?? fail("--title がありません");
+    if (one("--body-file") !== "-") {
+      fail("--body-file - で本文を標準入力から渡してください");
+    }
+    const labels = named.get("--label") ?? [];
+    for (const label of labels) {
+      if (!state.labels.some((l) => l.name === label)) {
+        process.stderr.write(`could not add label: '${label}' not found\n`);
+        process.exit(1);
+      }
+    }
+    const number =
+      Math.max(
+        0,
+        ...state.issues.map((i) => i.number),
+        ...(state.pullRequests ?? []).map((p) => p.number),
+      ) + 1;
+    state.issues.push({ number, title, body: readFileSync(0, "utf8"), labels });
+    process.stdout.write(`https://github.com/example/repo/issues/${number}\n`);
+  } else if (group === "issue" && command === "edit") {
     const issue = findIssue(state, positional[0]);
     const split = (name: string): string[] =>
       (named.get(name) ?? []).flatMap((value) => value.split(",")).filter(Boolean);
