@@ -52,6 +52,7 @@ E2E とスクリーンショットは、実行ごとに新しいサーバーを�
 | `src/*.test.ts` | 単体テスト（ストアと HTTP） |
 | `e2e/*.spec.ts` | E2E |
 | `e2e/screenshot.ts` | スクリーンショット |
+| `.okloom/config.json` | Okloom が読む設定（check と E2E のコマンド、証拠の置き場所、保護するパス、取り込む Issue のラベル）。ベースブランチから読まれるので、作業中に書き換えても判定には効かない |
 
 ## 機能を足す候補（backlog）
 
