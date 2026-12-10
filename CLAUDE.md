@@ -11,14 +11,15 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 
 | 場所 | 中身 |
 |---|---|
-| `packages/cli/` | npm の CLI（パッケージ名 `okloom`）。ランナーと決定論の処理を置く |
+| `packages/cli/` | npm の CLI（パッケージ名 `okloom`）。ランナーと決定論の処理を置く。`src/` を `tsc` で `dist/` にビルドして公開する。Node.js の対象版は `src/node-version.ts` が正本 |
 | `plugin/` | Claude Code プラグイン（スキル、エージェント定義、hook）。#3 で作る |
 | `examples/` | Okloom の試行と評価に使うサンプルアプリ（TypeScript の Web、Python の CLI）。#4・#5 で作る。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない |
 | `docs/` | 設計・決定事項・ロードマップ・参考文献 |
 
 ## コマンド
 
-- `npm run check`：型チェック（tsc）→ lint とフォーマット（Biome）→ テスト（node:test）。変更したら通してからコミットする
+- `npm run check`：型チェック（tsc）→ lint とフォーマット（Biome）→ ビルド → テスト（node:test）。変更したら通してからコミットする
+- テストのうち `*.e2e.test.ts` は、ビルドした CLI を実際に起動する。`npm pack` した tarball を一時ディレクトリに入れ、`npx` で起動するところまで確かめる
 - `npm run format`：Biome で自動修正する
 - テストは `*.test.ts` に書き、Node が型を取り除いてそのまま実行する。そのため TypeScript は型を消すだけで動く書き方に限る（`enum`、`namespace` などは使わない。`tsconfig.json` の `erasableSyntaxOnly` で検出される）
 - 改行コードは LF（`.gitattributes`）。Markdown は Biome の整形対象外

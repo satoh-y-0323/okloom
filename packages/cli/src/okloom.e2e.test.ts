@@ -1,0 +1,80 @@
+/**
+ * ビルドした CLI を実際に起動して確かめる。`npm run check` ではビルドの後に走る。
+ * 最後のテストは、npm に公開するのと同じ tarball を作り、別のディレクトリに入れて npx で起動する。
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const packageDir = fileURLToPath(new URL("..", import.meta.url));
+const entry = join(packageDir, "dist", "okloom.js");
+const ownVersion: string = JSON.parse(
+  readFileSync(join(packageDir, "package.json"), "utf8"),
+).version;
+
+/** process.version を差し替えて、古い Node.js で起動された状況を作る */
+function pretendNode(version: string): string {
+  const code = `Object.defineProperty(process,"version",{value:"v${version}"});`;
+  return `data:text/javascript,${encodeURIComponent(code)}`;
+}
+
+function node(args: readonly string[]) {
+  return spawnSync(process.execPath, args, { encoding: "utf8" });
+}
+
+test("ビルド済みの CLI がある", () => {
+  assert.ok(existsSync(entry), `${entry} がありません。先に npm run build を実行してください`);
+});
+
+test("ビルドした CLI が版を表示する", () => {
+  const result = node([entry, "--version"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, `${ownVersion}\n`);
+});
+
+test("脆弱性が修正されていない Node.js では起動しない", () => {
+  const result = node(["--import", pretendNode("24.22.1"), entry, "--version"]);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /v24\.22\.1 には修正されていない脆弱性があります/);
+  assert.match(result.stderr, /https:\/\/nodejs\.org\//);
+});
+
+const workDir = mkdtempSync(join(tmpdir(), "okloom-e2e-"));
+after(() => rmSync(workDir, { recursive: true, force: true }));
+
+/**
+ * npm を、いま動いている Node.js から直接呼ぶ。npm スクリプトから実行すると npm_execpath に
+ * npm 本体のパスが入る。shell を通さないので、Windows でも引数がそのまま渡る。
+ */
+function npm(args: readonly string[], cwd: string) {
+  const npmCli = process.env.npm_execpath;
+  assert.ok(npmCli, "npm_execpath がありません。npm test か npm run check から実行してください");
+  return spawnSync(process.execPath, [npmCli, ...args], { cwd, encoding: "utf8" });
+}
+
+test("npm pack した tarball を入れて npx okloom で起動できる", () => {
+  const pack = npm(["pack", "--json", "--pack-destination", workDir], packageDir);
+  assert.equal(pack.status, 0, pack.stderr);
+  const [packed] = JSON.parse(pack.stdout) as Array<{
+    filename: string;
+    files: Array<{ path: string }>;
+  }>;
+  assert.ok(packed);
+  const files = packed.files.map((file) => file.path);
+  assert.ok(files.includes("dist/okloom.js"));
+  assert.ok(!files.some((path) => path.endsWith(".ts")), `tarball に .ts が入っている: ${files}`);
+
+  const tarball = join(workDir, packed.filename);
+  const install = npm(["install", "--no-save", "--no-audit", "--no-fund", tarball], workDir);
+  assert.equal(install.status, 0, install.stderr);
+
+  // npx は npm exec と同じ。--no でレジストリから取ってこない。-- の後ろは okloom に渡る
+  const run = npm(["exec", "--no", "--", "okloom", "--version"], workDir);
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout.trim(), ownVersion);
+});
