@@ -12,6 +12,7 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 - `docs/architecture.png`：構成図（正本）
 - `docs/architecture.md`：構成図の説明
 - `docs/decisions.md`：決まったことと、その理由
+- `docs/roadmap.md`：マイルストーンごとのゴール・理由・完了条件
 - `docs/references.md`：設計の根拠にした記事
 
 ## 設計の原則（Okloom 自体の実装にも当てはめる）
