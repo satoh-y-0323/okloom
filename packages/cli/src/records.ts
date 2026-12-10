@@ -446,7 +446,8 @@ function readLines<T>(
 }
 
 /**
- * 実行記録を読む。ids を省くと、置き場所の中をすべて実行 ID の順に読む。
+ * 実行記録を読む。ids を省くと、置き場所の中をすべて読む。runs は開始時刻（startedAt）の順、同じなら実行 ID の順に
+ * 並べる（実行 ID は秒までの時刻と乱数なので、同じ秒の実行では ID の順が実行の順にならない）。skipped は実行 ID の順。
  * run.json が無い・JSON として読めない・版が違う・形が崩れた実行と、hook の記録の崩れた行は、
  * 理由を添えて skipped に入れ、ほかは読み続ける。記録を書き換えない
  */
@@ -508,6 +509,11 @@ export function readRunRecords(runsDir: string, ids?: readonly string[]): ReadRu
       ),
     });
   }
+  runs.sort(
+    (a, b) =>
+      Date.parse(a.run.startedAt) - Date.parse(b.run.startedAt) ||
+      (a.run.runId < b.run.runId ? -1 : a.run.runId > b.run.runId ? 1 : 0),
+  );
   return { runs, skipped };
 }
 

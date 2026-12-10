@@ -481,10 +481,8 @@ test("作業役が環境のせいで動けなければ Issue を戻し、claude 
   assert.equal(s.state().pullRequests, undefined);
 
   // 戻した実行（returned）と人に回した実行（needs_human）の結末と理由が記録に残る
-  // 実行 ID は秒までの時刻と乱数なので、同じ秒の 2 回は ID の順が実行の順にならない。開始時刻で並べる
-  const runs = readRunRecords(runsDirOf(user))
-    .runs.filter((r) => r.run.issue.number === 6)
-    .sort((x, y) => Date.parse(x.run.startedAt) - Date.parse(y.run.startedAt));
+  // readRunRecords は開始時刻の順に返す（同じ秒の 2 回でも、実行 ID の順ではなく実行の順になる）
+  const runs = readRunRecords(runsDirOf(user)).runs.filter((r) => r.run.issue.number === 6);
   assert.deepEqual(
     runs.map((r) => r.run.status),
     ["returned", "needs_human"],

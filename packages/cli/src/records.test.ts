@@ -209,6 +209,28 @@ function git(cwd: string, ...args: string[]): string {
   return result.stdout.trim();
 }
 
+test("readRunRecords は開始時刻の順、同じなら実行 ID の順に返す（同じ秒の実行の ID の順に頼らない）", () => {
+  const runs = join(root, "order");
+  // 同じ秒に始まった 2 回。乱数の部分で ID の順が実行の順と逆になる
+  const later = "20261210T000000Z-000000";
+  const earlier = "20261210T000000Z-ffffff";
+  const tie = "20261210T000000Z-888888";
+  write(join(runs, later, "run.json"), runRecord(later, { startedAt: "2026-12-10T00:00:00.900Z" }));
+  write(
+    join(runs, earlier, "run.json"),
+    runRecord(earlier, { startedAt: "2026-12-10T00:00:00.100Z" }),
+  );
+  write(join(runs, tie, "run.json"), runRecord(tie, { startedAt: "2026-12-10T00:00:00.900Z" }));
+  assert.deepEqual(
+    readRunRecords(runs).runs.map((r) => r.run.runId),
+    [earlier, later, tie],
+  );
+  assert.deepEqual(
+    readRunRecords(runs, [tie, later, earlier]).runs.map((r) => r.run.runId),
+    [earlier, later, tie],
+  );
+});
+
 test("置き場所は git の共通ディレクトリの下で、worktree の中からでも同じ", () => {
   const repo = join(root, "repo");
   mkdirSync(repo);
