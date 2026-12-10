@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "setup": ["npm ci"],
+  "check": {
+    "commands": ["npm run check"]
+  },
+  "e2e": {
+    "commands": ["npm run e2e"],
+    "evidence": ["e2e-results/"]
+  },
+  "protectedPaths": [
+    ".github/",
+    ".claude-plugin/",
+    "plugin/.claude-plugin/",
+    "plugin/agents/",
+    "plugin/hooks/",
+    "plugin/lib/",
+    "packages/cli/src/gate.ts",
+    "packages/cli/src/gate.test.ts",
+    "packages/cli/src/gate.e2e.test.ts",
+    "packages/cli/src/gate.samples.e2e.test.ts",
+    "packages/cli/src/output-encoding.ts",
+    "packages/cli/src/output-encoding.test.ts",
+    "packages/cli/src/evaluator.ts",
+    "packages/cli/src/evaluator.test.ts",
+    "packages/cli/src/evaluator.e2e.test.ts",
+    "packages/cli/src/config.ts",
+    "packages/cli/src/config.test.ts",
+    "scripts/check-versions.ts",
+    "scripts/check-versions.test.ts",
+    "scripts/shared-files.test.ts",
+    "package.json",
+    "package-lock.json",
+    "packages/cli/package.json",
+    "packages/cli/tsconfig.build.json",
+    "tsconfig.json",
+    "biome.json",
+    ".npmrc",
+    ".gitattributes",
+    ".gitignore",
+    "examples/",
+    "docs/decisions.md",
+    "docs/roadmap.md",
+    "docs/architecture.png",
+    "docs/trials/",
+    "LICENSE"
+  ],
+  "issueLabels": ["okloom", "self"],
+  "maxFailures": 3
+}

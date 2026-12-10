@@ -123,6 +123,42 @@ test("サンプル 2 つの設定は正しい", () => {
   }
 });
 
+test("ルート（Okloom 自身）の設定は正しく、検証の仕組みを守り、ほかのプロジェクトの Issue を拾わない", () => {
+  const projects = [".", "examples/web-ts", "examples/cli-py"];
+  const configs = projects.map((project) => {
+    const path = join(repoRoot, configPathInRepo(project));
+    return parseConfig(readFileSync(path, "utf8"), path);
+  });
+  const root = configs[0];
+  assert.ok(root !== undefined);
+  for (const path of [
+    ".okloom/config.json",
+    ".claude/settings.json",
+    ".github/workflows/ci.yml",
+    "plugin/hooks/hooks.json",
+    "plugin/lib/config.ts",
+    "plugin/agents/evaluator.md",
+    "packages/cli/src/gate.ts",
+    "packages/cli/src/evaluator.ts",
+    "packages/cli/src/config.ts",
+    "scripts/shared-files.test.ts",
+    "package.json",
+    "examples/web-ts/.okloom/config.json",
+    "docs/decisions.md",
+  ]) {
+    assert.ok(isProtectedPath(root, path), path);
+  }
+  assert.ok(!isProtectedPath(root, "packages/cli/src/run.ts"));
+  assert.ok(!isProtectedPath(root, "scripts/trial-summary.ts"));
+  // ラベルの組がほかのプロジェクトの組に含まれていると、同じ Issue を 2 つのプロジェクトが拾う。
+  for (const a of configs) {
+    for (const b of configs) {
+      if (a === b) continue;
+      assert.ok(!a.issueLabels.every((label) => b.issueLabels.includes(label)));
+    }
+  }
+});
+
 test("configPathInRepo はプロジェクトのディレクトリを / 区切りにそろえる", () => {
   assert.equal(configPathInRepo("."), ".okloom/config.json");
   assert.equal(configPathInRepo(""), ".okloom/config.json");

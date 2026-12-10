@@ -248,6 +248,18 @@
 | Windows 以外 | 読み直さず、これまでどおり UTF-8 として読む（読めないバイトは U+FFFD） | Linux・macOS の既定は UTF-8 で、UTF-8 の出力を今と変えない（完了条件） |
 | 試験 | cp932 で日本語を書いて落ちるコマンドで、`logs/*.log` と `GateResult.failure.outputTail` に日本語が正しく入ることを、ゲートの E2E（`gate.e2e.test.ts`）で確かめる。文字コードを指定するテストは OS によらず回し、指定しない（ANSI コードページから決める）テストは ANSI コードページが 932 の Windows だけで回す | CI の Windows は英語のロケール（1252）の可能性がある |
 
+## 2026-12-10（M2 #53 Okloom 自身を okloom run で処理する）
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| ルートの設定 | リポジトリのルートを 1 つのプロジェクト（`--project .`）にし、`.okloom/config.json` を置く。setup は `npm ci`、check は `npm run check`、E2E は `npm run e2e`、証拠は `e2e-results/`、Issue のラベルは `okloom` と `self`、不合格の上限は 3 | setup と check は CI と同じコマンド（`npm ci`・`npm run check`）にする。ラベルを `okloom` だけにすると、サンプルの試行用の Issue（`okloom` と `example:<名前>`）もルートの設定に当たってしまう。どのプロジェクトのラベルの組も、ほかのプロジェクトの組に含まれないことを `config.test.ts` で確かめる |
+| E2E の証拠（この Issue で決めること） | `npm run e2e` を足し、`*.e2e.test.ts` だけを node:test で動かして、人が読む結果（spec の出力、`e2e-results/e2e.txt`）と機械で読む結果（JUnit XML、`e2e-results/junit.xml`）を書く。`e2e-results/` は `.gitignore` に入れる。node:test は書き出し先のディレクトリを作らないので、スクリプトの中で先に作る | ゲートは E2E の後に証拠の置き場所を写し、大きさと SHA-256 を PR に載せる（M1 #23）。テストの名前ごとの合否と時間が残る形にすると、何を確かめたかを人も評価役も読める。E2E は `npm run check` の中でも動くので 2 回目になるが、手元で 20 秒ほどで、証拠のためだけに check を分けるより単純。置き場所を ignore しないと、評価役がテストを動かし直したときに worktree の書き換え（`worktree_modified`）と見なされる（M1 #24） |
+| 保護するパス | (1) 検証の仕組み：`plugin/agents/`・`plugin/hooks/`・`plugin/lib/`、`packages/cli/src/` の `gate.ts`・`output-encoding.ts`・`evaluator.ts`・`config.ts` とそれぞれのテスト。(2) チェックと CI の定義：`.github/`、`package.json`・`package-lock.json`・`packages/cli/package.json`、`tsconfig.json`・`packages/cli/tsconfig.build.json`・`biome.json`、`.gitignore`・`.gitattributes`・`.npmrc`、`scripts/check-versions.ts` とそのテスト・`scripts/shared-files.test.ts`。(3) プラグインの配布：`.claude-plugin/`・`plugin/.claude-plugin/`。(4) サンプルアプリ：`examples/`。(5) 人が決めたことの正本と記録：`docs/decisions.md`・`docs/roadmap.md`・`docs/architecture.png`・`docs/trials/`、`LICENSE`。`.okloom/` と `.claude/` は書かなくても常に守る（M1 #20・#27） | (1) は作業役を止め・判定する仕組みそのもので、作業役が変えると、その変更を判定するのが変えられた仕組みになる。M2 で自動マージが入ると、人が見ないまま検証が緩む。(2) を変えると check や CI を緩めて通せる。`.gitignore` は、ゲートが ignore されたファイルを見ない（M1 #23）ので、足すと差分から変更を隠せる。依存の追加には人の判断（PR に理由を書く）が要る。(3) は版番号と配布の範囲。(4) はそれぞれ別のプロジェクト（自分の設定と保護を持つ）で、M4 の評価セットの土台でもあり、ルートから変えられると `examples/*/.okloom/` の保護も抜ける。(5) は人が決めて記録するもの。試験の記録を作業役が書くと、結果を作れてしまう |
+| 保護しないもの | ランナー（`run.ts`・`report.ts`・`github.ts`・`claude.ts`・`issue.ts`・`cli.ts`・`okloom.ts`）とその E2E（`run.e2e.test.ts` など）、テスト用の偽物（`packages/cli/src/testing/`）、`scripts/trial-summary.ts`、`CLAUDE.md`・`README.md`・`docs/architecture.md`・`docs/references.md` | M2 の Issue の多く（実行記録、費用の上限、自動マージなど）はランナーを変え、偽の gh に新しいコマンドを足す。守るとほとんど任せられない。テストを緩めて通す変更は、評価役が `test_bypass` として見る（M1 #24）。`CLAUDE.md` はリポジトリの地図を変更と一緒に直す決まりがあり、守ると小さな変更でも人に回る。指示の書き換えは PR で人が見る。M2 #56 の承認判定ができたら、そこで `CLAUDE.md` やランナーの変更を人に回すかを決め直す |
+| 検証の仕組みを変える Issue を任せてよいか（この Issue で決めること） | 任せない。そうした Issue にはラベル `self` を付けず、人が Claude Code を見ながら進める。付けてしまっても、保護されたパスの変更として検証ゲートが不合格にし、3 回で人に回る | 作業役が自分を止める hook や自分を判定するゲート・評価役を変えると、検証をエージェントの外に置く設計（architecture.md）が崩れる。PR で人が見るとしても、検証を緩める変更は見落としやすく、M2 の自動マージの後は人が見なくなる。ラベルで入口を絞り、保護されたパスで機械的にも止める 2 段にする |
+| 判断が要る Issue | 「この Issue の中で決めること」がある Issue には `self` を付けない | `docs/decisions.md` を守るので、作業役は判断を記録できない。CLAUDE.md の「設計判断を変えたら decisions.md に追記する」と食い違わないよう、判断は人が行う |
+| 目安を書く場所 | CLAUDE.md の「Okloom 自身で処理してよい Issue」 | ラベルを付ける人（と Claude Code）が Issue を立てるときに読む場所。作業役も同じ CLAUDE.md を読むので、守られているパスの理由がわかる |
+
 ## 未決（次に決めること）
 
 - 戦略セレクタの判定ロジックを、最初はルールベースで作るか（ロードマップの M5 で決める）
