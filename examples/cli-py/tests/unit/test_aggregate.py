@@ -2,7 +2,7 @@ from decimal import Decimal
 
 import pytest
 
-from csvsum.aggregate import DataError, Row, aggregate, read_rows
+from csvsum.aggregate import DataError, Row, aggregate, read_rows, sort_result
 from csvsum.cli import render
 
 CSV = ["region,amount\n", "東京,100\n", "大阪,50.5\n", "東京,0.25\n"]
@@ -69,3 +69,38 @@ def test_render_csv_without_exponent() -> None:
 def test_render_json_keeps_decimal_digits() -> None:
     text = render([("東京", Decimal("0.50"))], "region", "sum", "json")
     assert text == '[\n  {\n    "region": "東京",\n    "sum": "0.50"\n  }\n]\n'
+
+
+RESULT = [("b", Decimal("5")), ("a", Decimal("1")), ("d", Decimal("5")), ("c", Decimal("10.5"))]
+
+
+def test_sort_result_by_key() -> None:
+    assert [key for key, _ in sort_result(RESULT, "key")] == ["a", "b", "c", "d"]
+
+
+def test_sort_result_by_value_descending_ties_by_key() -> None:
+    assert sort_result(RESULT, "value") == [
+        ("c", Decimal("10.5")),
+        ("b", Decimal("5")),
+        ("d", Decimal("5")),
+        ("a", Decimal("1")),
+    ]
+
+
+def test_sort_result_by_value_treats_equal_decimals_as_ties() -> None:
+    result = [("z", Decimal("1.50")), ("y", Decimal("1.5"))]
+    assert [key for key, _ in sort_result(result, "value")] == ["y", "z"]
+
+
+def test_main_sort_value_orders_csv_and_json(capsys: pytest.CaptureFixture[str]) -> None:
+    from pathlib import Path
+
+    from csvsum.cli import main
+
+    sales = str(Path(__file__).parents[2] / "data" / "sales.csv")
+    assert main([sales, "-g", "region", "-v", "amount", "--sort", "value"]) == 0
+    assert capsys.readouterr().out == "region,sum\n大阪,1750\n東京,1510.50\n札幌,840\n"
+    args = [sales, "-g", "region", "-v", "amount", "--sort", "value", "--format", "json"]
+    assert main(args) == 0
+    regions = [line for line in capsys.readouterr().out.splitlines() if '"region"' in line]
+    assert [line.split('"')[3] for line in regions] == ["大阪", "東京", "札幌"]
