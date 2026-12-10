@@ -12,15 +12,19 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 | 場所 | 中身 |
 |---|---|
 | `packages/cli/` | npm の CLI（パッケージ名 `okloom`）。ランナーと決定論の処理を置く。`src/` を `tsc` で `dist/` にビルドして公開する。Node.js の対象版は `src/node-version.ts` が正本 |
-| `plugin/` | Claude Code プラグイン（スキル、エージェント定義、hook）。#3 で作る |
-| `examples/` | Okloom の試行と評価に使うサンプルアプリ（TypeScript の Web、Python の CLI）。`examples/cli-py/` は CSV を集計する CLI で、uv で動かす（コマンドは同じディレクトリの README）。Web は #4 で作る。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない |
+| `plugin/` | Claude Code プラグイン `okloom`（スキル、エージェント定義、hook と hook が呼ぶ判定処理）。判定処理はビルドせず `.ts` のまま `node` で動かし、npm の依存を持たせない |
+| `.claude-plugin/` | このリポジトリをプラグインのマーケットプレイスにする `marketplace.json` |
+| `scripts/` | リポジトリのチェック用スクリプト（プラグインと CLI の版番号の一致など） |
+| `examples/` | Okloom の試行と評価に使うサンプルアプリ。`web-ts/`（TypeScript の Web、タスク一覧。Playwright の E2E）と `cli-py/`（Python の CLI、CSV の集計。uv で動かし、ゴールデンテストの E2E）。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない。コマンドは各ディレクトリの README にある |
 | `docs/` | 設計・決定事項・ロードマップ・参考文献 |
 
 ## コマンド
 
-- `npm run check`：型チェック（tsc）→ lint とフォーマット（Biome）→ ビルド → テスト（node:test）。変更したら通してからコミットする
+- `npm run check`：型チェック（tsc）→ lint とフォーマット（Biome）→ プラグインと CLI の版番号の一致 → ビルド → テスト（node:test）。変更したら通してからコミットする
 - テストのうち `*.e2e.test.ts` は、ビルドした CLI を実際に起動する。`npm pack` した tarball を一時ディレクトリに入れ、`npx` で起動するところまで確かめる
 - `npm run format`：Biome で自動修正する
+- 版番号を上げるときは、`packages/cli/package.json` と `plugin/.claude-plugin/plugin.json` の両方を変える。食い違うと `npm run check` が止まる
+- プラグインを変えたら `claude plugin validate .` と `claude plugin validate ./plugin` で書式を確かめる
 - テストは `*.test.ts` に書き、Node が型を取り除いてそのまま実行する。そのため TypeScript は型を消すだけで動く書き方に限る（`enum`、`namespace` などは使わない。`tsconfig.json` の `erasableSyntaxOnly` で検出される）
 - 改行コードは LF（`.gitattributes`）。Markdown は Biome の整形対象外
 - CI（`.github/workflows/ci.yml`）が PR と main への push で `npm run check` を回す（Node の最低版と v26 系、Ubuntu と Windows）。Actions はコミット ID で固定し、版をコメントで添える

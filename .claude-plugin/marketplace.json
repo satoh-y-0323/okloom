@@ -1,0 +1,15 @@
+{
+  "name": "okloom",
+  "description": "Okloom: a general-purpose, unattended agent harness for Claude Code",
+  "owner": {
+    "name": "satoh-y-0323",
+    "url": "https://github.com/satoh-y-0323"
+  },
+  "plugins": [
+    {
+      "name": "okloom",
+      "source": "./plugin",
+      "description": "Skills, agent definitions and hooks for Okloom"
+    }
+  ]
+}
