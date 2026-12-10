@@ -1,0 +1,57 @@
+name: タスク
+description: ゴール・理由・完了条件の形で、やってほしいことを書く
+body:
+  - type: markdown
+    attributes:
+      value: |
+        手順は書かず、ゴール・理由・完了条件を書きます。やり方は作業する人やエージェントが決めます。
+        各欄の見出しは、Okloom のランナーが Issue を読み取るときの目印になるので、変えないでください。
+  - type: textarea
+    id: goal
+    attributes:
+      label: ゴール
+      description: 終わったときに、何ができるようになっているか。
+    validations:
+      required: true
+  - type: textarea
+    id: reason
+    attributes:
+      label: 理由
+      description: なぜ必要か。判断に迷ったときの拠り所になります。
+    validations:
+      required: true
+  - type: textarea
+    id: done
+    attributes:
+      label: 完了条件
+      description: 終わったと確かめられる条件を、箇条書きで書く。できるだけ機械で確かめられる形にする。
+      placeholder: |
+        - `npm run check` が通る
+        - 〇〇の E2E テストがある
+    validations:
+      required: true
+  - type: textarea
+    id: decide
+    attributes:
+      label: この Issue の中で決めること
+      description: 作業の中で選んでよいこと。決めたことは docs/decisions.md に理由と一緒に記録する。なければ空のまま。
+    validations:
+      required: false
+  - type: textarea
+    id: prerequisites
+    attributes:
+      label: 前提
+      description: 先に終わっている必要のある Issue など。なければ空のまま。
+      placeholder: |
+        - #1 が終わっていること
+    validations:
+      required: false
+  - type: textarea
+    id: references
+    attributes:
+      label: 参考
+      description: 読んでおくとよい docs や記事。なければ空のまま。
+      placeholder: |
+        - docs/architecture.md（5 章 無人運転のループ）
+    validations:
+      required: false
