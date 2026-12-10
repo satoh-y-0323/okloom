@@ -35,7 +35,7 @@ M1 ができたら、Okloom 自身の Issue も Okloom に処理させます（�
 - サンプルアプリ 2 つ（TypeScript の Web、Python の CLI）が、それぞれ check と E2E のコマンドを持ち、どちらも通る
 - 空のプラグインを `claude plugin install` で入れられ、空の CLI を `npx` で起動できる
 - PR ごとに CI でチェックが走る
-- 依存関係の脆弱性対応が仕組みで回っている：Dependabot が脆弱性を検知して修正 PR を作り、CI の `npm audit`・`pip-audit` が既知の脆弱性の残る変更を止める。通常の更新には cooldown がある。GitHub Actions はコミット ID で固定されている
+- 依存関係の脆弱性対応が仕組みで回っている：Dependabot が脆弱性を検知して修正 PR を作り、CI の `npm audit`・`uv audit`（Python）が既知の脆弱性の残る変更を止める。通常の更新には cooldown がある。GitHub Actions はコミット ID で固定されている
 
 ## M1 最小のループ
 
