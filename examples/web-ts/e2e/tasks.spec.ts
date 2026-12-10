@@ -44,6 +44,11 @@ test("再読み込みしてもタスクが残る", async ({ page }) => {
   await page.getByLabel("新しいタスク").fill(title);
   await page.getByRole("button", { name: "追加" }).click();
 
+  // 「追加」はフォームの POST からリダイレクトへと画面が移る。移り終わる前に再読み込みすると
+  // `page.reload` が失敗するので、追加したタスクが表示されるまで待ってから再読み込みする（#67）
+  const item = page.getByTestId("task").filter({ hasText: title });
+  await expect(item).toBeVisible();
+
   await page.reload();
-  await expect(page.getByTestId("task").filter({ hasText: title })).toBeVisible();
+  await expect(item).toBeVisible();
 });
