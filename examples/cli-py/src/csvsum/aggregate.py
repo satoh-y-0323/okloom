@@ -9,6 +9,9 @@ from typing import Literal
 type Agg = Literal["sum", "count", "mean"]
 AGGS: tuple[Agg, ...] = ("sum", "count", "mean")
 
+type Sort = Literal["key", "value"]
+SORTS: tuple[Sort, ...] = ("key", "value")
+
 _MEAN_PLACES = Decimal("0.01")
 
 
@@ -70,3 +73,10 @@ def aggregate(rows: Iterable[Row], agg: Agg) -> list[tuple[str, Decimal]]:
                 mean = sums[key] / counts[key]
                 result.append((key, mean.quantize(_MEAN_PLACES, rounding=ROUND_HALF_EVEN)))
     return result
+
+
+def sort_result(result: Iterable[tuple[str, Decimal]], by: Sort) -> list[tuple[str, Decimal]]:
+    """集計の結果を並べ替える。key はキーの昇順、value は値の降順（値が同じならキーの昇順）。"""
+    if by == "value":
+        return sorted(result, key=lambda item: (-item[1], item[0]))
+    return sorted(result, key=lambda item: item[0])
