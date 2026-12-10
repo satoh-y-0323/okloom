@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "setup": ["npm ci", "npm run e2e:install"],
+  "check": {
+    "commands": ["npm run check"]
+  },
+  "e2e": {
+    "commands": ["npm run e2e", "npm run screenshot"],
+    "evidence": ["screenshots/", "test-results/"]
+  },
+  "protectedPaths": [
+    "e2e/",
+    "playwright.config.ts",
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "biome.json"
+  ],
+  "issueLabels": ["okloom", "example:web-ts"],
+  "maxFailures": 3
+}

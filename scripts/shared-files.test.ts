@@ -1,0 +1,26 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+
+/**
+ * プラグインと CLI はコードを共有できないので、両方が使う処理は同じ内容のファイルを 2 か所に置く。
+ * 左が正本、右が写し。食い違ったら、正本を直して写す。
+ */
+const SHARED_FILES: readonly (readonly [string, string])[] = [
+  ["plugin/lib/config.ts", "packages/cli/src/config.ts"],
+];
+
+for (const [source, copy] of SHARED_FILES) {
+  test(`${copy} は ${source} と同じ内容`, () => {
+    const read = (path: string) => readFileSync(join(repoRoot, path), "utf8");
+    assert.equal(
+      read(copy),
+      read(source),
+      `${copy} が ${source} と食い違っています。正本の ${source} を直し、${copy} に写してください`,
+    );
+  });
+}

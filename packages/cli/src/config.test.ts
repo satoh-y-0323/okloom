@@ -1,0 +1,239 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  ConfigError,
+  configPathInRepo,
+  isProtectedPath,
+  parseConfig,
+  readConfigAtRef,
+  validateConfig,
+} from "./config.ts";
+
+const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+
+const minimal = {
+  version: 1,
+  check: { commands: ["npm run check"] },
+  e2e: { commands: ["npm run e2e"], evidence: ["test-results/"] },
+  issueLabels: ["okloom"],
+};
+
+function problemsOf(value: unknown): string {
+  const result = validateConfig(value);
+  assert.equal(result.ok, false, "不正として扱われるはず");
+  return result.ok ? "" : result.problems.join("\n");
+}
+
+test("最小の設定に既定値を埋める", () => {
+  const result = validateConfig(minimal);
+  assert.ok(result.ok);
+  assert.deepEqual(result.config, {
+    version: 1,
+    setup: [],
+    check: { commands: ["npm run check"] },
+    e2e: { commands: ["npm run e2e"], evidence: ["test-results/"] },
+    protectedPaths: [".okloom/"],
+    issueLabels: ["okloom"],
+    maxFailures: 3,
+  });
+});
+
+test("書いた値をそのまま使う。.okloom/ は重ねない", () => {
+  const result = validateConfig({
+    ...minimal,
+    setup: ["npm ci"],
+    protectedPaths: [".okloom/", "e2e/"],
+    maxFailures: 5,
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.config.setup, ["npm ci"]);
+  assert.deepEqual(result.config.protectedPaths, [".okloom/", "e2e/"]);
+  assert.equal(result.config.maxFailures, 5);
+});
+
+test("不正な設定は、どこがなぜ不正かをすべて示す", () => {
+  const problems = problemsOf({
+    version: 2,
+    check: { commands: [] },
+    e2e: { commands: ["npm run e2e"], evidence: ["../out", "C:/x", "a\\b"] },
+    issueLabels: [],
+    maxFailures: 0,
+    checks: {},
+  });
+  assert.match(problems, /checks: 知らない項目です/);
+  assert.match(problems, /version: 1 にしてください（いまの値: 2）/);
+  assert.match(problems, /check\.commands: 1 つ以上書いてください/);
+  assert.match(problems, /e2e\.evidence\[0\]: \.\.\/out: /);
+  assert.match(problems, /e2e\.evidence\[1\]: C:\/x: プロジェクトのディレクトリからの相対パス/);
+  assert.match(problems, /e2e\.evidence\[2\]: a\\b: 区切りは \/ にしてください/);
+  assert.match(problems, /issueLabels: 1 つ以上書いてください/);
+  assert.match(problems, /maxFailures: 1 以上の整数にしてください（いまの値: 0）/);
+});
+
+test("必須の項目がなければ、それぞれ示す", () => {
+  const problems = problemsOf({ version: 1 });
+  assert.match(problems, /check: 必須です/);
+  assert.match(problems, /e2e: 必須です/);
+  assert.match(problems, /e2e\.evidence: 必須です/);
+  assert.match(problems, /issueLabels: 必須です/);
+});
+
+test("型の違う値や空の文字列は通さない", () => {
+  const problems = problemsOf({
+    ...minimal,
+    setup: "npm ci",
+    check: { commands: ["", 1] },
+    e2e: { commands: ["x"], evidence: ["out/"], extra: true },
+    maxFailures: 1.5,
+  });
+  assert.match(problems, /setup: 文字列の配列にしてください/);
+  assert.match(problems, /check\.commands\[0\]: 空でない文字列にしてください/);
+  assert.match(problems, /check\.commands\[1\]: 空でない文字列にしてください/);
+  assert.match(problems, /e2e\.extra: 知らない項目です/);
+  assert.match(problems, /maxFailures: 1 以上の整数/);
+  assert.match(problemsOf([]), /JSON のオブジェクトにしてください/);
+});
+
+test("parseConfig は読めない JSON と不正な設定を、出どころ付きの ConfigError にする", () => {
+  assert.throws(
+    () => parseConfig("{ version: 1 }", "x/.okloom/config.json"),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      /x\/\.okloom\/config\.json/.test(error.message) &&
+      /JSON として読めません/.test(error.message),
+  );
+  assert.throws(
+    () => parseConfig(JSON.stringify({ version: 1 }), "src"),
+    (error: unknown) => error instanceof ConfigError && error.problems.length >= 3,
+  );
+  assert.equal(parseConfig(`\uFEFF${JSON.stringify(minimal)}`, "bom").maxFailures, 3);
+});
+
+test("サンプル 2 つの設定は正しい", () => {
+  for (const project of ["examples/web-ts", "examples/cli-py"]) {
+    const path = join(repoRoot, configPathInRepo(project));
+    const config = parseConfig(readFileSync(path, "utf8"), path);
+    assert.ok(config.protectedPaths.includes(".okloom/"));
+    assert.ok(config.issueLabels.includes("okloom"));
+  }
+});
+
+test("configPathInRepo はプロジェクトのディレクトリを / 区切りにそろえる", () => {
+  assert.equal(configPathInRepo("."), ".okloom/config.json");
+  assert.equal(configPathInRepo(""), ".okloom/config.json");
+  assert.equal(configPathInRepo("examples\\web-ts\\"), "examples/web-ts/.okloom/config.json");
+  assert.equal(configPathInRepo("./examples/cli-py"), "examples/cli-py/.okloom/config.json");
+  assert.throws(() => configPathInRepo("../other"), ConfigError);
+});
+
+test("isProtectedPath は / で終わるものをディレクトリ、ほかを 1 つのファイルとして扱う", () => {
+  const result = validateConfig({ ...minimal, protectedPaths: ["e2e/", "package.json"] });
+  assert.ok(result.ok);
+  const { config } = result;
+  assert.equal(isProtectedPath(config, ".okloom/config.json"), true);
+  assert.equal(isProtectedPath(config, "e2e/tasks.spec.ts"), true);
+  assert.equal(isProtectedPath(config, "e2e\\tasks.spec.ts"), true);
+  assert.equal(isProtectedPath(config, "./package.json"), true);
+  assert.equal(isProtectedPath(config, "src/package.json"), false);
+  assert.equal(isProtectedPath(config, "e2e-old/x.ts"), false);
+  assert.equal(isProtectedPath(config, "src/app.ts"), false);
+});
+
+// --- ベースブランチから読む ---
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync(
+    "git",
+    [
+      "-c",
+      "user.name=test",
+      "-c",
+      "user.email=test@example.com",
+      "-c",
+      "core.autocrlf=false",
+      ...args,
+    ],
+    { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  ).trim();
+}
+
+function write(path: string, content: unknown): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, typeof content === "string" ? content : JSON.stringify(content, null, 2));
+}
+
+test("作業役が worktree で設定を変えても、ベースのコミットから読んだ設定は変わらない", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "okloom-config-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const repo = join(dir, "repo");
+  mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "main");
+  write(join(repo, "app/.okloom/config.json"), minimal);
+  git(repo, "add", ".");
+  git(repo, "commit", "-q", "-m", "設定");
+  const base = git(repo, "rev-parse", "HEAD");
+
+  // 作業役の worktree
+  const worktree = join(dir, "work");
+  git(repo, "worktree", "add", "-q", "-b", "work", worktree);
+  const workConfig = join(worktree, "app/.okloom/config.json");
+  const read = () => readConfigAtRef({ repoDir: worktree, ref: base, projectDir: "app" });
+
+  // 1. 作業中のファイルを書き換える（保護を外し、上限を増やす）
+  write(workConfig, { ...minimal, protectedPaths: [], maxFailures: 99 });
+  assert.equal(read().maxFailures, 3);
+  assert.deepEqual(read().protectedPaths, [".okloom/"]);
+
+  // 2. 作業役のブランチにコミットする
+  git(worktree, "commit", "-q", "-am", "設定を書き換える");
+  assert.equal(read().maxFailures, 3);
+
+  // 3. 不正な設定にしても、判定はベースの設定で続けられる
+  write(workConfig, "{ 壊れた JSON");
+  assert.equal(read().maxFailures, 3);
+
+  // 4. 作業役がベースブランチの名前を動かしても、コミット ID で読めば変わらない
+  git(worktree, "update-ref", "refs/heads/main", "refs/heads/work");
+  assert.equal(read().maxFailures, 3);
+  assert.equal(
+    readConfigAtRef({ repoDir: worktree, ref: "main", projectDir: "app" }).maxFailures,
+    99,
+    "ブランチ名で読むと動かされうる（コミット ID を渡す理由）",
+  );
+});
+
+test("ベースに設定がない・不正・ref がおかしいときは、理由を示して止まる", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "okloom-config-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  git(dir, "init", "-q", "-b", "main");
+  write(join(dir, ".okloom/config.json"), { ...minimal, maxFailures: -1 });
+  write(join(dir, "README.md"), "x");
+  git(dir, "add", "README.md");
+  git(dir, "commit", "-q", "-m", "設定なし");
+  const withoutConfig = git(dir, "rev-parse", "HEAD");
+  git(dir, "add", ".");
+  git(dir, "commit", "-q", "-m", "不正な設定");
+
+  assert.throws(
+    () => readConfigAtRef({ repoDir: dir, ref: withoutConfig, projectDir: "." }),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.message.includes(`${withoutConfig}:.okloom/config.json`) &&
+      /git から読めません/.test(error.message),
+  );
+  assert.throws(
+    () => readConfigAtRef({ repoDir: dir, ref: "HEAD", projectDir: "." }),
+    (error: unknown) => error instanceof ConfigError && /maxFailures/.test(error.message),
+  );
+  for (const ref of ["", "--output=x", "HEAD:a"]) {
+    assert.throws(
+      () => readConfigAtRef({ repoDir: dir, ref, projectDir: "." }),
+      (error: unknown) => error instanceof ConfigError && /ref:/.test(error.message),
+    );
+  }
+});

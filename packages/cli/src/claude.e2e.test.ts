@@ -60,7 +60,7 @@ test("ビルドした起動部分で、偽の claude がファイルを書き換
   };
   const scriptFile = join(workDir, "script.json");
   writeFileSync(scriptFile, JSON.stringify(script));
-  const recordFile = join(workDir, ".okloom", "runs", "run-1", "worker-1.json");
+  const recordFile = join(workDir, "runs", "run-1", "worker-1.json");
 
   const result = await runClaude({
     cwd: repo,

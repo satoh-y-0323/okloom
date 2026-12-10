@@ -72,6 +72,7 @@ check は lint・フォーマットの確認・型チェック・単体テスト
 | `tests/unit/` | 単体テスト |
 | `tests/e2e/` | E2E（ゴールデンテスト）。`inputs/` は E2E 用の入力、`golden/` は期待値 |
 | `uv.lock` | 開発用の依存の版の固定 |
+| `.okloom/config.json` | Okloom が読む設定（check と E2E のコマンド、証拠の置き場所、保護するパス、取り込む Issue のラベル）。ベースブランチから読まれるので、作業中に書き換えても判定には効かない。E2E の証拠は `e2e-results/junit.xml`（git の対象外） |
 
 ## 機能を足す候補（backlog）
 
