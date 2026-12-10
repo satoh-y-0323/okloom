@@ -10,7 +10,7 @@
  *   （PreToolUse hook）。hook は cwd から `git rev-parse --git-common-dir` で同じ場所を決める
  *   （plugin/lib/hook-common.ts の stateDirOf）ので、ランナーの設定を知らなくてよい
  *
- * `run.json` の形は版（`version`）で区別する。読む側（予算・指標・再実行・承認判定・集計）は
+ * `run.json` の形は版（`version`）で区別する。読む側（予算・指標・再実行・隔離・片付け・承認判定・集計）は
  * `readRunRecords` を通し、形を推測しない。壊れた記録・古い版の記録は、理由を添えて読み飛ばす。
  */
 import { spawnSync } from "node:child_process";
@@ -23,6 +23,12 @@ import {
   type ModeTarget,
   type VerificationModes,
 } from "./config.ts";
+import {
+  REPORT_ROLES,
+  REPORT_TARGETS,
+  type ReportRole,
+  type ReportTarget,
+} from "./problem-report.ts";
 
 /** run.json の版。形を変えたら上げ、decisions.md に書く */
 export const RUN_RECORD_VERSION = 3;
@@ -34,7 +40,8 @@ export const PRE_TOOL_USE_HOOK_RECORD_FILE = "pre-tool-use-hook.jsonl";
  * 実行の結末。
  * running：実行中（またはランナーが記録を閉じる前に止まった）。pr_created：合格して PR を作った。
  * needs_human：Issue を人に回した（検証に合格しない、作業役には直せない理由、作業役の失敗、PR を作れない）。
- * returned：作業役が環境のせい（claude が無い・未ログイン）で動けず、Issue を取り込む前に戻した。
+ * returned：作業役か評価役の claude が環境のせい（無い・未ログイン・異常終了・壊れた出力）で動けず、
+ * Issue を人に回さずに取り込む前に戻した（M2 #60。理由は environmentFailure、隔離したかは quarantined）。
  * failed：ランナー自身が途中で失敗した（git・gh の失敗など）。Issue の印は付いたままのことがある
  */
 export const RUN_STATUSES = ["running", "pr_created", "needs_human", "returned", "failed"] as const;
@@ -113,6 +120,25 @@ export type AttemptRecord = {
    * 不合格だった理由。この項目を足す前の記録は空（読むときは、無ければ空とみなす）
    */
   readonly observed: readonly ObservationRecord[];
+  /**
+   * 作業役と評価役が書いた、Okloom 自身の問題の報告（problem-report.ts。M2 #60 で足した項目）。
+   * この項目を足す前の記録は空（読むときは、無ければ空とみなす）
+   */
+  readonly reports: readonly ReportRecord[];
+};
+
+/** Okloom 自身の問題の報告 1 件（problem-report.ts の ProblemReport） */
+export type ReportRecord = {
+  readonly role: ReportRole;
+  readonly target: ReportTarget;
+  readonly detail: string;
+};
+
+/** claude が環境のせいで動けなかった役と種類（M2 #60）。種類は claude.ts の ClaudeFailureKind */
+export type EnvironmentFailureRecord = {
+  readonly role: ReportRole;
+  readonly kind: string;
+  readonly reason: string;
 };
 
 /** observe で止めなかったもの 1 つ（verification.ts の Observation） */
@@ -258,6 +284,21 @@ export type RunRecord = {
    * 足す前の記録は null
    */
   readonly verification: VerificationSummary | null;
+  /**
+   * `okloom retry` でやり直した実行なら、やり直しのもとにした実行 ID（M2 #60 で足した項目）。
+   * それ以外とこの項目を足す前の記録は null
+   */
+  readonly retryOf: string | null;
+  /**
+   * claude が環境のせいで動けずに Issue を戻したとき（status が returned）の、役と種類と理由（M2 #60 で
+   * 足した項目）。それ以外とこの項目を足す前の記録は null
+   */
+  readonly environmentFailure: EnvironmentFailureRecord | null;
+  /**
+   * この実行で Issue に隔離のラベルを付けたか（quarantine.ts。M2 #60 で足した項目）。
+   * この項目を足す前の記録は false
+   */
+  readonly quarantined: boolean;
 };
 
 /** 費用と時間の上限と、上限に達して止めたか（budget.ts） */
@@ -484,6 +525,27 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
               reason: stringAt(o, "reason", op),
             };
           }),
+    reports:
+      a.reports === undefined
+        ? []
+        : arrayAt(a, "reports", path).map((item, i) => {
+            const rp = `${path}.reports[${i}]`;
+            const r = objectAt(item, rp);
+            return {
+              role: oneOf(r, "role", rp, REPORT_ROLES),
+              target: oneOf(r, "target", rp, REPORT_TARGETS),
+              detail: stringAt(r, "detail", rp),
+            };
+          }),
+  };
+}
+
+function environmentFailureOf(value: unknown, path: string): EnvironmentFailureRecord {
+  const e = objectAt(value, path);
+  return {
+    role: oneOf(e, "role", path, REPORT_ROLES),
+    kind: stringAt(e, "kind", path),
+    reason: stringAt(e, "reason", path),
   };
 }
 
@@ -632,6 +694,12 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         r.verification === undefined || r.verification === null
           ? null
           : verificationOf(r.verification, `${p}.verification`),
+      retryOf: r.retryOf === undefined ? null : nullableStringAt(r, "retryOf", p),
+      environmentFailure:
+        r.environmentFailure === undefined || r.environmentFailure === null
+          ? null
+          : environmentFailureOf(r.environmentFailure, `${p}.environmentFailure`),
+      quarantined: r.quarantined === undefined ? false : booleanAt(r, "quarantined", p),
     };
     if (
       record.approval !== null &&
@@ -664,6 +732,18 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
           reason: `run.json の merge.status（${merge.status}）と、mergeCommit・afterMerge が合いません`,
         };
       }
+    }
+    if (record.environmentFailure !== null && record.status !== "returned") {
+      return {
+        ok: false,
+        reason: `run.json の environmentFailure があるのに、status が returned ではありません（${record.status}）`,
+      };
+    }
+    if (record.quarantined && record.environmentFailure === null) {
+      return {
+        ok: false,
+        reason: "run.json の quarantined が true なのに、environmentFailure がありません",
+      };
     }
     if (record.status === "pr_created" && record.pullRequest === null) {
       return {

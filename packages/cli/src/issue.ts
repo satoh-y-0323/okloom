@@ -6,6 +6,8 @@
  * 見出しの深さは問わない。知らない見出しは、直前の欄の中身として扱う。
  */
 
+import { REPORT_INSTRUCTIONS } from "./problem-report.ts";
+
 export type IssueSections = {
   readonly goal: string;
   readonly reason: string;
@@ -202,6 +204,8 @@ ${list(input.e2eCommands)}
 ${JSON.stringify(issueData, null, 2)}
 \`\`\`
 ${failures.length === 0 ? "" : retrySection(input.baseCommit, failures)}${input.budget === undefined ? "" : `\n${input.budget}`}
-最後の応答には、何を変えたかと、完了条件をどう確かめたかを短く書いてください。
+最後の応答は、決まった形の JSON で返してください。
+- summary: 何を変えたかと、完了条件をどう確かめたか（短く）
+- okloomReports: ${REPORT_INSTRUCTIONS}
 `;
 }

@@ -78,6 +78,7 @@ const evaluation: EvaluationResult = {
   },
   problems: [],
   claudeFailure: null,
+  reports: [],
   sessionId: "s",
   costUsd: 0.25,
   startedAt: "",
@@ -119,6 +120,7 @@ const attempts: AttemptRecord[] = [
     feedback:
       "検証ゲートの「①型・lint・テスト」で不合格になりました（command_failed）。\n```\nerror\n```",
     observed: [],
+    reports: [],
   },
   {
     attempt: 2,
@@ -146,6 +148,7 @@ const attempts: AttemptRecord[] = [
     outcome: "passed",
     feedback: null,
     observed: [],
+    reports: [],
   },
 ];
 
@@ -294,6 +297,40 @@ test("作業役の応答や証拠が多くても、本文は GitHub の上限に
   assert.ok(body.length <= PR_BODY_MAX_CHARS, String(body.length));
   assert.match(body, /## 追加した依存とその理由/);
   assert.match(body, /### 各回の結果/);
+});
+
+test("作業役と評価役の Okloom への報告を、PR の本文と人に回すコメントに載せる", () => {
+  const reported: AttemptRecord[] = [
+    {
+      ...(attempts[0] as AttemptRecord),
+      reports: [
+        { role: "worker", target: "pre_tool_use_hook", detail: "npm run format が止められた" },
+      ],
+    },
+    {
+      ...(attempts[1] as AttemptRecord),
+      reports: [{ role: "evaluator", target: "gate", detail: "証拠が古い" }],
+    },
+  ];
+  const body = formatPullRequestBody({ ...input, attempts: reported });
+  assert.match(body, /### Okloom への報告/);
+  assert.match(
+    body,
+    /- 1 回目の作業役：`pre_tool_use_hook`\n\n {2}```text\n {2}npm run format が止められた/,
+  );
+  assert.match(body, /- 2 回目の評価役：`gate`/);
+  assert.ok(body.indexOf("### Okloom への報告") > body.indexOf("### 各回の結果"));
+  assert.ok(body.indexOf("### Okloom への報告") < body.indexOf("## 追加した依存とその理由"));
+  const comment = formatHandOffComment({
+    runId: "r1",
+    branch: "b",
+    attempts: reported,
+    headline: "人に回します。",
+    pushed: false,
+  });
+  assert.match(comment, /### Okloom への報告[\s\S]*証拠が古い/);
+  // 報告がなければ節を作らない
+  assert.doesNotMatch(formatPullRequestBody(input), /Okloom への報告/);
 });
 
 test("人に回すコメントに、各回の落ちた理由と、ラベルの外し方を書く", () => {

@@ -19,6 +19,12 @@ import { join, resolve } from "node:path";
 import { type ClaudeFailureKind, runClaude } from "./claude.ts";
 import { formatGateReport, type GateResult, prepareOutDir } from "./gate.ts";
 import type { IssueSections } from "./issue.ts";
+import {
+  type ProblemReport,
+  parseReports,
+  REPORT_INSTRUCTIONS,
+  REPORTS_SCHEMA,
+} from "./problem-report.ts";
 
 /** 評価役のエージェント定義（plugin/agents/evaluator.md） */
 export const EVALUATOR_AGENT = "okloom:evaluator";
@@ -70,7 +76,7 @@ export type EvaluatorVerdict = {
 export const VERDICT_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["criteria", "concerns", "summary"],
+  required: ["criteria", "concerns", "summary", "okloomReports"],
   properties: {
     criteria: {
       type: "array",
@@ -100,6 +106,8 @@ export const VERDICT_SCHEMA = {
       },
     },
     summary: { type: "string", minLength: 1 },
+    // Okloom 自身の問題の報告（problem-report.ts）。判定の一部ではなく、合否に使わない
+    okloomReports: REPORTS_SCHEMA,
   },
 } as const;
 
@@ -129,6 +137,11 @@ export type EvaluationResult = {
   readonly problems: readonly string[];
   /** 起動に失敗したときの種類 */
   readonly claudeFailure: ClaudeFailureKind | null;
+  /**
+   * 評価役が書いた Okloom 自身の問題の報告（problem-report.ts）。判定の形が崩れていても、読めた分は入る。
+   * 合否には使わない
+   */
+  readonly reports: readonly ProblemReport[];
   readonly sessionId: string | null;
   readonly costUsd: number | null;
   readonly startedAt: string;
@@ -230,7 +243,8 @@ export function validateVerdict(value: unknown, criteriaCount: number): VerdictV
     return { ok: false, problems: ["判定がオブジェクトではありません"] };
   }
   const problems: string[] = [];
-  onlyKeys(value, ["criteria", "concerns", "summary"], "判定", problems);
+  // okloomReports は判定ではないので、ここでは中身を見ない（problem-report.ts の parseReports が読む）
+  onlyKeys(value, ["criteria", "concerns", "summary", "okloomReports"], "判定", problems);
   const criteria: CriterionVerdict[] = [];
   if (!Array.isArray(value.criteria)) {
     problems.push("criteria が配列ではありません");
@@ -388,6 +402,7 @@ ${input.budget === undefined ? "" : `\n${input.budget}`}
 - criteria: 完了条件 1 つにつき 1 つ。index は下の完了条件の番号、result は "pass" か "fail"、reason は理由、evidence は根拠にしたもの（ファイルのパス、コマンド、証拠のファイル）。pass には evidence を 1 つ以上書く
 - concerns: 上の 2・3 で見つけたもの。なければ空の配列
 - summary: 判定のまとめ（数文）
+- okloomReports: Okloom 自身の問題の報告。${REPORT_INSTRUCTIONS}
 全体の合否は Okloom が criteria と concerns から決めます（すべての条件が pass で、test_bypass がなければ合格）。
 
 ## 完了条件（判定の単位）
@@ -618,6 +633,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     ...decision,
     criteria,
     claudeFailure: run.ok ? null : run.kind,
+    reports: parseReports(run.output?.structuredOutput, "evaluator"),
     sessionId: run.output?.sessionId ?? null,
     costUsd: run.output?.costUsd ?? null,
     startedAt: startedAt.toISOString(),

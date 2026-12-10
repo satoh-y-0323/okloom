@@ -12,7 +12,8 @@
  *    off・observe・enforce）に従い、observe の段で落ちたものは止めずに試行の記録（observed）に残す
  * 6. 不合格なら、落ちた理由を渡して同じ worktree で作業役を新しく起動し直す（4 に戻る）。
  *    不合格が設定の maxFailures 回に達したか、作業役には直せない理由で止まったら、各回の理由を
- *    Issue にコメントして人に回す
+ *    Issue にコメントして人に回す。作業役か評価役の claude が環境のせいで動かなかったら、人に回さずに
+ *    Issue を取り込む前に戻し、続けて戻した Issue は隔離する（quarantine.ts）
  *    作業役・評価役の起動には、Issue 1 件あたりの費用と時間の残り（budget.ts）を上限として渡し、
  *    プロンプトにも書く。作業役・ゲート・評価役の前に残りを確かめ、足りなければ人に回す
  * 7. 合格したら、Issue を読み直して取り込んだ後に変わっていないかを確かめ、承認判定（approval.ts）で
@@ -35,7 +36,8 @@ import {
   formatExceededHeadline,
   launchLimits,
 } from "./budget.ts";
-import { type ClaudeRun, runClaude } from "./claude.ts";
+import { runClaude } from "./claude.ts";
+import { cleanRun } from "./clean.ts";
 import type { Output } from "./cli.ts";
 import { ConfigError, type ModeTarget, type OkloomConfig, readConfigAtRef } from "./config.ts";
 import {
@@ -58,6 +60,7 @@ import {
   LABEL_IN_PROGRESS,
   LABEL_NEEDS_HUMAN,
   LABEL_NEEDS_REVIEW,
+  LABEL_QUARANTINED,
 } from "./github.ts";
 import {
   buildWorkerPrompt,
@@ -66,8 +69,16 @@ import {
   parseIssueBody,
 } from "./issue.ts";
 import { autoMerge, type MergeTiming, mergeTimingFromEnv, summarizeGate } from "./merge.ts";
+import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
+import {
+  consecutiveEnvironmentFailures,
+  formatQuarantineComment,
+  isEnvironmentFailureKind,
+  shouldQuarantine,
+} from "./quarantine.ts";
 import {
   type AttemptRecord,
+  type EnvironmentFailureRecord,
   RUN_RECORD_VERSION,
   type RunRecord,
   type RunStatus,
@@ -125,6 +136,10 @@ PR には承認判定（設定の approval の規則で、自動マージして�
 マージ後のベースブランチでも ①② を回し、落ちたら Issue を作って知らせる。
 合格した後に人が自動マージを止めるには、PR に ${LABEL_NEEDS_REVIEW} を付ける。
 不合格なら理由を渡して直させ、設定の maxFailures 回（既定 3）不合格なら Issue を人に回す。
+作業役か評価役の claude が環境のせいで動かなければ（無い・未ログイン・異常終了・壊れた出力）、Issue を
+人に回さずに取り込む前に戻す。異常終了か壊れた出力で続けて 2 回戻した Issue には ${LABEL_QUARANTINED}
+を付けて取り込まなくする（外すと戻る）。作業役と評価役は、Okloom 自身の問題を報告でき、報告は
+実行記録・PR の本文・人に回すコメントに載る。
 Issue 1 件あたりの費用と時間の上限（設定の budget。既定 $5・60 分）を試行をまたいで数え、
 残りを作業役・評価役の起動の上限にする。上限に達したら、次の起動をせずに Issue を人に回す。
 設定の modes で、①②③ と hook ごとに off・observe・enforce を選べる（既定は enforce）。observe の
@@ -132,7 +147,8 @@ Issue 1 件あたりの費用と時間の上限（設定の budget。既定 $5�
 PR の本文（と自動マージのコミット）には、検証の記録（Okloom-Verified-By などの行）を残す。
 
 終了コード: 0 = PR を作った（マージした・人に回した PR を含む）、または取り込む Issue がない。
-            1 = Issue を人に回した、マージ後のベースブランチの検証で落ちた、または失敗した
+            1 = Issue を人に回した・戻した・隔離した、マージ後のベースブランチの検証で落ちた、
+                または失敗した
 
 オプション:
   --project <dir>  リポジトリのルートからのプロジェクトのディレクトリ（既定: いまのディレクトリ）
@@ -193,16 +209,22 @@ export function branchNameOf(issueNumber: number, runId: string): string {
   return `okloom/issue-${issueNumber}-${runId}`;
 }
 
+/** 付いていれば Issue を取り込まない印 */
+const SKIP_LABELS: readonly string[] = [LABEL_IN_PROGRESS, LABEL_NEEDS_HUMAN, LABEL_QUARANTINED];
+
+/** Okloom が作った PR が開いているか */
+function hasOpenPullRequest(issueNumber: number, openPullRequestHeads: readonly string[]): boolean {
+  const prefix = branchNameOf(issueNumber, "");
+  return openPullRequestHeads.some((head) => head.startsWith(prefix));
+}
+
 /**
- * 取り込める Issue か。取り込み中・人に回した印があれば飛ばす。Okloom が作った PR が開いていれば
+ * 取り込める Issue か。取り込み中・人に回した・隔離した印があれば飛ばす。Okloom が作った PR が開いていれば
  * （合格して人の確認を待っている）飛ばす。PR を閉じれば、次の実行で取り込み直す
  */
 export function isPickable(issue: Issue, openPullRequestHeads: readonly string[]): boolean {
-  if (issue.labels.includes(LABEL_IN_PROGRESS) || issue.labels.includes(LABEL_NEEDS_HUMAN)) {
-    return false;
-  }
-  const prefix = branchNameOf(issue.number, "");
-  return !openPullRequestHeads.some((head) => head.startsWith(prefix));
+  if (issue.labels.some((label) => SKIP_LABELS.includes(label))) return false;
+  return !hasOpenPullRequest(issue.number, openPullRequestHeads);
 }
 
 export function missingHeadingsComment(missing: readonly string[]): string {
@@ -216,6 +238,15 @@ type RunOptions = {
   readonly base: string | undefined;
   readonly repo: string | undefined;
   readonly merge: boolean;
+  /** `okloom retry` なら、やり直す Issue ともとの実行 */
+  readonly retry?: RetryTarget;
+};
+
+type RetryTarget = {
+  readonly runId: string;
+  readonly issueNumber: number;
+  /** 取り込み中の印が付いていても取り込む（止まった実行の印が残っているとき） */
+  readonly force: boolean;
 };
 
 /** 書きかけの run.json。変えるたびに書き直す */
@@ -238,11 +269,14 @@ class RunLog {
     writeRunRecord(this.#dir, this.#record);
   }
 
-  /** observed を省けば空（observe で止めなかったものがない） */
+  /** observed と reports を省けば空（observe で止めなかったもの・報告がない） */
   addAttempt(
-    attempt: Omit<AttemptRecord, "observed"> & Partial<Pick<AttemptRecord, "observed">>,
+    attempt: Omit<AttemptRecord, "observed" | "reports"> &
+      Partial<Pick<AttemptRecord, "observed" | "reports">>,
   ): void {
-    this.update({ attempts: [...this.#record.attempts, { observed: [], ...attempt }] });
+    this.update({
+      attempts: [...this.#record.attempts, { observed: [], reports: [], ...attempt }],
+    });
   }
 }
 
@@ -267,37 +301,89 @@ function pickIssue(github: GitHub, config: OkloomConfig, output: Output): Picked
   github.ensureLabels();
   const permissions = new Map<string, Permission>();
   for (const listed of candidates) {
-    // 入力の安全対策（decisions.md M2 #58）：書き手を読み、全員の権限を確かめる
-    const content = github.issueContent(listed.number);
-    if (content.state !== "OPEN") continue;
-    const trust = judgeIssue(content, readPermissions(github, issueWriters(content), permissions));
-    if (!trust.accepted) {
-      github.comment(listed.number, untrustedIssueComment(trust.rejected, LABEL_NEEDS_HUMAN));
-      github.editLabels(listed.number, { add: [LABEL_NEEDS_HUMAN] });
-      output.stdout(
-        `Issue #${listed.number} は書き込み権限のない人が書いているので取り込まず、人に回しました（${formatRejected(trust.rejected).join("、")}）\n`,
-      );
-      continue;
-    }
-    const issue: Issue = { ...listed, title: content.title, body: content.body, url: content.url };
-    const parsed = parseIssueBody(issue.body);
-    if (!parsed.ok) {
-      github.comment(issue.number, missingHeadingsComment(parsed.missing));
-      github.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN] });
-      output.stdout(
-        `Issue #${issue.number} は見出しが足りないので取り込まず、人に回しました（${parsed.missing.join("、")}）\n`,
-      );
-      continue;
-    }
-    github.editLabels(issue.number, { add: [LABEL_IN_PROGRESS] });
-    return { issue, sections: parsed.sections, digest: issueDigest(content) };
+    const picked = admitIssue(github, listed, permissions, output);
+    if (picked !== undefined) return picked;
   }
   return undefined;
 }
 
-/** 作業役が環境のせいで動けなかったか（Issue のせいではないので、Issue は取り込む前に戻す） */
-function isEnvironmentFailure(run: ClaudeRun): boolean {
-  return !run.ok && (run.kind === "not_found" || run.kind === "not_logged_in");
+/**
+ * 1 件の Issue を受け付けるかを決め、受け付けたら取り込み中の印を付ける。閉じている Issue は飛ばし、
+ * 書き込み権限のない人が書いた Issue と、見出しの足りない Issue は人に回す
+ */
+function admitIssue(
+  github: GitHub,
+  listed: Issue,
+  permissions: Map<string, Permission>,
+  output: Output,
+): Picked | undefined {
+  // 入力の安全対策（decisions.md M2 #58）：書き手を読み、全員の権限を確かめる
+  const content = github.issueContent(listed.number);
+  if (content.state !== "OPEN") return undefined;
+  const trust = judgeIssue(content, readPermissions(github, issueWriters(content), permissions));
+  if (!trust.accepted) {
+    github.comment(listed.number, untrustedIssueComment(trust.rejected, LABEL_NEEDS_HUMAN));
+    github.editLabels(listed.number, { add: [LABEL_NEEDS_HUMAN] });
+    output.stdout(
+      `Issue #${listed.number} は書き込み権限のない人が書いているので取り込まず、人に回しました（${formatRejected(trust.rejected).join("、")}）\n`,
+    );
+    return undefined;
+  }
+  const issue: Issue = { ...listed, title: content.title, body: content.body, url: content.url };
+  const parsed = parseIssueBody(issue.body);
+  if (!parsed.ok) {
+    github.comment(issue.number, missingHeadingsComment(parsed.missing));
+    github.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN] });
+    output.stdout(
+      `Issue #${issue.number} は見出しが足りないので取り込まず、人に回しました（${parsed.missing.join("、")}）\n`,
+    );
+    return undefined;
+  }
+  github.editLabels(issue.number, { add: [LABEL_IN_PROGRESS] });
+  return { issue, sections: parsed.sections, digest: issueDigest(content) };
+}
+
+/**
+ * `okloom retry` の Issue を取り込む。設定のラベルがすべて付いていて、Okloom の PR が開いていないこと。
+ * 取り込み中の印は、--force のときだけ外して進む。人に回した印と隔離の印は外す（人がやり直すと決めたので）。
+ * そのうえで、`okloom run` と同じく書き手の権限と見出しを確かめる
+ */
+function pickRetryIssue(
+  github: GitHub,
+  config: OkloomConfig,
+  target: RetryTarget,
+  output: Output,
+): Picked | undefined {
+  const number = target.issueNumber;
+  const labels = github.issueLabels(number);
+  const missing = config.issueLabels.filter((label) => !labels.includes(label));
+  if (missing.length > 0) {
+    throw new RunError(
+      `Issue #${number} に設定のラベルが付いていないので、やり直しません（足りないラベル: ${missing.join(", ")}）`,
+    );
+  }
+  if (labels.includes(LABEL_IN_PROGRESS) && !target.force) {
+    throw new RunError(
+      `Issue #${number} に ${LABEL_IN_PROGRESS} が付いています。ほかの okloom run が取り込んでいないことを確かめてから、--force を付けてやり直してください`,
+    );
+  }
+  if (hasOpenPullRequest(number, github.listOpenPullRequestHeads())) {
+    throw new RunError(
+      `Issue #${number} には Okloom の PR が開いています。PR を閉じてからやり直してください`,
+    );
+  }
+  github.ensureLabels();
+  const stale = labels.filter((label) => SKIP_LABELS.includes(label));
+  if (stale.length > 0) {
+    github.editLabels(number, { remove: stale });
+    output.stdout(`Issue #${number} から ${stale.join(", ")} を外しました\n`);
+  }
+  return admitIssue(
+    github,
+    { number, title: "", body: "", url: "", labels: labels.filter((l) => !stale.includes(l)) },
+    new Map(),
+    output,
+  );
 }
 
 async function execute(
@@ -342,8 +428,16 @@ async function execute(
   const config = readConfigAtRef({ repoDir: repoRoot, ref: baseCommit, projectDir });
 
   const github = new GitHub({ cwd: repoRoot, repo: options.repo, env });
-  const picked = pickIssue(github, config, output);
+  const { retry } = options;
+  const picked =
+    retry === undefined
+      ? pickIssue(github, config, output)
+      : pickRetryIssue(github, config, retry, output);
   if (picked === undefined) {
+    if (retry !== undefined) {
+      output.stderr(`Issue #${retry.issueNumber} を取り込めませんでした\n`);
+      return 1;
+    }
     output.stdout(`取り込む Issue はありません（ラベル: ${config.issueLabels.join(", ")}）\n`);
     return 0;
   }
@@ -362,7 +456,9 @@ async function execute(
     github.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
     throw error;
   }
-  output.stdout(`Issue #${issue.number}「${issue.title}」を取り込みました（実行 ID ${runId}）\n`);
+  output.stdout(
+    `Issue #${issue.number}「${issue.title}」を取り込みました（実行 ID ${runId}${retry === undefined ? "" : `。${retry.runId} のやり直し`}）\n`,
+  );
   output.stdout(`worktree: ${worktree}\nブランチ: ${branch}\n`);
 
   const log = new RunLog(runDir, {
@@ -392,11 +488,14 @@ async function execute(
     },
     modes: config.modes,
     verification: null,
+    retryOf: retry?.runId ?? null,
+    environmentFailure: null,
+    quarantined: false,
   });
   // 時間は実行を始めたとき（run.json の startedAt）から数える（decisions.md M2 #55）
   const budget = new Budget(config.budget, Date.parse(log.record.startedAt));
 
-  const finish = (status: Exclude<RunStatus, "running">, reason: string | null): void => {
+  const finish: Finish = (status, reason, extra = {}) => {
     let commits: string[] = [];
     try {
       // 判定した（最後の回の）コミットまで。自動マージで worktree の HEAD が動いても変わらない
@@ -408,6 +507,7 @@ async function execute(
     }
     const finishedAt = new Date();
     log.update({
+      ...extra,
       status,
       reason,
       commits,
@@ -457,6 +557,13 @@ async function execute(
   }
 }
 
+/** 実行の結末を記録する。extra は結末と一緒に書く項目（environmentFailure など） */
+type Finish = (
+  status: Exclude<RunStatus, "running">,
+  reason: string | null,
+  extra?: Partial<RunRecord>,
+) => void;
+
 type LoopContext = {
   readonly issue: Issue;
   readonly sections: IssueSections;
@@ -472,7 +579,7 @@ type LoopContext = {
   readonly github: GitHub;
   readonly output: Output;
   readonly log: RunLog;
-  readonly finish: (status: Exclude<RunStatus, "running">, reason: string | null) => void;
+  readonly finish: Finish;
   readonly handOff: (headline: string, pushed?: boolean) => number;
   readonly merge: boolean;
   readonly timing: MergeTiming;
@@ -496,6 +603,44 @@ async function attemptLoop(context: LoopContext): Promise<number> {
     const { budget: limits } = log.record;
     if (limits !== null) log.update({ budget: { ...limits, exceeded } });
     return handOff(formatExceededHeadline(exceeded, status));
+  };
+  /**
+   * claude が環境のせいで動けなかった。Issue を人に回さずに取り込む前に戻し、続けて戻した Issue は
+   * 隔離する（decisions.md M2 #60）。作業役がコミットしていなければ、worktree とブランチを片付ける
+   */
+  const returnIssue = (failure: EnvironmentFailureRecord, headCommit: string): number => {
+    const role = failure.role === "worker" ? "作業役" : "評価役";
+    finish(
+      "returned",
+      `${role}が環境のせいで動けませんでした（${failure.kind}）: ${failure.reason}`,
+      {
+        environmentFailure: failure,
+      },
+    );
+    if (headCommit === baseCommit) {
+      git(["worktree", "remove", "--force", worktree], context.repoRoot);
+      git(["branch", "-D", branch], context.repoRoot);
+    } else {
+      output.stderr(
+        `作業役のコミットは手元のブランチ ${branch} に残しました（worktree は okloom clean で片付けられます）\n`,
+      );
+    }
+    const runs = readRunRecords(dirname(runDir)).runs.map((loaded) => loaded.run);
+    if (shouldQuarantine(runs, issue.number)) {
+      log.update({ quarantined: true });
+      github.comment(
+        issue.number,
+        formatQuarantineComment(consecutiveEnvironmentFailures(runs, issue.number)),
+      );
+      github.editLabels(issue.number, { add: [LABEL_QUARANTINED], remove: [LABEL_IN_PROGRESS] });
+      output.stderr(
+        `Issue #${issue.number} を隔離しました（${LABEL_QUARANTINED}）。実行記録: ${runDir}\n`,
+      );
+      return 1;
+    }
+    github.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
+    output.stderr(`Issue #${issue.number} を取り込む前に戻しました\n`);
+    return 1;
   };
   for (let attempt = 1; ; attempt++) {
     const beforeWorker = stopIfExceeded();
@@ -532,6 +677,8 @@ async function attemptLoop(context: LoopContext): Promise<number> {
       maxBudgetUsd: workerLimits.maxBudgetUsd,
       agent: WORKER_AGENT,
       allowedTools: WORKER_ALLOWED_TOOLS,
+      // 最後の応答の形（何を変えたかと、Okloom 自身の問題の報告。decisions.md M2 #60）
+      jsonSchema: WORKER_OUTPUT_SCHEMA,
       permissionMode: "acceptEdits",
       env: {
         ...env,
@@ -543,6 +690,13 @@ async function attemptLoop(context: LoopContext): Promise<number> {
     });
     budget.add(result.output?.costUsd ?? null);
     const headCommit = git(["rev-parse", "HEAD"], worktree);
+    const workerOutput = parseWorkerOutput(
+      result.output?.structuredOutput,
+      result.output?.result ?? "",
+    );
+    /** この回の Okloom への報告。評価役を起動したら、評価役の分を足す */
+    let reports: readonly ProblemReport[] = workerOutput.reports;
+    const addAttempt: typeof log.addAttempt = (record) => log.addAttempt({ reports, ...record });
     const worker: AttemptRecord["worker"] = {
       record: recordName,
       outcome: result.ok ? "ok" : result.kind,
@@ -555,7 +709,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
 
     if (!result.ok) {
       const workerFailed = (): void =>
-        log.addAttempt({
+        addAttempt({
           attempt,
           ...timing(),
           worker,
@@ -570,17 +724,11 @@ async function attemptLoop(context: LoopContext): Promise<number> {
       const exceeded = stopIfExceeded(workerFailed);
       if (exceeded !== undefined) return exceeded;
       workerFailed();
-      if (attempt === 1 && isEnvironmentFailure(result)) {
-        // 作業は始まっていない。worktree とブランチを片付け、Issue を取り込む前に戻す
-        finish(
-          "returned",
-          `作業役が環境のせいで動けませんでした（${result.kind}）: ${result.reason}`,
+      if (isEnvironmentFailureKind(result.kind)) {
+        return returnIssue(
+          { role: "worker", kind: result.kind, reason: result.reason },
+          headCommit,
         );
-        git(["worktree", "remove", "--force", worktree], context.repoRoot);
-        git(["branch", "-D", branch], context.repoRoot);
-        github.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
-        output.stderr(`Issue #${issue.number} を取り込む前に戻しました\n`);
-        return 1;
       }
       return handOff(`Okloom の作業役が ${attempt} 回目で終わりませんでした。`);
     }
@@ -591,7 +739,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
       feedback: string,
     ): (() => void) => {
       return () =>
-        log.addAttempt({
+        addAttempt({
           attempt,
           ...timing(),
           worker,
@@ -620,7 +768,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
     if (!gate.ok) {
       const fixable = !GATE_UNFIXABLE.has(gate.failure.kind);
       const feedback = formatGateFeedback(gate);
-      log.addAttempt({
+      addAttempt({
         attempt,
         ...timing(),
         worker,
@@ -667,6 +815,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
           budget: formatBudgetSection(evaluatorBudget, evaluatorLimits),
         });
         budget.add(evaluation.costUsd);
+        reports = [...reports, ...evaluation.reports];
         evaluatorSummary = {
           dir: evaluatorDir,
           status: evaluation.status,
@@ -677,7 +826,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
       }
       const observed = observationsOf(gate, evaluation, evaluatorMode);
       if (evaluation === null || evaluation.passed || evaluatorMode === "observe") {
-        log.addAttempt({
+        addAttempt({
           attempt,
           ...timing(),
           worker,
@@ -708,7 +857,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
           gate,
           evaluation,
           observed,
-          workerSummary: result.output.result,
+          workerSummary: workerOutput.summary,
           finish,
           handOff,
         });
@@ -716,7 +865,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
       const fixable = evaluation.status === "fail";
       const feedback = formatEvaluationFeedback(evaluation);
       const evaluatorFailed = (): void =>
-        log.addAttempt({
+        addAttempt({
           attempt,
           ...timing(),
           worker,
@@ -734,6 +883,12 @@ async function attemptLoop(context: LoopContext): Promise<number> {
       }
       evaluatorFailed();
       output.stdout(`${attempt} 回目：評価役の判定で不合格（${evaluation.status}）\n`);
+      if (evaluation.claudeFailure !== null && isEnvironmentFailureKind(evaluation.claudeFailure)) {
+        return returnIssue(
+          { role: "evaluator", kind: evaluation.claudeFailure, reason: evaluation.reason },
+          headCommit,
+        );
+      }
       if (!fixable) {
         return handOff(
           `評価役が、作業役には直せない理由（${evaluation.status}）で判定できませんでした。`,
@@ -772,7 +927,7 @@ type PullRequestContext = {
   /** 合格した回で、observe の段が止めなかったもの */
   readonly observed: readonly Observation[];
   readonly workerSummary: string;
-  readonly finish: (status: Exclude<RunStatus, "running">, reason: string | null) => void;
+  readonly finish: Finish;
   readonly handOff: (headline: string, pushed?: boolean) => number;
 };
 
@@ -947,6 +1102,117 @@ export async function runCommand(
   } catch (error) {
     if (error instanceof RunError || error instanceof GitHubError || error instanceof ConfigError) {
       output.stderr(`okloom run: ${error.message}\n`);
+      return 1;
+    }
+    throw error;
+  }
+}
+
+export const RETRY_HELP = `使い方: okloom retry <実行 ID> [オプション]
+
+実行記録（git の共通ディレクトリの下の okloom/runs/<実行 ID>/run.json）の Issue を、ベースブランチの
+最新からやり直す。新しい実行 ID・worktree・ブランチで、okloom run と同じ流れ（検証・PR・自動マージ）を通る。
+Issue に設定のラベルがすべて付いていて、Okloom の PR が開いていないこと。${LABEL_NEEDS_HUMAN} と
+${LABEL_QUARANTINED} は外してから取り込む。書き手の権限と見出しは okloom run と同じく確かめる。
+
+終了コード: okloom run と同じ
+
+オプション:
+  --clean          前の実行の worktree と手元のブランチを消してからやり直す（既定: 残す。
+                   コミットされていない変更があれば消さずに止まる）
+  --force          前の実行が実行中（running）のまま、または Issue に ${LABEL_IN_PROGRESS} が付いていても
+                   やり直す。ほかの okloom run が動いていないことを確かめてから使う。--clean と一緒なら、
+                   コミットされていない変更があっても worktree を消す
+  --base <branch>  ベースブランチ（既定: 前の実行のベースブランチ）
+  --repo <o/r>     Issue を読むリポジトリ（既定: gh がいまのリポジトリから決める）
+  --no-merge       PR を作るところで止め、自動マージしない
+  -h, --help       この説明を表示する
+
+環境変数は okloom run と同じ（okloom run --help）。
+`;
+
+/** `okloom retry` の入口。終了コードを返す */
+export async function retryCommand(
+  args: readonly string[],
+  output: Output,
+  env: NodeJS.ProcessEnv = process.env,
+  cwd: string = process.cwd(),
+): Promise<number> {
+  let values: {
+    clean?: boolean;
+    force?: boolean;
+    base?: string;
+    repo?: string;
+    "no-merge"?: boolean;
+    help?: boolean;
+  };
+  let positionals: string[];
+  try {
+    ({ values, positionals } = parseArgs({
+      args: [...args],
+      options: {
+        clean: { type: "boolean" },
+        force: { type: "boolean" },
+        base: { type: "string" },
+        repo: { type: "string" },
+        "no-merge": { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+      strict: true,
+      allowPositionals: true,
+    }));
+  } catch (error) {
+    output.stderr(
+      `okloom retry: ${error instanceof Error ? error.message : String(error)}\n\n${RETRY_HELP}`,
+    );
+    return 1;
+  }
+  if (values.help === true) {
+    output.stdout(RETRY_HELP);
+    return 0;
+  }
+  const [runId, ...extra] = positionals;
+  if (runId === undefined || extra.length > 0) {
+    output.stderr(`okloom retry: 実行 ID を 1 つ指定してください\n\n${RETRY_HELP}`);
+    return 1;
+  }
+  const force = values.force === true;
+  try {
+    const repoRoot = git(["rev-parse", "--show-toplevel"], cwd);
+    const { runs, skipped } = readRunRecords(runsDirOf(repoRoot), [runId]);
+    const previous = runs[0]?.run;
+    if (previous === undefined) {
+      throw new RunError(
+        `実行記録 ${runId} を読めません: ${skipped[0]?.reason ?? "見つかりません"}`,
+      );
+    }
+    if (previous.status === "running" && !force) {
+      throw new RunError(
+        `実行 ${runId} は実行中（running）と記録されています。その okloom run が止まっていることを確かめてから、--force を付けてやり直してください`,
+      );
+    }
+    if (values.clean === true) {
+      const cleaned = cleanRun(repoRoot, previous, { branches: true, force, dryRun: false });
+      for (const item of cleaned.removed) output.stdout(`前の実行の ${item} を消しました\n`);
+      if (cleaned.failed.length > 0) {
+        throw new RunError(`前の実行を片付けられません: ${cleaned.failed.join(" / ")}`);
+      }
+    }
+    return await execute(
+      {
+        project: previous.projectDir,
+        base: values.base ?? previous.base.branch,
+        repo: values.repo,
+        merge: values["no-merge"] !== true,
+        retry: { runId, issueNumber: previous.issue.number, force },
+      },
+      output,
+      env,
+      repoRoot,
+    );
+  } catch (error) {
+    if (error instanceof RunError || error instanceof GitHubError || error instanceof ConfigError) {
+      output.stderr(`okloom retry: ${error.message}\n`);
       return 1;
     }
     throw error;

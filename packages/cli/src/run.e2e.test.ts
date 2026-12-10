@@ -5,6 +5,7 @@
  * bare リポジトリにする。本物の GitHub と claude には触れない。検証ゲートのコマンドは本当に動かす。
  * 費用と時間の上限（budget.ts）は、上限を小さくした別のプロジェクト（tight-cost・tight-time）で確かめる。
  * 検証の段と hook のモード（M2 #59）は、modes を変えた別のプロジェクト（observe・relaxed-off）で確かめる。
+ * 環境のせいの失敗での戻しと隔離・Okloom への報告・`okloom retry`・`okloom clean`（M2 #60）も、同じリポジトリで確かめる。
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -14,7 +15,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DEFAULT_MODES } from "./config.ts";
-import { readRunRecords, runsDirOf } from "./records.ts";
+import { readRunRecords, runsDirOf, writeRunRecord } from "./records.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
 import { parseVerificationTrailers } from "./verification.ts";
@@ -211,9 +212,28 @@ function scenario(
   writeFileSync(ghState, JSON.stringify(initial));
   writeFileSync(script, JSON.stringify({ runs }));
   const state = (): FakeGhState => JSON.parse(readFileSync(ghState, "utf8"));
+  const cli = (...args: string[]) =>
+    spawnSync(process.execPath, [entry, ...args], {
+      cwd: join(user, project),
+      encoding: "utf8",
+      env: {
+        ...baseEnv,
+        OKLOOM_HOME: home,
+        OKLOOM_GH: fakeGh,
+        OKLOOM_FAKE_GH_STATE: ghState,
+        OKLOOM_CLAUDE: fakeClaude,
+        OKLOOM_FAKE_CLAUDE_SCRIPT: script,
+      },
+    });
   return {
     initial,
     state,
+    /** 人が GitHub で Issue を変えたことにする */
+    setState: (change: (state: FakeGhState) => void): void => {
+      const next = state();
+      change(next);
+      writeFileSync(ghState, JSON.stringify(next));
+    },
     issue: (number: number) => state().issues.find((i) => i.number === number),
     ghCalls: (): string[][] =>
       readFileSync(`${ghState}.calls.jsonl`, "utf8")
@@ -227,19 +247,9 @@ function scenario(
             .filter(Boolean)
             .map((line) => JSON.parse(line) as FakeCall)
         : [],
-    run: (...args: string[]) =>
-      spawnSync(process.execPath, [entry, "run", ...args], {
-        cwd: join(user, project),
-        encoding: "utf8",
-        env: {
-          ...baseEnv,
-          OKLOOM_HOME: home,
-          OKLOOM_GH: fakeGh,
-          OKLOOM_FAKE_GH_STATE: ghState,
-          OKLOOM_CLAUDE: fakeClaude,
-          OKLOOM_FAKE_CLAUDE_SCRIPT: script,
-        },
-      }),
+    run: (...args: string[]) => cli("run", ...args),
+    /** okloom のほかのコマンド（retry・clean） */
+    cli,
   };
 }
 
@@ -971,6 +981,223 @@ test("取り込んだ後に権限のない人が Issue を書き換えたら、�
     /`issue_edited`：取り込んだ後に、書き込み権限のない人が Issue の題名か本文を書き換えました/,
   );
   assert.match(pr?.body ?? "", /本文を書き換えた人 outsider/);
+});
+
+// M2 #60 環境のせいの失敗・隔離・Okloom への報告・やり直し・片付け
+const crash = (agent: string): FakeRun => ({
+  expect: { agent },
+  rawStdout: "",
+  stderr: "fake: Segmentation fault\n",
+  exitCode: 139,
+});
+
+const runsOf = (issue: number) =>
+  readRunRecords(runsDirOf(user)).runs.filter((r) => r.run.issue.number === issue);
+
+test("隔離：claude の異常終了で続けて 2 回戻った Issue は隔離し、ラベルを外すと戻る。作業役と評価役の報告を記録と PR に載せる", () => {
+  const s = scenario(
+    "quarantine",
+    [issueOf(21, "隔離")],
+    [
+      // 1 回目の実行：作業役が異常終了。コミットはないので、worktree とブランチを片付けて戻す
+      crash("okloom:worker"),
+      // 2 回目の実行：作業役はコミットしたが、評価役が異常終了。続けて 2 回なので隔離する
+      worker("ok"),
+      crash("okloom:evaluator"),
+      // ラベルを外した後の実行：合格。作業役と評価役が Okloom への報告を書く
+      {
+        ...worker("ok"),
+        structuredOutput: {
+          summary: "value を ok にしました（決まった形の応答）",
+          okloomReports: [
+            {
+              target: "pre_tool_use_hook",
+              detail: "npm run format が保護されたパスの書き換えとして止められた",
+            },
+          ],
+        },
+      },
+      {
+        ...evaluator(true),
+        structuredOutput: {
+          ...(evaluator(true).structuredOutput as object),
+          okloomReports: [{ target: "gate", detail: "証拠のファイルが前の回のまま残っていた" }],
+        },
+      },
+    ],
+  );
+
+  const first = s.run();
+  assert.equal(first.status, 1);
+  assert.match(first.stderr, /作業役が失敗しました: claude が異常終了しました（終了コード 139）/);
+  assert.match(first.stderr, /Issue #21 を取り込む前に戻しました/);
+  assert.deepEqual(s.issue(21)?.labels, ["okloom", "example:app"]);
+  assert.equal(s.issue(21)?.comments, undefined);
+  const firstWorktree = /worktree: (.+)/.exec(first.stdout)?.[1]?.trim() ?? "";
+  assert.equal(existsSync(firstWorktree), false);
+  // 作業役には --json-schema で最後の応答の形（報告の項目を含む）を渡す
+  assert.match(argOf(s.calls()[0], "--json-schema") ?? "", /"okloomReports"/);
+
+  const second = s.run();
+  assert.equal(second.status, 1);
+  assert.match(second.stderr, /作業役のコミットは手元のブランチ okloom\/issue-21-\S+ に残しました/);
+  assert.match(second.stderr, /Issue #21 を隔離しました（okloom:quarantined）/);
+  assert.deepEqual(s.issue(21)?.labels, ["okloom", "example:app", "okloom:quarantined"]);
+  const [returned1, returned2] = runsOf(21).map((r) => r.run);
+  assert.ok(returned1 && returned2);
+  const comment = s.issue(21)?.comments?.[0] ?? "";
+  assert.match(comment, /2 回続けて最後まで動かなかった/);
+  assert.match(comment, new RegExp(`\`${returned1.runId}\` \\| .+ \\| 作業役 \\| \`crashed\``));
+  assert.match(comment, new RegExp(`\`${returned2.runId}\` \\| .+ \\| 評価役 \\| \`crashed\``));
+  assert.match(comment, /`okloom:quarantined` ラベルを外してください/);
+  // 結末・止まった役と種類・隔離したかが記録に残る。評価役で止まった回は、作業役には直せない（blocked）
+  assert.deepEqual(
+    [returned1, returned2].map((r) => [
+      r.status,
+      r.environmentFailure?.role,
+      r.environmentFailure?.kind,
+      r.quarantined,
+    ]),
+    [
+      ["returned", "worker", "crashed", false],
+      ["returned", "evaluator", "crashed", true],
+    ],
+  );
+  assert.equal(returned2.attempts[0]?.outcome, "blocked");
+  assert.equal(existsSync(returned2.worktree), true);
+
+  // 隔離している間は取り込まない
+  const skipped = s.run();
+  assert.equal(skipped.status, 0, skipped.stderr);
+  assert.match(skipped.stdout, /取り込む Issue はありません/);
+  assert.equal(s.calls().length, 3);
+
+  // 人がラベルを外すと、次の実行でベースの最新から取り込み直す
+  s.setState((state) => {
+    const issue = state.issues.find((i) => i.number === 21);
+    if (issue) issue.labels = issue.labels.filter((label) => label !== "okloom:quarantined");
+  });
+  const passed = s.run("--no-merge");
+  assert.equal(passed.status, 0, passed.stderr);
+  const pr = s.state().pullRequests?.at(-1);
+  assert.match(pr?.body ?? "", /value を ok にしました（決まった形の応答）/);
+  assert.match(pr?.body ?? "", /### Okloom への報告/);
+  assert.match(
+    pr?.body ?? "",
+    /1 回目の作業役：`pre_tool_use_hook`[\s\S]*npm run format が保護されたパスの書き換えとして止められた/,
+  );
+  assert.match(
+    pr?.body ?? "",
+    /1 回目の評価役：`gate`[\s\S]*証拠のファイルが前の回のまま残っていた/,
+  );
+  const latest = runsOf(21).at(-1)?.run;
+  assert.equal(latest?.status, "pr_created");
+  assert.deepEqual(
+    latest?.attempts[0]?.reports.map((r) => [r.role, r.target]),
+    [
+      ["worker", "pre_tool_use_hook"],
+      ["evaluator", "gate"],
+    ],
+  );
+});
+
+test("retry：人に回した実行の Issue を、前の worktree とブランチを片付けてベースの最新からやり直す", () => {
+  const s = scenario(
+    "retry",
+    [issueOf(22, "やり直し")],
+    [
+      // 最初の実行：claude が失敗を返す（人に回す）
+      { subtype: "error_max_turns", errors: ["ターン数の上限"] },
+      // やり直し：合格
+      worker("ok", ["Issue #22"]),
+      evaluator(true),
+    ],
+  );
+  const first = s.run();
+  assert.equal(first.status, 1);
+  const previous = runsOf(22)[0]?.run;
+  assert.ok(previous);
+  assert.equal(previous.status, "needs_human");
+  assert.equal(existsSync(previous.worktree), true);
+
+  // 読めない実行 ID と、実行中（running）と記録された実行は、やり直さない
+  const missing = s.cli("retry", "20000101T000000Z-000000");
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /実行記録 20000101T000000Z-000000 を読めません/);
+  const runningId = "20000101T000000Z-aaaaaa";
+  const runningDir = join(runsDirOf(user), runningId);
+  mkdirSync(runningDir, { recursive: true });
+  writeRunRecord(runningDir, {
+    ...previous,
+    runId: runningId,
+    status: "running",
+    reason: null,
+    finishedAt: null,
+    durationMs: null,
+  });
+  const running = s.cli("retry", runningId);
+  rmSync(runningDir, { recursive: true, force: true });
+  assert.equal(running.status, 1);
+  assert.match(running.stderr, /実行中（running）と記録されています。.*--force/);
+  assert.equal(s.calls().length, 1);
+
+  const retried = s.cli("retry", previous.runId, "--clean", "--no-merge");
+  assert.equal(retried.status, 0, retried.stderr);
+  assert.match(retried.stdout, /前の実行の worktree .+ を消しました/);
+  assert.match(retried.stdout, /前の実行の ブランチ okloom\/issue-22-\S+ を消しました/);
+  assert.match(retried.stdout, /Issue #22 から okloom:needs-human を外しました/);
+  assert.match(retried.stdout, new RegExp(`${previous.runId} のやり直し`));
+  assert.equal(existsSync(previous.worktree), false);
+  assert.equal(git(["branch", "--list", previous.branch], user), "");
+  const latest = runsOf(22).at(-1)?.run;
+  assert.equal(latest?.status, "pr_created");
+  assert.equal(latest?.retryOf, previous.runId);
+  assert.notEqual(latest?.runId, previous.runId);
+  assert.equal(latest?.base.commit, baseCommit);
+  assert.deepEqual(s.issue(22)?.labels, ["okloom", "example:app"]);
+  assert.equal(s.state().pullRequests?.length, 1);
+
+  // PR が開いている Issue は、やり直さない
+  const again = s.cli("retry", previous.runId);
+  assert.equal(again.status, 1);
+  assert.match(again.stderr, /Okloom の PR が開いています/);
+  assert.equal(s.calls().length, 3);
+});
+
+test("clean：終わった実行の worktree を片付ける。手元のブランチは --branches のときだけ消す", () => {
+  const finished = readRunRecords(runsDirOf(user))
+    .runs.map((r) => r.run)
+    .filter((r) => r.status !== "running" && existsSync(r.worktree));
+  assert.ok(finished.length >= 3, String(finished.length));
+  const s = scenario("clean", [], []);
+
+  const dry = s.cli("clean", "--dry-run");
+  assert.equal(dry.status, 0, dry.stderr);
+  for (const run of finished) {
+    assert.ok(
+      dry.stdout.includes(
+        `消すもの: ${run.runId}（Issue #${run.issue.number}、${run.status}）の worktree`,
+      ),
+      run.runId,
+    );
+  }
+  assert.ok(finished.every((run) => existsSync(run.worktree)));
+
+  const cleaned = s.cli("clean");
+  assert.equal(cleaned.status, 0, cleaned.stderr);
+  assert.ok(finished.every((run) => !existsSync(run.worktree)));
+  const kept = finished.filter((run) => git(["branch", "--list", run.branch], user) !== "");
+  assert.ok(kept.length > 0);
+
+  const branches = s.cli("clean", "--branches");
+  assert.equal(branches.status, 0, branches.stderr);
+  for (const run of kept) {
+    assert.match(branches.stdout, new RegExp(`${run.runId}.*の ブランチ ${run.branch}`));
+    assert.equal(git(["branch", "--list", run.branch], user), "");
+  }
+  const nothing = s.cli("clean");
+  assert.equal(nothing.status, 0, nothing.stderr);
+  assert.match(nothing.stdout, /片付けるものはありません/);
 });
 
 test("この E2E で書いた実行記録は、どれも版 3 として読める", () => {

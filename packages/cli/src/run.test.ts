@@ -22,11 +22,12 @@ test("状態の置き場所は OKLOOM_HOME の下で、リポジトリのルー�
   assert.equal(a, repoStateDir({ OKLOOM_HOME: home }, "C:/work/app"));
 });
 
-test("取り込み中・人に回した印のある Issue と、Okloom の PR が開いている Issue は拾わない", () => {
+test("取り込み中・人に回した・隔離した印のある Issue と、Okloom の PR が開いている Issue は拾わない", () => {
   const issue = (labels: string[]) => ({ number: 1, title: "", body: "", url: "", labels });
   assert.equal(isPickable(issue(["okloom"]), []), true);
   assert.equal(isPickable(issue(["okloom", "okloom:in-progress"]), []), false);
   assert.equal(isPickable(issue(["okloom:needs-human"]), []), false);
+  assert.equal(isPickable(issue(["okloom", "okloom:quarantined"]), []), false);
   const pr = branchNameOf(1, "20261210T010203Z-abcdef");
   assert.equal(isPickable(issue(["okloom"]), ["main", pr]), false);
   // 別の Issue（#10 や #12）の PR と、Okloom 以外のブランチは関係しない

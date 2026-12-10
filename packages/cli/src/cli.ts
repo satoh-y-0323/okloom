@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
+import { cleanCommand } from "./clean.ts";
 import { checkNodeVersion } from "./node-version.ts";
-import { runCommand } from "./run.ts";
+import { retryCommand, runCommand } from "./run.ts";
 
 export type Output = {
   readonly stdout: (text: string) => void;
@@ -11,6 +12,10 @@ const HELP = `使い方: okloom <コマンド>
 
 コマンド:
   run            Issue を 1 件取り込み、worktree で作業役を起動する
+  retry <実行ID> 実行記録の Issue を、ベースの最新からやり直す
+  clean          終わった実行の worktree を片付ける
+
+各コマンドの説明は okloom <コマンド> --help で表示する。
 
 オプション:
   -v, --version  版を表示する
@@ -58,6 +63,12 @@ export function run(
   }
   if (first === "run") {
     return runCommand(args.slice(1), output);
+  }
+  if (first === "retry") {
+    return retryCommand(args.slice(1), output);
+  }
+  if (first === "clean") {
+    return cleanCommand(args.slice(1), output);
   }
   output.stderr(`okloom: 不明なコマンドです: ${first}\n\n${HELP}`);
   return 1;
