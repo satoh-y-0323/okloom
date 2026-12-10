@@ -1,0 +1,31 @@
+# Okloom — Claude Code 向けの指示
+
+## このリポジトリについて
+
+Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転ハーネスです。
+名前は Omni（汎用）＋ Kaizen（改善）＋ Loom（自働化の織機）から取っています。MIT ライセンスの個人 OSS です。
+
+現在は設計段階です。構成図の正本は `docs/architecture.png`、その説明は `docs/architecture.md`、決定事項は `docs/decisions.md` にあります。
+
+## 作業の前に読むもの
+
+- `docs/architecture.png`：構成図（正本）
+- `docs/architecture.md`：構成図の説明
+- `docs/decisions.md`：決まったことと、その理由
+- `docs/references.md`：設計の根拠にした記事
+
+## 設計の原則（Okloom 自体の実装にも当てはめる）
+
+- エージェントには、ゴール・理由・完了条件を渡す。手順は固定しない
+- 検証はエージェントの外に置く。決定論的なチェックを先に行い、独立した評価は最後に1回だけ行う
+- E2E テストは省略しない
+- 機械で判定できるものは決定論（型・lint・テスト・スクリプト・hook）に任せ、LLM の判断はそれ以外に限る
+- 作業の状態は外部の正本（Issue・PR・DB）に置く
+- 不要になった指示・ルール・スキルは削る。モデルが良くなるほど減らす
+- 強調語（MUST や IMPORTANT など）や「念のため再確認」のような儀式は書かない
+
+## 作業のルール
+
+- コードを変えたら、関係する docs も同じ変更の中で更新する
+- 設計判断を変えたら、`docs/decisions.md` に日付と理由を追記する
+- 人への確認や承認は、GitHub の Issue と PR で行う
