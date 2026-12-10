@@ -40,6 +40,8 @@ jobs:
 
   # サンプルアプリは独立したプロジェクトなので、ルートとは別のジョブにする。
   # 組み合わせは Ubuntu と開発で使う版の 1 つずつ（理由は docs/decisions.md「M0 #6 CI」）
+  # check と E2E は Okloom（npm パッケージ・プラグイン・claude）を入れずに README のとおりに回し、
+  # Okloom が止まってもプロジェクト側のチェックが単体で動くことの確認を兼ねる（docs/decisions.md「M2 #60」）
   example-web-ts:
     name: examples/web-ts (check, E2E)
     runs-on: ubuntu-latest

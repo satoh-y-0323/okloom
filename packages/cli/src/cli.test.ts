@@ -36,6 +36,23 @@ test("引数なしと --help で使い方を表示する", () => {
   }
 });
 
+test("retry と clean の使い方を表示する", async () => {
+  assert.match(capture(["--help"]).stdout, /retry <実行ID>[\s\S]*clean/);
+  const retry = capture(["retry", "--help"]);
+  assert.equal(await retry.code, 0);
+  assert.match(retry.stdout, /使い方: okloom retry <実行 ID>/);
+  const clean = capture(["clean", "--help"]);
+  assert.equal(clean.code, 0);
+  assert.match(clean.stdout, /使い方: okloom clean/);
+});
+
+test("retry は実行 ID を 1 つ求める", async () => {
+  for (const args of [["retry"], ["retry", "a", "b"]]) {
+    const result = capture(args);
+    assert.equal(await result.code, 1);
+  }
+});
+
 test("不明なコマンドは使い方を添えて失敗する", () => {
   const result = capture(["frobnicate"]);
   assert.equal(result.code, 1);

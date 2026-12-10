@@ -10,6 +10,7 @@ import { type ApprovalDecision, dependencyFiles, formatApprovalReport } from "./
 import { type EvaluationResult, formatEvaluationReport } from "./evaluator.ts";
 import { formatGateReport, type GateResult, type GateStage, STAGE_LABELS } from "./gate.ts";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./github.ts";
+import { formatReportsSection } from "./problem-report.ts";
 import {
   type AttemptOutcome,
   type AttemptRecord,
@@ -81,6 +82,13 @@ export function formatAttemptsTable(attempts: readonly AttemptRecord[]): string 
     );
   }
   return lines.join("\n");
+}
+
+/** 各回の Okloom への報告の節（problem-report.ts）。なければ空文字 */
+export function formatAttemptReports(attempts: readonly AttemptRecord[]): string {
+  return formatReportsSection(
+    attempts.flatMap((a) => a.reports.map((report) => ({ ...report, attempt: a.attempt }))),
+  );
 }
 
 function costLine(attempts: readonly AttemptRecord[]): string {
@@ -165,6 +173,7 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     formatAttemptsTable(attempts),
     "",
     costLine(attempts),
+    ...withBlank(formatAttemptReports(attempts)),
     "",
     "## 追加した依存とその理由",
     "",
@@ -190,6 +199,11 @@ export function formatPullRequestBody(input: PullRequestInput): string {
   return body.length > PR_BODY_MAX_CHARS
     ? `${body.slice(0, PR_BODY_MAX_CHARS - 40)}\n\n…（上限を超えたので以下省略）`
     : body;
+}
+
+/** 空でなければ、前に空行を付けて返す */
+function withBlank(section: string): string[] {
+  return section === "" ? [] : ["", section];
 }
 
 /** 「何で検証したか」の 1 行。モードと、動かして合格したかで書き分ける */
@@ -219,6 +233,8 @@ export function formatHandOffComment(input: HandOffInput): string {
     costLine(input.attempts),
     "",
   ];
+  const reports = formatAttemptReports(input.attempts);
+  if (reports !== "") lines.push(reports, "");
   for (const a of input.attempts) {
     if (a.feedback === null) continue;
     lines.push(

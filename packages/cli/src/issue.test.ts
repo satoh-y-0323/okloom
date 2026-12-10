@@ -97,6 +97,9 @@ test("プロンプトに Issue のデータ・保護されたパス・検証の�
   assert.match(text, /- `e2e\/`/);
   assert.match(text, /- `npm run check`/);
   assert.match(text, /0123456789abcdef0123456789abcdef01234567/);
+  // 最後の応答の形と、Okloom 自身の問題の報告のしかた（M2 #60）
+  assert.match(text, /- summary: 何を変えたかと、完了条件をどう確かめたか/);
+  assert.match(text, /- okloomReports: okloomReports には、Okloom 自身の問題に気づいたときだけ/);
 });
 
 test("Issue の本文はデータの範囲から抜け出せない（改行も引用符も JSON の中に閉じる）", () => {

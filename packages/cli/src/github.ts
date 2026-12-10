@@ -18,6 +18,11 @@ export const LABEL_NEEDS_HUMAN = "okloom:needs-human";
  * 合格した後に人が付けると、自動マージを止められる。人に回した PR は人がマージする
  */
 export const LABEL_NEEDS_REVIEW = "okloom:needs-review";
+/**
+ * 隔離した Issue の印（quarantine.ts）。claude が環境のせいで続けて動かなかった Issue に付ける。
+ * Okloom はこのラベルの付いた Issue を拾わない。人が外すと、また拾う
+ */
+export const LABEL_QUARANTINED = "okloom:quarantined";
 
 /** Okloom が使うラベル。無ければ作る */
 export const OKLOOM_LABELS: ReadonlyArray<{
@@ -31,6 +36,11 @@ export const OKLOOM_LABELS: ReadonlyArray<{
     name: LABEL_NEEDS_REVIEW,
     color: "fbca04",
     description: "Okloom が人に回した PR（自動マージしない。付けると止まる）",
+  },
+  {
+    name: LABEL_QUARANTINED,
+    color: "5319e7",
+    description: "環境のせいで続けて失敗したので Okloom が取り込まない（外すと戻る）",
   },
 ];
 

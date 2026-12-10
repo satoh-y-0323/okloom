@@ -43,6 +43,7 @@ const attempt: AttemptRecord = {
   outcome: "passed",
   feedback: null,
   observed: [],
+  reports: [],
 };
 
 function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
@@ -80,6 +81,9 @@ function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
       preToolUseHook: "enforce",
     },
     verification: { methods: ["tests", "e2e", "evaluator"], observed: [] },
+    retryOf: null,
+    environmentFailure: null,
+    quarantined: false,
     ...change,
   };
 }
@@ -441,4 +445,52 @@ test("置き場所は git の共通ディレクトリの下で、worktree の中
   );
   assert.equal(runsDirOf(worktree), runsDirOf(repo));
   assert.throws(() => runsDirOf(tmpdir()), /git の共通ディレクトリがわかりません/);
+});
+
+test("やり直しのもと（retryOf）・環境のせいの失敗・隔離・報告を読む。足す前の版 3 の記録は null・false・空として読む", () => {
+  const returned = runRecord("r", {
+    status: "returned",
+    reason: "作業役が環境のせいで動けませんでした（crashed）",
+    pullRequest: null,
+    approval: null,
+    retryOf: "20261210T000000Z-abcdef",
+    environmentFailure: { role: "evaluator", kind: "crashed", reason: "異常終了" },
+    quarantined: true,
+    attempts: [
+      {
+        ...attempt,
+        reports: [
+          { role: "worker", target: "pre_tool_use_hook", detail: "誤検知" },
+          { role: "evaluator", target: "gate", detail: "証拠が古い" },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(parseRunRecord(returned), { ok: true, value: returned });
+  const { retryOf: _r, environmentFailure: _e, quarantined: _q, ...old } = runRecord("r");
+  const { reports: _p, ...oldAttempt } = attempt;
+  const parsed = parseRunRecord({ ...old, attempts: [oldAttempt] });
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.value.retryOf, null);
+    assert.equal(parsed.value.environmentFailure, null);
+    assert.equal(parsed.value.quarantined, false);
+    assert.deepEqual(parsed.value.attempts[0]?.reports, []);
+  }
+  for (const change of [
+    // 環境のせいの失敗は、戻した実行にだけある
+    { environmentFailure: { role: "worker", kind: "crashed", reason: "x" } },
+    // 隔離したなら、環境のせいの失敗がある
+    { ...returned, environmentFailure: null },
+    { ...returned, environmentFailure: { role: "runner", kind: "crashed", reason: "x" } },
+    { attempts: [{ ...attempt, reports: [{ role: "worker", target: "x", detail: "d" }] }] },
+    { quarantined: "yes" },
+    { retryOf: 1 },
+  ]) {
+    assert.equal(
+      parseRunRecord({ ...runRecord("r"), ...change }).ok,
+      false,
+      JSON.stringify(change),
+    );
+  }
 });

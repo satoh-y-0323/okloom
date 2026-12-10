@@ -1,0 +1,159 @@
+/**
+ * `okloom clean`：終わった実行の worktree（と、指定すればブランチ）を片付ける（docs/decisions.md「M2 #60」）。
+ *
+ * 対象は実行記録（records.ts）を読める実行のうち、終わったもの（status が running でない）。
+ * worktree は `git worktree remove` で消す。コミットされていない変更や、追跡していないファイルがあれば
+ * git が断るので、その worktree は残して理由を出す（--force で消す）。ブランチは --branches のときだけ
+ * 消す（人に回した実行のコミットは、push していなければ手元のブランチにしかない）。リモートのブランチ・
+ * 実行記録・PR と Issue には触れない。
+ */
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { parseArgs } from "node:util";
+import type { Output } from "./cli.ts";
+import { type RunRecord, readRunRecords, runsDirOf } from "./records.ts";
+
+export const CLEAN_HELP = `使い方: okloom clean [オプション]
+
+終わった okloom run の worktree を片付ける。対象は、git の共通ディレクトリの下の okloom/runs/ に
+実行記録があり、終わった（実行中でない）実行。実行記録・リモートのブランチ・PR・Issue には触れない。
+コミットされていない変更や、追跡していないファイル（.gitignore で除いたものは除く）が残る worktree は、
+消さずに理由を出す。
+
+終了コード: 0 = 片付けた（片付けるものがなかった）、1 = 消せないものがあった
+
+オプション:
+  --branches   worktree に加えて、手元のブランチ（okloom/issue-<番号>-<実行 ID>）も消す。
+               push していないコミットは消える
+  --force      コミットされていない変更があっても worktree を消す
+  --dry-run    消さずに、消すものを表示する
+  -h, --help   この説明を表示する
+`;
+
+function git(args: readonly string[], cwd: string): { ok: boolean; out: string } {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  if (result.error !== undefined) {
+    return { ok: false, out: `git を起動できません: ${result.error.message}` };
+  }
+  return {
+    ok: result.status === 0,
+    out: (result.status === 0 ? result.stdout : result.stderr || result.stdout).trim(),
+  };
+}
+
+export type CleanOptions = {
+  /** 手元のブランチも消す */
+  readonly branches: boolean;
+  /** コミットされていない変更があっても worktree を消す */
+  readonly force: boolean;
+  /** 消さずに、消すものだけを返す */
+  readonly dryRun: boolean;
+};
+
+/** 1 つの実行の片付けの結果 */
+export type CleanResult = {
+  /** 消した（dryRun なら消すはずの）もの。「worktree <パス>」「ブランチ <名前>」 */
+  readonly removed: readonly string[];
+  /** 消せなかったものと理由 */
+  readonly failed: readonly string[];
+};
+
+/** 1 つの実行の worktree と、指定すればブランチを消す。もう無いものは何もしない */
+export function cleanRun(repoDir: string, run: RunRecord, options: CleanOptions): CleanResult {
+  const removed: string[] = [];
+  const failed: string[] = [];
+  let worktreeRemains = false;
+  if (existsSync(run.worktree)) {
+    const label = `worktree ${run.worktree}`;
+    const result = options.dryRun
+      ? { ok: true, out: "" }
+      : git(["worktree", "remove", ...(options.force ? ["--force"] : []), run.worktree], repoDir);
+    if (result.ok) {
+      removed.push(label);
+    } else {
+      worktreeRemains = true;
+      failed.push(`${label}: ${result.out}（変更を確かめてから --force で消せます）`);
+    }
+  }
+  if (options.branches) {
+    const ref = `refs/heads/${run.branch}`;
+    if (git(["show-ref", "--verify", "--quiet", ref], repoDir).ok) {
+      const label = `ブランチ ${run.branch}`;
+      if (worktreeRemains) {
+        failed.push(`${label}: worktree が残っているので消しません`);
+      } else {
+        const result = options.dryRun
+          ? { ok: true, out: "" }
+          : git(["branch", "-D", run.branch], repoDir);
+        if (result.ok) removed.push(label);
+        else failed.push(`${label}: ${result.out}`);
+      }
+    }
+  }
+  return { removed, failed };
+}
+
+/** `okloom clean` の入口。終了コードを返す */
+export function cleanCommand(
+  args: readonly string[],
+  output: Output,
+  cwd: string = process.cwd(),
+): number {
+  let values: { branches?: boolean; force?: boolean; "dry-run"?: boolean; help?: boolean };
+  try {
+    ({ values } = parseArgs({
+      args: [...args],
+      options: {
+        branches: { type: "boolean" },
+        force: { type: "boolean" },
+        "dry-run": { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+      strict: true,
+      allowPositionals: false,
+    }));
+  } catch (error) {
+    output.stderr(
+      `okloom clean: ${error instanceof Error ? error.message : String(error)}\n\n${CLEAN_HELP}`,
+    );
+    return 1;
+  }
+  if (values.help === true) {
+    output.stdout(CLEAN_HELP);
+    return 0;
+  }
+  const options: CleanOptions = {
+    branches: values.branches === true,
+    force: values.force === true,
+    dryRun: values["dry-run"] === true,
+  };
+  let runsDir: string;
+  try {
+    runsDir = runsDirOf(cwd);
+  } catch (error) {
+    output.stderr(`okloom clean: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+  const { runs } = readRunRecords(runsDir);
+  let removedCount = 0;
+  let failedCount = 0;
+  for (const { run } of runs) {
+    if (run.status === "running") continue;
+    const result = cleanRun(cwd, run, options);
+    for (const item of result.removed) {
+      output.stdout(
+        `${options.dryRun ? "消すもの" : "消しました"}: ${run.runId}（Issue #${run.issue.number}、${run.status}）の ${item}\n`,
+      );
+    }
+    for (const item of result.failed) {
+      output.stderr(`消せません: ${run.runId}（Issue #${run.issue.number}）の ${item}\n`);
+    }
+    removedCount += result.removed.length;
+    failedCount += result.failed.length;
+  }
+  if (!options.dryRun) git(["worktree", "prune"], cwd);
+  if (removedCount === 0 && failedCount === 0) {
+    output.stdout("片付けるものはありません\n");
+  }
+  return failedCount === 0 ? 0 : 1;
+}
