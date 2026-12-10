@@ -4,6 +4,15 @@
   "description": "CLI for Okloom, a general-purpose, unattended agent harness for Claude Code",
   "license": "MIT",
   "type": "module",
+  "bin": {
+    "okloom": "dist/okloom.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/satoh-y-0323/okloom.git",
