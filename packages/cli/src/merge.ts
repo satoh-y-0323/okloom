@@ -6,11 +6,12 @@
  *    先に進み、ほかの実行は消えるまで待つ。GitHub のマージキューやブランチ保護には頼らない
  * 2. 最新のベースブランチを fetch し、PR のコミットに merge で取り込む（rebase と force push はしない）。
  *    衝突したら人に回す。取り込んだら検証ゲート ①② をもう一度回し、落ちたら人に回す
- * 3. 承認判定を、そのときの Issue のラベルと取り込んだ後の差分でやり直す。PR に `okloom:needs-review` が
- *    付いていたら（人が止めた）マージしない
+ * 3. 承認判定を、そのときの Issue のラベル・Issue の題名と本文が取り込んだ後に変わったか（M2 #58）・
+ *    取り込んだ後の差分でやり直す。PR に `okloom:needs-review` が付いていたら（人が止めた）マージしない
  * 4. 取り込んだコミットを PR のブランチに push し、GitHub の CI（PR の head に付くチェックと、ブランチ保護が
  *    求めるもの）を待つ。落ちたら人に回す
- * 5. マージの直前にベースが進んでいたら 2 に戻る（3 巡まで）。進んでいなければ squash でマージする
+ * 5. マージの直前にベースが進んでいたら 2 に戻る（3 巡まで）。Issue の題名か本文が変わっていたら人に回す。
+ *    どちらでもなければ squash でマージする
  * 6. マージの後、ベースブランチの先端で ①② をもう一度回す。落ちたら Issue を作って人に知らせる。
  *    自動ではリバートしない
  *
@@ -40,6 +41,7 @@ import type {
   MergeStatus,
 } from "./records.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
+import { readIssueEdit } from "./trust.ts";
 
 const REMOTE = "origin";
 /** マージの順番の印。git の共通ディレクトリの下の okloom/ に置く */
@@ -325,6 +327,8 @@ export type AutoMergeOptions = {
   /** 合格して push したコミット */
   readonly headCommit: string;
   readonly issueNumber: number;
+  /** 取り込んだときの Issue の題名と本文の指紋（trust.ts の issueDigest） */
+  readonly issueDigest: string;
   /** PR の URL */
   readonly pullRequest: string;
   readonly runDir: string;
@@ -499,6 +503,7 @@ async function mergeRounds(
           git(["diff", "--numstat", "-z", "--no-renames", base, commit], worktree),
         ),
         issueLabels: github.issueLabels(options.issueNumber),
+        issueEdit: readIssueEdit(github, options.issueNumber, options.issueDigest),
         e2e,
       });
       if (!approval.autoMerge) {
@@ -557,6 +562,16 @@ async function mergeRounds(
           return handOff(step.reason, "", lockWaitMs);
         }
         if (step.kind === "merge" && remoteHead(options.baseBranch, worktree) === base) {
+          // CI を待つ間に Issue が書き換えられていないか、マージの直前にもう一度確かめる（M2 #58）
+          const edit = readIssueEdit(github, options.issueNumber, options.issueDigest);
+          if (edit !== null) {
+            record({ base, commit, gate: gateSummary, approval, outcome: "escalated" });
+            return handOff(
+              "マージの直前に読み直すと、取り込んだ後に Issue の題名か本文が変わっていました（issue_edited）",
+              edit.untrusted.map((line) => `- ${line}`).join("\n"),
+              lockWaitMs,
+            );
+          }
           // 5. マージする（PR の head が判定したコミットでなければ GitHub が断る）
           github.mergePullRequest(pullRequest, {
             headCommit: commit,

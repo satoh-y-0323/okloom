@@ -7,7 +7,7 @@
  *
  * 次のどれかに当たったら人に回す。当たったものはすべて返す（最初の 1 つで止めない）。
  * - 規則に関係なく：E2E の証拠がない、設定に規則（approval）がない、プロジェクトの外を変えた、
- *   依存の定義ファイルを変えた
+ *   依存の定義ファイルを変えた、取り込んだ後に Issue の題名か本文が変わった（M2 #58）
  * - 設定の規則：触ったら人に回すパス、ファイル数・行数の上限、Issue のラベル
  */
 import { type ApprovalRules, matchesAnyProtectedPattern, normalizeRelativePath } from "./config.ts";
@@ -38,6 +38,8 @@ export const APPROVAL_RULES = [
   "too_many_lines",
   /** Issue に approval.escalateLabels のラベルが付いている */
   "issue_label",
+  /** 取り込んだ後に Issue の題名か本文が変わった。規則に関係なく人に回す（M2 #58） */
+  "issue_edited",
 ] as const;
 export type ApprovalRule = (typeof APPROVAL_RULES)[number];
 
@@ -58,6 +60,11 @@ export type ApprovalInput = {
   readonly changes: readonly FileChange[];
   /** Issue のラベル */
   readonly issueLabels: readonly string[];
+  /**
+   * 取り込んだ後に Issue の題名か本文が変わったか（trust.ts の readIssueEdit）。変わっていなければ null。
+   * untrusted は書き込み権限のない書き手
+   */
+  readonly issueEdit: { readonly untrusted: readonly string[] } | null;
   /** 検証ゲート ② の結果 */
   readonly e2e: {
     /** 終了コード 0 で終わった E2E のコマンドの数 */
@@ -170,6 +177,16 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
         items: labels,
       });
     }
+  }
+  if (input.issueEdit !== null) {
+    hits.push({
+      rule: "issue_edited",
+      detail:
+        input.issueEdit.untrusted.length > 0
+          ? "取り込んだ後に、書き込み権限のない人が Issue の題名か本文を書き換えました（作業役と評価役に渡したのは、取り込んだときの内容です）"
+          : "取り込んだ後に Issue の題名か本文が変わりました（作業役と評価役に渡したのは、取り込んだときの内容です）",
+      items: input.issueEdit.untrusted,
+    });
   }
   return { autoMerge: hits.length === 0, hits, changedFiles: changes.length, changedLines };
 }

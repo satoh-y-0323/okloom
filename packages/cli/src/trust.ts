@@ -1,0 +1,255 @@
+/**
+ * 入力の安全対策：Okloom が読む入力を、書いた人の権限で受け付けるかを決める（docs/decisions.md「M2 #58」）。
+ *
+ * 公開リポジトリでは、知らない人が Issue やコメントを書ける。Okloom は無人で動くので、書き込み権限の
+ * ない人が書いた文が作業役に届くと、それが攻撃の入口になる（architecture.md 12 章①）。
+ *
+ * 規則：入力ごとに「書いた人」（作った人と、後から書き換えた人の全員）を挙げ、全員がリポジトリへの
+ * 書き込み権限（GitHub の collaborator の権限が write か admin。maintain は write、triage は read と
+ * して返る）を持つときだけ受け付ける。bot・消えたアカウント・権限を読めない人は受け付けない。
+ * 書き換えの履歴を読み切れないときも受け付けない。
+ *
+ * 受け付けた入力も、作業役と評価役にはデータとして渡す（JSON の文字列。issue.ts・evaluator.ts）。
+ */
+import { createHash } from "node:crypto";
+
+/**
+ * GitHub の collaborator の権限（`GET /repos/{owner}/{repo}/collaborators/{user}/permission` の
+ * `permission`）。maintain は write、triage は read として返る。読めなかった（そういうユーザーがいない）
+ * ときは none
+ */
+export type Permission = "admin" | "write" | "read" | "none";
+
+/** 受け付ける権限。書き込み権限のある人だけ */
+export const TRUSTED_PERMISSIONS: ReadonlySet<Permission> = new Set(["admin", "write"]);
+
+/**
+ * Okloom が読む入力と、その書き手。書き手は全員が書き込み権限を持つときだけ受け付ける。
+ * コメントと PR のレビューは M2 では読まない。読むときもこの規則で受け付ける
+ */
+export const INPUT_KINDS = {
+  issue_title: "Issue の題名（作った人と、題名を変えた人）",
+  issue_body: "Issue の本文（作った人と、本文を書き換えた人）",
+  issue_comment: "Issue と PR のコメント（書いた人と、書き換えた人）。M2 では読まない",
+  pull_request_review: "PR のレビュー（書いた人と、書き換えた人）。M2 では読まない",
+} as const;
+export type InputKind = keyof typeof INPUT_KINDS;
+
+/** 入力を書いた人 1 人 */
+export type Writer = {
+  /** GitHub のログイン名。消えたアカウントなどで読めなければ null */
+  readonly login: string | null;
+  /** GraphQL の Actor の種類（User・Bot・Mannequin など） */
+  readonly type: string;
+  /** 作った人か、後から書き換えた人か */
+  readonly role: "author" | "editor";
+};
+
+/** 受け付けなかった書き手 1 人と、その理由 */
+export type RejectedWriter = {
+  readonly input: InputKind;
+  readonly login: string | null;
+  readonly role: Writer["role"];
+  /** 読んだ権限。bot や消えたアカウントなど、権限を読まなかったときは null */
+  readonly permission: Permission | null;
+  readonly reason: string;
+};
+
+export type TrustDecision = {
+  readonly accepted: boolean;
+  readonly rejected: readonly RejectedWriter[];
+};
+
+/** GitHub のログイン名として正しい形か（API のパスに入れる前に確かめる） */
+export function isLogin(login: string): boolean {
+  return /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(login);
+}
+
+/** 権限を読む必要のある書き手のログイン名（重複なし）。bot などは読まずに受け付けない */
+export function loginsToCheck(writers: readonly Writer[]): string[] {
+  const logins = writers.flatMap((writer) =>
+    writer.type === "User" && writer.login !== null && isLogin(writer.login) ? [writer.login] : [],
+  );
+  return [...new Set(logins)];
+}
+
+/**
+ * 1 つの入力を受け付けるか。permissions はログイン名ごとの権限（loginsToCheck の分）。
+ * complete が false（書き換えの履歴を読み切れなかった）なら受け付けない
+ */
+export function judgeInput(input: {
+  readonly kind: InputKind;
+  readonly writers: readonly Writer[];
+  readonly complete: boolean;
+  readonly permissions: ReadonlyMap<string, Permission>;
+}): TrustDecision {
+  const rejected: RejectedWriter[] = [];
+  if (!input.writers.some((writer) => writer.role === "author")) {
+    rejected.push({
+      input: input.kind,
+      login: null,
+      role: "author",
+      permission: null,
+      reason: "書いた人がわかりません",
+    });
+  }
+  if (!input.complete) {
+    rejected.push({
+      input: input.kind,
+      login: null,
+      role: "editor",
+      permission: null,
+      reason: "書き換えの履歴が多すぎて、書き換えた人を全員は読めません",
+    });
+  }
+  const seen = new Set<string>();
+  for (const writer of input.writers) {
+    const key = `${writer.role}:${writer.type}:${writer.login ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const reject = (permission: Permission | null, reason: string): void => {
+      rejected.push({
+        input: input.kind,
+        login: writer.login,
+        role: writer.role,
+        permission,
+        reason,
+      });
+    };
+    if (writer.login === null) {
+      reject(null, "アカウントが消えているか、読めません");
+    } else if (writer.type !== "User") {
+      reject(null, `人のアカウントではありません（${writer.type}）`);
+    } else if (!isLogin(writer.login)) {
+      reject(null, "ログイン名の形が正しくありません");
+    } else {
+      const permission = input.permissions.get(writer.login) ?? "none";
+      if (!TRUSTED_PERMISSIONS.has(permission)) {
+        reject(permission, `リポジトリへの書き込み権限がありません（${permission}）`);
+      }
+    }
+  }
+  return { accepted: rejected.length === 0, rejected };
+}
+
+/** Issue の題名と本文と、その書き手（GitHub から読んだもの） */
+export type IssueContent = {
+  readonly number: number;
+  readonly title: string;
+  readonly body: string;
+  readonly url: string;
+  /** OPEN・CLOSED */
+  readonly state: string;
+  readonly author: Writer | null;
+  /** 本文を書き換えた人（GitHub の userContentEdits。作った人を含むことがある） */
+  readonly bodyEditors: readonly Writer[];
+  /** 題名を変えた人（GitHub の RenamedTitleEvent） */
+  readonly titleEditors: readonly Writer[];
+  /** 書き換えの履歴をすべて読めたか */
+  readonly complete: boolean;
+};
+
+/** Issue の題名と本文を受け付けるか */
+export function judgeIssue(
+  issue: IssueContent,
+  permissions: ReadonlyMap<string, Permission>,
+): TrustDecision {
+  const author = issue.author === null ? [] : [issue.author];
+  const title = judgeInput({
+    kind: "issue_title",
+    writers: [...author, ...issue.titleEditors],
+    complete: issue.complete,
+    permissions,
+  });
+  const body = judgeInput({
+    kind: "issue_body",
+    writers: [...author, ...issue.bodyEditors],
+    complete: issue.complete,
+    permissions,
+  });
+  const rejected = [...title.rejected, ...body.rejected];
+  return { accepted: rejected.length === 0, rejected };
+}
+
+/** Issue の書き手全員（権限を読む相手） */
+export function issueWriters(issue: IssueContent): Writer[] {
+  return [
+    ...(issue.author === null ? [] : [issue.author]),
+    ...issue.bodyEditors,
+    ...issue.titleEditors,
+  ];
+}
+
+/** 題名と本文の指紋。取り込んだ後に書き換えられたかを比べる */
+export function issueDigest(issue: { readonly title: string; readonly body: string }): string {
+  return createHash("sha256")
+    .update(JSON.stringify([issue.title, issue.body]))
+    .digest("hex");
+}
+
+const WRITER_NAMES: Readonly<Record<InputKind, Readonly<Record<Writer["role"], string>>>> = {
+  issue_title: { author: "Issue を作った人", editor: "Issue の題名を変えた人" },
+  issue_body: { author: "Issue を作った人", editor: "Issue の本文を書き換えた人" },
+  issue_comment: { author: "コメントを書いた人", editor: "コメントを書き換えた人" },
+  pull_request_review: { author: "レビューを書いた人", editor: "レビューを書き換えた人" },
+};
+
+function writerName(writer: RejectedWriter): string {
+  return `${WRITER_NAMES[writer.input][writer.role]} ${writer.login ?? "（不明）"}：${writer.reason}`;
+}
+
+/** 受け付けなかった理由を、人が読む箇条書きにする（ログイン名は @ を付けずに書き、通知しない。PR の本文ではコードの書式で囲まれる） */
+export function formatRejected(rejected: readonly RejectedWriter[]): string[] {
+  return [...new Set(rejected.map(writerName))];
+}
+
+/** 権限のない人が書いた Issue を取り込まなかったときに、Issue に付けるコメント */
+export function untrustedIssueComment(rejected: readonly RejectedWriter[], label: string): string {
+  return `Okloom はこの Issue を取り込みませんでした。題名か本文を、このリポジトリへの書き込み権限がない人が書いています（ラベルが付いていても、書き込み権限のある人が書いたものだけを受け付けます）。
+
+${formatRejected(rejected)
+  .map((line) => `- ${line}`)
+  .join("\n")}
+
+書き込み権限のある人が中身を確かめ、新しい Issue として書き直してから、取り込むラベルを付けてください。この Issue には \`${label}\` を付けたので、Okloom はもう拾いません。`;
+}
+
+/** 権限と Issue を読む相手（github.ts の GitHub。テストでは差し替える） */
+export type TrustReader = {
+  issueContent(issue: number): IssueContent;
+  permissionOf(login: string): Permission;
+};
+
+/** 書き手の権限を読む。cache に同じ実行で読んだ分を置き、同じ人を何度も読まない */
+export function readPermissions(
+  reader: TrustReader,
+  writers: readonly Writer[],
+  cache: Map<string, Permission> = new Map(),
+): Map<string, Permission> {
+  for (const login of loginsToCheck(writers)) {
+    if (!cache.has(login)) cache.set(login, reader.permissionOf(login));
+  }
+  return cache;
+}
+
+/** 取り込んだ後に Issue の題名か本文が変わったか。変わっていなければ null */
+export type IssueEdit = {
+  /** 書き込み権限のない書き手（いなければ空） */
+  readonly untrusted: readonly string[];
+};
+
+/**
+ * Issue を読み直し、取り込んだときの指紋（issueDigest）と比べる。変わっていれば、いまの書き手を
+ * 権限で判定し直した結果を返す。作業役と評価役に渡したのは取り込んだときの内容のままなので、
+ * 変わった内容は使わず、承認判定で人に回す（approval.ts の issue_edited）
+ */
+export function readIssueEdit(
+  reader: TrustReader,
+  issueNumber: number,
+  digest: string,
+): IssueEdit | null {
+  const current = reader.issueContent(issueNumber);
+  if (issueDigest(current) === digest) return null;
+  const decision = judgeIssue(current, readPermissions(reader, issueWriters(current)));
+  return { untrusted: formatRejected(decision.rejected) };
+}

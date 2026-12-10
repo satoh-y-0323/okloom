@@ -7,6 +7,7 @@
  * - 本文は標準入力で渡す（コマンドラインの長さの上限とクォートの違いを避ける）
  */
 import { spawnSync } from "node:child_process";
+import type { IssueContent, Permission, Writer } from "./trust.ts";
 
 /** 取り込み中の印 */
 export const LABEL_IN_PROGRESS = "okloom:in-progress";
@@ -69,7 +70,9 @@ export class GitHub {
     this.#options = options;
   }
 
-  #gh(args: readonly string[], input?: string): string {
+  #nameWithOwner: string | undefined;
+
+  #gh(args: readonly string[], input?: string, withRepo = true): string {
     const env: NodeJS.ProcessEnv = {
       ...(this.#options.env ?? process.env),
       GH_PROMPT_DISABLED: "1",
@@ -78,7 +81,8 @@ export class GitHub {
     const [file, prefix] = SCRIPT_EXTENSIONS.test(command)
       ? [process.execPath, [command]]
       : [command, []];
-    const repoArgs = this.#options.repo === undefined ? [] : ["--repo", this.#options.repo];
+    const repoArgs =
+      this.#options.repo === undefined || !withRepo ? [] : ["--repo", this.#options.repo];
     const fullArgs = [...prefix, ...args, ...repoArgs];
     const result = spawnSync(file, fullArgs, {
       cwd: this.#options.cwd,
@@ -127,6 +131,90 @@ export class GitHub {
       throw new GitHubError("gh issue list の出力が配列ではありません");
     }
     return raw.map(toIssue).sort((a, b) => a.number - b.number);
+  }
+
+  /** 対象のリポジトリ（`OWNER/REPO`）。`gh api` は --repo を受け付けないので、パスに書く */
+  #repository(): { readonly owner: string; readonly name: string } {
+    if (this.#nameWithOwner === undefined) {
+      const args = [
+        "repo",
+        "view",
+        ...(this.#options.repo === undefined ? [] : [this.#options.repo]),
+      ];
+      const raw = this.#jsonOf(
+        this.#gh([...args, "--json", "nameWithOwner"], undefined, false),
+        "gh repo view",
+      );
+      const value = (raw as Record<string, unknown>).nameWithOwner;
+      if (typeof value !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(value)) {
+        throw new GitHubError("gh repo view の出力に nameWithOwner がありません");
+      }
+      this.#nameWithOwner = value;
+    }
+    const [owner = "", name = ""] = this.#nameWithOwner.split("/");
+    return { owner, name };
+  }
+
+  /**
+   * Issue の題名・本文と、その書き手（作った人・本文を書き換えた人・題名を変えた人）を 1 回の
+   * GraphQL で読む。入力の安全対策（trust.ts）が、書き手の権限で受け付けるかを決める
+   */
+  issueContent(issue: number): IssueContent {
+    const { owner, name } = this.#repository();
+    const stdout = this.#gh(
+      [
+        "api",
+        "graphql",
+        "-f",
+        `query=${ISSUE_CONTENT_QUERY}`,
+        "-F",
+        `owner=${owner}`,
+        "-F",
+        `name=${name}`,
+        "-F",
+        `number=${issue}`,
+      ],
+      undefined,
+      false,
+    );
+    return toIssueContent(this.#jsonOf(stdout, "gh api graphql"), issue);
+  }
+
+  /**
+   * ユーザーのリポジトリへの権限。GitHub は maintain を write、triage を read として返す。
+   * 公開リポジトリの collaborator でない人は read、ユーザーがいなければ（404）none
+   */
+  permissionOf(login: string): Permission {
+    const { owner, name } = this.#repository();
+    let stdout: string;
+    try {
+      stdout = this.#gh(
+        ["api", `repos/${owner}/${name}/collaborators/${login}/permission`],
+        undefined,
+        false,
+      );
+    } catch (error) {
+      if (error instanceof GitHubError && /HTTP 404/.test(error.message)) return "none";
+      throw error;
+    }
+    const permission = (this.#jsonOf(stdout, "gh api collaborators") as Record<string, unknown>)
+      .permission;
+    return permission === "admin" || permission === "write" || permission === "read"
+      ? permission
+      : "none";
+  }
+
+  #jsonOf(stdout: string, shown: string): unknown {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(stdout);
+    } catch {
+      throw new GitHubError(`${shown} の出力を JSON として読めません: ${stdout.slice(0, 200)}`);
+    }
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      throw new GitHubError(`${shown} の出力がオブジェクトではありません`);
+    }
+    return raw;
   }
 
   /** 開いている PR の head のブランチ名 */
@@ -266,17 +354,7 @@ export class GitHub {
   }
 
   #json(args: readonly string[], shown: string): unknown {
-    const stdout = this.#gh(args);
-    let raw: unknown;
-    try {
-      raw = JSON.parse(stdout);
-    } catch {
-      throw new GitHubError(`${shown} の出力を JSON として読めません: ${stdout.slice(0, 200)}`);
-    }
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
-      throw new GitHubError(`${shown} の出力がオブジェクトではありません`);
-    }
-    return raw;
+    return this.#jsonOf(this.#gh(args), shown);
   }
 
   /** PR を作り、URL を返す。ブランチ（head）は先に push しておく。ラベルは先に作っておく */
@@ -398,5 +476,68 @@ function toIssue(value: unknown): Issue {
     body: typeof body === "string" ? body : "",
     url,
     labels: labelNames(labels),
+  };
+}
+
+/** 書き換えの履歴を読む上限。超えたら読み切れないとして、Issue を受け付けない */
+const HISTORY_LIMIT = 100;
+
+const ISSUE_CONTENT_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      number title body url state
+      author { __typename login }
+      userContentEdits(first: ${HISTORY_LIMIT}) { totalCount nodes { editor { __typename login } } }
+      timelineItems(itemTypes: [RENAMED_TITLE_EVENT], first: ${HISTORY_LIMIT}) {
+        totalCount nodes { ... on RenamedTitleEvent { actor { __typename login } } }
+      }
+    }
+  }
+}`;
+
+function toWriter(actor: unknown, role: Writer["role"]): Writer {
+  if (typeof actor !== "object" || actor === null) return { login: null, type: "Unknown", role };
+  const { __typename, login } = actor as Record<string, unknown>;
+  return {
+    login: typeof login === "string" ? login : null,
+    type: typeof __typename === "string" ? __typename : "Unknown",
+    role,
+  };
+}
+
+function connection(value: unknown, field: string): { nodes: unknown[]; complete: boolean } {
+  const v = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
+  const nodes = Array.isArray(v.nodes) ? v.nodes : [];
+  const total = typeof v.totalCount === "number" ? v.totalCount : Number.POSITIVE_INFINITY;
+  return {
+    nodes: nodes.map((node) =>
+      typeof node === "object" && node !== null ? (node as Record<string, unknown>)[field] : null,
+    ),
+    complete: nodes.length >= total,
+  };
+}
+
+function toIssueContent(raw: unknown, number: number): IssueContent {
+  const data = (raw as { data?: { repository?: { issue?: unknown } } }).data;
+  const issue = data?.repository?.issue;
+  if (typeof issue !== "object" || issue === null) {
+    throw new GitHubError(`Issue #${number} を GraphQL で読めません`);
+  }
+  const v = issue as Record<string, unknown>;
+  if (typeof v.title !== "string" || typeof v.url !== "string" || typeof v.state !== "string") {
+    throw new GitHubError(`Issue #${number} の GraphQL の出力に、title・url・state がありません`);
+  }
+  const edits = connection(v.userContentEdits, "editor");
+  const renames = connection(v.timelineItems, "actor");
+  return {
+    number,
+    title: v.title,
+    body: typeof v.body === "string" ? v.body : "",
+    url: v.url,
+    state: v.state,
+    author: v.author === null || v.author === undefined ? null : toWriter(v.author, "author"),
+    bodyEditors: edits.nodes.map((editor) => toWriter(editor, "editor")),
+    titleEditors: renames.nodes.map((actor) => toWriter(actor, "editor")),
+    complete: edits.complete && renames.complete,
   };
 }
