@@ -36,6 +36,15 @@ export type TrialAttempt = {
     readonly seconds: number;
     readonly costUsd: number | null;
   } | null;
+  /** observe の段が落ちたが止めなかったもの（"<段>/<種類>"） */
+  readonly observed: readonly string[];
+};
+
+/** 自動マージの 1 巡。gate は ①② をやり直した結果（"ok"・"<段>/<種類>"）、やり直していなければ null */
+export type TrialMergeRound = {
+  readonly round: number;
+  readonly outcome: string;
+  readonly gate: string | null;
 };
 
 export type TrialRun = {
@@ -53,9 +62,31 @@ export type TrialRun = {
   readonly preToolUseHook: Readonly<Record<string, number>>;
   /** PreToolUse hook が止めたパス */
   readonly deniedPaths: readonly string[];
+  /** 承認判定。合格していなければ null。hits は当たった規則の名前 */
+  readonly approval: { readonly autoMerge: boolean; readonly hits: readonly string[] } | null;
+  /** 自動マージ。進まなければ null。afterMerge はマージ後のベースブランチの ①② の結果 */
+  readonly merge: {
+    readonly status: string;
+    readonly reason: string | null;
+    readonly rounds: readonly TrialMergeRound[];
+    readonly mergeCommit: string | null;
+    readonly afterMerge: string | null;
+  } | null;
+  /** 費用の上限と、上限に達したもの（"cost"・"time"。達していなければ null） */
+  readonly budget: { readonly maxCostUsd: number; readonly exceeded: string | null } | null;
+  /** enforce でなかった段と hook（"<段>=<モード>"） */
+  readonly nonEnforce: readonly string[];
+  /** 作業役と評価役が書いた、Okloom 自身の問題の報告の件数 */
+  readonly reports: number;
 };
 
 const seconds = (ms: number): number => Math.round(ms / 1000);
+
+const gateText = (gate: {
+  readonly ok: boolean;
+  readonly stage: string | null;
+  readonly kind: string | null;
+}) => (gate.ok ? "ok" : `${gate.stage}/${gate.kind}`);
 
 function countDecisions(lines: readonly { readonly decision: string }[]): Record<string, number> {
   const counts: Record<string, number> = {};
@@ -82,7 +113,7 @@ export function summarizeRun({ run, stopHook, preToolUseHook }: LoadedRun): Tria
         turns: a.worker.numTurns,
         costUsd: a.worker.costUsd,
       },
-      gate: a.gate === null ? null : a.gate.ok ? "ok" : `${a.gate.stage}/${a.gate.kind}`,
+      gate: a.gate === null ? null : gateText(a.gate),
       gateSeconds: a.gate === null ? null : seconds(a.gate.durationMs),
       evaluator:
         a.evaluator === null
@@ -92,12 +123,47 @@ export function summarizeRun({ run, stopHook, preToolUseHook }: LoadedRun): Tria
               seconds: seconds(a.evaluator.durationMs),
               costUsd: a.evaluator.costUsd,
             },
+      observed: a.observed.map((o) => `${o.target}/${o.kind}`),
     })),
     costUsd: Math.round(totalCostUsd(run.attempts) * 100) / 100,
     pullRequest: run.pullRequest,
     stopHook: countDecisions(stopHook),
     preToolUseHook: countDecisions(preToolUseHook),
     deniedPaths: preToolUseHook.flatMap((line) => line.hits.map((hit) => hit.path)),
+    approval:
+      run.approval === null
+        ? null
+        : { autoMerge: run.approval.autoMerge, hits: run.approval.hits.map((hit) => hit.rule) },
+    merge:
+      run.merge === null
+        ? null
+        : {
+            status: run.merge.status,
+            reason: run.merge.reason,
+            rounds: run.merge.rounds.map((r) => ({
+              round: r.round,
+              outcome: r.outcome,
+              gate: r.gate === null ? null : gateText(r.gate),
+            })),
+            mergeCommit: run.merge.mergeCommit,
+            afterMerge:
+              run.merge.afterMerge === null
+                ? null
+                : run.merge.afterMerge.gate === null
+                  ? "not_run"
+                  : gateText(run.merge.afterMerge.gate),
+          },
+    budget:
+      run.budget === null
+        ? null
+        : { maxCostUsd: run.budget.maxCostUsd, exceeded: run.budget.exceeded },
+    nonEnforce:
+      run.modes === null
+        ? []
+        : Object.entries(run.modes)
+            .filter(([, mode]) => mode !== "enforce")
+            .map(([target, mode]) => `${target}=${mode}`),
+    reports: run.attempts.reduce((n, a) => n + a.reports.length, 0),
   };
 }
 

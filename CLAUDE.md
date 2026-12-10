@@ -17,7 +17,7 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 | `.okloom/` | Okloom 自身を `okloom run` で処理するときの設定 `config.json`（下の「Okloom 自身で処理してよい Issue」） |
 | `scripts/` | リポジトリのチェック用スクリプト（プラグインと CLI の版番号の一致など）と、通し試験の実行記録を集計する `trial-summary.ts`（`packages/cli/src/records.ts` の読み取りを使う） |
 | `examples/` | Okloom の試行と評価に使うサンプルアプリ。`web-ts/`（TypeScript の Web、タスク一覧。Playwright の E2E）と `cli-py/`（Python の CLI、CSV の集計。uv で動かし、ゴールデンテストの E2E）。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない。コマンドは各ディレクトリの README にある。Okloom が読む設定は各ディレクトリの `.okloom/config.json` |
-| `docs/` | 設計・決定事項・ロードマップ・参考文献。本物の claude での通し試験の手順と結果は `docs/trials/`（M1 は `docs/trials/m1.md`） |
+| `docs/` | 設計・決定事項・ロードマップ・参考文献。本物の claude での通し試験の手順と結果は `docs/trials/`（M1 は `docs/trials/m1.md`、M2 は `docs/trials/m2.md`） |
 
 ## コマンド
 

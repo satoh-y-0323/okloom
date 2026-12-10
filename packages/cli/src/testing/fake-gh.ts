@@ -23,7 +23,8 @@
  *   gh pr create --base <b> --head <h> --title <t> [--label <l>]... --body-file -
  *     （ラベルが状態に無ければ、本物と同じく失敗する）
  *     （作業ディレクトリの git の origin に head のブランチが無ければ、本物と同じく失敗する）
- *   gh issue view <番号> --json labels
+ *   gh issue view <番号> --json labels|state
+ *   gh issue close <番号> --reason completed
  *   gh issue create --title <t> [--label <l>]... --body-file -
  *   gh pr view <URL> --json <fields>
  *     （head は origin のブランチの先端を読む。mergeStateStatus は、ベースの先端を含めば CLEAN、
@@ -33,7 +34,8 @@
  *     （number・url・createdAt・mergedAt・closedAt も返す。head とマージできるかを聞かれたときだけ origin を読む）
  *   gh pr merge <URL> --squash --match-head-commit <sha> --body-file -
  *     （origin の bare リポジトリで squash のコミットを作り、ベースのブランチを進める。本文の
- *       `Closes #<番号>` の Issue を閉じる。状態の raceBeforeMerge があれば、先にベースをそこへ進める）
+ *       `Closes #<番号>` の Issue を、本物と同じくベースが既定のブランチ（状態の defaultBranch、無ければ main）の
+ *       ときだけ閉じる。状態の raceBeforeMerge があれば、先にベースをそこへ進める）
  *
  * 状態の issueEdits で、ほかの人が Issue の題名や本文を書き換えたことにできる（取り込んだ後の書き換えの試験）。
  *
@@ -123,6 +125,8 @@ export type FakeGhState = {
    * Okloom の確認とマージの間に入った競合を作る）。使ったら消す
    */
   raceBeforeMerge?: string;
+  /** リポジトリの既定のブランチ。無ければ main。PR の `Closes #<番号>` は、ここへのマージでだけ効く */
+  defaultBranch?: string;
 };
 
 function fail(message: string): never {
@@ -337,8 +341,13 @@ function handle(statePath: string): void {
     return;
   }
   if (group === "issue" && command === "view") {
-    if (one("--json") !== "labels") fail("gh issue view は --json labels だけに対応しています");
+    const field = one("--json");
     const issue = findIssue(state, positional[0]);
+    if (field === "state") {
+      process.stdout.write(`${JSON.stringify({ state: issue.state ?? "OPEN" })}\n`);
+      return;
+    }
+    if (field !== "labels") fail("gh issue view は --json labels か state だけに対応しています");
     process.stdout.write(
       `${JSON.stringify({ labels: issue.labels.map((name) => ({ id: `L_${name}`, name })) })}\n`,
     );
@@ -438,10 +447,17 @@ function handle(statePath: string): void {
     pr.mergeCommit = commit.stdout;
     pr.mergedAt = new Date().toISOString();
     pr.closedAt = pr.mergedAt;
-    for (const match of pr.body.matchAll(/Closes #(\d+)/g)) {
-      const issue = state.issues.find((i) => String(i.number) === match[1]);
-      if (issue !== undefined) issue.state = "CLOSED";
+    // GitHub は、既定のブランチへのマージでだけ本文の Closes で Issue を閉じる
+    if (pr.base === (state.defaultBranch ?? "main")) {
+      for (const match of pr.body.matchAll(/Closes #(\d+)/g)) {
+        const issue = state.issues.find((i) => String(i.number) === match[1]);
+        if (issue !== undefined) issue.state = "CLOSED";
+      }
     }
+  } else if (group === "issue" && command === "close") {
+    if (one("--reason") !== "completed")
+      fail("gh issue close は --reason completed で呼んでください");
+    findIssue(state, positional[0]).state = "CLOSED";
   } else if (group === "issue" && command === "create") {
     const title = one("--title") ?? fail("--title がありません");
     if (one("--body-file") !== "-") {

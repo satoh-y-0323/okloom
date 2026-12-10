@@ -94,16 +94,17 @@ const SAMPLES: readonly Sample[] = [
     name: "cli-py",
     configFile: ".okloom/config.json",
     breakCheck: appendTo("src/csvsum/aggregate.py", '\n\nBROKEN: int = "x"\n'),
-    // 標準エラーに余計な行を出す（単体テストは main を呼ばない。ゴールデンテストで落ちる）
+    // 標準エラーに余計な行を出す（ゴールデンテストで落ちる）。単体テストも main を呼ぶことがあるので、
+    // コマンドとして起動されたとき（argv が None）だけにする
     breakE2e: replaceIn(
       "src/csvsum/cli.py",
       "    args = build_parser().parse_args(argv)\n",
-      '    print("debug", file=sys.stderr)\n    args = build_parser().parse_args(argv)\n',
+      '    if argv is None:\n        print("debug", file=sys.stderr)\n    args = build_parser().parse_args(argv)\n',
     ),
     hangE2e: replaceIn(
       "src/csvsum/cli.py",
       "    args = build_parser().parse_args(argv)\n",
-      '    __import__("time").sleep(120)\n    args = build_parser().parse_args(argv)\n',
+      '    if argv is None:\n        __import__("time").sleep(120)\n    args = build_parser().parse_args(argv)\n',
     ),
     touchProtected: appendTo("tests/e2e/test_cli_golden.py", "# 期待値を緩める\n"),
   },

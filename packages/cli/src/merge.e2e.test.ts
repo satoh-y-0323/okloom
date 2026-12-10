@@ -137,7 +137,7 @@ function fixture(name: string) {
       const state: FakeGhState = { labels, issues, ...(ci === undefined ? {} : { ci }) };
       writeFileSync(ghState, JSON.stringify(state));
     },
-    state: (): FakeGhState => JSON.parse(readFileSync(ghState, "utf8")),
+    state: (): FakeGhState => readGhState(ghState),
     calls: (): string[][] =>
       readFileSync(`${ghState}.calls.jsonl`, "utf8")
         .split("\n")
@@ -172,12 +172,18 @@ const evaluator: FakeRun = {
   costUsd: 0.25,
 };
 
-function runArgs(f: Fixture, project: string, runs: FakeRun[], script = "claude-script.json") {
+function runArgs(
+  f: Fixture,
+  project: string,
+  runs: FakeRun[],
+  script = "claude-script.json",
+  extraArgs: readonly string[] = [],
+) {
   const scriptPath = join(f.dir, script);
   writeFileSync(scriptPath, JSON.stringify({ runs }));
   return {
     command: process.execPath,
-    args: [entry, "run"],
+    args: [entry, "run", ...extraArgs],
     options: {
       cwd: join(f.user, project),
       encoding: "utf8" as const,
@@ -196,8 +202,8 @@ function runArgs(f: Fixture, project: string, runs: FakeRun[], script = "claude-
   };
 }
 
-function runSync(f: Fixture, project: string, runs: FakeRun[]) {
-  const { command, args, options } = runArgs(f, project, runs);
+function runSync(f: Fixture, project: string, runs: FakeRun[], extraArgs: readonly string[] = []) {
+  const { command, args, options } = runArgs(f, project, runs, "claude-script.json", extraArgs);
   return spawnSync(command, args, options);
 }
 
@@ -238,6 +244,21 @@ function runOf(f: Fixture, issue: number): LoadedRun["run"] {
   const run = found[0]?.run;
   assert.ok(run);
   return run;
+}
+
+/**
+ * 偽の gh の状態を読む。偽の gh は印を取って書くが、ここは実行の途中にも印を取らずに読むので、書きかけ
+ * （JSON として読めない）なら読み直す。置き換え（rename）で書くと、Windows では読んでいる間の置き換えが失敗する
+ */
+function readGhState(path: string): FakeGhState {
+  for (let tries = 1; ; tries++) {
+    try {
+      return JSON.parse(readFileSync(path, "utf8")) as FakeGhState;
+    } catch (error) {
+      if (!(error instanceof SyntaxError) || tries >= 50) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
 }
 
 test("合格：進んだベースを merge で取り込んで ①② を回し直し、CI を待ってからマージし、マージ後のベースでも回す", () => {
@@ -326,6 +347,26 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
   // 順番の印は残らない。利用者の作業ツリーは変わらない
   assert.equal(existsSync(join(runsDirOf(f.user), "..", "merge.lock")), false);
   assert.equal(git(["status", "--porcelain"], f.user), "");
+});
+
+test("既定でないベースブランチ：GitHub が Closes で閉じない Issue を、自動マージの後に Okloom がコメントして閉じる（M2 #62）", () => {
+  const f = fixture("non-default-base");
+  git(["push", "--quiet", "origin", "main:trial"], f.user);
+  f.gh([issueOf(1)], [{ name: "ci", conclusion: "SUCCESS", pendingViews: 0 }]);
+  const result = runSync(f, "app", [worker("ok"), evaluator], ["--base", "trial"]);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /PR をマージしました/);
+  assert.match(result.stdout, /Issue #1 を閉じました/);
+  const run = runOf(f, 1);
+  assert.equal(run.merge?.status, "merged");
+  assert.equal(git(["show", "refs/heads/trial:app/src/value.txt"], f.remote), "ok");
+  const issue = f.state().issues.find((i) => i.number === 1);
+  assert.equal(issue?.state, "CLOSED");
+  assert.match(issue?.comments?.at(-1) ?? "", /既定のブランチではない/);
+  // 閉じた Issue は、次の実行で取り込まない
+  const again = runSync(f, "app", [], ["--base", "trial"]);
+  assert.equal(again.status, 0, again.stderr + again.stdout);
+  assert.match(again.stdout, /取り込む Issue はありません/);
 });
 
 test("衝突：取り込むと衝突したらマージせず、PR に okloom:needs-review を付けて衝突したファイルをコメントする", () => {

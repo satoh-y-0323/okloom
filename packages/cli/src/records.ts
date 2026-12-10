@@ -220,7 +220,7 @@ export type MergeRecord = {
   readonly reason: string | null;
   readonly startedAt: string;
   readonly finishedAt: string;
-  /** マージの順番待ち（ほかの実行のマージが終わるのを待った時間） */
+  /** マージの順番待ち（ほかの実行のマージが終わるのを待った時間）。startedAt から順番を取るまで */
   readonly lockWaitMs: number;
   readonly rounds: readonly MergeRoundRecord[];
   /** ベースブランチにできたコミット。マージしていなければ null */
