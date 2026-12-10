@@ -12,9 +12,11 @@ import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_MODES } from "./config.ts";
 import { type LoadedRun, readRunRecords, runsDirOf } from "./records.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhCheck, FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
+import { parseVerificationTrailers } from "./verification.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const entry = join(packageDir, "dist", "okloom.js");
@@ -268,9 +270,16 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
   assert.equal(git(["rev-parse", `${main}^`], f.remote), side);
   assert.equal(git(["show", `${main}:app/src/value.txt`], f.remote), "ok");
   assert.equal(git(["show", `${main}:app/src/other.txt`], f.remote), "other");
-  assert.match(
-    git(["log", "-1", "--format=%B", main], f.remote),
-    new RegExp(`Okloom-Run: ${run.runId}`),
+  // 検証の記録（M2 #59）：squash のコミットに、PR の本文と同じトレーラーを書く
+  assert.deepEqual(parseVerificationTrailers(git(["log", "-1", "--format=%B", main], f.remote)), {
+    runId: run.runId,
+    methods: ["tests", "e2e", "evaluator"],
+    modes: DEFAULT_MODES,
+    observed: [],
+  });
+  assert.deepEqual(
+    parseVerificationTrailers(git(["log", "-1", "--format=%(trailers)", main], f.remote)),
+    parseVerificationTrailers(pr.body),
   );
   assert.ok(
     f

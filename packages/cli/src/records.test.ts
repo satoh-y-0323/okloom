@@ -42,6 +42,7 @@ const attempt: AttemptRecord = {
   },
   outcome: "passed",
   feedback: null,
+  observed: [],
 };
 
 function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
@@ -71,6 +72,14 @@ function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
     },
     merge: null,
     budget: { maxCostUsd: 5, maxDurationMs: 3_600_000, exceeded: null },
+    modes: {
+      check: "enforce",
+      e2e: "enforce",
+      evaluator: "enforce",
+      stopHook: "enforce",
+      preToolUseHook: "enforce",
+    },
+    verification: { methods: ["tests", "e2e", "evaluator"], observed: [] },
     ...change,
   };
 }
@@ -209,6 +218,48 @@ test("自動マージの記録（merge）を読む。足す前の版 3 の記録
   if (parsed.ok) assert.equal(parsed.value.merge, null);
 });
 
+test("モード（modes）・検証の記録（verification）・試行の observed を読む。足す前の版 3 の記録は null と空として読む", () => {
+  const observed = runRecord("r", {
+    modes: {
+      check: "observe",
+      e2e: "enforce",
+      evaluator: "off",
+      stopHook: "enforce",
+      preToolUseHook: "observe",
+    },
+    verification: { methods: ["e2e"], observed: ["check", "preToolUseHook"] },
+    attempts: [
+      {
+        ...attempt,
+        evaluator: null,
+        observed: [{ target: "check", kind: "command_failed", reason: "npm test が失敗しました" }],
+      },
+    ],
+  });
+  assert.deepEqual(parseRunRecord(observed), { ok: true, value: observed });
+  const { modes: _m, verification: _v, ...old } = runRecord("r");
+  const { observed: _o, ...oldAttempt } = attempt;
+  const parsed = parseRunRecord({ ...old, attempts: [oldAttempt] });
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) {
+    assert.equal(parsed.value.modes, null);
+    assert.equal(parsed.value.verification, null);
+    assert.deepEqual(parsed.value.attempts[0]?.observed, []);
+  }
+  for (const change of [
+    { modes: { ...runRecord("r").modes, check: "warn" } },
+    { modes: { check: "enforce" } },
+    { verification: { methods: [], observed: ["gate"] } },
+    { attempts: [{ ...attempt, observed: [{ target: "x", kind: "k", reason: "r" }] }] },
+  ]) {
+    assert.equal(
+      parseRunRecord({ ...runRecord("r"), ...change }).ok,
+      false,
+      JSON.stringify(change),
+    );
+  }
+});
+
 test("費用と時間の上限（budget）を読む。足す前の版 3 の記録は、budget を null として読む", () => {
   const exceeded = runRecord("r", {
     status: "needs_human",
@@ -268,6 +319,13 @@ test("readRunRecords は、読めない実行と hook の記録の崩れた行�
         blocks: 1,
         problems: [],
       },
+      {
+        time: "2026-12-10T00:01:40.000Z",
+        sessionId: "s2",
+        decision: "observe",
+        blocks: 0,
+        problems: ["チェックが通っていません"],
+      },
     ]
       .map((line) => (typeof line === "string" ? line : JSON.stringify(line)))
       .join("\n"),
@@ -301,7 +359,7 @@ test("readRunRecords は、読めない実行と hook の記録の崩れた行�
   const [good] = loaded;
   assert.deepEqual(
     good?.stopHook.map((line) => line.decision),
-    ["block", "pass"],
+    ["block", "pass", "observe"],
   );
   assert.deepEqual(good?.preToolUseHook[0]?.hits, [
     { path: ".okloom/config.json", protectedBy: "常に保護するパス" },

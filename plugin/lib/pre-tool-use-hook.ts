@@ -11,6 +11,9 @@
 // パスは絶対パスにして比べる。`..` を畳み、シンボリックリンクと Windows の短い名前は realpath で実体に直し、
 // 区切り文字と大文字小文字の違いは問わない。書き込み先が守る場所の中か、守る場所を含むディレクトリ（rm -rf の親など）なら止める。
 // 止めたときは記録（hook-common.ts の stateDirOf の下の pre-tool-use-hook.jsonl）に残す。止める回数に上限は設けない。
+// 設定の modes.preToolUseHook（decisions.md「M2 #59」）が off なら何もしない。observe なら判定するが止めず、
+// 止めていたはずのものを記録に残す（decision "observe"）。設定を読めないときは、モードに関係なく、
+// 常に保護するパスだけで判定して止める（いままでどおり）。
 
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
@@ -19,6 +22,8 @@ import {
   ALWAYS_PROTECTED_PATHS,
   CONFIG_FILE,
   configPathInRepo,
+  type Mode,
+  type OkloomConfig,
   REPO_PROTECTED_PATHS,
   readConfigAtRef,
 } from "./config.ts";
@@ -77,8 +82,11 @@ export type PreToolUseEvent = {
   readonly sessionId: string;
   readonly toolName: string;
   readonly toolUseId: string;
-  /** deny：止めた。error：判定の一部ができなかった（設定が読めないなど）。 */
-  readonly decision: "deny" | "error";
+  /**
+   * deny：止めた。error：判定の一部ができなかった（設定が読めないなど）。observe：止めるはずだったが、
+   * 設定のモードが observe なので通した。
+   */
+  readonly decision: "deny" | "error" | "observe";
   readonly hits: readonly PreToolUseHit[];
   /** 止めた、作業役に許さないコマンド（M2 #58）。 */
   readonly commands: readonly BlockedCommand[];
@@ -211,24 +219,43 @@ function addArea(areas: Area[], path: string, label: string): void {
   for (const form of forms) areas.push({ segments: segmentsOf(form), label });
 }
 
-function placesOf(startDir: string, worker: WorkerEnv, env: Env, home: string): Places {
-  const repoRoot = git(startDir, ["rev-parse", "--show-toplevel"]).trim();
+/** 設定をベースのコミットから読む。読めなければ理由。 */
+type LoadedConfig =
+  | { readonly config: OkloomConfig; readonly problem: null }
+  | { readonly config: null; readonly problem: string };
+
+function loadConfig(repoRoot: string, worker: WorkerEnv): LoadedConfig {
+  try {
+    if (worker.baseCommit === "") throw new Error("環境変数 OKLOOM_BASE_COMMIT がありません");
+    const config = readConfigAtRef({
+      repoDir: repoRoot,
+      ref: worker.baseCommit,
+      projectDir: worker.projectDir,
+    });
+    return { config, problem: null };
+  } catch (error) {
+    return { config: null, problem: messageOf(error) };
+  }
+}
+
+function placesOf(
+  repoRoot: string,
+  worker: WorkerEnv,
+  loaded: LoadedConfig,
+  env: Env,
+  home: string,
+): Places {
   const projectPath = configPathInRepo(worker.projectDir).slice(0, -CONFIG_FILE.length);
   const projectRoot = resolve(repoRoot, projectPath === "" ? "." : projectPath);
   const problems: string[] = [];
 
   let patterns: readonly string[] = ALWAYS_PROTECTED_PATHS;
   let patternLabel = `常に保護するパス（${ALWAYS_PROTECTED_PATHS.join("・")}）`;
-  try {
-    if (worker.baseCommit === "") throw new Error("環境変数 OKLOOM_BASE_COMMIT がありません");
-    patterns = readConfigAtRef({
-      repoDir: repoRoot,
-      ref: worker.baseCommit,
-      projectDir: worker.projectDir,
-    }).protectedPaths;
+  if (loaded.config !== null) {
+    patterns = loaded.config.protectedPaths;
     patternLabel = "保護されたパス（.okloom/config.json の protectedPaths と常に保護するパス）";
-  } catch (error) {
-    problems.push(`設定を読めないので、常に保護するパスだけで判定しました: ${messageOf(error)}`);
+  } else {
+    problems.push(`設定を読めないので、常に保護するパスだけで判定しました: ${loaded.problem}`);
   }
 
   const areas: Area[] = [];
@@ -475,10 +502,8 @@ export function runPreToolUseHook(
   const platform = options.platform ?? process.platform;
 
   let worker: WorkerEnv;
-  let toolName: string;
-  let targets: WriteTarget[];
-  let commands: BlockedCommand[];
   let cwd: string;
+  let toolName: string;
   try {
     const parsed = workerEnvOf(env);
     if (parsed === undefined) return {};
@@ -490,20 +515,42 @@ export function runPreToolUseHook(
       throw new Error("hook の入力に tool_name がありません");
     cwd = input.cwd;
     toolName = input.tool_name;
-    const toolInput = isRecord(input.tool_input) ? input.tool_input : {};
-    const analyzed = targetsOf(toolName, toolInput, cwd, env, home, platform);
-    targets = analyzed.targets;
-    commands = blockedCommands(analyzed.commands);
   } catch (error) {
     // 作業役として動いているのに判定できない。通すと守れないので止める。
     return deny(`Okloom の PreToolUse hook が判定できないので止めました: ${messageOf(error)}`);
   }
-  if (targets.length === 0 && commands.length === 0) return {};
 
   const record = input as Record<string, unknown>;
+  let targets: WriteTarget[] = [];
+  let commands: BlockedCommand[] = [];
+  let analysisError: string | null = null;
+  try {
+    const toolInput = isRecord(record.tool_input) ? record.tool_input : {};
+    const analyzed = targetsOf(toolName, toolInput, cwd, env, home, platform);
+    targets = analyzed.targets;
+    commands = blockedCommands(analyzed.commands);
+  } catch (error) {
+    analysisError = `Okloom の PreToolUse hook が判定できないので止めました: ${messageOf(error)}`;
+  }
+  if (analysisError === null && targets.length === 0 && commands.length === 0) return {};
+
+  let repoRoot: string;
+  try {
+    repoRoot = git(env.CLAUDE_PROJECT_DIR || cwd, ["rev-parse", "--show-toplevel"]).trim();
+  } catch (error) {
+    return deny(
+      `Okloom の PreToolUse hook が、守る場所を決められないので止めました: ${messageOf(error)}`,
+    );
+  }
+  // 設定を読めなければ、モードに関係なく止める側で判定する（いままでどおり）
+  const loaded = loadConfig(repoRoot, worker);
+  const mode: Mode = loaded.config?.modes.preToolUseHook ?? "enforce";
+  if (mode === "off") return {};
+
   const event = (
     decision: PreToolUseEvent["decision"],
     hits: readonly PreToolUseHit[],
+    commands: readonly BlockedCommand[],
     problems: readonly string[],
   ): PreToolUseEvent => ({
     time: now().toISOString(),
@@ -516,27 +563,42 @@ export function runPreToolUseHook(
     commands,
     problems,
   });
-
-  let places: Places;
-  try {
-    places = placesOf(env.CLAUDE_PROJECT_DIR || cwd, worker, env, home);
-  } catch (error) {
-    return deny(
-      `Okloom の PreToolUse hook が、守る場所を決められないので止めました: ${messageOf(error)}`,
-    );
-  }
-  const hits = findHits(targets, places);
   const writeRecord = (line: PreToolUseEvent) => {
     try {
-      appendRecord(stateDirOf(places.repoRoot, worker.runId), RECORD_FILE, line);
+      appendRecord(stateDirOf(repoRoot, worker.runId), RECORD_FILE, line);
     } catch {
       // 記録できなくても判定は変えない
     }
   };
+  /** 止める。observe なら止めずに、止めていたはずのものを記録して通す */
+  const stop = (
+    reason: string,
+    hits: readonly PreToolUseHit[],
+    commands: readonly BlockedCommand[],
+    problems: readonly string[],
+  ): PreToolUseOutput => {
+    if (mode === "observe") {
+      writeRecord(event("observe", hits, commands, problems));
+      return {};
+    }
+    if (hits.length > 0 || commands.length > 0)
+      writeRecord(event("deny", hits, commands, problems));
+    return deny(reason);
+  };
+
+  if (analysisError !== null) return stop(analysisError, [], [], [analysisError]);
+
+  let places: Places;
+  try {
+    places = placesOf(repoRoot, worker, loaded, env, home);
+  } catch (error) {
+    const message = `Okloom の PreToolUse hook が、守る場所を決められないので止めました: ${messageOf(error)}`;
+    return stop(message, [], commands, [message]);
+  }
+  const hits = findHits(targets, places);
   if (hits.length === 0 && commands.length === 0) {
-    if (places.problems.length > 0) writeRecord(event("error", hits, places.problems));
+    if (places.problems.length > 0) writeRecord(event("error", hits, commands, places.problems));
     return {};
   }
-  writeRecord(event("deny", hits, places.problems));
-  return deny(denyReason(hits, commands, places.problems));
+  return stop(denyReason(hits, commands, places.problems), hits, commands, places.problems);
 }

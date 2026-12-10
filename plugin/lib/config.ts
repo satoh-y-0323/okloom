@@ -31,6 +31,31 @@ export const ALWAYS_PROTECTED_PATHS: readonly string[] = [".okloom/", ".claude/"
  */
 export const REPO_PROTECTED_PATHS: readonly string[] = [".github/workflows/", ".claude/"];
 
+/**
+ * 検証の段と hook のモード（decisions.md「M2 #59」）。
+ * off：動かさない。observe：動かすが止めず、止めていたはずのものと理由を実行記録に残す。enforce：実際に止める。
+ */
+export const MODES = ["off", "observe", "enforce"] as const;
+export type Mode = (typeof MODES)[number];
+
+/**
+ * モードを選べる段と hook。check：検証ゲートの ①型・lint・テスト。e2e：②E2E と証拠。evaluator：③評価役。
+ * stopHook・preToolUseHook：作業役の hook。設定・未コミット・保護されたパスの確かめ（ゲートの前の段）と setup は
+ * 選べず、常に enforce。
+ */
+export const MODE_TARGETS = ["check", "e2e", "evaluator", "stopHook", "preToolUseHook"] as const;
+export type ModeTarget = (typeof MODE_TARGETS)[number];
+export type VerificationModes = { readonly [K in ModeTarget]: Mode };
+
+/** 既定のモード。すべて enforce（M2 #59 より前の動き）。 */
+export const DEFAULT_MODES: VerificationModes = {
+  check: "enforce",
+  e2e: "enforce",
+  evaluator: "enforce",
+  stopHook: "enforce",
+  preToolUseHook: "enforce",
+};
+
 export type OkloomConfig = {
   /** 設定の形の版。いまは 1 だけ。 */
   readonly version: 1;
@@ -56,6 +81,8 @@ export type OkloomConfig = {
   readonly approval: ApprovalRules | null;
   /** Issue 1 件あたりの費用と時間の上限。書かなければ既定値。 */
   readonly budget: BudgetLimits;
+  /** 検証の段と hook のモード。書かなかったものは enforce。 */
+  readonly modes: VerificationModes;
 };
 
 /**
@@ -105,6 +132,7 @@ const KNOWN_KEYS = [
   "maxFailures",
   "approval",
   "budget",
+  "modes",
 ];
 
 const APPROVAL_KEYS = ["maxChangedFiles", "maxChangedLines", "escalatePaths", "escalateLabels"];
@@ -231,6 +259,7 @@ export function validateConfig(value: unknown): ValidationResult {
   }
   const approval = value.approval === undefined ? null : approvalOf(value.approval, problems);
   const budget = budgetOf(value.budget, problems);
+  const modes = modesOf(value.modes, problems);
 
   if (problems.length > 0) return { ok: false, problems };
   return {
@@ -248,8 +277,32 @@ export function validateConfig(value: unknown): ValidationResult {
       maxFailures,
       approval,
       budget,
+      modes,
     },
   };
+}
+
+/** `modes`（検証の段と hook のモード）を読む。書かなかったものは enforce。 */
+function modesOf(value: unknown, problems: string[]): VerificationModes {
+  const modes: Record<ModeTarget, Mode> = { ...DEFAULT_MODES };
+  if (value === undefined) return modes;
+  if (!isRecord(value)) {
+    problems.push("modes: オブジェクトにしてください");
+    return modes;
+  }
+  problems.push(...unknownKeys(value, MODE_TARGETS, "modes."));
+  for (const target of MODE_TARGETS) {
+    const mode = value[target];
+    if (mode === undefined) continue;
+    if (typeof mode !== "string" || !(MODES as readonly string[]).includes(mode)) {
+      problems.push(
+        `modes.${target}: ${MODES.join("・")} のどれかにしてください（いまの値: ${JSON.stringify(mode)}）`,
+      );
+      continue;
+    }
+    modes[target] = mode as Mode;
+  }
+  return modes;
 }
 
 /** 1 以上の整数か。違えば理由を problems に足して undefined。 */

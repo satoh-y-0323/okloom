@@ -1,12 +1,15 @@
 // Stop hook の判定処理。作業役が終わろうとしたときに、チェックが通っているか・未コミットの変更がないかを確かめ、
 // 満たしていなければ理由を返して作業を続けさせる。止めるのは同じセッションで上限回までで、超えたら通して記録する。
 //
+// 設定の modes.stopHook（decisions.md「M2 #59」）が off なら何もしない。observe なら確かめるが止めず、
+// 止めていたはずの理由を記録に残す（decision "observe"）。設定を読めないときは、モードに関係なく通して記録する。
+//
 // 作業役の見分け方（環境変数）と記録の置き場所は hook-common.ts を参照。
 
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { readConfigAtRef } from "./config.ts";
+import { type OkloomConfig, readConfigAtRef } from "./config.ts";
 import {
   appendRecord,
   type Env,
@@ -39,8 +42,11 @@ export type StopHookEvent = {
   readonly time: string;
   readonly runId: string;
   readonly sessionId: string;
-  /** block：止めた。pass：条件を満たしたので通した。over_limit：満たしていないが上限を超えたので通した。error：判定できずに通した。 */
-  readonly decision: "block" | "pass" | "over_limit" | "error";
+  /**
+   * block：止めた。pass：条件を満たしたので通した。over_limit：満たしていないが上限を超えたので通した。
+   * error：判定できずに通した。observe：満たしていないが、設定のモードが observe なので止めずに通した。
+   */
+  readonly decision: "block" | "pass" | "over_limit" | "error" | "observe";
   /** このセッションで止めた回数（この判定のあと）。 */
   readonly blocks: number;
   readonly maxBlocks: number;
@@ -66,13 +72,21 @@ function tail(text: string): string {
   return trimmed.length <= OUTPUT_TAIL ? trimmed : `…（前略）\n${trimmed.slice(-OUTPUT_TAIL)}`;
 }
 
-/** 作業役に直させることを並べる。空なら終わってよい。 */
-function findProblems(cwd: string, env: Env): string[] {
+/** 設定をベースのコミットから読む。 */
+function loadConfig(cwd: string, env: Env): OkloomConfig {
   const baseCommit = env.OKLOOM_BASE_COMMIT ?? "";
   if (baseCommit === "") throw new Error("環境変数 OKLOOM_BASE_COMMIT がありません");
+  return readConfigAtRef({
+    repoDir: cwd,
+    ref: baseCommit,
+    projectDir: env.OKLOOM_PROJECT_DIR || ".",
+  });
+}
+
+/** 作業役に直させることを並べる。空なら終わってよい。 */
+function findProblems(cwd: string, env: Env, config: OkloomConfig): string[] {
   const projectDir = env.OKLOOM_PROJECT_DIR || ".";
   const repoRoot = git(cwd, ["rev-parse", "--show-toplevel"]).trim();
-  const config = readConfigAtRef({ repoDir: cwd, ref: baseCommit, projectDir });
 
   const problems: string[] = [];
   const status = git(repoRoot, ["status", "--porcelain=v1", "--untracked-files=all"])
@@ -165,8 +179,12 @@ export function runStopHook(input: unknown, options: RunStopHookOptions): StopHo
   };
 
   let problems: string[];
+  let mode: OkloomConfig["modes"]["stopHook"];
   try {
-    problems = findProblems(parsed.cwd, options.env);
+    const config = loadConfig(parsed.cwd, options.env);
+    mode = config.modes.stopHook;
+    if (mode === "off") return {};
+    problems = findProblems(parsed.cwd, options.env, config);
   } catch (error) {
     // 設定が読めないなど、作業役には直せない。止めても詰まるだけなので通し、記録する。
     const message = messageOf(error);
@@ -176,6 +194,10 @@ export function runStopHook(input: unknown, options: RunStopHookOptions): StopHo
 
   if (problems.length === 0) {
     record({ decision: "pass", blocks: blocksBefore, problems });
+    return {};
+  }
+  if (mode === "observe") {
+    record({ decision: "observe", blocks: blocksBefore, problems });
     return {};
   }
   if (blocksBefore >= maxBlocks) {

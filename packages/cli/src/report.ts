@@ -17,6 +17,7 @@ import {
   type MergeRoundRecord,
   totalCostUsd,
 } from "./records.ts";
+import { formatVerificationSection, type VerificationRecord } from "./verification.ts";
 
 /** PR の本文の上限。GitHub の上限（65,536 文字）より少し小さくする */
 export const PR_BODY_MAX_CHARS = 60_000;
@@ -60,7 +61,9 @@ function gateCell(attempt: AttemptRecord): string {
 
 function evaluatorCell(attempt: AttemptRecord): string {
   if (attempt.evaluator === null) return "—";
-  return attempt.evaluator.status === "pass" ? "合格" : `不合格（${attempt.evaluator.status}）`;
+  if (attempt.evaluator.status === "pass") return "合格";
+  const observed = attempt.observed.some((o) => o.target === "evaluator");
+  return `不合格（${attempt.evaluator.status}）${observed ? "：observe なので止めず" : ""}`;
 }
 
 /** 各回の結果の表 */
@@ -68,8 +71,13 @@ export function formatAttemptsTable(attempts: readonly AttemptRecord[]): string 
   const lines = ["| 回 | 作業役 | ①② 検証ゲート | ③ 評価役 | 結果 |", "|---|---|---|---|---|"];
   for (const a of attempts) {
     const worker = a.worker.outcome === "ok" ? "完了" : `失敗（${a.worker.outcome}）`;
+    const gateObserved = a.observed.filter((o) => o.target !== "evaluator").map((o) => o.kind);
+    const gate =
+      gateObserved.length === 0
+        ? gateCell(a)
+        : `${gateCell(a)}（observe で止めず：${gateObserved.join("、")}）`;
     lines.push(
-      `| ${a.attempt} | ${worker} \`${a.headCommit.slice(0, 7)}\` | ${cell(gateCell(a))} | ${cell(evaluatorCell(a))} | ${OUTCOME_LABELS[a.outcome]} |`,
+      `| ${a.attempt} | ${worker} \`${a.headCommit.slice(0, 7)}\` | ${cell(gate)} | ${cell(evaluatorCell(a))} | ${OUTCOME_LABELS[a.outcome]} |`,
     );
   }
   return lines.join("\n");
@@ -86,8 +94,10 @@ export type PullRequestInput = {
   readonly attempts: readonly AttemptRecord[];
   /** 合格した回の ①② の結果 */
   readonly gate: GateResult;
-  /** 合格した回の ③ の結果 */
-  readonly evaluation: EvaluationResult;
+  /** 合格した回の ③ の結果。評価役が off なら null */
+  readonly evaluation: EvaluationResult | null;
+  /** 検証の記録（verification.ts）。PR の本文に機械で読める形で載せる */
+  readonly verification: VerificationRecord;
   /** 合格した回の作業役の最後の応答 */
   readonly workerSummary: string;
   /** ベースからのコミット（古い順）。`<ID> <題名>` */
@@ -107,7 +117,8 @@ export function pullRequestTitle(issue: {
 
 /** 合格したときの PR の本文。PR テンプレートの見出しに沿う */
 export function formatPullRequestBody(input: PullRequestInput): string {
-  const { gate, evaluation, attempts } = input;
+  const { gate, evaluation, attempts, verification } = input;
+  const { modes } = verification;
   const checks = gate.commands.filter((run) => run.stage === "check").map((run) => run.command);
   const e2e = gate.commands.filter((run) => run.stage === "e2e").map((run) => run.command);
   const code = (items: readonly string[]): string =>
@@ -138,9 +149,11 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     "",
     "## 何で検証したか（証拠）",
     "",
-    `- E2E：${code(e2e)} を Okloom が動かして合格。証拠 ${gate.evidence.length} 件（下の「検証ゲート」の表）`,
-    `- テスト：${code(checks)} を Okloom が動かして合格`,
-    `- その他：独立した評価役が完了条件ごとに判定して合格（下の「評価役」の表）。${attempts.length} 回目で合格`,
+    `- E2E：${stageLine(modes.e2e, verification.methods.includes("e2e"), `${code(e2e)} を Okloom が動かして`, `。証拠 ${gate.evidence.length} 件（下の「検証ゲート」の表）`)}`,
+    `- テスト：${stageLine(modes.check, verification.methods.includes("tests"), `${code(checks)} を Okloom が動かして`, "")}`,
+    `- その他：${stageLine(modes.evaluator, verification.methods.includes("evaluator"), "独立した評価役が完了条件ごとに判定して", "（下の「評価役」の表）")}。${attempts.length} 回目で合格`,
+    "",
+    formatVerificationSection(verification),
     "",
     formatApprovalReport(input.approval),
     "",
@@ -167,13 +180,23 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     "",
     `Okloom が作成しました（実行 ID \`${input.runId}\`）。`,
   ];
-  const evaluationText = formatEvaluationReport(evaluation);
+  const evaluationText =
+    evaluation === null
+      ? "### 評価役：動かしていません（設定の modes.evaluator が off）"
+      : formatEvaluationReport(evaluation);
   const fixed = [...head, ...tail].join("\n").length + evaluationText.length + 4;
   const gateText = formatGateReport(gate, Math.max(2_000, PR_BODY_MAX_CHARS - fixed - 200));
   const body = [...head, gateText, "", evaluationText, ...tail].join("\n");
   return body.length > PR_BODY_MAX_CHARS
     ? `${body.slice(0, PR_BODY_MAX_CHARS - 40)}\n\n…（上限を超えたので以下省略）`
     : body;
+}
+
+/** 「何で検証したか」の 1 行。モードと、動かして合格したかで書き分ける */
+function stageLine(mode: string, passed: boolean, what: string, after: string): string {
+  if (mode === "off") return "動かしていません（設定の modes で off）";
+  if (passed) return `${what}合格${mode === "observe" ? "（observe）" : ""}${after}`;
+  return `${what}落ちましたが、observe なので止めませんでした${after}`;
 }
 
 export type HandOffInput = {

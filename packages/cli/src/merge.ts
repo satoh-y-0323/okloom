@@ -334,6 +334,11 @@ export type AutoMergeOptions = {
   readonly runDir: string;
   /** 最初の判定の ② の結果。ベースが動いておらず ①② を回し直さないときに、承認判定に使う */
   readonly e2e: { readonly passedCommands: number; readonly evidenceFiles: number };
+  /**
+   * 検証の記録のトレーラー（verification.ts の formatVerificationTrailers。`Okloom-Run` を含む）。
+   * squash でできるコミットの本文に書く
+   */
+  readonly trailers: string;
   readonly env: NodeJS.ProcessEnv;
   readonly github: GitHub;
   readonly output: Output;
@@ -505,6 +510,7 @@ async function mergeRounds(
         issueLabels: github.issueLabels(options.issueNumber),
         issueEdit: readIssueEdit(github, options.issueNumber, options.issueDigest),
         e2e,
+        modes: config.modes,
       });
       if (!approval.autoMerge) {
         record({ base, commit, gate: gateSummary, approval, outcome: "escalated" });
@@ -575,7 +581,7 @@ async function mergeRounds(
           // 5. マージする（PR の head が判定したコミットでなければ GitHub が断る）
           github.mergePullRequest(pullRequest, {
             headCommit: commit,
-            body: `Okloom が自動マージしました（Issue #${options.issueNumber}）。\n\nOkloom-Run: ${options.runId}\n`,
+            body: `Okloom が自動マージしました（Issue #${options.issueNumber}）。\n\n${options.trailers}\n`,
           });
           record({ base, commit, gate: gateSummary, approval, outcome: "merged" });
           let mergeCommit: string | null = null;

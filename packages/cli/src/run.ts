@@ -8,7 +8,8 @@
  *    評価役には、権限を確かめたときに読んだ題名と本文を渡す
  * 3. 取り込み中の印を付け、ベースのコミットから新しいブランチと worktree を作る
  * 4. 作業役を `claude -p` で起動し、終わるまで待つ。作業役はコミットまで行う
- * 5. 検証ゲート ①②（gate.ts）、合格なら ③ 評価役（evaluator.ts）で判定する
+ * 5. 検証ゲート ①②（gate.ts）、合格なら ③ 評価役（evaluator.ts）で判定する。段ごとのモード（設定の modes。
+ *    off・observe・enforce）に従い、observe の段で落ちたものは止めずに試行の記録（observed）に残す
  * 6. 不合格なら、落ちた理由を渡して同じ worktree で作業役を新しく起動し直す（4 に戻る）。
  *    不合格が設定の maxFailures 回に達したか、作業役には直せない理由で止まったら、各回の理由を
  *    Issue にコメントして人に回す
@@ -16,7 +17,7 @@
  *    プロンプトにも書く。作業役・ゲート・評価役の前に残りを確かめ、足りなければ人に回す
  * 7. 合格したら、Issue を読み直して取り込んだ後に変わっていないかを確かめ、承認判定（approval.ts）で
  *    自動マージしてよいか人に回すかを決め、判定したコミットを
- *    push して、判定と根拠を本文に載せた PR を作る。人に回すなら PR にラベルを付ける。取り込み中の印を外す
+ *    push して、判定と根拠と検証の記録（verification.ts のトレーラー）を本文に載せた PR を作る。人に回すなら PR にラベルを付ける。取り込み中の印を外す
  * 8. 自動マージしてよい PR は、1 件ずつ、最新のベースと合わせて ①② をもう一度回してからマージし、
  *    マージ後のベースブランチでも ①② を回す（merge.ts）。`--no-merge` なら PR を作るところで止める
  */
@@ -24,7 +25,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { judgeApproval, parseNumstat } from "./approval.ts";
 import {
@@ -36,7 +37,7 @@ import {
 } from "./budget.ts";
 import { type ClaudeRun, runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
-import { ConfigError, type OkloomConfig, readConfigAtRef } from "./config.ts";
+import { ConfigError, type ModeTarget, type OkloomConfig, readConfigAtRef } from "./config.ts";
 import {
   DEFAULT_EVALUATOR_TIMEOUT_MS,
   type EvaluationResult,
@@ -70,6 +71,7 @@ import {
   RUN_RECORD_VERSION,
   type RunRecord,
   type RunStatus,
+  readRunRecords,
   runsDirOf,
   writeRunRecord,
 } from "./records.ts";
@@ -84,6 +86,14 @@ import {
   readPermissions,
   untrustedIssueComment,
 } from "./trust.ts";
+import {
+  formatVerificationTrailers,
+  type Observation,
+  observationsOf,
+  observedTargets,
+  type VerificationRecord,
+  verificationMethodsOf,
+} from "./verification.ts";
 
 /** 作業役のエージェント定義（プラグイン okloom の agents/worker.md） */
 export const WORKER_AGENT = "okloom:worker";
@@ -117,6 +127,9 @@ PR には承認判定（設定の approval の規則で、自動マージして�
 不合格なら理由を渡して直させ、設定の maxFailures 回（既定 3）不合格なら Issue を人に回す。
 Issue 1 件あたりの費用と時間の上限（設定の budget。既定 $5・60 分）を試行をまたいで数え、
 残りを作業役・評価役の起動の上限にする。上限に達したら、次の起動をせずに Issue を人に回す。
+設定の modes で、①②③ と hook ごとに off・observe・enforce を選べる（既定は enforce）。observe の
+段は落ちても止めずに実行記録に残す。enforce でない段があれば、PR は自動マージせずに人に回す。
+PR の本文（と自動マージのコミット）には、検証の記録（Okloom-Verified-By などの行）を残す。
 
 終了コード: 0 = PR を作った（マージした・人に回した PR を含む）、または取り込む Issue がない。
             1 = Issue を人に回した、マージ後のベースブランチの検証で落ちた、または失敗した
@@ -225,8 +238,11 @@ class RunLog {
     writeRunRecord(this.#dir, this.#record);
   }
 
-  addAttempt(attempt: AttemptRecord): void {
-    this.update({ attempts: [...this.#record.attempts, attempt] });
+  /** observed を省けば空（observe で止めなかったものがない） */
+  addAttempt(
+    attempt: Omit<AttemptRecord, "observed"> & Partial<Pick<AttemptRecord, "observed">>,
+  ): void {
+    this.update({ attempts: [...this.#record.attempts, { observed: [], ...attempt }] });
   }
 }
 
@@ -374,6 +390,8 @@ async function execute(
       maxDurationMs: config.budget.maxMinutes * 60_000,
       exceeded: null,
     },
+    modes: config.modes,
+    verification: null,
   });
   // 時間は実行を始めたとき（run.json の startedAt）から数える（decisions.md M2 #55）
   const budget = new Budget(config.budget, Date.parse(log.record.startedAt));
@@ -611,6 +629,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
         evaluator: null,
         outcome: fixable ? "gate_failed" : "blocked",
         feedback,
+        observed: observationsOf(gate, null, "enforce"),
       });
       output.stdout(
         `${attempt} 回目：検証ゲートの「${STAGE_LABELS[gate.failure.stage]}」で不合格（${gate.failure.kind}）\n`,
@@ -622,36 +641,42 @@ async function attemptLoop(context: LoopContext): Promise<number> {
       }
       failures.push({ attempt, stage: "gate", feedback });
     } else {
-      // ③ 評価役
-      const beforeEvaluator = stopIfExceeded(
-        blocked(gateSummary, null, "費用か時間の上限に達したので、評価役を起動しませんでした。"),
-      );
-      if (beforeEvaluator !== undefined) return beforeEvaluator;
-      const evaluatorDir = `evaluator-${attempt}`;
-      const evaluatorBudget = budget.status();
-      const evaluatorLimits = launchLimits(evaluatorBudget, DEFAULT_EVALUATOR_TIMEOUT_MS);
-      const evaluation = await evaluate({
-        issue,
-        sections,
-        worktreeDir: worktree,
-        baseRef: baseCommit,
-        projectDir,
-        gate,
-        outDir: join(runDir, evaluatorDir),
-        env,
-        timeoutMs: evaluatorLimits.timeoutMs,
-        maxBudgetUsd: evaluatorLimits.maxBudgetUsd,
-        budget: formatBudgetSection(evaluatorBudget, evaluatorLimits),
-      });
-      budget.add(evaluation.costUsd);
-      const evaluatorSummary: AttemptRecord["evaluator"] = {
-        dir: evaluatorDir,
-        status: evaluation.status,
-        reason: evaluation.reason,
-        durationMs: evaluation.durationMs,
-        costUsd: evaluation.costUsd,
-      };
-      if (evaluation.passed) {
+      // ③ 評価役。off なら起動しない（decisions.md M2 #59）
+      const evaluatorMode = config.modes.evaluator;
+      let evaluation: EvaluationResult | null = null;
+      let evaluatorSummary: AttemptRecord["evaluator"] = null;
+      if (evaluatorMode !== "off") {
+        const beforeEvaluator = stopIfExceeded(
+          blocked(gateSummary, null, "費用か時間の上限に達したので、評価役を起動しませんでした。"),
+        );
+        if (beforeEvaluator !== undefined) return beforeEvaluator;
+        const evaluatorDir = `evaluator-${attempt}`;
+        const evaluatorBudget = budget.status();
+        const evaluatorLimits = launchLimits(evaluatorBudget, DEFAULT_EVALUATOR_TIMEOUT_MS);
+        evaluation = await evaluate({
+          issue,
+          sections,
+          worktreeDir: worktree,
+          baseRef: baseCommit,
+          projectDir,
+          gate,
+          outDir: join(runDir, evaluatorDir),
+          env,
+          timeoutMs: evaluatorLimits.timeoutMs,
+          maxBudgetUsd: evaluatorLimits.maxBudgetUsd,
+          budget: formatBudgetSection(evaluatorBudget, evaluatorLimits),
+        });
+        budget.add(evaluation.costUsd);
+        evaluatorSummary = {
+          dir: evaluatorDir,
+          status: evaluation.status,
+          reason: evaluation.reason,
+          durationMs: evaluation.durationMs,
+          costUsd: evaluation.costUsd,
+        };
+      }
+      const observed = observationsOf(gate, evaluation, evaluatorMode);
+      if (evaluation === null || evaluation.passed || evaluatorMode === "observe") {
         log.addAttempt({
           attempt,
           ...timing(),
@@ -661,8 +686,11 @@ async function attemptLoop(context: LoopContext): Promise<number> {
           evaluator: evaluatorSummary,
           outcome: "passed",
           feedback: null,
+          observed,
         });
-        output.stdout(`${attempt} 回目：検証ゲートと評価役に合格しました\n`);
+        output.stdout(
+          `${attempt} 回目：${evaluation === null ? "検証ゲートに合格しました（評価役は off）" : "検証ゲートと評価役に合格しました"}${observed.length === 0 ? "" : `。observe で止めなかったもの：${observed.map((o) => `${o.target}（${o.kind}）`).join("、")}`}\n`,
+        );
         return await openPullRequest({
           config,
           projectDir,
@@ -679,6 +707,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
           headCommit,
           gate,
           evaluation,
+          observed,
           workerSummary: result.output.result,
           finish,
           handOff,
@@ -696,6 +725,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
           evaluator: evaluatorSummary,
           outcome: fixable ? "evaluator_failed" : "blocked",
           feedback,
+          observed,
         });
       if (!fixable) {
         // 渡した上限で評価役が止まったなら、上限に達したとして人に回す
@@ -737,7 +767,10 @@ type PullRequestContext = {
   readonly runDir: string;
   readonly headCommit: string;
   readonly gate: GateResult;
-  readonly evaluation: EvaluationResult;
+  /** 評価役が off なら null */
+  readonly evaluation: EvaluationResult | null;
+  /** 合格した回で、observe の段が止めなかったもの */
+  readonly observed: readonly Observation[];
   readonly workerSummary: string;
   readonly finish: (status: Exclude<RunStatus, "running">, reason: string | null) => void;
   readonly handOff: (headline: string, pushed?: boolean) => number;
@@ -766,8 +799,27 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     // 取り込んだ後に Issue が書き換えられていれば人に回す（decisions.md M2 #58）
     issueEdit: readIssueEdit(github, summary.issue.number, context.issueDigest),
     e2e,
+    modes: context.config.modes,
   });
-  log.update({ approval });
+  // 検証の記録（decisions.md M2 #59）。hook が observe で止めなかったものは、この実行の hook の記録から読む
+  const hooks = readRunRecords(dirname(runDir), [summary.runId]).runs[0];
+  const hookObserved: { target: ModeTarget }[] = [];
+  if (hooks?.stopHook.some((line) => line.decision === "observe")) {
+    hookObserved.push({ target: "stopHook" });
+  }
+  if (hooks?.preToolUseHook.some((line) => line.decision === "observe")) {
+    hookObserved.push({ target: "preToolUseHook" });
+  }
+  const verification: VerificationRecord = {
+    runId: summary.runId,
+    methods: verificationMethodsOf(gate, context.evaluation),
+    modes: context.config.modes,
+    observed: observedTargets([...context.observed, ...hookObserved]),
+  };
+  log.update({
+    approval,
+    verification: { methods: verification.methods, observed: verification.observed },
+  });
   output.stdout(
     approval.autoMerge
       ? "承認判定：自動マージしてよい\n"
@@ -783,6 +835,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     commits: commits === "" ? [] : commits.split("\n"),
     changedFiles: changes.map((change) => change.path),
     approval,
+    verification,
   });
   writeFileSync(join(runDir, PR_BODY_FILE), body);
 
@@ -826,6 +879,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       pullRequest,
       runDir,
       e2e,
+      trailers: formatVerificationTrailers(verification),
       env: context.env,
       github,
       output,
