@@ -70,6 +70,7 @@ function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
       changedLines: 30,
     },
     merge: null,
+    budget: { maxCostUsd: 5, maxDurationMs: 3_600_000, exceeded: null },
     ...change,
   };
 }
@@ -206,6 +207,28 @@ test("自動マージの記録（merge）を読む。足す前の版 3 の記録
   const parsed = parseRunRecord(old);
   assert.equal(parsed.ok, true);
   if (parsed.ok) assert.equal(parsed.value.merge, null);
+});
+
+test("費用と時間の上限（budget）を読む。足す前の版 3 の記録は、budget を null として読む", () => {
+  const exceeded = runRecord("r", {
+    status: "needs_human",
+    reason: "上限",
+    pullRequest: null,
+    approval: null,
+    budget: { maxCostUsd: 2, maxDurationMs: 60_000, exceeded: "cost" },
+  });
+  assert.deepEqual(parseRunRecord(exceeded), { ok: true, value: exceeded });
+  const { budget: _, ...old } = runRecord("r");
+  const parsed = parseRunRecord(old);
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) assert.equal(parsed.value.budget, null);
+  for (const budget of [
+    { maxCostUsd: 0, maxDurationMs: 60_000, exceeded: null },
+    { maxCostUsd: 1, maxDurationMs: 60_000, exceeded: "tokens" },
+    { maxCostUsd: 1, exceeded: null },
+  ]) {
+    assert.equal(parseRunRecord({ ...runRecord("r"), budget }).ok, false, JSON.stringify(budget));
+  }
 });
 
 test("知らない項目は無視して読む（同じ版のうちに項目を足せる）", () => {

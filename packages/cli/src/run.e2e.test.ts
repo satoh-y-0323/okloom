@@ -3,6 +3,7 @@
  * 検証ゲート ①② → 評価役 ③ → やり直し → push と PR の作成（または人に回す）までを通す。
  * GitHub は偽の gh（状態は JSON ファイル）、claude は偽の claude に差し替え、リモートは一時ディレクトリの
  * bare リポジトリにする。本物の GitHub と claude には触れない。検証ゲートのコマンドは本当に動かす。
+ * 費用と時間の上限（budget.ts）は、上限を小さくした別のプロジェクト（tight-cost・tight-time）で確かめる。
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -72,6 +73,21 @@ if (value === "e2e-broken") {
 }
 `;
 
+// 費用と時間の上限を確かめるプロジェクト。ほかは app と同じ
+const tightConfigs = {
+  "tight-cost": {
+    ...config,
+    issueLabels: ["okloom", "example:tight-cost"],
+    budget: { maxCostUsd: 1 },
+  },
+  // 0.2 分 = 12 秒。作業役を起動するまでの準備（Windows の CI で数秒）より十分に長くする
+  "tight-time": {
+    ...config,
+    issueLabels: ["okloom", "example:tight-time"],
+    budget: { maxMinutes: 0.2 },
+  },
+};
+
 const goodBody = (goal: string): string =>
   `### ゴール\n\n${goal}\n\n### 理由\n\n使う人がいるため\n\n### 完了条件\n\n- src/value.txt が ok になっている\n\n### 参考\n\n_No response_`;
 
@@ -91,6 +107,15 @@ write(seed, {
   "app/e2e.mjs": E2E,
   "app/src/value.txt": "base\n",
 });
+for (const [project, projectConfig] of Object.entries(tightConfigs)) {
+  write(seed, {
+    [`${project}/.okloom/config.json`]: `${JSON.stringify(projectConfig, null, 2)}\n`,
+    [`${project}/.gitignore`]: "evidence/\n",
+    [`${project}/check.mjs`]: CHECK,
+    [`${project}/e2e.mjs`]: E2E,
+    [`${project}/src/value.txt`]: "base\n",
+  });
+}
 git(["add", "-A"], seed);
 git(["commit", "--quiet", "-m", "init"], seed);
 git(["clone", "--quiet", "--bare", seed, remote], workDir);
@@ -151,6 +176,7 @@ function scenario(
   issues: FakeGhIssue[],
   runs: FakeRun[],
   extra: Pick<FakeGhState, "permissions" | "issueEdits"> = {},
+  project = "app",
 ) {
   const dir = join(workDir, name);
   mkdirSync(dir, { recursive: true });
@@ -182,7 +208,7 @@ function scenario(
         : [],
     run: (...args: string[]) =>
       spawnSync(process.execPath, [entry, "run", ...args], {
-        cwd: join(user, "app"),
+        cwd: join(user, project),
         encoding: "utf8",
         env: {
           ...baseEnv,
@@ -280,6 +306,11 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   );
   assert.doesNotMatch(workerCall.prompt, /## やり直し/);
   assert.equal(evaluatorCall.env.OKLOOM_RUN_ID, undefined);
+  // 費用と時間の上限（既定 $5・60 分）：残りを起動の上限とプロンプトで渡す
+  assert.equal(argOf(workerCall, "--max-budget-usd"), "5");
+  assert.match(workerCall.prompt, /## 予算[\s\S]*上限 \$5\.00、これまでに使った額 \$0\.00/);
+  assert.equal(argOf(evaluatorCall, "--max-budget-usd"), "4.5");
+  assert.match(evaluatorCall.prompt, /## 予算[\s\S]*これまでに使った額 \$0\.50、残り \$4\.50/);
 
   // 実行記録は git の共通ディレクトリの下（worktree の外、git の管理外）に 1 か所にまとまり、版 3 として読める
   const runDir = runDirOf(result.stdout);
@@ -303,6 +334,7 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.equal(attempt.outcome, "passed");
   assert.equal(attempt.worker.costUsd, 0.5);
   assert.equal(attempt.evaluator?.costUsd, 0.25);
+  assert.deepEqual(summary.budget, { maxCostUsd: 5, maxDurationMs: 3_600_000, exceeded: null });
   assert.ok(attempt.worker.durationMs >= 0 && attempt.durationMs >= attempt.worker.durationMs);
   assert.ok(attempt.gate !== null && attempt.gate.durationMs > 0);
   assert.equal(summary.commits.length, 1);
@@ -537,6 +569,116 @@ test("作業役が環境のせいで動けなければ Issue を戻し、claude 
   assert.match(runs[0]?.run.reason ?? "", /not_logged_in/);
   assert.match(runs[1]?.run.reason ?? "", /作業役が 1 回目で終わりませんでした/);
   assert.equal(runs[1]?.run.attempts[0]?.outcome, "worker_failed");
+});
+
+/** 呼び出しの引数から、オプションの値を読む */
+function argOf(call: FakeCall | undefined, name: string): string | undefined {
+  const args = call?.args ?? [];
+  const index = args.indexOf(name);
+  return index === -1 ? undefined : args[index + 1];
+}
+
+// M2 #55 費用と時間の上限
+test("費用：残りを --max-budget-usd とプロンプトで渡し、合計が上限に達したら次の起動をせずに人に回す", () => {
+  const tightIssue = (number: number, title: string) =>
+    issueOf(number, title, ["okloom", "example:tight-cost"]);
+  // 1 件目：1 回目の作業役が上限を超えて使ったので、検証ゲートも 2 回目の作業役も動かさない
+  const overshoot = scenario(
+    "budget-overshoot",
+    [tightIssue(30, "value を ok にする（使いすぎる）")],
+    [
+      {
+        ...worker("broken", ["## 予算", "上限 $1.00、これまでに使った額 $0.00", "残り $1.00"]),
+        costUsd: 1.2,
+      },
+    ],
+    {},
+    "tight-cost",
+  );
+  const first = overshoot.run("--no-merge");
+  assert.equal(first.status, 1, first.stdout);
+  assert.equal(overshoot.calls().length, 1);
+  assert.equal(argOf(overshoot.calls()[0], "--max-budget-usd"), "1");
+  assert.deepEqual(overshoot.issue(30)?.labels, [
+    "okloom",
+    "example:tight-cost",
+    "okloom:needs-human",
+  ]);
+  const firstComment = overshoot.issue(30)?.comments?.[0] ?? "";
+  assert.match(
+    firstComment,
+    /費用の上限（\$1\.00）に達したので、次の起動をせずに止めました。使った額は \$1\.20/,
+  );
+  assert.match(firstComment, /claude の費用（claude が返した値の合計）: \$1\.20/);
+  const firstRun = JSON.parse(readFileSync(join(runDirOf(first.stderr), "run.json"), "utf8"));
+  assert.equal(firstRun.status, "needs_human");
+  assert.match(firstRun.reason, /費用の上限/);
+  assert.deepEqual(firstRun.budget, { maxCostUsd: 1, maxDurationMs: 3_600_000, exceeded: "cost" });
+  assert.equal(firstRun.attempts.length, 1);
+  assert.equal(firstRun.attempts[0].outcome, "blocked");
+  assert.equal(firstRun.attempts[0].gate, null);
+  assert.match(firstRun.attempts[0].feedback, /検証ゲートを動かしませんでした/);
+
+  // 2 件目：2 回目の作業役が、渡した残り（--max-budget-usd）で止まる
+  const stopped = scenario(
+    "budget-stopped",
+    [tightIssue(31, "value を ok にする（途中で止まる）")],
+    [
+      { ...worker("broken"), costUsd: 0.4 },
+      {
+        expect: { promptIncludes: ["## やり直し（2 回目）", "使った額 $0.40", "残り $0.60"] },
+        subtype: "error_max_budget_usd",
+        errors: ["Reached maximum budget ($0.6)"],
+        costUsd: 0.61,
+      },
+    ],
+    {},
+    "tight-cost",
+  );
+  const second = stopped.run("--no-merge");
+  assert.equal(second.status, 1, second.stdout);
+  assert.equal(stopped.calls().length, 2);
+  assert.equal(argOf(stopped.calls()[1], "--max-budget-usd"), "0.6");
+  const secondComment = stopped.issue(31)?.comments?.[0] ?? "";
+  assert.match(secondComment, /費用の上限（\$1\.00）に達した[\s\S]*使った額は \$1\.01/);
+  assert.match(secondComment, /error_max_budget_usd/);
+  const secondRun = JSON.parse(readFileSync(join(runDirOf(second.stderr), "run.json"), "utf8"));
+  assert.equal(secondRun.budget.exceeded, "cost");
+  assert.deepEqual(
+    secondRun.attempts.map((a: { outcome: string; worker: { costUsd: number } }) => [
+      a.outcome,
+      a.worker.costUsd,
+    ]),
+    [
+      ["gate_failed", 0.4],
+      ["worker_failed", 0.61],
+    ],
+  );
+  assert.equal(stopped.state().pullRequests, undefined);
+});
+
+test("時間：残りの時間で作業役を止め、Issue を人に回す", () => {
+  const s = scenario(
+    "budget-time",
+    [issueOf(32, "value を ok にする（時間がかかる）", ["okloom", "example:tight-time"])],
+    [{ ...worker("ok", ["## 予算", "時間：上限 12 秒"]), delayMs: 60_000 }],
+    {},
+    "tight-time",
+  );
+  const started = Date.now();
+  const result = s.run("--no-merge");
+  // 作業役の時間の上限（60 分）ではなく、Issue の残り（12 秒から準備の時間を引いたもの）で止まる
+  assert.ok(Date.now() - started < 50_000, String(Date.now() - started));
+  assert.equal(result.status, 1, result.stdout);
+  assert.equal(s.calls().length, 1);
+  assert.equal(argOf(s.calls()[0], "--max-budget-usd"), "5");
+  const comment = s.issue(32)?.comments?.[0] ?? "";
+  assert.match(comment, /時間の上限（12 秒）に達したので、次の起動をせずに止めました/);
+  assert.match(comment, /費用を返さずに終わった起動が 1 回/);
+  const summary = JSON.parse(readFileSync(join(runDirOf(result.stderr), "run.json"), "utf8"));
+  assert.deepEqual(summary.budget, { maxCostUsd: 5, maxDurationMs: 12_000, exceeded: "time" });
+  assert.equal(summary.attempts[0].worker.outcome, "timeout");
+  assert.equal(summary.attempts[0].worker.costUsd, null);
 });
 
 // M2 #58 入力の安全対策。URL は実在しない example.invalid の目印にする

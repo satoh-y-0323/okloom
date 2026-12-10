@@ -12,6 +12,8 @@
  * 6. 不合格なら、落ちた理由を渡して同じ worktree で作業役を新しく起動し直す（4 に戻る）。
  *    不合格が設定の maxFailures 回に達したか、作業役には直せない理由で止まったら、各回の理由を
  *    Issue にコメントして人に回す
+ *    作業役・評価役の起動には、Issue 1 件あたりの費用と時間の残り（budget.ts）を上限として渡し、
+ *    プロンプトにも書く。作業役・ゲート・評価役の前に残りを確かめ、足りなければ人に回す
  * 7. 合格したら、Issue を読み直して取り込んだ後に変わっていないかを確かめ、承認判定（approval.ts）で
  *    自動マージしてよいか人に回すかを決め、判定したコミットを
  *    push して、判定と根拠を本文に載せた PR を作る。人に回すなら PR にラベルを付ける。取り込み中の印を外す
@@ -25,10 +27,22 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 import { judgeApproval, parseNumstat } from "./approval.ts";
+import {
+  Budget,
+  exceededBy,
+  formatBudgetSection,
+  formatExceededHeadline,
+  launchLimits,
+} from "./budget.ts";
 import { type ClaudeRun, runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { ConfigError, type OkloomConfig, readConfigAtRef } from "./config.ts";
-import { type EvaluationResult, evaluate, formatEvaluationFeedback } from "./evaluator.ts";
+import {
+  DEFAULT_EVALUATOR_TIMEOUT_MS,
+  type EvaluationResult,
+  evaluate,
+  formatEvaluationFeedback,
+} from "./evaluator.ts";
 import {
   formatGateFeedback,
   type GateFailureKind,
@@ -101,6 +115,8 @@ PR には承認判定（設定の approval の規則で、自動マージして�
 マージ後のベースブランチでも ①② を回し、落ちたら Issue を作って知らせる。
 合格した後に人が自動マージを止めるには、PR に ${LABEL_NEEDS_REVIEW} を付ける。
 不合格なら理由を渡して直させ、設定の maxFailures 回（既定 3）不合格なら Issue を人に回す。
+Issue 1 件あたりの費用と時間の上限（設定の budget。既定 $5・60 分）を試行をまたいで数え、
+残りを作業役・評価役の起動の上限にする。上限に達したら、次の起動をせずに Issue を人に回す。
 
 終了コード: 0 = PR を作った（マージした・人に回した PR を含む）、または取り込む Issue がない。
             1 = Issue を人に回した、マージ後のベースブランチの検証で落ちた、または失敗した
@@ -353,7 +369,14 @@ async function execute(
     pullRequest: null,
     approval: null,
     merge: null,
+    budget: {
+      maxCostUsd: config.budget.maxCostUsd,
+      maxDurationMs: config.budget.maxMinutes * 60_000,
+      exceeded: null,
+    },
   });
+  // 時間は実行を始めたとき（run.json の startedAt）から数える（decisions.md M2 #55）
+  const budget = new Budget(config.budget, Date.parse(log.record.startedAt));
 
   const finish = (status: Exclude<RunStatus, "running">, reason: string | null): void => {
     let commits: string[] = [];
@@ -405,6 +428,7 @@ async function execute(
       handOff,
       merge: options.merge,
       timing,
+      budget,
     });
   } catch (error) {
     // ランナー自身の失敗（git・gh など）。結末を記録に残してから、呼ぶ側に返す
@@ -434,17 +458,30 @@ type LoopContext = {
   readonly handOff: (headline: string, pushed?: boolean) => number;
   readonly merge: boolean;
   readonly timing: MergeTiming;
+  readonly budget: Budget;
 };
 
 /** 作業役 → ①② → ③ を、合格するか人に回すまで繰り返す */
 async function attemptLoop(context: LoopContext): Promise<number> {
   const { issue, sections, config, projectDir, baseCommit, branch, worktree, runDir, env } =
     context;
-  const { github, output, log, finish, handOff } = context;
+  const { github, output, log, finish, handOff, budget } = context;
   const runId = log.record.runId;
   const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
   const failures: PreviousFailure[] = [];
+  /** 費用か時間の上限に達していれば、記録に残して人に回す。達していなければ undefined */
+  const stopIfExceeded = (record?: () => void): number | undefined => {
+    const status = budget.status();
+    const exceeded = exceededBy(status);
+    if (exceeded === null) return undefined;
+    record?.();
+    const { budget: limits } = log.record;
+    if (limits !== null) log.update({ budget: { ...limits, exceeded } });
+    return handOff(formatExceededHeadline(exceeded, status));
+  };
   for (let attempt = 1; ; attempt++) {
+    const beforeWorker = stopIfExceeded();
+    if (beforeWorker !== undefined) return beforeWorker;
     const attemptStartedAt = new Date();
     const timing = (): Pick<AttemptRecord, "startedAt" | "finishedAt" | "durationMs"> => {
       const now = new Date();
@@ -456,6 +493,8 @@ async function attemptLoop(context: LoopContext): Promise<number> {
     };
     output.stdout(`${attempt} 回目：作業役を起動します\n`);
     const recordName = `worker-${attempt}.json`;
+    const workerBudget = budget.status();
+    const workerLimits = launchLimits(workerBudget, WORKER_TIMEOUT_MS);
     // 前の回の会話は続けず（--resume しない）、毎回新しく起動して落ちた理由だけを渡す（decisions.md M1 #25）
     const result = await runClaude({
       cwd: workDir,
@@ -469,8 +508,10 @@ async function attemptLoop(context: LoopContext): Promise<number> {
         e2eCommands: config.e2e.commands,
         protectedPaths: config.protectedPaths,
         previousFailures: failures,
+        budget: formatBudgetSection(workerBudget, workerLimits),
       }),
-      timeoutMs: WORKER_TIMEOUT_MS,
+      timeoutMs: workerLimits.timeoutMs,
+      maxBudgetUsd: workerLimits.maxBudgetUsd,
       agent: WORKER_AGENT,
       allowedTools: WORKER_ALLOWED_TOOLS,
       permissionMode: "acceptEdits",
@@ -482,6 +523,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
       },
       recordFile: join(runDir, recordName),
     });
+    budget.add(result.output?.costUsd ?? null);
     const headCommit = git(["rev-parse", "HEAD"], worktree);
     const worker: AttemptRecord["worker"] = {
       record: recordName,
@@ -494,17 +536,22 @@ async function attemptLoop(context: LoopContext): Promise<number> {
     };
 
     if (!result.ok) {
-      log.addAttempt({
-        attempt,
-        ...timing(),
-        worker,
-        headCommit,
-        gate: null,
-        evaluator: null,
-        outcome: "worker_failed",
-        feedback: `作業役が終わりませんでした（${result.kind}）: ${result.reason}`,
-      });
+      const workerFailed = (): void =>
+        log.addAttempt({
+          attempt,
+          ...timing(),
+          worker,
+          headCommit,
+          gate: null,
+          evaluator: null,
+          outcome: "worker_failed",
+          feedback: `作業役が終わりませんでした（${result.kind}）: ${result.reason}`,
+        });
       output.stderr(`okloom: 作業役が失敗しました: ${result.reason}\n`);
+      // 渡した上限（--max-budget-usd・残りの時間）で止まったなら、上限に達したとして人に回す
+      const exceeded = stopIfExceeded(workerFailed);
+      if (exceeded !== undefined) return exceeded;
+      workerFailed();
       if (attempt === 1 && isEnvironmentFailure(result)) {
         // 作業は始まっていない。worktree とブランチを片付け、Issue を取り込む前に戻す
         finish(
@@ -519,6 +566,28 @@ async function attemptLoop(context: LoopContext): Promise<number> {
       }
       return handOff(`Okloom の作業役が ${attempt} 回目で終わりませんでした。`);
     }
+
+    const blocked = (
+      gate: AttemptRecord["gate"],
+      evaluator: AttemptRecord["evaluator"],
+      feedback: string,
+    ): (() => void) => {
+      return () =>
+        log.addAttempt({
+          attempt,
+          ...timing(),
+          worker,
+          headCommit,
+          gate,
+          evaluator,
+          outcome: "blocked",
+          feedback,
+        });
+    };
+    const beforeGate = stopIfExceeded(
+      blocked(null, null, "費用か時間の上限に達したので、検証ゲートを動かしませんでした。"),
+    );
+    if (beforeGate !== undefined) return beforeGate;
 
     // ①② 検証ゲート
     const gateDir = `gate-${attempt}`;
@@ -554,7 +623,13 @@ async function attemptLoop(context: LoopContext): Promise<number> {
       failures.push({ attempt, stage: "gate", feedback });
     } else {
       // ③ 評価役
+      const beforeEvaluator = stopIfExceeded(
+        blocked(gateSummary, null, "費用か時間の上限に達したので、評価役を起動しませんでした。"),
+      );
+      if (beforeEvaluator !== undefined) return beforeEvaluator;
       const evaluatorDir = `evaluator-${attempt}`;
+      const evaluatorBudget = budget.status();
+      const evaluatorLimits = launchLimits(evaluatorBudget, DEFAULT_EVALUATOR_TIMEOUT_MS);
       const evaluation = await evaluate({
         issue,
         sections,
@@ -564,7 +639,11 @@ async function attemptLoop(context: LoopContext): Promise<number> {
         gate,
         outDir: join(runDir, evaluatorDir),
         env,
+        timeoutMs: evaluatorLimits.timeoutMs,
+        maxBudgetUsd: evaluatorLimits.maxBudgetUsd,
+        budget: formatBudgetSection(evaluatorBudget, evaluatorLimits),
       });
+      budget.add(evaluation.costUsd);
       const evaluatorSummary: AttemptRecord["evaluator"] = {
         dir: evaluatorDir,
         status: evaluation.status,
@@ -607,16 +686,23 @@ async function attemptLoop(context: LoopContext): Promise<number> {
       }
       const fixable = evaluation.status === "fail";
       const feedback = formatEvaluationFeedback(evaluation);
-      log.addAttempt({
-        attempt,
-        ...timing(),
-        worker,
-        headCommit,
-        gate: gateSummary,
-        evaluator: evaluatorSummary,
-        outcome: fixable ? "evaluator_failed" : "blocked",
-        feedback,
-      });
+      const evaluatorFailed = (): void =>
+        log.addAttempt({
+          attempt,
+          ...timing(),
+          worker,
+          headCommit,
+          gate: gateSummary,
+          evaluator: evaluatorSummary,
+          outcome: fixable ? "evaluator_failed" : "blocked",
+          feedback,
+        });
+      if (!fixable) {
+        // 渡した上限で評価役が止まったなら、上限に達したとして人に回す
+        const exceeded = stopIfExceeded(evaluatorFailed);
+        if (exceeded !== undefined) return exceeded;
+      }
+      evaluatorFailed();
       output.stdout(`${attempt} 回目：評価役の判定で不合格（${evaluation.status}）\n`);
       if (!fixable) {
         return handOff(

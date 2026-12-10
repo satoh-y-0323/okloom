@@ -162,6 +162,8 @@ export type EvaluateOptions = {
   readonly timeoutMs?: number;
   /** 費用の上限（`--max-budget-usd`） */
   readonly maxBudgetUsd?: number;
+  /** 費用と時間の残りを書いた節（budget.ts の formatBudgetSection）。プロンプトに入れる */
+  readonly budget?: string;
   /** claude に渡す環境変数のもと。hook の見分けに使う OKLOOM_RUN_ID などは取り除く。省略時は process.env */
   readonly env?: NodeJS.ProcessEnv;
   /** この起動だけで読み込むプラグイン（`--plugin-dir`）。プラグインを入れずに手元で確かめるとき */
@@ -339,6 +341,8 @@ export type EvaluatorPromptInput = {
   readonly gateReport: string;
   readonly gateOutDir: string;
   readonly testCommands: readonly string[];
+  /** 費用と時間の残りを書いた節。省略時は書かない */
+  readonly budget?: string;
 };
 
 /**
@@ -378,7 +382,7 @@ export function buildEvaluatorPrompt(input: EvaluatorPromptInput): string {
 - テストのコマンド。次のものだけを、作業ディレクトリで、書いてあるとおりに動かせます:
 ${commands}
 - 検証ゲートの記録（読み取りだけ）: \`${input.gateOutDir}\`。\`gate.json\` が判定の全体、\`logs/\` がコマンドの出力、\`evidence/\` が E2E の証拠（プロジェクトからのパスと同じ並び）です
-
+${input.budget === undefined ? "" : `\n${input.budget}`}
 ## 返す形
 最後に、決まった形の JSON で判定を返してください。
 - criteria: 完了条件 1 つにつき 1 つ。index は下の完了条件の番号、result は "pass" か "fail"、reason は理由、evidence は根拠にしたもの（ファイルのパス、コマンド、証拠のファイル）。pass には evidence を 1 つ以上書く
@@ -520,6 +524,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     gateReport: formatGateReport(options.gate),
     gateOutDir,
     testCommands,
+    ...(options.budget === undefined ? {} : { budget: options.budget }),
   });
 
   const run = await runClaude({

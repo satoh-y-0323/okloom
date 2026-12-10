@@ -124,6 +124,8 @@ export type WorkerPromptInput = {
    * 作業役は前の回の会話を引き継がず、worktree のコミットとこの理由から続ける
    */
   readonly previousFailures?: readonly PreviousFailure[];
+  /** 費用と時間の残りを書いた節（budget.ts の formatBudgetSection）。省略時は書かない */
+  readonly budget?: string;
 };
 
 export type PreviousFailure = {
@@ -199,7 +201,7 @@ ${list(input.e2eCommands)}
 \`\`\`json
 ${JSON.stringify(issueData, null, 2)}
 \`\`\`
-${failures.length === 0 ? "" : retrySection(input.baseCommit, failures)}
+${failures.length === 0 ? "" : retrySection(input.baseCommit, failures)}${input.budget === undefined ? "" : `\n${input.budget}`}
 最後の応答には、何を変えたかと、完了条件をどう確かめたかを短く書いてください。
 `;
 }

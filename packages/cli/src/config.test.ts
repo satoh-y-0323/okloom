@@ -41,7 +41,29 @@ test("最小の設定に既定値を埋める", () => {
     issueLabels: ["okloom"],
     maxFailures: 3,
     approval: null,
+    budget: { maxCostUsd: 5, maxMinutes: 60 },
   });
+});
+
+test("費用と時間の上限（budget）を読む。書かなかった項目は既定値", () => {
+  const both = validateConfig({ ...minimal, budget: { maxCostUsd: 1.5, maxMinutes: 0.5 } });
+  assert.ok(both.ok);
+  assert.deepEqual(both.config.budget, { maxCostUsd: 1.5, maxMinutes: 0.5 });
+  const costOnly = validateConfig({ ...minimal, budget: { maxCostUsd: 2 } });
+  assert.ok(costOnly.ok);
+  assert.deepEqual(costOnly.config.budget, { maxCostUsd: 2, maxMinutes: 60 });
+});
+
+test("budget の不正な値と知らない項目は示す", () => {
+  assert.match(problemsOf({ ...minimal, budget: 5 }), /budget: オブジェクトにしてください/);
+  const problems = problemsOf({
+    ...minimal,
+    budget: { maxCostUsd: 0, maxMinutes: "60", maxTokens: 1000 },
+  });
+  assert.match(problems, /budget\.maxTokens: 知らない項目です/);
+  assert.match(problems, /budget\.maxCostUsd: 0 より大きい数にしてください（いまの値: 0）/);
+  assert.match(problems, /budget\.maxMinutes: 0 より大きい数にしてください（いまの値: "60"）/);
+  assert.match(problemsOf({ ...minimal, budget: { maxMinutes: -1 } }), /budget\.maxMinutes/);
 });
 
 test("エスカレーション規則（approval）を読む。パスとラベルは省ける", () => {
@@ -175,6 +197,7 @@ test("ルート（Okloom 自身）の設定は正しく、検証の仕組みを�
     "packages/cli/src/config.ts",
     "packages/cli/src/approval.ts",
     "packages/cli/src/merge.ts",
+    "packages/cli/src/budget.ts",
     "scripts/shared-files.test.ts",
     "package.json",
     "examples/web-ts/.okloom/config.json",

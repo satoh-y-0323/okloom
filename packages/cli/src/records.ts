@@ -41,12 +41,16 @@ export const ATTEMPT_OUTCOMES = [
   "gate_failed",
   /** ③ で落ちた。作業役に直させる */
   "evaluator_failed",
-  /** 作業役には直せない理由で止まった（設定・git・評価役の起動など）。人に回す */
+  /** 作業役には直せない理由で止まった（設定・git・評価役の起動・費用と時間の上限など）。人に回す */
   "blocked",
   /** 作業役が最後まで動かなかった（claude の失敗・時間切れなど） */
   "worker_failed",
 ] as const;
 export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
+
+/** 上限に達したもの（budget.ts）。cost：費用、time：時間 */
+export const BUDGET_EXCEEDED = ["cost", "time"] as const;
+export type BudgetExceeded = (typeof BUDGET_EXCEEDED)[number];
 
 /** ①② 検証ゲート 1 回の要約。段と種類は gate.ts が正本 */
 export type GateSummary = {
@@ -210,6 +214,19 @@ export type RunRecord = {
    * それ以外とこの項目を足す前の記録は null（読むときは、無ければ null とみなす）
    */
   readonly merge: MergeRecord | null;
+  /**
+   * Issue 1 件あたりの費用と時間の上限（M2 #55 で足した項目）。この項目を足す前の記録は null
+   * （読むときは、無ければ null とみなす）。使った額と時間は attempts の各回の値を読む側で足す
+   */
+  readonly budget: BudgetRecord | null;
+};
+
+/** 費用と時間の上限と、上限に達して止めたか（budget.ts） */
+export type BudgetRecord = {
+  readonly maxCostUsd: number;
+  readonly maxDurationMs: number;
+  /** 上限に達して人に回したなら、達したもの（"cost" か "time"）。そうでなければ null */
+  readonly exceeded: BudgetExceeded | null;
 };
 
 /** Stop hook の判定 1 回分（plugin/lib/stop-hook.ts の StopHookEvent のうち、読む側が使う項目） */
@@ -417,6 +434,20 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
   };
 }
 
+function budgetOf(value: unknown, path: string): BudgetRecord {
+  const b = objectAt(value, path);
+  const maxCostUsd = numberAt(b, "maxCostUsd", path);
+  const maxDurationMs = numberAt(b, "maxDurationMs", path);
+  if (maxCostUsd <= 0 || maxDurationMs <= 0) {
+    throw new ShapeError(`${path} の上限が 0 より大きくありません`);
+  }
+  return {
+    maxCostUsd,
+    maxDurationMs,
+    exceeded: b.exceeded === null ? null : oneOf(b, "exceeded", path, BUDGET_EXCEEDED),
+  };
+}
+
 function approvalOf(value: unknown, path: string): ApprovalRecord {
   const a = objectAt(value, path);
   return {
@@ -519,6 +550,8 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
           ? null
           : approvalOf(r.approval, `${p}.approval`),
       merge: r.merge === undefined || r.merge === null ? null : mergeOf(r.merge, `${p}.merge`),
+      budget:
+        r.budget === undefined || r.budget === null ? null : budgetOf(r.budget, `${p}.budget`),
     };
     if (
       record.approval !== null &&
