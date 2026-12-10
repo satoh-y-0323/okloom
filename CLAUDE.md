@@ -14,6 +14,7 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 | `packages/cli/` | npm の CLI（パッケージ名 `okloom`）。ランナーと決定論の処理を置く。`src/` を `tsc` で `dist/` にビルドして公開する。Node.js の対象版は `src/node-version.ts` が正本。`claude -p` の起動は `src/claude.ts` に集める。検証ゲート（①型・lint・テスト、②E2E と証拠）は `src/gate.ts`（コマンドの出力の文字コードの読み分けは `src/output-encoding.ts`）、③独立した評価役の起動と判定の検証は `src/evaluator.ts`。テスト用の偽の claude は `src/testing/fake-claude.ts`（ビルドしない。環境変数 `OKLOOM_CLAUDE` と `OKLOOM_FAKE_CLAUDE_SCRIPT` で差し替える）。`okloom run`（Issue の取り込み・worktree・作業役の起動・検証ゲートと評価役・不合格のやり直し・人に回す・push と PR の作成）は `src/run.ts`、PR の本文と人に回すコメントの文章は `src/report.ts`、GitHub の操作（`gh`）は `src/github.ts`、テスト用の偽の gh は `src/testing/fake-gh.ts`（`OKLOOM_GH` と `OKLOOM_FAKE_GH_STATE` で差し替える。`pr create` は origin に head のブランチがあるときだけ成功する） |
 | `plugin/` | Claude Code プラグイン `okloom`（スキル、エージェント定義、hook と hook が呼ぶ判定処理）。作業役の定義は `plugin/agents/worker.md`、評価役の定義は `plugin/agents/evaluator.md`。判定処理はビルドせず `.ts` のまま `node` で動かし、npm の依存を持たせない。`plugin/lib/config.ts` はプロジェクトごとの設定の読み込みで、`packages/cli/src/config.ts` に同じ内容の写しを置く（食い違いは `scripts/shared-files.test.ts` が検出する。正本の plugin 側を直して写す）。hook は `plugin/hooks/hooks.json` に書き、判定処理は `plugin/lib/` に置く。hook は環境変数 `OKLOOM_RUN_ID` があるとき（ランナーが作業役を起動したとき）だけ動く |
 | `.claude-plugin/` | このリポジトリをプラグインのマーケットプレイスにする `marketplace.json` |
+| `.okloom/` | Okloom 自身を `okloom run` で処理するときの設定 `config.json`（下の「Okloom 自身で処理してよい Issue」） |
 | `scripts/` | リポジトリのチェック用スクリプト（プラグインと CLI の版番号の一致など）と、通し試験の実行記録を集計する `trial-summary.ts` |
 | `examples/` | Okloom の試行と評価に使うサンプルアプリ。`web-ts/`（TypeScript の Web、タスク一覧。Playwright の E2E）と `cli-py/`（Python の CLI、CSV の集計。uv で動かし、ゴールデンテストの E2E）。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない。コマンドは各ディレクトリの README にある。Okloom が読む設定は各ディレクトリの `.okloom/config.json` |
 | `docs/` | 設計・決定事項・ロードマップ・参考文献。本物の claude での通し試験の手順と結果は `docs/trials/`（M1 は `docs/trials/m1.md`） |
@@ -23,6 +24,7 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 - `npm run check`：型チェック（tsc）→ lint とフォーマット（Biome）→ プラグインと CLI の版番号の一致 → ビルド → テスト（node:test）。変更したら通してからコミットする
 - テストのうち `*.e2e.test.ts` は、ビルドした CLI を実際に起動する。テストと CI では本物の `claude` を呼ばず、偽の claude を使う。`npm pack` した tarball を一時ディレクトリに入れ、`npx` で起動するところまで確かめる
 - 検証ゲートを本物のサンプルアプリにかける E2E（`packages/cli/src/gate.samples.e2e.test.ts`）は、環境変数 `OKLOOM_GATE_SAMPLES=web-ts,cli-py` を付けて `node --test` で動かしたときだけ回る（`npm run check` では飛ばす。CI はサンプルのジョブで回す）
+- `npm run e2e`：`*.e2e.test.ts` だけを動かし、結果を `e2e-results/`（`e2e.txt` と JUnit XML の `junit.xml`。git の管理外）に書く。Okloom 自身を `okloom run` で処理するときの E2E と証拠（`.okloom/config.json`）
 - `npm run format`：Biome で自動修正する
 - 版番号を上げるときは、`packages/cli/package.json` と `plugin/.claude-plugin/plugin.json` の両方を変える。食い違うと `npm run check` が止まる
 - プラグインを変えたら `claude plugin validate .` と `claude plugin validate ./plugin` で書式を確かめる
@@ -56,3 +58,13 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 - 人への確認や承認は、GitHub の Issue と PR で行う
 - Issue は「タスク」テンプレート（`.github/ISSUE_TEMPLATE/task.yml`）の形（ゴール・理由・完了条件、必要なら決めること・前提・参考）で書く。`gh issue create` などで本文を直接書くときも、同じ見出しを使う
 - PR はテンプレート（`.github/pull_request_template.md`）に沿って、関連 Issue、何で検証したか（証拠）、追加した依存とその理由を書く
+
+## Okloom 自身で処理してよい Issue（ラベル `okloom` と `self`）
+
+Okloom 自身の Issue は、ラベル `okloom` と `self` の両方を付けると `okloom run --project .` が取り込む（設定はルートの `.okloom/config.json`、決定は `docs/decisions.md`「M2 #53」）。付けるのは、次をすべて満たす Issue だけにする。
+
+- ゴール・理由・完了条件が書いてあり、「この Issue の中で決めること」がない（設計の判断が要るものは人が進める。`docs/decisions.md` は保護されたパスなので、作業役は判断を記録できない）
+- 変えるのが、保護されたパス（`.okloom/config.json` の `protectedPaths`）の外だけで済む。検証の仕組み（ゲート・評価役・設定・hook・エージェント定義）、チェックと CI の定義、依存（`package.json` と lock ファイル）、サンプルアプリ、試験の記録を変える Issue には付けない。付けても検証ゲートで不合格になり、3 回で人に回る
+- 完了条件を、`npm run check` と `npm run e2e` と差分を読むことで確かめられる（本物の `claude` や GitHub を動かさないと確かめられないものは、人が確かめる）
+
+ラベルは satoh-y-0323 が付ける。外の人が書いた Issue は本文がそのまま作業役に渡るので、付けずに、satoh-y-0323 が書き直した Issue を立てて付ける。
