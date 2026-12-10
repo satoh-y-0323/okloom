@@ -49,6 +49,8 @@ export type GitHubOptions = {
 const SCRIPT_EXTENSIONS = /\.(?:[cm]?js|[cm]?ts)$/i;
 const GH_TIMEOUT_MS = 120_000;
 const LIST_LIMIT = 200;
+/** 開いている PR を読む上限。これを超えると、PR のある Issue を取り込み直すことがある */
+const PR_LIST_LIMIT = 1000;
 
 export class GitHub {
   readonly #options: GitHubOptions;
@@ -115,6 +117,37 @@ export class GitHub {
       throw new GitHubError("gh issue list の出力が配列ではありません");
     }
     return raw.map(toIssue).sort((a, b) => a.number - b.number);
+  }
+
+  /** 開いている PR の head のブランチ名 */
+  listOpenPullRequestHeads(): string[] {
+    const stdout = this.#gh([
+      "pr",
+      "list",
+      "--state",
+      "open",
+      "--limit",
+      String(PR_LIST_LIMIT),
+      "--json",
+      "headRefName",
+    ]);
+    let raw: unknown;
+    try {
+      raw = JSON.parse(stdout);
+    } catch {
+      throw new GitHubError(`gh pr list の出力を JSON として読めません: ${stdout.slice(0, 200)}`);
+    }
+    if (!Array.isArray(raw)) {
+      throw new GitHubError("gh pr list の出力が配列ではありません");
+    }
+    return raw.flatMap((pr: unknown) =>
+      typeof pr === "object" &&
+      pr !== null &&
+      "headRefName" in pr &&
+      typeof pr.headRefName === "string"
+        ? [pr.headRefName]
+        : [],
+    );
   }
 
   /** Okloom が使うラベルを作る。あれば色と説明を合わせる */

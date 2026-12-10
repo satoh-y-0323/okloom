@@ -304,7 +304,12 @@ function findHits(targets: readonly WriteTarget[], places: Places): PreToolUseHi
     let hit: Area | undefined;
     for (const form of forms) {
       const segments = segmentsOf(form);
-      hit = places.areas.find((area) => overlaps(segments, 0, area.segments, 0));
+      // 書き込み先かわからない候補は、守る場所の中を指すときだけ当たりにする
+      hit = places.areas.find((area) =>
+        target.candidate === true
+          ? isInside(segments, area.segments)
+          : overlaps(segments, 0, area.segments, 0),
+      );
       if (hit !== undefined) break;
     }
     if (hit !== undefined) {

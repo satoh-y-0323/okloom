@@ -318,6 +318,13 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   // 利用者の作業ツリーは変わらない
   assert.equal(git(["status", "--porcelain"], user), userStatusBefore);
   assert.equal(readFileSync(join(user, "app", "src", "value.txt"), "utf8").trim(), "base");
+
+  // もう一度動かしても、PR が開いている #2 は取り込み直さない（Issue はマージまで開いている）
+  const again = s.run();
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stdout, /取り込む Issue はありません/);
+  assert.equal(s.calls().length, 2);
+  assert.equal(s.state().pullRequests?.length, 1);
 });
 
 test("2 回目で合格：①の落ちた理由を渡して同じ worktree で直させ、PR に各回の結果を載せる", () => {

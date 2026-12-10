@@ -13,6 +13,7 @@
  *   gh issue edit <番号> [--add-label <a,b>] [--remove-label <c>]
  *   gh issue comment <番号> --body-file -
  *   gh label create <名前> [--color <c>] [--description <d>] [--force]
+ *   gh pr list --state open --limit <n> --json headRefName
  *   gh pr create --base <b> --head <h> --title <t> --body-file -
  *     （作業ディレクトリの git の origin に head のブランチが無ければ、本物と同じく失敗する）
  *
@@ -40,6 +41,8 @@ export type FakeGhPullRequest = {
   /** PR を作ったときの、リモートの head のコミット */
   readonly headCommit: string;
   readonly url: string;
+  /** 既定は "OPEN" */
+  state?: "OPEN" | "CLOSED" | "MERGED";
 };
 
 export type FakeGhState = {
@@ -144,6 +147,16 @@ function main(): void {
       fail("--body-file - で本文を標準入力から渡してください");
     }
     issue.comments = [...(issue.comments ?? []), readFileSync(0, "utf8")];
+  } else if (group === "pr" && command === "list") {
+    if (one("--state") !== "open" || one("--json") !== "headRefName") {
+      fail("gh pr list は --state open --json headRefName だけに対応しています");
+    }
+    const found = (state.pullRequests ?? [])
+      .filter((pr) => (pr.state ?? "OPEN") === "OPEN")
+      .slice(0, Number(one("--limit") ?? "30"))
+      .map((pr) => ({ headRefName: pr.head }));
+    process.stdout.write(`${JSON.stringify(found)}\n`);
+    return;
   } else if (group === "pr" && command === "create") {
     const base = one("--base") ?? fail("--base がありません");
     const head = one("--head") ?? fail("--head がありません");

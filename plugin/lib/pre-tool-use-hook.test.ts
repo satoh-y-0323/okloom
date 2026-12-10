@@ -139,6 +139,18 @@ test("保護されていないパスへの書き込みと、書き込まない�
     ["Bash", { command: "rm -f build/*.log; mkdir -p out" }],
     ["Bash", { command: "echo 'e2e/a.spec.ts を読む' && node -e \"console.log(1)\"" }],
     ["Bash", { command: "git commit -m 'e2e/ は変えていない'" }],
+    // コードの文字列リテラルの "/" や "." は、守る場所を含むディレクトリでも書き込み先とは限らない（#28）
+    [
+      "Bash",
+      {
+        command:
+          "python - <<'EOF'\np='src/a.ts'; s=open(p).read()\nassert s.startswith(\"/\")\nopen(p,'w').write(s.replace('.', '/'))\nEOF",
+      },
+    ],
+    [
+      "Bash",
+      { command: `node -e "require('fs').readdirSync('.'); require('path').join('..', 'x')"` },
+    ],
     ["Bash", { command: "cat > notes.txt <<'EOF'\nrm -rf e2e\n> package.json\nEOF" }],
     ["Read", { file_path: join(fixture.project, "e2e", "a.spec.ts") }],
     ["PowerShell", { command: "Get-Content e2e\\a.spec.ts | Out-File out.txt" }],

@@ -3,7 +3,8 @@
  *
  * 1. リモートのベースブランチを fetch し、ベースのコミットを確定する。設定はそのコミットから読む
  * 2. 設定のラベルがすべて付いた、開いている Issue を番号の小さい順に見る。取り込み中・人に回した
- *    印の付いたものは飛ばす。見出しの足りない Issue は、理由をコメントして人に回す
+ *    印の付いたものと、Okloom の PR が開いているものは飛ばす。見出しの足りない Issue は、理由を
+ *    コメントして人に回す
  * 3. 取り込み中の印を付け、ベースのコミットから新しいブランチと worktree を作る
  * 4. 作業役を `claude -p` で起動し、終わるまで待つ。作業役はコミットまで行う
  * 5. 検証ゲート ①②（gate.ts）、合格なら ③ 評価役（evaluator.ts）で判定する
@@ -117,9 +118,21 @@ export function repoStateDir(env: NodeJS.ProcessEnv, repoRoot: string): string {
   return join(home, "repos", `${basename(repoRoot)}-${hash}`);
 }
 
-/** 取り込める Issue か。取り込み中・人に回した印があれば飛ばす */
-export function isPickable(issue: Issue): boolean {
-  return !issue.labels.includes(LABEL_IN_PROGRESS) && !issue.labels.includes(LABEL_NEEDS_HUMAN);
+/** Okloom が Issue のために作るブランチの名前 */
+export function branchNameOf(issueNumber: number, runId: string): string {
+  return `okloom/issue-${issueNumber}-${runId}`;
+}
+
+/**
+ * 取り込める Issue か。取り込み中・人に回した印があれば飛ばす。Okloom が作った PR が開いていれば
+ * （合格して人の確認を待っている）飛ばす。PR を閉じれば、次の実行で取り込み直す
+ */
+export function isPickable(issue: Issue, openPullRequestHeads: readonly string[]): boolean {
+  if (issue.labels.includes(LABEL_IN_PROGRESS) || issue.labels.includes(LABEL_NEEDS_HUMAN)) {
+    return false;
+  }
+  const prefix = branchNameOf(issue.number, "");
+  return !openPullRequestHeads.some((head) => head.startsWith(prefix));
 }
 
 export function missingHeadingsComment(missing: readonly string[]): string {
@@ -167,7 +180,9 @@ type Picked = { readonly issue: Issue; readonly sections: IssueSections };
 
 /** Issue を選んで取り込み中の印を付ける。見出しの足りない Issue は人に回す */
 function pickIssue(github: GitHub, config: OkloomConfig, output: Output): Picked | undefined {
-  const candidates = github.listOpenIssues(config.issueLabels).filter(isPickable);
+  const issues = github.listOpenIssues(config.issueLabels);
+  const heads = issues.length === 0 ? [] : github.listOpenPullRequestHeads();
+  const candidates = issues.filter((issue) => isPickable(issue, heads));
   if (candidates.length === 0) {
     return undefined;
   }
@@ -240,7 +255,7 @@ async function execute(
   const stateDir = repoStateDir(env, repoRoot);
   const runDir = join(stateDir, "runs", runId);
   const worktree = join(stateDir, "worktrees", runId);
-  const branch = `okloom/issue-${issue.number}-${runId}`;
+  const branch = branchNameOf(issue.number, runId);
   try {
     mkdirSync(runDir, { recursive: true });
     mkdirSync(join(stateDir, "worktrees"), { recursive: true });
