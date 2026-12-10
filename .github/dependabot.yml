@@ -1,0 +1,43 @@
+# 依存関係の更新（理由は docs/decisions.md「依存関係の脆弱性対応」「M0 #8」）
+# - 脆弱性の修正 PR（security updates）は cooldown を受けず、検知したらすぐ作られる
+# - 通常の版の更新は、公開から 7 日待ってから PR にする（乗っ取られた新版を避けるため）
+# - 修正 PR も通常の PR と同じく CI（check・E2E・監査）を通す
+version: 2
+updates:
+  # Okloom 本体（ルートの package-lock.json が packages/* もまとめて持つ）と、Web のサンプル
+  - package-ecosystem: npm
+    directories:
+      - "/"
+      - "/examples/web-ts"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      npm-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  # Python のサンプル（uv.lock）
+  - package-ecosystem: uv
+    directory: "/examples/cli-py"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      uv-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
+  # ワークフローで使う Actions（コミット ID で固定したものも、版のコメントごと更新される）
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        applies-to: version-updates
+        patterns: ["*"]

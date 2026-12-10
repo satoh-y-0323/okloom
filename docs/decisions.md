@@ -103,6 +103,16 @@
 | cli-py の Python の入れ方 | Python は `actions/setup-python` で `.python-version` の版を入れ、uv（0.13.13 に固定）はそれを使う。`UV_PYTHON_DOWNLOADS=never` で uv にダウンロードさせない | uv 0.13.13 の配布一覧には Linux 用の 3.14.11 がまだない（3.14.10 まで）。setup-python の配布（actions/python-versions）には 3.14.11 がある。uv の版を固定するのは、ルートの依存と同じく知らないうちに変わらないようにするため |
 | 追加した Actions | `actions/setup-python`（v7.1.0）・`astral-sh/setup-uv`（v10.4.2）。どちらもフル SHA で固定し、キャッシュは使わない | ルートのジョブと同じ方針（依存関係の脆弱性対応） |
 
+## 2026-12-10（M0 #8 依存関係の脆弱性対応）
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| Dependabot の対象 | `.github/dependabot.yml` で、npm（ルートと `examples/web-ts`）、uv（`examples/cli-py`）、GitHub Actions を毎週見る。リポジトリの設定で Dependabot alerts と security updates を有効にする | 脆弱性の修正 PR（security updates）は設定ファイルの schedule と cooldown を受けず、検知したらすぐ作られる。Actions もコミット ID で固定しているので、更新は Dependabot に任せる。`examples/cli-py` は `uv.lock` で固定しているので、pip ではなく uv のエコシステムで見る |
+| cooldown | 通常の版の更新（version updates）は `cooldown.default-days: 7` で、公開から 7 日待って PR にする。minor と patch は 1 つの PR にまとめる | 乗っ取られたパッケージの悪意ある新版は、公開から数日のうちに見つかって取り下げられることが多い。脆弱性の修正は cooldown を受けないので、待つのは通常の更新だけになる。まとめるのは PR の数を減らして見落としを防ぐため |
+| 監査のワークフロー | `.github/workflows/audit.yml` を `ci.yml` と分けて置き、PR・main への push に加えて毎日（cron）と手動で回す。`npm audit --audit-level=low` と `uv audit --locked` で、既知の脆弱性が 1 件でもあれば失敗する。開発用の依存も対象にする | 変更がなくても、新しく公表された脆弱性に main で気づけるようにする。毎日回すのは監査だけにし、時間のかかる check と E2E は回さない。開発用の依存も CI や開発機で動くので、区別しない |
+| Python の監査の道具 | Issue では `pip-audit` の予定だったが、`uv audit`（uv 0.13.13 の組み込み、OSV を引く）に変える。実験的な機能なので `--preview-features audit-command` を付け、uv の版は固定のまま。動きが変わったら Dependabot の uv の更新 PR で気づける | `pip-audit` を CI で動かすには、それ自体と版の固定されていない推移的依存（10 個以上）を毎回入れることになり、依存を増やさない方針に反する。`uv audit` は追加の依存がなく、`uv.lock` をそのまま読める。既知の脆弱性がある版（requests 2.25.0）を入れたプロジェクトで、終了コード 1 になることを確かめた |
+| Dependabot の PR の検証 | 特別な扱いはせず、ほかの PR と同じく `ci.yml`（check・E2E）と `audit.yml` を通す。自動マージはまだしない | 依存の更新も、動作を変えうる変更であることは同じ。自動マージは M2 の承認判定ができてから決める |
+
 ## 未決（次に決めること）
 
 - 戦略セレクタの判定ロジックを、最初はルールベースで作るか（ロードマップの M5 で決める）
