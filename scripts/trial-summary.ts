@@ -7,6 +7,11 @@
  *   実行 ID を省くと、runs ディレクトリの中をすべて読む
  *
  * 標準出力に、実行ごとの JSON（TrialRun）を 1 行ずつ書く。記録を読むだけで、何も書き換えない。
+ *
+ * 使い方: node scripts/trial-summary.ts --total <results.jsonl>
+ *   上の出力を積んだ results.jsonl（1 行に 1 つの TrialRun）を読み、合計（TrialTotal）を 1 つの JSON で書く。
+ *   実行の数・結末（status）ごとの数・時間（seconds が null の行は入れない）・費用（小数点以下 2 桁に丸める）。
+ *   ファイルが読めない、または JSON として読めない行があるときは、どの行かを標準エラーに書き、終了コード 1 で終わる。
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -149,12 +154,87 @@ export function summarizeRun(
   };
 }
 
+export type TrialTotal = {
+  readonly runs: number;
+  readonly statuses: Readonly<Record<string, number>>;
+  readonly seconds: number;
+  readonly costUsd: number;
+};
+
+/** results.jsonl の中身を TrialRun に読む。空行は飛ばし、読めない行は「N 行目: 理由」として errors に入れる */
+export function parseResults(text: string): { runs: TrialRun[]; errors: string[] } {
+  const runs: TrialRun[] = [];
+  const errors: string[] = [];
+  text.split("\n").forEach((raw, index) => {
+    const line = raw.trim();
+    if (line === "") {
+      return;
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch (error) {
+      errors.push(`${index + 1} 行目: ${error instanceof Error ? error.message : String(error)}`);
+      return;
+    }
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+      errors.push(`${index + 1} 行目: TrialRun の JSON オブジェクトではない`);
+      return;
+    }
+    runs.push(value as TrialRun);
+  });
+  return { runs, errors };
+}
+
+export function totalRuns(runs: readonly TrialRun[]): TrialTotal {
+  const statuses: Record<string, number> = {};
+  let seconds = 0;
+  let costUsd = 0;
+  for (const run of runs) {
+    const status = String(run.status);
+    statuses[status] = (statuses[status] ?? 0) + 1;
+    seconds += numberOr(run.seconds) ?? 0;
+    costUsd += numberOr(run.costUsd) ?? 0;
+  }
+  return { runs: runs.length, statuses, seconds, costUsd: Math.round(costUsd * 100) / 100 };
+}
+
+function total(path: string | undefined): number {
+  if (path === undefined) {
+    process.stderr.write(USAGE);
+    return 2;
+  }
+  let text: string;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    process.stderr.write(
+      `${path} を読めない: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    return 1;
+  }
+  const { runs, errors } = parseResults(text);
+  if (errors.length > 0) {
+    for (const error of errors) {
+      process.stderr.write(`${path} の ${error}\n`);
+    }
+    return 1;
+  }
+  process.stdout.write(`${JSON.stringify(totalRuns(runs))}\n`);
+  return 0;
+}
+
+const USAGE =
+  "使い方: node scripts/trial-summary.ts <runs ディレクトリ> <git の共通ディレクトリ> [実行 ID...]\n" +
+  "        node scripts/trial-summary.ts --total <results.jsonl>\n";
+
 function main(args: readonly string[]): number {
+  if (args[0] === "--total") {
+    return total(args[1]);
+  }
   const [runsDir, gitCommonDir, ...ids] = args;
   if (runsDir === undefined || gitCommonDir === undefined) {
-    process.stderr.write(
-      "使い方: node scripts/trial-summary.ts <runs ディレクトリ> <git の共通ディレクトリ> [実行 ID...]\n",
-    );
+    process.stderr.write(USAGE);
     return 2;
   }
   for (const id of ids.length > 0 ? ids : readdirSync(runsDir).sort()) {

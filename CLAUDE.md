@@ -15,7 +15,7 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 | `plugin/` | Claude Code プラグイン `okloom`（スキル、エージェント定義、hook と hook が呼ぶ判定処理）。作業役の定義は `plugin/agents/worker.md`、評価役の定義は `plugin/agents/evaluator.md`。判定処理はビルドせず `.ts` のまま `node` で動かし、npm の依存を持たせない。`plugin/lib/config.ts` はプロジェクトごとの設定の読み込みで、`packages/cli/src/config.ts` に同じ内容の写しを置く（食い違いは `scripts/shared-files.test.ts` が検出する。正本の plugin 側を直して写す）。hook は `plugin/hooks/hooks.json` に書き、判定処理は `plugin/lib/` に置く。hook は環境変数 `OKLOOM_RUN_ID` があるとき（ランナーが作業役を起動したとき）だけ動く |
 | `.claude-plugin/` | このリポジトリをプラグインのマーケットプレイスにする `marketplace.json` |
 | `.okloom/` | Okloom 自身を `okloom run` で処理するときの設定 `config.json`（下の「Okloom 自身で処理してよい Issue」） |
-| `scripts/` | リポジトリのチェック用スクリプト（プラグインと CLI の版番号の一致など）と、通し試験の実行記録を集計する `trial-summary.ts` |
+| `scripts/` | リポジトリのチェック用スクリプト（プラグインと CLI の版番号の一致など）と、通し試験の実行記録を集計する `trial-summary.ts`（`--total <results.jsonl>` で結果の合計も出す） |
 | `examples/` | Okloom の試行と評価に使うサンプルアプリ。`web-ts/`（TypeScript の Web、タスク一覧。Playwright の E2E）と `cli-py/`（Python の CLI、CSV の集計。uv で動かし、ゴールデンテストの E2E）。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない。コマンドは各ディレクトリの README にある。Okloom が読む設定は各ディレクトリの `.okloom/config.json` |
 | `docs/` | 設計・決定事項・ロードマップ・参考文献。本物の claude での通し試験の手順と結果は `docs/trials/`（M1 は `docs/trials/m1.md`） |
 
