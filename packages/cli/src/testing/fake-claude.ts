@@ -40,6 +40,8 @@ export type FakeRun = {
   readonly commands?: readonly (readonly string[])[];
   /** 応答の前に待つ時間（ミリ秒）。時間切れのテストに使う */
   readonly delayMs?: number;
+  /** --json-schema を渡されたときの構造化された応答（structured_output）。success のときだけ返す */
+  readonly structuredOutput?: unknown;
   /** 最後の応答。既定は "done" */
   readonly result?: string;
   /** 既定は "success" */
@@ -160,7 +162,13 @@ function respond(run: FakeRun): void {
     // 本物と同じく、success では result、それ以外では errors を返す
     const body =
       subtype === "success"
-        ? { ...common, result: run.result ?? "done" }
+        ? {
+            ...common,
+            result: run.result ?? "done",
+            ...(run.structuredOutput === undefined
+              ? {}
+              : { structured_output: run.structuredOutput }),
+          }
         : { ...common, errors: run.errors ?? [] };
     process.stdout.write(JSON.stringify(body));
   }

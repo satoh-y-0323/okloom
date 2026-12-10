@@ -27,6 +27,18 @@ export type ClaudeOptions = {
   readonly permissionMode?: "acceptEdits" | "auto" | "bypassPermissions" | "dontAsk" | "manual";
   /** 費用の上限（`--max-budget-usd`） */
   readonly maxBudgetUsd?: number;
+  /** 使える組み込みのツールを絞る（`--tools`）。エージェント定義の `tools` とは別に、起動の側で絞る */
+  readonly tools?: readonly string[];
+  /** 読み取りを許す追加のディレクトリ（`--add-dir`） */
+  readonly addDirs?: readonly string[];
+  /** 最後の応答の形（`--json-schema`）。結果は `ClaudeOutput.structuredOutput` に入る */
+  readonly jsonSchema?: unknown;
+  /** 読む設定の範囲（`--setting-sources`）。省略時はすべて */
+  readonly settingSources?: readonly ("user" | "project" | "local")[];
+  /** true なら、`--mcp-config` で渡したもの以外の MCP サーバーを読まない（`--strict-mcp-config`） */
+  readonly strictMcpConfig?: boolean;
+  /** この起動だけで読み込むプラグイン（`--plugin-dir`）。手元の確認用 */
+  readonly pluginDirs?: readonly string[];
   /** 起動するコマンド。省略時は OKLOOM_CLAUDE、なければ "claude" */
   readonly command?: string;
   /** claude に渡す環境変数。省略時は process.env */
@@ -51,6 +63,8 @@ export type ClaudeOutput = {
   /** API のエラーの種類（"no_credential" など）。無ければ undefined */
   readonly apiError: string | undefined;
   readonly apiErrorStatus: number | undefined;
+  /** `--json-schema` を渡したときの構造化された応答（`structured_output`）。無ければ undefined */
+  readonly structuredOutput: unknown;
 };
 
 export type ClaudeFailureKind =
@@ -141,6 +155,24 @@ export function buildArgs(options: ClaudeOptions): string[] {
   if (options.maxBudgetUsd !== undefined) {
     args.push("--max-budget-usd", String(options.maxBudgetUsd));
   }
+  if (options.tools !== undefined) {
+    args.push("--tools", options.tools.join(","));
+  }
+  for (const dir of options.addDirs ?? []) {
+    args.push("--add-dir", dir);
+  }
+  if (options.jsonSchema !== undefined) {
+    args.push("--json-schema", JSON.stringify(options.jsonSchema));
+  }
+  if (options.settingSources !== undefined) {
+    args.push("--setting-sources", options.settingSources.join(","));
+  }
+  if (options.strictMcpConfig === true) {
+    args.push("--strict-mcp-config");
+  }
+  for (const dir of options.pluginDirs ?? []) {
+    args.push("--plugin-dir", dir);
+  }
   return args;
 }
 
@@ -170,6 +202,7 @@ export function parseOutput(stdout: string): { output: ClaudeOutput; raw: unknow
     duration_ms,
     api_error,
     api_error_status,
+    structured_output,
   } = raw;
   if (
     typeof subtype !== "string" ||
@@ -194,6 +227,7 @@ export function parseOutput(stdout: string): { output: ClaudeOutput; raw: unknow
       durationMs: typeof duration_ms === "number" ? duration_ms : 0,
       apiError: typeof api_error === "string" ? api_error : undefined,
       apiErrorStatus: typeof api_error_status === "number" ? api_error_status : undefined,
+      structuredOutput: structured_output,
     },
   };
 }

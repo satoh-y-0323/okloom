@@ -270,7 +270,8 @@ function listFiles(projectAbs: string, path: string): string[] {
     .flatMap((entry) => listFiles(projectAbs, join(path, entry.name)));
 }
 
-function prepareOutDir(outDir: string, worktreeDir: string): void {
+/** 出力先を用意する。worktree の中や空でないディレクトリなら例外を投げる。評価役（evaluator.ts）も使う */
+export function prepareOutDir(outDir: string, worktreeDir: string): void {
   if (isInside(outDir, worktreeDir)) {
     throw new Error(`出力先（${outDir}）は worktree（${worktreeDir}）の外にしてください`);
   }

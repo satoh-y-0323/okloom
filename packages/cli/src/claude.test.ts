@@ -68,6 +68,37 @@ test("引数を組み立てる。プロンプトは引数に入れない", () =>
       "1.5",
     ],
   );
+  assert.deepEqual(
+    buildArgs({
+      cwd: ".",
+      prompt: "",
+      timeoutMs: 1,
+      tools: ["Read", "Bash"],
+      addDirs: ["/a", "/b"],
+      jsonSchema: { type: "object" },
+      settingSources: ["user"],
+      strictMcpConfig: true,
+      pluginDirs: ["/p"],
+    }),
+    [
+      "-p",
+      "--output-format",
+      "json",
+      "--tools",
+      "Read,Bash",
+      "--add-dir",
+      "/a",
+      "--add-dir",
+      "/b",
+      "--json-schema",
+      '{"type":"object"}',
+      "--setting-sources",
+      "user",
+      "--strict-mcp-config",
+      "--plugin-dir",
+      "/p",
+    ],
+  );
   assert.deepEqual(buildArgs({ cwd: ".", prompt: "", timeoutMs: 1 }), [
     "-p",
     "--output-format",
@@ -89,7 +120,14 @@ test("本物の claude 2.1.341 が未ログインで返した JSON を読める"
     durationMs: 347,
     apiError: "no_credential",
     apiErrorStatus: undefined,
+    structuredOutput: undefined,
   });
+});
+
+test("--json-schema の応答（structured_output）を読む", () => {
+  const stdout =
+    '{"type":"result","subtype":"success","is_error":false,"session_id":"s","total_cost_usd":0.01,"result":"{}","structured_output":{"criteria":[]}}';
+  assert.deepEqual(parseOutput(stdout)?.output.structuredOutput, { criteria: [] });
 });
 
 test("形の違う出力は読まない", () => {
