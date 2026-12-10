@@ -20,6 +20,7 @@
   "maxFailures": 3,
   "approval": {
     "maxChangedFiles": 10,
-    "maxChangedLines": 300
+    "maxChangedLines": 300,
+    "escalatePaths": ["src/tasks.ts"]
   }
 }
