@@ -1,0 +1,3 @@
+# 改行コードは LF に固定する（Windows でも変換しない）
+* text=auto eol=lf
+*.png binary
