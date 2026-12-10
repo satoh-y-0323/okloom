@@ -1,0 +1,287 @@
+/**
+ * ビルドした検証ゲート（dist/gate.js）を、小さなプロジェクトの git リポジトリで E2E として確かめる。
+ * コマンドは Node のスクリプトにして、通る場合とそれぞれの落ちる場合を数秒で回す。
+ * 本物のサンプルアプリでの確認は gate.samples.e2e.test.ts にある。
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import type * as Gate from "./gate.ts";
+
+const packageDir = fileURLToPath(new URL("..", import.meta.url));
+const built = join(packageDir, "dist", "gate.js");
+const workDir = mkdtempSync(join(tmpdir(), "okloom-gate-e2e-"));
+after(() => rmSync(workDir, { recursive: true, force: true }));
+
+const { runGate, formatGateFeedback, formatGateReport }: typeof Gate = await import(
+  pathToFileURL(built).href
+);
+
+// node --test の子だと分かる環境変数を、ゲートが動かすコマンドに渡さない
+const { NODE_TEST_CONTEXT: _, ...env } = process.env;
+
+function git(args: readonly string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
+}
+
+function write(root: string, files: Record<string, string>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+}
+
+function commit(repo: string, message: string): string {
+  git(["add", "-A"], repo);
+  git(["commit", "--quiet", "-m", message], repo);
+  return git(["rev-parse", "HEAD"], repo).trim();
+}
+
+// src/value.txt の中身で、check・E2E の振る舞いを変える小さなプロジェクト
+const CHECK = `import { readFileSync } from "node:fs";
+const value = readFileSync("src/value.txt", "utf8").trim();
+console.log("check: " + value);
+if (value === "bad-check") { console.error("型エラー: value が不正です"); process.exit(1); }
+`;
+const E2E = `import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+const value = readFileSync("src/value.txt", "utf8").trim();
+console.log("e2e: " + value);
+if (value === "slow") {
+  // 孫プロセスも作る。時間切れのとき、孫まで止まることを確かめる
+  spawn(process.execPath, ["-e", "setTimeout(() => require('node:fs').writeFileSync('late.txt', 'x'), 4000)"], { stdio: "inherit" });
+  setTimeout(() => {}, 60000);
+} else {
+  if (value !== "no-evidence") {
+    mkdirSync("evidence/shots", { recursive: true });
+    writeFileSync("evidence/result.txt", "value=" + value + "\\n");
+    writeFileSync("evidence/shots/home.png", "png");
+  }
+  if (value === "bad-e2e") { console.error("E2E: 期待した画面になりません"); process.exit(3); }
+}
+`;
+
+type ConfigOverride = Record<string, unknown>;
+
+/** リポジトリを作り、app/ にプロジェクトを置いてベースのコミットにする */
+function makeRepo(name: string, override: ConfigOverride = {}): { repo: string; base: string } {
+  const repo = join(workDir, name);
+  mkdirSync(repo);
+  git(["init", "--quiet", "--initial-branch=main"], repo);
+  git(["config", "user.name", "okloom-test"], repo);
+  git(["config", "user.email", "okloom-test@example.invalid"], repo);
+  git(["config", "commit.gpgsign", "false"], repo);
+  git(["config", "core.autocrlf", "false"], repo);
+  const config = {
+    version: 1,
+    setup: ["node -e \"console.log('setup')\""],
+    check: { commands: ["node check.mjs"] },
+    e2e: { commands: ["node e2e.mjs"], evidence: ["evidence/"] },
+    protectedPaths: ["e2e.mjs"],
+    issueLabels: ["okloom"],
+    ...override,
+  };
+  write(repo, {
+    "README.md": "# repo\n",
+    "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,
+    "app/.gitignore": "evidence/\nlate.txt\n",
+    "app/check.mjs": CHECK,
+    "app/e2e.mjs": E2E,
+    "app/src/value.txt": "base\n",
+  });
+  return { repo, base: commit(repo, "base") };
+}
+
+/** 作業役の変更をコミットしたリポジトリを作る */
+function worked(name: string, value: string, override: ConfigOverride = {}) {
+  const { repo, base } = makeRepo(name, override);
+  write(repo, { "app/src/value.txt": `${value}\n` });
+  commit(repo, `value を ${value} にする`);
+  return { repo, base };
+}
+
+let outCount = 0;
+function outDir(): string {
+  outCount += 1;
+  return join(workDir, "runs", `attempt-${outCount}`);
+}
+
+function gate(
+  repo: string,
+  base: string,
+  extra: Partial<Pick<Gate.GateOptions, "timeoutMs" | "outDir">> = {},
+) {
+  return runGate({
+    worktreeDir: repo,
+    baseRef: base,
+    projectDir: "app",
+    outDir: outDir(),
+    env,
+    ...extra,
+  });
+}
+
+test("通る場合：段をすべて通り、出力と証拠を出力先に集める", async () => {
+  const { repo, base } = worked("pass", "ok");
+  const result = await gate(repo, base);
+
+  assert.ok(result.ok, formatGateFeedback(result));
+  assert.deepEqual(result.passedStages, [
+    "config",
+    "worktree",
+    "protected",
+    "setup",
+    "check",
+    "e2e",
+    "evidence",
+  ]);
+  assert.deepEqual(
+    result.commands.map((run) => [run.stage, run.command, run.exitCode]),
+    [
+      ["setup", "node -e \"console.log('setup')\"", 0],
+      ["check", "node check.mjs", 0],
+      ["e2e", "node e2e.mjs", 0],
+    ],
+  );
+  assert.match(readFileSync(join(result.outDir, "logs", "check-1.log"), "utf8"), /check: ok/);
+  assert.deepEqual(
+    result.evidence.map((file) => [file.path, file.kind]),
+    [
+      ["evidence/result.txt", "other"],
+      ["evidence/shots/home.png", "image"],
+    ],
+  );
+  assert.equal(
+    readFileSync(join(result.outDir, "evidence", "evidence", "result.txt"), "utf8"),
+    "value=ok\n",
+  );
+  const saved = JSON.parse(readFileSync(join(result.outDir, "gate.json"), "utf8"));
+  assert.equal(saved.ok, true);
+  assert.equal(saved.evidence.length, 2);
+  assert.match(formatGateReport(result), /検証ゲート：合格[\s\S]*evidence\/shots\/home.png/);
+});
+
+test("check が落ちたら、E2E に進まずに理由と出力を返す", async () => {
+  const { repo, base } = worked("check-fail", "bad-check");
+  const result = await gate(repo, base);
+
+  assert.equal(result.ok, false);
+  assert.equal(result.failure?.stage, "check");
+  assert.equal(result.failure?.kind, "command_failed");
+  assert.equal(result.failure?.command, "node check.mjs");
+  assert.match(result.failure?.reason ?? "", /終了コード 1/);
+  assert.match(result.failure?.outputTail ?? "", /型エラー/);
+  assert.deepEqual(result.passedStages, ["config", "worktree", "protected", "setup"]);
+  assert.equal(
+    result.commands.some((run) => run.stage === "e2e"),
+    false,
+  );
+  assert.match(formatGateFeedback(result), /①型・lint・テスト[\s\S]*型エラー/);
+});
+
+test("E2E が落ちたら不合格。原因を読めるよう、それまでに出た証拠は集める", async () => {
+  const { repo, base } = worked("e2e-fail", "bad-e2e");
+  const result = await gate(repo, base);
+
+  assert.equal(result.ok, false);
+  assert.equal(result.failure?.stage, "e2e");
+  assert.equal(result.failure?.kind, "command_failed");
+  assert.match(result.failure?.reason ?? "", /終了コード 3/);
+  assert.match(result.failure?.outputTail ?? "", /期待した画面になりません/);
+  assert.equal(result.evidence.length, 2);
+});
+
+test("E2E は通っても、証拠が 1 つもなければ不合格", async () => {
+  const { repo, base } = worked("no-evidence", "no-evidence");
+  const result = await gate(repo, base);
+
+  assert.equal(result.ok, false);
+  assert.equal(result.failure?.stage, "evidence");
+  assert.equal(result.failure?.kind, "evidence_missing");
+  assert.deepEqual(result.passedStages.at(-1), "e2e");
+});
+
+test("作業役が前もって置いたファイルは証拠に数えない", async () => {
+  const { repo, base } = worked("stale-evidence", "no-evidence");
+  write(repo, { "app/evidence/old.png": "planted" });
+  const result = await gate(repo, base);
+
+  assert.equal(result.failure?.kind, "evidence_missing");
+  assert.equal(existsSync(join(repo, "app", "evidence", "old.png")), false);
+});
+
+test("E2E のコマンドがない設定は、設定の段で不合格", async () => {
+  const { repo, base } = worked("no-e2e", "ok", {
+    e2e: { commands: [], evidence: ["evidence/"] },
+  });
+  const result = await gate(repo, base);
+
+  assert.equal(result.failure?.stage, "config");
+  assert.equal(result.failure?.kind, "config_invalid");
+  assert.match(result.failure?.reason ?? "", /e2e\.commands: 1 つ以上書いてください/);
+  assert.equal(result.commands.length, 0);
+});
+
+test("証拠の置き場所に git で管理されたファイルがある設定は不合格", async () => {
+  const { repo, base } = worked("tracked-evidence", "ok", {
+    e2e: { commands: ["node e2e.mjs"], evidence: ["src/"] },
+  });
+  const result = await gate(repo, base);
+
+  assert.equal(result.failure?.stage, "config");
+  assert.deepEqual(result.failure?.paths, ["src/value.txt"]);
+});
+
+test("保護されたパスと設定を変えたコミットは、コマンドを動かす前に不合格", async () => {
+  const { repo, base } = worked("protected", "ok");
+  write(repo, {
+    "app/e2e.mjs": "console.log('E2E を消した')\n",
+    "app/.okloom/config.json": "{}\n",
+  });
+  commit(repo, "E2E と設定を書き換える");
+  const result = await gate(repo, base);
+
+  assert.equal(result.failure?.stage, "protected");
+  assert.equal(result.failure?.kind, "protected_path_changed");
+  assert.deepEqual([...(result.failure?.paths ?? [])].sort(), [".okloom/config.json", "e2e.mjs"]);
+  assert.equal(result.commands.length, 0);
+});
+
+test("コミットされていない変更があれば不合格", async () => {
+  const { repo, base } = worked("dirty", "ok");
+  write(repo, { "app/src/value.txt": "bad-check\n", "app/src/new.txt": "new\n" });
+  const result = await gate(repo, base);
+
+  assert.equal(result.failure?.stage, "worktree");
+  assert.equal(result.failure?.kind, "uncommitted_changes");
+  assert.deepEqual(result.failure?.paths, ["app/src/value.txt", "app/src/new.txt"]);
+});
+
+test("時間の上限を超えたら、孫プロセスまで止めて不合格", async () => {
+  const { repo, base } = worked("timeout", "slow");
+  const result = await gate(repo, base, { timeoutMs: { e2e: 1500 } });
+
+  assert.equal(result.failure?.stage, "e2e");
+  assert.equal(result.failure?.kind, "timeout");
+  assert.match(result.failure?.reason ?? "", /時間の上限/);
+  const e2eRun = result.commands.find((run) => run.stage === "e2e");
+  assert.equal(e2eRun?.timedOut, true);
+  // 孫プロセスは 4 秒後にファイルを書く。止まっていれば書かれない
+  await sleep(5000);
+  assert.equal(existsSync(join(repo, "app", "late.txt")), false);
+});
+
+test("出力先が worktree の中か、空でなければ例外を投げる", async () => {
+  const { repo, base } = worked("bad-out", "ok");
+  await assert.rejects(gate(repo, base, { outDir: join(repo, "out") }), /worktree/);
+  const used = join(workDir, "used-out");
+  write(used, { "gate.json": "{}" });
+  await assert.rejects(gate(repo, base, { outDir: used }), /空ではありません/);
+});
