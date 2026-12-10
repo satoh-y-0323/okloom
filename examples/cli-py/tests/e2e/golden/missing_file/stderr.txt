@@ -1,0 +1,1 @@
+csvsum: ファイル 'nothing.csv' が見つかりません

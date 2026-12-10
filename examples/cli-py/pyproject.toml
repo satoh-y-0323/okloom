@@ -1,0 +1,40 @@
+[project]
+name = "csvsum"
+version = "0.1.0"
+description = "CSV をキーごとに集計する小さな CLI（Okloom の試行用サンプル）"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.14.11"
+dependencies = []
+
+[project.scripts]
+csvsum = "csvsum.cli:main"
+
+[dependency-groups]
+dev = [
+  "mypy==2.4.1",
+  "pytest==9.2.0",
+  "ruff==0.17.6",
+]
+
+[build-system]
+requires = ["uv_build==0.13.13"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF"]
+# 日本語の文やコメントで全角の括弧やコロンを使うため、紛らわしい文字の検出は外す
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+files = ["src", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--import-mode=importlib"]

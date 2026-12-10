@@ -1,0 +1,2 @@
+# Excel から書き出した形（BOM 付き、CRLF）をそのまま保つ
+tests/e2e/inputs/bom.csv -text

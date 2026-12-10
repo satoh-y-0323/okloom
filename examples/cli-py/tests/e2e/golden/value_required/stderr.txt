@@ -1,0 +1,1 @@
+csvsum: --agg sum には --value が必要です
