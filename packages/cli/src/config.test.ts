@@ -173,6 +173,8 @@ test("ルート（Okloom 自身）の設定は正しく、検証の仕組みを�
     "packages/cli/src/gate.ts",
     "packages/cli/src/evaluator.ts",
     "packages/cli/src/config.ts",
+    "packages/cli/src/approval.ts",
+    "packages/cli/src/merge.ts",
     "scripts/shared-files.test.ts",
     "package.json",
     "examples/web-ts/.okloom/config.json",

@@ -1,5 +1,6 @@
 /**
- * `okloom run` の結果を人に見せる文章：合格したときの PR の本文と、人に回すときの Issue のコメント。
+ * `okloom run` の結果を人に見せる文章：合格したときの PR の本文、人に回すときの Issue のコメント、
+ * 自動マージをやめて人に回すときの PR のコメント、マージ後に落ちたときの Issue。
  *
  * PR の本文は `.github/pull_request_template.md` の見出し（関連 Issue・変えたこと・何で検証したか・
  * 追加した依存とその理由）に沿う。判定の中身は検証ゲート（formatGateReport）・評価役
@@ -8,8 +9,14 @@
 import { type ApprovalDecision, dependencyFiles, formatApprovalReport } from "./approval.ts";
 import { type EvaluationResult, formatEvaluationReport } from "./evaluator.ts";
 import { formatGateReport, type GateResult, type GateStage, STAGE_LABELS } from "./gate.ts";
-import { LABEL_NEEDS_HUMAN } from "./github.ts";
-import { type AttemptOutcome, type AttemptRecord, totalCostUsd } from "./records.ts";
+import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./github.ts";
+import {
+  type AttemptOutcome,
+  type AttemptRecord,
+  type MergeRoundOutcome,
+  type MergeRoundRecord,
+  totalCostUsd,
+} from "./records.ts";
 
 /** PR の本文の上限。GitHub の上限（65,536 文字）より少し小さくする */
 export const PR_BODY_MAX_CHARS = 60_000;
@@ -204,4 +211,102 @@ export function formatHandOffComment(input: HandOffInput): string {
     `確かめてから \`${LABEL_NEEDS_HUMAN}\` ラベルを外すと、次の \`okloom run\` でベースの最新から取り込み直します。`,
   );
   return lines.join("\n");
+}
+
+const MERGE_ROUND_LABELS: Readonly<Record<MergeRoundOutcome, string>> = {
+  merged: "マージした",
+  base_moved: "ベースが進んだので取り込み直し",
+  conflict: "衝突",
+  gate_failed: "①② で不合格",
+  escalated: "承認判定で人に回す",
+  checks_failed: "GitHub のチェックが落ちた",
+  stopped: "人が止めた",
+  timeout: "時間切れ",
+  error: "失敗",
+};
+
+/** 自動マージの各巡の表 */
+export function formatMergeRoundsTable(rounds: readonly MergeRoundRecord[]): string {
+  const lines = ["| 巡 | ベース | 取り込んだコミット | ①② | 結末 |", "|---|---|---|---|---|"];
+  for (const r of rounds) {
+    const gate = r.gate === null ? "—" : r.gate.ok ? "合格" : `不合格（${r.gate.kind ?? ""}）`;
+    const commit = r.commit === null ? "—" : `\`${r.commit.slice(0, 7)}\``;
+    lines.push(
+      `| ${r.round} | \`${r.base.slice(0, 7)}\` | ${commit} | ${gate} | ${MERGE_ROUND_LABELS[r.outcome]} |`,
+    );
+  }
+  return lines.join("\n");
+}
+
+export type MergeHandOffInput = {
+  readonly runId: string;
+  /** 人に回した理由の 1 文 */
+  readonly reason: string;
+  /** 衝突したファイル・落ちた理由など。なければ空 */
+  readonly details: string;
+  readonly rounds: readonly MergeRoundRecord[];
+};
+
+/** 自動マージをやめて PR を人に回すときの、PR のコメント */
+export function formatMergeHandOffComment(input: MergeHandOffInput): string {
+  const lines = [
+    `Okloom はこの PR を自動マージせず、人に回しました（実行 ID \`${input.runId}\`）。`,
+    "",
+    `理由：${input.reason}`,
+    "",
+  ];
+  if (input.details.trim() !== "") {
+    lines.push(clip(input.details, FEEDBACK_MAX_CHARS), "");
+  }
+  if (input.rounds.length > 0) {
+    lines.push(formatMergeRoundsTable(input.rounds), "");
+  }
+  lines.push(
+    `\`${LABEL_NEEDS_REVIEW}\` を付けたので、Okloom はこの PR をもうマージしません。確かめて、人がマージするか閉じてください。閉じると、次の \`okloom run\` が Issue をベースの最新から取り込み直します。`,
+  );
+  return lines.join("\n");
+}
+
+export type BaseFailedInput = {
+  readonly runId: string;
+  readonly baseBranch: string;
+  /** 検証したベースブランチのコミット */
+  readonly commit: string;
+  /** Okloom のマージでできたコミット */
+  readonly mergeCommit: string;
+  readonly pullRequest: string;
+  readonly issueNumber: number;
+  /** 落ちた理由（formatGateFeedback の文章など） */
+  readonly failure: string;
+};
+
+/**
+ * マージ後のベースブランチの検証で落ちたときに作る Issue。「タスク」テンプレートの見出しで書く。
+ * Okloom が取り込むラベルは付けない（直し方を人が決める）
+ */
+export function formatBaseFailedIssue(input: BaseFailedInput): { title: string; body: string } {
+  const short = input.commit.slice(0, 7);
+  return {
+    title: `${input.baseBranch} が、Okloom の自動マージの後の検証で落ちました（${short}）`,
+    body: [
+      "## ゴール",
+      "",
+      `ベースブランチ \`${input.baseBranch}\` を、検証ゲート（①型・lint・テスト、②E2E と証拠）に合格する状態に戻す。`,
+      "",
+      "## 理由",
+      "",
+      `Okloom が ${input.pullRequest}（Issue #${input.issueNumber}）を自動マージした後、\`${input.baseBranch}\` の先端 \`${input.commit}\` で検証ゲートをもう一度回したところ、落ちました（実行 ID \`${input.runId}\`）。マージの前には、最新のベースを取り込んだ状態で合格していました。マージの直前にほかの変更が入ったか、テストが不安定な可能性があります。Okloom は自動ではリバートしません。`,
+      "",
+      fence(clip(input.failure, FEEDBACK_MAX_CHARS)),
+      "",
+      "## 完了条件",
+      "",
+      `- \`${input.baseBranch}\` の先端で、検証ゲートの ①② が通る（直すか、マージのコミット \`${input.mergeCommit}\` をリバートする）`,
+      "- テストが不安定だったなら、原因を直すか、不安定なことを Issue に残す",
+      "",
+      "## 参考",
+      "",
+      `- 実行記録：git の共通ディレクトリの下の \`okloom/runs/${input.runId}/\`（\`after-merge/\` に検証ゲートのログ）`,
+    ].join("\n"),
+  };
 }

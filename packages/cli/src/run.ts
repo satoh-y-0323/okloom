@@ -13,6 +13,8 @@
  *    Issue にコメントして人に回す
  * 7. 合格したら、承認判定（approval.ts）で自動マージしてよいか人に回すかを決め、判定したコミットを
  *    push して、判定と根拠を本文に載せた PR を作る。人に回すなら PR にラベルを付ける。取り込み中の印を外す
+ * 8. 自動マージしてよい PR は、1 件ずつ、最新のベースと合わせて ①② をもう一度回してからマージし、
+ *    マージ後のベースブランチでも ①② を回す（merge.ts）。`--no-merge` なら PR を作るところで止める
  */
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -46,6 +48,7 @@ import {
   type PreviousFailure,
   parseIssueBody,
 } from "./issue.ts";
+import { autoMerge, type MergeTiming, mergeTimingFromEnv, summarizeGate } from "./merge.ts";
 import {
   type AttemptRecord,
   RUN_RECORD_VERSION,
@@ -78,15 +81,21 @@ export const RUN_HELP = `使い方: okloom run [オプション]
 設定（.okloom/config.json）のラベルがすべて付いた Issue を 1 件取り込み、worktree で作業役に
 実装させる。検証（①型・lint・テスト ②E2E ③評価役）に合格したら push して PR を作る。
 PR には承認判定（設定の approval の規則で、自動マージしてよいか人に回すか）を載せ、人に回す
-ものには ${LABEL_NEEDS_REVIEW} ラベルを付ける（マージはまだしない）。
+ものには ${LABEL_NEEDS_REVIEW} ラベルを付ける。自動マージしてよい PR は、ほかの実行と重ならない
+よう 1 件ずつ、最新のベースブランチを取り込んで ①② をもう一度回し、GitHub のチェックを待ってから
+マージする。衝突・不合格・チェックの失敗なら、PR に ${LABEL_NEEDS_REVIEW} を付けて人に回す。
+マージ後のベースブランチでも ①② を回し、落ちたら Issue を作って知らせる。
+合格した後に人が自動マージを止めるには、PR に ${LABEL_NEEDS_REVIEW} を付ける。
 不合格なら理由を渡して直させ、設定の maxFailures 回（既定 3）不合格なら Issue を人に回す。
 
-終了コード: 0 = PR を作った、または取り込む Issue がない。1 = 人に回した、または失敗した
+終了コード: 0 = PR を作った（マージした・人に回した PR を含む）、または取り込む Issue がない。
+            1 = Issue を人に回した、マージ後のベースブランチの検証で落ちた、または失敗した
 
 オプション:
   --project <dir>  リポジトリのルートからのプロジェクトのディレクトリ（既定: いまのディレクトリ）
   --base <branch>  ベースブランチ（既定: ${REMOTE} の既定のブランチ）
   --repo <o/r>     Issue を読むリポジトリ（既定: gh がいまのリポジトリから決める）
+  --no-merge       PR を作るところで止め、自動マージしない
   -h, --help       この説明を表示する
 
 環境変数:
@@ -94,6 +103,9 @@ PR には承認判定（設定の approval の規則で、自動マージして�
                    下の okloom/runs/<実行 ID>/ に書く
   OKLOOM_CLAUDE    起動する claude のパス（既定: claude）
   OKLOOM_GH        起動する gh のパス（既定: gh）
+  OKLOOM_MERGE_POLL_MS     自動マージで GitHub と順番待ちを読み直す間隔（既定: 15000）
+  OKLOOM_MERGE_SETTLE_MS   push の後、チェックが現れるのを待つ時間（既定: 60000）
+  OKLOOM_MERGE_TIMEOUT_MS  順番待ちと、取り込みからマージまでの上限（既定: 3600000）
 `;
 
 class RunError extends Error {
@@ -160,6 +172,7 @@ type RunOptions = {
   readonly project: string | undefined;
   readonly base: string | undefined;
   readonly repo: string | undefined;
+  readonly merge: boolean;
 };
 
 /** 書きかけの run.json。変えるたびに書き直す */
@@ -225,6 +238,12 @@ async function execute(
   env: NodeJS.ProcessEnv,
   cwd: string,
 ): Promise<number> {
+  let timing: MergeTiming;
+  try {
+    timing = mergeTimingFromEnv(env);
+  } catch (error) {
+    throw new RunError(error instanceof Error ? error.message : String(error));
+  }
   const repoRoot = git(["rev-parse", "--show-toplevel"], cwd);
   const prefix = git(["rev-parse", "--show-prefix"], cwd).replace(/\/$/, "");
   const projectDir =
@@ -297,12 +316,15 @@ async function execute(
     commits: [],
     pullRequest: null,
     approval: null,
+    merge: null,
   });
 
   const finish = (status: Exclude<RunStatus, "running">, reason: string | null): void => {
     let commits: string[] = [];
     try {
-      const list = git(["rev-list", "--reverse", `${baseCommit}..HEAD`], worktree);
+      // 判定した（最後の回の）コミットまで。自動マージで worktree の HEAD が動いても変わらない
+      const head = log.record.attempts.at(-1)?.headCommit ?? "HEAD";
+      const list = git(["rev-list", "--reverse", `${baseCommit}..${head}`], worktree);
       commits = list === "" ? [] : list.split("\n");
     } catch {
       // worktree が読めなくても、結末は残す
@@ -344,6 +366,8 @@ async function execute(
       log,
       finish,
       handOff,
+      merge: options.merge,
+      timing,
     });
   } catch (error) {
     // ランナー自身の失敗（git・gh など）。結末を記録に残してから、呼ぶ側に返す
@@ -370,6 +394,8 @@ type LoopContext = {
   readonly log: RunLog;
   readonly finish: (status: Exclude<RunStatus, "running">, reason: string | null) => void;
   readonly handOff: (headline: string, pushed?: boolean) => number;
+  readonly merge: boolean;
+  readonly timing: MergeTiming;
 };
 
 /** 作業役 → ①② → ③ を、合格するか人に回すまで繰り返す */
@@ -465,14 +491,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
       outDir: join(runDir, gateDir),
       env,
     });
-    const gateSummary: AttemptRecord["gate"] = {
-      dir: gateDir,
-      ok: gate.ok,
-      stage: gate.failure?.stage ?? null,
-      kind: gate.failure?.kind ?? null,
-      reason: gate.failure?.reason ?? null,
-      durationMs: gate.durationMs,
-    };
+    const gateSummary = summarizeGate(gateDir, gate);
     if (!gate.ok) {
       const fixable = !GATE_UNFIXABLE.has(gate.failure.kind);
       const feedback = formatGateFeedback(gate);
@@ -530,6 +549,10 @@ async function attemptLoop(context: LoopContext): Promise<number> {
         return await openPullRequest({
           config,
           projectDir,
+          repoRoot: context.repoRoot,
+          env,
+          merge: context.merge,
+          timing: context.timing,
           issueLabels: issue.labels,
           github,
           output,
@@ -575,6 +598,11 @@ async function attemptLoop(context: LoopContext): Promise<number> {
 type PullRequestContext = {
   readonly config: OkloomConfig;
   readonly projectDir: string;
+  readonly repoRoot: string;
+  readonly env: NodeJS.ProcessEnv;
+  /** 自動マージしてよい PR をマージするか（`--no-merge` なら false） */
+  readonly merge: boolean;
+  readonly timing: MergeTiming;
   readonly issueLabels: readonly string[];
   readonly github: GitHub;
   readonly output: Output;
@@ -588,7 +616,7 @@ type PullRequestContext = {
   readonly handOff: (headline: string, pushed?: boolean) => number;
 };
 
-/** 合格したコミットの承認判定をし、push して PR を作り、取り込み中の印を外す */
+/** 合格したコミットの承認判定をし、push して PR を作り、取り込み中の印を外す。自動マージしてよければマージする */
 async function openPullRequest(context: PullRequestContext): Promise<number> {
   const { github, output, log, runDir, headCommit, gate } = context;
   const summary = log.record;
@@ -598,17 +626,17 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   const changes = parseNumstat(
     git(["diff", "--numstat", "-z", "--no-renames", summary.base.commit, headCommit], worktree),
   );
-  // 承認判定（decisions.md M2 #56）。マージは #57 で行う
+  // 承認判定（decisions.md M2 #56）
+  const e2e = {
+    passedCommands: gate.commands.filter((run) => run.stage === "e2e" && run.exitCode === 0).length,
+    evidenceFiles: gate.evidence.length,
+  };
   const approval = judgeApproval({
     rules: context.config.approval,
     projectDir: context.projectDir,
     changes,
     issueLabels: context.issueLabels,
-    e2e: {
-      passedCommands: gate.commands.filter((run) => run.stage === "e2e" && run.exitCode === 0)
-        .length,
-      evidenceFiles: gate.evidence.length,
-    },
+    e2e,
   });
   log.update({ approval });
   output.stdout(
@@ -650,10 +678,37 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     );
   }
   log.update({ pullRequest });
-  context.finish("pr_created", null);
   github.editLabels(summary.issue.number, { remove: [LABEL_IN_PROGRESS] });
-  output.stdout(`PR を作りました: ${pullRequest}\n実行記録: ${runDir}\n`);
-  return 0;
+  output.stdout(`PR を作りました: ${pullRequest}\n`);
+
+  // 自動マージ（decisions.md M2 #57）。PR が開いている間は Issue を取り込み直さないので、印は先に外してよい
+  let exitCode = 0;
+  if (approval.autoMerge && context.merge) {
+    const merge = await autoMerge({
+      runId: summary.runId,
+      repoRoot: context.repoRoot,
+      worktree,
+      projectDir: context.projectDir,
+      baseBranch: summary.base.branch,
+      branch,
+      headCommit,
+      issueNumber: summary.issue.number,
+      pullRequest,
+      runDir,
+      e2e,
+      env: context.env,
+      github,
+      output,
+      timing: context.timing,
+    });
+    log.update({ merge });
+    if (merge.status === "base_failed") exitCode = 1;
+  } else if (approval.autoMerge) {
+    output.stdout("--no-merge なので、自動マージしません\n");
+  }
+  context.finish("pr_created", null);
+  output.stdout(`実行記録: ${runDir}\n`);
+  return exitCode;
 }
 
 /** `okloom run` の入口。終了コードを返す */
@@ -663,7 +718,13 @@ export async function runCommand(
   env: NodeJS.ProcessEnv = process.env,
   cwd: string = process.cwd(),
 ): Promise<number> {
-  let values: { project?: string; base?: string; repo?: string; help?: boolean };
+  let values: {
+    project?: string;
+    base?: string;
+    repo?: string;
+    "no-merge"?: boolean;
+    help?: boolean;
+  };
   try {
     ({ values } = parseArgs({
       args: [...args],
@@ -671,6 +732,7 @@ export async function runCommand(
         project: { type: "string" },
         base: { type: "string" },
         repo: { type: "string" },
+        "no-merge": { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
       strict: true,
@@ -688,7 +750,12 @@ export async function runCommand(
   }
   try {
     return await execute(
-      { project: values.project, base: values.base, repo: values.repo },
+      {
+        project: values.project,
+        base: values.base,
+        repo: values.repo,
+        merge: values["no-merge"] !== true,
+      },
       output,
       env,
       cwd,

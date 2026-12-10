@@ -166,8 +166,8 @@ function scenario(name: string, issues: FakeGhIssue[], runs: FakeRun[]) {
             .filter(Boolean)
             .map((line) => JSON.parse(line) as FakeCall)
         : [],
-    run: () =>
-      spawnSync(process.execPath, [entry, "run"], {
+    run: (...args: string[]) =>
+      spawnSync(process.execPath, [entry, "run", ...args], {
         cwd: join(user, "app"),
         encoding: "utf8",
         env: {
@@ -199,7 +199,8 @@ function remoteBranches(): string {
   return git(["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/"], remote);
 }
 
-test("1 回目で合格：push して PR を作り、取り込み中の印を外す", () => {
+// 自動マージ（merge.ts）は merge.e2e.test.ts で確かめる。ここでは --no-merge で PR を作るところまでを見る
+test("1 回目で合格：push して PR を作り、取り込み中の印を外す（--no-merge ならマージしない）", () => {
   assert.ok(existsSync(entry), `${entry} がありません。先に npm run build を実行してください`);
   const s = scenario(
     "first-pass",
@@ -225,7 +226,7 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
       evaluator(true),
     ],
   );
-  const result = s.run();
+  const result = s.run("--no-merge");
   assert.equal(result.status, 0, result.stderr);
   assert.match(
     result.stdout,
@@ -341,6 +342,12 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
     changedFiles: 1,
     changedLines: 2,
   });
+
+  // --no-merge なので自動マージに進まない。ベースブランチは動かない
+  assert.match(result.stdout, /--no-merge なので、自動マージしません/);
+  assert.equal(summary.merge, null);
+  assert.equal(git(["rev-parse", "refs/heads/main"], remote), baseCommit);
+  assert.equal(pr.state ?? "OPEN", "OPEN");
 
   // 利用者の作業ツリーは変わらない
   assert.equal(git(["status", "--porcelain"], user), userStatusBefore);

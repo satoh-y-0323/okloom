@@ -1,0 +1,241 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import type { PullRequestView } from "./github.ts";
+import {
+  acquireMergeLock,
+  DEFAULT_MERGE_TIMING,
+  mergeTimingFromEnv,
+  nextMergeStep,
+} from "./merge.ts";
+import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
+
+const root = mkdtempSync(join(tmpdir(), "okloom-merge-"));
+after(() => rmSync(root, { recursive: true, force: true }));
+
+const head = "a".repeat(40);
+const view = (change: Partial<PullRequestView> = {}): PullRequestView => ({
+  state: "OPEN",
+  isDraft: false,
+  labels: [],
+  headRefOid: head,
+  mergeStateStatus: "CLEAN",
+  reviewDecision: "",
+  checks: [{ name: "check", bucket: "pass" }],
+  mergeCommit: null,
+  ...change,
+});
+const settled = { headCommit: head, checksSettled: true };
+
+test("チェックがすべて通り、マージできる状態ならマージする", () => {
+  assert.deepEqual(nextMergeStep(view(), settled), { kind: "merge" });
+  assert.deepEqual(nextMergeStep(view({ mergeStateStatus: "HAS_HOOKS" }), settled), {
+    kind: "merge",
+  });
+});
+
+test("人が止めた PR はマージしない：okloom:needs-review・閉じた・下書き・人がマージした", () => {
+  const cases: [Partial<PullRequestView>, RegExp][] = [
+    [{ labels: ["okloom:needs-review"] }, /okloom:needs-review/],
+    [{ state: "CLOSED" }, /閉じられていました/],
+    [{ state: "MERGED" }, /すでにマージされていました/],
+    [{ isDraft: true }, /下書き/],
+  ];
+  for (const [change, reason] of cases) {
+    const step = nextMergeStep(view(change), settled);
+    assert.equal(step.kind, "stop", JSON.stringify(change));
+    if (step.kind === "stop") assert.match(step.reason, reason);
+  }
+  // ラベルはチェックの失敗より先に見る（人の判断を優先する）
+  const both = nextMergeStep(
+    view({ labels: ["okloom:needs-review"], checks: [{ name: "ci", bucket: "fail" }] }),
+    settled,
+  );
+  assert.equal(both.kind, "stop");
+});
+
+test("チェックが落ちたら人に回し、待ちがあれば待つ", () => {
+  const failed = nextMergeStep(
+    view({
+      checks: [
+        { name: "lint", bucket: "pass" },
+        { name: "test (windows)", bucket: "fail" },
+        { name: "e2e", bucket: "pending" },
+      ],
+    }),
+    settled,
+  );
+  assert.deepEqual(failed, {
+    kind: "hand_off",
+    outcome: "checks_failed",
+    reason: "GitHub のチェックが落ちました: test (windows)",
+  });
+  const pending = nextMergeStep(view({ checks: [{ name: "e2e", bucket: "pending" }] }), settled);
+  assert.deepEqual(pending, { kind: "wait", reason: "GitHub のチェックを待っています: e2e" });
+});
+
+test("GitHub が head を反映するまで・マージできるかわかるまで・ブランチ保護の条件を待つ", () => {
+  assert.equal(nextMergeStep(view({ headRefOid: "b".repeat(40) }), settled).kind, "wait");
+  assert.equal(nextMergeStep(view({ mergeStateStatus: "UNKNOWN" }), settled).kind, "wait");
+  assert.equal(nextMergeStep(view({ mergeStateStatus: "BLOCKED" }), settled).kind, "wait");
+  const review = nextMergeStep(
+    view({ mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED" }),
+    settled,
+  );
+  assert.equal(review.kind, "hand_off");
+  if (review.kind === "hand_off") assert.equal(review.outcome, "escalated");
+});
+
+test("ベースが進んで取り込みが要る（BEHIND・DIRTY）なら、取り込み直す", () => {
+  assert.deepEqual(nextMergeStep(view({ mergeStateStatus: "BEHIND" }), settled), {
+    kind: "base_moved",
+  });
+  assert.deepEqual(nextMergeStep(view({ mergeStateStatus: "DIRTY" }), settled), {
+    kind: "base_moved",
+  });
+});
+
+test("チェックが 1 つもなければ、現れるのを待つ時間が過ぎてからマージする", () => {
+  const none = view({ checks: [] });
+  assert.equal(nextMergeStep(none, { headCommit: head, checksSettled: false }).kind, "wait");
+  assert.equal(nextMergeStep(none, settled).kind, "merge");
+});
+
+test("待ち時間は環境変数で変えられ、不正な値は例外にする", () => {
+  assert.deepEqual(mergeTimingFromEnv({}), DEFAULT_MERGE_TIMING);
+  assert.deepEqual(
+    mergeTimingFromEnv({
+      OKLOOM_MERGE_POLL_MS: "10",
+      OKLOOM_MERGE_SETTLE_MS: "0",
+      OKLOOM_MERGE_TIMEOUT_MS: "5000",
+    }),
+    { pollMs: 10, settleMs: 0, timeoutMs: 5000 },
+  );
+  assert.throws(
+    () => mergeTimingFromEnv({ OKLOOM_MERGE_POLL_MS: "1.5" }),
+    /OKLOOM_MERGE_POLL_MS は 0 以上の整数/,
+  );
+  assert.throws(() => mergeTimingFromEnv({ OKLOOM_MERGE_TIMEOUT_MS: "-1" }), /0 以上の整数/);
+});
+
+test("マージの順番：取れるのは 1 つだけで、放すと次が取れる。時間の上限を過ぎたら null", async () => {
+  const lockPath = join(root, "one.lock");
+  const first = await acquireMergeLock(lockPath, "run-1", { pollMs: 5, timeoutMs: 1000 });
+  assert.ok(first);
+  assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).runId, "run-1");
+  let waitedFor = "";
+  const second = await acquireMergeLock(
+    lockPath,
+    "run-2",
+    { pollMs: 5, timeoutMs: 50 },
+    (holder) => {
+      waitedFor = holder;
+    },
+  );
+  assert.equal(second, null);
+  assert.equal(waitedFor, "run-1");
+
+  const third = acquireMergeLock(lockPath, "run-3", { pollMs: 5, timeoutMs: 5000 });
+  setTimeout(() => first.release(), 100);
+  const got = await third;
+  assert.ok(got);
+  assert.ok(got.waitedMs >= 50, String(got.waitedMs));
+  got.release();
+  assert.equal(existsSync(lockPath), false);
+});
+
+test("マージの順番：止まった実行（もういないプロセス）の印は消して取り直す", async () => {
+  const lockPath = join(root, "stale.lock");
+  // 終わったプロセスの番号を使う
+  const child = spawn(process.execPath, ["-e", ""]);
+  const pid = child.pid;
+  await new Promise((resolve) => child.on("exit", resolve));
+  writeFileSync(lockPath, JSON.stringify({ pid, host: hostname(), runId: "dead" }));
+  const lock = await acquireMergeLock(lockPath, "alive", { pollMs: 5, timeoutMs: 1000 });
+  assert.ok(lock);
+  assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).runId, "alive");
+  lock.release();
+
+  // 別のホストの印は確かめられないので、消さずに待つ
+  writeFileSync(lockPath, JSON.stringify({ pid, host: `${hostname()}-other`, runId: "remote" }));
+  assert.equal(await acquireMergeLock(lockPath, "x", { pollMs: 5, timeoutMs: 30 }), null);
+});
+
+test("マージの順番：同時に取りに行く複数のプロセスは、放してすぐ終わる持ち主がいても、重ならずに 1 つずつ進む", async () => {
+  const lockPath = join(root, "many.lock");
+  const log = join(root, "many.log");
+  const script = `
+import { appendFileSync } from "node:fs";
+import { acquireMergeLock } from ${JSON.stringify(new URL("./merge.ts", import.meta.url).href)};
+const lock = await acquireMergeLock(process.argv[1], process.argv[2], { pollMs: 5, timeoutMs: 20000 });
+appendFileSync(process.argv[3], "start " + process.argv[2] + "\\n");
+await new Promise((r) => setTimeout(r, 50));
+appendFileSync(process.argv[3], "end " + process.argv[2] + "\\n");
+lock.release();
+`;
+  const runs = ["a", "b", "c", "d", "e", "f"].map(
+    (id) =>
+      new Promise<number | null>((resolve) => {
+        const child = spawn(
+          process.execPath,
+          ["--input-type=module", "-e", script, lockPath, id, log],
+          { stdio: "inherit" },
+        );
+        child.on("exit", resolve);
+      }),
+  );
+  assert.deepEqual(await Promise.all(runs), [0, 0, 0, 0, 0, 0]);
+  const lines = readFileSync(log, "utf8").trim().split("\n");
+  assert.equal(lines.length, 12);
+  for (let i = 0; i < lines.length; i += 2) {
+    const id = lines[i]?.split(" ")[1];
+    assert.deepEqual([lines[i], lines[i + 1]], [`start ${id}`, `end ${id}`], lines.join("\n"));
+  }
+});
+
+test("自動マージをやめるときの PR のコメントと、マージ後に落ちたときの Issue", () => {
+  const comment = formatMergeHandOffComment({
+    runId: "20261210T000000Z-abcdef",
+    reason: "最新のベースブランチ（`ccccccc`）を取り込むと衝突しました",
+    details: "衝突したファイル:\n\n- `app/src/value.txt`",
+    rounds: [
+      {
+        round: 1,
+        base: "c".repeat(40),
+        commit: null,
+        gate: null,
+        approval: null,
+        outcome: "conflict",
+      },
+    ],
+  });
+  assert.match(comment, /自動マージせず、人に回しました（実行 ID `20261210T000000Z-abcdef`）/);
+  assert.match(comment, /理由：最新のベースブランチ/);
+  assert.match(comment, /- `app\/src\/value.txt`/);
+  assert.match(comment, /\| 1 \| `ccccccc` \| — \| — \| 衝突 \|/);
+  assert.match(
+    comment,
+    /`okloom:needs-review` を付けたので、Okloom はこの PR をもうマージしません/,
+  );
+
+  const issue = formatBaseFailedIssue({
+    runId: "r1",
+    baseBranch: "main",
+    commit: "e".repeat(40),
+    mergeCommit: "e".repeat(40),
+    pullRequest: "https://github.com/o/r/pull/9",
+    issueNumber: 8,
+    failure: "検証ゲートの「①型・lint・テスト」で不合格になりました（command_failed）。",
+  });
+  assert.equal(issue.title, "main が、Okloom の自動マージの後の検証で落ちました（eeeeeee）");
+  for (const heading of ["## ゴール", "## 理由", "## 完了条件", "## 参考"]) {
+    assert.ok(issue.body.includes(`\n${heading}\n`) || issue.body.startsWith(heading), heading);
+  }
+  assert.match(issue.body, /https:\/\/github.com\/o\/r\/pull\/9（Issue #8）/);
+  assert.match(issue.body, /自動ではリバートしません/);
+  assert.match(issue.body, /```text\n検証ゲートの「①型・lint・テスト」で不合格/);
+  assert.match(issue.body, /`okloom\/runs\/r1\/`/);
+});

@@ -48,6 +48,17 @@ export const ATTEMPT_OUTCOMES = [
 ] as const;
 export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
 
+/** ①② 検証ゲート 1 回の要約。段と種類は gate.ts が正本 */
+export type GateSummary = {
+  /** 出力先。実行記録のディレクトリからの相対パス */
+  readonly dir: string;
+  readonly ok: boolean;
+  readonly stage: string | null;
+  readonly kind: string | null;
+  readonly reason: string | null;
+  readonly durationMs: number;
+};
+
 /**
  * 1 回の試行の記録。run.json の attempts に入り、PR の本文と人に回すコメントにも使う。
  * ゲートの段と種類・評価役の判定・作業役の失敗の種類は、それぞれ gate.ts・evaluator.ts・claude.ts が
@@ -73,14 +84,7 @@ export type AttemptRecord = {
   /** 作業役が終わったときの HEAD */
   readonly headCommit: string;
   /** ①② 検証ゲート。作業役が失敗してゲートまで進まなければ null */
-  readonly gate: {
-    readonly dir: string;
-    readonly ok: boolean;
-    readonly stage: string | null;
-    readonly kind: string | null;
-    readonly reason: string | null;
-    readonly durationMs: number;
-  } | null;
+  readonly gate: GateSummary | null;
   /** ③ 評価役。①② に合格しなければ null */
   readonly evaluator: {
     readonly dir: string;
@@ -111,6 +115,68 @@ export type ApprovalRecord = {
   readonly changedLines: number;
 };
 
+/**
+ * 自動マージの結末（merge.ts）。
+ * merged：マージし、マージ後のベースブランチの検証にも合格した。base_failed：マージしたが、マージ後の
+ * ベースブランチの検証で落ちた（Issue を作って人に知らせた）。needs_review：マージせずに PR を人に回した
+ * （衝突・取り込み後の不合格・承認判定・CI・時間切れ・gh や git の失敗）。stopped：人が止めた
+ * （PR に okloom:needs-review を付けた・PR を閉じた・人がマージした）
+ */
+export const MERGE_STATUSES = ["merged", "base_failed", "needs_review", "stopped"] as const;
+export type MergeStatus = (typeof MERGE_STATUSES)[number];
+
+/**
+ * 自動マージの 1 巡（最新のベースを取り込む → ①② → 承認判定 → push → CI を待つ → マージ）の結末。
+ * base_moved は、マージの直前にベースが進んでいたので次の巡に進んだもの
+ */
+export const MERGE_ROUND_OUTCOMES = [
+  "merged",
+  "base_moved",
+  "conflict",
+  "gate_failed",
+  "escalated",
+  "checks_failed",
+  "stopped",
+  "timeout",
+  "error",
+] as const;
+export type MergeRoundOutcome = (typeof MERGE_ROUND_OUTCOMES)[number];
+
+export type MergeRoundRecord = {
+  readonly round: number;
+  /** 取り込んだベースブランチのコミット */
+  readonly base: string;
+  /** ベースを取り込んだ後の PR のコミット（取り込む必要がなければ判定済みのコミット）。衝突なら null */
+  readonly commit: string | null;
+  /** ①② をもう一度回した結果。ベースが動いておらず回す必要がない、または衝突したなら null */
+  readonly gate: GateSummary | null;
+  /** マージの直前の承認判定。そこまで進まなければ null */
+  readonly approval: ApprovalRecord | null;
+  readonly outcome: MergeRoundOutcome;
+};
+
+export type MergeRecord = {
+  readonly status: MergeStatus;
+  /** マージしなかった理由・マージ後に落ちた理由。合格してマージしたなら null */
+  readonly reason: string | null;
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  /** マージの順番待ち（ほかの実行のマージが終わるのを待った時間） */
+  readonly lockWaitMs: number;
+  readonly rounds: readonly MergeRoundRecord[];
+  /** ベースブランチにできたコミット。マージしていなければ null */
+  readonly mergeCommit: string | null;
+  /** マージ後のベースブランチの検証。マージしていなければ null */
+  readonly afterMerge: {
+    /** 検証したベースブランチのコミット */
+    readonly commit: string;
+    /** ①② の結果。fetch などに失敗して動かせなければ null（落ちたものとして Issue を作る） */
+    readonly gate: GateSummary | null;
+    /** 落ちたときに作った Issue の URL */
+    readonly issue: string | null;
+  } | null;
+};
+
 /** 実行全体の要約（run.json、版 3） */
 export type RunRecord = {
   readonly version: typeof RUN_RECORD_VERSION;
@@ -139,6 +205,11 @@ export type RunRecord = {
    * この項目を足す前の記録は null（読むときは、無ければ null とみなす）
    */
   readonly approval: ApprovalRecord | null;
+  /**
+   * 自動マージ（M2 #57 で足した項目）。承認判定で自動マージしてよいとされ、マージに進んだときだけ入る。
+   * それ以外とこの項目を足す前の記録は null（読むときは、無ければ null とみなす）
+   */
+  readonly merge: MergeRecord | null;
 };
 
 /** Stop hook の判定 1 回分（plugin/lib/stop-hook.ts の StopHookEvent のうち、読む側が使う項目） */
@@ -293,25 +364,23 @@ function stringsAt(object: Json, key: string, path: string): string[] {
   });
 }
 
+function gateSummaryOf(value: unknown, path: string): GateSummary {
+  const g = objectAt(value, path);
+  return {
+    dir: stringAt(g, "dir", path),
+    ok: booleanAt(g, "ok", path),
+    stage: nullableStringAt(g, "stage", path),
+    kind: nullableStringAt(g, "kind", path),
+    reason: nullableStringAt(g, "reason", path),
+    durationMs: numberAt(g, "durationMs", path),
+  };
+}
+
 function attemptOf(value: unknown, path: string): AttemptRecord {
   const a = objectAt(value, path);
   const w = objectAt(a.worker, `${path}.worker`);
   const wp = `${path}.worker`;
-  const gate =
-    a.gate === null
-      ? null
-      : (() => {
-          const g = objectAt(a.gate, `${path}.gate`);
-          const gp = `${path}.gate`;
-          return {
-            dir: stringAt(g, "dir", gp),
-            ok: booleanAt(g, "ok", gp),
-            stage: nullableStringAt(g, "stage", gp),
-            kind: nullableStringAt(g, "kind", gp),
-            reason: nullableStringAt(g, "reason", gp),
-            durationMs: numberAt(g, "durationMs", gp),
-          };
-        })();
+  const gate = a.gate === null ? null : gateSummaryOf(a.gate, `${path}.gate`);
   const evaluator =
     a.evaluator === null
       ? null
@@ -366,6 +435,43 @@ function approvalOf(value: unknown, path: string): ApprovalRecord {
   };
 }
 
+function mergeOf(value: unknown, path: string): MergeRecord {
+  const m = objectAt(value, path);
+  const after =
+    m.afterMerge === null
+      ? null
+      : (() => {
+          const a = objectAt(m.afterMerge, `${path}.afterMerge`);
+          const ap = `${path}.afterMerge`;
+          return {
+            commit: stringAt(a, "commit", ap),
+            gate: a.gate === null ? null : gateSummaryOf(a.gate, `${ap}.gate`),
+            issue: nullableStringAt(a, "issue", ap),
+          };
+        })();
+  return {
+    status: oneOf(m, "status", path, MERGE_STATUSES),
+    reason: nullableStringAt(m, "reason", path),
+    startedAt: timeAt(m, "startedAt", path),
+    finishedAt: timeAt(m, "finishedAt", path),
+    lockWaitMs: numberAt(m, "lockWaitMs", path),
+    rounds: arrayAt(m, "rounds", path).map((round, i) => {
+      const rp = `${path}.rounds[${i}]`;
+      const r = objectAt(round, rp);
+      return {
+        round: integerAt(r, "round", rp, 1),
+        base: stringAt(r, "base", rp),
+        commit: nullableStringAt(r, "commit", rp),
+        gate: r.gate === null ? null : gateSummaryOf(r.gate, `${rp}.gate`),
+        approval: r.approval === null ? null : approvalOf(r.approval, `${rp}.approval`),
+        outcome: oneOf(r, "outcome", rp, MERGE_ROUND_OUTCOMES),
+      };
+    }),
+    mergeCommit: nullableStringAt(m, "mergeCommit", path),
+    afterMerge: after,
+  };
+}
+
 /**
  * run.json の中身（JSON.parse 済み）を検証する。版が違うもの・形が崩れたものは、理由を返す。
  * 知らない項目は無視する（同じ版のうちに項目を足しても、古い読み手が読めるように）
@@ -412,6 +518,7 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         r.approval === undefined || r.approval === null
           ? null
           : approvalOf(r.approval, `${p}.approval`),
+      merge: r.merge === undefined || r.merge === null ? null : mergeOf(r.merge, `${p}.merge`),
     };
     if (
       record.approval !== null &&
@@ -427,6 +534,23 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         ok: false,
         reason: `run.json の status（${record.status}）と finishedAt が合いません`,
       };
+    }
+    if (record.merge !== null) {
+      const { merge } = record;
+      const merged = merge.status === "merged" || merge.status === "base_failed";
+      if (record.pullRequest === null || record.approval?.autoMerge !== true) {
+        return {
+          ok: false,
+          reason:
+            "run.json の merge があるのに、PR がないか、承認判定が自動マージしてよいではありません",
+        };
+      }
+      if (merged !== (merge.mergeCommit !== null) || merged !== (merge.afterMerge !== null)) {
+        return {
+          ok: false,
+          reason: `run.json の merge.status（${merge.status}）と、mergeCommit・afterMerge が合いません`,
+        };
+      }
     }
     if (record.status === "pr_created" && record.pullRequest === null) {
       return {

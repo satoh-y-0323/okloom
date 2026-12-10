@@ -12,7 +12,10 @@ import { spawnSync } from "node:child_process";
 export const LABEL_IN_PROGRESS = "okloom:in-progress";
 /** 人に回した印。Okloom はこのラベルの付いた Issue を拾わない。人が外すと、また拾う */
 export const LABEL_NEEDS_HUMAN = "okloom:needs-human";
-/** 承認判定（approval.ts）で人に回した PR の印。自動マージしない */
+/**
+ * 人に回した PR の印。承認判定（approval.ts）か自動マージ（merge.ts）が付ける。付いた PR は自動マージしない。
+ * 合格した後に人が付けると、自動マージを止められる。人に回した PR は人がマージする
+ */
 export const LABEL_NEEDS_REVIEW = "okloom:needs-review";
 
 /** Okloom が使うラベル。無ければ作る */
@@ -26,7 +29,7 @@ export const OKLOOM_LABELS: ReadonlyArray<{
   {
     name: LABEL_NEEDS_REVIEW,
     color: "fbca04",
-    description: "Okloom の承認判定で人に回した PR（自動マージしない）",
+    description: "Okloom が人に回した PR（自動マージしない。付けると止まる）",
   },
 ];
 
@@ -191,6 +194,91 @@ export class GitHub {
     this.#gh(["issue", "comment", String(issue), "--body-file", "-"], body);
   }
 
+  /** Issue のいまのラベル */
+  issueLabels(issue: number): string[] {
+    const raw = this.#json(["issue", "view", String(issue), "--json", "labels"], "gh issue view");
+    return labelNames((raw as Record<string, unknown>).labels);
+  }
+
+  /** PR のいまの状態（自動マージの前に読み直す） */
+  viewPullRequest(pr: string): PullRequestView {
+    const raw = this.#json(
+      ["pr", "view", pr, "--json", PULL_REQUEST_VIEW_FIELDS.join(",")],
+      "gh pr view",
+    ) as Record<string, unknown>;
+    const { state, isDraft, headRefOid, mergeStateStatus, reviewDecision } = raw;
+    if (
+      typeof state !== "string" ||
+      typeof headRefOid !== "string" ||
+      typeof mergeStateStatus !== "string"
+    ) {
+      throw new GitHubError(
+        "gh pr view の出力に、state・headRefOid・mergeStateStatus の足りないものがあります",
+      );
+    }
+    const mergeCommit = raw.mergeCommit as { oid?: unknown } | null | undefined;
+    return {
+      state,
+      isDraft: isDraft === true,
+      labels: labelNames(raw.labels),
+      headRefOid,
+      mergeStateStatus,
+      reviewDecision: typeof reviewDecision === "string" ? reviewDecision : "",
+      checks: Array.isArray(raw.statusCheckRollup) ? raw.statusCheckRollup.map(toCheck) : [],
+      mergeCommit: typeof mergeCommit?.oid === "string" ? mergeCommit.oid : null,
+    };
+  }
+
+  addPullRequestLabels(pr: string, labels: readonly string[]): void {
+    this.#gh(["pr", "edit", pr, "--add-label", labels.join(",")]);
+  }
+
+  commentPullRequest(pr: string, body: string): void {
+    this.#gh(["pr", "comment", pr, "--body-file", "-"], body);
+  }
+
+  /**
+   * PR を squash でマージする。PR の head が headCommit でなければ GitHub が断る（判定していない
+   * コミットをマージしない）。`--delete-branch` は手元のブランチまで切り替えるので使わない
+   */
+  mergePullRequest(
+    pr: string,
+    merge: { readonly headCommit: string; readonly body: string },
+  ): void {
+    this.#gh(
+      ["pr", "merge", pr, "--squash", "--match-head-commit", merge.headCommit, "--body-file", "-"],
+      merge.body,
+    );
+  }
+
+  /** Issue を作り、URL を返す。ラベルは先に作っておく */
+  createIssue(issue: {
+    readonly title: string;
+    readonly body: string;
+    readonly labels?: readonly string[];
+  }): string {
+    const labelArgs = (issue.labels ?? []).flatMap((label) => ["--label", label]);
+    const stdout = this.#gh(
+      ["issue", "create", "--title", issue.title, ...labelArgs, "--body-file", "-"],
+      issue.body,
+    );
+    return lastUrl(stdout, "gh issue create");
+  }
+
+  #json(args: readonly string[], shown: string): unknown {
+    const stdout = this.#gh(args);
+    let raw: unknown;
+    try {
+      raw = JSON.parse(stdout);
+    } catch {
+      throw new GitHubError(`${shown} の出力を JSON として読めません: ${stdout.slice(0, 200)}`);
+    }
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+      throw new GitHubError(`${shown} の出力がオブジェクトではありません`);
+    }
+    return raw;
+  }
+
   /** PR を作り、URL を返す。ブランチ（head）は先に push しておく。ラベルは先に作っておく */
   createPullRequest(pr: {
     readonly base: string;
@@ -216,15 +304,84 @@ export class GitHub {
       ],
       pr.body,
     );
-    // gh は作った PR の URL を最後の行に書く
-    const url = stdout.trim().split("\n").at(-1)?.trim() ?? "";
-    if (!/^https?:\/\//.test(url)) {
-      throw new GitHubError(
-        `gh pr create の出力から PR の URL を読めません: ${stdout.slice(0, 200)}`,
-      );
-    }
-    return url;
+    return lastUrl(stdout, "gh pr create");
   }
+}
+
+/** gh は作った PR・Issue の URL を最後の行に書く */
+function lastUrl(stdout: string, shown: string): string {
+  const url = stdout.trim().split("\n").at(-1)?.trim() ?? "";
+  if (!/^https?:\/\//.test(url)) {
+    throw new GitHubError(`${shown} の出力から URL を読めません: ${stdout.slice(0, 200)}`);
+  }
+  return url;
+}
+
+/** `gh pr view --json` で読む項目 */
+const PULL_REQUEST_VIEW_FIELDS = [
+  "state",
+  "isDraft",
+  "labels",
+  "headRefOid",
+  "mergeStateStatus",
+  "reviewDecision",
+  "statusCheckRollup",
+  "mergeCommit",
+] as const;
+
+/** CI のチェック 1 つ。結果は 3 つに分ける */
+export type PullRequestCheck = {
+  readonly name: string;
+  readonly bucket: "pass" | "fail" | "pending";
+};
+
+export type PullRequestView = {
+  /** OPEN・CLOSED・MERGED */
+  readonly state: string;
+  readonly isDraft: boolean;
+  readonly labels: readonly string[];
+  /** GitHub が見ている head のコミット */
+  readonly headRefOid: string;
+  /** GitHub の mergeStateStatus（CLEAN・BLOCKED・BEHIND・DIRTY・UNSTABLE・HAS_HOOKS・UNKNOWN など） */
+  readonly mergeStateStatus: string;
+  /** レビューの状態（APPROVED・REVIEW_REQUIRED・CHANGES_REQUESTED、なければ空） */
+  readonly reviewDecision: string;
+  /** head のコミットに付いたチェック（GitHub Actions の CheckRun と、外部の StatusContext） */
+  readonly checks: readonly PullRequestCheck[];
+  /** マージ済みなら、ベースブランチにできたコミット */
+  readonly mergeCommit: string | null;
+};
+
+const PASSED_CONCLUSIONS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
+
+/**
+ * statusCheckRollup の 1 件を、合格・不合格・待ちに分ける。CheckRun は status と conclusion、
+ * StatusContext は state を見る。終わっていて SUCCESS・NEUTRAL・SKIPPED 以外は不合格にする
+ */
+function toCheck(value: unknown): PullRequestCheck {
+  const v = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
+  const name = String(v.name ?? v.context ?? "(名前なし)");
+  if (v.__typename === "StatusContext") {
+    const state = String(v.state ?? "");
+    if (state === "SUCCESS") return { name, bucket: "pass" };
+    if (state === "PENDING" || state === "EXPECTED") return { name, bucket: "pending" };
+    return { name, bucket: "fail" };
+  }
+  if (v.status !== "COMPLETED") return { name, bucket: "pending" };
+  return { name, bucket: PASSED_CONCLUSIONS.has(String(v.conclusion)) ? "pass" : "fail" };
+}
+
+function labelNames(labels: unknown): string[] {
+  return Array.isArray(labels)
+    ? labels.flatMap((label: unknown) =>
+        typeof label === "object" &&
+        label !== null &&
+        "name" in label &&
+        typeof label.name === "string"
+          ? [label.name]
+          : [],
+      )
+    : [];
 }
 
 function toIssue(value: unknown): Issue {
@@ -235,15 +392,11 @@ function toIssue(value: unknown): Issue {
   if (typeof number !== "number" || typeof title !== "string" || typeof url !== "string") {
     throw new GitHubError("gh issue list の出力に、number・title・url の足りない要素があります");
   }
-  const names = Array.isArray(labels)
-    ? labels.flatMap((label: unknown) =>
-        typeof label === "object" &&
-        label !== null &&
-        "name" in label &&
-        typeof label.name === "string"
-          ? [label.name]
-          : [],
-      )
-    : [];
-  return { number, title, body: typeof body === "string" ? body : "", url, labels: names };
+  return {
+    number,
+    title,
+    body: typeof body === "string" ? body : "",
+    url,
+    labels: labelNames(labels),
+  };
 }

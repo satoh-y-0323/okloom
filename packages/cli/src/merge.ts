@@ -1,0 +1,679 @@
+/**
+ * 自動マージ（docs/decisions.md「M2 #57」）。承認判定（approval.ts）で自動マージしてよいとされた PR を、
+ * 1 件ずつ、最新のベースブランチと合わせてもう一度確かめてからマージする。
+ *
+ * 1. マージの順番を取る。同じリポジトリ（git の共通ディレクトリ）の `okloom/merge.lock` を作れた実行だけが
+ *    先に進み、ほかの実行は消えるまで待つ。GitHub のマージキューやブランチ保護には頼らない
+ * 2. 最新のベースブランチを fetch し、PR のコミットに merge で取り込む（rebase と force push はしない）。
+ *    衝突したら人に回す。取り込んだら検証ゲート ①② をもう一度回し、落ちたら人に回す
+ * 3. 承認判定を、そのときの Issue のラベルと取り込んだ後の差分でやり直す。PR に `okloom:needs-review` が
+ *    付いていたら（人が止めた）マージしない
+ * 4. 取り込んだコミットを PR のブランチに push し、GitHub の CI（PR の head に付くチェックと、ブランチ保護が
+ *    求めるもの）を待つ。落ちたら人に回す
+ * 5. マージの直前にベースが進んでいたら 2 に戻る（3 巡まで）。進んでいなければ squash でマージする
+ * 6. マージの後、ベースブランチの先端で ①② をもう一度回す。落ちたら Issue を作って人に知らせる。
+ *    自動ではリバートしない
+ *
+ * 人に回すときは、PR に `okloom:needs-review` を付けて理由をコメントする。人に回した PR は人がマージする。
+ */
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { hostname } from "node:os";
+import { dirname, join } from "node:path";
+import { type ApprovalDecision, judgeApproval, parseNumstat } from "./approval.ts";
+import type { Output } from "./cli.ts";
+import { ConfigError, readConfigAtRef } from "./config.ts";
+import { formatGateFeedback, type GateResult, runGate } from "./gate.ts";
+import {
+  type GitHub,
+  GitHubError,
+  LABEL_NEEDS_HUMAN,
+  LABEL_NEEDS_REVIEW,
+  type PullRequestView,
+} from "./github.ts";
+import type {
+  GateSummary,
+  MergeRecord,
+  MergeRoundOutcome,
+  MergeRoundRecord,
+  MergeStatus,
+} from "./records.ts";
+import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
+
+const REMOTE = "origin";
+/** マージの順番の印。git の共通ディレクトリの下の okloom/ に置く */
+export const MERGE_LOCK_FILE = "merge.lock";
+/** ベースが進み続けたときに、取り込み直す回数の上限 */
+export const MAX_MERGE_ROUNDS = 3;
+
+export type MergeTiming = {
+  /** GitHub と順番待ちを読み直す間隔 */
+  readonly pollMs: number;
+  /** push の後、チェックが 1 つも現れないときに待つ時間。過ぎたら CI はないとみなす */
+  readonly settleMs: number;
+  /** 順番待ちと、取り込みからマージまで（CI を待つ時間を含む）の、それぞれの上限 */
+  readonly timeoutMs: number;
+};
+
+export const DEFAULT_MERGE_TIMING: MergeTiming = {
+  pollMs: 15_000,
+  settleMs: 60_000,
+  timeoutMs: 60 * 60 * 1000,
+};
+
+/** 環境変数 OKLOOM_MERGE_POLL_MS・OKLOOM_MERGE_SETTLE_MS・OKLOOM_MERGE_TIMEOUT_MS で変える。不正なら例外 */
+export function mergeTimingFromEnv(env: NodeJS.ProcessEnv): MergeTiming {
+  const read = (name: string, fallback: number): number => {
+    const raw = env[name];
+    if (raw === undefined || raw === "") return fallback;
+    const value = Number(raw);
+    if (!Number.isInteger(value) || value < 0) {
+      throw new Error(`環境変数 ${name} は 0 以上の整数（ミリ秒）にしてください: ${raw}`);
+    }
+    return value;
+  };
+  return {
+    pollMs: read("OKLOOM_MERGE_POLL_MS", DEFAULT_MERGE_TIMING.pollMs),
+    settleMs: read("OKLOOM_MERGE_SETTLE_MS", DEFAULT_MERGE_TIMING.settleMs),
+    timeoutMs: read("OKLOOM_MERGE_TIMEOUT_MS", DEFAULT_MERGE_TIMING.timeoutMs),
+  };
+}
+
+// ---- マージの順番 ----
+
+type LockOwner = { readonly pid: number; readonly host: string; readonly runId: string };
+
+function readLock(lockPath: string): string | null {
+  try {
+    return readFileSync(lockPath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 印を作ったプロセスがもういなければ、読んだ印の中身を返す。別のホストのものは確かめられないので、
+ * いるとみなす（null）
+ */
+function staleContent(lockPath: string): string | null {
+  const content = readLock(lockPath);
+  let owner: Partial<LockOwner>;
+  try {
+    owner = JSON.parse(content ?? "") as Partial<LockOwner>;
+  } catch {
+    // 書きかけ（作った直後）か、消えた直後。次に読み直す
+    return null;
+  }
+  if (owner.host !== hostname() || typeof owner.pid !== "number") return null;
+  try {
+    process.kill(owner.pid, 0);
+    return null;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH" ? content : null;
+  }
+}
+
+export type MergeLock = { readonly waitedMs: number; release(): void };
+
+/**
+ * マージの順番を取る。印のファイルを排他で作れたら返し、作れなければ消えるまで待つ。
+ * 作ったプロセスがもういない印（止まった実行が残したもの）は消して取り直す。timeoutMs を過ぎたら null。
+ *
+ * 止まった実行の印かは、読んだ中身の持ち主がもういないことで決め、消す直前にもう一度読んで、中身が
+ * 同じときだけ消す。持ち主が正しく放して終わった直後は、読み直すとほかの実行の新しい印（中身が違う）か
+ * 無いので、それを消さない（持ち主は放してから終わるので、同じ中身が残っていれば止まった実行のもの）
+ */
+export async function acquireMergeLock(
+  lockPath: string,
+  runId: string,
+  timing: Pick<MergeTiming, "pollMs" | "timeoutMs">,
+  onWait: (holder: string) => void = () => {},
+): Promise<MergeLock | null> {
+  const started = Date.now();
+  let told = false;
+  for (;;) {
+    const content = `${JSON.stringify({
+      pid: process.pid,
+      host: hostname(),
+      runId,
+      acquiredAt: new Date().toISOString(),
+      nonce: randomBytes(8).toString("hex"),
+    })}\n`;
+    try {
+      const fd = openSync(lockPath, "wx");
+      writeSync(fd, content);
+      closeSync(fd);
+      return {
+        waitedMs: Date.now() - started,
+        release: () => {
+          // 自分の印のときだけ消す
+          if (readLock(lockPath) !== content) return;
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            // 消えていても困らない
+          }
+        },
+      };
+    } catch (error) {
+      // Windows では、消している途中のファイルを作ろうとすると EPERM になる
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST" && code !== "EPERM") throw error;
+    }
+    const stale = staleContent(lockPath);
+    if (stale !== null) {
+      if (readLock(lockPath) === stale) {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // ほかの実行が先に消した
+        }
+      }
+      continue;
+    }
+    if (Date.now() - started >= timing.timeoutMs) return null;
+    if (!told) {
+      let holder = "";
+      try {
+        holder = (JSON.parse(readLock(lockPath) ?? "") as Partial<LockOwner>).runId ?? "";
+      } catch {
+        // 読めなくても待つ
+      }
+      onWait(holder);
+      told = true;
+    }
+    await sleep(timing.pollMs);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// ---- GitHub の状態からの判断 ----
+
+export type MergeStep =
+  | { readonly kind: "merge" }
+  | { readonly kind: "wait"; readonly reason: string }
+  /** ベースが進んで、PR がベースの先端を含まなくなった */
+  | { readonly kind: "base_moved" }
+  /** 人が止めた（ラベル・閉じた・下書き・人がマージした） */
+  | { readonly kind: "stop"; readonly reason: string }
+  | {
+      readonly kind: "hand_off";
+      readonly outcome: MergeRoundOutcome;
+      readonly reason: string;
+    };
+
+/**
+ * PR の状態から、次にすることを決める。expectedHead は push した（判定した）コミット、checksSettled は
+ * push の後、チェックが現れるのを待つ時間を過ぎたか
+ */
+export function nextMergeStep(
+  view: PullRequestView,
+  expected: { readonly headCommit: string; readonly checksSettled: boolean },
+): MergeStep {
+  if (view.state === "MERGED") return { kind: "stop", reason: "PR はすでにマージされていました" };
+  if (view.state !== "OPEN") return { kind: "stop", reason: "PR が閉じられていました" };
+  if (view.labels.includes(LABEL_NEEDS_REVIEW)) {
+    return { kind: "stop", reason: `PR に \`${LABEL_NEEDS_REVIEW}\` が付いていました` };
+  }
+  if (view.isDraft) return { kind: "stop", reason: "PR が下書きに戻されていました" };
+  if (view.headRefOid !== expected.headCommit) {
+    return { kind: "wait", reason: "GitHub が PR の head の更新を反映するのを待っています" };
+  }
+  const failed = view.checks.filter((check) => check.bucket === "fail");
+  if (failed.length > 0) {
+    return {
+      kind: "hand_off",
+      outcome: "checks_failed",
+      reason: `GitHub のチェックが落ちました: ${failed.map((check) => check.name).join("、")}`,
+    };
+  }
+  const pending = view.checks.filter((check) => check.bucket === "pending");
+  if (pending.length > 0) {
+    return {
+      kind: "wait",
+      reason: `GitHub のチェックを待っています: ${pending.map((check) => check.name).join("、")}`,
+    };
+  }
+  switch (view.mergeStateStatus) {
+    case "BEHIND":
+    case "DIRTY":
+      return { kind: "base_moved" };
+    case "BLOCKED":
+      if (
+        view.reviewDecision === "REVIEW_REQUIRED" ||
+        view.reviewDecision === "CHANGES_REQUESTED"
+      ) {
+        return {
+          kind: "hand_off",
+          outcome: "escalated",
+          reason: `ブランチ保護がレビューを求めています（${view.reviewDecision}）`,
+        };
+      }
+      return { kind: "wait", reason: "ブランチ保護が求める条件（チェックなど）を待っています" };
+    case "UNKNOWN":
+      return { kind: "wait", reason: "GitHub がマージできるかを確かめるのを待っています" };
+    case "DRAFT":
+      return { kind: "stop", reason: "PR が下書きに戻されていました" };
+  }
+  if (view.checks.length === 0 && !expected.checksSettled) {
+    return { kind: "wait", reason: "GitHub のチェックが現れるのを待っています" };
+  }
+  return { kind: "merge" };
+}
+
+// ---- 自動マージ ----
+
+class MergeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MergeError";
+  }
+}
+
+function git(args: readonly string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  if (result.error !== undefined) {
+    throw new MergeError(`git を起動できません: ${result.error.message}`);
+  }
+  if (result.status !== 0) {
+    throw new MergeError(`git ${args.join(" ")} が失敗しました: ${result.stderr.trim()}`);
+  }
+  return result.stdout.trim();
+}
+
+function isAncestor(ancestor: string, commit: string, cwd: string): boolean {
+  const result = spawnSync("git", ["merge-base", "--is-ancestor", ancestor, commit], {
+    cwd,
+    windowsHide: true,
+  });
+  if (result.status === 0) return true;
+  if (result.status === 1) return false;
+  throw new MergeError(`git merge-base --is-ancestor ${ancestor} ${commit} が失敗しました`);
+}
+
+/** リモートのブランチの先端。無ければ null */
+function remoteHead(branch: string, cwd: string): string | null {
+  const out = git(["ls-remote", REMOTE, `refs/heads/${branch}`], cwd);
+  return out === "" ? null : (out.split(/\s/)[0] ?? null);
+}
+
+/** run.json に残す ①② の要約 */
+export function summarizeGate(dir: string, gate: GateResult): GateSummary {
+  return {
+    dir,
+    ok: gate.ok,
+    stage: gate.failure?.stage ?? null,
+    kind: gate.failure?.kind ?? null,
+    reason: gate.failure?.reason ?? null,
+    durationMs: gate.durationMs,
+  };
+}
+
+export type AutoMergeOptions = {
+  readonly runId: string;
+  readonly repoRoot: string;
+  /** Okloom の worktree。取り込みと検証はここで行う */
+  readonly worktree: string;
+  readonly projectDir: string;
+  readonly baseBranch: string;
+  /** PR の head のブランチ */
+  readonly branch: string;
+  /** 合格して push したコミット */
+  readonly headCommit: string;
+  readonly issueNumber: number;
+  /** PR の URL */
+  readonly pullRequest: string;
+  readonly runDir: string;
+  /** 最初の判定の ② の結果。ベースが動いておらず ①② を回し直さないときに、承認判定に使う */
+  readonly e2e: { readonly passedCommands: number; readonly evidenceFiles: number };
+  readonly env: NodeJS.ProcessEnv;
+  readonly github: GitHub;
+  readonly output: Output;
+  readonly timing: MergeTiming;
+};
+
+/** 自動マージを行い、結末を返す。人に回す・Issue を作るところまでここで行う */
+export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord> {
+  const { github, output, pullRequest, timing } = options;
+  const startedAt = new Date();
+  const rounds: MergeRoundRecord[] = [];
+  const done = (
+    status: MergeStatus,
+    reason: string | null,
+    rest: Partial<Pick<MergeRecord, "mergeCommit" | "afterMerge" | "lockWaitMs">> = {},
+  ): MergeRecord => ({
+    status,
+    reason,
+    startedAt: startedAt.toISOString(),
+    finishedAt: new Date().toISOString(),
+    lockWaitMs: rest.lockWaitMs ?? 0,
+    rounds,
+    mergeCommit: rest.mergeCommit ?? null,
+    afterMerge: rest.afterMerge ?? null,
+  });
+  /** PR に印を付けて理由をコメントし、人に回す */
+  const handOff = (reason: string, details: string, lockWaitMs: number): MergeRecord => {
+    output.stdout(`自動マージをやめ、PR を人に回します: ${reason}\n`);
+    try {
+      github.addPullRequestLabels(pullRequest, [LABEL_NEEDS_REVIEW]);
+      github.commentPullRequest(
+        pullRequest,
+        formatMergeHandOffComment({ runId: options.runId, reason, details, rounds }),
+      );
+    } catch (error) {
+      if (!(error instanceof GitHubError)) throw error;
+      output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${error.message}\n`);
+    }
+    return done("needs_review", reason, { lockWaitMs });
+  };
+
+  const lockPath = join(dirname(options.runDir), "..", MERGE_LOCK_FILE);
+  const lock = await acquireMergeLock(lockPath, options.runId, timing, (holder) =>
+    output.stdout(
+      `ほかの実行（${holder || "不明"}）のマージが終わるのを待っています（${lockPath}）\n`,
+    ),
+  );
+  if (lock === null) {
+    return handOff(
+      "ほかの実行のマージが時間の上限までに終わりませんでした",
+      `順番の印：\`${lockPath}\`。残っている実行が止まっていれば、印を消してください。`,
+      Date.now() - startedAt.getTime(),
+    );
+  }
+  try {
+    return await mergeRounds(options, rounds, lock.waitedMs, done, handOff);
+  } finally {
+    lock.release();
+  }
+}
+
+type Done = (
+  status: MergeStatus,
+  reason: string | null,
+  rest?: Partial<Pick<MergeRecord, "mergeCommit" | "afterMerge" | "lockWaitMs">>,
+) => MergeRecord;
+type HandOff = (reason: string, details: string, lockWaitMs: number) => MergeRecord;
+
+async function mergeRounds(
+  options: AutoMergeOptions,
+  rounds: MergeRoundRecord[],
+  lockWaitMs: number,
+  done: Done,
+  handOff: HandOff,
+): Promise<MergeRecord> {
+  const { github, output, worktree, pullRequest, timing, projectDir } = options;
+  const deadline = Date.now() + timing.timeoutMs;
+  let prCommit = options.headCommit;
+  const record = (round: Omit<MergeRoundRecord, "round">): void => {
+    rounds.push({ round: rounds.length + 1, ...round });
+  };
+  const fail = (outcome: MergeRoundOutcome, base: string, commit: string | null) =>
+    record({ base, commit, gate: null, approval: null, outcome });
+
+  for (let round = 1; round <= MAX_MERGE_ROUNDS; round++) {
+    let base = "";
+    let commit: string | null = null;
+    let gateSummary: GateSummary | null = null;
+    let approval: ApprovalDecision | null = null;
+    try {
+      // 2. 最新のベースを取り込み、①② をもう一度回す
+      git(["fetch", "--quiet", REMOTE, options.baseBranch], options.repoRoot);
+      base = git(
+        ["rev-parse", "--verify", `refs/remotes/${REMOTE}/${options.baseBranch}^{commit}`],
+        options.repoRoot,
+      );
+      let e2e = options.e2e;
+      if (isAncestor(base, prCommit, worktree)) {
+        // PR はベースの先端を含んでいる。このコミットはもう ①② に合格している
+        commit = prCommit;
+        output.stdout(`自動マージ ${round} 巡目：ベースは PR に取り込み済みです\n`);
+      } else {
+        git(["checkout", "--quiet", "--detach", prCommit], worktree);
+        const merged = spawnSync(
+          "git",
+          [
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            "-m",
+            `Merge ${options.baseBranch} into ${options.branch}`,
+            base,
+          ],
+          { cwd: worktree, encoding: "utf8", windowsHide: true },
+        );
+        if (merged.status !== 0) {
+          const conflicted = spawnSync("git", ["diff", "--name-only", "--diff-filter=U"], {
+            cwd: worktree,
+            encoding: "utf8",
+            windowsHide: true,
+          }).stdout.trim();
+          spawnSync("git", ["merge", "--abort"], { cwd: worktree, windowsHide: true });
+          fail("conflict", base, null);
+          const files = conflicted === "" ? [] : conflicted.split("\n");
+          return handOff(
+            `最新のベースブランチ（\`${base.slice(0, 7)}\`）を取り込むと衝突しました`,
+            files.length > 0
+              ? `衝突したファイル:\n\n${files.map((file) => `- \`${file}\``).join("\n")}`
+              : `git merge の出力:\n\n${merged.stdout}${merged.stderr}`,
+            lockWaitMs,
+          );
+        }
+        commit = git(["rev-parse", "HEAD"], worktree);
+        output.stdout(
+          `自動マージ ${round} 巡目：ベース（${base.slice(0, 7)}）を取り込みました。検証ゲートをもう一度回します\n`,
+        );
+        const gateDir = `merge-${round}`;
+        const gate = await runGate({
+          worktreeDir: worktree,
+          baseRef: base,
+          projectDir,
+          outDir: join(options.runDir, gateDir),
+          env: options.env,
+        });
+        gateSummary = summarizeGate(gateDir, gate);
+        if (!gate.ok) {
+          record({ base, commit, gate: gateSummary, approval: null, outcome: "gate_failed" });
+          return handOff(
+            "最新のベースブランチを取り込んだ後の検証ゲートで落ちました",
+            formatGateFeedback(gate),
+            lockWaitMs,
+          );
+        }
+        e2e = {
+          passedCommands: gate.commands.filter((run) => run.stage === "e2e" && run.exitCode === 0)
+            .length,
+          evidenceFiles: gate.evidence.length,
+        };
+      }
+
+      // 3. 承認判定をやり直す（いまの Issue のラベル、取り込んだ後の差分、最新のベースの設定）
+      const config = readConfigAtRef({ repoDir: worktree, ref: base, projectDir });
+      approval = judgeApproval({
+        rules: config.approval,
+        projectDir,
+        changes: parseNumstat(
+          git(["diff", "--numstat", "-z", "--no-renames", base, commit], worktree),
+        ),
+        issueLabels: github.issueLabels(options.issueNumber),
+        e2e,
+      });
+      if (!approval.autoMerge) {
+        record({ base, commit, gate: gateSummary, approval, outcome: "escalated" });
+        return handOff(
+          `マージの直前の承認判定で、人に回す規則に当たりました（${approval.hits.map((hit) => hit.rule).join("、")}）`,
+          approval.hits.map((hit) => `- \`${hit.rule}\`：${hit.detail}`).join("\n"),
+          lockWaitMs,
+        );
+      }
+
+      // 4. push して GitHub の CI を待つ
+      if (commit !== prCommit) {
+        git(["push", "--quiet", REMOTE, `${commit}:refs/heads/${options.branch}`], worktree);
+        prCommit = commit;
+      }
+      const pushedAt = Date.now();
+      let lastWait = "";
+      for (;;) {
+        const view = github.viewPullRequest(pullRequest);
+        const step = nextMergeStep(view, {
+          headCommit: commit,
+          checksSettled: Date.now() - pushedAt >= timing.settleMs,
+        });
+        if (step.kind === "wait") {
+          if (view.headRefOid !== commit && remoteHead(options.branch, worktree) !== commit) {
+            fail("error", base, commit);
+            return handOff(
+              "PR のブランチに、Okloom が判定していないコミットが push されました",
+              `PR の head：\`${view.headRefOid}\`、Okloom が判定したコミット：\`${commit}\``,
+              lockWaitMs,
+            );
+          }
+          if (Date.now() >= deadline) {
+            record({ base, commit, gate: gateSummary, approval, outcome: "timeout" });
+            return handOff(
+              `マージできる状態になるのを時間の上限（${Math.round(timing.timeoutMs / 60_000)} 分）まで待ちました`,
+              `最後の状態：${step.reason}`,
+              lockWaitMs,
+            );
+          }
+          if (step.reason !== lastWait) {
+            output.stdout(`自動マージ ${round} 巡目：${step.reason}\n`);
+            lastWait = step.reason;
+          }
+          await sleep(timing.pollMs);
+          continue;
+        }
+        if (step.kind === "stop") {
+          record({ base, commit, gate: gateSummary, approval, outcome: "stopped" });
+          output.stdout(`自動マージをやめました: ${step.reason}\n`);
+          return done("stopped", step.reason, { lockWaitMs });
+        }
+        if (step.kind === "hand_off") {
+          record({ base, commit, gate: gateSummary, approval, outcome: step.outcome });
+          return handOff(step.reason, "", lockWaitMs);
+        }
+        if (step.kind === "merge" && remoteHead(options.baseBranch, worktree) === base) {
+          // 5. マージする（PR の head が判定したコミットでなければ GitHub が断る）
+          github.mergePullRequest(pullRequest, {
+            headCommit: commit,
+            body: `Okloom が自動マージしました（Issue #${options.issueNumber}）。\n\nOkloom-Run: ${options.runId}\n`,
+          });
+          record({ base, commit, gate: gateSummary, approval, outcome: "merged" });
+          let mergeCommit: string | null = null;
+          try {
+            mergeCommit = github.viewPullRequest(pullRequest).mergeCommit;
+          } catch (error) {
+            if (!(error instanceof GitHubError)) throw error;
+          }
+          output.stdout(`PR をマージしました（${mergeCommit?.slice(0, 7) ?? "コミットは不明"}）\n`);
+          return await checkAfterMerge(options, mergeCommit, lockWaitMs, done);
+        }
+        // ベースが進んだ。取り込み直す
+        record({ base, commit, gate: gateSummary, approval, outcome: "base_moved" });
+        output.stdout(`自動マージ ${round} 巡目：ベースが進んだので、取り込み直します\n`);
+        break;
+      }
+    } catch (error) {
+      if (
+        !(
+          error instanceof MergeError ||
+          error instanceof GitHubError ||
+          error instanceof ConfigError
+        )
+      ) {
+        throw error;
+      }
+      // マージした後の失敗は、マージしなかったことにしない（checkAfterMerge は自分で扱う）
+      if (rounds.at(-1)?.outcome === "merged") throw error;
+      record({ base, commit, gate: gateSummary, approval, outcome: "error" });
+      return handOff("自動マージの途中で失敗しました", error.message, lockWaitMs);
+    }
+  }
+  return handOff(
+    `ベースブランチが進み続け、${MAX_MERGE_ROUNDS} 回取り込み直してもマージできませんでした`,
+    "",
+    lockWaitMs,
+  );
+}
+
+/** 6. マージの後、ベースブランチの先端でもう一度 ①② を回す。落ちたら Issue を作る */
+async function checkAfterMerge(
+  options: AutoMergeOptions,
+  mergedAs: string | null,
+  lockWaitMs: number,
+  done: Done,
+): Promise<MergeRecord> {
+  const { github, output, worktree } = options;
+  // マージでできたコミットを GitHub から読めなければ、マージ直後のベースの先端で代える
+  let mergeCommit = mergedAs ?? "";
+  let commit = mergeCommit;
+  let gate: GateResult | null = null;
+  let failure: string;
+  try {
+    git(["fetch", "--quiet", REMOTE, options.baseBranch], options.repoRoot);
+    commit = git(
+      ["rev-parse", "--verify", `refs/remotes/${REMOTE}/${options.baseBranch}^{commit}`],
+      options.repoRoot,
+    );
+    if (mergeCommit === "") mergeCommit = commit;
+    git(["checkout", "--quiet", "--detach", commit], worktree);
+    output.stdout(
+      `マージ後のベースブランチ（${commit.slice(0, 7)}）で、検証ゲートをもう一度回します\n`,
+    );
+    gate = await runGate({
+      worktreeDir: worktree,
+      baseRef: commit,
+      projectDir: options.projectDir,
+      outDir: join(options.runDir, AFTER_MERGE_GATE_DIR),
+      env: options.env,
+    });
+    if (gate.ok) {
+      output.stdout("マージ後のベースブランチは検証ゲートに合格しました\n");
+      return done("merged", null, {
+        lockWaitMs,
+        mergeCommit,
+        afterMerge: { commit, gate: summarizeGate(AFTER_MERGE_GATE_DIR, gate), issue: null },
+      });
+    }
+    failure = formatGateFeedback(gate);
+  } catch (error) {
+    if (!(error instanceof MergeError)) throw error;
+    failure = `検証ゲートを動かせませんでした: ${error.message}`;
+  }
+  const reason = `マージ後のベースブランチ（${options.baseBranch}、${commit.slice(0, 7)}）の検証ゲートで落ちました`;
+  let issue: string | null = null;
+  try {
+    issue = github.createIssue({
+      ...formatBaseFailedIssue({
+        runId: options.runId,
+        baseBranch: options.baseBranch,
+        commit,
+        mergeCommit,
+        pullRequest: options.pullRequest,
+        issueNumber: options.issueNumber,
+        failure,
+      }),
+      labels: [LABEL_NEEDS_HUMAN],
+    });
+    output.stderr(`${reason}。Issue を作りました: ${issue}\n`);
+  } catch (error) {
+    if (!(error instanceof GitHubError)) throw error;
+    output.stderr(`${reason}。Issue を作れませんでした: ${error.message}\n`);
+  }
+  return done("base_failed", reason, {
+    lockWaitMs,
+    mergeCommit,
+    afterMerge: {
+      commit,
+      gate: gate === null ? null : summarizeGate(AFTER_MERGE_GATE_DIR, gate),
+      issue,
+    },
+  });
+}
+
+/** マージ後のベースブランチの検証の出力先（実行記録のディレクトリの下） */
+export const AFTER_MERGE_GATE_DIR = "after-merge";
