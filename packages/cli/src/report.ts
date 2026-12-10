@@ -6,58 +6,9 @@
  * （formatEvaluationReport）の文章をそのまま使い、ここでは並べるだけにする。
  */
 import { type EvaluationResult, formatEvaluationReport } from "./evaluator.ts";
-import {
-  formatGateReport,
-  type GateFailureKind,
-  type GateResult,
-  type GateStage,
-  STAGE_LABELS,
-} from "./gate.ts";
+import { formatGateReport, type GateResult, type GateStage, STAGE_LABELS } from "./gate.ts";
 import { LABEL_NEEDS_HUMAN } from "./github.ts";
-
-/** 1 回の試行（作業役 → ①② → ③）の結末 */
-export type AttemptOutcome =
-  /** ①②③ に合格した */
-  | "passed"
-  /** ①② で落ちた。作業役に直させる */
-  | "gate_failed"
-  /** ③ で落ちた。作業役に直させる */
-  | "evaluator_failed"
-  /** 作業役には直せない理由で止まった（設定・git・評価役の起動など）。人に回す */
-  | "blocked"
-  /** 作業役が最後まで動かなかった（claude の失敗・時間切れなど）。人に回す */
-  | "worker_failed";
-
-/** 1 回の試行の記録。実行記録（run.json）の attempts に入り、PR とコメントにも使う */
-export type AttemptRecord = {
-  readonly attempt: number;
-  readonly worker: {
-    /** 実行記録のディレクトリからの相対パス */
-    readonly record: string;
-    readonly outcome: string;
-    readonly reason: string | null;
-    readonly costUsd: number | null;
-    readonly sessionId: string | null;
-  };
-  /** 作業役が終わったときの HEAD */
-  readonly headCommit: string;
-  readonly gate: {
-    readonly dir: string;
-    readonly ok: boolean;
-    readonly stage: GateStage | null;
-    readonly kind: GateFailureKind | null;
-    readonly reason: string | null;
-  } | null;
-  readonly evaluator: {
-    readonly dir: string;
-    readonly status: string;
-    readonly reason: string;
-    readonly costUsd: number | null;
-  } | null;
-  readonly outcome: AttemptOutcome;
-  /** 落ちた理由を作業役・人に向けて書いた文章。合格なら null */
-  readonly feedback: string | null;
-};
+import { type AttemptOutcome, type AttemptRecord, totalCostUsd } from "./records.ts";
 
 /** PR の本文の上限。GitHub の上限（65,536 文字）より少し小さくする */
 export const PR_BODY_MAX_CHARS = 60_000;
@@ -100,7 +51,11 @@ function gateCell(attempt: AttemptRecord): string {
   if (attempt.gate === null) return "—";
   if (attempt.gate.ok) return "合格";
   const { stage, kind } = attempt.gate;
-  return `不合格：${stage === null ? "" : STAGE_LABELS[stage]}（${kind ?? ""}）`;
+  const label =
+    stage !== null && Object.hasOwn(STAGE_LABELS, stage)
+      ? STAGE_LABELS[stage as GateStage]
+      : (stage ?? "");
+  return `不合格：${label}（${kind ?? ""}）`;
 }
 
 function evaluatorCell(attempt: AttemptRecord): string {
@@ -121,10 +76,7 @@ export function formatAttemptsTable(attempts: readonly AttemptRecord[]): string 
 }
 
 function costLine(attempts: readonly AttemptRecord[]): string {
-  const total = attempts.reduce(
-    (sum, a) => sum + (a.worker.costUsd ?? 0) + (a.evaluator?.costUsd ?? 0),
-    0,
-  );
+  const total = totalCostUsd(attempts);
   return `claude の費用（claude が返した値の合計）: $${total.toFixed(2)}`;
 }
 

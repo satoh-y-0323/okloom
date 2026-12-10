@@ -4,8 +4,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { EvaluationResult } from "./evaluator.ts";
 import type { GateResult } from "./gate.ts";
+import type { AttemptRecord } from "./records.ts";
 import {
-  type AttemptRecord,
   dependencyFiles,
   formatHandOffComment,
   formatPullRequestBody,
@@ -90,7 +90,18 @@ const evaluation: EvaluationResult = {
 const attempts: AttemptRecord[] = [
   {
     attempt: 1,
-    worker: { record: "worker-1.json", outcome: "ok", reason: null, costUsd: 1, sessionId: "a" },
+    startedAt: "2026-12-10T00:00:00.000Z",
+    finishedAt: "2026-12-10T00:01:00.000Z",
+    durationMs: 60_000,
+    worker: {
+      record: "worker-1.json",
+      outcome: "ok",
+      reason: null,
+      durationMs: 40_000,
+      numTurns: 5,
+      costUsd: 1,
+      sessionId: "a",
+    },
     headCommit: "1".repeat(40),
     gate: {
       dir: "gate-1",
@@ -98,6 +109,7 @@ const attempts: AttemptRecord[] = [
       stage: "check",
       kind: "command_failed",
       reason: "npm run check が失敗",
+      durationMs: 20_000,
     },
     evaluator: null,
     outcome: "gate_failed",
@@ -106,10 +118,27 @@ const attempts: AttemptRecord[] = [
   },
   {
     attempt: 2,
-    worker: { record: "worker-2.json", outcome: "ok", reason: null, costUsd: 0.5, sessionId: "b" },
+    startedAt: "2026-12-10T00:00:00.000Z",
+    finishedAt: "2026-12-10T00:01:00.000Z",
+    durationMs: 60_000,
+    worker: {
+      record: "worker-2.json",
+      outcome: "ok",
+      reason: null,
+      durationMs: 30_000,
+      numTurns: 3,
+      costUsd: 0.5,
+      sessionId: "b",
+    },
     headCommit: "2".repeat(40),
-    gate: { dir: "gate-2", ok: true, stage: null, kind: null, reason: null },
-    evaluator: { dir: "evaluator-2", status: "pass", reason: "ok", costUsd: 0.25 },
+    gate: { dir: "gate-2", ok: true, stage: null, kind: null, reason: null, durationMs: 10_000 },
+    evaluator: {
+      dir: "evaluator-2",
+      status: "pass",
+      reason: "ok",
+      durationMs: 20_000,
+      costUsd: 0.25,
+    },
     outcome: "passed",
     feedback: null,
   },

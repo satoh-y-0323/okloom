@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { summarizeRun } from "./trial-summary.ts";
+import { main } from "./trial-summary.ts";
 
 const root = mkdtempSync(join(tmpdir(), "okloom-trial-summary-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -13,54 +13,131 @@ function write(path: string, value: unknown): void {
   writeFileSync(path, typeof value === "string" ? value : JSON.stringify(value));
 }
 
-test("実行記録と hook の記録から、試行ごとの時間・費用と hook の判定の回数をまとめる", () => {
-  const runs = join(root, "runs");
-  const gitDir = join(root, "git");
-  const id = "20261210T000000Z-abcdef";
-  const dir = join(runs, id);
-  write(join(dir, "run.json"), {
-    version: 2,
-    runId: id,
-    startedAt: "2026-12-10T00:00:00.000Z",
-    finishedAt: "2026-12-10T00:05:00.400Z",
-    projectDir: "examples/cli-py",
-    issue: { number: 40, title: "t", url: "u" },
-    status: "pr_created",
-    pullRequest: "https://github.com/o/r/pull/42",
-    attempts: [
-      {
-        attempt: 1,
-        worker: { record: "worker-1.json", outcome: "ok", costUsd: 0.5 },
-        gate: { dir: "gate-1", ok: false, stage: "e2e", kind: "command_failed" },
-        evaluator: null,
-        outcome: "gate_failed",
+const id = "20261210T000000Z-abcdef";
+const runs = join(root, "runs");
+const dir = join(runs, id);
+write(join(dir, "run.json"), {
+  version: 3,
+  runId: id,
+  repoRoot: "/repo",
+  projectDir: "examples/cli-py",
+  base: { branch: "main", commit: "b".repeat(40) },
+  issue: { number: 40, title: "t", url: "u" },
+  branch: `okloom/issue-40-${id}`,
+  worktree: "/wt",
+  maxFailures: 3,
+  startedAt: "2026-12-10T00:00:00.000Z",
+  finishedAt: "2026-12-10T00:05:00.400Z",
+  durationMs: 300_400,
+  status: "pr_created",
+  reason: null,
+  attempts: [
+    {
+      attempt: 1,
+      startedAt: "2026-12-10T00:00:00.000Z",
+      finishedAt: "2026-12-10T00:01:10.400Z",
+      durationMs: 70_400,
+      worker: {
+        record: "worker-1.json",
+        outcome: "ok",
+        reason: null,
+        durationMs: 61_400,
+        numTurns: 7,
+        costUsd: 0.5,
+        sessionId: "s1",
       },
-      {
-        attempt: 2,
-        worker: { record: "worker-2.json", outcome: "ok", costUsd: 0.25 },
-        gate: { dir: "gate-2", ok: true, stage: null, kind: null },
-        evaluator: { dir: "evaluator-2", status: "pass", costUsd: 0.125 },
-        outcome: "passed",
+      headCommit: "1".repeat(40),
+      gate: {
+        dir: "gate-1",
+        ok: false,
+        stage: "e2e",
+        kind: "command_failed",
+        reason: "落ちた",
+        durationMs: 9_000,
       },
-    ],
+      evaluator: null,
+      outcome: "gate_failed",
+      feedback: "落ちた",
+    },
+    {
+      attempt: 2,
+      startedAt: "2026-12-10T00:01:10.400Z",
+      finishedAt: "2026-12-10T00:02:08.400Z",
+      durationMs: 58_000,
+      worker: {
+        record: "worker-2.json",
+        outcome: "ok",
+        reason: null,
+        durationMs: 30_000,
+        numTurns: 3,
+        costUsd: 0.25,
+        sessionId: "s2",
+      },
+      headCommit: "2".repeat(40),
+      gate: { dir: "gate-2", ok: true, stage: null, kind: null, reason: null, durationMs: 8_000 },
+      evaluator: {
+        dir: "evaluator-2",
+        status: "pass",
+        reason: "ok",
+        durationMs: 20_000,
+        costUsd: 0.125,
+      },
+      outcome: "passed",
+      feedback: null,
+    },
+  ],
+  commits: ["1".repeat(40), "2".repeat(40)],
+  pullRequest: "https://github.com/o/r/pull/42",
+});
+const stop = (decision: string) =>
+  JSON.stringify({
+    time: "2026-12-10T00:01:00.000Z",
+    sessionId: "s1",
+    decision,
+    blocks: 1,
+    problems: [],
   });
-  write(join(dir, "worker-1.json"), { durationMs: 61_400, output: { num_turns: 7 } });
-  write(join(dir, "gate-1", "gate.json"), { durationMs: 9_000 });
-  write(join(dir, "worker-2.json"), { durationMs: 30_000, output: { num_turns: 3 } });
-  write(join(dir, "gate-2", "gate.json"), { durationMs: 8_000 });
-  write(join(dir, "evaluator-2", "claude.json"), { durationMs: 20_000 });
-  const hooks = join(gitDir, "okloom", "runs", id);
-  write(
-    join(hooks, "stop-hook.jsonl"),
-    `${JSON.stringify({ decision: "block" })}\n${JSON.stringify({ decision: "pass" })}\n${JSON.stringify({ decision: "pass" })}\n`,
-  );
-  write(
-    join(hooks, "pre-tool-use-hook.jsonl"),
-    `${JSON.stringify({ decision: "deny", hits: [{ path: "tests/e2e/x.py" }] })}\n`,
-  );
+write(join(dir, "stop-hook.jsonl"), `${stop("block")}\n${stop("pass")}\n${stop("pass")}\n`);
+write(
+  join(dir, "pre-tool-use-hook.jsonl"),
+  `${JSON.stringify({
+    time: "2026-12-10T00:00:30.000Z",
+    sessionId: "s1",
+    toolName: "Bash",
+    decision: "deny",
+    hits: [{ path: "tests/e2e/x.py", protectedBy: "保護されたパス" }],
+    problems: [],
+  })}\n`,
+);
+// M1 の記録（版 2）と、hook の記録だけが残った実行
+write(join(runs, "20261209T000000Z-000000", "run.json"), {
+  version: 2,
+  runId: "20261209T000000Z-000000",
+});
+write(join(runs, "20261209T000001Z-000000", "stop-hook.jsonl"), `${stop("pass")}\n`);
 
-  const summary = summarizeRun(runs, gitDir, id);
-  assert.deepEqual(summary, {
+function run(args: string[]): { code: number; out: string; err: string } {
+  let out = "";
+  let err = "";
+  const code = main(
+    args,
+    (text) => {
+      out += text;
+    },
+    (text) => {
+      err += text;
+    },
+    root,
+  );
+  return { code, out, err };
+}
+
+test("実行記録と hook の記録（同じ場所）から、試行ごとの時間・費用と hook の判定の回数をまとめる", () => {
+  const { code, out, err } = run(["--runs", runs]);
+  assert.equal(code, 0);
+  const lines = out.trim().split("\n");
+  assert.equal(lines.length, 1);
+  assert.deepEqual(JSON.parse(lines[0] ?? ""), {
     runId: id,
     issue: 40,
     title: "t",
@@ -91,8 +168,20 @@ test("実行記録と hook の記録から、試行ごとの時間・費用と h
     preToolUseHook: { deny: 1 },
     deniedPaths: ["tests/e2e/x.py"],
   });
+  // 読めない記録は、理由を標準エラーに出して飛ばす
+  assert.match(err, /20261209T000000Z-000000\/run.json: 版 2 の記録です/);
+  assert.match(err, /20261209T000001Z-000000\/run.json: run.json がありません/);
 });
 
-test("run.json のない実行 ID は null", () => {
-  assert.equal(summarizeRun(join(root, "runs"), join(root, "git"), "none"), null);
+test("実行 ID を指定すると、その実行だけをまとめる", () => {
+  const { code, out, err } = run(["--runs", runs, "none"]);
+  assert.equal(code, 0);
+  assert.equal(out, "");
+  assert.match(err, /none\/run.json: 実行記録のディレクトリがありません/);
+});
+
+test("--runs を省くと、いまのディレクトリのリポジトリから決める。リポジトリの外なら使い方を出す", () => {
+  const { code, err } = run([]);
+  assert.equal(code, 2);
+  assert.match(err, /git の共通ディレクトリがわかりません[\s\S]*使い方/);
 });

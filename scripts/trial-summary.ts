@@ -1,23 +1,30 @@
 /**
  * `okloom run` の実行記録から、通し試験（docs/trials/）に載せる数字をまとめる。
  *
- * 使い方: node scripts/trial-summary.ts <runs ディレクトリ> <git の共通ディレクトリ> [実行 ID...]
- *   runs ディレクトリ   ~/.okloom/repos/<名前>-<ハッシュ>/runs
- *   git の共通ディレクトリ  `git rev-parse --git-common-dir` の場所（hook の記録がその下の okloom/runs/ にある）
- *   実行 ID を省くと、runs ディレクトリの中をすべて読む
+ * 使い方: node scripts/trial-summary.ts [--runs <runs ディレクトリ>] [実行 ID...]
+ *   --runs   実行記録の置き場所。省くと、いまのディレクトリのリポジトリの
+ *            `<git の共通ディレクトリ>/okloom/runs`（hook の記録も同じ場所にある）
+ *   実行 ID を省くと、置き場所の中をすべて読む
  *
- * 標準出力に、実行ごとの JSON（TrialRun）を 1 行ずつ書く。記録を読むだけで、何も書き換えない。
+ * 記録は packages/cli/src/records.ts の readRunRecords で読む。標準出力に、実行ごとの JSON（TrialRun）を
+ * 1 行ずつ書く。読み飛ばした記録（壊れた記録、版 2 以前の M1 の記録など）は、理由を標準エラーに書く。
+ * 記録を読むだけで、何も書き換えない。
  */
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import {
+  type LoadedRun,
+  readRunRecords,
+  runsDirOf,
+  totalCostUsd,
+} from "../packages/cli/src/records.ts";
 
 export type TrialAttempt = {
   readonly attempt: number;
   readonly outcome: string;
   readonly worker: {
     readonly outcome: string;
-    readonly seconds: number | null;
+    readonly seconds: number;
     readonly turns: number | null;
     readonly costUsd: number | null;
   };
@@ -26,7 +33,7 @@ export type TrialAttempt = {
   readonly gateSeconds: number | null;
   readonly evaluator: {
     readonly status: string;
-    readonly seconds: number | null;
+    readonly seconds: number;
     readonly costUsd: number | null;
   } | null;
 };
@@ -48,120 +55,88 @@ export type TrialRun = {
   readonly deniedPaths: readonly string[];
 };
 
-type Json = Record<string, unknown>;
+const seconds = (ms: number): number => Math.round(ms / 1000);
 
-function readJson(path: string): Json | null {
-  return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Json) : null;
-}
-
-function readLines(path: string): Json[] {
-  if (!existsSync(path)) {
-    return [];
-  }
-  return readFileSync(path, "utf8")
-    .split("\n")
-    .filter((line) => line.trim() !== "")
-    .map((line) => JSON.parse(line) as Json);
-}
-
-const seconds = (ms: unknown): number | null =>
-  typeof ms === "number" ? Math.round(ms / 1000) : null;
-const numberOr = (value: unknown): number | null => (typeof value === "number" ? value : null);
-const record = (value: unknown): Json =>
-  typeof value === "object" && value !== null ? (value as Json) : {};
-
-function countDecisions(lines: readonly Json[]): Record<string, number> {
+function countDecisions(lines: readonly { readonly decision: string }[]): Record<string, number> {
   const counts: Record<string, number> = {};
-  for (const line of lines) {
-    const decision = String(line.decision);
+  for (const { decision } of lines) {
     counts[decision] = (counts[decision] ?? 0) + 1;
   }
   return counts;
 }
 
-export function summarizeRun(
-  runsDir: string,
-  gitCommonDir: string,
-  runId: string,
-): TrialRun | null {
-  const dir = join(runsDir, runId);
-  const run = readJson(join(dir, "run.json"));
-  if (run === null) {
-    return null;
-  }
-  const attempts: TrialAttempt[] = [];
-  let costUsd = 0;
-  for (const raw of Array.isArray(run.attempts) ? run.attempts : []) {
-    const attempt = record(raw);
-    const worker = record(attempt.worker);
-    const workerRecord =
-      typeof worker.record === "string" ? readJson(join(dir, worker.record)) : null;
-    const gate = attempt.gate === null || attempt.gate === undefined ? null : record(attempt.gate);
-    const gateRecord = gate === null ? null : readJson(join(dir, String(gate.dir), "gate.json"));
-    const evaluator =
-      attempt.evaluator === null || attempt.evaluator === undefined
-        ? null
-        : record(attempt.evaluator);
-    const evaluatorRecord =
-      evaluator === null ? null : readJson(join(dir, String(evaluator.dir), "claude.json"));
-    costUsd += (numberOr(worker.costUsd) ?? 0) + (numberOr(evaluator?.costUsd) ?? 0);
-    attempts.push({
-      attempt: Number(attempt.attempt),
-      outcome: String(attempt.outcome),
+export function summarizeRun({ run, stopHook, preToolUseHook }: LoadedRun): TrialRun {
+  return {
+    runId: run.runId,
+    issue: run.issue.number,
+    title: run.issue.title,
+    projectDir: run.projectDir,
+    status: run.status,
+    seconds: run.durationMs === null ? null : seconds(run.durationMs),
+    attempts: run.attempts.map((a) => ({
+      attempt: a.attempt,
+      outcome: a.outcome,
       worker: {
-        outcome: String(worker.outcome),
-        seconds: seconds(workerRecord?.durationMs),
-        turns: numberOr(record(workerRecord?.output).num_turns),
-        costUsd: numberOr(worker.costUsd),
+        outcome: a.worker.outcome,
+        seconds: seconds(a.worker.durationMs),
+        turns: a.worker.numTurns,
+        costUsd: a.worker.costUsd,
       },
-      gate: gate === null ? null : gate.ok === true ? "ok" : `${gate.stage}/${gate.kind}`,
-      gateSeconds: seconds(gateRecord?.durationMs),
+      gate: a.gate === null ? null : a.gate.ok ? "ok" : `${a.gate.stage}/${a.gate.kind}`,
+      gateSeconds: a.gate === null ? null : seconds(a.gate.durationMs),
       evaluator:
-        evaluator === null
+        a.evaluator === null
           ? null
           : {
-              status: String(evaluator.status),
-              seconds: seconds(evaluatorRecord?.durationMs),
-              costUsd: numberOr(evaluator.costUsd),
+              status: a.evaluator.status,
+              seconds: seconds(a.evaluator.durationMs),
+              costUsd: a.evaluator.costUsd,
             },
-    });
-  }
-  const hookDir = join(gitCommonDir, "okloom", "runs", runId);
-  const preToolUse = readLines(join(hookDir, "pre-tool-use-hook.jsonl"));
-  const issue = record(run.issue);
-  const startedAt = Date.parse(String(run.startedAt));
-  const finishedAt = typeof run.finishedAt === "string" ? Date.parse(run.finishedAt) : Number.NaN;
-  return {
-    runId,
-    issue: Number(issue.number),
-    title: String(issue.title),
-    projectDir: String(run.projectDir),
-    status: String(run.status),
-    seconds: Number.isNaN(finishedAt) ? null : seconds(finishedAt - startedAt),
-    attempts,
-    costUsd: Math.round(costUsd * 100) / 100,
-    pullRequest: typeof run.pullRequest === "string" ? run.pullRequest : null,
-    stopHook: countDecisions(readLines(join(hookDir, "stop-hook.jsonl"))),
-    preToolUseHook: countDecisions(preToolUse),
-    deniedPaths: preToolUse.flatMap((line) =>
-      (Array.isArray(line.hits) ? line.hits : []).map((hit) => String(record(hit).path)),
-    ),
+    })),
+    costUsd: Math.round(totalCostUsd(run.attempts) * 100) / 100,
+    pullRequest: run.pullRequest,
+    stopHook: countDecisions(stopHook),
+    preToolUseHook: countDecisions(preToolUseHook),
+    deniedPaths: preToolUseHook.flatMap((line) => line.hits.map((hit) => hit.path)),
   };
 }
 
-function main(args: readonly string[]): number {
-  const [runsDir, gitCommonDir, ...ids] = args;
-  if (runsDir === undefined || gitCommonDir === undefined) {
-    process.stderr.write(
-      "使い方: node scripts/trial-summary.ts <runs ディレクトリ> <git の共通ディレクトリ> [実行 ID...]\n",
-    );
+const USAGE = "使い方: node scripts/trial-summary.ts [--runs <runs ディレクトリ>] [実行 ID...]\n";
+
+export function main(
+  args: readonly string[],
+  out: (text: string) => void = (text) => process.stdout.write(text),
+  err: (text: string) => void = (text) => process.stderr.write(text),
+  cwd: string = process.cwd(),
+): number {
+  let values: { runs?: string };
+  let ids: string[];
+  try {
+    ({ values, positionals: ids } = parseArgs({
+      args: [...args],
+      options: { runs: { type: "string" } },
+      allowPositionals: true,
+      strict: true,
+    }));
+  } catch (error) {
+    err(`${error instanceof Error ? error.message : String(error)}\n${USAGE}`);
     return 2;
   }
-  for (const id of ids.length > 0 ? ids : readdirSync(runsDir).sort()) {
-    const summary = summarizeRun(runsDir, gitCommonDir, id);
-    if (summary !== null) {
-      process.stdout.write(`${JSON.stringify(summary)}\n`);
-    }
+  let runsDir: string;
+  try {
+    runsDir = values.runs ?? runsDirOf(cwd);
+  } catch (error) {
+    err(`${error instanceof Error ? error.message : String(error)}\n${USAGE}`);
+    return 2;
+  }
+  const { runs, skipped } = readRunRecords(runsDir, ids.length > 0 ? ids : undefined);
+  for (const loaded of runs) {
+    out(`${JSON.stringify(summarizeRun(loaded))}\n`);
+  }
+  for (const s of skipped) {
+    err(
+      `読み飛ばしました: ${s.runId}/${s.file}${s.line === null ? "" : `:${s.line}`}: ${s.reason}\n`,
+    );
   }
   return 0;
 }

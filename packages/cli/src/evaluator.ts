@@ -155,7 +155,7 @@ export type EvaluateOptions = {
   readonly gate: GateResult;
   /**
    * 判定と起動の記録を書く出力先。worktree の外の、存在しないか空のディレクトリ。実行記録の置き場所
-   * （`~/.okloom/repos/<リポジトリ名>-<ハッシュ>/runs/<実行 ID>/`）の下に作る（例：`evaluator-1/`）
+   * （git の共通ディレクトリの下の `okloom/runs/<実行 ID>/`。records.ts）の下に作る（例：`evaluator-1/`）
    */
   readonly outDir: string;
   /** 時間の上限（ミリ秒）。省略時は DEFAULT_EVALUATOR_TIMEOUT_MS */

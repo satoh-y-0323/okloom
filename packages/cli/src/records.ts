@@ -1,0 +1,520 @@
+/**
+ * 実行記録の置き場所・形・読み取り（docs/decisions.md「M2 #54」）。
+ *
+ * 1 回の `okloom run` の記録は、リポジトリの git の共通ディレクトリの下の
+ * `okloom/runs/<実行 ID>/` に 1 か所にまとめる。
+ * - ランナーが書くもの：`run.json`（実行全体の要約。形はこのファイルの `RunRecord`）、
+ *   `worker-<n>.json`（作業役の起動の記録）、`gate-<n>/`（検証ゲート ①②）、`evaluator-<n>/`（③ 評価役）、
+ *   `pr-body.md`（PR の本文）
+ * - hook が書くもの：`stop-hook.json`・`stop-hook.jsonl`（Stop hook）、`pre-tool-use-hook.jsonl`
+ *   （PreToolUse hook）。hook は cwd から `git rev-parse --git-common-dir` で同じ場所を決める
+ *   （plugin/lib/hook-common.ts の stateDirOf）ので、ランナーの設定を知らなくてよい
+ *
+ * `run.json` の形は版（`version`）で区別する。読む側（予算・指標・再実行・承認判定・集計）は
+ * `readRunRecords` を通し、形を推測しない。壊れた記録・古い版の記録は、理由を添えて読み飛ばす。
+ */
+import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+/** run.json の版。形を変えたら上げ、decisions.md に書く */
+export const RUN_RECORD_VERSION = 3;
+export const RUN_RECORD_FILE = "run.json";
+export const STOP_HOOK_RECORD_FILE = "stop-hook.jsonl";
+export const PRE_TOOL_USE_HOOK_RECORD_FILE = "pre-tool-use-hook.jsonl";
+
+/**
+ * 実行の結末。
+ * running：実行中（またはランナーが記録を閉じる前に止まった）。pr_created：合格して PR を作った。
+ * needs_human：Issue を人に回した（検証に合格しない、作業役には直せない理由、作業役の失敗、PR を作れない）。
+ * returned：作業役が環境のせい（claude が無い・未ログイン）で動けず、Issue を取り込む前に戻した。
+ * failed：ランナー自身が途中で失敗した（git・gh の失敗など）。Issue の印は付いたままのことがある
+ */
+export const RUN_STATUSES = ["running", "pr_created", "needs_human", "returned", "failed"] as const;
+export type RunStatus = (typeof RUN_STATUSES)[number];
+
+/** 1 回の試行（作業役 → ①② → ③）の結末 */
+export const ATTEMPT_OUTCOMES = [
+  /** ①②③ に合格した */
+  "passed",
+  /** ①② で落ちた。作業役に直させる */
+  "gate_failed",
+  /** ③ で落ちた。作業役に直させる */
+  "evaluator_failed",
+  /** 作業役には直せない理由で止まった（設定・git・評価役の起動など）。人に回す */
+  "blocked",
+  /** 作業役が最後まで動かなかった（claude の失敗・時間切れなど） */
+  "worker_failed",
+] as const;
+export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
+
+/**
+ * 1 回の試行の記録。run.json の attempts に入り、PR の本文と人に回すコメントにも使う。
+ * ゲートの段と種類・評価役の判定・作業役の失敗の種類は、それぞれ gate.ts・evaluator.ts・claude.ts が
+ * 正本で、ここには文字列として写す
+ */
+export type AttemptRecord = {
+  readonly attempt: number;
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  readonly durationMs: number;
+  readonly worker: {
+    /** 作業役の起動の記録。実行記録のディレクトリからの相対パス */
+    readonly record: string;
+    /** "ok" か、claude.ts の失敗の種類（"timeout" など） */
+    readonly outcome: string;
+    readonly reason: string | null;
+    readonly durationMs: number;
+    readonly numTurns: number | null;
+    /** claude が返した費用（USD）。返さなかったら null */
+    readonly costUsd: number | null;
+    readonly sessionId: string | null;
+  };
+  /** 作業役が終わったときの HEAD */
+  readonly headCommit: string;
+  /** ①② 検証ゲート。作業役が失敗してゲートまで進まなければ null */
+  readonly gate: {
+    readonly dir: string;
+    readonly ok: boolean;
+    readonly stage: string | null;
+    readonly kind: string | null;
+    readonly reason: string | null;
+    readonly durationMs: number;
+  } | null;
+  /** ③ 評価役。①② に合格しなければ null */
+  readonly evaluator: {
+    readonly dir: string;
+    /** "pass"・"fail" など（evaluator.ts の EvaluationStatus） */
+    readonly status: string;
+    readonly reason: string;
+    readonly durationMs: number;
+    readonly costUsd: number | null;
+  } | null;
+  readonly outcome: AttemptOutcome;
+  /** 落ちた理由を作業役・人に向けて書いた文章。合格なら null */
+  readonly feedback: string | null;
+};
+
+/** 実行全体の要約（run.json、版 3） */
+export type RunRecord = {
+  readonly version: typeof RUN_RECORD_VERSION;
+  readonly runId: string;
+  readonly repoRoot: string;
+  readonly projectDir: string;
+  readonly base: { readonly branch: string; readonly commit: string };
+  readonly issue: { readonly number: number; readonly title: string; readonly url: string };
+  readonly branch: string;
+  readonly worktree: string;
+  readonly maxFailures: number;
+  readonly startedAt: string;
+  /** 終わっていなければ null */
+  readonly finishedAt: string | null;
+  readonly durationMs: number | null;
+  readonly status: RunStatus;
+  /** 結末の理由（人に回した理由・戻した理由・失敗の理由）。PR を作ったときと実行中は null */
+  readonly reason: string | null;
+  readonly attempts: readonly AttemptRecord[];
+  /** 終わったときの、ベースからのコミット（古い順） */
+  readonly commits: readonly string[];
+  /** 作った PR の URL */
+  readonly pullRequest: string | null;
+};
+
+/** Stop hook の判定 1 回分（plugin/lib/stop-hook.ts の StopHookEvent のうち、読む側が使う項目） */
+export type StopHookLine = {
+  readonly time: string;
+  readonly sessionId: string;
+  readonly decision: "block" | "pass" | "over_limit" | "error";
+  readonly blocks: number;
+  readonly problems: readonly string[];
+};
+
+/** PreToolUse hook の判定 1 回分（plugin/lib/pre-tool-use-hook.ts の PreToolUseEvent のうち、読む側が使う項目） */
+export type PreToolUseHookLine = {
+  readonly time: string;
+  readonly sessionId: string;
+  readonly toolName: string;
+  readonly decision: "deny" | "error";
+  readonly hits: readonly { readonly path: string; readonly protectedBy: string }[];
+  readonly problems: readonly string[];
+};
+
+/** 読めた 1 回の実行の記録 */
+export type LoadedRun = {
+  readonly dir: string;
+  readonly run: RunRecord;
+  readonly stopHook: readonly StopHookLine[];
+  readonly preToolUseHook: readonly PreToolUseHookLine[];
+};
+
+/** 読み飛ばした記録と理由。line は JSON Lines の行番号（1 から） */
+export type SkippedRecord = {
+  readonly runId: string;
+  readonly file: string;
+  readonly line: number | null;
+  readonly reason: string;
+};
+
+export type ReadRunsResult = {
+  readonly runs: readonly LoadedRun[];
+  readonly skipped: readonly SkippedRecord[];
+};
+
+/**
+ * 実行記録の置き場所（`<git の共通ディレクトリ>/okloom/runs`）。cwd はリポジトリか、その worktree の中。
+ * hook（plugin/lib/hook-common.ts の stateDirOf）と同じ決め方で、worktree をまたいで 1 つになる
+ */
+export function runsDirOf(cwd: string): string {
+  const result = spawnSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (result.error !== undefined) {
+    throw new Error(`git を起動できません: ${result.error.message}`);
+  }
+  if (result.status !== 0) {
+    throw new Error(
+      `git の共通ディレクトリがわかりません（${cwd}）: ${result.stderr.trim() || `終了コード ${result.status}`}`,
+    );
+  }
+  return join(result.stdout.trim(), "okloom", "runs");
+}
+
+/** run.json を書く。書く前に形を検証し、崩れていれば例外（ランナーの不具合） */
+export function writeRunRecord(dir: string, record: RunRecord): void {
+  const checked = parseRunRecord(record);
+  if (!checked.ok) {
+    throw new Error(`run.json の形が崩れています: ${checked.reason}`);
+  }
+  writeFileSync(join(dir, RUN_RECORD_FILE), `${JSON.stringify(record, null, 2)}\n`);
+}
+
+// ---- 検証 ----
+
+type Json = Record<string, unknown>;
+type Check<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly reason: string };
+
+class ShapeError extends Error {}
+
+function isObject(value: unknown): value is Json {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function objectAt(value: unknown, path: string): Json {
+  if (!isObject(value)) throw new ShapeError(`${path} がオブジェクトではありません`);
+  return value;
+}
+
+function stringAt(object: Json, key: string, path: string): string {
+  const value = object[key];
+  if (typeof value !== "string") throw new ShapeError(`${path}.${key} が文字列ではありません`);
+  return value;
+}
+
+function nullableStringAt(object: Json, key: string, path: string): string | null {
+  return object[key] === null ? null : stringAt(object, key, path);
+}
+
+function numberAt(object: Json, key: string, path: string): number {
+  const value = object[key];
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new ShapeError(`${path}.${key} が数ではありません`);
+  }
+  return value;
+}
+
+function nullableNumberAt(object: Json, key: string, path: string): number | null {
+  return object[key] === null ? null : numberAt(object, key, path);
+}
+
+function integerAt(object: Json, key: string, path: string, min: number): number {
+  const value = numberAt(object, key, path);
+  if (!Number.isInteger(value) || value < min) {
+    throw new ShapeError(`${path}.${key} が ${min} 以上の整数ではありません`);
+  }
+  return value;
+}
+
+function timeAt(object: Json, key: string, path: string): string {
+  const value = stringAt(object, key, path);
+  if (Number.isNaN(Date.parse(value))) throw new ShapeError(`${path}.${key} が時刻ではありません`);
+  return value;
+}
+
+function booleanAt(object: Json, key: string, path: string): boolean {
+  const value = object[key];
+  if (typeof value !== "boolean") throw new ShapeError(`${path}.${key} が真偽値ではありません`);
+  return value;
+}
+
+function oneOf<T extends string>(object: Json, key: string, path: string, values: readonly T[]): T {
+  const value = stringAt(object, key, path);
+  if (!(values as readonly string[]).includes(value)) {
+    throw new ShapeError(`${path}.${key} が ${values.join("・")} のどれでもありません: ${value}`);
+  }
+  return value as T;
+}
+
+function arrayAt(object: Json, key: string, path: string): readonly unknown[] {
+  const value = object[key];
+  if (!Array.isArray(value)) throw new ShapeError(`${path}.${key} が配列ではありません`);
+  return value;
+}
+
+function stringsAt(object: Json, key: string, path: string): string[] {
+  return arrayAt(object, key, path).map((item, i) => {
+    if (typeof item !== "string")
+      throw new ShapeError(`${path}.${key}[${i}] が文字列ではありません`);
+    return item;
+  });
+}
+
+function attemptOf(value: unknown, path: string): AttemptRecord {
+  const a = objectAt(value, path);
+  const w = objectAt(a.worker, `${path}.worker`);
+  const wp = `${path}.worker`;
+  const gate =
+    a.gate === null
+      ? null
+      : (() => {
+          const g = objectAt(a.gate, `${path}.gate`);
+          const gp = `${path}.gate`;
+          return {
+            dir: stringAt(g, "dir", gp),
+            ok: booleanAt(g, "ok", gp),
+            stage: nullableStringAt(g, "stage", gp),
+            kind: nullableStringAt(g, "kind", gp),
+            reason: nullableStringAt(g, "reason", gp),
+            durationMs: numberAt(g, "durationMs", gp),
+          };
+        })();
+  const evaluator =
+    a.evaluator === null
+      ? null
+      : (() => {
+          const e = objectAt(a.evaluator, `${path}.evaluator`);
+          const ep = `${path}.evaluator`;
+          return {
+            dir: stringAt(e, "dir", ep),
+            status: stringAt(e, "status", ep),
+            reason: stringAt(e, "reason", ep),
+            durationMs: numberAt(e, "durationMs", ep),
+            costUsd: nullableNumberAt(e, "costUsd", ep),
+          };
+        })();
+  return {
+    attempt: integerAt(a, "attempt", path, 1),
+    startedAt: timeAt(a, "startedAt", path),
+    finishedAt: timeAt(a, "finishedAt", path),
+    durationMs: numberAt(a, "durationMs", path),
+    worker: {
+      record: stringAt(w, "record", wp),
+      outcome: stringAt(w, "outcome", wp),
+      reason: nullableStringAt(w, "reason", wp),
+      durationMs: numberAt(w, "durationMs", wp),
+      numTurns: nullableNumberAt(w, "numTurns", wp),
+      costUsd: nullableNumberAt(w, "costUsd", wp),
+      sessionId: nullableStringAt(w, "sessionId", wp),
+    },
+    headCommit: stringAt(a, "headCommit", path),
+    gate,
+    evaluator,
+    outcome: oneOf(a, "outcome", path, ATTEMPT_OUTCOMES),
+    feedback: nullableStringAt(a, "feedback", path),
+  };
+}
+
+/**
+ * run.json の中身（JSON.parse 済み）を検証する。版が違うもの・形が崩れたものは、理由を返す。
+ * 知らない項目は無視する（同じ版のうちに項目を足しても、古い読み手が読めるように）
+ */
+export function parseRunRecord(value: unknown): Check<RunRecord> {
+  try {
+    const r = objectAt(value, "run.json");
+    const p = "run.json";
+    if (r.version !== RUN_RECORD_VERSION) {
+      const version = typeof r.version === "number" ? `版 ${r.version} の` : "版のない";
+      return {
+        ok: false,
+        reason: `${version}記録です。読めるのは版 ${RUN_RECORD_VERSION} だけです（版 2 以前は M1 の形。decisions.md「M2 #54」）`,
+      };
+    }
+    const base = objectAt(r.base, `${p}.base`);
+    const issue = objectAt(r.issue, `${p}.issue`);
+    const record: RunRecord = {
+      version: RUN_RECORD_VERSION,
+      runId: stringAt(r, "runId", p),
+      repoRoot: stringAt(r, "repoRoot", p),
+      projectDir: stringAt(r, "projectDir", p),
+      base: {
+        branch: stringAt(base, "branch", `${p}.base`),
+        commit: stringAt(base, "commit", `${p}.base`),
+      },
+      issue: {
+        number: integerAt(issue, "number", `${p}.issue`, 1),
+        title: stringAt(issue, "title", `${p}.issue`),
+        url: stringAt(issue, "url", `${p}.issue`),
+      },
+      branch: stringAt(r, "branch", p),
+      worktree: stringAt(r, "worktree", p),
+      maxFailures: integerAt(r, "maxFailures", p, 1),
+      startedAt: timeAt(r, "startedAt", p),
+      finishedAt: r.finishedAt === null ? null : timeAt(r, "finishedAt", p),
+      durationMs: nullableNumberAt(r, "durationMs", p),
+      status: oneOf(r, "status", p, RUN_STATUSES),
+      reason: nullableStringAt(r, "reason", p),
+      attempts: arrayAt(r, "attempts", p).map((a, i) => attemptOf(a, `${p}.attempts[${i}]`)),
+      commits: stringsAt(r, "commits", p),
+      pullRequest: nullableStringAt(r, "pullRequest", p),
+    };
+    if ((record.finishedAt === null) !== (record.status === "running")) {
+      return {
+        ok: false,
+        reason: `run.json の status（${record.status}）と finishedAt が合いません`,
+      };
+    }
+    if (record.status === "pr_created" && record.pullRequest === null) {
+      return {
+        ok: false,
+        reason: "run.json の status が pr_created なのに pullRequest がありません",
+      };
+    }
+    return { ok: true, value: record };
+  } catch (error) {
+    if (error instanceof ShapeError) return { ok: false, reason: error.message };
+    throw error;
+  }
+}
+
+const STOP_DECISIONS = ["block", "pass", "over_limit", "error"] as const;
+const PRE_TOOL_USE_DECISIONS = ["deny", "error"] as const;
+
+function parseStopHookLine(value: unknown): StopHookLine {
+  const o = objectAt(value, "行");
+  return {
+    time: timeAt(o, "time", "行"),
+    sessionId: stringAt(o, "sessionId", "行"),
+    decision: oneOf(o, "decision", "行", STOP_DECISIONS),
+    blocks: integerAt(o, "blocks", "行", 0),
+    problems: stringsAt(o, "problems", "行"),
+  };
+}
+
+function parsePreToolUseHookLine(value: unknown): PreToolUseHookLine {
+  const o = objectAt(value, "行");
+  return {
+    time: timeAt(o, "time", "行"),
+    sessionId: stringAt(o, "sessionId", "行"),
+    toolName: stringAt(o, "toolName", "行"),
+    decision: oneOf(o, "decision", "行", PRE_TOOL_USE_DECISIONS),
+    hits: arrayAt(o, "hits", "行").map((hit, i) => {
+      const h = objectAt(hit, `行.hits[${i}]`);
+      return {
+        path: stringAt(h, "path", `行.hits[${i}]`),
+        protectedBy: stringAt(h, "protectedBy", `行.hits[${i}]`),
+      };
+    }),
+    problems: stringsAt(o, "problems", "行"),
+  };
+}
+
+function readLines<T>(
+  dir: string,
+  runId: string,
+  file: string,
+  parse: (value: unknown) => T,
+  skipped: SkippedRecord[],
+): T[] {
+  const path = join(dir, file);
+  if (!existsSync(path)) return [];
+  const lines: T[] = [];
+  readFileSync(path, "utf8")
+    .split("\n")
+    .forEach((text, i) => {
+      if (text.trim() === "") return;
+      try {
+        lines.push(parse(JSON.parse(text)));
+      } catch (error) {
+        if (!(error instanceof ShapeError || error instanceof SyntaxError)) throw error;
+        skipped.push({ runId, file, line: i + 1, reason: error.message });
+      }
+    });
+  return lines;
+}
+
+/**
+ * 実行記録を読む。ids を省くと、置き場所の中をすべて実行 ID の順に読む。
+ * run.json が無い・JSON として読めない・版が違う・形が崩れた実行と、hook の記録の崩れた行は、
+ * 理由を添えて skipped に入れ、ほかは読み続ける。記録を書き換えない
+ */
+export function readRunRecords(runsDir: string, ids?: readonly string[]): ReadRunsResult {
+  const runs: LoadedRun[] = [];
+  const skipped: SkippedRecord[] = [];
+  const targets =
+    ids ??
+    (existsSync(runsDir)
+      ? readdirSync(runsDir, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map((entry) => entry.name)
+          .sort()
+      : []);
+  for (const runId of targets) {
+    const dir = join(runsDir, runId);
+    const file = join(dir, RUN_RECORD_FILE);
+    if (!existsSync(file)) {
+      skipped.push({
+        runId,
+        file: RUN_RECORD_FILE,
+        line: null,
+        reason: existsSync(dir)
+          ? "run.json がありません（hook の記録だけが残った M1 の実行か、ランナーが run.json を書く前に止まった実行）"
+          : "実行記録のディレクトリがありません",
+      });
+      continue;
+    }
+    let parsed: Check<RunRecord>;
+    try {
+      parsed = parseRunRecord(JSON.parse(readFileSync(file, "utf8")));
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      parsed = { ok: false, reason: `JSON として読めません: ${error.message}` };
+    }
+    if (!parsed.ok) {
+      skipped.push({ runId, file: RUN_RECORD_FILE, line: null, reason: parsed.reason });
+      continue;
+    }
+    if (parsed.value.runId !== runId) {
+      skipped.push({
+        runId,
+        file: RUN_RECORD_FILE,
+        line: null,
+        reason: `run.json の runId（${parsed.value.runId}）がディレクトリの名前と違います`,
+      });
+      continue;
+    }
+    runs.push({
+      dir,
+      run: parsed.value,
+      stopHook: readLines(dir, runId, STOP_HOOK_RECORD_FILE, parseStopHookLine, skipped),
+      preToolUseHook: readLines(
+        dir,
+        runId,
+        PRE_TOOL_USE_HOOK_RECORD_FILE,
+        parsePreToolUseHookLine,
+        skipped,
+      ),
+    });
+  }
+  return { runs, skipped };
+}
+
+/** 試行ごとの claude の費用（作業役と評価役）の合計。claude が返さなかった分は 0 として足す */
+export function totalCostUsd(attempts: readonly AttemptRecord[]): number {
+  return attempts.reduce(
+    (sum, a) => sum + (a.worker.costUsd ?? 0) + (a.evaluator?.costUsd ?? 0),
+    0,
+  );
+}
