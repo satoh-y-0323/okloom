@@ -75,7 +75,10 @@ export function newRunId(now: Date = new Date()): string {
   return `${stamp}-${randomBytes(3).toString("hex")}`;
 }
 
-/** Okloom の状態の置き場所。リポジトリのルートの絶対パスごとに分ける */
+/**
+ * Okloom の状態の置き場所。リポジトリのルートの絶対パスごとに分ける。
+ * Stop hook の記録（M1 #26）は別の場所（git の共通ディレクトリの下の okloom/runs/<実行 ID>/）にある
+ */
 export function repoStateDir(env: NodeJS.ProcessEnv, repoRoot: string): string {
   const home = env.OKLOOM_HOME || join(homedir(), ".okloom");
   const hash = createHash("sha256").update(repoRoot).digest("hex").slice(0, 8);
