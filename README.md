@@ -7,7 +7,7 @@ The name combines **O**mni (general-purpose), **K**aizen (continuous improvement
 
 ## Install the Claude Code plugin
 
-The plugin is still empty. This repository is its marketplace:
+The plugin ships the worker agent that `okloom run` starts. This repository is its marketplace:
 
 ```sh
 claude plugin marketplace add satoh-y-0323/okloom
