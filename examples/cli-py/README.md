@@ -28,7 +28,7 @@ region,sum
 | `INPUT` | 入力の CSV（UTF-8、BOM 付きでもよい。1 行目は見出し）。`-` で標準入力 |
 | `-g`, `--group-by COL` | まとめる単位にする列（必須） |
 | `-v`, `--value COL` | 集計する数値の列。`--agg count` のときは省略できる |
-| `-a`, `--agg {sum,count,mean}` | 集計の方法。既定は `sum`。`mean` は小数 2 桁に丸める（偶数丸め） |
+| `-a`, `--agg {sum,count,mean,median}` | 集計の方法。既定は `sum`。`mean` は小数 2 桁に丸める（偶数丸め）。`median` はキーごとの中央値で、値の個数が偶数なら真ん中の 2 つの平均にする（丸めない） |
 | `-s`, `--sort {key,value}` | 並べ方。既定は `key`（キーの昇順）。`value` は集計した値の降順で、値が同じならキーの昇順 |
 | `-f`, `--format {csv,json}` | 出力の形式。既定は `csv` |
 | `-o`, `--output FILE` | 結果をファイルに書き出す。既定は標準出力。毎回まるごと書き直す |
