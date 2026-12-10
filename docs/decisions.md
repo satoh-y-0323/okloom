@@ -125,6 +125,19 @@
 | CLI とプラグインでの共有 | 設定の型・検証・読み込みは、依存も相対 import も持たない 1 ファイルにし、正本を `plugin/lib/config.ts`、同じ内容の写しを `packages/cli/src/config.ts` に置く。食い違いは `scripts/shared-files.test.ts` が `npm run check` の中で検出する。M0 #3 の「CLI とコードを共有しない前提」は、この形で共有するように決め直す | ランナー（CLI）と hook（プラグイン）が同じ規則で読まないと、片方だけ通る設定ができてしまう。プラグインは install 時にビルドできず、npm の CLI には `plugin/` が入らないので、1 か所から import はできない。ビルド時に写す形は、型チェックがビルドより先に走るので新しい clone で失敗する。コミットした写しとテストなら、どちらも単体で動き、食い違いは決定論で止まる |
 | サンプルの設定 | web-ts：setup は `npm ci`・`npm run e2e:install`、check は `npm run check`、E2E は `npm run e2e`・`npm run screenshot`、証拠は `screenshots/`・`test-results/`、保護は `e2e/`・Playwright と TypeScript と Biome の設定・`package.json`・lock ファイル。cli-py：setup は `uv sync --locked`、check は README の 4 つ、E2E は `pytest tests/e2e --junitxml=e2e-results/junit.xml`、証拠は `e2e-results/`、保護は `tests/e2e/`（期待値を含む）・`pyproject.toml`・`uv.lock`・`.python-version`。どちらも Issue のラベルは `okloom` と `example:<名前>`、不合格の上限は 3 | E2E は仕様テストなので作業役に書き換えさせない（8 章）。lint・型・テストの設定と依存の定義を書き換えられると、チェックを緩めて通せてしまう。保護の範囲は M1 の hook（#26）で実際に止めながら見直す |
 
+## 2026-12-10（M1 #21 claude の起動）
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 起動部分の置き場所と形 | `packages/cli/src/claude.ts` の `runClaude()` に集め、作業役（#22）と評価役（#24）はここだけを通す。作業ディレクトリ・プロンプト・許可するツール（`--allowedTools`）・エージェント定義（`--agent`）・時間の上限を受け取り、`claude -p --output-format json` を 1 回起動する。権限モードと費用の上限（`--max-budget-usd`）も渡せる。結果は、成功なら `ok: true` と最後の応答・コスト・セッション ID など、失敗なら `ok: false` と失敗の種類・人が読む理由を返し、例外は投げない | 起動の仕方と失敗の扱いを 1 か所にまとめ、呼ぶ側は種類で分岐して Issue へのコメントなどにそのまま理由を使える |
+| プロンプトの渡し方 | 引数ではなく標準入力で渡す | Windows のコマンドラインの長さの上限（約 32K 文字）と、OS ごとのクォートの違いを避ける。Issue の本文を含むプロンプトは長くなりうる |
+| 失敗の種類 | `not_found`（`claude --version` が起動できない）、`not_logged_in`（結果の `api_error` が `no_credential` か `authentication_failed`、または HTTP 401）、`timeout`、`crashed`（結果の JSON を返さずに 0 以外で終了）、`invalid_output`（終了コード 0 だが JSON を読めない）、`error`（claude が `is_error` を返した。ターン数・費用の上限など） | 未ログインの判定は、本物の claude 2.1.341 を空の設定ディレクトリで起動して確かめた出力（`is_error: true`、`api_error: "no_credential"`、終了コード 1。API は呼ばれない）に合わせた。結果の文言ではなく値で判定する |
+| 時間切れの止め方 | 上限を超えたら、Linux・macOS はプロセスグループに SIGTERM、5 秒後に SIGKILL を送る。Windows は `taskkill /T /F` で子孫ごと止める | claude が起動したコマンドまで止めないと、時間切れの後も動き続ける。claude は SIGTERM で実行中のコマンドを止めてから終了する（公式ドキュメント） |
+| 起動するコマンドの差し替え | `command` の指定、環境変数 `OKLOOM_CLAUDE`、`claude` の順に決める。`.js`・`.ts` などで終わるパスは、いま動いている Node.js で起動する | テストでは偽の claude を、設定ファイルを書かずに差し替えたい。Node のスクリプトを直接起動すると、Windows で `.cmd` の shim を通さずに済む。Windows で npm から入れた claude（`claude.cmd`）は起動できないので、公式のネイティブ版（`claude.exe`）を前提にし、見つからないときの理由に `OKLOOM_CLAUDE` を案内する |
+| 偽の claude | `packages/cli/src/testing/fake-claude.ts`。台本は JSON で、環境変数 `OKLOOM_FAKE_CLAUDE_SCRIPT` で渡す。起動のたびに `runs` を先頭から 1 つずつ使い、1 つの run で「期待する引数とプロンプト（`expect`）」「書くファイル・消すファイル」「作業ディレクトリで実行するコマンド（git のコミットなど）」「待つ時間」「返す JSON（応答・subtype・コスト・`api_error`・終了コード、または壊れた出力そのもの）」を指定する。呼び出しは台本の隣の `<台本>.calls.jsonl` に 1 行ずつ残し、何回目かもこの行数で決める。ビルドの対象から外し、公開する tarball に入れない | ランナーの E2E を、認証情報のない CI でも決定論的に回すため。作業役と評価役のやり直し（#25）のように、1 回の実行で何度も起動する流れも台本の順番で書ける。呼び出しの記録で、ランナーが渡した引数やプロンプトをテストが確かめられる |
+| 実行記録 | 1 回の起動につき 1 つの JSON を、呼ぶ側が指定したパス（`recordFile`）に書く。中身は、開始・終了の時刻、作業ディレクトリ、コマンドと引数、`claude --version` の出力、時間の上限、プロンプト、終了コードとシグナル、結果の種類と理由、claude が返した JSON 全体、標準エラーの末尾。実際の置き場所はランナー（#22）で決める。条件は、作業役の worktree の外で、git の管理に入らず、作業役から書き換えられないこと。`.okloom/` はプロジェクトの設定の置き場所（M1 #20。ベースブランチのコミットから読み、常に保護する）なので、実行記録は置かない | M2 で予算・監査・Eval に広げる前提の最小の形。claude が返した JSON をそのまま残せば、使用量の内訳など、いま使わない値も後から読める。作業役のコミットに混ざったり、作業役に書き換えられたりすると、記録として使えない。設定と記録を同じディレクトリに置くと、コミットする設定とコミットしない記録が混ざる |
+| 本物の claude での確認 | CI では本物を呼ばない。手元で 1 回だけ、ビルドした `runClaude()` から小さなプロンプトで起動し、結果を受け取れることを確かめた（2026-12-10、claude 2.1.341、Windows） | 本物はコストがかかり、結果も毎回変わる。本物での通し試験は #28 にまとめる |
+
 ## 未決（次に決めること）
 
 - 戦略セレクタの判定ロジックを、最初はルールベースで作るか（ロードマップの M5 で決める）
