@@ -16,6 +16,7 @@
   "protectedPaths": ["tests/e2e/", "pyproject.toml", "uv.lock", ".python-version"],
   "issueLabels": ["okloom", "example:cli-py"],
   "maxFailures": 3,
+  "modes": { "e2e": "observe" },
   "approval": {
     "maxChangedFiles": 10,
     "maxChangedLines": 300
