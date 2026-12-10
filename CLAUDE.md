@@ -30,3 +30,5 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 - コードを変えたら、関係する docs も同じ変更の中で更新する
 - 設計判断を変えたら、`docs/decisions.md` に日付と理由を追記する
 - 人への確認や承認は、GitHub の Issue と PR で行う
+- Issue は「タスク」テンプレート（`.github/ISSUE_TEMPLATE/task.yml`）の形（ゴール・理由・完了条件、必要なら決めること・前提・参考）で書く。`gh issue create` などで本文を直接書くときも、同じ見出しを使う
+- PR はテンプレート（`.github/pull_request_template.md`）に沿って、関連 Issue、何で検証したか（証拠）、追加した依存とその理由を書く
