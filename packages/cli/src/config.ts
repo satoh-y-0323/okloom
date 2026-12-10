@@ -13,8 +13,17 @@ export const CONFIG_FILE = ".okloom/config.json";
 /** 不合格の上限回数の既定値。 */
 export const DEFAULT_MAX_FAILURES = 3;
 
-/** 設定ファイルが置かれたディレクトリ。設定ファイル自身を作業役から守るため、常に保護する。 */
-const ALWAYS_PROTECTED = ".okloom/";
+/**
+ * プロジェクトのディレクトリの中で、設定に書かなくても常に保護するパス。
+ * `.okloom/` は設定ファイル自身、`.claude/` は Claude Code の設定と hook（作業役はプロジェクトのディレクトリで起動する）。
+ */
+export const ALWAYS_PROTECTED_PATHS: readonly string[] = [".okloom/", ".claude/"];
+
+/**
+ * リポジトリのルートから見て、常に保護するパス。CI の定義と、リポジトリのルートの Claude Code の設定と hook。
+ * git の管理領域（`.git`）はファイルの差分に出ないので、PreToolUse hook が別に守る。
+ */
+export const REPO_PROTECTED_PATHS: readonly string[] = [".github/workflows/", ".claude/"];
 
 export type OkloomConfig = {
   /** 設定の形の版。いまは 1 だけ。 */
@@ -28,7 +37,7 @@ export type OkloomConfig = {
     readonly commands: readonly string[];
     readonly evidence: readonly string[];
   };
-  /** 作業役に書き換えさせないパス。`.okloom/` は書かなくても常に含める。 */
+  /** 作業役に書き換えさせないパス。`ALWAYS_PROTECTED_PATHS` は書かなくても常に含める。 */
   readonly protectedPaths: readonly string[];
   /** 取り込む Issue のラベル。すべてが付いている Issue だけを拾う。 */
   readonly issueLabels: readonly string[];
@@ -197,9 +206,10 @@ export function validateConfig(value: unknown): ValidationResult {
       setup,
       check: { commands: check.commands },
       e2e: { commands: e2e.commands, evidence },
-      protectedPaths: protectedPaths.includes(ALWAYS_PROTECTED)
-        ? protectedPaths
-        : [ALWAYS_PROTECTED, ...protectedPaths],
+      protectedPaths: [
+        ...ALWAYS_PROTECTED_PATHS.filter((path) => !protectedPaths.includes(path)),
+        ...protectedPaths,
+      ],
       issueLabels,
       maxFailures,
     },
@@ -271,10 +281,47 @@ export function readConfigAtRef(options: ReadConfigOptions): OkloomConfig {
   return parseConfig(text, source);
 }
 
-/** プロジェクトのディレクトリから見たパス（`/` 区切り）が、保護されたパスに当たるか。 */
+/**
+ * 相対パスを比べられる形にする。区切りを `/` にそろえ、`.`・`..`・空の部分を畳み、小文字にする。
+ * Windows で同じファイルを指す書き方（末尾の `.` と空白、`:` の後のストリーム名）も落とす。
+ * ルートより上に出るパスは null。大文字小文字を区別するファイルシステムでは保護が広くなるだけで、漏れはしない。
+ */
+export function normalizeRelativePath(path: string): string | null {
+  const segments: string[] = [];
+  for (const raw of path.replaceAll("\\", "/").split("/")) {
+    const segment = raw
+      .replace(/:.*$/, "")
+      .replace(/[. ]+$/, (tail) => (/^[. ]+$/.test(raw) ? tail : ""))
+      .toLowerCase();
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (segments.pop() === undefined) return null;
+      continue;
+    }
+    segments.push(segment);
+  }
+  return segments.join("/");
+}
+
+/** 正規化した相対パスが、保護されたパスのパターン 1 つに当たるか。`/` で終わるパターンは、そのディレクトリ自身と中のすべて。 */
+export function matchesProtectedPattern(pattern: string, normalizedPath: string): boolean {
+  const normalizedPattern = normalizeRelativePath(pattern) ?? "";
+  if (pattern.endsWith("/")) {
+    return (
+      normalizedPath === normalizedPattern || normalizedPath.startsWith(`${normalizedPattern}/`)
+    );
+  }
+  return normalizedPath === normalizedPattern;
+}
+
+/** パスのパターンの一覧のどれかに当たるか。パスはパターンと同じディレクトリから見たもの（`\\` 区切り・`..`・大文字小文字の違いは問わない）。 */
+export function matchesAnyProtectedPattern(patterns: readonly string[], path: string): boolean {
+  const normalized = normalizeRelativePath(path);
+  if (normalized === null) return false;
+  return patterns.some((pattern) => matchesProtectedPattern(pattern, normalized));
+}
+
+/** プロジェクトのディレクトリから見たパスが、保護されたパスに当たるか。 */
 export function isProtectedPath(config: OkloomConfig, path: string): boolean {
-  const normalized = path.replaceAll("\\", "/").replace(/^\.\//, "");
-  return config.protectedPaths.some((pattern) =>
-    pattern.endsWith("/") ? normalized.startsWith(pattern) : normalized === pattern,
-  );
+  return matchesAnyProtectedPattern(config.protectedPaths, path);
 }

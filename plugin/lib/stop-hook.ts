@@ -1,16 +1,24 @@
 // Stop hook の判定処理。作業役が終わろうとしたときに、チェックが通っているか・未コミットの変更がないかを確かめ、
 // 満たしていなければ理由を返して作業を続けさせる。止めるのは同じセッションで上限回までで、超えたら通して記録する。
 //
-// Okloom のランナーが作業役を起動するときに渡す環境変数で動く。OKLOOM_RUN_ID がないとき（利用者がふだん
-// Claude Code を使うとき）は何もしない。
-// - OKLOOM_RUN_ID：実行の ID。回数と記録の置き場所に使う
-// - OKLOOM_BASE_COMMIT：ベースのコミット ID。設定はここから読む（作業中のファイルは読まない）
-// - OKLOOM_PROJECT_DIR：リポジトリのルートから見たプロジェクトのディレクトリ（既定は `.`）
+// 作業役の見分け方（環境変数）と記録の置き場所は hook-common.ts を参照。
 
-import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { readConfigAtRef } from "./config.ts";
+import {
+  appendRecord,
+  type Env,
+  git,
+  isRecord,
+  isSafeId,
+  messageOf,
+  stateDirOf,
+  workerEnvOf,
+} from "./hook-common.ts";
+
+export { stateDirOf };
 
 /** 同じセッションで止める回数の上限。これを超えたら通す（詰まり防止）。 */
 export const DEFAULT_MAX_BLOCKS = 2;
@@ -41,17 +49,6 @@ export type StopHookEvent = {
 
 type StopHookInput = { readonly sessionId: string; readonly cwd: string };
 
-type Env = Readonly<Record<string, string | undefined>>;
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** パスの 1 区切りとして使える ID か。 */
-function isSafeId(value: string): boolean {
-  return /^[A-Za-z0-9._-]{1,200}$/.test(value) && value !== "." && value !== "..";
-}
-
 function parseInput(input: unknown): StopHookInput {
   if (!isRecord(input)) throw new Error("hook の入力が JSON のオブジェクトではありません");
   const { session_id: sessionId, cwd } = input;
@@ -62,23 +59,6 @@ function parseInput(input: unknown): StopHookInput {
     throw new Error(`hook の入力の cwd が不正です: ${JSON.stringify(cwd)}`);
   }
   return { sessionId, cwd };
-}
-
-function git(cwd: string, args: readonly string[]): string {
-  return execFileSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-}
-
-/**
- * 回数と記録の置き場所。git の共通ディレクトリ（worktree をまたいで 1 つ）の下に置く。
- * 作業役の worktree の外で、git の管理にも入らず、作業役のコミットに混ざらない。ランナーはリポジトリから見つけられる。
- */
-export function stateDirOf(cwd: string, runId: string): string {
-  const commonDir = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
-  return join(commonDir, "okloom", "runs", runId);
 }
 
 function tail(text: string): string {
@@ -153,15 +133,15 @@ export type RunStopHookOptions = {
 
 /** Stop hook の入力（JSON.parse 済み）を受け取り、Claude Code に返す JSON を決める。 */
 export function runStopHook(input: unknown, options: RunStopHookOptions): StopHookOutput {
-  const runId = options.env.OKLOOM_RUN_ID ?? "";
-  if (runId === "") return {};
+  if ((options.env.OKLOOM_RUN_ID ?? "") === "") return {};
   const maxBlocks = options.maxBlocks ?? DEFAULT_MAX_BLOCKS;
   const now = options.now ?? (() => new Date());
 
+  let runId: string;
   let parsed: StopHookInput;
   let stateDir: string;
   try {
-    if (!isSafeId(runId)) throw new Error(`環境変数 OKLOOM_RUN_ID が不正です: ${runId}`);
+    runId = workerEnvOf(options.env)?.runId ?? "";
     parsed = parseInput(input);
     stateDir = stateDirOf(parsed.cwd, runId);
     mkdirSync(stateDir, { recursive: true });
@@ -181,7 +161,7 @@ export function runStopHook(input: unknown, options: RunStopHookOptions): StopHo
       maxBlocks,
       ...event,
     };
-    appendFileSync(join(stateDir, "stop-hook.jsonl"), `${JSON.stringify(line)}\n`);
+    appendRecord(stateDir, "stop-hook.jsonl", line);
   };
 
   let problems: string[];
@@ -216,11 +196,4 @@ export function runStopHook(input: unknown, options: RunStopHookOptions): StopHo
       ...problems.map((problem, index) => `${index + 1}. ${problem}`),
     ].join("\n\n"),
   };
-}
-
-function messageOf(error: unknown): string {
-  if (isRecord(error) && typeof error.stderr === "string" && error.stderr.trim() !== "") {
-    return error.stderr.trim();
-  }
-  return error instanceof Error ? error.message : String(error);
 }

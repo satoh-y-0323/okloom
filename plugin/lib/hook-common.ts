@@ -1,0 +1,71 @@
+// Okloom の hook（Stop・PreToolUse）が共通に使う処理。
+//
+// hook は Okloom のランナーが作業役を起動するときに渡す環境変数で動く。OKLOOM_RUN_ID がないとき（利用者がふだん
+// Claude Code を使うとき）は何もしない。
+// - OKLOOM_RUN_ID：実行の ID。回数と記録の置き場所に使う
+// - OKLOOM_BASE_COMMIT：ベースのコミット ID。設定はここから読む（作業中のファイルは読まない）
+// - OKLOOM_PROJECT_DIR：リポジトリのルートから見たプロジェクトのディレクトリ（既定は `.`）
+
+import { execFileSync } from "node:child_process";
+import { appendFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+
+export type Env = Readonly<Record<string, string | undefined>>;
+
+export type WorkerEnv = {
+  readonly runId: string;
+  readonly baseCommit: string;
+  readonly projectDir: string;
+};
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** パスの 1 区切りとして使える ID か。 */
+export function isSafeId(value: string): boolean {
+  return /^[A-Za-z0-9._-]{1,200}$/.test(value) && value !== "." && value !== "..";
+}
+
+/** 作業役として起動されていなければ undefined。値が不正なら例外。 */
+export function workerEnvOf(env: Env): WorkerEnv | undefined {
+  const runId = env.OKLOOM_RUN_ID ?? "";
+  if (runId === "") return undefined;
+  if (!isSafeId(runId)) throw new Error(`環境変数 OKLOOM_RUN_ID が不正です: ${runId}`);
+  return {
+    runId,
+    baseCommit: env.OKLOOM_BASE_COMMIT ?? "",
+    projectDir: env.OKLOOM_PROJECT_DIR || ".",
+  };
+}
+
+export function git(cwd: string, args: readonly string[]): string {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+/**
+ * 回数と記録の置き場所。git の共通ディレクトリ（worktree をまたいで 1 つ）の下に置く。
+ * 作業役の worktree の外で、git の管理にも入らず、作業役のコミットに混ざらない。ランナーはリポジトリから見つけられる。
+ * 作業役からの書き込みは PreToolUse hook が止める（git の管理領域は常に保護する）。
+ */
+export function stateDirOf(cwd: string, runId: string): string {
+  const commonDir = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
+  return join(commonDir, "okloom", "runs", runId);
+}
+
+/** 記録のファイル（JSON Lines）に 1 行足す。 */
+export function appendRecord(stateDir: string, file: string, line: unknown): void {
+  mkdirSync(stateDir, { recursive: true });
+  appendFileSync(join(stateDir, file), `${JSON.stringify(line)}\n`);
+}
+
+export function messageOf(error: unknown): string {
+  if (isRecord(error) && typeof error.stderr === "string" && error.stderr.trim() !== "") {
+    return error.stderr.trim();
+  }
+  return error instanceof Error ? error.message : String(error);
+}

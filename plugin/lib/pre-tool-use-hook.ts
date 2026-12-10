@@ -1,0 +1,420 @@
+// PreToolUse hook の判定処理。作業役が保護されたパスを書き換えようとしたら、理由を返してツールの呼び出しを止める。
+//
+// 対象は Write・Edit・MultiEdit・NotebookEdit（ファイルのパス）と Bash・PowerShell（コマンドから取り出した書き込み先。
+// shell-writes.ts）。Bash の matcher には Monitor のコマンドも入る。
+// 守る場所：
+// - 設定（ベースのコミットから読む）の protectedPaths。`.okloom/` と `.claude/` は常に入る（config.ts）
+// - リポジトリのルートから見た REPO_PROTECTED_PATHS（`.github/workflows/`・`.claude/`）
+// - git の管理領域（`.git`、worktree の git ディレクトリ、共通ディレクトリ。hook の記録もここにある）
+// - プラグイン自身、利用者の Claude Code の設定（`~/.claude`、CLAUDE_CONFIG_DIR）、ランナーの実行記録（`~/.okloom/repos/*/runs`）
+// パスは絶対パスにして比べる。`..` を畳み、シンボリックリンクと Windows の短い名前は realpath で実体に直し、
+// 区切り文字と大文字小文字の違いは問わない。書き込み先が守る場所の中か、守る場所を含むディレクトリ（rm -rf の親など）なら止める。
+// 止めたときは記録（hook-common.ts の stateDirOf の下の pre-tool-use-hook.jsonl）に残す。止める回数に上限は設けない。
+
+import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import {
+  ALWAYS_PROTECTED_PATHS,
+  CONFIG_FILE,
+  configPathInRepo,
+  REPO_PROTECTED_PATHS,
+  readConfigAtRef,
+} from "./config.ts";
+import {
+  appendRecord,
+  type Env,
+  git,
+  isRecord,
+  messageOf,
+  stateDirOf,
+  type WorkerEnv,
+  workerEnvOf,
+} from "./hook-common.ts";
+import {
+  ANY,
+  analyzeBash,
+  analyzePowerShell,
+  hasWildcard,
+  type WriteTarget,
+} from "./shell-writes.ts";
+
+export type PreToolUseOutput =
+  | Record<string, never>
+  | {
+      readonly hookSpecificOutput: {
+        readonly hookEventName: "PreToolUse";
+        readonly permissionDecision: "deny";
+        readonly permissionDecisionReason: string;
+      };
+    };
+
+export type PreToolUseHit = {
+  /** 書き込み先（プロジェクトの中ならプロジェクトからの相対、外なら絶対パス）。 */
+  readonly path: string;
+  /** どこで見つけたか（Write、リダイレクト、rm など）。 */
+  readonly source: string;
+  /** 当たった守る場所の説明。 */
+  readonly protectedBy: string;
+};
+
+export type PreToolUseEvent = {
+  readonly time: string;
+  readonly runId: string;
+  readonly sessionId: string;
+  readonly toolName: string;
+  readonly toolUseId: string;
+  /** deny：止めた。error：判定の一部ができなかった（設定が読めないなど）。 */
+  readonly decision: "deny" | "error";
+  readonly hits: readonly PreToolUseHit[];
+  readonly problems: readonly string[];
+};
+
+export const RECORD_FILE = "pre-tool-use-hook.jsonl";
+
+const FILE_TOOLS: Readonly<Record<string, string>> = {
+  Write: "file_path",
+  Edit: "file_path",
+  MultiEdit: "file_path",
+  NotebookEdit: "notebook_path",
+};
+
+type Area = { readonly segments: readonly string[]; readonly label: string };
+
+// ---------------------------------------------------------------------------------------------
+// パスの正規化と照合
+
+/** 絶対パスにし、区切りを `/` に、`.`・`..` を畳む。大文字小文字はそのまま。ANY で始まるパスはそのまま。 */
+function lexicalAbsolute(path: string, cwd: string): string {
+  if (path.startsWith(ANY)) return path.replaceAll("\\", "/");
+  const base = cwd.startsWith(ANY) ? null : cwd;
+  const unified = path.replaceAll("\\", "/");
+  const absolute = /^([A-Za-z]:)?\//.test(unified);
+  if (!absolute && base === null) return `${cwd.replaceAll("\\", "/")}/${unified}`;
+  return resolve(base ?? "/", unified).replaceAll("\\", "/");
+}
+
+/** ワイルドカードより前の、実在する最も深い祖先を realpath で実体に直す（シンボリックリンク・短い名前・大文字小文字）。 */
+function realAbsolute(path: string): string {
+  if (path.startsWith(ANY)) return path;
+  const segments = path.split("/");
+  const firstWild = segments.findIndex((segment) => hasWildcard(segment));
+  const literalEnd = firstWild === -1 ? segments.length : firstWild;
+  let prefix = segments.slice(0, literalEnd).join("/") || "/";
+  if (/^[A-Za-z]:$/.test(prefix)) prefix += "/";
+  let rest = segments.slice(literalEnd);
+  for (;;) {
+    try {
+      const real = realpathSync.native(prefix).replaceAll("\\", "/").replace(/\/+$/, "");
+      return [real, ...rest].join("/");
+    } catch {
+      const parent = dirname(prefix).replaceAll("\\", "/");
+      if (parent === prefix) return path;
+      rest = [prefix.slice(parent.length).replace(/^\//, ""), ...rest];
+      prefix = parent;
+    }
+  }
+}
+
+/** 比べる形の区切り。小文字にし、Windows で無視される末尾の `.`・空白と、`:` の後のストリーム名を落とす。 */
+function segmentsOf(path: string): string[] {
+  const parts = path.split("/");
+  const result: string[] = [];
+  parts.forEach((part, index) => {
+    if (part.includes(ANY)) {
+      result.push(ANY);
+      return;
+    }
+    if (index > 0 && part === "") return;
+    let segment = part;
+    if (!(index === 0 && /^[A-Za-z]:$/.test(segment))) segment = segment.replace(/:.*$/, "");
+    if (!/^\.+$/.test(segment)) segment = segment.replace(/[. ]+$/, "");
+    result.push(segment.toLowerCase());
+  });
+  return result;
+}
+
+function globRegExp(segment: string): RegExp {
+  let source = "";
+  for (let i = 0; i < segment.length; i++) {
+    const c = segment[i] as string;
+    if (c === "*") source += ".*";
+    else if (c === "?") source += ".";
+    else if (c === "[") {
+      const end = segment.indexOf("]", i + 1);
+      if (end === -1) source += "\\[";
+      else {
+        source += ".";
+        i = end;
+      }
+    } else source += c.replace(/[.+^${}()|\\\]]/g, "\\$&");
+  }
+  return new RegExp(`^${source}$`, "s");
+}
+
+function segmentMatches(a: string, b: string): boolean {
+  if (a === b) return true;
+  const aWild = hasWildcard(a);
+  const bWild = hasWildcard(b);
+  if (aWild && bWild) return true;
+  if (aWild) return globRegExp(a).test(b);
+  if (bWild) return globRegExp(b).test(a);
+  return false;
+}
+
+/**
+ * 書き込み先 target が、守る場所 area の中（同じを含む）か、area を含むディレクトリになりうるか。
+ * target のワイルドカードは、当たりうるなら当たったとする。ANY の区切りは 0 個以上の区切りに当たる。
+ */
+function overlaps(
+  target: readonly string[],
+  ti: number,
+  area: readonly string[],
+  ai: number,
+): boolean {
+  if (ti >= target.length || ai >= area.length) return true;
+  const segment = target[ti] as string;
+  if (segment === ANY)
+    return overlaps(target, ti + 1, area, ai) || overlaps(target, ti, area, ai + 1);
+  if (!segmentMatches(segment, area[ai] as string)) return false;
+  return overlaps(target, ti + 1, area, ai + 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 守る場所
+
+type Places = {
+  readonly repoRoot: string;
+  readonly projectRoot: string;
+  readonly areas: readonly Area[];
+  readonly problems: readonly string[];
+};
+
+function addArea(areas: Area[], path: string, label: string): void {
+  const lexical = lexicalAbsolute(path, "/");
+  const forms = new Set([lexical, realAbsolute(lexical)]);
+  for (const form of forms) areas.push({ segments: segmentsOf(form), label });
+}
+
+function placesOf(startDir: string, worker: WorkerEnv, env: Env, home: string): Places {
+  const repoRoot = git(startDir, ["rev-parse", "--show-toplevel"]).trim();
+  const projectPath = configPathInRepo(worker.projectDir).slice(0, -CONFIG_FILE.length);
+  const projectRoot = resolve(repoRoot, projectPath === "" ? "." : projectPath);
+  const problems: string[] = [];
+
+  let patterns: readonly string[] = ALWAYS_PROTECTED_PATHS;
+  let patternLabel = `常に保護するパス（${ALWAYS_PROTECTED_PATHS.join("・")}）`;
+  try {
+    if (worker.baseCommit === "") throw new Error("環境変数 OKLOOM_BASE_COMMIT がありません");
+    patterns = readConfigAtRef({
+      repoDir: repoRoot,
+      ref: worker.baseCommit,
+      projectDir: worker.projectDir,
+    }).protectedPaths;
+    patternLabel = "保護されたパス（.okloom/config.json の protectedPaths と常に保護するパス）";
+  } catch (error) {
+    problems.push(`設定を読めないので、常に保護するパスだけで判定しました: ${messageOf(error)}`);
+  }
+
+  const areas: Area[] = [];
+  for (const pattern of patterns)
+    addArea(areas, join(projectRoot, pattern), `${patternLabel}の \`${pattern}\``);
+  for (const pattern of REPO_PROTECTED_PATHS) {
+    addArea(areas, join(repoRoot, pattern), `リポジトリのルートの \`${pattern}\`（常に保護する）`);
+  }
+  const gitDirs = git(repoRoot, [
+    "rev-parse",
+    "--path-format=absolute",
+    "--git-dir",
+    "--git-common-dir",
+  ])
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "");
+  for (const dir of [join(repoRoot, ".git"), ...gitDirs]) {
+    addArea(areas, dir, "git の管理領域（履歴・設定と、Okloom の hook の記録）");
+  }
+
+  const outside: [string | undefined, string][] = [
+    [env.CLAUDE_PLUGIN_ROOT, "Okloom のプラグイン"],
+    [join(home, ".claude"), "利用者の Claude Code の設定（~/.claude）"],
+    [env.CLAUDE_CONFIG_DIR, "利用者の Claude Code の設定（CLAUDE_CONFIG_DIR）"],
+    [
+      join(env.OKLOOM_HOME || join(home, ".okloom"), "repos", "*", "runs"),
+      "Okloom のランナーの実行記録",
+    ],
+  ];
+  const repoSegments = segmentsOf(realAbsolute(lexicalAbsolute(repoRoot, "/")));
+  for (const [path, label] of outside) {
+    if (path === undefined || path === "") continue;
+    const before = areas.length;
+    addArea(areas, path, label);
+    // リポジトリがその中にあるなら（手元で試すときなど）、すべてが止まるので外す
+    const added = areas.splice(before);
+    if (added.some((area) => isInside(repoSegments, area.segments))) continue;
+    areas.push(...added);
+  }
+  return { repoRoot, projectRoot, areas, problems };
+}
+
+function isInside(path: readonly string[], dir: readonly string[]): boolean {
+  return (
+    dir.length <= path.length &&
+    dir.every((segment, index) => segmentMatches(segment, path[index] as string))
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// 判定
+
+function targetsOf(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  cwd: string,
+  env: Env,
+  home: string,
+  platform: string,
+): WriteTarget[] {
+  const field = FILE_TOOLS[toolName];
+  if (field !== undefined) {
+    const path = toolInput[field];
+    return typeof path === "string" && path !== "" ? [{ path, cwd, source: toolName }] : [];
+  }
+  const command = toolInput.command;
+  if (typeof command !== "string") return [];
+  const options = { cwd, env, home: env.HOME || home, platform };
+  if (toolName === "PowerShell") return analyzePowerShell(command, options);
+  if (toolName === "Bash" || toolName === "Monitor") return analyzeBash(command, options);
+  return [];
+}
+
+function displayPath(absolute: string, projectRoot: string): string {
+  const root = projectRoot.replaceAll("\\", "/").replace(/\/+$/, "");
+  const shown = absolute.replaceAll(ANY, "…");
+  if (absolute.toLowerCase().startsWith(`${root.toLowerCase()}/`))
+    return shown.slice(root.length + 1);
+  return shown;
+}
+
+function findHits(targets: readonly WriteTarget[], places: Places): PreToolUseHit[] {
+  const hits: PreToolUseHit[] = [];
+  for (const target of targets) {
+    const lexical = lexicalAbsolute(target.path, target.cwd);
+    const forms = new Set([lexical, realAbsolute(lexical)]);
+    let hit: Area | undefined;
+    for (const form of forms) {
+      const segments = segmentsOf(form);
+      hit = places.areas.find((area) => overlaps(segments, 0, area.segments, 0));
+      if (hit !== undefined) break;
+    }
+    if (hit !== undefined) {
+      hits.push({
+        path: displayPath(lexical, places.projectRoot),
+        source: target.source,
+        protectedBy: hit.label,
+      });
+    }
+  }
+  return hits;
+}
+
+function denyReason(hits: readonly PreToolUseHit[], problems: readonly string[]): string {
+  return [
+    "Okloom：保護されたパスを書き換えようとしたので止めました。",
+    ...hits.map((hit) => `- \`${hit.path}\`（${hit.source}）→ ${hit.protectedBy}`),
+    "",
+    "保護されたパスは、仕様のテスト・チェックの設定・CI・hook・実行の記録で、作業役は変えられません。チェックやテストを緩めるのではなく、コードを直して完了条件を満たしてください。展開できない変数やワイルドカードを書き込み先に使ったために止まった場合は、書き込み先をそのままのパスで書いてください。保護されたパスを変えないと満たせないと判断したら、変えずに、その理由を最後の応答に書いてください。検証ゲートも、保護されたパスの差分を不合格にします。",
+    ...(problems.length > 0 ? ["", ...problems] : []),
+  ].join("\n");
+}
+
+export type RunPreToolUseHookOptions = {
+  readonly env: Env;
+  readonly now?: () => Date;
+  readonly home?: string;
+  readonly platform?: string;
+};
+
+function deny(reason: string): PreToolUseOutput {
+  return {
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: reason,
+    },
+  };
+}
+
+/** PreToolUse hook の入力（JSON.parse 済み）を受け取り、Claude Code に返す JSON を決める。空なら何も決めない（通す）。 */
+export function runPreToolUseHook(
+  input: unknown,
+  options: RunPreToolUseHookOptions,
+): PreToolUseOutput {
+  const env = options.env;
+  if ((env.OKLOOM_RUN_ID ?? "") === "") return {};
+  const now = options.now ?? (() => new Date());
+  const home = options.home ?? homedir();
+  const platform = options.platform ?? process.platform;
+
+  let worker: WorkerEnv;
+  let toolName: string;
+  let targets: WriteTarget[];
+  let cwd: string;
+  try {
+    const parsed = workerEnvOf(env);
+    if (parsed === undefined) return {};
+    worker = parsed;
+    if (!isRecord(input)) throw new Error("hook の入力が JSON のオブジェクトではありません");
+    if (typeof input.cwd !== "string" || input.cwd === "")
+      throw new Error("hook の入力に cwd がありません");
+    if (typeof input.tool_name !== "string")
+      throw new Error("hook の入力に tool_name がありません");
+    cwd = input.cwd;
+    toolName = input.tool_name;
+    const toolInput = isRecord(input.tool_input) ? input.tool_input : {};
+    targets = targetsOf(toolName, toolInput, cwd, env, home, platform);
+  } catch (error) {
+    // 作業役として動いているのに判定できない。通すと守れないので止める。
+    return deny(`Okloom の PreToolUse hook が判定できないので止めました: ${messageOf(error)}`);
+  }
+  if (targets.length === 0) return {};
+
+  const record = input as Record<string, unknown>;
+  const event = (
+    decision: PreToolUseEvent["decision"],
+    hits: readonly PreToolUseHit[],
+    problems: readonly string[],
+  ): PreToolUseEvent => ({
+    time: now().toISOString(),
+    runId: worker.runId,
+    sessionId: typeof record.session_id === "string" ? record.session_id : "",
+    toolName,
+    toolUseId: typeof record.tool_use_id === "string" ? record.tool_use_id : "",
+    decision,
+    hits,
+    problems,
+  });
+
+  let places: Places;
+  try {
+    places = placesOf(env.CLAUDE_PROJECT_DIR || cwd, worker, env, home);
+  } catch (error) {
+    return deny(
+      `Okloom の PreToolUse hook が、守る場所を決められないので止めました: ${messageOf(error)}`,
+    );
+  }
+  const hits = findHits(targets, places);
+  const writeRecord = (line: PreToolUseEvent) => {
+    try {
+      appendRecord(stateDirOf(places.repoRoot, worker.runId), RECORD_FILE, line);
+    } catch {
+      // 記録できなくても判定は変えない
+    }
+  };
+  if (hits.length === 0) {
+    if (places.problems.length > 0) writeRecord(event("error", hits, places.problems));
+    return {};
+  }
+  writeRecord(event("deny", hits, places.problems));
+  return deny(denyReason(hits, places.problems));
+}
