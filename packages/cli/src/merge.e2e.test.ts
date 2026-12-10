@@ -137,7 +137,7 @@ function fixture(name: string) {
       const state: FakeGhState = { labels, issues, ...(ci === undefined ? {} : { ci }) };
       writeFileSync(ghState, JSON.stringify(state));
     },
-    state: (): FakeGhState => JSON.parse(readFileSync(ghState, "utf8")),
+    state: (): FakeGhState => readGhState(ghState),
     calls: (): string[][] =>
       readFileSync(`${ghState}.calls.jsonl`, "utf8")
         .split("\n")
@@ -238,6 +238,21 @@ function runOf(f: Fixture, issue: number): LoadedRun["run"] {
   const run = found[0]?.run;
   assert.ok(run);
   return run;
+}
+
+/**
+ * 偽の gh の状態を読む。偽の gh は印を取って書くが、ここは実行の途中にも印を取らずに読むので、書きかけ
+ * （JSON として読めない）なら読み直す。置き換え（rename）で書くと、Windows では読んでいる間の置き換えが失敗する
+ */
+function readGhState(path: string): FakeGhState {
+  for (let tries = 1; ; tries++) {
+    try {
+      return JSON.parse(readFileSync(path, "utf8")) as FakeGhState;
+    } catch (error) {
+      if (!(error instanceof SyntaxError) || tries >= 50) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
 }
 
 test("合格：進んだベースを merge で取り込んで ①② を回し直し、CI を待ってからマージし、マージ後のベースでも回す", () => {

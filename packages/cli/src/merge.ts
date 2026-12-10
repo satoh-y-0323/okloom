@@ -393,8 +393,11 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
       Date.now() - startedAt.getTime(),
     );
   }
+  // 順番待ちは、マージを始めた時刻（startedAt）から順番を取った時刻までにする。startedAt + lockWaitMs が
+  // 順番を取った時刻になり、先の実行の finishedAt（放す前に記録する）より前にならない
+  const lockWaitMs = Date.now() - startedAt.getTime();
   try {
-    return await mergeRounds(options, rounds, lock.waitedMs, done, handOff);
+    return await mergeRounds(options, rounds, lockWaitMs, done, handOff);
   } finally {
     lock.release();
   }
