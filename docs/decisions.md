@@ -35,6 +35,7 @@
 | エージェントの起動方法 | ランナーは利用者の Claude Code を `claude -p`（headless）で起動し、結果を `--output-format json` で受け取る | Agent SDK は、第三者の製品では claude.ai のログインを使えず API キーが必要と公式に書かれている（https://code.claude.com/docs/en/agent-sdk/overview）。`claude -p` なら利用者は自分のプランのまま使え、プラグイン・スキル・hook もそのまま効く |
 | 最初のサンプルアプリ | TypeScript の小さな Web アプリ（Playwright の E2E）と、Python の小さな CLI・バッチ（ゴールデンテスト）を Okloom のリポジトリ内に置き、ハーネス自身の評価に使う | 言語も E2E の種類も違うので、スタックの自動検出と汎用性を最初から確かめられる |
 | 最初の試行対象（上の決定を置き換え） | 特定のアプリに固定しない。アプリの種類（Web、デスクトップ、スマホ、CLI・バッチ、クラウドのジョブ・サービス、API）ごとに、立ち上げフェーズと verify の組み合わせで対応する | 汎用ハーネスとして、利用者のアプリに合わせて導入できることが目的だから |
+| Issue と PR のテンプレート | Issue は Issue Forms（YAML、`.github/ISSUE_TEMPLATE/task.yml`）で「ゴール・理由・完了条件・この Issue の中で決めること・前提・参考」の欄を持たせる。ランナーは見出しの名前で欄を取り出し、見出しの深さ（Forms が出す `###` と手書きの `##`）は区別しない。PR は Markdown のテンプレートで、関連 Issue・何で検証したか（証拠）・追加した依存とその理由の欄を持たせる | M1 でランナーが Issue を機械的に読み取る。Issue Forms は欄の名前がテンプレート側で固定され、必須の欄を空のまま出せないので、Markdown のテンプレートより見出しが崩れにくい。ただし API や `gh issue create` で作った Issue はフォームを通らないため、見出しの深さには頼らない。PR は本文を書き手が自由に足すので、Markdown のほうが合う |
 
 ## 未決（次に決めること）
 
