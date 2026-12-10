@@ -53,6 +53,27 @@ def test_aggregate_mean_rounds_half_even() -> None:
     assert aggregate(rows, "mean") == [("a", Decimal("0.12"))]
 
 
+def test_aggregate_median_odd_count() -> None:
+    rows = [Row("a", Decimal("1200")), Row("a", Decimal("150")), Row("a", Decimal("400"))]
+    assert aggregate(rows, "median") == [("a", Decimal("400"))]
+
+
+def test_aggregate_median_even_count_averages_middle_two() -> None:
+    rows = [Row("a", Decimal("600")), Row("a", Decimal("240"))]
+    assert aggregate(rows, "median") == [("a", Decimal("420"))]
+
+
+def test_aggregate_median_with_decimals() -> None:
+    rows = [
+        Row("a", Decimal("900.50")),
+        Row("a", Decimal("0.25")),
+        Row("a", Decimal("450")),
+        Row("a", Decimal("1.5")),
+        Row("b", Decimal("0.1")),
+    ]
+    assert aggregate(rows, "median") == [("a", Decimal("225.75")), ("b", Decimal("0.1"))]
+
+
 def test_aggregate_is_independent_of_row_order() -> None:
     assert aggregate(ROWS, "sum") == aggregate(list(reversed(ROWS)), "sum")
 

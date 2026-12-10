@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Decimal, InvalidOperation
 from typing import Literal
 
-type Agg = Literal["sum", "count", "mean"]
-AGGS: tuple[Agg, ...] = ("sum", "count", "mean")
+type Agg = Literal["sum", "count", "mean", "median"]
+AGGS: tuple[Agg, ...] = ("sum", "count", "mean", "median")
 
 _MEAN_PLACES = Decimal("0.01")
 
@@ -55,9 +55,11 @@ def aggregate(rows: Iterable[Row], agg: Agg) -> list[tuple[str, Decimal]]:
     """キーごとに集計し、キーの昇順で返す。同じ入力からは必ず同じ結果になる。"""
     sums: dict[str, Decimal] = {}
     counts: dict[str, int] = {}
+    values: dict[str, list[Decimal]] = {}
     for row in rows:
         sums[row.key] = sums.get(row.key, Decimal(0)) + row.value
         counts[row.key] = counts.get(row.key, 0) + 1
+        values.setdefault(row.key, []).append(row.value)
 
     result: list[tuple[str, Decimal]] = []
     for key in sorted(sums):
@@ -69,4 +71,15 @@ def aggregate(rows: Iterable[Row], agg: Agg) -> list[tuple[str, Decimal]]:
             case "mean":
                 mean = sums[key] / counts[key]
                 result.append((key, mean.quantize(_MEAN_PLACES, rounding=ROUND_HALF_EVEN)))
+            case "median":
+                result.append((key, median(values[key])))
     return result
+
+
+def median(values: list[Decimal]) -> Decimal:
+    """中央値。個数が偶数のときは真ん中の 2 つの平均にする。values は空でないこと。"""
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return ordered[middle]
+    return (ordered[middle - 1] + ordered[middle]) / 2
