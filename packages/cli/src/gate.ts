@@ -6,7 +6,7 @@
  *
  * 1. config：設定をベースのコミットから読む（E2E のコマンドや証拠の置き場所がない設定もここで落ちる）
  * 2. worktree：コミットされていない変更がない（判定したものと PR に載るものを同じにする）
- * 3. protected：ベースから保護されたパス（設定の protectedPaths と .okloom/）を変えていない
+ * 3. protected：ベースから保護されたパス（設定の protectedPaths と常に保護するパス、リポジトリのルートの REPO_PROTECTED_PATHS）を変えていない
  * 4. setup → 5. check → 6. e2e：設定のコマンドを、プロジェクトのディレクトリで shell を通して順に動かす
  * 7. evidence：E2E が作った証拠を集め、1 つもなければ不合格
  *
@@ -28,7 +28,15 @@ import {
 } from "node:fs";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { killTree } from "./claude.ts";
-import { isProtectedPath, type OkloomConfig, readConfigAtRef } from "./config.ts";
+import {
+  CONFIG_FILE,
+  configPathInRepo,
+  isProtectedPath,
+  matchesAnyProtectedPattern,
+  type OkloomConfig,
+  REPO_PROTECTED_PATHS,
+  readConfigAtRef,
+} from "./config.ts";
 
 /** コマンドを動かす段 */
 export type CommandStage = "setup" | "check" | "e2e";
@@ -360,28 +368,25 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   }
   passedStages.push("worktree");
 
-  // 3. 保護されたパス（ベースのコミットと HEAD を比べる）
+  // 3. 保護されたパス（ベースのコミットと HEAD を比べる）。大文字小文字の違いも同じパスとみなすので、
+  //    pathspec で絞らずに全体の差分を見る。リポジトリのルートの既定の保護パス（CI の定義など）も見る。
   const diff = git(
-    [
-      "diff",
-      "--name-only",
-      "-z",
-      "--no-renames",
-      "--relative",
-      options.baseRef,
-      "HEAD",
-      "--",
-      ...config.protectedPaths.map(literal),
-    ],
-    projectAbs,
+    ["diff", "--name-only", "-z", "--no-renames", options.baseRef, "HEAD"],
+    worktreeDir,
   );
   if (!diff.ok) return fail("protected", "git_error", diff.error);
-  const changed = nulList(diff.stdout).filter((path) => isProtectedPath(config, path));
+  const projectPrefix = configPathInRepo(options.projectDir).slice(0, -CONFIG_FILE.length);
+  const changed = nulList(diff.stdout).flatMap((path) => {
+    if (matchesAnyProtectedPattern(REPO_PROTECTED_PATHS, path)) return [path];
+    if (!path.toLowerCase().startsWith(projectPrefix.toLowerCase())) return [];
+    const inProject = path.slice(projectPrefix.length);
+    return isProtectedPath(config, inProject) ? [inProject] : [];
+  });
   if (changed.length > 0) {
     return fail(
       "protected",
       "protected_path_changed",
-      `保護されたパスを変えています（保護されたパス: ${config.protectedPaths.join(", ")}）。これらは仕様やチェックの設定なので、変えずに完了条件を満たしてください`,
+      `保護されたパスを変えています（保護されたパス: ${config.protectedPaths.join(", ")}、リポジトリのルートの ${REPO_PROTECTED_PATHS.join(", ")}）。これらは仕様やチェックの設定なので、変えずに完了条件を満たしてください`,
       { paths: changed },
     );
   }

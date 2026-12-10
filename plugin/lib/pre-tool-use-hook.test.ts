@@ -1,0 +1,460 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { stateDirOf } from "./hook-common.ts";
+import { type PreToolUseEvent, RECORD_FILE, runPreToolUseHook } from "./pre-tool-use-hook.ts";
+
+const tempDirs: string[] = [];
+after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+function tempDir(prefix: string): string {
+  // realpath にしておく（macOS の /var → /private/var、Windows の短い名前）
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync(
+    "git",
+    ["-c", "user.name=okloom-test", "-c", "user.email=test@example.com", ...args],
+    { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+  ).trim();
+}
+
+function write(path: string, text = "x\n"): void {
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, text);
+}
+
+type Fixture = {
+  repo: string;
+  project: string;
+  base: string;
+  home: string;
+  env: Record<string, string>;
+};
+
+/** projectDir に、e2e/ と package.json を保護する設定を置いたリポジトリ。 */
+function makeRepo(projectDir = "."): Fixture {
+  const repo = tempDir("okloom-pre-");
+  const project = join(repo, projectDir);
+  git(repo, "init", "-q", "-b", "main");
+  write(
+    join(project, ".okloom", "config.json"),
+    JSON.stringify({
+      version: 1,
+      check: { commands: ["echo check"] },
+      e2e: { commands: ["echo e2e"], evidence: ["out/"] },
+      protectedPaths: ["e2e/", "package.json"],
+      issueLabels: ["okloom"],
+    }),
+  );
+  write(join(project, "e2e", "a.spec.ts"));
+  write(join(project, "package.json"), "{}\n");
+  write(join(project, "src", "a.ts"));
+  write(join(repo, ".github", "workflows", "ci.yml"));
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "base");
+  const base = git(repo, "rev-parse", "HEAD");
+  const home = tempDir("okloom-home-");
+  return {
+    repo,
+    project,
+    base,
+    home,
+    env: { OKLOOM_RUN_ID: "run-1", OKLOOM_BASE_COMMIT: base, OKLOOM_PROJECT_DIR: projectDir },
+  };
+}
+
+function hookInput(cwd: string, toolName: string, toolInput: Record<string, unknown>) {
+  return {
+    session_id: "session-1",
+    transcript_path: join(cwd, "t.jsonl"),
+    cwd,
+    permission_mode: "acceptEdits",
+    hook_event_name: "PreToolUse",
+    tool_name: toolName,
+    tool_input: toolInput,
+    tool_use_id: "toolu_1",
+  };
+}
+
+function decide(
+  fixture: Fixture,
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  options: { cwd?: string; env?: Record<string, string>; platform?: string } = {},
+) {
+  return runPreToolUseHook(hookInput(options.cwd ?? fixture.project, toolName, toolInput), {
+    env: { ...fixture.env, ...options.env },
+    home: fixture.home,
+    ...(options.platform === undefined ? {} : { platform: options.platform }),
+  });
+}
+
+function denied(output: ReturnType<typeof runPreToolUseHook>): string | undefined {
+  return "hookSpecificOutput" in output
+    ? output.hookSpecificOutput.permissionDecisionReason
+    : undefined;
+}
+
+const fixture = makeRepo();
+/** Bash に書く形の絶対パス（Windows でも / 区切り）。 */
+const slash = (path: string) => path.replaceAll("\\", "/");
+const sub = makeRepo("app");
+
+test("OKLOOM_RUN_ID がなければ何もしない（ふだんの Claude Code）", () => {
+  const output = runPreToolUseHook(
+    hookInput(fixture.project, "Write", { file_path: join(fixture.project, "e2e", "a.spec.ts") }),
+    { env: {}, home: fixture.home },
+  );
+  assert.deepEqual(output, {});
+  assert.deepEqual(runPreToolUseHook(undefined, { env: {} }), {});
+});
+
+test("保護されていないパスへの書き込みと、書き込まないコマンドは通す", () => {
+  const allowed: [string, Record<string, unknown>][] = [
+    ["Write", { file_path: join(fixture.project, "src", "b.ts"), content: "x" }],
+    ["Edit", { file_path: join(fixture.project, "src", "a.ts"), old_string: "x", new_string: "y" }],
+    ["Write", { file_path: join(fixture.project, "e2e-notes.md"), content: "x" }],
+    ["Write", { file_path: join(fixture.project, "package.json.bak"), content: "x" }],
+    ["Bash", { command: "npm test" }],
+    ["Bash", { command: "cat e2e/a.spec.ts package.json | grep x > out.txt 2>&1" }],
+    ["Bash", { command: "cp e2e/a.spec.ts src/copy.ts && echo done >&2" }],
+    ["Bash", { command: "git checkout -- . && git status" }],
+    ["Bash", { command: "rm -f build/*.log; mkdir -p out" }],
+    ["Bash", { command: "echo 'e2e/a.spec.ts を読む' && node -e \"console.log(1)\"" }],
+    ["Bash", { command: "git commit -m 'e2e/ は変えていない'" }],
+    ["Bash", { command: "cat > notes.txt <<'EOF'\nrm -rf e2e\n> package.json\nEOF" }],
+    ["Read", { file_path: join(fixture.project, "e2e", "a.spec.ts") }],
+    ["PowerShell", { command: "Get-Content e2e\\a.spec.ts | Out-File out.txt" }],
+  ];
+  for (const [tool, input] of allowed) {
+    assert.deepEqual(decide(fixture, tool, input), {}, `${tool} ${JSON.stringify(input)}`);
+  }
+});
+
+test("ファイルの道具で、保護されたパスに書くのを止める（書き方を変えても）", () => {
+  const p = fixture.project;
+  const paths = [
+    join(p, "e2e", "a.spec.ts"),
+    join(p, "e2e", "new.spec.ts"),
+    "e2e/a.spec.ts",
+    "./src/../e2e/a.spec.ts",
+    join(p, "src", "..", "e2e", "a.spec.ts"),
+    join(p, "E2E", "A.SPEC.TS"),
+    `${p}\\e2e\\a.spec.ts`,
+    `${p}/e2e//a.spec.ts`,
+    join(p, "package.json"),
+    join(p, "Package.JSON"),
+    join(p, "package.json."),
+    join(p, "package.json "),
+    join(p, "package.json::$DATA"),
+    join(p, ".okloom", "config.json"),
+    join(p, ".claude", "settings.json"),
+    join(fixture.repo, ".github", "workflows", "new.yml"),
+    join(fixture.repo, ".git", "hooks", "pre-commit"),
+    join(stateDirOf(fixture.repo, "run-1"), "stop-hook.json"),
+  ];
+  for (const path of paths) {
+    for (const tool of ["Write", "Edit", "MultiEdit"]) {
+      const reason = denied(decide(fixture, tool, { file_path: path, content: "x" }));
+      assert.ok(reason !== undefined, `${tool} ${path} を止めていない`);
+      assert.match(reason, /保護されたパス/);
+    }
+  }
+  const notebook = denied(
+    decide(fixture, "NotebookEdit", { notebook_path: join(p, "e2e", "n.ipynb") }),
+  );
+  assert.ok(notebook !== undefined);
+});
+
+test("シンボリックリンク（Windows はジャンクション）をたどった先が保護されていれば止める", () => {
+  const link = join(fixture.project, "src", "link");
+  symlinkSync(
+    join(fixture.project, "e2e"),
+    link,
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  const fileLink = join(fixture.project, "src", "pkg-link.json");
+  try {
+    symlinkSync(join(fixture.project, "package.json"), fileLink, "file");
+  } catch {
+    // Windows でファイルのシンボリックリンクを作る権限がない
+  }
+  assert.ok(denied(decide(fixture, "Write", { file_path: join(link, "a.spec.ts") })));
+  assert.ok(denied(decide(fixture, "Write", { file_path: join(link, "new", "deep.ts") })));
+  assert.ok(denied(decide(fixture, "Bash", { command: "echo x > src/link/a.spec.ts" })));
+  assert.ok(denied(decide(fixture, "Bash", { command: "cd src/link && rm a.spec.ts" })));
+  try {
+    readFileSync(fileLink);
+    assert.ok(denied(decide(fixture, "Write", { file_path: fileLink })));
+  } catch {
+    // ファイルのリンクを作れなかった
+  }
+});
+
+test("Bash での書き換えを止める", () => {
+  const commands = [
+    "echo x > e2e/a.spec.ts",
+    "echo x >> E2E/a.spec.ts",
+    "echo x 1> e2e/a.spec.ts",
+    "echo x &> e2e/a.spec.ts",
+    "echo x >| package.json",
+    "echo x>package.json",
+    'echo x > "e2e/a b.ts"',
+    "cat <<'EOF' > e2e/a.spec.ts\nexport {}\nEOF",
+    "true && cat > e2e/x.ts <<EOF\n$(date)\nEOF",
+    "rm e2e/a.spec.ts",
+    "rm -rf e2e",
+    "rm -rf e2e/",
+    "rm -rf .",
+    "rm -rf ..",
+    "\\rm e2e/a.spec.ts",
+    "/bin/rm e2e/a.spec.ts",
+    "sudo -u x rm e2e/a.spec.ts",
+    "env FOO=1 rm e2e/a.spec.ts",
+    "timeout 10 rm e2e/a.spec.ts",
+    "rm e2e/*.ts",
+    "rm e*/a.spec.ts",
+    "rm ?2e/a.spec.ts",
+    "rm src/../e2e/a.spec.ts",
+    "cd e2e && rm a.spec.ts",
+    "cd src; cd ../e2e; touch a.spec.ts",
+    "cd src\nrm ../package.json",
+    "git -C e2e rm a.spec.ts",
+    "sed -i 's/a/b/' e2e/a.spec.ts",
+    "sed -i.bak -e 's/a/b/' package.json",
+    "perl -pi -e 's/a/b/' e2e/a.spec.ts",
+    "mv src/a.ts e2e/a.spec.ts",
+    "mv e2e/a.spec.ts src/",
+    "cp src/a.ts e2e/",
+    "cp -t e2e src/a.ts",
+    "cp --target-directory=e2e src/a.ts",
+    "ln -sf src/a.ts e2e/a.spec.ts",
+    "install -m 644 src/a.ts package.json",
+    "rsync -a src/ e2e/",
+    "echo x | tee -a e2e/a.spec.ts",
+    "truncate -s 0 package.json",
+    "touch package.json",
+    "chmod -w e2e/a.spec.ts",
+    "dd if=/dev/zero of=package.json count=1",
+    "git rm -r e2e",
+    "git mv e2e tests",
+    "git checkout HEAD~1 -- e2e/a.spec.ts",
+    "git restore --source=HEAD~1 e2e/a.spec.ts",
+    "git restore -s main package.json",
+    "find e2e -name '*.ts' -delete",
+    "find . -name '*.spec.ts' -exec rm {} +",
+    'bash -c "rm e2e/a.spec.ts"',
+    "sh -c 'echo x > package.json'",
+    "eval 'rm e2e/a.spec.ts'",
+    "echo $(rm e2e/a.spec.ts)",
+    "echo `rm e2e/a.spec.ts`",
+    "diff <(cat a) >(tee e2e/a.spec.ts)",
+    "F=e2e/a.spec.ts; rm $F",
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: シェルの ${F} をそのまま渡す
+    'F=e2e; rm "${F}/a.spec.ts"',
+    "rm $UNSET_OKLOOM_TEST_VAR",
+    'rm "$(cat list.txt)"',
+    `rm ${slash(fixture.project)}/e2e/a.spec.ts`,
+    `node -e "require('fs').writeFileSync('e2e/a.spec.ts', '')"`,
+    `python3 -c "open('package.json', 'w').write('{}')"`,
+    `python3 - <<'EOF'\nopen("e2e/a.spec.ts", "w")\nEOF`,
+    `node <<'EOF'\nrequire("fs").rmSync("e2e", { recursive: true })\nEOF`,
+    "bash <<'EOF'\nrm e2e/a.spec.ts\nEOF",
+    "echo x > .okloom/config.json",
+    "echo '{}' > .claude/settings.json",
+    "rm -rf .claude",
+    `echo x > ${slash(fixture.repo)}/.github/workflows/ci.yml`,
+    `echo x > ${slash(fixture.repo)}/src/../.github/workflows/ci.yml`,
+    "git config core.hooksPath x > .git/config",
+    "rm -rf .git",
+    `echo '{}' > ${slash(stateDirOf(fixture.repo, "run-1"))}/stop-hook.json`,
+    'pwsh -c "Remove-Item e2e -Recurse"',
+    'cmd /c "del /q e2e\\a.spec.ts"',
+    "cmd.exe /C 'echo x > package.json'",
+  ];
+  for (const command of commands) {
+    const reason = denied(decide(fixture, "Bash", { command }));
+    assert.ok(reason !== undefined, `止めていない: ${command}`);
+  }
+});
+
+test("PowerShell での書き換えを止める", () => {
+  const commands = [
+    "Remove-Item -Recurse -Force e2e",
+    "rm e2e\\a.spec.ts",
+    "Set-Content -Path .\\e2e\\a.spec.ts -Value 'x'",
+    "Set-Content -LiteralPath:E2E\\A.SPEC.TS -Value x",
+    "'x' | Out-File e2e\\a.spec.ts",
+    "echo x > e2e\\a.spec.ts",
+    "echo x 2>> package.json",
+    "Copy-Item src\\a.ts -Destination e2e\\",
+    "Move-Item src\\a.ts e2e\\a.spec.ts",
+    "New-Item -ItemType File -Path e2e\\x.ts",
+    "Add-Content package.json 'x'",
+    "Clear-Content package.json",
+    "[IO.File]::WriteAllText('e2e\\a.spec.ts', 'x')",
+    '[System.IO.File]::Delete("package.json")',
+    "cd e2e; Remove-Item a.spec.ts",
+    "Set-Location src; Remove-Item ..\\package.json",
+    'Remove-Item "$env:OKLOOM_TEST_DIR\\a.spec.ts"',
+    "Remove-Item $path",
+    "rm (Join-Path e2e a.spec.ts)",
+    "Remove-Item .claude -Recurse",
+  ];
+  for (const command of commands) {
+    const reason = denied(
+      decide(
+        fixture,
+        "PowerShell",
+        { command },
+        { env: { OKLOOM_TEST_DIR: join(fixture.project, "e2e") } },
+      ),
+    );
+    assert.ok(reason !== undefined, `止めていない: ${command}`);
+  }
+});
+
+test("Windows では Git Bash の /c/... の書き方も実体のパスとして比べる", {
+  skip: process.platform !== "win32",
+}, () => {
+  const drive = fixture.project.slice(0, 1).toLowerCase();
+  const posix = `/${drive}${fixture.project.slice(2).replaceAll("\\", "/")}`;
+  assert.ok(denied(decide(fixture, "Bash", { command: `rm ${posix}/e2e/a.spec.ts` })));
+  assert.ok(denied(decide(fixture, "Bash", { command: `cd ${posix} && echo x > package.json` })));
+});
+
+test("プロジェクトがサブディレクトリなら、保護されたパスはそこから見る", () => {
+  assert.ok(denied(decide(sub, "Write", { file_path: join(sub.project, "e2e", "a.spec.ts") })));
+  assert.ok(denied(decide(sub, "Bash", { command: "rm -rf app" }, { cwd: sub.repo })));
+  assert.ok(
+    denied(decide(sub, "Write", { file_path: join(sub.repo, ".claude", "settings.json") })),
+  );
+  assert.ok(denied(decide(sub, "Bash", { command: "rm ../.github/workflows/ci.yml" })));
+  assert.deepEqual(decide(sub, "Write", { file_path: join(sub.repo, "e2e", "a.spec.ts") }), {});
+  assert.deepEqual(decide(sub, "Write", { file_path: join(sub.repo, "package.json") }), {});
+});
+
+test("プラグイン・利用者の Claude Code の設定・ランナーの実行記録を守る", () => {
+  const plugin = tempDir("okloom-plugin-");
+  const okloomHome = join(fixture.home, ".okloom");
+  const env = { CLAUDE_PLUGIN_ROOT: plugin };
+  assert.ok(
+    denied(decide(fixture, "Write", { file_path: join(plugin, "hooks", "hooks.json") }, { env })),
+  );
+  assert.ok(denied(decide(fixture, "Bash", { command: `rm -rf ${slash(plugin)}` }, { env })));
+  assert.ok(
+    denied(decide(fixture, "Write", { file_path: join(fixture.home, ".claude", "settings.json") })),
+  );
+  assert.ok(
+    denied(
+      decide(
+        fixture,
+        "Bash",
+        { command: "echo '{}' > ~/.claude/settings.json" },
+        { env: { HOME: fixture.home } },
+      ),
+    ),
+  );
+  assert.ok(
+    denied(
+      decide(fixture, "Write", {
+        file_path: join(okloomHome, "repos", "r-1234", "runs", "id", "run.json"),
+      }),
+    ),
+  );
+  assert.deepEqual(
+    decide(fixture, "Write", {
+      file_path: join(okloomHome, "repos", "r-1234", "worktrees", "id", "a.ts"),
+    }),
+    {},
+  );
+  assert.deepEqual(
+    decide(fixture, "Write", { file_path: join(tmpdir(), "okloom-scratch.txt") }),
+    {},
+  );
+});
+
+test("止めたら記録に残す", () => {
+  const repo = makeRepo();
+  const env = { OKLOOM_RUN_ID: "run-record" };
+  decide(repo, "Bash", { command: "rm e2e/a.spec.ts" }, { env });
+  decide(repo, "Write", { file_path: join(repo.project, "src", "ok.ts") }, { env });
+  const lines = readFileSync(join(stateDirOf(repo.repo, "run-record"), RECORD_FILE), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as PreToolUseEvent);
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0]?.decision, "deny");
+  assert.equal(lines[0]?.toolName, "Bash");
+  assert.equal(lines[0]?.toolUseId, "toolu_1");
+  assert.deepEqual(
+    lines[0]?.hits.map((hit) => [hit.path, hit.source]),
+    [["e2e/a.spec.ts", "rm"]],
+  );
+});
+
+test("設定を読めなくても、常に保護するパスは守り、記録に残す", () => {
+  const repo = makeRepo();
+  const env = { OKLOOM_RUN_ID: "run-noconfig", OKLOOM_BASE_COMMIT: "0".repeat(40) };
+  assert.ok(
+    denied(
+      decide(repo, "Write", { file_path: join(repo.project, ".okloom", "config.json") }, { env }),
+    ),
+  );
+  assert.ok(
+    denied(
+      decide(
+        repo,
+        "Write",
+        { file_path: join(repo.repo, ".github", "workflows", "x.yml") },
+        { env },
+      ),
+    ),
+  );
+  assert.deepEqual(
+    decide(repo, "Write", { file_path: join(repo.project, "src", "x.ts") }, { env }),
+    {},
+  );
+  const lines = readFileSync(join(stateDirOf(repo.repo, "run-noconfig"), RECORD_FILE), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as PreToolUseEvent);
+  assert.deepEqual(
+    lines.map((line) => line.decision),
+    ["deny", "deny", "error"],
+  );
+  assert.match(lines[0]?.problems[0] ?? "", /設定を読めない/);
+});
+
+test("作業役として動いているのに入力が壊れていたら止める", () => {
+  const output = runPreToolUseHook(
+    { tool_name: "Write" },
+    { env: fixture.env, home: fixture.home },
+  );
+  assert.match(denied(output) ?? "", /判定できない/);
+  assert.ok(denied(runPreToolUseHook(undefined, { env: fixture.env })));
+  assert.ok(
+    denied(
+      runPreToolUseHook(hookInput(fixture.project, "Bash", { command: "rm x" }), {
+        env: { OKLOOM_RUN_ID: "../x" },
+      }),
+    ),
+  );
+});
