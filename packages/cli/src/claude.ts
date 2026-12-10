@@ -236,8 +236,8 @@ function readVersion(
   return { version: result.stdout.trim() };
 }
 
-/** 子プロセスとその子孫を止める。Windows は taskkill、それ以外はプロセスグループに送る */
-function killTree(child: ChildProcess, signal: "SIGTERM" | "SIGKILL"): void {
+/** 子プロセスとその子孫を止める。Windows は taskkill、それ以外はプロセスグループに送る。検証ゲート（gate.ts）も使う */
+export function killTree(child: ChildProcess, signal: "SIGTERM" | "SIGKILL"): void {
   if (child.pid === undefined) {
     return;
   }

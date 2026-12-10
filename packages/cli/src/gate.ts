@@ -1,0 +1,582 @@
+/**
+ * 検証ゲートの ①型・lint・テスト（check）と ②E2E と証拠。
+ *
+ * 作業役が終わった worktree で、ベースのコミットから読んだ設定（.okloom/config.json）のコマンドを
+ * ランナーが自分で動かして判定する。作業役の自己申告は使わない。段は次の順で、最初に落ちた段で止める。
+ *
+ * 1. config：設定をベースのコミットから読む（E2E のコマンドや証拠の置き場所がない設定もここで落ちる）
+ * 2. worktree：コミットされていない変更がない（判定したものと PR に載るものを同じにする）
+ * 3. protected：ベースから保護されたパス（設定の protectedPaths と .okloom/）を変えていない
+ * 4. setup → 5. check → 6. e2e：設定のコマンドを、プロジェクトのディレクトリで shell を通して順に動かす
+ * 7. evidence：E2E が作った証拠を集め、1 つもなければ不合格
+ *
+ * 結果・コマンドの出力・証拠は、呼ぶ側が渡した出力先のディレクトリ（実行記録の置き場所）に書く。
+ * 使い方の誤り（出力先が空でないなど）は例外を投げ、それ以外の失敗は例外ではなく結果で返す。
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import {
+  copyFileSync,
+  createWriteStream,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { killTree } from "./claude.ts";
+import { isProtectedPath, type OkloomConfig, readConfigAtRef } from "./config.ts";
+
+/** コマンドを動かす段 */
+export type CommandStage = "setup" | "check" | "e2e";
+
+export type GateStage = "config" | "worktree" | "protected" | CommandStage | "evidence";
+
+export type GateFailureKind =
+  /** 設定をベースのコミットから読めない、または不正（E2E のコマンドや証拠の置き場所がない場合を含む） */
+  | "config_invalid"
+  /** worktree にコミットされていない変更がある */
+  | "uncommitted_changes"
+  /** 保護されたパスが、ベースのコミットから変わっている */
+  | "protected_path_changed"
+  /** コマンドが 0 以外で終わった、または起動できなかった */
+  | "command_failed"
+  /** コマンドが時間の上限を超えた */
+  | "timeout"
+  /** E2E は通ったが、証拠が 1 つもない */
+  | "evidence_missing"
+  /** git の操作に失敗した */
+  | "git_error";
+
+export type GateOptions = {
+  /** 作業役の worktree（git の作業ディレクトリ）のパス */
+  readonly worktreeDir: string;
+  /** 作業を始めたときに確定した、ベースのコミット ID。設定はここから読む */
+  readonly baseRef: string;
+  /** リポジトリのルートから見たプロジェクトのディレクトリ（`/` 区切り）。ルートなら `.` */
+  readonly projectDir: string;
+  /** 結果と証拠を書く出力先。worktree の外の、存在しないか空のディレクトリ */
+  readonly outDir: string;
+  /** 1 つのコマンドの時間の上限（ミリ秒）。段ごとに指定する。省略時は DEFAULT_COMMAND_TIMEOUT_MS */
+  readonly timeoutMs?: { readonly setup?: number; readonly check?: number; readonly e2e?: number };
+  /** コマンドに渡す環境変数。省略時は process.env */
+  readonly env?: NodeJS.ProcessEnv;
+};
+
+/** 1 つのコマンドの時間の上限の既定値（10 分） */
+export const DEFAULT_COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
+/** 出力先に書く判定結果のファイル名 */
+export const GATE_RESULT_FILE = "gate.json";
+
+export type CommandRun = {
+  readonly stage: CommandStage;
+  readonly command: string;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly timedOut: boolean;
+  readonly timeoutMs: number;
+  readonly durationMs: number;
+  /** 標準出力と標準エラーをまとめたログ。出力先からの相対パス（`/` 区切り） */
+  readonly logFile: string;
+  /** 出力の末尾 */
+  readonly outputTail: string;
+};
+
+export type EvidenceFile = {
+  /** プロジェクトのディレクトリから見たパス（`/` 区切り） */
+  readonly path: string;
+  /** 出力先に写したファイル。出力先からの相対パス（`/` 区切り） */
+  readonly stored: string;
+  readonly bytes: number;
+  readonly sha256: string;
+  /** PR に画像として添えられるか（`gh pr create --attach` は画像と動画だけを受け付ける） */
+  readonly kind: "image" | "video" | "other";
+};
+
+export type GateFailure = {
+  readonly stage: GateStage;
+  readonly kind: GateFailureKind;
+  /** 人と作業役が読む理由 */
+  readonly reason: string;
+  /** 落ちたコマンド。コマンドの段でなければ null */
+  readonly command: string | null;
+  /** 関係するパス（変えられた保護パス、コミットされていないファイルなど） */
+  readonly paths: readonly string[];
+  /** コマンドの出力の末尾。コマンドの段でなければ null */
+  readonly outputTail: string | null;
+  /** コマンドのログ。出力先からの相対パス */
+  readonly logFile: string | null;
+};
+
+type GateResultBase = {
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  readonly durationMs: number;
+  readonly worktreeDir: string;
+  readonly baseRef: string;
+  readonly projectDir: string;
+  readonly outDir: string;
+  /** 通った段（落ちた段は含まない） */
+  readonly passedStages: readonly GateStage[];
+  readonly commands: readonly CommandRun[];
+  /** 集めた証拠。E2E が落ちたときも、作業役が原因を読めるよう集める */
+  readonly evidence: readonly EvidenceFile[];
+};
+
+export type GateResult =
+  | (GateResultBase & { readonly ok: true; readonly failure: null })
+  | (GateResultBase & { readonly ok: false; readonly failure: GateFailure });
+
+const KILL_GRACE_MS = 5_000;
+const OUTPUT_TAIL_CHARS = 4_000;
+const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".svg"]);
+const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".webm"]);
+
+export const STAGE_LABELS: Readonly<Record<GateStage, string>> = {
+  config: "設定",
+  worktree: "未コミットの確認",
+  protected: "保護されたパス",
+  setup: "setup",
+  check: "①型・lint・テスト",
+  e2e: "②E2E",
+  evidence: "②E2E の証拠",
+};
+
+function toSlash(path: string): string {
+  return path.replaceAll("\\", "/");
+}
+
+function isInside(child: string, parent: string): boolean {
+  const rel = relative(parent, child);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function tail(text: string): string {
+  return text.length > OUTPUT_TAIL_CHARS ? text.slice(-OUTPUT_TAIL_CHARS) : text;
+}
+
+type GitResult =
+  | { readonly ok: true; readonly stdout: string }
+  | { readonly ok: false; readonly error: string };
+
+function git(args: readonly string[], cwd: string): GitResult {
+  const result = spawnSync("git", ["-c", "core.quotepath=false", ...args], {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (result.error !== undefined) return { ok: false, error: result.error.message };
+  if (result.status !== 0) {
+    return { ok: false, error: `git ${args.join(" ")}: ${result.stderr.trim()}` };
+  }
+  return { ok: true, stdout: result.stdout };
+}
+
+function nulList(text: string): string[] {
+  return text.split("\0").filter((item) => item !== "");
+}
+
+/** pathspec の特殊文字を効かせないよう、literal で書く */
+function literal(path: string): string {
+  return `:(literal)${path}`;
+}
+
+type Exit = {
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly timedOut: boolean;
+  readonly spawnError: string | null;
+  readonly outputTail: string;
+};
+
+/** コマンドを shell を通して 1 つ動かし、出力をログに書く。時間の上限を超えたら子孫ごと止める */
+function execute(
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  logPath: string,
+): Promise<Exit> {
+  return new Promise((resolvePromise) => {
+    const log = createWriteStream(logPath);
+    let output = "";
+    let timedOut = false;
+    let spawnError: string | null = null;
+    const child = spawn(command, {
+      cwd,
+      env,
+      shell: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      // プロセスグループごと止めるため。Windows は taskkill /T で子孫を止める
+      detached: process.platform !== "win32",
+      windowsHide: true,
+    });
+    const onData = (chunk: string): void => {
+      log.write(chunk);
+      output = tail(output + chunk);
+    };
+    child.stdout.setEncoding("utf8").on("data", onData);
+    child.stderr.setEncoding("utf8").on("data", onData);
+
+    let killTimer: NodeJS.Timeout | undefined;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child, "SIGTERM");
+      killTimer = setTimeout(() => killTree(child, "SIGKILL"), KILL_GRACE_MS);
+    }, timeoutMs);
+
+    child.on("error", (error) => {
+      spawnError = error.message;
+    });
+    child.on("close", (exitCode, signal) => {
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      log.end(() => resolvePromise({ exitCode, signal, timedOut, spawnError, outputTail: output }));
+    });
+  });
+}
+
+function evidenceKind(path: string): EvidenceFile["kind"] {
+  const ext = extname(path).toLowerCase();
+  if (IMAGE_EXTENSIONS.has(ext)) return "image";
+  if (VIDEO_EXTENSIONS.has(ext)) return "video";
+  return "other";
+}
+
+/** 証拠の置き場所の下のファイルを集める（シンボリックリンクはたどらない）。プロジェクトからの相対パス */
+function listFiles(projectAbs: string, path: string): string[] {
+  const abs = join(projectAbs, path);
+  if (!existsSync(abs)) return [];
+  const stat = lstatSync(abs);
+  if (stat.isFile()) return [toSlash(path)];
+  if (!stat.isDirectory()) return [];
+  return readdirSync(abs, { withFileTypes: true })
+    .sort((a, b) => (a.name < b.name ? -1 : 1))
+    .flatMap((entry) => listFiles(projectAbs, join(path, entry.name)));
+}
+
+function prepareOutDir(outDir: string, worktreeDir: string): void {
+  if (isInside(outDir, worktreeDir)) {
+    throw new Error(`出力先（${outDir}）は worktree（${worktreeDir}）の外にしてください`);
+  }
+  if (existsSync(outDir) && readdirSync(outDir).length > 0) {
+    throw new Error(
+      `出力先（${outDir}）が空ではありません。試行ごとに新しいディレクトリを渡してください`,
+    );
+  }
+  mkdirSync(outDir, { recursive: true });
+}
+
+/** 検証ゲートの ① と ② を動かす。結果は出力先の gate.json にも書く */
+export async function runGate(options: GateOptions): Promise<GateResult> {
+  const startedAt = new Date();
+  const worktreeDir = resolve(options.worktreeDir);
+  const outDir = resolve(options.outDir);
+  prepareOutDir(outDir, worktreeDir);
+  const projectAbs = resolve(worktreeDir, options.projectDir);
+  const env = options.env ?? process.env;
+
+  const passedStages: GateStage[] = [];
+  const commands: CommandRun[] = [];
+  let evidence: EvidenceFile[] = [];
+
+  const finish = (failure: GateFailure | null): GateResult => {
+    const finishedAt = new Date();
+    const base: GateResultBase = {
+      startedAt: startedAt.toISOString(),
+      finishedAt: finishedAt.toISOString(),
+      durationMs: finishedAt.getTime() - startedAt.getTime(),
+      worktreeDir,
+      baseRef: options.baseRef,
+      projectDir: options.projectDir,
+      outDir,
+      passedStages,
+      commands,
+      evidence,
+    };
+    const result: GateResult =
+      failure === null ? { ...base, ok: true, failure: null } : { ...base, ok: false, failure };
+    writeFileSync(join(outDir, GATE_RESULT_FILE), `${JSON.stringify(result, null, 2)}\n`);
+    return result;
+  };
+  const fail = (
+    stage: GateStage,
+    kind: GateFailureKind,
+    reason: string,
+    extra: Partial<Pick<GateFailure, "command" | "paths" | "outputTail" | "logFile">> = {},
+  ): GateResult =>
+    finish({
+      stage,
+      kind,
+      reason,
+      command: extra.command ?? null,
+      paths: extra.paths ?? [],
+      outputTail: extra.outputTail ?? null,
+      logFile: extra.logFile ?? null,
+    });
+
+  // 1. 設定（ベースのコミットから読む）
+  let config: OkloomConfig;
+  try {
+    config = readConfigAtRef({
+      repoDir: worktreeDir,
+      ref: options.baseRef,
+      projectDir: options.projectDir,
+    });
+  } catch (error) {
+    return fail("config", "config_invalid", error instanceof Error ? error.message : String(error));
+  }
+  const tracked = git(["ls-files", "-z", "--", ...config.e2e.evidence.map(literal)], projectAbs);
+  if (!tracked.ok) return fail("config", "git_error", tracked.error);
+  const trackedEvidence = nulList(tracked.stdout);
+  if (trackedEvidence.length > 0) {
+    return fail(
+      "config",
+      "config_invalid",
+      "e2e.evidence に git で管理されたファイルがあります。証拠の置き場所は、E2E のコマンドが毎回作る出力（git の管理外）にしてください",
+      { paths: trackedEvidence },
+    );
+  }
+  passedStages.push("config");
+
+  // 2. コミットされていない変更（ignore されたファイルは数えない）
+  const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir);
+  if (!status.ok) return fail("worktree", "git_error", status.error);
+  const dirty = nulList(status.stdout).map((line) => line.slice(3));
+  if (dirty.length > 0) {
+    return fail(
+      "worktree",
+      "uncommitted_changes",
+      "コミットされていない変更があります。判定するのはコミットした内容なので、すべてコミットしてください",
+      { paths: dirty },
+    );
+  }
+  passedStages.push("worktree");
+
+  // 3. 保護されたパス（ベースのコミットと HEAD を比べる）
+  const diff = git(
+    [
+      "diff",
+      "--name-only",
+      "-z",
+      "--no-renames",
+      "--relative",
+      options.baseRef,
+      "HEAD",
+      "--",
+      ...config.protectedPaths.map(literal),
+    ],
+    projectAbs,
+  );
+  if (!diff.ok) return fail("protected", "git_error", diff.error);
+  const changed = nulList(diff.stdout).filter((path) => isProtectedPath(config, path));
+  if (changed.length > 0) {
+    return fail(
+      "protected",
+      "protected_path_changed",
+      `保護されたパスを変えています（保護されたパス: ${config.protectedPaths.join(", ")}）。これらは仕様やチェックの設定なので、変えずに完了条件を満たしてください`,
+      { paths: changed },
+    );
+  }
+  passedStages.push("protected");
+
+  // 4〜6. コマンド
+  const stages: readonly [CommandStage, readonly string[]][] = [
+    ["setup", config.setup],
+    ["check", config.check.commands],
+    ["e2e", config.e2e.commands],
+  ];
+  mkdirSync(join(outDir, "logs"), { recursive: true });
+  for (const [stage, list] of stages) {
+    if (stage === "e2e") {
+      // 作業役や前の実行が置いたファイルを証拠に数えないよう、E2E の前に消す
+      for (const path of config.e2e.evidence) {
+        rmSync(join(projectAbs, path), { recursive: true, force: true });
+      }
+    }
+    const timeoutMs = options.timeoutMs?.[stage] ?? DEFAULT_COMMAND_TIMEOUT_MS;
+    let failure: GateFailure | null = null;
+    for (const [index, command] of list.entries()) {
+      const logFile = `logs/${stage}-${index + 1}.log`;
+      const begin = Date.now();
+      const exit = await execute(command, projectAbs, env, timeoutMs, join(outDir, logFile));
+      commands.push({
+        stage,
+        command,
+        exitCode: exit.exitCode,
+        signal: exit.signal,
+        timedOut: exit.timedOut,
+        timeoutMs,
+        durationMs: Date.now() - begin,
+        logFile,
+        outputTail: exit.outputTail,
+      });
+      const common = { command, paths: [], outputTail: exit.outputTail, logFile };
+      if (exit.timedOut) {
+        failure = {
+          stage,
+          kind: "timeout",
+          reason: `${command} が時間の上限（${Math.round(timeoutMs / 1000)} 秒）を超えたので止めました`,
+          ...common,
+        };
+      } else if (exit.spawnError !== null) {
+        failure = {
+          stage,
+          kind: "command_failed",
+          reason: `${command} を起動できませんでした: ${exit.spawnError}`,
+          ...common,
+        };
+      } else if (exit.exitCode !== 0) {
+        const status =
+          exit.exitCode === null ? `シグナル ${exit.signal}` : `終了コード ${exit.exitCode}`;
+        failure = {
+          stage,
+          kind: "command_failed",
+          reason: `${command} が失敗しました（${status}）`,
+          ...common,
+        };
+      }
+      if (failure !== null) break;
+    }
+    if (stage === "e2e") evidence = collectEvidence(projectAbs, outDir, config.e2e.evidence);
+    if (failure !== null) return finish(failure);
+    passedStages.push(stage);
+  }
+
+  // 7. 証拠
+  if (evidence.length === 0) {
+    return fail(
+      "evidence",
+      "evidence_missing",
+      `E2E は通りましたが、証拠が 1 つもありません（置き場所: ${config.e2e.evidence.join(", ")}）。E2E が証拠を書き出すようにしてください`,
+    );
+  }
+  passedStages.push("evidence");
+  return finish(null);
+}
+
+function collectEvidence(
+  projectAbs: string,
+  outDir: string,
+  paths: readonly string[],
+): EvidenceFile[] {
+  const files = [...new Set(paths.flatMap((path) => listFiles(projectAbs, path)))];
+  return files.map((path) => {
+    const stored = `evidence/${path}`;
+    const target = join(outDir, stored);
+    mkdirSync(dirname(target), { recursive: true });
+    copyFileSync(join(projectAbs, path), target);
+    const content = readFileSync(target);
+    return {
+      path,
+      stored,
+      bytes: content.length,
+      sha256: createHash("sha256").update(content).digest("hex"),
+      kind: evidenceKind(path),
+    };
+  });
+}
+
+/** 不合格の理由を、作業役に渡す文章にする（やり直しのプロンプトに入れる） */
+export function formatGateFeedback(result: GateResult): string {
+  if (result.ok) return "検証ゲート（①型・lint・テスト、②E2E と証拠）に合格しました。";
+  const { failure } = result;
+  const lines = [
+    `検証ゲートの「${STAGE_LABELS[failure.stage]}」で不合格になりました（${failure.kind}）。`,
+    `理由: ${failure.reason}`,
+  ];
+  if (failure.paths.length > 0) {
+    lines.push("該当するパス:", ...failure.paths.map((path) => `- ${path}`));
+  }
+  if (failure.outputTail !== null && failure.outputTail.trim() !== "") {
+    lines.push("出力の末尾:", fence(failure.outputTail));
+  }
+  return lines.join("\n");
+}
+
+/** 中身に含まれる ` の並びより長いフェンスで囲む */
+function fence(text: string): string {
+  const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((match) => match[0].length));
+  const mark = "`".repeat(longest + 1);
+  return `${mark}text\n${text.replace(/\n$/, "")}\n${mark}`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function cell(text: string): string {
+  return text.replaceAll("|", "\\|").replaceAll("\n", " ");
+}
+
+/** PR の本文の既定の上限。GitHub の本文の上限（65,536 文字）から、ほかの記述の分を残す */
+export const DEFAULT_REPORT_MAX_CHARS = 20_000;
+
+/**
+ * 判定結果を、PR の本文に載せる Markdown にする。コマンドごとの結果と、証拠のファイルの一覧
+ * （大きさと SHA-256）を並べる。ファイルそのものは出力先に残り、画像は `gh pr create --attach` で添える。
+ */
+export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_MAX_CHARS): string {
+  const head = result.ok
+    ? "### 検証ゲート：合格"
+    : `### 検証ゲート：不合格（${STAGE_LABELS[result.failure.stage]}）`;
+  const lines = [head, ""];
+  if (!result.ok) lines.push(`理由: ${result.failure.reason}`, "");
+  lines.push(`ベースのコミット: \`${result.baseRef}\``, "");
+  if (result.commands.length > 0) {
+    lines.push("| 段 | コマンド | 結果 | 時間 |", "|---|---|---|---|");
+    for (const run of result.commands) {
+      const outcome = run.timedOut
+        ? "時間切れ"
+        : run.exitCode === 0
+          ? "成功"
+          : `失敗（${run.exitCode ?? run.signal}）`;
+      lines.push(
+        `| ${STAGE_LABELS[run.stage]} | \`${cell(run.command)}\` | ${outcome} | ${(run.durationMs / 1000).toFixed(1)} 秒 |`,
+      );
+    }
+    lines.push("");
+  }
+  const total = result.evidence.reduce((sum, file) => sum + file.bytes, 0);
+  lines.push(`**証拠**：${result.evidence.length} 件、計 ${formatBytes(total)}`, "");
+  const evidenceRows = result.evidence.map(
+    (file) =>
+      `| \`${cell(file.path)}\` | ${file.kind} | ${formatBytes(file.bytes)} | \`${file.sha256.slice(0, 12)}\` |`,
+  );
+  const tailBlock =
+    !result.ok && result.failure.outputTail !== null && result.failure.outputTail.trim() !== ""
+      ? [
+          "",
+          "<details><summary>出力の末尾</summary>",
+          "",
+          fence(result.failure.outputTail),
+          "",
+          "</details>",
+        ]
+      : [];
+  const budget = maxChars - lines.join("\n").length - tailBlock.join("\n").length - 200;
+  if (evidenceRows.length > 0) {
+    const shown: string[] = [];
+    let used = 0;
+    for (const row of evidenceRows) {
+      if (used + row.length + 1 > budget) break;
+      shown.push(row);
+      used += row.length + 1;
+    }
+    lines.push("| ファイル | 種類 | 大きさ | SHA-256 |", "|---|---|---|---|", ...shown);
+    if (shown.length < evidenceRows.length) {
+      lines.push(
+        "",
+        `ほか ${evidenceRows.length - shown.length} 件（実行記録の evidence/ にあります）`,
+      );
+    }
+  }
+  const text = [...lines, ...tailBlock].join("\n");
+  return text.length > maxChars ? `${text.slice(0, maxChars - 20)}\n\n（以下省略）` : text;
+}
