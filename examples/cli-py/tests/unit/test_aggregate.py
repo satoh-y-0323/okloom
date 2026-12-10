@@ -1,9 +1,12 @@
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
 from csvsum.aggregate import DataError, Row, aggregate, read_rows
-from csvsum.cli import render
+from csvsum.cli import main, render
+
+SALES_CSV = Path(__file__).resolve().parents[2] / "data" / "sales.csv"
 
 CSV = ["region,amount\n", "東京,100\n", "大阪,50.5\n", "東京,0.25\n"]
 
@@ -51,6 +54,38 @@ def test_aggregate_count() -> None:
 def test_aggregate_mean_rounds_half_even() -> None:
     rows = [Row("a", Decimal("0.125")), Row("a", Decimal("0.125"))]
     assert aggregate(rows, "mean") == [("a", Decimal("0.12"))]
+
+
+def test_aggregate_min_with_negative_and_decimal() -> None:
+    rows = [
+        Row("a", Decimal("2")),
+        Row("a", Decimal("-1.5")),
+        Row("a", Decimal("0.25")),
+        Row("b", Decimal("0.30")),
+        Row("b", Decimal("0.3")),
+        Row("b", Decimal("10")),
+    ]
+    assert aggregate(rows, "min") == [("a", Decimal("-1.5")), ("b", Decimal("0.30"))]
+
+
+def test_aggregate_min_sales_by_region() -> None:
+    with open(SALES_CSV, encoding="utf-8-sig", newline="") as source:
+        rows = read_rows(source, "region", "amount")
+    assert aggregate(rows, "min") == [
+        ("大阪", Decimal("150")),
+        ("札幌", Decimal("240")),
+        ("東京", Decimal("160")),
+    ]
+
+
+def test_render_min_json_uses_min_key() -> None:
+    text = render([("大阪", Decimal("150"))], "region", "min", "json")
+    assert text == '[\n  {\n    "region": "大阪",\n    "min": "150"\n  }\n]\n'
+
+
+def test_main_min_requires_value(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main([str(SALES_CSV), "-g", "region", "-a", "min"]) == 2
+    assert "--agg min には --value が必要です" in capsys.readouterr().err
 
 
 def test_aggregate_is_independent_of_row_order() -> None:
