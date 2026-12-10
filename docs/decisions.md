@@ -47,6 +47,14 @@
 | TypeScript の設定 | strict に加え `noUncheckedIndexedAccess`・`exactOptionalPropertyTypes`・`erasableSyntaxOnly` などを有効にする。`@types/node` は最低版に合わせて v22 系にする | 型で検出できる誤りを増やす。新しい Node にしかない API を誤って使わないようにする |
 | npm の設定 | `.npmrc` で `engine-strict=true`（対象外の Node では開発用の install が失敗する）と `save-exact=true`（依存の版を固定する）にする | 脆弱性が修正された Node で開発し、依存の版が知らないうちに変わらないようにする |
 
+## 2026-12-10（M0 #4 Web サンプル）
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| Web サンプルの構成 | `examples/web-ts/` に、Node 標準の `node:http` で動くタスク一覧を置く。HTML はサーバー側で組み立て、操作はフォームの POST で行う。データはメモリ上に持つ。Web フレームワークとバンドラーは使わない | 依存を増やさない方針に合わせ、実行時の依存を 0 にする。評価に必要なのは「型・lint・テスト・E2E・スクリーンショットが揃った、ありふれた TypeScript の Web アプリ」で、フレームワークの有無は問わない。機能を足すときにフレームワークが必要になれば、それも Okloom に渡す Issue の候補になる |
+| Web サンプルの開発用の依存 | ルートと同じ版の TypeScript・`@types/node`・Biome に、`@playwright/test` 1.65.2 を足す。Playwright のブラウザは `npm run e2e:install` で Chromium だけを入れる | E2E（Playwright）はこの Issue の完了条件。ブラウザは利用者のアプリでも同じ手順になるので、install の手順を別のコマンドにして見えるようにする |
+| E2E とスクリーンショットの分け方 | Playwright の 1 つの設定に `e2e` と `screenshot` の 2 つのプロジェクトを置き、`npm run e2e` と `npm run screenshot` で別々に実行する。どちらも実行ごとに新しいサーバーを起動する | スクリーンショットは決まったデータで撮りたいので、E2E が作ったタスクが混ざらないよう、実行を分けて毎回空のサーバーから始める |
+
 ## 未決（次に決めること）
 
 - 戦略セレクタの判定ロジックを、最初はルールベースで作るか（ロードマップの M5 で決める）
