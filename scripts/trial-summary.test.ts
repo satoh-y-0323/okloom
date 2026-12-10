@@ -88,6 +88,7 @@ write(join(dir, "run.json"), {
   ],
   commits: ["1".repeat(40), "2".repeat(40)],
   pullRequest: "https://github.com/o/r/pull/42",
+  approval: null,
 });
 const stop = (decision: string) =>
   JSON.stringify({

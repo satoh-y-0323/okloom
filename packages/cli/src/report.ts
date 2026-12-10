@@ -2,9 +2,10 @@
  * `okloom run` の結果を人に見せる文章：合格したときの PR の本文と、人に回すときの Issue のコメント。
  *
  * PR の本文は `.github/pull_request_template.md` の見出し（関連 Issue・変えたこと・何で検証したか・
- * 追加した依存とその理由）に沿う。判定の中身は検証ゲート（formatGateReport）と評価役
- * （formatEvaluationReport）の文章をそのまま使い、ここでは並べるだけにする。
+ * 追加した依存とその理由）に沿う。判定の中身は検証ゲート（formatGateReport）・評価役
+ * （formatEvaluationReport）・承認判定（formatApprovalReport）の文章をそのまま使い、ここでは並べるだけにする。
  */
+import { type ApprovalDecision, dependencyFiles, formatApprovalReport } from "./approval.ts";
 import { type EvaluationResult, formatEvaluationReport } from "./evaluator.ts";
 import { formatGateReport, type GateResult, type GateStage, STAGE_LABELS } from "./gate.ts";
 import { LABEL_NEEDS_HUMAN } from "./github.ts";
@@ -15,14 +16,6 @@ export const PR_BODY_MAX_CHARS = 60_000;
 const WORKER_SUMMARY_MAX_CHARS = 4_000;
 const FEEDBACK_MAX_CHARS = 6_000;
 const COMMITS_SHOWN = 30;
-
-/** 依存の定義ファイル。変わっていれば、PR の「追加した依存」に挙げる */
-const DEPENDENCY_FILES =
-  /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|pyproject\.toml|uv\.lock|poetry\.lock|Pipfile(\.lock)?|requirements[^/]*\.txt|go\.mod|go\.sum|Cargo\.toml|Cargo\.lock|Gemfile(\.lock)?|composer\.(json|lock)|pom\.xml|build\.gradle(\.kts)?)$/;
-
-export function dependencyFiles(paths: readonly string[]): string[] {
-  return paths.filter((path) => DEPENDENCY_FILES.test(path));
-}
 
 /** 中身に含まれる ` の並びより長いフェンスで囲む */
 function fence(text: string, info = "text"): string {
@@ -94,6 +87,8 @@ export type PullRequestInput = {
   readonly commits: readonly string[];
   /** ベースから変わったファイル（リポジトリのルートから） */
   readonly changedFiles: readonly string[];
+  /** 承認判定（approval.ts） */
+  readonly approval: ApprovalDecision;
 };
 
 export function pullRequestTitle(issue: {
@@ -140,6 +135,8 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     `- テスト：${code(checks)} を Okloom が動かして合格`,
     `- その他：独立した評価役が完了条件ごとに判定して合格（下の「評価役」の表）。${attempts.length} 回目で合格`,
     "",
+    formatApprovalReport(input.approval),
+    "",
   ];
   const tail = [
     "",
@@ -154,7 +151,7 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     deps.length === 0
       ? "なし（依存の定義ファイルは変わっていません）"
       : [
-          "依存の定義ファイルが変わっています。何を足したかと、その理由を確かめてください（Okloom は判定していません）:",
+          "依存の定義ファイルが変わっています。何を足したかと、その理由を確かめてください（Okloom には判定できないので、承認判定で人に回します）:",
           "",
           ...deps.map((path) => `- \`${path}\``),
         ].join("\n"),

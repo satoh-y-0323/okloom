@@ -40,7 +40,39 @@ test("最小の設定に既定値を埋める", () => {
     protectedPaths: [".okloom/", ".claude/"],
     issueLabels: ["okloom"],
     maxFailures: 3,
+    approval: null,
   });
+});
+
+test("エスカレーション規則（approval）を読む。パスとラベルは省ける", () => {
+  const result = validateConfig({
+    ...minimal,
+    approval: {
+      maxChangedFiles: 10,
+      maxChangedLines: 300,
+      escalatePaths: ["CLAUDE.md", "src/db/"],
+    },
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.config.approval, {
+    maxChangedFiles: 10,
+    maxChangedLines: 300,
+    escalatePaths: ["CLAUDE.md", "src/db/"],
+    escalateLabels: [],
+  });
+});
+
+test("approval の大きさの上限は必須で、不正な値と知らない項目は示す", () => {
+  assert.match(problemsOf({ ...minimal, approval: [] }), /approval: オブジェクトにしてください/);
+  const problems = problemsOf({
+    ...minimal,
+    approval: { maxChangedLines: 0, escalatePaths: ["../x"], escalateLabels: [""], paths: [] },
+  });
+  assert.match(problems, /approval\.paths: 知らない項目です/);
+  assert.match(problems, /approval\.maxChangedFiles: 必須です/);
+  assert.match(problems, /approval\.maxChangedLines: 1 以上の整数にしてください（いまの値: 0）/);
+  assert.match(problems, /approval\.escalatePaths\[0\]: \.\.\/x: /);
+  assert.match(problems, /approval\.escalateLabels\[0\]: 空でない文字列にしてください/);
 });
 
 test("書いた値をそのまま使う。常に保護するパスは重ねない", () => {

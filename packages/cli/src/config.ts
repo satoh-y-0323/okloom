@@ -43,6 +43,23 @@ export type OkloomConfig = {
   readonly issueLabels: readonly string[];
   /** 不合格の上限回数。検証（①②③）の不合格がこの回数に達したら、作業役に直させずに人に回す。 */
   readonly maxFailures: number;
+  /**
+   * 合格した PR を自動マージしてよいかの規則（エスカレーション規則）。書かなければ null で、
+   * すべての PR を人に回す。判定は packages/cli/src/approval.ts。
+   */
+  readonly approval: ApprovalRules | null;
+};
+
+/** エスカレーション規則。どれかに当たったら、PR を自動マージせずに人に回す。 */
+export type ApprovalRules = {
+  /** 変わったファイルの数の上限。超えたら人に回す。 */
+  readonly maxChangedFiles: number;
+  /** 変わった行の数（足した行と消した行の合計）の上限。超えたら人に回す。 */
+  readonly maxChangedLines: number;
+  /** 触ったら人に回すパス（形は protectedPaths と同じ）。 */
+  readonly escalatePaths: readonly string[];
+  /** Issue に付いていたら人に回すラベル。 */
+  readonly escalateLabels: readonly string[];
 };
 
 export class ConfigError extends Error {
@@ -67,7 +84,10 @@ const KNOWN_KEYS = [
   "protectedPaths",
   "issueLabels",
   "maxFailures",
+  "approval",
 ];
+
+const APPROVAL_KEYS = ["maxChangedFiles", "maxChangedLines", "escalatePaths", "escalateLabels"];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -185,18 +205,9 @@ export function validateConfig(value: unknown): ValidationResult {
 
   let maxFailures = DEFAULT_MAX_FAILURES;
   if (value.maxFailures !== undefined) {
-    if (
-      typeof value.maxFailures !== "number" ||
-      !Number.isInteger(value.maxFailures) ||
-      value.maxFailures < 1
-    ) {
-      problems.push(
-        `maxFailures: 1 以上の整数にしてください（いまの値: ${JSON.stringify(value.maxFailures)}）`,
-      );
-    } else {
-      maxFailures = value.maxFailures;
-    }
+    maxFailures = positiveInteger(value.maxFailures, "maxFailures", problems) ?? maxFailures;
   }
+  const approval = value.approval === undefined ? null : approvalOf(value.approval, problems);
 
   if (problems.length > 0) return { ok: false, problems };
   return {
@@ -212,7 +223,45 @@ export function validateConfig(value: unknown): ValidationResult {
       ],
       issueLabels,
       maxFailures,
+      approval,
     },
+  };
+}
+
+/** 1 以上の整数か。違えば理由を problems に足して undefined。 */
+function positiveInteger(value: unknown, at: string, problems: string[]): number | undefined {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1) {
+    problems.push(`${at}: 1 以上の整数にしてください（いまの値: ${JSON.stringify(value)}）`);
+    return undefined;
+  }
+  return value;
+}
+
+/** `approval`（エスカレーション規則）を読む。大きさの上限は書き忘れると規則が効かないので必須にする。 */
+function approvalOf(value: unknown, problems: string[]): ApprovalRules {
+  if (!isRecord(value)) {
+    problems.push("approval: オブジェクトにしてください");
+    return { maxChangedFiles: 1, maxChangedLines: 1, escalatePaths: [], escalateLabels: [] };
+  }
+  problems.push(...unknownKeys(value, APPROVAL_KEYS, "approval."));
+  const limit = (key: string): number => {
+    if (value[key] === undefined) {
+      problems.push(`approval.${key}: 必須です（1 以上の整数）`);
+      return 1;
+    }
+    return positiveInteger(value[key], `approval.${key}`, problems) ?? 1;
+  };
+  return {
+    maxChangedFiles: limit("maxChangedFiles"),
+    maxChangedLines: limit("maxChangedLines"),
+    escalatePaths: pathList(value.escalatePaths, "approval.escalatePaths", problems, {
+      required: false,
+      nonEmpty: false,
+    }),
+    escalateLabels: stringList(value.escalateLabels, "approval.escalateLabels", problems, {
+      required: false,
+      nonEmpty: false,
+    }),
   };
 }
 

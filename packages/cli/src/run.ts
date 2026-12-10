@@ -11,7 +11,8 @@
  * 6. 不合格なら、落ちた理由を渡して同じ worktree で作業役を新しく起動し直す（4 に戻る）。
  *    不合格が設定の maxFailures 回に達したか、作業役には直せない理由で止まったら、各回の理由を
  *    Issue にコメントして人に回す
- * 7. 合格したら、判定したコミットを push して PR を作り、取り込み中の印を外す
+ * 7. 合格したら、承認判定（approval.ts）で自動マージしてよいか人に回すかを決め、判定したコミットを
+ *    push して、判定と根拠を本文に載せた PR を作る。人に回すなら PR にラベルを付ける。取り込み中の印を外す
  */
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -19,6 +20,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
+import { judgeApproval, parseNumstat } from "./approval.ts";
 import { type ClaudeRun, runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { ConfigError, type OkloomConfig, readConfigAtRef } from "./config.ts";
@@ -30,7 +32,14 @@ import {
   runGate,
   STAGE_LABELS,
 } from "./gate.ts";
-import { GitHub, GitHubError, type Issue, LABEL_IN_PROGRESS, LABEL_NEEDS_HUMAN } from "./github.ts";
+import {
+  GitHub,
+  GitHubError,
+  type Issue,
+  LABEL_IN_PROGRESS,
+  LABEL_NEEDS_HUMAN,
+  LABEL_NEEDS_REVIEW,
+} from "./github.ts";
 import {
   buildWorkerPrompt,
   type IssueSections,
@@ -68,6 +77,8 @@ export const RUN_HELP = `使い方: okloom run [オプション]
 
 設定（.okloom/config.json）のラベルがすべて付いた Issue を 1 件取り込み、worktree で作業役に
 実装させる。検証（①型・lint・テスト ②E2E ③評価役）に合格したら push して PR を作る。
+PR には承認判定（設定の approval の規則で、自動マージしてよいか人に回すか）を載せ、人に回す
+ものには ${LABEL_NEEDS_REVIEW} ラベルを付ける（マージはまだしない）。
 不合格なら理由を渡して直させ、設定の maxFailures 回（既定 3）不合格なら Issue を人に回す。
 
 終了コード: 0 = PR を作った、または取り込む Issue がない。1 = 人に回した、または失敗した
@@ -285,6 +296,7 @@ async function execute(
     attempts: [],
     commits: [],
     pullRequest: null,
+    approval: null,
   });
 
   const finish = (status: Exclude<RunStatus, "running">, reason: string | null): void => {
@@ -516,6 +528,9 @@ async function attemptLoop(context: LoopContext): Promise<number> {
         });
         output.stdout(`${attempt} 回目：検証ゲートと評価役に合格しました\n`);
         return await openPullRequest({
+          config,
+          projectDir,
+          issueLabels: issue.labels,
           github,
           output,
           log,
@@ -558,6 +573,9 @@ async function attemptLoop(context: LoopContext): Promise<number> {
 }
 
 type PullRequestContext = {
+  readonly config: OkloomConfig;
+  readonly projectDir: string;
+  readonly issueLabels: readonly string[];
   readonly github: GitHub;
   readonly output: Output;
   readonly log: RunLog;
@@ -570,14 +588,34 @@ type PullRequestContext = {
   readonly handOff: (headline: string, pushed?: boolean) => number;
 };
 
-/** 合格したコミットを push して PR を作り、取り込み中の印を外す */
+/** 合格したコミットの承認判定をし、push して PR を作り、取り込み中の印を外す */
 async function openPullRequest(context: PullRequestContext): Promise<number> {
-  const { github, output, log, runDir, headCommit } = context;
+  const { github, output, log, runDir, headCommit, gate } = context;
   const summary = log.record;
   const { worktree, branch } = summary;
   const range = `${summary.base.commit}..${headCommit}`;
   const commits = git(["log", "--reverse", "--format=%H %s", range], worktree);
-  const changed = git(["diff", "--name-only", summary.base.commit, headCommit], worktree);
+  const changes = parseNumstat(
+    git(["diff", "--numstat", "-z", "--no-renames", summary.base.commit, headCommit], worktree),
+  );
+  // 承認判定（decisions.md M2 #56）。マージは #57 で行う
+  const approval = judgeApproval({
+    rules: context.config.approval,
+    projectDir: context.projectDir,
+    changes,
+    issueLabels: context.issueLabels,
+    e2e: {
+      passedCommands: gate.commands.filter((run) => run.stage === "e2e" && run.exitCode === 0)
+        .length,
+      evidenceFiles: gate.evidence.length,
+    },
+  });
+  log.update({ approval });
+  output.stdout(
+    approval.autoMerge
+      ? "承認判定：自動マージしてよい\n"
+      : `承認判定：人に回す（${approval.hits.map((hit) => hit.rule).join("、")}）\n`,
+  );
   const body = formatPullRequestBody({
     runId: summary.runId,
     issue: summary.issue,
@@ -586,7 +624,8 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     evaluation: context.evaluation,
     workerSummary: context.workerSummary,
     commits: commits === "" ? [] : commits.split("\n"),
-    changedFiles: changed === "" ? [] : changed.split("\n"),
+    changedFiles: changes.map((change) => change.path),
+    approval,
   });
   writeFileSync(join(runDir, PR_BODY_FILE), body);
 
@@ -601,6 +640,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       head: branch,
       title: pullRequestTitle(summary.issue),
       body,
+      labels: approval.autoMerge ? [] : [LABEL_NEEDS_REVIEW],
     });
   } catch (error) {
     if (!(error instanceof RunError || error instanceof GitHubError)) throw error;

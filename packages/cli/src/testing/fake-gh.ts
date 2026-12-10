@@ -14,7 +14,8 @@
  *   gh issue comment <番号> --body-file -
  *   gh label create <名前> [--color <c>] [--description <d>] [--force]
  *   gh pr list --state open --limit <n> --json headRefName
- *   gh pr create --base <b> --head <h> --title <t> --body-file -
+ *   gh pr create --base <b> --head <h> --title <t> [--label <l>]... --body-file -
+ *     （ラベルが状態に無ければ、本物と同じく失敗する）
  *     （作業ディレクトリの git の origin に head のブランチが無ければ、本物と同じく失敗する）
  *
  * npm の依存を持たず、ビルドもしない。公開する tarball には入れない。
@@ -40,6 +41,7 @@ export type FakeGhPullRequest = {
   readonly body: string;
   /** PR を作ったときの、リモートの head のコミット */
   readonly headCommit: string;
+  readonly labels?: string[];
   readonly url: string;
   /** 既定は "OPEN" */
   state?: "OPEN" | "CLOSED" | "MERGED";
@@ -164,6 +166,13 @@ function main(): void {
     if (one("--body-file") !== "-") {
       fail("--body-file - で本文を標準入力から渡してください");
     }
+    const labels = named.get("--label") ?? [];
+    for (const label of labels) {
+      if (!state.labels.some((l) => l.name === label)) {
+        process.stderr.write(`could not add label: '${label}' not found\n`);
+        process.exit(1);
+      }
+    }
     // 本物と同じく、head のブランチがリモートに無ければ PR を作れない
     const remote = spawnSync("git", ["ls-remote", "--exit-code", "origin", `refs/heads/${head}`], {
       encoding: "utf8",
@@ -185,6 +194,7 @@ function main(): void {
         title,
         body: readFileSync(0, "utf8"),
         headCommit: remote.stdout.split("\t")[0] ?? "",
+        labels,
         url,
       },
     ];
