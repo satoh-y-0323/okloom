@@ -114,6 +114,17 @@
 | `@types/node` のメジャー更新 | Dependabot の npm の更新から、`@types/node` のメジャー更新だけを外す（`ignore`）。最低版の系列（v22）を上げるときに、人が合わせて上げる | 型は利用者に求める最低版の Node 22 に合わせている。v26 の型にすると、Node 22 にない API を使っても型チェックで気づけない。Dependabot が最初に作った更新 PR（#18・#19）で気づいた |
 | Dependabot の PR の検証 | 特別な扱いはせず、ほかの PR と同じく `ci.yml`（check・E2E）と `audit.yml` を通す。自動マージはまだしない | 依存の更新も、動作を変えうる変更であることは同じ。自動マージは M2 の承認判定ができてから決める |
 
+## 2026-12-10（M1 #20 設定）
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 置き場所と形式 | プロジェクトのディレクトリの `.okloom/config.json`。JSON にする。項目は `version`（いまは 1）・`setup`（依存のインストールなど、任意）・`check.commands`・`e2e.commands`・`e2e.evidence`（証拠の置き場所）・`protectedPaths`（任意）・`issueLabels`（すべてが付いた Issue を拾う）・`maxFailures`（任意、既定 3）。コマンドは文字列で書き、プロジェクトのディレクトリで順に動かす（shell を通す）。パスはプロジェクトのディレクトリからの相対で `/` 区切り、`/` で終わるものはディレクトリ、それ以外は 1 つのファイル。`.okloom/` は書かなくても常に保護する | YAML は Node の組み込みで読めず、依存を増やすことになる。JSON なら hook も CLI も `JSON.parse` だけで読める。`.okloom/` というディレクトリにしておくと、設定ファイル自身をまとめて保護でき、後で増える設定も同じ場所に置ける。コマンドを文字列にするのは、README に書くコマンドをそのまま写せて、Windows で `npm`（`npm.cmd`）を呼ぶにも shell が要るため。glob にしないのは、組み込みの `path.matchesGlob` が最低版の Node 22 でまだ実験的で、パスとディレクトリの 2 種類で足りるため |
+| スキーマ（型と検証） | 型と検証は自前の TypeScript（`validateConfig`）で書き、JSON Schema のファイルや検証ライブラリは使わない。知らない項目は書き間違いとして止める。不正な点はすべて、項目の場所と理由を並べて `ConfigError` で止める | 依存を増やさない。hook は依存を持てない（M0 #3）。書き間違えた項目を黙って無視すると、保護したつもりのパスが保護されない |
+| 読む場所 | ランナー・検証ゲート・hook は、設定を作業の worktree のファイルではなく、ベースブランチのコミットから `git show <ref>:<path>` で読む（`readConfigAtRef`）。ref にはブランチ名ではなく、作業を始めるときに確定したコミット ID を渡す | git のオブジェクトは worktree 間で共有されるので、作業役が作業中のファイルを書き換えても、自分のブランチにコミットしても結果は変わらない。ブランチ名だと、作業役が `git update-ref` でベースブランチを動かせてしまう（テストで確かめた）。hook にコミット ID をどう渡すか（環境変数など）は、ランナーと hook の Issue（#22・#26）で決める |
+| モノレポ内のサンプルの指し方 | 「プロジェクト」は、リポジトリのルートからのディレクトリ（ルートなら `.`）で指す。設定はそのディレクトリの `.okloom/config.json`。`examples/web-ts` と `examples/cli-py` はそれぞれ 1 つのプロジェクトで、Issue のラベル（`example:web-ts`・`example:cli-py`）で取り込む Issue を分ける | 利用者のリポジトリでもモノレポはよくあるので、サンプル専用の仕組みにしない。同じリポジトリの Issue を複数のプロジェクトで分けるには、ラベルがいちばん単純 |
+| CLI とプラグインでの共有 | 設定の型・検証・読み込みは、依存も相対 import も持たない 1 ファイルにし、正本を `plugin/lib/config.ts`、同じ内容の写しを `packages/cli/src/config.ts` に置く。食い違いは `scripts/shared-files.test.ts` が `npm run check` の中で検出する。M0 #3 の「CLI とコードを共有しない前提」は、この形で共有するように決め直す | ランナー（CLI）と hook（プラグイン）が同じ規則で読まないと、片方だけ通る設定ができてしまう。プラグインは install 時にビルドできず、npm の CLI には `plugin/` が入らないので、1 か所から import はできない。ビルド時に写す形は、型チェックがビルドより先に走るので新しい clone で失敗する。コミットした写しとテストなら、どちらも単体で動き、食い違いは決定論で止まる |
+| サンプルの設定 | web-ts：setup は `npm ci`・`npm run e2e:install`、check は `npm run check`、E2E は `npm run e2e`・`npm run screenshot`、証拠は `screenshots/`・`test-results/`、保護は `e2e/`・Playwright と TypeScript と Biome の設定・`package.json`・lock ファイル。cli-py：setup は `uv sync --locked`、check は README の 4 つ、E2E は `pytest tests/e2e --junitxml=e2e-results/junit.xml`、証拠は `e2e-results/`、保護は `tests/e2e/`（期待値を含む）・`pyproject.toml`・`uv.lock`・`.python-version`。どちらも Issue のラベルは `okloom` と `example:<名前>`、不合格の上限は 3 | E2E は仕様テストなので作業役に書き換えさせない（8 章）。lint・型・テストの設定と依存の定義を書き換えられると、チェックを緩めて通せてしまう。保護の範囲は M1 の hook（#26）で実際に止めながら見直す |
+
 ## 未決（次に決めること）
 
 - 戦略セレクタの判定ロジックを、最初はルールベースで作るか（ロードマップの M5 で決める）

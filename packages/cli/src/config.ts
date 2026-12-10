@@ -1,0 +1,280 @@
+// プロジェクトごとの Okloom の設定（`<プロジェクト>/.okloom/config.json`）の型・検証・読み込み。
+//
+// このファイルは plugin/lib/config.ts（正本）と packages/cli/src/config.ts に、同じ内容で置く。
+// プラグインの hook はビルドせず node で直接動かし、CLI は npm で配る。両者はコードを共有できないので、
+// 1 ファイルで完結させ（Node の組み込みモジュールだけを使い、相対 import を持たない）、写しを置く。
+// 食い違いは scripts/shared-files.test.ts が検出する。直すときは正本を直して写す。
+
+import { execFileSync } from "node:child_process";
+
+/** リポジトリのルートから見た、プロジェクトのディレクトリの中の設定ファイルの場所。 */
+export const CONFIG_FILE = ".okloom/config.json";
+
+/** 不合格の上限回数の既定値。 */
+export const DEFAULT_MAX_FAILURES = 3;
+
+/** 設定ファイルが置かれたディレクトリ。設定ファイル自身を作業役から守るため、常に保護する。 */
+const ALWAYS_PROTECTED = ".okloom/";
+
+export type OkloomConfig = {
+  /** 設定の形の版。いまは 1 だけ。 */
+  readonly version: 1;
+  /** check や E2E の前に 1 回動かすコマンド（依存のインストールなど）。 */
+  readonly setup: readonly string[];
+  /** check（型・lint・単体テストなど）のコマンド。順に動かし、1 つでも失敗したら不合格。 */
+  readonly check: { readonly commands: readonly string[] };
+  /** E2E のコマンドと、証拠（ログ・スクリーンショット・結果ファイル）の置き場所。 */
+  readonly e2e: {
+    readonly commands: readonly string[];
+    readonly evidence: readonly string[];
+  };
+  /** 作業役に書き換えさせないパス。`.okloom/` は書かなくても常に含める。 */
+  readonly protectedPaths: readonly string[];
+  /** 取り込む Issue のラベル。すべてが付いている Issue だけを拾う。 */
+  readonly issueLabels: readonly string[];
+  /** 不合格の上限回数。これを超えたら人に回す。 */
+  readonly maxFailures: number;
+};
+
+export class ConfigError extends Error {
+  readonly problems: readonly string[];
+
+  constructor(source: string, problems: readonly string[]) {
+    super(`Okloom の設定が不正です（${source}）:\n${problems.map((p) => `- ${p}`).join("\n")}`);
+    this.name = "ConfigError";
+    this.problems = problems;
+  }
+}
+
+export type ValidationResult =
+  | { readonly ok: true; readonly config: OkloomConfig }
+  | { readonly ok: false; readonly problems: readonly string[] };
+
+const KNOWN_KEYS = [
+  "version",
+  "setup",
+  "check",
+  "e2e",
+  "protectedPaths",
+  "issueLabels",
+  "maxFailures",
+];
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function unknownKeys(
+  value: Record<string, unknown>,
+  known: readonly string[],
+  at: string,
+): string[] {
+  return Object.keys(value)
+    .filter((key) => !known.includes(key))
+    .map((key) => `${at}${key}: 知らない項目です（書き間違いでないか確かめてください）`);
+}
+
+/** 空でない文字列の配列を取り出す。 */
+function stringList(
+  value: unknown,
+  at: string,
+  problems: string[],
+  options: { readonly required: boolean; readonly nonEmpty: boolean },
+): string[] {
+  if (value === undefined) {
+    if (options.required) problems.push(`${at}: 必須です`);
+    return [];
+  }
+  if (!Array.isArray(value)) {
+    problems.push(`${at}: 文字列の配列にしてください`);
+    return [];
+  }
+  const result: string[] = [];
+  value.forEach((item, index) => {
+    if (typeof item !== "string" || item.trim() === "") {
+      problems.push(`${at}[${index}]: 空でない文字列にしてください`);
+      return;
+    }
+    result.push(item);
+  });
+  if (options.nonEmpty && value.length === 0) problems.push(`${at}: 1 つ以上書いてください`);
+  return result;
+}
+
+/** プロジェクトのディレクトリからの相対パスか（`/` 区切り、`..` や絶対パスは不可）。 */
+function pathProblem(path: string): string | undefined {
+  if (path.includes("\\")) return "区切りは / にしてください";
+  if (path.startsWith("/") || /^[A-Za-z]:/.test(path)) {
+    return "プロジェクトのディレクトリからの相対パスにしてください";
+  }
+  const segments = path.replace(/\/$/, "").split("/");
+  if (segments.some((s) => s === ".." || s === "." || s === "")) {
+    return "`.`・`..`・空の部分を含めないでください";
+  }
+  return undefined;
+}
+
+function pathList(
+  value: unknown,
+  at: string,
+  problems: string[],
+  options: { readonly required: boolean; readonly nonEmpty: boolean },
+): string[] {
+  const paths = stringList(value, at, problems, options);
+  paths.forEach((path, index) => {
+    const problem = pathProblem(path);
+    if (problem !== undefined) problems.push(`${at}[${index}]: ${path}: ${problem}`);
+  });
+  return paths;
+}
+
+/** `{ "commands": [...] }` の形の項目を読む。extraKeys はほかに書いてよい項目。 */
+function commandsOf(
+  value: unknown,
+  at: string,
+  extraKeys: readonly string[],
+  problems: string[],
+): { readonly commands: string[]; readonly fields: Record<string, unknown> } {
+  if (!isRecord(value)) {
+    problems.push(`${at}: 必須です（{ "commands": [...] } の形）`);
+    return { commands: [], fields: {} };
+  }
+  problems.push(...unknownKeys(value, ["commands", ...extraKeys], `${at}.`));
+  const commands = stringList(value.commands, `${at}.commands`, problems, {
+    required: true,
+    nonEmpty: true,
+  });
+  return { commands, fields: value };
+}
+
+/** JSON.parse した値を検証し、既定値を埋めた設定を返す。不正なら、理由をすべて返す。 */
+export function validateConfig(value: unknown): ValidationResult {
+  if (!isRecord(value))
+    return { ok: false, problems: ["設定は JSON のオブジェクトにしてください"] };
+  const problems: string[] = unknownKeys(value, KNOWN_KEYS, "");
+
+  if (value.version !== 1) {
+    problems.push(
+      `version: 1 にしてください（いまの値: ${value.version === undefined ? "なし" : JSON.stringify(value.version)}）`,
+    );
+  }
+  const setup = stringList(value.setup, "setup", problems, { required: false, nonEmpty: false });
+  const check = commandsOf(value.check, "check", [], problems);
+  const e2e = commandsOf(value.e2e, "e2e", ["evidence"], problems);
+  const evidence = pathList(e2e.fields.evidence, "e2e.evidence", problems, {
+    required: true,
+    nonEmpty: true,
+  });
+  const protectedPaths = pathList(value.protectedPaths, "protectedPaths", problems, {
+    required: false,
+    nonEmpty: false,
+  });
+  const issueLabels = stringList(value.issueLabels, "issueLabels", problems, {
+    required: true,
+    nonEmpty: true,
+  });
+
+  let maxFailures = DEFAULT_MAX_FAILURES;
+  if (value.maxFailures !== undefined) {
+    if (
+      typeof value.maxFailures !== "number" ||
+      !Number.isInteger(value.maxFailures) ||
+      value.maxFailures < 1
+    ) {
+      problems.push(
+        `maxFailures: 1 以上の整数にしてください（いまの値: ${JSON.stringify(value.maxFailures)}）`,
+      );
+    } else {
+      maxFailures = value.maxFailures;
+    }
+  }
+
+  if (problems.length > 0) return { ok: false, problems };
+  return {
+    ok: true,
+    config: {
+      version: 1,
+      setup,
+      check: { commands: check.commands },
+      e2e: { commands: e2e.commands, evidence },
+      protectedPaths: protectedPaths.includes(ALWAYS_PROTECTED)
+        ? protectedPaths
+        : [ALWAYS_PROTECTED, ...protectedPaths],
+      issueLabels,
+      maxFailures,
+    },
+  };
+}
+
+/** 設定ファイルの中身（JSON の文字列）を読み、検証する。不正なら ConfigError を投げる。 */
+export function parseConfig(text: string, source: string): OkloomConfig {
+  let value: unknown;
+  try {
+    value = JSON.parse(text.replace(/^\uFEFF/, ""));
+  } catch (error) {
+    throw new ConfigError(source, [
+      `JSON として読めません: ${error instanceof Error ? error.message : String(error)}`,
+    ]);
+  }
+  const result = validateConfig(value);
+  if (!result.ok) throw new ConfigError(source, result.problems);
+  return result.config;
+}
+
+/** リポジトリのルートから見た、プロジェクトの設定ファイルのパス（`/` 区切り）。 */
+export function configPathInRepo(projectDir: string): string {
+  const normalized = projectDir
+    .replaceAll("\\", "/")
+    .replace(/^\.\/?/, "")
+    .replace(/\/+$/, "");
+  if (normalized === "") return CONFIG_FILE;
+  const problem = pathProblem(normalized);
+  if (problem !== undefined) {
+    throw new ConfigError(projectDir, [`プロジェクトのディレクトリ: ${problem}`]);
+  }
+  return `${normalized}/${CONFIG_FILE}`;
+}
+
+export type ReadConfigOptions = {
+  /** リポジトリ（またはその worktree）の中のディレクトリ。git をここで動かす。 */
+  readonly repoDir: string;
+  /** 設定を読むリビジョン。作業役が動かせないよう、ベースブランチのコミット ID を渡す。 */
+  readonly ref: string;
+  /** リポジトリのルートから見たプロジェクトのディレクトリ。ルートなら `.`。 */
+  readonly projectDir: string;
+};
+
+/**
+ * 設定を、作業中のファイルではなく git のリビジョン（ベースブランチ）から読む。
+ * worktree の作業中の変更や、作業役のブランチへのコミットは結果に効かない。
+ */
+export function readConfigAtRef(options: ReadConfigOptions): OkloomConfig {
+  const path = configPathInRepo(options.projectDir);
+  const source = `${options.ref}:${path}`;
+  if (options.ref === "" || options.ref.startsWith("-") || options.ref.includes(":")) {
+    throw new ConfigError(source, ["ref: リビジョンの名前かコミット ID にしてください"]);
+  }
+  let text: string;
+  try {
+    text = execFileSync("git", ["show", `${options.ref}:${path}`], {
+      cwd: options.repoDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (error) {
+    const stderr =
+      isRecord(error) && typeof error.stderr === "string" && error.stderr.trim() !== ""
+        ? error.stderr.trim()
+        : String(error);
+    throw new ConfigError(source, [`設定ファイルを git から読めません: ${stderr}`]);
+  }
+  return parseConfig(text, source);
+}
+
+/** プロジェクトのディレクトリから見たパス（`/` 区切り）が、保護されたパスに当たるか。 */
+export function isProtectedPath(config: OkloomConfig, path: string): boolean {
+  const normalized = path.replaceAll("\\", "/").replace(/^\.\//, "");
+  return config.protectedPaths.some((pattern) =>
+    pattern.endsWith("/") ? normalized.startsWith(pattern) : normalized === pattern,
+  );
+}
