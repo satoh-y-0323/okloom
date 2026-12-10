@@ -41,7 +41,7 @@ export type OkloomConfig = {
   readonly protectedPaths: readonly string[];
   /** 取り込む Issue のラベル。すべてが付いている Issue だけを拾う。 */
   readonly issueLabels: readonly string[];
-  /** 不合格の上限回数。これを超えたら人に回す。 */
+  /** 不合格の上限回数。検証（①②③）の不合格がこの回数に達したら、作業役に直させずに人に回す。 */
   readonly maxFailures: number;
 };
 

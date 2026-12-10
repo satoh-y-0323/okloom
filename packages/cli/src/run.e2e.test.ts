@@ -1,17 +1,18 @@
 /**
- * ビルドした CLI（dist/okloom.js）で `okloom run` を起動し、Issue の取り込み → worktree → 作業役の
- * 起動 → コミットまでを通す。GitHub は偽の gh（状態は JSON ファイル）、claude は偽の claude に
- * 差し替え、リモートは一時ディレクトリの bare リポジトリにする。本物の GitHub と claude には触れない。
+ * ビルドした CLI（dist/okloom.js）で `okloom run` を起動し、Issue の取り込み → worktree → 作業役 →
+ * 検証ゲート ①② → 評価役 ③ → やり直し → push と PR の作成（または人に回す）までを通す。
+ * GitHub は偽の gh（状態は JSON ファイル）、claude は偽の claude に差し替え、リモートは一時ディレクトリの
+ * bare リポジトリにする。本物の GitHub と claude には触れない。検証ゲートのコマンドは本当に動かす。
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import type { FakeCall, FakeScript } from "./testing/fake-claude.ts";
-import type { FakeGhState } from "./testing/fake-gh.ts";
+import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
+import type { FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const entry = join(packageDir, "dist", "okloom.js");
@@ -19,6 +20,9 @@ const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
 const workDir = mkdtempSync(join(tmpdir(), "okloom-run-e2e-"));
 after(() => rmSync(workDir, { recursive: true, force: true }));
+
+// node --test の子だと分かる環境変数を、ゲートが動かすコマンドに渡さない
+const { NODE_TEST_CONTEXT: _, ...baseEnv } = process.env;
 
 function git(args: readonly string[], cwd: string): string {
   const result = spawnSync("git", args, { cwd, encoding: "utf8" });
@@ -32,34 +36,66 @@ function identity(repo: string): void {
   git(["config", "commit.gpgsign", "false"], repo);
 }
 
+function write(root: string, files: Record<string, string>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+}
+
 const config = {
   version: 1,
-  check: { commands: ["node --test"] },
-  e2e: { commands: ["node e2e.js"], evidence: ["e2e-results/"] },
-  protectedPaths: ["e2e.js"],
+  check: { commands: ["node check.mjs"] },
+  e2e: { commands: ["node e2e.mjs"], evidence: ["evidence/"] },
+  protectedPaths: ["check.mjs", "e2e.mjs"],
   issueLabels: ["okloom", "example:app"],
 };
 
+// ① は値が broken なら、② は値が e2e-broken なら落ちる。② は証拠を残す
+const CHECK = `import { readFileSync } from "node:fs";
+const value = readFileSync("src/value.txt", "utf8").trim();
+if (value === "broken") {
+  console.error("check: value is broken");
+  process.exit(1);
+}
+console.log("check: " + value);
+`;
+const E2E = `import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+const value = readFileSync("src/value.txt", "utf8").trim();
+mkdirSync("evidence", { recursive: true });
+writeFileSync("evidence/result.txt", "value=" + value + "\\n");
+if (value === "e2e-broken") {
+  console.error("e2e: value is e2e-broken");
+  process.exit(1);
+}
+`;
+
 const goodBody = (goal: string): string =>
-  `### ゴール\n\n${goal}\n\n### 理由\n\n使う人がいるため\n\n### 完了条件\n\n- feature.txt がある\n\n### 参考\n\n_No response_`;
+  `### ゴール\n\n${goal}\n\n### 理由\n\n使う人がいるため\n\n### 完了条件\n\n- src/value.txt が ok になっている\n\n### 参考\n\n_No response_`;
 
 // リモート（bare）と、利用者の clone を作る。clone の後でリモートを 1 コミット進め、
 // ランナーがリモートのベースブランチを fetch して使うことを確かめる
 const seed = join(workDir, "seed");
 const remote = join(workDir, "remote.git");
 const user = join(workDir, "user");
-mkdirSync(join(seed, "app", ".okloom"), { recursive: true });
+mkdirSync(seed, { recursive: true });
 git(["init", "--quiet", "--initial-branch=main"], seed);
 identity(seed);
-writeFileSync(join(seed, "README.md"), "# repo\n");
-writeFileSync(join(seed, "app", ".okloom", "config.json"), `${JSON.stringify(config, null, 2)}\n`);
+write(seed, {
+  "README.md": "# repo\n",
+  "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,
+  "app/.gitignore": "evidence/\n",
+  "app/check.mjs": CHECK,
+  "app/e2e.mjs": E2E,
+  "app/src/value.txt": "base\n",
+});
 git(["add", "-A"], seed);
 git(["commit", "--quiet", "-m", "init"], seed);
 git(["clone", "--quiet", "--bare", seed, remote], workDir);
 git(["clone", "--quiet", remote, user], workDir);
 identity(user);
 git(["remote", "add", "origin", remote], seed);
-writeFileSync(join(seed, "app", "later.txt"), "pushed after the clone\n");
+write(seed, { "app/later.txt": "pushed after the clone\n" });
 git(["add", "-A"], seed);
 git(["commit", "--quiet", "-m", "later"], seed);
 git(["push", "--quiet", "origin", "main"], seed);
@@ -71,126 +107,150 @@ writeFileSync(userConfig, JSON.stringify({ ...config, issueLabels: ["never-match
 const userStatusBefore = git(["status", "--porcelain"], user);
 
 const home = join(workDir, "home");
-const ghState = join(workDir, "gh-state.json");
-const script = join(workDir, "claude-script.json");
 
-const state: FakeGhState = {
-  labels: [{ name: "okloom" }, { name: "example:app" }],
-  issues: [
-    {
-      number: 1,
-      title: "見出しが足りない",
-      body: "### ゴール\n\nなにか\n",
-      labels: ["okloom", "example:app"],
-    },
-    {
-      number: 2,
-      title: "feature を足す",
-      body: goodBody("feature を足す"),
-      labels: ["okloom", "example:app"],
-    },
-    {
-      number: 3,
-      title: "取り込み中",
-      body: goodBody("x"),
-      labels: ["okloom", "example:app", "okloom:in-progress"],
-    },
-    { number: 4, title: "別のプロジェクト", body: goodBody("x"), labels: ["okloom"] },
-    {
-      number: 5,
-      title: "閉じた",
-      body: goodBody("x"),
-      labels: ["okloom", "example:app"],
-      state: "CLOSED",
-    },
-  ],
-};
-writeFileSync(ghState, JSON.stringify(state));
-
-const fakeScript: FakeScript = {
-  runs: [
-    {
-      expect: {
-        agent: "okloom:worker",
-        allowedTools: "Bash,WebFetch,WebSearch",
-        promptIncludes: ["Issue #2", '"goal": "feature を足す"', "- `node --test`", "- `e2e.js`"],
-      },
-      writeFiles: { "feature.txt": "implemented\n" },
-      commands: [
-        ["git", "add", "-A"],
-        ["git", "commit", "--quiet", "-m", "feature を足す"],
-      ],
-      result: "feature を足してコミットしました",
-      costUsd: 0.5,
-    },
-    // 2 回目の Issue #6：未ログイン（環境のせいなので、Issue は取り込む前に戻す）
-    { apiError: "no_credential", result: "Not logged in · Please run /login", isError: true },
-    // 3 回目の Issue #6：claude が失敗を返す（人に回す）
-    { subtype: "error_max_turns", errors: ["ターン数の上限"] },
-  ],
-};
-writeFileSync(script, JSON.stringify(fakeScript));
-
-function okloomRun(args: readonly string[] = []) {
-  return spawnSync(process.execPath, [entry, "run", ...args], {
-    cwd: join(user, "app"),
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      OKLOOM_HOME: home,
-      OKLOOM_GH: fakeGh,
-      OKLOOM_FAKE_GH_STATE: ghState,
-      OKLOOM_CLAUDE: fakeClaude,
-      OKLOOM_FAKE_CLAUDE_SCRIPT: script,
-    },
-  });
+/** 作業役の 1 回分：src/value.txt を書いてコミットする */
+function worker(value: string, promptIncludes: readonly string[] = []): FakeRun {
+  return {
+    expect: { agent: "okloom:worker", allowedTools: "Bash,WebFetch,WebSearch", promptIncludes },
+    writeFiles: { "src/value.txt": `${value}\n` },
+    commands: [
+      ["git", "add", "-A"],
+      ["git", "commit", "--quiet", "-m", `value を ${value} にする`],
+    ],
+    result: `value を ${value} にしてコミットしました`,
+    costUsd: 0.5,
+  };
 }
 
-const readState = (): FakeGhState => JSON.parse(readFileSync(ghState, "utf8"));
-const issue = (number: number) => readState().issues.find((i) => i.number === number);
-const calls = (): FakeCall[] =>
-  existsSync(`${script}.calls.jsonl`)
-    ? readFileSync(`${script}.calls.jsonl`, "utf8")
-        .split("\n")
-        .filter(Boolean)
-        .map((line) => JSON.parse(line) as FakeCall)
-    : [];
+/** 評価役の 1 回分：完了条件 1 つの判定を返す */
+function evaluator(pass: boolean): FakeRun {
+  return {
+    expect: { agent: "okloom:evaluator", promptIncludes: ["src/value.txt が ok になっている"] },
+    structuredOutput: {
+      criteria: [
+        {
+          index: 1,
+          result: pass ? "pass" : "fail",
+          reason: pass ? "value は ok" : "見た目が仕様と違う",
+          evidence: ["app/src/value.txt"],
+        },
+      ],
+      concerns: [],
+      summary: pass ? "完了条件を満たしている" : "完了条件 1 を満たしていない",
+    },
+    result: "判定しました",
+    costUsd: 0.25,
+  };
+}
 
-test("Issue を 1 件取り込み、worktree で作業役を起動し、作業役のコミットが残る", () => {
+/** 偽の gh の状態と偽の claude の台本を 1 組作り、それで `okloom run` を動かす道具を返す */
+function scenario(name: string, issues: FakeGhIssue[], runs: FakeRun[]) {
+  const dir = join(workDir, name);
+  mkdirSync(dir, { recursive: true });
+  const ghState = join(dir, "gh-state.json");
+  const script = join(dir, "claude-script.json");
+  const initial: FakeGhState = { labels: [{ name: "okloom" }, { name: "example:app" }], issues };
+  writeFileSync(ghState, JSON.stringify(initial));
+  writeFileSync(script, JSON.stringify({ runs }));
+  const state = (): FakeGhState => JSON.parse(readFileSync(ghState, "utf8"));
+  return {
+    initial,
+    state,
+    issue: (number: number) => state().issues.find((i) => i.number === number),
+    calls: (): FakeCall[] =>
+      existsSync(`${script}.calls.jsonl`)
+        ? readFileSync(`${script}.calls.jsonl`, "utf8")
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line) as FakeCall)
+        : [],
+    run: () =>
+      spawnSync(process.execPath, [entry, "run"], {
+        cwd: join(user, "app"),
+        encoding: "utf8",
+        env: {
+          ...baseEnv,
+          OKLOOM_HOME: home,
+          OKLOOM_GH: fakeGh,
+          OKLOOM_FAKE_GH_STATE: ghState,
+          OKLOOM_CLAUDE: fakeClaude,
+          OKLOOM_FAKE_CLAUDE_SCRIPT: script,
+        },
+      }),
+  };
+}
+
+const issueOf = (number: number, title: string, labels = ["okloom", "example:app"]) => ({
+  number,
+  title,
+  body: goodBody(title),
+  labels,
+});
+
+function runDirOf(stdout: string): string {
+  const dir = /実行記録: (.+)/.exec(stdout)?.[1]?.trim();
+  assert.ok(dir, stdout);
+  return dir;
+}
+
+function remoteBranches(): string {
+  return git(["for-each-ref", "--format=%(refname:short) %(objectname)", "refs/heads/"], remote);
+}
+
+test("1 回目で合格：push して PR を作り、取り込み中の印を外す", () => {
   assert.ok(existsSync(entry), `${entry} がありません。先に npm run build を実行してください`);
-  const result = okloomRun();
+  const s = scenario(
+    "first-pass",
+    [
+      {
+        number: 1,
+        title: "見出しが足りない",
+        body: "### ゴール\n\nなにか\n",
+        labels: ["okloom", "example:app"],
+      },
+      issueOf(2, "value を ok にする"),
+      issueOf(3, "取り込み中", ["okloom", "example:app", "okloom:in-progress"]),
+      issueOf(4, "別のプロジェクト", ["okloom"]),
+      { ...issueOf(5, "閉じた"), state: "CLOSED" },
+    ],
+    [
+      worker("ok", [
+        "Issue #2",
+        '"goal": "value を ok にする"',
+        "- `node check.mjs`",
+        "- `e2e.mjs`",
+      ]),
+      evaluator(true),
+    ],
+  );
+  const result = s.run();
   assert.equal(result.status, 0, result.stderr);
   assert.match(
     result.stdout,
     /Issue #1 は見出しが足りないので取り込まず、人に回しました（理由、完了条件）/,
   );
-  assert.match(result.stdout, /Issue #2「feature を足す」を取り込みました/);
+  assert.match(result.stdout, /Issue #2「value を ok にする」を取り込みました/);
+  assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/);
 
-  // GitHub：#1 は人に回してコメント、#2 は取り込み中、ほかは触らない
-  assert.deepEqual(issue(1)?.labels, ["okloom", "example:app", "okloom:needs-human"]);
-  assert.match(issue(1)?.comments?.[0] ?? "", /次の見出しがないか、中身が空です: 理由、完了条件/);
-  assert.deepEqual(issue(2)?.labels, ["okloom", "example:app", "okloom:in-progress"]);
-  assert.equal(issue(2)?.comments, undefined);
+  // GitHub：#1 は人に回してコメント、#2 は取り込み中の印を外して PR、ほかは触らない
+  assert.deepEqual(s.issue(1)?.labels, ["okloom", "example:app", "okloom:needs-human"]);
+  assert.match(s.issue(1)?.comments?.[0] ?? "", /次の見出しがないか、中身が空です: 理由、完了条件/);
+  assert.deepEqual(s.issue(2)?.labels, ["okloom", "example:app"]);
+  assert.equal(s.issue(2)?.comments, undefined);
   for (const n of [3, 4, 5]) {
     assert.deepEqual(
-      issue(n),
-      state.issues.find((i) => i.number === n),
+      s.issue(n),
+      s.initial.issues.find((i) => i.number === n),
     );
   }
-  assert.deepEqual(
-    readState()
-      .labels.map((l) => l.name)
-      .sort(),
-    ["example:app", "okloom", "okloom:in-progress", "okloom:needs-human"],
-  );
 
-  // 実行記録は Okloom のホームの下（worktree の外、git の管理外）にある
-  const [call] = calls();
-  assert.ok(call);
-  const runId = call.env.OKLOOM_RUN_ID;
+  // 作業役には hook 用の環境変数を渡し、評価役には渡さない
+  const [workerCall, evaluatorCall] = s.calls();
+  assert.ok(workerCall && evaluatorCall);
+  const runId = workerCall.env.OKLOOM_RUN_ID;
   assert.ok(runId);
   assert.match(runId, /^\d{8}T\d{6}Z-[0-9a-f]{6}$/);
-  assert.deepEqual(call.env, {
+  assert.deepEqual(workerCall.env, {
     OKLOOM_HOME: home,
     OKLOOM_GH: fakeGh,
     OKLOOM_CLAUDE: fakeClaude,
@@ -198,72 +258,204 @@ test("Issue を 1 件取り込み、worktree で作業役を起動し、作業�
     OKLOOM_BASE_COMMIT: baseCommit,
     OKLOOM_PROJECT_DIR: "app",
   });
-  assert.ok(call.args.includes("--permission-mode") && call.args.includes("acceptEdits"));
+  assert.ok(
+    workerCall.args.includes("--permission-mode") && workerCall.args.includes("acceptEdits"),
+  );
+  assert.doesNotMatch(workerCall.prompt, /## やり直し/);
+  assert.equal(evaluatorCall.env.OKLOOM_RUN_ID, undefined);
 
-  const summaryLine = /実行記録: (.+)/.exec(result.stdout)?.[1]?.trim();
-  assert.ok(summaryLine);
-  assert.ok(summaryLine.startsWith(join(home, "repos")), summaryLine);
-  const summary = JSON.parse(readFileSync(join(summaryLine, "run.json"), "utf8"));
+  // 実行記録は Okloom のホームの下（worktree の外、git の管理外）にある
+  const runDir = runDirOf(result.stdout);
+  assert.ok(runDir.startsWith(join(home, "repos")), runDir);
+  const summary = JSON.parse(readFileSync(join(runDir, "run.json"), "utf8"));
   assert.equal(summary.runId, runId);
-  assert.equal(summary.status, "committed");
+  assert.equal(summary.status, "pr_created");
   assert.equal(summary.projectDir, "app");
   assert.deepEqual(summary.base, { branch: "main", commit: baseCommit });
   assert.equal(summary.issue.number, 2);
-  assert.equal(summary.worker.outcome, "ok");
-  assert.equal(summary.worker.costUsd, 0.5);
+  assert.equal(summary.attempts.length, 1);
+  assert.equal(summary.attempts[0].outcome, "passed");
+  assert.equal(summary.attempts[0].worker.costUsd, 0.5);
   assert.equal(summary.commits.length, 1);
-  assert.equal(summary.clean, true);
-  const workerRecord = JSON.parse(readFileSync(join(summaryLine, "worker-1.json"), "utf8"));
-  assert.equal(workerRecord.outcome, "ok");
+  assert.ok(existsSync(join(runDir, "worker-1.json")));
+  assert.ok(existsSync(join(runDir, "gate-1", "gate.json")));
+  assert.ok(existsSync(join(runDir, "evaluator-1", "evaluation.json")));
 
   // worktree：ベースのコミット（fetch したリモートの先端）から作ったブランチに、作業役のコミットがある
   const worktree: string = summary.worktree;
-  assert.equal(call.cwd, join(worktree, "app"));
+  assert.equal(workerCall.cwd, join(worktree, "app"));
   assert.equal(summary.branch, `okloom/issue-2-${runId}`);
-  assert.equal(git(["rev-parse", "--abbrev-ref", "HEAD"], worktree), summary.branch);
+  const head = git(["rev-parse", "HEAD"], worktree);
   assert.equal(git(["rev-parse", "HEAD~1"], worktree), baseCommit);
-  assert.equal(git(["log", "-1", "--format=%s"], worktree), "feature を足す");
-  assert.equal(readFileSync(join(worktree, "app", "feature.txt"), "utf8"), "implemented\n");
   assert.ok(existsSync(join(worktree, "app", "later.txt")));
+
+  // push：判定したコミットが、リモートのブランチの先端にある
+  assert.match(remoteBranches(), new RegExp(`^${summary.branch} ${head}$`, "m"));
+
+  // PR：ベースブランチ向けで、本文は PR テンプレートの見出しに沿い、証拠と判定と各回の結果を載せる
+  const prs = s.state().pullRequests ?? [];
+  assert.equal(prs.length, 1);
+  const pr = prs[0];
+  assert.ok(pr);
+  assert.equal(summary.pullRequest, pr.url);
+  assert.match(result.stdout, new RegExp(`PR を作りました: ${pr.url}`));
+  assert.equal(pr.base, "main");
+  assert.equal(pr.head, summary.branch);
+  assert.equal(pr.headCommit, head);
+  assert.equal(pr.title, "value を ok にする (#2)");
+  assert.match(pr.body, /^## 関連 Issue\n\nCloses #2\n/);
+  assert.match(pr.body, /## 変えたこと[\s\S]*value を ok にしてコミットしました/);
+  assert.match(pr.body, /## 何で検証したか（証拠）/);
+  assert.match(pr.body, /- E2E：`node e2e\.mjs` を Okloom が動かして合格。証拠 1 件/);
+  assert.match(pr.body, /### 検証ゲート：合格/);
+  assert.match(pr.body, /\| `evidence\/result\.txt` \| other \|/);
+  assert.match(pr.body, /### 評価役：合格/);
+  assert.match(pr.body, /\| 1 \| src\/value\.txt が ok になっている \| 合格 \| value は ok \|/);
+  assert.match(pr.body, /\| 1 \| 完了 `[0-9a-f]{7}` \| 合格 \| 合格 \| 合格 \|/);
+  assert.match(pr.body, /## 追加した依存とその理由\n\nなし/);
+  assert.equal(readFileSync(join(runDir, "pr-body.md"), "utf8"), pr.body);
 
   // 利用者の作業ツリーは変わらない
   assert.equal(git(["status", "--porcelain"], user), userStatusBefore);
-  assert.equal(existsSync(join(user, "app", "feature.txt")), false);
+  assert.equal(readFileSync(join(user, "app", "src", "value.txt"), "utf8").trim(), "base");
+});
+
+test("2 回目で合格：①の落ちた理由を渡して同じ worktree で直させ、PR に各回の結果を載せる", () => {
+  const s = scenario(
+    "second-pass",
+    [issueOf(7, "value を直す")],
+    [
+      worker("broken"),
+      worker("ok", ["## やり直し（2 回目）", "command_failed", "check: value is broken"]),
+      evaluator(true),
+    ],
+  );
+  const result = s.run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(
+    result.stdout,
+    /1 回目：検証ゲートの「①型・lint・テスト」で不合格（command_failed）/,
+  );
+  assert.match(result.stdout, /2 回目：検証ゲートと評価役に合格しました/);
+
+  const calls = s.calls();
+  assert.equal(calls.length, 3);
+  const [first, second] = calls;
+  assert.ok(first && second);
+  // 同じ実行・同じ worktree で、新しく起動する（--resume しない）
+  assert.equal(second.cwd, first.cwd);
+  assert.equal(second.env.OKLOOM_RUN_ID, first.env.OKLOOM_RUN_ID);
+  assert.equal(second.args.includes("--resume"), false);
+
+  const runDir = runDirOf(result.stdout);
+  const summary = JSON.parse(readFileSync(join(runDir, "run.json"), "utf8"));
+  assert.deepEqual(
+    summary.attempts.map((a: { outcome: string }) => a.outcome),
+    ["gate_failed", "passed"],
+  );
+  assert.equal(summary.commits.length, 2);
+  assert.ok(existsSync(join(runDir, "gate-2", "gate.json")));
+  assert.equal(existsSync(join(runDir, "evaluator-1")), false);
+
+  const [pr] = s.state().pullRequests ?? [];
+  assert.ok(pr);
+  assert.match(pr.body, /^## 関連 Issue\n\nCloses #7\n/);
+  assert.match(
+    pr.body,
+    /\| 1 \| 完了 `[0-9a-f]{7}` \| 不合格：①型・lint・テスト（command_failed） \| — \| 不合格（①②） \|/,
+  );
+  assert.match(pr.body, /\| 2 \| 完了 `[0-9a-f]{7}` \| 合格 \| 合格 \| 合格 \|/);
+  assert.match(pr.body, /2 回目で合格/);
+  assert.equal(pr.headCommit, git(["rev-parse", "HEAD"], summary.worktree));
+  assert.deepEqual(s.issue(7)?.labels, ["okloom", "example:app"]);
+});
+
+test("3 回不合格：①・③・② の理由を順に渡し、上限で Issue にラベルとまとめのコメントを付けて止まる", () => {
+  const s = scenario(
+    "three-failures",
+    [issueOf(8, "value を ok にする（失敗する）")],
+    [
+      worker("broken"),
+      worker("ok", ["## やり直し（2 回目）", "check: value is broken"]),
+      evaluator(false),
+      worker("e2e-broken", [
+        "## やり直し（3 回目）",
+        "check: value is broken",
+        "見た目が仕様と違う",
+      ]),
+    ],
+  );
+  const result = s.run();
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stdout, /2 回目：評価役の判定で不合格（fail）/);
+  assert.match(result.stdout, /3 回目：検証ゲートの「②E2E」で不合格（command_failed）/);
+  assert.match(result.stderr, /Issue #8 を人に回しました/);
+  assert.equal(s.calls().length, 4);
+
+  const issue = s.issue(8);
+  assert.deepEqual(issue?.labels, ["okloom", "example:app", "okloom:needs-human"]);
+  assert.equal(issue?.comments?.length, 1);
+  const comment = issue?.comments?.[0] ?? "";
+  assert.match(comment, /作業役に 3 回直させましたが、検証に合格しませんでした（上限 3 回）/);
+  assert.match(comment, /### 1 回目：不合格（①②）[\s\S]*check: value is broken/);
+  assert.match(comment, /### 2 回目：不合格（③）[\s\S]*見た目が仕様と違う/);
+  assert.match(comment, /### 3 回目：不合格（①②）[\s\S]*e2e: value is e2e-broken/);
+  assert.match(comment, /push していません/);
+
+  // push も PR もしない
+  assert.equal(s.state().pullRequests, undefined);
+  const runDir = runDirOf(result.stderr);
+  const summary = JSON.parse(readFileSync(join(runDir, "run.json"), "utf8"));
+  assert.equal(summary.status, "needs_human");
+  assert.deepEqual(
+    summary.attempts.map((a: { outcome: string }) => a.outcome),
+    ["gate_failed", "evaluator_failed", "gate_failed"],
+  );
+  assert.doesNotMatch(remoteBranches(), new RegExp(summary.branch));
+  assert.equal(summary.pullRequest, null);
 });
 
 test("取り込める Issue がなければ、作業役を起動せずに終わる", () => {
-  const result = okloomRun();
+  const s = scenario(
+    "nothing",
+    [issueOf(9, "x", ["okloom", "example:app", "okloom:needs-human"])],
+    [],
+  );
+  const result = s.run();
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /取り込む Issue はありません/);
-  assert.equal(calls().length, 1);
+  assert.equal(s.calls().length, 0);
 });
 
 test("作業役が環境のせいで動けなければ Issue を戻し、claude が失敗を返せば人に回す", () => {
-  const current = readState();
-  current.issues.push({
-    number: 6,
-    title: "もう 1 つ",
-    body: goodBody("もう 1 つ"),
-    labels: ["okloom", "example:app"],
-  });
-  writeFileSync(ghState, JSON.stringify(current));
-
-  const notLoggedIn = okloomRun();
+  const s = scenario(
+    "worker-failures",
+    [issueOf(6, "もう 1 つ")],
+    [
+      // 1 回目の実行：未ログイン（環境のせいなので、Issue は取り込む前に戻す）
+      { apiError: "no_credential", result: "Not logged in · Please run /login", isError: true },
+      // 2 回目の実行：claude が失敗を返す（直させずに人に回す）
+      { subtype: "error_max_turns", errors: ["ターン数の上限"] },
+    ],
+  );
+  const notLoggedIn = s.run();
   assert.equal(notLoggedIn.status, 1);
   assert.match(notLoggedIn.stderr, /ログインしていない/);
   assert.match(notLoggedIn.stderr, /Issue #6 を取り込む前に戻しました/);
-  assert.deepEqual(issue(6)?.labels, ["okloom", "example:app"]);
-  assert.equal(issue(6)?.comments, undefined);
+  assert.deepEqual(s.issue(6)?.labels, ["okloom", "example:app"]);
+  assert.equal(s.issue(6)?.comments, undefined);
   const firstWorktree = /worktree: (.+)/.exec(notLoggedIn.stdout)?.[1]?.trim();
   assert.ok(firstWorktree);
   assert.equal(existsSync(firstWorktree), false);
   assert.doesNotMatch(git(["branch", "--list", "okloom/issue-6-*"], user), /okloom/);
 
-  const failed = okloomRun();
+  const failed = s.run();
   assert.equal(failed.status, 1);
   assert.match(failed.stderr, /Issue #6 を人に回しました/);
-  assert.deepEqual(issue(6)?.labels, ["okloom", "example:app", "okloom:needs-human"]);
-  assert.match(issue(6)?.comments?.[0] ?? "", /作業役が終わりませんでした/);
-  assert.match(issue(6)?.comments?.[0] ?? "", /error_max_turns/);
-  assert.equal(calls().length, 3);
+  assert.deepEqual(s.issue(6)?.labels, ["okloom", "example:app", "okloom:needs-human"]);
+  const comment = s.issue(6)?.comments?.[0] ?? "";
+  assert.match(comment, /作業役が 1 回目で終わりませんでした/);
+  assert.match(comment, /error_max_turns/);
+  assert.equal(s.calls().length, 2);
+  assert.equal(s.state().pullRequests, undefined);
 });

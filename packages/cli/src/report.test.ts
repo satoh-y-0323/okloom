@@ -1,0 +1,196 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import type { EvaluationResult } from "./evaluator.ts";
+import type { GateResult } from "./gate.ts";
+import {
+  type AttemptRecord,
+  dependencyFiles,
+  formatHandOffComment,
+  formatPullRequestBody,
+  PR_BODY_MAX_CHARS,
+  pullRequestTitle,
+} from "./report.ts";
+
+const base = "0123456789abcdef0123456789abcdef01234567";
+
+function gate(evidenceCount = 1): GateResult {
+  return {
+    ok: true,
+    failure: null,
+    startedAt: "2026-12-10T00:00:00.000Z",
+    finishedAt: "2026-12-10T00:00:01.000Z",
+    durationMs: 1000,
+    worktreeDir: "/w",
+    baseRef: base,
+    projectDir: "app",
+    outDir: "/runs/x/gate-2",
+    passedStages: ["config", "worktree", "protected", "setup", "check", "e2e", "evidence"],
+    commands: [
+      {
+        stage: "check",
+        command: "npm run check",
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        timeoutMs: 1,
+        durationMs: 1,
+        logFile: "logs/check-1.log",
+        outputTail: "",
+      },
+      {
+        stage: "e2e",
+        command: "npm run e2e",
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        timeoutMs: 1,
+        durationMs: 1,
+        logFile: "logs/e2e-1.log",
+        outputTail: "",
+      },
+    ],
+    evidence: Array.from({ length: evidenceCount }, (_, i) => ({
+      path: `e2e-results/shot-${i}.png`,
+      stored: `evidence/e2e-results/shot-${i}.png`,
+      bytes: 2048,
+      sha256: "a".repeat(64),
+      kind: "image" as const,
+    })),
+  };
+}
+
+const evaluation: EvaluationResult = {
+  passed: true,
+  status: "pass",
+  reason: "すべて満たしている",
+  criteria: ["一覧を並べ替えられる"],
+  verdict: {
+    criteria: [
+      { index: 1, result: "pass", reason: "E2E で確かめた", evidence: ["e2e/sort.spec.ts"] },
+    ],
+    concerns: [],
+    summary: "すべて満たしている",
+  },
+  problems: [],
+  claudeFailure: null,
+  sessionId: "s",
+  costUsd: 0.25,
+  startedAt: "",
+  finishedAt: "",
+  durationMs: 0,
+  worktreeDir: "/w",
+  baseRef: base,
+  headCommit: "f".repeat(40),
+  projectDir: "app",
+  outDir: "/runs/x/evaluator-2",
+};
+
+const attempts: AttemptRecord[] = [
+  {
+    attempt: 1,
+    worker: { record: "worker-1.json", outcome: "ok", reason: null, costUsd: 1, sessionId: "a" },
+    headCommit: "1".repeat(40),
+    gate: {
+      dir: "gate-1",
+      ok: false,
+      stage: "check",
+      kind: "command_failed",
+      reason: "npm run check が失敗",
+    },
+    evaluator: null,
+    outcome: "gate_failed",
+    feedback:
+      "検証ゲートの「①型・lint・テスト」で不合格になりました（command_failed）。\n```\nerror\n```",
+  },
+  {
+    attempt: 2,
+    worker: { record: "worker-2.json", outcome: "ok", reason: null, costUsd: 0.5, sessionId: "b" },
+    headCommit: "2".repeat(40),
+    gate: { dir: "gate-2", ok: true, stage: null, kind: null, reason: null },
+    evaluator: { dir: "evaluator-2", status: "pass", reason: "ok", costUsd: 0.25 },
+    outcome: "passed",
+    feedback: null,
+  },
+];
+
+const input = {
+  runId: "20261210T000000Z-abcdef",
+  issue: { number: 12, title: "並べ替え" },
+  attempts,
+  gate: gate(),
+  evaluation,
+  workerSummary: "並べ替えを足しました",
+  commits: [`${"2".repeat(40)} 並べ替えを足す`],
+  changedFiles: ["app/src/sort.ts", "app/package.json"],
+};
+
+test("PR の本文は PR テンプレートの見出しの順に並び、Issue・証拠・判定・各回の結果を載せる", () => {
+  const body = formatPullRequestBody(input);
+  const template = readFileSync(
+    fileURLToPath(new URL("../../../.github/pull_request_template.md", import.meta.url)),
+    "utf8",
+  );
+  const headings = [...template.matchAll(/^## .+$/gm)].map((m) => m[0]);
+  assert.ok(headings.length >= 4);
+  const positions = headings.map((heading) => body.search(new RegExp(`^${heading}$`, "m")));
+  assert.ok(
+    positions.every((at, i) => at >= 0 && (i === 0 || at > (positions[i - 1] ?? 0))),
+    JSON.stringify(positions),
+  );
+  assert.match(body, /^## 関連 Issue\n\nCloses #12\n/);
+  assert.match(body, /- E2E：`npm run e2e` を Okloom が動かして合格。証拠 1 件/);
+  assert.match(body, /- テスト：`npm run check`/);
+  assert.match(body, /### 検証ゲート：合格/);
+  assert.match(body, /e2e-results\/shot-0\.png/);
+  assert.match(body, /### 評価役：合格/);
+  assert.match(body, /\| 1 \| 一覧を並べ替えられる \| 合格 \|/);
+  assert.match(
+    body,
+    /\| 1 \| 完了 `1111111` \| 不合格：①型・lint・テスト（command_failed） \| — \| 不合格（①②） \|/,
+  );
+  assert.match(body, /\| 2 \| 完了 `2222222` \| 合格 \| 合格 \| 合格 \|/);
+  assert.match(body, /\$1\.75/);
+  assert.match(body, /- `app\/package\.json`/);
+  assert.match(body, /- `2222222` 並べ替えを足す/);
+  assert.equal(pullRequestTitle(input.issue), "並べ替え (#12)");
+});
+
+test("依存の定義ファイルが変わっていなければ、追加した依存は「なし」", () => {
+  const body = formatPullRequestBody({ ...input, changedFiles: ["app/src/sort.ts"] });
+  assert.match(body, /## 追加した依存とその理由\n\nなし/);
+  assert.deepEqual(
+    dependencyFiles(["a/package.json", "uv.lock", "x/requirements-dev.txt", "src/package.ts"]),
+    ["a/package.json", "uv.lock", "x/requirements-dev.txt"],
+  );
+});
+
+test("作業役の応答や証拠が多くても、本文は GitHub の上限に収まる", () => {
+  const body = formatPullRequestBody({
+    ...input,
+    gate: gate(3000),
+    workerSummary: "x".repeat(100_000),
+  });
+  assert.ok(body.length <= PR_BODY_MAX_CHARS, String(body.length));
+  assert.match(body, /## 追加した依存とその理由/);
+  assert.match(body, /### 各回の結果/);
+});
+
+test("人に回すコメントに、各回の落ちた理由と、ラベルの外し方を書く", () => {
+  const failed: AttemptRecord = { ...attempts[0], attempt: 2 } as AttemptRecord;
+  const comment = formatHandOffComment({
+    runId: "r1",
+    branch: "okloom/issue-12-r1",
+    attempts: [attempts[0] as AttemptRecord, failed],
+    headline: "3 回直させましたが合格しませんでした。",
+    pushed: false,
+  });
+  assert.match(comment, /^3 回直させましたが合格しませんでした。（実行 ID `r1`）/);
+  assert.match(comment, /### 1 回目：不合格（①②）/);
+  assert.match(comment, /### 2 回目：不合格（①②）/);
+  // 理由の中の ``` でフェンスが閉じない
+  assert.match(comment, /````text\n検証ゲート/);
+  assert.match(comment, /手元のブランチ `okloom\/issue-12-r1`/);
+  assert.match(comment, /`okloom:needs-human` ラベルを外す/);
+});

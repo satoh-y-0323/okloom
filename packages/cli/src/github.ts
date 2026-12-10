@@ -150,6 +150,38 @@ export class GitHub {
   comment(issue: number, body: string): void {
     this.#gh(["issue", "comment", String(issue), "--body-file", "-"], body);
   }
+
+  /** PR を作り、URL を返す。ブランチ（head）は先に push しておく */
+  createPullRequest(pr: {
+    readonly base: string;
+    readonly head: string;
+    readonly title: string;
+    readonly body: string;
+  }): string {
+    const stdout = this.#gh(
+      [
+        "pr",
+        "create",
+        "--base",
+        pr.base,
+        "--head",
+        pr.head,
+        "--title",
+        pr.title,
+        "--body-file",
+        "-",
+      ],
+      pr.body,
+    );
+    // gh は作った PR の URL を最後の行に書く
+    const url = stdout.trim().split("\n").at(-1)?.trim() ?? "";
+    if (!/^https?:\/\//.test(url)) {
+      throw new GitHubError(
+        `gh pr create の出力から PR の URL を読めません: ${stdout.slice(0, 200)}`,
+      );
+    }
+    return url;
+  }
 }
 
 function toIssue(value: unknown): Issue {
