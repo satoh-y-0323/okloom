@@ -1,0 +1,376 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { PullRequestTimeline } from "./github.ts";
+import {
+  type BaseCommit,
+  computeMetrics,
+  findRevert,
+  formatDuration,
+  formatMetricsTable,
+  inPeriod,
+  type MetricsInput,
+  statsOf,
+} from "./metrics.ts";
+import type { AttemptRecord, MergeRecord, RunRecord } from "./records.ts";
+
+const REPO = "https://github.com/example/repo";
+const prUrl = (n: number): string => `${REPO}/pull/${n}`;
+
+function attempt(costUsd: number, evaluatorCostUsd: number | null = null): AttemptRecord {
+  return {
+    worker: { costUsd },
+    evaluator: evaluatorCostUsd === null ? null : { costUsd: evaluatorCostUsd },
+  } as AttemptRecord;
+}
+
+const okloomMerge = (commit: string): MergeRecord => ({ mergeCommit: commit }) as MergeRecord;
+
+/** 数えるのに要る項目だけを持つ実行の記録 */
+function run(
+  runId: string,
+  issue: number,
+  startedAt: string,
+  change: Partial<RunRecord> = {},
+): RunRecord {
+  return {
+    runId,
+    startedAt,
+    issue: { number: issue, title: `Issue ${issue}`, url: `${REPO}/issues/${issue}` },
+    base: { branch: "main", commit: "0".repeat(40) },
+    status: "needs_human",
+    durationMs: 60_000,
+    attempts: [attempt(1)],
+    pullRequest: null,
+    merge: null,
+    retryOf: null,
+    quarantined: false,
+    ...change,
+  } as RunRecord;
+}
+
+function pr(
+  number: number,
+  state: PullRequestTimeline["state"],
+  createdAt: string,
+  decidedAt: string | null = null,
+  mergeCommit: string | null = null,
+): PullRequestTimeline {
+  return {
+    number,
+    url: prUrl(number),
+    state,
+    createdAt,
+    mergedAt: state === "MERGED" ? decidedAt : null,
+    closedAt: decidedAt,
+    mergeCommit,
+  };
+}
+
+const sha = (c: string): string => c.repeat(40);
+
+function input(change: Partial<MetricsInput>): MetricsInput {
+  return {
+    runs: [],
+    pullRequests: new Map(),
+    commits: [],
+    period: { since: null, until: null },
+    now: new Date("2026-12-11T12:00:00Z"),
+    ...change,
+  };
+}
+
+test("数の要約：件数・合計・平均・中央値（偶数なら真ん中の 2 つの平均）・最大。空なら null", () => {
+  assert.deepEqual(statsOf([]), { count: 0, total: null, mean: null, median: null, max: null });
+  assert.deepEqual(statsOf([3, 1, 2]), { count: 3, total: 6, mean: 2, median: 2, max: 3 });
+  assert.deepEqual(statsOf([4, 1, 2, 9]), { count: 4, total: 16, mean: 4, median: 3, max: 9 });
+});
+
+test("期間：since は含み、until は含まない。どちらも省ける", () => {
+  const period = {
+    since: new Date("2026-12-01T00:00:00Z"),
+    until: new Date("2026-12-02T00:00:00Z"),
+  };
+  assert.equal(inPeriod("2026-12-01T00:00:00Z", period), true);
+  assert.equal(inPeriod("2026-11-30T23:59:59Z", period), false);
+  assert.equal(inPeriod("2026-12-02T00:00:00Z", period), false);
+  assert.equal(inPeriod("1999-01-01T00:00:00Z", { since: null, until: null }), true);
+});
+
+test("Issue の結末は、期間の中の最後の実行と PR の状態で決める", () => {
+  const runs = [
+    // 1：自動マージ（Okloom がマージのコミットを残した）
+    run("a", 1, "2026-12-10T00:00:00Z", {
+      status: "pr_created",
+      pullRequest: prUrl(101),
+      merge: okloomMerge(sha("a")),
+    }),
+    // 2：人に回した PR を人がマージ
+    run("b", 2, "2026-12-10T00:01:00Z", { status: "pr_created", pullRequest: prUrl(102) }),
+    // 3：PR が開いたまま（判断待ち）
+    run("c", 3, "2026-12-10T00:02:00Z", { status: "pr_created", pullRequest: prUrl(103) }),
+    // 4：人が閉じた
+    run("d", 4, "2026-12-10T00:03:00Z", { status: "pr_created", pullRequest: prUrl(104) }),
+    // 5：一度戻して（returned）、やり直しで人に回した
+    run("e1", 5, "2026-12-10T00:04:00Z", { status: "returned" }),
+    run("e2", 5, "2026-12-10T00:05:00Z", { status: "needs_human", retryOf: "e1" }),
+    // 6：ランナーが失敗
+    run("f", 6, "2026-12-10T00:06:00Z", { status: "failed" }),
+    // 7：実行中
+    run("g", 7, "2026-12-10T00:07:00Z", { status: "running", durationMs: null }),
+    // 8：人に回した後のやり直しが戻った（最後の実行が戻した）
+    run("h1", 8, "2026-12-10T00:08:00Z", { status: "needs_human" }),
+    run("h2", 8, "2026-12-10T00:09:00Z", { status: "returned", quarantined: true }),
+  ];
+  const pullRequests = new Map([
+    [prUrl(101), pr(101, "MERGED", "2026-12-10T00:10:00Z", "2026-12-10T00:15:00Z", sha("a"))],
+    [prUrl(102), pr(102, "MERGED", "2026-12-10T00:10:00Z", "2026-12-10T02:10:00Z", sha("b"))],
+    [prUrl(103), pr(103, "OPEN", "2026-12-11T09:00:00Z")],
+    [prUrl(104), pr(104, "CLOSED", "2026-12-10T00:10:00Z", "2026-12-10T01:10:00Z")],
+  ]);
+  const m = computeMetrics(input({ runs, pullRequests }));
+  assert.deepEqual(
+    m.perIssue.map((i) => [i.issue, i.outcome]),
+    [
+      [1, "auto_merged"],
+      [2, "human_merged"],
+      [3, "escalated"],
+      [4, "rejected"],
+      [5, "escalated"],
+      [6, "failed"],
+      [7, "in_progress"],
+      [8, "failed"],
+    ],
+  );
+  assert.deepEqual(m.issues.outcomes, {
+    auto_merged: 1,
+    human_merged: 1,
+    escalated: 2,
+    rejected: 1,
+    failed: 2,
+    in_progress: 1,
+  });
+  assert.equal(m.issues.total, 8);
+  assert.equal(m.runs.total, 10);
+  assert.deepEqual(m.runs.byStatus, {
+    running: 1,
+    pr_created: 4,
+    needs_human: 2,
+    returned: 2,
+    failed: 1,
+  });
+  assert.equal(m.runs.retries, 1);
+  assert.equal(m.runs.quarantined, 1);
+
+  // 判断までの時間：Okloom は 5 分、人はマージ 2 時間と閉じる 1 時間、判断待ちはいま（12:00）まで 3 時間
+  assert.deepEqual(m.pullRequests.decisionSeconds.okloom, {
+    count: 1,
+    total: 300,
+    mean: 300,
+    median: 300,
+    max: 300,
+  });
+  assert.deepEqual(m.pullRequests.decisionSeconds.human, {
+    count: 2,
+    total: 10_800,
+    mean: 5_400,
+    median: 5_400,
+    max: 7_200,
+  });
+  assert.equal(m.pullRequests.decisionSeconds.pending.total, 3 * 3600);
+  assert.deepEqual(
+    m.perPullRequest.map((p) => [p.number, p.decidedBy]),
+    [
+      [101, "okloom"],
+      [102, "human"],
+      [103, null],
+      [104, "human"],
+    ],
+  );
+});
+
+test("1 件あたりの費用・時間・試行は、その Issue の期間の中の実行すべてを足す", () => {
+  const runs = [
+    run("a1", 1, "2026-12-10T00:00:00Z", {
+      attempts: [attempt(1, 0.5), attempt(2)],
+      durationMs: 90_000,
+    }),
+    run("a2", 1, "2026-12-10T01:00:00Z", { attempts: [attempt(0.5)], durationMs: 30_000 }),
+    run("b", 2, "2026-12-10T02:00:00Z", { attempts: [attempt(1)], durationMs: 60_000 }),
+    // 実行中は時間を数えない
+    run("c", 3, "2026-12-10T03:00:00Z", { status: "running", durationMs: null, attempts: [] }),
+  ];
+  const m = computeMetrics(input({ runs }));
+  const one = m.perIssue.find((i) => i.issue === 1);
+  assert.equal(one?.runs, 2);
+  assert.equal(one?.attempts, 3);
+  assert.equal(one?.costUsd, 4);
+  assert.equal(one?.durationSeconds, 120);
+  assert.deepEqual(m.issues.attempts, { count: 3, total: 4, mean: 4 / 3, median: 1, max: 3 });
+  assert.deepEqual(m.issues.costUsd.median, 1);
+  assert.deepEqual(m.issues.durationSeconds, {
+    count: 3,
+    total: 180,
+    mean: 60,
+    median: 60,
+    max: 120,
+  });
+});
+
+test("期間の外の実行は数えない（PR の経過も要らない）", () => {
+  const runs = [
+    run("old", 1, "2026-11-01T00:00:00Z", { status: "pr_created", pullRequest: prUrl(9) }),
+    run("new", 2, "2026-12-05T00:00:00Z"),
+  ];
+  const m = computeMetrics(
+    input({ runs, period: { since: new Date("2026-12-01T00:00:00Z"), until: null } }),
+  );
+  assert.deepEqual(
+    m.perIssue.map((i) => i.issue),
+    [2],
+  );
+  assert.equal(m.pullRequests.total, 0);
+  assert.equal(m.period.since, "2026-12-01T00:00:00.000Z");
+  assert.equal(m.period.until, null);
+});
+
+test("リバートの見分け方 1：git revert の本文 This reverts commit <sha>（短い sha も）", () => {
+  const merged: BaseCommit = { sha: sha("a"), message: "機能を足す (#7)\n\nOkloom-Run: r1" };
+  const commits: BaseCommit[] = [
+    { sha: sha("0"), message: "init" },
+    merged,
+    { sha: sha("1"), message: "関係ない変更" },
+    { sha: sha("2"), message: `Revert "なにか"\n\nThis reverts commit ${sha("a").slice(0, 10)}.` },
+  ];
+  assert.deepEqual(findRevert({ url: prUrl(7), mergeCommit: sha("a") }, commits), {
+    commit: sha("2"),
+    rule: "reverts_commit",
+  });
+  // ほかのコミットをリバートしたものは当たらない
+  assert.equal(findRevert({ url: prUrl(7), mergeCommit: sha("b") }, commits), null);
+  // マージしていない PR は探さない
+  assert.equal(findRevert({ url: prUrl(7), mergeCommit: null }, commits), null);
+});
+
+test("リバートの見分け方 2：GitHub の Revert ボタンの PR の本文 Reverts <owner>/<repo>#<番号>", () => {
+  const commits: BaseCommit[] = [
+    { sha: sha("a"), message: "機能を足す (#7)" },
+    { sha: sha("3"), message: 'Revert "機能を足す (#70)" (#80)\n\nReverts example/repo#70' },
+    { sha: sha("4"), message: "別のリポジトリ\n\nReverts other/repo#7" },
+    { sha: sha("5"), message: 'Revert "機能を足す" (#81)\n\nReverts Example/Repo#7' },
+  ];
+  // #70 は #7 と取り違えない。別のリポジトリの #7 も当たらない。大文字小文字は区別しない
+  assert.deepEqual(findRevert({ url: prUrl(7), mergeCommit: sha("a") }, commits), {
+    commit: sha("5"),
+    rule: "reverts_pull_request",
+  });
+  // リポジトリを省いた Reverts #7 も当たる
+  assert.deepEqual(
+    findRevert({ url: prUrl(7), mergeCommit: sha("a") }, [
+      { sha: sha("6"), message: "戻す\n\nReverts #7" },
+    ]),
+    { commit: sha("6"), rule: "reverts_pull_request" },
+  );
+});
+
+test('リバートの見分け方 3：件名が Revert "<マージのコミットの件名>" で始まる（本文を消したもの）', () => {
+  const commits: BaseCommit[] = [
+    { sha: sha("a"), message: "機能を足す (#7)\n\n本文" },
+    { sha: sha("7"), message: 'Revert "機能を足す (#7)" (#9)' },
+  ];
+  assert.deepEqual(findRevert({ url: prUrl(7), mergeCommit: sha("a") }, commits), {
+    commit: sha("7"),
+    rule: "revert_subject",
+  });
+  // マージのコミットが履歴に無ければ（件名がわからない）、件名では見分けない
+  assert.equal(findRevert({ url: prUrl(7), mergeCommit: sha("a") }, commits.slice(1)), null);
+});
+
+test("リバート率は、マージした PR を分母に、自動マージと人のマージに分けても出す", () => {
+  const runs = [
+    run("a", 1, "2026-12-10T00:00:00Z", {
+      status: "pr_created",
+      pullRequest: prUrl(11),
+      merge: okloomMerge(sha("a")),
+    }),
+    run("b", 2, "2026-12-10T00:01:00Z", {
+      status: "pr_created",
+      pullRequest: prUrl(12),
+      merge: okloomMerge(sha("b")),
+    }),
+    run("c", 3, "2026-12-10T00:02:00Z", { status: "pr_created", pullRequest: prUrl(13) }),
+    run("d", 4, "2026-12-10T00:03:00Z", { status: "pr_created", pullRequest: prUrl(14) }),
+  ];
+  const pullRequests = new Map([
+    [prUrl(11), pr(11, "MERGED", "2026-12-10T01:00:00Z", "2026-12-10T01:05:00Z", sha("a"))],
+    [prUrl(12), pr(12, "MERGED", "2026-12-10T01:00:00Z", "2026-12-10T01:05:00Z", sha("b"))],
+    [prUrl(13), pr(13, "MERGED", "2026-12-10T01:00:00Z", "2026-12-10T03:00:00Z", sha("c"))],
+    // 閉じた PR は分母に入れない
+    [prUrl(14), pr(14, "CLOSED", "2026-12-10T01:00:00Z", "2026-12-10T03:00:00Z")],
+  ]);
+  const commits: BaseCommit[] = [
+    { sha: sha("a"), message: "a (#11)" },
+    { sha: sha("b"), message: "b (#12)" },
+    { sha: sha("c"), message: "c (#13)" },
+    { sha: sha("d"), message: `Revert "a (#11)"\n\nThis reverts commit ${sha("a")}.` },
+  ];
+  const m = computeMetrics(input({ runs, pullRequests, commits }));
+  assert.deepEqual(m.pullRequests.reverts, {
+    all: { merged: 3, reverted: 1, rate: 1 / 3 },
+    okloom: { merged: 2, reverted: 1, rate: 0.5 },
+    human: { merged: 1, reverted: 0, rate: 0 },
+  });
+  assert.deepEqual(m.perPullRequest.find((p) => p.number === 11)?.revert, {
+    commit: sha("d"),
+    rule: "reverts_commit",
+  });
+  // マージした PR がなければ率は null
+  assert.equal(computeMetrics(input({})).pullRequests.reverts.all.rate, null);
+});
+
+test("PR の経過が無い PR の実行は、数えずに例外にする（GitHub を読み損ねたまま数えない）", () => {
+  const runs = [
+    run("a", 1, "2026-12-10T00:00:00Z", { status: "pr_created", pullRequest: prUrl(1) }),
+  ];
+  assert.throws(() => computeMetrics(input({ runs })), /PR の経過がありません/);
+});
+
+test("時間の書き方", () => {
+  assert.equal(formatDuration(null), "-");
+  assert.equal(formatDuration(42), "42 秒");
+  assert.equal(formatDuration(125), "2 分 5 秒");
+  assert.equal(formatDuration(3 * 3600 + 5 * 60), "3 時間 5 分");
+  assert.equal(formatDuration(26 * 3600), "1 日 2 時間");
+});
+
+test("表：結末・1 件あたり・リバート率・判断までの時間・Issue ごとを Markdown の表で書く", () => {
+  const runs = [
+    run("a", 1, "2026-12-10T00:00:00Z", {
+      status: "pr_created",
+      pullRequest: prUrl(11),
+      merge: okloomMerge(sha("a")),
+      attempts: [attempt(0.5, 0.25)],
+    }),
+    run("b", 2, "2026-12-10T00:01:00Z", { status: "needs_human" }),
+  ];
+  const pullRequests = new Map([
+    [prUrl(11), pr(11, "MERGED", "2026-12-10T01:00:00Z", "2026-12-10T01:05:00Z", sha("a"))],
+  ]);
+  const commits: BaseCommit[] = [
+    { sha: sha("a"), message: "a (#11)" },
+    { sha: sha("d"), message: "戻す\n\nReverts example/repo#11" },
+  ];
+  const text = formatMetricsTable(computeMetrics(input({ runs, pullRequests, commits })));
+  assert.match(text, /^# Okloom の指標（実行の開始: はじめ 〜 いま）/);
+  assert.match(text, /\| 自動マージ \| 1 \|/);
+  assert.match(text, /\| 人に回した（判断待ちを含む） \| 1 \|/);
+  assert.match(text, /\| 費用 \| 2 \| \$0\.88 \| \$0\.88 \| \$1\.00 \| \$1\.75 \|/);
+  assert.match(text, /\| Okloom（自動マージ） \| 100\.0%（1\/1） \|/);
+  assert.match(text, /\| 人 \| -（マージした PR なし） \|/);
+  assert.match(text, /- #11（Issue #1）: dddddddddddd（Reverts #番号）/);
+  assert.match(text, /\| Okloom が自動マージ \| 1 \| 5 分 0 秒 \|/);
+  assert.match(text, /\| #1 \| 自動マージ \| 1 \| 1 \| \$0\.75 \| 1 分 0 秒 \| #11 \|/);
+  assert.match(
+    text,
+    /\| #2 \| 人に回した（判断待ちを含む） \| 1 \| 1 \| \$1\.00 \| 1 分 0 秒 \| - \|/,
+  );
+});

@@ -30,6 +30,7 @@
  *       含まず衝突しなければ CLEAN、衝突すれば DIRTY。チェックは状態の ci に従う）
  *   gh pr edit <URL> --add-label <a,b>
  *   gh pr comment <URL> --body-file -
+ *     （number・url・createdAt・mergedAt・closedAt も返す。head とマージできるかを聞かれたときだけ origin を読む）
  *   gh pr merge <URL> --squash --match-head-commit <sha> --body-file -
  *     （origin の bare リポジトリで squash のコミットを作り、ベースのブランチを進める。本文の
  *       `Closes #<番号>` の Issue を閉じる。状態の raceBeforeMerge があれば、先にベースをそこへ進める）
@@ -87,6 +88,12 @@ export type FakeGhPullRequest = {
   /** pr view で読まれた回数（偽の CI のため） */
   views?: number;
   mergeCommit?: string;
+  /** 作った時刻（pr create が書く。指標のテストでは状態に直接書く） */
+  createdAt?: string;
+  /** マージした時刻（pr merge が書く） */
+  mergedAt?: string;
+  /** 閉じた時刻（マージしたときも入る） */
+  closedAt?: string;
 };
 
 /**
@@ -340,12 +347,20 @@ function handle(statePath: string): void {
   if (group === "pr" && command === "view") {
     const pr = findPullRequest(state, positional[0]);
     pr.views = (pr.views ?? 0) + 1;
-    const head = remoteRef(pr.head);
-    const base = remoteRef(pr.base);
     const prState = pr.state ?? "OPEN";
-    const mergeable = prState !== "OPEN" || mergedTree(base, head) !== null;
+    const fields = (one("--json") ?? fail("--json がありません")).split(",");
+    // origin の git を読むのは、head とマージできるかを聞かれたときだけ（指標のテストは origin を持たない）
+    const needsGit = fields.includes("headRefOid") || fields.includes("mergeStateStatus");
+    const head = needsGit ? remoteRef(pr.head) : "";
+    const mergeable =
+      !needsGit || prState !== "OPEN" || mergedTree(remoteRef(pr.base), head) !== null;
     const full: Record<string, unknown> = {
+      number: pr.number,
+      url: pr.url,
       state: prState,
+      createdAt: pr.createdAt ?? "2026-01-01T00:00:00Z",
+      mergedAt: pr.mergedAt ?? null,
+      closedAt: pr.closedAt ?? null,
       isDraft: false,
       labels: (pr.labels ?? []).map((name) => ({ id: `L_${name}`, name })),
       headRefOid: prState === "OPEN" ? head : pr.headCommit,
@@ -362,7 +377,6 @@ function handle(statePath: string): void {
       }),
       mergeCommit: pr.mergeCommit === undefined ? null : { oid: pr.mergeCommit },
     };
-    const fields = (one("--json") ?? fail("--json がありません")).split(",");
     process.stdout.write(
       `${JSON.stringify(Object.fromEntries(fields.map((field) => [field, full[field]])))}\n`,
     );
@@ -422,6 +436,8 @@ function handle(statePath: string): void {
     }
     pr.state = "MERGED";
     pr.mergeCommit = commit.stdout;
+    pr.mergedAt = new Date().toISOString();
+    pr.closedAt = pr.mergedAt;
     for (const match of pr.body.matchAll(/Closes #(\d+)/g)) {
       const issue = state.issues.find((i) => String(i.number) === match[1]);
       if (issue !== undefined) issue.state = "CLOSED";
@@ -514,6 +530,7 @@ function handle(statePath: string): void {
         headCommit: remote.stdout.split("\t")[0] ?? "",
         labels,
         url,
+        createdAt: new Date().toISOString(),
       },
     ];
     process.stdout.write(`${url}\n`);

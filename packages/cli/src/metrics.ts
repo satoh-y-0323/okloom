@@ -1,0 +1,707 @@
+/**
+ * `okloom metrics`：実行記録と GitHub から、自動マージの判断の良し悪しを測る指標を出す（docs/decisions.md「M2 #61」）。
+ *
+ * 数えるもの（期間は実行を始めた時刻 `startedAt` で区切る）：
+ * - 処理した Issue の数と結末（自動マージ・人がマージ・人に回した・人が閉じた・失敗・処理中）
+ * - 1 件あたりの費用・時間・試行の回数
+ * - Okloom の PR のうち、リバートされた割合（自動マージと人のマージに分けても出す）
+ * - PR ができてから、マージまたは人の判断（マージ・閉じる）までの時間。判断待ちの PR は、いままでの経過
+ *
+ * 読むもの：実行記録（records.ts の readRunRecords）、PR の経過（`gh pr view`）、ベースブランチの履歴
+ * （`git log`。リバートを見分ける）。数え方は `computeMetrics` が入力だけから決める（決定論。時刻も渡す）。
+ * 何も書き換えない（ベースブランチの fetch だけ行う。`--no-fetch` で止める）。
+ *
+ * リバートの見分け方（`findRevert`）：ベースブランチの履歴に、次のどれかに当たるコミットがあれば、その PR は
+ * リバートされたとする。GitHub の Revert ボタンで作った PR をマージしたときも、`git revert` を直接 push した
+ * ときも、ベースブランチにはこのどれかの形のコミットが残る。リバートをさらにリバートした（入れ直した）ときも、
+ * リバートされたとして数える（判断が一度は間違っていたことに変わりはない）。
+ * 1. 本文に `This reverts commit <sha>.`（`git revert` が書く）があり、<sha> が PR のマージのコミット
+ * 2. 本文の行頭に `Reverts <owner>/<repo>#<番号>` か `Reverts #<番号>`（GitHub の Revert ボタンの PR の本文）
+ * 3. 件名が `Revert "<PR のマージのコミットの件名>"` で始まる（本文を消したリバート）
+ */
+import { spawnSync } from "node:child_process";
+import { parseArgs } from "node:util";
+import type { Output } from "./cli.ts";
+import { GitHub, GitHubError, type PullRequestTimeline } from "./github.ts";
+import {
+  RUN_STATUSES,
+  type RunRecord,
+  type RunStatus,
+  readRunRecords,
+  runsDirOf,
+  totalCostUsd,
+} from "./records.ts";
+
+/** JSON の出力の版。形を変えたら上げる */
+export const METRICS_VERSION = 1;
+
+/**
+ * Issue の結末。期間の中の、その Issue の最後の実行で決める。
+ * auto_merged：Okloom が自動マージした。human_merged：人に回した PR（または自動マージを止めた PR）を人がマージした。
+ * escalated：人に回した（Issue を人に回した、または PR が開いたまま人の判断を待っている）。
+ * rejected：PR を人がマージせずに閉じた。failed：ランナーが失敗した、または claude が環境のせいで動かず戻した。
+ * in_progress：実行中
+ */
+export const ISSUE_OUTCOMES = [
+  "auto_merged",
+  "human_merged",
+  "escalated",
+  "rejected",
+  "failed",
+  "in_progress",
+] as const;
+export type IssueOutcome = (typeof ISSUE_OUTCOMES)[number];
+
+export const OUTCOME_LABELS: Readonly<Record<IssueOutcome, string>> = {
+  auto_merged: "自動マージ",
+  human_merged: "人が承認してマージ",
+  escalated: "人に回した（判断待ちを含む）",
+  rejected: "人が閉じた（マージしない）",
+  failed: "失敗",
+  in_progress: "処理中",
+};
+
+/** リバートを見分けた規則（上の 1・2・3） */
+export const REVERT_RULES = ["reverts_commit", "reverts_pull_request", "revert_subject"] as const;
+export type RevertRule = (typeof REVERT_RULES)[number];
+
+export type Period = {
+  /** この時刻以後に始めた実行を数える。null なら制限しない */
+  readonly since: Date | null;
+  /** この時刻より前に始めた実行を数える。null なら制限しない */
+  readonly until: Date | null;
+};
+
+/** ベースブランチの 1 コミット（古い順に渡す） */
+export type BaseCommit = {
+  readonly sha: string;
+  /** コミットのメッセージ全体（件名と本文） */
+  readonly message: string;
+};
+
+export type RevertEvidence = {
+  /** リバートしたコミット */
+  readonly commit: string;
+  readonly rule: RevertRule;
+};
+
+export type MetricsInput = {
+  readonly runs: readonly RunRecord[];
+  /** Okloom の PR の経過。キーは PR の URL。期間の中の実行が作った PR はすべて入っていること */
+  readonly pullRequests: ReadonlyMap<string, PullRequestTimeline>;
+  /** ベースブランチの履歴（古い順） */
+  readonly commits: readonly BaseCommit[];
+  readonly period: Period;
+  readonly now: Date;
+};
+
+/** 数の要約。件数が 0 なら null */
+export type Stats = {
+  readonly count: number;
+  readonly total: number | null;
+  readonly mean: number | null;
+  readonly median: number | null;
+  readonly max: number | null;
+};
+
+export type Rate = {
+  /** マージした PR の数（分母） */
+  readonly merged: number;
+  readonly reverted: number;
+  /** reverted / merged。マージした PR がなければ null */
+  readonly rate: number | null;
+};
+
+export type IssueMetrics = {
+  readonly issue: number;
+  readonly title: string;
+  readonly url: string;
+  readonly outcome: IssueOutcome;
+  readonly runs: number;
+  readonly attempts: number;
+  readonly costUsd: number;
+  /** 終わった実行の時間の合計。実行中の実行は数えない */
+  readonly durationSeconds: number;
+  readonly pullRequests: readonly string[];
+};
+
+/** okloom：Okloom が自動マージした。human：人がマージした・閉じた。null：判断待ち */
+export type Decider = "okloom" | "human";
+
+export type PullRequestMetrics = {
+  readonly url: string;
+  readonly number: number;
+  readonly issue: number;
+  readonly runId: string;
+  readonly state: PullRequestTimeline["state"];
+  readonly decidedBy: Decider | null;
+  readonly createdAt: string;
+  /** マージ・閉じた時刻。開いていれば null */
+  readonly decidedAt: string | null;
+  /** 作ってから判断までの秒数。開いていれば、いま（now）までの経過 */
+  readonly waitSeconds: number;
+  readonly mergeCommit: string | null;
+  /** マージした PR がリバートされていれば、その証拠 */
+  readonly revert: RevertEvidence | null;
+};
+
+export type Metrics = {
+  readonly version: typeof METRICS_VERSION;
+  readonly generatedAt: string;
+  readonly period: { readonly since: string | null; readonly until: string | null };
+  readonly runs: {
+    readonly total: number;
+    readonly byStatus: Readonly<Record<RunStatus, number>>;
+    /** okloom retry でやり直した実行 */
+    readonly retries: number;
+    /** Issue を隔離した実行 */
+    readonly quarantined: number;
+  };
+  readonly issues: {
+    readonly total: number;
+    readonly outcomes: Readonly<Record<IssueOutcome, number>>;
+    /** 1 件あたり（Issue ごとの、期間の中の実行すべての合計） */
+    readonly costUsd: Stats;
+    readonly durationSeconds: Stats;
+    readonly attempts: Stats;
+  };
+  readonly pullRequests: {
+    readonly total: number;
+    readonly reverts: {
+      readonly all: Rate;
+      readonly okloom: Rate;
+      readonly human: Rate;
+    };
+    /** PR ができてから判断までの秒数 */
+    readonly decisionSeconds: {
+      readonly okloom: Stats;
+      readonly human: Stats;
+      /** 判断待ち（開いている PR の、いままでの経過） */
+      readonly pending: Stats;
+    };
+  };
+  readonly perIssue: readonly IssueMetrics[];
+  readonly perPullRequest: readonly PullRequestMetrics[];
+};
+
+// ---- 数え方（決定論） ----
+
+export function statsOf(values: readonly number[]): Stats {
+  if (values.length === 0) {
+    return { count: 0, total: null, mean: null, median: null, max: null };
+  }
+  const sorted = [...values].sort((a, b) => a - b);
+  const total = sorted.reduce((sum, v) => sum + v, 0);
+  const mid = Math.floor(sorted.length / 2);
+  const median =
+    sorted.length % 2 === 1
+      ? (sorted[mid] as number)
+      : ((sorted[mid - 1] as number) + (sorted[mid] as number)) / 2;
+  return {
+    count: sorted.length,
+    total,
+    mean: total / sorted.length,
+    median,
+    max: sorted[sorted.length - 1] as number,
+  };
+}
+
+function rateOf(prs: readonly PullRequestMetrics[]): Rate {
+  const merged = prs.filter((pr) => pr.state === "MERGED");
+  const reverted = merged.filter((pr) => pr.revert !== null).length;
+  return {
+    merged: merged.length,
+    reverted,
+    rate: merged.length === 0 ? null : reverted / merged.length,
+  };
+}
+
+export function inPeriod(startedAt: string, period: Period): boolean {
+  const time = Date.parse(startedAt);
+  return (
+    (period.since === null || time >= period.since.getTime()) &&
+    (period.until === null || time < period.until.getTime())
+  );
+}
+
+/** PR の URL（`https://<host>/<owner>/<repo>/pull/<番号>`）から、リポジトリと番号を読む */
+function pullRequestRef(url: string): { repo: string | null; number: number } | null {
+  const match = /\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/.exec(url);
+  if (match === null) return null;
+  return { repo: `${match[1]}/${match[2]}`.toLowerCase(), number: Number(match[3]) };
+}
+
+const subjectOf = (message: string): string => message.split("\n", 1)[0]?.trim() ?? "";
+
+/**
+ * マージした PR をリバートしたコミットを、ベースブランチの履歴（古い順）から探す。最初に当たったものを返す。
+ * mergeCommit が null（マージしていない）なら探さない
+ */
+export function findRevert(
+  pr: { readonly url: string; readonly mergeCommit: string | null },
+  commits: readonly BaseCommit[],
+): RevertEvidence | null {
+  const { mergeCommit } = pr;
+  if (mergeCommit === null) return null;
+  const ref = pullRequestRef(pr.url);
+  const merged = commits.find((c) => c.sha === mergeCommit);
+  const mergedSubject = merged === undefined ? null : subjectOf(merged.message);
+  for (const commit of commits) {
+    if (commit.sha === mergeCommit) continue;
+    for (const match of commit.message.matchAll(/This reverts commit ([0-9a-f]{7,40})\b/gi)) {
+      const sha = (match[1] ?? "").toLowerCase();
+      if (mergeCommit.toLowerCase().startsWith(sha)) {
+        return { commit: commit.sha, rule: "reverts_commit" };
+      }
+    }
+    if (ref !== null) {
+      for (const match of commit.message.matchAll(/^Reverts (?:([\w.-]+\/[\w.-]+))?#(\d+)\b/gim)) {
+        const repo = match[1]?.toLowerCase();
+        if (Number(match[2]) === ref.number && (repo === undefined || repo === ref.repo)) {
+          return { commit: commit.sha, rule: "reverts_pull_request" };
+        }
+      }
+    }
+    if (
+      mergedSubject !== null &&
+      subjectOf(commit.message).startsWith(`Revert "${mergedSubject}"`)
+    ) {
+      return { commit: commit.sha, rule: "revert_subject" };
+    }
+  }
+  return null;
+}
+
+function outcomeOf(
+  run: RunRecord,
+  pullRequests: ReadonlyMap<string, PullRequestTimeline>,
+): IssueOutcome {
+  switch (run.status) {
+    case "running":
+      return "in_progress";
+    case "failed":
+    case "returned":
+      return "failed";
+    case "needs_human":
+      return "escalated";
+    case "pr_created": {
+      const pr = run.pullRequest === null ? undefined : pullRequests.get(run.pullRequest);
+      if (pr === undefined) {
+        throw new Error(`PR の経過がありません: ${run.pullRequest ?? "(なし)"}（${run.runId}）`);
+      }
+      if (pr.state === "MERGED") return mergedByOkloom(run) ? "auto_merged" : "human_merged";
+      return pr.state === "CLOSED" ? "rejected" : "escalated";
+    }
+  }
+}
+
+/** Okloom の自動マージがマージした（merge.ts がマージのコミットを残した） */
+const mergedByOkloom = (run: RunRecord): boolean => (run.merge?.mergeCommit ?? null) !== null;
+
+const secondsBetween = (from: string, to: string | Date): number =>
+  Math.max(
+    0,
+    Math.round(((to instanceof Date ? to.getTime() : Date.parse(to)) - Date.parse(from)) / 1000),
+  );
+
+/** 指標を数える。runs は期間で絞る前のものでよい（ここで絞る） */
+export function computeMetrics(input: MetricsInput): Metrics {
+  const runs = input.runs
+    .filter((run) => inPeriod(run.startedAt, input.period))
+    .sort(
+      (a, b) =>
+        Date.parse(a.startedAt) - Date.parse(b.startedAt) ||
+        (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0),
+    );
+
+  const byStatus = Object.fromEntries(RUN_STATUSES.map((s) => [s, 0])) as Record<RunStatus, number>;
+  for (const run of runs) byStatus[run.status] += 1;
+
+  // Issue ごと（URL で分ける。同じリポジトリのほかのプロジェクトの Issue も番号は共通）
+  const byIssue = new Map<string, RunRecord[]>();
+  for (const run of runs) {
+    byIssue.set(run.issue.url, [...(byIssue.get(run.issue.url) ?? []), run]);
+  }
+  const perIssue: IssueMetrics[] = [...byIssue.values()].map((issueRuns) => {
+    const last = issueRuns[issueRuns.length - 1] as RunRecord;
+    return {
+      issue: last.issue.number,
+      title: last.issue.title,
+      url: last.issue.url,
+      outcome: outcomeOf(last, input.pullRequests),
+      runs: issueRuns.length,
+      attempts: issueRuns.reduce((sum, r) => sum + r.attempts.length, 0),
+      costUsd: issueRuns.reduce((sum, r) => sum + totalCostUsd(r.attempts), 0),
+      durationSeconds: Math.round(
+        issueRuns.reduce((sum, r) => sum + (r.durationMs ?? 0), 0) / 1000,
+      ),
+      pullRequests: issueRuns.flatMap((r) => (r.pullRequest === null ? [] : [r.pullRequest])),
+    };
+  });
+  perIssue.sort((a, b) => a.issue - b.issue || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
+
+  const outcomes = Object.fromEntries(ISSUE_OUTCOMES.map((o) => [o, 0])) as Record<
+    IssueOutcome,
+    number
+  >;
+  for (const issue of perIssue) outcomes[issue.outcome] += 1;
+
+  // PR ごと（同じ PR を指す実行が複数あれば、最後の実行で数える）
+  const prRuns = new Map<string, RunRecord>();
+  for (const run of runs) if (run.pullRequest !== null) prRuns.set(run.pullRequest, run);
+  const perPullRequest: PullRequestMetrics[] = [...prRuns.entries()].map(([url, run]) => {
+    const pr = input.pullRequests.get(url);
+    if (pr === undefined) throw new Error(`PR の経過がありません: ${url}（${run.runId}）`);
+    const decidedAt =
+      pr.state === "MERGED" ? pr.mergedAt : pr.state === "CLOSED" ? pr.closedAt : null;
+    const decidedBy: Decider | null =
+      pr.state === "OPEN"
+        ? null
+        : pr.state === "MERGED" && mergedByOkloom(run)
+          ? "okloom"
+          : "human";
+    const mergeCommit =
+      pr.state === "MERGED" ? (pr.mergeCommit ?? run.merge?.mergeCommit ?? null) : null;
+    return {
+      url,
+      number: pr.number,
+      issue: run.issue.number,
+      runId: run.runId,
+      state: pr.state,
+      decidedBy,
+      createdAt: pr.createdAt,
+      decidedAt,
+      waitSeconds: secondsBetween(pr.createdAt, decidedAt ?? input.now),
+      mergeCommit,
+      revert: findRevert({ url, mergeCommit }, input.commits),
+    };
+  });
+  perPullRequest.sort((a, b) => a.number - b.number || (a.url < b.url ? -1 : 1));
+
+  const waits = (filter: (pr: PullRequestMetrics) => boolean): Stats =>
+    statsOf(perPullRequest.filter(filter).map((pr) => pr.waitSeconds));
+
+  return {
+    version: METRICS_VERSION,
+    generatedAt: input.now.toISOString(),
+    period: {
+      since: input.period.since?.toISOString() ?? null,
+      until: input.period.until?.toISOString() ?? null,
+    },
+    runs: {
+      total: runs.length,
+      byStatus,
+      retries: runs.filter((r) => r.retryOf !== null).length,
+      quarantined: runs.filter((r) => r.quarantined).length,
+    },
+    issues: {
+      total: perIssue.length,
+      outcomes,
+      costUsd: statsOf(perIssue.map((i) => i.costUsd)),
+      durationSeconds: statsOf(perIssue.map((i) => i.durationSeconds)),
+      attempts: statsOf(perIssue.map((i) => i.attempts)),
+    },
+    pullRequests: {
+      total: perPullRequest.length,
+      reverts: {
+        all: rateOf(perPullRequest),
+        okloom: rateOf(perPullRequest.filter((pr) => pr.decidedBy === "okloom")),
+        human: rateOf(perPullRequest.filter((pr) => pr.decidedBy === "human")),
+      },
+      decisionSeconds: {
+        okloom: waits((pr) => pr.decidedBy === "okloom"),
+        human: waits((pr) => pr.decidedBy === "human"),
+        pending: waits((pr) => pr.decidedBy === null),
+      },
+    },
+    perIssue,
+    perPullRequest,
+  };
+}
+
+// ---- 表（人が読む。Markdown の表） ----
+
+const usd = (value: number | null): string => (value === null ? "-" : `$${value.toFixed(2)}`);
+const count = (value: number | null): string =>
+  value === null ? "-" : Number.isInteger(value) ? String(value) : value.toFixed(1);
+
+/** 秒を「1 時間 5 分」「42 秒」のように書く */
+export function formatDuration(seconds: number | null): string {
+  if (seconds === null) return "-";
+  const s = Math.round(seconds);
+  if (s < 60) return `${s} 秒`;
+  const minutes = Math.floor(s / 60);
+  if (minutes < 60) return `${minutes} 分 ${s % 60} 秒`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 時間 ${minutes % 60} 分`;
+  return `${Math.floor(hours / 24)} 日 ${hours % 24} 時間`;
+}
+
+const rateText = ({ merged, reverted, rate }: Rate): string =>
+  rate === null
+    ? "-（マージした PR なし）"
+    : `${(rate * 100).toFixed(1)}%（${reverted}/${merged}）`;
+
+function statsRow(label: string, stats: Stats, format: (v: number | null) => string): string {
+  return `| ${label} | ${stats.count} | ${format(stats.mean)} | ${format(stats.median)} | ${format(stats.max)} | ${format(stats.total)} |`;
+}
+
+const RULE_LABELS: Readonly<Record<RevertRule, string>> = {
+  reverts_commit: "This reverts commit",
+  reverts_pull_request: "Reverts #番号",
+  revert_subject: 'Revert "件名"',
+};
+
+export function formatMetricsTable(m: Metrics): string {
+  const lines: string[] = [];
+  const period = `${m.period.since ?? "はじめ"} 〜 ${m.period.until ?? "いま"}`;
+  lines.push(`# Okloom の指標（実行の開始: ${period}）`, "");
+  lines.push(
+    `実行 ${m.runs.total} 回（${RUN_STATUSES.map((s) => `${s} ${m.runs.byStatus[s]}`).join("、")}。` +
+      `やり直し ${m.runs.retries}、隔離 ${m.runs.quarantined}）`,
+    "",
+  );
+  lines.push(`## 処理した Issue（${m.issues.total} 件）`, "", "| 結末 | 件数 |", "|---|---:|");
+  for (const outcome of ISSUE_OUTCOMES) {
+    lines.push(`| ${OUTCOME_LABELS[outcome]} | ${m.issues.outcomes[outcome]} |`);
+  }
+  lines.push(
+    "",
+    "## 1 件あたり",
+    "",
+    "| | 件数 | 平均 | 中央値 | 最大 | 合計 |",
+    "|---|---:|---:|---:|---:|---:|",
+  );
+  lines.push(statsRow("費用", m.issues.costUsd, usd));
+  lines.push(statsRow("時間", m.issues.durationSeconds, formatDuration));
+  lines.push(statsRow("試行の回数", m.issues.attempts, count));
+  const { reverts, decisionSeconds } = m.pullRequests;
+  lines.push(
+    "",
+    `## リバート率（Okloom の PR ${m.pullRequests.total} 件）`,
+    "",
+    "| マージした人 | リバート率 |",
+    "|---|---:|",
+  );
+  lines.push(`| すべて | ${rateText(reverts.all)} |`);
+  lines.push(`| Okloom（自動マージ） | ${rateText(reverts.okloom)} |`);
+  lines.push(`| 人 | ${rateText(reverts.human)} |`);
+  const reverted = m.perPullRequest.filter((pr) => pr.revert !== null);
+  if (reverted.length > 0) {
+    lines.push("", "リバートされた PR:", "");
+    for (const pr of reverted) {
+      lines.push(
+        `- #${pr.number}（Issue #${pr.issue}）: ${pr.revert?.commit.slice(0, 12)}（${RULE_LABELS[pr.revert?.rule ?? "reverts_commit"]}）`,
+      );
+    }
+  }
+  lines.push(
+    "",
+    "## PR ができてから判断まで",
+    "",
+    "| 判断 | 件数 | 平均 | 中央値 | 最大 | 合計 |",
+    "|---|---:|---:|---:|---:|---:|",
+  );
+  lines.push(statsRow("Okloom が自動マージ", decisionSeconds.okloom, formatDuration));
+  lines.push(statsRow("人がマージ・閉じた", decisionSeconds.human, formatDuration));
+  lines.push(statsRow("判断待ち（いままでの経過）", decisionSeconds.pending, formatDuration));
+  if (m.perIssue.length > 0) {
+    lines.push(
+      "",
+      "## Issue ごと",
+      "",
+      "| Issue | 結末 | 実行 | 試行 | 費用 | 時間 | PR |",
+      "|---:|---|---:|---:|---:|---:|---|",
+    );
+    for (const issue of m.perIssue) {
+      const prs = issue.pullRequests
+        .map((url) => `#${pullRequestRef(url)?.number ?? url}`)
+        .join(" ");
+      lines.push(
+        `| #${issue.issue} | ${OUTCOME_LABELS[issue.outcome]} | ${issue.runs} | ${issue.attempts} | ${usd(issue.costUsd)} | ${formatDuration(issue.durationSeconds)} | ${prs || "-"} |`,
+      );
+    }
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+// ---- コマンド ----
+
+export const METRICS_HELP = `使い方: okloom metrics [オプション]
+
+実行記録（git の共通ディレクトリの下の okloom/runs/）と GitHub から、指標を出す：処理した Issue の数と結末、
+1 件あたりの費用・時間・試行の回数、Okloom の PR のリバート率、PR ができてから判断（マージ・閉じる）までの時間。
+期間は実行を始めた時刻で区切る。リバートは、ベースブランチの履歴の \`This reverts commit <sha>\`・
+\`Reverts <owner>/<repo>#<番号>\`・\`Revert "<件名>"\` で見分ける（docs/decisions.md「M2 #61」）。
+実行記録・PR・Issue は書き換えない。
+
+終了コード: 0 = 出した、1 = 出せなかった（GitHub や git の失敗、引数の誤り）
+
+オプション:
+  --since <時刻>   この時刻以後に始めた実行を数える（例: 2026-12-01、2026-12-01T09:00:00+09:00。
+                   日付だけなら UTC の 0 時）
+  --until <時刻>   この時刻より前に始めた実行を数える
+  --json           表の代わりに JSON（機械が読む形）を出す
+  --repo <o/r>     PR を読むリポジトリ（既定: gh がいまのリポジトリから決める）
+  --no-fetch       リバートを探す前に、ベースブランチを fetch しない（手元の origin/<ブランチ> を読む）
+  -h, --help       この説明を表示する
+
+環境変数:
+  OKLOOM_GH        gh の代わりに起動するコマンド
+`;
+
+function parseTime(value: string | undefined, name: string): Date | null {
+  if (value === undefined) return null;
+  const time = Date.parse(value);
+  if (Number.isNaN(time)) throw new Error(`--${name} が時刻として読めません: ${value}`);
+  return new Date(time);
+}
+
+function git(args: readonly string[], cwd: string): { ok: boolean; out: string } {
+  const result = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+    maxBuffer: 256 * 1024 * 1024,
+  });
+  if (result.error !== undefined) {
+    return { ok: false, out: `git を起動できません: ${result.error.message}` };
+  }
+  return {
+    ok: result.status === 0,
+    out: result.status === 0 ? result.stdout : (result.stderr || result.stdout).trim(),
+  };
+}
+
+/**
+ * ベースブランチの履歴を古い順に読む。origin のブランチ（fetch した後）があればそれを、なければ手元のブランチを読む。
+ * 読めなければ理由を返す
+ */
+export function readBaseCommits(
+  cwd: string,
+  branch: string,
+  fetch: boolean,
+): { commits: BaseCommit[]; warning: string | null } {
+  let warning: string | null = null;
+  if (fetch) {
+    const fetched = git(["fetch", "--quiet", "origin", branch], cwd);
+    if (!fetched.ok) {
+      warning = `origin の ${branch} を fetch できません（手元の記録で数えます）: ${fetched.out}`;
+    }
+  }
+  const ref = [`refs/remotes/origin/${branch}`, `refs/heads/${branch}`].find(
+    (candidate) => git(["rev-parse", "--verify", "--quiet", candidate], cwd).ok,
+  );
+  if (ref === undefined) {
+    return {
+      commits: [],
+      warning: `ベースブランチ ${branch} が手元にありません。リバートを数えません`,
+    };
+  }
+  const log = git(["log", "--reverse", "--format=%H%x00%B%x1e", ref], cwd);
+  if (!log.ok) {
+    return { commits: [], warning: `${ref} の履歴を読めません: ${log.out}` };
+  }
+  const commits = log.out
+    .split("\x1e")
+    .map((entry) => entry.replace(/^\n/, ""))
+    .filter((entry) => entry.includes("\0"))
+    .map((entry) => {
+      const [sha = "", message = ""] = entry.split("\0");
+      return { sha: sha.trim(), message: message.trimEnd() };
+    });
+  return { commits, warning };
+}
+
+/** `okloom metrics` の入口。終了コードを返す */
+export function metricsCommand(
+  args: readonly string[],
+  output: Output,
+  cwd: string = process.cwd(),
+  now: Date = new Date(),
+): number {
+  let values: {
+    since?: string;
+    until?: string;
+    json?: boolean;
+    repo?: string;
+    "no-fetch"?: boolean;
+    help?: boolean;
+  };
+  let period: Period;
+  try {
+    ({ values } = parseArgs({
+      args: [...args],
+      options: {
+        since: { type: "string" },
+        until: { type: "string" },
+        json: { type: "boolean" },
+        repo: { type: "string" },
+        "no-fetch": { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+      strict: true,
+      allowPositionals: false,
+    }));
+    if (values.help === true) {
+      output.stdout(METRICS_HELP);
+      return 0;
+    }
+    period = { since: parseTime(values.since, "since"), until: parseTime(values.until, "until") };
+  } catch (error) {
+    output.stderr(
+      `okloom metrics: ${error instanceof Error ? error.message : String(error)}\n\n${METRICS_HELP}`,
+    );
+    return 1;
+  }
+
+  let runsDir: string;
+  try {
+    runsDir = runsDirOf(cwd);
+  } catch (error) {
+    output.stderr(`okloom metrics: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+  const { runs: loaded, skipped } = readRunRecords(runsDir);
+  for (const s of skipped) {
+    output.stderr(
+      `読み飛ばしました: ${s.runId}/${s.file}${s.line === null ? "" : `:${s.line}`}: ${s.reason}\n`,
+    );
+  }
+  const runs = loaded.map((l) => l.run).filter((run) => inPeriod(run.startedAt, period));
+
+  const github = new GitHub({ cwd, repo: values.repo });
+  const pullRequests = new Map<string, PullRequestTimeline>();
+  try {
+    for (const run of runs) {
+      if (run.pullRequest !== null && !pullRequests.has(run.pullRequest)) {
+        pullRequests.set(run.pullRequest, github.pullRequestTimeline(run.pullRequest));
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof GitHubError)) throw error;
+    output.stderr(`okloom metrics: PR の経過を読めません: ${error.message}\n`);
+    return 1;
+  }
+
+  // リバートは、マージした PR のある実行のベースブランチの履歴から探す
+  const bases = new Set(
+    runs
+      .filter(
+        (run) => run.pullRequest !== null && pullRequests.get(run.pullRequest)?.state === "MERGED",
+      )
+      .map((run) => run.base.branch),
+  );
+  const commits: BaseCommit[] = [];
+  for (const branch of [...bases].sort()) {
+    const read = readBaseCommits(cwd, branch, values["no-fetch"] !== true);
+    if (read.warning !== null) output.stderr(`okloom metrics: ${read.warning}\n`);
+    commits.push(...read.commits);
+  }
+
+  const metrics = computeMetrics({ runs, pullRequests, commits, period, now });
+  output.stdout(
+    values.json === true ? `${JSON.stringify(metrics, null, 2)}\n` : formatMetricsTable(metrics),
+  );
+  return 0;
+}

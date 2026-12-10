@@ -327,6 +327,38 @@ export class GitHub {
     };
   }
 
+  /** PR を作った時刻とマージ・閉じた時刻（指標。metrics.ts） */
+  pullRequestTimeline(pr: string): PullRequestTimeline {
+    const raw = this.#json(
+      ["pr", "view", pr, "--json", "number,url,state,createdAt,mergedAt,closedAt,mergeCommit"],
+      "gh pr view",
+    ) as Record<string, unknown>;
+    const { number, url, state, createdAt, mergedAt, closedAt } = raw;
+    const time = (value: unknown): string | null =>
+      typeof value === "string" && value !== "" && !Number.isNaN(Date.parse(value)) ? value : null;
+    const created = time(createdAt);
+    if (
+      typeof number !== "number" ||
+      typeof url !== "string" ||
+      (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") ||
+      created === null
+    ) {
+      throw new GitHubError(
+        `gh pr view の出力に、number・url・state・createdAt の足りないものがあります（${pr}）`,
+      );
+    }
+    const mergeCommit = raw.mergeCommit as { oid?: unknown } | null | undefined;
+    return {
+      number,
+      url,
+      state,
+      createdAt: created,
+      mergedAt: time(mergedAt),
+      closedAt: time(closedAt),
+      mergeCommit: typeof mergeCommit?.oid === "string" ? mergeCommit.oid : null,
+    };
+  }
+
   addPullRequestLabels(pr: string, labels: readonly string[]): void {
     this.#gh(["pr", "edit", pr, "--add-label", labels.join(",")]);
   }
@@ -437,6 +469,20 @@ export type PullRequestView = {
   /** head のコミットに付いたチェック（GitHub Actions の CheckRun と、外部の StatusContext） */
   readonly checks: readonly PullRequestCheck[];
   /** マージ済みなら、ベースブランチにできたコミット */
+  readonly mergeCommit: string | null;
+};
+
+/** PR の経過（指標が読む） */
+export type PullRequestTimeline = {
+  readonly number: number;
+  readonly url: string;
+  readonly state: "OPEN" | "CLOSED" | "MERGED";
+  readonly createdAt: string;
+  /** マージした時刻。マージしていなければ null */
+  readonly mergedAt: string | null;
+  /** 閉じた時刻（マージしたときも入る）。開いていれば null */
+  readonly closedAt: string | null;
+  /** マージでベースブランチにできたコミット。マージしていなければ null */
   readonly mergeCommit: string | null;
 };
 

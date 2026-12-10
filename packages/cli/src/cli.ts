@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { cleanCommand } from "./clean.ts";
+import { metricsCommand } from "./metrics.ts";
 import { checkNodeVersion } from "./node-version.ts";
 import { retryCommand, runCommand } from "./run.ts";
 
@@ -14,6 +15,7 @@ const HELP = `使い方: okloom <コマンド>
   run            Issue を 1 件取り込み、worktree で作業役を起動する
   retry <実行ID> 実行記録の Issue を、ベースの最新からやり直す
   clean          終わった実行の worktree を片付ける
+  metrics        実行記録と GitHub から指標（結末・費用・リバート率・判断までの時間）を出す
 
 各コマンドの説明は okloom <コマンド> --help で表示する。
 
@@ -69,6 +71,9 @@ export function run(
   }
   if (first === "clean") {
     return cleanCommand(args.slice(1), output);
+  }
+  if (first === "metrics") {
+    return metricsCommand(args.slice(1), output);
   }
   output.stderr(`okloom: 不明なコマンドです: ${first}\n\n${HELP}`);
   return 1;

@@ -46,6 +46,16 @@ test("retry と clean の使い方を表示する", async () => {
   assert.match(clean.stdout, /使い方: okloom clean/);
 });
 
+test("metrics の使い方を表示し、読めない期間は失敗する", () => {
+  assert.match(capture(["--help"]).stdout, /metrics/);
+  const help = capture(["metrics", "--help"]);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /使い方: okloom metrics/);
+  const bad = capture(["metrics", "--until", "not-a-time"]);
+  assert.equal(bad.code, 1);
+  assert.match(bad.stderr, /--until が時刻として読めません/);
+});
+
 test("retry は実行 ID を 1 つ求める", async () => {
   for (const args of [["retry"], ["retry", "a", "b"]]) {
     const result = capture(args);
