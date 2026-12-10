@@ -10,6 +10,8 @@
  * 4. setup → 5. check → 6. e2e：設定のコマンドを、プロジェクトのディレクトリで shell を通して順に動かす
  * 7. evidence：E2E が作った証拠を集め、1 つもなければ不合格
  *
+ * コマンドの出力は UTF-8 として読み、Windows では UTF-8 として読めない行を OS の既定の文字コードで読み直す
+ * （output-encoding.ts）。
  * 結果・コマンドの出力・証拠は、呼ぶ側が渡した出力先のディレクトリ（実行記録の置き場所）に書く。
  * 使い方の誤り（出力先が空でないなど）は例外を投げ、それ以外の失敗は例外ではなく結果で返す。
  */
@@ -37,6 +39,7 @@ import {
   REPO_PROTECTED_PATHS,
   readConfigAtRef,
 } from "./config.ts";
+import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 
 /** コマンドを動かす段 */
 export type CommandStage = "setup" | "check" | "e2e";
@@ -75,6 +78,12 @@ export type GateOptions = {
   readonly timeoutMs?: { readonly setup?: number; readonly check?: number; readonly e2e?: number };
   /** コマンドに渡す環境変数。省略時は process.env */
   readonly env?: NodeJS.ProcessEnv;
+  /**
+   * コマンドの出力のうち、UTF-8 として読めない行を読み直す文字コード（WHATWG Encoding の名前。
+   * 例：`shift_jis`）。null なら読み直さない。省略時は Windows では ANSI コードページ
+   * （日本語の Windows なら `shift_jis`）、それ以外の OS では null（output-encoding.ts）
+   */
+  readonly outputEncoding?: string | null;
 };
 
 /** 1 つのコマンドの時間の上限の既定値（10 分） */
@@ -211,6 +220,7 @@ function execute(
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
   logPath: string,
+  outputEncoding: string | null,
 ): Promise<Exit> {
   return new Promise((resolvePromise) => {
     const log = createWriteStream(logPath);
@@ -226,12 +236,17 @@ function execute(
       detached: process.platform !== "win32",
       windowsHide: true,
     });
-    const onData = (chunk: string): void => {
-      log.write(chunk);
-      output = tail(output + chunk);
+    const append = (text: string): void => {
+      if (text === "") return;
+      log.write(text);
+      output = tail(output + text);
     };
-    child.stdout.setEncoding("utf8").on("data", onData);
-    child.stderr.setEncoding("utf8").on("data", onData);
+    // 標準出力と標準エラーは、それぞれ別に文字列にする（文字の途中で混ざらないように）
+    const decoders = [child.stdout, child.stderr].map((stream) => {
+      const decoder = createOutputDecoder(outputEncoding);
+      stream.on("data", (chunk: Buffer) => append(decoder.write(chunk)));
+      return decoder;
+    });
 
     let killTimer: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
@@ -246,6 +261,7 @@ function execute(
     child.on("close", (exitCode, signal) => {
       clearTimeout(timer);
       clearTimeout(killTimer);
+      for (const decoder of decoders) append(decoder.end());
       log.end(() => resolvePromise({ exitCode, signal, timedOut, spawnError, outputTail: output }));
     });
   });
@@ -291,6 +307,10 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   prepareOutDir(outDir, worktreeDir);
   const projectAbs = resolve(worktreeDir, options.projectDir);
   const env = options.env ?? process.env;
+  const outputEncoding =
+    options.outputEncoding === undefined ? systemFallbackEncoding() : options.outputEncoding;
+  // 文字コードの名前の誤りは、コマンドを動かす前に使い方の誤りとして例外にする
+  if (outputEncoding !== null) new TextDecoder(outputEncoding);
 
   const passedStages: GateStage[] = [];
   const commands: CommandRun[] = [];
@@ -412,7 +432,14 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     for (const [index, command] of list.entries()) {
       const logFile = `logs/${stage}-${index + 1}.log`;
       const begin = Date.now();
-      const exit = await execute(command, projectAbs, env, timeoutMs, join(outDir, logFile));
+      const exit = await execute(
+        command,
+        projectAbs,
+        env,
+        timeoutMs,
+        join(outDir, logFile),
+        outputEncoding,
+      );
       commands.push({
         stage,
         command,
