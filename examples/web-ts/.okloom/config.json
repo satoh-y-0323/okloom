@@ -1,12 +1,23 @@
 {
   "version": 1,
-  "setup": ["npm ci", "npm run e2e:install"],
+  "setup": [
+    "npm ci",
+    "npm run e2e:install"
+  ],
   "check": {
-    "commands": ["npm run check"]
+    "commands": [
+      "npm run check"
+    ]
   },
   "e2e": {
-    "commands": ["npm run e2e", "npm run screenshot"],
-    "evidence": ["screenshots/", "test-results/"]
+    "commands": [
+      "npm run e2e",
+      "npm run screenshot"
+    ],
+    "evidence": [
+      "screenshots/",
+      "test-results/"
+    ]
   },
   "protectedPaths": [
     "e2e/",
@@ -16,10 +27,16 @@
     "tsconfig.json",
     "biome.json"
   ],
-  "issueLabels": ["okloom", "example:web-ts"],
+  "issueLabels": [
+    "okloom",
+    "example:web-ts"
+  ],
   "maxFailures": 3,
   "approval": {
     "maxChangedFiles": 10,
-    "maxChangedLines": 300
+    "maxChangedLines": 300,
+    "escalatePaths": [
+      "src/tasks.ts"
+    ]
   }
 }
