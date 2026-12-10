@@ -1,6 +1,6 @@
 # Okloom アーキテクチャ
 
-最終更新：2026-12-10
+最終更新：2026-12-11
 構成図の正本：[architecture.png](architecture.png)（この文書は構成図に合わせて書く）
 
 ## 0. 概要
@@ -57,6 +57,10 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 - スタックの組み合わせごとに一度作り、組織で共有する。バージョンが上がったときや定期的に再調査する
 - 既存アプリでは、変更した部分にだけ適用し、既存コードの一斉書き換えはしない
 
+**スタックの検出（`okloom init`、M3 #90）**：`packages/cli/src/stack-detect.ts` が、リポジトリのファイル（git のリポジトリなら追跡しているファイルと無視していない新しいファイル）から、プロジェクト（`package.json`・`pyproject.toml`・`requirements*.txt`・`Pipfile` などのあるディレクトリ。npm の workspaces の子は親の一部）を見つけ、プロジェクトごとに言語・版・フレームワーク・DB・パッケージマネージャ・ツール（テスト・lint・型・E2E の道具）を決める。読むのは `package.json`（`engines`・`volta`・`packageManager`・依存）・lock ファイル（`package-lock.json`・`yarn.lock`・`pnpm-lock.yaml`・`bun.lock`・`uv.lock`・`poetry.lock`・`pdm.lock`・`Pipfile.lock`）・`pyproject.toml`・`.nvmrc`・`.node-version`・`.python-version`・`.tool-versions`・`runtime.txt`・`tsconfig.json`・`prisma/schema.prisma`・compose ファイルの `image:`。どの値にも根拠（ファイルと記述）を付け、見つからなければ「不明」、根拠どうしが食い違えば「食い違い」として候補を並べ、推測で埋めない（版そのものと、それを含む範囲だけなら一致とみなす。`version-range.ts`）。最初に対応するのは Node.js（JavaScript・TypeScript）と Python で、ほかのスタックの印（`go.mod` など）はプロジェクトとして挙げて不明にする。TOML は自前の小さな読み取り器（`toml.ts`）で読む。
+
+結果は `.okloom/stack.json`（形と読み書きは `packages/cli/src/stack.ts`、版 1）に書き出す。利用者はファイルの値を直し（`{"status": "manual", "value": "..."}`）、`okloom init --confirm` で確定する（食い違いが残っていれば確定しない）。すでにファイルがあれば上書きせず、いま検出した結果との違い（人が直した値は除く）を表示する。`init` が書くのはこのファイルだけで、コミット・ブランチ・PR は作らない。後の段（コマンドの発見・スタックパック・プロジェクト層）は `readStackFile` で読む。1 つのプロジェクトは、エコシステム（`node`・`python`）ごとの構成（`runtime`・`language`・`packageManager`・`frameworks`・`tools`）と、`databases`・`workspaces`・`unsupported` を持つ
+
 ## 2. 機械判定の中身（硬いルール）
 
 | 層 | 内容 |
@@ -92,6 +96,8 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 | 2. 型・lint・テストを 1 コマンドにまとめる | 2. 現在の動作を記録し、差分テストの正解にする |
 | 3. E2E とスクリーンショットの仕組みを作る | 3. 真似してほしくない書き方をルールパックに入れる |
 | 4. 共通の評価セットを借りて初期値にする | 4. 足りないものを補う |
+
+既存アプリの立ち上げは `okloom init` で始める。まずスタックを検出して利用者に確認してもらい（1 章「スタックの検出」）、後の段はその結果を材料にする。
 
 **準備完了の条件**：チェックが通る。E2E が 1 本以上通る。評価セットがある。
 
