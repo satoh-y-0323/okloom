@@ -47,6 +47,14 @@
 | TypeScript の設定 | strict に加え `noUncheckedIndexedAccess`・`exactOptionalPropertyTypes`・`erasableSyntaxOnly` などを有効にする。`@types/node` は最低版に合わせて v22 系にする | 型で検出できる誤りを増やす。新しい Node にしかない API を誤って使わないようにする |
 | npm の設定 | `.npmrc` で `engine-strict=true`（対象外の Node では開発用の install が失敗する）と `save-exact=true`（依存の版を固定する）にする | 脆弱性が修正された Node で開発し、依存の版が知らないうちに変わらないようにする |
 
+## 2026-12-10（M0 #2 CLI）
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 対象の Node.js の正本 | 系列ごとの最低版は `packages/cli/src/node-version.ts` の一覧を正本にする。`package.json`（ルートと CLI）の `engines` はこの一覧から作る値と一致することをテストで確かめる。新しいセキュリティリリースが出たら、この一覧を上げる | 同じ値を複数の場所に手で書くと、上げ忘れが起きる。食い違いを決定論で検出する |
+| 対象外の Node.js での動き | CLI は起動の最初に版を確かめ、対象外なら理由と上げ方を示して終了コード 1 で止まる。最新の系列より新しい系列（v27 など）は動かしてよい扱い、最低版より古い系列と奇数の系列（v23・v25）は止める | `engines` は npm の警告にとどまり、実行は止められない。新しい系列まで止めると、利用者が Node を更新したときに Okloom が使えなくなる |
+| CLI の E2E | ビルドした CLI を実際に起動する。古い Node.js は `--import` で `process.version` を差し替えて再現する。公開と同じ tarball を `npm pack` で作り、一時ディレクトリに入れて `npx` で起動するところまで確かめる。npm は `npm_execpath` を使って Node から直接呼ぶ | 利用者が実際に入れて動かす経路を、そのまま確かめるため。shell を通すと Windows で引数の扱いが変わり、Node の非推奨の警告も出る |
+
 ## 未決（次に決めること）
 
 - 戦略セレクタの判定ロジックを、最初はルールベースで作るか（ロードマップの M5 で決める）
