@@ -22,6 +22,7 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 - `npm run format`：Biome で自動修正する
 - テストは `*.test.ts` に書き、Node が型を取り除いてそのまま実行する。そのため TypeScript は型を消すだけで動く書き方に限る（`enum`、`namespace` などは使わない。`tsconfig.json` の `erasableSyntaxOnly` で検出される）
 - 改行コードは LF（`.gitattributes`）。Markdown は Biome の整形対象外
+- CI（`.github/workflows/ci.yml`）が PR と main への push で `npm run check` を回す（Node の最低版と v26 系、Ubuntu と Windows）。Actions はコミット ID で固定し、版をコメントで添える
 
 ## 作業の前に読むもの
 

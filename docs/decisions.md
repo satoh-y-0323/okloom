@@ -47,6 +47,16 @@
 | TypeScript の設定 | strict に加え `noUncheckedIndexedAccess`・`exactOptionalPropertyTypes`・`erasableSyntaxOnly` などを有効にする。`@types/node` は最低版に合わせて v22 系にする | 型で検出できる誤りを増やす。新しい Node にしかない API を誤って使わないようにする |
 | npm の設定 | `.npmrc` で `engine-strict=true`（対象外の Node では開発用の install が失敗する）と `save-exact=true`（依存の版を固定する）にする | 脆弱性が修正された Node で開発し、依存の版が知らないうちに変わらないようにする |
 
+## 2026-12-10（M0 #6 CI）
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| CI の実行タイミング | GitHub Actions（`.github/workflows/ci.yml`）で、PR と main への push のたびに `npm ci` → `npm run check` を回す。同じ PR に新しい push が来たら、古い実行は取り消す | 人への確認と承認は PR で行うので、PR 上でチェックの結果が見えれば判断の証拠になる。main への push でも回し、マージ後の状態を確かめる |
+| Node.js の matrix | Ubuntu で 22.24.0・24.24.0（最低版をそのまま）と 26.x（開発で使う系列の最新。`check-latest` で毎回最新を取る）の 3 つ | 最低版で動くことと、開発で使う版で動くことの両方を確かめる。最低版を上げたら、この matrix も同じ変更で上げる |
+| Windows で回すか | Windows は 26.x の 1 つだけ回す | 開発機が Windows で、利用者の手元でも Windows で動く前提にしている（実装言語を TypeScript にした理由が Windows 対応）。改行コードやパスの違いは OS で決まり、Node の版にはあまり左右されないので、全版を回すほどの意味はない。Windows のランナーは起動とインストールが遅いので、1 つに絞って待ち時間を抑える |
+| Actions の固定と権限 | `actions/checkout`・`actions/setup-node` はタグではなくコミット ID（フル SHA）で固定し、横に版をコメントで書く。SHA は公式リポジトリのタグから `gh api` で取って確かめる。`permissions: contents: read` だけにし、checkout は `persist-credentials: false` で認証情報を残さない。npm のキャッシュは使わない | 依存関係の脆弱性対応の方針。タグは付け替えられるが SHA は変わらない。CI はコードを読むだけなので書き込み権限はいらない。依存が少なく `npm ci` は速いので、キャッシュの汚染を気にする仕組みを増やさない |
+| サンプルアプリのジョブ | `examples/web-ts/`（#4）・`examples/cli-py/`（#5）の check と E2E は、それぞれがマージされた後に別のジョブとして足す | サンプルアプリは独立したプロジェクトなので、ルートの `npm run check` には入れず、ジョブも分ける |
+
 ## 未決（次に決めること）
 
 - 戦略セレクタの判定ロジックを、最初はルールベースで作るか（ロードマップの M5 で決める）
