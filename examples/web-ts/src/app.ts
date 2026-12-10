@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { homePath, parseFilter } from "./filter.ts";
 import type { TaskStore } from "./tasks.ts";
 import { renderPage } from "./views.ts";
 
@@ -18,8 +19,8 @@ function send(res: ServerResponse, status: number, contentType: string, body: st
   res.end(body);
 }
 
-function redirectHome(res: ServerResponse): void {
-  res.writeHead(303, { location: "/" });
+function redirectHome(res: ServerResponse, location: string): void {
+  res.writeHead(303, { location });
   res.end();
 }
 
@@ -28,9 +29,10 @@ export function createApp(store: TaskStore) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? "/", "http://localhost");
     const method = req.method ?? "GET";
+    const filter = parseFilter(url.searchParams.get("filter"));
 
     if (method === "GET" && url.pathname === "/") {
-      send(res, 200, "text/html", renderPage(store.list()));
+      send(res, 200, "text/html", renderPage(store.list(), { filter }));
       return;
     }
 
@@ -50,10 +52,15 @@ export function createApp(store: TaskStore) {
       const title = form.get("title") ?? "";
       const result = store.add(title);
       if (!result.ok) {
-        send(res, 400, "text/html", renderPage(store.list(), { error: result.error, title }));
+        send(
+          res,
+          400,
+          "text/html",
+          renderPage(store.list(), { error: result.error, title, filter }),
+        );
         return;
       }
-      redirectHome(res);
+      redirectHome(res, homePath(filter));
       return;
     }
 
@@ -65,7 +72,7 @@ export function createApp(store: TaskStore) {
         send(res, 404, "text/plain", "Not Found");
         return;
       }
-      redirectHome(res);
+      redirectHome(res, homePath(filter));
       return;
     }
 
