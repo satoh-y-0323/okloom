@@ -19,6 +19,11 @@ export type WriteTarget = {
   readonly cwd: string;
   /** どこで見つけたか（止める理由に載せる）。 */
   readonly source: string;
+  /**
+   * インラインのコードの文字列リテラルのように、書き込み先かどうかわからない候補。
+   * 守る場所の中を指すときだけ止め、守る場所を含むディレクトリ（`"/"`・`"."` など）では止めない。
+   */
+  readonly candidate?: true;
 };
 
 export type AnalyzeOptions = {
@@ -573,12 +578,19 @@ type Context = {
   readonly depth: number;
 };
 
-function add(context: Context, path: string, source: string, cwd = context.cwd): void {
+function add(
+  context: Context,
+  path: string,
+  source: string,
+  cwd = context.cwd,
+  candidate = false,
+): void {
   if (path === "" || path === "-") return;
   if (/^\/dev\/(null|stdout|stderr|tty|fd\/[0-9]+)$/.test(path) || /^(nul|\$null)$/i.test(path)) {
     return;
   }
-  context.targets.push({ path: localPath(path, context.options), cwd, source });
+  const target = { path: localPath(path, context.options), cwd, source };
+  context.targets.push(candidate ? { ...target, candidate: true } : target);
 }
 
 /** Git Bash の `/c/x` と `~` を、Node のパスに直す。 */
@@ -600,7 +612,7 @@ function addCodeStrings(context: Context, code: string, source: string): void {
     const literal = match[1] ?? match[2] ?? match[3] ?? "";
     // 空白を含まないものだけ（パスかどうかは見分けない。保護されたパスに当たらなければ通る）
     if (!/\s/.test(literal.trim()) && literal.trim() !== "") {
-      add(context, literal.trim().replace(/\\\\/g, "\\"), source);
+      add(context, literal.trim().replace(/\\\\/g, "\\"), source, context.cwd, true);
     }
   }
 }
