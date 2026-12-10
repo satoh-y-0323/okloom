@@ -1,0 +1,222 @@
+{
+  "version": 1,
+  "generatedAt": "2026-12-10T17:28:45.268Z",
+  "period": {
+    "since": "2026-12-10T16:00:00.000Z",
+    "until": null
+  },
+  "runs": {
+    "total": 7,
+    "byStatus": {
+      "running": 0,
+      "pr_created": 5,
+      "needs_human": 2,
+      "returned": 0,
+      "failed": 0
+    },
+    "retries": 1,
+    "quarantined": 0
+  },
+  "issues": {
+    "total": 5,
+    "outcomes": {
+      "auto_merged": 0,
+      "human_merged": 0,
+      "escalated": 5,
+      "rejected": 0,
+      "failed": 0,
+      "in_progress": 0
+    },
+    "costUsd": {
+      "count": 5,
+      "total": 3.7435709999999993,
+      "mean": 0.7487141999999999,
+      "median": 0.8027811999999999,
+      "max": 1.3225478
+    },
+    "durationSeconds": {
+      "count": 5,
+      "total": 2376,
+      "mean": 475.2,
+      "median": 143,
+      "max": 1285
+    },
+    "attempts": {
+      "count": 5,
+      "total": 7,
+      "mean": 1.4,
+      "median": 1,
+      "max": 2
+    }
+  },
+  "pullRequests": {
+    "total": 5,
+    "reverts": {
+      "all": {
+        "merged": 1,
+        "reverted": 0,
+        "rate": 0
+      },
+      "okloom": {
+        "merged": 1,
+        "reverted": 0,
+        "rate": 0
+      },
+      "human": {
+        "merged": 0,
+        "reverted": 0,
+        "rate": null
+      }
+    },
+    "decisionSeconds": {
+      "okloom": {
+        "count": 1,
+        "total": 665,
+        "mean": 665,
+        "median": 665,
+        "max": 665
+      },
+      "human": {
+        "count": 1,
+        "total": 1924,
+        "mean": 1924,
+        "median": 1924,
+        "max": 1924
+      },
+      "pending": {
+        "count": 3,
+        "total": 4332,
+        "mean": 1444,
+        "median": 1665,
+        "max": 2644
+      }
+    }
+  },
+  "perIssue": [
+    {
+      "issue": 76,
+      "title": "[試行] csvsum に --agg median",
+      "url": "https://github.com/satoh-y-0323/okloom/issues/76",
+      "outcome": "escalated",
+      "runs": 2,
+      "attempts": 2,
+      "costUsd": 1.3225478,
+      "durationSeconds": 1285,
+      "pullRequests": [
+        "https://github.com/satoh-y-0323/okloom/pull/77",
+        "https://github.com/satoh-y-0323/okloom/pull/83"
+      ]
+    },
+    {
+      "issue": 78,
+      "title": "[試行] タスクの題名を変えられるようにする",
+      "url": "https://github.com/satoh-y-0323/okloom/issues/78",
+      "outcome": "escalated",
+      "runs": 1,
+      "attempts": 1,
+      "costUsd": 0.8027811999999999,
+      "durationSeconds": 143,
+      "pullRequests": ["https://github.com/satoh-y-0323/okloom/pull/79"]
+    },
+    {
+      "issue": 80,
+      "title": "[試行] csvsum に --agg range",
+      "url": "https://github.com/satoh-y-0323/okloom/issues/80",
+      "outcome": "escalated",
+      "runs": 1,
+      "attempts": 1,
+      "costUsd": 0.1369714,
+      "durationSeconds": 2,
+      "pullRequests": []
+    },
+    {
+      "issue": 81,
+      "title": "[試行] csvsum に --sort value",
+      "url": "https://github.com/satoh-y-0323/okloom/issues/81",
+      "outcome": "escalated",
+      "runs": 2,
+      "attempts": 2,
+      "costUsd": 0.9572103999999999,
+      "durationSeconds": 843,
+      "pullRequests": ["https://github.com/satoh-y-0323/okloom/pull/82"]
+    },
+    {
+      "issue": 84,
+      "title": "[試行] CSV の見出しに値の列の名前を添える",
+      "url": "https://github.com/satoh-y-0323/okloom/issues/84",
+      "outcome": "escalated",
+      "runs": 1,
+      "attempts": 1,
+      "costUsd": 0.5240602,
+      "durationSeconds": 103,
+      "pullRequests": ["https://github.com/satoh-y-0323/okloom/pull/85"]
+    }
+  ],
+  "perPullRequest": [
+    {
+      "url": "https://github.com/satoh-y-0323/okloom/pull/77",
+      "number": 77,
+      "issue": 76,
+      "runId": "20261210T162534Z-d30aa3",
+      "state": "CLOSED",
+      "decidedBy": "human",
+      "createdAt": "2026-12-10T16:27:06Z",
+      "decidedAt": "2026-12-10T16:59:10Z",
+      "waitSeconds": 1924,
+      "mergeCommit": null,
+      "revert": null
+    },
+    {
+      "url": "https://github.com/satoh-y-0323/okloom/pull/79",
+      "number": 79,
+      "issue": 78,
+      "runId": "20261210T164221Z-a040dd",
+      "state": "OPEN",
+      "decidedBy": null,
+      "createdAt": "2026-12-10T16:44:41Z",
+      "decidedAt": null,
+      "waitSeconds": 2644,
+      "mergeCommit": null,
+      "revert": null
+    },
+    {
+      "url": "https://github.com/satoh-y-0323/okloom/pull/82",
+      "number": 82,
+      "issue": 81,
+      "runId": "20261210T164606Z-753c7a",
+      "state": "MERGED",
+      "decidedBy": "okloom",
+      "createdAt": "2026-12-10T16:47:29Z",
+      "decidedAt": "2026-12-10T16:58:34Z",
+      "waitSeconds": 665,
+      "mergeCommit": "82c8fde86184ea010a8a4ebc3e99b673a6037bdc",
+      "revert": null
+    },
+    {
+      "url": "https://github.com/satoh-y-0323/okloom/pull/83",
+      "number": 83,
+      "issue": 76,
+      "runId": "20261210T165926Z-1e6967",
+      "state": "OPEN",
+      "decidedBy": null,
+      "createdAt": "2026-12-10T17:01:00Z",
+      "decidedAt": null,
+      "waitSeconds": 1665,
+      "mergeCommit": null,
+      "revert": null
+    },
+    {
+      "url": "https://github.com/satoh-y-0323/okloom/pull/85",
+      "number": 85,
+      "issue": 84,
+      "runId": "20261210T172643Z-d32bfe",
+      "state": "OPEN",
+      "decidedBy": null,
+      "createdAt": "2026-12-10T17:28:22Z",
+      "decidedAt": null,
+      "waitSeconds": 23,
+      "mergeCommit": null,
+      "revert": null
+    }
+  ]
+}
