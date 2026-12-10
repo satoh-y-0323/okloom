@@ -13,7 +13,7 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 |---|---|
 | `packages/cli/` | npm の CLI（パッケージ名 `okloom`）。ランナーと決定論の処理を置く。`src/` を `tsc` で `dist/` にビルドして公開する。Node.js の対象版は `src/node-version.ts` が正本 |
 | `plugin/` | Claude Code プラグイン（スキル、エージェント定義、hook）。#3 で作る |
-| `examples/` | Okloom の試行と評価に使うサンプルアプリ（TypeScript の Web、Python の CLI）。#4・#5 で作る。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない |
+| `examples/` | Okloom の試行と評価に使うサンプルアプリ（TypeScript の Web、Python の CLI）。`examples/cli-py/` は CSV を集計する CLI で、uv で動かす（コマンドは同じディレクトリの README）。Web は #4 で作る。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない |
 | `docs/` | 設計・決定事項・ロードマップ・参考文献 |
 
 ## コマンド

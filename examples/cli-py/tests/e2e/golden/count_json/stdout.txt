@@ -1,0 +1,14 @@
+[
+  {
+    "product": "ぶどう",
+    "count": "1"
+  },
+  {
+    "product": "みかん",
+    "count": "3"
+  },
+  {
+    "product": "りんご",
+    "count": "4"
+  }
+]

@@ -1,0 +1,1 @@
+csvsum: 列 'city' がありません（列: date, region, product, quantity, amount）
