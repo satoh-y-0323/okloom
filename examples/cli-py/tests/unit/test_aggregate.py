@@ -66,6 +66,22 @@ def test_render_csv_without_exponent() -> None:
     assert render(result, "key", "sum", "csv") == 'key,sum\na,1000\n"b,c",0.50\n'
 
 
+def test_render_csv_header_names_value_column() -> None:
+    result = [("東京", Decimal("10"))]
+    assert render(result, "region", "sum", "csv", "amount") == "region,sum(amount)\n東京,10\n"
+    assert render(result, "region", "mean", "csv", "amount").startswith("region,mean(amount)\n")
+
+
+def test_render_csv_header_count_without_value_column() -> None:
+    assert render([("東京", Decimal("2"))], "region", "count", "csv") == "region,count\n東京,2\n"
+
+
+def test_render_json_keys_ignore_value_column() -> None:
+    text = render([("東京", Decimal("1"))], "region", "sum", "json", "amount")
+    assert '"sum": "1"' in text
+    assert "amount" not in text
+
+
 def test_render_json_keeps_decimal_digits() -> None:
     text = render([("東京", Decimal("0.50"))], "region", "sum", "json")
     assert text == '[\n  {\n    "region": "東京",\n    "sum": "0.50"\n  }\n]\n'
@@ -99,7 +115,7 @@ def test_main_sort_value_orders_csv_and_json(capsys: pytest.CaptureFixture[str])
 
     sales = str(Path(__file__).parents[2] / "data" / "sales.csv")
     assert main([sales, "-g", "region", "-v", "amount", "--sort", "value"]) == 0
-    assert capsys.readouterr().out == "region,sum\n大阪,1750\n東京,1510.50\n札幌,840\n"
+    assert capsys.readouterr().out == "region,sum(amount)\n大阪,1750\n東京,1510.50\n札幌,840\n"
     args = [sales, "-g", "region", "-v", "amount", "--sort", "value", "--format", "json"]
     assert main(args) == 0
     regions = [line for line in capsys.readouterr().out.splitlines() if '"region"' in line]

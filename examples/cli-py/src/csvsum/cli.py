@@ -46,13 +46,19 @@ def format_number(number: Decimal) -> str:
     return format(number, "f")
 
 
-def render(result: list[tuple[str, Decimal]], group_by: str, agg: Agg, fmt: str) -> str:
+def render(
+    result: list[tuple[str, Decimal]], group_by: str, agg: Agg, fmt: str, value: str | None = None
+) -> str:
+    """結果を整形する。CSV の見出しは値の列があれば `sum(amount)` の形、なければ集計の名前だけ。
+
+    JSON のキーは集計の名前のまま変えない。
+    """
     if fmt == "json":
         records = [{group_by: key, agg: format_number(value)} for key, value in result]
         return json.dumps(records, ensure_ascii=False, indent=2) + "\n"
     buffer = io.StringIO()
     writer = csv.writer(buffer, lineterminator="\n")
-    writer.writerow([group_by, agg])
+    writer.writerow([group_by, agg if value is None else f"{agg}({value})"])
     writer.writerows([key, format_number(value)] for key, value in result)
     return buffer.getvalue()
 
@@ -85,7 +91,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_DATA_ERROR
 
     result = sort_result(aggregate(rows, agg), cast(Sort, args.sort))
-    text = render(result, args.group_by, agg, args.format)
+    text = render(result, args.group_by, agg, args.format, args.value)
     if args.output is None:
         sys.stdout.write(text)
         return EXIT_OK

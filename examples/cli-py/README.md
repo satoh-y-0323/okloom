@@ -17,7 +17,7 @@ uv run csvsum data/sales.csv --group-by region --value amount
 ```
 
 ```text
-region,sum
+region,sum(amount)
 大阪,1750
 札幌,840
 東京,1510.50
@@ -30,7 +30,7 @@ region,sum
 | `-v`, `--value COL` | 集計する数値の列。`--agg count` のときは省略できる |
 | `-a`, `--agg {sum,count,mean}` | 集計の方法。既定は `sum`。`mean` は小数 2 桁に丸める（偶数丸め） |
 | `-s`, `--sort {key,value}` | 並べ方。既定は `key`（キーの昇順）。`value` は集計した値の降順で、値が同じならキーの昇順 |
-| `-f`, `--format {csv,json}` | 出力の形式。既定は `csv` |
+| `-f`, `--format {csv,json}` | 出力の形式。既定は `csv`。CSV の 2 列目の見出しは `<集計>(<値の列>)`（例：`sum(amount)`）で、`--value` を省いた `count` では `count`。JSON のキーは集計の名前（`sum` など） |
 | `-o`, `--output FILE` | 結果をファイルに書き出す。既定は標準出力。毎回まるごと書き直す |
 
 - 結果は既定でキーの昇順に並べ（`--sort value` で値の大きい順）、数値は `Decimal` で計算する。同じ入力からは、OS によらず同じバイト列（UTF-8、改行は LF）になる
