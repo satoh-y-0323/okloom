@@ -112,14 +112,14 @@ function mustGit(args: readonly string[], cwd: string): string {
   return result.out;
 }
 
-function stamp(date: Date): string {
+export function stamp(date: Date): string {
   return date
     .toISOString()
     .replace(/[-:]/g, "")
     .replace(/\.\d+Z$/, "Z");
 }
 
-function defaultBranch(top: string): string | null {
+export function defaultBranch(top: string): string | null {
   const head = git(["symbolic-ref", "--quiet", "--short", `refs/remotes/${REMOTE}/HEAD`], top);
   return head.ok ? head.out.slice(`${REMOTE}/`.length) : null;
 }

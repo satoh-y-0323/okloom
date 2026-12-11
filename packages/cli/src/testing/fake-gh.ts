@@ -27,7 +27,7 @@
  *   gh issue close <番号> --reason completed
  *   gh issue create --title <t> [--label <l>]... --body-file -
  *   gh pr view <URL> --json <fields>
- *     （head は origin のブランチの先端を読む。mergeStateStatus は、ベースの先端を含めば CLEAN、
+ *     （head は origin のブランチの先端を読む。マージした PR の head はマージしたときの先端。reviews は状態の reviews。mergeStateStatus は、ベースの先端を含めば CLEAN、
  *       含まず衝突しなければ CLEAN、衝突すれば DIRTY。チェックは状態の ci に従う）
  *   gh pr edit <URL> --add-label <a,b>
  *   gh pr comment <URL> --body-file -
@@ -96,6 +96,17 @@ export type FakeGhPullRequest = {
   mergedAt?: string;
   /** 閉じた時刻（マージしたときも入る） */
   closedAt?: string;
+  /** マージしたときの head のコミット（pr merge が書く。人が head に足したコミットを含む） */
+  mergedHeadCommit?: string;
+  /** レビュー（pr view の reviews で返す） */
+  reviews?: FakeGhReview[];
+};
+
+/** PR のレビュー 1 件。author はログイン名 */
+export type FakeGhReview = {
+  readonly author: string;
+  readonly state: "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED";
+  readonly body: string;
 };
 
 /**
@@ -372,7 +383,7 @@ function handle(statePath: string): void {
       closedAt: pr.closedAt ?? null,
       isDraft: false,
       labels: (pr.labels ?? []).map((name) => ({ id: `L_${name}`, name })),
-      headRefOid: prState === "OPEN" ? head : pr.headCommit,
+      headRefOid: prState === "OPEN" ? head : (pr.mergedHeadCommit ?? pr.headCommit),
       mergeStateStatus: mergeable ? "CLEAN" : "DIRTY",
       reviewDecision: "",
       statusCheckRollup: (state.ci ?? []).map((check) => {
@@ -385,6 +396,13 @@ function handle(statePath: string): void {
         };
       }),
       mergeCommit: pr.mergeCommit === undefined ? null : { oid: pr.mergeCommit },
+      reviews: (pr.reviews ?? []).map((review) => ({
+        author: { login: review.author },
+        authorAssociation: "NONE",
+        body: review.body,
+        state: review.state,
+        submittedAt: "2026-01-01T00:00:00Z",
+      })),
     };
     process.stdout.write(
       `${JSON.stringify(Object.fromEntries(fields.map((field) => [field, full[field]])))}\n`,
@@ -445,6 +463,7 @@ function handle(statePath: string): void {
     }
     pr.state = "MERGED";
     pr.mergeCommit = commit.stdout;
+    pr.mergedHeadCommit = head;
     pr.mergedAt = new Date().toISOString();
     pr.closedAt = pr.mergedAt;
     // GitHub は、既定のブランチへのマージでだけ本文の Closes で Issue を閉じる
