@@ -1,5 +1,9 @@
 /**
- * 検証ゲートが動かすコマンドの出力を、文字列にする。
+ * Okloom が動かすコマンド（検証ゲート・Stop hook など）の出力を、文字列にする。
+ *
+ * プラグイン（plugin/lib/）と CLI（packages/cli/src/）の両方が使う。プラグインはビルドも npm の依存も
+ * 持たないので、同じ内容のファイルを 2 か所に置き、正本は plugin/lib/output-encoding.ts にする
+ * （食い違いは scripts/shared-files.test.ts が検出する。decisions.md「M4 #135」）。
  *
  * 出力は UTF-8 として読む。Windows では、UTF-8 として読めない行だけを OS の既定の文字コード
  * （ANSI コードページ。日本語の Windows なら cp932）で読み直す。Python など多くのコマンドは、
