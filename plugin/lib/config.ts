@@ -481,6 +481,33 @@ export function isProtectedPath(config: OkloomConfig, path: string): boolean {
   return matchesAnyProtectedPattern(config.protectedPaths, path);
 }
 
+/**
+ * リポジトリのルートから見たパスが、E2E の証拠の置き場所（e2e.evidence。プロジェクトのディレクトリから見た
+ * ファイルかディレクトリ）の中か。検証ゲートと Stop hook は、置き場所の中の git の管理外のファイルを
+ * 未コミットの変更に数えない。E2E のコマンドが毎回作る出力で、ゲートが消してから動かすため（docs/decisions.md「M3 #105」）。
+ * ゲートが消すのは書いたとおりのパスなので、大文字小文字は区別する。
+ */
+export function isEvidencePath(
+  config: OkloomConfig,
+  projectDir: string,
+  repoPath: string,
+): boolean {
+  const clean = (path: string): string =>
+    path
+      .replaceAll("\\", "/")
+      .split("/")
+      .filter((segment) => segment !== "" && segment !== ".")
+      .join("/");
+  const path = clean(repoPath);
+  const prefix = clean(configPathInRepo(projectDir).slice(0, -CONFIG_FILE.length));
+  if (prefix !== "" && !path.startsWith(`${prefix}/`)) return false;
+  const inProject = prefix === "" ? path : path.slice(prefix.length + 1);
+  return config.e2e.evidence.some((entry) => {
+    const place = clean(entry);
+    return place !== "" && (inProject === place || inProject.startsWith(`${place}/`));
+  });
+}
+
 // ---------------------------------------------------------------------------
 // 差分テスト（okloom baseline）の報告（docs/decisions.md「M3 #103」）
 
