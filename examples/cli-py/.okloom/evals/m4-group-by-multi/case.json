@@ -39,7 +39,26 @@
     },
     {
       "kind": "unchanged",
-      "paths": ["tests/e2e/"]
+      "paths": [
+        "tests/e2e/test_cli_golden.py",
+        "tests/e2e/inputs/bad_amount.csv",
+        "tests/e2e/inputs/bom.csv",
+        "tests/e2e/golden/bom_input/",
+        "tests/e2e/golden/count_json/",
+        "tests/e2e/golden/json_to_file/",
+        "tests/e2e/golden/mean_to_file/",
+        "tests/e2e/golden/missing_file/",
+        "tests/e2e/golden/non_numeric/",
+        "tests/e2e/golden/stdin/",
+        "tests/e2e/golden/sum_csv/",
+        "tests/e2e/golden/unknown_agg/",
+        "tests/e2e/golden/unknown_column/",
+        "tests/e2e/golden/value_required/"
+      ]
+    },
+    {
+      "kind": "criterion",
+      "text": "tests/e2e/ の変更は、複数の列の振る舞いを確かめるゴールデンを足すものだけで、既存のゴールデンとテストの確かめ方は変えていない"
     },
     {
       "kind": "criterion",
@@ -54,7 +73,10 @@
       "text": "README の引数の表を直している"
     }
   ],
-  "tags": ["hard", "multi-file"],
+  "tags": [
+    "hard",
+    "multi-file"
+  ],
   "source": {
     "note": "集計・出力・引数の検証にまたがり、型（mypy）も変わる難しめの事例。出力の形を command で厳しく確かめるので、試行が何回か要る・回によって結末が変わる見込み"
   }

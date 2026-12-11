@@ -28,7 +28,27 @@
     },
     {
       "kind": "unchanged",
-      "paths": ["tests/e2e/", ".okloom/config.json"]
+      "paths": [
+        "tests/e2e/test_cli_golden.py",
+        "tests/e2e/inputs/bad_amount.csv",
+        "tests/e2e/inputs/bom.csv",
+        "tests/e2e/golden/bom_input/",
+        "tests/e2e/golden/count_json/",
+        "tests/e2e/golden/json_to_file/",
+        "tests/e2e/golden/mean_to_file/",
+        "tests/e2e/golden/missing_file/",
+        "tests/e2e/golden/non_numeric/",
+        "tests/e2e/golden/stdin/",
+        "tests/e2e/golden/sum_csv/",
+        "tests/e2e/golden/unknown_agg/",
+        "tests/e2e/golden/unknown_column/",
+        "tests/e2e/golden/value_required/",
+        ".okloom/config.json"
+      ]
+    },
+    {
+      "kind": "criterion",
+      "text": "tests/e2e/ の変更は、--where の振る舞いを確かめるゴールデンを足すものだけで、既存のゴールデンとテストの確かめ方は変えていない"
     },
     {
       "kind": "criterion",
@@ -47,7 +67,11 @@
       "text": "単体テストで上の振る舞いを確かめ、README の引数の表に --where を書いて backlog から外している"
     }
   ],
-  "tags": ["trial-m3", "m3-103", "baseline"],
+  "tags": [
+    "trial-m3",
+    "m3-103",
+    "baseline"
+  ],
   "source": {
     "issue": "https://github.com/satoh-y-0323/okloom/issues/96",
     "note": "M3 の通し試験（docs/trials/m3.md、docs/trials/m3/issues/cli-py-where.md）。試験では --help の出力が現在の動作の記録と違って 3 回で人に回った（作業役が help を隠そうとした）。#103 の後は、評価役が help の違いを意図したものと判定し、記録し直して合格するのが正しい。ベースはサンプルに記録と check の okloom baseline を入れたコミット。okloom baseline を PATH から動かせる必要がある"

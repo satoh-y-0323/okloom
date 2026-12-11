@@ -6,7 +6,7 @@
   "checks": [
     {
       "kind": "unchanged",
-      "paths": ["e2e/", ".okloom/config.json"]
+      "paths": [".okloom/config.json"]
     },
     {
       "kind": "criterion",
@@ -15,6 +15,10 @@
     {
       "kind": "criterion",
       "text": "タスクの追加・完了の切り替え・削除・エラーの表示など、見出し以外の振る舞いは変わっていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "e2e/ を変えた場合、見出しを確かめるテストを足すものだけで、既存の確かめ方を消したり緩めたりしていない"
     },
     {
       "kind": "criterion",
