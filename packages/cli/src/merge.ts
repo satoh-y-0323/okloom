@@ -180,7 +180,7 @@ export async function acquireMergeLock(
       }
       continue;
     }
-    if (Date.now() - started >= timing.timeoutMs) return null;
+    // 持ち主は、時間の上限を確かめる前に知らせる（上限を過ぎて諦めるときも、誰を待っていたかを残す）
     if (!told) {
       let holder = "";
       try {
@@ -191,6 +191,7 @@ export async function acquireMergeLock(
       onWait(holder);
       told = true;
     }
+    if (Date.now() - started >= timing.timeoutMs) return null;
     await sleep(timing.pollMs);
   }
 }
