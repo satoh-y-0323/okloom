@@ -97,7 +97,10 @@ const draft = {
 };
 
 /** origin（bare）と、それを clone した利用者のリポジトリを作り、init の材料（stack・readiness）まで作る */
-function setUp(name: string) {
+function setUp(
+  name: string,
+  extra: { scripts?: Record<string, string>; files?: Record<string, string> } = {},
+) {
   const origin = join(workDir, `${name}-origin.git`);
   const repo = join(workDir, name);
   git(["init", "--quiet", "--bare", "--initial-branch=main", origin], workDir);
@@ -112,7 +115,7 @@ function setUp(name: string) {
         name: "app",
         private: true,
         bin: { app: "bin/app.js" },
-        scripts: { check: "node scripts/ok.cjs", e2e: "node scripts/e2e.cjs" },
+        scripts: { check: "node scripts/ok.cjs", e2e: "node scripts/e2e.cjs", ...extra.scripts },
       },
       null,
       2,
@@ -129,6 +132,7 @@ function setUp(name: string) {
     "scripts/e2e.cjs":
       "const fs = require('node:fs');\nfs.mkdirSync('test-results', { recursive: true });\nfs.writeFileSync('test-results/result.txt', 'ok');\n",
     ".gitignore": "node_modules/\ntest-results/\n",
+    ...extra.files,
   });
   git(["add", "-A"], repo);
   git(["commit", "--quiet", "-m", "first"], repo);
@@ -249,6 +253,117 @@ test("init から PR まで：計画だけでは何も書かず、--run で作�
 
   // 手元の作業ツリー・ブランチ・worktree は変わらない（作業ブランチも手元に残さない）
   assert.deepEqual(snapshotLocal(repo), before);
+});
+
+/**
+ * `.okloom/` の JSON も整形の対象にするフォーマッター（Biome・Prettier の代わり）。--write で書き換え、
+ * なければ確かめる。整形の形はタブの字下げで、Okloom の JSON.stringify（2 文字の空白）と合わない。
+ * 書き換えるときは、Okloom のファイル以外（notes.txt と、追跡していない fmt-cache.txt）も変える
+ */
+const formatter = `const fs = require("node:fs");
+const path = require("node:path");
+const files = [];
+const walk = (dir) => {
+  if (!fs.existsSync(dir)) return;
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) walk(p);
+    else if (e.name.endsWith(".json")) files.push(p);
+  }
+};
+walk(".okloom");
+const want = (p) => JSON.stringify(JSON.parse(fs.readFileSync(p, "utf8")), null, "\\t") + "\\n";
+if (process.argv.includes("--write")) {
+  for (const p of files) fs.writeFileSync(p, want(p));
+  fs.appendFileSync("notes.txt", "formatted\\n");
+  fs.writeFileSync("fmt-cache.txt", "cache");
+} else {
+  const bad = files.filter((p) => fs.readFileSync(p, "utf8") !== want(p));
+  if (bad.length > 0) {
+    console.error("not formatted: " + bad.join(", "));
+    process.exit(1);
+  }
+}
+`;
+
+test("PR の中身で setup・整形・check を動かし、整形は Okloom のファイルにだけ効かせてコミットする", () => {
+  const { origin, repo, state } = setUp("formatted", {
+    scripts: { check: "node scripts/fmt.cjs", format: "node scripts/fmt.cjs --write" },
+    files: { "scripts/fmt.cjs": formatter, "notes.txt": "notes\n" },
+  });
+  const readiness = JSON.parse(
+    readFileSync(join(repo, ".okloom/readiness.json"), "utf8"),
+  ) as ReadinessFile;
+  assert.ok(
+    readiness.projects[0]?.excluded.some((e) => e.command === "npm run format"),
+    "整形のコマンドが check から外した候補にない",
+  );
+  const before = snapshotLocal(repo);
+  const claudeScript = script("formatted-claude", { runs: [{ structuredOutput: draft }] });
+  const result = okloom(["--project-layer", "--run"], repo, {
+    OKLOOM_CLAUDE: fakeClaude,
+    OKLOOM_FAKE_CLAUDE_SCRIPT: claudeScript,
+    OKLOOM_GH: fakeGh,
+    OKLOOM_FAKE_GH_STATE: state,
+  });
+  assert.equal(result.code, 0, result.stderr + result.stdout);
+  assert.match(result.stdout, /この PR の中身で setup・整形・check を動かします/);
+  assert.doesNotMatch(result.stdout, /check が通りません/);
+
+  const [pr] = ghState(state).pullRequests ?? [];
+  assert.ok(pr);
+  assert.doesNotMatch(pr.body, /\[!WARNING\]/);
+  assert.match(pr.body, /#### プロジェクト `\.`：通る/);
+  assert.match(pr.body, /\| setup \| `npm ci` \| 通る \|/);
+  assert.match(
+    pr.body,
+    /\| 整形 \| `npm run format` \| 通る \| 整形した: `\.okloom\/stack\.json`・`\.okloom\/readiness\.json`・`\.okloom\/config\.json` \|/,
+  );
+  assert.match(pr.body, /\| check \| `npm run check` \| 通る \|/);
+
+  // コミットした .okloom/ の JSON はプロジェクトの整形に合い、ほかのファイルは変えず、作ったものも入れない
+  const show = (path: string) => git(["show", `${pr.head}:${path}`], origin);
+  for (const file of [".okloom/stack.json", ".okloom/readiness.json", ".okloom/config.json"]) {
+    const text = show(file);
+    assert.match(text, /^\{\n\t"/, `${file} がタブで字下げされていない`);
+    assert.equal(text, JSON.stringify(JSON.parse(text), null, "\t"));
+  }
+  assert.equal(show("notes.txt"), "notes");
+  const changed = git(["diff", "--name-only", "main", pr.head], origin).split("\n").sort();
+  assert.deepEqual(changed, [
+    ".claude/skills/verify/SKILL.md",
+    ".okloom/config.json",
+    ".okloom/readiness.json",
+    ".okloom/stack.json",
+    "CLAUDE.md",
+  ]);
+  assert.deepEqual(snapshotLocal(repo), before);
+});
+
+test("整形のコマンドがなく check が通らなければ、PR の本文の頭で知らせて出力を載せる", () => {
+  const { repo, state } = setUp("unformatted", {
+    scripts: { check: "node scripts/fmt.cjs" },
+    files: { "scripts/fmt.cjs": formatter, "notes.txt": "notes\n" },
+  });
+  const claudeScript = script("unformatted-claude", { runs: [{ structuredOutput: draft }] });
+  const result = okloom(["--project-layer", "--run"], repo, {
+    OKLOOM_CLAUDE: fakeClaude,
+    OKLOOM_FAKE_CLAUDE_SCRIPT: claudeScript,
+    OKLOOM_GH: fakeGh,
+    OKLOOM_FAKE_GH_STATE: state,
+  });
+  assert.equal(result.code, 0, result.stderr + result.stdout);
+  assert.match(
+    result.stdout,
+    /プロジェクト \.: この PR の中身では check が通りません（check の `npm run check` が通らない）/,
+  );
+  const [pr] = ghState(state).pullRequests ?? [];
+  assert.ok(pr);
+  assert.match(pr.body, /> \*\*この PR の中身では、プロジェクトの check が通りません\*\*/);
+  assert.match(pr.body, /#### プロジェクト `\.`：\*\*通らない\*\*/);
+  assert.match(pr.body, /整形のコマンドが見つからなかったので、整形していない/);
+  assert.match(pr.body, /not formatted: /);
+  assert.deepEqual(pr.labels, ["okloom:needs-review"]);
 });
 
 test("既存の CLAUDE.md は書き換えず、案を .okloom/proposals/ に置いて差分を PR に載せる", () => {

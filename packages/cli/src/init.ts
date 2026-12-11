@@ -106,6 +106,8 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   観点は、claude（読み取りだけ）が決まった形の JSON で書き、形（地図の場所が実在するかなど）を確かめてから使う。
   --run を付けると、origin のベースのブランチから一時的な worktree に作業ブランチを作ってコミットし、push して
   PR を作る（okloom:needs-review を付け、自動マージしない）。手元の作業ツリーとブランチは変えない。
+  PR を作る前に、worktree の中で設定の setup・プロジェクトの整形のコマンド（Okloom が書いたファイルにだけ
+  効かせる）・設定の check を動かし、check が通るかを PR の本文に書く。
   既存の CLAUDE.md・verify スキル・設定は書き換えず、案を .okloom/proposals/ の下に置き、差分を PR に載せる。
 
 終了コード: 0 = 書いた・確定した・違いを表示した・計画を表示した・動かして報告した、1 = 失敗した

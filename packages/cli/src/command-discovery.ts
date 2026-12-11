@@ -105,6 +105,12 @@ const KNOWN_RUNNERS = new Set([
 /** npm の scripts のうち、ライフサイクルのもの（直接は動かさない） */
 const LIFECYCLE_SCRIPT = /^(pre|post)|^(prepare|prepack|install|uninstall|prepublishOnly)$/;
 
+/**
+ * ファイルを書き換える（整形・自動修正の）コマンドを、check に入れずに使わないものとするときの理由。
+ * `okloom init --project-layer --run` は、この理由のコマンドを Okloom が書いたファイルの整形に使う（M3 #104）
+ */
+export const REWRITES_REASON = "ファイルを書き換えるので、check に入れない";
+
 /** ファイルを書き換えるコマンド */
 function rewrites(command: string): boolean {
   if (/(^|\s)--(write|fix|apply|fix-only)(\s|=|$)/.test(command)) return true;
@@ -770,7 +776,7 @@ export function discoverProject(
     } else if (entry.categories === "rewrites") {
       excluded.push({
         command,
-        reason: "ファイルを書き換えるので、check に入れない",
+        reason: REWRITES_REASON,
         sources: entry.sources,
       });
     } else {

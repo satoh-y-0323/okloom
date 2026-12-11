@@ -12,6 +12,8 @@ import {
   renderClaudeMd,
   renderConfig,
   renderVerifySkill,
+  skippedLayerCheck,
+  summarizeLayerCheck,
 } from "./project-layer.ts";
 import type { ProjectReport, ReadinessFile } from "./readiness.ts";
 import { PR_BODY_MAX_CHARS } from "./report.ts";
@@ -345,6 +347,7 @@ test("PR の本文は根拠・結果・足りないもの・確かめる点と�
     configProblems: [],
     base: { branch: "main", commit: "c".repeat(40) },
     claudeCostUsd: 1.234,
+    checks: [],
   });
   assert.match(body, /\*\*自動ではマージしません\*\*/);
   assert.match(body, /ベース: `main`（cccccccccccc）。claude の費用: \$1\.23/);
@@ -374,6 +377,81 @@ test("PR の本文は根拠・結果・足りないもの・確かめる点と�
     configProblems: [],
     base: { branch: "main", commit: "c".repeat(40) },
     claudeCostUsd: 0,
+    checks: [],
   });
   assert.ok(long.length <= PR_BODY_MAX_CHARS + 20);
+});
+
+test("PR の中身で動かした check の結果をまとめ、通らなければ本文の頭で知らせて出力を載せる", () => {
+  const pass = (command: string) => ({ command, outcome: "pass" as const, outputTail: "" });
+  const passed = summarizeLayerCheck("web", {
+    setup: [pass("npm ci")],
+    formatters: [{ ...pass("npm run format"), formatted: ["web/.okloom/config.json"] }],
+    check: [pass("npm run check")],
+  });
+  assert.equal(passed.status, "passed");
+  assert.equal(passed.reason, null);
+
+  const failed = summarizeLayerCheck("web", {
+    setup: [pass("npm ci")],
+    formatters: [],
+    check: [
+      pass("npm test"),
+      {
+        command: "npx biome check .",
+        outcome: "fail",
+        outputTail: "web/.okloom/readiness.json format",
+      },
+    ],
+  });
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.reason, "check の `npx biome check .` が通らない");
+
+  const setupFailed = summarizeLayerCheck("web", {
+    setup: [{ command: "npm ci", outcome: "missing", outputTail: "" }],
+    formatters: [],
+    check: [],
+  });
+  assert.equal(setupFailed.status, "failed");
+  assert.match(setupFailed.reason ?? "", /setup の `npm ci` が通らない/);
+
+  const input = {
+    materials: layer,
+    files: [],
+    configProblems: [],
+    base: { branch: "main", commit: "c".repeat(40) },
+    claudeCostUsd: 0,
+  };
+  const ok = formatLayerPullRequestBody({ ...input, checks: [passed] });
+  assert.doesNotMatch(ok, /\[!WARNING\]/);
+  assert.match(ok, /### この PR の中身で動かした check/);
+  assert.match(ok, /#### プロジェクト `web`：通る/);
+  assert.match(
+    ok,
+    /\| 整形 \| `npm run format` \| 通る \| 整形した: `web\/\.okloom\/config\.json` \|/,
+  );
+  assert.match(ok, /\| check \| `npm run check` \| 通る \| {2}\|/);
+
+  const ng = formatLayerPullRequestBody({ ...input, checks: [failed] });
+  assert.match(
+    ng,
+    /> \[!WARNING\]\n> \*\*この PR の中身では、プロジェクトの check が通りません\*\*/,
+  );
+  assert.ok(ng.indexOf("[!WARNING]") < ng.indexOf("### 生成したもの"));
+  assert.match(
+    ng,
+    /#### プロジェクト `web`：\*\*通らない\*\*（check の `npx biome check \.` が通らない）/,
+  );
+  assert.match(ng, /整形のコマンドが見つからなかったので、整形していない/);
+  assert.match(ng, /<details><summary>check: npx biome check \. の出力の末尾<\/summary>/);
+  assert.match(ng, /web\/\.okloom\/readiness\.json format/);
+  assert.match(ng, /`\.okloom\/` をフォーマッターの対象から外して/);
+
+  const skipped = formatLayerPullRequestBody({
+    ...input,
+    checks: [skippedLayerCheck("web", ".okloom/config.json がないので、check を動かしていない")],
+  });
+  assert.doesNotMatch(skipped, /\[!WARNING\]/);
+  assert.match(skipped, /#### プロジェクト `web`：動かしていない（\.okloom\/config\.json がない/);
+  assert.doesNotMatch(skipped, /整形のコマンドが見つからなかった/);
 });
