@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { systemFallbackEncoding } from "../lib/output-encoding.ts";
 
 const pluginSource = fileURLToPath(new URL("..", import.meta.url));
 const tempRoot = mkdtempSync(join(tmpdir(), "okloom-stop-e2e-"));
@@ -65,7 +66,10 @@ function git(cwd: string, ...args: string[]): string {
   ).trim();
 }
 
-function makeRepo(): { repo: string; base: string } {
+function makeRepo(checkCommands = [`node -e "require('fs').accessSync('ok.txt')"`]): {
+  repo: string;
+  base: string;
+} {
   const repo = mkdtempSync(join(tempRoot, "repo-"));
   git(repo, "init", "-q", "-b", "main");
   mkdirSync(join(repo, ".okloom"));
@@ -73,7 +77,7 @@ function makeRepo(): { repo: string; base: string } {
     join(repo, ".okloom", "config.json"),
     JSON.stringify({
       version: 1,
-      check: { commands: [`node -e "require('fs').accessSync('ok.txt')"`] },
+      check: { commands: checkCommands },
       e2e: { commands: ["echo e2e"], evidence: ["out/"] },
       issueLabels: ["okloom"],
     }),
@@ -131,4 +135,55 @@ test("作業役として起動されたら、未コミットで止め、上限�
     .split("\n")
     .map((line) => JSON.parse(line).decision);
   assert.deepEqual(lines, ["pass", "block", "block", "over_limit"]);
+});
+
+/** 記録（stop-hook.jsonl）の行 */
+function records(repo: string, runId: string): { decision: string; problems: string[] }[] {
+  const log = join(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "okloom");
+  return readFileSync(join(log, "runs", runId, "stop-hook.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+}
+
+// 依存が入っていない worktree の tsc のように、ベースのままで見つからないコマンド
+const MISSING_COMMAND = "okloom-missing-tool-135";
+
+test("何も変えていなければ、依存がなくて落ちる check を動かさずに通す（M4 #135）", () => {
+  const { repo, base } = makeRepo([MISSING_COMMAND]);
+  const env = {
+    OKLOOM_RUN_ID: "e2e-no-changes",
+    OKLOOM_BASE_COMMIT: base,
+    OKLOOM_PROJECT_DIR: ".",
+  };
+  assert.deepEqual(runHook(stopInput(repo), env), {});
+  assert.deepEqual(
+    records(repo, "e2e-no-changes").map((r) => [r.decision, r.problems]),
+    [["pass", []]],
+  );
+
+  // 変更をコミットしたら、check を動かして止める
+  writeFileSync(join(repo, "changed.txt"), "x");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "change");
+  const blocked = runHook(stopInput(repo), env);
+  assert.equal(blocked.decision, "block");
+  assert.match(blocked.reason, new RegExp(MISSING_COMMAND));
+});
+
+test("日本語の Windows で cmd.exe が出すエラーは、止める理由と記録で文字化けしない（M4 #135）", {
+  skip:
+    systemFallbackEncoding() === "shift_jis" ? false : "ANSI コードページが 932 の Windows だけ",
+}, () => {
+  const { repo, base } = makeRepo([MISSING_COMMAND]);
+  writeFileSync(join(repo, "changed.txt"), "x");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "change");
+  const env = { OKLOOM_RUN_ID: "e2e-cp932", OKLOOM_BASE_COMMIT: base, OKLOOM_PROJECT_DIR: "." };
+  const blocked = runHook(stopInput(repo), env);
+  assert.equal(blocked.decision, "block");
+  // cmd.exe の「'…' は、内部コマンドまたは外部コマンド、…として認識されていません。」
+  assert.match(blocked.reason, /内部コマンドまたは外部コマンド/);
+  assert.doesNotMatch(blocked.reason, /\uFFFD/);
+  assert.match(records(repo, "e2e-cp932")[0]?.problems[0] ?? "", /内部コマンドまたは外部コマンド/);
 });

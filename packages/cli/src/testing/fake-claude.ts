@@ -8,6 +8,9 @@
  *   OKLOOM_CLAUDE=<このファイルのパス>       ランナーが本物の代わりにこれを起動する
  *   OKLOOM_FAKE_CLAUDE_SCRIPT=<台本の JSON>  台本（形は下の FakeScript）
  *
+ * 台本の run に `stopHook: true` があれば、本物の claude と同じく `--plugin-dir` のプラグインの Stop hook
+ * （hooks.json）を終わる前に動かし、その判定を stream-json の hook_response の行で返す。hook が止めても続けない。
+ *
  * 起動のたびに台本の runs を先頭から 1 つずつ使う。何回目かは、台本の隣に置く呼び出しの記録
  * （<台本>.calls.jsonl。1 回の起動につき 1 行）の行数で決める。テストはこの記録を読んで、
  * 渡された引数・作業ディレクトリ・プロンプト・OKLOOM_ で始まる環境変数を確かめられる。
@@ -24,7 +27,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 /**
  * stream-json に出すツールの呼び出し 1 回と、その結果。本物の claude 2.1.345 と同じ形の assistant（tool_use）と
@@ -87,6 +90,11 @@ export type FakeRun = {
   readonly rawStdout?: string;
   /** stream-json で、結果の前に出すツールの呼び出しと hook の判定（順に出す） */
   readonly trace?: readonly FakeTraceEvent[];
+  /**
+   * true なら、作業のあと `--plugin-dir` のプラグインの Stop hook を本当に動かし、判定を trace の後ろに足す。
+   * `--plugin-dir` がなければ終了コード 2 で止まる
+   */
+  readonly stopHook?: boolean;
   readonly stderr?: string;
 };
 
@@ -169,11 +177,59 @@ function act(run: FakeRun, cwd: string): void {
   }
 }
 
-function traceLines(run: FakeRun, sessionId: string): string[] {
+type HooksJson = {
+  readonly hooks?: {
+    readonly Stop?: readonly {
+      readonly hooks?: readonly { type?: string; command?: string; args?: readonly string[] }[];
+    }[];
+  };
+};
+
+/**
+ * `--plugin-dir` のプラグインの Stop hook を、Claude Code と同じく exec form で動かす（${CLAUDE_PLUGIN_ROOT} を
+ * 置き換え、入力の JSON を標準入力に渡す）。hook が標準出力に書いた JSON を、hook の判定として返す
+ */
+function runStopHooks(args: readonly string[], sessionId: string): FakeHookResponse[] {
+  const pluginDirs = args.flatMap((arg, i) => (arg === "--plugin-dir" ? [args[i + 1] ?? ""] : []));
+  if (pluginDirs.length === 0) fail("stopHook には --plugin-dir が要ります");
+  const responses: FakeHookResponse[] = [];
+  const variable = ["$", "{CLAUDE_PLUGIN_ROOT}"].join("");
+  for (const dir of pluginDirs) {
+    const root = resolve(dir);
+    const hooks = JSON.parse(readFileSync(join(root, "hooks", "hooks.json"), "utf8")) as HooksJson;
+    for (const hook of (hooks.hooks?.Stop ?? []).flatMap((group) => group.hooks ?? [])) {
+      if (hook.type !== "command" || hook.command === undefined) continue;
+      const expand = (value: string) => value.replaceAll(variable, root);
+      const result = spawnSync(expand(hook.command), (hook.args ?? []).map(expand), {
+        input: JSON.stringify({
+          session_id: sessionId,
+          transcript_path: join(process.cwd(), "fake-transcript.jsonl"),
+          cwd: process.cwd(),
+          permission_mode: "acceptEdits",
+          hook_event_name: "Stop",
+          stop_hook_active: false,
+          last_assistant_message: "done",
+        }),
+        encoding: "utf8",
+        env: { ...process.env, CLAUDE_PLUGIN_ROOT: root },
+      });
+      if (result.status !== 0) fail(`Stop hook が失敗しました: ${result.stderr}`);
+      const stdout = result.stdout.trim();
+      responses.push({ hook: "Stop", output: stdout === "" ? {} : JSON.parse(stdout) });
+    }
+  }
+  return responses;
+}
+
+function traceLines(
+  run: FakeRun,
+  sessionId: string,
+  hookResponses: readonly FakeHookResponse[],
+): string[] {
   const lines: unknown[] = [
     { type: "system", subtype: "init", cwd: process.cwd(), session_id: sessionId, tools: [] },
   ];
-  for (const [index, event] of (run.trace ?? []).entries()) {
+  for (const [index, event] of [...(run.trace ?? []), ...hookResponses].entries()) {
     if ("hook" in event) {
       const output = JSON.stringify(event.output);
       lines.push({
@@ -224,7 +280,7 @@ function traceLines(run: FakeRun, sessionId: string): string[] {
   return lines.map((line) => JSON.stringify(line));
 }
 
-function respond(run: FakeRun, stream: boolean): void {
+function respond(run: FakeRun, stream: boolean, args: readonly string[]): void {
   if (run.stderr !== undefined) {
     process.stderr.write(run.stderr);
   }
@@ -234,6 +290,7 @@ function respond(run: FakeRun, stream: boolean): void {
     process.stdout.write(run.rawStdout);
   } else {
     const sessionId = run.sessionId ?? randomUUID();
+    const hookResponses = run.stopHook === true ? runStopHooks(args, sessionId) : [];
     const common = {
       type: "result",
       subtype,
@@ -257,7 +314,9 @@ function respond(run: FakeRun, stream: boolean): void {
           }
         : { ...common, errors: run.errors ?? [] };
     if (stream) {
-      process.stdout.write(`${[...traceLines(run, sessionId), JSON.stringify(body)].join("\n")}\n`);
+      process.stdout.write(
+        `${[...traceLines(run, sessionId, hookResponses), JSON.stringify(body)].join("\n")}\n`,
+      );
     } else {
       process.stdout.write(JSON.stringify(body));
     }
@@ -301,7 +360,7 @@ function main(): void {
   }
   checkExpect(run, args, prompt);
   act(run, process.cwd());
-  setTimeout(() => respond(run, stream), run.delayMs ?? 0);
+  setTimeout(() => respond(run, stream, args), run.delayMs ?? 0);
 }
 
 main();

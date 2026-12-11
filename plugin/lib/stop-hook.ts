@@ -10,6 +10,14 @@
 // E2E の証拠の置き場所（e2e.evidence）の中の git の管理外のファイルは、未コミットの変更に数えない。
 // 作業役が手元で E2E を動かすと残るが、検証ゲートが消してから E2E を動かす（decisions.md「M3 #105」）。
 //
+// 作業役がベースから何もコミットしておらず、未コミットの変更もないときは、check を動かさずに通す。
+// 落ちてもベースのままの状態（依存が入っていない worktree など）で、作業役には直すものがない。
+// 何も変えなかった実行は、ランナーが検証の前に人に回す（decisions.md「M4 #86」「M4 #135」）。
+//
+// コマンドの出力は、UTF-8 として読めない行を OS とロケールの既定の文字コードで読み直す（Windows は ANSI
+// コードページ、Linux・macOS はロケールの環境変数から決める。output-encoding.ts）。日本語の Windows の cmd.exe の
+// エラー（cp932）などが、止める理由と記録で文字化けしないようにする。
+//
 // 作業役の見分け方（環境変数）と記録の置き場所は hook-common.ts を参照。
 
 import { type SpawnSyncReturns, spawnSync } from "node:child_process";
@@ -34,6 +42,7 @@ import {
   stateDirOf,
   workerEnvOf,
 } from "./hook-common.ts";
+import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 
 export { stateDirOf };
 
@@ -116,7 +125,12 @@ function statusLines(output: string): string[] {
 }
 
 /** 作業役に直させることを並べる。空なら終わってよい。 */
-function findProblems(cwd: string, env: Env, config: OkloomConfig): string[] {
+function findProblems(
+  cwd: string,
+  env: Env,
+  config: OkloomConfig,
+  outputEncoding: string | null,
+): string[] {
   const projectDir = env.OKLOOM_PROJECT_DIR || ".";
   const repoRoot = git(cwd, ["rev-parse", "--show-toplevel"]).trim();
 
@@ -132,6 +146,9 @@ function findProblems(cwd: string, env: Env, config: OkloomConfig): string[] {
     problems.push(
       `コミットしていない変更があります（git status --porcelain）。必要な変更はコミットし、不要なものは消してください:\n${shown}${more}`,
     );
+  } else if (commitsSinceBase(repoRoot, env) === 0) {
+    // 何も変えていない。check が落ちてもベースのまま（環境のせいなど）で、作業役には直すものがない
+    return problems;
   }
 
   const projectRoot = join(repoRoot, projectDir);
@@ -143,7 +160,6 @@ function findProblems(cwd: string, env: Env, config: OkloomConfig): string[] {
         cwd: projectRoot,
         env: { ...process.env, [BASELINE_REPORT_ENV]: report },
         shell: true,
-        encoding: "utf8",
         maxBuffer: 64 * 1024 * 1024,
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -156,13 +172,26 @@ function findProblems(cwd: string, env: Env, config: OkloomConfig): string[] {
       ) {
         continue;
       }
-      problems.push(checkProblem(command, projectDir, result));
+      problems.push(checkProblem(command, projectDir, result, outputEncoding));
       break;
     }
   } finally {
     rmSync(reportDir, { recursive: true, force: true });
   }
   return problems;
+}
+
+/** ベースのコミットから HEAD までのコミットの数（ランナーが「何も変えなかった」と見るのと同じ数え方。M4 #86） */
+function commitsSinceBase(repoRoot: string, env: Env): number {
+  const baseCommit = env.OKLOOM_BASE_COMMIT ?? "";
+  return Number(git(repoRoot, ["rev-list", "--count", `${baseCommit}..HEAD`]).trim());
+}
+
+/** コマンドの出力のバイト列を文字列にする（output-encoding.ts） */
+function decodeOutput(bytes: Buffer | null | undefined, outputEncoding: string | null): string {
+  if (bytes === null || bytes === undefined) return "";
+  const decoder = createOutputDecoder(outputEncoding);
+  return decoder.write(bytes) + decoder.end();
 }
 
 /** `okloom baseline` の報告が、記録と違う入力があるだけ（動かせない入力がない）か */
@@ -178,7 +207,8 @@ function onlyBaselineChanges(report: string): boolean {
 function checkProblem(
   command: string,
   projectDir: string,
-  result: SpawnSyncReturns<string>,
+  result: SpawnSyncReturns<Buffer>,
+  outputEncoding: string | null,
 ): string {
   const how =
     result.error !== undefined
@@ -186,7 +216,9 @@ function checkProblem(
       : result.signal !== null
         ? `シグナル ${result.signal} で止まりました`
         : `終了コード ${result.status}`;
-  const output = tail(`${result.stdout ?? ""}${result.stderr ?? ""}`);
+  const output = tail(
+    `${decodeOutput(result.stdout, outputEncoding)}${decodeOutput(result.stderr, outputEncoding)}`,
+  );
   return `チェックが通っていません: \`${command}\`（${projectDir} で実行、${how}）\n${output}`;
 }
 
@@ -208,6 +240,11 @@ export type RunStopHookOptions = {
   readonly env: Env;
   readonly maxBlocks?: number;
   readonly now?: () => Date;
+  /**
+   * コマンドの出力のうち UTF-8 として読めない行を読み直す文字コード。省略時は、Windows なら ANSI コードページ
+   * （日本語の Windows なら `shift_jis`）、Linux・macOS ならロケールの文字コード（UTF-8 なら null。output-encoding.ts）
+   */
+  readonly outputEncoding?: string | null;
 };
 
 /** Stop hook の入力（JSON.parse 済み）を受け取り、Claude Code に返す JSON を決める。 */
@@ -250,7 +287,9 @@ export function runStopHook(input: unknown, options: RunStopHookOptions): StopHo
     const config = loadConfig(parsed.cwd, options.env);
     mode = config.modes.stopHook;
     if (mode === "off") return {};
-    problems = findProblems(parsed.cwd, options.env, config);
+    const outputEncoding =
+      options.outputEncoding === undefined ? systemFallbackEncoding() : options.outputEncoding;
+    problems = findProblems(parsed.cwd, options.env, config, outputEncoding);
   } catch (error) {
     // 設定が読めないなど、作業役には直せない。止めても詰まるだけなので通し、記録する。
     const message = messageOf(error);

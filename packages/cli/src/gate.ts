@@ -26,8 +26,8 @@
  * off は動かさない（両方 off なら setup も動かさない）。observe は動かすが、落ちても不合格にせず、
  * 止めていたはずの理由を結果の observed に残して次の段に進む。1〜4 は常に enforce。
  *
- * コマンドの出力は UTF-8 として読み、Windows では UTF-8 として読めない行を OS の既定の文字コードで読み直す
- * （output-encoding.ts）。
+ * コマンドの出力は UTF-8 として読み、UTF-8 として読めない行を OS とロケールの既定の文字コードで読み直す
+ * （Windows は ANSI コードページ、Linux・macOS はロケールの環境変数から決める。output-encoding.ts）。
  * 結果・コマンドの出力・証拠は、呼ぶ側が渡した出力先のディレクトリ（実行記録の置き場所）に書く。
  * 使い方の誤り（出力先が空でないなど）は例外を投げ、それ以外の失敗は例外ではなく結果で返す。
  */
@@ -105,7 +105,7 @@ export type GateOptions = {
   /**
    * コマンドの出力のうち、UTF-8 として読めない行を読み直す文字コード（WHATWG Encoding の名前。
    * 例：`shift_jis`）。null なら読み直さない。省略時は Windows では ANSI コードページ
-   * （日本語の Windows なら `shift_jis`）、それ以外の OS では null（output-encoding.ts）
+   * （日本語の Windows なら `shift_jis`）、Linux・macOS ではロケールの文字コード（UTF-8 なら null。output-encoding.ts）
    */
   readonly outputEncoding?: string | null;
   /**

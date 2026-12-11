@@ -134,6 +134,58 @@ test("チェックが通らなければ止め、コマンドと出力を示す",
   assert.doesNotMatch(output.reason, /コミットしていない変更/);
 });
 
+test("何もコミットしておらず未コミットの変更もなければ、check が落ちる（依存がない）worktree でも動かさずに通す（M4 #135）", () => {
+  // ベースのままでは落ちる check（依存が入っていない worktree の tsc のように）
+  const { repo, base } = makeRepo(".", {
+    check: { commands: [`node -e "process.exit(1)"`] },
+  });
+  assert.deepEqual(runStopHook(input(repo), { env: envOf(base) }), {});
+  assert.deepEqual(
+    events(repo).map((e) => [e.decision, e.problems]),
+    [["pass", []]],
+  );
+
+  // 未コミットの変更があれば、check も動かして示す
+  writeFileSync(join(repo, "new.txt"), "x");
+  const dirty = runStopHook(input(repo), { env: envOf(base) });
+  assert.ok("decision" in dirty);
+  assert.match(dirty.reason, /コミットしていない変更/);
+  assert.match(dirty.reason, /チェックが通っていません/);
+
+  // コミットがあれば、check を動かして止める
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "change");
+  const committed = runStopHook(input(repo), { env: envOf(base) });
+  assert.ok("decision" in committed);
+  assert.match(committed.reason, /チェックが通っていません: `node -e "process\.exit\(1\)"`/);
+  assert.doesNotMatch(committed.reason, /コミットしていない変更/);
+});
+
+test("チェックの出力の UTF-8 として読めない行は、指定の文字コード（cp932 など）で読み直す（M4 #135）", () => {
+  // 「あいう」の cp932 のバイト列の行と、UTF-8 の行を出して落ちる
+  const script = [
+    "process.stdout.write(Buffer.from([0x82, 0xa0, 0x82, 0xa2, 0x82, 0xa4, 0x0a]));",
+    "process.stdout.write('UTF-8 の行\\n');",
+    "process.exit(1);",
+  ].join(" ");
+  const { repo, base } = makeRepo(".", { check: { commands: ["node cp932.mjs"] } });
+  writeFileSync(join(repo, "cp932.mjs"), script);
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "change");
+
+  const sjis = runStopHook(input(repo), { env: envOf(base), outputEncoding: "shift_jis" });
+  assert.ok("decision" in sjis);
+  assert.match(sjis.reason, /あいう\nUTF-8 の行/);
+  // 記録にも読める形で残る
+  assert.match(events(repo).at(-1)?.problems[0] ?? "", /あいう/);
+
+  // 読み直さなければ（Windows 以外の既定）、UTF-8 として読む
+  const utf8 = runStopHook(input(repo, "session-2"), { env: envOf(base), outputEncoding: null });
+  assert.ok("decision" in utf8);
+  assert.match(utf8.reason, /\uFFFD/);
+  assert.match(utf8.reason, /UTF-8 の行/);
+});
+
 test("同じセッションで上限（既定 2）回止めたら、3 回目は通して記録する", () => {
   const { repo, base } = makeRepo();
   writeFileSync(join(repo, "new.txt"), "x");
