@@ -8,7 +8,8 @@
     "okloom": "dist/okloom.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "packs"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json"

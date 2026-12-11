@@ -1,0 +1,119 @@
+{
+  "version": 1,
+  "id": "python-uv",
+  "title": "Python と uv（ruff・mypy・pytest）",
+  "match": { "ecosystem": "python", "packageManager": "uv" },
+  "maxAgeDays": 180,
+  "settings": [
+    {
+      "id": "mypy-strict",
+      "target": { "kind": "tool", "name": "mypy", "range": ">=2.0,<3" },
+      "files": ["pyproject.toml"],
+      "format": "toml",
+      "key": ["tool", "mypy", "strict"],
+      "value": true,
+      "description": "任意の検査をまとめて有効にする（既定は無効）。mypy の手引きは、--strict で通ることを目標に挙げている",
+      "sources": [
+        {
+          "url": "https://mypy.readthedocs.io/en/stable/config_file.html",
+          "title": "mypy: The mypy configuration file（strict）",
+          "retrievedAt": "2026-12-11"
+        },
+        {
+          "url": "https://mypy.readthedocs.io/en/stable/existing_code.html",
+          "title": "mypy: Using mypy with an existing codebase（Introduce stricter options）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    }
+  ],
+  "notes": [
+    {
+      "id": "python-314-deferred-annotations",
+      "target": { "kind": "language", "name": "python", "range": ">=3.14,<3.15" },
+      "text": "Python 3.14 から、関数・クラス・モジュールの注釈はすぐには評価されない（PEP 649・PEP 749）。前方参照の注釈を文字列で囲む必要はない。実行時に注釈を読むときは annotationlib（get_annotations と Format）を使う。from __future__ import annotations を書いたモジュールでは、注釈はこれまでどおり文字列になる。",
+      "sources": [
+        {
+          "url": "https://docs.python.org/3/whatsnew/3.14.html",
+          "title": "What's new in Python 3.14（PEP 649 & PEP 749）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "python-314-asyncio-get-event-loop",
+      "target": { "kind": "language", "name": "python", "range": ">=3.14,<3.15" },
+      "text": "Python 3.14 から、asyncio.get_event_loop() は今のイベントループがないと RuntimeError を出し、ループを作らなくなった。非同期の関数を動かすには asyncio.run() を使う。",
+      "sources": [
+        {
+          "url": "https://docs.python.org/3/whatsnew/3.14.html",
+          "title": "What's new in Python 3.14（asyncio）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "ruff-017-defaults",
+      "target": { "kind": "tool", "name": "ruff", "range": ">=0.17.0,<0.18" },
+      "text": "Ruff 0.17 で既定の規則の組が変わった（DTZ001 などの flake8-datetimez の一部を外し、F406 を足した）。select を書かなければ、公式の Default Rules の一覧が使われる。Python の版を設定していないと 3.11 として扱うので、project.requires-python（か tool.ruff の target-version）を書く。",
+      "sources": [
+        {
+          "url": "https://raw.githubusercontent.com/astral-sh/ruff/main/CHANGELOG.md",
+          "title": "Ruff changelog（0.17.0 Breaking changes）",
+          "retrievedAt": "2026-12-11"
+        },
+        {
+          "url": "https://docs.astral.sh/ruff/default-rules/",
+          "title": "Ruff: Default Rules",
+          "retrievedAt": "2026-12-11"
+        },
+        {
+          "url": "https://docs.astral.sh/ruff/configuration/",
+          "title": "Ruff: Configuring Ruff（Inferring the Python version）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "mypy-2-defaults",
+      "target": { "kind": "tool", "name": "mypy", "range": ">=2.0,<3" },
+      "text": "mypy 2.0 から strict_bytes（bytearray と memoryview を bytes として扱わない）と local_partial_types が既定で有効。allow_redefinition_new は allow_redefinition の非推奨の別名。",
+      "sources": [
+        {
+          "url": "https://mypy.readthedocs.io/en/stable/config_file.html",
+          "title": "mypy: The mypy configuration file（strict_bytes・allow_redefinition）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "pytest-9-toml-config",
+      "target": { "kind": "tool", "name": "pytest", "range": ">=9.0,<10" },
+      "text": "pytest 9.0 から、pyproject.toml の [tool.pytest] に TOML の型のまま書ける（addopts を配列で書くなど）。[tool.pytest.ini_options] は INI の書き方で、これまでどおり使える。pytest.toml があれば、空でもほかの設定ファイルより優先される。strict = true は、今後足される厳しさの設定もまとめて有効にするので、pytest の版を固定しているときだけ使う。",
+      "sources": [
+        {
+          "url": "https://docs.pytest.org/en/stable/reference/customize.html",
+          "title": "pytest: Configuration（pyproject.toml・pytest.toml）",
+          "retrievedAt": "2026-12-11"
+        },
+        {
+          "url": "https://docs.pytest.org/en/stable/reference/reference.html",
+          "title": "pytest: API Reference（strict）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "uv-dependency-groups",
+      "target": { "kind": "packageManager", "name": "uv", "range": ">=0.13.0,<0.14" },
+      "text": "uv では、開発用の依存を [dependency-groups]（PEP 735）の dev に書く（uv add --dev）。dev の組は uv run と uv sync で既定で入る。tool.uv.dev-dependencies は古い書き方で、いずれ非推奨になり消える。",
+      "sources": [
+        {
+          "url": "https://docs.astral.sh/uv/concepts/projects/dependencies/",
+          "title": "uv: Managing dependencies（Development dependencies・Legacy dev-dependencies）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    }
+  ]
+}
