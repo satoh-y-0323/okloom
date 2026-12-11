@@ -1,0 +1,868 @@
+/**
+ * プロジェクト層（リポジトリの地図の CLAUDE.md・verify スキル）と `.okloom/config.json` を、`okloom init` の
+ * 材料（検出の結果・コマンドの報告・スタックパック・現在の動作の記録）から作る（docs/decisions.md「M3 #94」）。
+ *
+ * - 決定論で作るもの：設定（コマンドの報告の案）、スタック・アプリの起動方法・コマンド・E2E の動かし方の節
+ * - claude が書くもの：概要・地図（場所と中身）・E2E で確かめる観点。claude には決まった形の JSON
+ *   （LAYER_SCHEMA）だけを返させ、形と中身（地図の場所が実在するかなど）を parseLayerDraft で確かめてから、
+ *   ファイルの文章は Okloom が組み立てる。組み立てたスキルの書式は checkSkillFile で確かめる
+ *
+ * ファイルを書く・コミットする・PR を作るのは init-project-layer.ts。ここは純粋な処理だけを置く。
+ */
+import { type Target as AppTarget, BASELINE_COMMAND, type BaselineFile } from "./baseline.ts";
+import { sourceText } from "./command-discovery.ts";
+import { validateConfig } from "./config.ts";
+import type { ProjectPacks } from "./init-packs.ts";
+import type { ProjectReport, ReadinessFile } from "./readiness.ts";
+import { verdictLabel } from "./readiness.ts";
+import { cell, clip, fence, PR_BODY_MAX_CHARS } from "./report.ts";
+import {
+  type Evidence,
+  flatten,
+  type Item,
+  type Project,
+  type StackFile,
+  showValue,
+  type Value,
+} from "./stack.ts";
+
+/** リポジトリの地図。プロジェクトのディレクトリに置く */
+export const CLAUDE_MD = "CLAUDE.md";
+/** verify スキルの名前と置き場所（プロジェクトのディレクトリから） */
+export const VERIFY_SKILL_NAME = "verify";
+export const VERIFY_SKILL_FILE = `.claude/skills/${VERIFY_SKILL_NAME}/SKILL.md`;
+/** 既存のファイルがあるときに、生成した案を置くディレクトリ（init をかけたディレクトリから） */
+export const PROPOSALS_DIR = ".okloom/proposals";
+
+/** E2E の種類（architecture.md 9 章「E2E の種類ごとの観点」） */
+export const E2E_KINDS = ["web", "cli", "batch", "api", "desktop", "mobile", "cloud"] as const;
+export type E2eKind = (typeof E2E_KINDS)[number];
+const E2E_KIND_LABELS: Readonly<Record<E2eKind, string>> = {
+  web: "Web",
+  cli: "CLI",
+  batch: "バッチ",
+  api: "API",
+  desktop: "デスクトップ",
+  mobile: "スマホ",
+  cloud: "クラウドのジョブ・サービス",
+};
+
+/** 1 つのプロジェクトの材料 */
+export type ProjectMaterials = {
+  readonly project: Project;
+  /** `.okloom/readiness.json` のこのプロジェクトの報告。報告になければ null */
+  readonly report: ProjectReport | null;
+  /** `<プロジェクト>/.okloom/baseline.json`。なければ null */
+  readonly baseline: BaselineFile | null;
+  /** 起動の方法（baseline.ts の detectTarget。決定論）。見つからなければ null と理由 */
+  readonly app: AppTarget | null;
+  readonly appReason: string | null;
+  /** スタックパックを当てはめた結果と、推奨設定の案 */
+  readonly packs: ProjectPacks | null;
+};
+
+export type LayerMaterials = {
+  readonly stack: StackFile;
+  readonly readiness: ReadinessFile;
+  readonly projects: readonly ProjectMaterials[];
+};
+
+/** claude が書く、地図の 1 行 */
+export type MapEntry = { readonly path: string; readonly description: string };
+/** claude が書く、E2E で確かめる観点の 1 つ */
+export type Perspective = { readonly target: string; readonly check: string };
+
+export type ProjectDraft = {
+  readonly path: string;
+  readonly overview: string;
+  readonly map: readonly MapEntry[];
+  readonly verify: {
+    readonly kinds: readonly E2eKind[];
+    readonly perspectives: readonly Perspective[];
+  };
+};
+
+export type LayerDraft = { readonly projects: readonly ProjectDraft[] };
+
+const OVERVIEW_MAX = 800;
+const DESCRIPTION_MAX = 200;
+const MAP_MAX = 60;
+const TARGET_MAX = 120;
+const CHECK_MAX = 400;
+const PERSPECTIVES_MAX = 30;
+const SKILL_DESCRIPTION_MAX = 1024;
+
+/** claude の最後の応答の形（`--json-schema`） */
+export const LAYER_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["projects"],
+  properties: {
+    projects: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["path", "overview", "map", "verify"],
+        properties: {
+          path: { type: "string" },
+          overview: { type: "string", maxLength: OVERVIEW_MAX },
+          map: {
+            type: "array",
+            minItems: 1,
+            maxItems: MAP_MAX,
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["path", "description"],
+              properties: {
+                path: { type: "string" },
+                description: { type: "string", maxLength: DESCRIPTION_MAX },
+              },
+            },
+          },
+          verify: {
+            type: "object",
+            additionalProperties: false,
+            required: ["kinds", "perspectives"],
+            properties: {
+              kinds: {
+                type: "array",
+                minItems: 1,
+                items: { type: "string", enum: [...E2E_KINDS] },
+              },
+              perspectives: {
+                type: "array",
+                minItems: 1,
+                maxItems: PERSPECTIVES_MAX,
+                items: {
+                  type: "object",
+                  additionalProperties: false,
+                  required: ["target", "check"],
+                  properties: {
+                    target: { type: "string", maxLength: TARGET_MAX },
+                    check: { type: "string", maxLength: CHECK_MAX },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+} as const;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function unknownKeys(
+  value: Record<string, unknown>,
+  known: readonly string[],
+  at: string,
+): string[] {
+  return Object.keys(value)
+    .filter((key) => !known.includes(key))
+    .map((key) => `${at}: 知らない項目 ${key}`);
+}
+
+/** 1 行の文。空・改行・上限を超えるものは問題を返す */
+function lineProblems(value: unknown, at: string, max: number): string[] {
+  if (typeof value !== "string" || value.trim() === "")
+    return [`${at}: 空でない文字列にしてください`];
+  if (/[\r\n]/.test(value)) return [`${at}: 1 行にしてください`];
+  if (value.length > max) return [`${at}: ${max} 文字以内にしてください（${value.length} 文字）`];
+  return [];
+}
+
+/**
+ * 地図の場所を、プロジェクトのディレクトリからの `/` 区切りのパスにそろえる。外を指す・絶対パスなら null。
+ * ディレクトリは末尾の `/` を残す
+ */
+export function normalizeMapPath(path: string): string | null {
+  const slashed = path.trim().replaceAll("\\", "/");
+  if (slashed === "" || slashed.startsWith("/") || /^[A-Za-z]:/.test(slashed)) return null;
+  const dir = slashed.endsWith("/");
+  const parts = slashed.split("/").filter((p) => p !== "" && p !== ".");
+  if (parts.length === 0 || parts.includes("..")) return null;
+  return `${parts.join("/")}${dir ? "/" : ""}`;
+}
+
+/**
+ * claude が返した下書きの形と中身を確かめる。プロジェクトは材料と同じものがちょうど 1 回ずつ、地図の場所は
+ * プロジェクトの中に実在する（exists で確かめる）こと、文は決まった長さの 1 行であること
+ */
+export function parseLayerDraft(
+  value: unknown,
+  projectPaths: readonly string[],
+  exists: (projectPath: string, entryPath: string) => boolean,
+): { ok: true; value: LayerDraft } | { ok: false; problems: string[] } {
+  const problems: string[] = [];
+  if (!isRecord(value) || !Array.isArray(value.projects)) {
+    return { ok: false, problems: ["応答に projects の配列がありません"] };
+  }
+  problems.push(...unknownKeys(value, ["projects"], "応答"));
+  const drafts: ProjectDraft[] = [];
+  const seen = new Set<string>();
+  value.projects.forEach((raw: unknown, index: number) => {
+    const at = `projects[${index}]`;
+    if (!isRecord(raw)) {
+      problems.push(`${at}: オブジェクトにしてください`);
+      return;
+    }
+    problems.push(...unknownKeys(raw, ["path", "overview", "map", "verify"], at));
+    const path = typeof raw.path === "string" ? raw.path : "";
+    if (!projectPaths.includes(path)) {
+      problems.push(`${at}: path ${JSON.stringify(raw.path)} は材料のプロジェクトにありません`);
+      return;
+    }
+    if (seen.has(path)) {
+      problems.push(`${at}: プロジェクト ${path} が 2 回あります`);
+      return;
+    }
+    seen.add(path);
+    const where = `プロジェクト ${path}`;
+    const overview = typeof raw.overview === "string" ? raw.overview.trim() : "";
+    if (overview === "") problems.push(`${where} の overview: 空にしないでください`);
+    else if (overview.length > OVERVIEW_MAX) {
+      problems.push(`${where} の overview: ${OVERVIEW_MAX} 文字以内にしてください`);
+    } else if (/^\s*#/m.test(overview)) {
+      problems.push(`${where} の overview: 見出し（#）を使わないでください`);
+    }
+    const map: MapEntry[] = [];
+    const mapSeen = new Set<string>();
+    if (!Array.isArray(raw.map) || raw.map.length === 0 || raw.map.length > MAP_MAX) {
+      problems.push(`${where} の map: 1〜${MAP_MAX} 件の配列にしてください`);
+    } else {
+      raw.map.forEach((entry: unknown, i: number) => {
+        const entryAt = `${where} の map[${i}]`;
+        if (!isRecord(entry)) {
+          problems.push(`${entryAt}: オブジェクトにしてください`);
+          return;
+        }
+        problems.push(...unknownKeys(entry, ["path", "description"], entryAt));
+        const normalized = typeof entry.path === "string" ? normalizeMapPath(entry.path) : null;
+        if (normalized === null) {
+          problems.push(`${entryAt}: path はプロジェクトの中の相対パスにしてください`);
+        } else if (!exists(path, normalized)) {
+          problems.push(`${entryAt}: ${normalized} はありません`);
+        } else if (mapSeen.has(normalized)) {
+          problems.push(`${entryAt}: ${normalized} が 2 回あります`);
+        } else {
+          mapSeen.add(normalized);
+        }
+        const descriptionProblems = lineProblems(
+          entry.description,
+          `${entryAt} の description`,
+          DESCRIPTION_MAX,
+        );
+        problems.push(...descriptionProblems);
+        if (normalized !== null && descriptionProblems.length === 0) {
+          map.push({ path: normalized, description: (entry.description as string).trim() });
+        }
+      });
+    }
+    const verify = raw.verify;
+    const kinds: E2eKind[] = [];
+    const perspectives: Perspective[] = [];
+    if (!isRecord(verify)) {
+      problems.push(`${where} の verify: オブジェクトにしてください`);
+    } else {
+      problems.push(...unknownKeys(verify, ["kinds", "perspectives"], `${where} の verify`));
+      if (!Array.isArray(verify.kinds) || verify.kinds.length === 0) {
+        problems.push(`${where} の verify.kinds: 1 つ以上にしてください`);
+      } else {
+        for (const kind of verify.kinds) {
+          if (!(E2E_KINDS as readonly unknown[]).includes(kind)) {
+            problems.push(
+              `${where} の verify.kinds: ${JSON.stringify(kind)} は ${E2E_KINDS.join("・")} のどれでもありません`,
+            );
+          } else if (!kinds.includes(kind as E2eKind)) {
+            kinds.push(kind as E2eKind);
+          }
+        }
+      }
+      if (
+        !Array.isArray(verify.perspectives) ||
+        verify.perspectives.length === 0 ||
+        verify.perspectives.length > PERSPECTIVES_MAX
+      ) {
+        problems.push(
+          `${where} の verify.perspectives: 1〜${PERSPECTIVES_MAX} 件の配列にしてください`,
+        );
+      } else {
+        verify.perspectives.forEach((p: unknown, i: number) => {
+          const pAt = `${where} の verify.perspectives[${i}]`;
+          if (!isRecord(p)) {
+            problems.push(`${pAt}: オブジェクトにしてください`);
+            return;
+          }
+          problems.push(...unknownKeys(p, ["target", "check"], pAt));
+          const own = [
+            ...lineProblems(p.target, `${pAt} の target`, TARGET_MAX),
+            ...lineProblems(p.check, `${pAt} の check`, CHECK_MAX),
+          ];
+          problems.push(...own);
+          if (own.length === 0) {
+            perspectives.push({
+              target: (p.target as string).trim(),
+              check: (p.check as string).trim(),
+            });
+          }
+        });
+      }
+    }
+    drafts.push({ path, overview, map, verify: { kinds, perspectives } });
+  });
+  for (const path of projectPaths) {
+    if (!seen.has(path)) problems.push(`プロジェクト ${path} がありません`);
+  }
+  if (problems.length > 0) return { ok: false, problems };
+  return {
+    ok: true,
+    value: { projects: projectPaths.map((p) => drafts.find((d) => d.path === p) as ProjectDraft) },
+  };
+}
+
+/**
+ * スキルのファイル（SKILL.md）の書式を確かめる。先頭の `---` で囲んだ frontmatter に、name（英小文字・数字・
+ * `-` の 64 文字以内で、期待する名前と同じ）と description（1 行・1024 文字以内）があり、本文が空でないこと
+ */
+export function checkSkillFile(text: string, expectedName: string): string[] {
+  const match = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text);
+  if (match === null) return ["先頭に --- で囲んだ frontmatter がありません"];
+  const fields = new Map<string, string>();
+  const problems: string[] = [];
+  for (const line of (match[1] ?? "").split("\n")) {
+    const field = /^([a-z-]+):\s*(.*)$/.exec(line);
+    if (field === null) {
+      problems.push(`frontmatter の行が読めません: ${line}`);
+      continue;
+    }
+    fields.set(field[1] ?? "", field[2] ?? "");
+  }
+  const name = fields.get("name");
+  if (name === undefined) problems.push("frontmatter に name がありません");
+  else if (!/^[a-z0-9-]{1,64}$/.test(name))
+    problems.push(`name が英小文字・数字・- の 64 文字以内ではありません: ${name}`);
+  else if (name !== expectedName) problems.push(`name が ${expectedName} ではありません: ${name}`);
+  const description = fields.get("description");
+  if (description === undefined || description.trim() === "")
+    problems.push("frontmatter に description がありません");
+  else if (description.length > SKILL_DESCRIPTION_MAX) {
+    problems.push(`description が ${SKILL_DESCRIPTION_MAX} 文字を超えています`);
+  } else if (/: |^["'&*!|>%@`{[]/.test(description)) {
+    problems.push("description に YAML の書き方（「: 」や先頭の記号）が入っています");
+  }
+  if ((match[2] ?? "").trim() === "") problems.push("本文が空です");
+  return problems;
+}
+
+function evidenceText(evidence: readonly Evidence[]): string {
+  return evidence.map((e) => `${e.file}: ${e.detail}`).join(" / ");
+}
+
+function itemText(item: Item): string {
+  const version =
+    item.version.status === "unknown" ? "（版は不明）" : ` ${showValue(item.version)}`;
+  return `${item.name}${version}`;
+}
+
+function valueText(value: Value): string {
+  return showValue(value);
+}
+
+function projectTitle(path: string): string {
+  return path === "." ? "このリポジトリ" : path;
+}
+
+/** スタックの要約（決定論） */
+export function stackLines(project: Project): string[] {
+  const lines: string[] = [];
+  for (const stack of project.stacks) {
+    const parts = [
+      ...(stack.runtime === null ? [] : [`実行環境 ${itemText(stack.runtime)}`]),
+      `言語 ${itemText(stack.language)}`,
+      `パッケージマネージャ ${valueText(stack.packageManager.name)}${
+        stack.packageManager.version.status === "unknown"
+          ? ""
+          : ` ${valueText(stack.packageManager.version)}`
+      }`,
+    ];
+    if (stack.frameworks.length > 0)
+      parts.push(`フレームワーク ${stack.frameworks.map(itemText).join("・")}`);
+    if (stack.tools.length > 0) parts.push(`道具 ${stack.tools.map(itemText).join("・")}`);
+    lines.push(`- ${stack.ecosystem}: ${parts.join(" / ")}`);
+  }
+  if (project.databases.length > 0)
+    lines.push(`- DB: ${project.databases.map(itemText).join("・")}`);
+  if (project.workspaces.length > 0) lines.push(`- workspaces: ${project.workspaces.join("・")}`);
+  if (project.unsupported.length > 0) {
+    lines.push(`- Okloom が対応していないスタックの印: ${project.unsupported.join("・")}`);
+  }
+  if (lines.length === 0) lines.push("- スタックは検出できなかった");
+  return lines;
+}
+
+/** アプリの起動方法（決定論） */
+export function startLines(materials: ProjectMaterials): string[] {
+  const { app } = materials;
+  if (app === null) {
+    return [
+      `起動の方法は見つからなかった（${materials.appReason ?? "理由は不明"}）。人が書き足す。`,
+    ];
+  }
+  if (app.kind === "web") {
+    return [
+      `Web のサーバー: \`${app.start}\` で起動する。ポートは環境変数 \`${app.portEnv}\` で渡す。`,
+      `根拠: ${evidenceText(app.evidence)}`,
+    ];
+  }
+  return [
+    `CLI: \`${app.command} <引数>\` で動かす（使い方は \`${app.command} --help\`）。`,
+    `根拠: ${evidenceText(app.evidence)}`,
+  ];
+}
+
+function bullets(items: readonly string[], empty: string): string[] {
+  return items.length === 0 ? [`- ${empty}`] : items.map((c) => `- \`${c}\``);
+}
+
+/** コマンドの節（決定論。設定の案と同じもの） */
+export function commandLines(materials: ProjectMaterials): string[] {
+  const { report } = materials;
+  if (report === null) {
+    return [
+      "コマンドの報告（`.okloom/readiness.json`）にこのプロジェクトがない。`okloom init --commands --run` で作る。",
+    ];
+  }
+  const { config } = report;
+  return [
+    "動かして通ったコマンドだけを書いている（`okloom init --commands --run`）。検証ゲートは `.okloom/config.json` のものを動かす。",
+    "",
+    "準備（依存のインストールなど）:",
+    ...bullets(config.setup, "なし"),
+    "",
+    "チェック（型・lint・テスト）:",
+    ...bullets(config.check.commands, "通るものがない"),
+    "",
+    "E2E:",
+    ...bullets(config.e2e.commands, "通るものがない"),
+    ...(config.e2e.evidence.length === 0
+      ? []
+      : ["", `E2E の証拠の置き場所: ${config.e2e.evidence.map((e) => `\`${e}\``).join("・")}`]),
+  ];
+}
+
+const GENERATED_NOTE = (date: string) =>
+  `<!-- okloom init --project-layer が ${date} に生成した。人が PR で確かめて採用する。直してよい -->`;
+
+/** リポジトリの地図（CLAUDE.md）。概要と地図は claude、ほかは決定論 */
+export function renderClaudeMd(
+  materials: ProjectMaterials,
+  draft: ProjectDraft,
+  date: string,
+): string {
+  const lines = [
+    GENERATED_NOTE(date),
+    "",
+    `# ${projectTitle(materials.project.path)}：リポジトリの地図`,
+    "",
+    draft.overview,
+    "",
+    "## スタック",
+    "",
+    ...stackLines(materials.project),
+    "",
+    "## アプリの起動方法",
+    "",
+    ...startLines(materials),
+    "",
+    "## コマンド",
+    "",
+    ...commandLines(materials),
+    "",
+    "## 地図",
+    "",
+    "| 場所 | 中身 |",
+    "|---|---|",
+    ...draft.map.map((e) => `| \`${cell(e.path)}\` | ${cell(e.description)} |`),
+    "",
+    "## 検証",
+    "",
+    `E2E で何をどう確かめるかは \`${VERIFY_SKILL_FILE}\`（スキル ${VERIFY_SKILL_NAME}）にある。`,
+    "",
+  ];
+  return lines.join("\n");
+}
+
+/** verify スキル（SKILL.md）。観点は claude、ほかは決定論 */
+export function renderVerifySkill(
+  materials: ProjectMaterials,
+  draft: ProjectDraft,
+  date: string,
+): string {
+  const kinds = draft.verify.kinds.map((k) => E2E_KIND_LABELS[k]).join("・");
+  const owner =
+    materials.project.path === "." ? "このリポジトリの" : `${materials.project.path} の`;
+  const description = `${owner} E2E（${kinds}）で、何をどう確かめるか。変更を確かめるときと、E2E のテストを書くときに使う。`;
+  const report = materials.report;
+  const e2e = report?.config.e2e;
+  const baseline = materials.baseline;
+  const lines = [
+    "---",
+    `name: ${VERIFY_SKILL_NAME}`,
+    `description: ${description}`,
+    "---",
+    "",
+    GENERATED_NOTE(date),
+    "",
+    `# ${VERIFY_SKILL_NAME}（${projectTitle(materials.project.path)}）`,
+    "",
+    "このアプリに固有のことだけを書く。E2E の種類ごとの汎用の観点（Web・CLI など）は、Okloom のコアパックが持つ。",
+    "",
+    "## 種類",
+    "",
+    ...draft.verify.kinds.map((k) => `- ${E2E_KIND_LABELS[k]}`),
+    "",
+    "## 動かし方",
+    "",
+    ...startLines(materials),
+    "",
+    "E2E のコマンド:",
+    ...bullets(e2e?.commands ?? [], "通るものがない（足りないもの）"),
+    ...(e2e === undefined || e2e.evidence.length === 0
+      ? []
+      : [
+          "",
+          `証拠（スクリーンショット・結果のファイル）の置き場所: ${e2e.evidence.map((e) => `\`${e}\``).join("・")}`,
+        ]),
+    ...(baseline === null
+      ? []
+      : [
+          "",
+          `差分テスト: \`${BASELINE_COMMAND}\` が、記録した現在の動作（\`.okloom/baseline.json\` の ${baseline.cases.length} 件の入力）といまの動作を比べる。意図して振る舞いを変えたときは、人が記録し直す。`,
+        ]),
+    "",
+    "## 観点",
+    "",
+    ...draft.verify.perspectives.map((p) => `- **${p.target}**：${p.check}`),
+    "",
+  ];
+  return lines.join("\n");
+}
+
+/** 設定（`.okloom/config.json`）。コマンドの報告の案をそのまま使い、設定の検証にかける */
+export function renderConfig(report: ProjectReport | null): {
+  text: string | null;
+  problems: string[];
+} {
+  if (report === null) return { text: null, problems: ["コマンドの報告にこのプロジェクトがない"] };
+  if (report.configProblems.length > 0) return { text: null, problems: [...report.configProblems] };
+  const checked = validateConfig(report.config);
+  if (!checked.ok) return { text: null, problems: [...checked.problems] };
+  return { text: `${JSON.stringify(report.config, null, 2)}\n`, problems: [] };
+}
+
+/** プロンプトに入れる、1 つのプロジェクトの材料の要約 */
+function materialsSummary(materials: ProjectMaterials): string {
+  const lines = [
+    `### プロジェクト ${materials.project.path}`,
+    "",
+    "スタック:",
+    ...stackLines(materials.project),
+    "",
+  ];
+  lines.push("起動:", ...startLines(materials), "");
+  lines.push(...commandLines(materials), "");
+  if (materials.report !== null) {
+    const failing = materials.report.commands.filter((c) => c.verdict !== "pass");
+    if (failing.length > 0) {
+      lines.push(
+        "通らなかったコマンド:",
+        ...failing.map((c) => `- \`${c.command}\`：${verdictLabel(c.verdict)}`),
+        "",
+      );
+    }
+    const e2eDirs = materials.report.config.protectedPaths.filter((p) => /e2e/i.test(p));
+    if (e2eDirs.length > 0) lines.push(`E2E のテストの場所: ${e2eDirs.join("・")}`, "");
+  }
+  if (materials.baseline !== null) {
+    lines.push(
+      "記録した現在の動作の入力（理由）:",
+      ...materials.baseline.cases.slice(0, 20).map((c) => `- ${c.id}：${c.reason}`),
+      "",
+    );
+  }
+  return lines.join("\n");
+}
+
+/** claude に渡すプロンプト。ゴール・理由・完了条件と材料を渡し、手順は固定しない */
+export function buildLayerPrompt(materials: LayerMaterials): string {
+  const paths = materials.projects.map((p) => p.project.path);
+  return [
+    "# プロジェクト層の下書き",
+    "",
+    "## ゴール",
+    "このリポジトリのプロジェクトごとに、作業役（無人で Issue を処理する Claude Code）がリポジトリを理解する入口になる文章の下書きを、決まった形の JSON で返す。",
+    "- overview：このプロジェクトが何をするものか（3〜6 文。見出しは使わない）",
+    "- map：主要な場所（ディレクトリかファイル。プロジェクトのディレクトリからの相対パス。ディレクトリは末尾に /）と、その中身を 1 行で。作業役が最初に開くべき場所を優先し、生成物・依存・キャッシュは入れない",
+    `- verify：E2E の種類（${E2E_KINDS.join("・")} から）と、このアプリの E2E で確かめるべき観点（target は画面・コマンド・API などの対象、check は何をどう確かめるか。1 行ずつ）`,
+    "",
+    "## 理由",
+    "スタック・コマンド・起動方法・設定は Okloom が決定論で書く。あなたが書くのは、ファイルを読まないとわからない部分（役割・地図・観点）だけ。下書きは人が PR で確かめてから採用する。",
+    "",
+    "## 完了条件",
+    `- projects は ${paths.map((p) => JSON.stringify(p)).join("・")} をちょうど 1 回ずつ含む`,
+    "- map の場所はすべて実在する（Okloom が確かめ、ないものがあれば下書き全体を採らない）",
+    "- 観点は、既存の E2E のテスト・README・画面やコマンドの実装から読み取れるものにする。推測で機能を足さない",
+    "- ファイルは書かない（読むだけ）",
+    "",
+    "## 材料（Okloom が決定論で集めたもの）",
+    "",
+    ...materials.projects.map(materialsSummary),
+  ].join("\n");
+}
+
+/** 生成したファイル 1 つ。path は init をかけたディレクトリからのパス */
+export type GeneratedFile = {
+  readonly path: string;
+  /** 決定論・claude の下書きを含む・材料（init が書いたもの） */
+  readonly origin: "deterministic" | "claude" | "material";
+  /**
+   * - create：新しく置いた
+   * - proposal：既存のファイルがあるので書き換えず、案を proposalPath に置いた
+   * - unchanged：既存と同じなので何もしない
+   * - updated：材料（init が書いたもの）を手元のもので置き換えた
+   */
+  readonly placement: "create" | "proposal" | "unchanged" | "updated";
+  readonly proposalPath: string | null;
+  /** 既存との差分（proposal のとき） */
+  readonly diff: string | null;
+};
+
+export type LayerPullRequestInput = {
+  readonly materials: LayerMaterials;
+  readonly files: readonly GeneratedFile[];
+  /** 設定を作れなかったプロジェクトと理由 */
+  readonly configProblems: readonly {
+    readonly path: string;
+    readonly problems: readonly string[];
+  }[];
+  readonly base: { readonly branch: string; readonly commit: string };
+  readonly claudeCostUsd: number;
+};
+
+const ORIGIN_LABELS = {
+  deterministic: "決定論",
+  claude: "claude の下書き＋決定論",
+  material: "init の材料",
+};
+const PLACEMENT_LABELS = {
+  create: "新しく置いた",
+  proposal: "既存があるので書き換えず、案を置いた",
+  unchanged: "既存と同じ（変えない）",
+  updated: "手元の内容で更新した",
+};
+const DIFF_MAX = 8_000;
+
+function evidenceSection(materials: LayerMaterials): string[] {
+  const lines = [
+    `材料: \`.okloom/stack.json\`（${materials.stack.confirmedAt} に確定）`,
+    "",
+    "| 項目 | 値 | 根拠 |",
+    "|---|---|---|",
+  ];
+  for (const fact of flatten(materials.stack.projects)) {
+    const value = fact.value;
+    const evidence =
+      value.status === "detected"
+        ? evidenceText(value.evidence)
+        : value.status === "conflict"
+          ? value.candidates.map((c) => `${c.value}: ${evidenceText(c.evidence)}`).join(" / ")
+          : fact.manual
+            ? "人が指定"
+            : "—";
+    lines.push(`| ${cell(fact.label)} | ${cell(showValue(value))} | ${cell(evidence)} |`);
+  }
+  for (const project of materials.projects) {
+    if (project.app !== null) {
+      lines.push(
+        `| ${cell(`${project.project.path} の起動`)} | ${cell(project.app.kind === "web" ? project.app.start : project.app.command)} | ${cell(evidenceText(project.app.evidence))} |`,
+      );
+    }
+  }
+  return lines;
+}
+
+function commandsSection(materials: LayerMaterials): string[] {
+  const { readiness } = materials;
+  const lines = [
+    `材料: \`.okloom/readiness.json\`（コミット ${readiness.location.commit.slice(0, 12)} を一時的な worktree で ${readiness.runs} 回ずつ動かした。${readiness.generatedAt}）`,
+    "",
+  ];
+  for (const project of materials.projects) {
+    lines.push(`**${project.project.path}**`, "");
+    if (project.report === null) {
+      lines.push("報告にない（動かしていない）", "");
+      continue;
+    }
+    lines.push("| 段 | コマンド | 判定 | 回ごと | 根拠 |", "|---|---|---|---|---|");
+    for (const c of project.report.commands) {
+      lines.push(
+        `| ${c.stage} | \`${cell(c.command)}\` | ${verdictLabel(c.verdict)} | ${c.outcomes.join(" ")} | ${cell(sourceText(c.sources))} |`,
+      );
+    }
+    lines.push("");
+  }
+  return lines;
+}
+
+function gapsSection(input: LayerPullRequestInput): string[] {
+  const lines: string[] = [];
+  for (const project of input.materials.projects) {
+    for (const gap of project.report?.gaps ?? []) {
+      lines.push(`- ${project.project.path}：${gap.message}（${gap.kind}）`);
+    }
+    if (project.report === null) lines.push(`- ${project.project.path}：コマンドの報告がない`);
+    if (project.app === null)
+      lines.push(
+        `- ${project.project.path}：起動の方法が見つからない（${project.appReason ?? ""}）`,
+      );
+    if (project.baseline === null)
+      lines.push(
+        `- ${project.project.path}：現在の動作の記録（\`okloom init --baseline --run\`）がない`,
+      );
+  }
+  for (const { path, problems } of input.configProblems) {
+    lines.push(`- ${path}：設定を作れなかった（${problems.join("。")}）`);
+  }
+  return lines.length === 0 ? ["- なし"] : lines;
+}
+
+function baselineSection(materials: LayerMaterials): string[] {
+  const lines: string[] = [];
+  for (const project of materials.projects) {
+    const b = project.baseline;
+    if (b === null) {
+      lines.push(`- ${project.project.path}：記録なし`);
+      continue;
+    }
+    lines.push(
+      `- ${project.project.path}：コミット ${b.commit.slice(0, 12)} で ${b.cases.length} 件の入力を記録（${b.runs} 回ずつ。外した入力 ${b.excluded.length} 件）。check に \`${BASELINE_COMMAND}\` が入る`,
+    );
+  }
+  return lines;
+}
+
+function packsSection(materials: LayerMaterials): string[] {
+  const lines: string[] = [];
+  for (const project of materials.projects) {
+    const packs = project.packs;
+    if (packs === null || packs.packs.length === 0) {
+      lines.push(`- ${project.project.path}：合うパックがない`);
+      continue;
+    }
+    const notes = packs.packs.reduce(
+      (n, p) => n + p.notes.filter((e) => e.status.kind !== "out-of-range").length,
+      0,
+    );
+    lines.push(
+      `- ${project.project.path}：${packs.packs.map((p) => p.pack.id).join("・")}（版ごとの注意点 ${notes} 件は、\`okloom run\` が作業役のプロンプトに入れる）`,
+    );
+    for (const plan of packs.settings) {
+      for (const { setting, state } of plan.keys) {
+        const key = setting.item.key.join(".");
+        if (state.kind === "missing") {
+          lines.push(
+            `  - ${plan.file}：\`${key}\` がない（推奨 \`${JSON.stringify(setting.item.value)}\`）`,
+          );
+        } else if (state.kind === "different") {
+          lines.push(
+            `  - ${plan.file}：\`${key}\` はいま \`${JSON.stringify(state.current)}\`、推奨は \`${JSON.stringify(setting.item.value)}\``,
+          );
+        }
+      }
+    }
+  }
+  lines.push(
+    "",
+    "推奨設定は、既存のコードがチェックに落ちることがあるので、この PR では設定ファイルを変えない（`okloom init --packs` で案を確かめ、入れるかは人が決める）。",
+  );
+  return lines;
+}
+
+/** プロジェクト層の PR の本文 */
+export function formatLayerPullRequestBody(input: LayerPullRequestInput): string {
+  const proposals = input.files.filter((f) => f.placement === "proposal");
+  const sections = [
+    "## Okloom の立ち上げ：プロジェクト層と設定",
+    "",
+    "`okloom init --project-layer --run` が作った PR です。承認判定に関係なく、**自動ではマージしません**。人が中身を確かめて、マージするかを決めてください。",
+    "",
+    `ベース: \`${input.base.branch}\`（${input.base.commit.slice(0, 12)}）。claude の費用: $${input.claudeCostUsd.toFixed(2)}`,
+    "",
+    "### 生成したもの",
+    "",
+    "| ファイル | 作り方 | 置き方 |",
+    "|---|---|---|",
+    ...input.files.map(
+      (f) =>
+        `| \`${cell(f.path)}\` | ${ORIGIN_LABELS[f.origin]} | ${PLACEMENT_LABELS[f.placement]}${f.proposalPath === null ? "" : `：\`${cell(f.proposalPath)}\``} |`,
+    ),
+    "",
+    "claude の下書きは、形（プロジェクト・地図の場所が実在するか・文の長さ）と、組み立てたスキルの書式（frontmatter の name・description）を Okloom が確かめてから使った。",
+    "",
+  ];
+  if (proposals.length > 0) {
+    sections.push(
+      "### 既存のファイルとの差分（書き換えずに案を置いたもの）",
+      "",
+      `既存のファイルは変えていません。採用するところを手で反映し、\`${PROPOSALS_DIR}/\` を消してください。`,
+      "",
+    );
+    for (const f of proposals) {
+      sections.push(
+        `<details><summary>${f.path}</summary>`,
+        "",
+        fence(clip(f.diff ?? "", DIFF_MAX), "diff"),
+        "",
+        "</details>",
+        "",
+      );
+    }
+  }
+  sections.push(
+    "### 検出の根拠",
+    "",
+    ...evidenceSection(input.materials),
+    "",
+    "### 動かしたコマンドの結果",
+    "",
+    ...commandsSection(input.materials),
+    "### 足りないもの",
+    "",
+    ...gapsSection(input),
+    "",
+    "### 現在の動作の記録",
+    "",
+    ...baselineSection(input.materials),
+    "",
+    "### スタックパック",
+    "",
+    ...packsSection(input.materials),
+    "",
+    "### 人が確かめるべき点",
+    "",
+    "- [ ] スタックの検出結果と根拠が正しい（上の表）",
+    "- [ ] `.okloom/config.json` の setup・check・E2E と証拠の置き場所が、無人運転で動かしてよいコマンドである",
+    "- [ ] `.okloom/config.json` の `protectedPaths` に、作業役に変えさせたくない場所（E2E のテスト・依存・道具の設定）が入っている。`issueLabels` が運用に合っている",
+    "- [ ] CLAUDE.md の概要と地図（claude の下書き）が正しく、作業役の前提にしてよい",
+    "- [ ] verify スキルの観点（claude の下書き）が、このアプリで確かめるべきことになっている",
+    "- [ ] 足りないもの（上）を、この PR の後にどう補うか",
+    ...(proposals.length > 0 ? ["- [ ] 既存のファイルとの差分の案を、どこまで反映するか"] : []),
+    "",
+  );
+  return clip(sections.join("\n"), PR_BODY_MAX_CHARS);
+}
