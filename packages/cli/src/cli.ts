@@ -6,6 +6,7 @@ import { initCommand } from "./init.ts";
 import { metricsCommand } from "./metrics.ts";
 import { checkNodeVersion } from "./node-version.ts";
 import { readyCommand } from "./ready.ts";
+import { rulesEntry } from "./rules.ts";
 import { retryCommand, runCommand } from "./run.ts";
 
 export type Output = {
@@ -24,6 +25,7 @@ const HELP = `使い方: okloom <コマンド>
   clean          終わった実行の worktree を片付ける
   metrics        実行記録と GitHub から指標（結末・費用・リバート率・判断までの時間）を出す
   eval           評価セットの事例を GitHub を使わずに解かせ、点数とコストを出す
+  rules          自然言語のルールを、チェック・hook とスキルに振り分けた案を PR にする（rules check で動かす）
 
 各コマンドの説明は okloom <コマンド> --help で表示する。
 
@@ -94,6 +96,9 @@ export function run(
   }
   if (first === "eval") {
     return evalCommand(args.slice(1), output);
+  }
+  if (first === "rules") {
+    return rulesEntry(args.slice(1), output);
   }
   output.stderr(`okloom: 不明なコマンドです: ${first}\n\n${HELP}`);
   return 1;
