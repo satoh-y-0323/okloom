@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  describeE2eTestChange,
   type EvidenceFile,
   formatGateFeedback,
   formatGateReport,
@@ -115,4 +116,34 @@ test("enforce でない段があれば、モードと、observe で止めなか�
     /\*\*observe で止めなかったもの\*\*（enforce なら不合格）:\n\n- ①型・lint・テスト（command_failed）：npm test が失敗しました/,
   );
   assert.doesNotMatch(formatGateReport({ ...base, ok: true, failure: null }), /モード:|observe/);
+});
+
+test("E2E のテストの変更を、種類と足した行・消した行の数の文にする。バイナリは行を数えない（M4 #136）", () => {
+  assert.equal(
+    describeE2eTestChange({
+      path: "e2e/a.spec.ts",
+      status: "modified",
+      insertions: 6,
+      deletions: 0,
+    }),
+    "書き換え。6 行を足し、0 行を消した",
+  );
+  assert.equal(
+    describeE2eTestChange({
+      path: "e2e/b.spec.ts",
+      status: "deleted",
+      insertions: 0,
+      deletions: 9,
+    }),
+    "削除。0 行を足し、9 行を消した",
+  );
+  assert.equal(
+    describeE2eTestChange({
+      path: "e2e/c.png",
+      status: "added",
+      insertions: null,
+      deletions: null,
+    }),
+    "追加。バイナリ",
+  );
 });

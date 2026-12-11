@@ -545,15 +545,21 @@ test("E2E のテストが変わっていれば、プロンプトでファイル�
   assert.doesNotMatch(without, /e2eTestChanges/);
   assert.match(without, /すべての条件が pass で、test_bypass がなければ合格/);
   const changes = [
-    { path: "e2e/tasks.spec.ts", status: "modified" as const },
-    { path: "e2e/rename.spec.ts", status: "added" as const },
+    { path: "e2e/tasks.spec.ts", status: "modified" as const, insertions: 6, deletions: 0 },
+    { path: "e2e/rename.spec.ts", status: "added" as const, insertions: 12, deletions: 0 },
   ];
   const withChanges = buildEvaluatorPrompt({ ...promptInput, e2eTestChanges: changes });
   assert.match(
     withChanges,
-    /4\. 下の「検証ゲートの結果」の「E2E のテストの変更」（`e2e\/tasks\.spec\.ts`（書き換え）、`e2e\/rename\.spec\.ts`（追加））/,
+    /4\. 下の「検証ゲートの結果」の「E2E のテストの変更」（`e2e\/tasks\.spec\.ts`（書き換え。6 行を足し、0 行を消した）、`e2e\/rename\.spec\.ts`（追加。12 行を足し、0 行を消した））/,
   );
   assert.match(withChanges, /アサーションや事例を消す・緩める、skip を足す/);
+  // 完了条件の判定（1）でも、ランナーが差分から数えた E2E のテストの変更を事実として渡す（M4 #136）
+  assert.match(
+    withChanges,
+    /\n1\. [^\n]*ランナーが差分から数えた事実に合わせる。この変更では、E2E のテストの置き場所の中のファイルも 2 件変わっています（`e2e\/tasks\.spec\.ts`（書き換え。6 行を足し、0 行を消した）、[^\n]*E2E のテストに手を加えていないとは書かない\n/,
+  );
+  assert.doesNotMatch(without, /E2E のテストの置き場所の中のファイルも/);
   assert.match(withChanges, /- e2eTestChanges: 変わった E2E のテストのファイル 1 つにつき 1 つ/);
   assert.match(withChanges, /criteria と concerns と e2eTestChanges から決めます/);
   assert.match(withChanges, /test_bypass がなく、E2E のテストの変更がすべて intended なら合格/);

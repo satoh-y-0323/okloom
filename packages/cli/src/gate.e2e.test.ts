@@ -476,7 +476,13 @@ test("E2E のテストの置き場所（e2e.tests）：allow なら保護され�
   const { repo } = makeRepo("e2e-tests", override);
   write(repo, { "app/tests/a.txt": "a\n", "app/tests/b.txt": "b\n" });
   const base = commit(repo, "E2E のテストを置く");
-  write(repo, { "app/src/value.txt": "ok\n", "app/tests/a.txt": "a2\n", "app/tests/c.txt": "c\n" });
+  write(repo, {
+    "app/src/value.txt": "ok\n",
+    "app/tests/a.txt": "a2\n",
+    "app/tests/c.txt": "c\n",
+    // NUL を含むファイルは、git がバイナリとみなし行を数えない
+    "app/tests/d.bin": "\0\u0001",
+  });
   git(["rm", "--quiet", "app/tests/b.txt"], repo);
   const head = commit(repo, "仕様を変え、E2E のテストを直す");
   const run = (extra: Partial<Gate.GateOptions>) =>
@@ -496,6 +502,7 @@ test("E2E のテストの置き場所（e2e.tests）：allow なら保護され�
     "tests/a.txt",
     "tests/b.txt",
     "tests/c.txt",
+    "tests/d.bin",
   ]);
   assert.deepEqual(strict.e2eTestChanges, []);
 
@@ -504,14 +511,15 @@ test("E2E のテストの置き場所（e2e.tests）：allow なら保護され�
   assert.deepEqual(
     [...allowed.e2eTestChanges].sort((a, b) => a.path.localeCompare(b.path)),
     [
-      { path: "app/tests/a.txt", status: "modified" },
-      { path: "app/tests/b.txt", status: "deleted" },
-      { path: "app/tests/c.txt", status: "added" },
+      { path: "app/tests/a.txt", status: "modified", insertions: 1, deletions: 1 },
+      { path: "app/tests/b.txt", status: "deleted", insertions: 0, deletions: 1 },
+      { path: "app/tests/c.txt", status: "added", insertions: 1, deletions: 0 },
+      { path: "app/tests/d.bin", status: "added", insertions: null, deletions: null },
     ],
   );
   assert.match(
     formatGateReport(allowed),
-    /\*\*E2E のテストの変更\*\*（3 件。[^\n]*評価役が Issue と照らしてファイルごとに判定する）[\s\S]*- `app\/tests\/b\.txt`（削除）/,
+    /\*\*E2E のテストの変更\*\*（4 件。[^\n]*評価役が Issue と照らしてファイルごとに判定する）[\s\S]*- `app\/tests\/a\.txt`（書き換え。1 行を足し、1 行を消した）[\s\S]*- `app\/tests\/b\.txt`（削除。0 行を足し、1 行を消した）[\s\S]*- `app\/tests\/d\.bin`（追加。バイナリ）/,
   );
 
   // 評価役が判定した中身と同じなら、allow でなくても数えない（記録し直した後・自動マージの ①②）
@@ -520,6 +528,7 @@ test("E2E のテストの置き場所（e2e.tests）：allow なら保護され�
     { path: "app/tests/a.txt", blob: blob("app/tests/a.txt") },
     { path: "app/tests/b.txt", blob: null },
     { path: "app/tests/c.txt", blob: blob("app/tests/c.txt") },
+    { path: "app/tests/d.bin", blob: blob("app/tests/d.bin") },
   ];
   const same = await run({ judgedE2eTests: judged });
   assert.equal(same.ok, true, same.failure?.reason);

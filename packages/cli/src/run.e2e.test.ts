@@ -122,6 +122,12 @@ const projectConfigs = {
     ...config,
     issueLabels: ["okloom", "example:evidence-unignored"],
   },
+  // 依存が入っていない worktree の tsc のように、check のコマンドが見つからないプロジェクト（M4 #135）
+  "no-deps": {
+    ...config,
+    check: { commands: ["okloom-missing-tool-135 --noEmit"] },
+    issueLabels: ["okloom", "example:no-deps"],
+  },
 };
 /** .gitignore に証拠の置き場所を入れないプロジェクト */
 const unignoredProjects = new Set(["evidence-unignored"]);
@@ -249,6 +255,7 @@ function scenario(
   runs: FakeRun[],
   extra: Pick<FakeGhState, "permissions" | "issueEdits"> = {},
   project = "app",
+  env: Readonly<Record<string, string>> = {},
 ) {
   const dir = join(workDir, name);
   mkdirSync(dir, { recursive: true });
@@ -273,6 +280,7 @@ function scenario(
         OKLOOM_FAKE_GH_STATE: ghState,
         OKLOOM_CLAUDE: fakeClaude,
         OKLOOM_FAKE_CLAUDE_SCRIPT: script,
+        ...env,
       },
     });
   return {
@@ -750,6 +758,53 @@ test("作業役がコミットを作らなければ、検証ゲートと評価�
   assert.match(comment, /すでに片付いているなら、閉じてください/);
   assert.equal(s.state().pullRequests, undefined);
   assert.doesNotMatch(remoteBranches(), /okloom\/issue-50-/);
+});
+
+// M4 #135 何も変えなかった作業役を、依存のない worktree の check で Stop hook が止めない
+test("作業役が何も変えなければ、check が落ちる（依存がない）worktree でも Stop hook は止めない", () => {
+  const s = scenario(
+    "no-changes-no-deps",
+    [issueOf(51, "調べるだけの Issue", ["okloom", "example:no-deps"])],
+    [
+      {
+        expect: { agent: "okloom:worker" },
+        // 本物の claude と同じく、--plugin-dir のプラグインの Stop hook を動かす
+        stopHook: true,
+        structuredOutput: { summary: "調べただけで、何も変えませんでした", okloomReports: [] },
+        result: "何も変えませんでした",
+        costUsd: 0.3,
+      },
+    ],
+    {},
+    "no-deps",
+    { OKLOOM_PLUGIN_DIR: fileURLToPath(new URL("../../../plugin", import.meta.url)) },
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /Issue #51 を人に回しました/);
+  const runDir = /実行記録: (.+)/.exec(result.stderr)?.[1]?.trim();
+  assert.ok(runDir, result.stderr);
+
+  // Stop hook は動いたが、check を動かさずに通した
+  const stopRecords = readFileSync(join(runDir, "stop-hook.jsonl"), "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { decision: string; problems: string[] });
+  assert.deepEqual(
+    stopRecords.map((r) => [r.decision, r.problems]),
+    [["pass", []]],
+  );
+  // 作業役のトレースに、hook に止められた記録がない（トレースの検査の hook_blocked に数えない）
+  const trace = readFileSync(join(runDir, "worker-1.trace.jsonl"), "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { kind?: string });
+  assert.deepEqual(
+    trace.filter((entry) => entry.kind === "hook"),
+    [],
+  );
+  const run = readRunRecords(runsDirOf(user)).runs.find((r) => r.run.issue.number === 51)?.run;
+  assert.equal(run?.attempts[0]?.outcome, "no_changes");
 });
 
 /** 呼び出しの引数から、オプションの値を読む */
