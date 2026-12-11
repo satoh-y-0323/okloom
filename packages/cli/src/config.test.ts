@@ -6,8 +6,10 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  baselineReportChanges,
   ConfigError,
   configPathInRepo,
+  isBaselineCommand,
   isProtectedPath,
   parseConfig,
   readConfigAtRef,
@@ -391,4 +393,49 @@ test("ベースに設定がない・不正・ref がおかしいときは、理�
       (error: unknown) => error instanceof ConfigError && /ref:/.test(error.message),
     );
   }
+});
+
+test("isBaselineCommand：差分テストのコマンドそのものだけを見分ける（M3 #103）", () => {
+  for (const command of [
+    "okloom baseline",
+    "  okloom   baseline  ",
+    "npx okloom baseline",
+    "npx --yes okloom baseline",
+    "okloom baseline --timeout 30",
+    "okloom baseline --project app --timeout=5",
+  ]) {
+    assert.equal(isBaselineCommand(command), true, command);
+  }
+  for (const command of [
+    "npm run check",
+    "okloom baseline && npm test",
+    "okloom baseline; node x.js",
+    "okloom baseline --json",
+    "okloom baselines",
+    "node okloom baseline",
+    "echo okloom baseline",
+  ]) {
+    assert.equal(isBaselineCommand(command), false, command);
+  }
+});
+
+test("baselineReportChanges：記録と違う入力があるだけのときに、その入力を返す（M3 #103）", () => {
+  const same = { id: "a", reason: "README", status: "same", diffs: [] };
+  const changed = { id: "help", reason: "--help", status: "changed", diffs: ["標準出力: …"] };
+  assert.deepEqual(baselineReportChanges({ version: 1, ok: false, cases: [same, changed] }), [
+    { id: "help", reason: "--help", diffs: ["標準出力: …"] },
+  ]);
+  // 違いがない・動かせない入力や記録のない入力がある・形が違う
+  assert.equal(baselineReportChanges({ version: 1, ok: true, cases: [same] }), null);
+  for (const status of ["not_run", "unrecorded", "other"]) {
+    assert.equal(
+      baselineReportChanges({ version: 1, cases: [changed, { ...same, status }] }),
+      null,
+      status,
+    );
+  }
+  assert.equal(baselineReportChanges({ version: 2, cases: [changed] }), null);
+  assert.equal(baselineReportChanges({ version: 1, cases: [{ ...changed, diffs: [1] }] }), null);
+  assert.equal(baselineReportChanges({ version: 1, cases: [{ ...changed, id: 1 }] }), null);
+  assert.equal(baselineReportChanges("x"), null);
 });

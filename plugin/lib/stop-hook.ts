@@ -4,12 +4,22 @@
 // 設定の modes.stopHook（decisions.md「M2 #59」）が off なら何もしない。observe なら確かめるが止めず、
 // 止めていたはずの理由を記録に残す（decision "observe"）。設定を読めないときは、モードに関係なく通して記録する。
 //
+// 差分テスト（okloom baseline）が記録と違う入力があるだけで落ちたときは、評価役が enforce なら止めない。
+// 違いが Issue の求めるものかは評価役が判定する（decisions.md「M3 #103」）。
+//
 // 作業役の見分け方（環境変数）と記録の置き場所は hook-common.ts を参照。
 
-import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { type SpawnSyncReturns, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type OkloomConfig, readConfigAtRef } from "./config.ts";
+import {
+  BASELINE_REPORT_ENV,
+  baselineReportChanges,
+  isBaselineCommand,
+  type OkloomConfig,
+  readConfigAtRef,
+} from "./config.ts";
 import {
   appendRecord,
   type Env,
@@ -101,28 +111,59 @@ function findProblems(cwd: string, env: Env, config: OkloomConfig): string[] {
   }
 
   const projectRoot = join(repoRoot, projectDir);
-  for (const command of config.check.commands) {
-    const result = spawnSync(command, {
-      cwd: projectRoot,
-      shell: true,
-      encoding: "utf8",
-      maxBuffer: 64 * 1024 * 1024,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    if (result.status === 0) continue;
-    const how =
-      result.error !== undefined
-        ? `起動できませんでした: ${result.error.message}`
-        : result.signal !== null
-          ? `シグナル ${result.signal} で止まりました`
-          : `終了コード ${result.status}`;
-    const output = tail(`${result.stdout ?? ""}${result.stderr ?? ""}`);
-    problems.push(
-      `チェックが通っていません: \`${command}\`（${projectDir} で実行、${how}）\n${output}`,
-    );
-    break;
+  const reportDir = mkdtempSync(join(tmpdir(), "okloom-stop-"));
+  try {
+    for (const [index, command] of config.check.commands.entries()) {
+      const report = join(reportDir, `${index + 1}.json`);
+      const result = spawnSync(command, {
+        cwd: projectRoot,
+        env: { ...process.env, [BASELINE_REPORT_ENV]: report },
+        shell: true,
+        encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      if (result.status === 0) continue;
+      if (
+        result.status === 1 &&
+        config.modes.evaluator === "enforce" &&
+        isBaselineCommand(command) &&
+        onlyBaselineChanges(report)
+      ) {
+        continue;
+      }
+      problems.push(checkProblem(command, projectDir, result));
+      break;
+    }
+  } finally {
+    rmSync(reportDir, { recursive: true, force: true });
   }
   return problems;
+}
+
+/** `okloom baseline` の報告が、記録と違う入力があるだけ（動かせない入力がない）か */
+function onlyBaselineChanges(report: string): boolean {
+  try {
+    return baselineReportChanges(JSON.parse(readFileSync(report, "utf8"))) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** 落ちたチェックを、作業役に渡す文にする。 */
+function checkProblem(
+  command: string,
+  projectDir: string,
+  result: SpawnSyncReturns<string>,
+): string {
+  const how =
+    result.error !== undefined
+      ? `起動できませんでした: ${result.error.message}`
+      : result.signal !== null
+        ? `シグナル ${result.signal} で止まりました`
+        : `終了コード ${result.status}`;
+  const output = tail(`${result.stdout ?? ""}${result.stderr ?? ""}`);
+  return `チェックが通っていません: \`${command}\`（${projectDir} で実行、${how}）\n${output}`;
 }
 
 type State = { version: 1; sessions: Record<string, { blocks: number }> };

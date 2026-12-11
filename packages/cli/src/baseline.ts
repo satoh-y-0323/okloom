@@ -25,6 +25,7 @@ import { parseArgs } from "node:util";
 import { killTree } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { e2eDirs } from "./command-discovery.ts";
+import { BASELINE_REPORT_ENV, type BaselineCaseStatus } from "./config.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { snapshot } from "./readiness.ts";
 import type { Evidence, Project, Value } from "./stack.ts";
@@ -1168,32 +1169,101 @@ export async function recordCases(
   const cases: Case[] = [];
   const excluded: { case: Case; reason: string }[] = [];
   for (const c of all) {
-    const outputs = rounds.map((r) => r.get(c.id)).filter((o) => o !== undefined);
-    const [output] = outputs;
-    const kinds = new Set(outputs.map((o) => JSON.stringify(o)));
-    const blank = { ...c, expected: null };
-    if (output === undefined) {
-      excluded.push({ case: blank, reason: "動かせなかった" });
-    } else if (output.kind === "cli" && output.timedOut) {
-      excluded.push({
-        case: blank,
-        reason: `${options.timeoutMs / 1000} 秒で終わらない（時間切れ）`,
-      });
-    } else if (output.kind === "web" && output.responses.some((r) => r.error !== null)) {
-      excluded.push({
-        case: blank,
-        reason: `応答がない（${output.responses.find((r) => r.error !== null)?.error}）`,
-      });
-    } else if (kinds.size > 1) {
-      excluded.push({
-        case: blank,
-        reason: `${outputs.length} 回動かして結果が ${kinds.size} 通りある（${firstDifference(outputs)}）。正規化で消せない差（時刻・乱数など）なら、normalize に規則を足して記録し直す`,
-      });
-    } else {
-      cases.push({ ...c, expected: output });
-    }
+    const stable = stableOutput(rounds, c.id, options.timeoutMs);
+    if (stable.ok) cases.push({ ...c, expected: stable.value });
+    else excluded.push({ case: { ...c, expected: null }, reason: stable.reason });
   }
   return { ok: true, value: { cases, excluded } };
+}
+
+/** 回ごとの結果から、記録してよい出力を選ぶ。動かせない・時間切れ・応答がない・回によって違うなら理由を返す */
+function stableOutput(
+  rounds: readonly Map<string, CaseOutput>[],
+  id: string,
+  timeoutMs: number,
+): Result<CaseOutput> {
+  const outputs = rounds.map((r) => r.get(id)).filter((o) => o !== undefined);
+  const [output] = outputs;
+  const kinds = new Set(outputs.map((o) => JSON.stringify(o)));
+  if (output === undefined || outputs.length < rounds.length) {
+    return { ok: false, reason: "動かせなかった" };
+  }
+  if (output.kind === "cli" && output.timedOut) {
+    return { ok: false, reason: `${timeoutMs / 1000} 秒で終わらない（時間切れ）` };
+  }
+  if (output.kind === "web" && output.responses.some((r) => r.error !== null)) {
+    return {
+      ok: false,
+      reason: `応答がない（${output.responses.find((r) => r.error !== null)?.error}）`,
+    };
+  }
+  if (kinds.size > 1) {
+    return {
+      ok: false,
+      reason: `${outputs.length} 回動かして結果が ${kinds.size} 通りある（${firstDifference(outputs)}）。正規化で消せない差（時刻・乱数など）なら、normalize に規則を足して記録し直す`,
+    };
+  }
+  return { ok: true, value: output };
+}
+
+export type RerecordOptions = {
+  /** 記録し直すコミット（記録の commit に書く） */
+  readonly commit: string;
+  readonly now?: Date;
+  readonly env?: NodeJS.ProcessEnv;
+};
+
+/**
+ * 記録と違った入力（ids）だけを、いまのコードで記録の回数（runs）だけ動かして記録し直す（M3 #103）。
+ * ほかの入力・外した入力・正規化の規則・対象はそのまま残す。記録にない入力・まだ記録していない入力を
+ * 指したとき、回によって結果が違う・時間切れ・応答がない入力があるときは、記録し直さずに理由を返す。
+ */
+export async function rerecordCases(
+  file: BaselineFile,
+  ids: readonly string[],
+  projectAbs: string,
+  options: RerecordOptions,
+): Promise<Result<BaselineFile>> {
+  const targets: Case[] = [];
+  for (const id of new Set(ids)) {
+    const c = file.cases.find((item) => item.id === id);
+    if (c === undefined) return { ok: false, reason: `${id}: 記録にない入力です` };
+    if (c.expected === null) return { ok: false, reason: `${id}: まだ記録していない入力です` };
+    targets.push(c);
+  }
+  if (targets.length === 0) return { ok: false, reason: "記録し直す入力がありません" };
+  const timeoutMs = file.timeoutSeconds * 1000;
+  const rounds: Map<string, CaseOutput>[] = [];
+  for (let round = 1; round <= file.runs; round++) {
+    const outputs = await runCases(
+      file.target,
+      targets,
+      projectAbs,
+      timeoutMs,
+      file.normalize,
+      options.env,
+    );
+    if (!outputs.ok) return outputs;
+    rounds.push(outputs.value);
+  }
+  const updated = new Map<string, CaseOutput>();
+  for (const c of targets) {
+    const stable = stableOutput(rounds, c.id, timeoutMs);
+    if (!stable.ok) return { ok: false, reason: `${c.id}: ${stable.reason}` };
+    updated.set(c.id, stable.value);
+  }
+  return {
+    ok: true,
+    value: {
+      ...file,
+      recordedAt: (options.now ?? new Date()).toISOString(),
+      commit: options.commit,
+      cases: file.cases.map((c) => {
+        const expected = updated.get(c.id);
+        return expected === undefined ? c : { ...c, expected };
+      }),
+    },
+  };
 }
 
 function firstDifference(outputs: readonly CaseOutput[]): string {
@@ -1284,6 +1354,8 @@ export type Verification = {
   readonly id: string;
   readonly reason: string;
   readonly ok: boolean;
+  /** same：記録と同じ、changed：動かせたが記録と違う、unrecorded：記録がない、not_run：動かせなかった */
+  readonly status: BaselineCaseStatus;
   readonly diffs: readonly string[];
 };
 
@@ -1307,13 +1379,22 @@ export async function verifyBaseline(
     ok: true,
     value: file.cases.map((c) => {
       const actual = outputs.value.get(c.id);
-      const diffs =
-        c.expected === null
-          ? ["記録がない（okloom init --baseline --run で記録する）"]
-          : actual === undefined
-            ? ["動かせなかった"]
-            : diffOutputs(c.expected, actual);
-      return { id: c.id, reason: c.reason, ok: diffs.length === 0, diffs };
+      if (c.expected === null) {
+        const diffs = ["記録がない（okloom init --baseline --run で記録する）"];
+        return { id: c.id, reason: c.reason, ok: false, status: "unrecorded", diffs };
+      }
+      if (actual === undefined) {
+        return {
+          id: c.id,
+          reason: c.reason,
+          ok: false,
+          status: "not_run",
+          diffs: ["動かせなかった"],
+        };
+      }
+      const diffs = diffOutputs(c.expected, actual);
+      const status = diffs.length === 0 ? "same" : "changed";
+      return { id: c.id, reason: c.reason, ok: diffs.length === 0, status, diffs };
     }),
   };
 }
@@ -1489,8 +1570,10 @@ export const BASELINE_HELP = `使い方: okloom baseline [オプション]
 比べる。時刻・乱数・改行コード・行末の空白・動かした場所のパスなど、関係のない差は正規化してから比べる。
 動かすときに作ったファイルは消す。プロジェクトの check のコマンドに入れて使う。
 
-振る舞いを意図して変えたときは、okloom init --baseline --run で記録し直し、差分を確かめてからコミットする。
-${BASELINE_FILE} は保護されたパス（.okloom/）にあるので、作業役は書き換えられない。
+${BASELINE_FILE} は保護されたパス（.okloom/）にあるので、作業役は書き換えられない。okloom run では、
+記録と違う入力を評価役が Issue と照らして判定し、すべて Issue が求める違いなら、Okloom が違った入力だけを
+記録し直してコミットする。手で振る舞いを変えたときは、okloom init --baseline --run で記録し直し、
+差分を確かめてからコミットする。
 
 終了コード: 0 = すべて記録と同じ、1 = 違う入力がある・記録を読めない・動かせない
 
@@ -1502,7 +1585,11 @@ ${BASELINE_FILE} は保護されたパス（.okloom/）にあるので、作業�
 `;
 
 /** `okloom baseline` の本体 */
-export async function baselineCommand(args: readonly string[], output: Output): Promise<number> {
+export async function baselineCommand(
+  args: readonly string[],
+  output: Output,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<number> {
   let values: { project?: string; timeout?: string; json?: boolean; help?: boolean };
   try {
     ({ values } = parseArgs({
@@ -1544,6 +1631,12 @@ export async function baselineCommand(args: readonly string[], output: Output): 
     return 1;
   }
   const failed = result.value.filter((v) => !v.ok);
+  // 検証ゲートと Stop hook が、記録との違いだけで落ちたかを見分けるための報告（M3 #103）
+  const reportPath = env[BASELINE_REPORT_ENV];
+  if (reportPath !== undefined && reportPath !== "") {
+    const report = { version: 1, ok: failed.length === 0, cases: result.value };
+    writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+  }
   if (values.json === true) {
     output.stdout(`${JSON.stringify({ ok: failed.length === 0, cases: result.value }, null, 2)}\n`);
   } else {

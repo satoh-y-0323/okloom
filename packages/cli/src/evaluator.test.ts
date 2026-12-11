@@ -13,6 +13,7 @@ import {
   VERDICT_SCHEMA,
   validateVerdict,
   verdictPasses,
+  verdictSchema,
 } from "./evaluator.ts";
 
 test("完了条件を、いちばん外側の箇条書きごとに分ける", () => {
@@ -228,4 +229,104 @@ test("PR と作業役に向けた文章にする", () => {
     formatEvaluationFeedback(result({ passed: true, status: "pass" })),
     "評価役の判定に合格しました。",
   );
+});
+
+test("記録と違った入力の判定（M3 #103）：すべての入力に 1 つずつ要り、1 つでも意図しない変化なら不合格", () => {
+  const judgments = [
+    { id: "help", intended: true, reason: "--where を足すとヘルプが変わる" },
+    { id: "no-args", intended: true, reason: "使い方の行に --where が入る" },
+  ];
+  const ok = validateVerdict({ ...good, baselineChanges: judgments }, 2, ["help", "no-args"]);
+  assert.ok(ok.ok);
+  assert.deepEqual(ok.verdict.baselineChanges, judgments);
+  assert.equal(verdictPasses(ok.verdict), true);
+
+  const unintended = validateVerdict(
+    { ...good, baselineChanges: [judgments[0], { ...judgments[1], intended: false }] },
+    2,
+    ["help", "no-args"],
+  );
+  assert.ok(unintended.ok);
+  assert.equal(verdictPasses(unintended.verdict), false);
+
+  // 違いがなければ、項目がないか空の配列だけ
+  const none = validateVerdict(good, 2);
+  assert.ok(none.ok);
+  assert.deepEqual(none.verdict.baselineChanges, []);
+  assert.ok(validateVerdict({ ...good, baselineChanges: [] }, 2).ok);
+
+  const broken: [unknown, RegExp][] = [
+    [good, /baselineChanges が配列ではありません/],
+    [{ ...good, baselineChanges: [judgments[0]] }, /記録と違った入力 no-args の判定がありません/],
+    [{ ...good, baselineChanges: [...judgments, judgments[0]] }, /id help が重複/],
+    [
+      { ...good, baselineChanges: [...judgments, { ...judgments[0], id: "x" }] },
+      /"x" は記録と違った入力にありません/,
+    ],
+    [
+      { ...good, baselineChanges: [{ ...judgments[0], intended: "yes" }, judgments[1]] },
+      /intended が真偽値ではありません/,
+    ],
+    [{ ...good, baselineChanges: [{ ...judgments[0], reason: "" }, judgments[1]] }, /reason が空/],
+  ];
+  for (const [value, pattern] of broken) {
+    const validation = validateVerdict(value, 2, ["help", "no-args"]);
+    assert.equal(validation.ok, false, JSON.stringify(value));
+    if (!validation.ok) assert.match(validation.problems.join("\n"), pattern);
+  }
+  assert.equal(validateVerdict({ ...good, baselineChanges: judgments }, 2).ok, false);
+
+  // JSON Schema：違いがあるときだけ、入力の id を列挙して必須にする
+  assert.equal(verdictSchema([]), VERDICT_SCHEMA);
+  const schema = verdictSchema(["help", "no-args"]) as {
+    required: string[];
+    properties: { baselineChanges: { items: { properties: { id: { enum: string[] } } } } };
+  };
+  assert.deepEqual(schema.required, [...VERDICT_SCHEMA.required, "baselineChanges"]);
+  assert.deepEqual(schema.properties.baselineChanges.items.properties.id.enum, ["help", "no-args"]);
+
+  // PR と作業役に向けた文章
+  if (!unintended.ok) return;
+  const failed = result({ verdict: unintended.verdict });
+  assert.match(
+    formatEvaluationReport(failed),
+    /\| `help` \| Issue が求める変化 \| --where を足すとヘルプが変わる \|[\s\S]*\| `no-args` \| 意図しない変化 \|/,
+  );
+  assert.match(
+    formatEvaluationFeedback(failed),
+    /入力 `no-args` は、Issue が求める変化ではありません（使い方の行に --where が入る）。この入力の振る舞いを記録どおりに戻してください/,
+  );
+});
+
+test("記録と違った入力があれば、プロンプトで入力ごとの判定を求める（M3 #103）", () => {
+  const input = {
+    issue: { number: 7, title: "題", url: "https://example.invalid/7" },
+    sections: {
+      goal: "g",
+      reason: "r",
+      done: "- a",
+      decide: "",
+      prerequisites: "",
+      references: "",
+    },
+    criteria: ["a"],
+    baseRef: "aaa",
+    headCommit: "bbb",
+    projectDir: ".",
+    diffStat: "",
+    diff: "",
+    gateReport: "### 検証ゲート：合格",
+    gateOutDir: "/runs/1/gate-1",
+    testCommands: ["okloom baseline"],
+  };
+  const without = buildEvaluatorPrompt(input);
+  assert.doesNotMatch(without, /baselineChanges/);
+  const withChanges = buildEvaluatorPrompt({ ...input, baselineIds: ["help", "no-args"] });
+  assert.match(
+    withChanges,
+    /4\. 下の「検証ゲートの結果」の「現在の動作の記録と違う入力」（`help`、`no-args`）/,
+  );
+  assert.match(withChanges, /ヘルプから隠す/);
+  assert.match(withChanges, /- baselineChanges: 記録と違った入力 1 つにつき 1 つ/);
+  assert.match(withChanges, /記録との違いがすべて intended なら合格/);
 });

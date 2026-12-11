@@ -242,3 +242,64 @@ test("modes.stopHook が off なら、確かめず記録もしない", () => {
   assert.deepEqual(runStopHook(input(repo), { env: envOf(base) }), {});
   assert.equal(existsSync(join(stateDirOf(repo, "run-1"), "stop-hook.jsonl")), false);
 });
+
+test("差分テスト（okloom baseline）が記録と違う入力があるだけなら止めない。評価役が判定する（M3 #103）", () => {
+  // 報告を書いて終了コード 1 で終わる偽の okloom を PATH の先頭に置く。報告の中身は status.txt で選ぶ
+  const bin = mkdtempSync(join(tmpdir(), "okloom-stop-bin-"));
+  tempDirs.push(bin);
+  const script = join(bin, "fake-okloom.mjs");
+  writeFileSync(
+    script,
+    `import { readFileSync, writeFileSync } from "node:fs";
+const status = readFileSync("status.txt", "utf8").trim();
+writeFileSync(process.env.OKLOOM_BASELINE_REPORT, JSON.stringify({ version: 1, ok: false, cases: [
+  { id: "a", reason: "README", status: "same", diffs: [] },
+  { id: "help", reason: "--help", status, diffs: ["違う"] },
+] }));
+console.log("1 件が記録と違います");
+process.exit(1);
+`,
+  );
+  writeFileSync(join(bin, "okloom.cmd"), `@"${process.execPath}" "${script}" %*\r\n`);
+  writeFileSync(join(bin, "okloom"), `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, {
+    mode: 0o755,
+  });
+  const pathKey = Object.keys(process.env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+  const savedPath = process.env[pathKey];
+  process.env[pathKey] = `${bin}${process.platform === "win32" ? ";" : ":"}${savedPath ?? ""}`;
+  try {
+    const check = { commands: ["okloom baseline", `node -e "require('fs').accessSync('ok.txt')"`] };
+    const judged = makeRepo(".", { check });
+    writeFileSync(join(judged.repo, "status.txt"), "changed\n");
+    git(judged.repo, "add", "-A");
+    git(judged.repo, "commit", "-q", "-m", "changed");
+    assert.deepEqual(runStopHook(input(judged.repo), { env: envOf(judged.base) }), {});
+    assert.equal(events(judged.repo).at(-1)?.decision, "pass");
+
+    // 後ろのチェックは続けて動かす
+    git(judged.repo, "rm", "-q", "ok.txt");
+    git(judged.repo, "commit", "-q", "-m", "break");
+    const after = runStopHook(input(judged.repo), { env: envOf(judged.base) });
+    assert.ok("decision" in after);
+    assert.match(after.reason, /チェックが通っていません: `node -e/);
+
+    // 動かせない入力がある・評価役が enforce でない（違いを判定する者がいない）なら止める
+    const notRun = makeRepo(".", { check });
+    writeFileSync(join(notRun.repo, "status.txt"), "not_run\n");
+    git(notRun.repo, "add", "-A");
+    git(notRun.repo, "commit", "-q", "-m", "not run");
+    const blocked = runStopHook(input(notRun.repo), { env: envOf(notRun.base) });
+    assert.ok("decision" in blocked);
+    assert.match(blocked.reason, /チェックが通っていません: `okloom baseline`/);
+
+    const observe = makeRepo(".", { check, modes: { evaluator: "observe" } });
+    writeFileSync(join(observe.repo, "status.txt"), "changed\n");
+    git(observe.repo, "add", "-A");
+    git(observe.repo, "commit", "-q", "-m", "changed");
+    const unjudged = runStopHook(input(observe.repo), { env: envOf(observe.base) });
+    assert.ok("decision" in unjudged);
+    assert.match(unjudged.reason, /チェックが通っていません: `okloom baseline`/);
+  } finally {
+    process.env[pathKey] = savedPath;
+  }
+});

@@ -480,3 +480,52 @@ export function matchesAnyProtectedPattern(patterns: readonly string[], path: st
 export function isProtectedPath(config: OkloomConfig, path: string): boolean {
   return matchesAnyProtectedPattern(config.protectedPaths, path);
 }
+
+// ---------------------------------------------------------------------------
+// 差分テスト（okloom baseline）の報告（docs/decisions.md「M3 #103」）
+
+/**
+ * 検証ゲートと Stop hook が check のコマンドに渡す環境変数。`okloom baseline` は、これがあれば
+ * 入力ごとの結果（BaselineReport）をこのパスに JSON で書く。
+ */
+export const BASELINE_REPORT_ENV = "OKLOOM_BASELINE_REPORT";
+
+/** 入力 1 つの結果。same：記録と同じ、changed：記録と違う、unrecorded：記録がない、not_run：動かせなかった */
+export const BASELINE_CASE_STATUSES = ["same", "changed", "unrecorded", "not_run"] as const;
+export type BaselineCaseStatus = (typeof BASELINE_CASE_STATUSES)[number];
+
+/** 記録と違った入力 1 つ */
+export type BaselineChange = {
+  readonly id: string;
+  /** なぜこの入力を記録したか */
+  readonly reason: string;
+  /** 記録といまの出力の違い（人が読む文） */
+  readonly diffs: readonly string[];
+};
+
+/** 設定の check のコマンドが、差分テスト（`okloom baseline`。`npx` 付きと --project・--timeout を含む）そのものか */
+export function isBaselineCommand(command: string): boolean {
+  return /^\s*(?:npx\s+(?:--yes\s+|-y\s+)?)?okloom\s+baseline(?:\s+--(?:project|timeout)(?:\s+|=)\S+)*\s*$/.test(
+    command,
+  );
+}
+
+/**
+ * `okloom baseline` が書いた報告から、記録と違った入力を取り出す。違いが「動かせたが出力が違う」だけ
+ * （changed が 1 つ以上で、unrecorded・not_run がない）のときだけ返し、それ以外（形が違う・違いがない・
+ * 動かせない入力がある）は null。
+ */
+export function baselineReportChanges(value: unknown): BaselineChange[] | null {
+  if (!isRecord(value) || value.version !== 1 || !Array.isArray(value.cases)) return null;
+  const changes: BaselineChange[] = [];
+  for (const item of value.cases) {
+    if (!isRecord(item) || typeof item.id !== "string" || typeof item.reason !== "string") {
+      return null;
+    }
+    if (!Array.isArray(item.diffs) || !item.diffs.every((d) => typeof d === "string")) return null;
+    if (item.status === "same") continue;
+    if (item.status !== "changed") return null;
+    changes.push({ id: item.id, reason: item.reason, diffs: item.diffs as string[] });
+  }
+  return changes.length === 0 ? null : changes;
+}

@@ -10,6 +10,11 @@
  * 4. setup → 5. check → 6. e2e：設定のコマンドを、プロジェクトのディレクトリで shell を通して順に動かす
  * 7. evidence：E2E が作った証拠を集め、1 つもなければ不合格
  *
+ * check の差分テスト（`okloom baseline`）が、記録と違う入力があるだけで落ちたときは、呼ぶ側が
+ * baselineChanges: "allow" を渡していれば不合格にせず、違った入力を結果の baselineChanges に残して進む。
+ * 違いが Issue の求めるものかは評価役が判定し、記録し直すのはランナー（decisions.md「M3 #103」）。
+ * ランナーが記録し直した記録（recordedBaseline）は、中身が同じなら保護されたパスの変更に数えない。
+ *
  * check（5）と e2e（6・7）は、設定の modes で off・observe・enforce を選べる（decisions.md「M2 #59」）。
  * off は動かさない（両方 off なら setup も動かさない）。observe は動かすが、落ちても不合格にせず、
  * 止めていたはずの理由を結果の observed に残して次の段に進む。1〜4 は常に enforce。
@@ -35,8 +40,12 @@ import {
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { killTree } from "./claude.ts";
 import {
+  BASELINE_REPORT_ENV,
+  type BaselineChange,
+  baselineReportChanges,
   CONFIG_FILE,
   configPathInRepo,
+  isBaselineCommand,
   isProtectedPath,
   type Mode,
   matchesAnyProtectedPattern,
@@ -89,6 +98,35 @@ export type GateOptions = {
    * （日本語の Windows なら `shift_jis`）、それ以外の OS では null（output-encoding.ts）
    */
   readonly outputEncoding?: string | null;
+  /**
+   * check の差分テスト（`okloom baseline`）が、記録と違う入力があるだけで落ちたときの扱い。
+   * allow なら不合格にせず、違った入力を baselineChanges に残して次のコマンドに進む。省略時は fail（不合格）。
+   * 違いを判定する評価役が enforce のときだけ allow にする（decisions.md「M3 #103」）
+   */
+  readonly baselineChanges?: "allow" | "fail";
+  /**
+   * ランナーが記録し直してコミットした記録。path（リポジトリのルートから）がベースから変わっていても、
+   * HEAD のその blob が同じなら保護されたパスの変更に数えない（decisions.md「M3 #103」）
+   */
+  readonly recordedBaseline?: RecordedBaseline | null;
+};
+
+/** ランナーが記録し直した現在の動作の記録 */
+export type RecordedBaseline = {
+  /** リポジトリのルートからのパス（`/` 区切り） */
+  readonly path: string;
+  /** git の blob の ID */
+  readonly blob: string;
+};
+
+/** Okloom が記録し直した現在の動作の記録（decisions.md「M3 #103」） */
+export type BaselineUpdate = {
+  /** 記録し直したコミット */
+  readonly commit: string;
+  /** 記録し直したファイル。git の blob で中身を指す */
+  readonly recorded: RecordedBaseline;
+  /** 記録し直した入力（①② で記録と違ったもの） */
+  readonly changes: readonly BaselineChange[];
 };
 
 /** 1 つのコマンドの時間の上限の既定値（10 分） */
@@ -161,6 +199,11 @@ type GateResultBase = {
   readonly commands: readonly CommandRun[];
   /** 集めた証拠。E2E が落ちたときも、作業役が原因を読めるよう集める */
   readonly evidence: readonly EvidenceFile[];
+  /**
+   * 差分テストで記録と違った入力（baselineChanges が allow のときだけ入る）。空でなければ、合格しても
+   * 評価役が意図したものかを判定し、ランナーが記録し直すまで PR にしない
+   */
+  readonly baselineChanges: readonly BaselineChange[];
 };
 
 export type GateResult =
@@ -334,6 +377,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   const observed: GateObservation[] = [];
   const commands: CommandRun[] = [];
   let evidence: EvidenceFile[] = [];
+  const baselineChanges: BaselineChange[] = [];
   let modes: GateModes = { check: "enforce", e2e: "enforce" };
 
   const finish = (failure: GateFailure | null): GateResult => {
@@ -352,6 +396,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       observed,
       commands,
       evidence,
+      baselineChanges,
     };
     const result: GateResult =
       failure === null ? { ...base, ok: true, failure: null } : { ...base, ok: false, failure };
@@ -421,7 +466,15 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   );
   if (!diff.ok) return fail("protected", "git_error", diff.error);
   const projectPrefix = configPathInRepo(options.projectDir).slice(0, -CONFIG_FILE.length);
+  const recorded = options.recordedBaseline ?? null;
+  const recordedBlob =
+    recorded === null
+      ? null
+      : git(["rev-parse", "--verify", "--quiet", `HEAD:${recorded.path}`], worktreeDir);
+  const recordedUnchanged =
+    recorded !== null && recordedBlob?.ok === true && recordedBlob.stdout.trim() === recorded.blob;
   const changed = nulList(diff.stdout).flatMap((path) => {
+    if (recordedUnchanged && path === recorded.path) return [];
     if (matchesAnyProtectedPattern(REPO_PROTECTED_PATHS, path)) return [path];
     if (!path.toLowerCase().startsWith(projectPrefix.toLowerCase())) return [];
     const inProject = path.slice(projectPrefix.length);
@@ -466,11 +519,12 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     let failure: GateFailure | null = null;
     for (const [index, command] of list.entries()) {
       const logFile = `logs/${stage}-${index + 1}.log`;
+      const reportFile = `logs/${stage}-${index + 1}-baseline.json`;
       const begin = Date.now();
       const exit = await executeCommand(
         command,
         projectAbs,
-        env,
+        { ...env, [BASELINE_REPORT_ENV]: join(outDir, reportFile) },
         timeoutMs,
         join(outDir, logFile),
         outputEncoding,
@@ -502,6 +556,15 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
           ...common,
         };
       } else if (exit.exitCode !== 0) {
+        const changes =
+          stage === "check" && options.baselineChanges === "allow" && isBaselineCommand(command)
+            ? readBaselineReport(join(outDir, reportFile))
+            : null;
+        if (changes !== null) {
+          // 記録と違う入力があるだけ。意図したものかは評価役が判定する（decisions.md「M3 #103」）
+          baselineChanges.push(...changes);
+          continue;
+        }
         const status =
           exit.exitCode === null ? `シグナル ${exit.signal}` : `終了コード ${exit.exitCode}`;
         failure = {
@@ -585,6 +648,25 @@ export function formatGateFeedback(result: GateResult): string {
   return lines.join("\n");
 }
 
+/** `okloom baseline` が書いた報告から、記録と違った入力を読む。読めない・違いだけでないなら null */
+function readBaselineReport(path: string): BaselineChange[] | null {
+  try {
+    return baselineReportChanges(JSON.parse(readFileSync(path, "utf8")));
+  } catch {
+    return null;
+  }
+}
+
+/** 記録と違った入力を、人と評価役が読む Markdown にする */
+export function formatBaselineChanges(changes: readonly BaselineChange[]): string {
+  const lines: string[] = [];
+  for (const change of changes) {
+    lines.push(`- \`${change.id}\`（記録した理由：${cell(change.reason)}）`, "");
+    lines.push(fence(change.diffs.join("\n")), "");
+  }
+  return lines.join("\n").trimEnd();
+}
+
 /** 中身に含まれる ` の並びより長いフェンスで囲む */
 function fence(text: string): string {
   const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((match) => match[0].length));
@@ -628,6 +710,14 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
       lines.push(`- ${STAGE_LABELS[o.stage]}（${o.kind}）：${cell(o.reason)}`);
     }
     lines.push("");
+  }
+  if (result.baselineChanges.length > 0) {
+    lines.push(
+      `**現在の動作の記録と違う入力**（${result.baselineChanges.length} 件。差分テストの失敗に数えず、評価役が Issue と照らして判定する）:`,
+      "",
+      formatBaselineChanges(result.baselineChanges),
+      "",
+    );
   }
   if (result.commands.length > 0) {
     lines.push("| 段 | コマンド | 結果 | 時間 |", "|---|---|---|---|");
