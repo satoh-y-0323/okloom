@@ -6,7 +6,8 @@
   },
   "e2e": {
     "commands": ["npm run e2e", "npm run screenshot"],
-    "evidence": ["screenshots/", "test-results/"]
+    "evidence": ["screenshots/", "test-results/"],
+    "tests": ["e2e/"]
   },
   "protectedPaths": [
     "e2e/",

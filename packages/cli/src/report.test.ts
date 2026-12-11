@@ -31,6 +31,7 @@ function gate(evidenceCount = 1): GateResult {
     skippedStages: [],
     observed: [],
     baselineChanges: [],
+    e2eTestChanges: [],
     passedStages: ["config", "worktree", "protected", "setup", "check", "e2e", "evidence"],
     commands: [
       {
@@ -77,6 +78,7 @@ const evaluation: EvaluationResult = {
     ],
     concerns: [],
     baselineChanges: [],
+    e2eTestChanges: [],
     summary: "すべて満たしている",
   },
   problems: [],

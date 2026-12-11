@@ -9,7 +9,9 @@ import {
   baselineReportChanges,
   ConfigError,
   configPathInRepo,
+  e2eTestsJudged,
   isBaselineCommand,
+  isE2eTestPath,
   isEvidencePath,
   isProtectedPath,
   parseConfig,
@@ -39,7 +41,7 @@ test("最小の設定に既定値を埋める", () => {
     version: 1,
     setup: [],
     check: { commands: ["npm run check"] },
-    e2e: { commands: ["npm run e2e"], evidence: ["test-results/"] },
+    e2e: { commands: ["npm run e2e"], evidence: ["test-results/"], tests: [] },
     protectedPaths: [".okloom/", ".claude/"],
     issueLabels: ["okloom"],
     maxFailures: 3,
@@ -471,4 +473,47 @@ test("baselineReportChanges：記録と違う入力があるだけのときに�
   assert.equal(baselineReportChanges({ version: 1, cases: [{ ...changed, diffs: [1] }] }), null);
   assert.equal(baselineReportChanges({ version: 1, cases: [{ ...changed, id: 1 }] }), null);
   assert.equal(baselineReportChanges("x"), null);
+});
+
+test("e2e.tests：E2E のテストの置き場所を読み、評価役が enforce のときだけ評価役が判定する（M4 #88）", () => {
+  const result = validateConfig({
+    ...minimal,
+    e2e: { ...minimal.e2e, tests: ["e2e/", "tests/golden.txt"] },
+    protectedPaths: ["e2e/"],
+  });
+  assert.ok(result.ok);
+  const config = result.config;
+  assert.deepEqual(config.e2e.tests, ["e2e/", "tests/golden.txt"]);
+  assert.equal(isE2eTestPath(config, "e2e/a.spec.ts"), true);
+  assert.equal(isE2eTestPath(config, "E2E/golden/out.txt"), true);
+  assert.equal(isE2eTestPath(config, "tests/golden.txt"), true);
+  assert.equal(isE2eTestPath(config, "tests/other.txt"), false);
+  assert.equal(isE2eTestPath(config, "e2e-helpers/a.ts"), false);
+  assert.equal(e2eTestsJudged(config), true);
+  assert.equal(
+    e2eTestsJudged({ ...config, modes: { ...config.modes, evaluator: "observe" } }),
+    false,
+  );
+  const none = validateConfig(minimal);
+  assert.ok(none.ok);
+  assert.deepEqual(none.config.e2e.tests, []);
+  assert.equal(e2eTestsJudged(none.config), false);
+});
+
+test("e2e.tests：常に保護するパスと重なるもの・不正なパスは示す（M4 #88）", () => {
+  const problems = problemsOf({
+    ...minimal,
+    e2e: { ...minimal.e2e, tests: [".okloom/evals/", ".claude", "../e2e/", ""] },
+  });
+  assert.match(
+    problems,
+    /e2e\.tests\[0\]: \.okloom\/evals\/: 常に保護するパス（\.okloom\/）と重なる/,
+  );
+  assert.match(problems, /e2e\.tests\[1\]: \.claude: 常に保護するパス（\.claude\/）と重なる/);
+  assert.match(problems, /e2e\.tests\[2\]: \.\.\/e2e\/:/);
+  assert.match(problems, /e2e\.tests\[3\]: 空でない文字列/);
+  assert.match(
+    problemsOf({ ...minimal, e2e: { ...minimal.e2e, tests: "e2e/" } }),
+    /e2e\.tests: 文字列の配列/,
+  );
 });

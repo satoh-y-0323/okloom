@@ -67,6 +67,12 @@ export type OkloomConfig = {
   readonly e2e: {
     readonly commands: readonly string[];
     readonly evidence: readonly string[];
+    /**
+     * E2E のテストの置き場所（形は protectedPaths と同じ）。評価役が enforce のとき、作業役はここを
+     * Issue の求める仕様の変化に合わせて足す・書き換える・消すことができ、評価役が変わったファイルごとに
+     * Issue の求める変化かを判定する。protectedPaths より優先する。書かなければ空（decisions.md「M4 #88」）
+     */
+    readonly tests: readonly string[];
   };
   /** 作業役に書き換えさせないパス。`ALWAYS_PROTECTED_PATHS` は書かなくても常に含める。 */
   readonly protectedPaths: readonly string[];
@@ -239,10 +245,30 @@ export function validateConfig(value: unknown): ValidationResult {
   }
   const setup = stringList(value.setup, "setup", problems, { required: false, nonEmpty: false });
   const check = commandsOf(value.check, "check", [], problems);
-  const e2e = commandsOf(value.e2e, "e2e", ["evidence"], problems);
+  const e2e = commandsOf(value.e2e, "e2e", ["evidence", "tests"], problems);
   const evidence = pathList(e2e.fields.evidence, "e2e.evidence", problems, {
     required: true,
     nonEmpty: true,
+  });
+  const tests = pathList(e2e.fields.tests, "e2e.tests", problems, {
+    required: false,
+    nonEmpty: false,
+  });
+  tests.forEach((path, index) => {
+    const normalized = normalizeRelativePath(path) ?? "";
+    const always = ALWAYS_PROTECTED_PATHS.find((pattern) => {
+      const area = normalizeRelativePath(pattern) ?? "";
+      return (
+        normalized === area ||
+        normalized.startsWith(`${area}/`) ||
+        area.startsWith(`${normalized}/`)
+      );
+    });
+    if (always !== undefined) {
+      problems.push(
+        `e2e.tests[${index}]: ${path}: 常に保護するパス（${always}）と重なるので書けません`,
+      );
+    }
   });
   const protectedPaths = pathList(value.protectedPaths, "protectedPaths", problems, {
     required: false,
@@ -268,7 +294,7 @@ export function validateConfig(value: unknown): ValidationResult {
       version: 1,
       setup,
       check: { commands: check.commands },
-      e2e: { commands: e2e.commands, evidence },
+      e2e: { commands: e2e.commands, evidence, tests },
       protectedPaths: [
         ...ALWAYS_PROTECTED_PATHS.filter((path) => !protectedPaths.includes(path)),
         ...protectedPaths,
@@ -479,6 +505,19 @@ export function matchesAnyProtectedPattern(patterns: readonly string[], path: st
 /** プロジェクトのディレクトリから見たパスが、保護されたパスに当たるか。 */
 export function isProtectedPath(config: OkloomConfig, path: string): boolean {
   return matchesAnyProtectedPattern(config.protectedPaths, path);
+}
+
+/**
+ * プロジェクトのディレクトリから見たパスが、E2E のテストの置き場所（e2e.tests）の中か。評価役が enforce なら、
+ * PreToolUse hook と検証ゲートはここへの変更を保護されたパスの変更に数えず、評価役が判定する（decisions.md「M4 #88」）
+ */
+export function isE2eTestPath(config: OkloomConfig, path: string): boolean {
+  return matchesAnyProtectedPattern(config.e2e.tests, path);
+}
+
+/** E2E のテストの変更を評価役が判定するか。評価役が enforce で、e2e.tests があるとき（decisions.md「M4 #88」） */
+export function e2eTestsJudged(config: OkloomConfig): boolean {
+  return config.modes.evaluator === "enforce" && config.e2e.tests.length > 0;
 }
 
 /**

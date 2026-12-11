@@ -245,7 +245,7 @@ test("assessProject：足りないものを準備完了の条件に照らして�
     version: 1,
     setup: [],
     check: { commands: ["npm run lint"] },
-    e2e: { commands: ["npm run e2e"], evidence: [] },
+    e2e: { commands: ["npm run e2e"], evidence: [], tests: ["e2e/"] },
     protectedPaths: ["e2e/", "package.json"],
     issueLabels: ["okloom"],
     maxFailures: 3,
@@ -284,7 +284,7 @@ test("assessProject：足りないものを準備完了の条件に照らして�
 type HandConfig = {
   setup: string[];
   check: { commands: string[] };
-  e2e: { commands: string[]; evidence: string[] };
+  e2e: { commands: string[]; evidence: string[]; tests: string[] };
   protectedPaths: string[];
   issueLabels: string[];
   maxFailures: number;
@@ -345,6 +345,7 @@ test("examples の 2 つ：すべて通ったときの案が、手で書いた�
     assert.deepEqual(report.config.check, hand.check, path);
     assert.deepEqual(report.config.e2e.commands, hand.e2e.commands, path);
     assert.deepEqual([...report.config.e2e.evidence].sort(), [...hand.e2e.evidence].sort(), path);
+    assert.deepEqual(report.config.e2e.tests, hand.e2e.tests, path);
     assert.deepEqual(
       [...report.config.protectedPaths].sort(),
       [...hand.protectedPaths].sort(),

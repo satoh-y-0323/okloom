@@ -11,7 +11,8 @@
   },
   "e2e": {
     "commands": ["uv run pytest tests/e2e --junitxml=e2e-results/junit.xml"],
-    "evidence": ["e2e-results/"]
+    "evidence": ["e2e-results/"],
+    "tests": ["tests/e2e/"]
   },
   "protectedPaths": ["tests/e2e/", "pyproject.toml", "uv.lock", ".python-version"],
   "issueLabels": ["okloom", "example:cli-py"],

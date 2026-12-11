@@ -17,6 +17,11 @@
  * 違いが Issue の求めるものかは評価役が判定し、記録し直すのはランナー（decisions.md「M3 #103」）。
  * ランナーが記録し直した記録（recordedBaseline）は、中身が同じなら保護されたパスの変更に数えない。
  *
+ * 設定の e2e.tests（E2E のテストの置き場所）の中の変更は、呼ぶ側が e2eTestChanges: "allow" を渡していれば
+ * 保護されたパスの変更に数えず、追加・書き換え・削除を見分けて結果の e2eTestChanges に残す。Issue の求める変化かは
+ * 評価役がファイルごとに判定する。評価役が判定した中身（judgedE2eTests）と同じものは、渡さなくても数えない
+ * （decisions.md「M4 #88」）。
+ *
  * check（5）と e2e（6・7）は、設定の modes で off・observe・enforce を選べる（decisions.md「M2 #59」）。
  * off は動かさない（両方 off なら setup も動かさない）。observe は動かすが、落ちても不合格にせず、
  * 止めていたはずの理由を結果の observed に残して次の段に進む。1〜4 は常に enforce。
@@ -49,6 +54,7 @@ import {
   CONFIG_FILE,
   configPathInRepo,
   isBaselineCommand,
+  isE2eTestPath,
   isEvidencePath,
   isProtectedPath,
   type Mode,
@@ -113,6 +119,34 @@ export type GateOptions = {
    * HEAD のその blob が同じなら保護されたパスの変更に数えない（decisions.md「M3 #103」）
    */
   readonly recordedBaseline?: RecordedBaseline | null;
+  /**
+   * 設定の e2e.tests の中の、ベースからの変更の扱い。allow なら保護されたパスの変更に数えず、結果の
+   * e2eTestChanges に残す。省略時は fail（これまでどおり保護されたパスなら不合格）。変更を判定する評価役が
+   * enforce のときだけ allow にする（decisions.md「M4 #88」）
+   */
+  readonly e2eTestChanges?: "allow" | "fail";
+  /**
+   * 評価役が Issue の求める変化と判定した E2E のテストの変更。HEAD の中身が同じなら（消したものは HEAD にもない
+   * なら）、e2eTestChanges が fail でも保護されたパスの変更に数えない（記録し直した後と、自動マージで最新の
+   * ベースを取り込んだ後の ①②）
+   */
+  readonly judgedE2eTests?: readonly JudgedE2eTest[];
+};
+
+/** E2E のテストのファイル 1 つの、ベースからの変更 */
+export type E2eTestChange = {
+  /** リポジトリのルートからのパス（`/` 区切り） */
+  readonly path: string;
+  /** added：足した。modified：書き換えた。deleted：消した */
+  readonly status: "added" | "modified" | "deleted";
+};
+
+/** 評価役が Issue の求める変化と判定した、E2E のテストのファイル 1 つの中身 */
+export type JudgedE2eTest = {
+  /** リポジトリのルートからのパス（`/` 区切り） */
+  readonly path: string;
+  /** 判定したコミットの git の blob の ID。消したファイルなら null */
+  readonly blob: string | null;
 };
 
 /** ランナーが記録し直した現在の動作の記録 */
@@ -210,6 +244,11 @@ type GateResultBase = {
    * 評価役が意図したものかを判定し、ランナーが記録し直すまで PR にしない
    */
   readonly baselineChanges: readonly BaselineChange[];
+  /**
+   * 設定の e2e.tests の中の、ベースからの変更（e2eTestChanges が allow のときだけ入る。評価役が判定した中身と
+   * 同じものは入れない）。空でなければ、合格しても評価役がファイルごとに Issue の求める変化かを判定する
+   */
+  readonly e2eTestChanges: readonly E2eTestChange[];
 };
 
 export type GateResult =
@@ -264,6 +303,32 @@ function git(args: readonly string[], cwd: string): GitResult {
 
 function nulList(text: string): string[] {
   return text.split("\0").filter((item) => item !== "");
+}
+
+/** E2E のテストの変更の種類の表示 */
+export const E2E_STATUS_LABELS: Readonly<Record<E2eTestChange["status"], string>> = {
+  added: "追加",
+  modified: "書き換え",
+  deleted: "削除",
+};
+
+/**
+ * `git diff --name-status -z --no-renames` の出力を、パスと変更の種類にする。A は追加、D は削除、
+ * それ以外（M・T）は書き換え
+ */
+function nameStatusList(
+  text: string,
+): { readonly status: E2eTestChange["status"]; readonly path: string }[] {
+  const items = nulList(text);
+  const result: { status: E2eTestChange["status"]; path: string }[] = [];
+  for (let i = 0; i + 1 < items.length; i += 2) {
+    const code = (items[i] as string).charAt(0);
+    result.push({
+      status: code === "A" ? "added" : code === "D" ? "deleted" : "modified",
+      path: items[i + 1] as string,
+    });
+  }
+  return result;
 }
 
 /** pathspec の特殊文字を効かせないよう、literal で書く */
@@ -391,6 +456,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   const commands: CommandRun[] = [];
   let evidence: EvidenceFile[] = [];
   const baselineChanges: BaselineChange[] = [];
+  const e2eTestChanges: E2eTestChange[] = [];
   let modes: GateModes = { check: "enforce", e2e: "enforce" };
 
   const finish = (failure: GateFailure | null): GateResult => {
@@ -410,6 +476,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       commands,
       evidence,
       baselineChanges,
+      e2eTestChanges,
     };
     const result: GateResult =
       failure === null ? { ...base, ok: true, failure: null } : { ...base, ok: false, failure };
@@ -481,7 +548,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   // 3. 保護されたパス（ベースのコミットと HEAD を比べる）。大文字小文字の違いも同じパスとみなすので、
   //    pathspec で絞らずに全体の差分を見る。リポジトリのルートの既定の保護パス（CI の定義など）も見る。
   const diff = git(
-    ["diff", "--name-only", "-z", "--no-renames", options.baseRef, "HEAD"],
+    ["diff", "--name-status", "-z", "--no-renames", options.baseRef, "HEAD"],
     worktreeDir,
   );
   if (!diff.ok) return fail("protected", "git_error", diff.error);
@@ -493,11 +560,24 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       : git(["rev-parse", "--verify", "--quiet", `HEAD:${recorded.path}`], worktreeDir);
   const recordedUnchanged =
     recorded !== null && recordedBlob?.ok === true && recordedBlob.stdout.trim() === recorded.blob;
-  const changed = nulList(diff.stdout).flatMap((path) => {
+  const blobAtHead = (path: string): string | null => {
+    const blob = git(["rev-parse", "--verify", "--quiet", `HEAD:${path}`], worktreeDir);
+    return blob.ok ? blob.stdout.trim() : null;
+  };
+  const judged = options.judgedE2eTests ?? [];
+  const changed = nameStatusList(diff.stdout).flatMap(({ status, path }) => {
     if (recordedUnchanged && path === recorded.path) return [];
     if (matchesAnyProtectedPattern(REPO_PROTECTED_PATHS, path)) return [path];
     if (!path.toLowerCase().startsWith(projectPrefix.toLowerCase())) return [];
     const inProject = path.slice(projectPrefix.length);
+    if (isE2eTestPath(config, inProject)) {
+      const entry = judged.find((j) => j.path === path);
+      if (entry !== undefined && entry.blob === blobAtHead(path)) return [];
+      if (options.e2eTestChanges === "allow") {
+        e2eTestChanges.push({ path, status });
+        return [];
+      }
+    }
     return isProtectedPath(config, inProject) ? [inProject] : [];
   });
   if (changed.length > 0) {
@@ -734,6 +814,16 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
       `**現在の動作の記録と違う入力**（${result.baselineChanges.length} 件。差分テストの失敗に数えず、評価役が Issue と照らして判定する）:`,
       "",
       formatBaselineChanges(result.baselineChanges),
+      "",
+    );
+  }
+  if (result.e2eTestChanges.length > 0) {
+    lines.push(
+      `**E2E のテストの変更**（${result.e2eTestChanges.length} 件。保護されたパスの変更に数えず、評価役が Issue と照らしてファイルごとに判定する）:`,
+      "",
+      ...result.e2eTestChanges.map(
+        (c) => `- \`${cell(c.path)}\`（${E2E_STATUS_LABELS[c.status]}）`,
+      ),
       "",
     );
   }

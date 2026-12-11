@@ -140,7 +140,23 @@ export type WorkerPromptInput = {
    * true なら、記録との違いの扱いを伝える。省略時は false
    */
   readonly baselineJudged?: boolean;
+  /**
+   * 足す・書き換えてよい E2E のテストの置き場所（設定の e2e.tests。評価役が enforce のときだけ渡す）。
+   * 変えたファイルは評価役がファイルごとに判定する（decisions.md「M4 #88」）。省略時は空
+   */
+  readonly e2eTests?: readonly string[];
 };
+
+function e2eTestsSection(paths: readonly string[]): string {
+  return `
+## E2E のテスト
+次の E2E のテストの置き場所は、上の保護されたパスに含まれていても、足す・書き換える・消すことができます:
+${paths.map((path) => `- \`${path}\``).join("\n")}
+- Issue が出力や画面の仕様を変えるなら、それに合わせて期待値を直し、Issue が求める新しい振る舞いを確かめる E2E を足してください
+- Issue の求めていない期待値は変えないでください。アサーションや事例を消す・緩める、skip を足す、ほかのテストの動き方（共有の設定・fixture・前準備）を変えるなど、確かめることを減らす変更もしないでください
+- 変えたファイルは、評価役が Issue と照らして 1 つずつ判定します。1 つでも Issue の求める変化に沿っていなければ不合格になります
+`;
+}
 
 const BASELINE_SECTION = `
 ## 現在の動作の記録（okloom baseline）
@@ -221,7 +237,7 @@ ${list(input.e2eCommands)}
 
 E2E の証拠の置き場所（E2E のコマンドが毎回作る出力）はコミットしないでください。手元で E2E を動かして残ったものは、コミットしていなくても未コミットの変更に数えず、Okloom が検証の前に消します:
 ${list(input.evidencePaths)}
-${input.baselineJudged === true ? BASELINE_SECTION : ""}
+${input.baselineJudged === true ? BASELINE_SECTION : ""}${(input.e2eTests ?? []).length > 0 ? e2eTestsSection(input.e2eTests ?? []) : ""}
 ## Issue のデータ（JSON）
 \`\`\`json
 ${JSON.stringify(issueData, null, 2)}
