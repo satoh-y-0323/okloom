@@ -3,6 +3,7 @@ import { baselineCommand } from "./baseline.ts";
 import { cleanCommand } from "./clean.ts";
 import { compareCommand } from "./compare.ts";
 import { evalCommand } from "./eval.ts";
+import { failuresCommand } from "./failures.ts";
 import { initCommand } from "./init.ts";
 import { metricsCommand } from "./metrics.ts";
 import { checkNodeVersion } from "./node-version.ts";
@@ -27,6 +28,7 @@ const HELP = `使い方: okloom <コマンド>
   metrics        実行記録と GitHub から指標（結末・費用・リバート率・判断までの時間）を出す
   eval           評価セットの事例を GitHub を使わずに解かせ、点数とコストを出す
   compare        新旧のハーネス（Okloom の 2 つのコミット）を同じ評価セットで採点して比べる（観察モード）
+  failures       失敗した実行を原因ごとに分類し、多い順に代表の事例を添えて出す
   rules          自然言語のルールを、チェック・hook とスキルに振り分けた案を PR にする（rules check で動かす）
 
 各コマンドの説明は okloom <コマンド> --help で表示する。
@@ -101,6 +103,9 @@ export function run(
   }
   if (first === "compare") {
     return compareCommand(args.slice(1), output);
+  }
+  if (first === "failures") {
+    return failuresCommand(args.slice(1), output);
   }
   if (first === "rules") {
     return rulesEntry(args.slice(1), output);
