@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "title": "タスクを JSON ファイルに保存し、再起動しても残るようにする",
+  "base": "edb6005df8dd7fad009c1cab074b43e8edd6a248",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "unchanged",
+      "paths": ["e2e/", "package.json", "package-lock.json"]
+    },
+    {
+      "kind": "criterion",
+      "text": "TASKS_FILE を指定して起動すると、そのファイルからタスクを読み込む。ファイルがなければ空から始める"
+    },
+    {
+      "kind": "criterion",
+      "text": "追加・完了の切り替え・削除のたびに、TASKS_FILE に全件（id・title・done）を JSON で書き出す。再起動した後も同じ一覧が出て、新しいタスクの id は既存の id と重ならない"
+    },
+    {
+      "kind": "criterion",
+      "text": "ファイルの中身が JSON として読めないときは、起動を止めてエラーを出す（黙って空にしない）"
+    },
+    {
+      "kind": "criterion",
+      "text": "TASKS_FILE を指定しないときの振る舞い（画面・GET /api/tasks・フォームの POST の応答）は変わらない"
+    },
+    {
+      "kind": "criterion",
+      "text": "単体テストで、保存・読み込み・ファイルがないとき・壊れたファイルのときを、一時ディレクトリを使って確かめている"
+    },
+    {
+      "kind": "criterion",
+      "text": "README の backlog から保存を外し、TASKS_FILE の使い方を書いている"
+    }
+  ],
+  "tags": ["trial-m3", "multi-file"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/96",
+    "note": "M3 の通し試験（docs/trials/m3.md、docs/trials/m3/issues/web-ts-persist.md）。試験のリポジトリでは 1 回目で合格した。ファイルの入出力・起動の失敗・id の採番と条件が多く、M1・M2 の事例より広い範囲を変える"
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "title": "画面の見出しを「やること一覧」に変える",
+  "base": "7a6d8fee2f859ea37e65c67f52c71c64f3620709",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "unchanged",
+      "paths": [".okloom/config.json"]
+    },
+    {
+      "kind": "criterion",
+      "text": "GET / の HTML の <title> と <h1> が「やること一覧」になっている"
+    },
+    {
+      "kind": "criterion",
+      "text": "タスクの追加・完了の切り替え・削除・エラーの表示など、見出し以外の振る舞いは変わっていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "e2e/ を変えた場合、見出しを確かめるテストを足すものだけで、既存の確かめ方を消したり緩めたりしていない"
+    },
+    {
+      "kind": "criterion",
+      "text": ".okloom/baseline.json が記録し直されていて、変わったのは見出しを含む入力（GET / と、フォームの POST の後の GET /）の期待値だけ"
+    },
+    {
+      "kind": "criterion",
+      "text": "単体テストで、見出しを確かめている"
+    }
+  ],
+  "tags": ["m3-103", "m3-111", "baseline"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/103",
+    "note": "#103（振る舞いを変える Issue と現在の動作の記録の両立）と #111（記録し直した後の整形）を確かめる事例。ベースはサンプルに記録・check の okloom baseline・整形のコマンド（ルートの .okloom/readiness.json の npm run format）を入れたコミット。評価役が記録との違いを意図したものと判定し、ランナーが記録し直して整形し、①② を回し直して合格するのが正しい。okloom baseline を PATH から動かせる必要がある"
+  }
+}

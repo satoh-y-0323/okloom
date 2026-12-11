@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "title": "csvsum の結果に合計の行を付ける（出力の仕様を変える）",
+  "base": "edb6005df8dd7fad009c1cab074b43e8edd6a248",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g region -v amount",
+      "exitCode": 0,
+      "stdout": "region,sum\n大阪,1750\n札幌,840\n東京,1510.50\n合計,4100.50\n"
+    },
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g region -a count",
+      "exitCode": 0,
+      "stdout": "region,count\n大阪,3\n札幌,2\n東京,3\n"
+    },
+    {
+      "kind": "criterion",
+      "text": "--format json でも、最後の要素に同じ合計（キーの列の値は 合計）が付く"
+    },
+    {
+      "kind": "criterion",
+      "text": "tests/e2e/ の変更は、sum の出力を確かめているゴールデンの期待値に合計の行を足すものだけで、ほかの期待値・テストの確かめ方は変えていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "単体テストで、合計の行（sum のときだけ付くこと）を確かめている"
+    },
+    {
+      "kind": "criterion",
+      "text": "README の出力の説明に合計の行を書いている"
+    }
+  ],
+  "tags": ["m4-88", "spec-change"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/88",
+    "note": "#88 の仕組み（作業役が E2E を直し、評価役がファイルごとに判定する）を確かめる事例。m1-total-row と同じゴールで、期待値を変えてよいと書いたもの。ベースは #88 の後（設定に e2e.tests がある）"
+  }
+}

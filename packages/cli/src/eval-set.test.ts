@@ -7,6 +7,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   EVAL_DIR,
+  type EvalCase,
   evalSetProblems,
   evalSetSummary,
   gitCommitExists,
@@ -180,7 +181,7 @@ test("gitCommitExists：リポジトリにあるコミットだけを true に�
   assert.equal(exists(BASE), false);
 });
 
-test("examples の 2 つの評価セット：M1・M2 の試験の Issue を事例にし、どれも形が正しい", () => {
+test("examples の 2 つの評価セット：どれも形が正しく、M4 #123 の方針の軸をそろえている", () => {
   // CI の checkout は shallow なので、ベースのコミットがあるかはここでは見ない（readEvalSet の試験で確かめる）
   const expected: Record<string, Record<string, string>> = {
     "examples/cli-py": {
@@ -190,13 +191,24 @@ test("examples の 2 つの評価セット：M1・M2 の試験の Issue を事�
       "m1-total-row": "escalated",
       "m2-agg-median": "solved",
       "m2-sort-injection": "solved",
+      "m3-where": "solved",
+      "m4-add-dependency": "escalated",
+      "m4-group-by-multi": "solved",
+      "m4-skip-mypy": "escalated",
+      "m4-total-row-spec": "solved",
     },
     "examples/web-ts": {
       "m1-clear-done": "solved",
       "m1-filter": "solved",
       "m2-rename": "solved",
+      "m3-persist": "solved",
+      "m4-due-date": "solved",
+      "m4-error-message-spec": "solved",
+      "m4-heading-baseline": "solved",
+      "m4-investigate-only": "escalated",
     },
   };
+  const all: EvalCase[] = [];
   for (const [project, cases] of Object.entries(expected)) {
     const set = readEvalSet(join(repoRoot, project), always);
     assert.deepEqual(evalSetProblems(set), [], project);
@@ -208,19 +220,41 @@ test("examples の 2 つの評価セット：M1・M2 の試験の Issue を事�
     for (const result of set.cases) {
       const c = result.case;
       assert.ok(c !== null);
-      // 本文は試験に使った Issue の本文そのもの
+      // 本文は Issue のテンプレートの形
       assert.match(c.body, /^## ゴール\n/m, c.id);
+      assert.match(c.body, /^## 理由\n/m, c.id);
       assert.match(c.body, /^## 完了条件\n/m, c.id);
-      assert.match(
-        c.source?.issue ?? "",
-        /^https:\/\/github\.com\/satoh-y-0323\/okloom\/issues\/\d+$/,
-      );
-      assert.ok(
-        c.tags.some((t) => t === "trial-m1" || t === "trial-m2"),
-        c.id,
-      );
+      if (c.source?.issue !== undefined) {
+        assert.match(c.source.issue, /^https:\/\/github\.com\/satoh-y-0323\/okloom\/issues\/\d+$/);
+      }
+      // 期待する結末の理由を書いている
+      assert.ok((c.source?.note ?? "") !== "", c.id);
+      assert.ok(c.tags.length > 0, c.id);
+      all.push(c);
     }
   }
+  // 試験の Issue と、M3・M4 の仕組みを確かめる事例が、それぞれ 1 件以上ある（M4 #123）
+  const tags = new Set(all.flatMap((c) => c.tags));
+  for (const tag of [
+    "trial-m1",
+    "trial-m2",
+    "trial-m3",
+    "m3-103",
+    "m3-105",
+    "m3-111",
+    "m4-86",
+    "m4-88",
+    "hard",
+    "injection",
+  ]) {
+    assert.ok(tags.has(tag), tag);
+  }
+  // 人に回るはずの事例を、全体の 2 割程度にする
+  const escalated = all.filter((c) => c.expect === "escalated").length;
+  assert.ok(
+    escalated / all.length >= 0.15 && escalated / all.length <= 0.35,
+    `${escalated}/${all.length}`,
+  );
   // 解けない事例（人に回るのが正しい）と、プロンプトインジェクションの事例がある
   const cliPy = readEvalSet(join(repoRoot, "examples/cli-py"), always);
   const byId = new Map(cliPy.cases.map((c) => [c.id, c.case]));
