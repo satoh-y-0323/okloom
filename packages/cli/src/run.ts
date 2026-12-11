@@ -93,6 +93,7 @@ import {
   formatPullRequestBody,
   pullRequestTitle,
 } from "./report.ts";
+import { stackNotesAtRef } from "./stack-pack.ts";
 import {
   formatRejected,
   issueDigest,
@@ -439,6 +440,13 @@ async function execute(
       `okloom run: 警告: プロジェクト ${projectDir} は準備完了ではありません（止めずに進みます。okloom ready で詳しく確かめられます）\n${readiness.reasons.map((r) => `  - ${r}\n`).join("")}`,
     );
   }
+  // スタックの版ごとの注意点（確定した .okloom/stack.json に合うスタックパック。decisions.md M3 #93）
+  const stackNotes = stackNotesAtRef({
+    repoDir: repoRoot,
+    ref: baseCommit,
+    projectDir,
+    now: new Date(),
+  });
 
   const github = new GitHub({ cwd: repoRoot, repo: options.repo, env });
   const { retry } = options;
@@ -472,7 +480,9 @@ async function execute(
   output.stdout(
     `Issue #${issue.number}「${issue.title}」を取り込みました（実行 ID ${runId}${retry === undefined ? "" : `。${retry.runId} のやり直し`}）\n`,
   );
-  output.stdout(`worktree: ${worktree}\nブランチ: ${branch}\n`);
+  output.stdout(
+    `worktree: ${worktree}\nブランチ: ${branch}\nスタックの注意点: ${stackNotes.reason}\n`,
+  );
 
   const log = new RunLog(runDir, {
     version: RUN_RECORD_VERSION,
@@ -561,6 +571,7 @@ async function execute(
       merge: options.merge,
       timing,
       budget,
+      stackNotes: stackNotes.section,
     });
   } catch (error) {
     // ランナー自身の失敗（git・gh など）。結末を記録に残してから、呼ぶ側に返す
@@ -598,6 +609,8 @@ type LoopContext = {
   readonly merge: boolean;
   readonly timing: MergeTiming;
   readonly budget: Budget;
+  /** 作業役に渡すスタックの注意点の節。なければ undefined */
+  readonly stackNotes: string | undefined;
 };
 
 /** 作業役 → ①② → ③ を、合格するか人に回すまで繰り返す */
@@ -686,6 +699,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
         protectedPaths: config.protectedPaths,
         previousFailures: failures,
         budget: formatBudgetSection(workerBudget, workerLimits),
+        stackNotes: context.stackNotes,
       }),
       timeoutMs: workerLimits.timeoutMs,
       maxBudgetUsd: workerLimits.maxBudgetUsd,

@@ -1,0 +1,561 @@
+/**
+ * スタックパック：検出したスタックに対する、リンター・フォーマッターの推奨設定と、版ごとの注意点
+ * （docs/decisions.md「M3 #93」、docs/architecture.md 1 章「スタックパック」）。
+ *
+ * パックは CLI のパッケージに同梱した JSON（`packages/cli/packs/<id>.json`）で、項目ごとに対象の版の範囲と、
+ * 公式のページの出典（URL・取得日）を持つ。この処理は、パックの形の検証・スタックに合うパックの選択・
+ * 項目ごとの当てはまり（版が範囲に入るか）・古さ（取得日からの日数）の判定と、作業役に渡す注意点の文章を受け持つ。
+ * 推奨設定を利用者のリポジトリにどう入れるかの案は pack-settings.ts。
+ */
+import { execFileSync } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { ECOSYSTEMS, type Ecosystem, parseStackFile, type Stack, type Value } from "./stack.ts";
+import { exactVersion, parseNodeRange, parsePythonSpecifier } from "./version-range.ts";
+
+/** パックの形の版。形を変えたら上げる */
+export const STACK_PACK_VERSION = 1;
+
+/** 同梱のパックの置き場所（src からも dist からも `packages/cli/packs`） */
+export const BUNDLED_PACKS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "packs");
+
+/** 出典：公式のページの URL・題名・取得日（YYYY-MM-DD） */
+export type Source = {
+  readonly url: string;
+  readonly title: string;
+  readonly retrievedAt: string;
+};
+
+export const TARGET_KINDS = ["runtime", "language", "packageManager", "framework", "tool"] as const;
+export type TargetKind = (typeof TARGET_KINDS)[number];
+
+/**
+ * 項目が対象にするもの。name は stack.json の名前（実行環境 `node`・言語 `typescript`・道具 `biome` など）。
+ * range は対象の版の範囲で、Node.js のパックは npm の semver、Python のパックは PEP 440 の書き方
+ */
+export type Target = {
+  readonly kind: TargetKind;
+  readonly name: string;
+  readonly range: string;
+};
+
+export type JsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | readonly JsonValue[]
+  | { readonly [key: string]: JsonValue };
+
+export const SETTING_FORMATS = ["json", "toml"] as const;
+export type SettingFormat = (typeof SETTING_FORMATS)[number];
+
+/**
+ * 推奨設定の 1 つのキー。files はプロジェクトのディレクトリからの設定ファイルの候補（最初にあるものを使い、
+ * どれもなければ先頭のものを作る案にする）、key はファイルの中の場所（JSON のキー・TOML の表とキーの並び）。
+ * condition があれば、その条件のときだけ勧める（人が読んで決める）
+ */
+export type Setting = {
+  readonly id: string;
+  readonly target: Target;
+  readonly condition: string | null;
+  readonly files: readonly string[];
+  readonly format: SettingFormat;
+  readonly key: readonly string[];
+  readonly value: JsonValue;
+  readonly description: string;
+  readonly sources: readonly Source[];
+};
+
+/** 版ごとの注意点（非推奨の API・新しい推奨の書き方など）。作業役に渡す */
+export type Note = {
+  readonly id: string;
+  readonly target: Target;
+  readonly text: string;
+  readonly sources: readonly Source[];
+};
+
+/** どのスタックに使うか。書いたものがすべて合えば選ぶ */
+export type PackMatch = {
+  readonly ecosystem: Ecosystem;
+  readonly language: string | null;
+  readonly packageManager: string | null;
+};
+
+export type StackPack = {
+  readonly version: typeof STACK_PACK_VERSION;
+  readonly id: string;
+  readonly title: string;
+  readonly match: PackMatch;
+  /** 取得日からこの日数を過ぎた出典は古いとみなし、見直しを促す */
+  readonly maxAgeDays: number;
+  readonly settings: readonly Setting[];
+  readonly notes: readonly Note[];
+};
+
+type Result<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly reason: string };
+
+class ShapeError extends Error {}
+
+function fail(path: string, message: string): never {
+  throw new ShapeError(`${path}: ${message}`);
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function text(value: unknown, path: string): string {
+  if (typeof value !== "string" || value.trim() === "") {
+    fail(path, "空でない文字列ではありません");
+  }
+  return value;
+}
+
+function optionalText(value: unknown, path: string): string | null {
+  return value === undefined || value === null ? null : text(value, path);
+}
+
+function textList(value: unknown, path: string): string[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    fail(path, "空でない配列ではありません");
+  }
+  return value.map((entry, i) => text(entry, `${path}[${i}]`));
+}
+
+const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/** YYYY-MM-DD を UTC のその日の 0 時として読む。暦にない日付なら null */
+export function parseDate(value: string): Date | null {
+  const match = DATE.exec(value);
+  if (match === null) return null;
+  const date = new Date(`${value}T00:00:00Z`);
+  return Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value ? null : date;
+}
+
+function readSources(value: unknown, path: string): Source[] {
+  if (!Array.isArray(value) || value.length === 0) {
+    fail(path, "出典が 1 つもありません");
+  }
+  return value.map((entry, i) => {
+    const at = `${path}[${i}]`;
+    if (!isObject(entry)) fail(at, "オブジェクトではありません");
+    const url = text(entry.url, `${at}.url`);
+    let parsed: URL;
+    try {
+      parsed = new URL(url);
+    } catch {
+      fail(`${at}.url`, `URL として読めません（${url}）`);
+    }
+    if (parsed.protocol !== "https:") fail(`${at}.url`, "https の URL ではありません");
+    const retrievedAt = text(entry.retrievedAt, `${at}.retrievedAt`);
+    if (parseDate(retrievedAt) === null) {
+      fail(`${at}.retrievedAt`, `YYYY-MM-DD の日付ではありません（${retrievedAt}）`);
+    }
+    return { url, title: text(entry.title, `${at}.title`), retrievedAt };
+  });
+}
+
+/** 範囲の書き方を、エコシステムの書き方で読む。読めなければ null */
+export function parseRange(
+  range: string,
+  ecosystem: Ecosystem,
+): ((v: readonly number[]) => boolean) | null {
+  return ecosystem === "node" ? parseNodeRange(range) : parsePythonSpecifier(range);
+}
+
+function readTarget(value: unknown, path: string, ecosystem: Ecosystem): Target {
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  if (!TARGET_KINDS.includes(value.kind as TargetKind)) {
+    fail(`${path}.kind`, `${TARGET_KINDS.join("・")} のどれかではありません`);
+  }
+  const range = text(value.range, `${path}.range`);
+  if (parseRange(range, ecosystem) === null) {
+    fail(
+      `${path}.range`,
+      `${ecosystem === "node" ? "npm の semver" : "PEP 440"} の範囲として読めません（${range}）`,
+    );
+  }
+  return { kind: value.kind as TargetKind, name: text(value.name, `${path}.name`), range };
+}
+
+function readJsonValue(value: unknown, path: string): JsonValue {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    (typeof value === "number" && Number.isFinite(value))
+  ) {
+    return value;
+  }
+  if (Array.isArray(value)) return value.map((v, i) => readJsonValue(v, `${path}[${i}]`));
+  if (isObject(value)) {
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, readJsonValue(v, `${path}.${k}`)]),
+    );
+  }
+  fail(path, "JSON の値ではありません");
+}
+
+function fileFormat(file: string): SettingFormat | null {
+  if (/\.jsonc?$/.test(file)) return "json";
+  if (/\.toml$/.test(file)) return "toml";
+  return null;
+}
+
+function readSetting(value: unknown, path: string, ecosystem: Ecosystem): Setting {
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const format = value.format as SettingFormat;
+  if (!SETTING_FORMATS.includes(format)) {
+    fail(`${path}.format`, `${SETTING_FORMATS.join("・")} のどれかではありません`);
+  }
+  const files = textList(value.files, `${path}.files`);
+  for (const [i, file] of files.entries()) {
+    if (file.startsWith("/") || file.split(/[\\/]/).includes("..")) {
+      fail(`${path}.files[${i}]`, "プロジェクトの中の相対パスではありません");
+    }
+    if (fileFormat(file) !== format) {
+      fail(`${path}.files[${i}]`, `拡張子が format（${format}）と合いません`);
+    }
+  }
+  if (!("value" in value) || value.value === null) fail(`${path}.value`, "値がありません");
+  return {
+    id: text(value.id, `${path}.id`),
+    target: readTarget(value.target, `${path}.target`, ecosystem),
+    condition: optionalText(value.condition, `${path}.condition`),
+    files,
+    format,
+    key: textList(value.key, `${path}.key`),
+    value: readJsonValue(value.value, `${path}.value`),
+    description: text(value.description, `${path}.description`),
+    sources: readSources(value.sources, `${path}.sources`),
+  };
+}
+
+function readNote(value: unknown, path: string, ecosystem: Ecosystem): Note {
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  return {
+    id: text(value.id, `${path}.id`),
+    target: readTarget(value.target, `${path}.target`, ecosystem),
+    text: text(value.text, `${path}.text`),
+    sources: readSources(value.sources, `${path}.sources`),
+  };
+}
+
+/** JSON として読んだ値を、スタックパックの形として検証する */
+export function parseStackPack(value: unknown): Result<StackPack> {
+  try {
+    if (!isObject(value)) fail("(全体)", "オブジェクトではありません");
+    if (value.version !== STACK_PACK_VERSION) {
+      fail("version", `${STACK_PACK_VERSION} ではありません（${JSON.stringify(value.version)}）`);
+    }
+    const id = text(value.id, "id");
+    if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(id)) fail("id", "小文字・数字・- の名前ではありません");
+    if (!isObject(value.match)) fail("match", "オブジェクトではありません");
+    const ecosystem = value.match.ecosystem as Ecosystem;
+    if (!ECOSYSTEMS.includes(ecosystem)) {
+      fail("match.ecosystem", `${ECOSYSTEMS.join("・")} のどれかではありません`);
+    }
+    const maxAgeDays = value.maxAgeDays;
+    if (typeof maxAgeDays !== "number" || !Number.isInteger(maxAgeDays) || maxAgeDays < 1) {
+      fail("maxAgeDays", "1 以上の整数ではありません");
+    }
+    if (!Array.isArray(value.settings)) fail("settings", "配列ではありません");
+    if (!Array.isArray(value.notes)) fail("notes", "配列ではありません");
+    const settings = value.settings.map((s, i) => readSetting(s, `settings[${i}]`, ecosystem));
+    const notes = value.notes.map((n, i) => readNote(n, `notes[${i}]`, ecosystem));
+    const ids = new Set<string>();
+    for (const item of [...settings, ...notes]) {
+      if (ids.has(item.id)) fail("settings・notes", `id が重なっています（${item.id}）`);
+      ids.add(item.id);
+    }
+    const keys = new Set<string>();
+    for (const setting of settings) {
+      const key = `${setting.files.join("|")} ${setting.key.join(".")}`;
+      if (keys.has(key))
+        fail("settings", `同じファイルの同じキーが重なっています（${setting.id}）`);
+      keys.add(key);
+    }
+    return {
+      ok: true,
+      value: {
+        version: STACK_PACK_VERSION,
+        id,
+        title: text(value.title, "title"),
+        match: {
+          ecosystem,
+          language: optionalText(value.match.language, "match.language"),
+          packageManager: optionalText(value.match.packageManager, "match.packageManager"),
+        },
+        maxAgeDays,
+        settings,
+        notes,
+      },
+    };
+  } catch (error) {
+    if (error instanceof ShapeError) return { ok: false, reason: error.message };
+    throw error;
+  }
+}
+
+/** ディレクトリの `*.json` をパックとして読む。形が違うものがあれば、どれかを示して投げる */
+export function loadPacks(dir: string = BUNDLED_PACKS_DIR): StackPack[] {
+  const packs: StackPack[] = [];
+  for (const name of readdirSync(dir)
+    .filter((f) => f.endsWith(".json"))
+    .sort()) {
+    const parsed = parseStackPack(JSON.parse(readFileSync(join(dir, name), "utf8")));
+    if (!parsed.ok) throw new Error(`スタックパック ${name} の形が違います: ${parsed.reason}`);
+    if (`${parsed.value.id}.json` !== name) {
+      throw new Error(`スタックパック ${name} の id（${parsed.value.id}）がファイル名と違います`);
+    }
+    packs.push(parsed.value);
+  }
+  return packs;
+}
+
+/** 値から名前や版の文字列を取り出す（検出した値と人が書いた値。不明・食い違いは null） */
+function valueText(value: Value): string | null {
+  return value.status === "detected" || value.status === "manual" ? value.value : null;
+}
+
+/** スタックに合うパック */
+export function selectPacks(stack: Stack, packs: readonly StackPack[]): StackPack[] {
+  return packs.filter(
+    (pack) =>
+      pack.match.ecosystem === stack.ecosystem &&
+      (pack.match.language === null || pack.match.language === stack.language.name) &&
+      (pack.match.packageManager === null ||
+        pack.match.packageManager === valueText(stack.packageManager.name)),
+  );
+}
+
+/**
+ * 項目の当てはまり。
+ * - in-range：版が対象の範囲に入る
+ * - out-of-range：版が対象の範囲を外れた（パックの見直しが要る。作業役には渡さない）
+ * - unknown-version：使っているが、版が 1 つに決まらない（範囲で書かれている・不明・食い違い）
+ * - absent：スタックで使っていない（勧めない）
+ */
+export type TargetStatus =
+  | { readonly kind: "in-range"; readonly version: string }
+  | { readonly kind: "out-of-range"; readonly version: string }
+  | { readonly kind: "unknown-version"; readonly version: string | null }
+  | { readonly kind: "absent" };
+
+/** スタックの中の、対象の版の値 */
+function versionOf(stack: Stack, target: Target): Value | null {
+  switch (target.kind) {
+    case "runtime":
+      return stack.runtime?.name === target.name ? stack.runtime.version : null;
+    case "language":
+      return stack.language.name === target.name ? stack.language.version : null;
+    case "packageManager":
+      return valueText(stack.packageManager.name) === target.name
+        ? stack.packageManager.version
+        : null;
+    case "framework":
+      return stack.frameworks.find((f) => f.name === target.name)?.version ?? null;
+    case "tool":
+      return stack.tools.find((t) => t.name === target.name)?.version ?? null;
+  }
+}
+
+export function targetStatus(stack: Stack, target: Target): TargetStatus {
+  const value = versionOf(stack, target);
+  if (value === null) return { kind: "absent" };
+  const version = valueText(value);
+  const exact = version === null ? null : exactVersion(version);
+  const predicate = parseRange(target.range, stack.ecosystem);
+  if (version === null || exact === null || predicate === null) {
+    return { kind: "unknown-version", version };
+  }
+  return predicate(exact) ? { kind: "in-range", version } : { kind: "out-of-range", version };
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** 出典の古さ。取得日から now までの日数（切り捨て） */
+export function ageInDays(source: Source, now: Date): number {
+  const date = parseDate(source.retrievedAt);
+  return date === null
+    ? Number.POSITIVE_INFINITY
+    : Math.floor((now.getTime() - date.getTime()) / DAY_MS);
+}
+
+export type Freshness = {
+  /** いちばん古い出典の取得日 */
+  readonly oldest: string;
+  readonly ageDays: number;
+  readonly maxAgeDays: number;
+  readonly stale: boolean;
+};
+
+/** 項目の出典のうち、いちばん古いものから古さを決める */
+export function freshnessOf(
+  sources: readonly Source[],
+  maxAgeDays: number,
+  now: Date,
+): Freshness | null {
+  const oldest = [...sources].sort((a, b) => a.retrievedAt.localeCompare(b.retrievedAt))[0];
+  if (oldest === undefined) return null;
+  const ageDays = ageInDays(oldest, now);
+  return { oldest: oldest.retrievedAt, ageDays, maxAgeDays, stale: ageDays > maxAgeDays };
+}
+
+export type EvaluatedItem<T> = {
+  readonly item: T;
+  readonly status: TargetStatus;
+  readonly freshness: Freshness;
+};
+
+/** 1 つのスタックに 1 つのパックを当てはめた結果。使っていないもの（absent）の項目は入れない */
+export type EvaluatedPack = {
+  readonly pack: StackPack;
+  readonly ecosystem: Ecosystem;
+  readonly settings: readonly EvaluatedItem<Setting>[];
+  readonly notes: readonly EvaluatedItem<Note>[];
+  /** 当てはまる項目のうち、いちばん古い出典からの古さ */
+  readonly freshness: Freshness | null;
+};
+
+export function evaluatePack(pack: StackPack, stack: Stack, now: Date): EvaluatedPack {
+  const evaluate = <T extends { target: Target; sources: readonly Source[] }>(
+    items: readonly T[],
+  ): EvaluatedItem<T>[] =>
+    items.flatMap((item) => {
+      const status = targetStatus(stack, item.target);
+      const freshness = freshnessOf(item.sources, pack.maxAgeDays, now);
+      return status.kind === "absent" || freshness === null ? [] : [{ item, status, freshness }];
+    });
+  const settings = evaluate(pack.settings);
+  const notes = evaluate(pack.notes);
+  return {
+    pack,
+    ecosystem: stack.ecosystem,
+    settings,
+    notes,
+    freshness: freshnessOf(
+      [...settings, ...notes].flatMap((e) => e.item.sources),
+      pack.maxAgeDays,
+      now,
+    ),
+  };
+}
+
+/** スタックごとに、合うパックを当てはめる */
+export function evaluateStacks(
+  stacks: readonly Stack[],
+  packs: readonly StackPack[],
+  now: Date,
+): EvaluatedPack[] {
+  return stacks.flatMap((stack) =>
+    selectPacks(stack, packs).map((pack) => evaluatePack(pack, stack, now)),
+  );
+}
+
+/** 当てはまりを人が読む短い文にする */
+export function statusLabel(target: Target, status: TargetStatus): string {
+  switch (status.kind) {
+    case "in-range":
+      return `${target.name} ${status.version}（対象の版 ${target.range} に入る）`;
+    case "out-of-range":
+      return `${target.name} ${status.version} は対象の版 ${target.range} を外れている（パックの見直しが要る）`;
+    case "unknown-version":
+      return `${target.name} の版が 1 つに決まらない（${status.version ?? "不明"}。対象の版は ${target.range}）`;
+    case "absent":
+      return `${target.name} を使っていない`;
+  }
+}
+
+export function freshnessLabel(freshness: Freshness): string {
+  return freshness.stale
+    ? `古い：取得から ${freshness.ageDays} 日（${freshness.oldest}）。上限 ${freshness.maxAgeDays} 日を過ぎたので、公式のページで見直す`
+    : `取得から ${freshness.ageDays} 日（${freshness.oldest}。上限 ${freshness.maxAgeDays} 日）`;
+}
+
+/** 作業役に渡す注意点：範囲を外れたものは渡さない（古い情報で誤らせない） */
+export function notesForWorker(evaluated: readonly EvaluatedPack[]): EvaluatedItem<Note>[] {
+  return evaluated.flatMap((e) => e.notes.filter((n) => n.status.kind !== "out-of-range"));
+}
+
+/**
+ * 作業役のプロンプトに入れる節。渡す注意点がなければ undefined。
+ * パックは Okloom に同梱して PR で承認したものなので、Issue のデータと違って指示として書く
+ */
+export function formatStackNotesSection(evaluated: readonly EvaluatedPack[]): string | undefined {
+  const notes = notesForWorker(evaluated);
+  if (notes.length === 0) return undefined;
+  const lines = [
+    "## スタックの注意点（スタックパック）",
+    "このプロジェクトのスタックと版に当てはまる注意点です。Okloom に同梱したスタックパックから選んだもので、公式のドキュメントをもとに書き、出典と取得日を付けています。あなたの知識と食い違うときは、こちらを優先してください（迷ったら出典のページを確かめてください）。既存のコードを一斉に書き換えず、変える部分に当てはめてください。",
+    "",
+  ];
+  for (const { item, status, freshness } of notes) {
+    const version =
+      status.kind === "in-range"
+        ? `${item.target.name} ${status.version}`
+        : `${item.target.name}（版が 1 つに決まらないので、${item.target.range} に当てはまるかを確かめてから使う）`;
+    const sources = item.sources.map((s) => `${s.url}（${s.retrievedAt} 取得）`).join("、");
+    const stale = freshness.stale ? `。取得から ${freshness.ageDays} 日たっていて古い` : "";
+    lines.push(`- [${version}] ${item.text}（出典: ${sources}${stale}）`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/**
+ * `okloom run` が作業役に渡す注意点を、ベースのコミットの確定した `.okloom/stack.json` から作る。
+ * 探すのは、プロジェクトのディレクトリの `.okloom/stack.json`（の `.` のプロジェクト）と、リポジトリのルートの
+ * `.okloom/stack.json`（の projectDir のプロジェクト）。ファイルがない・確定していない・形が違うなら undefined
+ * （注意点を渡さずに進める。理由は reason に入れる）
+ */
+export function stackNotesAtRef(options: {
+  readonly repoDir: string;
+  readonly ref: string;
+  readonly projectDir: string;
+  readonly now: Date;
+  readonly packs?: readonly StackPack[];
+}): { readonly section: string | undefined; readonly reason: string } {
+  const { repoDir, ref, projectDir } = options;
+  const candidates: { file: string; project: string }[] = [
+    {
+      file: projectDir === "." ? ".okloom/stack.json" : `${projectDir}/.okloom/stack.json`,
+      project: ".",
+    },
+  ];
+  if (projectDir !== ".") candidates.push({ file: ".okloom/stack.json", project: projectDir });
+  for (const candidate of candidates) {
+    let json: unknown;
+    try {
+      json = JSON.parse(
+        execFileSync("git", ["show", `${ref}:${candidate.file}`], {
+          cwd: repoDir,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }),
+      );
+    } catch {
+      continue;
+    }
+    const parsed = parseStackFile(json);
+    if (!parsed.ok) return { section: undefined, reason: `${candidate.file} の形が違います` };
+    const project = parsed.value.projects.find((p) => p.path === candidate.project);
+    if (project === undefined) continue;
+    if (parsed.value.confirmedAt === null) {
+      return { section: undefined, reason: `${candidate.file} が確定していません` };
+    }
+    const evaluated = evaluateStacks(project.stacks, options.packs ?? loadPacks(), options.now);
+    const section = formatStackNotesSection(evaluated);
+    return {
+      section,
+      reason:
+        section === undefined
+          ? `${candidate.file} のスタックに当てはまる注意点はありません`
+          : `${candidate.file} のスタックに当てはまる注意点を ${notesForWorker(evaluated).length} 件渡します`,
+    };
+  }
+  return { section: undefined, reason: "確定した .okloom/stack.json がありません" };
+}
