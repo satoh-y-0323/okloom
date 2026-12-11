@@ -59,7 +59,7 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 
 **スタックの検出（`okloom init`、M3 #90）**：`packages/cli/src/stack-detect.ts` が、リポジトリのファイル（git のリポジトリなら追跡しているファイルと無視していない新しいファイル）から、プロジェクト（`package.json`・`pyproject.toml`・`requirements*.txt`・`Pipfile` などのあるディレクトリ。npm の workspaces の子は親の一部）を見つけ、プロジェクトごとに言語・版・フレームワーク・DB・パッケージマネージャ・ツール（テスト・lint・型・E2E の道具）を決める。読むのは `package.json`（`engines`・`volta`・`packageManager`・依存）・lock ファイル（`package-lock.json`・`yarn.lock`・`pnpm-lock.yaml`・`bun.lock`・`uv.lock`・`poetry.lock`・`pdm.lock`・`Pipfile.lock`）・`pyproject.toml`・`.nvmrc`・`.node-version`・`.python-version`・`.tool-versions`・`runtime.txt`・`tsconfig.json`・`prisma/schema.prisma`・compose ファイルの `image:`。どの値にも根拠（ファイルと記述）を付け、見つからなければ「不明」、根拠どうしが食い違えば「食い違い」として候補を並べ、推測で埋めない（版そのものと、それを含む範囲だけなら一致とみなす。`version-range.ts`）。最初に対応するのは Node.js（JavaScript・TypeScript）と Python で、ほかのスタックの印（`go.mod` など）はプロジェクトとして挙げて不明にする。TOML は自前の小さな読み取り器（`toml.ts`）で読む。
 
-結果は `.okloom/stack.json`（形と読み書きは `packages/cli/src/stack.ts`、版 1）に書き出す。利用者はファイルの値を直し（`{"status": "manual", "value": "..."}`）、`okloom init --confirm` で確定する（食い違いが残っていれば確定しない）。すでにファイルがあれば上書きせず、いま検出した結果との違い（人が直した値は除く）を表示する。`init` が書くのはこのファイルだけで、コミット・ブランチ・PR は作らない。後の段（コマンドの発見・スタックパック・プロジェクト層）は `readStackFile` で読む。1 つのプロジェクトは、エコシステム（`node`・`python`）ごとの構成（`runtime`・`language`・`packageManager`・`frameworks`・`tools`）と、`databases`・`workspaces`・`unsupported` を持つ
+結果は `.okloom/stack.json`（形と読み書きは `packages/cli/src/stack.ts`、版 1）に書き出す。利用者はファイルの値を直し（`{"status": "manual", "value": "..."}`）、`okloom init --confirm` で確定する（食い違いが残っていれば確定しない）。すでにファイルがあれば上書きせず、いま検出した結果との違い（人が直した値は除く）を表示する。`init` が書くのはこのファイルと、コマンドを動かした報告の `.okloom/readiness.json`（4 章）だけで、コミット・ブランチ・PR は作らない。後の段（コマンドの発見・スタックパック・プロジェクト層）は `readStackFile` で読む。1 つのプロジェクトは、エコシステム（`node`・`python`）ごとの構成（`runtime`・`language`・`packageManager`・`frameworks`・`tools`）と、`databases`・`workspaces`・`unsupported` を持つ
 
 ## 2. 機械判定の中身（硬いルール）
 
@@ -98,6 +98,16 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 | 4. 共通の評価セットを借りて初期値にする | 4. 足りないものを補う |
 
 既存アプリの立ち上げは `okloom init` で始める。まずスタックを検出して利用者に確認してもらい（1 章「スタックの検出」）、後の段はその結果を材料にする。
+
+**準備状況の点検（コマンドの発見と実行）**：`okloom init --commands` が、確定したスタックとリポジトリのファイルから、プロジェクトごとに setup（依存のインストールなど）・check（型・lint・フォーマット・テスト）・E2E のコマンドの候補を決定論で見つけ、根拠（どのファイルのどの記述か）と一緒に、どこで何を何回動かすかを示す（まだ動かさない）。
+
+- 見る場所の優先：タスクの定義（`package.json` の scripts・`Makefile`）→ CI の定義（`.github/workflows` の `run:`。`working-directory` でプロジェクトに振り分ける）→ README → スタック（lock ファイルから依存のインストール、Python の道具の既定のコマンド）。同じ種類のコマンドは、いちばん優先の場所のものだけを使う。集約（`npm run check` など）から呼ばれるものは集約に任せる
+- 使わないもの：ファイルを書き換えるもの（`--write`・`--fix`、確認のオプションのないフォーマッタ）、マシン全体に入れるもの（`pip install`・`-g`・`sudo`・`--with-deps`）、E2E まで動かす check（`pytest` と `pytest tests/e2e` があるときの `pytest`）。2 つ目からの依存のインストール。外した理由は表示と報告に残す
+- pytest の E2E が証拠を出さなければ、`--junitxml=e2e-results/junit.xml` を足す（足したことを示す）
+
+利用者が見て `--run` を付けたときだけ、HEAD を一時的な git worktree（OS の一時ディレクトリ）に取り出して動かし、終わったら消す。手元の作業ツリーは変えない。setup は 1 回ずつ（落ちたら check と E2E は動かさない）、check と E2E は全部を 1 巡ずつ既定で 3 回繰り返し、通る・落ちる・時間切れ・コマンドがない・不安定（回によって結果が違う）を判定する。E2E の 1 回目の前後で、作られたファイル（git が追跡していないもの。キャッシュは除く）を証拠の置き場所として拾う。
+
+結果は `.okloom/readiness.json`（版 1。形は `packages/cli/src/readiness.ts`、後の段は `readReadinessFile` で読む）に書く。プロジェクトごとに、コマンドごとの結果と根拠、準備完了の条件の状況（チェックが通る・E2E が 1 本以上通る。評価セットは #95 で判定する）、足りないもの（種類と説明）、`.okloom/config.json` の案（通ったコマンドだけで作る setup・check・e2e と evidence・protectedPaths・`issueLabels: ["okloom"]`）と、案を設定の検証にかけた結果を持つ。不安定なものは案に入れない（8 章）。案を設定として置き、PR にするのは #94。
 
 **準備完了の条件**：チェックが通る。E2E が 1 本以上通る。評価セットがある。
 

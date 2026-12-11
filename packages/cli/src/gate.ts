@@ -222,7 +222,7 @@ function literal(path: string): string {
   return `:(literal)${path}`;
 }
 
-type Exit = {
+export type CommandExit = {
   readonly exitCode: number | null;
   readonly signal: string | null;
   readonly timedOut: boolean;
@@ -231,14 +231,14 @@ type Exit = {
 };
 
 /** コマンドを shell を通して 1 つ動かし、出力をログに書く。時間の上限を超えたら子孫ごと止める */
-function execute(
+export function executeCommand(
   command: string,
   cwd: string,
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
   logPath: string,
   outputEncoding: string | null,
-): Promise<Exit> {
+): Promise<CommandExit> {
   return new Promise((resolvePromise) => {
     const log = createWriteStream(logPath);
     let output = "";
@@ -467,7 +467,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     for (const [index, command] of list.entries()) {
       const logFile = `logs/${stage}-${index + 1}.log`;
       const begin = Date.now();
-      const exit = await execute(
+      const exit = await executeCommand(
         command,
         projectAbs,
         env,

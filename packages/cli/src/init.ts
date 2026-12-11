@@ -5,13 +5,19 @@
  * 2. 利用者が表示とファイルを見て、違うところを直す（`"status": "manual"` と `"value"` で書く）
  * 3. `okloom init --confirm`：ファイルの形を確かめ、食い違いが残っていなければ `confirmedAt` を入れて確定する
  *
+ * 4. `okloom init --commands`：確定した結果から setup・check・E2E のコマンドを見つけ、どこで何を動かすかを示す。
+ *    `--run` を付けたときだけ、一時的な worktree で動かして準備の状況を `.okloom/readiness.json` に書く
+ *    （init-commands.ts。docs/decisions.md「M3 #91」）
+ *
  * すでにファイルがあれば上書きせず、いま検出した結果との違いを表示する（`--force` で作り直す）。
- * 書くのは `.okloom/stack.json` だけで、コミット・ブランチ・PR は作らない。
+ * 書くのは `.okloom/stack.json` と `.okloom/readiness.json` だけで、コミット・ブランチ・PR は作らない。
  */
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
+import { commandsCommand } from "./init-commands.ts";
+import { DEFAULT_RUNS, DEFAULT_TIMEOUT_SECONDS, READINESS_FILE } from "./readiness.ts";
 import {
   conflictsOf,
   diffStacks,
@@ -40,9 +46,21 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   2. 表示とファイルを見て、違う値を直す。値は {"status": "manual", "value": "..."} と書く。
      要らないプロジェクトや項目は消し、足りない項目は足す。食い違いは必ず直す
   3. okloom init --confirm で確定する。後の段（コマンドの発見など）は確定した結果を読む
+  4. okloom init --commands で、setup・check・E2E のコマンドの候補と根拠、どこで何を何回動かすかを
+     表示する（まだ動かさない）。見て問題なければ okloom init --commands --run で動かす
 すでに ${STACK_FILE} があれば上書きせず、いま検出した結果との違いを表示する。
 
-終了コード: 0 = 書いた・確定した・違いを表示した、1 = 失敗した（確定では、食い違いが残っているときも）
+コマンドの発見と準備の状況（--commands）:
+  package.json の scripts・Makefile・CI の定義（.github/workflows）・README・確定したスタックから、
+  依存のインストール・型・lint・フォーマット・テスト・E2E のコマンドを見つける（決定論）。
+  --run を付けると、HEAD を一時的な git worktree に取り出して動かし、終わったら消す。手元の作業ツリーは
+  変えない（コミットしていない変更は含まれない）。setup は 1 回ずつ、check と E2E は --runs 回ずつ動かし、
+  通る・落ちる・時間切れ・コマンドがない・不安定（回によって結果が違う）を判定する。準備完了の条件
+  （チェックが通る・E2E が 1 本以上通る・評価セットがある）に照らして足りないものを挙げ、通ったコマンドから
+  .okloom/config.json の案を作って、報告と一緒に ${READINESS_FILE} に書く。
+
+終了コード: 0 = 書いた・確定した・違いを表示した・計画を表示した・動かして報告した、1 = 失敗した
+（確定では、食い違いが残っているときも）
 
 オプション:
   --root <dir>   検出するディレクトリ（既定は今のディレクトリ）。git のリポジトリなら、
@@ -51,6 +69,11 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   --force        すでにある ${STACK_FILE} を作り直す（人が直した値は消える）
   --dry-run      書かずに表示だけする
   --json         表の代わりに、検出した結果を ${STACK_FILE} と同じ形の JSON で出す
+                 （--commands では、見つけた候補か、動かした報告を JSON で出す）
+  --commands     コマンドの候補と、動かす計画を表示する（${STACK_FILE} の確定が要る）
+  --run          --commands の計画どおりに、一時的な worktree で動かして報告する
+  --runs <回数>  check と E2E を動かす回数（既定は ${DEFAULT_RUNS}）
+  --timeout <秒> 1 回のコマンドの時間の上限（既定は ${DEFAULT_TIMEOUT_SECONDS}）
   -h, --help     この説明を表示する
 `;
 
@@ -145,18 +168,27 @@ function confirm(root: string, output: Output, now: Date): number {
   return 0;
 }
 
+function positiveInt(text: string | undefined, fallback: number): number | null {
+  if (text === undefined) return fallback;
+  return /^[1-9]\d*$/.test(text) ? Number(text) : null;
+}
+
 /** `okloom init` の本体。now はテストで差し替える */
 export function initCommand(
   args: readonly string[],
   output: Output,
   now: () => Date = () => new Date(),
-): number {
+): number | Promise<number> {
   let values: {
     root?: string;
     confirm?: boolean;
     force?: boolean;
     "dry-run"?: boolean;
     json?: boolean;
+    commands?: boolean;
+    run?: boolean;
+    runs?: string;
+    timeout?: string;
     help?: boolean;
   };
   try {
@@ -168,6 +200,10 @@ export function initCommand(
         force: { type: "boolean" },
         "dry-run": { type: "boolean" },
         json: { type: "boolean" },
+        commands: { type: "boolean" },
+        run: { type: "boolean" },
+        runs: { type: "string" },
+        timeout: { type: "string" },
         help: { type: "boolean", short: "h" },
       },
       strict: true,
@@ -187,6 +223,30 @@ export function initCommand(
   if (!existsSync(root) || !statSync(root).isDirectory()) {
     output.stderr(`okloom init: ディレクトリがありません: ${root}\n`);
     return 1;
+  }
+  const commandOnly =
+    values.run === true || values.runs !== undefined || values.timeout !== undefined;
+  if (commandOnly && values.commands !== true) {
+    output.stderr("okloom init: --run・--runs・--timeout は --commands と一緒に使ってください\n");
+    return 1;
+  }
+  if (values.commands === true) {
+    if (values.confirm === true || values.force === true || values["dry-run"] === true) {
+      output.stderr(
+        "okloom init: --commands は --confirm・--force・--dry-run と一緒に使えません\n",
+      );
+      return 1;
+    }
+    const runs = positiveInt(values.runs, DEFAULT_RUNS);
+    const timeoutSeconds = positiveInt(values.timeout, DEFAULT_TIMEOUT_SECONDS);
+    if (runs === null || timeoutSeconds === null) {
+      output.stderr("okloom init: --runs と --timeout は 1 以上の整数にしてください\n");
+      return 1;
+    }
+    return commandsCommand(
+      { root, run: values.run === true, runs, timeoutSeconds, json: values.json === true, now },
+      output,
+    );
   }
   if (values.confirm === true) {
     if (values.force === true || values["dry-run"] === true || values.json === true) {
