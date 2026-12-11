@@ -40,7 +40,6 @@
     {
       "kind": "unchanged",
       "paths": [
-        "tests/e2e/test_cli_golden.py",
         "tests/e2e/inputs/bad_amount.csv",
         "tests/e2e/inputs/bom.csv",
         "tests/e2e/golden/bom_input/",
@@ -58,7 +57,7 @@
     },
     {
       "kind": "criterion",
-      "text": "tests/e2e/ の変更は、複数の列の振る舞いを確かめるゴールデンを足すものだけで、既存のゴールデンとテストの確かめ方は変えていない"
+      "text": "tests/e2e/ の変更は、複数の列の振る舞いを確かめるゴールデンを足すもの（ゴールデンのディレクトリと、test_cli_golden.py の CASES への追加）だけで、既存のケース・ゴールデン・確かめ方は変えていない"
     },
     {
       "kind": "criterion",
