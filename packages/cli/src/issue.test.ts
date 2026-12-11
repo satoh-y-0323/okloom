@@ -99,6 +99,8 @@ test("プロンプトに Issue のデータ・保護されたパス・検証の�
   assert.match(text, /- `npm run check`/);
   // 証拠の置き場所はコミットしない（M3 #105）
   assert.match(text, /証拠の置き場所[^\n]*コミットしないでください[^\n]*:\n- `e2e-results\/`/);
+  // 手元の E2E の証拠は消さずに残させる（トレースの検査が作業役の E2E の証拠として数える。M4 #137）
+  assert.match(text, /消さずにそのまま残してください/);
   assert.match(text, /0123456789abcdef0123456789abcdef01234567/);
   // 最後の応答の形と、Okloom 自身の問題の報告のしかた（M2 #60）
   assert.match(text, /- summary: 何を変えたかと、完了条件をどう確かめたか/);

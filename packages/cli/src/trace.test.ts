@@ -7,6 +7,7 @@ import {
   createRedactor,
   formatTrace,
   MAX_TRACE_CALLS,
+  omitHeredocBodies,
   readTraceFile,
   TraceCollector,
   type TraceToolEntry,
@@ -66,6 +67,55 @@ const hookResponse = (event: string, output: string, exitCode = 0, stderr = ""):
 
 const tools = (collector: TraceCollector): TraceToolEntry[] =>
   collector.finish().entries.filter((e): e is TraceToolEntry => e.kind === "tool");
+
+test("シェルのコマンドはヒアドキュメントの中身を行数だけにし、長ければ先頭と末尾を残す（M4 #137）", () => {
+  const body = Array.from(
+    { length: 80 },
+    (_, i) => `s = s.replace("line ${i}", "${"x".repeat(40)}")`,
+  );
+  const command = [
+    "python - <<'EOF'",
+    ...body,
+    "EOF",
+    "cat <<-END > out.txt",
+    "\tsecret file contents",
+    "\tEND",
+    "uv run ruff check && uv run pytest tests/unit -q",
+  ].join("\n");
+  const collector = new TraceCollector({});
+  collector.addLine(toolUse("t1", "Bash", { command }));
+  collector.addLine(toolUse("t2", "Bash", { command: `echo ${"a".repeat(3000)}; npm run check` }));
+  const [heredoc, long] = tools(collector);
+  assert.equal(
+    heredoc?.input.command,
+    [
+      "python - <<'EOF'",
+      "…（ヒアドキュメントの中身 80 行を省いた）",
+      "EOF",
+      "cat <<-END > out.txt",
+      "…（ヒアドキュメントの中身 1 行を省いた）",
+      "\tEND",
+      "uv run ruff check && uv run pytest tests/unit -q",
+    ].join("\n"),
+  );
+  assert.match(
+    String(long?.input.command),
+    /^echo a+…（\d+ 文字のうち中ほどの \d+ 文字を省いた）…a+; npm run check$/,
+  );
+  assert.ok(String(long?.input.command).length < 2100);
+});
+
+test("omitHeredocBodies：<<< は除き、閉じていないヒアドキュメントは最後まで中身と見る", () => {
+  assert.equal(omitHeredocBodies("cat <<< 'x'\nls"), "cat <<< 'x'\nls");
+  assert.equal(
+    omitHeredocBodies('cat << "A" > a; cat <<B > b\n1\nA\n2\n3\nB\nls'),
+    'cat << "A" > a; cat <<B > b\n…（ヒアドキュメントの中身 1 行を省いた）\nA\n…（ヒアドキュメントの中身 2 行を省いた）\nB\nls',
+  );
+  assert.equal(
+    omitHeredocBodies("python - <<EOF\nprint(1)\nprint(2)"),
+    "python - <<EOF\n…（ヒアドキュメントの中身 2 行を省いた）",
+  );
+});
 
 test("ツールの呼び出しと結果を組にし、ファイルの中身は残さず、シェルの結果は末尾を残す", () => {
   const collector = new TraceCollector({});

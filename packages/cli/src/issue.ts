@@ -235,7 +235,7 @@ ${list(input.checkCommands)}
 E2E:
 ${list(input.e2eCommands)}
 
-E2E の証拠の置き場所（E2E のコマンドが毎回作る出力）はコミットしないでください。手元で E2E を動かして残ったものは、コミットしていなくても未コミットの変更に数えず、Okloom が検証の前に消します:
+E2E の証拠の置き場所（E2E のコマンドが毎回作る出力）はコミットしないでください。手元で E2E を動かして残ったものは、消さずにそのまま残してください（作業役が E2E を動かした証拠として Okloom が記録に使います）。コミットしていなくても未コミットの変更に数えず、Okloom が検証の前に消します:
 ${list(input.evidencePaths)}
 ${input.baselineJudged === true ? BASELINE_SECTION : ""}${(input.e2eTests ?? []).length > 0 ? e2eTestsSection(input.e2eTests ?? []) : ""}
 ## Issue のデータ（JSON）

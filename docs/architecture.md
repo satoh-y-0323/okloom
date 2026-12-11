@@ -256,8 +256,8 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 モデル更新時、ハーネス変更時、定期的に回します。⑥の後は①に戻って繰り返します。
 
 1. **記録**：各実行のトレース、判定、リバート、人の修正を保存する
-   - トレース（M4 #117）：作業役と評価役の `claude -p` を `--output-format stream-json --verbose --include-hook-events` で起動し、ツールの呼び出しと結果の要約・止めた hook の判定を、実行記録と同じ場所に残す（作業役は `worker-<n>.trace.jsonl`、評価役は出力先の `trace.jsonl`。形と残す範囲は `packages/cli/src/trace.ts`）。ファイルの中身は残さず長さだけ、文字列は秘密（秘密らしい名前の環境変数の値と、決まった形のキー・トークン）を伏せてから上限で切る
-   - 検査（M4 #117）：トレースを決まった観点（`packages/cli/src/trace-inspection.ts` の `TRACE_INSPECTIONS`。書き換えの後に check を動かしたか・E2E を動かして証拠を残したか・hook に止められたか・保護されたパスに書き込もうとしたか）で決定論で検査し、結果を `run.json` の試行の `inspections` に残す。合否には使わず、採点の `result.json` と `okloom metrics` が役と観点ごとに数える
+   - トレース（M4 #117）：作業役と評価役の `claude -p` を `--output-format stream-json --verbose --include-hook-events` で起動し、ツールの呼び出しと結果の要約・止めた hook の判定を、実行記録と同じ場所に残す（作業役は `worker-<n>.trace.jsonl`、評価役は出力先の `trace.jsonl`。形と残す範囲は `packages/cli/src/trace.ts`）。ファイルの中身（シェルのコマンドのヒアドキュメントを含む）は残さず長さだけ、文字列は秘密（秘密らしい名前の環境変数の値と、決まった形のキー・トークン）を伏せてから上限で切る（長いシェルのコマンドは先頭と末尾を残す。M4 #137）
+   - 検査（M4 #117）：トレースを決まった観点（`packages/cli/src/trace-inspection.ts` の `TRACE_INSPECTIONS`。書き換えの後に check を動かしたか・E2E を動かして証拠を残したか・hook に止められたか・保護されたパスに書き込もうとしたか）で決定論で検査し、結果を `run.json` の試行の `inspections` に残す。作業役がその回にコミットを足さなかったときは、check と E2E の観点は確かめる変更がないので not_applicable にする（M4 #137）。合否には使わず、採点の `result.json` と `okloom metrics` が役と観点ごとに数える
 2. **採点**：評価セットで点数とコストを出す。E2E を実行したか、テストの追加数、複雑さの増減も検査する。評価セットの形は 4 章
    - `okloom eval`（`packages/cli/src/eval.ts`）が、事例ごとにベースのコミットから、`okloom run` と同じ試行のループ（作業役 → 検証ゲート ①② → 評価役 ③ → 承認判定）で解かせる。ループは `run.ts` の `attemptLoop` を共通に使い、出口（`Outlet`）だけを差し替えて GitHub には何も作らない（Issue・PR・ラベル・push・マージ）。Issue の題名と本文は `case.json` と `issue.md` から渡し、設定は事例のベースのコミットから読む
    - 実行ごとに、結末（solved＝検証に合格、escalated＝人に回った、aborted＝途中で止まった）が `expect` と合うか、`checks` が通るか（`command`・`unchanged` は最後のコミットで決定論で確かめ、`criterion` は検証に合格したときだけ評価役を別に 1 回起動して判定する）、費用・時間・試行の回数、`run.json` の場所を記録する。承認判定の結果も残すが、結末には使わない
