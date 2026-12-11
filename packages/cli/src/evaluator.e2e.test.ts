@@ -185,7 +185,7 @@ test("合格：テストを動かし直しても書き換えにならず、判�
   assert.equal(option(call.args, "--permission-mode"), "dontAsk");
   assert.equal(
     option(call.args, "--allowedTools"),
-    "Read,Grep,Glob,Bash(node check.mjs),Bash(node e2e.mjs)",
+    `Read,Grep,Glob,Bash(git diff --no-ext-diff --no-textconv ${base} ${head}),Bash(git log --stat --no-ext-diff --no-textconv ${base}..${head}),Bash(node check.mjs),Bash(node e2e.mjs)`,
   );
   assert.equal(option(call.args, "--setting-sources"), "user");
   assert.ok(call.args.includes("--strict-mcp-config"));
