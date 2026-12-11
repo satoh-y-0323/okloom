@@ -73,6 +73,15 @@ const LIST_LIMIT = 200;
 /** 開いている PR を読む上限。これを超えると、PR のある Issue を取り込み直すことがある */
 const PR_LIST_LIMIT = 1000;
 
+/**
+ * コマンドが見つからない・起動できない失敗か。PATH に入れないディレクトリがあると、Linux では見つからない
+ * コマンドが ENOENT ではなく EACCES になる。ENOTDIR は PATH の途中がファイルのとき、EPERM は実行できないとき
+ */
+export function isNotLaunchable(error: Error): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "ENOENT" || code === "EACCES" || code === "EPERM" || code === "ENOTDIR";
+}
+
 export class GitHub {
   readonly #options: GitHubOptions;
 
@@ -105,10 +114,9 @@ export class GitHub {
     });
     const shown = `gh ${args.join(" ")}`;
     if (result.error !== undefined) {
-      const hint =
-        "code" in result.error && result.error.code === "ENOENT"
-          ? "。GitHub CLI（https://cli.github.com/）を入れて gh auth login でログインするか、環境変数 OKLOOM_GH に gh のパスを指定してください"
-          : "";
+      const hint = isNotLaunchable(result.error)
+        ? "。GitHub CLI（https://cli.github.com/）を入れて gh auth login でログインするか、環境変数 OKLOOM_GH に gh のパスを指定してください"
+        : "";
       throw new GitHubError(
         `${shown} を起動できません（${command}）: ${result.error.message}${hint}`,
       );

@@ -18,6 +18,7 @@ import {
   type OkloomConfig,
 } from "./config.ts";
 import type { ReportRole } from "./problem-report.ts";
+import { withRealPath } from "./real-path.ts";
 import type { Trace, TraceHookEntry, TraceToolEntry } from "./trace.ts";
 
 export const INSPECTION_STATUSES = ["pass", "fail", "not_applicable"] as const;
@@ -250,12 +251,17 @@ function shellWords(command: string): string[] {
     .filter((word) => word !== "" && !word.startsWith("-") && !word.includes("://"));
 }
 
-/** プロジェクトのディレクトリから見た相対パス。プロジェクトの外なら null */
+/**
+ * プロジェクトのディレクトリから見た相対パス。プロジェクトの外なら null。claude のツールの引数は実体のパスで
+ * 来ることがあるので、ディレクトリの実体のパス（macOS の /private/var など）からも見る
+ */
 function projectRelative(path: string, workDir: string): string | null {
-  const absolute = isAbsolute(path) ? path : resolve(workDir, path);
-  const rel = relative(workDir, absolute);
-  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
-  return rel;
+  for (const dir of withRealPath(workDir)) {
+    const absolute = isAbsolute(path) ? path : resolve(dir, path);
+    const rel = relative(dir, absolute);
+    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) return rel;
+  }
+  return null;
 }
 
 /**

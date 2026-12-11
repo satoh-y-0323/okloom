@@ -5,7 +5,15 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -16,7 +24,8 @@ import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
-const workDir = mkdtempSync(join(tmpdir(), "okloom-evaluator-e2e-"));
+// 子プロセスの cwd は実体のパスで返るので、実体のパスにしておく（macOS の /var → /private/var、Windows の短い名前）
+const workDir = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-evaluator-e2e-")));
 after(() => rmSync(workDir, { recursive: true, force: true }));
 
 const { runGate }: typeof Gate = await import(

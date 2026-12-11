@@ -692,6 +692,14 @@
 | 3 つの OS での読み分け（M1 #49 の「Windows 以外」を改める） | どの OS でも、出力を行ごとに UTF-8 として読み、読めない行だけを OS とロケールの既定の文字コードで読み直す。読み直す文字コードは、Windows では ANSI コードページ（M1 #49 のまま。日本語なら cp932）、Linux・macOS ではロケールの環境変数（`LC_ALL`・`LC_CTYPE`・`LANG` の順で最初に値があるもの。POSIX の優先順）の文字コード（`ja_JP.eucJP` なら EUC-JP、`ja_JP.SJIS` なら Shift_JIS、`de_DE.ISO-8859-15@euro` なら ISO-8859-15 など）。UTF-8・ASCII・文字コードの書いていないロケール（`C`・`POSIX`）・ロケールがない・`TextDecoder` で読めない文字コードなら、読み直さずに UTF-8 として読む。検証ゲート・Stop hook・`okloom init` など、`systemFallbackEncoding` を使うところはすべて同じに振る舞う（2026-12-12、satoh-y-0323 の「3 つの OS で動くハーネスにしたい。Windows に特化しない」による） | Okloom は Windows・Linux・macOS で動くハーネスにする。Linux・macOS でも、UTF-8 でないロケールではコマンドがロケールの文字コードで書き、UTF-8 として読むと化ける。ロケールの環境変数は、C のライブラリと Python がパイプに書く文字コードを決めるのと同じ値なので、OS ごとの別の仕組み（`locale` コマンドなど）を呼ばずに決まる。既定の UTF-8 のロケール（多くの Linux・macOS、CI の Ubuntu）では読み直さないので、これまでと変わらない。OS の見分けとロケールの読み取りは純粋な関数（`fallbackEncodingFor`）に分け、Windows・Linux・macOS の場合をどの OS の単体テストでも確かめる（CI に macOS はない） |
 | 確かめ方 | `stop-hook.test.ts`：何も変えていなければ落ちる check を動かさずに通すこと・未コミットかコミットがあれば止めること・cp932 の行を読み直して理由と記録に残すこと。`output-encoding.test.ts`：Windows・Linux・macOS それぞれで読み直す文字コードの決め方（コードページ・ロケールの優先順・UTF-8 や読めないものは読み直さない）と、EUC-JP のロケールでの読み直し。`stop.e2e.test.ts`：hooks.json どおりに起動した hook で同じことと、ANSI コードページが 932 の Windows では cmd.exe の「内部コマンドまたは外部コマンド」のエラーが文字化けしないこと。`run.e2e.test.ts`：偽の claude に `--plugin-dir` のプラグインの Stop hook を本当に動かす台本の項目（`stopHook`）を足し、check のコマンドが見つからないプロジェクトで何も変えない作業役が、hook に止められず（記録は `pass`、トレースに hook の判定がない）`no_changes` で人に回ること | Issue の完了条件 |
 
+## 2026-12-12（M4 #141 macOS と Linux でのパスとコマンドの起動）
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 渡したパスと実体のパス | パスを置き換える・比べる処理は、渡したパスとその実体のパス（`realpathSync.native`。シンボリックリンクと Windows の短い名前を解いたもの）の両方を使う（`packages/cli/src/real-path.ts` の `withRealPath`）。現在の動作の記録の正規化（`<project>`・`<tmp>`）とトレースの検査（保護されたパス・E2E のテストの置き場所）に入れた。PreToolUse hook はもとから実体で比べている | macOS の一時ディレクトリ（`/var/...`）は `/private/var/...` へのリンクで、子プロセスの `process.cwd()`・git・claude のツールの引数は実体のパスで返る。渡したパスだけで置き換えると、macOS で記録に実体のパスが残って揺れ、トレースの検査は保護されたパスの書き込みを見落とす。CI の Ubuntu と Windows ではこの食い違いが出ないので、Mac mini で見つかった |
+| コマンドが見つからない失敗 | gh の起動の失敗は、`ENOENT` のほか `EACCES`・`EPERM`・`ENOTDIR` も「見つからない・起動できない」として入れ方を添える（`github.ts` の `isNotLaunchable`）。claude はもとから起動の失敗をすべて同じ扱いにしている | Linux では PATH に入れないディレクトリがあると、見つからないコマンドの起動が `EACCES` で失敗する（WSL で見つかった） |
+| テスト | OS ごとに飛ばさず、リンク（Windows はジャンクション）越しのディレクトリで確かめる。子プロセスの cwd と比べるテストは、一時ディレクトリを実体のパスにしてから使う。CI に macOS のジョブを足すかは PR で案にとどめ、人が決める | 原因を直さずに飛ばすと、3 つの OS で動く作りにならない |
+
 ## 未決（次に決めること）
 
 - 戦略セレクタの判定ロジックを、最初はルールベースで作るか（ロードマップの M5 で決める）

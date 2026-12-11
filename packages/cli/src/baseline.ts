@@ -28,6 +28,7 @@ import { e2eDirs } from "./command-discovery.ts";
 import { BASELINE_REPORT_ENV, type BaselineCaseStatus } from "./config.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { snapshot } from "./readiness.ts";
+import { withRealPath } from "./real-path.ts";
 import type { Evidence, Project, Value } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
 import { parseToml, type TomlTable } from "./toml.ts";
@@ -763,16 +764,17 @@ function escapeRegExp(text: string): string {
 
 /**
  * 関係のない差を消す。改行コード（CRLF → LF）・行末の空白・末尾の空行、動かした場所のパス（`<project>`）と
- * 一時ディレクトリ（`<tmp>`）、ポート（`<port>`）、日時（`<datetime>`）・時刻（`<time>`）、UUID（`<uuid>`）、
+ * 一時ディレクトリ（`<tmp>`。どちらも実体のパスを含む）、ポート（`<port>`）、日時（`<datetime>`）・時刻（`<time>`）、UUID（`<uuid>`）、
  * 32 文字以上の 16 進（`<hex>`）。日付だけ（`2026-01-31`）はデータのことが多いので残す。最後に利用者の規則をかける。
  */
 export function normalizeText(text: string, context: NormalizeContext): string {
   let out = text.replace(/\r\n?/g, "\n");
   const replacements: [string, string][] = [];
+  // 実体のパスも置き換える（macOS の /var → /private/var など。動かしたコマンドの cwd は実体のパスになる）
   for (const [path, label] of [
-    [context.projectAbs, "<project>"],
-    [resolve(tmpdir()), "<tmp>"],
-  ] as const) {
+    ...withRealPath(context.projectAbs).map((p) => [p, "<project>"] as const),
+    ...withRealPath(resolve(tmpdir())).map((p) => [p, "<tmp>"] as const),
+  ]) {
     for (const variant of new Set([
       path,
       path.replaceAll("\\", "/"),

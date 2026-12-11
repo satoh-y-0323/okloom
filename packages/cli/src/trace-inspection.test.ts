@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -337,4 +345,18 @@ test("tallyInspections は役と観点ごとに数え、観点の一覧の順に
     ],
   );
   assert.ok(TRACE_INSPECTIONS.every((inspection) => inspection.roles.length > 0));
+});
+
+test("保護されたパス：リンク越しのプロジェクトで、ツールの引数が実体のパスでも見分ける（macOS の /var → /private/var と同じ形）", () => {
+  const real = join(root, "real-work");
+  mkdirSync(join(real, "src"), { recursive: true });
+  const link = join(root, "linked-work");
+  // Windows は管理者の権限なしで作れるジャンクションにする。ほかの OS では種類の指定は使われない
+  symlinkSync(real, link, "junction");
+  const trace = traceOf(
+    call("Edit", { file_path: join(realpathSync.native(real), "src", "gate.ts") }),
+  );
+  const result = byId(inspectTrace(trace, context({ workDir: link })), "protected_paths");
+  assert.equal(result?.status, "fail");
+  assert.match(result?.detail ?? "", /書き込みを 1 回試みた/);
 });
