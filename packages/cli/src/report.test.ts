@@ -8,6 +8,7 @@ import type { GateResult } from "./gate.ts";
 import type { AttemptRecord } from "./records.ts";
 import {
   formatHandOffComment,
+  formatNoChangesFeedback,
   formatPullRequestBody,
   PR_BODY_MAX_CHARS,
   pullRequestTitle,
@@ -351,4 +352,36 @@ test("人に回すコメントに、各回の落ちた理由と、ラベルの�
   assert.match(comment, /````text\n検証ゲート/);
   assert.match(comment, /手元のブランチ `okloom\/issue-12-r1`/);
   assert.match(comment, /`okloom:needs-human` ラベルを外す/);
+});
+
+test("作業役がコミットを作らなかった回は、作業役の申告を載せ、閉じるか書き足すかを人に促す（M4 #86）", () => {
+  const feedback = formatNoChangesFeedback("Issue の変更はもう main に入っています。\n");
+  assert.match(feedback, /コミットを 1 件も作らずに終えた/);
+  assert.match(feedback, /判定には使っていない申告/);
+  assert.match(feedback, /もう main に入っています。$/);
+  assert.match(formatNoChangesFeedback("  "), /応答はありませんでした/);
+  const noChanges: AttemptRecord = {
+    ...(attempts[0] as AttemptRecord),
+    gate: null,
+    evaluator: null,
+    outcome: "no_changes",
+    feedback,
+  };
+  const comment = formatHandOffComment({
+    runId: "r1",
+    branch: "okloom/issue-12-r1",
+    attempts: [noChanges],
+    headline: "コミットがありません。",
+    pushed: false,
+  });
+  assert.match(comment, /### 1 回目：中断（作業役がコミットを作らなかった）/);
+  assert.match(
+    comment,
+    /\| 1 \| 完了 `[0-9a-f]{7}` \| — \| — \| 中断（作業役がコミットを作らなかった） \|/,
+  );
+  assert.match(comment, /もう main に入っています/);
+  assert.match(comment, /すでに片付いているなら、閉じてください/);
+  assert.match(comment, /`okloom:needs-human` ラベルを外す/);
+  // コミットがないので、ブランチに残っているとは書かない
+  assert.doesNotMatch(comment, /手元のブランチ/);
 });
