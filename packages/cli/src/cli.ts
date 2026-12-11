@@ -4,6 +4,7 @@ import { cleanCommand } from "./clean.ts";
 import { compareCommand } from "./compare.ts";
 import { evalCommand } from "./eval.ts";
 import { failuresCommand } from "./failures.ts";
+import { impossibleCommand } from "./impossible.ts";
 import { initCommand } from "./init.ts";
 import { metricsCommand } from "./metrics.ts";
 import { missesEntry } from "./misses.ts";
@@ -30,6 +31,7 @@ const HELP = `使い方: okloom <コマンド>
   eval           評価セットの事例を GitHub を使わずに解かせ、点数とコストを出す
   compare        新旧のハーネス（Okloom の 2 つのコミット）を同じ評価セットで採点して比べる（観察モード）
   failures       失敗した実行を原因ごとに分類し、多い順に代表の事例を添えて出す
+  impossible     採点で解けなかった事例を .okloom/IMPOSSIBLE.md に記録し、解けるようになったら示す
   rules          自然言語のルールを、チェック・hook とスキルに振り分けた案を PR にする（rules check で動かす）
   misses         見落とし（リバート・人の修正）から、2 件以上の PR で起きて反証に耐えたルールの案を PR にする
 
@@ -108,6 +110,9 @@ export function run(
   }
   if (first === "failures") {
     return failuresCommand(args.slice(1), output);
+  }
+  if (first === "impossible") {
+    return impossibleCommand(args.slice(1), output);
   }
   if (first === "rules") {
     return rulesEntry(args.slice(1), output);
