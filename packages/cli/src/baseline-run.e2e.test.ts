@@ -401,6 +401,8 @@ test("okloom run：Issue が求める違いは、評価役の判定の後に Okl
   assert.match(pr.body, /### 現在の動作の記録の更新/);
   assert.match(pr.body, /- `help`（記録した理由：--help の出力）/);
   assert.match(pr.body, /\| `help` \| Issue が求める変化 \| --loud を足すとヘルプが変わる \|/);
+  // readiness.json がないので、整形せずに Okloom の書き方のまま記録する（M3 #111）
+  assert.match(pr.body, /整形：整形のコマンドがないので、Okloom の書き方のまま記録しました/);
 
   // 1 回目のゲートは違いを残し、記録し直した後のゲートは違いなしで合格
   const runDir = runDirOf(result.stdout);

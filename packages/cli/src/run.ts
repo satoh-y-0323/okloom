@@ -36,6 +36,7 @@ import {
   rerecordCases,
   writeBaselineFile,
 } from "./baseline.ts";
+import { formatRecordedBaseline, formatterCommands } from "./baseline-format.ts";
 import {
   Budget,
   exceededBy,
@@ -94,6 +95,7 @@ import {
   isEnvironmentFailureKind,
   shouldQuarantine,
 } from "./quarantine.ts";
+import { shellExecutor } from "./readiness.ts";
 import { judgeRunReadiness } from "./ready.ts";
 import {
   type AttemptRecord,
@@ -1025,6 +1027,19 @@ async function recordIntendedChanges(
   writeBaselineFile(projectAbs, rerecorded.value);
   // 記録のパス（リポジトリのルートから）。設定ファイルと同じ .okloom/ の下にある
   const path = `${configPathInRepo(projectDir).slice(0, -CONFIG_FILE.length)}${BASELINE_FILE}`;
+  // プロジェクトの整形のコマンドで、記録のファイルだけを整える（M3 #111）
+  const formatters = formatterCommands(worktree, projectDir);
+  if (formatters.commands.length > 0) {
+    output.stdout(`記録し直したファイルを整形します: ${formatters.commands.join("、")}\n`);
+  }
+  const formatting = await formatRecordedBaseline({
+    worktree,
+    projectAbs,
+    path,
+    formatters,
+    execute: shellExecutor(`${options.outDir}-format`),
+  });
+  output.stdout(`${formatting.note}\n`);
   git(["add", "--", baselineFilePath(projectAbs)], worktree);
   git(
     [
@@ -1053,7 +1068,7 @@ async function recordIntendedChanges(
       reason: `現在の動作の記録を記録し直した後の検証ゲートで落ちました（${STAGE_LABELS[gate.failure.stage]}、${gate.failure.kind}）: ${gate.failure.reason}`,
     };
   }
-  return { ok: true, gate, update: { commit, recorded, changes: options.changes } };
+  return { ok: true, gate, update: { commit, recorded, changes: options.changes, formatting } };
 }
 
 type PullRequestContext = {
