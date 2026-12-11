@@ -358,6 +358,19 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.ok(summary.finishedAt !== null && summary.durationMs !== null && summary.durationMs >= 0);
   assert.equal(summary.projectDir, "app");
   assert.deepEqual(summary.base, { branch: "main", commit: baseCommit });
+  // 準備完了でなくても止めず、警告して記録する（M3 #95）
+  assert.match(
+    result.stderr,
+    /okloom run: 警告: プロジェクト app は準備完了ではありません（止めずに進みます。/,
+  );
+  assert.deepEqual(summary.readiness, {
+    ready: false,
+    report: null,
+    unmet: ["check", "e2e", "evalSet"],
+    reasons: [
+      ".okloom/readiness.json が見つからない（okloom init --commands --run で作る）。チェックと E2E が通るかを確かめていない",
+    ],
+  });
   assert.equal(summary.issue.number, 2);
   assert.equal(summary.attempts.length, 1);
   const [attempt] = summary.attempts;

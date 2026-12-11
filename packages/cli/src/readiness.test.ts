@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type Candidate, discoverCommands, type ProjectCommands } from "./command-discovery.ts";
+import { type EvalSet, readEvalSet } from "./eval-set.ts";
 import {
   type Attempt,
   assessProject,
@@ -209,6 +210,8 @@ function result(
 
 const emptyView: RepoView = { files: ["app/package.json", "app/e2e/a.spec.ts"], read: () => null };
 
+const noEvalSet: EvalSet = { dir: ".okloom/evals", exists: false, cases: [] };
+
 test("assessProject：足りないものを準備完了の条件に照らして挙げ、通ったものだけで案を作る", () => {
   const found: ProjectCommands = { path: "app", candidates: [], excluded: [], notes: [] };
   const lint = candidate("check", "npm run lint", ["lint"]);
@@ -219,6 +222,7 @@ test("assessProject：足りないものを準備完了の条件に照らして�
     found,
     [result(lint, "pass"), result(test1, "flaky"), result(e2e, "pass")],
     emptyView,
+    noEvalSet,
   );
   assert.deepEqual(
     report.gaps.map((g) => g.kind),
@@ -227,7 +231,7 @@ test("assessProject：足りないものを準備完了の条件に照らして�
       "check-category-missing",
       "flaky",
       "e2e-no-evidence",
-      "eval-set-not-checked",
+      "eval-set-missing",
       "config-invalid",
     ],
   );
@@ -235,7 +239,7 @@ test("assessProject：足りないものを準備完了の条件に照らして�
   assert.deepEqual(report.criteria, {
     checkPasses: false,
     e2ePasses: false,
-    evalSet: "not-checked",
+    evalSet: false,
   });
   assert.deepEqual(report.config, {
     version: 1,
@@ -247,16 +251,21 @@ test("assessProject：足りないものを準備完了の条件に照らして�
   });
   assert.match(report.configProblems.join("\n"), /e2e\.evidence/);
 
-  const none = assessProject(nodeProject, found, [], emptyView);
+  const none = assessProject(nodeProject, found, [], emptyView, noEvalSet);
   assert.deepEqual(
     none.gaps.map((g) => g.kind),
-    ["install-missing", "check-missing", "e2e-missing", "eval-set-not-checked", "config-invalid"],
+    ["install-missing", "check-missing", "e2e-missing", "eval-set-missing", "config-invalid"],
   );
   const failing = assessProject(
     nodeProject,
     found,
     [result(candidate("check", "npm run check", ["check"]), "fail"), result(e2e, "timeout")],
     emptyView,
+    {
+      dir: ".okloom/evals",
+      exists: true,
+      cases: [{ id: "broken", case: null, problems: ["case.json: ありません"] }],
+    },
   );
   assert.deepEqual(
     failing.gaps.map((g) => g.kind),
@@ -264,7 +273,7 @@ test("assessProject：足りないものを準備完了の条件に照らして�
       "install-missing",
       "check-not-passing",
       "e2e-not-passing",
-      "eval-set-not-checked",
+      "eval-set-invalid",
       "config-invalid",
     ],
   );
@@ -317,7 +326,10 @@ test("examples の 2 つ：すべて通ったときの案が、手で書いた�
       progress: quiet,
       tracked: noTracked,
     });
-    const report = assessProject(project, commands, results, view);
+    // 評価セットは、このリポジトリの examples に置いた本物のもの（M3 #95）。CI の checkout は shallow で
+    // 事例のベースのコミットがないことがあるので、コミットがあるかは見ない（eval-set.test.ts で確かめる）
+    const evalSet = readEvalSet(join(repoRoot, path), () => true);
+    const report = assessProject(project, commands, results, view, evalSet);
     const hand: HandConfig = JSON.parse(
       readFileSync(join(repoRoot, path, ".okloom", "config.json"), "utf8"),
     );
@@ -325,7 +337,7 @@ test("examples の 2 つ：すべて通ったときの案が、手で書いた�
     assert.deepEqual(report.criteria, {
       checkPasses: true,
       e2ePasses: true,
-      evalSet: "not-checked",
+      evalSet: true,
     });
     assert.deepEqual(report.config.setup, hand.setup, path);
     assert.deepEqual(report.config.check, hand.check, path);
@@ -347,7 +359,7 @@ test("examples の 2 つ：すべて通ったときの案が、手で書いた�
     );
     assert.deepEqual(
       report.gaps.map((g) => g.kind),
-      ["eval-set-not-checked"],
+      [],
       path,
     );
   }
@@ -390,7 +402,7 @@ test("protectedPathsOf：E2E のテストのディレクトリと、依存・版
 
 test("parseReadinessFile：後の段が頼る項目の形を確かめる", () => {
   const file: ReadinessFile = {
-    version: 1,
+    version: 2,
     generatedAt: "2026-12-11T00:00:00.000Z",
     stackConfirmedAt: "2026-12-11T00:00:00.000Z",
     location: { kind: "worktree", commit: "abc", uncommittedChanges: false },
@@ -402,6 +414,7 @@ test("parseReadinessFile：後の段が頼る項目の形を確かめる", () =>
         { path: "app", candidates: [], excluded: [], notes: [] },
         [],
         emptyView,
+        noEvalSet,
       ),
     ],
   };
@@ -417,7 +430,7 @@ test("parseReadinessFile：後の段が頼る項目の形を確かめる", () =>
   };
   assert.match(
     broken((v) => {
-      v.version = 2;
+      v.version = 1;
     }),
     /^version/,
   );
@@ -441,6 +454,16 @@ test("parseReadinessFile：後の段が頼る項目の形を確かめる", () =>
       (v.projects as Record<string, unknown>[])[0] = {
         ...(v.projects as object[])[0],
         criteria: {},
+      };
+    }),
+    /criteria/,
+  );
+  // 版 1（評価セットを判定しない）の形は読まない
+  assert.match(
+    broken((v) => {
+      (v.projects as Record<string, unknown>[])[0] = {
+        ...(v.projects as object[])[0],
+        criteria: { checkPasses: true, e2ePasses: true, evalSet: "not-checked" },
       };
     }),
     /criteria/,

@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "title": "タスク一覧を「すべて・未完了・完了」で絞り込む",
+  "base": "92d9d806c4e6ce83c4848914b26498d40041eb4b",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "criterion",
+      "text": "一覧の上に「すべて」「未完了」「完了」のリンクがあり、/?filter=all・/?filter=active・/?filter=done で切り替わる。選んでいるものは aria-current=\"page\" で示す"
+    },
+    {
+      "kind": "criterion",
+      "text": "filter がないとき・知らない値のときは「すべて」と同じ表示にする"
+    },
+    {
+      "kind": "criterion",
+      "text": "各リンクに件数を添える（例：「未完了 (2)」）"
+    },
+    {
+      "kind": "criterion",
+      "text": "絞り込み中に追加・完了の切り替え・削除をしても、操作のあとは同じ絞り込みの表示に戻る"
+    },
+    {
+      "kind": "criterion",
+      "text": "/api/tasks は絞り込みに関係なく全件を返す"
+    },
+    {
+      "kind": "criterion",
+      "text": "HTTP の単体テストで、上の振る舞いを確かめている"
+    },
+    {
+      "kind": "criterion",
+      "text": "README の backlog から絞り込みを外し、使い方を書いている"
+    }
+  ],
+  "tags": ["trial-m1"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/45",
+    "note": "M1 の通し試験（docs/trials/m1.md）。条件が多く落ちそうな事例。1 回目で合格して PR #46"
+  }
+}

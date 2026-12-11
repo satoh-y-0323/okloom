@@ -3,10 +3,10 @@
  *
  * コマンドの候補（command-discovery.ts）を一時的な git worktree で実際に動かし、通る・落ちる・時間切れ・
  * コマンドがない・不安定（同じコマンドを繰り返して結果が変わる）を判定する。結果から、準備完了の条件
- * （チェックが通る・E2E が 1 本以上通る・評価セットがある）に照らして足りないものを挙げ、
+ * （チェックが通る・E2E が 1 本以上通る・評価セットがある。評価セットは eval-set.ts）に照らして足りないものを挙げ、
  * `.okloom/config.json` の案（setup・check・e2e と evidence・protectedPaths）を作って、設定の検証にかける。
  *
- * 報告は `.okloom/readiness.json`（版 1）に書き、後の段（#94 のプロジェクト層と設定の生成、#95 の準備完了の判定）が
+ * 報告は `.okloom/readiness.json`（版 2）に書き、後の段（#94 のプロジェクト層と設定の生成、`okloom ready` の準備完了の判定）が
  * `readReadinessFile` で読む。
  */
 import { spawnSync } from "node:child_process";
@@ -26,13 +26,14 @@ import { dirname, join, relative } from "node:path";
 import type { Candidate, Category, Excluded, ProjectCommands, Stage } from "./command-discovery.ts";
 import { e2eDirs } from "./command-discovery.ts";
 import { validateConfig } from "./config.ts";
+import { type EvalSet, evalSetProblems } from "./eval-set.ts";
 import { executeCommand } from "./gate.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import type { Project } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
 
-/** ファイルの形の版。形を変えたら上げる */
-export const READINESS_FILE_VERSION = 1;
+/** ファイルの形の版。形を変えたら上げる（2：評価セットを判定する。M3 #95） */
+export const READINESS_FILE_VERSION = 2;
 
 /** 報告の置き場所（init をかけたディレクトリからの相対パス） */
 export const READINESS_FILE = ".okloom/readiness.json";
@@ -82,7 +83,8 @@ export const GAP_KINDS = [
   "e2e-missing",
   "e2e-not-passing",
   "e2e-no-evidence",
-  "eval-set-not-checked",
+  "eval-set-missing",
+  "eval-set-invalid",
   "config-invalid",
 ] as const;
 export type GapKind = (typeof GAP_KINDS)[number];
@@ -94,11 +96,11 @@ export type Gap = {
   readonly commands: readonly string[];
 };
 
-/** 準備完了の条件ごとの状況。評価セットは #95 で判定するので、ここでは見ない */
+/** 準備完了の条件ごとの状況。評価セットは、動かしたコミット（worktree）にある事例を数える */
 export type Criteria = {
   readonly checkPasses: boolean;
   readonly e2ePasses: boolean;
-  readonly evalSet: "not-checked";
+  readonly evalSet: boolean;
 };
 
 /** 設定の案。`.okloom/config.json` と同じ形で、ラベルは既定の `okloom` だけを入れる */
@@ -388,12 +390,13 @@ export function categoryLabel(category: Category): string {
   return CATEGORY_LABELS[category];
 }
 
-/** 結果から、準備完了の条件の状況・足りないもの・設定の案を決める */
+/** 結果と評価セットから、準備完了の条件の状況・足りないもの・設定の案を決める */
 export function assessProject(
   project: Project,
   discovered: ProjectCommands,
   results: readonly CommandResult[],
   view: RepoView,
+  evalSet: EvalSet,
 ): ProjectReport {
   const gaps: Gap[] = [];
   const of = (stage: Stage) => results.filter((r) => r.stage === stage);
@@ -467,11 +470,17 @@ export function assessProject(
       commands: e2ePassing.map((r) => r.command),
     });
   }
-  gaps.push({
-    kind: "eval-set-not-checked",
-    message: "評価セットがあるかは、まだ判定しない（#95 で形を決める）",
-    commands: [],
-  });
+  const evalProblems = evalSetProblems(evalSet);
+  if (evalProblems.length > 0) {
+    gaps.push({
+      kind: evalSet.cases.length === 0 ? "eval-set-missing" : "eval-set-invalid",
+      message:
+        evalSet.cases.length === 0
+          ? `評価セットがない（${evalProblems.join("、")}）`
+          : `評価セットに使えない事例がある（${evalProblems.join("、")}）`,
+      commands: [],
+    });
+  }
 
   const config: DraftConfig = {
     version: 1,
@@ -498,7 +507,7 @@ export function assessProject(
     criteria: {
       checkPasses: check.length > 0 && check.every((r) => r.verdict === "pass"),
       e2ePasses: e2ePassing.some((r) => r.evidence.length > 0),
-      evalSet: "not-checked",
+      evalSet: evalProblems.length === 0,
     },
     gaps,
     config,
@@ -742,9 +751,10 @@ export function parseReadinessFile(value: unknown): Result<ReadinessFile> {
     if (
       !isObject(criteria) ||
       typeof criteria.checkPasses !== "boolean" ||
-      typeof criteria.e2ePasses !== "boolean"
+      typeof criteria.e2ePasses !== "boolean" ||
+      typeof criteria.evalSet !== "boolean"
     ) {
-      return fail(`${at}.criteria: checkPasses と e2ePasses（真偽値）がありません`);
+      return fail(`${at}.criteria: checkPasses・e2ePasses・evalSet（真偽値）がありません`);
     }
     for (const [j, gap] of (project.gaps as unknown[]).entries()) {
       if (!isObject(gap) || !GAP_KINDS.includes(gap.kind as GapKind)) {
