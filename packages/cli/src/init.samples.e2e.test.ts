@@ -3,7 +3,10 @@
  * examples/cli-py）を写した git のリポジトリにかけ、一時的な worktree で本物の setup・check・E2E を動かした結果の
  * 設定の案が、手で書いた `.okloom/config.json` の setup・check・e2e（証拠を含む）・protectedPaths と同じになる
  * ことを確かめる。続けて `--baseline --run` で現在の動作を記録し、`okloom baseline` が同じコードでは通り、
- * 振る舞いを変えると落ちることを確かめる（M3 #92）。
+ * 振る舞いを変えると落ちることを確かめる（M3 #92）。最後に `--project-layer --run`（偽の claude と偽の gh）で
+ * プロジェクト層の PR を作り、PR の中身で本物の setup・整形・check が通ること（web-ts は Biome が `.okloom/` の
+ * JSON も整形の対象にする）を確かめる（M3 #104）。手で書いた設定はリポジトリに写さず、準備されていない状態から
+ * 始める。
  *
  * 依存のインストールと本物の check・E2E を動かすので時間がかかり、Playwright の Chromium や uv・Python が要る。
  * そのため環境変数 OKLOOM_INIT_SAMPLES にサンプルの名前（カンマ区切り）があるときだけ動かす。CI ではサンプルの
@@ -13,16 +16,19 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { BaselineFile } from "./baseline.ts";
 import type { ReadinessFile } from "./readiness.ts";
+import type { FakeGhState } from "./testing/fake-gh.ts";
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 const entry = join(repoRoot, "packages", "cli", "dist", "okloom.js");
+const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
+const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
 const selected = (process.env.OKLOOM_INIT_SAMPLES ?? "").split(",").map((name) => name.trim());
 const workDir = mkdtempSync(join(tmpdir(), "okloom-init-samples-"));
 after(() => rmSync(workDir, { recursive: true, force: true }));
@@ -31,6 +37,8 @@ after(() => rmSync(workDir, { recursive: true, force: true }));
 const { NODE_TEST_CONTEXT: _, ...baseEnv } = process.env;
 // web-ts の E2E のサーバーのポート。CI で同時に動く gate.samples.e2e.test.ts（既定の 3100）とぶつけない
 const env = { ...baseEnv, PORT: "3171" };
+// Windows では環境変数の名前が Path のこともある
+const pathKey = Object.keys(baseEnv).find((key) => key.toUpperCase() === "PATH") ?? "PATH";
 
 function git(args: readonly string[], cwd: string): string {
   const result = spawnSync("git", args, { cwd, encoding: "utf8" });
@@ -38,11 +46,11 @@ function git(args: readonly string[], cwd: string): string {
   return result.stdout.trim();
 }
 
-function okloom(args: readonly string[], cwd: string) {
+function okloom(args: readonly string[], cwd: string, extraEnv: NodeJS.ProcessEnv = {}) {
   const result = spawnSync(process.execPath, [entry, "init", ...args], {
     cwd,
     encoding: "utf8",
-    env,
+    env: { ...env, ...extraEnv },
   });
   return { code: result.status, stdout: result.stdout, stderr: result.stderr };
 }
@@ -62,6 +70,34 @@ const SAMPLE_CASES: Readonly<Record<string, readonly string[]>> = {
     "output-file",
   ],
 };
+
+/** 偽の claude が返すプロジェクト層の下書き（地図の場所はサンプルに実在するもの） */
+const SAMPLE_DRAFTS: Readonly<Record<string, { kind: string; map: [string, string][] }>> = {
+  "web-ts": {
+    kind: "web",
+    map: [
+      ["src/", "サーバーと画面"],
+      ["e2e/", "Playwright の E2E"],
+    ],
+  },
+  "cli-py": {
+    kind: "cli",
+    map: [
+      ["src/", "CLI の本体"],
+      ["tests/", "単体テストと E2E"],
+    ],
+  },
+};
+
+/** `okloom baseline`（生成した設定の check に入る）を PATH から動かせるようにする */
+function okloomOnPath(): string {
+  const bin = join(workDir, "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "okloom"), `#!/bin/sh\nexec "${process.execPath}" "${entry}" "$@"\n`);
+  chmodSync(join(bin, "okloom"), 0o755);
+  writeFileSync(join(bin, "okloom.cmd"), `@"${process.execPath}" "${entry}" %*\r\n`);
+  return bin;
+}
 
 /** 振る舞いを変える書き換え（ファイル・前・後） */
 const SAMPLE_CHANGES: Readonly<Record<string, readonly [string, string, string]>> = {
@@ -87,7 +123,10 @@ for (const name of ["web-ts", "cli-py"]) {
     // ルートの .gitattributes（改行は LF）を写さないので、worktree に取り出すときに改行を変えさせない
     git(["config", "core.autocrlf", "false"], repo);
     const prefix = `examples/${name}/`;
+    // 手で書いた設定は写さない（準備されていない状態から始め、プロジェクト層の PR で生成した設定を使う）
+    const handConfig = `${prefix}.okloom/config.json`;
     for (const file of git(["ls-files", prefix], repoRoot).split("\n")) {
+      if (file === handConfig) continue;
       const target = join(repo, file.slice(prefix.length));
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, readFileSync(join(repoRoot, file)));
@@ -124,7 +163,7 @@ for (const name of ["web-ts", "cli-py"]) {
     const evalGap = project.gaps.find((g) => g.kind.startsWith("eval-set-"));
     assert.equal(evalGap?.kind, "eval-set-invalid");
     assert.match(evalGap?.message ?? "", /base: コミット [0-9a-f]{40} がリポジトリにありません/);
-    const hand = JSON.parse(readFileSync(join(repo, ".okloom", "config.json"), "utf8"));
+    const hand = JSON.parse(readFileSync(join(repoRoot, handConfig), "utf8"));
     assert.deepEqual(project.config.setup, hand.setup);
     assert.deepEqual(project.config.check, hand.check);
     assert.deepEqual(project.config.e2e.commands, hand.e2e.commands);
@@ -171,5 +210,53 @@ for (const name of ["web-ts", "cli-py"]) {
     assert.equal(changed.status, 1, `${changed.stdout}\n${changed.stderr}`);
     assert.match(changed.stdout, /記録（\.okloom\/baseline\.json）と違います/);
     writeFileSync(join(repo, file), original);
+
+    // プロジェクト層の PR を作り、PR の中身で本物の setup・整形・check が通ることを確かめる（M3 #104）
+    const origin = join(workDir, `${name}-origin.git`);
+    git(["init", "--quiet", "--bare", origin], workDir);
+    git(["remote", "add", "origin", origin], repo);
+    git(["push", "--quiet", "origin", "HEAD:refs/heads/main"], repo);
+    git(["remote", "set-head", "origin", "main"], repo);
+    const sample = SAMPLE_DRAFTS[name] as (typeof SAMPLE_DRAFTS)[string];
+    const draft = {
+      projects: [
+        {
+          path: ".",
+          overview: `Okloom の試行に使うサンプル（${name}）。`,
+          map: sample.map.map(([path, description]) => ({ path, description })),
+          verify: {
+            kinds: [sample.kind],
+            perspectives: [{ target: "README の例", check: "README のとおりに動く" }],
+          },
+        },
+      ],
+    };
+    const claudeScript = join(workDir, `${name}-claude.json`);
+    writeFileSync(claudeScript, JSON.stringify({ runs: [{ structuredOutput: draft }] }));
+    const ghState = join(workDir, `${name}-gh.json`);
+    writeFileSync(ghState, JSON.stringify({ labels: [], issues: [] } satisfies FakeGhState));
+    const layer = okloom(["--root", repo, "--project-layer", "--run"], workDir, {
+      OKLOOM_CLAUDE: fakeClaude,
+      OKLOOM_FAKE_CLAUDE_SCRIPT: claudeScript,
+      OKLOOM_GH: fakeGh,
+      OKLOOM_FAKE_GH_STATE: ghState,
+      [pathKey]: `${okloomOnPath()}${delimiter}${baseEnv[pathKey] ?? ""}`,
+    });
+    assert.equal(layer.code, 0, `${layer.stdout}\n${layer.stderr}`);
+    const [pr] = (JSON.parse(readFileSync(ghState, "utf8")) as FakeGhState).pullRequests ?? [];
+    assert.ok(pr !== undefined);
+    assert.match(pr.body, /#### プロジェクト `\.`：通る/, pr.body);
+    assert.match(pr.body, /\| check \| `okloom baseline` \| 通る \|/);
+    if (name === "web-ts") {
+      // Biome は .okloom/ の JSON も整形の対象にする。Okloom の JSON.stringify の形は、配列を複数行に展開する
+      const formatted = /\| 整形 \| `npm run format` \| 通る \| 整形した: (.*) \|/.exec(pr.body);
+      assert.ok(formatted !== null, pr.body);
+      for (const file of [".okloom/readiness.json", ".okloom/config.json"]) {
+        assert.ok(formatted[1]?.includes(`\`${file}\``), `${file} を整形していない`);
+      }
+      const show = (path: string) => git(["show", `${pr.head}:${path}`], origin);
+      assert.deepEqual(JSON.parse(show(".okloom/config.json")), updated.projects[0]?.config);
+      assert.match(show(".okloom/config.json"), /"setup": \["npm ci", "npm run e2e:install"\]/);
+    }
   });
 }
