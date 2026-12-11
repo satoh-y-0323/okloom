@@ -2,7 +2,7 @@
   "version": 1,
   "setup": ["npm ci", "npm run e2e:install"],
   "check": {
-    "commands": ["npm run check"]
+    "commands": ["npm run check", "okloom baseline"]
   },
   "e2e": {
     "commands": ["npm run e2e", "npm run screenshot"],

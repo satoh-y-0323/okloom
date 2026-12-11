@@ -1,0 +1,593 @@
+{
+  "version": 2,
+  "generatedAt": "2026-12-11T11:40:28.007Z",
+  "stackConfirmedAt": "2026-12-11T11:40:12.534Z",
+  "location": {
+    "kind": "worktree",
+    "commit": "a864f0b5d2bd5f7fe1d7c4b81ab1de97ffbe6dcc",
+    "uncommittedChanges": false
+  },
+  "runs": 2,
+  "timeoutSeconds": 600,
+  "projects": [
+    {
+      "path": "examples/web-ts",
+      "commands": [
+        {
+          "command": "npm ci",
+          "stage": "setup",
+          "categories": ["install"],
+          "sources": [
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 16"
+            },
+            {
+              "kind": "stack",
+              "file": ".okloom/stack.json",
+              "detail": ". の node のパッケージマネージャ npm と package-lock.json"
+            }
+          ],
+          "note": null,
+          "verdict": "pass",
+          "outcomes": ["pass"],
+          "attempts": [
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 1684,
+              "outputTail": "\nadded 9 packages, and audited 10 packages in 1s\n\n1 package is looking for funding\n  run `npm fund` for details\n\nfound 0 vulnerabilities\n"
+            }
+          ],
+          "evidence": [],
+          "reason": null
+        },
+        {
+          "command": "npm run e2e:install",
+          "stage": "setup",
+          "categories": ["setup"],
+          "sources": [
+            {
+              "kind": "scripts",
+              "file": "package.json",
+              "detail": "scripts.e2e:install"
+            },
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 26"
+            }
+          ],
+          "note": null,
+          "verdict": "pass",
+          "outcomes": ["pass"],
+          "attempts": [
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 670,
+              "outputTail": "\n> e2e:install\n> playwright install chromium\n\n"
+            }
+          ],
+          "evidence": [],
+          "reason": null
+        },
+        {
+          "command": "npm run check",
+          "stage": "check",
+          "categories": ["type", "lint", "format", "test"],
+          "sources": [
+            {
+              "kind": "scripts",
+              "file": "package.json",
+              "detail": "scripts.check"
+            }
+          ],
+          "note": null,
+          "verdict": "pass",
+          "outcomes": ["pass", "pass"],
+          "attempts": [
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 2464,
+              "outputTail": "\n> check\n> npm run typecheck && npm run lint && npm test\n\n\n> typecheck\n> tsc -p tsconfig.json\n\n\n> lint\n> biome check .\n\nChecked 12 files in 7ms. No fixes applied.\n\n> test\n> node --test \"src/**/*.test.ts\"\n\n✔ タスクを追加すると / に戻り、HTML と API に出る (28.4655ms)\n✔ 空のタイトルは 400 とエラーメッセージを返す (1.282ms)\n✔ 存在しないタスクの操作と未知のパスは 404 (2.917ms)\n✔ 大きすぎる本文は 413 (1.6287ms)\n✔ 追加したタスクは未完了で一覧に並ぶ (0.6844ms)\n✔ 空のタイトルと長すぎるタイトルは追加しない (0.0899ms)\n✔ 完了の切り替えと削除 (0.0847ms)\n✔ list の結果を書き換えてもストアは変わらない (0.0757ms)\nℹ tests 8\nℹ suites 0\nℹ pass 8\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 132.6324\n"
+            },
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 1543,
+              "outputTail": "\n> check\n> npm run typecheck && npm run lint && npm test\n\n\n> typecheck\n> tsc -p tsconfig.json\n\n\n> lint\n> biome check .\n\nChecked 12 files in 5ms. No fixes applied.\n\n> test\n> node --test \"src/**/*.test.ts\"\n\n✔ タスクを追加すると / に戻り、HTML と API に出る (28.0207ms)\n✔ 空のタイトルは 400 とエラーメッセージを返す (1.195ms)\n✔ 存在しないタスクの操作と未知のパスは 404 (2.663ms)\n✔ 大きすぎる本文は 413 (1.5974ms)\n✔ 追加したタスクは未完了で一覧に並ぶ (0.7544ms)\n✔ 空のタイトルと長すぎるタイトルは追加しない (0.0943ms)\n✔ 完了の切り替えと削除 (0.0828ms)\n✔ list の結果を書き換えてもストアは変わらない (0.077ms)\nℹ tests 8\nℹ suites 0\nℹ pass 8\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 131.1492\n"
+            }
+          ],
+          "evidence": [],
+          "reason": null
+        },
+        {
+          "command": "npm run e2e",
+          "stage": "e2e",
+          "categories": ["e2e"],
+          "sources": [
+            {
+              "kind": "scripts",
+              "file": "package.json",
+              "detail": "scripts.e2e"
+            },
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 27"
+            }
+          ],
+          "note": null,
+          "verdict": "pass",
+          "outcomes": ["pass", "pass"],
+          "attempts": [
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 2422,
+              "outputTail": "\n> e2e\n> playwright test --project=e2e\n\n\nRunning 3 tests using 1 worker\n\n  ok 1 [e2e] › e2e\\tasks.spec.ts:8:1 › タスクを追加し、完了にし、削除できる (548ms)\n  ok 2 [e2e] › e2e\\tasks.spec.ts:29:1 › 空のタイトルではエラーが出て、タスクは増えない (144ms)\n  ok 3 [e2e] › e2e\\tasks.spec.ts:41:1 › 再読み込みしてもタスクが残る (147ms)\n\n  3 passed (1.8s)\n"
+            },
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 1964,
+              "outputTail": "\n> e2e\n> playwright test --project=e2e\n\n\nRunning 3 tests using 1 worker\n\n  ok 1 [e2e] › e2e\\tasks.spec.ts:8:1 › タスクを追加し、完了にし、削除できる (368ms)\n  ok 2 [e2e] › e2e\\tasks.spec.ts:29:1 › 空のタイトルではエラーが出て、タスクは増えない (156ms)\n  ok 3 [e2e] › e2e\\tasks.spec.ts:41:1 › 再読み込みしてもタスクが残る (146ms)\n\n  3 passed (1.3s)\n"
+            }
+          ],
+          "evidence": ["test-results/"],
+          "reason": null
+        },
+        {
+          "command": "npm run screenshot",
+          "stage": "e2e",
+          "categories": ["e2e"],
+          "sources": [
+            {
+              "kind": "scripts",
+              "file": "package.json",
+              "detail": "scripts.screenshot"
+            },
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 28"
+            },
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 34"
+            }
+          ],
+          "note": null,
+          "verdict": "pass",
+          "outcomes": ["pass", "pass"],
+          "attempts": [
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 1987,
+              "outputTail": "\n> screenshot\n> playwright test --project=screenshot\n\n\nRunning 3 tests using 1 worker\n\n  ok 1 [screenshot] › e2e\\screenshot.ts:7:1 › 空の一覧 (137ms)\n  ok 2 [screenshot] › e2e\\screenshot.ts:12:1 › タスクがある一覧 (358ms)\n  ok 3 [screenshot] › e2e\\screenshot.ts:22:1 › 入力エラー (146ms)\n\n  3 passed (1.3s)\n"
+            },
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 1939,
+              "outputTail": "\n> screenshot\n> playwright test --project=screenshot\n\n\nRunning 3 tests using 1 worker\n\n  ok 1 [screenshot] › e2e\\screenshot.ts:7:1 › 空の一覧 (125ms)\n  ok 2 [screenshot] › e2e\\screenshot.ts:12:1 › タスクがある一覧 (351ms)\n  ok 3 [screenshot] › e2e\\screenshot.ts:22:1 › 入力エラー (147ms)\n\n  3 passed (1.3s)\n"
+            }
+          ],
+          "evidence": ["screenshots/", "test-results/"],
+          "reason": null
+        }
+      ],
+      "excluded": [
+        {
+          "command": "npm run format",
+          "reason": "ファイルを書き換えるので、check に入れない",
+          "sources": [
+            {
+              "kind": "scripts",
+              "file": "package.json",
+              "detail": "scripts.format"
+            }
+          ]
+        }
+      ],
+      "notes": [
+        "差分テストの記録（.okloom/baseline.json）があるので、check に okloom baseline を足した。記録は .okloom/ の下なので、常に保護される"
+      ],
+      "criteria": {
+        "checkPasses": true,
+        "e2ePasses": true,
+        "evalSet": false
+      },
+      "gaps": [
+        {
+          "kind": "eval-set-missing",
+          "message": "評価セットがない（.okloom/evals/ がありません）",
+          "commands": []
+        }
+      ],
+      "config": {
+        "version": 1,
+        "setup": ["npm ci", "npm run e2e:install"],
+        "check": {
+          "commands": ["npm run check", "okloom baseline"]
+        },
+        "e2e": {
+          "commands": ["npm run e2e", "npm run screenshot"],
+          "evidence": ["screenshots/", "test-results/"],
+          "tests": ["e2e/"]
+        },
+        "protectedPaths": [
+          "e2e/",
+          "biome.json",
+          "package-lock.json",
+          "package.json",
+          "playwright.config.ts",
+          "tsconfig.json"
+        ],
+        "issueLabels": ["okloom"],
+        "maxFailures": 3,
+        "approval": {
+          "maxChangedFiles": 10,
+          "maxChangedLines": 300
+        }
+      },
+      "configProblems": []
+    },
+    {
+      "path": "examples/cli-py",
+      "commands": [
+        {
+          "command": "uv sync --locked",
+          "stage": "setup",
+          "categories": ["install"],
+          "sources": [
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 15"
+            },
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 45"
+            },
+            {
+              "kind": "stack",
+              "file": ".okloom/stack.json",
+              "detail": ". の python のパッケージマネージャ uv と uv.lock"
+            }
+          ],
+          "note": null,
+          "verdict": "pass",
+          "outcomes": ["pass"],
+          "attempts": [
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 1040,
+              "outputTail": "Using CPython 3.14.11\nCreating virtual environment at: .venv\nResolved 14 packages in 0.93ms\n   Building csvsum @ file:///C:/Users/shoma/AppData/Local/Temp/okloom-init-JlRyOI/worktree\n      Built csvsum @ file:///C:/Users/shoma/AppData/Local/Temp/okloom-init-JlRyOI/worktree\nPrepared 1 package in 25ms\nInstalled 14 packages in 925ms\n + ast-serialize==0.13.1\n + colorama==0.4.6\n + csvsum==0.1.0 (from file:///C:/Users/shoma/AppData/Local/Temp/okloom-init-JlRyOI/worktree)\n + iniconfig==2.3.1\n + librt==0.17.0\n + mypy==2.4.1\n + mypy-extensions==1.2.0\n + packaging==26.4\n + pathspec==1.1.1\n + pluggy==1.7.0\n + pygments==2.21.0\n + pytest==9.2.0\n + ruff==0.17.6\n + typing-extensions==4.16.0\n"
+            }
+          ],
+          "evidence": [],
+          "reason": null
+        },
+        {
+          "command": "uv run ruff check",
+          "stage": "check",
+          "categories": ["lint"],
+          "sources": [
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 46"
+            },
+            {
+              "kind": "stack",
+              "file": ".okloom/stack.json",
+              "detail": ". の python のツール ruff"
+            }
+          ],
+          "note": null,
+          "verdict": "pass",
+          "outcomes": ["pass", "pass"],
+          "attempts": [
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 2570,
+              "outputTail": "All checks passed!\n"
+            },
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 86,
+              "outputTail": "All checks passed!\n"
+            }
+          ],
+          "evidence": [],
+          "reason": null
+        },
+        {
+          "command": "uv run ruff format --check",
+          "stage": "check",
+          "categories": ["format"],
+          "sources": [
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 47"
+            },
+            {
+              "kind": "stack",
+              "file": ".okloom/stack.json",
+              "detail": ". の python のツール ruff"
+            }
+          ],
+          "note": null,
+          "verdict": "pass",
+          "outcomes": ["pass", "pass"],
+          "attempts": [
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 93,
+              "outputTail": "7 files already formatted\n"
+            },
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 80,
+              "outputTail": "7 files already formatted\n"
+            }
+          ],
+          "evidence": [],
+          "reason": null
+        },
+        {
+          "command": "uv run mypy",
+          "stage": "check",
+          "categories": ["type"],
+          "sources": [
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 48"
+            }
+          ],
+          "note": null,
+          "verdict": "pass",
+          "outcomes": ["pass", "pass"],
+          "attempts": [
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 3967,
+              "outputTail": "Success: no issues found in 6 source files\r\n"
+            },
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 682,
+              "outputTail": "Success: no issues found in 6 source files\r\n"
+            }
+          ],
+          "evidence": [],
+          "reason": null
+        },
+        {
+          "command": "uv run pytest tests/unit",
+          "stage": "check",
+          "categories": ["test"],
+          "sources": [
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 49"
+            }
+          ],
+          "note": null,
+          "verdict": "pass",
+          "outcomes": ["pass", "pass"],
+          "attempts": [
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 3095,
+              "outputTail": "============================= test session starts =============================\r\nplatform win32 -- Python 3.14.11, pytest-9.2.0, pluggy-1.7.0\r\nrootdir: C:\\Users\\shoma\\AppData\\Local\\Temp\\okloom-init-JlRyOI\\worktree\r\nconfigfile: pyproject.toml\r\ncollected 15 items\r\n\r\ntests\\unit\\test_aggregate.py ...............                             [100%]\r\n\r\n============================= 15 passed in 0.09s ==============================\r\n"
+            },
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 1117,
+              "outputTail": "============================= test session starts =============================\r\nplatform win32 -- Python 3.14.11, pytest-9.2.0, pluggy-1.7.0\r\nrootdir: C:\\Users\\shoma\\AppData\\Local\\Temp\\okloom-init-JlRyOI\\worktree\r\nconfigfile: pyproject.toml\r\ncollected 15 items\r\n\r\ntests\\unit\\test_aggregate.py ...............                             [100%]\r\n\r\n============================= 15 passed in 0.08s ==============================\r\n"
+            }
+          ],
+          "evidence": [],
+          "reason": null
+        },
+        {
+          "command": "uv run pytest tests/e2e --junitxml=e2e-results/junit.xml",
+          "stage": "e2e",
+          "categories": ["e2e"],
+          "sources": [
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 50"
+            },
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 63"
+            },
+            {
+              "kind": "stack",
+              "file": ".okloom/stack.json",
+              "detail": ". の python のツール pytest"
+            }
+          ],
+          "note": "E2E の証拠を残すため、--junitxml=e2e-results/junit.xml を足した",
+          "verdict": "pass",
+          "outcomes": ["pass", "pass"],
+          "attempts": [
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 7995,
+              "outputTail": "============================= test session starts =============================\r\nplatform win32 -- Python 3.14.11, pytest-9.2.0, pluggy-1.7.0\r\nrootdir: C:\\Users\\shoma\\AppData\\Local\\Temp\\okloom-init-JlRyOI\\worktree\r\nconfigfile: pyproject.toml\r\ncollected 14 items\r\n\r\ntests\\e2e\\test_cli_golden.py ..............                              [100%]\r\n\r\n- generated xml file: C:\\Users\\shoma\\AppData\\Local\\Temp\\okloom-init-JlRyOI\\worktree\\e2e-results\\junit.xml -\r\n============================= 14 passed in 6.93s ==============================\r\n"
+            },
+            {
+              "exitCode": 0,
+              "signal": null,
+              "timedOut": false,
+              "spawnError": null,
+              "durationMs": 5948,
+              "outputTail": "============================= test session starts =============================\r\nplatform win32 -- Python 3.14.11, pytest-9.2.0, pluggy-1.7.0\r\nrootdir: C:\\Users\\shoma\\AppData\\Local\\Temp\\okloom-init-JlRyOI\\worktree\r\nconfigfile: pyproject.toml\r\ncollected 14 items\r\n\r\ntests\\e2e\\test_cli_golden.py ..............                              [100%]\r\n\r\n- generated xml file: C:\\Users\\shoma\\AppData\\Local\\Temp\\okloom-init-JlRyOI\\worktree\\e2e-results\\junit.xml -\r\n============================= 14 passed in 4.91s ==============================\r\n"
+            }
+          ],
+          "evidence": ["e2e-results/"],
+          "reason": null
+        }
+      ],
+      "excluded": [
+        {
+          "command": "uv run ruff format",
+          "reason": "ファイルを書き換えるので、check に入れない",
+          "sources": [
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 47"
+            }
+          ]
+        },
+        {
+          "command": "uv sync",
+          "reason": "依存のインストールは 1 つにする（uv sync --locked を使う）",
+          "sources": [
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 57"
+            }
+          ]
+        },
+        {
+          "command": "uv run pytest",
+          "reason": "E2E（uv run pytest tests/e2e --junitxml=e2e-results/junit.xml）まで動かすので、check に入れない",
+          "sources": [
+            {
+              "kind": "readme",
+              "file": "README.md",
+              "detail": "行 51"
+            }
+          ]
+        },
+        {
+          "command": "uv run mypy .",
+          "reason": "同じ種類（type）のコマンドを優先の高い場所（readme）で見つけたので使わない",
+          "sources": [
+            {
+              "kind": "stack",
+              "file": ".okloom/stack.json",
+              "detail": ". の python のツール mypy"
+            }
+          ]
+        },
+        {
+          "command": "uv run pytest --ignore=tests/e2e",
+          "reason": "同じ種類（test）のコマンドを優先の高い場所（readme）で見つけたので使わない",
+          "sources": [
+            {
+              "kind": "stack",
+              "file": ".okloom/stack.json",
+              "detail": ". の python のツール pytest"
+            }
+          ]
+        }
+      ],
+      "notes": [
+        "差分テストの記録（.okloom/baseline.json）があるので、check に okloom baseline を足した。記録は .okloom/ の下なので、常に保護される"
+      ],
+      "criteria": {
+        "checkPasses": true,
+        "e2ePasses": true,
+        "evalSet": false
+      },
+      "gaps": [
+        {
+          "kind": "eval-set-missing",
+          "message": "評価セットがない（.okloom/evals/ がありません）",
+          "commands": []
+        }
+      ],
+      "config": {
+        "version": 1,
+        "setup": ["uv sync --locked"],
+        "check": {
+          "commands": [
+            "uv run ruff check",
+            "uv run ruff format --check",
+            "uv run mypy",
+            "uv run pytest tests/unit",
+            "okloom baseline"
+          ]
+        },
+        "e2e": {
+          "commands": ["uv run pytest tests/e2e --junitxml=e2e-results/junit.xml"],
+          "evidence": ["e2e-results/"],
+          "tests": ["tests/e2e/"]
+        },
+        "protectedPaths": ["tests/e2e/", ".python-version", "pyproject.toml", "uv.lock"],
+        "issueLabels": ["okloom"],
+        "maxFailures": 3,
+        "approval": {
+          "maxChangedFiles": 10,
+          "maxChangedLines": 300
+        }
+      },
+      "configProblems": []
+    }
+  ]
+}

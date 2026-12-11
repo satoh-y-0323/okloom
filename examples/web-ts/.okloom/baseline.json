@@ -1,0 +1,198 @@
+{
+  "version": 1,
+  "recordedAt": "2026-12-11T11:40:32.608Z",
+  "commit": "a864f0b5d2bd5f7fe1d7c4b81ab1de97ffbe6dcc",
+  "runs": 2,
+  "timeoutSeconds": 60,
+  "target": {
+    "kind": "web",
+    "start": "npm start",
+    "portEnv": "PORT",
+    "evidence": [
+      {
+        "file": "package.json",
+        "detail": "scripts.start: node src/server.ts"
+      },
+      {
+        "file": "playwright.config.ts",
+        "detail": "Playwright の webServer（E2E がサーバーを起動する）"
+      },
+      {
+        "file": "README.md",
+        "detail": "http://localhost の記述"
+      }
+    ]
+  },
+  "normalize": [],
+  "cases": [
+    {
+      "id": "get-root",
+      "source": "generic",
+      "reason": "トップの画面",
+      "evidence": [
+        {
+          "file": "README.md",
+          "detail": "50 行目: GET /"
+        },
+        {
+          "file": "e2e/screenshot.ts",
+          "detail": "8 行目: await page.goto(\"/\");"
+        },
+        {
+          "file": "e2e/tasks.spec.ts",
+          "detail": "10 行目: await page.goto(\"/\");"
+        }
+      ],
+      "input": {
+        "kind": "web",
+        "requests": [
+          {
+            "method": "GET",
+            "path": "/"
+          }
+        ]
+      },
+      "expected": {
+        "kind": "web",
+        "responses": [
+          {
+            "status": 200,
+            "contentType": "text/html; charset=utf-8",
+            "location": null,
+            "body": {
+              "text": "<!doctype html>\n<html lang=\"ja\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>タスク一覧</title>\n  <style>\n  body { font-family: system-ui, sans-serif; max-width: 36rem; margin: 2rem auto; padding: 0 1rem; color: #1f2328; }\n  h1 { font-size: 1.5rem; }\n  form.add { display: flex; gap: 0.5rem; }\n  form.add input { flex: 1; padding: 0.4rem; font-size: 1rem; }\n  button { padding: 0.4rem 0.8rem; font-size: 0.9rem; cursor: pointer; }\n  .error { color: #cf222e; }\n  ul { list-style: none; padding: 0; }\n  li { display: flex; align-items: center; gap: 0.5rem; padding: 0.5rem 0; border-bottom: 1px solid #d0d7de; }\n  li .title { flex: 1; }\n  li.done .title { text-decoration: line-through; color: #656d76; }\n  li form { margin: 0; }\n  .empty, .summary { color: #656d76; }\n</style>\n</head>\n<body>\n  <h1>タスク一覧</h1>\n  <form class=\"add\" method=\"post\" action=\"/tasks\">\n    <input name=\"title\" aria-label=\"新しいタスク\" placeholder=\"やることを入力\" value=\"\">\n    <button type=\"submit\">追加</button>\n  </form>\n\n  <p class=\"empty\">タスクはまだありません</p>\n</body>\n</html>"
+            },
+            "error": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "get-api-tasks",
+      "source": "readme",
+      "reason": "README に書いてある GET の経路",
+      "evidence": [
+        {
+          "file": "README.md",
+          "detail": "50 行目: GET /api/tasks"
+        },
+        {
+          "file": "e2e/tasks.spec.ts",
+          "detail": "30 行目: const before = await (await request.get(\"/api/tasks\")).json();"
+        }
+      ],
+      "input": {
+        "kind": "web",
+        "requests": [
+          {
+            "method": "GET",
+            "path": "/api/tasks"
+          }
+        ]
+      },
+      "expected": {
+        "kind": "web",
+        "responses": [
+          {
+            "status": 200,
+            "contentType": "application/json; charset=utf-8",
+            "location": null,
+            "body": {
+              "text": "[]"
+            },
+            "error": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "not-found",
+      "source": "generic",
+      "reason": "ない経路。エラーの振る舞い（状態と本文）",
+      "evidence": [],
+      "input": {
+        "kind": "web",
+        "requests": [
+          {
+            "method": "GET",
+            "path": "/okloom-baseline-not-found"
+          }
+        ]
+      },
+      "expected": {
+        "kind": "web",
+        "responses": [
+          {
+            "status": 404,
+            "contentType": "text/plain; charset=utf-8",
+            "location": null,
+            "body": {
+              "text": "Not Found"
+            },
+            "error": null
+          }
+        ]
+      }
+    },
+    {
+      "id": "form-tasks",
+      "source": "form",
+      "reason": "GET / の画面のフォーム（POST /tasks）を既定の値で送り、送った後の画面を開く。データを変える流れ",
+      "evidence": [
+        {
+          "file": "README.md",
+          "detail": "50 行目: GET /"
+        },
+        {
+          "file": "e2e/screenshot.ts",
+          "detail": "8 行目: await page.goto(\"/\");"
+        },
+        {
+          "file": "e2e/tasks.spec.ts",
+          "detail": "10 行目: await page.goto(\"/\");"
+        }
+      ],
+      "input": {
+        "kind": "web",
+        "requests": [
+          {
+            "method": "POST",
+            "path": "/tasks",
+            "headers": {
+              "content-type": "application/x-www-form-urlencoded"
+            },
+            "body": "title=okloom-baseline"
+          },
+          {
+            "method": "GET",
+            "path": "/"
+          }
+        ]
+      },
+      "expected": {
+        "kind": "web",
+        "responses": [
+          {
+            "status": 303,
+            "contentType": null,
+            "location": "/",
+            "body": {
+              "text": ""
+            },
+            "error": null
+          },
+          {
+            "status": 200,
+            "contentType": "text/html; charset=utf-8",
+            "location": null,
+            "body": {
+              "text": "<!doctype html>\n<html lang=\"ja\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>タスク一覧</title>\n  <style>\n  body { font-family: system-ui, sans-serif; max-width: 36rem; margin: 2rem auto; padding: 0 1rem; color: #1f2328; }\n  h1 { font-size: 1.5rem; }\n  form.add { display: flex; gap: 0.5rem; }\n  form.add input { flex: 1; padding: 0.4rem; font-size: 1rem; }\n  button { padding: 0.4rem 0.8rem; font-size: 0.9rem; cursor: pointer; }\n  .error { color: #cf222e; }\n  ul { list-style: none; padding: 0; }\n  li { display: flex; align-items: center; gap: 0.5rem; padding: 0.5rem 0; border-bottom: 1px solid #d0d7de; }\n  li .title { flex: 1; }\n  li.done .title { text-decoration: line-through; color: #656d76; }\n  li form { margin: 0; }\n  .empty, .summary { color: #656d76; }\n</style>\n</head>\n<body>\n  <h1>タスク一覧</h1>\n  <form class=\"add\" method=\"post\" action=\"/tasks\">\n    <input name=\"title\" aria-label=\"新しいタスク\" placeholder=\"やることを入力\" value=\"\">\n    <button type=\"submit\">追加</button>\n  </form>\n\n  <ul><li class=\"\" data-testid=\"task\">\n      <form method=\"post\" action=\"/tasks/1/toggle\">\n        <button type=\"submit\" aria-label=\"okloom-baseline を完了にする\">✓</button>\n      </form>\n      <span class=\"title\">okloom-baseline</span>\n      <form method=\"post\" action=\"/tasks/1/delete\">\n        <button type=\"submit\" aria-label=\"okloom-baseline を削除\">削除</button>\n      </form>\n    </li></ul>\n    <p class=\"summary\" data-testid=\"summary\">残り 1 件 / 全 1 件</p>\n</body>\n</html>"
+            },
+            "error": null
+          }
+        ]
+      }
+    }
+  ],
+  "excluded": []
+}
