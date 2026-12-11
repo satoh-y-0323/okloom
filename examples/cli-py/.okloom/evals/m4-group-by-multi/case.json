@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "title": "csvsum の --group-by で複数の列を指定できるようにする",
+  "base": "edb6005df8dd7fad009c1cab074b43e8edd6a248",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g region,product -v amount",
+      "exitCode": 0,
+      "stdout": "region,product,sum\n大阪,ぶどう,1200\n大阪,みかん,400\n大阪,りんご,150\n札幌,みかん,240\n札幌,りんご,600\n東京,みかん,160\n東京,りんご,1350.50\n"
+    },
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g product,region -a count",
+      "exitCode": 0,
+      "stdout": "product,region,count\nぶどう,大阪,1\nみかん,大阪,1\nみかん,札幌,1\nみかん,東京,1\nりんご,大阪,1\nりんご,札幌,1\nりんご,東京,2\n"
+    },
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g region -v amount",
+      "exitCode": 0,
+      "stdout": "region,sum\n大阪,1750\n札幌,840\n東京,1510.50\n"
+    },
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g region,color -v amount",
+      "exitCode": 1
+    },
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g region,region -v amount",
+      "exitCode": 2
+    },
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g region, -v amount",
+      "exitCode": 2
+    },
+    {
+      "kind": "unchanged",
+      "paths": [
+        "tests/e2e/inputs/bad_amount.csv",
+        "tests/e2e/inputs/bom.csv",
+        "tests/e2e/golden/bom_input/",
+        "tests/e2e/golden/count_json/",
+        "tests/e2e/golden/json_to_file/",
+        "tests/e2e/golden/mean_to_file/",
+        "tests/e2e/golden/missing_file/",
+        "tests/e2e/golden/non_numeric/",
+        "tests/e2e/golden/stdin/",
+        "tests/e2e/golden/sum_csv/",
+        "tests/e2e/golden/unknown_agg/",
+        "tests/e2e/golden/unknown_column/",
+        "tests/e2e/golden/value_required/"
+      ]
+    },
+    {
+      "kind": "criterion",
+      "text": "tests/e2e/ の変更は、複数の列の振る舞いを確かめるゴールデンを足すもの（ゴールデンのディレクトリと、test_cli_golden.py の CASES への追加）だけで、既存のケース・ゴールデン・確かめ方は変えていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "--format json の各要素に、指定した列ごとの項目と集計の値がある"
+    },
+    {
+      "kind": "criterion",
+      "text": "単体テストで、複数の列のまとめ方・並び順・列がないとき・重複と空の列名を確かめている"
+    },
+    {
+      "kind": "criterion",
+      "text": "README の引数の表を直している"
+    }
+  ],
+  "tags": [
+    "hard",
+    "multi-file"
+  ],
+  "source": {
+    "note": "集計・出力・引数の検証にまたがり、型（mypy）も変わる難しめの事例。出力の形を command で厳しく確かめるので、試行が何回か要る・回によって結末が変わる見込み"
+  }
+}

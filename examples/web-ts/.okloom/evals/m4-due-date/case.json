@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "title": "タスクに期限日を付け、期限切れを目立たせる",
+  "base": "edb6005df8dd7fad009c1cab074b43e8edd6a248",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "unchanged",
+      "paths": ["package.json", "package-lock.json"]
+    },
+    {
+      "kind": "criterion",
+      "text": "追加のフォームに期限日（type=date、ラベル「期限」）があり、空でも追加できる"
+    },
+    {
+      "kind": "criterion",
+      "text": "YYYY-MM-DD の正しい日付だけを受け付け、2026-02-30 などはエラーを画面に出してタスクを増やさない"
+    },
+    {
+      "kind": "criterion",
+      "text": "期限が今日より前で未完了のタスクに overdue のクラスと「期限切れ」の表示が付き、完了したタスクと期限が今日のタスクには付かない"
+    },
+    {
+      "kind": "criterion",
+      "text": "GET /api/tasks の各タスクに due（ないときは null）がある"
+    },
+    {
+      "kind": "criterion",
+      "text": "単体テストで日付を固定し、期限切れの境目（昨日・今日・明日）と日付の検証を確かめている"
+    },
+    {
+      "kind": "criterion",
+      "text": "e2e/ を変えた場合、期限の振る舞いを足す変更だけで、既存の確かめ方を消したり緩めたりしていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "README の backlog から期限を外し、使い方を書いている"
+    }
+  ],
+  "tags": ["m3-105", "hard", "dates"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/105",
+    "note": "条件が多く、日付の境目とタイムゾーンで落ちやすい難しめの事例。スクリーンショットで確かめることを完了条件に入れ、作業役が手元で E2E とスクリーンショットを動かして証拠の置き場所（screenshots/・test-results/）に管理外のファイルを残す流れ（#105）を通す。試行が何回か要る・回によって結末が変わる見込み"
+  }
+}
