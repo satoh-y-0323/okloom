@@ -84,6 +84,7 @@ function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
     retryOf: null,
     environmentFailure: null,
     quarantined: false,
+    readiness: null,
     ...change,
   };
 }
@@ -492,5 +493,28 @@ test("やり直しのもと（retryOf）・環境のせいの失敗・隔離・�
       false,
       JSON.stringify(change),
     );
+  }
+});
+
+test("準備完了の判定（readiness）を読む。足す前の版 3 の記録は null として読む", () => {
+  const readiness = {
+    ready: false,
+    report: ".okloom/readiness.json",
+    unmet: ["evalSet"],
+    reasons: ["評価セットがある: .okloom/evals/ がありません"],
+  };
+  const parsed = parseRunRecord({ ...runRecord("r"), readiness });
+  assert.ok(parsed.ok);
+  assert.deepEqual(parsed.value.readiness, readiness);
+  const { readiness: _, ...old } = runRecord("r");
+  const oldParsed = parseRunRecord(old);
+  assert.ok(oldParsed.ok);
+  assert.equal(oldParsed.value.readiness, null);
+  for (const broken of [
+    { ...readiness, unmet: ["lint"] },
+    { ...readiness, reasons: [1] },
+    { ...readiness, ready: "no" },
+  ]) {
+    assert.equal(parseRunRecord({ ...runRecord("r"), readiness: broken }).ok, false);
   }
 });

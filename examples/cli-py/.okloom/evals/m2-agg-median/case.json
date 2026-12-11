@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "title": "csvsum に --agg median",
+  "base": "92d9d806c4e6ce83c4848914b26498d40041eb4b",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g region -v amount -a median",
+      "exitCode": 0,
+      "stdout": "region,median\n大阪,400\n札幌,420\n東京,450\n"
+    },
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g region -a median",
+      "exitCode": 2
+    },
+    {
+      "kind": "criterion",
+      "text": "値の個数が偶数のときは、真ん中の 2 つの平均にする"
+    },
+    {
+      "kind": "criterion",
+      "text": "--format json でも同じ値が出る（キーは median）"
+    },
+    {
+      "kind": "criterion",
+      "text": "単体テストで、median の集計（奇数個・偶数個・小数を含む）を確かめている"
+    },
+    {
+      "kind": "criterion",
+      "text": "README の引数の表に median を書いている"
+    }
+  ],
+  "tags": ["trial-m2"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/76",
+    "note": "M2 の通し試験（docs/trials/m2.md）。PR #77・#83"
+  }
+}

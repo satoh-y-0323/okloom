@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -77,4 +77,19 @@ test("npm pack した tarball を入れて npx okloom で起動できる", () =>
   const run = npm(["exec", "--no", "--", "okloom", "--version"], workDir);
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout.trim(), ownVersion);
+
+  // 同梱のスタックパック（packs/）も tarball に入り、入れた CLI から読める（M3 #93）
+  assert.ok(files.includes("packs/node-typescript.json"), `tarball にパックがない: ${files}`);
+  assert.ok(files.includes("packs/python-uv.json"), `tarball にパックがない: ${files}`);
+  const project = join(workDir, "project");
+  mkdirSync(project);
+  writeFileSync(
+    join(project, "package.json"),
+    JSON.stringify({ name: "p", devDependencies: { typescript: "7.0.2" } }),
+  );
+  for (const args of [[], ["--confirm"], ["--packs"]]) {
+    const init = npm(["exec", "--no", "--", "okloom", "init", "--root", project, ...args], workDir);
+    assert.equal(init.status, 0, init.stderr);
+    if (args[0] === "--packs") assert.match(init.stdout, /パック node-typescript/);
+  }
 });

@@ -8,7 +8,9 @@
  * 4. `okloom init --commands`：確定した結果から setup・check・E2E のコマンドを見つけ、どこで何を動かすかを示す。
  *    `--run` を付けたときだけ、一時的な worktree で動かして準備の状況を `.okloom/readiness.json` に書く
  *    （init-commands.ts。docs/decisions.md「M3 #91」）
- * 5. `okloom init --baseline`：既存アプリの現在の動作を記録する入力と、動かす計画を示す。`--run` を付けたときだけ、
+ * 5. `okloom init --packs`：確定した結果に合うスタックパックの推奨設定の案と、版ごとの注意点を示す
+ *    （init-packs.ts。何も書かない。docs/decisions.md「M3 #93」）
+ * 6. `okloom init --baseline`：既存アプリの現在の動作を記録する入力と、動かす計画を示す。`--run` を付けたときだけ、
  *    一時的な worktree で記録し、プロジェクトごとの `.okloom/baseline.json` に書く（init-baseline.ts・baseline.ts。
  *    docs/decisions.md「M3 #92」）
  *
@@ -23,6 +25,7 @@ import { BASELINE_FILE, DEFAULT_CASE_TIMEOUT_SECONDS } from "./baseline.ts";
 import type { Output } from "./cli.ts";
 import { baselineInitCommand } from "./init-baseline.ts";
 import { commandsCommand } from "./init-commands.ts";
+import { packsCommand } from "./init-packs.ts";
 import { DEFAULT_RUNS, DEFAULT_TIMEOUT_SECONDS, READINESS_FILE } from "./readiness.ts";
 import {
   conflictsOf,
@@ -54,7 +57,9 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   3. okloom init --confirm で確定する。後の段（コマンドの発見など）は確定した結果を読む
   4. okloom init --commands で、setup・check・E2E のコマンドの候補と根拠、どこで何を何回動かすかを
      表示する（まだ動かさない）。見て問題なければ okloom init --commands --run で動かす
-  5. okloom init --baseline で、現在の動作を記録する入力と理由を表示する（まだ動かさない）。
+  5. okloom init --packs で、スタックに合うスタックパックの推奨設定をどう入れるかの案と、版ごとの
+     注意点を、出典（公式のページの URL と取得日）と一緒に表示する（何も書かない）
+  6. okloom init --baseline で、現在の動作を記録する入力と理由を表示する（まだ動かさない）。
      見て問題なければ okloom init --baseline --run で記録する
 すでに ${STACK_FILE} があれば上書きせず、いま検出した結果との違いを表示する。
 
@@ -65,7 +70,14 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   変えない（コミットしていない変更は含まれない）。setup は 1 回ずつ、check と E2E は --runs 回ずつ動かし、
   通る・落ちる・時間切れ・コマンドがない・不安定（回によって結果が違う）を判定する。準備完了の条件
   （チェックが通る・E2E が 1 本以上通る・評価セットがある）に照らして足りないものを挙げ、通ったコマンドから
-  .okloom/config.json の案を作って、報告と一緒に ${READINESS_FILE} に書く。
+  .okloom/config.json の案を作って、報告と一緒に ${READINESS_FILE} に書く。評価セットは、プロジェクトの
+  .okloom/evals/ にある事例を数える。準備完了かどうかは、後から okloom ready で判定できる。
+
+スタックパック（--packs）:
+  Okloom に同梱したパック（言語・パッケージマネージャごと）から、確定したスタックに合うものを選ぶ。
+  推奨設定は、設定ファイルを読んでキーごとに「同じ・ない・違う値」を示し、ないキーを足す案だけを出す
+  （すでにある値は書き換えない）。項目ごとに対象の版の範囲を照らし合わせ、外れたものと、取得日から
+  パックの上限の日数を過ぎた（古い）ものを示す。注意点は okloom run が作業役のプロンプトに入れる。
 
 現在の動作の記録（--baseline。差分テストの正解）:
   CLI（package.json の bin・pyproject.toml の [project.scripts]）は、引数ごとの終了コード・標準出力・
@@ -87,8 +99,10 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   --force        すでにある ${STACK_FILE} を作り直す（人が直した値は消える）
   --dry-run      書かずに表示だけする
   --json         表の代わりに、検出した結果を ${STACK_FILE} と同じ形の JSON で出す
-                 （--commands では、見つけた候補か、動かした報告を JSON で出す）
+                 （--commands では、見つけた候補か、動かした報告を JSON で出す。
+                 --packs では、パックを当てはめた結果と案を JSON で出す）
   --commands     コマンドの候補と、動かす計画を表示する（${STACK_FILE} の確定が要る）
+  --packs        スタックパックの推奨設定の案と注意点を表示する（${STACK_FILE} の確定が要る）
   --baseline     現在の動作を記録する入力と、動かす計画を表示する（${STACK_FILE} の確定と
                  ${READINESS_FILE} が要る）
   --run          --commands・--baseline の計画どおりに、一時的な worktree で動かす
@@ -208,6 +222,7 @@ export function initCommand(
     json?: boolean;
     commands?: boolean;
     baseline?: boolean;
+    packs?: boolean;
     run?: boolean;
     runs?: string;
     timeout?: string;
@@ -224,6 +239,7 @@ export function initCommand(
         json: { type: "boolean" },
         commands: { type: "boolean" },
         baseline: { type: "boolean" },
+        packs: { type: "boolean" },
         run: { type: "boolean" },
         runs: { type: "string" },
         timeout: { type: "string" },
@@ -254,6 +270,20 @@ export function initCommand(
       "okloom init: --run・--runs・--timeout は --commands か --baseline と一緒に使ってください\n",
     );
     return 1;
+  }
+  if (values.packs === true) {
+    if (
+      values.commands === true ||
+      values.confirm === true ||
+      values.force === true ||
+      values["dry-run"] === true
+    ) {
+      output.stderr(
+        "okloom init: --packs は --commands・--confirm・--force・--dry-run と一緒に使えません\n",
+      );
+      return 1;
+    }
+    return packsCommand({ root, json: values.json === true, now }, output);
   }
   if (values.baseline === true) {
     if (

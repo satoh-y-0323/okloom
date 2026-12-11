@@ -110,6 +110,39 @@ const projectConfigs = {
   },
 };
 
+// 確定したスタック（TypeScript 7.0.2）。作業役にスタックパックの注意点を渡す（M3 #93）
+const stackFile = {
+  version: 1,
+  detectedAt: "2026-12-11T00:00:00.000Z",
+  confirmedAt: "2026-12-11T00:00:00.000Z",
+  projects: [
+    {
+      path: ".",
+      stacks: [
+        {
+          ecosystem: "node",
+          runtime: null,
+          language: {
+            name: "typescript",
+            version: { status: "manual", value: "7.0.2" },
+            evidence: [],
+          },
+          packageManager: {
+            name: { status: "manual", value: "npm" },
+            version: { status: "unknown" },
+          },
+          frameworks: [],
+          tools: [],
+        },
+      ],
+      databases: [],
+      workspaces: [],
+      unsupported: [],
+    },
+  ],
+  warnings: [],
+};
+
 const goodBody = (goal: string): string =>
   `### ゴール\n\n${goal}\n\n### 理由\n\n使う人がいるため\n\n### 完了条件\n\n- src/value.txt が ok になっている\n\n### 参考\n\n_No response_`;
 
@@ -124,6 +157,7 @@ identity(seed);
 write(seed, {
   "README.md": "# repo\n",
   "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,
+  "app/.okloom/stack.json": `${JSON.stringify(stackFile, null, 2)}\n`,
   "app/.gitignore": "evidence/\n",
   "app/check.mjs": CHECK,
   "app/e2e.mjs": E2E,
@@ -336,6 +370,16 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
     workerCall.args.includes("--permission-mode") && workerCall.args.includes("acceptEdits"),
   );
   assert.doesNotMatch(workerCall.prompt, /## やり直し/);
+  // 確定した stack.json に合うスタックパックの注意点を、出典つきで作業役に渡す（評価役には渡さない）
+  assert.match(
+    result.stdout,
+    /スタックの注意点: app\/\.okloom\/stack\.json のスタックに当てはまる注意点を 3 件渡します/,
+  );
+  assert.match(
+    workerCall.prompt,
+    /## スタックの注意点（スタックパック）[\s\S]*- \[typescript 7\.0\.2\] TypeScript 7 では[\s\S]*https:\/\/devblogs\.microsoft\.com\/typescript\/announcing-typescript-7-0\//,
+  );
+  assert.doesNotMatch(evaluatorCall.prompt, /## スタックの注意点/);
   assert.equal(evaluatorCall.env.OKLOOM_RUN_ID, undefined);
   // 費用と時間の上限（既定 $5・60 分）：残りを起動の上限とプロンプトで渡す
   assert.equal(argOf(workerCall, "--max-budget-usd"), "5");
@@ -358,6 +402,19 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.ok(summary.finishedAt !== null && summary.durationMs !== null && summary.durationMs >= 0);
   assert.equal(summary.projectDir, "app");
   assert.deepEqual(summary.base, { branch: "main", commit: baseCommit });
+  // 準備完了でなくても止めず、警告して記録する（M3 #95）
+  assert.match(
+    result.stderr,
+    /okloom run: 警告: プロジェクト app は準備完了ではありません（止めずに進みます。/,
+  );
+  assert.deepEqual(summary.readiness, {
+    ready: false,
+    report: null,
+    unmet: ["check", "e2e", "evalSet"],
+    reasons: [
+      ".okloom/readiness.json が見つからない（okloom init --commands --run で作る）。チェックと E2E が通るかを確かめていない",
+    ],
+  });
   assert.equal(summary.issue.number, 2);
   assert.equal(summary.attempts.length, 1);
   const [attempt] = summary.attempts;

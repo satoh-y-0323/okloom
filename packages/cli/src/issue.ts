@@ -128,6 +128,11 @@ export type WorkerPromptInput = {
   readonly previousFailures?: readonly PreviousFailure[];
   /** 費用と時間の残りを書いた節（budget.ts の formatBudgetSection）。省略時は書かない */
   readonly budget?: string;
+  /**
+   * スタックの版ごとの注意点の節（stack-pack.ts の formatStackNotesSection。docs/decisions.md「M3 #93」）。
+   * 省略時は書かない
+   */
+  readonly stackNotes?: string | undefined;
 };
 
 export type PreviousFailure = {
@@ -203,7 +208,7 @@ ${list(input.e2eCommands)}
 \`\`\`json
 ${JSON.stringify(issueData, null, 2)}
 \`\`\`
-${failures.length === 0 ? "" : retrySection(input.baseCommit, failures)}${input.budget === undefined ? "" : `\n${input.budget}`}
+${input.stackNotes === undefined ? "" : `\n${input.stackNotes}`}${failures.length === 0 ? "" : retrySection(input.baseCommit, failures)}${input.budget === undefined ? "" : `\n${input.budget}`}
 最後の応答は、決まった形の JSON で返してください。
 - summary: 何を変えたかと、完了条件をどう確かめたか（短く）
 - okloomReports: ${REPORT_INSTRUCTIONS}

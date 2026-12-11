@@ -1,0 +1,257 @@
+{
+  "version": 1,
+  "id": "node-typescript",
+  "title": "Node.js と TypeScript（Biome）",
+  "match": { "ecosystem": "node", "language": "typescript" },
+  "maxAgeDays": 180,
+  "settings": [
+    {
+      "id": "biome-schema",
+      "target": { "kind": "tool", "name": "biome", "range": ">=2.6.10 <3" },
+      "files": ["biome.json", "biome.jsonc"],
+      "format": "json",
+      "key": ["$schema"],
+      "value": "./node_modules/@biomejs/biome/configuration_schema.json",
+      "description": "インストールした Biome と同じ版のスキーマで、設定ファイルを検証する（Web の URL のスキーマは最新の版に合わせてあり、版がずれると Biome が警告する）",
+      "sources": [
+        {
+          "url": "https://biomejs.dev/reference/configuration/",
+          "title": "Biome: Configuration（$schema）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "biome-vcs-enabled",
+      "target": { "kind": "tool", "name": "biome", "range": ">=2.6.10 <3" },
+      "files": ["biome.json", "biome.jsonc"],
+      "format": "json",
+      "key": ["vcs", "enabled"],
+      "value": true,
+      "description": "git との連携を有効にする（既定は無効）。有効にするには vcs.clientKind も要る",
+      "sources": [
+        {
+          "url": "https://biomejs.dev/configuration/integrate-with-vcs/",
+          "title": "Biome: Integrate with your VCS",
+          "retrievedAt": "2026-12-11"
+        },
+        {
+          "url": "https://biomejs.dev/reference/configuration/",
+          "title": "Biome: Configuration（vcs.enabled）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "biome-vcs-client-kind",
+      "target": { "kind": "tool", "name": "biome", "range": ">=2.6.10 <3" },
+      "files": ["biome.json", "biome.jsonc"],
+      "format": "json",
+      "key": ["vcs", "clientKind"],
+      "value": "git",
+      "description": "連携する VCS を git にする（対応しているのは git だけ）",
+      "sources": [
+        {
+          "url": "https://biomejs.dev/configuration/integrate-with-vcs/",
+          "title": "Biome: Integrate with your VCS",
+          "retrievedAt": "2026-12-11"
+        },
+        {
+          "url": "https://biomejs.dev/reference/configuration/",
+          "title": "Biome: Configuration（vcs.clientKind）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "biome-vcs-use-ignore-file",
+      "target": { "kind": "tool", "name": "biome", "range": ">=2.6.10 <3" },
+      "files": ["biome.json", "biome.jsonc"],
+      "format": "json",
+      "key": ["vcs", "useIgnoreFile"],
+      "value": true,
+      "description": ".gitignore などの無視の設定に入っているファイル（生成物・依存）を、lint とフォーマットの対象から外す（既定は無効）",
+      "sources": [
+        {
+          "url": "https://biomejs.dev/configuration/integrate-with-vcs/",
+          "title": "Biome: Integrate with your VCS",
+          "retrievedAt": "2026-12-11"
+        },
+        {
+          "url": "https://biomejs.dev/reference/configuration/",
+          "title": "Biome: Configuration（vcs.useIgnoreFile）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "tsconfig-strip-types-target",
+      "target": { "kind": "language", "name": "typescript", "range": ">=5.8.0" },
+      "condition": "Node.js の型の除去で .ts を直接動かすとき",
+      "files": ["tsconfig.json"],
+      "format": "json",
+      "key": ["compilerOptions", "target"],
+      "value": "esnext",
+      "description": "Node.js の型の除去と合わせて使う設定（Node.js の文書が TypeScript 5.8 以上で勧めるもの）",
+      "sources": [
+        {
+          "url": "https://nodejs.org/api/typescript.html",
+          "title": "Node.js: Modules: TypeScript（Type stripping）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "tsconfig-strip-types-module",
+      "target": { "kind": "language", "name": "typescript", "range": ">=5.8.0" },
+      "condition": "Node.js の型の除去で .ts を直接動かすとき",
+      "files": ["tsconfig.json"],
+      "format": "json",
+      "key": ["compilerOptions", "module"],
+      "value": "nodenext",
+      "description": "Node.js の型の除去と合わせて使う設定（Node.js の文書が TypeScript 5.8 以上で勧めるもの）",
+      "sources": [
+        {
+          "url": "https://nodejs.org/api/typescript.html",
+          "title": "Node.js: Modules: TypeScript（Type stripping）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "tsconfig-strip-types-rewrite-extensions",
+      "target": { "kind": "language", "name": "typescript", "range": ">=5.8.0" },
+      "condition": "Node.js の型の除去で .ts を直接動かすとき",
+      "files": ["tsconfig.json"],
+      "format": "json",
+      "key": ["compilerOptions", "rewriteRelativeImportExtensions"],
+      "value": true,
+      "description": "Node.js の型の除去と合わせて使う設定（Node.js の文書が TypeScript 5.8 以上で勧めるもの）",
+      "sources": [
+        {
+          "url": "https://nodejs.org/api/typescript.html",
+          "title": "Node.js: Modules: TypeScript（Type stripping）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "tsconfig-strip-types-erasable-syntax-only",
+      "target": { "kind": "language", "name": "typescript", "range": ">=5.8.0" },
+      "condition": "Node.js の型の除去で .ts を直接動かすとき",
+      "files": ["tsconfig.json"],
+      "format": "json",
+      "key": ["compilerOptions", "erasableSyntaxOnly"],
+      "value": true,
+      "description": "Node.js が動かせない書き方（enum など、型を消すだけでは済まないもの）を型チェックで見つける",
+      "sources": [
+        {
+          "url": "https://nodejs.org/api/typescript.html",
+          "title": "Node.js: Modules: TypeScript（Type stripping）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "tsconfig-strip-types-verbatim-module-syntax",
+      "target": { "kind": "language", "name": "typescript", "range": ">=5.8.0" },
+      "condition": "Node.js の型の除去で .ts を直接動かすとき",
+      "files": ["tsconfig.json"],
+      "format": "json",
+      "key": ["compilerOptions", "verbatimModuleSyntax"],
+      "value": true,
+      "description": "型だけの import に type を付けることを型チェックで求める（付けないと Node.js では実行時のエラーになる）",
+      "sources": [
+        {
+          "url": "https://nodejs.org/api/typescript.html",
+          "title": "Node.js: Modules: TypeScript（Type stripping）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    }
+  ],
+  "notes": [
+    {
+      "id": "typescript-7-removed-options",
+      "target": { "kind": "language", "name": "typescript", "range": ">=7.0.0 <8" },
+      "text": "TypeScript 7 では、6.0 で非推奨になった設定と書き方がエラーになり、ignoreDeprecations でも逃げられない。target: es5、downlevelIteration、moduleResolution の node（node10）と classic（代わりに nodenext か bundler）、module の amd・umd・systemjs・none、baseUrl（paths をプロジェクトのルートからの相対に書き直す）、esModuleInterop と allowSyntheticDefaultImports の false、alwaysStrict の false は使えない。名前空間の宣言に module キーワードは使えず namespace と書く。import の asserts は with と書く。",
+      "sources": [
+        {
+          "url": "https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/",
+          "title": "Announcing TypeScript 7.0",
+          "retrievedAt": "2026-12-11"
+        },
+        {
+          "url": "https://www.typescriptlang.org/docs/handbook/release-notes/typescript-6-0.html",
+          "title": "TypeScript 6.0 release notes（Breaking Changes and Deprecations）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "typescript-6-new-defaults",
+      "target": { "kind": "language", "name": "typescript", "range": ">=6.0.0 <8" },
+      "text": "TypeScript 6.0 から（7 も同じ）既定値が変わった。strict は true、module は esnext、noUncheckedSideEffectImports は true、rootDir は tsconfig.json のあるディレクトリ、types は []（node_modules/@types を自動では読まない）。process や fs などが見つからないという型エラーは、types に必要なもの（例: \"types\": [\"node\"]）を並べれば直る。出力が dist/src/ の下にできるなら rootDir を書く（例: \"rootDir\": \"./src\"）。",
+      "sources": [
+        {
+          "url": "https://www.typescriptlang.org/docs/handbook/release-notes/typescript-6-0.html",
+          "title": "TypeScript 6.0 release notes（Simple Default Changes）",
+          "retrievedAt": "2026-12-11"
+        },
+        {
+          "url": "https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/",
+          "title": "Announcing TypeScript 7.0",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "typescript-7-0-no-api",
+      "target": { "kind": "language", "name": "typescript", "range": ">=7.0.0 <7.1.0" },
+      "text": "TypeScript 7.0 には、プログラムからコンパイラを使う API がない（7.1 で新しい API が出る見込み）。コンパイラの API を使う道具（typescript-eslint など）や、Vue・Svelte・Astro・MDX のような埋め込みの言語の道具は、まだ 7 で動かない。そうした道具のためには @typescript/typescript6（tsc6）を npm の別名で入れ、7 と並べて使う。",
+      "sources": [
+        {
+          "url": "https://devblogs.microsoft.com/typescript/announcing-typescript-7-0/",
+          "title": "Announcing TypeScript 7.0（Running Side-by-Side with TypeScript 6.0）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "node-type-stripping",
+      "target": { "kind": "runtime", "name": "node", "range": ">=22.18.0 <23 || >=23.6.0" },
+      "text": "Node.js は、型を消すだけで済む書き方の .ts ファイルをそのまま動かす（型チェックはしない）。enum、実行時のコードを持つ namespace、パラメータプロパティ、import = の別名は動かず（ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX）、デコレータは解析できない。型だけの import は import type と書く。import には拡張子が要る（./file.ts）。tsconfig.json は読まないので paths は効かない。node_modules の下の .ts は動かさない。",
+      "sources": [
+        {
+          "url": "https://nodejs.org/api/typescript.html",
+          "title": "Node.js: Modules: TypeScript（Type stripping）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "node-26-no-transform-types",
+      "target": { "kind": "runtime", "name": "node", "range": ">=26.0.0" },
+      "text": "Node.js 26 で --experimental-transform-types がなくなった。型を消すだけでは済まない書き方（enum など）を動かすなら、tsx などの別の道具を使うか、その書き方をやめる。",
+      "sources": [
+        {
+          "url": "https://nodejs.org/api/typescript.html",
+          "title": "Node.js: Modules: TypeScript（History・Full TypeScript support）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    },
+    {
+      "id": "biome-rules-preset",
+      "target": { "kind": "tool", "name": "biome", "range": ">=2.6.10 <3" },
+      "text": "Biome の linter.rules.recommended は非推奨で、次のメジャー版でなくなる。代わりに linter.rules.preset（\"recommended\"・\"all\"・\"none\"。既定は \"recommended\"）を使う。files.experimentalScannerIgnores も非推奨で、files.includes の !! で始まるパターンを使う。どちらも biome migrate で書き換えられる。",
+      "sources": [
+        {
+          "url": "https://biomejs.dev/reference/configuration/",
+          "title": "Biome: Configuration（linter.rules.preset・files.experimentalScannerIgnores）",
+          "retrievedAt": "2026-12-11"
+        }
+      ]
+    }
+  ]
+}

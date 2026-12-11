@@ -11,6 +11,7 @@ import {
   type ProjectCommands,
   sourceText,
 } from "./command-discovery.ts";
+import { evalSetSummary, readEvalSet } from "./eval-set.ts";
 import { addBaselineCommands } from "./init-baseline.ts";
 import {
   assessProject,
@@ -98,9 +99,9 @@ export function formatReport(report: ReadinessFile): string {
         lines.push(`         作ったファイル: ${result.evidence.join(", ")}`);
     }
     lines.push(
-      `  準備完了の条件: チェックが通る ${project.criteria.checkPasses ? "○" : "×"} / E2E が 1 本以上通る ${project.criteria.e2ePasses ? "○" : "×"} / 評価セット 未判定`,
+      `  準備完了の条件: チェックが通る ${project.criteria.checkPasses ? "○" : "×"} / E2E が 1 本以上通る ${project.criteria.e2ePasses ? "○" : "×"} / 評価セットがある ${project.criteria.evalSet ? "○" : "×"}`,
     );
-    const gaps = project.gaps.filter((g) => g.kind !== "eval-set-not-checked");
+    const gaps = project.gaps;
     if (gaps.length > 0) {
       lines.push("  足りないもの:");
       for (const gap of gaps) lines.push(`    - ${gap.message}`);
@@ -170,7 +171,10 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
         execute,
         progress: say,
       });
-      projects.push(assessProject(project, found, results, view));
+      // 評価セットも、コマンドと同じく取り出したコミットにあるものを数える
+      const evalSet = readEvalSet(projectAbs);
+      say(`  評価セット: ${evalSetSummary(evalSet)}\n`);
+      projects.push(assessProject(project, found, results, view, evalSet));
     }
   } finally {
     worktree.remove();
@@ -192,6 +196,8 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
   writeReadinessFile(options.root, report);
   say(`\n${formatReport(report)}`);
   if (options.json) output.stdout(`${JSON.stringify(report, null, 2)}\n`);
-  say(`${READINESS_FILE} に書きました。worktree は消しました。\n`);
+  say(
+    `${READINESS_FILE} に書きました。worktree は消しました。準備完了かどうかは okloom ready で判定できます。\n`,
+  );
   return 0;
 }
