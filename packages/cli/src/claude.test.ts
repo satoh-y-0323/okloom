@@ -3,7 +3,7 @@
  * 本物の claude は呼ばない。
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -12,7 +12,8 @@ import { buildArgs, type ClaudeOptions, parseOutput, runClaude } from "./claude.
 import type { FakeCall, FakeScript } from "./testing/fake-claude.ts";
 
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
-const root = mkdtempSync(join(tmpdir(), "okloom-claude-"));
+// 子プロセスの cwd は実体のパスで返るので、実体のパスにしておく（macOS の /var → /private/var、Windows の短い名前）
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-claude-")));
 after(() => rmSync(root, { recursive: true, force: true }));
 
 let counter = 0;

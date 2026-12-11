@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -88,6 +96,18 @@ describe("正規化", () => {
         rules: [{ pattern: "seed=\\d+", replacement: "seed=<n>" }],
       }),
       "seed=<n> seed=<n>\n",
+    );
+  });
+
+  test("リンク越しに渡したプロジェクトの、実体のパスも置き換える（macOS の /var → /private/var と同じ形）", () => {
+    const real = fixture("real-project", { "keep.txt": "" });
+    const link = join(workDir, "linked-project");
+    // Windows は管理者の権限なしで作れるジャンクションにする。ほかの OS では種類の指定は使われない
+    symlinkSync(real, link, "junction");
+    const realAbs = realpathSync.native(real);
+    assert.equal(
+      normalizeText(`in ${realAbs}\n`, { projectAbs: link, port: null, rules: [] }),
+      "in <project>\n",
     );
   });
 });
