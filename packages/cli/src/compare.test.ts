@@ -1,0 +1,291 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import {
+  type CompareResult,
+  compareResults,
+  decide,
+  fisherOneSided,
+  formatCompareTable,
+  harnessMismatches,
+  orderOf,
+  readComparableEvalResult,
+  type Side,
+} from "./compare.ts";
+import { EVAL_RESULT_FILE, type EvalResult, type EvalRunResult, summarizeEval } from "./eval.ts";
+import type { EvalCase } from "./eval-set.ts";
+import type { PreparedHarness } from "./harness.ts";
+
+const root = mkdtempSync(join(tmpdir(), "okloom-compare-"));
+after(() => rmSync(root, { recursive: true, force: true }));
+
+const close = (actual: number, expected: number): void =>
+  assert.ok(Math.abs(actual - expected) < 1e-9, `${actual} と ${expected} が違います`);
+
+test("Fisher の正確検定（片側）：3 回ずつで全部合う・全部合わないに分かれたら p = 0.05", () => {
+  close(fisherOneSided(0, 3, 3, 3, "up"), 1 / 20);
+  close(fisherOneSided(3, 3, 0, 3, "down"), 1 / 20);
+  // 向きが逆なら 1
+  close(fisherOneSided(3, 3, 0, 3, "up"), 1);
+  // 同じなら偶然の範囲
+  close(fisherOneSided(9, 9, 9, 9, "up"), 1);
+  close(fisherOneSided(5, 9, 5, 9, "down"), fisherOneSided(5, 9, 5, 9, "up"));
+  // 1 回ずつでは、全部入れ替わっても偶然と区別できない
+  close(fisherOneSided(0, 1, 1, 1, "up"), 1 / 2);
+  // 9 件の事例を 3 回ずつ：旧 21/27、新 27/27
+  assert.ok(fisherOneSided(21, 27, 27, 27, "up") < 0.05);
+  assert.ok(fisherOneSided(25, 27, 27, 27, "up") > 0.05);
+  close(fisherOneSided(0, 0, 0, 0, "up"), 1);
+});
+
+test("回ごとに順番を入れ替える：旧→新、新→旧、旧→新", () => {
+  assert.deepEqual(orderOf(3), [
+    ["old", "new"],
+    ["new", "old"],
+    ["old", "new"],
+  ]);
+  assert.deepEqual(orderOf(1), [["old", "new"]]);
+});
+
+const evalCase = (id: string): EvalCase => ({
+  version: 1,
+  id,
+  title: `事例 ${id}`,
+  base: "a".repeat(40),
+  expect: "solved",
+  checks: [],
+  tags: [],
+  body: "本文",
+});
+
+function runOf(caseId: string, matched: boolean, costUsd = 1): EvalRunResult {
+  return {
+    caseId,
+    round: 1,
+    expect: "solved",
+    runId: `${caseId}-run`,
+    runDir: `/runs/${caseId}`,
+    runRecord: `/runs/${caseId}/run.json`,
+    status: matched ? "passed" : "needs_human",
+    outcome: matched ? "solved" : "escalated",
+    reason: matched ? null : "人に回った",
+    outcomeMatches: matched,
+    checks: [],
+    checksPassed: true,
+    matched,
+    approval: null,
+    costUsd,
+    gradingCostUsd: null,
+    durationMs: 60_000,
+    attempts: 1,
+    inspections: [],
+    headCommit: null,
+  };
+}
+
+const commitOf: Record<Side, string> = { old: "1".repeat(40), new: "2".repeat(40) };
+
+/** 1 回分の採点の結果。matched は事例ごとに合ったか */
+function evalResult(side: Side, round: number, matched: Record<string, boolean>, cost = 1) {
+  return summarizeEval({
+    evalId: `${side}-${round}`,
+    repoRoot: "/repo",
+    projectDir: "app",
+    harness: {
+      okloomVersion: "0.0.0",
+      commit: commitOf[side],
+      dirty: false,
+      source: "snapshot",
+      pluginDir: `/h/${commitOf[side]}/plugin`,
+    },
+    startedAt: "2026-12-11T00:00:00.000Z",
+    finishedAt: "2026-12-11T00:10:00.000Z",
+    repeat: 1,
+    cases: Object.keys(matched).map(evalCase),
+    runs: Object.entries(matched).map(([id, m]) => runOf(id, m, cost)),
+  });
+}
+
+function compare(results: Record<Side, EvalResult[]>, repeat: number): CompareResult {
+  return compareResults({
+    compareId: "C",
+    repoRoot: "/repo",
+    projectDir: "app",
+    harnessRepo: "/okloom",
+    startedAt: "2026-12-11T00:00:00.000Z",
+    finishedAt: "2026-12-11T01:00:00.000Z",
+    repeat,
+    order: orderOf(repeat),
+    harness: {
+      old: { ref: "main", commit: commitOf.old, okloomVersion: "0.0.0" },
+      new: { ref: "feature", commit: commitOf.new, okloomVersion: "0.0.0" },
+    },
+    results,
+  });
+}
+
+const rounds = (
+  side: Side,
+  repeat: number,
+  matched: (round: number) => Record<string, boolean>,
+  cost = 1,
+) => Array.from({ length: repeat }, (_, i) => evalResult(side, i + 1, matched(i + 1), cost));
+
+test("差が出ない：新旧とも全部合えば回帰も改善もなく、点数からは決められない", () => {
+  const all = () => ({ a: true, b: true, c: true });
+  const result = compare({ old: rounds("old", 3, all), new: rounds("new", 3, all, 0.8) }, 3);
+  assert.deepEqual(result.regressions, []);
+  assert.deepEqual(result.improvements, []);
+  assert.equal(result.old.matched, 9);
+  assert.equal(result.new.matched, 9);
+  assert.deepEqual(result.old.evalIds, ["old-1", "old-2", "old-3"]);
+  close(result.new.meanCostUsd, 0.8);
+  assert.equal(result.verdict.decision, "inconclusive");
+  assert.match(result.verdict.reasons.join("\n"), /点数は同じ/);
+  assert.match(result.verdict.reasons.join("\n"), /旧 \$1\.00、新 \$0\.80（-\$0\.20）/);
+  assert.equal(
+    result.cases.every((c) => c.change === "same" && c.pValue === 1),
+    true,
+  );
+});
+
+test("差が出る（改善）：回帰がなく、点数が上がり、偶然とは言いにくければ採用してよい", () => {
+  // 旧は b と c が 3 回とも合わない。新は全部合う：旧 3/9、新 9/9
+  const result = compare(
+    {
+      old: rounds("old", 3, () => ({ a: true, b: false, c: false })),
+      new: rounds("new", 3, () => ({ a: true, b: true, c: true })),
+    },
+    3,
+  );
+  assert.deepEqual(result.regressions, []);
+  assert.deepEqual(result.improvements, ["b", "c"]);
+  assert.ok(result.significance.pValueUp < 0.05);
+  assert.equal(result.significance.enoughRepeat, true);
+  assert.equal(result.verdict.decision, "adopt");
+  const b = result.cases.find((c) => c.id === "b");
+  close(b?.pValue ?? 0, 1 / 20);
+  assert.deepEqual(b?.old.outcomes, { solved: 0, escalated: 3, aborted: 0 });
+});
+
+test("差が出る（回帰）：旧では合い、新では合わない回が増えた事例があれば採用しない方がよい", () => {
+  const result = compare(
+    {
+      old: rounds("old", 3, () => ({ a: true, b: false, c: true })),
+      // 新は b を直したが、a が 1 回合わなくなった
+      new: rounds("new", 3, (round) => ({ a: round !== 2, b: true, c: true })),
+    },
+    3,
+  );
+  assert.deepEqual(result.regressions, ["a"]);
+  assert.deepEqual(result.improvements, ["b"]);
+  assert.equal(result.verdict.decision, "reject");
+  assert.match(result.verdict.reasons[0] ?? "", /回帰があります.*a/);
+  const table = formatCompareTable(result);
+  assert.match(table, /判定: \*\*採用しない方がよい\*\*/);
+  assert.match(
+    table,
+    /- a（事例 a）: 旧 3\/3（100%） → 新 2\/3（67%）（p = 0\.500。偶然の範囲かもしれない）/,
+  );
+  assert.match(table, /\| b \| solved \| 0\/3（0%） \| 3\/3（100%） \| 改善 \| 0\.050 \|/);
+  assert.match(table, /旧→新、新→旧、旧→新/);
+});
+
+test("点数が上がっても、回数が足りないか偶然の範囲なら決められない", () => {
+  const once = compare(
+    {
+      old: rounds("old", 1, () => ({ a: true, b: false })),
+      new: rounds("new", 1, () => ({ a: true, b: true })),
+    },
+    1,
+  );
+  assert.equal(once.significance.enoughRepeat, false);
+  assert.equal(once.verdict.decision, "inconclusive");
+  assert.match(once.verdict.reasons[0] ?? "", /3 回以上動かしていない/);
+
+  const noisy = compare(
+    {
+      old: rounds("old", 3, (round) => ({ a: true, b: round !== 1 })),
+      new: rounds("new", 3, () => ({ a: true, b: true })),
+    },
+    3,
+  );
+  assert.equal(noisy.verdict.decision, "inconclusive");
+  assert.match(noisy.verdict.reasons[0] ?? "", /偶然の範囲かもしれない/);
+});
+
+test("判定：回帰がなくても点数が下がれば採用しない。途中で止まった回は注意として書く", () => {
+  const side = (matched: number, aborted = 0) => ({
+    matched,
+    runs: 6,
+    rate: matched / 6,
+    aborted,
+    meanCostUsd: 0,
+  });
+  const down = decide({
+    old: side(6),
+    new: side(5, 1),
+    regressions: [],
+    pValueUp: 1,
+    pValueDown: 0.5,
+    enoughRepeat: true,
+  });
+  assert.equal(down.decision, "reject");
+  assert.match(down.reasons.join("\n"), /新の点数が旧より低い/);
+  assert.match(down.reasons.join("\n"), /途中で止まった回があります（旧 0 回・新 1 回）/);
+});
+
+test("比べている間に評価セットの事例が変わったら比べない", () => {
+  assert.throws(
+    () =>
+      compare(
+        {
+          old: [evalResult("old", 1, { a: true })],
+          new: [evalResult("new", 1, { a: true, b: true })],
+        },
+        1,
+      ),
+    /評価セットが変わりました/,
+  );
+});
+
+test("採点の結果が、用意したハーネスで動いたかを確かめる", () => {
+  const harness: PreparedHarness = {
+    ref: "main",
+    commit: commitOf.old,
+    dir: `/h/${commitOf.old}`,
+    entry: `/h/${commitOf.old}/packages/cli/src/okloom.ts`,
+    pluginDir: `/h/${commitOf.old}/plugin`,
+    okloomVersion: "0.0.0",
+    reused: false,
+  };
+  const ok = evalResult("old", 1, { a: true });
+  assert.deepEqual(harnessMismatches(ok, harness), []);
+  const wrong = {
+    ...ok,
+    harness: {
+      ...ok.harness,
+      source: "checkout" as const,
+      commit: "9".repeat(40),
+      pluginDir: null,
+    },
+  };
+  assert.deepEqual(harnessMismatches(wrong, harness), [
+    "ハーネスの場所が checkout",
+    `ハーネスのコミットが ${"9".repeat(40)}`,
+    "プラグインが 入っているもの",
+  ]);
+});
+
+test("比べられる採点の結果は版 3 以上", () => {
+  const dir = join(root, "r");
+  mkdirSync(dir);
+  const result = evalResult("old", 1, { a: true });
+  writeFileSync(join(dir, EVAL_RESULT_FILE), JSON.stringify(result));
+  assert.deepEqual(readComparableEvalResult(dir), result);
+  writeFileSync(join(dir, EVAL_RESULT_FILE), JSON.stringify({ ...result, version: 2 }));
+  assert.throws(() => readComparableEvalResult(dir), /版 3 以上/);
+  assert.throws(() => readComparableEvalResult(join(root, "none")), /がありません/);
+});

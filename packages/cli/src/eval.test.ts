@@ -92,7 +92,13 @@ const summary = () =>
     evalId: "E",
     repoRoot: "/repo",
     projectDir: "app",
-    harness: { okloomVersion: "0.0.0", commit: "c".repeat(40), dirty: false },
+    harness: {
+      okloomVersion: "0.0.0",
+      commit: "c".repeat(40),
+      dirty: false,
+      source: "checkout",
+      pluginDir: null,
+    },
     startedAt: "2026-12-11T00:00:00.000Z",
     finishedAt: "2026-12-11T00:10:00.000Z",
     repeat: 2,
@@ -133,7 +139,7 @@ const summary = () =>
 
 test("点数は全回のうち合った回の割合。費用・時間・試行は点数に混ぜずに並べる。タグごと・事例ごとにも出す", () => {
   const result = summary();
-  assert.equal(result.version, 2);
+  assert.equal(result.version, 3);
   assert.equal(result.durationMs, 600_000);
   assert.deepEqual(result.score, { matched: 2, runs: 4, rate: 0.5, aborted: 1 });
   assert.deepEqual(result.cost, {
@@ -188,8 +194,8 @@ test("readEvalResult は版を確かめて result.json を読む", () => {
   const result = summary();
   writeFileSync(join(dir, EVAL_RESULT_FILE), JSON.stringify(result));
   assert.deepEqual(readEvalResult(dir), result);
-  writeFileSync(join(dir, EVAL_RESULT_FILE), JSON.stringify({ ...result, version: 1 }));
-  assert.throws(() => readEvalResult(dir), /版 2 の採点の結果ではありません/);
+  writeFileSync(join(dir, EVAL_RESULT_FILE), JSON.stringify({ ...result, version: 2 }));
+  assert.throws(() => readEvalResult(dir), /版 3 の採点の結果ではありません/);
   assert.throws(() => readEvalResult(join(root, "none")), /がありません/);
 });
 
@@ -206,7 +212,13 @@ test("トレースの検査の結果を、役と観点ごとにすべての実�
     evalId: "E",
     repoRoot: "/repo",
     projectDir: ".",
-    harness: { okloomVersion: "0.0.0", commit: "c".repeat(40), dirty: false },
+    harness: {
+      okloomVersion: "0.0.0",
+      commit: "c".repeat(40),
+      dirty: false,
+      source: "checkout",
+      pluginDir: null,
+    },
     startedAt: "2026-12-11T00:00:00.000Z",
     finishedAt: "2026-12-11T00:10:00.000Z",
     repeat: 1,

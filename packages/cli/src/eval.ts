@@ -9,7 +9,7 @@
  * - 点数は「合った回の割合」。合った回は、結末が expect と合い、checks に落ちたもの・判定できなかったものがない回。
  *   費用・時間・試行は点数に混ぜず、並べて出す。途中で止まった回（claude が動かない・ランナーの失敗）は
  *   合わなかった回に数え、件数を別に出す
- * - 置き場所は `<git の共通ディレクトリ>/okloom/evals/<採点 ID>/`。`result.json`（版 1。形はこのファイルの
+ * - 置き場所は `<git の共通ディレクトリ>/okloom/evals/<採点 ID>/`。`result.json`（版は EVAL_RESULT_VERSION。形はこのファイルの
  *   EvalResult）と `result.md`（人が読む表）、`runs/<実行 ID>/` に実行ごとの run.json と記録（hook の記録も同じ場所）
  */
 import { spawn, spawnSync } from "node:child_process";
@@ -30,6 +30,7 @@ import {
 } from "./eval-set.ts";
 import { evaluate } from "./evaluator.ts";
 import { DEFAULT_COMMAND_TIMEOUT_MS, executeCommand } from "./gate.ts";
+import { describeRunningHarness, type RunningHarness } from "./harness.ts";
 import { type IssueSections, parseIssueBody } from "./issue.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import {
@@ -57,8 +58,8 @@ import {
   tallyInspections,
 } from "./trace-inspection.ts";
 
-/** result.json の版。形を変えたら上げ、decisions.md に書く */
-export const EVAL_RESULT_VERSION = 2;
+/** result.json の版。形を変えたら上げ、decisions.md に書く（3：ハーネスを、動いている CLI の場所から記録する。M4 #119） */
+export const EVAL_RESULT_VERSION = 3;
 export const EVAL_RESULT_FILE = "result.json";
 export const EVAL_TABLE_FILE = "result.md";
 /** 1 回の実行の、正解の確かめ方の記録の置き場所（実行記録のディレクトリの下） */
@@ -175,12 +176,11 @@ export type EvalResult = {
   readonly evalId: string;
   readonly repoRoot: string;
   readonly projectDir: string;
-  /** 採点したハーネス：Okloom の版と、評価セットを読んだリポジトリの HEAD（とコミットしていない変更があるか） */
-  readonly harness: {
-    readonly okloomVersion: string;
-    readonly commit: string;
-    readonly dirty: boolean;
-  };
+  /**
+   * 採点したハーネス：動いている CLI の版とコミット、どこから動いているか、読ませたプラグイン（harness.ts の
+   * describeRunningHarness。版 3 から。版 2 までは評価セットを読んだリポジトリの HEAD を書いていた）
+   */
+  readonly harness: RunningHarness;
   readonly startedAt: string;
   readonly finishedAt: string;
   readonly durationMs: number;
@@ -370,6 +370,12 @@ export function summarizeEval(input: {
   };
 }
 
+const HARNESS_SOURCE_LABELS: Readonly<Record<RunningHarness["source"], string>> = {
+  snapshot: "コミットから取り出した固定の場所",
+  checkout: "Okloom のチェックアウト",
+  unknown: "場所から決められない",
+};
+
 const usd = (value: number): string => `$${value.toFixed(2)}`;
 const percent = (score: EvalScore): string =>
   `${score.matched}/${score.runs}（${score.runs === 0 ? "-" : `${Math.round(score.rate * 100)}%`}）`;
@@ -390,7 +396,7 @@ export function formatEvalTable(result: EvalResult): string {
     `# 評価セットの採点 ${result.evalId}`,
     "",
     `- プロジェクト: ${result.projectDir}（${result.repoRoot}）`,
-    `- ハーネス: okloom ${result.harness.okloomVersion}、コミット ${result.harness.commit.slice(0, 12)}${result.harness.dirty ? "（コミットしていない変更あり）" : ""}`,
+    `- ハーネス: okloom ${result.harness.okloomVersion}、コミット ${result.harness.commit.slice(0, 12)}${result.harness.dirty ? "（コミットしていない変更あり）" : ""}（${HARNESS_SOURCE_LABELS[result.harness.source]}。プラグイン: ${result.harness.pluginDir ?? "入っているもの"}）`,
     `- 点数: ${percent(score)}。1 つの事例を ${result.repeat} 回動かした。途中で止まった回: ${score.aborted}`,
     `- 費用: ${usd(cost.totalUsd)}（実行 ${usd(cost.runUsd)}・criterion の判定 ${usd(cost.gradingUsd)}）、1 回あたり ${usd(cost.meanUsd)}`,
     `- 時間: ${minutes(cost.durationMs)}（1 回あたり ${minutes(cost.meanDurationMs)}）。試行: 計 ${cost.attempts} 回（1 回あたり ${cost.meanAttempts.toFixed(1)}）`,
@@ -979,18 +985,6 @@ function gitRaw(args: readonly string[], cwd: string): string {
   return result.stdout;
 }
 
-function readOwnVersion(): string {
-  const value: unknown = JSON.parse(
-    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
-  );
-  return typeof value === "object" &&
-    value !== null &&
-    "version" in value &&
-    typeof value.version === "string"
-    ? value.version
-    : "unknown";
-}
-
 type EvalOptions = {
   readonly project: string | undefined;
   readonly cases: readonly string[];
@@ -1033,11 +1027,7 @@ async function execute(
   const evalDir = join(evalsDirOf(repoRoot), evalId);
   const runsDir = evalRunsDirOf(repoRoot, evalId);
   mkdirSync(runsDir, { recursive: true });
-  const harness = {
-    okloomVersion: readOwnVersion(),
-    commit: git(["rev-parse", "HEAD"], repoRoot),
-    dirty: git(["status", "--porcelain"], repoRoot) !== "",
-  };
+  const harness = describeRunningHarness(env);
   const startedAt = new Date().toISOString();
   const progress: Output = options.json ? { stdout: output.stderr, stderr: output.stderr } : output;
   progress.stdout(
