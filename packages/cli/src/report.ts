@@ -27,17 +27,17 @@ const FEEDBACK_MAX_CHARS = 6_000;
 const COMMITS_SHOWN = 30;
 
 /** 中身に含まれる ` の並びより長いフェンスで囲む */
-function fence(text: string, info = "text"): string {
+export function fence(text: string, info = "text"): string {
   const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((match) => match[0].length));
   const mark = "`".repeat(longest + 1);
   return `${mark}${info}\n${text.replace(/\n$/, "")}\n${mark}`;
 }
 
-function clip(text: string, max: number): string {
+export function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}\n…（以下省略）` : text;
 }
 
-function cell(text: string): string {
+export function cell(text: string): string {
   return text.replaceAll("|", "\\|").replace(/\r?\n/g, " ");
 }
 

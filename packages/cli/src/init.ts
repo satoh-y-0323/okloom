@@ -13,10 +13,13 @@
  * 6. `okloom init --baseline`：既存アプリの現在の動作を記録する入力と、動かす計画を示す。`--run` を付けたときだけ、
  *    一時的な worktree で記録し、プロジェクトごとの `.okloom/baseline.json` に書く（init-baseline.ts・baseline.ts。
  *    docs/decisions.md「M3 #92」）
+ * 7. `okloom init --project-layer`：プロジェクト層（CLAUDE.md・verify スキル）と `.okloom/config.json` を作る計画を
+ *    示す。`--run` を付けたときだけ、一時的な worktree に作業ブランチを作ってコミットし、push して PR を作る
+ *    （init-project-layer.ts・project-layer.ts。docs/decisions.md「M3 #94」）
  *
  * すでにファイルがあれば上書きせず、いま検出した結果との違いを表示する（`--force` で作り直す）。
- * 書くのは `.okloom/stack.json`・`.okloom/readiness.json` と、プロジェクトごとの `.okloom/baseline.json` だけで、
- * コミット・ブランチ・PR は作らない。
+ * 手元に書くのは `.okloom/stack.json`・`.okloom/readiness.json` と、プロジェクトごとの `.okloom/baseline.json` だけで、
+ * コミット・ブランチ・PR を作るのは `--project-layer --run` だけ（手元の作業ツリーとブランチは変えない）。
  */
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -26,6 +29,7 @@ import type { Output } from "./cli.ts";
 import { baselineInitCommand } from "./init-baseline.ts";
 import { commandsCommand } from "./init-commands.ts";
 import { packsCommand } from "./init-packs.ts";
+import { projectLayerCommand } from "./init-project-layer.ts";
 import { DEFAULT_RUNS, DEFAULT_TIMEOUT_SECONDS, READINESS_FILE } from "./readiness.ts";
 import {
   conflictsOf,
@@ -48,7 +52,7 @@ export const INIT_HELP = `使い方: okloom init [オプション]
 リポジトリから、プロジェクトごとに言語・版・フレームワーク・DB・パッケージマネージャ・ツールを
 検出し、根拠（どのファイルのどの記述か）と一緒に表示して ${STACK_FILE} に書き出す。
 見つからないものは「不明」、根拠どうしが食い違うものは「食い違い」と示し、推測で埋めない。
-書くのはこのファイルだけで、コミット・ブランチ・PR は作らない。
+書くのはこのファイルだけで、コミット・ブランチ・PR は作らない（作るのは --project-layer --run だけ）。
 
 確認の流れ:
   1. okloom init で検出し、${STACK_FILE} を作る（未確認）
@@ -61,6 +65,9 @@ export const INIT_HELP = `使い方: okloom init [オプション]
      注意点を、出典（公式のページの URL と取得日）と一緒に表示する（何も書かない）
   6. okloom init --baseline で、現在の動作を記録する入力と理由を表示する（まだ動かさない）。
      見て問題なければ okloom init --baseline --run で記録する
+  7. okloom init --project-layer で、プロジェクト層（CLAUDE.md・verify スキル）と .okloom/config.json を
+     どう作り、どこに置くかの計画を表示する（何も書かない）。見て問題なければ
+     okloom init --project-layer --run で生成し、作業ブランチにコミットして PR を作る
 すでに ${STACK_FILE} があれば上書きせず、いま検出した結果との違いを表示する。
 
 コマンドの発見と準備の状況（--commands）:
@@ -89,6 +96,15 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   利用者が足した入力（"source": "manual"）と正規化の規則（normalize）は、記録し直しても残す。
   記録したプロジェクトは、${READINESS_FILE} の設定の案の check に okloom baseline を足す。
 
+プロジェクト層と設定（--project-layer）:
+  材料は、確定した ${STACK_FILE}・${READINESS_FILE}・あればプロジェクトごとの ${BASELINE_FILE}・同梱の
+  スタックパック。設定（.okloom/config.json）と、CLAUDE.md のスタック・起動方法・コマンドの節、verify スキルの
+  動かし方は決定論で作る。CLAUDE.md の概要と地図、verify スキル（.claude/skills/verify/SKILL.md）の E2E の
+  観点は、claude（読み取りだけ）が決まった形の JSON で書き、形（地図の場所が実在するかなど）を確かめてから使う。
+  --run を付けると、origin のベースのブランチから一時的な worktree に作業ブランチを作ってコミットし、push して
+  PR を作る（okloom:needs-review を付け、自動マージしない）。手元の作業ツリーとブランチは変えない。
+  既存の CLAUDE.md・verify スキル・設定は書き換えず、案を .okloom/proposals/ の下に置き、差分を PR に載せる。
+
 終了コード: 0 = 書いた・確定した・違いを表示した・計画を表示した・動かして報告した、1 = 失敗した
 （確定では、食い違いが残っているときも）
 
@@ -105,7 +121,12 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   --packs        スタックパックの推奨設定の案と注意点を表示する（${STACK_FILE} の確定が要る）
   --baseline     現在の動作を記録する入力と、動かす計画を表示する（${STACK_FILE} の確定と
                  ${READINESS_FILE} が要る）
-  --run          --commands・--baseline の計画どおりに、一時的な worktree で動かす
+  --project-layer
+                 プロジェクト層と設定を作る計画を表示する（${STACK_FILE} の確定と ${READINESS_FILE} が要る）
+  --base <branch>
+                 --project-layer の PR のベース（既定は origin の既定のブランチ）
+  --repo <o/r>   --project-layer の PR を作るリポジトリ（既定は gh が origin から決める）
+  --run          --commands・--baseline・--project-layer の計画どおりに、一時的な worktree で動かす
   --runs <回数>  check と E2E（--baseline では入力）を動かす回数（既定は ${DEFAULT_RUNS}）
   --timeout <秒> 1 回のコマンドの時間の上限（既定は ${DEFAULT_TIMEOUT_SECONDS}。--baseline では 1 つの
                  入力の上限で、既定は ${DEFAULT_CASE_TIMEOUT_SECONDS}）
@@ -223,6 +244,9 @@ export function initCommand(
     commands?: boolean;
     baseline?: boolean;
     packs?: boolean;
+    "project-layer"?: boolean;
+    base?: string;
+    repo?: string;
     run?: boolean;
     runs?: string;
     timeout?: string;
@@ -240,6 +264,9 @@ export function initCommand(
         commands: { type: "boolean" },
         baseline: { type: "boolean" },
         packs: { type: "boolean" },
+        "project-layer": { type: "boolean" },
+        base: { type: "string" },
+        repo: { type: "string" },
         run: { type: "boolean" },
         runs: { type: "string" },
         timeout: { type: "string" },
@@ -263,11 +290,38 @@ export function initCommand(
     output.stderr(`okloom init: ディレクトリがありません: ${root}\n`);
     return 1;
   }
+  const layer = values["project-layer"] === true;
+  if ((values.base !== undefined || values.repo !== undefined) && !layer) {
+    output.stderr("okloom init: --base・--repo は --project-layer と一緒に使ってください\n");
+    return 1;
+  }
+  if (layer) {
+    if (
+      values.commands === true ||
+      values.baseline === true ||
+      values.packs === true ||
+      values.confirm === true ||
+      values.force === true ||
+      values["dry-run"] === true ||
+      values.json === true ||
+      values.runs !== undefined ||
+      values.timeout !== undefined
+    ) {
+      output.stderr(
+        "okloom init: --project-layer は --run・--base・--repo のほかのオプションと一緒に使えません\n",
+      );
+      return 1;
+    }
+    return projectLayerCommand(
+      { root, run: values.run === true, base: values.base, repo: values.repo, now },
+      output,
+    );
+  }
   const commandOnly =
     values.run === true || values.runs !== undefined || values.timeout !== undefined;
   if (commandOnly && values.commands !== true && values.baseline !== true) {
     output.stderr(
-      "okloom init: --run・--runs・--timeout は --commands か --baseline と一緒に使ってください\n",
+      "okloom init: --run・--runs・--timeout は --commands・--baseline・--project-layer と一緒に使ってください\n",
     );
     return 1;
   }
