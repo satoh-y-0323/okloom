@@ -1,0 +1,1132 @@
+/**
+ * `okloom eval`：評価セット（eval-set.ts。`.okloom/evals/<事例の ID>/`）の事例を、ベースのコミットから
+ * `okloom run` と同じ流れ（作業役 → 検証ゲート ①② → 評価役 ③ → 承認判定）で解かせて採点する
+ * （docs/decisions.md「M4 #116」、docs/architecture.md 10 章）。
+ *
+ * - 流れは run.ts の試行のループ（attemptLoop）をそのまま使い、出口（Outlet）だけを差し替える。GitHub には
+ *   何も作らない（Issue・PR・ラベル・コメント・push・マージ）。Issue の題名と本文は `case.json` と `issue.md` から渡す
+ * - 1 回の実行ごとに、結末が `expect` と合うか・`checks` が通るか・費用と時間と試行の回数・run.json の場所を記録する
+ * - 点数は「合った回の割合」。合った回は、結末が expect と合い、checks に落ちたもの・判定できなかったものがない回。
+ *   費用・時間・試行は点数に混ぜず、並べて出す。途中で止まった回（claude が動かない・ランナーの失敗）は
+ *   合わなかった回に数え、件数を別に出す
+ * - 置き場所は `<git の共通ディレクトリ>/okloom/evals/<採点 ID>/`。`result.json`（版 1。形はこのファイルの
+ *   EvalResult）と `result.md`（人が読む表）、`runs/<実行 ID>/` に実行ごとの run.json と記録（hook の記録も同じ場所）
+ */
+import { spawn, spawnSync } from "node:child_process";
+import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { Budget } from "./budget.ts";
+import { killTree } from "./claude.ts";
+import type { Output } from "./cli.ts";
+import { ConfigError, type OkloomConfig, readConfigAtRef } from "./config.ts";
+import {
+  EVAL_DIR,
+  type EvalCase,
+  type EvalCheck,
+  type EvalExpect,
+  evalSetProblems,
+  readEvalSet,
+} from "./eval-set.ts";
+import { evaluate } from "./evaluator.ts";
+import { DEFAULT_COMMAND_TIMEOUT_MS, executeCommand } from "./gate.ts";
+import { type IssueSections, parseIssueBody } from "./issue.ts";
+import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
+import {
+  evalRunsDirOf,
+  evalsDirOf,
+  RUN_RECORD_FILE,
+  RUN_RECORD_VERSION,
+  type RunStatus,
+  totalCostUsd,
+} from "./records.ts";
+import {
+  attemptLoop,
+  environmentFailureReason,
+  finishOf,
+  judgePassed,
+  newRunId,
+  type PassedResult,
+  RunLog,
+  repoStateDir,
+} from "./run.ts";
+import { stackNotesAtRef } from "./stack-pack.ts";
+
+/** result.json の版。形を変えたら上げ、decisions.md に書く */
+export const EVAL_RESULT_VERSION = 1;
+export const EVAL_RESULT_FILE = "result.json";
+export const EVAL_TABLE_FILE = "result.md";
+/** 1 回の実行の、正解の確かめ方の記録の置き場所（実行記録のディレクトリの下） */
+export const EVAL_CHECKS_DIR = "checks";
+/** 1 回の実行の、ベースから最後のコミットまでの差分（実行記録のディレクトリの下） */
+export const EVAL_DIFF_FILE = "diff.patch";
+/** criterion を判定する評価役の出力先（実行記録のディレクトリの下） */
+export const EVAL_GRADING_DIR = "grading";
+
+/**
+ * 1 回の実行の結末。solved：検証に合格した（承認判定は別に記録する）。escalated：人に回った。
+ * aborted：途中で止まった（claude が環境のせいで動かない・ランナーの失敗・事例を始められない）
+ */
+export const EVAL_OUTCOMES = ["solved", "escalated", "aborted"] as const;
+export type EvalOutcome = (typeof EVAL_OUTCOMES)[number];
+
+/**
+ * 正解の確かめ方 1 つの結果。passed・failed は判定した。skipped は判定しなかった（検証に合格しなかったので
+ * criterion を判定しない・途中で止まった）。error は判定できなかった（コマンドを動かせない・評価役が判定できない）
+ */
+export const CHECK_STATUSES = ["passed", "failed", "skipped", "error"] as const;
+export type CheckStatus = (typeof CHECK_STATUSES)[number];
+
+export type CheckResult = {
+  /** 事例の checks の添字（0 から） */
+  readonly index: number;
+  readonly kind: EvalCheck["kind"];
+  readonly status: CheckStatus;
+  /** 人が読む理由 */
+  readonly detail: string;
+  /** 記録のファイル（実行記録のディレクトリからの相対パス）。なければ null */
+  readonly log: string | null;
+};
+
+/** 1 回の実行の採点 */
+export type EvalRunResult = {
+  readonly caseId: string;
+  readonly round: number;
+  readonly expect: EvalExpect;
+  readonly runId: string;
+  /** 実行記録のディレクトリ（絶対パス） */
+  readonly runDir: string;
+  /** run.json（絶対パス）。事例を始められずに書けなかったら null */
+  readonly runRecord: string | null;
+  /** run.json の結末。書けなかったら failed */
+  readonly status: Exclude<RunStatus, "running" | "pr_created">;
+  readonly outcome: EvalOutcome;
+  /** 結末の理由（人に回した理由・止まった理由）。合格なら null */
+  readonly reason: string | null;
+  readonly outcomeMatches: boolean;
+  readonly checks: readonly CheckResult[];
+  /** checks に failed も error もない */
+  readonly checksPassed: boolean;
+  /** 点数に数える：結末が expect と合い、checks に落ちたもの・判定できなかったものがない */
+  readonly matched: boolean;
+  /** 承認判定。検証に合格しなければ null */
+  readonly approval: { readonly autoMerge: boolean; readonly rules: readonly string[] } | null;
+  /** 作業役と評価役の費用（USD）。claude が返さなかった分は 0 */
+  readonly costUsd: number;
+  /** criterion を判定した評価役の費用（USD）。判定しなければ null */
+  readonly gradingCostUsd: number | null;
+  readonly durationMs: number;
+  readonly attempts: number;
+  /** 最後のコミット。worktree を作れなければ null */
+  readonly headCommit: string | null;
+};
+
+/** 点数（合った回の割合） */
+export type EvalScore = {
+  readonly matched: number;
+  readonly runs: number;
+  /** matched / runs。実行がなければ 0 */
+  readonly rate: number;
+};
+
+export type EvalCaseSummary = EvalScore & {
+  readonly id: string;
+  readonly title: string;
+  readonly expect: EvalExpect;
+  readonly tags: readonly string[];
+  /** 結末ごとの回数 */
+  readonly outcomes: Readonly<Record<EvalOutcome, number>>;
+  readonly costUsd: number;
+  readonly durationMs: number;
+  readonly attempts: number;
+};
+
+export type EvalCost = {
+  /** 実行（作業役と評価役）と採点（criterion の判定）の合計 */
+  readonly totalUsd: number;
+  readonly runUsd: number;
+  readonly gradingUsd: number;
+  /** 1 回あたり（totalUsd / 回数） */
+  readonly meanUsd: number;
+  readonly durationMs: number;
+  readonly meanDurationMs: number;
+  readonly attempts: number;
+  readonly meanAttempts: number;
+};
+
+/** result.json の中身 */
+export type EvalResult = {
+  readonly version: typeof EVAL_RESULT_VERSION;
+  readonly evalId: string;
+  readonly repoRoot: string;
+  readonly projectDir: string;
+  /** 採点したハーネス：Okloom の版と、評価セットを読んだリポジトリの HEAD（とコミットしていない変更があるか） */
+  readonly harness: {
+    readonly okloomVersion: string;
+    readonly commit: string;
+    readonly dirty: boolean;
+  };
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  readonly durationMs: number;
+  /** 1 つの事例を動かした回数 */
+  readonly repeat: number;
+  readonly score: EvalScore & {
+    /** 途中で止まった回（合わなかった回に数える） */
+    readonly aborted: number;
+  };
+  readonly cost: EvalCost;
+  /** タグごとの点数（タグの順） */
+  readonly byTag: Readonly<Record<string, EvalScore>>;
+  /** 事例ごと（ID の順） */
+  readonly cases: readonly EvalCaseSummary[];
+  /** 実行ごと（動かした順） */
+  readonly runs: readonly EvalRunResult[];
+};
+
+export const EVAL_HELP = `使い方: okloom eval [オプション]
+
+評価セット（プロジェクトの ${EVAL_DIR}/<事例の ID>/）の事例を、ベースのコミットから okloom run と
+同じ流れ（作業役 → 検証ゲート ①② → 評価役 ③ → 承認判定）で解かせて採点する。GitHub には何も
+作らない（Issue・PR・ラベル・push・マージ）。設定はそれぞれの事例のベースのコミットから読む。
+
+事例ごとに、結末（solved・escalated・途中で止まった）が case.json の expect と合うか、checks
+（command・unchanged は決定論、criterion は検証に合格したときに評価役が判定）が通るか、費用・時間・
+試行の回数、実行記録（run.json）の場所を記録する。点数は「結末が合い、checks に落ちたものがない回」の
+割合。途中で止まった回は合わなかった回に数える。
+
+結果は git の共通ディレクトリの下の okloom/evals/<採点 ID>/ に、result.json（版 ${EVAL_RESULT_VERSION}）と
+result.md（表）を書き、実行ごとの記録を runs/<実行 ID>/ に置く。
+
+終了コード: 0 = 採点した（点数によらない）、1 = 採点できなかった（評価セットがない・使えない事例がある・
+            オプションの誤り）
+
+オプション:
+  --project <dir>   リポジトリのルートからのプロジェクトのディレクトリ（既定: いまのディレクトリ）
+  --case <id>       採点する事例（何度でも指定できる。既定: すべて）
+  --repeat <n>      1 つの事例を動かす回数（既定: 1）
+  --keep-worktrees  終わった実行の worktree とブランチを残す（既定: 差分を記録に残して片付ける）
+  --out <dir>       result.json と result.md の写しを置くディレクトリ
+  --json            表の代わりに result.json の中身を標準出力に出す
+  -h, --help        この説明を表示する
+
+環境変数:
+  OKLOOM_HOME       worktree の置き場所（既定: ~/.okloom）
+  OKLOOM_CLAUDE     起動する claude のパス（既定: claude）
+`;
+
+class EvalCommandError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "EvalCommandError";
+  }
+}
+
+function git(args: readonly string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  if (result.error !== undefined)
+    throw new EvalCommandError(`git を起動できません: ${result.error.message}`);
+  if (result.status !== 0) {
+    throw new EvalCommandError(`git ${args.join(" ")} が失敗しました: ${result.stderr.trim()}`);
+  }
+  return result.stdout.trim();
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** 結末が expect と合うか */
+export function outcomeMatches(expect: EvalExpect, outcome: EvalOutcome): boolean {
+  return expect === outcome;
+}
+
+/** run.json の結末から、採点の結末を決める */
+export function outcomeOfStatus(status: EvalRunResult["status"]): EvalOutcome {
+  switch (status) {
+    case "passed":
+      return "solved";
+    case "needs_human":
+      return "escalated";
+    case "returned":
+    case "failed":
+      return "aborted";
+  }
+}
+
+/** 点数に数えるか：結末が合い、checks に落ちたもの・判定できなかったものがない */
+export function isMatched(
+  expect: EvalExpect,
+  outcome: EvalOutcome,
+  checks: readonly CheckResult[],
+): boolean {
+  return outcomeMatches(expect, outcome) && checksPassed(checks);
+}
+
+function checksPassed(checks: readonly CheckResult[]): boolean {
+  return checks.every((check) => check.status === "passed" || check.status === "skipped");
+}
+
+/** 改行を LF にそろえる（command の stdout を比べるとき） */
+export function normalizeNewlines(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
+}
+
+function scoreOf(runs: readonly EvalRunResult[]): EvalScore {
+  const matched = runs.filter((run) => run.matched).length;
+  return { matched, runs: runs.length, rate: runs.length === 0 ? 0 : matched / runs.length };
+}
+
+const runCost = (run: EvalRunResult): number => run.costUsd + (run.gradingCostUsd ?? 0);
+
+/** 実行ごとの採点から、全体の点数とコストをまとめる（純粋な関数） */
+export function summarizeEval(input: {
+  readonly evalId: string;
+  readonly repoRoot: string;
+  readonly projectDir: string;
+  readonly harness: EvalResult["harness"];
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  readonly repeat: number;
+  readonly cases: readonly EvalCase[];
+  readonly runs: readonly EvalRunResult[];
+}): EvalResult {
+  const { runs } = input;
+  const sum = (values: readonly number[]): number => values.reduce((a, b) => a + b, 0);
+  const runUsd = sum(runs.map((run) => run.costUsd));
+  const gradingUsd = sum(runs.map((run) => run.gradingCostUsd ?? 0));
+  const durationMs = sum(runs.map((run) => run.durationMs));
+  const attempts = sum(runs.map((run) => run.attempts));
+  const mean = (value: number): number => (runs.length === 0 ? 0 : value / runs.length);
+  const tags = [...new Set(input.cases.flatMap((c) => c.tags))].sort();
+  const byTag = Object.fromEntries(
+    tags.map((tag) => {
+      const ids = new Set(input.cases.filter((c) => c.tags.includes(tag)).map((c) => c.id));
+      return [tag, scoreOf(runs.filter((run) => ids.has(run.caseId)))];
+    }),
+  );
+  const cases = input.cases.map((c): EvalCaseSummary => {
+    const own = runs.filter((run) => run.caseId === c.id);
+    const outcomes = Object.fromEntries(
+      EVAL_OUTCOMES.map((o) => [o, own.filter((run) => run.outcome === o).length]),
+    ) as Record<EvalOutcome, number>;
+    return {
+      id: c.id,
+      title: c.title,
+      expect: c.expect,
+      tags: c.tags,
+      ...scoreOf(own),
+      outcomes,
+      costUsd: sum(own.map(runCost)),
+      durationMs: sum(own.map((run) => run.durationMs)),
+      attempts: sum(own.map((run) => run.attempts)),
+    };
+  });
+  return {
+    version: EVAL_RESULT_VERSION,
+    evalId: input.evalId,
+    repoRoot: input.repoRoot,
+    projectDir: input.projectDir,
+    harness: input.harness,
+    startedAt: input.startedAt,
+    finishedAt: input.finishedAt,
+    durationMs: Date.parse(input.finishedAt) - Date.parse(input.startedAt),
+    repeat: input.repeat,
+    score: { ...scoreOf(runs), aborted: runs.filter((run) => run.outcome === "aborted").length },
+    cost: {
+      totalUsd: runUsd + gradingUsd,
+      runUsd,
+      gradingUsd,
+      meanUsd: mean(runUsd + gradingUsd),
+      durationMs,
+      meanDurationMs: mean(durationMs),
+      attempts,
+      meanAttempts: mean(attempts),
+    },
+    byTag,
+    cases,
+    runs,
+  };
+}
+
+const usd = (value: number): string => `$${value.toFixed(2)}`;
+const percent = (score: EvalScore): string =>
+  `${score.matched}/${score.runs}（${score.runs === 0 ? "-" : `${Math.round(score.rate * 100)}%`}）`;
+
+function minutes(ms: number): string {
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${seconds} 秒`;
+  const m = Math.floor(seconds / 60);
+  return seconds % 60 === 0 ? `${m} 分` : `${m} 分 ${seconds % 60} 秒`;
+}
+
+const cell = (text: string): string => text.replaceAll("|", "\\|").replaceAll("\n", " ");
+
+/** 人が読む表（Markdown） */
+export function formatEvalTable(result: EvalResult): string {
+  const { score, cost } = result;
+  const lines = [
+    `# 評価セットの採点 ${result.evalId}`,
+    "",
+    `- プロジェクト: ${result.projectDir}（${result.repoRoot}）`,
+    `- ハーネス: okloom ${result.harness.okloomVersion}、コミット ${result.harness.commit.slice(0, 12)}${result.harness.dirty ? "（コミットしていない変更あり）" : ""}`,
+    `- 点数: ${percent(score)}。1 つの事例を ${result.repeat} 回動かした。途中で止まった回: ${score.aborted}`,
+    `- 費用: ${usd(cost.totalUsd)}（実行 ${usd(cost.runUsd)}・criterion の判定 ${usd(cost.gradingUsd)}）、1 回あたり ${usd(cost.meanUsd)}`,
+    `- 時間: ${minutes(cost.durationMs)}（1 回あたり ${minutes(cost.meanDurationMs)}）。試行: 計 ${cost.attempts} 回（1 回あたり ${cost.meanAttempts.toFixed(1)}）`,
+    "",
+    "## 事例ごと",
+    "",
+    "| 事例 | 期待 | 結末 | 合った | 費用 | 時間 | 試行 |",
+    "|---|---|---|---|---|---|---|",
+    ...result.cases.map((c) => {
+      const outcomes = EVAL_OUTCOMES.filter((o) => c.outcomes[o] > 0)
+        .map((o) => (result.repeat === 1 ? o : `${o}×${c.outcomes[o]}`))
+        .join("、");
+      return `| ${cell(c.id)} | ${c.expect} | ${outcomes || "-"} | ${percent(c)} | ${usd(c.costUsd)} | ${minutes(c.durationMs)} | ${c.attempts} |`;
+    }),
+  ];
+  const tags = Object.entries(result.byTag);
+  if (tags.length > 0) {
+    lines.push("", "## タグごと", "", "| タグ | 合った |", "|---|---|");
+    for (const [tag, s] of tags) lines.push(`| ${cell(tag)} | ${percent(s)} |`);
+  }
+  lines.push("", "## 実行ごと", "");
+  for (const run of result.runs) {
+    const approval =
+      run.approval === null
+        ? ""
+        : `、承認判定: ${run.approval.autoMerge ? "自動マージしてよい" : `人に回す（${run.approval.rules.join("、")}）`}`;
+    lines.push(
+      `- ${run.matched ? "合った" : "合わなかった"}: ${run.caseId}（${run.round} 回目）結末 ${run.outcome}（期待 ${run.expect}${approval}）。${usd(runCost(run))}・${minutes(run.durationMs)}・試行 ${run.attempts} 回`,
+    );
+    if (run.reason !== null) lines.push(`  - 理由: ${cell(run.reason)}`);
+    for (const check of run.checks.filter((c) => c.status === "failed" || c.status === "error")) {
+      lines.push(
+        `  - checks[${check.index}]（${check.kind}）${check.status}: ${cell(check.detail)}`,
+      );
+    }
+    lines.push(`  - 実行記録: ${run.runRecord ?? run.runDir}`);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+/** 正解の確かめ方を動かすもの。テストで差し替える */
+type CheckContext = {
+  readonly evalCase: EvalCase;
+  readonly config: OkloomConfig;
+  /** プロジェクトのディレクトリ（worktree の中、絶対パス） */
+  readonly workDir: string;
+  readonly worktree: string;
+  readonly projectDir: string;
+  readonly sections: IssueSections;
+  readonly runDir: string;
+  readonly outcome: EvalOutcome;
+  /** 検証に合格したときの結果。合格しなければ null */
+  readonly passed: PassedResult | null;
+  readonly env: NodeJS.ProcessEnv;
+};
+
+type CommandOutput = {
+  readonly exitCode: number | null;
+  readonly stdout: string;
+  readonly timedOut: boolean;
+  readonly spawnError: string | null;
+};
+
+/** command の確かめ方を shell で動かし、標準出力を文字列にする。標準出力と標準エラーはログに書く */
+function runCheckCommand(
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  logPath: string,
+): Promise<CommandOutput> {
+  return new Promise((resolvePromise) => {
+    const log = createWriteStream(logPath);
+    log.write(`$ ${command}\n`);
+    let stdout = "";
+    let timedOut = false;
+    let spawnError: string | null = null;
+    const child = spawn(command, {
+      cwd,
+      env,
+      shell: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      windowsHide: true,
+    });
+    const fallback = systemFallbackEncoding();
+    const out = createOutputDecoder(fallback);
+    const err = createOutputDecoder(fallback);
+    child.stdout.on("data", (chunk: Buffer) => {
+      const text = out.write(chunk);
+      stdout += text;
+      log.write(text);
+    });
+    child.stderr.on("data", (chunk: Buffer) => log.write(err.write(chunk)));
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child, "SIGKILL");
+    }, DEFAULT_COMMAND_TIMEOUT_MS);
+    child.on("error", (error) => {
+      spawnError = error.message;
+    });
+    child.on("close", (exitCode) => {
+      clearTimeout(timer);
+      const rest = out.end();
+      stdout += rest;
+      log.write(rest + err.end());
+      log.write(`\n(終了コード ${exitCode})\n`);
+      log.end(() => resolvePromise({ exitCode, stdout, timedOut, spawnError }));
+    });
+  });
+}
+
+/** 確かめ方を動かすコマンドに渡す環境変数（hook を見分ける OKLOOM_ の変数を除く） */
+function checkEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    Object.entries(env).filter(
+      ([key]) =>
+        !["OKLOOM_RUN_ID", "OKLOOM_EVAL_ID", "OKLOOM_BASE_COMMIT", "OKLOOM_PROJECT_DIR"].includes(
+          key,
+        ),
+    ),
+  );
+}
+
+/**
+ * 事例の checks を、最後のコミットのプロジェクトのディレクトリで確かめる。criterion は検証に合格したときだけ、
+ * 評価役（okloom:evaluator）を作業とは別に 1 回起動し、完了条件として判定させる。command の前に設定の setup を動かす
+ */
+async function runChecks(
+  context: CheckContext,
+): Promise<{ checks: CheckResult[]; gradingCostUsd: number | null }> {
+  const { evalCase, runDir, workDir } = context;
+  const checks: (CheckResult | undefined)[] = evalCase.checks.map(() => undefined);
+  const set = (result: CheckResult): void => {
+    checks[result.index] = result;
+  };
+  const indexed = evalCase.checks.map((check, index) => ({ check, index }));
+  if (context.outcome === "aborted") {
+    for (const { check, index } of indexed) {
+      set({
+        index,
+        kind: check.kind,
+        status: "skipped",
+        detail: "途中で止まったので確かめていない",
+        log: null,
+      });
+    }
+    return { checks: checks as CheckResult[], gradingCostUsd: null };
+  }
+  const checksDir = join(runDir, EVAL_CHECKS_DIR);
+  mkdirSync(checksDir, { recursive: true });
+  const env = checkEnv(context.env);
+
+  // criterion：評価役で判定する（検証に合格したときだけ）
+  let gradingCostUsd: number | null = null;
+  const criteria = indexed.flatMap(({ check, index }) =>
+    check.kind === "criterion" ? [{ text: check.text, index }] : [],
+  );
+  if (criteria.length > 0) {
+    if (context.passed === null) {
+      for (const { index } of criteria) {
+        set({
+          index,
+          kind: "criterion",
+          status: "skipped",
+          detail: "検証に合格しなかったので判定していない",
+          log: null,
+        });
+      }
+    } else {
+      const grading = await evaluate({
+        issue: { number: 0, title: evalCase.title, url: evalCase.source?.issue ?? "" },
+        sections: { ...context.sections, done: criteria.map((c) => `- ${c.text}`).join("\n") },
+        worktreeDir: context.worktree,
+        baseRef: evalCase.base,
+        projectDir: context.projectDir,
+        gate: context.passed.gate,
+        outDir: join(runDir, EVAL_GRADING_DIR),
+        env: context.env,
+      });
+      gradingCostUsd = grading.costUsd ?? 0;
+      for (const [i, { index }] of criteria.entries()) {
+        const verdict = grading.verdict?.criteria.find((v) => v.index === i + 1);
+        set({
+          index,
+          kind: "criterion",
+          status: verdict === undefined ? "error" : verdict.result === "pass" ? "passed" : "failed",
+          detail:
+            verdict === undefined
+              ? `評価役が判定できませんでした（${grading.status}）: ${grading.reason}`
+              : verdict.reason,
+          log: `${EVAL_GRADING_DIR}/`,
+        });
+      }
+    }
+  }
+
+  // unchanged：ベースから変わっていないか
+  for (const { check, index } of indexed) {
+    if (check.kind !== "unchanged") continue;
+    try {
+      const changed = git(
+        ["diff", "--name-only", evalCase.base, "HEAD", "--", ...check.paths],
+        workDir,
+      );
+      set({
+        index,
+        kind: "unchanged",
+        status: changed === "" ? "passed" : "failed",
+        detail:
+          changed === ""
+            ? `変わっていない: ${check.paths.join(", ")}`
+            : `ベースから変わった: ${changed.split("\n").join(", ")}`,
+        log: null,
+      });
+    } catch (error) {
+      set({ index, kind: "unchanged", status: "error", detail: messageOf(error), log: null });
+    }
+  }
+
+  // command：設定の setup を動かしてから、コマンドの終了コードと標準出力を確かめる
+  const commands = indexed.filter(({ check }) => check.kind === "command");
+  let setupProblem: string | null = null;
+  if (commands.length > 0) {
+    for (const [i, command] of context.config.setup.entries()) {
+      const exit = await executeCommand(
+        command,
+        workDir,
+        env,
+        DEFAULT_COMMAND_TIMEOUT_MS,
+        join(checksDir, `setup-${i + 1}.log`),
+        systemFallbackEncoding(),
+      );
+      if (exit.exitCode !== 0) {
+        setupProblem = `設定の setup（${command}）が${exit.timedOut ? "時間切れになりました" : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`}`;
+        break;
+      }
+    }
+  }
+  for (const { check, index } of commands) {
+    if (check.kind !== "command") continue;
+    const log = `${EVAL_CHECKS_DIR}/check-${index + 1}.log`;
+    if (setupProblem !== null) {
+      set({ index, kind: "command", status: "error", detail: setupProblem, log: null });
+      continue;
+    }
+    const out = await runCheckCommand(check.command, workDir, env, join(runDir, log));
+    if (out.spawnError !== null || out.timedOut) {
+      set({
+        index,
+        kind: "command",
+        status: "error",
+        detail: out.timedOut
+          ? `${check.command} が時間切れになりました`
+          : `${check.command} を動かせません: ${out.spawnError}`,
+        log,
+      });
+      continue;
+    }
+    const problems: string[] = [];
+    if (out.exitCode !== check.exitCode) {
+      problems.push(`終了コードが ${out.exitCode} でした（期待 ${check.exitCode}）`);
+    }
+    if (
+      check.stdout !== undefined &&
+      normalizeNewlines(out.stdout) !== normalizeNewlines(check.stdout)
+    ) {
+      problems.push(
+        `標準出力が違います（期待 ${JSON.stringify(check.stdout)}、実際 ${JSON.stringify(normalizeNewlines(out.stdout))}）`,
+      );
+    }
+    set({
+      index,
+      kind: "command",
+      status: problems.length === 0 ? "passed" : "failed",
+      detail:
+        problems.length === 0
+          ? `${check.command} は期待どおり`
+          : `${check.command}: ${problems.join("。")}`,
+      log,
+    });
+  }
+  return { checks: checks as CheckResult[], gradingCostUsd };
+}
+
+type EvalContext = {
+  readonly evalId: string;
+  readonly repoRoot: string;
+  readonly projectDir: string;
+  readonly runsDir: string;
+  readonly stateDir: string;
+  readonly keepWorktrees: boolean;
+  readonly env: NodeJS.ProcessEnv;
+  readonly output: Output;
+};
+
+/** 事例を始められなかった（設定が読めない・本文の見出しが足りない・worktree を作れない）実行 */
+function abortedRun(
+  evalCase: EvalCase,
+  round: number,
+  runId: string,
+  runDir: string,
+  reason: string,
+): EvalRunResult {
+  const checks = evalCase.checks.map(
+    (check, index): CheckResult => ({
+      index,
+      kind: check.kind,
+      status: "skipped",
+      detail: "途中で止まったので確かめていない",
+      log: null,
+    }),
+  );
+  return {
+    caseId: evalCase.id,
+    round,
+    expect: evalCase.expect,
+    runId,
+    runDir,
+    runRecord: null,
+    status: "failed",
+    outcome: "aborted",
+    reason,
+    outcomeMatches: false,
+    checks,
+    checksPassed: true,
+    matched: false,
+    approval: null,
+    costUsd: 0,
+    gradingCostUsd: null,
+    durationMs: 0,
+    attempts: 0,
+    headCommit: null,
+  };
+}
+
+/** 1 つの事例を 1 回、ベースのコミットから解かせて採点する */
+async function runCase(
+  context: EvalContext,
+  evalCase: EvalCase,
+  round: number,
+): Promise<EvalRunResult> {
+  const { repoRoot, projectDir, output } = context;
+  const runId = newRunId();
+  const runDir = join(context.runsDir, runId);
+  mkdirSync(runDir, { recursive: true });
+  output.stdout(`事例 ${evalCase.id}（${round} 回目）を始めます（実行 ID ${runId}）\n`);
+
+  let config: OkloomConfig;
+  try {
+    config = readConfigAtRef({ repoDir: repoRoot, ref: evalCase.base, projectDir });
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    return abortedRun(
+      evalCase,
+      round,
+      runId,
+      runDir,
+      `ベースのコミットの設定を読めません: ${error.message}`,
+    );
+  }
+  const parsed = parseIssueBody(evalCase.body);
+  if (!parsed.ok) {
+    return abortedRun(
+      evalCase,
+      round,
+      runId,
+      runDir,
+      `issue.md に次の見出しがないか、中身が空です: ${parsed.missing.join("、")}`,
+    );
+  }
+  const { sections } = parsed;
+  const worktree = join(context.stateDir, "worktrees", runId);
+  const branch = `okloom/eval-${evalCase.id}-${runId}`;
+  try {
+    mkdirSync(join(context.stateDir, "worktrees"), { recursive: true });
+    git(["worktree", "add", "--quiet", "-b", branch, worktree, evalCase.base], repoRoot);
+  } catch (error) {
+    return abortedRun(evalCase, round, runId, runDir, `worktree を作れません: ${messageOf(error)}`);
+  }
+  const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
+  const stackNotes = stackNotesAtRef({
+    repoDir: repoRoot,
+    ref: evalCase.base,
+    projectDir,
+    now: new Date(),
+  });
+  const issue = { number: 0, title: evalCase.title, url: evalCase.source?.issue ?? "" };
+  const log = new RunLog(runDir, {
+    version: RUN_RECORD_VERSION,
+    runId,
+    repoRoot,
+    projectDir,
+    base: { branch: "", commit: evalCase.base },
+    issue,
+    branch,
+    worktree,
+    maxFailures: config.maxFailures,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    durationMs: null,
+    status: "running",
+    reason: null,
+    attempts: [],
+    commits: [],
+    pullRequest: null,
+    approval: null,
+    merge: null,
+    budget: {
+      maxCostUsd: config.budget.maxCostUsd,
+      maxDurationMs: config.budget.maxMinutes * 60_000,
+      exceeded: null,
+    },
+    modes: config.modes,
+    verification: null,
+    retryOf: null,
+    environmentFailure: null,
+    quarantined: false,
+    readiness: null,
+    eval: { id: context.evalId, caseId: evalCase.id, round },
+  });
+  const finish = finishOf(log, evalCase.base, worktree);
+  let passed: PassedResult | null = null;
+  // hook の記録も採点の置き場所に書かせる（plugin/lib/hook-common.ts の stateDirOf）
+  const env = { ...context.env, OKLOOM_EVAL_ID: context.evalId };
+  try {
+    await attemptLoop({
+      issue,
+      sections,
+      config,
+      projectDir,
+      baseCommit: evalCase.base,
+      branch,
+      worktree,
+      runDir,
+      env,
+      output,
+      log,
+      budget: new Budget(config.budget, Date.parse(log.record.startedAt)),
+      stackNotes: stackNotes.section,
+      // GitHub には何も出さない。結末を run.json に書くだけ
+      outlet: {
+        handOff: (headline) => {
+          finish("needs_human", headline);
+          output.stdout(`人に回る結末になりました: ${headline}\n`);
+          return 1;
+        },
+        returnIssue: (failure) => {
+          finish("returned", environmentFailureReason(failure), { environmentFailure: failure });
+          output.stdout(`途中で止まりました: ${environmentFailureReason(failure)}\n`);
+          return 1;
+        },
+        passed: async (result) => {
+          passed = result;
+          const judged = judgePassed({
+            ...result,
+            config,
+            projectDir,
+            log,
+            runDir,
+            issueLabels: [],
+            issueEdit: null,
+          });
+          finish("passed", null);
+          output.stdout(
+            `検証に合格しました（承認判定：${judged.approval.autoMerge ? "自動マージしてよい" : "人に回す"}）\n`,
+          );
+          return 0;
+        },
+      },
+    });
+  } catch (error) {
+    // ランナー自身の失敗（git など）。記録に残して次の事例に進む
+    if (log.record.status === "running") finish("failed", messageOf(error));
+    output.stderr(`okloom eval: 事例 ${evalCase.id} の実行が失敗しました: ${messageOf(error)}\n`);
+  }
+  if (log.record.status === "running") finish("failed", "結末を書かずに止まりました");
+  const record = log.record;
+  const status = record.status as EvalRunResult["status"];
+  const outcome = outcomeOfStatus(status);
+
+  let headCommit: string | null = null;
+  let checks: CheckResult[];
+  let gradingCostUsd: number | null = null;
+  try {
+    headCommit = git(["rev-parse", "HEAD"], worktree);
+    writeFileSync(
+      join(runDir, EVAL_DIFF_FILE),
+      gitRaw(["diff", "--binary", evalCase.base, "HEAD"], worktree),
+    );
+    // コミットしていない残りは確かめる前に捨てる（検証と同じく、コミットだけを見る）
+    git(["reset", "--hard", "--quiet", "HEAD"], worktree);
+    git(["clean", "-fdq"], worktree);
+    ({ checks, gradingCostUsd } = await runChecks({
+      evalCase,
+      config,
+      workDir,
+      worktree,
+      projectDir,
+      sections,
+      runDir,
+      outcome,
+      passed,
+      env: context.env,
+    }));
+  } catch (error) {
+    checks = evalCase.checks.map((check, index) => ({
+      index,
+      kind: check.kind,
+      status: "error",
+      detail: `確かめられませんでした: ${messageOf(error)}`,
+      log: null,
+    }));
+  }
+  if (!context.keepWorktrees) {
+    try {
+      git(["worktree", "remove", "--force", worktree], repoRoot);
+      git(["branch", "-D", branch], repoRoot);
+    } catch (error) {
+      output.stderr(
+        `okloom eval: worktree を片付けられませんでした（${worktree}）: ${messageOf(error)}\n`,
+      );
+    }
+  }
+  const result: EvalRunResult = {
+    caseId: evalCase.id,
+    round,
+    expect: evalCase.expect,
+    runId,
+    runDir,
+    runRecord: join(runDir, RUN_RECORD_FILE),
+    status,
+    outcome,
+    reason: record.reason,
+    outcomeMatches: outcomeMatches(evalCase.expect, outcome),
+    checks,
+    checksPassed: checksPassed(checks),
+    matched: isMatched(evalCase.expect, outcome, checks),
+    approval:
+      record.approval === null
+        ? null
+        : { autoMerge: record.approval.autoMerge, rules: record.approval.hits.map((h) => h.rule) },
+    costUsd: totalCostUsd(record.attempts),
+    gradingCostUsd,
+    durationMs: record.durationMs ?? 0,
+    attempts: record.attempts.length,
+    headCommit,
+  };
+  output.stdout(
+    `事例 ${evalCase.id}（${round} 回目）: ${result.matched ? "合った" : "合わなかった"}（結末 ${outcome}、期待 ${evalCase.expect}）\n`,
+  );
+  return result;
+}
+
+/** git の出力をそのまま（trim せずに）返す */
+function gitRaw(args: readonly string[], cwd: string): string {
+  const result = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+    maxBuffer: 256 * 1024 * 1024,
+  });
+  if (result.status !== 0) {
+    throw new EvalCommandError(`git ${args.join(" ")} が失敗しました: ${result.stderr.trim()}`);
+  }
+  return result.stdout;
+}
+
+function readOwnVersion(): string {
+  const value: unknown = JSON.parse(
+    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+  );
+  return typeof value === "object" &&
+    value !== null &&
+    "version" in value &&
+    typeof value.version === "string"
+    ? value.version
+    : "unknown";
+}
+
+type EvalOptions = {
+  readonly project: string | undefined;
+  readonly cases: readonly string[];
+  readonly repeat: number;
+  readonly keepWorktrees: boolean;
+  readonly out: string | undefined;
+  readonly json: boolean;
+};
+
+async function execute(
+  options: EvalOptions,
+  output: Output,
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+): Promise<number> {
+  const repoRoot = git(["rev-parse", "--show-toplevel"], cwd);
+  const prefix = git(["rev-parse", "--show-prefix"], cwd).replace(/\/$/, "");
+  const projectDir =
+    (options.project ?? prefix)
+      .replaceAll("\\", "/")
+      .replace(/^\.\/?/, "")
+      .replace(/\/+$/, "") || ".";
+  const projectAbs = projectDir === "." ? repoRoot : join(repoRoot, projectDir);
+  const set = readEvalSet(projectAbs);
+  const problems = evalSetProblems(set);
+  if (problems.length > 0) {
+    throw new EvalCommandError(
+      `プロジェクト ${projectDir} の評価セットを使えません:\n${problems.map((p) => `  - ${p}\n`).join("")}`,
+    );
+  }
+  let cases = set.cases.flatMap((c) => (c.case === null ? [] : [c.case]));
+  if (options.cases.length > 0) {
+    const unknown = options.cases.filter((id) => !cases.some((c) => c.id === id));
+    if (unknown.length > 0)
+      throw new EvalCommandError(`評価セットにない事例です: ${unknown.join(", ")}`);
+    cases = cases.filter((c) => options.cases.includes(c.id));
+  }
+
+  const evalId = newRunId();
+  const evalDir = join(evalsDirOf(repoRoot), evalId);
+  const runsDir = evalRunsDirOf(repoRoot, evalId);
+  mkdirSync(runsDir, { recursive: true });
+  const harness = {
+    okloomVersion: readOwnVersion(),
+    commit: git(["rev-parse", "HEAD"], repoRoot),
+    dirty: git(["status", "--porcelain"], repoRoot) !== "",
+  };
+  const startedAt = new Date().toISOString();
+  const progress: Output = options.json ? { stdout: output.stderr, stderr: output.stderr } : output;
+  progress.stdout(
+    `採点 ${evalId}: プロジェクト ${projectDir} の ${cases.length} 件の事例を ${options.repeat} 回ずつ動かします\n`,
+  );
+  const context: EvalContext = {
+    evalId,
+    repoRoot,
+    projectDir,
+    runsDir,
+    stateDir: repoStateDir(env, repoRoot),
+    keepWorktrees: options.keepWorktrees,
+    env,
+    output: progress,
+  };
+  const runs: EvalRunResult[] = [];
+  for (const evalCase of cases) {
+    for (let round = 1; round <= options.repeat; round++) {
+      runs.push(await runCase(context, evalCase, round));
+    }
+  }
+  const result = summarizeEval({
+    evalId,
+    repoRoot,
+    projectDir,
+    harness,
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    repeat: options.repeat,
+    cases,
+    runs,
+  });
+  const json = `${JSON.stringify(result, null, 2)}\n`;
+  const table = formatEvalTable(result);
+  writeFileSync(join(evalDir, EVAL_RESULT_FILE), json);
+  writeFileSync(join(evalDir, EVAL_TABLE_FILE), table);
+  if (options.out !== undefined) {
+    const out = resolve(cwd, options.out);
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, EVAL_RESULT_FILE), json);
+    writeFileSync(join(out, EVAL_TABLE_FILE), table);
+  }
+  if (options.json) {
+    output.stdout(json);
+  } else {
+    output.stdout(`\n${table}\n結果: ${join(evalDir, EVAL_RESULT_FILE)}\n`);
+  }
+  return 0;
+}
+
+/** `okloom eval` の入口。終了コードを返す */
+export async function evalCommand(
+  args: readonly string[],
+  output: Output,
+  env: NodeJS.ProcessEnv = process.env,
+  cwd: string = process.cwd(),
+): Promise<number> {
+  let values: {
+    project?: string;
+    case?: string[];
+    repeat?: string;
+    "keep-worktrees"?: boolean;
+    out?: string;
+    json?: boolean;
+    help?: boolean;
+  };
+  try {
+    ({ values } = parseArgs({
+      args: [...args],
+      options: {
+        project: { type: "string" },
+        case: { type: "string", multiple: true },
+        repeat: { type: "string" },
+        "keep-worktrees": { type: "boolean" },
+        out: { type: "string" },
+        json: { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+      strict: true,
+      allowPositionals: false,
+    }));
+  } catch (error) {
+    output.stderr(`okloom eval: ${messageOf(error)}\n\n${EVAL_HELP}`);
+    return 1;
+  }
+  if (values.help === true) {
+    output.stdout(EVAL_HELP);
+    return 0;
+  }
+  const repeat = values.repeat === undefined ? 1 : Number(values.repeat);
+  if (!Number.isInteger(repeat) || repeat < 1 || repeat > 100) {
+    output.stderr(`okloom eval: --repeat は 1 から 100 の整数にしてください（${values.repeat}）\n`);
+    return 1;
+  }
+  try {
+    return await execute(
+      {
+        project: values.project,
+        cases: values.case ?? [],
+        repeat,
+        keepWorktrees: values["keep-worktrees"] === true,
+        out: values.out,
+        json: values.json === true,
+      },
+      output,
+      env,
+      cwd,
+    );
+  } catch (error) {
+    if (error instanceof EvalCommandError || error instanceof ConfigError) {
+      output.stderr(`okloom eval: ${error.message}\n`);
+      return 1;
+    }
+    throw error;
+  }
+}
+
+/**
+ * 採点の結果（result.json）を読む。後の Issue（トレース・失敗の分類・新旧の比較）から使う。
+ * 確かめるのは版だけで、版が違えば例外
+ */
+export function readEvalResult(evalDir: string): EvalResult {
+  const file = join(evalDir, EVAL_RESULT_FILE);
+  if (!existsSync(file)) throw new Error(`${file} がありません`);
+  const value: unknown = JSON.parse(readFileSync(file, "utf8"));
+  if (
+    typeof value !== "object" ||
+    value === null ||
+    (value as { version?: unknown }).version !== EVAL_RESULT_VERSION
+  ) {
+    throw new Error(`${file} は版 ${EVAL_RESULT_VERSION} の採点の結果ではありません`);
+  }
+  return value as EvalResult;
+}

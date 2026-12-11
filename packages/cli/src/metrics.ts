@@ -151,7 +151,7 @@ export type Metrics = {
   readonly period: { readonly since: string | null; readonly until: string | null };
   readonly runs: {
     readonly total: number;
-    readonly byStatus: Readonly<Record<RunStatus, number>>;
+    readonly byStatus: Readonly<Record<IssueRunStatus, number>>;
     /** okloom retry でやり直した実行 */
     readonly retries: number;
     /** Issue を隔離した実行 */
@@ -272,6 +272,15 @@ export function findRevert(
   return null;
 }
 
+/**
+ * `okloom run` の実行の結末。passed は評価セットの採点（`okloom eval`）の実行だけで、採点の記録は
+ * 別の置き場所にあるので指標には入らない（decisions.md「M4 #116」）
+ */
+const ISSUE_RUN_STATUSES = RUN_STATUSES.filter(
+  (s): s is Exclude<RunStatus, "passed"> => s !== "passed",
+);
+type IssueRunStatus = (typeof ISSUE_RUN_STATUSES)[number];
+
 function outcomeOf(
   run: RunRecord,
   pullRequests: ReadonlyMap<string, PullRequestTimeline>,
@@ -292,6 +301,8 @@ function outcomeOf(
       if (pr.state === "MERGED") return mergedByOkloom(run) ? "auto_merged" : "human_merged";
       return pr.state === "CLOSED" ? "rejected" : "escalated";
     }
+    case "passed":
+      throw new Error(`採点の実行は指標に数えません（${run.runId}）`);
   }
 }
 
@@ -307,15 +318,18 @@ const secondsBetween = (from: string, to: string | Date): number =>
 /** 指標を数える。runs は期間で絞る前のものでよい（ここで絞る） */
 export function computeMetrics(input: MetricsInput): Metrics {
   const runs = input.runs
-    .filter((run) => inPeriod(run.startedAt, input.period))
+    .filter((run) => run.eval === null && inPeriod(run.startedAt, input.period))
     .sort(
       (a, b) =>
         Date.parse(a.startedAt) - Date.parse(b.startedAt) ||
         (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0),
     );
 
-  const byStatus = Object.fromEntries(RUN_STATUSES.map((s) => [s, 0])) as Record<RunStatus, number>;
-  for (const run of runs) byStatus[run.status] += 1;
+  const byStatus = Object.fromEntries(ISSUE_RUN_STATUSES.map((s) => [s, 0])) as Record<
+    IssueRunStatus,
+    number
+  >;
+  for (const run of runs) if (run.status !== "passed") byStatus[run.status] += 1;
 
   // Issue ごと（URL で分ける。同じリポジトリのほかのプロジェクトの Issue も番号は共通）
   const byIssue = new Map<string, RunRecord[]>();
@@ -457,7 +471,7 @@ export function formatMetricsTable(m: Metrics): string {
   const period = `${m.period.since ?? "はじめ"} 〜 ${m.period.until ?? "いま"}`;
   lines.push(`# Okloom の指標（実行の開始: ${period}）`, "");
   lines.push(
-    `実行 ${m.runs.total} 回（${RUN_STATUSES.map((s) => `${s} ${m.runs.byStatus[s]}`).join("、")}。` +
+    `実行 ${m.runs.total} 回（${ISSUE_RUN_STATUSES.map((s) => `${s} ${m.runs.byStatus[s]}`).join("、")}。` +
       `やり直し ${m.runs.retries}、隔離 ${m.runs.quarantined}）`,
     "",
   );

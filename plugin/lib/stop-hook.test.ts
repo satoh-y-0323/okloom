@@ -204,6 +204,11 @@ test("worktree から動かしても、回数は共通の場所に置く", () =>
   tempDirs.push(worktree);
   git(repo, "worktree", "add", "-q", worktree, "-b", "work");
   assert.equal(stateDirOf(worktree, "run-1"), stateDirOf(repo, "run-1"));
+  // 評価セットの採点（OKLOOM_EVAL_ID）なら、採点の置き場所に書く（M4 #116）
+  assert.equal(
+    stateDirOf(worktree, "run-1", "e-1"),
+    join(stateDirOf(repo, "run-1"), "..", "..", "evals", "e-1", "runs", "run-1"),
+  );
   writeFileSync(join(worktree, "new.txt"), "x");
   const output = runStopHook(input(worktree), { env: envOf(base) });
   assert.ok("decision" in output);
@@ -227,12 +232,23 @@ test("設定を読めないときは、止めずに理由を見せて記録す�
   assert.match(noBase.systemMessage, /OKLOOM_BASE_COMMIT/);
 });
 
+test("評価セットの採点（OKLOOM_EVAL_ID）では、回数と記録を採点の置き場所に書き、okloom run の記録に混ぜない", () => {
+  const { repo, base } = makeRepo();
+  writeFileSync(join(repo, "new.txt"), "x");
+  const output = runStopHook(input(repo), { env: envOf(base, { OKLOOM_EVAL_ID: "e-1" }) });
+  assert.ok("decision" in output);
+  const file = join(stateDirOf(repo, "run-1", "e-1"), "stop-hook.jsonl");
+  assert.equal(readFileSync(file, "utf8").split("\n").filter(Boolean).length, 1);
+  assert.equal(existsSync(stateDirOf(repo, "run-1")), false);
+});
+
 test("入力や ID が不正なら、止めずに理由を見せる", () => {
   const { repo, base } = makeRepo();
   for (const [value, env] of [
     [undefined, envOf(base)],
     [{ ...input(repo), session_id: "../x" }, envOf(base)],
     [input(repo), envOf(base, { OKLOOM_RUN_ID: "../x" })],
+    [input(repo), envOf(base, { OKLOOM_EVAL_ID: "../x" })],
   ] as const) {
     const output = runStopHook(value, { env });
     assert.ok("systemMessage" in output);

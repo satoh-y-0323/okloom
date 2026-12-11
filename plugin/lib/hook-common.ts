@@ -5,6 +5,7 @@
 // - OKLOOM_RUN_ID：実行の ID。回数と記録の置き場所に使う
 // - OKLOOM_BASE_COMMIT：ベースのコミット ID。設定はここから読む（作業中のファイルは読まない）
 // - OKLOOM_PROJECT_DIR：リポジトリのルートから見たプロジェクトのディレクトリ（既定は `.`）
+// - OKLOOM_EVAL_ID：評価セットの採点（`okloom eval`）の ID。採点のときだけ渡し、記録を採点の置き場所に書く
 
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -16,6 +17,8 @@ export type WorkerEnv = {
   readonly runId: string;
   readonly baseCommit: string;
   readonly projectDir: string;
+  /** 評価セットの採点（`okloom eval`）の ID。採点でなければ null */
+  readonly evalId: string | null;
 };
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -32,10 +35,15 @@ export function workerEnvOf(env: Env): WorkerEnv | undefined {
   const runId = env.OKLOOM_RUN_ID ?? "";
   if (runId === "") return undefined;
   if (!isSafeId(runId)) throw new Error(`環境変数 OKLOOM_RUN_ID が不正です: ${runId}`);
+  const evalId = env.OKLOOM_EVAL_ID ?? "";
+  if (evalId !== "" && !isSafeId(evalId)) {
+    throw new Error(`環境変数 OKLOOM_EVAL_ID が不正です: ${evalId}`);
+  }
   return {
     runId,
     baseCommit: env.OKLOOM_BASE_COMMIT ?? "",
     projectDir: env.OKLOOM_PROJECT_DIR || ".",
+    evalId: evalId === "" ? null : evalId,
   };
 }
 
@@ -52,9 +60,12 @@ export function git(cwd: string, args: readonly string[]): string {
  * ランナーの実行記録（run.json など）と同じ場所（packages/cli/src/records.ts の runsDirOf。decisions.md「M2 #54」）。
  * 作業役の worktree の外で、git の管理にも入らず、作業役のコミットに混ざらない。ランナーの設定を知らなくても決まる。
  * 作業役からの書き込みは PreToolUse hook が止める（git の管理領域は常に保護する）。
+ * 評価セットの採点（evalId がある）なら、採点の置き場所の okloom/evals/<採点 ID>/runs/<実行 ID>/ にする
+ * （packages/cli/src/records.ts の evalRunsDirOf。decisions.md「M4 #116」）。指標の実行記録に混ざらない。
  */
-export function stateDirOf(cwd: string, runId: string): string {
+export function stateDirOf(cwd: string, runId: string, evalId: string | null = null): string {
   const commonDir = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
+  if (evalId !== null) return join(commonDir, "okloom", "evals", evalId, "runs", runId);
   return join(commonDir, "okloom", "runs", runId);
 }
 

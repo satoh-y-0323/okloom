@@ -43,7 +43,7 @@ export const EVALUATOR_RECORD_FILE = "claude.json";
 /** プロンプトに入れる差分の上限。超えた分は評価役が `git diff` で読む */
 const DIFF_MAX_CHARS = 200_000;
 /** hook（Stop・PreToolUse）が作業役を見分ける環境変数。評価役には渡さない */
-const HOOK_ENV = ["OKLOOM_RUN_ID", "OKLOOM_BASE_COMMIT", "OKLOOM_PROJECT_DIR"];
+const HOOK_ENV = ["OKLOOM_RUN_ID", "OKLOOM_BASE_COMMIT", "OKLOOM_PROJECT_DIR", "OKLOOM_EVAL_ID"];
 
 export type CriterionResult = "pass" | "fail";
 

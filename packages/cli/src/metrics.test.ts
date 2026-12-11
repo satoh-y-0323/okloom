@@ -45,6 +45,7 @@ function run(
     retryOf: null,
     quarantined: false,
     readiness: null,
+    eval: null,
     ...change,
   } as RunRecord;
 }
