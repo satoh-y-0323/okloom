@@ -4,8 +4,8 @@
  * 1 回の `okloom run` の記録は、リポジトリの git の共通ディレクトリの下の
  * `okloom/runs/<実行 ID>/` に 1 か所にまとめる。
  * - ランナーが書くもの：`run.json`（実行全体の要約。形はこのファイルの `RunRecord`）、
- *   `worker-<n>.json`（作業役の起動の記録）、`gate-<n>/`（検証ゲート ①②）、`evaluator-<n>/`（③ 評価役）、
- *   `pr-body.md`（PR の本文）
+ *   `worker-<n>.json`（作業役の起動の記録）、`worker-<n>.trace.jsonl`（作業役のトレース。trace.ts）、
+ *   `gate-<n>/`（検証ゲート ①②）、`evaluator-<n>/`（③ 評価役。トレースは `trace.jsonl`）、`pr-body.md`（PR の本文）
  * - hook が書くもの：`stop-hook.json`・`stop-hook.jsonl`（Stop hook）、`pre-tool-use-hook.jsonl`
  *   （PreToolUse hook）。hook は cwd から `git rev-parse --git-common-dir` で同じ場所を決める
  *   （plugin/lib/hook-common.ts の stateDirOf）ので、ランナーの設定を知らなくてよい
@@ -29,6 +29,7 @@ import {
   type ReportRole,
   type ReportTarget,
 } from "./problem-report.ts";
+import { INSPECTION_STATUSES, type InspectionResult } from "./trace-inspection.ts";
 
 /** run.json の版。形を変えたら上げ、decisions.md に書く */
 export const RUN_RECORD_VERSION = 3;
@@ -139,6 +140,25 @@ export type AttemptRecord = {
    * この項目を足す前の記録は空（読むときは、無ければ空とみなす）
    */
   readonly reports: readonly ReportRecord[];
+  /**
+   * 作業役と評価役のトレース（trace.ts。M4 #117 で足した項目）。この項目を足す前の記録は空（読むときは、
+   * 無ければ空とみなす）
+   */
+  readonly traces: readonly TraceRecord[];
+  /**
+   * トレースの検査の結果（trace-inspection.ts。M4 #117 で足した項目）。合否には使わない。この項目を足す前の
+   * 記録は空（読むときは、無ければ空とみなす）
+   */
+  readonly inspections: readonly InspectionResult[];
+};
+
+/** 残したトレース 1 つ（trace.ts の TraceHeader の数） */
+export type TraceRecord = {
+  readonly role: ReportRole;
+  /** トレースのファイル。実行記録のディレクトリからの相対パス */
+  readonly file: string;
+  readonly toolCalls: number;
+  readonly omittedCalls: number;
 };
 
 /** Okloom 自身の問題の報告 1 件（problem-report.ts の ProblemReport） */
@@ -599,6 +619,33 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
               role: oneOf(r, "role", rp, REPORT_ROLES),
               target: oneOf(r, "target", rp, REPORT_TARGETS),
               detail: stringAt(r, "detail", rp),
+            };
+          }),
+    traces:
+      a.traces === undefined
+        ? []
+        : arrayAt(a, "traces", path).map((item, i) => {
+            const tp = `${path}.traces[${i}]`;
+            const t = objectAt(item, tp);
+            return {
+              role: oneOf(t, "role", tp, REPORT_ROLES),
+              file: stringAt(t, "file", tp),
+              toolCalls: integerAt(t, "toolCalls", tp, 0),
+              omittedCalls: integerAt(t, "omittedCalls", tp, 0),
+            };
+          }),
+    inspections:
+      a.inspections === undefined
+        ? []
+        : arrayAt(a, "inspections", path).map((item, i) => {
+            const ip = `${path}.inspections[${i}]`;
+            const r = objectAt(item, ip);
+            return {
+              role: oneOf(r, "role", ip, REPORT_ROLES),
+              id: stringAt(r, "id", ip),
+              status: oneOf(r, "status", ip, INSPECTION_STATUSES),
+              detail: stringAt(r, "detail", ip),
+              evidence: stringsAt(r, "evidence", ip),
             };
           }),
   };

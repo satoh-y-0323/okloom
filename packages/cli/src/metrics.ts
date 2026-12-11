@@ -6,6 +6,7 @@
  * - 1 件あたりの費用・時間・試行の回数
  * - Okloom の PR のうち、リバートされた割合（自動マージと人のマージに分けても出す）
  * - PR ができてから、マージまたは人の判断（マージ・閉じる）までの時間。判断待ちの PR は、いままでの経過
+ * - 作業役と評価役のトレースの検査（trace-inspection.ts）の結果を、役と観点ごとに試行で数えたもの（M4 #117）
  *
  * 読むもの：実行記録（records.ts の readRunRecords）、PR の経過（`gh pr view`）、ベースブランチの履歴
  * （`git log`。リバートを見分ける）。数え方は `computeMetrics` が入力だけから決める（決定論。時刻も渡す）。
@@ -31,9 +32,10 @@ import {
   runsDirOf,
   totalCostUsd,
 } from "./records.ts";
+import { type InspectionTally, tallyInspections } from "./trace-inspection.ts";
 
 /** JSON の出力の版。形を変えたら上げる */
-export const METRICS_VERSION = 1;
+export const METRICS_VERSION = 2;
 
 /**
  * Issue の結末。期間の中の、その Issue の最後の実行で決める。
@@ -180,6 +182,11 @@ export type Metrics = {
       readonly pending: Stats;
     };
   };
+  /**
+   * トレースの検査の結果を、役と観点ごとに期間の中のすべての試行で数えたもの（M4 #117。版 2 で足した項目）。
+   * トレースを残す前の試行は数に入らない
+   */
+  readonly inspections: readonly InspectionTally[];
   readonly perIssue: readonly IssueMetrics[];
   readonly perPullRequest: readonly PullRequestMetrics[];
 };
@@ -428,6 +435,9 @@ export function computeMetrics(input: MetricsInput): Metrics {
         pending: waits((pr) => pr.decidedBy === null),
       },
     },
+    inspections: tallyInspections(
+      runs.flatMap((run) => run.attempts.flatMap((attempt) => attempt.inspections)),
+    ),
     perIssue,
     perPullRequest,
   };
@@ -519,6 +529,18 @@ export function formatMetricsTable(m: Metrics): string {
   lines.push(statsRow("Okloom が自動マージ", decisionSeconds.okloom, formatDuration));
   lines.push(statsRow("人がマージ・閉じた", decisionSeconds.human, formatDuration));
   lines.push(statsRow("判断待ち（いままでの経過）", decisionSeconds.pending, formatDuration));
+  if (m.inspections.length > 0) {
+    lines.push(
+      "",
+      "## トレースの検査（試行ごと）",
+      "",
+      "| 役 | 観点 | 満たした | 満たさなかった | 当てはまらない |",
+      "|---|---|---:|---:|---:|",
+    );
+    for (const t of m.inspections) {
+      lines.push(`| ${t.role} | ${t.id} | ${t.pass} | ${t.fail} | ${t.notApplicable} |`);
+    }
+  }
   if (m.perIssue.length > 0) {
     lines.push(
       "",
@@ -544,7 +566,8 @@ export function formatMetricsTable(m: Metrics): string {
 export const METRICS_HELP = `使い方: okloom metrics [オプション]
 
 実行記録（git の共通ディレクトリの下の okloom/runs/）と GitHub から、指標を出す：処理した Issue の数と結末、
-1 件あたりの費用・時間・試行の回数、Okloom の PR のリバート率、PR ができてから判断（マージ・閉じる）までの時間。
+1 件あたりの費用・時間・試行の回数、Okloom の PR のリバート率、PR ができてから判断（マージ・閉じる）までの時間、
+作業役と評価役のトレースの検査で、観点を満たした・満たさなかった試行の数。
 期間は実行を始めた時刻で区切る。リバートは、ベースブランチの履歴の \`This reverts commit <sha>\`・
 \`Reverts <owner>/<repo>#<番号>\`・\`Revert "<件名>"\` で見分ける（docs/decisions.md「M2 #61」）。
 実行記録・PR・Issue は書き換えない。

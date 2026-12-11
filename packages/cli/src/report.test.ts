@@ -84,6 +84,7 @@ const evaluation: EvaluationResult = {
   problems: [],
   claudeFailure: null,
   reports: [],
+  trace: null,
   sessionId: "s",
   costUsd: 0.25,
   startedAt: "",
@@ -126,6 +127,8 @@ const attempts: AttemptRecord[] = [
       "検証ゲートの「①型・lint・テスト」で不合格になりました（command_failed）。\n```\nerror\n```",
     observed: [],
     reports: [],
+    traces: [],
+    inspections: [],
   },
   {
     attempt: 2,
@@ -154,6 +157,8 @@ const attempts: AttemptRecord[] = [
     feedback: null,
     observed: [],
     reports: [],
+    traces: [],
+    inspections: [],
   },
 ];
 

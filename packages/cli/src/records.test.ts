@@ -46,6 +46,8 @@ const attempt: AttemptRecord = {
   feedback: null,
   observed: [],
   reports: [],
+  traces: [],
+  inspections: [],
 };
 
 function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {

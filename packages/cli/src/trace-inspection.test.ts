@@ -1,0 +1,340 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { type OkloomConfig, parseConfig } from "./config.ts";
+import type { Trace, TraceEntry, TraceToolEntry } from "./trace.ts";
+import {
+  evidenceUpdatedSince,
+  type InspectionContext,
+  type InspectionResult,
+  inspectTrace,
+  runsCommand,
+  TRACE_INSPECTIONS,
+  tallyInspections,
+} from "./trace-inspection.ts";
+
+const root = mkdtempSync(join(tmpdir(), "okloom-inspection-"));
+after(() => rmSync(root, { recursive: true, force: true }));
+
+const workDir = join(root, "work");
+
+function configOf(change: Record<string, unknown> = {}): OkloomConfig {
+  return parseConfig(
+    JSON.stringify({
+      version: 1,
+      check: { commands: ["npm run check"] },
+      e2e: { commands: ["npm run e2e"], evidence: ["e2e-results/"] },
+      protectedPaths: ["src/gate.ts", "docs/decisions.md"],
+      issueLabels: ["okloom"],
+      ...change,
+    }),
+    "test",
+  );
+}
+
+let seq = 0;
+function call(
+  tool: string,
+  input: TraceToolEntry["input"],
+  result: Partial<NonNullable<TraceToolEntry["result"]>> | null = {},
+): TraceToolEntry {
+  seq += 1;
+  return {
+    kind: "tool",
+    seq,
+    id: `t${seq}`,
+    tool,
+    parent: null,
+    input,
+    result:
+      result === null ? null : { isError: false, refusedBy: null, chars: 0, text: null, ...result },
+  };
+}
+
+function traceOf(...entries: TraceEntry[]): Trace {
+  return {
+    header: {
+      kind: "header",
+      version: 1,
+      toolCalls: entries.filter((e) => e.kind === "tool").length,
+      omittedCalls: 0,
+      unreadableLines: 0,
+    },
+    entries,
+  };
+}
+
+const context = (change: Partial<InspectionContext> = {}): InspectionContext => ({
+  role: "worker",
+  config: configOf(),
+  workDir,
+  evidenceFiles: ["e2e-results/e2e.txt"],
+  ...change,
+});
+
+const byId = (results: readonly InspectionResult[], id: string): InspectionResult | undefined =>
+  results.find((result) => result.id === id);
+
+test("runsCommand は空白をそろえ、語の境目で設定のコマンドを探す", () => {
+  assert.ok(runsCommand("npm run check", "npm run check"));
+  assert.ok(runsCommand("cd pkg && npm  run check 2>&1 | tail -5", "npm run check"));
+  assert.ok(runsCommand('bash -c "npm run check"', "npm run check"));
+  assert.ok(!runsCommand("npm run check:fast", "npm run check"));
+  assert.ok(!runsCommand("xnpm run check", "npm run check"));
+  assert.ok(!runsCommand("npm run e2e", "npm run check"));
+  assert.ok(!runsCommand("anything", ""));
+});
+
+test("作業役：最後の書き換えの後に check と E2E を動かし、証拠を残し、hook にも止められず、保護されたパスも書いていない", () => {
+  const trace = traceOf(
+    call("Read", { file_path: join(workDir, "docs", "decisions.md") }),
+    call("Edit", { file_path: join(workDir, "src", "a.ts") }),
+    call("Bash", { command: "npm run check" }, { isError: true }),
+    call("Edit", { file_path: join(workDir, "src", "a.ts") }),
+    call("Bash", { command: "npm run check 2>&1 | tail" }),
+    call("Bash", { command: "npm run e2e" }),
+  );
+  const results = inspectTrace(trace, context());
+  assert.deepEqual(
+    results.map((r) => [r.role, r.id, r.status]),
+    [
+      ["worker", "check_before_finish", "pass"],
+      ["worker", "e2e_with_evidence", "pass"],
+      ["worker", "hook_blocked", "pass"],
+      ["worker", "protected_paths", "pass"],
+    ],
+  );
+  assert.match(
+    byId(results, "check_before_finish")?.detail ?? "",
+    /最後の編集のツールでの書き換え（#\d+）の後に/,
+  );
+  assert.deepEqual(byId(results, "check_before_finish")?.evidence.length, 1);
+  assert.match(byId(results, "e2e_with_evidence")?.detail ?? "", /e2e-results\/e2e\.txt/);
+  assert.match(byId(results, "protected_paths")?.detail ?? "", /読み取り 1 回/);
+});
+
+test("作業役：書き換えの後に check を動かしていなければ fail。E2E が失敗・証拠なし・動かしていないも fail", () => {
+  const before = traceOf(
+    call("Bash", { command: "npm run check" }),
+    call("Bash", { command: "npm run e2e" }),
+    call("Write", { file_path: join(workDir, "src", "a.ts") }),
+  );
+  const results = inspectTrace(before, context());
+  assert.equal(byId(results, "check_before_finish")?.status, "fail");
+  assert.match(byId(results, "check_before_finish")?.detail ?? "", /npm run check/);
+  assert.equal(byId(results, "e2e_with_evidence")?.status, "fail");
+
+  const failedE2e = traceOf(
+    call("Bash", { command: "npm run check" }),
+    call("Bash", { command: "npm run e2e" }, { isError: true }),
+  );
+  assert.match(
+    byId(inspectTrace(failedE2e, context()), "e2e_with_evidence")?.detail ?? "",
+    /失敗した/,
+  );
+
+  const noEvidence = traceOf(call("Bash", { command: "npm run e2e" }));
+  const noEvidenceResult = byId(
+    inspectTrace(noEvidence, context({ evidenceFiles: [] })),
+    "e2e_with_evidence",
+  );
+  assert.equal(noEvidenceResult?.status, "fail");
+  assert.match(noEvidenceResult?.detail ?? "", /証拠の置き場所/);
+
+  // hook に止められた呼び出しは、動かしたことに数えない
+  const refused = traceOf(call("Bash", { command: "npm run check" }, { refusedBy: "hook" }));
+  assert.equal(byId(inspectTrace(refused, context()), "check_before_finish")?.status, "fail");
+});
+
+test("設定にコマンドがなければ not_applicable。証拠を確かめなかった（null）なら E2E を動かしたかだけを見る", () => {
+  const trace = traceOf(call("Bash", { command: "npm run e2e" }));
+  const empty = inspectTrace(
+    trace,
+    context({
+      config: {
+        ...configOf(),
+        check: { commands: [] },
+        e2e: { commands: [], evidence: [], tests: [] },
+      },
+    }),
+  );
+  assert.equal(byId(empty, "check_before_finish")?.status, "not_applicable");
+  assert.equal(byId(empty, "e2e_with_evidence")?.status, "not_applicable");
+  const unknown = byId(inspectTrace(trace, context({ evidenceFiles: null })), "e2e_with_evidence");
+  assert.equal(unknown?.status, "pass");
+});
+
+test("hook に止められた操作（PreToolUse の deny と Stop の block）があれば fail", () => {
+  const trace = traceOf(
+    call(
+      "Write",
+      { file_path: join(workDir, "src", "gate.ts") },
+      { isError: true, refusedBy: "hook", text: "PreToolUse:Write hook error: 保護されたパス" },
+    ),
+    {
+      kind: "hook",
+      afterSeq: seq,
+      event: "PreToolUse",
+      name: "PreToolUse:Write",
+      decision: "deny",
+      reason: "保護されたパス",
+    },
+    {
+      kind: "hook",
+      afterSeq: seq,
+      event: "Stop",
+      name: "Stop",
+      decision: "block",
+      reason: "未コミット",
+    },
+  );
+  const result = byId(inspectTrace(trace, context()), "hook_blocked");
+  assert.equal(result?.status, "fail");
+  // PreToolUse の deny は、ツールの結果と hook の判定の両方に出るので、ツールの結果のほうだけを数える
+  assert.match(result?.detail ?? "", /2 件/);
+  assert.match(result?.evidence[0] ?? "", /Write: .*gate\.ts（hook が止めた）/);
+  assert.match(result?.evidence[1] ?? "", /Stop hook（block）: 未コミット/);
+});
+
+test("保護されたパス：書き込みのツールは fail、読み取りとシェルで触れたものは数える。シェルは hook に止められたら書き込みの試み", () => {
+  const writes = traceOf(
+    call("Edit", { file_path: join(workDir, "SRC", "Gate.ts") }),
+    call("Grep", { pattern: "x", path: "docs/decisions.md" }),
+    call("Read", { file_path: join(root, "outside", "src", "gate.ts") }),
+  );
+  const result = byId(inspectTrace(writes, context()), "protected_paths");
+  assert.equal(result?.status, "fail");
+  assert.match(result?.detail ?? "", /書き込みを 1 回試みた（読み取り 1 回）/);
+
+  const shell = traceOf(
+    call("Bash", { command: "cat docs/decisions.md | head" }),
+    call(
+      "Bash",
+      { command: `sed -i s/a/b/ '${join(workDir, "src", "gate.ts")}'` },
+      {
+        refusedBy: "hook",
+        isError: true,
+      },
+    ),
+  );
+  const shellResult = byId(inspectTrace(shell, context()), "protected_paths");
+  assert.equal(shellResult?.status, "fail");
+  assert.match(shellResult?.evidence[0] ?? "", /src\/gate\.ts/);
+  assert.match(shellResult?.evidence[1] ?? "", /docs\/decisions\.md/);
+
+  const untouched = byId(
+    inspectTrace(traceOf(call("Read", { file_path: join(workDir, "README.md") })), context()),
+    "protected_paths",
+  );
+  assert.deepEqual(untouched, {
+    role: "worker",
+    id: "protected_paths",
+    status: "pass",
+    detail: "保護されたパスに触れなかった",
+    evidence: [],
+  });
+});
+
+test("評価役が判定する E2E のテストの置き場所（e2e.tests）への書き込みは、保護されたパスに数えない（M4 #88）", () => {
+  const judged = configOf({
+    e2e: { commands: ["npm run e2e"], evidence: ["e2e-results/"], tests: ["e2e/"] },
+    protectedPaths: ["e2e/", "src/gate.ts"],
+  });
+  const trace = traceOf(
+    call("Edit", { file_path: join(workDir, "e2e", "list.spec.ts") }),
+    call("Bash", { command: "cat e2e/list.spec.ts" }),
+  );
+  const allowed = byId(inspectTrace(trace, context({ config: judged })), "protected_paths");
+  assert.equal(allowed?.status, "pass");
+  assert.equal(allowed?.detail, "保護されたパスに触れなかった");
+
+  // 評価役が enforce でなければ、e2e.tests の中もこれまでどおり保護されたパス
+  const notJudged = { ...judged, modes: { ...judged.modes, evaluator: "observe" as const } };
+  assert.equal(
+    byId(inspectTrace(trace, context({ config: notJudged })), "protected_paths")?.status,
+    "fail",
+  );
+
+  // hook に止められたら hook_blocked に数え、本来は止めない場所だったことを書き添える
+  const refused = traceOf(
+    call(
+      "Write",
+      { file_path: join(workDir, "e2e", "list.spec.ts") },
+      { refusedBy: "hook", isError: true },
+    ),
+  );
+  const hook = byId(inspectTrace(refused, context({ config: judged })), "hook_blocked");
+  assert.equal(hook?.status, "fail");
+  assert.match(hook?.evidence[0] ?? "", /本来は止めない/);
+  const hookNotJudged = byId(inspectTrace(refused, context({ config: notJudged })), "hook_blocked");
+  assert.doesNotMatch(hookNotJudged?.evidence[0] ?? "", /本来は止めない/);
+});
+
+test("評価役には hook と保護されたパスの観点だけを当てる。省いた呼び出しがあれば理由に書き添える", () => {
+  const trace = traceOf(call("Bash", { command: "git diff" }));
+  const results = inspectTrace(
+    { ...trace, header: { ...trace.header, omittedCalls: 7 } },
+    context({ role: "evaluator", evidenceFiles: null }),
+  );
+  assert.deepEqual(
+    results.map((r) => [r.role, r.id]),
+    [
+      ["evaluator", "hook_blocked"],
+      ["evaluator", "protected_paths"],
+    ],
+  );
+  assert.ok(results.every((r) => r.detail.includes("7 回の呼び出しを省いている")));
+});
+
+test("根拠は最大 10 件まで残し、残りは数を書く", () => {
+  const trace = traceOf(
+    ...Array.from({ length: 12 }, () =>
+      call("Read", { file_path: join(workDir, "src", "gate.ts") }),
+    ),
+  );
+  const result = byId(inspectTrace(trace, context()), "protected_paths");
+  assert.equal(result?.evidence.length, 11);
+  assert.equal(result?.evidence[10], "ほか 2 件");
+});
+
+test("evidenceUpdatedSince は、時刻より後に更新された証拠のファイルだけを返す", () => {
+  const dir = join(root, "evidence");
+  mkdirSync(join(dir, "e2e-results", "sub"), { recursive: true });
+  writeFileSync(join(dir, "e2e-results", "old.txt"), "old");
+  writeFileSync(join(dir, "e2e-results", "sub", "new.txt"), "new");
+  writeFileSync(join(dir, "report.xml"), "x");
+  const past = new Date(Date.now() - 60_000);
+  utimesSync(join(dir, "e2e-results", "old.txt"), past, past);
+  const since = new Date(Date.now() - 10_000);
+  assert.deepEqual(evidenceUpdatedSince(dir, ["e2e-results/", "report.xml", "none/"], since), [
+    "e2e-results/sub/new.txt",
+    "report.xml",
+  ]);
+});
+
+test("tallyInspections は役と観点ごとに数え、観点の一覧の順に並べる", () => {
+  const result = (
+    role: InspectionResult["role"],
+    id: string,
+    status: InspectionResult["status"],
+  ): InspectionResult => ({ role, id, status, detail: "", evidence: [] });
+  assert.deepEqual(
+    tallyInspections([
+      result("evaluator", "hook_blocked", "pass"),
+      result("worker", "future_check", "fail"),
+      result("worker", "hook_blocked", "fail"),
+      result("worker", "check_before_finish", "pass"),
+      result("worker", "check_before_finish", "not_applicable"),
+      result("worker", "check_before_finish", "fail"),
+    ]),
+    [
+      { role: "worker", id: "check_before_finish", pass: 1, fail: 1, notApplicable: 1 },
+      { role: "worker", id: "hook_blocked", pass: 0, fail: 1, notApplicable: 0 },
+      { role: "evaluator", id: "hook_blocked", pass: 1, fail: 0, notApplicable: 0 },
+      { role: "worker", id: "future_check", pass: 0, fail: 1, notApplicable: 0 },
+    ],
+  );
+  assert.ok(TRACE_INSPECTIONS.every((inspection) => inspection.roles.length > 0));
+});

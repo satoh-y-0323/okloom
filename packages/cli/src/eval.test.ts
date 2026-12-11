@@ -81,6 +81,7 @@ function runOf(caseId: string, round: number, change: Partial<EvalRunResult> = {
     gradingCostUsd: 0.5,
     durationMs: 60_000,
     attempts: 1,
+    inspections: [],
     headCommit: "b".repeat(40),
     ...change,
   };
@@ -132,7 +133,7 @@ const summary = () =>
 
 test("点数は全回のうち合った回の割合。費用・時間・試行は点数に混ぜずに並べる。タグごと・事例ごとにも出す", () => {
   const result = summary();
-  assert.equal(result.version, 1);
+  assert.equal(result.version, 2);
   assert.equal(result.durationMs, 600_000);
   assert.deepEqual(result.score, { matched: 2, runs: 4, rate: 0.5, aborted: 1 });
   assert.deepEqual(result.cost, {
@@ -187,7 +188,41 @@ test("readEvalResult は版を確かめて result.json を読む", () => {
   const result = summary();
   writeFileSync(join(dir, EVAL_RESULT_FILE), JSON.stringify(result));
   assert.deepEqual(readEvalResult(dir), result);
-  writeFileSync(join(dir, EVAL_RESULT_FILE), JSON.stringify({ ...result, version: 2 }));
-  assert.throws(() => readEvalResult(dir), /版 1 の採点の結果ではありません/);
+  writeFileSync(join(dir, EVAL_RESULT_FILE), JSON.stringify({ ...result, version: 1 }));
+  assert.throws(() => readEvalResult(dir), /版 2 の採点の結果ではありません/);
   assert.throws(() => readEvalResult(join(root, "none")), /がありません/);
+});
+
+test("トレースの検査の結果を、役と観点ごとにすべての実行の試行で数え、満たさなかったものを実行ごとに書く", () => {
+  const inspection = (attempt: number, status: "pass" | "fail") => ({
+    attempt,
+    role: "worker" as const,
+    id: "check_before_finish",
+    status,
+    detail: status === "fail" ? "動かしていない check のコマンド: npm run check" : "動かした",
+    evidence: [],
+  });
+  const result = summarizeEval({
+    evalId: "E",
+    repoRoot: "/repo",
+    projectDir: ".",
+    harness: { okloomVersion: "0.0.0", commit: "c".repeat(40), dirty: false },
+    startedAt: "2026-12-11T00:00:00.000Z",
+    finishedAt: "2026-12-11T00:10:00.000Z",
+    repeat: 1,
+    cases: [evalCase("a", []), evalCase("b", [])],
+    runs: [
+      runOf("a", 1, { inspections: [inspection(1, "fail"), inspection(2, "pass")] }),
+      runOf("b", 1, { inspections: [inspection(1, "pass")] }),
+    ],
+  });
+  assert.deepEqual(result.inspections, [
+    { role: "worker", id: "check_before_finish", pass: 2, fail: 1, notApplicable: 0 },
+  ]);
+  const table = formatEvalTable(result);
+  assert.match(table, /\| worker \| check_before_finish \| 2 \| 1 \| 0 \|/);
+  assert.match(
+    table,
+    / {2}- トレースの検査（1 回目のworker）check_before_finish: 動かしていない check のコマンド: npm run check/,
+  );
 });
