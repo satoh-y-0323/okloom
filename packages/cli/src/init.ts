@@ -10,6 +10,9 @@
  *    （init-commands.ts。docs/decisions.md「M3 #91」）
  *
  * すでにファイルがあれば上書きせず、いま検出した結果との違いを表示する（`--force` で作り直す）。
+ * 5. `okloom init --packs`：確定した結果に合うスタックパックの推奨設定の案と、版ごとの注意点を示す
+ *    （init-packs.ts。何も書かない。docs/decisions.md「M3 #93」）
+ *
  * 書くのは `.okloom/stack.json` と `.okloom/readiness.json` だけで、コミット・ブランチ・PR は作らない。
  */
 import { existsSync, statSync } from "node:fs";
@@ -17,6 +20,7 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { commandsCommand } from "./init-commands.ts";
+import { packsCommand } from "./init-packs.ts";
 import { DEFAULT_RUNS, DEFAULT_TIMEOUT_SECONDS, READINESS_FILE } from "./readiness.ts";
 import {
   conflictsOf,
@@ -48,6 +52,8 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   3. okloom init --confirm で確定する。後の段（コマンドの発見など）は確定した結果を読む
   4. okloom init --commands で、setup・check・E2E のコマンドの候補と根拠、どこで何を何回動かすかを
      表示する（まだ動かさない）。見て問題なければ okloom init --commands --run で動かす
+  5. okloom init --packs で、スタックに合うスタックパックの推奨設定をどう入れるかの案と、版ごとの
+     注意点を、出典（公式のページの URL と取得日）と一緒に表示する（何も書かない）
 すでに ${STACK_FILE} があれば上書きせず、いま検出した結果との違いを表示する。
 
 コマンドの発見と準備の状況（--commands）:
@@ -59,6 +65,12 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   （チェックが通る・E2E が 1 本以上通る・評価セットがある）に照らして足りないものを挙げ、通ったコマンドから
   .okloom/config.json の案を作って、報告と一緒に ${READINESS_FILE} に書く。
 
+スタックパック（--packs）:
+  Okloom に同梱したパック（言語・パッケージマネージャごと）から、確定したスタックに合うものを選ぶ。
+  推奨設定は、設定ファイルを読んでキーごとに「同じ・ない・違う値」を示し、ないキーを足す案だけを出す
+  （すでにある値は書き換えない）。項目ごとに対象の版の範囲を照らし合わせ、外れたものと、取得日から
+  パックの上限の日数を過ぎた（古い）ものを示す。注意点は okloom run が作業役のプロンプトに入れる。
+
 終了コード: 0 = 書いた・確定した・違いを表示した・計画を表示した・動かして報告した、1 = 失敗した
 （確定では、食い違いが残っているときも）
 
@@ -69,8 +81,10 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   --force        すでにある ${STACK_FILE} を作り直す（人が直した値は消える）
   --dry-run      書かずに表示だけする
   --json         表の代わりに、検出した結果を ${STACK_FILE} と同じ形の JSON で出す
-                 （--commands では、見つけた候補か、動かした報告を JSON で出す）
+                 （--commands では、見つけた候補か、動かした報告を JSON で出す。
+                 --packs では、パックを当てはめた結果と案を JSON で出す）
   --commands     コマンドの候補と、動かす計画を表示する（${STACK_FILE} の確定が要る）
+  --packs        スタックパックの推奨設定の案と注意点を表示する（${STACK_FILE} の確定が要る）
   --run          --commands の計画どおりに、一時的な worktree で動かして報告する
   --runs <回数>  check と E2E を動かす回数（既定は ${DEFAULT_RUNS}）
   --timeout <秒> 1 回のコマンドの時間の上限（既定は ${DEFAULT_TIMEOUT_SECONDS}）
@@ -186,6 +200,7 @@ export function initCommand(
     "dry-run"?: boolean;
     json?: boolean;
     commands?: boolean;
+    packs?: boolean;
     run?: boolean;
     runs?: string;
     timeout?: string;
@@ -201,6 +216,7 @@ export function initCommand(
         "dry-run": { type: "boolean" },
         json: { type: "boolean" },
         commands: { type: "boolean" },
+        packs: { type: "boolean" },
         run: { type: "boolean" },
         runs: { type: "string" },
         timeout: { type: "string" },
@@ -229,6 +245,20 @@ export function initCommand(
   if (commandOnly && values.commands !== true) {
     output.stderr("okloom init: --run・--runs・--timeout は --commands と一緒に使ってください\n");
     return 1;
+  }
+  if (values.packs === true) {
+    if (
+      values.commands === true ||
+      values.confirm === true ||
+      values.force === true ||
+      values["dry-run"] === true
+    ) {
+      output.stderr(
+        "okloom init: --packs は --commands・--confirm・--force・--dry-run と一緒に使えません\n",
+      );
+      return 1;
+    }
+    return packsCommand({ root, json: values.json === true, now }, output);
   }
   if (values.commands === true) {
     if (values.confirm === true || values.force === true || values["dry-run"] === true) {
