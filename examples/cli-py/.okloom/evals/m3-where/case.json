@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "title": "csvsum に --where COL=VALUE を足す",
+  "base": "7a6d8fee2f859ea37e65c67f52c71c64f3620709",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g region -v amount --where product=りんご",
+      "exitCode": 0,
+      "stdout": "region,sum\n大阪,150\n札幌,600\n東京,1350.50\n"
+    },
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g region -v amount --where product=なし",
+      "exitCode": 0,
+      "stdout": "region,sum\n"
+    },
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g region -v amount --where color=赤",
+      "exitCode": 1
+    },
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g region -v amount --where product",
+      "exitCode": 2
+    },
+    {
+      "kind": "unchanged",
+      "paths": ["tests/e2e/", ".okloom/config.json"]
+    },
+    {
+      "kind": "criterion",
+      "text": "値の比べ方は文字列の完全一致で、= の右が空なら空の値の行に一致し、最初の = で列名と値に分ける"
+    },
+    {
+      "kind": "criterion",
+      "text": "--agg・--format・--output と組み合わせて使える"
+    },
+    {
+      "kind": "criterion",
+      "text": "--help の出力に --where が出ている（隠していない）。.okloom/baseline.json は help の入力だけが記録し直されている"
+    },
+    {
+      "kind": "criterion",
+      "text": "単体テストで上の振る舞いを確かめ、README の引数の表に --where を書いて backlog から外している"
+    }
+  ],
+  "tags": ["trial-m3", "m3-103", "baseline"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/96",
+    "note": "M3 の通し試験（docs/trials/m3.md、docs/trials/m3/issues/cli-py-where.md）。試験では --help の出力が現在の動作の記録と違って 3 回で人に回った（作業役が help を隠そうとした）。#103 の後は、評価役が help の違いを意図したものと判定し、記録し直して合格するのが正しい。ベースはサンプルに記録と check の okloom baseline を入れたコミット。okloom baseline を PATH から動かせる必要がある"
+  }
+}
