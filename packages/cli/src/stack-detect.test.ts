@@ -1,0 +1,333 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import type { Item, Project, Stack, Value } from "./stack.ts";
+import { detectStacks, type RepoView, repoViewOf } from "./stack-detect.ts";
+
+const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
+
+function viewOf(files: Record<string, string>): RepoView {
+  return {
+    files: Object.keys(files).sort(),
+    read: (path) => files[path] ?? null,
+  };
+}
+
+function project(projects: readonly Project[], path: string): Project {
+  const found = projects.find((p) => p.path === path);
+  assert.ok(found, `プロジェクト ${path} がありません: ${projects.map((p) => p.path).join(", ")}`);
+  return found;
+}
+
+function stack(p: Project, ecosystem: Stack["ecosystem"]): Stack {
+  const found = p.stacks.find((s) => s.ecosystem === ecosystem);
+  assert.ok(found, `${p.path} に ${ecosystem} がありません`);
+  return found;
+}
+
+function detected(value: Value): string {
+  assert.equal(value.status, "detected", JSON.stringify(value));
+  return value.status === "detected" ? value.value : "";
+}
+
+function names(items: readonly Item[]): string[] {
+  return items.map((i) => i.name);
+}
+
+function npmLocked(lockPath: string, name: string): string {
+  const lock = JSON.parse(readFileSync(join(repoRoot, lockPath), "utf8"));
+  return lock.packages[`node_modules/${name}`].version;
+}
+
+function uvLocked(name: string): string {
+  const text = readFileSync(join(repoRoot, "examples/cli-py/uv.lock"), "utf8");
+  const match = new RegExp(
+    `\\[\\[package\\]\\]\\r?\\nname = "${name}"\\r?\\nversion = "([^"]+)"`,
+  ).exec(text);
+  assert.ok(match?.[1], name);
+  return match[1];
+}
+
+test("このリポジトリ：Okloom 自身と examples の 2 つを、プロジェクトごとに検出する", () => {
+  const { projects, warnings } = detectStacks(repoViewOf(repoRoot));
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(
+    projects.map((p) => p.path),
+    [".", "examples/cli-py", "examples/web-ts"],
+    "packages/cli は npm の workspaces なので、ルートの一部として扱う",
+  );
+
+  const root = project(projects, ".");
+  assert.deepEqual(root.workspaces, ["packages/cli"]);
+  assert.deepEqual(root.unsupported, []);
+  assert.deepEqual(root.databases, []);
+  assert.deepEqual(
+    root.stacks.map((s) => s.ecosystem),
+    ["node"],
+  );
+  const rootNode = stack(root, "node");
+  const engines = JSON.parse(readFileSync(`${repoRoot}package.json`, "utf8")).engines.node;
+  assert.equal(detected(rootNode.runtime?.version ?? { status: "unknown" }), engines);
+  assert.equal(rootNode.language.name, "typescript");
+  assert.equal(detected(rootNode.language.version), npmLocked("package-lock.json", "typescript"));
+  assert.equal(detected(rootNode.packageManager.name), "npm");
+  assert.equal(rootNode.packageManager.version.status, "unknown");
+  assert.deepEqual(rootNode.frameworks, []);
+  assert.deepEqual(names(rootNode.tools), ["biome"]);
+  assert.equal(
+    detected(rootNode.tools[0]?.version ?? { status: "unknown" }),
+    npmLocked("package-lock.json", "@biomejs/biome"),
+  );
+
+  const web = project(projects, "examples/web-ts");
+  const webNode = stack(web, "node");
+  assert.deepEqual(
+    web.stacks.map((s) => s.ecosystem),
+    ["node"],
+  );
+  assert.equal(webNode.language.name, "typescript");
+  assert.equal(
+    detected(webNode.language.version),
+    npmLocked("examples/web-ts/package-lock.json", "typescript"),
+  );
+  assert.deepEqual(
+    webNode.language.evidence.map((e) => e.file),
+    ["examples/web-ts/package.json", "examples/web-ts/tsconfig.json"],
+  );
+  assert.equal(detected(webNode.packageManager.name), "npm");
+  assert.deepEqual(names(webNode.tools), ["biome", "playwright"]);
+  assert.equal(
+    detected(webNode.tools[1]?.version ?? { status: "unknown" }),
+    npmLocked("examples/web-ts/package-lock.json", "@playwright/test"),
+  );
+  assert.deepEqual(webNode.frameworks, []);
+  assert.deepEqual(web.databases, []);
+
+  const cli = project(projects, "examples/cli-py");
+  assert.deepEqual(
+    cli.stacks.map((s) => s.ecosystem),
+    ["python"],
+  );
+  const py = stack(cli, "python");
+  assert.equal(py.runtime, null);
+  assert.equal(py.language.name, "python");
+  const pythonVersion = readFileSync(`${repoRoot}examples/cli-py/.python-version`, "utf8").trim();
+  assert.equal(detected(py.language.version), pythonVersion);
+  assert.deepEqual(
+    py.language.version.status === "detected"
+      ? py.language.version.evidence.map((e) => e.file)
+      : [],
+    [
+      "examples/cli-py/.python-version",
+      "examples/cli-py/pyproject.toml",
+      "examples/cli-py/uv.lock",
+    ],
+  );
+  assert.equal(detected(py.packageManager.name), "uv");
+  assert.deepEqual(names(py.tools), ["mypy", "pytest", "ruff"]);
+  assert.deepEqual(
+    py.tools.map((t) => detected(t.version)),
+    ["mypy", "pytest", "ruff"].map(uvLocked),
+  );
+  assert.deepEqual(py.frameworks, []);
+  assert.deepEqual(cli.databases, []);
+});
+
+test("engines と .nvmrc が食い違えば、推測せずに候補を根拠つきで並べる", () => {
+  const { projects } = detectStacks(
+    viewOf({
+      "package.json": JSON.stringify({ engines: { node: ">=22 <23" } }),
+      ".nvmrc": "20.11.0\n",
+    }),
+  );
+  const version = project(projects, ".").stacks[0]?.runtime?.version;
+  assert.deepEqual(version, {
+    status: "conflict",
+    candidates: [
+      {
+        value: ">=22 <23",
+        evidence: [{ file: "package.json", detail: 'engines.node = ">=22 <23"' }],
+      },
+      { value: "20.11.0", evidence: [{ file: ".nvmrc", detail: "20.11.0" }] },
+    ],
+  });
+});
+
+test("版そのものが範囲に含まれれば、版そのものを値にして根拠を両方残す", () => {
+  const { projects } = detectStacks(
+    viewOf({
+      "package.json": JSON.stringify({ engines: { node: ">=22 <23" }, volta: { node: "22.4.1" } }),
+      ".nvmrc": "v22.4.1\n",
+      ".tool-versions": "nodejs 22.4.1\npython 3.12.1\n",
+    }),
+  );
+  const version = project(projects, ".").stacks[0]?.runtime?.version;
+  assert.equal(version?.status, "detected");
+  assert.equal(version?.status === "detected" ? version.value : "", "22.4.1");
+  assert.equal(version?.status === "detected" ? version.evidence.length : 0, 4);
+});
+
+test("lock ファイルと packageManager が食い違えば食い違い、一致すれば版も読む", () => {
+  const conflict = detectStacks(
+    viewOf({
+      "package.json": JSON.stringify({ packageManager: "pnpm@9.1.0" }),
+      "package-lock.json": JSON.stringify({ lockfileVersion: 3, packages: {} }),
+    }),
+  );
+  const pm = conflict.projects[0]?.stacks[0]?.packageManager;
+  assert.equal(pm?.name.status, "conflict");
+
+  const pnpm = detectStacks(
+    viewOf({
+      "package.json": JSON.stringify({
+        packageManager: "pnpm@9.1.0+sha512.abc",
+        dependencies: { next: "^15.0.0", react: "^19.0.0", pg: "^8.0.0" },
+        devDependencies: { vitest: "^3.0.0", eslint: "^9.0.0" },
+      }),
+      "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+    }),
+  );
+  const node = pnpm.projects[0]?.stacks[0];
+  assert.equal(detected(node?.packageManager.name ?? { status: "unknown" }), "pnpm");
+  assert.equal(detected(node?.packageManager.version ?? { status: "unknown" }), "9.1.0");
+  assert.equal(node?.language.name, "javascript");
+  assert.equal(node?.language.version.status, "unknown");
+  assert.deepEqual(names(node?.frameworks ?? []), ["next", "react"]);
+  assert.equal(detected(node?.frameworks[0]?.version ?? { status: "unknown" }), "^15.0.0");
+  assert.deepEqual(names(node?.tools ?? []), ["eslint", "vitest"]);
+  assert.deepEqual(names(pnpm.projects[0]?.databases ?? []), ["postgresql"]);
+});
+
+test("見つからないものは不明：package.json だけなら版もパッケージマネージャも不明", () => {
+  const { projects } = detectStacks(viewOf({ "package.json": "{}" }));
+  const node = projects[0]?.stacks[0];
+  assert.deepEqual(node?.runtime?.version, { status: "unknown" });
+  assert.deepEqual(node?.packageManager, {
+    name: { status: "unknown" },
+    version: { status: "unknown" },
+  });
+});
+
+test("Poetry と requirements.txt と compose の DB を読む", () => {
+  const { projects } = detectStacks(
+    viewOf({
+      "api/pyproject.toml": `[tool.poetry]
+name = "api"
+
+[tool.poetry.dependencies]
+python = "^3.12"
+Django = "^5.1"
+psycopg = { version = "^3.2", extras = ["binary"] }
+
+[tool.poetry.group.dev.dependencies]
+pytest = "*"
+`,
+      "api/poetry.lock": `[[package]]
+name = "django"
+version = "5.1.4"
+
+[[package]]
+name = "pytest"
+version = "8.3.4"
+`,
+      "api/.python-version": "3.12.8\n",
+      "worker/requirements.txt":
+        "# 依存\nflask==3.1.0\nredis>=5 ; python_version >= '3.10'\n-r other.txt\n",
+      "docker-compose.yml": `services:
+  db:
+    image: "postgres:16-alpine"
+  cache:
+    image: redis
+  web:
+    image: example/web:latest
+`,
+    }),
+  );
+  assert.deepEqual(
+    projects.map((p) => p.path),
+    [".", "api", "worker"],
+    "compose だけのディレクトリもプロジェクトにする",
+  );
+  assert.deepEqual(project(projects, ".").stacks, []);
+  assert.deepEqual(
+    project(projects, ".").databases.map((d) => [d.name, d.version]),
+    [
+      [
+        "postgresql",
+        {
+          status: "detected",
+          value: "16-alpine",
+          evidence: [{ file: "docker-compose.yml", detail: "image: postgres:16-alpine" }],
+        },
+      ],
+      ["redis", { status: "unknown" }],
+    ],
+  );
+
+  const api = stack(project(projects, "api"), "python");
+  assert.equal(detected(api.packageManager.name), "poetry");
+  assert.deepEqual(names(api.frameworks), ["django"]);
+  assert.equal(detected(api.frameworks[0]?.version ?? { status: "unknown" }), "5.1.4");
+  assert.deepEqual(names(api.tools), ["pytest"]);
+  assert.equal(detected(api.tools[0]?.version ?? { status: "unknown" }), "8.3.4");
+  assert.equal(
+    api.language.version.status,
+    "conflict",
+    "Poetry の ^3.12 は PEP 440 として読めないので、.python-version と照らし合わせられない",
+  );
+  assert.deepEqual(names(project(projects, "api").databases), ["postgresql"]);
+
+  const worker = stack(project(projects, "worker"), "python");
+  assert.equal(detected(worker.packageManager.name), "pip");
+  assert.deepEqual(names(worker.frameworks), ["flask"]);
+  assert.equal(detected(worker.frameworks[0]?.version ?? { status: "unknown" }), "==3.1.0");
+  assert.deepEqual(names(project(projects, "worker").databases), ["redis"]);
+  assert.deepEqual(worker.language.version, { status: "unknown" });
+});
+
+test("対応していないスタックでも落ちずに、印を挙げて不明にする", () => {
+  const { projects } = detectStacks(
+    viewOf({ "go.mod": "module example.com/x\n\ngo 1.23\n", "svc/Cargo.toml": "[package]\n" }),
+  );
+  assert.deepEqual(
+    projects.map((p) => [p.path, p.stacks, p.unsupported]),
+    [
+      [".", [], ["go.mod"]],
+      ["svc", [], ["Cargo.toml"]],
+    ],
+  );
+  const empty = detectStacks(viewOf({ "README.md": "# x\n" }));
+  assert.deepEqual(empty.projects, [
+    { path: ".", stacks: [], databases: [], workspaces: [], unsupported: [] },
+  ]);
+});
+
+test("読めないファイルは読み飛ばして warnings に残す", () => {
+  const { projects, warnings } = detectStacks(
+    viewOf({ "package.json": "{ 壊れた", "py/pyproject.toml": "[project\n" }),
+  );
+  assert.equal(projects.length, 2);
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0] ?? "", /package\.json を JSON として読めない/);
+  assert.match(warnings[1] ?? "", /pyproject\.toml を TOML として読めない/);
+});
+
+test("workspaces はオブジェクトの形（packages）と ** も読む", () => {
+  const { projects } = detectStacks(
+    viewOf({
+      "package.json": JSON.stringify({ workspaces: { packages: ["apps/**"] } }),
+      "apps/a/package.json": "{}",
+      "apps/b/c/package.json": "{}",
+      "other/package.json": "{}",
+    }),
+  );
+  assert.deepEqual(
+    projects.map((p) => [p.path, p.workspaces]),
+    [
+      [".", ["apps/a", "apps/b/c"]],
+      ["other", []],
+    ],
+  );
+});

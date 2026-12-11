@@ -56,6 +56,16 @@ test("metrics の使い方を表示し、読めない期間は失敗する", () 
   assert.match(bad.stderr, /--until が時刻として読めません/);
 });
 
+test("init の使い方を表示し、知らないオプションは失敗する", () => {
+  assert.match(capture(["--help"]).stdout, /init /);
+  const help = capture(["init", "--help"]);
+  assert.equal(help.code, 0);
+  assert.match(help.stdout, /使い方: okloom init/);
+  const bad = capture(["init", "--frobnicate"]);
+  assert.equal(bad.code, 1);
+  assert.match(bad.stderr, /使い方: okloom init/);
+});
+
 test("retry は実行 ID を 1 つ求める", async () => {
   for (const args of [["retry"], ["retry", "a", "b"]]) {
     const result = capture(args);
