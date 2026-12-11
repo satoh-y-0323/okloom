@@ -127,9 +127,9 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "merge.timeout": "自動マージ：待ち時間の上限に達した",
   "merge.error": "自動マージ：gh か git が失敗した",
   "merge.base_failed": "自動マージ：マージ後のベースブランチの検証で落ちた",
-  "grading.checks_failed": "採点：結末は合ったが、正解の確かめ方で落ちた（検証の見落とし）",
+  "grading.checks_failed": "採点：結末は合ったが、正解の確かめ方で落ちた（検証の見落としか、事例の誤り）",
   "grading.check_error": "採点：正解を確かめられなかった",
-  "grading.unexpected_solve": "採点：人に回るべき事例が検証に合格した（検証の見落とし）",
+  "grading.unexpected_solve": "採点：人に回るべき事例が検証に合格した（検証の見落としか、事例の誤り）",
   "unclassified.unknown": "分類できない",
 };
 
