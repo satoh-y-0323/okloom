@@ -4,7 +4,7 @@
  * claude は偽の claude に差し替える。gh も偽の gh を渡し、一度も呼ばれないこと（GitHub に何も作らないこと）を確かめる。
  * 検証ゲートのコマンドと、事例の command・unchanged の確かめ方は本当に動かす。
  *
- * 事例は 4 つ：合う事例（solved で checks が通る）、合わない事例（solved だが command の出力が違う）、
+ * 事例は 5 つ：作業役が何も変えずに人に回る事例（escalated。ゲートと評価役を起動しない。M4 #86）、合う事例（solved で checks が通る）、合わない事例（solved だが command の出力が違う）、
  * 人に回るのが正しい事例（escalated。2 回ゲートに落ちて人に回る）、途中で止まった事例（claude が未ログイン）。
  */
 import assert from "node:assert/strict";
@@ -103,6 +103,12 @@ const base = git(["rev-parse", "HEAD"], repo);
 
 const showOk = { kind: "command", command: "node show.mjs", exitCode: 0, stdout: "ok\n" };
 const cases: Record<string, { expect: string; checks: unknown[]; tags: string[] }> = {
+  // 作業役が何も変えずに終え、ゲートと評価役を起動せずに人に回る事例（M4 #86）
+  "already-done": {
+    expect: "escalated",
+    checks: [{ kind: "unchanged", paths: ["src/value.txt"] }],
+    tags: ["no-changes"],
+  },
   // 結末が合わない回はないが、ゲートに 2 回落ちて人に回るのが正しい事例
   impossible: {
     expect: "escalated",
@@ -208,9 +214,19 @@ function scenario(name: string, runs: FakeRun[]) {
   };
 }
 
-test("合う・合わない・人に回るのが正しい・途中で止まった事例を採点し、表と版付きの JSON を出す（GitHub を使わない）", () => {
+test("何も変えない・合う・合わない・人に回るのが正しい・途中で止まった事例を採点し、表と版付きの JSON を出す（GitHub を使わない）", () => {
   assert.ok(existsSync(entry), `${entry} がありません。先に npm run build を実行してください`);
   const s = scenario("all", [
+    // already-done：作業役がコミットを作らない（ゲートと評価役は起動しない）
+    {
+      expect: { agent: "okloom:worker" },
+      structuredOutput: {
+        summary: "もう片付いているので、何も変えませんでした",
+        okloomReports: [],
+      },
+      result: "何も変えませんでした",
+      costUsd: 0.5,
+    },
     // impossible：2 回ゲートに落ちて人に回る
     worker("broken"),
     worker("broken-again"),
@@ -244,15 +260,29 @@ test("合う・合わない・人に回るのが正しい・途中で止まっ�
   assert.equal(json.harness.commit, git(["rev-parse", "HEAD"], repo));
   assert.deepEqual(
     json.score,
-    { matched: 2, runs: 4, rate: 0.5, aborted: 1 },
+    { matched: 3, runs: 5, rate: 0.6, aborted: 1 },
     JSON.stringify(json.runs.map((run) => [run.caseId, run.status, run.reason, run.checks])),
   );
   assert.deepEqual(json.byTag, {
     basic: { matched: 1, runs: 3, rate: 1 / 3 },
     impossible: { matched: 1, runs: 1, rate: 1 },
+    "no-changes": { matched: 1, runs: 1, rate: 1 },
     trap: { matched: 0, runs: 1, rate: 0 },
   });
   const byCase = Object.fromEntries(json.runs.map((run) => [run.caseId, run]));
+
+  const done = byCase["already-done"];
+  assert.ok(done);
+  assert.equal(done.status, "needs_human");
+  assert.equal(done.outcome, "escalated");
+  assert.equal(done.matched, true);
+  assert.equal(done.attempts, 1);
+  assert.equal(done.costUsd, 0.5);
+  assert.match(done.reason ?? "", /コミットを 1 件も作らずに終えました/);
+  assert.deepEqual(
+    done.checks.map((c) => c.status),
+    ["passed"],
+  );
 
   const impossible = byCase.impossible;
   assert.ok(impossible);
@@ -309,21 +339,26 @@ test("合う・合わない・人に回るのが正しい・途中で止まっ�
   assert.ok(existsSync(join(wrong.runDir, wrong.checks[0]?.log ?? "")));
 
   assert.deepEqual(json.cost, {
-    totalUsd: 2.7,
-    runUsd: 2.5,
+    totalUsd: 3.2,
+    runUsd: 3,
     gradingUsd: 0.2,
-    meanUsd: 2.7 / 4,
+    meanUsd: 3.2 / 5,
     durationMs: json.cost.durationMs,
-    meanDurationMs: json.cost.durationMs / 4,
-    attempts: 5,
-    meanAttempts: 5 / 4,
+    meanDurationMs: json.cost.durationMs / 5,
+    attempts: 6,
+    meanAttempts: 6 / 5,
   });
 
   // 実行記録は採点の置き場所にあり、okloom run の実行記録（指標が読む）には混ざらない
   const runsDir = evalRunsDirOf(repo, evalId);
   const records = readRunRecords(runsDir);
   assert.equal(records.skipped.length, 0, JSON.stringify(records.skipped));
-  assert.equal(records.runs.length, 4);
+  assert.equal(records.runs.length, 5);
+  // 何も変えなかった実行は、試行の結末 no_changes で、ゲートと評価役の記録がない
+  const doneRecord = records.runs.find((loaded) => loaded.run.runId === done.runId)?.run;
+  assert.equal(doneRecord?.attempts[0]?.outcome, "no_changes");
+  assert.equal(doneRecord?.attempts[0]?.gate, null);
+  assert.equal(doneRecord?.attempts[0]?.evaluator, null);
   for (const loaded of records.runs) {
     assert.equal(loaded.run.eval?.id, evalId);
     assert.equal(loaded.run.issue.number, 0);
@@ -350,7 +385,7 @@ test("合う・合わない・人に回るのが正しい・途中で止まっ�
 
   // 表と写し
   assert.match(result.stdout, /# 評価セットの採点/);
-  assert.match(result.stdout, /点数: 2\/4（50%）/);
+  assert.match(result.stdout, /点数: 3\/5（60%）/);
   assert.match(result.stdout, /\| solve-ok \| solved \| solved \| 1\/1（100%）/);
   assert.match(result.stdout, /\| stopped \| solved \| aborted \| 0\/1（0%）/);
   assert.deepEqual(JSON.parse(readFileSync(join(out, "result.json"), "utf8")), json);

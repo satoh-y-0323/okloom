@@ -55,7 +55,22 @@ const OUTCOME_LABELS: Readonly<Record<AttemptOutcome, string>> = {
   evaluator_failed: "不合格（③）",
   blocked: "中断（作業役には直せない）",
   worker_failed: "中断（作業役が終わらなかった）",
+  no_changes: "中断（作業役がコミットを作らなかった）",
 };
+
+/**
+ * 作業役がベースからコミットを 1 件も作らなかった回の、人に向けた文章（decisions.md「M4 #86」）。
+ * 作業役の最後の応答は判定に使っていない申告として添える（Issue がもう片付いている、と書くことが多い）
+ */
+export function formatNoChangesFeedback(workerSummary: string): string {
+  const summary = workerSummary.trim();
+  return [
+    "作業役はベースからコミットを 1 件も作らずに終えたので、検証ゲートと評価役を起動しませんでした。",
+    "",
+    "作業役の最後の応答（判定には使っていない申告）:",
+    summary === "" ? "（応答はありませんでした）" : clip(summary, WORKER_SUMMARY_MAX_CHARS),
+  ].join("\n");
+}
 
 function gateCell(attempt: AttemptRecord): string {
   if (attempt.gate === null) return "—";
@@ -269,6 +284,15 @@ export function formatHandOffComment(input: HandOffInput): string {
       fence(clip(a.feedback, FEEDBACK_MAX_CHARS)),
       "",
     );
+  }
+  if (input.attempts.at(-1)?.outcome === "no_changes") {
+    // 何も変えなかった。片付いているかを決めるのは人（decisions.md「M4 #86」）
+    lines.push(
+      "作業役はコミットを作っていません。この Issue がすでに片付いているなら、閉じてください。",
+      "",
+      `まだ片付いていないなら、作業役に足りなかった情報（どこがまだ違うか）を Issue に書き足してから \`${LABEL_NEEDS_HUMAN}\` ラベルを外すと、次の \`okloom run\` でベースの最新から取り込み直します。`,
+    );
+    return lines.join("\n");
   }
   lines.push(
     input.pushed

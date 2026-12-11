@@ -680,6 +680,69 @@ test("作業役が環境のせいで動けなければ Issue を戻し、claude 
   assert.equal(runs[1]?.run.attempts[0]?.outcome, "worker_failed");
 });
 
+// M4 #86 作業役が何も変えなかった実行
+test("作業役がコミットを作らなければ、検証ゲートと評価役を起動せずに人に回し、記録とコメントに残す", () => {
+  const s = scenario(
+    "no-changes",
+    [issueOf(50, "もう片付いた Issue")],
+    [
+      {
+        expect: { agent: "okloom:worker" },
+        structuredOutput: {
+          summary: "Issue の変更はもうベースに入っているので、何も変えませんでした",
+          okloomReports: [],
+        },
+        result: "何も変えませんでした",
+        costUsd: 0.3,
+      },
+      // 起動されないはずの評価役。呼ばれたら呼び出しの数で気づく
+      evaluator(true),
+    ],
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(
+    result.stdout,
+    /作業役がコミットを作らなかったので、検証ゲートと評価役を起動しません/,
+  );
+  assert.match(result.stderr, /Issue #50 を人に回しました/);
+  // 作業役だけが起動され、評価役は起動されない
+  assert.deepEqual(
+    s.calls().map((call) => argOf(call, "--agent")),
+    ["okloom:worker"],
+  );
+  // 検証ゲートも動いていない（出力先がない）
+  const runDir = /実行記録: (.+)/.exec(result.stderr)?.[1]?.trim();
+  assert.ok(runDir, result.stderr);
+  assert.equal(existsSync(join(runDir, "gate-1")), false);
+  assert.equal(existsSync(join(runDir, "evaluator-1")), false);
+
+  // run.json：人に回した結末と、試行の結末 no_changes
+  const run = readRunRecords(runsDirOf(user)).runs.find((r) => r.run.issue.number === 50)?.run;
+  assert.ok(run);
+  assert.equal(run.status, "needs_human");
+  assert.match(run.reason ?? "", /コミットを 1 件も作らずに終えました/);
+  assert.deepEqual(run.commits, []);
+  assert.equal(run.pullRequest, null);
+  assert.equal(run.attempts.length, 1);
+  const attempt = run.attempts[0];
+  assert.equal(attempt?.outcome, "no_changes");
+  assert.equal(attempt?.gate, null);
+  assert.equal(attempt?.evaluator, null);
+  assert.equal(attempt?.headCommit, baseCommit);
+  assert.match(attempt?.feedback ?? "", /もうベースに入っているので/);
+
+  // Issue：人に回す印とコメント。PR は作らず、ブランチも push しない
+  assert.deepEqual(s.issue(50)?.labels, ["okloom", "example:app", "okloom:needs-human"]);
+  const comment = s.issue(50)?.comments?.[0] ?? "";
+  assert.match(comment, /コミットを 1 件も作らずに終えました/);
+  assert.match(comment, /中断（作業役がコミットを作らなかった）/);
+  assert.match(comment, /もうベースに入っているので/);
+  assert.match(comment, /すでに片付いているなら、閉じてください/);
+  assert.equal(s.state().pullRequests, undefined);
+  assert.doesNotMatch(remoteBranches(), /okloom\/issue-50-/);
+});
+
 /** 呼び出しの引数から、オプションの値を読む */
 function argOf(call: FakeCall | undefined, name: string): string | undefined {
   const args = call?.args ?? [];

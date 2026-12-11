@@ -7,7 +7,8 @@
  *    書いた Issue（trust.ts）と、見出しの足りない Issue は、理由をコメントして人に回す。作業役と
  *    評価役には、権限を確かめたときに読んだ題名と本文を渡す
  * 3. 取り込み中の印を付け、ベースのコミットから新しいブランチと worktree を作る
- * 4. 作業役を `claude -p` で起動し、終わるまで待つ。作業役はコミットまで行う
+ * 4. 作業役を `claude -p` で起動し、終わるまで待つ。作業役はコミットまで行う。ベースからのコミットが
+ *    1 件もなければ、ゲートと評価役を起動せずに人に回す（片付いているなら閉じるよう促す）
  * 5. 検証ゲート ①②（gate.ts）、合格なら ③ 評価役（evaluator.ts）で判定する。段ごとのモード（設定の modes。
  *    off・observe・enforce）に従い、observe の段で落ちたものは止めずに試行の記録（observed）に残す
  * 6. 不合格なら、落ちた理由を渡して同じ worktree で作業役を新しく起動し直す（4 に戻る）。
@@ -110,6 +111,7 @@ import {
 import {
   formatHandOffComment,
   formatMergedIssueComment,
+  formatNoChangesFeedback,
   formatPullRequestBody,
   pullRequestTitle,
 } from "./report.ts";
@@ -834,6 +836,27 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
         );
       }
       return handOff(`Okloom の作業役が ${attempt} 回目で終わりませんでした。`);
+    }
+
+    // 作業役がベースからコミットを 1 件も作らなかったら、ゲートと評価役を起動せずに人に回す。やり直させても
+    // 同じ判断になりやすく、片付いているかを決めるのは人（decisions.md「M4 #86」）
+    if (git(["rev-list", "--count", `${baseCommit}..HEAD`], worktree) === "0") {
+      addAttempt({
+        attempt,
+        ...timing(),
+        worker,
+        headCommit,
+        gate: null,
+        evaluator: null,
+        outcome: "no_changes",
+        feedback: formatNoChangesFeedback(workerOutput.summary),
+      });
+      output.stdout(
+        `${attempt} 回目：作業役がコミットを作らなかったので、検証ゲートと評価役を起動しません\n`,
+      );
+      return handOff(
+        "Okloom の作業役は、ベースからコミットを 1 件も作らずに終えました。検証ゲートと評価役は起動していません。",
+      );
     }
 
     const blocked = (

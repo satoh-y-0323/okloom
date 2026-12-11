@@ -68,6 +68,11 @@ export const ATTEMPT_OUTCOMES = [
   "blocked",
   /** 作業役が最後まで動かなかった（claude の失敗・時間切れなど） */
   "worker_failed",
+  /**
+   * 作業役が終わったが、ベースからコミットが 1 件もなかった。①②③ を起動せずに人に回す（M4 #86 で
+   * 足した値。版は上げない。この値を知らない前の版の Okloom は、この記録を読み飛ばす）
+   */
+  "no_changes",
 ] as const;
 export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
 
