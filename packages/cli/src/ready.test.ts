@@ -57,6 +57,8 @@ function project(commands: CommandResult[], checkPasses = true, e2ePasses = true
       e2e: { commands: [], evidence: [] },
       protectedPaths: [],
       issueLabels: ["okloom"],
+      maxFailures: 3,
+      approval: { maxChangedFiles: 10, maxChangedLines: 300 },
     },
     configProblems: [],
   };

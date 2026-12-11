@@ -2,19 +2,20 @@
  * プロジェクト層（リポジトリの地図の CLAUDE.md・verify スキル）と `.okloom/config.json` を、`okloom init` の
  * 材料（検出の結果・コマンドの報告・スタックパック・現在の動作の記録）から作る（docs/decisions.md「M3 #94」）。
  *
- * - 決定論で作るもの：設定（コマンドの報告の案）、スタック・アプリの起動方法・コマンド・E2E の動かし方の節
+ * - 決定論で作るもの：設定（コマンドの報告の案。承認判定の規則の既定値は M3 #107）、スタック・アプリの起動方法・コマンド・E2E の動かし方の節
  * - claude が書くもの：概要・地図（場所と中身）・E2E で確かめる観点。claude には決まった形の JSON
  *   （LAYER_SCHEMA）だけを返させ、形と中身（地図の場所が実在するかなど）を parseLayerDraft で確かめてから、
  *   ファイルの文章は Okloom が組み立てる。組み立てたスキルの書式は checkSkillFile で確かめる
  *
  * ファイルを書く・コミットする・PR を作るのは init-project-layer.ts。ここは純粋な処理だけを置く。
  */
+import { posix } from "node:path";
 import { type Target as AppTarget, BASELINE_COMMAND, type BaselineFile } from "./baseline.ts";
 import { sourceText } from "./command-discovery.ts";
-import { validateConfig } from "./config.ts";
+import { CONFIG_FILE, DEFAULT_MAX_FAILURES, validateConfig } from "./config.ts";
 import type { ProjectPacks } from "./init-packs.ts";
-import type { Outcome, ProjectReport, ReadinessFile } from "./readiness.ts";
-import { verdictLabel } from "./readiness.ts";
+import type { DraftConfig, Outcome, ProjectReport, ReadinessFile } from "./readiness.ts";
+import { DEFAULT_APPROVAL, verdictLabel } from "./readiness.ts";
 import { cell, clip, fence, PR_BODY_MAX_CHARS } from "./report.ts";
 import {
   type Evidence,
@@ -553,16 +554,30 @@ export function renderVerifySkill(
   return lines.join("\n");
 }
 
-/** 設定（`.okloom/config.json`）。コマンドの報告の案をそのまま使い、設定の検証にかける */
+/**
+ * 書く設定。コマンドの報告の案をそのまま使う。不合格の上限と承認判定の規則（M3 #107）がない、
+ * それより前の報告には既定値を足す
+ */
+export function draftConfigOf(report: ProjectReport): DraftConfig {
+  const config: Partial<DraftConfig> = report.config;
+  return {
+    ...report.config,
+    maxFailures: config.maxFailures ?? DEFAULT_MAX_FAILURES,
+    approval: config.approval ?? { ...DEFAULT_APPROVAL },
+  };
+}
+
+/** 設定（`.okloom/config.json`）。コマンドの報告の案を使い、設定の検証にかける */
 export function renderConfig(report: ProjectReport | null): {
   text: string | null;
   problems: string[];
 } {
   if (report === null) return { text: null, problems: ["コマンドの報告にこのプロジェクトがない"] };
   if (report.configProblems.length > 0) return { text: null, problems: [...report.configProblems] };
-  const checked = validateConfig(report.config);
+  const config = draftConfigOf(report);
+  const checked = validateConfig(config);
   if (!checked.ok) return { text: null, problems: [...checked.problems] };
-  return { text: `${JSON.stringify(report.config, null, 2)}\n`, problems: [] };
+  return { text: `${JSON.stringify(config, null, 2)}\n`, problems: [] };
 }
 
 /** プロンプトに入れる、1 つのプロジェクトの材料の要約 */
@@ -915,6 +930,36 @@ function packsSection(materials: LayerMaterials): string[] {
   return lines;
 }
 
+/** 設定に入れた承認判定の規則と、それで何が自動マージされるか（M3 #107） */
+function approvalSection(input: LayerPullRequestInput): string[] {
+  const lines: string[] = [];
+  for (const project of input.materials.projects) {
+    const path = project.project.path;
+    const configPath = path === "." ? CONFIG_FILE : posix.join(path, CONFIG_FILE);
+    const file = input.files.find((f) => f.path === configPath);
+    if (project.report === null || file === undefined) {
+      lines.push(`- ${path}：設定を作っていない`);
+      continue;
+    }
+    const { approval } = draftConfigOf(project.report);
+    const rule = `変わったファイル ${approval.maxChangedFiles} 個以下、かつ足した行と消した行の合計 ${approval.maxChangedLines} 行以下（\`approval.maxChangedFiles\`・\`approval.maxChangedLines\`）`;
+    lines.push(
+      file.placement === "proposal"
+        ? `- ${path}：既存の \`${configPath}\` は書き換えていない。案（\`${file.proposalPath ?? ""}\`）の規則は、${rule}`
+        : `- ${path}：${rule}`,
+    );
+  }
+  lines.push(
+    "",
+    "設定に `approval` があると、検証（check・E2E と証拠・評価役）に合格した PR のうち、規則に当たらないものは `okloom run` が人を待たずに自動マージします。評価役が Issue の求める変化と認めて現在の動作の記録（`.okloom/baseline.json`）を記録し直した PR も、同じ規則で決まります。",
+    "",
+    "規則に関係なく人に回るもの：E2E の証拠がない・依存の定義ファイルを変えた・プロジェクトの外を変えた・取り込んだ後に Issue が書き換えられた・検証の段か hook が enforce でない。",
+    "",
+    '変えるには `.okloom/config.json` の `approval` を書き換えます。触ったら人に回すパスは `escalatePaths`（例：`["CLAUDE.md", ".okloom/baseline.json"]`）、Issue に付いていたら人に回すラベルは `escalateLabels` に書きます。`approval` を消すと、すべての PR が人に回ります。',
+  );
+  return lines;
+}
+
 /** プロジェクト層の PR の本文 */
 export function formatLayerPullRequestBody(input: LayerPullRequestInput): string {
   const proposals = input.files.filter((f) => f.placement === "proposal");
@@ -986,12 +1031,17 @@ export function formatLayerPullRequestBody(input: LayerPullRequestInput): string
     "",
     ...packsSection(input.materials),
     "",
+    "### 承認判定の規則（自動マージしてよい範囲）",
+    "",
+    ...approvalSection(input),
+    "",
     "### 人が確かめるべき点",
     "",
     "- [ ] この PR の中身で、プロジェクトの check が通る（上の「この PR の中身で動かした check」）",
     "- [ ] スタックの検出結果と根拠が正しい（上の表）",
     "- [ ] `.okloom/config.json` の setup・check・E2E と証拠の置き場所が、無人運転で動かしてよいコマンドである",
     "- [ ] `.okloom/config.json` の `protectedPaths` に、作業役に変えさせたくない場所（E2E のテスト・依存・道具の設定）が入っている。`issueLabels` が運用に合っている",
+    "- [ ] `.okloom/config.json` の `approval`（上の「承認判定の規則」）の範囲で、人を待たずに自動マージしてよい",
     "- [ ] CLAUDE.md の概要と地図（claude の下書き）が正しく、作業役の前提にしてよい",
     "- [ ] verify スキルの観点（claude の下書き）が、このアプリで確かめるべきことになっている",
     "- [ ] 足りないもの（上）を、この PR の後にどう補うか",

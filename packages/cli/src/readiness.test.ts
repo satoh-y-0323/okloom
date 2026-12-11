@@ -248,6 +248,8 @@ test("assessProject：足りないものを準備完了の条件に照らして�
     e2e: { commands: ["npm run e2e"], evidence: [] },
     protectedPaths: ["e2e/", "package.json"],
     issueLabels: ["okloom"],
+    maxFailures: 3,
+    approval: { maxChangedFiles: 10, maxChangedLines: 300 },
   });
   assert.match(report.configProblems.join("\n"), /e2e\.evidence/);
 
@@ -348,13 +350,15 @@ test("examples の 2 つ：すべて通ったときの案が、手で書いた�
       [...hand.protectedPaths].sort(),
       path,
     );
-    // 違うところ：ラベル（example:* はこのリポジトリでサンプルを分けるためのもの）・不合格の上限・承認の規則は、
-    // コマンドを動かしても決まらないので案に入れない（既定のラベル okloom と、設定の既定値を使う。#94 と人が決める）
+    // 不合格の上限と承認判定の規則は、コマンドを動かしても決まらないので既定値を入れる（M3 #107）。手で書いた設定と同じ
+    assert.equal(report.config.maxFailures, hand.maxFailures, path);
+    assert.deepEqual(report.config.approval, hand.approval, path);
+    // 違うところ：ラベル（example:* はこのリポジトリでサンプルを分けるためのもの）は既定の okloom だけにする
     assert.deepEqual(report.config.issueLabels, ["okloom"]);
     assert.ok(hand.issueLabels.includes("okloom"));
     assert.deepEqual(
       Object.keys(hand).filter((k) => !(k in report.config)),
-      ["maxFailures", "approval"],
+      [],
       path,
     );
     assert.deepEqual(

@@ -4,7 +4,7 @@
  * コマンドの候補（command-discovery.ts）を一時的な git worktree で実際に動かし、通る・落ちる・時間切れ・
  * コマンドがない・不安定（同じコマンドを繰り返して結果が変わる）を判定する。結果から、準備完了の条件
  * （チェックが通る・E2E が 1 本以上通る・評価セットがある。評価セットは eval-set.ts）に照らして足りないものを挙げ、
- * `.okloom/config.json` の案（setup・check・e2e と evidence・protectedPaths）を作って、設定の検証にかける。
+ * `.okloom/config.json` の案（setup・check・e2e と evidence・protectedPaths・不合格の上限・承認判定の規則）を作って、設定の検証にかける。
  *
  * 報告は `.okloom/readiness.json`（版 2）に書き、後の段（#94 のプロジェクト層と設定の生成、`okloom ready` の準備完了の判定）が
  * `readReadinessFile` で読む。
@@ -25,7 +25,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import type { Candidate, Category, Excluded, ProjectCommands, Stage } from "./command-discovery.ts";
 import { e2eDirs } from "./command-discovery.ts";
-import { validateConfig } from "./config.ts";
+import { DEFAULT_MAX_FAILURES, validateConfig } from "./config.ts";
 import { type EvalSet, evalSetProblems } from "./eval-set.ts";
 import { executeCommand } from "./gate.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
@@ -103,6 +103,12 @@ export type Criteria = {
   readonly evalSet: boolean;
 };
 
+/**
+ * 設定の案に入れる承認判定の規則（docs/decisions.md「M3 #107」）。差分の大きさの上限だけで、
+ * 人に回すパスとラベルは入れない。init の PR を人が承認してから効く
+ */
+export const DEFAULT_APPROVAL = { maxChangedFiles: 10, maxChangedLines: 300 } as const;
+
 /** 設定の案。`.okloom/config.json` と同じ形で、ラベルは既定の `okloom` だけを入れる */
 export type DraftConfig = {
   readonly version: 1;
@@ -111,6 +117,8 @@ export type DraftConfig = {
   readonly e2e: { readonly commands: readonly string[]; readonly evidence: readonly string[] };
   readonly protectedPaths: readonly string[];
   readonly issueLabels: readonly string[];
+  readonly maxFailures: number;
+  readonly approval: { readonly maxChangedFiles: number; readonly maxChangedLines: number };
 };
 
 export type ProjectReport = {
@@ -489,6 +497,8 @@ export function assessProject(
     e2e: { commands: e2ePassing.map((r) => r.command), evidence },
     protectedPaths: protectedPathsOf(view, project.path),
     issueLabels: ["okloom"],
+    maxFailures: DEFAULT_MAX_FAILURES,
+    approval: { ...DEFAULT_APPROVAL },
   };
   const validation = validateConfig(JSON.parse(JSON.stringify(config)));
   const configProblems = validation.ok ? [] : validation.problems;
