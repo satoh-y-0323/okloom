@@ -60,6 +60,7 @@ import {
 } from "./config.ts";
 import {
   DEFAULT_EVALUATOR_TIMEOUT_MS,
+  EVALUATOR_TRACE_FILE,
   type EvaluationResult,
   evaluate,
   formatEvaluationFeedback,
@@ -106,6 +107,7 @@ import {
   type RunStatus,
   readRunRecords,
   runsDirOf,
+  type TraceRecord,
   writeRunRecord,
 } from "./records.ts";
 import {
@@ -116,6 +118,8 @@ import {
   pullRequestTitle,
 } from "./report.ts";
 import { stackNotesAtRef } from "./stack-pack.ts";
+import type { Trace } from "./trace.ts";
+import { evidenceUpdatedSince, type InspectionResult, inspectTrace } from "./trace-inspection.ts";
 import {
   formatRejected,
   issueDigest,
@@ -298,13 +302,16 @@ export class RunLog {
     writeRunRecord(this.#dir, this.#record);
   }
 
-  /** observed と reports を省けば空（observe で止めなかったもの・報告がない） */
+  /** observed・reports・traces・inspections を省けば空（observe で止めなかったもの・報告・トレースがない） */
   addAttempt(
-    attempt: Omit<AttemptRecord, "observed" | "reports"> &
-      Partial<Pick<AttemptRecord, "observed" | "reports">>,
+    attempt: Omit<AttemptRecord, "observed" | "reports" | "traces" | "inspections"> &
+      Partial<Pick<AttemptRecord, "observed" | "reports" | "traces" | "inspections">>,
   ): void {
     this.update({
-      attempts: [...this.#record.attempts, { observed: [], reports: [], ...attempt }],
+      attempts: [
+        ...this.#record.attempts,
+        { observed: [], reports: [], traces: [], inspections: [], ...attempt },
+      ],
     });
   }
 }
@@ -758,6 +765,8 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     };
     output.stdout(`${attempt} 回目：作業役を起動します\n`);
     const recordName = `worker-${attempt}.json`;
+    const traceName = `worker-${attempt}.trace.jsonl`;
+    const workerStartedAt = new Date();
     const workerBudget = budget.status();
     const workerLimits = launchLimits(workerBudget, WORKER_TIMEOUT_MS);
     // 前の回の会話は続けず（--resume しない）、毎回新しく起動して落ちた理由だけを渡す（decisions.md M1 #25）
@@ -792,6 +801,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
         OKLOOM_PROJECT_DIR: projectDir,
       },
       recordFile: join(runDir, recordName),
+      traceFile: join(runDir, traceName),
     });
     budget.add(result.output?.costUsd ?? null);
     const headCommit = git(["rev-parse", "HEAD"], worktree);
@@ -801,7 +811,42 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     );
     /** この回の Okloom への報告。評価役を起動したら、評価役の分を足す */
     let reports: readonly ProblemReport[] = workerOutput.reports;
-    const addAttempt: typeof log.addAttempt = (record) => log.addAttempt({ reports, ...record });
+    /** この回のトレースと検査の結果（decisions.md「M4 #117」）。評価役を起動したら、評価役の分を足す */
+    let traces: readonly TraceRecord[] = [];
+    let inspections: readonly InspectionResult[] = [];
+    const addTrace = (
+      role: TraceRecord["role"],
+      file: string,
+      trace: Trace | null,
+      evidenceFiles: readonly string[] | null,
+    ): void => {
+      if (trace === null) return;
+      traces = [
+        ...traces,
+        {
+          role,
+          file,
+          toolCalls: trace.header.toolCalls,
+          omittedCalls: trace.header.omittedCalls,
+        },
+      ];
+      const results = inspectTrace(trace, { role, config, workDir, evidenceFiles });
+      inspections = [...inspections, ...results];
+      const failed = results.filter((r) => r.status === "fail");
+      if (failed.length > 0) {
+        output.stdout(
+          `${attempt} 回目：${role === "worker" ? "作業役" : "評価役"}のトレースの検査で満たさなかった観点：${failed.map((r) => `${r.id}（${r.detail}）`).join("、")}\n`,
+        );
+      }
+    };
+    addTrace(
+      "worker",
+      traceName,
+      result.trace,
+      evidenceUpdatedSince(workDir, config.e2e.evidence, workerStartedAt),
+    );
+    const addAttempt: typeof log.addAttempt = (record) =>
+      log.addAttempt({ reports, traces, inspections, ...record });
     const worker: AttemptRecord["worker"] = {
       record: recordName,
       outcome: result.ok ? "ok" : result.kind,
@@ -943,6 +988,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
         });
         budget.add(evaluation.costUsd);
         reports = [...reports, ...evaluation.reports];
+        addTrace("evaluator", `${evaluatorDir}/${EVALUATOR_TRACE_FILE}`, evaluation.trace, null);
         evaluatorSummary = {
           dir: evaluatorDir,
           status: evaluation.status,

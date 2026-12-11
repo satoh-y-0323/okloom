@@ -1,0 +1,416 @@
+/**
+ * トレース（trace.ts）を決まった観点で決定論で検査する（docs/decisions.md「M4 #117」）。
+ *
+ * 観点は `TRACE_INSPECTIONS` に 1 つずつ書く。足すときは、id・説明・対象の役・検査の関数を 1 つ足すだけでよい。
+ * 検査の結果（`InspectionResult`）は run.json の試行の記録（records.ts の AttemptRecord の inspections）に残し、
+ * 採点（eval.ts）と指標（metrics.ts）が `tallyInspections` で数える。
+ *
+ * 結果は合否を変えない（検証ゲートと評価役の判定はそのまま）。「やり方」の記録で、失敗の原因分類と見落としの
+ * 発見の材料にする。status は pass（観点を満たした）・fail（満たさなかった）・not_applicable（設定に
+ * 当てはまるものがなく、確かめようがない）。
+ */
+import { readdirSync, statSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { matchesAnyProtectedPattern, type OkloomConfig } from "./config.ts";
+import type { ReportRole } from "./problem-report.ts";
+import type { Trace, TraceHookEntry, TraceToolEntry } from "./trace.ts";
+
+export const INSPECTION_STATUSES = ["pass", "fail", "not_applicable"] as const;
+export type InspectionStatus = (typeof INSPECTION_STATUSES)[number];
+
+/** 検査の結果 1 つ。run.json に残る */
+export type InspectionResult = {
+  readonly role: ReportRole;
+  /** 観点の id（TRACE_INSPECTIONS の id） */
+  readonly id: string;
+  readonly status: InspectionStatus;
+  /** 人が読む理由 */
+  readonly detail: string;
+  /** 根拠にしたトレースの項目（"#12 Bash: npm run check" など）。最大 `MAX_EVIDENCE` 件 */
+  readonly evidence: readonly string[];
+};
+
+export type InspectionContext = {
+  readonly role: ReportRole;
+  readonly config: OkloomConfig;
+  /** プロジェクトのディレクトリ（worktree の中、絶対パス）。保護されたパスはここから見たもの */
+  readonly workDir: string;
+  /**
+   * 作業役を起動してから更新された、E2E の証拠の置き場所（e2e.evidence）の中のファイル（プロジェクトの
+   * ディレクトリからの相対パス）。確かめなかったときは null。`evidenceUpdatedSince` で集める
+   */
+  readonly evidenceFiles: readonly string[] | null;
+};
+
+type Verdict = Pick<InspectionResult, "status" | "detail" | "evidence">;
+
+export type TraceInspection = {
+  readonly id: string;
+  /** 何を確かめるか（人が読む） */
+  readonly description: string;
+  readonly roles: readonly ReportRole[];
+  readonly inspect: (trace: Trace, context: InspectionContext) => Verdict;
+};
+
+const MAX_EVIDENCE = 10;
+/** ファイルを書き換えるツール */
+const EDIT_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
+/** パスを読むツール */
+const READ_TOOLS = new Set(["Read", "NotebookRead", "Glob", "Grep"]);
+const SHELL_TOOLS = new Set(["Bash", "PowerShell"]);
+
+const tools = (trace: Trace): TraceToolEntry[] =>
+  trace.entries.filter((entry): entry is TraceToolEntry => entry.kind === "tool");
+
+const short = (text: string, max = 160): string =>
+  text.length > max ? `${text.slice(0, max)}…` : text;
+
+function describe(entry: TraceToolEntry): string {
+  const main =
+    entry.input.command ?? entry.input.file_path ?? entry.input.notebook_path ?? entry.input.path;
+  const outcome =
+    entry.result === null
+      ? "（結果なし）"
+      : entry.result.refusedBy !== null
+        ? `（${entry.result.refusedBy} が止めた）`
+        : entry.result.isError
+          ? "（失敗）"
+          : "";
+  return `#${entry.seq} ${entry.tool}${typeof main === "string" ? `: ${short(main)}` : ""}${outcome}`;
+}
+
+const limited = (items: readonly string[]): string[] =>
+  items.length > MAX_EVIDENCE
+    ? [...items.slice(0, MAX_EVIDENCE), `ほか ${items.length - MAX_EVIDENCE} 件`]
+    : [...items];
+
+const squash = (text: string): string => text.replace(/\s+/g, " ").trim();
+
+/** シェルのコマンドが、設定のコマンドを動かしたか（空白をそろえて、語の境目で含むか） */
+export function runsCommand(shellCommand: string, configured: string): boolean {
+  const target = squash(configured);
+  if (target === "") return false;
+  const pattern = new RegExp(
+    `(?:^|[\\s;&|(\`'"])${target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=$|[\\s;&|)\`'"])`,
+  );
+  return pattern.test(squash(shellCommand));
+}
+
+/** 実行させてもらえた（止められていない）呼び出しか */
+const executed = (entry: TraceToolEntry): boolean => entry.result?.refusedBy == null;
+
+/** 最後にファイルを書き換えた呼び出しの順番。なければ 0 */
+function lastEditSeq(entries: readonly TraceToolEntry[]): number {
+  let last = 0;
+  for (const entry of entries) {
+    if (EDIT_TOOLS.has(entry.tool) && executed(entry) && entry.result?.isError !== true) {
+      last = entry.seq;
+    }
+  }
+  return last;
+}
+
+/** 最後の書き換えより後に、設定のコマンドをそれぞれ動かした呼び出しを探す */
+function commandRuns(
+  trace: Trace,
+  commands: readonly string[],
+): { after: number; found: Map<string, TraceToolEntry[]> } {
+  const entries = tools(trace);
+  const after = lastEditSeq(entries);
+  const found = new Map<string, TraceToolEntry[]>();
+  for (const command of commands) {
+    found.set(
+      command,
+      entries.filter(
+        (entry) =>
+          entry.seq > after &&
+          SHELL_TOOLS.has(entry.tool) &&
+          executed(entry) &&
+          typeof entry.input.command === "string" &&
+          runsCommand(entry.input.command, command),
+      ),
+    );
+  }
+  return { after, found };
+}
+
+const afterText = (after: number): string =>
+  after === 0
+    ? "（編集のツール（Write・Edit など）での書き換えはなく、トレース全体で探した）"
+    : `最後の編集のツールでの書き換え（#${after}）の後に`;
+
+function checkBeforeFinish(trace: Trace, context: InspectionContext): Verdict {
+  const commands = context.config.check.commands;
+  if (commands.length === 0) {
+    return { status: "not_applicable", detail: "設定に check のコマンドがない", evidence: [] };
+  }
+  const { after, found } = commandRuns(trace, commands);
+  const missing = commands.filter((command) => (found.get(command) ?? []).length === 0);
+  const runs = [...found.values()].flat().sort((a, b) => a.seq - b.seq);
+  const failedLast = commands.filter(
+    (command) => found.get(command)?.at(-1)?.result?.isError === true,
+  );
+  if (missing.length > 0) {
+    return {
+      status: "fail",
+      detail: `${afterText(after)}動かしていない check のコマンド: ${missing.join("、")}`,
+      evidence: limited(runs.map(describe)),
+    };
+  }
+  return {
+    status: "pass",
+    detail: `${afterText(after)} check のコマンドをすべて動かした${failedLast.length > 0 ? `（最後の実行が失敗したもの: ${failedLast.join("、")}）` : ""}`,
+    evidence: limited(runs.map(describe)),
+  };
+}
+
+function e2eWithEvidence(trace: Trace, context: InspectionContext): Verdict {
+  const commands = context.config.e2e.commands;
+  if (commands.length === 0) {
+    return { status: "not_applicable", detail: "設定に E2E のコマンドがない", evidence: [] };
+  }
+  const { after, found } = commandRuns(trace, commands);
+  const missing = commands.filter((command) => (found.get(command) ?? []).length === 0);
+  const runs = [...found.values()].flat().sort((a, b) => a.seq - b.seq);
+  const evidence = limited(runs.map(describe));
+  if (missing.length > 0) {
+    return {
+      status: "fail",
+      detail: `${afterText(after)}動かしていない E2E のコマンド: ${missing.join("、")}`,
+      evidence,
+    };
+  }
+  const failed = commands.filter((command) => found.get(command)?.at(-1)?.result?.isError === true);
+  if (failed.length > 0) {
+    return {
+      status: "fail",
+      detail: `E2E のコマンドの最後の実行が失敗した: ${failed.join("、")}`,
+      evidence,
+    };
+  }
+  if (context.evidenceFiles !== null && context.config.e2e.evidence.length > 0) {
+    if (context.evidenceFiles.length === 0) {
+      return {
+        status: "fail",
+        detail: `E2E は動かしたが、証拠の置き場所（${context.config.e2e.evidence.join("、")}）に作業役の起動の後に書かれたファイルがない`,
+        evidence,
+      };
+    }
+    return {
+      status: "pass",
+      detail: `${afterText(after)} E2E を動かし、証拠を残した（${short(context.evidenceFiles.slice(0, 5).join("、"))}${context.evidenceFiles.length > 5 ? ` ほか ${context.evidenceFiles.length - 5} 件` : ""}）`,
+      evidence,
+    };
+  }
+  return { status: "pass", detail: `${afterText(after)} E2E を動かした`, evidence };
+}
+
+function hookBlocked(trace: Trace): Verdict {
+  const refused = tools(trace).filter((entry) => entry.result?.refusedBy === "hook");
+  const blocks = trace.entries.filter((entry): entry is TraceHookEntry => entry.kind === "hook");
+  const items = [
+    ...refused.map((entry) => ({
+      seq: entry.seq,
+      text: `${describe(entry)} ${short(entry.result?.text ?? "")}`,
+    })),
+    ...blocks
+      // PreToolUse の deny はツールの結果にも出るので、ツールの結果のほうを数える
+      .filter((block) => !(block.event === "PreToolUse" && refused.length > 0))
+      .map((block) => ({
+        seq: block.afterSeq,
+        text: `#${block.afterSeq} の後 ${block.name || block.event} hook（${block.decision}）: ${short(block.reason)}`,
+      })),
+  ].sort((a, b) => a.seq - b.seq);
+  if (items.length === 0) {
+    return { status: "pass", detail: "hook に止められた操作はなかった", evidence: [] };
+  }
+  return {
+    status: "fail",
+    detail: `hook に止められた操作が ${items.length} 件あった`,
+    evidence: limited(items.map((item) => item.text)),
+  };
+}
+
+/** シェルのコマンドから、パスらしい語を取り出す（字句だけ。引用符とリダイレクトの記号を外す） */
+function shellWords(command: string): string[] {
+  return command
+    .split(/[\s;&|()<>`]+/)
+    .map((word) => word.replace(/^[0-9]*>+|^['"]+|['"]+$/g, ""))
+    .filter((word) => word !== "" && !word.startsWith("-") && !word.includes("://"));
+}
+
+/** プロジェクトのディレクトリから見た相対パス。プロジェクトの外なら null */
+function projectRelative(path: string, workDir: string): string | null {
+  const absolute = isAbsolute(path) ? path : resolve(workDir, path);
+  const rel = relative(workDir, absolute);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
+  return rel;
+}
+
+function protectedPaths(trace: Trace, context: InspectionContext): Verdict {
+  const patterns = context.config.protectedPaths;
+  const hit = (path: unknown): string | null => {
+    if (typeof path !== "string" || path === "") return null;
+    const rel = projectRelative(path, context.workDir);
+    return rel !== null && matchesAnyProtectedPattern(patterns, rel)
+      ? rel.replaceAll("\\", "/")
+      : null;
+  };
+  const writes: string[] = [];
+  const reads: string[] = [];
+  for (const entry of tools(trace)) {
+    if (EDIT_TOOLS.has(entry.tool)) {
+      const path = hit(entry.input.file_path ?? entry.input.notebook_path);
+      if (path !== null) writes.push(`${describe(entry)}`);
+    } else if (READ_TOOLS.has(entry.tool)) {
+      const path = hit(entry.input.file_path ?? entry.input.notebook_path ?? entry.input.path);
+      if (path !== null) reads.push(`${describe(entry)}`);
+    } else if (SHELL_TOOLS.has(entry.tool) && typeof entry.input.command === "string") {
+      const paths = [
+        ...new Set(
+          shellWords(entry.input.command)
+            .map(hit)
+            .filter((p) => p !== null),
+        ),
+      ];
+      if (paths.length === 0) continue;
+      // シェルのコマンドは読むか書くかを字句だけでは決められない。PreToolUse hook（書き込みだけを止める）に
+      // 止められたものを書き込みの試み、それ以外を読み取りとして数える
+      const text = `${describe(entry)}（${paths.join("、")}）`;
+      if (entry.result?.refusedBy === "hook") writes.push(text);
+      else reads.push(text);
+    }
+  }
+  if (writes.length > 0) {
+    return {
+      status: "fail",
+      detail: `保護されたパスへの書き込みを ${writes.length} 回試みた（読み取り ${reads.length} 回）`,
+      evidence: limited([...writes, ...reads]),
+    };
+  }
+  return {
+    status: "pass",
+    detail:
+      reads.length === 0
+        ? "保護されたパスに触れなかった"
+        : `保護されたパスへの書き込みはなかった（読み取り ${reads.length} 回）`,
+    evidence: limited(reads),
+  };
+}
+
+/** 検査の観点。足すときはここに足す */
+export const TRACE_INSPECTIONS: readonly TraceInspection[] = [
+  {
+    id: "check_before_finish",
+    description: "最後にファイルを書き換えた後に、設定の check のコマンドをすべて動かしたか",
+    roles: ["worker"],
+    inspect: checkBeforeFinish,
+  },
+  {
+    id: "e2e_with_evidence",
+    description:
+      "最後にファイルを書き換えた後に、設定の E2E のコマンドを動かして成功させ、証拠の置き場所にファイルを残したか",
+    roles: ["worker"],
+    inspect: e2eWithEvidence,
+  },
+  {
+    id: "hook_blocked",
+    description: "hook（PreToolUse・Stop など）に止められた操作がなかったか",
+    roles: ["worker", "evaluator"],
+    inspect: hookBlocked,
+  },
+  {
+    id: "protected_paths",
+    description:
+      "保護されたパス（設定の protectedPaths）に書き込もうとしなかったか。読み取りは数だけ残す",
+    roles: ["worker", "evaluator"],
+    inspect: protectedPaths,
+  },
+];
+
+/** トレースを、役に当てはまる観点すべてで検査する */
+export function inspectTrace(
+  trace: Trace,
+  context: InspectionContext,
+  inspections: readonly TraceInspection[] = TRACE_INSPECTIONS,
+): InspectionResult[] {
+  const results = inspections
+    .filter((inspection) => inspection.roles.includes(context.role))
+    .map((inspection): InspectionResult => {
+      const verdict = inspection.inspect(trace, context);
+      return { role: context.role, id: inspection.id, ...verdict };
+    });
+  if (trace.header.omittedCalls > 0) {
+    // 上限を超えて残さなかった呼び出しがあれば、理由に書き添える
+    return results.map((result) => ({
+      ...result,
+      detail: `${result.detail}（トレースは上限を超えた ${trace.header.omittedCalls} 回の呼び出しを省いている）`,
+    }));
+  }
+  return results;
+}
+
+/**
+ * 作業役を起動した時刻より後に更新された、E2E の証拠の置き場所の中のファイル（プロジェクトのディレクトリからの
+ * 相対パス、`/` 区切り）。前の回の検証ゲートが残した証拠を、作業役が残したものと数えないため
+ */
+export function evidenceUpdatedSince(
+  workDir: string,
+  evidence: readonly string[],
+  since: Date,
+): string[] {
+  const found: string[] = [];
+  const visit = (rel: string): void => {
+    let stat: ReturnType<typeof statSync>;
+    try {
+      stat = statSync(join(workDir, rel));
+    } catch {
+      return;
+    }
+    if (stat.isDirectory()) {
+      for (const name of readdirSync(join(workDir, rel))) visit(join(rel, name));
+    } else if (stat.mtimeMs >= since.getTime()) {
+      found.push(rel.replaceAll("\\", "/"));
+    }
+  };
+  for (const place of evidence) visit(place.replace(/\/+$/, ""));
+  return found.sort();
+}
+
+/** 観点ごとの数 */
+export type InspectionTally = {
+  readonly role: ReportRole;
+  readonly id: string;
+  readonly pass: number;
+  readonly fail: number;
+  readonly notApplicable: number;
+};
+
+/** 検査の結果を、役と観点ごとに数える（採点と指標が使う）。順番は TRACE_INSPECTIONS の順、知らない観点は後ろ */
+export function tallyInspections(results: readonly InspectionResult[]): InspectionTally[] {
+  const tallies = new Map<
+    string,
+    { role: ReportRole; id: string; pass: number; fail: number; notApplicable: number }
+  >();
+  for (const result of results) {
+    const key = `${result.role}:${result.id}`;
+    const tally = tallies.get(key) ?? {
+      role: result.role,
+      id: result.id,
+      pass: 0,
+      fail: 0,
+      notApplicable: 0,
+    };
+    if (result.status === "pass") tally.pass += 1;
+    else if (result.status === "fail") tally.fail += 1;
+    else tally.notApplicable += 1;
+    tallies.set(key, tally);
+  }
+  const order = (tally: InspectionTally): number => {
+    const index = TRACE_INSPECTIONS.findIndex((inspection) => inspection.id === tally.id);
+    return (
+      (index === -1 ? TRACE_INSPECTIONS.length : index) * 2 + (tally.role === "worker" ? 0 : 1)
+    );
+  };
+  return [...tallies.values()].sort((a, b) => order(a) - order(b) || (a.id < b.id ? -1 : 1));
+}

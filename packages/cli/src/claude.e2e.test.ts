@@ -85,7 +85,9 @@ test("ビルドした起動部分で、偽の claude がファイルを書き換
   assert.deepEqual(record.args, [
     "-p",
     "--output-format",
-    "json",
+    "stream-json",
+    "--verbose",
+    "--include-hook-events",
     "--agent",
     "okloom:worker",
     "--allowedTools",

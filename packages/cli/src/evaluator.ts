@@ -36,6 +36,7 @@ import {
   REPORT_INSTRUCTIONS,
   REPORTS_SCHEMA,
 } from "./problem-report.ts";
+import type { Trace } from "./trace.ts";
 
 /** 評価役のエージェント定義（plugin/agents/evaluator.md） */
 export const EVALUATOR_AGENT = "okloom:evaluator";
@@ -47,6 +48,8 @@ export const DEFAULT_EVALUATOR_TIMEOUT_MS = 30 * 60 * 1000;
 export const EVALUATION_RESULT_FILE = "evaluation.json";
 /** 出力先に書く、評価役の起動の記録（runClaude の recordFile） */
 export const EVALUATOR_RECORD_FILE = "claude.json";
+/** 出力先に書く、評価役のトレース（runClaude の traceFile。trace.ts） */
+export const EVALUATOR_TRACE_FILE = "trace.jsonl";
 /** プロンプトに入れる差分の上限。超えた分は評価役が evaluatorReadCommands の `git diff` で読む */
 const DIFF_MAX_CHARS = 200_000;
 /** hook（Stop・PreToolUse）が作業役を見分ける環境変数。評価役には渡さない */
@@ -213,6 +216,8 @@ export type EvaluationResult = {
    * 合否には使わない
    */
   readonly reports: readonly ProblemReport[];
+  /** 評価役のトレース（trace.ts。出力先の trace.jsonl に書いたもの）。起動しなかったときは null */
+  readonly trace: Trace | null;
   readonly sessionId: string | null;
   readonly costUsd: number | null;
   readonly startedAt: string;
@@ -750,6 +755,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     ...(options.maxBudgetUsd === undefined ? {} : { maxBudgetUsd: options.maxBudgetUsd }),
     env: evaluatorEnv(options.env ?? process.env),
     recordFile: join(outDir, EVALUATOR_RECORD_FILE),
+    traceFile: join(outDir, EVALUATOR_TRACE_FILE),
   });
 
   let after: Snapshot | undefined;
@@ -827,6 +833,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     criteria,
     claudeFailure: run.ok ? null : run.kind,
     reports: parseReports(run.output?.structuredOutput, "evaluator"),
+    trace: run.trace,
     sessionId: run.output?.sessionId ?? null,
     costUsd: run.output?.costUsd ?? null,
     startedAt: startedAt.toISOString(),
