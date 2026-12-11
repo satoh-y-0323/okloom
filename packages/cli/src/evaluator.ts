@@ -50,7 +50,7 @@ export const EVALUATOR_RECORD_FILE = "claude.json";
 /** プロンプトに入れる差分の上限。超えた分は評価役が evaluatorReadCommands の `git diff` で読む */
 const DIFF_MAX_CHARS = 200_000;
 /** hook（Stop・PreToolUse）が作業役を見分ける環境変数。評価役には渡さない */
-const HOOK_ENV = ["OKLOOM_RUN_ID", "OKLOOM_BASE_COMMIT", "OKLOOM_PROJECT_DIR"];
+const HOOK_ENV = ["OKLOOM_RUN_ID", "OKLOOM_BASE_COMMIT", "OKLOOM_PROJECT_DIR", "OKLOOM_EVAL_ID"];
 
 /**
  * 評価役が Bash で動かせる読み取りのコマンド。引数まで決めた形だけを許す。前方一致で許すと

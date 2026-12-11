@@ -42,9 +42,18 @@ export const PRE_TOOL_USE_HOOK_RECORD_FILE = "pre-tool-use-hook.jsonl";
  * needs_human：Issue を人に回した（検証に合格しない、作業役には直せない理由、作業役の失敗、PR を作れない）。
  * returned：作業役か評価役の claude が環境のせい（無い・未ログイン・異常終了・壊れた出力）で動けず、
  * Issue を人に回さずに取り込む前に戻した（M2 #60。理由は environmentFailure、隔離したかは quarantined）。
- * failed：ランナー自身が途中で失敗した（git・gh の失敗など）。Issue の印は付いたままのことがある
+ * failed：ランナー自身が途中で失敗した（git・gh の失敗など）。Issue の印は付いたままのことがある。
+ * passed：評価セットの採点（`okloom eval`。M4 #116）で検証に合格し、承認判定まで済ませた。採点なので PR は作らない
+ * （eval のある記録だけ）
  */
-export const RUN_STATUSES = ["running", "pr_created", "needs_human", "returned", "failed"] as const;
+export const RUN_STATUSES = [
+  "running",
+  "pr_created",
+  "needs_human",
+  "returned",
+  "failed",
+  "passed",
+] as const;
 export type RunStatus = (typeof RUN_STATUSES)[number];
 
 /** 1 回の試行（作業役 → ①② → ③）の結末 */
@@ -304,6 +313,22 @@ export type RunRecord = {
    * 項目）。準備完了でなくても止めずに進む（警告だけ）。この項目を足す前の記録は null
    */
   readonly readiness: ReadinessRecord | null;
+  /**
+   * 評価セットの採点（`okloom eval`）の実行なら、採点 ID・事例・何回目か（M4 #116 で足した項目）。
+   * 採点の実行は Issue を持たないので、issue の number は 0、url は事例の元の Issue（なければ空）。
+   * `okloom run` の実行とこの項目を足す前の記録は null
+   */
+  readonly eval: EvalRunRef | null;
+};
+
+/** 評価セットの採点の 1 回（eval.ts） */
+export type EvalRunRef = {
+  /** 採点 ID（置き場所の okloom/evals/<採点 ID>/） */
+  readonly id: string;
+  /** 事例の ID（`.okloom/evals/<事例の ID>/`） */
+  readonly caseId: string;
+  /** 同じ事例の何回目か（1 から） */
+  readonly round: number;
 };
 
 /** 準備完了の条件 */
@@ -390,6 +415,20 @@ export function runsDirOf(cwd: string): string {
     );
   }
   return join(result.stdout.trim(), "okloom", "runs");
+}
+
+/**
+ * 評価セットの採点の置き場所（`<git の共通ディレクトリ>/okloom/evals`。decisions.md「M4 #116」）。採点ごとに
+ * `<採点 ID>/` を作り、その下の `runs/<実行 ID>/` に実行記録を書く。hook（plugin/lib/hook-common.ts の stateDirOf）は
+ * 環境変数 OKLOOM_EVAL_ID があれば同じ場所に書く。`okloom run` の実行記録（runsDirOf）とは分け、指標に混ぜない
+ */
+export function evalsDirOf(cwd: string): string {
+  return join(runsDirOf(cwd), "..", "evals");
+}
+
+/** 採点 1 回の実行記録の置き場所（`<evalsDirOf>/<採点 ID>/runs`） */
+export function evalRunsDirOf(cwd: string, evalId: string): string {
+  return join(evalsDirOf(cwd), evalId, "runs");
 }
 
 /** run.json を書く。書く前に形を検証し、崩れていれば例外（ランナーの不具合） */
@@ -569,6 +608,15 @@ function environmentFailureOf(value: unknown, path: string): EnvironmentFailureR
   };
 }
 
+function evalRefOf(value: unknown, path: string): EvalRunRef {
+  const r = objectAt(value, path);
+  return {
+    id: stringAt(r, "id", path),
+    caseId: stringAt(r, "caseId", path),
+    round: integerAt(r, "round", path, 1),
+  };
+}
+
 function readinessOf(value: unknown, path: string): ReadinessRecord {
   const r = objectAt(value, path);
   return {
@@ -708,7 +756,12 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         commit: stringAt(base, "commit", `${p}.base`),
       },
       issue: {
-        number: integerAt(issue, "number", `${p}.issue`, 1),
+        number: integerAt(
+          issue,
+          "number",
+          `${p}.issue`,
+          r.eval === undefined || r.eval === null ? 1 : 0,
+        ),
         title: stringAt(issue, "title", `${p}.issue`),
         url: stringAt(issue, "url", `${p}.issue`),
       },
@@ -745,6 +798,7 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         r.readiness === undefined || r.readiness === null
           ? null
           : readinessOf(r.readiness, `${p}.readiness`),
+      eval: r.eval === undefined || r.eval === null ? null : evalRefOf(r.eval, `${p}.eval`),
     };
     if (
       record.approval !== null &&
@@ -788,6 +842,18 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
       return {
         ok: false,
         reason: "run.json の quarantined が true なのに、environmentFailure がありません",
+      };
+    }
+    if (record.status === "passed" && record.eval === null) {
+      return { ok: false, reason: "run.json の status が passed なのに、eval がありません" };
+    }
+    if (record.eval !== null && (record.status === "pr_created" || record.pullRequest !== null)) {
+      return { ok: false, reason: "run.json の eval（採点の実行）なのに、PR を作っています" };
+    }
+    if (record.eval !== null && record.issue.number !== 0) {
+      return {
+        ok: false,
+        reason: "run.json の eval（採点の実行）なのに、issue.number が 0 ではありません",
       };
     }
     if (record.status === "pr_created" && record.pullRequest === null) {
