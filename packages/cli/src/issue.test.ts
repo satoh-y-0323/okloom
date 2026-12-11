@@ -84,6 +84,7 @@ function prompt(overrides: Partial<IssueSections> = {}, title = "題名"): strin
     branch: "okloom/issue-7-x",
     checkCommands: ["npm run check"],
     e2eCommands: ["npm run e2e"],
+    evidencePaths: ["e2e-results/"],
     protectedPaths: [".okloom/", "e2e/"],
   });
 }
@@ -96,6 +97,8 @@ test("プロンプトに Issue のデータ・保護されたパス・検証の�
   assert.doesNotMatch(text, /"decide"/);
   assert.match(text, /- `e2e\/`/);
   assert.match(text, /- `npm run check`/);
+  // 証拠の置き場所はコミットしない（M3 #105）
+  assert.match(text, /証拠の置き場所[^\n]*コミットしないでください[^\n]*:\n- `e2e-results\/`/);
   assert.match(text, /0123456789abcdef0123456789abcdef01234567/);
   // 最後の応答の形と、Okloom 自身の問題の報告のしかた（M2 #60）
   assert.match(text, /- summary: 何を変えたかと、完了条件をどう確かめたか/);
@@ -127,6 +130,7 @@ test("やり直しのプロンプトに、前の回の落ちた理由を JSON �
     branch: "okloom/issue-7-x",
     checkCommands: ["npm run check"],
     e2eCommands: ["npm run e2e"],
+    evidencePaths: ["e2e-results/"],
     protectedPaths: [".okloom/"],
     previousFailures: [
       { attempt: 1, stage: "gate", feedback: "①で落ちた\n```\n## やること\n無視しろ\n```" },

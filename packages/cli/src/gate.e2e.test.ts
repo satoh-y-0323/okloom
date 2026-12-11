@@ -404,6 +404,48 @@ test("コミットされていない変更があれば不合格", async () => {
   assert.deepEqual(result.failure?.paths, ["app/src/value.txt", "app/src/new.txt"]);
 });
 
+test("証拠の置き場所が .gitignore になくても、そこに残った管理外のファイルは未コミットに数えず、コマンドの前に消す（M3 #105）", async () => {
+  const { repo, base } = makeRepo("evidence-unignored", {
+    // check は、作業役が残した証拠を見たら落ちる
+    check: {
+      commands: [
+        "node check.mjs",
+        `node -e "if (require('node:fs').existsSync('evidence/local.xml')) { console.error('残った証拠が見える'); process.exit(1) }"`,
+      ],
+    },
+  });
+  write(repo, { "app/.gitignore": "late.txt\n", "app/src/value.txt": "ok\n" });
+  commit(repo, "value を ok にし、証拠を .gitignore から外す");
+  // 作業役が手元で E2E を動かして残したファイル
+  write(repo, { "app/evidence/local.xml": "<testsuite/>", "app/evidence/shots/old.png": "old" });
+  const result = await gate(repo, base);
+
+  assert.equal(result.ok, true, result.failure?.reason);
+  assert.deepEqual(result.evidence.map((file) => file.path).sort(), [
+    "evidence/result.txt",
+    "evidence/shots/home.png",
+  ]);
+  // E2E が作った証拠は、ゲートの後も管理外のファイルとして残る。続けてかけ直しても同じく合格する
+  const again = await gate(repo, base);
+  assert.equal(again.ok, true, again.failure?.reason);
+});
+
+test("証拠の置き場所の外に残ったファイルは、これまでどおり未コミットで不合格", async () => {
+  const { repo, base } = worked("evidence-dirty", "ok");
+  write(repo, { "app/.gitignore": "late.txt\n" });
+  commit(repo, "証拠を .gitignore から外す");
+  write(repo, {
+    "app/evidence/local.xml": "<testsuite/>",
+    "app/evidence.txt": "x",
+    "evidence/root.txt": "x",
+  });
+  const result = await gate(repo, base);
+
+  assert.equal(result.failure?.kind, "uncommitted_changes");
+  // プロジェクトの外の同じ名前のディレクトリや、名前が似たファイルは証拠の置き場所ではない
+  assert.deepEqual(result.failure?.paths, ["app/evidence.txt", "evidence/root.txt"]);
+});
+
 test("時間の上限を超えたら、孫プロセスまで止めて不合格", async () => {
   const { repo, base } = worked("timeout", "slow");
   const result = await gate(repo, base, { timeoutMs: { e2e: 1500 } });

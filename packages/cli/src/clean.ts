@@ -4,21 +4,25 @@
  * 対象は実行記録（records.ts）を読める実行のうち、終わったもの（status が running でない）。
  * worktree は `git worktree remove` で消す。コミットされていない変更や、追跡していないファイルがあれば
  * git が断るので、その worktree は残して理由を出す（--force で消す）。ブランチは --branches のときだけ
- * 消す（人に回した実行のコミットは、push していなければ手元のブランチにしかない）。リモートのブランチ・
+ * 消す（人に回した実行のコミットは、push していなければ手元のブランチにしかない）。
+ * 残っているのが E2E の証拠の置き場所（ベースのコミットの設定の e2e.evidence）の中の管理外のファイルだけなら、
+ * 先にそれを消す。.gitignore になくても、ゲートの E2E が毎回作る出力なので（docs/decisions.md「M3 #105」）。リモートのブランチ・
  * 実行記録・PR と Issue には触れない。
  */
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
+import { isEvidencePath, readConfigAtRef } from "./config.ts";
 import { type RunRecord, readRunRecords, runsDirOf } from "./records.ts";
 
 export const CLEAN_HELP = `使い方: okloom clean [オプション]
 
 終わった okloom run の worktree を片付ける。対象は、git の共通ディレクトリの下の okloom/runs/ に
 実行記録があり、終わった（実行中でない）実行。実行記録・リモートのブランチ・PR・Issue には触れない。
-コミットされていない変更や、追跡していないファイル（.gitignore で除いたものは除く）が残る worktree は、
-消さずに理由を出す。
+コミットされていない変更や、追跡していないファイル（.gitignore で除いたものと、E2E の証拠の置き場所の
+中のものは除く）が残る worktree は、消さずに理由を出す。
 
 終了コード: 0 = 片付けた（片付けるものがなかった）、1 = 消せないものがあった
 
@@ -58,6 +62,33 @@ export type CleanResult = {
   readonly failed: readonly string[];
 };
 
+/**
+ * worktree に残っているのが証拠の置き場所の中の管理外のファイルだけなら、置き場所を消す。
+ * ほかの変更があるか、設定を読めなければ何もしない（git worktree remove が断る）
+ */
+function removeLeftoverEvidence(run: RunRecord): void {
+  const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], run.worktree);
+  if (!status.ok || status.out === "") return;
+  let config: ReturnType<typeof readConfigAtRef>;
+  try {
+    config = readConfigAtRef({
+      repoDir: run.worktree,
+      ref: run.base.commit,
+      projectDir: run.projectDir,
+    });
+  } catch {
+    return;
+  }
+  const entries = status.out.split("\0").filter((entry) => entry !== "");
+  const onlyEvidence = entries.every(
+    (entry) => entry.startsWith("?? ") && isEvidencePath(config, run.projectDir, entry.slice(3)),
+  );
+  if (!onlyEvidence) return;
+  for (const path of config.e2e.evidence) {
+    rmSync(join(run.worktree, run.projectDir, path), { recursive: true, force: true });
+  }
+}
+
 /** 1 つの実行の worktree と、指定すればブランチを消す。もう無いものは何もしない */
 export function cleanRun(repoDir: string, run: RunRecord, options: CleanOptions): CleanResult {
   const removed: string[] = [];
@@ -65,6 +96,7 @@ export function cleanRun(repoDir: string, run: RunRecord, options: CleanOptions)
   let worktreeRemains = false;
   if (existsSync(run.worktree)) {
     const label = `worktree ${run.worktree}`;
+    if (!options.dryRun && !options.force) removeLeftoverEvidence(run);
     const result = options.dryRun
       ? { ok: true, out: "" }
       : git(["worktree", "remove", ...(options.force ? ["--force"] : []), run.worktree], repoDir);

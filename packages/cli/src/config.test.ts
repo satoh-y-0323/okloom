@@ -10,6 +10,7 @@ import {
   ConfigError,
   configPathInRepo,
   isBaselineCommand,
+  isEvidencePath,
   isProtectedPath,
   parseConfig,
   readConfigAtRef,
@@ -264,6 +265,38 @@ test("configPathInRepo はプロジェクトのディレクトリを / 区切り
   assert.equal(configPathInRepo("examples\\web-ts\\"), "examples/web-ts/.okloom/config.json");
   assert.equal(configPathInRepo("./examples/cli-py"), "examples/cli-py/.okloom/config.json");
   assert.throws(() => configPathInRepo("../other"), ConfigError);
+});
+
+test("isEvidencePath はリポジトリのルートからのパスが、プロジェクトの証拠の置き場所の中かを見る（M3 #105）", () => {
+  const result = validateConfig({
+    ...minimal,
+    e2e: { commands: ["npm run e2e"], evidence: ["e2e-results", "out/report.xml"] },
+  });
+  assert.ok(result.ok);
+  const { config } = result;
+  // プロジェクトがリポジトリのルート
+  assert.equal(isEvidencePath(config, ".", "e2e-results/junit.xml"), true);
+  assert.equal(isEvidencePath(config, ".", "e2e-results"), true);
+  assert.equal(isEvidencePath(config, ".", "out/report.xml"), true);
+  assert.equal(isEvidencePath(config, ".", "out/other.xml"), false);
+  assert.equal(isEvidencePath(config, ".", "e2e-results-old/junit.xml"), false);
+  assert.equal(isEvidencePath(config, ".", "src/e2e-results/junit.xml"), false);
+  // プロジェクトがサブディレクトリ
+  assert.equal(
+    isEvidencePath(config, "examples/cli-py", "examples/cli-py/e2e-results/a.xml"),
+    true,
+  );
+  assert.equal(
+    isEvidencePath(config, "./examples/cli-py/", "examples/cli-py/e2e-results/a.xml"),
+    true,
+  );
+  assert.equal(isEvidencePath(config, "examples/cli-py", "e2e-results/a.xml"), false);
+  assert.equal(
+    isEvidencePath(config, "examples/cli-py", "examples/web-ts/e2e-results/a.xml"),
+    false,
+  );
+  // ゲートが消すのは書いたとおりのパスなので、大文字小文字の違うものは含めない
+  assert.equal(isEvidencePath(config, ".", "E2E-Results/junit.xml"), false);
 });
 
 test("isProtectedPath は / で終わるものをディレクトリ、ほかを 1 つのファイルとして扱う", () => {

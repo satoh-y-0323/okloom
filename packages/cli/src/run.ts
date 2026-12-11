@@ -718,6 +718,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
         branch,
         checkCommands: config.check.commands,
         e2eCommands: config.e2e.commands,
+        evidencePaths: config.e2e.evidence,
         protectedPaths: config.protectedPaths,
         baselineJudged,
         previousFailures: failures,

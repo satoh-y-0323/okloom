@@ -95,6 +95,34 @@ test("未コミットの変更があれば止め、ファイルを示す", () =>
   assert.match(output.reason, /1 回目/);
 });
 
+test("証拠の置き場所の中の管理外のファイルは、.gitignore になくても未コミットに数えない（M3 #105）", () => {
+  const { repo, base } = makeRepo("app");
+  mkdirSync(join(repo, "app", "out", "shots"), { recursive: true });
+  writeFileSync(join(repo, "app", "out", "junit.xml"), "<testsuite/>");
+  writeFileSync(join(repo, "app", "out", "shots", "home.png"), "png");
+  const env = envOf(base, { OKLOOM_PROJECT_DIR: "app" });
+  assert.deepEqual(runStopHook(input(repo), { env }), {});
+
+  // 置き場所の外（ルートの out/ や、名前の似たファイル）は止める
+  mkdirSync(join(repo, "out"), { recursive: true });
+  writeFileSync(join(repo, "out", "x.txt"), "x");
+  writeFileSync(join(repo, "app", "out.txt"), "x");
+  const output = runStopHook(input(repo), { env });
+  assert.ok("decision" in output);
+  assert.match(output.reason, /\?\? app\/out\.txt/);
+  assert.match(output.reason, /\?\? out\/x\.txt/);
+  assert.doesNotMatch(output.reason, /junit\.xml|home\.png/);
+});
+
+test("名前を変えたファイルは「元 -> 先」で示す", () => {
+  const { repo, base } = makeRepo();
+  git(repo, "mv", "ok.txt", "renamed.txt");
+  writeFileSync(join(repo, "ok.txt"), "ok\n");
+  const output = runStopHook(input(repo), { env: envOf(base) });
+  assert.ok("decision" in output);
+  assert.match(output.reason, /R {2}ok\.txt -> renamed\.txt/);
+});
+
 test("チェックが通らなければ止め、コマンドと出力を示す", () => {
   const { repo, base } = makeRepo();
   git(repo, "rm", "-q", "ok.txt");

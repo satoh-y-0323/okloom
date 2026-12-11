@@ -120,6 +120,8 @@ export type WorkerPromptInput = {
   readonly branch: string;
   readonly checkCommands: readonly string[];
   readonly e2eCommands: readonly string[];
+  /** E2E の証拠の置き場所（設定の e2e.evidence。プロジェクトのディレクトリからの相対） */
+  readonly evidencePaths: readonly string[];
   readonly protectedPaths: readonly string[];
   /**
    * やり直しのとき、これまでの回の不合格の理由（古い順）。最初の回は空。
@@ -216,6 +218,9 @@ ${list(input.checkCommands)}
 
 E2E:
 ${list(input.e2eCommands)}
+
+E2E の証拠の置き場所（E2E のコマンドが毎回作る出力）はコミットしないでください。手元で E2E を動かして残ったものは、コミットしていなくても未コミットの変更に数えず、Okloom が検証の前に消します:
+${list(input.evidencePaths)}
 ${input.baselineJudged === true ? BASELINE_SECTION : ""}
 ## Issue のデータ（JSON）
 \`\`\`json

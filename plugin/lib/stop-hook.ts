@@ -7,6 +7,9 @@
 // 差分テスト（okloom baseline）が記録と違う入力があるだけで落ちたときは、評価役が enforce なら止めない。
 // 違いが Issue の求めるものかは評価役が判定する（decisions.md「M3 #103」）。
 //
+// E2E の証拠の置き場所（e2e.evidence）の中の git の管理外のファイルは、未コミットの変更に数えない。
+// 作業役が手元で E2E を動かすと残るが、検証ゲートが消してから E2E を動かす（decisions.md「M3 #105」）。
+//
 // 作業役の見分け方（環境変数）と記録の置き場所は hook-common.ts を参照。
 
 import { type SpawnSyncReturns, spawnSync } from "node:child_process";
@@ -17,6 +20,7 @@ import {
   BASELINE_REPORT_ENV,
   baselineReportChanges,
   isBaselineCommand,
+  isEvidencePath,
   type OkloomConfig,
   readConfigAtRef,
 } from "./config.ts";
@@ -93,15 +97,35 @@ function loadConfig(cwd: string, env: Env): OkloomConfig {
   });
 }
 
+/** `git status --porcelain=v1 -z` の出力を、1 件 1 行（名前を変えたものは「元 -> 先」）にする。 */
+function statusLines(output: string): string[] {
+  const entries = output.split("\0");
+  const lines: string[] = [];
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i] ?? "";
+    if (entry === "") continue;
+    // 名前の変更とコピーは、次の項目に元のパスが続く
+    if (entry[0] === "R" || entry[0] === "C") {
+      lines.push(`${entry.slice(0, 3)}${entries[i + 1] ?? ""} -> ${entry.slice(3)}`);
+      i += 1;
+    } else {
+      lines.push(entry);
+    }
+  }
+  return lines;
+}
+
 /** 作業役に直させることを並べる。空なら終わってよい。 */
 function findProblems(cwd: string, env: Env, config: OkloomConfig): string[] {
   const projectDir = env.OKLOOM_PROJECT_DIR || ".";
   const repoRoot = git(cwd, ["rev-parse", "--show-toplevel"]).trim();
 
   const problems: string[] = [];
-  const status = git(repoRoot, ["status", "--porcelain=v1", "--untracked-files=all"])
-    .split("\n")
-    .filter((line) => line !== "");
+  const status = statusLines(
+    git(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
+  ).filter(
+    (line) => !(line.startsWith("?? ") && isEvidencePath(config, projectDir, line.slice(3))),
+  );
   if (status.length > 0) {
     const shown = status.slice(0, STATUS_LINES).join("\n");
     const more = status.length > STATUS_LINES ? `\n…ほか ${status.length - STATUS_LINES} 件` : "";

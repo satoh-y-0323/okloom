@@ -108,7 +108,14 @@ const projectConfigs = {
     issueLabels: ["okloom", "example:relaxed-off"],
     modes: { check: "off", e2e: "off", evaluator: "off" },
   },
+  // 証拠の置き場所を .gitignore に入れていないプロジェクト（M3 #105）
+  "evidence-unignored": {
+    ...config,
+    issueLabels: ["okloom", "example:evidence-unignored"],
+  },
 };
+/** .gitignore に証拠の置き場所を入れないプロジェクト */
+const unignoredProjects = new Set(["evidence-unignored"]);
 
 // 確定したスタック（TypeScript 7.0.2）。作業役にスタックパックの注意点を渡す（M3 #93）
 const stackFile = {
@@ -166,7 +173,7 @@ write(seed, {
 for (const [project, projectConfig] of Object.entries(projectConfigs)) {
   write(seed, {
     [`${project}/.okloom/config.json`]: `${JSON.stringify(projectConfig, null, 2)}\n`,
-    [`${project}/.gitignore`]: "evidence/\n",
+    [`${project}/.gitignore`]: unignoredProjects.has(project) ? "node_modules/\n" : "evidence/\n",
     [`${project}/check.mjs`]: CHECK,
     [`${project}/e2e.mjs`]: E2E,
     [`${project}/src/value.txt`]: "base\n",
@@ -883,6 +890,47 @@ test("observe：①③ と hook が落ちても止めずに PR を作り、止�
     /- テスト：`node check\.mjs` を Okloom が動かして落ちましたが、observe なので止めませんでした/,
   );
   assert.match(pr.body, /observe で止めなかったもの\*\*（enforce なら不合格）/);
+});
+
+test("証拠の置き場所が .gitignore になくても、作業役が手元で動かした E2E の出力で Stop hook とゲートが落ちない（M3 #105）", () => {
+  const s = scenario(
+    "evidence-unignored",
+    [
+      issueOf(45, "value を ok にする（証拠が ignore されない）", [
+        "okloom",
+        "example:evidence-unignored",
+      ]),
+    ],
+    [
+      {
+        ...worker("ok", ["コミットしないでください", "- `evidence/`"]),
+        writeFiles: { "src/value.txt": "ok\n", "evidence/local.xml": "<testsuite/>" },
+        commands: [
+          // 作業役が手元で E2E を動かし、証拠の置き場所に出力が残る
+          [process.execPath, "e2e.mjs"],
+          ["git", "add", "src/value.txt"],
+          ["git", "commit", "--quiet", "-m", "value を ok にする"],
+          // Stop hook（enforce）：証拠の置き場所の中の管理外のファイルでは止めない
+          hookCall("stop-hook.ts", { hook_event_name: "Stop" }),
+        ],
+      },
+      evaluator(true),
+    ],
+    {},
+    "evidence-unignored",
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(s.calls().length, 2);
+  assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/);
+  const gate = JSON.parse(
+    readFileSync(join(runDirOf(result.stdout), "gate-1", "gate.json"), "utf8"),
+  ) as { ok: boolean; evidence: { path: string }[] };
+  assert.equal(gate.ok, true);
+  assert.deepEqual(
+    gate.evidence.map((file) => file.path),
+    ["evidence/result.txt"],
+  );
 });
 
 test("off：①②③ を動かさずに PR を作り、検証の方法は「なし」と残して人に回す", () => {

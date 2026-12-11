@@ -5,7 +5,9 @@
  * ランナーが自分で動かして判定する。作業役の自己申告は使わない。段は次の順で、最初に落ちた段で止める。
  *
  * 1. config：設定をベースのコミットから読む（E2E のコマンドや証拠の置き場所がない設定もここで落ちる）
- * 2. worktree：コミットされていない変更がない（判定したものと PR に載るものを同じにする）
+ * 2. worktree：コミットされていない変更がない（判定したものと PR に載るものを同じにする）。
+ *    証拠の置き場所（e2e.evidence）の中の git の管理外のファイルは数えず、この段を通ったらすぐ消す
+ *    （E2E のコマンドが毎回作る出力で、.gitignore にあるかはプロジェクトによる。decisions.md「M3 #105」）
  * 3. protected：ベースから保護されたパス（設定の protectedPaths と常に保護するパス、リポジトリのルートの REPO_PROTECTED_PATHS）を変えていない
  * 4. setup → 5. check → 6. e2e：設定のコマンドを、プロジェクトのディレクトリで shell を通して順に動かす
  * 7. evidence：E2E が作った証拠を集め、1 つもなければ不合格
@@ -46,6 +48,7 @@ import {
   CONFIG_FILE,
   configPathInRepo,
   isBaselineCommand,
+  isEvidencePath,
   isProtectedPath,
   type Mode,
   matchesAnyProtectedPattern,
@@ -359,6 +362,13 @@ export function prepareOutDir(outDir: string, worktreeDir: string): void {
   mkdirSync(outDir, { recursive: true });
 }
 
+/** 証拠の置き場所を消す。git で管理されたファイルがないことは、設定の段で確かめてある */
+function removeEvidence(projectAbs: string, config: OkloomConfig): void {
+  for (const path of config.e2e.evidence) {
+    rmSync(join(projectAbs, path), { recursive: true, force: true });
+  }
+}
+
 /** 検証ゲートの ① と ② を動かす。結果は出力先の gate.json にも書く */
 export async function runGate(options: GateOptions): Promise<GateResult> {
   const startedAt = new Date();
@@ -444,10 +454,15 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   }
   passedStages.push("config");
 
-  // 2. コミットされていない変更（ignore されたファイルは数えない）
+  // 2. コミットされていない変更（ignore されたファイルと、証拠の置き場所の中の管理外のファイルは数えない）
   const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir);
   if (!status.ok) return fail("worktree", "git_error", status.error);
-  const dirty = nulList(status.stdout).map((line) => line.slice(3));
+  const dirty = nulList(status.stdout)
+    .filter(
+      (line) =>
+        !(line.startsWith("?? ") && isEvidencePath(config, options.projectDir, line.slice(3))),
+    )
+    .map((line) => line.slice(3));
   if (dirty.length > 0) {
     return fail(
       "worktree",
@@ -457,6 +472,8 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     );
   }
   passedStages.push("worktree");
+  // 残っていた証拠（作業役が手元で動かした E2E や前の実行の出力）を、どのコマンドにも見せない
+  removeEvidence(projectAbs, config);
 
   // 3. 保護されたパス（ベースのコミットと HEAD を比べる）。大文字小文字の違いも同じパスとみなすので、
   //    pathspec で絞らずに全体の差分を見る。リポジトリのルートの既定の保護パス（CI の定義など）も見る。
@@ -510,10 +527,8 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       continue;
     }
     if (stage === "e2e") {
-      // 作業役や前の実行が置いたファイルを証拠に数えないよう、E2E の前に消す
-      for (const path of config.e2e.evidence) {
-        rmSync(join(projectAbs, path), { recursive: true, force: true });
-      }
+      // setup と check が作ったファイルを証拠に数えないよう、E2E の前にも消す
+      removeEvidence(projectAbs, config);
     }
     const timeoutMs = options.timeoutMs?.[stage] ?? DEFAULT_COMMAND_TIMEOUT_MS;
     let failure: GateFailure | null = null;
