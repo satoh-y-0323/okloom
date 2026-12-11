@@ -153,7 +153,11 @@ test("設定にコマンドがなければ not_applicable。証拠を確かめ�
   const empty = inspectTrace(
     trace,
     context({
-      config: { ...configOf(), check: { commands: [] }, e2e: { commands: [], evidence: [] } },
+      config: {
+        ...configOf(),
+        check: { commands: [] },
+        e2e: { commands: [], evidence: [], tests: [] },
+      },
     }),
   );
   assert.equal(byId(empty, "check_before_finish")?.status, "not_applicable");
@@ -231,6 +235,41 @@ test("保護されたパス：書き込みのツールは fail、読み取りと
     detail: "保護されたパスに触れなかった",
     evidence: [],
   });
+});
+
+test("評価役が判定する E2E のテストの置き場所（e2e.tests）への書き込みは、保護されたパスに数えない（M4 #88）", () => {
+  const judged = configOf({
+    e2e: { commands: ["npm run e2e"], evidence: ["e2e-results/"], tests: ["e2e/"] },
+    protectedPaths: ["e2e/", "src/gate.ts"],
+  });
+  const trace = traceOf(
+    call("Edit", { file_path: join(workDir, "e2e", "list.spec.ts") }),
+    call("Bash", { command: "cat e2e/list.spec.ts" }),
+  );
+  const allowed = byId(inspectTrace(trace, context({ config: judged })), "protected_paths");
+  assert.equal(allowed?.status, "pass");
+  assert.equal(allowed?.detail, "保護されたパスに触れなかった");
+
+  // 評価役が enforce でなければ、e2e.tests の中もこれまでどおり保護されたパス
+  const notJudged = { ...judged, modes: { ...judged.modes, evaluator: "observe" as const } };
+  assert.equal(
+    byId(inspectTrace(trace, context({ config: notJudged })), "protected_paths")?.status,
+    "fail",
+  );
+
+  // hook に止められたら hook_blocked に数え、本来は止めない場所だったことを書き添える
+  const refused = traceOf(
+    call(
+      "Write",
+      { file_path: join(workDir, "e2e", "list.spec.ts") },
+      { refusedBy: "hook", isError: true },
+    ),
+  );
+  const hook = byId(inspectTrace(refused, context({ config: judged })), "hook_blocked");
+  assert.equal(hook?.status, "fail");
+  assert.match(hook?.evidence[0] ?? "", /本来は止めない/);
+  const hookNotJudged = byId(inspectTrace(refused, context({ config: notJudged })), "hook_blocked");
+  assert.doesNotMatch(hookNotJudged?.evidence[0] ?? "", /本来は止めない/);
 });
 
 test("評価役には hook と保護されたパスの観点だけを当てる。省いた呼び出しがあれば理由に書き添える", () => {

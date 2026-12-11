@@ -22,6 +22,7 @@ const base = {
   commands: [],
   evidence: [],
   baselineChanges: [],
+  e2eTestChanges: [],
 } as const;
 
 function evidence(count: number): EvidenceFile[] {

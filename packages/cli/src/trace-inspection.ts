@@ -11,7 +11,12 @@
  */
 import { readdirSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { matchesAnyProtectedPattern, type OkloomConfig } from "./config.ts";
+import {
+  e2eTestsJudged,
+  isE2eTestPath,
+  matchesAnyProtectedPattern,
+  type OkloomConfig,
+} from "./config.ts";
 import type { ReportRole } from "./problem-report.ts";
 import type { Trace, TraceHookEntry, TraceToolEntry } from "./trace.ts";
 
@@ -205,13 +210,19 @@ function e2eWithEvidence(trace: Trace, context: InspectionContext): Verdict {
   return { status: "pass", detail: `${afterText(after)} E2E を動かした`, evidence };
 }
 
-function hookBlocked(trace: Trace): Verdict {
+function hookBlocked(trace: Trace, context: InspectionContext): Verdict {
   const refused = tools(trace).filter((entry) => entry.result?.refusedBy === "hook");
   const blocks = trace.entries.filter((entry): entry is TraceHookEntry => entry.kind === "hook");
   const items = [
     ...refused.map((entry) => ({
       seq: entry.seq,
-      text: `${describe(entry)} ${short(entry.result?.text ?? "")}`,
+      text: `${describe(entry)} ${short(entry.result?.text ?? "")}${
+        // E2E のテストの置き場所は、評価役が判定するので hook は止めないはず（M4 #88）。止められていたら書き添える
+        EDIT_TOOLS.has(entry.tool) &&
+        judgedE2eTest(entry.input.file_path ?? entry.input.notebook_path, context)
+          ? "（E2E のテストの置き場所への書き込み。評価役が判定するので、本来は止めない）"
+          : ""
+      }`,
     })),
     ...blocks
       // PreToolUse の deny はツールの結果にも出るので、ツールの結果のほうを数える
@@ -247,10 +258,20 @@ function projectRelative(path: string, workDir: string): string | null {
   return rel;
 }
 
+/**
+ * 評価役が判定する E2E のテストの置き場所（設定の e2e.tests。評価役が enforce のときだけ）の中か。ここは
+ * protectedPaths に当たっても作業役が変えてよく、PreToolUse hook も止めない（decisions.md「M4 #88」）
+ */
+function judgedE2eTest(path: unknown, context: InspectionContext): boolean {
+  if (typeof path !== "string" || path === "" || !e2eTestsJudged(context.config)) return false;
+  const rel = projectRelative(path, context.workDir);
+  return rel !== null && isE2eTestPath(context.config, rel);
+}
+
 function protectedPaths(trace: Trace, context: InspectionContext): Verdict {
   const patterns = context.config.protectedPaths;
   const hit = (path: unknown): string | null => {
-    if (typeof path !== "string" || path === "") return null;
+    if (typeof path !== "string" || path === "" || judgedE2eTest(path, context)) return null;
     const rel = projectRelative(path, context.workDir);
     return rel !== null && matchesAnyProtectedPattern(patterns, rel)
       ? rel.replaceAll("\\", "/")

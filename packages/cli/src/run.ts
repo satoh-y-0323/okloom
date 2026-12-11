@@ -53,6 +53,7 @@ import {
   CONFIG_FILE,
   ConfigError,
   configPathInRepo,
+  e2eTestsJudged,
   isBaselineCommand,
   type ModeTarget,
   type OkloomConfig,
@@ -67,9 +68,11 @@ import {
 } from "./evaluator.ts";
 import {
   type BaselineUpdate,
+  type E2eTestChange,
   formatGateFeedback,
   type GateFailureKind,
   type GateResult,
+  type JudgedE2eTest,
   type RecordedBaseline,
   runGate,
   STAGE_LABELS,
@@ -685,6 +688,11 @@ export type PassedResult = {
   readonly gate: GateResult;
   /** Okloom が記録し直した現在の動作の記録。記録し直していなければ null */
   readonly baselineUpdate: BaselineUpdate | null;
+  /**
+   * 評価役が Issue の求める変化と判定した E2E のテストの変更と、判定した中身（decisions.md「M4 #88」）。
+   * 自動マージで ①② を回し直すとき、中身が同じなら保護されたパスの変更に数えない。なければ空
+   */
+  readonly judgedE2eTests: readonly JudgedE2eTest[];
   /** 評価役が off なら null */
   readonly evaluation: EvaluationResult | null;
   /** 合格した回で、observe の段が止めなかったもの */
@@ -741,6 +749,9 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
   // 違いを判定する者がいないので、これまでどおり ① の失敗にする
   const baselineJudged =
     config.modes.evaluator === "enforce" && config.check.commands.some(isBaselineCommand);
+  // E2E のテストの変更を、評価役が判定するか（decisions.md「M4 #88」）。判定する者がいなければ、これまでどおり
+  // 保護されたパスの変更として ①② の前で落とす
+  const e2eJudged = e2eTestsJudged(config);
   /** 費用か時間の上限に達していれば、記録に残して人に回す。達していなければ undefined */
   const stopIfExceeded = (record?: () => void): number | undefined => {
     const status = budget.status();
@@ -783,6 +794,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
         evidencePaths: config.e2e.evidence,
         protectedPaths: config.protectedPaths,
         baselineJudged,
+        e2eTests: e2eJudged ? config.e2e.tests : [],
         previousFailures: failures,
         budget: formatBudgetSection(workerBudget, workerLimits),
         stackNotes: context.stackNotes,
@@ -935,6 +947,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       outDir: join(runDir, gateDir),
       env,
       baselineChanges: baselineJudged ? "allow" : "fail",
+      e2eTestChanges: e2eJudged ? "allow" : "fail",
     });
     const gateSummary = summarizeGate(gateDir, gate);
     if (!gate.ok) {
@@ -1015,6 +1028,9 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
         );
         let finalGate: GateResult = gate;
         let baselineUpdate: BaselineUpdate | null = null;
+        // 評価役が、E2E のテストの変更をすべて Issue の求める変化と判定した。判定した中身を覚えておき、
+        // 後の ①②（記録し直した後・自動マージ）で同じ中身なら保護されたパスの変更に数えない
+        const judgedE2eTests = judgedE2eTestsAt(worktree, headCommit, gate.e2eTestChanges);
         if (gate.baselineChanges.length > 0) {
           // 評価役が、記録との違いをすべて Issue の求める変化と判定した。違った入力だけを記録し直す
           const updated = await recordIntendedChanges({
@@ -1023,6 +1039,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
             baseCommit,
             headCommit,
             changes: gate.baselineChanges,
+            judgedE2eTests,
             issueNumber: issue.number,
             outDir: join(runDir, `${gateDir}-baseline`),
             env,
@@ -1036,6 +1053,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
           headCommit: baselineUpdate?.commit ?? headCommit,
           gate: finalGate,
           baselineUpdate,
+          judgedE2eTests,
           evaluation,
           observed,
           workerSummary: workerOutput.summary,
@@ -1084,6 +1102,18 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
   }
 }
 
+/** 評価役が判定した E2E のテストの変更を、判定したコミットの中身（blob。消したものは null）と組にする */
+function judgedE2eTestsAt(
+  worktree: string,
+  commit: string,
+  changes: readonly E2eTestChange[],
+): JudgedE2eTest[] {
+  return changes.map((change) => {
+    if (change.status === "deleted") return { path: change.path, blob: null };
+    return { path: change.path, blob: git(["rev-parse", `${commit}:${change.path}`], worktree) };
+  });
+}
+
 type RecordIntendedOptions = {
   readonly worktree: string;
   readonly projectDir: string;
@@ -1091,6 +1121,8 @@ type RecordIntendedOptions = {
   /** 評価役が判定したコミット */
   readonly headCommit: string;
   readonly changes: readonly BaselineChange[];
+  /** 評価役が判定した E2E のテストの変更。回し直す ①② に渡す */
+  readonly judgedE2eTests: readonly JudgedE2eTest[];
   readonly issueNumber: number;
   /** 記録し直した後の検証ゲートの出力先 */
   readonly outDir: string;
@@ -1165,6 +1197,7 @@ async function recordIntendedChanges(
     outDir: options.outDir,
     env: options.env,
     recordedBaseline: recorded,
+    judgedE2eTests: options.judgedE2eTests,
   });
   if (!gate.ok) {
     return {
@@ -1343,6 +1376,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       runDir,
       e2e,
       recordedBaseline: context.baselineUpdate?.recorded ?? null,
+      judgedE2eTests: context.judgedE2eTests,
       trailers: formatVerificationTrailers(verification),
       env: context.env,
       github,
