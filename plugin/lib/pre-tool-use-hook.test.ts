@@ -345,6 +345,84 @@ test("PowerShell での書き換えを止める", () => {
   }
 });
 
+test("同じ呼び出しの mktemp の結果の下への書き込みは止めない（M3 #106）", () => {
+  const outside = slash(tempDir("okloom-tmp-"));
+  const commands = [
+    // M3 の通し試験で止めてしまった形（README の書き換えも同じ呼び出しにあった）
+    "d=$(mktemp -d); echo '{bad' > $d/t.json; echo x >> README.md",
+    'd="$(mktemp -d)"; echo x > "$d/a b.json"; rm -rf "$d"',
+    "f=`mktemp`; echo x > $f",
+    "d=$(mktemp -d 2>/dev/null); cp e2e/a.spec.ts $d/a.spec.ts",
+    'd=$(mktemp -d); cd "$d" && echo x > t.json',
+    "d=$(mktemp -d -t okloom.XXXXXX); touch $d/x",
+    "d=$(mktemp -d --tmpdir okloom.XXXXXX); touch $d/x",
+    `d=$(mktemp -d -p ${outside}); touch $d/x`,
+    `d=$(mktemp -d ${outside}/okloom.XXXXXX); touch $d/x`,
+    "mktemp -d; mktemp src/xXXXXX",
+  ];
+  for (const command of commands) {
+    assert.deepEqual(decide(fixture, "Bash", { command }), {}, command);
+  }
+  // TMPDIR は hook の環境の値を使う
+  assert.deepEqual(
+    decide(
+      fixture,
+      "Bash",
+      { command: "d=$(mktemp -d); echo x > $d/t.json" },
+      { env: { TMPDIR: outside } },
+    ),
+    {},
+  );
+});
+
+test("mktemp の結果でも、保護されたパスに当たりうるなら止める（M3 #106）", () => {
+  const project = slash(fixture.project);
+  const commands = [
+    // 中身のわからない変数は、いまと同じく止める
+    "echo x > $UNSET_OKLOOM_TEST_VAR/t.json",
+    "d=$(mktemp -d; true); echo x > $d/t.json",
+    "d=$(cat dir.txt); echo x > $d/t.json",
+    // 作る場所が保護されたパスの中
+    "mktemp -d .okloom/xXXXXX",
+    "d=$(mktemp -d e2e/xXXXXX)",
+    `d=$(mktemp -d -p ${project}/e2e); touch $d/x`,
+    `d=$(mktemp ${project}/.okloom/xXXXXX); echo x > $d`,
+    // 相対パスのテンプレートは、どこに作るか（cd の後か）を決められない
+    "d=$(mktemp -d xXXXXX); cd e2e; echo x > $d/a.spec.ts",
+    // 同じ呼び出しで TMPDIR を変えうる
+    "export TMPDIR=.okloom; d=$(mktemp -d); echo x > $d/x",
+    "TMPDIR=.okloom; d=$(mktemp -d); echo x > $d/x",
+    "d=$(TMPDIR=.okloom mktemp -d); echo x > $d/x",
+    "eval true; d=$(mktemp -d); echo x > $d/x",
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: シェルの ${X} をそのまま渡す
+    'X=TMP; declare -x "${X}DIR=.okloom"; d=$(mktemp -d); echo x > $d/x',
+    // mktemp が失敗して空になったときに、保護されたパスに当たる
+    "d=$(mktemp -d); rm -rf $d/*",
+    `d=$(mktemp -d); echo x > $d${project}/package.json`,
+    'd=$(mktemp -d); cd "$d"; echo x > package.json',
+    // 印に使う文字をコマンドに入れても、印とはみなさない
+    "echo x > \u0001/../package.json",
+    "echo x > \u0002/tmp/x\u0003/../../package.json",
+  ];
+  for (const command of commands) {
+    assert.ok(
+      denied(decide(fixture, "Bash", { command })) !== undefined,
+      `止めていない: ${command}`,
+    );
+  }
+  // hook の環境の TMPDIR が保護された場所なら止める
+  assert.ok(
+    denied(
+      decide(
+        fixture,
+        "Bash",
+        { command: "d=$(mktemp -d); echo x > $d/t.json" },
+        { env: { TMPDIR: `${project}/.okloom` } },
+      ),
+    ) !== undefined,
+  );
+});
+
 test("Windows では Git Bash の /c/... の書き方も実体のパスとして比べる", {
   skip: process.platform !== "win32",
 }, () => {

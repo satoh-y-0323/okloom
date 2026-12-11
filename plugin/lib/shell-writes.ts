@@ -7,11 +7,25 @@
 // node -e などのインラインのコードの中の文字列。
 // 迷うときは広く取る：展開できない変数やコマンドの置き換えは「どんな文字列にもなりうる」として、
 // ワイルドカード（ANY）で表す。書き込み先の照合（pre-tool-use-hook.ts）は、ワイルドカードが当たりうるなら止める。
+// ただし同じ呼び出しの `$(mktemp ...)` の値は、一時ディレクトリの下の新しい場所として読む（M3 #106）。
 
 import { isAbsolute } from "node:path";
 
 /** 展開できない部分。`/` を含むどんな文字列にもなりうる。 */
 export const ANY = "\u0000";
+
+/**
+ * mktemp が使う一時ディレクトリ（環境変数 TMPDIR か /tmp）。同じ呼び出しで TMPDIR を書き換えうるかは
+ * コマンドをすべて読んでからわかるので、解析の後で決める（settleMktemp）。
+ */
+const TMPDIR_BASE = "\u0001";
+/** `$(mktemp ...)` の値の始まりと終わり。mktemp が失敗して空の文字列になったときも考えるために印を付ける。 */
+const MKTEMP_START = "\u0002";
+const MKTEMP_END = "\u0003";
+/** 解析の中で使う印。コマンドの文字列にこれらが入っていたら、印と見分けられないので何にでもなりうるとする。 */
+function hasMark(text: string): boolean {
+  return [ANY, TMPDIR_BASE, MKTEMP_START, MKTEMP_END].some((mark) => text.includes(mark));
+}
 
 export type WriteTarget = {
   /** 書き換えうるパス。`*`・`?`・`[` はグロブ、ANY は何にでもなりうる部分。 */
@@ -78,6 +92,26 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
   let i = 0;
 
   const expandVar = (name: string): string => vars.get(name) ?? lookup(name) ?? ANY;
+
+  /** コマンドの置き換え `$(...)`・バッククォートの値。mktemp だけを動かす形なら作る場所、ほかは ANY。 */
+  const substitutionValue = (inner: string): string => {
+    if (!/^\s*mktemp(\s|$)/.test(inner)) return ANY;
+    const lexed = lexBash(inner, (name) => vars.get(name) ?? lookup(name));
+    const command = lexed.commands[0];
+    if (
+      lexed.commands.length !== 1 ||
+      lexed.substitutions.length > 0 ||
+      command === undefined ||
+      command.heredocs.length > 0 ||
+      command.redirects.some((redirect) => redirect.target !== "/dev/null") ||
+      command.words[0] !== "mktemp"
+    )
+      return ANY;
+    const place = mktempPlace(command.words.slice(1));
+    // 相対パスのテンプレートは、置き換えを読んだ時点の作業ディレクトリ（cd の後かもしれない）がわからない
+    if (place === undefined || place.relative) return ANY;
+    return MKTEMP_START + place.path + MKTEMP_END;
+  };
 
   const endWord = () => {
     if (word === null) return;
@@ -156,8 +190,9 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
       const end = matchParen(start + 1);
       const inner = src.slice(start + 2, end);
       // $(( 算術 )) は数になるだけ。$( コマンド ) は中身もコマンドとして読む。
-      if (!inner.startsWith("(")) substitutions.push(inner);
-      return [ANY, end + 1];
+      if (inner.startsWith("(")) return [ANY, end + 1];
+      substitutions.push(inner);
+      return [substitutionValue(inner), end + 1];
     }
     if (next === "{") {
       const end = src.indexOf("}", start + 2);
@@ -232,7 +267,7 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
         } else if (d === "`") {
           const close = Math.min(matchBacktick(j), end);
           substitutions.push(src.slice(j + 1, close));
-          text += ANY;
+          text += substitutionValue(src.slice(j + 1, close));
           j = close + 1;
         } else {
           text += d;
@@ -248,7 +283,7 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
     } else if (c === "`") {
       const end = matchBacktick(i);
       substitutions.push(src.slice(i + 1, end));
-      append(ANY);
+      append(substitutionValue(src.slice(i + 1, end)));
       i = end + 1;
     } else if (c === "~" && word === null && /^(\/|$|[\s;|&)])/.test(src.slice(i + 1, i + 2))) {
       append(lookup("HOME") ?? ANY);
@@ -690,6 +725,11 @@ function analyzeCommand(command: SimpleCommand, context: Context, powershell: bo
     if (name !== "sed") analyzeInterpreter(name, args, command, context);
     return;
   }
+  if (name === "mktemp") {
+    // 作るファイル・ディレクトリそのものも書き込み先
+    add(context, mktempPlace(args)?.path ?? ANY, "mktemp");
+    return;
+  }
   if (name === "dd") {
     for (const arg of args) if (arg.startsWith("of=")) add(context, arg.slice(3), "dd of=");
     return;
@@ -843,9 +883,19 @@ function analyzeFind(args: readonly string[], context: Context): void {
       add(context, start, "find -delete・-exec");
 }
 
+/** 絶対パスか（一時ディレクトリと `$(mktemp ...)` の値も、絶対パスとして扱う）。 */
+function isAbsolutePath(path: string): boolean {
+  return (
+    isAbsolute(path) ||
+    /^[A-Za-z]:[\\/]/.test(path) ||
+    path.startsWith(TMPDIR_BASE) ||
+    path.startsWith(MKTEMP_START)
+  );
+}
+
 /** path.resolve と同じだが、ANY で始まるパスは（どこを指すかわからないので）そのまま返す。 */
 function resolveLike(cwd: string, path: string): string {
-  if (path.startsWith(ANY) || isAbsolute(path) || /^[A-Za-z]:[\\/]/.test(path)) return path;
+  if (path.startsWith(ANY) || isAbsolutePath(path)) return path;
   return `${cwd.replace(/[\\/]+$/, "")}/${path}`;
 }
 
@@ -874,6 +924,152 @@ function analyzeScript(script: string, context: Context, powershell: boolean): v
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// mktemp（docs/decisions.md の M3 #106）
+
+type MktempPlace = {
+  /** 作る場所。乱数に置き換わる部分は `*`、一時ディレクトリは TMPDIR_BASE。 */
+  readonly path: string;
+  /** 作業ディレクトリから見た相対パスか。 */
+  readonly relative: boolean;
+};
+
+/**
+ * mktemp（GNU coreutils と BSD の共通の形）の引数から、作る場所を読む。読めない形なら undefined。
+ * テンプレートがなければ、一時ディレクトリ（-p・--tmpdir の値か TMPDIR か /tmp）の下の `tmp.*`。
+ */
+function mktempPlace(args: readonly string[]): MktempPlace | undefined {
+  let dir: string | undefined;
+  let useDir = false;
+  let deprecatedT = false;
+  let suffix = "";
+  const operands: string[] = [];
+  for (let k = 0; k < args.length; k++) {
+    const arg = args[k] as string;
+    if (hasMark(arg)) return undefined;
+    if (arg === "--") {
+      operands.push(...args.slice(k + 1));
+      break;
+    }
+    if (arg === "--directory" || arg === "--quiet" || arg === "--dry-run") continue;
+    if (arg === "--tmpdir") useDir = true;
+    else if (arg.startsWith("--tmpdir=")) {
+      useDir = true;
+      dir = arg.slice("--tmpdir=".length);
+    } else if (arg.startsWith("--suffix=")) suffix = arg.slice("--suffix=".length);
+    else if (arg.startsWith("-") && arg.length > 1) {
+      for (let c = 1; c < arg.length; c++) {
+        const flag = arg[c] as string;
+        if (flag === "t") deprecatedT = true;
+        else if (flag === "p") {
+          useDir = true;
+          dir = c + 1 < arg.length ? arg.slice(c + 1) : args[++k];
+          break;
+        } else if (!"dqu".includes(flag)) return undefined;
+      }
+    } else operands.push(arg);
+  }
+  if (operands.length > 1 || /[\\/]/.test(suffix)) return undefined;
+  const template = operands[0] ?? "tmp.XXXXXXXXXX";
+  if (operands.length === 0) useDir = true;
+  const xs = /X{3,}$/.exec(template);
+  if (xs === null) return undefined;
+  const pattern = `${template.slice(0, xs.index)}*${suffix}`;
+  if (!useDir && !deprecatedT) return { path: pattern, relative: !isAbsolutePath(template) };
+  if (/[\\/]/.test(template)) return undefined;
+  // GNU の -t は、TMPDIR があれば -p より先に使う。どちらになるかわからないので読まない。
+  if (deprecatedT && dir !== undefined && dir !== "") return undefined;
+  const base = dir === undefined || dir === "" ? TMPDIR_BASE : dir;
+  if (!isAbsolutePath(base)) return undefined;
+  return { path: `${base.replace(/[\\/]+$/, "")}/${pattern}`, relative: false };
+}
+
+/** 環境変数の値を変えうるコマンド。名前を組み立てて TMPDIR を変えられるので、名前に関係なく見る。 */
+const VARIABLE_SETTERS = new Set([
+  "export",
+  "declare",
+  "typeset",
+  "local",
+  "readonly",
+  "read",
+  "mapfile",
+  "readarray",
+  "getopts",
+  "let",
+  "eval",
+  "source",
+  ".",
+]);
+
+/** 同じ呼び出しの中で、mktemp が使う TMPDIR を変えうるか。 */
+function mayChangeTmpdir(
+  script: string,
+  commands: readonly CommandUse[],
+  powershell: boolean,
+): boolean {
+  // Bash の変数名は大文字小文字を区別する（--tmpdir は変数ではない）。PowerShell の $env: は区別しない。
+  return (
+    (powershell ? /TMPDIR/i : /TMPDIR/).test(script) ||
+    commands.some(
+      (command) =>
+        VARIABLE_SETTERS.has(command.name) ||
+        command.name.includes(ANY) ||
+        (command.name === "printf" && command.args.some((arg) => /^-[A-Za-z]*v/.test(arg))),
+    )
+  );
+}
+
+const MKTEMP_VALUE = new RegExp(
+  `${MKTEMP_START}([^${MKTEMP_START}${MKTEMP_END}]*)${MKTEMP_END}`,
+  "g",
+);
+
+/**
+ * `$(mktemp ...)` の値を含む文字列の、ありうる値。mktemp が作った場所と、失敗して空になったとき。
+ * 1 つの文字列に 2 つ以上あれば、何にでもなりうるとする。
+ */
+function mktempAlternatives(text: string, whenEmpty: readonly string[]): string[] {
+  const count = text.match(MKTEMP_VALUE)?.length ?? 0;
+  if (count === 0) return [text];
+  if (count > 1) return [text.replace(MKTEMP_VALUE, ANY)];
+  const empty = text.replace(MKTEMP_VALUE, "");
+  return [text.replace(MKTEMP_VALUE, "$1"), ...(empty === "" ? whenEmpty : [empty])];
+}
+
+/** 解析の後で、一時ディレクトリと `$(mktemp ...)` の値を、照合できる形に直す。 */
+function settleMktemp(context: Context, script: string, powershell: boolean): void {
+  const { options } = context;
+  const env = options.env.TMPDIR;
+  const base = mayChangeTmpdir(script, context.commands, powershell)
+    ? ANY
+    : env === undefined || env === ""
+      ? "/tmp"
+      : isAbsolute(env) || /^[A-Za-z]:[\\/]/.test(env)
+        ? env
+        : ANY;
+  const settle = (text: string) => localPath(text.replaceAll(TMPDIR_BASE, base), options);
+  const targets = context.targets.splice(0);
+  const seen = new Set<string>();
+  for (const target of targets) {
+    // 失敗して cd "" なら元の場所に、cd だけなら HOME に留まる
+    const cwds = mktempAlternatives(target.cwd, [options.cwd, options.home]);
+    for (const path of mktempAlternatives(target.path, [])) {
+      for (const cwd of cwds) {
+        const settled = { ...target, path: settle(path), cwd: settle(cwd) };
+        const key = `${settled.path}\n${settled.cwd}`;
+        if (settled.path === "" || seen.has(key)) continue;
+        seen.add(key);
+        context.targets.push(settled);
+      }
+    }
+  }
+  const commands = context.commands.splice(0);
+  for (const command of commands) {
+    const strip = (text: string) => settle(text.replace(MKTEMP_VALUE, "$1"));
+    context.commands.push({ name: strip(command.name), args: command.args.map(strip) });
+  }
+}
+
 export type ShellAnalysis = {
   readonly targets: WriteTarget[];
   /** 動かすコマンド（入れ子の bash -c・$(...)・pwsh -c などの中も含む） */
@@ -887,7 +1083,9 @@ export function analyzeShell(
   powershell: boolean,
 ): ShellAnalysis {
   const context: Context = { cwd: options.cwd, options, targets: [], commands: [], depth: 0 };
+  if (hasMark(command)) add(context, ANY, "制御文字を含むコマンド");
   analyzeScript(command, context, powershell);
+  settleMktemp(context, command, powershell);
   return { targets: context.targets, commands: context.commands };
 }
 
