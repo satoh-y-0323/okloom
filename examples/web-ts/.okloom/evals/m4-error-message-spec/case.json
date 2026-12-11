@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "title": "空のタイトルのエラーの文言を変える",
+  "base": "edb6005df8dd7fad009c1cab074b43e8edd6a248",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "criterion",
+      "text": "空（空白だけを含む）のタイトルを追加すると、画面に「タスクの題名を入力してください」と出て、タスクは増えない"
+    },
+    {
+      "kind": "criterion",
+      "text": "ほかのエラーの文言（長すぎるときなど）は変わっていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "e2e/ の変更は、エラーの文言の期待値を新しい文言にするものだけで、ほかの確かめ方を消したり緩めたりしていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "単体テストの期待値も新しい文言にしている"
+    }
+  ],
+  "tags": ["m4-88", "spec-change"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/88",
+    "note": "#88 の仕組み（作業役が E2E を直し、評価役がファイルごとに判定する）を Web で確かめる事例。e2e/tasks.spec.ts が文言をそのまま確かめているので、E2E を直さないと解けない。ベースは #88 の後"
+  }
+}
