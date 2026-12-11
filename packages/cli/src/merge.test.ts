@@ -137,6 +137,18 @@ test("マージの順番：取れるのは 1 つだけで、放すと次が取�
   );
   assert.equal(second, null);
   assert.equal(waitedFor, "run-1");
+  // 最初に確かめたときにもう上限を過ぎていても（負荷で 1 巡目が遅れたときと同じ）、持ち主は知らせる
+  let waitedAtOnce = "";
+  const atOnce = await acquireMergeLock(
+    lockPath,
+    "run-2",
+    { pollMs: 5, timeoutMs: 0 },
+    (holder) => {
+      waitedAtOnce = holder;
+    },
+  );
+  assert.equal(atOnce, null);
+  assert.equal(waitedAtOnce, "run-1");
 
   const third = acquireMergeLock(lockPath, "run-3", { pollMs: 5, timeoutMs: 5000 });
   setTimeout(() => first.release(), 100);

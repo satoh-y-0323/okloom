@@ -139,6 +139,12 @@ export type E2eTestChange = {
   readonly path: string;
   /** added：足した。modified：書き換えた。deleted：消した */
   readonly status: "added" | "modified" | "deleted";
+  /**
+   * 足した行と消した行の数（`git diff --numstat`）。バイナリなら null。ファイルの種類だけでは、書き換えが
+   * テストを足しただけか、期待値を変えたかが見えないので、ランナーが差分から数えた事実として評価役に渡す（M4 #136）
+   */
+  readonly insertions: number | null;
+  readonly deletions: number | null;
 };
 
 /** 評価役が Issue の求める変化と判定した、E2E のテストのファイル 1 つの中身 */
@@ -311,6 +317,32 @@ export const E2E_STATUS_LABELS: Readonly<Record<E2eTestChange["status"], string>
   modified: "書き換え",
   deleted: "削除",
 };
+
+/** E2E のテストのファイル 1 つの変更を、種類と行の数の文にする（例：「書き換え。6 行を足し、0 行を消した」） */
+export function describeE2eTestChange(change: E2eTestChange): string {
+  const label = E2E_STATUS_LABELS[change.status];
+  if (change.insertions === null || change.deletions === null) return `${label}。バイナリ`;
+  return `${label}。${change.insertions} 行を足し、${change.deletions} 行を消した`;
+}
+
+/**
+ * `git diff --numstat -z --no-renames` の出力を、パスごとの足した行と消した行の数にする。
+ * バイナリ（`-`）は null
+ */
+function numstatMap(
+  text: string,
+): Map<string, { readonly insertions: number | null; readonly deletions: number | null }> {
+  const result = new Map<string, { insertions: number | null; deletions: number | null }>();
+  for (const item of nulList(text)) {
+    const match = /^(-|\d+)\t(-|\d+)\t(.*)$/s.exec(item);
+    if (match === null) continue;
+    result.set(match[3] as string, {
+      insertions: match[1] === "-" ? null : Number(match[1]),
+      deletions: match[2] === "-" ? null : Number(match[2]),
+    });
+  }
+  return result;
+}
 
 /**
  * `git diff --name-status -z --no-renames` の出力を、パスと変更の種類にする。A は追加、D は削除、
@@ -565,6 +597,15 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     return blob.ok ? blob.stdout.trim() : null;
   };
   const judged = options.judgedE2eTests ?? [];
+  let lineCounts: ReturnType<typeof numstatMap> | null = null;
+  if (options.e2eTestChanges === "allow") {
+    const numstat = git(
+      ["diff", "--numstat", "-z", "--no-renames", options.baseRef, "HEAD"],
+      worktreeDir,
+    );
+    if (!numstat.ok) return fail("protected", "git_error", numstat.error);
+    lineCounts = numstatMap(numstat.stdout);
+  }
   const changed = nameStatusList(diff.stdout).flatMap(({ status, path }) => {
     if (recordedUnchanged && path === recorded.path) return [];
     if (matchesAnyProtectedPattern(REPO_PROTECTED_PATHS, path)) return [path];
@@ -573,8 +614,9 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     if (isE2eTestPath(config, inProject)) {
       const entry = judged.find((j) => j.path === path);
       if (entry !== undefined && entry.blob === blobAtHead(path)) return [];
-      if (options.e2eTestChanges === "allow") {
-        e2eTestChanges.push({ path, status });
+      if (lineCounts !== null) {
+        const counts = lineCounts.get(path) ?? { insertions: null, deletions: null };
+        e2eTestChanges.push({ path, status, ...counts });
         return [];
       }
     }
@@ -821,9 +863,7 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
     lines.push(
       `**E2E のテストの変更**（${result.e2eTestChanges.length} 件。保護されたパスの変更に数えず、評価役が Issue と照らしてファイルごとに判定する）:`,
       "",
-      ...result.e2eTestChanges.map(
-        (c) => `- \`${cell(c.path)}\`（${E2E_STATUS_LABELS[c.status]}）`,
-      ),
+      ...result.e2eTestChanges.map((c) => `- \`${cell(c.path)}\`（${describeE2eTestChange(c)}）`),
       "",
     );
   }

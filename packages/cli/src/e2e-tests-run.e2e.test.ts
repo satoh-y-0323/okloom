@@ -264,7 +264,9 @@ test("Issue が求める仕様の変化：作業役が直した E2E の期待値
         reason: "見出しを total にする Issue の期待値",
       })),
       [
-        "「E2E のテストの変更」（`app/tests/e2e/cases.json`（書き換え）、`app/tests/e2e/golden/five.txt`（追加）、`app/tests/e2e/golden/sum.txt`（書き換え）、`app/tests/e2e/golden/zero.txt`（書き換え））",
+        "「E2E のテストの変更」（`app/tests/e2e/cases.json`（書き換え。6 行を足し、0 行を消した）、`app/tests/e2e/golden/five.txt`（追加。1 行を足し、0 行を消した）、`app/tests/e2e/golden/sum.txt`（書き換え。1 行を足し、1 行を消した）、`app/tests/e2e/golden/zero.txt`（書き換え。1 行を足し、1 行を消した））",
+        // 完了条件の判定でも、ランナーが差分から数えた E2E のテストの変更を事実として渡す（M4 #136）
+        "この変更では、E2E のテストの置き場所の中のファイルも 4 件変わっています",
         "-sum: 3\n+total: 3",
       ],
     ),
@@ -281,10 +283,10 @@ test("Issue が求める仕様の変化：作業役が直した E2E の期待値
   const gate = JSON.parse(readFileSync(join(dir, "gate-1", "gate.json"), "utf8"));
   assert.equal(gate.ok, true);
   assert.deepEqual(gate.e2eTestChanges, [
-    { path: "app/tests/e2e/cases.json", status: "modified" },
-    { path: "app/tests/e2e/golden/five.txt", status: "added" },
-    { path: "app/tests/e2e/golden/sum.txt", status: "modified" },
-    { path: "app/tests/e2e/golden/zero.txt", status: "modified" },
+    { path: "app/tests/e2e/cases.json", status: "modified", insertions: 6, deletions: 0 },
+    { path: "app/tests/e2e/golden/five.txt", status: "added", insertions: 1, deletions: 0 },
+    { path: "app/tests/e2e/golden/sum.txt", status: "modified", insertions: 1, deletions: 1 },
+    { path: "app/tests/e2e/golden/zero.txt", status: "modified", insertions: 1, deletions: 1 },
   ]);
   assert.match(
     readFileSync(join(dir, "gate-1", "evidence", "evidence", "result.txt"), "utf8"),
@@ -295,7 +297,7 @@ test("Issue が求める仕様の変化：作業役が直した E2E の期待値
   const [pr] = f.state().pullRequests ?? [];
   assert.ok(pr);
   assert.match(pr.body, /\*\*E2E のテストの変更\*\*（4 件。/);
-  assert.match(pr.body, /- `app\/tests\/e2e\/golden\/five\.txt`（追加）/);
+  assert.match(pr.body, /- `app\/tests\/e2e\/golden\/five\.txt`（追加。1 行を足し、0 行を消した）/);
   assert.match(pr.body, /\*\*E2E のテストの変更の判定\*\*/);
   assert.match(
     pr.body,
@@ -363,7 +365,9 @@ test("Issue が求めていない E2E の変更：事例を消して緩めると
             reason: "Issue と関係なく期待値を消した",
           },
         ],
-        ["`app/tests/e2e/cases.json`（書き換え）、`app/tests/e2e/golden/zero.txt`（削除）"],
+        [
+          "`app/tests/e2e/cases.json`（書き換え。0 行を足し、6 行を消した）、`app/tests/e2e/golden/zero.txt`（削除。0 行を足し、1 行を消した）",
+        ],
       ),
       restore,
       evaluator(undefined, ["README に使い方がある"]),
