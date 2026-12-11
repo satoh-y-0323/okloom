@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { baselineCommand } from "./baseline.ts";
 import { cleanCommand } from "./clean.ts";
 import { initCommand } from "./init.ts";
 import { metricsCommand } from "./metrics.ts";
@@ -14,6 +15,7 @@ const HELP = `使い方: okloom <コマンド>
 
 コマンド:
   init           リポジトリのスタック（言語・版・フレームワーク・DB など）を検出し、確認してもらう
+  baseline       記録した現在の動作（.okloom/baseline.json）と、いまの動作を比べる（差分テスト）
   run            Issue を 1 件取り込み、worktree で作業役を起動する
   retry <実行ID> 実行記録の Issue を、ベースの最新からやり直す
   clean          終わった実行の worktree を片付ける
@@ -67,6 +69,9 @@ export function run(
   }
   if (first === "init") {
     return initCommand(args.slice(1), output);
+  }
+  if (first === "baseline") {
+    return baselineCommand(args.slice(1), output);
   }
   if (first === "run") {
     return runCommand(args.slice(1), output);

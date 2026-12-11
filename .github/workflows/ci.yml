@@ -63,6 +63,7 @@ jobs:
       - run: npm run e2e
       # 検証ゲートを本物のサンプルにかけ、通る場合と落ちる場合を確かめる（docs/decisions.md「M1 #23」）
       # okloom init のコマンドの発見と実行を本物のサンプルにかけ、案が手で書いた設定と同じになるかを確かめる（docs/decisions.md「M3 #91」）
+      # 続けて現在の動作を記録し、差分テストが同じコードで通り、振る舞いを変えると落ちるかを確かめる（docs/decisions.md「M3 #92」）
       - name: gate and init (packages/cli/src/gate.samples.e2e.test.ts, init.samples.e2e.test.ts)
         working-directory: .
         env:
@@ -107,6 +108,7 @@ jobs:
           node-version: "26.x"
           check-latest: true
       # okloom init のコマンドの発見と実行を本物のサンプルにかけ、案が手で書いた設定と同じになるかを確かめる（docs/decisions.md「M3 #91」）
+      # 続けて現在の動作を記録し、差分テストが同じコードで通り、振る舞いを変えると落ちるかを確かめる（docs/decisions.md「M3 #92」）
       - name: gate and init (packages/cli/src/gate.samples.e2e.test.ts, init.samples.e2e.test.ts)
         working-directory: .
         env:

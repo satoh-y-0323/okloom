@@ -11,6 +11,7 @@ import {
   type ProjectCommands,
   sourceText,
 } from "./command-discovery.ts";
+import { addBaselineCommands } from "./init-baseline.ts";
 import {
   assessProject,
   createTempWorktree,
@@ -174,7 +175,8 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
   } finally {
     worktree.remove();
   }
-  const report: ReadinessFile = {
+  // 差分テストの記録（M3 #92）があるプロジェクトは、案の check に okloom baseline を足す
+  const report: ReadinessFile = addBaselineCommands(options.root, {
     version: READINESS_FILE_VERSION,
     generatedAt: options.now().toISOString(),
     stackConfirmedAt: stack.value.confirmedAt,
@@ -186,7 +188,7 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
     runs: options.runs,
     timeoutSeconds: options.timeoutSeconds,
     projects,
-  };
+  });
   writeReadinessFile(options.root, report);
   say(`\n${formatReport(report)}`);
   if (options.json) output.stdout(`${JSON.stringify(report, null, 2)}\n`);
