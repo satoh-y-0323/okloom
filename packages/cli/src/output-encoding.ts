@@ -5,10 +5,13 @@
  * 持たないので、同じ内容のファイルを 2 か所に置き、正本は plugin/lib/output-encoding.ts にする
  * （食い違いは scripts/shared-files.test.ts が検出する。decisions.md「M4 #135」）。
  *
- * 出力は UTF-8 として読む。Windows では、UTF-8 として読めない行だけを OS の既定の文字コード
- * （ANSI コードページ。日本語の Windows なら cp932）で読み直す。Python など多くのコマンドは、
- * パイプに書くとき OS の既定の文字コードで書くため（Issue #49）。子プロセスの環境変数は変えない。
- * Windows 以外では読み直さず、これまでと同じく UTF-8 として読む。
+ * 出力は UTF-8 として読み、UTF-8 として読めない行だけを OS とロケールの既定の文字コードで読み直す。
+ * Python など多くのコマンドは、パイプに書くとき OS とロケールの既定の文字コードで書くため（Issue #49）。
+ * 子プロセスの環境変数は変えない。読み直す文字コードは OS ごとに次のように決める（decisions.md「M4 #135」）。
+ * - Windows：ANSI コードページ（日本語の Windows なら cp932）
+ * - Linux・macOS など：ロケールの環境変数（LC_ALL・LC_CTYPE・LANG の順で最初に値があるもの）の文字コード
+ *   （例：`ja_JP.eucJP` なら EUC-JP）
+ * どちらも UTF-8 か、決まらない・読めない文字コードなら読み直さず、UTF-8 として読む。
  */
 import { spawnSync } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
@@ -106,18 +109,67 @@ export function encodingForCodePage(codePage: number): string | null {
   }
 }
 
+/** ロケールの文字コードの書き方の揺れ（区切りの有無・別名）を、TextDecoder の名前にそろえる */
+const LOCALE_CHARSETS: Readonly<Record<string, string>> = {
+  eucjp: "euc-jp",
+  ujis: "euc-jp",
+  sjis: "shift_jis",
+  shiftjis: "shift_jis",
+  pck: "shift_jis",
+  euckr: "euc-kr",
+  euccn: "gb2312",
+  big5hkscs: "big5",
+  koi8r: "koi8-r",
+  koi8u: "koi8-u",
+};
+
+/**
+ * ロケールの名前（例：`ja_JP.eucJP`、`de_DE.ISO-8859-15@euro`）の文字コードを、TextDecoder が読める名前にする。
+ * 文字コードが書いていない（`C`・`POSIX`・`ja_JP` など）・UTF-8・ASCII・読めないものは null
+ */
+export function encodingForLocale(locale: string): string | null {
+  const charset = /\.([^@]+)/.exec(locale)?.[1]?.trim().toLowerCase();
+  if (charset === undefined || charset === "") return null;
+  const compact = charset.replace(/[-_]/g, "");
+  const iso8859 = /^iso8859(\d+)$/.exec(compact);
+  const label = LOCALE_CHARSETS[compact] ?? (iso8859 === null ? charset : `iso-8859-${iso8859[1]}`);
+  if (/^(?:ansix3\.41968|usascii|ascii)$/.test(compact)) return null;
+  try {
+    // Node が full-icu でなければ、UTF-8 以外を読めない
+    return new TextDecoder(label).encoding === "utf-8" ? null : label;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * OS と環境変数から、UTF-8 として読めない出力を読み直す文字コードを決める（純粋な関数。テストで OS を差し替える）。
+ * Windows では ANSI コードページ（`readCodePage` が読む）、それ以外の OS ではロケールの環境変数
+ * （LC_ALL・LC_CTYPE・LANG の順で最初に値があるもの。POSIX の優先順）の文字コード。決まらなければ null
+ */
+export function fallbackEncodingFor(
+  platform: NodeJS.Platform,
+  env: Readonly<Record<string, string | undefined>>,
+  readCodePage: () => number | null,
+): string | null {
+  if (platform === "win32") {
+    const codePage = readCodePage();
+    return codePage === null ? null : encodingForCodePage(codePage);
+  }
+  const locale = [env.LC_ALL, env.LC_CTYPE, env.LANG].find((value) => (value ?? "") !== "");
+  return locale === undefined ? null : encodingForLocale(locale);
+}
+
 let systemFallback: string | null | undefined;
 
 /**
- * UTF-8 として読めない出力を読み直す文字コード。Windows では ANSI コードページ
- * （レジストリの `HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage` の `ACP`）、
- * それ以外の OS と、読めないとき（UTF-8 のコードページ 65001 を含む）は null
+ * この OS で、UTF-8 として読めない出力を読み直す文字コード（`fallbackEncodingFor`）。Windows では
+ * ANSI コードページ（レジストリの `HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage` の `ACP`）、
+ * Linux・macOS ではロケールの環境変数から決める。UTF-8 や読めないときは null
  */
 export function systemFallbackEncoding(): string | null {
-  if (process.platform !== "win32") return null;
   if (systemFallback === undefined) {
-    const codePage = readAnsiCodePage();
-    systemFallback = codePage === null ? null : encodingForCodePage(codePage);
+    systemFallback = fallbackEncodingFor(process.platform, process.env, readAnsiCodePage);
   }
   return systemFallback;
 }

@@ -14,8 +14,9 @@
 // 落ちてもベースのままの状態（依存が入っていない worktree など）で、作業役には直すものがない。
 // 何も変えなかった実行は、ランナーが検証の前に人に回す（decisions.md「M4 #86」「M4 #135」）。
 //
-// コマンドの出力は、Windows では UTF-8 として読めない行を OS の既定の文字コード（cp932 など）で読み直す
-// （output-encoding.ts）。cmd.exe のエラーが、止める理由と記録で文字化けしないようにする。
+// コマンドの出力は、UTF-8 として読めない行を OS とロケールの既定の文字コードで読み直す（Windows は ANSI
+// コードページ、Linux・macOS はロケールの環境変数から決める。output-encoding.ts）。日本語の Windows の cmd.exe の
+// エラー（cp932）などが、止める理由と記録で文字化けしないようにする。
 //
 // 作業役の見分け方（環境変数）と記録の置き場所は hook-common.ts を参照。
 
@@ -241,7 +242,7 @@ export type RunStopHookOptions = {
   readonly now?: () => Date;
   /**
    * コマンドの出力のうち UTF-8 として読めない行を読み直す文字コード。省略時は、Windows なら ANSI コードページ
-   * （日本語の Windows なら `shift_jis`）、それ以外の OS では null（output-encoding.ts）
+   * （日本語の Windows なら `shift_jis`）、Linux・macOS ならロケールの文字コード（UTF-8 なら null。output-encoding.ts）
    */
   readonly outputEncoding?: string | null;
 };
