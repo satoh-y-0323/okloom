@@ -6,6 +6,7 @@ import { evalCommand } from "./eval.ts";
 import { failuresCommand } from "./failures.ts";
 import { initCommand } from "./init.ts";
 import { metricsCommand } from "./metrics.ts";
+import { missesEntry } from "./misses.ts";
 import { checkNodeVersion } from "./node-version.ts";
 import { readyCommand } from "./ready.ts";
 import { rulesEntry } from "./rules.ts";
@@ -30,6 +31,7 @@ const HELP = `使い方: okloom <コマンド>
   compare        新旧のハーネス（Okloom の 2 つのコミット）を同じ評価セットで採点して比べる（観察モード）
   failures       失敗した実行を原因ごとに分類し、多い順に代表の事例を添えて出す
   rules          自然言語のルールを、チェック・hook とスキルに振り分けた案を PR にする（rules check で動かす）
+  misses         見落とし（リバート・人の修正）から、2 件以上の PR で起きて反証に耐えたルールの案を PR にする
 
 各コマンドの説明は okloom <コマンド> --help で表示する。
 
@@ -109,6 +111,9 @@ export function run(
   }
   if (first === "rules") {
     return rulesEntry(args.slice(1), output);
+  }
+  if (first === "misses") {
+    return missesEntry(args.slice(1), output);
   }
   output.stderr(`okloom: 不明なコマンドです: ${first}\n\n${HELP}`);
   return 1;

@@ -380,6 +380,49 @@ export class GitHub {
     };
   }
 
+  /**
+   * PR の最後の head とマージのコミットとレビュー（見落としの候補。misses.ts）。レビューの書き手は
+   * ログイン名のまま返す（信頼してよいかは呼ぶ側が権限で決める）
+   */
+  pullRequestReviewed(pr: string): PullRequestReviewed {
+    const raw = this.#json(
+      ["pr", "view", pr, "--json", "number,url,state,headRefOid,mergeCommit,reviews"],
+      "gh pr view",
+    ) as Record<string, unknown>;
+    const { number, url, state, headRefOid } = raw;
+    if (
+      typeof number !== "number" ||
+      typeof url !== "string" ||
+      (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED") ||
+      typeof headRefOid !== "string"
+    ) {
+      throw new GitHubError(
+        `gh pr view の出力に、number・url・state・headRefOid の足りないものがあります（${pr}）`,
+      );
+    }
+    const mergeCommit = raw.mergeCommit as { oid?: unknown } | null | undefined;
+    const reviews = (Array.isArray(raw.reviews) ? raw.reviews : []).map((value) => {
+      const v = (typeof value === "object" && value !== null ? value : {}) as Record<
+        string,
+        unknown
+      >;
+      const author = v.author as { login?: unknown } | null | undefined;
+      return {
+        author: typeof author?.login === "string" ? author.login : null,
+        state: typeof v.state === "string" ? v.state : "",
+        body: typeof v.body === "string" ? v.body : "",
+      };
+    });
+    return {
+      number,
+      url,
+      state,
+      headRefOid,
+      mergeCommit: typeof mergeCommit?.oid === "string" ? mergeCommit.oid : null,
+      reviews,
+    };
+  }
+
   addPullRequestLabels(pr: string, labels: readonly string[]): void {
     this.#gh(["pr", "edit", pr, "--add-label", labels.join(",")]);
   }
@@ -505,6 +548,25 @@ export type PullRequestTimeline = {
   readonly closedAt: string | null;
   /** マージでベースブランチにできたコミット。マージしていなければ null */
   readonly mergeCommit: string | null;
+};
+
+/** PR のレビュー 1 件。author は書き手のログイン名（消えたユーザーなら null） */
+export type PullRequestReview = {
+  readonly author: string | null;
+  /** APPROVED・CHANGES_REQUESTED・COMMENTED など */
+  readonly state: string;
+  readonly body: string;
+};
+
+/** PR の最後の head・マージのコミット・レビュー（見落としの候補が読む） */
+export type PullRequestReviewed = {
+  readonly number: number;
+  readonly url: string;
+  readonly state: "OPEN" | "CLOSED" | "MERGED";
+  /** 最後の head のコミット（マージした PR は、マージしたときの head） */
+  readonly headRefOid: string;
+  readonly mergeCommit: string | null;
+  readonly reviews: readonly PullRequestReview[];
 };
 
 const PASSED_CONCLUSIONS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);

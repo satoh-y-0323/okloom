@@ -269,7 +269,7 @@ export function listFiles(
 }
 
 /** 中身を読む。大きすぎるもの・バイナリ（NUL を含む）は null */
-function readTextFile(path: string): string | null {
+export function readTextFile(path: string): string | null {
   try {
     if (!statSync(path).isFile() || statSync(path).size > MAX_FILE_BYTES) return null;
     const buffer = readFileSync(path);
