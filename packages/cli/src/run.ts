@@ -778,6 +778,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     const recordName = `worker-${attempt}.json`;
     const traceName = `worker-${attempt}.trace.jsonl`;
     const workerStartedAt = new Date();
+    const headBeforeWorker = git(["rev-parse", "HEAD"], worktree);
     const workerBudget = budget.status();
     const workerLimits = launchLimits(workerBudget, WORKER_TIMEOUT_MS);
     // 前の回の会話は続けず（--resume しない）、毎回新しく起動して落ちた理由だけを渡す（decisions.md M1 #25）
@@ -831,6 +832,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       file: string,
       trace: Trace | null,
       evidenceFiles: readonly string[] | null,
+      workerChanged: boolean | null = null,
     ): void => {
       if (trace === null) return;
       traces = [
@@ -842,7 +844,13 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
           omittedCalls: trace.header.omittedCalls,
         },
       ];
-      const results = inspectTrace(trace, { role, config, workDir, evidenceFiles });
+      const results = inspectTrace(trace, {
+        role,
+        config,
+        workDir,
+        evidenceFiles,
+        workerChanged,
+      });
       inspections = [...inspections, ...results];
       const failed = results.filter((r) => r.status === "fail");
       if (failed.length > 0) {
@@ -856,6 +864,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       traceName,
       result.trace,
       evidenceUpdatedSince(workDir, config.e2e.evidence, workerStartedAt),
+      headCommit !== headBeforeWorker,
     );
     const addAttempt: typeof log.addAttempt = (record) =>
       log.addAttempt({ reports, traces, inspections, ...record });

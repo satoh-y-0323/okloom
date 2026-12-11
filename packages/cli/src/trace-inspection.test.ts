@@ -95,6 +95,23 @@ test("runsCommand は空白をそろえ、語の境目で設定のコマンド�
   assert.ok(!runsCommand("anything", ""));
 });
 
+test("runsCommand は、1 つのコマンドの中でオプションを挟んだり足したりして動かしたものも数える（M4 #137）", () => {
+  const e2e = "uv run pytest tests/e2e --junitxml=e2e-results/junit.xml";
+  assert.ok(runsCommand("uv run pytest tests/e2e -q --junitxml=e2e-results/junit.xml", e2e));
+  assert.ok(
+    runsCommand(
+      "uv run ruff check && uv run pytest tests/e2e -q --junitxml=e2e-results/junit.xml 2>&1 | tail -3",
+      e2e,
+    ),
+  );
+  assert.ok(runsCommand("uv run --frozen pytest tests/unit -q", "uv run pytest tests/unit"));
+  // オプションでない語を挟んだもの・別のコマンドにまたがるもの・語が足りないものは数えない
+  assert.ok(!runsCommand("uv run pytest tests/unit tests/e2e", e2e));
+  assert.ok(!runsCommand("uv run pytest -k foo tests/unit", "uv run pytest tests/unit"));
+  assert.ok(!runsCommand("uv run pytest; ls tests/unit", "uv run pytest tests/unit"));
+  assert.ok(!runsCommand("uv run ruff format --check", "uv run ruff check"));
+});
+
 test("作業役：最後の書き換えの後に check と E2E を動かし、証拠を残し、hook にも止められず、保護されたパスも書いていない", () => {
   const trace = traceOf(
     call("Read", { file_path: join(workDir, "docs", "decisions.md") }),
@@ -154,6 +171,20 @@ test("作業役：書き換えの後に check を動かしていなければ fai
   // hook に止められた呼び出しは、動かしたことに数えない
   const refused = traceOf(call("Bash", { command: "npm run check" }, { refusedBy: "hook" }));
   assert.equal(byId(inspectTrace(refused, context()), "check_before_finish")?.status, "fail");
+});
+
+test("作業役がこの回にコミットを足さなかったら、check と E2E の観点は not_applicable（M4 #137）", () => {
+  const trace = traceOf(call("Bash", { command: "git log --oneline -5" }));
+  const unchanged = inspectTrace(trace, context({ workerChanged: false }));
+  assert.equal(byId(unchanged, "check_before_finish")?.status, "not_applicable");
+  assert.equal(byId(unchanged, "e2e_with_evidence")?.status, "not_applicable");
+  assert.match(byId(unchanged, "check_before_finish")?.detail ?? "", /コミットを足して/);
+  // 足したとき・確かめなかったとき（null・省略）は、これまでどおり確かめる
+  for (const change of [{ workerChanged: true }, { workerChanged: null }, {}]) {
+    const results = inspectTrace(trace, context(change));
+    assert.equal(byId(results, "check_before_finish")?.status, "fail");
+    assert.equal(byId(results, "e2e_with_evidence")?.status, "fail");
+  }
 });
 
 test("設定にコマンドがなければ not_applicable。証拠を確かめなかった（null）なら E2E を動かしたかだけを見る", () => {

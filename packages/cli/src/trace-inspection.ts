@@ -46,6 +46,11 @@ export type InspectionContext = {
    * ディレクトリからの相対パス）。確かめなかったときは null。`evidenceUpdatedSince` で集める
    */
   readonly evidenceFiles: readonly string[] | null;
+  /**
+   * 作業役がこの回にコミットを足したか（起動の前と後の HEAD が違うか）。確かめなかったときは null か省略。
+   * false なら確かめる変更がないので、check と E2E の観点は not_applicable にする（decisions.md「M4 #137」）
+   */
+  readonly workerChanged?: boolean | null;
 };
 
 type Verdict = Pick<InspectionResult, "status" | "detail" | "evidence">;
@@ -92,14 +97,45 @@ const limited = (items: readonly string[]): string[] =>
 
 const squash = (text: string): string => text.replace(/\s+/g, " ").trim();
 
-/** シェルのコマンドが、設定のコマンドを動かしたか（空白をそろえて、語の境目で含むか） */
+/** シェルの語（引用符を外す） */
+const words = (text: string): string[] =>
+  text
+    .split(/\s+/)
+    .map((word) => word.replace(/^['"`]+|['"`]+$/g, ""))
+    .filter((word) => word !== "");
+
+/**
+ * シェルのコマンドが、設定のコマンドを動かしたか。次のどちらかなら動かしたと見る
+ * - 空白をそろえて、語の境目で設定のコマンドをそのまま含む
+ * - 1 つのコマンド（`;`・`&&`・`|`・改行などで区切った 1 つ）の中に、設定のコマンドの語が順に並び、間に
+ *   挟まる語がオプション（`-` で始まる）だけ。`uv run pytest tests/e2e -q --junitxml=…` のように、
+ *   オプションを足したり順番を入れ替えたりして動かしたものも数える（decisions.md「M4 #137」）
+ */
 export function runsCommand(shellCommand: string, configured: string): boolean {
   const target = squash(configured);
   if (target === "") return false;
   const pattern = new RegExp(
     `(?:^|[\\s;&|(\`'"])${target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=$|[\\s;&|)\`'"])`,
   );
-  return pattern.test(squash(shellCommand));
+  if (pattern.test(squash(shellCommand))) return true;
+  const expected = words(target);
+  return shellCommand
+    .split(/&&|\|\||[;|\n()]/)
+    .some((segment) => containsInOrder(words(segment), expected));
+}
+
+/** `segment` の中に `expected` の語が順に並び、間に挟まる語がオプションだけか */
+function containsInOrder(segment: readonly string[], expected: readonly string[]): boolean {
+  for (let start = 0; start < segment.length; start += 1) {
+    if (segment[start] !== expected[0]) continue;
+    let next = 1;
+    for (let i = start + 1; i < segment.length && next < expected.length; i += 1) {
+      if (segment[i] === expected[next]) next += 1;
+      else if (!segment[i]?.startsWith("-")) break;
+    }
+    if (next === expected.length) return true;
+  }
+  return false;
 }
 
 /** 実行させてもらえた（止められていない）呼び出しか */
@@ -145,11 +181,19 @@ const afterText = (after: number): string =>
     ? "（編集のツール（Write・Edit など）での書き換えはなく、トレース全体で探した）"
     : `最後の編集のツールでの書き換え（#${after}）の後に`;
 
+/** 作業役がこの回に何もコミットしなかったときの判定 */
+const NOTHING_CHANGED: Verdict = {
+  status: "not_applicable",
+  detail: "作業役はこの回にコミットを足しておらず、確かめる変更がない",
+  evidence: [],
+};
+
 function checkBeforeFinish(trace: Trace, context: InspectionContext): Verdict {
   const commands = context.config.check.commands;
   if (commands.length === 0) {
     return { status: "not_applicable", detail: "設定に check のコマンドがない", evidence: [] };
   }
+  if (context.workerChanged === false) return NOTHING_CHANGED;
   const { after, found } = commandRuns(trace, commands);
   const missing = commands.filter((command) => (found.get(command) ?? []).length === 0);
   const runs = [...found.values()].flat().sort((a, b) => a.seq - b.seq);
@@ -175,6 +219,7 @@ function e2eWithEvidence(trace: Trace, context: InspectionContext): Verdict {
   if (commands.length === 0) {
     return { status: "not_applicable", detail: "設定に E2E のコマンドがない", evidence: [] };
   }
+  if (context.workerChanged === false) return NOTHING_CHANGED;
   const { after, found } = commandRuns(trace, commands);
   const missing = commands.filter((command) => (found.get(command) ?? []).length === 0);
   const runs = [...found.values()].flat().sort((a, b) => a.seq - b.seq);

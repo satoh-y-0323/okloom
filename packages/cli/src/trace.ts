@@ -4,7 +4,8 @@
  *
  * 残すのは、ツールの呼び出し（ツールの名前と、ツールごとに決めた入力の項目）と、その結果の要約（失敗したか・
  * 誰に止められたか・長さ・短い抜粋）、作業を止めた hook の判定だけ。生の出力は残さない。
- * - ファイルの中身（Read の結果・Write と Edit の書き込む中身）は残さず、長さだけを残す
+ * - ファイルの中身（Read の結果・Write と Edit の書き込む中身・シェルのコマンドのヒアドキュメント）は残さず、
+ *   長さ（行数）だけを残す。長いシェルのコマンドは、先頭と末尾を残して中ほどを省く
  * - 文字列はすべて秘密を伏せて（`createRedactor`）から、項目ごとの上限で切る
  * - 1 回の起動で残すツールの呼び出しは `MAX_TRACE_CALLS` まで。超えた分は数だけを残す
  *
@@ -155,6 +156,49 @@ const head = (text: string, max: number): string =>
 const tail = (text: string, max: number): string =>
   text.length > max ? `（${text.length} 文字のうち末尾 ${max} 文字）…${text.slice(-max)}` : text;
 
+/** ヒアドキュメントの始まり（`<<EOF`・`<<-'EOF'`・`<< "EOF"`。`<<<` は除く） */
+const HEREDOC_START = /(?<!<)<<(?!<)(-?)[ \t]*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/g;
+
+/**
+ * シェルのコマンドから、ヒアドキュメントの中身（書き込むファイルの中身など）を除き、行数だけを残す。
+ * 中身はファイルの中身と同じで残さない。また、`python - <<'EOF' … EOF` で書き換えてから check を続けて
+ * 動かすコマンドでは、中身が長いと上限で後ろの check が切れて、検査が見落とす（decisions.md「M4 #137」）
+ */
+export function omitHeredocBodies(command: string): string {
+  const lines = command.split("\n");
+  const out: string[] = [];
+  /** 中身を読んでいる途中のヒアドキュメント（先頭が今のもの） */
+  const pending: { delimiter: string; stripTabs: boolean }[] = [];
+  let bodyLines = 0;
+  for (const line of lines) {
+    const current = pending[0];
+    if (current !== undefined) {
+      const candidate = current.stripTabs ? line.replace(/^\t+/, "") : line;
+      if (candidate.replace(/\r$/, "") !== current.delimiter) {
+        bodyLines += 1;
+        continue;
+      }
+      out.push(`…（ヒアドキュメントの中身 ${bodyLines} 行を省いた）`, line);
+      pending.shift();
+      bodyLines = 0;
+      continue;
+    }
+    out.push(line);
+    for (const match of line.matchAll(HEREDOC_START)) {
+      pending.push({ delimiter: match[3] ?? "", stripTabs: match[1] === "-" });
+    }
+  }
+  if (pending.length > 0) out.push(`…（ヒアドキュメントの中身 ${bodyLines} 行を省いた）`);
+  return out.join("\n");
+}
+
+/** 長いコマンドは先頭と末尾を残し、中ほどを省く（末尾で動かす check などを残す） */
+const middle = (text: string, max: number): string => {
+  if (text.length <= max) return text;
+  const half = Math.floor(max / 2);
+  return `${text.slice(0, half)}…（${text.length} 文字のうち中ほどの ${text.length - half * 2} 文字を省いた）…${text.slice(-half)}`;
+};
+
 /** シェルのコマンドを動かすツール。結果は末尾（テストの結果など）を残す */
 const SHELL_TOOLS = new Set(["Bash", "PowerShell", "Monitor"]);
 /** ファイルの中身を返す・書くツール。中身は残さない */
@@ -192,7 +236,9 @@ function summarizeInput(
     case "Bash":
     case "PowerShell":
     case "Monitor":
-      text("command", MAX_MAIN_INPUT);
+      if (typeof input.command === "string") {
+        out.command = middle(omitHeredocBodies(redact(input.command)), MAX_MAIN_INPUT);
+      }
       text("description", MAX_OTHER_INPUT);
       plain("run_in_background");
       plain("timeout");
