@@ -18,6 +18,7 @@ import {
 } from "./gate.ts";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./github.ts";
 import { formatReportsSection } from "./problem-report.ts";
+import { verdictLabel } from "./readiness.ts";
 import {
   type AttemptOutcome,
   type AttemptRecord,
@@ -134,6 +135,8 @@ function baselineUpdateSection(update: BaselineUpdate | null | undefined): strin
     `検証ゲートの差分テスト（\`okloom baseline\`）で、次の ${update.changes.length} 件の入力が記録と違いました。評価役が Issue の求める変化と判定したので（下の「評価役」の表）、Okloom がこの入力だけを記録し直し、\`${update.recorded.path}\` をコミット \`${update.commit.slice(0, 7)}\` で更新しました。ほかの入力の記録は変えていません。下の「検証ゲート」は、記録し直した後にもう一度回した結果です。`,
     "",
     formatBaselineChanges(update.changes),
+    "",
+    `整形：${update.formatting.note}${update.formatting.commands.length === 0 ? "" : `（${update.formatting.commands.map((run) => `\`${run.command}\`：${verdictLabel(run.outcome)}`).join("、")}）`}`,
     "",
   ];
 }

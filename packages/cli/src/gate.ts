@@ -40,6 +40,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import type { BaselineFormatting } from "./baseline-format.ts";
 import { killTree } from "./claude.ts";
 import {
   BASELINE_REPORT_ENV,
@@ -130,6 +131,8 @@ export type BaselineUpdate = {
   readonly recorded: RecordedBaseline;
   /** 記録し直した入力（①② で記録と違ったもの） */
   readonly changes: readonly BaselineChange[];
+  /** プロジェクトの整形のコマンドで整えた結果（M3 #111） */
+  readonly formatting: BaselineFormatting;
 };
 
 /** 1 つのコマンドの時間の上限の既定値（10 分） */
