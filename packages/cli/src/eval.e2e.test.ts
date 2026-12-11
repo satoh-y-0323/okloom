@@ -255,11 +255,14 @@ test("何も変えない・合う・合わない・人に回るのが正しい�
   assert.equal(evalDirs.length, 1);
   const evalId = evalDirs[0] as string;
   const json: EvalResult = readEvalResult(join(evalsDirOf(repo), evalId));
-  assert.equal(json.version, 2);
+  assert.equal(json.version, 3);
   assert.equal(json.evalId, evalId);
   assert.equal(json.projectDir, "app");
   assert.equal(json.repeat, 1);
-  assert.equal(json.harness.commit, git(["rev-parse", "HEAD"], repo));
+  // ハーネスは、動いている CLI（この Okloom のチェックアウト）と入っているプラグイン（M4 #119）
+  assert.equal(json.harness.source, "checkout");
+  assert.equal(json.harness.commit, git(["rev-parse", "HEAD"], packageDir));
+  assert.equal(json.harness.pluginDir, null);
   assert.deepEqual(
     json.score,
     { matched: 3, runs: 5, rate: 0.6, aborted: 1 },

@@ -84,8 +84,11 @@ export type EvalRunSummary = {
   readonly checks: readonly { readonly kind: string; readonly status: string }[];
 };
 
-/** 読める result.json の版（版 2 はトレースの検査を足しただけで、ここで使う項目は版 1 と同じ） */
-const EVAL_RESULT_VERSIONS: readonly unknown[] = [1, 2];
+/**
+ * 読める result.json の版。版 2 はトレースの検査を、版 3 は動いたハーネスの記録（`harness` の
+ * 場所とプラグイン）を足しただけで、ここで使う項目（`runs`）は版 1 と同じ
+ */
+const EVAL_RESULT_VERSIONS: readonly unknown[] = [1, 2, 3];
 
 /** 採点の結果を読む。分類に使う項目の形だけを確かめ、崩れていれば例外 */
 export function readEvalRuns(evalDir: string): EvalRunSummary[] {
@@ -99,7 +102,7 @@ export function readEvalRuns(evalDir: string): EvalRunSummary[] {
   }
   const result = value as { version?: unknown; runs?: unknown };
   if (!EVAL_RESULT_VERSIONS.includes(result?.version) || !Array.isArray(result.runs)) {
-    throw new FailuresError(`${file} は版 1・2 の採点の結果ではありません`);
+    throw new FailuresError(`${file} は版 1・2・3 の採点の結果ではありません`);
   }
   return result.runs.map((run: unknown, i: number) => {
     const r = run as Record<string, unknown>;

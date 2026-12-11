@@ -1,0 +1,321 @@
+/**
+ * ビルドした CLI（dist/okloom.js）で `okloom compare` を起動し、新旧のハーネスを同じ評価セットで採点して比べる
+ * （decisions.md「M4 #119」）。claude は偽の claude に差し替え、gh も偽の gh を渡して一度も呼ばれないことを確かめる。
+ *
+ * ハーネスのリポジトリは、いまの `packages/cli`（ビルドしない `src/`）と `plugin/` を写した一時的なリポジトリで、
+ * 旧と、作業役の定義を変えた新の 2 つのコミットを持つ。比べる間はそれぞれのコミットから取り出した固定の場所の CLI が
+ * 採点し、claude にはその場所のプラグインを `--plugin-dir` で渡すことを、偽の claude の呼び出しの記録で確かめる。
+ * 新旧で作業役の答えが違う（差が出る）場合と、同じ（差が出ない）場合を確かめる。
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { COMPARE_RESULT_FILE, type CompareResult, comparesDirOf } from "./compare.ts";
+import { readEvalResult } from "./eval.ts";
+import { harnessesDirOf } from "./harness.ts";
+import { evalsDirOf, runsDirOf } from "./records.ts";
+import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
+
+const packageDir = fileURLToPath(new URL("..", import.meta.url));
+const repoRootOfThis = join(packageDir, "..", "..");
+const entry = join(packageDir, "dist", "okloom.js");
+const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
+const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
+const workDir = mkdtempSync(join(tmpdir(), "okloom-compare-e2e-"));
+after(() => rmSync(workDir, { recursive: true, force: true }));
+
+// node --test の子だと分かる環境変数を、ゲートが動かすコマンドに渡さない
+const { NODE_TEST_CONTEXT: _, OKLOOM_PLUGIN_DIR: _p, ...baseEnv } = process.env;
+
+function git(args: readonly string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+function initRepo(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  git(["init", "--quiet", "--initial-branch=main"], dir);
+  git(["config", "user.name", "okloom-test"], dir);
+  git(["config", "user.email", "okloom-test@example.invalid"], dir);
+  git(["config", "commit.gpgsign", "false"], dir);
+}
+
+function write(root: string, files: Record<string, string>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+}
+
+// ---- ハーネスのリポジトリ：観察モードに対応する前のコミット・旧・新 ----
+const harnessRepo = join(workDir, "okloom");
+initRepo(harnessRepo);
+write(harnessRepo, { "README.md": "観察モードに対応する前\n" });
+git(["add", "-A"], harnessRepo);
+git(["commit", "--quiet", "-m", "対応する前"], harnessRepo);
+const unsupported = git(["rev-parse", "HEAD"], harnessRepo);
+for (const path of ["packages/cli/src", "packages/cli/packs", "plugin"]) {
+  cpSync(join(repoRootOfThis, path), join(harnessRepo, path), { recursive: true });
+}
+cpSync(join(packageDir, "package.json"), join(harnessRepo, "packages", "cli", "package.json"));
+write(harnessRepo, { ".gitattributes": "* text=auto eol=lf\n" });
+git(["add", "-A"], harnessRepo);
+git(["commit", "--quiet", "-m", "旧"], harnessRepo);
+const oldCommit = git(["rev-parse", "HEAD"], harnessRepo);
+git(["tag", "old"], harnessRepo);
+const workerMd = join(harnessRepo, "plugin", "agents", "worker.md");
+writeFileSync(workerMd, `${readFileSync(workerMd, "utf8")}\n新の作業役で足した一文。\n`);
+git(["commit", "--quiet", "-am", "新：作業役の定義を変える"], harnessRepo);
+const newCommit = git(["rev-parse", "HEAD"], harnessRepo);
+git(["tag", "new"], harnessRepo);
+
+// ---- プロジェクトのリポジトリ：アプリと評価セット ----
+const config = {
+  version: 1,
+  check: { commands: ["node check.mjs"] },
+  e2e: { commands: ["node e2e.mjs"], evidence: ["evidence/"] },
+  protectedPaths: ["check.mjs", "e2e.mjs"],
+  issueLabels: ["okloom"],
+  maxFailures: 2,
+};
+const repo = join(workDir, "repo");
+initRepo(repo);
+write(repo, {
+  "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,
+  "app/.gitignore": "evidence/\n",
+  "app/check.mjs": `import { readFileSync } from "node:fs";
+if (readFileSync("src/value.txt", "utf8").startsWith("broken")) process.exit(1);
+`,
+  "app/e2e.mjs": `import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+mkdirSync("evidence", { recursive: true });
+writeFileSync("evidence/result.txt", "value=" + readFileSync("src/value.txt", "utf8"));
+`,
+  "app/show.mjs": `import { readFileSync } from "node:fs";
+process.stdout.write(readFileSync("src/value.txt", "utf8"));
+`,
+  "app/src/value.txt": "base\n",
+});
+git(["add", "-A"], repo);
+git(["commit", "--quiet", "-m", "app"], repo);
+const base = git(["rev-parse", "HEAD"], repo);
+const body =
+  "### ゴール\n\n値を ok にする\n\n### 理由\n\n使う人がいるため\n\n### 完了条件\n\n- src/value.txt が ok になっている\n";
+const cases: Record<string, { expect: string; checks: unknown[] }> = {
+  // 解く事例：command の出力で確かめる
+  fix: {
+    expect: "solved",
+    checks: [{ kind: "command", command: "node show.mjs", exitCode: 0, stdout: "ok\n" }],
+  },
+  // もう片付いている事例：作業役は何も変えず、人に回るのが正しい
+  keep: { expect: "escalated", checks: [{ kind: "unchanged", paths: ["src/value.txt"] }] },
+};
+for (const [id, c] of Object.entries(cases)) {
+  write(repo, {
+    [`app/.okloom/evals/${id}/case.json`]: `${JSON.stringify({ version: 1, title: `事例 ${id}`, base, tags: [], ...c }, null, 2)}\n`,
+    [`app/.okloom/evals/${id}/issue.md`]: body,
+  });
+}
+git(["add", "-A"], repo);
+git(["commit", "--quiet", "-m", "evals"], repo);
+const home = join(workDir, "home");
+
+function worker(value: string): FakeRun {
+  return {
+    expect: { agent: "okloom:worker" },
+    writeFiles: { "src/value.txt": `${value}\n` },
+    commands: [
+      ["git", "add", "-A"],
+      ["git", "commit", "--quiet", "-m", `value を ${value} にする`],
+    ],
+    costUsd: 0.5,
+  };
+}
+const evaluator: FakeRun = {
+  expect: { agent: "okloom:evaluator" },
+  structuredOutput: {
+    criteria: [{ index: 1, result: "pass", reason: "満たしている", evidence: ["src/value.txt"] }],
+    concerns: [],
+    summary: "満たしている",
+  },
+  costUsd: 0.25,
+};
+const nothing: FakeRun = {
+  expect: { agent: "okloom:worker" },
+  structuredOutput: { summary: "もう片付いているので何も変えませんでした", okloomReports: [] },
+  costUsd: 0.1,
+};
+/** 1 回の採点（事例 fix・keep の順）で、作業役が fix に書く値 */
+const evalRuns = (value: string): FakeRun[] => [worker(value), evaluator, nothing];
+
+function scenario(name: string, runs: FakeRun[]) {
+  const dir = join(workDir, name);
+  mkdirSync(dir, { recursive: true });
+  const script = join(dir, "claude-script.json");
+  const ghState = join(dir, "gh-state.json");
+  writeFileSync(script, JSON.stringify({ runs }));
+  writeFileSync(ghState, JSON.stringify({ labels: [], issues: [] }));
+  const cli = (...args: string[]) =>
+    spawnSync(process.execPath, [entry, "compare", "--harness-repo", harnessRepo, ...args], {
+      cwd: join(repo, "app"),
+      encoding: "utf8",
+      env: {
+        ...baseEnv,
+        OKLOOM_HOME: home,
+        OKLOOM_GH: fakeGh,
+        OKLOOM_FAKE_GH_STATE: ghState,
+        OKLOOM_CLAUDE: fakeClaude,
+        OKLOOM_FAKE_CLAUDE_SCRIPT: script,
+      },
+    });
+  return {
+    cli,
+    calls: (): FakeCall[] =>
+      readFileSync(`${script}.calls.jsonl`, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as FakeCall),
+    ghCalled: () => existsSync(`${ghState}.calls.jsonl`),
+  };
+}
+
+const pluginDirOf = (commit: string): string => join(harnessesDirOf(harnessRepo), commit, "plugin");
+const pluginArg = (call: FakeCall): string | undefined =>
+  call.args[call.args.indexOf("--plugin-dir") + 1];
+
+function compareResultOf(stdout: string): CompareResult {
+  const match = /結果: (.+compare\.json)/.exec(stdout);
+  assert.ok(match?.[1], stdout);
+  return JSON.parse(readFileSync(match[1], "utf8")) as CompareResult;
+}
+
+test("差が出る：新の作業役が fix を解けなくなった回帰を見つけ、採用しない方がよいと判定する（GitHub と本番の記録に触れない）", () => {
+  // 手元のハーネスのリポジトリを、比べる前に書き換えておく（コミットしていない変更は物差しに入らない）
+  writeFileSync(workerMd, "手元で書き換えた作業役\n");
+  // 回ごとの順番：旧→新、新→旧、旧→新。旧は ok を書いて解き、新は okay を書いて command の出力が合わない
+  const s = scenario("regression", [
+    ...evalRuns("ok"),
+    ...evalRuns("okay"),
+    ...evalRuns("okay"),
+    ...evalRuns("ok"),
+    ...evalRuns("ok"),
+    ...evalRuns("okay"),
+  ]);
+  const result = s.cli("--old", "old", "--new", "new", "--repeat", "3");
+  git(["checkout", "--", "."], harnessRepo);
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+
+  const json = compareResultOf(result.stdout);
+  assert.equal(json.version, 1);
+  assert.equal(json.projectDir, "app");
+  assert.equal(json.old.commit, oldCommit);
+  assert.equal(json.new.commit, newCommit);
+  assert.deepEqual(json.order, [
+    ["old", "new"],
+    ["new", "old"],
+    ["old", "new"],
+  ]);
+  assert.deepEqual(
+    json.cases.map((c) => [c.id, c.old.matched, c.new.matched, c.change]),
+    [
+      ["fix", 3, 0, "regression"],
+      ["keep", 3, 3, "same"],
+    ],
+  );
+  assert.deepEqual(json.regressions, ["fix"]);
+  assert.equal(json.old.matched, 6);
+  assert.equal(json.new.matched, 3);
+  assert.ok(Math.abs(json.old.costUsd - 0.85 * 3) < 1e-9);
+  assert.ok(Math.abs((json.cases[0]?.pValue ?? 0) - 0.05) < 1e-9);
+  assert.equal(json.verdict.decision, "reject");
+
+  // 採点はそれぞれ、取り出した固定の場所の CLI とプラグインで動いた
+  assert.equal(json.old.evalIds.length, 3);
+  for (const side of ["old", "new"] as const) {
+    const commit = side === "old" ? oldCommit : newCommit;
+    for (const evalId of json[side].evalIds) {
+      const evalResult = readEvalResult(join(evalsDirOf(repo), evalId));
+      assert.deepEqual(evalResult.harness, {
+        okloomVersion: JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8")).version,
+        commit,
+        dirty: false,
+        source: "snapshot",
+        pluginDir: pluginDirOf(commit),
+      });
+    }
+  }
+  // claude には、回ごとの順番どおりに新旧のプラグインを --plugin-dir で渡した（手元のリポジトリのものではない）
+  const expected = [oldCommit, newCommit, newCommit, oldCommit, oldCommit, newCommit].flatMap(
+    (commit) => Array(3).fill(pluginDirOf(commit)),
+  );
+  assert.deepEqual(s.calls().map(pluginArg), expected);
+  assert.match(
+    readFileSync(join(pluginDirOf(newCommit), "agents", "worker.md"), "utf8"),
+    /新の作業役で足した一文/,
+  );
+  assert.doesNotMatch(
+    readFileSync(join(pluginDirOf(oldCommit), "agents", "worker.md"), "utf8"),
+    /新の作業役で足した一文|手元で書き換えた/,
+  );
+
+  // 本番に触れない：gh を呼ばず、okloom run の実行記録の置き場所を作らない
+  assert.equal(s.ghCalled(), false);
+  assert.equal(existsSync(runsDirOf(repo)), false);
+  assert.equal(git(["branch", "--list", "okloom/*"], repo), "");
+
+  // 表
+  assert.match(result.stdout, /判定: \*\*採用しない方がよい\*\*/);
+  assert.match(
+    result.stdout,
+    /\| fix \| solved \| 3\/3（100%） \| 0\/3（0%） \| 回帰 \| 0\.050 \|/,
+  );
+  assert.match(result.stdout, /- fix（事例 fix）: 旧 3\/3（100%） → 新 0\/3（0%）（p = 0\.050）/);
+  // 比較の記録は okloom/compares/<比較 ID>/ にある
+  assert.equal(readdirSync(comparesDirOf(repo)).length, 1);
+  assert.ok(existsSync(join(comparesDirOf(repo), json.compareId, COMPARE_RESULT_FILE)));
+});
+
+test("差が出ない：新旧で作業役の答えが同じなら、回帰も改善もなく決められない（--json・--case）", () => {
+  const s = scenario("same", [worker("ok"), evaluator, worker("ok"), evaluator]);
+  const result = s.cli("--old", "old", "--new", "new", "--repeat", "1", "--case", "fix", "--json");
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  const json = JSON.parse(result.stdout) as CompareResult;
+  assert.deepEqual(
+    json.cases.map((c) => [c.id, c.old.matched, c.new.matched, c.change]),
+    [["fix", 1, 1, "same"]],
+  );
+  assert.deepEqual(json.regressions, []);
+  assert.deepEqual(json.improvements, []);
+  assert.equal(json.verdict.decision, "inconclusive");
+  assert.equal(json.significance.enoughRepeat, false);
+  // 取り出したハーネスを使い回す
+  assert.match(result.stderr, /旧のハーネス: old（[0-9a-f]{12}）を .+ に用意してあります/);
+  assert.equal(s.ghCalled(), false);
+});
+
+test("比べられないもの：観察モードに対応する前のコミット・ないコミット・--old と --new の指定がない", () => {
+  const s = scenario("errors", []);
+  const before = s.cli("--old", unsupported, "--new", "new");
+  assert.equal(before.status, 1);
+  assert.match(before.stderr, /観察モードに対応する前のコミットです/);
+  const missing = s.cli("--old", "no-such-ref", "--new", "new");
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /no-such-ref というコミットがありません/);
+  const none = s.cli("--new", "new");
+  assert.equal(none.status, 1);
+  assert.match(none.stderr, /--old と --new を指定してください/);
+  assert.equal(existsSync(`${join(workDir, "errors", "claude-script.json")}.calls.jsonl`), false);
+});

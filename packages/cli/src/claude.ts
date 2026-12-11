@@ -11,6 +11,9 @@
  * - 起動の前に `claude --version` を呼び、見つからないときはここで止める。版は実行記録に残す
  * - 起動するコマンドは、`command` の指定、環境変数 OKLOOM_CLAUDE、`claude` の順に決める。
  *   `.js`・`.ts` などで終わるパスは、いま動いている Node.js で起動する（テスト用の偽の claude）
+ * - 環境変数 OKLOOM_PLUGIN_DIR があれば（`pluginDirs` の指定がないとき）、その起動だけ `--plugin-dir` で
+ *   そのプラグインを読ませる。入っている同じ名前のプラグイン（okloom）の代わりに使われる。観察モード
+ *   （compare.ts）が、指定したコミットから作った固定の場所のプラグインで採点するのに使う（decisions.md「M4 #119」）
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -42,7 +45,7 @@ export type ClaudeOptions = {
   readonly settingSources?: readonly ("user" | "project" | "local")[];
   /** true なら、`--mcp-config` で渡したもの以外の MCP サーバーを読まない（`--strict-mcp-config`） */
   readonly strictMcpConfig?: boolean;
-  /** この起動だけで読み込むプラグイン（`--plugin-dir`）。手元の確認用 */
+  /** この起動だけで読み込むプラグイン（`--plugin-dir`）。省略時は環境変数 OKLOOM_PLUGIN_DIR（あれば） */
   readonly pluginDirs?: readonly string[];
   /** 起動するコマンド。省略時は OKLOOM_CLAUDE、なければ "claude" */
   readonly command?: string;
@@ -141,6 +144,15 @@ const STDERR_TAIL_CHARS = 4_000;
 /** 結果を読めなかったときの理由に使う、標準出力の末尾 */
 const STDOUT_TAIL_CHARS = 4_000;
 const SCRIPT_EXTENSIONS = /\.(?:[cm]?js|[cm]?ts)$/i;
+/** この起動だけで読み込むプラグインのディレクトリを渡す環境変数（観察モード。decisions.md「M4 #119」） */
+export const PLUGIN_DIR_ENV = "OKLOOM_PLUGIN_DIR";
+
+/** `pluginDirs` の指定がなければ、環境変数 OKLOOM_PLUGIN_DIR のプラグインを読ませる */
+export function withPluginDirFromEnv(options: ClaudeOptions): ClaudeOptions {
+  if (options.pluginDirs !== undefined) return options;
+  const dir = (options.env ?? process.env)[PLUGIN_DIR_ENV];
+  return dir ? { ...options, pluginDirs: [dir] } : options;
+}
 
 type Invocation = { readonly file: string; readonly prefix: readonly string[] };
 
@@ -401,7 +413,7 @@ function writeTrace(file: string | undefined, collector: TraceCollector | undefi
 export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   const startedAt = new Date();
   const invocation = resolveCommand(options);
-  const args = buildArgs(options);
+  const args = buildArgs(withPluginDirFromEnv(options));
   const collector =
     options.traceFile === undefined ? undefined : new TraceCollector(options.env ?? process.env);
 

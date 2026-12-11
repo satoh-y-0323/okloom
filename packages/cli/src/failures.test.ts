@@ -103,11 +103,12 @@ function writeResult(name: string, value: unknown): string {
   return dir;
 }
 
-test("採点の結果は版 1 と版 2 を読み、それ以外と形の崩れたものは読まない", () => {
+test("採点の結果は版 1・2・3 を読み、それ以外と形の崩れたものは読まない", () => {
   const runs = [evalRun({})];
   assert.equal(readEvalRuns(writeResult("v1", { version: 1, runs })).length, 1);
   assert.equal(readEvalRuns(writeResult("v2", { version: 2, runs })).length, 1);
-  assert.throws(() => readEvalRuns(writeResult("v3", { version: 3, runs })), /版 1・2/);
+  assert.equal(readEvalRuns(writeResult("v3", { version: 3, runs })).length, 1);
+  assert.throws(() => readEvalRuns(writeResult("v4", { version: 4, runs })), /版 1・2・3/);
   assert.throws(
     () => readEvalRuns(writeResult("broken", { version: 2, runs: [{ caseId: 1 }] })),
     /runs\[0\] の形が崩れています/,
