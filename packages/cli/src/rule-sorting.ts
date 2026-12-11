@@ -307,7 +307,11 @@ const KIND_FIELDS: Readonly<Record<RuleKind, readonly string[]>> = {
 };
 const PROPOSAL_FIELDS = ["script", "hook", "linter", "examples", "skill", "checklist"];
 
-export function buildRulesPrompt(rules: readonly Rule[], projectPath: string): string {
+export function buildRulesPrompt(
+  rules: readonly Rule[],
+  projectPath: string,
+  e2eTests: readonly string[] = [],
+): string {
   const where = projectPath === "." ? "このリポジトリ" : `このリポジトリの ${projectPath}`;
   return [
     `${where}のプロジェクトの利用者が、規約や業務ルールを自然言語で ${RULES_FILE} に書いた。ルールごとに、機械で判定できるものと判断が要るものに振り分けた案を、決まった形の JSON で返してほしい。`,
@@ -320,7 +324,11 @@ export function buildRulesPrompt(rules: readonly Rule[], projectPath: string): s
     "",
     "機械で判定できる（ファイルの中身や場所だけで、誰がやっても同じ結果になる）:",
     "- `script`：自作のチェック。対象のファイル（glob）の中身を正規表現で調べる。`forbid`（当たれば違反。当たった行ごと）か `require`（当たらなければ違反。ファイルごと）のどちらか一方。正規表現は JavaScript の書き方で、`m` フラグ付き（`^`・`$` は行の頭と終わり）。中身の改行は LF にそろえてから調べる。glob はプロジェクトのディレクトリから `/` 区切りで書き、`**` は 0 個以上のディレクトリ、`*` は `/` を含まない文字、`/` を含まない glob はどのディレクトリのファイル名にも当たる。リンターの既存のルールで判定できるなら `linter` にする",
-    "- `hook`：保護されたパス。作業するエージェントがそのファイルやディレクトリに書き込むのを止める（変えてはいけない場所のルール）。`protectedPaths` はプロジェクトのディレクトリからのパスで、`/` で終わるとそのディレクトリの中すべて、そうでなければそのファイルだけ（glob は使えない）",
+    `- \`hook\`：保護されたパス。作業するエージェントがそのファイルやディレクトリに書き込むのを止める（変えてはいけない場所のルール）。\`protectedPaths\` はプロジェクトのディレクトリからのパスで、\`/\` で終わるとそのディレクトリの中すべて、そうでなければそのファイルだけ（glob は使えない）${
+      e2eTests.length === 0
+        ? ""
+        : `。ただし E2E のテストの置き場所（${e2eTests.map((p) => `\`${p}\``).join("・")}）の中は、作業するエージェントが変えてよく、変更は独立した評価役が判定するので、hook では止まらない。そこを守るルールは hook にしない`
+    }`,
     "- `linter`：プロジェクトが使っている（設定ファイルがある）リンター・フォーマッターの設定で判定できるもの。どの設定ファイルのどの設定（ドットでつないだキー）に、どの値（JSON の書き方）を入れるか。案は人が見て入れる",
     "",
     "判断が要る（読み手の判断や文脈がないと決まらない）:",
@@ -666,9 +674,15 @@ function describeViolations(violations: readonly Violation[]): string {
 /**
  * 機械で判定できるルールの例を、実際にチェックにかける。script は自作のチェック（rule-checks.ts）、hook は
  * PreToolUse hook と同じパスの照らし合わせ（config.ts の matchesAnyProtectedPattern）を使う。
- * 例の場所がチェックの対象から外れていたら、例として効いていないので外れとする
+ * 例の場所がチェックの対象から外れていたら、例として効いていないので外れとする。
+ * `e2eTests` は、評価役が判定するので hook が止めない E2E のテストの置き場所（設定の e2e.tests。評価役が
+ * enforce のときだけ渡す。docs/decisions.md「M4 #88」）。保護されたパスに当たっても、ここに当たる例は止めない
  */
-export function verifyRule(rule: Rule, sorted: SortedRule): RuleVerification {
+export function verifyRule(
+  rule: Rule,
+  sorted: SortedRule,
+  e2eTests: readonly string[] = [],
+): RuleVerification {
   const examples = sorted.examples;
   if (examples === null || (sorted.kind !== "script" && sorted.kind !== "hook")) {
     return { status: "not_run", results: [], problems: [] };
@@ -698,12 +712,18 @@ export function verifyRule(rule: Rule, sorted: SortedRule): RuleVerification {
         detail: describeViolations(violations),
       };
     }
-    const blocked = matchesAnyProtectedPattern(sorted.hook?.protectedPaths ?? [], example.path);
+    const matched = matchesAnyProtectedPattern(sorted.hook?.protectedPaths ?? [], example.path);
+    const judged = matched && matchesAnyProtectedPattern(e2eTests, example.path);
+    const blocked = matched && !judged;
     return {
       expected,
       example,
       ok: blocked === (expected === "fail"),
-      detail: blocked ? "書き込みを止める" : "書き込みを止めない",
+      detail: judged
+        ? "E2E のテストの置き場所（e2e.tests）の中なので、書き込みを止めず評価役の判定に回す"
+        : blocked
+          ? "書き込みを止める"
+          : "書き込みを止めない",
     };
   });
   const problems: string[] = [];
@@ -738,10 +758,17 @@ export type RuleProposal = {
   readonly rejected: readonly ProposedRule[];
 };
 
-export function buildProposal(rules: readonly Rule[], sorted: readonly SortedRule[]): RuleProposal {
+/** `e2eTests` は verifyRule と同じ（評価役が判定する E2E のテストの置き場所） */
+export function buildProposal(
+  rules: readonly Rule[],
+  sorted: readonly SortedRule[],
+  e2eTests: readonly string[] = [],
+): RuleProposal {
   const proposed: ProposedRule[] = sorted.flatMap((s) => {
     const rule = rules.find((r) => r.id === s.id);
-    return rule === undefined ? [] : [{ rule, sorted: s, verification: verifyRule(rule, s) }];
+    return rule === undefined
+      ? []
+      : [{ rule, sorted: s, verification: verifyRule(rule, s, e2eTests) }];
   });
   const adopted = proposed.filter((p) => p.verification.status !== "failed");
   const protectedPaths: string[] = [];

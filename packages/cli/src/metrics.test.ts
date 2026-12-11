@@ -20,7 +20,8 @@ function attempt(costUsd: number, evaluatorCostUsd: number | null = null): Attem
   return {
     worker: { costUsd },
     evaluator: evaluatorCostUsd === null ? null : { costUsd: evaluatorCostUsd },
-  } as AttemptRecord;
+    inspections: [],
+  } as unknown as AttemptRecord;
 }
 
 const okloomMerge = (commit: string): MergeRecord => ({ mergeCommit: commit }) as MergeRecord;
@@ -375,4 +376,44 @@ test("表：結末・1 件あたり・リバート率・判断までの時間・
     text,
     /\| #2 \| 人に回した（判断待ちを含む） \| 1 \| 1 \| \$1\.00 \| 1 分 0 秒 \| - \|/,
   );
+});
+
+test("トレースの検査の結果を、役と観点ごとに期間の中の試行で数え、表にも出す（採点の実行は数えない）", () => {
+  const withInspections = (
+    ...results: [AttemptRecord["inspections"][number]["role"], string, "pass" | "fail"][]
+  ): AttemptRecord =>
+    ({
+      ...attempt(1),
+      inspections: results.map(([role, id, status]) => ({
+        role,
+        id,
+        status,
+        detail: "",
+        evidence: [],
+      })),
+    }) as AttemptRecord;
+  const runs = [
+    run("a", 1, "2026-12-10T00:00:00Z", {
+      attempts: [
+        withInspections(
+          ["worker", "check_before_finish", "fail"],
+          ["evaluator", "hook_blocked", "pass"],
+        ),
+        withInspections(["worker", "check_before_finish", "pass"]),
+      ],
+    }),
+    run("b", 2, "2026-12-10T01:00:00Z", {
+      attempts: [withInspections(["worker", "check_before_finish", "fail"])],
+      eval: { id: "E", caseId: "c", round: 1 },
+    }),
+  ];
+  const m = computeMetrics(input({ runs }));
+  assert.equal(m.version, 2);
+  assert.deepEqual(m.inspections, [
+    { role: "worker", id: "check_before_finish", pass: 1, fail: 1, notApplicable: 0 },
+    { role: "evaluator", id: "hook_blocked", pass: 1, fail: 0, notApplicable: 0 },
+  ]);
+  const text = formatMetricsTable(m);
+  assert.match(text, /## トレースの検査（試行ごと）/);
+  assert.match(text, /\| worker \| check_before_finish \| 1 \| 1 \| 0 \|/);
 });

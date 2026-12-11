@@ -20,7 +20,7 @@ import { isDeepStrictEqual, parseArgs } from "node:util";
 import { formatterCommands } from "./baseline-format.ts";
 import { type ClaudeRun, runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
-import { CONFIG_FILE } from "./config.ts";
+import { CONFIG_FILE, ConfigError, e2eTestsJudged, parseConfig } from "./config.ts";
 import { GitHub, LABEL_NEEDS_REVIEW } from "./github.ts";
 import { type Executor, inspectRepository, outcomeOf, shellExecutor } from "./readiness.ts";
 import {
@@ -302,6 +302,18 @@ export async function rulesCommand(options: RulesOptions, output: Output): Promi
       );
       return 1;
     }
+    let e2eTests: readonly string[];
+    try {
+      const config = parseConfig(configText, CONFIG_FILE);
+      // 評価役が判定する E2E のテストの置き場所は、hook が止めない（docs/decisions.md「M4 #88」）
+      e2eTests = e2eTestsJudged(config) ? config.e2e.tests : [];
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      output.stderr(
+        `okloom rules: ${REMOTE}/${base} の ${inRepo(info.rootInRepo, CONFIG_FILE)} が検証に通りません。claude は起動していません:\n${error.problems.map((p) => `  - ${p}\n`).join("")}`,
+      );
+      return 1;
+    }
     output.stdout(
       `作業ブランチ ${branch} を ${REMOTE}/${base}（${baseCommit.slice(0, 12)}）から作りました\n`,
     );
@@ -312,7 +324,7 @@ export async function rulesCommand(options: RulesOptions, output: Output): Promi
     output.stdout(`claude に ${rules.length} 件のルールを振り分けさせています（読み取りだけ）…\n`);
     const run: ClaudeRun = await runClaude({
       cwd: dir,
-      prompt: buildRulesPrompt(rules, info.rootInRepo),
+      prompt: buildRulesPrompt(rules, info.rootInRepo, e2eTests),
       timeoutMs: DEFAULT_RULES_TIMEOUT_MS,
       tools: RULES_TOOLS,
       allowedTools: RULES_TOOLS,
@@ -339,7 +351,7 @@ export async function rulesCommand(options: RulesOptions, output: Output): Promi
       );
       return 1;
     }
-    const proposal = buildProposal(rules, draft.value);
+    const proposal = buildProposal(rules, draft.value, e2eTests);
     for (const p of proposal.rules) {
       output.stdout(
         `  ${p.rule.id}: ${KIND_LABELS[p.sorted.kind]}${p.verification.status === "failed" ? "（例のとおりにならないので採用しない）" : p.verification.status === "verified" ? "（例のとおりに効いた）" : ""}\n`,

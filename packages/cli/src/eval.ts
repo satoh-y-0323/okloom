@@ -51,9 +51,14 @@ import {
   repoStateDir,
 } from "./run.ts";
 import { stackNotesAtRef } from "./stack-pack.ts";
+import {
+  type InspectionResult,
+  type InspectionTally,
+  tallyInspections,
+} from "./trace-inspection.ts";
 
 /** result.json の版。形を変えたら上げ、decisions.md に書く */
-export const EVAL_RESULT_VERSION = 1;
+export const EVAL_RESULT_VERSION = 2;
 export const EVAL_RESULT_FILE = "result.json";
 export const EVAL_TABLE_FILE = "result.md";
 /** 1 回の実行の、正解の確かめ方の記録の置き場所（実行記録のディレクトリの下） */
@@ -88,6 +93,12 @@ export type CheckResult = {
   readonly log: string | null;
 };
 
+/** 試行 1 回の、トレースの検査の結果 1 つ */
+export type AttemptInspection = InspectionResult & {
+  /** 何回目の試行か（1 から） */
+  readonly attempt: number;
+};
+
 /** 1 回の実行の採点 */
 export type EvalRunResult = {
   readonly caseId: string;
@@ -117,6 +128,10 @@ export type EvalRunResult = {
   readonly gradingCostUsd: number | null;
   readonly durationMs: number;
   readonly attempts: number;
+  /**
+   * 試行ごとの、作業役と評価役のトレースの検査の結果（trace-inspection.ts。版 2 で足した項目）。合否には使わない
+   */
+  readonly inspections: readonly AttemptInspection[];
   /** 最後のコミット。worktree を作れなければ null */
   readonly headCommit: string | null;
 };
@@ -180,6 +195,11 @@ export type EvalResult = {
   readonly byTag: Readonly<Record<string, EvalScore>>;
   /** 事例ごと（ID の順） */
   readonly cases: readonly EvalCaseSummary[];
+  /**
+   * トレースの検査の結果を、役と観点ごとにすべての試行で数えたもの（trace-inspection.ts の tallyInspections。
+   * 版 2 で足した項目）
+   */
+  readonly inspections: readonly InspectionTally[];
   /** 実行ごと（動かした順） */
   readonly runs: readonly EvalRunResult[];
 };
@@ -345,6 +365,7 @@ export function summarizeEval(input: {
     },
     byTag,
     cases,
+    inspections: tallyInspections(runs.flatMap((run) => run.inspections)),
     runs,
   };
 }
@@ -390,6 +411,18 @@ export function formatEvalTable(result: EvalResult): string {
     lines.push("", "## タグごと", "", "| タグ | 合った |", "|---|---|");
     for (const [tag, s] of tags) lines.push(`| ${cell(tag)} | ${percent(s)} |`);
   }
+  if (result.inspections.length > 0) {
+    lines.push(
+      "",
+      "## トレースの検査（試行ごと）",
+      "",
+      "| 役 | 観点 | 満たした | 満たさなかった | 当てはまらない |",
+      "|---|---|---:|---:|---:|",
+    );
+    for (const t of result.inspections) {
+      lines.push(`| ${t.role} | ${t.id} | ${t.pass} | ${t.fail} | ${t.notApplicable} |`);
+    }
+  }
   lines.push("", "## 実行ごと", "");
   for (const run of result.runs) {
     const approval =
@@ -403,6 +436,11 @@ export function formatEvalTable(result: EvalResult): string {
     for (const check of run.checks.filter((c) => c.status === "failed" || c.status === "error")) {
       lines.push(
         `  - checks[${check.index}]（${check.kind}）${check.status}: ${cell(check.detail)}`,
+      );
+    }
+    for (const inspection of run.inspections.filter((i) => i.status === "fail")) {
+      lines.push(
+        `  - トレースの検査（${inspection.attempt} 回目の${inspection.role}）${inspection.id}: ${cell(inspection.detail)}`,
       );
     }
     lines.push(`  - 実行記録: ${run.runRecord ?? run.runDir}`);
@@ -701,6 +739,7 @@ function abortedRun(
     gradingCostUsd: null,
     durationMs: 0,
     attempts: 0,
+    inspections: [],
     headCommit: null,
   };
 }
@@ -915,6 +954,9 @@ async function runCase(
     gradingCostUsd,
     durationMs: record.durationMs ?? 0,
     attempts: record.attempts.length,
+    inspections: record.attempts.flatMap((a) =>
+      a.inspections.map((inspection) => ({ attempt: a.attempt, ...inspection })),
+    ),
     headCommit,
   };
   output.stdout(

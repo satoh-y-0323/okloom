@@ -286,6 +286,39 @@ test("hook の例は PreToolUse hook と同じ照らし合わせ（大文字小�
   assert.deepEqual(buildProposal([rule], draft.value).protectedPaths, ["db/migrations/"]);
 });
 
+test("hook：評価役が判定する E2E のテストの置き場所（e2e.tests）の中は hook が止めないので、落ちる例が当たれば採用しない", () => {
+  const draft = parseRulesDraft(
+    {
+      rules: [
+        {
+          id: "R1",
+          kind: "hook",
+          reason: "E2E のテストは書き換えさせない",
+          hook: { protectedPaths: ["e2e/"] },
+          examples: {
+            pass: [{ path: "src/a.ts", content: "" }],
+            fail: [{ path: "e2e/app.spec.ts", content: "" }],
+          },
+        },
+      ],
+    },
+    ["R1"],
+  );
+  assert.ok(draft.ok);
+  assert.equal(verifyRule(rule, draft.value[0] as never).status, "verified");
+  const judged = verifyRule(rule, draft.value[0] as never, ["e2e/"]);
+  assert.equal(judged.status, "failed");
+  assert.match(judged.results[1]?.detail ?? "", /e2e\.tests/);
+  const proposal = buildProposal([rule], draft.value, ["e2e/"]);
+  assert.deepEqual(proposal.protectedPaths, []);
+  assert.deepEqual(
+    proposal.rejected.map((p) => p.rule.id),
+    ["R1"],
+  );
+  assert.match(buildRulesPrompt([rule], ".", ["e2e/"]), /`e2e\/`）の中は.*hook では止まらない/);
+  assert.doesNotMatch(buildRulesPrompt([rule], "."), /hook では止まらない/);
+});
+
 const config = {
   version: 1,
   setup: ["npm ci"],

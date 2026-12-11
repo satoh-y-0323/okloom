@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * テスト用の偽の claude。本物の `claude -p --output-format json` の代わりに、台本どおりに
- * 作業ディレクトリのファイルを書き換え、決まった JSON を返す。ランナーのテストと E2E で使う。
+ * テスト用の偽の claude。本物の `claude -p --output-format stream-json --verbose` の代わりに、台本どおりに
+ * 作業ディレクトリのファイルを書き換え、台本のツールの呼び出し（trace）と決まった結果を 1 行ずつの JSON で返す。
+ * `--output-format json` で呼ばれたら、結果の JSON 1 つだけを返す。ランナーのテストと E2E で使う。
  *
  * 使い方：
  *   OKLOOM_CLAUDE=<このファイルのパス>       ランナーが本物の代わりにこれを起動する
@@ -24,6 +25,33 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, resolve } from "node:path";
+
+/**
+ * stream-json に出すツールの呼び出し 1 回と、その結果。本物の claude 2.1.345 と同じ形の assistant（tool_use）と
+ * user（tool_result）の行にする
+ */
+export type FakeToolUse = {
+  readonly tool: string;
+  readonly input: Readonly<Record<string, unknown>>;
+  /** 結果の本文。既定は "ok" */
+  readonly result?: string;
+  readonly isError?: boolean;
+  /** true なら PreToolUse hook に止められたものとして返す（tool_result_meta の refused_by が "hook"） */
+  readonly refusedByHook?: boolean;
+  /** サブエージェントの中の呼び出しなら、親の呼び出しの id */
+  readonly parent?: string;
+  /** 呼び出しの id。既定は toolu_fake_<番号> */
+  readonly id?: string;
+};
+
+/** stream-json に出す hook の判定（system の hook_response の行） */
+export type FakeHookResponse = {
+  readonly hook: string;
+  /** hook が標準出力に書いた JSON。例：{ decision: "block", reason: "..." } */
+  readonly output: unknown;
+};
+
+export type FakeTraceEvent = FakeToolUse | FakeHookResponse;
 
 export type FakeRun = {
   /** 渡されるはずのもの。違えば終了コード 2 で止まり、テストが失敗に気づける */
@@ -57,6 +85,8 @@ export type FakeRun = {
   readonly exitCode?: number;
   /** 指定すると、JSON の代わりにこれをそのまま標準出力に書く（壊れた出力のテスト） */
   readonly rawStdout?: string;
+  /** stream-json で、結果の前に出すツールの呼び出しと hook の判定（順に出す） */
+  readonly trace?: readonly FakeTraceEvent[];
   readonly stderr?: string;
 };
 
@@ -139,7 +169,62 @@ function act(run: FakeRun, cwd: string): void {
   }
 }
 
-function respond(run: FakeRun): void {
+function traceLines(run: FakeRun, sessionId: string): string[] {
+  const lines: unknown[] = [
+    { type: "system", subtype: "init", cwd: process.cwd(), session_id: sessionId, tools: [] },
+  ];
+  for (const [index, event] of (run.trace ?? []).entries()) {
+    if ("hook" in event) {
+      const output = JSON.stringify(event.output);
+      lines.push({
+        type: "system",
+        subtype: "hook_response",
+        hook_name: event.hook,
+        hook_event: event.hook,
+        output,
+        stdout: output,
+        stderr: "",
+        exit_code: 0,
+        outcome: "success",
+        session_id: sessionId,
+      });
+      continue;
+    }
+    const id = event.id ?? `toolu_fake_${index + 1}`;
+    const parent = event.parent ?? null;
+    lines.push({
+      type: "assistant",
+      message: {
+        role: "assistant",
+        content: [{ type: "tool_use", id, name: event.tool, input: event.input }],
+      },
+      parent_tool_use_id: parent,
+      session_id: sessionId,
+    });
+    const refused = event.refusedByHook === true;
+    lines.push({
+      type: "user",
+      message: {
+        role: "user",
+        content: [
+          {
+            type: "tool_result",
+            tool_use_id: id,
+            content:
+              event.result ?? (refused ? `PreToolUse:${event.tool} hook error: denied` : "ok"),
+            is_error: refused || event.isError === true,
+          },
+        ],
+      },
+      parent_tool_use_id: parent,
+      session_id: sessionId,
+      tool_result_meta: refused ? [{ id, refused_by: "hook" }] : [{ id }],
+    });
+  }
+  return lines.map((line) => JSON.stringify(line));
+}
+
+function respond(run: FakeRun, stream: boolean): void {
   if (run.stderr !== undefined) {
     process.stderr.write(run.stderr);
   }
@@ -148,11 +233,12 @@ function respond(run: FakeRun): void {
   if (run.rawStdout !== undefined) {
     process.stdout.write(run.rawStdout);
   } else {
+    const sessionId = run.sessionId ?? randomUUID();
     const common = {
       type: "result",
       subtype,
       is_error: isError,
-      session_id: run.sessionId ?? randomUUID(),
+      session_id: sessionId,
       total_cost_usd: run.costUsd ?? 0,
       num_turns: 1,
       duration_ms: run.delayMs ?? 0,
@@ -170,7 +256,11 @@ function respond(run: FakeRun): void {
               : { structured_output: run.structuredOutput }),
           }
         : { ...common, errors: run.errors ?? [] };
-    process.stdout.write(JSON.stringify(body));
+    if (stream) {
+      process.stdout.write(`${[...traceLines(run, sessionId), JSON.stringify(body)].join("\n")}\n`);
+    } else {
+      process.stdout.write(JSON.stringify(body));
+    }
   }
   process.exitCode = run.exitCode ?? (isError ? 1 : 0);
 }
@@ -182,8 +272,12 @@ function main(): void {
     process.stdout.write(`${script.version ?? "0.0.0 (fake claude)"}\n`);
     return;
   }
-  if (!args.includes("-p") || optionValue(args, "--output-format") !== "json") {
-    fail(`-p --output-format json で呼んでください: ${args.join(" ")}`);
+  const format = optionValue(args, "--output-format");
+  const stream = format === "stream-json";
+  if (!args.includes("-p") || !(format === "json" || (stream && args.includes("--verbose")))) {
+    fail(
+      `-p --output-format json か -p --output-format stream-json --verbose で呼んでください: ${args.join(" ")}`,
+    );
   }
   const prompt = readStdin();
   const callsFile = `${path}.calls.jsonl`;
@@ -207,7 +301,7 @@ function main(): void {
   }
   checkExpect(run, args, prompt);
   act(run, process.cwd());
-  setTimeout(() => respond(run), run.delayMs ?? 0);
+  setTimeout(() => respond(run, stream), run.delayMs ?? 0);
 }
 
 main();

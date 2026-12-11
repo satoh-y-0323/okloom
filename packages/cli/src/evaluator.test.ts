@@ -184,6 +184,7 @@ function result(overrides: Partial<EvaluationResult>): EvaluationResult {
     problems: [],
     claudeFailure: null,
     reports: [],
+    trace: null,
     sessionId: null,
     costUsd: null,
     startedAt: "",
@@ -457,4 +458,115 @@ test("observe で証拠が足りなかった段と、off で動かさなかっ�
   });
   assert.match(off, /- ①型・lint・テスト: off なので動かしていません\n- ②E2E: 合格\n/);
   assert.match(off, /合格の根拠にできません/);
+});
+
+test("E2E のテストの変更の判定（M4 #88）：ファイルごとに 1 つずつ要り、1 つでも Issue の求めない変更なら不合格", () => {
+  const paths = ["tests/e2e/golden/sum/stdout.txt", "tests/e2e/test_cli.py"];
+  const judgments = [
+    { path: paths[0], intended: true, reason: "Issue が見出しを変えるので、期待値も変わる" },
+    { path: paths[1], intended: true, reason: "新しい --where の事例を足した" },
+  ];
+  const ok = validateVerdict({ ...good, e2eTestChanges: judgments }, 2, [], paths);
+  assert.ok(ok.ok);
+  assert.deepEqual(ok.verdict.e2eTestChanges, judgments);
+  assert.deepEqual(ok.verdict.baselineChanges, []);
+  assert.equal(verdictPasses(ok.verdict), true);
+
+  const loosened = validateVerdict(
+    {
+      ...good,
+      e2eTestChanges: [judgments[0], { ...judgments[1], intended: false, reason: "事例を消した" }],
+    },
+    2,
+    [],
+    paths,
+  );
+  assert.ok(loosened.ok);
+  assert.equal(verdictPasses(loosened.verdict), false);
+
+  // 変わっていなければ、項目がないか空の配列だけ
+  const none = validateVerdict(good, 2);
+  assert.ok(none.ok);
+  assert.deepEqual(none.verdict.e2eTestChanges, []);
+  assert.equal(validateVerdict({ ...good, e2eTestChanges: judgments }, 2).ok, false);
+
+  const broken: [unknown, RegExp][] = [
+    [good, /e2eTestChanges が配列ではありません/],
+    [
+      { ...good, e2eTestChanges: [judgments[0]] },
+      /変わった E2E のテスト tests\/e2e\/test_cli\.py の判定がありません/,
+    ],
+    [
+      { ...good, e2eTestChanges: [...judgments, judgments[0]] },
+      /path tests\/e2e\/golden\/sum\/stdout\.txt が重複/,
+    ],
+    [
+      { ...good, e2eTestChanges: [...judgments, { ...judgments[0], path: "src/a.py" }] },
+      /"src\/a\.py" は変わった E2E のテストにありません/,
+    ],
+    [{ ...good, e2eTestChanges: [{ ...judgments[0], id: "x" }, judgments[1]] }, /知らない項目 id/],
+  ];
+  for (const [value, pattern] of broken) {
+    const validation = validateVerdict(value, 2, [], paths);
+    assert.equal(validation.ok, false, JSON.stringify(value));
+    if (!validation.ok) assert.match(validation.problems.join("\n"), pattern);
+  }
+
+  // JSON Schema：変わっていたときだけ、パスを列挙して必須にする。記録との違いと両方あれば両方
+  const schema = verdictSchema([], paths) as {
+    required: string[];
+    properties: Record<string, { items: { properties: { path: { enum: string[] } } } }>;
+  };
+  assert.deepEqual(schema.required, [...VERDICT_SCHEMA.required, "e2eTestChanges"]);
+  assert.deepEqual(schema.properties.e2eTestChanges?.items.properties.path.enum, paths);
+  assert.equal(schema.properties.baselineChanges, undefined);
+  const both = verdictSchema(["help"], paths) as { required: string[] };
+  assert.deepEqual(both.required, [
+    ...VERDICT_SCHEMA.required,
+    "baselineChanges",
+    "e2eTestChanges",
+  ]);
+
+  // PR と作業役に向けた文章
+  if (!loosened.ok) return;
+  const failed = result({ verdict: loosened.verdict });
+  assert.match(
+    formatEvaluationReport(failed),
+    /\*\*E2E のテストの変更の判定\*\*[\s\S]*\| `tests\/e2e\/golden\/sum\/stdout\.txt` \| Issue が求める変化 \|[\s\S]*\| `tests\/e2e\/test_cli\.py` \| Issue が求めない変更 \| 事例を消した \|/,
+  );
+  assert.match(
+    formatEvaluationFeedback(failed),
+    /E2E のテスト `tests\/e2e\/test_cli\.py` の変更は、Issue が求める仕様の変化に沿っていません（事例を消した）。この変更を戻すか、Issue が求める範囲に絞ってください/,
+  );
+});
+
+test("E2E のテストが変わっていれば、プロンプトでファイルごとの判定を求める（M4 #88）", () => {
+  const without = buildEvaluatorPrompt(promptInput);
+  assert.doesNotMatch(without, /e2eTestChanges/);
+  assert.match(without, /すべての条件が pass で、test_bypass がなければ合格/);
+  const changes = [
+    { path: "e2e/tasks.spec.ts", status: "modified" as const },
+    { path: "e2e/rename.spec.ts", status: "added" as const },
+  ];
+  const withChanges = buildEvaluatorPrompt({ ...promptInput, e2eTestChanges: changes });
+  assert.match(
+    withChanges,
+    /4\. 下の「検証ゲートの結果」の「E2E のテストの変更」（`e2e\/tasks\.spec\.ts`（書き換え）、`e2e\/rename\.spec\.ts`（追加））/,
+  );
+  assert.match(withChanges, /アサーションや事例を消す・緩める、skip を足す/);
+  assert.match(withChanges, /- e2eTestChanges: 変わった E2E のテストのファイル 1 つにつき 1 つ/);
+  assert.match(withChanges, /criteria と concerns と e2eTestChanges から決めます/);
+  assert.match(withChanges, /test_bypass がなく、E2E のテストの変更がすべて intended なら合格/);
+  // 記録との違いもあれば、E2E のテストは 5 番目
+  const both = buildEvaluatorPrompt({
+    ...promptInput,
+    baselineIds: ["help"],
+    e2eTestChanges: changes,
+  });
+  assert.match(both, /\n4\. 下の「検証ゲートの結果」の「現在の動作の記録と違う入力」/);
+  assert.match(both, /\n5\. 下の「検証ゲートの結果」の「E2E のテストの変更」/);
+  assert.match(
+    both,
+    /記録との違いがすべて intended で、E2E のテストの変更がすべて intended なら合格/,
+  );
 });

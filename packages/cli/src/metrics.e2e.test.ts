@@ -3,6 +3,8 @@
  * PR の状態と、bare リポジトリのベースブランチの履歴で動かす。
  * Issue 1 は Okloom が自動マージし、その後に人が `git revert` で戻す。Issue 2 は承認判定で人に回り、
  * 人が（偽の gh で）マージする。claude は偽の claude。本物の GitHub と claude には触れない。
+ * 作業役のトレース（M4 #117）は、Issue 1 では書き換えの後に check と E2E を動かして証拠を残し、Issue 2 では
+ * 書き換えの前にしか check を動かさない。`okloom run` がトレースを残して検査し、指標がその結果を数えることを確かめる。
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -68,10 +70,18 @@ const issueOf = (number: number, file: string, labels: string[] = []): FakeGhIss
   labels: ["okloom", "example:app", ...labels],
 });
 
-function worker(file: string): FakeRun {
+/** checked なら、書き換えの後に check と E2E を動かして証拠を残す。そうでなければ書き換えの前に check だけ動かす */
+function worker(file: string, checked: boolean): FakeRun {
+  const write = { tool: "Write", input: { file_path: `src/${file}`, content: `${file}\n` } };
+  const check = { tool: "Bash", input: { command: "node check.mjs" }, result: "check: ok" };
+  const e2e = { tool: "Bash", input: { command: "node e2e.mjs" }, result: "" };
   return {
     expect: { agent: "okloom:worker" },
-    writeFiles: { [`src/${file}`]: `${file}\n` },
+    writeFiles: {
+      [`src/${file}`]: `${file}\n`,
+      ...(checked ? { "evidence/result.txt": "ok\n" } : {}),
+    },
+    trace: checked ? [write, check, e2e] : [check, write],
     commands: [
       ["git", "add", "-A"],
       ["git", "commit", "--quiet", "-m", `${file} を足す`],
@@ -90,6 +100,7 @@ const evaluator: FakeRun = {
   },
   result: "判定しました",
   costUsd: 0.25,
+  trace: [{ tool: "Read", input: { file_path: "src/base.txt" } }],
 };
 
 test("okloom metrics：自動マージしてリバートされた PR と、人に回して人がマージした PR を数える", () => {
@@ -142,7 +153,7 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
   };
 
   // Issue 1：Okloom が自動マージする
-  const first = okloom(["run"], [worker("one.txt"), evaluator]);
+  const first = okloom(["run"], [worker("one.txt", true), evaluator]);
   assert.equal(first.status, 0, first.stderr + first.stdout);
   assert.match(first.stdout, /PR をマージしました/);
 
@@ -150,7 +161,7 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
   const state = readState();
   state.issues.push(issueOf(2, "two.txt", ["security"]));
   writeFileSync(ghState, JSON.stringify(state));
-  const second = okloom(["run"], [worker("two.txt"), evaluator]);
+  const second = okloom(["run"], [worker("two.txt", false), evaluator]);
   assert.equal(second.status, 0, second.stderr + second.stdout);
   assert.match(second.stdout, /承認判定：人に回す/);
   const pr2 = readState().pullRequests?.find((p) => p.title.includes("two.txt"));
@@ -174,12 +185,43 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
   const { runs, skipped } = readRunRecords(runsDirOf(user));
   assert.deepEqual(skipped, []);
   assert.equal(runs.length, 2);
+  // okloom run は作業役と評価役のトレースを実行記録と同じ場所に残し、検査の結果を run.json に書く
+  for (const loaded of runs) {
+    const attempt = loaded.run.attempts[0];
+    assert.deepEqual(
+      attempt?.traces.map((t) => [t.role, t.file, t.toolCalls]),
+      [
+        ["worker", "worker-1.trace.jsonl", loaded.run.issue.number === 1 ? 3 : 2],
+        ["evaluator", "evaluator-1/trace.jsonl", 1],
+      ],
+    );
+    for (const trace of attempt?.traces ?? []) {
+      assert.ok(existsSync(join(loaded.dir, trace.file)), trace.file);
+    }
+  }
+  const inspectionsOf = (issue: number) =>
+    runs
+      .find((loaded) => loaded.run.issue.number === issue)
+      ?.run.attempts[0]?.inspections.map((i) => [i.role, i.id, i.status]);
+  assert.deepEqual(inspectionsOf(1), [
+    ["worker", "check_before_finish", "pass"],
+    ["worker", "e2e_with_evidence", "pass"],
+    ["worker", "hook_blocked", "pass"],
+    ["worker", "protected_paths", "pass"],
+    ["evaluator", "hook_blocked", "pass"],
+    ["evaluator", "protected_paths", "pass"],
+  ]);
+  assert.deepEqual(inspectionsOf(2)?.slice(0, 2), [
+    ["worker", "check_before_finish", "fail"],
+    ["worker", "e2e_with_evidence", "fail"],
+  ]);
+  assert.match(second.stdout, /作業役のトレースの検査で満たさなかった観点：check_before_finish/);
 
   // JSON：fetch してからベースブランチの履歴でリバートを見つける
   const json = okloom(["metrics", "--json"]);
   assert.equal(json.status, 0, json.stderr);
   const m = JSON.parse(json.stdout) as Metrics;
-  assert.equal(m.version, 1);
+  assert.equal(m.version, 2);
   assert.equal(m.issues.total, 2);
   assert.equal(m.issues.outcomes.auto_merged, 1);
   assert.equal(m.issues.outcomes.human_merged, 1);
@@ -199,6 +241,14 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
   assert.equal(m.pullRequests.decisionSeconds.okloom.count, 1);
   assert.equal(m.pullRequests.decisionSeconds.human.count, 1);
   assert.equal(m.pullRequests.decisionSeconds.pending.count, 0);
+  assert.deepEqual(m.inspections, [
+    { role: "worker", id: "check_before_finish", pass: 1, fail: 1, notApplicable: 0 },
+    { role: "worker", id: "e2e_with_evidence", pass: 1, fail: 1, notApplicable: 0 },
+    { role: "worker", id: "hook_blocked", pass: 2, fail: 0, notApplicable: 0 },
+    { role: "evaluator", id: "hook_blocked", pass: 2, fail: 0, notApplicable: 0 },
+    { role: "worker", id: "protected_paths", pass: 2, fail: 0, notApplicable: 0 },
+    { role: "evaluator", id: "protected_paths", pass: 2, fail: 0, notApplicable: 0 },
+  ]);
 
   // 表
   const table = okloom(["metrics"]);
@@ -208,6 +258,7 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
   assert.match(table.stdout, /\| 人が承認してマージ \| 1 \|/);
   assert.match(table.stdout, /\| すべて \| 50\.0%（1\/2） \|/);
   assert.match(table.stdout, /This reverts commit/);
+  assert.match(table.stdout, /\| worker \| check_before_finish \| 1 \| 1 \| 0 \|/);
 
   // 期間：これから先に始めた実行はないので 0。PR も読まない
   const future = okloom(["metrics", "--json", "--since", "2999-01-01"]);

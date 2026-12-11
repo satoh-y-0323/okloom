@@ -1,6 +1,10 @@
 /**
- * 利用者の Claude Code を `claude -p --output-format json` で起動し、結果を型付きで受け取る。
- * 作業役（#22）と評価役（#24）の起動はすべてここを通る。
+ * 利用者の Claude Code を `claude -p --output-format stream-json --verbose --include-hook-events` で起動し、
+ * 結果を型付きで受け取る。作業役（#22）と評価役（#24）の起動はすべてここを通る。
+ *
+ * - 出力は 1 行ずつ読む。最後の結果（`type: "result"` の行）を結果とし、ほかの行（ツールの呼び出しと結果・
+ *   hook の判定）は `traceFile` を指定したときだけトレース（trace.ts）に要約して残す。生の出力は持ち続けない
+ *   （decisions.md「M4 #117」）
  *
  * - プロンプトは標準入力で渡す。コマンドラインの長さの上限（Windows は約 32K 文字）と、引数の
  *   クォートの違いを避けるため
@@ -11,6 +15,7 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { formatTrace, type Trace, TraceCollector } from "./trace.ts";
 
 export type ClaudeOptions = {
   /** claude を起動する作業ディレクトリ */
@@ -45,6 +50,8 @@ export type ClaudeOptions = {
   readonly env?: NodeJS.ProcessEnv;
   /** 実行記録を書くファイル。省略時は書かない */
   readonly recordFile?: string;
+  /** トレース（trace.ts）を書くファイル。省略時はトレースを組み立てない */
+  readonly traceFile?: string;
 };
 
 /** claude が返した結果。`is_error` が true でもここに入る（失敗の理由を読むため） */
@@ -87,6 +94,8 @@ export type ClaudeRun =
       readonly output: ClaudeOutput;
       readonly exitCode: number;
       readonly record: RunRecord;
+      /** traceFile を指定したときのトレース。指定しなければ null */
+      readonly trace: Trace | null;
     }
   | {
       readonly ok: false;
@@ -97,6 +106,8 @@ export type ClaudeRun =
       readonly output: ClaudeOutput | undefined;
       readonly exitCode: number | null;
       readonly record: RunRecord;
+      /** traceFile を指定したときのトレース。指定しなければ null。起動できなかったときは空 */
+      readonly trace: Trace | null;
     };
 
 /** 実行記録。1 回の起動につき 1 つ。M2 で予算や監査に広げる前提の最小の形 */
@@ -127,6 +138,8 @@ const VERSION_TIMEOUT_MS = 30_000;
 /** SIGTERM のあと、SIGKILL を送るまで待つ時間 */
 const KILL_GRACE_MS = 5_000;
 const STDERR_TAIL_CHARS = 4_000;
+/** 結果を読めなかったときの理由に使う、標準出力の末尾 */
+const STDOUT_TAIL_CHARS = 4_000;
 const SCRIPT_EXTENSIONS = /\.(?:[cm]?js|[cm]?ts)$/i;
 
 type Invocation = { readonly file: string; readonly prefix: readonly string[] };
@@ -142,7 +155,8 @@ function resolveCommand(options: ClaudeOptions): { readonly command: string } & 
 
 /** claude に渡す引数を組み立てる。順番も含めて実行記録に残る */
 export function buildArgs(options: ClaudeOptions): string[] {
-  const args = ["-p", "--output-format", "json"];
+  // stream-json は -p では --verbose が要る。hook の判定（hook_response）は --include-hook-events で出る
+  const args = ["-p", "--output-format", "stream-json", "--verbose", "--include-hook-events"];
   if (options.agent !== undefined) {
     args.push("--agent", options.agent);
   }
@@ -180,7 +194,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** claude の標準出力を読む。形が違えば undefined */
+/** claude の最後の結果（`type: "result"` の JSON 1 つ）を読む。形が違えば undefined */
 export function parseOutput(stdout: string): { output: ClaudeOutput; raw: unknown } | undefined {
   let raw: unknown;
   try {
@@ -289,13 +303,32 @@ export function killTree(child: ChildProcess, signal: "SIGTERM" | "SIGKILL"): vo
 type Exit = {
   readonly exitCode: number | null;
   readonly signal: string | null;
-  readonly stdout: string;
+  /** 最後の `type: "result"` の行。無ければ、結果の行が無かった */
+  readonly resultLine: string | undefined;
+  /** 標準出力の末尾（結果を読めなかったときの理由に使う） */
+  readonly stdoutTail: string;
   readonly stderr: string;
   readonly timedOut: boolean;
   readonly spawnError: Error | undefined;
 };
 
-function execute(invocation: Invocation, args: string[], options: ClaudeOptions): Promise<Exit> {
+/** 行が結果の行か。JSON として読み、type が "result" なら true */
+function isResultLine(line: string): boolean {
+  if (!line.includes('"result"')) return false;
+  try {
+    const value: unknown = JSON.parse(line);
+    return isRecord(value) && value.type === "result";
+  } catch {
+    return false;
+  }
+}
+
+function execute(
+  invocation: Invocation,
+  args: string[],
+  options: ClaudeOptions,
+  trace: TraceCollector | undefined,
+): Promise<Exit> {
   return new Promise((resolve) => {
     const child = spawn(invocation.file, [...invocation.prefix, ...args], {
       cwd: options.cwd,
@@ -305,12 +338,22 @@ function execute(invocation: Invocation, args: string[], options: ClaudeOptions)
       detached: process.platform !== "win32",
       windowsHide: true,
     });
-    let stdout = "";
+    let pending = "";
+    let stdoutTail = "";
+    let resultLine: string | undefined;
     let stderr = "";
     let timedOut = false;
     let spawnError: Error | undefined;
+    const takeLine = (line: string): void => {
+      if (isResultLine(line)) resultLine = line;
+      else trace?.addLine(line);
+    };
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-      stdout += chunk;
+      stdoutTail = (stdoutTail + chunk).slice(-STDOUT_TAIL_CHARS);
+      pending += chunk;
+      const lines = pending.split("\n");
+      pending = lines.pop() ?? "";
+      for (const line of lines) takeLine(line);
     });
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       stderr += chunk;
@@ -332,7 +375,8 @@ function execute(invocation: Invocation, args: string[], options: ClaudeOptions)
     child.on("close", (exitCode, signal) => {
       clearTimeout(timer);
       clearTimeout(killTimer);
-      resolve({ exitCode, signal, stdout, stderr, timedOut, spawnError });
+      if (pending !== "") takeLine(pending);
+      resolve({ exitCode, signal, resultLine, stdoutTail, stderr, timedOut, spawnError });
     });
   });
 }
@@ -345,11 +389,21 @@ function writeRecord(file: string | undefined, record: RunRecord): void {
   writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`);
 }
 
+function writeTrace(file: string | undefined, collector: TraceCollector | undefined): Trace | null {
+  if (file === undefined || collector === undefined) return null;
+  const trace = collector.finish();
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, formatTrace(trace));
+  return trace;
+}
+
 /** claude -p を 1 回起動し、終わるまで待つ。失敗しても例外は投げず、理由を返す */
 export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   const startedAt = new Date();
   const invocation = resolveCommand(options);
   const args = buildArgs(options);
+  const collector =
+    options.traceFile === undefined ? undefined : new TraceCollector(options.env ?? process.env);
 
   const finish = (
     fields: Pick<RunRecord, "claudeVersion" | "exitCode" | "signal" | "output" | "stderrTail">,
@@ -382,11 +436,21 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
       "not_found",
       reason,
     );
-    return { ok: false, kind: "not_found", reason, output: undefined, exitCode: null, record };
+    const trace = writeTrace(options.traceFile, collector);
+    return {
+      ok: false,
+      kind: "not_found",
+      reason,
+      output: undefined,
+      exitCode: null,
+      record,
+      trace,
+    };
   }
 
-  const exit = await execute(invocation, args, options);
-  const parsed = parseOutput(exit.stdout);
+  const exit = await execute(invocation, args, options, collector);
+  const trace = writeTrace(options.traceFile, collector);
+  const parsed = exit.resultLine === undefined ? undefined : parseOutput(exit.resultLine);
   const base = {
     claudeVersion: version.version,
     exitCode: exit.exitCode,
@@ -401,6 +465,7 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
     output: parsed?.output,
     exitCode: exit.exitCode,
     record: finish(base, kind, reason),
+    trace,
   });
 
   if (exit.spawnError !== undefined) {
@@ -413,7 +478,7 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
     );
   }
   if (parsed === undefined) {
-    const detail = lastLine(exit.stderr) || lastLine(exit.stdout) || "出力なし";
+    const detail = lastLine(exit.stderr) || lastLine(exit.stdoutTail) || "出力なし";
     if (exit.exitCode !== 0) {
       const status =
         exit.exitCode === null ? `シグナル ${exit.signal}` : `終了コード ${exit.exitCode}`;
@@ -440,5 +505,6 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
     output,
     exitCode: exit.exitCode,
     record: finish(base, "ok", null),
+    trace,
   };
 }

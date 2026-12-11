@@ -10,6 +10,8 @@
 // - プラグイン自身、利用者の Claude Code の設定（`~/.claude`、CLAUDE_CONFIG_DIR）、M1 のランナーの実行記録（`~/.okloom/repos/*/runs`。M2 #54 からは git の管理領域に書く）
 // パスは絶対パスにして比べる。`..` を畳み、シンボリックリンクと Windows の短い名前は realpath で実体に直し、
 // 区切り文字と大文字小文字の違いは問わない。書き込み先が守る場所の中か、守る場所を含むディレクトリ（rm -rf の親など）なら止める。
+// 設定の e2e.tests（E2E のテストの置き場所）の中は、評価役が enforce なら protectedPaths に当たっても止めない。
+// 足す・書き換える・消すのどれも通し、変わったファイルごとに評価役が判定する（decisions.md「M4 #88」）。
 // 止めたときは記録（hook-common.ts の stateDirOf の下の pre-tool-use-hook.jsonl）に残す。止める回数に上限は設けない。
 // 設定の modes.preToolUseHook（decisions.md「M2 #59」）が off なら何もしない。observe なら判定するが止めず、
 // 止めていたはずのものを記録に残す（decision "observe"）。設定を読めないときは、モードに関係なく、
@@ -22,6 +24,7 @@ import {
   ALWAYS_PROTECTED_PATHS,
   CONFIG_FILE,
   configPathInRepo,
+  e2eTestsJudged,
   type Mode,
   type OkloomConfig,
   REPO_PROTECTED_PATHS,
@@ -102,7 +105,12 @@ const FILE_TOOLS: Readonly<Record<string, string>> = {
   NotebookEdit: "notebook_path",
 };
 
-type Area = { readonly segments: readonly string[]; readonly label: string };
+type Area = {
+  readonly segments: readonly string[];
+  readonly label: string;
+  /** 設定の protectedPaths から作った場所か。E2E のテストの置き場所（e2e.tests）の中は、これだけを外す */
+  readonly configured?: boolean;
+};
 
 // ---------------------------------------------------------------------------------------------
 // パスの正規化と照合
@@ -210,13 +218,34 @@ type Places = {
   readonly repoRoot: string;
   readonly projectRoot: string;
   readonly areas: readonly Area[];
+  /**
+   * 評価役が判定する E2E のテストの置き場所（設定の e2e.tests。評価役が enforce のときだけ）。この中への書き込みは、
+   * protectedPaths に当たっても止めない（decisions.md「M4 #88」）
+   */
+  readonly judgedAreas: readonly Area[];
   readonly problems: readonly string[];
 };
 
-function addArea(areas: Area[], path: string, label: string): void {
+function addArea(areas: Area[], path: string, label: string, configured = false): void {
   const lexical = lexicalAbsolute(path, "/");
   const forms = new Set([lexical, realAbsolute(lexical)]);
-  for (const form of forms) areas.push({ segments: segmentsOf(form), label });
+  for (const form of forms) {
+    areas.push({ segments: segmentsOf(form), label, ...(configured ? { configured } : {}) });
+  }
+}
+
+/**
+ * 書き込み先が、評価役が判定する E2E のテストの置き場所の中か。置き場所までの区切りは、ワイルドカードや
+ * 何にでもなりうる部分を含まず、そのまま同じときに限る（置き場所の外にも当たりうるものは外さない）
+ */
+function inJudgedArea(segments: readonly string[], judgedAreas: readonly Area[]): boolean {
+  return judgedAreas.some(
+    (area) =>
+      area.segments.length <= segments.length &&
+      area.segments.every(
+        (segment, index) => !hasWildcard(segments[index] as string) && segments[index] === segment,
+      ),
+  );
 }
 
 /** 設定をベースのコミットから読む。読めなければ理由。 */
@@ -260,7 +289,13 @@ function placesOf(
 
   const areas: Area[] = [];
   for (const pattern of patterns)
-    addArea(areas, join(projectRoot, pattern), `${patternLabel}の \`${pattern}\``);
+    addArea(areas, join(projectRoot, pattern), `${patternLabel}の \`${pattern}\``, true);
+  const judgedAreas: Area[] = [];
+  if (loaded.config !== null && e2eTestsJudged(loaded.config)) {
+    for (const pattern of loaded.config.e2e.tests) {
+      addArea(judgedAreas, join(projectRoot, pattern), `E2E のテストの置き場所の \`${pattern}\``);
+    }
+  }
   for (const pattern of REPO_PROTECTED_PATHS) {
     addArea(areas, join(repoRoot, pattern), `リポジトリのルートの \`${pattern}\`（常に保護する）`);
   }
@@ -296,7 +331,7 @@ function placesOf(
     if (added.some((area) => isInside(repoSegments, area.segments))) continue;
     areas.push(...added);
   }
-  return { repoRoot, projectRoot, areas, problems };
+  return { repoRoot, projectRoot, areas, judgedAreas, problems };
 }
 
 function isInside(path: readonly string[], dir: readonly string[]): boolean {
@@ -428,10 +463,13 @@ function findHits(targets: readonly WriteTarget[], places: Places): PreToolUseHi
     for (const form of forms) {
       const segments = segmentsOf(form);
       // 書き込み先かわからない候補は、守る場所の中を指すときだけ当たりにする
-      hit = places.areas.find((area) =>
-        target.candidate === true
-          ? isInside(segments, area.segments)
-          : overlaps(segments, 0, area.segments, 0),
+      const judged = inJudgedArea(segments, places.judgedAreas);
+      hit = places.areas.find(
+        (area) =>
+          !(judged && area.configured === true) &&
+          (target.candidate === true
+            ? isInside(segments, area.segments)
+            : overlaps(segments, 0, area.segments, 0)),
       );
       if (hit !== undefined) break;
     }

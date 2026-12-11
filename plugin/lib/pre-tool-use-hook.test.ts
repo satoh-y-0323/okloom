@@ -706,3 +706,58 @@ test("設定を読めないときは、モードに関係なく、常に保護�
   );
   assert.equal(records(repo, "run-off-noconfig")[0]?.decision, "deny");
 });
+
+// ---------------------------------------------------------------------------------------------
+// E2E のテストの置き場所（e2e.tests。decisions.md「M4 #88」）
+
+const e2eTests = makeRepo("app", {
+  e2e: { commands: ["echo e2e"], evidence: ["out/"], tests: ["e2e/"] },
+});
+
+test("e2e.tests：評価役が enforce なら、保護された E2E のテストの置き場所に足す・書き換える・消すことを止めない", () => {
+  const spec = join(e2eTests.project, "e2e", "a.spec.ts");
+  assert.equal(denied(decide(e2eTests, "Edit", { file_path: spec })), undefined);
+  assert.equal(
+    denied(decide(e2eTests, "Write", { file_path: join(e2eTests.project, "e2e", "new.spec.ts") })),
+    undefined,
+  );
+  assert.equal(denied(decide(e2eTests, "Bash", { command: "rm e2e/a.spec.ts" })), undefined);
+  assert.equal(denied(decide(e2eTests, "Bash", { command: "rm -rf e2e" })), undefined);
+  assert.equal(
+    denied(decide(e2eTests, "Bash", { command: "echo x > e2e/golden/out.txt" })),
+    undefined,
+  );
+});
+
+test("e2e.tests：置き場所の外の保護されたパス・置き場所を含むディレクトリ・外にも当たりうる書き込み先は止める", () => {
+  assert.match(
+    denied(decide(e2eTests, "Write", { file_path: join(e2eTests.project, "package.json") })) ?? "",
+    /package\.json/,
+  );
+  for (const command of ["rm -rf .", "rm -rf e*", 'rm -rf "$X"/a.spec.ts']) {
+    assert.match(denied(decide(e2eTests, "Bash", { command })) ?? "", /止めました/, command);
+  }
+  assert.match(
+    denied(decide(e2eTests, "Write", { file_path: join(e2eTests.project, ".okloom", "x.json") })) ??
+      "",
+    /\.okloom\//,
+  );
+});
+
+test("e2e.tests：評価役が enforce でなければ、これまでどおり止める", () => {
+  for (const evaluator of ["observe", "off"]) {
+    const repo = makeRepo(".", {
+      e2e: { commands: ["echo e2e"], evidence: ["out/"], tests: ["e2e/"] },
+      modes: { evaluator },
+    });
+    const reason = denied(
+      decide(repo, "Edit", { file_path: join(repo.project, "e2e", "a.spec.ts") }),
+    );
+    assert.match(reason ?? "", /e2e\//, evaluator);
+  }
+  // e2e.tests を書いていない設定も、これまでどおり
+  assert.match(
+    denied(decide(fixture, "Edit", { file_path: join(fixture.project, "e2e", "a.spec.ts") })) ?? "",
+    /e2e\//,
+  );
+});

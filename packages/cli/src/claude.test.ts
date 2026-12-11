@@ -57,7 +57,9 @@ test("引数を組み立てる。プロンプトは引数に入れない", () =>
     [
       "-p",
       "--output-format",
-      "json",
+      "stream-json",
+      "--verbose",
+      "--include-hook-events",
       "--agent",
       "okloom:worker",
       "--allowedTools",
@@ -83,7 +85,9 @@ test("引数を組み立てる。プロンプトは引数に入れない", () =>
     [
       "-p",
       "--output-format",
-      "json",
+      "stream-json",
+      "--verbose",
+      "--include-hook-events",
       "--tools",
       "Read,Bash",
       "--add-dir",
@@ -102,7 +106,9 @@ test("引数を組み立てる。プロンプトは引数に入れない", () =>
   assert.deepEqual(buildArgs({ cwd: ".", prompt: "", timeoutMs: 1 }), [
     "-p",
     "--output-format",
-    "json",
+    "stream-json",
+    "--verbose",
+    "--include-hook-events",
   ]);
 });
 
@@ -177,7 +183,9 @@ test("成功：作業ディレクトリでファイルを書き換え、結果�
   assert.deepEqual(record.args, [
     "-p",
     "--output-format",
-    "json",
+    "stream-json",
+    "--verbose",
+    "--include-hook-events",
     "--agent",
     "okloom:worker",
     "--allowedTools",
@@ -281,4 +289,52 @@ test("環境変数 OKLOOM_CLAUDE で偽の claude に差し替えられる", asy
   assert.ok(result.ok);
   assert.equal(result.output.result, "差し替え");
   assert.equal(result.record.command, fakeClaude);
+});
+
+test("traceFile を指定すると、stream-json の行からトレースを組み立てて書く。秘密は伏せる", async () => {
+  const { run, recordFile } = setup({
+    runs: [
+      {
+        trace: [
+          { tool: "Bash", input: { command: "npm run check" }, result: "token=supersecretvalue1" },
+          { tool: "Write", input: { file_path: "src/gate.ts", content: "x" }, refusedByHook: true },
+          { hook: "Stop", output: { decision: "block", reason: "未コミット" } },
+        ],
+        result: "終わりました",
+      },
+    ],
+  });
+  const traceFile = join(recordFile, "..", "worker.trace.jsonl");
+  const result = await runClaude({
+    ...run,
+    env: { ...run.env, DEPLOY_TOKEN: "supersecretvalue1" },
+    traceFile,
+  });
+  assert.ok(result.ok, result.ok ? "" : result.reason);
+  assert.equal(result.output.result, "終わりました");
+  assert.deepEqual(result.trace?.header, {
+    kind: "header",
+    version: 1,
+    toolCalls: 2,
+    omittedCalls: 0,
+    unreadableLines: 0,
+  });
+  const text = readFileSync(traceFile, "utf8");
+  assert.ok(!text.includes("supersecretvalue1"), text);
+  assert.match(text, /\[REDACTED:DEPLOY_TOKEN\]/);
+  assert.match(text, /"refusedBy":"hook"/);
+  assert.match(text, /"decision":"block"/);
+  // 実行記録の output は最後の結果の行だけ
+  assert.equal(JSON.parse(readFileSync(recordFile, "utf8")).output.result, "終わりました");
+});
+
+test("traceFile を指定しなければトレースを組み立てない。起動できなければ空のトレースを書く", async () => {
+  const { run, recordFile } = setup({ runs: [{ trace: [{ tool: "Bash", input: {} }] }] });
+  const plain = await runClaude(run);
+  assert.equal(plain.trace, null);
+  const traceFile = join(recordFile, "..", "missing.trace.jsonl");
+  const missing = await runClaude({ ...run, command: join(root, "no-such-claude"), traceFile });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.trace?.header.toolCalls, 0);
+  assert.match(readFileSync(traceFile, "utf8"), /"kind":"header"/);
 });
