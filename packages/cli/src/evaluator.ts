@@ -7,7 +7,8 @@
  *
  * 評価役が書き換えられないようにする仕組みは 3 つ重ねる。
  * - 起動の側でツールを読み取りと Bash に絞る（`--tools`）。エージェント定義の `tools` も同じ
- * - `--permission-mode dontAsk` で、許可したもの（読み取り、①② のコマンドそのもの）以外の Bash を断る
+ * - `--permission-mode dontAsk` で、許可したもの（Read・Grep・Glob と、引数まで決めた読み取りの git の
+ *   コマンド・①② のコマンドそのもの）以外を断る。プロンプトの「使えるもの」は同じ一覧から書く（M4 #87）
  * - 起動の前後で worktree（HEAD とコミットされていない変更）と ①② の出力先を比べ、変わっていたら不合格
  *
  * 判定の形はランナーがここで検証し、崩れていたら不合格にする。合否も評価役に書かせず、
@@ -21,7 +22,13 @@ import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { type ClaudeFailureKind, runClaude } from "./claude.ts";
-import { formatGateReport, type GateResult, prepareOutDir } from "./gate.ts";
+import {
+  formatGateReport,
+  type GateResult,
+  type GateStage,
+  prepareOutDir,
+  STAGE_LABELS,
+} from "./gate.ts";
 import type { IssueSections } from "./issue.ts";
 import {
   type ProblemReport,
@@ -40,10 +47,31 @@ export const DEFAULT_EVALUATOR_TIMEOUT_MS = 30 * 60 * 1000;
 export const EVALUATION_RESULT_FILE = "evaluation.json";
 /** 出力先に書く、評価役の起動の記録（runClaude の recordFile） */
 export const EVALUATOR_RECORD_FILE = "claude.json";
-/** プロンプトに入れる差分の上限。超えた分は評価役が `git diff` で読む */
+/** プロンプトに入れる差分の上限。超えた分は評価役が evaluatorReadCommands の `git diff` で読む */
 const DIFF_MAX_CHARS = 200_000;
 /** hook（Stop・PreToolUse）が作業役を見分ける環境変数。評価役には渡さない */
 const HOOK_ENV = ["OKLOOM_RUN_ID", "OKLOOM_BASE_COMMIT", "OKLOOM_PROJECT_DIR"];
+
+/**
+ * 評価役が Bash で動かせる読み取りのコマンド。引数まで決めた形だけを許す。前方一致で許すと
+ * `--output=<ファイル>` で書き込めるため（decisions.md「M4 #87」）。外部の diff と textconv も動かさない
+ */
+export function evaluatorReadCommands(baseRef: string, headCommit: string): string[] {
+  return [
+    `git diff --no-ext-diff --no-textconv ${baseRef} ${headCommit}`,
+    `git log --stat --no-ext-diff --no-textconv ${baseRef}..${headCommit}`,
+  ];
+}
+
+/** 評価役に確認なしで使わせるもの（`--allowedTools`）。プロンプトの「使えるもの」と同じ一覧から作る */
+export function evaluatorAllowedTools(
+  baseRef: string,
+  headCommit: string,
+  testCommands: readonly string[],
+): string[] {
+  const commands = new Set([...evaluatorReadCommands(baseRef, headCommit), ...testCommands]);
+  return ["Read", "Grep", "Glob", ...[...commands].map((command) => `Bash(${command})`)];
+}
 
 export type CriterionResult = "pass" | "fail";
 
@@ -456,6 +484,8 @@ export type EvaluatorPromptInput = {
   readonly diffStat: string;
   readonly diff: string;
   readonly gateReport: string;
+  /** ①② の段ごとの結果（observe で落ちた段・off で動かさなかった段） */
+  readonly gate: Pick<GateResult, "skippedStages" | "observed">;
   readonly gateOutDir: string;
   readonly testCommands: readonly string[];
   /** ①② で現在の動作の記録と違った入力の id。なければ空 */
@@ -463,6 +493,47 @@ export type EvaluatorPromptInput = {
   /** 費用と時間の残りを書いた節。省略時は書かない */
   readonly budget?: string;
 };
+
+/** プロンプトで ①② の結果を伝える段。②は E2E のコマンドと証拠の 2 つをまとめる */
+const PROMPT_GATE_STAGES: readonly {
+  readonly label: string;
+  readonly mode: "check" | "e2e";
+  readonly stages: readonly GateStage[];
+}[] = [
+  { label: STAGE_LABELS.check, mode: "check", stages: ["check"] },
+  { label: STAGE_LABELS.e2e, mode: "e2e", stages: ["e2e", "evidence"] },
+];
+
+/**
+ * ①② の段ごとの結果を書く。observe で落ちた段と off で動かさなかった段を合格と書かない（M4 #87）。
+ * 落ちた理由はゲートの記録なので、JSON の文字列にしてデータとして渡す
+ */
+function gateStatusSection(gate: EvaluatorPromptInput["gate"], baselineChanged: boolean): string {
+  let allPassed = true;
+  const lines = PROMPT_GATE_STAGES.map(({ label, mode, stages }) => {
+    const observed = gate.observed.filter((o) => stages.includes(o.stage));
+    if (observed.length > 0) {
+      allPassed = false;
+      const reasons = observed
+        .map((o) => `${STAGE_LABELS[o.stage]}（${o.kind}）: ${JSON.stringify(o.reason)}`)
+        .join("、");
+      return `- ${label}: 落ちました。observe なので止めずに評価に進んでいます。${reasons}`;
+    }
+    if (gate.skippedStages.includes(mode)) {
+      allPassed = false;
+      return `- ${label}: off なので動かしていません`;
+    }
+    const note =
+      mode === "check" && baselineChanged
+        ? "（差分テストは、記録と違う入力を上の 4 で判定するために、失敗に数えていません）"
+        : "";
+    return `- ${label}: 合格${note}`;
+  });
+  const after = allPassed
+    ? ""
+    : "\n合格でない段の結果は、完了条件の合格の根拠にできません。その段で確かめるはずだったことは、ほかの証拠（コード、テストのコマンドの結果、証拠のファイル）で確かめ、見つからなければその条件を不合格にしてください。";
+  return `検証ゲートの ①② の結果は次のとおりです。\n${lines.join("\n")}${after}\n結果を確かめたいときは、記録を読むか、下のテストのコマンドを動かし直してください。`;
+}
 
 /**
  * 評価役へのプロンプト。指示はこの関数が書く文だけで、Issue の中身は JSON の文字列として、
@@ -483,6 +554,9 @@ export function buildEvaluatorPrompt(input: EvaluatorPromptInput): string {
       ? "- （なし）"
       : input.testCommands.map((command) => `- \`${command}\``).join("\n");
   const range = `${input.baseRef}..${input.headCommit}`;
+  const readCommands = evaluatorReadCommands(input.baseRef, input.headCommit)
+    .map((command) => `- \`${command}\``)
+    .join("\n");
   const baselineIds = input.baselineIds ?? [];
   return `あなたは Okloom の評価役です。GitHub Issue #${input.issue.number} のための変更（${range}）が、Issue の完了条件を満たしているかを判定してください。
 
@@ -499,13 +573,16 @@ ${
     : `4. 下の「検証ゲートの結果」の「現在の動作の記録と違う入力」（${baselineIds.map((id) => `\`${id}\``).join("、")}）の 1 つずつについて、その違いが Issue の求める振る舞いの変化か（そのまま直接に、またはそれに当然伴う変化か）を判定し、baselineChanges に書く。Issue から読み取れない変化・求めていない入力の変化・変化を隠したり弱めたりしたもの（ヘルプから隠す、出力を記録に合わせて削るなど）は intended を false にする。すべて true なら Okloom がこれらの入力を記録し直し、1 つでも false なら不合格になる
 `
 }
-検証ゲートの ①型・lint・テスト と ②E2E はすでに合格しています${baselineIds.length === 0 ? "" : "（差分テストは、記録と違う入力を上の 4 で判定するために、失敗に数えていません）"}。結果を確かめたいときは、記録を読むか、下のコマンドを動かし直してください。
+${gateStatusSection(input.gate, baselineIds.length > 0)}
 
 ## 使えるもの
 - 作業ディレクトリは worktree の中のプロジェクトのディレクトリ（リポジトリのルートから \`${input.projectDir}\`）です。ファイルは読めますが、作る・書き換える・消すことはできません
-- 読み取りのコマンド（\`git diff ${range}\`、\`git log\`、\`git show\`、\`ls\`、\`cat\` など）
-- テストのコマンド。次のものだけを、作業ディレクトリで、書いてあるとおりに動かせます:
-${commands}
+- ファイルを読む・探すには Read・Grep・Glob を使ってください
+- Bash で動かせるのは、次のコマンドを、作業ディレクトリで、書いてあるとおりに（引数を変えず、パイプやほかのコマンドとつながずに）動かすときだけです。それ以外の Bash は許していないので、使わないでください（断られます）
+  - 読み取り（差分の全体と、コミットの一覧）:
+${readCommands.replace(/^/gm, "    ")}
+  - テスト:
+${commands.replace(/^/gm, "    ")}
 - 検証ゲートの記録（読み取りだけ）: \`${input.gateOutDir}\`。\`gate.json\` が判定の全体、\`logs/\` がコマンドの出力、\`evidence/\` が E2E の証拠（プロジェクトからのパスと同じ並び）です
 ${input.budget === undefined ? "" : `\n${input.budget}`}
 ## 返す形
@@ -637,7 +714,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
   const fullDiff = git(["diff", "--no-color", "--no-ext-diff", ...range], worktreeDir);
   const diff =
     fullDiff.length > DIFF_MAX_CHARS
-      ? `${fullDiff.slice(0, DIFF_MAX_CHARS)}\n…（以下省略。全体は git diff ${range.join(" ")} で読めます）`
+      ? `${fullDiff.slice(0, DIFF_MAX_CHARS)}\n…（以下省略。全体は「使えるもの」の git diff で読めます）`
       : fullDiff;
   const prompt = buildEvaluatorPrompt({
     issue: options.issue,
@@ -649,6 +726,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     diffStat: git(["diff", "--no-color", "--stat", ...range], worktreeDir),
     diff,
     gateReport: formatGateReport(options.gate),
+    gate: options.gate,
     gateOutDir,
     testCommands,
     baselineIds,
@@ -661,7 +739,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     timeoutMs: options.timeoutMs ?? DEFAULT_EVALUATOR_TIMEOUT_MS,
     agent: EVALUATOR_AGENT,
     tools: EVALUATOR_TOOLS,
-    allowedTools: ["Read", "Grep", "Glob", ...testCommands.map((command) => `Bash(${command})`)],
+    allowedTools: evaluatorAllowedTools(options.baseRef, headCommit, testCommands),
     permissionMode: "dontAsk",
     addDirs: [gateOutDir],
     jsonSchema: verdictSchema(baselineIds),
