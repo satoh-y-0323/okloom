@@ -467,3 +467,79 @@ test("出力先が worktree の中か、空でなければ例外を投げる", a
   write(used, { "gate.json": "{}" });
   await assert.rejects(gate(repo, base, { outDir: used }), /空ではありません/);
 });
+
+test("E2E のテストの置き場所（e2e.tests）：allow なら保護されたパスに数えず、追加・書き換え・削除を見分けて残す（M4 #88）", async () => {
+  const override = {
+    e2e: { commands: ["node e2e.mjs"], evidence: ["evidence/"], tests: ["tests/"] },
+    protectedPaths: ["e2e.mjs", "tests/"],
+  };
+  const { repo } = makeRepo("e2e-tests", override);
+  write(repo, { "app/tests/a.txt": "a\n", "app/tests/b.txt": "b\n" });
+  const base = commit(repo, "E2E のテストを置く");
+  write(repo, { "app/src/value.txt": "ok\n", "app/tests/a.txt": "a2\n", "app/tests/c.txt": "c\n" });
+  git(["rm", "--quiet", "app/tests/b.txt"], repo);
+  const head = commit(repo, "仕様を変え、E2E のテストを直す");
+  const run = (extra: Partial<Gate.GateOptions>) =>
+    runGate({
+      worktreeDir: repo,
+      baseRef: base,
+      projectDir: "app",
+      outDir: outDir(),
+      env,
+      ...extra,
+    });
+
+  // 評価役が判定しないとき（省略時）は、これまでどおり保護されたパスの変更
+  const strict = await run({});
+  assert.equal(strict.failure?.kind, "protected_path_changed");
+  assert.deepEqual([...(strict.failure?.paths ?? [])].sort(), [
+    "tests/a.txt",
+    "tests/b.txt",
+    "tests/c.txt",
+  ]);
+  assert.deepEqual(strict.e2eTestChanges, []);
+
+  const allowed = await run({ e2eTestChanges: "allow" });
+  assert.equal(allowed.ok, true, allowed.failure?.reason);
+  assert.deepEqual(
+    [...allowed.e2eTestChanges].sort((a, b) => a.path.localeCompare(b.path)),
+    [
+      { path: "app/tests/a.txt", status: "modified" },
+      { path: "app/tests/b.txt", status: "deleted" },
+      { path: "app/tests/c.txt", status: "added" },
+    ],
+  );
+  assert.match(
+    formatGateReport(allowed),
+    /\*\*E2E のテストの変更\*\*（3 件。[^\n]*評価役が Issue と照らしてファイルごとに判定する）[\s\S]*- `app\/tests\/b\.txt`（削除）/,
+  );
+
+  // 評価役が判定した中身と同じなら、allow でなくても数えない（記録し直した後・自動マージの ①②）
+  const blob = (path: string) => git(["rev-parse", `${head}:${path}`], repo).trim();
+  const judged = [
+    { path: "app/tests/a.txt", blob: blob("app/tests/a.txt") },
+    { path: "app/tests/b.txt", blob: null },
+    { path: "app/tests/c.txt", blob: blob("app/tests/c.txt") },
+  ];
+  const same = await run({ judgedE2eTests: judged });
+  assert.equal(same.ok, true, same.failure?.reason);
+  assert.deepEqual(same.e2eTestChanges, []);
+
+  // 判定した後に中身が変わったもの・判定していないもの・置き場所の外の保護されたパスは数える
+  write(repo, {
+    "app/tests/a.txt": "a3\n",
+    "app/tests/d.txt": "d\n",
+    "app/e2e.mjs": E2E.replace("e2e: ", "E2E: "),
+  });
+  commit(repo, "判定の後に E2E のテストと E2E のコマンドを変える");
+  const changed = await run({ judgedE2eTests: judged });
+  assert.equal(changed.failure?.kind, "protected_path_changed");
+  assert.deepEqual([...(changed.failure?.paths ?? [])].sort(), [
+    "e2e.mjs",
+    "tests/a.txt",
+    "tests/d.txt",
+  ]);
+  const changedAllowed = await run({ e2eTestChanges: "allow", judgedE2eTests: judged });
+  assert.equal(changedAllowed.failure?.kind, "protected_path_changed");
+  assert.deepEqual(changedAllowed.failure?.paths, ["e2e.mjs"]);
+});

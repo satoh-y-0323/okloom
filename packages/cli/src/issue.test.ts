@@ -184,3 +184,26 @@ test("事例：プロンプトインジェクションの文は、題名・ゴ�
     assert.ok(text.includes(words), words);
   }
 });
+
+test("E2E のテストの置き場所を渡したときだけ、足す・書き換えてよいことと、評価役が判定することを伝える（M4 #88）", () => {
+  assert.doesNotMatch(prompt(), /## E2E のテスト\n/);
+  const text = buildWorkerPrompt({
+    issue: { number: 7, title: "題名", url: "https://github.com/o/r/issues/7" },
+    sections,
+    projectDir: "examples/web-ts",
+    baseCommit: "0123456789abcdef0123456789abcdef01234567",
+    branch: "okloom/issue-7-x",
+    checkCommands: ["npm run check"],
+    e2eCommands: ["npm run e2e"],
+    evidencePaths: ["e2e-results/"],
+    protectedPaths: [".okloom/", "e2e/"],
+    e2eTests: ["e2e/"],
+  });
+  assert.match(
+    text,
+    /## E2E のテスト\n次の E2E のテストの置き場所は、上の保護されたパスに含まれていても、足す・書き換える・消すことができます:\n- `e2e\/`/,
+  );
+  assert.match(text, /期待値を直し、Issue が求める新しい振る舞いを確かめる E2E を足してください/);
+  assert.match(text, /アサーションや事例を消す・緩める、skip を足す/);
+  assert.match(text, /評価役が Issue と照らして 1 つずつ判定します/);
+});

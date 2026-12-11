@@ -25,7 +25,13 @@ import { dirname, join } from "node:path";
 import { type ApprovalDecision, judgeApproval, parseNumstat } from "./approval.ts";
 import type { Output } from "./cli.ts";
 import { ConfigError, readConfigAtRef } from "./config.ts";
-import { formatGateFeedback, type GateResult, type RecordedBaseline, runGate } from "./gate.ts";
+import {
+  formatGateFeedback,
+  type GateResult,
+  type JudgedE2eTest,
+  type RecordedBaseline,
+  runGate,
+} from "./gate.ts";
 import {
   type GitHub,
   GitHubError,
@@ -340,6 +346,11 @@ export type AutoMergeOptions = {
    */
   readonly recordedBaseline: RecordedBaseline | null;
   /**
+   * 評価役が Issue の求める変化と判定した E2E のテストの変更（decisions.md「M4 #88」）。①② を回し直すとき、
+   * 中身が同じなら保護されたパスの変更に数えない。最新のベースと混ざって中身が変われば、保護されたパスで落ちて人に回る
+   */
+  readonly judgedE2eTests: readonly JudgedE2eTest[];
+  /**
    * 検証の記録のトレーラー（verification.ts の formatVerificationTrailers。`Okloom-Run` を含む）。
    * squash でできるコミットの本文に書く
    */
@@ -491,6 +502,7 @@ async function mergeRounds(
           outDir: join(options.runDir, gateDir),
           env: options.env,
           recordedBaseline: options.recordedBaseline,
+          judgedE2eTests: options.judgedE2eTests,
         });
         gateSummary = summarizeGate(gateDir, gate);
         if (!gate.ok) {

@@ -1,7 +1,7 @@
 /**
  * ビルドした CLI の `okloom init`・`--confirm`・`--commands --run` を、本物のサンプルアプリ（examples/web-ts・
  * examples/cli-py）を写した git のリポジトリにかけ、一時的な worktree で本物の setup・check・E2E を動かした結果の
- * 設定の案が、手で書いた `.okloom/config.json` の setup・check・e2e（証拠を含む）・protectedPaths と同じになる
+ * 設定の案が、手で書いた `.okloom/config.json` の setup・check・e2e（証拠と E2E のテストの置き場所を含む）・protectedPaths と同じになる
  * ことを確かめる。続けて `--baseline --run` で現在の動作を記録し、`okloom baseline` が同じコードでは通り、
  * 振る舞いを変えると落ちることを確かめる（M3 #92）。最後に `--project-layer --run`（偽の claude と偽の gh）で
  * プロジェクト層の PR を作り、PR の中身で本物の setup・整形・check が通ること（web-ts は Biome が `.okloom/` の
@@ -168,6 +168,7 @@ for (const name of ["web-ts", "cli-py"]) {
     assert.deepEqual(project.config.check, hand.check);
     assert.deepEqual(project.config.e2e.commands, hand.e2e.commands);
     assert.deepEqual([...project.config.e2e.evidence].sort(), [...hand.e2e.evidence].sort());
+    assert.deepEqual(project.config.e2e.tests, hand.e2e.tests);
     assert.deepEqual([...project.config.protectedPaths].sort(), [...hand.protectedPaths].sort());
 
     // 現在の動作を記録し（M3 #92）、同じコードでは通り、振る舞いを変えると落ちることを確かめる

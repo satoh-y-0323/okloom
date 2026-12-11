@@ -114,7 +114,15 @@ export type DraftConfig = {
   readonly version: 1;
   readonly setup: readonly string[];
   readonly check: { readonly commands: readonly string[] };
-  readonly e2e: { readonly commands: readonly string[]; readonly evidence: readonly string[] };
+  readonly e2e: {
+    readonly commands: readonly string[];
+    readonly evidence: readonly string[];
+    /**
+     * E2E のテストの置き場所（protectedPaths に入れる E2E のテストのディレクトリと同じ）。作業役は Issue の求める
+     * 仕様の変化に合わせてここを変えられ、評価役が判定する（decisions.md「M4 #88」）。M4 #88 より前の報告にはない
+     */
+    readonly tests?: readonly string[];
+  };
   readonly protectedPaths: readonly string[];
   readonly issueLabels: readonly string[];
   readonly maxFailures: number;
@@ -369,16 +377,24 @@ const PROTECTED_FILES: readonly RegExp[] = [
  */
 export function protectedPathsOf(view: RepoView, projectPath: string): string[] {
   const prefix = projectPath === "." ? "" : `${projectPath}/`;
-  const dirs: string[] = [];
-  for (const dir of e2eDirs(view, projectPath)) {
-    if (!dirs.some((d) => dir.startsWith(`${d}/`))) dirs.push(dir);
-  }
   const files = view.files
     .filter((f) => f.startsWith(prefix) && !f.slice(prefix.length).includes("/"))
     .map((f) => f.slice(prefix.length))
     .filter((name) => PROTECTED_FILES.some((pattern) => pattern.test(name)))
     .sort();
-  return [...dirs.map((d) => `${d}/`), ...files];
+  return [...e2eTestDirsOf(view, projectPath), ...files];
+}
+
+/**
+ * E2E のテストのディレクトリ（プロジェクトからのパス、`/` で終わる。入れ子のものは外側だけ）。保護されたパスの案に
+ * 入れ、e2e.tests の案にもする（作業役は仕様の変化に合わせて変えられ、評価役が判定する。decisions.md「M4 #88」）
+ */
+export function e2eTestDirsOf(view: RepoView, projectPath: string): string[] {
+  const dirs: string[] = [];
+  for (const dir of e2eDirs(view, projectPath)) {
+    if (!dirs.some((d) => dir.startsWith(`${d}/`))) dirs.push(dir);
+  }
+  return dirs.map((d) => `${d}/`);
 }
 
 const CHECK_CATEGORIES: readonly Category[] = ["type", "lint", "format", "test"];
@@ -490,11 +506,17 @@ export function assessProject(
     });
   }
 
+  const e2eTests = e2eTestDirsOf(view, project.path);
   const config: DraftConfig = {
     version: 1,
     setup: passing("setup").map((r) => r.command),
     check: { commands: passing("check").map((r) => r.command) },
-    e2e: { commands: e2ePassing.map((r) => r.command), evidence },
+    e2e: {
+      commands: e2ePassing.map((r) => r.command),
+      evidence,
+      // E2E のテストのディレクトリがなければ書かない（設定の既定値の空と同じ）
+      ...(e2eTests.length === 0 ? {} : { tests: e2eTests }),
+    },
     protectedPaths: protectedPathsOf(view, project.path),
     issueLabels: ["okloom"],
     maxFailures: DEFAULT_MAX_FAILURES,
