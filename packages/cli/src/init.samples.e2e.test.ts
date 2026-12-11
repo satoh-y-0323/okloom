@@ -26,7 +26,9 @@ const workDir = mkdtempSync(join(tmpdir(), "okloom-init-samples-"));
 after(() => rmSync(workDir, { recursive: true, force: true }));
 
 // node --test の子だと分かる環境変数を、サンプルのコマンド（node --test を含む）に渡さない
-const { NODE_TEST_CONTEXT: _, ...env } = process.env;
+const { NODE_TEST_CONTEXT: _, ...baseEnv } = process.env;
+// web-ts の E2E のサーバーのポート。CI で同時に動く gate.samples.e2e.test.ts（既定の 3100）とぶつけない
+const env = { ...baseEnv, PORT: "3171" };
 
 function git(args: readonly string[], cwd: string): string {
   const result = spawnSync("git", args, { cwd, encoding: "utf8" });

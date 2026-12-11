@@ -3,7 +3,7 @@
  * どこで何を何回動かすかを示す。`--run` を付けたときだけ、一時的な git worktree で動かして
  * 準備の状況を報告し、`.okloom/readiness.json` に書く（readiness.ts。docs/decisions.md「M3 #91」）。
  */
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import type { Output } from "./cli.ts";
 import {
   type Candidate,
@@ -155,6 +155,14 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
     for (const [index, project] of stack.value.projects.entries()) {
       const found = discovered[index] as ProjectCommands;
       const projectAbs = join(worktree.dir, worktree.rootInRepo, project.path);
+      // 手元のチェックアウトで動かさないよう、worktree の中であることを確かめてから動かす
+      const inside = relative(worktree.dir, projectAbs);
+      if (inside.startsWith("..") || isAbsolute(inside)) {
+        output.stderr(
+          `okloom init: 動かす場所（${projectAbs}）が一時的な worktree の外なので、動かしません\n`,
+        );
+        return 1;
+      }
       const results = await runProject(found, projectAbs, {
         runs: options.runs,
         timeoutMs: options.timeoutSeconds * 1000,

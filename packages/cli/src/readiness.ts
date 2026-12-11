@@ -544,7 +544,12 @@ export function inspectRepository(
     return { ok: false, reason: "コミットがないので、一時的な worktree を作れません" };
   }
   const status = git(["status", "--porcelain", "--untracked-files=no"], root);
-  const rel = relative(top.out, root).replace(/\\/g, "/");
+  // パスの文字列どうしの相対パスは、Windows の短い名前（RUNNER~1）やシンボリックリンクで食い違うので、git に聞く
+  const prefix = git(["rev-parse", "--show-prefix"], root);
+  const rel = prefix.out.replace(/\/+$/, "");
+  if (!prefix.ok || rel.split("/").includes("..")) {
+    return { ok: false, reason: `リポジトリの中の位置がわかりません（${prefix.err}）` };
+  }
   return {
     ok: true,
     top: top.out,

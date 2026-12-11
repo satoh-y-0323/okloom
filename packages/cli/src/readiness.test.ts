@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -11,6 +12,7 @@ import {
   type CommandResult,
   type Executor,
   evidenceOf,
+  inspectRepository,
   missingProgram,
   outcomeOf,
   parseReadinessFile,
@@ -456,4 +458,24 @@ test("missingProgram：先頭のプログラムを PATH から探す（NAME=valu
   assert.equal(missingProgram("no-such-tool lint", workDir, env), "no-such-tool");
   assert.equal(missingProgram("./bin/mytool", workDir, env), null);
   assert.equal(missingProgram("./bin/nothing", workDir, env), "./bin/nothing");
+});
+
+test("inspectRepository：別の書き方のパス（リンク・Windows の短い名前）でも、リポジトリの中の位置を git から求める", () => {
+  const repo = join(workDir, "inspect-repo");
+  write(repo, "sub/package.json", "{}");
+  const run = (args: string[]) => spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+  run(["init", "--quiet"]);
+  run(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "add", "-A"]);
+  run(["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "x"]);
+  const link = join(workDir, "inspect-link");
+  symlinkSync(repo, link, "junction");
+  for (const [root, expected] of [
+    [link, "."],
+    [join(link, "sub"), "sub"],
+  ] as const) {
+    const info = inspectRepository(root);
+    assert.ok(info.ok, root);
+    assert.equal(info.rootInRepo, expected, root);
+    assert.equal(info.uncommittedChanges, false);
+  }
 });
