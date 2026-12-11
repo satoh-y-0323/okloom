@@ -27,7 +27,8 @@ import { dirname, join, posix } from "node:path";
 import { BASELINE_FILE, detectTarget, readBaselineFile } from "./baseline.ts";
 import { type ClaudeRun, runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
-import { CONFIG_FILE } from "./config.ts";
+import { REWRITES_REASON } from "./command-discovery.ts";
+import { CONFIG_FILE, type OkloomConfig, parseConfig } from "./config.ts";
 import { GitHub, LABEL_NEEDS_REVIEW } from "./github.ts";
 import { planPacks } from "./init-packs.ts";
 import {
@@ -37,21 +38,30 @@ import {
   formatLayerPullRequestBody,
   type GeneratedFile,
   LAYER_SCHEMA,
+  type LayerCheck,
   type LayerMaterials,
+  type LayerStep,
   PROPOSALS_DIR,
   type ProjectMaterials,
   parseLayerDraft,
   renderClaudeMd,
   renderConfig,
   renderVerifySkill,
+  skippedLayerCheck,
+  summarizeLayerCheck,
   VERIFY_SKILL_FILE,
   VERIFY_SKILL_NAME,
 } from "./project-layer.ts";
 import {
+  type Executor,
   inspectRepository,
+  outcomeOf,
+  type ProjectReport,
   READINESS_FILE,
   type ReadinessFile,
   readReadinessFile,
+  shellExecutor,
+  verdictLabel,
 } from "./readiness.ts";
 import { readStackFile, STACK_FILE, type StackFile } from "./stack.ts";
 import { repoViewOf } from "./stack-detect.ts";
@@ -75,6 +85,8 @@ export type ProjectLayerOptions = {
   readonly env?: NodeJS.ProcessEnv;
   /** テストで差し替える。既定は同梱のパック */
   readonly packs?: readonly StackPack[];
+  /** setup・整形・check を動かす関数。テストで差し替える。既定は shell で動かす */
+  readonly executor?: (logDir: string) => Executor;
 };
 
 function git(
@@ -230,8 +242,9 @@ function formatPlan(
     `  1. ${baseLabel} から、一時的な git worktree（OS の一時ディレクトリの下）に作業ブランチ okloom/init-<時刻>-<乱数> を作る。手元の作業ツリーとブランチは変えない`,
     `  2. 材料（${materialFiles(root, materials).join("・")}）を手元から worktree に写す`,
     `  3. claude を読み取りだけのツール（${LAYER_TOOLS.join("・")}）で 1 回起動し、概要・地図・E2E の観点の下書きを JSON で受け取る（費用の上限 $${DEFAULT_LAYER_BUDGET_USD}）。形を確かめ、通らなければ何も push しない`,
-    `  4. 生成したものと材料をコミットして ${REMOTE} に push し、PR を作る。PR には ${LABEL_NEEDS_REVIEW} を付け、自動マージしない`,
-    "  5. worktree を消す（push できたら手元の作業ブランチも消す）",
+    "  4. 設定を作ったプロジェクトごとに、worktree の中で設定の setup → 整形のコマンド（コマンドの報告で「ファイルを書き換える」として check から外したもの）→ 設定の check を動かす。整形は Okloom が書いたファイルの変更だけを残す。check が通らなければ、PR の本文に書く",
+    `  5. 生成したものと材料をコミットして ${REMOTE} に push し、PR を作る。PR には ${LABEL_NEEDS_REVIEW} を付け、自動マージしない`,
+    "  6. worktree を消す（push できたら手元の作業ブランチも消す）",
     "",
   );
   return lines.join("\n");
@@ -276,6 +289,83 @@ function place(
     proposalPath,
     diff: diffFiles(root, path, proposalPath),
   };
+}
+
+function readText(path: string): string | null {
+  return existsSync(path) ? readFileSync(path, "utf8") : null;
+}
+
+type CheckContext = {
+  /** init をかけたディレクトリ（worktree の中） */
+  readonly dir: string;
+  /** Okloom が書いたファイル（dir からのパス） */
+  readonly ours: readonly string[];
+  readonly execute: Executor;
+  readonly timeoutMs: number;
+  readonly say: (text: string) => void;
+};
+
+/**
+ * PR の中身で、プロジェクトの setup・整形・check を動かす（docs/decisions.md「M3 #104」）。
+ * 設定は worktree に置いたもの（既存があって案にしたときは既存のもの）で、マージした後に効くものと同じ。
+ * 整形のコマンドは、コマンドの報告で「ファイルを書き換える」として check から外したもの。動かした後、
+ * Okloom が書いたファイル以外への変更は戻す（ベースのブランチで check が通るなら、ふつうは何も変わらない）
+ */
+async function checkProject(
+  context: CheckContext,
+  projectPath: string,
+  report: ProjectReport | null,
+): Promise<LayerCheck> {
+  const { dir, ours, execute, timeoutMs, say } = context;
+  const projectAbs = join(dir, projectPath);
+  const configPath = join(projectAbs, CONFIG_FILE);
+  const configText = readText(configPath);
+  if (configText === null) {
+    return skippedLayerCheck(projectPath, `${CONFIG_FILE} がないので、check を動かしていない`);
+  }
+  let config: OkloomConfig;
+  try {
+    config = parseConfig(configText, inRoot(projectPath, CONFIG_FILE));
+  } catch (error) {
+    return skippedLayerCheck(
+      projectPath,
+      `${CONFIG_FILE} を読めないので、check を動かしていない: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  say(`プロジェクト ${projectPath}: この PR の中身で setup・整形・check を動かします\n`);
+  const run = async (command: string): Promise<LayerStep> => {
+    const attempt = await execute(command, projectAbs, timeoutMs);
+    const step = { command, outcome: outcomeOf(attempt), outputTail: attempt.outputTail };
+    say(`  ${command}: ${verdictLabel(step.outcome)}\n`);
+    return step;
+  };
+  const setup: LayerStep[] = [];
+  for (const command of config.setup) {
+    const step = await run(command);
+    setup.push(step);
+    if (step.outcome !== "pass")
+      return summarizeLayerCheck(projectPath, { setup, formatters: [], check: [] });
+  }
+  const formatters: (LayerStep & { formatted: string[] })[] = [];
+  const fixers = (report?.excluded ?? []).filter((e) => e.reason === REWRITES_REASON);
+  for (const { command } of fixers) {
+    // Okloom のファイルを index に入れておき、整形の後に index と違うファイルを見る
+    mustGit(["add", "--", ...ours], dir);
+    const before = new Map(ours.map((file) => [file, readText(join(dir, file))]));
+    const step = await run(command);
+    const changed = mustGit(["diff", "--name-only", "--relative", "-z"], dir)
+      .split("\0")
+      .filter((f) => f !== "");
+    const others = changed.filter((f) => !ours.includes(f));
+    if (others.length > 0) mustGit(["checkout", "--", ...others], dir);
+    formatters.push({
+      ...step,
+      formatted: ours.filter((file) => readText(join(dir, file)) !== before.get(file)),
+    });
+  }
+  const check: LayerStep[] = [];
+  for (const command of config.check.commands) check.push(await run(command));
+  return summarizeLayerCheck(projectPath, { setup, formatters, check });
 }
 
 export async function projectLayerCommand(
@@ -443,8 +533,31 @@ export async function projectLayerCommand(
         });
     }
     for (const g of generated) files.push(place(dir, g.path, g.text, g.origin));
+    const ours = files.flatMap((f) =>
+      f.proposalPath === null ? [f.path] : [f.path, f.proposalPath],
+    );
 
-    mustGit(["add", "-A"], worktree);
+    // マージした後に check が通るかを、PR を作る前に確かめる（M3 #104）
+    const execute = (options.executor ?? shellExecutor)(join(scratch, "logs"));
+    const checks: LayerCheck[] = [];
+    for (const p of materials.projects) {
+      checks.push(
+        await checkProject(
+          {
+            dir,
+            ours,
+            execute,
+            timeoutMs: inputs.readiness.timeoutSeconds * 1000,
+            say: (text) => output.stdout(text),
+          },
+          p.project.path,
+          p.report,
+        ),
+      );
+    }
+
+    // setup などが作ったファイルは入れず、Okloom が書いたファイルだけをコミットする
+    mustGit(["add", "--", ...ours], dir);
     if (git(["diff", "--cached", "--quiet"], worktree).ok) {
       output.stdout(`${REMOTE}/${base} と同じ内容なので、コミットも PR も作りません。\n`);
       return 0;
@@ -475,6 +588,7 @@ export async function projectLayerCommand(
           configProblems,
           base: { branch: base, commit: baseCommit },
           claudeCostUsd: run.output.costUsd,
+          checks,
         }),
         labels: [LABEL_NEEDS_REVIEW],
       });
@@ -489,6 +603,11 @@ export async function projectLayerCommand(
     }
     for (const c of configProblems) {
       output.stdout(`プロジェクト ${c.path} の設定は作れませんでした: ${c.problems.join("。")}\n`);
+    }
+    for (const c of checks.filter((c) => c.status === "failed")) {
+      output.stdout(
+        `プロジェクト ${c.path}: この PR の中身では check が通りません（${c.reason}）。PR の本文に書きました。直してからマージしてください\n`,
+      );
     }
     output.stdout(
       `PR を作りました（${LABEL_NEEDS_REVIEW}。自動マージしません。人が確かめてマージしてください）: ${url}\n`,

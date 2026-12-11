@@ -13,7 +13,7 @@ import { type Target as AppTarget, BASELINE_COMMAND, type BaselineFile } from ".
 import { sourceText } from "./command-discovery.ts";
 import { validateConfig } from "./config.ts";
 import type { ProjectPacks } from "./init-packs.ts";
-import type { ProjectReport, ReadinessFile } from "./readiness.ts";
+import type { Outcome, ProjectReport, ReadinessFile } from "./readiness.ts";
 import { verdictLabel } from "./readiness.ts";
 import { cell, clip, fence, PR_BODY_MAX_CHARS } from "./report.ts";
 import {
@@ -652,7 +652,67 @@ export type LayerPullRequestInput = {
   }[];
   readonly base: { readonly branch: string; readonly commit: string };
   readonly claudeCostUsd: number;
+  /** PR の中身で setup・整形・check を動かした結果（プロジェクトごと） */
+  readonly checks: readonly LayerCheck[];
 };
+
+/** PR の中身に対して動かしたコマンド 1 つの結果 */
+export type LayerStep = {
+  readonly command: string;
+  readonly outcome: Outcome;
+  /** 出力の末尾 */
+  readonly outputTail: string;
+};
+
+/**
+ * プロジェクトごとに、`--run` の一時的な worktree で PR の中身に対して setup・整形・check を動かした結果
+ * （docs/decisions.md「M3 #104」）。マージした後にプロジェクトの check が通るかを、PR を作る前に確かめる
+ */
+export type LayerCheck = {
+  readonly path: string;
+  /**
+   * - passed：check がすべて通った
+   * - failed：setup か check のどれかが通らなかった
+   * - skipped：設定がない・読めないので動かしていない（理由は reason）
+   */
+  readonly status: "passed" | "failed" | "skipped";
+  readonly reason: string | null;
+  readonly setup: readonly LayerStep[];
+  /** 整形のコマンドと、それで変わった Okloom のファイル（init をかけたディレクトリからのパス） */
+  readonly formatters: readonly (LayerStep & { readonly formatted: readonly string[] })[];
+  readonly check: readonly LayerStep[];
+};
+
+/** setup・整形・check の結果から、プロジェクトの結果をまとめる */
+export function summarizeLayerCheck(
+  path: string,
+  steps: Pick<LayerCheck, "setup" | "formatters" | "check">,
+): LayerCheck {
+  const failedSetup = steps.setup.find((s) => s.outcome !== "pass");
+  if (failedSetup !== undefined) {
+    return {
+      path,
+      ...steps,
+      status: "failed",
+      reason: `setup の \`${failedSetup.command}\` が通らないので、整形と check を動かしていない`,
+    };
+  }
+  const failedCheck = steps.check.filter((s) => s.outcome !== "pass");
+  return {
+    path,
+    ...steps,
+    status: failedCheck.length === 0 ? "passed" : "failed",
+    reason:
+      failedCheck.length === 0
+        ? null
+        : `check の ${failedCheck.map((s) => `\`${s.command}\``).join("・")} が通らない`,
+  };
+}
+
+/** 動かしていないときの結果 */
+export function skippedLayerCheck(path: string, reason: string): LayerCheck {
+  return { path, status: "skipped", reason, setup: [], formatters: [], check: [] };
+}
 
 const ORIGIN_LABELS = {
   deterministic: "決定論",
@@ -666,6 +726,68 @@ const PLACEMENT_LABELS = {
   updated: "手元の内容で更新した",
 };
 const DIFF_MAX = 8_000;
+const OUTPUT_TAIL_MAX = 3_000;
+
+const LAYER_CHECK_LABELS = {
+  passed: "通る",
+  failed: "**通らない**",
+  skipped: "動かしていない",
+};
+
+function layerCheckSection(checks: readonly LayerCheck[]): string[] {
+  const lines = [
+    "マージした後にプロジェクトの check が通るかを、一時的な worktree で、この PR の中身に対して確かめた（設定の setup → 整形 → 設定の check）。整形には、コマンドの発見で「ファイルを書き換えるので check に入れない」とした整形・自動修正のコマンドを使い、Okloom が書いたファイルの変更だけを残した（ほかのファイルへの変更は戻した）。",
+    "",
+  ];
+  if (checks.length === 0)
+    return [...lines, "設定を作ったプロジェクトがないので、動かしていない。"];
+  for (const c of checks) {
+    lines.push(
+      `#### プロジェクト \`${c.path}\`：${LAYER_CHECK_LABELS[c.status]}${c.reason === null ? "" : `（${c.reason}）`}`,
+      "",
+    );
+    const steps = [
+      ...c.setup.map((s) => ({ stage: "setup", step: s, note: "" })),
+      ...c.formatters.map((s) => ({
+        stage: "整形",
+        step: s,
+        note:
+          s.formatted.length === 0
+            ? "Okloom のファイルは変わらなかった"
+            : `整形した: ${s.formatted.map((f) => `\`${cell(f)}\``).join("・")}`,
+      })),
+      ...c.check.map((s) => ({ stage: "check", step: s, note: "" })),
+    ];
+    if (steps.length > 0) {
+      lines.push("| 段 | コマンド | 結果 | 備考 |", "|---|---|---|---|");
+      for (const { stage, step, note } of steps) {
+        lines.push(
+          `| ${stage} | \`${cell(step.command)}\` | ${verdictLabel(step.outcome)} | ${note} |`,
+        );
+      }
+      lines.push("");
+    }
+    if (c.status !== "skipped" && c.formatters.length === 0) {
+      lines.push("整形のコマンドが見つからなかったので、整形していない。", "");
+    }
+    for (const { stage, step } of steps.filter((s) => s.step.outcome !== "pass")) {
+      lines.push(
+        `<details><summary>${stage}: ${step.command} の出力の末尾</summary>`,
+        "",
+        fence(clip(step.outputTail, OUTPUT_TAIL_MAX)),
+        "",
+        "</details>",
+        "",
+      );
+    }
+  }
+  if (checks.some((c) => c.status === "failed")) {
+    lines.push(
+      "check が通らないままマージすると、どの Issue も検証ゲートの ① で落ちる。Okloom が書いた `.okloom/` のファイルが原因なら、プロジェクトのフォーマッターで整形してこのブランチにコミットするか、`.okloom/` をフォーマッターの対象から外してからマージする。",
+    );
+  }
+  return lines;
+}
 
 function evidenceSection(materials: LayerMaterials): string[] {
   const lines = [
@@ -803,6 +925,13 @@ export function formatLayerPullRequestBody(input: LayerPullRequestInput): string
     "",
     `ベース: \`${input.base.branch}\`（${input.base.commit.slice(0, 12)}）。claude の費用: $${input.claudeCostUsd.toFixed(2)}`,
     "",
+    ...(input.checks.some((c) => c.status === "failed")
+      ? [
+          "> [!WARNING]",
+          "> **この PR の中身では、プロジェクトの check が通りません**（下の「この PR の中身で動かした check」）。直してからマージしてください。",
+          "",
+        ]
+      : []),
     "### 生成したもの",
     "",
     "| ファイル | 作り方 | 置き方 |",
@@ -834,6 +963,10 @@ export function formatLayerPullRequestBody(input: LayerPullRequestInput): string
     }
   }
   sections.push(
+    "### この PR の中身で動かした check",
+    "",
+    ...layerCheckSection(input.checks),
+    "",
     "### 検出の根拠",
     "",
     ...evidenceSection(input.materials),
@@ -855,6 +988,7 @@ export function formatLayerPullRequestBody(input: LayerPullRequestInput): string
     "",
     "### 人が確かめるべき点",
     "",
+    "- [ ] この PR の中身で、プロジェクトの check が通る（上の「この PR の中身で動かした check」）",
     "- [ ] スタックの検出結果と根拠が正しい（上の表）",
     "- [ ] `.okloom/config.json` の setup・check・E2E と証拠の置き場所が、無人運転で動かしてよいコマンドである",
     "- [ ] `.okloom/config.json` の `protectedPaths` に、作業役に変えさせたくない場所（E2E のテスト・依存・道具の設定）が入っている。`issueLabels` が運用に合っている",

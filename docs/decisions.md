@@ -507,6 +507,16 @@
 | 確かめ方 | `config.test.ts` で差分テストのコマンドの見分け方と報告の読み方、`baseline.test.ts` で入力ごとの状態と違った入力だけの記録し直し（ほかの入力は変えない・記録にない入力・まだ記録していない入力・回によって結果が違う入力は断る）、`evaluator.test.ts` で判定の形・合否・JSON Schema・プロンプト・PR と作業役への文章、`plugin/lib/stop-hook.test.ts` で Stop hook（違いだけなら止めない・動かせない入力や評価役が observe なら止める）を確かめる。`baseline-run.e2e.test.ts` で、ビルドした CLI と偽の claude・偽の gh で、ゲート（fail なら落ちる・allow なら違いを残して ② まで進む・記録を読めない・ほかのコマンドの報告は数えない・記録し直した blob だけを許す）と、`okloom run`（Issue の求める違いは記録し直したコミットで PR を作り、記録は違った入力だけ変わる。求めていない違いは不合格で、作業役が戻すと記録を変えずに PR を作る）を確かめる | Issue の完了条件。本物の claude での確認は、`docs/trials/m3/issues/cli-py-where.md` を事例に M4 の評価セットで行う |
 | 保護 | 変えたファイル（`baseline.ts`・`gate.ts`・`evaluator.ts`・`run.ts`・`merge.ts`・`config.ts`・`plugin/`）の保護は変えない。記録そのもの（`.okloom/baseline.json`）は常に保護されたまま | 作業役が記録を書き換えられないことは変えず、記録し直すのはランナーだけにした |
 
+## 2026-12-11（M3 #104 init が書く JSON と、プロジェクトのフォーマッター）
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 直し方（この Issue で決めること） | `okloom init --project-layer --run` が、生成したものと材料を置いた一時的な worktree の中で、設定を作ったプロジェクトごとに、設定の setup → 整形のコマンド → 設定の check を動かしてから PR を作る。整形のコマンドは、コマンドの発見（M3 #91）が「ファイルを書き換えるので check に入れない」（`REWRITES_REASON`）として外したもの（web-ts なら `npm run format`）で、動かした後に Okloom が書いたファイル以外への変更は戻し、コミットするのも Okloom が書いたファイルだけにする（setup が作ったものは入れない）。Okloom の書き方（`JSON.stringify(…, null, 2)`）は変えない | プロジェクトのフォーマッターの規則（字下げ・行の幅・配列を 1 行にするか）はプロジェクトごとに違い（Biome の既定はタブ、Prettier の既定は 2 文字の空白）、Okloom の書き方を 1 つに決めても合わせられない。設定を読んでまねるのは、フォーマッターを作り直すことになる。プロジェクトの整形のコマンドを使えば、道具を問わずプロジェクトの規則のとおりになり、Markdown（CLAUDE.md・verify スキル）も同じく整う。フォーマッターの対象から `.okloom/` を外す案は、道具の設定ファイル（保護されたパスで、既存なら書き換えない。M3 #94）を変える必要があり、マージした後に人が反映するまで check が落ちる |
+| 確かめ方と、通らないとき | 整形の後に設定の check を動かし、結果を PR の本文の「この PR の中身で動かした check」（段・コマンド・結果・整形したファイル、通らないコマンドの出力の末尾）に載せる。setup か check が通らなければ、本文の頭に警告を出し、`okloom init` の出力にも書く。PR は作る（`okloom:needs-review` で人に回るのは変わらない）。設定がない・読めないプロジェクトは動かさない | Issue の完了条件（通らないなら PR の作成前に分かり、本文に書かれる）。check の設定は、既存があって案にしたときも worktree にあるもの（マージした後に効くもの）を使う。整形のコマンドがないプロジェクトでも、通らないことは分かり、人が直してからマージできる |
+| 動かす場所と費用 | 動かすのは一時的な worktree の中だけで、手元の作業ツリーは変えない。時間の上限はコマンドの報告と同じ（`timeoutSeconds`）。setup（依存のインストール）は `--commands --run` と同じく一から動かす | `--commands --run` と同じ扱いで、利用者の環境に新しく触れるものはない。Okloom が書いたファイルが置かれた状態は、作業ブランチの worktree にしかない |
+| 確かめ方（テスト） | `project-layer.test.ts` で、結果のまとめ方と PR の本文（通る・通らない・動かしていない）を確かめる。`init-project-layer.e2e.test.ts` で、ビルドした CLI と、`.okloom/` の JSON をタブの字下げに整形するフォーマッターを持つプロジェクトで、整形が Okloom のファイルにだけ効き（ほかの変更は戻し、追跡していないファイルはコミットしない）check が通ること、整形のコマンドがなければ本文の頭で知らせることを確かめる。`init.samples.e2e.test.ts`（`OKLOOM_INIT_SAMPLES`）で、準備されていない web-ts（Biome）と cli-py に `--project-layer --run`（偽の claude と偽の gh）をかけ、本物の setup・整形・check（`okloom baseline` を含む）が通ることを確かめる。Prettier（3.3.3）は手元で、`.okloom/readiness.json` がそのままでは `prettier --check` に落ち、`--project-layer --run` の後の PR の中身では check が通ることを確かめた | Issue の完了条件（Biome・Prettier のように `.okloom/` を整形の対象にするプロジェクトで確かめる） |
+| 残ること | `okloom run` が現在の動作の記録を記録し直すとき（M3 #103 の `recordIntendedChanges`）も `.okloom/baseline.json` を `JSON.stringify` で書くので、`.okloom/` を整形の対象にするプロジェクトでは、回し直す ① で落ちて人に回る。init の段の外なので、別に扱う | この Issue のゴールは `init` が書くもの。記録し直す流れは worktree に setup が済んでいるので、同じ整形のコマンドを使えるが、検証ゲートの前に何を動かすかを決める必要がある |
+
 ## 未決（次に決めること）
 
 - 戦略セレクタの判定ロジックを、最初はルールベースで作るか（ロードマップの M5 で決める）
