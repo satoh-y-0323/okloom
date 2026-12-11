@@ -8,17 +8,22 @@
  * 4. `okloom init --commands`：確定した結果から setup・check・E2E のコマンドを見つけ、どこで何を動かすかを示す。
  *    `--run` を付けたときだけ、一時的な worktree で動かして準備の状況を `.okloom/readiness.json` に書く
  *    （init-commands.ts。docs/decisions.md「M3 #91」）
- *
- * すでにファイルがあれば上書きせず、いま検出した結果との違いを表示する（`--force` で作り直す）。
  * 5. `okloom init --packs`：確定した結果に合うスタックパックの推奨設定の案と、版ごとの注意点を示す
  *    （init-packs.ts。何も書かない。docs/decisions.md「M3 #93」）
+ * 6. `okloom init --baseline`：既存アプリの現在の動作を記録する入力と、動かす計画を示す。`--run` を付けたときだけ、
+ *    一時的な worktree で記録し、プロジェクトごとの `.okloom/baseline.json` に書く（init-baseline.ts・baseline.ts。
+ *    docs/decisions.md「M3 #92」）
  *
- * 書くのは `.okloom/stack.json` と `.okloom/readiness.json` だけで、コミット・ブランチ・PR は作らない。
+ * すでにファイルがあれば上書きせず、いま検出した結果との違いを表示する（`--force` で作り直す）。
+ * 書くのは `.okloom/stack.json`・`.okloom/readiness.json` と、プロジェクトごとの `.okloom/baseline.json` だけで、
+ * コミット・ブランチ・PR は作らない。
  */
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { BASELINE_FILE, DEFAULT_CASE_TIMEOUT_SECONDS } from "./baseline.ts";
 import type { Output } from "./cli.ts";
+import { baselineInitCommand } from "./init-baseline.ts";
 import { commandsCommand } from "./init-commands.ts";
 import { packsCommand } from "./init-packs.ts";
 import { DEFAULT_RUNS, DEFAULT_TIMEOUT_SECONDS, READINESS_FILE } from "./readiness.ts";
@@ -54,6 +59,8 @@ export const INIT_HELP = `使い方: okloom init [オプション]
      表示する（まだ動かさない）。見て問題なければ okloom init --commands --run で動かす
   5. okloom init --packs で、スタックに合うスタックパックの推奨設定をどう入れるかの案と、版ごとの
      注意点を、出典（公式のページの URL と取得日）と一緒に表示する（何も書かない）
+  6. okloom init --baseline で、現在の動作を記録する入力と理由を表示する（まだ動かさない）。
+     見て問題なければ okloom init --baseline --run で記録する
 すでに ${STACK_FILE} があれば上書きせず、いま検出した結果との違いを表示する。
 
 コマンドの発見と準備の状況（--commands）:
@@ -72,6 +79,16 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   （すでにある値は書き換えない）。項目ごとに対象の版の範囲を照らし合わせ、外れたものと、取得日から
   パックの上限の日数を過ぎた（古い）ものを示す。注意点は okloom run が作業役のプロンプトに入れる。
 
+現在の動作の記録（--baseline。差分テストの正解）:
+  CLI（package.json の bin・pyproject.toml の [project.scripts]）は、引数ごとの終了コード・標準出力・
+  標準エラー・作ったファイルを、Web（scripts.start とサーバーの印）は、サーバーを空いているポートで起動して
+  HTTP の応答（状態・content-type・location・本文）を記録する。入力は決定論で選び、理由を残す（README の例、
+  --help の選択肢、E2E のテストが開く経路、画面のフォーム、引数なし・ない経路）。--run を付けると、
+  一時的な worktree で ${READINESS_FILE} の setup を動かしてから、入力を --runs 回動かし、結果が変わる入力は
+  外して、プロジェクトごとの ${BASELINE_FILE} に書く。時刻・乱数・改行コード・行末の空白などは正規化する。
+  利用者が足した入力（"source": "manual"）と正規化の規則（normalize）は、記録し直しても残す。
+  記録したプロジェクトは、${READINESS_FILE} の設定の案の check に okloom baseline を足す。
+
 終了コード: 0 = 書いた・確定した・違いを表示した・計画を表示した・動かして報告した、1 = 失敗した
 （確定では、食い違いが残っているときも）
 
@@ -86,9 +103,12 @@ export const INIT_HELP = `使い方: okloom init [オプション]
                  --packs では、パックを当てはめた結果と案を JSON で出す）
   --commands     コマンドの候補と、動かす計画を表示する（${STACK_FILE} の確定が要る）
   --packs        スタックパックの推奨設定の案と注意点を表示する（${STACK_FILE} の確定が要る）
-  --run          --commands の計画どおりに、一時的な worktree で動かして報告する
-  --runs <回数>  check と E2E を動かす回数（既定は ${DEFAULT_RUNS}）
-  --timeout <秒> 1 回のコマンドの時間の上限（既定は ${DEFAULT_TIMEOUT_SECONDS}）
+  --baseline     現在の動作を記録する入力と、動かす計画を表示する（${STACK_FILE} の確定と
+                 ${READINESS_FILE} が要る）
+  --run          --commands・--baseline の計画どおりに、一時的な worktree で動かす
+  --runs <回数>  check と E2E（--baseline では入力）を動かす回数（既定は ${DEFAULT_RUNS}）
+  --timeout <秒> 1 回のコマンドの時間の上限（既定は ${DEFAULT_TIMEOUT_SECONDS}。--baseline では 1 つの
+                 入力の上限で、既定は ${DEFAULT_CASE_TIMEOUT_SECONDS}）
   -h, --help     この説明を表示する
 `;
 
@@ -201,6 +221,7 @@ export function initCommand(
     "dry-run"?: boolean;
     json?: boolean;
     commands?: boolean;
+    baseline?: boolean;
     packs?: boolean;
     run?: boolean;
     runs?: string;
@@ -217,6 +238,7 @@ export function initCommand(
         "dry-run": { type: "boolean" },
         json: { type: "boolean" },
         commands: { type: "boolean" },
+        baseline: { type: "boolean" },
         packs: { type: "boolean" },
         run: { type: "boolean" },
         runs: { type: "string" },
@@ -243,8 +265,10 @@ export function initCommand(
   }
   const commandOnly =
     values.run === true || values.runs !== undefined || values.timeout !== undefined;
-  if (commandOnly && values.commands !== true) {
-    output.stderr("okloom init: --run・--runs・--timeout は --commands と一緒に使ってください\n");
+  if (commandOnly && values.commands !== true && values.baseline !== true) {
+    output.stderr(
+      "okloom init: --run・--runs・--timeout は --commands か --baseline と一緒に使ってください\n",
+    );
     return 1;
   }
   if (values.packs === true) {
@@ -260,6 +284,29 @@ export function initCommand(
       return 1;
     }
     return packsCommand({ root, json: values.json === true, now }, output);
+  }
+  if (values.baseline === true) {
+    if (
+      values.commands === true ||
+      values.confirm === true ||
+      values.force === true ||
+      values["dry-run"] === true
+    ) {
+      output.stderr(
+        "okloom init: --baseline は --commands・--confirm・--force・--dry-run と一緒に使えません\n",
+      );
+      return 1;
+    }
+    const runs = positiveInt(values.runs, DEFAULT_RUNS);
+    const timeoutSeconds = positiveInt(values.timeout, DEFAULT_CASE_TIMEOUT_SECONDS);
+    if (runs === null || timeoutSeconds === null) {
+      output.stderr("okloom init: --runs と --timeout は 1 以上の整数にしてください\n");
+      return 1;
+    }
+    return baselineInitCommand(
+      { root, run: values.run === true, runs, timeoutSeconds, json: values.json === true, now },
+      output,
+    );
   }
   if (values.commands === true) {
     if (values.confirm === true || values.force === true || values["dry-run"] === true) {

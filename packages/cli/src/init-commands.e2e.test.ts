@@ -134,7 +134,6 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
   assert.ok(!existsSync(join(repo, ".flaky-count")));
   assert.ok(!existsSync(join(repo, "node_modules")));
 
-  // 動かす
   const run = okloom(
     // 時間の上限は、test:slow（60 秒）を時間切れにしつつ、npm ci が並んで動くほかの E2E で遅くなっても
     // 間に合う長さにする（3 秒では、npm run check の中で npm ci が時間切れになることがあった）
