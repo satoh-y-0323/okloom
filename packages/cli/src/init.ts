@@ -68,6 +68,8 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   7. okloom init --project-layer で、プロジェクト層（CLAUDE.md・verify スキル）と .okloom/config.json を
      どう作り、どこに置くかの計画を表示する（何も書かない）。見て問題なければ
      okloom init --project-layer --run で生成し、作業ブランチにコミットして PR を作る
+  8. PR をマージしたら、評価セット（.okloom/evals/）を足し、okloom init --commands --run をかけ直す
+     （コミットした現在の動作の記録があれば okloom baseline も動かす）。okloom ready で判定する
 すでに ${STACK_FILE} があれば上書きせず、いま検出した結果との違いを表示する。
 
 コマンドの発見と準備の状況（--commands）:
@@ -75,7 +77,8 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   依存のインストール・型・lint・フォーマット・テスト・E2E のコマンドを見つける（決定論）。
   --run を付けると、HEAD を一時的な git worktree に取り出して動かし、終わったら消す。手元の作業ツリーは
   変えない（コミットしていない変更は含まれない）。setup は 1 回ずつ、check と E2E は --runs 回ずつ動かし、
-  通る・落ちる・時間切れ・コマンドがない・不安定（回によって結果が違う）を判定する。準備完了の条件
+  通る・落ちる・時間切れ・コマンドがない・不安定（回によって結果が違う）を判定する。取り出したコミットに
+  現在の動作の記録（.okloom/baseline.json）があれば、okloom baseline も check として動かす。準備完了の条件
   （チェックが通る・E2E が 1 本以上通る・評価セットがある）に照らして足りないものを挙げ、通ったコマンドから
   .okloom/config.json の案を作って、報告と一緒に ${READINESS_FILE} に書く。評価セットは、プロジェクトの
   .okloom/evals/ にある事例を数える。準備完了かどうかは、後から okloom ready で判定できる。

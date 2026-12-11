@@ -298,6 +298,32 @@ test("okloom init --baseline：計画を示し、--run で記録し、okloom bas
   git(["add", "-A"], repo);
   git(["commit", "--quiet", "-m", "記録と設定"], repo);
   const base = git(["rev-parse", "HEAD"], repo);
+
+  // 記録をコミットした後の --commands --run は、okloom baseline も check として動かし、報告に残す。
+  // --baseline --run が案の check に足したものを報告でも動かしていないと、okloom ready が通らない（M3 #96）
+  const rerun = okloom(["init", "--root", repo, "--commands", "--run", "--runs", "1"], workDir);
+  assert.equal(rerun.code, 0, `${rerun.stdout}\n${rerun.stderr}`);
+  const rerunReport: ReadinessFile = JSON.parse(
+    readFileSync(join(repo, ".okloom", "readiness.json"), "utf8"),
+  );
+  for (const project of rerunReport.projects) {
+    const ran = project.commands.filter((c) => c.command === "okloom baseline");
+    assert.deepEqual(
+      ran.map((c) => [c.stage, c.verdict]),
+      [["check", "pass"]],
+      `${project.path}: ${ran.flatMap((c) => c.attempts.map((a) => a.outputTail)).join("\n")}`,
+    );
+    assert.equal(
+      project.config.check.commands.filter((c) => c === "okloom baseline").length,
+      1,
+      project.path,
+    );
+  }
+  const ready = okloom(["ready", "--root", repo], workDir);
+  assert.match(ready.stdout, /プロジェクト cli: [^\n]*\n {2}○ チェックが通る/);
+  assert.match(ready.stdout, /okloom baseline: 通る（1 回）/);
+  git(["checkout", "--", ".okloom/readiness.json"], repo);
+
   let attempt = 0;
   const gate = () =>
     runGate({

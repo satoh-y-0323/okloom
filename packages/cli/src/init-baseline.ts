@@ -193,6 +193,11 @@ export function formatBaselinePlan(
 /** 記録したプロジェクトの設定の案の check に `okloom baseline` を足す */
 export function withBaselineCommand(report: ProjectReport): ProjectReport {
   if (report.config.check.commands.includes(BASELINE_COMMAND)) return report;
+  // 報告で動かした（--commands --run が記録をコミットしたものから動かした）なら、結果のとおりにする。
+  // 通らなかったものを案に足すと、案が通らないコマンドを含む
+  if (report.commands.some((c) => c.stage === "check" && c.command === BASELINE_COMMAND)) {
+    return report;
+  }
   return {
     ...report,
     notes: [
