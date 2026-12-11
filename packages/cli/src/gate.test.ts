@@ -21,6 +21,7 @@ const base = {
   observed: [],
   commands: [],
   evidence: [],
+  baselineChanges: [],
 } as const;
 
 function evidence(count: number): EvidenceFile[] {

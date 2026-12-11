@@ -8,7 +8,14 @@
  */
 import { type ApprovalDecision, dependencyFiles, formatApprovalReport } from "./approval.ts";
 import { type EvaluationResult, formatEvaluationReport } from "./evaluator.ts";
-import { formatGateReport, type GateResult, type GateStage, STAGE_LABELS } from "./gate.ts";
+import {
+  type BaselineUpdate,
+  formatBaselineChanges,
+  formatGateReport,
+  type GateResult,
+  type GateStage,
+  STAGE_LABELS,
+} from "./gate.ts";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./github.ts";
 import { formatReportsSection } from "./problem-report.ts";
 import {
@@ -114,7 +121,22 @@ export type PullRequestInput = {
   readonly changedFiles: readonly string[];
   /** 承認判定（approval.ts） */
   readonly approval: ApprovalDecision;
+  /** Okloom が記録し直した現在の動作の記録。記録し直していなければ null か省略 */
+  readonly baselineUpdate?: BaselineUpdate | null;
 };
+
+/** 記録し直した現在の動作の記録の節。記録し直していなければ空 */
+function baselineUpdateSection(update: BaselineUpdate | null | undefined): string[] {
+  if (update === undefined || update === null) return [];
+  return [
+    "### 現在の動作の記録の更新",
+    "",
+    `検証ゲートの差分テスト（\`okloom baseline\`）で、次の ${update.changes.length} 件の入力が記録と違いました。評価役が Issue の求める変化と判定したので（下の「評価役」の表）、Okloom がこの入力だけを記録し直し、\`${update.recorded.path}\` をコミット \`${update.commit.slice(0, 7)}\` で更新しました。ほかの入力の記録は変えていません。下の「検証ゲート」は、記録し直した後にもう一度回した結果です。`,
+    "",
+    formatBaselineChanges(update.changes),
+    "",
+  ];
+}
 
 export function pullRequestTitle(issue: {
   readonly number: number;
@@ -165,6 +187,7 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     "",
     formatApprovalReport(input.approval),
     "",
+    ...baselineUpdateSection(input.baselineUpdate),
   ];
   const tail = [
     "",

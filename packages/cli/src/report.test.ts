@@ -29,6 +29,7 @@ function gate(evidenceCount = 1): GateResult {
     modes: { check: "enforce", e2e: "enforce" },
     skippedStages: [],
     observed: [],
+    baselineChanges: [],
     passedStages: ["config", "worktree", "protected", "setup", "check", "e2e", "evidence"],
     commands: [
       {
@@ -74,6 +75,7 @@ const evaluation: EvaluationResult = {
       { index: 1, result: "pass", reason: "E2E で確かめた", evidence: ["e2e/sort.spec.ts"] },
     ],
     concerns: [],
+    baselineChanges: [],
     summary: "すべて満たしている",
   },
   problems: [],

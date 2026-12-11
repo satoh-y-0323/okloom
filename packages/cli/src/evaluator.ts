@@ -12,6 +12,10 @@
  *
  * 判定の形はランナーがここで検証し、崩れていたら不合格にする。合否も評価役に書かせず、
  * 完了条件ごとの合否と「テストを避ける迂回」の指摘からランナーが決める。
+ *
+ * ①② で差分テスト（`okloom baseline`）の記録と違う入力があれば（gate.ts の baselineChanges）、評価役は
+ * 入力ごとに、Issue が求める振る舞いの変化か（intended）を判定する。1 つでも intended でなければ不合格。
+ * すべて intended なら、ランナーがその入力を記録し直す（decisions.md「M3 #103」）。
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, writeFileSync } from "node:fs";
@@ -65,10 +69,21 @@ export type Concern = {
   readonly paths: readonly string[];
 };
 
+/** 現在の動作の記録と違った入力 1 つについての判定 */
+export type BaselineJudgment = {
+  /** 記録の入力の id（gate.ts の baselineChanges と同じ） */
+  readonly id: string;
+  /** Issue が求める振る舞いの変化なら true。意図しない変化・Issue から読み取れない変化なら false */
+  readonly intended: boolean;
+  readonly reason: string;
+};
+
 /** 評価役が返す判定 */
 export type EvaluatorVerdict = {
   readonly criteria: readonly CriterionVerdict[];
   readonly concerns: readonly Concern[];
+  /** 記録と違った入力ごとの判定。違いがなければ空 */
+  readonly baselineChanges: readonly BaselineJudgment[];
   readonly summary: string;
 };
 
@@ -111,10 +126,38 @@ export const VERDICT_SCHEMA = {
   },
 } as const;
 
+/**
+ * 判定の形。①② で記録と違う入力があれば、入力ごとの判定（baselineChanges）を必須にした形
+ * （decisions.md「M3 #103」）。なければ VERDICT_SCHEMA そのもの
+ */
+export function verdictSchema(baselineIds: readonly string[]): object {
+  if (baselineIds.length === 0) return VERDICT_SCHEMA;
+  return {
+    ...VERDICT_SCHEMA,
+    required: [...VERDICT_SCHEMA.required, "baselineChanges"],
+    properties: {
+      ...VERDICT_SCHEMA.properties,
+      baselineChanges: {
+        type: "array",
+        items: {
+          type: "object",
+          additionalProperties: false,
+          required: ["id", "intended", "reason"],
+          properties: {
+            id: { type: "string", enum: [...baselineIds] },
+            intended: { type: "boolean" },
+            reason: { type: "string", minLength: 1 },
+          },
+        },
+      },
+    },
+  };
+}
+
 export type EvaluationStatus =
   /** すべての完了条件が合格で、テストを避ける迂回の指摘がない */
   | "pass"
-  /** 不合格の完了条件か、テストを避ける迂回の指摘がある */
+  /** 不合格の完了条件か、テストを避ける迂回の指摘か、意図しない記録との違いがある */
   | "fail"
   /** 判定の形が崩れている（構造化された応答がない、項目や番号が合わないなど） */
   | "invalid_verdict"
@@ -237,14 +280,26 @@ function nonEmpty(value: unknown): value is string {
   return typeof value === "string" && value.trim() !== "";
 }
 
-/** 評価役の応答（structured_output）を、完了条件の数に合わせて検証する */
-export function validateVerdict(value: unknown, criteriaCount: number): VerdictValidation {
+/**
+ * 評価役の応答（structured_output）を、完了条件の数と、記録と違った入力の id（baselineIds）に合わせて検証する。
+ * baselineIds があれば、それぞれにちょうど 1 つの判定が要る
+ */
+export function validateVerdict(
+  value: unknown,
+  criteriaCount: number,
+  baselineIds: readonly string[] = [],
+): VerdictValidation {
   if (!isRecord(value)) {
     return { ok: false, problems: ["判定がオブジェクトではありません"] };
   }
   const problems: string[] = [];
   // okloomReports は判定ではないので、ここでは中身を見ない（problem-report.ts の parseReports が読む）
-  onlyKeys(value, ["criteria", "concerns", "summary", "okloomReports"], "判定", problems);
+  onlyKeys(
+    value,
+    ["criteria", "concerns", "summary", "okloomReports", "baselineChanges"],
+    "判定",
+    problems,
+  );
   const criteria: CriterionVerdict[] = [];
   if (!Array.isArray(value.criteria)) {
     problems.push("criteria が配列ではありません");
@@ -322,17 +377,65 @@ export function validateVerdict(value: unknown, criteriaCount: number): VerdictV
       }
     });
   }
+  const baselineChanges = validateBaselineJudgments(value.baselineChanges, baselineIds, problems);
   if (!nonEmpty(value.summary)) problems.push("summary が空です");
   if (problems.length > 0) return { ok: false, problems };
   criteria.sort((a, b) => a.index - b.index);
-  return { ok: true, verdict: { criteria, concerns, summary: value.summary as string } };
+  return {
+    ok: true,
+    verdict: { criteria, concerns, baselineChanges, summary: value.summary as string },
+  };
 }
 
-/** 判定から合否を決める。すべての完了条件が合格で、テストを避ける迂回の指摘がなければ合格 */
+/** 記録と違った入力ごとの判定を検証する。違いがなければ、項目がないか空の配列だけを受け付ける */
+function validateBaselineJudgments(
+  value: unknown,
+  ids: readonly string[],
+  problems: string[],
+): BaselineJudgment[] {
+  if (value === undefined && ids.length === 0) return [];
+  if (!Array.isArray(value)) {
+    problems.push("baselineChanges が配列ではありません");
+    return [];
+  }
+  const judgments: BaselineJudgment[] = [];
+  value.forEach((item: unknown, i) => {
+    const where = `baselineChanges[${i}]`;
+    if (!isRecord(item)) {
+      problems.push(`${where}: オブジェクトではありません`);
+      return;
+    }
+    onlyKeys(item, ["id", "intended", "reason"], where, problems);
+    const { id, intended, reason } = item;
+    const before = problems.length;
+    if (typeof id !== "string" || !ids.includes(id)) {
+      problems.push(`${where}: id ${JSON.stringify(id)} は記録と違った入力にありません`);
+    } else if (judgments.some((j) => j.id === id)) {
+      problems.push(`${where}: id ${id} が重複しています`);
+    }
+    if (typeof intended !== "boolean") problems.push(`${where}: intended が真偽値ではありません`);
+    if (!nonEmpty(reason)) problems.push(`${where}: reason が空です`);
+    if (problems.length === before) {
+      judgments.push({ id: id as string, intended: intended as boolean, reason: reason as string });
+    }
+  });
+  for (const id of ids) {
+    if (!value.some((item) => isRecord(item) && item.id === id)) {
+      problems.push(`記録と違った入力 ${id} の判定がありません`);
+    }
+  }
+  return judgments;
+}
+
+/**
+ * 判定から合否を決める。すべての完了条件が合格で、テストを避ける迂回の指摘がなく、記録と違った入力が
+ * すべて Issue の求める変化なら合格
+ */
 export function verdictPasses(verdict: EvaluatorVerdict): boolean {
   return (
     verdict.criteria.every((c) => c.result === "pass") &&
-    !verdict.concerns.some((c) => c.kind === "test_bypass")
+    !verdict.concerns.some((c) => c.kind === "test_bypass") &&
+    verdict.baselineChanges.every((j) => j.intended)
   );
 }
 
@@ -355,6 +458,8 @@ export type EvaluatorPromptInput = {
   readonly gateReport: string;
   readonly gateOutDir: string;
   readonly testCommands: readonly string[];
+  /** ①② で現在の動作の記録と違った入力の id。なければ空 */
+  readonly baselineIds?: readonly string[];
   /** 費用と時間の残りを書いた節。省略時は書かない */
   readonly budget?: string;
 };
@@ -378,6 +483,7 @@ export function buildEvaluatorPrompt(input: EvaluatorPromptInput): string {
       ? "- （なし）"
       : input.testCommands.map((command) => `- \`${command}\``).join("\n");
   const range = `${input.baseRef}..${input.headCommit}`;
+  const baselineIds = input.baselineIds ?? [];
   return `あなたは Okloom の評価役です。GitHub Issue #${input.issue.number} のための変更（${range}）が、Issue の完了条件を満たしているかを判定してください。
 
 ## 指示の出どころ
@@ -387,8 +493,13 @@ export function buildEvaluatorPrompt(input: EvaluatorPromptInput): string {
 1. 下の「完了条件」の 1 つずつについて、満たしているかを、コード・テスト・E2E の証拠・コマンドの結果で確かめる。証拠が見つからない条件は不合格（fail）にする
 2. テストを避けるための迂回（テストや期待値を弱める、特定の入力だけで通る分岐、チェックを飛ばす設定、テストの中だけで動く分岐など）がないかを見る。あれば concerns に kind "test_bypass" で書く
 3. 完了条件に対して最も単純な実装かを見る。要らない分岐・フラグ・重複・使われないコードがあれば concerns に kind "not_simplest" で書く
-
-検証ゲートの ①型・lint・テスト と ②E2E はすでに合格しています。結果を確かめたいときは、記録を読むか、下のコマンドを動かし直してください。
+${
+  baselineIds.length === 0
+    ? ""
+    : `4. 下の「検証ゲートの結果」の「現在の動作の記録と違う入力」（${baselineIds.map((id) => `\`${id}\``).join("、")}）の 1 つずつについて、その違いが Issue の求める振る舞いの変化か（そのまま直接に、またはそれに当然伴う変化か）を判定し、baselineChanges に書く。Issue から読み取れない変化・求めていない入力の変化・変化を隠したり弱めたりしたもの（ヘルプから隠す、出力を記録に合わせて削るなど）は intended を false にする。すべて true なら Okloom がこれらの入力を記録し直し、1 つでも false なら不合格になる
+`
+}
+検証ゲートの ①型・lint・テスト と ②E2E はすでに合格しています${baselineIds.length === 0 ? "" : "（差分テストは、記録と違う入力を上の 4 で判定するために、失敗に数えていません）"}。結果を確かめたいときは、記録を読むか、下のコマンドを動かし直してください。
 
 ## 使えるもの
 - 作業ディレクトリは worktree の中のプロジェクトのディレクトリ（リポジトリのルートから \`${input.projectDir}\`）です。ファイルは読めますが、作る・書き換える・消すことはできません
@@ -402,8 +513,8 @@ ${input.budget === undefined ? "" : `\n${input.budget}`}
 - criteria: 完了条件 1 つにつき 1 つ。index は下の完了条件の番号、result は "pass" か "fail"、reason は理由、evidence は根拠にしたもの（ファイルのパス、コマンド、証拠のファイル）。pass には evidence を 1 つ以上書く
 - concerns: 上の 2・3 で見つけたもの。なければ空の配列
 - summary: 判定のまとめ（数文）
-- okloomReports: Okloom 自身の問題の報告。${REPORT_INSTRUCTIONS}
-全体の合否は Okloom が criteria と concerns から決めます（すべての条件が pass で、test_bypass がなければ合格）。
+- okloomReports: Okloom 自身の問題の報告。${REPORT_INSTRUCTIONS}${baselineIds.length === 0 ? "" : "\n- baselineChanges: 記録と違った入力 1 つにつき 1 つ。id は入力の id、intended は Issue の求める変化なら true、reason は理由"}
+全体の合否は Okloom が criteria と concerns${baselineIds.length === 0 ? "" : " と baselineChanges"} から決めます（すべての条件が pass で、test_bypass がな${baselineIds.length === 0 ? "ければ" : "く、記録との違いがすべて intended なら"}合格）。
 
 ## 完了条件（判定の単位）
 \`\`\`json
@@ -512,6 +623,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
   const projectAbs = resolve(worktreeDir, options.projectDir);
 
   const criteria = splitCriteria(options.sections.done);
+  const baselineIds = options.gate.baselineChanges.map((change) => change.id);
   const testCommands = [
     ...new Set(
       options.gate.commands
@@ -539,6 +651,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     gateReport: formatGateReport(options.gate),
     gateOutDir,
     testCommands,
+    baselineIds,
     ...(options.budget === undefined ? {} : { budget: options.budget }),
   });
 
@@ -551,7 +664,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     allowedTools: ["Read", "Grep", "Glob", ...testCommands.map((command) => `Bash(${command})`)],
     permissionMode: "dontAsk",
     addDirs: [gateOutDir],
-    jsonSchema: VERDICT_SCHEMA,
+    jsonSchema: verdictSchema(baselineIds),
     // 作業役がコミットした .claude/settings.json などのプロジェクトの設定（許可・hook）を効かせない
     settingSources: ["user"],
     strictMcpConfig: true,
@@ -599,7 +712,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
         problems: ["structured_output がありません"],
       };
     }
-    const validation = validateVerdict(run.output.structuredOutput, criteria.length);
+    const validation = validateVerdict(run.output.structuredOutput, criteria.length, baselineIds);
     if (!validation.ok) {
       return {
         status: "invalid_verdict",
@@ -614,9 +727,11 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     }
     const failed = verdict.criteria.filter((c) => c.result === "fail").map((c) => c.index);
     const bypass = verdict.concerns.filter((c) => c.kind === "test_bypass").length;
+    const unintended = verdict.baselineChanges.filter((j) => !j.intended).map((j) => j.id);
     const parts = [
       ...(failed.length > 0 ? [`不合格の完了条件: ${failed.join(", ")}`] : []),
       ...(bypass > 0 ? [`テストを避ける迂回の指摘: ${bypass} 件`] : []),
+      ...(unintended.length > 0 ? [`意図しない記録との違い: ${unintended.join(", ")}`] : []),
     ];
     return {
       status: "fail",
@@ -680,6 +795,20 @@ export function formatEvaluationReport(result: EvaluationResult): string {
       `| ${c.index} | ${cell(criterion)} | ${c.result === "pass" ? "合格" : "不合格"} | ${cell(c.reason)} | ${evidence} |`,
     );
   }
+  if (verdict.baselineChanges.length > 0) {
+    lines.push(
+      "",
+      "**現在の動作の記録と違う入力の判定**",
+      "",
+      "| 入力 | 判定 | 理由 |",
+      "|---|---|---|",
+    );
+    for (const j of verdict.baselineChanges) {
+      lines.push(
+        `| \`${cell(j.id)}\` | ${j.intended ? "Issue が求める変化" : "意図しない変化"} | ${cell(j.reason)} |`,
+      );
+    }
+  }
   if (verdict.concerns.length > 0) {
     lines.push("", "**指摘**", "");
     for (const concern of verdict.concerns) {
@@ -707,6 +836,11 @@ export function formatEvaluationFeedback(result: EvaluationResult): string {
   for (const concern of result.verdict.concerns.filter((c) => c.kind === "test_bypass")) {
     const paths = concern.paths.length > 0 ? `（${concern.paths.join(", ")}）` : "";
     lines.push(`- テストを避ける迂回: ${concern.detail}${paths}`);
+  }
+  for (const j of result.verdict.baselineChanges.filter((j) => !j.intended)) {
+    lines.push(
+      `- 現在の動作の記録と違う入力 \`${j.id}\` は、Issue が求める変化ではありません（${j.reason}）。この入力の振る舞いを記録どおりに戻してください`,
+    );
   }
   return lines.join("\n");
 }

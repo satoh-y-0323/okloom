@@ -25,7 +25,7 @@ import { dirname, join } from "node:path";
 import { type ApprovalDecision, judgeApproval, parseNumstat } from "./approval.ts";
 import type { Output } from "./cli.ts";
 import { ConfigError, readConfigAtRef } from "./config.ts";
-import { formatGateFeedback, type GateResult, runGate } from "./gate.ts";
+import { formatGateFeedback, type GateResult, type RecordedBaseline, runGate } from "./gate.ts";
 import {
   type GitHub,
   GitHubError,
@@ -335,6 +335,11 @@ export type AutoMergeOptions = {
   /** 最初の判定の ② の結果。ベースが動いておらず ①② を回し直さないときに、承認判定に使う */
   readonly e2e: { readonly passedCommands: number; readonly evidenceFiles: number };
   /**
+   * ランナーが記録し直した現在の動作の記録（decisions.md「M3 #103」）。①② を回し直すとき、中身が同じなら
+   * 保護されたパスの変更に数えない。記録し直していなければ null
+   */
+  readonly recordedBaseline: RecordedBaseline | null;
+  /**
    * 検証の記録のトレーラー（verification.ts の formatVerificationTrailers。`Okloom-Run` を含む）。
    * squash でできるコミットの本文に書く
    */
@@ -485,6 +490,7 @@ async function mergeRounds(
           projectDir,
           outDir: join(options.runDir, gateDir),
           env: options.env,
+          recordedBaseline: options.recordedBaseline,
         });
         gateSummary = summarizeGate(gateDir, gate);
         if (!gate.ok) {

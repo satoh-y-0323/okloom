@@ -30,6 +30,13 @@ import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { judgeApproval, parseNumstat } from "./approval.ts";
 import {
+  BASELINE_FILE,
+  baselineFilePath,
+  readBaselineFile,
+  rerecordCases,
+  writeBaselineFile,
+} from "./baseline.ts";
+import {
   Budget,
   exceededBy,
   formatBudgetSection,
@@ -39,7 +46,16 @@ import {
 import { runClaude } from "./claude.ts";
 import { cleanRun } from "./clean.ts";
 import type { Output } from "./cli.ts";
-import { ConfigError, type ModeTarget, type OkloomConfig, readConfigAtRef } from "./config.ts";
+import {
+  type BaselineChange,
+  CONFIG_FILE,
+  ConfigError,
+  configPathInRepo,
+  isBaselineCommand,
+  type ModeTarget,
+  type OkloomConfig,
+  readConfigAtRef,
+} from "./config.ts";
 import {
   DEFAULT_EVALUATOR_TIMEOUT_MS,
   type EvaluationResult,
@@ -47,9 +63,11 @@ import {
   formatEvaluationFeedback,
 } from "./evaluator.ts";
 import {
+  type BaselineUpdate,
   formatGateFeedback,
   type GateFailureKind,
   type GateResult,
+  type RecordedBaseline,
   runGate,
   STAGE_LABELS,
 } from "./gate.ts";
@@ -621,6 +639,10 @@ async function attemptLoop(context: LoopContext): Promise<number> {
   const runId = log.record.runId;
   const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
   const failures: PreviousFailure[] = [];
+  // 差分テストの記録との違いを、評価役が判定するか（decisions.md「M3 #103」）。評価役が enforce でないと
+  // 違いを判定する者がいないので、これまでどおり ① の失敗にする
+  const baselineJudged =
+    config.modes.evaluator === "enforce" && config.check.commands.some(isBaselineCommand);
   /** 費用か時間の上限に達していれば、記録に残して人に回す。達していなければ undefined */
   const stopIfExceeded = (record?: () => void): number | undefined => {
     const status = budget.status();
@@ -697,6 +719,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
         checkCommands: config.check.commands,
         e2eCommands: config.e2e.commands,
         protectedPaths: config.protectedPaths,
+        baselineJudged,
         previousFailures: failures,
         budget: formatBudgetSection(workerBudget, workerLimits),
         stackNotes: context.stackNotes,
@@ -791,6 +814,7 @@ async function attemptLoop(context: LoopContext): Promise<number> {
       projectDir,
       outDir: join(runDir, gateDir),
       env,
+      baselineChanges: baselineJudged ? "allow" : "fail",
     });
     const gateSummary = summarizeGate(gateDir, gate);
     if (!gate.ok) {
@@ -868,6 +892,25 @@ async function attemptLoop(context: LoopContext): Promise<number> {
         output.stdout(
           `${attempt} 回目：${evaluation === null ? "検証ゲートに合格しました（評価役は off）" : "検証ゲートと評価役に合格しました"}${observed.length === 0 ? "" : `。observe で止めなかったもの：${observed.map((o) => `${o.target}（${o.kind}）`).join("、")}`}\n`,
         );
+        let finalGate: GateResult = gate;
+        let baselineUpdate: BaselineUpdate | null = null;
+        if (gate.baselineChanges.length > 0) {
+          // 評価役が、記録との違いをすべて Issue の求める変化と判定した。違った入力だけを記録し直す
+          const updated = await recordIntendedChanges({
+            worktree,
+            projectDir,
+            baseCommit,
+            headCommit,
+            changes: gate.baselineChanges,
+            issueNumber: issue.number,
+            outDir: join(runDir, `${gateDir}-baseline`),
+            env,
+            output,
+          });
+          if (!updated.ok) return handOff(updated.reason);
+          finalGate = updated.gate;
+          baselineUpdate = updated.update;
+        }
         return await openPullRequest({
           config,
           projectDir,
@@ -881,8 +924,9 @@ async function attemptLoop(context: LoopContext): Promise<number> {
           output,
           log,
           runDir,
-          headCommit,
-          gate,
+          headCommit: baselineUpdate?.commit ?? headCommit,
+          gate: finalGate,
+          baselineUpdate,
           evaluation,
           observed,
           workerSummary: workerOutput.summary,
@@ -933,6 +977,84 @@ async function attemptLoop(context: LoopContext): Promise<number> {
   }
 }
 
+type RecordIntendedOptions = {
+  readonly worktree: string;
+  readonly projectDir: string;
+  readonly baseCommit: string;
+  /** 評価役が判定したコミット */
+  readonly headCommit: string;
+  readonly changes: readonly BaselineChange[];
+  readonly issueNumber: number;
+  /** 記録し直した後の検証ゲートの出力先 */
+  readonly outDir: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly output: Output;
+};
+
+/**
+ * 評価役が Issue の求める変化と判定した、記録と違った入力だけを記録し直してコミットし、①② を回し直す。
+ * 記録し直せない（回によって結果が違うなど）・回し直した ①② に落ちたときは、理由を返す（人に回す）
+ */
+async function recordIntendedChanges(
+  options: RecordIntendedOptions,
+): Promise<
+  | { readonly ok: true; readonly gate: GateResult; readonly update: BaselineUpdate }
+  | { readonly ok: false; readonly reason: string }
+> {
+  const { worktree, projectDir, output } = options;
+  const projectAbs = projectDir === "." ? worktree : join(worktree, projectDir);
+  const ids = options.changes.map((change) => change.id);
+  output.stdout(`現在の動作の記録を、違った ${ids.length} 件の入力について記録し直します\n`);
+  const file = readBaselineFile(projectAbs);
+  if (!file.ok) {
+    return {
+      ok: false,
+      reason: `現在の動作の記録を読めず、記録し直せませんでした: ${file.reason}`,
+    };
+  }
+  const rerecorded = await rerecordCases(file.value, ids, projectAbs, {
+    commit: options.headCommit,
+  });
+  if (!rerecorded.ok) {
+    return {
+      ok: false,
+      reason: `評価役は記録との違いを Issue の求める変化と判定しましたが、記録し直せませんでした: ${rerecorded.reason}`,
+    };
+  }
+  writeBaselineFile(projectAbs, rerecorded.value);
+  // 記録のパス（リポジトリのルートから）。設定ファイルと同じ .okloom/ の下にある
+  const path = `${configPathInRepo(projectDir).slice(0, -CONFIG_FILE.length)}${BASELINE_FILE}`;
+  git(["add", "--", baselineFilePath(projectAbs)], worktree);
+  git(
+    [
+      "commit",
+      "--quiet",
+      "--no-verify",
+      "-m",
+      `現在の動作の記録を更新（Issue #${options.issueNumber}）\n\n評価役が Issue の求める変化と判定した入力を、Okloom が記録し直しました: ${ids.join(", ")}`,
+    ],
+    worktree,
+  );
+  const commit = git(["rev-parse", "HEAD"], worktree);
+  const recorded: RecordedBaseline = { path, blob: git(["rev-parse", `HEAD:${path}`], worktree) };
+  output.stdout("記録し直したコミットで、検証ゲートをもう一度回します\n");
+  const gate = await runGate({
+    worktreeDir: worktree,
+    baseRef: options.baseCommit,
+    projectDir,
+    outDir: options.outDir,
+    env: options.env,
+    recordedBaseline: recorded,
+  });
+  if (!gate.ok) {
+    return {
+      ok: false,
+      reason: `現在の動作の記録を記録し直した後の検証ゲートで落ちました（${STAGE_LABELS[gate.failure.stage]}、${gate.failure.kind}）: ${gate.failure.reason}`,
+    };
+  }
+  return { ok: true, gate, update: { commit, recorded, changes: options.changes } };
+}
+
 type PullRequestContext = {
   readonly config: OkloomConfig;
   readonly projectDir: string;
@@ -950,6 +1072,8 @@ type PullRequestContext = {
   readonly runDir: string;
   readonly headCommit: string;
   readonly gate: GateResult;
+  /** Okloom が記録し直した現在の動作の記録。記録し直していなければ null */
+  readonly baselineUpdate: BaselineUpdate | null;
   /** 評価役が off なら null */
   readonly evaluation: EvaluationResult | null;
   /** 合格した回で、observe の段が止めなかったもの */
@@ -1019,6 +1143,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     changedFiles: changes.map((change) => change.path),
     approval,
     verification,
+    baselineUpdate: context.baselineUpdate,
   });
   writeFileSync(join(runDir, PR_BODY_FILE), body);
 
@@ -1062,6 +1187,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       pullRequest,
       runDir,
       e2e,
+      recordedBaseline: context.baselineUpdate?.recorded ?? null,
       trailers: formatVerificationTrailers(verification),
       env: context.env,
       github,

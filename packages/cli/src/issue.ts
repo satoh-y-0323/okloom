@@ -133,7 +133,20 @@ export type WorkerPromptInput = {
    * 省略時は書かない
    */
   readonly stackNotes?: string | undefined;
+  /**
+   * check の差分テスト（`okloom baseline`）の記録との違いを評価役が判定するか（decisions.md「M3 #103」）。
+   * true なら、記録との違いの扱いを伝える。省略時は false
+   */
+  readonly baselineJudged?: boolean;
 };
+
+const BASELINE_SECTION = `
+## 現在の動作の記録（okloom baseline）
+check の \`okloom baseline\` は、既存の振る舞いを記録した \`.okloom/baseline.json\` といまの振る舞いを比べます。記録は保護されていて、あなたは書き換えられません。
+- Issue が求める振る舞いの変化（引数を足すとヘルプの出力が変わる、画面を変えると HTML が変わる、など）で記録と違うのはかまいません。違いを隠したり、記録に合わせて出力を削ったりしないでください
+- 記録と違う入力は、評価役が Issue と照らして入力ごとに判定します。すべて Issue の求める変化なら、Okloom がその入力を記録し直します。Issue の求めていない違いが 1 つでもあれば不合格になるので、そうした違いは記録どおりに戻してください
+- \`okloom baseline\` を動かすと、記録と違う入力と違いが表示されます
+`;
 
 export type PreviousFailure = {
   /** 何回目の作業役の後の検証で落ちたか（1 から） */
@@ -203,7 +216,7 @@ ${list(input.checkCommands)}
 
 E2E:
 ${list(input.e2eCommands)}
-
+${input.baselineJudged === true ? BASELINE_SECTION : ""}
 ## Issue のデータ（JSON）
 \`\`\`json
 ${JSON.stringify(issueData, null, 2)}
