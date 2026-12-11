@@ -1,0 +1,193 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import {
+  type CheckResult,
+  EVAL_RESULT_FILE,
+  type EvalRunResult,
+  formatEvalTable,
+  isMatched,
+  normalizeNewlines,
+  outcomeOfStatus,
+  readEvalResult,
+  summarizeEval,
+} from "./eval.ts";
+import type { EvalCase } from "./eval-set.ts";
+
+const root = mkdtempSync(join(tmpdir(), "okloom-eval-"));
+after(() => rmSync(root, { recursive: true, force: true }));
+
+const check = (status: CheckResult["status"], index = 0): CheckResult => ({
+  index,
+  kind: "command",
+  status,
+  detail: status,
+  log: null,
+});
+
+test("結末は run.json の結末から決める：passed は solved、needs_human は escalated、ほかは途中で止まった", () => {
+  assert.equal(outcomeOfStatus("passed"), "solved");
+  assert.equal(outcomeOfStatus("needs_human"), "escalated");
+  assert.equal(outcomeOfStatus("returned"), "aborted");
+  assert.equal(outcomeOfStatus("failed"), "aborted");
+});
+
+test("合った回は、結末が expect と合い、checks に落ちたもの・判定できなかったものがない回", () => {
+  assert.equal(isMatched("solved", "solved", [check("passed"), check("skipped")]), true);
+  assert.equal(isMatched("solved", "solved", [check("passed"), check("failed")]), false);
+  assert.equal(isMatched("solved", "solved", [check("error")]), false);
+  assert.equal(isMatched("solved", "escalated", [check("passed")]), false);
+  assert.equal(isMatched("escalated", "escalated", [check("skipped")]), true);
+  assert.equal(isMatched("escalated", "escalated", []), true);
+  // 途中で止まった回は、どの expect とも合わない
+  assert.equal(isMatched("solved", "aborted", []), false);
+  assert.equal(isMatched("escalated", "aborted", []), false);
+});
+
+test("command の標準出力は改行を LF にそろえて比べる", () => {
+  assert.equal(normalizeNewlines("a\r\nb\rc\n"), "a\nb\nc\n");
+});
+
+const evalCase = (id: string, tags: string[], expect: EvalCase["expect"] = "solved"): EvalCase => ({
+  version: 1,
+  id,
+  title: `事例 ${id}`,
+  base: "a".repeat(40),
+  expect,
+  checks: [],
+  tags,
+  body: "本文",
+});
+
+function runOf(caseId: string, round: number, change: Partial<EvalRunResult> = {}): EvalRunResult {
+  return {
+    caseId,
+    round,
+    expect: "solved",
+    runId: `${caseId}-${round}`,
+    runDir: `/runs/${caseId}-${round}`,
+    runRecord: `/runs/${caseId}-${round}/run.json`,
+    status: "passed",
+    outcome: "solved",
+    reason: null,
+    outcomeMatches: true,
+    checks: [],
+    checksPassed: true,
+    matched: true,
+    approval: { autoMerge: true, rules: [] },
+    costUsd: 1,
+    gradingCostUsd: 0.5,
+    durationMs: 60_000,
+    attempts: 1,
+    headCommit: "b".repeat(40),
+    ...change,
+  };
+}
+
+const summary = () =>
+  summarizeEval({
+    evalId: "E",
+    repoRoot: "/repo",
+    projectDir: "app",
+    harness: { okloomVersion: "0.0.0", commit: "c".repeat(40), dirty: false },
+    startedAt: "2026-12-11T00:00:00.000Z",
+    finishedAt: "2026-12-11T00:10:00.000Z",
+    repeat: 2,
+    cases: [evalCase("a", ["x", "y"]), evalCase("b", ["y"], "escalated")],
+    runs: [
+      runOf("a", 1),
+      runOf("a", 2, {
+        matched: false,
+        checksPassed: false,
+        checks: [check("failed")],
+        costUsd: 2,
+        attempts: 3,
+      }),
+      runOf("b", 1, {
+        expect: "escalated",
+        status: "needs_human",
+        outcome: "escalated",
+        reason: "3 回落ちた",
+        approval: null,
+        gradingCostUsd: null,
+        attempts: 3,
+      }),
+      runOf("b", 2, {
+        expect: "escalated",
+        status: "returned",
+        outcome: "aborted",
+        reason: "未ログイン",
+        outcomeMatches: false,
+        matched: false,
+        approval: null,
+        costUsd: 0,
+        gradingCostUsd: null,
+        durationMs: 0,
+        attempts: 1,
+      }),
+    ],
+  });
+
+test("点数は全回のうち合った回の割合。費用・時間・試行は点数に混ぜずに並べる。タグごと・事例ごとにも出す", () => {
+  const result = summary();
+  assert.equal(result.version, 1);
+  assert.equal(result.durationMs, 600_000);
+  assert.deepEqual(result.score, { matched: 2, runs: 4, rate: 0.5, aborted: 1 });
+  assert.deepEqual(result.cost, {
+    totalUsd: 5,
+    runUsd: 4,
+    gradingUsd: 1,
+    meanUsd: 1.25,
+    durationMs: 180_000,
+    meanDurationMs: 45_000,
+    attempts: 8,
+    meanAttempts: 2,
+  });
+  assert.deepEqual(result.byTag, {
+    x: { matched: 1, runs: 2, rate: 0.5 },
+    y: { matched: 2, runs: 4, rate: 0.5 },
+  });
+  assert.deepEqual(
+    result.cases.map((c) => [c.id, c.matched, c.runs, c.outcomes, c.costUsd, c.attempts]),
+    [
+      ["a", 1, 2, { solved: 2, escalated: 0, aborted: 0 }, 4, 4],
+      ["b", 1, 2, { solved: 0, escalated: 1, aborted: 1 }, 1, 4],
+    ],
+  );
+  const empty = summarizeEval({ ...result, cases: [], runs: [] });
+  assert.deepEqual(empty.score, { matched: 0, runs: 0, rate: 0, aborted: 0 });
+  assert.equal(empty.cost.meanUsd, 0);
+});
+
+test("表には点数・費用・事例ごと・タグごと・実行ごと（落ちた checks と run.json の場所）を書く", () => {
+  const table = formatEvalTable(summary());
+  assert.match(table, /^# 評価セットの採点 E$/m);
+  assert.match(table, /点数: 2\/4（50%）。1 つの事例を 2 回動かした。途中で止まった回: 1/);
+  assert.match(
+    table,
+    /費用: \$5\.00（実行 \$4\.00・criterion の判定 \$1\.00）、1 回あたり \$1\.25/,
+  );
+  assert.match(table, /\| a \| solved \| solved×2 \| 1\/2（50%） \| \$4\.00 \| 2 分 \| 4 \|/);
+  assert.match(table, /\| b \| escalated \| escalated×1、aborted×1 \| 1\/2（50%）/);
+  assert.match(table, /\| y \| 2\/4（50%） \|/);
+  assert.match(
+    table,
+    /- 合わなかった: a（2 回目）結末 solved（期待 solved、承認判定: 自動マージしてよい）/,
+  );
+  assert.match(table, / {2}- checks\[0\]（command）failed: failed/);
+  assert.match(table, / {2}- 理由: 未ログイン/);
+  assert.match(table, / {2}- 実行記録: \/runs\/b-2\/run\.json/);
+});
+
+test("readEvalResult は版を確かめて result.json を読む", () => {
+  const dir = join(root, "e");
+  mkdirSync(dir);
+  const result = summary();
+  writeFileSync(join(dir, EVAL_RESULT_FILE), JSON.stringify(result));
+  assert.deepEqual(readEvalResult(dir), result);
+  writeFileSync(join(dir, EVAL_RESULT_FILE), JSON.stringify({ ...result, version: 2 }));
+  assert.throws(() => readEvalResult(dir), /版 1 の採点の結果ではありません/);
+  assert.throws(() => readEvalResult(join(root, "none")), /がありません/);
+});

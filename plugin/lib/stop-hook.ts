@@ -220,9 +220,10 @@ export function runStopHook(input: unknown, options: RunStopHookOptions): StopHo
   let parsed: StopHookInput;
   let stateDir: string;
   try {
-    runId = workerEnvOf(options.env)?.runId ?? "";
+    const worker = workerEnvOf(options.env);
+    runId = worker?.runId ?? "";
     parsed = parseInput(input);
-    stateDir = stateDirOf(parsed.cwd, runId);
+    stateDir = stateDirOf(parsed.cwd, runId, worker?.evalId ?? null);
     mkdirSync(stateDir, { recursive: true });
   } catch (error) {
     // 記録する場所もわからない。止めずに、理由を利用者に見せる。

@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import {
   type AttemptRecord,
+  evalRunsDirOf,
+  evalsDirOf,
   parseRunRecord,
   type RunRecord,
   readRunRecords,
@@ -85,6 +87,7 @@ function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
     environmentFailure: null,
     quarantined: false,
     readiness: null,
+    eval: null,
     ...change,
   };
 }
@@ -446,6 +449,9 @@ test("置き場所は git の共通ディレクトリの下で、worktree の中
   );
   assert.equal(runsDirOf(worktree), runsDirOf(repo));
   assert.throws(() => runsDirOf(tmpdir()), /git の共通ディレクトリがわかりません/);
+  // 評価セットの採点は、同じ okloom/ の下の evals/<採点 ID>/runs に分ける（M4 #116）
+  assert.equal(evalsDirOf(worktree), join(runsDirOf(repo), "..", "evals"));
+  assert.equal(evalRunsDirOf(repo, "e-1"), join(runsDirOf(repo), "..", "evals", "e-1", "runs"));
 });
 
 test("やり直しのもと（retryOf）・環境のせいの失敗・隔離・報告を読む。足す前の版 3 の記録は null・false・空として読む", () => {
@@ -516,5 +522,38 @@ test("準備完了の判定（readiness）を読む。足す前の版 3 の記�
     { ...readiness, ready: "no" },
   ]) {
     assert.equal(parseRunRecord({ ...runRecord("r"), readiness: broken }).ok, false);
+  }
+});
+
+test("採点の実行（eval）を読む。passed は採点の実行だけで、採点の実行は Issue を持たず PR を作らない（M4 #116）", () => {
+  const evalRun = {
+    ...runRecord("r"),
+    issue: { number: 0, title: "事例", url: "" },
+    status: "passed",
+    pullRequest: null,
+    eval: { id: "e-1", caseId: "m1-agg-min", round: 2 },
+  };
+  const parsed = parseRunRecord(evalRun);
+  assert.deepEqual(parsed, { ok: true, value: evalRun });
+  const { eval: _, ...old } = runRecord("r");
+  const oldParsed = parseRunRecord(old);
+  assert.ok(oldParsed.ok);
+  assert.equal(oldParsed.value.eval, null);
+  for (const change of [
+    // passed は採点の実行だけ
+    { status: "passed", pullRequest: null },
+    // 採点の実行は PR を作らない
+    { ...evalRun, status: "pr_created", pullRequest: "https://github.com/o/r/pull/1" },
+    // 採点の実行の issue.number は 0、それ以外は 1 以上
+    { ...evalRun, issue: { number: 3, title: "事例", url: "" } },
+    { issue: { number: 0, title: "Issue", url: "" } },
+    { ...evalRun, eval: { id: "e-1", caseId: "c", round: 0 } },
+    { ...evalRun, eval: { id: "e-1", round: 1 } },
+  ]) {
+    assert.equal(
+      parseRunRecord({ ...runRecord("r"), ...change }).ok,
+      false,
+      JSON.stringify(change),
+    );
   }
 });

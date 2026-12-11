@@ -7,6 +7,8 @@ import {
   EVALUATOR_AGENT,
   EVALUATOR_TOOLS,
   type EvaluationResult,
+  type EvaluatorPromptInput,
+  evaluatorAllowedTools,
   formatEvaluationFeedback,
   formatEvaluationReport,
   splitCriteria,
@@ -154,6 +156,7 @@ test("プロンプトは Issue を JSON で、差分をフェンスで埋め込�
     diffStat: " x | 1 +",
     diff: "+```\n+中身\n",
     gateReport: "### 検証ゲート：合格",
+    gate: { skippedStages: [], observed: [] },
     gateOutDir: "/runs/1/gate-1",
     testCommands: ["npm run check", "npm run e2e"],
   });
@@ -166,7 +169,7 @@ test("プロンプトは Issue を JSON で、差分をフェンスで埋め込�
   assert.ok(prompt.includes("- okloomReports: Okloom 自身の問題の報告。"));
   assert.ok(prompt.includes('"pre_tool_use_hook"'));
   assert.ok(prompt.includes('"index": 2,\n    "criterion": "b"'));
-  assert.ok(prompt.includes("- `npm run check`\n- `npm run e2e`"));
+  assert.ok(prompt.includes("    - `npm run check`\n    - `npm run e2e`"));
   assert.ok(prompt.includes("````diff\n+```\n+中身\n````"));
   assert.ok(prompt.includes("/runs/1/gate-1"));
 });
@@ -316,6 +319,7 @@ test("記録と違った入力があれば、プロンプトで入力ごとの�
     diffStat: "",
     diff: "",
     gateReport: "### 検証ゲート：合格",
+    gate: { skippedStages: [], observed: [] },
     gateOutDir: "/runs/1/gate-1",
     testCommands: ["okloom baseline"],
   };
@@ -329,4 +333,128 @@ test("記録と違った入力があれば、プロンプトで入力ごとの�
   assert.match(withChanges, /ヘルプから隠す/);
   assert.match(withChanges, /- baselineChanges: 記録と違った入力 1 つにつき 1 つ/);
   assert.match(withChanges, /記録との違いがすべて intended なら合格/);
+});
+
+const promptInput: EvaluatorPromptInput = {
+  issue: { number: 7, title: "題", url: "https://example.invalid/7" },
+  sections: { goal: "g", reason: "r", done: "- a", decide: "", prerequisites: "", references: "" },
+  criteria: ["a"],
+  baseRef: "aaa",
+  headCommit: "bbb",
+  projectDir: ".",
+  diffStat: "",
+  diff: "",
+  gateReport: "### 検証ゲート：合格",
+  gate: { skippedStages: [], observed: [] },
+  gateOutDir: "/runs/1/gate-1",
+  testCommands: ["npm run check", "npm run e2e"],
+};
+
+/** プロンプトの「使えるもの」の節で、Bash で動かせると書いたコマンド */
+function promptCommands(prompt: string): string[] {
+  const section = /\n## 使えるもの\n([\s\S]*?)\n## /.exec(prompt)?.[1] ?? "";
+  return [...section.matchAll(/^ {4}- `([^`]+)`$/gm)].map((match) => match[1] ?? "");
+}
+
+/** 許可（`--allowedTools`）のうち Bash のコマンド */
+function bashCommands(allowed: readonly string[]): string[] {
+  return allowed.flatMap((tool) => /^Bash\((.*)\)$/.exec(tool)?.[1] ?? []);
+}
+
+test("プロンプトの使えるコマンドは、起動で許したものと一致する（M4 #87）", () => {
+  const prompt = buildEvaluatorPrompt(promptInput);
+  const allowed = evaluatorAllowedTools("aaa", "bbb", promptInput.testCommands);
+  assert.deepEqual(promptCommands(prompt), bashCommands(allowed));
+  assert.deepEqual(bashCommands(allowed), [
+    "git diff --no-ext-diff --no-textconv aaa bbb",
+    "git log --stat --no-ext-diff --no-textconv aaa..bbb",
+    "npm run check",
+    "npm run e2e",
+  ]);
+  // Bash 以外に許すのは読み取りの組み込みのツールだけで、プロンプトにも書く
+  assert.deepEqual(
+    allowed.filter((tool) => !tool.startsWith("Bash(")),
+    ["Read", "Grep", "Glob"],
+  );
+  assert.match(prompt, /Read・Grep・Glob を使ってください/);
+  // 許していない読み取りのコマンドを、使えるものとして書かない
+  for (const command of ["`git show", "`ls`", "`cat`", "`git log`"]) {
+    assert.ok(!prompt.includes(command), command);
+  }
+  // テストのコマンドがなければ、読み取りの git のコマンドだけを許す
+  const none = buildEvaluatorPrompt({ ...promptInput, testCommands: [] });
+  assert.deepEqual(promptCommands(none), bashCommands(evaluatorAllowedTools("aaa", "bbb", [])));
+});
+
+test("エージェント定義は、プロンプトにない読み取りのコマンドを使えると書かない（M4 #87）", () => {
+  const file = fileURLToPath(new URL("../../../plugin/agents/evaluator.md", import.meta.url));
+  const text = readFileSync(file, "utf8");
+  for (const command of ["`git show`", "`ls`", "`cat`"]) {
+    assert.ok(!text.includes(command), command);
+  }
+});
+
+test("①② がすべて合格なら、合格と書く", () => {
+  const prompt = buildEvaluatorPrompt(promptInput);
+  assert.match(prompt, /- ①型・lint・テスト: 合格\n- ②E2E: 合格\n/);
+  assert.doesNotMatch(prompt, /合格の根拠にできません/);
+});
+
+test("observe で落ちた段を合格と書かず、落ちた段と理由を示す（M4 #87）", () => {
+  const prompt = buildEvaluatorPrompt({
+    ...promptInput,
+    gate: {
+      skippedStages: [],
+      observed: [
+        {
+          stage: "e2e",
+          kind: "command_failed",
+          reason: "コマンド uv run pytest が終了コード 1 で終わりました",
+          command: "uv run pytest",
+          paths: [],
+          outputTail: "FAILED",
+          logFile: "logs/e2e-1.log",
+        },
+      ],
+    },
+  });
+  assert.match(prompt, /- ①型・lint・テスト: 合格\n/);
+  assert.match(
+    prompt,
+    /- ②E2E: 落ちました。observe なので止めずに評価に進んでいます。②E2E（command_failed）: "コマンド uv run pytest が終了コード 1 で終わりました"/,
+  );
+  assert.doesNotMatch(prompt, /②E2E: 合格/);
+  assert.doesNotMatch(prompt, /すでに合格/);
+  assert.match(prompt, /合格でない段の結果は、完了条件の合格の根拠にできません/);
+});
+
+test("observe で証拠が足りなかった段と、off で動かさなかった段も合格と書かない", () => {
+  const evidence = buildEvaluatorPrompt({
+    ...promptInput,
+    gate: {
+      skippedStages: [],
+      observed: [
+        {
+          stage: "evidence",
+          kind: "evidence_missing",
+          reason: "証拠がありません",
+          command: null,
+          paths: [],
+          outputTail: null,
+          logFile: null,
+        },
+      ],
+    },
+  });
+  assert.match(
+    evidence,
+    /- ②E2E: 落ちました。[^\n]*②E2E の証拠（evidence_missing）: "証拠がありません"/,
+  );
+
+  const off = buildEvaluatorPrompt({
+    ...promptInput,
+    gate: { skippedStages: ["check"], observed: [] },
+  });
+  assert.match(off, /- ①型・lint・テスト: off なので動かしていません\n- ②E2E: 合格\n/);
+  assert.match(off, /合格の根拠にできません/);
 });

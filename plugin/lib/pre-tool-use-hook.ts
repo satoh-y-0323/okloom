@@ -565,7 +565,7 @@ export function runPreToolUseHook(
   });
   const writeRecord = (line: PreToolUseEvent) => {
     try {
-      appendRecord(stateDirOf(repoRoot, worker.runId), RECORD_FILE, line);
+      appendRecord(stateDirOf(repoRoot, worker.runId, worker.evalId), RECORD_FILE, line);
     } catch {
       // 記録できなくても判定は変えない
     }

@@ -29,6 +29,7 @@ function run(
         : { role: "worker", kind: "crashed", reason: "claude が異常終了しました", ...failure },
     quarantined: false,
     readiness: null,
+    eval: null,
     ...change,
   } as RunRecord;
 }

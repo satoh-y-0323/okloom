@@ -29,7 +29,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
-import { judgeApproval, parseNumstat } from "./approval.ts";
+import { type ApprovalDecision, type FileChange, judgeApproval, parseNumstat } from "./approval.ts";
 import {
   BASELINE_FILE,
   baselineFilePath,
@@ -279,7 +279,7 @@ type RetryTarget = {
 };
 
 /** 書きかけの run.json。変えるたびに書き直す */
-class RunLog {
+export class RunLog {
   #record: RunRecord;
   readonly #dir: string;
 
@@ -537,30 +537,12 @@ async function execute(
     environmentFailure: null,
     quarantined: false,
     readiness,
+    eval: null,
   });
   // 時間は実行を始めたとき（run.json の startedAt）から数える（decisions.md M2 #55）
   const budget = new Budget(config.budget, Date.parse(log.record.startedAt));
 
-  const finish: Finish = (status, reason, extra = {}) => {
-    let commits: string[] = [];
-    try {
-      // 判定した（最後の回の）コミットまで。自動マージで worktree の HEAD が動いても変わらない
-      const head = log.record.attempts.at(-1)?.headCommit ?? "HEAD";
-      const list = git(["rev-list", "--reverse", `${baseCommit}..${head}`], worktree);
-      commits = list === "" ? [] : list.split("\n");
-    } catch {
-      // worktree が読めなくても、結末は残す
-    }
-    const finishedAt = new Date();
-    log.update({
-      ...extra,
-      status,
-      reason,
-      commits,
-      finishedAt: finishedAt.toISOString(),
-      durationMs: finishedAt.getTime() - Date.parse(log.record.startedAt),
-    });
-  };
+  const finish = finishOf(log, baseCommit, worktree);
   const handOff = (headline: string, pushed = false): number => {
     finish("needs_human", headline);
     github.comment(
@@ -571,108 +553,15 @@ async function execute(
     output.stderr(`${headline}\nIssue #${issue.number} を人に回しました。実行記録: ${runDir}\n`);
     return 1;
   };
-
-  try {
-    return await attemptLoop({
-      issue,
-      sections,
-      digest,
-      config,
-      projectDir,
-      baseCommit,
-      branch,
-      worktree,
-      repoRoot,
-      runDir,
-      env,
-      github,
-      output,
-      log,
-      finish,
-      handOff,
-      merge: options.merge,
-      timing,
-      budget,
-      stackNotes: stackNotes.section,
-    });
-  } catch (error) {
-    // ランナー自身の失敗（git・gh など）。結末を記録に残してから、呼ぶ側に返す
-    if (log.record.status === "running") {
-      finish("failed", error instanceof Error ? error.message : String(error));
-    }
-    throw error;
-  }
-}
-
-/** 実行の結末を記録する。extra は結末と一緒に書く項目（environmentFailure など） */
-type Finish = (
-  status: Exclude<RunStatus, "running">,
-  reason: string | null,
-  extra?: Partial<RunRecord>,
-) => void;
-
-type LoopContext = {
-  readonly issue: Issue;
-  readonly sections: IssueSections;
-  readonly digest: string;
-  readonly config: OkloomConfig;
-  readonly projectDir: string;
-  readonly baseCommit: string;
-  readonly branch: string;
-  readonly worktree: string;
-  readonly repoRoot: string;
-  readonly runDir: string;
-  readonly env: NodeJS.ProcessEnv;
-  readonly github: GitHub;
-  readonly output: Output;
-  readonly log: RunLog;
-  readonly finish: Finish;
-  readonly handOff: (headline: string, pushed?: boolean) => number;
-  readonly merge: boolean;
-  readonly timing: MergeTiming;
-  readonly budget: Budget;
-  /** 作業役に渡すスタックの注意点の節。なければ undefined */
-  readonly stackNotes: string | undefined;
-};
-
-/** 作業役 → ①② → ③ を、合格するか人に回すまで繰り返す */
-async function attemptLoop(context: LoopContext): Promise<number> {
-  const { issue, sections, config, projectDir, baseCommit, branch, worktree, runDir, env } =
-    context;
-  const { github, output, log, finish, handOff, budget } = context;
-  const runId = log.record.runId;
-  const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
-  const failures: PreviousFailure[] = [];
-  // 差分テストの記録との違いを、評価役が判定するか（decisions.md「M3 #103」）。評価役が enforce でないと
-  // 違いを判定する者がいないので、これまでどおり ① の失敗にする
-  const baselineJudged =
-    config.modes.evaluator === "enforce" && config.check.commands.some(isBaselineCommand);
-  /** 費用か時間の上限に達していれば、記録に残して人に回す。達していなければ undefined */
-  const stopIfExceeded = (record?: () => void): number | undefined => {
-    const status = budget.status();
-    const exceeded = exceededBy(status);
-    if (exceeded === null) return undefined;
-    record?.();
-    const { budget: limits } = log.record;
-    if (limits !== null) log.update({ budget: { ...limits, exceeded } });
-    return handOff(formatExceededHeadline(exceeded, status));
-  };
   /**
    * claude が環境のせいで動けなかった。Issue を人に回さずに取り込む前に戻し、続けて戻した Issue は
    * 隔離する（decisions.md M2 #60）。作業役がコミットしていなければ、worktree とブランチを片付ける
    */
   const returnIssue = (failure: EnvironmentFailureRecord, headCommit: string): number => {
-    const role = failure.role === "worker" ? "作業役" : "評価役";
-    finish(
-      "returned",
-      `${role}が環境のせいで動けませんでした（${failure.kind}）: ${failure.reason}`,
-      {
-        environmentFailure: failure,
-      },
-    );
+    finish("returned", environmentFailureReason(failure), { environmentFailure: failure });
     if (headCommit === baseCommit) {
-      git(["worktree", "remove", "--force", worktree], context.repoRoot);
-      git(["branch", "-D", branch], context.repoRoot);
+      git(["worktree", "remove", "--force", worktree], repoRoot);
+      git(["branch", "-D", branch], repoRoot);
     } else {
       output.stderr(
         `作業役のコミットは手元のブランチ ${branch} に残しました（worktree は okloom clean で片付けられます）\n`,
@@ -694,6 +583,166 @@ async function attemptLoop(context: LoopContext): Promise<number> {
     github.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
     output.stderr(`Issue #${issue.number} を取り込む前に戻しました\n`);
     return 1;
+  };
+
+  try {
+    return await attemptLoop({
+      issue,
+      sections,
+      config,
+      projectDir,
+      baseCommit,
+      branch,
+      worktree,
+      runDir,
+      env,
+      output,
+      log,
+      budget,
+      stackNotes: stackNotes.section,
+      outlet: {
+        handOff,
+        returnIssue,
+        passed: (result) =>
+          openPullRequest({
+            ...result,
+            config,
+            projectDir,
+            repoRoot,
+            env,
+            merge: options.merge,
+            timing,
+            issueLabels: issue.labels,
+            issueDigest: digest,
+            github,
+            output,
+            log,
+            runDir,
+            finish,
+            handOff,
+          }),
+      },
+    });
+  } catch (error) {
+    // ランナー自身の失敗（git・gh など）。結末を記録に残してから、呼ぶ側に返す
+    if (log.record.status === "running") {
+      finish("failed", error instanceof Error ? error.message : String(error));
+    }
+    throw error;
+  }
+}
+
+/** 実行の結末を記録する。extra は結末と一緒に書く項目（environmentFailure など） */
+export type Finish = (
+  status: Exclude<RunStatus, "running">,
+  reason: string | null,
+  extra?: Partial<RunRecord>,
+) => void;
+
+/**
+ * 結末を run.json に書く関数を作る。commits は判定した（最後の回の）コミットまでで、自動マージで worktree の
+ * HEAD が動いても変わらない
+ */
+export function finishOf(log: RunLog, baseCommit: string, worktree: string): Finish {
+  return (status, reason, extra = {}) => {
+    let commits: string[] = [];
+    try {
+      const head = log.record.attempts.at(-1)?.headCommit ?? "HEAD";
+      const list = git(["rev-list", "--reverse", `${baseCommit}..${head}`], worktree);
+      commits = list === "" ? [] : list.split("\n");
+    } catch {
+      // worktree が読めなくても、結末は残す
+    }
+    const finishedAt = new Date();
+    log.update({
+      ...extra,
+      status,
+      reason,
+      commits,
+      finishedAt: finishedAt.toISOString(),
+      durationMs: finishedAt.getTime() - Date.parse(log.record.startedAt),
+    });
+  };
+}
+
+/** claude が環境のせいで動けなかったときの、結末の理由 */
+export function environmentFailureReason(failure: EnvironmentFailureRecord): string {
+  const role = failure.role === "worker" ? "作業役" : "評価役";
+  return `${role}が環境のせいで動けませんでした（${failure.kind}）: ${failure.reason}`;
+}
+
+/** 検証に合格したときに、出口に渡すもの */
+export type PassedResult = {
+  /** 判定したコミット（記録し直したなら、そのコミット） */
+  readonly headCommit: string;
+  readonly gate: GateResult;
+  /** Okloom が記録し直した現在の動作の記録。記録し直していなければ null */
+  readonly baselineUpdate: BaselineUpdate | null;
+  /** 評価役が off なら null */
+  readonly evaluation: EvaluationResult | null;
+  /** 合格した回で、observe の段が止めなかったもの */
+  readonly observed: readonly Observation[];
+  readonly workerSummary: string;
+};
+
+/**
+ * 試行のループの出口。`okloom run` は GitHub に出し（コメント・ラベル・PR・自動マージ）、`okloom eval` は
+ * 記録だけを残す（decisions.md「M4 #116」）。どれも終了コードを返し、run.json の結末を書く
+ */
+export type Outlet = {
+  /** 人に回す（検証に合格しない・直せない理由・上限・作業役の失敗） */
+  readonly handOff: (headline: string) => number;
+  /** claude が環境のせいで動けなかった */
+  readonly returnIssue: (failure: EnvironmentFailureRecord, headCommit: string) => number;
+  /** 検証に合格した */
+  readonly passed: (result: PassedResult) => Promise<number>;
+};
+
+export type LoopContext = {
+  /** 作業役と評価役に渡す Issue。採点では number が 0 */
+  readonly issue: { readonly number: number; readonly title: string; readonly url: string };
+  readonly sections: IssueSections;
+  readonly config: OkloomConfig;
+  readonly projectDir: string;
+  readonly baseCommit: string;
+  readonly branch: string;
+  readonly worktree: string;
+  readonly runDir: string;
+  /** 作業役・ゲート・評価役に渡す環境変数のもと */
+  readonly env: NodeJS.ProcessEnv;
+  readonly output: Output;
+  readonly log: RunLog;
+  readonly budget: Budget;
+  /** 作業役に渡すスタックの注意点の節。なければ undefined */
+  readonly stackNotes: string | undefined;
+  readonly outlet: Outlet;
+};
+
+/**
+ * 作業役 → ①② → ③ を、合格するか人に回すまで繰り返す。`okloom run` と `okloom eval` が共通に使い、
+ * 出口（outlet）だけが違う
+ */
+export async function attemptLoop(context: LoopContext): Promise<number> {
+  const { issue, sections, config, projectDir, baseCommit, branch, worktree, runDir, env } =
+    context;
+  const { output, log, budget } = context;
+  const { handOff, returnIssue } = context.outlet;
+  const runId = log.record.runId;
+  const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
+  const failures: PreviousFailure[] = [];
+  // 差分テストの記録との違いを、評価役が判定するか（decisions.md「M3 #103」）。評価役が enforce でないと
+  // 違いを判定する者がいないので、これまでどおり ① の失敗にする
+  const baselineJudged =
+    config.modes.evaluator === "enforce" && config.check.commands.some(isBaselineCommand);
+  /** 費用か時間の上限に達していれば、記録に残して人に回す。達していなければ undefined */
+  const stopIfExceeded = (record?: () => void): number | undefined => {
+    const status = budget.status();
+    const exceeded = exceededBy(status);
+    if (exceeded === null) return undefined;
+    record?.();
+    const { budget: limits } = log.record;
+    if (limits !== null) log.update({ budget: { ...limits, exceeded } });
+    return handOff(formatExceededHeadline(exceeded, status));
   };
   for (let attempt = 1; ; attempt++) {
     const beforeWorker = stopIfExceeded();
@@ -937,27 +986,13 @@ async function attemptLoop(context: LoopContext): Promise<number> {
           finalGate = updated.gate;
           baselineUpdate = updated.update;
         }
-        return await openPullRequest({
-          config,
-          projectDir,
-          repoRoot: context.repoRoot,
-          env,
-          merge: context.merge,
-          timing: context.timing,
-          issueLabels: issue.labels,
-          issueDigest: context.digest,
-          github,
-          output,
-          log,
-          runDir,
+        return await context.outlet.passed({
           headCommit: baselineUpdate?.commit ?? headCommit,
           gate: finalGate,
           baselineUpdate,
           evaluation,
           observed,
           workerSummary: workerOutput.summary,
-          finish,
-          handOff,
         });
       }
       const fixable = evaluation.status === "fail";
@@ -1070,7 +1105,7 @@ async function recordIntendedChanges(
       "--quiet",
       "--no-verify",
       "-m",
-      `現在の動作の記録を更新（Issue #${options.issueNumber}）\n\n評価役が Issue の求める変化と判定した入力を、Okloom が記録し直しました: ${ids.join(", ")}`,
+      `現在の動作の記録を更新${options.issueNumber > 0 ? `（Issue #${options.issueNumber}）` : ""}\n\n評価役が Issue の求める変化と判定した入力を、Okloom が記録し直しました: ${ids.join(", ")}`,
     ],
     worktree,
   );
@@ -1094,7 +1129,85 @@ async function recordIntendedChanges(
   return { ok: true, gate, update: { commit, recorded, changes: options.changes, formatting } };
 }
 
-type PullRequestContext = {
+export type PassedJudgment = {
+  readonly approval: ApprovalDecision;
+  readonly verification: VerificationRecord;
+  /** ベースから判定したコミットまでの変更 */
+  readonly changes: readonly FileChange[];
+  /** ベースから判定したコミットまでのコミット（`<ID> <件名>`、古い順） */
+  readonly commits: readonly string[];
+  readonly e2e: { readonly passedCommands: number; readonly evidenceFiles: number };
+};
+
+/**
+ * 検証に合格したコミットの承認判定（decisions.md M2 #56）と検証の記録（M2 #59）を作り、run.json に書く。
+ * `okloom run` と `okloom eval` が共通に使う。issueEdit は取り込んだ後の Issue の書き換え（採点では null）
+ */
+export function judgePassed(input: {
+  readonly config: OkloomConfig;
+  readonly projectDir: string;
+  readonly log: RunLog;
+  readonly runDir: string;
+  readonly headCommit: string;
+  readonly gate: GateResult;
+  readonly evaluation: EvaluationResult | null;
+  readonly observed: readonly Observation[];
+  readonly issueLabels: readonly string[];
+  readonly issueEdit: { readonly untrusted: readonly string[] } | null;
+}): PassedJudgment {
+  const summary = input.log.record;
+  const { worktree } = summary;
+  const range = `${summary.base.commit}..${input.headCommit}`;
+  const commits = git(["log", "--reverse", "--format=%H %s", range], worktree);
+  const changes = parseNumstat(
+    git(
+      ["diff", "--numstat", "-z", "--no-renames", summary.base.commit, input.headCommit],
+      worktree,
+    ),
+  );
+  const { gate } = input;
+  const e2e = {
+    passedCommands: gate.commands.filter((run) => run.stage === "e2e" && run.exitCode === 0).length,
+    evidenceFiles: gate.evidence.length,
+  };
+  const approval = judgeApproval({
+    rules: input.config.approval,
+    projectDir: input.projectDir,
+    changes,
+    issueLabels: input.issueLabels,
+    issueEdit: input.issueEdit,
+    e2e,
+    modes: input.config.modes,
+  });
+  // hook が observe で止めなかったものは、この実行の hook の記録から読む
+  const hooks = readRunRecords(dirname(input.runDir), [summary.runId]).runs[0];
+  const hookObserved: { target: ModeTarget }[] = [];
+  if (hooks?.stopHook.some((line) => line.decision === "observe")) {
+    hookObserved.push({ target: "stopHook" });
+  }
+  if (hooks?.preToolUseHook.some((line) => line.decision === "observe")) {
+    hookObserved.push({ target: "preToolUseHook" });
+  }
+  const verification: VerificationRecord = {
+    runId: summary.runId,
+    methods: verificationMethodsOf(gate, input.evaluation),
+    modes: input.config.modes,
+    observed: observedTargets([...input.observed, ...hookObserved]),
+  };
+  input.log.update({
+    approval,
+    verification: { methods: verification.methods, observed: verification.observed },
+  });
+  return {
+    approval,
+    verification,
+    changes,
+    commits: commits === "" ? [] : commits.split("\n"),
+    e2e,
+  };
+}
+
+type PullRequestContext = PassedResult & {
   readonly config: OkloomConfig;
   readonly projectDir: string;
   readonly repoRoot: string;
@@ -1109,62 +1222,19 @@ type PullRequestContext = {
   readonly output: Output;
   readonly log: RunLog;
   readonly runDir: string;
-  readonly headCommit: string;
-  readonly gate: GateResult;
-  /** Okloom が記録し直した現在の動作の記録。記録し直していなければ null */
-  readonly baselineUpdate: BaselineUpdate | null;
-  /** 評価役が off なら null */
-  readonly evaluation: EvaluationResult | null;
-  /** 合格した回で、observe の段が止めなかったもの */
-  readonly observed: readonly Observation[];
-  readonly workerSummary: string;
   readonly finish: Finish;
   readonly handOff: (headline: string, pushed?: boolean) => number;
 };
 
 /** 合格したコミットの承認判定をし、push して PR を作り、取り込み中の印を外す。自動マージしてよければマージする */
 async function openPullRequest(context: PullRequestContext): Promise<number> {
-  const { github, output, log, runDir, headCommit, gate } = context;
+  const { github, output, log, runDir, headCommit } = context;
   const summary = log.record;
   const { worktree, branch } = summary;
-  const range = `${summary.base.commit}..${headCommit}`;
-  const commits = git(["log", "--reverse", "--format=%H %s", range], worktree);
-  const changes = parseNumstat(
-    git(["diff", "--numstat", "-z", "--no-renames", summary.base.commit, headCommit], worktree),
-  );
-  // 承認判定（decisions.md M2 #56）
-  const e2e = {
-    passedCommands: gate.commands.filter((run) => run.stage === "e2e" && run.exitCode === 0).length,
-    evidenceFiles: gate.evidence.length,
-  };
-  const approval = judgeApproval({
-    rules: context.config.approval,
-    projectDir: context.projectDir,
-    changes,
-    issueLabels: context.issueLabels,
+  const { approval, verification, changes, commits, e2e } = judgePassed({
+    ...context,
     // 取り込んだ後に Issue が書き換えられていれば人に回す（decisions.md M2 #58）
     issueEdit: readIssueEdit(github, summary.issue.number, context.issueDigest),
-    e2e,
-    modes: context.config.modes,
-  });
-  // 検証の記録（decisions.md M2 #59）。hook が observe で止めなかったものは、この実行の hook の記録から読む
-  const hooks = readRunRecords(dirname(runDir), [summary.runId]).runs[0];
-  const hookObserved: { target: ModeTarget }[] = [];
-  if (hooks?.stopHook.some((line) => line.decision === "observe")) {
-    hookObserved.push({ target: "stopHook" });
-  }
-  if (hooks?.preToolUseHook.some((line) => line.decision === "observe")) {
-    hookObserved.push({ target: "preToolUseHook" });
-  }
-  const verification: VerificationRecord = {
-    runId: summary.runId,
-    methods: verificationMethodsOf(gate, context.evaluation),
-    modes: context.config.modes,
-    observed: observedTargets([...context.observed, ...hookObserved]),
-  };
-  log.update({
-    approval,
-    verification: { methods: verification.methods, observed: verification.observed },
   });
   output.stdout(
     approval.autoMerge
@@ -1178,7 +1248,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     gate: context.gate,
     evaluation: context.evaluation,
     workerSummary: context.workerSummary,
-    commits: commits === "" ? [] : commits.split("\n"),
+    commits,
     changedFiles: changes.map((change) => change.path),
     approval,
     verification,
