@@ -66,7 +66,6 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
           typecheck: "node scripts/ok.cjs",
           lint: "node scripts/fail.cjs",
           test: "node scripts/flaky.cjs",
-          "test:slow": "node scripts/slow.cjs",
           e2e: "node scripts/e2e.cjs",
           format: "node scripts/ok.cjs --write",
           start: "node scripts/ok.cjs",
@@ -86,7 +85,6 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
     // 2 回目だけ落ちる（数えるファイルは worktree の中に作る）
     "scripts/flaky.cjs":
       "const fs = require('node:fs');\nconst n = fs.existsSync('.flaky-count') ? Number(fs.readFileSync('.flaky-count', 'utf8')) : 0;\nfs.writeFileSync('.flaky-count', String(n + 1));\nprocess.exit(n === 1 ? 1 : 0);\n",
-    "scripts/slow.cjs": "setTimeout(() => {}, 60_000);\n",
     "scripts/e2e.cjs":
       "const fs = require('node:fs');\nfs.mkdirSync('reports', { recursive: true });\nfs.writeFileSync('reports/result.txt', 'ok');\n",
     ".github/workflows/ci.yml": [
@@ -134,12 +132,9 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
   assert.ok(!existsSync(join(repo, ".flaky-count")));
   assert.ok(!existsSync(join(repo, "node_modules")));
 
-  const run = okloom(
-    // 時間の上限は、test:slow（60 秒）を時間切れにしつつ、npm ci が並んで動くほかの E2E で遅くなっても
-    // 間に合う長さにする（3 秒では、npm run check の中で npm ci が時間切れになることがあった）
-    ["--root", repo, "--commands", "--run", "--runs", "2", "--timeout", "10"],
-    workDir,
-  );
+  // 時間の上限は既定（600 秒）のまま。ここで動かすコマンドはどれもすぐ終わるので、負荷で遅くなっても
+  // 時間切れにならない。時間切れの見分けは、下の別のプロジェクトで確かめる
+  const run = okloom(["--root", repo, "--commands", "--run", "--runs", "2"], workDir);
   assert.equal(run.code, 0, `${run.stdout}\n${run.stderr}`);
   const worktree = /^worktree: (.+)$/m.exec(run.stdout)?.[1];
   assert.ok(worktree !== undefined, run.stdout);
@@ -163,7 +158,6 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
       ["check", "npm run typecheck", "pass", 2],
       ["check", "npm run lint", "fail", 2],
       ["check", "npm run test", "flaky", 2],
-      ["check", "npm run test:slow", "timeout", 2],
       ["check", "okloom-no-such-tool format --check", "missing", 1],
       ["e2e", "npm run e2e", "pass", 2],
     ],
@@ -197,4 +191,42 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
   );
   assert.ok(!existsSync(join(repo, "reports")));
   assert.ok(!existsSync(join(repo, "node_modules")));
+});
+
+test("--commands --run は、上限の時間を過ぎたコマンドを時間切れと見分ける", () => {
+  // 終わらないコマンドだけを持つプロジェクトを、短い上限で動かす。終わらないものは負荷に関係なく時間切れに
+  // なる。lock ファイルを置かず、依存のインストール（npm ci）を候補にしないので、短い上限で落ちるものはない
+  const repo = join(workDir, "slow");
+  mkdirSync(repo);
+  git(["init", "--quiet"], repo);
+  git(["config", "user.name", "okloom-test"], repo);
+  git(["config", "user.email", "okloom-test@example.invalid"], repo);
+  git(["config", "commit.gpgsign", "false"], repo);
+  write(repo, {
+    "package.json": JSON.stringify(
+      { name: "slow", private: true, scripts: { test: "node scripts/slow.cjs" } },
+      null,
+      2,
+    ),
+    "scripts/slow.cjs": "setTimeout(() => {}, 60_000);\n",
+  });
+  git(["add", "-A"], repo);
+  git(["commit", "--quiet", "-m", "初期"], repo);
+  assert.equal(okloom(["--root", repo], workDir).code, 0);
+  const confirmed = okloom(["--root", repo, "--confirm"], workDir);
+  assert.equal(confirmed.code, 0, confirmed.stderr);
+
+  const run = okloom(
+    ["--root", repo, "--commands", "--run", "--runs", "1", "--timeout", "1"],
+    workDir,
+  );
+  assert.equal(run.code, 0, `${run.stdout}\n${run.stderr}`);
+  const report: ReadinessFile = JSON.parse(
+    readFileSync(join(repo, ".okloom", "readiness.json"), "utf8"),
+  );
+  assert.equal(report.timeoutSeconds, 1);
+  assert.deepEqual(
+    report.projects[0]?.commands.map((c) => [c.stage, c.command, c.verdict, c.outcomes]),
+    [["check", "npm run test", "timeout", ["timeout"]]],
+  );
 });
