@@ -185,6 +185,8 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
     e2e: { commands: ["npm run e2e"], evidence: ["reports/"] },
     protectedPaths: ["package-lock.json", "package.json"],
     issueLabels: ["okloom"],
+    maxFailures: 3,
+    approval: { maxChangedFiles: 10, maxChangedLines: 300 },
   });
   assert.deepEqual(project.configProblems, []);
 

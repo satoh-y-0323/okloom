@@ -220,6 +220,8 @@ test("init から PR まで：計画だけでは何も書かず、--run で作�
     "### 検出の根拠",
     "### 動かしたコマンドの結果",
     "### 足りないもの",
+    "### 承認判定の規則（自動マージしてよい範囲）",
+    "- .：変わったファイル 10 個以下、かつ足した行と消した行の合計 300 行以下",
     "### 人が確かめるべき点",
     "$0.42",
   ]) {
@@ -241,6 +243,11 @@ test("init から PR まで：計画だけでは何も書かず、--run で作�
   assert.match(skill, /test-results\//);
   const config = JSON.parse(show(".okloom/config.json")) as unknown;
   assert.deepEqual(config, JSON.parse(JSON.stringify(readiness.projects[0]?.config)));
+  // 承認判定の規則の既定値（M3 #107）。人に回すパスは入れない
+  assert.deepEqual((config as { approval: unknown }).approval, {
+    maxChangedFiles: 10,
+    maxChangedLines: 300,
+  });
   assert.equal(
     show(".okloom/stack.json"),
     readFileSync(join(repo, ".okloom/stack.json"), "utf8").trim(),

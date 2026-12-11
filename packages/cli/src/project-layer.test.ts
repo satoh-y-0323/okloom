@@ -93,6 +93,8 @@ const report: ProjectReport = {
     e2e: { commands: ["npm run e2e"], evidence: ["test-results/"] },
     protectedPaths: ["e2e/"],
     issueLabels: ["okloom"],
+    maxFailures: 3,
+    approval: { maxChangedFiles: 10, maxChangedLines: 300 },
   },
   configProblems: [],
 };
@@ -311,6 +313,31 @@ test("設定は報告の案をそのまま使い、作れないときは理由�
   });
 });
 
+test("承認判定の規則（M3 #107）：案の規則を書き、それより前の報告には既定値を足す", () => {
+  assert.deepEqual(JSON.parse(renderConfig(report).text ?? "").approval, {
+    maxChangedFiles: 10,
+    maxChangedLines: 300,
+  });
+  // #107 より前の readiness.json の案には、不合格の上限と承認判定の規則がない
+  const { maxFailures: _m, approval: _a, ...older } = report.config;
+  const old = JSON.parse(
+    renderConfig({ ...report, config: older as ProjectReport["config"] }).text ?? "",
+  );
+  assert.equal(old.maxFailures, 3);
+  assert.deepEqual(old.approval, { maxChangedFiles: 10, maxChangedLines: 300 });
+  // 人に回すパスとラベルは入れない（記録し直した現在の動作の記録も、評価役の判定で自動マージする）
+  assert.ok(!("escalatePaths" in old.approval));
+  // 報告の案に人が書いた値があれば、そのまま使う
+  const custom = renderConfig({
+    ...report,
+    config: { ...report.config, approval: { maxChangedFiles: 3, maxChangedLines: 50 } },
+  });
+  assert.deepEqual(JSON.parse(custom.text ?? "").approval, {
+    maxChangedFiles: 3,
+    maxChangedLines: 50,
+  });
+});
+
 test("プロンプトにはゴール・理由・完了条件と、決定論で集めた材料を入れる", () => {
   const prompt = buildLayerPrompt(layer);
   for (const text of [
@@ -364,6 +391,50 @@ test("PR の本文は根拠・結果・足りないもの・確かめる点と�
   assert.match(body, /\| e2e \| `npm run test:e2e` \| 不安定 \| pass fail pass \|/);
   assert.match(body, /- web：npm run test:e2e は不安定（flaky）/);
   assert.match(body, /- \[ \] 既存のファイルとの差分の案を、どこまで反映するか/);
+  // 承認判定の規則：自動マージする範囲と、規則に関係なく人に回るもの、変え方（M3 #107）
+  assert.match(body, /### 承認判定の規則（自動マージしてよい範囲）/);
+  assert.match(body, /- web：変わったファイル 10 個以下、かつ足した行と消した行の合計 300 行以下/);
+  assert.match(body, /人を待たずに自動マージします/);
+  assert.match(
+    body,
+    /現在の動作の記録（`\.okloom\/baseline\.json`）を記録し直した PR も、同じ規則/,
+  );
+  assert.match(body, /規則に関係なく人に回るもの：E2E の証拠がない/);
+  assert.match(body, /`approval` を消すと、すべての PR が人に回ります/);
+  assert.match(
+    body,
+    /- \[ \] `\.okloom\/config\.json` の `approval`（上の「承認判定の規則」）の範囲で、人を待たずに自動マージしてよい/,
+  );
+  // 既存の設定を書き換えなかったときは、案の規則として示す。設定を作れなかったときは、そう書く
+  const proposed = formatLayerPullRequestBody({
+    materials: layer,
+    files: [
+      {
+        path: "web/.okloom/config.json",
+        origin: "deterministic",
+        placement: "proposal",
+        proposalPath: ".okloom/proposals/web/.okloom/config.json",
+        diff: "-a\n+b",
+      },
+    ],
+    configProblems: [],
+    base: { branch: "main", commit: "c".repeat(40) },
+    claudeCostUsd: 0,
+    checks: [],
+  });
+  assert.match(
+    proposed,
+    /- web：既存の `web\/\.okloom\/config\.json` は書き換えていない。案（`\.okloom\/proposals\/web\/\.okloom\/config\.json`）の規則は、変わったファイル 10 個以下/,
+  );
+  const none = formatLayerPullRequestBody({
+    materials: layer,
+    files: [],
+    configProblems: [{ path: "web", problems: ["e2e.commands が空"] }],
+    base: { branch: "main", commit: "c".repeat(40) },
+    claudeCostUsd: 0,
+    checks: [],
+  });
+  assert.match(none, /### 承認判定の規則（自動マージしてよい範囲）\n\n- web：設定を作っていない/);
 
   const long = formatLayerPullRequestBody({
     materials: layer,

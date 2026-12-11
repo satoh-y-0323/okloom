@@ -133,6 +133,8 @@ function readiness(excluded: ProjectReport["excluded"]): ReadinessFile {
           e2e: config.e2e,
           protectedPaths: config.protectedPaths,
           issueLabels: config.issueLabels,
+          maxFailures: 3,
+          approval: { maxChangedFiles: 10, maxChangedLines: 300 },
         },
         configProblems: [],
       },
