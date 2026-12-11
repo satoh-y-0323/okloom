@@ -316,9 +316,16 @@ export type RunningHarness = {
   readonly pluginDir: string | null;
 };
 
+/**
+ * 同じ場所を指すか。Windows では、一時ディレクトリが `C:\Users\RUNNER~1\...` のような
+ * 8.3 形式の短い名前になり、git は長い名前で返す。JS の realpathSync は短い名前を
+ * 長い名前に直さないので、OS に解決させる native を使う。大文字と小文字も区別しない
+ */
 function samePath(a: string, b: string): boolean {
   try {
-    return realpathSync(a) === realpathSync(b);
+    const ra = realpathSync.native(a);
+    const rb = realpathSync.native(b);
+    return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
   } catch {
     return false;
   }

@@ -157,6 +157,36 @@ test("動いているハーネス：Okloom のチェックアウトなら HEAD �
   git(["checkout", "--", "."], repo);
 });
 
+/** Windows の 8.3 形式の短い名前（作れない環境では null） */
+function shortPathOf(path: string): string | null {
+  const result = spawnSync("cmd", ["/d", "/s", "/c", `"for %I in ("${path}") do @echo %~sI"`], {
+    encoding: "utf8",
+    windowsVerbatimArguments: true,
+  });
+  const short = result.status === 0 ? result.stdout.trim() : "";
+  return short !== "" && existsSync(short) && short.toLowerCase() !== path.toLowerCase()
+    ? short
+    : null;
+}
+
+test("動いているハーネス：Windows の 8.3 形式の短い名前で動いていても、チェックアウトと見分ける", {
+  skip: process.platform !== "win32",
+}, (t) => {
+  // CI の一時ディレクトリは C:\Users\RUNNER~1\... のような短い名前で、git は長い名前で返す
+  const dir = join(root, "long-directory-name-for-8dot3");
+  mkdirSync(dir);
+  const short = shortPathOf(dir);
+  if (short === null) {
+    t.skip("8.3 形式の名前を作れないボリューム");
+    return;
+  }
+  const clone = join(dir, "okloom");
+  git(["clone", "--quiet", repo, clone], root);
+  const running = describeRunningHarness({}, join(short, "okloom", "packages", "cli"));
+  assert.equal(running.source, "checkout");
+  assert.equal(running.commit, newCommit);
+});
+
 test("動いているハーネス：Okloom のリポジトリの中でなければ、コミットはわからない", () => {
   const elsewhere = join(root, "node_modules", "okloom");
   write(elsewhere, { "package.json": `${JSON.stringify({ name: "okloom", version: "9.9.9" })}\n` });
