@@ -1,0 +1,781 @@
+/**
+ * 準備の状況の報告（`okloom init --commands --run`。docs/decisions.md「M3 #91」）。
+ *
+ * コマンドの候補（command-discovery.ts）を一時的な git worktree で実際に動かし、通る・落ちる・時間切れ・
+ * コマンドがない・不安定（同じコマンドを繰り返して結果が変わる）を判定する。結果から、準備完了の条件
+ * （チェックが通る・E2E が 1 本以上通る・評価セットがある）に照らして足りないものを挙げ、
+ * `.okloom/config.json` の案（setup・check・e2e と evidence・protectedPaths）を作って、設定の検証にかける。
+ *
+ * 報告は `.okloom/readiness.json`（版 1）に書き、後の段（#94 のプロジェクト層と設定の生成、#95 の準備完了の判定）が
+ * `readReadinessFile` で読む。
+ */
+import { spawnSync } from "node:child_process";
+import {
+  type Dirent,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, relative } from "node:path";
+import type { Candidate, Category, Excluded, ProjectCommands, Stage } from "./command-discovery.ts";
+import { e2eDirs } from "./command-discovery.ts";
+import { validateConfig } from "./config.ts";
+import { executeCommand } from "./gate.ts";
+import { systemFallbackEncoding } from "./output-encoding.ts";
+import type { Project } from "./stack.ts";
+import type { RepoView } from "./stack-detect.ts";
+
+/** ファイルの形の版。形を変えたら上げる */
+export const READINESS_FILE_VERSION = 1;
+
+/** 報告の置き場所（init をかけたディレクトリからの相対パス） */
+export const READINESS_FILE = ".okloom/readiness.json";
+
+/** 同じコマンドを動かす回数の既定値。結果が 1 回でも違えば不安定とする */
+export const DEFAULT_RUNS = 3;
+
+/** 1 つのコマンドの時間の上限の既定値（秒）。検証ゲートと同じ */
+export const DEFAULT_TIMEOUT_SECONDS = 600;
+
+/** 1 回の実行の結果 */
+export type Attempt = {
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly timedOut: boolean;
+  /** 起動できなかった理由。起動できたら null */
+  readonly spawnError: string | null;
+  readonly durationMs: number;
+  /** 出力の末尾 */
+  readonly outputTail: string;
+};
+
+/** 1 回の結果の分類。missing はコマンド（道具）がない */
+export type Outcome = "pass" | "fail" | "timeout" | "missing";
+
+/** 繰り返した結果のまとめ。flaky は回によって結果が違う。skipped は setup が落ちたなどで動かしていない */
+export type Verdict = Outcome | "flaky" | "skipped";
+
+export type CommandResult = Candidate & {
+  readonly verdict: Verdict;
+  /** 回ごとの分類 */
+  readonly outcomes: readonly Outcome[];
+  readonly attempts: readonly Attempt[];
+  /** E2E が作ったファイル（プロジェクトからの相対パス。ディレクトリは `/` で終わる）。E2E でなければ空 */
+  readonly evidence: readonly string[];
+  /** 動かさなかった理由など。なければ null */
+  readonly reason: string | null;
+};
+
+export const GAP_KINDS = [
+  "install-missing",
+  "setup-failed",
+  "check-missing",
+  "check-category-missing",
+  "check-not-passing",
+  "flaky",
+  "e2e-missing",
+  "e2e-not-passing",
+  "e2e-no-evidence",
+  "eval-set-not-checked",
+  "config-invalid",
+] as const;
+export type GapKind = (typeof GAP_KINDS)[number];
+
+/** 足りないもの。commands は関係するコマンド */
+export type Gap = {
+  readonly kind: GapKind;
+  readonly message: string;
+  readonly commands: readonly string[];
+};
+
+/** 準備完了の条件ごとの状況。評価セットは #95 で判定するので、ここでは見ない */
+export type Criteria = {
+  readonly checkPasses: boolean;
+  readonly e2ePasses: boolean;
+  readonly evalSet: "not-checked";
+};
+
+/** 設定の案。`.okloom/config.json` と同じ形で、ラベルは既定の `okloom` だけを入れる */
+export type DraftConfig = {
+  readonly version: 1;
+  readonly setup: readonly string[];
+  readonly check: { readonly commands: readonly string[] };
+  readonly e2e: { readonly commands: readonly string[]; readonly evidence: readonly string[] };
+  readonly protectedPaths: readonly string[];
+  readonly issueLabels: readonly string[];
+};
+
+export type ProjectReport = {
+  readonly path: string;
+  readonly commands: readonly CommandResult[];
+  readonly excluded: readonly Excluded[];
+  readonly notes: readonly string[];
+  readonly criteria: Criteria;
+  readonly gaps: readonly Gap[];
+  /** 設定の案。置き場所は `<path>/.okloom/config.json` */
+  readonly config: DraftConfig;
+  /** 案を設定の検証（config.ts の validateConfig）にかけて出た問題。通れば空 */
+  readonly configProblems: readonly string[];
+};
+
+/** `.okloom/readiness.json` の中身 */
+export type ReadinessFile = {
+  readonly version: typeof READINESS_FILE_VERSION;
+  readonly generatedAt: string;
+  /** 材料にした `.okloom/stack.json` の確定の時刻 */
+  readonly stackConfirmedAt: string;
+  /** どこで動かしたか。commit は worktree に取り出したコミット */
+  readonly location: {
+    readonly kind: "worktree";
+    readonly commit: string;
+    /** 手元にコミットしていない変更があったか（あっても worktree には入らない） */
+    readonly uncommittedChanges: boolean;
+  };
+  readonly runs: number;
+  readonly timeoutSeconds: number;
+  readonly projects: readonly ProjectReport[];
+};
+
+/** 1 つのコマンドを動かす関数。テストで差し替える */
+export type Executor = (command: string, cwd: string, timeoutMs: number) => Promise<Attempt>;
+
+/** 進み具合を伝える関数 */
+export type Progress = (text: string) => void;
+
+/** 1 回の結果を分類する。シェルが「コマンドがない」ときに返す終了コードは、sh が 127、cmd.exe が 9009 */
+export function outcomeOf(attempt: Attempt): Outcome {
+  if (attempt.timedOut) return "timeout";
+  if (attempt.spawnError !== null) return "missing";
+  if (attempt.exitCode === 0) return "pass";
+  if (attempt.exitCode === 127 || attempt.exitCode === 9009) return "missing";
+  return "fail";
+}
+
+/** 繰り返した結果をまとめる。どれか 1 回でも違えば不安定 */
+export function verdictOf(outcomes: readonly Outcome[]): Verdict {
+  const [first] = outcomes;
+  if (first === undefined) return "skipped";
+  return outcomes.every((o) => o === first) ? first : "flaky";
+}
+
+/** E2E が作ったファイルを見分けるときに、数えないもの（道具のキャッシュなど） */
+const NOT_EVIDENCE = new Set([
+  ".git",
+  "node_modules",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".cache",
+  ".okloom",
+]);
+
+/** ディレクトリの下のファイルの大きさと更新時刻（キャッシュなどは入らない）。キーは `/` 区切りの相対パス */
+export function snapshot(dir: string): Map<string, string> {
+  const out = new Map<string, string>();
+  const walk = (abs: string, prefix: string): void => {
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(abs, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (NOT_EVIDENCE.has(entry.name)) continue;
+      const path = join(abs, entry.name);
+      if (entry.isDirectory()) {
+        walk(path, `${prefix}${entry.name}/`);
+      } else if (entry.isFile()) {
+        try {
+          const stat = statSync(path);
+          out.set(`${prefix}${entry.name}`, `${stat.size}:${stat.mtimeMs}`);
+        } catch {
+          // 消えた
+        }
+      }
+    }
+  };
+  walk(dir, "");
+  return out;
+}
+
+/**
+ * コマンドの前後のファイルの違いから、コマンドが作ったもの（証拠の置き場所）を決める。
+ * git が追跡しているファイルは数えない。プロジェクトの直下のディレクトリ（`test-results/`）か、直下のファイルにまとめる。
+ */
+export function evidenceOf(
+  before: ReadonlyMap<string, string>,
+  after: ReadonlyMap<string, string>,
+  tracked: ReadonlySet<string>,
+): string[] {
+  const paths = new Set<string>();
+  for (const [path, state] of after) {
+    if (before.get(path) === state || tracked.has(path)) continue;
+    if (path.endsWith(".tsbuildinfo")) continue;
+    const slash = path.indexOf("/");
+    paths.add(slash === -1 ? path : `${path.slice(0, slash + 1)}`);
+  }
+  return [...paths].sort();
+}
+
+/** git が追跡しているファイル（dir からの相対パス） */
+export function trackedFiles(dir: string): Set<string> {
+  const result = spawnSync("git", ["ls-files", "-z", "--", "."], {
+    cwd: dir,
+    encoding: "utf8",
+    windowsHide: true,
+    maxBuffer: 256 * 1024 * 1024,
+  });
+  if (result.status !== 0) return new Set();
+  return new Set(result.stdout.split("\0").filter((f) => f !== ""));
+}
+
+export type RunOptions = {
+  readonly runs: number;
+  readonly timeoutMs: number;
+  readonly execute: Executor;
+  readonly progress: Progress;
+  /** 追跡しているファイル（証拠から除く）。既定は git ls-files */
+  readonly tracked?: (dir: string) => ReadonlySet<string>;
+};
+
+function seconds(ms: number): string {
+  return `${(ms / 1000).toFixed(1)} 秒`;
+}
+
+const OUTCOME_LABELS: Readonly<Record<Verdict, string>> = {
+  pass: "通る",
+  fail: "落ちる",
+  timeout: "時間切れ",
+  missing: "コマンドがない",
+  flaky: "不安定",
+  skipped: "動かしていない",
+};
+
+export function verdictLabel(verdict: Verdict): string {
+  return OUTCOME_LABELS[verdict];
+}
+
+/**
+ * 1 つのプロジェクトの候補を動かす。setup は 1 回ずつ順に動かし、落ちたらそこで止めて check と E2E を動かさない。
+ * check と E2E は、全部を 1 巡ずつ runs 回繰り返す（前の回の結果が後の回に響くものも見つけるため）。
+ * 1 回目に「コマンドがない」になったものは繰り返さない。E2E の 1 回目の前後で、作ったファイルを証拠として拾う。
+ */
+export async function runProject(
+  project: ProjectCommands,
+  projectAbs: string,
+  options: RunOptions,
+): Promise<CommandResult[]> {
+  const state = new Map<
+    Candidate,
+    { outcomes: Outcome[]; attempts: Attempt[]; evidence: string[]; reason: string | null }
+  >();
+  for (const candidate of project.candidates) {
+    state.set(candidate, { outcomes: [], attempts: [], evidence: [], reason: null });
+  }
+  const once = async (candidate: Candidate, label: string): Promise<Outcome> => {
+    options.progress(`  ${label} ${candidate.command} …`);
+    const attempt = await options.execute(candidate.command, projectAbs, options.timeoutMs);
+    const outcome = outcomeOf(attempt);
+    const entry = state.get(candidate);
+    entry?.attempts.push(attempt);
+    entry?.outcomes.push(outcome);
+    options.progress(` ${verdictLabel(outcome)}（${seconds(attempt.durationMs)}）\n`);
+    return outcome;
+  };
+
+  options.progress(`${project.path}（${projectAbs}）\n`);
+  let setupFailed: Candidate | null = null;
+  for (const candidate of project.candidates.filter((c) => c.stage === "setup")) {
+    if (setupFailed !== null) {
+      const entry = state.get(candidate);
+      if (entry !== undefined) entry.reason = `setup の ${setupFailed.command} が通らなかった`;
+      continue;
+    }
+    if ((await once(candidate, "setup")) !== "pass") setupFailed = candidate;
+  }
+  const repeated = project.candidates.filter((c) => c.stage !== "setup");
+  if (setupFailed !== null) {
+    for (const candidate of repeated) {
+      const entry = state.get(candidate);
+      if (entry !== undefined) entry.reason = `setup の ${setupFailed.command} が通らなかった`;
+    }
+  } else {
+    const tracked = (options.tracked ?? trackedFiles)(projectAbs);
+    for (let round = 1; round <= options.runs; round++) {
+      for (const candidate of repeated) {
+        const entry = state.get(candidate);
+        if (entry === undefined || entry.outcomes[0] === "missing") continue;
+        const label = `${candidate.stage}（${round}/${options.runs} 回目）`;
+        if (candidate.stage === "e2e" && round === 1) {
+          const before = snapshot(projectAbs);
+          await once(candidate, label);
+          entry.evidence = evidenceOf(before, snapshot(projectAbs), tracked);
+        } else {
+          await once(candidate, label);
+        }
+      }
+    }
+  }
+  return project.candidates.map((candidate) => {
+    const entry = state.get(candidate) ?? {
+      outcomes: [],
+      attempts: [],
+      evidence: [],
+      reason: null,
+    };
+    return {
+      ...candidate,
+      verdict: verdictOf(entry.outcomes),
+      outcomes: entry.outcomes,
+      attempts: entry.attempts,
+      evidence: entry.evidence,
+      reason: entry.reason,
+    };
+  });
+}
+
+/** 作業役に書き換えさせないほうがよいファイル（プロジェクトの直下にあれば保護の案に入れる） */
+const PROTECTED_FILES: readonly RegExp[] = [
+  // 依存の定義と lock
+  /^(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?|pyproject\.toml|uv\.lock|poetry\.lock|pdm\.lock|Pipfile(\.lock)?|requirements[\w.-]*\.txt|setup\.py|setup\.cfg)$/,
+  // 実行環境の版
+  /^(\.nvmrc|\.node-version|\.python-version|\.tool-versions)$/,
+  // チェックと E2E の道具の設定
+  /^(tsconfig[\w.-]*\.json|biome\.jsonc?|\.eslintrc(\.[\w]+)?|eslint\.config\.[cm]?[jt]s|\.prettierrc(\.[\w]+)?|prettier\.config\.[cm]?[jt]s|playwright\.config\.[cm]?[jt]s|cypress\.config\.[cm]?[jt]s|vitest\.config\.[cm]?[jt]s|jest\.config\.[cm]?[jt]s|ruff\.toml|\.ruff\.toml|mypy\.ini|\.mypy\.ini|pytest\.ini|tox\.ini|noxfile\.py|\.flake8|Makefile)$/,
+];
+
+/**
+ * 保護されたパスの案：E2E のテストのディレクトリ（仕様テストは作業役に書き換えさせない。architecture.md 8 章）と、
+ * 依存の定義・lock・実行環境の版・チェックと E2E の道具の設定。
+ */
+export function protectedPathsOf(view: RepoView, projectPath: string): string[] {
+  const prefix = projectPath === "." ? "" : `${projectPath}/`;
+  const dirs: string[] = [];
+  for (const dir of e2eDirs(view, projectPath)) {
+    if (!dirs.some((d) => dir.startsWith(`${d}/`))) dirs.push(dir);
+  }
+  const files = view.files
+    .filter((f) => f.startsWith(prefix) && !f.slice(prefix.length).includes("/"))
+    .map((f) => f.slice(prefix.length))
+    .filter((name) => PROTECTED_FILES.some((pattern) => pattern.test(name)))
+    .sort();
+  return [...dirs.map((d) => `${d}/`), ...files];
+}
+
+const CHECK_CATEGORIES: readonly Category[] = ["type", "lint", "format", "test"];
+
+const CATEGORY_LABELS: Readonly<Record<Category, string>> = {
+  install: "依存のインストール",
+  setup: "準備",
+  check: "check",
+  type: "型チェック",
+  lint: "lint",
+  format: "フォーマットの確認",
+  test: "テスト",
+  e2e: "E2E",
+};
+
+export function categoryLabel(category: Category): string {
+  return CATEGORY_LABELS[category];
+}
+
+/** 結果から、準備完了の条件の状況・足りないもの・設定の案を決める */
+export function assessProject(
+  project: Project,
+  discovered: ProjectCommands,
+  results: readonly CommandResult[],
+  view: RepoView,
+): ProjectReport {
+  const gaps: Gap[] = [];
+  const of = (stage: Stage) => results.filter((r) => r.stage === stage);
+  const passing = (stage: Stage) => of(stage).filter((r) => r.verdict === "pass");
+  const setup = of("setup");
+  const check = of("check");
+  const e2e = of("e2e");
+
+  if (project.stacks.length > 0 && !setup.some((r) => r.categories.includes("install"))) {
+    gaps.push({
+      kind: "install-missing",
+      message: "依存のインストールのコマンドが見つからない",
+      commands: [],
+    });
+  }
+  const setupFailed = setup.filter((r) => r.verdict !== "pass" && r.verdict !== "skipped");
+  if (setupFailed.length > 0) {
+    gaps.push({
+      kind: "setup-failed",
+      message: `setup が通らないので、check と E2E を動かしていない（${setupFailed.map((r) => `${r.command}: ${verdictLabel(r.verdict)}`).join("、")}）`,
+      commands: setupFailed.map((r) => r.command),
+    });
+  }
+  if (check.length === 0) {
+    gaps.push({ kind: "check-missing", message: "check のコマンドが見つからない", commands: [] });
+  } else if (!check.some((r) => r.categories.includes("check"))) {
+    const covered = new Set(check.flatMap((r) => r.categories));
+    const typed = project.stacks.some((s) =>
+      ["typescript", "python"].includes(s.language.name.toLowerCase()),
+    );
+    const missing = CHECK_CATEGORIES.filter((c) => !covered.has(c) && (c !== "type" || typed));
+    if (missing.length > 0) {
+      gaps.push({
+        kind: "check-category-missing",
+        message: `check に ${missing.map(categoryLabel).join("・")} が見つからない`,
+        commands: [],
+      });
+    }
+  }
+  const failing = check.filter((r) => ["fail", "timeout", "missing"].includes(r.verdict));
+  if (failing.length > 0) {
+    gaps.push({
+      kind: "check-not-passing",
+      message: `通らない check がある（${failing.map((r) => `${r.command}: ${verdictLabel(r.verdict)}`).join("、")}）`,
+      commands: failing.map((r) => r.command),
+    });
+  }
+  const flaky = results.filter((r) => r.verdict === "flaky");
+  if (flaky.length > 0) {
+    gaps.push({
+      kind: "flaky",
+      message: `不安定なコマンドがある。ゲートに入れると無人運転が詰まるので、案に入れていない（${flaky.map((r) => `${r.command}: ${r.outcomes.map((o) => verdictLabel(o)).join("→")}`).join("、")}）`,
+      commands: flaky.map((r) => r.command),
+    });
+  }
+  const e2ePassing = passing("e2e");
+  if (e2e.length === 0) {
+    gaps.push({ kind: "e2e-missing", message: "E2E のコマンドが見つからない", commands: [] });
+  } else if (e2ePassing.length === 0) {
+    gaps.push({
+      kind: "e2e-not-passing",
+      message: `通る E2E がない（${e2e.map((r) => `${r.command}: ${verdictLabel(r.verdict)}`).join("、")}）`,
+      commands: e2e.map((r) => r.command),
+    });
+  }
+  const evidence = [...new Set(e2ePassing.flatMap((r) => r.evidence))].sort();
+  if (e2ePassing.length > 0 && evidence.length === 0) {
+    gaps.push({
+      kind: "e2e-no-evidence",
+      message: "E2E が証拠（結果のファイル・スクリーンショットなど）を出力しない",
+      commands: e2ePassing.map((r) => r.command),
+    });
+  }
+  gaps.push({
+    kind: "eval-set-not-checked",
+    message: "評価セットがあるかは、まだ判定しない（#95 で形を決める）",
+    commands: [],
+  });
+
+  const config: DraftConfig = {
+    version: 1,
+    setup: passing("setup").map((r) => r.command),
+    check: { commands: passing("check").map((r) => r.command) },
+    e2e: { commands: e2ePassing.map((r) => r.command), evidence },
+    protectedPaths: protectedPathsOf(view, project.path),
+    issueLabels: ["okloom"],
+  };
+  const validation = validateConfig(JSON.parse(JSON.stringify(config)));
+  const configProblems = validation.ok ? [] : validation.problems;
+  if (configProblems.length > 0) {
+    gaps.push({
+      kind: "config-invalid",
+      message: `設定の案が設定の検証を通らない（${configProblems.join("、")}）`,
+      commands: [],
+    });
+  }
+  return {
+    path: project.path,
+    commands: results,
+    excluded: discovered.excluded,
+    notes: discovered.notes,
+    criteria: {
+      checkPasses: check.length > 0 && check.every((r) => r.verdict === "pass"),
+      e2ePasses: e2ePassing.some((r) => r.evidence.length > 0),
+      evalSet: "not-checked",
+    },
+    gaps,
+    config,
+    configProblems,
+  };
+}
+
+/** 一時的な worktree。dir はリポジトリのルートに当たるディレクトリ、rootInRepo は init をかけたディレクトリの位置 */
+export type TempWorktree = {
+  readonly dir: string;
+  readonly rootInRepo: string;
+  readonly commit: string;
+  readonly uncommittedChanges: boolean;
+  /** ログなどを置くディレクトリ（worktree の外） */
+  readonly scratch: string;
+  readonly remove: () => void;
+};
+
+function git(args: readonly string[], cwd: string): { ok: boolean; out: string; err: string } {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  return {
+    ok: result.error === undefined && result.status === 0,
+    out: (result.stdout ?? "").trim(),
+    err: (result.stderr ?? "").trim() || (result.error?.message ?? ""),
+  };
+}
+
+/** worktree を作る前に、どこに何を作るかを調べる。git のリポジトリでなければ理由を返す */
+export function inspectRepository(
+  root: string,
+):
+  | { ok: true; top: string; rootInRepo: string; commit: string; uncommittedChanges: boolean }
+  | { ok: false; reason: string } {
+  const top = git(["rev-parse", "--show-toplevel"], root);
+  if (!top.ok) {
+    return {
+      ok: false,
+      reason: `git のリポジトリではないので、一時的な worktree を作れません（${top.err}）`,
+    };
+  }
+  const commit = git(["rev-parse", "--verify", "HEAD"], root);
+  if (!commit.ok) {
+    return { ok: false, reason: "コミットがないので、一時的な worktree を作れません" };
+  }
+  const status = git(["status", "--porcelain", "--untracked-files=no"], root);
+  // パスの文字列どうしの相対パスは、Windows の短い名前（RUNNER~1）やシンボリックリンクで食い違うので、git に聞く
+  const prefix = git(["rev-parse", "--show-prefix"], root);
+  const rel = prefix.out.replace(/\/+$/, "");
+  if (!prefix.ok || rel.split("/").includes("..")) {
+    return { ok: false, reason: `リポジトリの中の位置がわかりません（${prefix.err}）` };
+  }
+  return {
+    ok: true,
+    top: top.out,
+    rootInRepo: rel === "" ? "." : rel,
+    commit: commit.out,
+    uncommittedChanges: status.ok && status.out !== "",
+  };
+}
+
+/** HEAD を一時的な worktree（OS の一時ディレクトリの下）に取り出す。remove で worktree ごと消す */
+export function createTempWorktree(root: string): TempWorktree {
+  const info = inspectRepository(root);
+  if (!info.ok) throw new Error(info.reason);
+  const scratch = mkdtempSync(join(tmpdir(), "okloom-init-"));
+  const dir = join(scratch, "worktree");
+  const added = git(["worktree", "add", "--detach", "--quiet", dir, info.commit], info.top);
+  if (!added.ok) {
+    rmSync(scratch, { recursive: true, force: true });
+    throw new Error(`一時的な worktree を作れません: ${added.err}`);
+  }
+  return {
+    dir,
+    rootInRepo: info.rootInRepo,
+    commit: info.commit,
+    uncommittedChanges: info.uncommittedChanges,
+    scratch,
+    remove: () => {
+      git(["worktree", "remove", "--force", dir], info.top);
+      rmSync(scratch, { recursive: true, force: true });
+      git(["worktree", "prune"], info.top);
+    },
+  };
+}
+
+/** シェルが自分で持っているコマンド（PATH を探さない） */
+const SHELL_BUILTINS = new Set([
+  ".",
+  ":",
+  "[",
+  "cd",
+  "echo",
+  "exit",
+  "export",
+  "false",
+  "set",
+  "source",
+  "test",
+  "true",
+  "type",
+  "if",
+  "for",
+  "call",
+  "dir",
+  "copy",
+  "del",
+  "md",
+  "mkdir",
+  "rd",
+  "rmdir",
+]);
+
+/**
+ * コマンドの先頭のプログラムが見つかるか。cmd.exe は見つからなくても終了コード 1 を返すので、動かす前に PATH
+ * （Windows は PATHEXT も）から探す。先頭の `NAME=value` は飛ばす。見つかれば null、なければプログラムの名前
+ */
+export function missingProgram(
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+): string | null {
+  const tokens = command.trim().split(/\s+/);
+  let index = 0;
+  while (index < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[index] as string)) index++;
+  const program = (tokens[index] ?? "").replace(/^["']|["']$/g, "");
+  if (program === "" || SHELL_BUILTINS.has(program.toLowerCase()) || /[$%`(]/.test(program)) {
+    return null;
+  }
+  const windows = process.platform === "win32";
+  const extensions = windows
+    ? [
+        "",
+        ...(env.PATHEXT ?? env.Pathext ?? ".COM;.EXE;.BAT;.CMD").split(";").filter((e) => e !== ""),
+      ]
+    : [""];
+  const found = (base: string): boolean =>
+    extensions.some((ext) => {
+      try {
+        return statSync(`${base}${ext}`).isFile();
+      } catch {
+        return false;
+      }
+    });
+  if (/[\\/]/.test(program)) return found(join(cwd, program)) || found(program) ? null : program;
+  const pathValue = env.PATH ?? env.Path ?? "";
+  const dirs = pathValue.split(windows ? ";" : ":").filter((d) => d !== "");
+  if (windows) dirs.unshift(cwd);
+  return dirs.some((dir) => found(join(dir, program))) ? null : program;
+}
+
+/** 本物のコマンドを shell で動かす。ログは logDir に書く */
+export function shellExecutor(logDir: string): Executor {
+  mkdirSync(logDir, { recursive: true });
+  const { NODE_TEST_CONTEXT: _, OKLOOM_RUN_ID: __, ...env } = process.env;
+  const encoding = systemFallbackEncoding();
+  let count = 0;
+  return async (command, cwd, timeoutMs) => {
+    count++;
+    const missing = missingProgram(command, cwd, env);
+    if (missing !== null) {
+      return {
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        spawnError: `${missing} が見つからない（PATH にない）`,
+        durationMs: 0,
+        outputTail: "",
+      };
+    }
+    const begin = Date.now();
+    const exit = await executeCommand(
+      command,
+      cwd,
+      env,
+      timeoutMs,
+      join(logDir, `${count}.log`),
+      encoding,
+    );
+    return {
+      exitCode: exit.exitCode,
+      signal: exit.signal,
+      timedOut: exit.timedOut,
+      spawnError: exit.spawnError,
+      durationMs: Date.now() - begin,
+      outputTail: exit.outputTail,
+    };
+  };
+}
+
+export function readinessFilePath(root: string): string {
+  return join(root, READINESS_FILE);
+}
+
+export function writeReadinessFile(root: string, file: ReadinessFile): void {
+  const path = readinessFilePath(root);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, `${JSON.stringify(file, null, 2)}\n`);
+}
+
+type Result<T> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly reason: string };
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * JSON として読んだ値を、`.okloom/readiness.json` の形として確かめる。後の段が頼る項目
+ * （版・場所・プロジェクトごとの path・commands・criteria・gaps・config・configProblems）を見る。
+ */
+export function parseReadinessFile(value: unknown): Result<ReadinessFile> {
+  const fail = (reason: string): Result<ReadinessFile> => ({ ok: false, reason });
+  if (!isObject(value)) return fail("(全体): オブジェクトではありません");
+  if (value.version !== READINESS_FILE_VERSION) {
+    return fail(
+      `version: ${READINESS_FILE_VERSION} ではありません（${JSON.stringify(value.version)}）`,
+    );
+  }
+  if (typeof value.generatedAt !== "string") return fail("generatedAt: 文字列ではありません");
+  if (typeof value.stackConfirmedAt !== "string") {
+    return fail("stackConfirmedAt: 文字列ではありません");
+  }
+  const location = value.location;
+  if (!isObject(location) || location.kind !== "worktree" || typeof location.commit !== "string") {
+    return fail("location: kind が worktree で commit（文字列）のあるオブジェクトではありません");
+  }
+  if (!Number.isInteger(value.runs) || !Number.isInteger(value.timeoutSeconds)) {
+    return fail("runs・timeoutSeconds: 整数ではありません");
+  }
+  if (!Array.isArray(value.projects)) return fail("projects: 配列ではありません");
+  for (const [i, project] of value.projects.entries()) {
+    const at = `projects[${i}]`;
+    if (!isObject(project) || typeof project.path !== "string") {
+      return fail(`${at}: path（文字列）がありません`);
+    }
+    for (const key of ["commands", "excluded", "notes", "gaps", "configProblems"]) {
+      if (!Array.isArray(project[key])) return fail(`${at}.${key}: 配列ではありません`);
+    }
+    const criteria = project.criteria;
+    if (
+      !isObject(criteria) ||
+      typeof criteria.checkPasses !== "boolean" ||
+      typeof criteria.e2ePasses !== "boolean"
+    ) {
+      return fail(`${at}.criteria: checkPasses と e2ePasses（真偽値）がありません`);
+    }
+    for (const [j, gap] of (project.gaps as unknown[]).entries()) {
+      if (!isObject(gap) || !GAP_KINDS.includes(gap.kind as GapKind)) {
+        return fail(`${at}.gaps[${j}].kind: ${GAP_KINDS.join("・")} のどれでもありません`);
+      }
+    }
+    if (!isObject(project.config)) return fail(`${at}.config: オブジェクトではありません`);
+  }
+  return { ok: true, value: value as ReadinessFile };
+}
+
+/** 後の段が読むための入り口 */
+export function readReadinessFile(root: string): Result<ReadinessFile> {
+  const path = readinessFilePath(root);
+  if (!existsSync(path)) {
+    return {
+      ok: false,
+      reason: `${READINESS_FILE} がありません（okloom init --commands --run で作る）`,
+    };
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `${READINESS_FILE} を JSON として読めません: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  const parsed = parseReadinessFile(json);
+  return parsed.ok
+    ? parsed
+    : { ok: false, reason: `${READINESS_FILE} の形が違います: ${parsed.reason}` };
+}

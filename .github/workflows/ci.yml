@@ -62,14 +62,16 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: npm run e2e
       # 検証ゲートを本物のサンプルにかけ、通る場合と落ちる場合を確かめる（docs/decisions.md「M1 #23」）
-      - name: gate (packages/cli/src/gate.samples.e2e.test.ts)
+      # okloom init のコマンドの発見と実行を本物のサンプルにかけ、案が手で書いた設定と同じになるかを確かめる（docs/decisions.md「M3 #91」）
+      - name: gate and init (packages/cli/src/gate.samples.e2e.test.ts, init.samples.e2e.test.ts)
         working-directory: .
         env:
           OKLOOM_GATE_SAMPLES: web-ts
+          OKLOOM_INIT_SAMPLES: web-ts
         run: |
           npm ci
           npm run build
-          node --test packages/cli/src/gate.samples.e2e.test.ts
+          node --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
 
   example-cli-py:
     name: examples/cli-py (check, E2E)
@@ -104,11 +106,13 @@ jobs:
         with:
           node-version: "26.x"
           check-latest: true
-      - name: gate (packages/cli/src/gate.samples.e2e.test.ts)
+      # okloom init のコマンドの発見と実行を本物のサンプルにかけ、案が手で書いた設定と同じになるかを確かめる（docs/decisions.md「M3 #91」）
+      - name: gate and init (packages/cli/src/gate.samples.e2e.test.ts, init.samples.e2e.test.ts)
         working-directory: .
         env:
           OKLOOM_GATE_SAMPLES: cli-py
+          OKLOOM_INIT_SAMPLES: cli-py
         run: |
           npm ci
           npm run build
-          node --test packages/cli/src/gate.samples.e2e.test.ts
+          node --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts

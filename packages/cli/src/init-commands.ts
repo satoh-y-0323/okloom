@@ -1,0 +1,195 @@
+/**
+ * `okloom init --commands`：確定したスタックから setup・check・E2E のコマンドを見つけ（command-discovery.ts）、
+ * どこで何を何回動かすかを示す。`--run` を付けたときだけ、一時的な git worktree で動かして
+ * 準備の状況を報告し、`.okloom/readiness.json` に書く（readiness.ts。docs/decisions.md「M3 #91」）。
+ */
+import { isAbsolute, join, relative } from "node:path";
+import type { Output } from "./cli.ts";
+import {
+  type Candidate,
+  discoverCommands,
+  type ProjectCommands,
+  sourceText,
+} from "./command-discovery.ts";
+import {
+  assessProject,
+  createTempWorktree,
+  type Executor,
+  inspectRepository,
+  type ProjectReport,
+  READINESS_FILE,
+  READINESS_FILE_VERSION,
+  type ReadinessFile,
+  runProject,
+  shellExecutor,
+  verdictLabel,
+  writeReadinessFile,
+} from "./readiness.ts";
+import { readStackFile, STACK_FILE } from "./stack.ts";
+import { repoViewOf } from "./stack-detect.ts";
+
+export type CommandsOptions = {
+  readonly root: string;
+  readonly run: boolean;
+  readonly runs: number;
+  readonly timeoutSeconds: number;
+  readonly json: boolean;
+  readonly now: () => Date;
+  /** テストでコマンドの実行を差し替える。既定は shell で動かす */
+  readonly executor?: (logDir: string) => Executor;
+};
+
+function candidateLines(candidate: Candidate, runs: number): string[] {
+  const times = candidate.stage === "setup" ? "" : `  ×${runs}`;
+  const lines = [`  ${candidate.stage.padEnd(5)}  ${candidate.command}${times}`];
+  lines.push(`         根拠: ${sourceText(candidate.sources)}`);
+  if (candidate.note !== null) lines.push(`         変えたところ: ${candidate.note}`);
+  return lines;
+}
+
+/** 動かす前に示す計画 */
+export function formatPlan(
+  projects: readonly ProjectCommands[],
+  location: { commit: string; uncommittedChanges: boolean },
+  runs: number,
+  timeoutSeconds: number,
+): string {
+  const lines = [
+    `動かす場所: 一時的な git worktree（OS の一時ディレクトリの下）。コミット ${location.commit.slice(0, 12)} を取り出し、終わったら消す`,
+    "  手元の作業ツリー（node_modules・.venv などを含む）は変えない。書くのは報告の .okloom/readiness.json だけ",
+    location.uncommittedChanges
+      ? "  手元にコミットしていない変更があるが、worktree には入らない"
+      : "  手元にコミットしていない変更はない",
+    "  依存のキャッシュ（npm・uv など）や E2E のブラウザなど、マシン全体の置き場所には書くことがある",
+    `回数: setup は 1 回ずつ、check と E2E は ${runs} 回ずつ（結果が変われば不安定）。時間の上限は 1 回 ${timeoutSeconds} 秒`,
+    "",
+  ];
+  for (const project of projects) {
+    lines.push(`プロジェクト ${project.path}`);
+    if (project.candidates.length === 0) lines.push("  動かすコマンドが見つからない");
+    for (const candidate of project.candidates) lines.push(...candidateLines(candidate, runs));
+    for (const excluded of project.excluded) {
+      lines.push(`  使わない: ${excluded.command}（${excluded.reason}）`);
+      lines.push(`         根拠: ${sourceText(excluded.sources)}`);
+    }
+    for (const note of project.notes) lines.push(`  メモ: ${note}`);
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+/** 動かした結果 */
+export function formatReport(report: ReadinessFile): string {
+  const lines: string[] = [];
+  for (const project of report.projects) {
+    lines.push(`プロジェクト ${project.path}`);
+    for (const result of project.commands) {
+      const detail =
+        result.reason !== null
+          ? `（${result.reason}）`
+          : result.verdict === "flaky"
+            ? `（${result.outcomes.map(verdictLabel).join("→")}）`
+            : "";
+      lines.push(
+        `  ${result.stage.padEnd(5)}  ${verdictLabel(result.verdict)}  ${result.command}${detail}`,
+      );
+      if (result.evidence.length > 0)
+        lines.push(`         作ったファイル: ${result.evidence.join(", ")}`);
+    }
+    lines.push(
+      `  準備完了の条件: チェックが通る ${project.criteria.checkPasses ? "○" : "×"} / E2E が 1 本以上通る ${project.criteria.e2ePasses ? "○" : "×"} / 評価セット 未判定`,
+    );
+    const gaps = project.gaps.filter((g) => g.kind !== "eval-set-not-checked");
+    if (gaps.length > 0) {
+      lines.push("  足りないもの:");
+      for (const gap of gaps) lines.push(`    - ${gap.message}`);
+    }
+    lines.push(
+      `  設定の案（${project.path === "." ? "" : `${project.path}/`}.okloom/config.json）${project.configProblems.length === 0 ? "：設定の検証を通る" : "：設定の検証を通らない"}`,
+    );
+    for (const line of JSON.stringify(project.config, null, 2).split("\n"))
+      lines.push(`    ${line}`);
+    lines.push("");
+  }
+  return lines.join("\n");
+}
+
+export async function commandsCommand(options: CommandsOptions, output: Output): Promise<number> {
+  const stack = readStackFile(options.root);
+  if (!stack.ok) {
+    output.stderr(`okloom init: ${stack.reason}\n`);
+    return 1;
+  }
+  if (stack.value.confirmedAt === null) {
+    output.stderr(
+      `okloom init: ${STACK_FILE} がまだ確定していません。直して okloom init --confirm で確定してから --commands を使ってください\n`,
+    );
+    return 1;
+  }
+  const info = inspectRepository(options.root);
+  if (!info.ok) {
+    output.stderr(`okloom init: ${info.reason}\n`);
+    return 1;
+  }
+  const view = repoViewOf(options.root);
+  const discovered = discoverCommands(view, stack.value);
+  const say = options.json ? output.stderr : output.stdout;
+  say(formatPlan(discovered, info, options.runs, options.timeoutSeconds));
+  if (!options.run) {
+    if (options.json) output.stdout(`${JSON.stringify(discovered, null, 2)}\n`);
+    say("まだ何も動かしていません。この計画で動かすなら、同じ指定に --run を付けてください。\n");
+    return 0;
+  }
+
+  let worktree: ReturnType<typeof createTempWorktree>;
+  try {
+    worktree = createTempWorktree(options.root);
+  } catch (error) {
+    output.stderr(`okloom init: ${error instanceof Error ? error.message : String(error)}\n`);
+    return 1;
+  }
+  const projects: ProjectReport[] = [];
+  try {
+    say(`worktree: ${worktree.dir}\n`);
+    const execute = (options.executor ?? shellExecutor)(join(worktree.scratch, "logs"));
+    for (const [index, project] of stack.value.projects.entries()) {
+      const found = discovered[index] as ProjectCommands;
+      const projectAbs = join(worktree.dir, worktree.rootInRepo, project.path);
+      // 手元のチェックアウトで動かさないよう、worktree の中であることを確かめてから動かす
+      const inside = relative(worktree.dir, projectAbs);
+      if (inside.startsWith("..") || isAbsolute(inside)) {
+        output.stderr(
+          `okloom init: 動かす場所（${projectAbs}）が一時的な worktree の外なので、動かしません\n`,
+        );
+        return 1;
+      }
+      const results = await runProject(found, projectAbs, {
+        runs: options.runs,
+        timeoutMs: options.timeoutSeconds * 1000,
+        execute,
+        progress: say,
+      });
+      projects.push(assessProject(project, found, results, view));
+    }
+  } finally {
+    worktree.remove();
+  }
+  const report: ReadinessFile = {
+    version: READINESS_FILE_VERSION,
+    generatedAt: options.now().toISOString(),
+    stackConfirmedAt: stack.value.confirmedAt,
+    location: {
+      kind: "worktree",
+      commit: worktree.commit,
+      uncommittedChanges: worktree.uncommittedChanges,
+    },
+    runs: options.runs,
+    timeoutSeconds: options.timeoutSeconds,
+    projects,
+  };
+  writeReadinessFile(options.root, report);
+  say(`\n${formatReport(report)}`);
+  if (options.json) output.stdout(`${JSON.stringify(report, null, 2)}\n`);
+  say(`${READINESS_FILE} に書きました。worktree は消しました。\n`);
+  return 0;
+}

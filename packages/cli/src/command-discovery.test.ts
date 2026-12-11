@@ -1,0 +1,319 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  classify,
+  discoverCommands,
+  discoverProject,
+  parseWorkflow,
+  readmeCommands,
+} from "./command-discovery.ts";
+import type { Project, Stack, StackFile, Value } from "./stack.ts";
+import { detectStacks, type RepoView, repoViewOf } from "./stack-detect.ts";
+
+const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+
+function viewOf(files: Record<string, string>): RepoView {
+  return { files: Object.keys(files).sort(), read: (path) => files[path] ?? null };
+}
+
+const detected = (value: string): Value => ({ status: "detected", value, evidence: [] });
+const unknown: Value = { status: "unknown" };
+
+function stack(ecosystem: "node" | "python", pm: string | null, tools: string[] = []): Stack {
+  return {
+    ecosystem,
+    runtime: null,
+    language: {
+      name: ecosystem === "node" ? "typescript" : "python",
+      version: unknown,
+      evidence: [],
+    },
+    packageManager: { name: pm === null ? unknown : detected(pm), version: unknown },
+    frameworks: [],
+    tools: tools.map((name) => ({ name, version: unknown, evidence: [] })),
+  };
+}
+
+function project(path: string, stacks: Stack[]): Project {
+  return { path, stacks, databases: [], workspaces: [], unsupported: [] };
+}
+
+test("classify：コマンドの文と名前から受け持つものを決める", () => {
+  const cases: [string, string | null, ReturnType<typeof classify>][] = [
+    ["npm ci", null, ["install"]],
+    ["uv sync --locked", null, ["install"]],
+    ["yarn", null, ["install"]],
+    ["yarn test", null, ["test"]],
+    ["playwright install chromium", "e2e:install", ["setup"]],
+    ["npm run e2e:install", null, ["setup"]],
+    ["playwright test --project=e2e", "e2e", ["e2e"]],
+    ["uv run pytest tests/e2e", null, ["e2e"]],
+    ["tsc -p tsconfig.json", "typecheck", ["type"]],
+    ["biome check .", "lint", ["lint", "format"]],
+    ["biome check --write .", "format", "rewrites"],
+    ["uv run ruff format", null, "rewrites"],
+    ["uv run ruff format --check", null, ["format"]],
+    ["eslint . --fix", null, "rewrites"],
+    ["prettier --check .", null, ["format"]],
+    ["uv run mypy", null, ["type"]],
+    ['node --test "src/**/*.test.ts"', "test", ["test"]],
+    ["node scripts/all.cjs", "check", ["check"]],
+    ["node src/server.ts", "start", []],
+    ["uv python install 3.14.11", null, []],
+  ];
+  for (const [text, name, expected] of cases) {
+    assert.deepEqual(classify(text, name), expected, `${text}（${name}）`);
+  }
+});
+
+test("parseWorkflow：working-directory の効く順と、ブロックの run・続きの行・式を含む行", () => {
+  const text = `name: CI
+on: push
+defaults:
+  run:
+    working-directory: app
+jobs:
+  first:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v1
+      - run: npm ci
+      - name: build
+        run: |
+          npm run build \\
+            --if-present
+          # コメント
+          echo \${{ github.sha }}
+          npm test
+  second:
+    defaults:
+      run:
+        working-directory: ./services/api/
+    steps:
+      - run: "uv sync --locked"
+      - working-directory: .
+        run: make check # 末尾のコメント
+      - name: lint
+        run: uv run ruff check
+`;
+  assert.deepEqual(
+    parseWorkflow("ci.yml", text).map((c) => [c.dir, c.command, c.detail]),
+    [
+      ["app", "npm ci", "jobs.first の run（行 11）"],
+      ["app", "npm run build --if-present", "jobs.first の run（行 14）"],
+      ["app", "npm test", "jobs.first の run（行 18）"],
+      ["services/api", "uv sync --locked", "jobs.second の run（行 24）"],
+      [".", "make check", "jobs.second の run（行 26）"],
+      ["services/api", "uv run ruff check", "jobs.second の run（行 28）"],
+    ],
+  );
+});
+
+test("readmeCommands：シェルのコードブロックとインラインのコードから、知っている道具のものだけを拾う", () => {
+  const text = [
+    "# app",
+    "```sh",
+    "$ npm ci",
+    "npm start          # http://localhost:3000",
+    "echo hello",
+    "```",
+    "```json",
+    '{"npm": "run"}',
+    "```",
+    "| lint | `uv run ruff check` |",
+    "見出しは `README.md` に書く。`make test` も使える",
+  ].join("\n");
+  assert.deepEqual(readmeCommands(text), [
+    { command: "npm ci", line: 3 },
+    { command: "npm start", line: 4 },
+    { command: "uv run ruff check", line: 10 },
+    { command: "make test", line: 11 },
+  ]);
+});
+
+test("package.json の scripts：集約に呼ばれる script は集約に任せ、書き換えるものは外す", () => {
+  const view = viewOf({
+    "package.json": JSON.stringify({
+      scripts: {
+        check: "npm run typecheck && npm run lint && npm test",
+        typecheck: "tsc --noEmit",
+        lint: "eslint .",
+        test: "vitest run",
+        "test:e2e": "playwright test",
+        format: "prettier --write .",
+        pretest: "node prep.js",
+        start: "node server.js",
+      },
+    }),
+    "pnpm-lock.yaml": "",
+  });
+  const result = discoverProject(view, project(".", [stack("node", "pnpm")]), []);
+  assert.deepEqual(
+    result.candidates.map((c) => [c.stage, c.command, c.categories]),
+    [
+      ["setup", "pnpm install --frozen-lockfile", ["install"]],
+      ["check", "pnpm run check", ["type", "lint", "test"]],
+      ["e2e", "pnpm run test:e2e", ["e2e"]],
+    ],
+  );
+  assert.deepEqual(
+    result.excluded.map((e) => e.command),
+    ["pnpm run format"],
+  );
+});
+
+test("Makefile：前提とレシピから集約を見分け、場所の優先で CI と README の同じ種類を使わない", () => {
+  const view = viewOf({
+    "pyproject.toml": "",
+    Makefile: [
+      ".PHONY: check lint test",
+      "check: lint test",
+      "lint:",
+      "\truff check .",
+      "test:",
+      "\t@pytest -q",
+      "fmt:",
+      "\truff format .",
+      "e2e:",
+      "\tpytest tests/e2e --junitxml=out/junit.xml",
+    ].join("\n"),
+    "README.md": "`pip install -r requirements.txt` と `pytest -x`",
+  });
+  const result = discoverProject(view, project(".", [stack("python", "pip", ["pytest"])]), [
+    { command: "pytest", dir: ".", file: "ci.yml", detail: "jobs.a の run（行 1）" },
+  ]);
+  assert.deepEqual(
+    result.candidates.map((c) => [c.stage, c.command]),
+    [
+      ["check", "make check"],
+      ["e2e", "make e2e"],
+    ],
+  );
+  assert.deepEqual(
+    result.excluded.map((e) => [e.command, e.reason.split(/[、，（]/)[0]]),
+    [
+      ["make fmt", "ファイルを書き換えるので"],
+      ["pip install -r requirements.txt", "プロジェクトの外"],
+      ["pytest", "同じ種類"],
+      ["pytest -x", "同じ種類"],
+    ],
+  );
+  assert.match(result.notes.join("\n"), /pip で、Okloom が依存のインストールのコマンドを知らない/);
+});
+
+test("スタックだけのとき：Python の道具の既定のコマンドと、E2E のディレクトリの分け方", () => {
+  const view = viewOf({
+    "pyproject.toml": "",
+    "poetry.lock": "",
+    "tests/unit/test_a.py": "",
+    "tests/e2e/test_b.py": "",
+  });
+  const result = discoverProject(
+    view,
+    project(".", [stack("python", "poetry", ["ruff", "mypy", "pytest"])]),
+    [],
+  );
+  assert.deepEqual(
+    result.candidates.map((c) => [c.stage, c.command, c.note]),
+    [
+      ["setup", "poetry install", null],
+      ["check", "poetry run ruff check", null],
+      ["check", "poetry run ruff format --check", null],
+      ["check", "poetry run mypy .", null],
+      ["check", "poetry run pytest --ignore=tests/e2e", null],
+      [
+        "e2e",
+        "poetry run pytest tests/e2e --junitxml=e2e-results/junit.xml",
+        "E2E の証拠を残すため、--junitxml=e2e-results/junit.xml を足した",
+      ],
+    ],
+  );
+  const unknownPm = discoverProject(view, project(".", [stack("python", null)]), []);
+  assert.deepEqual(unknownPm.candidates, []);
+  assert.match(unknownPm.notes.join(""), /パッケージマネージャが決まっていない/);
+});
+
+test("このリポジトリ：examples の 2 つの候補が、手で書いた設定の setup・check・e2e と同じになる", () => {
+  const view = repoViewOf(repoRoot);
+  const stackFile: StackFile = {
+    version: 1,
+    detectedAt: "2026-12-11T00:00:00.000Z",
+    confirmedAt: "2026-12-11T00:00:00.000Z",
+    projects: detectStacks(view).projects,
+    warnings: [],
+  };
+  const found = discoverCommands(view, stackFile);
+  const commandsOf = (path: string) => {
+    const entry = found.find((p) => p.path === path);
+    assert.ok(entry, path);
+    const of = (stage: string) =>
+      entry.candidates.filter((c) => c.stage === stage).map((c) => c.command);
+    return { setup: of("setup"), check: of("check"), e2e: of("e2e") };
+  };
+  assert.deepEqual(commandsOf("examples/web-ts"), {
+    setup: ["npm ci", "npm run e2e:install"],
+    check: ["npm run check"],
+    e2e: ["npm run e2e", "npm run screenshot"],
+  });
+  assert.deepEqual(commandsOf("examples/cli-py"), {
+    setup: ["uv sync --locked"],
+    check: [
+      "uv run ruff check",
+      "uv run ruff format --check",
+      "uv run mypy",
+      "uv run pytest tests/unit",
+    ],
+    e2e: ["uv run pytest tests/e2e --junitxml=e2e-results/junit.xml"],
+  });
+  assert.deepEqual(commandsOf("."), {
+    setup: ["npm ci"],
+    check: ["npm run check"],
+    e2e: ["npm run e2e"],
+  });
+  const webTs = found.find((p) => p.path === "examples/web-ts");
+  assert.deepEqual(
+    webTs?.excluded.map((e) => e.command),
+    ["npm run format", "npx playwright install --with-deps chromium"],
+  );
+});
+
+test("README だけのとき：依存のインストールは 1 つにし、E2E まで動かす check は外す", () => {
+  const view = viewOf({
+    "pyproject.toml": "",
+    "uv.lock": "",
+    "tests/e2e/test_cli.py": "",
+    "README.md": [
+      "```sh",
+      "uv sync --locked",
+      "uv run pytest tests/unit",
+      "uv run pytest tests/e2e",
+      "uv run pytest",
+      "```",
+      "`uv sync` で入る",
+    ].join("\n"),
+  });
+  const result = discoverProject(view, project(".", [stack("python", "uv", ["pytest"])]), []);
+  assert.deepEqual(
+    result.candidates.map((c) => [c.stage, c.command]),
+    [
+      ["setup", "uv sync --locked"],
+      ["check", "uv run pytest tests/unit"],
+      ["e2e", "uv run pytest tests/e2e --junitxml=e2e-results/junit.xml"],
+    ],
+  );
+  assert.deepEqual(
+    result.excluded.map((e) => [e.command, e.reason]),
+    [
+      ["uv sync", "依存のインストールは 1 つにする（uv sync --locked を使う）"],
+      [
+        "uv run pytest",
+        "E2E（uv run pytest tests/e2e --junitxml=e2e-results/junit.xml）まで動かすので、check に入れない",
+      ],
+      [
+        "uv run pytest --ignore=tests/e2e",
+        "同じ種類（test）のコマンドを優先の高い場所（readme）で見つけたので使わない",
+      ],
+    ],
+  );
+});
