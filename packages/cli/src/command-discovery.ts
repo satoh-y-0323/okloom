@@ -35,7 +35,14 @@ export type Category = (typeof CATEGORIES)[number];
 export type Stage = "setup" | "check" | "e2e";
 
 /** 見つけた場所の種類。数の小さいほうを優先する */
-export const SOURCE_RANKS = { scripts: 0, makefile: 0, ci: 1, readme: 2, stack: 3 } as const;
+export const SOURCE_RANKS = {
+  scripts: 0,
+  makefile: 0,
+  ci: 1,
+  readme: 2,
+  stack: 3,
+  baseline: 4,
+} as const;
 export type SourceKind = keyof typeof SOURCE_RANKS;
 
 export type Source = Evidence & { readonly kind: SourceKind };

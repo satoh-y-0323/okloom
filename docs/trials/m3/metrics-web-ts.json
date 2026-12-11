@@ -1,0 +1,123 @@
+{
+  "version": 1,
+  "generatedAt": "2026-12-11T05:02:28.518Z",
+  "period": {
+    "since": "2026-12-11T04:40:00.000Z",
+    "until": null
+  },
+  "runs": {
+    "total": 1,
+    "byStatus": {
+      "running": 0,
+      "pr_created": 1,
+      "needs_human": 0,
+      "returned": 0,
+      "failed": 0
+    },
+    "retries": 0,
+    "quarantined": 0
+  },
+  "issues": {
+    "total": 1,
+    "outcomes": {
+      "auto_merged": 0,
+      "human_merged": 0,
+      "escalated": 1,
+      "rejected": 0,
+      "failed": 0,
+      "in_progress": 0
+    },
+    "costUsd": {
+      "count": 1,
+      "total": 0.9213522000000001,
+      "mean": 0.9213522000000001,
+      "median": 0.9213522000000001,
+      "max": 0.9213522000000001
+    },
+    "durationSeconds": {
+      "count": 1,
+      "total": 109,
+      "mean": 109,
+      "median": 109,
+      "max": 109
+    },
+    "attempts": {
+      "count": 1,
+      "total": 1,
+      "mean": 1,
+      "median": 1,
+      "max": 1
+    }
+  },
+  "pullRequests": {
+    "total": 1,
+    "reverts": {
+      "all": {
+        "merged": 0,
+        "reverted": 0,
+        "rate": null
+      },
+      "okloom": {
+        "merged": 0,
+        "reverted": 0,
+        "rate": null
+      },
+      "human": {
+        "merged": 0,
+        "reverted": 0,
+        "rate": null
+      }
+    },
+    "decisionSeconds": {
+      "okloom": {
+        "count": 0,
+        "total": null,
+        "mean": null,
+        "median": null,
+        "max": null
+      },
+      "human": {
+        "count": 0,
+        "total": null,
+        "mean": null,
+        "median": null,
+        "max": null
+      },
+      "pending": {
+        "count": 1,
+        "total": 185,
+        "mean": 185,
+        "median": 185,
+        "max": 185
+      }
+    }
+  },
+  "perIssue": [
+    {
+      "issue": 2,
+      "title": "タスクを JSON ファイルに保存し、再起動しても残るようにする",
+      "url": "https://github.com/satoh-y-0323/okloom-trial-web-ts/issues/2",
+      "outcome": "escalated",
+      "runs": 1,
+      "attempts": 1,
+      "costUsd": 0.9213522000000001,
+      "durationSeconds": 109,
+      "pullRequests": ["https://github.com/satoh-y-0323/okloom-trial-web-ts/pull/3"]
+    }
+  ],
+  "perPullRequest": [
+    {
+      "url": "https://github.com/satoh-y-0323/okloom-trial-web-ts/pull/3",
+      "number": 3,
+      "issue": 2,
+      "runId": "20261211T045738Z-8c5ec5",
+      "state": "OPEN",
+      "decidedBy": null,
+      "createdAt": "2026-12-11T04:59:24Z",
+      "decidedAt": null,
+      "waitSeconds": 185,
+      "mergeCommit": null,
+      "revert": null
+    }
+  ]
+}

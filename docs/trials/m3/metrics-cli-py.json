@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "generatedAt": "2026-12-11T05:02:29.740Z",
+  "period": {
+    "since": "2026-12-11T04:40:00.000Z",
+    "until": null
+  },
+  "runs": {
+    "total": 1,
+    "byStatus": {
+      "running": 0,
+      "pr_created": 0,
+      "needs_human": 1,
+      "returned": 0,
+      "failed": 0
+    },
+    "retries": 0,
+    "quarantined": 0
+  },
+  "issues": {
+    "total": 1,
+    "outcomes": {
+      "auto_merged": 0,
+      "human_merged": 0,
+      "escalated": 1,
+      "rejected": 0,
+      "failed": 0,
+      "in_progress": 0
+    },
+    "costUsd": {
+      "count": 1,
+      "total": 1.4227486000000003,
+      "mean": 1.4227486000000003,
+      "median": 1.4227486000000003,
+      "max": 1.4227486000000003
+    },
+    "durationSeconds": {
+      "count": 1,
+      "total": 254,
+      "mean": 254,
+      "median": 254,
+      "max": 254
+    },
+    "attempts": {
+      "count": 1,
+      "total": 3,
+      "mean": 3,
+      "median": 3,
+      "max": 3
+    }
+  },
+  "pullRequests": {
+    "total": 0,
+    "reverts": {
+      "all": {
+        "merged": 0,
+        "reverted": 0,
+        "rate": null
+      },
+      "okloom": {
+        "merged": 0,
+        "reverted": 0,
+        "rate": null
+      },
+      "human": {
+        "merged": 0,
+        "reverted": 0,
+        "rate": null
+      }
+    },
+    "decisionSeconds": {
+      "okloom": {
+        "count": 0,
+        "total": null,
+        "mean": null,
+        "median": null,
+        "max": null
+      },
+      "human": {
+        "count": 0,
+        "total": null,
+        "mean": null,
+        "median": null,
+        "max": null
+      },
+      "pending": {
+        "count": 0,
+        "total": null,
+        "mean": null,
+        "median": null,
+        "max": null
+      }
+    }
+  },
+  "perIssue": [
+    {
+      "issue": 2,
+      "title": "csvsum に --where COL=VALUE を足して、行を絞り込んでから集計する",
+      "url": "https://github.com/satoh-y-0323/okloom-trial-cli-py/issues/2",
+      "outcome": "escalated",
+      "runs": 1,
+      "attempts": 3,
+      "costUsd": 1.4227486000000003,
+      "durationSeconds": 254,
+      "pullRequests": []
+    }
+  ],
+  "perPullRequest": []
+}

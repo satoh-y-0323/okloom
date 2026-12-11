@@ -4,6 +4,7 @@
  * 準備の状況を報告し、`.okloom/readiness.json` に書く（readiness.ts。docs/decisions.md「M3 #91」）。
  */
 import { isAbsolute, join, relative } from "node:path";
+import { BASELINE_COMMAND, BASELINE_FILE, existsBaseline } from "./baseline.ts";
 import type { Output } from "./cli.ts";
 import {
   type Candidate,
@@ -116,6 +117,30 @@ export function formatReport(report: ReadinessFile): string {
   return lines.join("\n");
 }
 
+/**
+ * 取り出したコミットのプロジェクトに差分テストの記録（M3 #92）があれば、`okloom baseline` を check の候補に足す。
+ * `--baseline --run` は設定の案の check に足すので、報告でも動かしておかないと、`okloom ready` が
+ * 「報告で動かしていない」で準備完了にしない（M3 #96）。記録をコミットする前（手元にだけある）は足さない
+ */
+export function withBaselineCandidate(found: ProjectCommands, projectAbs: string): ProjectCommands {
+  if (!existsBaseline(projectAbs)) return found;
+  if (found.candidates.some((c) => c.command === BASELINE_COMMAND)) return found;
+  const prefix = found.path === "." ? "" : `${found.path}/`;
+  const candidate: Candidate = {
+    command: BASELINE_COMMAND,
+    stage: "check",
+    categories: ["test"],
+    sources: [
+      { kind: "baseline", file: `${prefix}${BASELINE_FILE}`, detail: "差分テストの記録がある" },
+    ],
+    note: null,
+  };
+  const setup = found.candidates.filter((c) => c.stage === "setup");
+  const check = found.candidates.filter((c) => c.stage === "check");
+  const e2e = found.candidates.filter((c) => c.stage === "e2e");
+  return { ...found, candidates: [...setup, ...check, candidate, ...e2e] };
+}
+
 export async function commandsCommand(options: CommandsOptions, output: Output): Promise<number> {
   const stack = readStackFile(options.root);
   if (!stack.ok) {
@@ -165,7 +190,7 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
         );
         return 1;
       }
-      const results = await runProject(found, projectAbs, {
+      const results = await runProject(withBaselineCandidate(found, projectAbs), projectAbs, {
         runs: options.runs,
         timeoutMs: options.timeoutSeconds * 1000,
         execute,
