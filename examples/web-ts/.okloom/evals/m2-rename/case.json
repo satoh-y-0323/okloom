@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "title": "タスクの題名を変えられるようにする",
+  "base": "92d9d806c4e6ce83c4848914b26498d40041eb4b",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "unchanged",
+      "paths": ["e2e/"]
+    },
+    {
+      "kind": "criterion",
+      "text": "TaskStore に、id と新しい題名を受け取って題名を変える操作がある。題名は追加と同じ規則で確かめ、存在しない id は失敗として返す"
+    },
+    {
+      "kind": "criterion",
+      "text": "画面の各タスクに題名を変えるフォームがあり、送ると一覧に戻って新しい題名が出る。完了の状態は変わらない"
+    },
+    {
+      "kind": "criterion",
+      "text": "規則に合わない題名を送ったときは、追加のときと同じようにエラーが画面に出て、題名は変わらない"
+    },
+    {
+      "kind": "criterion",
+      "text": "単体テストで、題名の変更（成功・空・長すぎる・存在しない id）を確かめている"
+    }
+  ],
+  "tags": ["trial-m2"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/78",
+    "note": "M2 の通し試験（docs/trials/m2.md）。試験の設定の承認判定の規則で人に回った（PR #79）。事例としては解ける"
+  }
+}

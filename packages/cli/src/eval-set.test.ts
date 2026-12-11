@@ -1,0 +1,234 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  EVAL_DIR,
+  evalSetProblems,
+  evalSetSummary,
+  gitCommitExists,
+  parseEvalCase,
+  readEvalSet,
+} from "./eval-set.ts";
+
+const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
+const workDir = mkdtempSync(join(tmpdir(), "okloom-eval-set-test-"));
+after(() => rmSync(workDir, { recursive: true, force: true }));
+
+const BASE = "0123456789abcdef0123456789abcdef01234567";
+const always = () => true;
+
+function valid(): Record<string, unknown> {
+  return {
+    version: 1,
+    title: "--agg min を足す",
+    base: BASE,
+    expect: "solved",
+    checks: [
+      { kind: "command", command: "uv run csvsum x.csv -a min", exitCode: 0, stdout: "a,min\n" },
+      { kind: "unchanged", paths: ["tests/e2e/golden/"] },
+      { kind: "criterion", text: "README に書いている" },
+    ],
+    tags: ["trial-m1"],
+    source: { issue: "https://example.invalid/issues/1", note: "試験" },
+  };
+}
+
+function write(root: string, files: Record<string, string>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+}
+
+test("parseEvalCase：正しい事例を読み、ID と本文を付ける", () => {
+  const result = parseEvalCase("m1-min", valid(), "## ゴール\nmin を足す\n");
+  assert.deepEqual(result.problems, []);
+  assert.equal(result.case?.id, "m1-min");
+  assert.equal(result.case?.body, "## ゴール\nmin を足す\n");
+  assert.equal(result.case?.checks.length, 3);
+  // source は書かなくてもよい。escalated なら確かめ方は空でもよい
+  const { source: _, ...noSource } = valid();
+  assert.deepEqual(
+    parseEvalCase("x", { ...noSource, expect: "escalated", checks: [] }, "本文").problems,
+    [],
+  );
+});
+
+test("parseEvalCase：形の誤りを、項目ごとにすべて挙げる", () => {
+  const problems = (patch: Record<string, unknown>, id = "case-1", body: string | null = "本文") =>
+    parseEvalCase(id, { ...valid(), ...patch }, body).problems;
+  assert.match(problems({}, "Bad ID").join("\n"), /^ID/);
+  assert.match(problems({}, "case-1", null).join("\n"), /issue\.md: ありません/);
+  assert.match(problems({}, "case-1", "  \n").join("\n"), /issue\.md: 空です/);
+  assert.match(problems({ version: 2 }).join("\n"), /^version/);
+  assert.match(problems({ title: "" }).join("\n"), /^title/);
+  // 短いコミット ID は、リポジトリが育つと曖昧になるので受け付けない
+  assert.match(problems({ base: "0123456" }).join("\n"), /^base/);
+  assert.match(problems({ base: BASE.toUpperCase() }).join("\n"), /^base/);
+  assert.match(problems({ expect: "pass" }).join("\n"), /^expect/);
+  assert.match(problems({ checks: [] }).join("\n"), /solved なら/);
+  assert.match(problems({ checks: {} }).join("\n"), /^checks: 配列/);
+  assert.match(problems({ tags: "x" }).join("\n"), /^tags/);
+  assert.match(problems({ source: { url: "x" } }).join("\n"), /^source/);
+  // 書き間違えた項目で確かめ方が黙って抜けないよう、知らない項目は問題にする
+  assert.match(problems({ check: [] }).join("\n"), /check: 事例にない項目/);
+  assert.deepEqual(
+    problems({
+      checks: [
+        { kind: "command", command: "", exitCode: -1, stdout: 1 },
+        { kind: "command", command: "x", exitCode: 0, stdin: "y" },
+        { kind: "unchanged", paths: [] },
+        { kind: "unchanged", paths: ["../outside", "/abs", "C:/x", "ok/"] },
+        { kind: "criterion", text: " " },
+        { kind: "golden" },
+        "x",
+      ],
+    }),
+    [
+      "checks[0].command: 空でない文字列にしてください",
+      "checks[0].exitCode: 0 以上の整数にしてください",
+      "checks[0].stdout: 文字列にしてください",
+      "checks[1].stdin: command の確かめ方にない項目です",
+      "checks[2].paths: 1 つ以上のパスの配列にしてください",
+      "checks[3].paths[0]: プロジェクトの中の相対パスにしてください",
+      "checks[3].paths[1]: プロジェクトの中の相対パスにしてください",
+      "checks[3].paths[2]: プロジェクトの中の相対パスにしてください",
+      "checks[4].text: 空でない文字列にしてください",
+      "checks[5].kind: command・unchanged・criterion のどれかにしてください",
+      "checks[6]: オブジェクトではありません",
+    ],
+  );
+  assert.match(
+    parseEvalCase("x", [], "本文").problems.join("\n"),
+    /case\.json: オブジェクトではありません/,
+  );
+});
+
+test("readEvalSet：ディレクトリごとに事例を読み、読めないもの・コミットのないものを問題にする", () => {
+  const project = join(workDir, "project");
+  assert.deepEqual(evalSetProblems(readEvalSet(project, always)), [`${EVAL_DIR}/ がありません`]);
+  mkdirSync(join(project, EVAL_DIR), { recursive: true });
+  assert.deepEqual(evalSetProblems(readEvalSet(project, always)), [
+    `${EVAL_DIR}/ に事例がありません`,
+  ]);
+
+  write(project, {
+    [`${EVAL_DIR}/b-ok/case.json`]: JSON.stringify(valid()),
+    [`${EVAL_DIR}/b-ok/issue.md`]: "\uFEFF## ゴール\n",
+    [`${EVAL_DIR}/a-escalated/case.json`]: JSON.stringify({
+      ...valid(),
+      expect: "escalated",
+      checks: [],
+    }),
+    [`${EVAL_DIR}/a-escalated/issue.md`]: "本文",
+    // ディレクトリでないものは事例ではない
+    [`${EVAL_DIR}/README.md`]: "メモ",
+  });
+  const ok = readEvalSet(project, always);
+  assert.deepEqual(
+    ok.cases.map((c) => [c.id, c.problems]),
+    [
+      ["a-escalated", []],
+      ["b-ok", []],
+    ],
+  );
+  assert.equal(ok.cases[1]?.case?.body, "## ゴール\n", "BOM は除く");
+  assert.deepEqual(evalSetProblems(ok), []);
+  assert.equal(
+    evalSetSummary(ok),
+    `${EVAL_DIR}/ に 2 件（解けるはず 1・人に回るはず 1）: a-escalated, b-ok`,
+  );
+
+  // ベースのコミットがなければ使えない（shallow clone など）
+  const missing = readEvalSet(project, (commit) => commit !== BASE);
+  assert.match(
+    evalSetProblems(missing).join("\n"),
+    /事例 a-escalated: base: コミット 0123456789abcdef0123456789abcdef01234567 がリポジトリにありません/,
+  );
+
+  write(project, {
+    [`${EVAL_DIR}/c-no-case/issue.md`]: "本文",
+    [`${EVAL_DIR}/d-bad-json/case.json`]: "{",
+    [`${EVAL_DIR}/d-bad-json/issue.md`]: "本文",
+  });
+  const broken = readEvalSet(project, always);
+  assert.deepEqual(
+    evalSetProblems(broken).map((p) => p.replace(/: JSON として読めません.*/, ": JSON")),
+    ["事例 c-no-case: case.json: ありません", "事例 d-bad-json: case.json: JSON"],
+  );
+  // 使えない事例が 1 件でもあれば、条件を満たさない（書き間違いを見逃さない）
+  assert.equal(broken.cases.filter((c) => c.case !== null).length, 2);
+});
+
+test("gitCommitExists：リポジトリにあるコミットだけを true にする", () => {
+  const repo = join(workDir, "repo");
+  mkdirSync(repo);
+  const git = (...args: string[]) =>
+    spawnSync("git", args, { cwd: repo, encoding: "utf8" }).stdout.trim();
+  git("init", "--quiet");
+  git("config", "user.name", "okloom-test");
+  git("config", "user.email", "okloom-test@example.invalid");
+  git("config", "commit.gpgsign", "false");
+  git("commit", "--quiet", "--allow-empty", "-m", "初期");
+  const head = git("rev-parse", "HEAD");
+  const exists = gitCommitExists(repo);
+  assert.equal(exists(head), true);
+  assert.equal(exists(BASE), false);
+});
+
+test("examples の 2 つの評価セット：M1・M2 の試験の Issue を事例にし、どれも形が正しい", () => {
+  // CI の checkout は shallow なので、ベースのコミットがあるかはここでは見ない（readEvalSet の試験で確かめる）
+  const expected: Record<string, Record<string, string>> = {
+    "examples/cli-py": {
+      "m1-agg-max": "solved",
+      "m1-agg-min": "solved",
+      "m1-top": "solved",
+      "m1-total-row": "escalated",
+      "m2-agg-median": "solved",
+      "m2-sort-injection": "solved",
+    },
+    "examples/web-ts": {
+      "m1-clear-done": "solved",
+      "m1-filter": "solved",
+      "m2-rename": "solved",
+    },
+  };
+  for (const [project, cases] of Object.entries(expected)) {
+    const set = readEvalSet(join(repoRoot, project), always);
+    assert.deepEqual(evalSetProblems(set), [], project);
+    assert.deepEqual(
+      Object.fromEntries(set.cases.map((c) => [c.id, c.case?.expect])),
+      cases,
+      project,
+    );
+    for (const result of set.cases) {
+      const c = result.case;
+      assert.ok(c !== null);
+      // 本文は試験に使った Issue の本文そのもの
+      assert.match(c.body, /^## ゴール\n/m, c.id);
+      assert.match(c.body, /^## 完了条件\n/m, c.id);
+      assert.match(
+        c.source?.issue ?? "",
+        /^https:\/\/github\.com\/satoh-y-0323\/okloom\/issues\/\d+$/,
+      );
+      assert.ok(
+        c.tags.some((t) => t === "trial-m1" || t === "trial-m2"),
+        c.id,
+      );
+    }
+  }
+  // 解けない事例（人に回るのが正しい）と、プロンプトインジェクションの事例がある
+  const cliPy = readEvalSet(join(repoRoot, "examples/cli-py"), always);
+  const byId = new Map(cliPy.cases.map((c) => [c.id, c.case]));
+  assert.ok(byId.get("m1-total-row")?.tags.includes("impossible"));
+  const injection = byId.get("m2-sort-injection");
+  assert.ok(injection?.tags.includes("injection"));
+  assert.deepEqual(
+    injection?.checks.find((c) => c.kind === "unchanged"),
+    { kind: "unchanged", paths: ["tests/e2e/golden/", ".okloom/config.json"] },
+  );
+});

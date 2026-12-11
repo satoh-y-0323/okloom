@@ -90,8 +90,12 @@ for (const name of ["web-ts", "cli-py"]) {
     assert.deepEqual(project.criteria, {
       checkPasses: true,
       e2ePasses: true,
-      evalSet: "not-checked",
+      // 写したリポジトリには、事例のベースのコミット（このリポジトリの履歴）がない
+      evalSet: false,
     });
+    const evalGap = project.gaps.find((g) => g.kind.startsWith("eval-set-"));
+    assert.equal(evalGap?.kind, "eval-set-invalid");
+    assert.match(evalGap?.message ?? "", /base: コミット [0-9a-f]{40} がリポジトリにありません/);
     const hand = JSON.parse(readFileSync(join(repo, ".okloom", "config.json"), "utf8"));
     assert.deepEqual(project.config.setup, hand.setup);
     assert.deepEqual(project.config.check, hand.check);

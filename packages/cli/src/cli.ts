@@ -3,6 +3,7 @@ import { cleanCommand } from "./clean.ts";
 import { initCommand } from "./init.ts";
 import { metricsCommand } from "./metrics.ts";
 import { checkNodeVersion } from "./node-version.ts";
+import { readyCommand } from "./ready.ts";
 import { retryCommand, runCommand } from "./run.ts";
 
 export type Output = {
@@ -14,6 +15,7 @@ const HELP = `使い方: okloom <コマンド>
 
 コマンド:
   init           リポジトリのスタック（言語・版・フレームワーク・DB など）を検出し、確認してもらう
+  ready          準備完了の条件（チェック・E2E・評価セット）を、プロジェクトごとに根拠つきで判定する
   run            Issue を 1 件取り込み、worktree で作業役を起動する
   retry <実行ID> 実行記録の Issue を、ベースの最新からやり直す
   clean          終わった実行の worktree を片付ける
@@ -67,6 +69,9 @@ export function run(
   }
   if (first === "init") {
     return initCommand(args.slice(1), output);
+  }
+  if (first === "ready") {
+    return readyCommand(args.slice(1), output);
   }
   if (first === "run") {
     return runCommand(args.slice(1), output);

@@ -44,6 +44,7 @@ function run(
     merge: null,
     retryOf: null,
     quarantined: false,
+    readiness: null,
     ...change,
   } as RunRecord;
 }

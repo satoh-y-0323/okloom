@@ -299,6 +299,26 @@ export type RunRecord = {
    * この項目を足す前の記録は false
    */
   readonly quarantined: boolean;
+  /**
+   * Issue を取り込む前に、ファイルだけで判定した準備完了の状況（ready.ts の judgeRunReadiness。M3 #95 で足した
+   * 項目）。準備完了でなくても止めずに進む（警告だけ）。この項目を足す前の記録は null
+   */
+  readonly readiness: ReadinessRecord | null;
+};
+
+/** 準備完了の条件 */
+export const READINESS_CRITERIA = ["check", "e2e", "evalSet"] as const;
+export type ReadinessCriterion = (typeof READINESS_CRITERIA)[number];
+
+/** run.json に残す準備完了の判定 */
+export type ReadinessRecord = {
+  readonly ready: boolean;
+  /** 材料にした `.okloom/readiness.json`（リポジトリのルートからの相対パス）。見つからなければ null */
+  readonly report: string | null;
+  /** 満たしていない条件 */
+  readonly unmet: readonly ReadinessCriterion[];
+  /** 満たしていない理由（根拠） */
+  readonly reasons: readonly string[];
 };
 
 /** 費用と時間の上限と、上限に達して止めたか（budget.ts） */
@@ -549,6 +569,27 @@ function environmentFailureOf(value: unknown, path: string): EnvironmentFailureR
   };
 }
 
+function readinessOf(value: unknown, path: string): ReadinessRecord {
+  const r = objectAt(value, path);
+  return {
+    ready: booleanAt(r, "ready", path),
+    report: nullableStringAt(r, "report", path),
+    unmet: arrayAt(r, "unmet", path).map((item, i) => {
+      if (!READINESS_CRITERIA.includes(item as ReadinessCriterion)) {
+        throw new ShapeError(
+          `${path}.unmet[${i}]: ${READINESS_CRITERIA.join("・")} のどれでもありません`,
+        );
+      }
+      return item as ReadinessCriterion;
+    }),
+    reasons: arrayAt(r, "reasons", path).map((item, i) => {
+      if (typeof item !== "string")
+        throw new ShapeError(`${path}.reasons[${i}]: 文字列ではありません`);
+      return item;
+    }),
+  };
+}
+
 function modesOf(value: unknown, path: string): VerificationModes {
   const m = objectAt(value, path);
   const modes = {} as Record<ModeTarget, Mode>;
@@ -700,6 +741,10 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
           ? null
           : environmentFailureOf(r.environmentFailure, `${p}.environmentFailure`),
       quarantined: r.quarantined === undefined ? false : booleanAt(r, "quarantined", p),
+      readiness:
+        r.readiness === undefined || r.readiness === null
+          ? null
+          : readinessOf(r.readiness, `${p}.readiness`),
     };
     if (
       record.approval !== null &&

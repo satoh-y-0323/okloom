@@ -136,7 +136,9 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
 
   // 動かす
   const run = okloom(
-    ["--root", repo, "--commands", "--run", "--runs", "2", "--timeout", "3"],
+    // 時間の上限は、test:slow（60 秒）を時間切れにしつつ、npm ci が並んで動くほかの E2E で遅くなっても
+    // 間に合う長さにする（3 秒では、npm run check の中で npm ci が時間切れになることがあった）
+    ["--root", repo, "--commands", "--run", "--runs", "2", "--timeout", "10"],
     workDir,
   );
   assert.equal(run.code, 0, `${run.stdout}\n${run.stderr}`);
@@ -171,11 +173,11 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
   assert.deepEqual(project.criteria, {
     checkPasses: false,
     e2ePasses: true,
-    evalSet: "not-checked",
+    evalSet: false,
   });
   assert.deepEqual(
     project.gaps.map((g) => g.kind),
-    ["check-not-passing", "flaky", "eval-set-not-checked"],
+    ["check-not-passing", "flaky", "eval-set-missing"],
   );
   assert.deepEqual(project.config, {
     version: 1,

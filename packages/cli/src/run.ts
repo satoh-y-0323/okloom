@@ -76,6 +76,7 @@ import {
   isEnvironmentFailureKind,
   shouldQuarantine,
 } from "./quarantine.ts";
+import { judgeRunReadiness } from "./ready.ts";
 import {
   type AttemptRecord,
   type EnvironmentFailureRecord,
@@ -432,6 +433,13 @@ async function execute(
     repoRoot,
   );
   const config = readConfigAtRef({ repoDir: repoRoot, ref: baseCommit, projectDir });
+  // 準備完了かをファイルだけで判定する。準備完了でなくても止めず、警告して run.json に残す（M3 #95）
+  const readiness = judgeRunReadiness(repoRoot, projectDir);
+  if (!readiness.ready) {
+    output.stderr(
+      `okloom run: 警告: プロジェクト ${projectDir} は準備完了ではありません（止めずに進みます。okloom ready で詳しく確かめられます）\n${readiness.reasons.map((r) => `  - ${r}\n`).join("")}`,
+    );
+  }
   // スタックの版ごとの注意点（確定した .okloom/stack.json に合うスタックパック。decisions.md M3 #93）
   const stackNotes = stackNotesAtRef({
     repoDir: repoRoot,
@@ -506,6 +514,7 @@ async function execute(
     retryOf: retry?.runId ?? null,
     environmentFailure: null,
     quarantined: false,
+    readiness,
   });
   // 時間は実行を始めたとき（run.json の startedAt）から数える（decisions.md M2 #55）
   const budget = new Budget(config.budget, Date.parse(log.record.startedAt));
