@@ -18,6 +18,7 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import type { Effort } from "./config.ts";
 import { formatTrace, type Trace, TraceCollector } from "./trace.ts";
 
 export type ClaudeOptions = {
@@ -35,6 +36,8 @@ export type ClaudeOptions = {
   readonly permissionMode?: "acceptEdits" | "auto" | "bypassPermissions" | "dontAsk" | "manual";
   /** 費用の上限（`--max-budget-usd`） */
   readonly maxBudgetUsd?: number;
+  /** effort（`--effort`）。省略時は渡さず、claude の既定になる（docs/decisions.md「M5 #165」） */
+  readonly effort?: Effort;
   /** 使える組み込みのツールを絞る（`--tools`）。エージェント定義の `tools` とは別に、起動の側で絞る */
   readonly tools?: readonly string[];
   /** 読み取りを許す追加のディレクトリ（`--add-dir`） */
@@ -180,6 +183,9 @@ export function buildArgs(options: ClaudeOptions): string[] {
   }
   if (options.maxBudgetUsd !== undefined) {
     args.push("--max-budget-usd", String(options.maxBudgetUsd));
+  }
+  if (options.effort !== undefined) {
+    args.push("--effort", options.effort);
   }
   if (options.tools !== undefined) {
     args.push("--tools", options.tools.join(","));

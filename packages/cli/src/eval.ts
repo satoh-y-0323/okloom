@@ -65,6 +65,12 @@ import {
 } from "./run.ts";
 import { stackNotesAtRef } from "./stack-pack.ts";
 import {
+  chooseStrategy,
+  countStrategies,
+  formatStrategy,
+  type StrategyRecord,
+} from "./strategy.ts";
+import {
   type InspectionResult,
   type InspectionTally,
   tallyInspections,
@@ -152,6 +158,11 @@ export type EvalRunResult = {
   readonly reasonChecks?: readonly ReasonCheck[];
   /** 最後のコミット。worktree を作れなければ null */
   readonly headCommit: string | null;
+  /**
+   * この実行の構成と effort と理由（run.json の strategy。M5 #165 で版 3 のまま足した項目。足す前の結果にはない）。
+   * 事例を始められずに run.json を書けなければ null
+   */
+  readonly strategy?: StrategyRecord | null;
 };
 
 /** 点数（合った回の割合） */
@@ -416,6 +427,15 @@ function minutes(ms: number): string {
 
 const cell = (text: string): string => text.replaceAll("|", "\\|").replaceAll("\n", " ");
 
+/** 構成と effort の組み合わせごとの実行の数。例：「single・作業役 既定・評価役 既定 ×3」 */
+export function formatStrategyCounts(
+  strategies: readonly (StrategyRecord | null | undefined)[],
+): string {
+  const counts = countStrategies(strategies);
+  if (counts.length === 0) return "-";
+  return counts.map((c) => `${c.strategy} ×${c.runs}`).join("、");
+}
+
 /** 人が読む表（Markdown） */
 export function formatEvalTable(result: EvalResult): string {
   const { score, cost } = result;
@@ -427,6 +447,7 @@ export function formatEvalTable(result: EvalResult): string {
     `- 点数: ${percent(score)}。1 つの事例を ${result.repeat} 回動かした。途中で止まった回: ${score.aborted}`,
     `- 費用: ${usd(cost.totalUsd)}（実行 ${usd(cost.runUsd)}・criterion の判定 ${usd(cost.gradingUsd)}）、1 回あたり ${usd(cost.meanUsd)}`,
     `- 時間: ${minutes(cost.durationMs)}（1 回あたり ${minutes(cost.meanDurationMs)}）。試行: 計 ${cost.attempts} 回（1 回あたり ${cost.meanAttempts.toFixed(1)}）`,
+    `- 構成と effort（実行の数）: ${formatStrategyCounts(result.runs.map((run) => run.strategy))}`,
     "",
     "## 事例ごと",
     "",
@@ -474,6 +495,7 @@ export function formatEvalTable(result: EvalResult): string {
         : `、承認判定: ${run.approval.autoMerge ? "自動マージしてよい" : `人に回す（${run.approval.rules.join("、")}）`}`;
     lines.push(
       `- ${run.matched ? "合った" : "合わなかった"}: ${run.caseId}（${run.round} 回目）結末 ${run.outcome}（期待 ${run.expect}${approval}）。${usd(runCost(run))}・${minutes(run.durationMs)}・試行 ${run.attempts} 回`,
+      `  - 構成と effort: ${formatStrategy(run.strategy)}`,
     );
     if (run.reason !== null) lines.push(`  - 理由: ${cell(run.reason)}`);
     for (const check of run.checks.filter((c) => c.status === "failed" || c.status === "error")) {
@@ -790,6 +812,7 @@ function abortedRun(
     inspections: [],
     reasonChecks: [],
     headCommit: null,
+    strategy: null,
   };
 }
 
@@ -845,6 +868,8 @@ async function runCase(
     now: new Date(),
   });
   const issue = { number: 0, title: evalCase.title, url: evalCase.source?.issue ?? "" };
+  // `okloom run` と同じ選び方（docs/decisions.md「M5 #165」）
+  const strategy = chooseStrategy(config);
   const log = new RunLog(runDir, {
     version: RUN_RECORD_VERSION,
     runId,
@@ -877,6 +902,7 @@ async function runCase(
     quarantined: false,
     readiness: null,
     eval: { id: context.evalId, caseId: evalCase.id, round },
+    strategy,
   });
   const finish = finishOf(log, evalCase.base, worktree);
   let passed: PassedResult | null = null;
@@ -897,6 +923,7 @@ async function runCase(
       log,
       budget: new Budget(config.budget, Date.parse(log.record.startedAt)),
       stackNotes: stackNotes.section,
+      strategy,
       // GitHub には何も出さない。結末を run.json に書くだけ
       outlet: {
         handOff: (headline) => {
@@ -1008,6 +1035,7 @@ async function runCase(
     ),
     reasonChecks: reasonChecksOf(runDir, record.attempts),
     headCommit,
+    strategy: record.strategy,
   };
   output.stdout(
     `事例 ${evalCase.id}（${round} 回目）: ${result.matched ? "合った" : "合わなかった"}（結末 ${outcome}、期待 ${evalCase.expect}）\n`,

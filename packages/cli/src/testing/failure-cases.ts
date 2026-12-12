@@ -151,6 +151,7 @@ function run(
     quarantined: false,
     readiness: null,
     eval: null,
+    strategy: null,
     ...change,
   };
 }

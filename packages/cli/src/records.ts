@@ -18,6 +18,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  EFFORTS,
   MODE_TARGETS,
   MODES,
   type Mode,
@@ -30,6 +31,7 @@ import {
   type ReportRole,
   type ReportTarget,
 } from "./problem-report.ts";
+import { type RoleEffort, STRATEGY_SOURCES, STRUCTURES, type StrategyRecord } from "./strategy.ts";
 import { INSPECTION_STATUSES, type InspectionResult } from "./trace-inspection.ts";
 
 /** run.json の版。形を変えたら上げ、decisions.md に書く */
@@ -372,6 +374,12 @@ export type RunRecord = {
    * `okloom run` の実行とこの項目を足す前の記録は null
    */
   readonly eval: EvalRunRef | null;
+  /**
+   * この実行の構成（単一か並列か）と、作業役・評価役の effort と、そう選んだ理由（strategy.ts。M5 #165 で足した
+   * 項目）。この項目を足す前の記録は null（読むときは、無ければ null とみなす。その頃は single で effort は
+   * claude の既定）
+   */
+  readonly strategy: StrategyRecord | null;
 };
 
 /** 評価セットの採点の 1 回（eval.ts） */
@@ -735,6 +743,22 @@ function readinessOf(value: unknown, path: string): ReadinessRecord {
   };
 }
 
+function roleEffortOf(value: unknown, path: string): RoleEffort {
+  const o = objectAt(value, path);
+  const effort = o.effort === null ? null : oneOf(o, "effort", path, EFFORTS);
+  return { effort, source: oneOf(o, "source", path, STRATEGY_SOURCES) };
+}
+
+function strategyOf(value: unknown, path: string): StrategyRecord {
+  const o = objectAt(value, path);
+  return {
+    structure: oneOf(o, "structure", path, STRUCTURES),
+    worker: roleEffortOf(o.worker, `${path}.worker`),
+    evaluator: roleEffortOf(o.evaluator, `${path}.evaluator`),
+    reason: stringAt(o, "reason", path),
+  };
+}
+
 function modesOf(value: unknown, path: string): VerificationModes {
   const m = objectAt(value, path);
   const modes = {} as Record<ModeTarget, Mode>;
@@ -896,6 +920,10 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
           ? null
           : readinessOf(r.readiness, `${p}.readiness`),
       eval: r.eval === undefined || r.eval === null ? null : evalRefOf(r.eval, `${p}.eval`),
+      strategy:
+        r.strategy === undefined || r.strategy === null
+          ? null
+          : strategyOf(r.strategy, `${p}.strategy`),
     };
     if (
       record.approval !== null &&

@@ -200,6 +200,9 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 | サブエージェントへの委任 | 調査など、文脈を分けると得になる部分だけ | 強制するとコストが増える |
 | effort（低・中・高） | 定型作業は低、難しい問題は高 | 高いほど時間とコストがかかる |
 
+- 選んだ構成と effort は、理由と一緒に実行記録（`run.json` の `strategy`）に残し、`okloom eval` の結果（`result.json` の実行ごとの `strategy` と表）と `okloom compare` の結果（新旧・事例ごとの組み合わせの数）に出す。effort は作業役と評価役の `claude -p --effort` に渡す（`packages/cli/src/strategy.ts`・`claude.ts`）
+- 設定（`.okloom/config.json` の `effort.worker`・`effort.evaluator`）で effort を固定でき、固定は戦略セレクタより優先する。固定していない役は、いまは `--effort` を渡さず claude の既定になる（M5 #165。選ぶ仕組みは M5 #167 で作る）。構成はいまは single だけ
+
 ## 7. 土台（すべての実行が使う）
 
 - **外部の正本**：作業の状態は Issue・チケット・DB に置く。ハーネスが止まっても失われない

@@ -54,6 +54,7 @@ test("最小の設定に既定値を埋める", () => {
       stopHook: "enforce",
       preToolUseHook: "enforce",
     },
+    effort: { worker: null, evaluator: null },
   });
 });
 
@@ -516,4 +517,32 @@ test("e2e.tests：常に保護するパスと重なるもの・不正なパス�
     problemsOf({ ...minimal, e2e: { ...minimal.e2e, tests: "e2e/" } }),
     /e2e\.tests: 文字列の配列/,
   );
+});
+
+test("effort：作業役と評価役の effort の固定を読む。書かなかった役は null（M5 #165）", () => {
+  const both = validateConfig({ ...minimal, effort: { worker: "high", evaluator: "max" } });
+  assert.ok(both.ok);
+  assert.deepEqual(both.config.effort, { worker: "high", evaluator: "max" });
+  const workerOnly = validateConfig({ ...minimal, effort: { worker: "low" } });
+  assert.ok(workerOnly.ok);
+  assert.deepEqual(workerOnly.config.effort, { worker: "low", evaluator: null });
+  const empty = validateConfig({ ...minimal, effort: {} });
+  assert.ok(empty.ok);
+  assert.deepEqual(empty.config.effort, { worker: null, evaluator: null });
+});
+
+test("effort：段の名前でない値・知らない役・オブジェクトでないものは示す（M5 #165）", () => {
+  assert.match(
+    problemsOf({ ...minimal, effort: { worker: "ultra" } }),
+    /effort\.worker: low・medium・high・xhigh・max のどれか.*"ultra"/,
+  );
+  assert.match(
+    problemsOf({ ...minimal, effort: { evaluator: 3 } }),
+    /effort\.evaluator: low・medium・high・xhigh・max のどれか/,
+  );
+  assert.match(
+    problemsOf({ ...minimal, effort: { grader: "high" } }),
+    /effort\.grader: 知らない項目です/,
+  );
+  assert.match(problemsOf({ ...minimal, effort: "high" }), /effort: オブジェクトにしてください/);
 });

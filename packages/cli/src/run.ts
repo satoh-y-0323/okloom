@@ -125,6 +125,7 @@ import {
   pullRequestTitle,
 } from "./report.ts";
 import { stackNotesAtRef } from "./stack-pack.ts";
+import { chooseStrategy, effortOption, formatStrategy, type StrategyRecord } from "./strategy.ts";
 import type { Trace } from "./trace.ts";
 import { evidenceUpdatedSince, type InspectionResult, inspectTrace } from "./trace-inspection.ts";
 import {
@@ -520,6 +521,9 @@ async function execute(
     `worktree: ${worktree}\nブランチ: ${branch}\nスタックの注意点: ${stackNotes.reason}\n`,
   );
 
+  // 構成と effort（いまは設定の値か既定。docs/decisions.md「M5 #165」）
+  const strategy = chooseStrategy(config);
+  output.stdout(`構成と effort: ${formatStrategy(strategy)}（${strategy.reason}）\n`);
   const log = new RunLog(runDir, {
     version: RUN_RECORD_VERSION,
     runId,
@@ -552,6 +556,7 @@ async function execute(
     quarantined: false,
     readiness,
     eval: null,
+    strategy,
   });
   // 時間は実行を始めたとき（run.json の startedAt）から数える（decisions.md M2 #55）
   const budget = new Budget(config.budget, Date.parse(log.record.startedAt));
@@ -614,6 +619,7 @@ async function execute(
       log,
       budget,
       stackNotes: stackNotes.section,
+      strategy,
       outlet: {
         handOff,
         returnIssue,
@@ -785,6 +791,8 @@ export type LoopContext = {
   readonly budget: Budget;
   /** 作業役に渡すスタックの注意点の節。なければ undefined */
   readonly stackNotes: string | undefined;
+  /** この実行の構成と effort（strategy.ts。run.json の strategy と同じもの） */
+  readonly strategy: StrategyRecord;
   readonly outlet: Outlet;
 };
 
@@ -868,6 +876,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       }),
       timeoutMs: workerLimits.timeoutMs,
       maxBudgetUsd: workerLimits.maxBudgetUsd,
+      ...effortOption(context.strategy.worker),
       agent: WORKER_AGENT,
       allowedTools: WORKER_ALLOWED_TOOLS,
       // 最後の応答の形（何を変えたかと、Okloom 自身の問題の報告。decisions.md M2 #60）
@@ -1078,6 +1087,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
           env,
           timeoutMs: evaluatorLimits.timeoutMs,
           maxBudgetUsd: evaluatorLimits.maxBudgetUsd,
+          ...effortOption(context.strategy.evaluator),
           budget: formatBudgetSection(evaluatorBudget, evaluatorLimits),
         });
         budget.add(evaluation.costUsd);

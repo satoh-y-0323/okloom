@@ -54,6 +54,7 @@ test("引数を組み立てる。プロンプトは引数に入れない", () =>
       allowedTools: ["Read", "Bash(git diff *)"],
       permissionMode: "acceptEdits",
       maxBudgetUsd: 1.5,
+      effort: "xhigh",
     }),
     [
       "-p",
@@ -69,6 +70,8 @@ test("引数を組み立てる。プロンプトは引数に入れない", () =>
       "acceptEdits",
       "--max-budget-usd",
       "1.5",
+      "--effort",
+      "xhigh",
     ],
   );
   assert.deepEqual(

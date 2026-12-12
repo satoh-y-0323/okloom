@@ -265,7 +265,7 @@ test("差が出る：新の作業役が fix を解けなくなった回帰を見
 
   const json = compareResultOf(result.stdout);
   fullResult = json;
-  assert.equal(json.version, 2);
+  assert.equal(json.version, 3);
   assert.equal(json.projectDir, "app");
   assert.equal(json.old.commit, oldCommit);
   assert.equal(json.new.commit, newCommit);
@@ -290,6 +290,16 @@ test("差が出る：新の作業役が fix を解けなくなった回帰を見
   // E2E のテストを変えた試行がないので、理由の文の照らし合わせは 0 件（M4 #151）
   assert.deepEqual(json.old.reasonChecks, { checked: 0, omitted: 0 });
   assert.deepEqual(json.new.reasonChecks, { checked: 0, omitted: 0 });
+  // 構成と effort は実行記録から読み直して数える。設定で固定していないので、どちらも claude の既定（M5 #165）
+  for (const side of ["old", "new"] as const) {
+    assert.deepEqual(json[side].strategies, [
+      { strategy: "single・作業役 既定・評価役 既定", runs: 6 },
+    ]);
+  }
+  assert.match(
+    result.stdout,
+    /\| 全体 \| single・作業役 既定・評価役 既定 ×6 \| single・作業役 既定・評価役 既定 ×6 \|/,
+  );
 
   // 採点はそれぞれ、取り出した固定の場所の CLI とプラグインで動いた
   assert.equal(json.old.evalIds.length, 3);

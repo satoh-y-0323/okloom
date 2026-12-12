@@ -19,6 +19,8 @@
  *   読める回をそのまま使い、残りの回だけを動かす。回数と順番の入れ替えは止まらなかったときと同じになる
  * - 評価役の理由の文が E2E のテストの変更に触れていない判定の数（reason-check.ts。M4 #151）を、新旧・事例ごとに並べる。
  *   採点の結果の値ではなく実行記録から数え直すので、この数え方を持たない旧のハーネスの採点も数える。判定には使わない
+ * - 実行ごとの構成（単一か並列か）と effort（strategy.ts。M5 #165）を、新旧・事例ごとに組み合わせの数で並べる。
+ *   理由の文と同じく実行記録（run.json）から読み直す。記録を持たない旧のハーネスの実行は「記録なし」と数える
  * - 本番の `okloom run` の判定・PR・マージには触れない。採点は GitHub を使わず（eval.ts）、記録は `okloom run` と
  *   別の場所（`okloom/evals/`・`okloom/compares/`）に書き、プラグインの差し替えはその起動の間だけ
  */
@@ -42,14 +44,15 @@ import {
   readReasonChecks,
   tallyReasonChecks,
 } from "./reason-check.ts";
-import { runsDirOf } from "./records.ts";
+import { parseRunRecord, runsDirOf } from "./records.ts";
 import { newRunId } from "./run.ts";
+import { countStrategies, type StrategyCount, type StrategyRecord } from "./strategy.ts";
 
 /**
  * compare.json の版。形を変えたら上げ、decisions.md に書く（2：評価役の理由の文と E2E のテストの変更の照らし合わせ
- * `reasonChecks` を足した。M4 #151）
+ * `reasonChecks` を足した。M4 #151。3：実行ごとの構成と effort の数 `strategies` を足した。M5 #165）
  */
-export const COMPARE_RESULT_VERSION = 2;
+export const COMPARE_RESULT_VERSION = 3;
 export const COMPARE_RESULT_FILE = "compare.json";
 export const COMPARE_TABLE_FILE = "compare.md";
 /** 比較を始めるときに書く計画。続けるときに読む */
@@ -94,6 +97,8 @@ export type SideSummary = {
    * この数え方を持たない旧のハーネスの採点も数える）。合否と判定には使わない
    */
   readonly reasonChecks: ReasonTally;
+  /** 実行ごとの構成と effort の、組み合わせごとの実行の数（strategy.ts。実行記録から読み直す） */
+  readonly strategies: readonly StrategyCount[];
 };
 
 /** 片方の、事例 1 つの点数とコスト */
@@ -107,6 +112,8 @@ export type CaseSide = {
   readonly meanDurationMs: number;
   /** 評価役の理由の文が E2E のテストの変更に触れていない判定の数（SideSummary と同じ） */
   readonly reasonChecks: ReasonTally;
+  /** 構成と effort の組み合わせごとの実行の数（SideSummary と同じ） */
+  readonly strategies: readonly StrategyCount[];
 };
 
 /** 事例ごとの変化。regression：新の合った割合が旧より低い。improvement：高い。same：同じ */
@@ -281,6 +288,7 @@ function caseSide(runs: readonly EvalRunResult[]): CaseSide {
     meanCostUsd: runs.length === 0 ? 0 : costUsd / runs.length,
     meanDurationMs: runs.length === 0 ? 0 : sum(runs.map((run) => run.durationMs)) / runs.length,
     reasonChecks: reasonTallyOf(runs),
+    strategies: countStrategies(runs.map((run) => run.strategy)),
   };
 }
 
@@ -307,6 +315,7 @@ function sideSummary(harness: SideHarness, results: readonly EvalResult[]): Side
     attempts,
     meanAttempts: mean(attempts),
     reasonChecks: reasonTallyOf(runs),
+    strategies: countStrategies(runs.map((run) => run.strategy)),
   };
 }
 
@@ -540,6 +549,20 @@ export function formatCompareTable(result: CompareResult): string {
       `- ${c.id}（${cell(c.title)}）: 旧 ${ratio(c.old.matched, c.old.runs)} → 新 ${ratio(c.new.matched, c.new.runs)}（p = ${c.pValue.toFixed(3)}${c.pValue < result.significance.level ? "" : "。偶然の範囲かもしれない"}）`,
     );
   }
+  const strategiesText = (counts: readonly StrategyCount[]): string =>
+    counts.length === 0 ? "-" : counts.map((c) => `${cell(c.strategy)} ×${c.runs}`).join("、");
+  lines.push(
+    "",
+    "## 構成と effort（実行の数。判定には使わない）",
+    "",
+    "| 事例 | 旧 | 新 |",
+    "|---|---|---|",
+    ...result.cases.map(
+      (c) =>
+        `| ${cell(c.id)} | ${strategiesText(c.old.strategies)} | ${strategiesText(c.new.strategies)} |`,
+    ),
+    `| 全体 | ${strategiesText(result.old.strategies)} | ${strategiesText(result.new.strategies)} |`,
+  );
   lines.push(
     "",
     "## 評価役の理由の文と E2E のテストの変更（試行ごと。合否と判定には使わない）",
@@ -586,6 +609,25 @@ export function readComparableEvalResult(dir: string): EvalResult {
     );
   }
   return value as EvalResult;
+}
+
+/** 実行記録（run.json）の構成と effort。記録がない・読めない・項目を足す前の記録なら null */
+export function readRunStrategy(runRecord: string | null): StrategyRecord | null {
+  if (runRecord === null || !existsSync(runRecord)) return null;
+  try {
+    const parsed = parseRunRecord(JSON.parse(readFileSync(runRecord, "utf8")));
+    return parsed.ok ? parsed.value.strategy : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 採点の結果の実行ごとに、構成と effort を実行記録から読み直して入れる */
+export function withStrategies(result: EvalResult): EvalResult {
+  return {
+    ...result,
+    runs: result.runs.map((run) => ({ ...run, strategy: readRunStrategy(run.runRecord) })),
+  };
 }
 
 /** 採点の結果の実行ごとに、評価役の理由の文の照らし合わせを実行記録から数え直して入れる */
@@ -962,7 +1004,8 @@ async function execute(
         );
       }
       // 理由の文の照らし合わせは、採点したハーネスの版によらず、実行記録から数え直す（旧のハーネスは数えない）
-      results[side].push(withReasonChecks(result));
+      // 構成と effort も、採点したハーネスの版によらず実行記録から読み直す
+      results[side].push(withStrategies(withReasonChecks(result)));
     }
   }
 

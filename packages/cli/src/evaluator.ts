@@ -27,6 +27,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { type ClaudeFailureKind, runClaude } from "./claude.ts";
+import type { Effort } from "./config.ts";
 import {
   describeE2eTestChange,
   type E2eTestChange,
@@ -288,6 +289,8 @@ export type EvaluateOptions = {
   readonly timeoutMs?: number;
   /** 費用の上限（`--max-budget-usd`） */
   readonly maxBudgetUsd?: number;
+  /** effort（`--effort`）。省略時は渡さず、claude の既定（docs/decisions.md「M5 #165」） */
+  readonly effort?: Effort;
   /** 費用と時間の残りを書いた節（budget.ts の formatBudgetSection）。プロンプトに入れる */
   readonly budget?: string;
   /** claude に渡す環境変数のもと。hook の見分けに使う OKLOOM_RUN_ID などは取り除く。省略時は process.env */
@@ -871,6 +874,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     strictMcpConfig: true,
     ...(options.pluginDirs === undefined ? {} : { pluginDirs: options.pluginDirs }),
     ...(options.maxBudgetUsd === undefined ? {} : { maxBudgetUsd: options.maxBudgetUsd }),
+    ...(options.effort === undefined ? {} : { effort: options.effort }),
     env: evaluatorEnv(options.env ?? process.env),
     recordFile: join(outDir, EVALUATOR_RECORD_FILE),
     traceFile: join(outDir, EVALUATOR_TRACE_FILE),

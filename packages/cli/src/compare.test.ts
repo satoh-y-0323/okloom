@@ -15,14 +15,19 @@ import {
   parseComparePlan,
   readComparableEvalResult,
   readComparePlan,
+  readRunStrategy,
   roundDirOf,
   type Side,
   withReasonChecks,
+  withStrategies,
 } from "./compare.ts";
 import { EVAL_RESULT_FILE, type EvalResult, type EvalRunResult, summarizeEval } from "./eval.ts";
 import type { EvalCase } from "./eval-set.ts";
 import type { PreparedHarness } from "./harness.ts";
 import type { ReasonCheck } from "./reason-check.ts";
+import { writeRunRecord } from "./records.ts";
+import { chooseStrategy } from "./strategy.ts";
+import { TRIAL_FAILURE_CASES } from "./testing/failure-cases.ts";
 
 const root = mkdtempSync(join(tmpdir(), "okloom-compare-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -406,5 +411,67 @@ test("理由の文の照らし合わせは、採点したハーネスによら�
   assert.deepEqual(
     withReasonChecks(stale).runs.map((run) => run.reasonChecks),
     [[]],
+  );
+});
+
+test("構成と effort を、新旧・事例ごとに組み合わせの数で並べる。記録のない実行は「記録なし」（M5 #165）", () => {
+  const high = chooseStrategy({ effort: { worker: "high", evaluator: null } });
+  const withStrategy = (result: EvalResult): EvalResult => ({
+    ...result,
+    runs: result.runs.map((run) => ({ ...run, strategy: run.caseId === "a" ? high : null })),
+  });
+  const result = compare(
+    {
+      old: rounds("old", 2, () => ({ a: true, b: true })),
+      new: rounds("new", 2, () => ({ a: true, b: true })).map(withStrategy),
+    },
+    2,
+  );
+  assert.deepEqual(result.old.strategies, [{ strategy: "記録なし", runs: 4 }]);
+  assert.deepEqual(result.new.strategies, [
+    { strategy: "single・作業役 high（設定）・評価役 既定", runs: 2 },
+    { strategy: "記録なし", runs: 2 },
+  ]);
+  const caseA = result.cases.find((c) => c.id === "a");
+  assert.deepEqual(caseA?.new.strategies, [
+    { strategy: "single・作業役 high（設定）・評価役 既定", runs: 2 },
+  ]);
+  const table = formatCompareTable(result);
+  assert.match(table, /## 構成と effort（実行の数。判定には使わない）/);
+  assert.match(table, /\| a \| 記録なし ×2 \| single・作業役 high（設定）・評価役 既定 ×2 \|/);
+  assert.match(
+    table,
+    /\| 全体 \| 記録なし ×4 \| single・作業役 high（設定）・評価役 既定 ×2、記録なし ×2 \|/,
+  );
+});
+
+test("構成と effort は、採点したハーネスによらず実行記録（run.json）から読み直す（M5 #165）", () => {
+  const base = TRIAL_FAILURE_CASES[0]?.run;
+  assert.ok(base);
+  const strategy = chooseStrategy({ effort: { worker: null, evaluator: "max" } });
+  const withDir = join(root, "strategy-run");
+  mkdirSync(withDir, { recursive: true });
+  writeRunRecord(withDir, { ...base, strategy });
+  const oldDir = join(root, "strategy-old-run");
+  mkdirSync(oldDir, { recursive: true });
+  const { strategy: _, ...old } = { ...base, strategy: null };
+  writeFileSync(join(oldDir, "run.json"), JSON.stringify(old));
+  assert.deepEqual(readRunStrategy(join(withDir, "run.json")), strategy);
+  assert.equal(readRunStrategy(join(oldDir, "run.json")), null);
+  assert.equal(readRunStrategy(join(root, "no-run", "run.json")), null);
+  assert.equal(readRunStrategy(null), null);
+
+  const result = evalResult("new", 1, { a: true, b: true });
+  const stale = {
+    ...result,
+    runs: result.runs.map((run) => ({
+      ...run,
+      runRecord: join(run.caseId === "a" ? withDir : oldDir, "run.json"),
+      strategy: chooseStrategy({ effort: { worker: "low", evaluator: "low" } }),
+    })),
+  };
+  assert.deepEqual(
+    withStrategies(stale).runs.map((run) => run.strategy),
+    [strategy, null],
   );
 });
