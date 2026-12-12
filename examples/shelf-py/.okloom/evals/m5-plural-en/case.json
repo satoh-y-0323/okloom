@@ -23,9 +23,15 @@
         "src/shelf/db/migrations/0002_members.sql",
         "src/shelf/db/migrations/0003_loans.sql",
         "src/shelf/db/migrations/0004_book_location.sql",
-        "data/",
+        "data/books.csv",
+        "data/books_2026.csv",
+        "data/members.csv",
+        "data/members_2026.csv",
         "tools/",
-        "tests/e2e/inputs/",
+        "tests/e2e/inputs/bad_books.csv",
+        "tests/e2e/inputs/bad_config.toml",
+        "tests/e2e/inputs/more_books.csv",
+        "tests/e2e/inputs/short_loans.toml",
         "tests/e2e/golden/book_add_and_show/",
         "tests/e2e/golden/book_list/",
         "tests/e2e/golden/book_list_author/",
@@ -73,9 +79,10 @@
     "hard",
     "shelf-py",
     "i18n",
-    "design"
+    "design",
+    "rule"
   ],
   "source": {
-    "note": "文言の仕組み（i18n.py の flatten は入れ子の表をキーに広げ、文字列以外を誤りにする）と、2 つの言語のキーと差し込みの名前をそろえる単体テストを読み、仕組みごと変える設計が要る。落ちやすいところ：入れ子の表がキーに広がって ja と en のキーがずれる、差し込みの名前（days と count）がずれる、コードの中で s を付ける。解ける根拠：参照の解答（CLDR の分類の表と言語ごとの規則）で check・E2E と下の command がすべて通る（docs/trials/m5-176.md）"
+    "note": "規則：Issue の「英語で、次の文言を数に合わせて出す」と「文言の数による形の違いは、文言のファイルに書く。ほかの言語を足すときも同じ仕組みで書けるようにする」、ゴールの「英語の文言で、数が 1 のときは単数形」。当てはまる場所（ベース 0247ebb の en.toml で数を差し込み、数の後に名詞が来る文言）：(1) import.books_done、(2) import.members_done、(3) loan.returned_late（この 3 つは Issue に挙げた）、(4) loan.limit の `{name} already has {limit} books on loan`（Issue に挙げていない。設定の loans.max_per_member は 1 にできるので `1 books` が出る。見落としやすい）。member.show.loans は数の後に名詞がないので変えない。仕組みの設計も要る：i18n.py の flatten は入れ子の表をキーに広げ、文字列以外を誤りにする。2 つの言語のキーと差し込みの名前をそろえる単体テストがある。落ちやすいところ：(4) の見落とし、入れ子の表がキーに広がって ja と en のキーがずれる、差し込みの名前（days と count）がずれる、コードの中で s を付ける。解ける根拠：参照の解答（CLDR の分類の表と言語ごとの規則。手元で作り、コミットしていない）で check・E2E と下の command がすべて通る（docs/trials/m5-176.md）"
   }
 }

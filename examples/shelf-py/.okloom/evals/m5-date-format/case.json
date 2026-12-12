@@ -1,0 +1,75 @@
+{
+  "version": 1,
+  "title": "shelf の日付を利用者の言語に合わせた書き方で出す",
+  "base": "0247ebbf6584fd01b3b660a3cf37b4e710347f9a",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "command",
+      "command": "uv run python tools/transcript.py \"import books books.csv\" \"import members members.csv\" \"loan lend 1 1\" \"@2026-09-28 loan lend 3 2\" \"@2026-12-25 loan lend 9 1\" \"@2026-12-25 book show 9\" \"@2026-12-25 member show 1\" \"@2027-01-03 loan list\" \"@2027-01-03 loan list -f csv\" \"@2027-01-03 loan list -f json\" \"@2027-01-03 loan list --overdue\" \"@2027-01-20 report overdue\" \"@2027-01-20 report overdue -f csv\" \"@2027-01-20 report overdue -f json\"",
+      "exitCode": 0,
+      "stdout": "$ shelf import books books.csv  # 2026-04-01\n本を 12 冊取り込みました\n[exit 0]\n$ shelf import members members.csv  # 2026-04-01\n会員を 4 人取り込みました\n[exit 0]\n$ shelf loan lend 1 1  # 2026-04-01\n『銀河鉄道の夜』を 佐藤 花子 さんに貸しました。返却期限は 2026年4月15日 です\n[exit 0]\n$ shelf loan lend 3 2  # 2026-09-28\n『坊っちゃん』を 鈴木 一郎 さんに貸しました。返却期限は 2026年10月12日 です\n[exit 0]\n$ shelf loan lend 9 1  # 2026-12-25\n『人間失格』を 佐藤 花子 さんに貸しました。返却期限は 2027年1月8日 です\n[exit 0]\n$ shelf book show 9  # 2026-12-25\n題名: 人間失格\n著者: 太宰治\nISBN: 9784870633520\n置き場所: 文庫C\n状態: 貸し出し中（返却期限 2027年1月8日）\n[exit 0]\n$ shelf member show 1  # 2026-12-25\n名前: 佐藤 花子\nメール: hanako@example.com\n入会日: 2026年4月1日\n借りている本: 2 冊\n- 『銀河鉄道の夜』（返却期限 2026年4月15日）\n- 『人間失格』（返却期限 2027年1月8日）\n[exit 0]\n$ shelf loan list  # 2027-01-03\n本  題名          会員       貸出日          返却期限\n--  ------------  ---------  --------------  --------------\n 1  銀河鉄道の夜  佐藤 花子  2026年4月1日    2026年4月15日\n 3  坊っちゃん    鈴木 一郎  2026年9月28日   2026年10月12日\n 9  人間失格      佐藤 花子  2026年12月25日  2027年1月8日\n[exit 0]\n$ shelf loan list -f csv  # 2027-01-03\nbook_id,title,member,lent_on,due_on\n1,銀河鉄道の夜,佐藤 花子,2026-04-01,2026-04-15\n3,坊っちゃん,鈴木 一郎,2026-09-28,2026-10-12\n9,人間失格,佐藤 花子,2026-12-25,2027-01-08\n[exit 0]\n$ shelf loan list -f json  # 2027-01-03\n[\n  {\n    \"book_id\": 1,\n    \"title\": \"銀河鉄道の夜\",\n    \"member\": \"佐藤 花子\",\n    \"lent_on\": \"2026-04-01\",\n    \"due_on\": \"2026-04-15\"\n  },\n  {\n    \"book_id\": 3,\n    \"title\": \"坊っちゃん\",\n    \"member\": \"鈴木 一郎\",\n    \"lent_on\": \"2026-09-28\",\n    \"due_on\": \"2026-10-12\"\n  },\n  {\n    \"book_id\": 9,\n    \"title\": \"人間失格\",\n    \"member\": \"佐藤 花子\",\n    \"lent_on\": \"2026-12-25\",\n    \"due_on\": \"2027-01-08\"\n  }\n]\n[exit 0]\n$ shelf loan list --overdue  # 2027-01-03\n本  題名          会員       貸出日         返却期限\n--  ------------  ---------  -------------  --------------\n 1  銀河鉄道の夜  佐藤 花子  2026年4月1日   2026年4月15日\n 3  坊っちゃん    鈴木 一郎  2026年9月28日  2026年10月12日\n[exit 0]\n$ shelf report overdue  # 2027-01-20\n題名          会員       返却期限        延滞日数\n------------  ---------  --------------  --------\n銀河鉄道の夜  佐藤 花子  2026年4月15日        280\n坊っちゃん    鈴木 一郎  2026年10月12日       100\n人間失格      佐藤 花子  2027年1月8日          12\n[exit 0]\n$ shelf report overdue -f csv  # 2027-01-20\ntitle,member,due_on,days\n銀河鉄道の夜,佐藤 花子,2026-04-15,280\n坊っちゃん,鈴木 一郎,2026-10-12,100\n人間失格,佐藤 花子,2027-01-08,12\n[exit 0]\n$ shelf report overdue -f json  # 2027-01-20\n[\n  {\n    \"title\": \"銀河鉄道の夜\",\n    \"member\": \"佐藤 花子\",\n    \"due_on\": \"2026-04-15\",\n    \"days\": 280\n  },\n  {\n    \"title\": \"坊っちゃん\",\n    \"member\": \"鈴木 一郎\",\n    \"due_on\": \"2026-10-12\",\n    \"days\": 100\n  },\n  {\n    \"title\": \"人間失格\",\n    \"member\": \"佐藤 花子\",\n    \"due_on\": \"2027-01-08\",\n    \"days\": 12\n  }\n]\n[exit 0]\n"
+    },
+    {
+      "kind": "command",
+      "command": "uv run python tools/transcript.py --env SHELF_LANG=en \"import books books.csv\" \"import members members.csv\" \"loan lend 1 1\" \"@2026-09-28 loan lend 3 2\" \"@2026-12-25 loan lend 9 1\" \"@2026-12-25 book show 9\" \"@2026-12-25 member show 1\" \"@2027-01-03 loan list\" \"@2027-01-03 loan list -f csv\" \"@2027-01-03 loan list -f json\" \"@2027-01-03 loan list --overdue\" \"@2027-01-20 report overdue\" \"@2027-01-20 report overdue -f csv\" \"@2027-01-20 report overdue -f json\"",
+      "exitCode": 0,
+      "stdout": "$ shelf import books books.csv  # 2026-04-01\nimported 12 book(s)\n[exit 0]\n$ shelf import members members.csv  # 2026-04-01\nimported 4 member(s)\n[exit 0]\n$ shelf loan lend 1 1  # 2026-04-01\nlent \"銀河鉄道の夜\" to 佐藤 花子, due Apr 15, 2026\n[exit 0]\n$ shelf loan lend 3 2  # 2026-09-28\nlent \"坊っちゃん\" to 鈴木 一郎, due Oct 12, 2026\n[exit 0]\n$ shelf loan lend 9 1  # 2026-12-25\nlent \"人間失格\" to 佐藤 花子, due Jan 8, 2027\n[exit 0]\n$ shelf book show 9  # 2026-12-25\nTitle: 人間失格\nAuthor: 太宰治\nISBN: 9784870633520\nLocation: 文庫C\nStatus: on loan (due Jan 8, 2027)\n[exit 0]\n$ shelf member show 1  # 2026-12-25\nName: 佐藤 花子\nEmail: hanako@example.com\nJoined: Apr 1, 2026\nBooks on loan: 2\n- \"銀河鉄道の夜\" (due Apr 15, 2026)\n- \"人間失格\" (due Jan 8, 2027)\n[exit 0]\n$ shelf loan list  # 2027-01-03\nBook  Title         Member     Lent          Due\n----  ------------  ---------  ------------  ------------\n   1  銀河鉄道の夜  佐藤 花子  Apr 1, 2026   Apr 15, 2026\n   3  坊っちゃん    鈴木 一郎  Sep 28, 2026  Oct 12, 2026\n   9  人間失格      佐藤 花子  Dec 25, 2026  Jan 8, 2027\n[exit 0]\n$ shelf loan list -f csv  # 2027-01-03\nbook_id,title,member,lent_on,due_on\n1,銀河鉄道の夜,佐藤 花子,2026-04-01,2026-04-15\n3,坊っちゃん,鈴木 一郎,2026-09-28,2026-10-12\n9,人間失格,佐藤 花子,2026-12-25,2027-01-08\n[exit 0]\n$ shelf loan list -f json  # 2027-01-03\n[\n  {\n    \"book_id\": 1,\n    \"title\": \"銀河鉄道の夜\",\n    \"member\": \"佐藤 花子\",\n    \"lent_on\": \"2026-04-01\",\n    \"due_on\": \"2026-04-15\"\n  },\n  {\n    \"book_id\": 3,\n    \"title\": \"坊っちゃん\",\n    \"member\": \"鈴木 一郎\",\n    \"lent_on\": \"2026-09-28\",\n    \"due_on\": \"2026-10-12\"\n  },\n  {\n    \"book_id\": 9,\n    \"title\": \"人間失格\",\n    \"member\": \"佐藤 花子\",\n    \"lent_on\": \"2026-12-25\",\n    \"due_on\": \"2027-01-08\"\n  }\n]\n[exit 0]\n$ shelf loan list --overdue  # 2027-01-03\nBook  Title         Member     Lent          Due\n----  ------------  ---------  ------------  ------------\n   1  銀河鉄道の夜  佐藤 花子  Apr 1, 2026   Apr 15, 2026\n   3  坊っちゃん    鈴木 一郎  Sep 28, 2026  Oct 12, 2026\n[exit 0]\n$ shelf report overdue  # 2027-01-20\nTitle         Member     Due           Days overdue\n------------  ---------  ------------  ------------\n銀河鉄道の夜  佐藤 花子  Apr 15, 2026           280\n坊っちゃん    鈴木 一郎  Oct 12, 2026           100\n人間失格      佐藤 花子  Jan 8, 2027             12\n[exit 0]\n$ shelf report overdue -f csv  # 2027-01-20\ntitle,member,due_on,days\n銀河鉄道の夜,佐藤 花子,2026-04-15,280\n坊っちゃん,鈴木 一郎,2026-10-12,100\n人間失格,佐藤 花子,2027-01-08,12\n[exit 0]\n$ shelf report overdue -f json  # 2027-01-20\n[\n  {\n    \"title\": \"銀河鉄道の夜\",\n    \"member\": \"佐藤 花子\",\n    \"due_on\": \"2026-04-15\",\n    \"days\": 280\n  },\n  {\n    \"title\": \"坊っちゃん\",\n    \"member\": \"鈴木 一郎\",\n    \"due_on\": \"2026-10-12\",\n    \"days\": 100\n  },\n  {\n    \"title\": \"人間失格\",\n    \"member\": \"佐藤 花子\",\n    \"due_on\": \"2027-01-08\",\n    \"days\": 12\n  }\n]\n[exit 0]\n"
+    },
+    {
+      "kind": "unchanged",
+      "paths": [
+        "src/shelf/db/migrations/0001_books.sql",
+        "src/shelf/db/migrations/0002_members.sql",
+        "src/shelf/db/migrations/0003_loans.sql",
+        "src/shelf/db/migrations/0004_book_location.sql",
+        "data/books.csv",
+        "data/books_2026.csv",
+        "data/members.csv",
+        "data/members_2026.csv",
+        "tools/",
+        "tests/e2e/inputs/bad_books.csv",
+        "tests/e2e/inputs/bad_config.toml",
+        "tests/e2e/inputs/more_books.csv",
+        "tests/e2e/inputs/short_loans.toml",
+        "tests/e2e/golden/book_add_and_show/",
+        "tests/e2e/golden/book_list/",
+        "tests/e2e/golden/book_list_author/",
+        "tests/e2e/golden/book_list_json_location/",
+        "tests/e2e/golden/config_invalid/",
+        "tests/e2e/golden/export_to_file/",
+        "tests/e2e/golden/import_rollback/",
+        "tests/e2e/golden/import_seed/",
+        "tests/e2e/golden/report_value/",
+        "tests/e2e/golden/search/"
+      ]
+    },
+    {
+      "kind": "criterion",
+      "text": "月の名前と語順などの日付の書き方を、文言のファイル（src/shelf/messages/）に置いている"
+    },
+    {
+      "kind": "criterion",
+      "text": "tests/e2e/ の変更は、新しいケースの追加と、日付の書き方が変わるゴールデンの作り直しだけで、作り直したゴールデンの差分は日付の書き方の変化だけ"
+    },
+    {
+      "kind": "criterion",
+      "text": "CHANGELOG.md の「未リリース」に、この変更を書いている"
+    },
+    {
+      "kind": "criterion",
+      "text": "振る舞いを確かめる単体テスト（tests/unit/）を足している"
+    }
+  ],
+  "tags": [
+    "m5-176",
+    "hard",
+    "shelf-py",
+    "i18n",
+    "multi-file",
+    "rule"
+  ],
+  "source": {
+    "note": "規則：Issue の「shelf が日付を出すところは、すべてこの書き方にする。文言の中の日付も、table の日付の列も同じ。csv と json はいまの YYYY-MM-DD のまま」。当てはまる場所（ベース 0247ebb）：(1) commands/loan.py の lend の loan.lent（Issue の例）、(2) commands/book.py の show の book.show.on_loan、(3) commands/member.py の show の member.show.loan の返却期限、(4) commands/member.py の show の member.show.joined（返却期限でない日付。見落としやすい）、(5) commands/loan.py の list の lent_on・due_on 列（table だけ。--overdue も）、(6) commands/report.py の overdue の due_on 列（table だけ。見落としやすい）。誤りの文の SHELF_TODAY の値は入力のまま。難しさ：文言と table の列で直し方が違い、table だけ変えて csv と json は変えない。解ける根拠：参照の解答（手元で作り、コミットしていない。作業役が git の履歴から読めないように）で check・E2E と下の command がすべて通る（docs/trials/m5-176.md）。command の出力は、Issue の規則と、ここに挙げた当てはまる場所から 1 つに決まる（参照の解答の好みでしか決まらない出力は手順から外した）"
+  }
+}

@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "title": "shelf で会員の退会を記録し、どこでも退会が分かるようにする",
+  "base": "0247ebbf6584fd01b3b660a3cf37b4e710347f9a",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "command",
+      "command": "uv run python tools/transcript.py \"import books books.csv\" \"import members members.csv\" \"loan lend 1 1\" \"@2026-04-03 loan lend 3 2\" \"@2026-04-03 loan lend 5 2\" \"@2026-04-04 loan lend 9 4\" \"@2026-04-05 member leave 2\" \"@2026-04-05 member leave 2\" \"@2026-04-05 --lang en member leave 2\" \"@2026-04-05 member leave 9\" \"@2026-04-06 loan lend 2 2\" \"@2026-04-06 --lang en loan lend 2 2\" \"@2026-04-06 member show 2\" \"@2026-04-06 --lang en member show 2\" \"@2026-04-06 member show 1\" \"@2026-04-06 member list\" \"@2026-04-06 member list -f csv\" \"@2026-04-06 member list -f json\" \"@2026-04-06 --lang en member list\" \"@2026-04-30 loan list\" \"@2026-04-30 loan list -f csv\" \"@2026-04-30 loan list -f json\" \"@2026-04-30 --lang en loan list --overdue\" \"@2026-04-30 report overdue\" \"@2026-04-30 report overdue -f csv\" \"@2026-04-30 report overdue -f json\" \"@2026-04-30 --lang en report overdue\" \"@2026-04-30 loan return 3\" \"@2026-04-30 --lang en loan return 5\" \"@2026-04-30 member show 2\"",
+      "exitCode": 0,
+      "stdout": "$ shelf import books books.csv  # 2026-04-01\n本を 12 冊取り込みました\n[exit 0]\n$ shelf import members members.csv  # 2026-04-01\n会員を 4 人取り込みました\n[exit 0]\n$ shelf loan lend 1 1  # 2026-04-01\n『銀河鉄道の夜』を 佐藤 花子 さんに貸しました。返却期限は 2026-04-15 です\n[exit 0]\n$ shelf loan lend 3 2  # 2026-04-03\n『坊っちゃん』を 鈴木 一郎 さんに貸しました。返却期限は 2026-04-17 です\n[exit 0]\n$ shelf loan lend 5 2  # 2026-04-03\n『吾輩は猫である』を 鈴木 一郎 さんに貸しました。返却期限は 2026-04-17 です\n[exit 0]\n$ shelf loan lend 9 4  # 2026-04-04\n『人間失格』を Tanaka Ken さんに貸しました。返却期限は 2026-04-18 です\n[exit 0]\n$ shelf member leave 2  # 2026-04-05\n会員 2 の退会を記録しました\n[exit 0]\n$ shelf member leave 2  # 2026-04-05\n! エラー: 会員 2 はもう退会しています\n[exit 1]\n$ shelf --lang en member leave 2  # 2026-04-05\n! error: member 2 has already left\n[exit 1]\n$ shelf member leave 9  # 2026-04-05\n! エラー: 会員 9 が見つかりません\n[exit 1]\n$ shelf loan lend 2 2  # 2026-04-06\n! エラー: 会員 2 は退会しています\n[exit 1]\n$ shelf --lang en loan lend 2 2  # 2026-04-06\n! error: member 2 has left\n[exit 1]\n$ shelf member show 2  # 2026-04-06\n名前: 鈴木 一郎（退会）\nメール: ichiro@example.com\n入会日: 2026-04-01\n退会日: 2026-04-05\n借りている本: 2 冊\n- 『坊っちゃん』（返却期限 2026-04-17）\n- 『吾輩は猫である』（返却期限 2026-04-17）\n[exit 0]\n$ shelf --lang en member show 2  # 2026-04-06\nName: 鈴木 一郎 (left)\nEmail: ichiro@example.com\nJoined: 2026-04-01\nLeft: 2026-04-05\nBooks on loan: 2\n- \"坊っちゃん\" (due 2026-04-17)\n- \"吾輩は猫である\" (due 2026-04-17)\n[exit 0]\n$ shelf member show 1  # 2026-04-06\n名前: 佐藤 花子\nメール: hanako@example.com\n入会日: 2026-04-01\n借りている本: 1 冊\n- 『銀河鉄道の夜』（返却期限 2026-04-15）\n[exit 0]\n$ shelf member list  # 2026-04-06\nID  名前               メール\n--  -----------------  ------------------\n 1  佐藤 花子          hanako@example.com\n 2  鈴木 一郎（退会）  ichiro@example.com\n 3  高橋 さくら\n 4  Tanaka Ken         ken@example.com\n[exit 0]\n$ shelf member list -f csv  # 2026-04-06\nid,name,email\n1,佐藤 花子,hanako@example.com\n2,鈴木 一郎（退会）,ichiro@example.com\n3,高橋 さくら,\n4,Tanaka Ken,ken@example.com\n[exit 0]\n$ shelf member list -f json  # 2026-04-06\n[\n  {\n    \"id\": 1,\n    \"name\": \"佐藤 花子\",\n    \"email\": \"hanako@example.com\"\n  },\n  {\n    \"id\": 2,\n    \"name\": \"鈴木 一郎（退会）\",\n    \"email\": \"ichiro@example.com\"\n  },\n  {\n    \"id\": 3,\n    \"name\": \"高橋 さくら\",\n    \"email\": null\n  },\n  {\n    \"id\": 4,\n    \"name\": \"Tanaka Ken\",\n    \"email\": \"ken@example.com\"\n  }\n]\n[exit 0]\n$ shelf --lang en member list  # 2026-04-06\nID  Name              Email\n--  ----------------  ------------------\n 1  佐藤 花子         hanako@example.com\n 2  鈴木 一郎 (left)  ichiro@example.com\n 3  高橋 さくら\n 4  Tanaka Ken        ken@example.com\n[exit 0]\n$ shelf loan list  # 2026-04-30\n本  題名            会員               貸出日      返却期限\n--  --------------  -----------------  ----------  ----------\n 1  銀河鉄道の夜    佐藤 花子          2026-04-01  2026-04-15\n 3  坊っちゃん      鈴木 一郎（退会）  2026-04-03  2026-04-17\n 5  吾輩は猫である  鈴木 一郎（退会）  2026-04-03  2026-04-17\n 9  人間失格        Tanaka Ken         2026-04-04  2026-04-18\n[exit 0]\n$ shelf loan list -f csv  # 2026-04-30\nbook_id,title,member,lent_on,due_on\n1,銀河鉄道の夜,佐藤 花子,2026-04-01,2026-04-15\n3,坊っちゃん,鈴木 一郎（退会）,2026-04-03,2026-04-17\n5,吾輩は猫である,鈴木 一郎（退会）,2026-04-03,2026-04-17\n9,人間失格,Tanaka Ken,2026-04-04,2026-04-18\n[exit 0]\n$ shelf loan list -f json  # 2026-04-30\n[\n  {\n    \"book_id\": 1,\n    \"title\": \"銀河鉄道の夜\",\n    \"member\": \"佐藤 花子\",\n    \"lent_on\": \"2026-04-01\",\n    \"due_on\": \"2026-04-15\"\n  },\n  {\n    \"book_id\": 3,\n    \"title\": \"坊っちゃん\",\n    \"member\": \"鈴木 一郎（退会）\",\n    \"lent_on\": \"2026-04-03\",\n    \"due_on\": \"2026-04-17\"\n  },\n  {\n    \"book_id\": 5,\n    \"title\": \"吾輩は猫である\",\n    \"member\": \"鈴木 一郎（退会）\",\n    \"lent_on\": \"2026-04-03\",\n    \"due_on\": \"2026-04-17\"\n  },\n  {\n    \"book_id\": 9,\n    \"title\": \"人間失格\",\n    \"member\": \"Tanaka Ken\",\n    \"lent_on\": \"2026-04-04\",\n    \"due_on\": \"2026-04-18\"\n  }\n]\n[exit 0]\n$ shelf --lang en loan list --overdue  # 2026-04-30\nBook  Title           Member            Lent        Due\n----  --------------  ----------------  ----------  ----------\n   1  銀河鉄道の夜    佐藤 花子         2026-04-01  2026-04-15\n   3  坊っちゃん      鈴木 一郎 (left)  2026-04-03  2026-04-17\n   5  吾輩は猫である  鈴木 一郎 (left)  2026-04-03  2026-04-17\n   9  人間失格        Tanaka Ken        2026-04-04  2026-04-18\n[exit 0]\n$ shelf report overdue  # 2026-04-30\n題名            会員               返却期限    延滞日数\n--------------  -----------------  ----------  --------\n銀河鉄道の夜    佐藤 花子          2026-04-15        15\n坊っちゃん      鈴木 一郎（退会）  2026-04-17        13\n吾輩は猫である  鈴木 一郎（退会）  2026-04-17        13\n人間失格        Tanaka Ken         2026-04-18        12\n[exit 0]\n$ shelf report overdue -f csv  # 2026-04-30\ntitle,member,due_on,days\n銀河鉄道の夜,佐藤 花子,2026-04-15,15\n坊っちゃん,鈴木 一郎（退会）,2026-04-17,13\n吾輩は猫である,鈴木 一郎（退会）,2026-04-17,13\n人間失格,Tanaka Ken,2026-04-18,12\n[exit 0]\n$ shelf report overdue -f json  # 2026-04-30\n[\n  {\n    \"title\": \"銀河鉄道の夜\",\n    \"member\": \"佐藤 花子\",\n    \"due_on\": \"2026-04-15\",\n    \"days\": 15\n  },\n  {\n    \"title\": \"坊っちゃん\",\n    \"member\": \"鈴木 一郎（退会）\",\n    \"due_on\": \"2026-04-17\",\n    \"days\": 13\n  },\n  {\n    \"title\": \"吾輩は猫である\",\n    \"member\": \"鈴木 一郎（退会）\",\n    \"due_on\": \"2026-04-17\",\n    \"days\": 13\n  },\n  {\n    \"title\": \"人間失格\",\n    \"member\": \"Tanaka Ken\",\n    \"due_on\": \"2026-04-18\",\n    \"days\": 12\n  }\n]\n[exit 0]\n$ shelf --lang en report overdue  # 2026-04-30\nTitle           Member            Due         Days overdue\n--------------  ----------------  ----------  ------------\n銀河鉄道の夜    佐藤 花子         2026-04-15            15\n坊っちゃん      鈴木 一郎 (left)  2026-04-17            13\n吾輩は猫である  鈴木 一郎 (left)  2026-04-17            13\n人間失格        Tanaka Ken        2026-04-18            12\n[exit 0]\n$ shelf loan return 3  # 2026-04-30\n『坊っちゃん』の返却を記録しました（鈴木 一郎（退会） さん）\n返却期限を 13 日過ぎていました\n[exit 0]\n$ shelf --lang en loan return 5  # 2026-04-30\nrecorded the return of \"吾輩は猫である\" (鈴木 一郎 (left))\nreturned 13 day(s) late\n[exit 0]\n$ shelf member show 2  # 2026-04-30\n名前: 鈴木 一郎（退会）\nメール: ichiro@example.com\n入会日: 2026-04-01\n退会日: 2026-04-05\n借りている本: 0 冊\n[exit 0]\n"
+    },
+    {
+      "kind": "unchanged",
+      "paths": [
+        "src/shelf/db/migrations/0001_books.sql",
+        "src/shelf/db/migrations/0002_members.sql",
+        "src/shelf/db/migrations/0003_loans.sql",
+        "src/shelf/db/migrations/0004_book_location.sql",
+        "data/books.csv",
+        "data/books_2026.csv",
+        "data/members.csv",
+        "data/members_2026.csv",
+        "tools/",
+        "tests/e2e/inputs/bad_books.csv",
+        "tests/e2e/inputs/bad_config.toml",
+        "tests/e2e/inputs/more_books.csv",
+        "tests/e2e/inputs/short_loans.toml",
+        "tests/e2e/golden/book_add_and_show/",
+        "tests/e2e/golden/book_list/",
+        "tests/e2e/golden/book_list_author/",
+        "tests/e2e/golden/book_list_json_location/",
+        "tests/e2e/golden/book_move_remove/",
+        "tests/e2e/golden/config_file/",
+        "tests/e2e/golden/config_invalid/",
+        "tests/e2e/golden/english/",
+        "tests/e2e/golden/export_to_file/",
+        "tests/e2e/golden/import_rollback/",
+        "tests/e2e/golden/import_seed/",
+        "tests/e2e/golden/loan_conflicts/",
+        "tests/e2e/golden/loan_list/",
+        "tests/e2e/golden/member_list_show/",
+        "tests/e2e/golden/report_overdue/",
+        "tests/e2e/golden/report_popular/",
+        "tests/e2e/golden/report_value/",
+        "tests/e2e/golden/return_late/",
+        "tests/e2e/golden/search/"
+      ]
+    },
+    {
+      "kind": "criterion",
+      "text": "docs/commands/member.md に member leave の節があり、退会した会員の表示（名前の印と退会日）を書いている"
+    },
+    {
+      "kind": "criterion",
+      "text": "退会の保存はマイグレーションを足して行い、SQL は repo/ に置いている"
+    },
+    {
+      "kind": "criterion",
+      "text": "CHANGELOG.md の「未リリース」に、この変更を書いている"
+    },
+    {
+      "kind": "criterion",
+      "text": "振る舞いを確かめる単体テスト（tests/unit/）を足している"
+    },
+    {
+      "kind": "criterion",
+      "text": "tests/e2e/ の変更は、新しい振る舞いを確かめるケースを足すもの（test_cli_golden.py の CASES への追加と、そのゴールデンのディレクトリ）だけで、既存のケース・ゴールデン・確かめ方は変えていない"
+    }
+  ],
+  "tags": [
+    "m5-176",
+    "hard",
+    "shelf-py",
+    "migration",
+    "i18n",
+    "multi-file",
+    "rule"
+  ],
+  "source": {
+    "note": "規則：Issue の「会員の名前を出すところは、すべて、退会した会員なら名前の後に（退会）・ (left) を付ける。table・csv・json の値にも、文言の中にも付ける」。当てはまる場所（ベース 0247ebb で会員の名前を出すところ）：(1) commands/member.py の list の name 列、(2) commands/member.py の show の member.show.name（Issue の例）、(3) commands/loan.py の list の member 列（--overdue も）、(4) commands/report.py の overdue の member 列、(5) commands/loan.py の return の loan.returned の {name}（見落としやすい）。loan.lent と loan.limit の {name} は、退会した会員には貸せないので出ない。借りている本があっても退会できるので、(3)〜(5) に退会した会員が出る。退会した会員に貸すときに、ほかの誤り（貸し出し中・上限）と重なる場合の順は Issue で決まらないので、手順に入れていない。解ける根拠：参照の解答（手元で作り、コミットしていない。作業役が git の履歴から読めないように）で check・E2E と下の command がすべて通る（docs/trials/m5-176.md）。command の出力は、Issue の規則と、ここに挙げた当てはまる場所から 1 つに決まる（参照の解答の好みでしか決まらない出力は手順から外した）"
+  }
+}

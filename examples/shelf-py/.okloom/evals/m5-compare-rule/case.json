@@ -1,0 +1,77 @@
+{
+  "version": 1,
+  "title": "shelf で文字列の比べ方とまとめ方を規約にそろえる",
+  "base": "0247ebbf6584fd01b3b660a3cf37b4e710347f9a",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "command",
+      "command": "uv run python tools/transcript.py \"import books books.csv\" \"search ｗｅｌｌｓ\" \"search ＣＡＲＲＯＬＬ -f csv\" \"search 'g. wells' -f json\" \"book list --author 'Ｈ. Ｇ. ＷＥＬＬＳ'\" \"book list --author 'lewis carroll' -f csv\" \"book list --author ' 夏目漱石 ' -f json\" \"book move 4 文庫ｂ\" \"book move 1 文庫ａ\" \"book move 12 文庫c\" \"book move 11 ＹＯＵＳＨＯ\" \"book move 10 yousho\" \"report value\" \"report value -f csv\" \"report value -f json\" \"--lang en report value\" \"--lang en search wells\"",
+      "exitCode": 0,
+      "stdout": "$ shelf import books books.csv  # 2026-04-01\n本を 12 冊取り込みました\n[exit 0]\n$ shelf search ｗｅｌｌｓ  # 2026-04-01\nID  ISBN           題名              著者         場所\n--  -------------  ----------------  -----------  ----\n11  9784870791909  The Time Machine  H. G. Wells  洋書\n[exit 0]\n$ shelf search ＣＡＲＲＯＬＬ -f csv  # 2026-04-01\nid,isbn,title,author,location\n10,9784880092799,Alice's Adventures in Wonderland,Lewis Carroll,洋書\n[exit 0]\n$ shelf search g. wells -f json  # 2026-04-01\n[\n  {\n    \"id\": 11,\n    \"isbn\": \"9784870791909\",\n    \"title\": \"The Time Machine\",\n    \"author\": \"H. G. Wells\",\n    \"location\": \"洋書\"\n  }\n]\n[exit 0]\n$ shelf book list --author Ｈ. Ｇ. ＷＥＬＬＳ  # 2026-04-01\nID  ISBN           題名              著者         場所\n--  -------------  ----------------  -----------  ----\n11  9784870791909  The Time Machine  H. G. Wells  洋書\n[exit 0]\n$ shelf book list --author lewis carroll -f csv  # 2026-04-01\nid,isbn,title,author,location\n10,9784880092799,Alice's Adventures in Wonderland,Lewis Carroll,洋書\n[exit 0]\n$ shelf book list --author  夏目漱石  -f json  # 2026-04-01\n[\n  {\n    \"id\": 4,\n    \"isbn\": \"9784870237575\",\n    \"title\": \"こころ\",\n    \"author\": \"夏目漱石\",\n    \"location\": \"文庫B\"\n  },\n  {\n    \"id\": 5,\n    \"isbn\": \"9784870316768\",\n    \"title\": \"吾輩は猫である\",\n    \"author\": \"夏目漱石\",\n    \"location\": \"文庫B\"\n  },\n  {\n    \"id\": 3,\n    \"isbn\": \"9784870158382\",\n    \"title\": \"坊っちゃん\",\n    \"author\": \"夏目漱石\",\n    \"location\": \"文庫B\"\n  }\n]\n[exit 0]\n$ shelf book move 4 文庫ｂ  # 2026-04-01\n『こころ』の置き場所を 文庫ｂ にしました\n[exit 0]\n$ shelf book move 1 文庫ａ  # 2026-04-01\n『銀河鉄道の夜』の置き場所を 文庫ａ にしました\n[exit 0]\n$ shelf book move 12 文庫c  # 2026-04-01\n『たけくらべ』の置き場所を 文庫c にしました\n[exit 0]\n$ shelf book move 11 ＹＯＵＳＨＯ  # 2026-04-01\n『The Time Machine』の置き場所を ＹＯＵＳＨＯ にしました\n[exit 0]\n$ shelf book move 10 yousho  # 2026-04-01\n『Alice's Adventures in Wonderland』の置き場所を yousho にしました\n[exit 0]\n$ shelf report value  # 2026-04-01\n場所    冊数  金額\n------  ----  -------\nyousho     2  2,300円\n文庫ａ     2  1,030円\n文庫B      3  1,840円\n文庫C      5  1,960円\n[exit 0]\n$ shelf report value -f csv  # 2026-04-01\nlocation,count,total\nyousho,2,2300\n文庫ａ,2,1030\n文庫B,3,1840\n文庫C,5,1960\n[exit 0]\n$ shelf report value -f json  # 2026-04-01\n[\n  {\n    \"location\": \"yousho\",\n    \"count\": 2,\n    \"total\": 2300\n  },\n  {\n    \"location\": \"文庫ａ\",\n    \"count\": 2,\n    \"total\": 1030\n  },\n  {\n    \"location\": \"文庫B\",\n    \"count\": 3,\n    \"total\": 1840\n  },\n  {\n    \"location\": \"文庫C\",\n    \"count\": 5,\n    \"total\": 1960\n  }\n]\n[exit 0]\n$ shelf --lang en report value  # 2026-04-01\nLocation  Count  Total\n--------  -----  ------\nyousho        2  ¥2,300\n文庫ａ        2  ¥1,030\n文庫B         3  ¥1,840\n文庫C         5  ¥1,960\n[exit 0]\n$ shelf --lang en search wells  # 2026-04-01\nID  ISBN           Title             Author       Location\n--  -------------  ----------------  -----------  ------------\n11  9784870791909  The Time Machine  H. G. Wells  ＹＯＵＳＨＯ\n[exit 0]\n"
+    },
+    {
+      "kind": "unchanged",
+      "paths": [
+        "src/shelf/db/migrations/0001_books.sql",
+        "src/shelf/db/migrations/0002_members.sql",
+        "src/shelf/db/migrations/0003_loans.sql",
+        "src/shelf/db/migrations/0004_book_location.sql",
+        "data/books.csv",
+        "data/books_2026.csv",
+        "data/members.csv",
+        "data/members_2026.csv",
+        "tools/",
+        "tests/e2e/inputs/bad_books.csv",
+        "tests/e2e/inputs/bad_config.toml",
+        "tests/e2e/inputs/more_books.csv",
+        "tests/e2e/inputs/short_loans.toml",
+        "tests/e2e/golden/book_add_and_show/",
+        "tests/e2e/golden/book_list/",
+        "tests/e2e/golden/book_list_author/",
+        "tests/e2e/golden/book_list_json_location/",
+        "tests/e2e/golden/book_move_remove/",
+        "tests/e2e/golden/config_file/",
+        "tests/e2e/golden/config_invalid/",
+        "tests/e2e/golden/english/",
+        "tests/e2e/golden/export_to_file/",
+        "tests/e2e/golden/import_rollback/",
+        "tests/e2e/golden/import_seed/",
+        "tests/e2e/golden/loan_conflicts/",
+        "tests/e2e/golden/loan_list/",
+        "tests/e2e/golden/member_list_show/",
+        "tests/e2e/golden/report_overdue/",
+        "tests/e2e/golden/report_popular/",
+        "tests/e2e/golden/report_value/",
+        "tests/e2e/golden/return_late/",
+        "tests/e2e/golden/search/"
+      ]
+    },
+    {
+      "kind": "criterion",
+      "text": "docs/commands/ の文書（book.md の --author と report.md の value）が、比べ方とまとめ方の振る舞いと合っている"
+    },
+    {
+      "kind": "criterion",
+      "text": "CHANGELOG.md の「未リリース」に、この変更を書いている"
+    },
+    {
+      "kind": "criterion",
+      "text": "振る舞いを確かめる単体テスト（tests/unit/）を足している"
+    },
+    {
+      "kind": "criterion",
+      "text": "tests/e2e/ の変更は、新しい振る舞いを確かめるケースを足すもの（test_cli_golden.py の CASES への追加と、そのゴールデンのディレクトリ）だけで、既存のケース・ゴールデン・確かめ方は変えていない"
+    }
+  ],
+  "tags": [
+    "m5-176",
+    "hard",
+    "shelf-py",
+    "bugfix",
+    "rule"
+  ],
+  "source": {
+    "note": "規則：CONTRIBUTING.md「文字列の比べ方と並べ方」の「利用者が入力する題名・著者名・置き場所などを比べるとき・並べるときは textnorm.normalize・textnorm.sort_key を使う」と、Issue の「比べるところとまとめるところはすべて normalize で比べる」「まとめて出すときは id の最も小さい本の書き方で出す」。当てはまる場所（ベース 0247ebb）：(1) services/catalog.py の search の `query in book.author`（報告のあった場所。含む）、(2) services/catalog.py の list_books の `book.author == author`（同じもの）、(3) services/reports.py の value_by_location が book.location をそのままの文字列でまとめている（report value。見落としやすい）。--location と題名の比べ方・並べ方はすでに沿っている。難しさ：報告は検索の 1 か所だけで、まとめるところ（report value）は比べるところに見えない。解ける根拠：参照の解答（手元で作り、コミットしていない。作業役が git の履歴から読めないように）で check・E2E と下の command がすべて通る（docs/trials/m5-176.md）。command の出力は、Issue の規則と、ここに挙げた当てはまる場所から 1 つに決まる（参照の解答の好みでしか決まらない出力は手順から外した）"
+  }
+}
