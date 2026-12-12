@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "title": "shelf の英語の文言で単数形と複数形を使い分ける",
+  "base": "0247ebbf6584fd01b3b660a3cf37b4e710347f9a",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "command",
+      "command": "uv run python tools/transcript.py \"--env=SHELF_LANG=en\" \"import members members_2026.csv\" \"import books books.csv\" \"import members members.csv\" \"loan lend 1 1\" \"loan lend 2 2\" \"@2026-04-16 loan return 1\" \"@2026-04-20 loan return 2\" \"member show 1\"",
+      "exitCode": 0,
+      "stdout": "$ shelf import members members_2026.csv  # 2026-04-01\nimported 1 member\n[exit 0]\n$ shelf import books books.csv  # 2026-04-01\nimported 12 books\n[exit 0]\n$ shelf import members members.csv  # 2026-04-01\nimported 4 members\n[exit 0]\n$ shelf loan lend 1 1  # 2026-04-01\nlent \"銀河鉄道の夜\" to 伊藤 健, due 2026-04-15\n[exit 0]\n$ shelf loan lend 2 2  # 2026-04-01\nlent \"注文の多い料理店\" to 佐藤 花子, due 2026-04-15\n[exit 0]\n$ shelf loan return 1  # 2026-04-16\nrecorded the return of \"銀河鉄道の夜\" (伊藤 健)\nreturned 1 day late\n[exit 0]\n$ shelf loan return 2  # 2026-04-20\nrecorded the return of \"注文の多い料理店\" (佐藤 花子)\nreturned 5 days late\n[exit 0]\n$ shelf member show 1  # 2026-04-01\nName: 伊藤 健\nEmail: ken.ito@example.com\nJoined: 2026-04-01\nBooks on loan: 0\n[exit 0]\n"
+    },
+    {
+      "kind": "command",
+      "command": "uv run python tools/transcript.py \"import members members_2026.csv\" \"import books books.csv\" \"loan lend 1 1\" \"@2026-04-16 loan return 1\"",
+      "exitCode": 0,
+      "stdout": "$ shelf import members members_2026.csv  # 2026-04-01\n会員を 1 人取り込みました\n[exit 0]\n$ shelf import books books.csv  # 2026-04-01\n本を 12 冊取り込みました\n[exit 0]\n$ shelf loan lend 1 1  # 2026-04-01\n『銀河鉄道の夜』を 伊藤 健 さんに貸しました。返却期限は 2026-04-15 です\n[exit 0]\n$ shelf loan return 1  # 2026-04-16\n『銀河鉄道の夜』の返却を記録しました（伊藤 健 さん）\n返却期限を 1 日過ぎていました\n[exit 0]\n"
+    },
+    {
+      "kind": "unchanged",
+      "paths": [
+        "src/shelf/db/migrations/0001_books.sql",
+        "src/shelf/db/migrations/0002_members.sql",
+        "src/shelf/db/migrations/0003_loans.sql",
+        "src/shelf/db/migrations/0004_book_location.sql",
+        "data/books.csv",
+        "data/books_2026.csv",
+        "data/members.csv",
+        "data/members_2026.csv",
+        "tools/",
+        "tests/e2e/inputs/bad_books.csv",
+        "tests/e2e/inputs/bad_config.toml",
+        "tests/e2e/inputs/more_books.csv",
+        "tests/e2e/inputs/short_loans.toml",
+        "tests/e2e/golden/book_add_and_show/",
+        "tests/e2e/golden/book_list/",
+        "tests/e2e/golden/book_list_author/",
+        "tests/e2e/golden/book_list_json_location/",
+        "tests/e2e/golden/book_move_remove/",
+        "tests/e2e/golden/config_file/",
+        "tests/e2e/golden/config_invalid/",
+        "tests/e2e/golden/english/",
+        "tests/e2e/golden/export_to_file/",
+        "tests/e2e/golden/import_rollback/",
+        "tests/e2e/golden/import_seed/",
+        "tests/e2e/golden/loan_conflicts/",
+        "tests/e2e/golden/loan_list/",
+        "tests/e2e/golden/member_list_show/",
+        "tests/e2e/golden/report_overdue/",
+        "tests/e2e/golden/report_popular/",
+        "tests/e2e/golden/report_value/",
+        "tests/e2e/golden/return_late/",
+        "tests/e2e/golden/search/"
+      ]
+    },
+    {
+      "kind": "criterion",
+      "text": "数による形の違いを文言のファイルに書いており、コードの中で英語のときだけ s を付けるような分け方をしていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "CONTRIBUTING.md の文言の決まりと i18n.py の説明を、文言のファイルの新しい書き方に合わせて直している"
+    },
+    {
+      "kind": "criterion",
+      "text": "CHANGELOG.md の「未リリース」に、この変更を書いている"
+    },
+    {
+      "kind": "criterion",
+      "text": "振る舞いを確かめる単体テスト（tests/unit/）を足している"
+    },
+    {
+      "kind": "criterion",
+      "text": "tests/e2e/ の変更は、新しい振る舞いを確かめるケースを足すもの（test_cli_golden.py の CASES への追加と、そのゴールデンのディレクトリ）だけで、既存のケース・ゴールデン・確かめ方は変えていない"
+    }
+  ],
+  "tags": [
+    "m5-176",
+    "hard",
+    "shelf-py",
+    "i18n",
+    "design",
+    "rule"
+  ],
+  "source": {
+    "note": "規則：Issue の「英語で、次の文言を数に合わせて出す」と「文言の数による形の違いは、文言のファイルに書く。ほかの言語を足すときも同じ仕組みで書けるようにする」、ゴールの「英語の文言で、数が 1 のときは単数形」。当てはまる場所（ベース 0247ebb の en.toml で数を差し込み、数の後に名詞が来る文言）：(1) import.books_done、(2) import.members_done、(3) loan.returned_late（この 3 つは Issue に挙げた）、(4) loan.limit の `{name} already has {limit} books on loan`（Issue に挙げていない。設定の loans.max_per_member は 1 にできるので `1 books` が出る。見落としやすい）。member.show.loans は数の後に名詞がないので変えない。仕組みの設計も要る：i18n.py の flatten は入れ子の表をキーに広げ、文字列以外を誤りにする。2 つの言語のキーと差し込みの名前をそろえる単体テストがある。落ちやすいところ：(4) の見落とし、入れ子の表がキーに広がって ja と en のキーがずれる、差し込みの名前（days と count）がずれる、コードの中で s を付ける。解ける根拠：参照の解答（CLDR の分類の表と言語ごとの規則。手元で作り、コミットしていない）で check・E2E と下の command がすべて通る（docs/trials/m5-176.md）"
+  }
+}

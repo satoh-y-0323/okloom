@@ -1,0 +1,8 @@
+CREATE TABLE books (
+    id INTEGER PRIMARY KEY,
+    isbn TEXT NOT NULL UNIQUE,
+    title TEXT NOT NULL,
+    author TEXT NOT NULL,
+    price INTEGER NOT NULL DEFAULT 0,
+    added_on TEXT NOT NULL
+);

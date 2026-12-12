@@ -1,0 +1,96 @@
+# 日本語の文言。キーと差し込みの名前は en.toml とそろえる（tests/unit/test_messages.py）
+
+[error]
+prefix = "エラー: {message}"
+
+[config]
+invalid_env = "環境変数 {name} の値 '{value}' が正しくありません"
+invalid_value = "{source} の {key} の値が正しくありません"
+unknown_key = "{source} に知らない設定 {key} があります"
+invalid_file = "{source} を TOML として読めません"
+missing_file = "設定ファイル {source} がありません"
+
+[isbn]
+invalid = "ISBN '{value}' が正しくありません"
+
+[book]
+empty_title = "題名が空です"
+negative_price = "金額 {value} は 0 以上にしてください"
+duplicate = "ISBN {isbn} の本はもう登録されています"
+not_found = "本 '{ref}' が見つかりません"
+on_loan = "『{title}』は貸し出し中なので消せません"
+has_history = "『{title}』には貸し出しの記録があるので消せません"
+added = "登録しました: [{id}] 『{title}』（ISBN {isbn}）"
+moved = "『{title}』の置き場所を {location} にしました"
+removed = "『{title}』を消しました"
+
+[book.show]
+title = "題名: {title}"
+author = "著者: {author}"
+isbn = "ISBN: {isbn}"
+location = "置き場所: {location}"
+available = "状態: 貸し出しできます"
+on_loan = "状態: 貸し出し中（返却期限 {due}）"
+
+[search]
+empty_query = "探す言葉が空です"
+
+[member]
+empty_name = "名前が空です"
+duplicate_email = "メールアドレス {email} の会員はもう登録されています"
+not_found = "会員 {id} が見つかりません"
+added = "登録しました: [{id}] {name}"
+
+[member.show]
+name = "名前: {name}"
+email = "メール: {email}"
+joined = "入会日: {date}"
+loans = "借りている本: {count} 冊"
+loan = "- 『{title}』（返却期限 {due}）"
+
+[loan]
+already_lent = "『{title}』はほかの会員に貸し出し中です"
+limit = "{name} さんはもう {limit} 冊借りています"
+not_lent = "『{title}』は貸し出していません"
+lent = "『{title}』を {name} さんに貸しました。返却期限は {due} です"
+returned = "『{title}』の返却を記録しました（{name} さん）"
+returned_late = "返却期限を {days} 日過ぎていました"
+
+[import]
+missing_columns = "CSV に列 {columns} がありません"
+invalid_price = "{line} 行目: 金額 '{value}' が正しくありません"
+invalid_isbn = "{line} 行目: ISBN '{value}' が正しくありません"
+duplicate = "{line} 行目: ISBN {isbn} の本はもう登録されています"
+empty_name = "{line} 行目: 名前が空です"
+books_done = "本を {count} 冊取り込みました"
+members_done = "会員を {count} 人取り込みました"
+
+[export]
+done = "{path} に書き出しました"
+
+[file]
+not_found = "ファイル {path} が見つかりません"
+not_utf8 = "ファイル {path} を UTF-8 として読めません"
+
+[report]
+no_location = "（場所なし）"
+
+[list]
+empty = "（該当なし）"
+
+[column]
+id = "ID"
+isbn = "ISBN"
+title = "題名"
+author = "著者"
+location = "場所"
+name = "名前"
+email = "メール"
+book_id = "本"
+member = "会員"
+lent_on = "貸出日"
+due_on = "返却期限"
+days = "延滞日数"
+rank = "順位"
+count = "冊数"
+total = "金額"

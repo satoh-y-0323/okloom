@@ -41,8 +41,8 @@ function npmLocked(lockPath: string, name: string): string {
   return lock.packages[`node_modules/${name}`].version;
 }
 
-function uvLocked(name: string): string {
-  const text = readFileSync(join(repoRoot, "examples/cli-py/uv.lock"), "utf8");
+function uvLocked(name: string, lock = "examples/cli-py/uv.lock"): string {
+  const text = readFileSync(join(repoRoot, lock), "utf8");
   const match = new RegExp(
     `\\[\\[package\\]\\]\\r?\\nname = "${name}"\\r?\\nversion = "([^"]+)"`,
   ).exec(text);
@@ -50,12 +50,12 @@ function uvLocked(name: string): string {
   return match[1];
 }
 
-test("このリポジトリ：Okloom 自身と examples の 2 つを、プロジェクトごとに検出する", () => {
+test("このリポジトリ：Okloom 自身と examples の 3 つを、プロジェクトごとに検出する", () => {
   const { projects, warnings } = detectStacks(repoViewOf(repoRoot));
   assert.deepEqual(warnings, []);
   assert.deepEqual(
     projects.map((p) => p.path),
-    [".", "examples/cli-py", "examples/web-ts"],
+    [".", "examples/cli-py", "examples/shelf-py", "examples/web-ts"],
     "packages/cli は npm の workspaces なので、ルートの一部として扱う",
   );
 
@@ -129,10 +129,25 @@ test("このリポジトリ：Okloom 自身と examples の 2 つを、プロジ
   assert.deepEqual(names(py.tools), ["mypy", "pytest", "ruff"]);
   assert.deepEqual(
     py.tools.map((t) => detected(t.version)),
-    ["mypy", "pytest", "ruff"].map(uvLocked),
+    ["mypy", "pytest", "ruff"].map((name) => uvLocked(name)),
   );
   assert.deepEqual(py.frameworks, []);
   assert.deepEqual(cli.databases, []);
+
+  const shelf = project(projects, "examples/shelf-py");
+  assert.deepEqual(
+    shelf.stacks.map((s) => s.ecosystem),
+    ["python"],
+  );
+  const shelfPy = stack(shelf, "python");
+  const shelfVersion = readFileSync(`${repoRoot}examples/shelf-py/.python-version`, "utf8").trim();
+  assert.equal(detected(shelfPy.language.version), shelfVersion);
+  assert.equal(detected(shelfPy.packageManager.name), "uv");
+  assert.deepEqual(names(shelfPy.tools), ["mypy", "pytest", "ruff"]);
+  assert.deepEqual(
+    shelfPy.tools.map((t) => detected(t.version)),
+    ["mypy", "pytest", "ruff"].map((name) => uvLocked(name, "examples/shelf-py/uv.lock")),
+  );
 });
 
 test("engines と .nvmrc が食い違えば、推測せずに候補を根拠つきで並べる", () => {

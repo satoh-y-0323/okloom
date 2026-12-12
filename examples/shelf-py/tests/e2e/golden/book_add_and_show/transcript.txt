@@ -1,0 +1,16 @@
+$ shelf book add --isbn 4-8801-3403-1 --title 山椒大夫 --author 森鴎外 --price 320 --location 文庫B  # 2026-04-01
+登録しました: [1] 『山椒大夫』（ISBN 9784880134031）
+[exit 0]
+$ shelf book show 9784880134031  # 2026-04-01
+題名: 山椒大夫
+著者: 森鴎外
+ISBN: 9784880134031
+置き場所: 文庫B
+状態: 貸し出しできます
+[exit 0]
+$ shelf book add --isbn 978-4-8801-3403-1 --title x --author y  # 2026-04-01
+! エラー: ISBN 9784880134031 の本はもう登録されています
+[exit 1]
+$ shelf book show 2  # 2026-04-01
+! エラー: 本 '2' が見つかりません
+[exit 1]

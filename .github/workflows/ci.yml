@@ -77,6 +77,36 @@ jobs:
           npm run build
           node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
 
+  # 評価セットの伸びしろを作るための、いまの 2 つより大きなサンプル（docs/decisions.md「M5 #176」）。
+  # check と E2E だけを回す（ゲートと init の E2E は web-ts と cli-py で確かめている）
+  example-shelf-py:
+    name: examples/shelf-py (check, E2E)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: examples/shelf-py
+    env:
+      # setup-python で入れた Python だけを使う（uv にダウンロードさせない）
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: examples/shelf-py/.python-version
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run ruff check
+      - run: uv run ruff format --check
+      - run: uv run mypy
+      - run: uv run pytest tests/unit
+      - run: uv run pytest tests/e2e
+
   example-cli-py:
     name: examples/cli-py (check, E2E)
     runs-on: ubuntu-latest

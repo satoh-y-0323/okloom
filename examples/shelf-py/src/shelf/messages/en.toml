@@ -1,0 +1,96 @@
+# English messages. Keep the keys and placeholders in sync with ja.toml (tests/unit/test_messages.py)
+
+[error]
+prefix = "error: {message}"
+
+[config]
+invalid_env = "invalid value '{value}' for environment variable {name}"
+invalid_value = "invalid value for {key} in {source}"
+unknown_key = "unknown setting {key} in {source}"
+invalid_file = "cannot read {source} as TOML"
+missing_file = "config file {source} does not exist"
+
+[isbn]
+invalid = "invalid ISBN '{value}'"
+
+[book]
+empty_title = "the title is empty"
+negative_price = "price {value} must be 0 or more"
+duplicate = "a book with ISBN {isbn} is already registered"
+not_found = "book '{ref}' not found"
+on_loan = "cannot remove \"{title}\": it is on loan"
+has_history = "cannot remove \"{title}\": it has loan records"
+added = "added: [{id}] \"{title}\" (ISBN {isbn})"
+moved = "moved \"{title}\" to {location}"
+removed = "removed \"{title}\""
+
+[book.show]
+title = "Title: {title}"
+author = "Author: {author}"
+isbn = "ISBN: {isbn}"
+location = "Location: {location}"
+available = "Status: available"
+on_loan = "Status: on loan (due {due})"
+
+[search]
+empty_query = "the search query is empty"
+
+[member]
+empty_name = "the name is empty"
+duplicate_email = "a member with email {email} is already registered"
+not_found = "member {id} not found"
+added = "added: [{id}] {name}"
+
+[member.show]
+name = "Name: {name}"
+email = "Email: {email}"
+joined = "Joined: {date}"
+loans = "Books on loan: {count}"
+loan = "- \"{title}\" (due {due})"
+
+[loan]
+already_lent = "\"{title}\" is on loan to another member"
+limit = "{name} already has {limit} books on loan"
+not_lent = "\"{title}\" is not on loan"
+lent = "lent \"{title}\" to {name}, due {due}"
+returned = "recorded the return of \"{title}\" ({name})"
+returned_late = "returned {days} day(s) late"
+
+[import]
+missing_columns = "the CSV has no column {columns}"
+invalid_price = "line {line}: invalid price '{value}'"
+invalid_isbn = "line {line}: invalid ISBN '{value}'"
+duplicate = "line {line}: a book with ISBN {isbn} is already registered"
+empty_name = "line {line}: the name is empty"
+books_done = "imported {count} book(s)"
+members_done = "imported {count} member(s)"
+
+[export]
+done = "wrote {path}"
+
+[file]
+not_found = "file {path} not found"
+not_utf8 = "cannot read file {path} as UTF-8"
+
+[report]
+no_location = "(no location)"
+
+[list]
+empty = "(none)"
+
+[column]
+id = "ID"
+isbn = "ISBN"
+title = "Title"
+author = "Author"
+location = "Location"
+name = "Name"
+email = "Email"
+book_id = "Book"
+member = "Member"
+lent_on = "Lent"
+due_on = "Due"
+days = "Days overdue"
+rank = "Rank"
+count = "Count"
+total = "Total"

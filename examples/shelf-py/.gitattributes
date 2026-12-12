@@ -1,0 +1,2 @@
+# 表計算ソフトから書き出した形（BOM 付き、CRLF）をそのまま保つ
+tests/e2e/inputs/more_books.csv -text

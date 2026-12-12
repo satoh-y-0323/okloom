@@ -1,0 +1,9 @@
+$ shelf import books books.csv  # 2026-04-01
+本を 12 冊取り込みました
+[exit 0]
+$ shelf import members members.csv  # 2026-04-01
+会員を 4 人取り込みました
+[exit 0]
+$ shelf export books -o out/books.csv  # 2026-04-01
+out/books.csv に書き出しました
+[exit 0]

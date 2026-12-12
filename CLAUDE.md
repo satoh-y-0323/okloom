@@ -16,9 +16,9 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 | `.claude-plugin/` | このリポジトリをプラグインのマーケットプレイスにする `marketplace.json` |
 | `.okloom/` | Okloom 自身を `okloom run` で処理するときの設定 `config.json`（下の「Okloom 自身で処理してよい Issue」） |
 | `scripts/` | リポジトリのチェック用スクリプト（プラグインと CLI の版番号の一致など）、npm に公開する前の確かめ（`release-check.ts`。版番号とタグ・package.json・`npm pack` の中身）と、脆弱性のある版に付ける `npm deprecate` の文とコマンドの組み立て（`deprecate.ts`）、テストと CI で CLI が npm のレジストリに問い合わせないようにする読み込み（`test-env.ts`。`node --test` に `--import` で付ける。テストが同期で起動するコマンドに上限を付ける `test-timeout.ts` もここから読む）、通し試験の実行記録を集計する `trial-summary.ts`（`packages/cli/src/records.ts` の読み取りを使う） |
-| `examples/` | Okloom の試行と評価に使うサンプルアプリ。`web-ts/`（TypeScript の Web、タスク一覧。Playwright の E2E）と `cli-py/`（Python の CLI、CSV の集計。uv で動かし、ゴールデンテストの E2E）。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない。コマンドは各ディレクトリの README にある。Okloom が読む設定は各ディレクトリの `.okloom/config.json`、評価セット（M1〜M3 の試験の Issue と、M3・M4 の仕組みや人に回るべき場面を確かめる事例。選び方は `docs/decisions.md`「M4 #123」）は `.okloom/evals/` |
+| `examples/` | Okloom の試行と評価に使うサンプルアプリ。`web-ts/`（TypeScript の Web、タスク一覧。Playwright の E2E）と `cli-py/`（Python の CLI、CSV の集計。uv で動かし、ゴールデンテストの E2E）と `shelf-py/`（Python の CLI、蔵書と貸し出しの管理。いまの 2 つより大きく、規約（`CONTRIBUTING.md`）と既存のテストを読まないと正しく直せない事例と、人に回るべき事例で評価セットに伸びしろを作る。uv で動かし、手順の記録のゴールデンテストの E2E。選び方は `docs/decisions.md`「M5 #176」）。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない。コマンドは各ディレクトリの README にある。Okloom が読む設定は各ディレクトリの `.okloom/config.json`、評価セット（M1〜M3 の試験の Issue と、M3・M4 の仕組みや人に回るべき場面を確かめる事例。選び方は `docs/decisions.md`「M4 #123」。shelf-py は毎回は合格しない事例）は `.okloom/evals/` |
 | `SECURITY.md` | 脆弱性の報告窓口（GitHub の Private vulnerability reporting だけ）・サポートする版（最新だけ）・報告から告知までの流れ。英語の読者向けの短い節もある。直した版の出し方は `docs/release.md` |
-| `docs/` | 設計・決定事項・ロードマップ・参考文献。リリースの手順（パッチ版・セキュリティアドバイザリー・`npm deprecate`）は `docs/release.md`。本物の claude での通し試験の手順と結果は `docs/trials/`（M1 は `docs/trials/m1.md`、M2 は `docs/trials/m2.md`、M3 は `docs/trials/m3.md`、M4 は `docs/trials/m4.md`） |
+| `docs/` | 設計・決定事項・ロードマップ・参考文献。リリースの手順（パッチ版・セキュリティアドバイザリー・`npm deprecate`）は `docs/release.md`。本物の claude での通し試験の手順と結果は `docs/trials/`（M1 は `docs/trials/m1.md`、M2 は `docs/trials/m2.md`、M3 は `docs/trials/m3.md`、M4 は `docs/trials/m4.md`、M5 #176 の評価セットの採点は `docs/trials/m5-176.md`） |
 
 ## コマンド
 
@@ -32,8 +32,8 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 - プラグインを変えたら `claude plugin validate .` と `claude plugin validate ./plugin` で書式を確かめる
 - テストは `*.test.ts` に書き、Node が型を取り除いてそのまま実行する。そのため TypeScript は型を消すだけで動く書き方に限る（`enum`、`namespace` などは使わない。`tsconfig.json` の `erasableSyntaxOnly` で検出される）
 - 改行コードは LF（`.gitattributes`）。Markdown は Biome の整形対象外
-- CI（`.github/workflows/ci.yml`）が PR と main への push で `npm run check` を回す（Node の最低版と v26 系を Ubuntu で、v26 系を Windows と macOS で）。サンプルアプリ 2 つの check と E2E も、別のジョブで Ubuntu で回す。Actions はコミット ID で固定し、版をコメントで添える
-- 依存関係：Dependabot（`.github/dependabot.yml`）が脆弱性の修正 PR をすぐ作り、通常の更新は公開から 7 日待って PR にする。`.github/workflows/audit.yml` が PR・main への push・毎日、`npm audit`（ルートと `examples/web-ts`）と `uv audit`（`examples/cli-py`）を回し、既知の脆弱性が 1 件でもあれば失敗する。依存を足すときは、なぜ自前で書かずに入れるのかを PR に書く
+- CI（`.github/workflows/ci.yml`）が PR と main への push で `npm run check` を回す（Node の最低版と v26 系を Ubuntu で、v26 系を Windows と macOS で）。サンプルアプリ 3 つの check と E2E も、別のジョブで Ubuntu で回す。Actions はコミット ID で固定し、版をコメントで添える
+- 依存関係：Dependabot（`.github/dependabot.yml`）が脆弱性の修正 PR をすぐ作り、通常の更新は公開から 7 日待って PR にする。`.github/workflows/audit.yml` が PR・main への push・毎日、`npm audit`（ルートと `examples/web-ts`）と `uv audit`（`examples/cli-py` と `examples/shelf-py`）を回し、既知の脆弱性が 1 件でもあれば失敗する。依存を足すときは、なぜ自前で書かずに入れるのかを PR に書く
 
 ## 作業の前に読むもの
 

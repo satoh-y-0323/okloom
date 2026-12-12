@@ -24,7 +24,9 @@ updates:
 
   # Python のサンプル（uv.lock）
   - package-ecosystem: uv
-    directory: "/examples/cli-py"
+    directories:
+      - "/examples/cli-py"
+      - "/examples/shelf-py"
     schedule:
       interval: weekly
     cooldown:
