@@ -17,6 +17,7 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 | `.okloom/` | Okloom 自身を `okloom run` で処理するときの設定 `config.json`（下の「Okloom 自身で処理してよい Issue」） |
 | `scripts/` | リポジトリのチェック用スクリプト（プラグインと CLI の版番号の一致など）、npm に公開する前の確かめ（`release-check.ts`。版番号とタグ・package.json・`npm pack` の中身）と、脆弱性のある版に付ける `npm deprecate` の文とコマンドの組み立て（`deprecate.ts`）、テストと CI で CLI が npm のレジストリに問い合わせないようにする読み込み（`test-env.ts`。`node --test` に `--import` で付ける）、通し試験の実行記録を集計する `trial-summary.ts`（`packages/cli/src/records.ts` の読み取りを使う） |
 | `examples/` | Okloom の試行と評価に使うサンプルアプリ。`web-ts/`（TypeScript の Web、タスク一覧。Playwright の E2E）と `cli-py/`（Python の CLI、CSV の集計。uv で動かし、ゴールデンテストの E2E）。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない。コマンドは各ディレクトリの README にある。Okloom が読む設定は各ディレクトリの `.okloom/config.json`、評価セット（M1〜M3 の試験の Issue と、M3・M4 の仕組みや人に回るべき場面を確かめる事例。選び方は `docs/decisions.md`「M4 #123」）は `.okloom/evals/` |
+| `SECURITY.md` | 脆弱性の報告窓口（GitHub の Private vulnerability reporting だけ）・サポートする版（最新だけ）・報告から告知までの流れ。英語の読者向けの短い節もある。直した版の出し方は `docs/release.md` |
 | `docs/` | 設計・決定事項・ロードマップ・参考文献。リリースの手順（パッチ版・セキュリティアドバイザリー・`npm deprecate`）は `docs/release.md`。本物の claude での通し試験の手順と結果は `docs/trials/`（M1 は `docs/trials/m1.md`、M2 は `docs/trials/m2.md`、M3 は `docs/trials/m3.md`、M4 は `docs/trials/m4.md`） |
 
 ## コマンド
