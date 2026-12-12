@@ -8,11 +8,14 @@
  *
  * テストのファイルと、そこから起動する CLI は環境変数を受け継ぐ。すでに決まっていれば（テストが起動した子のプロセス・
  * 自分で決めて動かした人）変えない。確かめそのものを試すテスト（`version-check*.test.ts`）は、自分で決めた値を渡す。
+ *
+ * テストが同期で起動するコマンドに上限を付ける処理（`scripts/test-timeout.ts`）も、ここから読み込む。
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import "./test-timeout.ts";
 
 if (process.env.OKLOOM_NPM_REGISTRY === undefined || process.env.OKLOOM_NPM_REGISTRY === "") {
   const dir = mkdtempSync(join(tmpdir(), "okloom-test-registry-"));
