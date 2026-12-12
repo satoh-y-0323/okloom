@@ -6,7 +6,8 @@
  * git を読むのは呼ぶ側（run.ts）。実際のマージは #57 で行う。
  *
  * 次のどれかに当たったら人に回す。当たったものはすべて返す（最初の 1 つで止めない）。
- * - 規則に関係なく：E2E の証拠がない、検証の段か hook が enforce でない（M2 #59）、設定に規則（approval）がない、プロジェクトの外を変えた、
+ * - 規則に関係なく：E2E の証拠がない、検証の段か hook が enforce でない（M2 #59）、プロファイルが waterfall（M5 #166）、
+ *   設定に規則（approval）がない、プロジェクトの外を変えた、
  *   依存の定義ファイルを変えた、取り込んだ後に Issue の題名か本文が変わった（M2 #58）
  * - 設定の規則：触ったら人に回すパス、ファイル数・行数の上限、Issue のラベル
  */
@@ -15,6 +16,7 @@ import {
   MODE_TARGETS,
   matchesAnyProtectedPattern,
   normalizeRelativePath,
+  type ProcessProfile,
   type VerificationModes,
 } from "./config.ts";
 
@@ -32,6 +34,8 @@ export const APPROVAL_RULES = [
   "e2e_evidence_missing",
   /** 検証の段か hook のモード（設定の modes）が enforce でない。規則に関係なく人に回す（M2 #59） */
   "verification_relaxed",
+  /** プロセスプロファイル（設定の profile）が waterfall。規則に関係なく人に回す（M5 #166） */
+  "waterfall_profile",
   /** 設定に approval がない。何も書かなければ、すべて人に回す */
   "not_configured",
   /** プロジェクトのディレクトリの外のファイルを変えた */
@@ -82,6 +86,8 @@ export type ApprovalInput = {
   };
   /** 検証の段と hook のモード（設定の modes） */
   readonly modes: VerificationModes;
+  /** プロセスプロファイル（設定の profile） */
+  readonly profile: ProcessProfile;
 };
 
 /** 当たった規則 1 つと、その根拠 */
@@ -135,6 +141,14 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
       detail:
         "検証の段か hook が enforce ではありません（設定の modes）。止めずに通した検証があるので、自動マージしません",
       items: relaxed.map((target) => `${target}=${input.modes[target]}`),
+    });
+  }
+  if (input.profile === "waterfall") {
+    hits.push({
+      rule: "waterfall_profile",
+      detail:
+        "プロファイルがウォーターフォール（設定の profile が waterfall）なので、合格した PR も自動マージせず人に回します",
+      items: [],
     });
   }
   if (rules === null) {

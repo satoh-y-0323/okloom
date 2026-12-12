@@ -95,6 +95,7 @@ const report: ProjectReport = {
     issueLabels: ["okloom"],
     maxFailures: 3,
     approval: { maxChangedFiles: 10, maxChangedLines: 300 },
+    profile: "agile",
   },
   configProblems: [],
 };
@@ -319,11 +320,13 @@ test("承認判定の規則（M3 #107）：案の規則を書き、それより�
     maxChangedLines: 300,
   });
   // #107 より前の readiness.json の案には、不合格の上限と承認判定の規則がない
-  const { maxFailures: _m, approval: _a, ...older } = report.config;
+  const { maxFailures: _m, approval: _a, profile: _p, ...older } = report.config;
   const old = JSON.parse(
     renderConfig({ ...report, config: older as ProjectReport["config"] }).text ?? "",
   );
   assert.equal(old.maxFailures, 3);
+  // M5 #166 より前の報告にはプロファイルがない。既定の agile を書く
+  assert.equal(old.profile, "agile");
   assert.deepEqual(old.approval, { maxChangedFiles: 10, maxChangedLines: 300 });
   // 人に回すパスとラベルは入れない（記録し直した現在の動作の記録も、評価役の判定で自動マージする）
   assert.ok(!("escalatePaths" in old.approval));
@@ -401,6 +404,9 @@ test("PR の本文は根拠・結果・足りないもの・確かめる点と�
   );
   assert.match(body, /規則に関係なく人に回るもの：E2E の証拠がない/);
   assert.match(body, /`approval` を消すと、すべての PR が人に回ります/);
+  // プロファイル（M5 #166）：既定の agile と、waterfall にしたときの動き
+  assert.match(body, /300 行以下.*。プロファイルは `agile`（`profile`）/);
+  assert.match(body, /`waterfall` にすると、規則に当たらない PR も自動マージせずにすべて人に回し/);
   assert.match(
     body,
     /- \[ \] `\.okloom\/config\.json` の `approval`（上の「承認判定の規則」）の範囲で、人を待たずに自動マージしてよい/,

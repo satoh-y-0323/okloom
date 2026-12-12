@@ -25,7 +25,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import type { Candidate, Category, Excluded, ProjectCommands, Stage } from "./command-discovery.ts";
 import { e2eDirs } from "./command-discovery.ts";
-import { DEFAULT_MAX_FAILURES, validateConfig } from "./config.ts";
+import {
+  DEFAULT_MAX_FAILURES,
+  DEFAULT_PROFILE,
+  type ProcessProfile,
+  validateConfig,
+} from "./config.ts";
 import { type EvalSet, evalSetProblems } from "./eval-set.ts";
 import { executeCommand } from "./gate.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
@@ -127,6 +132,11 @@ export type DraftConfig = {
   readonly issueLabels: readonly string[];
   readonly maxFailures: number;
   readonly approval: { readonly maxChangedFiles: number; readonly maxChangedLines: number };
+  /**
+   * プロセスプロファイル。コマンドを動かしても決まらないので既定の agile を書き、変えるかは人が決める
+   * （decisions.md「M5 #166」）。M5 #166 より前の報告にはない
+   */
+  readonly profile?: ProcessProfile;
 };
 
 export type ProjectReport = {
@@ -521,6 +531,7 @@ export function assessProject(
     issueLabels: ["okloom"],
     maxFailures: DEFAULT_MAX_FAILURES,
     approval: { ...DEFAULT_APPROVAL },
+    profile: DEFAULT_PROFILE,
   };
   const validation = validateConfig(JSON.parse(JSON.stringify(config)));
   const configProblems = validation.ok ? [] : validation.problems;

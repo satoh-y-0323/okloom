@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  allowsParallelIssues,
   baselineReportChanges,
   ConfigError,
   configPathInRepo,
@@ -46,6 +47,7 @@ test("最小の設定に既定値を埋める", () => {
     issueLabels: ["okloom"],
     maxFailures: 3,
     approval: null,
+    profile: "agile",
     budget: { maxCostUsd: 5, maxMinutes: 60 },
     modes: {
       check: "enforce",
@@ -87,6 +89,27 @@ test("modes の不正な値と知らない項目は示す", () => {
     problems,
     /modes\.e2e: off・observe・enforce のどれかにしてください（いまの値: true）/,
   );
+});
+
+test("プロセスプロファイル（profile）を読む。書かなければ agile で、waterfall だけ Issue 単位の並列をしない（M5 #166）", () => {
+  const omitted = validateConfig(minimal);
+  assert.ok(omitted.ok);
+  assert.equal(omitted.config.profile, "agile");
+  assert.equal(allowsParallelIssues(omitted.config), true);
+  for (const profile of ["agile", "waterfall"] as const) {
+    const result = validateConfig({ ...minimal, profile });
+    assert.ok(result.ok);
+    assert.equal(result.config.profile, profile);
+    assert.equal(allowsParallelIssues(result.config), profile === "agile");
+  }
+});
+
+test("profile の不正な値は示す（M5 #166）", () => {
+  assert.match(
+    problemsOf({ ...minimal, profile: "Waterfall" }),
+    /profile: agile・waterfall のどれかにしてください（いまの値: "Waterfall"）/,
+  );
+  assert.match(problemsOf({ ...minimal, profile: 1 }), /profile: agile・waterfall のどれか/);
 });
 
 test("費用と時間の上限（budget）を読む。書かなかった項目は既定値", () => {
