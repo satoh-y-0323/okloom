@@ -15,9 +15,9 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 | `plugin/` | Claude Code プラグイン `okloom`（スキル、エージェント定義、hook と hook が呼ぶ判定処理）。作業役の定義は `plugin/agents/worker.md`、評価役の定義は `plugin/agents/evaluator.md`。判定処理はビルドせず `.ts` のまま `node` で動かし、npm の依存を持たせない。`plugin/lib/config.ts` はプロジェクトごとの設定の読み込み、`plugin/lib/output-encoding.ts` はコマンドの出力の文字コードの読み分け（UTF-8 として読めない行を、Windows は ANSI コードページ、Linux・macOS はロケールの文字コードで読み直す）で、どちらも `packages/cli/src/` に同じ内容の写しを置く（食い違いは `scripts/shared-files.test.ts` が検出する。正本の plugin 側を直して写す）。Stop hook（`plugin/lib/stop-hook.ts`）は、ベースから何も変えていなければ check を動かさずに通す。hook は `plugin/hooks/hooks.json` に書き、判定処理は `plugin/lib/` に置く。hook は環境変数 `OKLOOM_RUN_ID` があるとき（ランナーが作業役を起動したとき）だけ動く |
 | `.claude-plugin/` | このリポジトリをプラグインのマーケットプレイスにする `marketplace.json` |
 | `.okloom/` | Okloom 自身を `okloom run` で処理するときの設定 `config.json`（下の「Okloom 自身で処理してよい Issue」） |
-| `scripts/` | リポジトリのチェック用スクリプト（プラグインと CLI の版番号の一致など）と、通し試験の実行記録を集計する `trial-summary.ts`（`packages/cli/src/records.ts` の読み取りを使う） |
+| `scripts/` | リポジトリのチェック用スクリプト（プラグインと CLI の版番号の一致など）、npm に公開する前の確かめ（`release-check.ts`。版番号とタグ・package.json・`npm pack` の中身）と、脆弱性のある版に付ける `npm deprecate` の文とコマンドの組み立て（`deprecate.ts`）、通し試験の実行記録を集計する `trial-summary.ts`（`packages/cli/src/records.ts` の読み取りを使う） |
 | `examples/` | Okloom の試行と評価に使うサンプルアプリ。`web-ts/`（TypeScript の Web、タスク一覧。Playwright の E2E）と `cli-py/`（Python の CLI、CSV の集計。uv で動かし、ゴールデンテストの E2E）。それぞれ独立したプロジェクトとして扱い、ルートの workspaces や lint の対象に入れない。コマンドは各ディレクトリの README にある。Okloom が読む設定は各ディレクトリの `.okloom/config.json`、評価セット（M1〜M3 の試験の Issue と、M3・M4 の仕組みや人に回るべき場面を確かめる事例。選び方は `docs/decisions.md`「M4 #123」）は `.okloom/evals/` |
-| `docs/` | 設計・決定事項・ロードマップ・参考文献。本物の claude での通し試験の手順と結果は `docs/trials/`（M1 は `docs/trials/m1.md`、M2 は `docs/trials/m2.md`、M3 は `docs/trials/m3.md`、M4 は `docs/trials/m4.md`） |
+| `docs/` | 設計・決定事項・ロードマップ・参考文献。リリースの手順（パッチ版・セキュリティアドバイザリー・`npm deprecate`）は `docs/release.md`。本物の claude での通し試験の手順と結果は `docs/trials/`（M1 は `docs/trials/m1.md`、M2 は `docs/trials/m2.md`、M3 は `docs/trials/m3.md`、M4 は `docs/trials/m4.md`） |
 
 ## コマンド
 
@@ -26,7 +26,7 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 - 検証ゲートを本物のサンプルアプリにかける E2E（`packages/cli/src/gate.samples.e2e.test.ts`）は、環境変数 `OKLOOM_GATE_SAMPLES=web-ts,cli-py` を付けて `node --test` で動かしたときだけ回る（`npm run check` では飛ばす。CI はサンプルのジョブで回す）。`okloom init --commands --run` を本物のサンプルにかけ、設定の案が手で書いた設定と同じになるか、続けて `--baseline --run` で現在の動作を記録し、`okloom baseline` が同じコードでは通り振る舞いを変えると落ちるかを確かめる E2E（`packages/cli/src/init.samples.e2e.test.ts`）も同じで、`OKLOOM_INIT_SAMPLES=web-ts,cli-py` を付けたときだけ回る
 - `npm run e2e`：`*.e2e.test.ts` だけを動かし、結果を `e2e-results/`（`e2e.txt` と JUnit XML の `junit.xml`。git の管理外）に書く。Okloom 自身を `okloom run` で処理するときの E2E と証拠（`.okloom/config.json`）
 - `npm run format`：Biome で自動修正する
-- 版番号を上げるときは、`packages/cli/package.json` と `plugin/.claude-plugin/plugin.json` の両方を変える。食い違うと `npm run check` が止まる
+- 版番号を上げるときは、`packages/cli/package.json` と `plugin/.claude-plugin/plugin.json` の両方を変える。食い違うと `npm run check` が止まる。公開は `v0.1.0` の形のタグの push で `.github/workflows/release.yml` がする（手順は `docs/release.md`）。`npm run release-check` で公開の前の確かめだけを動かせる
 - プラグインを変えたら `claude plugin validate .` と `claude plugin validate ./plugin` で書式を確かめる
 - テストは `*.test.ts` に書き、Node が型を取り除いてそのまま実行する。そのため TypeScript は型を消すだけで動く書き方に限る（`enum`、`namespace` などは使わない。`tsconfig.json` の `erasableSyntaxOnly` で検出される）
 - 改行コードは LF（`.gitattributes`）。Markdown は Biome の整形対象外

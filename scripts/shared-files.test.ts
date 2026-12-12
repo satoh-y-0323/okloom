@@ -8,11 +8,13 @@ const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 
 /**
  * プラグインと CLI はコードを共有できないので、両方が使う処理は同じ内容のファイルを 2 か所に置く。
+ * npm の tarball にはパッケージのディレクトリの外のファイルを入れられないので、LICENSE も写しを置く（docs/release.md）。
  * 左が正本、右が写し。食い違ったら、正本を直して写す。
  */
 const SHARED_FILES: readonly (readonly [string, string])[] = [
   ["plugin/lib/config.ts", "packages/cli/src/config.ts"],
   ["plugin/lib/output-encoding.ts", "packages/cli/src/output-encoding.ts"],
+  ["LICENSE", "packages/cli/LICENSE"],
 ];
 
 for (const [source, copy] of SHARED_FILES) {
