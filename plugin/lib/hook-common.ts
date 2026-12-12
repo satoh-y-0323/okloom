@@ -6,6 +6,8 @@
 // - OKLOOM_BASE_COMMIT：ベースのコミット ID。設定はここから読む（作業中のファイルは読まない）
 // - OKLOOM_PROJECT_DIR：リポジトリのルートから見たプロジェクトのディレクトリ（既定は `.`）
 // - OKLOOM_EVAL_ID：評価セットの採点（`okloom eval`）の ID。採点のときだけ渡し、記録を採点の置き場所に書く
+// - OKLOOM_EVALUATOR_RUN_ID：評価役として起動したときの実行の ID（OKLOOM_RUN_ID の代わり）。PreToolUse hook は、
+//   秘密らしいファイルの読み取りだけを判定する（docs/decisions.md「M5 #179」）。Stop hook は動かない
 
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -45,6 +47,30 @@ export function workerEnvOf(env: Env): WorkerEnv | undefined {
     projectDir: env.OKLOOM_PROJECT_DIR || ".",
     evalId: evalId === "" ? null : evalId,
   };
+}
+
+export type GuardEnv = WorkerEnv & {
+  /** worker：作業役（OKLOOM_RUN_ID）。evaluator：評価役（OKLOOM_EVALUATOR_RUN_ID） */
+  readonly role: "worker" | "evaluator";
+};
+
+/**
+ * PreToolUse hook が守る相手として起動されていなければ undefined。作業役（OKLOOM_RUN_ID）を評価役
+ * （OKLOOM_EVALUATOR_RUN_ID）より優先する。値が不正なら例外。
+ */
+export function guardEnvOf(env: Env): GuardEnv | undefined {
+  const worker = workerEnvOf(env);
+  if (worker !== undefined) return { ...worker, role: "worker" };
+  const runId = env.OKLOOM_EVALUATOR_RUN_ID ?? "";
+  if (runId === "") return undefined;
+  if (!isSafeId(runId)) throw new Error(`環境変数 OKLOOM_EVALUATOR_RUN_ID が不正です: ${runId}`);
+  const evaluator = workerEnvOf({ ...env, OKLOOM_RUN_ID: runId });
+  return evaluator === undefined ? undefined : { ...evaluator, role: "evaluator" };
+}
+
+/** PreToolUse hook が守る相手として起動されたか（OKLOOM_RUN_ID か OKLOOM_EVALUATOR_RUN_ID がある）。 */
+export function isGuarded(env: Env): boolean {
+  return (env.OKLOOM_RUN_ID ?? "") !== "" || (env.OKLOOM_EVALUATOR_RUN_ID ?? "") !== "";
 }
 
 export function git(cwd: string, args: readonly string[]): string {

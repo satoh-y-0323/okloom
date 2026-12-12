@@ -123,9 +123,11 @@ test("hooks.json は PreToolUse hook を exec form の node で、失敗した�
   assert.deepEqual(matcher.split("|").sort(), [
     "Bash",
     "Edit",
+    "Grep",
     "MultiEdit",
     "NotebookEdit",
     "PowerShell",
+    "Read",
     "Write",
   ]);
   assert.equal(hook.type, "command");
@@ -183,12 +185,14 @@ test("作業役として起動されたら、保護されたパスへの書き�
     runHook(input(repo, "Bash", { command: "cat e2e/a.spec.ts > out.txt" }), env),
     {},
   );
+  // 読み取りは、秘密らしいファイルでなければ通す。Glob は hook を起動しない（M5 #179）
   assert.deepEqual(
     runHook(input(repo, "Read", { file_path: join(repo, "e2e", "a.spec.ts") }), env),
-    {
-      skipped: true,
-    },
+    {},
   );
+  assert.deepEqual(runHook(input(repo, "Glob", { pattern: "**/.env" }), env), {
+    skipped: true,
+  });
 
   const log = join(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "okloom");
   const lines = readFileSync(join(log, "runs", "e2e-run", "pre-tool-use-hook.jsonl"), "utf8")
@@ -207,5 +211,44 @@ test("作業役として起動されたら、保護されたパスへの書き�
       ["deny", "Bash"],
       ["deny", "PowerShell"],
     ],
+  );
+});
+
+test("秘密らしいファイルの読み取りを、作業役でも評価役でも止める（M5 #179）", () => {
+  const { repo, base } = makeRepo();
+  const common = { OKLOOM_BASE_COMMIT: base, OKLOOM_PROJECT_DIR: ".", CLAUDE_PROJECT_DIR: repo };
+  const worker = { ...common, OKLOOM_RUN_ID: "e2e-secret" };
+  const evaluator = { ...common, OKLOOM_EVALUATOR_RUN_ID: "e2e-secret" };
+  for (const env of [worker, evaluator]) {
+    for (const [tool, toolInput] of [
+      ["Read", { file_path: join(repo, ".env") }],
+      ["Grep", { pattern: "TOKEN", path: ".env.local" }],
+      ["Bash", { command: "cat .env" }],
+      ["PowerShell", { command: "Get-Content .\\.env" }],
+    ] as const) {
+      const output = runHook(input(repo, tool, toolInput), env);
+      assert.equal(output.hookSpecificOutput?.permissionDecision, "deny", `${tool}`);
+      assert.match(output.hookSpecificOutput.permissionDecisionReason, /秘密らしいファイル/);
+    }
+    assert.deepEqual(
+      runHook(input(repo, "Read", { file_path: join(repo, ".env.example") }), env),
+      {},
+    );
+  }
+  // 評価役には、保護されたパスと作業役に許さないコマンドの判定をしない
+  assert.deepEqual(
+    runHook(input(repo, "Write", { file_path: join(repo, "e2e", "a.spec.ts") }), evaluator),
+    {},
+  );
+  assert.deepEqual(runHook(input(repo, "Bash", { command: "gh issue list" }), evaluator), {});
+
+  const log = join(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "okloom");
+  const lines = readFileSync(join(log, "runs", "e2e-secret", "pre-tool-use-hook.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(
+    lines.map((line) => line.role),
+    ["worker", "worker", "worker", "worker", "evaluator", "evaluator", "evaluator", "evaluator"],
   );
 });

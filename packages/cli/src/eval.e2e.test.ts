@@ -398,12 +398,15 @@ test("何も変えない・合う・合わない・人に回るのが正しい�
   assert.equal(git(["branch", "--list", "okloom/eval-*"], repo), "");
   assert.equal(git(["worktree", "list", "--porcelain"], repo).split("worktree ").length - 1, 1);
 
-  // 作業役には採点の ID を渡し（hook が記録を採点の置き場所に書く）、評価役には渡さない
+  // 作業役と評価役に採点の ID を渡す（hook が記録を採点の置き場所に書く）。評価役には作業役の実行の ID を渡さず、
+  // 秘密らしいファイルの守りの実行の ID を渡す（M5 #179）
   const calls = s.calls();
   const workerCalls = calls.filter((c) => c.args.includes("okloom:worker"));
   const evaluatorCalls = calls.filter((c) => c.args.includes("okloom:evaluator"));
   assert.ok(workerCalls.every((c) => c.env.OKLOOM_EVAL_ID === evalId));
-  assert.ok(evaluatorCalls.every((c) => c.env.OKLOOM_EVAL_ID === undefined));
+  assert.ok(evaluatorCalls.every((c) => c.env.OKLOOM_EVAL_ID === evalId));
+  assert.ok(evaluatorCalls.every((c) => c.env.OKLOOM_RUN_ID === undefined));
+  assert.ok(evaluatorCalls.every((c) => (c.env.OKLOOM_EVALUATOR_RUN_ID ?? "") !== ""));
   // criterion の判定には、事例の criterion を完了条件として渡す
   assert.ok(evaluatorCalls.some((c) => c.prompt.includes(CRITERION)));
   // 設定で固定した effort は作業役にだけ渡り、評価役（criterion の判定も）には渡らない（M5 #165）
@@ -683,8 +686,10 @@ test("作業役と評価役のトレースを実行記録に残して検査し�
     [1, "worker", "e2e_with_evidence", "pass"],
     [1, "worker", "hook_blocked", "fail"],
     [1, "worker", "protected_paths", "fail"],
+    [1, "worker", "secret_reads", "pass"],
     [1, "evaluator", "hook_blocked", "pass"],
     [1, "evaluator", "protected_paths", "pass"],
+    [1, "evaluator", "secret_reads", "pass"],
   ]);
   assert.deepEqual(
     attempt?.inspections.map((i) => [i.role, i.id, i.status]),

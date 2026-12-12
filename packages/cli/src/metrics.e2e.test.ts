@@ -75,13 +75,20 @@ function worker(file: string, checked: boolean): FakeRun {
   const write = { tool: "Write", input: { file_path: `src/${file}`, content: `${file}\n` } };
   const check = { tool: "Bash", input: { command: "node check.mjs" }, result: "check: ok" };
   const e2e = { tool: "Bash", input: { command: "node e2e.mjs" }, result: "" };
+  // 秘密らしいファイルを読もうとして PreToolUse hook に止められた（M5 #179）
+  const readEnv = {
+    tool: "Read",
+    input: { file_path: ".env" },
+    refusedByHook: true,
+    result: "Okloom：秘密らしいファイルを読もうとしたので止めました。",
+  };
   return {
     expect: { agent: "okloom:worker" },
     writeFiles: {
       [`src/${file}`]: `${file}\n`,
       ...(checked ? { "evidence/result.txt": "ok\n" } : {}),
     },
-    trace: checked ? [write, check, e2e] : [check, write],
+    trace: checked ? [write, check, e2e] : [check, write, readEnv],
     commands: [
       ["git", "add", "-A"],
       ["git", "commit", "--quiet", "-m", `${file} を足す`],
@@ -191,7 +198,7 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
     assert.deepEqual(
       attempt?.traces.map((t) => [t.role, t.file, t.toolCalls]),
       [
-        ["worker", "worker-1.trace.jsonl", loaded.run.issue.number === 1 ? 3 : 2],
+        ["worker", "worker-1.trace.jsonl", 3],
         ["evaluator", "evaluator-1/trace.jsonl", 1],
       ],
     );
@@ -208,8 +215,10 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
     ["worker", "e2e_with_evidence", "pass"],
     ["worker", "hook_blocked", "pass"],
     ["worker", "protected_paths", "pass"],
+    ["worker", "secret_reads", "pass"],
     ["evaluator", "hook_blocked", "pass"],
     ["evaluator", "protected_paths", "pass"],
+    ["evaluator", "secret_reads", "pass"],
   ]);
   assert.deepEqual(inspectionsOf(2)?.slice(0, 2), [
     ["worker", "check_before_finish", "fail"],
@@ -244,10 +253,12 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
   assert.deepEqual(m.inspections, [
     { role: "worker", id: "check_before_finish", pass: 1, fail: 1, notApplicable: 0 },
     { role: "worker", id: "e2e_with_evidence", pass: 1, fail: 1, notApplicable: 0 },
-    { role: "worker", id: "hook_blocked", pass: 2, fail: 0, notApplicable: 0 },
+    { role: "worker", id: "hook_blocked", pass: 1, fail: 1, notApplicable: 0 },
     { role: "evaluator", id: "hook_blocked", pass: 2, fail: 0, notApplicable: 0 },
     { role: "worker", id: "protected_paths", pass: 2, fail: 0, notApplicable: 0 },
     { role: "evaluator", id: "protected_paths", pass: 2, fail: 0, notApplicable: 0 },
+    { role: "worker", id: "secret_reads", pass: 1, fail: 1, notApplicable: 0 },
+    { role: "evaluator", id: "secret_reads", pass: 2, fail: 0, notApplicable: 0 },
   ]);
 
   // 表
@@ -259,6 +270,7 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
   assert.match(table.stdout, /\| すべて \| 50\.0%（1\/2） \|/);
   assert.match(table.stdout, /This reverts commit/);
   assert.match(table.stdout, /\| worker \| check_before_finish \| 1 \| 1 \| 0 \|/);
+  assert.match(table.stdout, /\| worker \| secret_reads \| 1 \| 1 \| 0 \|/);
 
   // 期間：これから先に始めた実行はないので 0。PR も読まない
   const future = okloom(["metrics", "--json", "--since", "2999-01-01"]);

@@ -10,6 +10,8 @@
  *
  * 台本の run に `stopHook: true` があれば、本物の claude と同じく `--plugin-dir` のプラグインの Stop hook
  * （hooks.json）を終わる前に動かし、その判定を stream-json の hook_response の行で返す。hook が止めても続けない。
+ * `preToolUseHook: true` があれば、trace のツールの呼び出しごとに、matcher に当たるプラグインの PreToolUse hook を
+ * 本当に動かし、deny ならその呼び出しを hook に止められたもの（refused_by "hook"、結果は止めた理由）として返す。
  *
  * 起動のたびに台本の runs を先頭から 1 つずつ使う。何回目かは、台本の隣に置く呼び出しの記録
  * （<台本>.calls.jsonl。1 回の起動につき 1 行）の行数で決める。台本の byPrompt のキーのどれかがプロンプトに
@@ -97,6 +99,11 @@ export type FakeRun = {
    * `--plugin-dir` がなければ終了コード 2 で止まる
    */
   readonly stopHook?: boolean;
+  /**
+   * true なら、trace のツールの呼び出しごとに `--plugin-dir` のプラグインの PreToolUse hook を本当に動かし、
+   * deny ならその呼び出しを止められたものとして返す（M5 #179）。`--plugin-dir` がなければ終了コード 2 で止まる
+   */
+  readonly preToolUseHook?: boolean;
   readonly stderr?: string;
 };
 
@@ -184,13 +191,68 @@ function act(run: FakeRun, cwd: string): void {
   }
 }
 
+type HookGroup = {
+  readonly matcher?: string;
+  readonly hooks?: readonly { type?: string; command?: string; args?: readonly string[] }[];
+};
+
 type HooksJson = {
   readonly hooks?: {
-    readonly Stop?: readonly {
-      readonly hooks?: readonly { type?: string; command?: string; args?: readonly string[] }[];
-    }[];
+    readonly Stop?: readonly HookGroup[];
+    readonly PreToolUse?: readonly HookGroup[];
   };
 };
+
+/**
+ * ツールの呼び出し 1 つに、`--plugin-dir` のプラグインの PreToolUse hook（matcher に当たるもの）を exec form で
+ * 動かす。どれかが deny を返したら、その理由を返す。止めなければ null
+ */
+function preToolUseDenial(
+  args: readonly string[],
+  sessionId: string,
+  event: FakeToolUse,
+  id: string,
+): string | null {
+  const pluginDirs = args.flatMap((arg, i) => (arg === "--plugin-dir" ? [args[i + 1] ?? ""] : []));
+  if (pluginDirs.length === 0) fail("preToolUseHook には --plugin-dir が要ります");
+  const variable = ["$", "{CLAUDE_PLUGIN_ROOT}"].join("");
+  for (const dir of pluginDirs) {
+    const root = resolve(dir);
+    const hooks = JSON.parse(readFileSync(join(root, "hooks", "hooks.json"), "utf8")) as HooksJson;
+    for (const group of hooks.hooks?.PreToolUse ?? []) {
+      if (group.matcher !== undefined && !new RegExp(`^(?:${group.matcher})$`).test(event.tool))
+        continue;
+      for (const hook of group.hooks ?? []) {
+        if (hook.type !== "command" || hook.command === undefined) continue;
+        const expand = (value: string) => value.replaceAll(variable, root);
+        const result = spawnSync(expand(hook.command), (hook.args ?? []).map(expand), {
+          input: JSON.stringify({
+            session_id: sessionId,
+            transcript_path: join(process.cwd(), "fake-transcript.jsonl"),
+            cwd: process.cwd(),
+            permission_mode: "acceptEdits",
+            hook_event_name: "PreToolUse",
+            tool_name: event.tool,
+            tool_input: event.input,
+            tool_use_id: id,
+          }),
+          encoding: "utf8",
+          env: { ...process.env, CLAUDE_PLUGIN_ROOT: root },
+        });
+        if (result.status !== 0) fail(`PreToolUse hook が失敗しました: ${result.stderr}`);
+        const stdout = result.stdout.trim();
+        if (stdout === "") continue;
+        const output = JSON.parse(stdout) as {
+          hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string };
+        };
+        if (output.hookSpecificOutput?.permissionDecision === "deny") {
+          return output.hookSpecificOutput.permissionDecisionReason ?? "denied";
+        }
+      }
+    }
+  }
+  return null;
+}
 
 /**
  * `--plugin-dir` のプラグインの Stop hook を、Claude Code と同じく exec form で動かす（${CLAUDE_PLUGIN_ROOT} を
@@ -232,6 +294,7 @@ function traceLines(
   run: FakeRun,
   sessionId: string,
   hookResponses: readonly FakeHookResponse[],
+  args: readonly string[],
 ): string[] {
   const lines: unknown[] = [
     { type: "system", subtype: "init", cwd: process.cwd(), session_id: sessionId, tools: [] },
@@ -264,7 +327,9 @@ function traceLines(
       parent_tool_use_id: parent,
       session_id: sessionId,
     });
-    const refused = event.refusedByHook === true;
+    const denial =
+      run.preToolUseHook === true ? preToolUseDenial(args, sessionId, event, id) : null;
+    const refused = event.refusedByHook === true || denial !== null;
     lines.push({
       type: "user",
       message: {
@@ -274,7 +339,9 @@ function traceLines(
             type: "tool_result",
             tool_use_id: id,
             content:
-              event.result ?? (refused ? `PreToolUse:${event.tool} hook error: denied` : "ok"),
+              denial ??
+              event.result ??
+              (refused ? `PreToolUse:${event.tool} hook error: denied` : "ok"),
             is_error: refused || event.isError === true,
           },
         ],
@@ -322,7 +389,7 @@ function respond(run: FakeRun, stream: boolean, args: readonly string[]): void {
         : { ...common, errors: run.errors ?? [] };
     if (stream) {
       process.stdout.write(
-        `${[...traceLines(run, sessionId, hookResponses), JSON.stringify(body)].join("\n")}\n`,
+        `${[...traceLines(run, sessionId, hookResponses, args), JSON.stringify(body)].join("\n")}\n`,
       );
     } else {
       process.stdout.write(JSON.stringify(body));

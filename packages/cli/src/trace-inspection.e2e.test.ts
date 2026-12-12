@@ -169,7 +169,13 @@ test("okloom run：ヒアドキュメントで書き換えて末尾で check と
   assert.equal(attempts.length, 2, run.stdout);
   const statusOf = (attempt: number) =>
     attempts[attempt - 1]?.inspections
-      .filter((i) => i.role === "worker" && i.id !== "hook_blocked" && i.id !== "protected_paths")
+      .filter(
+        (i) =>
+          i.role === "worker" &&
+          i.id !== "hook_blocked" &&
+          i.id !== "protected_paths" &&
+          i.id !== "secret_reads",
+      )
       .map((i) => [i.id, i.status]);
   assert.deepEqual(statusOf(1), [
     ["check_before_finish", "pass"],

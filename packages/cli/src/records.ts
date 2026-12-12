@@ -440,6 +440,10 @@ export type PreToolUseHookLine = {
   /** observe：設定のモードが observe なので、止めるはずのものを止めずに通した（M2 #59） */
   readonly decision: "deny" | "error" | "observe";
   readonly hits: readonly { readonly path: string; readonly protectedBy: string }[];
+  /** 作業役か評価役か（M5 #179 より前の記録は作業役） */
+  readonly role: "worker" | "evaluator";
+  /** 読もうとした秘密らしいファイル（M5 #179。それより前の記録は空） */
+  readonly secrets: readonly { readonly path: string; readonly pattern: string }[];
   readonly problems: readonly string[];
 };
 
@@ -1058,6 +1062,15 @@ function parsePreToolUseHookLine(value: unknown): PreToolUseHookLine {
       return {
         path: stringAt(h, "path", `行.hits[${i}]`),
         protectedBy: stringAt(h, "protectedBy", `行.hits[${i}]`),
+      };
+    }),
+    role:
+      o.role === undefined ? "worker" : oneOf(o, "role", "行", ["worker", "evaluator"] as const),
+    secrets: (o.secrets === undefined ? [] : arrayAt(o, "secrets", "行")).map((secret, i) => {
+      const s = objectAt(secret, `行.secrets[${i}]`);
+      return {
+        path: stringAt(s, "path", `行.secrets[${i}]`),
+        pattern: stringAt(s, "pattern", `行.secrets[${i}]`),
       };
     }),
     problems: stringsAt(o, "problems", "行"),

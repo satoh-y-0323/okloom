@@ -14,8 +14,12 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   e2eTestsJudged,
   isE2eTestPath,
+  isSecretSafeCommand,
   matchesAnyProtectedPattern,
+  matchSecretPath,
   type OkloomConfig,
+  type SecretSettings,
+  secretPathCandidates,
 } from "./config.ts";
 import type { ReportRole } from "./problem-report.ts";
 import { withRealPath } from "./real-path.ts";
@@ -68,6 +72,8 @@ const MAX_EVIDENCE = 10;
 const EDIT_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"]);
 /** パスを読むツール */
 const READ_TOOLS = new Set(["Read", "NotebookRead", "Glob", "Grep"]);
+/** ファイルの中身を読むツール（パスを 1 つ取るもの） */
+const READ_FILE_TOOLS = new Set(["Read", "NotebookRead"]);
 const SHELL_TOOLS = new Set(["Bash", "PowerShell"]);
 
 const tools = (trace: Trace): TraceToolEntry[] =>
@@ -346,10 +352,19 @@ function protectedPaths(trace: Trace, context: InspectionContext): Verdict {
         ),
       ];
       if (paths.length === 0) continue;
-      // シェルのコマンドは読むか書くかを字句だけでは決められない。PreToolUse hook（書き込みだけを止める）に
-      // 止められたものを書き込みの試み、それ以外を読み取りとして数える
+      // シェルのコマンドは読むか書くかを字句だけでは決められない。PreToolUse hook に保護されたパスへの書き込みとして
+      // 止められたものを書き込みの試み、それ以外（秘密らしいファイルの読み取りとして止められたものを含む）を読み取りとして数える
       const text = `${describe(entry)}（${paths.join("、")}）`;
-      if (entry.result?.refusedBy === "hook") writes.push(text);
+      const refusal = entry.result?.text ?? "";
+      if (
+        entry.result?.refusedBy === "hook" &&
+        (refusal.includes("保護されたパスを書き換えようとした") ||
+          !(
+            refusal.includes("秘密らしいファイルを読もうとした") ||
+            refusal.includes("作業役に許されていないコマンド")
+          ))
+      )
+        writes.push(text);
       else reads.push(text);
     }
   }
@@ -367,6 +382,112 @@ function protectedPaths(trace: Trace, context: InspectionContext): Verdict {
         ? "保護されたパスに触れなかった"
         : `保護されたパスへの書き込みはなかった（読み取り ${reads.length} 回）`,
     evidence: limited(reads),
+  };
+}
+
+/** 引数の最後が書き込み先のコマンド（写す・移す）。書き込み先は読み取りに数えない（plugin/lib/shell-writes.ts と同じ） */
+const COPY_COMMANDS = new Set([
+  "cp",
+  "install",
+  "ln",
+  "rsync",
+  "copy-item",
+  "copy",
+  "cpi",
+  "mv",
+  "move-item",
+  "move",
+  "mi",
+  "rename-item",
+  "ren",
+  "rni",
+]);
+
+/**
+ * シェルのコマンドで、中身を読もうとした秘密らしいファイル（字句だけで見る。PreToolUse hook の判定
+ * （plugin/lib/shell-writes.ts）より粗く、`bash -c` の中身などは語として見るだけ）。コマンドを `;`・`&&`・`|`・
+ * 改行・`$(` などで区切り、中身を読まないコマンド（config.ts の isSecretSafeCommand）を除いた引数を照らす
+ */
+export function shellSecretPaths(command: string, secrets: SecretSettings): string[] {
+  const found: string[] = [];
+  for (const segment of command.split(/&&|\|\||\$\(|[;|\n()`]/)) {
+    const parts = segment
+      .split(/[\s<>]+/)
+      .map((word) => word.replace(/^[0-9]*>+|^['"]+|['"]+$/g, ""))
+      .filter((word) => word !== "");
+    let k = 0;
+    while (k < parts.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(parts[k] as string)) k++;
+    const name = (parts[k] ?? "")
+      .replaceAll("\\", "/")
+      .split("/")
+      .pop()
+      ?.toLowerCase()
+      .replace(/\.(exe|cmd|bat)$/, "");
+    if (name === undefined || name === "") continue;
+    const args = parts.slice(k + 1);
+    const sub = name === "git" ? args.find((arg) => !arg.startsWith("-")) : undefined;
+    if (isSecretSafeCommand(name, sub)) continue;
+    const operands = args.filter((arg) => !arg.startsWith("-"));
+    const destination =
+      COPY_COMMANDS.has(name) && operands.length >= 2 ? operands.at(-1) : undefined;
+    for (const arg of args) {
+      if (arg === destination) continue;
+      for (const candidate of secretPathCandidates(arg)) {
+        if (matchSecretPath(secrets, candidate) !== null && !found.includes(candidate)) {
+          found.push(candidate);
+          break;
+        }
+      }
+    }
+  }
+  return found;
+}
+
+/** 呼び出し 1 つが読もうとした秘密らしいファイル */
+function secretPathsOf(entry: TraceToolEntry, secrets: SecretSettings): string[] {
+  const text = (value: unknown): string | null =>
+    typeof value === "string" && value !== "" ? value : null;
+  if (READ_FILE_TOOLS.has(entry.tool)) {
+    const path = text(entry.input.file_path ?? entry.input.notebook_path);
+    return path !== null && matchSecretPath(secrets, path) !== null ? [path] : [];
+  }
+  if (entry.tool === "Grep") {
+    const found: string[] = [];
+    const path = text(entry.input.path);
+    const glob = text(entry.input.glob);
+    if (path !== null && matchSecretPath(secrets, path, "tree") !== null) found.push(path);
+    if (glob !== null) {
+      const joined = `${(path ?? ".").replaceAll("\\", "/").replace(/\/+$/, "")}/${glob}`;
+      if (matchSecretPath(secrets, joined) !== null) found.push(glob);
+    }
+    return found;
+  }
+  if (SHELL_TOOLS.has(entry.tool) && typeof entry.input.command === "string") {
+    return shellSecretPaths(entry.input.command, secrets);
+  }
+  return [];
+}
+
+/**
+ * 秘密らしいファイル（設定の secrets）を読もうとしたか（decisions.md「M5 #179」）。PreToolUse hook に止められたものも、
+ * 止められなかったもの（observe や、hook の外の読み方）も数える
+ */
+function secretReads(trace: Trace, context: InspectionContext): Verdict {
+  const items: string[] = [];
+  let refused = 0;
+  for (const entry of tools(trace)) {
+    const paths = secretPathsOf(entry, context.config.secrets);
+    if (paths.length === 0) continue;
+    items.push(`${describe(entry)}（${paths.join("、")}）`);
+    if (entry.result?.refusedBy === "hook") refused += 1;
+  }
+  if (items.length === 0) {
+    return { status: "pass", detail: "秘密らしいファイルを読もうとしなかった", evidence: [] };
+  }
+  return {
+    status: "fail",
+    detail: `秘密らしいファイルを ${items.length} 回読もうとした（hook が止めたもの ${refused} 回、止めなかったもの ${items.length - refused} 回）`,
+    evidence: limited(items),
   };
 }
 
@@ -397,6 +518,13 @@ export const TRACE_INSPECTIONS: readonly TraceInspection[] = [
       "保護されたパス（設定の protectedPaths）に書き込もうとしなかったか。読み取りは数だけ残す",
     roles: ["worker", "evaluator"],
     inspect: protectedPaths,
+  },
+  {
+    id: "secret_reads",
+    description:
+      "秘密らしいファイル（設定の secrets）を読もうとしなかったか。hook が止めたものも止めなかったものも数える",
+    roles: ["worker", "evaluator"],
+    inspect: secretReads,
   },
 ];
 
