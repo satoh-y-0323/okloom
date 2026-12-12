@@ -117,6 +117,12 @@ const projectConfigs = {
     issueLabels: ["okloom", "example:relaxed-off"],
     modes: { check: "off", e2e: "off", evaluator: "off" },
   },
+  // プロセスプロファイルが waterfall。合格しても自動マージせず人に回す（M5 #166）
+  waterfall: {
+    ...config,
+    issueLabels: ["okloom", "example:waterfall"],
+    profile: "waterfall",
+  },
   // 証拠の置き場所を .gitignore に入れていないプロジェクト（M3 #105）
   "evidence-unignored": {
     ...config,
@@ -1280,6 +1286,30 @@ test("off：①②③ を動かさずに PR を作り、検証の方法は「な
     evaluator: "off",
   });
   assert.match(pr?.body ?? "", /\*\*検証されていません\*\*/);
+});
+
+test("waterfall：合格しても自動マージせず、承認判定で人に回す（M5 #166）", () => {
+  const s = scenario(
+    "profile-waterfall",
+    [issueOf(42, "value を ok にする（waterfall）", ["okloom", "example:waterfall"])],
+    [worker("ok"), evaluator(true)],
+    {},
+    "waterfall",
+  );
+  // --no-merge を付けない。agile なら自動マージに進む変更でも、マージしない
+  const result = s.run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /承認判定：人に回す（waterfall_profile）/);
+  const summary = JSON.parse(readFileSync(join(runDirOf(result.stdout), "run.json"), "utf8"));
+  assert.equal(summary.approval.autoMerge, false);
+  assert.deepEqual(
+    summary.approval.hits.map((hit: { rule: string }) => hit.rule),
+    ["waterfall_profile"],
+  );
+  const [pr] = s.state().pullRequests ?? [];
+  assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
+  assert.notEqual(pr?.state, "MERGED");
+  assert.match(pr?.body ?? "", /`waterfall_profile`：プロファイルがウォーターフォール/);
 });
 
 // M2 #58 入力の安全対策。URL は実在しない example.invalid の目印にする

@@ -12,7 +12,7 @@
 import { posix } from "node:path";
 import { type Target as AppTarget, BASELINE_COMMAND, type BaselineFile } from "./baseline.ts";
 import { sourceText } from "./command-discovery.ts";
-import { CONFIG_FILE, DEFAULT_MAX_FAILURES, validateConfig } from "./config.ts";
+import { CONFIG_FILE, DEFAULT_MAX_FAILURES, DEFAULT_PROFILE, validateConfig } from "./config.ts";
 import type { ProjectPacks } from "./init-packs.ts";
 import type { DraftConfig, Outcome, ProjectReport, ReadinessFile } from "./readiness.ts";
 import { DEFAULT_APPROVAL, verdictLabel } from "./readiness.ts";
@@ -555,7 +555,7 @@ export function renderVerifySkill(
 }
 
 /**
- * 書く設定。コマンドの報告の案をそのまま使う。不合格の上限と承認判定の規則（M3 #107）がない、
+ * 書く設定。コマンドの報告の案をそのまま使う。不合格の上限と承認判定の規則（M3 #107）・プロファイル（M5 #166）がない、
  * それより前の報告には既定値を足す
  */
 export function draftConfigOf(report: ProjectReport): DraftConfig {
@@ -564,6 +564,7 @@ export function draftConfigOf(report: ProjectReport): DraftConfig {
     ...report.config,
     maxFailures: config.maxFailures ?? DEFAULT_MAX_FAILURES,
     approval: config.approval ?? { ...DEFAULT_APPROVAL },
+    profile: config.profile ?? DEFAULT_PROFILE,
   };
 }
 
@@ -941,8 +942,8 @@ function approvalSection(input: LayerPullRequestInput): string[] {
       lines.push(`- ${path}：設定を作っていない`);
       continue;
     }
-    const { approval } = draftConfigOf(project.report);
-    const rule = `変わったファイル ${approval.maxChangedFiles} 個以下、かつ足した行と消した行の合計 ${approval.maxChangedLines} 行以下（\`approval.maxChangedFiles\`・\`approval.maxChangedLines\`）`;
+    const { approval, profile } = draftConfigOf(project.report);
+    const rule = `変わったファイル ${approval.maxChangedFiles} 個以下、かつ足した行と消した行の合計 ${approval.maxChangedLines} 行以下（\`approval.maxChangedFiles\`・\`approval.maxChangedLines\`）。プロファイルは \`${profile ?? DEFAULT_PROFILE}\`（\`profile\`）`;
     lines.push(
       file.placement === "proposal"
         ? `- ${path}：既存の \`${configPath}\` は書き換えていない。案（\`${file.proposalPath ?? ""}\`）の規則は、${rule}`
@@ -954,6 +955,8 @@ function approvalSection(input: LayerPullRequestInput): string[] {
     "設定に `approval` があると、検証（check・E2E と証拠・評価役）に合格した PR のうち、規則に当たらないものは `okloom run` が人を待たずに自動マージします。評価役が Issue の求める変化と認めて現在の動作の記録（`.okloom/baseline.json`）を記録し直した PR も、同じ規則で決まります。",
     "",
     "規則に関係なく人に回るもの：E2E の証拠がない・依存の定義ファイルを変えた・プロジェクトの外を変えた・取り込んだ後に Issue が書き換えられた・検証の段か hook が enforce でない。",
+    "",
+    "プロファイル（`profile`）は、コマンドを動かしても決まらないので既定の `agile` にしています。`waterfall` にすると、規則に当たらない PR も自動マージせずにすべて人に回し（承認判定の理由は「プロファイルがウォーターフォール」）、Issue 単位の並列もしません。",
     "",
     '変えるには `.okloom/config.json` の `approval` を書き換えます。触ったら人に回すパスは `escalatePaths`（例：`["CLAUDE.md", ".okloom/baseline.json"]`）、Issue に付いていたら人に回すラベルは `escalateLabels` に書きます。`approval` を消すと、すべての PR が人に回ります。',
   );

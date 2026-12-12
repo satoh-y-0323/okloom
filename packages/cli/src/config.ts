@@ -47,6 +47,21 @@ export const MODE_TARGETS = ["check", "e2e", "evaluator", "stopHook", "preToolUs
 export type ModeTarget = (typeof MODE_TARGETS)[number];
 export type VerificationModes = { readonly [K in ModeTarget]: Mode };
 
+/**
+ * プロセスプロファイル（decisions.md「M5 #166」）。agile：小さな Issue を続けて投入し、合格した PR は承認判定の規則で
+ * 自動マージする。waterfall：合格した PR をすべて人に回し（承認ゲート）、Issue 単位の並列をしない。
+ */
+export const PROCESS_PROFILES = ["agile", "waterfall"] as const;
+export type ProcessProfile = (typeof PROCESS_PROFILES)[number];
+
+/** 書かなかったときのプロファイル。M5 #166 より前の動きと同じ。 */
+export const DEFAULT_PROFILE: ProcessProfile = "agile";
+
+/** Issue 単位の並列（別の Issue を 1 回の okloom run の中で並べる）をしてよいか。waterfall ではしない。 */
+export function allowsParallelIssues(config: Pick<OkloomConfig, "profile">): boolean {
+  return config.profile !== "waterfall";
+}
+
 /** 既定のモード。すべて enforce（M2 #59 より前の動き）。 */
 export const DEFAULT_MODES: VerificationModes = {
   check: "enforce",
@@ -96,6 +111,8 @@ export type OkloomConfig = {
    * すべての PR を人に回す。判定は packages/cli/src/approval.ts。
    */
   readonly approval: ApprovalRules | null;
+  /** プロセスプロファイル。書かなければ agile。 */
+  readonly profile: ProcessProfile;
   /** Issue 1 件あたりの費用と時間の上限。書かなければ既定値。 */
   readonly budget: BudgetLimits;
   /** 検証の段と hook のモード。書かなかったものは enforce。 */
@@ -153,6 +170,7 @@ const KNOWN_KEYS = [
   "issueLabels",
   "maxFailures",
   "approval",
+  "profile",
   "budget",
   "modes",
   "effort",
@@ -301,6 +319,7 @@ export function validateConfig(value: unknown): ValidationResult {
     maxFailures = positiveInteger(value.maxFailures, "maxFailures", problems) ?? maxFailures;
   }
   const approval = value.approval === undefined ? null : approvalOf(value.approval, problems);
+  const profile = profileOf(value.profile, problems);
   const budget = budgetOf(value.budget, problems);
   const modes = modesOf(value.modes, problems);
   const effort = effortOf(value.effort, problems);
@@ -320,6 +339,7 @@ export function validateConfig(value: unknown): ValidationResult {
       issueLabels,
       maxFailures,
       approval,
+      profile,
       budget,
       modes,
       effort,
@@ -348,6 +368,18 @@ function effortOf(value: unknown, problems: string[]): EffortSettings {
     effort[role] = level as Effort;
   }
   return effort;
+}
+
+/** `profile`（プロセスプロファイル）を読む。書かなければ agile。 */
+function profileOf(value: unknown, problems: string[]): ProcessProfile {
+  if (value === undefined) return DEFAULT_PROFILE;
+  if (typeof value !== "string" || !(PROCESS_PROFILES as readonly string[]).includes(value)) {
+    problems.push(
+      `profile: ${PROCESS_PROFILES.join("・")} のどれかにしてください（いまの値: ${JSON.stringify(value)}）`,
+    );
+    return DEFAULT_PROFILE;
+  }
+  return value as ProcessProfile;
 }
 
 /** `modes`（検証の段と hook のモード）を読む。書かなかったものは enforce。 */

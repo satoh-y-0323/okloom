@@ -7,6 +7,9 @@
  *   設定のコマンドなので）。なければ報告の判定をそのまま使う
  * - 評価セット：プロジェクトの `.okloom/evals/`（eval-set.ts）を、いまのファイルから読む
  *
+ * プロセスプロファイル（設定の profile。M5 #166）は条件ではないが、無人運転の動き（自動マージするか・並列するか）を
+ * 決めるので、プロジェクトごとに示す。設定がなければ既定の agile。
+ *
  * 報告は動かしたときのコミットのものなので、いまの HEAD と違えば、そのことを根拠に添える（不合格にはしない）。
  */
 import { spawnSync } from "node:child_process";
@@ -14,7 +17,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
-import { CONFIG_FILE, ConfigError, type OkloomConfig, parseConfig } from "./config.ts";
+import {
+  CONFIG_FILE,
+  ConfigError,
+  DEFAULT_PROFILE,
+  type OkloomConfig,
+  type ProcessProfile,
+  parseConfig,
+} from "./config.ts";
 import { type EvalSet, evalSetProblems, evalSetSummary, readEvalSet } from "./eval-set.ts";
 import {
   type CommandResult,
@@ -36,6 +46,9 @@ export const READY_HELP = `使い方: okloom ready [オプション]
                    コマンドが 1 本以上通って証拠を作ったかを見る。なければ報告の判定を使う
   評価セット       プロジェクトの .okloom/evals/ に使える事例が 1 件以上あり、使えない事例がないか。
                    事例は <ID>/case.json と <ID>/issue.md の 2 つのファイル（形は docs/decisions.md「M3 #95」）
+
+プロセスプロファイル（${CONFIG_FILE} の profile。agile・waterfall）も示す。準備完了の判定には効かない。
+設定がなければ既定の agile。
 
 報告がいまの HEAD より古ければ、そのことを示す。動かし直すときは okloom init --commands --run を使う。
 
@@ -59,6 +72,10 @@ export type ProjectReadiness = {
   readonly check: CriterionJudgement;
   readonly e2e: CriterionJudgement;
   readonly evalSet: CriterionJudgement;
+  /**
+   * プロセスプロファイル。設定がなければ既定の agile、設定が不正で読めなければ null。判定には効かない（M5 #166）
+   */
+  readonly profile: ProcessProfile | null;
   /** 判定には効かない添え書き（報告が古いなど） */
   readonly notes: readonly string[];
 };
@@ -194,6 +211,7 @@ export function judgeProject(
     check,
     e2e,
     evalSet: evals,
+    profile: config === null ? DEFAULT_PROFILE : config.ok ? config.config.profile : null,
     notes,
   };
 }
@@ -311,6 +329,14 @@ export function judgeRunReadiness(repoRoot: string, projectDir: string): Readine
   };
 }
 
+/** プロファイルが無人運転の動きをどう変えるか */
+export function profileText(profile: ProcessProfile | null): string {
+  if (profile === null) return `${CONFIG_FILE} が不正で読めない`;
+  return profile === "waterfall"
+    ? "waterfall（合格した PR も自動マージせず人に回す。Issue 単位の並列をしない）"
+    : "agile（合格した PR は承認判定の規則で自動マージする）";
+}
+
 function criterionLines(label: string, judgement: CriterionJudgement): string[] {
   return [
     `  ${judgement.ok ? "○" : "×"} ${label}`,
@@ -325,6 +351,7 @@ export function formatReady(result: ReadyResult): string {
     lines.push(...criterionLines("チェックが通る", project.check));
     lines.push(...criterionLines("E2E が 1 本以上通る", project.e2e));
     lines.push(...criterionLines("評価セットがある", project.evalSet));
+    lines.push(`  プロファイル: ${profileText(project.profile)}`);
     for (const note of project.notes) lines.push(`  メモ: ${note}`);
     lines.push("");
   }

@@ -8,7 +8,7 @@ import {
   judgeApproval,
   parseNumstat,
 } from "./approval.ts";
-import { type ApprovalRules, DEFAULT_MODES } from "./config.ts";
+import { type ApprovalRules, DEFAULT_MODES, DEFAULT_PROFILE } from "./config.ts";
 
 const change = (path: string, added = 1, deleted = 0): FileChange => ({ path, added, deleted });
 
@@ -28,6 +28,7 @@ const clean: ApprovalInput = {
   issueEdit: null,
   e2e: { passedCommands: 1, evidenceFiles: 2 },
   modes: DEFAULT_MODES,
+  profile: DEFAULT_PROFILE,
 };
 
 const rulesOf = (input: ApprovalInput): string[] => judgeApproval(input).hits.map((h) => h.rule);
@@ -168,6 +169,7 @@ test("当たった規則はすべて、決まった順に返す", () => {
     issueEdit: { untrusted: [] },
     e2e: { passedCommands: 0, evidenceFiles: 0 },
     modes: { ...DEFAULT_MODES, evaluator: "off" },
+    profile: "waterfall",
   });
   assert.equal(decision.autoMerge, false);
   assert.deepEqual(
@@ -175,6 +177,7 @@ test("当たった規則はすべて、決まった順に返す", () => {
     [
       "e2e_evidence_missing",
       "verification_relaxed",
+      "waterfall_profile",
       "outside_project",
       "dependency_files",
       "escalate_path",
@@ -244,4 +247,25 @@ test("検証の段か hook が 1 つでも enforce でなければ、規則に�
     modes: { ...DEFAULT_MODES, check: "observe", preToolUseHook: "off" },
   });
   assert.deepEqual(all.hits[0]?.items, ["check=observe", "preToolUseHook=off"]);
+});
+
+test("プロファイルが waterfall なら、ほかの規則に当たらなくても人に回し、理由にウォーターフォールと出す", () => {
+  const decision = judgeApproval({ ...clean, profile: "waterfall" });
+  assert.equal(decision.autoMerge, false);
+  assert.deepEqual(
+    decision.hits.map((h) => h.rule),
+    ["waterfall_profile"],
+  );
+  assert.match(decision.hits[0]?.detail ?? "", /プロファイルがウォーターフォール/);
+  assert.match(
+    formatApprovalReport(decision),
+    /`waterfall_profile`：プロファイルがウォーターフォール/,
+  );
+});
+
+test("プロファイルが agile（書かないときの既定）なら、プロファイルでは人に回さない", () => {
+  assert.equal(DEFAULT_PROFILE, "agile");
+  assert.equal(judgeApproval({ ...clean, profile: "agile" }).autoMerge, true);
+  // ほかの規則に当たれば、agile でもいままでどおり人に回す
+  assert.deepEqual(rulesOf({ ...clean, profile: "agile", rules: null }), ["not_configured"]);
 });
