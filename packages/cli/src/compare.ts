@@ -14,11 +14,14 @@
  *   動かしたかで出す
  * - 判定は「採用してよい」（回帰がなく、点数が上がり、差が偶然とは言いにくい）・「採用しない方がよい」（回帰があるか、
  *   点数が下がった）・「決められない」（それ以外）。最後に決めるのは人
+ * - 途中で止まった比較（PC の再起動など）は `--resume <比較 ID>` で続けられる。始めるときに計画（`plan.json`：
+ *   新旧のコミット・事例・回数・順番）を書き、続けるときは計画どおりの回のうち、採点の結果（`result.json`）が
+ *   読める回をそのまま使い、残りの回だけを動かす。回数と順番の入れ替えは止まらなかったときと同じになる
  * - 本番の `okloom run` の判定・PR・マージには触れない。採点は GitHub を使わず（eval.ts）、記録は `okloom run` と
  *   別の場所（`okloom/evals/`・`okloom/compares/`）に書き、プラグインの差し替えはその起動の間だけ
  */
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { PLUGIN_DIR_ENV } from "./claude.ts";
@@ -38,6 +41,10 @@ import { newRunId } from "./run.ts";
 export const COMPARE_RESULT_VERSION = 1;
 export const COMPARE_RESULT_FILE = "compare.json";
 export const COMPARE_TABLE_FILE = "compare.md";
+/** 比較を始めるときに書く計画。続けるときに読む */
+export const COMPARE_PLAN_FILE = "plan.json";
+/** plan.json の版。形を変えたら上げ、decisions.md に書く */
+export const COMPARE_PLAN_VERSION = 1;
 /** 差が偶然とは言いにくいとみなす p 値の上限 */
 export const SIGNIFICANCE_LEVEL = 0.05;
 /** 差が偶然でないかを判断するのに要る、1 つの事例を動かす回数 */
@@ -142,6 +149,7 @@ export type CompareResult = {
 };
 
 export const COMPARE_HELP = `使い方: okloom compare --old <コミット> --new <コミット> [オプション]
+       okloom compare --resume <比較 ID> [--out <dir>] [--json]
 
 観察モード。ハーネス（CLI と、作業役・評価役の定義と hook を含むプラグイン）を変える前と後を、同じ評価セットで
 採点して並べて比べる。本番の okloom run の判定・PR・マージには触れない（GitHub を使わない）。
@@ -158,6 +166,11 @@ p < ${SIGNIFICANCE_LEVEL}、1 つの事例を ${MIN_REPEAT} 回以上）、採�
 結果は、プロジェクトのリポジトリの git の共通ディレクトリの下の okloom/compares/<比較 ID>/ に、
 compare.json（版 ${COMPARE_RESULT_VERSION}）と compare.md（表）を書く。採点ごとの結果は okloom/evals/<採点 ID>/ にある。
 
+途中で止まった比較（PC の再起動など）は --resume <比較 ID> で続けられる。始めたときの計画（plan.json：新旧の
+コミット・事例・回数・順番）どおりに、採点を終えた回はそのまま使い、残りの回（途中で止まった回を含む）だけを
+動かす。回数と順番の入れ替えは、止まらなかったときと同じになる。新旧はブランチやタグが進んでいても、
+始めたときのコミットで動かす。
+
 終了コード: 0 = 比べた（判定によらない）、1 = 比べられなかった（コミットがない・対応する前のコミット・
             採点が失敗した・オプションの誤り）
 
@@ -168,6 +181,7 @@ compare.json（版 ${COMPARE_RESULT_VERSION}）と compare.md（表）を書く�
   --project <dir>       リポジトリのルートからのプロジェクトのディレクトリ（既定: いまのディレクトリ）
   --case <id>           採点する事例（何度でも指定できる。既定: すべて）
   --repeat <n>          1 つの事例を新旧それぞれで動かす回数（既定: ${DEFAULT_COMPARE_REPEAT}）
+  --resume <比較 ID>    途中で止まった比較を続ける（--old・--new・--case・--repeat などは計画から読む）
   --out <dir>           compare.json と compare.md の写しを置くディレクトリ
   --json                表の代わりに compare.json の中身を標準出力に出す
   -h, --help            この説明を表示する
@@ -614,23 +628,113 @@ export function comparesDirOf(cwd: string): string {
   return join(runsDirOf(cwd), "..", "compares");
 }
 
-type CompareOptions = {
-  readonly old: string;
-  readonly new: string;
-  readonly harnessRepo: string | undefined;
-  readonly project: string | undefined;
+// ---- 計画（続けるときに読む） ----
+
+/** 比較を始めるときに書く計画（plan.json）。続けるときは、ここにある回を、ここにある順に動かす */
+export type ComparePlan = {
+  readonly version: typeof COMPARE_PLAN_VERSION;
+  readonly compareId: string;
+  /** 採点を動かすリポジトリのルート（eval の cwd） */
+  readonly repoRoot: string;
+  readonly projectDir: string;
+  readonly harnessRepo: string;
+  /** 新旧の指定（ref）と、始めたときに解決したコミット。続けるときはコミットで取り出す */
+  readonly old: { readonly ref: string; readonly commit: string };
+  readonly new: { readonly ref: string; readonly commit: string };
+  /** --case で指定した事例（空ならすべて） */
   readonly cases: readonly string[];
   readonly repeat: number;
-  readonly out: string | undefined;
-  readonly json: boolean;
+  readonly order: readonly (readonly Side[])[];
+  readonly startedAt: string;
 };
 
-async function execute(
-  options: CompareOptions,
-  output: Output,
-  env: NodeJS.ProcessEnv,
+const isString = (value: unknown): value is string => typeof value === "string";
+
+/** plan.json の中身を確かめる。形が違えば、違うところを書いた例外 */
+export function parseComparePlan(value: unknown): ComparePlan {
+  const v = value as Record<string, unknown> | null;
+  const problems: string[] = [];
+  if (typeof v !== "object" || v === null)
+    throw new Error("計画が JSON のオブジェクトではありません");
+  if (v.version !== COMPARE_PLAN_VERSION) problems.push(`版が ${String(v.version)}`);
+  for (const key of ["compareId", "repoRoot", "projectDir", "harnessRepo", "startedAt"] as const) {
+    if (!isString(v[key])) problems.push(`${key} がない`);
+  }
+  for (const side of SIDES) {
+    const h = v[side] as Record<string, unknown> | undefined;
+    if (typeof h !== "object" || h === null || !isString(h.ref) || !isString(h.commit)) {
+      problems.push(`${side} がない`);
+    }
+  }
+  if (!Array.isArray(v.cases) || !v.cases.every(isString)) problems.push("cases がない");
+  const repeat = v.repeat;
+  if (typeof repeat !== "number" || !Number.isInteger(repeat) || repeat < 1) {
+    problems.push("repeat がない");
+  } else if (JSON.stringify(v.order) !== JSON.stringify(orderOf(repeat))) {
+    // 順番は回数から決まる。違えば、回数と順番の入れ替えの釣り合いを保てない
+    problems.push("order が回数から決まる順番と違う");
+  }
+  if (problems.length > 0) throw new Error(`計画の形が違います: ${problems.join("、")}`);
+  return v as unknown as ComparePlan;
+}
+
+/** 比較の計画を読む。なければ・形が違えば例外 */
+export function readComparePlan(compareDir: string): ComparePlan {
+  const file = join(compareDir, COMPARE_PLAN_FILE);
+  if (!existsSync(file)) {
+    throw new CompareCommandError(
+      `${file} がありません。続けられるのは、計画を書くようになった後に始めた比較だけです`,
+    );
+  }
+  try {
+    return parseComparePlan(JSON.parse(readFileSync(file, "utf8")));
+  } catch (error) {
+    throw new CompareCommandError(`${file} を読めません: ${messageOf(error)}`);
+  }
+}
+
+/** 回ごとの採点の結果の置き場所（`<比較>/<old か new>/round-<n>/`） */
+export function roundDirOf(compareDir: string, side: Side, round: number): string {
+  return join(compareDir, side, `round-${round}`);
+}
+
+/**
+ * 終わった回の採点の結果を読む。`okloom eval` は result.json を最後に書くので、読めなければ（ない・書きかけで
+ * JSON として読めない・形が違う）その回は終わっていない（途中で止まった回）とみなして undefined を返す
+ */
+export function finishedRound(outDir: string): EvalResult | undefined {
+  try {
+    return readComparableEvalResult(outDir);
+  } catch {
+    return undefined;
+  }
+}
+
+type CompareOptions =
+  | {
+      readonly kind: "start";
+      readonly old: string;
+      readonly new: string;
+      readonly harnessRepo: string | undefined;
+      readonly project: string | undefined;
+      readonly cases: readonly string[];
+      readonly repeat: number;
+      readonly out: string | undefined;
+      readonly json: boolean;
+    }
+  | {
+      readonly kind: "resume";
+      readonly compareId: string;
+      readonly out: string | undefined;
+      readonly json: boolean;
+    };
+
+/** 比較を始める。ハーネスを取り出し、計画を書く */
+function startCompare(
+  options: Extract<CompareOptions, { kind: "start" }>,
+  progress: Output,
   cwd: string,
-): Promise<number> {
+): { plan: ComparePlan; harness: Record<Side, PreparedHarness>; compareDir: string } {
   const repoRoot = git(["rev-parse", "--show-toplevel"], cwd);
   const prefix = git(["rev-parse", "--show-prefix"], cwd).replace(/\/$/, "");
   const projectDir =
@@ -642,48 +746,160 @@ async function execute(
     ["rev-parse", "--show-toplevel"],
     options.harnessRepo === undefined ? cwd : resolve(cwd, options.harnessRepo),
   );
-  const progress: Output = options.json ? { stdout: output.stderr, stderr: output.stderr } : output;
-
   const harness: Record<Side, PreparedHarness> = {
     old: prepareHarness(harnessRepo, options.old),
     new: prepareHarness(harnessRepo, options.new),
   };
+  reportHarness(harness, progress);
+  const compareId = newRunId();
+  const compareDir = join(comparesDirOf(repoRoot), compareId);
+  mkdirSync(compareDir, { recursive: true });
+  const plan: ComparePlan = {
+    version: COMPARE_PLAN_VERSION,
+    compareId,
+    repoRoot,
+    projectDir,
+    harnessRepo,
+    old: { ref: harness.old.ref, commit: harness.old.commit },
+    new: { ref: harness.new.ref, commit: harness.new.commit },
+    cases: options.cases,
+    repeat: options.repeat,
+    order: orderOf(options.repeat),
+    startedAt: new Date().toISOString(),
+  };
+  writeFileSync(join(compareDir, COMPARE_PLAN_FILE), `${JSON.stringify(plan, null, 2)}\n`);
+  progress.stdout(
+    `比較 ${compareId} を始めます。止まったら okloom compare --resume ${compareId} で続けられます\n`,
+  );
+  return { plan, harness, compareDir };
+}
+
+/** 止まった比較を続ける。計画を読み、始めたときのコミットのハーネスを取り出す（取り出してあれば使い回す） */
+function resumeCompare(
+  compareId: string,
+  progress: Output,
+  cwd: string,
+): { plan: ComparePlan; harness: Record<Side, PreparedHarness>; compareDir: string } {
+  if (!/^[0-9A-Za-z-]+$/.test(compareId)) {
+    throw new CompareCommandError(`比較 ID の形が違います（${compareId}）`);
+  }
+  const compareDir = join(comparesDirOf(git(["rev-parse", "--show-toplevel"], cwd)), compareId);
+  if (!existsSync(compareDir)) {
+    throw new CompareCommandError(`比較 ${compareId} がありません（${compareDir}）`);
+  }
+  const plan = readComparePlan(compareDir);
+  if (plan.compareId !== compareId) {
+    throw new CompareCommandError(
+      `${compareDir} の計画は、別の比較（${plan.compareId}）のものです`,
+    );
+  }
+  if (!existsSync(plan.repoRoot)) {
+    throw new CompareCommandError(
+      `比較を始めたリポジトリ（${plan.repoRoot}）がありません。同じ場所に戻してから続けてください`,
+    );
+  }
+  const harness = {} as Record<Side, PreparedHarness>;
+  for (const side of SIDES) {
+    const prepared = prepareHarness(plan.harnessRepo, plan[side].commit);
+    // 表と compare.json には、始めたときの指定（ブランチ・タグ）を出す
+    harness[side] = { ...prepared, ref: plan[side].ref };
+  }
+  reportHarness(harness, progress);
+  progress.stdout(`比較 ${compareId} を続けます（始めたのは ${plan.startedAt}）\n`);
+  return { plan, harness, compareDir };
+}
+
+function reportHarness(harness: Readonly<Record<Side, PreparedHarness>>, progress: Output): void {
   for (const side of SIDES) {
     const h = harness[side];
     progress.stdout(
       `${SIDE_LABELS[side]}のハーネス: ${h.ref}（${h.commit.slice(0, 12)}）を ${h.dir} に${h.reused ? "用意してあります" : "取り出しました"}\n`,
     );
   }
+}
 
-  const compareId = newRunId();
-  const compareDir = join(comparesDirOf(repoRoot), compareId);
-  mkdirSync(compareDir, { recursive: true });
-  const startedAt = new Date().toISOString();
-  const order = orderOf(options.repeat);
+function writeOutputs(
+  json: string,
+  table: string,
+  compareDir: string,
+  options: CompareOptions,
+  output: Output,
+  cwd: string,
+  write: boolean,
+): void {
+  if (write) {
+    writeFileSync(join(compareDir, COMPARE_RESULT_FILE), json);
+    writeFileSync(join(compareDir, COMPARE_TABLE_FILE), table);
+  }
+  if (options.out !== undefined) {
+    const out = resolve(cwd, options.out);
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, COMPARE_RESULT_FILE), json);
+    writeFileSync(join(out, COMPARE_TABLE_FILE), table);
+  }
+  if (options.json) {
+    output.stdout(json);
+  } else {
+    output.stdout(`\n${table}\n結果: ${join(compareDir, COMPARE_RESULT_FILE)}\n`);
+  }
+}
+
+async function execute(
+  options: CompareOptions,
+  output: Output,
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+): Promise<number> {
+  const progress: Output = options.json ? { stdout: output.stderr, stderr: output.stderr } : output;
+  const { plan, harness, compareDir } =
+    options.kind === "start"
+      ? startCompare(options, progress, cwd)
+      : resumeCompare(options.compareId, progress, cwd);
+  const { compareId, repoRoot, projectDir } = plan;
+
+  const finishedFile = join(compareDir, COMPARE_RESULT_FILE);
+  if (existsSync(finishedFile)) {
+    // 最後まで終わっている比較：結果を出し直すだけ
+    progress.stdout(`比較 ${compareId} は最後まで終わっています\n`);
+    const json = readFileSync(finishedFile, "utf8");
+    const table = formatCompareTable(JSON.parse(json) as CompareResult);
+    writeOutputs(json, table, compareDir, options, output, cwd, false);
+    return 0;
+  }
+
   const results: Record<Side, EvalResult[]> = { old: [], new: [] };
-  const caseArgs = options.cases.flatMap((id) => ["--case", id]);
-  for (const [i, sides] of order.entries()) {
+  const caseArgs = plan.cases.flatMap((id) => ["--case", id]);
+  for (const [i, sides] of plan.order.entries()) {
     const round = i + 1;
     for (const side of sides) {
       const h = harness[side];
-      const outDir = join(compareDir, side, `round-${round}`);
-      progress.stdout(
-        `比較 ${compareId}: ${round} 回目の${SIDE_LABELS[side]}（${h.commit.slice(0, 12)}）を採点します\n`,
-      );
-      const code = await runEval(
-        h,
-        ["--project", projectDir, ...caseArgs, "--repeat", "1", "--out", outDir],
-        repoRoot,
-        env,
-        progress,
-        `[${SIDE_LABELS[side]} ${round}]`,
-      );
-      if (code !== 0) {
-        throw new CompareCommandError(
-          `${round} 回目の${SIDE_LABELS[side]}の採点が失敗しました（終了コード ${code}）`,
+      const outDir = roundDirOf(compareDir, side, round);
+      let result = finishedRound(outDir);
+      if (result !== undefined) {
+        progress.stdout(
+          `比較 ${compareId}: ${round} 回目の${SIDE_LABELS[side]}は採点を終えています（${result.evalId}）。そのまま使います\n`,
         );
+      } else {
+        // 途中で止まった回の書きかけは使わない。消してから動かし直す
+        rmSync(outDir, { recursive: true, force: true });
+        progress.stdout(
+          `比較 ${compareId}: ${round} 回目の${SIDE_LABELS[side]}（${h.commit.slice(0, 12)}）を採点します\n`,
+        );
+        const code = await runEval(
+          h,
+          ["--project", projectDir, ...caseArgs, "--repeat", "1", "--out", outDir],
+          repoRoot,
+          env,
+          progress,
+          `[${SIDE_LABELS[side]} ${round}]`,
+        );
+        if (code !== 0) {
+          throw new CompareCommandError(
+            `${round} 回目の${SIDE_LABELS[side]}の採点が失敗しました（終了コード ${code}）。直したら okloom compare --resume ${compareId} で続けられます`,
+          );
+        }
+        result = readComparableEvalResult(outDir);
       }
-      const result = readComparableEvalResult(outDir);
       const problems = harnessMismatches(result, h);
       if (problems.length > 0) {
         throw new CompareCommandError(
@@ -700,32 +916,26 @@ async function execute(
       compareId,
       repoRoot,
       projectDir,
-      harnessRepo,
-      startedAt,
+      harnessRepo: plan.harnessRepo,
+      startedAt: plan.startedAt,
       finishedAt: new Date().toISOString(),
-      repeat: options.repeat,
-      order,
+      repeat: plan.repeat,
+      order: plan.order,
       harness,
       results,
     });
   } catch (error) {
     throw new CompareCommandError(messageOf(error));
   }
-  const json = `${JSON.stringify(result, null, 2)}\n`;
-  const table = formatCompareTable(result);
-  writeFileSync(join(compareDir, COMPARE_RESULT_FILE), json);
-  writeFileSync(join(compareDir, COMPARE_TABLE_FILE), table);
-  if (options.out !== undefined) {
-    const out = resolve(cwd, options.out);
-    mkdirSync(out, { recursive: true });
-    writeFileSync(join(out, COMPARE_RESULT_FILE), json);
-    writeFileSync(join(out, COMPARE_TABLE_FILE), table);
-  }
-  if (options.json) {
-    output.stdout(json);
-  } else {
-    output.stdout(`\n${table}\n結果: ${join(compareDir, COMPARE_RESULT_FILE)}\n`);
-  }
+  writeOutputs(
+    `${JSON.stringify(result, null, 2)}\n`,
+    formatCompareTable(result),
+    compareDir,
+    options,
+    output,
+    cwd,
+    true,
+  );
   return 0;
 }
 
@@ -744,6 +954,7 @@ export async function compareCommand(
     case?: string[];
     repeat?: string;
     out?: string;
+    resume?: string;
     json?: boolean;
     help?: boolean;
   };
@@ -758,6 +969,7 @@ export async function compareCommand(
         case: { type: "string", multiple: true },
         repeat: { type: "string" },
         out: { type: "string" },
+        resume: { type: "string" },
         json: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
@@ -772,33 +984,49 @@ export async function compareCommand(
     output.stdout(COMPARE_HELP);
     return 0;
   }
-  if (values.old === undefined || values.new === undefined) {
-    output.stderr(`okloom compare: --old と --new を指定してください\n\n${COMPARE_HELP}`);
-    return 1;
-  }
-  const repeat = values.repeat === undefined ? DEFAULT_COMPARE_REPEAT : Number(values.repeat);
-  if (!Number.isInteger(repeat) || repeat < 1 || repeat > 100) {
-    output.stderr(
-      `okloom compare: --repeat は 1 から 100 の整数にしてください（${values.repeat}）\n`,
+  let options: CompareOptions;
+  if (values.resume !== undefined) {
+    const extra = (["old", "new", "harness-repo", "project", "case", "repeat"] as const).filter(
+      (key) => values[key] !== undefined,
     );
-    return 1;
+    if (extra.length > 0) {
+      output.stderr(
+        `okloom compare: --resume には ${extra.map((key) => `--${key}`).join("・")} を付けられません（始めたときの計画を使います）\n`,
+      );
+      return 1;
+    }
+    options = {
+      kind: "resume",
+      compareId: values.resume,
+      out: values.out,
+      json: values.json === true,
+    };
+  } else {
+    if (values.old === undefined || values.new === undefined) {
+      output.stderr(`okloom compare: --old と --new を指定してください\n\n${COMPARE_HELP}`);
+      return 1;
+    }
+    const repeat = values.repeat === undefined ? DEFAULT_COMPARE_REPEAT : Number(values.repeat);
+    if (!Number.isInteger(repeat) || repeat < 1 || repeat > 100) {
+      output.stderr(
+        `okloom compare: --repeat は 1 から 100 の整数にしてください（${values.repeat}）\n`,
+      );
+      return 1;
+    }
+    options = {
+      kind: "start",
+      old: values.old,
+      new: values.new,
+      harnessRepo: values["harness-repo"],
+      project: values.project,
+      cases: values.case ?? [],
+      repeat,
+      out: values.out,
+      json: values.json === true,
+    };
   }
   try {
-    return await execute(
-      {
-        old: values.old,
-        new: values.new,
-        harnessRepo: values["harness-repo"],
-        project: values.project,
-        cases: values.case ?? [],
-        repeat,
-        out: values.out,
-        json: values.json === true,
-      },
-      output,
-      env,
-      cwd,
-    );
+    return await execute(options, output, env, cwd);
   } catch (error) {
     if (error instanceof CompareCommandError || error instanceof HarnessError) {
       output.stderr(`okloom compare: ${error.message}\n`);

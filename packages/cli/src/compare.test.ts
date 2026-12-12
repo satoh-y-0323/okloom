@@ -7,11 +7,15 @@ import {
   type CompareResult,
   compareResults,
   decide,
+  finishedRound,
   fisherOneSided,
   formatCompareTable,
   harnessMismatches,
   orderOf,
+  parseComparePlan,
   readComparableEvalResult,
+  readComparePlan,
+  roundDirOf,
   type Side,
 } from "./compare.ts";
 import { EVAL_RESULT_FILE, type EvalResult, type EvalRunResult, summarizeEval } from "./eval.ts";
@@ -288,4 +292,58 @@ test("比べられる採点の結果は版 3 以上", () => {
   writeFileSync(join(dir, EVAL_RESULT_FILE), JSON.stringify({ ...result, version: 2 }));
   assert.throws(() => readComparableEvalResult(dir), /版 3 以上/);
   assert.throws(() => readComparableEvalResult(join(root, "none")), /がありません/);
+});
+
+test("終わった回の見分け：result.json が読めれば終わった回、ない・書きかけ・形が違えば途中で止まった回", () => {
+  const compareDir = join(root, "compare");
+  const dir = roundDirOf(compareDir, "new", 2);
+  assert.equal(dir, join(compareDir, "new", "round-2"));
+  // まだ始めていない
+  assert.equal(finishedRound(dir), undefined);
+  mkdirSync(dir, { recursive: true });
+  // 始めたが result.json を書く前に止まった
+  assert.equal(finishedRound(dir), undefined);
+  const result = evalResult("new", 2, { a: true });
+  const json = JSON.stringify(result);
+  // 書いている途中で止まった
+  writeFileSync(join(dir, EVAL_RESULT_FILE), json.slice(0, json.length / 2));
+  assert.equal(finishedRound(dir), undefined);
+  // 形が違う
+  writeFileSync(join(dir, EVAL_RESULT_FILE), JSON.stringify({ ...result, runs: undefined }));
+  assert.equal(finishedRound(dir), undefined);
+  writeFileSync(join(dir, EVAL_RESULT_FILE), json);
+  assert.deepEqual(finishedRound(dir), result);
+});
+
+test("比較の計画：形を確かめ、順番が回数から決まるものと違えば続けない", () => {
+  const plan = {
+    version: 1,
+    compareId: "c1",
+    repoRoot: "/repo",
+    projectDir: "app",
+    harnessRepo: "/okloom",
+    old: { ref: "main", commit: "1".repeat(40) },
+    new: { ref: "topic", commit: "2".repeat(40) },
+    cases: ["a"],
+    repeat: 3,
+    order: orderOf(3),
+    startedAt: "2026-12-12T00:00:00.000Z",
+  };
+  assert.deepEqual(parseComparePlan(plan), plan);
+  assert.throws(() => parseComparePlan({ ...plan, order: orderOf(2) }), /order が回数から/);
+  assert.throws(
+    () => parseComparePlan({ ...plan, order: [["new", "old"], ...orderOf(3).slice(1)] }),
+    /order が回数から/,
+  );
+  assert.throws(() => parseComparePlan({ ...plan, version: 2 }), /版が 2/);
+  assert.throws(() => parseComparePlan({ ...plan, new: { ref: "topic" } }), /new がない/);
+  assert.throws(() => parseComparePlan(null), /オブジェクトではありません/);
+
+  const dir = join(root, "plan");
+  assert.throws(() => readComparePlan(dir), /がありません/);
+  mkdirSync(dir);
+  writeFileSync(join(dir, "plan.json"), "{");
+  assert.throws(() => readComparePlan(dir), /を読めません/);
+  writeFileSync(join(dir, "plan.json"), JSON.stringify(plan));
+  assert.deepEqual(readComparePlan(dir), plan);
 });
