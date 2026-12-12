@@ -1,0 +1,102 @@
+# npm への公開（手順は docs/release.md、決めたことは docs/decisions.md「#153」）。
+# v0.1.0 の形のタグを push すると、CI と同じ組み合わせで check を通してから、npm に provenance を付けて公開する。
+# 手で動かすと（workflow_dispatch）、同じ確かめをして `npm publish --dry-run` までにする（何も公開しない）。
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: check (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: true
+      # .github/workflows/ci.yml の check と同じ組み合わせ
+      matrix:
+        os: [ubuntu-latest]
+        node: ["22.24.0", "24.24.0", "26.x"]
+        include:
+          - os: windows-latest
+            node: "26.x"
+          - os: macos-latest
+            node: "26.x"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+          check-latest: true
+      - run: npm ci
+      - run: npm run check
+
+  publish:
+    name: publish to npm
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # npm の Trusted Publishing に登録する環境の名前。GitHub の設定で、承認する人を付けられる（docs/release.md）
+    environment: npm
+    permissions:
+      contents: read
+      # Trusted Publishing（OIDC）と provenance に要る
+      id-token: write
+    env:
+      TAG: ${{ github.ref_name }}
+      DRY_RUN: ${{ github.event_name != 'push' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # main に入ったコミットだけを公開する（レビューと CI を通らないコミットにタグを付けても出ない）
+      - name: tag is on main
+        if: github.event_name == 'push'
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.x"
+          check-latest: true
+          registry-url: "https://registry.npmjs.org"
+      # Trusted Publishing は npm 11.5.1 以上が要る
+      - name: npm supports trusted publishing
+        run: |
+          node -e '
+            const [major, minor, patch] = process.argv[1].split(".").map(Number);
+            if (major < 11 || (major === 11 && (minor < 5 || (minor === 5 && patch < 1)))) {
+              console.error(`npm ${process.argv[1]} は Trusted Publishing に対応していません（11.5.1 以上が要る）`);
+              process.exit(1);
+            }
+          ' "$(npm --version)"
+      - run: npm ci
+      - run: npm run build
+      - name: release check
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            npm run release-check
+          else
+            npm run release-check -- --tag "$TAG"
+          fi
+      - name: npm publish
+        working-directory: packages/cli
+        env:
+          # Trusted Publishing を使うときは空のまま。使えないときだけ、GitHub の秘密に NPM_TOKEN を入れる（docs/release.md）
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            npm publish --access public --dry-run
+          else
+            npm publish --access public --provenance
+          fi

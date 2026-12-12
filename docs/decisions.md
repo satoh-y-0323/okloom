@@ -785,6 +785,33 @@ Issue で決めたこと（見分け方は同じコミットで E2E だけを 1 
 | 人に見せる所 | PR の本文の「検証ゲート」に、やり直したこと・1 回目の理由・1 回目のログの場所・1 回目の出力の末尾を書き、各回の結果の表の ①② の欄にも書く。やり直しても落ちたときは、作業役に返す文章に 2 回とも落ちたことを書く（2026-12-12） | 不安定なテストを、通るまで動かして黙って済ませることにしない。揺らぎが続くプロジェクトは、PR と記録から人が気づいて直せる |
 | 確かめ方 | `gate.e2e.test.ts` で、時間切れのときに別のプロセスグループに移った孫も止まること、1 回目だけ落ちる E2E がやり直しで合格し 1 回目のログと出力が残ること、いつも落ちる E2E と時間切れがやり直しても落ちて作業役に返ること、observe ではやり直さないことを確かめる。`gate.test.ts`・`report.test.ts`・`records.test.ts` で PR の本文・表・`run.json` の読み書きを確かめる | Issue の完了条件。3 つの OS は CI で確かめる |
 
+## 2026-12-12（#153 脆弱性を直した版をすぐ出せる手順）
+
+Issue で決めたこと（GitHub Actions から公開・タグで CI が check を通してから provenance を付けて公開・Trusted Publishing を第一に・0.1.0 から始めて安定するまで 0.x・タグは `v0.1.0`・CLI とプラグインは同じ版番号）の細部。手順は `docs/release.md`。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 公開の workflow | `.github/workflows/release.yml`。`v*` のタグの push で、CI の check と同じ組み合わせ（Ubuntu の Node 22・24・26、Windows と macOS の 26）で `npm run check` を通し、次に Ubuntu で `npm run release-check -- --tag <タグ>` と `npm publish --provenance --access public`。手で動かすと（workflow_dispatch）、同じ確かめの後に `npm publish --dry-run` までにする。権限は全体が `contents: read`、公開のジョブだけ `id-token: write` を足す（2026-12-12） | 公開する版を、CI と同じ条件で確かめた後にだけ出す。公開しない通しを、本物の Actions の上で確かめられるようにする |
+| main に入ったコミットだけを公開する | 公開のジョブが `git merge-base --is-ancestor` で、タグのコミットが main に入っているかを確かめる。入っていなければ公開しない（2026-12-12） | レビューと CI を通っていないブランチのコミットにタグを付けても、npm に出ないようにする。プラグインは main から出るので、npm とプラグインが同じコミットになる |
+| 環境 `npm` | 公開のジョブに GitHub の環境 `npm` を付け、npm の Trusted Publishing にも同じ環境の名前を登録する。承認する人は satoh-y-0323 が GitHub の設定で付ける（2026-12-12） | 公開の直前に人が止められる。Trusted Publishing を環境で絞ると、ほかの workflow やジョブからは公開できない |
+| Trusted Publishing が使えないとき | GitHub の秘密 `NPM_TOKEN` を `NODE_AUTH_TOKEN` に渡す行を workflow に置き、秘密が空なら OIDC だけで公開する。npm 11.5.1 より古ければ公開の前に止める（2026-12-12） | Issue で決めた「使えなければ秘密に入れる」を、workflow を書き換えずにできるようにする。npm は OIDC が使えればそれを先に使う |
+| 公開の前の決定論の確かめ | `scripts/release-check.ts`（`npm run release-check`）。版番号の一致と `X.Y.Z` の形・タグとの一致・package.json の公開に要る項目と repository・`npm pack --dry-run` の中身（package.json・LICENSE・いまの src から作った dist・スタックパックだけ）を確かめる。`npm run check` のテストでも、このリポジトリが通るかを確かめる（2026-12-12） | 消したソースの古い出力やテストが tarball に入るのを、公開の前に機械で止める。provenance は repository と公開したリポジトリを照らし合わせるので、違えば公開の前に分かるようにする |
+| LICENSE | `packages/cli/LICENSE` にリポジトリの `LICENSE` の写しを置き、`scripts/shared-files.test.ts` で食い違いを見る（2026-12-12） | npm の tarball にはパッケージのディレクトリの外のファイルを入れられない。MIT は写しに許諾の文を付けることを求める |
+| 直す系列 | 最新の系列だけを直す。workflow は `latest` の dist-tag で公開する（2026-12-12） | 0.x の間は古い系列を保つ利用者を想定しない。古い系列に出すと `latest` が戻る |
+| 版番号を 0.1.0 に上げる時期 | この PR では上げない。最初の公開のときに上げる（2026-12-12、親のセッションの指示） | 上げると、公開していない版がプラグインの利用者に 0.1.0 として届く |
+| 確かめ方 | `scripts/release-check.test.ts` で各確かめの通る場合と止まる場合、このリポジトリが通ることを確かめる。手元で、一時的に版を 0.1.0 にして `release-check --tag v0.1.0` と `npm publish --dry-run` を通した（記録は `docs/release.md`）。workflow は main に入った後に手で動かして確かめる | Issue の完了条件 |
+
+## 2026-12-12（#154 脆弱性のある版に npm deprecate を付ける手順）
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 文とコマンドの組み立て | `scripts/deprecate.ts`（`npm run deprecate`）が、範囲・直した版・アドバイザリーの URL を確かめて、`npm deprecate` の引数と文を出す。既定では何も送らず、`--execute` を付けたときだけ動かす。動かす前に、直した版が npm にあるかを `npm view` で確かめる（2026-12-12） | 文の形を公開の前にテストで確かめられる。直した版がないまま deprecate を付けると、利用者に上げる先がない |
+| npm の起動 | `npm run` の中の npm 自身（`npm_execpath`）を node でシェルを通さずに起動する（2026-12-12） | PowerShell と bash で引用符の扱いが違い、範囲の `<` や文の空白が崩れやすい。3 つの OS で同じに動く |
+| 範囲の書き方 | 比較（`<` `<=` `>` `>=` `=`）と `X.Y.Z` を空白で並べた形だけを受け付ける。`^`・`~`・`||` は受け付けない。直した版が範囲に入っていれば止める（2026-12-12） | 範囲を間違えると、直した版にまで警告が出るか、危ない版に出ない。読み違えにくい書き方に絞る |
+| 表示する文 | 英語で、アドバイザリーの ID・上げる先の版と上げ方（npm の CLI とプラグインの両方）・アドバイザリーの URL を書く。300 文字以内（2026-12-12） | npm の利用者は日本語を読めるとは限らない。CLI だけ上げてもプラグインが古いままになるので、両方の上げ方を書く |
+| 取り消し | `npm undeprecate`（`--undo`）を使う（2026-12-12） | 空の文を渡す `npm deprecate <範囲> ""` は、古い PowerShell が空の引数を落とすので崩れやすい |
+| 確かめ方 | `scripts/deprecate.test.ts` で、文と引数の形・受け付けない入力・偽の npm に対する `--execute` の動き（未公開なら止まる・公開済みなら `deprecate`・取り消しは `undeprecate`）を確かめる。手元で表示を確かめた記録は `docs/release.md` | Issue の完了条件（公開の前に確かめられる範囲） |
+
 ## 未決（次に決めること）
 
 - 戦略セレクタの判定ロジックを、最初はルールベースで作るか（ロードマップの M5 で決める）
