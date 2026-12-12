@@ -66,6 +66,8 @@ const config = {
   issueLabels: ["okloom", "example:app"],
   maxFailures: 2,
   approval: { maxChangedFiles: 5, maxChangedLines: 50 },
+  // 作業役の effort だけを固定する（M5 #165）。評価役と criterion の判定には --effort を渡さない
+  effort: { worker: "high" },
 };
 
 // ① は値が broken で始まれば落ちる。② は証拠を残す
@@ -404,6 +406,32 @@ test("何も変えない・合う・合わない・人に回るのが正しい�
   assert.ok(evaluatorCalls.every((c) => c.env.OKLOOM_EVAL_ID === undefined));
   // criterion の判定には、事例の criterion を完了条件として渡す
   assert.ok(evaluatorCalls.some((c) => c.prompt.includes(CRITERION)));
+  // 設定で固定した effort は作業役にだけ渡り、評価役（criterion の判定も）には渡らない（M5 #165）
+  assert.ok(workerCalls.length > 0);
+  for (const c of workerCalls) {
+    assert.equal(c.args[c.args.indexOf("--effort") + 1], "high");
+  }
+  assert.ok(evaluatorCalls.every((c) => !c.args.includes("--effort")));
+  // 実行ごとの構成と effort を result.json・run.json・表に出す
+  const highWorker = {
+    structure: "single",
+    worker: { effort: "high", source: "config" },
+    evaluator: { effort: null, source: "default" },
+  };
+  for (const run of json.runs) {
+    if (run.runRecord === null) {
+      assert.equal(run.strategy, null);
+      continue;
+    }
+    assert.deepEqual({ ...run.strategy, reason: undefined }, { ...highWorker, reason: undefined });
+    const record = records.runs.find((loaded) => loaded.run.runId === run.runId)?.run;
+    assert.deepEqual(record?.strategy, run.strategy);
+  }
+  assert.match(
+    result.stdout,
+    /- 構成と effort（実行の数）: single・作業役 high（設定）・評価役 既定 ×5/,
+  );
+  assert.match(result.stdout, / {2}- 構成と effort: single・作業役 high（設定）・評価役 既定/);
 
   // 表と写し
   assert.match(result.stdout, /# 評価セットの採点/);

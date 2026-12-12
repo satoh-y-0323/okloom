@@ -90,6 +90,7 @@ function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
     quarantined: false,
     readiness: null,
     eval: null,
+    strategy: null,
     ...change,
   };
 }
@@ -553,6 +554,32 @@ test("準備完了の判定（readiness）を読む。足す前の版 3 の記�
     { ...readiness, ready: "no" },
   ]) {
     assert.equal(parseRunRecord({ ...runRecord("r"), readiness: broken }).ok, false);
+  }
+});
+
+test("構成と effort（strategy）を読む。足す前の版 3 の記録は null として読む（M5 #165）", () => {
+  const strategy = {
+    structure: "single",
+    worker: { effort: "high", source: "config" },
+    evaluator: { effort: null, source: "default" },
+    reason:
+      "構成は single（Issue を 1 つずつ進める）。作業役の effort は設定（effort.worker）で high に固定",
+  };
+  const parsed = parseRunRecord({ ...runRecord("r"), strategy });
+  assert.ok(parsed.ok);
+  assert.deepEqual(parsed.value.strategy, strategy);
+  const { strategy: _, ...old } = runRecord("r");
+  const oldParsed = parseRunRecord(old);
+  assert.ok(oldParsed.ok);
+  assert.equal(oldParsed.value.strategy, null);
+  for (const broken of [
+    { ...strategy, structure: "team" },
+    { ...strategy, worker: { effort: "ultra", source: "config" } },
+    { ...strategy, evaluator: { effort: null, source: "guess" } },
+    { ...strategy, evaluator: undefined },
+    { ...strategy, reason: 1 },
+  ]) {
+    assert.equal(parseRunRecord({ ...runRecord("r"), strategy: broken }).ok, false);
   }
 });
 

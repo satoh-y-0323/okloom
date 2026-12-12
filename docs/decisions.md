@@ -879,6 +879,20 @@ Issue で決めたこと（設定だけを足し、仕様書から Issue を作�
 | ready の扱い | `okloom ready` は、プロジェクトごとにプロファイルと、それで動きがどう変わるかを示す（JSON の `profile`。設定がなければ `agile`、設定が不正なら null）。準備完了の条件には入れない | プロファイルはプロジェクトの選択で、足りないものではない。どちらでも無人運転は動く。示すのは、`waterfall` で自動マージされないことを運用の前に人が知れるようにするため |
 | 確かめ方 | `config.test.ts` で書かないとき・2 つの値・不正な値と `allowsParallelIssues`、`approval.test.ts` で `waterfall` なら規則に当たらなくても人に回り理由が出ること・`agile` では変わらないこと、`run.e2e.test.ts` で `waterfall` のプロジェクトの合格した PR が `--no-merge` なしでもマージされず `okloom:needs-review` で人に回ること、`ready.test.ts`・`readiness.test.ts`・`project-layer.test.ts`・`init-commands.e2e.test.ts` で案と表示。本物の claude と GitHub では動かしていない | |
 
+## 2026-12-12（M5 #165 構成と effort を実行記録に残し、作業役と評価役に effort を渡す）
+
+選び方は「設定の値か既定」だけにし、戦略セレクタ（#167）と Issue 単位の並列（#168）が後から入れる口と記録の形を作った。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 設定のキー | `.okloom/config.json` の `effort` に、役ごとの `worker`・`evaluator` を書く（値は `low`・`medium`・`high`・`xhigh`・`max`）。書かなかった役は固定しない（`null`）。段の名前でない値・知らない役は設定の不正として示す | 作業役と評価役は仕事の重さが違い、片方だけ上げたいことがある。1 つの値で両方を決める書き方も考えたが、文字列とオブジェクトの両方を受けると読み方と案内が 2 通りになる。並列の上限（#168）・プロファイル（#166）とはキーを分け、同じ時期に設定を変える Issue とぶつかりにくくした |
+| 固定していない役の effort | `--effort` を渡さず、claude の既定にする（いまと同じ動き）。Okloom の既定の値は持たない | 既定を Okloom が決めると、claude の既定が変わったときに食い違い、M4 の採点の数字とも比べにくくなる。何を選ぶかは #167 で、評価セットと試験の数字を根拠に決める |
+| 記録の形 | `run.json` は版 3 のまま `strategy` を足す。`structure`（`single`・`parallel`。いまは `single` だけ）、`worker`・`evaluator`（それぞれ `effort`（値か null）と `source`（`config`：設定で固定した、`default`：何も選んでいない））、`reason`（人が読む理由の文）。足す前の記録は null として読む。決める処理と表示は `packages/cli/src/strategy.ts` | M2 #54 の「項目を足すだけなら版を変えない」。役ごとに出どころを持たせると、#167 が固定していない役だけを選び、`source` に自分の値を足すだけで済み、設定の固定が勝ったことも記録で見分けられる。構成を Issue ごとの実行記録に置くのは、#168 の並列も Issue ごとに「同時に動かしたか」を残せば足りるから |
+| 試行ごとか実行ごとか | 実行（Issue 1 件）ごとに 1 回決め、やり直しの試行も同じ effort で動かす | #167 の判定は Issue の中身・設定・過去の記録から決まり、試行の途中で材料が変わらない。試行ごとに変える理由が出たら、そのとき試行の記録に足す |
+| criterion の判定 | `okloom eval` が事例の criterion を判定させる評価役には effort を渡さない（claude の既定） | 採点の物差しで、構成と effort を変えて比べる（#169）ときに一緒に動くと、点数の差がハーネスの差か物差しの差か分からなくなる |
+| どこに出すか | `okloom run` は始めに構成と effort と理由を出力する。`okloom eval` は `result.json` の実行ごとに `strategy`（版 3 のまま足す。事例を始められなかった実行は null）、表に組み合わせごとの実行の数と実行ごとの構成と effort を出す。`okloom compare` は新旧・事例ごとに組み合わせごとの実行の数（`strategies`）を並べ（`compare.json` の版を 3 に上げる）、判定には使わない。比較は値を `run.json` から読み直すので、記録を持たない旧のハーネスの実行は「記録なし」と数える | M4 #151 と同じく、`result.json` の版を上げると `okloom failures --eval` などが足す前の採点を読めなくなる。比べたいのは「どの effort で動いたか」で、旧のハーネスでは記録がないことも差として見える方がよい |
+| 確かめ方 | `claude.test.ts` で `--effort` を引数に入れること、`config.test.ts` で読み方と不正な値、`strategy.test.ts` で選び方と表示と数え方、`records.test.ts` で `strategy` の読み書きと足す前の記録、`compare.test.ts` で数と表と `run.json` からの読み直し。偽の claude で、`run.e2e.test.ts` は設定の effort が作業役と評価役の `--effort` に入って `run.json` に残ること・固定しなければ渡さないこと、`eval.e2e.test.ts` は作業役にだけ渡り（評価役と criterion の判定には渡らない）`result.json`・`run.json`・表に出ること。本物の claude での確かめはしていない | |
+
 ## 未決（次に決めること）
 
 - 戦略セレクタの判定ロジックを、最初はルールベースで作るか（ロードマップの M5 で決める）

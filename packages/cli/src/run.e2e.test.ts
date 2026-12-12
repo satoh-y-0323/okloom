@@ -148,6 +148,12 @@ const projectConfigs = {
     setup: ["node setup-fail.mjs"],
     issueLabels: ["okloom", "example:setup-fails"],
   },
+  // 作業役と評価役の effort を設定で固定するプロジェクト（M5 #165）
+  effort: {
+    ...config,
+    issueLabels: ["okloom", "example:effort"],
+    effort: { worker: "high", evaluator: "low" },
+  },
 };
 /** .gitignore に証拠の置き場所を入れないプロジェクト */
 const unignoredProjects = new Set(["evidence-unignored"]);
@@ -449,6 +455,9 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.equal(argOf(workerCall, "--max-budget-usd"), "5");
   assert.match(workerCall.prompt, /## 予算[\s\S]*上限 \$5\.00、これまでに使った額 \$0\.00/);
   assert.equal(argOf(evaluatorCall, "--max-budget-usd"), "4.5");
+  // 設定で effort を固定していなければ、--effort を渡さない（claude の既定。M5 #165）
+  assert.equal(workerCall.args.includes("--effort"), false);
+  assert.equal(evaluatorCall.args.includes("--effort"), false);
   assert.match(evaluatorCall.prompt, /## 予算[\s\S]*これまでに使った額 \$0\.50、残り \$4\.50/);
 
   // 実行記録は git の共通ディレクトリの下（worktree の外、git の管理外）に 1 か所にまとまり、版 3 として読める
@@ -466,6 +475,16 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.ok(summary.finishedAt !== null && summary.durationMs !== null && summary.durationMs >= 0);
   assert.equal(summary.projectDir, "app");
   assert.deepEqual(summary.base, { branch: "main", commit: baseCommit });
+  // 構成と effort（M5 #165）。設定で固定していないので、どちらの役も claude の既定
+  assert.deepEqual(
+    { ...summary.strategy, reason: undefined },
+    {
+      structure: "single",
+      worker: { effort: null, source: "default" },
+      evaluator: { effort: null, source: "default" },
+      reason: undefined,
+    },
+  );
   // 準備完了でなくても止めず、警告して記録する（M3 #95）
   assert.match(
     result.stderr,
@@ -735,6 +754,36 @@ test("作業役が環境のせいで動けなければ Issue を戻し、claude 
   assert.match(runs[0]?.run.reason ?? "", /not_logged_in/);
   assert.match(runs[1]?.run.reason ?? "", /作業役が 1 回目で終わりませんでした/);
   assert.equal(runs[1]?.run.attempts[0]?.outcome, "worker_failed");
+});
+
+// M5 #165 構成と effort
+test("effort：設定で固定した effort を作業役と評価役の --effort に渡し、構成と理由と一緒に run.json に残す", () => {
+  const s = scenario(
+    "effort",
+    [issueOf(60, "value を ok にする", ["okloom", "example:effort"])],
+    [worker("ok"), evaluator(true)],
+    {},
+    "effort",
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /構成と effort: single・作業役 high（設定）・評価役 low（設定）/);
+  const [workerCall, evaluatorCall] = s.calls();
+  assert.equal(argOf(workerCall, "--agent"), "okloom:worker");
+  assert.equal(argOf(workerCall, "--effort"), "high");
+  assert.equal(argOf(evaluatorCall, "--agent"), "okloom:evaluator");
+  assert.equal(argOf(evaluatorCall, "--effort"), "low");
+
+  const runId = workerCall?.env.OKLOOM_RUN_ID;
+  assert.ok(runId);
+  const read = readRunRecords(runsDirOf(user), [runId]);
+  assert.deepEqual(read.skipped, []);
+  const strategy = read.runs[0]?.run.strategy;
+  assert.ok(strategy);
+  assert.equal(strategy.structure, "single");
+  assert.deepEqual(strategy.worker, { effort: "high", source: "config" });
+  assert.deepEqual(strategy.evaluator, { effort: "low", source: "config" });
+  assert.match(strategy.reason, /作業役の effort は設定（effort\.worker）で high に固定/);
 });
 
 // M4 #86 作業役が何も変えなかった実行

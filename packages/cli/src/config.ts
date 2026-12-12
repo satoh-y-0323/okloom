@@ -71,6 +71,17 @@ export const DEFAULT_MODES: VerificationModes = {
   preToolUseHook: "enforce",
 };
 
+/**
+ * 作業役と評価役の claude に渡せる effort（`claude -p --effort`）。docs/decisions.md「M5 #165」
+ */
+export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export type Effort = (typeof EFFORTS)[number];
+/** effort を固定できる役 */
+export const EFFORT_ROLES = ["worker", "evaluator"] as const;
+export type EffortRole = (typeof EFFORT_ROLES)[number];
+/** 役ごとの effort の固定。null は固定しない（戦略セレクタか claude の既定に任せる） */
+export type EffortSettings = { readonly [K in EffortRole]: Effort | null };
+
 export type OkloomConfig = {
   /** 設定の形の版。いまは 1 だけ。 */
   readonly version: 1;
@@ -106,6 +117,11 @@ export type OkloomConfig = {
   readonly budget: BudgetLimits;
   /** 検証の段と hook のモード。書かなかったものは enforce。 */
   readonly modes: VerificationModes;
+  /**
+   * 作業役と評価役の effort の固定（docs/decisions.md「M5 #165」）。書かなかった役は null で、claude の既定
+   * （戦略セレクタができたら、その選んだ値）になる。固定は戦略セレクタより優先する
+   */
+  readonly effort: EffortSettings;
 };
 
 /**
@@ -157,6 +173,7 @@ const KNOWN_KEYS = [
   "profile",
   "budget",
   "modes",
+  "effort",
 ];
 
 const APPROVAL_KEYS = ["maxChangedFiles", "maxChangedLines", "escalatePaths", "escalateLabels"];
@@ -305,6 +322,7 @@ export function validateConfig(value: unknown): ValidationResult {
   const profile = profileOf(value.profile, problems);
   const budget = budgetOf(value.budget, problems);
   const modes = modesOf(value.modes, problems);
+  const effort = effortOf(value.effort, problems);
 
   if (problems.length > 0) return { ok: false, problems };
   return {
@@ -324,8 +342,32 @@ export function validateConfig(value: unknown): ValidationResult {
       profile,
       budget,
       modes,
+      effort,
     },
   };
+}
+
+/** `effort`（作業役と評価役の effort の固定）を読む。書かなかった役は null。 */
+function effortOf(value: unknown, problems: string[]): EffortSettings {
+  const effort: Record<EffortRole, Effort | null> = { worker: null, evaluator: null };
+  if (value === undefined) return effort;
+  if (!isRecord(value)) {
+    problems.push('effort: オブジェクトにしてください（例: { "worker": "high" }）');
+    return effort;
+  }
+  problems.push(...unknownKeys(value, EFFORT_ROLES, "effort."));
+  for (const role of EFFORT_ROLES) {
+    const level = value[role];
+    if (level === undefined) continue;
+    if (typeof level !== "string" || !(EFFORTS as readonly string[]).includes(level)) {
+      problems.push(
+        `effort.${role}: ${EFFORTS.join("・")} のどれかにしてください（いまの値: ${JSON.stringify(level)}）`,
+      );
+      continue;
+    }
+    effort[role] = level as Effort;
+  }
+  return effort;
 }
 
 /** `profile`（プロセスプロファイル）を読む。書かなければ agile。 */

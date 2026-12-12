@@ -199,6 +199,7 @@ test("実行記録から試行ごとに読む：評価役が判定を返し、E2
     quarantined: false,
     readiness: null,
     eval: { id: "e", caseId: "a", round: 1 },
+    strategy: null,
   };
   const parsed = parseRunRecord(record);
   assert.ok(parsed.ok, parsed.ok ? "" : parsed.reason);
