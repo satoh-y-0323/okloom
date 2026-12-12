@@ -323,7 +323,7 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 4. **ハーネス自身の故障への備え**：失敗した仕事の再実行と隔離、問題を報告するための道具を用意する。ハーネスが止まっても、プロジェクト側のチェックは単体で動くようにする
    - 戻しと隔離（`packages/cli/src/quarantine.ts`）：作業役か評価役の claude が環境のせいで動かなければ（無い・未ログイン・異常終了・壊れた出力）、何回目の試行でも Issue を人に回さずに取り込む前に戻す（`run.json` の status は `returned`、理由は `environmentFailure`）。同じ Issue が異常終了か壊れた出力で続けて 2 回戻ったら `okloom:quarantined` を付けて理由をコメントし、取り込まなくする。人がラベルを外すと戻る。claude が無い・未ログインは機械全体の問題なので、戻すが数えない
    - 再実行：`okloom retry <実行 ID>` が、実行記録の Issue をベースブランチの最新から新しい worktree でやり直す（`run.json` の `retryOf` にもとの実行 ID）。`--clean` で前の実行の worktree と手元のブランチを消す。設定のラベル・書き手の権限・見出しは `okloom run` と同じく確かめる
-   - 片付け：`okloom clean`（`packages/cli/src/clean.ts`）が、終わった実行の worktree を消す（残っているのが証拠の置き場所の中の管理外のファイルだけなら、それを消してから）。手元のブランチは `--branches` のときだけ消す。実行記録は消さない
+   - 片付け：`okloom clean`（`packages/cli/src/clean.ts`）が、終わった実行の worktree を消す（残っているのが証拠の置き場所の中の管理外のファイルだけなら、それを消してから）。手元のブランチは `--branches` のときだけ消す。実行記録は消さない。`okloom eval`・`okloom compare` の採点が残した worktree と手元のブランチも、終わった採点（`result.json` がある）と途中で止まった採点のものを消す。止まったかどうかは、採点が始めに書く `process.json`（PID・ホスト名・開始時刻。`packages/cli/src/liveness.ts`）で、開始が OS の起動より前か、そのプロセスがもうないかで決める。動いている採点と、動いているか分からない採点（別の機械・印がない）のものは消さない
    - 問題の報告（`packages/cli/src/problem-report.ts`）：作業役と評価役は、最後の応答の決まった形（`--json-schema`）の `okloomReports` に、Okloom 自身の問題（hook の誤検知、ゲートや評価役の判定の誤り、プロンプトの矛盾など）を書ける。報告は合否に使わず、`run.json` の試行の `reports`、PR の本文、人に回すコメントに載せる
    - プロジェクト側のチェック：サンプルアプリの check と E2E は、CI（`ci.yml` の `example-web-ts`・`example-cli-py`）が Okloom を入れずに README のコマンドどおりに回す
 

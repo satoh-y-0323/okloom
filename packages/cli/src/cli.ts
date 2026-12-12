@@ -26,7 +26,7 @@ const HELP = `使い方: okloom <コマンド>
   ready          準備完了の条件（チェック・E2E・評価セット）を、プロジェクトごとに根拠つきで判定する
   run            Issue を 1 件取り込み、worktree で作業役を起動する
   retry <実行ID> 実行記録の Issue を、ベースの最新からやり直す
-  clean          終わった実行の worktree を片付ける
+  clean          終わった実行と止まった採点の worktree を片付ける
   metrics        実行記録と GitHub から指標（結末・費用・リバート率・判断までの時間）を出す
   eval           評価セットの事例を GitHub を使わずに解かせ、点数とコストを出す
   compare        新旧のハーネス（Okloom の 2 つのコミット）を同じ評価セットで採点して比べる（観察モード）
