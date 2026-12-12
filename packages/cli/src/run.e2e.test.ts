@@ -154,6 +154,11 @@ const projectConfigs = {
     issueLabels: ["okloom", "example:effort"],
     effort: { worker: "high", evaluator: "low" },
   },
+  // effort を固定せず、戦略セレクタに選ばせるプロジェクト（M5 #167）。ほかの試験の実行記録が混ざらない
+  selector: {
+    ...config,
+    issueLabels: ["okloom", "example:selector"],
+  },
 };
 /** .gitignore に証拠の置き場所を入れないプロジェクト */
 const unignoredProjects = new Set(["evidence-unignored"]);
@@ -475,16 +480,25 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.ok(summary.finishedAt !== null && summary.durationMs !== null && summary.durationMs >= 0);
   assert.equal(summary.projectDir, "app");
   assert.deepEqual(summary.base, { branch: "main", commit: baseCommit });
-  // 構成と effort（M5 #165）。設定で固定していないので、どちらの役も claude の既定
+  // 構成と effort（M5 #165・#167）。設定で固定しておらず、小さくリスクもなく、過去の実行もないので、どちらの役も
+  // claude の既定で、並列してよい
   assert.deepEqual(
-    { ...summary.strategy, reason: undefined },
+    { ...summary.strategy, reason: undefined, signals: undefined },
     {
       structure: "single",
+      parallelAllowed: true,
       worker: { effort: null, source: "default" },
       evaluator: { effort: null, source: "default" },
+      signals: undefined,
       reason: undefined,
     },
   );
+  assert.deepEqual(summary.strategy?.signals?.history, {
+    runs: 0,
+    retriedRuns: 0,
+    sameIssueExhausted: 0,
+    averageCostUsd: null,
+  });
   // 準備完了でなくても止めず、警告して記録する（M3 #95）
   assert.match(
     result.stderr,
@@ -783,7 +797,80 @@ test("effort：設定で固定した effort を作業役と評価役の --effort
   assert.equal(strategy.structure, "single");
   assert.deepEqual(strategy.worker, { effort: "high", source: "config" });
   assert.deepEqual(strategy.evaluator, { effort: "low", source: "config" });
-  assert.match(strategy.reason, /作業役の effort は設定（effort\.worker）で high に固定/);
+  assert.match(strategy.reason, /作業役は設定（effort\.worker）で high に固定/);
+});
+
+// M5 #167 戦略セレクタ
+test("selector：大きい Issue は作業役と評価役を high にして並列しないと記録し、次の実行は過去の実行記録を数える", () => {
+  const criteria = [
+    "- src/value.txt が ok になっている",
+    ...Array.from({ length: 8 }, (_, i) => `- 条件 ${i + 2}`),
+  ].join("\n");
+  const pass = evaluator(true);
+  const evaluateAll: FakeRun = {
+    ...pass,
+    structuredOutput: {
+      criteria: Array.from({ length: 9 }, (_, i) => ({
+        index: i + 1,
+        result: "pass",
+        reason: "満たしている",
+        evidence: ["app/src/value.txt"],
+      })),
+      concerns: [],
+      summary: "完了条件を満たしている",
+    },
+  };
+  const s = scenario(
+    "selector",
+    [
+      {
+        ...issueOf(70, "大きい Issue", ["okloom", "example:selector"]),
+        body: `### ゴール\n\n大きい\n\n### 理由\n\n使う\n\n### 完了条件\n\n${criteria}\n`,
+      },
+    ],
+    [worker("ok"), evaluateAll, worker("ok"), evaluator(true)],
+    {},
+    "selector",
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(
+    result.stdout,
+    /構成と effort: single・作業役 high（セレクタ）・評価役 high（セレクタ）（.*ほかの Issue と同時に進めない（大きい）。大きい（完了条件 9 個/,
+  );
+  const [workerCall, evaluatorCall] = s.calls();
+  assert.equal(argOf(workerCall, "--effort"), "high");
+  assert.equal(argOf(evaluatorCall, "--effort"), "high");
+  const runId = workerCall?.env.OKLOOM_RUN_ID;
+  assert.ok(runId);
+  const first = readRunRecords(runsDirOf(user), [runId]).runs[0]?.run.strategy;
+  assert.equal(first?.parallelAllowed, false);
+  assert.deepEqual(first?.worker, { effort: "high", source: "selector" });
+  assert.equal(first?.signals?.criteria, 9);
+  assert.equal(first?.signals?.large, true);
+  assert.equal(first?.signals?.history?.runs, 0);
+
+  // 小さい Issue は既定のまま。前の実行（1 回目で合格）を過去の実行記録として数える
+  const state = s.state();
+  writeFileSync(
+    join(workDir, "selector", "gh-state.json"),
+    JSON.stringify({
+      ...state,
+      issues: [...state.issues, issueOf(71, "小さい Issue", ["okloom", "example:selector"])],
+    }),
+  );
+  const second = s.run("--no-merge");
+  assert.equal(second.status, 0, second.stderr);
+  const secondCall = s.calls()[2];
+  assert.equal(secondCall?.args.includes("--effort"), false);
+  const secondId = secondCall?.env.OKLOOM_RUN_ID;
+  assert.ok(secondId);
+  const strategy = readRunRecords(runsDirOf(user), [secondId]).runs[0]?.run.strategy;
+  assert.equal(strategy?.parallelAllowed, true);
+  assert.deepEqual(strategy?.worker, { effort: null, source: "default" });
+  assert.equal(strategy?.signals?.history?.runs, 1);
+  assert.equal(strategy?.signals?.history?.retriedRuns, 0);
+  assert.match(strategy?.reason ?? "", /過去の実行記録は 30 日以内の 1 件/);
 });
 
 // M4 #86 作業役が何も変えなかった実行

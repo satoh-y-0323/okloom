@@ -415,6 +415,7 @@ test("何も変えない・合う・合わない・人に回るのが正しい�
   // 実行ごとの構成と effort を result.json・run.json・表に出す
   const highWorker = {
     structure: "single",
+    parallelAllowed: true,
     worker: { effort: "high", source: "config" },
     evaluator: { effort: null, source: "default" },
   };
@@ -423,7 +424,13 @@ test("何も変えない・合う・合わない・人に回るのが正しい�
       assert.equal(run.strategy, null);
       continue;
     }
-    assert.deepEqual({ ...run.strategy, reason: undefined }, { ...highWorker, reason: undefined });
+    assert.deepEqual(
+      { ...run.strategy, reason: undefined, signals: undefined },
+      { ...highWorker, reason: undefined, signals: undefined },
+    );
+    // 採点では過去の実行記録を使わない（M5 #167）
+    assert.equal(run.strategy?.signals?.history, null);
+    assert.match(run.strategy?.reason ?? "", /過去の実行記録は使わない/);
     const record = records.runs.find((loaded) => loaded.run.runId === run.runId)?.run;
     assert.deepEqual(record?.strategy, run.strategy);
   }

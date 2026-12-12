@@ -868,8 +868,13 @@ async function runCase(
     now: new Date(),
   });
   const issue = { number: 0, title: evalCase.title, url: evalCase.source?.issue ?? "" };
-  // `okloom run` と同じ選び方（docs/decisions.md「M5 #165」）
-  const strategy = chooseStrategy(config);
+  // `okloom run` と同じ選び方（docs/decisions.md「M5 #165」「M5 #167」）。事例はラベルを持たず、過去の実行記録は
+  // 使わない（回ごとに判定が変わると、同じ事例の回どうしや新旧のハーネスを比べられなくなる）
+  const strategy = chooseStrategy({
+    config,
+    issue: { body: evalCase.body, done: sections.done, labels: [] },
+    history: null,
+  });
   const log = new RunLog(runDir, {
     version: RUN_RECORD_VERSION,
     runId,

@@ -204,7 +204,10 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 | effort（低・中・高） | 定型作業は低、難しい問題は高 | 高いほど時間とコストがかかる |
 
 - 選んだ構成と effort は、理由と一緒に実行記録（`run.json` の `strategy`）に残し、`okloom eval` の結果（`result.json` の実行ごとの `strategy` と表）と `okloom compare` の結果（新旧・事例ごとの組み合わせの数）に出す。effort は作業役と評価役の `claude -p --effort` に渡す（`packages/cli/src/strategy.ts`・`claude.ts`）
-- 設定（`.okloom/config.json` の `effort.worker`・`effort.evaluator`）で effort を固定でき、固定は戦略セレクタより優先する。固定していない役は、いまは `--effort` を渡さず claude の既定になる（M5 #165。選ぶ仕組みは M5 #167 で作る）。構成はいまは single だけ
+- 設定（`.okloom/config.json` の `effort.worker`・`effort.evaluator`）で effort を固定でき、固定は戦略セレクタより優先する（M5 #165）
+- 最初の判定は決まったルールで決定論に行う（M5 #167。`chooseStrategy`）。大きい（完了条件が 9 個以上か、本文が 650 文字以上）・リスクがある（設定の `approval.escalateLabels` か `okloom:needs-human`・`okloom:needs-review` のラベル）・過去に詰まった（同じ Issue の前の実行が不合格の上限で人に回った、または最近の実行の 3 割以上で 2 回以上の試行が要った）のどれかに当たれば、固定していない役の effort を high にし、どれにも当たらなければ `--effort` を渡さず claude の既定にする。最近の 1 件あたりの平均費用が予算の上限の半分を超えていれば上げない。low と medium はまだ使わない
+- 過去の実行記録は、同じプロジェクトの `okloom run` の記録（環境のせいで戻した実行を除く）を 30 日以内・新しい順に 20 件まで数える。`okloom eval` では使わない（同じ事例の回どうしと新旧のハーネスを比べられるように）
+- ほかの Issue と同時に進めてよいか（`run.json` の `strategy.parallelAllowed`）は、プロファイルが並列を許し（`waterfall` でない）、大きくもリスクもないとき。構成（`structure`）は Issue 単位の並列（M5 #168）で実際に並べるまで single
 
 ## 7. 土台（すべての実行が使う）
 

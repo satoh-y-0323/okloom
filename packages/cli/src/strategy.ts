@@ -1,19 +1,41 @@
 /**
- * 1 回の実行の構成（単一か並列か）と、作業役・評価役の effort を決め、決めた理由と一緒に実行記録（run.json の
- * `strategy`）に残す（docs/decisions.md「M5 #165」）。
+ * 戦略セレクタ：1 回の実行（Issue 1 件）の構成（単一か並列か）・並列で進めてよいか・作業役と評価役の effort を、
+ * 決まったルールで決定論に選び、選んだ理由と一緒に実行記録（run.json の `strategy`）に残す
+ * （docs/decisions.md「M5 #165」「M5 #167」）。
  *
- * いまの選び方は「設定の値か既定」だけ：設定（`.okloom/config.json` の `effort`）で固定した役はその値、固定して
- * いない役は null（`--effort` を渡さず、claude の既定）。構成はいつも single。戦略セレクタ（M5 #167）は、固定して
- * いない役の effort と構成を選ぶところに入り、source に自分の値を足す。設定の固定はセレクタより優先する
+ * 判定（`chooseStrategy`）は入力（Issue の題名と本文とラベル・設定・過去の実行記録の集計）だけから決める純粋な
+ * 関数で、実行記録を読むのは呼ぶ側（run.ts）。過去の実行記録の集計（`summarizeHistory`）も、読んだ記録を渡す
+ * 純粋な関数にする。
+ *
+ * ルール（docs/decisions.md「M5 #167」）：
+ * - 大きい（完了条件が LARGE_CRITERIA 個以上か、本文が LARGE_BODY_CHARS 文字以上）・リスクがある（設定の
+ *   approval.escalateLabels か、人に回した印のラベルが付いている）・過去に詰まった（同じ Issue の前の実行が
+ *   不合格の上限で人に回った、または最近の実行のうち 2 回以上の試行が要った割合が HISTORY_RETRY_RATIO 以上）の
+ *   どれかに当たれば、作業役と評価役の effort を high にする。ただし最近の 1 件あたりの平均費用が予算の上限の
+ *   半分を超えていれば上げない。どれにも当たらなければ claude の既定（`--effort` を渡さない）
+ * - 並列で進めてよいのは、プロファイルが並列を許し（waterfall でない）、大きくもリスクもないとき。構成
+ *   （structure）は、Issue 単位の並列（M5 #168）で実際に並べるまで single
+ * - 設定（`.okloom/config.json` の `effort`）で固定した役は、その値を優先する
  */
-import { EFFORT_ROLES, type Effort, type EffortRole, type OkloomConfig } from "./config.ts";
+import {
+  allowsParallelIssues,
+  EFFORT_ROLES,
+  type Effort,
+  type EffortRole,
+  type OkloomConfig,
+} from "./config.ts";
+import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./github.ts";
+import type { RunRecord } from "./records.ts";
 
 /** 構成。single：Issue を 1 つずつ進める。parallel：ほかの Issue と同時に進める（M5 #168 で使う） */
 export const STRUCTURES = ["single", "parallel"] as const;
 export type Structure = (typeof STRUCTURES)[number];
 
-/** 値の出どころ。config：設定で固定した。default：何も選ばず既定（effort なら claude の既定） */
-export const STRATEGY_SOURCES = ["config", "default"] as const;
+/**
+ * 値の出どころ。config：設定で固定した。selector：戦略セレクタが選んだ（M5 #167）。default：何も選ばず既定
+ * （effort なら claude の既定）
+ */
+export const STRATEGY_SOURCES = ["config", "selector", "default"] as const;
 export type StrategySource = (typeof STRATEGY_SOURCES)[number];
 
 /** 役 1 つの effort。effort が null なら `--effort` を渡さない（claude の既定） */
@@ -22,13 +44,79 @@ export type RoleEffort = {
   readonly source: StrategySource;
 };
 
+/** 大きいとみなす完了条件の数（以上） */
+export const LARGE_CRITERIA = 9;
+/** 大きいとみなす本文の文字数（以上。前後の空白を除き、文字は Unicode のコードポイントで数える） */
+export const LARGE_BODY_CHARS = 650;
+/** 過去の実行記録をさかのぼる日数 */
+export const HISTORY_DAYS = 30;
+/** 過去の実行記録を見る件数（新しい順） */
+export const HISTORY_LIMIT = 20;
+/** 2 回以上の試行が要った実行がこの割合以上なら、effort を上げる */
+export const HISTORY_RETRY_RATIO = 0.3;
+/** effort を上げるときの段 */
+export const RAISED_EFFORT: Effort = "high";
+/** 付いていたら、前に人に回ったとみなす Okloom のラベル */
+export const ESCALATED_LABELS: readonly string[] = [LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW];
+
+/** 過去の実行記録の集計（summarizeHistory）。okloom eval では使わない（null） */
+export type HistorySummary = {
+  /** 数えた実行の数（HISTORY_DAYS 日以内の、終わった実行を新しい順に HISTORY_LIMIT 件まで） */
+  readonly runs: number;
+  /** そのうち 2 回以上の試行が要った実行の数 */
+  readonly retriedRuns: number;
+  /** そのうち同じ Issue の実行が、不合格の上限で人に回った数 */
+  readonly sameIssueExhausted: number;
+  /** 1 件あたりの平均費用（USD。作業役と評価役が返した費用の合計を実行の数で割る）。数えた実行がなければ null */
+  readonly averageCostUsd: number | null;
+};
+
+/** 判定に使った材料（run.json に残し、M5 #169 で選び方の良し悪しを比べるのに使う） */
+export type StrategySignals = {
+  /** 完了条件の数（完了条件の欄の、字下げのない箇条書きの項目の数） */
+  readonly criteria: number;
+  /** 本文の文字数 */
+  readonly bodyChars: number;
+  readonly large: boolean;
+  /** リスクとみなしたラベル */
+  readonly riskLabels: readonly string[];
+  /** 過去の実行記録の集計。使わなかったら null（okloom eval） */
+  readonly history: HistorySummary | null;
+  /** 過去の実行記録から、詰まったとみなしたか */
+  readonly struggled: boolean;
+  /** 最近の平均費用が予算の上限の半分を超えたので、effort を上げなかったか */
+  readonly costCapped: boolean;
+};
+
 /** run.json に残す、構成と effort と理由 */
 export type StrategyRecord = {
   readonly structure: Structure;
+  /**
+   * ほかの Issue と同時に進めてよいか（M5 #167 で足した項目）。足す前の記録は null（読むときは、無ければ null と
+   * みなす）
+   */
+  readonly parallelAllowed: boolean | null;
   readonly worker: RoleEffort;
   readonly evaluator: RoleEffort;
+  /** 判定に使った材料（M5 #167 で足した項目）。足す前の記録は null */
+  readonly signals: StrategySignals | null;
   /** そう選んだ理由（人が読む文） */
   readonly reason: string;
+};
+
+/** 判定に渡す Issue */
+export type StrategyIssue = {
+  readonly body: string;
+  /** 完了条件の欄の中身（issue.ts の IssueSections の done） */
+  readonly done: string;
+  readonly labels: readonly string[];
+};
+
+export type StrategyInput = {
+  readonly config: Pick<OkloomConfig, "effort" | "profile" | "approval" | "budget">;
+  readonly issue: StrategyIssue;
+  /** 過去の実行記録の集計。使わないときは null（okloom eval） */
+  readonly history: HistorySummary | null;
 };
 
 const ROLE_LABELS: Readonly<Record<EffortRole, string>> = {
@@ -36,24 +124,155 @@ const ROLE_LABELS: Readonly<Record<EffortRole, string>> = {
   evaluator: "評価役",
 };
 
-/** 設定から、この実行の構成と effort を決める。純粋な関数 */
-export function chooseStrategy(config: Pick<OkloomConfig, "effort">): StrategyRecord {
-  const roleOf = (role: EffortRole): RoleEffort => {
-    const fixed = config.effort[role];
-    return fixed === null
-      ? { effort: null, source: "default" }
-      : { effort: fixed, source: "config" };
-  };
-  const roles = { worker: roleOf("worker"), evaluator: roleOf("evaluator") };
-  const parts = EFFORT_ROLES.map((role) =>
-    roles[role].source === "config"
-      ? `${ROLE_LABELS[role]}の effort は設定（effort.${role}）で ${roles[role].effort} に固定`
-      : `${ROLE_LABELS[role]}の effort は設定で固定していないので claude の既定`,
+/** 完了条件の欄の、字下げのない箇条書き（`-`・`*`・`+`・`1.`・`1)`）の項目の数。コードブロックの中は数えない */
+export function countCriteria(done: string): number {
+  let count = 0;
+  let fence: string | undefined;
+  for (const line of done.replace(/\r\n?/g, "\n").split("\n")) {
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch !== null) {
+      const marker = fenceMatch[1] ?? "";
+      if (fence === undefined) fence = marker;
+      else if (marker[0] === fence[0] && marker.length >= fence.length) fence = undefined;
+      continue;
+    }
+    if (fence === undefined && /^ {0,1}([-*+]|\d{1,9}[.)])[ \t]+\S/.test(line)) count++;
+  }
+  return count;
+}
+
+/** 本文の文字数。改行を LF にそろえ、前後の空白を除いて、コードポイントで数える */
+export function bodyChars(body: string): number {
+  return [...body.replace(/\r\n?/g, "\n").trim()].length;
+}
+
+/**
+ * 過去の実行記録を集計する。純粋な関数。数えるのは、同じプロジェクトの、終わった（running でない）実行のうち、
+ * 環境のせいで戻した（returned）ものを除き、now から HISTORY_DAYS 日以内に始めたものを新しい順に
+ * HISTORY_LIMIT 件まで。不合格の上限で人に回ったかは、needs_human で、作業役に直させる不合格
+ * （gate_failed・evaluator_failed）の試行がその実行の maxFailures 回以上あるかで見分ける
+ */
+export function summarizeHistory(
+  runs: readonly RunRecord[],
+  target: { readonly projectDir: string; readonly issueNumber: number; readonly now: Date },
+): HistorySummary {
+  const since = target.now.getTime() - HISTORY_DAYS * 24 * 60 * 60 * 1000;
+  const counted = runs
+    .filter(
+      (run) =>
+        run.projectDir === target.projectDir &&
+        run.status !== "running" &&
+        run.status !== "returned" &&
+        Date.parse(run.startedAt) >= since &&
+        Date.parse(run.startedAt) <= target.now.getTime(),
+    )
+    .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))
+    .slice(0, HISTORY_LIMIT);
+  const cost = counted.reduce(
+    (sum, run) =>
+      sum +
+      run.attempts.reduce((s, a) => s + (a.worker.costUsd ?? 0) + (a.evaluator?.costUsd ?? 0), 0),
+    0,
   );
   return {
+    runs: counted.length,
+    retriedRuns: counted.filter((run) => run.attempts.length >= 2).length,
+    sameIssueExhausted: counted.filter(
+      (run) =>
+        run.issue.number === target.issueNumber &&
+        run.status === "needs_human" &&
+        run.attempts.filter((a) => a.outcome === "gate_failed" || a.outcome === "evaluator_failed")
+          .length >= run.maxFailures,
+    ).length,
+    averageCostUsd: counted.length === 0 ? null : cost / counted.length,
+  };
+}
+
+const usd = (value: number): string => `$${value.toFixed(2)}`;
+
+/** Issue の中身・設定・過去の実行記録の集計から、この実行の構成と effort を決める。純粋な関数 */
+export function chooseStrategy(input: StrategyInput): StrategyRecord {
+  const { config, issue, history } = input;
+  const criteria = countCriteria(issue.done);
+  const chars = bodyChars(issue.body);
+  const large = criteria >= LARGE_CRITERIA || chars >= LARGE_BODY_CHARS;
+  const riskSources = [...(config.approval?.escalateLabels ?? []), ...ESCALATED_LABELS];
+  const riskLabels = issue.labels.filter((label) => riskSources.includes(label));
+  const retryRatio =
+    history === null || history.runs === 0 ? 0 : history.retriedRuns / history.runs;
+  const struggled =
+    history !== null && (history.sameIssueExhausted > 0 || retryRatio >= HISTORY_RETRY_RATIO);
+  const costCapped =
+    history?.averageCostUsd !== null &&
+    history?.averageCostUsd !== undefined &&
+    history.averageCostUsd > config.budget.maxCostUsd / 2;
+
+  const raiseReasons: string[] = [];
+  if (large) {
+    raiseReasons.push(
+      `大きい（完了条件 ${criteria} 個・本文 ${chars} 文字。${LARGE_CRITERIA} 個以上か ${LARGE_BODY_CHARS} 文字以上で大きいとみなす）`,
+    );
+  }
+  if (riskLabels.length > 0) raiseReasons.push(`リスクがある（ラベル ${riskLabels.join(", ")}）`);
+  if (history !== null && history.sameIssueExhausted > 0) {
+    raiseReasons.push(
+      `同じ Issue の前の実行が不合格の上限で人に回った（${history.sameIssueExhausted} 回）`,
+    );
+  }
+  if (history !== null && history.runs > 0 && retryRatio >= HISTORY_RETRY_RATIO) {
+    raiseReasons.push(
+      `最近の実行 ${history.runs} 件のうち ${history.retriedRuns} 件で 2 回以上の試行が要った（${Math.round(HISTORY_RETRY_RATIO * 100)}% 以上）`,
+    );
+  }
+  const raise = raiseReasons.length > 0 && !costCapped;
+
+  const sizeText = `完了条件 ${criteria} 個・本文 ${chars} 文字`;
+  const historyText =
+    history === null
+      ? "過去の実行記録は使わない"
+      : history.runs === 0
+        ? `過去の実行記録は ${HISTORY_DAYS} 日以内にない`
+        : `過去の実行記録は ${HISTORY_DAYS} 日以内の ${history.runs} 件（2 回以上の試行 ${history.retriedRuns} 件、平均 ${usd(history.averageCostUsd ?? 0)}）`;
+  const selected =
+    raiseReasons.length === 0
+      ? `大きくもリスクもなく、過去にも詰まっていない（${sizeText}。${historyText}）ので、effort は claude の既定`
+      : raise
+        ? `${raiseReasons.join("・")}ので、effort を ${RAISED_EFFORT} に上げる（${historyText}）`
+        : `${raiseReasons.join("・")}が、最近の 1 件あたりの平均費用 ${usd(history?.averageCostUsd ?? 0)} が予算の上限 ${usd(config.budget.maxCostUsd)} の半分を超えているので、effort は上げずに claude の既定`;
+
+  const roleOf = (role: EffortRole): RoleEffort => {
+    const fixed = config.effort[role];
+    if (fixed !== null) return { effort: fixed, source: "config" };
+    return raise
+      ? { effort: RAISED_EFFORT, source: "selector" }
+      : { effort: null, source: "default" };
+  };
+  const roles = { worker: roleOf("worker"), evaluator: roleOf("evaluator") };
+  const fixedText = EFFORT_ROLES.filter((role) => roles[role].source === "config").map(
+    (role) => `${ROLE_LABELS[role]}は設定（effort.${role}）で ${roles[role].effort} に固定`,
+  );
+
+  const profileAllows = allowsParallelIssues(config);
+  const parallelAllowed = profileAllows && !large && riskLabels.length === 0;
+  const parallelText = parallelAllowed
+    ? "ほかの Issue と同時に進めてよい"
+    : `ほかの Issue と同時に進めない（${[
+        ...(profileAllows ? [] : ["プロファイルが waterfall"]),
+        ...(large ? ["大きい"] : []),
+        ...(riskLabels.length > 0 ? ["リスクがある"] : []),
+      ].join("・")}）`;
+
+  return {
     structure: "single",
+    parallelAllowed,
     ...roles,
-    reason: `構成は single（Issue を 1 つずつ進める）。${parts.join("。")}`,
+    signals: { criteria, bodyChars: chars, large, riskLabels, history, struggled, costCapped },
+    reason: [
+      "構成は single（Issue を 1 つずつ進める）",
+      parallelText,
+      selected,
+      ...(fixedText.length > 0 ? [`${fixedText.join("、")}（設定を優先）`] : []),
+    ].join("。"),
   };
 }
 
@@ -62,10 +281,19 @@ export function effortOption(role: RoleEffort): { readonly effort?: Effort } {
   return role.effort === null ? {} : { effort: role.effort };
 }
 
-const effortText = (role: RoleEffort): string =>
-  role.effort === null ? "既定" : `${role.effort}${role.source === "config" ? "（設定）" : ""}`;
+const SOURCE_SUFFIX: Readonly<Record<StrategySource, string>> = {
+  config: "（設定）",
+  selector: "（セレクタ）",
+  default: "",
+};
 
-/** 人が読む短い形。例：「single・作業役 high（設定）・評価役 既定」。記録がなければ「記録なし」 */
+const effortText = (role: RoleEffort): string =>
+  role.effort === null ? "既定" : `${role.effort}${SOURCE_SUFFIX[role.source]}`;
+
+/**
+ * 人が読む短い形。例：「single・作業役 high（セレクタ）・評価役 既定」。記録がなければ「記録なし」。並列の可否は
+ * 入れない（#165 の記録と同じ組み合わせとして数えられるように）
+ */
 export function formatStrategy(strategy: StrategyRecord | null | undefined): string {
   if (strategy === null || strategy === undefined) return "記録なし";
   return `${strategy.structure}・作業役 ${effortText(strategy.worker)}・評価役 ${effortText(strategy.evaluator)}`;
