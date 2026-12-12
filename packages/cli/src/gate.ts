@@ -12,6 +12,10 @@
  * 4. setup → 5. check → 6. e2e：設定のコマンドを、プロジェクトのディレクトリで shell を通して順に動かす
  * 7. evidence：E2E が作った証拠を集め、1 つもなければ不合格
  *
+ * E2E のコマンドが落ちたら（enforce のときだけ）、同じコミットで E2E の段だけを 1 回やり直す。通れば環境の揺らぎ
+ * （ブラウザがスクリーンショットを撮れないなど）とみなして合格にし、落ちたら不合格にする。出力の形では見分けない。
+ * 落ちた回のコマンドとログ（`logs/e2e-<n>.log`）は結果の e2eRetry に残し、PR の本文にも出す（decisions.md「M4 #149」）。
+ *
  * check の差分テスト（`okloom baseline`）が、記録と違う入力があるだけで落ちたときは、呼ぶ側が
  * baselineChanges: "allow" を渡していれば不合格にせず、違った入力を結果の baselineChanges に残して進む。
  * 違いが Issue の求めるものかは評価役が判定し、記録し直すのはランナー（decisions.md「M3 #103」）。
@@ -226,6 +230,16 @@ export type GateObservation = GateFailure;
 /** モードを選べる段（設定の modes の check と e2e） */
 export type GateModes = { readonly check: Mode; readonly e2e: Mode };
 
+/** E2E の段を同じコミットでやり直した記録（decisions.md「M4 #149」） */
+export type E2eRetry = {
+  /** 1 回目に落ちた理由 */
+  readonly firstFailure: GateFailure;
+  /** 1 回目に動かした E2E のコマンド（ログは `logs/e2e-<n>.log`）。やり直した回は結果の commands に入る */
+  readonly firstCommands: readonly CommandRun[];
+  /** やり直しで通ったか。通れば環境の揺らぎとみなし、作業役に返さない */
+  readonly passed: boolean;
+};
+
 type GateResultBase = {
   readonly startedAt: string;
   readonly finishedAt: string;
@@ -255,6 +269,8 @@ type GateResultBase = {
    * 同じものは入れない）。空でなければ、合格しても評価役がファイルごとに Issue の求める変化かを判定する
    */
   readonly e2eTestChanges: readonly E2eTestChange[];
+  /** E2E の段をやり直したなら、その記録。やり直していなければ null */
+  readonly e2eRetry: E2eRetry | null;
 };
 
 export type GateResult =
@@ -490,6 +506,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   const baselineChanges: BaselineChange[] = [];
   const e2eTestChanges: E2eTestChange[] = [];
   let modes: GateModes = { check: "enforce", e2e: "enforce" };
+  let e2eRetry: E2eRetry | null = null;
 
   const finish = (failure: GateFailure | null): GateResult => {
     const finishedAt = new Date();
@@ -509,6 +526,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       evidence,
       baselineChanges,
       e2eTestChanges,
+      e2eRetry,
     };
     const result: GateResult =
       failure === null ? { ...base, ok: true, failure: null } : { ...base, ok: false, failure };
@@ -645,20 +663,16 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     ["e2e", config.e2e.commands],
   ];
   mkdirSync(join(outDir, "logs"), { recursive: true });
-  for (const [stage, list] of stages) {
-    const mode = modeOf(stage);
-    if (mode === "off") {
-      skippedStages.push(stage);
-      continue;
-    }
-    if (stage === "e2e") {
-      // setup と check が作ったファイルを証拠に数えないよう、E2E の前にも消す
-      removeEvidence(projectAbs, config);
-    }
-    const timeoutMs = options.timeoutMs?.[stage] ?? DEFAULT_COMMAND_TIMEOUT_MS;
-    let failure: GateFailure | null = null;
+  /** 1 つの段のコマンドを順に動かす。最初に落ちたものを返し、すべて通れば null。logSuffix はログの名前に足す */
+  const runCommands = async (
+    stage: CommandStage,
+    list: readonly string[],
+    timeoutMs: number,
+    logSuffix: string,
+  ): Promise<GateFailure | null> => {
     for (const [index, command] of list.entries()) {
-      const logFile = `logs/${stage}-${index + 1}.log`;
+      let failure: GateFailure | null = null;
+      const logFile = `logs/${stage}${logSuffix}-${index + 1}.log`;
       const reportFile = `logs/${stage}-${index + 1}-baseline.json`;
       const begin = Date.now();
       const exit = await executeCommand(
@@ -714,7 +728,35 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
           ...common,
         };
       }
-      if (failure !== null) break;
+      if (failure !== null) return failure;
+    }
+    return null;
+  };
+  for (const [stage, list] of stages) {
+    const mode = modeOf(stage);
+    if (mode === "off") {
+      skippedStages.push(stage);
+      continue;
+    }
+    if (stage === "e2e") {
+      // setup と check が作ったファイルを証拠に数えないよう、E2E の前にも消す
+      removeEvidence(projectAbs, config);
+    }
+    const timeoutMs = options.timeoutMs?.[stage] ?? DEFAULT_COMMAND_TIMEOUT_MS;
+    const firstIndex = commands.length;
+    let failure = await runCommands(stage, list, timeoutMs, "");
+    if (
+      stage === "e2e" &&
+      mode === "enforce" &&
+      failure !== null &&
+      (failure.kind === "command_failed" || failure.kind === "timeout")
+    ) {
+      // 同じコミットで E2E だけを 1 回やり直す。落ちた回の出力はログと e2eRetry に残す（decisions.md「M4 #149」）
+      const firstCommands = commands.splice(firstIndex);
+      removeEvidence(projectAbs, config);
+      const retried = await runCommands(stage, list, timeoutMs, "-retry");
+      e2eRetry = { firstFailure: failure, firstCommands, passed: retried === null };
+      failure = retried;
     }
     if (stage === "e2e") evidence = collectEvidence(projectAbs, outDir, config.e2e.evidence);
     if (failure !== null) {
@@ -779,6 +821,11 @@ export function formatGateFeedback(result: GateResult): string {
     `検証ゲートの「${STAGE_LABELS[failure.stage]}」で不合格になりました（${failure.kind}）。`,
     `理由: ${failure.reason}`,
   ];
+  if (result.e2eRetry !== null && !result.e2eRetry.passed) {
+    lines.push(
+      "E2E は環境の揺らぎかを見分けるため同じコミットで 1 回やり直し、2 回とも落ちました。下はやり直した回の出力です。",
+    );
+  }
   if (failure.paths.length > 0) {
     lines.push("該当するパス:", ...failure.paths.map((path) => `- ${path}`));
   }
@@ -812,6 +859,11 @@ function fence(text: string): string {
   const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((match) => match[0].length));
   const mark = "`".repeat(longest + 1);
   return `${mark}text\n${text.replace(/\n$/, "")}\n${mark}`;
+}
+
+function commandOutcome(run: CommandRun): string {
+  if (run.timedOut) return "時間切れ";
+  return run.exitCode === 0 ? "成功" : `失敗（${run.exitCode ?? run.signal}）`;
 }
 
 function formatBytes(bytes: number): string {
@@ -867,16 +919,31 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
       "",
     );
   }
+  const retryBlock: string[] = [];
+  if (result.e2eRetry !== null) {
+    const retry = result.e2eRetry;
+    lines.push(
+      `**E2E のやり直し**：1 回目の E2E が落ちたので、同じコミットで E2E だけを 1 回やり直し、${retry.passed ? "通りました。環境の揺らぎとみなし、作業役に返していません" : "また落ちました"}（下の表はやり直した回。1 回目のログは実行記録の \`${cell(retry.firstFailure.logFile ?? "logs/")}\`）。`,
+      "",
+      `1 回目の理由: ${cell(retry.firstFailure.reason)}`,
+      "",
+    );
+    if (retry.firstFailure.outputTail !== null && retry.firstFailure.outputTail.trim() !== "") {
+      retryBlock.push(
+        "",
+        "<details><summary>1 回目の E2E の出力の末尾</summary>",
+        "",
+        fence(retry.firstFailure.outputTail),
+        "",
+        "</details>",
+      );
+    }
+  }
   if (result.commands.length > 0) {
     lines.push("| 段 | コマンド | 結果 | 時間 |", "|---|---|---|---|");
     for (const run of result.commands) {
-      const outcome = run.timedOut
-        ? "時間切れ"
-        : run.exitCode === 0
-          ? "成功"
-          : `失敗（${run.exitCode ?? run.signal}）`;
       lines.push(
-        `| ${STAGE_LABELS[run.stage]} | \`${cell(run.command)}\` | ${outcome} | ${(run.durationMs / 1000).toFixed(1)} 秒 |`,
+        `| ${STAGE_LABELS[run.stage]} | \`${cell(run.command)}\` | ${commandOutcome(run)} | ${(run.durationMs / 1000).toFixed(1)} 秒 |`,
       );
     }
     lines.push("");
@@ -898,7 +965,12 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
           "</details>",
         ]
       : [];
-  const budget = maxChars - lines.join("\n").length - tailBlock.join("\n").length - 200;
+  const budget =
+    maxChars -
+    lines.join("\n").length -
+    tailBlock.join("\n").length -
+    retryBlock.join("\n").length -
+    200;
   if (evidenceRows.length > 0) {
     const shown: string[] = [];
     let used = 0;
@@ -915,6 +987,6 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
       );
     }
   }
-  const text = [...lines, ...tailBlock].join("\n");
+  const text = [...lines, ...tailBlock, ...retryBlock].join("\n");
   return text.length > maxChars ? `${text.slice(0, maxChars - 20)}\n\n（以下省略）` : text;
 }

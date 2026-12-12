@@ -959,6 +959,12 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       e2eTestChanges: e2eJudged ? "allow" : "fail",
     });
     const gateSummary = summarizeGate(gateDir, gate);
+    if (gate.e2eRetry !== null) {
+      // 同じコミットで E2E だけをやり直した（decisions.md「M4 #149」）
+      output.stdout(
+        `${attempt} 回目：E2E が落ちたので同じコミットで 1 回やり直し、${gate.e2eRetry.passed ? "通りました（環境の揺らぎとみなし、作業役に返しません）" : "また落ちました"}\n`,
+      );
+    }
     if (!gate.ok) {
       const fixable = !GATE_UNFIXABLE.has(gate.failure.kind);
       const feedback = formatGateFeedback(gate);

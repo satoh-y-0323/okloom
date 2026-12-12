@@ -74,13 +74,21 @@ export function formatNoChangesFeedback(workerSummary: string): string {
 
 function gateCell(attempt: AttemptRecord): string {
   if (attempt.gate === null) return "—";
-  if (attempt.gate.ok) return "合格";
+  const retry = attempt.gate.e2eRetry ?? null;
+  // E2E を同じコミットでやり直したこと（M4 #149）
+  const retried =
+    retry === null
+      ? ""
+      : retry.passed
+        ? `（E2E が 1 回落ち、やり直して通った：${retry.kind}）`
+        : "（E2E をやり直しても落ちた）";
+  if (attempt.gate.ok) return `合格${retried}`;
   const { stage, kind } = attempt.gate;
   const label =
     stage !== null && Object.hasOwn(STAGE_LABELS, stage)
       ? STAGE_LABELS[stage as GateStage]
       : (stage ?? "");
-  return `不合格：${label}（${kind ?? ""}）`;
+  return `不合格：${label}（${kind ?? ""}）${retried}`;
 }
 
 function evaluatorCell(attempt: AttemptRecord): string {

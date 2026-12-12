@@ -24,6 +24,7 @@ const base = {
   evidence: [],
   baselineChanges: [],
   e2eTestChanges: [],
+  e2eRetry: null,
 } as const;
 
 function evidence(count: number): EvidenceFile[] {
@@ -146,4 +147,37 @@ test("E2E のテストの変更を、種類と足した行・消した行の数�
     }),
     "追加。バイナリ",
   );
+});
+
+test("E2E をやり直して通ったら、PR の本文に 1 回目の理由・ログ・出力の末尾を残す（M4 #149）", () => {
+  const firstFailure = {
+    stage: "e2e",
+    kind: "command_failed",
+    reason: "npm run screenshot が失敗しました（終了コード 1）",
+    command: "npm run screenshot",
+    paths: [],
+    outputTail: "Protocol error (Page.captureScreenshot)",
+    logFile: "logs/e2e-1.log",
+  } as const;
+  const passed: GateResult = {
+    ...base,
+    ok: true,
+    failure: null,
+    e2eRetry: { firstFailure, firstCommands: [], passed: true },
+  };
+  const report = formatGateReport(passed);
+  assert.match(report, /\*\*E2E のやり直し\*\*[^\n]*通りました。環境の揺らぎとみなし/);
+  assert.match(report, /`logs\/e2e-1\.log`/);
+  assert.match(report, /1 回目の理由: npm run screenshot が失敗しました/);
+  assert.match(report, /1 回目の E2E の出力の末尾[\s\S]*Protocol error/);
+
+  const failedTwice: GateResult = {
+    ...base,
+    ok: false,
+    failure: { ...firstFailure, logFile: "logs/e2e-retry-1.log" },
+    e2eRetry: { firstFailure, firstCommands: [], passed: false },
+  };
+  assert.match(formatGateReport(failedTwice), /また落ちました/);
+  assert.match(formatGateFeedback(failedTwice), /同じコミットで 1 回やり直し、2 回とも落ちました/);
+  assert.doesNotMatch(formatGateFeedback(failed), /やり直し/);
 });

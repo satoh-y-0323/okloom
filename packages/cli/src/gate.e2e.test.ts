@@ -54,7 +54,7 @@ const value = readFileSync("src/value.txt", "utf8").trim();
 console.log("check: " + value);
 if (value === "bad-check") { console.error("型エラー: value が不正です"); process.exit(1); }
 `;
-const E2E = `import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+const E2E = `import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 const value = readFileSync("src/value.txt", "utf8").trim();
 console.log("e2e: " + value);
@@ -69,6 +69,12 @@ if (value === "slow") {
     writeFileSync("evidence/shots/home.png", "png");
   }
   if (value === "bad-e2e") { console.error("E2E: 期待した画面になりません"); process.exit(3); }
+  if (value === "flaky" && !existsSync("flaky.txt")) {
+    // 1 回目だけ落ちる（ブラウザがスクリーンショットを撮れないなど、その場限りの環境の揺らぎ）
+    writeFileSync("flaky.txt", "x");
+    console.error("Protocol error (Page.captureScreenshot): Unable to capture screenshot");
+    process.exit(4);
+  }
   if (value === "cp932") {
     // Windows の Python（pytest）のように、cp932 で日本語を書いて落ちる。UTF-8 の行も混ぜる
     process.stdout.write(Buffer.from([0x45, 0x20, 0x93, 0xfa, 0x96, 0x7b, 0x8c, 0xea, 0x82, 0xcc, 0x83, 0x65, 0x83, 0x58, 0x83, 0x67, 0x0d, 0x0a]));
@@ -101,7 +107,7 @@ function makeRepo(name: string, override: ConfigOverride = {}): { repo: string; 
   write(repo, {
     "README.md": "# repo\n",
     "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,
-    "app/.gitignore": "evidence/\nlate.txt\n",
+    "app/.gitignore": "evidence/\nlate.txt\nflaky.txt\n",
     "app/check.mjs": CHECK,
     "app/e2e.mjs": E2E,
     "app/src/value.txt": "base\n",
@@ -319,6 +325,53 @@ test("E2E が落ちたら不合格。原因を読めるよう、それまでに�
   assert.match(result.failure?.reason ?? "", /終了コード 3/);
   assert.match(result.failure?.outputTail ?? "", /期待した画面になりません/);
   assert.equal(result.evidence.length, 2);
+  // 同じコミットで 1 回だけやり直し、また落ちたので作業役に返す（M4 #149）
+  assert.equal(result.e2eRetry?.passed, false);
+  assert.equal(result.failure?.logFile, "logs/e2e-retry-1.log");
+  assert.deepEqual(
+    result.commands.map((run) => [run.stage, run.exitCode]),
+    [
+      ["setup", 0],
+      ["check", 0],
+      ["e2e", 3],
+    ],
+  );
+  assert.match(formatGateFeedback(result), /2 回とも落ちました/);
+});
+
+test("E2E がその場限りで落ちたら、同じコミットで 1 回やり直し、通れば合格にして落ちた回の出力を残す（M4 #149）", async () => {
+  const { repo, base } = worked("e2e-flaky", "flaky");
+  const result = await gate(repo, base);
+
+  assert.ok(result.ok, formatGateFeedback(result));
+  assert.equal(result.passedStages.includes("e2e"), true);
+  assert.equal(result.e2eRetry?.passed, true);
+  assert.equal(result.e2eRetry?.firstFailure.kind, "command_failed");
+  assert.match(result.e2eRetry?.firstFailure.reason ?? "", /終了コード 4/);
+  assert.match(result.e2eRetry?.firstFailure.outputTail ?? "", /Page\.captureScreenshot/);
+  assert.deepEqual(
+    result.e2eRetry?.firstCommands.map((run) => [run.command, run.exitCode, run.logFile]),
+    [["node e2e.mjs", 4, "logs/e2e-1.log"]],
+  );
+  // 落ちた回のログは実行記録に残る。結果の commands はやり直した回
+  assert.match(readFileSync(join(result.outDir, "logs", "e2e-1.log"), "utf8"), /Protocol error/);
+  assert.deepEqual(
+    result.commands.filter((run) => run.stage === "e2e").map((run) => [run.exitCode, run.logFile]),
+    [[0, "logs/e2e-retry-1.log"]],
+  );
+  assert.equal(result.evidence.length, 2);
+  const saved = JSON.parse(readFileSync(join(result.outDir, "gate.json"), "utf8"));
+  assert.equal(saved.e2eRetry.passed, true);
+  assert.match(formatGateReport(result), /\*\*E2E のやり直し\*\*[\s\S]*Protocol error/);
+});
+
+test("E2E が observe なら、落ちてもやり直さない", async () => {
+  const { repo, base } = worked("e2e-flaky-observe", "flaky", { modes: { e2e: "observe" } });
+  const result = await gate(repo, base);
+
+  assert.equal(result.ok, true);
+  assert.equal(result.e2eRetry, null);
+  assert.equal(result.observed[0]?.stage, "e2e");
 });
 
 test("E2E は通っても、証拠が 1 つもなければ不合格", async () => {
@@ -453,6 +506,9 @@ test("時間の上限を超えたら、孫プロセスまで止めて不合格",
   assert.equal(result.failure?.stage, "e2e");
   assert.equal(result.failure?.kind, "timeout");
   assert.match(result.failure?.reason ?? "", /時間の上限/);
+  // 時間切れも環境の揺らぎでありうるので、1 回だけやり直す（M4 #149）
+  assert.equal(result.e2eRetry?.firstFailure.kind, "timeout");
+  assert.equal(result.e2eRetry?.passed, false);
   const e2eRun = result.commands.find((run) => run.stage === "e2e");
   assert.equal(e2eRun?.timedOut, true);
   // 孫プロセスは 4 秒後にファイルを書く。止まっていれば書かれない

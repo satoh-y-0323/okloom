@@ -90,6 +90,23 @@ export type GateSummary = {
   readonly kind: string | null;
   readonly reason: string | null;
   readonly durationMs: number;
+  /**
+   * E2E の段を同じコミットでやり直したなら、1 回目に落ちた理由とログ（gate.ts の E2eRetry の要約。
+   * decisions.md「M4 #149」）。やり直していなければ null。#149 より前の記録にはない
+   */
+  readonly e2eRetry?: GateE2eRetrySummary | null;
+};
+
+/** E2E のやり直しの要約 */
+export type GateE2eRetrySummary = {
+  /** やり直しで通ったか */
+  readonly passed: boolean;
+  /** 1 回目に落ちた種類（gate.ts の GateFailureKind） */
+  readonly kind: string;
+  /** 1 回目に落ちた理由 */
+  readonly reason: string;
+  /** 1 回目に落ちたコマンドのログ。ゲートの出力先からの相対パス */
+  readonly logFile: string | null;
 };
 
 /**
@@ -556,6 +573,23 @@ function gateSummaryOf(value: unknown, path: string): GateSummary {
     kind: nullableStringAt(g, "kind", path),
     reason: nullableStringAt(g, "reason", path),
     durationMs: numberAt(g, "durationMs", path),
+    ...(g.e2eRetry === undefined
+      ? {}
+      : {
+          e2eRetry:
+            g.e2eRetry === null
+              ? null
+              : (() => {
+                  const r = objectAt(g.e2eRetry, `${path}.e2eRetry`);
+                  const rp = `${path}.e2eRetry`;
+                  return {
+                    passed: booleanAt(r, "passed", rp),
+                    kind: stringAt(r, "kind", rp),
+                    reason: stringAt(r, "reason", rp),
+                    logFile: nullableStringAt(r, "logFile", rp),
+                  };
+                })(),
+        }),
   };
 }
 

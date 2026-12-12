@@ -7,6 +7,7 @@ import type { EvaluationResult } from "./evaluator.ts";
 import type { GateResult } from "./gate.ts";
 import type { AttemptRecord } from "./records.ts";
 import {
+  formatAttemptsTable,
   formatHandOffComment,
   formatNoChangesFeedback,
   formatPullRequestBody,
@@ -32,6 +33,7 @@ function gate(evidenceCount = 1): GateResult {
     observed: [],
     baselineChanges: [],
     e2eTestChanges: [],
+    e2eRetry: null,
     passedStages: ["config", "worktree", "protected", "setup", "check", "e2e", "evidence"],
     commands: [
       {
@@ -391,4 +393,42 @@ test("作業役がコミットを作らなかった回は、作業役の申告�
   assert.match(comment, /`okloom:needs-human` ラベルを外す/);
   // コミットがないので、ブランチに残っているとは書かない
   assert.doesNotMatch(comment, /手元のブランチ/);
+});
+
+test("各回の結果の表に、E2E を同じコミットでやり直したことを書く。#149 より前の記録（e2eRetry がない）はそのまま（M4 #149）", () => {
+  const [first, second] = attempts as [AttemptRecord, AttemptRecord];
+  const retry = {
+    kind: "command_failed",
+    reason: "npm run screenshot が失敗しました（終了コード 1）",
+    logFile: "logs/e2e-1.log",
+  };
+  const passed: AttemptRecord = {
+    ...second,
+    gate: {
+      ...(second.gate as NonNullable<AttemptRecord["gate"]>),
+      e2eRetry: { ...retry, passed: true },
+    },
+  };
+  const failedTwice: AttemptRecord = {
+    ...first,
+    gate: {
+      dir: "gate-1",
+      ok: false,
+      stage: "e2e",
+      kind: "command_failed",
+      reason: "落ちた",
+      durationMs: 1,
+      e2eRetry: { ...retry, passed: false },
+    },
+  };
+  const table = formatAttemptsTable([failedTwice, passed]);
+  assert.match(
+    table,
+    /\| 1 \| [^|]* \| 不合格：②E2E（command_failed）（E2E をやり直しても落ちた） \|/,
+  );
+  assert.match(
+    table,
+    /\| 2 \| [^|]* \| 合格（E2E が 1 回落ち、やり直して通った：command_failed） \|/,
+  );
+  assert.match(formatAttemptsTable([second]), /\| 2 \| [^|]* \| 合格 \|/);
 });
