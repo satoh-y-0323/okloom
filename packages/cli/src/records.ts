@@ -31,7 +31,14 @@ import {
   type ReportRole,
   type ReportTarget,
 } from "./problem-report.ts";
-import { type RoleEffort, STRATEGY_SOURCES, STRUCTURES, type StrategyRecord } from "./strategy.ts";
+import {
+  type HistorySummary,
+  type RoleEffort,
+  STRATEGY_SOURCES,
+  STRUCTURES,
+  type StrategyRecord,
+  type StrategySignals,
+} from "./strategy.ts";
 import { INSPECTION_STATUSES, type InspectionResult } from "./trace-inspection.ts";
 
 /** run.json の版。形を変えたら上げ、decisions.md に書く */
@@ -753,9 +760,40 @@ function strategyOf(value: unknown, path: string): StrategyRecord {
   const o = objectAt(value, path);
   return {
     structure: oneOf(o, "structure", path, STRUCTURES),
+    parallelAllowed:
+      o.parallelAllowed === undefined || o.parallelAllowed === null
+        ? null
+        : booleanAt(o, "parallelAllowed", path),
     worker: roleEffortOf(o.worker, `${path}.worker`),
     evaluator: roleEffortOf(o.evaluator, `${path}.evaluator`),
+    signals:
+      o.signals === undefined || o.signals === null
+        ? null
+        : signalsOf(o.signals, `${path}.signals`),
     reason: stringAt(o, "reason", path),
+  };
+}
+
+function historyOf(value: unknown, path: string): HistorySummary {
+  const o = objectAt(value, path);
+  return {
+    runs: integerAt(o, "runs", path, 0),
+    retriedRuns: integerAt(o, "retriedRuns", path, 0),
+    sameIssueExhausted: integerAt(o, "sameIssueExhausted", path, 0),
+    averageCostUsd: nullableNumberAt(o, "averageCostUsd", path),
+  };
+}
+
+function signalsOf(value: unknown, path: string): StrategySignals {
+  const o = objectAt(value, path);
+  return {
+    criteria: integerAt(o, "criteria", path, 0),
+    bodyChars: integerAt(o, "bodyChars", path, 0),
+    large: booleanAt(o, "large", path),
+    riskLabels: stringsAt(o, "riskLabels", path),
+    history: o.history === null ? null : historyOf(o.history, `${path}.history`),
+    struggled: booleanAt(o, "struggled", path),
+    costCapped: booleanAt(o, "costCapped", path),
   };
 }
 

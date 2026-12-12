@@ -125,7 +125,13 @@ import {
   pullRequestTitle,
 } from "./report.ts";
 import { stackNotesAtRef } from "./stack-pack.ts";
-import { chooseStrategy, effortOption, formatStrategy, type StrategyRecord } from "./strategy.ts";
+import {
+  chooseStrategy,
+  effortOption,
+  formatStrategy,
+  type StrategyRecord,
+  summarizeHistory,
+} from "./strategy.ts";
 import type { Trace } from "./trace.ts";
 import { evidenceUpdatedSince, type InspectionResult, inspectTrace } from "./trace-inspection.ts";
 import {
@@ -329,6 +335,8 @@ type Picked = {
   readonly sections: IssueSections;
   /** 権限を確かめたときの題名と本文の指紋（trust.ts の issueDigest） */
   readonly digest: string;
+  /** `okloom retry` で外した Okloom の印（人に回した印など）。戦略セレクタのリスクの材料にする */
+  readonly removedLabels?: readonly string[];
 };
 
 /**
@@ -422,12 +430,13 @@ function pickRetryIssue(
     github.editLabels(number, { remove: stale });
     output.stdout(`Issue #${number} から ${stale.join(", ")} を外しました\n`);
   }
-  return admitIssue(
+  const admitted = admitIssue(
     github,
     { number, title: "", body: "", url: "", labels: labels.filter((l) => !stale.includes(l)) },
     new Map(),
     output,
   );
+  return admitted === undefined ? undefined : { ...admitted, removedLabels: stale };
 }
 
 async function execute(
@@ -500,6 +509,8 @@ async function execute(
     return 0;
   }
   const { issue, sections, digest } = picked;
+  // セレクタのリスクの材料には、やり直しで外した人に回した印も入れる
+  const strategyLabels = [...new Set([...issue.labels, ...(picked.removedLabels ?? [])])];
 
   const runId = newRunId();
   const stateDir = repoStateDir(env, repoRoot);
@@ -521,8 +532,16 @@ async function execute(
     `worktree: ${worktree}\nブランチ: ${branch}\nスタックの注意点: ${stackNotes.reason}\n`,
   );
 
-  // 構成と effort（いまは設定の値か既定。docs/decisions.md「M5 #165」）
-  const strategy = chooseStrategy(config);
+  // 構成と effort（戦略セレクタ。docs/decisions.md「M5 #165」「M5 #167」）。過去の実行記録は、同じリポジトリの
+  // okloom run の記録から集計する（この実行の run.json はまだない）
+  const strategy = chooseStrategy({
+    config,
+    issue: { body: issue.body, done: sections.done, labels: strategyLabels },
+    history: summarizeHistory(
+      readRunRecords(dirname(runDir)).runs.map((loaded) => loaded.run),
+      { projectDir, issueNumber: issue.number, now: new Date() },
+    ),
+  });
   output.stdout(`構成と effort: ${formatStrategy(strategy)}（${strategy.reason}）\n`);
   const log = new RunLog(runDir, {
     version: RUN_RECORD_VERSION,
