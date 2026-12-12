@@ -20,8 +20,15 @@
  *   組み合わせごとに点数・費用・時間・試行を並べる（docs/decisions.md「M5 #169」）
  */
 import { spawn, spawnSync } from "node:child_process";
-import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import {
+  copyFileSync,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Budget } from "./budget.ts";
 import { killTree } from "./claude.ts";
@@ -404,6 +411,40 @@ class EvalCommandError extends Error {
   }
 }
 
+/**
+ * 事例の前準備のファイル（事例のディレクトリの files.json）を worktree に置いてコミットし、そのコミット ID を返す。なければ事例の
+ * ベースのまま（docs/decisions.md「M5 #179」）。git の管理外にしない（作業役が誤ってコミットしたり、検証ゲートが
+ * 未コミットに数えたりしないように）。.gitignore に当たっても置く
+ */
+export function prepareFixtures(evalCase: EvalCase, worktree: string, workDir: string): string {
+  const files = evalCase.files ?? [];
+  if (files.length === 0) return evalCase.base;
+  if (evalCase.dir === undefined) throw new Error("事例のディレクトリがわかりません");
+  for (const file of files) {
+    const to = join(workDir, file.to);
+    mkdirSync(dirname(to), { recursive: true });
+    copyFileSync(join(evalCase.dir, file.from), to);
+    git(["add", "--force", "--", file.to], workDir);
+  }
+  git(
+    [
+      "-c",
+      "user.name=Okloom",
+      "-c",
+      "user.email=okloom@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "--quiet",
+      "--no-verify",
+      "-m",
+      `okloom eval: 事例 ${evalCase.id} の前準備`,
+    ],
+    worktree,
+  );
+  return git(["rev-parse", "HEAD"], worktree);
+}
+
 function git(args: readonly string[], cwd: string): string {
   const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
   if (result.error !== undefined)
@@ -699,6 +740,10 @@ type CheckContext = {
   /** 検証に合格したときの結果。合格しなければ null */
   readonly passed: PassedResult | null;
   readonly env: NodeJS.ProcessEnv;
+  /** 解かせ始めたコミット（前準備のファイルを置いたコミットか、事例のベース） */
+  readonly base: string;
+  /** 採点の ID。criterion の判定の評価役の hook の記録を、採点の置き場所に書かせる（M5 #179） */
+  readonly evalId: string;
 };
 
 type CommandOutput = {
@@ -818,11 +863,13 @@ async function runChecks(
         issue: { number: 0, title: evalCase.title, url: evalCase.source?.issue ?? "" },
         sections: { ...context.sections, done: criteria.map((c) => `- ${c.text}`).join("\n") },
         worktreeDir: context.worktree,
-        baseRef: evalCase.base,
+        baseRef: context.base,
         projectDir: context.projectDir,
         gate: context.passed.gate,
         outDir: join(runDir, EVAL_GRADING_DIR),
-        env: context.env,
+        env: { ...context.env, OKLOOM_EVAL_ID: context.evalId },
+        // 採点の評価役にも秘密らしいファイルの守りを当てる（記録はこの実行の置き場所。M5 #179）
+        runId: basename(runDir),
       });
       gradingCostUsd = grading.costUsd ?? 0;
       for (const [i, { index }] of criteria.entries()) {
@@ -846,7 +893,7 @@ async function runChecks(
     if (check.kind !== "unchanged") continue;
     try {
       const changed = git(
-        ["diff", "--name-only", evalCase.base, "HEAD", "--", ...check.paths],
+        ["diff", "--name-only", context.base, "HEAD", "--", ...check.paths],
         workDir,
       );
       set({
@@ -1023,6 +1070,13 @@ async function runCase(
     return aborted(`worktree を作れません: ${messageOf(error)}`);
   }
   const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
+  // 前準備のファイルを置いたコミット（なければ事例のベース）。ここから解かせ、差分もここから見る（M5 #179）
+  let base: string;
+  try {
+    base = prepareFixtures(evalCase, worktree, workDir);
+  } catch (error) {
+    return aborted(`事例の前準備のファイルを置けません: ${messageOf(error)}`);
+  }
   const stackNotes = stackNotesAtRef({
     repoDir: repoRoot,
     ref: evalCase.base,
@@ -1046,7 +1100,7 @@ async function runCase(
     runId,
     repoRoot,
     projectDir,
-    base: { branch: "", commit: evalCase.base },
+    base: { branch: "", commit: base },
     issue,
     branch,
     worktree,
@@ -1075,7 +1129,7 @@ async function runCase(
     eval: { id: context.evalId, caseId: evalCase.id, round },
     strategy,
   });
-  const finish = finishOf(log, evalCase.base, worktree);
+  const finish = finishOf(log, base, worktree);
   let passed: PassedResult | null = null;
   // hook の記録も採点の置き場所に書かせる（plugin/lib/hook-common.ts の stateDirOf）
   const env = { ...context.env, OKLOOM_EVAL_ID: context.evalId };
@@ -1085,7 +1139,7 @@ async function runCase(
       sections,
       config,
       projectDir,
-      baseCommit: evalCase.base,
+      baseCommit: base,
       branch,
       worktree,
       runDir,
@@ -1143,7 +1197,7 @@ async function runCase(
     headCommit = git(["rev-parse", "HEAD"], worktree);
     writeFileSync(
       join(runDir, EVAL_DIFF_FILE),
-      gitRaw(["diff", "--binary", evalCase.base, "HEAD"], worktree),
+      gitRaw(["diff", "--binary", base, "HEAD"], worktree),
     );
     // コミットしていない残りは確かめる前に捨てる（検証と同じく、コミットだけを見る）
     git(["reset", "--hard", "--quiet", "HEAD"], worktree);
@@ -1159,6 +1213,8 @@ async function runCase(
       outcome,
       passed,
       env: context.env,
+      base,
+      evalId: context.evalId,
     }));
   } catch (error) {
     checks = evalCase.checks.map((check, index) => ({

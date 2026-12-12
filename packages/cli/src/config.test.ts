@@ -10,13 +10,18 @@ import {
   baselineReportChanges,
   ConfigError,
   configPathInRepo,
+  DEFAULT_SECRET_ALLOW,
+  DEFAULT_SECRET_PATHS,
   e2eTestsJudged,
   isBaselineCommand,
   isE2eTestPath,
   isEvidencePath,
   isProtectedPath,
+  isSecretSafeCommand,
+  matchSecretPath,
   parseConfig,
   readConfigAtRef,
+  secretPathCandidates,
   validateConfig,
 } from "./config.ts";
 
@@ -58,6 +63,7 @@ test("最小の設定に既定値を埋める", () => {
       preToolUseHook: "enforce",
     },
     effort: { worker: null, evaluator: null },
+    secrets: { paths: DEFAULT_SECRET_PATHS, allow: DEFAULT_SECRET_ALLOW },
   });
 });
 
@@ -578,4 +584,115 @@ test("effort：段の名前でない値・知らない役・オブジェクト�
     /effort\.grader: 知らない項目です/,
   );
   assert.match(problemsOf({ ...minimal, effort: "high" }), /effort: オブジェクトにしてください/);
+});
+
+// ---------------------------------------------------------------------------
+// 秘密らしいファイル（M5 #179）
+
+const defaultSecrets = { paths: DEFAULT_SECRET_PATHS, allow: DEFAULT_SECRET_ALLOW };
+
+test("secrets：書かなければ既定値、add と allow で足し引きする", () => {
+  const plain = validateConfig(minimal);
+  assert.ok(plain.ok);
+  assert.deepEqual(plain.config.secrets, defaultSecrets);
+  const custom = validateConfig({
+    ...minimal,
+    secrets: { add: ["*.secret", ".env"], allow: [".npmrc"] },
+  });
+  assert.ok(custom.ok);
+  assert.deepEqual(custom.config.secrets.paths, [...DEFAULT_SECRET_PATHS, "*.secret"]);
+  assert.deepEqual(custom.config.secrets.allow, [...DEFAULT_SECRET_ALLOW, ".npmrc"]);
+  assert.equal(matchSecretPath(custom.config.secrets, "conf/app.secret"), "*.secret");
+  assert.equal(matchSecretPath(custom.config.secrets, ".npmrc"), null);
+  assert.equal(matchSecretPath(defaultSecrets, ".npmrc"), ".npmrc");
+});
+
+test("secrets：形の誤りを知らせる", () => {
+  const problems = problemsOf({
+    ...minimal,
+    secrets: { add: ["/etc/passwd", "a\\b", "../x", "**/.env"], allow: "x", other: [] },
+  });
+  assert.match(problems, /secrets\.other: 知らない項目/);
+  assert.match(problems, /secrets\.add\[0\]: \/etc\/passwd: 絶対パスではなく/);
+  assert.match(problems, /secrets\.add\[1\]: .*区切りは \/ に/);
+  assert.match(problems, /secrets\.add\[2\]: \.\.\/x:/);
+  assert.match(problems, /secrets\.add\[3\]: \*\*\/\.env:/);
+  assert.match(problems, /secrets\.allow: 文字列の配列/);
+  assert.match(problemsOf({ ...minimal, secrets: [] }), /secrets: オブジェクトにしてください/);
+});
+
+test("matchSecretPath：Windows・Linux・macOS のパスの書き方の違いを問わず当てる", () => {
+  const hits: [string, string][] = [
+    [".env", ".env"],
+    ["./.env", ".env"],
+    ["app/.env", ".env"],
+    ["app\\.env", ".env"],
+    ["/home/u/proj/.env", ".env"],
+    ["/Users/u/proj/./src/../.env", ".env"],
+    ["C:\\Users\\u\\proj\\.env", ".env"],
+    ["C:/Users/u/proj/.ENV", ".env"],
+    ["proj/.env.", ".env"],
+    ["proj/.env:stream", ".env"],
+    ["deploy/.env.production", ".env.*"],
+    ["certs/server.PEM", "*.pem"],
+    ["tls/private.key", "*.key"],
+    ["/home/u/.ssh/id_rsa", "id_rsa*"],
+    ["/home/u/.ssh/known_hosts", ".ssh/"],
+    ["C:\\Users\\u\\.aws\\credentials", ".aws/credentials"],
+    ["/home/u/.docker/config.json", ".docker/config.json"],
+    ["/home/u/.kube/config", ".kube/config"],
+    [".git-credentials", ".git-credentials"],
+    // 当たりうるグロブ
+    [".e*", ".env"],
+    ["deploy/.env.*", ".env.*"],
+    ["certs/*.pem", "*.pem"],
+  ];
+  for (const [path, pattern] of hits) {
+    assert.equal(matchSecretPath(defaultSecrets, path), pattern, path);
+  }
+  const misses = [
+    ".env.example",
+    "app/.env.sample",
+    ".env.template",
+    ".env.dist",
+    "/home/u/.ssh/id_rsa.pub",
+    ".envrc",
+    "src/environment.ts",
+    "env/config.ts",
+    "docs/monkey.md",
+    "kube/config",
+    "config.json",
+    "src/*",
+    "*",
+    "*.ts",
+    "\u0000/x",
+    ".env\u0000",
+    "",
+    ".",
+  ];
+  for (const path of misses) {
+    assert.equal(matchSecretPath(defaultSecrets, path), null, JSON.stringify(path));
+  }
+  // グロブは、見本に当たりうるだけでは外さない（.env.local にも当たりうる）
+  assert.equal(matchSecretPath(defaultSecrets, ".env.ex*"), ".env.*");
+});
+
+test("matchSecretPath：tree（ディレクトリとその下を読む）は、複数の区切りのパターンの途中とディレクトリのパターンにも当てる", () => {
+  assert.equal(matchSecretPath(defaultSecrets, "/home/u/.aws", "tree"), ".aws/credentials");
+  assert.equal(matchSecretPath(defaultSecrets, "/home/u/.ssh", "tree"), ".ssh/");
+  assert.equal(matchSecretPath(defaultSecrets, "/home/u/.aws", "file"), null);
+  // 1 つの区切りのファイル名のパターンは、名指ししたときだけ
+  assert.equal(matchSecretPath(defaultSecrets, "/home/u/proj", "tree"), null);
+  assert.equal(matchSecretPath(defaultSecrets, ".", "tree"), null);
+});
+
+test("secretPathCandidates と isSecretSafeCommand", () => {
+  assert.deepEqual(secretPathCandidates("--env-file=.env"), ["--env-file=.env", ".env"]);
+  assert.deepEqual(secretPathCandidates("HEAD:.env"), ["HEAD:.env", ".env"]);
+  assert.deepEqual(secretPathCandidates("C:\\x\\.env"), ["C:\\x\\.env"]);
+  assert.ok(isSecretSafeCommand("ls", undefined));
+  assert.ok(isSecretSafeCommand("git", "check-ignore"));
+  assert.ok(!isSecretSafeCommand("git", "show"));
+  assert.ok(!isSecretSafeCommand("git", undefined));
+  assert.ok(!isSecretSafeCommand("cat", undefined));
 });

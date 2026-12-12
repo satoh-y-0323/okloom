@@ -1,9 +1,9 @@
 {
-  "description": "Okloom: keep the worker from stopping while checks fail or changes are uncommitted, and from writing to protected paths (only when started by the Okloom runner)",
+  "description": "Okloom: keep the worker from stopping while checks fail or changes are uncommitted, from writing to protected paths, and the worker and the evaluator from reading secret-like files (only when started by the Okloom runner)",
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell",
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit|Bash|PowerShell|Read|Grep",
         "hooks": [
           {
             "type": "command",

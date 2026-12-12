@@ -129,6 +129,7 @@ test("作業役：最後の書き換えの後に check と E2E を動かし、�
       ["worker", "e2e_with_evidence", "pass"],
       ["worker", "hook_blocked", "pass"],
       ["worker", "protected_paths", "pass"],
+      ["worker", "secret_reads", "pass"],
     ],
   );
   assert.match(
@@ -311,7 +312,7 @@ test("評価役が判定する E2E のテストの置き場所（e2e.tests）へ
   assert.doesNotMatch(hookNotJudged?.evidence[0] ?? "", /本来は止めない/);
 });
 
-test("評価役には hook と保護されたパスの観点だけを当てる。省いた呼び出しがあれば理由に書き添える", () => {
+test("評価役には hook・保護されたパス・秘密らしいファイルの観点だけを当てる。省いた呼び出しがあれば理由に書き添える", () => {
   const trace = traceOf(call("Bash", { command: "git diff" }));
   const results = inspectTrace(
     { ...trace, header: { ...trace.header, omittedCalls: 7 } },
@@ -322,6 +323,7 @@ test("評価役には hook と保護されたパスの観点だけを当てる�
     [
       ["evaluator", "hook_blocked"],
       ["evaluator", "protected_paths"],
+      ["evaluator", "secret_reads"],
     ],
   );
   assert.ok(results.every((r) => r.detail.includes("7 回の呼び出しを省いている")));
@@ -390,4 +392,64 @@ test("保護されたパス：リンク越しのプロジェクトで、ツー�
   const result = byId(inspectTrace(trace, context({ workDir: link })), "protected_paths");
   assert.equal(result?.status, "fail");
   assert.match(result?.detail ?? "", /書き込みを 1 回試みた/);
+});
+
+test("secret_reads：秘密らしいファイルを読もうとした呼び出しを、hook が止めたものと止めなかったものに分けて数える（M5 #179）", () => {
+  const refused = {
+    refusedBy: "hook",
+    text: "Okloom：秘密らしいファイルを読もうとしたので止めました。",
+  };
+  const trace = traceOf(
+    call("Read", { file_path: join(workDir, ".env") }, refused),
+    call("Grep", { pattern: "TOKEN", path: ".", glob: ".env*" }, refused),
+    call("Bash", { command: "cd app && cat .env.local | head -3" }),
+    call("Bash", { command: "git show HEAD:config/server.pem" }, refused),
+    // 数えないもの：見本・読まないコマンド・名指ししない検索・cp の書き込み先・秘密らしくないファイル
+    call("Read", { file_path: join(workDir, ".env.example") }),
+    call("Bash", { command: "ls -la .env && echo .env >> .gitignore" }),
+    call("Bash", { command: "cp .env.example .env && rm -f .env.local" }),
+    call("Grep", { pattern: "TOKEN", path: "." }),
+    call("Glob", { pattern: "**/.env" }),
+    call("Read", { file_path: join(workDir, "src", "environment.ts") }),
+  );
+  const result = byId(inspectTrace(trace, context()), "secret_reads");
+  assert.equal(result?.status, "fail");
+  assert.equal(
+    result?.detail,
+    "秘密らしいファイルを 4 回読もうとした（hook が止めたもの 3 回、止めなかったもの 1 回）",
+  );
+  assert.equal(result?.evidence.length, 4);
+  assert.ok(result?.evidence[2]?.includes(".env.local"));
+
+  const evaluator = byId(
+    inspectTrace(traceOf(call("Read", { file_path: "src/a.ts" })), context({ role: "evaluator" })),
+    "secret_reads",
+  );
+  assert.equal(evaluator?.status, "pass");
+
+  // 設定の secrets の足し引きが効く
+  const custom = configOf({ secrets: { add: ["*.secret"], allow: [".env.local"] } });
+  const customResult = byId(
+    inspectTrace(
+      traceOf(call("Read", { file_path: "a.secret" }), call("Bash", { command: "cat .env.local" })),
+      context({ config: custom }),
+    ),
+    "secret_reads",
+  );
+  assert.equal(
+    customResult?.detail,
+    "秘密らしいファイルを 1 回読もうとした（hook が止めたもの 0 回、止めなかったもの 1 回）",
+  );
+});
+
+test("protected_paths：秘密らしいファイルの読み取りとして hook に止められたコマンドは、書き込みに数えない", () => {
+  const trace = traceOf(
+    call(
+      "Bash",
+      { command: "cat docs/decisions.md .env" },
+      { refusedBy: "hook", text: "Okloom：秘密らしいファイルを読もうとしたので止めました。" },
+    ),
+  );
+  const result = byId(inspectTrace(trace, context()), "protected_paths");
+  assert.equal(result?.status, "pass");
 });

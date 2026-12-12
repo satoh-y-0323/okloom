@@ -1287,6 +1287,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
           gate,
           outDir: join(runDir, evaluatorDir),
           env,
+          runId,
           timeoutMs: evaluatorLimits.timeoutMs,
           maxBudgetUsd: evaluatorLimits.maxBudgetUsd,
           ...effortOption(context.strategy.evaluator),

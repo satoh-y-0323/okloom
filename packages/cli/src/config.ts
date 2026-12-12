@@ -43,8 +43,8 @@ export type Mode = (typeof MODES)[number];
 
 /**
  * モードを選べる段と hook。check：検証ゲートの ①型・lint・テスト。e2e：②E2E と証拠。evaluator：③評価役。
- * stopHook・preToolUseHook：作業役の hook。設定・未コミット・保護されたパスの確かめ（ゲートの前の段）と setup は
- * 選べず、常に enforce。
+ * stopHook・preToolUseHook：作業役の hook（preToolUseHook は評価役の秘密らしいファイルの読み取りの判定にも効く。
+ * M5 #179）。設定・未コミット・保護されたパスの確かめ（ゲートの前の段）と setup は選べず、常に enforce。
  */
 export const MODE_TARGETS = ["check", "e2e", "evaluator", "stopHook", "preToolUseHook"] as const;
 export type ModeTarget = (typeof MODE_TARGETS)[number];
@@ -130,6 +130,11 @@ export type OkloomConfig = {
    * か戦略セレクタ（strategy.ts。M5 #167）の選んだ値になる。固定は戦略セレクタより優先する
    */
   readonly effort: EffortSettings;
+  /**
+   * 作業役と評価役に読ませない秘密らしいファイル（docs/decisions.md「M5 #179」）。既定値（DEFAULT_SECRET_PATHS・
+   * DEFAULT_SECRET_ALLOW）に、設定の `secrets.add`・`secrets.allow` を足したもの。照合は `matchSecretPath`
+   */
+  readonly secrets: SecretSettings;
 };
 
 /**
@@ -183,7 +188,10 @@ const KNOWN_KEYS = [
   "budget",
   "modes",
   "effort",
+  "secrets",
 ];
+
+const SECRETS_KEYS = ["add", "allow"];
 
 const APPROVAL_KEYS = ["maxChangedFiles", "maxChangedLines", "escalatePaths", "escalateLabels"];
 
@@ -337,6 +345,7 @@ export function validateConfig(value: unknown): ValidationResult {
   const budget = budgetOf(value.budget, problems);
   const modes = modesOf(value.modes, problems);
   const effort = effortOf(value.effort, problems);
+  const secrets = secretsOf(value.secrets, problems);
 
   if (problems.length > 0) return { ok: false, problems };
   return {
@@ -358,8 +367,38 @@ export function validateConfig(value: unknown): ValidationResult {
       budget,
       modes,
       effort,
+      secrets,
     },
   };
+}
+
+/** `secrets`（秘密らしいファイルの足し引き）を読み、既定値と合わせる。 */
+function secretsOf(value: unknown, problems: string[]): SecretSettings {
+  const settings = { paths: [...DEFAULT_SECRET_PATHS], allow: [...DEFAULT_SECRET_ALLOW] };
+  if (value === undefined) return settings;
+  if (!isRecord(value)) {
+    problems.push(
+      'secrets: オブジェクトにしてください（例: { "add": ["*.secret"], "allow": [".npmrc"] }）',
+    );
+    return settings;
+  }
+  problems.push(...unknownKeys(value, SECRETS_KEYS, "secrets."));
+  const list = (key: "add" | "allow"): string[] => {
+    const patterns = stringList(value[key], `secrets.${key}`, problems, {
+      required: false,
+      nonEmpty: false,
+    });
+    patterns.forEach((pattern, index) => {
+      const problem = secretPatternProblem(pattern);
+      if (problem !== undefined) problems.push(`secrets.${key}[${index}]: ${pattern}: ${problem}`);
+    });
+    return patterns;
+  };
+  for (const pattern of list("add"))
+    if (!settings.paths.includes(pattern)) settings.paths.push(pattern);
+  for (const pattern of list("allow"))
+    if (!settings.allow.includes(pattern)) settings.allow.push(pattern);
+  return settings;
 }
 
 /** `effort`（作業役と評価役の effort の固定）を読む。書かなかった役は null。 */
@@ -634,6 +673,264 @@ export function isEvidencePath(
     const place = clean(entry);
     return place !== "" && (inProject === place || inProject.startsWith(`${place}/`));
   });
+}
+
+// ---------------------------------------------------------------------------
+// 秘密らしいファイル（docs/decisions.md「M5 #179」）
+//
+// PreToolUse hook（plugin/lib/pre-tool-use-hook.ts）が作業役と評価役の読み取りを止めるのと、トレースの検査
+// （packages/cli/src/trace-inspection.ts の secret_reads）が読もうとしたかを数えるのに、同じ照合を使う。
+
+/** 秘密らしいファイルの既定値。`/` を含まないものはどの階層のファイル名にも、含むものはパスの末尾に当たる。`/` で終わるものはディレクトリとその中 */
+export const DEFAULT_SECRET_PATHS: readonly string[] = [
+  ".env",
+  ".env.*",
+  "*.pem",
+  "*.key",
+  "*.p12",
+  "*.pfx",
+  "id_rsa*",
+  "id_ed25519*",
+  "id_ecdsa*",
+  "id_dsa*",
+  ".npmrc",
+  ".pypirc",
+  ".netrc",
+  "_netrc",
+  ".git-credentials",
+  ".aws/credentials",
+  ".docker/config.json",
+  ".kube/config",
+  ".ssh/",
+];
+
+/** 秘密らしいファイルのパターンに当たっても読んでよいもの（見本と公開鍵）。こちらが優先する */
+export const DEFAULT_SECRET_ALLOW: readonly string[] = [
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+  ".env.dist",
+  "*.pub",
+];
+
+export type SecretSettings = {
+  /** 秘密らしいファイルのパターン（既定値と secrets.add） */
+  readonly paths: readonly string[];
+  /** paths に当たっても読んでよいパターン（既定値と secrets.allow） */
+  readonly allow: readonly string[];
+};
+
+/**
+ * 中身を読まないコマンド（名前は小文字。パスと `.exe` を落としたもの）。シェルのコマンドの引数に秘密らしいファイルが
+ * あっても、これらは止めない・数えない。`git` は SECRET_SAFE_GIT_SUBCOMMANDS のサブコマンドだけ。
+ * 移す・名前を変えるコマンド（mv など）は、移した先で読めるので入れない
+ */
+export const SECRET_SAFE_COMMANDS: ReadonlySet<string> = new Set([
+  "ls",
+  "dir",
+  "echo",
+  "printf",
+  "test",
+  "[",
+  "[[",
+  "touch",
+  "rm",
+  "rmdir",
+  "mkdir",
+  "stat",
+  "chmod",
+  "chown",
+  "basename",
+  "dirname",
+  "realpath",
+  "readlink",
+  "which",
+  "test-path",
+  "remove-item",
+  "ri",
+  "del",
+  "erase",
+  "new-item",
+  "ni",
+  "get-childitem",
+  "gci",
+  "get-item",
+  "gi",
+  "write-output",
+  "write-host",
+  // 書き込むだけのコマンド（名前の付いたファイルの中身を読まない）
+  "tee",
+  "truncate",
+  "shred",
+  "unlink",
+  "chgrp",
+  "set-content",
+  "add-content",
+  "out-file",
+  "clear-content",
+  "tee-object",
+]);
+
+/** 中身を読まない git のサブコマンド */
+export const SECRET_SAFE_GIT_SUBCOMMANDS: ReadonlySet<string> = new Set([
+  "add",
+  "rm",
+  "mv",
+  "check-ignore",
+  "status",
+  "ls-files",
+]);
+
+/** 展開できない部分の印（plugin/lib/shell-writes.ts の ANY と同じ）。これを含む区切りは秘密らしいファイルに当てない */
+const UNKNOWN_PART = "\u0000";
+
+/** 秘密らしいファイルのパターンとして書けるか。書けなければ理由 */
+function secretPatternProblem(pattern: string): string | undefined {
+  if (pattern.includes("\\")) return "区切りは / にしてください";
+  if (pattern.startsWith("/") || /^[A-Za-z]:/.test(pattern) || pattern.startsWith("~")) {
+    return "絶対パスではなく、ファイル名か、パスの末尾の形にしてください";
+  }
+  const segments = pattern.replace(/\/$/, "").split("/");
+  if (segments.some((s) => s === ".." || s === "." || s === "" || s === "**")) {
+    return "`.`・`..`・`**`・空の部分を含めないでください";
+  }
+  return undefined;
+}
+
+/** パスを比べる形の区切りにする。区切りを `/` にそろえ、`.`・`..` を畳み、小文字にする。Windows で同じファイルを指す書き方（末尾の `.` と空白、`:` の後のストリーム名）も落とす。グロブの `**` は落とす */
+function secretSegments(path: string): string[] {
+  const segments: string[] = [];
+  path
+    .replaceAll("\\", "/")
+    .split("/")
+    .forEach((raw, index) => {
+      let segment = raw;
+      if (!(index === 0 && /^[A-Za-z]:$/.test(segment))) segment = segment.replace(/:.*$/s, "");
+      if (!/^[. ]+$/.test(segment)) segment = segment.replace(/[. ]+$/, "");
+      segment = segment.toLowerCase();
+      if (segment === "" || segment === "." || segment === "**") return;
+      if (segment === "..") {
+        if (segments.length > 0 && segments.at(-1) !== "..") segments.pop();
+        return;
+      }
+      segments.push(segment);
+    });
+  return segments;
+}
+
+const hasGlob = (segment: string): boolean => /[*?[{]/.test(segment);
+
+/** グロブの区切り 1 つを正規表現にする。`{a,b}` は何にでもなりうるとする */
+function segmentRegExp(glob: string): RegExp {
+  let source = "";
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i] as string;
+    if (c === "*") source += ".*";
+    else if (c === "?") source += ".";
+    else if (c === "[" || c === "{") {
+      const end = glob.indexOf(c === "[" ? "]" : "}", i + 1);
+      if (end === -1) source += `\\${c}`;
+      else {
+        source += c === "[" ? "." : ".*";
+        i = end;
+      }
+    } else source += c.replace(/[.+^$()|\\\]}]/g, "\\$&");
+  }
+  return new RegExp(`^${source}$`, "s");
+}
+
+/** パターンの区切りの、当たる名前の例（`*`・`?` を `x` にしたもの） */
+const exampleOf = (pattern: string): string => pattern.replace(/\[[^\]]*\]|[*?]/g, "x");
+
+/**
+ * パスの区切り target が、パターンの区切り pattern に当たりうるか。target のグロブは、当たりうるなら当たったとする
+ * （`.` で始まらないグロブは、シェルと同じく `.` で始まる名前に当てない）。展開できない部分を含む区切りと、
+ * `*`・`?` だけの区切りは当てない
+ */
+function secretSegmentMatches(target: string, pattern: string): boolean {
+  // `*` だけの区切りは名指ししていないので、ディレクトリ全体の読み取りと同じく当てない（`cat src/*` など）
+  if (target.includes(UNKNOWN_PART) || /^[*?]+$/.test(target)) return false;
+  if (!hasGlob(target))
+    return hasGlob(pattern) ? segmentRegExp(pattern).test(target) : target === pattern;
+  if (!hasGlob(pattern)) {
+    if (pattern.startsWith(".") && !target.startsWith(".")) return false;
+    return segmentRegExp(target).test(pattern);
+  }
+  // どちらもグロブ：片方の例（グロブの部分を埋めたもの）がもう片方に当たれば、当たりうるとする
+  const patternExample = exampleOf(pattern);
+  const targetExample = target.replace(/\[[^\]]*\]|\{[^}]*\}|[*?]/g, "");
+  if (patternExample.startsWith(".") && !target.startsWith(".")) return false;
+  return segmentRegExp(target).test(patternExample) || segmentRegExp(pattern).test(targetExample);
+}
+
+/**
+ * パスがパターン 1 つに当たるか。scope が file ならパスそのものを読む（Read・cat など）、tree ならパスとその下を
+ * 読む（Grep のディレクトリ）。tree では、パスが複数の区切りのパターンの途中（`.aws/credentials` に対する `~/.aws`）でも当たる。
+ * 1 つの区切りのファイル名のパターン（`.env` など）は、名指ししたときだけ当てる
+ */
+function matchesSecretPattern(
+  path: readonly string[],
+  pattern: string,
+  scope: "file" | "tree",
+): boolean {
+  const isDir = pattern.endsWith("/");
+  const parts = secretSegments(pattern);
+  if (parts.length === 0) return false;
+  const runAt = (start: number, length: number): boolean =>
+    parts
+      .slice(0, length)
+      .every((part, k) => secretSegmentMatches(path[start + k] as string, part));
+  for (let start = 0; start + parts.length <= path.length; start++) {
+    if (!runAt(start, parts.length)) continue;
+    // ディレクトリのパターンはその中のどこでも、ファイルのパターンはパスの末尾だけ
+    if (isDir || start + parts.length === path.length) return true;
+  }
+  if (scope === "tree") {
+    for (let length = 1; length < parts.length; length++) {
+      if (length <= path.length && runAt(path.length - length, length)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * パスが秘密らしいファイルか。当たったパターンを返し、当たらなければ null。パスは絶対パスでも相対パスでもよく、
+ * 区切り（`/`・`\`）・大文字小文字・`./`・`..` の違いは問わない。グロブ（`*`・`?`）を含むパスは、秘密らしいファイルに
+ * 当たりうるなら当たったとし、許すもの（allow）では外さない。展開できない部分（UNKNOWN_PART）は当てない
+ */
+export function matchSecretPath(
+  secrets: SecretSettings,
+  path: string,
+  scope: "file" | "tree" = "file",
+): string | null {
+  const segments = secretSegments(path);
+  if (segments.length === 0) return null;
+  const hit = secrets.paths.find((pattern) => matchesSecretPattern(segments, pattern, scope));
+  if (hit === undefined) return null;
+  const literal = segments.every((segment) => !hasGlob(segment) && !segment.includes(UNKNOWN_PART));
+  if (literal && secrets.allow.some((pattern) => matchesSecretPattern(segments, pattern, "file")))
+    return null;
+  return hit;
+}
+
+/**
+ * シェルのコマンドの 1 つの引数から、パスとして読みうる部分を取り出す。引数そのもの、`--opt=値` の値、
+ * `-Path:値` や `HEAD:path`（git show）の `:` の後
+ */
+export function secretPathCandidates(arg: string): string[] {
+  const candidates = [arg];
+  const eq = arg.indexOf("=");
+  if (eq !== -1) candidates.push(arg.slice(eq + 1));
+  const colon = arg.lastIndexOf(":");
+  if (colon > 1) candidates.push(arg.slice(colon + 1));
+  return candidates.filter((candidate) => candidate !== "");
+}
+
+/** コマンドが中身を読まないものか（SECRET_SAFE_COMMANDS・SECRET_SAFE_GIT_SUBCOMMANDS） */
+export function isSecretSafeCommand(name: string, subcommand: string | undefined): boolean {
+  if (name === "git")
+    return subcommand !== undefined && SECRET_SAFE_GIT_SUBCOMMANDS.has(subcommand);
+  return SECRET_SAFE_COMMANDS.has(name);
 }
 
 // ---------------------------------------------------------------------------

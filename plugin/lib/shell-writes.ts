@@ -8,8 +8,11 @@
 // 迷うときは広く取る：展開できない変数やコマンドの置き換えは「どんな文字列にもなりうる」として、
 // ワイルドカード（ANY）で表す。書き込み先の照合（pre-tool-use-hook.ts）は、ワイルドカードが当たりうるなら止める。
 // ただし同じ呼び出しの `$(mktemp ...)` の値は、一時ディレクトリの下の新しい場所として読む（M3 #106）。
+// あわせて、中身を読みうるパス（中身を読まないコマンドを除く引数・入力のリダイレクト・インラインのコードの文字列）も
+// 取り出す。PreToolUse hook が秘密らしいファイルの読み取りを止めるのに使う（M5 #179）。
 
 import { isAbsolute } from "node:path";
+import { isSecretSafeCommand, secretPathCandidates } from "./config.ts";
 
 /** 展開できない部分。`/` を含むどんな文字列にもなりうる。 */
 export const ANY = "\u0000";
@@ -41,6 +44,18 @@ export type WriteTarget = {
   readonly candidate?: true;
 };
 
+/**
+ * 中身を読みうるパス（M5 #179。秘密らしいファイルの読み取りを止めるのに使う）。コマンドの引数（中身を読まないコマンド
+ * を除く）・入力のリダイレクト（`<`）・インラインのコードの文字列。パスかどうかは見分けない
+ */
+export type ReadTarget = {
+  readonly path: string;
+  /** 相対パスの基準のディレクトリ（cd を反映したもの）。 */
+  readonly cwd: string;
+  /** どこで見つけたか（コマンドの名前・入力のリダイレクトなど）。 */
+  readonly source: string;
+};
+
 /** 動かすコマンド 1 つ（前に付くラッパーを外したもの）。名前は小文字で、パスと `.exe` などを落とす。 */
 export type CommandUse = {
   readonly name: string;
@@ -64,6 +79,8 @@ type Token =
 type SimpleCommand = {
   readonly words: string[];
   readonly redirects: { readonly target: string; readonly op: string }[];
+  /** 入力のリダイレクト（`<`）のファイル */
+  readonly inputs: string[];
   readonly heredocs: { body: string }[];
 };
 
@@ -308,7 +325,7 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
         if (fd !== null) i += fd[0].length;
         else if (op === ">&") pendingRedirect = op;
       } else if (op === "<" || op === "<<<") {
-        pendingRedirect = "<";
+        pendingRedirect = op;
       } else {
         pendingRedirect = op;
       }
@@ -323,16 +340,17 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
   separator();
 
   const commands: SimpleCommand[] = [];
-  let current: SimpleCommand = { words: [], redirects: [], heredocs: [] };
+  let current: SimpleCommand = { words: [], redirects: [], inputs: [], heredocs: [] };
   for (const token of tokens) {
     if (token.kind === "sep") {
       if (current.words.length + current.redirects.length + current.heredocs.length > 0) {
         commands.push(current);
       }
-      current = { words: [], redirects: [], heredocs: [] };
+      current = { words: [], redirects: [], inputs: [], heredocs: [] };
     } else if (token.kind === "word") current.words.push(token.text);
     else if (token.kind === "redirect") {
-      if (token.op !== "<") current.redirects.push({ target: token.target, op: token.op });
+      if (token.op === "<") current.inputs.push(token.target);
+      else if (token.op !== "<<<") current.redirects.push({ target: token.target, op: token.op });
     } else current.heredocs.push(token.doc);
   }
   return { commands, substitutions };
@@ -344,7 +362,7 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
 function lexPowerShell(src: string, lookup: (name: string) => string | undefined): BashLexed {
   const commands: SimpleCommand[] = [];
   const substitutions: string[] = [];
-  let current: SimpleCommand = { words: [], redirects: [], heredocs: [] };
+  let current: SimpleCommand = { words: [], redirects: [], inputs: [], heredocs: [] };
   let word: string | null = null;
   let pendingRedirect: string | null = null;
   let i = 0;
@@ -361,7 +379,7 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
     endWord();
     pendingRedirect = null;
     if (current.words.length + current.redirects.length > 0) commands.push(current);
-    current = { words: [], redirects: [], heredocs: [] };
+    current = { words: [], redirects: [], inputs: [], heredocs: [] };
   };
   const append = (text: string) => {
     word = (word ?? "") + text;
@@ -523,6 +541,9 @@ const WRITE_ALL_OPERANDS = new Set([
   "sp",
 ]);
 
+/** 移す・名前を変えるコマンド。書き込み先は WRITE_ALL_OPERANDS のとおりすべての引数だが、移すもとは読み取りにも数える（M5 #179） */
+const MOVES = new Set(["mv", "move-item", "move", "mi", "rename-item", "ren", "rni"]);
+
 /** 最後の引数（または -t・--target-directory・-Destination の値）だけが書き込み先のコマンド。 */
 const WRITE_DESTINATION = new Set(["cp", "install", "ln", "rsync", "copy-item", "copy", "cpi"]);
 
@@ -617,9 +638,15 @@ type Context = {
   cwd: string;
   readonly options: AnalyzeOptions;
   readonly targets: WriteTarget[];
+  readonly reads: ReadTarget[];
   readonly commands: CommandUse[];
   readonly depth: number;
 };
+
+function addRead(context: Context, path: string, source: string): void {
+  if (path === "" || path === "-") return;
+  context.reads.push({ path: localPath(path, context.options), cwd: context.cwd, source });
+}
 
 function add(
   context: Context,
@@ -655,7 +682,9 @@ function addCodeStrings(context: Context, code: string, source: string): void {
     const literal = match[1] ?? match[2] ?? match[3] ?? "";
     // 空白を含まないものだけ（パスかどうかは見分けない。保護されたパスに当たらなければ通る）
     if (!/\s/.test(literal.trim()) && literal.trim() !== "") {
-      add(context, literal.trim().replace(/\\\\/g, "\\"), source, context.cwd, true);
+      const path = literal.trim().replace(/\\\\/g, "\\");
+      add(context, path, source, context.cwd, true);
+      addRead(context, path, source);
     }
   }
 }
@@ -664,6 +693,7 @@ function analyzeCommand(command: SimpleCommand, context: Context, powershell: bo
   for (const redirect of command.redirects) {
     add(context, redirect.target, `リダイレクト（${redirect.op}）`);
   }
+  for (const input of command.inputs) addRead(context, input, "入力のリダイレクト（<）");
 
   // 先頭の代入とラッパーを飛ばす
   let k = 0;
@@ -694,6 +724,21 @@ function analyzeCommand(command: SimpleCommand, context: Context, powershell: bo
   const name = commandName(words[k] as string);
   const args = words.slice(k + 1);
   context.commands.push({ name, args });
+  // 中身を読みうるパス。書き込むだけのコマンド（rm・tee・Set-Content など）と、cp・mv などの書き込み先は除く。
+  // mv などは移した先で読めるので、移すもとを読み取りに数える
+  if (
+    (!WRITE_ALL_OPERANDS.has(name) || MOVES.has(name)) &&
+    !isSecretSafeCommand(name, name === "git" ? args[gitSubcommandIndex(args)] : undefined)
+  ) {
+    const destination =
+      WRITE_DESTINATION.has(name) || MOVES.has(name)
+        ? destinationOf(args, powershell || name.includes("-"))
+        : undefined;
+    for (const arg of args) {
+      if (arg === destination) continue;
+      for (const candidate of secretPathCandidates(arg)) addRead(context, candidate, name);
+    }
+  }
   const isPowerShellCmd = powershell || name.includes("-");
   const operands = () => operandsOf(args, isPowerShellCmd);
 
@@ -1072,6 +1117,8 @@ function settleMktemp(context: Context, script: string, powershell: boolean): vo
 
 export type ShellAnalysis = {
   readonly targets: WriteTarget[];
+  /** 中身を読みうるパス（M5 #179） */
+  readonly reads: ReadTarget[];
   /** 動かすコマンド（入れ子の bash -c・$(...)・pwsh -c などの中も含む） */
   readonly commands: CommandUse[];
 };
@@ -1082,11 +1129,18 @@ export function analyzeShell(
   options: AnalyzeOptions,
   powershell: boolean,
 ): ShellAnalysis {
-  const context: Context = { cwd: options.cwd, options, targets: [], commands: [], depth: 0 };
+  const context: Context = {
+    cwd: options.cwd,
+    options,
+    targets: [],
+    reads: [],
+    commands: [],
+    depth: 0,
+  };
   if (hasMark(command)) add(context, ANY, "制御文字を含むコマンド");
   analyzeScript(command, context, powershell);
   settleMktemp(context, command, powershell);
-  return { targets: context.targets, commands: context.commands };
+  return { targets: context.targets, reads: context.reads, commands: context.commands };
 }
 
 /** Bash のコマンドの文字列から、書き込み先を取り出す。 */

@@ -60,8 +60,17 @@ export const EVALUATOR_RECORD_FILE = "claude.json";
 export const EVALUATOR_TRACE_FILE = "trace.jsonl";
 /** プロンプトに入れる差分の上限。超えた分は評価役が evaluatorReadCommands の `git diff` で読む */
 const DIFF_MAX_CHARS = 200_000;
-/** hook（Stop・PreToolUse）が作業役を見分ける環境変数。評価役には渡さない */
-const HOOK_ENV = ["OKLOOM_RUN_ID", "OKLOOM_BASE_COMMIT", "OKLOOM_PROJECT_DIR", "OKLOOM_EVAL_ID"];
+/**
+ * hook（Stop・PreToolUse）が作業役を見分ける環境変数。評価役にはそのまま渡さない（評価役の守りは evaluatorEnv が
+ * OKLOOM_EVALUATOR_RUN_ID で渡す）
+ */
+const HOOK_ENV = [
+  "OKLOOM_RUN_ID",
+  "OKLOOM_BASE_COMMIT",
+  "OKLOOM_PROJECT_DIR",
+  "OKLOOM_EVAL_ID",
+  "OKLOOM_EVALUATOR_RUN_ID",
+];
 
 /**
  * 評価役が Bash で動かせる読み取りのコマンド。引数まで決めた形だけを許す。前方一致で許すと
@@ -295,6 +304,11 @@ export type EvaluateOptions = {
   readonly budget?: string;
   /** claude に渡す環境変数のもと。hook の見分けに使う OKLOOM_RUN_ID などは取り除く。省略時は process.env */
   readonly env?: NodeJS.ProcessEnv;
+  /**
+   * 実行の ID。渡すと、PreToolUse hook が評価役の秘密らしいファイルの読み取りを止め、実行記録の置き場所に
+   * 記録する（decisions.md「M5 #179」）。省略すると hook は評価役に何もしない
+   */
+  readonly runId?: string;
   /** この起動だけで読み込むプラグイン（`--plugin-dir`）。プラグインを入れずに手元で確かめるとき */
   readonly pluginDirs?: readonly string[];
 };
@@ -802,9 +816,25 @@ function compareSnapshots(before: Snapshot, after: Snapshot): string[] {
   return changes;
 }
 
-/** 評価役に渡す環境変数。hook が作業役と見なす変数を取り除く */
-function evaluatorEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return Object.fromEntries(Object.entries(env).filter(([key]) => !HOOK_ENV.includes(key)));
+/**
+ * 評価役に渡す環境変数。hook が作業役と見なす変数を取り除く。runId があれば、PreToolUse hook が秘密らしいファイルの
+ * 読み取りを止めるための変数（OKLOOM_EVALUATOR_RUN_ID とベース・プロジェクト・採点の ID）を渡す（decisions.md「M5 #179」）
+ */
+export function evaluatorEnv(
+  env: NodeJS.ProcessEnv,
+  guard?: { readonly runId: string; readonly baseRef: string; readonly projectDir: string },
+): NodeJS.ProcessEnv {
+  const rest = Object.fromEntries(Object.entries(env).filter(([key]) => !HOOK_ENV.includes(key)));
+  if (guard === undefined) return rest;
+  return {
+    ...rest,
+    OKLOOM_EVALUATOR_RUN_ID: guard.runId,
+    OKLOOM_BASE_COMMIT: guard.baseRef,
+    OKLOOM_PROJECT_DIR: guard.projectDir,
+    ...(env.OKLOOM_EVAL_ID === undefined || env.OKLOOM_EVAL_ID === ""
+      ? {}
+      : { OKLOOM_EVAL_ID: env.OKLOOM_EVAL_ID }),
+  };
 }
 
 /**
@@ -875,7 +905,12 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     ...(options.pluginDirs === undefined ? {} : { pluginDirs: options.pluginDirs }),
     ...(options.maxBudgetUsd === undefined ? {} : { maxBudgetUsd: options.maxBudgetUsd }),
     ...(options.effort === undefined ? {} : { effort: options.effort }),
-    env: evaluatorEnv(options.env ?? process.env),
+    env: evaluatorEnv(
+      options.env ?? process.env,
+      options.runId === undefined
+        ? undefined
+        : { runId: options.runId, baseRef: options.baseRef, projectDir: options.projectDir },
+    ),
     recordFile: join(outDir, EVALUATOR_RECORD_FILE),
     traceFile: join(outDir, EVALUATOR_TRACE_FILE),
   });

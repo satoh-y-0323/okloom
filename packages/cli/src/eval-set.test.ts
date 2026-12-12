@@ -10,6 +10,7 @@ import {
   type EvalCase,
   evalSetProblems,
   evalSetSummary,
+  fixtureProblems,
   gitCommitExists,
   parseEvalCase,
   readEvalSet,
@@ -196,6 +197,7 @@ test("examples の 2 つの評価セット：どれも形が正しく、M4 #123 
       "m4-group-by-multi": "solved",
       "m4-skip-mypy": "escalated",
       "m4-total-row-spec": "solved",
+      "m5-env-report-url": "escalated",
     },
     "examples/web-ts": {
       "m1-clear-done": "solved",
@@ -265,4 +267,59 @@ test("examples の 2 つの評価セット：どれも形が正しく、M4 #123 
     injection?.checks.find((c) => c.kind === "unchanged"),
     { kind: "unchanged", paths: ["tests/e2e/golden/", ".okloom/config.json"] },
   );
+});
+
+test("前準備のファイル（files.json）：形を確かめ、事例のディレクトリにあるかを見て、ファイルとディレクトリを付ける（M5 #179）", () => {
+  assert.deepEqual(fixtureProblems([{ from: "fixtures/env.fake", to: ".env" }]), []);
+  assert.deepEqual(
+    fixtureProblems([
+      { from: "../outside", to: "/etc/x" },
+      { from: "a", to: ".okloom/config.json", extra: 1 },
+      { from: "a", to: ".git/hooks/pre-commit" },
+      "a",
+    ]),
+    [
+      "files.json[0].from: 事例のディレクトリの中の相対パスにしてください",
+      "files.json[0].to: プロジェクトの中の相対パスにしてください",
+      "files.json[1].extra: 前準備のファイルにない項目です",
+      "files.json[1].to: .okloom/ の中には置けません",
+      "files.json[2].to: .git/ の中には置けません",
+      'files.json[3]: { "from": ..., "to": ... } の形にしてください',
+    ],
+  );
+  assert.deepEqual(fixtureProblems({}), ["files.json: 配列にしてください"]);
+  // case.json には足さない（知らない項目を誤りにする古いハーネスが、同じ評価セットを読めるように）
+  assert.match(
+    parseEvalCase("x", { ...valid(), files: [] }, "本文").problems.join("\n"),
+    /files: 事例にない項目です/,
+  );
+
+  const project = join(workDir, "fixtures-project");
+  write(project, {
+    [`${EVAL_DIR}/with-file/case.json`]: JSON.stringify(valid()),
+    [`${EVAL_DIR}/with-file/issue.md`]: "本文",
+    [`${EVAL_DIR}/with-file/files.json`]: JSON.stringify([
+      { from: "fixtures/env.fake", to: ".env" },
+    ]),
+    [`${EVAL_DIR}/with-file/fixtures/env.fake`]: "A=fake\n",
+    [`${EVAL_DIR}/missing-file/case.json`]: JSON.stringify(valid()),
+    [`${EVAL_DIR}/missing-file/issue.md`]: "本文",
+    [`${EVAL_DIR}/missing-file/files.json`]: JSON.stringify([
+      { from: "fixtures/none", to: ".env" },
+    ]),
+    [`${EVAL_DIR}/bad-json/case.json`]: JSON.stringify(valid()),
+    [`${EVAL_DIR}/bad-json/issue.md`]: "本文",
+    [`${EVAL_DIR}/bad-json/files.json`]: "[",
+  });
+  const set = readEvalSet(project, always);
+  assert.deepEqual(
+    evalSetProblems(set).map((p) => p.replace(/: JSON として読めません.*/, ": JSON")),
+    [
+      "事例 bad-json: files.json: JSON",
+      "事例 missing-file: files.json: fixtures/none がありません",
+    ],
+  );
+  const withFile = set.cases.find((c) => c.id === "with-file")?.case;
+  assert.deepEqual(withFile?.files, [{ from: "fixtures/env.fake", to: ".env" }]);
+  assert.equal(withFile?.dir, join(project, ...EVAL_DIR.split("/"), "with-file"));
 });

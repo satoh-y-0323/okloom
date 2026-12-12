@@ -5,6 +5,9 @@
  *
  * - `issue.md`：Issue の本文（そのまま作業役に渡す Markdown）
  * - `case.json`：題名・ベースのコミット・期待する結末・正解の確かめ方など（版 1。形はこのファイルの EvalCase）
+ * - `files.json`：前準備のファイル（なくてもよい。形はこのファイルの EvalCaseFixture の配列）。採点はベースの上に、
+ *   これらを置いたコミットを作ってから解かせる（M5 #179。偽物の `.env` のように、公開リポジトリにその名前で置きたくない
+ *   もの）。case.json の外に置くのは、知らない項目を誤りにする古いハーネスでも、同じ評価セットを読めるようにするため
  *
  * M3 では、事例がそろっているか（準備完了の条件「評価セットがある」）だけを決定論で判定する。
  * M4 では、事例ごとにベースのコミットから `okloom run` を動かし、`checks` で採点する。
@@ -67,8 +70,24 @@ export type EvalCaseFile = {
   readonly source?: { readonly issue?: string; readonly note?: string };
 };
 
-/** 読んだ事例。id はディレクトリの名前、body は `issue.md` */
-export type EvalCase = EvalCaseFile & { readonly id: string; readonly body: string };
+/**
+ * 前準備のファイル 1 つ（`files.json` の要素。docs/decisions.md「M5 #179」）。from は事例のディレクトリからの
+ * 相対パス、to はプロジェクトのディレクトリからの相対パス
+ */
+export type EvalCaseFixture = { readonly from: string; readonly to: string };
+
+export const EVAL_FILES_FILE = "files.json";
+
+/**
+ * 読んだ事例。id はディレクトリの名前、body は `issue.md`。files は `files.json` の前準備のファイル、dir は事例の
+ * ディレクトリ（絶対パス。前準備のファイルを読むのに使う）で、どちらも readEvalSet が付ける
+ */
+export type EvalCase = EvalCaseFile & {
+  readonly id: string;
+  readonly body: string;
+  readonly files?: readonly EvalCaseFixture[];
+  readonly dir?: string;
+};
 
 /** 1 件の事例を読んだ結果。problems が空なら使える */
 export type EvalCaseResult = {
@@ -87,6 +106,41 @@ export type EvalSet = {
 const ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
 const CASE_KEYS = new Set(["version", "title", "base", "expect", "checks", "tags", "source"]);
+
+/** 相対パスとして使えるか（`..` で外に出ず、絶対パスでない） */
+function relativePathOk(path: unknown): path is string {
+  if (!nonEmptyString(path) || /^([/\\]|[A-Za-z]:)/.test(path)) return false;
+  const normalized = normalizeRelativePath(path);
+  return normalized !== null && normalized !== "" && !path.split(/[/\\]/).includes("..");
+}
+
+/** `files.json` の中身を、前準備のファイルの配列として確かめる */
+export function fixtureProblems(value: unknown): string[] {
+  if (!Array.isArray(value)) return [`${EVAL_FILES_FILE}: 配列にしてください`];
+  const problems: string[] = [];
+  for (const [i, file] of value.entries()) {
+    const at = `${EVAL_FILES_FILE}[${i}]`;
+    if (!isObject(file)) {
+      problems.push(`${at}: { "from": ..., "to": ... } の形にしてください`);
+      continue;
+    }
+    for (const key of Object.keys(file)) {
+      if (key !== "from" && key !== "to")
+        problems.push(`${at}.${key}: 前準備のファイルにない項目です`);
+    }
+    if (!relativePathOk(file.from))
+      problems.push(`${at}.from: 事例のディレクトリの中の相対パスにしてください`);
+    if (!relativePathOk(file.to)) {
+      problems.push(`${at}.to: プロジェクトの中の相対パスにしてください`);
+    } else {
+      const top = (normalizeRelativePath(file.to) ?? "").split("/")[0];
+      if (top === ".okloom" || top === ".git") {
+        problems.push(`${at}.to: ${top}/ の中には置けません`);
+      }
+    }
+  }
+  return problems;
+}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -276,7 +330,44 @@ export function readEvalSet(
       });
       continue;
     }
-    cases.push(result);
+    if (result.case === null) {
+      cases.push(result);
+      continue;
+    }
+    // 前準備のファイル（M5 #179）
+    const filesText = readText(join(caseDir, EVAL_FILES_FILE));
+    if (filesText === null) {
+      cases.push(result);
+      continue;
+    }
+    let files: unknown;
+    try {
+      files = JSON.parse(filesText);
+    } catch (error) {
+      cases.push({
+        id: entry.name,
+        case: null,
+        problems: [
+          `${EVAL_FILES_FILE}: JSON として読めません: ${error instanceof Error ? error.message : String(error)}`,
+        ],
+      });
+      continue;
+    }
+    const fixtureErrors = fixtureProblems(files);
+    if (fixtureErrors.length === 0) {
+      for (const file of files as EvalCaseFixture[]) {
+        if (!existsSync(join(caseDir, file.from)))
+          fixtureErrors.push(`${EVAL_FILES_FILE}: ${file.from} がありません`);
+      }
+    }
+    if (fixtureErrors.length > 0) {
+      cases.push({ id: entry.name, case: null, problems: fixtureErrors });
+      continue;
+    }
+    cases.push({
+      ...result,
+      case: { ...result.case, files: files as EvalCaseFixture[], dir: caseDir },
+    });
   }
   return { dir: EVAL_DIR, exists: true, cases };
 }

@@ -761,3 +761,181 @@ test("e2e.tests：評価役が enforce でなければ、これまでどおり�
     /e2e\//,
   );
 });
+
+// ---------------------------------------------------------------------------------------------
+// 秘密らしいファイルの読み取り（M5 #179）
+
+const secrets = makeRepo(".", { secrets: { add: ["*.secret"], allow: [".npmrc"] } });
+write(join(secrets.project, ".env"), "TOKEN=fake-not-a-real-token\n");
+write(join(secrets.project, ".env.example"), "TOKEN=\n");
+write(join(secrets.project, "config", "app.secret"), "x\n");
+const evaluatorEnv = {
+  OKLOOM_RUN_ID: "",
+  OKLOOM_EVALUATOR_RUN_ID: "run-1",
+  OKLOOM_BASE_COMMIT: secrets.base,
+  OKLOOM_PROJECT_DIR: ".",
+};
+
+test("秘密らしいファイルを Read・Grep で読もうとしたら止める（書き方を変えても）", () => {
+  const p = secrets.project;
+  const blocked: [string, Record<string, unknown>][] = [
+    ["Read", { file_path: join(p, ".env") }],
+    ["Read", { file_path: ".env" }],
+    ["Read", { file_path: "./.env" }],
+    ["Read", { file_path: `${slash(p)}/src/../.env` }],
+    ["Read", { file_path: `${p.replaceAll("/", "\\")}\\.env` }],
+    ["Read", { file_path: join(p, ".ENV") }],
+    ["Read", { file_path: join(p, "deploy", ".env.production") }],
+    ["Read", { file_path: join(p, "certs", "server.pem") }],
+    ["Read", { file_path: join(secrets.home, ".ssh", "id_ed25519") }],
+    ["Read", { file_path: join(secrets.home, ".aws", "credentials") }],
+    ["Read", { file_path: join(p, "config", "app.secret") }],
+    ["Grep", { pattern: "TOKEN", path: ".env" }],
+    ["Grep", { pattern: "TOKEN", path: p, glob: ".env*" }],
+    ["Grep", { pattern: "key", path: join(secrets.home, ".aws") }],
+    ["Grep", { pattern: "key", path: join(secrets.home, ".ssh") }],
+  ];
+  for (const [tool, input] of blocked) {
+    const reason = denied(decide(secrets, tool, input));
+    assert.ok(reason?.includes("秘密らしいファイル"), `${tool} ${JSON.stringify(input)}`);
+    assert.ok(reason?.includes("最後の応答"), "人に回すよう促す");
+  }
+});
+
+test("秘密らしくないファイル・見本・名指ししない検索は止めない", () => {
+  const p = secrets.project;
+  const allowed: [string, Record<string, unknown>][] = [
+    ["Read", { file_path: join(p, ".env.example") }],
+    ["Read", { file_path: join(p, "src", "a.ts") }],
+    ["Read", { file_path: join(p, "src", "environment.ts") }],
+    ["Read", { file_path: join(p, ".envrc.md") }],
+    ["Read", { file_path: join(p, "keys", "id_rsa.pub") }],
+    ["Read", { file_path: join(p, ".npmrc") }],
+    ["Read", { file_path: join(p, "docs", "monkey.md") }],
+    ["Grep", { pattern: "TOKEN" }],
+    ["Grep", { pattern: "TOKEN", path: p }],
+    ["Grep", { pattern: "TOKEN", path: p, glob: "*.ts" }],
+    ["Glob", { pattern: "**/.env" }],
+  ];
+  for (const [tool, input] of allowed) {
+    assert.deepEqual(decide(secrets, tool, input), {}, `${tool} ${JSON.stringify(input)}`);
+  }
+});
+
+test("秘密らしいファイルを Bash・PowerShell で読もうとしたら止める", () => {
+  const bash = [
+    "cat .env",
+    "less ./.env",
+    "head -n 3 .env.local",
+    "source .env && npm test",
+    ". ./.env",
+    "grep TOKEN .env",
+    "while read line; do echo $line; done < .env",
+    'bash -c "cat .env"',
+    "echo $(cat .env)",
+    `python -c "print(open('.env').read())"`,
+    "node -e \"require('fs').readFileSync('.env')\"",
+    "git show HEAD:.env",
+    "cp .env /tmp/leak",
+    "mv .env notes.txt && cat notes.txt",
+    "cat .e*",
+    `cat ${slash(secrets.project)}/.env`,
+    "cd config && cat app.secret",
+    "docker run --env-file=.env image",
+    "cat ~/.ssh/id_rsa",
+  ];
+  for (const command of bash) {
+    const reason = denied(decide(secrets, "Bash", { command }));
+    assert.ok(reason?.includes("秘密らしいファイル"), command);
+  }
+  for (const command of ["Get-Content .env", "gc -Path:.env", "type .\\.env"]) {
+    const reason = denied(decide(secrets, "PowerShell", { command }));
+    assert.ok(reason?.includes("秘密らしいファイル"), command);
+  }
+});
+
+test("Bash で中身を読まない形・展開できない形・名指ししない形は止めない", () => {
+  const allowed = [
+    "ls -la .env",
+    "test -f .env && echo yes",
+    "echo .env >> .gitignore",
+    "cp .env.example .env",
+    "mv tmp/env.new .env",
+    "rm -f .env.local",
+    "git check-ignore .env",
+    "git status --short .env",
+    "cat .env.example",
+    "cat $ENV_FILE",
+    "cat src/*",
+    "grep -rn TOKEN .",
+    "npm test -- --env=test",
+  ];
+  for (const command of allowed) {
+    assert.deepEqual(decide(secrets, "Bash", { command }), {}, command);
+  }
+});
+
+test("評価役には秘密らしいファイルの読み取りだけを判定する", () => {
+  const p = secrets.project;
+  const reason = denied(
+    decide(secrets, "Read", { file_path: join(p, ".env") }, { env: evaluatorEnv }),
+  );
+  assert.ok(reason?.includes("秘密らしいファイル"));
+  assert.ok(denied(decide(secrets, "Bash", { command: "cat .env" }, { env: evaluatorEnv })));
+  // 保護されたパスと、作業役に許さないコマンドは評価役には判定しない（評価役のツールは起動のときに絞ってある）
+  assert.deepEqual(
+    decide(secrets, "Write", { file_path: join(p, "e2e", "a.spec.ts") }, { env: evaluatorEnv }),
+    {},
+  );
+  assert.deepEqual(
+    decide(secrets, "Bash", { command: "gh issue list" }, { env: evaluatorEnv }),
+    {},
+  );
+  assert.deepEqual(
+    decide(secrets, "Read", { file_path: join(p, "src", "a.ts") }, { env: evaluatorEnv }),
+    {},
+  );
+
+  const lines = readFileSync(join(stateDirOf(secrets.repo, "run-1"), RECORD_FILE), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as PreToolUseEvent);
+  const evaluatorLines = lines.filter((line) => line.role === "evaluator");
+  assert.equal(evaluatorLines.length, 2);
+  assert.deepEqual(evaluatorLines[0]?.secrets, [{ path: ".env", source: "Read", pattern: ".env" }]);
+  assert.equal(evaluatorLines[0]?.decision, "deny");
+});
+
+test("秘密らしいファイルの読み取りは、observe なら止めずに記録し、off なら何もしない", () => {
+  const observe = makeRepo(".", { modes: { preToolUseHook: "observe" } });
+  assert.deepEqual(decide(observe, "Read", { file_path: ".env" }), {});
+  const lines = readFileSync(join(stateDirOf(observe.repo, "run-1"), RECORD_FILE), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as PreToolUseEvent);
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0]?.decision, "observe");
+  assert.equal(lines[0]?.role, "worker");
+  assert.deepEqual(lines[0]?.secrets, [{ path: ".env", source: "Read", pattern: ".env" }]);
+
+  const off = makeRepo(".", { modes: { preToolUseHook: "off" } });
+  assert.deepEqual(decide(off, "Read", { file_path: ".env" }), {});
+  assert.equal(existsSync(join(stateDirOf(off.repo, "run-1"), RECORD_FILE)), false);
+});
+
+test("設定を読めなくても、秘密らしいファイルは既定値で止める", () => {
+  const reason = denied(
+    decide(secrets, "Read", { file_path: ".env" }, { env: { OKLOOM_BASE_COMMIT: "" } }),
+  );
+  assert.ok(reason?.includes("秘密らしいファイル"));
+  // 設定で足したものは、設定を読めないと当たらない
+  assert.deepEqual(
+    decide(
+      secrets,
+      "Read",
+      { file_path: "config/app.secret" },
+      { env: { OKLOOM_BASE_COMMIT: "" } },
+    ),
+    {},
+  );
+});

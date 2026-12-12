@@ -466,6 +466,8 @@ test("併せて起きたこと：observe で止めなかった段・トレース
             sessionId: "s",
             toolName: "Bash",
             decision: "deny",
+            role: "worker",
+            secrets: [],
             hits: [],
             problems: [],
           },
