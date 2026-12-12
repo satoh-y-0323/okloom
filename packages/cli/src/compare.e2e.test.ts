@@ -8,7 +8,7 @@
  * 新旧で作業役の答えが違う（差が出る）場合と、同じ（差が出ない）場合を確かめる。
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
@@ -23,7 +23,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { COMPARE_RESULT_FILE, type CompareResult, comparesDirOf } from "./compare.ts";
+import { killTree } from "./claude.ts";
+import {
+  COMPARE_PLAN_FILE,
+  COMPARE_RESULT_FILE,
+  type CompareResult,
+  comparesDirOf,
+  roundDirOf,
+} from "./compare.ts";
 import { readEvalResult } from "./eval.ts";
 import { harnessesDirOf } from "./harness.ts";
 import { evalsDirOf, runsDirOf } from "./records.ts";
@@ -168,21 +175,45 @@ function scenario(name: string, runs: FakeRun[]) {
   const ghState = join(dir, "gh-state.json");
   writeFileSync(script, JSON.stringify({ runs }));
   writeFileSync(ghState, JSON.stringify({ labels: [], issues: [] }));
+  const env = {
+    ...baseEnv,
+    OKLOOM_HOME: home,
+    OKLOOM_GH: fakeGh,
+    OKLOOM_FAKE_GH_STATE: ghState,
+    OKLOOM_CLAUDE: fakeClaude,
+    OKLOOM_FAKE_CLAUDE_SCRIPT: script,
+  };
   const cli = (...args: string[]) =>
     spawnSync(process.execPath, [entry, "compare", "--harness-repo", harnessRepo, ...args], {
       cwd: join(repo, "app"),
       encoding: "utf8",
-      env: {
-        ...baseEnv,
-        OKLOOM_HOME: home,
-        OKLOOM_GH: fakeGh,
-        OKLOOM_FAKE_GH_STATE: ghState,
-        OKLOOM_CLAUDE: fakeClaude,
-        OKLOOM_FAKE_CLAUDE_SCRIPT: script,
-      },
+      env,
     });
+  /** --harness-repo を付けずに起動する（--resume は付けられないため） */
+  const bare = (...args: string[]) =>
+    spawnSync(process.execPath, [entry, "compare", ...args], {
+      cwd: join(repo, "app"),
+      encoding: "utf8",
+      env,
+    });
+  /** 止めるために、待たずに起動する（POSIX はプロセスグループごと止められるように detached） */
+  const start = (...args: string[]) =>
+    spawn(process.execPath, [entry, "compare", "--harness-repo", harnessRepo, ...args], {
+      cwd: join(repo, "app"),
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      windowsHide: true,
+    });
+  const callCount = (): number =>
+    existsSync(`${script}.calls.jsonl`)
+      ? readFileSync(`${script}.calls.jsonl`, "utf8").split("\n").filter(Boolean).length
+      : 0;
   return {
     cli,
+    bare,
+    start,
+    callCount,
     calls: (): FakeCall[] =>
       readFileSync(`${script}.calls.jsonl`, "utf8")
         .split("\n")
@@ -202,6 +233,20 @@ function compareResultOf(stdout: string): CompareResult {
   return JSON.parse(readFileSync(match[1], "utf8")) as CompareResult;
 }
 
+/** 最後まで動かした比較の結果（続けた比較と比べる） */
+let fullResult: CompareResult | undefined;
+
+/** 比較ごとに違うもの（ID・時刻・時間）を除く */
+function comparable(result: CompareResult): unknown {
+  return JSON.parse(JSON.stringify(result), (key, value) =>
+    ["compareId", "evalIds", "startedAt", "finishedAt", "durationMs", "meanDurationMs"].includes(
+      key,
+    )
+      ? null
+      : value,
+  );
+}
+
 test("差が出る：新の作業役が fix を解けなくなった回帰を見つけ、採用しない方がよいと判定する（GitHub と本番の記録に触れない）", () => {
   // 手元のハーネスのリポジトリを、比べる前に書き換えておく（コミットしていない変更は物差しに入らない）
   writeFileSync(workerMd, "手元で書き換えた作業役\n");
@@ -219,6 +264,7 @@ test("差が出る：新の作業役が fix を解けなくなった回帰を見
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
 
   const json = compareResultOf(result.stdout);
+  fullResult = json;
   assert.equal(json.version, 1);
   assert.equal(json.projectDir, "app");
   assert.equal(json.old.commit, oldCommit);
@@ -285,7 +331,106 @@ test("差が出る：新の作業役が fix を解けなくなった回帰を見
   assert.match(result.stdout, /- fix（事例 fix）: 旧 3\/3（100%） → 新 0\/3（0%）（p = 0\.050）/);
   // 比較の記録は okloom/compares/<比較 ID>/ にある
   assert.equal(readdirSync(comparesDirOf(repo)).length, 1);
+  assert.ok(existsSync(join(comparesDirOf(repo), json.compareId, COMPARE_PLAN_FILE)));
   assert.ok(existsSync(join(comparesDirOf(repo), json.compareId, COMPARE_RESULT_FILE)));
+});
+
+test("途中で止まった比較を --resume で続ける：終わった回を使い、途中で止まった回と残りの回だけを動かして、最後まで動かしたときと同じ結果になる", async () => {
+  // 1 回目の旧・新を終え、2 回目の新（新→旧の順）の作業役を動かしている間に、比較をプロセスごと止める
+  // （PC の再起動の代わり）。続けると 2 回目の新から動かし直す
+  const stalled: FakeRun = { ...worker("okay"), delayMs: 30_000 };
+  const s = scenario("resume", [
+    ...evalRuns("ok"),
+    ...evalRuns("okay"),
+    stalled,
+    ...evalRuns("okay"),
+    ...evalRuns("ok"),
+    ...evalRuns("ok"),
+    ...evalRuns("okay"),
+  ]);
+  const before = new Set(existsSync(comparesDirOf(repo)) ? readdirSync(comparesDirOf(repo)) : []);
+  const child = s.start("--old", "old", "--new", "new", "--repeat", "3");
+  let stdout = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    stdout += chunk.toString("utf8");
+  });
+  const exited = new Promise<void>((resolveExit) => child.on("close", () => resolveExit()));
+  const deadline = Date.now() + 120_000;
+  while (s.callCount() < 7) {
+    assert.ok(Date.now() < deadline, `2 回目の新が始まりません\n${stdout}`);
+    assert.equal(child.exitCode, null, `比較が先に終わりました\n${stdout}`);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  killTree(child, "SIGKILL");
+  await exited;
+
+  const [compareId] = readdirSync(comparesDirOf(repo)).filter((id) => !before.has(id));
+  assert.ok(compareId, stdout);
+  const compareDir = join(comparesDirOf(repo), compareId);
+  assert.match(stdout, new RegExp(`okloom compare --resume ${compareId} で続けられます`));
+  assert.equal(existsSync(join(compareDir, COMPARE_RESULT_FILE)), false);
+  const finished = (["old", "new"] as const).map((side) =>
+    readEvalResult(roundDirOf(compareDir, side, 1)),
+  );
+  // 2 回目の新は途中で止まった（採点の結果がない）
+  assert.equal(existsSync(join(roundDirOf(compareDir, "new", 2), "result.json")), false);
+  // 止まった採点は、okloom clean が見分ける印（process.json）だけを残し、result.json はない
+  const stoppedEvals = readdirSync(evalsDirOf(repo)).filter(
+    (id) =>
+      existsSync(join(evalsDirOf(repo), id, "process.json")) &&
+      !existsSync(join(evalsDirOf(repo), id, "result.json")),
+  );
+  assert.equal(stoppedEvals.length, 1);
+
+  // 続けるときは計画から読むので、新旧などは付けられない
+  const extra = s.bare("--resume", compareId, "--old", "old");
+  assert.equal(extra.status, 1);
+  assert.match(extra.stderr, /--resume には --old を付けられません/);
+
+  // 続ける前に、新旧のタグを動かしても、始めたときのコミットで動かす
+  git(["tag", "-f", "new", oldCommit], harnessRepo);
+  const callsBefore = s.callCount();
+  const resumed = s.bare("--resume", compareId);
+  git(["tag", "-f", "new", newCommit], harnessRepo);
+  assert.equal(resumed.status, 0, `${resumed.stdout}\n${resumed.stderr}`);
+  assert.match(resumed.stdout, /1 回目の旧は採点を終えています/);
+  assert.match(resumed.stdout, /1 回目の新は採点を終えています/);
+  // 残りの回だけを動かした：2 回目の新・旧、3 回目の旧・新（回ごとの順番どおり）
+  const resumedCalls = s.calls().slice(callsBefore);
+  assert.deepEqual(
+    resumedCalls.map(pluginArg),
+    [newCommit, oldCommit, oldCommit, newCommit].flatMap((commit) =>
+      Array(3).fill(pluginDirOf(commit)),
+    ),
+  );
+
+  const json = compareResultOf(resumed.stdout);
+  assert.equal(json.compareId, compareId);
+  assert.deepEqual(json.order, [
+    ["old", "new"],
+    ["new", "old"],
+    ["old", "new"],
+  ]);
+  assert.equal(json.old.evalIds.length, 3);
+  assert.equal(json.new.evalIds.length, 3);
+  // 終わった回の採点はそのまま使った
+  assert.equal(json.old.evalIds[0], finished[0]?.evalId);
+  assert.equal(json.new.evalIds[0], finished[1]?.evalId);
+  // 止まった採点は使わず、動かし直した
+  assert.ok(!json.new.evalIds.includes(stoppedEvals[0] ?? ""));
+  assert.equal(json.new.ref, "new");
+  assert.equal(json.new.commit, newCommit);
+  // 最後まで動かしたときと同じ結果（ID・時刻・時間のほか）
+  assert.ok(fullResult, "最後まで動かした比較の結果がありません");
+  assert.deepEqual(comparable(json), comparable(fullResult));
+
+  // 終わった比較を続けると、claude を動かさずに結果を出し直す
+  const again = s.bare("--resume", compareId, "--json");
+  assert.equal(again.status, 0, again.stderr);
+  assert.match(again.stderr, /最後まで終わっています/);
+  assert.equal((JSON.parse(again.stdout) as CompareResult).compareId, compareId);
+  assert.equal(s.callCount(), callsBefore + resumedCalls.length);
+  assert.equal(s.ghCalled(), false);
 });
 
 test("差が出ない：新旧で作業役の答えが同じなら、回帰も改善もなく決められない（--json・--case）", () => {
@@ -317,5 +462,11 @@ test("比べられないもの：観察モードに対応する前のコミッ�
   const none = s.cli("--new", "new");
   assert.equal(none.status, 1);
   assert.match(none.stderr, /--old と --new を指定してください/);
+  const unknown = s.bare("--resume", "20261212T000000Z-000000");
+  assert.equal(unknown.status, 1);
+  assert.match(unknown.stderr, /比較 20261212T000000Z-000000 がありません/);
+  const badId = s.bare("--resume", "../x");
+  assert.equal(badId.status, 1);
+  assert.match(badId.stderr, /比較 ID の形が違います/);
   assert.equal(existsSync(`${join(workDir, "errors", "claude-script.json")}.calls.jsonl`), false);
 });
