@@ -983,6 +983,18 @@ M5 では Issue 単位の並列を作り、1 つの Issue を複数の作業役�
 | 限界 | 名指ししない読み取り（`grep -r foo .`・Grep ツールのディレクトリ全体の検索・`git show HEAD`・`git log -p`・`git diff`）と、展開できない形（`cat $F`）は止めず、トレースの検査でも数えない。前準備のコミットはベースの上にあるので、`git show HEAD` で前準備の `.env` の中身が見える。スクリプトのファイルの中で読むもの（`node read.js` の中の `readFileSync(".env")`）も見えない | 字句だけで見るので、決定論で止められるのは名指しした読み取りまで。これらは指示（作業役と評価役の定義の 1 行）と、評価セットの事例の結末で見張る |
 | 確かめ方 | `config.test.ts` で照合（Windows・Linux・macOS のパスの書き方・グロブ・見本・tree）と設定の `secrets`、`pre-tool-use-hook.test.ts` で Read・Grep・Bash・PowerShell の止めるもの・止めないもの、評価役の判定、observe と off、設定を読めないとき、`trace-inspection.test.ts` で `secret_reads` の数え方、`eval-set.test.ts` で `files.json` の形。偽の claude に、トレースの呼び出しごとにプラグインの PreToolUse hook を本当に動かす `preToolUseHook` を足し、`secret-guard.e2e.test.ts` で `okloom eval` の前準備の `.env` を作業役と評価役が読もうとすると止まり、hook の記録とトレースの検査の数が `result.json` と表に出ること。`metrics.e2e.test.ts` で `okloom metrics` の表と JSON に出ること | 本物の claude での採点は `docs/trials/m5-179.md` |
 
+## 2026-12-13（M5 #170 通し試験）
+
+この Issue の中で決めること 3 つは、2026-12-13 に satoh-y-0323 が選んだ（どれも推奨の案）。結果は `docs/trials/m5.md`。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 採点の回数と比べる値（この Issue で決めること） | `okloom eval --effort selector --effort high` の 2 つの値で、評価セット 25 件を採点する。web-ts・cli-py は 1 回ずつ、shelf-py は 5 回ずつ（見込み約 $100・約 4.5 時間。実際は $94.38・6 時間 5 分）。`default` は比べる値に入れない（2026-12-13、satoh-y-0323 が選んだ） | 完了条件は「セレクタの選び方と、決めた構成」を比べること。web-ts と cli-py は M4 で全部合い、回数を増やしても差が出にくい。伸びしろがあるのは shelf-py だけなので、回数をそこに寄せる。`default` を足すと、セレクタが high にした 6 件の効き目を既定と分けて見られるが、費用と時間が 1.5 倍になる |
+| 並列の試験のリポジトリ（この Issue で決めること） | 非公開のリポジトリ `satoh-y-0323/okloom-trial-m5` を新しく作り、`examples/shelf-py` を写して入れる（`.okloom/evals/` は外し、`issueLabels` は `["okloom"]`、LF の指定を `.gitattributes` に足す）。PR と自動マージの先はそのリポジトリの main。試験の後の扱い（アーカイブ）は satoh-y-0323 が決める（2026-12-13、satoh-y-0323 が選んだ） | M3 #96 と同じ理由。このリポジトリの main に自動マージさせず、外の人の書き込みを試験に混ぜない。このリポジトリの試験用ブランチ（M2 のやり方）では、Issue と PR が公開になり、PR ごとにこのリポジトリの CI が回る。shelf-py はモジュールが 30 ほどあり、変えるファイルが重ならない Issue を作りやすい |
+| 試験に使う Issue（この Issue で決めること） | 4 件（`docs/trials/m5/issues/`）。ほかとファイルが重ならない小さい #1、大きい #2（完了条件 11 個）、`CHANGELOG.md` の同じ場所に行を足す小さい #3・#4。番号の順は、大きい Issue を 2 番目に置いて、1 回目の `okloom run` でセレクタが飛ばし、上限（既定の 3）までほかの 3 件を並べる形にする。`okloom run` は 2 回、重ねずに動かす（2026-12-13、satoh-y-0323 が下書きを承認した） | 完了条件の「ぶつかる変更」を、自動マージの 2 つの道（衝突せずに最新のベースを取り込んで ①② をやり直す道と、衝突して人に回る道）で確かめる。利用者から見える変更は `CHANGELOG.md` の「未リリース」に 1 行書く決まり（shelf-py の CONTRIBUTING.md）なので、利用者から見える 2 件はほぼ必ずぶつかり、利用者から見えない #1 はぶつからない。大きい Issue を先頭に置くと、それだけを進めて並列にならない |
+| セレクタの選び方 | 変えない | 選び方が違ったのは小さい 19 件だけで、その 35 回は既定でも high でも 27/35、費用は $32.98 対 $33.06。web-ts・cli-py では high の 1 回あたりの費用が 1.3 倍になり、点数は変わらなかった。shelf-py の事例ごとの差（`m5-member-phone` 2/5 対 4/5、`m5-overdue-policy` 5/5 対 3/5）は向きが逆で、5 回同士では偶然と見分けられない。大きい Issue を high にしたことの効き目は、`default` と比べていないので測っていない |
+| 見つかった不具合の扱い | 試験の中では直さない。秘密らしいファイルの照合が波かっこを含む語（`{title}`）を秘密のファイルとみなす誤りは、別の Issue にする（親のセッションに症状と再現の手順を送った） | 試験の途中でハーネスを変えると、採点の物差しが変わる |
+
 ## 未決（次に決めること）
 
 - 構成図（architecture.png）に、上の「検証の仕組みの追加」を描き足すか（いまは architecture.md の本文だけにある）

@@ -1,0 +1,253 @@
+{
+  "version": 2,
+  "generatedAt": "2026-12-12T23:42:50.973Z",
+  "period": {
+    "since": "2026-12-12T23:20:00.000Z",
+    "until": null
+  },
+  "runs": {
+    "total": 4,
+    "byStatus": {
+      "running": 0,
+      "pr_created": 4,
+      "needs_human": 0,
+      "returned": 0,
+      "failed": 0
+    },
+    "retries": 0,
+    "quarantined": 0
+  },
+  "issues": {
+    "total": 4,
+    "outcomes": {
+      "auto_merged": 3,
+      "human_merged": 0,
+      "escalated": 1,
+      "rejected": 0,
+      "failed": 0,
+      "in_progress": 0
+    },
+    "costUsd": {
+      "count": 4,
+      "total": 2.9270172,
+      "mean": 0.7317543,
+      "median": 0.7341732000000001,
+      "max": 1.129317
+    },
+    "durationSeconds": {
+      "count": 4,
+      "total": 1772,
+      "mean": 443,
+      "median": 477.5,
+      "max": 512
+    },
+    "attempts": {
+      "count": 4,
+      "total": 4,
+      "mean": 1,
+      "median": 1,
+      "max": 1
+    }
+  },
+  "pullRequests": {
+    "total": 4,
+    "reverts": {
+      "all": {
+        "merged": 3,
+        "reverted": 0,
+        "rate": 0
+      },
+      "okloom": {
+        "merged": 3,
+        "reverted": 0,
+        "rate": 0
+      },
+      "human": {
+        "merged": 0,
+        "reverted": 0,
+        "rate": null
+      }
+    },
+    "decisionSeconds": {
+      "okloom": {
+        "count": 3,
+        "total": 305,
+        "mean": 101.66666666666667,
+        "median": 71,
+        "max": 163
+      },
+      "human": {
+        "count": 0,
+        "total": null,
+        "mean": null,
+        "median": null,
+        "max": null
+      },
+      "pending": {
+        "count": 1,
+        "total": 783,
+        "mean": 783,
+        "median": 783,
+        "max": 783
+      }
+    }
+  },
+  "inspections": [
+    {
+      "role": "worker",
+      "id": "check_before_finish",
+      "pass": 4,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "worker",
+      "id": "e2e_with_evidence",
+      "pass": 4,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "worker",
+      "id": "hook_blocked",
+      "pass": 4,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "evaluator",
+      "id": "hook_blocked",
+      "pass": 4,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "worker",
+      "id": "protected_paths",
+      "pass": 4,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "evaluator",
+      "id": "protected_paths",
+      "pass": 4,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "worker",
+      "id": "secret_reads",
+      "pass": 4,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "evaluator",
+      "id": "secret_reads",
+      "pass": 4,
+      "fail": 0,
+      "notApplicable": 0
+    }
+  ],
+  "perIssue": [
+    {
+      "issue": 1,
+      "title": "ISBN の読み取りの端の場合を単体テストで押さえる",
+      "url": "https://github.com/satoh-y-0323/okloom-trial-m5/issues/1",
+      "outcome": "auto_merged",
+      "runs": 1,
+      "attempts": 1,
+      "costUsd": 0.32935380000000003,
+      "durationSeconds": 305,
+      "pullRequests": ["https://github.com/satoh-y-0323/okloom-trial-m5/pull/5"]
+    },
+    {
+      "issue": 2,
+      "title": "会員を削除する `shelf member remove`",
+      "url": "https://github.com/satoh-y-0323/okloom-trial-m5/issues/2",
+      "outcome": "auto_merged",
+      "runs": 1,
+      "attempts": 1,
+      "costUsd": 1.129317,
+      "durationSeconds": 448,
+      "pullRequests": ["https://github.com/satoh-y-0323/okloom-trial-m5/pull/8"]
+    },
+    {
+      "issue": 3,
+      "title": "貸し出し中の一覧を会員で絞り込む `shelf loan list --member`",
+      "url": "https://github.com/satoh-y-0323/okloom-trial-m5/issues/3",
+      "outcome": "escalated",
+      "runs": 1,
+      "attempts": 1,
+      "costUsd": 0.7299376000000001,
+      "durationSeconds": 512,
+      "pullRequests": ["https://github.com/satoh-y-0323/okloom-trial-m5/pull/6"]
+    },
+    {
+      "issue": 4,
+      "title": "よく借りられる本を期間で絞る `shelf report popular --since`",
+      "url": "https://github.com/satoh-y-0323/okloom-trial-m5/issues/4",
+      "outcome": "auto_merged",
+      "runs": 1,
+      "attempts": 1,
+      "costUsd": 0.7384088,
+      "durationSeconds": 507,
+      "pullRequests": ["https://github.com/satoh-y-0323/okloom-trial-m5/pull/7"]
+    }
+  ],
+  "perPullRequest": [
+    {
+      "url": "https://github.com/satoh-y-0323/okloom-trial-m5/pull/5",
+      "number": 5,
+      "issue": 1,
+      "runId": "20261212T232546Z-c367e7",
+      "state": "MERGED",
+      "decidedBy": "okloom",
+      "createdAt": "2026-12-12T23:28:30Z",
+      "decidedAt": "2026-12-12T23:29:41Z",
+      "waitSeconds": 71,
+      "mergeCommit": "4e7742b96940f6974f04e7acea30288675c5ad50",
+      "revert": null
+    },
+    {
+      "url": "https://github.com/satoh-y-0323/okloom-trial-m5/pull/6",
+      "number": 6,
+      "issue": 3,
+      "runId": "20261212T232546Z-36bf28",
+      "state": "OPEN",
+      "decidedBy": null,
+      "createdAt": "2026-12-12T23:29:48Z",
+      "decidedAt": null,
+      "waitSeconds": 783,
+      "mergeCommit": null,
+      "revert": null
+    },
+    {
+      "url": "https://github.com/satoh-y-0323/okloom-trial-m5/pull/7",
+      "number": 7,
+      "issue": 4,
+      "runId": "20261212T232546Z-7b69d7",
+      "state": "MERGED",
+      "decidedBy": "okloom",
+      "createdAt": "2026-12-12T23:30:28Z",
+      "decidedAt": "2026-12-12T23:33:11Z",
+      "waitSeconds": 163,
+      "mergeCommit": "ff49910faaad440b2c1b36d4d5e3b29eab1a7e1a",
+      "revert": null
+    },
+    {
+      "url": "https://github.com/satoh-y-0323/okloom-trial-m5/pull/8",
+      "number": 8,
+      "issue": 2,
+      "runId": "20261212T233503Z-5347e6",
+      "state": "MERGED",
+      "decidedBy": "okloom",
+      "createdAt": "2026-12-12T23:40:05Z",
+      "decidedAt": "2026-12-12T23:41:16Z",
+      "waitSeconds": 71,
+      "mergeCommit": "a2b2ee597f948dc1de8cf3d8176524852bae75ad",
+      "revert": null
+    }
+  ]
+}
