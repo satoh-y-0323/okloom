@@ -80,6 +80,17 @@ check は lint・フォーマットの確認・型チェック・単体テスト
 
 仕様を変えて期待値を作り直すときは、環境変数 `SHELF_UPDATE_GOLDEN=1` を付けて `uv run pytest tests/e2e` を実行し、`git diff` で差分を確かめてからコミットします。
 
+### 手順の記録（tools/transcript.py）
+
+`uv run python tools/transcript.py "手順" ...` は、一時ディレクトリに `data/` と `tests/e2e/inputs/` のファイルを写し、手順を順に動かして、E2E と同じ形の記録を標準出力に出します。試しや不具合の報告で、同じ手順を再現するのに使います。
+
+```sh
+uv run python tools/transcript.py --set loans.days=7 "import books books.csv" "import members members.csv" "loan lend 1 1" "@2026-04-20 loan return 1"
+```
+
+- 手順は 1 つの引数に 1 つ。先頭の `@YYYY-MM-DD ` はその手順の今日の日付（既定 2026-04-01）
+- `--set KEY=VALUE` で `shelf.toml` に設定を書く（VALUE は TOML の値）。`--env NAME=VALUE` で環境変数を足す
+
 ## 構成
 
 | 場所 | 中身 |
@@ -95,6 +106,7 @@ check は lint・フォーマットの確認・型チェック・単体テスト
 | `docs/commands/` | コマンドごとの文書 |
 | `tests/unit/` | 単体テスト（文言・マイグレーション・文書の決まりのテストを含む） |
 | `tests/e2e/` | E2E（ゴールデンテスト）。`inputs/` は E2E 用の入力、`golden/` は期待値 |
-| `data/` | 試しに使うデータ |
+| `data/` | 試しに使うデータ（`books.csv`・`members.csv` と、取り込み直し用の `books_2026.csv`・`members_2026.csv`） |
+| `tools/transcript.py` | 手順を順に動かして記録を出す道具 |
 | `CHANGELOG.md` | 利用者向けの変更の記録 |
 | `.okloom/config.json` | Okloom が読む設定（check と E2E のコマンド、証拠の置き場所、保護するパス、取り込む Issue のラベル） |
