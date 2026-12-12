@@ -1,0 +1,30 @@
+$ shelf import books books.csv  # 2026-04-01
+本を 12 冊取り込みました
+[exit 0]
+$ shelf import members members.csv  # 2026-04-01
+会員を 4 人取り込みました
+[exit 0]
+$ shelf loan lend 1 1  # 2026-04-01
+『銀河鉄道の夜』を 佐藤 花子 さんに貸しました。返却期限は 2026-04-15 です
+[exit 0]
+$ shelf loan lend 3 2  # 2026-04-03
+『坊っちゃん』を 鈴木 一郎 さんに貸しました。返却期限は 2026-04-17 です
+[exit 0]
+$ shelf loan lend 9 1  # 2026-04-10
+『人間失格』を 佐藤 花子 さんに貸しました。返却期限は 2026-04-24 です
+[exit 0]
+$ shelf loan lend 4-8800-9279-7 4  # 2026-04-12
+『Alice's Adventures in Wonderland』を Tanaka Ken さんに貸しました。返却期限は 2026-04-26 です
+[exit 0]
+$ shelf loan return 1  # 2026-04-15
+『銀河鉄道の夜』の返却を記録しました（佐藤 花子 さん）
+[exit 0]
+$ shelf loan return 3  # 2026-04-22
+『坊っちゃん』の返却を記録しました（鈴木 一郎 さん）
+返却期限を 5 日過ぎていました
+[exit 0]
+$ shelf loan list --overdue  # 2026-04-22
+本  題名  会員  貸出日  返却期限
+--  ----  ----  ------  --------
+（該当なし）
+[exit 0]
