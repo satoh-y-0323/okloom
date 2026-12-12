@@ -146,6 +146,35 @@ test("版 3 の run.json は検証を通り、そのままの値で読める", (
   assert.equal(totalCostUsd(record.attempts), 0.75);
 });
 
+test("ゲートの E2E のやり直し（e2eRetry）を読む。足す前の記録にはないまま読む（M4 #149）", () => {
+  const record = runRecord("r1");
+  const [first] = record.attempts as [AttemptRecord];
+  const retried = {
+    ...record,
+    attempts: [
+      {
+        ...first,
+        gate: {
+          ...(first.gate as NonNullable<AttemptRecord["gate"]>),
+          e2eRetry: {
+            passed: true,
+            kind: "command_failed",
+            reason: "npm run e2e が失敗しました（終了コード 1）",
+            logFile: "logs/e2e-1.log",
+          },
+        },
+      },
+    ],
+  };
+  assert.deepEqual(parseRunRecord(JSON.parse(JSON.stringify(retried))), {
+    ok: true,
+    value: retried,
+  });
+  const broken = JSON.parse(JSON.stringify(retried));
+  broken.attempts[0].gate.e2eRetry.passed = "yes";
+  assert.equal(parseRunRecord(broken).ok, false);
+});
+
 test("古い版・版のない記録・形の崩れた記録は、理由を返す", () => {
   const cases: [unknown, RegExp][] = [
     [{ ...runRecord("r"), version: 2 }, /版 2 の記録です。読めるのは版 3 だけです/],

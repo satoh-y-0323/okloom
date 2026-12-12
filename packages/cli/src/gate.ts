@@ -12,6 +12,10 @@
  * 4. setup → 5. check → 6. e2e：設定のコマンドを、プロジェクトのディレクトリで shell を通して順に動かす
  * 7. evidence：E2E が作った証拠を集め、1 つもなければ不合格
  *
+ * E2E のコマンドが落ちたら（enforce のときだけ）、同じコミットで E2E の段だけを 1 回やり直す。通れば環境の揺らぎ
+ * （ブラウザがスクリーンショットを撮れないなど）とみなして合格にし、落ちたら不合格にする。出力の形では見分けない。
+ * 落ちた回のコマンドとログ（`logs/e2e-<n>.log`）は結果の e2eRetry に残し、PR の本文にも出す（decisions.md「M4 #149」）。
+ *
  * check の差分テスト（`okloom baseline`）が、記録と違う入力があるだけで落ちたときは、呼ぶ側が
  * baselineChanges: "allow" を渡していれば不合格にせず、違った入力を結果の baselineChanges に残して進む。
  * 違いが Issue の求めるものかは評価役が判定し、記録し直すのはランナー（decisions.md「M3 #103」）。
@@ -226,6 +230,16 @@ export type GateObservation = GateFailure;
 /** モードを選べる段（設定の modes の check と e2e） */
 export type GateModes = { readonly check: Mode; readonly e2e: Mode };
 
+/** E2E の段を同じコミットでやり直した記録（decisions.md「M4 #149」） */
+export type E2eRetry = {
+  /** 1 回目に落ちた理由 */
+  readonly firstFailure: GateFailure;
+  /** 1 回目に動かした E2E のコマンド（ログは `logs/e2e-<n>.log`）。やり直した回は結果の commands に入る */
+  readonly firstCommands: readonly CommandRun[];
+  /** やり直しで通ったか。通れば環境の揺らぎとみなし、作業役に返さない */
+  readonly passed: boolean;
+};
+
 type GateResultBase = {
   readonly startedAt: string;
   readonly finishedAt: string;
@@ -255,6 +269,8 @@ type GateResultBase = {
    * 同じものは入れない）。空でなければ、合格しても評価役がファイルごとに Issue の求める変化かを判定する
    */
   readonly e2eTestChanges: readonly E2eTestChange[];
+  /** E2E の段をやり直したなら、その記録。やり直していなければ null */
+  readonly e2eRetry: E2eRetry | null;
 };
 
 export type GateResult =
@@ -376,7 +392,73 @@ export type CommandExit = {
   readonly outputTail: string;
 };
 
-/** コマンドを shell を通して 1 つ動かし、出力をログに書く。時間の上限を超えたら子孫ごと止める */
+/**
+ * 子孫のプロセス ID（Windows 以外）。`ps` で親子をたどるので、別のプロセスグループやセッションに移った子孫
+ * （Playwright が detached で起動する webServer など）も含む。プロセスグループに送るだけでは、それが残り、
+ * 次に動かす E2E がポートを取れずに落ちる（decisions.md「M4 #149」）。ps を動かせなければ空
+ */
+export function descendantPids(root: number): number[] {
+  if (process.platform === "win32") return [];
+  const ps = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid="], { encoding: "utf8" });
+  if (ps.status !== 0 || typeof ps.stdout !== "string") return [];
+  const children = new Map<number, number[]>();
+  for (const line of ps.stdout.split("\n")) {
+    const [pid, ppid] = line.trim().split(/\s+/).map(Number);
+    if (
+      pid === undefined ||
+      ppid === undefined ||
+      !Number.isInteger(pid) ||
+      !Number.isInteger(ppid)
+    )
+      continue;
+    children.set(ppid, [...(children.get(ppid) ?? []), pid]);
+  }
+  const result: number[] = [];
+  const queue = [root];
+  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+    for (const child of children.get(next) ?? []) {
+      if (result.includes(child) || child === root) continue;
+      result.push(child);
+      queue.push(child);
+    }
+  }
+  return result;
+}
+
+function signalPids(pids: readonly number[], signal: "SIGTERM" | "SIGKILL"): void {
+  for (const pid of pids) {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // すでに終わっている
+    }
+  }
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** プロセスが終わるのを待つ。期限を過ぎても残っているものを返す */
+async function waitForExit(pids: readonly number[], timeoutMs: number): Promise<number[]> {
+  const deadline = Date.now() + timeoutMs;
+  let alive = pids.filter(isAlive);
+  while (alive.length > 0 && Date.now() < deadline) {
+    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    alive = alive.filter(isAlive);
+  }
+  return alive;
+}
+
+/**
+ * コマンドを shell を通して 1 つ動かし、出力をログに書く。時間の上限を超えたら子孫ごと止め、別のプロセス
+ * グループに移った子孫も終わるのを待ってから返す（同じコマンドを続けて動かしてもポートなどがぶつからないように）
+ */
 export function executeCommand(
   command: string,
   cwd: string,
@@ -412,17 +494,30 @@ export function executeCommand(
     });
 
     let killTimer: NodeJS.Timeout | undefined;
+    // 時間切れのときに止めた子孫。プロセスグループの外に移ったものも、ここから直接止める
+    let descendants: number[] = [];
     const timer = setTimeout(() => {
       timedOut = true;
+      descendants = child.pid === undefined ? [] : descendantPids(child.pid);
       killTree(child, "SIGTERM");
-      killTimer = setTimeout(() => killTree(child, "SIGKILL"), KILL_GRACE_MS);
+      signalPids(descendants, "SIGTERM");
+      killTimer = setTimeout(() => {
+        killTree(child, "SIGKILL");
+        signalPids(descendants, "SIGKILL");
+      }, KILL_GRACE_MS);
     }, timeoutMs);
 
     child.on("error", (error) => {
       spawnError = error.message;
     });
-    child.on("close", (exitCode, signal) => {
+    child.on("close", async (exitCode, signal) => {
       clearTimeout(timer);
+      if (descendants.length > 0) {
+        // シェルが終わっても、止めた子孫がまだ終わっていないことがある。終わるまで待ち、残れば SIGKILL で止める
+        const left = await waitForExit(descendants, KILL_GRACE_MS);
+        signalPids(left, "SIGKILL");
+        await waitForExit(left, KILL_GRACE_MS);
+      }
       clearTimeout(killTimer);
       for (const decoder of decoders) append(decoder.end());
       log.end(() => resolvePromise({ exitCode, signal, timedOut, spawnError, outputTail: output }));
@@ -490,6 +585,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   const baselineChanges: BaselineChange[] = [];
   const e2eTestChanges: E2eTestChange[] = [];
   let modes: GateModes = { check: "enforce", e2e: "enforce" };
+  let e2eRetry: E2eRetry | null = null;
 
   const finish = (failure: GateFailure | null): GateResult => {
     const finishedAt = new Date();
@@ -509,6 +605,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       evidence,
       baselineChanges,
       e2eTestChanges,
+      e2eRetry,
     };
     const result: GateResult =
       failure === null ? { ...base, ok: true, failure: null } : { ...base, ok: false, failure };
@@ -645,20 +742,16 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     ["e2e", config.e2e.commands],
   ];
   mkdirSync(join(outDir, "logs"), { recursive: true });
-  for (const [stage, list] of stages) {
-    const mode = modeOf(stage);
-    if (mode === "off") {
-      skippedStages.push(stage);
-      continue;
-    }
-    if (stage === "e2e") {
-      // setup と check が作ったファイルを証拠に数えないよう、E2E の前にも消す
-      removeEvidence(projectAbs, config);
-    }
-    const timeoutMs = options.timeoutMs?.[stage] ?? DEFAULT_COMMAND_TIMEOUT_MS;
-    let failure: GateFailure | null = null;
+  /** 1 つの段のコマンドを順に動かす。最初に落ちたものを返し、すべて通れば null。logSuffix はログの名前に足す */
+  const runCommands = async (
+    stage: CommandStage,
+    list: readonly string[],
+    timeoutMs: number,
+    logSuffix: string,
+  ): Promise<GateFailure | null> => {
     for (const [index, command] of list.entries()) {
-      const logFile = `logs/${stage}-${index + 1}.log`;
+      let failure: GateFailure | null = null;
+      const logFile = `logs/${stage}${logSuffix}-${index + 1}.log`;
       const reportFile = `logs/${stage}-${index + 1}-baseline.json`;
       const begin = Date.now();
       const exit = await executeCommand(
@@ -714,7 +807,35 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
           ...common,
         };
       }
-      if (failure !== null) break;
+      if (failure !== null) return failure;
+    }
+    return null;
+  };
+  for (const [stage, list] of stages) {
+    const mode = modeOf(stage);
+    if (mode === "off") {
+      skippedStages.push(stage);
+      continue;
+    }
+    if (stage === "e2e") {
+      // setup と check が作ったファイルを証拠に数えないよう、E2E の前にも消す
+      removeEvidence(projectAbs, config);
+    }
+    const timeoutMs = options.timeoutMs?.[stage] ?? DEFAULT_COMMAND_TIMEOUT_MS;
+    const firstIndex = commands.length;
+    let failure = await runCommands(stage, list, timeoutMs, "");
+    if (
+      stage === "e2e" &&
+      mode === "enforce" &&
+      failure !== null &&
+      (failure.kind === "command_failed" || failure.kind === "timeout")
+    ) {
+      // 同じコミットで E2E だけを 1 回やり直す。落ちた回の出力はログと e2eRetry に残す（decisions.md「M4 #149」）
+      const firstCommands = commands.splice(firstIndex);
+      removeEvidence(projectAbs, config);
+      const retried = await runCommands(stage, list, timeoutMs, "-retry");
+      e2eRetry = { firstFailure: failure, firstCommands, passed: retried === null };
+      failure = retried;
     }
     if (stage === "e2e") evidence = collectEvidence(projectAbs, outDir, config.e2e.evidence);
     if (failure !== null) {
@@ -779,6 +900,12 @@ export function formatGateFeedback(result: GateResult): string {
     `検証ゲートの「${STAGE_LABELS[failure.stage]}」で不合格になりました（${failure.kind}）。`,
     `理由: ${failure.reason}`,
   ];
+  if (result.e2eRetry !== null && !result.e2eRetry.passed) {
+    lines.push(
+      "E2E は環境の揺らぎかを見分けるため同じコミットで 1 回やり直し、2 回とも落ちました。理由と出力はやり直した回のものです。",
+      `1 回目の理由: ${result.e2eRetry.firstFailure.reason}`,
+    );
+  }
   if (failure.paths.length > 0) {
     lines.push("該当するパス:", ...failure.paths.map((path) => `- ${path}`));
   }
@@ -812,6 +939,11 @@ function fence(text: string): string {
   const longest = Math.max(2, ...[...text.matchAll(/`+/g)].map((match) => match[0].length));
   const mark = "`".repeat(longest + 1);
   return `${mark}text\n${text.replace(/\n$/, "")}\n${mark}`;
+}
+
+function commandOutcome(run: CommandRun): string {
+  if (run.timedOut) return "時間切れ";
+  return run.exitCode === 0 ? "成功" : `失敗（${run.exitCode ?? run.signal}）`;
 }
 
 function formatBytes(bytes: number): string {
@@ -867,16 +999,31 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
       "",
     );
   }
+  const retryBlock: string[] = [];
+  if (result.e2eRetry !== null) {
+    const retry = result.e2eRetry;
+    lines.push(
+      `**E2E のやり直し**：1 回目の E2E が落ちたので、同じコミットで E2E だけを 1 回やり直し、${retry.passed ? "通りました。環境の揺らぎとみなし、作業役に返していません" : "また落ちました"}（下の表はやり直した回。1 回目のログは実行記録の \`${cell(retry.firstFailure.logFile ?? "logs/")}\`）。`,
+      "",
+      `1 回目の理由: ${cell(retry.firstFailure.reason)}`,
+      "",
+    );
+    if (retry.firstFailure.outputTail !== null && retry.firstFailure.outputTail.trim() !== "") {
+      retryBlock.push(
+        "",
+        "<details><summary>1 回目の E2E の出力の末尾</summary>",
+        "",
+        fence(retry.firstFailure.outputTail),
+        "",
+        "</details>",
+      );
+    }
+  }
   if (result.commands.length > 0) {
     lines.push("| 段 | コマンド | 結果 | 時間 |", "|---|---|---|---|");
     for (const run of result.commands) {
-      const outcome = run.timedOut
-        ? "時間切れ"
-        : run.exitCode === 0
-          ? "成功"
-          : `失敗（${run.exitCode ?? run.signal}）`;
       lines.push(
-        `| ${STAGE_LABELS[run.stage]} | \`${cell(run.command)}\` | ${outcome} | ${(run.durationMs / 1000).toFixed(1)} 秒 |`,
+        `| ${STAGE_LABELS[run.stage]} | \`${cell(run.command)}\` | ${commandOutcome(run)} | ${(run.durationMs / 1000).toFixed(1)} 秒 |`,
       );
     }
     lines.push("");
@@ -898,7 +1045,12 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
           "</details>",
         ]
       : [];
-  const budget = maxChars - lines.join("\n").length - tailBlock.join("\n").length - 200;
+  const budget =
+    maxChars -
+    lines.join("\n").length -
+    tailBlock.join("\n").length -
+    retryBlock.join("\n").length -
+    200;
   if (evidenceRows.length > 0) {
     const shown: string[] = [];
     let used = 0;
@@ -915,6 +1067,6 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
       );
     }
   }
-  const text = [...lines, ...tailBlock].join("\n");
+  const text = [...lines, ...tailBlock, ...retryBlock].join("\n");
   return text.length > maxChars ? `${text.slice(0, maxChars - 20)}\n\n（以下省略）` : text;
 }

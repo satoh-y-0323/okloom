@@ -319,6 +319,15 @@ export function summarizeGate(dir: string, gate: GateResult): GateSummary {
     kind: gate.failure?.kind ?? null,
     reason: gate.failure?.reason ?? null,
     durationMs: gate.durationMs,
+    e2eRetry:
+      gate.e2eRetry === null
+        ? null
+        : {
+            passed: gate.e2eRetry.passed,
+            kind: gate.e2eRetry.firstFailure.kind,
+            reason: gate.e2eRetry.firstFailure.reason,
+            logFile: gate.e2eRetry.firstFailure.logFile,
+          },
   };
 }
 
