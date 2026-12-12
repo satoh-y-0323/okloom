@@ -11,6 +11,7 @@ import {
   type HistorySummary,
   type StrategyInput,
   summarizeHistory,
+  withStructure,
 } from "./strategy.ts";
 
 type Config = StrategyInput["config"];
@@ -336,4 +337,22 @@ test("構成と effort を組み合わせごとに数える。記録のない実
     { strategy: "記録なし", runs: 2 },
   ]);
   assert.deepEqual(countStrategies([]), []);
+});
+
+test("実際に並べた構成を記録に入れる。理由の先頭の構成の文も書き換え、ほかは変えない（M5 #168）", () => {
+  const single = choose();
+  assert.equal(single.structure, "single");
+  assert.match(single.reason, /^構成は single（Issue を 1 つずつ進める）。/);
+  const parallel = withStructure(single, "parallel", [1, 3, 4]);
+  assert.equal(parallel.structure, "parallel");
+  assert.equal(
+    parallel.reason,
+    single.reason.replace(
+      "構成は single（Issue を 1 つずつ進める）",
+      "構成は parallel（Issue #1・#3・#4 を同時に進める）",
+    ),
+  );
+  assert.deepEqual({ ...parallel, structure: "single", reason: single.reason }, single);
+  assert.equal(formatStrategy(parallel), "parallel・作業役 既定・評価役 既定");
+  assert.deepEqual(withStructure(single, "single", [1]), single);
 });

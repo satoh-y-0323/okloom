@@ -14,7 +14,8 @@
  *   どれかに当たれば、作業役と評価役の effort を high にする。ただし最近の 1 件あたりの平均費用が予算の上限の
  *   半分を超えていれば上げない。どれにも当たらなければ claude の既定（`--effort` を渡さない）
  * - 並列で進めてよいのは、プロファイルが並列を許し（waterfall でない）、大きくもリスクもないとき。構成
- *   （structure）は、Issue 単位の並列（M5 #168）で実際に並べるまで single
+ *   （structure）は、chooseStrategy では single で、run.ts がほかの Issue と実際に並べたときだけ `withStructure` で
+ *   parallel にする（M5 #168）
  * - 設定（`.okloom/config.json` の `effort`）で固定した役は、その値を優先する
  */
 import {
@@ -27,7 +28,7 @@ import {
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./github.ts";
 import type { RunRecord } from "./records.ts";
 
-/** 構成。single：Issue を 1 つずつ進める。parallel：ほかの Issue と同時に進める（M5 #168 で使う） */
+/** 構成。single：Issue を 1 つずつ進める。parallel：ほかの Issue と 1 回の okloom run の中で同時に進めた（M5 #168） */
 export const STRUCTURES = ["single", "parallel"] as const;
 export type Structure = (typeof STRUCTURES)[number];
 
@@ -268,12 +269,36 @@ export function chooseStrategy(input: StrategyInput): StrategyRecord {
     ...roles,
     signals: { criteria, bodyChars: chars, large, riskLabels, history, struggled, costCapped },
     reason: [
-      "構成は single（Issue を 1 つずつ進める）",
+      structureSentence("single", []),
       parallelText,
       selected,
       ...(fixedText.length > 0 ? [`${fixedText.join("、")}（設定を優先）`] : []),
     ].join("。"),
   };
+}
+
+/** 理由の先頭の、構成の文 */
+function structureSentence(structure: Structure, together: readonly number[]): string {
+  return structure === "single"
+    ? "構成は single（Issue を 1 つずつ進める）"
+    : `構成は parallel（Issue ${together.map((n) => `#${n}`).join("・")} を同時に進める）`;
+}
+
+/**
+ * 実際の構成を記録に入れる（M5 #168）。run.ts が、ほかの Issue と同時に進めると決めたときに parallel にする。
+ * together は同時に進める Issue の番号（この Issue を含む）。理由の先頭の構成の文も書き換える。純粋な関数
+ */
+export function withStructure(
+  strategy: StrategyRecord,
+  structure: Structure,
+  together: readonly number[],
+): StrategyRecord {
+  const before = structureSentence(strategy.structure, together);
+  const after = structureSentence(structure, together);
+  const reason = strategy.reason.startsWith(before)
+    ? `${after}${strategy.reason.slice(before.length)}`
+    : `${after}。${strategy.reason}`;
+  return { ...strategy, structure, reason };
 }
 
 /** claude の起動に渡す effort（runClaude の options に広げる）。null なら何も渡さない */

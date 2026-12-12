@@ -194,7 +194,7 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 
 判断材料：タスクの大きさ・独立性・リスク、プロセスプロファイル、過去の実行記録
 
-プロセスプロファイルは設定の `profile` から読む。Issue 単位の並列（別の Issue を並べる）をしてよいかは `allowsParallelIssues`（`packages/cli/src/config.ts`）で決め、`waterfall` ではしない（M5 #166）
+プロセスプロファイルは設定の `profile` から読む。Issue 単位の並列（別の Issue を並べる）をしてよいかは `allowsParallelIssues`（`packages/cli/src/config.ts`）で決め、`waterfall` ではしない（M5 #166）。並べる数の上限は設定の `maxParallelIssues`（既定 3。M5 #168）
 
 | 選択肢 | 向く場面 | 弱み |
 |---|---|---|
@@ -207,7 +207,12 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 - 設定（`.okloom/config.json` の `effort.worker`・`effort.evaluator`）で effort を固定でき、固定は戦略セレクタより優先する（M5 #165）
 - 最初の判定は決まったルールで決定論に行う（M5 #167。`chooseStrategy`）。大きい（完了条件が 9 個以上か、本文が 650 文字以上）・リスクがある（設定の `approval.escalateLabels` か `okloom:needs-human`・`okloom:needs-review` のラベル）・過去に詰まった（同じ Issue の前の実行が不合格の上限で人に回った、または最近の実行の 3 割以上で 2 回以上の試行が要った）のどれかに当たれば、固定していない役の effort を high にし、どれにも当たらなければ `--effort` を渡さず claude の既定にする。最近の 1 件あたりの平均費用が予算の上限の半分を超えていれば上げない。low と medium はまだ使わない
 - 過去の実行記録は、同じプロジェクトの `okloom run` の記録（環境のせいで戻した実行を除く）を 30 日以内・新しい順に 20 件まで数える。`okloom eval` では使わない（同じ事例の回どうしと新旧のハーネスを比べられるように）
-- ほかの Issue と同時に進めてよいか（`run.json` の `strategy.parallelAllowed`）は、プロファイルが並列を許し（`waterfall` でない）、大きくもリスクもないとき。構成（`structure`）は Issue 単位の並列（M5 #168）で実際に並べるまで single
+- ほかの Issue と同時に進めてよいか（`run.json` の `strategy.parallelAllowed`）は、プロファイルが並列を許し（`waterfall` でない）、大きくもリスクもないとき
+- Issue 単位の並列（M5 #168。`packages/cli/src/run.ts`）：1 回の `okloom run` が、取り込める Issue を番号の小さい順に見て、最初の Issue が同時に進めてよければ、ほかの同時に進めてよい Issue を合わせて設定の `maxParallelIssues` 件（既定 3）まで取り込み、中で並べて進める。最初の Issue が同時に進めてよくなければ、それだけを進める。並べている間、同時に進めない Issue は飛ばし、取り込み中の印を付けない（次の実行で取り込む）。1 つの Issue を複数の作業役で分担する分業はまだしない
+  - Issue ごとに worktree・ブランチ・実行記録・費用と時間の上限を分ける。作業役と ①（check）は同時に動かし、検証ゲートの ②（E2E。やり直しと証拠を集めるところまで）だけは、自動マージの中のものも含めて順番を取って 1 つずつ動かす（ポートなどの取り合いを、利用者の設定を変えずに避ける。順番は同じプロセスの中だけで効く）
+  - 統合は、自動マージの順番（`okloom/merge.lock`）で 1 件ずつ行い、後から統合する PR は最新のベースを取り込んでから ①② をやり直す（5 章）
+  - 1 件のランナーの失敗で、ほかの Issue は止めない。出力の行の頭に `[#<番号>]` を付け、最後に各 Issue の結末をまとめて出す。終了コードは、どれか 1 件でも 1 なら 1
+  - 実際に並べた実行の記録は、構成（`structure`）を `parallel` にし、理由の先頭に同時に進めた Issue を書く。並べなかった実行は `single`
 
 ## 7. 土台（すべての実行が使う）
 
