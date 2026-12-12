@@ -68,7 +68,9 @@ import {
 } from "./evaluator.ts";
 import {
   type BaselineUpdate,
+  DEFAULT_COMMAND_TIMEOUT_MS,
   type E2eTestChange,
+  executeCommand,
   formatGateFeedback,
   type GateFailureKind,
   type GateResult,
@@ -93,11 +95,13 @@ import {
   parseIssueBody,
 } from "./issue.ts";
 import { autoMerge, type MergeTiming, mergeTimingFromEnv, summarizeGate } from "./merge.ts";
+import { systemFallbackEncoding } from "./output-encoding.ts";
 import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
 import {
   consecutiveEnvironmentFailures,
   formatQuarantineComment,
   isEnvironmentFailureKind,
+  SETUP_FAILURE_KIND,
   shouldQuarantine,
 } from "./quarantine.ts";
 import { shellExecutor } from "./readiness.ts";
@@ -675,10 +679,61 @@ export function finishOf(log: RunLog, baseCommit: string, worktree: string): Fin
   };
 }
 
-/** claude が環境のせいで動けなかったときの、結末の理由 */
+/** claude か setup が環境のせいで動けなかったときの、結末の理由 */
 export function environmentFailureReason(failure: EnvironmentFailureRecord): string {
+  if (failure.role === "setup") {
+    return `作業役の起動の前の setup が落ちたので、作業役を起動しませんでした（${failure.kind}）: ${failure.reason}`;
+  }
   const role = failure.role === "worker" ? "作業役" : "評価役";
   return `${role}が環境のせいで動けませんでした（${failure.kind}）: ${failure.reason}`;
+}
+
+/** 作業役の起動の前の setup のログを置く、実行記録の置き場所の中のディレクトリ */
+export const SETUP_LOG_DIR = "setup";
+
+/**
+ * 作業役を起動する前に、設定の setup のコマンドを worktree のプロジェクトのディレクトリで順に動かす
+ * （docs/decisions.md「M4 #152」）。作業役と Stop hook の check が、依存の入った worktree で動くようにする。
+ * ログは実行記録の置き場所の `setup/setup-<n>.log` に書く。すべて通れば null、落ちたら環境の失敗を返す
+ */
+export async function runSetupBeforeWorker(options: {
+  readonly commands: readonly string[];
+  readonly workDir: string;
+  readonly runDir: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly output: Output;
+  readonly timeoutMs?: number;
+}): Promise<EnvironmentFailureRecord | null> {
+  const { commands, workDir, runDir, env, output } = options;
+  if (commands.length === 0) return null;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
+  mkdirSync(join(runDir, SETUP_LOG_DIR), { recursive: true });
+  const encoding = systemFallbackEncoding();
+  for (const [index, command] of commands.entries()) {
+    output.stdout(`作業役の起動の前に setup を動かします: ${command}\n`);
+    const logFile = `${SETUP_LOG_DIR}/setup-${index + 1}.log`;
+    const exit = await executeCommand(
+      command,
+      workDir,
+      env,
+      timeoutMs,
+      join(runDir, logFile),
+      encoding,
+    );
+    if (exit.exitCode === 0 && !exit.timedOut && exit.spawnError === null) continue;
+    const what = exit.timedOut
+      ? `時間の上限（${Math.round(timeoutMs / 1000)} 秒）を超えたので止めました`
+      : exit.spawnError !== null
+        ? `起動できませんでした（${exit.spawnError}）`
+        : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`;
+    output.stderr(`okloom: setup の ${command} が${what}\n${exit.outputTail}\n`);
+    return {
+      role: "setup",
+      kind: SETUP_FAILURE_KIND,
+      reason: `${command} が${what}（ログ: ${logFile}）`,
+    };
+  }
+  return null;
 }
 
 /** 検証に合格したときに、出口に渡すもの */
@@ -762,6 +817,16 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     if (limits !== null) log.update({ budget: { ...limits, exceeded } });
     return handOff(formatExceededHeadline(exceeded, status));
   };
+  // 作業役を起動する前に、設定の setup で依存を入れる。落ちたら作業役を起動せず、試行も使わずに環境の失敗として
+  // 戻す（docs/decisions.md「M4 #152」）。やり直しの回は、前の回のゲートが同じ worktree で setup を動かしている
+  const setupFailure = await runSetupBeforeWorker({
+    commands: config.setup,
+    workDir,
+    runDir,
+    env,
+    output,
+  });
+  if (setupFailure !== null) return returnIssue(setupFailure, baseCommit);
   for (let attempt = 1; ; attempt++) {
     const beforeWorker = stopIfExceeded();
     if (beforeWorker !== undefined) return beforeWorker;
@@ -790,6 +855,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
         projectDir,
         baseCommit,
         branch,
+        setupCommands: config.setup,
         checkCommands: config.check.commands,
         e2eCommands: config.e2e.commands,
         evidencePaths: config.e2e.evidence,

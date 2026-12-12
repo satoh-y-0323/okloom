@@ -25,7 +25,7 @@ import type { AttemptRecord, LoadedRun, RunRecord } from "./records.ts";
 
 /** 原因の大きな分け方。id は `<group>.<細目>` */
 export const CAUSE_GROUPS = [
-  /** claude が環境のせいで動けなかった（無い・未ログイン・異常終了・壊れた出力） */
+  /** claude が環境のせいで動けなかった（無い・未ログイン・異常終了・壊れた出力）か、作業役の起動の前の setup が落ちた */
   "environment",
   /** ランナー自身の失敗（git・gh の失敗、事例を始められない） */
   "runner",
@@ -105,6 +105,7 @@ export type FailureItem = {
 
 export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "runner.failed": "ランナーの失敗（git・gh・事例を始められないなど）",
+  "environment.setup_failed": "環境：作業役の起動の前の setup が落ちた",
   "budget.cost": "費用の上限に達した",
   "budget.time": "時間の上限に達した",
   "worker.no_changes": "作業役がコミットを作らなかった",
@@ -135,7 +136,11 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "unclassified.unknown": "分類できない",
 };
 
-const ROLE_LABELS: Readonly<Record<string, string>> = { worker: "作業役", evaluator: "評価役" };
+const ROLE_LABELS: Readonly<Record<string, string>> = {
+  worker: "作業役",
+  evaluator: "評価役",
+  setup: "setup",
+};
 
 /** 原因・印・申告の id を人が読む名前にする */
 export function causeLabel(id: string): string {
