@@ -181,6 +181,7 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
     issueLabels: ["okloom"],
     maxFailures: 3,
     approval: { maxChangedFiles: 10, maxChangedLines: 300 },
+    profile: "agile",
   });
   assert.deepEqual(project.configProblems, []);
 

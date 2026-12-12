@@ -250,6 +250,7 @@ test("assessProject：足りないものを準備完了の条件に照らして�
     issueLabels: ["okloom"],
     maxFailures: 3,
     approval: { maxChangedFiles: 10, maxChangedLines: 300 },
+    profile: "agile",
   });
   assert.match(report.configProblems.join("\n"), /e2e\.evidence/);
 
@@ -289,6 +290,7 @@ type HandConfig = {
   issueLabels: string[];
   maxFailures: number;
   approval: unknown;
+  profile?: string;
 };
 
 test("examples の 2 つ：すべて通ったときの案が、手で書いた設定と同じになる（違うところは理由がある）", async () => {
@@ -354,6 +356,8 @@ test("examples の 2 つ：すべて通ったときの案が、手で書いた�
     // 不合格の上限と承認判定の規則は、コマンドを動かしても決まらないので既定値を入れる（M3 #107）。手で書いた設定と同じ
     assert.equal(report.config.maxFailures, hand.maxFailures, path);
     assert.deepEqual(report.config.approval, hand.approval, path);
+    // プロファイルも決まらないので既定の agile を書く（M5 #166）。手で書いた設定は書いていない（既定の agile）
+    assert.equal(report.config.profile, hand.profile ?? "agile", path);
     // 違うところ：ラベル（example:* はこのリポジトリでサンプルを分けるためのもの）は既定の okloom だけにする
     assert.deepEqual(report.config.issueLabels, ["okloom"]);
     assert.ok(hand.issueLabels.includes("okloom"));

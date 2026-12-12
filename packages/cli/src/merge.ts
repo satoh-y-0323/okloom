@@ -542,6 +542,7 @@ async function mergeRounds(
         issueEdit: readIssueEdit(github, options.issueNumber, options.issueDigest),
         e2e,
         modes: config.modes,
+        profile: config.profile,
       });
       if (!approval.autoMerge) {
         record({ base, commit, gate: gateSummary, approval, outcome: "escalated" });

@@ -241,6 +241,50 @@ test("judgeProject：評価セットがない・報告が古いとき", () => {
   assert.match(text, /準備完了でないプロジェクトがあります。\n$/);
 });
 
+test("judgeProject：プロファイルを示す。設定がなければ agile、不正なら null で、判定には効かない（M5 #166）", () => {
+  const p = project(ran);
+  const commands = {
+    check: { commands: ["npm run lint"] },
+    e2e: { commands: ["npm run e2e"], evidence: ["test-results/"] },
+  };
+  const none = judgeProject(report([p]), p, null, evalSet, COMMIT);
+  const omitted = judgeProject(report([p]), p, config(commands), evalSet, COMMIT);
+  const agile = judgeProject(
+    report([p]),
+    p,
+    config({ ...commands, profile: "agile" }),
+    evalSet,
+    COMMIT,
+  );
+  const waterfall = judgeProject(
+    report([p]),
+    p,
+    config({ ...commands, profile: "waterfall" }),
+    evalSet,
+    COMMIT,
+  );
+  const broken = judgeProject(report([p]), p, { ok: false, reason: "壊れている" }, evalSet, COMMIT);
+  assert.deepEqual(
+    [none.profile, omitted.profile, agile.profile, waterfall.profile, broken.profile],
+    ["agile", "agile", "agile", "waterfall", null],
+  );
+  assert.deepEqual(
+    [omitted.ready, agile.ready, waterfall.ready],
+    [true, true, true],
+    "プロファイルで準備完了は変わらない",
+  );
+  const text = formatReady({
+    ready: true,
+    report: { generatedAt: "", commit: COMMIT },
+    projects: [waterfall, agile],
+  });
+  assert.match(
+    text,
+    /^ {2}プロファイル: waterfall（合格した PR も自動マージせず人に回す。Issue 単位の並列をしない）$/m,
+  );
+  assert.match(text, /^ {2}プロファイル: agile（合格した PR は承認判定の規則で自動マージする）$/m);
+});
+
 test("readProjectConfig：なければ null、壊れていれば理由", () => {
   const dir = join(workDir, "config");
   assert.equal(readProjectConfig(dir), null);

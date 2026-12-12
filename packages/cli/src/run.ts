@@ -1338,6 +1338,7 @@ export function judgePassed(input: {
     issueEdit: input.issueEdit,
     e2e,
     modes: input.config.modes,
+    profile: input.config.profile,
   });
   // hook が observe で止めなかったものは、この実行の hook の記録から読む
   const hooks = readRunRecords(dirname(input.runDir), [summary.runId]).runs[0];
