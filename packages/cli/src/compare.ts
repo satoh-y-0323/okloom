@@ -21,6 +21,8 @@
  *   採点の結果の値ではなく実行記録から数え直すので、この数え方を持たない旧のハーネスの採点も数える。判定には使わない
  * - 実行ごとの構成（単一か並列か）と effort（strategy.ts。M5 #165）を、新旧・事例ごとに組み合わせの数で並べる。
  *   理由の文と同じく実行記録（run.json）から読み直す。記録を持たない旧のハーネスの実行は「記録なし」と数える
+ * - 新旧それぞれの構成と effort の組み合わせごとの点数・費用・時間と、選んだ effort が新旧で違った事例を並べ、
+ *   選び方の規則（strategy.ts）を変えたときの違いを見られるようにする（M5 #169）。判定には使わない
  * - 本番の `okloom run` の判定・PR・マージには触れない。採点は GitHub を使わず（eval.ts）、記録は `okloom run` と
  *   別の場所（`okloom/evals/`・`okloom/compares/`）に書き、プラグインの差し替えはその起動の間だけ
  */
@@ -36,6 +38,9 @@ import {
   type EvalOutcome,
   type EvalResult,
   type EvalRunResult,
+  formatStrategySummaryLines,
+  type StrategySummary,
+  summarizeByStrategy,
 } from "./eval.ts";
 import { HarnessError, type PreparedHarness, prepareHarness } from "./harness.ts";
 import {
@@ -50,9 +55,10 @@ import { countStrategies, type StrategyCount, type StrategyRecord } from "./stra
 
 /**
  * compare.json の版。形を変えたら上げ、decisions.md に書く（2：評価役の理由の文と E2E のテストの変更の照らし合わせ
- * `reasonChecks` を足した。M4 #151。3：実行ごとの構成と effort の数 `strategies` を足した。M5 #165）
+ * `reasonChecks` を足した。M4 #151。3：実行ごとの構成と effort の数 `strategies` を足した。M5 #165。4：構成と effort
+ * の組み合わせごとの点数とコスト `byStrategy` と、選んだ effort が新旧で違った事例 `strategyChanges` を足した。M5 #169）
  */
-export const COMPARE_RESULT_VERSION = 3;
+export const COMPARE_RESULT_VERSION = 4;
 export const COMPARE_RESULT_FILE = "compare.json";
 export const COMPARE_TABLE_FILE = "compare.md";
 /** 比較を始めるときに書く計画。続けるときに読む */
@@ -99,6 +105,8 @@ export type SideSummary = {
   readonly reasonChecks: ReasonTally;
   /** 実行ごとの構成と effort の、組み合わせごとの実行の数（strategy.ts。実行記録から読み直す） */
   readonly strategies: readonly StrategyCount[];
+  /** 構成と effort の組み合わせごとの点数・費用・時間・試行（eval.ts の summarizeByStrategy。M5 #169） */
+  readonly byStrategy: readonly StrategySummary[];
 };
 
 /** 片方の、事例 1 つの点数とコスト */
@@ -155,6 +163,11 @@ export type CompareResult = {
   readonly regressions: readonly string[];
   /** 新の合った割合が旧より高い事例の ID */
   readonly improvements: readonly string[];
+  /**
+   * 選んだ構成と effort（組み合わせごとの実行の数）が新旧で違った事例の ID（M5 #169）。選び方の規則を変えた
+   * ときに、点数と費用の違いをこの事例で見る。判定には使わない
+   */
+  readonly strategyChanges: readonly string[];
   /** 差が偶然でないかの目安 */
   readonly significance: {
     /** 新の点数が旧より高いことの片側の p 値 */
@@ -189,6 +202,8 @@ claude --plugin-dir で読ませる。手元のチェックアウトや入って
 p < ${SIGNIFICANCE_LEVEL}、1 つの事例を ${MIN_REPEAT} 回以上）、採用してよいかの判定を出す。最後に決めるのは人。
 評価役の理由の文が E2E のテストの変更に触れていない判定の数も、新旧・事例ごとに並べる（実行記録から数え直すので、
 この数え方を持たない旧のハーネスでも数える。判定には使わない）。
+構成と effort（戦略セレクタが選んだもの）の組み合わせごとの点数・費用・時間と、選んだ構成と effort が新旧で
+違った事例も並べる（実行記録から読み直す。判定には使わない）。
 
 結果は、プロジェクトのリポジトリの git の共通ディレクトリの下の okloom/compares/<比較 ID>/ に、
 compare.json（版 ${COMPARE_RESULT_VERSION}）と compare.md（表）を書く。採点ごとの結果は okloom/evals/<採点 ID>/ にある。
@@ -292,7 +307,11 @@ function caseSide(runs: readonly EvalRunResult[]): CaseSide {
   };
 }
 
-function sideSummary(harness: SideHarness, results: readonly EvalResult[]): SideSummary {
+function sideSummary(
+  harness: SideHarness,
+  results: readonly EvalResult[],
+  caseIds: readonly string[],
+): SideSummary {
   const runs = results.flatMap((r) => r.runs);
   const matched = runs.filter((run) => run.matched).length;
   const costUsd = sum(runs.map(runCost));
@@ -316,7 +335,18 @@ function sideSummary(harness: SideHarness, results: readonly EvalResult[]): Side
     meanAttempts: mean(attempts),
     reasonChecks: reasonTallyOf(runs),
     strategies: countStrategies(runs.map((run) => run.strategy)),
+    byStrategy: summarizeByStrategy(runs, caseIds),
   };
+}
+
+/** 組み合わせごとの実行の数が同じか（順番は問わない） */
+function sameStrategies(a: readonly StrategyCount[], b: readonly StrategyCount[]): boolean {
+  const key = (counts: readonly StrategyCount[]): string =>
+    counts
+      .map((c) => `${c.strategy}\u0000${c.runs}`)
+      .sort()
+      .join("\n");
+  return key(a) === key(b);
 }
 
 /** 新旧それぞれの、比べるハーネス */
@@ -438,10 +468,14 @@ export function compareResults(input: {
             ),
     };
   });
-  const old = sideSummary(input.harness.old, input.results.old);
-  const next = sideSummary(input.harness.new, input.results.new);
+  const caseIds = first.cases.map((c) => c.id);
+  const old = sideSummary(input.harness.old, input.results.old, caseIds);
+  const next = sideSummary(input.harness.new, input.results.new, caseIds);
   const regressions = cases.filter((c) => c.change === "regression").map((c) => c.id);
   const improvements = cases.filter((c) => c.change === "improvement").map((c) => c.id);
+  const strategyChanges = cases
+    .filter((c) => !sameStrategies(c.old.strategies, c.new.strategies))
+    .map((c) => c.id);
   const pValueUp = fisherOneSided(old.matched, old.runs, next.matched, next.runs, "up");
   const pValueDown = fisherOneSided(old.matched, old.runs, next.matched, next.runs, "down");
   const enoughRepeat = input.repeat >= MIN_REPEAT;
@@ -461,6 +495,7 @@ export function compareResults(input: {
     cases,
     regressions,
     improvements,
+    strategyChanges,
     significance: {
       pValueUp,
       pValueDown,
@@ -563,6 +598,29 @@ export function formatCompareTable(result: CompareResult): string {
     ),
     `| 全体 | ${strategiesText(result.old.strategies)} | ${strategiesText(result.new.strategies)} |`,
   );
+  // M5 #169 で足した項目。版 3 までの compare.json にはない（--resume で終わった比較の表を出し直すとき）
+  const changed = result.cases.filter((c) => (result.strategyChanges ?? []).includes(c.id));
+  lines.push("", "## 選んだ構成と effort が新旧で違った事例（判定には使わない）", "");
+  if (changed.length === 0) {
+    lines.push("なし");
+  } else {
+    lines.push(
+      "| 事例 | 旧の構成と effort | 新の構成と effort | 旧 | 新 | 旧の 1 回あたりの費用 | 新の 1 回あたりの費用 | 旧の 1 回あたりの時間 | 新の 1 回あたりの時間 |",
+      "|---|---|---|---|---|---:|---:|---:|---:|",
+      ...changed.map(
+        (c) =>
+          `| ${cell(c.id)} | ${strategiesText(c.old.strategies)} | ${strategiesText(c.new.strategies)} | ${ratio(c.old.matched, c.old.runs)} | ${ratio(c.new.matched, c.new.runs)} | ${usd(c.old.meanCostUsd)} | ${usd(c.new.meanCostUsd)} | ${minutes(c.old.meanDurationMs)} | ${minutes(c.new.meanDurationMs)} |`,
+      ),
+    );
+  }
+  for (const s of SIDES) {
+    lines.push(
+      "",
+      `## 構成と effort ごと（${SIDE_LABELS[s]}。判定には使わない）`,
+      "",
+      ...formatStrategySummaryLines(result[s].byStrategy ?? []),
+    );
+  }
   lines.push(
     "",
     "## 評価役の理由の文と E2E のテストの変更（試行ごと。合否と判定には使わない）",

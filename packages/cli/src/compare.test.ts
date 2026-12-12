@@ -455,6 +455,99 @@ test("構成と effort を、新旧・事例ごとに組み合わせの数で並
   );
 });
 
+test("選び方の規則が違う新旧：effort ごとの点数・費用・時間と、選んだ effort が新旧で違った事例を並べる。判定は変えない（M5 #169）", () => {
+  const plain = fixedStrategy({ worker: null, evaluator: null });
+  // 新のセレクタだけが、事例 a を大きいとみなして high に上げた
+  const raised = chooseStrategy({
+    config: {
+      effort: { worker: null, evaluator: null },
+      profile: "agile",
+      approval: null,
+      budget: { maxCostUsd: 5, maxMinutes: 60 },
+    },
+    issue: {
+      body: "",
+      done: Array.from({ length: 9 }, (_, i) => `- 条件 ${i + 1}`).join("\n"),
+      labels: [],
+    },
+    history: null,
+  });
+  const withStrategy =
+    (side: Side) =>
+    (result: EvalResult): EvalResult => ({
+      ...result,
+      runs: result.runs.map((run) => ({
+        ...run,
+        strategy: side === "new" && run.caseId === "a" ? raised : plain,
+        costUsd: side === "new" && run.caseId === "a" ? 3 : run.costUsd,
+      })),
+    });
+  const result = compare(
+    {
+      old: rounds("old", 3, () => ({ a: false, b: true })).map(withStrategy("old")),
+      new: rounds("new", 3, () => ({ a: true, b: true })).map(withStrategy("new")),
+    },
+    3,
+  );
+  assert.equal(result.version, 4);
+  assert.deepEqual(result.strategyChanges, ["a"]);
+  const highKey = "single・作業役 high（セレクタ）・評価役 high（セレクタ）";
+  const plainKey = "single・作業役 既定・評価役 既定";
+  assert.deepEqual(
+    result.old.byStrategy.map((g) => [g.strategy, g.matched, g.runs, g.costUsd]),
+    [[plainKey, 3, 6, 6]],
+  );
+  assert.deepEqual(
+    result.new.byStrategy.map((g) => [g.strategy, g.matched, g.runs, g.costUsd, g.meanCostUsd]),
+    [
+      [highKey, 3, 3, 9, 3],
+      [plainKey, 3, 3, 3, 1],
+    ],
+  );
+  assert.deepEqual(
+    result.new.byStrategy.map((g) => g.cases.map((c) => c.id)),
+    [["a"], ["b"]],
+  );
+  // 判定は点数と回帰だけで決める（effort の違いは使わない）
+  const withoutStrategies = compare(
+    {
+      old: rounds("old", 3, () => ({ a: false, b: true })),
+      new: rounds("new", 3, () => ({ a: true, b: true })),
+    },
+    3,
+  );
+  assert.equal(result.verdict.decision, withoutStrategies.verdict.decision);
+  const table = formatCompareTable(result);
+  assert.match(table, /## 選んだ構成と effort が新旧で違った事例（判定には使わない）/);
+  assert.match(
+    table,
+    /\| a \| single・作業役 既定・評価役 既定 ×3 \| single・作業役 high（セレクタ）・評価役 high（セレクタ） ×3 \| 0\/3（0%） \| 3\/3（100%） \| \$1\.00 \| \$3\.00 \| 1 分 \| 1 分 \|/,
+  );
+  assert.doesNotMatch(
+    table,
+    /\| b \| single・作業役 既定・評価役 既定 ×3 \| single・作業役 既定・評価役 既定 ×3 \| 3\/3/,
+  );
+  assert.match(table, /## 構成と effort ごと（旧。判定には使わない）/);
+  assert.match(
+    table,
+    /## 構成と effort ごと（新。判定には使わない）\n\n\| 構成と effort \|[^\n]*\n\|[^\n]*\n\| single・作業役 high（セレクタ）・評価役 high（セレクタ） \| 3\/3（100%） \| \$9\.00 \| \$3\.00 \| 1 分 \| 1\.0 \|/,
+  );
+
+  // 選んだ effort が同じなら「なし」
+  const same = compare(
+    {
+      old: rounds("old", 1, () => ({ a: true })).map(withStrategy("old")),
+      new: rounds("new", 1, () => ({ a: true })).map(withStrategy("old")),
+    },
+    1,
+  );
+  assert.deepEqual(same.strategyChanges, []);
+  assert.match(
+    formatCompareTable(same),
+    /## 選んだ構成と effort が新旧で違った事例（判定には使わない）\n\nなし\n/,
+  );
+});
+
 test("構成と effort は、採点したハーネスによらず実行記録（run.json）から読み直す（M5 #165）", () => {
   const base = TRIAL_FAILURE_CASES[0]?.run;
   assert.ok(base);

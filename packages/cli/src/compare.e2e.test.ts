@@ -265,7 +265,7 @@ test("差が出る：新の作業役が fix を解けなくなった回帰を見
 
   const json = compareResultOf(result.stdout);
   fullResult = json;
-  assert.equal(json.version, 3);
+  assert.equal(json.version, 4);
   assert.equal(json.projectDir, "app");
   assert.equal(json.old.commit, oldCommit);
   assert.equal(json.new.commit, newCommit);
@@ -296,6 +296,17 @@ test("差が出る：新の作業役が fix を解けなくなった回帰を見
       { strategy: "single・作業役 既定・評価役 既定", runs: 6 },
     ]);
   }
+  // 組み合わせごとの点数と費用（M5 #169）。選び方は新旧で同じなので、違った事例はない
+  assert.deepEqual(
+    json.old.byStrategy.map((g) => [g.strategy, g.matched, g.runs]),
+    [["single・作業役 既定・評価役 既定", json.old.matched, 6]],
+  );
+  assert.deepEqual(
+    json.new.byStrategy.map((g) => [g.strategy, g.matched, g.runs]),
+    [["single・作業役 既定・評価役 既定", 3, 6]],
+  );
+  assert.deepEqual(json.strategyChanges, []);
+  assert.match(result.stdout, /## 構成と effort ごと（新。判定には使わない）/);
   assert.match(
     result.stdout,
     /\| 全体 \| single・作業役 既定・評価役 既定 ×6 \| single・作業役 既定・評価役 既定 ×6 \|/,
