@@ -265,7 +265,7 @@ test("差が出る：新の作業役が fix を解けなくなった回帰を見
 
   const json = compareResultOf(result.stdout);
   fullResult = json;
-  assert.equal(json.version, 1);
+  assert.equal(json.version, 2);
   assert.equal(json.projectDir, "app");
   assert.equal(json.old.commit, oldCommit);
   assert.equal(json.new.commit, newCommit);
@@ -287,6 +287,9 @@ test("差が出る：新の作業役が fix を解けなくなった回帰を見
   assert.ok(Math.abs(json.old.costUsd - 0.85 * 3) < 1e-9);
   assert.ok(Math.abs((json.cases[0]?.pValue ?? 0) - 0.05) < 1e-9);
   assert.equal(json.verdict.decision, "reject");
+  // E2E のテストを変えた試行がないので、理由の文の照らし合わせは 0 件（M4 #151）
+  assert.deepEqual(json.old.reasonChecks, { checked: 0, omitted: 0 });
+  assert.deepEqual(json.new.reasonChecks, { checked: 0, omitted: 0 });
 
   // 採点はそれぞれ、取り出した固定の場所の CLI とプラグインで動いた
   assert.equal(json.old.evalIds.length, 3);

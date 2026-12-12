@@ -9,6 +9,8 @@
  * - 点数は「合った回の割合」。合った回は、結末が expect と合い、checks に落ちたもの・判定できなかったものがない回。
  *   費用・時間・試行は点数に混ぜず、並べて出す。途中で止まった回（claude が動かない・ランナーの失敗）は
  *   合わなかった回に数え、件数を別に出す
+ * - E2E のテストの置き場所の中のファイルが変わった試行では、評価役の理由の文がその変更に触れていない判定を数える
+ *   （reason-check.ts。docs/decisions.md「M4 #151」）。合否と点数には使わない
  * - 置き場所は `<git の共通ディレクトリ>/okloom/evals/<採点 ID>/`。`result.json`（版は EVAL_RESULT_VERSION。形はこのファイルの
  *   EvalResult）と `result.md`（人が読む表）、`runs/<実行 ID>/` に実行ごとの run.json と記録（hook の記録も同じ場所）。
  *   始めに `process.json`（liveness.ts。PID・ホスト名・開始時刻）を書き、`okloom clean` が途中で止まった採点の
@@ -36,6 +38,13 @@ import { describeRunningHarness, type RunningHarness } from "./harness.ts";
 import { type IssueSections, parseIssueBody } from "./issue.ts";
 import { writeProcessMark } from "./liveness.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
+import {
+  REASON_CHECK_NOTE,
+  type ReasonCheck,
+  type ReasonTally,
+  reasonChecksOf,
+  tallyReasonChecks,
+} from "./reason-check.ts";
 import {
   evalRunsDirOf,
   evalsDirOf,
@@ -136,6 +145,11 @@ export type EvalRunResult = {
    * 試行ごとの、作業役と評価役のトレースの検査の結果（trace-inspection.ts。版 2 で足した項目）。合否には使わない
    */
   readonly inspections: readonly AttemptInspection[];
+  /**
+   * 試行ごとの、評価役の理由の文と E2E のテストの変更の照らし合わせ（reason-check.ts。M4 #151 で版 3 のまま
+   * 足した項目。足す前の結果にはない）。E2E のテストが変わり、評価役が判定を返した試行だけが入る。合否には使わない
+   */
+  readonly reasonChecks?: readonly ReasonCheck[];
   /** 最後のコミット。worktree を作れなければ null */
   readonly headCommit: string | null;
 };
@@ -203,6 +217,11 @@ export type EvalResult = {
    * 版 2 で足した項目）
    */
   readonly inspections: readonly InspectionTally[];
+  /**
+   * 評価役の理由の文と E2E のテストの変更の照らし合わせを、すべての試行で数えたもの（reason-check.ts の
+   * tallyReasonChecks。M4 #151 で版 3 のまま足した項目。足す前の結果にはない）
+   */
+  readonly reasonChecks?: ReasonTally;
   /** 実行ごと（動かした順） */
   readonly runs: readonly EvalRunResult[];
 };
@@ -217,6 +236,10 @@ export const EVAL_HELP = `使い方: okloom eval [オプション]
 （command・unchanged は決定論、criterion は検証に合格したときに評価役が判定）が通るか、費用・時間・
 試行の回数、実行記録（run.json）の場所を記録する。点数は「結末が合い、checks に落ちたものがない回」の
 割合。途中で止まった回は合わなかった回に数える。
+
+E2E のテストの置き場所（設定の e2e.tests）の中のファイルが変わった試行では、評価役の理由の文（完了条件ごとの
+理由・指摘・まとめ）のどれもが、そのファイルにも E2E のテストの変更にも触れていない判定を数える（決定論。
+合否には使わない。「差分は ○○ だけ」のような書き方の誤りは、ほかの文で触れていれば数えないので一部しか拾えない）。
 
 結果は git の共通ディレクトリの下の okloom/evals/<採点 ID>/ に、result.json（版 ${EVAL_RESULT_VERSION}）と
 result.md（表）を書き、実行ごとの記録を runs/<実行 ID>/ に置く。
@@ -369,6 +392,7 @@ export function summarizeEval(input: {
     byTag,
     cases,
     inspections: tallyInspections(runs.flatMap((run) => run.inspections)),
+    reasonChecks: tallyReasonChecks(runs.flatMap((run) => run.reasonChecks ?? [])),
     runs,
   };
 }
@@ -432,6 +456,16 @@ export function formatEvalTable(result: EvalResult): string {
       lines.push(`| ${t.role} | ${t.id} | ${t.pass} | ${t.fail} | ${t.notApplicable} |`);
     }
   }
+  const reasonChecks = result.reasonChecks;
+  if (reasonChecks !== undefined && reasonChecks.checked > 0) {
+    lines.push(
+      "",
+      "## 評価役の理由の文と E2E のテストの変更（試行ごと）",
+      "",
+      `- 理由の文が E2E のテストの変更に触れていない判定: ${reasonChecks.omitted}/${reasonChecks.checked}`,
+      `- 数え方: ${REASON_CHECK_NOTE}`,
+    );
+  }
   lines.push("", "## 実行ごと", "");
   for (const run of result.runs) {
     const approval =
@@ -450,6 +484,11 @@ export function formatEvalTable(result: EvalResult): string {
     for (const inspection of run.inspections.filter((i) => i.status === "fail")) {
       lines.push(
         `  - トレースの検査（${inspection.attempt} 回目の${inspection.role}）${inspection.id}: ${cell(inspection.detail)}`,
+      );
+    }
+    for (const check of (run.reasonChecks ?? []).filter((c) => c.status === "omitted")) {
+      lines.push(
+        `  - 評価役の理由の文（${check.attempt} 回目）: E2E のテストの変更（${check.paths.map(cell).join("、")}）に触れていない`,
       );
     }
     lines.push(`  - 実行記録: ${run.runRecord ?? run.runDir}`);
@@ -749,6 +788,7 @@ function abortedRun(
     durationMs: 0,
     attempts: 0,
     inspections: [],
+    reasonChecks: [],
     headCommit: null,
   };
 }
@@ -966,6 +1006,7 @@ async function runCase(
     inspections: record.attempts.flatMap((a) =>
       a.inspections.map((inspection) => ({ attempt: a.attempt, ...inspection })),
     ),
+    reasonChecks: reasonChecksOf(runDir, record.attempts),
     headCommit,
   };
   output.stdout(

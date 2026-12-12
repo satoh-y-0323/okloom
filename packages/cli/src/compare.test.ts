@@ -17,10 +17,12 @@ import {
   readComparePlan,
   roundDirOf,
   type Side,
+  withReasonChecks,
 } from "./compare.ts";
 import { EVAL_RESULT_FILE, type EvalResult, type EvalRunResult, summarizeEval } from "./eval.ts";
 import type { EvalCase } from "./eval-set.ts";
 import type { PreparedHarness } from "./harness.ts";
+import type { ReasonCheck } from "./reason-check.ts";
 
 const root = mkdtempSync(join(tmpdir(), "okloom-compare-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -346,4 +348,63 @@ test("比較の計画：形を確かめ、順番が回数から決まるもの�
   assert.throws(() => readComparePlan(dir), /を読めません/);
   writeFileSync(join(dir, "plan.json"), JSON.stringify(plan));
   assert.deepEqual(readComparePlan(dir), plan);
+});
+
+test("評価役の理由の文の照らし合わせを、新旧・事例ごとに数えて並べる。判定には使わない（M4 #151）", () => {
+  const omitted = { attempt: 1, status: "omitted" as const, paths: ["e2e/a.spec.ts"] };
+  const mentioned = { ...omitted, status: "mentioned" as const };
+  const withChecks = (result: EvalResult, checks: readonly ReasonCheck[]): EvalResult => ({
+    ...result,
+    runs: result.runs.map((run) => (run.caseId === "a" ? { ...run, reasonChecks: checks } : run)),
+  });
+  const result = compare(
+    {
+      old: rounds("old", 3, () => ({ a: true, b: true })).map((r, i) =>
+        withChecks(r, [i === 0 ? mentioned : omitted]),
+      ),
+      new: rounds("new", 3, () => ({ a: true, b: true })).map((r, i) =>
+        withChecks(r, [i === 0 ? omitted : mentioned]),
+      ),
+    },
+    3,
+  );
+  assert.deepEqual(result.old.reasonChecks, { checked: 3, omitted: 2 });
+  assert.deepEqual(result.new.reasonChecks, { checked: 3, omitted: 1 });
+  const caseA = result.cases.find((c) => c.id === "a");
+  assert.deepEqual(caseA?.old.reasonChecks, { checked: 3, omitted: 2 });
+  assert.deepEqual(result.cases.find((c) => c.id === "b")?.new.reasonChecks, {
+    checked: 0,
+    omitted: 0,
+  });
+  assert.equal(result.verdict.decision, "inconclusive");
+  const table = formatCompareTable(result);
+  assert.match(table, /\| a \| 2\/3 \| 1\/3 \|/);
+  assert.match(table, /\| 全体 \| 2\/3 \| 1\/3 \|/);
+  assert.doesNotMatch(table, /\| b \| 0\/0/);
+  assert.match(table, /一部しか拾えない/);
+  assert.match(
+    formatCompareTable(
+      compare(
+        { old: rounds("old", 1, () => ({ a: true })), new: rounds("new", 1, () => ({ a: true })) },
+        1,
+      ),
+    ),
+    /E2E のテストを変えて評価役が判定した試行はありません/,
+  );
+});
+
+test("理由の文の照らし合わせは、採点したハーネスによらず実行記録から数え直す", () => {
+  const result = evalResult("old", 1, { a: true });
+  const stale = {
+    ...result,
+    runs: result.runs.map((run) => ({
+      ...run,
+      runDir: join(root, "no-run"),
+      reasonChecks: [{ attempt: 1, status: "omitted" as const, paths: ["x"] }],
+    })),
+  };
+  assert.deepEqual(
+    withReasonChecks(stale).runs.map((run) => run.reasonChecks),
+    [[]],
+  );
 });
