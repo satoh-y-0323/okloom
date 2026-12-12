@@ -201,7 +201,14 @@ test("合格：テストを動かし直しても書き換えにならず、判�
   assert.equal(option(call.args, "--add-dir"), gate.outDir);
   assert.match(option(call.args, "--json-schema") ?? "", /"criteria"/);
   // hook（Stop・PreToolUse）が作業役と見なす環境変数は渡さない
-  assert.deepEqual(Object.keys(call.env).sort(), ["OKLOOM_CLAUDE"]);
+  // OKLOOM_HOME と OKLOOM_NPM_REGISTRY はテストの環境（scripts/test-env.ts）から受け継いだもので、hook 用ではない
+  const testEnv = new Set(["OKLOOM_HOME", "OKLOOM_NPM_REGISTRY"]);
+  assert.deepEqual(
+    Object.keys(call.env)
+      .filter((key) => !testEnv.has(key))
+      .sort(),
+    ["OKLOOM_CLAUDE"],
+  );
 
   // プロンプト：完了条件・Issue・差分・ゲートの結果だけ
   assert.ok(call.prompt.includes('"criterion": "E2E の証拠に value=ok が残る"'));

@@ -1,0 +1,24 @@
+/**
+ * テストと CI で、ビルドした CLI が npm のレジストリに問い合わせないようにする（docs/decisions.md「#155」）。
+ * `node --test --import ./scripts/test-env.ts …` の形で読み込む（`npm test`・`npm run e2e`・CI のサンプルのジョブ）。
+ *
+ * - `OKLOOM_NPM_REGISTRY` を空の一時ディレクトリの `file:` の URL にする。CLI は自分の版を「未公開」と見分けて黙って続ける
+ * - 結果を覚える場所（Okloom のホーム `OKLOOM_HOME` の下）を、決まっていなければ同じ一時ディレクトリの下にして、
+ *   利用者の `~/.okloom` に書かない
+ *
+ * テストのファイルと、そこから起動する CLI は環境変数を受け継ぐ。すでに決まっていれば（テストが起動した子のプロセス・
+ * 自分で決めて動かした人）変えない。確かめそのものを試すテスト（`version-check*.test.ts`）は、自分で決めた値を渡す。
+ */
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+if (process.env.OKLOOM_NPM_REGISTRY === undefined || process.env.OKLOOM_NPM_REGISTRY === "") {
+  const dir = mkdtempSync(join(tmpdir(), "okloom-test-registry-"));
+  process.env.OKLOOM_NPM_REGISTRY = pathToFileURL(join(dir, "registry")).href;
+  if (process.env.OKLOOM_HOME === undefined || process.env.OKLOOM_HOME === "") {
+    process.env.OKLOOM_HOME = join(dir, "home");
+  }
+  process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+}

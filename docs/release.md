@@ -117,6 +117,15 @@ Okloom の npm の CLI（パッケージ `okloom`）と Claude Code プラグイ
    npm view okloom@0.1.2 deprecated
    ```
 
+### 利用者の CLI が脆弱性のある版を知る仕組み
+
+`npm deprecate` の警告は入れるときにしか出ない。すでに入れて無人で動かしている利用者には、CLI が起動のたびに npm のレジストリで自分の版の deprecate の文を読んで知らせる（`packages/cli/src/version-check.ts`。決めたことは `docs/decisions.md`「#155」）。
+
+- 文が `Security vulnerability` で始まれば脆弱性のある版とみなし、文から上げる先の版とアドバイザリーの URL を読んで示す。文の形の正本は `packages/cli/src/deprecation.ts` で、`npm run deprecate` もそれで文を組み立てる。手で `npm deprecate` を動かさず、上の手順で付ける
+- 当たると、書き換える操作（`okloom run`・`retry`・`init --run` など）は止まり、読むだけの操作（`metrics` など）は警告して続く
+- 読むだけの操作は、確かめた結果を 1 日（利用者の `~/.okloom/cache/version-check.json`）覚えて問い合わせない。書き換える操作は毎回問い合わせるので、付けた後の次の起動から止まる
+- 付けたら、当たる版で `okloom --version` を動かし、警告が出ることを確かめる（直した版では出ない）
+
 ### 付けた deprecate を取り消す
 
 範囲を間違えたとき（直した版や、影響しない版にまで付けた）や、アドバイザリーを取り下げたときに取り消す。`npm undeprecate` を動かす。
@@ -142,6 +151,7 @@ npm run deprecate -- --undo --range "<0.1.3" --execute
 | `npm run deprecate -- --range "<0.1.3" --fixed 0.1.3 --advisory <URL>` | 上の例の文（267 文字）と `npm deprecate 'okloom@<0.1.3' '…'` を出し、npm には何も送らない |
 | `npm run deprecate -- --undo --range "<0.1.3"` | `npm undeprecate 'okloom@<0.1.3'` を出す |
 | 直した版が範囲に入る・URL の形が違う入力 | 理由を出して止まる |
+| #155：ビルドした CLI（0.0.0）の `okloom --version` を本物のレジストリに向けて動かす | レジストリが 404 を返し「未公開」として何も出さずに続く（約 0.3 秒）。`~/.okloom/cache/version-check.json` に結果を覚える |
 | `--execute` の動き | `scripts/deprecate.test.ts` で、偽の npm に対して、直した版が未公開なら `npm deprecate` を動かさず、公開済みなら動かし、取り消しは `npm undeprecate` を動かすことを確かめる |
 
 GitHub Actions の Release の workflow は、main に入るまで手で動かせない。マージした後に Actions から手で動かし（公開しない通し）、check と `npm publish --dry-run` が通ることを確かめる。

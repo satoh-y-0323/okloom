@@ -75,7 +75,7 @@ jobs:
         run: |
           npm ci
           npm run build
-          node --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
+          node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
 
   example-cli-py:
     name: examples/cli-py (check, E2E)
@@ -120,4 +120,4 @@ jobs:
         run: |
           npm ci
           npm run build
-          node --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
+          node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
