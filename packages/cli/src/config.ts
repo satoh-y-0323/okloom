@@ -13,6 +13,9 @@ export const CONFIG_FILE = ".okloom/config.json";
 /** 不合格の上限回数の既定値。 */
 export const DEFAULT_MAX_FAILURES = 3;
 
+/** 1 回の okloom run で同時に進める Issue の数の上限の既定値（decisions.md「M5 #168」）。 */
+export const DEFAULT_MAX_PARALLEL_ISSUES = 3;
+
 /** Issue 1 件あたりの費用の上限（USD）の既定値。 */
 export const DEFAULT_MAX_COST_USD = 5;
 
@@ -113,6 +116,11 @@ export type OkloomConfig = {
   readonly approval: ApprovalRules | null;
   /** プロセスプロファイル。書かなければ agile。 */
   readonly profile: ProcessProfile;
+  /**
+   * 1 回の okloom run で同時に進める Issue の数の上限（decisions.md「M5 #168」）。書かなければ
+   * DEFAULT_MAX_PARALLEL_ISSUES。1 なら並べない。プロファイルが waterfall なら、この値に関係なく並べない
+   */
+  readonly maxParallelIssues: number;
   /** Issue 1 件あたりの費用と時間の上限。書かなければ既定値。 */
   readonly budget: BudgetLimits;
   /** 検証の段と hook のモード。書かなかったものは enforce。 */
@@ -171,6 +179,7 @@ const KNOWN_KEYS = [
   "maxFailures",
   "approval",
   "profile",
+  "maxParallelIssues",
   "budget",
   "modes",
   "effort",
@@ -320,6 +329,11 @@ export function validateConfig(value: unknown): ValidationResult {
   }
   const approval = value.approval === undefined ? null : approvalOf(value.approval, problems);
   const profile = profileOf(value.profile, problems);
+  let maxParallelIssues = DEFAULT_MAX_PARALLEL_ISSUES;
+  if (value.maxParallelIssues !== undefined) {
+    maxParallelIssues =
+      positiveInteger(value.maxParallelIssues, "maxParallelIssues", problems) ?? maxParallelIssues;
+  }
   const budget = budgetOf(value.budget, problems);
   const modes = modesOf(value.modes, problems);
   const effort = effortOf(value.effort, problems);
@@ -340,6 +354,7 @@ export function validateConfig(value: unknown): ValidationResult {
       maxFailures,
       approval,
       profile,
+      maxParallelIssues,
       budget,
       modes,
       effort,

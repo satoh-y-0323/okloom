@@ -1,5 +1,8 @@
 /**
- * `okloom run`：ラベルの付いた Issue を 1 件取り込み、作業役に実装させ、検証に合格したら PR を作る。
+ * `okloom run`：ラベルの付いた Issue を取り込み、作業役に実装させ、検証に合格したら PR を作る。
+ * ほかの Issue と同時に進めてよい Issue（戦略セレクタの parallelAllowed）は、設定の maxParallelIssues 件まで
+ * 1 回の実行の中で並べて進める（decisions.md「M5 #168」）。Issue ごとに worktree・ブランチ・実行記録・
+ * 費用と時間の上限を分け、作業役と ① は同時に、② E2E は順番を取って 1 つずつ、統合は自動マージの順番で 1 件ずつ行う
  *
  * 1. リモートのベースブランチを fetch し、ベースのコミットを確定する。設定はそのコミットから読む
  * 2. 設定のラベルがすべて付いた、開いている Issue を番号の小さい順に見る。取り込み中・人に回した
@@ -68,8 +71,10 @@ import {
 } from "./evaluator.ts";
 import {
   type BaselineUpdate,
+  createE2eTurn,
   DEFAULT_COMMAND_TIMEOUT_MS,
   type E2eTestChange,
+  type E2eTurn,
   executeCommand,
   formatGateFeedback,
   type GateFailureKind,
@@ -131,6 +136,7 @@ import {
   formatStrategy,
   type StrategyRecord,
   summarizeHistory,
+  withStructure,
 } from "./strategy.ts";
 import type { Trace } from "./trace.ts";
 import { evidenceUpdatedSince, type InspectionResult, inspectTrace } from "./trace-inspection.ts";
@@ -172,8 +178,11 @@ const GATE_UNFIXABLE: ReadonlySet<GateFailureKind> = new Set(["config_invalid", 
 
 export const RUN_HELP = `使い方: okloom run [オプション]
 
-設定（.okloom/config.json）のラベルがすべて付いた Issue を 1 件取り込み、worktree で作業役に
-実装させる。検証（①型・lint・テスト ②E2E ③評価役）に合格したら push して PR を作る。
+設定（.okloom/config.json）のラベルがすべて付いた Issue を取り込み、worktree で作業役に
+実装させる。ほかの Issue と同時に進めてよい Issue（大きくもリスクもない。プロファイルが waterfall
+なら並べない）は、設定の maxParallelIssues 件（既定 3）まで、Issue ごとの worktree で同時に進める。
+同時に動く検証ゲートの E2E は 1 つずつ動かし、最後に各 Issue の結末をまとめて出す。
+検証（①型・lint・テスト ②E2E ③評価役）に合格したら push して PR を作る。
 題名か本文を書き込み権限のない人が書いた Issue は、ラベルが付いていても取り込まず、理由を
 コメントして ${LABEL_NEEDS_HUMAN} を付ける。
 PR には承認判定（設定の approval の規則で、自動マージしてよいか人に回すか）を載せ、人に回す
@@ -195,7 +204,7 @@ PR の本文（と自動マージのコミット）には、検証の記録（Ok
 
 終了コード: 0 = PR を作った（マージした・人に回した PR を含む）、または取り込む Issue がない。
             1 = Issue を人に回した・戻した・隔離した、マージ後のベースブランチの検証で落ちた、
-                または失敗した
+                または失敗した。同時に進めたときは、1 件でも 1 なら 1
 
 オプション:
   --project <dir>  リポジトリのルートからのプロジェクトのディレクトリ（既定: いまのディレクトリ）
@@ -340,28 +349,45 @@ type Picked = {
 };
 
 /**
- * Issue を選んで取り込み中の印を付ける。書き込み権限のない人が書いた Issue と、見出しの足りない
- * Issue は人に回す。返す Issue の題名と本文は、権限を確かめたときに読んだもの
+ * 取り込む Issue を選び、取り込み中の印を付ける（decisions.md「M5 #168」）。番号の小さい順に見て、最初に受け付けた
+ * Issue がほかの Issue と同時に進めてよくなければ（戦略セレクタの parallelAllowed。waterfall なら常に）それだけを
+ * 返す。同時に進めてよければ、ほかの同時に進めてよい Issue を、合わせて設定の maxParallelIssues 件まで足す。
+ * 同時に進めない Issue はそのあいだ飛ばし、取り込み中の印を付けない（次の実行で取り込む）。書き込み権限のない人が
+ * 書いた Issue と、見出しの足りない Issue は人に回す。返す Issue の題名と本文は、権限を確かめたときに読んだもの
  */
-function pickIssue(github: GitHub, config: OkloomConfig, output: Output): Picked | undefined {
+function pickIssues(
+  github: GitHub,
+  config: OkloomConfig,
+  output: Output,
+  choose: (picked: Picked) => StrategyRecord,
+): Chosen[] {
   const issues = github.listOpenIssues(config.issueLabels);
   const heads = issues.length === 0 ? [] : github.listOpenPullRequestHeads();
   const candidates = issues.filter((issue) => isPickable(issue, heads));
-  if (candidates.length === 0) {
-    return undefined;
-  }
+  if (candidates.length === 0) return [];
   github.ensureLabels();
   const permissions = new Map<string, Permission>();
+  const chosen: Chosen[] = [];
   for (const listed of candidates) {
     const picked = admitIssue(github, listed, permissions, output);
-    if (picked !== undefined) return picked;
+    if (picked === undefined) continue;
+    const strategy = choose(picked);
+    if (chosen.length > 0 && strategy.parallelAllowed !== true) {
+      output.stdout(
+        `Issue #${picked.issue.number} はほかの Issue と同時に進めないので、今回は取り込みません（${strategy.reason}）\n`,
+      );
+      continue;
+    }
+    github.editLabels(picked.issue.number, { add: [LABEL_IN_PROGRESS] });
+    chosen.push({ picked, strategy });
+    if (strategy.parallelAllowed !== true || chosen.length >= config.maxParallelIssues) break;
   }
-  return undefined;
+  return chosen;
 }
 
 /**
- * 1 件の Issue を受け付けるかを決め、受け付けたら取り込み中の印を付ける。閉じている Issue は飛ばし、
- * 書き込み権限のない人が書いた Issue と、見出しの足りない Issue は人に回す
+ * 1 件の Issue を受け付けるかを決める。閉じている Issue は飛ばし、書き込み権限のない人が書いた Issue と、
+ * 見出しの足りない Issue は人に回す。取り込み中の印は、取り込むと決めた呼ぶ側が付ける
  */
 function admitIssue(
   github: GitHub,
@@ -391,7 +417,6 @@ function admitIssue(
     );
     return undefined;
   }
-  github.editLabels(issue.number, { add: [LABEL_IN_PROGRESS] });
   return { issue, sections: parsed.sections, digest: issueDigest(content) };
 }
 
@@ -436,7 +461,9 @@ function pickRetryIssue(
     new Map(),
     output,
   );
-  return admitted === undefined ? undefined : { ...admitted, removedLabels: stale };
+  if (admitted === undefined) return undefined;
+  github.editLabels(number, { add: [LABEL_IN_PROGRESS] });
+  return { ...admitted, removedLabels: stale };
 }
 
 async function execute(
@@ -495,12 +522,30 @@ async function execute(
   });
 
   const github = new GitHub({ cwd: repoRoot, repo: options.repo, env });
+  const runsDir = runsDirOf(repoRoot);
+  // 構成と effort（戦略セレクタ。docs/decisions.md「M5 #165」「M5 #167」）。過去の実行記録は、同じリポジトリの
+  // okloom run の記録から集計する（この実行の run.json はまだない）
+  const choose = (picked: Picked): StrategyRecord => {
+    // セレクタのリスクの材料には、やり直しで外した人に回した印も入れる
+    const labels = [...new Set([...picked.issue.labels, ...(picked.removedLabels ?? [])])];
+    return chooseStrategy({
+      config,
+      issue: { body: picked.issue.body, done: picked.sections.done, labels },
+      history: summarizeHistory(
+        readRunRecords(runsDir).runs.map((loaded) => loaded.run),
+        { projectDir, issueNumber: picked.issue.number, now: new Date() },
+      ),
+    });
+  };
   const { retry } = options;
-  const picked =
-    retry === undefined
-      ? pickIssue(github, config, output)
-      : pickRetryIssue(github, config, retry, output);
-  if (picked === undefined) {
+  let chosen: Chosen[];
+  if (retry === undefined) {
+    chosen = pickIssues(github, config, output, choose);
+  } else {
+    const picked = pickRetryIssue(github, config, retry, output);
+    chosen = picked === undefined ? [] : [{ picked, strategy: choose(picked) }];
+  }
+  if (chosen.length === 0) {
     if (retry !== undefined) {
       output.stderr(`Issue #${retry.issueNumber} を取り込めませんでした\n`);
       return 1;
@@ -508,9 +553,152 @@ async function execute(
     output.stdout(`取り込む Issue はありません（ラベル: ${config.issueLabels.join(", ")}）\n`);
     return 0;
   }
+  const shared: SharedRun = {
+    options,
+    env,
+    repoRoot,
+    projectDir,
+    baseBranch,
+    baseCommit,
+    config,
+    readiness,
+    stackNotes,
+    github,
+    timing,
+  };
+  const [only] = chosen;
+  if (chosen.length === 1 && only !== undefined) {
+    return (await runIssue(shared, only, output)).exitCode;
+  }
+
+  // Issue 単位の並列（docs/decisions.md「M5 #168」）。Issue ごとに worktree・ブランチ・実行記録・費用の上限を分け、
+  // 作業役と ① は同時に動かす。② E2E は順番を取って 1 つずつ動かし、統合は自動マージの順番（merge.lock）で 1 件ずつ
+  const numbers = chosen.map((c) => c.picked.issue.number);
+  output.stdout(
+    `${chosen.length} 件の Issue（${numbers.map((n) => `#${n}`).join("・")}）を同時に進めます（上限 ${config.maxParallelIssues} 件）\n`,
+  );
+  const parallel: SharedRun = { ...shared, e2eTurn: createE2eTurn() };
+  const settled = await Promise.allSettled(
+    chosen.map((c) =>
+      runIssue(
+        parallel,
+        { ...c, strategy: withStructure(c.strategy, "parallel", numbers) },
+        prefixedOutput(output, `[#${c.picked.issue.number}] `),
+      ),
+    ),
+  );
+  let exitCode = 0;
+  let unexpected: unknown;
+  const lines: string[] = [];
+  for (const [index, result] of settled.entries()) {
+    const number = numbers[index] ?? 0;
+    if (result.status === "fulfilled") {
+      lines.push(formatIssueOutcome(number, result.value.record, result.value.exitCode));
+      if (result.value.exitCode !== 0) exitCode = 1;
+      continue;
+    }
+    // 1 件のランナーの失敗で、ほかの Issue は止めない。終わってからまとめて出す
+    exitCode = 1;
+    const error = result.reason;
+    const message = error instanceof Error ? error.message : String(error);
+    output.stderr(`okloom run: [#${number}] ${message}\n`);
+    lines.push(`Issue #${number}: 失敗しました（${message.split("\n")[0]}）`);
+    if (!isRunnerError(error) && unexpected === undefined) unexpected = error;
+  }
+  output.stdout(`各 Issue の結末:\n${lines.map((line) => `  ${line}\n`).join("")}`);
+  if (unexpected !== undefined) throw unexpected;
+  return exitCode;
+}
+
+/** 取り込んだ Issue と、その構成と effort */
+type Chosen = { readonly picked: Picked; readonly strategy: StrategyRecord };
+
+/** 1 回の okloom run の中で、Issue ごとの実行が共有するもの */
+type SharedRun = {
+  readonly options: RunOptions;
+  readonly env: NodeJS.ProcessEnv;
+  readonly repoRoot: string;
+  readonly projectDir: string;
+  readonly baseBranch: string;
+  readonly baseCommit: string;
+  readonly config: OkloomConfig;
+  readonly readiness: RunRecord["readiness"];
+  readonly stackNotes: ReturnType<typeof stackNotesAtRef>;
+  readonly github: GitHub;
+  readonly timing: MergeTiming;
+  /** 同時に動く検証ゲートの E2E の順番。並べないときは undefined */
+  readonly e2eTurn?: E2eTurn | undefined;
+};
+
+/** Issue 1 件の実行の結果。record は実行記録を作る前に失敗したら null */
+type IssueRunResult = { readonly exitCode: number; readonly record: RunRecord | null };
+
+/** ランナーが利用者に理由を示して止まる失敗（git・gh・設定）か */
+function isRunnerError(error: unknown): boolean {
+  return error instanceof RunError || error instanceof GitHubError || error instanceof ConfigError;
+}
+
+/** 行の頭に prefix を付けて出す Output（並べた Issue の出力を見分ける） */
+export function prefixedOutput(output: Output, prefix: string): Output {
+  const wrap = (write: (text: string) => void): ((text: string) => void) => {
+    let atLineStart = true;
+    return (text) => {
+      if (text === "") return;
+      const body = text.replace(/\n(?!$)/g, `\n${prefix}`);
+      write(`${atLineStart ? prefix : ""}${body}`);
+      atLineStart = text.endsWith("\n");
+    };
+  };
+  return { stdout: wrap(output.stdout), stderr: wrap(output.stderr) };
+}
+
+/** 並べた Issue 1 件の結末の 1 行（実行記録から） */
+export function formatIssueOutcome(
+  number: number,
+  record: RunRecord | null,
+  exitCode: number,
+): string {
+  const tail = ` → 終了コード ${exitCode}`;
+  if (record === null) return `Issue #${number}: 実行記録を作る前に止まりました${tail}`;
+  const where = `（実行 ID ${record.runId}）`;
+  switch (record.status) {
+    case "pr_created": {
+      const merge = record.merge;
+      const what =
+        merge === null
+          ? "PR を作りました"
+          : merge.status === "merged"
+            ? "PR をマージしました"
+            : merge.status === "base_failed"
+              ? "PR をマージしましたが、マージ後のベースブランチの検証で落ちました"
+              : merge.status === "needs_review"
+                ? "PR を作り、自動マージせずに人に回しました"
+                : "PR を作りました（人が自動マージを止めました）";
+      return `Issue #${number}: ${what}: ${record.pullRequest ?? ""}${where}${tail}`;
+    }
+    case "needs_human":
+      return `Issue #${number}: 人に回しました${where}${tail}`;
+    case "returned":
+      return `Issue #${number}: ${record.quarantined ? "隔離しました" : "取り込む前に戻しました"}${where}${tail}`;
+    default:
+      return `Issue #${number}: 失敗しました（${record.reason ?? record.status}）${where}${tail}`;
+  }
+}
+
+/**
+ * 取り込んだ Issue 1 件を、worktree を作って作業役 → 検証 → PR → 自動マージまで進める。並べるときは Issue ごとに
+ * 呼び、worktree・ブランチ・実行記録・費用と時間の上限はそれぞれで持つ
+ */
+async function runIssue(
+  shared: SharedRun,
+  chosen: Chosen,
+  output: Output,
+): Promise<IssueRunResult> {
+  const { options, env, repoRoot, projectDir, baseCommit, config, github } = shared;
+  const { picked, strategy } = chosen;
   const { issue, sections, digest } = picked;
-  // セレクタのリスクの材料には、やり直しで外した人に回した印も入れる
-  const strategyLabels = [...new Set([...issue.labels, ...(picked.removedLabels ?? [])])];
+  const { retry } = options;
+  const { stackNotes } = shared;
 
   const runId = newRunId();
   const stateDir = repoStateDir(env, repoRoot);
@@ -531,24 +719,13 @@ async function execute(
   output.stdout(
     `worktree: ${worktree}\nブランチ: ${branch}\nスタックの注意点: ${stackNotes.reason}\n`,
   );
-
-  // 構成と effort（戦略セレクタ。docs/decisions.md「M5 #165」「M5 #167」）。過去の実行記録は、同じリポジトリの
-  // okloom run の記録から集計する（この実行の run.json はまだない）
-  const strategy = chooseStrategy({
-    config,
-    issue: { body: issue.body, done: sections.done, labels: strategyLabels },
-    history: summarizeHistory(
-      readRunRecords(dirname(runDir)).runs.map((loaded) => loaded.run),
-      { projectDir, issueNumber: issue.number, now: new Date() },
-    ),
-  });
   output.stdout(`構成と effort: ${formatStrategy(strategy)}（${strategy.reason}）\n`);
   const log = new RunLog(runDir, {
     version: RUN_RECORD_VERSION,
     runId,
     repoRoot,
     projectDir,
-    base: { branch: baseBranch, commit: baseCommit },
+    base: { branch: shared.baseBranch, commit: baseCommit },
     issue: { number: issue.number, title: issue.title, url: issue.url },
     branch,
     worktree,
@@ -573,7 +750,7 @@ async function execute(
     retryOf: retry?.runId ?? null,
     environmentFailure: null,
     quarantined: false,
-    readiness,
+    readiness: shared.readiness,
     eval: null,
     strategy,
   });
@@ -624,7 +801,7 @@ async function execute(
   };
 
   try {
-    return await attemptLoop({
+    const exitCode = await attemptLoop({
       issue,
       sections,
       config,
@@ -639,6 +816,7 @@ async function execute(
       budget,
       stackNotes: stackNotes.section,
       strategy,
+      e2eTurn: shared.e2eTurn,
       outlet: {
         handOff,
         returnIssue,
@@ -650,7 +828,8 @@ async function execute(
             repoRoot,
             env,
             merge: options.merge,
-            timing,
+            timing: shared.timing,
+            e2eTurn: shared.e2eTurn,
             issueLabels: issue.labels,
             issueDigest: digest,
             github,
@@ -662,6 +841,7 @@ async function execute(
           }),
       },
     });
+    return { exitCode, record: log.record };
   } catch (error) {
     // ランナー自身の失敗（git・gh など）。結末を記録に残してから、呼ぶ側に返す
     if (log.record.status === "running") {
@@ -812,6 +992,8 @@ export type LoopContext = {
   readonly stackNotes: string | undefined;
   /** この実行の構成と effort（strategy.ts。run.json の strategy と同じもの） */
   readonly strategy: StrategyRecord;
+  /** 同時に動く検証ゲートの E2E の順番（gate.ts。decisions.md「M5 #168」）。並べないときは undefined */
+  readonly e2eTurn?: E2eTurn | undefined;
   readonly outlet: Outlet;
 };
 
@@ -1051,6 +1233,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       env,
       baselineChanges: baselineJudged ? "allow" : "fail",
       e2eTestChanges: e2eJudged ? "allow" : "fail",
+      e2eTurn: context.e2eTurn,
     });
     const gateSummary = summarizeGate(gateDir, gate);
     if (gate.e2eRetry !== null) {
@@ -1154,6 +1337,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
             outDir: join(runDir, `${gateDir}-baseline`),
             env,
             output,
+            e2eTurn: context.e2eTurn,
           });
           if (!updated.ok) return handOff(updated.reason);
           finalGate = updated.gate;
@@ -1238,6 +1422,7 @@ type RecordIntendedOptions = {
   readonly outDir: string;
   readonly env: NodeJS.ProcessEnv;
   readonly output: Output;
+  readonly e2eTurn: E2eTurn | undefined;
 };
 
 /**
@@ -1308,6 +1493,7 @@ async function recordIntendedChanges(
     env: options.env,
     recordedBaseline: recorded,
     judgedE2eTests: options.judgedE2eTests,
+    e2eTurn: options.e2eTurn,
   });
   if (!gate.ok) {
     return {
@@ -1405,6 +1591,8 @@ type PullRequestContext = PassedResult & {
   /** 自動マージしてよい PR をマージするか（`--no-merge` なら false） */
   readonly merge: boolean;
   readonly timing: MergeTiming;
+  /** 同時に動く検証ゲートの E2E の順番。並べないときは undefined */
+  readonly e2eTurn: E2eTurn | undefined;
   readonly issueLabels: readonly string[];
   /** 取り込んだときの Issue の題名と本文の指紋 */
   readonly issueDigest: string;
@@ -1493,6 +1681,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       github,
       output,
       timing: context.timing,
+      e2eTurn: context.e2eTurn,
     });
     log.update({ merge });
     if (merge.status === "base_failed") exitCode = 1;
