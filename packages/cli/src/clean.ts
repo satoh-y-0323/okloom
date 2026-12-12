@@ -8,14 +8,25 @@
  * 残っているのが E2E の証拠の置き場所（ベースのコミットの設定の e2e.evidence）の中の管理外のファイルだけなら、
  * 先にそれを消す。.gitignore になくても、ゲートの E2E が毎回作る出力なので（docs/decisions.md「M3 #105」）。リモートのブランチ・
  * 実行記録・PR と Issue には触れない。
+ *
+ * 評価セットの採点（`okloom eval`。`okloom compare` の中の採点も同じ）の worktree とブランチ
+ * （`okloom/eval-<事例>-<実行 ID>`）も片付ける（docs/decisions.md「M4 #148」）。採点はふだん自分で片付けるので、
+ * 残るのは途中で止まったときか `--keep-worktrees` のとき。採点の実行記録の status は結末を書いた後も worktree を
+ * 使う（checks を確かめる）ので、採点ごとに見分ける：`result.json` があれば終わった、なければ `process.json`
+ * （liveness.ts）で止まったか動いているかを決める。動いている・分からない採点のものは消さない。
+ * 採点のブランチは採点の使い捨てなので、--branches がなくても消す。
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { isEvidencePath, readConfigAtRef } from "./config.ts";
-import { type RunRecord, readRunRecords, runsDirOf } from "./records.ts";
+import { type Liveness, livenessOf } from "./liveness.ts";
+import { evalsDirOf, type RunRecord, readRunRecords, runsDirOf } from "./records.ts";
+
+/** eval.ts の EVAL_RESULT_FILE の写し（eval.ts → run.ts → clean.ts の循環を避ける。clean.test.ts が食い違いを検出する） */
+export const EVAL_RESULT_FILE_COPY = "result.json";
 
 export const CLEAN_HELP = `使い方: okloom clean [オプション]
 
@@ -24,11 +35,16 @@ export const CLEAN_HELP = `使い方: okloom clean [オプション]
 コミットされていない変更や、追跡していないファイル（.gitignore で除いたものと、E2E の証拠の置き場所の
 中のものは除く）が残る worktree は、消さずに理由を出す。
 
+okloom eval・okloom compare の採点（okloom/evals/）が残した worktree と手元のブランチ
+（okloom/eval-<事例>-<実行 ID>）も片付ける。対象は、終わった採点（result.json がある）と、途中で止まった
+採点（PC の再起動より前に始めたか、採点のプロセスがもうない）。動いている採点と、動いているか
+分からない採点（別の機械で動かした・この版より前の okloom で動かした）のものは消さない。
+
 終了コード: 0 = 片付けた（片付けるものがなかった）、1 = 消せないものがあった
 
 オプション:
   --branches   worktree に加えて、手元のブランチ（okloom/issue-<番号>-<実行 ID>）も消す。
-               push していないコミットは消える
+               push していないコミットは消える（採点のブランチは、これがなくても消す）
   --force      コミットされていない変更があっても worktree を消す
   --dry-run    消さずに、消すものを表示する
   -h, --help   この説明を表示する
@@ -183,9 +199,72 @@ export function cleanCommand(
     removedCount += result.removed.length;
     failedCount += result.failed.length;
   }
+  const evals = cleanEvals(cwd, options, output);
+  removedCount += evals.removed;
+  failedCount += evals.failed;
   if (!options.dryRun) git(["worktree", "prune"], cwd);
   if (removedCount === 0 && failedCount === 0) {
     output.stdout("片付けるものはありません\n");
   }
   return failedCount === 0 ? 0 : 1;
+}
+
+/** 採点が終わったか・止まったか・動いているかを、採点の置き場所（okloom/evals/<採点 ID>/）から決める */
+export function evalLiveness(evalDir: string): Liveness | { readonly state: "finished" } {
+  if (existsSync(join(evalDir, EVAL_RESULT_FILE_COPY))) return { state: "finished" };
+  return livenessOf(evalDir);
+}
+
+/** 採点の worktree とブランチを片付ける。消したものと消せなかったものの数を返す */
+function cleanEvals(
+  cwd: string,
+  options: CleanOptions,
+  output: Output,
+): { removed: number; failed: number } {
+  const evalsDir = evalsDirOf(cwd);
+  if (!existsSync(evalsDir)) return { removed: 0, failed: 0 };
+  let removed = 0;
+  let failed = 0;
+  const evalIds = readdirSync(evalsDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+  for (const evalId of evalIds) {
+    const evalDir = join(evalsDir, evalId);
+    const leftovers = readRunRecords(join(evalDir, "runs")).runs.filter(
+      ({ run }) =>
+        existsSync(run.worktree) ||
+        git(["show-ref", "--verify", "--quiet", `refs/heads/${run.branch}`], cwd).ok,
+    );
+    if (leftovers.length === 0) continue;
+    const liveness = evalLiveness(evalDir);
+    if (liveness.state === "alive") {
+      output.stdout(
+        `残します: 採点 ${evalId} の worktree とブランチ ${leftovers.length} 件（${liveness.reason}）\n`,
+      );
+      continue;
+    }
+    if (liveness.state === "unknown") {
+      output.stderr(
+        `消せません: 採点 ${evalId} の worktree とブランチ ${leftovers.length} 件（${liveness.reason}。止まっていると確かめてから git worktree remove と git branch -D で消してください）\n`,
+      );
+      failed += 1;
+      continue;
+    }
+    const state =
+      liveness.state === "finished" ? "終わった採点" : `止まった採点。${liveness.reason}`;
+    for (const { run } of leftovers) {
+      const label = `採点 ${evalId}（${state}）の ${run.runId}（事例 ${run.eval?.caseId ?? "?"}）`;
+      const result = cleanRun(cwd, run, { ...options, branches: true });
+      for (const item of result.removed) {
+        output.stdout(`${options.dryRun ? "消すもの" : "消しました"}: ${label}の ${item}\n`);
+      }
+      for (const item of result.failed) {
+        output.stderr(`消せません: ${label}の ${item}\n`);
+      }
+      removed += result.removed.length;
+      failed += result.failed.length;
+    }
+  }
+  return { removed, failed };
 }

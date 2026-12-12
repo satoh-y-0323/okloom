@@ -10,7 +10,9 @@
  *   費用・時間・試行は点数に混ぜず、並べて出す。途中で止まった回（claude が動かない・ランナーの失敗）は
  *   合わなかった回に数え、件数を別に出す
  * - 置き場所は `<git の共通ディレクトリ>/okloom/evals/<採点 ID>/`。`result.json`（版は EVAL_RESULT_VERSION。形はこのファイルの
- *   EvalResult）と `result.md`（人が読む表）、`runs/<実行 ID>/` に実行ごとの run.json と記録（hook の記録も同じ場所）
+ *   EvalResult）と `result.md`（人が読む表）、`runs/<実行 ID>/` に実行ごとの run.json と記録（hook の記録も同じ場所）。
+ *   始めに `process.json`（liveness.ts。PID・ホスト名・開始時刻）を書き、`okloom clean` が途中で止まった採点の
+ *   worktree を見分けられるようにする（docs/decisions.md「M4 #148」）。`result.json` があれば終わった採点
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -32,6 +34,7 @@ import { evaluate } from "./evaluator.ts";
 import { DEFAULT_COMMAND_TIMEOUT_MS, executeCommand } from "./gate.ts";
 import { describeRunningHarness, type RunningHarness } from "./harness.ts";
 import { type IssueSections, parseIssueBody } from "./issue.ts";
+import { writeProcessMark } from "./liveness.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import {
   evalRunsDirOf,
@@ -1027,8 +1030,10 @@ async function execute(
   const evalDir = join(evalsDirOf(repoRoot), evalId);
   const runsDir = evalRunsDirOf(repoRoot, evalId);
   mkdirSync(runsDir, { recursive: true });
+  const started = new Date();
+  writeProcessMark(evalDir, started);
   const harness = describeRunningHarness(env);
-  const startedAt = new Date().toISOString();
+  const startedAt = started.toISOString();
   const progress: Output = options.json ? { stdout: output.stderr, stderr: output.stderr } : output;
   progress.stdout(
     `採点 ${evalId}: プロジェクト ${projectDir} の ${cases.length} 件の事例を ${options.repeat} 回ずつ動かします\n`,
