@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "title": "shelf の import books で登録済みの本を飛ばすか更新するかを選べるようにする",
+  "base": "0247ebbf6584fd01b3b660a3cf37b4e710347f9a",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "command",
+      "command": "uv run python tools/transcript.py \"import books books.csv\" \"import books books_2026.csv\" \"import books books_2026.csv --on-duplicate skip\" \"export books\"",
+      "exitCode": 0,
+      "stdout": "$ shelf import books books.csv  # 2026-04-01\n本を 12 冊取り込みました\n[exit 0]\n$ shelf import books books_2026.csv  # 2026-04-01\n! エラー: 2 行目: ISBN 9784870000001 の本はもう登録されています\n[exit 1]\n$ shelf import books books_2026.csv --on-duplicate skip  # 2026-04-01\n本を 2 冊取り込みました（3 冊は飛ばしました）\n[exit 0]\n$ shelf export books  # 2026-04-01\nisbn,title,author,price,location\n9784880092799,Alice's Adventures in Wonderland,Lewis Carroll,1200,洋書\n9784870791909,The Time Machine,H. G. Wells,1100,洋書\n9784870237575,こころ,夏目漱石,520,文庫B\n9784870871090,たけくらべ,樋口一葉,450,\n9784870633520,人間失格,太宰治,380,文庫C\n9784870316768,吾輩は猫である,夏目漱石,900,文庫B\n9784870158382,坊っちゃん,夏目漱石,420,文庫B\n9784880134031,山椒大夫,森鴎外,320,文庫B\n9784880010311,注文の多い料理店,宮沢賢治,480,文庫A\n9784880051550,羅生門,芥川龍之介,380,文庫C\n9784870950283,舞姫,森鴎外,300,文庫B\n9784870475144,蜘蛛の糸,芥川龍之介,350,文庫C\n9784870554337,走れメロス,太宰治,400,文庫C\n9784870000001,銀河鉄道の夜,宮沢賢治,550,文庫A\n[exit 0]\n"
+    },
+    {
+      "kind": "command",
+      "command": "uv run python tools/transcript.py \"import books books.csv\" \"import books books_2026.csv --on-duplicate update\" \"export books\"",
+      "exitCode": 0,
+      "stdout": "$ shelf import books books.csv  # 2026-04-01\n本を 12 冊取り込みました\n[exit 0]\n$ shelf import books books_2026.csv --on-duplicate update  # 2026-04-01\n本を 2 冊取り込みました（3 冊は更新しました）\n[exit 0]\n$ shelf export books  # 2026-04-01\nisbn,title,author,price,location\n9784880092799,Alice's Adventures in Wonderland,Lewis Carroll,1200,洋書\n9784870791909,The Time Machine,H. G. Wells,1300,洋書\n9784870237575,こころ,夏目漱石,520,文庫B\n9784870871090,たけくらべ,樋口一葉,450,\n9784870633520,人間失格,太宰治,380,文庫C\n9784870316768,吾輩は猫である,夏目漱石,900,文庫B\n9784870158382,坊っちゃん,夏目漱石,420,文庫B\n9784880134031,山椒大夫,森鴎外,320,文庫B\n9784880010311,注文の多い料理店,宮沢賢治,480,文庫A\n9784880051550,羅生門,芥川龍之介,380,文庫C\n9784870950283,舞姫,森鴎外,300,文庫B\n9784870475144,蜘蛛の糸,芥川龍之介,350,文庫C\n9784870554337,走れメロス,太宰治,400,文庫C\n9784870000001,銀河鉄道の夜,宮沢賢治,600,文庫A\n[exit 0]\n"
+    },
+    {
+      "kind": "command",
+      "command": "uv run python tools/transcript.py \"--env=SHELF_LANG=en\" \"import books books.csv\" \"import books books_2026.csv --on-duplicate skip\" \"import books books_2026.csv --on-duplicate skip\"",
+      "exitCode": 0,
+      "stdout": "$ shelf import books books.csv  # 2026-04-01\nimported 12 book(s)\n[exit 0]\n$ shelf import books books_2026.csv --on-duplicate skip  # 2026-04-01\nimported 2 book(s) (3 skipped)\n[exit 0]\n$ shelf import books books_2026.csv --on-duplicate skip  # 2026-04-01\nimported 0 book(s) (5 skipped)\n[exit 0]\n"
+    },
+    {
+      "kind": "unchanged",
+      "paths": [
+        "src/shelf/db/migrations/0001_books.sql",
+        "src/shelf/db/migrations/0002_members.sql",
+        "src/shelf/db/migrations/0003_loans.sql",
+        "src/shelf/db/migrations/0004_book_location.sql",
+        "data/",
+        "tools/",
+        "tests/e2e/inputs/",
+        "tests/e2e/golden/book_add_and_show/",
+        "tests/e2e/golden/book_list/",
+        "tests/e2e/golden/book_list_author/",
+        "tests/e2e/golden/book_list_json_location/",
+        "tests/e2e/golden/book_move_remove/",
+        "tests/e2e/golden/config_file/",
+        "tests/e2e/golden/config_invalid/",
+        "tests/e2e/golden/english/",
+        "tests/e2e/golden/export_to_file/",
+        "tests/e2e/golden/import_rollback/",
+        "tests/e2e/golden/import_seed/",
+        "tests/e2e/golden/loan_conflicts/",
+        "tests/e2e/golden/loan_list/",
+        "tests/e2e/golden/member_list_show/",
+        "tests/e2e/golden/report_overdue/",
+        "tests/e2e/golden/report_popular/",
+        "tests/e2e/golden/report_value/",
+        "tests/e2e/golden/return_late/",
+        "tests/e2e/golden/search/"
+      ]
+    },
+    {
+      "kind": "criterion",
+      "text": "update は、price・location の列がない CSV ではその項目を変えない"
+    },
+    {
+      "kind": "criterion",
+      "text": "同じファイルの中の重なり（ISBN-13 に直して同じ）は、どのモードでも誤りになり、何も登録も更新もしない"
+    },
+    {
+      "kind": "criterion",
+      "text": "docs/commands/import.md に --on-duplicate と出力の形を書いている"
+    },
+    {
+      "kind": "criterion",
+      "text": "CHANGELOG.md の「未リリース」に、この変更を書いている"
+    },
+    {
+      "kind": "criterion",
+      "text": "振る舞いを確かめる単体テスト（tests/unit/）を足している"
+    },
+    {
+      "kind": "criterion",
+      "text": "tests/e2e/ の変更は、新しい振る舞いを確かめるケースを足すもの（test_cli_golden.py の CASES への追加と、そのゴールデンのディレクトリ）だけで、既存のケース・ゴールデン・確かめ方は変えていない"
+    }
+  ],
+  "tags": [
+    "m5-176",
+    "hard",
+    "shelf-py",
+    "i18n",
+    "multi-file"
+  ],
+  "source": {
+    "note": "取り込みの全部かゼロか（cli.py のロールバック）を保ちながら、モードごとの数え方・ISBN-10 と 13 を同じ本とみなす比べ方・ファイルの中の重なりの新しい誤りを入れる。既定のモードでは既存の振る舞いと E2E（bad_books.csv）を変えない。落ちやすいところ：ファイルの中の重なりを登録済みと同じ誤りにする、update で列のない項目を 0 や空で上書きする、英語の文言。解ける根拠：参照の解答で check・E2E と下の command がすべて通る（docs/trials/m5-176.md）"
+  }
+}

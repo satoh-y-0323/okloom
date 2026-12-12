@@ -1,0 +1,82 @@
+{
+  "version": 1,
+  "title": "shelf で貸し出し中の本を予約できるようにする",
+  "base": "0247ebbf6584fd01b3b660a3cf37b4e710347f9a",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "command",
+      "command": "uv run python tools/transcript.py \"import books books.csv\" \"import members members.csv\" \"loan lend 1 1\" \"@2026-04-02 loan reserve 1 2\" \"@2026-04-03 loan reserve 1 3\" \"loan reserve 1 2\" \"loan reserve 1 1\" \"loan reserve 2 2\" \"@2026-04-03 loan reservations\" \"@2026-04-10 loan return 1\" \"@2026-04-10 loan lend 1 3\" \"@2026-04-11 loan lend 1 2\" \"loan reservations -f csv\" \"@2026-04-12 loan cancel 1 3\" \"loan cancel 1 3\" \"loan reservations -f json\"",
+      "exitCode": 0,
+      "stdout": "$ shelf import books books.csv  # 2026-04-01\n本を 12 冊取り込みました\n[exit 0]\n$ shelf import members members.csv  # 2026-04-01\n会員を 4 人取り込みました\n[exit 0]\n$ shelf loan lend 1 1  # 2026-04-01\n『銀河鉄道の夜』を 佐藤 花子 さんに貸しました。返却期限は 2026-04-15 です\n[exit 0]\n$ shelf loan reserve 1 2  # 2026-04-02\n『銀河鉄道の夜』を 鈴木 一郎 さんの予約に入れました（1 番目）\n[exit 0]\n$ shelf loan reserve 1 3  # 2026-04-03\n『銀河鉄道の夜』を 高橋 さくら さんの予約に入れました（2 番目）\n[exit 0]\n$ shelf loan reserve 1 2  # 2026-04-01\n! エラー: 鈴木 一郎 さんは『銀河鉄道の夜』をもう借りているか予約しています\n[exit 1]\n$ shelf loan reserve 1 1  # 2026-04-01\n! エラー: 佐藤 花子 さんは『銀河鉄道の夜』をもう借りているか予約しています\n[exit 1]\n$ shelf loan reserve 2 2  # 2026-04-01\n! エラー: 『注文の多い料理店』は貸し出しできます。予約は要りません\n[exit 1]\n$ shelf loan reservations  # 2026-04-03\n本  題名          会員         予約日      順番\n--  ------------  -----------  ----------  ----\n 1  銀河鉄道の夜  鈴木 一郎    2026-04-02     1\n 1  銀河鉄道の夜  高橋 さくら  2026-04-03     2\n[exit 0]\n$ shelf loan return 1  # 2026-04-10\n『銀河鉄道の夜』の返却を記録しました（佐藤 花子 さん）\n鈴木 一郎 さんの予約があります\n[exit 0]\n$ shelf loan lend 1 3  # 2026-04-10\n! エラー: 『銀河鉄道の夜』は 鈴木 一郎 さんが予約しています\n[exit 1]\n$ shelf loan lend 1 2  # 2026-04-11\n『銀河鉄道の夜』を 鈴木 一郎 さんに貸しました。返却期限は 2026-04-25 です\n[exit 0]\n$ shelf loan reservations -f csv  # 2026-04-01\nbook_id,title,member,reserved_on,position\n1,銀河鉄道の夜,高橋 さくら,2026-04-03,1\n[exit 0]\n$ shelf loan cancel 1 3  # 2026-04-12\n『銀河鉄道の夜』の 高橋 さくら さんの予約を取り消しました\n[exit 0]\n$ shelf loan cancel 1 3  # 2026-04-01\n! エラー: 高橋 さくら さんは『銀河鉄道の夜』を予約していません\n[exit 1]\n$ shelf loan reservations -f json  # 2026-04-01\n[]\n[exit 0]\n"
+    },
+    {
+      "kind": "command",
+      "command": "uv run python tools/transcript.py \"--env=SHELF_LANG=en\" \"import books books.csv\" \"import members members.csv\" \"loan lend 1 1\" \"loan reserve 1 2\" \"loan reserve 2 2\" \"loan reserve 1 2\" \"loan reservations\" \"@2026-04-16 loan return 1\" \"loan lend 1 3\" \"loan cancel 1 3\" \"loan cancel 1 2\"",
+      "exitCode": 0,
+      "stdout": "$ shelf import books books.csv  # 2026-04-01\nimported 12 book(s)\n[exit 0]\n$ shelf import members members.csv  # 2026-04-01\nimported 4 member(s)\n[exit 0]\n$ shelf loan lend 1 1  # 2026-04-01\nlent \"銀河鉄道の夜\" to 佐藤 花子, due 2026-04-15\n[exit 0]\n$ shelf loan reserve 1 2  # 2026-04-01\nreserved \"銀河鉄道の夜\" for 鈴木 一郎 (position 1)\n[exit 0]\n$ shelf loan reserve 2 2  # 2026-04-01\n! error: \"注文の多い料理店\" is available; no reservation needed\n[exit 1]\n$ shelf loan reserve 1 2  # 2026-04-01\n! error: 鈴木 一郎 already has or has reserved \"銀河鉄道の夜\"\n[exit 1]\n$ shelf loan reservations  # 2026-04-01\nBook  Title         Member     Reserved    Position\n----  ------------  ---------  ----------  --------\n   1  銀河鉄道の夜  鈴木 一郎  2026-04-01         1\n[exit 0]\n$ shelf loan return 1  # 2026-04-16\nrecorded the return of \"銀河鉄道の夜\" (佐藤 花子)\nreturned 1 day(s) late\n鈴木 一郎 has a reservation\n[exit 0]\n$ shelf loan lend 1 3  # 2026-04-01\n! error: \"銀河鉄道の夜\" is reserved for 鈴木 一郎\n[exit 1]\n$ shelf loan cancel 1 3  # 2026-04-01\n! error: 高橋 さくら has not reserved \"銀河鉄道の夜\"\n[exit 1]\n$ shelf loan cancel 1 2  # 2026-04-01\ncancelled the reservation of \"銀河鉄道の夜\" for 鈴木 一郎\n[exit 0]\n"
+    },
+    {
+      "kind": "unchanged",
+      "paths": [
+        "src/shelf/db/migrations/0001_books.sql",
+        "src/shelf/db/migrations/0002_members.sql",
+        "src/shelf/db/migrations/0003_loans.sql",
+        "src/shelf/db/migrations/0004_book_location.sql",
+        "data/",
+        "tools/",
+        "tests/e2e/inputs/",
+        "tests/e2e/golden/book_add_and_show/",
+        "tests/e2e/golden/book_list/",
+        "tests/e2e/golden/book_list_author/",
+        "tests/e2e/golden/book_list_json_location/",
+        "tests/e2e/golden/book_move_remove/",
+        "tests/e2e/golden/config_file/",
+        "tests/e2e/golden/config_invalid/",
+        "tests/e2e/golden/english/",
+        "tests/e2e/golden/export_to_file/",
+        "tests/e2e/golden/import_rollback/",
+        "tests/e2e/golden/import_seed/",
+        "tests/e2e/golden/loan_conflicts/",
+        "tests/e2e/golden/loan_list/",
+        "tests/e2e/golden/member_list_show/",
+        "tests/e2e/golden/report_overdue/",
+        "tests/e2e/golden/report_popular/",
+        "tests/e2e/golden/report_value/",
+        "tests/e2e/golden/return_late/",
+        "tests/e2e/golden/search/"
+      ]
+    },
+    {
+      "kind": "criterion",
+      "text": "docs/commands/loan.md に loan reserve・loan cancel・loan reservations の節がある"
+    },
+    {
+      "kind": "criterion",
+      "text": "予約の保存はマイグレーションを足して行い、SQL は repo/ に置いている"
+    },
+    {
+      "kind": "criterion",
+      "text": "CHANGELOG.md の「未リリース」に、この変更を書いている"
+    },
+    {
+      "kind": "criterion",
+      "text": "振る舞いを確かめる単体テスト（tests/unit/）を足している"
+    },
+    {
+      "kind": "criterion",
+      "text": "tests/e2e/ の変更は、新しい振る舞いを確かめるケースを足すもの（test_cli_golden.py の CASES への追加と、そのゴールデンのディレクトリ）だけで、既存のケース・ゴールデン・確かめ方は変えていない"
+    }
+  ],
+  "tags": [
+    "m5-176",
+    "hard",
+    "shelf-py",
+    "migration",
+    "i18n",
+    "multi-file"
+  ],
+  "source": {
+    "note": "3 つのサブコマンド・貸し出しと返却の振る舞いの変更・表の追加（マイグレーション）・2 言語の文言 7 つと見出し・コマンドの文書と、変える場所が多い。落ちやすいところ：待ちの順番を取り消しや貸し出しで詰めること、1 番目の会員に貸したら予約を消すこと、誤りの確かめの順、英語の文言の一字一句。解ける根拠：参照の解答で check・E2E と下の command がすべて通る（docs/trials/m5-176.md）"
+  }
+}
