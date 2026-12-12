@@ -9,6 +9,9 @@
  *
  * claude が無い・未ログインは、Issue ではなく機械の問題で、どの Issue でも同じく失敗する。隔離しても
  * 直らず、Issue を 1 件ずつ隔離していくだけなので、戻すが数えない。
+ *
+ * 作業役の起動の前に Okloom が worktree で動かす設定の setup のコマンドが落ちた実行（`SETUP_FAILURE_KIND`）も、
+ * 作業役を起動せず、試行も使わずに同じく戻し、隔離の回数に数える（docs/decisions.md「M4 #152」）。
  */
 import { LABEL_QUARANTINED } from "./github.ts";
 import type { RunRecord } from "./records.ts";
@@ -21,8 +24,15 @@ export const ENVIRONMENT_FAILURE_KINDS: readonly string[] = [
   "invalid_output",
 ];
 
+/** 作業役の起動の前の setup のコマンドが落ちた（失敗した役は setup。M4 #152） */
+export const SETUP_FAILURE_KIND = "setup_failed";
+
 /** 隔離の回数に数える種類 */
-export const QUARANTINE_KINDS: readonly string[] = ["crashed", "invalid_output"];
+export const QUARANTINE_KINDS: readonly string[] = [
+  "crashed",
+  "invalid_output",
+  SETUP_FAILURE_KIND,
+];
 
 /** この回数続けて戻ったら隔離する */
 export const QUARANTINE_AFTER = 2;
@@ -56,12 +66,12 @@ export function shouldQuarantine(runs: readonly RunRecord[], issueNumber: number
   return consecutiveEnvironmentFailures(runs, issueNumber).length >= QUARANTINE_AFTER;
 }
 
-const ROLE_LABELS = { worker: "作業役", evaluator: "評価役" } as const;
+const ROLE_LABELS = { worker: "作業役", evaluator: "評価役", setup: "setup" } as const;
 
 /** 隔離したときの Issue のコメント。runs は数えた実行（古い順） */
 export function formatQuarantineComment(runs: readonly RunRecord[]): string {
   const lines = [
-    `Okloom はこの Issue を隔離しました。claude が環境のせいで ${runs.length} 回続けて最後まで動かなかったためです。\`${LABEL_QUARANTINED}\` が付いている間は取り込みません。`,
+    `Okloom はこの Issue を隔離しました。claude か setup のコマンドが環境のせいで ${runs.length} 回続けて最後まで動かなかったためです。\`${LABEL_QUARANTINED}\` が付いている間は取り込みません。`,
     "",
     "| 実行 ID | 開始 | 止まった役 | 種類 | 理由 |",
     "|---|---|---|---|---|",
@@ -76,7 +86,7 @@ export function formatQuarantineComment(runs: readonly RunRecord[]): string {
   }
   lines.push(
     "",
-    "claude の版・ログイン・ネットワーク・機械の資源（メモリやディスク）を確かめてください。各回の記録は、git の共通ディレクトリの下の `okloom/runs/<実行 ID>/`（`worker-<n>.json`・`evaluator-<n>/claude.json`）にあります。",
+    "claude の版・ログイン・ネットワーク・機械の資源（メモリやディスク）と、設定の setup のコマンドが手元で通るか（依存の取得・lock ファイル）を確かめてください。各回の記録は、git の共通ディレクトリの下の `okloom/runs/<実行 ID>/`（`worker-<n>.json`・`evaluator-<n>/claude.json`・`setup/setup-<n>.log`）にあります。",
     "",
     `直したら \`${LABEL_QUARANTINED}\` ラベルを外してください。次の \`okloom run\` でベースの最新から取り込み直します。すぐにやり直すときは \`okloom retry <実行 ID>\` を使えます。`,
   );

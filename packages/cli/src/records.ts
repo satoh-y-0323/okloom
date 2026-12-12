@@ -4,6 +4,7 @@
  * 1 回の `okloom run` の記録は、リポジトリの git の共通ディレクトリの下の
  * `okloom/runs/<実行 ID>/` に 1 か所にまとめる。
  * - ランナーが書くもの：`run.json`（実行全体の要約。形はこのファイルの `RunRecord`）、
+ *   `setup/setup-<n>.log`（作業役の起動の前に動かした setup の出力。run.ts）、
  *   `worker-<n>.json`（作業役の起動の記録）、`worker-<n>.trace.jsonl`（作業役のトレース。trace.ts）、
  *   `gate-<n>/`（検証ゲート ①②）、`evaluator-<n>/`（③ 評価役。トレースは `trace.jsonl`）、`pr-body.md`（PR の本文）
  * - hook が書くもの：`stop-hook.json`・`stop-hook.jsonl`（Stop hook）、`pre-tool-use-hook.jsonl`
@@ -185,9 +186,19 @@ export type ReportRecord = {
   readonly detail: string;
 };
 
-/** claude が環境のせいで動けなかった役と種類（M2 #60）。種類は claude.ts の ClaudeFailureKind */
+/**
+ * 環境のせいで動けなかった役。worker と evaluator は claude（M2 #60）、setup は作業役の起動の前に Okloom が
+ * worktree で動かす設定の setup のコマンド（M4 #152）
+ */
+export const ENVIRONMENT_FAILURE_ROLES = [...REPORT_ROLES, "setup"] as const;
+export type EnvironmentFailureRole = (typeof ENVIRONMENT_FAILURE_ROLES)[number];
+
+/**
+ * 環境のせいで動けなかった役と種類（M2 #60）。種類は、claude なら claude.ts の ClaudeFailureKind、setup なら
+ * `setup_failed`（M4 #152）
+ */
 export type EnvironmentFailureRecord = {
-  readonly role: ReportRole;
+  readonly role: EnvironmentFailureRole;
   readonly kind: string;
   readonly reason: string;
 };
@@ -688,7 +699,7 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
 function environmentFailureOf(value: unknown, path: string): EnvironmentFailureRecord {
   const e = objectAt(value, path);
   return {
-    role: oneOf(e, "role", path, REPORT_ROLES),
+    role: oneOf(e, "role", path, ENVIRONMENT_FAILURE_ROLES),
     kind: stringAt(e, "kind", path),
     reason: stringAt(e, "reason", path),
   };

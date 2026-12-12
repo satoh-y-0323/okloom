@@ -227,6 +227,24 @@ test("環境のせいで戻した実行は environment、ランナーの失敗�
     ["environment.crashed"],
   );
 
+  // 作業役の起動の前の setup が落ちた実行（M4 #152）。試行はない
+  const setup = classify(
+    loaded({
+      status: "returned",
+      reason: "作業役の起動の前の setup が落ちたので、作業役を起動しませんでした",
+      environmentFailure: {
+        role: "setup",
+        kind: "setup_failed",
+        reason: "npm ci が終了コード 1 で終わりました（ログ: setup/setup-1.log）",
+      },
+      attempts: [],
+    }),
+  );
+  assert.equal(setup.cause.id, "environment.setup_failed");
+  assert.match(setup.cause.detail, /^setup: npm ci が終了コード 1/);
+  assert.deepEqual(setup.attempts, []);
+  assert.equal(causeLabel(setup.cause.id), "環境：作業役の起動の前の setup が落ちた");
+
   const failed = classify(loaded({ status: "failed", reason: "git push に失敗", attempts: [] }));
   assert.equal(failed.cause.id, "runner.failed");
   assert.equal(failed.cause.detail, "git push に失敗");
