@@ -238,3 +238,43 @@ test("トレースの検査の結果を、役と観点ごとにすべての実�
     / {2}- トレースの検査（1 回目のworker）check_before_finish: 動かしていない check のコマンド: npm run check/,
   );
 });
+
+test("評価役の理由の文と E2E のテストの変更の照らし合わせを数え、触れていない判定を実行ごとに書く（M4 #151）", () => {
+  const spec = "e2e/tasks.spec.ts";
+  const result = summarizeEval({
+    evalId: "E",
+    repoRoot: "/repo",
+    projectDir: ".",
+    harness: {
+      okloomVersion: "0.0.0",
+      commit: "c".repeat(40),
+      dirty: false,
+      source: "checkout",
+      pluginDir: null,
+    },
+    startedAt: "2026-12-11T00:00:00.000Z",
+    finishedAt: "2026-12-11T00:10:00.000Z",
+    repeat: 1,
+    cases: [evalCase("a", []), evalCase("b", [])],
+    runs: [
+      runOf("a", 1, {
+        reasonChecks: [
+          { attempt: 1, status: "omitted", paths: [spec] },
+          { attempt: 2, status: "mentioned", paths: [spec] },
+        ],
+      }),
+      // 項目を足す前の結果（reasonChecks がない）は数えない
+      runOf("b", 1),
+    ],
+  });
+  assert.deepEqual(result.reasonChecks, { checked: 2, omitted: 1 });
+  const table = formatEvalTable(result);
+  assert.match(table, /理由の文が E2E のテストの変更に触れていない判定: 1\/2/);
+  assert.match(table, /一部しか拾えない/);
+  assert.match(
+    table,
+    / {2}- 評価役の理由の文（1 回目）: E2E のテストの変更（e2e\/tasks\.spec\.ts）に触れていない/,
+  );
+  // E2E のテストを変えた判定がなければ節を出さない
+  assert.doesNotMatch(formatEvalTable(summary()), /評価役の理由の文と E2E/);
+});

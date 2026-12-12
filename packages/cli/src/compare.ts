@@ -17,6 +17,8 @@
  * - 途中で止まった比較（PC の再起動など）は `--resume <比較 ID>` で続けられる。始めるときに計画（`plan.json`：
  *   新旧のコミット・事例・回数・順番）を書き、続けるときは計画どおりの回のうち、採点の結果（`result.json`）が
  *   読める回をそのまま使い、残りの回だけを動かす。回数と順番の入れ替えは止まらなかったときと同じになる
+ * - 評価役の理由の文が E2E のテストの変更に触れていない判定の数（reason-check.ts。M4 #151）を、新旧・事例ごとに並べる。
+ *   採点の結果の値ではなく実行記録から数え直すので、この数え方を持たない旧のハーネスの採点も数える。判定には使わない
  * - 本番の `okloom run` の判定・PR・マージには触れない。採点は GitHub を使わず（eval.ts）、記録は `okloom run` と
  *   別の場所（`okloom/evals/`・`okloom/compares/`）に書き、プラグインの差し替えはその起動の間だけ
  */
@@ -34,11 +36,20 @@ import {
   type EvalRunResult,
 } from "./eval.ts";
 import { HarnessError, type PreparedHarness, prepareHarness } from "./harness.ts";
+import {
+  REASON_CHECK_NOTE,
+  type ReasonTally,
+  readReasonChecks,
+  tallyReasonChecks,
+} from "./reason-check.ts";
 import { runsDirOf } from "./records.ts";
 import { newRunId } from "./run.ts";
 
-/** compare.json の版。形を変えたら上げ、decisions.md に書く */
-export const COMPARE_RESULT_VERSION = 1;
+/**
+ * compare.json の版。形を変えたら上げ、decisions.md に書く（2：評価役の理由の文と E2E のテストの変更の照らし合わせ
+ * `reasonChecks` を足した。M4 #151）
+ */
+export const COMPARE_RESULT_VERSION = 2;
 export const COMPARE_RESULT_FILE = "compare.json";
 export const COMPARE_TABLE_FILE = "compare.md";
 /** 比較を始めるときに書く計画。続けるときに読む */
@@ -78,6 +89,11 @@ export type SideSummary = {
   readonly meanDurationMs: number;
   readonly attempts: number;
   readonly meanAttempts: number;
+  /**
+   * 評価役の理由の文が E2E のテストの変更に触れていない判定の数（reason-check.ts。実行記録から数え直すので、
+   * この数え方を持たない旧のハーネスの採点も数える）。合否と判定には使わない
+   */
+  readonly reasonChecks: ReasonTally;
 };
 
 /** 片方の、事例 1 つの点数とコスト */
@@ -89,6 +105,8 @@ export type CaseSide = {
   readonly costUsd: number;
   readonly meanCostUsd: number;
   readonly meanDurationMs: number;
+  /** 評価役の理由の文が E2E のテストの変更に触れていない判定の数（SideSummary と同じ） */
+  readonly reasonChecks: ReasonTally;
 };
 
 /** 事例ごとの変化。regression：新の合った割合が旧より低い。improvement：高い。same：同じ */
@@ -162,6 +180,8 @@ claude --plugin-dir で読ませる。手元のチェックアウトや入って
 新旧は同時には動かさず、回ごとに順番を入れ替えて（旧→新、新→旧、…）1 回ずつ採点する。事例ごと・全体の
 点数とコスト、回帰（旧より新の合った割合が低い事例）、差が偶然でないかの目安（片側の Fisher の正確検定で
 p < ${SIGNIFICANCE_LEVEL}、1 つの事例を ${MIN_REPEAT} 回以上）、採用してよいかの判定を出す。最後に決めるのは人。
+評価役の理由の文が E2E のテストの変更に触れていない判定の数も、新旧・事例ごとに並べる（実行記録から数え直すので、
+この数え方を持たない旧のハーネスでも数える。判定には使わない）。
 
 結果は、プロジェクトのリポジトリの git の共通ディレクトリの下の okloom/compares/<比較 ID>/ に、
 compare.json（版 ${COMPARE_RESULT_VERSION}）と compare.md（表）を書く。採点ごとの結果は okloom/evals/<採点 ID>/ にある。
@@ -244,6 +264,8 @@ export function fisherOneSided(
 const sum = (values: readonly number[]): number => values.reduce((a, b) => a + b, 0);
 const runCost = (run: EvalRunResult): number => run.costUsd + (run.gradingCostUsd ?? 0);
 const rateOf = (matched: number, runs: number): number => (runs === 0 ? 0 : matched / runs);
+const reasonTallyOf = (runs: readonly EvalRunResult[]): ReasonTally =>
+  tallyReasonChecks(runs.flatMap((run) => run.reasonChecks ?? []));
 
 function caseSide(runs: readonly EvalRunResult[]): CaseSide {
   const matched = runs.filter((run) => run.matched).length;
@@ -258,6 +280,7 @@ function caseSide(runs: readonly EvalRunResult[]): CaseSide {
     costUsd,
     meanCostUsd: runs.length === 0 ? 0 : costUsd / runs.length,
     meanDurationMs: runs.length === 0 ? 0 : sum(runs.map((run) => run.durationMs)) / runs.length,
+    reasonChecks: reasonTallyOf(runs),
   };
 }
 
@@ -283,6 +306,7 @@ function sideSummary(harness: SideHarness, results: readonly EvalResult[]): Side
     meanDurationMs: mean(durationMs),
     attempts,
     meanAttempts: mean(attempts),
+    reasonChecks: reasonTallyOf(runs),
   };
 }
 
@@ -516,6 +540,29 @@ export function formatCompareTable(result: CompareResult): string {
       `- ${c.id}（${cell(c.title)}）: 旧 ${ratio(c.old.matched, c.old.runs)} → 新 ${ratio(c.new.matched, c.new.runs)}（p = ${c.pValue.toFixed(3)}${c.pValue < result.significance.level ? "" : "。偶然の範囲かもしれない"}）`,
     );
   }
+  lines.push(
+    "",
+    "## 評価役の理由の文と E2E のテストの変更（試行ごと。合否と判定には使わない）",
+    "",
+    `数え方: ${REASON_CHECK_NOTE}`,
+    "",
+  );
+  const reasonCases = result.cases.filter(
+    (c) => c.old.reasonChecks.checked > 0 || c.new.reasonChecks.checked > 0,
+  );
+  if (reasonCases.length === 0) {
+    lines.push("E2E のテストを変えて評価役が判定した試行はありません");
+  } else {
+    const tally = (t: ReasonTally): string => `${t.omitted}/${t.checked}`;
+    lines.push(
+      "| 事例 | 旧：触れていない | 新：触れていない |",
+      "|---|---:|---:|",
+      ...reasonCases.map(
+        (c) => `| ${cell(c.id)} | ${tally(c.old.reasonChecks)} | ${tally(c.new.reasonChecks)} |`,
+      ),
+      `| 全体 | ${tally(result.old.reasonChecks)} | ${tally(result.new.reasonChecks)} |`,
+    );
+  }
   return `${lines.join("\n")}\n`;
 }
 
@@ -539,6 +586,14 @@ export function readComparableEvalResult(dir: string): EvalResult {
     );
   }
   return value as EvalResult;
+}
+
+/** 採点の結果の実行ごとに、評価役の理由の文の照らし合わせを実行記録から数え直して入れる */
+export function withReasonChecks(result: EvalResult): EvalResult {
+  return {
+    ...result,
+    runs: result.runs.map((run) => ({ ...run, reasonChecks: readReasonChecks(run.runDir) })),
+  };
 }
 
 /** 採点の結果が記録したハーネスが、用意したものと同じかを確かめる。違うところを返す（同じなら空） */
@@ -906,7 +961,8 @@ async function execute(
           `${round} 回目の${SIDE_LABELS[side]}の採点（${result.evalId}）が、用意したハーネスで動いていません: ${problems.join("、")}`,
         );
       }
-      results[side].push(result);
+      // 理由の文の照らし合わせは、採点したハーネスの版によらず、実行記録から数え直す（旧のハーネスは数えない）
+      results[side].push(withReasonChecks(result));
     }
   }
 
