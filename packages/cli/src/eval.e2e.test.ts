@@ -8,9 +8,11 @@
  * 人に回るのが正しい事例（escalated。2 回ゲートに落ちて人に回る）、途中で止まった事例（claude が未ログイン）。
  * 作業役と評価役のトレース（M4 #117）を実行記録に残し、検査の結果が result.json と表に出ること、トレースに秘密が
  * 残らないことも確かめる。
+ * `okloom clean` が、動いている採点の worktree を残し、途中で止まった（プロセスを殺した）採点の worktree と
+ * ブランチを片付けることも確かめる（M4 #148）。
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -23,9 +25,11 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { EvalResult } from "./eval.ts";
 import { EVAL_DIFF_FILE, readEvalResult } from "./eval.ts";
+import { isProcessAlive, PROCESS_FILE } from "./liveness.ts";
 import { evalRunsDirOf, evalsDirOf, readRunRecords, runsDirOf } from "./records.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 
@@ -551,6 +555,114 @@ test("作業役と評価役のトレースを実行記録に残して検査し�
   );
   // 検査は合否を変えない
   assert.equal(run.matched, true);
+});
+
+/** cond が真になるまで待つ。timeoutMs を過ぎたら失敗 */
+async function waitFor(what: string, cond: () => boolean, timeoutMs = 60_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!cond()) {
+    assert.ok(Date.now() < deadline, `${what}を待ちきれませんでした`);
+    await sleep(100);
+  }
+}
+
+test("clean：動いている採点の worktree は残し、途中で止まった採点の worktree とブランチを片付ける", async () => {
+  // 作業役（偽の claude）は自分の PID を書いてから、長く待つ。待っている間は採点が動いている
+  const pidFile = join(workDir, "stopped-worker.pid");
+  scenario("clean-stopped", [
+    {
+      expect: { agent: "okloom:worker" },
+      commands: [
+        [
+          process.execPath,
+          "-e",
+          "require('node:fs').writeFileSync(process.argv[1], String(process.ppid))",
+          pidFile,
+        ],
+      ],
+      delayMs: 600_000,
+      result: "終わりません",
+    },
+  ]);
+  const evalsDir = evalsDirOf(repo);
+  const before = new Set(readdirNames(evalsDir));
+  const child = spawn(process.execPath, [entry, "eval", "--case", "solve-ok"], {
+    cwd: join(repo, "app"),
+    stdio: "ignore",
+    env: {
+      ...baseEnv,
+      OKLOOM_HOME: home,
+      OKLOOM_GH: fakeGh,
+      OKLOOM_FAKE_GH_STATE: join(workDir, "clean-stopped", "gh-state.json"),
+      OKLOOM_CLAUDE: fakeClaude,
+      OKLOOM_FAKE_CLAUDE_SCRIPT: join(workDir, "clean-stopped", "claude-script.json"),
+    },
+  });
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  let workerPid = 0;
+  try {
+    await waitFor("作業役の起動", () => existsSync(pidFile));
+    workerPid = Number(readFileSync(pidFile, "utf8"));
+    const evalId = readdirNames(evalsDir).find((id) => !before.has(id));
+    assert.ok(evalId !== undefined, "採点の置き場所ができていません");
+    const evalDir = join(evalsDir, evalId);
+    const mark = JSON.parse(readFileSync(join(evalDir, PROCESS_FILE), "utf8"));
+    assert.equal(mark.pid, child.pid);
+    const [loaded] = readRunRecords(evalRunsDirOf(repo, evalId)).runs;
+    assert.ok(loaded !== undefined);
+    const { worktree, branch } = loaded.run;
+    assert.ok(existsSync(worktree));
+
+    const clean = (...args: string[]) =>
+      spawnSync(process.execPath, [entry, "clean", ...args], {
+        cwd: repo,
+        encoding: "utf8",
+        env: { ...baseEnv, OKLOOM_HOME: home },
+      });
+    // 動いている間は残す
+    const running = clean();
+    assert.equal(running.status, 0, running.stderr);
+    assert.match(
+      running.stdout,
+      new RegExp(
+        `残します: 採点 ${evalId} の worktree とブランチ 1 件（プロセス（PID ${child.pid}）が動いています）`,
+      ),
+    );
+    assert.ok(existsSync(worktree));
+    assert.notEqual(git(["branch", "--list", branch], repo), "");
+
+    // 採点と作業役のプロセスを殺す（PC の再起動と同じく、採点は片付けずに止まる）
+    process.kill(workerPid, "SIGKILL");
+    child.kill("SIGKILL");
+    await exited;
+    await waitFor("作業役の終わり", () => !isProcessAlive(workerPid));
+    assert.ok(existsSync(worktree), "止まった採点が worktree を残していません");
+    assert.equal(existsSync(join(evalDir, "result.json")), false);
+
+    const dry = clean("--dry-run");
+    assert.equal(dry.status, 0, dry.stderr);
+    assert.match(
+      dry.stdout,
+      new RegExp(
+        `消すもの: 採点 ${evalId}（止まった採点。プロセス（PID ${child.pid}）がもうありません）の ${loaded.run.runId}（事例 solve-ok）の worktree `,
+      ),
+    );
+    assert.ok(existsSync(worktree));
+    const cleaned = clean();
+    assert.equal(cleaned.status, 0, cleaned.stderr);
+    assert.match(cleaned.stdout, new RegExp(`消しました: 採点 ${evalId}.*の worktree `));
+    assert.match(cleaned.stdout, new RegExp(`消しました: 採点 ${evalId}.*の ブランチ ${branch}`));
+    assert.equal(existsSync(worktree), false);
+    assert.equal(git(["branch", "--list", branch], repo), "");
+    // 採点の記録は消さない
+    assert.ok(existsSync(loaded.dir));
+    const nothing = clean();
+    assert.equal(nothing.status, 0, nothing.stderr);
+    assert.match(nothing.stdout, /片付けるものはありません/);
+  } finally {
+    if (workerPid > 0 && isProcessAlive(workerPid)) process.kill(workerPid, "SIGKILL");
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  }
 });
 
 function filesUnder(dir: string): string[] {

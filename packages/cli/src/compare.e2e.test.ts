@@ -374,6 +374,13 @@ test("途中で止まった比較を --resume で続ける：終わった回を�
   );
   // 2 回目の新は途中で止まった（採点の結果がない）
   assert.equal(existsSync(join(roundDirOf(compareDir, "new", 2), "result.json")), false);
+  // 止まった採点は、okloom clean が見分ける印（process.json）だけを残し、result.json はない
+  const stoppedEvals = readdirSync(evalsDirOf(repo)).filter(
+    (id) =>
+      existsSync(join(evalsDirOf(repo), id, "process.json")) &&
+      !existsSync(join(evalsDirOf(repo), id, "result.json")),
+  );
+  assert.equal(stoppedEvals.length, 1);
 
   // 続けるときは計画から読むので、新旧などは付けられない
   const extra = s.bare("--resume", compareId, "--old", "old");
@@ -409,6 +416,8 @@ test("途中で止まった比較を --resume で続ける：終わった回を�
   // 終わった回の採点はそのまま使った
   assert.equal(json.old.evalIds[0], finished[0]?.evalId);
   assert.equal(json.new.evalIds[0], finished[1]?.evalId);
+  // 止まった採点は使わず、動かし直した
+  assert.ok(!json.new.evalIds.includes(stoppedEvals[0] ?? ""));
   assert.equal(json.new.ref, "new");
   assert.equal(json.new.commit, newCommit);
   // 最後まで動かしたときと同じ結果（ID・時刻・時間のほか）
