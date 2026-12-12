@@ -21,12 +21,22 @@ import {
   withReasonChecks,
   withStrategies,
 } from "./compare.ts";
+import type { OkloomConfig } from "./config.ts";
 import { EVAL_RESULT_FILE, type EvalResult, type EvalRunResult, summarizeEval } from "./eval.ts";
 import type { EvalCase } from "./eval-set.ts";
 import type { PreparedHarness } from "./harness.ts";
 import type { ReasonCheck } from "./reason-check.ts";
 import { writeRunRecord } from "./records.ts";
 import { chooseStrategy } from "./strategy.ts";
+
+/** 設定で effort を固定した、小さい Issue の構成と effort */
+const fixedStrategy = (effort: OkloomConfig["effort"]) =>
+  chooseStrategy({
+    config: { effort, profile: "agile", approval: null, budget: { maxCostUsd: 5, maxMinutes: 60 } },
+    issue: { body: "", done: "", labels: [] },
+    history: null,
+  });
+
 import { TRIAL_FAILURE_CASES } from "./testing/failure-cases.ts";
 
 const root = mkdtempSync(join(tmpdir(), "okloom-compare-"));
@@ -415,7 +425,7 @@ test("理由の文の照らし合わせは、採点したハーネスによら�
 });
 
 test("構成と effort を、新旧・事例ごとに組み合わせの数で並べる。記録のない実行は「記録なし」（M5 #165）", () => {
-  const high = chooseStrategy({ effort: { worker: "high", evaluator: null } });
+  const high = fixedStrategy({ worker: "high", evaluator: null });
   const withStrategy = (result: EvalResult): EvalResult => ({
     ...result,
     runs: result.runs.map((run) => ({ ...run, strategy: run.caseId === "a" ? high : null })),
@@ -448,7 +458,7 @@ test("構成と effort を、新旧・事例ごとに組み合わせの数で並
 test("構成と effort は、採点したハーネスによらず実行記録（run.json）から読み直す（M5 #165）", () => {
   const base = TRIAL_FAILURE_CASES[0]?.run;
   assert.ok(base);
-  const strategy = chooseStrategy({ effort: { worker: null, evaluator: "max" } });
+  const strategy = fixedStrategy({ worker: null, evaluator: "max" });
   const withDir = join(root, "strategy-run");
   mkdirSync(withDir, { recursive: true });
   writeRunRecord(withDir, { ...base, strategy });
@@ -467,7 +477,7 @@ test("構成と effort は、採点したハーネスによらず実行記録（
     runs: result.runs.map((run) => ({
       ...run,
       runRecord: join(run.caseId === "a" ? withDir : oldDir, "run.json"),
-      strategy: chooseStrategy({ effort: { worker: "low", evaluator: "low" } }),
+      strategy: fixedStrategy({ worker: "low", evaluator: "low" }),
     })),
   };
   assert.deepEqual(

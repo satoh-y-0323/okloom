@@ -567,7 +567,8 @@ test("構成と effort（strategy）を読む。足す前の版 3 の記録は n
   };
   const parsed = parseRunRecord({ ...runRecord("r"), strategy });
   assert.ok(parsed.ok);
-  assert.deepEqual(parsed.value.strategy, strategy);
+  // #167 より前の記録は、並列の可否と判定の材料を null として読む
+  assert.deepEqual(parsed.value.strategy, { ...strategy, parallelAllowed: null, signals: null });
   const { strategy: _, ...old } = runRecord("r");
   const oldParsed = parseRunRecord(old);
   assert.ok(oldParsed.ok);
@@ -578,6 +579,41 @@ test("構成と effort（strategy）を読む。足す前の版 3 の記録は n
     { ...strategy, evaluator: { effort: null, source: "guess" } },
     { ...strategy, evaluator: undefined },
     { ...strategy, reason: 1 },
+  ]) {
+    assert.equal(parseRunRecord({ ...runRecord("r"), strategy: broken }).ok, false);
+  }
+});
+
+test("戦略セレクタの並列の可否と判定の材料を読む（M5 #167）", () => {
+  const signals = {
+    criteria: 9,
+    bodyChars: 1200,
+    large: true,
+    riskLabels: ["risky"],
+    history: { runs: 3, retriedRuns: 1, sameIssueExhausted: 0, averageCostUsd: 0.8 },
+    struggled: true,
+    costCapped: false,
+  };
+  const strategy = {
+    structure: "single",
+    parallelAllowed: false,
+    worker: { effort: "high", source: "selector" },
+    evaluator: { effort: "high", source: "selector" },
+    signals,
+    reason: "大きい",
+  };
+  const parsed = parseRunRecord({ ...runRecord("r"), strategy });
+  assert.ok(parsed.ok);
+  assert.deepEqual(parsed.value.strategy, strategy);
+  const noHistory = { ...strategy, signals: { ...signals, history: null } };
+  const parsedNoHistory = parseRunRecord({ ...runRecord("r"), strategy: noHistory });
+  assert.ok(parsedNoHistory.ok);
+  assert.deepEqual(parsedNoHistory.value.strategy, noHistory);
+  for (const broken of [
+    { ...strategy, parallelAllowed: "yes" },
+    { ...strategy, signals: { ...signals, criteria: -1 } },
+    { ...strategy, signals: { ...signals, riskLabels: [1] } },
+    { ...strategy, signals: { ...signals, history: { ...signals.history, runs: 1.5 } } },
   ]) {
     assert.equal(parseRunRecord({ ...runRecord("r"), strategy: broken }).ok, false);
   }

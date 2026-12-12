@@ -119,7 +119,7 @@ export type OkloomConfig = {
   readonly modes: VerificationModes;
   /**
    * 作業役と評価役の effort の固定（docs/decisions.md「M5 #165」）。書かなかった役は null で、claude の既定
-   * （戦略セレクタができたら、その選んだ値）になる。固定は戦略セレクタより優先する
+   * か戦略セレクタ（strategy.ts。M5 #167）の選んだ値になる。固定は戦略セレクタより優先する
    */
   readonly effort: EffortSettings;
 };
