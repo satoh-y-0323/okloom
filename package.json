@@ -19,8 +19,8 @@
     "deprecate": "node scripts/deprecate.ts",
     "format": "biome check --write .",
     "build": "npm run build --workspaces --if-present",
-    "test": "node --test \"packages/*/src/**/*.test.ts\" \"plugin/**/*.test.ts\" \"scripts/**/*.test.ts\"",
-    "e2e": "node -e \"require('node:fs').mkdirSync('e2e-results', { recursive: true })\" && node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=spec --test-reporter-destination=e2e-results/e2e.txt --test-reporter=junit --test-reporter-destination=e2e-results/junit.xml \"packages/*/src/**/*.e2e.test.ts\" \"plugin/**/*.e2e.test.ts\""
+    "test": "node --import ./scripts/test-env.ts --test \"packages/*/src/**/*.test.ts\" \"plugin/**/*.test.ts\" \"scripts/**/*.test.ts\"",
+    "e2e": "node -e \"require('node:fs').mkdirSync('e2e-results', { recursive: true })\" && node --import ./scripts/test-env.ts --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=spec --test-reporter-destination=e2e-results/e2e.txt --test-reporter=junit --test-reporter-destination=e2e-results/junit.xml \"packages/*/src/**/*.e2e.test.ts\" \"plugin/**/*.e2e.test.ts\""
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",

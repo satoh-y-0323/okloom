@@ -414,7 +414,9 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   const runId = workerCall.env.OKLOOM_RUN_ID;
   assert.ok(runId);
   assert.match(runId, /^\d{8}T\d{6}Z-[0-9a-f]{6}$/);
-  assert.deepEqual(workerCall.env, {
+  // npm のレジストリの差し替え（scripts/test-env.ts）はテストの環境から受け継いだもの
+  const { OKLOOM_NPM_REGISTRY: _registry, ...workerEnv } = workerCall.env;
+  assert.deepEqual(workerEnv, {
     OKLOOM_HOME: home,
     OKLOOM_GH: fakeGh,
     OKLOOM_CLAUDE: fakeClaude,
