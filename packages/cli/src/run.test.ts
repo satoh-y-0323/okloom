@@ -3,7 +3,15 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { run } from "./cli.ts";
 import { GitHub, GitHubError } from "./github.ts";
-import { branchNameOf, isPickable, newRunId, repoStateDir } from "./run.ts";
+import type { RunRecord } from "./records.ts";
+import {
+  branchNameOf,
+  formatIssueOutcome,
+  isPickable,
+  newRunId,
+  prefixedOutput,
+  repoStateDir,
+} from "./run.ts";
 
 test("実行 ID は UTC の時刻と 6 桁の 16 進で、同じ時刻でも重ならない", () => {
   const now = new Date("2026-12-10T01:02:03.456Z");
@@ -71,4 +79,67 @@ test("okloom run --help は run の使い方を表示し、知らないオプシ
   assert.match(stdout, /使い方: okloom run/);
   assert.equal(await run(["run", "--bogus"], "v26.15.0", output), 1);
   assert.match(stderr, /okloom run: .*bogus/);
+});
+
+test("並べた Issue の出力は、行ごとに頭に印を付ける。途中で切れた行には付け直さない（M5 #168）", () => {
+  const written: string[] = [];
+  const output = prefixedOutput(
+    { stdout: (t) => written.push(t), stderr: (t) => written.push(`E:${t}`) },
+    "[#2] ",
+  );
+  output.stdout("1 行目\n2 行目\n");
+  output.stdout("途中まで");
+  output.stdout("で終わる\n");
+  output.stderr("理由\n");
+  output.stdout("");
+  assert.deepEqual(written, [
+    "[#2] 1 行目\n[#2] 2 行目\n",
+    "[#2] 途中まで",
+    "で終わる\n",
+    "E:[#2] 理由\n",
+  ]);
+});
+
+test("並べた Issue の結末を、実行記録から 1 行で示す（M5 #168）", () => {
+  const record = (change: Partial<RunRecord>): RunRecord =>
+    ({
+      runId: "r1",
+      status: "pr_created",
+      reason: null,
+      pullRequest: "https://github.com/o/r/pull/9",
+      merge: null,
+      quarantined: false,
+      ...change,
+    }) as RunRecord;
+  const merge = (status: string) => ({ status }) as unknown as RunRecord["merge"];
+  assert.equal(
+    formatIssueOutcome(1, record({ merge: merge("merged") }), 0),
+    "Issue #1: PR をマージしました: https://github.com/o/r/pull/9（実行 ID r1） → 終了コード 0",
+  );
+  assert.match(formatIssueOutcome(1, record({}), 0), /^Issue #1: PR を作りました: /);
+  assert.match(
+    formatIssueOutcome(1, record({ merge: merge("needs_review") }), 0),
+    /自動マージせずに人に回しました/,
+  );
+  assert.match(
+    formatIssueOutcome(1, record({ merge: merge("base_failed") }), 1),
+    /マージ後のベースブランチの検証で落ちました/,
+  );
+  assert.match(
+    formatIssueOutcome(2, record({ status: "needs_human" }), 1),
+    /^Issue #2: 人に回しました（実行 ID r1） → 終了コード 1$/,
+  );
+  assert.match(
+    formatIssueOutcome(2, record({ status: "returned", quarantined: true }), 1),
+    /隔離しました/,
+  );
+  assert.match(formatIssueOutcome(2, record({ status: "returned" }), 1), /取り込む前に戻しました/);
+  assert.match(
+    formatIssueOutcome(2, record({ status: "failed", reason: "git が失敗" }), 1),
+    /失敗しました（git が失敗）/,
+  );
+  assert.equal(
+    formatIssueOutcome(3, null, 1),
+    "Issue #3: 実行記録を作る前に止まりました → 終了コード 1",
+  );
 });

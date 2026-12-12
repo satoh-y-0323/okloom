@@ -12,7 +12,9 @@
  * （hooks.json）を終わる前に動かし、その判定を stream-json の hook_response の行で返す。hook が止めても続けない。
  *
  * 起動のたびに台本の runs を先頭から 1 つずつ使う。何回目かは、台本の隣に置く呼び出しの記録
- * （<台本>.calls.jsonl。1 回の起動につき 1 行）の行数で決める。テストはこの記録を読んで、
+ * （<台本>.calls.jsonl。1 回の起動につき 1 行）の行数で決める。台本の byPrompt のキーのどれかがプロンプトに
+ * 含まれる起動は、runs の代わりにそのキーの台本を、同じキーに当たった前の起動の数で使う（同時に動く起動の
+ * 順番に左右されずに、Issue ごとの台本を決めるため）。テストはこの記録を読んで、
  * 渡された引数・作業ディレクトリ・プロンプト・OKLOOM_ で始まる環境変数を確かめられる。
  *
  * npm の依存を持たず、ビルドもしない（Node が型を取り除いてそのまま動かす）。公開する tarball には入れない。
@@ -102,6 +104,11 @@ export type FakeScript = {
   /** `--version` に返す文字列。既定は "0.0.0 (fake claude)" */
   readonly version?: string;
   readonly runs: readonly FakeRun[];
+  /**
+   * プロンプトに含まれる文字列ごとの台本。キーに当たった起動は runs ではなくこちらを先頭から使う（並べた Issue の
+   * テスト用。例：キー「Issue #2 を」で Issue #2 の作業役と評価役の台本を分ける）
+   */
+  readonly byPrompt?: Readonly<Record<string, readonly FakeRun[]>>;
 };
 
 export type FakeCall = {
@@ -340,9 +347,20 @@ function main(): void {
   }
   const prompt = readStdin();
   const callsFile = `${path}.calls.jsonl`;
-  const index = existsSync(callsFile)
-    ? readFileSync(callsFile, "utf8").split("\n").filter(Boolean).length
-    : 0;
+  const keys = Object.keys(script.byPrompt ?? {});
+  const key = keys.find((k) => prompt.includes(k));
+  const keyOf = (text: string): string | undefined => keys.find((k) => text.includes(k));
+  // 前の起動のプロンプト。同時に動くほかの起動が書きかけの行は読めないので飛ばす（同じキーの起動は順に動く）
+  const previous = (existsSync(callsFile) ? readFileSync(callsFile, "utf8").split("\n") : [])
+    .filter(Boolean)
+    .flatMap((line) => {
+      try {
+        return [(JSON.parse(line) as FakeCall).prompt];
+      } catch {
+        return [];
+      }
+    });
+  const index = previous.filter((p) => keyOf(p) === key).length;
   const env = Object.fromEntries(
     Object.entries(process.env).filter(
       (entry): entry is [string, string] =>
@@ -354,9 +372,12 @@ function main(): void {
   const call: FakeCall = { args, cwd: process.cwd(), prompt, env };
   appendFileSync(callsFile, `${JSON.stringify(call)}\n`);
 
-  const run = script.runs[index];
+  const runs = key === undefined ? script.runs : (script.byPrompt?.[key] ?? []);
+  const run = runs[index];
   if (run === undefined) {
-    fail(`台本の runs を使い切りました（${index + 1} 回目の起動）`);
+    fail(
+      `台本の ${key === undefined ? "runs" : `byPrompt「${key}」`} を使い切りました（${index + 1} 回目の起動）`,
+    );
   }
   checkExpect(run, args, prompt);
   act(run, process.cwd());

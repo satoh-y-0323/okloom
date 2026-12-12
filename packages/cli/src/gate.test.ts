@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  createE2eTurn,
   describeE2eTestChange,
   type EvidenceFile,
   formatGateFeedback,
@@ -181,4 +182,19 @@ test("E2E をやり直して通ったら、PR の本文に 1 回目の理由・�
   assert.match(formatGateFeedback(failedTwice), /同じコミットで 1 回やり直し、2 回とも落ちました/);
   assert.match(formatGateFeedback(failedTwice), /1 回目の理由: npm run screenshot が失敗しました/);
   assert.doesNotMatch(formatGateFeedback(failed), /やり直し/);
+});
+
+test("E2E の順番は来た順に 1 つずつ渡し、放すまで次に渡さない。放す関数は何度呼んでもよい（M5 #168）", async () => {
+  const turn = createE2eTurn();
+  const events: string[] = [];
+  const job = async (name: string, ms: number): Promise<void> => {
+    const release = await turn();
+    events.push(`${name}:start`);
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    events.push(`${name}:end`);
+    release();
+    release();
+  };
+  await Promise.all([job("a", 30), job("b", 0), job("c", 10)]);
+  assert.deepEqual(events, ["a:start", "a:end", "b:start", "b:end", "c:start", "c:end"]);
 });

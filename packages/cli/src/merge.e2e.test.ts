@@ -525,7 +525,7 @@ test("入力の安全対策：CI を待つ間に Issue が書き換えられた�
 
 test("GitHub のチェックが落ちたら、マージせずに人に回す。--no-merge なら自動マージに進まない", () => {
   const f = fixture("checks-failed");
-  f.gh([issueOf(5), issueOf(6)], [{ name: "test (windows)", conclusion: "FAILURE" }]);
+  f.gh([issueOf(5)], [{ name: "test (windows)", conclusion: "FAILURE" }]);
   const result = runSync(f, "app", [worker("ok"), evaluator]);
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.match(result.stdout, /GitHub のチェックが落ちました: test \(windows\)/);
@@ -533,6 +533,9 @@ test("GitHub のチェックが落ちたら、マージせずに人に回す。-
   assert.equal(runOf(f, 5).merge?.rounds[0]?.outcome, "checks_failed");
   assert.deepEqual(f.state().pullRequests?.[0]?.labels, ["okloom:needs-review"]);
 
+  // 2 件目は 1 回目の実行の後に立てる（一緒に立てると、1 回目の実行が同時に進める。M5 #168）
+  const state = f.state();
+  writeFileSync(f.ghState, JSON.stringify({ ...state, issues: [...state.issues, issueOf(6)] }));
   const { command, args, options } = runArgs(f, "app", [worker("ok"), evaluator], "second.json");
   const noMerge = spawnSync(command, [...args, "--no-merge"], options);
   assert.equal(noMerge.status, 0, noMerge.stderr + noMerge.stdout);

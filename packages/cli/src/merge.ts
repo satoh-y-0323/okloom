@@ -26,6 +26,7 @@ import { type ApprovalDecision, judgeApproval, parseNumstat } from "./approval.t
 import type { Output } from "./cli.ts";
 import { ConfigError, readConfigAtRef } from "./config.ts";
 import {
+  type E2eTurn,
   formatGateFeedback,
   type GateResult,
   type JudgedE2eTest,
@@ -369,6 +370,11 @@ export type AutoMergeOptions = {
   readonly github: GitHub;
   readonly output: Output;
   readonly timing: MergeTiming;
+  /**
+   * 検証ゲートの E2E の順番（gate.ts の E2eTurn。decisions.md「M5 #168」）。同じ okloom run の中で同時に動く
+   * ほかの Issue の検証ゲートと E2E が重ならないようにする。省略時は順番を取らない
+   */
+  readonly e2eTurn?: E2eTurn | undefined;
 };
 
 /** 自動マージを行い、結末を返す。人に回す・Issue を作るところまでここで行う */
@@ -513,6 +519,7 @@ async function mergeRounds(
           env: options.env,
           recordedBaseline: options.recordedBaseline,
           judgedE2eTests: options.judgedE2eTests,
+          e2eTurn: options.e2eTurn,
         });
         gateSummary = summarizeGate(gateDir, gate);
         if (!gate.ok) {
@@ -683,6 +690,7 @@ async function checkAfterMerge(
       projectDir: options.projectDir,
       outDir: join(options.runDir, AFTER_MERGE_GATE_DIR),
       env: options.env,
+      e2eTurn: options.e2eTurn,
     });
     if (gate.ok) {
       output.stdout("マージ後のベースブランチは検証ゲートに合格しました\n");

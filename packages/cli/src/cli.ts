@@ -31,7 +31,7 @@ const HELP = `使い方: okloom <コマンド>
   init           リポジトリのスタック（言語・版・フレームワーク・DB など）を検出し、確認してもらう
   baseline       記録した現在の動作（.okloom/baseline.json）と、いまの動作を比べる（差分テスト）
   ready          準備完了の条件（チェック・E2E・評価セット）を、プロジェクトごとに根拠つきで判定する
-  run            Issue を 1 件取り込み、worktree で作業役を起動する
+  run            Issue を取り込み、worktree で作業役を起動する（並べてよい Issue は同時に進める）
   retry <実行ID> 実行記録の Issue を、ベースの最新からやり直す
   clean          終わった実行と止まった採点の worktree を片付ける
   metrics        実行記録と GitHub から指標（結末・費用・リバート率・判断までの時間）を出す

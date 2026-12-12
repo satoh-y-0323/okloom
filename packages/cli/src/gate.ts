@@ -135,7 +135,33 @@ export type GateOptions = {
    * ベースを取り込んだ後の ①②）
    */
   readonly judgedE2eTests?: readonly JudgedE2eTest[];
+  /**
+   * ② E2E の段（やり直しと証拠を集めるところまで）の順番を取る関数（decisions.md「M5 #168」）。1 回の okloom run
+   * の中で同時に動く検証ゲートの E2E を 1 つずつ動かし、ポートなどの取り合いで落ちないようにする。省略時は
+   * 順番を取らない
+   */
+  readonly e2eTurn?: E2eTurn | undefined;
 };
+
+/** E2E の順番を取る。順番が来たら、順番を放す関数を返す */
+export type E2eTurn = () => Promise<() => void>;
+
+/**
+ * 来た順に 1 つずつ順番を渡す E2eTurn を作る（同じプロセスの中だけで効く）。放す関数は何度呼んでもよい
+ */
+export function createE2eTurn(): E2eTurn {
+  let tail: Promise<void> = Promise.resolve();
+  return async () => {
+    let open: () => void = () => {};
+    const done = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const previous = tail;
+    tail = previous.then(() => done);
+    await previous;
+    return open;
+  };
+}
 
 /** E2E のテストのファイル 1 つの、ベースからの変更 */
 export type E2eTestChange = {
@@ -817,27 +843,35 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       skippedStages.push(stage);
       continue;
     }
-    if (stage === "e2e") {
-      // setup と check が作ったファイルを証拠に数えないよう、E2E の前にも消す
-      removeEvidence(projectAbs, config);
+    // 同時に動くほかの検証ゲートの E2E と重ならないよう、E2E の段は順番を取ってから動かす（decisions.md「M5 #168」）
+    const release =
+      stage === "e2e" && options.e2eTurn !== undefined ? await options.e2eTurn() : null;
+    let failure: GateFailure | null;
+    try {
+      if (stage === "e2e") {
+        // setup と check が作ったファイルを証拠に数えないよう、E2E の前にも消す
+        removeEvidence(projectAbs, config);
+      }
+      const timeoutMs = options.timeoutMs?.[stage] ?? DEFAULT_COMMAND_TIMEOUT_MS;
+      const firstIndex = commands.length;
+      failure = await runCommands(stage, list, timeoutMs, "");
+      if (
+        stage === "e2e" &&
+        mode === "enforce" &&
+        failure !== null &&
+        (failure.kind === "command_failed" || failure.kind === "timeout")
+      ) {
+        // 同じコミットで E2E だけを 1 回やり直す。落ちた回の出力はログと e2eRetry に残す（decisions.md「M4 #149」）
+        const firstCommands = commands.splice(firstIndex);
+        removeEvidence(projectAbs, config);
+        const retried = await runCommands(stage, list, timeoutMs, "-retry");
+        e2eRetry = { firstFailure: failure, firstCommands, passed: retried === null };
+        failure = retried;
+      }
+      if (stage === "e2e") evidence = collectEvidence(projectAbs, outDir, config.e2e.evidence);
+    } finally {
+      release?.();
     }
-    const timeoutMs = options.timeoutMs?.[stage] ?? DEFAULT_COMMAND_TIMEOUT_MS;
-    const firstIndex = commands.length;
-    let failure = await runCommands(stage, list, timeoutMs, "");
-    if (
-      stage === "e2e" &&
-      mode === "enforce" &&
-      failure !== null &&
-      (failure.kind === "command_failed" || failure.kind === "timeout")
-    ) {
-      // 同じコミットで E2E だけを 1 回やり直す。落ちた回の出力はログと e2eRetry に残す（decisions.md「M4 #149」）
-      const firstCommands = commands.splice(firstIndex);
-      removeEvidence(projectAbs, config);
-      const retried = await runCommands(stage, list, timeoutMs, "-retry");
-      e2eRetry = { firstFailure: failure, firstCommands, passed: retried === null };
-      failure = retried;
-    }
-    if (stage === "e2e") evidence = collectEvidence(projectAbs, outDir, config.e2e.evidence);
     if (failure !== null) {
       if (mode !== "observe") return finish(failure);
       observed.push(failure);

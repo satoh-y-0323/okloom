@@ -48,6 +48,7 @@ test("最小の設定に既定値を埋める", () => {
     maxFailures: 3,
     approval: null,
     profile: "agile",
+    maxParallelIssues: 3,
     budget: { maxCostUsd: 5, maxMinutes: 60 },
     modes: {
       check: "enforce",
@@ -111,6 +112,15 @@ test("profile の不正な値は示す（M5 #166）", () => {
     /profile: agile・waterfall のどれかにしてください（いまの値: "Waterfall"）/,
   );
   assert.match(problemsOf({ ...minimal, profile: 1 }), /profile: agile・waterfall のどれか/);
+});
+
+test("同時に進める Issue の数の上限（maxParallelIssues）を読む。書かなければ 3、1 以上の整数だけ（M5 #168）", () => {
+  const written = validateConfig({ ...minimal, maxParallelIssues: 1 });
+  assert.ok(written.ok);
+  assert.equal(written.config.maxParallelIssues, 1);
+  for (const value of [0, -1, 1.5, "3"]) {
+    assert.match(problemsOf({ ...minimal, maxParallelIssues: value }), /maxParallelIssues/);
+  }
 });
 
 test("費用と時間の上限（budget）を読む。書かなかった項目は既定値", () => {
