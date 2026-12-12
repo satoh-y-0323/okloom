@@ -58,6 +58,8 @@ function write(root: string, files: Record<string, string>): void {
 
 const config = {
   version: 1,
+  // 作業役の起動の前にも動かす（M4 #152）。作業役（偽の claude）は deps-check.mjs で依存があるかを確かめる
+  setup: ["node setup.mjs"],
   check: { commands: ["node check.mjs"] },
   e2e: { commands: ["node e2e.mjs"], evidence: ["evidence/"] },
   protectedPaths: ["check.mjs", "e2e.mjs"],
@@ -78,6 +80,13 @@ const E2E = `import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 mkdirSync("evidence", { recursive: true });
 writeFileSync("evidence/result.txt", "value=" + readFileSync("src/value.txt", "utf8"));
 `;
+const SETUP = `import { mkdirSync, writeFileSync } from "node:fs";
+mkdirSync("deps", { recursive: true });
+writeFileSync("deps/installed.txt", "installed\\n");
+`;
+const DEPS_CHECK = `import { existsSync } from "node:fs";
+if (!existsSync("deps/installed.txt")) process.exit(1);
+`;
 const SHOW = `import { readFileSync } from "node:fs";
 process.stdout.write(readFileSync("src/value.txt", "utf8"));
 `;
@@ -97,7 +106,9 @@ git(["config", "user.email", "okloom-test@example.invalid"], repo);
 git(["config", "commit.gpgsign", "false"], repo);
 write(repo, {
   "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,
-  "app/.gitignore": "evidence/\n",
+  "app/.gitignore": "evidence/\ndeps/\n",
+  "app/setup.mjs": SETUP,
+  "app/deps-check.mjs": DEPS_CHECK,
   "app/check.mjs": CHECK,
   "app/e2e.mjs": E2E,
   "app/show.mjs": SHOW,
@@ -161,6 +172,8 @@ function worker(value: string): FakeRun {
     expect: { agent: "okloom:worker", promptIncludes: ["src/value.txt が ok になっている"] },
     writeFiles: { "src/value.txt": `${value}\n` },
     commands: [
+      // 依存（setup が入れる deps/）がなければ、偽の claude が失敗する（M4 #152）
+      ["node", "deps-check.mjs"],
       ["git", "add", "-A"],
       ["git", "commit", "--quiet", "-m", `value を ${value} にする`],
     ],

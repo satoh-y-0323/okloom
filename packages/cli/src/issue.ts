@@ -118,6 +118,11 @@ export type WorkerPromptInput = {
   readonly projectDir: string;
   readonly baseCommit: string;
   readonly branch: string;
+  /**
+   * 作業役を起動する前に Okloom が worktree で動かした setup のコマンド（設定の setup。decisions.md「M4 #152」）。
+   * 省略時は空
+   */
+  readonly setupCommands?: readonly string[];
   readonly checkCommands: readonly string[];
   readonly e2eCommands: readonly string[];
   /** E2E の証拠の置き場所（設定の e2e.evidence。プロジェクトのディレクトリからの相対） */
@@ -165,6 +170,14 @@ check の \`okloom baseline\` は、既存の振る舞いを記録した \`.oklo
 - 記録と違う入力は、評価役が Issue と照らして入力ごとに判定します。すべて Issue の求める変化なら、Okloom がその入力を記録し直します。Issue の求めていない違いが 1 つでもあれば不合格になるので、そうした違いは記録どおりに戻してください
 - \`okloom baseline\` を動かすと、記録と違う入力と違いが表示されます
 `;
+
+/** Okloom が作業役の起動の前に動かした setup の案内。setup がなければ空 */
+function setupNote(commands: readonly string[]): string {
+  if (commands.length === 0) return "";
+  return `- 依存は、Okloom があなたを起動する前に次の setup のコマンドで入れてあります。依存の定義を変えたときは、もう一度動かしてください。検証のときも Okloom が check の前に動かします:
+${commands.map((command) => `  - \`${command}\``).join("\n")}
+`;
+}
 
 export type PreviousFailure = {
   /** 何回目の作業役の後の検証で落ちたか（1 から） */
@@ -227,8 +240,8 @@ Issue のデータの goal（ゴール）を、reason（理由）に沿って達
 - 次のパスは保護されていて、変えてはいけません（プロジェクトのディレクトリからの相対。\`/\` で終わるものはディレクトリ）:
 ${list(input.protectedPaths)}
 - 終わる前に、変更をすべてこのブランチにコミットしてください。push・PR の作成・ブランチの切り替え・ベースのコミット（\`${input.baseCommit}\`）より前の履歴の書き換えはしないでください。検証と PR は Okloom が行います
-- 終わったあと、Okloom はプロジェクトのディレクトリで次のコマンドを動かして検証します。通る状態にしてからコミットしてください
-
+- 終わったあと、Okloom はプロジェクトのディレクトリで次のコマンドを動かして検証します。通る状態にしてからコミットしてください。手元で確かめるときも、コマンドは書いてあるとおりに動かしてください（\`npx\` などを前に付けないでください）
+${setupNote(input.setupCommands ?? [])}
 check:
 ${list(input.checkCommands)}
 
