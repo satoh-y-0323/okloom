@@ -128,6 +128,20 @@ const projectConfigs = {
     check: { commands: ["okloom-missing-tool-135 --noEmit"] },
     issueLabels: ["okloom", "example:no-deps"],
   },
+  // setup で依存（deps/installed.txt）を入れ、check はそれがないと落ちるプロジェクト（M4 #152）
+  "with-setup": {
+    ...config,
+    setup: ["node setup.mjs"],
+    check: { commands: ["node deps-check.mjs", "node check.mjs"] },
+    protectedPaths: [...config.protectedPaths, "setup.mjs", "deps-check.mjs"],
+    issueLabels: ["okloom", "example:with-setup"],
+  },
+  // setup が落ちるプロジェクト（M4 #152）
+  "setup-fails": {
+    ...config,
+    setup: ["node setup-fail.mjs"],
+    issueLabels: ["okloom", "example:setup-fails"],
+  },
 };
 /** .gitignore に証拠の置き場所を入れないプロジェクト */
 const unignoredProjects = new Set(["evidence-unignored"]);
@@ -194,6 +208,24 @@ for (const [project, projectConfig] of Object.entries(projectConfigs)) {
     [`${project}/src/value.txt`]: "base\n",
   });
 }
+// setup が入れる依存（git の管理外）と、それを確かめる check（M4 #152）
+write(seed, {
+  "with-setup/.gitignore": "evidence/\ndeps/\n",
+  "with-setup/setup.mjs": `import { mkdirSync, writeFileSync } from "node:fs";
+mkdirSync("deps", { recursive: true });
+writeFileSync("deps/installed.txt", "installed\\n");
+console.log("setup: installed");
+`,
+  "with-setup/deps-check.mjs": `import { existsSync } from "node:fs";
+if (!existsSync("deps/installed.txt")) {
+  console.error("deps-check: deps/installed.txt がありません（setup が動いていない）");
+  process.exit(1);
+}
+`,
+  "setup-fails/setup-fail.mjs": `console.error("setup: レジストリに届きません");
+process.exit(3);
+`,
+});
 git(["add", "-A"], seed);
 git(["commit", "--quiet", "-m", "init"], seed);
 git(["clone", "--quiet", "--bare", seed, remote], workDir);
@@ -805,6 +837,108 @@ test("作業役が何も変えなければ、check が落ちる（依存がな�
   );
   const run = readRunRecords(runsDirOf(user)).runs.find((r) => r.run.issue.number === 51)?.run;
   assert.equal(run?.attempts[0]?.outcome, "no_changes");
+});
+
+// M4 #152 作業役の起動の前に setup を動かし、作業役と Stop hook の check が依存の入った worktree で動く
+test("setup：作業役を起動する前に worktree で setup を動かし、Stop hook の check が依存の入った状態で通る", () => {
+  const s = scenario(
+    "with-setup",
+    [issueOf(52, "依存が要る Issue", ["okloom", "example:with-setup"])],
+    [
+      {
+        ...worker("ok", ["`node setup.mjs`", "`npx` などを前に付けないでください"]),
+        // 本物の claude と同じく、--plugin-dir のプラグインの Stop hook を動かす
+        stopHook: true,
+      },
+      evaluator(true),
+    ],
+    {},
+    "with-setup",
+    { OKLOOM_PLUGIN_DIR: fileURLToPath(new URL("../../../plugin", import.meta.url)) },
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.match(
+    result.stdout,
+    /作業役の起動の前に setup を動かします: node setup\.mjs\n[\s\S]*1 回目：作業役を起動します/,
+  );
+  const run = readRunRecords(runsDirOf(user)).runs.find((r) => r.run.issue.number === 52)?.run;
+  assert.ok(run);
+  assert.equal(run.status, "pr_created");
+  const runDir = join(runsDirOf(user), run.runId);
+  assert.match(readFileSync(join(runDir, "setup", "setup-1.log"), "utf8"), /setup: installed/);
+  // Stop hook は check（deps-check を含む）を動かし、依存があるので通した
+  const stopRecords = readFileSync(join(runDir, "stop-hook.jsonl"), "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { decision: string; problems: string[] });
+  assert.deepEqual(
+    stopRecords.map((r) => [r.decision, r.problems]),
+    [["pass", []]],
+  );
+  assert.equal(run.attempts.length, 1);
+  assert.equal(run.attempts[0]?.outcome, "passed");
+  assert.equal(run.environmentFailure, null);
+});
+
+test("setup が落ちたら、作業役を起動せず試行も使わずに Issue を戻し、続けば隔離する", () => {
+  const s = scenario(
+    "setup-fails",
+    [issueOf(53, "setup が落ちる", ["okloom", "example:setup-fails"])],
+    // 起動されないはずの作業役。呼ばれたら呼び出しの数で気づく
+    [worker("ok"), worker("ok")],
+    {},
+    "setup-fails",
+  );
+  const first = s.run();
+  assert.equal(first.status, 1, first.stdout);
+  assert.match(first.stderr, /setup の node setup-fail\.mjs が終了コード 3 で終わりました/);
+  assert.match(first.stderr, /レジストリに届きません/);
+  assert.match(first.stderr, /Issue #53 を取り込む前に戻しました/);
+  assert.equal(s.calls().length, 0);
+  assert.deepEqual(s.issue(53)?.labels, ["okloom", "example:setup-fails"]);
+  assert.equal(s.issue(53)?.comments, undefined);
+  const firstWorktree = /worktree: (.+)/.exec(first.stdout)?.[1]?.trim() ?? "";
+  assert.ok(firstWorktree);
+  assert.equal(existsSync(firstWorktree), false);
+  assert.doesNotMatch(git(["branch", "--list", "okloom/issue-53-*"], user), /okloom/);
+
+  const second = s.run();
+  assert.equal(second.status, 1, second.stdout);
+  assert.match(second.stderr, /Issue #53 を隔離しました（okloom:quarantined）/);
+  assert.equal(s.calls().length, 0);
+  assert.deepEqual(s.issue(53)?.labels, ["okloom", "example:setup-fails", "okloom:quarantined"]);
+  const comment = s.issue(53)?.comments?.[0] ?? "";
+  assert.match(comment, /claude か setup のコマンドが環境のせいで 2 回続けて/);
+  assert.match(
+    comment,
+    /\| setup \| `setup_failed` \| node setup-fail\.mjs が終了コード 3 で終わりました/,
+  );
+
+  const runs = readRunRecords(runsDirOf(user)).runs.filter((r) => r.run.issue.number === 53);
+  assert.deepEqual(
+    runs.map((r) => [
+      r.run.status,
+      r.run.environmentFailure?.role,
+      r.run.environmentFailure?.kind,
+      r.run.attempts.length,
+      r.run.quarantined,
+    ]),
+    [
+      ["returned", "setup", "setup_failed", 0, false],
+      ["returned", "setup", "setup_failed", 0, true],
+    ],
+  );
+  assert.match(
+    runs[0]?.run.reason ?? "",
+    /作業役の起動の前の setup が落ちたので、作業役を起動しませんでした/,
+  );
+  assert.match(runs[0]?.run.environmentFailure?.reason ?? "", /ログ: setup\/setup-1\.log/);
+  const runDir = join(runsDirOf(user), runs[0]?.run.runId ?? "");
+  assert.match(
+    readFileSync(join(runDir, "setup", "setup-1.log"), "utf8"),
+    /レジストリに届きません/,
+  );
 });
 
 /** 呼び出しの引数から、オプションの値を読む */
