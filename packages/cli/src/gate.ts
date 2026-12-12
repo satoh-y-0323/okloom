@@ -392,7 +392,73 @@ export type CommandExit = {
   readonly outputTail: string;
 };
 
-/** コマンドを shell を通して 1 つ動かし、出力をログに書く。時間の上限を超えたら子孫ごと止める */
+/**
+ * 子孫のプロセス ID（Windows 以外）。`ps` で親子をたどるので、別のプロセスグループやセッションに移った子孫
+ * （Playwright が detached で起動する webServer など）も含む。プロセスグループに送るだけでは、それが残り、
+ * 次に動かす E2E がポートを取れずに落ちる（decisions.md「M4 #149」）。ps を動かせなければ空
+ */
+export function descendantPids(root: number): number[] {
+  if (process.platform === "win32") return [];
+  const ps = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid="], { encoding: "utf8" });
+  if (ps.status !== 0 || typeof ps.stdout !== "string") return [];
+  const children = new Map<number, number[]>();
+  for (const line of ps.stdout.split("\n")) {
+    const [pid, ppid] = line.trim().split(/\s+/).map(Number);
+    if (
+      pid === undefined ||
+      ppid === undefined ||
+      !Number.isInteger(pid) ||
+      !Number.isInteger(ppid)
+    )
+      continue;
+    children.set(ppid, [...(children.get(ppid) ?? []), pid]);
+  }
+  const result: number[] = [];
+  const queue = [root];
+  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+    for (const child of children.get(next) ?? []) {
+      if (result.includes(child) || child === root) continue;
+      result.push(child);
+      queue.push(child);
+    }
+  }
+  return result;
+}
+
+function signalPids(pids: readonly number[], signal: "SIGTERM" | "SIGKILL"): void {
+  for (const pid of pids) {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // すでに終わっている
+    }
+  }
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** プロセスが終わるのを待つ。期限を過ぎても残っているものを返す */
+async function waitForExit(pids: readonly number[], timeoutMs: number): Promise<number[]> {
+  const deadline = Date.now() + timeoutMs;
+  let alive = pids.filter(isAlive);
+  while (alive.length > 0 && Date.now() < deadline) {
+    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    alive = alive.filter(isAlive);
+  }
+  return alive;
+}
+
+/**
+ * コマンドを shell を通して 1 つ動かし、出力をログに書く。時間の上限を超えたら子孫ごと止め、別のプロセス
+ * グループに移った子孫も終わるのを待ってから返す（同じコマンドを続けて動かしてもポートなどがぶつからないように）
+ */
 export function executeCommand(
   command: string,
   cwd: string,
@@ -428,17 +494,30 @@ export function executeCommand(
     });
 
     let killTimer: NodeJS.Timeout | undefined;
+    // 時間切れのときに止めた子孫。プロセスグループの外に移ったものも、ここから直接止める
+    let descendants: number[] = [];
     const timer = setTimeout(() => {
       timedOut = true;
+      descendants = child.pid === undefined ? [] : descendantPids(child.pid);
       killTree(child, "SIGTERM");
-      killTimer = setTimeout(() => killTree(child, "SIGKILL"), KILL_GRACE_MS);
+      signalPids(descendants, "SIGTERM");
+      killTimer = setTimeout(() => {
+        killTree(child, "SIGKILL");
+        signalPids(descendants, "SIGKILL");
+      }, KILL_GRACE_MS);
     }, timeoutMs);
 
     child.on("error", (error) => {
       spawnError = error.message;
     });
-    child.on("close", (exitCode, signal) => {
+    child.on("close", async (exitCode, signal) => {
       clearTimeout(timer);
+      if (descendants.length > 0) {
+        // シェルが終わっても、止めた子孫がまだ終わっていないことがある。終わるまで待ち、残れば SIGKILL で止める
+        const left = await waitForExit(descendants, KILL_GRACE_MS);
+        signalPids(left, "SIGKILL");
+        await waitForExit(left, KILL_GRACE_MS);
+      }
       clearTimeout(killTimer);
       for (const decoder of decoders) append(decoder.end());
       log.end(() => resolvePromise({ exitCode, signal, timedOut, spawnError, outputTail: output }));
@@ -823,7 +902,8 @@ export function formatGateFeedback(result: GateResult): string {
   ];
   if (result.e2eRetry !== null && !result.e2eRetry.passed) {
     lines.push(
-      "E2E は環境の揺らぎかを見分けるため同じコミットで 1 回やり直し、2 回とも落ちました。下はやり直した回の出力です。",
+      "E2E は環境の揺らぎかを見分けるため同じコミットで 1 回やり直し、2 回とも落ちました。理由と出力はやり直した回のものです。",
+      `1 回目の理由: ${result.e2eRetry.firstFailure.reason}`,
     );
   }
   if (failure.paths.length > 0) {

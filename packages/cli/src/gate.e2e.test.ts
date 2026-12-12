@@ -58,7 +58,11 @@ const E2E = `import { existsSync, mkdirSync, readFileSync, writeFileSync } from 
 import { spawn } from "node:child_process";
 const value = readFileSync("src/value.txt", "utf8").trim();
 console.log("e2e: " + value);
-if (value === "slow") {
+if (value === "slow-detached") {
+  // Playwright の webServer のように、別のプロセスグループ（セッション）に移る孫を作る
+  spawn(process.execPath, ["-e", "setTimeout(() => require('node:fs').writeFileSync('late-detached.txt', 'x'), 4000)"], { stdio: "ignore", detached: true });
+  setTimeout(() => {}, 60000);
+} else if (value === "slow") {
   // 孫プロセスも作る。時間切れのとき、孫まで止まることを確かめる
   spawn(process.execPath, ["-e", "setTimeout(() => require('node:fs').writeFileSync('late.txt', 'x'), 4000)"], { stdio: "inherit" });
   setTimeout(() => {}, 60000);
@@ -107,7 +111,7 @@ function makeRepo(name: string, override: ConfigOverride = {}): { repo: string; 
   write(repo, {
     "README.md": "# repo\n",
     "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,
-    "app/.gitignore": "evidence/\nlate.txt\nflaky.txt\n",
+    "app/.gitignore": "evidence/\nlate.txt\nlate-detached.txt\nflaky.txt\n",
     "app/check.mjs": CHECK,
     "app/e2e.mjs": E2E,
     "app/src/value.txt": "base\n",
@@ -514,6 +518,17 @@ test("時間の上限を超えたら、孫プロセスまで止めて不合格",
   // 孫プロセスは 4 秒後にファイルを書く。止まっていれば書かれない
   await sleep(5000);
   assert.equal(existsSync(join(repo, "app", "late.txt")), false);
+});
+
+test("時間切れでは、別のプロセスグループに移った孫も止める（M4 #149。残るとやり直した E2E がポートを取れない）", async () => {
+  const { repo, base } = worked("timeout-detached", "slow-detached");
+  const result = await gate(repo, base, { timeoutMs: { e2e: 1500 } });
+
+  assert.equal(result.failure?.kind, "timeout");
+  assert.equal(result.e2eRetry?.firstFailure.kind, "timeout");
+  // 孫は 4 秒後にファイルを書く。止まっていれば書かれない
+  await sleep(5000);
+  assert.equal(existsSync(join(repo, "app", "late-detached.txt")), false);
 });
 
 test("出力先が worktree の中か、空でなければ例外を投げる", async () => {

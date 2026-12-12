@@ -179,5 +179,6 @@ test("E2E をやり直して通ったら、PR の本文に 1 回目の理由・�
   };
   assert.match(formatGateReport(failedTwice), /また落ちました/);
   assert.match(formatGateFeedback(failedTwice), /同じコミットで 1 回やり直し、2 回とも落ちました/);
+  assert.match(formatGateFeedback(failedTwice), /1 回目の理由: npm run screenshot が失敗しました/);
   assert.doesNotMatch(formatGateFeedback(failed), /やり直し/);
 });
