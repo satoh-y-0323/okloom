@@ -7,14 +7,17 @@ import {
   type CheckResult,
   EVAL_RESULT_FILE,
   type EvalRunResult,
+  effortOrder,
   formatEvalTable,
   isMatched,
   normalizeNewlines,
   outcomeOfStatus,
   readEvalResult,
+  summarizeByStrategy,
   summarizeEval,
 } from "./eval.ts";
 import type { EvalCase } from "./eval-set.ts";
+import { chooseStrategy, withFixedEffort } from "./strategy.ts";
 
 const root = mkdtempSync(join(tmpdir(), "okloom-eval-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -277,4 +280,96 @@ test("評価役の理由の文と E2E のテストの変更の照らし合わせ
   );
   // E2E のテストを変えた判定がなければ節を出さない
   assert.doesNotMatch(formatEvalTable(summary()), /評価役の理由の文と E2E/);
+});
+
+test("--effort の値は、回ごとに順番を 1 つずつずらして動かす（M5 #169）", () => {
+  assert.deepEqual(effortOrder(["low", "high"], 1), ["low", "high"]);
+  assert.deepEqual(effortOrder(["low", "high"], 2), ["high", "low"]);
+  assert.deepEqual(effortOrder(["low", "high"], 3), ["low", "high"]);
+  assert.deepEqual(effortOrder(["selector", "low", "max"], 2), ["low", "max", "selector"]);
+  assert.deepEqual(effortOrder(["selector"], 5), ["selector"]);
+  assert.deepEqual(effortOrder([], 1), []);
+});
+
+test("構成と effort の組み合わせごとに、点数・費用・時間・試行と事例ごとの内訳を並べる（M5 #169）", () => {
+  const selected = chooseStrategy({
+    config: {
+      effort: { worker: null, evaluator: null },
+      profile: "agile",
+      approval: null,
+      budget: { maxCostUsd: 5, maxMinutes: 60 },
+    },
+    issue: { body: "", done: "", labels: [] },
+    history: null,
+  });
+  const low = withFixedEffort(selected, "low");
+  const high = withFixedEffort(selected, "high");
+  const runs = [
+    runOf("b", 1, { strategy: low, costUsd: 1, gradingCostUsd: 0.5 }),
+    runOf("a", 1, { strategy: high, costUsd: 3, gradingCostUsd: 0.5, durationMs: 120_000 }),
+    runOf("a", 1, { strategy: low, matched: false, costUsd: 1, gradingCostUsd: null, attempts: 2 }),
+    runOf("a", 2, { strategy: high, costUsd: 3, gradingCostUsd: 0.5, durationMs: 180_000 }),
+    runOf("a", 2, { strategy: null }),
+  ];
+  const groups = summarizeByStrategy(runs, ["a", "b"]);
+  const lowKey = "single・作業役 low（採点で固定）・評価役 low（採点で固定）";
+  const highKey = "single・作業役 high（採点で固定）・評価役 high（採点で固定）";
+  assert.deepEqual(
+    groups.map((g) => [g.strategy, g.matched, g.runs, g.costUsd, g.meanDurationMs, g.attempts]),
+    [
+      [lowKey, 1, 2, 2.5, 60_000, 3],
+      [highKey, 2, 2, 7, 150_000, 2],
+      ["記録なし", 1, 1, 1.5, 60_000, 1],
+    ],
+  );
+  // 事例の内訳は渡した事例の順
+  assert.deepEqual(
+    groups[0]?.cases.map((c) => [c.id, c.matched, c.runs, c.meanCostUsd, c.meanAttempts]),
+    [
+      ["a", 0, 1, 1, 2],
+      ["b", 1, 1, 1.5, 1],
+    ],
+  );
+  assert.deepEqual(summarizeByStrategy([]), []);
+
+  const result = summarizeEval({
+    evalId: "E",
+    repoRoot: "/repo",
+    projectDir: "app",
+    harness: {
+      okloomVersion: "0.0.0",
+      commit: "c".repeat(40),
+      dirty: false,
+      source: "checkout",
+      pluginDir: null,
+    },
+    startedAt: "2026-12-11T00:00:00.000Z",
+    finishedAt: "2026-12-11T00:10:00.000Z",
+    repeat: 2,
+    efforts: ["low", "high"],
+    cases: [evalCase("a", []), evalCase("b", [])],
+    runs: runs.slice(0, 4),
+  });
+  assert.deepEqual(result.efforts, ["low", "high"]);
+  assert.deepEqual(
+    result.byStrategy?.map((g) => g.strategy),
+    [lowKey, highKey],
+  );
+  const table = formatEvalTable(result);
+  assert.match(table, /- effort の指定: low、high\n/);
+  assert.match(table, /1 つの事例を effort の値ごとに 2 回動かした/);
+  assert.match(
+    table,
+    /\| single・作業役 high（採点で固定）・評価役 high（採点で固定） \| 2\/2（100%） \| \$7\.00 \| \$3\.50 \| 2 分 30 秒 \| 1\.0 \|/,
+  );
+  assert.match(
+    table,
+    /\| a \| single・作業役 low（採点で固定）・評価役 low（採点で固定） \| 0\/1（0%） \| \$1\.00 \| 1 分 \| 2\.0 \|/,
+  );
+  // --effort を書かない採点（と足す前の結果）は selector だけ
+  const plain = summary();
+  assert.deepEqual(plain.efforts, ["selector"]);
+  assert.match(formatEvalTable(plain), /- effort の指定: selector（戦略セレクタが選ぶ）/);
+  const { efforts: _e, byStrategy: _b, ...before } = plain;
+  assert.match(formatEvalTable(before), /## 構成と effort ごと\n\n\| 構成と effort/);
 });

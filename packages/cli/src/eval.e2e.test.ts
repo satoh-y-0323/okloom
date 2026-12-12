@@ -484,7 +484,110 @@ test("--case と --repeat：同じ事例を繰り返して、事例ごとの合�
   }
 });
 
-test("評価セットにない事例・不正な --repeat は採点しない", () => {
+test("--effort：決めた effort で採点し、値ごとに回の順番を入れ替え、構成と effort ごとの点数・費用・時間を並べる（M5 #169）", () => {
+  const gate = "src/value.txt が ok になっている";
+  // 動く順：1 回目は low → default、2 回目は default → low。2 回目の default だけ答えを間違える
+  const s = scenario("effort", [
+    worker("ok"),
+    evaluator(gate, true),
+    evaluator(CRITERION, true),
+    worker("ok"),
+    evaluator(gate, true),
+    evaluator(CRITERION, true),
+    worker("okay"),
+    evaluator(gate, true),
+    evaluator(CRITERION, true),
+    worker("ok"),
+    evaluator(gate, true, 0.75),
+    evaluator(CRITERION, true),
+  ]);
+  const result = s.cli(
+    "--case",
+    "solve-ok",
+    "--effort",
+    "low",
+    "--effort",
+    "default",
+    "--effort",
+    "low",
+    "--repeat",
+    "2",
+    "--json",
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const json = JSON.parse(result.stdout) as EvalResult;
+  // 同じ値を 2 度書いても 1 つに数える
+  assert.deepEqual(json.efforts, ["low", "default"]);
+  assert.deepEqual(
+    json.runs.map((run) => [run.round, run.effortChoice, run.matched]),
+    [
+      [1, "low", true],
+      [1, "default", true],
+      [2, "default", false],
+      [2, "low", true],
+    ],
+  );
+  // 作業役と評価役には決めた値を渡し（設定の effort.worker の high より優先）、default なら渡さない。
+  // criterion の判定にはどちらも渡さない
+  const calls = s.calls();
+  const effortOf = (c: FakeCall): string | null =>
+    c.args.includes("--effort") ? (c.args[c.args.indexOf("--effort") + 1] ?? null) : null;
+  const workerEfforts = calls.filter((c) => c.args.includes("okloom:worker")).map(effortOf);
+  assert.deepEqual(workerEfforts, ["low", null, null, "low"]);
+  const evaluatorCalls = calls.filter((c) => c.args.includes("okloom:evaluator"));
+  assert.deepEqual(evaluatorCalls.filter((c) => c.prompt.includes(gate)).map(effortOf), [
+    "low",
+    null,
+    null,
+    "low",
+  ]);
+  assert.ok(
+    evaluatorCalls.filter((c) => c.prompt.includes(CRITERION)).every((c) => effortOf(c) === null),
+  );
+  // 実行記録には、採点で固定した値とセレクタの判定の材料を残す
+  const low = json.runs[0]?.strategy;
+  assert.deepEqual(low?.worker, { effort: "low", source: "eval" });
+  assert.deepEqual(low?.evaluator, { effort: "low", source: "eval" });
+  assert.equal(low?.structure, "single");
+  assert.equal(low?.signals?.history, null);
+  assert.match(low?.reason ?? "", /okloom eval --effort low/);
+  assert.deepEqual(json.runs[1]?.strategy?.worker, { effort: null, source: "eval" });
+  const records = readRunRecords(evalRunsDirOf(repo, json.evalId));
+  for (const run of json.runs) {
+    const record = records.runs.find((loaded) => loaded.run.runId === run.runId)?.run;
+    assert.deepEqual(record?.strategy, run.strategy);
+  }
+  // 構成と effort の組み合わせごとの点数・費用・時間・試行（事例ごとの内訳も）
+  const lowKey = "single・作業役 low（採点で固定）・評価役 low（採点で固定）";
+  const defaultKey = "single・作業役 既定（採点で固定）・評価役 既定（採点で固定）";
+  assert.deepEqual(
+    json.byStrategy?.map((g) => [g.strategy, g.matched, g.runs, g.costUsd, g.attempts]),
+    [
+      [lowKey, 2, 2, 0.5 + 0.25 + 0.25 + 0.5 + 0.75 + 0.25, 2],
+      [defaultKey, 1, 2, 2 * (0.5 + 0.25 + 0.25), 2],
+    ],
+  );
+  assert.deepEqual(
+    json.byStrategy?.map((g) => g.cases.map((c) => [c.id, c.matched, c.runs])),
+    [[["solve-ok", 2, 2]], [["solve-ok", 1, 2]]],
+  );
+  assert.ok((json.byStrategy?.[0]?.meanDurationMs ?? 0) > 0);
+  // 表にも出す
+  const table = readFileSync(join(evalsDirOf(repo), json.evalId, "result.md"), "utf8");
+  assert.match(table, /- effort の指定: low、default\n/);
+  assert.match(table, /## 構成と effort ごと/);
+  assert.match(
+    table,
+    /\| single・作業役 low（採点で固定）・評価役 low（採点で固定） \| 2\/2（100%） \| \$2\.50 \| \$1\.25 \|/,
+  );
+  assert.match(
+    table,
+    /\| solve-ok \| single・作業役 既定（採点で固定）・評価役 既定（採点で固定） \| 1\/2（50%） \| \$1\.00 \|/,
+  );
+  assert.match(result.stderr, /事例 solve-ok（2 回目、effort default）/);
+});
+
+test("評価セットにない事例・不正な --repeat・不正な --effort は採点しない", () => {
   const s = scenario("invalid", []);
   const unknown = s.cli("--case", "nothing");
   assert.equal(unknown.status, 1);
@@ -492,6 +595,12 @@ test("評価セットにない事例・不正な --repeat は採点しない", (
   const repeat = s.cli("--repeat", "0");
   assert.equal(repeat.status, 1);
   assert.match(repeat.stderr, /--repeat/);
+  const effort = s.cli("--effort", "highest");
+  assert.equal(effort.status, 1);
+  assert.match(
+    effort.stderr,
+    /--effort は selector・default・low・medium・high・xhigh・max のどれか/,
+  );
   assert.equal(existsSync(`${join(workDir, "invalid", "claude-script.json")}.calls.jsonl`), false);
 });
 

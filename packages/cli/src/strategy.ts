@@ -21,6 +21,7 @@
 import {
   allowsParallelIssues,
   EFFORT_ROLES,
+  EFFORTS,
   type Effort,
   type EffortRole,
   type OkloomConfig,
@@ -34,9 +35,9 @@ export type Structure = (typeof STRUCTURES)[number];
 
 /**
  * 値の出どころ。config：設定で固定した。selector：戦略セレクタが選んだ（M5 #167）。default：何も選ばず既定
- * （effort なら claude の既定）
+ * （effort なら claude の既定）。eval：`okloom eval --effort` で採点のために固定した（M5 #169）
  */
-export const STRATEGY_SOURCES = ["config", "selector", "default"] as const;
+export const STRATEGY_SOURCES = ["config", "selector", "default", "eval"] as const;
 export type StrategySource = (typeof STRATEGY_SOURCES)[number];
 
 /** 役 1 つの effort。effort が null なら `--effort` を渡さない（claude の既定） */
@@ -301,6 +302,34 @@ export function withStructure(
   return { ...strategy, structure, reason };
 }
 
+/**
+ * `okloom eval --effort` で選べる値（M5 #169）。selector：戦略セレクタの選び方（`okloom run` と同じ）。default：
+ * 作業役と評価役に `--effort` を渡さない（claude の既定）。low〜max：作業役と評価役の両方をその段に固定する
+ */
+export const EFFORT_CHOICES = ["selector", "default", ...EFFORTS] as const;
+export type EffortChoice = (typeof EFFORT_CHOICES)[number];
+
+/**
+ * 採点のために effort を固定する（M5 #169）。selector ならそのまま返す。それ以外は、作業役と評価役の両方を
+ * choice（default なら claude の既定）にし、出どころを eval にする。設定（effort）の固定より優先する。判定の材料
+ * （signals）と並列の可否はセレクタのものを残し、セレクタならどう選んだかを記録から比べられるようにする。構成は
+ * 採点では single のまま（事例を 1 つずつ動かす）。純粋な関数
+ */
+export function withFixedEffort(strategy: StrategyRecord, choice: EffortChoice): StrategyRecord {
+  if (choice === "selector") return strategy;
+  const role: RoleEffort = { effort: choice === "default" ? null : choice, source: "eval" };
+  const fixed =
+    choice === "default"
+      ? "採点で effort を固定した（okloom eval --effort default）。作業役と評価役に --effort を渡さず claude の既定"
+      : `採点で effort を固定した（okloom eval --effort ${choice}）。作業役と評価役を ${choice}（設定の固定より優先）`;
+  return {
+    ...strategy,
+    worker: role,
+    evaluator: role,
+    reason: `${fixed}。セレクタの判定は使わない（セレクタなら：${strategy.reason}）`,
+  };
+}
+
 /** claude の起動に渡す effort（runClaude の options に広げる）。null なら何も渡さない */
 export function effortOption(role: RoleEffort): { readonly effort?: Effort } {
   return role.effort === null ? {} : { effort: role.effort };
@@ -310,10 +339,13 @@ const SOURCE_SUFFIX: Readonly<Record<StrategySource, string>> = {
   config: "（設定）",
   selector: "（セレクタ）",
   default: "",
+  eval: "（採点で固定）",
 };
 
 const effortText = (role: RoleEffort): string =>
-  role.effort === null ? "既定" : `${role.effort}${SOURCE_SUFFIX[role.source]}`;
+  role.effort === null
+    ? `既定${role.source === "eval" ? SOURCE_SUFFIX.eval : ""}`
+    : `${role.effort}${SOURCE_SUFFIX[role.source]}`;
 
 /**
  * 人が読む短い形。例：「single・作業役 high（セレクタ）・評価役 既定」。記録がなければ「記録なし」。並列の可否は

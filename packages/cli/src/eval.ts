@@ -15,6 +15,9 @@
  *   EvalResult）と `result.md`（人が読む表）、`runs/<実行 ID>/` に実行ごとの run.json と記録（hook の記録も同じ場所）。
  *   始めに `process.json`（liveness.ts。PID・ホスト名・開始時刻）を書き、`okloom clean` が途中で止まった採点の
  *   worktree を見分けられるようにする（docs/decisions.md「M4 #148」）。`result.json` があれば終わった採点
+ * - effort は既定では `okloom run` と同じく戦略セレクタが選ぶ。`--effort` で、作業役と評価役の effort を決めた値
+ *   （claude の既定・low〜max）に固定して採点でき、何度も書けば値ごとに全事例を動かす。結果は、構成と effort の
+ *   組み合わせごとに点数・費用・時間・試行を並べる（docs/decisions.md「M5 #169」）
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -67,8 +70,11 @@ import { stackNotesAtRef } from "./stack-pack.ts";
 import {
   chooseStrategy,
   countStrategies,
+  EFFORT_CHOICES,
+  type EffortChoice,
   formatStrategy,
   type StrategyRecord,
+  withFixedEffort,
 } from "./strategy.ts";
 import {
   type InspectionResult,
@@ -163,6 +169,11 @@ export type EvalRunResult = {
    * 事例を始められずに run.json を書けなければ null
    */
   readonly strategy?: StrategyRecord | null;
+  /**
+   * この実行で使った `--effort` の値（M5 #169 で版 3 のまま足した項目。足す前の結果にはない）。selector なら
+   * 戦略セレクタが選んだ
+   */
+  readonly effortChoice?: EffortChoice;
 };
 
 /** 点数（合った回の割合） */
@@ -198,6 +209,101 @@ export type EvalCost = {
   readonly meanAttempts: number;
 };
 
+/** 構成と effort の組み合わせ 1 つの、事例 1 つの点数とコスト */
+export type StrategyCaseSummary = EvalScore & {
+  readonly id: string;
+  readonly meanCostUsd: number;
+  readonly meanDurationMs: number;
+  readonly meanAttempts: number;
+};
+
+/**
+ * 構成と effort の組み合わせ（strategy.ts の formatStrategy の形）ごとの点数・費用・時間・試行（M5 #169）。
+ * 費用は実行と criterion の判定の合計
+ */
+export type StrategySummary = EvalScore & {
+  /** formatStrategy の形。例：「single・作業役 high（採点で固定）・評価役 high（採点で固定）」 */
+  readonly strategy: string;
+  readonly costUsd: number;
+  readonly meanCostUsd: number;
+  readonly durationMs: number;
+  readonly meanDurationMs: number;
+  readonly attempts: number;
+  readonly meanAttempts: number;
+  /** 事例ごとの内訳（この組み合わせで動いた事例だけ。事例の順） */
+  readonly cases: readonly StrategyCaseSummary[];
+};
+
+/** summarizeByStrategy に渡す実行（EvalRunResult の一部） */
+export type StrategyRun = Pick<
+  EvalRunResult,
+  "caseId" | "matched" | "costUsd" | "gradingCostUsd" | "durationMs" | "attempts" | "strategy"
+>;
+
+/**
+ * 実行を構成と effort の組み合わせごとにまとめる（純粋な関数。M5 #169）。組み合わせは出てきた順、事例の内訳は
+ * caseIds の順（caseIds にない事例は出てきた順で後ろに付ける）。`okloom compare` も新旧それぞれに使う
+ */
+export function summarizeByStrategy(
+  runs: readonly StrategyRun[],
+  caseIds: readonly string[] = [],
+): StrategySummary[] {
+  const groups = new Map<string, StrategyRun[]>();
+  for (const run of runs) {
+    const key = formatStrategy(run.strategy);
+    groups.set(key, [...(groups.get(key) ?? []), run]);
+  }
+  const sum = (values: readonly number[]): number => values.reduce((a, b) => a + b, 0);
+  const costOf = (run: StrategyRun): number => run.costUsd + (run.gradingCostUsd ?? 0);
+  const totals = (own: readonly StrategyRun[]) => {
+    const matched = own.filter((run) => run.matched).length;
+    const costUsd = sum(own.map(costOf));
+    const durationMs = sum(own.map((run) => run.durationMs));
+    const attempts = sum(own.map((run) => run.attempts));
+    const mean = (value: number): number => (own.length === 0 ? 0 : value / own.length);
+    return {
+      matched,
+      runs: own.length,
+      rate: own.length === 0 ? 0 : matched / own.length,
+      costUsd,
+      meanCostUsd: mean(costUsd),
+      durationMs,
+      meanDurationMs: mean(durationMs),
+      attempts,
+      meanAttempts: mean(attempts),
+    };
+  };
+  return [...groups].map(([strategy, own]) => {
+    const ids = [
+      ...caseIds.filter((id) => own.some((run) => run.caseId === id)),
+      ...new Set(own.map((run) => run.caseId).filter((id) => !caseIds.includes(id))),
+    ];
+    return {
+      strategy,
+      ...totals(own),
+      cases: ids.map((id): StrategyCaseSummary => {
+        const t = totals(own.filter((run) => run.caseId === id));
+        return {
+          id,
+          matched: t.matched,
+          runs: t.runs,
+          rate: t.rate,
+          meanCostUsd: t.meanCostUsd,
+          meanDurationMs: t.meanDurationMs,
+          meanAttempts: t.meanAttempts,
+        };
+      }),
+    };
+  });
+}
+
+/** `--effort` の値を、回ごとに順番を入れ替えて並べる（1 回目はそのまま、2 回目は 1 つずらす…）。純粋な関数 */
+export function effortOrder(choices: readonly EffortChoice[], round: number): EffortChoice[] {
+  if (choices.length === 0) return [];
+  const shift = (round - 1) % choices.length;
+  return [...choices.slice(shift), ...choices.slice(0, shift)];
+}
+
 /** result.json の中身 */
 export type EvalResult = {
   readonly version: typeof EVAL_RESULT_VERSION;
@@ -212,8 +318,12 @@ export type EvalResult = {
   readonly startedAt: string;
   readonly finishedAt: string;
   readonly durationMs: number;
-  /** 1 つの事例を動かした回数 */
+  /** 1 つの事例を、`--effort` の値 1 つにつき動かした回数 */
   readonly repeat: number;
+  /**
+   * `--effort` の値（書いた順。M5 #169 で版 3 のまま足した項目。足す前の結果にはなく、selector だけとみなす）
+   */
+  readonly efforts?: readonly EffortChoice[];
   readonly score: EvalScore & {
     /** 途中で止まった回（合わなかった回に数える） */
     readonly aborted: number;
@@ -233,9 +343,16 @@ export type EvalResult = {
    * tallyReasonChecks。M4 #151 で版 3 のまま足した項目。足す前の結果にはない）
    */
   readonly reasonChecks?: ReasonTally;
+  /**
+   * 構成と effort の組み合わせごとの点数・費用・時間・試行（summarizeByStrategy。M5 #169 で版 3 のまま足した
+   * 項目。足す前の結果にはない）
+   */
+  readonly byStrategy?: readonly StrategySummary[];
   /** 実行ごと（動かした順） */
   readonly runs: readonly EvalRunResult[];
 };
+
+const EFFORTS_TEXT = EFFORT_CHOICES.filter((c) => c !== "selector" && c !== "default").join("・");
 
 export const EVAL_HELP = `使い方: okloom eval [オプション]
 
@@ -247,6 +364,10 @@ export const EVAL_HELP = `使い方: okloom eval [オプション]
 （command・unchanged は決定論、criterion は検証に合格したときに評価役が判定）が通るか、費用・時間・
 試行の回数、実行記録（run.json）の場所を記録する。点数は「結末が合い、checks に落ちたものがない回」の
 割合。途中で止まった回は合わなかった回に数える。
+
+effort は既定では okloom run と同じく戦略セレクタが選ぶ（採点では過去の実行記録を使わない）。--effort で
+決めた値に固定でき、構成と effort の組み合わせごとに点数・費用・時間・試行を並べる。構成は、事例を 1 つずつ
+動かすのでいつも single。
 
 E2E のテストの置き場所（設定の e2e.tests）の中のファイルが変わった試行では、評価役の理由の文（完了条件ごとの
 理由・指摘・まとめ）のどれもが、そのファイルにも E2E のテストの変更にも触れていない判定を数える（決定論。
@@ -261,7 +382,11 @@ result.md（表）を書き、実行ごとの記録を runs/<実行 ID>/ に置�
 オプション:
   --project <dir>   リポジトリのルートからのプロジェクトのディレクトリ（既定: いまのディレクトリ）
   --case <id>       採点する事例（何度でも指定できる。既定: すべて）
-  --repeat <n>      1 つの事例を動かす回数（既定: 1）
+  --repeat <n>      1 つの事例を動かす回数（既定: 1。--effort を複数書いたら値ごとの回数）
+  --effort <値>     作業役と評価役の effort の決め方（何度でも指定できる。既定: selector）。
+                    selector = okloom run と同じく戦略セレクタが選ぶ、default = --effort を渡さない
+                    （claude の既定）、${EFFORTS_TEXT} = 両方をその段に固定する（設定の effort より優先）。
+                    複数書くと値ごとに全事例を動かし、回ごとに値の順番を入れ替える
   --keep-worktrees  終わった実行の worktree とブランチを残す（既定: 差分を記録に残して片付ける）
   --out <dir>       result.json と result.md の写しを置くディレクトリ
   --json            表の代わりに result.json の中身を標準出力に出す
@@ -345,6 +470,7 @@ export function summarizeEval(input: {
   readonly startedAt: string;
   readonly finishedAt: string;
   readonly repeat: number;
+  readonly efforts?: readonly EffortChoice[];
   readonly cases: readonly EvalCase[];
   readonly runs: readonly EvalRunResult[];
 }): EvalResult {
@@ -389,6 +515,7 @@ export function summarizeEval(input: {
     finishedAt: input.finishedAt,
     durationMs: Date.parse(input.finishedAt) - Date.parse(input.startedAt),
     repeat: input.repeat,
+    efforts: input.efforts ?? ["selector"],
     score: { ...scoreOf(runs), aborted: runs.filter((run) => run.outcome === "aborted").length },
     cost: {
       totalUsd: runUsd + gradingUsd,
@@ -404,6 +531,10 @@ export function summarizeEval(input: {
     cases,
     inspections: tallyInspections(runs.flatMap((run) => run.inspections)),
     reasonChecks: tallyReasonChecks(runs.flatMap((run) => run.reasonChecks ?? [])),
+    byStrategy: summarizeByStrategy(
+      runs,
+      input.cases.map((c) => c.id),
+    ),
     runs,
   };
 }
@@ -436,15 +567,39 @@ export function formatStrategyCounts(
   return counts.map((c) => `${c.strategy} ×${c.runs}`).join("、");
 }
 
+/** 構成と effort の組み合わせごとの表（Markdown の行）。eval と compare で使う */
+export function formatStrategySummaryLines(summaries: readonly StrategySummary[]): string[] {
+  if (summaries.length === 0) return ["実行がありません"];
+  return [
+    "| 構成と effort | 合った | 費用 | 1 回あたりの費用 | 1 回あたりの時間 | 1 回あたりの試行 |",
+    "|---|---|---:|---:|---:|---:|",
+    ...summaries.map(
+      (s) =>
+        `| ${cell(s.strategy)} | ${percent(s)} | ${usd(s.costUsd)} | ${usd(s.meanCostUsd)} | ${minutes(s.meanDurationMs)} | ${s.meanAttempts.toFixed(1)} |`,
+    ),
+    "",
+    "| 事例 | 構成と effort | 合った | 1 回あたりの費用 | 1 回あたりの時間 | 1 回あたりの試行 |",
+    "|---|---|---|---:|---:|---:|",
+    ...summaries.flatMap((s) =>
+      s.cases.map(
+        (c) =>
+          `| ${cell(c.id)} | ${cell(s.strategy)} | ${percent(c)} | ${usd(c.meanCostUsd)} | ${minutes(c.meanDurationMs)} | ${c.meanAttempts.toFixed(1)} |`,
+      ),
+    ),
+  ];
+}
+
 /** 人が読む表（Markdown） */
 export function formatEvalTable(result: EvalResult): string {
   const { score, cost } = result;
+  const efforts = result.efforts ?? ["selector"];
   const lines = [
     `# 評価セットの採点 ${result.evalId}`,
     "",
     `- プロジェクト: ${result.projectDir}（${result.repoRoot}）`,
     `- ハーネス: okloom ${result.harness.okloomVersion}、コミット ${result.harness.commit.slice(0, 12)}${result.harness.dirty ? "（コミットしていない変更あり）" : ""}（${HARNESS_SOURCE_LABELS[result.harness.source]}。プラグイン: ${result.harness.pluginDir ?? "入っているもの"}）`,
-    `- 点数: ${percent(score)}。1 つの事例を ${result.repeat} 回動かした。途中で止まった回: ${score.aborted}`,
+    `- effort の指定: ${efforts.join("、")}${efforts.length === 1 && efforts[0] === "selector" ? "（戦略セレクタが選ぶ）" : ""}`,
+    `- 点数: ${percent(score)}。1 つの事例を${efforts.length > 1 ? " effort の値ごとに" : ""} ${result.repeat} 回動かした。途中で止まった回: ${score.aborted}`,
     `- 費用: ${usd(cost.totalUsd)}（実行 ${usd(cost.runUsd)}・criterion の判定 ${usd(cost.gradingUsd)}）、1 回あたり ${usd(cost.meanUsd)}`,
     `- 時間: ${minutes(cost.durationMs)}（1 回あたり ${minutes(cost.meanDurationMs)}）。試行: 計 ${cost.attempts} 回（1 回あたり ${cost.meanAttempts.toFixed(1)}）`,
     `- 構成と effort（実行の数）: ${formatStrategyCounts(result.runs.map((run) => run.strategy))}`,
@@ -455,11 +610,23 @@ export function formatEvalTable(result: EvalResult): string {
     "|---|---|---|---|---|---|---|",
     ...result.cases.map((c) => {
       const outcomes = EVAL_OUTCOMES.filter((o) => c.outcomes[o] > 0)
-        .map((o) => (result.repeat === 1 ? o : `${o}×${c.outcomes[o]}`))
+        .map((o) => (c.runs === 1 ? o : `${o}×${c.outcomes[o]}`))
         .join("、");
       return `| ${cell(c.id)} | ${c.expect} | ${outcomes || "-"} | ${percent(c)} | ${usd(c.costUsd)} | ${minutes(c.durationMs)} | ${c.attempts} |`;
     }),
   ];
+  lines.push(
+    "",
+    "## 構成と effort ごと",
+    "",
+    ...formatStrategySummaryLines(
+      result.byStrategy ??
+        summarizeByStrategy(
+          result.runs,
+          result.cases.map((c) => c.id),
+        ),
+    ),
+  );
   const tags = Object.entries(result.byTag);
   if (tags.length > 0) {
     lines.push("", "## タグごと", "", "| タグ | 合った |", "|---|---|");
@@ -821,35 +988,30 @@ async function runCase(
   context: EvalContext,
   evalCase: EvalCase,
   round: number,
+  effortChoice: EffortChoice,
 ): Promise<EvalRunResult> {
   const { repoRoot, projectDir, output } = context;
   const runId = newRunId();
   const runDir = join(context.runsDir, runId);
   mkdirSync(runDir, { recursive: true });
-  output.stdout(`事例 ${evalCase.id}（${round} 回目）を始めます（実行 ID ${runId}）\n`);
+  output.stdout(
+    `事例 ${evalCase.id}（${round} 回目${effortChoice === "selector" ? "" : `、effort ${effortChoice}`}）を始めます（実行 ID ${runId}）\n`,
+  );
+  const aborted = (reason: string): EvalRunResult => ({
+    ...abortedRun(evalCase, round, runId, runDir, reason),
+    effortChoice,
+  });
 
   let config: OkloomConfig;
   try {
     config = readConfigAtRef({ repoDir: repoRoot, ref: evalCase.base, projectDir });
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
-    return abortedRun(
-      evalCase,
-      round,
-      runId,
-      runDir,
-      `ベースのコミットの設定を読めません: ${error.message}`,
-    );
+    return aborted(`ベースのコミットの設定を読めません: ${error.message}`);
   }
   const parsed = parseIssueBody(evalCase.body);
   if (!parsed.ok) {
-    return abortedRun(
-      evalCase,
-      round,
-      runId,
-      runDir,
-      `issue.md に次の見出しがないか、中身が空です: ${parsed.missing.join("、")}`,
-    );
+    return aborted(`issue.md に次の見出しがないか、中身が空です: ${parsed.missing.join("、")}`);
   }
   const { sections } = parsed;
   const worktree = join(context.stateDir, "worktrees", runId);
@@ -858,7 +1020,7 @@ async function runCase(
     mkdirSync(join(context.stateDir, "worktrees"), { recursive: true });
     git(["worktree", "add", "--quiet", "-b", branch, worktree, evalCase.base], repoRoot);
   } catch (error) {
-    return abortedRun(evalCase, round, runId, runDir, `worktree を作れません: ${messageOf(error)}`);
+    return aborted(`worktree を作れません: ${messageOf(error)}`);
   }
   const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
   const stackNotes = stackNotesAtRef({
@@ -869,12 +1031,16 @@ async function runCase(
   });
   const issue = { number: 0, title: evalCase.title, url: evalCase.source?.issue ?? "" };
   // `okloom run` と同じ選び方（docs/decisions.md「M5 #165」「M5 #167」）。事例はラベルを持たず、過去の実行記録は
-  // 使わない（回ごとに判定が変わると、同じ事例の回どうしや新旧のハーネスを比べられなくなる）
-  const strategy = chooseStrategy({
-    config,
-    issue: { body: evalCase.body, done: sections.done, labels: [] },
-    history: null,
-  });
+  // 使わない（回ごとに判定が変わると、同じ事例の回どうしや新旧のハーネスを比べられなくなる）。`--effort` で
+  // 値を決めたときは、その値に固定する（M5 #169）
+  const strategy = withFixedEffort(
+    chooseStrategy({
+      config,
+      issue: { body: evalCase.body, done: sections.done, labels: [] },
+      history: null,
+    }),
+    effortChoice,
+  );
   const log = new RunLog(runDir, {
     version: RUN_RECORD_VERSION,
     runId,
@@ -1041,9 +1207,10 @@ async function runCase(
     reasonChecks: reasonChecksOf(runDir, record.attempts),
     headCommit,
     strategy: record.strategy,
+    effortChoice,
   };
   output.stdout(
-    `事例 ${evalCase.id}（${round} 回目）: ${result.matched ? "合った" : "合わなかった"}（結末 ${outcome}、期待 ${evalCase.expect}）\n`,
+    `事例 ${evalCase.id}（${round} 回目${effortChoice === "selector" ? "" : `、effort ${effortChoice}`}）: ${result.matched ? "合った" : "合わなかった"}（結末 ${outcome}、期待 ${evalCase.expect}）\n`,
   );
   return result;
 }
@@ -1066,6 +1233,7 @@ type EvalOptions = {
   readonly project: string | undefined;
   readonly cases: readonly string[];
   readonly repeat: number;
+  readonly efforts: readonly EffortChoice[];
   readonly keepWorktrees: boolean;
   readonly out: string | undefined;
   readonly json: boolean;
@@ -1110,7 +1278,7 @@ async function execute(
   const startedAt = started.toISOString();
   const progress: Output = options.json ? { stdout: output.stderr, stderr: output.stderr } : output;
   progress.stdout(
-    `採点 ${evalId}: プロジェクト ${projectDir} の ${cases.length} 件の事例を ${options.repeat} 回ずつ動かします\n`,
+    `採点 ${evalId}: プロジェクト ${projectDir} の ${cases.length} 件の事例を${options.efforts.length > 1 || options.efforts[0] !== "selector" ? ` effort ${options.efforts.join("・")} で` : ""} ${options.repeat} 回ずつ動かします\n`,
   );
   const context: EvalContext = {
     evalId,
@@ -1125,7 +1293,10 @@ async function execute(
   const runs: EvalRunResult[] = [];
   for (const evalCase of cases) {
     for (let round = 1; round <= options.repeat; round++) {
-      runs.push(await runCase(context, evalCase, round));
+      // 値ごとの順番を回ごとに入れ替え、マシンの負荷の変化が 1 つの値にだけ偏らないようにする
+      for (const choice of effortOrder(options.efforts, round)) {
+        runs.push(await runCase(context, evalCase, round, choice));
+      }
     }
   }
   const result = summarizeEval({
@@ -1136,6 +1307,7 @@ async function execute(
     startedAt,
     finishedAt: new Date().toISOString(),
     repeat: options.repeat,
+    efforts: options.efforts,
     cases,
     runs,
   });
@@ -1168,6 +1340,7 @@ export async function evalCommand(
     project?: string;
     case?: string[];
     repeat?: string;
+    effort?: string[];
     "keep-worktrees"?: boolean;
     out?: string;
     json?: boolean;
@@ -1180,6 +1353,7 @@ export async function evalCommand(
         project: { type: "string" },
         case: { type: "string", multiple: true },
         repeat: { type: "string" },
+        effort: { type: "string", multiple: true },
         "keep-worktrees": { type: "boolean" },
         out: { type: "string" },
         json: { type: "boolean" },
@@ -1201,12 +1375,23 @@ export async function evalCommand(
     output.stderr(`okloom eval: --repeat は 1 から 100 の整数にしてください（${values.repeat}）\n`);
     return 1;
   }
+  const efforts = [...new Set(values.effort ?? ["selector"])];
+  const unknownEfforts = efforts.filter(
+    (value) => !(EFFORT_CHOICES as readonly string[]).includes(value),
+  );
+  if (unknownEfforts.length > 0) {
+    output.stderr(
+      `okloom eval: --effort は ${EFFORT_CHOICES.join("・")} のどれかにしてください（${unknownEfforts.join(", ")}）\n`,
+    );
+    return 1;
+  }
   try {
     return await execute(
       {
         project: values.project,
         cases: values.case ?? [],
         repeat,
+        efforts: efforts as EffortChoice[],
         keepWorktrees: values["keep-worktrees"] === true,
         out: values.out,
         json: values.json === true,

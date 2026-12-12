@@ -11,6 +11,7 @@ import {
   type HistorySummary,
   type StrategyInput,
   summarizeHistory,
+  withFixedEffort,
   withStructure,
 } from "./strategy.ts";
 
@@ -355,4 +356,33 @@ test("実際に並べた構成を記録に入れる。理由の先頭の構成�
   assert.deepEqual({ ...parallel, structure: "single", reason: single.reason }, single);
   assert.equal(formatStrategy(parallel), "parallel・作業役 既定・評価役 既定");
   assert.deepEqual(withStructure(single, "single", [1]), single);
+});
+
+test("採点で effort を固定する：作業役と評価役の両方をその値にし、設定の固定より優先する。判定の材料は残す（M5 #169）", () => {
+  const selected = choose({
+    issue: issueOf(9),
+    config: { effort: { worker: "max", evaluator: null } },
+  });
+  assert.equal(withFixedEffort(selected, "selector"), selected);
+
+  const low = withFixedEffort(selected, "low");
+  assert.deepEqual(low.worker, { effort: "low", source: "eval" });
+  assert.deepEqual(low.evaluator, { effort: "low", source: "eval" });
+  assert.equal(low.structure, "single");
+  assert.equal(low.parallelAllowed, selected.parallelAllowed);
+  assert.deepEqual(low.signals, selected.signals);
+  assert.match(low.reason, /^採点で effort を固定した（okloom eval --effort low）/);
+  assert.ok(low.reason.includes(`セレクタなら：${selected.reason}`));
+  assert.deepEqual(effortOption(low.worker), { effort: "low" });
+  assert.equal(formatStrategy(low), "single・作業役 low（採点で固定）・評価役 low（採点で固定）");
+
+  const fallback = withFixedEffort(selected, "default");
+  assert.deepEqual(fallback.worker, { effort: null, source: "eval" });
+  assert.deepEqual(effortOption(fallback.evaluator), {});
+  // セレクタが選んだ既定（出どころ default）と見分ける
+  assert.equal(
+    formatStrategy(fallback),
+    "single・作業役 既定（採点で固定）・評価役 既定（採点で固定）",
+  );
+  assert.equal(formatStrategy(choose()), "single・作業役 既定・評価役 既定");
 });
