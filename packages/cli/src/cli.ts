@@ -12,6 +12,13 @@ import { checkNodeVersion } from "./node-version.ts";
 import { readyCommand } from "./ready.ts";
 import { rulesEntry } from "./rules.ts";
 import { retryCommand, runCommand } from "./run.ts";
+import {
+  cacheDirFor,
+  checkOwnVersion,
+  commandAccess,
+  registryFor,
+  type VersionCheckOptions,
+} from "./version-check.ts";
 
 export type Output = {
   readonly stdout: (text: string) => void;
@@ -122,4 +129,30 @@ export function run(
   }
   output.stderr(`okloom: 不明なコマンドです: ${first}\n\n${HELP}`);
   return 1;
+}
+
+/**
+ * 起動の入り口（`okloom.ts`）。Node.js の版を確かめた後、動いている okloom の版が脆弱性のある版に当たらないかを
+ * npm のレジストリで確かめ（`version-check.ts`）、当たれば書き換える操作を止める。そのあと `run` に渡す。
+ */
+export async function main(
+  args: readonly string[],
+  nodeVersion: string,
+  output: Output,
+  env: NodeJS.ProcessEnv = process.env,
+  versionCheck: Partial<VersionCheckOptions> = {},
+): Promise<number> {
+  if (!checkNodeVersion(nodeVersion).ok) {
+    return run(args, nodeVersion, output);
+  }
+  const check = await checkOwnVersion({
+    version: readOwnVersion(),
+    access: commandAccess(args),
+    registry: registryFor(env),
+    cacheDir: cacheDirFor(env),
+    ...versionCheck,
+  });
+  if (check.message !== "") output.stderr(check.message);
+  if (!check.proceed) return 1;
+  return run(args, nodeVersion, output);
 }

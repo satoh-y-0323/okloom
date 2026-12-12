@@ -18,11 +18,16 @@
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
+import {
+  ADVISORY_URL,
+  formatSecurityDeprecation,
+  PACKAGE_NAME,
+} from "../packages/cli/src/deprecation.ts";
 import { exactVersion, parseNodeRange } from "../packages/cli/src/version-range.ts";
 
 const execFileAsync = promisify(execFile);
 
-export const PACKAGE_NAME = "okloom";
+export { PACKAGE_NAME };
 
 /** npm の deprecate の文の上限（npm のレジストリの制限より短く、警告の 1 行に収まる長さにする） */
 const MAX_MESSAGE_LENGTH = 300;
@@ -61,9 +66,6 @@ function parseRange(range: string): ((version: string) => boolean) | string {
   };
 }
 
-const ADVISORY_URL =
-  /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/security\/advisories\/(GHSA(?:-[23456789cfghjmpqrvwx]{4}){3})$/;
-
 /** 入力を確かめ、`npm deprecate` の引数と文を組み立てる。確かめに落ちたら理由を返す */
 export function planDeprecate(input: DeprecateInput): DeprecatePlan | string[] {
   const problems: string[] = [];
@@ -97,12 +99,12 @@ export function planDeprecate(input: DeprecateInput): DeprecatePlan | string[] {
   }
 
   const range = input.range.trim();
-  // npm install のときに英語で表示される。npm の利用者は日本語を読めるとは限らないので英語で書く（docs/decisions.md「#154」）
-  const message =
-    `Security vulnerability ${advisory[1]}. ` +
-    `Upgrade to okloom ${input.fixed} or later (npm install -g okloom@latest) ` +
-    `and update the Claude Code plugin (claude plugin update okloom@okloom). ` +
-    `Details: ${input.advisory}`;
+  // 文の形は CLI が起動のたびに読み取るので、組み立ては packages/cli/src/deprecation.ts の 1 か所にする（docs/decisions.md「#155」）
+  const message = formatSecurityDeprecation({
+    id: advisory[1] ?? "",
+    fixed: input.fixed,
+    advisory: input.advisory,
+  });
   if (message.length > MAX_MESSAGE_LENGTH) {
     return [`deprecate の文が ${MAX_MESSAGE_LENGTH} 文字を超えます（${message.length} 文字）`];
   }
