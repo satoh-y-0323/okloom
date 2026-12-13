@@ -74,13 +74,13 @@ const expectation = {
 test("tarball の中身が入るべきものだけなら通る", () => {
   const files = [
     "LICENSE",
+    "README.md",
     "dist/cli.js",
     "dist/okloom.js",
     "package.json",
     "packs/node-typescript.json",
   ];
   assert.deepEqual(checkTarball(files, expectation), []);
-  assert.deepEqual(checkTarball([...files, "README.md"], expectation), []);
 });
 
 test("tarball に足りないファイルと余計なファイルを挙げる", () => {
@@ -95,10 +95,11 @@ test("tarball に足りないファイルと余計なファイルを挙げる", 
     ],
     expectation,
   );
-  assert.deepEqual(problems.length, 3);
+  assert.deepEqual(problems.length, 4);
   assert.match(problems[0] ?? "", /LICENSE がありません/);
-  assert.match(problems[1] ?? "", /余計なファイル dist\/removed\.js/);
-  assert.match(problems[2] ?? "", /余計なファイル dist\/cli\.test\.js/);
+  assert.match(problems[1] ?? "", /README\.md がありません/);
+  assert.match(problems[2] ?? "", /余計なファイル dist\/removed\.js/);
+  assert.match(problems[3] ?? "", /余計なファイル dist\/cli\.test\.js/);
 });
 
 test("dist に入るべきファイルは、テストと src/testing を除いた src の .ts", async (t) => {
