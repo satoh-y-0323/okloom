@@ -31,6 +31,8 @@ Okloom の npm の CLI（パッケージ `okloom`）と Claude Code プラグイ
 1. **npm の Trusted Publishing を登録する。** npm は、まだ公開していないパッケージには Trusted Publishing を登録できないことがある。その場合は、次のどちらかにする
    - 最初の 1 回だけ、手元で `npm login` してから `npm publish --access public` で 0.1.0 を出し（provenance は付かない）、その後で npmjs.com のパッケージの Settings → Trusted Publisher で、GitHub Actions・リポジトリ `satoh-y-0323/okloom`・workflow `release.yml`・環境 `npm` を登録する
    - npm の画面で先に登録できるなら、上と同じ値を登録してからタグを push する
+   - 実際（2026-12-13、0.1.0）：まだない名前に `npm publish` すると、npm の段階的な公開（staged publishing）で、いったん承認待ちに置かれ、名前の場所には仮の版 `0.0.0-stage` が公開された。0.1.0 は `npm publish` の 2FA を通したときに承認されて公開された（npmjs.com の Staged Packages や `npm stage list`・`npm stage approve <ID>` でも承認できる）。仮の版は残るので、要らなければ `npm deprecate` する
+   - Trusted Publishing の登録は、作ってから 48 時間のうちに 1 回公開に使わないと無効になる（使えば無効にならない）。登録は、次の版のタグを push する直前にする
 2. **登録した後、npm のパッケージの Settings → Publishing access を「Require two-factor authentication and disallow tokens」にする。** 鍵（トークン）での公開を断り、Trusted Publishing だけで公開できるようにする
 3. **GitHub の Settings → Environments に `npm` を作り、Required reviewers に自分を入れる。** workflow が公開の前に止まり、承認してから公開する。作らなくても workflow は動く（承認なしで公開する）
 4. **GitHub の Settings → Rules → Rulesets で、`v*` のタグを作れる人を自分だけにする。** 書き込み権限のある人がタグを push して公開できないようにする
