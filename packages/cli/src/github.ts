@@ -173,6 +173,26 @@ export class GitHub {
     return { owner, name };
   }
 
+  /** リポジトリの既定のブランチ（`gh repo view --json defaultBranchRef`） */
+  defaultBranch(): string {
+    const args = [
+      "repo",
+      "view",
+      ...(this.#options.repo === undefined ? [] : [this.#options.repo]),
+    ];
+    const raw = this.#jsonOf(
+      this.#gh([...args, "--json", "defaultBranchRef"], undefined, false),
+      "gh repo view",
+    );
+    const ref = (raw as Record<string, unknown>).defaultBranchRef;
+    const name =
+      typeof ref === "object" && ref !== null ? (ref as Record<string, unknown>).name : undefined;
+    if (typeof name !== "string" || name === "") {
+      throw new GitHubError("gh repo view の出力に defaultBranchRef.name がありません");
+    }
+    return name;
+  }
+
   /**
    * Issue の題名・本文と、その書き手（作った人・本文を書き換えた人・題名を変えた人）を 1 回の
    * GraphQL で読む。入力の安全対策（trust.ts）が、書き手の権限で受け付けるかを決める

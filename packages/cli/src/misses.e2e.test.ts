@@ -414,3 +414,25 @@ test("okloom misses：2 件以上の PR の見落としから、反証に耐え�
     userBefore,
   );
 });
+
+test("origin/HEAD がなくても、git ls-remote で origin の既定のブランチを見つけて示す（#194）", () => {
+  const origin = join(workDir, "nohead-origin.git");
+  const repo = join(workDir, "nohead");
+  git(["init", "--quiet", "--bare", "--initial-branch=main", origin], workDir);
+  mkdirSync(repo);
+  git(["init", "--quiet", "--initial-branch=main"], repo);
+  identity(repo);
+  git(["commit", "--quiet", "--allow-empty", "-m", "init"], repo);
+  git(["remote", "add", "origin", origin], repo);
+  git(["push", "--quiet", "-u", "origin", "main"], repo);
+  const result = spawnSync(process.execPath, [entry, "misses"], {
+    cwd: repo,
+    encoding: "utf8",
+    env: { ...baseEnv, OKLOOM_HOME: join(workDir, "home-nohead") },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(
+    result.stdout,
+    /ベースのブランチ: origin\/main（origin の HEAD から（git ls-remote））/,
+  );
+});

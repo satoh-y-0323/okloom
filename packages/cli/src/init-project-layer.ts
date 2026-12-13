@@ -24,6 +24,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
+import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { BASELINE_FILE, detectTarget, readBaselineFile } from "./baseline.ts";
 import { type ClaudeRun, runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
@@ -127,12 +128,6 @@ function stamp(date: Date): string {
     .replace(/\.\d+Z$/, "Z");
 }
 
-/** origin の既定のブランチ（手元の refs だけを見る）。わからなければ null */
-function defaultBranch(top: string): string | null {
-  const head = git(["symbolic-ref", "--quiet", "--short", `refs/remotes/${REMOTE}/HEAD`], top);
-  return head.ok ? head.out.slice(`${REMOTE}/`.length) : null;
-}
-
 /** 材料（init が書いたもの）を読む。足りなければ理由 */
 function readInputs(
   root: string,
@@ -230,9 +225,10 @@ function formatPlan(
             : "新しく置く";
       lines.push(`    ${path}：${how}。${place}`);
     }
-    if (p.report !== null && p.report.configProblems.length > 0) {
+    const config = renderConfig(p.report);
+    if (config.text === null) {
       lines.push(
-        `    設定の案が検証に通らないので、設定は作らない: ${p.report.configProblems.join("。")}`,
+        `    設定を作れないので、--run は PR を作らずに止まる: ${config.problems.join("。")}。直してから okloom init --commands --run をやり直す`,
       );
     }
   }
@@ -385,9 +381,10 @@ export async function projectLayerCommand(
   }
   const now = options.now();
   const packs = options.packs ?? loadPacks();
-  const base = options.base ?? defaultBranch(info.top);
+  const resolved = resolveBaseBranch(info.top, { base: options.base, repo: options.repo, env });
 
   if (!options.run) {
+    const base = resolved.ok ? resolved.branch : null;
     const materials = gatherMaterials(options.root, options.root, inputs, packs, now);
     const ref = base === null ? null : `refs/remotes/${REMOTE}/${base}`;
     const haveRef =
@@ -401,9 +398,9 @@ export async function projectLayerCommand(
       formatPlan(
         options.root,
         materials,
-        base === null
-          ? `${REMOTE} の既定のブランチ（わからないので --base で指定する）`
-          : `${REMOTE}/${base}`,
+        resolved.ok
+          ? `${REMOTE}/${resolved.branch}（${resolved.source}）`
+          : `${REMOTE} の既定のブランチ（わからないので --base で指定する）`,
         exists,
       ),
     );
@@ -413,12 +410,36 @@ export async function projectLayerCommand(
     return 0;
   }
 
-  if (base === null) {
+  // 設定を作れないプロジェクトがあれば、PR を作らない（マージしても check が通らず、okloom ready も通らない）
+  const unconfigurable = inputs.stack.projects.flatMap((project) => {
+    const report = inputs.readiness.projects.find((p) => p.path === project.path) ?? null;
+    const config = renderConfig(report);
+    if (config.text !== null) return [];
+    const failing = (report?.commands ?? [])
+      .filter((c) => c.verdict !== "pass")
+      .map((c) => `${c.stage} の \`${c.command}\`（${verdictLabel(c.verdict)}）`);
+    return [{ path: project.path, problems: config.problems, failing }];
+  });
+  if (unconfigurable.length > 0) {
     output.stderr(
-      `okloom init: ${REMOTE} の既定のブランチがわかりません。--base でベースのブランチを指定するか、git remote set-head ${REMOTE} --auto を実行してください\n`,
+      [
+        `okloom init: ${CONFIG_FILE} を作れないプロジェクトがあるので、PR を作りません（claude も起動していません）:`,
+        ...unconfigurable.flatMap((c) => [
+          `  - プロジェクト ${c.path}: ${c.problems.join("。")}`,
+          ...(c.failing.length === 0 ? [] : [`    通らなかったコマンド: ${c.failing.join("、")}`]),
+        ]),
+        `次にすること: 通らないコマンドを直して（足りないものは okloom ready でも確かめられます）okloom init --commands --run をやり直し、もう一度 okloom init --project-layer --run を実行してください。`,
+        "",
+      ].join("\n"),
     );
     return 1;
   }
+  if (!resolved.ok) {
+    output.stderr(`okloom init: ${baseBranchHint(resolved.reason)}\n`);
+    return 1;
+  }
+  const base = resolved.branch;
+  output.stdout(`ベースのブランチ: ${REMOTE}/${base}（${resolved.source}）\n`);
   const fetched = git(["fetch", "--quiet", REMOTE, base], info.top);
   if (!fetched.ok) {
     output.stderr(`okloom init: ${REMOTE} から ${base} を取得できません: ${fetched.err}\n`);

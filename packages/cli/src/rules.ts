@@ -17,6 +17,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join, posix, resolve } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
+import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { formatterCommands } from "./baseline-format.ts";
 import { type ClaudeRun, runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
@@ -87,7 +88,7 @@ okloom rules check  承認された自作のチェックを動かす（okloom ru
 
 オプション:
   --root <dir>    プロジェクトのディレクトリ（既定は今のディレクトリ）
-  --base <branch> PR のベース（既定は origin の既定のブランチ）
+  --base <branch> PR のベース（既定は origin の既定のブランチ。refs/remotes/origin/HEAD がなければ git ls-remote・gh で調べる）
   --repo <o/r>    PR を作るリポジトリ（既定は gh が origin から決める）
   --run           計画どおりに振り分けて PR を作る
   -h, --help      この説明を表示する
@@ -117,11 +118,6 @@ export function stamp(date: Date): string {
     .toISOString()
     .replace(/[-:]/g, "")
     .replace(/\.\d+Z$/, "Z");
-}
-
-export function defaultBranch(top: string): string | null {
-  const head = git(["symbolic-ref", "--quiet", "--short", `refs/remotes/${REMOTE}/HEAD`], top);
-  return head.ok ? head.out.slice(`${REMOTE}/`.length) : null;
 }
 
 export type RulesOptions = {
@@ -236,11 +232,10 @@ export async function rulesCommand(options: RulesOptions, output: Output): Promi
     output.stderr(`okloom rules: ${info.reason}\n`);
     return 1;
   }
-  const base = options.base ?? defaultBranch(info.top);
-  const baseLabel =
-    base === null
-      ? `${REMOTE} の既定のブランチ（わからないので --base で指定する）`
-      : `${REMOTE}/${base}`;
+  const resolved = resolveBaseBranch(info.top, { base: options.base, repo: options.repo, env });
+  const baseLabel = resolved.ok
+    ? `${REMOTE}/${resolved.branch}（${resolved.source}）`
+    : `${REMOTE} の既定のブランチ（わからないので --base で指定する）`;
 
   if (!options.run) {
     const lines = [`${RULES_FILE} のルール（${rules.length} 件）:`];
@@ -267,12 +262,12 @@ export async function rulesCommand(options: RulesOptions, output: Output): Promi
     return 0;
   }
 
-  if (base === null) {
-    output.stderr(
-      `okloom rules: ${REMOTE} の既定のブランチがわかりません。--base でベースのブランチを指定するか、git remote set-head ${REMOTE} --auto を実行してください\n`,
-    );
+  if (!resolved.ok) {
+    output.stderr(`okloom rules: ${baseBranchHint(resolved.reason)}\n`);
     return 1;
   }
+  const base = resolved.branch;
+  output.stdout(`ベースのブランチ: ${baseLabel}\n`);
   const fetched = git(["fetch", "--quiet", REMOTE, base], info.top);
   if (!fetched.ok) {
     output.stderr(`okloom rules: ${REMOTE} から ${base} を取得できません: ${fetched.err}\n`);
