@@ -21,7 +21,7 @@ Okloom の npm の CLI（パッケージ `okloom`）と Claude Code プラグイ
 - プラグインと CLI の版番号がそろっていて、`X.Y.Z` の形
 - `--tag` を付けたとき、タグが `v<版番号>` と同じ
 - `packages/cli/package.json` が公開できる形（名前・private でない・license・bin・engines・repository）。repository はプラグインの repository と同じリポジトリを指し、公開のときは workflow を動かしているリポジトリとも同じ（provenance の照らし合わせに要る）
-- `npm pack --dry-run` で作る tarball の中身が、package.json・LICENSE・いまの `src/` から作った `dist/`・同梱のスタックパックだけ。消したソースの古い出力やテストが入っていれば止まる（`dist/` を消してビルドし直す）
+- `npm pack --dry-run` で作る tarball の中身が、package.json・LICENSE・README.md（npm のページに出る説明。`packages/cli/README.md`）・いまの `src/` から作った `dist/`・同梱のスタックパックだけ。消したソースの古い出力やテストが入っていれば止まる（`dist/` を消してビルドし直す）
 - `packages/cli/LICENSE` がリポジトリの `LICENSE` と同じ（npm の tarball にはパッケージの外のファイルを入れられないので写しを置く。`scripts/shared-files.test.ts` でも確かめる）
 
 ## 最初に一度だけする設定（人がする）

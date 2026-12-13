@@ -9,8 +9,9 @@
  * - プラグインと CLI の版番号がそろっていて、`X.Y.Z` の形（プレリリースは使わない）
  * - CLI の package.json が公開できる形（名前・private でない・license・bin・engines・repository）。
  *   repository はプラグインの repository と同じリポジトリを指す（provenance はこのリポジトリと照らし合わされる）
- * - `npm pack --dry-run` で作る tarball の中身が、package.json・LICENSE・ビルドした dist（いまの src から
- *   作られるファイルだけ。消したソースの古い出力やテストを含まない）・スタックパックだけ
+ * - `npm pack --dry-run` で作る tarball の中身が、package.json・LICENSE・README.md（npm のページに出る説明）・
+ *   ビルドした dist（いまの src から作られるファイルだけ。消したソースの古い出力やテストを含まない）・
+ *   スタックパックだけ
  * - packages/cli/LICENSE がリポジトリの LICENSE と同じ（scripts/shared-files.test.ts でも確かめる）
  *
  * ビルドの後に動かす（dist がないと tarball の確かめで落ちる）。
@@ -121,7 +122,14 @@ export type TarballExpectation = {
 export function checkTarball(files: readonly string[], expected: TarballExpectation): string[] {
   const problems: string[] = [];
   const present = new Set(files);
-  const required = ["package.json", "LICENSE", expected.bin, ...expected.dist, ...expected.packs];
+  const required = [
+    "package.json",
+    "LICENSE",
+    "README.md",
+    expected.bin,
+    ...expected.dist,
+    ...expected.packs,
+  ];
   for (const path of required) {
     if (!present.has(path)) {
       problems.push(
@@ -129,7 +137,7 @@ export function checkTarball(files: readonly string[], expected: TarballExpectat
       );
     }
   }
-  const allowed = new Set([...required, "README.md"]);
+  const allowed = new Set(required);
   for (const path of files) {
     if (!allowed.has(path)) {
       problems.push(
