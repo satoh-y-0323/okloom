@@ -170,6 +170,8 @@ test("当たった規則はすべて、決まった順に返す", () => {
     e2e: { passedCommands: 0, evidenceFiles: 0 },
     modes: { ...DEFAULT_MODES, evaluator: "off" },
     profile: "waterfall",
+    incident: { severity: "high", labels: ["sev1"] },
+    securityLabels: ["security"],
   });
   assert.equal(decision.autoMerge, false);
   assert.deepEqual(
@@ -178,6 +180,8 @@ test("当たった規則はすべて、決まった順に返す", () => {
       "e2e_evidence_missing",
       "verification_relaxed",
       "waterfall_profile",
+      "incident_high_severity",
+      "security_issue",
       "outside_project",
       "dependency_files",
       "escalate_path",
@@ -268,4 +272,23 @@ test("プロファイルが agile（書かないときの既定）なら、プ�
   assert.equal(judgeApproval({ ...clean, profile: "agile" }).autoMerge, true);
   // ほかの規則に当たれば、agile でもいままでどおり人に回す
   assert.deepEqual(rulesOf({ ...clean, profile: "agile", rules: null }), ["not_configured"]);
+});
+
+test("重大度が high の障害は、ほかの規則に当たらなくても人に回す。medium と low は重大度では回さない（M6 #199）", () => {
+  const high = judgeApproval({ ...clean, incident: { severity: "high", labels: ["sev1"] } });
+  assert.equal(high.autoMerge, false);
+  assert.deepEqual(
+    high.hits.map((h) => [h.rule, h.items]),
+    [["incident_high_severity", ["sev1"]]],
+  );
+  assert.match(formatApprovalReport(high), /`incident_high_severity`：重大度が high の障害/);
+  for (const severity of ["medium", "low"] as const) {
+    assert.equal(judgeApproval({ ...clean, incident: { severity, labels: [] } }).autoMerge, true);
+  }
+  assert.equal(judgeApproval({ ...clean, incident: null }).autoMerge, true);
+});
+
+test("セキュリティの事案のラベルが付いていたら、規則に関係なく人に回す（M6 #199）", () => {
+  assert.deepEqual(rulesOf({ ...clean, securityLabels: ["security"] }), ["security_issue"]);
+  assert.equal(judgeApproval({ ...clean, securityLabels: [] }).autoMerge, true);
 });

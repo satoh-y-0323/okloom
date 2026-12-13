@@ -31,11 +31,17 @@ import type { Output } from "./cli.ts";
 import { REWRITES_REASON } from "./command-discovery.ts";
 import { CONFIG_FILE, type OkloomConfig, parseConfig } from "./config.ts";
 import { GitHub, LABEL_NEEDS_REVIEW } from "./github.ts";
+import {
+  DEFAULT_INCIDENT_LABEL,
+  INCIDENT_TEMPLATE_FILE,
+  renderIncidentTemplate,
+} from "./incident.ts";
 import { planPacks } from "./init-packs.ts";
 import {
   buildLayerPrompt,
   CLAUDE_MD,
   checkSkillFile,
+  draftConfigOf,
   formatLayerPullRequestBody,
   type GeneratedFile,
   LAYER_SCHEMA,
@@ -115,6 +121,21 @@ const LAYER_FILES = [
   { file: VERIFY_SKILL_FILE, origin: "claude" },
   { file: CONFIG_FILE, origin: "deterministic" },
 ] as const;
+
+/** 障害用の Issue テンプレートの、init をかけたディレクトリからのパス（テンプレートはリポジトリのルートに置く） */
+function incidentTemplatePath(rootInRepo: string): string {
+  return rootInRepo === "."
+    ? INCIDENT_TEMPLATE_FILE
+    : posix.relative(rootInRepo, INCIDENT_TEMPLATE_FILE);
+}
+
+/** テンプレートが自動で付けるラベル：各プロジェクトの設定の案の incident.labels を合わせたもの */
+function incidentLabelsOfProjects(projects: readonly ProjectMaterials[]): string[] {
+  const labels = projects.flatMap((p) =>
+    p.report === null ? [] : (draftConfigOf(p.report).incident?.labels ?? []),
+  );
+  return labels.length === 0 ? [DEFAULT_INCIDENT_LABEL] : [...new Set(labels)];
+}
 
 /** init をかけたディレクトリからのパス（`.` のプロジェクトは前に何も付けない） */
 function inRoot(projectPath: string, file: string): string {
@@ -196,6 +217,7 @@ function formatPlan(
   materials: LayerMaterials,
   baseLabel: string,
   exists: (file: string) => boolean | null,
+  incidentTemplate: string,
 ): string {
   const lines = [
     "材料:",
@@ -232,6 +254,17 @@ function formatPlan(
       );
     }
   }
+  const template = exists(incidentTemplate);
+  lines.push(
+    "  リポジトリのルート",
+    `    ${incidentTemplate}：決定論（障害用の Issue テンプレート。必須項目と、自動で付ける障害のラベル ${incidentLabelsOfProjects(materials.projects).join("・")}）。${
+      template === null
+        ? "ベースのブランチにあるかは --run のときに確かめる"
+        : template
+          ? `既存があるので書き換えず、案を ${posix.join(PROPOSALS_DIR, incidentTemplate.replace(/^(\.\.\/)+/, ""))} に置く`
+          : "新しく置く"
+    }`,
+  );
   lines.push(
     "",
     "--run を付けると:",
@@ -276,7 +309,8 @@ function place(
   if (readFileSync(target, "utf8").replaceAll("\r\n", "\n") === text) {
     return { path, origin, placement: "unchanged", proposalPath: null, diff: null };
   }
-  const proposalPath = posix.join(PROPOSALS_DIR, path);
+  // リポジトリのルートに置くもの（障害用の Issue テンプレート）は、init をかけたディレクトリの外のことがある
+  const proposalPath = posix.join(PROPOSALS_DIR, path.replace(/^(\.\.\/)+/, ""));
   writeText(join(root, proposalPath), text);
   return {
     path,
@@ -402,6 +436,7 @@ export async function projectLayerCommand(
           ? `${REMOTE}/${resolved.branch}（${resolved.source}）`
           : `${REMOTE} の既定のブランチ（わからないので --base で指定する）`,
         exists,
+        incidentTemplatePath(info.rootInRepo),
       ),
     );
     output.stdout(
@@ -553,6 +588,12 @@ export async function projectLayerCommand(
           origin: "deterministic",
         });
     }
+    // 障害用の Issue テンプレート（リポジトリに 1 つ。decisions.md「M6 #199」）。自動で付けるラベルは設定の案と同じ
+    generated.push({
+      path: incidentTemplatePath(info.rootInRepo),
+      text: renderIncidentTemplate(incidentLabelsOfProjects(materials.projects)),
+      origin: "deterministic",
+    });
     for (const g of generated) files.push(place(dir, g.path, g.text, g.origin));
     const ours = files.flatMap((f) =>
       f.proposalPath === null ? [f.path] : [f.path, f.proposalPath],

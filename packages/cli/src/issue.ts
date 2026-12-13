@@ -33,7 +33,7 @@ const HEADINGS: ReadonlyArray<readonly [string, SectionKey]> = [
 const REQUIRED: readonly SectionKey[] = ["goal", "reason", "done"];
 
 /** Issue フォームで空のまま出した欄に GitHub が入れる文字列 */
-const NO_RESPONSE = "_No response_";
+export const NO_RESPONSE = "_No response_";
 
 export type ParsedIssue =
   | { readonly ok: true; readonly sections: IssueSections }
@@ -48,31 +48,26 @@ function headingName(key: SectionKey): string {
   return entry === undefined ? key : entry[0];
 }
 
-/** 見出しの行なら、対応する欄を返す */
-function sectionOf(line: string): SectionKey | undefined {
+/** 見出しの行なら、見出しの文字列（前後の空白と `#` を除き、空白を 1 つにしたもの）を返す */
+function headingText(line: string): string | undefined {
   const match = /^ {0,3}#{1,6}[ \t]+(.+?)[ \t#]*$/.exec(line);
   if (match === null) {
     return undefined;
   }
-  const text = (match[1] ?? "").replace(/\s+/g, " ").trim();
-  return HEADINGS.find(([name]) => name === text)?.[1];
+  return (match[1] ?? "").replace(/\s+/g, " ").trim();
 }
 
-/** 本文を欄に分ける。必須の欄が足りなければ、その名前を返す */
-export function parseIssueBody(body: string): ParsedIssue {
-  const collected: Record<SectionKey, string[]> = {
-    goal: [],
-    reason: [],
-    done: [],
-    decide: [],
-    prerequisites: [],
-    references: [],
-  };
-  const seen = new Set<SectionKey>();
-  let current: SectionKey | undefined;
+/**
+ * 本文を、names の見出しごとに分ける。見出しの深さは問わず、同じ見出しが 2 回あれば最初のものを使う。
+ * 知らない見出しは直前の欄の中身として扱い、コードブロックの中の `#` は見出しにしない。
+ * 返すのは本文にあった見出しだけで、中身は前後の空白を除いたもの（GitHub が空の欄に入れる `_No response_`
+ * もそのまま返す）。障害の Issue（incident.ts）も同じ読み方をする
+ */
+export function splitSections(body: string, names: readonly string[]): Map<string, string> {
+  const collected = new Map<string, string[]>();
+  let current: string[] | undefined;
   let fence: string | undefined;
   for (const line of body.replace(/\r\n?/g, "\n").split("\n")) {
-    // コードブロックの中の `#` は見出しにしない
     const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
     if (fenceMatch !== null) {
       const marker = fenceMatch[1] ?? "";
@@ -82,18 +77,25 @@ export function parseIssueBody(body: string): ParsedIssue {
         fence = undefined;
       }
     }
-    const key = fence === undefined && fenceMatch === null ? sectionOf(line) : undefined;
-    if (key !== undefined && !seen.has(key)) {
-      seen.add(key);
-      current = key;
+    const name = fence === undefined && fenceMatch === null ? headingText(line) : undefined;
+    if (name !== undefined && names.includes(name) && !collected.has(name)) {
+      current = [];
+      collected.set(name, current);
       continue;
     }
-    if (current !== undefined) {
-      collected[current].push(line);
-    }
+    current?.push(line);
   }
+  return new Map([...collected].map(([name, lines]) => [name, lines.join("\n").trim()]));
+}
+
+/** 本文を欄に分ける。必須の欄が足りなければ、その名前を返す */
+export function parseIssueBody(body: string): ParsedIssue {
+  const found = splitSections(
+    body,
+    HEADINGS.map(([name]) => name),
+  );
   const text = (key: SectionKey): string => {
-    const value = collected[key].join("\n").trim();
+    const value = found.get(headingName(key)) ?? "";
     return value === NO_RESPONSE ? "" : value;
   };
   const sections: IssueSections = {

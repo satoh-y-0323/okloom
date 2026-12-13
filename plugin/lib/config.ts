@@ -135,6 +135,33 @@ export type OkloomConfig = {
    * DEFAULT_SECRET_ALLOW）に、設定の `secrets.add`・`secrets.allow` を足したもの。照合は `matchSecretPath`
    */
   readonly secrets: SecretSettings;
+  /**
+   * 障害の Issue の見分け方（docs/decisions.md「M6 #199」）。書かなければ null で、障害の流れは動かない
+   * （どの Issue もゴール・理由・完了条件の Issue として読む）。判定は packages/cli/src/incident.ts
+   */
+  readonly incident: IncidentSettings | null;
+};
+
+/** 障害の重大度。並びは低い順。high の修正は、承認判定の規則に関係なく人に回す */
+export const INCIDENT_SEVERITIES = ["low", "medium", "high"] as const;
+export type IncidentSeverity = (typeof INCIDENT_SEVERITIES)[number];
+
+/** 重大度のラベルがどれも付いていないときの重大度の既定値 */
+export const DEFAULT_INCIDENT_SEVERITY: IncidentSeverity = "medium";
+
+/** 障害の Issue の扱い。取り込みの規則（issueLabels・書き込み権限）は、ほかの Issue と同じ。 */
+export type IncidentSettings = {
+  /** 障害として扱う Issue のラベル。どれか 1 つが付いていれば障害の Issue。 */
+  readonly labels: readonly string[];
+  /** 重大度ごとのラベル。複数の重大度に当たれば高い方。書かなかった重大度は空 */
+  readonly severityLabels: { readonly [K in IncidentSeverity]: readonly string[] };
+  /** 重大度のラベルがどれも付いていないときの重大度。書かなければ medium */
+  readonly defaultSeverity: IncidentSeverity;
+  /**
+   * セキュリティの事案を示すラベル。付いた Issue は障害かどうか・重大度に関係なく、作業役を起動せずに、中身を
+   * 引用しない決まったコメントで人に回す（docs/decisions.md「M6 #199」）。書かなければ空
+   */
+  readonly securityLabels: readonly string[];
 };
 
 /**
@@ -189,7 +216,10 @@ const KNOWN_KEYS = [
   "modes",
   "effort",
   "secrets",
+  "incident",
 ];
+
+const INCIDENT_KEYS = ["labels", "severityLabels", "defaultSeverity", "securityLabels"];
 
 const SECRETS_KEYS = ["add", "allow"];
 
@@ -346,6 +376,7 @@ export function validateConfig(value: unknown): ValidationResult {
   const modes = modesOf(value.modes, problems);
   const effort = effortOf(value.effort, problems);
   const secrets = secretsOf(value.secrets, problems);
+  const incident = value.incident === undefined ? null : incidentOf(value.incident, problems);
 
   if (problems.length > 0) return { ok: false, problems };
   return {
@@ -368,8 +399,63 @@ export function validateConfig(value: unknown): ValidationResult {
       modes,
       effort,
       secrets,
+      incident,
     },
   };
+}
+
+/** `incident`（障害の Issue の見分け方・重大度・セキュリティの事案）を読む。 */
+function incidentOf(value: unknown, problems: string[]): IncidentSettings {
+  const severityLabels: Record<IncidentSeverity, string[]> = { low: [], medium: [], high: [] };
+  const settings = {
+    labels: [] as string[],
+    severityLabels,
+    defaultSeverity: DEFAULT_INCIDENT_SEVERITY,
+    securityLabels: [] as string[],
+  };
+  if (!isRecord(value)) {
+    problems.push('incident: オブジェクトにしてください（例: { "labels": ["incident"] }）');
+    return settings;
+  }
+  problems.push(...unknownKeys(value, INCIDENT_KEYS, "incident."));
+  settings.labels = stringList(value.labels, "incident.labels", problems, {
+    required: true,
+    nonEmpty: true,
+  });
+  if (value.severityLabels !== undefined) {
+    if (!isRecord(value.severityLabels)) {
+      problems.push(
+        'incident.severityLabels: オブジェクトにしてください（例: { "high": ["severity:high"] }）',
+      );
+    } else {
+      problems.push(
+        ...unknownKeys(value.severityLabels, INCIDENT_SEVERITIES, "incident.severityLabels."),
+      );
+      for (const severity of INCIDENT_SEVERITIES) {
+        severityLabels[severity] = stringList(
+          value.severityLabels[severity],
+          `incident.severityLabels.${severity}`,
+          problems,
+          { required: false, nonEmpty: false },
+        );
+      }
+    }
+  }
+  const level = value.defaultSeverity;
+  if (level !== undefined) {
+    if (typeof level !== "string" || !(INCIDENT_SEVERITIES as readonly string[]).includes(level)) {
+      problems.push(
+        `incident.defaultSeverity: ${INCIDENT_SEVERITIES.join("・")} のどれかにしてください（いまの値: ${JSON.stringify(level)}）`,
+      );
+    } else {
+      settings.defaultSeverity = level as IncidentSeverity;
+    }
+  }
+  settings.securityLabels = stringList(value.securityLabels, "incident.securityLabels", problems, {
+    required: false,
+    nonEmpty: false,
+  });
+  return settings;
 }
 
 /** `secrets`（秘密らしいファイルの足し引き）を読み、既定値と合わせる。 */

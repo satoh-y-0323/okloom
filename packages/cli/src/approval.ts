@@ -7,12 +7,14 @@
  *
  * 次のどれかに当たったら人に回す。当たったものはすべて返す（最初の 1 つで止めない）。
  * - 規則に関係なく：E2E の証拠がない、検証の段か hook が enforce でない（M2 #59）、プロファイルが waterfall（M5 #166）、
+ *   重大度が high の障害・セキュリティの事案のラベル（M6 #199）、
  *   設定に規則（approval）がない、プロジェクトの外を変えた、
  *   依存の定義ファイルを変えた、取り込んだ後に Issue の題名か本文が変わった（M2 #58）
  * - 設定の規則：触ったら人に回すパス、ファイル数・行数の上限、Issue のラベル
  */
 import {
   type ApprovalRules,
+  type IncidentSeverity,
   MODE_TARGETS,
   matchesAnyProtectedPattern,
   normalizeRelativePath,
@@ -36,6 +38,10 @@ export const APPROVAL_RULES = [
   "verification_relaxed",
   /** プロセスプロファイル（設定の profile）が waterfall。規則に関係なく人に回す（M5 #166） */
   "waterfall_profile",
+  /** 重大度が high の障害の修正。規則に関係なく人に回す（M6 #199） */
+  "incident_high_severity",
+  /** セキュリティの事案のラベル（設定の incident.securityLabels）が付いている。規則に関係なく人に回す（M6 #199） */
+  "security_issue",
   /** 設定に approval がない。何も書かなければ、すべて人に回す */
   "not_configured",
   /** プロジェクトのディレクトリの外のファイルを変えた */
@@ -88,6 +94,16 @@ export type ApprovalInput = {
   readonly modes: VerificationModes;
   /** プロセスプロファイル（設定の profile） */
   readonly profile: ProcessProfile;
+  /**
+   * 障害の Issue なら、重大度とそれを決めたラベル（incident.ts の incidentSeverityOf）。障害でなければ null。
+   * 省略時は null
+   */
+  readonly incident?: {
+    readonly severity: IncidentSeverity;
+    readonly labels: readonly string[];
+  } | null;
+  /** Issue のラベルのうち、セキュリティの事案を示すもの（incident.ts の securityLabelsOf）。省略時は空 */
+  readonly securityLabels?: readonly string[];
 };
 
 /** 当たった規則 1 つと、その根拠 */
@@ -149,6 +165,23 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
       detail:
         "プロファイルがウォーターフォール（設定の profile が waterfall）なので、合格した PR も自動マージせず人に回します",
       items: [],
+    });
+  }
+  if (input.incident?.severity === "high") {
+    hits.push({
+      rule: "incident_high_severity",
+      detail:
+        "重大度が high の障害の修正なので、規則に関係なく人に回します（設定の incident.severityLabels・defaultSeverity）",
+      items: [...input.incident.labels],
+    });
+  }
+  const security = input.securityLabels ?? [];
+  if (security.length > 0) {
+    hits.push({
+      rule: "security_issue",
+      detail:
+        "Issue にセキュリティの事案のラベル（設定の incident.securityLabels）が付いているので、規則に関係なく人に回します",
+      items: [...security],
     });
   }
   if (rules === null) {

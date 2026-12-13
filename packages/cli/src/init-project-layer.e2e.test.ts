@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_INCIDENT_DRAFT, renderIncidentTemplate } from "./incident.ts";
 import { checkSkillFile } from "./project-layer.ts";
 import type { ReadinessFile } from "./readiness.ts";
 import type { FakeCall, FakeScript } from "./testing/fake-claude.ts";
@@ -179,6 +180,11 @@ test("init から PR まで：計画だけでは何も書かず、--run で作�
   assert.match(plan.stdout, /\.claude\/skills\/verify\/SKILL\.md/);
   assert.match(plan.stdout, /\.okloom\/config\.json：決定論/);
   assert.match(plan.stdout, /新しく置く/);
+  // 障害用の Issue テンプレートはリポジトリのルートに置く（M6 #199）
+  assert.match(
+    plan.stdout,
+    /\.github\/ISSUE_TEMPLATE\/incident\.yml：決定論（障害用の Issue テンプレート。必須項目と、自動で付ける障害のラベル incident）。新しく置く/,
+  );
   assert.match(plan.stdout, /origin\/main/);
   assert.match(plan.stdout, /何も書いていません/);
   assert.deepEqual(snapshotLocal(repo), before);
@@ -226,6 +232,8 @@ test("init から PR まで：計画だけでは何も書かず、--run で作�
     "### 動かしたコマンドの結果",
     "### 足りないもの",
     "### 承認判定の規則（自動マージしてよい範囲）",
+    "### 障害の Issue",
+    "- 重大度（`severityLabels`）：high は `severity:high`",
     "- .：変わったファイル 10 個以下、かつ足した行と消した行の合計 300 行以下",
     "### 人が確かめるべき点",
     "$0.42",
@@ -247,7 +255,17 @@ test("init から PR まで：計画だけでは何も書かず、--run で作�
   assert.match(skill, /\*\*app --help\*\*：使い方を表示して/);
   assert.match(skill, /test-results\//);
   const config = JSON.parse(show(".okloom/config.json")) as unknown;
-  assert.deepEqual(config, JSON.parse(JSON.stringify(readiness.projects[0]?.config)));
+  // 障害の Issue の見分け方・重大度・セキュリティの事案は、init の既定値を足す（M6 #199）
+  assert.deepEqual(
+    config,
+    JSON.parse(
+      JSON.stringify({ ...readiness.projects[0]?.config, incident: DEFAULT_INCIDENT_DRAFT }),
+    ),
+  );
+  assert.equal(
+    show(".github/ISSUE_TEMPLATE/incident.yml"),
+    renderIncidentTemplate(["incident"]).trimEnd(),
+  );
   // 承認判定の規則の既定値（M3 #107）。人に回すパスは入れない
   assert.deepEqual((config as { approval: unknown }).approval, {
     maxChangedFiles: 10,
@@ -349,6 +367,7 @@ test("PR の中身で setup・整形・check を動かし、整形は Okloom の
   const changed = git(["diff", "--name-only", "main", pr.head], origin).split("\n").sort();
   assert.deepEqual(changed, [
     ".claude/skills/verify/SKILL.md",
+    ".github/ISSUE_TEMPLATE/incident.yml",
     ".okloom/config.json",
     ".okloom/readiness.json",
     ".okloom/stack.json",

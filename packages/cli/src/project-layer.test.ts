@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { DEFAULT_INCIDENT_DRAFT } from "./incident.ts";
 import {
   buildLayerPrompt,
   checkSkillFile,
@@ -303,7 +304,11 @@ test("verify スキルは書式の確認に通り、差分テストがあれば 
 test("設定は報告の案をそのまま使い、作れないときは理由を返す", () => {
   const ok = renderConfig(report);
   assert.deepEqual(ok.problems, []);
-  assert.deepEqual(JSON.parse(ok.text ?? ""), report.config);
+  // 障害の Issue の扱い（M6 #199）は、報告の案になければ init の既定値を足す
+  assert.deepEqual(JSON.parse(ok.text ?? ""), {
+    ...report.config,
+    incident: DEFAULT_INCIDENT_DRAFT,
+  });
   assert.deepEqual(renderConfig(null), {
     text: null,
     problems: ["コマンドの報告にこのプロジェクトがない"],
@@ -404,6 +409,13 @@ test("PR の本文は根拠・結果・足りないもの・確かめる点と�
   );
   assert.match(body, /規則に関係なく人に回るもの：E2E の証拠がない/);
   assert.match(body, /`approval` を消すと、すべての PR が人に回ります/);
+  // 障害の Issue（M6 #199）：設定の案の incident と、ラベルを作ること
+  assert.match(body, /### 障害の Issue[\s\S]*障害として扱うラベル（`labels`）：`incident`/);
+  assert.match(
+    body,
+    /セキュリティの事案（`securityLabels`）：`security`。付いた Issue は作業役を起動せず/,
+  );
+  assert.match(body, /gh label create incident/);
   // プロファイル（M5 #166）：既定の agile と、waterfall にしたときの動き
   assert.match(body, /300 行以下.*。プロファイルは `agile`（`profile`）/);
   assert.match(body, /`waterfall` にすると、規則に当たらない PR も自動マージせずにすべて人に回し/);

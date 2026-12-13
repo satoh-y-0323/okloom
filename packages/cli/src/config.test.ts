@@ -65,6 +65,7 @@ test("最小の設定に既定値を埋める", () => {
     },
     effort: { worker: null, evaluator: null },
     secrets: { paths: DEFAULT_SECRET_PATHS, allow: DEFAULT_SECRET_ALLOW },
+    incident: null,
   });
 });
 
@@ -606,6 +607,51 @@ test("secrets：書かなければ既定値、add と allow で足し引きす�
   assert.equal(matchSecretPath(custom.config.secrets, "conf/app.secret"), "*.secret");
   assert.equal(matchSecretPath(custom.config.secrets, ".npmrc"), null);
   assert.equal(matchSecretPath(defaultSecrets, ".npmrc"), ".npmrc");
+});
+
+test("incident：障害のラベルを読み、重大度とセキュリティの事案のラベルは省ける（M6 #199）", () => {
+  const result = validateConfig({ ...minimal, incident: { labels: ["incident"] } });
+  assert.ok(result.ok);
+  assert.deepEqual(result.config.incident, {
+    labels: ["incident"],
+    severityLabels: { low: [], medium: [], high: [] },
+    defaultSeverity: "medium",
+    securityLabels: [],
+  });
+  const full = validateConfig({
+    ...minimal,
+    incident: {
+      labels: ["bug"],
+      severityLabels: { high: ["sev1"] },
+      defaultSeverity: "low",
+      securityLabels: ["security"],
+    },
+  });
+  assert.ok(full.ok);
+  assert.deepEqual(full.config.incident?.severityLabels.high, ["sev1"]);
+  assert.equal(full.config.incident?.defaultSeverity, "low");
+  assert.deepEqual(full.config.incident?.securityLabels, ["security"]);
+});
+
+test("incident：形の誤りを知らせる（M6 #199）", () => {
+  const problems = problemsOf({
+    ...minimal,
+    incident: {
+      labels: [],
+      severityLabels: { critical: ["x"], high: "sev1" },
+      defaultSeverity: "urgent",
+      securityLabels: [""],
+      other: 1,
+    },
+  });
+  assert.match(problems, /incident\.other: 知らない項目/);
+  assert.match(problems, /incident\.labels: 1 つ以上/);
+  assert.match(problems, /incident\.severityLabels\.critical: 知らない項目/);
+  assert.match(problems, /incident\.severityLabels\.high: 文字列の配列/);
+  assert.match(problems, /incident\.defaultSeverity: low・medium・high のどれか/);
+  assert.match(problems, /incident\.securityLabels\[0\]: 空でない/);
+  assert.match(problemsOf({ ...minimal, incident: [] }), /incident: オブジェクトにしてください/);
+  assert.match(problemsOf({ ...minimal, incident: {} }), /incident\.labels: 必須です/);
 });
 
 test("secrets：形の誤りを知らせる", () => {

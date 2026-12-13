@@ -22,6 +22,7 @@ import { delimiter, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { BaselineFile } from "./baseline.ts";
+import { DEFAULT_INCIDENT_DRAFT } from "./incident.ts";
 import type { ReadinessFile } from "./readiness.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 
@@ -273,7 +274,11 @@ for (const name of ["web-ts", "cli-py"]) {
         show(".okloom/readiness.json"),
         readFileSync(join(repo, ".okloom/readiness.json"), "utf8").trim(),
       );
-      assert.deepEqual(JSON.parse(show(".okloom/config.json")), updated.projects[0]?.config);
+      // PR の設定は報告の案に、init の既定値（障害の Issue の扱い。M6 #199）を足したもの
+      assert.deepEqual(JSON.parse(show(".okloom/config.json")), {
+        ...updated.projects[0]?.config,
+        incident: DEFAULT_INCIDENT_DRAFT,
+      });
       assert.match(show(".okloom/config.json"), /"setup": \["npm ci", "npm run e2e:install"\]/);
     }
   });
