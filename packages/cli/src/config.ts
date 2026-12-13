@@ -135,6 +135,17 @@ export type OkloomConfig = {
    * DEFAULT_SECRET_ALLOW）に、設定の `secrets.add`・`secrets.allow` を足したもの。照合は `matchSecretPath`
    */
   readonly secrets: SecretSettings;
+  /**
+   * 障害の Issue の見分け方（docs/decisions.md「M6 #199」）。書かなければ null で、障害の流れは動かない
+   * （どの Issue もゴール・理由・完了条件の Issue として読む）。判定は packages/cli/src/incident.ts
+   */
+  readonly incident: IncidentSettings | null;
+};
+
+/** 障害の Issue の扱い。取り込みの規則（issueLabels・書き込み権限）は、ほかの Issue と同じ。 */
+export type IncidentSettings = {
+  /** 障害として扱う Issue のラベル。どれか 1 つが付いていれば障害の Issue。 */
+  readonly labels: readonly string[];
 };
 
 /**
@@ -189,7 +200,10 @@ const KNOWN_KEYS = [
   "modes",
   "effort",
   "secrets",
+  "incident",
 ];
+
+const INCIDENT_KEYS = ["labels"];
 
 const SECRETS_KEYS = ["add", "allow"];
 
@@ -346,6 +360,7 @@ export function validateConfig(value: unknown): ValidationResult {
   const modes = modesOf(value.modes, problems);
   const effort = effortOf(value.effort, problems);
   const secrets = secretsOf(value.secrets, problems);
+  const incident = value.incident === undefined ? null : incidentOf(value.incident, problems);
 
   if (problems.length > 0) return { ok: false, problems };
   return {
@@ -368,7 +383,23 @@ export function validateConfig(value: unknown): ValidationResult {
       modes,
       effort,
       secrets,
+      incident,
     },
+  };
+}
+
+/** `incident`（障害の Issue の見分け方）を読む。 */
+function incidentOf(value: unknown, problems: string[]): IncidentSettings {
+  if (!isRecord(value)) {
+    problems.push('incident: オブジェクトにしてください（例: { "labels": ["incident"] }）');
+    return { labels: [] };
+  }
+  problems.push(...unknownKeys(value, INCIDENT_KEYS, "incident."));
+  return {
+    labels: stringList(value.labels, "incident.labels", problems, {
+      required: true,
+      nonEmpty: true,
+    }),
   };
 }
 

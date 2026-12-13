@@ -23,6 +23,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DEFAULT_MODES } from "./config.ts";
+import { INCIDENT_FIELDS } from "./incident.ts";
 import { readRunRecords, runsDirOf, writeRunRecord } from "./records.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
@@ -158,6 +159,12 @@ const projectConfigs = {
   selector: {
     ...config,
     issueLabels: ["okloom", "example:selector"],
+  },
+  // ラベル incident の Issue を障害として扱うプロジェクト（M6 #199）
+  incident: {
+    ...config,
+    issueLabels: ["okloom", "example:incident"],
+    incident: { labels: ["incident"] },
   },
 };
 /** .gitignore に証拠の置き場所を入れないプロジェクト */
@@ -1548,6 +1555,84 @@ test("waterfall：合格しても自動マージせず、承認判定で人に�
   assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
   assert.notEqual(pr?.state, "MERGED");
   assert.match(pr?.body ?? "", /`waterfall_profile`：プロファイルがウォーターフォール/);
+});
+
+/** 障害用の Issue テンプレート（Issue フォーム）で出した本文。values にない欄は空（_No response_） */
+function incidentBody(values: Readonly<Record<string, string>>): string {
+  return INCIDENT_FIELDS.map(
+    (field) => `### ${field.label}\n\n${values[field.label] ?? "_No response_"}`,
+  ).join("\n\n");
+}
+
+test("障害の Issue：必須項目が足りなければ作業役を起動せずにコメントして人に回し、そろっていれば障害として直させて記録に残す（M6 #199）", () => {
+  const labels = ["okloom", "example:incident", "incident"];
+  const filled = {
+    起きたこと: "value が base のまま表示される",
+    期待した動き: "value が ok と表示される",
+    再現手順: "1. src/value.txt を読む",
+    発生日時: "不明",
+    影響範囲: "すべての利用者",
+    環境: "本番 v1.0.0",
+  };
+  const steps = INCIDENT_FIELDS.find((f) => f.id === "steps")?.placeholder ?? "";
+  const s = scenario(
+    "incident",
+    [
+      {
+        number: 61,
+        title: "障害（情報が足りない）",
+        body: incidentBody({ 起きたこと: "落ちる", 再現手順: steps, 環境: "本番" }),
+        labels,
+      },
+      { number: 62, title: "value が base のまま", body: incidentBody(filled), labels },
+    ],
+    [
+      worker("ok", [
+        "Issue #62",
+        "報告された障害を直し",
+        "value が ok と表示される",
+        "value が base のまま表示される",
+      ]),
+      {
+        expect: {
+          agent: "okloom:evaluator",
+          promptIncludes: ["報告の再現手順のとおりに操作すると", "自動テスト"],
+        },
+        structuredOutput: {
+          criteria: [1, 2].map((index) => ({
+            index,
+            result: "pass",
+            reason: "満たしている",
+            evidence: ["app/src/value.txt"],
+          })),
+          concerns: [],
+          summary: "障害は直っている",
+        },
+        result: "判定しました",
+        costUsd: 0.25,
+      },
+    ],
+    {},
+    "incident",
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 0, result.stderr);
+  // #61：足りない項目と理由をコメントし、人に回す。作業役は起動しない
+  assert.match(
+    result.stdout,
+    /Issue #61 は障害の Issue で、必須項目が足りないので取り込まず、人に回しました（期待した動き（中身が空）、再現手順（テンプレートの記入例のまま）、発生日時（中身が空）、影響範囲（中身が空））/,
+  );
+  assert.deepEqual(s.issue(61)?.labels, [...labels, "okloom:needs-human"]);
+  const comment = s.issue(61)?.comments?.[0] ?? "";
+  assert.match(comment, /- 再現手順（テンプレートの記入例のまま）/);
+  assert.doesNotMatch(comment, /起きたこと|環境（/);
+  // #62：障害として作業役と評価役を起動し、PR を作る
+  assert.equal(s.calls().length, 2);
+  assert.match(result.stdout, /Issue #62「value が base のまま」を取り込みました/);
+  const summary = JSON.parse(readFileSync(join(runDirOf(result.stdout), "run.json"), "utf8"));
+  assert.equal(summary.status, "pr_created");
+  assert.deepEqual(summary.incident, { labels: ["incident"] });
+  assert.equal(s.state().pullRequests?.length, 1);
 });
 
 // M2 #58 入力の安全対策。URL は実在しない example.invalid の目印にする

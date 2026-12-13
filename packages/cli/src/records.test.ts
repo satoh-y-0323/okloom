@@ -91,6 +91,7 @@ function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
     readiness: null,
     eval: null,
     strategy: null,
+    incident: null,
     ...change,
   };
 }

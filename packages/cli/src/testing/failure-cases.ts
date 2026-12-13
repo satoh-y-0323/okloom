@@ -152,6 +152,7 @@ function run(
     readiness: null,
     eval: null,
     strategy: null,
+    incident: null,
     ...change,
   };
 }

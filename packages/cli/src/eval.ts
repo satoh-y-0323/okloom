@@ -1128,6 +1128,7 @@ async function runCase(
     readiness: null,
     eval: { id: context.evalId, caseId: evalCase.id, round },
     strategy,
+    incident: null,
   });
   const finish = finishOf(log, base, worktree);
   let passed: PassedResult | null = null;

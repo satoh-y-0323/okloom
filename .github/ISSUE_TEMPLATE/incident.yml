@@ -1,0 +1,80 @@
+name: 障害
+description: 運用中のアプリで起きた障害を報告する
+labels: ["incident"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        運用中のアプリで起きた障害を報告します。必須の欄が足りないと、Okloom は修正を始めず、足りない欄をコメントで知らせます。
+        各欄の見出しは、Okloom のランナーが Issue を読み取るときの目印になるので、変えないでください。わからない欄は「不明」と書いてください。
+  - type: textarea
+    id: what
+    attributes:
+      label: 起きたこと
+      description: "何が起きたか。表示されたエラーの文言や画面の様子を、そのまま書く。"
+      placeholder: |
+        保存ボタンを押すと「500 Internal Server Error」と表示され、保存されない
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待した動き
+      description: "本来どう動くはずだったか。"
+      placeholder: |
+        保存され、一覧の画面に戻る
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 再現手順
+      description: "同じことを起こすための操作を、順に書く。わからなければ「不明」と書く。"
+      placeholder: |
+        1. ログインする
+        2. タスクを開く
+        3. 題名を変えて保存ボタンを押す
+    validations:
+      required: true
+  - type: textarea
+    id: occurredAt
+    attributes:
+      label: 発生日時
+      description: "いつ起きたか（タイムゾーンも）。続いているなら、いつからか。わからなければ「不明」と書く。"
+      placeholder: |
+        2026-12-14 10:30 ごろ（JST）から続いている
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: 影響範囲
+      description: "誰が・どの機能が・どのくらい困っているか。"
+      placeholder: |
+        すべての利用者が、タスクを保存できない
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: 環境
+      description: "本番・ステージングなどの場所、アプリの版、ブラウザや OS など。"
+      placeholder: |
+        本番、v1.4.2、Chrome 131、Windows 11
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: ログやエラーの出力
+      description: "手元にあれば貼る。パスワード・トークン・個人情報は消してから貼る。なければ空のまま。"
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: notes
+    attributes:
+      label: 補足
+      description: "ほかに分かっていること（直前に変えたこと・回避策など）。なければ空のまま。"
+    validations:
+      required: false

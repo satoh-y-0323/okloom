@@ -57,6 +57,7 @@ import {
   ConfigError,
   configPathInRepo,
   e2eTestsJudged,
+  type IncidentSettings,
   isBaselineCommand,
   type ModeTarget,
   type OkloomConfig,
@@ -94,6 +95,13 @@ import {
   LABEL_QUARANTINED,
 } from "./github.ts";
 import {
+  formatMissingField,
+  incidentLabelsOf,
+  incidentSections,
+  missingIncidentComment,
+  parseIncidentBody,
+} from "./incident.ts";
+import {
   buildWorkerPrompt,
   type IssueSections,
   type PreviousFailure,
@@ -115,6 +123,7 @@ import { judgeRunReadiness } from "./ready.ts";
 import {
   type AttemptRecord,
   type EnvironmentFailureRecord,
+  type IncidentRecord,
   RUN_RECORD_VERSION,
   type RunRecord,
   type RunStatus,
@@ -359,6 +368,8 @@ type Picked = {
   readonly digest: string;
   /** `okloom retry` で外した Okloom の印（人に回した印など）。戦略セレクタのリスクの材料にする */
   readonly removedLabels?: readonly string[];
+  /** 障害の Issue なら、その印（incident.ts）。障害でなければ null */
+  readonly incident: IncidentRecord | null;
 };
 
 /**
@@ -382,7 +393,7 @@ function pickIssues(
   const permissions = new Map<string, Permission>();
   const chosen: Chosen[] = [];
   for (const listed of candidates) {
-    const picked = admitIssue(github, listed, permissions, output);
+    const picked = admitIssue(github, config.incident, listed, permissions, output);
     if (picked === undefined) continue;
     const strategy = choose(picked);
     if (chosen.length > 0 && strategy.parallelAllowed !== true) {
@@ -404,6 +415,7 @@ function pickIssues(
  */
 function admitIssue(
   github: GitHub,
+  incident: IncidentSettings | null,
   listed: Issue,
   permissions: Map<string, Permission>,
   output: Output,
@@ -421,6 +433,25 @@ function admitIssue(
     return undefined;
   }
   const issue: Issue = { ...listed, title: content.title, body: content.body, url: content.url };
+  // 障害の Issue（decisions.md「M6 #199」）。必須項目が足りなければ、作業役を起動せずに人に回す
+  const incidentLabels = incidentLabelsOf(issue.labels, incident);
+  if (incidentLabels.length > 0) {
+    const { fields, missing } = parseIncidentBody(issue.body);
+    if (missing.length > 0) {
+      github.comment(issue.number, missingIncidentComment(missing, LABEL_NEEDS_HUMAN));
+      github.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN] });
+      output.stdout(
+        `Issue #${issue.number} は障害の Issue で、必須項目が足りないので取り込まず、人に回しました（${missing.map(formatMissingField).join("、")}）\n`,
+      );
+      return undefined;
+    }
+    return {
+      issue,
+      sections: incidentSections(fields),
+      digest: issueDigest(content),
+      incident: { labels: incidentLabels },
+    };
+  }
   const parsed = parseIssueBody(issue.body);
   if (!parsed.ok) {
     github.comment(issue.number, missingHeadingsComment(parsed.missing));
@@ -430,7 +461,7 @@ function admitIssue(
     );
     return undefined;
   }
-  return { issue, sections: parsed.sections, digest: issueDigest(content) };
+  return { issue, sections: parsed.sections, digest: issueDigest(content), incident: null };
 }
 
 /**
@@ -470,6 +501,7 @@ function pickRetryIssue(
   }
   const admitted = admitIssue(
     github,
+    config.incident,
     { number, title: "", body: "", url: "", labels: labels.filter((l) => !stale.includes(l)) },
     new Map(),
     output,
@@ -766,6 +798,7 @@ async function runIssue(
     readiness: shared.readiness,
     eval: null,
     strategy,
+    incident: picked.incident,
   });
   // 時間は実行を始めたとき（run.json の startedAt）から数える（decisions.md M2 #55）
   const budget = new Budget(config.budget, Date.parse(log.record.startedAt));

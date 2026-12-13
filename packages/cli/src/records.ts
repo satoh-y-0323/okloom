@@ -392,6 +392,17 @@ export type RunRecord = {
    * claude の既定）
    */
   readonly strategy: StrategyRecord | null;
+  /**
+   * 障害の Issue なら、障害として見分けたラベル（incident.ts。M6 #199 で足した項目）。障害でない Issue・
+   * 採点の実行・この項目を足す前の記録は null（読むときは、無ければ null とみなす）
+   */
+  readonly incident: IncidentRecord | null;
+};
+
+/** run.json に残す障害の Issue の印 */
+export type IncidentRecord = {
+  /** Issue のラベルのうち、設定の incident.labels に当たったもの（1 つ以上） */
+  readonly labels: readonly string[];
 };
 
 /** 評価セットの採点の 1 回（eval.ts） */
@@ -842,6 +853,13 @@ function budgetOf(value: unknown, path: string): BudgetRecord {
   };
 }
 
+function incidentOf(value: unknown, path: string): IncidentRecord {
+  const o = objectAt(value, path);
+  const labels = stringsAt(o, "labels", path);
+  if (labels.length === 0) throw new ShapeError(`${path}.labels が空です`);
+  return { labels };
+}
+
 function approvalOf(value: unknown, path: string): ApprovalRecord {
   const a = objectAt(value, path);
   return {
@@ -971,6 +989,10 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         r.strategy === undefined || r.strategy === null
           ? null
           : strategyOf(r.strategy, `${p}.strategy`),
+      incident:
+        r.incident === undefined || r.incident === null
+          ? null
+          : incidentOf(r.incident, `${p}.incident`),
     };
     if (
       record.approval !== null &&

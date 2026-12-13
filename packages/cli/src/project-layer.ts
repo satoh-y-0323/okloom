@@ -13,6 +13,7 @@ import { posix } from "node:path";
 import { type Target as AppTarget, BASELINE_COMMAND, type BaselineFile } from "./baseline.ts";
 import { sourceText } from "./command-discovery.ts";
 import { CONFIG_FILE, DEFAULT_MAX_FAILURES, DEFAULT_PROFILE, validateConfig } from "./config.ts";
+import { DEFAULT_INCIDENT_LABEL } from "./incident.ts";
 import type { ProjectPacks } from "./init-packs.ts";
 import type { DraftConfig, Outcome, ProjectReport, ReadinessFile } from "./readiness.ts";
 import { DEFAULT_APPROVAL, verdictLabel } from "./readiness.ts";
@@ -565,6 +566,7 @@ export function draftConfigOf(report: ProjectReport): DraftConfig {
     maxFailures: config.maxFailures ?? DEFAULT_MAX_FAILURES,
     approval: config.approval ?? { ...DEFAULT_APPROVAL },
     profile: config.profile ?? DEFAULT_PROFILE,
+    incident: config.incident ?? { labels: [DEFAULT_INCIDENT_LABEL] },
   };
 }
 
