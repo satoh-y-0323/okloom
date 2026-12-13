@@ -160,9 +160,13 @@ const projectConfigs = {
     ...config,
     issueLabels: ["okloom", "example:selector"],
   },
-  // ラベル incident の Issue を障害として扱うプロジェクト（M6 #199）
+  // ラベル incident の Issue を障害として扱うプロジェクト（M6 #199）。tests/ のテストを check で動かし、
+  // 障害の Issue では作業役が足した再現テストをベースのコミットで動かす（M6 #200）
   incident: {
     ...config,
+    check: { commands: ["node check.mjs", "node run-tests.mjs"] },
+    tests: ["tests/"],
+    protectedPaths: [...config.protectedPaths, "run-tests.mjs"],
     issueLabels: ["okloom", "example:incident"],
     incident: {
       labels: ["incident"],
@@ -253,6 +257,18 @@ if (!existsSync("deps/installed.txt")) {
   "setup-fails/setup-fail.mjs": `console.error("setup: レジストリに届きません");
 process.exit(3);
 `,
+  // tests/ のテスト（Node のスクリプト）を順に動かし、1 つでも落ちたら落ちる（M6 #200）
+  "incident/run-tests.mjs": `import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync } from "node:fs";
+const files = existsSync("tests") ? readdirSync("tests").filter((f) => f.endsWith(".mjs")).sort() : [];
+let failed = 0;
+for (const file of files) {
+  const r = spawnSync(process.execPath, ["tests/" + file], { stdio: "inherit" });
+  console.log((r.status === 0 ? "ok " : "not ok ") + file);
+  if (r.status !== 0) failed += 1;
+}
+process.exit(failed === 0 ? 0 : 1);
+`,
 });
 git(["add", "-A"], seed);
 git(["commit", "--quiet", "-m", "init"], seed);
@@ -284,6 +300,49 @@ function worker(value: string, promptIncludes: readonly string[] = []): FakeRun 
     ],
     result: `value を ${value} にしてコミットしました`,
     costUsd: 0.5,
+  };
+}
+
+/** 障害の再現テスト：src/value.txt が ok でなければ、報告の現象（value が base のまま）で落ちる（M6 #200） */
+const REPRO_TEST = `import { readFileSync } from "node:fs";
+const value = readFileSync("src/value.txt", "utf8").trim();
+if (value !== "ok") {
+  console.error("value が " + value + " のまま表示される（期待は ok）");
+  process.exit(1);
+}
+`;
+
+/** 障害の Issue の作業役の 1 回分：直して（value を書いて）、withTest なら再現テストも足してコミットする */
+function incidentWorker(
+  value: string,
+  promptIncludes: readonly string[] = [],
+  withTest = true,
+): FakeRun {
+  return {
+    ...worker(value, promptIncludes),
+    writeFiles: {
+      "src/value.txt": `${value}\n`,
+      ...(withTest ? { "tests/value.test.mjs": REPRO_TEST } : {}),
+    },
+  };
+}
+
+/** 障害の Issue の評価役の 1 回分：完了条件 3 つをすべて pass にする */
+function incidentEvaluator(promptIncludes: readonly string[]): FakeRun {
+  return {
+    expect: { agent: "okloom:evaluator", promptIncludes },
+    structuredOutput: {
+      criteria: [1, 2, 3].map((index) => ({
+        index,
+        result: "pass",
+        reason: "満たしている",
+        evidence: ["app/src/value.txt"],
+      })),
+      concerns: [],
+      summary: "障害は直っている",
+    },
+    result: "判定しました",
+    costUsd: 0.25,
   };
 }
 
@@ -1591,30 +1650,13 @@ test("障害の Issue：必須項目が足りなければ作業役を起動せ�
       { number: 62, title: "value が base のまま", body: incidentBody(filled), labels },
     ],
     [
-      worker("ok", [
+      incidentWorker("ok", [
         "Issue #62",
         "報告された障害を直し",
         "value が ok と表示される",
         "value が base のまま表示される",
       ]),
-      {
-        expect: {
-          agent: "okloom:evaluator",
-          promptIncludes: ["報告の再現手順のとおりに操作すると", "自動テスト"],
-        },
-        structuredOutput: {
-          criteria: [1, 2].map((index) => ({
-            index,
-            result: "pass",
-            reason: "満たしている",
-            evidence: ["app/src/value.txt"],
-          })),
-          concerns: [],
-          summary: "障害は直っている",
-        },
-        result: "判定しました",
-        costUsd: 0.25,
-      },
+      incidentEvaluator(["報告の再現手順のとおりに操作すると", "自動テスト"]),
     ],
     {},
     "incident",
@@ -1676,25 +1718,8 @@ test("障害の Issue：重大度が high なら合格しても人に回し、�
       },
     ],
     [
-      worker("ok", ["Issue #64"]),
-      {
-        expect: {
-          agent: "okloom:evaluator",
-          promptIncludes: ["報告の再現手順のとおりに操作すると"],
-        },
-        structuredOutput: {
-          criteria: [1, 2].map((index) => ({
-            index,
-            result: "pass",
-            reason: "満たしている",
-            evidence: ["app/src/value.txt"],
-          })),
-          concerns: [],
-          summary: "障害は直っている",
-        },
-        result: "判定しました",
-        costUsd: 0.25,
-      },
+      incidentWorker("ok", ["Issue #64"]),
+      incidentEvaluator(["報告の再現手順のとおりに操作すると"]),
     ],
     {},
     "incident",
@@ -1739,6 +1764,74 @@ test("障害の Issue：重大度が high なら合格しても人に回し、�
     /重大度：\*\*high（ラベル severity:high）\*\*。重大度が high なので/,
   );
   assert.match(pr?.body ?? "", /`incident_high_severity`：重大度が high の障害/);
+});
+
+test("障害の Issue：再現テストを先に作らせ、ないと作業役に返し、ベースで落ちて修正の後に通ることを確かめて PR に残す（M6 #200）", () => {
+  const labels = ["okloom", "example:incident", "incident"];
+  const filled = {
+    起きたこと: "value が base のまま表示される",
+    期待した動き: "value が ok と表示される",
+    再現手順: "1. src/value.txt を読む",
+    発生日時: "不明",
+    影響範囲: "すべての利用者",
+    環境: "本番 v1.0.0",
+  };
+  const s = scenario(
+    "incident-repro",
+    [{ number: 65, title: "value が base のまま（再現）", body: incidentBody(filled), labels }],
+    [
+      // 1 回目：直しただけで再現テストがない → 検証ゲートが不合格にして作業役に返す
+      incidentWorker("ok", ["## 障害の再現テスト", "- `tests/`", "修正の前のコード"], false),
+      // 2 回目：前の回の理由を読み、再現テストを足す
+      incidentWorker("ok", ["障害を再現するテストがありません"]),
+      incidentEvaluator([
+        "障害の再現テスト",
+        "incident/tests/value.test.mjs",
+        "logs/reproduce-check-2.log",
+        "Issue の「起きたこと」と同じ現象のために落ちているか",
+        "再現テストは、報告の「起きたこと」と同じ現象のために落ちる",
+      ]),
+    ],
+    {},
+    "incident",
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /1 回目：検証ゲートの「再現テスト」で不合格（reproduction_missing）/);
+  assert.equal(s.calls().length, 3);
+  const runDir = runDirOf(result.stdout);
+  const summary = JSON.parse(readFileSync(join(runDir, "run.json"), "utf8"));
+  assert.equal(summary.status, "pr_created");
+  assert.equal(summary.attempts[0].gate.kind, "reproduction_missing");
+  assert.equal(summary.attempts[0].outcome, "gate_failed");
+  assert.deepEqual(summary.attempts[1].gate.reproduction, {
+    confirmed: true,
+    tests: ["incident/tests/value.test.mjs"],
+    baseLogFile: "logs/reproduce-check-2.log",
+    afterFixLogFile: "logs/check-2.log",
+  });
+  // ベースで落ちた出力と、修正の後に通った出力が実行記録に残る
+  assert.match(
+    readFileSync(join(runDir, "gate-2", "logs", "reproduce-check-2.log"), "utf8"),
+    /value が base のまま表示される（期待は ok）/,
+  );
+  assert.match(
+    readFileSync(join(runDir, "gate-2", "logs", "check-2.log"), "utf8"),
+    /ok value\.test\.mjs/,
+  );
+  const [pr] = s.state().pullRequests ?? [];
+  assert.match(
+    pr?.body ?? "",
+    /\*\*障害の再現テスト\*\*：修正の前のコード（ベースのコミット）で落ち/,
+  );
+  assert.match(
+    pr?.body ?? "",
+    /<summary>ベースで落ちた出力の末尾<\/summary>[\s\S]*value が base のまま表示される（期待は ok）/,
+  );
+  assert.match(
+    pr?.body ?? "",
+    /<summary>修正の後に通った出力の末尾<\/summary>[\s\S]*ok value\.test\.mjs/,
+  );
 });
 
 // M2 #58 入力の安全対策。URL は実在しない example.invalid の目印にする

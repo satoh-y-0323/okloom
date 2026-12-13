@@ -361,8 +361,9 @@ test("examples の 2 つ：すべて通ったときの案が、手で書いた�
     // 違うところ：ラベル（example:* はこのリポジトリでサンプルを分けるためのもの）は既定の okloom だけにする
     assert.deepEqual(report.config.issueLabels, ["okloom"]);
     assert.ok(hand.issueLabels.includes("okloom"));
+    // 違うところ：テストの置き場所 tests（M6 #200）は、init の案にまだ入れていない（別の Issue で足す）
     assert.deepEqual(
-      Object.keys(hand).filter((k) => !(k in report.config)),
+      Object.keys(hand).filter((k) => !(k in report.config) && k !== "tests"),
       [],
       path,
     );

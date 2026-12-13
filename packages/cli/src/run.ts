@@ -59,6 +59,7 @@ import {
   e2eTestsJudged,
   type IncidentSettings,
   isBaselineCommand,
+  isProtectedPath,
   type ModeTarget,
   type OkloomConfig,
   readConfigAtRef,
@@ -188,7 +189,11 @@ export const PR_BODY_FILE = "pr-body.md";
  * 作業役には直せない検証ゲートの不合格。設定はベースのコミットから読むので作業役には直せず、
  * git の失敗は環境のせい。どちらも直させずに人に回す
  */
-const GATE_UNFIXABLE: ReadonlySet<GateFailureKind> = new Set(["config_invalid", "git_error"]);
+const GATE_UNFIXABLE: ReadonlySet<GateFailureKind> = new Set([
+  "config_invalid",
+  "git_error",
+  "reproduction_setup_failed",
+]);
 
 export const RUN_HELP = `使い方: okloom run [オプション]
 
@@ -884,6 +889,7 @@ async function runIssue(
       stackNotes: stackNotes.section,
       strategy,
       e2eTurn: shared.e2eTurn,
+      reproduction: picked.incident !== null,
       outlet: {
         handOff,
         returnIssue,
@@ -1028,6 +1034,17 @@ export type PassedResult = {
 };
 
 /**
+ * 障害の Issue で、作業役が再現テストを置けるテストの置き場所（設定の tests と e2e.tests）。保護されたパスの中は除く。
+ * ただし E2E のテストの変更を評価役が判定するなら、e2e.tests は保護されたパスより優先する（decisions.md「M4 #88」「M6 #200」）
+ */
+export function reproductionTestPaths(config: OkloomConfig, e2eJudged: boolean): string[] {
+  return [
+    ...config.e2e.tests.filter((path) => e2eJudged || !isProtectedPath(config, path)),
+    ...config.tests.filter((path) => !isProtectedPath(config, path)),
+  ];
+}
+
+/**
  * 試行のループの出口。`okloom run` は GitHub に出し（コメント・ラベル・PR・自動マージ）、`okloom eval` は
  * 記録だけを残す（decisions.md「M4 #116」）。どれも終了コードを返し、run.json の結末を書く
  */
@@ -1061,6 +1078,11 @@ export type LoopContext = {
   readonly strategy: StrategyRecord;
   /** 同時に動く検証ゲートの E2E の順番（gate.ts。decisions.md「M5 #168」）。並べないときは undefined */
   readonly e2eTurn?: E2eTurn | undefined;
+  /**
+   * 障害の Issue なら true。作業役に再現テストを先に作ることを渡し、検証ゲートで再現テストを確かめる
+   * （decisions.md「M6 #200」）
+   */
+  readonly reproduction: boolean;
   readonly outlet: Outlet;
 };
 
@@ -1138,6 +1160,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
         protectedPaths: config.protectedPaths,
         baselineJudged,
         e2eTests: e2eJudged ? config.e2e.tests : [],
+        reproductionTests: context.reproduction ? reproductionTestPaths(config, e2eJudged) : null,
         previousFailures: failures,
         budget: formatBudgetSection(workerBudget, workerLimits),
         stackNotes: context.stackNotes,
@@ -1304,6 +1327,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       baselineChanges: baselineJudged ? "allow" : "fail",
       e2eTestChanges: e2eJudged ? "allow" : "fail",
       e2eTurn: context.e2eTurn,
+      reproduction: context.reproduction,
     });
     const gateSummary = summarizeGate(gateDir, gate);
     if (gate.e2eRetry !== null) {
@@ -1412,7 +1436,8 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
             e2eTurn: context.e2eTurn,
           });
           if (!updated.ok) return handOff(updated.reason);
-          finalGate = updated.gate;
+          // 記録し直した後の ①② は再現テストを動かさないので、確かめた結果を PR の本文に残すため引き継ぐ
+          finalGate = { ...updated.gate, reproduction: gate.reproduction };
           baselineUpdate = updated.update;
         }
         return await context.outlet.passed({

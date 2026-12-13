@@ -39,6 +39,7 @@ import {
   type GateResult,
   type GateStage,
   prepareOutDir,
+  type Reproduction,
   STAGE_LABELS,
 } from "./gate.ts";
 import type { IssueSections } from "./issue.ts";
@@ -626,6 +627,8 @@ export type EvaluatorPromptInput = {
   readonly baselineIds?: readonly string[];
   /** ①② で変わった E2E のテストのファイル（設定の e2e.tests の中）。なければ空 */
   readonly e2eTestChanges?: readonly E2eTestChange[];
+  /** 障害の Issue の再現テストの結果（gate.ts。decisions.md「M6 #200」）。なければ null か省略 */
+  readonly reproduction?: Reproduction | null;
   /** 費用と時間の残りを書いた節。省略時は書かない */
   readonly budget?: string;
 };
@@ -710,6 +713,13 @@ export function buildEvaluatorPrompt(input: EvaluatorPromptInput): string {
       ? "すべての条件が pass で、test_bypass がなければ合格"
       : `すべての条件が pass で、test_bypass がなく、${judgedAll.join(" で、")} なら合格`;
   const e2eStep = baselineIds.length === 0 ? 5 : 6;
+  const reproduction = input.reproduction ?? null;
+  const reproductionStep = e2eStep + (e2eTests.length === 0 ? 0 : 1);
+  const reproductionText =
+    reproduction === null
+      ? ""
+      : `${reproductionStep}. 下の「検証ゲートの結果」の「障害の再現テスト」は、Okloom がベースのコミット（修正の前のコード）に再現テストのファイル（${reproduction.tests.map((t) => `\`${t.path}\``).join("、")}）だけを載せて setup・check・E2E を動かし、落ちたことを確かめた結果です。ベースで落ちた出力（検証ゲートの記録の ${reproduction.baseFailure === null ? "`logs/reproduce-*.log`" : `\`${reproduction.baseFailure.logFile}\``}）を読み、Issue の「起きたこと」と同じ現象のために落ちているかを判定して、再現テストについての完了条件の判定に使う。テストの書き誤り・修正で足した関数やファイルがないこと・環境の失敗など、関係のない理由だけで落ちていれば、その条件を fail にする
+`;
   const e2eList = e2eTests.map((c) => `\`${c.path}\`（${describeE2eTestChange(c)}）`).join("、");
   // 差分から決定論で分かる事実（M4 #136）。完了条件の判定でも、E2E のテストに手を加えたことを前提にさせる
   const changeFacts =
@@ -736,7 +746,7 @@ ${
     ? ""
     : `${e2eStep}. 下の「検証ゲートの結果」の「E2E のテストの変更」（${e2eList}）は、E2E のテストの置き場所の中の、作業役が変えたファイルです。1 つずつ差分を読み、Issue の求める仕様の変化に沿った変更かを判定して e2eTestChanges に書く。追加したファイルは、Issue の求める振る舞いを確かめるもので、ほかのテストの動き方（共有の設定・fixture・前準備）を変えたりテストを飛ばしたりしないなら true。書き換え・削除は、Issue の求める仕様の変化に合わせて期待値を直す・事例を足す範囲なら true。Issue から読み取れない期待値の変更、確かめることを減らす変更（アサーションや事例を消す・緩める、skip を足す）、期待値をいまの出力に合わせただけで Issue の求める振る舞いと食い違うものは intended を false にする。1 つでも false なら不合格になる
 `
-}
+}${reproductionText}
 ${gateStatusSection(input.gate, baselineIds.length > 0)}
 
 ## 使えるもの
@@ -912,6 +922,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     testCommands,
     baselineIds,
     e2eTestChanges: options.gate.e2eTestChanges,
+    reproduction: options.gate.reproduction,
     ...(options.budget === undefined ? {} : { budget: options.budget }),
   });
 

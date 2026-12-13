@@ -103,6 +103,12 @@ export type OkloomConfig = {
      */
     readonly tests: readonly string[];
   };
+  /**
+   * E2E 以外のテスト（単体テストなど）の置き場所（形は protectedPaths と同じ）。障害の Issue で、作業役の差分の
+   * うちここと e2e.tests の中で足した・書き換えたファイルを再現テストとして見分ける。保護されたパスより優先は
+   * しない。書かなければ空（decisions.md「M6 #200」）
+   */
+  readonly tests: readonly string[];
   /** 作業役に書き換えさせないパス。`ALWAYS_PROTECTED_PATHS` は書かなくても常に含める。 */
   readonly protectedPaths: readonly string[];
   /** 取り込む Issue のラベル。すべてが付いている Issue だけを拾う。 */
@@ -206,6 +212,7 @@ const KNOWN_KEYS = [
   "setup",
   "check",
   "e2e",
+  "tests",
   "protectedPaths",
   "issueLabels",
   "maxFailures",
@@ -352,6 +359,10 @@ export function validateConfig(value: unknown): ValidationResult {
       );
     }
   });
+  const unitTests = pathList(value.tests, "tests", problems, {
+    required: false,
+    nonEmpty: false,
+  });
   const protectedPaths = pathList(value.protectedPaths, "protectedPaths", problems, {
     required: false,
     nonEmpty: false,
@@ -386,6 +397,7 @@ export function validateConfig(value: unknown): ValidationResult {
       setup,
       check: { commands: check.commands },
       e2e: { commands: e2e.commands, evidence, tests },
+      tests: unitTests,
       protectedPaths: [
         ...ALWAYS_PROTECTED_PATHS.filter((path) => !protectedPaths.includes(path)),
         ...protectedPaths,
@@ -727,6 +739,14 @@ export function isProtectedPath(config: OkloomConfig, path: string): boolean {
  */
 export function isE2eTestPath(config: OkloomConfig, path: string): boolean {
   return matchesAnyProtectedPattern(config.e2e.tests, path);
+}
+
+/**
+ * プロジェクトのディレクトリから見たパスが、テストの置き場所（e2e.tests か tests）の中か。障害の Issue で、
+ * 作業役の差分から再現テストを見分ける（decisions.md「M6 #200」）
+ */
+export function isTestPath(config: OkloomConfig, path: string): boolean {
+  return matchesAnyProtectedPattern([...config.e2e.tests, ...config.tests], path);
 }
 
 /** E2E のテストの変更を評価役が判定するか。評価役が enforce で、e2e.tests があるとき（decisions.md「M4 #88」） */

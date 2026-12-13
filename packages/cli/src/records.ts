@@ -112,6 +112,23 @@ export type GateSummary = {
    * decisions.md「M4 #149」）。やり直していなければ null。#149 より前の記録にはない
    */
   readonly e2eRetry?: GateE2eRetrySummary | null;
+  /**
+   * 障害の Issue の再現テストの段を動かしたなら、その要約（gate.ts の Reproduction。decisions.md「M6 #200」）。
+   * 動かしていなければ null。#200 より前の記録にはない
+   */
+  readonly reproduction?: GateReproductionSummary | null;
+};
+
+/** 再現テストの要約。出力の全体はゲートの出力先の gate.json とログにある */
+export type GateReproductionSummary = {
+  /** ベースで落ち、修正の後に通ったことを確かめたか */
+  readonly confirmed: boolean;
+  /** 再現テスト（リポジトリのルートからのパス） */
+  readonly tests: readonly string[];
+  /** ベースで落ちたコマンドのログ。ゲートの出力先からの相対パス。落ちなければ null */
+  readonly baseLogFile: string | null;
+  /** 修正の後に通った同じコマンドのログ。ゲートの出力先からの相対パス。なければ null */
+  readonly afterFixLogFile: string | null;
 };
 
 /** E2E のやり直しの要約 */
@@ -639,6 +656,23 @@ function gateSummaryOf(value: unknown, path: string): GateSummary {
                     kind: stringAt(r, "kind", rp),
                     reason: stringAt(r, "reason", rp),
                     logFile: nullableStringAt(r, "logFile", rp),
+                  };
+                })(),
+        }),
+    ...(g.reproduction === undefined
+      ? {}
+      : {
+          reproduction:
+            g.reproduction === null
+              ? null
+              : (() => {
+                  const rp = `${path}.reproduction`;
+                  const r = objectAt(g.reproduction, rp);
+                  return {
+                    confirmed: booleanAt(r, "confirmed", rp),
+                    tests: stringsAt(r, "tests", rp),
+                    baseLogFile: nullableStringAt(r, "baseLogFile", rp),
+                    afterFixLogFile: nullableStringAt(r, "afterFixLogFile", rp),
                   };
                 })(),
         }),

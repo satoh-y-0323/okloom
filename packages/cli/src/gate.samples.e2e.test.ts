@@ -1,7 +1,8 @@
 /**
  * ビルドした検証ゲート（dist/gate.js）を、本物のサンプルアプリ 2 つ（examples/web-ts・examples/cli-py）に
  * かけて、通る場合と落ちる場合（check の失敗、E2E の失敗、証拠がない、保護されたパスの変更、時間切れ）を
- * 確かめる。
+ * 確かめる。障害の Issue の再現テスト（decisions.md「M6 #200」）は、ベースに障害を仕込み、作業役の修正と再現テストを
+ * その上にコミットして確かめる。
  *
  * 依存のインストールと本物の check・E2E を毎回動かすので時間がかかり、Node だけでなく Playwright の
  * Chromium や uv・Python が要る。そのため環境変数 OKLOOM_GATE_SAMPLES にサンプルの名前（カンマ区切り）が
@@ -43,6 +44,19 @@ function replaceIn(path: string, from: string, to: string): Change {
   };
 }
 
+function writeTo(path: string, text: string): Change {
+  return (projectAbs) => {
+    mkdirSync(dirname(join(projectAbs, path)), { recursive: true });
+    writeFileSync(join(projectAbs, path), text);
+  };
+}
+
+function both(...changes: Change[]): Change {
+  return (projectAbs) => {
+    for (const change of changes) change(projectAbs);
+  };
+}
+
 function appendTo(path: string, text: string): Change {
   return (projectAbs) => {
     const file = join(projectAbs, path);
@@ -62,6 +76,16 @@ type Sample = {
   readonly hangE2e: Change;
   /** 保護されたパス（E2E のテスト）の変更 */
   readonly touchProtected: Change;
+  /** 障害の Issue（M6 #200）。ベースに仕込む障害・作業役の修正・再現テスト */
+  readonly incident: {
+    readonly plantBug: Change;
+    readonly fix: Change;
+    readonly reproTest: Change;
+    /** 再現テストのパス（リポジトリのルートから） */
+    readonly testPath: string;
+    /** ベースで再現テストが落ちる段 */
+    readonly failsAt: "check" | "e2e";
+  };
 };
 
 const SAMPLES: readonly Sample[] = [
@@ -89,6 +113,35 @@ const SAMPLES: readonly Sample[] = [
     // Playwright が待つポートと違うポートで待ち受け、E2E を終わらなくする
     hangE2e: replaceIn("src/server.ts", ".listen(port,", ".listen(port + 1,"),
     touchProtected: appendTo("e2e/tasks.spec.ts", "// 期待値を緩める\n"),
+    // 残りの件数に、完了したタスクを数えてしまう障害。単体テストと既存の E2E は残りの件数を見ていない
+    incident: {
+      plantBug: replaceIn(
+        "src/views.ts",
+        "tasks.filter((t) => !t.done)",
+        "tasks.filter((t) => t.done)",
+      ),
+      fix: replaceIn("src/views.ts", "tasks.filter((t) => t.done)", "tasks.filter((t) => !t.done)"),
+      reproTest: writeTo(
+        "e2e/summary.spec.ts",
+        `import { expect, test } from "@playwright/test";
+
+// 障害の再現：残りの件数が、未完了のタスクの数にならない
+test("残りの件数は、未完了のタスクの数になる", async ({ page }) => {
+  const title = \`残りを数える \${Date.now()}-\${Math.random().toString(36).slice(2, 8)}\`;
+  await page.goto("/");
+  await page.getByLabel("新しいタスク").fill(title);
+  await page.getByRole("button", { name: "追加" }).click();
+  await expect(page.getByTestId("task").filter({ hasText: title })).toBeVisible();
+
+  const total = await page.getByTestId("task").count();
+  const done = await page.locator('[data-testid="task"].done').count();
+  await expect(page.getByTestId("summary")).toHaveText(\`残り \${total - done} 件 / 全 \${total} 件\`);
+});
+`,
+      ),
+      testPath: "examples/web-ts/e2e/summary.spec.ts",
+      failsAt: "e2e",
+    },
   },
   {
     name: "cli-py",
@@ -107,6 +160,34 @@ const SAMPLES: readonly Sample[] = [
       '    if argv is None:\n        __import__("time").sleep(120)\n    args = build_parser().parse_args(argv)\n',
     ),
     touchProtected: appendTo("tests/e2e/test_cli_golden.py", "# 期待値を緩める\n"),
+    // 負の値（返品）を数値でないとして断る障害。既存の単体テストとゴールデンは負の値を使っていない
+    incident: {
+      plantBug: replaceIn(
+        "src/csvsum/aggregate.py",
+        "        if not number.is_finite():",
+        "        if not number.is_finite() or number < 0:",
+      ),
+      fix: replaceIn(
+        "src/csvsum/aggregate.py",
+        "        if not number.is_finite() or number < 0:",
+        "        if not number.is_finite():",
+      ),
+      reproTest: writeTo(
+        "tests/unit/test_negative_value.py",
+        `from decimal import Decimal
+
+from csvsum.aggregate import Row, read_rows
+
+
+def test_read_rows_accepts_negative_value() -> None:
+    # 障害の再現：返品の負の値が「有限の数値ではありません」で断られる
+    rows = read_rows(["region,amount\\n", "東京,-30\\n"], "region", "amount")
+    assert rows == [Row("東京", Decimal("-30"))]
+`,
+      ),
+      testPath: "examples/cli-py/tests/unit/test_negative_value.py",
+      failsAt: "check",
+    },
   },
 ];
 
@@ -121,7 +202,7 @@ let count = 0;
  */
 function prepare(
   sample: Sample,
-  options: { change?: Change; evidenceOverride?: readonly string[] } = {},
+  options: { change?: Change; evidenceOverride?: readonly string[]; baseChange?: Change } = {},
 ): { repo: string; base: string; projectDir: string } {
   count += 1;
   const repo = join(workDir, `${sample.name}-${count}`);
@@ -146,6 +227,7 @@ function prepare(
     assert.notEqual(replaced, text, `${configPath} に evidence がありません`);
     writeFileSync(configPath, replaced);
   }
+  options.baseChange?.(projectAbs);
   git(["init", "--quiet", "--initial-branch=main"], repo);
   git(["config", "user.name", "okloom-test"], repo);
   git(["config", "user.email", "okloom-test@example.invalid"], repo);
@@ -165,6 +247,7 @@ function prepare(
 async function gate(
   prepared: { repo: string; base: string; projectDir: string },
   timeoutMs?: Gate.GateOptions["timeoutMs"],
+  incident = false,
 ): Promise<Gate.GateResult> {
   const { runGate }: typeof Gate = await import(pathToFileURL(built).href);
   count += 1;
@@ -175,6 +258,8 @@ async function gate(
     outDir: join(workDir, "runs", `attempt-${count}`),
     env,
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    // 障害の Issue：評価役が enforce の okloom run と同じく、E2E のテストの変更は評価役の判定に回す
+    ...(incident ? { reproduction: true, e2eTestChanges: "allow" as const } : {}),
   });
 }
 
@@ -229,6 +314,44 @@ for (const sample of SAMPLES) {
       const result = await gate(prepare(sample, { change: sample.hangE2e }), { e2e: 20_000 });
       assert.equal(result.failure?.stage, "e2e", describeFailure(result));
       assert.equal(result.failure?.kind, "timeout");
+    });
+
+    const { incident } = sample;
+    test("障害：再現テストがベース（障害あり）で落ち、修正の後に通れば合格し、出力を残す", async () => {
+      const result = await gate(
+        prepare(sample, {
+          baseChange: incident.plantBug,
+          change: both(incident.fix, incident.reproTest),
+        }),
+        undefined,
+        true,
+      );
+      assert.ok(result.ok, describeFailure(result));
+      const r = result.reproduction;
+      assert.equal(r?.confirmed, true);
+      assert.deepEqual(r?.tests, [{ path: incident.testPath, status: "added" }]);
+      assert.equal(r?.baseFailure?.stage, incident.failsAt);
+      assert.equal(r?.afterFix?.exitCode, 0);
+    });
+
+    test("障害：修正だけで再現テストがなければ不合格", async () => {
+      const result = await gate(
+        prepare(sample, { baseChange: incident.plantBug, change: incident.fix }),
+        undefined,
+        true,
+      );
+      assert.equal(result.failure?.stage, "reproduce", describeFailure(result));
+      assert.equal(result.failure?.kind, "reproduction_missing");
+    });
+
+    test("障害：直さずに再現テストだけを足すと、修正の後も落ちるので不合格", async () => {
+      const result = await gate(
+        prepare(sample, { baseChange: incident.plantBug, change: incident.reproTest }),
+        undefined,
+        true,
+      );
+      assert.equal(result.failure?.stage, incident.failsAt, describeFailure(result));
+      assert.equal(result.reproduction, null);
     });
   });
 }

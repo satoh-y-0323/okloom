@@ -163,7 +163,13 @@ test("作業役と評価役に渡す欄：ゴールと完了条件は決まっ�
   assert.match(sections.goal, /期待した動き[\s\S]*保存される/);
   assert.match(sections.reason, /保存すると 500 が出る[\s\S]*全員/);
   assert.match(sections.done, /^- 報告の再現手順/);
-  assert.equal(sections.done.split("\n").length, 2);
+  // 再現テストを先に作り、それが報告の現象を再現していること（M6 #200）
+  assert.match(
+    sections.done,
+    /\n- 報告の障害を再現する自動テスト[^\n]*ベースのコミット）で落ち、修正の後に通る/,
+  );
+  assert.match(sections.done, /\n- 再現テストは、報告の「起きたこと」と同じ現象のために落ちる/);
+  assert.equal(sections.done.split("\n").length, 3);
   assert.match(sections.references, /### 再現手順\n1. 開く/);
   assert.match(sections.references, /### 補足\n昨日デプロイした/);
   assert.doesNotMatch(sections.references, /ログやエラーの出力/);
