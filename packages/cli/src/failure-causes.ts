@@ -118,6 +118,7 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "gate.e2e": "検証ゲート ②：E2E が落ちた",
   "gate.evidence": "検証ゲート ②：E2E の証拠がない",
   "evaluator.fail": "評価役 ③：完了条件を満たさないと判定した",
+  "evaluator.needs_human": "評価役 ③：Issue のままでは決められない（人が決めるべき）と判定した",
   "evaluator.invalid_verdict": "評価役 ③：判定の形が崩れた",
   "evaluator.worktree_modified": "評価役 ③：worktree か ①② の出力を変えた",
   "evaluator.claude_failed": "評価役 ③：claude が最後まで動かなかった",
@@ -259,6 +260,7 @@ export function attemptCause(
     }
     case "gate_failed":
     case "evaluator_failed":
+    case "evaluator_needs_human":
     case "blocked": {
       const { gate, evaluator } = attempt;
       if (gate !== null && !gate.ok) return at(gateCause(gate, readCommand(loaded, gate.dir)));

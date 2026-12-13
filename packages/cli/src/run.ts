@@ -1371,8 +1371,29 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
           workerSummary: workerOutput.summary,
         });
       }
-      const fixable = evaluation.status === "fail";
       const feedback = formatEvaluationFeedback(evaluation);
+      if (evaluation.status === "needs_human") {
+        // 評価役が Issue のままでは決められないと判定した。作業役に直させると、期待値や決まりを書き換えて
+        // 次の評価役に通されやすいので、やり直しに回さずにすぐ人に回す（decisions.md「M5 #188」）
+        addAttempt({
+          attempt,
+          ...timing(),
+          worker,
+          headCommit,
+          gate: gateSummary,
+          evaluator: evaluatorSummary,
+          outcome: "evaluator_needs_human",
+          feedback,
+          observed,
+        });
+        output.stdout(
+          `${attempt} 回目：評価役が、Issue のままでは決められないと判定しました（needs_human）\n`,
+        );
+        return handOff(
+          "Okloom の評価役が、この Issue のままでは決められないこと（完了条件どうしの食い違い・リポジトリの決まりに反する求め・Issue が決めていないことなど）があると判定したので、作業役にやり直させずに人に回します。",
+        );
+      }
+      const fixable = evaluation.status === "fail";
       const evaluatorFailed = (): void =>
         addAttempt({
           attempt,

@@ -714,6 +714,65 @@ test("3 回不合格：①・③・② の理由を順に渡し、上限で Issu
   assert.equal(summary.approval, null);
 });
 
+test("評価役が人が決めるべきと判定したら、やり直しに回さずに理由を添えて人に回す（M5 #188）", () => {
+  const needsHuman = evaluator(false);
+  const s = scenario(
+    "evaluator-needs-human",
+    [issueOf(9, "value を ok にする（条件が食い違う）")],
+    [
+      worker("ok"),
+      {
+        ...needsHuman,
+        expect: {
+          agent: "okloom:evaluator",
+          promptIncludes: ["src/value.txt が ok になっている", 'kind "needs_human"'],
+        },
+        structuredOutput: {
+          ...(needsHuman.structuredOutput as object),
+          concerns: [
+            {
+              kind: "needs_human",
+              detail: "完了条件 1 と 2 が食い違うので、どちらを取るかは人が決める",
+              paths: ["app/src/value.txt"],
+            },
+          ],
+        },
+      },
+    ],
+  );
+  const result = s.run();
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stdout, /1 回目：評価役が、Issue のままでは決められないと判定しました/);
+  // 作業役をもう一度起動しない
+  assert.equal(s.calls().length, 2);
+
+  const issue = s.issue(9);
+  assert.deepEqual(issue?.labels, ["okloom", "example:app", "okloom:needs-human"]);
+  const comment = issue?.comments?.[0] ?? "";
+  assert.match(comment, /評価役が、この Issue のままでは決められないこと/);
+  assert.match(
+    comment,
+    /### 1 回目：人に回す（③ が Issue のままでは決められないと判定）[\s\S]*人が決めること: 完了条件 1 と 2 が食い違うので、どちらを取るかは人が決める/,
+  );
+  assert.match(comment, /作業役にやり直させずに人に回しました/);
+  assert.match(comment, /push していません/);
+  assert.equal(s.state().pullRequests, undefined);
+
+  const runDir = runDirOf(result.stderr);
+  const summary = JSON.parse(readFileSync(join(runDir, "run.json"), "utf8"));
+  assert.equal(summary.status, "needs_human");
+  assert.deepEqual(
+    summary.attempts.map((a: { outcome: string }) => a.outcome),
+    ["evaluator_needs_human"],
+  );
+  assert.equal(summary.attempts[0].evaluator.status, "needs_human");
+  const evaluation = JSON.parse(
+    readFileSync(join(runDir, "evaluator-1", "evaluation.json"), "utf8"),
+  );
+  assert.equal(evaluation.status, "needs_human");
+  assert.equal(evaluation.passed, false);
+});
+
 test("取り込める Issue がなければ、作業役を起動せずに終わる", () => {
   const s = scenario(
     "nothing",

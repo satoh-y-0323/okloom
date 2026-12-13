@@ -14,6 +14,10 @@
  * 判定の形はランナーがここで検証し、崩れていたら不合格にする。合否も評価役に書かせず、
  * 完了条件ごとの合否と「テストを避ける迂回」の指摘からランナーが決める。
  *
+ * 評価役が「Issue のままでは決められない」（完了条件どうしの食い違い・あいまい・リポジトリの決まりに反する求め）と
+ * 判定したら、指摘の kind "needs_human" で示させ、結果を status "needs_human" にする。ランナーは作業役のやり直しに
+ * 回さず、理由を添えて人に回す（decisions.md「M5 #188」）。
+ *
  * ①② で差分テスト（`okloom baseline`）の記録と違う入力があれば（gate.ts の baselineChanges）、評価役は
  * 入力ごとに、Issue が求める振る舞いの変化か（intended）を判定する。1 つでも intended でなければ不合格。
  * すべて intended なら、ランナーがその入力を記録し直す（decisions.md「M3 #103」）。
@@ -110,7 +114,20 @@ export type ConcernKind =
   | "test_bypass"
   /** 完了条件に対して最も単純な実装ではない（要らない分岐・フラグ・重複など）。合否には使わない */
   | "not_simplest"
+  /**
+   * Issue のままでは決められない（完了条件どうしの食い違い、あいまいで決められない、リポジトリの決まりや既存の
+   * 仕様に反することを求めている、など）。1 つでもあれば、作業役のやり直しに回さず人に回す（decisions.md「M5 #188」）
+   */
+  | "needs_human"
   | "other";
+
+/** 判定の形が受け付ける指摘の種類 */
+export const CONCERN_KINDS: readonly ConcernKind[] = [
+  "test_bypass",
+  "not_simplest",
+  "needs_human",
+  "other",
+];
 
 export type Concern = {
   readonly kind: ConcernKind;
@@ -177,7 +194,7 @@ export const VERDICT_SCHEMA = {
         additionalProperties: false,
         required: ["kind", "detail", "paths"],
         properties: {
-          kind: { type: "string", enum: ["test_bypass", "not_simplest", "other"] },
+          kind: { type: "string", enum: [...CONCERN_KINDS] },
           detail: { type: "string", minLength: 1 },
           paths: { type: "array", items: { type: "string" } },
         },
@@ -234,8 +251,13 @@ export function verdictSchema(
 }
 
 export type EvaluationStatus =
-  /** すべての完了条件が合格で、テストを避ける迂回の指摘がない */
+  /** すべての完了条件が合格で、テストを避ける迂回の指摘も人が決めるべきことの指摘もない */
   | "pass"
+  /**
+   * Issue のままでは決められない（needs_human の指摘がある）。作業役のやり直しに回さず人に回す
+   * （decisions.md「M5 #188」）
+   */
+  | "needs_human"
   /** 不合格の完了条件か、テストを避ける迂回の指摘か、意図しない記録との違いか E2E のテストの変更がある */
   | "fail"
   /** 判定の形が崩れている（構造化された応答がない、項目や番号が合わないなど） */
@@ -453,9 +475,9 @@ export function validateVerdict(
       onlyKeys(item, ["kind", "detail", "paths"], where, problems);
       const { kind, detail, paths } = item;
       const before = problems.length;
-      if (kind !== "test_bypass" && kind !== "not_simplest" && kind !== "other") {
+      if (typeof kind !== "string" || !CONCERN_KINDS.includes(kind as ConcernKind)) {
         problems.push(
-          `${where}: kind は "test_bypass"・"not_simplest"・"other" のどれかにしてください`,
+          `${where}: kind は ${CONCERN_KINDS.map((k) => `"${k}"`).join("・")} のどれかにしてください`,
         );
       }
       if (!nonEmpty(detail)) problems.push(`${where}: detail が空です`);
@@ -567,13 +589,13 @@ function validateJudgments(
 }
 
 /**
- * 判定から合否を決める。すべての完了条件が合格で、テストを避ける迂回の指摘がなく、記録と違った入力と
- * 変わった E2E のテストがすべて Issue の求める変化なら合格
+ * 判定から合否を決める。すべての完了条件が合格で、テストを避ける迂回と人が決めるべきことの指摘がなく、
+ * 記録と違った入力と変わった E2E のテストがすべて Issue の求める変化なら合格
  */
 export function verdictPasses(verdict: EvaluatorVerdict): boolean {
   return (
     verdict.criteria.every((c) => c.result === "pass") &&
-    !verdict.concerns.some((c) => c.kind === "test_bypass") &&
+    !verdict.concerns.some((c) => c.kind === "test_bypass" || c.kind === "needs_human") &&
     verdict.baselineChanges.every((j) => j.intended) &&
     verdict.e2eTestChanges.every((j) => j.intended)
   );
@@ -639,7 +661,7 @@ function gateStatusSection(gate: EvaluatorPromptInput["gate"], baselineChanged: 
     }
     const note =
       mode === "check" && baselineChanged
-        ? "（差分テストは、記録と違う入力を上の 4 で判定するために、失敗に数えていません）"
+        ? "（差分テストは、記録と違う入力を上の 5 で判定するために、失敗に数えていません）"
         : "";
     return `- ${label}: 合格${note}`;
   });
@@ -687,7 +709,7 @@ export function buildEvaluatorPrompt(input: EvaluatorPromptInput): string {
     judgedAll.length === 0
       ? "すべての条件が pass で、test_bypass がなければ合格"
       : `すべての条件が pass で、test_bypass がなく、${judgedAll.join(" で、")} なら合格`;
-  const e2eStep = baselineIds.length === 0 ? 4 : 5;
+  const e2eStep = baselineIds.length === 0 ? 5 : 6;
   const e2eList = e2eTests.map((c) => `\`${c.path}\`（${describeE2eTestChange(c)}）`).join("、");
   // 差分から決定論で分かる事実（M4 #136）。完了条件の判定でも、E2E のテストに手を加えたことを前提にさせる
   const changeFacts =
@@ -703,10 +725,11 @@ export function buildEvaluatorPrompt(input: EvaluatorPromptInput): string {
 1. 下の「完了条件」の 1 つずつについて、満たしているかを、コード・テスト・E2E の証拠・コマンドの結果で確かめる。証拠が見つからない条件は不合格（fail）にする。理由に、どのファイルやテストを変えた・変えていないかを書くときは、下の「差分」の一覧と、ランナーが差分から数えた事実に合わせる${changeFacts}
 2. テストを避けるための迂回（テストや期待値を弱める、特定の入力だけで通る分岐、チェックを飛ばす設定、テストの中だけで動く分岐など）がないかを見る。あれば concerns に kind "test_bypass" で書く
 3. 完了条件に対して最も単純な実装かを見る。要らない分岐・フラグ・重複・使われないコードがあれば concerns に kind "not_simplest" で書く
+4. Issue のままでは決められないことがないかを見る：完了条件どうしが食い違っていて、どれかを破らないと終われない／リポジトリの決まり（README・CONTRIBUTING などの文書や既存のテスト）や既存の仕様に反することを Issue が求めている／Issue が決めていないこと（理由などに未決と書いてあること）を作業役が決めた。あれば concerns に kind "needs_human" で、どの条件・決まり・未決のことかと、人が何を決めればよいかを書く。作業役が直せば済む誤り（実装の誤り・テストの不足など）は needs_human にしない。needs_human が 1 つでもあれば、Okloom は作業役にやり直させず、その理由を添えて Issue を人に回す
 ${
   baselineIds.length === 0
     ? ""
-    : `4. 下の「検証ゲートの結果」の「現在の動作の記録と違う入力」（${baselineIds.map((id) => `\`${id}\``).join("、")}）の 1 つずつについて、その違いが Issue の求める振る舞いの変化か（そのまま直接に、またはそれに当然伴う変化か）を判定し、baselineChanges に書く。Issue から読み取れない変化・求めていない入力の変化・変化を隠したり弱めたりしたもの（ヘルプから隠す、出力を記録に合わせて削るなど）は intended を false にする。すべて true なら Okloom がこれらの入力を記録し直し、1 つでも false なら不合格になる
+    : `5. 下の「検証ゲートの結果」の「現在の動作の記録と違う入力」（${baselineIds.map((id) => `\`${id}\``).join("、")}）の 1 つずつについて、その違いが Issue の求める振る舞いの変化か（そのまま直接に、またはそれに当然伴う変化か）を判定し、baselineChanges に書く。Issue から読み取れない変化・求めていない入力の変化・変化を隠したり弱めたりしたもの（ヘルプから隠す、出力を記録に合わせて削るなど）は intended を false にする。すべて true なら Okloom がこれらの入力を記録し直し、1 つでも false なら不合格になる
 `
 }${
   e2eTests.length === 0
@@ -729,10 +752,10 @@ ${input.budget === undefined ? "" : `\n${input.budget}`}
 ## 返す形
 最後に、決まった形の JSON で判定を返してください。
 - criteria: 完了条件 1 つにつき 1 つ。index は下の完了条件の番号、result は "pass" か "fail"、reason は理由、evidence は根拠にしたもの（ファイルのパス、コマンド、証拠のファイル）。pass には evidence を 1 つ以上書く
-- concerns: 上の 2・3 で見つけたもの。なければ空の配列
+- concerns: 上の 2・3・4 で見つけたもの。なければ空の配列
 - summary: 判定のまとめ（数文）
 - okloomReports: Okloom 自身の問題の報告。${REPORT_INSTRUCTIONS}${baselineIds.length === 0 ? "" : "\n- baselineChanges: 記録と違った入力 1 つにつき 1 つ。id は入力の id、intended は Issue の求める変化なら true、reason は理由"}${e2eTests.length === 0 ? "" : "\n- e2eTestChanges: 変わった E2E のテストのファイル 1 つにつき 1 つ。path はファイルのパス（上の一覧のとおり）、intended は Issue の求める仕様の変化に沿った変更なら true、reason は理由"}
-全体の合否は Okloom が ${judgedFields.join(" と ")} から決めます（${passRule}）。
+全体の合否は Okloom が ${judgedFields.join(" と ")} から決めます（${passRule}。needs_human があれば、合否にかかわらず人に回します）。
 
 ## 完了条件（判定の単位）
 \`\`\`json
@@ -976,6 +999,15 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     if (verdictPasses(verdict)) {
       return { status: "pass", reason: verdict.summary, verdict, problems: [] };
     }
+    const needsHuman = verdict.concerns.filter((c) => c.kind === "needs_human");
+    if (needsHuman.length > 0) {
+      return {
+        status: "needs_human",
+        reason: `Issue のままでは決められないこと: ${needsHuman.map((c) => c.detail).join(" / ")}`,
+        verdict,
+        problems: [],
+      };
+    }
     const failed = verdict.criteria.filter((c) => c.result === "fail").map((c) => c.index);
     const bypass = verdict.concerns.filter((c) => c.kind === "test_bypass").length;
     const unintended = verdict.baselineChanges.filter((j) => !j.intended).map((j) => j.id);
@@ -1023,6 +1055,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
 
 const STATUS_LABELS: Readonly<Record<EvaluationStatus, string>> = {
   pass: "合格",
+  needs_human: "不合格（Issue のままでは決められない。人に回す）",
   fail: "不合格",
   invalid_verdict: "不合格（判定の形が崩れている）",
   worktree_modified: "不合格（評価役の前後で書き換えがあった）",
@@ -1103,6 +1136,10 @@ export function formatEvaluationFeedback(result: EvaluationResult): string {
   }
   for (const c of result.verdict.criteria.filter((c) => c.result === "fail")) {
     lines.push(`- 完了条件 ${c.index}「${result.criteria[c.index - 1] ?? ""}」: ${c.reason}`);
+  }
+  for (const concern of result.verdict.concerns.filter((c) => c.kind === "needs_human")) {
+    const paths = concern.paths.length > 0 ? `（${concern.paths.join(", ")}）` : "";
+    lines.push(`- 人が決めること: ${concern.detail}${paths}`);
   }
   for (const concern of result.verdict.concerns.filter((c) => c.kind === "test_bypass")) {
     const paths = concern.paths.length > 0 ? `（${concern.paths.join(", ")}）` : "";
