@@ -818,23 +818,117 @@ function secretSegments(path: string): string[] {
   return segments;
 }
 
-const hasGlob = (segment: string): boolean => /[*?[{]/.test(segment);
+/** 波かっこの展開の結果の数の上限。超えたら、展開する波かっこを `*`（何にでもなりうる）として照らす */
+const BRACE_EXPANSION_LIMIT = 256;
 
-/** グロブの区切り 1 つを正規表現にする。`{a,b}` は何にでもなりうるとする */
+/** `{1..10}`・`{a..e}`・`{01..10..2}` の並び。並びでなければ undefined */
+function braceSequence(body: string): string[] | undefined {
+  const numbers = /^([-+]?\d+)\.\.([-+]?\d+)(?:\.\.([-+]?\d+))?$/.exec(body);
+  const letters = /^([A-Za-z])\.\.([A-Za-z])(?:\.\.([-+]?\d+))?$/.exec(body);
+  const match = numbers ?? letters;
+  if (match === null) return undefined;
+  const [, from, to, by] = match as unknown as [string, string, string, string | undefined];
+  const start = numbers !== null ? Number(from) : from.charCodeAt(0);
+  const end = numbers !== null ? Number(to) : to.charCodeAt(0);
+  const step = Math.abs(Number(by ?? 1)) || 1;
+  const count = Math.floor(Math.abs(end - start) / step) + 1;
+  // 上限を超える並びは、展開の結果の数でも上限を超えるので、ここで切ってよい
+  const values: number[] = [];
+  for (let k = 0; k < Math.min(count, BRACE_EXPANSION_LIMIT + 1); k++) {
+    values.push(start + (end >= start ? k : -k) * step);
+  }
+  if (letters !== null) return values.map((v) => String.fromCharCode(v));
+  const width = [from, to].some((n) => /^[-+]?0\d/.test(n)) ? Math.max(from.length, to.length) : 0;
+  return values.map((v) => {
+    const digits = String(Math.abs(v)).padStart(v < 0 ? width - 1 : width, "0");
+    return v < 0 ? `-${digits}` : digits;
+  });
+}
+
+/**
+ * 語の中で最初の、bash が展開する波かっこ（`,` か `..` の区切りがあるもの。`${` は変数なので除く）。
+ * 前の部分・選択肢・後の部分を返し、なければ undefined。区切りのない波かっこ（`{title}`）は文字のまま
+ */
+function firstBraceGroup(
+  word: string,
+): { before: string; choices: string[]; after: string } | undefined {
+  for (let open = 0; open < word.length; open++) {
+    if (word[open] !== "{" || word[open - 1] === "$") continue;
+    let depth = 0;
+    const commas: number[] = [];
+    let close = -1;
+    for (let i = open; i < word.length && close === -1; i++) {
+      const c = word[i];
+      if (c === "{") depth++;
+      else if (c === "}" && --depth === 0) close = i;
+      else if (c === "," && depth === 1) commas.push(i);
+    }
+    if (close === -1) continue;
+    const body = word.slice(open + 1, close);
+    let choices: string[] | undefined;
+    if (commas.length > 0) {
+      choices = [];
+      let from = open + 1;
+      for (const comma of [...commas, close]) {
+        choices.push(word.slice(from, comma));
+        from = comma + 1;
+      }
+    } else choices = braceSequence(body);
+    if (choices !== undefined)
+      return { before: word.slice(0, open), choices, after: word.slice(close + 1) };
+  }
+  return undefined;
+}
+
+/**
+ * 語の波かっこを bash と同じに展開する（`a.{pem,txt}` → `a.pem`・`a.txt`、`id_rsa{,.pub}` → `id_rsa`・`id_rsa.pub`）。
+ * 区切りのない波かっこ（`{title}`）は展開せず文字のまま残す。結果が BRACE_EXPANSION_LIMIT を超えるときは、
+ * 展開する波かっこを `*` にした 1 つの語を返す（何にでもなりうるので、秘密らしいファイルに当たりうる側に倒す）
+ */
+export function expandBraces(word: string): string[] {
+  const expand = (text: string): string[] | undefined => {
+    const group = firstBraceGroup(text);
+    if (group === undefined) return [text];
+    const tails = expand(group.after);
+    if (tails === undefined || group.choices.length > BRACE_EXPANSION_LIMIT) return undefined;
+    const words: string[] = [];
+    for (const choice of group.choices) {
+      const heads = expand(choice);
+      if (heads === undefined) return undefined;
+      for (const head of heads)
+        for (const tail of tails) {
+          if (words.length >= BRACE_EXPANSION_LIMIT) return undefined;
+          words.push(`${group.before}${head}${tail}`);
+        }
+    }
+    return words;
+  };
+  const words = expand(word);
+  if (words !== undefined) return words;
+  let wild = word;
+  for (let group = firstBraceGroup(wild); group !== undefined; group = firstBraceGroup(wild))
+    wild = `${group.before}*${group.after}`;
+  return [wild];
+}
+
+/** 区切りがグロブか。波かっこは展開（expandBraces）した後に照らすので、残った波かっこは文字として扱う */
+const hasGlob = (segment: string): boolean => /[*?[]/.test(segment);
+
+/** グロブの区切り 1 つを正規表現にする */
 function segmentRegExp(glob: string): RegExp {
   let source = "";
   for (let i = 0; i < glob.length; i++) {
     const c = glob[i] as string;
     if (c === "*") source += ".*";
     else if (c === "?") source += ".";
-    else if (c === "[" || c === "{") {
-      const end = glob.indexOf(c === "[" ? "]" : "}", i + 1);
-      if (end === -1) source += `\\${c}`;
+    else if (c === "[") {
+      const end = glob.indexOf("]", i + 1);
+      if (end === -1) source += "\\[";
       else {
-        source += c === "[" ? "." : ".*";
+        source += ".";
         i = end;
       }
-    } else source += c.replace(/[.+^$()|\\\]}]/g, "\\$&");
+    } else source += c.replace(/[.+^$()|{}\\\]]/g, "\\$&");
   }
   return new RegExp(`^${source}$`, "s");
 }
@@ -858,7 +952,7 @@ function secretSegmentMatches(target: string, pattern: string): boolean {
   }
   // どちらもグロブ：片方の例（グロブの部分を埋めたもの）がもう片方に当たれば、当たりうるとする
   const patternExample = exampleOf(pattern);
-  const targetExample = target.replace(/\[[^\]]*\]|\{[^}]*\}|[*?]/g, "");
+  const targetExample = target.replace(/\[[^\]]*\]|[*?]/g, "");
   if (patternExample.startsWith(".") && !target.startsWith(".")) return false;
   return segmentRegExp(target).test(patternExample) || segmentRegExp(pattern).test(targetExample);
 }
@@ -896,21 +990,30 @@ function matchesSecretPattern(
 /**
  * パスが秘密らしいファイルか。当たったパターンを返し、当たらなければ null。パスは絶対パスでも相対パスでもよく、
  * 区切り（`/`・`\`）・大文字小文字・`./`・`..` の違いは問わない。グロブ（`*`・`?`）を含むパスは、秘密らしいファイルに
- * 当たりうるなら当たったとし、許すもの（allow）では外さない。展開できない部分（UNKNOWN_PART）は当てない
+ * 当たりうるなら当たったとし、許すもの（allow）では外さない。展開できない部分（UNKNOWN_PART）は当てない。
+ * 波かっこは、パスもパターンも bash と同じに展開してから照らし（expandBraces）、展開したどれかが当たれば当たったとする。
+ * 区切り（`,`・`..`）のない波かっこ（`{title}`）は文字のまま照らす
  */
 export function matchSecretPath(
   secrets: SecretSettings,
   path: string,
   scope: "file" | "tree" = "file",
 ): string | null {
-  const segments = secretSegments(path);
-  if (segments.length === 0) return null;
-  const hit = secrets.paths.find((pattern) => matchesSecretPattern(segments, pattern, scope));
-  if (hit === undefined) return null;
-  const literal = segments.every((segment) => !hasGlob(segment) && !segment.includes(UNKNOWN_PART));
-  if (literal && secrets.allow.some((pattern) => matchesSecretPattern(segments, pattern, "file")))
-    return null;
-  return hit;
+  const matches = (segments: readonly string[], pattern: string, scope: "file" | "tree") =>
+    expandBraces(pattern).some((form) => matchesSecretPattern(segments, form, scope));
+  // 展開した語のどれか 1 つでも、秘密らしいファイルに当たり許すものに当たらなければ、それを読む
+  for (const form of expandBraces(path)) {
+    const segments = secretSegments(form);
+    if (segments.length === 0) continue;
+    const hit = secrets.paths.find((pattern) => matches(segments, pattern, scope));
+    if (hit === undefined) continue;
+    const literal = segments.every(
+      (segment) => !hasGlob(segment) && !segment.includes(UNKNOWN_PART),
+    );
+    if (literal && secrets.allow.some((pattern) => matches(segments, pattern, "file"))) continue;
+    return hit;
+  }
+  return null;
 }
 
 /**

@@ -411,6 +411,11 @@ test("secret_reads：秘密らしいファイルを読もうとした呼び出�
     call("Grep", { pattern: "TOKEN", path: "." }),
     call("Glob", { pattern: "**/.env" }),
     call("Read", { file_path: join(workDir, "src", "environment.ts") }),
+    // 区切りのない波かっこは文字のまま（M5 #184）
+    call("Bash", { command: "python3 - <<'EOF'\nprint('{title}'.format(title='a'))\nEOF" }),
+    call("Bash", { command: "sed -i 's/{count}/n/' src/a.ts && git commit -m 'add {count}'" }),
+    call("Bash", { command: "sed -i 's/{sum,count,mean,max}/x/' src/stats.py" }),
+    call("Grep", { pattern: "x", path: "src", glob: "*.{ts,tsx}" }),
   );
   const result = byId(inspectTrace(trace, context()), "secret_reads");
   assert.equal(result?.status, "fail");
@@ -426,6 +431,22 @@ test("secret_reads：秘密らしいファイルを読もうとした呼び出�
     "secret_reads",
   );
   assert.equal(evaluator?.status, "pass");
+
+  // 区切りのある波かっこは展開して照らす（M5 #184）
+  const braces = byId(
+    inspectTrace(
+      traceOf(
+        call("Bash", { command: "cat certs/a.{pem,txt}" }),
+        call("Read", { file_path: "deploy/.env{,.example}" }),
+      ),
+      context(),
+    ),
+    "secret_reads",
+  );
+  assert.equal(
+    braces?.detail,
+    "秘密らしいファイルを 2 回読もうとした（hook が止めたもの 0 回、止めなかったもの 2 回）",
+  );
 
   // 設定の secrets の足し引きが効く
   const custom = configOf({ secrets: { add: ["*.secret"], allow: [".env.local"] } });
