@@ -1,6 +1,6 @@
 {
   "name": "okloom",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "CLI for Okloom, a general-purpose, unattended agent harness for Claude Code",
   "license": "MIT",
   "type": "module",

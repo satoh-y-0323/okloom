@@ -3,7 +3,7 @@
 **Okloom** (pronounced "oh-kay-loom") is a general-purpose harness for running Claude Code unattended.
 The name combines **O**mni (general-purpose), **K**aizen (continuous improvement), and **Loom** (the self-stopping automatic loom behind Toyota's *jidoka*).
 
-> Status: first public release (0.1.0). Milestones M1–M5 of the [roadmap](docs/roadmap.md) (minimal loop, integration and safety, onboarding, evals, strategy selector and parallel runs) are done. Expect breaking changes while the version is 0.x. The design is in [docs/architecture.md](docs/architecture.md) (Japanese).
+> Status: 0.1.1 (first published as 0.1.0). Milestones M1–M5 of the [roadmap](docs/roadmap.md) (minimal loop, integration and safety, onboarding, evals, strategy selector and parallel runs) are done. Expect breaking changes while the version is 0.x. The design is in [docs/architecture.md](docs/architecture.md) (Japanese).
 
 ## Quick start
 
@@ -147,7 +147,7 @@ MIT
 Okloom（オーケールーム）は、Claude Code で無人運転するための汎用ハーネスです。
 名前は Omni（汎用）＋ Kaizen（改善）＋ Loom（トヨタの自働化の原点である自動織機）から取っています。
 
-いまは最初の公開の版（0.1.0）です。[ロードマップ](docs/roadmap.md)の M1〜M5（最小のループ・統合と安全・立ち上げフェーズ・Eval と改善・戦略セレクタと並列）が終わっています。0.x の間は、使い方が変わることがあります。設計の全体像は [docs/architecture.md](docs/architecture.md)、決定事項は [docs/decisions.md](docs/decisions.md) を参照してください。
+いまの版は 0.1.1 です（最初の公開は 0.1.0）。[ロードマップ](docs/roadmap.md)の M1〜M5（最小のループ・統合と安全・立ち上げフェーズ・Eval と改善・戦略セレクタと並列）が終わっています。0.x の間は、使い方が変わることがあります。設計の全体像は [docs/architecture.md](docs/architecture.md)、決定事項は [docs/decisions.md](docs/decisions.md) を参照してください。
 
 ### クイックスタート
 
