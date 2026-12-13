@@ -146,6 +146,186 @@ export type OkloomConfig = {
    * （どの Issue もゴール・理由・完了条件の Issue として読む）。判定は packages/cli/src/incident.ts
    */
   readonly incident: IncidentSettings | null;
+  /**
+   * 調査キット（docs/decisions.md「M6 #202」）。障害の Issue で、ランナーが作業役の起動の前に、ここに書いた情報源
+   * （決まったコマンドと読むファイル）から読み取り専用で集め、個人情報と秘密を伏せてからファイルとして作業役と
+   * 評価役に渡す。書かなければ null で、集めない。処理は packages/cli/src/investigation.ts
+   */
+  readonly investigation: InvestigationSettings | null;
+};
+
+/** 調査キットの 1 つの情報源の読み取りの上限（バイト）の既定値。超えた分は古い方（先頭）を切り詰める */
+export const DEFAULT_INVESTIGATION_MAX_BYTES = 64 * 1024;
+
+/** 調査キットで集める全体の上限（バイト）の既定値 */
+export const DEFAULT_INVESTIGATION_MAX_TOTAL_BYTES = 256 * 1024;
+
+/** 調査キットの 1 つのコマンドの時間の上限（秒）の既定値 */
+export const DEFAULT_INVESTIGATION_TIMEOUT_SECONDS = 60;
+
+/** ファイルの情報源で読む末尾の行数の既定値 */
+export const DEFAULT_INVESTIGATION_TAIL_LINES = 1000;
+
+/** コマンドの引数の `{since}` に入れる時刻を、いまから何時間前にするかの既定値 */
+export const DEFAULT_INVESTIGATION_SINCE_HOURS = 24;
+
+/** コマンドの引数に書ける置き換え。`{since}` は sinceHours 前、`{until}` は集めた時刻（ISO 8601、UTC） */
+export const INVESTIGATION_PLACEHOLDERS = ["{since}", "{until}"] as const;
+
+/**
+ * 調査キットのコマンドに書けないプログラム（拡張子と大文字小文字を除いた名前）。シェルと、ほかのコマンドを
+ * 起動するだけのラッパーは、何を動かすかが設定から読めないので書けない（decisions.md「M6 #202」）
+ */
+export const INVESTIGATION_FORBIDDEN_PROGRAMS: ReadonlySet<string> = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "csh",
+  "tcsh",
+  "fish",
+  "ash",
+  "busybox",
+  "cmd",
+  "powershell",
+  "pwsh",
+  "wsl",
+  "env",
+  "sudo",
+  "doas",
+  "su",
+  "runas",
+  "xargs",
+  "nohup",
+  "nice",
+  "time",
+  "timeout",
+  "start",
+  "eval",
+  "exec",
+]);
+
+/** インタプリタ。スクリプトのファイルを動かすのはよいが、インラインのコードは書けない */
+export const INVESTIGATION_INTERPRETERS: ReadonlySet<string> = new Set([
+  "node",
+  "deno",
+  "bun",
+  "python",
+  "python3",
+  "py",
+  "ruby",
+  "perl",
+  "php",
+  "lua",
+  "rscript",
+  "osascript",
+]);
+
+/** インタプリタのインラインのコードを動かす引数。付けると何でも動かせるので書けない */
+export const INVESTIGATION_INLINE_CODE_FLAGS: ReadonlySet<string> = new Set([
+  "-c",
+  "-e",
+  "-r",
+  "-p",
+  "--eval",
+  "--print",
+  "--command",
+]);
+
+/**
+ * 調査キットのコマンドの引数に含められない、書き換えを示す語（引数を英数字以外で区切った語と、大文字小文字を
+ * 問わずに比べる）。書き換えないことを決定論で完全には判定できないので、明らかな形だけを設定の読み込みで拒む。
+ * 情報源の認証情報は読み取り専用の権限のものにする（docs/architecture.md 12 章）
+ */
+export const INVESTIGATION_WRITE_WORDS: ReadonlySet<string> = new Set([
+  "delete",
+  "del",
+  "remove",
+  "rm",
+  "rmdir",
+  "unlink",
+  "put",
+  "post",
+  "patch",
+  "apply",
+  "deploy",
+  "rollback",
+  "restart",
+  "reboot",
+  "shutdown",
+  "stop",
+  "kill",
+  "terminate",
+  "create",
+  "update",
+  "upsert",
+  "insert",
+  "write",
+  "push",
+  "upload",
+  "drop",
+  "truncate",
+  "destroy",
+  "purge",
+  "edit",
+  "mv",
+  "cp",
+  "reset",
+  "scale",
+  "exec",
+  "eval",
+  "set",
+  "replace",
+  "cancel",
+  "disable",
+  "enable",
+  "import",
+  "send",
+]);
+
+/** 調査キットの情報源。コマンドかファイルのどちらか */
+export type InvestigationSource =
+  | {
+      readonly kind: "command";
+      /** 情報源の名前。集めた内容のファイル名（`<id>.txt`）にもなる */
+      readonly id: string;
+      /** プログラムと引数（シェルを通さずに起動する）。引数の `{since}`・`{until}` は時刻に置き換える */
+      readonly command: readonly string[];
+      /**
+       * このコマンドにだけ渡す認証情報の環境変数の名前。ランナーの環境にあるものを渡し、作業役・評価役・
+       * 検証ゲート・hook に渡す環境からは取り除く。値そのものも集めた内容から伏せる
+       */
+      readonly credentials: readonly string[];
+      /** `{since}` に入れる時刻を、いまから何時間前にするか */
+      readonly sinceHours: number;
+      readonly timeoutSeconds: number;
+      readonly maxBytes: number;
+    }
+  | {
+      readonly kind: "file";
+      readonly id: string;
+      /** 読むファイル。絶対パスか、プロジェクトのディレクトリからの相対パス */
+      readonly file: string;
+      /** 末尾の何行を読むか */
+      readonly tailLines: number;
+      readonly maxBytes: number;
+    };
+
+/** プロジェクトごとに足す、伏せる形 */
+export type InvestigationRedaction = {
+  /** 伏せた跡（`[REDACTED:<name>]`）と、実行記録の数に使う名前 */
+  readonly name: string;
+  /** JavaScript の正規表現（フラグは g と u を付けて使う） */
+  readonly pattern: string;
+};
+
+export type InvestigationSettings = {
+  readonly sources: readonly InvestigationSource[];
+  /** 既定の伏せる形（個人情報と秘密）に足すもの。既定は外せない */
+  readonly redact: readonly InvestigationRedaction[];
+  /** 集めた全体の上限（バイト）。超えた情報源は切り詰めるか、集めない */
+  readonly maxTotalBytes: number;
 };
 
 /** 障害の重大度。並びは低い順。high の修正は、承認判定の規則に関係なく人に回す */
@@ -240,7 +420,21 @@ const KNOWN_KEYS = [
   "effort",
   "secrets",
   "incident",
+  "investigation",
 ];
+
+const INVESTIGATION_KEYS = ["sources", "redact", "maxTotalBytes"];
+
+const INVESTIGATION_COMMAND_KEYS = [
+  "id",
+  "command",
+  "credentials",
+  "sinceHours",
+  "timeoutSeconds",
+  "maxBytes",
+];
+
+const INVESTIGATION_FILE_KEYS = ["id", "file", "tailLines", "maxBytes"];
 
 const INCIDENT_KEYS = [
   "labels",
@@ -411,6 +605,10 @@ export function validateConfig(value: unknown): ValidationResult {
   const effort = effortOf(value.effort, problems);
   const secrets = secretsOf(value.secrets, problems);
   const incident = value.incident === undefined ? null : incidentOf(value.incident, problems);
+  const investigation =
+    value.investigation === undefined
+      ? null
+      : investigationOf(value.investigation, secrets, problems);
 
   if (problems.length > 0) return { ok: false, problems };
   return {
@@ -435,8 +633,213 @@ export function validateConfig(value: unknown): ValidationResult {
       effort,
       secrets,
       incident,
+      investigation,
     },
   };
+}
+
+/** 調査キットのコマンドの 1 つの語を、プログラムの名前として比べる形にする（パスと拡張子を除き、小文字にする） */
+function programName(word: string): string {
+  const base = word.split(/[\\/]/).pop() ?? word;
+  return base.replace(/\.(exe|cmd|bat|com|ps1|sh)$/i, "").toLowerCase();
+}
+
+/** 調査キットのコマンドが書けない形なら、その理由。書ければ undefined */
+export function investigationCommandProblem(command: readonly string[]): string | undefined {
+  const [program, ...args] = command;
+  if (program === undefined) return "プログラムを書いてください";
+  const name = programName(program);
+  if (INVESTIGATION_FORBIDDEN_PROGRAMS.has(name)) {
+    return `${program}: シェルとほかのコマンドを起動するプログラムは書けません（プログラムを直接書いてください）`;
+  }
+  const interpreter = INVESTIGATION_INTERPRETERS.has(name);
+  for (const arg of args) {
+    const lower = arg.toLowerCase();
+    if (interpreter && INVESTIGATION_INLINE_CODE_FLAGS.has(lower.replace(/=.*$/, ""))) {
+      return `${arg}: インラインのコードを動かす引数は書けません（スクリプトのファイルを書いてください）`;
+    }
+    const word = lower.split(/[^a-z0-9]+/).find((part) => INVESTIGATION_WRITE_WORDS.has(part));
+    if (word !== undefined) {
+      return `${arg}: 書き換えを示す語（${word}）を含む引数は書けません。調査キットは読み取りだけです`;
+    }
+  }
+  return undefined;
+}
+
+/** `investigation`（調査キット）を読む。 */
+function investigationOf(
+  value: unknown,
+  secrets: SecretSettings,
+  problems: string[],
+): InvestigationSettings {
+  const settings: {
+    sources: InvestigationSource[];
+    redact: InvestigationRedaction[];
+    maxTotalBytes: number;
+  } = { sources: [], redact: [], maxTotalBytes: DEFAULT_INVESTIGATION_MAX_TOTAL_BYTES };
+  if (!isRecord(value)) {
+    problems.push(
+      'investigation: オブジェクトにしてください（例: { "sources": [{ "id": "app", "file": "/var/log/app.log" }] }）',
+    );
+    return settings;
+  }
+  problems.push(...unknownKeys(value, INVESTIGATION_KEYS, "investigation."));
+  if (!Array.isArray(value.sources) || value.sources.length === 0) {
+    problems.push("investigation.sources: 情報源の配列にしてください（1 つ以上）");
+  } else {
+    const ids = new Set<string>();
+    value.sources.forEach((item, index) => {
+      const source = investigationSourceOf(item, `investigation.sources[${index}]`, problems);
+      if (source === undefined) return;
+      if (ids.has(source.id)) {
+        problems.push(`investigation.sources[${index}].id: ${source.id}: 同じ id がほかにあります`);
+      }
+      ids.add(source.id);
+      const hit = source.kind === "file" ? matchSecretPath(secrets, source.file) : null;
+      if (hit !== null) {
+        problems.push(
+          `investigation.sources[${index}].file: ${source.kind === "file" ? source.file : ""}: 秘密らしいファイル（${hit}）は調査キットで読めません`,
+        );
+      }
+      settings.sources.push(source);
+    });
+  }
+  if (value.redact !== undefined) {
+    if (!Array.isArray(value.redact)) {
+      problems.push(
+        'investigation.redact: 配列にしてください（例: [{ "name": "order-id", "pattern": "ORD-[0-9]{8}" }]）',
+      );
+    } else {
+      value.redact.forEach((item, index) => {
+        const redaction = redactionOf(item, `investigation.redact[${index}]`, problems);
+        if (redaction !== undefined) settings.redact.push(redaction);
+      });
+    }
+  }
+  if (value.maxTotalBytes !== undefined) {
+    settings.maxTotalBytes =
+      positiveInteger(value.maxTotalBytes, "investigation.maxTotalBytes", problems) ??
+      settings.maxTotalBytes;
+  }
+  return settings;
+}
+
+const INVESTIGATION_ID = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function investigationSourceOf(
+  value: unknown,
+  at: string,
+  problems: string[],
+): InvestigationSource | undefined {
+  if (!isRecord(value)) {
+    problems.push(`${at}: オブジェクトにしてください`);
+    return undefined;
+  }
+  const before = problems.length;
+  const id = value.id;
+  if (typeof id !== "string" || !INVESTIGATION_ID.test(id)) {
+    problems.push(
+      `${at}.id: 英小文字・数字・-・_ の名前にしてください（いまの値: ${JSON.stringify(id)}）`,
+    );
+  }
+  const optionalInteger = (key: string, fallback: number): number =>
+    value[key] === undefined
+      ? fallback
+      : (positiveInteger(value[key], `${at}.${key}`, problems) ?? fallback);
+  const maxBytes = optionalInteger("maxBytes", DEFAULT_INVESTIGATION_MAX_BYTES);
+  if ((value.command === undefined) === (value.file === undefined)) {
+    problems.push(`${at}: command と file のどちらか 1 つを書いてください`);
+    return undefined;
+  }
+  if (value.file !== undefined) {
+    problems.push(...unknownKeys(value, INVESTIGATION_FILE_KEYS, `${at}.`));
+    if (typeof value.file !== "string" || value.file.trim() === "") {
+      problems.push(`${at}.file: 空でない文字列にしてください`);
+    }
+    const tailLines = optionalInteger("tailLines", DEFAULT_INVESTIGATION_TAIL_LINES);
+    if (problems.length > before) return undefined;
+    return { kind: "file", id: id as string, file: value.file as string, tailLines, maxBytes };
+  }
+  problems.push(...unknownKeys(value, INVESTIGATION_COMMAND_KEYS, `${at}.`));
+  const command = stringList(value.command, `${at}.command`, problems, {
+    required: true,
+    nonEmpty: true,
+  });
+  const problem = investigationCommandProblem(command);
+  if (command.length > 0 && problem !== undefined) problems.push(`${at}.command: ${problem}`);
+  const credentials = stringList(value.credentials, `${at}.credentials`, problems, {
+    required: false,
+    nonEmpty: false,
+  });
+  credentials.forEach((name, index) => {
+    if (!ENV_NAME.test(name)) {
+      problems.push(`${at}.credentials[${index}]: ${name}: 環境変数の名前にしてください`);
+    }
+  });
+  const sinceHours =
+    value.sinceHours === undefined
+      ? DEFAULT_INVESTIGATION_SINCE_HOURS
+      : (positiveNumber(value.sinceHours, `${at}.sinceHours`, problems) ??
+        DEFAULT_INVESTIGATION_SINCE_HOURS);
+  const timeoutSeconds = optionalInteger("timeoutSeconds", DEFAULT_INVESTIGATION_TIMEOUT_SECONDS);
+  if (problems.length > before) return undefined;
+  return {
+    kind: "command",
+    id: id as string,
+    command,
+    credentials,
+    sinceHours,
+    timeoutSeconds,
+    maxBytes,
+  };
+}
+
+function redactionOf(
+  value: unknown,
+  at: string,
+  problems: string[],
+): InvestigationRedaction | undefined {
+  if (!isRecord(value)) {
+    problems.push(`${at}: { "name": ..., "pattern": ... } の形にしてください`);
+    return undefined;
+  }
+  problems.push(...unknownKeys(value, ["name", "pattern"], `${at}.`));
+  const { name, pattern } = value;
+  if (typeof name !== "string" || !INVESTIGATION_ID.test(name)) {
+    problems.push(
+      `${at}.name: 英小文字・数字・-・_ の名前にしてください（いまの値: ${JSON.stringify(name)}）`,
+    );
+    return undefined;
+  }
+  if (typeof pattern !== "string" || pattern === "") {
+    problems.push(`${at}.pattern: 空でない正規表現の文字列にしてください`);
+    return undefined;
+  }
+  let regExp: RegExp;
+  try {
+    regExp = new RegExp(pattern, "gu");
+  } catch (error) {
+    problems.push(`${at}.pattern: 正規表現として読めません（${(error as Error).message}）`);
+    return undefined;
+  }
+  if (regExp.test("")) {
+    problems.push(`${at}.pattern: 空の文字列に当たる正規表現は書けません`);
+    return undefined;
+  }
+  return { name, pattern };
+}
+
+/** 調査キットの情報源の認証情報の環境変数の名前（重複なし） */
+export function investigationCredentialNames(
+  settings: InvestigationSettings | null,
+): readonly string[] {
+  if (settings === null) return [];
+  return [
+    ...new Set(
+      settings.sources.flatMap((source) => (source.kind === "command" ? source.credentials : [])),
+    ),
+  ];
 }
 
 /** `incident`（障害の Issue の見分け方・重大度・セキュリティの事案）を読む。 */

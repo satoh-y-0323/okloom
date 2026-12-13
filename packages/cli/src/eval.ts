@@ -45,6 +45,7 @@ import {
 import { evaluate } from "./evaluator.ts";
 import { DEFAULT_COMMAND_TIMEOUT_MS, executeCommand } from "./gate.ts";
 import { describeRunningHarness, type RunningHarness } from "./harness.ts";
+import { withoutCredentials } from "./investigation.ts";
 import { type IssueSections, parseIssueBody } from "./issue.ts";
 import { writeProcessMark } from "./liveness.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
@@ -1129,11 +1130,16 @@ async function runCase(
     eval: { id: context.evalId, caseId: evalCase.id, round },
     strategy,
     incident: null,
+    investigation: null,
   });
   const finish = finishOf(log, base, worktree);
   let passed: PassedResult | null = null;
   // hook の記録も採点の置き場所に書かせる（plugin/lib/hook-common.ts の stateDirOf）
-  const env = { ...context.env, OKLOOM_EVAL_ID: context.evalId };
+  // 調査キットの認証情報は、採点でも作業役・ゲート・評価役に渡さない（decisions.md「M6 #202」）
+  const env = {
+    ...withoutCredentials(context.env, config.investigation),
+    OKLOOM_EVAL_ID: context.evalId,
+  };
   try {
     await attemptLoop({
       issue,

@@ -111,6 +111,14 @@ import {
 } from "./incident.ts";
 import { decideIncidentAnswers, giveUpComment, questionComment } from "./incident-questions.ts";
 import {
+  type CollectedInvestigation,
+  collectInvestigation,
+  formatInvestigationSection,
+  INVESTIGATION_DIR,
+  withoutCredentials,
+  writeInvestigationFiles,
+} from "./investigation.ts";
+import {
   buildWorkerPrompt,
   type IssueSections,
   type PreviousFailure,
@@ -921,9 +929,13 @@ async function runIssue(
     eval: null,
     strategy,
     incident: picked.incident,
+    investigation: null,
   });
   // 時間は実行を始めたとき（run.json の startedAt）から数える（decisions.md M2 #55）
   const budget = new Budget(config.budget, Date.parse(log.record.startedAt));
+  // 調査キットの認証情報は、ランナーの側（情報源のコマンド）にだけ渡す。作業役・検証ゲート・評価役・hook・
+  // 自動マージのコマンドに渡す環境からは取り除く（decisions.md「M6 #202」）
+  const childEnv = withoutCredentials(env, config.investigation);
 
   const finish = finishOf(log, baseCommit, worktree);
   const handOff = (headline: string, pushed = false): number => {
@@ -969,6 +981,10 @@ async function runIssue(
   };
 
   try {
+    const investigation =
+      picked.incident !== null && config.investigation !== null
+        ? await investigate(config, projectDir, worktree, runDir, env, log, output)
+        : null;
     const exitCode = await attemptLoop({
       issue,
       sections,
@@ -978,7 +994,7 @@ async function runIssue(
       branch,
       worktree,
       runDir,
-      env,
+      env: childEnv,
       output,
       log,
       budget,
@@ -986,6 +1002,7 @@ async function runIssue(
       strategy,
       e2eTurn: shared.e2eTurn,
       incident: picked.incidentFields,
+      investigation,
       outlet: {
         handOff,
         returnIssue,
@@ -995,7 +1012,7 @@ async function runIssue(
             config,
             projectDir,
             repoRoot,
-            env,
+            env: childEnv,
             merge: options.merge,
             timing: shared.timing,
             e2eTurn: shared.e2eTurn,
@@ -1019,6 +1036,40 @@ async function runIssue(
     }
     throw error;
   }
+}
+
+/**
+ * 障害の Issue で、作業役を起動する前に調査キットの情報源から集める（decisions.md「M6 #202」）。情報源のコマンドには
+ * ランナーの環境（認証情報を含む）を渡し、伏せて切り詰めた結果を run.json の investigation に残す。情報源が落ちても
+ * 止めない（落ちたことは記録と、作業役・評価役に渡すファイルに書く）
+ */
+async function investigate(
+  config: OkloomConfig,
+  projectDir: string,
+  worktree: string,
+  runDir: string,
+  env: NodeJS.ProcessEnv,
+  log: RunLog,
+  output: Output,
+): Promise<LoopInvestigation | null> {
+  const settings = config.investigation;
+  if (settings === null) return null;
+  output.stdout(`調査キットの情報源 ${settings.sources.length} 件から記録を集めます\n`);
+  const collected = await collectInvestigation({
+    settings,
+    cwd: projectDir === "." ? worktree : join(worktree, projectDir),
+    env,
+  });
+  const dir = join(runDir, INVESTIGATION_DIR);
+  writeInvestigationFiles(dir, collected);
+  log.update({ investigation: collected.record });
+  for (const source of collected.record.sources) {
+    const redacted = Object.values(source.redactions).reduce((sum, n) => sum + n, 0);
+    output.stdout(
+      `- ${source.id}: ${source.status}${source.detail === null ? "" : `（${source.detail}）`}、${source.bytes} バイト${source.truncated ? "（切り詰めあり）" : ""}、伏せた数 ${redacted}\n`,
+    );
+  }
+  return { collected, dir };
 }
 
 /** 実行の結末を記録する。extra は結末と一緒に書く項目（environmentFailure など） */
@@ -1180,7 +1231,18 @@ export type LoopContext = {
    * 検証ゲートで再現テストを確かめ（decisions.md「M6 #200」）、評価役に報告の項目をデータとして渡す（「M6 評価役への報告の項目」）
    */
   readonly incident: IncidentFields | null;
+  /**
+   * 障害の Issue で調査キットから集めた記録（decisions.md「M6 #202」）。作業役と評価役の起動のたびに dir に書き直し、
+   * `--add-dir` で読ませる。集めなかったときは null か省略
+   */
+  readonly investigation?: LoopInvestigation | null;
   readonly outlet: Outlet;
+};
+
+/** 調査キットで集めた記録と、作業役と評価役に読ませる置き場所 */
+export type LoopInvestigation = {
+  readonly collected: CollectedInvestigation;
+  readonly dir: string;
 };
 
 /**
@@ -1195,6 +1257,11 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
   const runId = log.record.runId;
   const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
   const failures: PreviousFailure[] = [];
+  const investigation = context.investigation ?? null;
+  const investigationSection = (role: "worker" | "evaluator"): string | undefined =>
+    investigation === null
+      ? undefined
+      : formatInvestigationSection(investigation.collected.record, investigation.dir, role);
   // 差分テストの記録との違いを、評価役が判定するか（decisions.md「M3 #103」）。評価役が enforce でないと
   // 違いを判定する者がいないので、これまでどおり ① の失敗にする
   const baselineJudged =
@@ -1241,6 +1308,8 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     const headBeforeWorker = git(["rev-parse", "HEAD"], worktree);
     const workerBudget = budget.status();
     const workerLimits = launchLimits(workerBudget, WORKER_TIMEOUT_MS);
+    // 調査キットの記録は、作業役が書き換えていても元の内容に戻す（decisions.md「M6 #202」）
+    if (investigation !== null) writeInvestigationFiles(investigation.dir, investigation.collected);
     // 前の回の会話は続けず（--resume しない）、毎回新しく起動して落ちた理由だけを渡す（decisions.md M1 #25）
     const result = await runClaude({
       cwd: workDir,
@@ -1262,6 +1331,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
         previousFailures: failures,
         budget: formatBudgetSection(workerBudget, workerLimits),
         stackNotes: context.stackNotes,
+        investigation: investigationSection("worker"),
       }),
       timeoutMs: workerLimits.timeoutMs,
       maxBudgetUsd: workerLimits.maxBudgetUsd,
@@ -1271,6 +1341,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       // 最後の応答の形（何を変えたかと、Okloom 自身の問題の報告。decisions.md M2 #60）
       jsonSchema: WORKER_OUTPUT_SCHEMA,
       permissionMode: "acceptEdits",
+      ...(investigation === null ? {} : { addDirs: [investigation.dir] }),
       env: {
         ...env,
         OKLOOM_RUN_ID: runId,
@@ -1470,10 +1541,21 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
         const evaluatorDir = `evaluator-${attempt}`;
         const evaluatorBudget = budget.status();
         const evaluatorLimits = launchLimits(evaluatorBudget, DEFAULT_EVALUATOR_TIMEOUT_MS);
+        if (investigation !== null) {
+          writeInvestigationFiles(investigation.dir, investigation.collected);
+        }
         evaluation = await evaluate({
           issue,
           sections,
           incident: context.incident,
+          ...(investigation === null
+            ? {}
+            : {
+                investigation: {
+                  dir: investigation.dir,
+                  section: investigationSection("evaluator") ?? "",
+                },
+              }),
           worktreeDir: worktree,
           baseRef: baseCommit,
           projectDir,

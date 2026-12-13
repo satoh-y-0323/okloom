@@ -313,6 +313,11 @@ export type EvaluateOptions = {
    * Issue のデータに incident として入れる（decisions.md「M6 評価役への報告の項目」）。障害でなければ null か省略
    */
   readonly incident?: IncidentFields | null;
+  /**
+   * 障害の Issue で調査キットから集めた記録（decisions.md「M6 #202」）。dir を `--add-dir` で読ませ、section を
+   * プロンプトに入れる。集めなかったときは省略
+   */
+  readonly investigation?: { readonly dir: string; readonly section: string };
   /** 作業役の worktree。①② に合格した状態のもの */
   readonly worktreeDir: string;
   /** ベースのコミット ID。差分はここから HEAD まで */
@@ -627,6 +632,8 @@ export type EvaluatorPromptInput = {
   readonly sections: IssueSections;
   /** 障害の Issue なら報告の項目。null か省略なら、Issue のデータに incident を入れない */
   readonly incident?: IncidentFields | null;
+  /** 調査キットから集めた記録の節。省略時は書かない */
+  readonly investigation?: string;
   readonly criteria: readonly string[];
   readonly baseRef: string;
   readonly headCommit: string;
@@ -778,7 +785,7 @@ ${
 `
 }${reproductionText}
 ${gateStatusSection(input.gate, baselineIds.length > 0)}
-
+${input.investigation ?? ""}
 ## 使えるもの
 - 作業ディレクトリは worktree の中のプロジェクトのディレクトリ（リポジトリのルートから \`${input.projectDir}\`）です。ファイルは読めますが、作る・書き換える・消すことはできません
 - ファイルを読む・探すには Read・Grep・Glob を使ってください
@@ -941,6 +948,9 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     issue: options.issue,
     sections: options.sections,
     incident: options.incident ?? null,
+    ...(options.investigation === undefined
+      ? {}
+      : { investigation: options.investigation.section }),
     criteria,
     baseRef: options.baseRef,
     headCommit,
@@ -965,7 +975,8 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     tools: EVALUATOR_TOOLS,
     allowedTools: evaluatorAllowedTools(options.baseRef, headCommit, testCommands),
     permissionMode: "dontAsk",
-    addDirs: [gateOutDir],
+    addDirs:
+      options.investigation === undefined ? [gateOutDir] : [gateOutDir, options.investigation.dir],
     jsonSchema: verdictSchema(baselineIds, e2eTestPaths),
     // 作業役がコミットした .claude/settings.json などのプロジェクトの設定（許可・hook）を効かせない
     settingSources: ["user"],

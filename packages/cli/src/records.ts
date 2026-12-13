@@ -27,6 +27,7 @@ import {
   type ModeTarget,
   type VerificationModes,
 } from "./config.ts";
+import { INVESTIGATION_STATUSES, type InvestigationRecord } from "./investigation.ts";
 import {
   REPORT_ROLES,
   REPORT_TARGETS,
@@ -416,6 +417,12 @@ export type RunRecord = {
    * 採点の実行・この項目を足す前の記録は null（読むときは、無ければ null とみなす）
    */
   readonly incident: IncidentRecord | null;
+  /**
+   * 調査キットで集めた結果（investigation.ts。M6 #202 で足した項目）。情報源ごとの状態・大きさ・切り詰め・
+   * 伏せた数で、中身は残さない（伏せた中身は実行記録の置き場所の investigation/ にある）。集めなかった実行と
+   * この項目を足す前の記録は null（読むときは、無ければ null とみなす）
+   */
+  readonly investigation: InvestigationRecord | null;
 };
 
 /** run.json に残す障害の Issue の印と重大度 */
@@ -919,6 +926,36 @@ function incidentOf(value: unknown, path: string): IncidentRecord {
   };
 }
 
+function investigationOf(value: unknown, path: string): InvestigationRecord {
+  const o = objectAt(value, path);
+  return {
+    collectedAt: stringAt(o, "collectedAt", path),
+    dir: stringAt(o, "dir", path),
+    maxTotalBytes: integerAt(o, "maxTotalBytes", path, 1),
+    totalBytes: integerAt(o, "totalBytes", path, 0),
+    sources: arrayAt(o, "sources", path).map((item, i) => {
+      const sp = `${path}.sources[${i}]`;
+      const s = objectAt(item, sp);
+      const redactions = objectAt(s.redactions, `${sp}.redactions`);
+      return {
+        id: stringAt(s, "id", sp),
+        kind: oneOf(s, "kind", sp, ["command", "file"] as const),
+        status: oneOf(s, "status", sp, INVESTIGATION_STATUSES),
+        detail: nullableStringAt(s, "detail", sp),
+        originalBytes: integerAt(s, "originalBytes", sp, 0),
+        bytes: integerAt(s, "bytes", sp, 0),
+        truncated: booleanAt(s, "truncated", sp),
+        redactions: Object.fromEntries(
+          Object.keys(redactions).map((kind) => [
+            kind,
+            integerAt(redactions, kind, `${sp}.redactions`, 0),
+          ]),
+        ),
+      };
+    }),
+  };
+}
+
 function approvalOf(value: unknown, path: string): ApprovalRecord {
   const a = objectAt(value, path);
   return {
@@ -1052,6 +1089,10 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         r.incident === undefined || r.incident === null
           ? null
           : incidentOf(r.incident, `${p}.incident`),
+      investigation:
+        r.investigation === undefined || r.investigation === null
+          ? null
+          : investigationOf(r.investigation, `${p}.investigation`),
     };
     if (
       record.approval !== null &&

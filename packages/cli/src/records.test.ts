@@ -92,6 +92,7 @@ function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
     eval: null,
     strategy: null,
     incident: null,
+    investigation: null,
     ...change,
   };
 }
@@ -649,6 +650,55 @@ test("採点の実行（eval）を読む。passed は採点の実行だけで、
       parseRunRecord({ ...runRecord("r"), ...change }).ok,
       false,
       JSON.stringify(change),
+    );
+  }
+});
+
+test("調査キットの結果（investigation）を読む。足す前の記録は null として読む（M6 #202）", () => {
+  const investigation = {
+    collectedAt: "2026-12-14T10:00:00.000Z",
+    dir: "investigation",
+    maxTotalBytes: 262144,
+    totalBytes: 120,
+    sources: [
+      {
+        id: "app",
+        kind: "file",
+        status: "ok",
+        detail: null,
+        originalBytes: 300,
+        bytes: 120,
+        truncated: true,
+        redactions: { email: 2, ipv4: 1 },
+      },
+      {
+        id: "errors",
+        kind: "command",
+        status: "failed",
+        detail: "終了コード 1",
+        originalBytes: 0,
+        bytes: 0,
+        truncated: false,
+        redactions: {},
+      },
+    ],
+  };
+  const parsed = parseRunRecord({ ...runRecord("r"), investigation });
+  assert.ok(parsed.ok);
+  assert.deepEqual(parsed.value.investigation, investigation);
+  const { investigation: _, ...old } = runRecord("r");
+  const oldParsed = parseRunRecord(old);
+  assert.ok(oldParsed.ok);
+  assert.equal(oldParsed.value.investigation, null);
+  for (const source of [
+    { ...investigation.sources[0], status: "maybe" },
+    { ...investigation.sources[0], redactions: { email: -1 } },
+    { ...investigation.sources[0], kind: "http" },
+  ]) {
+    assert.equal(
+      parseRunRecord({ ...runRecord("r"), investigation: { ...investigation, sources: [source] } })
+        .ok,
+      false,
     );
   }
 });

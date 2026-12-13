@@ -153,6 +153,7 @@ function run(
     eval: null,
     strategy: null,
     incident: null,
+    investigation: null,
     ...change,
   };
 }
