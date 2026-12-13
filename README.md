@@ -3,7 +3,76 @@
 **Okloom** (pronounced "oh-kay-loom") is a general-purpose harness for running Claude Code unattended.
 The name combines **O**mni (general-purpose), **K**aizen (continuous improvement), and **Loom** (the self-stopping automatic loom behind Toyota's *jidoka*).
 
-> Status: design phase. See [docs/architecture.md](docs/architecture.md) (Japanese).
+> Status: first public release (0.1.0). Milestones M1–M5 of the [roadmap](docs/roadmap.md) (minimal loop, integration and safety, onboarding, evals, strategy selector and parallel runs) are done. Expect breaking changes while the version is 0.x. The design is in [docs/architecture.md](docs/architecture.md) (Japanese).
+
+## Quick start
+
+Okloom works on your own repository: it reads labeled GitHub Issues, has Claude Code implement them in a git worktree, verifies the change outside the agent (checks, end-to-end tests, an independent evaluator), and opens a PR. The commands and the output of the CLI are in Japanese for now. The first supported stacks are Node.js (JavaScript, TypeScript) and Python.
+
+### 1. Prerequisites
+
+- Node.js 22.24.0+ (22.x), 24.24.0+ (24.x) or 26.15.0+. The supported versions are defined in [`packages/cli/src/node-version.ts`](packages/cli/src/node-version.ts)
+- [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude`), logged in
+- [GitHub CLI](https://cli.github.com/) (`gh`), logged in (`gh auth login`) with write access to the repository
+- git, and a clone of your repository whose `origin` is on GitHub
+- The tools your project needs to install, check and test itself (for example npm or uv)
+
+### 2. Install the CLI and the plugin
+
+```sh
+npm install -g okloom
+okloom --version
+```
+
+Or run it without installing: `npx okloom <command>`. Then install the Claude Code plugin (next section, "Install the Claude Code plugin").
+
+### 3. Set up your repository (once)
+
+Run these at the root of your repository. Each step without `--run` only prints a plan; `--run` does the work in a temporary git worktree and leaves your working tree alone. `okloom init --help` explains every step.
+
+```sh
+okloom init                            # detect the stack, write .okloom/stack.json
+okloom init --confirm                  # after fixing any wrong or conflicting value in the file
+okloom init --commands --run           # find and run setup, check and E2E commands -> .okloom/readiness.json
+okloom init --baseline --run           # optional: record the current behavior for diff tests
+okloom init --project-layer --run      # open a PR with CLAUDE.md, a verify skill and .okloom/config.json
+```
+
+Review and merge the PR from `--project-layer`. Then add at least one eval case under `.okloom/evals/<ID>/` (`case.json` and `issue.md`; see [examples/web-ts/.okloom/evals](examples/web-ts/.okloom/evals) and "M3 #95" in [docs/decisions.md](docs/decisions.md)), commit it, run `okloom init --commands --run` again, and check that the repository is ready:
+
+```sh
+okloom ready
+```
+
+### 4. Write an Issue and run
+
+Write an Issue with three headings, **in Japanese, exactly as below** (Okloom finds the sections by these names; any heading level works). Write the goal, the reason and checkable completion conditions, not the steps:
+
+```md
+## ゴール
+(goal: what works when this is done)
+
+## 理由
+(reason: why it is needed)
+
+## 完了条件
+- (completion conditions, as checkable as possible)
+```
+
+Add the labels in `issueLabels` of `.okloom/config.json` (`okloom` by default; create it once with `gh label create okloom`). Only Issues written and edited by people with write access are processed (see "Security notes"). Then run:
+
+```sh
+okloom run              # add --no-merge to stop at the PR instead of auto-merging
+```
+
+`okloom run` processes the labeled Issues once and exits. Run it again (by hand or from a scheduler) for new Issues.
+
+### 5. Read the results
+
+- **A PR** is opened for each Issue that passed verification. Its body shows what was verified and the approval decision. If the decision allows it, Okloom merges it.
+- **`okloom:needs-review`** on a PR: a human must review and merge it (it hit an approval rule in `.okloom/config.json`, such as size or protected files).
+- **`okloom:needs-human`** on an Issue: Okloom gave up (verification failed too often, the Issue was unclear, a budget limit was reached, or the author lacks write access). Read Okloom's comment, fix the Issue, remove the label, and run again.
+- **`okloom metrics`** shows outcomes, cost, time and the revert rate from the run records. `okloom clean` removes the worktrees of finished runs.
 
 ## Install the Claude Code plugin
 
@@ -58,7 +127,83 @@ MIT
 Okloom（オーケールーム）は、Claude Code で無人運転するための汎用ハーネスです。
 名前は Omni（汎用）＋ Kaizen（改善）＋ Loom（トヨタの自働化の原点である自動織機）から取っています。
 
-現在は設計段階です。設計の全体像は [docs/architecture.md](docs/architecture.md)、決定事項は [docs/decisions.md](docs/decisions.md)、進め方は [docs/roadmap.md](docs/roadmap.md) を参照してください。
+いまは最初の公開の版（0.1.0）です。[ロードマップ](docs/roadmap.md)の M1〜M5（最小のループ・統合と安全・立ち上げフェーズ・Eval と改善・戦略セレクタと並列）が終わっています。0.x の間は、使い方が変わることがあります。設計の全体像は [docs/architecture.md](docs/architecture.md)、決定事項は [docs/decisions.md](docs/decisions.md) を参照してください。
+
+### クイックスタート
+
+Okloom は、利用者のリポジトリで動きます。ラベルの付いた GitHub の Issue を読み、git の worktree で Claude Code に実装させ、エージェントの外で検証して（チェック・E2E テスト・独立した評価役）、PR を作ります。最初に対応するスタックは Node.js（JavaScript・TypeScript）と Python です。
+
+#### 1. 前提
+
+- Node.js 22.24.0 以上（22 系）・24.24.0 以上（24 系）・26.15.0 以上。対象の版の正本は [`packages/cli/src/node-version.ts`](packages/cli/src/node-version.ts)
+- [Claude Code](https://docs.claude.com/ja/docs/claude-code)（`claude`）にログインしていること
+- [GitHub CLI](https://cli.github.com/)（`gh`）に、リポジトリへの書き込み権限のあるアカウントでログインしていること（`gh auth login`）
+- git と、`origin` が GitHub にあるリポジトリのクローン
+- プロジェクトのインストール・チェック・テストに要る道具（npm や uv など）
+
+#### 2. CLI とプラグインを入れる
+
+```sh
+npm install -g okloom
+okloom --version
+```
+
+入れずに `npx okloom <コマンド>` で動かすこともできます。続けて、Claude Code のプラグインを入れます（英語の節「Install the Claude Code plugin」のコマンド）。
+
+```sh
+claude plugin marketplace add satoh-y-0323/okloom
+claude plugin install okloom@okloom
+```
+
+#### 3. リポジトリを準備する（最初に 1 回）
+
+リポジトリのルートで動かします。`--run` のない段は計画を表示するだけで、`--run` を付けると一時的な git worktree で動かします（手元の作業ツリーは変えません）。各段の説明は `okloom init --help` にあります。
+
+```sh
+okloom init                            # スタックを検出して .okloom/stack.json を作る
+okloom init --confirm                  # ファイルの違う値・食い違いを直してから確定する
+okloom init --commands --run           # setup・check・E2E のコマンドを見つけて動かす（.okloom/readiness.json）
+okloom init --baseline --run           # 任意：現在の動作を記録する（差分テストの正解）
+okloom init --project-layer --run      # CLAUDE.md・verify スキル・.okloom/config.json の PR を作る
+```
+
+`--project-layer` の PR を確かめてマージします。次に、評価セットの事例を `.okloom/evals/<ID>/` に 1 件以上足し（`case.json` と `issue.md`。例は [examples/web-ts/.okloom/evals](examples/web-ts/.okloom/evals)、形は [docs/decisions.md](docs/decisions.md) の「M3 #95」）、コミットしてから `okloom init --commands --run` をかけ直し、準備完了かを確かめます。
+
+```sh
+okloom ready
+```
+
+立ち上げフェーズの詳しい説明は [docs/architecture.md](docs/architecture.md) の 4 章にあります。
+
+#### 4. Issue を書いて動かす
+
+Issue は、次の見出しで書きます（見出しの深さは問いません。このリポジトリの「タスク」テンプレート [`.github/ISSUE_TEMPLATE/task.yml`](.github/ISSUE_TEMPLATE/task.yml) を写して使うこともできます）。手順ではなく、ゴール・理由・確かめられる完了条件を書きます。
+
+```md
+## ゴール
+終わったときに、何ができるようになっているか
+
+## 理由
+なぜ必要か
+
+## 完了条件
+- 確かめられる条件を箇条書きで
+```
+
+`.okloom/config.json` の `issueLabels` のラベル（既定は `okloom`。最初に `gh label create okloom` で作る）を付けます。書き込み権限のある人が書いた Issue だけを処理します（下の「利用者向けの注意（安全）」）。そして動かします。
+
+```sh
+okloom run              # 自動マージせず PR で止めるなら --no-merge を付ける
+```
+
+`okloom run` は、ラベルの付いた Issue を 1 回処理して終わります。新しい Issue は、もう一度（手で、またはスケジューラーから）動かして処理します。
+
+#### 5. 結果を見る
+
+- **PR**：検証に合格した Issue ごとに作ります。本文に、何で検証したかと承認判定が載ります。判定が許せば Okloom がマージします
+- **PR の `okloom:needs-review`**：人が確かめてマージします（`.okloom/config.json` の承認判定の規則（大きさ・触ったパスなど）に当たったもの）
+- **Issue の `okloom:needs-human`**：Okloom が人に回しました（検証に何度も落ちた・Issue のままでは決められない・費用や時間の上限に達した・書いた人に書き込み権限がない など）。Okloom のコメントを読んで Issue を直し、ラベルを外してからもう一度動かします
+- **`okloom metrics`**：実行記録から、結末・費用・時間・リバート率を出します。終わった実行の worktree は `okloom clean` で片付けます
 
 ### 利用者向けの注意（安全）
 
