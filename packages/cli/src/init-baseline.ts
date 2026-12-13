@@ -21,6 +21,7 @@ import {
   writeBaselineFile,
 } from "./baseline.ts";
 import type { Output } from "./cli.ts";
+import { formatInitFiles } from "./init-format.ts";
 import {
   createTempWorktree,
   DEFAULT_TIMEOUT_SECONDS,
@@ -278,6 +279,7 @@ export async function baselineInitCommand(
   }
   const recorded: { path: string; file: BaselineFile }[] = [];
   const failures: string[] = [];
+  let formatted = "";
   try {
     say(`worktree: ${worktree.dir}\n`);
     const execute = shellExecutor(join(worktree.scratch, "logs"));
@@ -338,13 +340,31 @@ export async function baselineInitCommand(
         },
       });
     }
+    for (const { path, file } of recorded) writeBaselineFile(projectDir(options.root, path), file);
+    if (recorded.length > 0) {
+      writeReadinessFile(options.root, addBaselineCommands(options.root, readiness.value));
+      // 書いた記録と報告をそのままコミットしても、プロジェクトの整形の確かめが落ちないように整える（#194）
+      formatted = await formatInitFiles({
+        localDir: options.root,
+        worktreeDir: join(worktree.dir, worktree.rootInRepo),
+        files: [
+          READINESS_FILE,
+          ...recorded.map(({ path }) =>
+            path === "." ? BASELINE_FILE : `${path}/${BASELINE_FILE}`,
+          ),
+        ],
+        projects: readiness.value.projects,
+        execute,
+        timeoutMs: readiness.value.timeoutSeconds * 1000,
+        say,
+      });
+    }
   } finally {
     worktree.remove();
   }
 
   const lines: string[] = [""];
   for (const { path, file } of recorded) {
-    writeBaselineFile(projectDir(options.root, path), file);
     lines.push(
       `プロジェクト ${path}: ${file.cases.length} 件の入力を記録した（${path === "." ? "" : `${path}/`}${BASELINE_FILE}）`,
     );
@@ -354,11 +374,11 @@ export async function baselineInitCommand(
   }
   for (const failure of failures) lines.push(`記録できなかった: ${failure}`);
   if (recorded.length > 0) {
-    writeReadinessFile(options.root, addBaselineCommands(options.root, readiness.value));
     lines.push(
       `${READINESS_FILE} の設定の案の check に ${BASELINE_COMMAND} を足しました。記録は .okloom/ の下なので、設定の検証が常に保護します（作業役は書き換えられない）。`,
     );
   }
+  if (formatted !== "") lines.push(formatted);
   lines.push("worktree は消しました。");
   say(`${lines.join("\n")}\n`);
   if (options.json) output.stdout(`${JSON.stringify(recorded, null, 2)}\n`);

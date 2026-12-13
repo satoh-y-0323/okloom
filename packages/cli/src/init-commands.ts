@@ -14,6 +14,7 @@ import {
 } from "./command-discovery.ts";
 import { evalSetSummary, readEvalSet } from "./eval-set.ts";
 import { addBaselineCommands } from "./init-baseline.ts";
+import { formatInitFiles } from "./init-format.ts";
 import {
   assessProject,
   createTempWorktree,
@@ -176,6 +177,7 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
     return 1;
   }
   const projects: ProjectReport[] = [];
+  let report: ReadinessFile;
   try {
     say(`worktree: ${worktree.dir}\n`);
     const execute = (options.executor ?? shellExecutor)(join(worktree.scratch, "logs"));
@@ -201,24 +203,35 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
       say(`  評価セット: ${evalSetSummary(evalSet)}\n`);
       projects.push(assessProject(project, found, results, view, evalSet));
     }
+    // 差分テストの記録（M3 #92）があるプロジェクトは、案の check に okloom baseline を足す
+    report = addBaselineCommands(options.root, {
+      version: READINESS_FILE_VERSION,
+      generatedAt: options.now().toISOString(),
+      stackConfirmedAt: stack.value.confirmedAt,
+      location: {
+        kind: "worktree",
+        commit: worktree.commit,
+        uncommittedChanges: worktree.uncommittedChanges,
+      },
+      runs: options.runs,
+      timeoutSeconds: options.timeoutSeconds,
+      projects,
+    });
+    writeReadinessFile(options.root, report);
+    // 書き直した報告をそのままコミットしても、プロジェクトの整形の確かめが落ちないように整える（#194）
+    const formatted = await formatInitFiles({
+      localDir: options.root,
+      worktreeDir: join(worktree.dir, worktree.rootInRepo),
+      files: [READINESS_FILE],
+      projects,
+      execute,
+      timeoutMs: options.timeoutSeconds * 1000,
+      say,
+    });
+    if (formatted !== "") say(`${formatted}\n`);
   } finally {
     worktree.remove();
   }
-  // 差分テストの記録（M3 #92）があるプロジェクトは、案の check に okloom baseline を足す
-  const report: ReadinessFile = addBaselineCommands(options.root, {
-    version: READINESS_FILE_VERSION,
-    generatedAt: options.now().toISOString(),
-    stackConfirmedAt: stack.value.confirmedAt,
-    location: {
-      kind: "worktree",
-      commit: worktree.commit,
-      uncommittedChanges: worktree.uncommittedChanges,
-    },
-    runs: options.runs,
-    timeoutSeconds: options.timeoutSeconds,
-    projects,
-  });
-  writeReadinessFile(options.root, report);
   say(`\n${formatReport(report)}`);
   if (options.json) output.stdout(`${JSON.stringify(report, null, 2)}\n`);
   say(

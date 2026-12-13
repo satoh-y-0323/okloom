@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { GitHub, GitHubError, LABEL_NEEDS_REVIEW } from "./github.ts";
@@ -49,7 +50,7 @@ import { inspectRepository } from "./readiness.ts";
 import { type RunRecord, readRunRecords, runsDirOf } from "./records.ts";
 import { listFiles, readTextFile } from "./rule-checks.ts";
 import { RULES_FILE } from "./rule-sorting.ts";
-import { defaultBranch, stamp } from "./rules.ts";
+import { stamp } from "./rules.ts";
 import { isLogin, type Permission, TRUSTED_PERMISSIONS } from "./trust.ts";
 
 const REMOTE = "origin";
@@ -82,7 +83,7 @@ okloom misses --run  origin のベースのブランチから一時的な worktr
 
 オプション:
   --root <dir>    プロジェクトのディレクトリ（既定は今のディレクトリ）
-  --base <branch> PR のベースと、リバートを探すブランチ（既定は origin の既定のブランチ）
+  --base <branch> PR のベースと、リバートを探すブランチ（既定は origin の既定のブランチ。refs/remotes/origin/HEAD がなければ git ls-remote・gh で調べる）
   --repo <o/r>    PR を読み書きするリポジトリ（既定は gh が origin から決める）
   --run           案を作り、反証して PR を作る
   -h, --help      この説明を表示する
@@ -345,13 +346,13 @@ export async function missesCommand(options: MissesOptions, output: Output): Pro
     output.stderr(`okloom misses: ${info.reason}\n`);
     return 1;
   }
-  const base = options.base ?? defaultBranch(info.top);
-  if (base === null) {
-    output.stderr(
-      `okloom misses: ${REMOTE} の既定のブランチがわかりません。--base でベースのブランチを指定するか、git remote set-head ${REMOTE} --auto を実行してください\n`,
-    );
+  const resolved = resolveBaseBranch(info.top, { base: options.base, repo: options.repo, env });
+  if (!resolved.ok) {
+    output.stderr(`okloom misses: ${baseBranchHint(resolved.reason)}\n`);
     return 1;
   }
+  const base = resolved.branch;
+  output.stdout(`ベースのブランチ: ${REMOTE}/${base}（${resolved.source}）\n`);
   let runsDir: string;
   try {
     runsDir = runsDirOf(info.top);

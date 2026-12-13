@@ -129,7 +129,7 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   --project-layer
                  プロジェクト層と設定を作る計画を表示する（${STACK_FILE} の確定と ${READINESS_FILE} が要る）
   --base <branch>
-                 --project-layer の PR のベース（既定は origin の既定のブランチ）
+                 --project-layer の PR のベース（既定は origin の既定のブランチ。refs/remotes/origin/HEAD がなければ git ls-remote・gh で調べる）
   --repo <o/r>   --project-layer の PR を作るリポジトリ（既定は gh が origin から決める）
   --run          --commands・--baseline・--project-layer の計画どおりに、一時的な worktree で動かす
   --runs <回数>  check と E2E（--baseline では入力）を動かす回数（既定は ${DEFAULT_RUNS}）

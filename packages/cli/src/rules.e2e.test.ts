@@ -377,3 +377,21 @@ test("Okloom が書いた JSON は、コマンドの報告の整形のコマン�
     ],
   );
 });
+
+test("origin/HEAD がなくても、git ls-remote で origin の既定のブランチを見つけて PR のベースにする（#194）", () => {
+  const { repo, state } = setUp("nohead");
+  git(["remote", "set-head", "origin", "--delete"], repo);
+  const plan = okloom(["rules"], repo);
+  assert.equal(plan.code, 0, plan.stderr);
+  assert.match(
+    plan.stdout,
+    /origin\/main（origin の HEAD から（git ls-remote）） から、一時的な git worktree/,
+  );
+  const { result } = runRules("nohead-claude", repo, state, ruleCase.answer);
+  assert.equal(result.code, 0, result.stderr + result.stdout);
+  assert.match(
+    result.stdout,
+    /ベースのブランチ: origin\/main（origin の HEAD から（git ls-remote））/,
+  );
+  assert.equal(ghState(state).pullRequests?.[0]?.base, "main");
+});

@@ -136,7 +136,10 @@ export type FakeGhState = {
    * Okloom の確認とマージの間に入った競合を作る）。使ったら消す
    */
   raceBeforeMerge?: string;
-  /** リポジトリの既定のブランチ。無ければ main。PR の `Closes #<番号>` は、ここへのマージでだけ効く */
+  /**
+   * リポジトリの既定のブランチ。無ければ main。PR の `Closes #<番号>` は、ここへのマージでだけ効く。
+   * `gh repo view --json defaultBranchRef` もこれを返す
+   */
   defaultBranch?: string;
 };
 
@@ -315,11 +318,18 @@ function handle(statePath: string): void {
   }
   if (group === "repo" && command === "view") {
     const json = rest.indexOf("--json");
-    if (rest[json + 1] !== "nameWithOwner")
-      fail("gh repo view は --json nameWithOwner だけに対応しています");
+    const field = rest[json + 1];
     const repo = rest.find((arg, i) => i !== json && i !== json + 1) ?? "example/repo";
-    process.stdout.write(`${JSON.stringify({ nameWithOwner: repo })}\n`);
-    return;
+    if (field === "nameWithOwner") {
+      process.stdout.write(`${JSON.stringify({ nameWithOwner: repo })}\n`);
+      return;
+    }
+    if (field === "defaultBranchRef") {
+      const name = state.defaultBranch ?? "main";
+      process.stdout.write(`${JSON.stringify({ defaultBranchRef: { name } })}\n`);
+      return;
+    }
+    fail("gh repo view は --json nameWithOwner か defaultBranchRef だけに対応しています");
   }
   const { positional, named } = options(rest);
   const one = (name: string): string | undefined => named.get(name)?.at(-1);
