@@ -1,2 +1,4 @@
+# 改行コードは LF に固定する（Windows でも変換しない）。このサンプルを単独のリポジトリに写しても同じになるよう、ルートの .gitattributes に頼らずここにも書く
+* text=auto eol=lf
 # Excel から書き出した形（BOM 付き、CRLF）をそのまま保つ
 tests/e2e/inputs/bom.csv -text

@@ -50,6 +50,18 @@ Review and merge the PR from `--project-layer`. Then add at least one eval case 
 okloom ready
 ```
 
+Two things to know during setup:
+
+- **`--baseline` puts `okloom baseline` in your check.** After `okloom init --baseline --run`, the proposed `.okloom/config.json` (the one the `--project-layer` PR adds) runs `okloom baseline`, the diff test against the recorded behavior, as one of the `check` commands. Every place that runs these commands needs the `okloom` command too: your machine, other developers' machines, and CI if it runs the same commands. In CI, install it before the check with `npm install -g okloom` (Node.js is needed even for a Python project), or write the command in `.okloom/config.json` as `npx --yes okloom baseline`, which Okloom also treats as the diff test.
+- **Pulling after you merge the `--project-layer` PR.** `okloom init` leaves `.okloom/stack.json`, `.okloom/readiness.json` and, if you recorded one, `<project>/.okloom/baseline.json` in your working tree without committing them, and the PR commits the same files. So `git pull` stops with "untracked working tree files would be overwritten by merge". Move your copies aside, then pull:
+
+  ```sh
+  git stash push --include-untracked -- .okloom   # add <project>/.okloom for each project with a baseline
+  git pull
+  ```
+
+  The pulled files are the ones the PR was made from. Drop the stash (`git stash drop`) once you know you don't need your copies, for example after checking that you didn't run an `okloom init` step again after the PR was opened.
+
 ### 4. Write an Issue and run
 
 Write an Issue with three headings, **in Japanese, exactly as below** (Okloom finds the sections by these names; any heading level works). Write the goal, the reason and checkable completion conditions, not the steps:
@@ -72,6 +84,8 @@ okloom run              # add --no-merge to stop at the PR instead of auto-mergi
 ```
 
 `okloom run` processes the labeled Issues once and exits. Run it again (by hand or from a scheduler) for new Issues.
+
+**Running on a machine without a screen (SSH, a scheduler).** `okloom run` starts `claude -p` with your environment, so `claude` must be logged in for the account and the session that run it. On macOS, Claude Code stores the login in the login Keychain, which is often locked in an SSH session or a job started without a desktop login, so `claude` there can say "Not logged in" although you logged in on the desktop. For environments without a browser login, Claude Code's documentation describes a long-lived token: run `claude setup-token` once (it needs a Pro, Max, Ultra, Team or Enterprise plan; the token is valid for one year and is printed, not saved), and set it as `CLAUDE_CODE_OAUTH_TOKEN` in the environment of the shell or the scheduler job that runs `okloom run`. With a Claude Console account, set `ANTHROPIC_API_KEY` instead. In an interactive SSH shell on macOS, `claude doctor` shows whether the Keychain is the problem, and `security unlock-keychain ~/Library/Keychains/login.keychain-db` unlocks it. On Linux and Windows the login is a file in your home directory (`~/.claude/.credentials.json`), so a job that runs as the same user can use it. The token is passed to the agents like the rest of your environment; see "Security notes". Sources: [Authentication](https://code.claude.com/docs/en/authentication) ("Credential management", "Generate a long-lived token") and [Troubleshoot installation and login](https://code.claude.com/docs/en/troubleshoot-install) ("Not logged in or token expired").
 
 ### 5. Read the results
 
@@ -187,6 +201,18 @@ okloom ready
 
 立ち上げフェーズの詳しい説明は [docs/architecture.md](docs/architecture.md) の 4 章にあります。
 
+準備のときに知っておくこと：
+
+- **`--baseline` を使うと、check に `okloom baseline` が入ります。** `okloom init --baseline --run` の後は、`.okloom/config.json` の案（`--project-layer` の PR が入れるもの）の `check` に、記録した動作との差分テスト `okloom baseline` が入ります。check のコマンドを動かすところには、どこにも `okloom` のコマンドが要ります（手元・ほかの開発者のマシン・同じコマンドを動かす CI）。CI では、check の前に `npm install -g okloom` で入れる（Python のプロジェクトでも Node.js が要ります）か、`.okloom/config.json` のコマンドを `npx --yes okloom baseline` と書きます。この形も Okloom は差分テストとして扱います。
+- **`--project-layer` の PR をマージした後の取り込み方。** `okloom init` は、`.okloom/stack.json`・`.okloom/readiness.json`・（記録したなら）`<プロジェクト>/.okloom/baseline.json` を手元の作業ツリーにコミットせずに残し、PR は同じファイルをコミットします。そのため `git pull` が「untracked working tree files would be overwritten by merge」で止まります。手元のファイルを退けてから取り込みます。
+
+  ```sh
+  git stash push --include-untracked -- .okloom   # 記録のあるプロジェクトごとに <プロジェクト>/.okloom も足す
+  git pull
+  ```
+
+  取り込んだファイルは、PR を作ったときの材料そのものです。退けたものは、要らないと分かってから（PR を作った後に `okloom init` の段をかけ直していない、など）`git stash drop` で消します。
+
 #### 4. Issue を書いて動かす
 
 Issue は、次の見出しで書きます（見出しの深さは問いません。このリポジトリの「タスク」テンプレート [`.github/ISSUE_TEMPLATE/task.yml`](.github/ISSUE_TEMPLATE/task.yml) を写して使うこともできます）。手順ではなく、ゴール・理由・確かめられる完了条件を書きます。
@@ -209,6 +235,8 @@ okloom run              # 自動マージせず PR で止めるなら --no-merge
 ```
 
 `okloom run` は、ラベルの付いた Issue を 1 回処理して終わります。新しい Issue は、もう一度（手で、またはスケジューラーから）動かして処理します。
+
+**画面のないマシン（SSH・スケジューラー）で動かすとき。** `okloom run` は利用者の環境のまま `claude -p` を起動するので、動かすアカウントとセッションで `claude` にログインできている必要があります。macOS では、Claude Code はログインを login キーチェーンに保存します。キーチェーンは SSH のセッションやデスクトップにログインせずに始まった処理ではロックされていることが多く、画面でログインしていても、そこでは `claude` が「Not logged in」になることがあります。ブラウザでログインできない環境のために、Claude Code の説明には長期のトークンが書いてあります。`claude setup-token` を 1 回動かし（Pro・Max・Ultra・Team・Enterprise のプランが要ります。トークンは 1 年有効で、画面に出るだけで保存されません）、`okloom run` を動かすシェルやスケジューラーの処理の環境変数 `CLAUDE_CODE_OAUTH_TOKEN` に設定します。Claude Console のアカウントなら、代わりに `ANTHROPIC_API_KEY` を設定します。macOS の SSH のシェルで手で動かすときは、`claude doctor` でキーチェーンが原因かが分かり、`security unlock-keychain ~/Library/Keychains/login.keychain-db` でロックを外せます。Linux と Windows では、ログインはホームディレクトリのファイル（`~/.claude/.credentials.json`）にあるので、同じユーザーで動く処理はそれを使えます。トークンはほかの環境変数と同じく作業役にも渡ります（下の「利用者向けの注意（安全）」）。出典：[認証](https://code.claude.com/docs/ja/authentication)（「認証情報管理」「長期トークンを生成する」）、[インストールとログインのトラブルシューティング](https://code.claude.com/docs/ja/troubleshoot-install)（「ログインしていないか、トークンが期限切れ」）。
 
 #### 5. 結果を見る
 
