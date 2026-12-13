@@ -7,6 +7,7 @@ body:
       value: |
         運用中のアプリで起きた障害を報告します。必須の欄が足りないと、Okloom は修正を始めず、足りない欄をコメントで知らせます。
         各欄の見出しは、Okloom のランナーが Issue を読み取るときの目印になるので、変えないでください。わからない欄は「不明」と書いてください。
+        セキュリティの問題（脆弱性・情報漏えいの疑い）は、ここには書かず、リポジトリの SECURITY.md にある非公開の報告（GitHub の Private vulnerability reporting）で知らせてください。公開の Issue に書くと、それ自体が漏えいになります。
   - type: textarea
     id: what
     attributes:

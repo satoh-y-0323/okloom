@@ -198,4 +198,9 @@ test("テンプレートの必須の欄は、INCIDENT_FIELDS の required と同
     assert.equal(required?.[1], String(field.required), field.label);
   }
   assert.match(text, /^labels: \["incident"\]$/m);
+  // 外の人も使うフォームなので、セキュリティの問題は公開の Issue に書かないよう最初に止める
+  assert.match(
+    text,
+    /セキュリティの問題（脆弱性・情報漏えいの疑い）は、ここには書かず、リポジトリの SECURITY\.md/,
+  );
 });
