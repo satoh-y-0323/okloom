@@ -639,6 +639,8 @@ test("incident：障害のラベルを読み、重大度とセキュリティの
     severityLabels: { low: [], medium: [], high: [] },
     defaultSeverity: "medium",
     securityLabels: [],
+    answerWaitDays: 14,
+    maxQuestions: 3,
   });
   const full = validateConfig({
     ...minimal,
@@ -647,9 +649,13 @@ test("incident：障害のラベルを読み、重大度とセキュリティの
       severityLabels: { high: ["sev1"] },
       defaultSeverity: "low",
       securityLabels: ["security"],
+      answerWaitDays: 7.5,
+      maxQuestions: 1,
     },
   });
   assert.ok(full.ok);
+  assert.equal(full.config.incident?.answerWaitDays, 7.5);
+  assert.equal(full.config.incident?.maxQuestions, 1);
   assert.deepEqual(full.config.incident?.severityLabels.high, ["sev1"]);
   assert.equal(full.config.incident?.defaultSeverity, "low");
   assert.deepEqual(full.config.incident?.securityLabels, ["security"]);
@@ -663,6 +669,8 @@ test("incident：形の誤りを知らせる（M6 #199）", () => {
       severityLabels: { critical: ["x"], high: "sev1" },
       defaultSeverity: "urgent",
       securityLabels: [""],
+      answerWaitDays: 0,
+      maxQuestions: 1.5,
       other: 1,
     },
   });
@@ -672,6 +680,8 @@ test("incident：形の誤りを知らせる（M6 #199）", () => {
   assert.match(problems, /incident\.severityLabels\.high: 文字列の配列/);
   assert.match(problems, /incident\.defaultSeverity: low・medium・high のどれか/);
   assert.match(problems, /incident\.securityLabels\[0\]: 空でない/);
+  assert.match(problems, /incident\.answerWaitDays: 0 より大きい数/);
+  assert.match(problems, /incident\.maxQuestions: 1 以上の整数/);
   assert.match(problemsOf({ ...minimal, incident: [] }), /incident: オブジェクトにしてください/);
   assert.match(problemsOf({ ...minimal, incident: {} }), /incident\.labels: 必須です/);
 });

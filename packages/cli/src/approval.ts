@@ -79,10 +79,11 @@ export type ApprovalInput = {
   /** Issue のラベル */
   readonly issueLabels: readonly string[];
   /**
-   * 取り込んだ後に Issue の題名か本文が変わったか（trust.ts の readIssueEdit）。変わっていなければ null。
-   * untrusted は書き込み権限のない書き手
+   * 取り込んだ後に Issue の題名か本文か、答えに使ったコメント（障害の Issue の返事待ち）が変わったか
+   * （trust.ts の readIssueEdit）。変わっていなければ null。untrusted は書き込み権限のない書き手、answers は
+   * 書き換えられたか消された答えのコメントの数
    */
-  readonly issueEdit: { readonly untrusted: readonly string[] } | null;
+  readonly issueEdit: { readonly untrusted: readonly string[]; readonly answers?: number } | null;
   /** 検証ゲート ② の結果 */
   readonly e2e: {
     /** 終了コード 0 で終わった E2E のコマンドの数 */
@@ -245,12 +246,17 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
     }
   }
   if (input.issueEdit !== null) {
+    const answers = input.issueEdit.answers ?? 0;
+    const what =
+      answers > 0
+        ? `Issue の題名か本文、または答えに使ったコメント（${answers} 件が書き換えられたか消された）`
+        : "Issue の題名か本文";
     hits.push({
       rule: "issue_edited",
       detail:
         input.issueEdit.untrusted.length > 0
-          ? "取り込んだ後に、書き込み権限のない人が Issue の題名か本文を書き換えました（作業役と評価役に渡したのは、取り込んだときの内容です）"
-          : "取り込んだ後に Issue の題名か本文が変わりました（作業役と評価役に渡したのは、取り込んだときの内容です）",
+          ? `取り込んだ後に、書き込み権限のない人が ${what}を書き換えました（作業役と評価役に渡したのは、取り込んだときの内容です）`
+          : `取り込んだ後に ${what}が変わりました（作業役と評価役に渡したのは、取り込んだときの内容です）`,
       items: input.issueEdit.untrusted,
     });
   }

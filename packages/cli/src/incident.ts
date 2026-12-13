@@ -10,7 +10,7 @@
  *   作業役と評価役が見る。M6-3 で同じ項目を何度も聞き返さないため）
  *
  * どれも入力だけから決める純粋な関数で、GitHub を読むのは呼ぶ側（run.ts）。M6-3（足りない分だけ質問して
- * 再開する）も、足りない項目の一覧と理由（`MissingIncidentField`）をそのまま使う。
+ * 再開する。incident-questions.ts）も、足りない項目の一覧と理由（`MissingIncidentField`）をそのまま使う。
  */
 import {
   DEFAULT_INCIDENT_SEVERITY,
@@ -276,16 +276,23 @@ export function formatMissingField(field: MissingIncidentField): string {
   return `${field.label}（${REASON_TEXT[field.reason]}）`;
 }
 
-/** 足りない項目があるときに Issue に書くコメント */
-export function missingIncidentComment(
-  missing: readonly MissingIncidentField[],
-  needsHumanLabel: string,
-): string {
-  return `Okloom は、この障害の Issue の修正を始めませんでした。障害用の Issue テンプレートの必須項目のうち、次が足りません:
-
-${missing.map((field) => `- ${formatMissingField(field)}`).join("\n")}
-
-それぞれ見出し（例: \`### ${missing[0]?.label ?? "起きたこと"}\`）の下に書き足してから、\`${needsHumanLabel}\` ラベルを外してください。次の \`okloom run\` で取り込みます。わからない項目は「不明」と書いてかまいません。`;
+/**
+ * 返事のコメント（decisions.md「M6 #201」）から、項目の見出しの下に書かれた中身を読む。足りないとみなす中身
+ * （空・記入例のまま）は読まない。見出しのない文は答えにしない
+ */
+export function readIncidentAnswer(text: string): Map<IncidentFieldId, string> {
+  const found = splitSections(
+    text,
+    INCIDENT_FIELDS.map((field) => field.label),
+  );
+  const answers = new Map<IncidentFieldId, string>();
+  for (const field of INCIDENT_FIELDS) {
+    const value = found.get(field.label);
+    if (value !== undefined && missingReason(field, value) === null) {
+      answers.set(field.id, withoutComments(value));
+    }
+  }
+  return answers;
 }
 
 /**

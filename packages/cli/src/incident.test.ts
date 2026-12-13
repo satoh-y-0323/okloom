@@ -12,7 +12,6 @@ import {
   incidentLabelsOf,
   incidentSections,
   incidentSeverityOf,
-  missingIncidentComment,
   parseIncidentBody,
   renderIncidentTemplate,
   securityIssueComment,
@@ -24,6 +23,8 @@ const SETTINGS: IncidentSettings = {
   severityLabels: { high: ["sev1", "severity:high"], medium: ["sev2"], low: ["sev3"] },
   defaultSeverity: "medium",
   securityLabels: ["security"],
+  answerWaitDays: 14,
+  maxQuestions: 3,
 };
 
 /** Issue フォームで出した本文と同じ形（`### 見出し` と空行） */
@@ -154,6 +155,8 @@ test("init が書く設定の案の incident は、設定の検証を通る", ()
     severityLabels: { low: ["severity:low"], medium: ["severity:medium"], high: ["severity:high"] },
     defaultSeverity: "medium",
     securityLabels: ["security"],
+    answerWaitDays: 14,
+    maxQuestions: 3,
   });
 });
 
@@ -173,15 +176,6 @@ test("作業役と評価役に渡す欄：ゴールと完了条件は決まっ�
   assert.match(sections.references, /### 再現手順\n1. 開く/);
   assert.match(sections.references, /### 補足\n昨日デプロイした/);
   assert.doesNotMatch(sections.references, /ログやエラーの出力/);
-});
-
-test("足りない項目のコメントは、項目と理由と外すラベルを書く", () => {
-  const comment = missingIncidentComment(
-    [{ id: "steps", label: "再現手順", reason: "placeholder" }],
-    "okloom:needs-human",
-  );
-  assert.match(comment, /- 再現手順（テンプレートの記入例のまま）/);
-  assert.match(comment, /`okloom:needs-human` ラベルを外して/);
 });
 
 test("リポジトリの障害用の Issue テンプレートは、INCIDENT_FIELDS から作ったものと同じ", () => {

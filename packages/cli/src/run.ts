@@ -94,18 +94,22 @@ import {
   LABEL_NEEDS_HUMAN,
   LABEL_NEEDS_REVIEW,
   LABEL_QUARANTINED,
+  LABEL_WAITING_INFO,
 } from "./github.ts";
 import {
   formatMissingField,
+  INCIDENT_FIELDS,
+  type IncidentFields,
   incidentApprovalInput,
   incidentLabelsOf,
   incidentSections,
   incidentSeverityOf,
-  missingIncidentComment,
+  type MissingIncidentField,
   parseIncidentBody,
   securityIssueComment,
   securityLabelsOf,
 } from "./incident.ts";
+import { decideIncidentAnswers, giveUpComment, questionComment } from "./incident-questions.ts";
 import {
   buildWorkerPrompt,
   type IssueSections,
@@ -156,6 +160,8 @@ import {
 import type { Trace } from "./trace.ts";
 import { evidenceUpdatedSince, type InspectionResult, inspectTrace } from "./trace-inspection.ts";
 import {
+  type AnswerRef,
+  commentWriters,
   formatRejected,
   issueDigest,
   issueWriters,
@@ -204,6 +210,8 @@ export const RUN_HELP = `使い方: okloom run [オプション]
 検証（①型・lint・テスト ②E2E ③評価役）に合格したら push して PR を作る。
 題名か本文を書き込み権限のない人が書いた Issue は、ラベルが付いていても取り込まず、理由を
 コメントして ${LABEL_NEEDS_HUMAN} を付ける。
+障害の Issue（設定の incident）で必須項目が足りなければ、足りない項目だけを質問して
+${LABEL_WAITING_INFO} を付けて待ち、次の実行で書き込み権限のある人の答えを取り込んで再開する。
 PR には承認判定（設定の approval の規則で、自動マージしてよいか人に回すか）を載せ、人に回す
 ものには ${LABEL_NEEDS_REVIEW} ラベルを付ける。自動マージしてよい PR は、ほかの実行と重ならない
 よう 1 件ずつ、最新のベースブランチを取り込んで ①② をもう一度回し、GitHub のチェックを待ってから
@@ -458,23 +466,17 @@ function admitIssue(
   const incidentLabels = incidentLabelsOf(issue.labels, incident);
   if (incident !== null && incidentLabels.length > 0) {
     const severity = incidentSeverityOf(issue.labels, incident);
-    const { fields, missing } = parseIncidentBody(issue.body);
-    if (missing.length > 0) {
-      github.comment(issue.number, missingIncidentComment(missing, LABEL_NEEDS_HUMAN));
-      github.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN] });
-      output.stdout(
-        `Issue #${issue.number} は障害の Issue で、必須項目が足りないので取り込まず、人に回しました（${missing.map(formatMissingField).join("、")}）\n`,
-      );
-      return undefined;
-    }
+    const answered = readIncidentAnswers(github, incident, issue, permissions, output);
+    if (answered === undefined) return undefined;
     return {
       issue,
-      sections: incidentSections(fields),
+      sections: incidentSections(answered.fields),
       digest: issueDigest(content),
       incident: {
         labels: incidentLabels,
         severity: severity.severity,
         severityLabels: severity.labels,
+        answers: answered.answers,
       },
     };
   }
@@ -488,6 +490,88 @@ function admitIssue(
     return undefined;
   }
   return { issue, sections: parsed.sections, digest: issueDigest(content), incident: null };
+}
+
+/**
+ * 障害の Issue の必須項目がそろっているかを、本文と、返事待ちなら質問への答えのコメントから決める
+ * （decisions.md「M6 #201」）。そろえば本文と答えを合わせた中身を返す。足りなければ足りない項目だけを質問して
+ * 返事待ちの印を付け、新しい答えがなければ何も書かずに待ち、上限を超えたら人に回す（どれも undefined）
+ */
+function readIncidentAnswers(
+  github: GitHub,
+  incident: IncidentSettings,
+  issue: Issue,
+  permissions: Map<string, Permission>,
+  output: Output,
+): { fields: IncidentFields; answers: readonly AnswerRef[] } | undefined {
+  const parsed = parseIncidentBody(issue.body);
+  const waiting = issue.labels.includes(LABEL_WAITING_INFO);
+  if (parsed.missing.length === 0) {
+    if (waiting) github.editLabels(issue.number, { remove: [LABEL_WAITING_INFO] });
+    return { fields: parsed.fields, answers: [] };
+  }
+  const { comments, complete } = github.issueComments(issue.number);
+  const decision = decideIncidentAnswers({
+    parsed,
+    comments,
+    commentsComplete: complete,
+    permissions: readPermissions(github, comments.flatMap(commentWriters), permissions),
+    now: new Date(),
+    answerWaitDays: incident.answerWaitDays,
+    maxQuestions: incident.maxQuestions,
+  });
+  const missing = (list: readonly MissingIncidentField[]): string =>
+    list.map(formatMissingField).join("、");
+  switch (decision.kind) {
+    case "ready": {
+      if (waiting) github.editLabels(issue.number, { remove: [LABEL_WAITING_INFO] });
+      const labels = INCIDENT_FIELDS.filter((field) => decision.answered.includes(field.id)).map(
+        (field) => field.label,
+      );
+      output.stdout(
+        `Issue #${issue.number} は質問への答えで必須項目がそろったので、取り込みます（答えで埋めた項目: ${labels.join("、")}、答えに使ったコメント ${decision.answers.length} 件）\n`,
+      );
+      return { fields: decision.fields, answers: decision.answers };
+    }
+    case "ask":
+      github.comment(
+        issue.number,
+        questionComment({
+          missing: decision.missing,
+          number: decision.number,
+          maxQuestions: incident.maxQuestions,
+          answerWaitDays: incident.answerWaitDays,
+          waitingLabel: LABEL_WAITING_INFO,
+        }),
+      );
+      if (!waiting) github.editLabels(issue.number, { add: [LABEL_WAITING_INFO] });
+      output.stdout(
+        `Issue #${issue.number} は障害の Issue で、必須項目が足りないので取り込まず、足りない項目だけを質問して返事を待ちます（質問 ${decision.number} 回目: ${missing(decision.missing)}）\n`,
+      );
+      return undefined;
+    case "wait":
+      if (!waiting) github.editLabels(issue.number, { add: [LABEL_WAITING_INFO] });
+      output.stdout(
+        `Issue #${issue.number} は質問への返事を待っています（新しい答えはありません。${decision.deadline} まで待ちます: ${missing(decision.missing)}）\n`,
+      );
+      return undefined;
+    case "give_up":
+      github.comment(
+        issue.number,
+        giveUpComment(decision, {
+          answerWaitDays: incident.answerWaitDays,
+          needsHumanLabel: LABEL_NEEDS_HUMAN,
+        }),
+      );
+      github.editLabels(issue.number, {
+        add: [LABEL_NEEDS_HUMAN],
+        ...(waiting ? { remove: [LABEL_WAITING_INFO] } : {}),
+      });
+      output.stdout(
+        `Issue #${issue.number} は障害の Issue で、答えがそろわないので人に回しました（${decision.reason}: ${missing(decision.missing)}）\n`,
+      );
+      return undefined;
+  }
 }
 
 /**
@@ -905,6 +989,7 @@ async function runIssue(
             e2eTurn: shared.e2eTurn,
             issueLabels: issue.labels,
             issueDigest: digest,
+            issueAnswers: picked.incident?.answers ?? [],
             github,
             output,
             log,
@@ -1716,6 +1801,8 @@ type PullRequestContext = PassedResult & {
   readonly issueLabels: readonly string[];
   /** 取り込んだときの Issue の題名と本文の指紋 */
   readonly issueDigest: string;
+  /** 障害の Issue の質問への答えに使ったコメント（decisions.md「M6 #201」）。なければ空 */
+  readonly issueAnswers: readonly AnswerRef[];
   readonly github: GitHub;
   readonly output: Output;
   readonly log: RunLog;
@@ -1732,7 +1819,12 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   const { approval, verification, changes, commits, e2e } = judgePassed({
     ...context,
     // 取り込んだ後に Issue が書き換えられていれば人に回す（decisions.md M2 #58）
-    issueEdit: readIssueEdit(github, summary.issue.number, context.issueDigest),
+    issueEdit: readIssueEdit(
+      github,
+      summary.issue.number,
+      context.issueDigest,
+      context.issueAnswers,
+    ),
   });
   output.stdout(
     approval.autoMerge
@@ -1792,6 +1884,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       headCommit,
       issueNumber: summary.issue.number,
       issueDigest: context.issueDigest,
+      issueAnswers: context.issueAnswers,
       pullRequest,
       runDir,
       e2e,

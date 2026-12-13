@@ -7,7 +7,7 @@
  * - 本文は標準入力で渡す（コマンドラインの長さの上限とクォートの違いを避ける）
  */
 import { spawnSync } from "node:child_process";
-import type { IssueContent, Permission, Writer } from "./trust.ts";
+import type { IssueComment, IssueComments, IssueContent, Permission, Writer } from "./trust.ts";
 
 /** 取り込み中の印 */
 export const LABEL_IN_PROGRESS = "okloom:in-progress";
@@ -23,6 +23,11 @@ export const LABEL_NEEDS_REVIEW = "okloom:needs-review";
  * Okloom はこのラベルの付いた Issue を拾わない。人が外すと、また拾う
  */
 export const LABEL_QUARANTINED = "okloom:quarantined";
+/**
+ * 返事待ちの印（decisions.md「M6 #201」）。障害の Issue で足りない情報を質問したときに付ける。Okloom は付いた
+ * Issue を、答えがそろったか・上限を超えたかを確かめるためだけに読む。そろえば外して再開する
+ */
+export const LABEL_WAITING_INFO = "okloom:waiting-info";
 
 /** Okloom が使うラベル。無ければ作る */
 export const OKLOOM_LABELS: ReadonlyArray<{
@@ -41,6 +46,11 @@ export const OKLOOM_LABELS: ReadonlyArray<{
     name: LABEL_QUARANTINED,
     color: "5319e7",
     description: "環境のせいで続けて失敗したので Okloom が取り込まない（外すと戻る）",
+  },
+  {
+    name: LABEL_WAITING_INFO,
+    color: "c5def5",
+    description: "Okloom が足りない情報を質問して、返事を待っている",
   },
 ];
 
@@ -216,6 +226,31 @@ export class GitHub {
       false,
     );
     return toIssueContent(this.#jsonOf(stdout, "gh api graphql"), issue);
+  }
+
+  /**
+   * Issue のコメントと、その書き手（書いた人・書き換えた人）を 1 回の GraphQL で読む。障害の Issue の返事待ち
+   * （decisions.md「M6 #201」）でだけ使い、受け付けるかは trust.ts の judgeComment が書き手の権限で決める
+   */
+  issueComments(issue: number): IssueComments {
+    const { owner, name } = this.#repository();
+    const stdout = this.#gh(
+      [
+        "api",
+        "graphql",
+        "-f",
+        `query=${ISSUE_COMMENTS_QUERY}`,
+        "-F",
+        `owner=${owner}`,
+        "-F",
+        `name=${name}`,
+        "-F",
+        `number=${issue}`,
+      ],
+      undefined,
+      false,
+    );
+    return toIssueComments(this.#jsonOf(stdout, "gh api graphql"), issue);
   }
 
   /**
@@ -654,6 +689,24 @@ const ISSUE_CONTENT_QUERY = `query($owner: String!, $name: String!, $number: Int
   }
 }`;
 
+/** コメントを読む上限。超えたら読み切れないとして、返事待ちの Issue を人に回す */
+const COMMENT_LIMIT = 100;
+
+const ISSUE_COMMENTS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      comments(first: ${COMMENT_LIMIT}) {
+        totalCount
+        nodes {
+          id body createdAt
+          author { __typename login }
+          userContentEdits(first: ${HISTORY_LIMIT}) { totalCount nodes { editor { __typename login } } }
+        }
+      }
+    }
+  }
+}`;
+
 function toWriter(actor: unknown, role: Writer["role"]): Writer {
   if (typeof actor !== "object" || actor === null) return { login: null, type: "Unknown", role };
   const { __typename, login } = actor as Record<string, unknown>;
@@ -699,4 +752,36 @@ function toIssueContent(raw: unknown, number: number): IssueContent {
     titleEditors: renames.nodes.map((actor) => toWriter(actor, "editor")),
     complete: edits.complete && renames.complete,
   };
+}
+
+function toIssueComments(raw: unknown, number: number): IssueComments {
+  const data = (raw as { data?: { repository?: { issue?: unknown } } }).data;
+  const issue = data?.repository?.issue;
+  if (typeof issue !== "object" || issue === null) {
+    throw new GitHubError(`Issue #${number} のコメントを GraphQL で読めません`);
+  }
+  const connectionValue = (issue as Record<string, unknown>).comments;
+  const list = (
+    typeof connectionValue === "object" && connectionValue !== null ? connectionValue : {}
+  ) as Record<string, unknown>;
+  const nodes: unknown[] = Array.isArray(list.nodes) ? list.nodes : [];
+  const total = typeof list.totalCount === "number" ? list.totalCount : Number.POSITIVE_INFINITY;
+  const comments: IssueComment[] = nodes.map((node) => {
+    const v = (typeof node === "object" && node !== null ? node : {}) as Record<string, unknown>;
+    if (typeof v.id !== "string" || typeof v.body !== "string" || typeof v.createdAt !== "string") {
+      throw new GitHubError(
+        `Issue #${number} のコメントの GraphQL の出力に、id・body・createdAt がありません`,
+      );
+    }
+    const edits = connection(v.userContentEdits, "editor");
+    return {
+      id: v.id,
+      body: v.body,
+      createdAt: v.createdAt,
+      author: v.author === null || v.author === undefined ? null : toWriter(v.author, "author"),
+      editors: edits.nodes.map((editor) => toWriter(editor, "editor")),
+      complete: edits.complete,
+    };
+  });
+  return { comments, complete: nodes.length >= total };
 }

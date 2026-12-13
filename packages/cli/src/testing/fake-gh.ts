@@ -14,6 +14,9 @@
  *   gh repo view [<o/r>] --json nameWithOwner（example/repo か、指定したもの）
  *   gh api graphql -f query=<Issue の題名・本文・書き手の問い合わせ> -F owner=<o> -F name=<n> -F number=<番号>
  *     （Issue の author・bodyEditors・titleEditors から、本物と同じ形で返す。問い合わせの中身は読まない）
+ *   gh api graphql -f query=<Issue のコメントの問い合わせ（comments を含む）> -F owner=<o> -F name=<n> -F number=<番号>
+ *     （Okloom が gh issue comment で書いたコメント（書いた人は状態の viewer、既定は maintainer）と、状態の
+ *       replies（ほかの人のコメント）を、書いた時刻の順に本物と同じ形で返す）
  *   gh api repos/<o>/<r>/collaborators/<ログイン名>/permission
  *     （状態の permissions に従う。無ければ maintainer は admin、ほかは read（公開リポジトリの
  *       collaborator でない人）。値が null なら本物と同じく HTTP 404）
@@ -37,7 +40,8 @@
  *       `Closes #<番号>` の Issue を、本物と同じくベースが既定のブランチ（状態の defaultBranch、無ければ main）の
  *       ときだけ閉じる。状態の raceBeforeMerge があれば、先にベースをそこへ進める）
  *
- * 状態の issueEdits で、ほかの人が Issue の題名や本文を書き換えたことにできる（取り込んだ後の書き換えの試験）。
+ * 状態の issueEdits で、ほかの人が Issue の題名や本文、replies のコメントを書き換えたり消したりしたことにできる
+ * （取り込んだ後の書き換えの試験）。
  *
  * origin は手元の bare リポジトリ（パス）であること。状態の読み書きは、同時に動く複数のランナーから
  * 呼ばれても壊れないよう、状態の隣の <状態>.lock で 1 つずつにする。
@@ -63,7 +67,24 @@ export type FakeGhIssue = {
   /** 既定は "OPEN" */
   state?: "OPEN" | "CLOSED";
   labels: string[];
+  /** Okloom が gh issue comment で書いたコメント（書いた順） */
   comments?: string[];
+  /** comments を書いた時刻（ISO 8601。gh issue comment が足す。無い分は 2026-01-01） */
+  commentedAt?: string[];
+  /** ほかの人のコメント（返事の試験） */
+  replies?: FakeGhComment[];
+};
+
+/** ほかの人が書いた Issue のコメント */
+export type FakeGhComment = {
+  /** ノード ID。無ければ IC_reply_<並びの番号> */
+  readonly id?: string;
+  body: string;
+  /** 既定は "maintainer" */
+  readonly author?: FakeGhActor | null;
+  /** 書き換えた人（古い順） */
+  editors?: FakeGhActor[];
+  readonly createdAt: string;
 };
 
 /** PR の head に付ける偽の CI のチェック */
@@ -118,11 +139,15 @@ export type FakeGhIssueEdit = {
   readonly issue: number;
   readonly title?: string;
   readonly body?: string;
+  /** replies のコメントを書き換える（body が null なら消す） */
+  readonly reply?: { readonly id: string; readonly body: string | null };
   readonly editor: FakeGhActor;
 };
 
 export type FakeGhState = {
   issueEdits?: FakeGhIssueEdit[];
+  /** gh を使う人（Okloom のコメントの書き手）。既定は "maintainer" */
+  viewer?: string;
   /** ログイン名ごとのリポジトリへの権限。null なら、そういうユーザーはいない（HTTP 404） */
   permissions?: Record<string, "admin" | "write" | "read" | null>;
   /** 本物と同じく、ここにないラベルを Issue に付けようとすると失敗する */
@@ -233,10 +258,13 @@ function withStateLock(statePath: string, body: () => void): void {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
     }
   }
+  // 失敗の終了（process.exit）は finally を通らないので、終わるときに必ず印を消す
+  const release = (): void => rmSync(lock, { recursive: true, force: true });
+  process.on("exit", release);
   try {
     body();
   } finally {
-    rmSync(lock, { recursive: true, force: true });
+    release();
   }
 }
 
@@ -255,6 +283,38 @@ function actorJson(actor: FakeGhActor | null): unknown {
     : { __typename: actor.type, login: actor.login };
 }
 
+/** Issue のコメントを、書いた時刻の順に本物の GraphQL と同じ形で返す */
+function handleComments(state: FakeGhState, issue: FakeGhIssue): void {
+  const viewer = state.viewer ?? "maintainer";
+  const own = (issue.comments ?? []).map((body, i) => ({
+    id: `IC_okloom_${issue.number}_${i}`,
+    body,
+    createdAt: issue.commentedAt?.[i] ?? "2026-01-01T00:00:00Z",
+    author: actorJson(viewer),
+    edits: [] as unknown[],
+  }));
+  const replies = (issue.replies ?? []).map((reply, i) => ({
+    id: reply.id ?? `IC_reply_${i}`,
+    body: reply.body,
+    createdAt: reply.createdAt,
+    author: actorJson(reply.author === undefined ? "maintainer" : reply.author),
+    edits: (reply.editors ?? []).map((editor) => ({ editor: actorJson(editor) })),
+  }));
+  const nodes = [...own, ...replies]
+    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
+    .map(({ edits, ...node }) => ({
+      ...node,
+      userContentEdits: { totalCount: edits.length, nodes: edits },
+    }));
+  process.stdout.write(
+    `${JSON.stringify({
+      data: {
+        repository: { issue: { comments: { totalCount: nodes.length, nodes } } },
+      },
+    })}\n`,
+  );
+}
+
 /** gh api（graphql と collaborators の権限だけ） */
 function handleApi(state: FakeGhState, args: readonly string[]): void {
   const [endpoint, ...rest] = args;
@@ -265,8 +325,13 @@ function handleApi(state: FakeGhState, args: readonly string[]): void {
       const [key = "", ...value] = (rest[i + 1] ?? "").split("=");
       fields.set(key, value.join("="));
     }
-    if (!(fields.get("query") ?? "").includes("userContentEdits")) {
-      fail("gh api graphql は Issue の書き手の問い合わせだけに対応しています");
+    const query = fields.get("query") ?? "";
+    if (query.includes("comments(")) {
+      handleComments(state, findIssue(state, fields.get("number")));
+      return;
+    }
+    if (!query.includes("userContentEdits")) {
+      fail("gh api graphql は Issue の書き手とコメントの問い合わせだけに対応しています");
     }
     const issue = findIssue(state, fields.get("number"));
     const edits = (issue.bodyEditors ?? []).map((editor) => ({ editor: actorJson(editor) }));
@@ -527,7 +592,11 @@ function handle(statePath: string): void {
     if (one("--body-file") !== "-") {
       fail("--body-file - で本文を標準入力から渡してください");
     }
+    const at = (issue.comments ?? []).map(
+      (_, i) => issue.commentedAt?.[i] ?? "2026-01-01T00:00:00Z",
+    );
     issue.comments = [...(issue.comments ?? []), readFileSync(0, "utf8")];
+    issue.commentedAt = [...at, new Date().toISOString()];
   } else if (group === "pr" && command === "list") {
     if (one("--state") !== "open" || one("--json") !== "headRefName") {
       fail("gh pr list は --state open --json headRefName だけに対応しています");
@@ -602,6 +671,22 @@ function handle(statePath: string): void {
     if (edit.body !== undefined) {
       issue.body = edit.body;
       issue.bodyEditors = [...(issue.bodyEditors ?? []), edit.editor];
+    }
+    if (edit.reply !== undefined) {
+      const { id, body } = edit.reply;
+      const replies = issue.replies ?? [];
+      const index = replies.findIndex((reply, i) => (reply.id ?? `IC_reply_${i}`) === id);
+      const target = replies[index];
+      if (target === undefined) fail(`書き換えるコメントがありません: ${id}`);
+      if (body === null) {
+        // 消しても、ほかのコメントの既定の ID が変わらないように、ID を書いて残す
+        issue.replies = replies.flatMap((reply, i) =>
+          i === index ? [] : [{ ...reply, id: reply.id ?? `IC_reply_${i}` }],
+        );
+      } else {
+        target.body = body;
+        target.editors = [...(target.editors ?? []), edit.editor];
+      }
     }
   }
   writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);

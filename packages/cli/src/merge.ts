@@ -49,7 +49,7 @@ import type {
   MergeStatus,
 } from "./records.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
-import { readIssueEdit } from "./trust.ts";
+import { type AnswerRef, readIssueEdit } from "./trust.ts";
 
 const REMOTE = "origin";
 /** マージの順番の印。git の共通ディレクトリの下の okloom/ に置く */
@@ -356,6 +356,8 @@ export type AutoMergeOptions = {
   readonly issueNumber: number;
   /** 取り込んだときの Issue の題名と本文の指紋（trust.ts の issueDigest） */
   readonly issueDigest: string;
+  /** 障害の Issue の質問への答えに使ったコメント（decisions.md「M6 #201」）。なければ空 */
+  readonly issueAnswers: readonly AnswerRef[];
   /** PR の URL */
   readonly pullRequest: string;
   readonly runDir: string;
@@ -557,7 +559,12 @@ async function mergeRounds(
           git(["diff", "--numstat", "-z", "--no-renames", base, commit], worktree),
         ),
         issueLabels: labels,
-        issueEdit: readIssueEdit(github, options.issueNumber, options.issueDigest),
+        issueEdit: readIssueEdit(
+          github,
+          options.issueNumber,
+          options.issueDigest,
+          options.issueAnswers,
+        ),
         e2e,
         modes: config.modes,
         profile: config.profile,
@@ -621,11 +628,18 @@ async function mergeRounds(
         }
         if (step.kind === "merge" && remoteHead(options.baseBranch, worktree) === base) {
           // CI を待つ間に Issue が書き換えられていないか、マージの直前にもう一度確かめる（M2 #58）
-          const edit = readIssueEdit(github, options.issueNumber, options.issueDigest);
+          const edit = readIssueEdit(
+            github,
+            options.issueNumber,
+            options.issueDigest,
+            options.issueAnswers,
+          );
           if (edit !== null) {
             record({ base, commit, gate: gateSummary, approval, outcome: "escalated" });
             return handOff(
-              "マージの直前に読み直すと、取り込んだ後に Issue の題名か本文が変わっていました（issue_edited）",
+              edit.answers === undefined
+                ? "マージの直前に読み直すと、取り込んだ後に Issue の題名か本文が変わっていました（issue_edited）"
+                : "マージの直前に読み直すと、取り込んだ後に Issue の題名か本文、または答えに使ったコメントが変わっていました（issue_edited）",
               edit.untrusted.map((line) => `- ${line}`).join("\n"),
               lockWaitMs,
             );
