@@ -1036,6 +1036,15 @@ M5 #179 の照合は、パスの波かっこ（`{...}`）を「何にでもな�
 | 採点の `unchanged`（調べて見つかったこと） | 変えない。評価役の判定で人に回った回も、作業役のコミットの差分で確かめる。効き目は、点数に加えて結末の変化（solved → escalated、`okloom failures --eval` の `grading.unexpected_solve` の減り）と費用で `docs/trials/` に書く（2026-12-13、satoh-y-0323 が選んだ） | `unchanged` は結末に関係なく作業役のコミットで確かめるので、評価役の判定で人に回しても、作業役が変えたファイルが残る回は checks_failed になる。この Issue で直すのは「誤って自動マージに進む」ことで、それは結末で測れる。同じ変更の中で物差しを緩めると、効き目が水増しに見える |
 | 確かめ方 | `run.e2e.test.ts` で、偽の claude の評価役が needs_human を示したら作業役をもう一度起動せずに人に回り、コメント・ラベル・`run.json`・`evaluation.json` に残ること、PR を作らないことを確かめる。直せば通る不合格がやり直しに回ることは、いまの「3 回不合格」のテストが確かめる。`evaluator.test.ts`・`report.test.ts`・`failure-causes.test.ts` で、判定の形・プロンプト・文章・分類を確かめる。本物の claude で、いまの main と `okloom compare`（shelf-py の 5 件 × 5 回）で比べた。旧 15/25 → 新 24/25（p = 0.002、回帰なし）、1 回あたりの費用 $1.44 → $0.83。人に回るべき 3 件は新では 15 回とも作業役がコミットせずに止まり、評価役の needs_human の道は本物の claude では通らなかった（`docs/trials/m5-188.md`） | Issue の完了条件 |
 
+## 2026-12-13（#195 通し試験でつまずいたところを README とサンプルに書き足す）
+
+npm に公開した 0.1.0 で README の手順を新しいリポジトリで最初から試したとき（Windows と macOS）に、コードの不具合ではないが README に書いていないためにつまずいたところを直す。`okloom init` のコードの直しは #194。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| サンプルの改行の決まり | `examples/web-ts`・`examples/cli-py`・`examples/shelf-py` のそれぞれの `.gitattributes` に `* text=auto eol=lf` を置く（ルートの `.gitattributes` と同じ）。cli-py と shelf-py の、CRLF のまま保つ入力のファイルの `-text` は残す。M3 #96・M5 #170 の試験の手順で、写したリポジトリに手で足していた LF の指定は、これからは要らない | サンプルは独立したプロジェクトとして扱う（`CLAUDE.md` のリポジトリの地図）が、改行の決まりをルートに頼っていた。単独のリポジトリに写して Windows（`core.autocrlf=true`）で取り出すと CRLF になり、Biome の整形の確かめとゴールデンテストが落ちる |
+| README に書くこと | 英語と日本語の両方に、(1) `--baseline` を使うと check に `okloom baseline` が入り、check を動かすところ（CI を含む）にも okloom が要ること（`npm install -g okloom` か、差分テストとして扱われる `npx --yes okloom baseline`）、(2) `--project-layer` の PR をマージした後、手元の `.okloom/` の生成物を `git stash push --include-untracked` で退けてから取り込むこと、(3) 画面のないマシン（SSH・スケジューラー）では `claude setup-token` の `CLAUDE_CODE_OAUTH_TOKEN`（または `ANTHROPIC_API_KEY`）を使うこと、を書く。(3) は Claude Code の公式の説明（Authentication・Troubleshoot installation and login）に沿い、出典を添える | どれも README の手順だけでは止まり、利用者が手で調べることになった。(3) の認証は Okloom の外の仕組みなので、推測で書かず公式の説明に従う |
+
 ## 未決（次に決めること）
 
 - 構成図（architecture.png）に、上の「検証の仕組みの追加」を描き足すか（いまは architecture.md の本文だけにある）

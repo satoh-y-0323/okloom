@@ -31,7 +31,7 @@ Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転�
 - 版番号を上げるときは、`packages/cli/package.json` と `plugin/.claude-plugin/plugin.json` の両方を変える。食い違うと `npm run check` が止まる。公開は `v0.1.0` の形のタグの push で `.github/workflows/release.yml` がする（手順は `docs/release.md`）。`npm run release-check` で公開の前の確かめだけを動かせる
 - プラグインを変えたら `claude plugin validate .` と `claude plugin validate ./plugin` で書式を確かめる
 - テストは `*.test.ts` に書き、Node が型を取り除いてそのまま実行する。そのため TypeScript は型を消すだけで動く書き方に限る（`enum`、`namespace` などは使わない。`tsconfig.json` の `erasableSyntaxOnly` で検出される）
-- 改行コードは LF（`.gitattributes`）。Markdown は Biome の整形対象外
+- 改行コードは LF（ルートの `.gitattributes`。サンプルアプリは単独のリポジトリに写しても同じになるよう、`examples/*/.gitattributes` にも書く）。Markdown は Biome の整形対象外
 - CI（`.github/workflows/ci.yml`）が PR と main への push で `npm run check` を回す（Node の最低版と v26 系を Ubuntu で、v26 系を Windows と macOS で）。サンプルアプリ 3 つの check と E2E も、別のジョブで Ubuntu で回す。Actions はコミット ID で固定し、版をコメントで添える
 - 依存関係：Dependabot（`.github/dependabot.yml`）が脆弱性の修正 PR をすぐ作り、通常の更新は公開から 7 日待って PR にする。`.github/workflows/audit.yml` が PR・main への push・毎日、`npm audit`（ルートと `examples/web-ts`）と `uv audit`（`examples/cli-py` と `examples/shelf-py`）を回し、既知の脆弱性が 1 件でもあれば失敗する。依存を足すときは、なぜ自前で書かずに入れるのかを PR に書く
 
