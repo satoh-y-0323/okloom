@@ -13,6 +13,7 @@ import {
   DEFAULT_SECRET_ALLOW,
   DEFAULT_SECRET_PATHS,
   e2eTestsJudged,
+  expandBraces,
   isBaselineCommand,
   isE2eTestPath,
   isEvidencePath,
@@ -684,6 +685,59 @@ test("matchSecretPath：tree（ディレクトリとその下を読む）は、�
   // 1 つの区切りのファイル名のパターンは、名指ししたときだけ
   assert.equal(matchSecretPath(defaultSecrets, "/home/u/proj", "tree"), null);
   assert.equal(matchSecretPath(defaultSecrets, ".", "tree"), null);
+});
+
+test("expandBraces：bash と同じに、区切りのある波かっこだけを展開する", () => {
+  const cases: [string, string[]][] = [
+    ["a.{pem,txt}", ["a.pem", "a.txt"]],
+    ["id_rsa{,.pub}", ["id_rsa", "id_rsa.pub"]],
+    ["{a,b}{c,d}", ["ac", "ad", "bc", "bd"]],
+    ["x{a,{b,c}}y", ["xay", "xby", "xcy"]],
+    ["{a}{b,c}", ["{a}b", "{a}c"]],
+    ["f{1..3}", ["f1", "f2", "f3"]],
+    ["f{3..1}", ["f3", "f2", "f1"]],
+    ["f{01..10..4}", ["f01", "f05", "f09"]],
+    ["{a..c}.key", ["a.key", "b.key", "c.key"]],
+    // 区切りのない波かっこ・閉じない波かっこ・変数は展開しない
+    ["{title}", ["{title}"]],
+    ["{}", ["{}"]],
+    ["{a.b}", ["{a.b}"]],
+    ["a{b,c", ["a{b,c"]],
+    ["${HOME}/{x,y}", ["${HOME}/x", "${HOME}/y"]],
+    ["{1..2..}", ["{1..2..}"]],
+  ];
+  for (const [word, expected] of cases) assert.deepEqual(expandBraces(word), expected, word);
+  // 上限を超える展開は、展開する波かっこを `*` にした 1 つの語にする
+  assert.deepEqual(expandBraces("x{1..100000}.pem"), ["x*.pem"]);
+  assert.deepEqual(expandBraces("{a,b}{1..20}{1..20}"), ["***"]);
+});
+
+test("matchSecretPath：区切りのない波かっこは文字として、区切りのある波かっこは展開して照らす", () => {
+  // 文言の差し込み（M5 #170 の誤検出）は秘密らしいファイルに当たらない
+  for (const word of ["{title}", "{count}", "msg-{count}.txt", "{a}", "{}"]) {
+    assert.equal(matchSecretPath(defaultSecrets, word), null, word);
+  }
+  assert.equal(matchSecretPath(defaultSecrets, "README.md"), null);
+  // 展開したどれかが当たれば当てる
+  assert.equal(matchSecretPath(defaultSecrets, "a.{pem,txt}"), "*.pem");
+  assert.equal(matchSecretPath(defaultSecrets, "/home/u/.ssh/id_rsa{,.pub}"), "id_rsa*");
+  assert.equal(matchSecretPath(defaultSecrets, "~/.ssh/id_rsa{,.pub}"), "id_rsa*");
+  assert.equal(matchSecretPath(defaultSecrets, "proj/{src,.env}"), ".env");
+  assert.equal(matchSecretPath(defaultSecrets, "{.env,README.md}"), ".env");
+  assert.equal(matchSecretPath(defaultSecrets, "certs/k{1..3}.key"), "*.key");
+  // 展開したものがすべて許すもの・秘密でないものなら当てない
+  assert.equal(matchSecretPath(defaultSecrets, ".env.{example,sample}"), null);
+  assert.equal(matchSecretPath(defaultSecrets, "deploy.{pub,txt}"), null);
+  assert.equal(matchSecretPath(defaultSecrets, "src/*.{ts,tsx}"), null);
+  // 許すものと秘密を並べたら、秘密の側で当てる
+  assert.equal(matchSecretPath(defaultSecrets, ".env{.example,}"), ".env");
+  // 上限を超える展開は、何にでもなりうるとして当たりうる側に倒す
+  assert.equal(matchSecretPath(defaultSecrets, "x{1..100000}.pem"), "*.pem");
+  // パターンの波かっこも展開する
+  const custom = { paths: ["*.{secret,token}"], allow: ["{public,demo}.token"] };
+  assert.equal(matchSecretPath(custom, "conf/app.token"), "*.{secret,token}");
+  assert.equal(matchSecretPath(custom, "conf/demo.token"), null);
+  assert.equal(matchSecretPath(custom, "conf/{x}.txt"), null);
 });
 
 test("secretPathCandidates と isSecretSafeCommand", () => {
