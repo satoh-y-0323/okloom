@@ -25,12 +25,14 @@ export const TRUSTED_PERMISSIONS: ReadonlySet<Permission> = new Set(["admin", "w
 
 /**
  * Okloom が読む入力と、その書き手。書き手は全員が書き込み権限を持つときだけ受け付ける。
- * コメントと PR のレビューは M2 では読まない。読むときもこの規則で受け付ける
+ * コメントは、障害の Issue の返事待ち（decisions.md「M6 #201」）でだけ読む。PR のレビューは見落としの候補
+ * （misses.ts）でだけ読む。どちらもこの規則で受け付ける
  */
 export const INPUT_KINDS = {
   issue_title: "Issue の題名（作った人と、題名を変えた人）",
   issue_body: "Issue の本文（作った人と、本文を書き換えた人）",
-  issue_comment: "Issue と PR のコメント（書いた人と、書き換えた人）。M2 では読まない",
+  issue_comment:
+    "Issue のコメント（書いた人と、書き換えた人）。障害の Issue の返事待ちのときだけ読む（M6 #201）",
   pull_request_review: "PR のレビュー（書いた人と、書き換えた人）。M2 では読まない",
 } as const;
 export type InputKind = keyof typeof INPUT_KINDS;
@@ -171,6 +173,60 @@ export function judgeIssue(
   return { accepted: rejected.length === 0, rejected };
 }
 
+/** Issue のコメント 1 件と、その書き手（GitHub から読んだもの） */
+export type IssueComment = {
+  /** GitHub のノード ID。取り込んだ後に書き換え・削除されたかを比べるときに使う */
+  readonly id: string;
+  readonly body: string;
+  /** 書いた時刻（ISO 8601） */
+  readonly createdAt: string;
+  readonly author: Writer | null;
+  /** コメントを書き換えた人（GitHub の userContentEdits。作った人を含むことがある） */
+  readonly editors: readonly Writer[];
+  /** 書き換えの履歴をすべて読めたか */
+  readonly complete: boolean;
+};
+
+/** Issue のコメントの一覧。complete が false なら、コメントが多すぎて全部は読めていない */
+export type IssueComments = {
+  readonly comments: readonly IssueComment[];
+  readonly complete: boolean;
+};
+
+/** コメントの書き手全員（権限を読む相手） */
+export function commentWriters(comment: IssueComment): Writer[] {
+  return [...(comment.author === null ? [] : [comment.author]), ...comment.editors];
+}
+
+/**
+ * コメントを受け付けるか。書いた人と書き換えた人の全員に書き込み権限があるときだけ受け付ける。GitHub は最後の
+ * 本文しか見せないので、権限のない人が 1 度でも書き換えたコメントは丸ごと使わない（decisions.md「M6 #201」）
+ */
+export function judgeComment(
+  comment: IssueComment,
+  permissions: ReadonlyMap<string, Permission>,
+): TrustDecision {
+  return judgeInput({
+    kind: "issue_comment",
+    writers: commentWriters(comment),
+    complete: comment.complete,
+    permissions,
+  });
+}
+
+/** コメントの本文の指紋。取り込んだ後に答えのコメントが書き換えられたかを比べる */
+export function commentDigest(body: string): string {
+  return createHash("sha256").update(body).digest("hex");
+}
+
+/** 答えとして使ったコメント（障害の Issue の返事待ち。decisions.md「M6 #201」） */
+export type AnswerRef = {
+  /** コメントのノード ID */
+  readonly id: string;
+  /** 使ったときの本文の指紋（commentDigest） */
+  readonly digest: string;
+};
+
 /** Issue の書き手全員（権限を読む相手） */
 export function issueWriters(issue: IssueContent): Writer[] {
   return [
@@ -217,6 +273,7 @@ ${formatRejected(rejected)
 /** 権限と Issue を読む相手（github.ts の GitHub。テストでは差し替える） */
 export type TrustReader = {
   issueContent(issue: number): IssueContent;
+  issueComments(issue: number): IssueComments;
   permissionOf(login: string): Permission;
 };
 
@@ -232,24 +289,50 @@ export function readPermissions(
   return cache;
 }
 
-/** 取り込んだ後に Issue の題名か本文が変わったか。変わっていなければ null */
+/** 取り込んだ後に Issue の題名か本文か、答えに使ったコメントが変わったか。変わっていなければ null */
 export type IssueEdit = {
   /** 書き込み権限のない書き手（いなければ空） */
   readonly untrusted: readonly string[];
+  /** 答えに使ったコメントのうち、書き換えられたか消されたものの数（障害の Issue の返事待ち。M6 #201） */
+  readonly answers?: number;
 };
 
 /**
  * Issue を読み直し、取り込んだときの指紋（issueDigest）と比べる。変わっていれば、いまの書き手を
- * 権限で判定し直した結果を返す。作業役と評価役に渡したのは取り込んだときの内容のままなので、
+ * 権限で判定し直した結果を返す。答えに使ったコメント（answers）があれば、それも読み直し、書き換えられたか
+ * 消されたかを確かめる。作業役と評価役に渡したのは取り込んだときの内容のままなので、
  * 変わった内容は使わず、承認判定で人に回す（approval.ts の issue_edited）
  */
 export function readIssueEdit(
   reader: TrustReader,
   issueNumber: number,
   digest: string,
+  answers: readonly AnswerRef[] = [],
 ): IssueEdit | null {
   const current = reader.issueContent(issueNumber);
-  if (issueDigest(current) === digest) return null;
-  const decision = judgeIssue(current, readPermissions(reader, issueWriters(current)));
-  return { untrusted: formatRejected(decision.rejected) };
+  const untrusted: string[] = [];
+  let edited = false;
+  if (issueDigest(current) !== digest) {
+    edited = true;
+    const decision = judgeIssue(current, readPermissions(reader, issueWriters(current)));
+    untrusted.push(...formatRejected(decision.rejected));
+  }
+  let changedAnswers = 0;
+  if (answers.length > 0) {
+    const comments = reader.issueComments(issueNumber).comments;
+    for (const answer of answers) {
+      const comment = comments.find((c) => c.id === answer.id);
+      if (comment !== undefined && commentDigest(comment.body) === answer.digest) continue;
+      changedAnswers++;
+      if (comment !== undefined) {
+        const decision = judgeComment(comment, readPermissions(reader, commentWriters(comment)));
+        untrusted.push(...formatRejected(decision.rejected));
+      }
+    }
+  }
+  if (!edited && changedAnswers === 0) return null;
+  return {
+    untrusted: [...new Set(untrusted)],
+    ...(changedAnswers > 0 ? { answers: changedAnswers } : {}),
+  };
 }

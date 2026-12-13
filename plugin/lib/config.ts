@@ -155,6 +155,12 @@ export type IncidentSeverity = (typeof INCIDENT_SEVERITIES)[number];
 /** 重大度のラベルがどれも付いていないときの重大度の既定値 */
 export const DEFAULT_INCIDENT_SEVERITY: IncidentSeverity = "medium";
 
+/** 足りない情報を聞いた後に答えを待つ日数の既定値（docs/decisions.md「M6 #201」） */
+export const DEFAULT_INCIDENT_ANSWER_WAIT_DAYS = 14;
+
+/** 足りない情報を聞くコメントの回数の上限の既定値（最初の質問と聞き直し 2 回） */
+export const DEFAULT_INCIDENT_MAX_QUESTIONS = 3;
+
 /** 障害の Issue の扱い。取り込みの規則（issueLabels・書き込み権限）は、ほかの Issue と同じ。 */
 export type IncidentSettings = {
   /** 障害として扱う Issue のラベル。どれか 1 つが付いていれば障害の Issue。 */
@@ -168,6 +174,16 @@ export type IncidentSettings = {
    * 引用しない決まったコメントで人に回す（docs/decisions.md「M6 #199」）。書かなければ空
    */
   readonly securityLabels: readonly string[];
+  /**
+   * 足りない情報を聞いた後に、答えを待つ日数（docs/decisions.md「M6 #201」）。最後の質問から数え、超えても
+   * 必須項目がそろわなければ人に回す。書かなければ DEFAULT_INCIDENT_ANSWER_WAIT_DAYS
+   */
+  readonly answerWaitDays: number;
+  /**
+   * 足りない情報を聞くコメントの回数の上限（最初の質問と聞き直しを合わせた数）。上限まで聞いてもそろわなければ
+   * 人に回す。書かなければ DEFAULT_INCIDENT_MAX_QUESTIONS
+   */
+  readonly maxQuestions: number;
 };
 
 /**
@@ -226,7 +242,14 @@ const KNOWN_KEYS = [
   "incident",
 ];
 
-const INCIDENT_KEYS = ["labels", "severityLabels", "defaultSeverity", "securityLabels"];
+const INCIDENT_KEYS = [
+  "labels",
+  "severityLabels",
+  "defaultSeverity",
+  "securityLabels",
+  "answerWaitDays",
+  "maxQuestions",
+];
 
 const SECRETS_KEYS = ["add", "allow"];
 
@@ -424,6 +447,8 @@ function incidentOf(value: unknown, problems: string[]): IncidentSettings {
     severityLabels,
     defaultSeverity: DEFAULT_INCIDENT_SEVERITY,
     securityLabels: [] as string[],
+    answerWaitDays: DEFAULT_INCIDENT_ANSWER_WAIT_DAYS,
+    maxQuestions: DEFAULT_INCIDENT_MAX_QUESTIONS,
   };
   if (!isRecord(value)) {
     problems.push('incident: オブジェクトにしてください（例: { "labels": ["incident"] }）');
@@ -467,6 +492,14 @@ function incidentOf(value: unknown, problems: string[]): IncidentSettings {
     required: false,
     nonEmpty: false,
   });
+  if (value.answerWaitDays !== undefined) {
+    const days = positiveNumber(value.answerWaitDays, "incident.answerWaitDays", problems);
+    if (days !== undefined) settings.answerWaitDays = days;
+  }
+  if (value.maxQuestions !== undefined) {
+    const max = positiveInteger(value.maxQuestions, "incident.maxQuestions", problems);
+    if (max !== undefined) settings.maxQuestions = max;
+  }
   return settings;
 }
 

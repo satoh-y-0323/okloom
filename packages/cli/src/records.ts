@@ -426,6 +426,11 @@ export type IncidentRecord = {
   readonly severity: IncidentSeverity;
   /** 重大度を決めたラベル。空なら設定の既定値（incident.defaultSeverity） */
   readonly severityLabels: readonly string[];
+  /**
+   * 足りない情報の質問への答えに使ったコメント（ノード ID と本文の指紋。decisions.md「M6 #201」）。取り込んだ後に
+   * 書き換えられたか消されたら、承認判定で人に回す。答えを使わなかったときと、記録の前の run.json では空
+   */
+  readonly answers: readonly { readonly id: string; readonly digest: string }[];
 };
 
 /** 評価セットの採点の 1 回（eval.ts） */
@@ -901,6 +906,16 @@ function incidentOf(value: unknown, path: string): IncidentRecord {
     labels,
     severity: oneOf(o, "severity", path, INCIDENT_SEVERITIES),
     severityLabels: stringsAt(o, "severityLabels", path),
+    answers:
+      o.answers === undefined
+        ? []
+        : arrayAt(o, "answers", path).map((item, i) => {
+            const a = objectAt(item, `${path}.answers[${i}]`);
+            return {
+              id: stringAt(a, "id", `${path}.answers[${i}]`),
+              digest: stringAt(a, "digest", `${path}.answers[${i}]`),
+            };
+          }),
   };
 }
 
