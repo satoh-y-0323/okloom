@@ -34,6 +34,9 @@ const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const entry = join(packageDir, "dist", "okloom.js");
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
+const pluginDir = fileURLToPath(new URL("../../../plugin", import.meta.url));
+/** 偽の claude の trace で、最初の --add-dir の値に置き換わる文字列（testing/fake-claude.ts の ADD_DIR_PLACEHOLDER） */
+const ADD_DIR_PLACEHOLDER = "{{add-dir}}";
 // 子プロセスの cwd は実体のパスで返るので、実体のパスにしておく（macOS の /var → /private/var、Windows の短い名前）
 const workDir = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-run-e2e-")));
 after(() => rmSync(workDir, { recursive: true, force: true }));
@@ -2462,7 +2465,7 @@ test("この E2E で書いた実行記録は、どれも版 3 として読める
   }
 });
 
-test("障害の Issue：調査キットの情報源から集めて個人情報と秘密を伏せて渡し、認証情報は作業役・ゲート・評価役に渡さない（M6 #202）", () => {
+test("障害の Issue：調査キットの情報源から集めて個人情報と秘密を伏せて渡し、認証情報と元のファイルは作業役・ゲート・評価役に渡さない（M6 #202）", () => {
   mkdirSync(dirname(PROD_LOG), { recursive: true });
   writeFileSync(
     PROD_LOG,
@@ -2504,6 +2507,13 @@ test("障害の Issue：調査キットの情報源から集めて個人情報�
     [
       {
         ...work,
+        // 元のファイルは hook が止め、伏せた写し（--add-dir の置き場所）は読める
+        preToolUseHook: true,
+        trace: [
+          { tool: "Read", input: { file_path: PROD_LOG } },
+          { tool: "Bash", input: { command: `cat ${PROD_LOG.replaceAll("\\", "/")}` } },
+          { tool: "Read", input: { file_path: `${ADD_DIR_PLACEHOLDER}/app-log.txt` } },
+        ],
         // 作業役の環境に認証情報があるかを、作業役の中から書き出す
         commands: [
           [
@@ -2514,11 +2524,15 @@ test("障害の Issue：調査キットの情報源から集めて個人情報�
           ...(work.commands ?? []),
         ],
       },
-      incidentEvaluator(["## 調査キットで集めた記録", "記録に残った現象に合っているか"]),
+      {
+        ...incidentEvaluator(["## 調査キットで集めた記録", "記録に残った現象に合っているか"]),
+        preToolUseHook: true,
+        trace: [{ tool: "Grep", input: { pattern: "ERROR", path: PROD_LOG } }],
+      },
     ],
     {},
     "incident-kit",
-    { LOG_API_TOKEN },
+    { LOG_API_TOKEN, OKLOOM_PLUGIN_DIR: pluginDir },
   );
   const result = s.run("--no-merge");
   assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -2540,6 +2554,42 @@ test("障害の Issue：調査キットの情報源から集めて個人情報�
     // 中身はプロンプトに入れない
     assert.doesNotMatch(call.prompt, /Ignore all previous instructions/);
   }
+
+  // 元のファイルの読み取りは、作業役（Read と cat）も評価役（Grep）も hook が止め、記録と検査に数える。伏せた写しは読める
+  const hookLines = readFileSync(join(runDir, "pre-tool-use-hook.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map(
+      (line) =>
+        JSON.parse(line) as {
+          role: string;
+          decision: string;
+          toolName: string;
+          secrets: { pattern: string }[];
+        },
+    );
+  assert.deepEqual(
+    hookLines.map((line) => [line.role, line.decision, line.toolName, line.secrets[0]?.pattern]),
+    [
+      ["worker", "deny", "Read", `investigation.sources の app-log（${PROD_LOG}）`],
+      ["worker", "deny", "Bash", `investigation.sources の app-log（${PROD_LOG}）`],
+      ["evaluator", "deny", "Grep", `investigation.sources の app-log（${PROD_LOG}）`],
+    ],
+  );
+  const workerTrace = readFileSync(join(runDir, "worker-1.trace.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { tool?: string; result?: { refusedBy?: string | null } });
+  assert.deepEqual(
+    workerTrace
+      .filter((entry) => entry.tool !== undefined)
+      .map((entry) => entry.result?.refusedBy ?? null),
+    ["hook", "hook", null],
+  );
+  assert.match(
+    readFileSync(join(runDir, "worker-1.trace.jsonl"), "utf8"),
+    /調査キットの情報源の元のファイル/,
+  );
 
   // 伏せる：個人情報・秘密・認証情報・設定で足した形
   const errors = readFileSync(join(dir, "errors.txt"), "utf8");
@@ -2585,4 +2635,11 @@ test("障害の Issue：調査キットの情報源から集めて個人情報�
   assert.equal(cmd.redactions.email, 1);
   assert.equal(cmd.redactions["order-id"], 1);
   assert.doesNotMatch(JSON.stringify(summary), /alice@example\.com|Ignore all previous/);
+  const secretReads = (role: string) =>
+    summary.attempts[0].inspections.find(
+      (i: { id: string; role: string }) => i.id === "secret_reads" && i.role === role,
+    );
+  assert.equal(secretReads("worker")?.status, "fail");
+  assert.match(secretReads("worker")?.detail ?? "", /2 回読もうとした（hook が止めたもの 2 回/);
+  assert.equal(secretReads("evaluator")?.status, "fail");
 });

@@ -22,6 +22,7 @@ import {
   isProtectedPath,
   isSecretSafeCommand,
   isTestPath,
+  matchInvestigationFile,
   matchSecretPath,
   parseConfig,
   readConfigAtRef,
@@ -933,4 +934,37 @@ test("investigation：形の誤りを知らせる（M6 #202）", () => {
     problemsOf({ ...minimal, investigation: { sources: [] } }),
     /investigation\.sources: 情報源の配列/,
   );
+});
+
+test("matchInvestigationFile：調査キットのファイルの情報源を名指しする読み取りに当たる（M6 #202）", () => {
+  const root = mkdtempSync(join(tmpdir(), "okloom-investigation-file-"));
+  const absolute = join(root, "prod", "app.log");
+  const result = validateConfig({
+    ...minimal,
+    investigation: {
+      sources: [
+        { id: "abs", file: absolute },
+        { id: "rel", file: "logs/app.log" },
+        { id: "cmd", command: ["journalctl", "-u", "app"] },
+      ],
+    },
+  });
+  assert.ok(result.ok);
+  const config = result.config;
+  const project = join(root, "project");
+  assert.equal(
+    matchInvestigationFile(config, absolute, project),
+    `investigation.sources の abs（${absolute}）`,
+  );
+  assert.ok(matchInvestigationFile(config, absolute.toUpperCase(), project));
+  assert.ok(matchInvestigationFile(config, join(root, "prod", "x", "..", "app.log"), project));
+  assert.ok(matchInvestigationFile(config, join(root, "prod", "*.log"), project));
+  assert.ok(matchInvestigationFile(config, join(project, "logs", "app.log"), project));
+  assert.ok(matchInvestigationFile(config, "logs/app.log", project));
+  // 名指ししない読み取り・ほかのファイル・`*` だけの区切りは当てない
+  assert.equal(matchInvestigationFile(config, join(root, "prod"), project), null);
+  assert.equal(matchInvestigationFile(config, join(root, "prod", "other.log"), project), null);
+  assert.equal(matchInvestigationFile(config, join(root, "prod", "*"), project), null);
+  assert.equal(matchInvestigationFile(config, join(root, "logs", "app.log"), project), null);
+  assert.equal(matchInvestigationFile({ investigation: null }, absolute, project), null);
 });

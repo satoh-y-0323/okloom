@@ -6,6 +6,8 @@
 // 食い違いは scripts/shared-files.test.ts が検出する。直すときは正本を直して写す。
 
 import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
 
 /** リポジトリのルートから見た、プロジェクトのディレクトリの中の設定ファイルの場所。 */
 export const CONFIG_FILE = ".okloom/config.json";
@@ -1554,6 +1556,51 @@ export function matchSecretPath(
     );
     if (literal && secrets.allow.some((pattern) => matches(segments, pattern, "file"))) continue;
     return hit;
+  }
+  return null;
+}
+
+/**
+ * 調査キットのファイルの情報源（設定の investigation.sources の file）のうち、path が名指しするもの
+ * （decisions.md「M6 #202」）。元のファイルには伏せる前の個人情報と秘密があるので、作業役と評価役には読ませず、
+ * 伏せた写し（実行記録の investigation/）だけを読ませる。当たれば `investigation.sources の <id>（<file>）` を、
+ * 当たらなければ null を返す。相対パスは projectRoot（worktree の中のプロジェクトのディレクトリ）から解決し、
+ * 情報源のパスは実体（リンク・短い名前）の形でも照らす。大文字小文字・区切り・`..` の違いは問わない。
+ * グロブは当たりうるなら当たったとする（`*` だけの区切りは名指ししていないので当てない）。ディレクトリ全体の
+ * 読み取り（Grep のディレクトリなど）は名指ししていないので当てない（秘密らしいファイルと同じ）
+ */
+export function matchInvestigationFile(
+  config: Pick<OkloomConfig, "investigation">,
+  path: string,
+  projectRoot: string,
+): string | null {
+  const settings = config.investigation;
+  if (settings === null) return null;
+  const files = settings.sources.flatMap((source) =>
+    source.kind === "file" ? [{ id: source.id, file: source.file }] : [],
+  );
+  if (files.length === 0) return null;
+  const absolute = (p: string): string =>
+    isAbsolute(p) || /^[A-Za-z]:[\\/]/.test(p) ? p : resolve(projectRoot, p);
+  const real = (p: string): string => {
+    try {
+      return realpathSync.native(p);
+    } catch {
+      return p;
+    }
+  };
+  const targets = expandBraces(path).map((form) => secretSegments(absolute(form)));
+  for (const { id, file } of files) {
+    const source = absolute(file);
+    for (const form of new Set([source, real(source)])) {
+      const parts = secretSegments(form);
+      const hit = targets.some(
+        (target) =>
+          target.length === parts.length &&
+          target.every((segment, k) => secretSegmentMatches(segment, parts[k] as string)),
+      );
+      if (hit) return `investigation.sources の ${id}（${file}）`;
+    }
   }
   return null;
 }

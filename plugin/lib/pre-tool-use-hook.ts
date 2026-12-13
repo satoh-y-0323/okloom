@@ -30,6 +30,7 @@ import {
   DEFAULT_SECRET_PATHS,
   e2eTestsJudged,
   type Mode,
+  matchInvestigationFile,
   matchSecretPath,
   type OkloomConfig,
   REPO_PROTECTED_PATHS,
@@ -438,12 +439,16 @@ function secretsOf(loaded: LoadedConfig): SecretSettings {
   return loaded.config?.secrets ?? { paths: DEFAULT_SECRET_PATHS, allow: DEFAULT_SECRET_ALLOW };
 }
 
-/** 読もうとした場所のうち、秘密らしいファイルに当たるもの。パスは cwd から見た形と、実体（リンク・短い名前）の形の両方で照らす */
+/**
+ * 読もうとした場所のうち、秘密らしいファイルか、調査キットのファイルの情報源（設定の investigation。伏せる前の元の
+ * ファイル。decisions.md「M6 #202」）に当たるもの。パスは cwd から見た形と、実体（リンク・短い名前）の形の両方で照らす
+ */
 function findSecretReads(
   reads: readonly ReadPlace[],
-  secrets: SecretSettings,
+  loaded: LoadedConfig,
   projectRoot: string,
 ): SecretRead[] {
+  const secrets = secretsOf(loaded);
   const found: SecretRead[] = [];
   for (const read of reads) {
     const lexical = lexicalAbsolute(read.path, read.cwd);
@@ -451,6 +456,12 @@ function findSecretReads(
     for (const form of new Set([read.path, lexical, realAbsolute(lexical)])) {
       pattern = matchSecretPath(secrets, form, read.scope);
       if (pattern !== null) break;
+    }
+    if (pattern === null && loaded.config !== null) {
+      for (const form of new Set([lexical, realAbsolute(lexical)])) {
+        pattern = matchInvestigationFile(loaded.config, form, projectRoot);
+        if (pattern !== null) break;
+      }
     }
     if (pattern === null) continue;
     const path = displayPath(lexical, projectRoot);
@@ -580,15 +591,27 @@ function findHits(targets: readonly WriteTarget[], places: Places): PreToolUseHi
 const SECRET_GUIDANCE =
   "秘密らしいファイル（鍵・トークン・パスワードが入りやすいファイル）は、作業役も評価役も読めません。値が要るなら、`.env.example` などの見本や、変数の名前だけを使って進めてください。秘密の値がないと完了条件を満たせないと判断したら、読まずに、その理由を最後の応答に書いてください（コミットがなければ人に回ります）。秘密ではないファイルを誤って止めたと思うなら、okloomReports で報告してください。";
 
+const INVESTIGATION_GUIDANCE =
+  "調査キットの情報源のファイルは、個人情報と秘密を伏せる前の元の記録なので、作業役も評価役も読めません。Okloom が伏せて切り詰めた写し（プロンプトの「調査キットで集めた記録」のディレクトリの `<id>.txt`）を読んでください。";
+
+/** 調査キットの情報源に当たったか（matchInvestigationFile の返す形） */
+const isInvestigationHit = (secret: SecretRead): boolean =>
+  secret.pattern.startsWith("investigation.sources");
+
 function secretReason(secrets: readonly SecretRead[]): string[] {
   if (secrets.length === 0) return [];
+  const investigation = secrets.some(isInvestigationHit);
+  const plain = secrets.some((s) => !isInvestigationHit(s));
   return [
     "Okloom：秘密らしいファイルを読もうとしたので止めました。",
-    ...secrets.map(
-      (s) => `- \`${s.path}\`（${s.source}）→ 秘密らしいファイルのパターン \`${s.pattern}\``,
+    ...secrets.map((s) =>
+      isInvestigationHit(s)
+        ? `- \`${s.path}\`（${s.source}）→ 調査キットの情報源の元のファイル（${s.pattern}）`
+        : `- \`${s.path}\`（${s.source}）→ 秘密らしいファイルのパターン \`${s.pattern}\``,
     ),
     "",
-    SECRET_GUIDANCE,
+    ...(investigation ? [INVESTIGATION_GUIDANCE] : []),
+    ...(plain ? [SECRET_GUIDANCE] : []),
   ];
 }
 
@@ -753,7 +776,7 @@ export function runPreToolUseHook(
 
   if (analysisError !== null) return stop(analysisError, [], [], [], [analysisError]);
 
-  const secrets = findSecretReads(reads, secretsOf(loaded), projectRootOf(repoRoot, guard));
+  const secrets = findSecretReads(reads, loaded, projectRootOf(repoRoot, guard));
   if (evaluator) {
     if (secrets.length === 0) return {};
     const problems =
