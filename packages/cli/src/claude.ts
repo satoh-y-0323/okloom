@@ -19,6 +19,13 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Effort } from "./config.ts";
+import {
+  type JobKeeper,
+  KILL_GRACE_MS,
+  type LeftoverSweep,
+  startJobKeeper,
+  sweepLeftoverProcesses,
+} from "./leftover-processes.ts";
 import { formatTrace, type Trace, TraceCollector } from "./trace.ts";
 
 export type ClaudeOptions = {
@@ -58,6 +65,12 @@ export type ClaudeOptions = {
   readonly recordFile?: string;
   /** トレース（trace.ts）を書くファイル。省略時はトレースを組み立てない */
   readonly traceFile?: string;
+  /**
+   * claude が終わった後に、ここ（worktree）の中で起動されたまま残ったプロセスを見つけて止める
+   * （leftover-processes.ts。decisions.md「M5 #185」）。Windows では claude をジョブオブジェクトに入れて起動する。
+   * 省略時は何もしない（利用者のプロジェクトで起動するときに、利用者のプロセスを止めないため）
+   */
+  readonly cleanupDir?: string;
 };
 
 /** claude が返した結果。`is_error` が true でもここに入る（失敗の理由を読むため） */
@@ -138,11 +151,11 @@ export type RunRecord = {
   readonly output: unknown;
   /** 標準エラー出力の末尾 */
   readonly stderrTail: string;
+  /** claude が終わった後に止めた、残ったプロセス（`cleanupDir` を渡したときだけ。渡さなければ null） */
+  readonly leftoverProcesses: LeftoverSweep | null;
 };
 
 const VERSION_TIMEOUT_MS = 30_000;
-/** SIGTERM のあと、SIGKILL を送るまで待つ時間 */
-const KILL_GRACE_MS = 5_000;
 const STDERR_TAIL_CHARS = 4_000;
 /** 結果を読めなかったときの理由に使う、標準出力の末尾 */
 const STDOUT_TAIL_CHARS = 4_000;
@@ -346,7 +359,8 @@ function execute(
   args: string[],
   options: ClaudeOptions,
   trace: TraceCollector | undefined,
-): Promise<Exit> {
+  job: JobKeeper | null,
+): Promise<Exit & { readonly jobWarning: string | null }> {
   return new Promise((resolve) => {
     const child = spawn(invocation.file, [...invocation.prefix, ...args], {
       cwd: options.cwd,
@@ -362,6 +376,7 @@ function execute(
     let stderr = "";
     let timedOut = false;
     let spawnError: Error | undefined;
+    let jobWarning: string | null = null;
     const takeLine = (line: string): void => {
       if (isResultLine(line)) resultLine = line;
       else trace?.addLine(line);
@@ -378,7 +393,15 @@ function execute(
     });
     // claude が標準入力を読む前に終わると EPIPE になる。終了の扱いは close で行う
     child.stdin.on("error", () => {});
-    child.stdin.end(options.prompt);
+    // ジョブに入れてからプロンプトを渡す。claude はプロンプトを読むまでツールを動かさないので、子孫はすべてジョブに入る
+    const assigned =
+      job === null || child.pid === undefined ? Promise.resolve(null) : job.assign(child.pid);
+    void assigned.then((error) => {
+      if (error !== null) {
+        jobWarning = `claude をジョブオブジェクトに入れられないので（${error}）、コマンドラインに worktree のパスを含むものだけを探しました`;
+      }
+      child.stdin.end(options.prompt);
+    });
 
     let killTimer: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
@@ -394,7 +417,18 @@ function execute(
       clearTimeout(timer);
       clearTimeout(killTimer);
       if (pending !== "") takeLine(pending);
-      resolve({ exitCode, signal, resultLine, stdoutTail, stderr, timedOut, spawnError });
+      void assigned.then(() =>
+        resolve({
+          exitCode,
+          signal,
+          resultLine,
+          stdoutTail,
+          stderr,
+          timedOut,
+          spawnError,
+          jobWarning,
+        }),
+      );
     });
   });
 }
@@ -424,7 +458,10 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
     options.traceFile === undefined ? undefined : new TraceCollector(options.env ?? process.env);
 
   const finish = (
-    fields: Pick<RunRecord, "claudeVersion" | "exitCode" | "signal" | "output" | "stderrTail">,
+    fields: Pick<
+      RunRecord,
+      "claudeVersion" | "exitCode" | "signal" | "output" | "stderrTail" | "leftoverProcesses"
+    >,
     outcome: RunRecord["outcome"],
     reason: string | null,
   ): RunRecord => {
@@ -446,11 +483,24 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
     return record;
   };
 
+  // Windows のジョブの見張り役は、claude --version と並べて起動する（PowerShell の起動を待たないため）
+  const keeperStarting =
+    options.cleanupDir !== undefined && process.platform === "win32" ? startJobKeeper() : null;
   const version = readVersion(invocation, options);
   if ("error" in version) {
+    void keeperStarting?.then((keeper) => {
+      if (!("unavailable" in keeper)) keeper.close();
+    });
     const reason = `claude を起動できません（${invocation.command}）: ${version.error}。Claude Code を入れて PATH を通すか、環境変数 OKLOOM_CLAUDE に claude のパスを指定してください。https://code.claude.com/docs/en/setup`;
     const record = finish(
-      { claudeVersion: null, exitCode: null, signal: null, output: null, stderrTail: "" },
+      {
+        claudeVersion: null,
+        exitCode: null,
+        signal: null,
+        output: null,
+        stderrTail: "",
+        leftoverProcesses: null,
+      },
       "not_found",
       reason,
     );
@@ -466,7 +516,24 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
     };
   }
 
-  const exit = await execute(invocation, args, options, collector);
+  let job: JobKeeper | null = null;
+  let jobWarning: string | null = null;
+  if (keeperStarting !== null) {
+    const started = await keeperStarting;
+    if ("unavailable" in started) jobWarning = started.unavailable;
+    else job = started;
+  }
+  const exit = await execute(invocation, args, options, collector, job);
+  // 正常に終わったとき・時間切れ・費用の上限のどれでも、残ったプロセスを止めてから記録を書く（decisions.md「M5 #185」）
+  const leftoverProcesses =
+    options.cleanupDir === undefined
+      ? null
+      : await sweepLeftoverProcesses({
+          dir: options.cleanupDir,
+          job,
+          jobWarning: jobWarning ?? exit.jobWarning,
+          env: options.env ?? process.env,
+        });
   const trace = writeTrace(options.traceFile, collector);
   const parsed = exit.resultLine === undefined ? undefined : parseOutput(exit.resultLine);
   const base = {
@@ -475,6 +542,7 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
     signal: exit.signal,
     output: parsed?.raw ?? null,
     stderrTail: tail(exit.stderr),
+    leftoverProcesses,
   };
   const fail = (kind: ClaudeFailureKind, reason: string): ClaudeRun => ({
     ok: false,

@@ -67,6 +67,7 @@ import {
   REPO_PROTECTED_PATHS,
   readConfigAtRef,
 } from "./config.ts";
+import { KILL_GRACE_MS, signalPids, waitForExit } from "./leftover-processes.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 
 /** コマンドを動かす段 */
@@ -303,7 +304,6 @@ export type GateResult =
   | (GateResultBase & { readonly ok: true; readonly failure: null })
   | (GateResultBase & { readonly ok: false; readonly failure: GateFailure });
 
-const KILL_GRACE_MS = 5_000;
 const OUTPUT_TAIL_CHARS = 4_000;
 const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".svg"]);
 const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".webm"]);
@@ -449,36 +449,6 @@ export function descendantPids(root: number): number[] {
     }
   }
   return result;
-}
-
-function signalPids(pids: readonly number[], signal: "SIGTERM" | "SIGKILL"): void {
-  for (const pid of pids) {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // すでに終わっている
-    }
-  }
-}
-
-function isAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
-}
-
-/** プロセスが終わるのを待つ。期限を過ぎても残っているものを返す */
-async function waitForExit(pids: readonly number[], timeoutMs: number): Promise<number[]> {
-  const deadline = Date.now() + timeoutMs;
-  let alive = pids.filter(isAlive);
-  while (alive.length > 0 && Date.now() < deadline) {
-    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
-    alive = alive.filter(isAlive);
-  }
-  return alive;
 }
 
 /**

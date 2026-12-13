@@ -1,0 +1,169 @@
+import assert from "node:assert/strict";
+import { type ChildProcess, spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import {
+  formatSweep,
+  isAlive,
+  isUnder,
+  mentionsDir,
+  startJobKeeper,
+  sweepLeftoverProcesses,
+  waitForExit,
+} from "./leftover-processes.ts";
+
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-leftover-")));
+const worktree = join(root, "wt");
+const sibling = join(root, "wt-other");
+mkdirSync(worktree);
+mkdirSync(sibling);
+
+/** このファイルで起動したプロセス。テストが落ちても必ず止める */
+const started: number[] = [];
+after(async () => {
+  for (const pid of started) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // もう止まっている
+    }
+  }
+  // Windows は止めたプロセスが終わるまで、その作業ディレクトリを消せない
+  await waitForExit(started, 10_000);
+  rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+});
+
+const LOOP = "setInterval(() => {}, 1000)";
+
+function startLoop(cwd: string, extraArgs: readonly string[] = []): ChildProcess {
+  const child = spawn(process.execPath, ["-e", LOOP, ...extraArgs], { cwd, stdio: "ignore" });
+  if (child.pid !== undefined) started.push(child.pid);
+  return child;
+}
+
+async function waitStarted(child: ChildProcess): Promise<number> {
+  await new Promise((resolveSpawn) => child.once("spawn", resolveSpawn));
+  assert.ok(child.pid !== undefined);
+  return child.pid;
+}
+
+test("isUnder と mentionsDir は、worktree そのものとその下だけに当て、名前の続く別のディレクトリには当てない", () => {
+  const forms = ["/w/run-1"];
+  assert.equal(isUnder("/w/run-1", forms), true);
+  assert.equal(isUnder("/w/run-1/app/src", forms), true);
+  assert.equal(isUnder("/w/run-10", forms), false);
+  assert.equal(isUnder("/w", forms), false);
+  assert.equal(mentionsDir("node /w/run-1/app/server.js", forms), true);
+  assert.equal(mentionsDir('node "/w/run-1"', forms), true);
+  assert.equal(mentionsDir("node /w/run-1", forms), true);
+  assert.equal(mentionsDir("node /w/run-10/server.js", forms), false);
+  assert.equal(mentionsDir("node src/server.js", forms), false);
+  if (process.platform === "win32") {
+    // Windows は区切りと大文字小文字の違いを同じに扱う
+    assert.equal(mentionsDir("node C:\\W\\Run-1\\server.js", ["c:/w/run-1"]), true);
+  }
+});
+
+test("worktree のパスをコマンドラインに含むプロセスを止め、外のものと名前の続く別のディレクトリのものは残す", async () => {
+  const inside = await waitStarted(startLoop(root, [join(worktree, "server.js")]));
+  const other = await waitStarted(startLoop(root, [join(sibling, "server.js")]));
+  const outside = await waitStarted(startLoop(root));
+  const sweep = await sweepLeftoverProcesses({ dir: worktree, job: null, env: {}, graceMs: 5_000 });
+  const found = sweep.processes.find((item) => item.pid === inside);
+  assert.ok(found, JSON.stringify(sweep));
+  assert.equal(found.stopped, true);
+  assert.match(found.command, /setInterval/);
+  assert.deepEqual(await waitForExit([inside], 5_000), []);
+  assert.equal(isAlive(other), true);
+  assert.equal(isAlive(outside), true);
+  assert.ok(!sweep.processes.some((item) => item.pid === other || item.pid === outside));
+  assert.ok(!sweep.processes.some((item) => item.pid === process.pid));
+});
+
+test("作業ディレクトリが worktree の中のプロセスを、コマンドラインにパスがなくても止める（Linux・macOS）", {
+  skip:
+    process.platform === "win32" ? "Windows はほかのプロセスの作業ディレクトリを読めない" : false,
+}, async () => {
+  const inside = await waitStarted(startLoop(join(worktree)));
+  const outside = await waitStarted(startLoop(sibling));
+  const sweep = await sweepLeftoverProcesses({ dir: worktree, job: null, env: {}, graceMs: 5_000 });
+  const found = sweep.processes.find((item) => item.pid === inside);
+  assert.ok(found, JSON.stringify(sweep));
+  assert.equal(found.foundBy, "cwd");
+  assert.equal(found.stopped, true);
+  assert.equal(sweep.warning, null);
+  assert.deepEqual(await waitForExit([inside], 5_000), []);
+  assert.equal(isAlive(outside), true);
+});
+
+test("記録するコマンドは秘密を伏せる", async () => {
+  const child = startLoop(root, [join(worktree, "x.js"), "--token=abcd1234efgh5678"]);
+  const pid = await waitStarted(child);
+  const sweep = await sweepLeftoverProcesses({ dir: worktree, job: null, env: {}, graceMs: 5_000 });
+  const found = sweep.processes.find((item) => item.pid === pid);
+  assert.ok(found, JSON.stringify(sweep));
+  assert.doesNotMatch(found.command, /abcd1234efgh5678/);
+  assert.match(found.command, /\[REDACTED\]/);
+});
+
+test("Windows：ジョブに入れたプロセスの子孫は、途中の親が先に終わってもジョブから見つけて止める", {
+  skip: process.platform !== "win32" ? "ジョブオブジェクトは Windows だけ" : false,
+}, async () => {
+  const keeper = await startJobKeeper();
+  if ("unavailable" in keeper) {
+    assert.fail(keeper.unavailable);
+  }
+  const pidFile = join(root, "orphan.pid");
+  // 途中の親：標準入力を待ってから孫を起動して書き、先に終わる
+  const code = `process.stdin.once("data",()=>{const c=require("node:child_process").spawn(process.execPath,["-e",${JSON.stringify(LOOP)}],{detached:true,stdio:"ignore"});c.unref();require("node:fs").writeFileSync(${JSON.stringify(pidFile)},String(c.pid));process.exit(0)})`;
+  const parent = spawn(process.execPath, ["-e", code], {
+    cwd: root,
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  try {
+    assert.ok(parent.pid !== undefined);
+    assert.equal(await keeper.assign(parent.pid), null);
+    parent.stdin?.write("go\n");
+    await new Promise((resolveClose) => parent.once("close", resolveClose));
+    const orphan = Number(readFileSync(pidFile, "utf8"));
+    started.push(orphan);
+    assert.equal(isAlive(orphan), true);
+    const sweep = await sweepLeftoverProcesses({
+      dir: worktree,
+      job: keeper,
+      env: {},
+      graceMs: 5_000,
+    });
+    const found = sweep.processes.find((item) => item.pid === orphan);
+    assert.ok(found, JSON.stringify(sweep));
+    assert.equal(found.foundBy, "job");
+    assert.equal(found.stopped, true);
+    assert.deepEqual(await waitForExit([orphan], 5_000), []);
+  } finally {
+    keeper.close();
+    parent.kill();
+  }
+});
+
+test("formatSweep は止めたもの・止められなかったもの・探し方の欠けを 1 行ずつにし、何もなければ null", () => {
+  assert.equal(formatSweep({ dir: "/w", processes: [], warning: null }, "作業役"), null);
+  const text = formatSweep(
+    {
+      dir: "/w",
+      processes: [
+        { pid: 1, command: "node server.js", foundBy: "cwd", stopped: true },
+        { pid: 2, command: "", foundBy: "job", stopped: false },
+      ],
+      warning: "lsof がない",
+    },
+    "作業役",
+  );
+  assert.equal(
+    text,
+    "作業役が残したプロセス 1 件を止めました: PID 1（node server.js）\n" +
+      "作業役が残したプロセス 1 件を止められませんでした: PID 2\n" +
+      "残ったプロセスの探し方が欠けました: lsof がない",
+  );
+});

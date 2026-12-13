@@ -99,6 +99,7 @@ import {
   type PreviousFailure,
   parseIssueBody,
 } from "./issue.ts";
+import { formatSweep, type LeftoverSweep } from "./leftover-processes.ts";
 import { autoMerge, type MergeTiming, mergeTimingFromEnv, summarizeGate } from "./merge.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
@@ -228,6 +229,18 @@ class RunError extends Error {
     super(message);
     this.name = "RunError";
   }
+}
+
+/** 作業役・評価役が残したプロセスを止めたことを、経過に出す（decisions.md「M5 #185」） */
+function reportSweep(
+  output: Output,
+  attempt: number,
+  who: string,
+  sweep: LeftoverSweep | null,
+): void {
+  const text = sweep === null ? null : formatSweep(sweep, who);
+  if (text === null) return;
+  for (const line of text.split("\n")) output.stdout(`${attempt} 回目：${line}\n`);
 }
 
 function git(args: readonly string[], cwd: string): string {
@@ -1091,7 +1104,10 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       },
       recordFile: join(runDir, recordName),
       traceFile: join(runDir, traceName),
+      // 作業役がバックグラウンドに残したサーバーなどを止める（decisions.md「M5 #185」）
+      cleanupDir: worktree,
     });
+    reportSweep(output, attempt, "作業役", result.record.leftoverProcesses);
     budget.add(result.output?.costUsd ?? null);
     const headCommit = git(["rev-parse", "HEAD"], worktree);
     const workerOutput = parseWorkerOutput(
@@ -1293,6 +1309,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
           ...effortOption(context.strategy.evaluator),
           budget: formatBudgetSection(evaluatorBudget, evaluatorLimits),
         });
+        reportSweep(output, attempt, "評価役", evaluation.leftoverProcesses);
         budget.add(evaluation.costUsd);
         reports = [...reports, ...evaluation.reports];
         addTrace("evaluator", `${evaluatorDir}/${EVALUATOR_TRACE_FILE}`, evaluation.trace, null);
@@ -1874,7 +1891,8 @@ export async function retryCommand(
       );
     }
     if (values.clean === true) {
-      const cleaned = cleanRun(repoRoot, previous, { branches: true, force, dryRun: false });
+      const cleaned = await cleanRun(repoRoot, previous, { branches: true, force, dryRun: false });
+      for (const item of cleaned.processes) output.stdout(`前の実行の ${item}\n`);
       for (const item of cleaned.removed) output.stdout(`前の実行の ${item} を消しました\n`);
       if (cleaned.failed.length > 0) {
         throw new RunError(`前の実行を片付けられません: ${cleaned.failed.join(" / ")}`);
