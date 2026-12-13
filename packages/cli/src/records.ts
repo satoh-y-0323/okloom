@@ -19,6 +19,8 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   EFFORTS,
+  INCIDENT_SEVERITIES,
+  type IncidentSeverity,
   MODE_TARGETS,
   MODES,
   type Mode,
@@ -399,10 +401,14 @@ export type RunRecord = {
   readonly incident: IncidentRecord | null;
 };
 
-/** run.json に残す障害の Issue の印 */
+/** run.json に残す障害の Issue の印と重大度 */
 export type IncidentRecord = {
   /** Issue のラベルのうち、設定の incident.labels に当たったもの（1 つ以上） */
   readonly labels: readonly string[];
+  /** 重大度（incident.ts の incidentSeverityOf）。high の修正は承認判定で人に回す */
+  readonly severity: IncidentSeverity;
+  /** 重大度を決めたラベル。空なら設定の既定値（incident.defaultSeverity） */
+  readonly severityLabels: readonly string[];
 };
 
 /** 評価セットの採点の 1 回（eval.ts） */
@@ -857,7 +863,11 @@ function incidentOf(value: unknown, path: string): IncidentRecord {
   const o = objectAt(value, path);
   const labels = stringsAt(o, "labels", path);
   if (labels.length === 0) throw new ShapeError(`${path}.labels が空です`);
-  return { labels };
+  return {
+    labels,
+    severity: oneOf(o, "severity", path, INCIDENT_SEVERITIES),
+    severityLabels: stringsAt(o, "severityLabels", path),
+  };
 }
 
 function approvalOf(value: unknown, path: string): ApprovalRecord {

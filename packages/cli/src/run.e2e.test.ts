@@ -164,7 +164,11 @@ const projectConfigs = {
   incident: {
     ...config,
     issueLabels: ["okloom", "example:incident"],
-    incident: { labels: ["incident"] },
+    incident: {
+      labels: ["incident"],
+      severityLabels: { high: ["severity:high"], low: ["severity:low"] },
+      securityLabels: ["security"],
+    },
   },
 };
 /** .gitignore に証拠の置き場所を入れないプロジェクト */
@@ -1631,8 +1635,110 @@ test("障害の Issue：必須項目が足りなければ作業役を起動せ�
   assert.match(result.stdout, /Issue #62「value が base のまま」を取り込みました/);
   const summary = JSON.parse(readFileSync(join(runDirOf(result.stdout), "run.json"), "utf8"));
   assert.equal(summary.status, "pr_created");
-  assert.deepEqual(summary.incident, { labels: ["incident"] });
-  assert.equal(s.state().pullRequests?.length, 1);
+  // 重大度のラベルがないので、設定の既定値（medium）。medium は重大度では人に回さない
+  assert.deepEqual(summary.incident, {
+    labels: ["incident"],
+    severity: "medium",
+    severityLabels: [],
+  });
+  assert.equal(summary.approval.autoMerge, true);
+  const [pr] = s.state().pullRequests ?? [];
+  assert.match(
+    pr?.body ?? "",
+    /## 障害\n\nこの PR は障害の Issue（ラベル `incident`）の修正です。重大度：\*\*medium（重大度のラベルがないので/,
+  );
+});
+
+test("障害の Issue：重大度が high なら合格しても人に回し、セキュリティの事案は中身を使わずに決まった文で人に回す（M6 #199）", () => {
+  const filled = {
+    起きたこと: "value が base のまま表示される",
+    期待した動き: "value が ok と表示される",
+    再現手順: "1. src/value.txt を読む",
+    発生日時: "2026-12-14 10:00（JST）",
+    影響範囲: "すべての利用者",
+    環境: "本番 v1.0.0",
+  };
+  const secret = "SECURITY-MARKER-199";
+  const s = scenario(
+    "incident-severity",
+    [
+      {
+        number: 63,
+        title: "鍵が漏れたかもしれない",
+        body: incidentBody({ ...filled, 起きたこと: `${secret} のトークンがログに出ている` }),
+        labels: ["okloom", "example:incident", "incident", "security", "severity:low"],
+      },
+      {
+        number: 64,
+        title: "value が base のまま（重大）",
+        body: incidentBody(filled),
+        labels: ["okloom", "example:incident", "incident", "severity:low", "severity:high"],
+      },
+    ],
+    [
+      worker("ok", ["Issue #64"]),
+      {
+        expect: {
+          agent: "okloom:evaluator",
+          promptIncludes: ["報告の再現手順のとおりに操作すると"],
+        },
+        structuredOutput: {
+          criteria: [1, 2].map((index) => ({
+            index,
+            result: "pass",
+            reason: "満たしている",
+            evidence: ["app/src/value.txt"],
+          })),
+          concerns: [],
+          summary: "障害は直っている",
+        },
+        result: "判定しました",
+        costUsd: 0.25,
+      },
+    ],
+    {},
+    "incident",
+  );
+  // --no-merge を付けない。重大度が high でなければ自動マージに進む変更でも、マージしない
+  const result = s.run();
+  assert.equal(result.status, 0, result.stderr);
+  // #63：セキュリティの事案。作業役を起動せず、中身を引用しない決まった文で人に回す
+  assert.match(
+    result.stdout,
+    /Issue #63 はセキュリティの事案のラベル（security）が付いているので取り込まず、人に回しました/,
+  );
+  assert.deepEqual(s.issue(63)?.labels, [
+    "okloom",
+    "example:incident",
+    "incident",
+    "security",
+    "severity:low",
+    "okloom:needs-human",
+  ]);
+  const comments = s.issue(63)?.comments ?? [];
+  assert.equal(comments.length, 1);
+  assert.match(comments[0] ?? "", /Private vulnerability reporting/);
+  assert.doesNotMatch(comments[0] ?? "", new RegExp(`${secret}|鍵が漏れた|トークン`));
+  assert.doesNotMatch(result.stdout + result.stderr, new RegExp(secret));
+  // #64：重大度は当たったラベルの高い方（high）。合格しても規則に関係なく人に回す
+  assert.equal(s.calls().length, 2);
+  assert.doesNotMatch(JSON.stringify(s.calls()), new RegExp(secret));
+  assert.match(result.stdout, /承認判定：人に回す（incident_high_severity）/);
+  const summary = JSON.parse(readFileSync(join(runDirOf(result.stdout), "run.json"), "utf8"));
+  assert.deepEqual(summary.incident, {
+    labels: ["incident"],
+    severity: "high",
+    severityLabels: ["severity:high"],
+  });
+  assert.equal(summary.merge, null);
+  const [pr] = s.state().pullRequests ?? [];
+  assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
+  assert.notEqual(pr?.state, "MERGED");
+  assert.match(
+    pr?.body ?? "",
+    /重大度：\*\*high（ラベル severity:high）\*\*。重大度が high なので/,
+  );
+  assert.match(pr?.body ?? "", /`incident_high_severity`：重大度が high の障害/);
 });
 
 // M2 #58 入力の安全対策。URL は実在しない example.invalid の目印にする

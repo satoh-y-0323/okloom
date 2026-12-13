@@ -28,7 +28,7 @@ import { e2eDirs } from "./command-discovery.ts";
 import {
   DEFAULT_MAX_FAILURES,
   DEFAULT_PROFILE,
-  type IncidentSettings,
+  type IncidentSeverity,
   type ProcessProfile,
   validateConfig,
 } from "./config.ts";
@@ -142,7 +142,12 @@ export type DraftConfig = {
    * 障害の Issue の見分け方。`okloom init --project-layer` が既定のラベルを書き、障害用の Issue テンプレートと
    * そろえる（decisions.md「M6 #199」）。コマンドの報告（`--commands`）には入れない
    */
-  readonly incident?: IncidentSettings;
+  readonly incident?: {
+    readonly labels: readonly string[];
+    readonly severityLabels?: { readonly [K in IncidentSeverity]?: readonly string[] };
+    readonly defaultSeverity?: IncidentSeverity;
+    readonly securityLabels?: readonly string[];
+  };
 };
 
 export type ProjectReport = {

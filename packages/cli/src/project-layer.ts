@@ -13,7 +13,7 @@ import { posix } from "node:path";
 import { type Target as AppTarget, BASELINE_COMMAND, type BaselineFile } from "./baseline.ts";
 import { sourceText } from "./command-discovery.ts";
 import { CONFIG_FILE, DEFAULT_MAX_FAILURES, DEFAULT_PROFILE, validateConfig } from "./config.ts";
-import { DEFAULT_INCIDENT_LABEL } from "./incident.ts";
+import { DEFAULT_INCIDENT_DRAFT, INCIDENT_FIELDS, INCIDENT_TEMPLATE_FILE } from "./incident.ts";
 import type { ProjectPacks } from "./init-packs.ts";
 import type { DraftConfig, Outcome, ProjectReport, ReadinessFile } from "./readiness.ts";
 import { DEFAULT_APPROVAL, verdictLabel } from "./readiness.ts";
@@ -566,7 +566,7 @@ export function draftConfigOf(report: ProjectReport): DraftConfig {
     maxFailures: config.maxFailures ?? DEFAULT_MAX_FAILURES,
     approval: config.approval ?? { ...DEFAULT_APPROVAL },
     profile: config.profile ?? DEFAULT_PROFILE,
-    incident: config.incident ?? { labels: [DEFAULT_INCIDENT_LABEL] },
+    incident: config.incident ?? DEFAULT_INCIDENT_DRAFT,
   };
 }
 
@@ -965,6 +965,48 @@ function approvalSection(input: LayerPullRequestInput): string[] {
   return lines;
 }
 
+/** 障害の Issue の節（docs/decisions.md「M6 #199」）。設定の案の incident とテンプレートの説明 */
+function incidentSection(input: LayerPullRequestInput): string[] {
+  const template = input.files.find((f) => f.path.endsWith(INCIDENT_TEMPLATE_FILE));
+  const lines = [
+    template === undefined
+      ? "障害用の Issue テンプレートは置いていない。"
+      : `障害用の Issue テンプレート \`${template.path}\`（${PLACEMENT_LABELS[template.placement]}${template.proposalPath === null ? "" : `：\`${template.proposalPath}\``}）は、必須項目（${INCIDENT_FIELDS.filter(
+          (f) => f.required,
+        )
+          .map((f) => f.label)
+          .join(
+            "・",
+          )}）を持つ Issue フォーム。足りない項目があれば、\`okloom run\` は作業役を起動せず、足りない項目をコメントして人に回す。`,
+    "",
+  ];
+  for (const project of input.materials.projects) {
+    if (project.report === null) continue;
+    const { incident } = draftConfigOf(project.report);
+    if (incident === undefined) continue;
+    const severity = incident.severityLabels ?? {};
+    lines.push(
+      `プロジェクト \`${project.project.path}\` の \`.okloom/config.json\` の \`incident\`：`,
+      "",
+      `- 障害として扱うラベル（\`labels\`）：${incident.labels.map((l) => `\`${l}\``).join("・")}。テンプレートはこのラベルを自動で付ける。取り込みのラベル（\`issueLabels\`）は付けないので、書き込み権限のある人が付ける`,
+      `- 重大度（\`severityLabels\`）：${(["high", "medium", "low"] as const)
+        .map(
+          (level) =>
+            `${level} は ${(severity[level] ?? []).map((l) => `\`${l}\``).join("・") || "なし"}`,
+        )
+        .join(
+          "、",
+        )}。どれも付いていなければ \`${incident.defaultSeverity ?? "medium"}\`（\`defaultSeverity\`）。high の修正は、承認判定の規則に関係なく人に回る`,
+      `- セキュリティの事案（\`securityLabels\`）：${(incident.securityLabels ?? []).map((l) => `\`${l}\``).join("・") || "なし"}。付いた Issue は作業役を起動せず、中身を引用しない決まったコメントで人に回し、非公開の報告（SECURITY.md）へ案内する`,
+      "",
+    );
+  }
+  lines.push(
+    "GitHub は、リポジトリにないラベルを Issue フォームから付けない。上のラベルがなければ、リポジトリに作る（例：`gh label create incident`）。",
+  );
+  return lines;
+}
+
 /** プロジェクト層の PR の本文 */
 export function formatLayerPullRequestBody(input: LayerPullRequestInput): string {
   const proposals = input.files.filter((f) => f.placement === "proposal");
@@ -1040,6 +1082,10 @@ export function formatLayerPullRequestBody(input: LayerPullRequestInput): string
     "",
     ...approvalSection(input),
     "",
+    "### 障害の Issue",
+    "",
+    ...incidentSection(input),
+    "",
     "### 人が確かめるべき点",
     "",
     "- [ ] この PR の中身で、プロジェクトの check が通る（上の「この PR の中身で動かした check」）",
@@ -1049,6 +1095,7 @@ export function formatLayerPullRequestBody(input: LayerPullRequestInput): string
     "- [ ] `.okloom/config.json` の `approval`（上の「承認判定の規則」）の範囲で、人を待たずに自動マージしてよい",
     "- [ ] CLAUDE.md の概要と地図（claude の下書き）が正しく、作業役の前提にしてよい",
     "- [ ] verify スキルの観点（claude の下書き）が、このアプリで確かめるべきことになっている",
+    "- [ ] 障害用の Issue テンプレートと `.okloom/config.json` の `incident`（上の「障害の Issue」）が運用に合っている。使うラベルがリポジトリにある",
     "- [ ] 足りないもの（上）を、この PR の後にどう補うか",
     ...(proposals.length > 0 ? ["- [ ] 既存のファイルとの差分の案を、どこまで反映するか"] : []),
     "",

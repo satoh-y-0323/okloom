@@ -17,11 +17,13 @@ import {
   STAGE_LABELS,
 } from "./gate.ts";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./github.ts";
+import { formatSeverity } from "./incident.ts";
 import { formatReportsSection } from "./problem-report.ts";
 import { verdictLabel } from "./readiness.ts";
 import {
   type AttemptOutcome,
   type AttemptRecord,
+  type IncidentRecord,
   type MergeRoundOutcome,
   type MergeRoundRecord,
   totalCostUsd,
@@ -148,7 +150,20 @@ export type PullRequestInput = {
   readonly approval: ApprovalDecision;
   /** Okloom が記録し直した現在の動作の記録。記録し直していなければ null か省略 */
   readonly baselineUpdate?: BaselineUpdate | null;
+  /** 障害の Issue なら、その印と重大度（run.json の incident）。障害でなければ null か省略 */
+  readonly incident?: IncidentRecord | null;
 };
+
+/** 障害の Issue の節。障害でなければ空 */
+function incidentSection(incident: IncidentRecord | null | undefined): string[] {
+  if (incident === undefined || incident === null) return [];
+  return [
+    "## 障害",
+    "",
+    `この PR は障害の Issue（ラベル ${incident.labels.map((label) => `\`${label}\``).join("・")}）の修正です。重大度：**${formatSeverity({ severity: incident.severity, labels: incident.severityLabels })}**${incident.severity === "high" ? "。重大度が high なので、承認判定の規則に関係なく人に回します" : ""}`,
+    "",
+  ];
+}
 
 /** 記録し直した現在の動作の記録の節。記録し直していなければ空 */
 function baselineUpdateSection(update: BaselineUpdate | null | undefined): string[] {
@@ -204,6 +219,7 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     "",
     ...commits,
     "",
+    ...incidentSection(input.incident),
     "## 何で検証したか（証拠）",
     "",
     `- E2E：${stageLine(modes.e2e, verification.methods.includes("e2e"), `${code(e2e)} を Okloom が動かして`, `。証拠 ${gate.evidence.length} 件（下の「検証ゲート」の表）`)}`,

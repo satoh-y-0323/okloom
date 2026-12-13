@@ -96,10 +96,14 @@ import {
 } from "./github.ts";
 import {
   formatMissingField,
+  incidentApprovalInput,
   incidentLabelsOf,
   incidentSections,
+  incidentSeverityOf,
   missingIncidentComment,
   parseIncidentBody,
+  securityIssueComment,
+  securityLabelsOf,
 } from "./incident.ts";
 import {
   buildWorkerPrompt,
@@ -410,8 +414,9 @@ function pickIssues(
 }
 
 /**
- * 1 件の Issue を受け付けるかを決める。閉じている Issue は飛ばし、書き込み権限のない人が書いた Issue と、
- * 見出しの足りない Issue は人に回す。取り込み中の印は、取り込むと決めた呼ぶ側が付ける
+ * 1 件の Issue を受け付けるかを決める。閉じている Issue は飛ばし、セキュリティの事案のラベルが付いた Issue・
+ * 書き込み権限のない人が書いた Issue・必須項目の足りない障害の Issue・見出しの足りない Issue は人に回す。
+ * 取り込み中の印は、取り込むと決めた呼ぶ側が付ける
  */
 function admitIssue(
   github: GitHub,
@@ -420,9 +425,20 @@ function admitIssue(
   permissions: Map<string, Permission>,
   output: Output,
 ): Picked | undefined {
-  // 入力の安全対策（decisions.md M2 #58）：書き手を読み、全員の権限を確かめる
   const content = github.issueContent(listed.number);
   if (content.state !== "OPEN") return undefined;
+  // セキュリティの事案（decisions.md「M6 #199」）：中身を使わず、引用もしない決まったコメントで人に回す。
+  // 公開の Issue に中身を書くこと自体が漏えいになり、無人の作業役に再現や調査をさせると危ない
+  const security = securityLabelsOf(listed.labels, incident);
+  if (security.length > 0) {
+    github.comment(listed.number, securityIssueComment(LABEL_NEEDS_HUMAN));
+    github.editLabels(listed.number, { add: [LABEL_NEEDS_HUMAN] });
+    output.stdout(
+      `Issue #${listed.number} はセキュリティの事案のラベル（${security.join("・")}）が付いているので取り込まず、人に回しました\n`,
+    );
+    return undefined;
+  }
+  // 入力の安全対策（decisions.md M2 #58）：書き手を読み、全員の権限を確かめる
   const trust = judgeIssue(content, readPermissions(github, issueWriters(content), permissions));
   if (!trust.accepted) {
     github.comment(listed.number, untrustedIssueComment(trust.rejected, LABEL_NEEDS_HUMAN));
@@ -435,7 +451,8 @@ function admitIssue(
   const issue: Issue = { ...listed, title: content.title, body: content.body, url: content.url };
   // 障害の Issue（decisions.md「M6 #199」）。必須項目が足りなければ、作業役を起動せずに人に回す
   const incidentLabels = incidentLabelsOf(issue.labels, incident);
-  if (incidentLabels.length > 0) {
+  if (incident !== null && incidentLabels.length > 0) {
+    const severity = incidentSeverityOf(issue.labels, incident);
     const { fields, missing } = parseIncidentBody(issue.body);
     if (missing.length > 0) {
       github.comment(issue.number, missingIncidentComment(missing, LABEL_NEEDS_HUMAN));
@@ -449,7 +466,11 @@ function admitIssue(
       issue,
       sections: incidentSections(fields),
       digest: issueDigest(content),
-      incident: { labels: incidentLabels },
+      incident: {
+        labels: incidentLabels,
+        severity: severity.severity,
+        severityLabels: severity.labels,
+      },
     };
   }
   const parsed = parseIssueBody(issue.body);
@@ -1626,6 +1647,8 @@ export function judgePassed(input: {
     e2e,
     modes: input.config.modes,
     profile: input.config.profile,
+    // 障害の重大度とセキュリティの事案（M6 #199）。取り込んだときのラベルで決める
+    ...incidentApprovalInput(input.issueLabels, input.config.incident),
   });
   // hook が observe で止めなかったものは、この実行の hook の記録から読む
   const hooks = readRunRecords(dirname(input.runDir), [summary.runId]).runs[0];
@@ -1703,6 +1726,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     approval,
     verification,
     baselineUpdate: context.baselineUpdate,
+    incident: summary.incident,
   });
   writeFileSync(join(runDir, PR_BODY_FILE), body);
 

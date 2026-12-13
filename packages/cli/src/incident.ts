@@ -12,14 +12,32 @@
  * どれも入力だけから決める純粋な関数で、GitHub を読むのは呼ぶ側（run.ts）。M6-3（足りない分だけ質問して
  * 再開する）も、足りない項目の一覧と理由（`MissingIncidentField`）をそのまま使う。
  */
-import type { IncidentSettings } from "./config.ts";
+import {
+  DEFAULT_INCIDENT_SEVERITY,
+  INCIDENT_SEVERITIES,
+  type IncidentSettings,
+  type IncidentSeverity,
+} from "./config.ts";
 import { type IssueSections, NO_RESPONSE, splitSections } from "./issue.ts";
+import type { DraftConfig } from "./readiness.ts";
 
 /** 障害用の Issue テンプレートの置き場所（リポジトリのルートから） */
 export const INCIDENT_TEMPLATE_FILE = ".github/ISSUE_TEMPLATE/incident.yml";
 
 /** `okloom init --project-layer` が設定の案とテンプレートに書く、障害のラベルの既定値 */
 export const DEFAULT_INCIDENT_LABEL = "incident";
+
+/** `okloom init --project-layer` が書く設定の案の `incident`（decisions.md「M6 #199」） */
+export const DEFAULT_INCIDENT_DRAFT: NonNullable<DraftConfig["incident"]> = {
+  labels: [DEFAULT_INCIDENT_LABEL],
+  severityLabels: {
+    high: ["severity:high"],
+    medium: ["severity:medium"],
+    low: ["severity:low"],
+  },
+  defaultSeverity: DEFAULT_INCIDENT_SEVERITY,
+  securityLabels: ["security"],
+};
 
 export const INCIDENT_FIELD_IDS = [
   "what",
@@ -133,6 +151,71 @@ export function incidentLabelsOf(
 ): string[] {
   if (settings === null) return [];
   return labels.filter((label) => settings.labels.includes(label));
+}
+
+/** Issue のラベルのうち、セキュリティの事案を示すもの。空ならセキュリティの事案ではない */
+export function securityLabelsOf(
+  labels: readonly string[],
+  settings: IncidentSettings | null,
+): string[] {
+  if (settings === null) return [];
+  return labels.filter((label) => settings.securityLabels.includes(label));
+}
+
+export type IncidentSeverityJudgment = {
+  readonly severity: IncidentSeverity;
+  /** 重大度を決めたラベル（severityLabels に当たったもの）。空なら既定値（defaultSeverity）を使った */
+  readonly labels: readonly string[];
+};
+
+/**
+ * 障害の重大度を、Issue のラベルと設定の severityLabels から決める。複数の重大度に当たれば高い方、どれにも
+ * 当たらなければ設定の defaultSeverity。報告した人がフォームで選ぶ欄は使わない（ラベルは書き込み権限のある
+ * 人が付ける）
+ */
+export function incidentSeverityOf(
+  labels: readonly string[],
+  settings: IncidentSettings,
+): IncidentSeverityJudgment {
+  for (const severity of [...INCIDENT_SEVERITIES].reverse()) {
+    const hit = labels.filter((label) => settings.severityLabels[severity].includes(label));
+    if (hit.length > 0) return { severity, labels: hit };
+  }
+  return { severity: settings.defaultSeverity, labels: [] };
+}
+
+/**
+ * 承認判定（approval.ts）に渡す障害の重大度とセキュリティの事案のラベル。取り込んだときと、自動マージの直前の
+ * 判定のやり直し（いまのラベル）で同じ決め方をする
+ */
+export function incidentApprovalInput(
+  labels: readonly string[],
+  settings: IncidentSettings | null,
+): { incident: IncidentSeverityJudgment | null; securityLabels: string[] } {
+  return {
+    incident:
+      settings !== null && incidentLabelsOf(labels, settings).length > 0
+        ? incidentSeverityOf(labels, settings)
+        : null,
+    securityLabels: securityLabelsOf(labels, settings),
+  };
+}
+
+/** 重大度の説明（PR の本文・コメント・出力） */
+export function formatSeverity(judgment: IncidentSeverityJudgment): string {
+  return judgment.labels.length === 0
+    ? `${judgment.severity}（重大度のラベルがないので、設定の既定値 incident.defaultSeverity）`
+    : `${judgment.severity}（ラベル ${judgment.labels.join("・")}）`;
+}
+
+/**
+ * セキュリティの事案のラベルが付いた Issue に書くコメント。公開の Issue に中身を書くこと自体が漏えいになるので、
+ * Issue の中身は引用も要約もせず、決まった文だけを書く（decisions.md「M6 #199」）
+ */
+export function securityIssueComment(needsHumanLabel: string): string {
+  return `Okloom は、セキュリティの事案のラベルが付いた Issue を自動では扱いません。作業役も調査も動かさずに人に回しました（\`${needsHumanLabel}\`）。
+
+脆弱性や情報漏えいの疑いは、公開の Issue ではなく、リポジトリの非公開の報告（GitHub の Private vulnerability reporting。窓口はリポジトリの SECURITY.md）で知らせてください。公開の Issue に詳しい内容が書かれている場合は、内容を消すか Issue を閉じることを検討してください。`;
 }
 
 /** 空白を 1 つにそろえる（例文との比べ方。改行と字下げの違いは問わない） */

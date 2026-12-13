@@ -40,6 +40,7 @@ import {
   LABEL_NEEDS_REVIEW,
   type PullRequestView,
 } from "./github.ts";
+import { incidentApprovalInput } from "./incident.ts";
 import type {
   GateSummary,
   MergeRecord,
@@ -539,17 +540,20 @@ async function mergeRounds(
 
       // 3. 承認判定をやり直す（いまの Issue のラベル、取り込んだ後の差分、最新のベースの設定）
       const config = readConfigAtRef({ repoDir: worktree, ref: base, projectDir });
+      const labels = github.issueLabels(options.issueNumber);
       approval = judgeApproval({
         rules: config.approval,
         projectDir,
         changes: parseNumstat(
           git(["diff", "--numstat", "-z", "--no-renames", base, commit], worktree),
         ),
-        issueLabels: github.issueLabels(options.issueNumber),
+        issueLabels: labels,
         issueEdit: readIssueEdit(github, options.issueNumber, options.issueDigest),
         e2e,
         modes: config.modes,
         profile: config.profile,
+        // 障害の重大度とセキュリティの事案は、いまのラベルで決め直す（M6 #199）
+        ...incidentApprovalInput(labels, config.incident),
       });
       if (!approval.autoMerge) {
         record({ base, commit, gate: gateSummary, approval, outcome: "escalated" });

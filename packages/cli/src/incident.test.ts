@@ -2,15 +2,29 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { type IncidentSettings, validateConfig } from "./config.ts";
 import {
+  DEFAULT_INCIDENT_DRAFT,
   DEFAULT_INCIDENT_LABEL,
+  formatSeverity,
   INCIDENT_FIELDS,
+  incidentApprovalInput,
   incidentLabelsOf,
   incidentSections,
+  incidentSeverityOf,
   missingIncidentComment,
   parseIncidentBody,
   renderIncidentTemplate,
+  securityIssueComment,
+  securityLabelsOf,
 } from "./incident.ts";
+
+const SETTINGS: IncidentSettings = {
+  labels: ["incident", "bug"],
+  severityLabels: { high: ["sev1", "severity:high"], medium: ["sev2"], low: ["sev3"] },
+  defaultSeverity: "medium",
+  securityLabels: ["security"],
+};
 
 /** Issue フォームで出した本文と同じ形（`### 見出し` と空行） */
 function formBody(values: Readonly<Record<string, string>>): string {
@@ -81,10 +95,66 @@ test("任意の項目は足りなくても挙げない。コードブロック�
 });
 
 test("障害のラベルは設定の incident.labels に当たったもの。設定がなければ障害として扱わない", () => {
-  const settings = { labels: ["incident", "bug"] };
-  assert.deepEqual(incidentLabelsOf(["okloom", "bug"], settings), ["bug"]);
-  assert.deepEqual(incidentLabelsOf(["okloom"], settings), []);
+  assert.deepEqual(incidentLabelsOf(["okloom", "bug"], SETTINGS), ["bug"]);
+  assert.deepEqual(incidentLabelsOf(["okloom"], SETTINGS), []);
   assert.deepEqual(incidentLabelsOf(["incident"], null), []);
+});
+
+test("重大度：当たったラベルのうち高い方。どれにも当たらなければ設定の既定値", () => {
+  assert.deepEqual(incidentSeverityOf(["incident", "sev3", "sev1"], SETTINGS), {
+    severity: "high",
+    labels: ["sev1"],
+  });
+  assert.deepEqual(incidentSeverityOf(["incident", "sev3"], SETTINGS), {
+    severity: "low",
+    labels: ["sev3"],
+  });
+  assert.deepEqual(incidentSeverityOf(["incident"], { ...SETTINGS, defaultSeverity: "high" }), {
+    severity: "high",
+    labels: [],
+  });
+  assert.equal(formatSeverity({ severity: "low", labels: ["sev3"] }), "low（ラベル sev3）");
+  assert.match(formatSeverity({ severity: "medium", labels: [] }), /既定値/);
+});
+
+test("承認判定に渡す値：障害でなければ重大度は null。セキュリティのラベルは障害でなくても挙げる", () => {
+  assert.deepEqual(incidentApprovalInput(["okloom", "sev1"], SETTINGS), {
+    incident: null,
+    securityLabels: [],
+  });
+  assert.deepEqual(incidentApprovalInput(["bug", "sev1", "security"], SETTINGS), {
+    incident: { severity: "high", labels: ["sev1"] },
+    securityLabels: ["security"],
+  });
+  assert.deepEqual(securityLabelsOf(["security"], null), []);
+  assert.deepEqual(incidentApprovalInput(["incident", "security"], null), {
+    incident: null,
+    securityLabels: [],
+  });
+});
+
+test("セキュリティの事案のコメントは決まった文で、非公開の報告と SECURITY.md へ案内する", () => {
+  const comment = securityIssueComment("okloom:needs-human");
+  assert.match(comment, /Private vulnerability reporting/);
+  assert.match(comment, /SECURITY\.md/);
+  assert.match(comment, /`okloom:needs-human`/);
+});
+
+test("init が書く設定の案の incident は、設定の検証を通る", () => {
+  const result = validateConfig({
+    version: 1,
+    check: { commands: ["x"] },
+    e2e: { commands: ["y"], evidence: ["e/"] },
+    issueLabels: ["okloom"],
+    incident: DEFAULT_INCIDENT_DRAFT,
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.config.incident, {
+    labels: ["incident"],
+    severityLabels: { low: ["severity:low"], medium: ["severity:medium"], high: ["severity:high"] },
+    defaultSeverity: "medium",
+    securityLabels: ["security"],
+  });
 });
 
 test("作業役と評価役に渡す欄：ゴールと完了条件は決まった文で、報告の中身を入れる", () => {

@@ -13,6 +13,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_MODES } from "./config.ts";
+import { INCIDENT_FIELDS } from "./incident.ts";
 import { type LoadedRun, readRunRecords, runsDirOf } from "./records.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhCheck, FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
@@ -53,6 +54,8 @@ const configOf = (label: string) => ({
   protectedPaths: ["check.mjs", "e2e.mjs"],
   issueLabels: ["okloom", label],
   approval: { maxChangedFiles: 5, maxChangedLines: 50, escalateLabels: ["security"] },
+  // 障害の Issue（M6 #199）。ラベル incident の付いた Issue だけが障害になる
+  incident: { labels: ["incident"], severityLabels: { high: ["severity:high"] } },
 });
 
 // ① は src/ のどれかが broken なら落ちる。src/rules.txt が no-ok なら、ok のファイルがあると落ちる
@@ -131,7 +134,14 @@ function fixture(name: string) {
     /** side のコミットをリモートの main に push する、作業役の台本のコマンド */
     pushSide: (): string[] => ["git", "-C", side, "push", "--quiet", "origin", "HEAD:main"],
     gh(issues: FakeGhIssue[], ci?: FakeGhCheck[]): void {
-      const labels = ["okloom", "example:app", "example:app2", "security"].map((n) => ({
+      const labels = [
+        "okloom",
+        "example:app",
+        "example:app2",
+        "security",
+        "incident",
+        "severity:high",
+      ].map((n) => ({
         name: n,
       }));
       const state: FakeGhState = { labels, issues, ...(ci === undefined ? {} : { ci }) };
@@ -465,6 +475,41 @@ test("人が止める：取り込んだ後に Issue に人に回すラベルが�
     run.merge?.rounds.map((r) => [r.outcome, r.gate, r.approval?.autoMerge]),
     [["escalated", null, false]],
   );
+});
+
+test("人が止める：取り込んだ後に障害の Issue に重大度 high のラベルが付けば、マージの直前の承認判定で人に回す（M6 #199）", () => {
+  const f = fixture("incident-severity");
+  const body = INCIDENT_FIELDS.filter((field) => field.required)
+    .map((field) => `### ${field.label}\n\n${field.label}を書いた`)
+    .join("\n\n");
+  f.gh([{ ...issueOf(5), body, labels: ["okloom", "example:app", "incident"] }]);
+  const label = [process.execPath, fakeGh, "issue", "edit", "5", "--add-label", "severity:high"];
+  const result = runSync(f, "app", [
+    worker("ok", [label]),
+    {
+      ...evaluator,
+      structuredOutput: {
+        criteria: [1, 2].map((index) => ({
+          index,
+          result: "pass",
+          reason: "ok",
+          evidence: ["src/value.txt"],
+        })),
+        concerns: [],
+        summary: "障害は直っている",
+      },
+    },
+  ]);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  // PR を作るときは取り込んだときのラベル（重大度は既定の medium）。マージの直前に読み直して high になる
+  assert.match(result.stdout, /承認判定：自動マージしてよい/);
+  assert.match(
+    result.stdout,
+    /マージの直前の承認判定で、人に回す規則に当たりました（incident_high_severity）/,
+  );
+  const run = runOf(f, 5);
+  assert.equal(run.incident?.severity, "medium");
+  assert.equal(run.merge?.status, "needs_review");
 });
 
 test("人が止める・入力の安全対策：PR を作った後に Issue が書き換えられたら、マージの直前の承認判定で人に回す（M2 #58）", () => {
