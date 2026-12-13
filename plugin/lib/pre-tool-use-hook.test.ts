@@ -843,6 +843,9 @@ test("秘密らしいファイルを Bash・PowerShell で読もうとしたら�
     "cd config && cat app.secret",
     "docker run --env-file=.env image",
     "cat ~/.ssh/id_rsa",
+    // 区切りのある波かっこは bash と同じに展開して照らす（M5 #184）
+    "cat certs/a.{pem,txt}",
+    "cat ~/.ssh/id_rsa{,.pub}",
   ];
   for (const command of bash) {
     const reason = denied(decide(secrets, "Bash", { command }));
@@ -869,6 +872,12 @@ test("Bash で中身を読まない形・展開できない形・名指ししな
     "cat src/*",
     "grep -rn TOKEN .",
     "npm test -- --env=test",
+    // 区切りのない波かっこは文字のまま（文言の差し込み。M5 #184）
+    "python - <<'EOF'\nline = line.replace('{title}', title).replace(\"{count}\", str(n))\nEOF",
+    "python -c \"print('{title}'.format(title='a'))\"",
+    "sed -i 's/{count}/{n}/g' src/plural.ts",
+    'git commit -m "plural: {count} を数に合わせる"',
+    "cat src/{title}.md",
   ];
   for (const command of allowed) {
     assert.deepEqual(decide(secrets, "Bash", { command }), {}, command);
