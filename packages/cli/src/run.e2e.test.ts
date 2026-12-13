@@ -526,6 +526,8 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
     /## スタックの注意点（スタックパック）[\s\S]*- \[typescript 7\.0\.2\] TypeScript 7 では[\s\S]*https:\/\/devblogs\.microsoft\.com\/typescript\/announcing-typescript-7-0\//,
   );
   assert.doesNotMatch(evaluatorCall.prompt, /## スタックの注意点/);
+  // 障害でない Issue では、評価役の Issue のデータに報告の項目（incident）を入れない（M6 評価役への報告の項目）
+  assert.doesNotMatch(evaluatorCall.prompt, /"incident"|障害の報告/);
   assert.equal(evaluatorCall.env.OKLOOM_RUN_ID, undefined);
   // 費用と時間の上限（既定 $5・60 分）：残りを起動の上限とプロンプトで渡す
   assert.equal(argOf(workerCall, "--max-budget-usd"), "5");
@@ -1657,7 +1659,15 @@ test("障害の Issue：必須項目が足りなければ作業役を起動せ�
         "value が ok と表示される",
         "value が base のまま表示される",
       ]),
-      incidentEvaluator(["報告の再現手順のとおりに操作すると", "自動テスト"]),
+      // 報告の項目は、Issue のデータの incident に項目ごとに入る（M6 評価役への報告の項目）
+      incidentEvaluator([
+        "報告の再現手順のとおりに操作すると",
+        "自動テスト",
+        "Issue のデータの incident に報告の項目",
+        '"label": "再現手順",\n      "text": "1. src/value.txt を読む"',
+        '"label": "環境",\n      "text": "本番 v1.0.0"',
+        '"label": "発生日時",\n      "text": "不明"',
+      ]),
     ],
     {},
     "incident",
@@ -1857,7 +1867,12 @@ test("障害の Issue：足りない項目だけを聞いて待ち、権限の�
     ],
     [
       incidentWorker("ok", ["Issue #66", "1. src/value.txt を読む", "本番 v1.0.0"]),
-      incidentEvaluator(["報告の再現手順のとおりに操作すると"]),
+      // 答えのコメントで埋めた項目も、評価役に渡る（M6 評価役への報告の項目）
+      incidentEvaluator([
+        "報告の再現手順のとおりに操作すると",
+        '"label": "再現手順",\n      "text": "1. src/value.txt を読む"',
+        '"label": "環境",\n      "text": "本番 v1.0.0"',
+      ]),
     ],
     { permissions: { dev: "write", outsider: "read" } },
     "incident",

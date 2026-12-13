@@ -1151,7 +1151,7 @@ async function runCase(
       stackNotes: stackNotes.section,
       strategy,
       // 事例はラベルを持たないので、障害の Issue として扱わない
-      reproduction: false,
+      incident: null,
       // GitHub には何も出さない。結末を run.json に書くだけ
       outlet: {
         handOff: (headline) => {

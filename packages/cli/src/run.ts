@@ -387,6 +387,11 @@ type Picked = {
   readonly removedLabels?: readonly string[];
   /** 障害の Issue なら、その印（incident.ts）。障害でなければ null */
   readonly incident: IncidentRecord | null;
+  /**
+   * 障害の Issue なら、報告の項目（本文と、質問への答えのコメントから埋めたもの）。評価役にデータとして渡す
+   * （decisions.md「M6 評価役への報告の項目」）。障害でなければ null
+   */
+  readonly incidentFields: IncidentFields | null;
 };
 
 /**
@@ -478,6 +483,7 @@ function admitIssue(
         severityLabels: severity.labels,
         answers: answered.answers,
       },
+      incidentFields: answered.fields,
     };
   }
   const parsed = parseIssueBody(issue.body);
@@ -489,7 +495,13 @@ function admitIssue(
     );
     return undefined;
   }
-  return { issue, sections: parsed.sections, digest: issueDigest(content), incident: null };
+  return {
+    issue,
+    sections: parsed.sections,
+    digest: issueDigest(content),
+    incident: null,
+    incidentFields: null,
+  };
 }
 
 /**
@@ -973,7 +985,7 @@ async function runIssue(
       stackNotes: stackNotes.section,
       strategy,
       e2eTurn: shared.e2eTurn,
-      reproduction: picked.incident !== null,
+      incident: picked.incidentFields,
       outlet: {
         handOff,
         returnIssue,
@@ -1164,10 +1176,10 @@ export type LoopContext = {
   /** 同時に動く検証ゲートの E2E の順番（gate.ts。decisions.md「M5 #168」）。並べないときは undefined */
   readonly e2eTurn?: E2eTurn | undefined;
   /**
-   * 障害の Issue なら true。作業役に再現テストを先に作ることを渡し、検証ゲートで再現テストを確かめる
-   * （decisions.md「M6 #200」）
+   * 障害の Issue なら報告の項目、障害でなければ null。障害の Issue では、作業役に再現テストを先に作ることを渡し、
+   * 検証ゲートで再現テストを確かめ（decisions.md「M6 #200」）、評価役に報告の項目をデータとして渡す（「M6 評価役への報告の項目」）
    */
-  readonly reproduction: boolean;
+  readonly incident: IncidentFields | null;
   readonly outlet: Outlet;
 };
 
@@ -1245,7 +1257,8 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
         protectedPaths: config.protectedPaths,
         baselineJudged,
         e2eTests: e2eJudged ? config.e2e.tests : [],
-        reproductionTests: context.reproduction ? reproductionTestPaths(config, e2eJudged) : null,
+        reproductionTests:
+          context.incident !== null ? reproductionTestPaths(config, e2eJudged) : null,
         previousFailures: failures,
         budget: formatBudgetSection(workerBudget, workerLimits),
         stackNotes: context.stackNotes,
@@ -1412,7 +1425,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       baselineChanges: baselineJudged ? "allow" : "fail",
       e2eTestChanges: e2eJudged ? "allow" : "fail",
       e2eTurn: context.e2eTurn,
-      reproduction: context.reproduction,
+      reproduction: context.incident !== null,
     });
     const gateSummary = summarizeGate(gateDir, gate);
     if (gate.e2eRetry !== null) {
@@ -1460,6 +1473,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
         evaluation = await evaluate({
           issue,
           sections,
+          incident: context.incident,
           worktreeDir: worktree,
           baseRef: baseCommit,
           projectDir,
