@@ -152,7 +152,36 @@ export type WorkerPromptInput = {
    * 変えたファイルは評価役がファイルごとに判定する（decisions.md「M4 #88」）。省略時は空
    */
   readonly e2eTests?: readonly string[];
+  /**
+   * 障害の Issue なら、再現テストを置けるテストの置き場所（run.ts の reproductionTestPaths）。障害の Issue でなければ
+   * null か省略（decisions.md「M6 #200」）
+   */
+  readonly reproductionTests?: readonly string[] | null;
 };
+
+/**
+ * 障害の Issue で、再現テストを先に作ることをゴール・理由・完了条件として渡す。手順は固定しない
+ * （decisions.md「M6 #200」）
+ */
+function reproductionSection(paths: readonly string[], baseCommit: string): string {
+  const where =
+    paths.length === 0
+      ? "設定には、あなたが書けるテストの置き場所がありません。再現テストを足せないので、Okloom の検証は不合格になります。最後の応答の summary にそのことを書いてください"
+      : `再現テストは、次のテストの置き場所の中に置いてください（Okloom はここで足した・書き換えたファイルを再現テストとして見分けます。できれば E2E のテストにしてください）:\n${paths.map((path) => `- \`${path}\``).join("\n")}`;
+  return `
+## 障害の再現テスト
+この Issue は障害の報告です。
+- ゴール：直す前に、報告の障害を再現する失敗テストを作り、それが通るように直す
+- 理由：障害が直ったことを、人の目や申告ではなく、機械で確かめられる証拠にするため。同じ障害がまた起きたときにも、このテストが止める
+- 完了条件：
+  - 再現テストが、修正の前のコード（ベースのコミット \`${baseCommit}\`）で、報告の「起きたこと」と同じ現象のために落ちる。テストの書き誤りや、修正で足す関数・ファイルがないことだけで落ちるものは再現になりません。既存の入り口（画面・コマンド・公開の関数）から確かめてください
+  - 修正の後のコミットで、再現テストを含む check と E2E が通る
+
+${where}
+
+Okloom は検証のとき、ベースのコミットに再現テストのファイルだけを載せて setup・check・E2E を動かし、どれかが落ちることを確かめます。再現テストがない・ベースでも通る・修正の後も落ちるときは不合格です。ベースで落ちた出力が報告の現象かは、評価役が判定します。
+`;
+}
 
 function e2eTestsSection(paths: readonly string[]): string {
   return `
@@ -252,7 +281,7 @@ ${list(input.e2eCommands)}
 
 E2E の証拠の置き場所（E2E のコマンドが毎回作る出力）はコミットしないでください。手元で E2E を動かして残ったものは、消さずにそのまま残してください（作業役が E2E を動かした証拠として Okloom が記録に使います）。コミットしていなくても未コミットの変更に数えず、Okloom が検証の前に消します:
 ${list(input.evidencePaths)}
-${input.baselineJudged === true ? BASELINE_SECTION : ""}${(input.e2eTests ?? []).length > 0 ? e2eTestsSection(input.e2eTests ?? []) : ""}
+${input.baselineJudged === true ? BASELINE_SECTION : ""}${(input.e2eTests ?? []).length > 0 ? e2eTestsSection(input.e2eTests ?? []) : ""}${input.reproductionTests === undefined || input.reproductionTests === null ? "" : reproductionSection(input.reproductionTests, input.baseCommit)}
 ## Issue のデータ（JSON）
 \`\`\`json
 ${JSON.stringify(issueData, null, 2)}

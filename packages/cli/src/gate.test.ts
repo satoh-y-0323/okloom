@@ -26,6 +26,7 @@ const base = {
   baselineChanges: [],
   e2eTestChanges: [],
   e2eRetry: null,
+  reproduction: null,
 } as const;
 
 function evidence(count: number): EvidenceFile[] {

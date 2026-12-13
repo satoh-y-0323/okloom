@@ -1150,6 +1150,8 @@ async function runCase(
       budget: new Budget(config.budget, Date.parse(log.record.startedAt)),
       stackNotes: stackNotes.section,
       strategy,
+      // 事例はラベルを持たないので、障害の Issue として扱わない
+      reproduction: false,
       // GitHub には何も出さない。結末を run.json に書くだけ
       outlet: {
         handOff: (headline) => {

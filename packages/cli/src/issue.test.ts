@@ -236,3 +236,30 @@ test("E2E のテストの置き場所を渡したときだけ、足す・書き�
   assert.match(text, /アサーションや事例を消す・緩める、skip を足す/);
   assert.match(text, /評価役が Issue と照らして 1 つずつ判定します/);
 });
+
+test("障害の Issue だけ、再現テストを先に作ることをゴール・理由・完了条件で渡し、置き場所を伝える（M6 #200）", () => {
+  assert.doesNotMatch(prompt(), /## 障害の再現テスト/);
+  const input = {
+    issue: { number: 7, title: "題名", url: "https://github.com/o/r/issues/7" },
+    sections,
+    projectDir: "examples/cli-py",
+    baseCommit: "0123456789abcdef0123456789abcdef01234567",
+    branch: "okloom/issue-7-x",
+    checkCommands: ["uv run pytest tests/unit"],
+    e2eCommands: ["uv run pytest tests/e2e"],
+    evidencePaths: ["e2e-results/"],
+    protectedPaths: [".okloom/", "tests/e2e/"],
+  };
+  const text = buildWorkerPrompt({ ...input, reproductionTests: ["tests/e2e/", "tests/unit/"] });
+  assert.match(text, /## 障害の再現テスト\n/);
+  assert.match(text, /- ゴール：直す前に、報告の障害を再現する失敗テストを作り/);
+  assert.match(text, /- 理由：/);
+  assert.match(
+    text,
+    /修正の前のコード（ベースのコミット `0123456789abcdef0123456789abcdef01234567`）で、報告の「起きたこと」と同じ現象のために落ちる/,
+  );
+  assert.match(text, /できれば E2E のテストにしてください）:\n- `tests\/e2e\/`\n- `tests\/unit\/`/);
+  assert.match(text, /再現テストがない・ベースでも通る・修正の後も落ちるときは不合格です/);
+  const nowhere = buildWorkerPrompt({ ...input, reproductionTests: [] });
+  assert.match(nowhere, /あなたが書けるテストの置き場所がありません/);
+});

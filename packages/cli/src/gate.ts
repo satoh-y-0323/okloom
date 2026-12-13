@@ -26,6 +26,13 @@
  * 評価役がファイルごとに判定する。評価役が判定した中身（judgedE2eTests）と同じものは、渡さなくても数えない
  * （decisions.md「M4 #88」）。
  *
+ * 呼ぶ側が reproduction: true を渡したら（障害の Issue）、7 の後に 8. reproduce（再現テスト）を動かす。作業役の差分の
+ * うちテストの置き場所（設定の e2e.tests と tests）の中で足した・書き換えたファイルを再現テストとし、ベースのコミットの
+ * 一時的な worktree に再現テストだけを載せて setup → check → e2e を動かし、どれかが落ちることを確かめる。作業役の
+ * コミットで通ることは 5〜7 が確かめる。再現テストがない・ベースでも通る・修正後も落ちる（check か e2e が observe で
+ * 落ちた）ときは不合格。ベースで落ちた出力が報告の現象か（関係のない失敗でないか）は評価役が判定する。結果は
+ * reproduction に残す（decisions.md「M6 #200」）。
+ *
  * check（5）と e2e（6・7）は、設定の modes で off・observe・enforce を選べる（decisions.md「M2 #59」）。
  * off は動かさない（両方 off なら setup も動かさない）。observe は動かすが、落ちても不合格にせず、
  * 止めていたはずの理由を結果の observed に残して次の段に進む。1〜4 は常に enforce。
@@ -43,11 +50,13 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import type { BaselineFormatting } from "./baseline-format.ts";
 import { killTree } from "./claude.ts";
@@ -61,6 +70,7 @@ import {
   isE2eTestPath,
   isEvidencePath,
   isProtectedPath,
+  isTestPath,
   type Mode,
   matchesAnyProtectedPattern,
   type OkloomConfig,
@@ -73,7 +83,13 @@ import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.t
 /** コマンドを動かす段 */
 export type CommandStage = "setup" | "check" | "e2e";
 
-export type GateStage = "config" | "worktree" | "protected" | CommandStage | "evidence";
+export type GateStage =
+  | "config"
+  | "worktree"
+  | "protected"
+  | CommandStage
+  | "evidence"
+  | "reproduce";
 
 export type GateFailureKind =
   /** 設定をベースのコミットから読めない、または不正（E2E のコマンドや証拠の置き場所がない場合を含む） */
@@ -89,7 +105,15 @@ export type GateFailureKind =
   /** E2E は通ったが、証拠が 1 つもない */
   | "evidence_missing"
   /** git の操作に失敗した */
-  | "git_error";
+  | "git_error"
+  /** 障害の Issue で、テストの置き場所の中で足した・書き換えたファイル（再現テスト）がない */
+  | "reproduction_missing"
+  /** 再現テストを載せたベースのコミットで、check と e2e がすべて通った（障害を再現していない） */
+  | "reproduction_passed_at_base"
+  /** 作業役のコミットで、check か e2e が落ちた（observe で止めなかったもの。修正後も落ちる） */
+  | "reproduction_failing_after_fix"
+  /** ベースのコミットの setup が落ちた（再現テストを動かす前の環境の失敗） */
+  | "reproduction_setup_failed";
 
 export type GateOptions = {
   /** 作業役の worktree（git の作業ディレクトリ）のパス */
@@ -142,6 +166,31 @@ export type GateOptions = {
    * 順番を取らない
    */
   readonly e2eTurn?: E2eTurn | undefined;
+  /**
+   * 障害の Issue なら true。8. 再現テストの段を動かす（decisions.md「M6 #200」）。省略時は動かさない
+   * （自動マージの前に最新のベースを取り込んだ後の ①② でも動かさない）
+   */
+  readonly reproduction?: boolean;
+};
+
+/** 再現テスト 1 つ（作業役の差分で、テストの置き場所の中で足した・書き換えたファイル） */
+export type ReproductionTest = {
+  /** リポジトリのルートからのパス（`/` 区切り） */
+  readonly path: string;
+  readonly status: "added" | "modified";
+};
+
+/** 再現テストの結果（decisions.md「M6 #200」） */
+export type Reproduction = {
+  readonly tests: readonly ReproductionTest[];
+  /** ベースのコミットに再現テストを載せて動かしたコマンド。ログは出力先の `logs/reproduce-*.log` */
+  readonly baseCommands: readonly CommandRun[];
+  /** ベースで最初に落ちたコマンド。落ちなければ null */
+  readonly baseFailure: CommandRun | null;
+  /** 作業役のコミットで、ベースで落ちたのと同じコマンドが通った記録（ゲートの commands の中のもの）。なければ null */
+  readonly afterFix: CommandRun | null;
+  /** ベースで落ち、作業役のコミットで通ったことを確かめたか */
+  readonly confirmed: boolean;
 };
 
 /** E2E の順番を取る。順番が来たら、順番を放す関数を返す */
@@ -298,6 +347,8 @@ type GateResultBase = {
   readonly e2eTestChanges: readonly E2eTestChange[];
   /** E2E の段をやり直したなら、その記録。やり直していなければ null */
   readonly e2eRetry: E2eRetry | null;
+  /** 再現テストの段を動かしたなら、その結果。動かしていなければ（障害の Issue でない・前の段で落ちた）null */
+  readonly reproduction: Reproduction | null;
 };
 
 export type GateResult =
@@ -316,6 +367,7 @@ export const STAGE_LABELS: Readonly<Record<GateStage, string>> = {
   check: "①型・lint・テスト",
   e2e: "②E2E",
   evidence: "②E2E の証拠",
+  reproduce: "再現テスト",
 };
 
 function toSlash(path: string): string {
@@ -582,6 +634,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   const e2eTestChanges: E2eTestChange[] = [];
   let modes: GateModes = { check: "enforce", e2e: "enforce" };
   let e2eRetry: E2eRetry | null = null;
+  let reproduction: Reproduction | null = null;
 
   const finish = (failure: GateFailure | null): GateResult => {
     const finishedAt = new Date();
@@ -602,6 +655,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       baselineChanges,
       e2eTestChanges,
       e2eRetry,
+      reproduction,
     };
     const result: GateResult =
       failure === null ? { ...base, ok: true, failure: null } : { ...base, ok: false, failure };
@@ -738,27 +792,34 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     ["e2e", config.e2e.commands],
   ];
   mkdirSync(join(outDir, "logs"), { recursive: true });
-  /** 1 つの段のコマンドを順に動かす。最初に落ちたものを返し、すべて通れば null。logSuffix はログの名前に足す */
+  /**
+   * 1 つの段のコマンドを順に動かす。最初に落ちたものを返し、すべて通れば null。logSuffix はログの名前に足す。
+   * at を渡すと、そのディレクトリで動かし、記録を at.sink に入れる（再現テストのベースのコミット。差分テストの
+   * 記録との違いも失敗に数える）。ログの名前の前に at.logPrefix を付ける
+   */
   const runCommands = async (
     stage: CommandStage,
     list: readonly string[],
     timeoutMs: number,
     logSuffix: string,
+    at?: { readonly cwd: string; readonly sink: CommandRun[]; readonly logPrefix: string },
   ): Promise<GateFailure | null> => {
+    const sink = at?.sink ?? commands;
+    const prefix = at?.logPrefix ?? "";
     for (const [index, command] of list.entries()) {
       let failure: GateFailure | null = null;
-      const logFile = `logs/${stage}${logSuffix}-${index + 1}.log`;
-      const reportFile = `logs/${stage}-${index + 1}-baseline.json`;
+      const logFile = `logs/${prefix}${stage}${logSuffix}-${index + 1}.log`;
+      const reportFile = `logs/${prefix}${stage}-${index + 1}-baseline.json`;
       const begin = Date.now();
       const exit = await executeCommand(
         command,
-        projectAbs,
+        at?.cwd ?? projectAbs,
         { ...env, [BASELINE_REPORT_ENV]: join(outDir, reportFile) },
         timeoutMs,
         join(outDir, logFile),
         outputEncoding,
       );
-      commands.push({
+      sink.push({
         stage,
         command,
         exitCode: exit.exitCode,
@@ -786,7 +847,10 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
         };
       } else if (exit.exitCode !== 0) {
         const changes =
-          stage === "check" && options.baselineChanges === "allow" && isBaselineCommand(command)
+          at === undefined &&
+          stage === "check" &&
+          options.baselineChanges === "allow" &&
+          isBaselineCommand(command)
             ? readBaselineReport(join(outDir, reportFile))
             : null;
         if (changes !== null) {
@@ -853,9 +917,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   // 7. 証拠（e2e のモードに従う）
   if (modes.e2e === "off") {
     skippedStages.push("evidence");
-    return finish(null);
-  }
-  if (evidence.length === 0) {
+  } else if (evidence.length === 0) {
     const missing: GateFailure = {
       stage: "evidence",
       kind: "evidence_missing",
@@ -868,10 +930,153 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     if (modes.e2e !== "observe") return finish(missing);
     // E2E のコマンドが落ちたのを記録したなら、証拠がないことは重ねて記録しない
     if (!observed.some((o) => o.stage === "e2e")) observed.push(missing);
-    return finish(null);
+  } else if (!observed.some((o) => o.stage === "e2e")) {
+    passedStages.push("evidence");
   }
-  if (!observed.some((o) => o.stage === "e2e")) passedStages.push("evidence");
+
+  // 8. 再現テスト（障害の Issue だけ。modes によらず enforce。decisions.md「M6 #200」）
+  if (options.reproduction !== true) return finish(null);
+  const reproduceFail = (
+    kind: GateFailureKind,
+    reason: string,
+    extra: Partial<Pick<GateFailure, "command" | "paths" | "outputTail" | "logFile">> = {},
+  ): GateResult => fail("reproduce", kind, reason, extra);
+  if (config.e2e.tests.length === 0 && config.tests.length === 0) {
+    return reproduceFail(
+      "config_invalid",
+      "障害の Issue の再現テストを見分けるテストの置き場所が、設定にありません。設定の tests（単体テストなど）か e2e.tests（E2E のテスト）を書いてください",
+    );
+  }
+  if (modes.check === "off" && modes.e2e === "off") {
+    return reproduceFail(
+      "config_invalid",
+      "check と e2e がどちらも off なので、障害の Issue の再現テストを動かせません。設定の modes の check か e2e を off 以外にしてください",
+    );
+  }
+  const tests: ReproductionTest[] = nameStatusList(diff.stdout).flatMap(({ status, path }) => {
+    if (status === "deleted") return [];
+    if (!path.toLowerCase().startsWith(projectPrefix.toLowerCase())) return [];
+    return isTestPath(config, path.slice(projectPrefix.length)) ? [{ path, status }] : [];
+  });
+  if (tests.length === 0) {
+    return reproduceFail(
+      "reproduction_missing",
+      `障害を再現するテストがありません。テストの置き場所（${[...config.e2e.tests, ...config.tests].join(", ")}）の中に、報告の障害を再現するテストを足すか書き換えてコミットしてください。ベースのコミットで落ち、修正の後に通ることを Okloom が確かめます`,
+    );
+  }
+  const testPaths = tests.map((test) => test.path);
+  const failedAfterFix = observed.filter((o) => o.stage === "check" || o.stage === "e2e");
+  if (failedAfterFix.length > 0) {
+    const first = failedAfterFix[0] as GateObservation;
+    return reproduceFail(
+      "reproduction_failing_after_fix",
+      `修正の後のコミットで、テストが通っていません（${failedAfterFix.map((o) => `${STAGE_LABELS[o.stage]}: ${o.reason}`).join("、")}）。障害の Issue では、再現テストを含むテストが修正の後に通ることを確かめるので、check と e2e が通るようにしてください`,
+      {
+        command: first.command,
+        paths: testPaths,
+        outputTail: first.outputTail,
+        logFile: first.logFile,
+      },
+    );
+  }
+  const head = git(["rev-parse", "HEAD"], worktreeDir);
+  if (!head.ok) return reproduceFail("git_error", head.error);
+  const scratch = mkdtempSync(join(tmpdir(), "okloom-repro-"));
+  const baseDir = join(scratch, "worktree");
+  const added = git(
+    ["worktree", "add", "--detach", "--quiet", baseDir, options.baseRef],
+    worktreeDir,
+  );
+  if (!added.ok) {
+    rmSync(scratch, { recursive: true, force: true });
+    return reproduceFail(
+      "git_error",
+      `ベースのコミットの一時的な worktree を作れません: ${added.error}`,
+    );
+  }
+  const baseCommands: CommandRun[] = [];
+  let baseFailure: GateFailure | null = null;
+  try {
+    // 再現テストだけを、作業役のコミットの中身でベースに載せる（足したものは足す）
+    const overlay = git(["checkout", head.stdout.trim(), "--", ...testPaths.map(literal)], baseDir);
+    if (!overlay.ok) return reproduceFail("git_error", overlay.error);
+    const baseProject = resolve(baseDir, options.projectDir);
+    const at = { cwd: baseProject, sink: baseCommands, logPrefix: "reproduce-" };
+    for (const [stage, list] of stages) {
+      if (modeOf(stage) === "off") continue;
+      const timeoutMs = options.timeoutMs?.[stage] ?? DEFAULT_COMMAND_TIMEOUT_MS;
+      const release =
+        stage === "e2e" && options.e2eTurn !== undefined ? await options.e2eTurn() : null;
+      try {
+        baseFailure = await runCommands(stage, list, timeoutMs, "", at);
+      } finally {
+        release?.();
+      }
+      if (baseFailure === null) continue;
+      if (stage === "setup") {
+        reproduction = {
+          tests,
+          baseCommands,
+          baseFailure: baseCommands.at(-1) ?? null,
+          afterFix: null,
+          confirmed: false,
+        };
+        return reproduceFail(
+          "reproduction_setup_failed",
+          `ベースのコミットで setup が落ちたので、再現テストを動かせませんでした（${baseFailure.reason}）`,
+          {
+            command: baseFailure.command,
+            paths: testPaths,
+            outputTail: baseFailure.outputTail,
+            logFile: baseFailure.logFile,
+          },
+        );
+      }
+      break;
+    }
+  } finally {
+    removeTempWorktree(worktreeDir, baseDir, scratch);
+  }
+  const failedRun =
+    baseFailure === null
+      ? null
+      : (baseCommands.find((run) => run.logFile === baseFailure?.logFile) ?? null);
+  const afterFix =
+    failedRun === null
+      ? null
+      : (commands.find(
+          (run) =>
+            run.stage === failedRun.stage &&
+            run.command === failedRun.command &&
+            run.exitCode === 0,
+        ) ?? null);
+  reproduction = {
+    tests,
+    baseCommands,
+    baseFailure: failedRun,
+    afterFix,
+    confirmed: failedRun !== null,
+  };
+  if (baseFailure === null) {
+    return reproduceFail(
+      "reproduction_passed_at_base",
+      "再現テストを載せたベースのコミット（修正の前のコード）でも、check と e2e がすべて通りました。再現テストが報告の障害を再現していません。修正の前のコードで、報告の現象のために落ちるテストにしてください",
+      { paths: testPaths },
+    );
+  }
+  passedStages.push("reproduce");
   return finish(null);
+}
+
+/** 再現テストに使った一時的な worktree を消す。消せなくても（Windows でファイルが使われているなど）ゲートは止めない */
+function removeTempWorktree(repoDir: string, dir: string, scratch: string): void {
+  git(["worktree", "remove", "--force", dir], repoDir);
+  try {
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+  } catch {
+    // 一時ディレクトリなので、残っても OS が片付ける
+  }
+  git(["worktree", "prune"], repoDir);
 }
 
 function collectEvidence(
@@ -960,6 +1165,9 @@ function cell(text: string): string {
   return text.replaceAll("|", "\\|").replaceAll("\n", " ");
 }
 
+/** PR の本文に載せる再現テストの出力の末尾の長さ */
+const REPRO_TAIL_CHARS = 2_000;
+
 /** PR の本文の既定の上限。GitHub の本文の上限（65,536 文字）から、ほかの記述の分を残す */
 export const DEFAULT_REPORT_MAX_CHARS = 20_000;
 
@@ -1002,6 +1210,37 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
       ...result.e2eTestChanges.map((c) => `- \`${cell(c.path)}\`（${describeE2eTestChange(c)}）`),
       "",
     );
+  }
+  const reproBlock: string[] = [];
+  if (result.reproduction !== null) {
+    const r = result.reproduction;
+    lines.push(
+      `**障害の再現テスト**：${r.confirmed ? "修正の前のコード（ベースのコミット）で落ち、修正の後のコミットで通ることを Okloom が確かめました。落ちた出力が報告の現象かは評価役が判定します" : "確かめられませんでした"}`,
+      "",
+      ...r.tests.map(
+        (t) => `- \`${cell(t.path)}\`（${t.status === "added" ? "追加" : "書き換え"}）`,
+      ),
+      "",
+    );
+    const runLine = (label: string, run: CommandRun): string =>
+      `- ${label}: ${STAGE_LABELS[run.stage]} \`${cell(run.command)}\`（${commandOutcome(run)}。ログ \`${cell(run.logFile)}\`）`;
+    if (r.baseFailure !== null) lines.push(runLine("ベースで落ちたコマンド", r.baseFailure));
+    if (r.afterFix !== null) lines.push(runLine("修正の後に通ったコマンド", r.afterFix));
+    if (r.baseFailure !== null || r.afterFix !== null) lines.push("");
+    for (const [label, run] of [
+      ["ベースで落ちた出力の末尾", r.baseFailure],
+      ["修正の後に通った出力の末尾", r.afterFix],
+    ] as const) {
+      if (run === null || run.outputTail.trim() === "") continue;
+      reproBlock.push(
+        "",
+        `<details><summary>${label}</summary>`,
+        "",
+        fence(run.outputTail.slice(-REPRO_TAIL_CHARS)),
+        "",
+        "</details>",
+      );
+    }
   }
   const retryBlock: string[] = [];
   if (result.e2eRetry !== null) {
@@ -1054,6 +1293,7 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
     lines.join("\n").length -
     tailBlock.join("\n").length -
     retryBlock.join("\n").length -
+    reproBlock.join("\n").length -
     200;
   if (evidenceRows.length > 0) {
     const shown: string[] = [];
@@ -1071,6 +1311,6 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
       );
     }
   }
-  const text = [...lines, ...tailBlock, ...retryBlock].join("\n");
+  const text = [...lines, ...tailBlock, ...retryBlock, ...reproBlock].join("\n");
   return text.length > maxChars ? `${text.slice(0, maxChars - 20)}\n\n（以下省略）` : text;
 }

@@ -51,6 +51,8 @@ const configOf = (label: string) => ({
   version: 1,
   check: { commands: ["node check.mjs"] },
   e2e: { commands: ["node e2e.mjs"], evidence: ["evidence/"] },
+  // 障害の Issue の再現テストの置き場所（M6 #200）
+  tests: ["tests/"],
   protectedPaths: ["check.mjs", "e2e.mjs"],
   issueLabels: ["okloom", label],
   approval: { maxChangedFiles: 5, maxChangedLines: 50, escalateLabels: ["security"] },
@@ -59,8 +61,15 @@ const configOf = (label: string) => ({
 });
 
 // ① は src/ のどれかが broken なら落ちる。src/rules.txt が no-ok なら、ok のファイルがあると落ちる
-// （ベースだけなら通り、PR と合わせると落ちる変更を作るため）。② は src/ の中身を証拠に書く
-const CHECK = `import { existsSync, readdirSync, readFileSync } from "node:fs";
+// （ベースだけなら通り、PR と合わせると落ちる変更を作るため）。tests/ のテストも動かす。② は src/ の中身を証拠に書く
+const CHECK = `import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+for (const file of existsSync("tests") ? readdirSync("tests") : []) {
+  if (spawnSync(process.execPath, ["tests/" + file], { stdio: "inherit" }).status !== 0) {
+    console.error("check: tests/" + file + " failed");
+    process.exit(1);
+  }
+}
 const values = readdirSync("src").map((name) => [name, readFileSync("src/" + name, "utf8").trim()]);
 if (values.some(([, value]) => value === "broken")) {
   console.error("check: broken");
@@ -484,12 +493,19 @@ test("人が止める：取り込んだ後に障害の Issue に重大度 high �
     .join("\n\n");
   f.gh([{ ...issueOf(5), body, labels: ["okloom", "example:app", "incident"] }]);
   const label = [process.execPath, fakeGh, "issue", "edit", "5", "--add-label", "severity:high"];
+  // 障害の Issue なので、再現テスト（value が ok でなければ落ちる）も足す（M6 #200）
+  const reproTest = `import { readFileSync } from "node:fs";
+if (readFileSync("src/value.txt", "utf8").trim() !== "ok") process.exit(1);
+`;
   const result = runSync(f, "app", [
-    worker("ok", [label]),
+    {
+      ...worker("ok", [label]),
+      writeFiles: { "src/value.txt": "ok\n", "tests/value.test.mjs": reproTest },
+    },
     {
       ...evaluator,
       structuredOutput: {
-        criteria: [1, 2].map((index) => ({
+        criteria: [1, 2, 3].map((index) => ({
           index,
           result: "pass",
           reason: "ok",

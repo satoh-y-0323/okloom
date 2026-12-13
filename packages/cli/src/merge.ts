@@ -330,6 +330,15 @@ export function summarizeGate(dir: string, gate: GateResult): GateSummary {
             reason: gate.e2eRetry.firstFailure.reason,
             logFile: gate.e2eRetry.firstFailure.logFile,
           },
+    reproduction:
+      gate.reproduction === null
+        ? null
+        : {
+            confirmed: gate.reproduction.confirmed,
+            tests: gate.reproduction.tests.map((test) => test.path),
+            baseLogFile: gate.reproduction.baseFailure?.logFile ?? null,
+            afterFixLogFile: gate.reproduction.afterFix?.logFile ?? null,
+          },
   };
 }
 

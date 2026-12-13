@@ -627,3 +627,39 @@ test("E2E のテストが変わっていれば、プロンプトでファイル�
     /記録との違いがすべて intended で、E2E のテストの変更がすべて intended なら合格/,
   );
 });
+
+test("再現テストの結果があれば、ベースで落ちた出力が報告の現象かを判定させる（M6 #200）", () => {
+  assert.doesNotMatch(buildEvaluatorPrompt(promptInput), /障害の再現テスト/);
+  const run = (logFile: string, exitCode: number) => ({
+    stage: "check" as const,
+    command: "npm run check",
+    exitCode,
+    signal: null,
+    timedOut: false,
+    timeoutMs: 600_000,
+    durationMs: 1000,
+    logFile,
+    outputTail: "",
+  });
+  const prompt = buildEvaluatorPrompt({
+    ...promptInput,
+    e2eTestChanges: [{ path: "e2e/sum.spec.ts", status: "added", insertions: 10, deletions: 0 }],
+    reproduction: {
+      tests: [{ path: "e2e/sum.spec.ts", status: "added" }],
+      baseCommands: [run("logs/reproduce-check-1.log", 1)],
+      baseFailure: run("logs/reproduce-check-1.log", 1),
+      afterFix: run("logs/check-1.log", 0),
+      confirmed: true,
+    },
+  });
+  // E2E のテストの変更の判定（5）の次に置く
+  assert.match(
+    prompt,
+    /\n6\. 下の「検証ゲートの結果」の「障害の再現テスト」は、Okloom がベースのコミット（修正の前のコード）に再現テストのファイル（`e2e\/sum\.spec\.ts`）だけを載せて/,
+  );
+  assert.match(
+    prompt,
+    /ベースで落ちた出力（検証ゲートの記録の `logs\/reproduce-check-1\.log`）を読み/,
+  );
+  assert.match(prompt, /関係のない理由だけで落ちていれば、その条件を fail にする/);
+});

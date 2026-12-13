@@ -117,6 +117,8 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "gate.baseline": "検証ゲート ①：現在の動作の記録との差分テスト（okloom baseline）が落ちた",
   "gate.e2e": "検証ゲート ②：E2E が落ちた",
   "gate.evidence": "検証ゲート ②：E2E の証拠がない",
+  "gate.reproduce":
+    "検証ゲート：障害の再現テストを確かめられなかった（ない・ベースでも通る・修正後も落ちる）",
   "evaluator.fail": "評価役 ③：完了条件を満たさないと判定した",
   "evaluator.needs_human": "評価役 ③：Issue のままでは決められない（人が決めるべき）と判定した",
   "evaluator.invalid_verdict": "評価役 ③：判定の形が崩れた",

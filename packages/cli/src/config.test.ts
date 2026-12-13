@@ -19,6 +19,7 @@ import {
   isEvidencePath,
   isProtectedPath,
   isSecretSafeCommand,
+  isTestPath,
   matchSecretPath,
   parseConfig,
   readConfigAtRef,
@@ -49,6 +50,7 @@ test("最小の設定に既定値を埋める", () => {
     setup: [],
     check: { commands: ["npm run check"] },
     e2e: { commands: ["npm run e2e"], evidence: ["test-results/"], tests: [] },
+    tests: [],
     protectedPaths: [".okloom/", ".claude/"],
     issueLabels: ["okloom"],
     maxFailures: 3,
@@ -540,6 +542,26 @@ test("e2e.tests：E2E のテストの置き場所を読み、評価役が enforc
   assert.ok(none.ok);
   assert.deepEqual(none.config.e2e.tests, []);
   assert.equal(e2eTestsJudged(none.config), false);
+});
+
+test("tests：E2E 以外のテストの置き場所を読み、isTestPath は e2e.tests と tests のどちらかの中を見分ける（M6 #200）", () => {
+  const result = validateConfig({
+    ...minimal,
+    e2e: { ...minimal.e2e, tests: ["e2e/"] },
+    tests: ["tests/unit/", "src/app.test.ts"],
+  });
+  assert.ok(result.ok);
+  const config = result.config;
+  assert.deepEqual(config.tests, ["tests/unit/", "src/app.test.ts"]);
+  assert.equal(isTestPath(config, "e2e/a.spec.ts"), true);
+  assert.equal(isTestPath(config, "tests/unit/test_a.py"), true);
+  assert.equal(isTestPath(config, "src/app.test.ts"), true);
+  assert.equal(isTestPath(config, "src/app.ts"), false);
+  // E2E のテストの置き場所ではないので、評価役の判定（M4 #88）には入らない
+  assert.equal(isE2eTestPath(config, "tests/unit/test_a.py"), false);
+  const problems = problemsOf({ ...minimal, tests: ["../x/", ""] });
+  assert.match(problems, /tests\[0\]: \.\.\/x\/: /);
+  assert.match(problems, /tests\[1\]: 空でない文字列/);
 });
 
 test("e2e.tests：常に保護するパスと重なるもの・不正なパスは示す（M4 #88）", () => {

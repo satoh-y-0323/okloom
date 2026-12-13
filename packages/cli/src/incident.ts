@@ -290,7 +290,8 @@ ${missing.map((field) => `- ${formatMissingField(field)}`).join("\n")}
 
 /**
  * 作業役と評価役に渡す欄。障害の Issue にはゴール・理由・完了条件の見出しがないので、ゴールと完了条件は
- * Okloom が決まった文で書き、報告の中身はそれぞれの欄にデータとして入れる
+ * Okloom が決まった文で書き、報告の中身はそれぞれの欄にデータとして入れる。完了条件には、再現テストを先に作る
+ * こと（decisions.md「M6 #200」）を入れ、評価役が再現テストが報告の現象を再現しているかを判定する
  */
 export function incidentSections(fields: IncidentFields): IssueSections {
   const inGoalOrReason: readonly IncidentFieldId[] = ["what", "expected", "impact"];
@@ -302,7 +303,8 @@ export function incidentSections(fields: IncidentFields): IssueSections {
     reason: `障害の報告があった。\n\n### 起きたこと\n${fields.what}\n\n### 影響範囲\n${fields.impact}`,
     done: [
       "- 報告の再現手順のとおりに操作すると、起きたことが起きず、期待した動きになる",
-      "- 報告の障害が起きないことを確かめる自動テスト（できれば E2E）を足し、修正の後に通る",
+      "- 報告の障害を再現する自動テスト（できれば E2E）を足し、修正の前のコード（ベースのコミット）で落ち、修正の後に通る（落ちることと通ることは Okloom の検証ゲートが確かめる）",
+      "- 再現テストは、報告の「起きたこと」と同じ現象のために落ちる（テストの書き誤りや、修正で足した関数・ファイルがないことなど、関係のない理由だけで落ちていない）",
     ].join("\n"),
     decide: "",
     prerequisites: "",
