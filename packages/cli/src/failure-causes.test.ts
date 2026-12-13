@@ -330,6 +330,54 @@ test("評価役：判定の形の崩れ・worktree の変更・claude の失敗�
   }
 });
 
+test("評価役：人が決めるべきと判定して人に回した実行は evaluator.needs_human にし、試行の上限の evaluator.fail と分ける（M5 #188）", () => {
+  const ok = { dir: "gate-1", ok: true, stage: null, kind: null, reason: null, durationMs: 1 };
+  const item = classify(
+    loaded({
+      status: "needs_human",
+      reason: "評価役が、この Issue のままでは決められないことがあると判定した",
+      attempts: [
+        attemptOf({
+          outcome: "evaluator_needs_human",
+          gate: ok,
+          evaluator: {
+            dir: "evaluator-1",
+            status: "needs_human",
+            reason: "Issue のままでは決められないこと: 条件 1 と 4 が食い違う",
+            durationMs: 1,
+            costUsd: 0.3,
+          },
+        }),
+      ],
+    }),
+  );
+  assert.equal(item.cause.id, "evaluator.needs_human");
+  assert.match(item.cause.detail, /条件 1 と 4 が食い違う/);
+  assert.equal(
+    causeLabel(item.cause.id),
+    "評価役 ③：Issue のままでは決められない（人が決めるべき）と判定した",
+  );
+  const exhausted = classify(
+    loaded({
+      status: "needs_human",
+      attempts: [
+        attemptOf({
+          outcome: "evaluator_failed",
+          gate: ok,
+          evaluator: {
+            dir: "evaluator-1",
+            status: "fail",
+            reason: "x",
+            durationMs: 1,
+            costUsd: 0.3,
+          },
+        }),
+      ],
+    }),
+  );
+  assert.equal(exhausted.cause.id, "evaluator.fail");
+});
+
 test("自動マージ：衝突・マージ後の不合格は失敗、承認判定で人に回した巡と人が止めたものは失敗に数えない", () => {
   const merge = (
     status: NonNullable<RunRecord["merge"]>["status"],

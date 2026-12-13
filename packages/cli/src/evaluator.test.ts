@@ -114,6 +114,52 @@ test("不合格の条件か、テストを避ける迂回の指摘があれば�
   assert.equal(verdictPasses(bypass.verdict), false);
 });
 
+test("人が決めるべきことの指摘（needs_human）は、完了条件がすべて合格でも不合格にし、作業役と人に理由を示す（M5 #188）", () => {
+  const validation = validateVerdict(
+    {
+      ...good,
+      concerns: [
+        {
+          kind: "needs_human",
+          detail: "条件 1 と 2 が食い違う。どちらを取るか人が決める",
+          paths: [],
+        },
+        { kind: "not_simplest", detail: "重複がある", paths: [] },
+      ],
+    },
+    2,
+  );
+  assert.ok(validation.ok);
+  assert.equal(verdictPasses(validation.verdict), false);
+  assert.deepEqual(VERDICT_SCHEMA.properties.concerns.items.properties.kind.enum, [
+    "test_bypass",
+    "not_simplest",
+    "needs_human",
+    "other",
+  ]);
+  const needsHuman = result({
+    status: "needs_human",
+    reason: "Issue のままでは決められないこと: 条件 1 と 2 が食い違う。どちらを取るか人が決める",
+    verdict: validation.verdict,
+  });
+  assert.match(
+    formatEvaluationReport(needsHuman),
+    /### 評価役：不合格（Issue のままでは決められない。人に回す）/,
+  );
+  assert.match(formatEvaluationReport(needsHuman), /needs_human: 条件 1 と 2 が食い違う/);
+  const feedback = formatEvaluationFeedback(needsHuman);
+  assert.match(feedback, /- 人が決めること: 条件 1 と 2 が食い違う。どちらを取るか人が決める/);
+  assert.doesNotMatch(feedback, /重複がある/);
+
+  // 知らない種類は形の崩れ
+  const unknown = validateVerdict(
+    { ...good, concerns: [{ kind: "human", detail: "x", paths: [] }] },
+    2,
+  );
+  assert.ok(!unknown.ok);
+  if (!unknown.ok) assert.match(unknown.problems.join("\n"), /"needs_human"/);
+});
+
 test("判定の JSON Schema は、ランナーの検証と同じ項目を必須にする", () => {
   assert.deepEqual(VERDICT_SCHEMA.required, ["criteria", "concerns", "summary", "okloomReports"]);
   assert.deepEqual(VERDICT_SCHEMA.properties.criteria.items.required, [
@@ -172,6 +218,10 @@ test("プロンプトは Issue を JSON で、差分をフェンスで埋め込�
   assert.ok(prompt.includes("    - `npm run check`\n    - `npm run e2e`"));
   assert.ok(prompt.includes("````diff\n+```\n+中身\n````"));
   assert.ok(prompt.includes("/runs/1/gate-1"));
+  // Issue のままでは決められないことを見る手順と、人に回すこと（M5 #188）
+  assert.match(prompt, /4\. Issue のままでは決められないことがないかを見る/);
+  assert.match(prompt, /concerns に kind "needs_human" で/);
+  assert.match(prompt, /needs_human があれば、合否にかかわらず人に回します/);
 });
 
 function result(overrides: Partial<EvaluationResult>): EvaluationResult {
@@ -330,7 +380,7 @@ test("記録と違った入力があれば、プロンプトで入力ごとの�
   const withChanges = buildEvaluatorPrompt({ ...input, baselineIds: ["help", "no-args"] });
   assert.match(
     withChanges,
-    /4\. 下の「検証ゲートの結果」の「現在の動作の記録と違う入力」（`help`、`no-args`）/,
+    /5\. 下の「検証ゲートの結果」の「現在の動作の記録と違う入力」（`help`、`no-args`）/,
   );
   assert.match(withChanges, /ヘルプから隠す/);
   assert.match(withChanges, /- baselineChanges: 記録と違った入力 1 つにつき 1 つ/);
@@ -552,7 +602,7 @@ test("E2E のテストが変わっていれば、プロンプトでファイル�
   const withChanges = buildEvaluatorPrompt({ ...promptInput, e2eTestChanges: changes });
   assert.match(
     withChanges,
-    /4\. 下の「検証ゲートの結果」の「E2E のテストの変更」（`e2e\/tasks\.spec\.ts`（書き換え。6 行を足し、0 行を消した）、`e2e\/rename\.spec\.ts`（追加。12 行を足し、0 行を消した））/,
+    /5\. 下の「検証ゲートの結果」の「E2E のテストの変更」（`e2e\/tasks\.spec\.ts`（書き換え。6 行を足し、0 行を消した）、`e2e\/rename\.spec\.ts`（追加。12 行を足し、0 行を消した））/,
   );
   assert.match(withChanges, /アサーションや事例を消す・緩める、skip を足す/);
   // 完了条件の判定（1）でも、ランナーが差分から数えた E2E のテストの変更を事実として渡す（M4 #136）
@@ -570,8 +620,8 @@ test("E2E のテストが変わっていれば、プロンプトでファイル�
     baselineIds: ["help"],
     e2eTestChanges: changes,
   });
-  assert.match(both, /\n4\. 下の「検証ゲートの結果」の「現在の動作の記録と違う入力」/);
-  assert.match(both, /\n5\. 下の「検証ゲートの結果」の「E2E のテストの変更」/);
+  assert.match(both, /\n5\. 下の「検証ゲートの結果」の「現在の動作の記録と違う入力」/);
+  assert.match(both, /\n6\. 下の「検証ゲートの結果」の「E2E のテストの変更」/);
   assert.match(
     both,
     /記録との違いがすべて intended で、E2E のテストの変更がすべて intended なら合格/,

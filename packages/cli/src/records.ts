@@ -84,6 +84,11 @@ export const ATTEMPT_OUTCOMES = [
    * 足した値。版は上げない。この値を知らない前の版の Okloom は、この記録を読み飛ばす）
    */
   "no_changes",
+  /**
+   * ③ の評価役が、Issue のままでは決められない（人が決めるべき）と判定した。作業役に直させずに人に回す
+   * （M5 #188 で足した値。版は上げない）
+   */
+  "evaluator_needs_human",
 ] as const;
 export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
 

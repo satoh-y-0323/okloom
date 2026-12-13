@@ -56,6 +56,7 @@ const OUTCOME_LABELS: Readonly<Record<AttemptOutcome, string>> = {
   blocked: "中断（作業役には直せない）",
   worker_failed: "中断（作業役が終わらなかった）",
   no_changes: "中断（作業役がコミットを作らなかった）",
+  evaluator_needs_human: "人に回す（③ が Issue のままでは決められないと判定）",
 };
 
 /**
@@ -301,6 +302,13 @@ export function formatHandOffComment(input: HandOffInput): string {
       `まだ片付いていないなら、作業役に足りなかった情報（どこがまだ違うか）を Issue に書き足してから \`${LABEL_NEEDS_HUMAN}\` ラベルを外すと、次の \`okloom run\` でベースの最新から取り込み直します。`,
     );
     return lines.join("\n");
+  }
+  if (input.attempts.at(-1)?.outcome === "evaluator_needs_human") {
+    // 評価役が人が決めるべきと判定した。作業役にはやり直させていない（decisions.md「M5 #188」）
+    lines.push(
+      "評価役は、この Issue のままでは決められないこと（上の「人が決めること」）があると判定したので、作業役にやり直させずに人に回しました。作業役の変更はマージしていません。",
+      "",
+    );
   }
   lines.push(
     input.pushed

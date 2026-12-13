@@ -396,6 +396,28 @@ test("作業役がコミットを作らなかった回は、作業役の申告�
   assert.doesNotMatch(comment, /手元のブランチ/);
 });
 
+test("評価役が人が決めるべきと判定した回は、その理由と、やり直させずに人に回したことを書く（M5 #188）", () => {
+  const needsHuman: AttemptRecord = {
+    ...(attempts[0] as AttemptRecord),
+    outcome: "evaluator_needs_human",
+    feedback: "評価役の判定で不合格になりました。\n- 人が決めること: 条件 1 と 4 が食い違う",
+  };
+  const comment = formatHandOffComment({
+    runId: "r1",
+    branch: "okloom/issue-12-r1",
+    attempts: [needsHuman],
+    headline: "評価役が人に回しました。",
+    pushed: false,
+  });
+  assert.match(
+    comment,
+    /### 1 回目：人に回す（③ が Issue のままでは決められないと判定）[\s\S]*人が決めること: 条件 1 と 4 が食い違う/,
+  );
+  assert.match(comment, /作業役にやり直させずに人に回しました。作業役の変更はマージしていません/);
+  assert.match(comment, /手元のブランチ `okloom\/issue-12-r1`/);
+  assert.match(comment, /`okloom:needs-human` ラベルを外す/);
+});
+
 test("各回の結果の表に、E2E を同じコミットでやり直したことを書く。#149 より前の記録（e2eRetry がない）はそのまま（M4 #149）", () => {
   const [first, second] = attempts as [AttemptRecord, AttemptRecord];
   const retry = {
