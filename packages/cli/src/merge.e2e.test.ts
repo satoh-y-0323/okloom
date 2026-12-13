@@ -212,20 +212,26 @@ function runAsync(
   project: string,
   runs: FakeRun[],
   script: string,
-): Promise<{ status: number | null; stdout: string; stderr: string }> {
+): Promise<{ status: number | null; stdout: string; stderr: string }> & { stdout: () => string } {
   const { command, args, options } = runArgs(f, project, runs, script);
-  return new Promise((resolve) => {
-    const child = spawn(command, args, { cwd: options.cwd, env: options.env });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    child.on("close", (status) => resolve({ status, stdout, stderr }));
-  });
+  let output = "";
+  const promise = new Promise<{ status: number | null; stdout: string; stderr: string }>(
+    (resolve) => {
+      const child = spawn(command, args, { cwd: options.cwd, env: options.env });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+        stdout += chunk;
+        output = stdout;
+      });
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      child.on("close", (status) => resolve({ status, stdout, stderr }));
+    },
+  );
+  // 動いている途中の標準出力を読めるようにする（順番待ちに入ったかを確かめる）
+  return Object.assign(promise, { stdout: () => output });
 }
 
 const issueOf = (number: number, label = "example:app"): FakeGhIssue => ({
@@ -600,9 +606,13 @@ test("順番待ち：ほかの実行がマージの順番を持っていれば�
   // このテストのプロセス（生きている）が持っている印
   writeFileSync(lockPath, JSON.stringify({ pid: process.pid, host: hostname(), runId: "other" }));
   const pending = runAsync(f, "app", [worker("ok"), evaluator], "claude-script.json");
-  // PR を作って順番待ちに入るまで待ってから、印を消す
+  // 順番待ちに入った（待っていると表示した）のを見てから、しばらく待って印を消す。PR ができた時刻から
+  // 数えると、遅い機械では順番待ちに入るまでの時間が待ちに食い込む
   const started = Date.now();
-  while (!(f.state().pullRequests ?? []).length && Date.now() - started < 20_000) {
+  while (
+    !/のマージが終わるのを待っています/.test(pending.stdout()) &&
+    Date.now() - started < 60_000
+  ) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   await new Promise((resolve) => setTimeout(resolve, 800));
