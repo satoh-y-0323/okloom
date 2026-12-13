@@ -252,10 +252,27 @@ for (const name of ["web-ts", "cli-py"]) {
       // Biome は .okloom/ の JSON も整形の対象にする。Okloom の JSON.stringify の形は、配列を複数行に展開する
       const formatted = /\| 整形 \| `npm run format` \| 通る \| 整形した: (.*) \|/.exec(pr.body);
       assert.ok(formatted !== null, pr.body);
-      for (const file of [".okloom/readiness.json", ".okloom/config.json"]) {
-        assert.ok(formatted[1]?.includes(`\`${file}\``), `${file} を整形していない`);
+      assert.ok(
+        formatted[1]?.includes("`.okloom/config.json`"),
+        ".okloom/config.json を整形していない",
+      );
+      // 報告は、--commands --run と --baseline --run が書いたときに整えてある（#194）ので、PR では変わらない
+      for (const written of [run, recorded]) {
+        assert.match(
+          written.stdout,
+          /\.okloom\/readiness\.json[^\n]*をプロジェクトの整形のコマンドで整えました/,
+          written.stdout,
+        );
       }
+      assert.ok(
+        !formatted[1]?.includes("`.okloom/readiness.json`"),
+        ".okloom/readiness.json が PR の整形で変わった（init が整えていない）",
+      );
       const show = (path: string) => git(["show", `${pr.head}:${path}`], origin);
+      assert.equal(
+        show(".okloom/readiness.json"),
+        readFileSync(join(repo, ".okloom/readiness.json"), "utf8").trim(),
+      );
       assert.deepEqual(JSON.parse(show(".okloom/config.json")), updated.projects[0]?.config);
       assert.match(show(".okloom/config.json"), /"setup": \["npm ci", "npm run e2e:install"\]/);
     }
