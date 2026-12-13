@@ -87,6 +87,7 @@ const evaluation: EvaluationResult = {
   claudeFailure: null,
   reports: [],
   trace: null,
+  leftoverProcesses: null,
   sessionId: "s",
   costUsd: 0.25,
   startedAt: "",

@@ -15,6 +15,10 @@
  * 使う（checks を確かめる）ので、採点ごとに見分ける：`result.json` があれば終わった、なければ `process.json`
  * （liveness.ts）で止まったか動いているかを決める。動いている・分からない採点のものは消さない。
  * 採点のブランチは採点の使い捨てなので、--branches がなくても消す。
+ *
+ * worktree を消す前に、その中で起動されたまま残ったプロセス（作業役のテストが起動したサーバーなど）を止める
+ * （leftover-processes.ts。docs/decisions.md「M5 #185」）。見つけ方は作業ディレクトリとコマンドラインで、
+ * Windows はコマンドラインだけ（ジョブは Okloom が終われば OS が片付けている）。
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, rmSync } from "node:fs";
@@ -22,6 +26,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { isEvidencePath, readConfigAtRef } from "./config.ts";
+import { findProcessesIn, formatSweep, sweepLeftoverProcesses } from "./leftover-processes.ts";
 import { type Liveness, livenessOf } from "./liveness.ts";
 import { evalsDirOf, type RunRecord, readRunRecords, runsDirOf } from "./records.ts";
 
@@ -34,6 +39,8 @@ export const CLEAN_HELP = `使い方: okloom clean [オプション]
 実行記録があり、終わった（実行中でない）実行。実行記録・リモートのブランチ・PR・Issue には触れない。
 コミットされていない変更や、追跡していないファイル（.gitignore で除いたものと、E2E の証拠の置き場所の
 中のものは除く）が残る worktree は、消さずに理由を出す。
+
+worktree を消す前に、その中で起動されたまま残ったプロセス（テストが起動したサーバーなど）を止める。
 
 okloom eval・okloom compare の採点（okloom/evals/）が残した worktree と手元のブランチ
 （okloom/eval-<事例>-<実行 ID>）も片付ける。対象は、終わった採点（result.json がある）と、途中で止まった
@@ -76,6 +83,8 @@ export type CleanResult = {
   readonly removed: readonly string[];
   /** 消せなかったものと理由 */
   readonly failed: readonly string[];
+  /** worktree に残ったプロセスを止めた（dryRun なら止めるはずの）ことの説明。なければ空 */
+  readonly processes: readonly string[];
 };
 
 /**
@@ -106,12 +115,30 @@ function removeLeftoverEvidence(run: RunRecord): void {
 }
 
 /** 1 つの実行の worktree と、指定すればブランチを消す。もう無いものは何もしない */
-export function cleanRun(repoDir: string, run: RunRecord, options: CleanOptions): CleanResult {
+export async function cleanRun(
+  repoDir: string,
+  run: RunRecord,
+  options: CleanOptions,
+): Promise<CleanResult> {
   const removed: string[] = [];
   const failed: string[] = [];
+  const processes: string[] = [];
   let worktreeRemains = false;
   if (existsSync(run.worktree)) {
     const label = `worktree ${run.worktree}`;
+    // 残ったプロセスが worktree を使っていると消せないので、先に止める（decisions.md「M5 #185」）
+    if (options.dryRun) {
+      const { found } = findProcessesIn(run.worktree);
+      for (const item of found) processes.push(`止めるプロセス PID ${item.pid}`);
+    } else {
+      const sweep = await sweepLeftoverProcesses({
+        dir: run.worktree,
+        job: null,
+        env: process.env,
+      });
+      const text = formatSweep(sweep, "実行");
+      if (text !== null) processes.push(...text.split("\n"));
+    }
     if (!options.dryRun && !options.force) removeLeftoverEvidence(run);
     const result = options.dryRun
       ? { ok: true, out: "" }
@@ -138,7 +165,7 @@ export function cleanRun(repoDir: string, run: RunRecord, options: CleanOptions)
       }
     }
   }
-  return { removed, failed };
+  return { removed, failed, processes };
 }
 
 /** `okloom clean` の入口。終了コードを返す */
@@ -146,7 +173,7 @@ export function cleanCommand(
   args: readonly string[],
   output: Output,
   cwd: string = process.cwd(),
-): number {
+): number | Promise<number> {
   let values: { branches?: boolean; force?: boolean; "dry-run"?: boolean; help?: boolean };
   try {
     ({ values } = parseArgs({
@@ -182,12 +209,24 @@ export function cleanCommand(
     output.stderr(`okloom clean: ${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }
+  return cleanAll(runsDir, options, output, cwd);
+}
+
+async function cleanAll(
+  runsDir: string,
+  options: CleanOptions,
+  output: Output,
+  cwd: string,
+): Promise<number> {
   const { runs } = readRunRecords(runsDir);
   let removedCount = 0;
   let failedCount = 0;
   for (const { run } of runs) {
     if (run.status === "running") continue;
-    const result = cleanRun(cwd, run, options);
+    const result = await cleanRun(cwd, run, options);
+    for (const item of result.processes) {
+      output.stdout(`${run.runId}（Issue #${run.issue.number}）の ${item}\n`);
+    }
     for (const item of result.removed) {
       output.stdout(
         `${options.dryRun ? "消すもの" : "消しました"}: ${run.runId}（Issue #${run.issue.number}、${run.status}）の ${item}\n`,
@@ -199,7 +238,7 @@ export function cleanCommand(
     removedCount += result.removed.length;
     failedCount += result.failed.length;
   }
-  const evals = cleanEvals(cwd, options, output);
+  const evals = await cleanEvals(cwd, options, output);
   removedCount += evals.removed;
   failedCount += evals.failed;
   if (!options.dryRun) git(["worktree", "prune"], cwd);
@@ -216,11 +255,11 @@ export function evalLiveness(evalDir: string): Liveness | { readonly state: "fin
 }
 
 /** 採点の worktree とブランチを片付ける。消したものと消せなかったものの数を返す */
-function cleanEvals(
+async function cleanEvals(
   cwd: string,
   options: CleanOptions,
   output: Output,
-): { removed: number; failed: number } {
+): Promise<{ removed: number; failed: number }> {
   const evalsDir = evalsDirOf(cwd);
   if (!existsSync(evalsDir)) return { removed: 0, failed: 0 };
   let removed = 0;
@@ -255,7 +294,8 @@ function cleanEvals(
       liveness.state === "finished" ? "終わった採点" : `止まった採点。${liveness.reason}`;
     for (const { run } of leftovers) {
       const label = `採点 ${evalId}（${state}）の ${run.runId}（事例 ${run.eval?.caseId ?? "?"}）`;
-      const result = cleanRun(cwd, run, { ...options, branches: true });
+      const result = await cleanRun(cwd, run, { ...options, branches: true });
+      for (const item of result.processes) output.stdout(`${label}の ${item}\n`);
       for (const item of result.removed) {
         output.stdout(`${options.dryRun ? "消すもの" : "消しました"}: ${label}の ${item}\n`);
       }

@@ -1,0 +1,616 @@
+/**
+ * 作業役と評価役の claude が終わった後に、worktree の中で起動されたまま残ったプロセスを見つけて止める
+ * （docs/decisions.md「M5 #185」）。
+ *
+ * 見つけ方は OS ごとに違う。どれも npm の依存を足さず、OS に入っているもので済ませる。
+ * - Linux・macOS：作業ディレクトリが worktree の中のもの（Linux は `/proc/<pid>/cwd`、macOS は `lsof -d cwd`）と、
+ *   コマンドラインに worktree のパスを含むもの（`ps`）。親が先に終わって孤児になったものや、別のプロセスグループ・
+ *   セッションに移ったものも捕まる
+ * - Windows：ほかのプロセスの作業ディレクトリを読む標準の方法がないので、claude をジョブオブジェクトに入れ、
+ *   ジョブに残ったものを止める（`startJobKeeper`）。途中の親が先に終わっても子孫はジョブに残る。加えて、
+ *   コマンドラインに worktree のパスを含むもの（`Get-CimInstance Win32_Process`）も探す。PowerShell の言語制限
+ *   モードなどでジョブを使えなければ、コマンドラインだけで探し、警告を残す
+ *
+ * Okloom 自身のプロセスとその親（祖先）は、見つけても止めない。
+ * 止め方は、見つけたものすべてに SIGTERM を送り、`KILL_GRACE_MS` 待って残ったものに SIGKILL を送り、もう
+ * `KILL_GRACE_MS` 待つ。Windows は猶予なしで止める（ジョブの終了と `taskkill /F`）。止められなかったものは
+ * 記録して警告するだけで、実行は失敗にしない。
+ */
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { withRealPath } from "./real-path.ts";
+import { createRedactor } from "./trace.ts";
+
+/** SIGTERM のあと、SIGKILL を送るまで待つ時間。claude の時間切れ・ゲートのコマンドの時間切れでも使う */
+export const KILL_GRACE_MS = 5_000;
+/** 記録に残すコマンドの長さの上限 */
+const COMMAND_MAX_CHARS = 300;
+const PROBE_TIMEOUT_MS = 30_000;
+
+/** 見つけて止めようとした、残っていたプロセス 1 つ */
+export type LeftoverProcess = {
+  readonly pid: number;
+  /** コマンドの要約（秘密を伏せ、長ければ切る）。読めなければ空 */
+  readonly command: string;
+  /** 見つけた手がかり。ジョブに残っていた・作業ディレクトリが worktree の中・コマンドラインに worktree のパス */
+  readonly foundBy: "job" | "cwd" | "command_line";
+  /** 止まったか。false なら、止めようとしたが残った */
+  readonly stopped: boolean;
+};
+
+/** 後始末の結果。実行記録に残す */
+export type LeftoverSweep = {
+  /** 探した worktree */
+  readonly dir: string;
+  readonly processes: readonly LeftoverProcess[];
+  /** 見つけ方が欠けたとき（ジョブを使えない・lsof を動かせないなど）の理由。欠けていなければ null */
+  readonly warning: string | null;
+};
+
+/** 見つけたプロセス（止める前） */
+type Found = {
+  readonly pid: number;
+  readonly command: string;
+  readonly foundBy: LeftoverProcess["foundBy"];
+};
+
+type ProcessRow = { readonly pid: number; readonly ppid: number; readonly command: string };
+
+// ---- 待つ・送る ----
+
+export function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+export function signalPids(pids: readonly number[], signal: "SIGTERM" | "SIGKILL"): void {
+  for (const pid of pids) {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // すでに終わっている
+    }
+  }
+}
+
+/**
+ * まだ動いているもの。POSIX では、終わったが親がまだ回収していないもの（ゾンビ）を除く。親が別の処理で
+ * 止まっていると（テストの spawnSync の間など）回収されないが、もう何も持っていない
+ */
+function stillRunning(pids: readonly number[]): number[] {
+  const alive = pids.filter(isAlive);
+  if (alive.length === 0 || process.platform === "win32") return alive;
+  const ps = spawnSync("ps", ["-o", "pid=", "-o", "stat=", "-p", alive.join(",")], {
+    cwd: tmpdir(),
+    encoding: "utf8",
+    timeout: PROBE_TIMEOUT_MS,
+  });
+  if (typeof ps.stdout !== "string") return alive;
+  const zombies = new Set(
+    ps.stdout
+      .split("\n")
+      .map((line) => line.trim().split(/\s+/))
+      .filter(([, stat]) => stat?.startsWith("Z"))
+      .map(([pid]) => Number(pid)),
+  );
+  return alive.filter((pid) => !zombies.has(pid));
+}
+
+/** プロセスが終わるのを待つ。期限を過ぎても残っているものを返す */
+export async function waitForExit(pids: readonly number[], timeoutMs: number): Promise<number[]> {
+  const deadline = Date.now() + timeoutMs;
+  let alive = stillRunning(pids);
+  while (alive.length > 0 && Date.now() < deadline) {
+    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    alive = stillRunning(alive);
+  }
+  return alive;
+}
+
+// ---- 見つける ----
+
+/** パスを比べる形にする（区切りを / に、Windows は小文字に） */
+function normalize(path: string): string {
+  const slashed = path.replace(/\\/g, "/").replace(/\/+$/, "");
+  return process.platform === "win32" ? slashed.toLowerCase() : slashed;
+}
+
+/** worktree のパスの書き方（渡したもの・実体）を、比べる形で */
+function dirForms(dir: string): string[] {
+  return [...new Set(withRealPath(dir).map(normalize))].filter((form) => form !== "");
+}
+
+/** path が dir そのものか、その下か */
+export function isUnder(path: string, forms: readonly string[]): boolean {
+  const target = normalize(path);
+  return forms.some((form) => target === form || target.startsWith(`${form}/`));
+}
+
+/** コマンドラインが worktree のパス（そのものか、その下）を含むか。パスの途中で切れた別の名前には当てない */
+export function mentionsDir(commandLine: string, forms: readonly string[]): boolean {
+  const target = normalize(commandLine);
+  return forms.some((form) => {
+    for (let at = target.indexOf(form); at !== -1; at = target.indexOf(form, at + 1)) {
+      const next = target[at + form.length];
+      if (next === undefined || /[/\s"'`;:,)|&<>]/.test(next)) return true;
+    }
+    return false;
+  });
+}
+
+/** POSIX の全プロセス（PID・親・コマンド）。ps を動かせなければ null */
+function listPosixProcesses(): ProcessRow[] | null {
+  const ps = spawnSync("ps", ["-A", "-ww", "-o", "pid=", "-o", "ppid=", "-o", "command="], {
+    cwd: tmpdir(),
+    encoding: "utf8",
+    timeout: PROBE_TIMEOUT_MS,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (ps.status !== 0 || typeof ps.stdout !== "string") return null;
+  const rows: ProcessRow[] = [];
+  for (const line of ps.stdout.split("\n")) {
+    const match = /^\s*(\d+)\s+(\d+)\s?(.*)$/.exec(line);
+    if (match === null) continue;
+    rows.push({ pid: Number(match[1]), ppid: Number(match[2]), command: match[3] ?? "" });
+  }
+  return rows;
+}
+
+/** `Get-CimInstance Win32_Process` を `{p, q, c}` にした JSON の配列を読む */
+function windowsRows(value: unknown): ProcessRow[] {
+  const items = Array.isArray(value) ? value : value === null || value === undefined ? [] : [value];
+  return items.flatMap((item) =>
+    typeof item === "object" && item !== null && typeof item.p === "number"
+      ? [
+          {
+            pid: item.p as number,
+            ppid: typeof item.q === "number" ? item.q : 0,
+            command: String(item.c ?? ""),
+          },
+        ]
+      : [],
+  );
+}
+
+/** Windows の全プロセス（PID・親・コマンド）。読めなければ null */
+function listWindowsProcesses(): ProcessRow[] | null {
+  const script =
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" +
+    "Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{p=[int]$_.ProcessId;q=[int]$_.ParentProcessId;c=[string]$_.CommandLine} } | ConvertTo-Json -Compress";
+  const result = spawnSync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+    {
+      cwd: tmpdir(),
+      encoding: "utf8",
+      timeout: PROBE_TIMEOUT_MS,
+      maxBuffer: 64 * 1024 * 1024,
+      windowsHide: true,
+    },
+  );
+  if (result.status !== 0 || typeof result.stdout !== "string") return null;
+  try {
+    return windowsRows(JSON.parse(result.stdout.replace(/^\uFEFF/, "")));
+  } catch {
+    return null;
+  }
+}
+
+/** Okloom 自身とその祖先の PID */
+function selfAndAncestors(rows: readonly ProcessRow[]): Set<number> {
+  const parents = new Map(rows.map((row) => [row.pid, row.ppid]));
+  const result = new Set<number>([process.pid]);
+  for (let pid = process.ppid; pid > 0 && !result.has(pid); pid = parents.get(pid) ?? 0) {
+    result.add(pid);
+  }
+  return result;
+}
+
+/** 作業ディレクトリ（POSIX）。PID ごと。読めないものは入らない。読み方が使えなければ null */
+function posixCwds(): Map<number, string> | null {
+  if (existsSync("/proc/self/cwd")) {
+    const cwds = new Map<number, string>();
+    for (const name of readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      try {
+        cwds.set(Number(name), readlinkSync(`/proc/${name}/cwd`));
+      } catch {
+        // ほかの利用者のプロセスか、もう終わった
+      }
+    }
+    return cwds;
+  }
+  // macOS など。自分の利用者のプロセスの作業ディレクトリを 1 回で読む
+  const uid = process.getuid?.();
+  const lsof = spawnSync(
+    "lsof",
+    ["-n", "-P", "-a", "-d", "cwd", ...(uid === undefined ? [] : ["-u", String(uid)]), "-Fpn"],
+    { cwd: tmpdir(), encoding: "utf8", timeout: PROBE_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024 },
+  );
+  // lsof は、読めないプロセスがあると 1 を返すことがある。出力があれば使う
+  if (lsof.error !== undefined || typeof lsof.stdout !== "string" || lsof.stdout === "") {
+    return null;
+  }
+  const cwds = new Map<number, string>();
+  let pid: number | undefined;
+  for (const line of lsof.stdout.split("\n")) {
+    if (line.startsWith("p")) pid = Number(line.slice(1));
+    else if (line.startsWith("n") && pid !== undefined) cwds.set(pid, line.slice(1));
+  }
+  return cwds;
+}
+
+/**
+ * worktree の中で動いているプロセスを見つける（止めない）。Okloom 自身とその祖先、`exclude` の PID は除く。
+ * Windows は作業ディレクトリを読めないので、コマンドラインだけで探す（ジョブは `startJobKeeper` で別に見る）
+ */
+export function findProcessesIn(
+  dir: string,
+  exclude: ReadonlySet<number> = new Set(),
+  /** 読んでおいた全プロセス（Windows の見張り役が返したもの）。省略時はここで読む */
+  given: readonly ProcessRow[] | null = null,
+): { found: Found[]; warning: string | null } {
+  const forms = dirForms(dir);
+  const windows = process.platform === "win32";
+  const rows = given ?? (windows ? listWindowsProcesses() : listPosixProcesses());
+  if (rows === null) {
+    return {
+      found: [],
+      warning: windows
+        ? "プロセスの一覧（Get-CimInstance Win32_Process）を読めないので、コマンドラインで探せませんでした"
+        : "プロセスの一覧（ps）を読めないので、残ったプロセスを探せませんでした",
+    };
+  }
+  const skip = new Set([...selfAndAncestors(rows), ...exclude]);
+  const found: Found[] = [];
+  let warning: string | null = null;
+  const cwds = windows ? null : posixCwds();
+  if (!windows && cwds === null) {
+    warning =
+      "プロセスの作業ディレクトリ（/proc か lsof）を読めないので、コマンドラインに worktree のパスを含むものだけを探しました";
+  }
+  for (const row of rows) {
+    if (skip.has(row.pid) || row.pid <= 0) continue;
+    const cwd = cwds?.get(row.pid);
+    if (cwd !== undefined && isUnder(cwd, forms)) {
+      found.push({ pid: row.pid, command: row.command, foundBy: "cwd" });
+    } else if (mentionsDir(row.command, forms)) {
+      found.push({ pid: row.pid, command: row.command, foundBy: "command_line" });
+    }
+  }
+  return { found, warning };
+}
+
+// ---- 止める ----
+
+function summarize(command: string, redact: (text: string) => string): string {
+  const text = redact(command.replace(/\s+/g, " ").trim());
+  return text.length > COMMAND_MAX_CHARS ? `${text.slice(0, COMMAND_MAX_CHARS)}…` : text;
+}
+
+/** 見つけたものを止める。POSIX は SIGTERM → 猶予 → SIGKILL → 猶予、Windows は taskkill /F。止まらなかった PID を返す */
+async function stopFound(pids: readonly number[], graceMs: number): Promise<Set<number>> {
+  if (pids.length === 0) return new Set();
+  if (process.platform === "win32") {
+    for (const pid of pids) {
+      spawnSync("taskkill", ["/pid", String(pid), "/F"], {
+        windowsHide: true,
+        timeout: PROBE_TIMEOUT_MS,
+      });
+    }
+    return new Set(await waitForExit(pids, graceMs));
+  }
+  signalPids(pids, "SIGTERM");
+  const left = await waitForExit(pids, graceMs);
+  signalPids(left, "SIGKILL");
+  return new Set(await waitForExit(left, graceMs));
+}
+
+export type SweepOptions = {
+  /** 探す worktree */
+  readonly dir: string;
+  /** Windows で claude を入れたジョブ。null なら（Windows 以外か、ジョブを使えなかった）コマンドラインと作業ディレクトリだけ */
+  readonly job: JobKeeper | null;
+  /** ジョブを使おうとして使えなかった理由（警告に残す） */
+  readonly jobWarning?: string | null;
+  /** 秘密を伏せるのに使う環境変数 */
+  readonly env: NodeJS.ProcessEnv;
+  /** 猶予（テスト用） */
+  readonly graceMs?: number;
+};
+
+/** claude が終わった後に、worktree に残ったプロセスを見つけて止める。失敗しても例外は投げない */
+export async function sweepLeftoverProcesses(options: SweepOptions): Promise<LeftoverSweep> {
+  const graceMs = options.graceMs ?? KILL_GRACE_MS;
+  const redact = createRedactor(options.env);
+  const warnings: string[] = options.jobWarning ? [options.jobWarning] : [];
+  const results: LeftoverProcess[] = [];
+  let rows: readonly ProcessRow[] | null = null;
+  if (options.job !== null) {
+    const fromJob = await options.job.stopAll(graceMs);
+    if (fromJob.error !== null) warnings.push(fromJob.error);
+    rows = fromJob.rows;
+    for (const item of fromJob.processes) {
+      results.push({ ...item, command: summarize(item.command, redact), foundBy: "job" });
+    }
+  }
+  const already = new Set(results.map((item) => item.pid));
+  const { found, warning } = findProcessesIn(options.dir, already, rows);
+  if (warning !== null) warnings.push(warning);
+  const left = await stopFound(
+    found.map((item) => item.pid),
+    graceMs,
+  );
+  for (const item of found) {
+    results.push({
+      ...item,
+      command: summarize(item.command, redact),
+      stopped: !left.has(item.pid),
+    });
+  }
+  return {
+    dir: options.dir,
+    processes: results,
+    warning: warnings.length === 0 ? null : warnings.join("。"),
+  };
+}
+
+/** 後始末の結果を、経過の 1 行にする。何もなければ null */
+export function formatSweep(sweep: LeftoverSweep, who: string): string | null {
+  const stopped = sweep.processes.filter((item) => item.stopped);
+  const left = sweep.processes.filter((item) => !item.stopped);
+  const parts: string[] = [];
+  const list = (items: readonly LeftoverProcess[]): string =>
+    items
+      .map((item) => `PID ${item.pid}${item.command === "" ? "" : `（${item.command}）`}`)
+      .join("、");
+  if (stopped.length > 0)
+    parts.push(`${who}が残したプロセス ${stopped.length} 件を止めました: ${list(stopped)}`);
+  if (left.length > 0)
+    parts.push(`${who}が残したプロセス ${left.length} 件を止められませんでした: ${list(left)}`);
+  if (sweep.warning !== null) parts.push(`残ったプロセスの探し方が欠けました: ${sweep.warning}`);
+  return parts.length === 0 ? null : parts.join("\n");
+}
+
+// ---- Windows のジョブオブジェクト ----
+
+/**
+ * ジョブを持つ見張り役（PowerShell）の台本。標準入力の 1 行ごとに 1 つ答える。
+ * - 起動したら `ready`、ジョブを作れなければ `unavailable <理由>`
+ * - `assign <pid>` → プロセスをジョブに入れて `ok`、できなければ `error <理由>`
+ * - `list` → ジョブにいるプロセスの PID と、全プロセス（PID・親・コマンドライン）を `list <JSON>`。全プロセスは
+ *   コマンドラインでの探索に使う（PowerShell をもう 1 つ起動しないため）
+ * - `kill` → ジョブのプロセスをすべて止めて `ok`
+ * 標準入力が閉じたら終わる。ジョブは KILL_ON_JOB_CLOSE なので、見張り役が終われば（Okloom が落ちても）、
+ * ジョブに残ったものは OS が止める。ジョブは途中の親が終わっても子孫を持ち続け、子孫が抜けることも許さない
+ */
+const KEEPER_SCRIPT = String.raw`
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+function Say([string]$line) { [Console]::Out.WriteLine($line); [Console]::Out.Flush() }
+try {
+  Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class OkloomJob {
+  [StructLayout(LayoutKind.Sequential)] public struct Basic { public long a; public long b; public uint LimitFlags; public UIntPtr c; public UIntPtr d; public uint e; public UIntPtr f; public uint g; public uint h; }
+  [StructLayout(LayoutKind.Sequential)] public struct Io { public ulong a; public ulong b; public ulong c; public ulong d; public ulong e; public ulong f; }
+  [StructLayout(LayoutKind.Sequential)] public struct Extended { public Basic Basic; public Io Io; public UIntPtr a; public UIntPtr b; public UIntPtr c; public UIntPtr d; }
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref Extended info, int length);
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool TerminateJobObject(IntPtr job, uint exitCode);
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returned);
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr handle);
+  public static IntPtr Create() {
+    IntPtr job = CreateJobObject(IntPtr.Zero, null);
+    if (job == IntPtr.Zero) throw new Exception("CreateJobObject " + Marshal.GetLastWin32Error());
+    Extended info = new Extended();
+    info.Basic.LimitFlags = 0x2000;
+    if (!SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(typeof(Extended)))) throw new Exception("SetInformationJobObject " + Marshal.GetLastWin32Error());
+    return job;
+  }
+  public static string Assign(IntPtr job, int pid) {
+    IntPtr process = OpenProcess(0x0101, false, pid);
+    if (process == IntPtr.Zero) return "OpenProcess " + Marshal.GetLastWin32Error();
+    bool ok = AssignProcessToJobObject(job, process);
+    int error = Marshal.GetLastWin32Error();
+    CloseHandle(process);
+    return ok ? "" : "AssignProcessToJobObject " + error;
+  }
+  public static long[] Pids(IntPtr job) {
+    int size = 8 + IntPtr.Size * 4096;
+    IntPtr buffer = Marshal.AllocHGlobal(size);
+    try {
+      if (!QueryInformationJobObject(job, 3, buffer, size, IntPtr.Zero)) throw new Exception("QueryInformationJobObject " + Marshal.GetLastWin32Error());
+      int count = Marshal.ReadInt32(buffer, 4);
+      long[] pids = new long[count];
+      for (int i = 0; i < count; i++) pids[i] = Marshal.ReadIntPtr(buffer, 8 + i * IntPtr.Size).ToInt64();
+      return pids;
+    } finally { Marshal.FreeHGlobal(buffer); }
+  }
+}
+"@
+  $job = [OkloomJob]::Create()
+} catch {
+  Say ("unavailable " + ($_.Exception.Message -replace '\s+', ' '))
+  exit 0
+}
+Say 'ready'
+while ($true) {
+  $line = [Console]::In.ReadLine()
+  if ($null -eq $line) { break }
+  try {
+    if ($line -like 'assign *') {
+      $error1 = [OkloomJob]::Assign($job, [int]$line.Substring(7))
+      if ($error1 -eq '') { Say 'ok' } else { Say ('error ' + $error1) }
+    } elseif ($line -eq 'list') {
+      $pids = @([OkloomJob]::Pids($job) | ForEach-Object { [int]$_ })
+      $all = @(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ p = [int]$_.ProcessId; q = [int]$_.ParentProcessId; c = [string]$_.CommandLine } })
+      Say ('list ' + (ConvertTo-Json -Compress -Depth 3 -InputObject ([pscustomobject]@{ job = $pids; all = $all })))
+    } elseif ($line -eq 'kill') {
+      [void][OkloomJob]::TerminateJobObject($job, 1)
+      Say 'ok'
+    } else {
+      Say ('error unknown ' + $line)
+    }
+  } catch {
+    Say ('error ' + ($_.Exception.Message -replace '\s+', ' '))
+  }
+}
+`;
+
+/** Windows で claude と子孫を入れるジョブ（見張り役の PowerShell） */
+export type JobKeeper = {
+  /** プロセスをジョブに入れる。できなければ理由、できれば null */
+  assign(pid: number): Promise<string | null>;
+  /** ジョブに残ったものを読み、すべて止め、終わるのを待ってから見張り役を終える */
+  stopAll(graceMs: number): Promise<{
+    processes: { pid: number; command: string; stopped: boolean }[];
+    /** 止める前に読んだ全プロセス（コマンドラインでの探索に使う）。読めなければ null */
+    rows: ProcessRow[] | null;
+    error: string | null;
+  }>;
+  /** 見張り役を終える（ジョブに残ったものは OS が止める） */
+  close(): void;
+};
+
+/** 見張り役の答えを待つ上限。超えたら見張り役が固まったとみなして止める（ジョブに残ったものは OS が止める） */
+const KEEPER_ANSWER_TIMEOUT_MS = 60_000;
+
+/** 見張り役の 1 行の答えを待つ。上限を超えるか見張り役が終われば null */
+function lineReader(child: ChildProcess): () => Promise<string | null> {
+  const lines: string[] = [];
+  const waiters: ((line: string | null) => void)[] = [];
+  let pending = "";
+  let ended = false;
+  child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+    pending += chunk;
+    const parts = pending.split(/\r?\n/);
+    pending = parts.pop() ?? "";
+    for (const line of parts) {
+      const waiter = waiters.shift();
+      if (waiter === undefined) lines.push(line);
+      else waiter(line);
+    }
+  });
+  const end = (): void => {
+    ended = true;
+    for (const waiter of waiters.splice(0)) waiter(null);
+  };
+  child.on("close", end);
+  child.on("error", end);
+  return () =>
+    new Promise((resolveLine) => {
+      const line = lines.shift();
+      if (line !== undefined) {
+        resolveLine(line);
+        return;
+      }
+      if (ended) {
+        resolveLine(null);
+        return;
+      }
+      const timer = setTimeout(() => {
+        // 固まった見張り役の答えを後から取り違えないよう、止めて以後は答えないものとする
+        child.kill();
+        end();
+      }, KEEPER_ANSWER_TIMEOUT_MS);
+      waiters.push((answer) => {
+        clearTimeout(timer);
+        resolveLine(answer);
+      });
+    });
+}
+
+/**
+ * Windows で、ジョブを持つ見張り役を起動する。ジョブを使えなければ理由を返す（言語制限モード・PowerShell が
+ * ないなど）。Windows 以外では呼ばない
+ */
+export async function startJobKeeper(): Promise<JobKeeper | { readonly unavailable: string }> {
+  const child = spawn(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-EncodedCommand",
+      Buffer.from(KEEPER_SCRIPT, "utf16le").toString("base64"),
+    ],
+    { cwd: tmpdir(), stdio: ["pipe", "pipe", "ignore"], windowsHide: true },
+  );
+  child.stdin?.on("error", () => {});
+  const next = lineReader(child);
+  const close = (): void => {
+    child.stdin?.end();
+  };
+  const ask = async (command: string): Promise<string | null> => {
+    if (child.stdin === null || child.stdin.destroyed || child.exitCode !== null) return null;
+    child.stdin.write(`${command}\n`);
+    return next();
+  };
+  const first = await next();
+  if (first !== "ready") {
+    close();
+    const reason =
+      first === null
+        ? "PowerShell の見張り役を起動できません"
+        : first.replace(/^unavailable\s*/, "");
+    return {
+      unavailable: `ジョブオブジェクトを使えないので（${reason}）、コマンドラインに worktree のパスを含むものだけを探しました`,
+    };
+  }
+  const list = async (): Promise<{ jobPids: number[]; rows: ProcessRow[] } | string> => {
+    const answer = await ask("list");
+    if (answer === null || !answer.startsWith("list "))
+      return `ジョブを読めません（${answer ?? "見張り役が終わりました"}）`;
+    try {
+      const value = JSON.parse(answer.slice(5)) as { job?: unknown; all?: unknown };
+      const job = Array.isArray(value.job) ? value.job : value.job === undefined ? [] : [value.job];
+      return {
+        jobPids: job.filter((pid): pid is number => typeof pid === "number"),
+        rows: windowsRows(value.all),
+      };
+    } catch {
+      return `ジョブの答えを読めません（${answer.slice(0, 200)}）`;
+    }
+  };
+  return {
+    async assign(pid) {
+      const answer = await ask(`assign ${pid}`);
+      return answer === "ok" ? null : (answer ?? "見張り役が終わりました");
+    },
+    async stopAll(graceMs) {
+      const found = await list();
+      if (typeof found === "string") {
+        close();
+        return { processes: [], rows: null, error: found };
+      }
+      const commands = new Map(found.rows.map((row) => [row.pid, row.command]));
+      const mine = found.jobPids
+        .filter((pid) => pid !== process.pid)
+        .map((pid) => ({ pid, command: commands.get(pid) ?? "" }));
+      if (mine.length > 0) await ask("kill");
+      const left = new Set(
+        await waitForExit(
+          mine.map((item) => item.pid),
+          graceMs,
+        ),
+      );
+      close();
+      return {
+        processes: mine.map((item) => ({ ...item, stopped: !left.has(item.pid) })),
+        rows: found.rows,
+        error: null,
+      };
+    },
+    close,
+  };
+}

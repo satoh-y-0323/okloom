@@ -8,7 +8,7 @@
  * 環境のせいの失敗での戻しと隔離・Okloom への報告・`okloom retry`・`okloom clean`（M2 #60）も、同じリポジトリで確かめる。
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -936,6 +936,98 @@ test("作業役がコミットを作らなければ、検証ゲートと評価�
   assert.doesNotMatch(remoteBranches(), /okloom\/issue-50-/);
 });
 
+// M5 #185 作業役と評価役が残したプロセス（親が先に終わった孤児を含む）を、claude が終わったら止める
+/** このファイルのテストが残したかもしれないプロセス。テストが落ちても必ず止める */
+const leftPidFiles: string[] = [];
+after(() => {
+  for (const file of leftPidFiles) {
+    const pid = existsSync(file) ? Number(readFileSync(file, "utf8")) : Number.NaN;
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // もう止まっている
+    }
+  }
+});
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+test("作業役と評価役が worktree に残したプロセスを、claude が終わったら止めて実行記録に残す（M5 #185）", () => {
+  const dir = join(workDir, "leftover-pids");
+  mkdirSync(dir, { recursive: true });
+  const pidFile = (name: string): string => {
+    const file = join(dir, `${name}.pid`);
+    leftPidFiles.push(file);
+    return file;
+  };
+  const workerDirect = pidFile("worker-direct");
+  const workerOrphan = pidFile("worker-orphan");
+  const evaluatorOrphan = pidFile("evaluator-orphan");
+  // worktree の外で動くプロセス。止めてはいけない
+  const outside = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    cwd: dir,
+    stdio: "ignore",
+  });
+  try {
+    const s = scenario(
+      "leftover-processes",
+      [issueOf(85, "value を ok にする")],
+      [
+        {
+          ...worker("ok"),
+          leaveProcesses: [{ pidFile: workerDirect }, { pidFile: workerOrphan, orphan: true }],
+        },
+        { ...evaluator(true), leaveProcesses: [{ pidFile: evaluatorOrphan, orphan: true }] },
+      ],
+    );
+    const result = s.run("--no-merge");
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+    assert.match(result.stdout, /1 回目：作業役が残したプロセス 2 件を止めました/);
+    assert.match(result.stdout, /1 回目：評価役が残したプロセス 1 件を止めました/);
+    const pids = [workerDirect, workerOrphan, evaluatorOrphan].map((file) =>
+      Number(readFileSync(file, "utf8")),
+    );
+    for (const pid of pids) assert.equal(pidAlive(pid), false, `PID ${pid} が残っています`);
+    assert.ok(
+      outside.pid !== undefined && pidAlive(outside.pid),
+      "worktree の外のプロセスを止めました",
+    );
+
+    // 実行記録：作業役の記録と評価役の結果に、止めたプロセスの PID と見つけ方を残す
+    const runDir = runDirOf(result.stdout + result.stderr);
+    const expected = process.platform === "win32" ? "job" : "cwd";
+    const workerRecord = JSON.parse(readFileSync(join(runDir, "worker-1.json"), "utf8"));
+    const workerLeft = workerRecord.leftoverProcesses;
+    assert.equal(workerLeft.warning, null);
+    assert.deepEqual(
+      workerLeft.processes.map((p: { pid: number }) => p.pid).sort(),
+      pids.slice(0, 2).sort(),
+    );
+    for (const p of workerLeft.processes) {
+      assert.equal(p.stopped, true);
+      assert.equal(p.foundBy, expected);
+      assert.match(p.command, /setInterval/);
+    }
+    const evaluation = JSON.parse(
+      readFileSync(join(runDir, "evaluator-1", "evaluation.json"), "utf8"),
+    );
+    assert.deepEqual(
+      evaluation.leftoverProcesses.processes.map((p: { pid: number }) => p.pid),
+      [pids[2]],
+    );
+  } finally {
+    outside.kill("SIGKILL");
+  }
+});
+
 // M4 #135 何も変えなかった作業役を、依存のない worktree の check で Stop hook が止めない
 test("作業役が何も変えなければ、check が落ちる（依存がない）worktree でも Stop hook は止めない", () => {
   const s = scenario(
@@ -1698,15 +1790,33 @@ test("retry：人に回した実行の Issue を、前の worktree とブラン�
   assert.equal(s.calls().length, 3);
 });
 
-test("clean：終わった実行の worktree を片付ける。手元のブランチは --branches のときだけ消す", () => {
+test("clean：終わった実行の worktree を片付ける。手元のブランチは --branches のときだけ消す", async () => {
   const finished = readRunRecords(runsDirOf(user))
     .runs.map((r) => r.run)
     .filter((r) => r.status !== "running" && existsSync(r.worktree));
   assert.ok(finished.length >= 3, String(finished.length));
   const s = scenario("clean", [], []);
+  // 止まった実行の worktree に残ったプロセス（M5 #185）。コマンドラインに worktree のパスを含めるので、
+  // 作業ディレクトリを読めない Windows でも見つかる
+  const leftIn = finished[0];
+  assert.ok(leftIn);
+  const left = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", leftIn.worktree], {
+    cwd: leftIn.worktree,
+    stdio: "ignore",
+  });
+  const leftPid = left.pid;
+  assert.ok(leftPid !== undefined);
+  after(() => left.kill("SIGKILL"));
 
   const dry = s.cli("clean", "--dry-run");
   assert.equal(dry.status, 0, dry.stderr);
+  assert.ok(
+    dry.stdout.includes(
+      `${leftIn.runId}（Issue #${leftIn.issue.number}）の 止めるプロセス PID ${leftPid}`,
+    ),
+    dry.stdout,
+  );
+  assert.equal(pidAlive(leftPid), true);
   for (const run of finished) {
     assert.ok(
       dry.stdout.includes(
@@ -1719,6 +1829,19 @@ test("clean：終わった実行の worktree を片付ける。手元のブラ�
 
   const cleaned = s.cli("clean");
   assert.equal(cleaned.status, 0, cleaned.stderr);
+  assert.match(
+    cleaned.stdout,
+    new RegExp(`${leftIn.runId}.*の 実行が残したプロセス 1 件を止めました: PID ${leftPid}`),
+  );
+  // このテストの子なので、止まったかは終わった知らせで確かめる（回収されるまで PID が残るため）
+  const exited = await Promise.race([
+    new Promise<boolean>((resolveExit) => {
+      if (left.exitCode !== null || left.signalCode !== null) resolveExit(true);
+      else left.once("exit", () => resolveExit(true));
+    }),
+    new Promise<boolean>((resolveWait) => setTimeout(() => resolveWait(false), 10_000)),
+  ]);
+  assert.equal(exited, true, `PID ${leftPid} が止まっていません`);
   assert.ok(finished.every((run) => !existsSync(run.worktree)));
   const kept = finished.filter((run) => git(["branch", "--list", run.branch], user) !== "");
   assert.ok(kept.length > 0);

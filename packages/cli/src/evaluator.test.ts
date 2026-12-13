@@ -185,6 +185,7 @@ function result(overrides: Partial<EvaluationResult>): EvaluationResult {
     claudeFailure: null,
     reports: [],
     trace: null,
+    leftoverProcesses: null,
     sessionId: null,
     costUsd: null,
     startedAt: "",

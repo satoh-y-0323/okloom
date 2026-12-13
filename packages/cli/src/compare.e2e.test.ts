@@ -188,6 +188,9 @@ function scenario(name: string, runs: FakeRun[]) {
       cwd: join(repo, "app"),
       encoding: "utf8",
       env,
+      // --repeat 3 の比較は、テストを並べて動かす Windows では 120 秒（scripts/test-timeout.ts）に近づく。
+      // claude の起動ごとに残ったプロセスを探す（M5 #185）ので、テスト 1 件の上限（180 秒）の内側に上げる
+      timeout: 170_000,
     });
   /** --harness-repo を付けずに起動する（--resume は付けられないため） */
   const bare = (...args: string[]) =>

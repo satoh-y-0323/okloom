@@ -995,6 +995,21 @@ M5 では Issue 単位の並列を作り、1 つの Issue を複数の作業役�
 | セレクタの選び方 | 変えない | 選び方が違ったのは小さい 19 件だけで、その 35 回は既定でも high でも 27/35、費用は $32.98 対 $33.06。web-ts・cli-py では high の 1 回あたりの費用が 1.3 倍になり、点数は変わらなかった。shelf-py の事例ごとの差（`m5-member-phone` 2/5 対 4/5、`m5-overdue-policy` 5/5 対 3/5）は向きが逆で、5 回同士では偶然と見分けられない。大きい Issue を high にしたことの効き目は、`default` と比べていないので測っていない |
 | 見つかった不具合の扱い | 試験の中では直さない。秘密らしいファイルの照合が波かっこを含む語（`{title}`）を秘密のファイルとみなす誤りは、別の Issue にする（親のセッションに症状と再現の手順を送った） | 試験の途中でハーネスを変えると、採点の物差しが変わる |
 
+## 2026-12-13（M5 #185 作業役と評価役が残したプロセスを止める）
+
+この Issue の中で決めること 4 つは、2026-12-13 に satoh-y-0323 が選んだ（どれも推奨の案）。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 残ったプロセスの見つけ方（この Issue で決めること） | Linux・macOS は、作業ディレクトリが worktree の中のもの（Linux は `/proc/<pid>/cwd`、macOS は `lsof -d cwd`）と、コマンドラインに worktree のパスを含むもの（`ps -A -ww`）。Windows は、claude をジョブオブジェクトに入れ、claude が終わった後にジョブに残ったもの。加えてコマンドラインに worktree のパスを含むもの（`Get-CimInstance Win32_Process`）。ジョブは PowerShell の見張り役（`Add-Type` で Win32 API を呼ぶ）が持ち、claude を起動してジョブに入れてからプロンプトを渡す。ジョブを使えなければ（PowerShell の言語制限モードなど）コマンドラインだけで探し、警告を記録に残す。Okloom 自身とその祖先は止めない（`packages/cli/src/leftover-processes.ts`）（2026-12-13） | #170 で残ったサーバーは `node src/server.ts`（相対パス）で、コマンドラインに worktree のパスが出ない。作業ディレクトリは Linux と macOS で読めるが、Windows には標準の方法がない。環境変数の印は Linux でしか読めない（macOS は同じ利用者のプロセスでも `ps -E` に出ない。Mac mini で確かめた）。POSIX のプロセスグループ・セッションは、Claude Code の Bash や Playwright が別のものを作るので漏れる（M4 #149 と同じ）。Windows のジョブは途中の親が先に終わっても子孫を持ち続け、子孫が抜けることも許さない。見張り役が終われば（Okloom が落ちても）、ジョブに残ったものを OS が止める。見張り役の起動は約 0.5 秒で、`claude --version` と並べて起動する。コマンドラインでの探索も見張り役が読んだ全プロセスの一覧を使い、PowerShell をもう 1 つ起動しない |
+| 止めるときの順番と猶予（この Issue で決めること） | 見つけたものすべてに一度に SIGTERM を送り、5 秒待って残ったものに SIGKILL を送り、もう 5 秒待つ。猶予はゲートと claude の時間切れと同じ `KILL_GRACE_MS`（5 秒）で、`leftover-processes.ts` の 1 か所にまとめる。Windows は猶予なしで止める（ジョブの終了と `taskkill /F`）（2026-12-13） | claude はもう終わっているので、親から順に止める意味がない。Windows には SIGTERM に当たる、ほかのプロセスに頼める終わり方がない |
+| `okloom clean` でも同じ後始末をするか（この Issue で決めること） | する。終わった実行と止まった採点の worktree を消す前に、作業ディレクトリとコマンドラインで探して止める（Windows はコマンドラインだけ）。動いている実行（status が running）と、動いている・分からない採点には触らない。`--dry-run` は止めるプロセスの PID を出すだけ（2026-12-13） | 残ったプロセスが worktree を使っていると、Windows では git worktree remove が消せない。Okloom が落ちて後始末をしないまま終わった実行も片付けられる。Windows のジョブの中のものは、Okloom が終わった時点で OS が止めている |
+| 止められなかったとき（この Issue で決めること） | 記録と警告だけにし、実行は失敗にしない。作業役は `worker-<n>.json`、評価役は出力先の `evaluation.json` の `leftoverProcesses`（探した worktree・PID・コマンドの要約・見つけ方・止まったか・探し方が欠けた理由）に残し、経過の 1 行に出す。コマンドは秘密を伏せ（`trace.ts` と同じ）、300 文字で切る（2026-12-13） | 変更そのものの合否とは関係がなく、合格した結果を捨てることになる。worktree の片付けは、これまでどおり git worktree remove が断れば残して理由を出す |
+| どの起動に効かせるか | 作業役と評価役の起動だけ（`runClaude` の `cleanupDir`。作業役は worktree 全体、評価役も worktree）。`okloom init --project-layer`・`okloom rules`・`okloom misses` の起動には付けない（実装の中で決めた） | `cleanupDir` を省いた起動は何も止めない。利用者のプロジェクトで claude を起動するときに、利用者の開発サーバーなどを止めないため |
+| 終わったかの見分け方 | `process.kill(pid, 0)` で残っていても、POSIX で親がまだ回収していないもの（`ps -o stat` が Z）は終わったとみなす。ゲートの時間切れで子孫を待つところも同じ（実装の中で決めた） | 親が spawnSync などで止まっていると回収されず、止めたのに「止められなかった」と残る（WSL の `okloom clean` の E2E で出た）。回収待ちのプロセスはもう資源もポートも持っていない |
+| テストの上限 | `compare.e2e.test.ts` の `--repeat 3` の比較の起動に、`timeout: 170_000` を渡す（実装の中で決めた） | claude の起動ごとに残ったプロセスを探すので、Windows で起動 1 回あたり 1 秒ほど延びる。テストを並べて動かすと、この比較が `scripts/test-timeout.ts` の 120 秒に近づき、手元の Windows で 1 回超えた |
+| 確かめ方 | `leftover-processes.test.ts` で、コマンドラインと作業ディレクトリ（Linux・macOS）で見つけて止めること・worktree の外と名前の続く別のディレクトリのものを残すこと・秘密を伏せること・Windows のジョブが孫を捕まえること。`run.e2e.test.ts` で、偽の claude（台本の `leaveProcesses`）が残したプロセス（途中の親が先に終わった孤児を含む）を作業役と評価役の後に止めて記録に残すこと、`okloom clean` が終わった実行の worktree に残ったプロセスを止めてから消すこと（実装の中で決めた） | 本物の claude は使わず、偽の claude で 3 つの OS の CI で確かめる |
+
 ## 2026-12-13（#184 秘密らしいファイルの照合と波かっこ）
 
 M5 #179 の照合は、パスの波かっこ（`{...}`）を「何にでもなりうる」として照らしていた。そのため、M5 の通し試験（#170）で、heredoc の Python の文字列リテラル `'{title}'`・`"{count}"`（文言の差し込み）を `*.pem` に当たるとして PreToolUse hook が止め（採点で 4 回）、トレースの検査 `secret_reads` も sed の式やコミットのメッセージの中の `{count}` を数えた（3 回）。逆に `a.{pem,txt}` は、波かっこの部分を空として作った例が `*.pem` に当たらず、見落としていた。

@@ -12,6 +12,8 @@
  * （hooks.json）を終わる前に動かし、その判定を stream-json の hook_response の行で返す。hook が止めても続けない。
  * `preToolUseHook: true` があれば、trace のツールの呼び出しごとに、matcher に当たるプラグインの PreToolUse hook を
  * 本当に動かし、deny ならその呼び出しを hook に止められたもの（refused_by "hook"、結果は止めた理由）として返す。
+ * `leaveProcesses` があれば、作業ディレクトリで終わらないプロセスを起動したまま終わる（作業役がテストで起動した
+ * サーバーを残した場面。M5 #185）。`orphan: true` なら途中の親を挟み、その親を先に終わらせて孤児にする。
  *
  * 起動のたびに台本の runs を先頭から 1 つずつ使う。何回目かは、台本の隣に置く呼び出しの記録
  * （<台本>.calls.jsonl。1 回の起動につき 1 行）の行数で決める。台本の byPrompt のキーのどれかがプロンプトに
@@ -21,7 +23,7 @@
  *
  * npm の依存を持たず、ビルドもしない（Node が型を取り除いてそのまま動かす）。公開する tarball には入れない。
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
@@ -104,7 +106,19 @@ export type FakeRun = {
    * deny ならその呼び出しを止められたものとして返す（M5 #179）。`--plugin-dir` がなければ終了コード 2 で止まる
    */
   readonly preToolUseHook?: boolean;
+  /**
+   * 作業ディレクトリで起動し、止めずに残すプロセス（M5 #185）。どれも `node -e "setInterval(...)"` で、
+   * コマンドラインに作業ディレクトリのパスを含まない。PID は `pidFile`（絶対パス）に書く
+   */
+  readonly leaveProcesses?: readonly FakeLeftProcess[];
   readonly stderr?: string;
+};
+
+export type FakeLeftProcess = {
+  /** 残したプロセスの PID を書くファイル（絶対パス）。テストが止まったかを確かめ、後で必ず止めるのに使う */
+  readonly pidFile: string;
+  /** true なら、途中の親（node）が起動してから先に終わり、残ったプロセスは孤児になる */
+  readonly orphan?: boolean;
 };
 
 export type FakeScript = {
@@ -168,6 +182,29 @@ function checkExpect(run: FakeRun, args: readonly string[], prompt: string): voi
     if (!prompt.includes(text)) {
       fail(`プロンプトに「${text}」が含まれていません`);
     }
+  }
+}
+
+/** 残すプロセスのコード。標準入出力を持たず（claude の出力のパイプを閉じるため）、止められるまで動く */
+const LEFT_PROCESS_CODE = "setInterval(() => {}, 1000)";
+
+/** 作業ディレクトリでプロセスを起動したまま残す。途中の親を挟むときは、親が PID を書いてから終わるのを待つ */
+function leaveProcesses(items: readonly FakeLeftProcess[], cwd: string): void {
+  for (const item of items) {
+    if (item.orphan === true) {
+      const code = `const c=require("node:child_process").spawn(process.execPath,["-e",${JSON.stringify(LEFT_PROCESS_CODE)}],{detached:true,stdio:"ignore",windowsHide:true});c.unref();require("node:fs").writeFileSync(${JSON.stringify(item.pidFile)},String(c.pid));`;
+      const parent = spawnSync(process.execPath, ["-e", code], { cwd, stdio: "ignore" });
+      if (parent.status !== 0) fail(`残すプロセスを起動できません（終了コード ${parent.status}）`);
+      continue;
+    }
+    const child = spawn(process.execPath, ["-e", LEFT_PROCESS_CODE], {
+      cwd,
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.unref();
+    writeFileSync(item.pidFile, String(child.pid));
   }
 }
 
@@ -448,6 +485,7 @@ function main(): void {
   }
   checkExpect(run, args, prompt);
   act(run, process.cwd());
+  leaveProcesses(run.leaveProcesses ?? [], process.cwd());
   setTimeout(() => respond(run, stream, args), run.delayMs ?? 0);
 }
 

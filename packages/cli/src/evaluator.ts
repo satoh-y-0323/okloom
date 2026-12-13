@@ -38,6 +38,7 @@ import {
   STAGE_LABELS,
 } from "./gate.ts";
 import type { IssueSections } from "./issue.ts";
+import type { LeftoverSweep } from "./leftover-processes.ts";
 import {
   type ProblemReport,
   parseReports,
@@ -265,6 +266,8 @@ export type EvaluationResult = {
   readonly reports: readonly ProblemReport[];
   /** 評価役のトレース（trace.ts。出力先の trace.jsonl に書いたもの）。起動しなかったときは null */
   readonly trace: Trace | null;
+  /** 評価役が終わった後に止めた、worktree に残ったプロセス（decisions.md「M5 #185」）。起動しなかったときは null */
+  readonly leftoverProcesses: LeftoverSweep | null;
   readonly sessionId: string | null;
   readonly costUsd: number | null;
   readonly startedAt: string;
@@ -911,6 +914,8 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
         ? undefined
         : { runId: options.runId, baseRef: options.baseRef, projectDir: options.projectDir },
     ),
+    // 評価役がテストなどで起動して残したプロセスも止める（decisions.md「M5 #185」）
+    cleanupDir: worktreeDir,
     recordFile: join(outDir, EVALUATOR_RECORD_FILE),
     traceFile: join(outDir, EVALUATOR_TRACE_FILE),
   });
@@ -1000,6 +1005,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     claudeFailure: run.ok ? null : run.kind,
     reports: parseReports(run.output?.structuredOutput, "evaluator"),
     trace: run.trace,
+    leftoverProcesses: run.record.leftoverProcesses,
     sessionId: run.output?.sessionId ?? null,
     costUsd: run.output?.costUsd ?? null,
     startedAt: startedAt.toISOString(),
