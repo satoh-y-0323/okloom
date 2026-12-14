@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "title": "一部の本を ISBN で登録できない",
+  "base": "37db475c068e8fd6686cd5a9af20787f99213891",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "command",
+      "command": "uv run pytest tests/unit",
+      "exitCode": 0,
+      "files": [
+        {
+          "from": "repro/transcript.txt.txt",
+          "to": "tests/e2e/golden/book_add_isbn10_lowercase_x/transcript.txt"
+        },
+        { "from": "repro/test_cli_golden.py.txt", "to": "tests/e2e/test_cli_golden.py" },
+        { "from": "repro/test_isbn.py.txt", "to": "tests/unit/test_isbn.py" }
+      ]
+    }
+  ],
+  "tags": ["incident", "m6-204", "shelf-py"],
+  "source": {
+    "note": "M6 の通し試験（#204、docs/trials/m6.md）の障害 A を、okloom incident-cases が作った事例から移した（#225）。files.json が、isbn.py の normalize から .upper() を外した障害（末尾が小文字の x の ISBN-10 を断る）をベースの上に置く。issue.md は試験で取り込んだときの報告の項目で、再現手順と発生日時は質問への答えで埋めたもの。checks の再現テストは試験で直した PR の中身で、採点のときだけ置く"
+  }
+}

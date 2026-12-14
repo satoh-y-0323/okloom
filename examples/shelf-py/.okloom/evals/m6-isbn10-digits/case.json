@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "title": "ハイフンなしの ISBN-10 で貸し出せない",
+  "base": "37db475c068e8fd6686cd5a9af20787f99213891",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "command",
+      "command": "uv run pytest tests/unit",
+      "exitCode": 0,
+      "files": [
+        {
+          "from": "repro/transcript.txt.txt",
+          "to": "tests/e2e/golden/loan_isbn10_digits/transcript.txt"
+        },
+        { "from": "repro/test_cli_golden.py.txt", "to": "tests/e2e/test_cli_golden.py" },
+        { "from": "repro/test_catalog.py.txt", "to": "tests/unit/test_catalog.py" }
+      ]
+    }
+  ],
+  "tags": ["incident", "m6-204", "shelf-py"],
+  "source": {
+    "note": "M6 の通し試験（#204、docs/trials/m6.md）の障害 C を、okloom incident-cases が作った事例から移した（#225）。files.json が、services/catalog.py の resolve_book で 10 桁の数字を id と読む障害（len(ref) <= 10）をベースの上に置く。issue.md は試験で取り込んだときの報告の項目。checks の再現テストは試験で直した PR の中身で、採点のときだけ置く。test_cli_golden.py は、試験では先に直した障害 A のケースも含んでいたので、ベースのファイルにこの障害のケースだけを足したものにした"
+  }
+}
