@@ -10,6 +10,7 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,6 +34,7 @@ import {
   traceActivity,
   verifyAuditText,
 } from "./audit.ts";
+import { currentProcessMark } from "./liveness.ts";
 import type { Trace } from "./trace.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "okloom-audit-"));
@@ -389,4 +391,41 @@ test("Windows の短い名前（8.3 形式）のパスも、基準のディレ�
   // CI の Windows の hook の記録（短い名前の絶対パス）と、長い名前のプロジェクトのディレクトリ
   assert.equal(displayPath(join(short, "app", "check.mjs"), join(real, "app")), "check.mjs");
   assert.equal(displayPath(join(real, "app", "check.mjs"), join(short, "app")), "check.mjs");
+});
+
+test("ロックは経った時間ではなく持ち主の状態で取り上げる：止まった持ち主のロックはすぐ消し、動いている持ち主・書きかけのロックは古くても待つ", () => {
+  const audit = join(dir, "lock", "audit.jsonl");
+  const lock = join(dir, "lock", "audit.lock");
+  mkdirSync(join(dir, "lock"), { recursive: true });
+  const old = new Date(Date.now() - 60 * 60 * 1000);
+
+  // 止まったプロセス（終わった子のプロセス）のロックは、新しくても消して書く
+  const child = spawnSync(process.execPath, ["-e", "process.stdout.write(String(process.pid))"], {
+    encoding: "utf8",
+  });
+  const stopped = { ...currentProcessMark(), pid: Number(child.stdout) };
+  writeFileSync(lock, `${JSON.stringify(stopped)}\n`);
+  assert.equal(appendAuditEvents(audit, [event("a")], { lockWaitMs: 5_000 }).length, 1);
+  assert.equal(existsSync(lock), false);
+
+  // 動いているプロセス（このテスト）のロックは、1 時間前のものでも取り上げない
+  const alive = `${JSON.stringify(currentProcessMark())}\n`;
+  writeFileSync(lock, alive);
+  utimesSync(lock, old, old);
+  assert.throws(
+    () => appendAuditEvents(audit, [event("b")], { lockWaitMs: 200 }),
+    /待っても取れません（プロセス（PID \d+）が動いています）/,
+  );
+  assert.equal(readFileSync(lock, "utf8"), alive);
+
+  // 書きかけ（空）のロックも、古くても取り上げない
+  writeFileSync(lock, "");
+  utimesSync(lock, old, old);
+  assert.throws(
+    () => appendAuditEvents(audit, [event("b")], { lockWaitMs: 200 }),
+    /待っても取れません/,
+  );
+  assert.equal(existsSync(lock), true);
+  rmSync(lock);
+  assert.equal(appendAuditEvents(audit, [event("b")]).length, 1);
 });

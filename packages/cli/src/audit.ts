@@ -30,16 +30,15 @@ import {
   openSync,
   readdirSync,
   readFileSync,
-  statSync,
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { hostname } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { GitHub, GitHubError, type PullRequestActivity } from "./github.ts";
 import { createInvestigationRedactor } from "./investigation.ts";
+import { currentHost, currentProcessMark, judgeLiveness, parseProcessMark } from "./liveness.ts";
 import { withRealPath } from "./real-path.ts";
 import {
   type AttemptRecord,
@@ -60,10 +59,11 @@ export const AUDIT_FILE = "audit.jsonl";
 export const AUDIT_LOCK_FILE = "audit.lock";
 /** 最初の行の prev */
 export const GENESIS_HASH = "0".repeat(64);
-/** ロックを待つ上限 */
+/**
+ * ロックを待つ上限。止まったときに終わらせる安全の上限で、ロックを取り上げる判定には使わない（持ち主が止まったかは
+ * ロックに書いた印で見分ける）。ロックを持つのは監査ログを読んで足す間だけ（GitHub を読む間は持たない）
+ */
 const LOCK_WAIT_MS = 30_000;
-/** これより古いロックは、持ち主が落ちたものとして消す */
-const LOCK_STALE_MS = 120_000;
 /** 1 回の試行で載せるパス・コマンドの上限（種類ごと）。超えた分は数だけを残す */
 const MAX_ITEMS = 300;
 /** 理由などの文の上限 */
@@ -267,8 +267,13 @@ const sleepSync = (ms: number): void => {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 };
 
-/** ロックを取って fn を動かす。取れなければ例外 */
-function withLock<T>(lockPath: string, fn: () => T): T {
+/**
+ * ロックを取って fn を動かす。取れなければ例外。ロックには持ち主の印（PID・ホスト名・開始時刻。liveness.ts）を書き、
+ * 持ち主が止まった（同じ機械でそのプロセスがない・OS の起動より前に始めた）ロックだけを消して取り直す。経った時間では
+ * 取り上げない（遅い機械で、書いている途中のロックを取り上げて 2 つが同時に書くのを避ける）。印が読めない
+ * （書きかけ）か別の機械の印なら、持ち主が消すのを待つ
+ */
+function withLock<T>(lockPath: string, fn: () => T, waitMs: number = LOCK_WAIT_MS): T {
   const started = Date.now();
   let fd: number | null = null;
   while (fd === null) {
@@ -276,28 +281,33 @@ function withLock<T>(lockPath: string, fn: () => T): T {
       fd = openSync(lockPath, "wx");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      let text: string;
       try {
-        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) {
-          unlinkSync(lockPath);
-          continue;
-        }
+        text = readFileSync(lockPath, "utf8");
       } catch {
         // 持ち主が消したので、もう一度取りにいく
         continue;
       }
-      if (Date.now() - started > LOCK_WAIT_MS) {
+      const holder = judgeLiveness(parseProcessMark(text), currentHost());
+      if (holder.state === "stopped") {
+        try {
+          // 消す直前にもう一度読み、見分けたのと同じロックのときだけ消す（ほかの待ち手が取り直したロックを消さない）
+          if (readFileSync(lockPath, "utf8") === text) unlinkSync(lockPath);
+        } catch {
+          // 誰かが先に消した
+        }
+        continue;
+      }
+      if (Date.now() - started > waitMs) {
         throw new Error(
-          `監査ログのロック（${lockPath}）を ${LOCK_WAIT_MS / 1000} 秒待っても取れません。ほかの okloom が書いていなければ、このファイルを消してください`,
+          `監査ログのロック（${lockPath}）を ${waitMs / 1000} 秒待っても取れません（${holder.reason}）。ほかの okloom が書いていなければ、このファイルを消してください`,
         );
       }
       sleepSync(50);
     }
   }
   try {
-    writeSync(
-      fd,
-      `${JSON.stringify({ pid: process.pid, host: hostname(), at: new Date().toISOString() })}\n`,
-    );
+    writeSync(fd, `${JSON.stringify(currentProcessMark())}\n`);
     closeSync(fd);
     return fn();
   } finally {
@@ -313,52 +323,60 @@ function withLock<T>(lockPath: string, fn: () => T): T {
  * 出来事を監査ログの末尾に足す。すでにある鍵の出来事は足さない。足した行を返す。最後の行が壊れていて
  * （書きかけ・JSON でない）つなぐ先が決まらなければ、何も足さずに例外を投げる
  */
-export function appendAuditEvents(file: string, events: readonly AuditEvent[]): AuditLine[] {
+export function appendAuditEvents(
+  file: string,
+  events: readonly AuditEvent[],
+  options: { readonly lockWaitMs?: number } = {},
+): AuditLine[] {
   if (events.length === 0) return [];
   mkdirSync(dirname(file), { recursive: true });
-  return withLock(join(dirname(file), AUDIT_LOCK_FILE), () => {
-    const text = existsSync(file) ? readFileSync(file, "utf8") : "";
-    if (text !== "" && !text.endsWith("\n")) {
-      throw new Error(
-        `監査ログ（${file}）の最後の行が改行で終わっていないので、足せません。okloom audit verify で確かめてください`,
-      );
-    }
-    // つなぐ先は最後の行。読めなければ（JSON でない・形が違う）つなぐ先が決まらない
-    let lastLine: AuditLine | undefined;
-    const lastRow = text.split("\n").at(-2);
-    if (lastRow !== undefined) {
-      let parsed: AuditLine | string;
-      try {
-        parsed = asAuditLine(JSON.parse(lastRow));
-      } catch {
-        parsed = "JSON として読めません";
-      }
-      if (typeof parsed === "string") {
+  return withLock(
+    join(dirname(file), AUDIT_LOCK_FILE),
+    () => {
+      const text = existsSync(file) ? readFileSync(file, "utf8") : "";
+      if (text !== "" && !text.endsWith("\n")) {
         throw new Error(
-          `監査ログ（${file}）の最後の行を読めないので（${parsed}）、足せません。okloom audit verify で確かめてください`,
+          `監査ログ（${file}）の最後の行が改行で終わっていないので、足せません。okloom audit verify で確かめてください`,
         );
       }
-      lastLine = parsed;
-    }
-    const read = verifyAuditText(text);
-    const keys = new Set(read.lines.map((line) => line.event.key));
-    let prev = lastLine?.hash ?? GENESIS_HASH;
-    let seq = lastLine?.seq ?? 0;
-    const added: AuditLine[] = [];
-    for (const event of events) {
-      if (keys.has(event.key)) continue;
-      keys.add(event.key);
-      seq += 1;
-      const body = { v: AUDIT_VERSION, seq, prev, event } as const;
-      const line: AuditLine = { ...body, hash: hashOf(body) };
-      added.push(line);
-      prev = line.hash;
-    }
-    if (added.length > 0) {
-      appendFileSync(file, added.map((line) => `${JSON.stringify(line)}\n`).join(""));
-    }
-    return added;
-  });
+      // つなぐ先は最後の行。読めなければ（JSON でない・形が違う）つなぐ先が決まらない
+      let lastLine: AuditLine | undefined;
+      const lastRow = text.split("\n").at(-2);
+      if (lastRow !== undefined) {
+        let parsed: AuditLine | string;
+        try {
+          parsed = asAuditLine(JSON.parse(lastRow));
+        } catch {
+          parsed = "JSON として読めません";
+        }
+        if (typeof parsed === "string") {
+          throw new Error(
+            `監査ログ（${file}）の最後の行を読めないので（${parsed}）、足せません。okloom audit verify で確かめてください`,
+          );
+        }
+        lastLine = parsed;
+      }
+      const read = verifyAuditText(text);
+      const keys = new Set(read.lines.map((line) => line.event.key));
+      let prev = lastLine?.hash ?? GENESIS_HASH;
+      let seq = lastLine?.seq ?? 0;
+      const added: AuditLine[] = [];
+      for (const event of events) {
+        if (keys.has(event.key)) continue;
+        keys.add(event.key);
+        seq += 1;
+        const body = { v: AUDIT_VERSION, seq, prev, event } as const;
+        const line: AuditLine = { ...body, hash: hashOf(body) };
+        added.push(line);
+        prev = line.hash;
+      }
+      if (added.length > 0) {
+        appendFileSync(file, added.map((line) => `${JSON.stringify(line)}\n`).join(""));
+      }
+      return added;
+    },
+    options.lockWaitMs,
+  );
 }
 
 // ---- 伏せる ----
