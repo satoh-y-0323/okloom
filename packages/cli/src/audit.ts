@@ -416,13 +416,13 @@ function capped(items: readonly string[]): { items: string[]; omitted: number } 
 }
 
 /**
- * worktree の中のパスなら worktree からの相対パス（区切りは /）。外ならそのまま。claude のツールの引数と hook の
- * 記録のパスは、渡した worktree と書き方が違うことがある（macOS の /var → /private/var・リンク・Windows の短い名前
- * `RUNNER~1`）ので、worktree とパスの両方を、渡した形と実体の形（パスが消えていれば、親のディレクトリの実体の形）で
- * 比べる
+ * base（プロジェクトのディレクトリ）の中のパスなら base からの相対パス（区切りは /）。外ならそのまま。相対パスは
+ * base から読む。claude のツールの引数と hook の記録のパスは、渡した base と書き方が違うことがある（macOS の
+ * /var → /private/var・リンク・Windows の短い名前 `RUNNER~1`）ので、base とパスの両方を、渡した形と実体の形
+ * （パスが消えていれば、親のディレクトリの実体の形）で比べる
  */
-export function displayPath(path: string, worktree: string): string {
-  const dirs = withRealPath(worktree);
+export function displayPath(path: string, base: string): string {
+  const dirs = withRealPath(base);
   for (const dir of dirs) {
     const absolute = isAbsolute(path) ? path : resolve(dir, path);
     const forms = [
@@ -430,8 +430,8 @@ export function displayPath(path: string, worktree: string): string {
       ...withRealPath(dirname(absolute)).map((parent) => join(parent, basename(absolute))),
     ];
     for (const form of forms) {
-      for (const base of dirs) {
-        const rel = relative(base, form);
+      for (const from of dirs) {
+        const rel = relative(from, form);
         if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) {
           return rel.replaceAll("\\", "/");
         }
@@ -453,9 +453,9 @@ const inputText = (entry: TraceToolEntry, key: string): string | null => {
 };
 
 /** 呼び出しの対象（パス・コマンド・URL）を短く */
-function targetOf(entry: TraceToolEntry, worktree: string): string {
+function targetOf(entry: TraceToolEntry, projectDir: string): string {
   const path = inputText(entry, "file_path") ?? inputText(entry, "notebook_path");
-  if (path !== null) return displayPath(path, worktree);
+  if (path !== null) return displayPath(path, projectDir);
   return (
     short(
       inputText(entry, "command") ??
@@ -470,9 +470,9 @@ function targetOf(entry: TraceToolEntry, worktree: string): string {
 
 /**
  * トレースから、読んだ・探した・書いたファイル（パスだけ）と、動かしたコマンド、Web を見た先、止められた呼び出しを
- * 集める。止められた（refusedBy がある）呼び出しは、読んだ・書いたに数えない
+ * 集める。パスはプロジェクトのディレクトリからの相対。止められた（refusedBy がある）呼び出しは、読んだ・書いたに数えない
  */
-export function traceActivity(trace: Trace, worktree: string): { [key: string]: JsonValue } {
+export function traceActivity(trace: Trace, projectDir: string): { [key: string]: JsonValue } {
   const reads: string[] = [];
   const searches: string[] = [];
   const writes: string[] = [];
@@ -483,20 +483,20 @@ export function traceActivity(trace: Trace, worktree: string): { [key: string]: 
     if (entry.kind !== "tool") continue;
     const refusedBy = entry.result?.refusedBy ?? null;
     if (refusedBy !== null) {
-      refused.push({ tool: entry.tool, target: targetOf(entry, worktree), by: refusedBy });
+      refused.push({ tool: entry.tool, target: targetOf(entry, projectDir), by: refusedBy });
       continue;
     }
-    if (READ_TOOLS.has(entry.tool)) reads.push(targetOf(entry, worktree));
-    else if (WRITE_TOOLS.has(entry.tool)) writes.push(targetOf(entry, worktree));
+    if (READ_TOOLS.has(entry.tool)) reads.push(targetOf(entry, projectDir));
+    else if (WRITE_TOOLS.has(entry.tool)) writes.push(targetOf(entry, projectDir));
     else if (SHELL_TOOLS.has(entry.tool)) {
       const command = inputText(entry, "command");
       if (command !== null) commands.push(command);
     } else if (SEARCH_TOOLS.has(entry.tool)) {
       const pattern = inputText(entry, "pattern") ?? "";
       const path = inputText(entry, "path");
-      searches.push(path === null ? pattern : `${pattern}（${displayPath(path, worktree)}）`);
+      searches.push(path === null ? pattern : `${pattern}（${displayPath(path, projectDir)}）`);
     } else if (WEB_TOOLS.has(entry.tool)) {
-      web.push(targetOf(entry, worktree));
+      web.push(targetOf(entry, projectDir));
     }
   }
   const r = capped(reads);
@@ -527,13 +527,13 @@ function activityOf(
   dir: string,
   attempt: AttemptRecord,
   role: "worker" | "evaluator",
-  worktree: string,
+  projectDir: string,
 ): { [key: string]: JsonValue } | null {
   const ref = attempt.traces.find((t) => t.role === role);
   if (ref === undefined) return null;
   const read = readTraceFile(join(dir, ref.file));
   if (!read.ok) return { unreadable: `トレース ${ref.file} を読めません: ${read.reason}` };
-  return traceActivity(read.trace, worktree);
+  return traceActivity(read.trace, projectDir);
 }
 
 const within = (time: string, from: string, to: string): boolean => {
@@ -543,7 +543,7 @@ const within = (time: string, from: string, to: string): boolean => {
 
 /** 試行の間に hook が止めた（observe なら止めるはずだった）操作 */
 function hooksOf(
-  worktree: string,
+  projectDir: string,
   attempt: AttemptRecord,
   preToolUse: readonly PreToolUseHookLine[],
   stop: readonly StopHookLine[],
@@ -558,7 +558,7 @@ function hooksOf(
       tool: line.toolName,
       decision: line.decision,
       paths: [...line.hits.map((h) => h.path), ...line.secrets.map((s) => s.path)].map((path) =>
-        displayPath(path, worktree),
+        displayPath(path, projectDir),
       ),
     });
   }
@@ -630,6 +630,9 @@ export function runCandidates(loaded: LoadedRun): Candidate[] {
       }),
     },
   ];
+  // 作業役と評価役はプロジェクトのディレクトリで動き、PreToolUse hook もそこからの相対パスで記録するので、
+  // トレースと hook の記録のパスをどの OS でも同じ基準（プロジェクトのディレクトリ）で揃える
+  const projectDir = run.projectDir === "." ? run.worktree : join(run.worktree, run.projectDir);
   for (const attempt of run.attempts) {
     const key = `run:${run.runId}:attempt:${attempt.attempt}`;
     candidates.push({
@@ -650,7 +653,7 @@ export function runCandidates(loaded: LoadedRun): Candidate[] {
             outcome: attempt.worker.outcome,
             reason: short(attempt.worker.reason),
             commit: attempt.headCommit,
-            activity: activityOf(dir, attempt, "worker", run.worktree),
+            activity: activityOf(dir, attempt, "worker", projectDir),
           },
           gate:
             attempt.gate === null
@@ -667,9 +670,9 @@ export function runCandidates(loaded: LoadedRun): Candidate[] {
               : {
                   status: attempt.evaluator.status,
                   reason: short(attempt.evaluator.reason),
-                  activity: activityOf(dir, attempt, "evaluator", run.worktree),
+                  activity: activityOf(dir, attempt, "evaluator", projectDir),
                 },
-          hooks: hooksOf(run.worktree, attempt, loaded.preToolUseHook, loaded.stopHook),
+          hooks: hooksOf(projectDir, attempt, loaded.preToolUseHook, loaded.stopHook),
         },
       }),
     });

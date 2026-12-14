@@ -176,7 +176,7 @@ test("伏せる：秘密らしい環境変数の値・秘密の形・個人情�
   assert.deepEqual(out.actor, { kind: "github", login: "alice", type: "User" });
 });
 
-test("トレースから、読んだ・書いたファイルのパス（worktree からの相対）とコマンドを集め、止められた呼び出しは別にする", () => {
+test("トレースから、読んだ・書いたファイルのパス（プロジェクトのディレクトリからの相対）とコマンドを集め、止められた呼び出しは別にする", () => {
   const worktree = join(dir, "wt");
   const tool = (
     seq: number,
@@ -193,7 +193,7 @@ test("トレースから、読んだ・書いたファイルのパス（worktree
     result: { isError: false, refusedBy, chars: 0, text: null },
   });
   const trace: Trace = {
-    header: { kind: "header", version: 1, toolCalls: 6, omittedCalls: 2, unreadableLines: 0 },
+    header: { kind: "header", version: 1, toolCalls: 7, omittedCalls: 2, unreadableLines: 0 },
     entries: [
       tool(1, "Read", { file_path: join(worktree, "app", "src", "a.ts") }),
       tool(2, "Read", { file_path: join(worktree, "app", "src", "a.ts") }),
@@ -201,14 +201,17 @@ test("トレースから、読んだ・書いたファイルのパス（worktree
       tool(4, "Write", { file_path: join(worktree, "app", "check.mjs") }, "hook"),
       tool(5, "Bash", { command: "npm test" }),
       tool(6, "Read", { file_path: "/etc/hosts" }),
-      { kind: "hook", afterSeq: 6, event: "Stop", name: "stop", decision: "block", reason: "x" },
+      // 相対パスはプロジェクトのディレクトリ（作業役の cwd）から読む
+      tool(7, "Read", { file_path: "README.md" }),
+      { kind: "hook", afterSeq: 7, event: "Stop", name: "stop", decision: "block", reason: "x" },
     ],
   };
-  const activity = traceActivity(trace, worktree);
-  assert.deepEqual(activity.reads, ["app/src/a.ts", "/etc/hosts"]);
-  assert.deepEqual(activity.writes, ["app/src/b.ts"]);
+  // 基準はプロジェクトのディレクトリ（hook の記録と同じ）
+  const activity = traceActivity(trace, join(worktree, "app"));
+  assert.deepEqual(activity.reads, ["src/a.ts", "/etc/hosts", "README.md"]);
+  assert.deepEqual(activity.writes, ["src/b.ts"]);
   assert.deepEqual(activity.commands, ["npm test"]);
-  assert.deepEqual(activity.refused, [{ tool: "Write", target: "app/check.mjs", by: "hook" }]);
+  assert.deepEqual(activity.refused, [{ tool: "Write", target: "check.mjs", by: "hook" }]);
   assert.equal((activity.omitted as Record<string, number>).calls, 2);
 });
 
@@ -336,7 +339,7 @@ test("セキュリティ事案は、中身を出さない印（種類・実行 I
   assert.deepEqual(lines[1]?.event.data, { kind: "draft", exitCode: 1 });
 });
 
-test("worktree とパスの書き方が違っても（リンク・macOS の /private/var・Windows の短い名前）、worktree からの相対パスにする", () => {
+test("基準のディレクトリとパスの書き方が違っても（リンク・macOS の /private/var・Windows の短い名前）、基準からの相対パスにする", () => {
   const real = join(dir, "real-worktree");
   mkdirSync(join(real, "app"), { recursive: true });
   writeFileSync(join(real, "app", "check.mjs"), "");
@@ -352,12 +355,20 @@ test("worktree とパスの書き方が違っても（リンク・macOS の /pri
   assert.equal(displayPath(join(link, "app", "check.mjs"), real), "app/check.mjs");
   // 消えたファイルでも、親のディレクトリの実体の形で比べる
   assert.equal(displayPath(join(link, "app", "gone.txt"), real), "app/gone.txt");
+  // 基準をプロジェクトのディレクトリにすれば、hook と同じくそこからの相対パス（基準とパスの書き方が違っても）
+  assert.equal(
+    displayPath(join(realpathSync.native(real), "app", "check.mjs"), join(link, "app")),
+    "check.mjs",
+  );
+  assert.equal(displayPath(join(link, "app", "check.mjs"), join(real, "app")), "check.mjs");
+  // hook がすでに相対で書いたパスは、基準から読んでそのまま
+  assert.equal(displayPath("check.mjs", join(link, "app")), "check.mjs");
   // worktree の外はそのまま
   const outside = join(dir, "elsewhere.txt");
   assert.equal(displayPath(outside, link), outside);
 });
 
-test("Windows の短い名前（8.3 形式）のパスも、worktree からの相対パスにする", {
+test("Windows の短い名前（8.3 形式）のパスも、基準のディレクトリからの相対パスにする", {
   skip: process.platform !== "win32",
 }, () => {
   const real = join(dir, "a-long-directory-name-for-short-path");
@@ -375,4 +386,7 @@ test("Windows の短い名前（8.3 形式）のパスも、worktree からの�
   }
   assert.equal(displayPath(join(short, "app", "check.mjs"), real), "app/check.mjs");
   assert.equal(displayPath(join(real, "app", "check.mjs"), short), "app/check.mjs");
+  // CI の Windows の hook の記録（短い名前の絶対パス）と、長い名前のプロジェクトのディレクトリ
+  assert.equal(displayPath(join(short, "app", "check.mjs"), join(real, "app")), "check.mjs");
+  assert.equal(displayPath(join(real, "app", "check.mjs"), join(short, "app")), "check.mjs");
 });
