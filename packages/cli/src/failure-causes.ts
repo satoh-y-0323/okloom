@@ -199,6 +199,8 @@ export function isRunFailure(run: RunRecord): boolean {
       return mergeFailure(run) !== null;
     case "running":
     case "passed":
+    // 緊急停止は人が止めたもので、失敗に数えない（M7 #227）
+    case "stopped":
       return false;
   }
 }

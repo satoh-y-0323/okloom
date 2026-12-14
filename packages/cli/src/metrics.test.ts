@@ -124,6 +124,8 @@ test("Issue の結末は、期間の中の最後の実行と PR の状態で決�
     // 8：人に回した後のやり直しが戻った（最後の実行が戻した）
     run("h1", 8, "2026-12-10T00:08:00Z", { status: "needs_human" }),
     run("h2", 8, "2026-12-10T00:09:00Z", { status: "returned", quarantined: true }),
+    // 9：緊急停止で止め、まだ取り込み直していない（M7 #227）
+    run("i", 9, "2026-12-10T00:10:00Z", { status: "stopped" }),
   ];
   const pullRequests = new Map([
     [prUrl(101), pr(101, "MERGED", "2026-12-10T00:10:00Z", "2026-12-10T00:15:00Z", sha("a"))],
@@ -143,6 +145,7 @@ test("Issue の結末は、期間の中の最後の実行と PR の状態で決�
       [6, "failed"],
       [7, "in_progress"],
       [8, "failed"],
+      [9, "stopped"],
     ],
   );
   assert.deepEqual(m.issues.outcomes, {
@@ -152,15 +155,17 @@ test("Issue の結末は、期間の中の最後の実行と PR の状態で決�
     rejected: 1,
     failed: 2,
     in_progress: 1,
+    stopped: 1,
   });
-  assert.equal(m.issues.total, 8);
-  assert.equal(m.runs.total, 10);
+  assert.equal(m.issues.total, 9);
+  assert.equal(m.runs.total, 11);
   assert.deepEqual(m.runs.byStatus, {
     running: 1,
     pr_created: 4,
     needs_human: 2,
     returned: 2,
     failed: 1,
+    stopped: 1,
   });
   assert.equal(m.runs.retries, 1);
   assert.equal(m.runs.quarantined, 1);

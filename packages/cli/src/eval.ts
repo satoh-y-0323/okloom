@@ -518,6 +518,7 @@ export function outcomeOfStatus(status: EvalRunResult["status"]): EvalOutcome {
       return "escalated";
     case "returned":
     case "failed":
+    case "stopped":
       return "aborted";
   }
 }
@@ -1208,6 +1209,7 @@ async function runCase(
     strategy,
     incident: null,
     investigation: null,
+    stop: null,
   });
   const finish = finishOf(log, base, worktree);
   let passed: PassedResult | null = null;

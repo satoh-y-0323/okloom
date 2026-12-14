@@ -154,6 +154,7 @@ function run(
     strategy: null,
     incident: null,
     investigation: null,
+    stop: null,
     ...change,
   };
 }

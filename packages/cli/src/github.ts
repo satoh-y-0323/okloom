@@ -28,6 +28,11 @@ export const LABEL_QUARANTINED = "okloom:quarantined";
  * Issue を、答えがそろったか・上限を超えたかを確かめるためだけに読む。そろえば外して再開する
  */
 export const LABEL_WAITING_INFO = "okloom:waiting-info";
+/**
+ * 緊急停止の合図（stop.ts。decisions.md「M7 #227」）。開いている Issue にこのラベルがあり、付けた人に書き込み権限が
+ * あれば、okloom run と自動マージは次の区切りで止まり、外すか Issue を閉じるまで新しい作業を始めない
+ */
+export const LABEL_STOP = "okloom:stop";
 
 /** Okloom が使うラベル。無ければ作る */
 export const OKLOOM_LABELS: ReadonlyArray<{
@@ -51,6 +56,11 @@ export const OKLOOM_LABELS: ReadonlyArray<{
     name: LABEL_WAITING_INFO,
     color: "c5def5",
     description: "Okloom が足りない情報を質問して、返事を待っている",
+  },
+  {
+    name: LABEL_STOP,
+    color: "b60205",
+    description: "緊急停止。開いている Issue に付けると Okloom が止まる（外すか閉じると再開）",
   },
 ];
 
@@ -371,6 +381,31 @@ export class GitHub {
       false,
     );
     return toIssueComments(this.#jsonOf(stdout, "gh api graphql"), issue);
+  }
+
+  /**
+   * Issue にラベルを付けた出来事（新しいほうから最大 100 件のうち、name のラベルのもの。古い順）。緊急停止の
+   * 合図を付けた人と時刻を決める（stop.ts）
+   */
+  labelEvents(issue: number, label: string): LabelEvent[] {
+    const { owner, name } = this.#repository();
+    const stdout = this.#gh(
+      [
+        "api",
+        "graphql",
+        "-f",
+        `query=${LABEL_EVENTS_QUERY}`,
+        "-F",
+        `owner=${owner}`,
+        "-F",
+        `name=${name}`,
+        "-F",
+        `number=${issue}`,
+      ],
+      undefined,
+      false,
+    );
+    return toLabelEvents(this.#jsonOf(stdout, "gh api graphql"), issue, label);
   }
 
   /**
@@ -808,6 +843,53 @@ const ISSUE_CONTENT_QUERY = `query($owner: String!, $name: String!, $number: Int
     }
   }
 }`;
+
+/** ラベルを付けた出来事を読む上限（新しいほうから） */
+const LABEL_EVENT_LIMIT = 100;
+
+const LABEL_EVENTS_QUERY = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    issue(number: $number) {
+      timelineItems(itemTypes: [LABELED_EVENT], last: ${LABEL_EVENT_LIMIT}) {
+        nodes { ... on LabeledEvent { createdAt label { name } actor { __typename login } } }
+      }
+    }
+  }
+}`;
+
+/** Issue にラベルを付けた出来事 1 件 */
+export type LabelEvent = {
+  /** 付けた人。消えたアカウントなどで読めなければ null */
+  readonly actor: Writer | null;
+  readonly createdAt: string;
+};
+
+function toLabelEvents(raw: unknown, number: number, label: string): LabelEvent[] {
+  const data = (raw as { data?: { repository?: { issue?: unknown } } }).data;
+  const issue = data?.repository?.issue;
+  if (typeof issue !== "object" || issue === null) {
+    throw new GitHubError(`Issue #${number} のラベルの履歴を GraphQL で読めません`);
+  }
+  const timeline = (issue as Record<string, unknown>).timelineItems;
+  const nodes =
+    typeof timeline === "object" && timeline !== null
+      ? (timeline as Record<string, unknown>).nodes
+      : undefined;
+  if (!Array.isArray(nodes)) {
+    throw new GitHubError(`Issue #${number} のラベルの履歴の GraphQL の出力に nodes がありません`);
+  }
+  return nodes.flatMap((node: unknown) => {
+    const v = (typeof node === "object" && node !== null ? node : {}) as Record<string, unknown>;
+    const labelName = (v.label as Record<string, unknown> | null | undefined)?.name;
+    if (labelName !== label || typeof v.createdAt !== "string") return [];
+    return [
+      {
+        actor: v.actor === null || v.actor === undefined ? null : toWriter(v.actor, "author"),
+        createdAt: v.createdAt,
+      },
+    ];
+  });
+}
 
 /** コメントを読む上限。超えたら読み切れないとして、返事待ちの Issue を人に回す */
 const COMMENT_LIMIT = 100;

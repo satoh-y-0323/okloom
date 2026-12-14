@@ -42,7 +42,7 @@ export const METRICS_VERSION = 2;
  * auto_merged：Okloom が自動マージした。human_merged：人に回した PR（または自動マージを止めた PR）を人がマージした。
  * escalated：人に回した（Issue を人に回した、または PR が開いたまま人の判断を待っている）。
  * rejected：PR を人がマージせずに閉じた。failed：ランナーが失敗した、または claude が環境のせいで動かず戻した。
- * in_progress：実行中
+ * in_progress：実行中。stopped：緊急停止（M7 #227）で PR を作る前に止め、取り込む前に戻した（再開の後の実行で決まる）
  */
 export const ISSUE_OUTCOMES = [
   "auto_merged",
@@ -51,6 +51,7 @@ export const ISSUE_OUTCOMES = [
   "rejected",
   "failed",
   "in_progress",
+  "stopped",
 ] as const;
 export type IssueOutcome = (typeof ISSUE_OUTCOMES)[number];
 
@@ -61,6 +62,7 @@ export const OUTCOME_LABELS: Readonly<Record<IssueOutcome, string>> = {
   rejected: "人が閉じた（マージしない）",
   failed: "失敗",
   in_progress: "処理中",
+  stopped: "緊急停止で止めた",
 };
 
 /** リバートを見分けた規則（上の 1・2・3） */
@@ -300,6 +302,8 @@ function outcomeOf(
       return "failed";
     case "needs_human":
       return "escalated";
+    case "stopped":
+      return "stopped";
     case "pr_created": {
       const pr = run.pullRequest === null ? undefined : pullRequests.get(run.pullRequest);
       if (pr === undefined) {
