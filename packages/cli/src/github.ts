@@ -167,6 +167,21 @@ export class GitHub {
   #nameWithOwner: string | undefined;
 
   #gh(args: readonly string[], input?: string, withRepo = true): string {
+    const result = this.#spawnGh(args, input, withRepo);
+    if (result.status !== 0) {
+      throw new GitHubError(
+        `gh ${args.join(" ")} が失敗しました（終了コード ${result.status}）: ${result.stderr.trim() || result.stdout.trim()}`,
+      );
+    }
+    return result.stdout;
+  }
+
+  /** gh を起動する。起動できなければ GitHubError。終了コードは呼ぶ側が見る */
+  #spawnGh(
+    args: readonly string[],
+    input: string | undefined,
+    withRepo: boolean,
+  ): { readonly status: number | null; readonly stdout: string; readonly stderr: string } {
     if (this.#options.readOnly === true && !isReadOnlyGhCall(args)) {
       const forkPullRequest =
         this.#options.allowPullRequestCreate === true &&
@@ -208,12 +223,7 @@ export class GitHub {
         `${shown} を起動できません（${command}）: ${result.error.message}${hint}`,
       );
     }
-    if (result.status !== 0) {
-      throw new GitHubError(
-        `${shown} が失敗しました（終了コード ${result.status}）: ${result.stderr.trim() || result.stdout.trim()}`,
-      );
-    }
-    return result.stdout;
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr };
   }
 
   /** ラベルがすべて付いた、開いている Issue。番号の小さい順 */
@@ -409,30 +419,90 @@ export class GitHub {
   }
 
   /**
-   * PR に人や Okloom がした操作（マージ・閉じる・開き直す・ラベルの付け外し・レビュー。新しいほうから最大 100 件を
-   * 古い順に）。監査ログ（audit.ts。decisions.md「M7 #228」）が人の承認を拾う。レビューの本文は読まない
+   * PR に人や Okloom がした操作（マージ・閉じる・開き直す・ラベルの付け外し・レビュー。PR ごとに新しいほうから最大
+   * 100 件を古い順に）。監査ログ（audit.ts。decisions.md「M7 #228」）が人の承認を拾う。レビューの本文は読まない。
+   * 監査ログは同期のたびに読み終わっていない PR をすべて読むので、PR の数だけ gh を起動しないよう、
+   * `PULL_REQUEST_ACTIVITY_BATCH` 件ずつ別名を付けて 1 つの問い合わせにまとめる。読めない PR（消えた・見えない）が
+   * 混ざると、GitHub はほかの PR の答えと一緒にエラーを返し、gh は答えを出して 1 で終わるので、答えのある PR は
+   * 読み、読めない PR だけを GitHubError にする
    */
-  pullRequestActivity(prUrl: string): PullRequestActivity[] {
-    const ref = /^https:\/\/[^/]+\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/.exec(prUrl);
-    if (ref === null) throw new GitHubError(`PR の URL として読めません: ${prUrl}`);
-    const [, owner = "", name = "", number = ""] = ref;
-    const stdout = this.#gh(
-      [
-        "api",
-        "graphql",
-        "-f",
-        `query=${PULL_REQUEST_ACTIVITY_QUERY}`,
-        "-F",
-        `owner=${owner}`,
-        "-F",
-        `name=${name}`,
-        "-F",
-        `number=${number}`,
-      ],
+  pullRequestActivities(
+    prUrls: readonly string[],
+  ): Map<string, PullRequestActivity[] | GitHubError> {
+    const out = new Map<string, PullRequestActivity[] | GitHubError>();
+    const refs: PullRequestRef[] = [];
+    for (const url of new Set(prUrls)) {
+      const ref = pullRequestRefOf(url);
+      if (ref === null) out.set(url, new GitHubError(`PR の URL として読めません: ${url}`));
+      else refs.push(ref);
+    }
+    for (let i = 0; i < refs.length; i += PULL_REQUEST_ACTIVITY_BATCH) {
+      const chunk = refs.slice(i, i + PULL_REQUEST_ACTIVITY_BATCH);
+      for (const [url, activity] of this.#readActivities(chunk)) out.set(url, activity);
+    }
+    return out;
+  }
+
+  #readActivities(
+    refs: readonly PullRequestRef[],
+  ): Map<string, PullRequestActivity[] | GitHubError> {
+    const out = new Map<string, PullRequestActivity[] | GitHubError>();
+    const result = this.#spawnGh(
+      ["api", "graphql", "-f", `query=${pullRequestActivityQuery(refs)}`],
       undefined,
       false,
     );
-    return toPullRequestActivity(this.#jsonOf(stdout, "gh api graphql"), prUrl);
+    let raw: unknown;
+    try {
+      raw = JSON.parse(result.stdout);
+    } catch {
+      raw = undefined;
+    }
+    const body = (typeof raw === "object" && raw !== null ? raw : {}) as {
+      data?: unknown;
+      errors?: unknown;
+    };
+    const data =
+      typeof body.data === "object" && body.data !== null
+        ? (body.data as Record<string, unknown>)
+        : null;
+    // 答えがなければ（認証・通信・問い合わせの誤り）、組の PR をすべて読めなかったことにする
+    if (data === null) {
+      const reason = (result.stderr.trim() || result.stdout.trim()).slice(0, 500);
+      const error = new GitHubError(
+        `PR の操作の問い合わせ（gh api graphql、${refs.length} 件）が失敗しました（終了コード ${result.status}）: ${reason}`,
+      );
+      for (const ref of refs) out.set(ref.url, error);
+      return out;
+    }
+    const errors = Array.isArray(body.errors) ? body.errors : [];
+    refs.forEach((ref, index) => {
+      const alias = `p${index}`;
+      const repository = data[alias];
+      const pr =
+        typeof repository === "object" && repository !== null
+          ? (repository as Record<string, unknown>).pullRequest
+          : undefined;
+      if (pr === null || pr === undefined) {
+        const message = errors
+          .map((e) => (typeof e === "object" && e !== null ? (e as Record<string, unknown>) : {}))
+          .find((e) => Array.isArray(e.path) && e.path[0] === alias)?.message;
+        out.set(
+          ref.url,
+          new GitHubError(
+            `${ref.url} の操作の履歴を GraphQL で読めません${typeof message === "string" ? `: ${message}` : ""}`,
+          ),
+        );
+        return;
+      }
+      try {
+        out.set(ref.url, toPullRequestActivity(pr, ref.url));
+      } catch (error) {
+        if (!(error instanceof GitHubError)) throw error;
+        out.set(ref.url, error);
+      }
+    });
+    return out;
   }
 
   /**
@@ -932,23 +1002,48 @@ export const PULL_REQUEST_ACTIVITY_KINDS = [
 ] as const;
 export type PullRequestActivityKind = (typeof PULL_REQUEST_ACTIVITY_KINDS)[number];
 
-const PULL_REQUEST_ACTIVITY_QUERY = `query PullRequestActivity($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    pullRequest(number: $number) {
-      timelineItems(last: ${PULL_REQUEST_ACTIVITY_LIMIT}, itemTypes: [MERGED_EVENT, CLOSED_EVENT, REOPENED_EVENT, LABELED_EVENT, UNLABELED_EVENT, PULL_REQUEST_REVIEW]) {
-        nodes {
-          __typename
-          ... on MergedEvent { id createdAt actor { __typename login } commit { oid } }
-          ... on ClosedEvent { id createdAt actor { __typename login } }
-          ... on ReopenedEvent { id createdAt actor { __typename login } }
-          ... on LabeledEvent { id createdAt actor { __typename login } label { name } }
-          ... on UnlabeledEvent { id createdAt actor { __typename login } label { name } }
-          ... on PullRequestReview { id submittedAt state author { __typename login } }
-        }
-      }
+/** 1 つの問い合わせにまとめる PR の数 */
+const PULL_REQUEST_ACTIVITY_BATCH = 20;
+
+/** PR の URL を分けたもの */
+type PullRequestRef = {
+  readonly url: string;
+  readonly owner: string;
+  readonly name: string;
+  readonly number: number;
+};
+
+function pullRequestRefOf(url: string): PullRequestRef | null {
+  // 問い合わせの文に埋め込むので、GitHub の名前に使える文字だけを受け付ける
+  const ref = /^https:\/\/[^/]+\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)\/?$/.exec(url);
+  if (ref === null) return null;
+  const [, owner = "", name = "", number = ""] = ref;
+  return { url, owner, name, number: Number(number) };
+}
+
+/** PR ごとに別名（p0・p1…）を付けて、1 つの問い合わせにまとめる */
+function pullRequestActivityQuery(refs: readonly PullRequestRef[]): string {
+  const parts = refs.map(
+    (ref, index) =>
+      `  p${index}: repository(owner: ${JSON.stringify(ref.owner)}, name: ${JSON.stringify(ref.name)}) { pullRequest(number: ${ref.number}) { ...PullRequestActivityItems } }`,
+  );
+  return `query PullRequestActivity {
+${parts.join("\n")}
+}
+fragment PullRequestActivityItems on PullRequest {
+  timelineItems(last: ${PULL_REQUEST_ACTIVITY_LIMIT}, itemTypes: [MERGED_EVENT, CLOSED_EVENT, REOPENED_EVENT, LABELED_EVENT, UNLABELED_EVENT, PULL_REQUEST_REVIEW]) {
+    nodes {
+      __typename
+      ... on MergedEvent { id createdAt actor { __typename login } commit { oid } }
+      ... on ClosedEvent { id createdAt actor { __typename login } }
+      ... on ReopenedEvent { id createdAt actor { __typename login } }
+      ... on LabeledEvent { id createdAt actor { __typename login } label { name } }
+      ... on UnlabeledEvent { id createdAt actor { __typename login } label { name } }
+      ... on PullRequestReview { id submittedAt state author { __typename login } }
     }
   }
 }`;
+}
 
 /** PR にした操作 1 件 */
 export type PullRequestActivity = {
@@ -966,9 +1061,7 @@ export type PullRequestActivity = {
   readonly commit: string | null;
 };
 
-function toPullRequestActivity(raw: unknown, prUrl: string): PullRequestActivity[] {
-  const data = (raw as { data?: { repository?: { pullRequest?: unknown } } }).data;
-  const pr = data?.repository?.pullRequest;
+function toPullRequestActivity(pr: unknown, prUrl: string): PullRequestActivity[] {
   if (typeof pr !== "object" || pr === null) {
     throw new GitHubError(`${prUrl} の操作の履歴を GraphQL で読めません`);
   }

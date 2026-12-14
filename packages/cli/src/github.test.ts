@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { GitHub, GitHubError, isNotLaunchable, isReadOnlyGhCall } from "./github.ts";
 
@@ -55,4 +58,56 @@ test("readOnly の GitHub は、書き換えうる gh を起動せずに止め�
     () => github.comment(1, "secret"),
     (error: unknown) => error instanceof GitHubError && error.message.includes("書き換えうる gh"),
   );
+});
+
+test("PR の操作は、PR の数だけ gh を起動せずに 1 つの問い合わせでまとめて読み、消えた PR が混ざっても、ほかの PR は同じ問い合わせの答えから読む（#228）", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "okloom-github-activity-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const state = join(dir, "state.json");
+  const url = (n: number) => `https://github.com/example/repo/pull/${n}`;
+  const pr = (n: number) => ({
+    number: n,
+    base: "main",
+    head: `b${n}`,
+    title: "t",
+    body: "",
+    headCommit: "0",
+    url: url(n),
+    activity: [
+      { kind: "LabeledEvent", actor: "alice", at: "2026-12-14T00:00:00Z", label: `l${n}` },
+    ],
+  });
+  writeFileSync(state, JSON.stringify({ pullRequests: [1, 2, 3].map(pr) }));
+  const github = new GitHub({
+    cwd: dir,
+    env: {
+      ...process.env,
+      OKLOOM_GH: join(import.meta.dirname, "testing", "fake-gh.ts"),
+      OKLOOM_FAKE_GH_STATE: state,
+    },
+  });
+  const calls = () =>
+    readFileSync(`${state}.calls.jsonl`, "utf8")
+      .split("\n")
+      .filter((l) => l !== "").length;
+
+  const read = github.pullRequestActivities([url(1), url(2), url(3), "not a url"]);
+  assert.equal(calls(), 1);
+  for (const n of [1, 2, 3]) {
+    const activity = read.get(url(n));
+    assert.ok(Array.isArray(activity), `PR ${n}`);
+    assert.deepEqual(
+      activity.map((a) => [a.kind, a.actor?.login, a.label]),
+      [["LabeledEvent", "alice", `l${n}`]],
+    );
+  }
+  assert.ok(read.get("not a url") instanceof GitHubError);
+
+  // 消えた PR（9）が混ざっても、同じ 1 回の問い合わせでほかの PR を読み、9 だけを読めないとする
+  const again = github.pullRequestActivities([url(1), url(9)]);
+  assert.equal(calls(), 2);
+  assert.ok(Array.isArray(again.get(url(1))));
+  const missing = again.get(url(9));
+  assert.ok(missing instanceof GitHubError);
+  assert.match(missing.message, /Could not resolve to a PullRequest with the number of 9/);
 });

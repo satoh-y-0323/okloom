@@ -20,8 +20,9 @@
  *   gh api graphql -f query=<ラベルを付けた出来事の問い合わせ（LabeledEvent を含む）> -F owner=<o> -F name=<n> -F number=<番号>
  *     （Issue の labelEvents を本物と同じ形で返す。gh issue create の --label と gh issue edit の --add-label は、
  *       付けた人を状態の viewer として labelEvents に足す）
- *   gh api graphql -f query=<PR の操作の問い合わせ（PullRequestActivity）> -F owner=<o> -F name=<n> -F number=<番号>
- *     （PR の activity を本物と同じ形で返す）
+ *   gh api graphql -f query=<PR の操作の問い合わせ（PullRequestActivity。PR ごとに別名 p0・p1… を付けてまとめたもの）>
+ *     （PR の activity を本物と同じ形で、別名ごとに返す。無い PR は本物と同じく、答えを null にして errors に書き、
+ *       答えを出したうえで 1 で終わる）
  *   gh api repos/<o>/<r>/collaborators/<ログイン名>/permission
  *     （状態の permissions に従う。無ければ maintainer は admin、ほかは read（公開リポジトリの
  *       collaborator でない人）。値が null なら本物と同じく HTTP 404）
@@ -392,23 +393,45 @@ function handleApi(state: FakeGhState, args: readonly string[]): void {
     }
     const query = fields.get("query") ?? "";
     if (query.includes("PullRequestActivity")) {
-      const pr = findPullRequest(state, fields.get("number"));
-      const nodes = (pr.activity ?? []).slice(-100).map((a, index) => {
-        const base = { __typename: a.kind, id: a.id ?? `PRA_${pr.number}_${index + 1}` };
-        if (a.kind === "PullRequestReview") {
-          return { ...base, submittedAt: a.at, state: a.state ?? "", author: actorJson(a.actor) };
+      // 本物と同じく、PR ごとの別名（p0: repository(owner: "o", name: "n") { pullRequest(number: N) …）で返す
+      const data: Record<string, unknown> = {};
+      const aliases =
+        /(p\d+): repository\(owner: "[^"]*", name: "[^"]*"\) \{ pullRequest\(number: (\d+)\)/g;
+      const errors: { type: string; path: string[]; message: string }[] = [];
+      for (const [, alias = "", number] of query.matchAll(aliases)) {
+        const pr = (state.pullRequests ?? []).find((p) => String(p.number) === number);
+        if (pr === undefined) {
+          data[alias] = { pullRequest: null };
+          errors.push({
+            type: "NOT_FOUND",
+            path: [alias, "pullRequest"],
+            message: `Could not resolve to a PullRequest with the number of ${number}.`,
+          });
+          continue;
         }
-        return {
-          ...base,
-          createdAt: a.at,
-          actor: actorJson(a.actor),
-          ...(a.label === undefined ? {} : { label: { name: a.label } }),
-          ...(a.commit === undefined ? {} : { commit: { oid: a.commit } }),
-        };
-      });
+        const nodes = (pr.activity ?? []).slice(-100).map((a, index) => {
+          const base = { __typename: a.kind, id: a.id ?? `PRA_${pr.number}_${index + 1}` };
+          if (a.kind === "PullRequestReview") {
+            return { ...base, submittedAt: a.at, state: a.state ?? "", author: actorJson(a.actor) };
+          }
+          return {
+            ...base,
+            createdAt: a.at,
+            actor: actorJson(a.actor),
+            ...(a.label === undefined ? {} : { label: { name: a.label } }),
+            ...(a.commit === undefined ? {} : { commit: { oid: a.commit } }),
+          };
+        });
+        data[alias] = { pullRequest: { timelineItems: { nodes } } };
+      }
+      // 本物の gh と同じく、エラーがあっても答えを出し、エラーを stderr に書いて 1 で終わる
       process.stdout.write(
-        `${JSON.stringify({ data: { repository: { pullRequest: { timelineItems: { nodes } } } } })}\n`,
+        `${JSON.stringify(errors.length === 0 ? { data } : { data, errors })}\n`,
       );
+      if (errors.length > 0) {
+        process.stderr.write(`gh: ${errors.map((e) => e.message).join("\n")}\n`);
+        process.exit(1);
+      }
       return;
     }
     if (query.includes("LabeledEvent")) {

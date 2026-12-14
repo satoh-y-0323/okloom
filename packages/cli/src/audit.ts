@@ -813,7 +813,10 @@ export type SyncResult = {
 
 /** PR の操作を読むもの（GitHub。テストで差し替える） */
 export type ActivityReader = {
-  readonly pullRequestActivity: (pr: string) => PullRequestActivity[];
+  /** PR ごとの操作か、読めなかった理由（github.ts。まとめて読み、PR の数だけ gh を起動しない） */
+  readonly pullRequestActivities: (
+    prs: readonly string[],
+  ) => ReadonlyMap<string, PullRequestActivity[] | GitHubError>;
 };
 
 /**
@@ -853,16 +856,18 @@ export function syncAudit(input: {
         issue: run.issue.number === 0 ? null : run.issue.number,
       });
     }
-    for (const [pr, owner] of owners) {
-      if (pullRequestSettled(known, pr)) continue;
-      try {
-        const activity = input.github.pullRequestActivity(pr);
-        for (const event of activityEvents(pr, owner, activity)) {
-          if (!keys.has(event.key)) events.push(event);
-        }
-      } catch (error) {
-        if (!(error instanceof GitHubError)) throw error;
-        warnings.push(`${pr} の操作を GitHub から読めません: ${error.message}`);
+    const open = [...owners.keys()].filter((pr) => !pullRequestSettled(known, pr));
+    const read = open.length === 0 ? new Map() : input.github.pullRequestActivities(open);
+    for (const pr of open) {
+      const owner = owners.get(pr);
+      const activity = read.get(pr) ?? new GitHubError("GitHub が答えを返しませんでした");
+      if (owner === undefined) continue;
+      if (activity instanceof GitHubError) {
+        warnings.push(`${pr} の操作を GitHub から読めません: ${activity.message}`);
+        continue;
+      }
+      for (const event of activityEvents(pr, owner, activity)) {
+        if (!keys.has(event.key)) events.push(event);
       }
     }
   }
