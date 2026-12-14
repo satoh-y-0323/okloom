@@ -1752,7 +1752,11 @@ test("障害の Issue：必須項目が足りなければ作業役を起動せ�
   const summary = JSON.parse(readFileSync(join(runDirOf(result.stdout), "run.json"), "utf8"));
   assert.equal(summary.status, "pr_created");
   // 重大度のラベルがないので、設定の既定値（medium）。medium は重大度では人に回さない
-  assert.deepEqual(summary.incident, {
+  // 取り込んだ時点の報告の項目も残す（M6 #203）
+  const { fields, ...incident } = summary.incident;
+  assert.equal(typeof fields?.what, "string");
+  assert.notEqual(fields.what, "");
+  assert.deepEqual(incident, {
     labels: ["incident"],
     severity: "medium",
     severityLabels: [],
@@ -1825,7 +1829,8 @@ test("障害の Issue：重大度が high なら合格しても人に回し、�
   assert.doesNotMatch(JSON.stringify(s.calls()), new RegExp(secret));
   assert.match(result.stdout, /承認判定：人に回す（incident_high_severity）/);
   const summary = JSON.parse(readFileSync(join(runDirOf(result.stdout), "run.json"), "utf8"));
-  assert.deepEqual(summary.incident, {
+  const { fields: _, ...incident } = summary.incident;
+  assert.deepEqual(incident, {
     labels: ["incident"],
     severity: "high",
     severityLabels: ["severity:high"],

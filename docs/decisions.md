@@ -1128,6 +1128,17 @@ M6（障害対応）の土台。`okloom run` が障害の Issue を新機能の 
 | 実行記録 | `run.json` の `investigation`（`collectedAt`・`dir`・`maxTotalBytes`・`totalBytes`・情報源ごとの `id`・`kind`・`status`・`detail`・`originalBytes`・`bytes`・`truncated`・`redactions`）。中身は残さない。版は上げず、無ければ null とみなす | 伏せた数と切り詰めを、後から確かめられる。伏せた中身は `investigation/` にある |
 | 確かめ方 | `config.test.ts` で、情報源の読み方と既定値、シェル・インラインのコード・書き換えの語・秘密らしいファイル・形の誤りを拒むこと。`investigation.test.ts` で、種類ごとに伏せて数えること、時刻・日付・版などを伏せないこと、認証情報の環境変数を取り除くこと、ファイルの末尾の行・認証情報を渡したコマンド・落ちたコマンド・読めないファイル・情報源ごとと全体の上限・時間切れ・書き直し。`records.test.ts` で `run.json` の読み方。`config.test.ts` の `matchInvestigationFile`。`run.e2e.test.ts` で、偽の情報源（個人情報と秘密と指示のような文を含む本番のログのファイルと、認証情報がないと断るコマンド）と偽の claude・偽の gh で、伏せたファイルが `--add-dir` で作業役と評価役に渡り（伏せた写しは読め、元のファイルは作業役の Read・`cat` と評価役の Grep を hook が止めて `secret_reads` に数える）、プロンプトに中身が入らず、認証情報が作業役の環境にも検証ゲートの環境にもなく、切り詰めと伏せた数が `run.json` に残ることを確かめる | Issue の完了条件。テストと E2E では本物の claude と GitHub を呼ばない |
 
+## 2026-12-14（M6 #203 直した障害を評価セットの事例にする）
+
+- きっかけ：別のコマンド `okloom incident-cases`（`src/incident-cases.ts`）。引数なしは候補と計画の表示だけ、`--run` で障害ごとに事例の PR を作る。`okloom run` の自動マージの直後にしないのは、重大度 high の修正は必ず人に回り、人がマージした PR を拾えないから。`run.ts` を触らずに済み、`okloom misses`・`okloom rules` と同じ形になる。対象は、run.json に障害の印（incident）と報告の項目があり、試行のゲートで再現テストを確かめ（reproduction.confirmed）、PR が MERGED のもの。状態は外部の正本に置く：ベースのブランチにもう事例がある、または作業ブランチ `okloom/incident-case-<番号>` の PR が開いていれば作らない
+- 事例：`.okloom/evals/incident-<Issue 番号>/`。base は作業役が始めたコミット（修正の前）、expect は solved、tags は `incident`。PR は `okloom:needs-review` を付け、自動マージしない（評価セットに入れるかは人が決める）
+- 報告の本文：取り込んだ時点の 8 項目（答えで埋めたものを含む）を run.json の `incident.fields` に残し、issue.md はそれから書く。事例を作るときに Issue を読み直さないのは、後で書き換えられると解かせたものと違う本文になるから。記録する前の実行は対象外
+- checks の再現テスト：command の check に任意の項目 `files`（事例のディレクトリから置くファイル）を足し、採点のときだけ結果のコミットの作業ツリーに置いてコマンドを動かし、終わったら元に戻す。コマンドはゲートでベースで落ちたコマンド（gate.json の reproduction.baseFailure）、期待は終了コード 0。再現テストはマージのコミットの中身を `repro/<名前>.txt` に置く（プロジェクトのテストやリンターに拾われないよう `.txt` を付ける）。files.json の前準備にしないのは、作業役に答えのテストが見え、#200 のゲート（作業役が足した再現テストを確かめる）とぶつかるから。別のファイルに分けないのは、古いハーネスが再現テストを抜いて採点し、点数が誤るから
+- その代わり、#203 より前のハーネスは `files` を知らず、障害の事例を含む評価セット全体を読めない。`okloom compare --old` には #203 の入ったコミットを指定する
+- 障害の事例と普通の事例：タグ `incident` で見分け、issue.md は報告の項目の見出しで書く。`okloom eval` は `okloom run` の障害の Issue と同じ流れ（作業役への節・評価役の incident・ゲートの再現テストの段）で解かせる。調査キットは動かさない。重大度は採点に使わない（事例はラベルを持たない）
+- 調査キットの内容を入れない：作り方として調査キットの出力（実行記録の `investigation/`）を読まない。そのうえで決定論で照合し、出力の行（空白を除いて 20 文字以上で、Issue の本文にない行）が事例のファイル（issue.md と再現テスト）に 1 行でも含まれていれば作らない。評価セットはリポジトリに残るため。Issue の本文にある行を除くのは、報告した人が貼ったログはもとから公開の Issue にあり、同じ行がキットの出力にも出るため
+- case.json だけを、プロジェクトの整形のコマンドで整える（setup を動かしてから。`baseline-format.ts` と同じ決め方）。issue.md と再現テストは中身を変えない
+
 ## 未決（次に決めること）
 
 - 構成図（architecture.png）に、上の「検証の仕組みの追加」を描き足すか（いまは architecture.md の本文だけにある）

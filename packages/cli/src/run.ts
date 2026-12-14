@@ -490,6 +490,7 @@ function admitIssue(
         severity: severity.severity,
         severityLabels: severity.labels,
         answers: answered.answers,
+        fields: answered.fields,
       },
       incidentFields: answered.fields,
     };

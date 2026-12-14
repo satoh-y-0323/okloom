@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { INCIDENT_FIELD_IDS } from "./incident.ts";
 import {
   type AttemptRecord,
   evalRunsDirOf,
@@ -322,6 +323,26 @@ test("費用と時間の上限（budget）を読む。足す前の版 3 の記�
   ]) {
     assert.equal(parseRunRecord({ ...runRecord("r"), budget }).ok, false, JSON.stringify(budget));
   }
+});
+
+test("障害の Issue の報告の項目（incident.fields）を読む。足す前の記録は null として読む（M6 #203）", () => {
+  const fields = Object.fromEntries(INCIDENT_FIELD_IDS.map((id) => [id, `${id} の中身`]));
+  const incident = { labels: ["incident"], severity: "medium", severityLabels: [], answers: [] };
+  const withFields = runRecord("r", {
+    incident: { ...incident, fields } as unknown as RunRecord["incident"],
+  });
+  assert.deepEqual(parseRunRecord(JSON.parse(JSON.stringify(withFields))), {
+    ok: true,
+    value: withFields,
+  });
+  const old = parseRunRecord({ ...runRecord("r"), incident });
+  assert.equal(old.ok, true);
+  if (old.ok) assert.equal(old.value.incident?.fields, null);
+  const broken = { ...fields, what: 1 };
+  assert.equal(
+    parseRunRecord({ ...runRecord("r"), incident: { ...incident, fields: broken } }).ok,
+    false,
+  );
 });
 
 test("知らない項目は無視して読む（同じ版のうちに項目を足せる）", () => {

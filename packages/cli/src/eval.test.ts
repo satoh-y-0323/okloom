@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -12,6 +12,7 @@ import {
   isMatched,
   normalizeNewlines,
   outcomeOfStatus,
+  placeCheckFiles,
   readEvalResult,
   summarizeByStrategy,
   summarizeEval,
@@ -372,4 +373,40 @@ test("構成と effort の組み合わせごとに、点数・費用・時間・
   assert.match(formatEvalTable(plain), /- effort の指定: selector（戦略セレクタが選ぶ）/);
   const { efforts: _e, byStrategy: _b, ...before } = plain;
   assert.match(formatEvalTable(before), /## 構成と effort ごと\n\n\| 構成と effort/);
+});
+
+test("採点のときだけ置くファイル：作業役のファイルを上書きし、終わったら元に戻す。なかったファイルは消す（M6 #203）", () => {
+  const caseDir = join(root, "place-case");
+  const project = join(root, "place-project");
+  mkdirSync(join(caseDir, "repro"), { recursive: true });
+  mkdirSync(join(project, "tests"), { recursive: true });
+  writeFileSync(join(caseDir, "repro", "a.mjs.txt"), "repro a\n");
+  writeFileSync(join(caseDir, "repro", "b.mjs.txt"), "repro b\n");
+  writeFileSync(join(project, "tests", "a.mjs"), "worker a\n");
+  const evalCase = { dir: caseDir } as EvalCase;
+  const placed = placeCheckFiles(
+    evalCase,
+    [
+      { from: "repro/a.mjs.txt", to: "tests/a.mjs" },
+      { from: "repro/b.mjs.txt", to: "tests/new/b.mjs" },
+    ],
+    project,
+  );
+  assert.equal(readFileSync(join(project, "tests", "a.mjs"), "utf8"), "repro a\n");
+  assert.equal(readFileSync(join(project, "tests", "new", "b.mjs"), "utf8"), "repro b\n");
+  placed.restore();
+  assert.equal(readFileSync(join(project, "tests", "a.mjs"), "utf8"), "worker a\n");
+  assert.equal(existsSync(join(project, "tests", "new", "b.mjs")), false);
+  // 置けないファイルがあれば、置いた分を戻して投げる
+  assert.throws(() =>
+    placeCheckFiles(
+      evalCase,
+      [
+        { from: "repro/a.mjs.txt", to: "tests/a.mjs" },
+        { from: "repro/none.txt", to: "tests/none.mjs" },
+      ],
+      project,
+    ),
+  );
+  assert.equal(readFileSync(join(project, "tests", "a.mjs"), "utf8"), "worker a\n");
 });

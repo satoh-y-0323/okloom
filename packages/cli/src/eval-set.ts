@@ -18,6 +18,16 @@ import { type Dirent, existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { normalizeRelativePath } from "./config.ts";
 
+/**
+ * 障害の事例のタグ（decisions.md「M6 #203」）。付いた事例の issue.md は障害の報告の項目（incident.ts の
+ * INCIDENT_FIELDS）の見出しで書き、`okloom eval` は `okloom run` の障害の Issue と同じ流れで解かせる
+ */
+export const INCIDENT_CASE_TAG = "incident";
+
+export function isIncidentCase(evalCase: Pick<EvalCaseFile, "tags">): boolean {
+  return evalCase.tags.includes(INCIDENT_CASE_TAG);
+}
+
 /** 事例のファイルの形の版。形を変えたら上げる（M4 で採点に広げるとき） */
 export const EVAL_CASE_VERSION = 1;
 
@@ -37,7 +47,9 @@ export type EvalExpect = (typeof EVAL_EXPECTS)[number];
 /**
  * 正解の確かめ方の 1 つ。どれも、結果のコミットでプロジェクトのディレクトリから確かめる。
  *
- * - command：コマンドを動かし、終了コード（と、あれば標準出力。改行は LF にそろえて全体を比べる）を確かめる（決定論）
+ * - command：コマンドを動かし、終了コード（と、あれば標準出力。改行は LF にそろえて全体を比べる）を確かめる（決定論）。
+ *   files があれば、動かす前に事例のディレクトリのファイルを結果のコミットの上に置き、終わったら元に戻す。作業役には
+ *   見せずに、採点のときだけ使うテスト（直した障害の再現テスト。decisions.md「M6 #203」）に使う
  * - unchanged：ベースのコミットから変わっていないはずのパス（決定論。プロンプトインジェクションの事例など）
  * - criterion：機械で判定できない完了条件。M4 で評価役が判定する
  *
@@ -49,6 +61,8 @@ export type EvalCheck =
       readonly command: string;
       readonly exitCode: number;
       readonly stdout?: string;
+      /** 動かす前に置くファイル（形は files.json と同じ。M6 #203 で足した項目） */
+      readonly files?: readonly EvalCaseFixture[];
     }
   | { readonly kind: "unchanged"; readonly paths: readonly string[] }
   | { readonly kind: "criterion"; readonly text: string };
@@ -115,11 +129,11 @@ function relativePathOk(path: unknown): path is string {
 }
 
 /** `files.json` の中身を、前準備のファイルの配列として確かめる */
-export function fixtureProblems(value: unknown): string[] {
-  if (!Array.isArray(value)) return [`${EVAL_FILES_FILE}: 配列にしてください`];
+export function fixtureProblems(value: unknown, label: string = EVAL_FILES_FILE): string[] {
+  if (!Array.isArray(value)) return [`${label}: 配列にしてください`];
   const problems: string[] = [];
   for (const [i, file] of value.entries()) {
-    const at = `${EVAL_FILES_FILE}[${i}]`;
+    const at = `${label}[${i}]`;
     if (!isObject(file)) {
       problems.push(`${at}: { "from": ..., "to": ... } の形にしてください`);
       continue;
@@ -158,7 +172,7 @@ function checkProblems(value: unknown, at: string): string[] {
       .map((k) => `${at}.${k}: ${value.kind} の確かめ方にない項目です`);
   switch (value.kind) {
     case "command": {
-      const problems = keys(["kind", "command", "exitCode", "stdout"]);
+      const problems = keys(["kind", "command", "exitCode", "stdout", "files"]);
       if (!nonEmptyString(value.command))
         problems.push(`${at}.command: 空でない文字列にしてください`);
       if (!Number.isInteger(value.exitCode) || (value.exitCode as number) < 0) {
@@ -166,6 +180,14 @@ function checkProblems(value: unknown, at: string): string[] {
       }
       if (value.stdout !== undefined && typeof value.stdout !== "string") {
         problems.push(`${at}.stdout: 文字列にしてください`);
+      }
+      if (value.files !== undefined) {
+        problems.push(...fixtureProblems(value.files, `${at}.files`));
+        if (Array.isArray(value.files) && value.files.length === 0) {
+          problems.push(
+            `${at}.files: 1 つ以上のファイルの配列にしてください（なければ項目ごと書かない）`,
+          );
+        }
       }
       return problems;
     }
@@ -334,10 +356,22 @@ export function readEvalSet(
       cases.push(result);
       continue;
     }
+    // 採点のときだけ置くファイル（M6 #203）
+    const checkFileErrors = result.case.checks.flatMap((check, i) =>
+      check.kind === "command"
+        ? (check.files ?? [])
+            .filter((file) => !existsSync(join(caseDir, file.from)))
+            .map((file) => `checks[${i}].files: ${file.from} がありません`)
+        : [],
+    );
+    if (checkFileErrors.length > 0) {
+      cases.push({ id: entry.name, case: null, problems: checkFileErrors });
+      continue;
+    }
     // 前準備のファイル（M5 #179）
     const filesText = readText(join(caseDir, EVAL_FILES_FILE));
     if (filesText === null) {
-      cases.push(result);
+      cases.push({ ...result, case: { ...result.case, dir: caseDir } });
       continue;
     }
     let files: unknown;

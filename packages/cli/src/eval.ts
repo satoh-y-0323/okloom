@@ -26,6 +26,7 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
@@ -37,14 +38,22 @@ import { ConfigError, type OkloomConfig, readConfigAtRef } from "./config.ts";
 import {
   EVAL_DIR,
   type EvalCase,
+  type EvalCaseFixture,
   type EvalCheck,
   type EvalExpect,
   evalSetProblems,
+  isIncidentCase,
   readEvalSet,
 } from "./eval-set.ts";
 import { evaluate } from "./evaluator.ts";
 import { DEFAULT_COMMAND_TIMEOUT_MS, executeCommand } from "./gate.ts";
 import { describeRunningHarness, type RunningHarness } from "./harness.ts";
+import {
+  formatMissingField,
+  type IncidentFields,
+  incidentSections,
+  parseIncidentBody,
+} from "./incident.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { type IssueSections, parseIssueBody } from "./issue.ts";
 import { writeProcessMark } from "./liveness.ts";
@@ -444,6 +453,41 @@ export function prepareFixtures(evalCase: EvalCase, worktree: string, workDir: s
     worktree,
   );
   return git(["rev-parse", "HEAD"], worktree);
+}
+
+/** 採点のときだけ置いたファイル。restore で元に戻す */
+type PlacedFiles = { restore(): void };
+
+/**
+ * command の check の files（事例のディレクトリのファイル）を、結果のコミットの作業ツリーに置く（decisions.md「M6 #203」）。
+ * 作業役が同じパスに書いたファイルは上書きし、restore でコミットの中身に戻す（なかったファイルは消す）
+ */
+export function placeCheckFiles(
+  evalCase: EvalCase,
+  files: readonly EvalCaseFixture[],
+  workDir: string,
+): PlacedFiles {
+  const saved: { path: string; content: Buffer | null }[] = [];
+  const restore = (): void => {
+    for (const { path, content } of saved.reverse()) {
+      if (content === null) rmSync(path, { force: true });
+      else writeFileSync(path, content);
+    }
+  };
+  if (files.length === 0) return { restore };
+  if (evalCase.dir === undefined) throw new Error("事例のディレクトリがわかりません");
+  try {
+    for (const file of files) {
+      const to = join(workDir, file.to);
+      saved.push({ path: to, content: existsSync(to) ? readFileSync(to) : null });
+      mkdirSync(dirname(to), { recursive: true });
+      copyFileSync(join(evalCase.dir, file.from), to);
+    }
+  } catch (error) {
+    restore();
+    throw error;
+  }
+  return { restore };
 }
 
 function git(args: readonly string[], cwd: string): string {
@@ -938,7 +982,25 @@ async function runChecks(
       set({ index, kind: "command", status: "error", detail: setupProblem, log: null });
       continue;
     }
-    const out = await runCheckCommand(check.command, workDir, env, join(runDir, log));
+    let placed: PlacedFiles;
+    try {
+      placed = placeCheckFiles(evalCase, check.files ?? [], workDir);
+    } catch (error) {
+      set({
+        index,
+        kind: "command",
+        status: "error",
+        detail: `採点のときだけ置くファイルを置けません: ${messageOf(error)}`,
+        log: null,
+      });
+      continue;
+    }
+    let out: Awaited<ReturnType<typeof runCheckCommand>>;
+    try {
+      out = await runCheckCommand(check.command, workDir, env, join(runDir, log));
+    } finally {
+      placed.restore();
+    }
     if (out.spawnError !== null || out.timedOut) {
       set({
         index,
@@ -1057,11 +1119,26 @@ async function runCase(
     if (!(error instanceof ConfigError)) throw error;
     return aborted(`ベースのコミットの設定を読めません: ${error.message}`);
   }
-  const parsed = parseIssueBody(evalCase.body);
-  if (!parsed.ok) {
-    return aborted(`issue.md に次の見出しがないか、中身が空です: ${parsed.missing.join("、")}`);
+  // 障害の事例（tags に incident。decisions.md「M6 #203」）は、issue.md を障害の報告の項目で読み、`okloom run` の障害の
+  // Issue と同じ流れ（作業役への節・評価役の incident・ゲートの再現テストの段）で解かせる。調査キットは動かさない
+  let sections: IssueSections;
+  let incident: IncidentFields | null = null;
+  if (isIncidentCase(evalCase)) {
+    const report = parseIncidentBody(evalCase.body);
+    if (report.missing.length > 0) {
+      return aborted(
+        `障害の事例の issue.md に、次の項目がないか中身が空です: ${report.missing.map(formatMissingField).join("、")}`,
+      );
+    }
+    incident = report.fields;
+    sections = incidentSections(report.fields);
+  } else {
+    const parsed = parseIssueBody(evalCase.body);
+    if (!parsed.ok) {
+      return aborted(`issue.md に次の見出しがないか、中身が空です: ${parsed.missing.join("、")}`);
+    }
+    sections = parsed.sections;
   }
-  const { sections } = parsed;
   const worktree = join(context.stateDir, "worktrees", runId);
   const branch = `okloom/eval-${evalCase.id}-${runId}`;
   try {
@@ -1156,8 +1233,8 @@ async function runCase(
       budget: new Budget(config.budget, Date.parse(log.record.startedAt)),
       stackNotes: stackNotes.section,
       strategy,
-      // 事例はラベルを持たないので、障害の Issue として扱わない
-      incident: null,
+      // 事例はラベルを持たないので、障害の Issue かは tags で見分ける
+      incident,
       // GitHub には何も出さない。結末を run.json に書くだけ
       outlet: {
         handOff: (headline) => {
