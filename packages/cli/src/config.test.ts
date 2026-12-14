@@ -570,6 +570,54 @@ test("tests：E2E 以外のテストの置き場所を読み、isTestPath は e2
   assert.match(problems, /tests\[1\]: 空でない文字列/);
 });
 
+test("tests：ワイルドカードを区切りと大文字小文字によらず照らし、tests のほかには書かせない（M6 #222）", () => {
+  const result = validateConfig({
+    ...minimal,
+    tests: ["src/**/*.test.ts", "lib/*_test.py", "spec/**/"],
+  });
+  assert.ok(result.ok);
+  const config = result.config;
+  for (const path of [
+    "src/app.test.ts",
+    "src/a/b/views.test.ts",
+    "SRC\\A\\Views.Test.ts",
+    "./src/x.test.ts",
+    "lib/a_test.py",
+    "spec/a/b.rb",
+  ]) {
+    assert.equal(isTestPath(config, path), true, path);
+  }
+  for (const path of [
+    "src/app.ts",
+    "src/app.test.tsx",
+    "other/src/app.test.ts",
+    "lib/a/b_test.py",
+    "lib/a_test.pyc",
+    "spec",
+  ]) {
+    assert.equal(isTestPath(config, path), false, path);
+  }
+  // 正規表現の記号は文字のまま照らす
+  const dotted = validateConfig({ ...minimal, tests: ["a+b/*.(x).ts"] });
+  assert.ok(dotted.ok);
+  assert.equal(isTestPath(dotted.config, "a+b/c.(x).ts"), true);
+  assert.equal(isTestPath(dotted.config, "aab/c.(x).ts"), false);
+
+  const problems = problemsOf({
+    ...minimal,
+    tests: ["src/a**/x.ts"],
+    protectedPaths: ["src/*.ts"],
+    e2e: { ...minimal.e2e, evidence: ["out/*"], tests: ["e2e/**/"] },
+  });
+  assert.match(problems, /tests\[0\]: src\/a\*\*\/x\.ts: `\*\*` は区切り/);
+  assert.match(
+    problems,
+    /protectedPaths\[0\]: src\/\*\.ts: ワイルドカード（\*）は tests にだけ書けます/,
+  );
+  assert.match(problems, /e2e\.evidence\[0\]: out\/\*: ワイルドカード/);
+  assert.match(problems, /e2e\.tests\[0\]: e2e\/\*\*\/: ワイルドカード/);
+});
+
 test("e2e.tests：常に保護するパスと重なるもの・不正なパスは示す（M4 #88）", () => {
   const problems = problemsOf({
     ...minimal,

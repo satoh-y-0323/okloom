@@ -9,6 +9,7 @@
     "evidence": ["screenshots/", "test-results/"],
     "tests": ["e2e/"]
   },
+  "tests": ["src/**/*.test.ts"],
   "protectedPaths": [
     "e2e/",
     "playwright.config.ts",

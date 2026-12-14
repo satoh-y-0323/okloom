@@ -232,6 +232,7 @@ test("assessProject：足りないものを準備完了の条件に照らして�
       "flaky",
       "e2e-no-evidence",
       "eval-set-missing",
+      "tests-missing",
       "config-invalid",
     ],
   );
@@ -257,7 +258,14 @@ test("assessProject：足りないものを準備完了の条件に照らして�
   const none = assessProject(nodeProject, found, [], emptyView, noEvalSet);
   assert.deepEqual(
     none.gaps.map((g) => g.kind),
-    ["install-missing", "check-missing", "e2e-missing", "eval-set-missing", "config-invalid"],
+    [
+      "install-missing",
+      "check-missing",
+      "e2e-missing",
+      "eval-set-missing",
+      "tests-missing",
+      "config-invalid",
+    ],
   );
   const failing = assessProject(
     nodeProject,
@@ -277,6 +285,7 @@ test("assessProject：足りないものを準備完了の条件に照らして�
       "check-not-passing",
       "e2e-not-passing",
       "eval-set-invalid",
+      "tests-missing",
       "config-invalid",
     ],
   );
@@ -286,6 +295,7 @@ type HandConfig = {
   setup: string[];
   check: { commands: string[] };
   e2e: { commands: string[]; evidence: string[]; tests: string[] };
+  tests?: string[];
   protectedPaths: string[];
   issueLabels: string[];
   maxFailures: number;
@@ -348,6 +358,9 @@ test("examples の 2 つ：すべて通ったときの案が、手で書いた�
     assert.deepEqual(report.config.e2e.commands, hand.e2e.commands, path);
     assert.deepEqual([...report.config.e2e.evidence].sort(), [...hand.e2e.evidence].sort(), path);
     assert.deepEqual(report.config.e2e.tests, hand.e2e.tests, path);
+    // 単体テストなどの置き場所（M6 #222）。web-ts は check の node --test のワイルドカード、cli-py は pytest の引数
+    assert.deepEqual(report.config.tests, hand.tests, path);
+    assert.equal(report.tests?.found[0]?.basis, "command", path);
     assert.deepEqual(
       [...report.config.protectedPaths].sort(),
       [...hand.protectedPaths].sort(),
@@ -361,9 +374,8 @@ test("examples の 2 つ：すべて通ったときの案が、手で書いた�
     // 違うところ：ラベル（example:* はこのリポジトリでサンプルを分けるためのもの）は既定の okloom だけにする
     assert.deepEqual(report.config.issueLabels, ["okloom"]);
     assert.ok(hand.issueLabels.includes("okloom"));
-    // 違うところ：テストの置き場所 tests（M6 #200）は、init の案にまだ入れていない（別の Issue で足す）
     assert.deepEqual(
-      Object.keys(hand).filter((k) => !(k in report.config) && k !== "tests"),
+      Object.keys(hand).filter((k) => !(k in report.config)),
       [],
       path,
     );

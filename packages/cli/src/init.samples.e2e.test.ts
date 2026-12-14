@@ -170,6 +170,12 @@ for (const name of ["web-ts", "cli-py"]) {
     assert.deepEqual(project.config.e2e.commands, hand.e2e.commands);
     assert.deepEqual([...project.config.e2e.evidence].sort(), [...hand.e2e.evidence].sort());
     assert.deepEqual(project.config.e2e.tests, hand.e2e.tests);
+    // 単体テストなどの置き場所（M6 #222）。手で書いた設定と同じで、根拠は通った check のコマンド
+    assert.deepEqual(project.config.tests, hand.tests);
+    assert.ok(
+      project.tests?.found.every((f) => f.basis === "command"),
+      JSON.stringify(project.tests),
+    );
     assert.deepEqual([...project.config.protectedPaths].sort(), [...hand.protectedPaths].sort());
 
     // 現在の動作を記録し（M3 #92）、同じコードでは通り、振る舞いを変えると落ちることを確かめる
