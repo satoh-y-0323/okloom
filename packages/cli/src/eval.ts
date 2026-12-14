@@ -1168,7 +1168,7 @@ async function runCase(
   const strategy = withFixedEffort(
     chooseStrategy({
       config,
-      issue: { body: evalCase.body, done: sections.done, labels: [] },
+      issue: { body: evalCase.body, done: sections.done, labels: [], incident },
       history: null,
     }),
     effortChoice,

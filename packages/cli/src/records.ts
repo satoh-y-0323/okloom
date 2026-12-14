@@ -36,6 +36,7 @@ import {
   type ReportTarget,
 } from "./problem-report.ts";
 import {
+  BODY_BASES,
   type HistorySummary,
   type RoleEffort,
   STRATEGY_SOURCES,
@@ -868,6 +869,8 @@ function signalsOf(value: unknown, path: string): StrategySignals {
   return {
     criteria: integerAt(o, "criteria", path, 0),
     bodyChars: integerAt(o, "bodyChars", path, 0),
+    // M6 #213 で足した項目。足す前の記録は本文の全体を数えていた
+    bodyBasis: o.bodyBasis === undefined ? "body" : oneOf(o, "bodyBasis", path, BODY_BASES),
     large: booleanAt(o, "large", path),
     riskLabels: stringsAt(o, "riskLabels", path),
     history: o.history === null ? null : historyOf(o.history, `${path}.history`),

@@ -8,7 +8,8 @@
  * 純粋な関数にする。
  *
  * ルール（docs/decisions.md「M5 #167」）：
- * - 大きい（完了条件が LARGE_CRITERIA 個以上か、本文が LARGE_BODY_CHARS 文字以上）・リスクがある（設定の
+ * - 大きい（完了条件が LARGE_CRITERIA 個以上か、本文が LARGE_BODY_CHARS 文字以上。障害の Issue は、本文のうち
+ *   「起きたこと」と「期待した動き」だけを数える。docs/decisions.md「M6 #213」）・リスクがある（設定の
  *   approval.escalateLabels か、人に回した印のラベルが付いている）・過去に詰まった（同じ Issue の前の実行が
  *   不合格の上限で人に回った、または最近の実行のうち 2 回以上の試行が要った割合が HISTORY_RETRY_RATIO 以上）の
  *   どれかに当たれば、作業役と評価役の effort を high にする。ただし最近の 1 件あたりの平均費用が予算の上限の
@@ -50,6 +51,12 @@ export type RoleEffort = {
 export const LARGE_CRITERIA = 9;
 /** 大きいとみなす本文の文字数（以上。前後の空白を除き、文字は Unicode のコードポイントで数える） */
 export const LARGE_BODY_CHARS = 650;
+/**
+ * 本文の文字数に数えたもの。body：Issue の本文の全体。incident：障害の Issue の報告の「起きたこと」と「期待した
+ * 動き」だけ（再現手順・環境・ログなどは、ていねいに書くほど長くなり、直す範囲の広さを表さない。M6 #213）
+ */
+export const BODY_BASES = ["body", "incident"] as const;
+export type BodyBasis = (typeof BODY_BASES)[number];
 /** 過去の実行記録をさかのぼる日数 */
 export const HISTORY_DAYS = 30;
 /** 過去の実行記録を見る件数（新しい順） */
@@ -77,8 +84,10 @@ export type HistorySummary = {
 export type StrategySignals = {
   /** 完了条件の数（完了条件の欄の、字下げのない箇条書きの項目の数） */
   readonly criteria: number;
-  /** 本文の文字数 */
+  /** 本文の文字数（数えたものは bodyBasis） */
   readonly bodyChars: number;
+  /** 本文の文字数に数えたもの（M6 #213 で足した項目。足す前の記録は body として読む） */
+  readonly bodyBasis: BodyBasis;
   readonly large: boolean;
   /** リスクとみなしたラベル */
   readonly riskLabels: readonly string[];
@@ -112,6 +121,11 @@ export type StrategyIssue = {
   /** 完了条件の欄の中身（issue.ts の IssueSections の done） */
   readonly done: string;
   readonly labels: readonly string[];
+  /**
+   * 障害の Issue なら、報告の「起きたこと」と「期待した動き」（incident.ts の IncidentFields。質問の答えを取り込んだ
+   * 後のもの）。大きさはこの 2 つだけで数える。障害の Issue でなければ null
+   */
+  readonly incident: { readonly what: string; readonly expected: string } | null;
 };
 
 export type StrategyInput = {
@@ -196,7 +210,15 @@ const usd = (value: number): string => `$${value.toFixed(2)}`;
 export function chooseStrategy(input: StrategyInput): StrategyRecord {
   const { config, issue, history } = input;
   const criteria = countCriteria(issue.done);
-  const chars = bodyChars(issue.body);
+  const bodyBasis: BodyBasis = issue.incident === null ? "body" : "incident";
+  const chars =
+    issue.incident === null
+      ? bodyChars(issue.body)
+      : bodyChars(issue.incident.what) + bodyChars(issue.incident.expected);
+  const charsText =
+    bodyBasis === "body"
+      ? `本文 ${chars} 文字`
+      : `障害の報告の起きたことと期待した動き ${chars} 文字`;
   const large = criteria >= LARGE_CRITERIA || chars >= LARGE_BODY_CHARS;
   const riskSources = [...(config.approval?.escalateLabels ?? []), ...ESCALATED_LABELS];
   const riskLabels = issue.labels.filter((label) => riskSources.includes(label));
@@ -212,7 +234,7 @@ export function chooseStrategy(input: StrategyInput): StrategyRecord {
   const raiseReasons: string[] = [];
   if (large) {
     raiseReasons.push(
-      `大きい（完了条件 ${criteria} 個・本文 ${chars} 文字。${LARGE_CRITERIA} 個以上か ${LARGE_BODY_CHARS} 文字以上で大きいとみなす）`,
+      `大きい（完了条件 ${criteria} 個・${charsText}。${LARGE_CRITERIA} 個以上か ${LARGE_BODY_CHARS} 文字以上で大きいとみなす）`,
     );
   }
   if (riskLabels.length > 0) raiseReasons.push(`リスクがある（ラベル ${riskLabels.join(", ")}）`);
@@ -228,7 +250,7 @@ export function chooseStrategy(input: StrategyInput): StrategyRecord {
   }
   const raise = raiseReasons.length > 0 && !costCapped;
 
-  const sizeText = `完了条件 ${criteria} 個・本文 ${chars} 文字`;
+  const sizeText = `完了条件 ${criteria} 個・${charsText}`;
   const historyText =
     history === null
       ? "過去の実行記録は使わない"
@@ -268,7 +290,16 @@ export function chooseStrategy(input: StrategyInput): StrategyRecord {
     structure: "single",
     parallelAllowed,
     ...roles,
-    signals: { criteria, bodyChars: chars, large, riskLabels, history, struggled, costCapped },
+    signals: {
+      criteria,
+      bodyChars: chars,
+      bodyBasis,
+      large,
+      riskLabels,
+      history,
+      struggled,
+      costCapped,
+    },
     reason: [
       structureSentence("single", []),
       parallelText,

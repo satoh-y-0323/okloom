@@ -611,6 +611,7 @@ test("戦略セレクタの並列の可否と判定の材料を読む（M5 #167�
   const signals = {
     criteria: 9,
     bodyChars: 1200,
+    bodyBasis: "incident",
     large: true,
     riskLabels: ["risky"],
     history: { runs: 3, retriedRuns: 1, sameIssueExhausted: 0, averageCostUsd: 0.8 },
@@ -632,9 +633,18 @@ test("戦略セレクタの並列の可否と判定の材料を読む（M5 #167�
   const parsedNoHistory = parseRunRecord({ ...runRecord("r"), strategy: noHistory });
   assert.ok(parsedNoHistory.ok);
   assert.deepEqual(parsedNoHistory.value.strategy, noHistory);
+  // M6 #213 の前の記録（bodyBasis がない）は、本文の全体を数えていた
+  const { bodyBasis: _, ...beforeBasis } = signals;
+  const parsedBefore = parseRunRecord({
+    ...runRecord("r"),
+    strategy: { ...strategy, signals: beforeBasis },
+  });
+  assert.ok(parsedBefore.ok);
+  assert.equal(parsedBefore.value.strategy?.signals?.bodyBasis, "body");
   for (const broken of [
     { ...strategy, parallelAllowed: "yes" },
     { ...strategy, signals: { ...signals, criteria: -1 } },
+    { ...strategy, signals: { ...signals, bodyBasis: "title" } },
     { ...strategy, signals: { ...signals, riskLabels: [1] } },
     { ...strategy, signals: { ...signals, history: { ...signals.history, runs: 1.5 } } },
   ]) {

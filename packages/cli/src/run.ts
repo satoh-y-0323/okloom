@@ -700,7 +700,13 @@ async function execute(
     const labels = [...new Set([...picked.issue.labels, ...(picked.removedLabels ?? [])])];
     return chooseStrategy({
       config,
-      issue: { body: picked.issue.body, done: picked.sections.done, labels },
+      // 障害の Issue は、報告の起きたことと期待した動きだけで大きさを数える（M6 #213）
+      issue: {
+        body: picked.issue.body,
+        done: picked.sections.done,
+        labels,
+        incident: picked.incidentFields,
+      },
       history: summarizeHistory(
         readRunRecords(runsDir).runs.map((loaded) => loaded.run),
         { projectDir, issueNumber: picked.issue.number, now: new Date() },
