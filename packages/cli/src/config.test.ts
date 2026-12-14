@@ -12,6 +12,7 @@ import {
   configPathInRepo,
   DEFAULT_SECRET_ALLOW,
   DEFAULT_SECRET_PATHS,
+  EVIDENCE_PATTERN,
   e2eTestsJudged,
   expandBraces,
   investigationCommandProblem,
@@ -22,6 +23,7 @@ import {
   isProtectedPath,
   isSecretSafeCommand,
   isTestPath,
+  matchEvidencePath,
   matchInvestigationFile,
   matchSecretPath,
   parseConfig,
@@ -967,4 +969,38 @@ test("matchInvestigationFile：調査キットのファイルの情報源を名�
   assert.equal(matchInvestigationFile(config, join(root, "prod", "*"), project), null);
   assert.equal(matchInvestigationFile(config, join(root, "logs", "app.log"), project), null);
   assert.equal(matchInvestigationFile({ investigation: null }, absolute, project), null);
+});
+
+test("matchEvidencePath：セキュリティ事案の証拠の写しとその下に当たる（M6 #219）", () => {
+  const root = mkdtempSync(join(tmpdir(), "okloom-evidence-path-"));
+  const common = join(root, "repo", ".git");
+  const evidence = join(common, "okloom", "security", "GHSA-2222-3333-4444", "evidence");
+  const copy = join(evidence, "c-1", "app.txt");
+  assert.equal(matchEvidencePath(copy, common, "file"), EVIDENCE_PATTERN);
+  assert.equal(matchEvidencePath(copy.toUpperCase(), common, "file"), EVIDENCE_PATTERN);
+  assert.ok(matchEvidencePath(join(evidence, "x", "..", "c-1", "manifest.json"), common, "file"));
+  assert.ok(matchEvidencePath(join(evidence, "*", "*.txt"), common, "file"));
+  assert.ok(matchEvidencePath(evidence, common, "file"));
+  assert.ok(matchEvidencePath(evidence, common, "tree"));
+  // Grep のディレクトリが security とその GHSA ID なら、下の写しを読みうるので当てる
+  assert.ok(matchEvidencePath(join(common, "okloom", "security"), common, "tree"));
+  assert.ok(
+    matchEvidencePath(join(common, "okloom", "security", "GHSA-2222-3333-4444"), common, "tree"),
+  );
+  // 手順の下書きと実行記録・ほかの場所は当てない
+  assert.equal(
+    matchEvidencePath(
+      join(common, "okloom", "security", "GHSA-2222-3333-4444", "r-1", "plan.md"),
+      common,
+      "file",
+    ),
+    null,
+  );
+  assert.equal(matchEvidencePath(join(common, "okloom", "security"), common, "file"), null);
+  assert.equal(
+    matchEvidencePath(join(common, "okloom", "runs", "r-1", "run.json"), common, "file"),
+    null,
+  );
+  assert.equal(matchEvidencePath(join(common, "okloom"), common, "tree"), null);
+  assert.equal(matchEvidencePath(join(root, "evidence", "app.txt"), common, "file"), null);
 });

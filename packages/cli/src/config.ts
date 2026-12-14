@@ -1605,6 +1605,43 @@ export function matchInvestigationFile(
   return null;
 }
 
+/** セキュリティ事案の証拠の写しに当たったときに返す説明（hook の記録の `secrets` の pattern） */
+export const EVIDENCE_PATTERN = "okloom/security/*/evidence";
+
+/**
+ * パス（絶対パス）が、セキュリティ事案の証拠の写し（`<git の共通ディレクトリ>/okloom/security/<GHSA ID>/evidence/`。
+ * docs/decisions.md「M6 #219」）か、その下に当たるか。写しは攻撃の痕跡を伏せずに残すので、作業役・評価役・下書きの
+ * claude には読ませない。scope が tree（Grep のディレクトリ）なら、`okloom/security` と `okloom/security/<GHSA ID>`
+ * そのものも当てる（その下の写しを読みうるため）。大文字小文字・区切り・`..` の違いは問わず、共通ディレクトリは実体の
+ * 形でも照らす。当たれば EVIDENCE_PATTERN、当たらなければ null
+ */
+export function matchEvidencePath(
+  path: string,
+  commonDir: string,
+  scope: "file" | "tree",
+): string | null {
+  const real = (p: string): string => {
+    try {
+      return realpathSync.native(p);
+    } catch {
+      return p;
+    }
+  };
+  const targets = expandBraces(path).map(secretSegments);
+  for (const base of new Set([commonDir, real(commonDir)])) {
+    const prefix = [...secretSegments(base), "okloom", "security"];
+    const n = prefix.length;
+    for (const target of targets) {
+      if (target.length < n) continue;
+      if (!prefix.every((part, k) => secretSegmentMatches(target[k] as string, part))) continue;
+      if (target.length >= n + 2 && secretSegmentMatches(target[n + 1] as string, "evidence"))
+        return EVIDENCE_PATTERN;
+      if (scope === "tree" && target.length < n + 2) return EVIDENCE_PATTERN;
+    }
+  }
+  return null;
+}
+
 /**
  * シェルのコマンドの 1 つの引数から、パスとして読みうる部分を取り出す。引数そのもの、`--opt=値` の値、
  * `-Path:値` や `HEAD:path`（git show）の `:` の後
