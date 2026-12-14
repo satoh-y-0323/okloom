@@ -35,7 +35,7 @@ import {
   writeSync,
 } from "node:fs";
 import { hostname } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { GitHub, GitHubError, type PullRequestActivity } from "./github.ts";
@@ -415,12 +415,28 @@ function capped(items: readonly string[]): { items: string[]; omitted: number } 
   return { items: unique.slice(0, MAX_ITEMS), omitted: Math.max(0, unique.length - MAX_ITEMS) };
 }
 
-/** worktree の中のパスなら worktree からの相対パス（区切りは /）。外ならそのまま */
-function displayPath(path: string, worktree: string): string {
-  for (const dir of withRealPath(worktree)) {
+/**
+ * worktree の中のパスなら worktree からの相対パス（区切りは /）。外ならそのまま。claude のツールの引数と hook の
+ * 記録のパスは、渡した worktree と書き方が違うことがある（macOS の /var → /private/var・リンク・Windows の短い名前
+ * `RUNNER~1`）ので、worktree とパスの両方を、渡した形と実体の形（パスが消えていれば、親のディレクトリの実体の形）で
+ * 比べる
+ */
+export function displayPath(path: string, worktree: string): string {
+  const dirs = withRealPath(worktree);
+  for (const dir of dirs) {
     const absolute = isAbsolute(path) ? path : resolve(dir, path);
-    const rel = relative(dir, absolute);
-    if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) return rel.replaceAll("\\", "/");
+    const forms = [
+      ...withRealPath(absolute),
+      ...withRealPath(dirname(absolute)).map((parent) => join(parent, basename(absolute))),
+    ];
+    for (const form of forms) {
+      for (const base of dirs) {
+        const rel = relative(base, form);
+        if (rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)) {
+          return rel.replaceAll("\\", "/");
+        }
+      }
+    }
   }
   return path;
 }
@@ -527,6 +543,7 @@ const within = (time: string, from: string, to: string): boolean => {
 
 /** 試行の間に hook が止めた（observe なら止めるはずだった）操作 */
 function hooksOf(
+  worktree: string,
   attempt: AttemptRecord,
   preToolUse: readonly PreToolUseHookLine[],
   stop: readonly StopHookLine[],
@@ -540,7 +557,9 @@ function hooksOf(
       role: line.role,
       tool: line.toolName,
       decision: line.decision,
-      paths: [...line.hits.map((h) => h.path), ...line.secrets.map((s) => s.path)],
+      paths: [...line.hits.map((h) => h.path), ...line.secrets.map((s) => s.path)].map((path) =>
+        displayPath(path, worktree),
+      ),
     });
   }
   for (const line of stop) {
@@ -650,7 +669,7 @@ export function runCandidates(loaded: LoadedRun): Candidate[] {
                   reason: short(attempt.evaluator.reason),
                   activity: activityOf(dir, attempt, "evaluator", run.worktree),
                 },
-          hooks: hooksOf(attempt, loaded.preToolUseHook, loaded.stopHook),
+          hooks: hooksOf(run.worktree, attempt, loaded.preToolUseHook, loaded.stopHook),
         },
       }),
     });

@@ -7,7 +7,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,6 +25,7 @@ import {
   auditSecurity,
   canonicalJson,
   createAuditRedactor,
+  displayPath,
   filterAudit,
   GENESIS_HASH,
   hashOf,
@@ -331,4 +334,45 @@ test("セキュリティ事案は、中身を出さない印（種類・実行 I
   });
   assert.equal(lines[1]?.event.runId, "20261214T000000Z-abcdef");
   assert.deepEqual(lines[1]?.event.data, { kind: "draft", exitCode: 1 });
+});
+
+test("worktree とパスの書き方が違っても（リンク・macOS の /private/var・Windows の短い名前）、worktree からの相対パスにする", () => {
+  const real = join(dir, "real-worktree");
+  mkdirSync(join(real, "app"), { recursive: true });
+  writeFileSync(join(real, "app", "check.mjs"), "");
+  // 同じディレクトリを別の書き方で指す（Windows は管理者の権限の要らないジャンクション）
+  const link = join(dir, "link-worktree");
+  symlinkSync(real, link, process.platform === "win32" ? "junction" : "dir");
+  // パスは実体の形、worktree はリンクの形（hook の記録と run.json の worktree が食い違う場面）
+  assert.equal(
+    displayPath(join(realpathSync.native(real), "app", "check.mjs"), link),
+    "app/check.mjs",
+  );
+  // パスはリンクの形、worktree は実体の形
+  assert.equal(displayPath(join(link, "app", "check.mjs"), real), "app/check.mjs");
+  // 消えたファイルでも、親のディレクトリの実体の形で比べる
+  assert.equal(displayPath(join(link, "app", "gone.txt"), real), "app/gone.txt");
+  // worktree の外はそのまま
+  const outside = join(dir, "elsewhere.txt");
+  assert.equal(displayPath(outside, link), outside);
+});
+
+test("Windows の短い名前（8.3 形式）のパスも、worktree からの相対パスにする", {
+  skip: process.platform !== "win32",
+}, () => {
+  const real = join(dir, "a-long-directory-name-for-short-path");
+  mkdirSync(join(real, "app"), { recursive: true });
+  writeFileSync(join(real, "app", "check.mjs"), "");
+  // cmd の for の %~sI で短い名前を読む（引数は cmd の書き方のまま渡す）
+  const result = spawnSync("cmd", ["/d", "/s", "/c", `"for %I in ("${real}") do @echo %~sI"`], {
+    encoding: "utf8",
+    windowsVerbatimArguments: true,
+  });
+  const short = result.stdout.trim();
+  if (short === "" || short.toLowerCase() === real.toLowerCase()) {
+    // 短い名前を作らないボリューム（8.3 の名前が無効）では確かめようがない
+    return;
+  }
+  assert.equal(displayPath(join(short, "app", "check.mjs"), real), "app/check.mjs");
+  assert.equal(displayPath(join(real, "app", "check.mjs"), short), "app/check.mjs");
 });
