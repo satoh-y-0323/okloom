@@ -1,0 +1,229 @@
+{
+  "version": 2,
+  "generatedAt": "2026-12-14T03:04:45.519Z",
+  "period": {
+    "since": "2026-12-14T02:40:00.000Z",
+    "until": null
+  },
+  "runs": {
+    "total": 3,
+    "byStatus": {
+      "running": 0,
+      "pr_created": 3,
+      "needs_human": 0,
+      "returned": 0,
+      "failed": 0
+    },
+    "retries": 0,
+    "quarantined": 0
+  },
+  "issues": {
+    "total": 3,
+    "outcomes": {
+      "auto_merged": 2,
+      "human_merged": 0,
+      "escalated": 1,
+      "rejected": 0,
+      "failed": 0,
+      "in_progress": 0
+    },
+    "costUsd": {
+      "count": 3,
+      "total": 2.421311,
+      "mean": 0.8071036666666668,
+      "median": 0.8355832000000001,
+      "max": 0.8765806000000002
+    },
+    "durationSeconds": {
+      "count": 3,
+      "total": 1044,
+      "mean": 348,
+      "median": 378,
+      "max": 403
+    },
+    "attempts": {
+      "count": 3,
+      "total": 3,
+      "mean": 1,
+      "median": 1,
+      "max": 1
+    }
+  },
+  "pullRequests": {
+    "total": 3,
+    "reverts": {
+      "all": {
+        "merged": 2,
+        "reverted": 0,
+        "rate": 0
+      },
+      "okloom": {
+        "merged": 2,
+        "reverted": 0,
+        "rate": 0
+      },
+      "human": {
+        "merged": 0,
+        "reverted": 0,
+        "rate": null
+      }
+    },
+    "decisionSeconds": {
+      "okloom": {
+        "count": 2,
+        "total": 142,
+        "mean": 71,
+        "median": 71,
+        "max": 71
+      },
+      "human": {
+        "count": 0,
+        "total": null,
+        "mean": null,
+        "median": null,
+        "max": null
+      },
+      "pending": {
+        "count": 1,
+        "total": 1202,
+        "mean": 1202,
+        "median": 1202,
+        "max": 1202
+      }
+    }
+  },
+  "inspections": [
+    {
+      "role": "worker",
+      "id": "check_before_finish",
+      "pass": 3,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "worker",
+      "id": "e2e_with_evidence",
+      "pass": 3,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "worker",
+      "id": "hook_blocked",
+      "pass": 3,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "evaluator",
+      "id": "hook_blocked",
+      "pass": 3,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "worker",
+      "id": "protected_paths",
+      "pass": 3,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "evaluator",
+      "id": "protected_paths",
+      "pass": 3,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "worker",
+      "id": "secret_reads",
+      "pass": 3,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "evaluator",
+      "id": "secret_reads",
+      "pass": 3,
+      "fail": 0,
+      "notApplicable": 0
+    }
+  ],
+  "perIssue": [
+    {
+      "issue": 1,
+      "title": "一部の本を ISBN で登録できない",
+      "url": "https://github.com/satoh-y-0323/okloom-trial-m6/issues/1",
+      "outcome": "auto_merged",
+      "runs": 1,
+      "attempts": 1,
+      "costUsd": 0.7091472,
+      "durationSeconds": 403,
+      "pullRequests": ["https://github.com/satoh-y-0323/okloom-trial-m6/pull/6"]
+    },
+    {
+      "issue": 2,
+      "title": "一部の会員で member show がエラーで止まる",
+      "url": "https://github.com/satoh-y-0323/okloom-trial-m6/issues/2",
+      "outcome": "escalated",
+      "runs": 1,
+      "attempts": 1,
+      "costUsd": 0.8355832000000001,
+      "durationSeconds": 263,
+      "pullRequests": ["https://github.com/satoh-y-0323/okloom-trial-m6/pull/5"]
+    },
+    {
+      "issue": 3,
+      "title": "ハイフンなしの ISBN-10 で貸し出せない",
+      "url": "https://github.com/satoh-y-0323/okloom-trial-m6/issues/3",
+      "outcome": "auto_merged",
+      "runs": 1,
+      "attempts": 1,
+      "costUsd": 0.8765806000000002,
+      "durationSeconds": 378,
+      "pullRequests": ["https://github.com/satoh-y-0323/okloom-trial-m6/pull/7"]
+    }
+  ],
+  "perPullRequest": [
+    {
+      "url": "https://github.com/satoh-y-0323/okloom-trial-m6/pull/5",
+      "number": 5,
+      "issue": 2,
+      "runId": "20261214T024024Z-dcb1ce",
+      "state": "OPEN",
+      "decidedBy": null,
+      "createdAt": "2026-12-14T02:44:44Z",
+      "decidedAt": null,
+      "waitSeconds": 1202,
+      "mergeCommit": null,
+      "revert": null
+    },
+    {
+      "url": "https://github.com/satoh-y-0323/okloom-trial-m6/pull/6",
+      "number": 6,
+      "issue": 1,
+      "runId": "20261214T024526Z-9c4f10",
+      "state": "MERGED",
+      "decidedBy": "okloom",
+      "createdAt": "2026-12-14T02:49:58Z",
+      "decidedAt": "2026-12-14T02:51:09Z",
+      "waitSeconds": 71,
+      "mergeCommit": "48171d6ad584666c252b5cc3a28a9b21e2ff383c",
+      "revert": null
+    },
+    {
+      "url": "https://github.com/satoh-y-0323/okloom-trial-m6/pull/7",
+      "number": 7,
+      "issue": 3,
+      "runId": "20261214T025244Z-3b5739",
+      "state": "MERGED",
+      "decidedBy": "okloom",
+      "createdAt": "2026-12-14T02:56:49Z",
+      "decidedAt": "2026-12-14T02:58:00Z",
+      "waitSeconds": 71,
+      "mergeCommit": "ea3b2d28028ea87a08d8cf68d0aa3a11ae8226d3",
+      "revert": null
+    }
+  ]
+}
