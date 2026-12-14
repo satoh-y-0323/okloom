@@ -13,6 +13,8 @@
  * - 下書きは手元（`<git の共通ディレクトリ>/okloom/security/<GHSA ID>/<実行 ID>/`）にだけ書く。git の管理外で、
  *   実行記録（okloom/runs）とも分ける。鍵の失効・告知・アドバイザリーの公開・フォークのマージなど取り消せない操作は、
  *   案として書くだけで、Okloom はしない
+ * - `--fix` は非公開フォークの中で作業役に直させる（security-fix.ts。M6 #218）。`--preserve` は情報源から証拠を
+ *   手元に写し、`--verify-evidence` は写しが変わっていないかを確かめる（evidence.ts。M6 #219）
  */
 import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -22,6 +24,7 @@ import { runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { ConfigError, type OkloomConfig, readConfigAtRef } from "./config.ts";
 import { evaluatorEnv } from "./evaluator.ts";
+import { securityPreserveCommand, securityVerifyEvidenceCommand } from "./evidence.ts";
 import { GitHub, GitHubError } from "./github.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { inspectRepository } from "./readiness.ts";
@@ -60,11 +63,20 @@ GitHub には何も書きません（Issue・PR・コメント・コミット・
 まとめて非公開フォークにだけ push し、フォークの中に PR を作ります。公開のリポジトリには push・PR・コメントを
 しません。フォークがなければ止めます（Okloom はフォークを作りません）。PR はマージしません。
 
+--preserve を付けると、手順の下書きの代わりに、設定の investigation.sources の情報源（ログなど）から
+読み取り専用で集め、git の共通ディレクトリの下の okloom/security/<GHSA ID>/evidence/<採取 ID>/ にだけ写します。
+伏せるのは認証情報の値と秘密の形だけで、IP アドレス・メールアドレスなど攻撃の痕跡は伏せません。写しごとの
+SHA-256 と集めた時刻・情報源・コマンドを一覧（manifest.json）に書き、写しは LLM に渡しません。Okloom は写しを
+消しません。--verify-evidence で、写しが一覧のハッシュから変わっていないかを確かめます。
+
 --run を付けないときは、読むアドバイザリーの状態と、--run でする計画だけを示します。
 
 オプション:
   --run            claude を読むだけの道具で起動し、手順の下書きを手元に書く（--fix なら、作業役に直させる）
   --fix            手順の下書きの代わりに、作業役に非公開フォークの中で直させる
+  --preserve       手順の下書きの代わりに、情報源から証拠を手元に写す
+  --since <時刻>   --preserve で、コマンドの {since} に入れる時刻（既定は 7 日前。例 2026-12-01T00:00:00Z）
+  --verify-evidence  写した証拠が一覧の SHA-256 から変わっていないかを確かめる（GitHub に問い合わせない）
   --task <file>    --fix で作業役に渡すゴール・理由・完了条件のファイル。作業ツリーの外か、
                    git の共通ディレクトリの下の okloom/security/<GHSA ID>/ に置く
   --root <dir>     プロジェクトのディレクトリ（既定は今のディレクトリ）
@@ -591,6 +603,9 @@ export function securityEntry(args: readonly string[], output: Output): Promise<
     run?: boolean | undefined;
     fix?: boolean | undefined;
     task?: string | undefined;
+    preserve?: boolean | undefined;
+    since?: string | undefined;
+    "verify-evidence"?: boolean | undefined;
     help?: boolean | undefined;
   };
   let positionals: string[];
@@ -603,6 +618,9 @@ export function securityEntry(args: readonly string[], output: Output): Promise<
         run: { type: "boolean" },
         fix: { type: "boolean" },
         task: { type: "string" },
+        preserve: { type: "boolean" },
+        since: { type: "string" },
+        "verify-evidence": { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
       strict: true,
@@ -622,6 +640,45 @@ export function securityEntry(args: readonly string[], output: Output): Promise<
   if (ghsaId === undefined || more.length > 0) {
     output.stderr(`okloom security: アドバイザリーの ID を 1 つ渡してください\n\n${SECURITY_HELP}`);
     return 1;
+  }
+  const modes = [values.fix, values.preserve, values["verify-evidence"]].filter((v) => v === true);
+  if (modes.length > 1) {
+    output.stderr(
+      `okloom security: --fix・--preserve・--verify-evidence はどれか 1 つだけを使います\n\n${SECURITY_HELP}`,
+    );
+    return 1;
+  }
+  if (values.since !== undefined && values.preserve !== true) {
+    output.stderr(`okloom security: --since は --preserve と一緒に使います\n\n${SECURITY_HELP}`);
+    return 1;
+  }
+  if (values["verify-evidence"] === true) {
+    if (values.task !== undefined || values.run === true) {
+      output.stderr(
+        `okloom security: --verify-evidence には --task と --run を付けません\n\n${SECURITY_HELP}`,
+      );
+      return 1;
+    }
+    return securityVerifyEvidenceCommand(
+      { ghsaId, root: resolve(values.root ?? process.cwd()) },
+      output,
+    );
+  }
+  if (values.preserve === true) {
+    if (values.task !== undefined) {
+      output.stderr(`okloom security: --task は --fix と一緒に使います\n\n${SECURITY_HELP}`);
+      return 1;
+    }
+    return securityPreserveCommand(
+      {
+        ghsaId,
+        root: resolve(values.root ?? process.cwd()),
+        run: values.run === true,
+        since: values.since,
+        repo: values.repo,
+      },
+      output,
+    );
   }
   if (values.fix === true) {
     if (values.task === undefined) {

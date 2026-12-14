@@ -13,7 +13,9 @@
 // 設定の e2e.tests（E2E のテストの置き場所）の中は、評価役が enforce なら protectedPaths に当たっても止めない。
 // 足す・書き換える・消すのどれも通し、変わったファイルごとに評価役が判定する（decisions.md「M4 #88」）。
 // 秘密らしいファイル（設定の secrets。config.ts の matchSecretPath）を Read・Grep・Bash・PowerShell で読もうとしたら
-// 止める（decisions.md「M5 #179」）。評価役（環境変数 OKLOOM_EVALUATOR_RUN_ID）には、この判定だけをする。
+// 止める（decisions.md「M5 #179」）。調査キットのファイルの情報源（M6 #202）と、セキュリティ事案の証拠の写し
+// （git の共通ディレクトリの下の okloom/security/<GHSA ID>/evidence/。M6 #219）も同じく止める。
+// 評価役（環境変数 OKLOOM_EVALUATOR_RUN_ID）には、この判定だけをする。
 // 止めたときは記録（hook-common.ts の stateDirOf の下の pre-tool-use-hook.jsonl）に残す。止める回数に上限は設けない。
 // 設定の modes.preToolUseHook（decisions.md「M2 #59」）が off なら何もしない。observe なら判定するが止めず、
 // 止めていたはずのものを記録に残す（decision "observe"）。設定を読めないときは、モードに関係なく、
@@ -28,8 +30,10 @@ import {
   configPathInRepo,
   DEFAULT_SECRET_ALLOW,
   DEFAULT_SECRET_PATHS,
+  EVIDENCE_PATTERN,
   e2eTestsJudged,
   type Mode,
+  matchEvidencePath,
   matchInvestigationFile,
   matchSecretPath,
   type OkloomConfig,
@@ -434,6 +438,15 @@ function targetsOf(
   };
 }
 
+/** git の共通ディレクトリ（絶対パス）。わからなければ空 */
+function commonDirOf(cwd: string): string {
+  try {
+    return git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
+  } catch {
+    return "";
+  }
+}
+
 /** 設定の秘密らしいファイル。設定を読めなければ既定値 */
 function secretsOf(loaded: LoadedConfig): SecretSettings {
   return loaded.config?.secrets ?? { paths: DEFAULT_SECRET_PATHS, allow: DEFAULT_SECRET_ALLOW };
@@ -450,6 +463,7 @@ function findSecretReads(
 ): SecretRead[] {
   const secrets = secretsOf(loaded);
   const found: SecretRead[] = [];
+  let commonDir: string | undefined;
   for (const read of reads) {
     const lexical = lexicalAbsolute(read.path, read.cwd);
     let pattern: string | null = null;
@@ -461,6 +475,16 @@ function findSecretReads(
       for (const form of new Set([lexical, realAbsolute(lexical)])) {
         pattern = matchInvestigationFile(loaded.config, form, projectRoot);
         if (pattern !== null) break;
+      }
+    }
+    if (pattern === null) {
+      // セキュリティ事案の証拠の写し（M6 #219）。共通ディレクトリは読む場所があるときだけ git に聞く
+      commonDir ??= commonDirOf(projectRoot);
+      if (commonDir !== "") {
+        for (const form of new Set([lexical, realAbsolute(lexical)])) {
+          pattern = matchEvidencePath(form, commonDir, read.scope);
+          if (pattern !== null) break;
+        }
       }
     }
     if (pattern === null) continue;
@@ -598,19 +622,29 @@ const INVESTIGATION_GUIDANCE =
 const isInvestigationHit = (secret: SecretRead): boolean =>
   secret.pattern.startsWith("investigation.sources");
 
+const EVIDENCE_GUIDANCE =
+  "セキュリティ事案の証拠の写し（git の共通ディレクトリの下の okloom/security/<GHSA ID>/evidence/）は、攻撃の痕跡を伏せずに残した記録なので、作業役も評価役も手順の下書きの claude も読めません。写しは人だけが調べます。";
+
+/** セキュリティ事案の証拠の写しに当たったか（matchEvidencePath の返す形） */
+const isEvidenceHit = (secret: SecretRead): boolean => secret.pattern === EVIDENCE_PATTERN;
+
 function secretReason(secrets: readonly SecretRead[]): string[] {
   if (secrets.length === 0) return [];
   const investigation = secrets.some(isInvestigationHit);
-  const plain = secrets.some((s) => !isInvestigationHit(s));
+  const evidence = secrets.some(isEvidenceHit);
+  const plain = secrets.some((s) => !isInvestigationHit(s) && !isEvidenceHit(s));
   return [
     "Okloom：秘密らしいファイルを読もうとしたので止めました。",
     ...secrets.map((s) =>
       isInvestigationHit(s)
         ? `- \`${s.path}\`（${s.source}）→ 調査キットの情報源の元のファイル（${s.pattern}）`
-        : `- \`${s.path}\`（${s.source}）→ 秘密らしいファイルのパターン \`${s.pattern}\``,
+        : isEvidenceHit(s)
+          ? `- \`${s.path}\`（${s.source}）→ セキュリティ事案の証拠の写し（${s.pattern}）`
+          : `- \`${s.path}\`（${s.source}）→ 秘密らしいファイルのパターン \`${s.pattern}\``,
     ),
     "",
     ...(investigation ? [INVESTIGATION_GUIDANCE] : []),
+    ...(evidence ? [EVIDENCE_GUIDANCE] : []),
     ...(plain ? [SECRET_GUIDANCE] : []),
   ];
 }

@@ -949,6 +949,53 @@ test("セキュリティ事案の修正（OKLOOM_RUN_ID と OKLOOM_SECURITY_ID�
   assert.throws(() => guardEnvOf({ ...env, OKLOOM_SECURITY_ID: "../x" }), /OKLOOM_SECURITY_ID/);
 });
 
+test("セキュリティ事案の証拠の写し（okloom/security/<GHSA ID>/evidence/）は、作業役・評価役・下書きの claude に読ませない（M6 #219）", () => {
+  const common = join(secrets.repo, ".git");
+  const securityDir = join(common, "okloom", "security", "GHSA-2222-3333-4444");
+  const copy = join(securityDir, "evidence", "c-1", "access.txt");
+  write(copy, "login from 203.0.113.7\n");
+  write(join(securityDir, "r-1", "plan.md"), "# plan\n");
+  const roles: Record<string, string>[] = [
+    { OKLOOM_RUN_ID: "ev-1" },
+    { ...evaluatorEnv, OKLOOM_EVALUATOR_RUN_ID: "ev-2" },
+    { ...evaluatorEnv, OKLOOM_EVALUATOR_RUN_ID: "ev-3", OKLOOM_SECURITY_ID: "GHSA-2222-3333-4444" },
+    { OKLOOM_RUN_ID: "ev-4", OKLOOM_SECURITY_ID: "GHSA-2222-3333-4444" },
+  ];
+  for (const env of roles) {
+    const blocked: [string, Record<string, unknown>][] = [
+      ["Read", { file_path: copy }],
+      ["Read", { file_path: join(securityDir, "evidence", "c-1", "manifest.json") }],
+      ["Read", { file_path: copy.toUpperCase() }],
+      ["Grep", { pattern: "203", path: join(securityDir, "evidence") }],
+      ["Grep", { pattern: "203", path: securityDir }],
+      ["Bash", { command: `cat "${slash(copy)}"` }],
+      ["Bash", { command: "cat .git/okloom/security/GHSA-2222-3333-4444/evidence/c-1/access.txt" }],
+    ];
+    for (const [tool, input] of blocked) {
+      const reason = denied(decide(secrets, tool, input, { env }));
+      assert.ok(
+        reason?.includes("証拠の写し"),
+        `${JSON.stringify(env)} ${tool} ${JSON.stringify(input)}`,
+      );
+    }
+    // 手順の下書きと、ほかの場所は止めない
+    assert.equal(
+      denied(decide(secrets, "Read", { file_path: join(securityDir, "r-1", "plan.md") }, { env })),
+      undefined,
+    );
+    assert.equal(
+      denied(decide(secrets, "Read", { file_path: join(secrets.project, "src", "a.ts") }, { env })),
+      undefined,
+    );
+  }
+  const lines = readFileSync(join(stateDirOf(secrets.repo, "ev-1"), RECORD_FILE), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as PreToolUseEvent);
+  assert.deepEqual(lines[0]?.secrets[0]?.pattern, "okloom/security/*/evidence");
+  assert.equal(lines[0]?.decision, "deny");
+});
+
 test("秘密らしいファイルの読み取りは、observe なら止めずに記録し、off なら何もしない", () => {
   const observe = makeRepo(".", { modes: { preToolUseHook: "observe" } });
   assert.deepEqual(decide(observe, "Read", { file_path: ".env" }), {});

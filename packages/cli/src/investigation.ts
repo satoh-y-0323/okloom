@@ -17,6 +17,7 @@
  *   作業役が書き換えても評価役に元の内容が届くよう、起動のたびに書き直す（`writeInvestigationFiles`）
  */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import {
@@ -188,6 +189,13 @@ export type Redactor = (text: string) => {
 export function createInvestigationRedactor(
   settings: InvestigationSettings,
   env: NodeJS.ProcessEnv,
+  options: {
+    /**
+     * 認証情報の値と秘密の形だけを伏せる（設定の investigation.redact と個人情報は伏せない）。セキュリティ事案の
+     * 証拠の保全（evidence.ts。M6 #219）で、攻撃の痕跡（IP アドレス・メールアドレスなど）を残すために使う
+     */
+    readonly secretsOnly?: boolean;
+  } = {},
 ): Redactor {
   const credentials = new Set(investigationCredentialNames(settings).map(envKey));
   const values = [
@@ -211,14 +219,16 @@ export function createInvestigationRedactor(
     });
   }
   rules.push(...SECRET_RULES);
-  for (const custom of settings.redact) {
-    rules.push({
-      kind: custom.name,
-      pattern: new RegExp(custom.pattern, "gu"),
-      replace: () => mark(custom.name),
-    });
+  if (options.secretsOnly !== true) {
+    for (const custom of settings.redact) {
+      rules.push({
+        kind: custom.name,
+        pattern: new RegExp(custom.pattern, "gu"),
+        replace: () => mark(custom.name),
+      });
+    }
+    rules.push(...PII_RULES);
   }
-  rules.push(...PII_RULES);
   return (text: string) => {
     const counts: Record<string, number> = {};
     let out = text;
@@ -242,7 +252,7 @@ export function createInvestigationRedactor(
 // ---- 集める ----
 
 /** 末尾 limit バイトを残しながら、流れてくるバイト列をためる */
-class TailBuffer {
+export class TailBuffer {
   readonly #limit: number;
   #chunks: Buffer[] = [];
   #kept = 0;
@@ -268,7 +278,7 @@ class TailBuffer {
   }
 }
 
-const decode = (bytes: Buffer): string => {
+export const decode = (bytes: Buffer): string => {
   const decoder = createOutputDecoder(systemFallbackEncoding());
   return decoder.write(bytes) + decoder.end();
 };
@@ -276,13 +286,15 @@ const decode = (bytes: Buffer): string => {
 /** 伏せる前に残しておく大きさ。伏せると長さが変わるので、上限より少し多めに読む */
 const readLimitOf = (maxBytes: number): number => maxBytes * 2 + 4096;
 
-type Raw = {
+export type Raw = {
   readonly status: InvestigationStatus;
   readonly detail: string | null;
   readonly text: string;
   readonly originalBytes: number;
   /** 読む段で、すでに古い方を捨てたか */
   readonly cut: boolean;
+  /** 読んだもの（コマンドは標準出力、ファイルは全体）の SHA-256。伏せる前、切り詰める前 */
+  readonly originalSha256: string;
 };
 
 /** 引数の `{since}`・`{until}` を時刻に置き換える */
@@ -292,23 +304,24 @@ export function expandPlaceholders(args: readonly string[], since: Date, until: 
   );
 }
 
-async function runCommand(
+/**
+ * 情報源のコマンドをシェルを通さずに起動し、標準出力の末尾 limit バイト（と標準エラー出力の末尾）を読む。
+ * 標準出力の全体の SHA-256 も数える
+ */
+export async function runSourceCommand(
   source: Extract<InvestigationSource, { kind: "command" }>,
   cwd: string,
   env: NodeJS.ProcessEnv,
-  now: Date,
+  range: { readonly since: Date; readonly until: Date; readonly limit: number },
 ): Promise<Raw> {
-  const [program, ...args] = expandPlaceholders(
-    source.command,
-    new Date(now.getTime() - source.sinceHours * 3_600_000),
-    now,
-  );
-  const stdout = new TailBuffer(readLimitOf(source.maxBytes));
+  const [program, ...args] = expandPlaceholders(source.command, range.since, range.until);
+  const stdout = new TailBuffer(range.limit);
   const stderr = new TailBuffer(16 * 1024);
+  const hash = createHash("sha256");
   return await new Promise<Raw>((done) => {
     let settled = false;
     let timedOut = false;
-    const finish = (raw: Omit<Raw, "text" | "originalBytes" | "cut">): void => {
+    const finish = (raw: Omit<Raw, "text" | "originalBytes" | "cut" | "originalSha256">): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -322,6 +335,7 @@ async function runCommand(
             : `${out}${out.endsWith("\n") || out === "" ? "" : "\n"}--- stderr ---\n${err}\n`,
         originalBytes: stdout.total + stderr.total,
         cut: stdout.total > stdout.bytes().length || stderr.total > stderr.bytes().length,
+        originalSha256: hash.digest("hex"),
       });
     };
     const child = spawn(program as string, args, {
@@ -335,7 +349,10 @@ async function runCommand(
       timedOut = true;
       child.kill("SIGKILL");
     }, source.timeoutSeconds * 1000);
-    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stdout.on("data", (chunk: Buffer) => {
+      hash.update(chunk);
+      stdout.push(chunk);
+    });
     child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
     child.on("error", (error: NodeJS.ErrnoException) =>
       finish({ status: "error", detail: `起動できません（${error.code ?? error.message}）` }),
@@ -383,6 +400,8 @@ function readFileTail(source: Extract<InvestigationSource, { kind: "file" }>, cw
       text: lines.join("\n") + (trailing || lines.length > 0 ? "\n" : ""),
       originalBytes: size,
       cut,
+      // 調査キットは中身のハッシュを使わない（証拠の保全は evidence.ts で全体を読んで数える）
+      originalSha256: "",
     };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
@@ -392,12 +411,13 @@ function readFileTail(source: Extract<InvestigationSource, { kind: "file" }>, cw
       text: "",
       originalBytes: 0,
       cut: false,
+      originalSha256: "",
     };
   }
 }
 
 /** 末尾 max バイトに切り詰める。切ったところの欠けた行は捨てる */
-function keepTail(text: string, max: number): { text: string; truncated: boolean } {
+export function keepTail(text: string, max: number): { text: string; truncated: boolean } {
   const bytes = Buffer.from(text, "utf8");
   if (bytes.length <= max) return { text, truncated: false };
   const tail = bytes.subarray(bytes.length - max).toString("utf8");
@@ -458,7 +478,11 @@ export async function collectInvestigation(
     }
     const raw =
       source.kind === "command"
-        ? await runCommand(source, cwd, env, now)
+        ? await runSourceCommand(source, cwd, env, {
+            since: new Date(now.getTime() - source.sinceHours * 3_600_000),
+            until: now,
+            limit: readLimitOf(source.maxBytes),
+          })
         : readFileTail(source, cwd);
     const redacted = redact(raw.text);
     const detail = raw.detail === null ? null : redact(raw.detail).text;
