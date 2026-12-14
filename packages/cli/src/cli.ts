@@ -13,6 +13,7 @@ import { checkNodeVersion } from "./node-version.ts";
 import { readyCommand } from "./ready.ts";
 import { rulesEntry } from "./rules.ts";
 import { retryCommand, runCommand } from "./run.ts";
+import { securityEntry } from "./security.ts";
 import {
   cacheDirFor,
   checkOwnVersion,
@@ -43,6 +44,7 @@ const HELP = `使い方: okloom <コマンド>
   rules          自然言語のルールを、チェック・hook とスキルに振り分けた案を PR にする（rules check で動かす）
   misses         見落とし（リバート・人の修正）から、2 件以上の PR で起きて反証に耐えたルールの案を PR にする
   incident-cases 直した障害（マージした障害の Issue の PR）を、評価セットの事例にする PR を作る
+  security <ID>  セキュリティアドバイザリーを読み、対応の手順の下書きを手元にだけ書く（GitHub には書かない）
 
 各コマンドの説明は okloom <コマンド> --help で表示する。
 
@@ -131,6 +133,9 @@ export function run(
   }
   if (first === "incident-cases") {
     return incidentCasesEntry(args.slice(1), output);
+  }
+  if (first === "security") {
+    return securityEntry(args.slice(1), output);
   }
   output.stderr(`okloom: 不明なコマンドです: ${first}\n\n${HELP}`);
   return 1;

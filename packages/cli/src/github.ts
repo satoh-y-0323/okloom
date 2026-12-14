@@ -75,7 +75,35 @@ export type GitHubOptions = {
   /** 対象のリポジトリ（`OWNER/REPO`）。省略時は gh が cwd から決める */
   readonly repo?: string | undefined;
   readonly env?: NodeJS.ProcessEnv;
+  /**
+   * true なら、読むだけの gh（isReadOnlyGhCall）しか起動しない。ほかを呼ぼうとすると起動せずに GitHubError を投げる。
+   * セキュリティ事案の手順の下書き（security.ts）が、公開の場所に何も書かないことを決定論で守る（decisions.md「M6 #205」）
+   */
+  readonly readOnly?: boolean;
 };
+
+/** gh api で書き込みを示す引数（メソッドの指定と、本文の欄） */
+const GH_API_WRITE_FLAGS = new Set([
+  "-X",
+  "--method",
+  "-f",
+  "-F",
+  "--field",
+  "--raw-field",
+  "--input",
+]);
+
+/**
+ * 読むだけの gh の呼び出しか。許すのは `gh repo view` と、メソッドも本文の欄も渡さない（GET の）`gh api <パス>` だけ。
+ * GraphQL は mutation を送れるので、問い合わせでも許さない。`--flag=値` の形の書き込みの引数も見分ける
+ */
+export function isReadOnlyGhCall(args: readonly string[]): boolean {
+  const [group, command, ...rest] = args;
+  if (group === "repo" && command === "view") return true;
+  if (group !== "api" || command === undefined || command.startsWith("-")) return false;
+  if (command === "graphql" || command.startsWith("/graphql")) return false;
+  return rest.every((arg) => !GH_API_WRITE_FLAGS.has(arg.split("=")[0] ?? arg));
+}
 
 const SCRIPT_EXTENSIONS = /\.(?:[cm]?js|[cm]?ts)$/i;
 const GH_TIMEOUT_MS = 120_000;
@@ -102,6 +130,11 @@ export class GitHub {
   #nameWithOwner: string | undefined;
 
   #gh(args: readonly string[], input?: string, withRepo = true): string {
+    if (this.#options.readOnly === true && !isReadOnlyGhCall(args)) {
+      throw new GitHubError(
+        `読むだけの gh しか使わない処理で、書き換えうる gh ${args.slice(0, 2).join(" ")} を止めました`,
+      );
+    }
     const env: NodeJS.ProcessEnv = {
       ...(this.#options.env ?? process.env),
       GH_PROMPT_DISABLED: "1",
@@ -181,6 +214,20 @@ export class GitHub {
     }
     const [owner = "", name = ""] = this.#nameWithOwner.split("/");
     return { owner, name };
+  }
+
+  /**
+   * リポジトリのセキュリティアドバイザリー 1 件（`gh api repos/<o>/<r>/security-advisories/<GHSA ID>`）。読めるのは
+   * リポジトリの管理者とセキュリティ管理者、アドバイザリーの協力者だけ。形は security.ts の parseAdvisory が確かめる
+   */
+  securityAdvisory(ghsaId: string): unknown {
+    const { owner, name } = this.#repository();
+    const stdout = this.#gh(
+      ["api", `repos/${owner}/${name}/security-advisories/${ghsaId}`],
+      undefined,
+      false,
+    );
+    return this.#jsonOf(stdout, "gh api security-advisories");
   }
 
   /** リポジトリの既定のブランチ（`gh repo view --json defaultBranchRef`） */
