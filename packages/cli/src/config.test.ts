@@ -14,12 +14,15 @@ import {
   DEFAULT_SECRET_PATHS,
   e2eTestsJudged,
   expandBraces,
+  investigationCommandProblem,
+  investigationCredentialNames,
   isBaselineCommand,
   isE2eTestPath,
   isEvidencePath,
   isProtectedPath,
   isSecretSafeCommand,
   isTestPath,
+  matchInvestigationFile,
   matchSecretPath,
   parseConfig,
   readConfigAtRef,
@@ -68,6 +71,7 @@ test("最小の設定に既定値を埋める", () => {
     effort: { worker: null, evaluator: null },
     secrets: { paths: DEFAULT_SECRET_PATHS, allow: DEFAULT_SECRET_ALLOW },
     incident: null,
+    investigation: null,
   });
 });
 
@@ -827,4 +831,140 @@ test("secretPathCandidates と isSecretSafeCommand", () => {
   assert.ok(!isSecretSafeCommand("git", "show"));
   assert.ok(!isSecretSafeCommand("git", undefined));
   assert.ok(!isSecretSafeCommand("cat", undefined));
+});
+
+test("investigation：コマンドとファイルの情報源を読み、書かなかった項目は既定値（M6 #202）", () => {
+  const result = validateConfig({
+    ...minimal,
+    investigation: {
+      sources: [
+        { id: "app", file: "/var/log/app.log" },
+        {
+          id: "errors",
+          command: ["sentry-cli", "events", "list", "--since", "{since}"],
+          credentials: ["SENTRY_AUTH_TOKEN"],
+          maxBytes: 1024,
+        },
+      ],
+      redact: [{ name: "order-id", pattern: "ORD-[0-9]{6}" }],
+    },
+  });
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.deepEqual(result.config.investigation, {
+    sources: [
+      { kind: "file", id: "app", file: "/var/log/app.log", tailLines: 1000, maxBytes: 65536 },
+      {
+        kind: "command",
+        id: "errors",
+        command: ["sentry-cli", "events", "list", "--since", "{since}"],
+        credentials: ["SENTRY_AUTH_TOKEN"],
+        sinceHours: 24,
+        timeoutSeconds: 60,
+        maxBytes: 1024,
+      },
+    ],
+    redact: [{ name: "order-id", pattern: "ORD-[0-9]{6}" }],
+    maxTotalBytes: 262144,
+  });
+  assert.deepEqual(investigationCredentialNames(result.config.investigation), [
+    "SENTRY_AUTH_TOKEN",
+  ]);
+  assert.deepEqual(investigationCredentialNames(null), []);
+});
+
+test("investigation：シェル・インラインのコード・書き換えの語は書けない（M6 #202）", () => {
+  assert.equal(
+    investigationCommandProblem(["gcloud", "logging", "read", "--freshness=1d"]),
+    undefined,
+  );
+  assert.equal(investigationCommandProblem(["journalctl", "-p", "err", "-r"]), undefined);
+  assert.equal(investigationCommandProblem(["node", "scripts/fetch-logs.mjs"]), undefined);
+  for (const command of [
+    ["bash", "-c", "tail /var/log/app.log"],
+    ["C:\\Windows\\System32\\cmd.exe", "/c", "type", "app.log"],
+    ["/usr/bin/env", "tail", "app.log"],
+    ["pwsh", "-File", "x.ps1"],
+    ["node", "-e", "require('fs')"],
+    ["python3", "-c", "print(1)"],
+    ["kubectl", "delete", "pod", "web-1"],
+    ["curl", "-X", "POST", "https://example.com"],
+    ["aws", "s3", "rm", "s3://bucket/x"],
+    ["heroku", "ps:restart"],
+  ]) {
+    assert.ok(investigationCommandProblem(command), JSON.stringify(command));
+  }
+});
+
+test("investigation：形の誤りを知らせる（M6 #202）", () => {
+  const problems = problemsOf({
+    ...minimal,
+    investigation: {
+      sources: [
+        { id: "App Log", file: "app.log" },
+        { id: "both", file: "a.log", command: ["tail", "a.log"] },
+        { id: "dup", file: "a.log" },
+        { id: "dup", file: "b.log" },
+        { id: "shell", command: ["sh", "-c", "cat a.log"] },
+        { id: "cred", command: ["tail"], credentials: ["NOT-A-NAME"] },
+        { id: "secret", file: "config/.env" },
+        { id: "extra", file: "a.log", credentials: ["X"] },
+      ],
+      redact: [
+        { name: "empty", pattern: "x*" },
+        { name: "broken", pattern: "(" },
+      ],
+      maxTotalBytes: 0,
+    },
+  });
+  for (const expected of [
+    /investigation\.sources\[0\]\.id: 英小文字/,
+    /investigation\.sources\[1\]: command と file のどちらか 1 つ/,
+    /investigation\.sources\[3\]\.id: dup: 同じ id/,
+    /investigation\.sources\[4\]\.command: sh: シェル/,
+    /investigation\.sources\[5\]\.credentials\[0\]: NOT-A-NAME/,
+    /investigation\.sources\[6\]\.file: config\/\.env: 秘密らしいファイル/,
+    /investigation\.sources\[7\]\.credentials: 知らない項目/,
+    /investigation\.redact\[0\]\.pattern: 空の文字列に当たる/,
+    /investigation\.redact\[1\]\.pattern: 正規表現として読めません/,
+    /investigation\.maxTotalBytes: 1 以上の整数/,
+  ]) {
+    assert.match(problems, expected);
+  }
+  assert.match(
+    problemsOf({ ...minimal, investigation: { sources: [] } }),
+    /investigation\.sources: 情報源の配列/,
+  );
+});
+
+test("matchInvestigationFile：調査キットのファイルの情報源を名指しする読み取りに当たる（M6 #202）", () => {
+  const root = mkdtempSync(join(tmpdir(), "okloom-investigation-file-"));
+  const absolute = join(root, "prod", "app.log");
+  const result = validateConfig({
+    ...minimal,
+    investigation: {
+      sources: [
+        { id: "abs", file: absolute },
+        { id: "rel", file: "logs/app.log" },
+        { id: "cmd", command: ["journalctl", "-u", "app"] },
+      ],
+    },
+  });
+  assert.ok(result.ok);
+  const config = result.config;
+  const project = join(root, "project");
+  assert.equal(
+    matchInvestigationFile(config, absolute, project),
+    `investigation.sources の abs（${absolute}）`,
+  );
+  assert.ok(matchInvestigationFile(config, absolute.toUpperCase(), project));
+  assert.ok(matchInvestigationFile(config, join(root, "prod", "x", "..", "app.log"), project));
+  assert.ok(matchInvestigationFile(config, join(root, "prod", "*.log"), project));
+  assert.ok(matchInvestigationFile(config, join(project, "logs", "app.log"), project));
+  assert.ok(matchInvestigationFile(config, "logs/app.log", project));
+  // 名指ししない読み取り・ほかのファイル・`*` だけの区切りは当てない
+  assert.equal(matchInvestigationFile(config, join(root, "prod"), project), null);
+  assert.equal(matchInvestigationFile(config, join(root, "prod", "other.log"), project), null);
+  assert.equal(matchInvestigationFile(config, join(root, "prod", "*"), project), null);
+  assert.equal(matchInvestigationFile(config, join(root, "logs", "app.log"), project), null);
+  assert.equal(matchInvestigationFile({ investigation: null }, absolute, project), null);
 });

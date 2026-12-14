@@ -157,6 +157,11 @@ export type WorkerPromptInput = {
    * null か省略（decisions.md「M6 #200」）
    */
   readonly reproductionTests?: readonly string[] | null;
+  /**
+   * 障害の Issue で調査キットから集めた記録の節（investigation.ts の formatInvestigationSection。
+   * decisions.md「M6 #202」）。集めなかったときは省略
+   */
+  readonly investigation?: string | undefined;
 };
 
 /**
@@ -281,7 +286,7 @@ ${list(input.e2eCommands)}
 
 E2E の証拠の置き場所（E2E のコマンドが毎回作る出力）はコミットしないでください。手元で E2E を動かして残ったものは、消さずにそのまま残してください（作業役が E2E を動かした証拠として Okloom が記録に使います）。コミットしていなくても未コミットの変更に数えず、Okloom が検証の前に消します:
 ${list(input.evidencePaths)}
-${input.baselineJudged === true ? BASELINE_SECTION : ""}${(input.e2eTests ?? []).length > 0 ? e2eTestsSection(input.e2eTests ?? []) : ""}${input.reproductionTests === undefined || input.reproductionTests === null ? "" : reproductionSection(input.reproductionTests, input.baseCommit)}
+${input.baselineJudged === true ? BASELINE_SECTION : ""}${(input.e2eTests ?? []).length > 0 ? e2eTestsSection(input.e2eTests ?? []) : ""}${input.reproductionTests === undefined || input.reproductionTests === null ? "" : reproductionSection(input.reproductionTests, input.baseCommit)}${input.investigation ?? ""}
 ## Issue のデータ（JSON）
 \`\`\`json
 ${JSON.stringify(issueData, null, 2)}

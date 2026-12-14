@@ -33,10 +33,22 @@ GitHub の Private vulnerability reporting（非公開の脆弱性報告）だ�
 
 直した版の出し方と `npm deprecate` の付け方は [docs/release.md](docs/release.md) にあります。
 
+## Okloom を使うときの注意（調査キット）
+
+障害の Issue で本番のログなどを集める調査キット（設定の `investigation`）は、ランナーだけが情報源の認証情報を使い、作業役・評価役・検証ゲート・hook には渡さず、集めた内容の個人情報と秘密を決まった形で伏せてから渡します（詳しくは [docs/architecture.md](docs/architecture.md) の 11 章と 12 章）。次のことを守ってください。
+
+- 情報源の認証情報は、読み取り専用の権限のものにする。Okloom は書き換えを示すコマンドを設定の読み込みで拒みますが、コマンドが書き換えないことを確かめきることはできません
+- 認証情報のファイル（クラウドの CLI の資格情報など）が既定の秘密らしいファイルに入っていなければ、設定の `secrets.add` に足して、作業役と評価役が読めないようにする
+- 業務ごとの識別子など、既定で伏せない個人情報があれば、設定の `investigation.redact` に形を足す
+- ファイルの情報源の元のファイルは、作業役と評価役が名指しして読むのを hook が止めますが、ディレクトリ全体の検索までは止めません。元のファイルは、作業役が検索しそうなプロジェクトのディレクトリの外に置く
+
+認証情報が作業役や評価役に渡る、伏せるはずのものが渡る、元のファイルを読める、といった不具合は脆弱性として、上の窓口から非公開で報告してください。
+
 ## For reporters (English summary)
 
 Please do not open a public issue or pull request for a vulnerability.
 
 - **How to report:** use GitHub's private vulnerability reporting (Security tab → "Report a vulnerability"). This is the only channel; there is no email address.
 - **Supported versions:** only the latest release (the `okloom` npm package and the `okloom` Claude Code plugin). Fixes ship as a new patch version; older versions do not get fixes.
+- **Investigation kit:** if credentials for `investigation` sources reach the worker or evaluator, or data that should be redacted is passed to them, please report it as a vulnerability.
 - **What happens next:** this is a personal project, so there is no guaranteed response time. I will acknowledge your report and try to reproduce it, fix it in private, publish a patch release, then publish a GitHub security advisory (crediting you if you wish) and mark the affected npm versions as deprecated.

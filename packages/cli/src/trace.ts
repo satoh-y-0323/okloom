@@ -84,13 +84,13 @@ export type Trace = {
 // ---- 秘密を伏せる ----
 
 /** 値を伏せる環境変数の名前 */
-const SECRET_ENV_NAME =
+export const SECRET_ENV_NAME =
   /(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|AUTH|COOKIE|SESSION)/i;
 /** これより短い値は伏せない（短い値は普通の文字列と見分けられず、ほかの文字列まで消してしまう） */
-const MIN_SECRET_LENGTH = 8;
+export const MIN_SECRET_LENGTH = 8;
 
 /** 形で見分ける秘密。置き換えの `$1` は残す部分 */
-const SECRET_PATTERNS: readonly (readonly [RegExp, string])[] = [
+export const SECRET_PATTERNS: readonly (readonly [RegExp, string])[] = [
   [
     /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
     "[REDACTED]",

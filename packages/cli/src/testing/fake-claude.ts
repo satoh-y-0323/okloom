@@ -62,6 +62,12 @@ export type FakeHookResponse = {
 
 export type FakeTraceEvent = FakeToolUse | FakeHookResponse;
 
+/**
+ * trace の入力の文字列に書くと、最初の `--add-dir` の値に置き換わる（実行ごとに変わる、ランナーが読ませる置き場所を
+ * 読む場面。M6 #202）。PreToolUse hook にも置き換えた後の入力を渡す
+ */
+export const ADD_DIR_PLACEHOLDER = "{{add-dir}}";
+
 export type FakeRun = {
   /** 渡されるはずのもの。違えば終了コード 2 で止まり、テストが失敗に気づける */
   readonly expect?: {
@@ -327,6 +333,25 @@ function runStopHooks(args: readonly string[], sessionId: string): FakeHookRespo
   return responses;
 }
 
+/** trace の入力の文字列の中の ADD_DIR_PLACEHOLDER を、最初の `--add-dir` の値（区切りは `/`）に置き換える */
+function expandTrace(trace: readonly FakeTraceEvent[], args: readonly string[]): FakeTraceEvent[] {
+  const index = args.indexOf("--add-dir");
+  const dir = index === -1 ? undefined : args[index + 1]?.replaceAll("\\", "/");
+  if (dir === undefined) return [...trace];
+  const expand = (value: unknown): unknown =>
+    typeof value === "string" ? value.replaceAll(ADD_DIR_PLACEHOLDER, dir) : value;
+  return trace.map((event) =>
+    "hook" in event
+      ? event
+      : {
+          ...event,
+          input: Object.fromEntries(
+            Object.entries(event.input).map(([key, value]) => [key, expand(value)]),
+          ),
+        },
+  );
+}
+
 function traceLines(
   run: FakeRun,
   sessionId: string,
@@ -336,7 +361,10 @@ function traceLines(
   const lines: unknown[] = [
     { type: "system", subtype: "init", cwd: process.cwd(), session_id: sessionId, tools: [] },
   ];
-  for (const [index, event] of [...(run.trace ?? []), ...hookResponses].entries()) {
+  for (const [index, event] of [
+    ...expandTrace(run.trace ?? [], args),
+    ...hookResponses,
+  ].entries()) {
     if ("hook" in event) {
       const output = JSON.stringify(event.output);
       lines.push({
