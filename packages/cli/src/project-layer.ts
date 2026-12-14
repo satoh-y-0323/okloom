@@ -454,6 +454,12 @@ export function commandLines(materials: ProjectMaterials): string[] {
     ...(config.e2e.evidence.length === 0
       ? []
       : ["", `E2E の証拠の置き場所: ${config.e2e.evidence.map((e) => `\`${e}\``).join("・")}`]),
+    ...(config.tests === undefined || config.tests.length === 0
+      ? []
+      : [
+          "",
+          `単体テストなどの置き場所（障害の Issue の再現テストを書ける）: ${config.tests.map((t) => `\`${t}\``).join("・")}`,
+        ]),
   ];
 }
 

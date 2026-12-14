@@ -4,7 +4,7 @@
  * コマンドの候補（command-discovery.ts）を一時的な git worktree で実際に動かし、通る・落ちる・時間切れ・
  * コマンドがない・不安定（同じコマンドを繰り返して結果が変わる）を判定する。結果から、準備完了の条件
  * （チェックが通る・E2E が 1 本以上通る・評価セットがある。評価セットは eval-set.ts）に照らして足りないものを挙げ、
- * `.okloom/config.json` の案（setup・check・e2e と evidence・protectedPaths・不合格の上限・承認判定の規則）を作って、設定の検証にかける。
+ * `.okloom/config.json` の案（setup・check・e2e と evidence・単体テストなどの置き場所（tests。test-paths.ts）・protectedPaths・不合格の上限・承認判定の規則）を作って、設定の検証にかける。
  *
  * 報告は `.okloom/readiness.json`（版 2）に書き、後の段（#94 のプロジェクト層と設定の生成、`okloom ready` の準備完了の判定）が
  * `readReadinessFile` で読む。
@@ -37,6 +37,7 @@ import { executeCommand } from "./gate.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import type { Project } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
+import { discoverTestPaths, type TestPathReport } from "./test-paths.ts";
 
 /** ファイルの形の版。形を変えたら上げる（2：評価セットを判定する。M3 #95） */
 export const READINESS_FILE_VERSION = 2;
@@ -91,6 +92,7 @@ export const GAP_KINDS = [
   "e2e-no-evidence",
   "eval-set-missing",
   "eval-set-invalid",
+  "tests-missing",
   "config-invalid",
 ] as const;
 export type GapKind = (typeof GAP_KINDS)[number];
@@ -129,6 +131,11 @@ export type DraftConfig = {
      */
     readonly tests?: readonly string[];
   };
+  /**
+   * 単体テストなどの置き場所（test-paths.ts で見つけたもの）。見つからなければ書かない（設定の既定値の空と同じ）。
+   * 障害の Issue の再現テストをここで見分ける（decisions.md「M6 #200」「M6 #222」）。M6 #222 より前の報告にはない
+   */
+  readonly tests?: readonly string[];
   readonly protectedPaths: readonly string[];
   readonly issueLabels: readonly string[];
   readonly maxFailures: number;
@@ -157,6 +164,10 @@ export type ProjectReport = {
   readonly notes: readonly string[];
   readonly criteria: Criteria;
   readonly gaps: readonly Gap[];
+  /**
+   * 単体テストなどの置き場所を見つけた根拠と、入れなかったもの（decisions.md「M6 #222」）。M6 #222 より前の報告にはない
+   */
+  readonly tests?: TestPathReport;
   /** 設定の案。置き場所は `<path>/.okloom/config.json` */
   readonly config: DraftConfig;
   /** 案を設定の検証（config.ts の validateConfig）にかけて出た問題。通れば空 */
@@ -528,6 +539,19 @@ export function assessProject(
   }
 
   const e2eTests = e2eTestDirsOf(view, project.path);
+  const testPaths = discoverTestPaths(
+    view,
+    project.path,
+    passing("check").map((r) => ({ command: r.command, file: r.sources[0]?.file ?? null })),
+    e2eTests,
+  );
+  if (testPaths.found.length === 0) {
+    gaps.push({
+      kind: "tests-missing",
+      message: `単体テストなどの置き場所（tests）が見つからない。障害の Issue の再現テストは E2E のテストの置き場所にしか書けない${testPaths.excluded.length === 0 ? "" : `（使わなかったもの: ${testPaths.excluded.map((e) => `${e.path}: ${e.reason}`).join("、")}）`}`,
+      commands: [],
+    });
+  }
   const config: DraftConfig = {
     version: 1,
     setup: passing("setup").map((r) => r.command),
@@ -538,6 +562,7 @@ export function assessProject(
       // E2E のテストのディレクトリがなければ書かない（設定の既定値の空と同じ）
       ...(e2eTests.length === 0 ? {} : { tests: e2eTests }),
     },
+    ...(testPaths.found.length === 0 ? {} : { tests: testPaths.found.map((f) => f.path) }),
     protectedPaths: protectedPathsOf(view, project.path),
     issueLabels: ["okloom"],
     maxFailures: DEFAULT_MAX_FAILURES,
@@ -564,6 +589,7 @@ export function assessProject(
       evalSet: evalProblems.length === 0,
     },
     gaps,
+    tests: testPaths,
     config,
     configProblems,
   };

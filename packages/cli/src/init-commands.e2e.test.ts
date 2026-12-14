@@ -170,7 +170,7 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
   });
   assert.deepEqual(
     project.gaps.map((g) => g.kind),
-    ["check-not-passing", "flaky", "eval-set-missing"],
+    ["check-not-passing", "flaky", "eval-set-missing", "tests-missing"],
   );
   assert.deepEqual(project.config, {
     version: 1,

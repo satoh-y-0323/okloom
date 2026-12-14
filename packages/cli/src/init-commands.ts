@@ -103,6 +103,14 @@ export function formatReport(report: ReadinessFile): string {
     lines.push(
       `  準備完了の条件: チェックが通る ${project.criteria.checkPasses ? "○" : "×"} / E2E が 1 本以上通る ${project.criteria.e2ePasses ? "○" : "×"} / 評価セットがある ${project.criteria.evalSet ? "○" : "×"}`,
     );
+    for (const found of project.tests?.found ?? []) {
+      lines.push(
+        `  単体テストなどの置き場所: ${found.path}（根拠: ${found.file === null ? "" : `${found.file}: `}${found.detail}）`,
+      );
+    }
+    for (const excluded of project.tests?.excluded ?? []) {
+      lines.push(`  置き場所に入れない: ${excluded.path}（${excluded.reason}）`);
+    }
     const gaps = project.gaps;
     if (gaps.length > 0) {
       lines.push("  足りないもの:");

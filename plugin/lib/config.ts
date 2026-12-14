@@ -106,7 +106,8 @@ export type OkloomConfig = {
     readonly tests: readonly string[];
   };
   /**
-   * E2E 以外のテスト（単体テストなど）の置き場所（形は protectedPaths と同じ）。障害の Issue で、作業役の差分の
+   * E2E 以外のテスト（単体テストなど）の置き場所（形は protectedPaths と同じで、ワイルドカード `*`・`**` も書ける。
+   * 照合は matchesTestPattern）。障害の Issue で、作業役の差分の
    * うちここと e2e.tests の中で足した・書き換えたファイルを再現テストとして見分ける。保護されたパスより優先は
    * しない。書かなければ空（decisions.md「M6 #200」）
    */
@@ -507,15 +508,31 @@ function pathProblem(path: string): string | undefined {
   return undefined;
 }
 
+/**
+ * ワイルドカード（`*`）の書き方の問題。glob（設定の tests）でなければ `*` を書けない（文字のまま照らすので、
+ * 広く当たると思って書くと漏れる）。glob なら `**` は区切りまるごとに限る（decisions.md「M6 #222」）
+ */
+function globProblem(path: string, glob: boolean): string | undefined {
+  if (!path.includes("*")) return undefined;
+  if (!glob) return "ワイルドカード（*）は tests にだけ書けます";
+  const bad = path
+    .replace(/\/$/, "")
+    .split("/")
+    .some((s) => s.includes("**") && s !== "**");
+  return bad
+    ? "`**` は区切り（/ と / の間）まるごとにしてください（例: src/**/*.test.ts）"
+    : undefined;
+}
+
 function pathList(
   value: unknown,
   at: string,
   problems: string[],
-  options: { readonly required: boolean; readonly nonEmpty: boolean },
+  options: { readonly required: boolean; readonly nonEmpty: boolean; readonly glob?: boolean },
 ): string[] {
   const paths = stringList(value, at, problems, options);
   paths.forEach((path, index) => {
-    const problem = pathProblem(path);
+    const problem = pathProblem(path) ?? globProblem(path, options.glob === true);
     if (problem !== undefined) problems.push(`${at}[${index}]: ${path}: ${problem}`);
   });
   return paths;
@@ -581,6 +598,7 @@ export function validateConfig(value: unknown): ValidationResult {
   const unitTests = pathList(value.tests, "tests", problems, {
     required: false,
     nonEmpty: false,
+    glob: true,
   });
   const protectedPaths = pathList(value.protectedPaths, "protectedPaths", problems, {
     required: false,
@@ -1184,7 +1202,38 @@ export function isE2eTestPath(config: OkloomConfig, path: string): boolean {
  * 作業役の差分から再現テストを見分ける（decisions.md「M6 #200」）
  */
 export function isTestPath(config: OkloomConfig, path: string): boolean {
-  return matchesAnyProtectedPattern([...config.e2e.tests, ...config.tests], path);
+  const normalized = normalizeRelativePath(path);
+  if (normalized === null) return false;
+  return (
+    config.e2e.tests.some((pattern) => matchesProtectedPattern(pattern, normalized)) ||
+    config.tests.some((pattern) => matchesTestPattern(pattern, normalized))
+  );
+}
+
+/**
+ * 設定の tests のパターン 1 つに、正規化した相対パスが当たるか。`*` を含まなければ保護されたパスと同じ照合。
+ * `*` は区切り（`/`）をまたがない 0 文字以上、区切りまるごとの `**` は 0 個以上の区切り。`/` で終わるパターンは
+ * 当たったディレクトリの中のすべて。区切り（`\\`）と大文字小文字の違いは、パスもパターンも正規化して問わない
+ * （decisions.md「M6 #222」）
+ */
+export function matchesTestPattern(pattern: string, normalizedPath: string): boolean {
+  if (!pattern.includes("*")) return matchesProtectedPattern(pattern, normalizedPath);
+  const segments = (normalizeRelativePath(pattern) ?? "").split("/");
+  let source = "";
+  segments.forEach((segment, index) => {
+    const last = index === segments.length - 1;
+    if (segment === "**") {
+      source += last ? ".*" : "(?:[^/]+/)*";
+      return;
+    }
+    source += segment
+      .split("*")
+      .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
+      .join("[^/]*");
+    if (!last) source += "/";
+  });
+  const directory = pattern.endsWith("/") ? "(?:/.*)?" : "";
+  return new RegExp(`^${source}${directory}$`).test(normalizedPath);
 }
 
 /** E2E のテストの変更を評価役が判定するか。評価役が enforce で、e2e.tests があるとき（decisions.md「M4 #88」） */
