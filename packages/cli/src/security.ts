@@ -26,6 +26,7 @@ import { GitHub, GitHubError } from "./github.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { inspectRepository } from "./readiness.ts";
 import { newRunId } from "./run.ts";
+import { securityFixCommand } from "./security-fix.ts";
 
 /** GitHub のアドバイザリーの ID（GHSA-xxxx-xxxx-xxxx）。英小文字のうち使う文字は GitHub が決めている */
 export const GHSA_ID_PATTERN = /^GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}$/;
@@ -53,10 +54,19 @@ GitHub のセキュリティアドバイザリー（非公開の脆弱性報告�
 GitHub には何も書きません（Issue・PR・コメント・コミット・ブランチを作りません）。鍵の失効・告知・
 アドバイザリーの公開などの取り消せない操作は、案として書くだけで、Okloom はしません。
 
+--fix を付けると、手順の下書きの代わりに、作業役にアドバイザリーの一時的な非公開フォークの中で直させます。
+作業役と評価役に渡すのは、--task のファイルに人が書いたゴール・理由・完了条件（Issue と同じ見出し）だけで、
+報告者の文は渡しません。再現テストを先に作らせ、検証ゲートと評価役を通した変更を、1 つのコミット（決まった文）に
+まとめて非公開フォークにだけ push し、フォークの中に PR を作ります。公開のリポジトリには push・PR・コメントを
+しません。フォークがなければ止めます（Okloom はフォークを作りません）。PR はマージしません。
+
 --run を付けないときは、読むアドバイザリーの状態と、--run でする計画だけを示します。
 
 オプション:
-  --run            claude を読むだけの道具で起動し、手順の下書きを手元に書く
+  --run            claude を読むだけの道具で起動し、手順の下書きを手元に書く（--fix なら、作業役に直させる）
+  --fix            手順の下書きの代わりに、作業役に非公開フォークの中で直させる
+  --task <file>    --fix で作業役に渡すゴール・理由・完了条件のファイル。作業ツリーの外か、
+                   git の共通ディレクトリの下の okloom/security/<GHSA ID>/ に置く
   --root <dir>     プロジェクトのディレクトリ（既定は今のディレクトリ）
   --repo <o/r>     アドバイザリーを読むリポジトリ（既定は gh が origin から決める）
   -h, --help       この説明を表示する
@@ -579,6 +589,8 @@ export function securityEntry(args: readonly string[], output: Output): Promise<
     root?: string | undefined;
     repo?: string | undefined;
     run?: boolean | undefined;
+    fix?: boolean | undefined;
+    task?: string | undefined;
     help?: boolean | undefined;
   };
   let positionals: string[];
@@ -589,6 +601,8 @@ export function securityEntry(args: readonly string[], output: Output): Promise<
         root: { type: "string" },
         repo: { type: "string" },
         run: { type: "boolean" },
+        fix: { type: "boolean" },
+        task: { type: "string" },
         help: { type: "boolean", short: "h" },
       },
       strict: true,
@@ -607,6 +621,28 @@ export function securityEntry(args: readonly string[], output: Output): Promise<
   const [ghsaId, ...more] = positionals;
   if (ghsaId === undefined || more.length > 0) {
     output.stderr(`okloom security: アドバイザリーの ID を 1 つ渡してください\n\n${SECURITY_HELP}`);
+    return 1;
+  }
+  if (values.fix === true) {
+    if (values.task === undefined) {
+      output.stderr(
+        `okloom security: --fix には、ゴール・理由・完了条件を書いた --task <file> が要ります\n\n${SECURITY_HELP}`,
+      );
+      return 1;
+    }
+    return securityFixCommand(
+      {
+        ghsaId,
+        root: resolve(values.root ?? process.cwd()),
+        run: values.run === true,
+        taskFile: resolve(values.task),
+        repo: values.repo,
+      },
+      output,
+    );
+  }
+  if (values.task !== undefined) {
+    output.stderr(`okloom security: --task は --fix と一緒に使います\n\n${SECURITY_HELP}`);
     return 1;
   }
   return securityCommand(

@@ -931,6 +931,24 @@ test("セキュリティ事案の下書き（OKLOOM_SECURITY_ID）では、秘�
   assert.equal(guardEnvOf({ ...env, OKLOOM_SECURITY_ID: "" })?.securityId, null);
 });
 
+test("セキュリティ事案の修正（OKLOOM_RUN_ID と OKLOOM_SECURITY_ID）では、作業役の記録も okloom/security/<ID>/<実行 ID>/ に書く", () => {
+  const env = { OKLOOM_RUN_ID: "fix-1", OKLOOM_SECURITY_ID: "GHSA-2222-3333-4444" };
+  assert.equal(guardEnvOf(env)?.role, "worker");
+  assert.equal(guardEnvOf(env)?.securityId, "GHSA-2222-3333-4444");
+  assert.ok(denied(decide(secrets, "Read", { file_path: join(secrets.project, ".env") }, { env })));
+  const dir = stateDirOf(secrets.repo, "fix-1", null, "GHSA-2222-3333-4444");
+  const lines = readFileSync(join(dir, RECORD_FILE), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as PreToolUseEvent);
+  assert.deepEqual(
+    lines.map((line) => [line.role, line.decision]),
+    [["worker", "deny"]],
+  );
+  assert.equal(existsSync(join(stateDirOf(secrets.repo, "fix-1"), RECORD_FILE)), false);
+  assert.throws(() => guardEnvOf({ ...env, OKLOOM_SECURITY_ID: "../x" }), /OKLOOM_SECURITY_ID/);
+});
+
 test("秘密らしいファイルの読み取りは、observe なら止めずに記録し、off なら何もしない", () => {
   const observe = makeRepo(".", { modes: { preToolUseHook: "observe" } });
   assert.deepEqual(decide(observe, "Read", { file_path: ".env" }), {});

@@ -144,6 +144,11 @@ export type FakeCall = {
   readonly prompt: string;
   /** 渡された環境変数のうち、OKLOOM_ で始まるもの（OKLOOM_FAKE_ を除く） */
   readonly env: Readonly<Record<string, string>>;
+  /**
+   * 渡された環境変数のうち、GitHub と git の書き込みの道を確かめるもの（GH_ と GIT_ で始まるものと GITHUB_TOKEN）。
+   * セキュリティ事案の修正の封じた環境（security-fix.ts の sealedEnv。M6 #218）を確かめる
+   */
+  readonly gitEnv: Readonly<Record<string, string>>;
 };
 
 function fail(message: string): never {
@@ -501,7 +506,16 @@ function main(): void {
         entry[1] !== undefined,
     ),
   );
-  const call: FakeCall = { args, cwd: process.cwd(), prompt, env };
+  const gitEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      (entry): entry is [string, string] =>
+        (entry[0].startsWith("GH_") ||
+          entry[0].startsWith("GIT_") ||
+          entry[0] === "GITHUB_TOKEN") &&
+        entry[1] !== undefined,
+    ),
+  );
+  const call: FakeCall = { args, cwd: process.cwd(), prompt, env, gitEnv };
   appendFileSync(callsFile, `${JSON.stringify(call)}\n`);
 
   const runs = key === undefined ? script.runs : (script.byPrompt?.[key] ?? []);
