@@ -921,6 +921,49 @@ test("取り込める Issue がなければ、作業役を起動せずに終わ�
   assert.equal(s.calls().length, 0);
 });
 
+test("refs/remotes/origin/HEAD がなくても、git ls-remote で origin の既定のブランチを見つけてベースにする（#212）", () => {
+  // gh repo create --source . --push で作った直後のリポジトリには、手元の origin/HEAD がない
+  git(["remote", "set-head", "origin", "--delete"], user);
+  try {
+    const s = scenario(
+      "no-origin-head",
+      [issueOf(30, "origin/HEAD なしで value を ok にする")],
+      [worker("ok", ["Issue #30"]), evaluator(true)],
+    );
+    const result = s.run("--no-merge");
+    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.match(
+      result.stdout,
+      /ベースのブランチ: origin\/main（origin の HEAD から（git ls-remote））/,
+    );
+    assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/);
+    const pr = s.state().pullRequests?.[0];
+    assert.equal(pr?.base, "main");
+    const read = readRunRecords(runsDirOf(user), [s.calls()[0]?.env.OKLOOM_RUN_ID ?? ""]);
+    assert.deepEqual(read.runs[0]?.run.base, { branch: "main", commit: baseCommit });
+  } finally {
+    git(["remote", "set-head", "origin", "main"], user);
+  }
+});
+
+test("origin の既定のブランチが見つからなければ、--base を求めて止まる（#212）", () => {
+  // origin に届かず（git ls-remote が落ちる）、gh も起動できないリポジトリ
+  const lone = join(workDir, "no-base");
+  mkdirSync(lone, { recursive: true });
+  git(["init", "--quiet", "--initial-branch=main"], lone);
+  git(["remote", "add", "origin", join(workDir, "missing.git")], lone);
+  const result = spawnSync(process.execPath, [entry, "run"], {
+    cwd: lone,
+    encoding: "utf8",
+    env: { ...baseEnv, OKLOOM_HOME: home, OKLOOM_GH: join(workDir, "missing-gh") },
+  });
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(
+    result.stderr,
+    /origin の既定のブランチがわかりません: refs\/remotes\/origin\/HEAD がなく、git ls-remote でも gh repo view でもわかりませんでした[\s\S]*--base でベースのブランチを指定する/,
+  );
+});
+
 test("作業役が環境のせいで動けなければ Issue を戻し、claude が失敗を返せば人に回す", () => {
   const s = scenario(
     "worker-failures",

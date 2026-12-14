@@ -1,6 +1,6 @@
 /**
- * `okloom init --project-layer`・`okloom rules`・`okloom misses` が PR のベースにするブランチを決める
- * （docs/decisions.md「#194」）。
+ * `okloom init --project-layer`・`okloom rules`・`okloom misses`・`okloom incident-cases`・`okloom run` が
+ * ベースにするブランチを決める（docs/decisions.md「#194」「#212」）。
  *
  * `--base` がなければ、origin の既定のブランチを次の順に探し、最初に見つかったものを使う。
  *
