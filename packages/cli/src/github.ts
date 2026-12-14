@@ -94,6 +94,15 @@ const GH_API_WRITE_FLAGS = new Set([
 ]);
 
 /**
+ * gh api の書き込みを示す引数か。`--method=POST` のような長いフラグの `=` の形と、`-XPOST`・`-fkey=val`・`-Fkey=@file` の
+ * ような短いフラグに値をくっつけた形も見分ける
+ */
+function isWriteFlag(arg: string): boolean {
+  if (GH_API_WRITE_FLAGS.has(arg.split("=")[0] ?? arg)) return true;
+  return !arg.startsWith("--") && /^-[XfF]/.test(arg);
+}
+
+/**
  * 読むだけの gh の呼び出しか。許すのは `gh repo view` と、メソッドも本文の欄も渡さない（GET の）`gh api <パス>` だけ。
  * GraphQL は mutation を送れるので、問い合わせでも許さない。`--flag=値` の形の書き込みの引数も見分ける
  */
@@ -102,7 +111,7 @@ export function isReadOnlyGhCall(args: readonly string[]): boolean {
   if (group === "repo" && command === "view") return true;
   if (group !== "api" || command === undefined || command.startsWith("-")) return false;
   if (command === "graphql" || command.startsWith("/graphql")) return false;
-  return rest.every((arg) => !GH_API_WRITE_FLAGS.has(arg.split("=")[0] ?? arg));
+  return rest.every((arg) => !isWriteFlag(arg));
 }
 
 const SCRIPT_EXTENSIONS = /\.(?:[cm]?js|[cm]?ts)$/i;
