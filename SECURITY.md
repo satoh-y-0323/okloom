@@ -44,6 +44,15 @@ GitHub の Private vulnerability reporting（非公開の脆弱性報告）だ�
 
 認証情報が作業役や評価役に渡る、伏せるはずのものが渡る、元のファイルを読める、といった不具合は脆弱性として、上の窓口から非公開で報告してください。
 
+## Okloom を使うときの注意（セキュリティの事案）
+
+利用者のプロジェクトのセキュリティの事案は、`okloom security <GHSA ID> --run` で、非公開のアドバイザリーから対応の手順の下書きを手元にだけ作れます（流れは [docs/architecture.md](docs/architecture.md) の 13 章）。
+
+- GitHub は読むだけで、公開の場所に何も書きません。下書き（git の共通ディレクトリの下の `okloom/security/`）を、公開の Issue・PR・コメント・コミット・ブランチ名に写さないでください
+- 下書きの鍵の候補・告知の案は材料です。鍵の失効・アドバイザリーの公開・利用者への告知は、人が確かめてから人がします
+
+`okloom security` が公開の場所に書く、アドバイザリーの中身を端末に出す、といった不具合は脆弱性として、上の窓口から非公開で報告してください。
+
 ## For reporters (English summary)
 
 Please do not open a public issue or pull request for a vulnerability.

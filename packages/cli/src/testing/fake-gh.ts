@@ -20,6 +20,9 @@
  *   gh api repos/<o>/<r>/collaborators/<ログイン名>/permission
  *     （状態の permissions に従う。無ければ maintainer は admin、ほかは read（公開リポジトリの
  *       collaborator でない人）。値が null なら本物と同じく HTTP 404）
+ *   gh api repos/<o>/<r>/security-advisories/<GHSA ID>
+ *     （状態の advisories から ghsa_id の合うものを、本物の REST API と同じ形のまま返す。一時的な非公開フォークは
+ *       本物と同じくアドバイザリーの private_fork に書く。無ければ本物と同じく HTTP 404）
  *   gh issue comment <番号> --body-file -
  *   gh label create <名前> [--color <c>] [--description <d>] [--force]
  *   gh pr list --state open --limit <n> --json headRefName
@@ -166,6 +169,11 @@ export type FakeGhState = {
    * `gh repo view --json defaultBranchRef` もこれを返す
    */
   defaultBranch?: string;
+  /**
+   * リポジトリのセキュリティアドバイザリー（本物の REST API の形。ghsa_id・state・summary・description・
+   * vulnerabilities・private_fork など）。gh api で読むだけで、偽の gh は書き換えない
+   */
+  advisories?: Array<Record<string, unknown>>;
 };
 
 function fail(message: string): never {
@@ -354,6 +362,18 @@ function handleApi(state: FakeGhState, args: readonly string[]): void {
         },
       })}\n`,
     );
+    return;
+  }
+  const advisory = /^repos\/[^/]+\/[^/]+\/security-advisories\/([^/]+)$/.exec(endpoint ?? "");
+  if (advisory !== null) {
+    if (rest.length > 0) fail(`対応していない gh api です: ${args.join(" ")}`);
+    const found = (state.advisories ?? []).find((a) => a.ghsa_id === advisory[1]);
+    if (found === undefined) {
+      process.stdout.write(`{"message":"Not Found","status":"404"}`);
+      process.stderr.write("gh: Not Found (HTTP 404)\n");
+      process.exit(1);
+    }
+    process.stdout.write(`${JSON.stringify(found)}\n`);
     return;
   }
   const match = /^repos\/[^/]+\/[^/]+\/collaborators\/([^/]+)\/permission$/.exec(endpoint ?? "");

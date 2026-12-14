@@ -752,7 +752,11 @@ export function runPreToolUseHook(
   });
   const writeRecord = (line: PreToolUseEvent) => {
     try {
-      appendRecord(stateDirOf(repoRoot, guard.runId, guard.evalId), RECORD_FILE, line);
+      appendRecord(
+        stateDirOf(repoRoot, guard.runId, guard.evalId, guard.securityId),
+        RECORD_FILE,
+        line,
+      );
     } catch {
       // 記録できなくても判定は変えない
     }

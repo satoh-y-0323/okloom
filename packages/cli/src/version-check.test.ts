@@ -362,6 +362,7 @@ test("操作を、書き換える操作と読むだけの操作に分ける", ()
     ["rules", "--run"],
     ["misses", "--run"],
     ["incident-cases", "--run"],
+    ["security", "GHSA-2222-3333-4444", "--run"],
     ["something-new"],
   ];
   const read = [
@@ -385,6 +386,7 @@ test("操作を、書き換える操作と読むだけの操作に分ける", ()
     ["rules", "check"],
     ["misses"],
     ["incident-cases"],
+    ["security", "GHSA-2222-3333-4444"],
   ];
   for (const args of write) assert.equal(commandAccess(args), "write", args.join(" "));
   for (const args of read) assert.equal(commandAccess(args), "read", args.join(" "));

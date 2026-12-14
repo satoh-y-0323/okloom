@@ -13,7 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { stateDirOf } from "./hook-common.ts";
+import { guardEnvOf, stateDirOf } from "./hook-common.ts";
 import { type PreToolUseEvent, RECORD_FILE, runPreToolUseHook } from "./pre-tool-use-hook.ts";
 
 const tempDirs: string[] = [];
@@ -913,6 +913,22 @@ test("評価役には秘密らしいファイルの読み取りだけを判定�
   assert.equal(evaluatorLines.length, 2);
   assert.deepEqual(evaluatorLines[0]?.secrets, [{ path: ".env", source: "Read", pattern: ".env" }]);
   assert.equal(evaluatorLines[0]?.decision, "deny");
+});
+
+test("セキュリティ事案の下書き（OKLOOM_SECURITY_ID）では、秘密らしいファイルを止め、記録を okloom/security/<ID>/<実行 ID>/ に書く", () => {
+  const env = {
+    ...evaluatorEnv,
+    OKLOOM_EVALUATOR_RUN_ID: "sec-1",
+    OKLOOM_SECURITY_ID: "GHSA-2222-3333-4444",
+  };
+  assert.ok(denied(decide(secrets, "Read", { file_path: join(secrets.project, ".env") }, { env })));
+  const dir = stateDirOf(secrets.repo, "sec-1", null, "GHSA-2222-3333-4444");
+  assert.ok(dir.replace(/\\/g, "/").endsWith("/okloom/security/GHSA-2222-3333-4444/sec-1"));
+  const lines = readFileSync(join(dir, RECORD_FILE), "utf8").trim().split("\n");
+  assert.equal(lines.length, 1);
+  assert.equal(existsSync(join(stateDirOf(secrets.repo, "sec-1"), RECORD_FILE)), false);
+  assert.throws(() => guardEnvOf({ ...env, OKLOOM_SECURITY_ID: "../x" }), /OKLOOM_SECURITY_ID/);
+  assert.equal(guardEnvOf({ ...env, OKLOOM_SECURITY_ID: "" })?.securityId, null);
 });
 
 test("秘密らしいファイルの読み取りは、observe なら止めずに記録し、off なら何もしない", () => {
