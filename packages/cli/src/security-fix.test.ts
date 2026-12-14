@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -181,6 +181,32 @@ test("ゴールと完了条件のファイルは、作業ツリーの外か git 
   );
   assert.match(
     taskFileProblem({ taskFile: join(repoTop, "docs", "task.md"), repoTop, commonDir }) ?? "",
+    /作業ツリーの中/,
+  );
+});
+
+test("ゴールと完了条件のファイル：リンクを通した書き方（macOS の /var と /private/var など）でも作業ツリーの中を見分ける", () => {
+  const real = join(workDir, "real-top");
+  const alias = join(workDir, "alias-top");
+  mkdirSync(join(real, "notes"), { recursive: true });
+  writeFileSync(join(real, "notes", "task.md"), "x\n");
+  // Windows でも管理者の権限なしに作れるジャンクションにする（ほかの OS では種類を無視してリンクを作る）
+  symlinkSync(real, alias, "junction");
+  const repoTop = realpathSync.native(real);
+  assert.match(
+    taskFileProblem({
+      taskFile: join(alias, "notes", "task.md"),
+      repoTop,
+      commonDir: join(repoTop, ".git"),
+    }) ?? "",
+    /作業ツリーの中/,
+  );
+  assert.match(
+    taskFileProblem({
+      taskFile: join(real, "notes", "task.md"),
+      repoTop: alias,
+      commonDir: join(alias, ".git"),
+    }) ?? "",
     /作業ツリーの中/,
   );
 });

@@ -29,6 +29,7 @@ import { GitHub, GitHubError, type RepositoryInfo } from "./github.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { type IssueSections, parseIssueBody } from "./issue.ts";
 import { inspectRepository } from "./readiness.ts";
+import { withRealPath } from "./real-path.ts";
 import { RUN_RECORD_VERSION } from "./records.ts";
 import {
   attemptLoop,
@@ -201,10 +202,16 @@ export function taskFileProblem(input: {
   readonly repoTop: string;
   readonly commonDir: string;
 }): string | null {
-  const inside = (dir: string): boolean => {
-    const rel = relative(resolve(dir), resolve(input.taskFile));
-    return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
-  };
+  // 渡したパスと実体のパス（macOS の /var → /private/var・リンク・Windows の短い名前）のどの組でも比べる。git は
+  // 作業ツリーを実体のパスで返す
+  const files = withRealPath(resolve(input.taskFile));
+  const inside = (dir: string): boolean =>
+    withRealPath(resolve(dir)).some((base) =>
+      files.some((file) => {
+        const rel = relative(base, file);
+        return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+      }),
+    );
   if (inside(input.commonDir) || !inside(input.repoTop)) return null;
   return "ゴールと完了条件のファイルが、リポジトリの作業ツリーの中にあります。コミットや push に混ざらないよう、作業ツリーの外か、置き場所（git の共通ディレクトリの下の okloom/security/<GHSA ID>/）に置いてください";
 }
