@@ -409,6 +409,33 @@ export class GitHub {
   }
 
   /**
+   * PR に人や Okloom がした操作（マージ・閉じる・開き直す・ラベルの付け外し・レビュー。新しいほうから最大 100 件を
+   * 古い順に）。監査ログ（audit.ts。decisions.md「M7 #228」）が人の承認を拾う。レビューの本文は読まない
+   */
+  pullRequestActivity(prUrl: string): PullRequestActivity[] {
+    const ref = /^https:\/\/[^/]+\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/.exec(prUrl);
+    if (ref === null) throw new GitHubError(`PR の URL として読めません: ${prUrl}`);
+    const [, owner = "", name = "", number = ""] = ref;
+    const stdout = this.#gh(
+      [
+        "api",
+        "graphql",
+        "-f",
+        `query=${PULL_REQUEST_ACTIVITY_QUERY}`,
+        "-F",
+        `owner=${owner}`,
+        "-F",
+        `name=${name}`,
+        "-F",
+        `number=${number}`,
+      ],
+      undefined,
+      false,
+    );
+    return toPullRequestActivity(this.#jsonOf(stdout, "gh api graphql"), prUrl);
+  }
+
+  /**
    * ユーザーのリポジトリへの権限。GitHub は maintain を write、triage を read として返す。
    * 公開リポジトリの collaborator でない人は read、ユーザーがいなければ（404）none
    */
@@ -886,6 +913,90 @@ function toLabelEvents(raw: unknown, number: number, label: string): LabelEvent[
       {
         actor: v.actor === null || v.actor === undefined ? null : toWriter(v.actor, "author"),
         createdAt: v.createdAt,
+      },
+    ];
+  });
+}
+
+/** PR の操作を読む上限（新しいほうから） */
+const PULL_REQUEST_ACTIVITY_LIMIT = 100;
+
+/** PR の操作の種類（GraphQL の __typename） */
+export const PULL_REQUEST_ACTIVITY_KINDS = [
+  "MergedEvent",
+  "ClosedEvent",
+  "ReopenedEvent",
+  "LabeledEvent",
+  "UnlabeledEvent",
+  "PullRequestReview",
+] as const;
+export type PullRequestActivityKind = (typeof PULL_REQUEST_ACTIVITY_KINDS)[number];
+
+const PULL_REQUEST_ACTIVITY_QUERY = `query PullRequestActivity($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      timelineItems(last: ${PULL_REQUEST_ACTIVITY_LIMIT}, itemTypes: [MERGED_EVENT, CLOSED_EVENT, REOPENED_EVENT, LABELED_EVENT, UNLABELED_EVENT, PULL_REQUEST_REVIEW]) {
+        nodes {
+          __typename
+          ... on MergedEvent { id createdAt actor { __typename login } commit { oid } }
+          ... on ClosedEvent { id createdAt actor { __typename login } }
+          ... on ReopenedEvent { id createdAt actor { __typename login } }
+          ... on LabeledEvent { id createdAt actor { __typename login } label { name } }
+          ... on UnlabeledEvent { id createdAt actor { __typename login } label { name } }
+          ... on PullRequestReview { id submittedAt state author { __typename login } }
+        }
+      }
+    }
+  }
+}`;
+
+/** PR にした操作 1 件 */
+export type PullRequestActivity = {
+  /** GraphQL のノード ID（同じ操作を 2 度記録しないための鍵） */
+  readonly id: string;
+  readonly kind: PullRequestActivityKind;
+  readonly at: string;
+  /** した人。消えたアカウントなどで読めなければ null */
+  readonly actor: Writer | null;
+  /** ラベルの付け外しなら、そのラベル */
+  readonly label: string | null;
+  /** レビューなら、その状態（APPROVED・CHANGES_REQUESTED・COMMENTED・DISMISSED） */
+  readonly state: string | null;
+  /** マージなら、ベースにできたコミット */
+  readonly commit: string | null;
+};
+
+function toPullRequestActivity(raw: unknown, prUrl: string): PullRequestActivity[] {
+  const data = (raw as { data?: { repository?: { pullRequest?: unknown } } }).data;
+  const pr = data?.repository?.pullRequest;
+  if (typeof pr !== "object" || pr === null) {
+    throw new GitHubError(`${prUrl} の操作の履歴を GraphQL で読めません`);
+  }
+  const timeline = (pr as Record<string, unknown>).timelineItems;
+  const nodes =
+    typeof timeline === "object" && timeline !== null
+      ? (timeline as Record<string, unknown>).nodes
+      : undefined;
+  if (!Array.isArray(nodes)) {
+    throw new GitHubError(`${prUrl} の操作の履歴の GraphQL の出力に nodes がありません`);
+  }
+  return nodes.flatMap((node: unknown): PullRequestActivity[] => {
+    const v = (typeof node === "object" && node !== null ? node : {}) as Record<string, unknown>;
+    const kind = PULL_REQUEST_ACTIVITY_KINDS.find((k) => k === v.__typename);
+    const at = kind === "PullRequestReview" ? v.submittedAt : v.createdAt;
+    if (kind === undefined || typeof v.id !== "string" || typeof at !== "string") return [];
+    const who = kind === "PullRequestReview" ? v.author : v.actor;
+    const labelName = (v.label as Record<string, unknown> | null | undefined)?.name;
+    const oid = (v.commit as Record<string, unknown> | null | undefined)?.oid;
+    return [
+      {
+        id: v.id,
+        kind,
+        at,
+        actor: who === null || who === undefined ? null : toWriter(who, "editor"),
+        label: typeof labelName === "string" ? labelName : null,
+        state: typeof v.state === "string" ? v.state : null,
+        commit: typeof oid === "string" ? oid : null,
       },
     ];
   });

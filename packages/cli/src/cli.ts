@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { auditEntry, auditSecurity } from "./audit.ts";
 import { baselineCommand } from "./baseline.ts";
 import { cleanCommand } from "./clean.ts";
 import { compareCommand } from "./compare.ts";
@@ -48,6 +49,7 @@ const HELP = `使い方: okloom <コマンド>
   misses         見落とし（リバート・人の修正）から、2 件以上の PR で起きて反証に耐えたルールの案を PR にする
   incident-cases 直した障害（マージした障害の Issue の PR）を、評価セットの事例にする PR を作る
   security <ID>  セキュリティアドバイザリーを読み、対応の手順の下書きを手元にだけ書く（GitHub には書かない）。--fix で作業役に非公開フォークの中で直させる
+  audit          監査ログ（何を読み・変え・誰が承認したか）を出す（show）・つなぎを確かめる（verify）・追いつかせる（sync）
 
 各コマンドの説明は okloom <コマンド> --help で表示する。
 
@@ -144,7 +146,11 @@ export function run(
     return incidentCasesEntry(args.slice(1), output);
   }
   if (first === "security") {
-    return securityEntry(args.slice(1), output);
+    // 監査ログには、中身を出さない印だけを残す（decisions.md「M7 #228」）
+    return auditSecurity(args.slice(1), output, () => securityEntry(args.slice(1), output));
+  }
+  if (first === "audit") {
+    return auditEntry(args.slice(1), output);
   }
   output.stderr(`okloom: 不明なコマンドです: ${first}\n\n${HELP}`);
   return 1;

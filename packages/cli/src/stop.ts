@@ -16,6 +16,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
+import { recordAuditEvent } from "./audit.ts";
 import type { Output } from "./cli.ts";
 import { GitHub, GitHubError, LABEL_STOP } from "./github.ts";
 import { isLogin, TRUSTED_PERMISSIONS } from "./trust.ts";
@@ -389,6 +390,20 @@ export function stopCommand(
   const reason = values.reason?.trim() || null;
   if (values.local === true) {
     writeLocalStop(file, { by: localStopper(repoRoot), at: now().toISOString(), reason });
+    recordAuditEvent(
+      repoRoot,
+      env,
+      {
+        type: "stop",
+        runId: null,
+        issue: null,
+        pr: null,
+        ghsa: null,
+        data: { scope: "local", reason },
+      },
+      output,
+      now(),
+    );
     output.stdout(
       `この機械の Okloom を止めました（${file}）。動いている実行は次の区切りで止まります。再開は okloom resume --local\n`,
     );
@@ -407,6 +422,20 @@ export function stopCommand(
       ].join("\n"),
       labels: [LABEL_STOP],
     });
+    recordAuditEvent(
+      repoRoot,
+      env,
+      {
+        type: "stop",
+        runId: null,
+        issue: null,
+        pr: null,
+        ghsa: null,
+        data: { scope: "github", reason, url },
+      },
+      output,
+      now(),
+    );
     output.stdout(
       `Okloom を止めました（${url}）。動いている実行は次の区切りで止まります。再開は okloom resume\n`,
     );
@@ -458,6 +487,12 @@ export function resumeCommand(
   if (existsSync(file)) {
     rmSync(file, { force: true });
     output.stdout(`この機械の停止のファイルを消しました（${file}）\n`);
+    recordAuditEvent(
+      repoRoot,
+      env,
+      { type: "resume", runId: null, issue: null, pr: null, ghsa: null, data: { scope: "local" } },
+      output,
+    );
   }
   if (values.local === true) return 0;
   const github = new GitHub({ cwd: repoRoot, repo: values.repo, env });
@@ -467,6 +502,19 @@ export function resumeCommand(
       github.editLabels(issue.number, { remove: [LABEL_STOP] });
       github.closeIssue(issue.number);
       output.stdout(`停止の Issue #${issue.number} を閉じました（${issue.url}）\n`);
+      recordAuditEvent(
+        repoRoot,
+        env,
+        {
+          type: "resume",
+          runId: null,
+          issue: null,
+          pr: null,
+          ghsa: null,
+          data: { scope: "github", url: issue.url },
+        },
+        output,
+      );
     }
   } catch (error) {
     if (!(error instanceof GitHubError)) throw error;

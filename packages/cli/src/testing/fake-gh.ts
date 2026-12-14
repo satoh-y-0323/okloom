@@ -20,6 +20,8 @@
  *   gh api graphql -f query=<ラベルを付けた出来事の問い合わせ（LabeledEvent を含む）> -F owner=<o> -F name=<n> -F number=<番号>
  *     （Issue の labelEvents を本物と同じ形で返す。gh issue create の --label と gh issue edit の --add-label は、
  *       付けた人を状態の viewer として labelEvents に足す）
+ *   gh api graphql -f query=<PR の操作の問い合わせ（PullRequestActivity）> -F owner=<o> -F name=<n> -F number=<番号>
+ *     （PR の activity を本物と同じ形で返す）
  *   gh api repos/<o>/<r>/collaborators/<ログイン名>/permission
  *     （状態の permissions に従う。無ければ maintainer は admin、ほかは read（公開リポジトリの
  *       collaborator でない人）。値が null なら本物と同じく HTTP 404）
@@ -144,6 +146,29 @@ export type FakeGhPullRequest = {
   mergedHeadCommit?: string;
   /** レビュー（pr view の reviews で返す） */
   reviews?: FakeGhReview[];
+  /**
+   * PR にした操作（古い順。監査ログの試験）。pr create の --label・pr edit の --add-label・pr merge が、した人を
+   * 状態の viewer として足す。人の操作は試験が状態に直接書く
+   */
+  activity?: FakeGhPrActivity[];
+};
+
+/** PR にした操作 1 件（gh api graphql の PullRequestActivity で返す） */
+export type FakeGhPrActivity = {
+  /** ノード ID。無ければ PRA_<PR の番号>_<並びの番号> */
+  readonly id?: string;
+  readonly kind:
+    | "MergedEvent"
+    | "ClosedEvent"
+    | "ReopenedEvent"
+    | "LabeledEvent"
+    | "UnlabeledEvent"
+    | "PullRequestReview";
+  readonly actor: FakeGhActor | null;
+  readonly at: string;
+  readonly label?: string;
+  readonly state?: string;
+  readonly commit?: string;
 };
 
 /** PR のレビュー 1 件。author はログイン名 */
@@ -366,6 +391,26 @@ function handleApi(state: FakeGhState, args: readonly string[]): void {
       fields.set(key, value.join("="));
     }
     const query = fields.get("query") ?? "";
+    if (query.includes("PullRequestActivity")) {
+      const pr = findPullRequest(state, fields.get("number"));
+      const nodes = (pr.activity ?? []).slice(-100).map((a, index) => {
+        const base = { __typename: a.kind, id: a.id ?? `PRA_${pr.number}_${index + 1}` };
+        if (a.kind === "PullRequestReview") {
+          return { ...base, submittedAt: a.at, state: a.state ?? "", author: actorJson(a.actor) };
+        }
+        return {
+          ...base,
+          createdAt: a.at,
+          actor: actorJson(a.actor),
+          ...(a.label === undefined ? {} : { label: { name: a.label } }),
+          ...(a.commit === undefined ? {} : { commit: { oid: a.commit } }),
+        };
+      });
+      process.stdout.write(
+        `${JSON.stringify({ data: { repository: { pullRequest: { timelineItems: { nodes } } } } })}\n`,
+      );
+      return;
+    }
     if (query.includes("LabeledEvent")) {
       const issue = findIssue(state, fields.get("number"));
       const nodes = (issue.labelEvents ?? []).slice(-100).map((event) => ({
@@ -569,8 +614,21 @@ function handle(statePath: string): void {
       }
     }
     const labels = pr.labels ?? [];
+    const at = new Date().toISOString();
+    const actor = state.viewer ?? "maintainer";
     state.pullRequests = (state.pullRequests ?? []).map((p) =>
-      p === pr ? { ...p, labels: [...labels, ...added.filter((l) => !labels.includes(l))] } : p,
+      p === pr
+        ? {
+            ...p,
+            labels: [...labels, ...added.filter((l) => !labels.includes(l))],
+            activity: [
+              ...(p.activity ?? []),
+              ...added
+                .filter((l) => !labels.includes(l))
+                .map((label) => ({ kind: "LabeledEvent" as const, actor, at, label })),
+            ],
+          }
+        : p,
     );
   } else if (group === "pr" && command === "comment") {
     const pr = findPullRequest(state, positional[0]);
@@ -617,6 +675,15 @@ function handle(statePath: string): void {
     pr.mergedHeadCommit = head;
     pr.mergedAt = new Date().toISOString();
     pr.closedAt = pr.mergedAt;
+    pr.activity = [
+      ...(pr.activity ?? []),
+      {
+        kind: "MergedEvent",
+        actor: state.viewer ?? "maintainer",
+        at: pr.mergedAt,
+        commit: commit.stdout,
+      },
+    ];
     // GitHub は、既定のブランチへのマージでだけ本文の Closes で Issue を閉じる
     if (pr.base === (state.defaultBranch ?? "main")) {
       for (const match of pr.body.matchAll(/Closes #(\d+)/g)) {
@@ -743,6 +810,12 @@ function handle(statePath: string): void {
         labels,
         url,
         createdAt: new Date().toISOString(),
+        activity: labels.map((label) => ({
+          kind: "LabeledEvent" as const,
+          actor: state.viewer ?? "maintainer",
+          at: new Date().toISOString(),
+          label,
+        })),
       },
     ];
     process.stdout.write(`${url}\n`);
