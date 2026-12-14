@@ -14,6 +14,7 @@ import { readyCommand } from "./ready.ts";
 import { rulesEntry } from "./rules.ts";
 import { retryCommand, runCommand } from "./run.ts";
 import { securityEntry } from "./security.ts";
+import { resumeCommand, stopCommand } from "./stop.ts";
 import {
   cacheDirFor,
   checkOwnVersion,
@@ -35,6 +36,8 @@ const HELP = `使い方: okloom <コマンド>
   ready          準備完了の条件（チェック・E2E・評価セット）を、プロジェクトごとに根拠つきで判定する
   run            Issue を取り込み、worktree で作業役を起動する（並べてよい Issue は同時に進める）
   retry <実行ID> 実行記録の Issue を、ベースの最新からやり直す
+  stop           緊急停止。okloom run と自動マージを次の区切りで止め、再開まで新しい作業を始めない
+  resume         緊急停止を解く
   clean          終わった実行と止まった採点の worktree を片付ける
   metrics        実行記録と GitHub から指標（結末・費用・リバート率・判断までの時間）を出す
   eval           評価セットの事例を GitHub を使わずに解かせ、点数とコストを出す
@@ -106,6 +109,12 @@ export function run(
   }
   if (first === "retry") {
     return retryCommand(args.slice(1), output);
+  }
+  if (first === "stop") {
+    return stopCommand(args.slice(1), output);
+  }
+  if (first === "resume") {
+    return resumeCommand(args.slice(1), output);
   }
   if (first === "clean") {
     return cleanCommand(args.slice(1), output);

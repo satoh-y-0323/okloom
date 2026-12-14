@@ -483,6 +483,7 @@ export async function securityFixCommand(
     strategy,
     incident: null,
     investigation: null,
+    stop: null,
     security: { ghsaId: advisory.ghsaId, fork: fork.fullName },
   });
   const finish = finishOf(log, base, worktree);

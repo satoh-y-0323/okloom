@@ -159,6 +159,18 @@ import {
 } from "./report.ts";
 import { stackNotesAtRef } from "./stack-pack.ts";
 import {
+  CHECKPOINT_LABELS,
+  createStopGuard,
+  formatStoppedIssueComment,
+  formatStopReason,
+  formatStopSignal,
+  STOP_EXIT_CODE,
+  type StopCheckpoint,
+  type StopGuard,
+  type StopRecord,
+  stopFileOf,
+} from "./stop.ts";
+import {
   chooseStrategy,
   effortOption,
   formatStrategy,
@@ -242,10 +254,14 @@ Issue 1 件あたりの費用と時間の上限（設定の budget。既定 $5�
 設定の modes で、①②③ と hook ごとに off・observe・enforce を選べる（既定は enforce）。observe の
 段は落ちても止めずに実行記録に残す。enforce でない段があれば、PR は自動マージせずに人に回す。
 PR の本文（と自動マージのコミット）には、検証の記録（Okloom-Verified-By などの行）を残す。
+緊急停止（okloom stop。手順は docs/emergency-stop.md）の合図があれば、Issue を取り込まずに終わる。
+動いている実行は次の区切り（setup・作業役・検証ゲート・評価役・PR の作成・自動マージの前）で止まり、
+worktree・ブランチ・PR を残して、Issue を取り込む前に戻す（自動マージを止めた PR は人に回す）。
 
 終了コード: 0 = PR を作った（マージした・人に回した PR を含む）、または取り込む Issue がない。
             1 = Issue を人に回した・戻した・隔離した、マージ後のベースブランチの検証で落ちた、
                 または失敗した。同時に進めたときは、1 件でも 1 なら 1
+            3 = 緊急停止の合図があったので、取り込まなかったか途中で止めた（1 に当たるものがなければ）
 
 オプション:
   --project <dir>  リポジトリのルートからのプロジェクトのディレクトリ（既定: いまのディレクトリ）
@@ -697,6 +713,15 @@ async function execute(
   });
 
   const github = new GitHub({ cwd: repoRoot, repo: options.repo, env });
+  // 緊急停止の合図があれば、Issue を取り込まずに終わる（decisions.md「M7 #227」）
+  const stopGuard = createStopGuard(stopFileOf(repoRoot), github, output);
+  const stopped = stopGuard("pick");
+  if (stopped !== null) {
+    output.stderr(
+      `okloom run: 緊急停止中なので、Issue を取り込みません。再開は okloom resume（docs/emergency-stop.md）\n${stopped.signals.map((signal) => `  - ${formatStopSignal(signal)}\n`).join("")}`,
+    );
+    return STOP_EXIT_CODE;
+  }
   const runsDir = runsDirOf(repoRoot);
   // 構成と effort（戦略セレクタ。docs/decisions.md「M5 #165」「M5 #167」）。過去の実行記録は、同じリポジトリの
   // okloom run の記録から集計する（この実行の run.json はまだない）
@@ -746,6 +771,7 @@ async function execute(
     stackNotes,
     github,
     timing,
+    stopGuard,
   };
   const [only] = chosen;
   if (chosen.length === 1 && only !== undefined) {
@@ -775,7 +801,12 @@ async function execute(
     const number = numbers[index] ?? 0;
     if (result.status === "fulfilled") {
       lines.push(formatIssueOutcome(number, result.value.record, result.value.exitCode));
-      if (result.value.exitCode !== 0) exitCode = 1;
+      // 緊急停止（3）は、人に回した・失敗した（1）がなければ 3
+      if (result.value.exitCode === STOP_EXIT_CODE) {
+        if (exitCode === 0) exitCode = STOP_EXIT_CODE;
+      } else if (result.value.exitCode !== 0) {
+        exitCode = 1;
+      }
       continue;
     }
     // 1 件のランナーの失敗で、ほかの Issue は止めない。終わってからまとめて出す
@@ -809,6 +840,8 @@ type SharedRun = {
   readonly timing: MergeTiming;
   /** 同時に動く検証ゲートの E2E の順番。並べないときは undefined */
   readonly e2eTurn?: E2eTurn | undefined;
+  /** 緊急停止の合図を区切りごとに読む（stop.ts。decisions.md「M7 #227」） */
+  readonly stopGuard: StopGuard;
 };
 
 /** Issue 1 件の実行の結果。record は実行記録を作る前に失敗したら null */
@@ -854,13 +887,17 @@ export function formatIssueOutcome(
               ? "PR をマージしましたが、マージ後のベースブランチの検証で落ちました"
               : merge.status === "needs_review"
                 ? "PR を作り、自動マージせずに人に回しました"
-                : "PR を作りました（人が自動マージを止めました）";
+                : record.stop !== null
+                  ? "PR を作りました（緊急停止で自動マージを止めました）"
+                  : "PR を作りました（人が自動マージを止めました）";
       return `Issue #${number}: ${what}: ${record.pullRequest ?? ""}${where}${tail}`;
     }
     case "needs_human":
       return `Issue #${number}: 人に回しました${where}${tail}`;
     case "returned":
       return `Issue #${number}: ${record.quarantined ? "隔離しました" : "取り込む前に戻しました"}${where}${tail}`;
+    case "stopped":
+      return `Issue #${number}: 緊急停止で止めました${where}${tail}`;
     default:
       return `Issue #${number}: 失敗しました（${record.reason ?? record.status}）${where}${tail}`;
   }
@@ -936,6 +973,7 @@ async function runIssue(
     strategy,
     incident: picked.incident,
     investigation: null,
+    stop: null,
   });
   // 時間は実行を始めたとき（run.json の startedAt）から数える（decisions.md M2 #55）
   const budget = new Budget(config.budget, Date.parse(log.record.startedAt));
@@ -986,6 +1024,27 @@ async function runIssue(
     return 1;
   };
 
+  /**
+   * 緊急停止の合図で止まった（decisions.md「M7 #227」）。worktree とブランチは残し、Issue は取り込む前に戻す。
+   * GitHub に書けなくても（合図を読めなかったのが GitHub の失敗のこともある）、記録は先に閉じる
+   */
+  const stopRun = (stop: StopRecord): number => {
+    finish("stopped", formatStopReason(stop), { stop });
+    try {
+      github.comment(issue.number, formatStoppedIssueComment({ runId, branch, stop }));
+      github.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
+    } catch (error) {
+      if (!(error instanceof GitHubError)) throw error;
+      output.stderr(
+        `okloom: Issue #${issue.number} に止めたことを書けませんでした。再開の前に ${LABEL_IN_PROGRESS} を外してください: ${error.message}\n`,
+      );
+    }
+    output.stderr(
+      `${formatStopReason(stop)}\nworktree とブランチ ${branch} は残しました。実行記録: ${runDir}\n`,
+    );
+    return STOP_EXIT_CODE;
+  };
+
   try {
     const investigation =
       picked.incident !== null && config.investigation !== null
@@ -1009,6 +1068,7 @@ async function runIssue(
       e2eTurn: shared.e2eTurn,
       incident: picked.incidentFields,
       investigation,
+      stop: { guard: shared.stopGuard, stopped: stopRun },
       outlet: {
         handOff,
         returnIssue,
@@ -1031,6 +1091,8 @@ async function runIssue(
             runDir,
             finish,
             handOff,
+            stopGuard: shared.stopGuard,
+            stopRun,
           }),
       },
     });
@@ -1248,7 +1310,18 @@ export type LoopContext = {
    * 報告の項目（incident）は渡さない
    */
   readonly security?: boolean;
+  /**
+   * 緊急停止（decisions.md「M7 #227」）。setup・各回の作業役・検証ゲート・評価役の前に guard で合図を読み、あれば
+   * stopped で止める。`okloom run` だけが渡し、採点とセキュリティ事案の修正では省く
+   */
+  readonly stop?: LoopStop;
   readonly outlet: Outlet;
+};
+
+/** 試行のループの緊急停止 */
+export type LoopStop = {
+  readonly guard: StopGuard;
+  readonly stopped: (stop: StopRecord) => number;
 };
 
 /** 調査キットで集めた記録と、作業役と評価役に読ませる置き場所 */
@@ -1294,6 +1367,16 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     if (limits !== null) log.update({ budget: { ...limits, exceeded } });
     return handOff(formatExceededHeadline(exceeded, status));
   };
+  /** 緊急停止の合図があれば止める（record で試行を記録してから）。なければ undefined */
+  const stopIfSignaled = (checkpoint: StopCheckpoint, record?: () => void): number | undefined => {
+    const stop = context.stop?.guard(checkpoint) ?? null;
+    if (stop === null || context.stop === undefined) return undefined;
+    record?.();
+    output.stdout(`緊急停止の合図があったので、${CHECKPOINT_LABELS[checkpoint]}で止めます\n`);
+    return context.stop.stopped(stop);
+  };
+  const beforeSetup = stopIfSignaled("setup");
+  if (beforeSetup !== undefined) return beforeSetup;
   // 作業役を起動する前に、設定の setup で依存を入れる。落ちたら作業役を起動せず、試行も使わずに環境の失敗として
   // 戻す（docs/decisions.md「M4 #152」）。やり直しの回は、前の回のゲートが同じ worktree で setup を動かしている
   const setupFailure = await runSetupBeforeWorker({
@@ -1305,6 +1388,8 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
   });
   if (setupFailure !== null) return returnIssue(setupFailure, baseCommit);
   for (let attempt = 1; ; attempt++) {
+    const stopBeforeWorker = stopIfSignaled("worker");
+    if (stopBeforeWorker !== undefined) return stopBeforeWorker;
     const beforeWorker = stopIfExceeded();
     if (beforeWorker !== undefined) return beforeWorker;
     const attemptStartedAt = new Date();
@@ -1498,6 +1583,11 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
           feedback,
         });
     };
+    const stopBeforeGate = stopIfSignaled(
+      "gate",
+      blocked(null, null, "緊急停止の合図があったので、検証ゲートを動かしませんでした。"),
+    );
+    if (stopBeforeGate !== undefined) return stopBeforeGate;
     const beforeGate = stopIfExceeded(
       blocked(null, null, "費用か時間の上限に達したので、検証ゲートを動かしませんでした。"),
     );
@@ -1552,6 +1642,11 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       let evaluation: EvaluationResult | null = null;
       let evaluatorSummary: AttemptRecord["evaluator"] = null;
       if (evaluatorMode !== "off") {
+        const stopBeforeEvaluator = stopIfSignaled(
+          "evaluator",
+          blocked(gateSummary, null, "緊急停止の合図があったので、評価役を起動しませんでした。"),
+        );
+        if (stopBeforeEvaluator !== undefined) return stopBeforeEvaluator;
         const beforeEvaluator = stopIfExceeded(
           blocked(gateSummary, null, "費用か時間の上限に達したので、評価役を起動しませんでした。"),
         );
@@ -1923,6 +2018,10 @@ type PullRequestContext = PassedResult & {
   readonly runDir: string;
   readonly finish: Finish;
   readonly handOff: (headline: string, pushed?: boolean) => number;
+  /** 緊急停止の合図を読む（decisions.md「M7 #227」） */
+  readonly stopGuard: StopGuard;
+  /** PR を作る前に止まったとき */
+  readonly stopRun: (stop: StopRecord) => number;
 };
 
 /** 合格したコミットの承認判定をし、push して PR を作り、取り込み中の印を外す。自動マージしてよければマージする */
@@ -1961,6 +2060,13 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   });
   writeFileSync(join(runDir, PR_BODY_FILE), body);
 
+  // 緊急停止：push して PR を作る前（decisions.md「M7 #227」）
+  const beforePullRequest = context.stopGuard("pull_request");
+  if (beforePullRequest !== null) {
+    output.stdout("緊急停止の合図があったので、PR を作らずに止めます\n");
+    return context.stopRun(beforePullRequest);
+  }
+
   let pushed = false;
   let pullRequest: string;
   try {
@@ -1987,6 +2093,8 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
 
   // 自動マージ（decisions.md M2 #57）。PR が開いている間は Issue を取り込み直さないので、印は先に外してよい
   let exitCode = 0;
+  /** 自動マージの途中で見つけた緊急停止 */
+  const found: { stop: StopRecord | null } = { stop: null };
   if (approval.autoMerge && context.merge) {
     const merge = await autoMerge({
       runId: summary.runId,
@@ -2010,9 +2118,19 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       output,
       timing: context.timing,
       e2eTurn: context.e2eTurn,
+      stop: () => {
+        found.stop = context.stopGuard("merge");
+        return found.stop === null ? null : formatStopReason(found.stop);
+      },
     });
     log.update({ merge });
     if (merge.status === "base_failed") exitCode = 1;
+    if (merge.status === "stopped" && found.stop !== null) {
+      // PR は人に回した（merge.ts）。実行は PR を作ったまま、止めたことを結末と一緒に残す
+      exitCode = STOP_EXIT_CODE;
+    } else {
+      found.stop = null;
+    }
     if (merge.mergeCommit !== null) {
       closeMergedIssue(github, output, {
         issue: summary.issue.number,
@@ -2025,7 +2143,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   } else if (approval.autoMerge) {
     output.stdout("--no-merge なので、自動マージしません\n");
   }
-  context.finish("pr_created", null);
+  context.finish("pr_created", null, found.stop === null ? {} : { stop: found.stop });
   output.stdout(`実行記録: ${runDir}\n`);
   return exitCode;
 }

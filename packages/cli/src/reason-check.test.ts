@@ -202,6 +202,7 @@ test("実行記録から試行ごとに読む：評価役が判定を返し、E2
     strategy: null,
     incident: null,
     investigation: null,
+    stop: null,
   };
   const parsed = parseRunRecord(record);
   assert.ok(parsed.ok, parsed.ok ? "" : parsed.reason);

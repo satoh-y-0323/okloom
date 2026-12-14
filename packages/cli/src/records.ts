@@ -35,6 +35,7 @@ import {
   type ReportRole,
   type ReportTarget,
 } from "./problem-report.ts";
+import { STOP_CHECKPOINTS, STOP_SOURCES, type StopRecord } from "./stop.ts";
 import {
   BODY_BASES,
   type HistorySummary,
@@ -61,6 +62,9 @@ export const PRE_TOOL_USE_HOOK_RECORD_FILE = "pre-tool-use-hook.jsonl";
  * failed：ランナー自身が途中で失敗した（git・gh の失敗など）。Issue の印は付いたままのことがある。
  * passed：評価セットの採点（`okloom eval`。M4 #116）で検証に合格し、承認判定まで済ませた。採点なので PR は作らない
  * （eval のある記録だけ）
+ * stopped：緊急停止の合図（stop.ts。M7 #227）で、PR を作る前の区切りで止まった。止めた人・時刻・区切りは stop。
+ * Issue は取り込む前に戻し、worktree とブランチは残す。PR を作った後に自動マージを止めたときは pr_created のまま
+ * で、stop と merge の status（stopped）に残す
  */
 export const RUN_STATUSES = [
   "running",
@@ -69,6 +73,7 @@ export const RUN_STATUSES = [
   "returned",
   "failed",
   "passed",
+  "stopped",
 ] as const;
 export type RunStatus = (typeof RUN_STATUSES)[number];
 
@@ -431,6 +436,12 @@ export type RunRecord = {
    * okloom/security/<GHSA ID>/<実行 ID>/ に置く。ほかの実行とこの項目を足す前の記録は null か省略
    */
   readonly security?: SecurityRunRef | null;
+  /**
+   * 緊急停止で止まったとき（stop.ts。M7 #227 で足した項目）の、止まった区切り・見つけた時刻・合図（止めた人・時刻・
+   * 理由）。status が stopped か、自動マージを止めた pr_created の実行だけが持つ。それ以外とこの項目を足す前の
+   * 記録は null（読むときは、無ければ null とみなす）
+   */
+  readonly stop: StopRecord | null;
 };
 
 /** run.json に残すセキュリティ事案の修正の印 */
@@ -804,6 +815,27 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
   };
 }
 
+function stopOf(value: unknown, path: string): StopRecord {
+  const s = objectAt(value, path);
+  const signals = arrayAt(s, "signals", path).map((item, i) => {
+    const sp = `${path}.signals[${i}]`;
+    const o = objectAt(item, sp);
+    return {
+      source: oneOf(o, "source", sp, STOP_SOURCES),
+      by: nullableStringAt(o, "by", sp),
+      at: nullableStringAt(o, "at", sp),
+      reason: nullableStringAt(o, "reason", sp),
+      issue: nullableStringAt(o, "issue", sp),
+    };
+  });
+  if (signals.length === 0) throw new ShapeError(`${path}.signals が空です`);
+  return {
+    checkpoint: oneOf(s, "checkpoint", path, STOP_CHECKPOINTS),
+    detectedAt: timeAt(s, "detectedAt", path),
+    signals,
+  };
+}
+
 function environmentFailureOf(value: unknown, path: string): EnvironmentFailureRecord {
   const e = objectAt(value, path);
   return {
@@ -1142,6 +1174,7 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         r.investigation === undefined || r.investigation === null
           ? null
           : investigationOf(r.investigation, `${p}.investigation`),
+      stop: r.stop === undefined || r.stop === null ? null : stopOf(r.stop, `${p}.stop`),
     };
     if (
       record.approval !== null &&
@@ -1204,6 +1237,26 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         ok: false,
         reason:
           "run.json の security（セキュリティ事案の修正）なのに、eval があるか issue.number が 0 ではありません",
+      };
+    }
+    if (
+      (record.status === "stopped") !== (record.stop !== null) &&
+      record.status !== "pr_created"
+    ) {
+      return {
+        ok: false,
+        reason: `run.json の status（${record.status}）と stop が合いません`,
+      };
+    }
+    if (
+      record.status === "pr_created" &&
+      record.stop !== null &&
+      record.merge?.status !== "stopped"
+    ) {
+      return {
+        ok: false,
+        reason:
+          "run.json の stop があるのに、PR を作った実行の merge.status が stopped ではありません",
       };
     }
     if (record.status === "pr_created" && record.pullRequest === null) {

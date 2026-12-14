@@ -344,6 +344,12 @@ export function summarizeGate(dir: string, gate: GateResult): GateSummary {
 
 export type AutoMergeOptions = {
   readonly runId: string;
+  /**
+   * 緊急停止の合図を読む（stop.ts。decisions.md「M7 #227」）。止まっていれば理由、そうでなければ null。各巡の前・
+   * CI を待つたび・マージの直前に呼ぶ。止まっていれば、マージせずに PR に okloom:needs-review を付けて人に回す
+   * （結末は stopped）。省略時は読まない
+   */
+  readonly stop?: () => string | null;
   readonly repoRoot: string;
   /** Okloom の worktree。取り込みと検証はここで行う */
   readonly worktree: string;
@@ -469,12 +475,41 @@ async function mergeRounds(
   };
   const fail = (outcome: MergeRoundOutcome, base: string, commit: string | null) =>
     record({ base, commit, gate: null, approval: null, outcome });
+  /** 緊急停止の合図があれば、マージせずに PR を人に回す。なければ null */
+  const stopIfSignaled = (
+    base: string,
+    commit: string | null,
+    gate: GateSummary | null,
+    approval: ApprovalDecision | null,
+  ): MergeRecord | null => {
+    const reason = options.stop?.() ?? null;
+    if (reason === null) return null;
+    record({ base, commit, gate, approval, outcome: "stopped" });
+    output.stdout(`緊急停止の合図があったので、自動マージを止めて PR を人に回します\n`);
+    try {
+      github.addPullRequestLabels(pullRequest, [LABEL_NEEDS_REVIEW]);
+      github.commentPullRequest(
+        pullRequest,
+        [
+          `Okloom は緊急停止の合図を見つけたので、この PR の自動マージを止めました（実行 ID \`${options.runId}\`）。`,
+          "",
+          "再開しても、Okloom はこの PR を自動ではマージしません。中身を確かめて、人がマージするか閉じてください。",
+        ].join("\n"),
+      );
+    } catch (error) {
+      if (!(error instanceof GitHubError)) throw error;
+      output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${error.message}\n`);
+    }
+    return done("stopped", reason, { lockWaitMs });
+  };
 
   for (let round = 1; round <= MAX_MERGE_ROUNDS; round++) {
     let base = "";
     let commit: string | null = null;
     let gateSummary: GateSummary | null = null;
     let approval: ApprovalDecision | null = null;
+    const beforeRound = stopIfSignaled("", null, null, null);
+    if (beforeRound !== null) return beforeRound;
     try {
       // 2. 最新のベースを取り込み、①② をもう一度回す
       git(["fetch", "--quiet", REMOTE, options.baseBranch], options.repoRoot);
@@ -588,6 +623,8 @@ async function mergeRounds(
       const pushedAt = Date.now();
       let lastWait = "";
       for (;;) {
+        const waiting = stopIfSignaled(base, commit, gateSummary, approval);
+        if (waiting !== null) return waiting;
         const view = github.viewPullRequest(pullRequest);
         const step = nextMergeStep(view, {
           headCommit: commit,
@@ -644,6 +681,8 @@ async function mergeRounds(
               lockWaitMs,
             );
           }
+          const beforeMerge = stopIfSignaled(base, commit, gateSummary, approval);
+          if (beforeMerge !== null) return beforeMerge;
           // 5. マージする（PR の head が判定したコミットでなければ GitHub が断る）
           github.mergePullRequest(pullRequest, {
             headCommit: commit,

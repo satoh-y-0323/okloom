@@ -94,6 +94,7 @@ function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
     strategy: null,
     incident: null,
     investigation: null,
+    stop: null,
     ...change,
   };
 }
@@ -341,6 +342,41 @@ test("障害の Issue の報告の項目（incident.fields）を読む。足す�
   const broken = { ...fields, what: 1 };
   assert.equal(
     parseRunRecord({ ...runRecord("r"), incident: { ...incident, fields: broken } }).ok,
+    false,
+  );
+});
+
+test("緊急停止（stop）を読む。status の stopped と、自動マージを止めた pr_created だけが持つ（M7 #227）", () => {
+  const stop = {
+    checkpoint: "gate",
+    detectedAt: "2026-12-14T00:00:00.000Z",
+    signals: [
+      {
+        source: "github",
+        by: "maintainer",
+        at: "2026-12-14T00:00:00Z",
+        reason: "止める",
+        issue: "https://github.com/o/r/issues/9",
+      },
+    ],
+  } as const;
+  const stopped = { ...runRecord("r"), status: "stopped" as const, reason: "止めた", stop };
+  assert.deepEqual(parseRunRecord(JSON.parse(JSON.stringify(stopped))), {
+    ok: true,
+    value: stopped,
+  });
+  // 足す前の記録は null として読む
+  const { stop: _stop, ...old } = runRecord("r");
+  const parsed = parseRunRecord(old);
+  assert.equal(parsed.ok && parsed.value.stop, null);
+  // stopped なのに stop がない・ほかの結末に stop がある・合図が空・知らない区切りは崩れた記録
+  assert.equal(parseRunRecord({ ...stopped, stop: null }).ok, false);
+  assert.equal(parseRunRecord({ ...runRecord("r"), status: "needs_human", stop }).ok, false);
+  assert.equal(parseRunRecord({ ...stopped, stop: { ...stop, signals: [] } }).ok, false);
+  assert.equal(parseRunRecord({ ...stopped, stop: { ...stop, checkpoint: "lunch" } }).ok, false);
+  // PR を作った実行は、自動マージを止めた（merge.status が stopped）ときだけ stop を持てる
+  assert.equal(
+    parseRunRecord({ ...runRecord("r"), stop: { ...stop, checkpoint: "merge" } }).ok,
     false,
   );
 });

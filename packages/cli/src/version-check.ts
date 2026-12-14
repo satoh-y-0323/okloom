@@ -331,6 +331,11 @@ export function commandAccess(args: readonly string[]): Access {
     case "metrics":
     case "failures":
       return "read";
+    // 緊急停止は止める合図を置くだけで、脆弱性のある版でも止められるようにする（M7 #227）。再開は書き換える側
+    case "stop":
+      return "read";
+    case "resume":
+      return "write";
     case "rules":
       return rest[0] === "check" || !has("--run") ? "read" : "write";
     case "misses":

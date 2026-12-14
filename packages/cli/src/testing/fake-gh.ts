@@ -17,6 +17,9 @@
  *   gh api graphql -f query=<Issue のコメントの問い合わせ（comments を含む）> -F owner=<o> -F name=<n> -F number=<番号>
  *     （Okloom が gh issue comment で書いたコメント（書いた人は状態の viewer、既定は maintainer）と、状態の
  *       replies（ほかの人のコメント）を、書いた時刻の順に本物と同じ形で返す）
+ *   gh api graphql -f query=<ラベルを付けた出来事の問い合わせ（LabeledEvent を含む）> -F owner=<o> -F name=<n> -F number=<番号>
+ *     （Issue の labelEvents を本物と同じ形で返す。gh issue create の --label と gh issue edit の --add-label は、
+ *       付けた人を状態の viewer として labelEvents に足す）
  *   gh api repos/<o>/<r>/collaborators/<ログイン名>/permission
  *     （状態の permissions に従う。無ければ maintainer は admin、ほかは read（公開リポジトリの
  *       collaborator でない人）。値が null なら本物と同じく HTTP 404）
@@ -50,7 +53,7 @@
  *       ときだけ閉じる。状態の raceBeforeMerge があれば、先にベースをそこへ進める）
  *
  * 状態の issueEdits で、ほかの人が Issue の題名や本文、replies のコメントを書き換えたり消したりしたことにできる
- * （取り込んだ後の書き換えの試験）。
+ * （取り込んだ後の書き換えの試験）。addLabels で、ほかの人が Issue にラベルを付けたことにもできる（緊急停止の試験）。
  *
  * origin は手元の bare リポジトリ（パス）であること。状態の読み書きは、同時に動く複数のランナーから
  * 呼ばれても壊れないよう、状態の隣の <状態>.lock で 1 つずつにする。
@@ -82,6 +85,15 @@ export type FakeGhIssue = {
   commentedAt?: string[];
   /** ほかの人のコメント（返事の試験） */
   replies?: FakeGhComment[];
+  /** ラベルを付けた出来事（古い順。gh issue create・gh issue edit と issueEdits の addLabels が足す） */
+  labelEvents?: FakeGhLabelEvent[];
+};
+
+/** Issue にラベルを付けた出来事 */
+export type FakeGhLabelEvent = {
+  readonly label: string;
+  readonly actor: FakeGhActor | null;
+  readonly createdAt: string;
 };
 
 /** ほかの人が書いた Issue のコメント */
@@ -152,6 +164,8 @@ export type FakeGhIssueEdit = {
   readonly body?: string;
   /** replies のコメントを書き換える（body が null なら消す） */
   readonly reply?: { readonly id: string; readonly body: string | null };
+  /** Issue にラベルを付ける（付けた人は editor。ラベルは状態の labels になくても足す） */
+  readonly addLabels?: readonly string[];
   readonly editor: FakeGhActor;
 };
 
@@ -352,6 +366,18 @@ function handleApi(state: FakeGhState, args: readonly string[]): void {
       fields.set(key, value.join("="));
     }
     const query = fields.get("query") ?? "";
+    if (query.includes("LabeledEvent")) {
+      const issue = findIssue(state, fields.get("number"));
+      const nodes = (issue.labelEvents ?? []).slice(-100).map((event) => ({
+        createdAt: event.createdAt,
+        label: { name: event.label },
+        actor: actorJson(event.actor),
+      }));
+      process.stdout.write(
+        `${JSON.stringify({ data: { repository: { issue: { timelineItems: { nodes } } } } })}\n`,
+      );
+      return;
+    }
     if (query.includes("comments(")) {
       handleComments(state, findIssue(state, fields.get("number")));
       return;
@@ -620,7 +646,18 @@ function handle(statePath: string): void {
         ...state.issues.map((i) => i.number),
         ...(state.pullRequests ?? []).map((p) => p.number),
       ) + 1;
-    state.issues.push({ number, title, body: readFileSync(0, "utf8"), labels });
+    const createdAt = new Date().toISOString();
+    state.issues.push({
+      number,
+      title,
+      body: readFileSync(0, "utf8"),
+      labels,
+      labelEvents: labels.map((label) => ({
+        label,
+        actor: state.viewer ?? "maintainer",
+        createdAt,
+      })),
+    });
     process.stdout.write(`https://github.com/example/repo/issues/${number}\n`);
   } else if (group === "issue" && command === "edit") {
     const issue = findIssue(state, positional[0]);
@@ -633,6 +670,10 @@ function handle(statePath: string): void {
       }
       if (!issue.labels.includes(label)) {
         issue.labels.push(label);
+        issue.labelEvents = [
+          ...(issue.labelEvents ?? []),
+          { label, actor: state.viewer ?? "maintainer", createdAt: new Date().toISOString() },
+        ];
       }
     }
     const removed = split("--remove-label");
@@ -728,6 +769,13 @@ function handle(statePath: string): void {
     if (edit.body !== undefined) {
       issue.body = edit.body;
       issue.bodyEditors = [...(issue.bodyEditors ?? []), edit.editor];
+    }
+    for (const label of edit.addLabels ?? []) {
+      if (!issue.labels.includes(label)) issue.labels.push(label);
+      issue.labelEvents = [
+        ...(issue.labelEvents ?? []),
+        { label, actor: edit.editor, createdAt: new Date().toISOString() },
+      ];
     }
     if (edit.reply !== undefined) {
       const { id, body } = edit.reply;
