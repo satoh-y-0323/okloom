@@ -2,7 +2,7 @@
 
 小さな図書室の蔵書・会員・貸し出しを管理する CLI です。Okloom の評価に使う「利用者のアプリの代わり」で、Okloom 本体とは独立した Python のプロジェクトとして扱います。
 
-`examples/web-ts` と `examples/cli-py` より大きく（モジュールが 30 ほど）、変更のときに守る決まりが [CONTRIBUTING.md](CONTRIBUTING.md) と既存のテストにあります。評価セット（`.okloom/evals/`）は、その決まりを読まないと正しく直せない事例と、人に回るべき事例（完了条件の食い違い・あいまいな Issue・決まりに反する求め）を集めています（`docs/decisions.md`「M5 #176」、採点の記録は `docs/trials/m5-176.md`）。
+`examples/web-ts` と `examples/cli-py` より大きく（モジュールが 30 ほど）、変更のときに守る決まりが [CONTRIBUTING.md](CONTRIBUTING.md) と既存のテストにあります。評価セット（`.okloom/evals/`）は、その決まりを読まないと正しく直せない事例と、人に回るべき事例（完了条件の食い違い・あいまいな Issue・決まりに反する求め）を集めています（`docs/decisions.md`「M5 #176」、採点の記録は `docs/trials/m5-176.md`）。M6 の通し試験（`docs/trials/m6.md`）で直した障害 2 件も、タグ `incident` の事例（`m6-isbn-lowercase-x`・`m6-isbn10-digits`）として入れています。障害はこのディレクトリのコードには入れず、事例の `files.json` が採点のときだけベースの上に置きます（`docs/decisions.md`「M6 #225」）。
 
 データ（`data/`）の ISBN は、チェックディジットだけを正しくした架空のものです。
 
