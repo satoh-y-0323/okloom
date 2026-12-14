@@ -361,6 +361,7 @@ test("操作を、書き換える操作と読むだけの操作に分ける", ()
     ["init", "--project-layer", "--run"],
     ["rules", "--run"],
     ["misses", "--run"],
+    ["incident-cases", "--run"],
     ["something-new"],
   ];
   const read = [
@@ -383,6 +384,7 @@ test("操作を、書き換える操作と読むだけの操作に分ける", ()
     ["rules"],
     ["rules", "check"],
     ["misses"],
+    ["incident-cases"],
   ];
   for (const args of write) assert.equal(commandAccess(args), "write", args.join(" "));
   for (const args of read) assert.equal(commandAccess(args), "read", args.join(" "));

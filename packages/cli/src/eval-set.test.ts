@@ -12,6 +12,7 @@ import {
   evalSetSummary,
   fixtureProblems,
   gitCommitExists,
+  isIncidentCase,
   parseEvalCase,
   readEvalSet,
 } from "./eval-set.ts";
@@ -322,4 +323,49 @@ test("前準備のファイル（files.json）：形を確かめ、事例のデ�
   const withFile = set.cases.find((c) => c.id === "with-file")?.case;
   assert.deepEqual(withFile?.files, [{ from: "fixtures/env.fake", to: ".env" }]);
   assert.equal(withFile?.dir, join(project, ...EVAL_DIR.split("/"), "with-file"));
+});
+
+test("command の check の files：採点のときだけ置くファイルの形を確かめ、事例のディレクトリにあるかも確かめる（M6 #203）", () => {
+  const withFiles = (files: unknown): Record<string, unknown> => ({
+    ...valid(),
+    checks: [{ kind: "command", command: "node check.mjs", exitCode: 0, files }],
+  });
+  assert.deepEqual(
+    parseEvalCase("a", withFiles([{ from: "repro/t.mjs.txt", to: "tests/t.mjs" }]), "本文")
+      .problems,
+    [],
+  );
+  assert.deepEqual(parseEvalCase("a", withFiles([]), "本文").problems, [
+    "checks[0].files: 1 つ以上のファイルの配列にしてください（なければ項目ごと書かない）",
+  ]);
+  assert.deepEqual(
+    parseEvalCase("a", withFiles([{ from: "../x", to: ".git/x" }]), "本文").problems,
+    [
+      "checks[0].files[0].from: 事例のディレクトリの中の相対パスにしてください",
+      "checks[0].files[0].to: .git/ の中には置けません",
+    ],
+  );
+
+  const project = join(workDir, "check-files");
+  const caseDir = join(project, EVAL_DIR, "incident-1");
+  mkdirSync(caseDir, { recursive: true });
+  writeFileSync(
+    join(caseDir, "case.json"),
+    JSON.stringify(withFiles([{ from: "repro/t.mjs.txt", to: "tests/t.mjs" }])),
+  );
+  writeFileSync(join(caseDir, "issue.md"), "本文\n");
+  assert.deepEqual(readEvalSet(project, always).cases[0]?.problems, [
+    "checks[0].files: repro/t.mjs.txt がありません",
+  ]);
+  mkdirSync(join(caseDir, "repro"));
+  writeFileSync(join(caseDir, "repro", "t.mjs.txt"), "test\n");
+  const read = readEvalSet(project, always).cases[0];
+  assert.deepEqual(read?.problems, []);
+  // 置くファイルを読むために、事例のディレクトリを付ける
+  assert.equal(read?.case?.dir, caseDir);
+});
+
+test("障害の事例は tags の incident で見分ける（M6 #203）", () => {
+  assert.equal(isIncidentCase({ tags: ["incident"] }), true);
+  assert.equal(isIncidentCase({ tags: ["trial-m1"] }), false);
 });

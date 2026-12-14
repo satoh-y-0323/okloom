@@ -334,6 +334,7 @@ export function commandAccess(args: readonly string[]): Access {
     case "rules":
       return rest[0] === "check" || !has("--run") ? "read" : "write";
     case "misses":
+    case "incident-cases":
       return has("--run") ? "write" : "read";
     case "clean":
       return has("--dry-run") ? "read" : "write";

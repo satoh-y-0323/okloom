@@ -27,6 +27,7 @@ import {
   type ModeTarget,
   type VerificationModes,
 } from "./config.ts";
+import { INCIDENT_FIELD_IDS, type IncidentFields } from "./incident.ts";
 import { INVESTIGATION_STATUSES, type InvestigationRecord } from "./investigation.ts";
 import {
   REPORT_ROLES,
@@ -438,6 +439,12 @@ export type IncidentRecord = {
    * 書き換えられたか消されたら、承認判定で人に回す。答えを使わなかったときと、記録の前の run.json では空
    */
   readonly answers: readonly { readonly id: string; readonly digest: string }[];
+  /**
+   * 取り込んだ時点の報告の項目（incident.ts の INCIDENT_FIELDS。答えで埋めたものを含む。decisions.md「M6 #203」）。
+   * 直した障害を評価セットの事例にする（incident-cases.ts）ときの issue.md の正本。必須項目がそろう前に人に回した
+   * 実行と、記録の前の run.json では null
+   */
+  readonly fields?: IncidentFields | null;
 };
 
 /** 評価セットの採点の 1 回（eval.ts） */
@@ -923,7 +930,21 @@ function incidentOf(value: unknown, path: string): IncidentRecord {
               digest: stringAt(a, "digest", `${path}.answers[${i}]`),
             };
           }),
+    fields:
+      o.fields === undefined || o.fields === null
+        ? null
+        : incidentFieldsOf(o.fields, `${path}.fields`),
   };
+}
+
+function incidentFieldsOf(value: unknown, path: string): IncidentFields {
+  const o = objectAt(value, path);
+  return Object.fromEntries(
+    INCIDENT_FIELD_IDS.map((id) => {
+      if (typeof o[id] !== "string") throw new ShapeError(`${path}.${id} が文字列ではありません`);
+      return [id, o[id]];
+    }),
+  ) as IncidentFields;
 }
 
 function investigationOf(value: unknown, path: string): InvestigationRecord {

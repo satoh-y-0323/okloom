@@ -5,6 +5,7 @@ import { compareCommand } from "./compare.ts";
 import { evalCommand } from "./eval.ts";
 import { failuresCommand } from "./failures.ts";
 import { impossibleCommand } from "./impossible.ts";
+import { incidentCasesEntry } from "./incident-cases.ts";
 import { initCommand } from "./init.ts";
 import { metricsCommand } from "./metrics.ts";
 import { missesEntry } from "./misses.ts";
@@ -41,6 +42,7 @@ const HELP = `使い方: okloom <コマンド>
   impossible     採点で解けなかった事例を .okloom/IMPOSSIBLE.md に記録し、解けるようになったら示す
   rules          自然言語のルールを、チェック・hook とスキルに振り分けた案を PR にする（rules check で動かす）
   misses         見落とし（リバート・人の修正）から、2 件以上の PR で起きて反証に耐えたルールの案を PR にする
+  incident-cases 直した障害（マージした障害の Issue の PR）を、評価セットの事例にする PR を作る
 
 各コマンドの説明は okloom <コマンド> --help で表示する。
 
@@ -126,6 +128,9 @@ export function run(
   }
   if (first === "misses") {
     return missesEntry(args.slice(1), output);
+  }
+  if (first === "incident-cases") {
+    return incidentCasesEntry(args.slice(1), output);
   }
   output.stderr(`okloom: 不明なコマンドです: ${first}\n\n${HELP}`);
   return 1;
