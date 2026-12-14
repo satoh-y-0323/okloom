@@ -263,7 +263,7 @@ export function runStopHook(input: unknown, options: RunStopHookOptions): StopHo
     const worker = workerEnvOf(options.env);
     runId = worker?.runId ?? "";
     parsed = parseInput(input);
-    stateDir = stateDirOf(parsed.cwd, runId, worker?.evalId ?? null);
+    stateDir = stateDirOf(parsed.cwd, runId, worker?.evalId ?? null, worker?.securityId ?? null);
     mkdirSync(stateDir, { recursive: true });
   } catch (error) {
     // 記録する場所もわからない。止めずに、理由を利用者に見せる。

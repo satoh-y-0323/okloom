@@ -425,6 +425,19 @@ export type RunRecord = {
    * この項目を足す前の記録は null（読むときは、無ければ null とみなす）
    */
   readonly investigation: InvestigationRecord | null;
+  /**
+   * セキュリティ事案の修正（`okloom security --fix`。security-fix.ts。M6 #218 で足した項目）なら、アドバイザリーの
+   * GHSA ID と一時的な非公開フォーク。Issue を持たないので、issue の number は 0・url は空。記録は okloom/runs ではなく
+   * okloom/security/<GHSA ID>/<実行 ID>/ に置く。ほかの実行とこの項目を足す前の記録は null か省略
+   */
+  readonly security?: SecurityRunRef | null;
+};
+
+/** run.json に残すセキュリティ事案の修正の印 */
+export type SecurityRunRef = {
+  readonly ghsaId: string;
+  /** 一時的な非公開フォーク（`OWNER/REPO`） */
+  readonly fork: string;
 };
 
 /** run.json に残す障害の Issue の印と重大度 */
@@ -1066,7 +1079,10 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
           issue,
           "number",
           `${p}.issue`,
-          r.eval === undefined || r.eval === null ? 1 : 0,
+          (r.eval === undefined || r.eval === null) &&
+            (r.security === undefined || r.security === null)
+            ? 1
+            : 0,
         ),
         title: stringAt(issue, "title", `${p}.issue`),
         url: stringAt(issue, "url", `${p}.issue`),
@@ -1113,6 +1129,15 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         r.incident === undefined || r.incident === null
           ? null
           : incidentOf(r.incident, `${p}.incident`),
+      // 無ければ省く（セキュリティ事案の修正の記録だけが持つ）
+      ...(r.security === undefined || r.security === null
+        ? {}
+        : {
+            security: {
+              ghsaId: stringAt(objectAt(r.security, `${p}.security`), "ghsaId", `${p}.security`),
+              fork: stringAt(objectAt(r.security, `${p}.security`), "fork", `${p}.security`),
+            },
+          }),
       investigation:
         r.investigation === undefined || r.investigation === null
           ? null
@@ -1172,6 +1197,13 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
       return {
         ok: false,
         reason: "run.json の eval（採点の実行）なのに、issue.number が 0 ではありません",
+      };
+    }
+    if (record.security != null && (record.eval !== null || record.issue.number !== 0)) {
+      return {
+        ok: false,
+        reason:
+          "run.json の security（セキュリティ事案の修正）なのに、eval があるか issue.number が 0 ではありません",
       };
     }
     if (record.status === "pr_created" && record.pullRequest === null) {

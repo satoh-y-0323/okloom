@@ -47,6 +47,8 @@ export type ClaudeOptions = {
   readonly effort?: Effort;
   /** 使える組み込みのツールを絞る（`--tools`）。エージェント定義の `tools` とは別に、起動の側で絞る */
   readonly tools?: readonly string[];
+  /** 使わせない組み込みのツール（`--disallowedTools`）。例：セキュリティ事案の修正で ["WebFetch", "WebSearch"] */
+  readonly disallowedTools?: readonly string[];
   /** 読み取りを許す追加のディレクトリ（`--add-dir`） */
   readonly addDirs?: readonly string[];
   /** 最後の応答の形（`--json-schema`）。結果は `ClaudeOutput.structuredOutput` に入る */
@@ -202,6 +204,9 @@ export function buildArgs(options: ClaudeOptions): string[] {
   }
   if (options.tools !== undefined) {
     args.push("--tools", options.tools.join(","));
+  }
+  if (options.disallowedTools !== undefined && options.disallowedTools.length > 0) {
+    args.push("--disallowedTools", options.disallowedTools.join(","));
   }
   for (const dir of options.addDirs ?? []) {
     args.push("--add-dir", dir);

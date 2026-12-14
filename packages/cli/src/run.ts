@@ -196,6 +196,11 @@ export const WORKER_AGENT = "okloom:worker";
  * 通し、外への編集は確認が要る（`-p` では断られる）ので、ここには入れない
  */
 export const WORKER_ALLOWED_TOOLS: readonly string[] = ["Bash", "WebFetch", "WebSearch"];
+/**
+ * セキュリティ事案の修正（security-fix.ts）で作業役に使わせない道具。検索の言葉や読みに行く URL から、事案の中身が
+ * 外に出るため（decisions.md「M6 #218」）
+ */
+export const SECURITY_DISALLOWED_TOOLS: readonly string[] = ["WebFetch", "WebSearch"];
 export const WORKER_TIMEOUT_MS = 60 * 60 * 1000;
 const REMOTE = "origin";
 /** 実行記録に残す PR の本文 */
@@ -1237,6 +1242,12 @@ export type LoopContext = {
    * `--add-dir` で読ませる。集めなかったときは null か省略
    */
   readonly investigation?: LoopInvestigation | null;
+  /**
+   * セキュリティ事案の修正（`okloom security --fix`。decisions.md「M6 #218」）なら true。障害の Issue と同じく、作業役に
+   * 再現テストを先に作らせて検証ゲートで確かめ、作業役に Web の道具（SECURITY_DISALLOWED_TOOLS）を使わせない。
+   * 報告の項目（incident）は渡さない
+   */
+  readonly security?: boolean;
   readonly outlet: Outlet;
 };
 
@@ -1259,6 +1270,9 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
   const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
   const failures: PreviousFailure[] = [];
   const investigation = context.investigation ?? null;
+  const security = context.security === true;
+  // 再現テストを先に作らせて確かめるか（障害の Issue とセキュリティ事案の修正。decisions.md「M6 #200」「M6 #218」）
+  const reproduction = context.incident !== null || security;
   const investigationSection = (role: "worker" | "evaluator"): string | undefined =>
     investigation === null
       ? undefined
@@ -1327,8 +1341,8 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
         protectedPaths: config.protectedPaths,
         baselineJudged,
         e2eTests: e2eJudged ? config.e2e.tests : [],
-        reproductionTests:
-          context.incident !== null ? reproductionTestPaths(config, e2eJudged) : null,
+        reproductionTests: reproduction ? reproductionTestPaths(config, e2eJudged) : null,
+        reproductionKind: security ? "security" : "incident",
         previousFailures: failures,
         budget: formatBudgetSection(workerBudget, workerLimits),
         stackNotes: context.stackNotes,
@@ -1338,7 +1352,10 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       maxBudgetUsd: workerLimits.maxBudgetUsd,
       ...effortOption(context.strategy.worker),
       agent: WORKER_AGENT,
-      allowedTools: WORKER_ALLOWED_TOOLS,
+      allowedTools: security
+        ? WORKER_ALLOWED_TOOLS.filter((tool) => !SECURITY_DISALLOWED_TOOLS.includes(tool))
+        : WORKER_ALLOWED_TOOLS,
+      ...(security ? { disallowedTools: SECURITY_DISALLOWED_TOOLS } : {}),
       // 最後の応答の形（何を変えたかと、Okloom 自身の問題の報告。decisions.md M2 #60）
       jsonSchema: WORKER_OUTPUT_SCHEMA,
       permissionMode: "acceptEdits",
@@ -1497,7 +1514,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       baselineChanges: baselineJudged ? "allow" : "fail",
       e2eTestChanges: e2eJudged ? "allow" : "fail",
       e2eTurn: context.e2eTurn,
-      reproduction: context.incident !== null,
+      reproduction,
     });
     const gateSummary = summarizeGate(gateDir, gate);
     if (gate.e2eRetry !== null) {

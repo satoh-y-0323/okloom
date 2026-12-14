@@ -8,8 +8,9 @@
 // - OKLOOM_EVAL_ID：評価セットの採点（`okloom eval`）の ID。採点のときだけ渡し、記録を採点の置き場所に書く
 // - OKLOOM_EVALUATOR_RUN_ID：評価役として起動したときの実行の ID（OKLOOM_RUN_ID の代わり）。PreToolUse hook は、
 //   秘密らしいファイルの読み取りだけを判定する（docs/decisions.md「M5 #179」）。Stop hook は動かない
-// - OKLOOM_SECURITY_ID：セキュリティ事案の手順の下書き（`okloom security`）の ID（アドバイザリーの GHSA ID）。
-//   OKLOOM_EVALUATOR_RUN_ID と一緒に渡し、記録を okloom/security/<ID>/<実行 ID>/ に書く（docs/decisions.md「M6 #205」）
+// - OKLOOM_SECURITY_ID：セキュリティ事案（`okloom security`）の ID（アドバイザリーの GHSA ID）。手順の下書きでは
+//   OKLOOM_EVALUATOR_RUN_ID と、修正（`--fix`）では作業役の OKLOOM_RUN_ID・評価役の OKLOOM_EVALUATOR_RUN_ID と一緒に渡し、
+//   記録を okloom/security/<ID>/<実行 ID>/ に書く（docs/decisions.md「M6 #205」「M6 #218」）
 
 import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync } from "node:fs";
@@ -23,6 +24,8 @@ export type WorkerEnv = {
   readonly projectDir: string;
   /** 評価セットの採点（`okloom eval`）の ID。採点でなければ null */
   readonly evalId: string | null;
+  /** セキュリティ事案（OKLOOM_SECURITY_ID）の ID。なければ null */
+  readonly securityId: string | null;
 };
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -43,19 +46,22 @@ export function workerEnvOf(env: Env): WorkerEnv | undefined {
   if (evalId !== "" && !isSafeId(evalId)) {
     throw new Error(`環境変数 OKLOOM_EVAL_ID が不正です: ${evalId}`);
   }
+  const securityId = env.OKLOOM_SECURITY_ID ?? "";
+  if (securityId !== "" && !isSafeId(securityId)) {
+    throw new Error(`環境変数 OKLOOM_SECURITY_ID が不正です: ${securityId}`);
+  }
   return {
     runId,
     baseCommit: env.OKLOOM_BASE_COMMIT ?? "",
     projectDir: env.OKLOOM_PROJECT_DIR || ".",
     evalId: evalId === "" ? null : evalId,
+    securityId: securityId === "" ? null : securityId,
   };
 }
 
 export type GuardEnv = WorkerEnv & {
   /** worker：作業役（OKLOOM_RUN_ID）。evaluator：評価役（OKLOOM_EVALUATOR_RUN_ID） */
   readonly role: "worker" | "evaluator";
-  /** セキュリティ事案の手順の下書き（OKLOOM_SECURITY_ID）。評価役の役でだけ読む。なければ null */
-  readonly securityId: string | null;
 };
 
 /**
@@ -64,18 +70,12 @@ export type GuardEnv = WorkerEnv & {
  */
 export function guardEnvOf(env: Env): GuardEnv | undefined {
   const worker = workerEnvOf(env);
-  if (worker !== undefined) return { ...worker, role: "worker", securityId: null };
+  if (worker !== undefined) return { ...worker, role: "worker" };
   const runId = env.OKLOOM_EVALUATOR_RUN_ID ?? "";
   if (runId === "") return undefined;
   if (!isSafeId(runId)) throw new Error(`環境変数 OKLOOM_EVALUATOR_RUN_ID が不正です: ${runId}`);
-  const securityId = env.OKLOOM_SECURITY_ID ?? "";
-  if (securityId !== "" && !isSafeId(securityId)) {
-    throw new Error(`環境変数 OKLOOM_SECURITY_ID が不正です: ${securityId}`);
-  }
   const evaluator = workerEnvOf({ ...env, OKLOOM_RUN_ID: runId });
-  return evaluator === undefined
-    ? undefined
-    : { ...evaluator, role: "evaluator", securityId: securityId === "" ? null : securityId };
+  return evaluator === undefined ? undefined : { ...evaluator, role: "evaluator" };
 }
 
 /** PreToolUse hook が守る相手として起動されたか（OKLOOM_RUN_ID か OKLOOM_EVALUATOR_RUN_ID がある）。 */
@@ -98,8 +98,8 @@ export function git(cwd: string, args: readonly string[]): string {
  * 作業役からの書き込みは PreToolUse hook が止める（git の管理領域は常に保護する）。
  * 評価セットの採点（evalId がある）なら、採点の置き場所の okloom/evals/<採点 ID>/runs/<実行 ID>/ にする
  * （packages/cli/src/records.ts の evalRunsDirOf。decisions.md「M4 #116」）。指標の実行記録に混ざらない。
- * セキュリティ事案の手順の下書き（securityId がある）なら、okloom/security/<ID>/<実行 ID>/ にする
- * （packages/cli/src/security.ts の securityDirOf。decisions.md「M6 #205」）。
+ * セキュリティ事案（securityId がある。手順の下書きと修正）なら、okloom/security/<ID>/<実行 ID>/ にする
+ * （packages/cli/src/security.ts の securityDirOf。decisions.md「M6 #205」「M6 #218」）。
  */
 export function stateDirOf(
   cwd: string,

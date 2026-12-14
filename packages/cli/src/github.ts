@@ -80,6 +80,24 @@ export type GitHubOptions = {
    * セキュリティ事案の手順の下書き（security.ts）が、公開の場所に何も書かないことを決定論で守る（decisions.md「M6 #205」）
    */
   readonly readOnly?: boolean;
+  /**
+   * readOnly のときに、読むだけの gh に加えて `gh pr create` だけを許す。repo（`--repo`）が必ず要る。セキュリティ事案の
+   * 修正（security-fix.ts）が、アドバイザリーの一時的な非公開フォークの中にだけ PR を作るのに使う（decisions.md「M6 #218」）
+   */
+  readonly allowPullRequestCreate?: boolean;
+};
+
+/** gh pr create か（readOnly で allowPullRequestCreate のときに許す、ただ 1 つの書き込み） */
+export function isPullRequestCreateCall(args: readonly string[]): boolean {
+  return args[0] === "pr" && args[1] === "create";
+}
+
+/** gh api repos/<o>/<r> で読むリポジトリのうち、使う欄 */
+export type RepositoryInfo = {
+  readonly fullName: string;
+  readonly cloneUrl: string;
+  readonly defaultBranch: string;
+  readonly private: boolean;
 };
 
 /** gh api で書き込みを示す引数（メソッドの指定と、本文の欄） */
@@ -140,9 +158,16 @@ export class GitHub {
 
   #gh(args: readonly string[], input?: string, withRepo = true): string {
     if (this.#options.readOnly === true && !isReadOnlyGhCall(args)) {
-      throw new GitHubError(
-        `読むだけの gh しか使わない処理で、書き換えうる gh ${args.slice(0, 2).join(" ")} を止めました`,
-      );
+      const forkPullRequest =
+        this.#options.allowPullRequestCreate === true &&
+        this.#options.repo !== undefined &&
+        withRepo &&
+        isPullRequestCreateCall(args);
+      if (!forkPullRequest) {
+        throw new GitHubError(
+          `読むだけの gh しか使わない処理で、書き換えうる gh ${args.slice(0, 2).join(" ")} を止めました`,
+        );
+      }
     }
     const env: NodeJS.ProcessEnv = {
       ...(this.#options.env ?? process.env),
@@ -237,6 +262,45 @@ export class GitHub {
       false,
     );
     return this.#jsonOf(stdout, "gh api security-advisories");
+  }
+
+  /** 対象のリポジトリの `OWNER/REPO`（`gh repo view --json nameWithOwner`） */
+  nameWithOwner(): string {
+    const { owner, name } = this.#repository();
+    return `${owner}/${name}`;
+  }
+
+  /**
+   * リポジトリ 1 件（`gh api repos/<OWNER/REPO>`。読むだけ）。セキュリティ事案の修正が、一時的な非公開フォークの
+   * clone の URL・既定のブランチ・非公開かを読むのに使う
+   */
+  repositoryInfo(fullName: string): RepositoryInfo {
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(fullName)) {
+      throw new GitHubError(`リポジトリの名前が OWNER/REPO の形ではありません: ${fullName}`);
+    }
+    const raw = this.#jsonOf(
+      this.#gh(["api", `repos/${fullName}`], undefined, false),
+      "gh api repos",
+    ) as Record<string, unknown>;
+    const { full_name, clone_url, default_branch } = raw;
+    if (
+      typeof full_name !== "string" ||
+      typeof clone_url !== "string" ||
+      typeof default_branch !== "string" ||
+      full_name === "" ||
+      clone_url === "" ||
+      default_branch === ""
+    ) {
+      throw new GitHubError(
+        "gh api repos の出力に full_name・clone_url・default_branch がありません",
+      );
+    }
+    return {
+      fullName: full_name,
+      cloneUrl: clone_url,
+      defaultBranch: default_branch,
+      private: raw.private === true,
+    };
   }
 
   /** リポジトリの既定のブランチ（`gh repo view --json defaultBranchRef`） */

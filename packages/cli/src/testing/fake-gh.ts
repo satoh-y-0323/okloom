@@ -23,12 +23,18 @@
  *   gh api repos/<o>/<r>/security-advisories/<GHSA ID>
  *     （状態の advisories から ghsa_id の合うものを、本物の REST API と同じ形のまま返す。一時的な非公開フォークは
  *       本物と同じくアドバイザリーの private_fork に書く。無ければ本物と同じく HTTP 404）
+ *   gh api repos/<o>/<r>
+ *     （状態の repositories から full_name の合うものを返す（一時的な非公開フォークの clone_url・default_branch・
+ *       private）。無ければ本物と同じく HTTP 404）
  *   gh issue comment <番号> --body-file -
  *   gh label create <名前> [--color <c>] [--description <d>] [--force]
  *   gh pr list --state open --limit <n> --json headRefName
  *   gh pr create --base <b> --head <h> --title <t> [--label <l>]... --body-file -
  *     （ラベルが状態に無ければ、本物と同じく失敗する）
  *     （作業ディレクトリの git の origin に head のブランチが無ければ、本物と同じく失敗する）
+ *   gh pr create --base <b> --head <h> --title <t> --body-file - --repo <o/r>
+ *     （状態の repositories にあるリポジトリ（非公開フォーク）の PR。head のブランチは、そのリポジトリの clone_url
+ *       （手元の bare リポジトリ）に無ければ失敗する。PR には repo を書く）
  *   gh issue view <番号> --json labels|state
  *   gh issue close <番号> --reason completed
  *   gh issue create --title <t> [--label <l>]... --body-file -
@@ -99,6 +105,8 @@ export type FakeGhCheck = {
 };
 
 export type FakeGhPullRequest = {
+  /** --repo で作った PR のリポジトリ（非公開フォーク）。origin の PR なら無い */
+  readonly repo?: string;
   readonly number: number;
   readonly base: string;
   readonly head: string;
@@ -174,6 +182,16 @@ export type FakeGhState = {
    * vulnerabilities・private_fork など）。gh api で読むだけで、偽の gh は書き換えない
    */
   advisories?: Array<Record<string, unknown>>;
+  /**
+   * gh api repos/<o>/<r> で読めるリポジトリ（本物の REST API の形の一部。full_name・clone_url・default_branch・private）。
+   * アドバイザリーの一時的な非公開フォークを置き、clone_url は手元の bare リポジトリのパスにする
+   */
+  repositories?: Array<{
+    full_name: string;
+    clone_url: string;
+    default_branch: string;
+    private: boolean;
+  }>;
 };
 
 function fail(message: string): never {
@@ -368,6 +386,18 @@ function handleApi(state: FakeGhState, args: readonly string[]): void {
   if (advisory !== null) {
     if (rest.length > 0) fail(`対応していない gh api です: ${args.join(" ")}`);
     const found = (state.advisories ?? []).find((a) => a.ghsa_id === advisory[1]);
+    if (found === undefined) {
+      process.stdout.write(`{"message":"Not Found","status":"404"}`);
+      process.stderr.write("gh: Not Found (HTTP 404)\n");
+      process.exit(1);
+    }
+    process.stdout.write(`${JSON.stringify(found)}\n`);
+    return;
+  }
+  const repository = /^repos\/([^/]+\/[^/]+)$/.exec(endpoint ?? "");
+  if (repository !== null) {
+    if (rest.length > 0) fail(`対応していない gh api です: ${args.join(" ")}`);
+    const found = (state.repositories ?? []).find((r) => r.full_name === repository[1]);
     if (found === undefined) {
       process.stdout.write(`{"message":"Not Found","status":"404"}`);
       process.stderr.write("gh: Not Found (HTTP 404)\n");
@@ -641,8 +671,14 @@ function handle(statePath: string): void {
         process.exit(1);
       }
     }
-    // 本物と同じく、head のブランチがリモートに無ければ PR を作れない
-    const remote = spawnSync("git", ["ls-remote", "--exit-code", "origin", `refs/heads/${head}`], {
+    // 本物と同じく、head のブランチがリモートに無ければ PR を作れない。--repo なら、状態の repositories のリポジトリ
+    const repo = one("--repo");
+    const target =
+      repo === undefined
+        ? "origin"
+        : ((state.repositories ?? []).find((r) => r.full_name === repo)?.clone_url ??
+          fail(`--repo のリポジトリが状態の repositories にありません: ${repo}`));
+    const remote = spawnSync("git", ["ls-remote", "--exit-code", target, `refs/heads/${head}`], {
       encoding: "utf8",
     });
     if (remote.status !== 0) {
@@ -652,10 +688,11 @@ function handle(statePath: string): void {
     const pulls = state.pullRequests ?? [];
     const number =
       Math.max(0, ...state.issues.map((i) => i.number), ...pulls.map((p) => p.number)) + 1;
-    const url = `https://github.com/example/repo/pull/${number}`;
+    const url = `https://github.com/${repo ?? "example/repo"}/pull/${number}`;
     state.pullRequests = [
       ...pulls,
       {
+        ...(repo === undefined ? {} : { repo }),
         number,
         base,
         head,

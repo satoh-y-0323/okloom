@@ -755,7 +755,7 @@ export function buildEvaluatorPrompt(input: EvaluatorPromptInput): string {
   const reproductionText =
     reproduction === null
       ? ""
-      : `${reproductionStep}. 下の「検証ゲートの結果」の「障害の再現テスト」は、Okloom がベースのコミット（修正の前のコード）に再現テストのファイル（${reproduction.tests.map((t) => `\`${t.path}\``).join("、")}）だけを載せて setup・check・E2E を動かし、落ちたことを確かめた結果です。ベースで落ちた出力（検証ゲートの記録の ${reproduction.baseFailure === null ? "`logs/reproduce-*.log`" : `\`${reproduction.baseFailure.logFile}\``}）を読み、Issue の「起きたこと」と同じ現象のために落ちているかを${incident === null ? "" : `、Issue のデータの incident の${REPRODUCTION_FIELDS.map((id) => `「${incidentLabel(id)}」`).join("")}と照らして`}判定して、再現テストについての完了条件の判定に使う。テストの書き誤り・修正で足した関数やファイルがないこと・環境の失敗など、関係のない理由だけで落ちていれば、その条件を fail にする
+      : `${reproductionStep}. 下の「検証ゲートの結果」の「障害の再現テスト」は、Okloom がベースのコミット（修正の前のコード）に再現テストのファイル（${reproduction.tests.map((t) => `\`${t.path}\``).join("、")}）だけを載せて setup・check・E2E を動かし、落ちたことを確かめた結果です。ベースで落ちた出力（検証ゲートの記録の ${reproduction.baseFailure === null ? "`logs/reproduce-*.log`" : `\`${reproduction.baseFailure.logFile}\``}）を読み、${incident === null ? "Issue に書かれた現象" : "Issue の「起きたこと」"}と同じ現象のために落ちているかを${incident === null ? "" : `、Issue のデータの incident の${REPRODUCTION_FIELDS.map((id) => `「${incidentLabel(id)}」`).join("")}と照らして`}判定して、再現テストについての完了条件の判定に使う。テストの書き誤り・修正で足した関数やファイルがないこと・環境の失敗など、関係のない理由だけで落ちていれば、その条件を fail にする
 `;
   const e2eList = e2eTests.map((c) => `\`${c.path}\`（${describeE2eTestChange(c)}）`).join("、");
   // 差分から決定論で分かる事実（M4 #136）。完了条件の判定でも、E2E のテストに手を加えたことを前提にさせる
