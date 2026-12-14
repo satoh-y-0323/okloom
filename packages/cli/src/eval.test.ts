@@ -300,7 +300,7 @@ test("構成と effort の組み合わせごとに、点数・費用・時間・
       approval: null,
       budget: { maxCostUsd: 5, maxMinutes: 60 },
     },
-    issue: { body: "", done: "", labels: [] },
+    issue: { body: "", done: "", labels: [], incident: null },
     history: null,
   });
   const low = withFixedEffort(selected, "low");

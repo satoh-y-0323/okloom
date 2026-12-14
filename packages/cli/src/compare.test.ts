@@ -33,7 +33,7 @@ import { chooseStrategy } from "./strategy.ts";
 const fixedStrategy = (effort: OkloomConfig["effort"]) =>
   chooseStrategy({
     config: { effort, profile: "agile", approval: null, budget: { maxCostUsd: 5, maxMinutes: 60 } },
-    issue: { body: "", done: "", labels: [] },
+    issue: { body: "", done: "", labels: [], incident: null },
     history: null,
   });
 
@@ -469,6 +469,7 @@ test("選び方の規則が違う新旧：effort ごとの点数・費用・時�
       body: "",
       done: Array.from({ length: 9 }, (_, i) => `- 条件 ${i + 1}`).join("\n"),
       labels: [],
+      incident: null,
     },
     history: null,
   });

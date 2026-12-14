@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import {
+  INCIDENT_FIELDS,
+  type IncidentFields,
+  incidentSections,
+  parseIncidentBody,
+} from "./incident.ts";
 import type { AttemptRecord, RunRecord } from "./records.ts";
 import {
   bodyChars,
@@ -9,6 +15,7 @@ import {
   effortOption,
   formatStrategy,
   type HistorySummary,
+  LARGE_BODY_CHARS,
   type StrategyInput,
   summarizeHistory,
   withFixedEffort,
@@ -36,7 +43,40 @@ const criteria = (n: number): string =>
 const issueOf = (n: number, chars = 600, labels: readonly string[] = []) => {
   const done = criteria(n);
   const head = `## ゴール\nよくする\n\n## 理由\nいる\n\n## 完了条件\n${done}\n`;
-  return { body: head + "あ".repeat(Math.max(0, chars - [...head].length)), done, labels };
+  return {
+    body: head + "あ".repeat(Math.max(0, chars - [...head].length)),
+    done,
+    labels,
+    incident: null,
+  };
+};
+
+/**
+ * 障害の Issue（M6 #213）。本文は障害用のテンプレートの項目をすべて埋めた報告で、どの項目もふつうの長さにし、
+ * 再現手順とログだけを長くする（M6 の通し試験の事例 C は 818 文字で、再現手順が 246 文字だった）
+ */
+const incidentOf = (what: string, expected: string, labels: readonly string[] = ["incident"]) => {
+  const fields: IncidentFields = {
+    what,
+    expected,
+    steps: Array.from({ length: 12 }, (_, i) => `${i + 1}. 手順 ${"い".repeat(30)}`).join("\n"),
+    occurredAt: "2026-12-13 14:12（JST）から毎回起きる",
+    impact: "窓口で、古い本を貸し出せない",
+    environment: "本番、shelf v0.4.0、Python 3.14、Windows",
+    logs: `\`\`\`text\n${"エラー: 見つかりません\n".repeat(20)}\`\`\``,
+    notes: "直前に読み取り機の設定を変えた",
+  };
+  const body = INCIDENT_FIELDS.map((field) => `### ${field.label}\n\n${fields[field.id]}`).join(
+    "\n\n",
+  );
+  const parsed = parseIncidentBody(body);
+  assert.deepEqual(parsed.missing, []);
+  return {
+    body,
+    done: incidentSections(parsed.fields).done,
+    labels,
+    incident: parsed.fields,
+  };
 };
 
 const QUIET: HistorySummary = {
@@ -225,12 +265,55 @@ test("判定の材料を残す", () => {
   assert.deepEqual(strategy.signals, {
     criteria: 9,
     bodyChars: 1000,
+    bodyBasis: "body",
     large: true,
     riskLabels: ["risky"],
     history: QUIET,
     struggled: false,
     costCapped: false,
   });
+});
+
+test("障害の Issue は、項目をすべて埋めた長い報告でも、起きたことと期待した動きが短ければ大きくない（M6 #213）", () => {
+  const issue = incidentOf("あ".repeat(160), "い".repeat(64));
+  assert.ok(bodyChars(issue.body) >= LARGE_BODY_CHARS, "本文の全体は大きさの基準を超える");
+  const strategy = choose({ issue, history: null });
+  assert.equal(strategy.parallelAllowed, true);
+  assert.deepEqual(strategy.worker, { effort: null, source: "default" });
+  assert.deepEqual(strategy.evaluator, { effort: null, source: "default" });
+  assert.equal(strategy.signals?.criteria, 3);
+  assert.equal(strategy.signals?.bodyChars, 224);
+  assert.equal(strategy.signals?.bodyBasis, "incident");
+  assert.equal(strategy.signals?.large, false);
+  assert.match(
+    strategy.reason,
+    /大きくもリスクもなく、過去にも詰まっていない（完了条件 3 個・障害の報告の起きたことと期待した動き 224 文字。/,
+  );
+});
+
+test("障害の Issue でも、起きたことと期待した動きが合わせて 650 文字以上なら大きい（M6 #213）", () => {
+  const below = choose({ issue: incidentOf("う".repeat(400), "え".repeat(249)) });
+  assert.equal(below.signals?.large, false);
+  assert.equal(below.signals?.bodyChars, 649);
+  const at = choose({ issue: incidentOf("う".repeat(400), "え".repeat(250)) });
+  assert.equal(at.signals?.large, true);
+  assert.equal(at.parallelAllowed, false);
+  assert.deepEqual(at.worker, { effort: "high", source: "selector" });
+  assert.match(
+    at.reason,
+    /大きい（完了条件 3 個・障害の報告の起きたことと期待した動き 650 文字。9 個以上か 650 文字以上で大きいとみなす）ので、effort を high に上げる/,
+  );
+});
+
+test("通常の Issue は本文の全体を数える。障害の Issue でもリスクのラベルは効く（M6 #213）", () => {
+  const normal = choose({ issue: issueOf(6, 818) });
+  assert.equal(normal.signals?.bodyBasis, "body");
+  assert.equal(normal.signals?.bodyChars, 818);
+  assert.equal(normal.signals?.large, true);
+  const risky = choose({ issue: incidentOf("短い", "短い", ["incident", "risky"]) });
+  assert.equal(risky.signals?.large, false);
+  assert.equal(risky.parallelAllowed, false);
+  assert.deepEqual(risky.worker, { effort: "high", source: "selector" });
 });
 
 test("設定で固定した役はセレクタより優先し、固定していない役だけをセレクタが選ぶ", () => {
