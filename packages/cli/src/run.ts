@@ -33,6 +33,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { type ApprovalDecision, type FileChange, judgeApproval, parseNumstat } from "./approval.ts";
+import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import {
   BASELINE_FILE,
   baselineFilePath,
@@ -243,7 +244,7 @@ PR の本文（と自動マージのコミット）には、検証の記録（Ok
 
 オプション:
   --project <dir>  リポジトリのルートからのプロジェクトのディレクトリ（既定: いまのディレクトリ）
-  --base <branch>  ベースブランチ（既定: ${REMOTE} の既定のブランチ）
+  --base <branch>  ベースブランチ（既定: ${REMOTE} の既定のブランチ。refs/remotes/${REMOTE}/HEAD がなければ git ls-remote・gh で調べる）
   --repo <o/r>     Issue を読むリポジトリ（既定: gh がいまのリポジトリから決める）
   --no-merge       PR を作るところで止め、自動マージしない
   -h, --help       この説明を表示する
@@ -662,19 +663,12 @@ async function execute(
       .replace(/^\.\/?/, "")
       .replace(/\/+$/, "") || ".";
 
-  let baseBranch = options.base;
-  if (baseBranch === undefined) {
-    const head = spawnSync(
-      "git",
-      ["symbolic-ref", "--quiet", "--short", `refs/remotes/${REMOTE}/HEAD`],
-      { cwd: repoRoot, encoding: "utf8", windowsHide: true },
-    );
-    if (head.status !== 0) {
-      throw new RunError(
-        `${REMOTE} の既定のブランチがわかりません。--base でベースブランチを指定するか、git remote set-head ${REMOTE} --auto を実行してください`,
-      );
-    }
-    baseBranch = head.stdout.trim().slice(`${REMOTE}/`.length);
+  // origin の既定のブランチは、ほかのコマンドと同じ順（origin/HEAD → git ls-remote → gh）で探す（docs/decisions.md「#194」「#212」）
+  const resolved = resolveBaseBranch(repoRoot, { base: options.base, repo: options.repo, env });
+  if (!resolved.ok) throw new RunError(baseBranchHint(resolved.reason));
+  const baseBranch = resolved.branch;
+  if (options.base === undefined) {
+    output.stdout(`ベースのブランチ: ${REMOTE}/${baseBranch}（${resolved.source}）\n`);
   }
   git(["fetch", "--quiet", REMOTE, baseBranch], repoRoot);
   const baseCommit = git(

@@ -198,7 +198,7 @@ okloom init --project-layer --run      # CLAUDE.md・verify スキル・.okloom/
 
 各段の注意：
 
-- `--project-layer --run` は、origin の既定のブランチをベースに PR を作ります。`refs/remotes/origin/HEAD` がない（`git init` してから push したリポジトリなど）ときは、origin（`git ls-remote`）、次に GitHub（`gh repo view`）に問い合わせ、見つけた方法を表示します。どれでもわからないときだけ `--base <branch>` で指定します。`okloom rules`・`okloom misses` も同じです。
+- `--project-layer --run` は、origin の既定のブランチをベースに PR を作ります。`refs/remotes/origin/HEAD` がない（`git init` してから push したリポジトリなど）ときは、origin（`git ls-remote`）、次に GitHub（`gh repo view`）に問い合わせ、見つけた方法を表示します。どれでもわからないときだけ `--base <branch>` で指定します。`okloom rules`・`okloom misses`・`okloom incident-cases`・`okloom run` も同じです。
 - 報告から `.okloom/config.json` を作れない（通る check がないなど）ときは、`--project-layer --run` は PR を作らずに、通らなかったコマンドを示して失敗で終わります。直してから `okloom init --commands --run` をやり直します。
 - `--commands --run` と `--baseline --run` は、書き直した JSON をプロジェクトの整形のコマンド（見つけたコマンドのうちファイルを書き換えるもの）で整えます。そのままコミットできます。
 
