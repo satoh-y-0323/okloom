@@ -120,6 +120,27 @@ jobs:
   );
 });
 
+test("parseWorkflow：落ちたとき・止めたときだけ動くステップは拾わない（M7 #235）", () => {
+  const text = `jobs:
+  e2e:
+    if: github.event_name == 'push'
+    steps:
+      - run: npm run e2e
+      - name: show logs
+        if: failure()
+        run: tail -n 40 e2e-results/server.log
+      - if: \${{ cancelled() || failure() }}
+        run: cat e2e-results/state.json
+      - if: always()
+        run: npm run report
+      - run: npm test
+`;
+  assert.deepEqual(
+    parseWorkflow("ci.yml", text).map((c) => c.command),
+    ["npm run e2e", "npm run report", "npm test"],
+  );
+});
+
 test("readmeCommands：シェルのコードブロックとインラインのコードから、知っている道具のものだけを拾う", () => {
   const text = [
     "# app",

@@ -6,7 +6,9 @@
 //   junit.xml           Maestro の結果
 //   maestro/            フローが撮ったスクリーンショットと、Maestro の操作の記録
 //   server-state.json   終わったときの同期のサーバーの状態
-//   device.log          端末の起動の出力（Android）
+//   maestro-output.txt  Maestro の出力
+//   driver-startup-timeout.txt  Maestro のドライバーの準備が上限に当たって止まったときの、上限と経った時間
+//   device.log          端末の起動の出力（Android。標準エラーは device-stderr.log）
 //   logcat.txt          起動しきってから止めるまでの端末のログ（Android）
 //
 // 端末を起動したままにしないのは、検証ゲートがコマンドの終わりと出力の閉じで次へ進み、
@@ -17,6 +19,7 @@
 //   OKLOOM_ANDROID_EMULATOR_PORT  エミュレーターのポート（既定は空いているもの）
 //   OKLOOM_IOS_DEVICE_TYPE        シミュレーターの機種の識別子（既定はランタイムで動かせるいちばん新しい iPhone）
 //   OKLOOM_IOS_RUNTIME            iOS のランタイムの識別子（既定はいちばん新しく、動かせる機種がいちばん多いもの）
+//   MAESTRO_DRIVER_STARTUP_TIMEOUT  Maestro がドライバーの準備を待つ上限（ミリ秒。既定 600000）
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -27,6 +30,17 @@ const appId = 'dev.okloom.okloomTodo';
 
 /// 端末が起動しきるのを待つ上限。止まったときに抜け出すためだけのもの
 const bootLimit = Duration(minutes: 10);
+
+/// Maestro が端末の中のドライバー（iOS は XCTest）の準備を待つ上限（ミリ秒）。準備ができればその時点で進む。
+/// Maestro の既定の値は、遅い機械（CI の macOS）の普通の遅さで落ちるので、止まったときに抜け出すための安全の
+/// 上限として渡す。環境変数 MAESTRO_DRIVER_STARTUP_TIMEOUT で上書きできる（ルートの docs/decisions.md「M7 #235」）
+const driverStartupLimitMs = 600000;
+
+/// Maestro が、ドライバーの準備が上限までに終わらなかったときに出す文
+final driverTimeoutPattern = RegExp(
+  r'driver not ready in time',
+  caseSensitive: false,
+);
 
 Future<void> main(List<String> args) async {
   if (args.length != 1 || !const {'android', 'ios'}.contains(args.first)) {
@@ -46,32 +60,24 @@ Future<void> main(List<String> args) async {
     await device.build(server.port);
     await device.start();
     await device.install();
-    code = await run(
-      'maestro',
-      [
-        '--device',
-        device.id,
-        'test',
-        'e2e/flows',
-        '--format',
-        'junit',
-        '--output',
-        '${results.path}/junit.xml',
-        '--test-output-dir',
-        '${results.path}/maestro',
-        '--debug-output',
-        '${results.path}/maestro/debug',
-        '-e',
-        'SERVER=http://127.0.0.1:${server.port}',
-        '-e',
-        'APP_ID=$appId',
-      ],
-      environment: const {
-        'MAESTRO_CLI_NO_ANALYTICS': '1',
-        'MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED': 'true',
-        'MAESTRO_DISABLE_UPDATE_CHECK': 'true',
-      },
-    );
+    code = await runMaestro(results, [
+      '--device',
+      device.id,
+      'test',
+      'e2e/flows',
+      '--format',
+      'junit',
+      '--output',
+      '${results.path}/junit.xml',
+      '--test-output-dir',
+      '${results.path}/maestro',
+      '--debug-output',
+      '${results.path}/maestro/debug',
+      '-e',
+      'SERVER=http://127.0.0.1:${server.port}',
+      '-e',
+      'APP_ID=$appId',
+    ]);
   } on E2eFailure catch (failure) {
     stderr.writeln('E2E を動かせませんでした: ${failure.message}');
     code = 1;
@@ -146,7 +152,12 @@ class AndroidDevice implements Device {
     unawaited(emulator.exitCode.then((code) => exited = code));
     final log = File('${results.path}/device.log').openWrite();
     unawaited(emulator.stdout.pipe(log));
-    unawaited(emulator.stderr.drain<void>());
+    // 標準エラーも、落ちたときの原因を調べる証拠に残す
+    unawaited(
+      emulator.stderr.pipe(
+        File('${results.path}/device-stderr.log').openWrite(),
+      ),
+    );
     stdout.writeln('エミュレーター $avd を $id で起動しました。起動しきるのを待ちます');
 
     final booted = await waitFor(() async {
@@ -364,8 +375,9 @@ class IosDevice implements Device {
     stdout.writeln(
       '端末の地域：$locale、言語：${languages.replaceAll(RegExp(r'\s+'), ' ')}',
     );
+    // 最初の言語が英語（en か en-US などの地域付き）なら、OS の画面は英語で出る
     return locale == 'en_US' &&
-        RegExp(r'^\(\s*"?en"?\s*[,)]').hasMatch(languages);
+        RegExp(r'^\(\s*"?en(-[A-Za-z]+)?"?\s*[,)]').hasMatch(languages);
   }
 
   @override
@@ -478,6 +490,56 @@ Future<int> run(
     runInShell: Platform.isWindows,
   );
   return process.exitCode;
+}
+
+/// Maestro を動かす。出力は画面と証拠（maestro-output.txt）の両方に出す。ドライバーの準備が上限に当たって
+/// 止まったら、そのことと上限・経った時間を出力と証拠（driver-startup-timeout.txt）に残す
+Future<int> runMaestro(Directory results, List<String> args) async {
+  final limit =
+      Platform.environment['MAESTRO_DRIVER_STARTUP_TIMEOUT'] ??
+      '$driverStartupLimitMs';
+  stdout.writeln('\$ maestro ${args.join(' ')}');
+  stdout.writeln('（ドライバーの準備を待つ上限 MAESTRO_DRIVER_STARTUP_TIMEOUT=$limit ミリ秒）');
+  final clock = Stopwatch()..start();
+  final process = await Process.start(
+    'maestro',
+    args,
+    environment: {
+      'MAESTRO_CLI_NO_ANALYTICS': '1',
+      'MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED': 'true',
+      'MAESTRO_DISABLE_UPDATE_CHECK': 'true',
+      'MAESTRO_DRIVER_STARTUP_TIMEOUT': limit,
+    },
+    runInShell: Platform.isWindows,
+  );
+  final output = File('${results.path}/maestro-output.txt').openWrite();
+  Duration? timedOutAt;
+  Future<void> forward(Stream<List<int>> stream, IOSink screen) => stream
+      .transform(utf8.decoder)
+      .transform(const LineSplitter())
+      .forEach((line) {
+        screen.writeln(line);
+        output.writeln(line);
+        if (timedOutAt == null && driverTimeoutPattern.hasMatch(line)) {
+          timedOutAt = clock.elapsed;
+        }
+      });
+  await Future.wait([
+    forward(process.stdout, stdout),
+    forward(process.stderr, stderr),
+  ]);
+  final code = await process.exitCode;
+  await output.close();
+  final at = timedOutAt;
+  if (at != null) {
+    final message =
+        'Maestro のドライバーの準備が上限（MAESTRO_DRIVER_STARTUP_TIMEOUT=$limit ミリ秒）までに終わらず、'
+        'Maestro を起動してから ${at.inSeconds} 秒で止まりました';
+    stderr.writeln(message);
+    File('${results.path}/driver-startup-timeout.txt')
+        .writeAsStringSync('$message\n');
+  }
+  return code;
 }
 
 Future<void> mustRun(String command, List<String> args) async {

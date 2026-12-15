@@ -429,7 +429,8 @@ function scalar(text: string): string {
 /**
  * GitHub Actions のワークフローから `run:` のコマンドを行ごとに拾う（YAML の読み取り器は持たず、字下げで読む）。
  * `working-directory` は、ステップのもの・ジョブの `defaults.run` のもの・ワークフローの `defaults.run` のものの順に効く。
- * `${{ }}` を含む行は、手元で同じ値にならないので拾わない。
+ * `${{ }}` を含む行は、手元で同じ値にならないので拾わない。`if:` が `failure()`・`cancelled()` のステップ（落ちたときに
+ * 調べる材料を出す・片付ける）も拾わない。
  */
 export function parseWorkflow(file: string, text: string): CiCommand[] {
   const lines = text.split(/\r?\n/);
@@ -440,8 +441,11 @@ export function parseWorkflow(file: string, text: string): CiCommand[] {
   let jobDir: string | null = null;
   let stepIndent = -1;
   let stepDir: string | null = null;
+  let stepOnFailure = false;
   let stepRuns: { command: string; line: number }[] = [];
   const flush = (): void => {
+    // 落ちたとき・止めたときだけ動くステップ（調べる材料を出す・片付ける）は、プロジェクトのコマンドではない
+    if (stepOnFailure) stepRuns = [];
     for (const run of stepRuns) {
       out.push({
         command: run.command,
@@ -452,6 +456,7 @@ export function parseWorkflow(file: string, text: string): CiCommand[] {
     }
     stepRuns = [];
     stepDir = null;
+    stepOnFailure = false;
   };
   let inJobs = false;
   for (let i = 0; i < lines.length; i++) {
@@ -490,6 +495,11 @@ export function parseWorkflow(file: string, text: string): CiCommand[] {
       } else {
         jobDir = scalar(wd[1] as string);
       }
+      continue;
+    }
+    const condition = /^(?:-\s+)?if\s*:\s*(.+)$/.exec(trimmed);
+    if (condition !== null && stepIndent !== -1 && indent >= stepIndent) {
+      if (/\b(failure|cancelled)\(\)/.test(condition[1] as string)) stepOnFailure = true;
       continue;
     }
     const run = /^(?:-\s+)?run\s*:\s*(.*)$/.exec(trimmed);

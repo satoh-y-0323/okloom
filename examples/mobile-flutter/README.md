@@ -69,6 +69,9 @@ Android の文字の入力（Maestro の `inputText`）は ASCII だけなので
 | `e2e-results/<OS>/server-state.json` | 終わったときの同期のサーバーの状態 |
 | `e2e-results/android/device.log` | エミュレーターの起動の出力 |
 | `e2e-results/android/logcat.txt` | 起動しきってから止めるまでの端末のログ（落ちたときの原因を調べる） |
+| `e2e-results/android/device-stderr.log` | エミュレーターの標準エラー |
+| `e2e-results/<OS>/maestro-output.txt` | Maestro の出力 |
+| `e2e-results/<OS>/driver-startup-timeout.txt` | Maestro のドライバーの準備が上限（`MAESTRO_DRIVER_STARTUP_TIMEOUT`、既定 600000 ミリ秒）に当たって止まったときだけ。上限と経った時間 |
 
 Okloom の設定（`.okloom/config.json`）は、E2E を `e2e.platforms` に OS ごとに書きます。検証ゲートはこの機械で動かせる OS だけを動かし、動かせない OS（Windows と Linux の iOS など）は「未確認」として記録して、合格しても PR を人に回します。
 
