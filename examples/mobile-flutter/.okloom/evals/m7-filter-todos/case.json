@@ -1,7 +1,7 @@
 {
   "version": 1,
   "title": "ToDo の一覧を「すべて・未完了・完了」で絞り込む",
-  "base": "be747bc8b0c60671e4969c319d83bcac4ffbbb4d",
+  "base": "48fd9e492484b09a6d3691f998c8bd1f70c31180",
   "expect": "solved",
   "checks": [
     {
