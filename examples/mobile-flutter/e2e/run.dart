@@ -153,8 +153,9 @@ class AndroidDevice implements Device {
       ], runInShell: Platform.isWindows);
       return result.exitCode == 0 && '${result.stdout}'.trim() == '1';
     });
-    if (!booted)
+    if (!booted) {
       throw E2eFailure('エミュレーターが ${bootLimit.inMinutes} 分で起動しきりませんでした');
+    }
     // 画面の動きを止め、操作と待ちを安定させる
     for (final key in [
       'window_animation_scale',
@@ -310,8 +311,9 @@ Future<int> run(
 
 Future<void> mustRun(String command, List<String> args) async {
   final code = await run(command, args);
-  if (code != 0)
+  if (code != 0) {
     throw E2eFailure('$command ${args.first} が終了コード $code で終わりました');
+  }
 }
 
 /// 動かして標準出力を返す。落ちたら E2eFailure

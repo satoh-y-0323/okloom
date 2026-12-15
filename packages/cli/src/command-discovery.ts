@@ -156,6 +156,9 @@ export function classify(text: string, name: string | null = null): Category[] |
   const label = (name ?? "").toLowerCase();
   // 本番に触れるコマンド（デプロイなど）は、どの段の候補にもしない（M7 #233）
   if (productionCommandsIn(text).length > 0) return [];
+  // サーバーのスクリプトを起動して動き続けるコマンド（`dart run e2e/sync_server.dart` など）は、パスに e2e があっても
+  // 候補にしない（M7 #235。scripts の start・dev と同じ。M7 #234）
+  if (/(^|[\s/])[\w.-]*serv(er|e)\.(dart|[cm]?js|ts|py)(\s|$)/.test(command)) return [];
   if (rewrites(command)) return "rewrites";
   if (
     /^(npm\s+(ci|install|i)|pnpm\s+(install|i)|yarn\s+install|yarn$|bun\s+install|uv\s+sync|poetry\s+install|pdm\s+(install|sync)|pipenv\s+(install|sync)|(python3?\s+-m\s+)?pip\s+install|(flutter|dart)\s+pub\s+get)(\s|$)/.test(
@@ -170,7 +173,15 @@ export function classify(text: string, name: string | null = null): Category[] |
   ) {
     return ["setup"];
   }
+  // 整形と lint の道具に渡したパス（`dart format lib test e2e` など）の e2e・test は、E2E とテストのしるしにしない（M7 #235）。
+  // ほかのコマンドとつないだもの（`biome check && node --test`）は、つないだ先も見る
+  const formatOrLint =
+    !/&&|\|\||[;|]/.test(command) &&
+    /^(npx\s+|uv\s+run\s+)?(dart\s+format|(flutter|dart)\s+analyze|ruff|black|isort|prettier|biome|eslint)\b/.test(
+      command,
+    );
   if (
+    !formatOrLint &&
     /(^|[^a-z0-9])e2e([^a-z0-9]|$)|\bplaywright\s+test\b|\bcypress\s+run\b|\bscreenshots?\b|\bacceptance\b|\bemulators:exec\b|\b(maestro|detox|patrol)\s+test\b|\bflutter\s+(test\s+\S*integration_test|drive)\b/.test(
       `${command} ${label}`,
     )
@@ -195,6 +206,7 @@ export function classify(text: string, name: string | null = null): Category[] |
     categories.add("format");
   }
   if (
+    !formatOrLint &&
     /\b(test|tests|pytest|vitest|jest|mocha|ava|unittest|tox|nox)\b|node\s+--test\b/.test(text2)
   ) {
     categories.add("test");

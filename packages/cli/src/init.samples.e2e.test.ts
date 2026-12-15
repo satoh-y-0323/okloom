@@ -55,10 +55,18 @@ function git(args: readonly string[], cwd: string): string {
   return result.stdout.trim();
 }
 
+/**
+ * `okloom init` の 1 回の上限。本物の setup・check・E2E を繰り返し動かすので、テストが同期で起動するコマンドの既定の
+ * 上限（scripts/test-timeout.ts の 120 秒）では足りない。スマホのサンプルは、E2E のたびにエミュレーターを起動して
+ * アプリをビルドする（M7 #235）。止まったときに抜け出すためだけのもの
+ */
+const INIT_LIMIT_MS = 40 * 60_000;
+
 function okloom(args: readonly string[], cwd: string, extraEnv: NodeJS.ProcessEnv = {}) {
   const result = runCli(["init", ...args], {
     cwd,
     env: { ...env, ...extraEnv },
+    timeout: INIT_LIMIT_MS,
   });
   return { ...result, code: result.status };
 }
@@ -160,7 +168,8 @@ const SAMPLE_CHANGES: Readonly<Record<string, readonly [string, string, string]>
 for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py", "desktop-ts", "mobile-flutter"]) {
   test(`examples/${name}：本物のコマンドを動かした設定の案が、手で書いた設定と同じになる`, {
     skip: selected.includes(name) ? false : "OKLOOM_INIT_SAMPLES にない",
-    timeout: 20 * 60_000,
+    // スマホのサンプルは、E2E のたびにエミュレーターを起動してアプリをビルドする（M7 #235）
+    timeout: (name === "mobile-flutter" ? 90 : 20) * 60_000,
   }, () => {
     const repo = join(workDir, name);
     mkdirSync(repo);

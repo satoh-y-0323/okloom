@@ -328,6 +328,16 @@ test("このリポジトリ：examples の 3 つの候補が、手で書いた�
     check: ["npm run check"],
     e2e: ["npm run e2e"],
   });
+  // スマホのサンプル（M7 #235）。E2E は OS ごとのコマンド。CI の matrix の式のコマンドは使わず README から拾う
+  assert.deepEqual(commandsOf("examples/mobile-flutter"), {
+    setup: ["flutter pub get --enforce-lockfile"],
+    check: [
+      "flutter analyze",
+      "dart format --output=none --set-exit-if-changed lib test e2e",
+      "flutter test",
+    ],
+    e2e: ["dart run e2e/run.dart android", "dart run e2e/run.dart ios"],
+  });
   assert.deepEqual(commandsOf("examples/cli-py"), {
     setup: ["uv sync --locked"],
     check: [
@@ -411,12 +421,22 @@ test("スマホの道具のコマンドを見分ける（M7 #235）", () => {
   assert.equal(classify("dart format ."), "rewrites");
   // ストアへの提出は候補にしない
   assert.deepEqual(classify("bundle exec fastlane deliver"), []);
+  // 整形と lint に渡したパスの e2e は E2E のしるしにしない
+  assert.deepEqual(classify("dart format --output=none --set-exit-if-changed lib test e2e"), [
+    "format",
+  ]);
+  assert.deepEqual(classify("npx biome check src e2e"), ["lint", "format"]);
+  assert.deepEqual(classify("dart run e2e/run.dart android"), ["e2e"]);
+  assert.deepEqual(classify("biome check . && node --test"), ["lint", "format", "test"]);
+  // サーバーのスクリプトを起動して動き続けるコマンドは候補にしない
+  assert.deepEqual(classify("dart run e2e/sync_server.dart"), []);
+  assert.deepEqual(classify("node e2e/serve.mjs"), []);
 });
 
 test("スマホのプロジェクトの E2E は、コマンドの語の android・ios で OS を見分ける（M7 #235）", () => {
-  assert.equal(platformOfCommand("dart run tool/e2e.dart android"), "android");
+  assert.equal(platformOfCommand("dart run e2e/run.dart android"), "android");
   assert.equal(platformOfCommand("maestro test --platform=ios .maestro"), "ios");
   assert.equal(platformOfCommand("npx detox test -c ios.sim.debug"), null, "語の一部は見ない");
-  assert.equal(platformOfCommand("dart run tool/e2e.dart android ios"), null);
+  assert.equal(platformOfCommand("dart run e2e/run.dart android ios"), null);
   assert.equal(platformOfCommand("npm run e2e"), null);
 });

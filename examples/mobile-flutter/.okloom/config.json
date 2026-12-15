@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "setup": ["flutter pub get"],
+  "setup": ["flutter pub get --enforce-lockfile"],
   "check": {
     "commands": [
       "flutter analyze",
