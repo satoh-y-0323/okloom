@@ -48,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dir: ["examples/cli-py", "examples/shelf-py"]
+        dir: ["examples/cli-py", "examples/shelf-py", "examples/cloud-py"]
     defaults:
       run:
         working-directory: ${{ matrix.dir }}

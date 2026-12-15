@@ -1,0 +1,58 @@
+# AWS SAM の定義（どう配置するかの記録）。Okloom の試行ではデプロイしない。手元ではエミュレーター（moto）で E2E を動かす
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: 売上の CSV を日ごとに集計するジョブと、集計を返すサービス
+
+Globals:
+  Function:
+    Runtime: python3.14
+    CodeUri: src/
+    Timeout: 60
+    Environment:
+      Variables:
+        SALES_BUCKET: !Ref SalesBucket
+        SUMMARY_TABLE: !Ref SummaryTable
+
+Resources:
+  SalesBucket:
+    Type: AWS::S3::Bucket
+
+  SummaryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: date
+          AttributeType: S
+        - AttributeName: store
+          AttributeType: S
+      KeySchema:
+        - AttributeName: date
+          KeyType: HASH
+        - AttributeName: store
+          KeyType: RANGE
+
+  DailyJob:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: dailysales.job.handler
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref SalesBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref SummaryTable
+      Events:
+        Daily:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(5 0 * * ? *)
+
+  SummaryService:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: dailysales.service.handler
+      FunctionUrlConfig:
+        AuthType: AWS_IAM
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref SummaryTable

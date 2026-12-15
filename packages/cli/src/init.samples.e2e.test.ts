@@ -1,6 +1,6 @@
 /**
  * ビルドした CLI の `okloom init`・`--confirm`・`--commands --run` を、本物のサンプルアプリ（examples/web-ts・
- * examples/cli-py・examples/api-ts）を写した git のリポジトリにかけ、一時的な worktree で本物の setup・check・E2E を動かした結果の
+ * examples/cli-py・examples/api-ts・examples/cloud-py）を写した git のリポジトリにかけ、一時的な worktree で本物の setup・check・E2E を動かした結果の
  * 設定の案が、手で書いた `.okloom/config.json` の setup・check・e2e（証拠と E2E のテストの置き場所を含む）・protectedPaths と同じになる
  * ことを確かめる。続けて `--baseline --run` で現在の動作を記録し、`okloom baseline` が同じコードでは通り、
  * 振る舞いを変えると落ちることを確かめる（M3 #92）。最後に `--project-layer --run`（偽の claude と偽の gh）で
@@ -12,7 +12,7 @@
  * そのため環境変数 OKLOOM_INIT_SAMPLES にサンプルの名前（カンマ区切り）があるときだけ動かす。CI ではサンプルの
  * ジョブ（ci.yml）で動かす。
  *
- *   OKLOOM_INIT_SAMPLES=web-ts,cli-py,api-ts node --test packages/cli/src/init.samples.e2e.test.ts
+ *   OKLOOM_INIT_SAMPLES=web-ts,cli-py,api-ts,cloud-py node --test packages/cli/src/init.samples.e2e.test.ts
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -67,6 +67,7 @@ const SAMPLE_CASES: Readonly<Record<string, readonly string[]>> = {
     "get-notes-limit-cursor",
     "not-found",
   ],
+  "cloud-py": ["readme-1", "readme-2", "readme-3", "readme-4", "help", "no-args"],
   "cli-py": [
     "readme-1",
     "help",
@@ -96,6 +97,13 @@ const SAMPLE_DRAFTS: Readonly<Record<string, { kind: string; map: [string, strin
       ["e2e/", "本物のサーバーにリクエストを送る E2E"],
     ],
   },
+  "cloud-py": {
+    kind: "cloud",
+    map: [
+      ["src/", "ジョブとサービスの本体"],
+      ["tests/", "単体テストとエミュレーターの E2E"],
+    ],
+  },
   "cli-py": {
     kind: "cli",
     map: [
@@ -119,6 +127,7 @@ function okloomOnPath(): string {
 const SAMPLE_CHANGES: Readonly<Record<string, readonly [string, string, string]>> = {
   "web-ts": ["src/views.ts", "<h1>タスク一覧</h1>", "<h1>タスク</h1>"],
   "api-ts": ["src/app.ts", "はありません`", "が見つかりません`"],
+  "cloud-py": ["src/dailysales/invoke.py", "日次の集計ジョブを起動する", "ジョブを起動する"],
   "cli-py": [
     "src/csvsum/cli.py",
     "writer.writerow([group_by, agg])",
@@ -126,7 +135,7 @@ const SAMPLE_CHANGES: Readonly<Record<string, readonly [string, string, string]>
   ],
 };
 
-for (const name of ["web-ts", "cli-py", "api-ts"]) {
+for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py"]) {
   test(`examples/${name}：本物のコマンドを動かした設定の案が、手で書いた設定と同じになる`, {
     skip: selected.includes(name) ? false : "OKLOOM_INIT_SAMPLES にない",
     timeout: 20 * 60_000,
@@ -275,6 +284,12 @@ for (const name of ["web-ts", "cli-py", "api-ts"]) {
       const skill = git(["show", `${pr.head}:.claude/skills/verify/SKILL.md`], origin);
       assert.match(skill, /## API で確かめること/);
       assert.match(skill, /\*\*冪等性\*\*/);
+    }
+    if (name === "cloud-py") {
+      // verify の種類がクラウドなら、クラウドの汎用の観点を決まった文で書く（M7 #233）
+      const skill = git(["show", `${pr.head}:.claude/skills/verify/SKILL.md`], origin);
+      assert.match(skill, /## クラウドのジョブ・サービスで確かめること/);
+      assert.match(skill, /\*\*本番に触れない\*\*/);
     }
     if (name === "web-ts") {
       // Biome は .okloom/ の JSON も整形の対象にする。Okloom の JSON.stringify の形は、配列を複数行に展開する

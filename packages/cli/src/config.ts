@@ -155,6 +155,17 @@ export type OkloomConfig = {
    * 評価役に渡す。書かなければ null で、集めない。処理は packages/cli/src/investigation.ts
    */
   readonly investigation: InvestigationSettings | null;
+  /**
+   * 本番に触れる操作の守り（docs/decisions.md「M7 #233」）。組み込みの判定（production-commands.ts）に足す、
+   * 止めるコマンドの頭（空白で区切った語の並び。例：`kubectl apply`）。書かなければ空。外す設定はない
+   */
+  readonly production: ProductionSettings;
+};
+
+/** `production`（本番に触れる操作の守り）の設定 */
+export type ProductionSettings = {
+  /** 止めるコマンドの頭。組み込みの判定に足す */
+  readonly deny: readonly string[];
 };
 
 /** 調査キットの 1 つの情報源の読み取りの上限（バイト）の既定値。超えた分は古い方（先頭）を切り詰める */
@@ -424,7 +435,10 @@ const KNOWN_KEYS = [
   "secrets",
   "incident",
   "investigation",
+  "production",
 ];
+
+const PRODUCTION_KEYS = ["deny"];
 
 const INVESTIGATION_KEYS = ["sources", "redact", "maxTotalBytes"];
 
@@ -629,6 +643,7 @@ export function validateConfig(value: unknown): ValidationResult {
     value.investigation === undefined
       ? null
       : investigationOf(value.investigation, secrets, problems);
+  const production = productionOf(value.production, problems);
 
   if (problems.length > 0) return { ok: false, problems };
   return {
@@ -654,8 +669,24 @@ export function validateConfig(value: unknown): ValidationResult {
       secrets,
       incident,
       investigation,
+      production,
     },
   };
+}
+
+/** `production`（本番に触れる操作の守り）を読む。 */
+function productionOf(value: unknown, problems: string[]): ProductionSettings {
+  if (value === undefined) return { deny: [] };
+  if (!isRecord(value)) {
+    problems.push('production: オブジェクトにしてください（例: { "deny": ["kubectl apply"] }）');
+    return { deny: [] };
+  }
+  problems.push(...unknownKeys(value, PRODUCTION_KEYS, "production."));
+  const deny = stringList(value.deny, "production.deny", problems, {
+    required: false,
+    nonEmpty: false,
+  });
+  return { deny: deny.map((d) => d.trim().split(/\s+/).join(" ")) };
 }
 
 /** 調査キットのコマンドの 1 つの語を、プログラムの名前として比べる形にする（パスと拡張子を除き、小文字にする） */

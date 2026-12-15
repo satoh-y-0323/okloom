@@ -36,7 +36,7 @@ function stack(ecosystem: "node" | "python", pm: string | null, tools: string[] 
 }
 
 function project(path: string, stacks: Stack[]): Project {
-  return { path, stacks, databases: [], workspaces: [], unsupported: [] };
+  return { path, stacks, databases: [], cloud: [], workspaces: [], unsupported: [] };
 }
 
 test("classify：コマンドの文と名前から受け持つものを決める", () => {
@@ -163,6 +163,31 @@ test("package.json の scripts：集約に呼ばれる script は集約に任せ
   );
 });
 
+test("本番に触れる script（呼ぶ script が触れるものも）は候補にしない。エミュレーターの E2E は E2E にする（M7 #233）", () => {
+  const view = viewOf({
+    "package.json": JSON.stringify({
+      scripts: {
+        test: "vitest run",
+        "test:emu": "firebase emulators:exec --only firestore 'vitest run e2e'",
+        deploy: "npm run test && wrangler deploy",
+        release: "npm run deploy",
+        "check:prod": "aws s3 ls s3://prod && vitest run",
+      },
+    }),
+    "package-lock.json": "",
+  });
+  const result = discoverProject(view, project(".", [stack("node", "npm")]), []);
+  assert.deepEqual(
+    result.candidates.map((c) => [c.stage, c.command]),
+    [
+      ["setup", "npm ci"],
+      ["check", "npm run test"],
+      ["e2e", "npm run test:emu"],
+    ],
+  );
+  assert.deepEqual(classify("npx wrangler deploy", "deploy"), []);
+});
+
 test("Makefile：前提とレシピから集約を見分け、場所の優先で CI と README の同じ種類を使わない", () => {
   const view = viewOf({
     "pyproject.toml": "",
@@ -262,6 +287,16 @@ test("このリポジトリ：examples の 3 つの候補が、手で書いた�
     e2e: ["npm run e2e"],
   });
   assert.deepEqual(commandsOf("examples/cli-py"), {
+    setup: ["uv sync --locked"],
+    check: [
+      "uv run ruff check",
+      "uv run ruff format --check",
+      "uv run mypy",
+      "uv run pytest tests/unit",
+    ],
+    e2e: ["uv run pytest tests/e2e --junitxml=e2e-results/junit.xml"],
+  });
+  assert.deepEqual(commandsOf("examples/cloud-py"), {
     setup: ["uv sync --locked"],
     check: [
       "uv run ruff check",

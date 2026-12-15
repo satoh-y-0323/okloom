@@ -55,7 +55,14 @@ test("このリポジトリ：Okloom 自身と examples を、プロジェクト
   assert.deepEqual(warnings, []);
   assert.deepEqual(
     projects.map((p) => p.path),
-    [".", "examples/api-ts", "examples/cli-py", "examples/shelf-py", "examples/web-ts"],
+    [
+      ".",
+      "examples/api-ts",
+      "examples/cli-py",
+      "examples/cloud-py",
+      "examples/shelf-py",
+      "examples/web-ts",
+    ],
     "packages/cli は npm の workspaces なので、ルートの一部として扱う",
   );
 
@@ -143,6 +150,21 @@ test("このリポジトリ：Okloom 自身と examples を、プロジェクト
   assert.deepEqual(py.frameworks, []);
   assert.deepEqual(cli.databases, []);
 
+  // クラウドのサンプル（M7 #233）：SAM の定義・AWS の SDK・エミュレーターをクラウドの印として見つける
+  const cloud = project(projects, "examples/cloud-py");
+  assert.deepEqual(names(cloud.cloud), ["aws-sam", "aws-sdk", "moto"]);
+  assert.deepEqual(
+    cloud.cloud.map((c) => c.evidence.map((e) => e.file)),
+    [
+      ["examples/cloud-py/template.yaml"],
+      ["examples/cloud-py/pyproject.toml"],
+      ["examples/cloud-py/pyproject.toml"],
+    ],
+  );
+  assert.deepEqual(stack(cloud, "python").frameworks, []);
+  for (const other of projects.filter((p) => p.path !== "examples/cloud-py"))
+    assert.deepEqual(other.cloud, [], other.path);
+
   const shelf = project(projects, "examples/shelf-py");
   assert.deepEqual(
     shelf.stacks.map((s) => s.ecosystem),
@@ -157,6 +179,40 @@ test("このリポジトリ：Okloom 自身と examples を、プロジェクト
     shelfPy.tools.map((t) => detected(t.version)),
     ["mypy", "pytest", "ruff"].map((name) => uvLocked(name, "examples/shelf-py/uv.lock")),
   );
+});
+
+test("クラウドの印：依存・直下のファイル（中身で決めるものも）・compose のエミュレーターから見つける（M7 #233）", () => {
+  const { projects } = detectStacks(
+    viewOf({
+      "package.json": JSON.stringify({
+        dependencies: { "@aws-sdk/client-s3": "^3", hono: "^4" },
+        devDependencies: { wrangler: "^4", "@cloudflare/workers-types": "^4" },
+      }),
+      "wrangler.jsonc": "{}",
+      "template.yaml": "Resources: {}\n",
+      "firebase.json": "{}",
+      "main.tf": "",
+      "compose.yaml": "services:\n  aws:\n    image: localstack/localstack:4\n",
+      "fn/host.json": '{"version": "2.0"}',
+      "fn/requirements.txt": "azure-functions\n",
+    }),
+  );
+  const root = project(projects, ".");
+  assert.deepEqual(
+    root.cloud.map((c) => [c.name, c.evidence.map((e) => e.detail)]),
+    [
+      ["aws-sdk", ["dependencies.@aws-sdk/client-s3"]],
+      [
+        "cloudflare-workers",
+        ["wrangler.jsonc", "devDependencies.wrangler", "devDependencies.@cloudflare/workers-types"],
+      ],
+      ["firebase", ["firebase.json"]],
+      ["localstack", ["image: localstack/localstack"]],
+      ["terraform", ["main.tf"]],
+    ],
+    "template.yaml は AWS::Serverless がなければ SAM とみなさない",
+  );
+  assert.deepEqual(names(project(projects, "fn").cloud), ["azure-functions"]);
 });
 
 test("engines と .nvmrc が食い違えば、推測せずに候補を根拠つきで並べる", () => {
@@ -324,7 +380,7 @@ test("対応していないスタックでも落ちずに、印を挙げて不�
   );
   const empty = detectStacks(viewOf({ "README.md": "# x\n" }));
   assert.deepEqual(empty.projects, [
-    { path: ".", stacks: [], databases: [], workspaces: [], unsupported: [] },
+    { path: ".", stacks: [], databases: [], cloud: [], workspaces: [], unsupported: [] },
   ]);
 });
 

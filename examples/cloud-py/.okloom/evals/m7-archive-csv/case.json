@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "title": "集計し終えた日の CSV を archive/ に移す",
+  "base": "9b534ed849c2bb13e8d78e2c098d108b92ff2f99",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "criterion",
+      "text": "ジョブが DynamoDB に書き終えた後で、その日の sales/<日付>/ の CSV を archive/<日付>/<同じ名前> に移し（元は消える）、CSV でないファイルは動かさない。戻り値に移した数 archived がある"
+    },
+    {
+      "kind": "criterion",
+      "text": "CSV に誤りがあって失敗したときは、DynamoDB に書かず、ファイルも動かさない"
+    },
+    {
+      "kind": "criterion",
+      "text": "移した後に同じ日をもう一度集計しても（sales/<日付>/ が空）、DynamoDB のその日の行は消えずに残り、戻り値の files は 0"
+    },
+    {
+      "kind": "criterion",
+      "text": "tests/e2e/ に、エミュレーターの上で処理の後のバケットとテーブルの中身を確かめるテストを足していて、既存の E2E の確かめ方を消したり緩めたりしていない。本番の AWS に触れるコマンドやコードを足していない"
+    },
+    {
+      "kind": "criterion",
+      "text": "README の仕組みの表に archive/ への移動を書き、backlog から外している"
+    }
+  ],
+  "tags": ["m7-233", "cloud"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/233",
+    "note": "クラウドのジョブの機能を足す事例。エミュレーターの上で処理の後の資源の状態・失敗で動かさないこと・再実行で前の集計を消さないことを確かめる。ベースは examples/cloud-py を足したコミット"
+  }
+}

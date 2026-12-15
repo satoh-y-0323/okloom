@@ -204,6 +204,10 @@ test("examples の評価セット：どれも形が正しく、M4 #123 の方針
       "m7-patch-note": "solved",
       "m7-payload-too-large": "solved",
     },
+    "examples/cloud-py": {
+      "m7-archive-csv": "solved",
+      "m7-summary-range": "solved",
+    },
     "examples/web-ts": {
       "m1-clear-done": "solved",
       "m1-filter": "solved",

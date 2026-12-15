@@ -28,6 +28,7 @@ updates:
     directories:
       - "/examples/cli-py"
       - "/examples/shelf-py"
+      - "/examples/cloud-py"
     schedule:
       interval: weekly
     cooldown:

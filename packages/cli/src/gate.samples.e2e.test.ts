@@ -1,5 +1,5 @@
 /**
- * ビルドした検証ゲート（dist/gate.js）を、本物のサンプルアプリ 3 つ（examples/web-ts・examples/cli-py・examples/api-ts）に
+ * ビルドした検証ゲート（dist/gate.js）を、本物のサンプルアプリ 4 つ（examples/web-ts・examples/cli-py・examples/api-ts・examples/cloud-py）に
  * かけて、通る場合と落ちる場合（check の失敗、E2E の失敗、証拠がない、保護されたパスの変更、時間切れ）を
  * 確かめる。障害の Issue の再現テスト（decisions.md「M6 #200」）は、ベースに障害を仕込み、作業役の修正と再現テストを
  * その上にコミットして確かめる。
@@ -8,7 +8,7 @@
  * Chromium や uv・Python が要る。そのため環境変数 OKLOOM_GATE_SAMPLES にサンプルの名前（カンマ区切り）が
  * あるときだけ動かす。CI ではサンプルのジョブ（ci.yml）で動かす。
  *
- *   OKLOOM_GATE_SAMPLES=web-ts,cli-py,api-ts node --test packages/cli/src/gate.samples.e2e.test.ts
+ *   OKLOOM_GATE_SAMPLES=web-ts,cli-py,api-ts,cloud-py node --test packages/cli/src/gate.samples.e2e.test.ts
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -68,6 +68,8 @@ type Sample = {
   readonly name: string;
   /** E2E が API の応答の記録（HAR）を証拠に残すか（M7 #232） */
   readonly httpEvidence?: boolean;
+  /** E2E が処理の後のエミュレーターの状態（JSON）を証拠に残すか（M7 #233） */
+  readonly stateEvidence?: boolean;
   /** ベースで、証拠の置き場所をどこにも出力されない場所に変える（証拠がない場合） */
   readonly configFile: string;
   /** 型や lint で落ちる変更 */
@@ -236,6 +238,49 @@ test("上限を超える本文のメモは作らない", () => {
       failsAt: "check",
     },
   },
+  {
+    // クラウドのジョブとサービス（M7 #233）。E2E は AWS のエミュレーター（moto）の上で動く
+    name: "cloud-py",
+    stateEvidence: true,
+    configFile: ".okloom/config.json",
+    breakCheck: appendTo("src/dailysales/aggregate.py", '\n\nBROKEN: int = "x"\n'),
+    // 集計のない日のエラーの文を変える。単体テストはエラーのコードだけを見る
+    breakE2e: replaceIn("src/dailysales/service.py", 'f"{day} の集計はありません"', '"ありません"'),
+    // 手動起動のコマンドとして起動されたとき（argv が None）だけ止まる。単体テストは main を呼ばない
+    hangE2e: replaceIn(
+      "src/dailysales/invoke.py",
+      "    args = parser.parse_args(argv)\n",
+      '    if argv is None:\n        __import__("time").sleep(120)\n    args = parser.parse_args(argv)\n',
+    ),
+    touchProtected: appendTo("tests/e2e/test_job_and_service.py", "# 期待値を緩める\n"),
+    // 店舗の名前の前後の空白を落とさない障害（同じ店舗が別に数えられる）。既存のテストは空白を含む名前を使わない
+    incident: {
+      plantBug: replaceIn(
+        "src/dailysales/aggregate.py",
+        'store = (row["store"] or "").strip()',
+        'store = row["store"] or ""',
+      ),
+      fix: replaceIn(
+        "src/dailysales/aggregate.py",
+        'store = row["store"] or ""',
+        'store = (row["store"] or "").strip()',
+      ),
+      reproTest: writeTo(
+        "tests/unit/test_store_spaces.py",
+        `from decimal import Decimal
+
+from dailysales.aggregate import parse_sales
+
+
+def test_store_name_is_trimmed() -> None:
+    # 障害の再現：前後に空白のある店舗の名前が、別の店舗として数えられる
+    assert parse_sales("a.csv", "store,amount\\n 東京 ,1\\n") == [("東京", Decimal(1))]
+`,
+      ),
+      testPath: "examples/cloud-py/tests/unit/test_store_spaces.py",
+      failsAt: "check",
+    },
+  },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), "okloom-gate-samples-"));
@@ -336,6 +381,12 @@ for (const sample of SAMPLES) {
         );
         assert.ok((http[0]?.http?.requests ?? 0) > 0);
         assert.ok(Object.keys(http[0]?.http?.statuses ?? {}).length > 1);
+      }
+      if (sample.stateEvidence === true) {
+        // 処理の後のエミュレーターの状態を、テストごとの JSON で残す
+        const states = result.evidence.filter((file) => file.path.startsWith("e2e-results/state/"));
+        assert.ok(states.length > 0, result.evidence.map((file) => file.path).join(", "));
+        assert.ok(states.every((file) => file.path.endsWith(".json")));
       }
     });
 

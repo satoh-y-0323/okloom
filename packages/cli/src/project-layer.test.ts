@@ -5,6 +5,7 @@ import {
   API_PERSPECTIVES,
   apiSigns,
   buildLayerPrompt,
+  CLOUD_PERSPECTIVES,
   checkSkillFile,
   formatLayerPullRequestBody,
   type LayerMaterials,
@@ -53,6 +54,7 @@ const project: Project = {
     },
   ],
   databases: [],
+  cloud: [],
   workspaces: [],
   unsupported: [],
 };
@@ -352,6 +354,58 @@ test("API の印：API のフレームワークがあり、画面のフレーム
     /API の印: API のフレームワーク fastify があり、画面のフレームワークはない/,
   );
   assert.doesNotMatch(buildLayerPrompt(layer), /API の印/);
+});
+
+test("verify の種類に cloud が入るときだけ、クラウドの汎用の観点を決まった文で書く（M7 #233）", () => {
+  assert.deepEqual(
+    CLOUD_PERSPECTIVES.map((p) => p.target),
+    [
+      "エミュレーター",
+      "本番に触れない",
+      "ジョブの手動起動",
+      "処理後の資源の状態",
+      "再実行と冪等性",
+      "途中の失敗",
+      "サービス",
+      "証拠",
+    ],
+  );
+  assert.doesNotMatch(
+    renderVerifySkill(materials, draft, "2026-12-15"),
+    /クラウドのジョブ・サービスで確かめること/,
+  );
+  const cloud = renderVerifySkill(
+    materials,
+    { ...draft, verify: { ...draft.verify, kinds: ["cloud", "api"] } },
+    "2026-12-15",
+  );
+  assert.deepEqual(checkSkillFile(cloud, "verify"), []);
+  assert.match(cloud, /## API で確かめること[\s\S]*## クラウドのジョブ・サービスで確かめること\n/);
+  for (const p of CLOUD_PERSPECTIVES)
+    assert.ok(cloud.includes(`- **${p.target}**：${p.check}`), p.target);
+});
+
+test("クラウドの印：スタックの検出が見つけたものを、根拠のファイルと一緒に材料に入れる（M7 #233）", () => {
+  const cloudLayer: LayerMaterials = {
+    ...layer,
+    projects: [
+      {
+        ...materials,
+        project: {
+          ...project,
+          cloud: [
+            {
+              name: "aws-sam",
+              version: { status: "unknown" },
+              evidence: [{ file: "template.yaml", detail: "template.yaml" }],
+            },
+          ],
+        },
+      },
+    ],
+  };
+  assert.match(buildLayerPrompt(cloudLayer), /クラウドの印: aws-sam（template\.yaml）/);
+  assert.doesNotMatch(buildLayerPrompt(layer), /クラウドの印/);
 });
 
 test("設定は報告の案をそのまま使い、作れないときは理由を返す", () => {

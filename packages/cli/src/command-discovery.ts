@@ -14,6 +14,7 @@
  * ファイルを書き換えるコマンド（`--write`・`--fix` など）は check に入れず、外した理由を残す。
  * ここではコマンドを動かさない。動かして確かめるのは readiness.ts。
  */
+import { productionCommandsIn } from "./production-commands.ts";
 import type { Ecosystem, Evidence, Item, Project, StackFile, Value } from "./stack.ts";
 import { STACK_FILE } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
@@ -129,6 +130,8 @@ function rewrites(command: string): boolean {
 export function classify(text: string, name: string | null = null): Category[] | "rewrites" {
   const command = text.trim().toLowerCase();
   const label = (name ?? "").toLowerCase();
+  // 本番に触れるコマンド（デプロイなど）は、どの段の候補にもしない（M7 #233）
+  if (productionCommandsIn(text).length > 0) return [];
   if (rewrites(command)) return "rewrites";
   if (
     /^(npm\s+(ci|install|i)|pnpm\s+(install|i)|yarn\s+install|yarn$|bun\s+install|uv\s+sync|poetry\s+install|pdm\s+(install|sync)|pipenv\s+(install|sync)|(python3?\s+-m\s+)?pip\s+install)(\s|$)/.test(
@@ -144,7 +147,7 @@ export function classify(text: string, name: string | null = null): Category[] |
     return ["setup"];
   }
   if (
-    /(^|[^a-z0-9])e2e([^a-z0-9]|$)|\bplaywright\s+test\b|\bcypress\s+run\b|\bscreenshots?\b|\bacceptance\b/.test(
+    /(^|[^a-z0-9])e2e([^a-z0-9]|$)|\bplaywright\s+test\b|\bcypress\s+run\b|\bscreenshots?\b|\bacceptance\b|\bemulators:exec\b/.test(
       `${command} ${label}`,
     )
   ) {
@@ -260,10 +263,18 @@ function scriptCandidates(view: RepoView, dir: string, runner: string): Raw[] {
     }
     return [...all];
   };
+  // 本番に触れる script（呼ぶ script が触れるものも）は候補にせず、集約とも数えない（M7 #233）
+  const production = (name: string, seen: Set<string>): boolean => {
+    const body = bodies.get(name) ?? "";
+    if (productionCommandsIn(body).length > 0) return true;
+    return refsOf(body).some((r) => !seen.has(r) && production(r, new Set([...seen, r])));
+  };
   const referenced = new Set<string>();
-  for (const body of bodies.values()) for (const ref of refsOf(body)) referenced.add(ref);
+  for (const [name, body] of bodies)
+    if (!production(name, new Set([name]))) for (const ref of refsOf(body)) referenced.add(ref);
   const out: Raw[] = [];
   for (const name of bodies.keys()) {
+    if (production(name, new Set([name]))) continue;
     const categories = categoriesOf(name, new Set([name]));
     if (categories !== "rewrites" && categories.length === 0) continue;
     // 集約から呼ばれる script は、集約を動かせば動くので候補にしない
@@ -322,10 +333,17 @@ function makefileCandidates(view: RepoView, dir: string): Raw[] {
     }
     return [...all];
   };
+  const production = (name: string, seen: Set<string>): boolean => {
+    const body = (targets.get(name)?.recipe ?? []).join("\n");
+    if (productionCommandsIn(body).length > 0) return true;
+    return refsOf(name).some((r) => !seen.has(r) && production(r, new Set([...seen, r])));
+  };
   const referenced = new Set<string>();
-  for (const name of targets.keys()) for (const ref of refsOf(name)) referenced.add(ref);
+  for (const name of targets.keys())
+    if (!production(name, new Set([name]))) for (const ref of refsOf(name)) referenced.add(ref);
   const out: Raw[] = [];
   for (const [name, entry] of targets) {
+    if (production(name, new Set([name]))) continue;
     const categories = categoriesOf(name, new Set([name]));
     if (categories !== "rewrites" && categories.length === 0) continue;
     if (referenced.has(name) && categories !== "rewrites") continue;
