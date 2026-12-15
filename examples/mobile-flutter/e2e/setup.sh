@@ -89,8 +89,9 @@ if [ "$TARGET" = android ]; then
   image="system-images;android-35;google_apis;$abi"
   sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
   log "Android SDK の部品"
+  # NDK は Flutter（FLUTTER_VERSION）の flutter.ndkVersion。入れておかないと、E2E のビルドの中で Gradle が取ってくる
   (yes || true) | "$sdkmanager" --sdk_root="$ANDROID_HOME" --licenses > /dev/null
-  "$sdkmanager" --sdk_root="$ANDROID_HOME" --install "platform-tools" "emulator" "platforms;android-35" "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0" "$image" > "$ROOT/dl/sdkmanager.log"
+  "$sdkmanager" --sdk_root="$ANDROID_HOME" --install "platform-tools" "emulator" "platforms;android-35" "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0" "ndk;28.2.13676358" "$image" > "$ROOT/dl/sdkmanager.log"
   log "AVD okloom-mobile"
   ANDROID_AVD_HOME="$ROOT/avd" ANDROID_SDK_ROOT="$ANDROID_HOME" \
     "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n okloom-mobile -k "$image" -d pixel_6 --force <<< "no" > /dev/null

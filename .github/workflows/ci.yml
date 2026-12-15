@@ -203,6 +203,23 @@ jobs:
       - run: dart format --output=none --set-exit-if-changed lib test e2e
       - run: flutter test
       - run: dart run e2e/run.dart ${{ matrix.platform }}
+      # E2E が落ちたら、原因を調べる材料（ランナーのメモリとディスク、カーネルのログ、端末の出力とログ）を残す
+      - name: show the state of the runner and the device (on failure)
+        if: failure()
+        run: |
+          free -m || vm_stat || true
+          df -h . "$RUNNER_TEMP" || true
+          if [ "$RUNNER_OS" = Linux ]; then sudo dmesg | tail -n 60 || true; fi
+          tail -n 60 e2e-results/android/device.log || true
+          grep -n -E "System server process .* has been created|FATAL EXCEPTION|lowmemorykiller|Watchdog: \*\*\*" e2e-results/android/logcat.txt | tail -n 40 || true
+          tail -n 40 e2e-results/android/logcat.txt || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mobile-flutter-e2e-results-${{ matrix.platform }}
+          path: examples/mobile-flutter/e2e-results/
+          if-no-files-found: ignore
+          retention-days: 14
       # 検証ゲートが OS ごとの E2E を動かし、スクリーンショットを証拠に集めることと、init がスマホのコマンドと
       # 観点を作り、差分テストの対象にしないことを確かめる。Android（Ubuntu）だけで回す
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
