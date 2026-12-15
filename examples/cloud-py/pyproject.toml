@@ -1,0 +1,52 @@
+[project]
+name = "dailysales"
+version = "0.1.0"
+description = "S3 の売上の CSV を日ごとに集計する AWS Lambda のジョブとサービス（Okloom の試行用サンプル）"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.14.11"
+dependencies = [
+  "boto3==1.44.20",
+]
+
+[project.scripts]
+dailysales-invoke = "dailysales.invoke:main"
+
+[dependency-groups]
+dev = [
+  "moto[server]==5.2.7",
+  "mypy==2.4.1",
+  "pytest==9.2.0",
+  "ruff==0.17.6",
+]
+
+[build-system]
+requires = ["uv_build==0.13.13"]
+build-backend = "uv_build"
+
+[tool.uv]
+# 依存は公開から 7 日を過ぎた版だけを選ぶ（ルートの CLAUDE.md「依存関係」）
+exclude-newer = "2026-12-08T00:00:00Z"
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "SIM", "RUF"]
+# 日本語の文やコメントで全角の括弧やコロンを使うため、紛らわしい文字の検出は外す
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+files = ["src", "tests"]
+
+[[tool.mypy.overrides]]
+# boto3・botocore・moto は型の情報を持たない
+module = ["boto3", "boto3.*", "botocore", "botocore.*", "moto", "moto.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = ["--strict-markers", "--import-mode=importlib"]
