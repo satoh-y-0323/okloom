@@ -134,7 +134,6 @@ function env(script?: string): NodeJS.ProcessEnv {
     OKLOOM_CLAUDE: fakeClaude,
     ...(script === undefined ? {} : { OKLOOM_FAKE_CLAUDE_SCRIPT: script }),
     OKLOOM_MERGE_POLL_MS: "20",
-    OKLOOM_MERGE_SETTLE_MS: "0",
     OKLOOM_MERGE_TIMEOUT_MS: "30000",
   };
 }

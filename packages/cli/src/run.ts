@@ -284,7 +284,6 @@ worktree・ブランチ・PR を残して、Issue を取り込む前に戻す（
   OKLOOM_CLAUDE    起動する claude のパス（既定: claude）
   OKLOOM_GH        起動する gh のパス（既定: gh）
   OKLOOM_MERGE_POLL_MS     自動マージで GitHub と順番待ちを読み直す間隔（既定: 15000）
-  OKLOOM_MERGE_SETTLE_MS   push の後、チェックが現れるのを待つ時間（既定: 60000）
   OKLOOM_MERGE_TIMEOUT_MS  順番待ちと、取り込みからマージまでの上限（既定: 3600000）
 `;
 

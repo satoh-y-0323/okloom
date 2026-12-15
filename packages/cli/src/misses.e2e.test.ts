@@ -161,7 +161,6 @@ test("okloom misses：2 件以上の PR の見落としから、反証に耐え�
     OKLOOM_FAKE_GH_STATE: ghState,
     OKLOOM_CLAUDE: fakeClaude,
     OKLOOM_MERGE_POLL_MS: "20",
-    OKLOOM_MERGE_SETTLE_MS: "0",
     OKLOOM_MERGE_TIMEOUT_MS: "30000",
   };
   let scripts = 0;

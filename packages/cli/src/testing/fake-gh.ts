@@ -47,6 +47,11 @@
  *   gh pr view <URL> --json <fields>
  *     （head は origin のブランチの先端を読む。マージした PR の head はマージしたときの先端。reviews は状態の reviews。mergeStateStatus は、ベースの先端を含めば CLEAN、
  *       含まず衝突しなければ CLEAN、衝突すれば DIRTY。チェックは状態の ci に従う）
+ *   gh run list --commit <sha> --limit <n> --json <fields>
+ *     （head がそのコミットの開いている PR の、状態の ci のうち workflow のあるものを、ワークフローごとの
+ *       pull_request の実行として返す）
+ *   gh api repos/<o>/<r>/branches/<b>・gh api repos/<o>/<r>/rules/branches/<b>
+ *     （状態の requiredChecks・rulesetChecks を必須チェックとして返す。branchUnreadable なら前者は HTTP 403）
  *   gh pr edit <URL> --add-label <a,b>
  *   gh pr comment <URL> --body-file -
  *     （number・url・createdAt・mergedAt・closedAt も返す。head とマージできるかを聞かれたときだけ origin を読む）
@@ -117,6 +122,16 @@ export type FakeGhCheck = {
   readonly conclusion: "SUCCESS" | "FAILURE";
   /** この回数の pr view までは IN_PROGRESS を返す（既定 0） */
   readonly pendingViews?: number;
+  /**
+   * この回数の pr view までは、チェックも実行も返さない（GitHub がチェックを遅れて登録する。既定 0）。
+   * pendingViews は、現れた後も含めた pr view の回数で数える
+   */
+  readonly hiddenViews?: number;
+  /**
+   * このチェックを動かすワークフローの名前。gh run list --commit が、同じ名前のチェックをまとめて
+   * pull_request の実行 1 つとして返す（チェックがすべて終われば completed、1 つでも FAILURE なら failure）
+   */
+  readonly workflow?: string;
 };
 
 export type FakeGhPullRequest = {
@@ -208,6 +223,15 @@ export type FakeGhState = {
   /** すべての PR の head に付ける偽の CI。無ければチェックなし */
   ci?: FakeGhCheck[];
   /**
+   * ベースブランチの保護の必須チェック（gh api repos/<o>/<r>/branches/<b> の protection.required_status_checks.contexts）。
+   * 無ければ保護なし
+   */
+  requiredChecks?: string[];
+  /** ルールセットの必須チェック（gh api repos/<o>/<r>/rules/branches/<b> の required_status_checks） */
+  rulesetChecks?: string[];
+  /** true なら、gh api repos/<o>/<r>/branches/<b> が権限のエラー（HTTP 403）で失敗する */
+  branchUnreadable?: boolean;
+  /**
    * 次の pr merge の直前に、ベースのブランチをこのコミットに進める（ほかの clone のマージが、
    * Okloom の確認とマージの間に入った競合を作る）。使ったら消す
    */
@@ -267,6 +291,11 @@ function findIssue(state: FakeGhState, number: string | undefined): FakeGhIssue 
     process.exit(1);
   }
   return issue;
+}
+
+/** pr view の回数で、もう現れたチェック（hiddenViews を過ぎたもの） */
+function visibleChecks(state: FakeGhState, pr: FakeGhPullRequest): FakeGhCheck[] {
+  return (state.ci ?? []).filter((check) => (pr.views ?? 0) > (check.hiddenViews ?? 0));
 }
 
 function findPullRequest(state: FakeGhState, ref: string | undefined): FakeGhPullRequest {
@@ -476,6 +505,50 @@ function handleApi(state: FakeGhState, args: readonly string[]): void {
     );
     return;
   }
+  const branch = /^repos\/[^/]+\/[^/]+\/(rules\/)?branches\/([^?]+)(?:\?.*)?$/.exec(endpoint ?? "");
+  if (branch !== null) {
+    if (rest.length > 0) fail(`対応していない gh api です: ${args.join(" ")}`);
+    const name = decodeURIComponent(branch[2] ?? "");
+    if (branch[1] !== undefined) {
+      const checks = state.rulesetChecks ?? [];
+      const rules =
+        checks.length === 0
+          ? []
+          : [
+              {
+                type: "required_status_checks",
+                ruleset_id: 1,
+                parameters: {
+                  required_status_checks: checks.map((context) => ({ context })),
+                  strict_required_status_checks_policy: false,
+                },
+              },
+            ];
+      process.stdout.write(`${JSON.stringify(rules)}\n`);
+      return;
+    }
+    if (state.branchUnreadable === true) {
+      process.stdout.write(`{"message":"Resource not accessible by integration","status":"403"}`);
+      process.stderr.write("gh: Resource not accessible by integration (HTTP 403)\n");
+      process.exit(1);
+    }
+    const contexts = state.requiredChecks ?? [];
+    process.stdout.write(
+      `${JSON.stringify({
+        name,
+        protected: contexts.length > 0,
+        protection: {
+          enabled: contexts.length > 0,
+          required_status_checks: {
+            enforcement_level: contexts.length > 0 ? "non_admins" : "off",
+            contexts,
+            checks: contexts.map((context) => ({ context, app_id: null })),
+          },
+        },
+      })}\n`,
+    );
+    return;
+  }
   const advisory = /^repos\/[^/]+\/[^/]+\/security-advisories\/([^/]+)$/.exec(endpoint ?? "");
   if (advisory !== null) {
     if (rest.length > 0) fail(`対応していない gh api です: ${args.join(" ")}`);
@@ -583,6 +656,36 @@ function handle(statePath: string): void {
     );
     return;
   }
+  if (group === "run" && command === "list") {
+    const commit = one("--commit") ?? fail("gh run list は --commit だけに対応しています");
+    const fields = (one("--json") ?? fail("--json がありません")).split(",");
+    // head がこのコミットの、開いている PR の CI を返す
+    const pr = (state.pullRequests ?? []).find(
+      (p) => (p.state ?? "OPEN") === "OPEN" && remoteRef(p.head) === commit,
+    );
+    const groups = new Map<string, FakeGhCheck[]>();
+    for (const check of pr === undefined ? [] : visibleChecks(state, pr)) {
+      if (check.workflow === undefined) continue;
+      groups.set(check.workflow, [...(groups.get(check.workflow) ?? []), check]);
+    }
+    const runs = [...groups].map(([workflowName, checks]) => {
+      const pending = checks.some((check) => (pr?.views ?? 0) <= (check.pendingViews ?? 0));
+      const full: Record<string, unknown> = {
+        workflowName,
+        event: "pull_request",
+        headSha: commit,
+        status: pending ? "in_progress" : "completed",
+        conclusion: pending
+          ? ""
+          : checks.some((check) => check.conclusion === "FAILURE")
+            ? "failure"
+            : "success",
+      };
+      return Object.fromEntries(fields.map((field) => [field, full[field]]));
+    });
+    process.stdout.write(`${JSON.stringify(runs)}\n`);
+    return;
+  }
   if (group === "pr" && command === "view") {
     const pr = findPullRequest(state, positional[0]);
     pr.views = (pr.views ?? 0) + 1;
@@ -605,7 +708,7 @@ function handle(statePath: string): void {
       headRefOid: prState === "OPEN" ? head : (pr.mergedHeadCommit ?? pr.headCommit),
       mergeStateStatus: mergeable ? "CLEAN" : "DIRTY",
       reviewDecision: "",
-      statusCheckRollup: (state.ci ?? []).map((check) => {
+      statusCheckRollup: visibleChecks(state, pr).map((check) => {
         const pending = (pr.views ?? 0) <= (check.pendingViews ?? 0);
         return {
           __typename: "CheckRun",

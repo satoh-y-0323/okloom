@@ -114,7 +114,6 @@ function fixture(name: string) {
     OKLOOM_FAKE_CLAUDE_SCRIPT: scriptPath,
     OKLOOM_PLUGIN_DIR: pluginDir,
     OKLOOM_MERGE_POLL_MS: "20",
-    OKLOOM_MERGE_SETTLE_MS: "0",
     OKLOOM_MERGE_TIMEOUT_MS: "30000",
     OKLOOM_AUDIT_TEST_API_TOKEN: ENV_SECRET,
   };

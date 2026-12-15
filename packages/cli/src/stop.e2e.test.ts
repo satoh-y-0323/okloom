@@ -103,7 +103,6 @@ function fixture(name: string) {
     OKLOOM_CLAUDE: fakeClaude,
     OKLOOM_FAKE_CLAUDE_SCRIPT: scriptPath,
     OKLOOM_MERGE_POLL_MS: "20",
-    OKLOOM_MERGE_SETTLE_MS: "0",
     OKLOOM_MERGE_TIMEOUT_MS: "30000",
   };
   return {

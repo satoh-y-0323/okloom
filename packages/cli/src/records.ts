@@ -17,6 +17,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { CI_VERDICTS, type CiExpectation } from "./ci-expectation.ts";
 import {
   EFFORTS,
   INCIDENT_SEVERITIES,
@@ -315,6 +316,11 @@ export type MergeRoundRecord = {
   /** マージの直前の承認判定。そこまで進まなければ null */
   readonly approval: ApprovalRecord | null;
   readonly outcome: MergeRoundOutcome;
+  /**
+   * push したコミットに CI が来るはずかの判定と根拠（ci-expectation.ts。decisions.md「M7 #244」）。push まで
+   * 進まなかった巡と、この項目を足す前の記録は null
+   */
+  readonly ci: CiExpectation | null;
 };
 
 export type MergeRecord = {
@@ -1071,6 +1077,16 @@ function approvalOf(value: unknown, path: string): ApprovalRecord {
   };
 }
 
+function ciExpectationOf(value: unknown, path: string): CiExpectation {
+  const c = objectAt(value, path);
+  return {
+    verdict: oneOf(c, "verdict", path, CI_VERDICTS),
+    requiredChecks: stringsAt(c, "requiredChecks", path),
+    workflows: stringsAt(c, "workflows", path),
+    reasons: stringsAt(c, "reasons", path),
+  };
+}
+
 function mergeOf(value: unknown, path: string): MergeRecord {
   const m = objectAt(value, path);
   const after =
@@ -1101,6 +1117,7 @@ function mergeOf(value: unknown, path: string): MergeRecord {
         gate: r.gate === null ? null : gateSummaryOf(r.gate, `${rp}.gate`),
         approval: r.approval === null ? null : approvalOf(r.approval, `${rp}.approval`),
         outcome: oneOf(r, "outcome", rp, MERGE_ROUND_OUTCOMES),
+        ci: r.ci === undefined || r.ci === null ? null : ciExpectationOf(r.ci, `${rp}.ci`),
       };
     }),
     mergeCommit: nullableStringAt(m, "mergeCommit", path),
