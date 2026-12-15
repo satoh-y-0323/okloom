@@ -3,7 +3,13 @@
     dailysales-invoke job [--date YYYY-MM-DD | --time ISO8601]
     dailysales-invoke service METHOD PATH
 
-結果を JSON で標準出力に出す。ジョブが失敗したら、理由を標準エラーに出して終了コード 1。
+結果を JSON で標準出力に出す。失敗したら、決まった短い文を標準エラーに出して終了コード 1。
+
+- ジョブの入力の誤り：「ジョブが失敗しました: <ファイルと行と理由>」
+- 設定の環境変数がない：「設定がありません: <理由>」
+- AWS（手元ではエミュレーター）に接続できない・認証できない・資源がない：
+  「AWS を呼べません: <エラーの種類>」
+  （接続先やパスは文に入れない。どの OS・版でも同じ文になるように）
 """
 
 import argparse
@@ -12,7 +18,9 @@ import sys
 from datetime import UTC, datetime
 from typing import Any
 
-from dailysales import job, service
+from botocore.exceptions import BotoCoreError, ClientError
+
+from dailysales import job, service, settings
 from dailysales.aggregate import SalesError
 
 
@@ -47,15 +55,25 @@ def main(argv: list[str] | None = None) -> int:
     service_parser.add_argument("path")
     args = parser.parse_args(argv)
 
-    if args.target == "job":
-        time = args.time or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-        try:
+    try:
+        if args.target == "job":
+            time = args.time or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             result = job.handler(scheduled_event(time, args.date))
-        except SalesError as e:
-            print(f"ジョブが失敗しました: {e}", file=sys.stderr)
-            return 1
-    else:
-        result = service.handler(url_event(args.method, args.path))
+        else:
+            result = service.handler(url_event(args.method, args.path))
+    except SalesError as e:
+        print(f"ジョブが失敗しました: {e}", file=sys.stderr)
+        return 1
+    except settings.SettingsError as e:
+        print(f"設定がありません: {e}", file=sys.stderr)
+        return 1
+    except ClientError as e:
+        code = e.response.get("Error", {}).get("Code", "ClientError")
+        print(f"AWS を呼べません: {code}", file=sys.stderr)
+        return 1
+    except BotoCoreError as e:
+        print(f"AWS を呼べません: {type(e).__name__}", file=sys.stderr)
+        return 1
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
     return 0
 

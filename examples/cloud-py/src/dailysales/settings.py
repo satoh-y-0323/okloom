@@ -7,6 +7,10 @@ import os
 from dataclasses import dataclass
 
 
+class SettingsError(RuntimeError):
+    """設定の環境変数がない。"""
+
+
 @dataclass(frozen=True)
 class Settings:
     sales_bucket: str
@@ -16,7 +20,7 @@ class Settings:
 def load() -> Settings:
     missing = [n for n in ("SALES_BUCKET", "SUMMARY_TABLE") if not os.environ.get(n)]
     if missing:
-        raise RuntimeError(f"環境変数 {', '.join(missing)} がありません")
+        raise SettingsError(f"環境変数 {', '.join(missing)} がありません")
     return Settings(
         sales_bucket=os.environ["SALES_BUCKET"], summary_table=os.environ["SUMMARY_TABLE"]
     )
