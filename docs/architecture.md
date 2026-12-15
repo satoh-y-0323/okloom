@@ -231,7 +231,7 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 
 Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベースブランチの既定を読み書きする処理は、置き場所（いまは GitHub）に依らない 1 つの口 `Forge`（`packages/cli/src/forge.ts`）を通す。M7 でお試しモード（手元のファイル）と GitLab を足すときに、呼ぶ側を変えずに実装を足すため。決めたことと理由は `docs/decisions.md`「M7 #229」。
 
-- **開き方**：呼ぶ側は `open-forge.ts` の `openForge({ cwd, repo, env })` で開いた `Forge` だけを使い、置き場所の実装を直接作らない。いまは GitHub の実装（`github.ts` の `GitHub`。`gh` を起動するのは Okloom でここだけ）を返す。置き場所を足すときは、ここで選ぶ
+- **開き方**：呼ぶ側は `open-forge.ts` の `openForge` で開いた `Forge` だけを使い、置き場所の実装を直接作らない。置き場所の種類は `kind` で選ぶ：既定の `github`（`github.ts` の `GitHub`。`gh` を起動するのは Okloom でここだけ）と、お試しモードの `local`（`local-forge.ts` の `LocalForge`。次の節）。GitLab を足すときも、ここに種類を足す
 - **失敗**：どの操作も `ForgeError` を投げる。GitHub の失敗 `GitHubError` はこれを継ぐので、呼ぶ側は `ForgeError` で受ける
 - **指し方**：Issue は番号、PR は URL の文字列で指す
 - **口の操作**
@@ -246,6 +246,18 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
 - **共通の言葉**：状態の言葉は GitHub の言葉をそのまま共通の言葉にする（PR の `state` の OPEN・CLOSED・MERGED、`mergeStateStatus` の CLEAN・BEHIND・DIRTY・BLOCKED・UNKNOWN など、`reviewDecision`、レビューの状態、PR の操作の種類 `MergedEvent` など、書き手の `type` の User・Bot）。ほかの置き場所の実装は、この言葉に写して返す。実行記録と監査ログに残す値（停止の合図の `source: "github"`、監査ログの人の `kind: "github"`）も変えない
 - **口の外に残すもの**：GitHub だけの機能（セキュリティアドバイザリー `securityAdvisory`・一時的な非公開フォーク `repositoryInfo`・`nameWithOwner`・フォークの中の PR の作成、読むだけの gh に絞る守り `readOnly`・`allowPullRequestCreate`）は口に入れない。`okloom security` の処理（`security.ts`・`security-fix.ts`・`evidence.ts`）だけが `github.ts` の `GitHub` を直接使う。GitHub のセキュリティアドバイザリーそのものの流れ（13 章）で、GitLab では別の仕組み（機密の Issue など）になり、お試しモードには無い。守りは「公開の場所に書かない」を gh の引数で決定論に守るもので、置き場所ごとに形が違う
 - **検証ゲートとの関係**：検証ゲート（`gate.ts`）は `gh` を呼ばず、置き場所を読み書きしない（証拠の一覧を PR の本文に載せる文を作るだけで、PR を作るのは `run.ts` が口で行う）
+
+### お試しモード（M7 #230）
+
+他部署・他社の人が、GitHub のリポジトリ・ラベル・権限を整える前に、自分のアプリで 1 件動かして、何をしてくれるか・費用がどれくらいかを見られるようにする。`okloom run --local`（やり直しは `okloom retry <実行 ID> --local`）で、置き場所の口を手元のファイルの実装（`local-forge.ts` の `LocalForge`）にし、GitHub と `gh` と `origin` を使わずに、作業役・検証ゲート・評価役の同じ流れを通す。決めたことと理由は `docs/decisions.md`「M7 #230」。
+
+- **Issue**：`<プロジェクト>/.okloom/inbox/<番号>-<名前>.md`（`<番号>.md` でもよい）。番号はファイル名の先頭の数字で、人が付ける。題名は最初の `# ` の行、本文は残り（見出しはタスクのテンプレートと同じ）。ラベルは使わず、inbox のファイルにはどれも設定の `issueLabels` が付いているものとして扱う。番号のないファイル・番号が重なるファイルは、警告を出して取り込まない
+- **書き手の権限**：手元のファイルを書けるのは手元の人だけなので、書き手を固定の名前 `local` とし、権限を admin として返す（`trust.ts` の規則はそのまま）。書き換えの履歴は持たず、取り込んだ後の書き換えは題名と本文の指紋（`issueDigest`）で見分ける
+- **状態**：Okloom の印（取り込み中・人に回した・隔離・返事待ち）・Okloom のコメント・手元の PR は、git の共通ディレクトリの下の `okloom/local/<プロジェクト>/state.json` に置く。人に回した・返事待ち・隔離の印は、inbox のファイルの中身が印を付けたときから変わると外れる（GitHub で人がラベルを外すのに当たる）。緊急停止はファイルの合図（`okloom/STOP`）だけが効く
+- **報告**：PR の本文と人に回すコメント（見出しの不足・不合格の理由・障害の質問など）を、`<プロジェクト>/.okloom/outbox/<番号>.md` に時刻つきで追記する。ファイルの頭に、GitHub の言葉（PR・ラベルを外す）の手元での読み替えを書く。障害の Issue の質問への答えは、inbox のファイルに項目を書き足してもらう（コメントの仕組みは持たない）
+- **手元の PR**：合格したコミットを指す手元のブランチ `okloom/issue-<番号>-<実行 ID>`。URL は報告のファイルの `file:` の URL に `#pr-<連番>` を付けたもの。記録したコミットがベースのブランチに取り込まれていればマージ済み、ブランチが残っていれば開いている（その Issue を取り込み直さない）、消えていれば閉じた、として読む。自動マージはしない（`mergePullRequest` は断る）。CI を待つ機能 `ci` は持たない。監査ログの同期・`okloom metrics`・`okloom misses`・`okloom incident-cases` は、手元の PR（`file:` の URL）を置き場所に聞かない
+- **ベースとリモート**：ベースのブランチとコミットを決め、合格したコミットを置く処理は、口の外の小さな部品 `repo-remote.ts` の `RepoRemote` にまとめる。`originRemote`（GitHub。後の GitLab も同じ）は `base-branch.ts` の順でベースのブランチを探し、origin から fetch した先頭をベースのコミットにし、合格したコミットを push する。`localRemote` は `--base` か利用者のチェックアウトのいまのブランチをベースにし、fetch せずに手元のブランチの先頭を使い、合格したコミットは手元のブランチに残すだけで push しない
+- **GitHub の運用に移る**：設定（`.okloom/config.json`）と実行記録はそのまま使える。リポジトリを GitHub に push し、まだ片付いていない inbox のファイルを同じ見出しの Issue にして `issueLabels` のラベルを付け、`--local` を外す。inbox を Issue に写すコマンドはまだない
 
 ## 8. テストの品質ルール（既定のルールパック）
 

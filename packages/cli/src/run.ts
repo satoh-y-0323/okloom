@@ -34,7 +34,6 @@ import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { type ApprovalDecision, type FileChange, judgeApproval, parseNumstat } from "./approval.ts";
 import { syncAuditAfterRun } from "./audit.ts";
-import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import {
   BASELINE_FILE,
   baselineFilePath,
@@ -127,6 +126,7 @@ import {
   parseIssueBody,
 } from "./issue.ts";
 import { formatSweep, type LeftoverSweep } from "./leftover-processes.ts";
+import { LOCAL_INBOX_DIR, LOCAL_OUTBOX_DIR, type LocalForge } from "./local-forge.ts";
 import { autoMerge, type MergeTiming, mergeTimingFromEnv, summarizeGate } from "./merge.ts";
 import { openForge } from "./open-forge.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
@@ -153,6 +153,7 @@ import {
   type TraceRecord,
   writeRunRecord,
 } from "./records.ts";
+import { localRemote, originRemote, type RepoRemote } from "./repo-remote.ts";
 import {
   formatHandOffComment,
   formatMergedIssueComment,
@@ -263,6 +264,10 @@ Issue 1 件あたりの費用と時間の上限（設定の budget。既定 $5�
 設定の modes で、①②③ と hook ごとに off・observe・enforce を選べる（既定は enforce）。observe の
 段は落ちても止めずに実行記録に残す。enforce でない段があれば、PR は自動マージせずに人に回す。
 PR の本文（と自動マージのコミット）には、検証の記録（Okloom-Verified-By などの行）を残す。
+--local を付けるとお試しモードになる（GitHub と gh を使わない）。プロジェクトの ${LOCAL_INBOX_DIR}/ の
+<番号>-<名前>.md を Issue として取り込み（ラベルは見ない）、ベースは手元のいまのブランチ、合格したコミットは
+手元のブランチに残して push せず、PR の本文と人に回すコメントを ${LOCAL_OUTBOX_DIR}/<番号>.md に書く。
+自動マージはしない。人に回した Issue は、inbox のファイルを書き換えると取り込み直す。
 緊急停止（okloom stop。手順は docs/emergency-stop.md）の合図があれば、Issue を取り込まずに終わる。
 動いている実行は次の区切り（setup・作業役・検証ゲート・評価役・PR の作成・自動マージの前）で止まり、
 worktree・ブランチ・PR を残して、Issue を取り込む前に戻す（自動マージを止めた PR は人に回す）。
@@ -277,6 +282,7 @@ worktree・ブランチ・PR を残して、Issue を取り込む前に戻す（
   --base <branch>  ベースブランチ（既定: ${REMOTE} の既定のブランチ。refs/remotes/${REMOTE}/HEAD がなければ git ls-remote・gh で調べる）
   --repo <o/r>     Issue を読むリポジトリ（既定: gh がいまのリポジトリから決める）
   --no-merge       PR を作るところで止め、自動マージしない
+  --local          お試しモード（手元のファイルの Issue。GitHub を使わない。--base の既定はいまのブランチ）
   -h, --help       この説明を表示する
 
 環境変数:
@@ -371,6 +377,11 @@ type RunOptions = {
   readonly base: string | undefined;
   readonly repo: string | undefined;
   readonly merge: boolean;
+  /**
+   * お試しモード（decisions.md「M7 #230」）。Issue を手元のファイル（local-forge.ts）から読み、ベースは手元の
+   * ブランチ、合格したコミットは手元のブランチに残して報告のファイルに書く。自動マージはしない
+   */
+  readonly local: boolean;
   /** `okloom retry` なら、やり直す Issue ともとの実行 */
   readonly retry?: RetryTarget;
 };
@@ -703,7 +714,9 @@ async function execute(
     } catch {
       // git のリポジトリでなければ、書く先がない
     }
-    if (repoRoot !== null) syncAuditAfterRun({ repoRoot, env, repo: options.repo, output });
+    if (repoRoot !== null) {
+      syncAuditAfterRun({ repoRoot, env, repo: options.repo, output, local: options.local });
+    }
   }
 }
 
@@ -727,18 +740,17 @@ async function executeRun(
       .replace(/^\.\/?/, "")
       .replace(/\/+$/, "") || ".";
 
-  // origin の既定のブランチは、ほかのコマンドと同じ順（origin/HEAD → git ls-remote → gh）で探す（docs/decisions.md「#194」「#212」）
-  const resolved = resolveBaseBranch(repoRoot, { base: options.base, repo: options.repo, env });
-  if (!resolved.ok) throw new RunError(baseBranchHint(resolved.reason));
+  // ベースのブランチとコミットを決め、合格したコミットを置く先（repo-remote.ts）。お試しモードは手元のブランチ
+  const remote = options.local
+    ? localRemote(repoRoot, { git })
+    : originRemote(repoRoot, { repo: options.repo, env, git });
+  const resolved = remote.resolveBase(options.base);
+  if (!resolved.ok) throw new RunError(remote.baseHint(resolved.reason));
   const baseBranch = resolved.branch;
   if (options.base === undefined) {
-    output.stdout(`ベースのブランチ: ${REMOTE}/${baseBranch}（${resolved.source}）\n`);
+    output.stdout(`ベースのブランチ: ${remote.baseLabel(baseBranch)}（${resolved.source}）\n`);
   }
-  git(["fetch", "--quiet", REMOTE, baseBranch], repoRoot);
-  const baseCommit = git(
-    ["rev-parse", "--verify", `refs/remotes/${REMOTE}/${baseBranch}^{commit}`],
-    repoRoot,
-  );
+  const baseCommit = remote.baseCommit(baseBranch);
   const config = readConfigAtRef({ repoDir: repoRoot, ref: baseCommit, projectDir });
   // 準備完了かをファイルだけで判定する。準備完了でなくても止めず、警告して run.json に残す（M3 #95）
   const readiness = judgeRunReadiness(repoRoot, projectDir);
@@ -755,7 +767,21 @@ async function executeRun(
     now: new Date(),
   });
 
-  const forge = openForge({ cwd: repoRoot, repo: options.repo, env });
+  const forge = options.local
+    ? openForge({
+        kind: "local",
+        repoRoot,
+        projectDir,
+        issueLabels: config.issueLabels,
+        warn: (message) => output.stderr(`okloom run: ${message}\n`),
+      })
+    : openForge({ cwd: repoRoot, repo: options.repo, env });
+  if (options.local) {
+    const local = forge as LocalForge;
+    output.stdout(
+      `お試しモード: Issue は ${local.inboxDir} から読み、報告は ${local.outboxDir} に書きます。合格したコミットは手元のブランチに残し、自動マージはしません\n`,
+    );
+  }
   // 緊急停止の合図があれば、Issue を取り込まずに終わる（decisions.md「M7 #227」）
   const stopGuard = createStopGuard(stopFileOf(repoRoot), forge, output);
   const stopped = stopGuard("pick");
@@ -813,6 +839,7 @@ async function executeRun(
     readiness,
     stackNotes,
     forge,
+    remote,
     timing,
     stopGuard,
   };
@@ -880,6 +907,8 @@ type SharedRun = {
   readonly readiness: RunRecord["readiness"];
   readonly stackNotes: ReturnType<typeof stackNotesAtRef>;
   readonly forge: Forge;
+  /** ベースと、合格したコミットを置く先（repo-remote.ts） */
+  readonly remote: RepoRemote;
   readonly timing: MergeTiming;
   /** 同時に動く検証ゲートの E2E の順番。並べないときは undefined */
   readonly e2eTurn?: E2eTurn | undefined;
@@ -1123,6 +1152,8 @@ async function runIssue(
             repoRoot,
             env: childEnv,
             merge: options.merge,
+            local: options.local,
+            remote: shared.remote,
             timing: shared.timing,
             e2eTurn: shared.e2eTurn,
             issueLabels: issue.labels,
@@ -2047,6 +2078,10 @@ type PullRequestContext = PassedResult & {
   readonly env: NodeJS.ProcessEnv;
   /** 自動マージしてよい PR をマージするか（`--no-merge` なら false） */
   readonly merge: boolean;
+  /** お試しモード。自動マージしない（decisions.md「M7 #230」） */
+  readonly local: boolean;
+  /** 合格したコミットを置く先（repo-remote.ts） */
+  readonly remote: RepoRemote;
   readonly timing: MergeTiming;
   /** 同時に動く検証ゲートの E2E の順番。並べないときは undefined */
   readonly e2eTurn: E2eTurn | undefined;
@@ -2113,8 +2148,8 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   let pushed = false;
   let pullRequest: string;
   try {
-    // 判定したコミットそのものを push する（worktree の HEAD がその後に動いていても載せない）
-    git(["push", "--quiet", REMOTE, `${headCommit}:refs/heads/${branch}`], worktree);
+    // 判定したコミットそのものを置く（origin なら push。worktree の HEAD がその後に動いていても載せない）
+    context.remote.publish({ worktree, commit: headCommit, branch });
     pushed = true;
     pullRequest = forge.createPullRequest({
       base: summary.base.branch,
@@ -2132,13 +2167,17 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   }
   log.update({ pullRequest });
   forge.editLabels(summary.issue.number, { remove: [LABEL_IN_PROGRESS] });
-  output.stdout(`PR を作りました: ${pullRequest}\n`);
+  output.stdout(
+    context.local
+      ? `手元の PR を作りました（ブランチ ${branch}）。報告: ${pullRequest}\n`
+      : `PR を作りました: ${pullRequest}\n`,
+  );
 
   // 自動マージ（decisions.md M2 #57）。PR が開いている間は Issue を取り込み直さないので、印は先に外してよい
   let exitCode = 0;
   /** 自動マージの途中で見つけた緊急停止 */
   const found: { stop: StopRecord | null } = { stop: null };
-  if (approval.autoMerge && context.merge) {
+  if (approval.autoMerge && context.merge && !context.local) {
     const merge = await autoMerge({
       runId: summary.runId,
       repoRoot: context.repoRoot,
@@ -2184,7 +2223,11 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       });
     }
   } else if (approval.autoMerge) {
-    output.stdout("--no-merge なので、自動マージしません\n");
+    output.stdout(
+      context.local
+        ? `お試しモードなので、自動マージしません。中身を確かめてから git merge ${branch} で取り込んでください\n`
+        : "--no-merge なので、自動マージしません\n",
+    );
   }
   context.finish("pr_created", null, found.stop === null ? {} : { stop: found.stop });
   output.stdout(`実行記録: ${runDir}\n`);
@@ -2232,6 +2275,7 @@ export async function runCommand(
     base?: string;
     repo?: string;
     "no-merge"?: boolean;
+    local?: boolean;
     help?: boolean;
   };
   try {
@@ -2242,6 +2286,7 @@ export async function runCommand(
         base: { type: "string" },
         repo: { type: "string" },
         "no-merge": { type: "boolean" },
+        local: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
       strict: true,
@@ -2264,6 +2309,7 @@ export async function runCommand(
         base: values.base,
         repo: values.repo,
         merge: values["no-merge"] !== true,
+        local: values.local === true,
       },
       output,
       env,
@@ -2296,6 +2342,7 @@ ${LABEL_QUARANTINED} は外してから取り込む。書き手の権限と見�
   --base <branch>  ベースブランチ（既定: 前の実行のベースブランチ）
   --repo <o/r>     Issue を読むリポジトリ（既定: gh がいまのリポジトリから決める）
   --no-merge       PR を作るところで止め、自動マージしない
+  --local          お試しモードの実行をやり直す（okloom run --local）
   -h, --help       この説明を表示する
 
 環境変数は okloom run と同じ（okloom run --help）。
@@ -2314,6 +2361,7 @@ export async function retryCommand(
     base?: string;
     repo?: string;
     "no-merge"?: boolean;
+    local?: boolean;
     help?: boolean;
   };
   let positionals: string[];
@@ -2326,6 +2374,7 @@ export async function retryCommand(
         base: { type: "string" },
         repo: { type: "string" },
         "no-merge": { type: "boolean" },
+        local: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
       strict: true,
@@ -2375,6 +2424,7 @@ export async function retryCommand(
         base: values.base ?? previous.base.branch,
         repo: values.repo,
         merge: values["no-merge"] !== true,
+        local: values.local === true,
         retry: { runId, issueNumber: previous.issue.number, force },
       },
       output,

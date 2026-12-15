@@ -52,6 +52,7 @@ import { type Forge, ForgeError, LABEL_NEEDS_REVIEW, type PullRequestReviewed } 
 import { GATE_RESULT_FILE } from "./gate.ts";
 import { INCIDENT_FIELDS, type IncidentFields } from "./incident.ts";
 import { INVESTIGATION_DIR } from "./investigation.ts";
+import { isLocalPullRequestUrl } from "./local-forge.ts";
 import { openForge } from "./open-forge.ts";
 import { inspectRepository, shellExecutor } from "./readiness.ts";
 import { type LoadedRun, readRunRecords, runsDirOf } from "./records.ts";
@@ -295,6 +296,8 @@ export function collectIncidentCases(input: {
       run.eval !== null ||
       run.incident === null ||
       run.pullRequest === null ||
+      // お試しモードの手元の PR（decisions.md「M7 #230」）は置き場所にない
+      isLocalPullRequestUrl(run.pullRequest) ||
       run.projectDir !== input.projectDir ||
       run.base.branch !== input.base
     ) {

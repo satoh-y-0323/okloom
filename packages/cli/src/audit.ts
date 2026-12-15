@@ -39,6 +39,7 @@ import type { Output } from "./cli.ts";
 import { type Forge, ForgeError, type PullRequestActivity } from "./forge.ts";
 import { createInvestigationRedactor } from "./investigation.ts";
 import { currentHost, currentProcessMark, judgeLiveness, parseProcessMark } from "./liveness.ts";
+import { isLocalPullRequestUrl } from "./local-forge.ts";
 import { openForge } from "./open-forge.ts";
 import { withRealPath } from "./real-path.ts";
 import {
@@ -875,7 +876,10 @@ export function syncAudit(input: {
         issue: run.issue.number === 0 ? null : run.issue.number,
       });
     }
-    const open = [...owners.keys()].filter((pr) => !pullRequestSettled(known, pr));
+    // お試しモードの手元の PR には操作の記録がないので、置き場所に聞かない（decisions.md「M7 #230」）
+    const open = [...owners.keys()].filter(
+      (pr) => !isLocalPullRequestUrl(pr) && !pullRequestSettled(known, pr),
+    );
     const read = open.length === 0 ? new Map() : input.forge.pullRequestActivities(open);
     for (const pr of open) {
       const owner = owners.get(pr);
@@ -906,9 +910,14 @@ export function syncAuditAfterRun(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly repo: string | undefined;
   readonly output: Output;
+  /** お試しモード（decisions.md「M7 #230」）。置き場所（GitHub）は読まない */
+  readonly local?: boolean;
 }): void {
   try {
-    const forge = openForge({ cwd: input.repoRoot, repo: input.repo, env: input.env });
+    const forge =
+      input.local === true
+        ? null
+        : openForge({ cwd: input.repoRoot, repo: input.repo, env: input.env });
     const result = syncAudit({ repoRoot: input.repoRoot, env: input.env, forge });
     for (const warning of result.warnings) {
       input.output.stderr(`okloom: 監査ログ: ${warning}\n`);

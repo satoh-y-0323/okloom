@@ -24,6 +24,7 @@ import { spawnSync } from "node:child_process";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { type Forge, ForgeError, type PullRequestTimeline } from "./forge.ts";
+import { isLocalPullRequestUrl } from "./local-forge.ts";
 import { openForge } from "./open-forge.ts";
 import {
   RUN_STATUSES,
@@ -716,7 +717,9 @@ export function metricsCommand(
   const pullRequests = new Map<string, PullRequestTimeline>();
   try {
     for (const run of runs) {
-      if (run.pullRequest !== null && !pullRequests.has(run.pullRequest)) {
+      // お試しモードの手元の PR（decisions.md「M7 #230」）は置き場所に聞かず、経過のわからない PR として数える
+      if (run.pullRequest === null || isLocalPullRequestUrl(run.pullRequest)) continue;
+      if (!pullRequests.has(run.pullRequest)) {
         pullRequests.set(run.pullRequest, forge.pullRequestTimeline(run.pullRequest));
       }
     }
