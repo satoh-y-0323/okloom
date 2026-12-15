@@ -35,6 +35,7 @@ import { readEvalResult } from "./eval.ts";
 import { harnessesDirOf } from "./harness.ts";
 import { evalsDirOf, runsDirOf } from "./records.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
+import { waitUntil } from "./testing/wait.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const repoRootOfThis = join(packageDir, "..", "..");
@@ -382,12 +383,15 @@ test("途中で止まった比較を --resume で続ける：終わった回を�
     stdout += chunk.toString("utf8");
   });
   const exited = new Promise<void>((resolveExit) => child.on("close", () => resolveExit()));
-  const deadline = Date.now() + 120_000;
-  while (s.callCount() < 7) {
-    assert.ok(Date.now() < deadline, `2 回目の新が始まりません\n${stdout}`);
-    assert.equal(child.exitCode, null, `比較が先に終わりました\n${stdout}`);
-    await new Promise((r) => setTimeout(r, 100));
-  }
+  await waitUntil(
+    "2 回目の新が始まるの",
+    () => {
+      assert.equal(child.exitCode, null, `比較が先に終わりました\n${stdout}`);
+      return s.callCount() >= 7;
+    },
+    120_000,
+    () => stdout,
+  );
   killTree(child, "SIGKILL");
   await exited;
 

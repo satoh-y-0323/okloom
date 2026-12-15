@@ -24,6 +24,7 @@ import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { type ApprovalDecision, judgeApproval, parseNumstat } from "./approval.ts";
 import type { Output } from "./cli.ts";
+import { type Clock, systemClock } from "./clock.ts";
 import { ConfigError, readConfigAtRef } from "./config.ts";
 import {
   type E2eTurn,
@@ -139,8 +140,9 @@ export async function acquireMergeLock(
   runId: string,
   timing: Pick<MergeTiming, "pollMs" | "timeoutMs">,
   onWait: (holder: string) => void = () => {},
+  clock: Clock = systemClock,
 ): Promise<MergeLock | null> {
-  const started = Date.now();
+  const started = clock.now();
   let told = false;
   for (;;) {
     const content = `${JSON.stringify({
@@ -155,7 +157,7 @@ export async function acquireMergeLock(
       writeSync(fd, content);
       closeSync(fd);
       return {
-        waitedMs: Date.now() - started,
+        waitedMs: clock.now() - started,
         release: () => {
           // 自分の印のときだけ消す
           if (readLock(lockPath) !== content) return;
@@ -193,8 +195,8 @@ export async function acquireMergeLock(
       onWait(holder);
       told = true;
     }
-    if (Date.now() - started >= timing.timeoutMs) return null;
-    await sleep(timing.pollMs);
+    if (clock.now() - started >= timing.timeoutMs) return null;
+    await clock.sleep(timing.pollMs);
   }
 }
 

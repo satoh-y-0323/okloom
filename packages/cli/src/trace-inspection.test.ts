@@ -14,11 +14,12 @@ import { after, test } from "node:test";
 import { type OkloomConfig, parseConfig } from "./config.ts";
 import type { Trace, TraceEntry, TraceToolEntry } from "./trace.ts";
 import {
-  evidenceUpdatedSince,
+  evidenceChangedSince,
   type InspectionContext,
   type InspectionResult,
   inspectTrace,
   runsCommand,
+  snapshotEvidence,
   TRACE_INSPECTIONS,
   tallyInspections,
 } from "./trace-inspection.ts";
@@ -340,16 +341,22 @@ test("根拠は最大 10 件まで残し、残りは数を書く", () => {
   assert.equal(result?.evidence[10], "ほか 2 件");
 });
 
-test("evidenceUpdatedSince は、時刻より後に更新された証拠のファイルだけを返す", () => {
+test("evidenceChangedSince は、控えた状態から増えたか変わった証拠のファイルだけを返す（時刻と比べない。#242）", () => {
   const dir = join(root, "evidence");
   mkdirSync(join(dir, "e2e-results", "sub"), { recursive: true });
   writeFileSync(join(dir, "e2e-results", "old.txt"), "old");
+  writeFileSync(join(dir, "e2e-results", "kept.txt"), "kept");
+  const before = snapshotEvidence(dir, ["e2e-results/", "report.xml", "none/"]);
+  assert.deepEqual([...before.keys()].sort(), ["e2e-results/kept.txt", "e2e-results/old.txt"]);
+  // 作業役が足したもの・書き換えたもの（大きさが変わる）。kept.txt は触らない
   writeFileSync(join(dir, "e2e-results", "sub", "new.txt"), "new");
+  writeFileSync(join(dir, "e2e-results", "old.txt"), "rewritten");
   writeFileSync(join(dir, "report.xml"), "x");
+  // 時計が戻って更新時刻が起動より前になっても、状態が変わったことで数える
   const past = new Date(Date.now() - 60_000);
   utimesSync(join(dir, "e2e-results", "old.txt"), past, past);
-  const since = new Date(Date.now() - 10_000);
-  assert.deepEqual(evidenceUpdatedSince(dir, ["e2e-results/", "report.xml", "none/"], since), [
+  assert.deepEqual(evidenceChangedSince(dir, ["e2e-results/", "report.xml", "none/"], before), [
+    "e2e-results/old.txt",
     "e2e-results/sub/new.txt",
     "report.xml",
   ]);

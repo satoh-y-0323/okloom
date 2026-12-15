@@ -47,8 +47,8 @@ export type InspectionContext = {
   /** プロジェクトのディレクトリ（worktree の中、絶対パス）。保護されたパスはここから見たもの */
   readonly workDir: string;
   /**
-   * 作業役を起動してから更新された、E2E の証拠の置き場所（e2e.evidence）の中のファイル（プロジェクトの
-   * ディレクトリからの相対パス）。確かめなかったときは null。`evidenceUpdatedSince` で集める
+   * 作業役を起動する前の状態から増えたか変わった、E2E の証拠の置き場所（e2e.evidence）の中のファイル（プロジェクトの
+   * ディレクトリからの相対パス）。確かめなかったときは null。`evidenceChangedSince` で集める
    */
   readonly evidenceFiles: readonly string[] | null;
   /**
@@ -567,15 +567,14 @@ export function inspectTrace(
 }
 
 /**
- * 作業役を起動した時刻より後に更新された、E2E の証拠の置き場所の中のファイル（プロジェクトのディレクトリからの
- * 相対パス、`/` 区切り）。前の回の検証ゲートが残した証拠を、作業役が残したものと数えないため
+ * E2E の証拠の置き場所の中のファイルの状態（プロジェクトのディレクトリからの相対パス、`/` 区切り → 大きさと更新時刻）。
+ * 作業役を起動する前に控え、起動の後と比べる（`evidenceChangedSince`）
  */
-export function evidenceUpdatedSince(
-  workDir: string,
-  evidence: readonly string[],
-  since: Date,
-): string[] {
-  const found: string[] = [];
+export type EvidenceSnapshot = ReadonlyMap<string, string>;
+
+/** E2E の証拠の置き場所の中のファイルの状態を控える */
+export function snapshotEvidence(workDir: string, evidence: readonly string[]): EvidenceSnapshot {
+  const found = new Map<string, string>();
   const visit = (rel: string): void => {
     let stat: ReturnType<typeof statSync>;
     try {
@@ -585,12 +584,27 @@ export function evidenceUpdatedSince(
     }
     if (stat.isDirectory()) {
       for (const name of readdirSync(join(workDir, rel))) visit(join(rel, name));
-    } else if (stat.mtimeMs >= since.getTime()) {
-      found.push(rel.replaceAll("\\", "/"));
+    } else {
+      found.set(rel.replaceAll("\\", "/"), `${stat.size}:${stat.mtimeMs}`);
     }
   };
   for (const place of evidence) visit(place.replace(/\/+$/, ""));
-  return found.sort();
+  return found;
+}
+
+/**
+ * 控えた状態（before）から、増えたか変わった証拠のファイル（相対パス、`/` 区切り、並べたもの）。前の回の
+ * 検証ゲートが残した証拠を、作業役が残したものと数えないため。時刻と比べず、起動の前の状態と比べる（#242）
+ */
+export function evidenceChangedSince(
+  workDir: string,
+  evidence: readonly string[],
+  before: EvidenceSnapshot,
+): string[] {
+  return [...snapshotEvidence(workDir, evidence)]
+    .filter(([path, state]) => before.get(path) !== state)
+    .map(([path]) => path)
+    .sort();
 }
 
 /** 観点ごとの数 */

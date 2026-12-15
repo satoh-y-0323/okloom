@@ -17,6 +17,7 @@ import { INCIDENT_FIELDS } from "./incident.ts";
 import { type LoadedRun, readRunRecords, runsDirOf } from "./records.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhCheck, FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
+import { waitUntil } from "./testing/wait.ts";
 import { parseVerificationTrailers } from "./verification.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
@@ -667,23 +668,21 @@ test("順番待ち：ほかの実行がマージの順番を持っていれば�
   // このテストのプロセス（生きている）が持っている印
   writeFileSync(lockPath, JSON.stringify({ pid: process.pid, host: hostname(), runId: "other" }));
   const pending = runAsync(f, "app", [worker("ok"), evaluator], "claude-script.json");
-  // 順番待ちに入った（待っていると表示した）のを見てから、しばらく待って印を消す。PR ができた時刻から
-  // 数えると、遅い機械では順番待ちに入るまでの時間が待ちに食い込む
-  const started = Date.now();
-  while (
-    !/のマージが終わるのを待っています/.test(pending.stdout()) &&
-    Date.now() - started < 60_000
-  ) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  await new Promise((resolve) => setTimeout(resolve, 800));
+  // 順番待ちに入った（待っていると表示した）のを見てから、まだマージしていないことを確かめて印を消す
+  await waitUntil(
+    "順番待ちに入るの",
+    () => /のマージが終わるのを待っています/.test(pending.stdout()),
+    60_000,
+    () => pending.stdout(),
+  );
+  assert.notEqual(f.state().pullRequests?.[0]?.state, "MERGED");
   rmSync(lockPath);
   const result = await pending;
   assert.equal(result.status, 0, result.stderr + result.stdout);
   assert.match(result.stdout, /ほかの実行（other）のマージが終わるのを待っています/);
   const run = runOf(f, 7);
   assert.equal(run.merge?.status, "merged");
-  assert.ok((run.merge?.lockWaitMs ?? 0) >= 500, String(run.merge?.lockWaitMs));
+  assert.equal(typeof run.merge?.lockWaitMs, "number");
 });
 
 test("同時に動く 2 つの okloom run（別のプロジェクト）は、マージが重ならず、後のものは先のマージを取り込む", async () => {
@@ -695,16 +694,14 @@ test("同時に動く 2 つの okloom run（別のプロジェクト）は、マ
   const first = runAsync(f, "app", [worker("ok"), evaluator], "script-app.json");
   // 先の実行が Issue を取り込んだ（fetch を終えた）後に起動する。取り込みの fetch の重なりは M1 #22 の
   // 前提の外で、ここで確かめたいのはマージの順番
-  const started = Date.now();
-  while (
-    !f
-      .state()
-      .issues.find((i) => i.number === 8)
-      ?.labels.includes("okloom:in-progress") &&
-    Date.now() - started < 30_000
-  ) {
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
+  await waitUntil("先の実行が Issue #8 を取り込むの", () =>
+    Boolean(
+      f
+        .state()
+        .issues.find((i) => i.number === 8)
+        ?.labels.includes("okloom:in-progress"),
+    ),
+  );
   const second = runAsync(f, "app2", [worker("ok"), evaluator], "script-app2.json");
   const results = await Promise.all([first, second]);
   for (const result of results) {
