@@ -20,7 +20,7 @@ Apple と Google の開発者のアカウントは要りません（実機・署
 ## 起動
 
 ```sh
-flutter pub get
+flutter pub get --enforce-lockfile
 dart run e2e/sync_server.dart        # 同期のサーバー（http://127.0.0.1:8787）
 flutter run                           # つないだ端末かエミュレーターで動かす
 ```
