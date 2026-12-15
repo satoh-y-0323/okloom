@@ -18,6 +18,7 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { withoutCloudCredentials } from "./cloud-env.ts";
 import type { Effort } from "./config.ts";
 import {
   type JobKeeper,
@@ -369,7 +370,8 @@ function execute(
   return new Promise((resolve) => {
     const child = spawn(invocation.file, [...invocation.prefix, ...args], {
       cwd: options.cwd,
-      env: options.env ?? process.env,
+      // クラウドの認証情報を渡さない。claude 自身がクラウドの Claude で動くなら、その分だけ残す（M7 #233）
+      env: withoutCloudCredentials(options.env ?? process.env, { forClaude: true }),
       stdio: ["pipe", "pipe", "pipe"],
       // プロセスグループごと止めるため。Windows は taskkill /T で子孫を止める
       detached: process.platform !== "win32",

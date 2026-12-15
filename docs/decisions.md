@@ -1369,6 +1369,24 @@ M6 #200 で足した設定の `tests`（障害の Issue の再現テストを見
 | verify スキルの観点 | verify の種類に API が入るとき、API の汎用の観点（起動・状態コード・応答の形・エラーの形・認証・冪等性・DB の状態・証拠。`API_PERSPECTIVES`）を SKILL.md の「API で確かめること」に決まった文で書く。アプリに固有の観点は今までどおり claude の下書き。architecture.md 9 章にも同じ観点を書く | 汎用の観点は決定論で書けば毎回同じになり、claude の下書きの抜けに左右されない |
 | API と見分けるきっかけ | 画面のフレームワーク（React・Next など）がなく、API のフレームワークがあれば、claude への材料に「API の印」として渡す（`apiSigns`）。種類を最後に決めるのは claude の下書きで、人が PR で確かめる | 依存だけでは、API とサーバー側で画面を作る Web を決めきれない。決めきれないものは材料にとどめ、実装を読む claude と人に任せる |
 
+## 2026-12-15（M7 #233 アプリの種類：クラウドのジョブ・サービス）
+
+決めることは、推奨の案を利用者に示して決めた（すべて推奨のとおり）。利用者の求めで、Cloudflare（Workers）も印と hook の対象に足した。本物のクラウドのアカウントと認証情報は使わず、確かめは手元のエミュレーターと偽物だけでした。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 対象のクラウドと形・エミュレーター（この Issue で決めること） | サンプルは AWS Lambda（Python）の定期実行のジョブ（EventBridge のスケジュール）と HTTP のサービス（関数 URL）。エミュレーターは moto のサーバー。検出と hook は、AWS（SAM・CDK・Serverless Framework・LocalStack）・Google Cloud（Cloud Run・functions-framework・Firebase）・Azure Functions・Cloudflare Workers（wrangler）も見分ける（ほかの案は、LocalStack か、Google Cloud とそのエミュレーター） | 利用者が多い AWS で、moto は Python の依存だけで動き、Docker が要らず Windows・Linux・macOS のどれでも動く。LocalStack は Docker が要り、GitHub の macOS・Windows のランナーでは Linux のコンテナが動かない。Google Cloud のエミュレーターは gcloud と Java が要り重い |
+| 一時環境・ステージングへのデプロイ（この Issue で決めること） | M7 は手元のエミュレーターまで。Okloom はデプロイしない。architecture.md 9 章の「その後で一時環境かステージング」は、利用者の CI/CD の役目に直した。利用者の案（Okloom を動かすマシンにはステージングにだけ権限のある認証情報を置く）は `docs/roadmap.md` の候補に残し、そのときも下の 3 層の守りは外さない（ほかの案は、一時環境へのデプロイまで Okloom がする） | デプロイすると Okloom が本物の認証情報と費用を扱うことになり、権限の絞り方・費用の上限・片付けの設計が要る |
+| 本番に触れる操作の止め方 | 3 層にし、どのプロジェクトでも常に効かせる。外す設定は作らない。①PreToolUse hook が作業役のコマンドを字句で見分けて止める（`plugin/lib/production-commands.ts`。CLI に写しを置く）。②作業役・評価役・検証ゲート・`okloom init --commands --run`・`--baseline --run`・差分テストのコマンドに渡す環境から、クラウドの認証情報の環境変数を除き、認証情報の設定ファイルを読む場所をない場所に向ける（`cloud-env.ts`）。③検証ゲートは、設定の setup・check・e2e のコマンドに本番に触れるコマンドがあれば動かさずに設定の段で不合格（`production_command`）にし、作業役に直させずに人に回す。コマンドの発見は、本番に触れるコマンドを候補にしない。止めるコマンドは設定の `production.deny` で足せる | 字句の判定（①③）は、スクリプトのファイルや npm の scripts の中、コードの中の SDK の呼び出しを見られない。認証情報を渡さない（②）ことで、見えないところから本番を呼んでも認証できなくする。逆に ② だけでは、手元に保存された認証情報を使う道具（wrangler のログイン）を守れないので ① も要る。Okloom はデプロイしないので、通す理由がない |
+| 手元の操作として通すもの | `aws` は `--endpoint-url` が手元（localhost・127.0.0.1・[::1]・*.localhost）のときだけ通す。`sam local`・`cdk synth`・`serverless offline`・`invoke local`・`gcloud emulators`・`firebase emulators:*`・`func start`・`wrangler dev`・`terraform plan`・`awslocal` などは通す。wrangler の d1・kv・r2 などの書き換えは `--local` があり `--remote` がないときだけ通す（`wrangler secret put` と `versions deploy`・`rollback`・`delete` は止める） | wrangler の d1・kv・r2 は版によって既定が手元か本番かが違うので、手元と明示したときだけ通すと版によらず決まる |
+| claude 自身の認証 | claude を Amazon Bedrock・Google Vertex AI・Microsoft Foundry で動かすとき（`CLAUDE_CODE_USE_BEDROCK` など）は、claude に渡す環境にだけそのクラウドの分を残す。検証ゲートのコマンドからは取り除く | 残さないと claude が起動できない。claude のツールはその環境を継ぐので、その場合の作業役の守りは ① と ③ になる |
+| 検出（`stack-detect.ts`） | スタックの検出（`.okloom/stack.json`）のプロジェクトに `cloud`（クラウドの印）を足す。依存（`boto3`・`@aws-sdk/*`・`wrangler`・`moto` など）と、プロジェクトの直下のファイル（`AWS::Serverless` のある `template.yaml`・`serverless.yml`・`cdk.json`・`firebase.json`・`host.json`・`wrangler.toml`・`wrangler.json`・`wrangler.jsonc`・knative の `service.yaml`・`Pulumi.yaml`・`*.tf`）と、compose のエミュレーターのイメージから根拠付きで見つける。前の版の stack.json にはないので、読むときはないものを空とみなす | API の印（M7 #232）と同じく、種類を最後に決めるのは claude の下書きと人で、検出はその材料にとどめる |
+| verify スキルの観点 | verify の種類にクラウドが入るとき、汎用の観点（エミュレーター・本番に触れない・ジョブの手動起動・処理後の資源の状態・再実行と冪等性・途中の失敗・サービス・証拠。`CLOUD_PERSPECTIVES`）を SKILL.md の「クラウドのジョブ・サービスで確かめること」に決まった文で書く | API と同じく、汎用の観点は決定論で毎回同じにする |
+| 証拠 | 新しい種類は足さない。サンプルの E2E は JUnit XML と、テストごとの処理の後のエミュレーターの状態（S3 のキーと DynamoDB の行）を `e2e-results/state/<テスト名>.json` に書く | クラウドに共通の記録の標準の形がない |
+| サンプルと依存 | 新しく `examples/cloud-py/`（日次の集計ジョブ：S3 の CSV → DynamoDB と、集計を返すサービス。AWS SAM の `template.yaml` を記録として置き、デプロイはしない）。依存は実行時の `boto3` と、開発時の `moto[server]`・`pytest`・`ruff`・`mypy`。版は公開から 7 日を過ぎたものにし、`[tool.uv]` の `exclude-newer` で間接の依存にも効かせた。moto は公式の入れ方の `moto[server]` にした（ほかの案は、`moto[s3,dynamodb]` と flask を直接書く） | flask を直接書くと、スタックの検出が flask をこのサンプルのフレームワークとみなし、API の印を誤って出す |
+| 事例のベースとマージの仕方 | 評価セットの事例 2 件（ジョブの機能追加・サービスの機能追加）のベースは、このブランチのサンプルを足したコミット。PR は merge commit でマージする（M5 #176・M7 #232 と同じ） | squash や rebase でマージすると、ベースのコミットが main の履歴から消え、採点で取り出せなくなる |
+| CI でのエミュレーター | moto は `uv sync` で入る Python の依存なので、Docker もサービスコンテナも使わない。ジョブは Ubuntu（ほかのサンプルと同じ）。Windows・Linux・macOS は手で確かめる | ほかのサンプルと同じ形で回せる |
+
 ## 未決（次に決めること）
 
 - 構成図（architecture.png）に、上の「検証の仕組みの追加」を描き足すか（いまは architecture.md の本文だけにある）

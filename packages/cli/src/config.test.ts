@@ -74,6 +74,7 @@ test("最小の設定に既定値を埋める", () => {
     secrets: { paths: DEFAULT_SECRET_PATHS, allow: DEFAULT_SECRET_ALLOW },
     incident: null,
     investigation: null,
+    production: { deny: [] },
   });
 });
 

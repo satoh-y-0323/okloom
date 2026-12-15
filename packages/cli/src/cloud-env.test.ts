@@ -1,0 +1,66 @@
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { test } from "node:test";
+import { withoutCloudCredentials } from "./cloud-env.ts";
+
+const sealedDir = join("sealed");
+
+test("クラウドの認証情報を除き、設定ファイルの置き場所をない場所に向ける。ほかは残す", () => {
+  const env = withoutCloudCredentials(
+    {
+      PATH: "/bin",
+      AWS_ACCESS_KEY_ID: "a",
+      AWS_SECRET_ACCESS_KEY: "b",
+      AWS_PROFILE: "prod",
+      AWS_REGION: "ap-northeast-1",
+      AWS_ENDPOINT_URL: "http://127.0.0.1:5000",
+      AWS_CONFIG_FILE: "/home/u/.aws/config",
+      GOOGLE_APPLICATION_CREDENTIALS: "/k.json",
+      FIRESTORE_EMULATOR_HOST: "127.0.0.1:8080",
+      CLOUDFLARE_API_TOKEN: "c",
+      TF_TOKEN_app_terraform_io: "t",
+    },
+    { platform: "linux", sealedDir },
+  );
+  assert.deepEqual(env, {
+    PATH: "/bin",
+    AWS_REGION: "ap-northeast-1",
+    AWS_ENDPOINT_URL: "http://127.0.0.1:5000",
+    FIRESTORE_EMULATOR_HOST: "127.0.0.1:8080",
+    AWS_CONFIG_FILE: join(sealedDir, "aws-config"),
+    AWS_SHARED_CREDENTIALS_FILE: join(sealedDir, "aws-credentials"),
+    CLOUDSDK_CONFIG: join(sealedDir, "gcloud"),
+    AZURE_CONFIG_DIR: join(sealedDir, "azure"),
+    AWS_EC2_METADATA_DISABLED: "true",
+    NO_GCE_CHECK: "True",
+  });
+});
+
+test("Windows では環境変数の名前の大文字小文字を問わない", () => {
+  const env = withoutCloudCredentials(
+    { Aws_Access_Key_Id: "a", aws_config_file: "x", Path: "C:\\bin" },
+    { platform: "win32", sealedDir },
+  );
+  assert.equal(env.Aws_Access_Key_Id, undefined);
+  assert.equal(env.aws_config_file, undefined);
+  assert.equal(env.AWS_CONFIG_FILE, join(sealedDir, "aws-config"));
+  assert.equal(env.Path, "C:\\bin");
+});
+
+test("claude を Bedrock で動かすときは、claude に渡す環境だけ AWS の分を残す", () => {
+  const source = {
+    CLAUDE_CODE_USE_BEDROCK: "1",
+    AWS_PROFILE: "bedrock",
+    AWS_CONFIG_FILE: "/home/u/.aws/config",
+    GOOGLE_APPLICATION_CREDENTIALS: "/k.json",
+  };
+  const claude = withoutCloudCredentials(source, { forClaude: true, platform: "linux", sealedDir });
+  assert.equal(claude.AWS_PROFILE, "bedrock");
+  assert.equal(claude.AWS_CONFIG_FILE, "/home/u/.aws/config");
+  assert.equal(claude.AWS_EC2_METADATA_DISABLED, undefined);
+  assert.equal(claude.GOOGLE_APPLICATION_CREDENTIALS, undefined);
+  // claude 以外（検証ゲートのコマンド）には残さない
+  const command = withoutCloudCredentials(source, { platform: "linux", sealedDir });
+  assert.equal(command.AWS_PROFILE, undefined);
+  assert.equal(command.AWS_CONFIG_FILE, join(sealedDir, "aws-config"));
+});

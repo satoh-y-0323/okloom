@@ -1,5 +1,6 @@
 // PreToolUse hook の判定処理。作業役が保護されたパスを書き換えようとしたら、理由を返してツールの呼び出しを止める。
-// また、作業役に許さないコマンド（GitHub の操作・push・ネットワークから取ってきたものの実行。M2 #58）も止める。
+// また、作業役に許さないコマンド（GitHub の操作・push・ネットワークから取ってきたものの実行。M2 #58）と、
+// 本番に触れるコマンド（クラウドへのデプロイと本番のリソースの書き換え。production-commands.ts。M7 #233）も止める。
 //
 // 対象は Write・Edit・MultiEdit・NotebookEdit（ファイルのパス）と Bash・PowerShell（コマンドから取り出した書き込み先。
 // shell-writes.ts）。Bash の matcher には Monitor のコマンドも入る。
@@ -53,6 +54,7 @@ import {
   stateDirOf,
   type WorkerEnv,
 } from "./hook-common.ts";
+import { productionCommands } from "./production-commands.ts";
 import {
   ANY,
   analyzeShell,
@@ -737,6 +739,7 @@ export function runPreToolUseHook(
   let targets: WriteTarget[] = [];
   let reads: ReadPlace[] = [];
   let commands: BlockedCommand[] = [];
+  let used: CommandUse[] = [];
   let analysisError: string | null = null;
   try {
     const toolInput = isRecord(record.tool_input) ? record.tool_input : {};
@@ -744,12 +747,14 @@ export function runPreToolUseHook(
     reads = analyzed.reads;
     if (!evaluator) {
       targets = analyzed.targets;
-      commands = blockedCommands(analyzed.commands);
+      used = analyzed.commands;
+      commands = blockedCommands(used);
     }
   } catch (error) {
     analysisError = `Okloom の PreToolUse hook が判定できないので止めました: ${messageOf(error)}`;
   }
-  if (analysisError === null && targets.length === 0 && commands.length === 0 && reads.length === 0)
+  // コマンドがあれば設定を読む（設定の production.deny で足したコマンドも止めるため）
+  if (analysisError === null && targets.length === 0 && used.length === 0 && reads.length === 0)
     return {};
 
   let repoRoot: string;
@@ -764,6 +769,10 @@ export function runPreToolUseHook(
   const loaded = loadConfig(repoRoot, guard);
   const mode: Mode = loaded.config?.modes.preToolUseHook ?? "enforce";
   if (mode === "off") return {};
+  // 本番に触れるコマンド（M7 #233）。組み込みの判定に、設定の production.deny を足す
+  for (const hit of productionCommands(used, loaded.config?.production.deny ?? [])) {
+    if (!commands.some((c) => c.command === hit.command && c.rule === hit.rule)) commands.push(hit);
+  }
 
   const event = (
     decision: PreToolUseEvent["decision"],

@@ -428,7 +428,9 @@ test("okloom run の注意点：ベースのコミットの確定した stack.js
     version: 1,
     detectedAt: "2026-12-11T00:00:00.000Z",
     confirmedAt,
-    projects: [{ path, stacks: [nodeStack()], databases: [], workspaces: [], unsupported: [] }],
+    projects: [
+      { path, stacks: [nodeStack()], databases: [], cloud: [], workspaces: [], unsupported: [] },
+    ],
     warnings: [],
   });
   const commit = (files: Record<string, unknown>): string => {

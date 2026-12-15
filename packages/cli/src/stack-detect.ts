@@ -933,6 +933,109 @@ function composeDatabases(ctx: Context, path: string) {
   return entries;
 }
 
+/**
+ * クラウドの印（docs/decisions.md「M7 #233」）。依存の名前（頭が `@aws-sdk/` などなら頭で当てる）から、
+ * クラウドの SDK・関数の枠組み・エミュレーター・配置の道具の名前を引く表。Node と Python で共通
+ */
+const CLOUD_PACKAGES: Readonly<Record<string, string>> = {
+  "aws-sdk": "aws-sdk",
+  boto3: "aws-sdk",
+  botocore: "aws-sdk",
+  aioboto3: "aws-sdk",
+  "aws-lambda-powertools": "aws-lambda-powertools",
+  "@aws-lambda-powertools/logger": "aws-lambda-powertools",
+  chalice: "aws-chalice",
+  "aws-cdk-lib": "aws-cdk",
+  "aws-cdk": "aws-cdk",
+  serverless: "serverless",
+  "serverless-offline": "serverless",
+  moto: "moto",
+  localstack: "localstack",
+  "@google-cloud/functions-framework": "functions-framework",
+  "functions-framework": "functions-framework",
+  "firebase-functions": "firebase",
+  "firebase-admin": "firebase",
+  "firebase-tools": "firebase",
+  "@azure/functions": "azure-functions",
+  "azure-functions": "azure-functions",
+  azurite: "azurite",
+  wrangler: "cloudflare-workers",
+  "@cloudflare/workers-types": "cloudflare-workers",
+  "@cloudflare/vitest-pool-workers": "cloudflare-workers",
+  miniflare: "cloudflare-workers",
+};
+const CLOUD_PACKAGE_PREFIXES: readonly (readonly [string, string])[] = [
+  ["@aws-sdk/", "aws-sdk"],
+  ["@google-cloud/", "google-cloud-sdk"],
+  ["google-cloud-", "google-cloud-sdk"],
+  ["@azure/", "azure-sdk"],
+  ["azure-", "azure-sdk"],
+];
+
+/** クラウドの印になるファイル（プロジェクトのディレクトリの直下）。中身で決めるものは when で見る */
+const CLOUD_FILES: readonly {
+  readonly file: RegExp;
+  readonly name: string;
+  readonly when?: RegExp;
+}[] = [
+  { file: /^template\.ya?ml$/, name: "aws-sam", when: /AWS::Serverless/ },
+  { file: /^samconfig\.(toml|ya?ml)$/, name: "aws-sam" },
+  { file: /^serverless\.(ya?ml|ts|js|json)$/, name: "serverless" },
+  { file: /^cdk\.json$/, name: "aws-cdk" },
+  { file: /^firebase\.json$/, name: "firebase" },
+  { file: /^host\.json$/, name: "azure-functions", when: /extensionBundle|"version"\s*:\s*"2\.0"/ },
+  { file: /^wrangler\.(toml|json|jsonc)$/, name: "cloudflare-workers" },
+  { file: /^service\.ya?ml$/, name: "cloud-run", when: /serving\.knative\.dev/ },
+  { file: /^Pulumi\.ya?ml$/, name: "pulumi" },
+  { file: /\.tf$/, name: "terraform" },
+];
+
+/** compose ファイルのイメージのうち、クラウドのエミュレーター */
+const CLOUD_IMAGES: Readonly<Record<string, string>> = {
+  localstack: "localstack",
+  "localstack-pro": "localstack",
+  azurite: "azurite",
+  "cloud-sdk": "google-cloud-sdk",
+  "fake-gcs-server": "google-cloud-sdk",
+};
+
+/** 依存の名前からクラウドの印を引く */
+function cloudPackage(name: string): string | undefined {
+  const lower = name.toLowerCase();
+  return (
+    CLOUD_PACKAGES[lower] ??
+    CLOUD_PACKAGE_PREFIXES.find(([prefix]) => lower.startsWith(prefix))?.[1]
+  );
+}
+
+/** プロジェクトのディレクトリの直下のファイルと compose ファイルから、クラウドの印を集める */
+function cloudFileEntries(
+  ctx: Context,
+  dir: string,
+  composeFiles: readonly string[],
+): { name: string; tag: string | null; evidence: Evidence }[] {
+  const entries: { name: string; tag: string | null; evidence: Evidence }[] = [];
+  for (const file of ctx.filesIn(dir)) {
+    const base = baseOf(file);
+    for (const rule of CLOUD_FILES) {
+      if (!rule.file.test(base)) continue;
+      if (rule.when !== undefined && !rule.when.test(ctx.text(file) ?? "")) continue;
+      entries.push({ name: rule.name, tag: null, evidence: { file, detail: base } });
+    }
+  }
+  for (const path of composeFiles) {
+    for (const line of (ctx.text(path) ?? "").split(/\r?\n/)) {
+      const match = /^\s*image:\s*["']?([^"'\s#:@]+)/.exec(line);
+      const image = match?.[1];
+      if (image === undefined) continue;
+      const name = CLOUD_IMAGES[image.slice(image.lastIndexOf("/") + 1).toLowerCase()];
+      if (name !== undefined)
+        entries.push({ name, tag: null, evidence: { file: path, detail: `image: ${image}` } });
+    }
+  }
+  return entries;
+}
+
 /** プロジェクトを見つけ、プロジェクトごとにスタックを検出する */
 export function detectStacks(view: RepoView): Detection {
   const ctx = new Context(view);
@@ -1010,6 +1113,7 @@ export function detectStacks(view: RepoView): Detection {
   )) {
     const stacks: Stack[] = [];
     const databaseEntries: { name: string; tag: string | null; evidence: Evidence }[] = [];
+    const cloudEntries = cloudFileEntries(ctx, dir, composeOf.get(dir) ?? []);
     if (nodeDirs.has(dir) && !members.has(dir)) {
       const stack = nodeStack(ctx, dir);
       stacks.push(stack);
@@ -1026,6 +1130,10 @@ export function detectStacks(view: RepoView): Detection {
         }
       }
       databaseEntries.push(...nodeDatabases(ctx, dir, deps));
+      for (const dep of deps) {
+        const name = cloudPackage(dep.name);
+        if (name !== undefined) cloudEntries.push({ name, tag: null, evidence: dep.evidence });
+      }
     }
     if (pythonDirs.has(dir)) {
       const { stack, dependencies } = pythonStack(ctx, dir);
@@ -1035,6 +1143,9 @@ export function detectStacks(view: RepoView): Detection {
         if (name !== undefined) {
           databaseEntries.push({ name, tag: null, evidence: dep.evidence });
         }
+        const cloud = cloudPackage(dep.name);
+        if (cloud !== undefined)
+          cloudEntries.push({ name: cloud, tag: null, evidence: dep.evidence });
       }
     }
     for (const file of composeOf.get(dir) ?? []) {
@@ -1044,6 +1155,7 @@ export function detectStacks(view: RepoView): Detection {
       path: dir,
       stacks,
       databases: mergeDatabases(databaseEntries),
+      cloud: mergeDatabases(cloudEntries),
       workspaces: workspaceOf.get(dir) ?? [],
       unsupported: unsupportedDirs.get(dir) ?? [],
     });

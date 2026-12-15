@@ -196,6 +196,7 @@ const nodeProject: Project = {
     },
   ],
   databases: [],
+  cloud: [],
   workspaces: [],
   unsupported: [],
 };

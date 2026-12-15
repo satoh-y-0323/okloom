@@ -14,6 +14,7 @@ const repoRoot = fileURLToPath(new URL("..", import.meta.url));
 const SHARED_FILES: readonly (readonly [string, string])[] = [
   ["plugin/lib/config.ts", "packages/cli/src/config.ts"],
   ["plugin/lib/output-encoding.ts", "packages/cli/src/output-encoding.ts"],
+  ["plugin/lib/production-commands.ts", "packages/cli/src/production-commands.ts"],
   ["LICENSE", "packages/cli/LICENSE"],
 ];
 

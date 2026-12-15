@@ -95,6 +95,52 @@ export const API_PERSPECTIVES: readonly Perspective[] = [
   },
 ];
 
+/**
+ * クラウドのジョブ・サービスの E2E の汎用の観点（architecture.md 9 章「E2E の種類ごとの観点」。M7 #233）。
+ * verify の種類に cloud が入るとき、SKILL.md に決定論で書く。アプリに固有の観点は claude の下書き
+ */
+export const CLOUD_PERSPECTIVES: readonly Perspective[] = [
+  {
+    target: "エミュレーター",
+    check:
+      "クラウドの資源（ストレージ・DB・キューなど）は手元のエミュレーター（moto・LocalStack・Firebase のエミュレーター・Azurite・wrangler dev など）を別のプロセスで起動し、応答を待ってから使う。テストごとに空にして資源を作る。終わったら止める",
+  },
+  {
+    target: "本番に触れない",
+    check:
+      "本物のクラウドの認証情報を使わない（Okloom は渡す環境から取り除く）。接続先はエミュレーターに向け、偽の認証情報を E2E が自分で入れる。デプロイと本番の資源の書き換え（deploy・apply・--remote など）は動かさない",
+  },
+  {
+    target: "ジョブの手動起動",
+    check:
+      "定期実行のジョブは、スケジュールを待たずに、スケジュールが渡すのと同じ形のイベント（日時を固定する）で手動で起動する。対象の日の決め方（前の日など）も確かめる",
+  },
+  {
+    target: "処理後の資源の状態",
+    check:
+      "戻り値やログだけでなく、処理の後のエミュレーターの資源（ストレージのキー・DB の行・キューのメッセージ）の中身を確かめる。入力を書き換えないことも確かめる",
+  },
+  {
+    target: "再実行と冪等性",
+    check: "同じイベントでもう一度起動しても、結果と資源の状態が 1 回分になる（重複して書かない）",
+  },
+  {
+    target: "途中の失敗",
+    check:
+      "入力の誤りや依存の失敗で、途中まで書いた状態を残さずに失敗し、直してからの再実行で正しく終わる",
+  },
+  {
+    target: "サービス",
+    check:
+      "HTTP で呼ばれるサービスは、API と同じく状態コード・応答の形・エラーの形・認証を確かめる。関数のイベント（関数 URL・API Gateway など）の形でも呼べるようにする",
+  },
+  {
+    target: "証拠",
+    check:
+      "テストの結果（JUnit XML など）と、処理の後のエミュレーターの資源の状態（JSON など）を証拠の置き場所に残す。秘密の値は残さない",
+  },
+];
+
 /** API のフレームワーク（依存の名前は stack-detect.ts の表の名前） */
 const API_FRAMEWORKS = new Set([
   "express",
@@ -657,6 +703,16 @@ export function renderVerifySkill(
           "",
         ]
       : []),
+    ...(draft.verify.kinds.includes("cloud")
+      ? [
+          "## クラウドのジョブ・サービスで確かめること",
+          "",
+          "どのクラウドのジョブ・サービスにも当てはまる観点（Okloom が決まった文で書く）。上の観点と重なるものは、上を優先する。",
+          "",
+          ...CLOUD_PERSPECTIVES.map((p) => `- **${p.target}**：${p.check}`),
+          "",
+        ]
+      : []),
   ];
   return lines.join("\n");
 }
@@ -703,6 +759,14 @@ function materialsSummary(materials: ProjectMaterials): string {
   if (api.length > 0) {
     lines.push(
       `API の印: API のフレームワーク ${api.map((f) => f.name).join("・")} があり、画面のフレームワークはない（verify.kinds に api を入れるかは、実装を読んで決める）`,
+      "",
+    );
+  }
+  // クラウドの印（M7 #233）。種類を決めるのは claude の下書きで、これはその材料
+  const cloud = materials.project.cloud;
+  if (cloud.length > 0) {
+    lines.push(
+      `クラウドの印: ${cloud.map((c) => `${c.name}（${c.evidence.map((e) => e.file).join("・")}）`).join("、")}（verify.kinds に cloud を入れるかは、実装を読んで決める。E2E は手元のエミュレーターで動かし、本番には触れない）`,
       "",
     );
   }

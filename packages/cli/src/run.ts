@@ -233,6 +233,7 @@ export const PR_BODY_FILE = "pr-body.md";
  */
 const GATE_UNFIXABLE: ReadonlySet<GateFailureKind> = new Set([
   "config_invalid",
+  "production_command",
   "git_error",
   "reproduction_setup_failed",
 ]);

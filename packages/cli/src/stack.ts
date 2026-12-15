@@ -69,6 +69,13 @@ export type Project = {
   readonly path: string;
   readonly stacks: readonly Stack[];
   readonly databases: readonly Item[];
+  /**
+   * クラウドの印（docs/decisions.md「M7 #233」）：クラウドの SDK・関数の枠組み・エミュレーター・配置の道具
+   * （aws-sdk・aws-sam・serverless・functions-framework・firebase・azure-functions・cloudflare-workers・moto・
+   * localstack など）。依存と、プロジェクトの直下のファイル（SAM の template.yaml・wrangler.toml など）から見つける。
+   * 前の版の stack.json にはないので、読むときはないものを空とみなす
+   */
+  readonly cloud: readonly Item[];
   readonly workspaces: readonly string[];
   readonly unsupported: readonly string[];
 };
@@ -218,6 +225,7 @@ function readProject(value: unknown, path: string): Project {
     path: value.path,
     stacks: value.stacks.map((stack, i) => readStack(stack, `${path}.stacks[${i}]`)),
     databases: readItems(value.databases, `${path}.databases`),
+    cloud: value.cloud === undefined ? [] : readItems(value.cloud, `${path}.cloud`),
     workspaces: readStrings(value.workspaces ?? [], `${path}.workspaces`),
     unsupported: readStrings(value.unsupported ?? [], `${path}.unsupported`),
   };
@@ -356,6 +364,9 @@ export function flatten(projects: readonly Project[]): Fact[] {
     }
     for (const item of project.databases) {
       facts.push(...itemFacts(`${at} の DB`, item));
+    }
+    for (const item of project.cloud) {
+      facts.push(...itemFacts(`${at} のクラウド`, item));
     }
   }
   return facts;

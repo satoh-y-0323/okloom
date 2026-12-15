@@ -634,6 +634,69 @@ test("ネットワークに触れるだけ・git の読み取り・コードの�
   }
 });
 
+test("本番に触れるコマンド（クラウドへのデプロイと本番のリソースの書き換え）を止める（M7 #233）", () => {
+  const commands = [
+    "aws s3 rm s3://prod-bucket --recursive",
+    "AWS_PROFILE=prod aws lambda update-function-code --function-name f --zip-file fileb://f.zip",
+    "sam deploy --no-confirm-changeset",
+    "npx cdk deploy --all",
+    "npx serverless deploy --stage prod",
+    "sls invoke -f job",
+    "gcloud run deploy api --source .",
+    "firebase deploy --only functions",
+    "terraform apply -auto-approve",
+    "uv run pulumi up --yes",
+    "az functionapp delete -n x -g y",
+    "func azure functionapp publish app",
+    "npx wrangler deploy",
+    "pnpm wrangler versions deploy",
+    "wrangler rollback",
+    "wrangler secret put API_KEY",
+    "wrangler d1 execute DB --remote --command 'DELETE FROM t'",
+    "wrangler d1 migrations apply DB",
+    "wrangler kv key put --binding=KV k v",
+    "wrangler r2 object delete bucket/key",
+  ];
+  for (const command of commands) {
+    const reason = denied(decide(fixture, "Bash", { command }));
+    assert.ok(reason, `止めるべき: ${command}`);
+    assert.match(reason, /作業役に許されていないコマンド/, command);
+  }
+  assert.ok(denied(decide(fixture, "PowerShell", { command: "wrangler.cmd deploy" })));
+});
+
+test("手元のエミュレーターの操作は止めない（M7 #233）", () => {
+  const commands = [
+    "aws --endpoint-url http://127.0.0.1:4566 s3 ls",
+    "aws s3 ls --endpoint-url=http://localhost:5000",
+    "awslocal s3 mb s3://sales",
+    "sam local invoke DailyJob -e event.json",
+    "sam build",
+    "cdk synth",
+    "serverless offline",
+    "sls invoke local -f job",
+    "gcloud beta emulators firestore start",
+    "firebase emulators:exec 'npm test'",
+    "terraform plan",
+    "func start",
+    "npx wrangler dev",
+    "wrangler d1 execute DB --local --command 'SELECT 1'",
+    "wrangler kv key put --binding=KV k v --local",
+    "uv run moto_server -p 5000",
+  ];
+  for (const command of commands) {
+    assert.deepEqual(decide(fixture, "Bash", { command }), {}, command);
+  }
+});
+
+test("設定の production.deny で足したコマンドも止める（M7 #233）", () => {
+  const repo = makeRepo(".", { production: { deny: ["kubectl apply"] } });
+  const reason = denied(decide(repo, "Bash", { command: "kubectl apply -f prod.yaml" }));
+  assert.ok(reason);
+  assert.match(reason, /production\.deny/);
+  assert.deepEqual(decide(repo, "Bash", { command: "kubectl get pods" }), {});
+});
+
 test("止めたコマンドを記録に残す", () => {
   const repo = makeRepo();
   const env = { OKLOOM_RUN_ID: "run-commands" };

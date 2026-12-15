@@ -61,6 +61,7 @@ import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import type { BaselineFormatting } from "./baseline-format.ts";
 import { killTree } from "./claude.ts";
+import { withoutCloudCredentials } from "./cloud-env.ts";
 import {
   BASELINE_REPORT_ENV,
   type BaselineChange,
@@ -86,6 +87,7 @@ import {
 } from "./http-evidence.ts";
 import { KILL_GRACE_MS, signalPids, waitForExit } from "./leftover-processes.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
+import { productionCommandsIn } from "./production-commands.ts";
 
 /** コマンドを動かす段 */
 export type CommandStage = "setup" | "check" | "e2e";
@@ -113,6 +115,8 @@ export type GateFailureKind =
   | "evidence_missing"
   /** git の操作に失敗した */
   | "git_error"
+  /** 設定の setup・check・e2e のコマンドに、本番に触れるコマンド（デプロイなど）がある（M7 #233） */
+  | "production_command"
   /** 障害の Issue で、テストの置き場所の中で足した・書き換えたファイル（再現テスト）がない */
   | "reproduction_missing"
   /** 再現テストを載せたベースのコミットで、check と e2e がすべて通った（障害を再現していない） */
@@ -534,7 +538,8 @@ export function executeCommand(
     let spawnError: string | null = null;
     const child = spawn(command, {
       cwd,
-      env,
+      // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）
+      env: withoutCloudCredentials(env),
       shell: true,
       stdio: ["ignore", "pipe", "pipe"],
       // プロセスグループごと止めるため。Windows は taskkill /T で子孫を止める
@@ -719,6 +724,20 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       "config_invalid",
       "e2e.evidence に git で管理されたファイルがあります。証拠の置き場所は、E2E のコマンドが毎回作る出力（git の管理外）にしてください",
       { paths: trackedEvidence },
+    );
+  }
+  // 本番に触れるコマンド（デプロイと本番のリソースの書き換え）は、設定に書いてあっても動かさない（M7 #233）
+  const production = [...config.setup, ...config.check.commands, ...config.e2e.commands].flatMap(
+    (command) =>
+      productionCommandsIn(command, config.production.deny).map(
+        (hit) => `${command}（${hit.command}: ${hit.rule}）`,
+      ),
+  );
+  if (production.length > 0) {
+    return fail(
+      "config",
+      "production_command",
+      `設定の setup・check・e2e のコマンドに、本番に触れるコマンドがあるので動かしません。手元のエミュレーターで動くコマンドにしてください: ${production.join("、")}`,
     );
   }
   passedStages.push("config");

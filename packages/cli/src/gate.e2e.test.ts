@@ -84,6 +84,11 @@ if (value === "slow-detached") {
     ] } }));
     writeFileSync("evidence/broken.har", "{");
   }
+  if (value === "cloud-env") {
+    // コマンドに渡ったクラウドの認証情報の環境変数（M7 #233）
+    const names = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDFLARE_API_TOKEN", "AWS_CONFIG_FILE", "AWS_REGION"];
+    writeFileSync("evidence/env.json", JSON.stringify(Object.fromEntries(names.map((n) => [n, process.env[n] ?? null]))));
+  }
   if (value === "bad-e2e") { console.error("E2E: 期待した画面になりません"); process.exit(3); }
   if (value === "flaky" && !existsSync("flaky.txt")) {
     // 1 回目だけ落ちる（ブラウザがスクリーンショットを撮れないなど、その場限りの環境の揺らぎ）
@@ -426,6 +431,48 @@ test("E2E のコマンドがない設定は、設定の段で不合格", async (
   assert.equal(result.failure?.kind, "config_invalid");
   assert.match(result.failure?.reason ?? "", /e2e\.commands: 1 つ以上書いてください/);
   assert.equal(result.commands.length, 0);
+});
+
+test("設定のコマンドに本番に触れるコマンドがあれば、どのコマンドも動かさずに設定の段で不合格（M7 #233）", async () => {
+  const { repo, base } = worked("production-command", "ok", {
+    e2e: { commands: ["node e2e.mjs && npx wrangler deploy"], evidence: ["evidence/"] },
+  });
+  const result = await gate(repo, base);
+
+  assert.equal(result.failure?.stage, "config");
+  assert.equal(result.failure?.kind, "production_command");
+  assert.match(result.failure?.reason ?? "", /wrangler deploy/);
+  assert.equal(result.commands.length, 0);
+});
+
+test("コマンドに渡す環境から、クラウドの認証情報を除き、設定ファイルの置き場所をない場所に向ける（M7 #233）", async () => {
+  const { repo, base } = worked("cloud-env", "cloud-env");
+  const result = await runGate({
+    worktreeDir: repo,
+    baseRef: base,
+    projectDir: "app",
+    outDir: outDir(),
+    env: {
+      ...env,
+      AWS_ACCESS_KEY_ID: "AKIA-REAL",
+      AWS_SECRET_ACCESS_KEY: "real-secret",
+      GOOGLE_APPLICATION_CREDENTIALS: "/home/u/key.json",
+      CLOUDFLARE_API_TOKEN: "cf-real",
+      AWS_CONFIG_FILE: "/home/u/.aws/config",
+      AWS_REGION: "ap-northeast-1",
+    },
+  });
+
+  assert.ok(result.ok, formatGateFeedback(result));
+  const seen = JSON.parse(readFileSync(join(repo, "app", "evidence", "env.json"), "utf8"));
+  assert.equal(seen.AWS_ACCESS_KEY_ID, null);
+  assert.equal(seen.AWS_SECRET_ACCESS_KEY, null);
+  assert.equal(seen.GOOGLE_APPLICATION_CREDENTIALS, null);
+  assert.equal(seen.CLOUDFLARE_API_TOKEN, null);
+  assert.notEqual(seen.AWS_CONFIG_FILE, "/home/u/.aws/config");
+  assert.match(seen.AWS_CONFIG_FILE, /okloom-no-cloud-credentials/);
+  // 認証情報でないもの（リージョン）はそのまま
+  assert.equal(seen.AWS_REGION, "ap-northeast-1");
 });
 
 test("証拠の置き場所に git で管理されたファイルがある設定は不合格", async () => {

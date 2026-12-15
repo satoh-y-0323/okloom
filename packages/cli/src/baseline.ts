@@ -24,6 +24,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { killTree } from "./claude.ts";
 import type { Output } from "./cli.ts";
+import { withoutCloudCredentials } from "./cloud-env.ts";
 import { e2eDirs } from "./command-discovery.ts";
 import { BASELINE_REPORT_ENV, type BaselineCaseStatus } from "./config.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
@@ -846,7 +847,8 @@ type Spawned = {
 function spawnShell(command: string, cwd: string, env: NodeJS.ProcessEnv): Spawned {
   const child = spawn(command, {
     cwd,
-    env,
+    // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）
+    env: withoutCloudCredentials(env),
     shell: true,
     stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32",

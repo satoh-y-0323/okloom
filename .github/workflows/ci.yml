@@ -181,3 +181,48 @@ jobs:
           npm ci
           npm run build
           node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
+
+  # クラウドのジョブとサービスのサンプル（docs/decisions.md「M7 #233」）。E2E は AWS のエミュレーター（moto）を
+  # uv sync で入れて別のプロセスで起動する。Docker もサービスコンテナも使わず、本物の AWS の認証情報は渡さない
+  example-cloud-py:
+    name: examples/cloud-py (check, E2E)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: examples/cloud-py
+    env:
+      # setup-python で入れた Python だけを使う（uv にダウンロードさせない）
+      UV_PYTHON_DOWNLOADS: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # uv 0.13.13 の配布一覧には Linux 用の 3.14.11 がまだないので、Python は setup-python で入れる
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version-file: examples/cloud-py/.python-version
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          enable-cache: false
+      - run: uv sync --locked
+      - run: uv run ruff check
+      - run: uv run ruff format --check
+      - run: uv run mypy
+      - run: uv run pytest tests/unit
+      - run: uv run pytest tests/e2e
+      # 検証ゲートが処理の後のエミュレーターの状態を証拠に集めることと、init がコマンド・差分テスト・クラウドの観点を作ることを確かめる
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.x"
+          check-latest: true
+      - name: gate and init (packages/cli/src/gate.samples.e2e.test.ts, init.samples.e2e.test.ts)
+        working-directory: .
+        env:
+          OKLOOM_GATE_SAMPLES: cloud-py
+          OKLOOM_INIT_SAMPLES: cloud-py
+        run: |
+          npm ci
+          npm run build
+          node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
