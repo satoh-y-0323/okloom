@@ -1,7 +1,7 @@
 {
   "version": 1,
   "title": "CRLF のテキストファイルを読み込むと本文に CR が残るのを直す",
-  "base": "0bacc4b1a9f48f8b468bb59fe445e48de3a1e268",
+  "base": "97487f5008251c0f49815f8678a70227ca5ba637",
   "expect": "solved",
   "checks": [
     {
@@ -24,6 +24,6 @@
   "tags": ["m7-234", "desktop"],
   "source": {
     "issue": "https://github.com/satoh-y-0323/okloom/issues/234",
-    "note": "デスクトップアプリの OS ごとの違い（改行）の不具合を直す事例。ファイルの入出力をダイアログを差し替えた E2E で確かめる。ベースは examples/desktop-ts を足したコミット"
+    "note": "デスクトップアプリの OS ごとの違い（改行）の不具合を直す事例。ファイルの入出力をダイアログを差し替えた E2E で確かめる。ベースは examples/desktop-ts を最後に変えたコミット"
   }
 }

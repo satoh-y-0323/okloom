@@ -1,7 +1,7 @@
 {
   "version": 1,
   "title": "一覧の上の検索欄でメモを絞り込む",
-  "base": "0bacc4b1a9f48f8b468bb59fe445e48de3a1e268",
+  "base": "97487f5008251c0f49815f8678a70227ca5ba637",
   "expect": "solved",
   "checks": [
     {
@@ -28,6 +28,6 @@
   "tags": ["m7-234", "desktop"],
   "source": {
     "issue": "https://github.com/satoh-y-0323/okloom/issues/234",
-    "note": "デスクトップアプリの画面の機能を足す事例。画面の操作・キーボードのショートカット・保存先のファイルを、本物のアプリの E2E で確かめ、スクリーンショットを残す。ベースは examples/desktop-ts を足したコミット"
+    "note": "デスクトップアプリの画面の機能を足す事例。画面の操作・キーボードのショートカット・保存先のファイルを、本物のアプリの E2E で確かめ、スクリーンショットを残す。ベースは examples/desktop-ts を最後に変えたコミット"
   }
 }
