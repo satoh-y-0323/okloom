@@ -1,0 +1,36 @@
+# 回転：横向きは一覧と詳細を並べ、縦向きに戻しても入力中の文字は消えず、詳細は別の画面で開く
+appId: ${APP_ID}
+name: 画面の回転
+---
+- runScript:
+    file: scripts/control.js
+    env:
+      ACTION: reset
+- launchApp:
+    clearState: true
+- tapOn:
+    id: new-title
+- inputText: Rotate me
+- tapOn:
+    id: add
+- assertVisible: 'Rotate me\n.+'
+- setOrientation: LANDSCAPE_LEFT
+- tapOn: 'Rotate me\n.+'
+- assertVisible:
+    id: detail-pane
+- assertVisible:
+    id: detail-title
+- takeScreenshot: landscape
+- tapOn:
+    id: new-title
+- inputText: draft
+- hideKeyboard
+- setOrientation: PORTRAIT
+- assertVisible: draft
+- assertNotVisible:
+    id: detail-pane
+- tapOn: 'Rotate me\n.+'
+- assertVisible: 詳細
+- assertVisible:
+    id: detail-title
+- takeScreenshot: portrait-detail

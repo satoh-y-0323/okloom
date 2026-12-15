@@ -1194,10 +1194,14 @@ function mobilePackage(name: string): string | undefined {
 function mobileFileEntries(
   ctx: Context,
   dir: string,
+  nested: readonly string[],
 ): { name: string; tag: string | null; evidence: Evidence }[] {
   const entries: { name: string; tag: string | null; evidence: Evidence }[] = [];
   const prefix = dir === "." ? "" : `${dir}/`;
-  const under = ctx.filesUnder(dir);
+  // 入れ子のプロジェクトの中の印は、そのプロジェクトのもの
+  const under = ctx
+    .filesUnder(dir)
+    .filter((file) => !nested.some((other) => file.startsWith(`${other}/`)));
   const seen = new Set<string>();
   for (const file of under) {
     const relative = file.slice(prefix.length);
@@ -1323,7 +1327,11 @@ export function detectStacks(view: RepoView): Detection {
     const databaseEntries: { name: string; tag: string | null; evidence: Evidence }[] = [];
     const cloudEntries = cloudFileEntries(ctx, dir, composeOf.get(dir) ?? []);
     const desktopEntries = desktopFileEntries(ctx, dir);
-    const mobileEntries = mobileFileEntries(ctx, dir);
+    const mobileEntries = mobileFileEntries(
+      ctx,
+      dir,
+      [...projectDirs].filter((other) => other !== dir && within(other, dir)),
+    );
     if (nodeDirs.has(dir) && !members.has(dir)) {
       const stack = nodeStack(ctx, dir);
       stacks.push(stack);

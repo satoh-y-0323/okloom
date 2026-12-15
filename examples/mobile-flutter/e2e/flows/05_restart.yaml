@@ -1,0 +1,22 @@
+# 再起動：止めて起動し直しても、手元に保存したものが残る
+appId: ${APP_ID}
+name: 再起動しても残る
+---
+- runScript:
+    file: scripts/control.js
+    env:
+      ACTION: reset
+- launchApp:
+    clearState: true
+- tapOn:
+    id: new-title
+- inputText: Keep me
+- tapOn:
+    id: add
+- extendedWaitUntil:
+    visible: 'Keep me\n同期済み'
+    timeout: 15000
+- stopApp
+- launchApp
+- assertVisible: 'Keep me\n同期済み'
+- takeScreenshot: restarted

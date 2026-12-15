@@ -1,0 +1,26 @@
+# 起動と画面の操作：空の題名は断り、足したものは同期のサーバーに届く
+appId: ${APP_ID}
+name: 追加して同期する
+---
+- runScript:
+    file: scripts/control.js
+    env:
+      ACTION: reset
+- launchApp:
+    clearState: true
+- assertVisible: ToDo
+- tapOn:
+    id: add
+- assertVisible: 題名を入れてください
+- tapOn:
+    id: new-title
+- inputText: Buy milk
+- tapOn:
+    id: add
+# 一覧の 1 件は、題名と状態を 1 つの文字（改行区切り）で読み上げる
+- extendedWaitUntil:
+    visible: 'Buy milk\n同期済み'
+    timeout: 15000
+- runScript: scripts/state.js
+- assertTrue: ${output.todoCount == 1 && output.titles == 'Buy milk'}
+- takeScreenshot: add-and-sync

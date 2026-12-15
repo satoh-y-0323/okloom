@@ -1,0 +1,35 @@
+# 権限の許可と拒否：通知を拒否されたら理由を出し、許可されたらリマインダーをオンにする。
+# OS のダイアログが出たら、そのボタンを押す（Android は拒否の後も出ることがある）
+appId: ${APP_ID}
+name: 通知の権限
+---
+- runScript:
+    file: scripts/control.js
+    env:
+      ACTION: reset
+- launchApp:
+    clearState: true
+    permissions:
+      notifications: deny
+- tapOn:
+    id: reminder
+- runFlow:
+    when:
+      visible: "Don.t allow|Don.t Allow"
+    commands:
+      - tapOn: "Don.t allow|Don.t Allow"
+- assertVisible: "通知が許可されていません.*"
+- takeScreenshot: permission-denied
+- launchApp:
+    clearState: true
+    permissions:
+      notifications: allow
+- tapOn:
+    id: reminder
+- runFlow:
+    when:
+      visible: "Allow"
+    commands:
+      - tapOn: "Allow"
+- assertVisible: リマインダーをオンにしました
+- takeScreenshot: permission-allowed

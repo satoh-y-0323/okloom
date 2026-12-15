@@ -1,0 +1,21 @@
+name: okloom_todo
+description: "Okloom のスマホの E2E を確かめるサンプル（ToDo と同期）"
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.14.2
+
+# 版は公開から 7 日を過ぎたものに固定する（ルートの docs/decisions.md「依存関係の脆弱性対応」）
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: 1.13.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: 6.0.0
+
+flutter:
+  uses-material-design: true

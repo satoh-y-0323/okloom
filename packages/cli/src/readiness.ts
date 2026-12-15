@@ -280,24 +280,35 @@ const BUILD_OUTPUTS = new Set([
   ".svelte-kit",
   ".turbo",
   ".parcel-cache",
+  // Dart・Flutter と Gradle の作業の置き場所（M7 #235）
+  ".dart_tool",
+  ".gradle",
+  ".kotlin",
 ]);
 
 /**
  * コマンドの前後のファイルの違いから、コマンドが作ったもの（証拠の置き場所）を決める。
- * git が追跡しているファイルとビルドの出力は数えない。プロジェクトの直下のディレクトリ（`test-results/`）か、
- * 直下のファイルにまとめる。
+ * git が追跡しているファイルとビルドの出力は数えない。git が追跡しているファイルのある直下のディレクトリ
+ * （スマホのアプリの `android/`・`ios/` など）に作られたものも、ビルドの道具が作るものとして数えない（M7 #235）。
+ * プロジェクトの直下のディレクトリ（`test-results/`）か、直下のファイルにまとめる。
  */
 export function evidenceOf(
   before: ReadonlyMap<string, string>,
   after: ReadonlyMap<string, string>,
   tracked: ReadonlySet<string>,
 ): string[] {
+  const trackedDirs = new Set(
+    [...tracked]
+      .filter((path) => path.includes("/"))
+      .map((path) => path.slice(0, path.indexOf("/"))),
+  );
   const paths = new Set<string>();
   for (const [path, state] of after) {
     if (before.get(path) === state || tracked.has(path)) continue;
     if (path.endsWith(".tsbuildinfo")) continue;
     const slash = path.indexOf("/");
     if (slash !== -1 && BUILD_OUTPUTS.has(path.slice(0, slash))) continue;
+    if (slash !== -1 && trackedDirs.has(path.slice(0, slash))) continue;
     paths.add(slash === -1 ? path : `${path.slice(0, slash + 1)}`);
   }
   return [...paths].sort();
@@ -461,11 +472,11 @@ export async function runProject(
 /** 作業役に書き換えさせないほうがよいファイル（プロジェクトの直下にあれば保護の案に入れる） */
 const PROTECTED_FILES: readonly RegExp[] = [
   // 依存の定義と lock
-  /^(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?|pyproject\.toml|uv\.lock|poetry\.lock|pdm\.lock|Pipfile(\.lock)?|requirements[\w.-]*\.txt|setup\.py|setup\.cfg)$/,
+  /^(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?|pyproject\.toml|uv\.lock|poetry\.lock|pdm\.lock|Pipfile(\.lock)?|requirements[\w.-]*\.txt|setup\.py|setup\.cfg|pubspec\.yaml|pubspec\.lock)$/,
   // 実行環境の版
   /^(\.nvmrc|\.node-version|\.python-version|\.tool-versions)$/,
   // チェックと E2E の道具の設定
-  /^(tsconfig[\w.-]*\.json|biome\.jsonc?|\.eslintrc(\.[\w]+)?|eslint\.config\.[cm]?[jt]s|\.prettierrc(\.[\w]+)?|prettier\.config\.[cm]?[jt]s|playwright\.config\.[cm]?[jt]s|cypress\.config\.[cm]?[jt]s|vitest\.config\.[cm]?[jt]s|jest\.config\.[cm]?[jt]s|ruff\.toml|\.ruff\.toml|mypy\.ini|\.mypy\.ini|pytest\.ini|tox\.ini|noxfile\.py|\.flake8|Makefile)$/,
+  /^(tsconfig[\w.-]*\.json|biome\.jsonc?|\.eslintrc(\.[\w]+)?|eslint\.config\.[cm]?[jt]s|\.prettierrc(\.[\w]+)?|prettier\.config\.[cm]?[jt]s|playwright\.config\.[cm]?[jt]s|cypress\.config\.[cm]?[jt]s|vitest\.config\.[cm]?[jt]s|jest\.config\.[cm]?[jt]s|ruff\.toml|\.ruff\.toml|mypy\.ini|\.mypy\.ini|pytest\.ini|tox\.ini|noxfile\.py|\.flake8|Makefile|analysis_options\.yaml)$/,
 ];
 
 /**

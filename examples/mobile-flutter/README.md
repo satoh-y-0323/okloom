@@ -1,0 +1,93 @@
+# サンプルのスマホのアプリ（Flutter）：ToDo と同期
+
+Okloom の試行と評価に使う、小さなスマホのアプリです。利用者のリポジトリの代わりとして、Okloom はこのアプリに対して Issue をこなします。そのため Okloom 本体とは独立したプロジェクトとして扱い（自前の `pubspec.yaml` と lock ファイルを持ち、ルートの workspaces や lint の対象に入れない）、`flutter create` が作るありふれた構成にしています。
+
+- フレームワーク：Flutter（Android と iOS）。Material の部品は pub の `material_ui`（Flutter 3.50 で SDK から分かれた）
+- データ：ToDo はアプリのデータの置き場所の `todos.json` に保存し、再起動しても残る
+- 同期：足したり完了にしたりするたびに、送っていないものを同期のサーバー（`SYNC_URL`。ビルドのときに `--dart-define` で決める）に送る。届かなければ「オフライン」の帯を出し、「再送」かアプリの次の起動で送り直す
+- 権限：「期限のリマインダー」をオンにすると通知の権限を求める。拒否されたら理由を出す
+- 画面の向き：幅が 600 以上（横向き）なら一覧と詳細を左右に並べ、狭ければ詳細を別の画面で開く。入力中の文字は向きを変えても残る
+- OS に頼むこと（データの置き場所・通知の権限）はプラグインを使わず、`MethodChannel` で Android は `MainActivity.kt`、iOS は `AppDelegate.swift` が受ける
+
+## 必要なもの
+
+- Flutter 3.50.2（Dart 3.14.2）
+- Android の E2E：Android SDK（platform-tools・emulator・system image）と AVD、JDK 17、Maestro CLI 2.13.0。Linux はハードウェアの仮想化（`/dev/kvm` に書けること）が要る
+- iOS の E2E：macOS と Xcode（iOS のシミュレーターのランタイム）、Maestro CLI 2.13.0
+
+Apple と Google の開発者のアカウントは要りません（実機・署名・ストアには触れない）。
+
+## 起動
+
+```sh
+flutter pub get
+dart run e2e/sync_server.dart        # 同期のサーバー（http://127.0.0.1:8787）
+flutter run                           # つないだ端末かエミュレーターで動かす
+```
+
+Android のエミュレーターから手元のサーバーに届けるには `flutter run --dart-define=SYNC_URL=http://10.0.2.2:8787` とします。
+
+## コマンド
+
+| コマンド | 中身 |
+|---|---|
+| `flutter analyze` | 型と lint（`analysis_options.yaml`。`flutter_lints`） |
+| `dart format --output=none --set-exit-if-changed lib test e2e` | フォーマットを確かめる（`dart format lib test e2e` で直す） |
+| `flutter test` | 単体テストとウィジェットのテスト（題名の検証・保存・同期のサーバーとのやり取り・画面の操作と向き） |
+| `dart run e2e/run.dart android` | Android の E2E（下の「E2E」） |
+| `dart run e2e/run.dart ios` | iOS の E2E（macOS だけ） |
+
+## E2E
+
+`e2e/run.dart` が 1 回の中で次をして、最後に端末を止めます。端末を起動したままにはしません。
+
+1. 同期のサーバー（`e2e/sync_server.dart`）を空いているポートで起動する
+2. 新しい端末を起動し、起動しきるのを状態で待つ
+   - Android：AVD（`OKLOOM_ANDROID_AVD`、既定 `okloom-mobile`）のエミュレーターを、データを消して画面なしで起動し、`sys.boot_completed` を待つ。ポートは `OKLOOM_ANDROID_EMULATOR_PORT`（既定 5584）
+   - iOS：シミュレーターを新しく作り（機種と版は `OKLOOM_IOS_DEVICE_TYPE`・`OKLOOM_IOS_RUNTIME`、既定はいちばん新しいもの）、`simctl bootstatus` で待つ。終わったら消す
+3. サーバーの場所を `--dart-define` で渡してアプリをビルドし、端末に入れる
+4. Maestro で `e2e/flows/` のフローを動かす。フローはアプリを本物の利用者と同じように操作し、同期のサーバーの状態も確かめる
+
+| フロー | 確かめること |
+|---|---|
+| `01_add_and_sync.yaml` | 起動・空の題名を断る・足したものがサーバーに届く |
+| `02_offline.yaml` | 通信が切れたとき（サーバーが接続を切る）に帯を出して残し、つながってから再送すると届く |
+| `03_permission.yaml` | 通知の権限を拒否・許可したとき（OS のダイアログが出ればそのボタンを押す） |
+| `04_rotation.yaml` | 横向きで一覧と詳細を並べ、縦向きに戻しても入力中の文字が残る |
+| `05_restart.yaml` | アプリを止めて起動し直しても保存したものが残る |
+
+Android の文字の入力（Maestro の `inputText`）は ASCII だけなので、フローの題名は英語にしています。
+
+証拠は `e2e-results/<OS>/`（git の対象外）に書きます。評価役が変更の証拠として見る想定です。
+
+| 場所 | 中身 |
+|---|---|
+| `e2e-results/<OS>/junit.xml` | フローの結果（JUnit XML） |
+| `e2e-results/<OS>/maestro/` | フローが撮ったスクリーンショット（PNG）と、Maestro の操作の記録（`debug/`） |
+| `e2e-results/<OS>/server-state.json` | 終わったときの同期のサーバーの状態 |
+| `e2e-results/android/device.log` | エミュレーターの起動の出力 |
+
+Okloom の設定（`.okloom/config.json`）は、E2E を `e2e.platforms` に OS ごとに書きます。検証ゲートはこの機械で動かせる OS だけを動かし、動かせない OS（Windows と Linux の iOS など）は「未確認」として記録して、合格しても PR を人に回します。
+
+## ファイル
+
+| 場所 | 中身 |
+|---|---|
+| `lib/todo.dart` | ToDo・題名の検証・保存（`todos.json`）・同期のサーバーに送る処理 |
+| `lib/app.dart` | 画面の状態（`TodoController`）と画面 |
+| `lib/platform.dart` | OS に頼むこと（`MethodChannel`） |
+| `lib/main.dart` | 起動 |
+| `android/`・`ios/` | `flutter create` が作ったもの。`MainActivity.kt`・`AppDelegate.swift` と、権限・ローカルの通信の許可だけ足した |
+| `test/` | 単体テストとウィジェットのテスト |
+| `e2e/flows/` | E2E のフロー（`scripts/` はフローから同期のサーバーを操作する JavaScript） |
+| `e2e/run.dart`・`e2e/sync_server.dart` | E2E を動かす道具と、同期のサーバー |
+| `e2e/setup.sh` | E2E の道具（JDK・Flutter・Maestro・Android SDK と AVD）を、指定したディレクトリの下だけに版を固定して入れる（CI も使う） |
+| `.okloom/config.json` | Okloom が読む設定。ベースブランチから読まれるので、作業中に書き換えても判定には効かない |
+
+## 機能を足す候補（backlog）
+
+Okloom に Issue として渡す候補です。どれも小さく、E2E で確かめられます。
+
+- 消す：一覧の項目を横に払って消し、サーバーにも消したことを送る
+- 絞り込み：一覧の上で「すべて・未完了・完了」を切り替える
+- 期限：ToDo に期限の日付を付け、詳細に出す

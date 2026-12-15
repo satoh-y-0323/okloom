@@ -93,8 +93,18 @@ test("evidenceOf：作られたか変わったファイルを、直下のディ�
     ["dist/main.js", "1:2"],
     ["build/app.js", "1:2"],
     ["e2e-results/build/log.txt", "1:2"],
+    // Flutter と Gradle がビルドで作るものも証拠にしない（M7 #235）
+    [".dart_tool/package_config.json", "1:2"],
+    ["android/.gradle/x.bin", "1:2"],
+    ["android/local.properties", "1:2"],
+    ["ios/Flutter/Generated.xcconfig", "1:2"],
   ]);
-  assert.deepEqual(evidenceOf(before, after, new Set(["golden/out.txt"])), [
+  const tracked = new Set([
+    "golden/out.txt",
+    "android/app/build.gradle.kts",
+    "ios/Runner/Info.plist",
+  ]);
+  assert.deepEqual(evidenceOf(before, after, tracked), [
     "e2e-results/",
     "report.txt",
     "test-results/",
@@ -427,6 +437,24 @@ test("protectedPathsOf：E2E のテストのディレクトリと、依存・版
     "package.json",
     "vitest.config.ts",
     "yarn.lock",
+  ]);
+  // Flutter のアプリ（M7 #235）：依存の定義と lock、lint の設定
+  const flutter: RepoView = {
+    files: [
+      "pubspec.yaml",
+      "pubspec.lock",
+      "analysis_options.yaml",
+      "lib/main.dart",
+      "e2e/run.dart",
+      "e2e/flows/01.yaml",
+    ],
+    read: () => null,
+  };
+  assert.deepEqual(protectedPathsOf(flutter, "."), [
+    "e2e/",
+    "analysis_options.yaml",
+    "pubspec.lock",
+    "pubspec.yaml",
   ]);
 });
 

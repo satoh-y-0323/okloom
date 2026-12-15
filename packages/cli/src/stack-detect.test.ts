@@ -61,6 +61,7 @@ test("このリポジトリ：Okloom 自身と examples を、プロジェクト
       "examples/cli-py",
       "examples/cloud-py",
       "examples/desktop-ts",
+      "examples/mobile-flutter",
       "examples/shelf-py",
       "examples/web-ts",
     ],
@@ -175,6 +176,21 @@ test("このリポジトリ：Okloom 自身と examples を、プロジェクト
   assert.deepEqual(names(stack(desktop, "node").frameworks), ["electron"]);
   for (const other of projects.filter((p) => p.path !== "examples/desktop-ts"))
     assert.deepEqual(other.desktop, [], other.path);
+
+  // スマホのサンプル（M7 #235）：Flutter と、flutter create が作るネイティブの Android と iOS のプロジェクトを
+  // スマホの印として見つける。android/・ios/ の下の Gradle や Xcode のファイルは、別のプロジェクトにしない
+  const mobile = project(projects, "examples/mobile-flutter");
+  assert.deepEqual(
+    mobile.mobile.map((m) => [m.name, m.evidence.map((e) => e.detail)]),
+    [
+      ["android", ["android/app/build.gradle.kts"]],
+      ["flutter", ["flutter（android・ios）"]],
+      ["ios", ["ios/Runner.xcodeproj/project.pbxproj"]],
+    ],
+  );
+  assert.deepEqual(mobile.desktop, []);
+  for (const other of projects.filter((p) => p.path !== "examples/mobile-flutter"))
+    assert.deepEqual(other.mobile, [], other.path);
 
   const shelf = project(projects, "examples/shelf-py");
   assert.deepEqual(
@@ -521,7 +537,9 @@ test("スマホの印：依存・ネイティブのファイル・Flutter のス
     ["ios", ["ios/Runner.xcodeproj/project.pbxproj"]],
     ["maestro", [".maestro/start.yaml"]],
   ]);
-  assert.deepEqual(names(project(projects, "native").mobile), ["android"]);
+  // 入れ子のプロジェクト（Gradle のモジュール）の中の印は、そのプロジェクトのもの
+  assert.deepEqual(names(project(projects, "native").mobile), []);
+  assert.deepEqual(names(project(projects, "native/app").mobile), ["android"]);
   assert.deepEqual(of("swift"), [["xtool", ["xtool.yml"]]]);
   assert.deepEqual(
     project(projects, "mac").mobile,

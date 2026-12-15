@@ -1,0 +1,41 @@
+# 通信が切れたとき：送れなかったものを残して知らせ、つながってから再送すると届く
+appId: ${APP_ID}
+name: 通信が切れたときと再送
+---
+- runScript:
+    file: scripts/control.js
+    env:
+      ACTION: reset
+- launchApp:
+    clearState: true
+- runScript:
+    file: scripts/control.js
+    env:
+      ACTION: offline
+- tapOn:
+    id: new-title
+- inputText: Offline item
+- tapOn:
+    id: add
+- extendedWaitUntil:
+    visible:
+      id: offline-banner
+    timeout: 30000
+- assertVisible: 'Offline item\n未送信'
+- runScript: scripts/state.js
+- assertTrue: ${output.todoCount == 0 && output.dropped >= 1}
+- takeScreenshot: offline
+- runScript:
+    file: scripts/control.js
+    env:
+      ACTION: online
+- tapOn:
+    id: retry
+- extendedWaitUntil:
+    notVisible:
+      id: offline-banner
+    timeout: 30000
+- assertVisible: 'Offline item\n同期済み'
+- runScript: scripts/state.js
+- assertTrue: ${output.todoCount == 1 && output.titles == 'Offline item'}
+- takeScreenshot: back-online
