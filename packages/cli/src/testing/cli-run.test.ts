@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { describeRun } from "./cli-run.ts";
+import { pathToFileURL } from "node:url";
+import { describeRun, fakeGhLog, fakeLogs, runCli, startCli } from "./cli-run.ts";
 
 test("起動した結果の終了コード・シグナル・起動のエラー・時間・標準出力・エラー出力・足した記録を載せる（Issue #246）", () => {
   const result = spawnSync(
@@ -48,4 +49,52 @@ test("空の出力は空と書き、起動できなかったときはそのエ�
     result: { pid: 0, output: [], signal: null, status: 0, stdout: long, stderr: "" },
   });
   assert.match(clipped, /--- 標準出力 ---\nhead-x+\n…（12010 文字を省略）…\nx+-tail/);
+});
+
+test("runCli と startCli は、起動の結果と、この起動の間に増えた呼び出しの記録だけを detail に載せる（Issue #248）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "okloom-cli-run-log-"));
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const log = join(dir, "gh-state.json.calls.jsonl");
+  writeFileSync(log, '{"args":["before"]}\n');
+  // CLI の前に読み込ませたモジュールで、起動の間の呼び出しの記録を 1 行足す
+  const append = join(dir, "append.mjs");
+  writeFileSync(
+    append,
+    `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(log)}, '{"args":["during"]}\\n');\n`,
+  );
+  const nodeArgs = ["--import", pathToFileURL(append).href];
+  const logs = [fakeGhLog(join(dir, "gh-state.json"))];
+
+  const sync = runCli(["--version"], { nodeArgs, logs, timeout: 60_000 });
+  assert.equal(sync.status, 0, sync.detail);
+  assert.match(sync.detail, /起動: okloom --version/);
+  assert.match(sync.detail, /終了コード: 0/);
+  assert.match(sync.detail, /かかった時間: \d+ ms/);
+  assert.match(
+    sync.detail,
+    /--- 偽の gh の呼び出し（この起動の分。.+） ---\n\{"args":\["during"\]\}$/,
+  );
+  assert.doesNotMatch(sync.detail, /before/);
+
+  const started = startCli(["--version"], { nodeArgs, logs });
+  const done = await started.done;
+  assert.equal(done.status, 0, done.detail);
+  assert.equal(started.stdout(), done.stdout);
+  assert.ok(done.stdout.length > 0, done.detail);
+  assert.match(
+    done.detail,
+    /--- 偽の gh の呼び出し（この起動の分。.+） ---\n\{"args":\["during"\]\}$/,
+  );
+  assert.equal(readFileSync(log, "utf8").split("\n").filter(Boolean).length, 3);
+});
+
+test("fakeLogs は渡した偽の gh・偽の claude の記録だけを返す", () => {
+  assert.deepEqual(
+    fakeLogs({ script: "s.json" }).map((log) => log.file),
+    ["s.json.calls.jsonl"],
+  );
+  assert.deepEqual(
+    fakeLogs({ ghState: "g.json", script: "s.json" }).map((log) => log.file),
+    ["g.json.calls.jsonl", "s.json.calls.jsonl"],
+  );
 });
