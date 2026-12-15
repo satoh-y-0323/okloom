@@ -45,7 +45,8 @@ Android のエミュレーターから手元のサーバーに届けるには `f
 2. サーバーの場所を `--dart-define` で渡してアプリをビルドする。ビルドと端末を同時に動かさないよう、端末の起動の前にする（Gradle もビルドの後に残さない。`android/gradle.properties`）
 3. 新しい端末を起動し、起動しきるのを状態で待つ
    - Android：AVD（`OKLOOM_ANDROID_AVD`、既定 `okloom-mobile`）のエミュレーターを、AVD に書かない読み取り専用（前の回のデータを持ち越さず、ほかの E2E と同時にも動かせる）で画面なしで起動し、`sys.boot_completed` を待つ。ポートは空いているものを選ぶ（`OKLOOM_ANDROID_EMULATOR_PORT` で決め打ちもできる）
-   - iOS：シミュレーターを新しく作り（機種と版は `OKLOOM_IOS_DEVICE_TYPE`・`OKLOOM_IOS_RUNTIME`、既定はいちばん新しいもの）、`simctl bootstatus` で待つ。終わったら消す
+   - iOS：シミュレーターを新しく作り（版はいちばん新しく動かせる機種がいちばん多いランタイム、機種はそこで動かせるいちばん新しい iPhone。`OKLOOM_IOS_RUNTIME`・`OKLOOM_IOS_DEVICE_TYPE` で決め打ちもできる）、`simctl bootstatus` で待つ。終わったら消す
+   - どちらも端末の言語と地域を英語（en_US）に固定する。権限のダイアログなど OS が出す文字が、動かす機械の言語によらず同じになり、フローのボタンの指定を 1 つの言語で書ける
 4. アプリを端末に入れる
 5. Maestro で `e2e/flows/` のフローを動かす。フローはアプリを本物の利用者と同じように操作し、同期のサーバーの状態も確かめる
 

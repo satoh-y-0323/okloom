@@ -14,8 +14,8 @@
 // 環境変数：
 //   OKLOOM_ANDROID_AVD            使う AVD（既定 okloom-mobile）
 //   OKLOOM_ANDROID_EMULATOR_PORT  エミュレーターのポート（既定は空いているもの）
-//   OKLOOM_IOS_DEVICE_TYPE        シミュレーターの機種の識別子（既定はいちばん新しい iPhone）
-//   OKLOOM_IOS_RUNTIME            iOS のランタイムの識別子（既定はいちばん新しいもの）
+//   OKLOOM_IOS_DEVICE_TYPE        シミュレーターの機種の識別子（既定はランタイムで動かせるいちばん新しい iPhone）
+//   OKLOOM_IOS_RUNTIME            iOS のランタイムの識別子（既定はいちばん新しく、動かせる機種がいちばん多いもの）
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -137,6 +137,9 @@ class AndroidDevice implements Device {
       '-no-boot-anim',
       '-gpu',
       'swiftshader_indirect',
+      // OS の画面（権限のダイアログなど）の言語を、手元の機械によらず英語にする
+      '-change-locale',
+      'en-US',
     ], runInShell: Platform.isWindows);
     _emulator = emulator;
     int? exited;
@@ -233,18 +236,7 @@ class IosDevice implements Device {
 
   @override
   Future<void> start() async {
-    final runtime =
-        Platform.environment['OKLOOM_IOS_RUNTIME'] ??
-        await _latest(
-          'runtimes',
-          (item) => item['platform'] == 'iOS' && item['isAvailable'] == true,
-        );
-    final deviceType =
-        Platform.environment['OKLOOM_IOS_DEVICE_TYPE'] ??
-        await _latest(
-          'devicetypes',
-          (item) => item['productFamily'] == 'iPhone',
-        );
+    final (runtime, deviceType) = await _pickDevice();
     final udid = (await capture('xcrun', [
       'simctl',
       'create',
@@ -253,8 +245,46 @@ class IosDevice implements Device {
       runtime,
     ])).trim();
     _udid = udid;
+    // OS の画面（権限のダイアログなど）の言語と地域を、手元の機械によらず英語（en_US）にする。
+    // 起動の前に、端末のデータの置き場所の全体の設定に書く。作った直後の書き込みは、端末の
+    // データの用意と重なって残らないことがあるので、起動の後に実際の値を確かめ、違えば端末の
+    // 中で書き直して起動し直す
+    final preferences =
+        '${Platform.environment['HOME']}/Library/Developer/CoreSimulator/Devices/$udid'
+        '/data/Library/Preferences/.GlobalPreferences';
+    Directory(File(preferences).parent.path).createSync(recursive: true);
+    for (final args in _localeSettings) {
+      await capture('defaults', ['write', preferences, ...args]);
+    }
     stdout.writeln('シミュレーター $udid（$deviceType・$runtime）を作りました。起動しきるのを待ちます');
-    // bootstatus -b は、起動してから起動しきるまで待って終わる
+    await _boot(udid);
+    if (await _hasLocale(udid)) return;
+    stdout.writeln('端末の言語が en_US になっていないので、書き直して起動し直します');
+    for (final args in _localeSettings) {
+      await capture('xcrun', [
+        'simctl',
+        'spawn',
+        udid,
+        'defaults',
+        'write',
+        '-g',
+        ...args,
+      ]);
+    }
+    await capture('xcrun', ['simctl', 'shutdown', udid]);
+    await _boot(udid);
+    if (!await _hasLocale(udid)) {
+      throw E2eFailure('シミュレーターの言語を en_US にできませんでした');
+    }
+  }
+
+  static const _localeSettings = [
+    ['AppleLanguages', '-array', 'en'],
+    ['AppleLocale', '-string', 'en_US'],
+  ];
+
+  /// 起動して、起動しきるまで待つ（bootstatus -b は、起動してから起動しきるまで待って終わる）
+  Future<void> _boot(String udid) async {
     final code = await run('xcrun', [
       'simctl',
       'bootstatus',
@@ -262,6 +292,31 @@ class IosDevice implements Device {
       '-b',
     ]).timeout(bootLimit, onTimeout: () => -1);
     if (code != 0) throw E2eFailure('シミュレーターが起動しきりませんでした（終了コード $code）');
+  }
+
+  /// 起動した端末の全体の設定の言語と地域が、英語（en_US）か
+  Future<bool> _hasLocale(String udid) async {
+    // まだ書かれていないキーは、読むと落ちる。そのときは空とする
+    Future<String> read(String key) async {
+      final result = await Process.run('xcrun', [
+        'simctl',
+        'spawn',
+        udid,
+        'defaults',
+        'read',
+        '-g',
+        key,
+      ]);
+      return result.exitCode == 0 ? '${result.stdout}'.trim() : '';
+    }
+
+    final locale = await read('AppleLocale');
+    final languages = await read('AppleLanguages');
+    stdout.writeln(
+      '端末の地域：$locale、言語：${languages.replaceAll(RegExp(r'\s+'), ' ')}',
+    );
+    return locale == 'en_US' &&
+        RegExp(r'^\(\s*"?en"?\s*[,)]').hasMatch(languages);
   }
 
   @override
@@ -294,20 +349,68 @@ class IosDevice implements Device {
     await Process.run('xcrun', ['simctl', 'delete', udid]);
   }
 
-  /// simctl の一覧のうち、条件に合う最後のもの（一覧は古い順に並ぶ）の識別子
-  Future<String> _latest(
-    String kind,
-    bool Function(Map<String, Object?>) test,
-  ) async {
+  /// 使う iOS のランタイムと機種。ランタイムは、使える iOS のうち版がいちばん新しく、動かせる機種がいちばん多いもの
+  /// （特定の機種だけのランタイムを避ける）。機種は、そのランタイムで動かせる iPhone のうち、simctl の機種の一覧で
+  /// いちばん後ろ（新しい）もの。環境変数で決め打ちもできる
+  Future<(String, String)> _pickDevice() async {
+    final runtimes = [
+      for (final item in await _list('runtimes'))
+        if (item['platform'] == 'iOS' && item['isAvailable'] == true) item,
+    ];
+    final fixedRuntime = Platform.environment['OKLOOM_IOS_RUNTIME'];
+    Map<String, Object?>? runtime;
+    for (final item in runtimes) {
+      if (fixedRuntime != null) {
+        if (item['identifier'] == fixedRuntime) runtime = item;
+        continue;
+      }
+      if (runtime == null || _better(item, runtime)) runtime = item;
+    }
+    if (runtime == null) throw E2eFailure('使える iOS のシミュレーターのランタイムがありません');
+    final fixedType = Platform.environment['OKLOOM_IOS_DEVICE_TYPE'];
+    if (fixedType != null) return (runtime['identifier']! as String, fixedType);
+    final supported = {
+      for (final type in runtime['supportedDeviceTypes'] as List? ?? const [])
+        if (type is Map && '${type['name']}'.startsWith('iPhone'))
+          type['identifier'],
+    };
+    String? deviceType;
+    for (final type in await _list('devicetypes')) {
+      if (supported.contains(type['identifier'])) {
+        deviceType = type['identifier']! as String;
+      }
+    }
+    if (deviceType == null) {
+      throw E2eFailure('${runtime['identifier']} で動かせる iPhone がありません');
+    }
+    return (runtime['identifier']! as String, deviceType);
+  }
+
+  static bool _better(Map<String, Object?> a, Map<String, Object?> b) {
+    final version = _compareVersions('${a['version']}', '${b['version']}');
+    if (version != 0) return version > 0;
+    return ((a['supportedDeviceTypes'] as List?)?.length ?? 0) >
+        ((b['supportedDeviceTypes'] as List?)?.length ?? 0);
+  }
+
+  static int _compareVersions(String a, String b) {
+    final x = a.split('.').map(int.tryParse).toList();
+    final y = b.split('.').map(int.tryParse).toList();
+    for (var i = 0; i < x.length || i < y.length; i++) {
+      final d = (i < x.length ? x[i] ?? 0 : 0) - (i < y.length ? y[i] ?? 0 : 0);
+      if (d != 0) return d;
+    }
+    return 0;
+  }
+
+  Future<List<Map<String, Object?>>> _list(String kind) async {
     final decoded = jsonDecode(
       await capture('xcrun', ['simctl', 'list', kind, '-j']),
     );
-    final items = [
+    return [
       for (final item in (decoded as Map<String, Object?>)[kind]! as List)
-        if (item is Map<String, Object?> && test(item)) item,
+        if (item is Map<String, Object?>) item,
     ];
-    if (items.isEmpty) throw E2eFailure('simctl の $kind に使えるものがありません');
-    return items.last['identifier']! as String;
   }
 }
 

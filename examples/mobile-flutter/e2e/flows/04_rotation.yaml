@@ -15,7 +15,12 @@ name: 画面の回転
     id: add
 - assertVisible: 'Rotate me\n.+'
 - setOrientation: LANDSCAPE_LEFT
-- tapOn: 'Rotate me\n.+'
+# 回転の後の配置が落ち着いてから押す（回る前の位置を押さない）
+- waitForAnimationToEnd
+- assertVisible:
+    id: detail-pane
+- tapOn:
+    id: todo-0
 - assertVisible:
     id: detail-pane
 - assertVisible:
@@ -23,13 +28,15 @@ name: 画面の回転
 - takeScreenshot: landscape
 - tapOn:
     id: new-title
+# キーボードは開いたまま回す（iOS の Flutter の入力欄は hideKeyboard で閉じられない）
 - inputText: draft
-- hideKeyboard
 - setOrientation: PORTRAIT
+- waitForAnimationToEnd
 - assertVisible: draft
 - assertNotVisible:
     id: detail-pane
-- tapOn: 'Rotate me\n.+'
+- tapOn:
+    id: todo-0
 - assertVisible: 詳細
 - assertVisible:
     id: detail-title
