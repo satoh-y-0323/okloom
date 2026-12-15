@@ -7,6 +7,7 @@
 //   maestro/            フローが撮ったスクリーンショットと、Maestro の操作の記録
 //   server-state.json   終わったときの同期のサーバーの状態
 //   device.log          端末の起動の出力（Android）
+//   logcat.txt          起動しきってから止めるまでの端末のログ（Android）
 //
 // 端末を起動したままにしないのは、検証ゲートがコマンドの終わりと出力の閉じで次へ進み、
 // 残ったプロセスを片付けるため（ルートの docs/decisions.md「M7 #235」）。
@@ -105,6 +106,8 @@ class AndroidDevice implements Device {
   final avd = Platform.environment['OKLOOM_ANDROID_AVD'] ?? 'okloom-mobile';
   int? _port;
   Process? _emulator;
+  Process? _logcat;
+  Future<void>? _logcatDone;
 
   @override
   String get id => 'emulator-$_port';
@@ -137,9 +140,6 @@ class AndroidDevice implements Device {
       '-no-boot-anim',
       '-gpu',
       'swiftshader_indirect',
-      // OS の画面（権限のダイアログなど）の言語を、手元の機械によらず英語にする
-      '-change-locale',
-      'en-US',
     ], runInShell: Platform.isWindows);
     _emulator = emulator;
     int? exited;
@@ -167,6 +167,31 @@ class AndroidDevice implements Device {
     if (!booted) {
       throw E2eFailure('エミュレーターが ${bootLimit.inMinutes} 分で起動しきりませんでした');
     }
+    // OS の画面（権限のダイアログなど）の言語は、手元の機械によらず英語（en-US）でなければならない。
+    // エミュレーターの -change-locale は、起動しきった後に Android の実行環境を起動し直し、その間の
+    // インストールが落ちる（docs/decisions.md「M7 #235」）ので使わず、端末の言語を確かめる
+    final locale = await _locale();
+    if (locale != 'en-US') {
+      throw E2eFailure(
+        'エミュレーターの言語が en-US ではありません（$locale）。AVD $avd の言語を en-US にするか、'
+        'e2e/setup.sh で作り直してください',
+      );
+    }
+    // 起動しきってから止めるまでの端末のログを、落ちたときの原因を調べる証拠に残す
+    final logcat = await Process.start('adb', [
+      '-s',
+      id,
+      'logcat',
+      '-b',
+      'main,system,crash',
+      '-v',
+      'threadtime',
+    ], runInShell: Platform.isWindows);
+    _logcat = logcat;
+    _logcatDone = logcat.stdout.pipe(
+      File('${results.path}/logcat.txt').openWrite(),
+    );
+    unawaited(logcat.stderr.drain<void>());
     // 画面の動きを止め、操作と待ちを安定させる
     for (final key in [
       'window_animation_scale',
@@ -184,6 +209,21 @@ class AndroidDevice implements Device {
         '0',
       ]);
     }
+  }
+
+  /// 端末の言語。利用者が決めた言語（persist.sys.locale）がなければ、システムイメージの既定
+  Future<String> _locale() async {
+    for (final key in ['persist.sys.locale', 'ro.product.locale']) {
+      final value = (await capture('adb', [
+        '-s',
+        id,
+        'shell',
+        'getprop',
+        key,
+      ])).trim();
+      if (value.isNotEmpty) return value;
+    }
+    return '';
   }
 
   @override
@@ -211,6 +251,15 @@ class AndroidDevice implements Device {
         .then<int?>((code) => code)
         .timeout(const Duration(minutes: 1), onTimeout: () => null);
     if (code == null) emulator.kill(ProcessSignal.sigkill);
+    // 端末が止まれば logcat も終わる。終わらなければ止める
+    final logcat = _logcat;
+    if (logcat != null) {
+      final logcatCode = await logcat.exitCode
+          .then<int?>((code) => code)
+          .timeout(const Duration(seconds: 30), onTimeout: () => null);
+      if (logcatCode == null) logcat.kill(ProcessSignal.sigkill);
+      await _logcatDone;
+    }
   }
 
   /// adb に見えていないエミュレーターのポート（5554 から 5682 の偶数）。同時に動く E2E とぶつかりにくいよう、

@@ -46,7 +46,7 @@ Android のエミュレーターから手元のサーバーに届けるには `f
 3. 新しい端末を起動し、起動しきるのを状態で待つ
    - Android：AVD（`OKLOOM_ANDROID_AVD`、既定 `okloom-mobile`）のエミュレーターを、AVD に書かない読み取り専用（前の回のデータを持ち越さず、ほかの E2E と同時にも動かせる）で画面なしで起動し、`sys.boot_completed` を待つ。ポートは空いているものを選ぶ（`OKLOOM_ANDROID_EMULATOR_PORT` で決め打ちもできる）
    - iOS：シミュレーターを新しく作り（版はいちばん新しく動かせる機種がいちばん多いランタイム、機種はそこで動かせるいちばん新しい iPhone。`OKLOOM_IOS_RUNTIME`・`OKLOOM_IOS_DEVICE_TYPE` で決め打ちもできる）、`simctl bootstatus` で待つ。終わったら消す
-   - どちらも端末の言語と地域を英語（en_US）に固定する。権限のダイアログなど OS が出す文字が、動かす機械の言語によらず同じになり、フローのボタンの指定を 1 つの言語で書ける
+   - 端末の言語と地域は英語（en_US）にする。権限のダイアログなど OS が出す文字が、動かす機械の言語によらず同じになり、フローのボタンの指定を 1 つの言語で書ける。iOS はシミュレーターを作るときに書き、起動の後に確かめる。Android は AVD の言語（`e2e/setup.sh` が作る AVD は en-US）を起動の後に確かめ、違えば止める
 4. アプリを端末に入れる
 5. Maestro で `e2e/flows/` のフローを動かす。フローはアプリを本物の利用者と同じように操作し、同期のサーバーの状態も確かめる
 
@@ -68,6 +68,7 @@ Android の文字の入力（Maestro の `inputText`）は ASCII だけなので
 | `e2e-results/<OS>/maestro/` | フローが撮ったスクリーンショット（PNG）と、Maestro の操作の記録（`debug/`） |
 | `e2e-results/<OS>/server-state.json` | 終わったときの同期のサーバーの状態 |
 | `e2e-results/android/device.log` | エミュレーターの起動の出力 |
+| `e2e-results/android/logcat.txt` | 起動しきってから止めるまでの端末のログ（落ちたときの原因を調べる） |
 
 Okloom の設定（`.okloom/config.json`）は、E2E を `e2e.platforms` に OS ごとに書きます。検証ゲートはこの機械で動かせる OS だけを動かし、動かせない OS（Windows と Linux の iOS など）は「未確認」として記録して、合格しても PR を人に回します。
 
