@@ -3,7 +3,7 @@
 #
 #   bash e2e/setup.sh <置き場所> <android|ios>
 #
-# android：JDK 17・Flutter・Maestro・Android SDK（platform-tools・emulator・system image）と AVD「okloom-mobile」
+# android：JDK 17・Flutter・Maestro・Android SDK（platform-tools・emulator・自動テスト用の system image）と AVD「okloom-mobile」
 # ios    ：JDK 17（Maestro が使う）・Flutter・Maestro。Xcode と iOS のシミュレーターは入っているものを使う（macOS だけ）
 #
 # 最後に、道具を使うための環境変数を <置き場所>/env.sh に書く（`. <置き場所>/env.sh` で読む）。
@@ -86,7 +86,9 @@ if [ "$TARGET" = android ]; then
     mv "$ROOT/ct-tmp/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest" && rmdir "$ROOT/ct-tmp"
   fi
   if [ "$ARCH" = aarch64 ]; then abi=arm64-v8a; else abi=x86_64; fi
-  image="system-images;android-35;google_apis;$abi"
+  # 自動テスト用の軽いイメージ（ATD、Google のサービスなし）。起動の後の重い処理が少ない。CI で Google の API の
+  # イメージの端末が途中で adb から切れたことによる（ルートの docs/decisions.md「M7 #235」）
+  image="system-images;android-35;aosp_atd;$abi"
   sdkmanager="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
   log "Android SDK の部品"
   # NDK は Flutter（FLUTTER_VERSION）の flutter.ndkVersion。入れておかないと、E2E のビルドの中で Gradle が取ってくる

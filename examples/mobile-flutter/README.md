@@ -12,7 +12,7 @@ Okloom の試行と評価に使う、小さなスマホのアプリです。利�
 ## 必要なもの
 
 - Flutter 3.50.2（Dart 3.14.2）
-- Android の E2E：Android SDK（platform-tools・emulator・system image）と AVD、JDK 17、Maestro CLI 2.13.0。Linux はハードウェアの仮想化（`/dev/kvm` に書けること）が要る
+- Android の E2E：Android SDK（platform-tools・emulator・自動テスト用の system image（`android-35;aosp_atd`））と AVD、JDK 17、Maestro CLI 2.13.0。Linux はハードウェアの仮想化（`/dev/kvm` に書けること）が要る
 - iOS の E2E：macOS と Xcode（iOS のシミュレーターのランタイム）、Maestro CLI 2.13.0
 
 Apple と Google の開発者のアカウントは要りません（実機・署名・ストアには触れない）。

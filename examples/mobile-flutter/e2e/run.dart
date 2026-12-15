@@ -293,6 +293,7 @@ class AndroidDevice implements Device {
         ? ''
         : '${(await Process.run('id', ['-u'])).stdout}'.trim();
     final tmp = Platform.environment['TMPDIR'] ?? '/tmp';
+    final host = await _hostLoad();
     final text = StringBuffer()
       ..writeln('--- 落ちたときの端末の状態（$id）---')
       ..writeln(
@@ -303,6 +304,9 @@ class AndroidDevice implements Device {
       ..writeln('adb devices -l:')
       ..write(adbDevices.stdout)
       ..write(adbDevices.stderr);
+    text
+      ..writeln('手元の機械の負荷（CPU とメモリ・CPU を多く使うプロセス）:')
+      ..writeln(host);
     for (final (name, path) in [
       ('エミュレーターの標準エラー', '${results.path}/device-stderr.log'),
       ('エミュレーターの出力', '${results.path}/device.log'),
@@ -314,6 +318,39 @@ class AndroidDevice implements Device {
     }
     File('${results.path}/diagnosis.txt').writeAsStringSync('$text');
     stderr.write(text);
+  }
+
+  /// 手元の機械の負荷。エミュレーター（qemu）が CPU とメモリをどれだけ使っていたかも、CPU を多く使う順の
+  /// プロセスの一覧に出る。道具がなければ、そのことを返す
+  Future<String> _hostLoad() async {
+    final commands = Platform.isLinux
+        ? [
+            ['uptime'],
+            ['nproc'],
+            ['free', '-m'],
+            ['ps', '-eo', 'pid,pcpu,pmem,etime,comm', '--sort=-pcpu'],
+          ]
+        : Platform.isMacOS
+        ? [
+            ['uptime'],
+            ['sysctl', '-n', 'hw.ncpu'],
+            ['vm_stat'],
+            ['ps', '-Ao', 'pid,pcpu,pmem,etime,comm', '-r'],
+          ]
+        : <List<String>>[];
+    final text = StringBuffer();
+    for (final command in commands) {
+      try {
+        final result = await Process.run(command.first, command.sublist(1));
+        final lines = const LineSplitter().convert('${result.stdout}');
+        text
+          ..writeln('\$ ${command.join(' ')}')
+          ..writeln(lines.take(15).join('\n'));
+      } on ProcessException catch (error) {
+        text.writeln('（${command.first} を動かせません: ${error.message}）');
+      }
+    }
+    return text.isEmpty ? '（この OS では集めません）' : '$text';
   }
 
   /// adb に見えていないエミュレーターのポート（5554 から 5584 の偶数）。同時に動く E2E とぶつかりにくいよう、
