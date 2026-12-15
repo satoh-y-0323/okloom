@@ -227,6 +227,26 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 - **メモリ**：利用者の指示、学んだ事実、進捗を外部に保存し、索引から必要な分だけ読む
 - **自己改善**：Eval ループ（10 章）で、ルール・スキル・指示を採点しながら直し、不要になったものは削る
 
+### Issue と PR の置き場所の口（M7 #229）
+
+Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベースブランチの既定を読み書きする処理は、置き場所（いまは GitHub）に依らない 1 つの口 `Forge`（`packages/cli/src/forge.ts`）を通す。M7 でお試しモード（手元のファイル）と GitLab を足すときに、呼ぶ側を変えずに実装を足すため。決めたことと理由は `docs/decisions.md`「M7 #229」。
+
+- **開き方**：呼ぶ側は `open-forge.ts` の `openForge({ cwd, repo, env })` で開いた `Forge` だけを使い、置き場所の実装を直接作らない。いまは GitHub の実装（`github.ts` の `GitHub`。`gh` を起動するのは Okloom でここだけ）を返す。置き場所を足すときは、ここで選ぶ
+- **失敗**：どの操作も `ForgeError` を投げる。GitHub の失敗 `GitHubError` はこれを継ぐので、呼ぶ側は `ForgeError` で受ける
+- **指し方**：Issue は番号、PR は URL の文字列で指す
+- **口の操作**
+
+  | まとまり | 操作 |
+  |---|---|
+  | リポジトリ | `defaultBranch`（既定のブランチ）・`permissionOf`（ユーザーの権限：admin・write・read・none）・`ensureLabels`（Okloom のラベル `OKLOOM_LABELS` を作る） |
+  | Issue | `listOpenIssues`（ラベルがすべて付いた開いている Issue）・`issueContent`（題名・本文と書き手）・`issueComments`（コメントと書き手）・`labelEvents`（ラベルを付けた出来事）・`issueState`・`issueLabels`・`editLabels`・`comment`・`closeIssue`・`createIssue` |
+  | PR | `listOpenPullRequestHeads`・`createPullRequest`・`viewPullRequest`（自動マージが読む状態）・`pullRequestTimeline`（指標）・`pullRequestReviewed`（見落とし）・`pullRequestActivities`（監査ログ。読めない PR だけを `ForgeError` にする）・`addPullRequestLabels`・`commentPullRequest`・`mergePullRequest`（squash。判定した head でなければ断る） |
+  | 任意の機能 `ci` | `requiredStatusChecks`（ベースブランチの必須チェック）・`workflowRuns`（コミットに付いた CI の実行）。自動マージが CI を待つ材料（`ci-expectation.ts`）。持たない置き場所では、自動マージは CI が来ないものとして待たない。GitHub の実装はいつも持つ |
+
+- **共通の言葉**：状態の言葉は GitHub の言葉をそのまま共通の言葉にする（PR の `state` の OPEN・CLOSED・MERGED、`mergeStateStatus` の CLEAN・BEHIND・DIRTY・BLOCKED・UNKNOWN など、`reviewDecision`、レビューの状態、PR の操作の種類 `MergedEvent` など、書き手の `type` の User・Bot）。ほかの置き場所の実装は、この言葉に写して返す。実行記録と監査ログに残す値（停止の合図の `source: "github"`、監査ログの人の `kind: "github"`）も変えない
+- **口の外に残すもの**：GitHub だけの機能（セキュリティアドバイザリー `securityAdvisory`・一時的な非公開フォーク `repositoryInfo`・`nameWithOwner`・フォークの中の PR の作成、読むだけの gh に絞る守り `readOnly`・`allowPullRequestCreate`）は口に入れない。`okloom security` の処理（`security.ts`・`security-fix.ts`・`evidence.ts`）だけが `github.ts` の `GitHub` を直接使う。GitHub のセキュリティアドバイザリーそのものの流れ（13 章）で、GitLab では別の仕組み（機密の Issue など）になり、お試しモードには無い。守りは「公開の場所に書かない」を gh の引数で決定論に守るもので、置き場所ごとに形が違う
+- **検証ゲートとの関係**：検証ゲート（`gate.ts`）は `gh` を呼ばず、置き場所を読み書きしない（証拠の一覧を PR の本文に載せる文を作るだけで、PR を作るのは `run.ts` が口で行う）
+
 ## 8. テストの品質ルール（既定のルールパック）
 
 - **仕様テスト**：E2E・受け入れ・契約のテスト。変更する側からは書き換えられない（ベースブランチから読む）。ただし仕様を変える Issue では、設定の `e2e.tests` に書いた E2E のテストだけ作業役が直してよく、変わったファイルごとに独立した評価役が Issue と照らして判定する（5 章の検証ゲート、M4 #88）

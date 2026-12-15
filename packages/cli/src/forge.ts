@@ -1,0 +1,259 @@
+/**
+ * Issue と PR の置き場所（いまは GitHub）を読み書きする口（docs/architecture.md「Issue と PR の置き場所の口」。
+ * docs/decisions.md「M7 #229」）。
+ *
+ * - 呼ぶ側（run.ts・merge.ts・stop.ts・audit.ts・metrics.ts・misses.ts・incident-cases.ts・rules.ts・
+ *   init-project-layer.ts・base-branch.ts）は、`open-forge.ts` の `openForge` で開いた `Forge` だけを使い、
+ *   置き場所の実装（github.ts）を直接使わない
+ * - 失敗は `ForgeError`（置き場所の実装の失敗はこれを継ぐ。GitHub は `GitHubError`）
+ * - PR は URL の文字列で、Issue は番号で指す
+ * - 状態の言葉（PR の `state` の OPEN・CLOSED・MERGED、`mergeStateStatus`、`reviewDecision`、レビューの状態、
+ *   PR の操作の種類）は GitHub の言葉をそのまま共通の言葉にする。ほかの置き場所の実装は、この言葉に写して返す
+ * - CI を待つ材料（`ci`）は任意の機能。持たない置き場所では、自動マージは CI を待たない
+ * - GitHub だけの機能（セキュリティアドバイザリー・一時的な非公開フォーク・読むだけの gh に絞る守り）は口に入れない。
+ *   `okloom security`（security.ts・security-fix.ts・evidence.ts）は github.ts の `GitHub` を直接使う
+ */
+import type { WorkflowRun } from "./ci-expectation.ts";
+import type { IssueComments, IssueContent, Permission, Writer } from "./trust.ts";
+
+/** 取り込み中の印 */
+export const LABEL_IN_PROGRESS = "okloom:in-progress";
+/** 人に回した印。Okloom はこのラベルの付いた Issue を拾わない。人が外すと、また拾う */
+export const LABEL_NEEDS_HUMAN = "okloom:needs-human";
+/**
+ * 人に回した PR の印。承認判定（approval.ts）か自動マージ（merge.ts）が付ける。付いた PR は自動マージしない。
+ * 合格した後に人が付けると、自動マージを止められる。人に回した PR は人がマージする
+ */
+export const LABEL_NEEDS_REVIEW = "okloom:needs-review";
+/**
+ * 隔離した Issue の印（quarantine.ts）。claude が環境のせいで続けて動かなかった Issue に付ける。
+ * Okloom はこのラベルの付いた Issue を拾わない。人が外すと、また拾う
+ */
+export const LABEL_QUARANTINED = "okloom:quarantined";
+/**
+ * 返事待ちの印（decisions.md「M6 #201」）。障害の Issue で足りない情報を質問したときに付ける。Okloom は付いた
+ * Issue を、答えがそろったか・上限を超えたかを確かめるためだけに読む。そろえば外して再開する
+ */
+export const LABEL_WAITING_INFO = "okloom:waiting-info";
+/**
+ * 緊急停止の合図（stop.ts。decisions.md「M7 #227」）。開いている Issue にこのラベルがあり、付けた人に書き込み権限が
+ * あれば、okloom run と自動マージは次の区切りで止まり、外すか Issue を閉じるまで新しい作業を始めない
+ */
+export const LABEL_STOP = "okloom:stop";
+
+/** Okloom が使うラベル。無ければ作る */
+export const OKLOOM_LABELS: ReadonlyArray<{
+  readonly name: string;
+  readonly color: string;
+  readonly description: string;
+}> = [
+  { name: LABEL_IN_PROGRESS, color: "1d76db", description: "Okloom が取り込んで作業中" },
+  { name: LABEL_NEEDS_HUMAN, color: "d93f0b", description: "Okloom が人に回した" },
+  {
+    name: LABEL_NEEDS_REVIEW,
+    color: "fbca04",
+    description: "Okloom が人に回した PR（自動マージしない。付けると止まる）",
+  },
+  {
+    name: LABEL_QUARANTINED,
+    color: "5319e7",
+    description: "環境のせいで続けて失敗したので Okloom が取り込まない（外すと戻る）",
+  },
+  {
+    name: LABEL_WAITING_INFO,
+    color: "c5def5",
+    description: "Okloom が足りない情報を質問して、返事を待っている",
+  },
+  {
+    name: LABEL_STOP,
+    color: "b60205",
+    description: "緊急停止。開いている Issue に付けると Okloom が止まる（外すか閉じると再開）",
+  },
+];
+
+/** 置き場所の読み書きの失敗。置き場所の実装の失敗（GitHubError など）はこれを継ぐ */
+export class ForgeError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ForgeError";
+  }
+}
+
+export type Issue = {
+  readonly number: number;
+  readonly title: string;
+  readonly body: string;
+  readonly url: string;
+  readonly labels: readonly string[];
+};
+
+/** CI のチェック 1 つ。結果は 3 つに分ける */
+export type PullRequestCheck = {
+  readonly name: string;
+  readonly bucket: "pass" | "fail" | "pending";
+};
+
+export type PullRequestView = {
+  /** OPEN・CLOSED・MERGED */
+  readonly state: string;
+  readonly isDraft: boolean;
+  readonly labels: readonly string[];
+  /** 置き場所が見ている head のコミット */
+  readonly headRefOid: string;
+  /** GitHub の mergeStateStatus の言葉（CLEAN・BLOCKED・BEHIND・DIRTY・UNSTABLE・HAS_HOOKS・UNKNOWN など） */
+  readonly mergeStateStatus: string;
+  /** レビューの状態（APPROVED・REVIEW_REQUIRED・CHANGES_REQUESTED、なければ空） */
+  readonly reviewDecision: string;
+  /** head のコミットに付いたチェック（GitHub では Actions の CheckRun と、外部の StatusContext） */
+  readonly checks: readonly PullRequestCheck[];
+  /** マージ済みなら、ベースブランチにできたコミット */
+  readonly mergeCommit: string | null;
+};
+
+/** PR の経過（指標が読む） */
+export type PullRequestTimeline = {
+  readonly number: number;
+  readonly url: string;
+  readonly state: "OPEN" | "CLOSED" | "MERGED";
+  readonly createdAt: string;
+  /** マージした時刻。マージしていなければ null */
+  readonly mergedAt: string | null;
+  /** 閉じた時刻（マージしたときも入る）。開いていれば null */
+  readonly closedAt: string | null;
+  /** マージでベースブランチにできたコミット。マージしていなければ null */
+  readonly mergeCommit: string | null;
+};
+
+/** PR のレビュー 1 件。author は書き手のログイン名（消えたユーザーなら null） */
+export type PullRequestReview = {
+  readonly author: string | null;
+  /** APPROVED・CHANGES_REQUESTED・COMMENTED など */
+  readonly state: string;
+  readonly body: string;
+};
+
+/** PR の最後の head・マージのコミット・レビュー（見落としの候補が読む） */
+export type PullRequestReviewed = {
+  readonly number: number;
+  readonly url: string;
+  readonly state: "OPEN" | "CLOSED" | "MERGED";
+  /** 最後の head のコミット（マージした PR は、マージしたときの head） */
+  readonly headRefOid: string;
+  readonly mergeCommit: string | null;
+  readonly reviews: readonly PullRequestReview[];
+};
+
+/** Issue にラベルを付けた出来事 1 件 */
+export type LabelEvent = {
+  /** 付けた人。消えたアカウントなどで読めなければ null */
+  readonly actor: Writer | null;
+  readonly createdAt: string;
+};
+
+/** PR の操作の種類（GitHub の GraphQL の __typename の言葉） */
+export const PULL_REQUEST_ACTIVITY_KINDS = [
+  "MergedEvent",
+  "ClosedEvent",
+  "ReopenedEvent",
+  "LabeledEvent",
+  "UnlabeledEvent",
+  "PullRequestReview",
+] as const;
+export type PullRequestActivityKind = (typeof PULL_REQUEST_ACTIVITY_KINDS)[number];
+
+/** PR にした操作 1 件 */
+export type PullRequestActivity = {
+  /** 置き場所での操作の ID（同じ操作を 2 度記録しないための鍵。GitHub は GraphQL のノード ID） */
+  readonly id: string;
+  readonly kind: PullRequestActivityKind;
+  readonly at: string;
+  /** した人。消えたアカウントなどで読めなければ null */
+  readonly actor: Writer | null;
+  /** ラベルの付け外しなら、そのラベル */
+  readonly label: string | null;
+  /** レビューなら、その状態（APPROVED・CHANGES_REQUESTED・COMMENTED・DISMISSED） */
+  readonly state: string | null;
+  /** マージなら、ベースにできたコミット */
+  readonly commit: string | null;
+};
+
+/**
+ * 自動マージが CI を待つ材料（任意の機能。ci-expectation.ts）。持たない置き場所では、自動マージは CI を待たない
+ */
+export type ForgeCi = {
+  /** ベースブランチの必須チェックの名前。読めなければ ForgeError */
+  requiredStatusChecks(branch: string): string[];
+  /** コミットに付いた CI の実行 */
+  workflowRuns(commit: string): WorkflowRun[];
+};
+
+/** Issue と PR の置き場所の口。失敗はどれも ForgeError を投げる */
+export type Forge = {
+  // ---- リポジトリ ----
+  /** 既定のブランチ */
+  defaultBranch(): string;
+  /** ユーザーのリポジトリへの権限。ユーザーがいなければ none */
+  permissionOf(login: string): Permission;
+  /** Okloom が使うラベル（OKLOOM_LABELS）を作る。あれば色と説明を合わせる */
+  ensureLabels(): void;
+
+  // ---- Issue ----
+  /** ラベルがすべて付いた、開いている Issue。番号の小さい順 */
+  listOpenIssues(labels: readonly string[]): Issue[];
+  /** Issue の題名・本文と、その書き手（作った人・本文を書き換えた人・題名を変えた人） */
+  issueContent(issue: number): IssueContent;
+  /** Issue のコメントと、その書き手 */
+  issueComments(issue: number): IssueComments;
+  /** Issue に name のラベルを付けた出来事（古い順） */
+  labelEvents(issue: number, label: string): LabelEvent[];
+  /** Issue が開いているか（OPEN・CLOSED） */
+  issueState(issue: number): string;
+  /** Issue のいまのラベル */
+  issueLabels(issue: number): string[];
+  editLabels(
+    issue: number,
+    change: { readonly add?: readonly string[]; readonly remove?: readonly string[] },
+  ): void;
+  comment(issue: number, body: string): void;
+  /** Issue を「完了」として閉じる */
+  closeIssue(issue: number): void;
+  /** Issue を作り、URL を返す。ラベルは先に作っておく */
+  createIssue(issue: {
+    readonly title: string;
+    readonly body: string;
+    readonly labels?: readonly string[];
+  }): string;
+
+  // ---- PR ----
+  /** 開いている PR の head のブランチ名 */
+  listOpenPullRequestHeads(): string[];
+  /** PR を作り、URL を返す。ブランチ（head）は先に push しておく。ラベルは先に作っておく */
+  createPullRequest(pr: {
+    readonly base: string;
+    readonly head: string;
+    readonly title: string;
+    readonly body: string;
+    readonly labels?: readonly string[];
+  }): string;
+  /** PR のいまの状態（自動マージの前に読み直す） */
+  viewPullRequest(pr: string): PullRequestView;
+  /** PR を作った時刻とマージ・閉じた時刻 */
+  pullRequestTimeline(pr: string): PullRequestTimeline;
+  /** PR の最後の head とマージのコミットとレビュー */
+  pullRequestReviewed(pr: string): PullRequestReviewed;
+  /**
+   * PR に人や Okloom がした操作（PR ごとに古い順）。読めない PR だけを ForgeError にし、ほかの PR は読む
+   */
+  pullRequestActivities(prUrls: readonly string[]): Map<string, PullRequestActivity[] | ForgeError>;
+  addPullRequestLabels(pr: string, labels: readonly string[]): void;
+  commentPullRequest(pr: string, body: string): void;
+  /**
+   * PR を squash でマージする。PR の head が headCommit でなければ置き場所が断る（判定していないコミットを
+   * マージしない）
+   */
+  mergePullRequest(pr: string, merge: { readonly headCommit: string; readonly body: string }): void;
+
+  // ---- 任意の機能 ----
+  /** CI を待つ材料。持たない置き場所では undefined */
+  readonly ci?: ForgeCi | undefined;
+};

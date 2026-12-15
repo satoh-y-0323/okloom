@@ -17,7 +17,7 @@
  *   `[skip ci]` などがある・外部の CI の定義がある（そのうえで expected の材料がない）。チェックか実行が現れるまで
  *   待ち、現れたら expected と同じに終わるまで待つ。現れないまま時間の上限を過ぎたら、merge.ts が人に回す
  */
-import type { PullRequestCheck } from "./github.ts";
+import type { PullRequestCheck } from "./forge.ts";
 
 export const CI_VERDICTS = ["expected", "none", "unknown"] as const;
 export type CiVerdict = (typeof CI_VERDICTS)[number];

@@ -5,7 +5,7 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { ciProgress, judgeCiExpectation } from "./ci-expectation.ts";
-import type { PullRequestView } from "./github.ts";
+import type { PullRequestView } from "./forge.ts";
 import {
   acquireMergeLock,
   DEFAULT_MERGE_TIMING,

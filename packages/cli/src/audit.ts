@@ -36,9 +36,10 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
-import { GitHub, GitHubError, type PullRequestActivity } from "./github.ts";
+import { type Forge, ForgeError, type PullRequestActivity } from "./forge.ts";
 import { createInvestigationRedactor } from "./investigation.ts";
 import { currentHost, currentProcessMark, judgeLiveness, parseProcessMark } from "./liveness.ts";
+import { openForge } from "./open-forge.ts";
 import { withRealPath } from "./real-path.ts";
 import {
   type AttemptRecord,
@@ -831,20 +832,20 @@ export type SyncResult = {
 
 /** PR の操作を読むもの（GitHub。テストで差し替える） */
 export type ActivityReader = {
-  /** PR ごとの操作か、読めなかった理由（github.ts。まとめて読み、PR の数だけ gh を起動しない） */
+  /** PR ごとの操作か、読めなかった理由（forge.ts。まとめて読み、PR の数だけ gh を起動しない） */
   readonly pullRequestActivities: (
     prs: readonly string[],
-  ) => ReadonlyMap<string, PullRequestActivity[] | GitHubError>;
+  ) => ReadonlyMap<string, PullRequestActivity[] | ForgeError>;
 };
 
 /**
- * 実行記録と GitHub の PR の操作から、まだ書いていない出来事を監査ログに足す。github が null なら GitHub は読まない。
+ * 実行記録と GitHub の PR の操作から、まだ書いていない出来事を監査ログに足す。forge が null なら置き場所（GitHub）は読まない。
  * 読めなかった実行記録・PR は警告にして、ほかは足す
  */
 export function syncAudit(input: {
   readonly repoRoot: string;
   readonly env: NodeJS.ProcessEnv;
-  readonly github: ActivityReader | null;
+  readonly forge: ActivityReader | null;
 }): SyncResult {
   const file = auditFileOf(input.repoRoot);
   const existing = readAuditFile(file);
@@ -862,7 +863,7 @@ export function syncAudit(input: {
       if (!keys.has(candidate.key)) events.push(candidate.build());
     }
   }
-  if (input.github !== null) {
+  if (input.forge !== null) {
     const known = [...existing.lines.map((l) => l.event), ...events];
     // PR ごとに、最後にその PR を作った実行を持ち主にする
     const owners = new Map<string, { runId: string; issue: number | null }>();
@@ -875,12 +876,12 @@ export function syncAudit(input: {
       });
     }
     const open = [...owners.keys()].filter((pr) => !pullRequestSettled(known, pr));
-    const read = open.length === 0 ? new Map() : input.github.pullRequestActivities(open);
+    const read = open.length === 0 ? new Map() : input.forge.pullRequestActivities(open);
     for (const pr of open) {
       const owner = owners.get(pr);
-      const activity = read.get(pr) ?? new GitHubError("GitHub が答えを返しませんでした");
+      const activity = read.get(pr) ?? new ForgeError("GitHub が答えを返しませんでした");
       if (owner === undefined) continue;
-      if (activity instanceof GitHubError) {
+      if (activity instanceof ForgeError) {
         warnings.push(`${pr} の操作を GitHub から読めません: ${activity.message}`);
         continue;
       }
@@ -907,8 +908,8 @@ export function syncAuditAfterRun(input: {
   readonly output: Output;
 }): void {
   try {
-    const github = new GitHub({ cwd: input.repoRoot, repo: input.repo, env: input.env });
-    const result = syncAudit({ repoRoot: input.repoRoot, env: input.env, github });
+    const forge = openForge({ cwd: input.repoRoot, repo: input.repo, env: input.env });
+    const result = syncAudit({ repoRoot: input.repoRoot, env: input.env, forge });
     for (const warning of result.warnings) {
       input.output.stderr(`okloom: 監査ログ: ${warning}\n`);
     }
@@ -1289,8 +1290,8 @@ export function auditEntry(
     if (sub === "show") return showCommand(file, values, output);
     if (sub === "verify") return verifyCommand(file, values.expect, output);
     if (sub === "sync") {
-      const github = values["no-github"] === true ? null : new GitHub({ cwd: repoRoot, env });
-      const result = syncAudit({ repoRoot, env, github });
+      const forge = values["no-github"] === true ? null : openForge({ cwd: repoRoot, env });
+      const result = syncAudit({ repoRoot, env, forge });
       for (const warning of result.warnings) output.stderr(`okloom audit: ${warning}\n`);
       output.stdout(`監査ログに ${result.appended} 件を足しました（${file}）\n`);
       return 0;

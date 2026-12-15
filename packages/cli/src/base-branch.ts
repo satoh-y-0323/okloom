@@ -11,7 +11,8 @@
  * origin がなければ探さない。見つけた方法を表示に使い、見つからないときだけ `--base` を求める。
  */
 import { spawnSync } from "node:child_process";
-import { GitHub } from "./github.ts";
+import type { Forge } from "./forge.ts";
+import { openForge } from "./open-forge.ts";
 
 const REMOTE = "origin";
 /** git ls-remote の時間の上限（ミリ秒） */
@@ -89,7 +90,7 @@ export function resolveBaseBranch(top: string, options: BaseBranchOptions = {}):
     };
   }
   try {
-    const branch = new GitHub({ cwd: top, repo: options.repo, env }).defaultBranch();
+    const branch = openForge({ cwd: top, repo: options.repo, env }).defaultBranch();
     return { ok: true, branch, source: "GitHub のリポジトリの設定から（gh repo view）" };
   } catch (error) {
     // gh の失敗は 1 行目だけを示す（起動できないときの出力は長い）

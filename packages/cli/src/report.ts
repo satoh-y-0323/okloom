@@ -8,6 +8,7 @@
  */
 import { type ApprovalDecision, dependencyFiles, formatApprovalReport } from "./approval.ts";
 import { type EvaluationResult, formatEvaluationReport } from "./evaluator.ts";
+import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
 import {
   type BaselineUpdate,
   formatBaselineChanges,
@@ -16,7 +17,6 @@ import {
   type GateStage,
   STAGE_LABELS,
 } from "./gate.ts";
-import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./github.ts";
 import { formatSeverity } from "./incident.ts";
 import { formatReportsSection } from "./problem-report.ts";
 import { verdictLabel } from "./readiness.ts";

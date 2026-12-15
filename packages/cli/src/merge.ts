@@ -40,6 +40,13 @@ import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
 import { ConfigError, readConfigAtRef } from "./config.ts";
 import {
+  type Forge,
+  ForgeError,
+  LABEL_NEEDS_HUMAN,
+  LABEL_NEEDS_REVIEW,
+  type PullRequestView,
+} from "./forge.ts";
+import {
   type E2eTurn,
   formatGateFeedback,
   type GateResult,
@@ -47,13 +54,6 @@ import {
   type RecordedBaseline,
   runGate,
 } from "./gate.ts";
-import {
-  type GitHub,
-  GitHubError,
-  LABEL_NEEDS_HUMAN,
-  LABEL_NEEDS_REVIEW,
-  type PullRequestView,
-} from "./github.ts";
 import { incidentApprovalInput } from "./incident.ts";
 import type {
   GateSummary,
@@ -327,16 +327,27 @@ function remoteHead(branch: string, cwd: string): string | null {
   return out === "" ? null : (out.split(/\s/)[0] ?? null);
 }
 
+/** CI を待つ材料を持たない置き場所での判定 */
+const NO_FORGE_CI: CiExpectation = {
+  verdict: "none",
+  requiredChecks: [],
+  workflows: [],
+  reasons: ["Issue と PR の置き場所が CI を待つ機能を持ちません"],
+};
+
 /**
- * push したコミットに CI が来るはずかを決める材料を読む（ci-expectation.ts）。必須チェックは gh で、ワークフローと
+ * push したコミットに CI が来るはずかを決める材料を読む（ci-expectation.ts）。必須チェックは置き場所の口の ci で、ワークフローと
  * 外部の CI の定義とコミットのメッセージは git で、そのコミットから読む
  */
 function readCiExpectation(options: AutoMergeOptions, commit: string): CiExpectation {
+  const ci = options.forge.ci;
+  // CI を待つ材料を持たない置き場所（口の任意の機能。forge.ts）では、CI は来ないものとして待たない
+  if (ci === undefined) return NO_FORGE_CI;
   let required: RequiredChecksRead;
   try {
-    required = { ok: true, names: options.github.requiredStatusChecks(options.baseBranch) };
+    required = { ok: true, names: ci.requiredStatusChecks(options.baseBranch) };
   } catch (error) {
-    if (!(error instanceof GitHubError)) throw error;
+    if (!(error instanceof ForgeError)) throw error;
     required = { ok: false, error: error.message };
   }
   const paths = [WORKFLOWS_DIR, ...EXTERNAL_CI_FILES.map((entry) => entry.replace(/\/$/, ""))];
@@ -436,7 +447,7 @@ export type AutoMergeOptions = {
    */
   readonly trailers: string;
   readonly env: NodeJS.ProcessEnv;
-  readonly github: GitHub;
+  readonly forge: Forge;
   readonly output: Output;
   readonly timing: MergeTiming;
   /**
@@ -448,7 +459,7 @@ export type AutoMergeOptions = {
 
 /** 自動マージを行い、結末を返す。人に回す・Issue を作るところまでここで行う */
 export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord> {
-  const { github, output, pullRequest, timing } = options;
+  const { forge, output, pullRequest, timing } = options;
   const startedAt = new Date();
   const rounds: MergeRoundRecord[] = [];
   const done = (
@@ -469,13 +480,13 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
   const handOff = (reason: string, details: string, lockWaitMs: number): MergeRecord => {
     output.stdout(`自動マージをやめ、PR を人に回します: ${reason}\n`);
     try {
-      github.addPullRequestLabels(pullRequest, [LABEL_NEEDS_REVIEW]);
-      github.commentPullRequest(
+      forge.addPullRequestLabels(pullRequest, [LABEL_NEEDS_REVIEW]);
+      forge.commentPullRequest(
         pullRequest,
         formatMergeHandOffComment({ runId: options.runId, reason, details, rounds }),
       );
     } catch (error) {
-      if (!(error instanceof GitHubError)) throw error;
+      if (!(error instanceof ForgeError)) throw error;
       output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${error.message}\n`);
     }
     return done("needs_review", reason, { lockWaitMs });
@@ -518,7 +529,7 @@ async function mergeRounds(
   done: Done,
   handOff: HandOff,
 ): Promise<MergeRecord> {
-  const { github, output, worktree, pullRequest, timing, projectDir } = options;
+  const { forge, output, worktree, pullRequest, timing, projectDir } = options;
   const deadline = Date.now() + timing.timeoutMs;
   let prCommit = options.headCommit;
   /** この巡で決めた、CI が来るはずか。push の前は null */
@@ -540,8 +551,8 @@ async function mergeRounds(
     record({ base, commit, gate, approval, outcome: "stopped" });
     output.stdout(`緊急停止の合図があったので、自動マージを止めて PR を人に回します\n`);
     try {
-      github.addPullRequestLabels(pullRequest, [LABEL_NEEDS_REVIEW]);
-      github.commentPullRequest(
+      forge.addPullRequestLabels(pullRequest, [LABEL_NEEDS_REVIEW]);
+      forge.commentPullRequest(
         pullRequest,
         [
           `Okloom は緊急停止の合図を見つけたので、この PR の自動マージを止めました（実行 ID \`${options.runId}\`）。`,
@@ -550,7 +561,7 @@ async function mergeRounds(
         ].join("\n"),
       );
     } catch (error) {
-      if (!(error instanceof GitHubError)) throw error;
+      if (!(error instanceof ForgeError)) throw error;
       output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${error.message}\n`);
     }
     return done("stopped", reason, { lockWaitMs });
@@ -640,7 +651,7 @@ async function mergeRounds(
 
       // 3. 承認判定をやり直す（いまの Issue のラベル、取り込んだ後の差分、最新のベースの設定）
       const config = readConfigAtRef({ repoDir: worktree, ref: base, projectDir });
-      const labels = github.issueLabels(options.issueNumber);
+      const labels = forge.issueLabels(options.issueNumber);
       approval = judgeApproval({
         rules: config.approval,
         projectDir,
@@ -649,7 +660,7 @@ async function mergeRounds(
         ),
         issueLabels: labels,
         issueEdit: readIssueEdit(
-          github,
+          forge,
           options.issueNumber,
           options.issueDigest,
           options.issueAnswers,
@@ -682,8 +693,11 @@ async function mergeRounds(
       for (;;) {
         const waiting = stopIfSignaled(base, commit, gateSummary, approval);
         if (waiting !== null) return waiting;
-        const view = github.viewPullRequest(pullRequest);
-        const runs = expectation.verdict === "none" ? [] : github.workflowRuns(commit);
+        const view = forge.viewPullRequest(pullRequest);
+        const runs =
+          expectation.verdict === "none" || forge.ci === undefined
+            ? []
+            : forge.ci.workflowRuns(commit);
         const step = nextMergeStep(view, {
           headCommit: commit,
           ci: ciProgress(expectation, view.checks, runs),
@@ -724,7 +738,7 @@ async function mergeRounds(
         if (step.kind === "merge" && remoteHead(options.baseBranch, worktree) === base) {
           // CI を待つ間に Issue が書き換えられていないか、マージの直前にもう一度確かめる（M2 #58）
           const edit = readIssueEdit(
-            github,
+            forge,
             options.issueNumber,
             options.issueDigest,
             options.issueAnswers,
@@ -742,16 +756,16 @@ async function mergeRounds(
           const beforeMerge = stopIfSignaled(base, commit, gateSummary, approval);
           if (beforeMerge !== null) return beforeMerge;
           // 5. マージする（PR の head が判定したコミットでなければ GitHub が断る）
-          github.mergePullRequest(pullRequest, {
+          forge.mergePullRequest(pullRequest, {
             headCommit: commit,
             body: `Okloom が自動マージしました（Issue #${options.issueNumber}）。\n\n${options.trailers}\n`,
           });
           record({ base, commit, gate: gateSummary, approval, outcome: "merged" });
           let mergeCommit: string | null = null;
           try {
-            mergeCommit = github.viewPullRequest(pullRequest).mergeCommit;
+            mergeCommit = forge.viewPullRequest(pullRequest).mergeCommit;
           } catch (error) {
-            if (!(error instanceof GitHubError)) throw error;
+            if (!(error instanceof ForgeError)) throw error;
           }
           output.stdout(`PR をマージしました（${mergeCommit?.slice(0, 7) ?? "コミットは不明"}）\n`);
           return await checkAfterMerge(options, mergeCommit, lockWaitMs, done);
@@ -765,7 +779,7 @@ async function mergeRounds(
       if (
         !(
           error instanceof MergeError ||
-          error instanceof GitHubError ||
+          error instanceof ForgeError ||
           error instanceof ConfigError
         )
       ) {
@@ -791,7 +805,7 @@ async function checkAfterMerge(
   lockWaitMs: number,
   done: Done,
 ): Promise<MergeRecord> {
-  const { github, output, worktree } = options;
+  const { forge, output, worktree } = options;
   // マージでできたコミットを GitHub から読めなければ、マージ直後のベースの先端で代える
   let mergeCommit = mergedAs ?? "";
   let commit = mergeCommit;
@@ -832,7 +846,7 @@ async function checkAfterMerge(
   const reason = `マージ後のベースブランチ（${options.baseBranch}、${commit.slice(0, 7)}）の検証ゲートで落ちました`;
   let issue: string | null = null;
   try {
-    issue = github.createIssue({
+    issue = forge.createIssue({
       ...formatBaseFailedIssue({
         runId: options.runId,
         baseBranch: options.baseBranch,
@@ -846,7 +860,7 @@ async function checkAfterMerge(
     });
     output.stderr(`${reason}。Issue を作りました: ${issue}\n`);
   } catch (error) {
-    if (!(error instanceof GitHubError)) throw error;
+    if (!(error instanceof ForgeError)) throw error;
     output.stderr(`${reason}。Issue を作れませんでした: ${error.message}\n`);
   }
   return done("base_failed", reason, {

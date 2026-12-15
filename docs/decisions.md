@@ -1309,6 +1309,17 @@ M6 #200 で足した設定の `tests`（障害の Issue の再現テストを見
 | 確かめの行 | CLI の終了コード・標準出力・エラー出力を確かめる行は、失敗の文に `detail` を渡す（説明の文があれば、その後ろに足す）。git など CLI 以外のコマンドの確かめと、合否の決め方・時間の上限は変えない。テストの上限（`scripts/test-timeout.ts`）で止まったときも、`runCli` はそれまでの呼び出しの記録をエラーの文に足して投げ直す | Issue の完了条件。落ちた実行の記録だけで原因を調べる（M7 #242） |
 | 対象の外 | `gate*.e2e.test.ts`・`claude.e2e.test.ts`・`evaluator.e2e.test.ts` は、ビルドした CLI ではなく `dist` のモジュールを読み込んで呼ぶので、載せ替えない | CLI を起動しない |
 
+## 2026-12-15（M7 #229 Issue と PR の置き場所を 1 つの口にまとめる）
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| GitHub だけの機能の扱い（この Issue で決めること） | セキュリティアドバイザリー・一時的な非公開フォーク・読むだけの gh に絞る守り（`readOnly`・`allowPullRequestCreate`）は口の外に残し、`okloom security` の処理（`security.ts`・`security-fix.ts`・`evidence.ts`）だけが `github.ts` の `GitHub` を直接使う。自動マージが CI を待つ材料（ベースブランチの必須チェック・コミットに付いた CI の実行）は、口の任意の機能 `ci` にする。持たない置き場所では、自動マージは CI が来ないものとして待たない。GitHub の実装はいつも持つので、振る舞いは変わらない（ほかの案は、全部を口の任意の機能にする・全部を口の外に残す） | `okloom security` は GitHub のセキュリティアドバイザリーそのものの流れで、GitLab では機密の Issue など別の仕組みになり、お試しモードには無い。口に入れると口が GitHub の形に引っ張られ、ほかの置き場所で埋められない操作が増える。CI を待つのは自動マージに要る一般の機能で、GitLab にもパイプラインがあり、お試しモードは「CI なし」で済む。全部を外に残すと、GitLab で自動マージを足すときに merge.ts を変えることになる |
+| 口の分け方 | 1 つのインターフェース `Forge`（リポジトリ・Issue・PR の操作）＋任意の `ci`。テストや一部だけを使う関数は `Pick<Forge, ...>` で必要な分だけ受ける（ほかの案は、役割ごとの小さいインターフェースに分けて合成する） | 置き場所を足すときの実装の単位が 1 つにはっきりする。差し替えはいまの `stop.ts` の `StopReader` と同じ形で足りる |
+| 名前と置き場所 | 口は `packages/cli/src/forge.ts`（`Forge`・`ForgeCi`・データの型・Okloom のラベルの定数・`ForgeError`）。GitHub の実装は `github.ts` のまま（`GitHub implements Forge`、`GitHubError extends ForgeError`）。開く処理 `openForge` は `open-forge.ts`。呼ぶ側の変数と欄の名前も `github` から `forge` にする（ほかの案は、`src/forge/` に口と実装をまとめて移す） | 口と実装を 1 つのファイルに置くと、口が実装（github.ts）を読み、実装が口（ForgeError）を読む循環になり、クラスの継承が読み込みの順で壊れる。ディレクトリに移すと差分が大きく、既存のテストの import も広く変わる |
+| 状態の言葉 | PR の `state`・`mergeStateStatus`・`reviewDecision`・レビューの状態・PR の操作の種類・書き手の `type` は、GitHub の言葉をそのまま口の共通の言葉にする。ほかの置き場所の実装は、この言葉に写して返す。実行記録と監査ログに残す値（停止の合図の `source: "github"`、監査ログの人の `kind: "github"`）も変えない（ほかの案は、置き場所に依らない言葉に直す） | この Issue は振る舞いを変えない。言葉を直すと merge.ts の判断と既存のテストを書き換えることになる。写しにくいものがあれば、GitLab を足すときに直す |
+| `gh` を直接呼ぶところ | Okloom で `gh` を起動するのは `github.ts` だけ（もともとそうだった）。検証ゲート（`gate.ts`）は gh を呼ばない。呼ぶ側のうち `GitHub` を直接使うのは、上の `okloom security` の 3 つと `open-forge.ts` だけ | Issue の完了条件 |
+| 確かめ方 | 既存のテストと E2E を、確かめを変えずにそのまま通す（型とラベルの import 先を `forge.ts` に変えただけ）。`npm run check` と `npm run e2e` を通す | Issue の完了条件。振る舞いを変えないリファクタリング |
+
 ## 未決（次に決めること）
 
 - 構成図（architecture.png）に、上の「検証の仕組みの追加」を描き足すか（いまは architecture.md の本文だけにある）

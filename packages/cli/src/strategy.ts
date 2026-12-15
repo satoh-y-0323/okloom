@@ -27,7 +27,7 @@ import {
   type EffortRole,
   type OkloomConfig,
 } from "./config.ts";
-import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./github.ts";
+import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
 import type { RunRecord } from "./records.ts";
 
 /** 構成。single：Issue を 1 つずつ進める。parallel：ほかの Issue と 1 回の okloom run の中で同時に進めた（M5 #168） */
