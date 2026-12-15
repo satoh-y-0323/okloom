@@ -1,6 +1,6 @@
 /**
  * ビルドした CLI の `okloom init`・`--confirm`・`--commands --run` を、本物のサンプルアプリ（examples/web-ts・
- * examples/cli-py）を写した git のリポジトリにかけ、一時的な worktree で本物の setup・check・E2E を動かした結果の
+ * examples/cli-py・examples/api-ts）を写した git のリポジトリにかけ、一時的な worktree で本物の setup・check・E2E を動かした結果の
  * 設定の案が、手で書いた `.okloom/config.json` の setup・check・e2e（証拠と E2E のテストの置き場所を含む）・protectedPaths と同じになる
  * ことを確かめる。続けて `--baseline --run` で現在の動作を記録し、`okloom baseline` が同じコードでは通り、
  * 振る舞いを変えると落ちることを確かめる（M3 #92）。最後に `--project-layer --run`（偽の claude と偽の gh）で
@@ -12,7 +12,7 @@
  * そのため環境変数 OKLOOM_INIT_SAMPLES にサンプルの名前（カンマ区切り）があるときだけ動かす。CI ではサンプルの
  * ジョブ（ci.yml）で動かす。
  *
- *   OKLOOM_INIT_SAMPLES=web-ts,cli-py node --test packages/cli/src/init.samples.e2e.test.ts
+ *   OKLOOM_INIT_SAMPLES=web-ts,cli-py,api-ts node --test packages/cli/src/init.samples.e2e.test.ts
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -58,6 +58,15 @@ function okloom(args: readonly string[], cwd: string, extraEnv: NodeJS.ProcessEn
 /** 記録する入力（README の例・--help の選択肢・E2E の経路・フォームなど。docs/decisions.md「M3 #92」） */
 const SAMPLE_CASES: Readonly<Record<string, readonly string[]>> = {
   "web-ts": ["get-root", "get-api-tasks", "not-found", "form-tasks"],
+  // README の API の表と backlog の GET の経路
+  "api-ts": [
+    "get-root",
+    "get-health",
+    "get-notes",
+    "get-notes-q",
+    "get-notes-limit-cursor",
+    "not-found",
+  ],
   "cli-py": [
     "readme-1",
     "help",
@@ -78,6 +87,13 @@ const SAMPLE_DRAFTS: Readonly<Record<string, { kind: string; map: [string, strin
     map: [
       ["src/", "サーバーと画面"],
       ["e2e/", "Playwright の E2E"],
+    ],
+  },
+  "api-ts": {
+    kind: "api",
+    map: [
+      ["src/", "API の本体"],
+      ["e2e/", "本物のサーバーにリクエストを送る E2E"],
     ],
   },
   "cli-py": {
@@ -102,6 +118,7 @@ function okloomOnPath(): string {
 /** 振る舞いを変える書き換え（ファイル・前・後） */
 const SAMPLE_CHANGES: Readonly<Record<string, readonly [string, string, string]>> = {
   "web-ts": ["src/views.ts", "<h1>タスク一覧</h1>", "<h1>タスク</h1>"],
+  "api-ts": ["src/app.ts", "はありません`", "が見つかりません`"],
   "cli-py": [
     "src/csvsum/cli.py",
     "writer.writerow([group_by, agg])",
@@ -109,7 +126,7 @@ const SAMPLE_CHANGES: Readonly<Record<string, readonly [string, string, string]>
   ],
 };
 
-for (const name of ["web-ts", "cli-py"]) {
+for (const name of ["web-ts", "cli-py", "api-ts"]) {
   test(`examples/${name}：本物のコマンドを動かした設定の案が、手で書いた設定と同じになる`, {
     skip: selected.includes(name) ? false : "OKLOOM_INIT_SAMPLES にない",
     timeout: 20 * 60_000,
@@ -253,6 +270,12 @@ for (const name of ["web-ts", "cli-py"]) {
     assert.ok(pr !== undefined);
     assert.match(pr.body, /#### プロジェクト `\.`：通る/, pr.body);
     assert.match(pr.body, /\| check \| `okloom baseline` \| 通る \|/);
+    if (name === "api-ts") {
+      // verify の種類が API なら、API の汎用の観点を決まった文で書く（M7 #232）
+      const skill = git(["show", `${pr.head}:.claude/skills/verify/SKILL.md`], origin);
+      assert.match(skill, /## API で確かめること/);
+      assert.match(skill, /\*\*冪等性\*\*/);
+    }
     if (name === "web-ts") {
       // Biome は .okloom/ の JSON も整形の対象にする。Okloom の JSON.stringify の形は、配列を複数行に展開する
       const formatted = /\| 整形 \| `npm run format` \| 通る \| 整形した: (.*) \|/.exec(pr.body);

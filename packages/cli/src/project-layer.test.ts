@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { DEFAULT_INCIDENT_DRAFT } from "./incident.ts";
 import {
+  API_PERSPECTIVES,
+  apiSigns,
   buildLayerPrompt,
   checkSkillFile,
   formatLayerPullRequestBody,
@@ -299,6 +301,57 @@ test("verify スキルは書式の確認に通り、差分テストがあれば 
     "2026-12-11",
   );
   assert.match(withBaseline, /差分テスト: `okloom baseline`/);
+});
+
+test("verify の種類に API が入るときだけ、API の汎用の観点を決まった文で書く（M7 #232）", () => {
+  assert.deepEqual(
+    API_PERSPECTIVES.map((p) => p.target),
+    ["起動", "状態コード", "応答の形", "エラーの形", "認証", "冪等性", "DB の状態", "証拠"],
+  );
+  const web = renderVerifySkill(materials, draft, "2026-12-15");
+  assert.doesNotMatch(web, /## API で確かめること/);
+  const api = renderVerifySkill(
+    materials,
+    { ...draft, verify: { ...draft.verify, kinds: ["api"] } },
+    "2026-12-15",
+  );
+  assert.deepEqual(checkSkillFile(api, "verify"), []);
+  assert.match(api, /description: web の E2E（API）で/);
+  // アプリに固有の観点（claude の下書き）の後に、汎用の観点を置く
+  assert.match(api, /## 観点\n\n- \*\*一覧の画面\*\*[\s\S]*## API で確かめること\n/);
+  for (const p of API_PERSPECTIVES)
+    assert.ok(api.includes(`- **${p.target}**：${p.check}`), p.target);
+});
+
+test("API の印：API のフレームワークがあり、画面のフレームワークがなければ材料に入れる（M7 #232）", () => {
+  const withFrameworks = (...names: string[]): Project => ({
+    ...project,
+    stacks: project.stacks.map((s) => ({
+      ...s,
+      frameworks: names.map((name) => ({ name, version: { status: "unknown" }, evidence: [] })),
+    })),
+  });
+  assert.deepEqual(
+    apiSigns(withFrameworks("fastify")).map((f) => f.name),
+    ["fastify"],
+  );
+  assert.deepEqual(
+    apiSigns(withFrameworks("fastapi", "express")).map((f) => f.name),
+    ["fastapi", "express"],
+  );
+  assert.deepEqual(apiSigns(withFrameworks("express", "react")), []);
+  assert.deepEqual(apiSigns(withFrameworks("click")), []);
+  assert.deepEqual(apiSigns(project), []);
+
+  const apiLayer: LayerMaterials = {
+    ...layer,
+    projects: [{ ...materials, project: withFrameworks("fastify") }],
+  };
+  assert.match(
+    buildLayerPrompt(apiLayer),
+    /API の印: API のフレームワーク fastify があり、画面のフレームワークはない/,
+  );
+  assert.doesNotMatch(buildLayerPrompt(layer), /API の印/);
 });
 
 test("設定は報告の案をそのまま使い、作れないときは理由を返す", () => {

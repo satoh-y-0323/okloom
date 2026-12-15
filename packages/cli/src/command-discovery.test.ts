@@ -234,7 +234,7 @@ test("スタックだけのとき：Python の道具の既定のコマンドと�
   assert.match(unknownPm.notes.join(""), /パッケージマネージャが決まっていない/);
 });
 
-test("このリポジトリ：examples の 2 つの候補が、手で書いた設定の setup・check・e2e と同じになる", () => {
+test("このリポジトリ：examples の 3 つの候補が、手で書いた設定の setup・check・e2e と同じになる", () => {
   const view = repoViewOf(repoRoot);
   const stackFile: StackFile = {
     version: 1,
@@ -255,6 +255,11 @@ test("このリポジトリ：examples の 2 つの候補が、手で書いた�
     setup: ["npm ci", "npm run e2e:install"],
     check: ["npm run check"],
     e2e: ["npm run e2e", "npm run screenshot"],
+  });
+  assert.deepEqual(commandsOf("examples/api-ts"), {
+    setup: ["npm ci"],
+    check: ["npm run check"],
+    e2e: ["npm run e2e"],
   });
   assert.deepEqual(commandsOf("examples/cli-py"), {
     setup: ["uv sync --locked"],

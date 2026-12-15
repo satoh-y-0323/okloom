@@ -1356,6 +1356,19 @@ M6 #200 で足した設定の `tests`（障害の Issue の再現テストを見
 | セキュリティ事案の流れ | `okloom security`（下書き・`--fix`・`--preserve`）は、GitLab のプロジェクトでは何も読まずに理由を示して止まる（`security-forge.ts`）。`--verify-evidence` は手元の写しだけを読むので動く | GitHub のセキュリティアドバイザリー（ID で読める非公開の報告）と、修正だけを置く一時的な非公開フォークが前提で、GitLab にはそれに当たるものがない（機密の Issue と機密の MR は、同じプロジェクトの中の別の仕組み）。似たものに写すと、非公開のはずの修正が見える場所に出るおそれがある |
 | 確かめ方 | 偽の glab の E2E（`run-gitlab.e2e.test.ts`）で、取り込み（Developer は受け付け、Reporter・bot・取り込んだ後の書き換えは受け付けない）・合格してパイプラインを待って自動マージ・人に回す・取り込んだ後の書き換えで人に回す・障害の Issue の質問と再開・`okloom security` が止まることを確かめる。偽の gh も置き、1 度も呼ばれないことを確かめる。glab は `OKLOOM_GLAB` で偽物を指すので、本物の glab がなくても動く | Issue の完了条件 |
 
+## 2026-12-15（M7 #232 アプリの種類：API）
+
+決めることは、推奨の案を利用者に示して決めた（すべて推奨のとおり）。スタックの検出は Express・Fastify・FastAPI などを、E2E の種類の一覧（`project-layer.ts` の `E2E_KINDS`）は api を前から持っていたので、足りなかったのは API の観点・証拠の見分け・それを確かめるサンプル。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 対象のフレームワーク（この Issue で決めること） | Node（TypeScript）の Fastify。Express・Koa・Hono・NestJS と、Python の FastAPI・Flask などは「API の印」の材料として見分ける | 差分テスト（`baseline.ts` の `detectTarget`。scripts.start と Web のフレームワーク）とコマンドの発見がいまの仕組みのままで動く。テストは node:test と fetch で書け、テスト用の依存が要らない。JSON スキーマの検証が組み込みなので、応答の形とエラーの形を確かめる題材にしやすい。FastAPI は差分テストに Python の Web の起動の見分けを足す必要があり、作業が増える |
+| サンプル（この Issue で決めること） | 新しく `examples/api-ts/`（メモの API。保存先は JSON ファイル、`Authorization: Bearer` の API キー、`Idempotency-Key` の冪等性、決まった形のエラー）を足す。CI のジョブ・`gate.samples`・`init.samples` の E2E・評価セットの事例 2 件（機能の追加・エラーの形の修正）も足す | web-ts に足すと Playwright の E2E と混ざり、API だけの見分けを確かめられない。依存は実行時の `fastify` と、web-ts と同じ開発用の Biome・TypeScript・`@types/node` だけ。fastify は公開から 7 日の待ち（「依存関係の脆弱性対応」）を過ぎた 5.12.8 にした |
+| 事例のベースとマージの仕方 | 事例のベースはこのブランチのコミット `be52bc5`（サンプルを足したコミット）。PR は merge commit でマージする（M5 #176 と同じ） | squash や rebase でマージすると、ベースのコミットが main の履歴から消え、採点で取り出せなくなる |
+| E2E の証拠の形 | HTTP の記録の標準形式 HAR（HTTP Archive 1.2。`.har`）。サンプルの E2E は送ったリクエストと受けた応答を `e2e-results/notes.har` に書き、`Authorization` などの値は伏せる。検証ゲートは `.har` を中身で見分け、`log.entries` の各項目がメソッド・URL・状態コードを持つときだけ種類を `http` にし、リクエストの数と状態コードの内訳を `gate.json` と PR の本文に残す（`http-evidence.ts`）。形の違う `.har` は `other` のまま数える | 標準の形なので、ブラウザの開発者ツールなどほかのツールでも開ける。中身で見分けるので、拡張子だけの誤りを応答の記録と数えない。証拠の有無の判定（1 つもなければ不合格）は変えない |
+| verify スキルの観点 | verify の種類に API が入るとき、API の汎用の観点（起動・状態コード・応答の形・エラーの形・認証・冪等性・DB の状態・証拠。`API_PERSPECTIVES`）を SKILL.md の「API で確かめること」に決まった文で書く。アプリに固有の観点は今までどおり claude の下書き。architecture.md 9 章にも同じ観点を書く | 汎用の観点は決定論で書けば毎回同じになり、claude の下書きの抜けに左右されない |
+| API と見分けるきっかけ | 画面のフレームワーク（React・Next など）がなく、API のフレームワークがあれば、claude への材料に「API の印」として渡す（`apiSigns`）。種類を最後に決めるのは claude の下書きで、人が PR で確かめる | 依存だけでは、API とサーバー側で画面を作る Web を決めきれない。決めきれないものは材料にとどめ、実装を読む claude と人に任せる |
+
 ## 未決（次に決めること）
 
 - 構成図（architecture.png）に、上の「検証の仕組みの追加」を描き足すか（いまは architecture.md の本文だけにある）
