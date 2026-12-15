@@ -202,8 +202,11 @@ for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py", "desktop-ts", "mob
     );
     const [project] = report.projects;
     assert.ok(project !== undefined);
+    // この機械で動かせない OS の E2E（iOS は macOS だけ。M7 #235）は、動かさずに未確認として残す
     assert.deepEqual(
-      project.commands.filter((c) => c.verdict !== "pass").map((c) => [c.command, c.verdict]),
+      project.commands
+        .filter((c) => c.verdict !== "pass" && c.unverifiedPlatform === undefined)
+        .map((c) => [c.command, c.verdict]),
       [],
       project.commands
         .filter((c) => c.verdict !== "pass")
