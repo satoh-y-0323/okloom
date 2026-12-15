@@ -20,6 +20,7 @@ import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { type Forge, ForgeError, LABEL_NEEDS_REVIEW } from "./forge.ts";
+import { isLocalPullRequestUrl } from "./local-forge.ts";
 import { type BaseCommit, findRevert, readBaseCommits } from "./metrics.ts";
 import {
   appendMissRules,
@@ -174,6 +175,8 @@ export function collectCandidates(input: {
     if (
       run.eval !== null ||
       run.pullRequest === null ||
+      // お試しモードの手元の PR（decisions.md「M7 #230」）は置き場所にない
+      isLocalPullRequestUrl(run.pullRequest) ||
       run.projectDir !== input.projectDir ||
       run.base.branch !== input.base ||
       run.commits.length === 0

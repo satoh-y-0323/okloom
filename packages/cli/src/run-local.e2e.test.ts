@@ -1,0 +1,234 @@
+/**
+ * お試しモード（`okloom run --local`。docs/decisions.md「M7 #230」）の E2E。GitHub のリモートも gh もない手元の
+ * リポジトリで、`.okloom/inbox/` の Markdown を Issue として取り込み、偽の claude の作業役 → 検証ゲート ①② → 評価役 ③
+ * を通して、合格したら手元のブランチと報告のファイル（`.okloom/outbox/<番号>.md`）を残し、不合格なら報告のファイルに
+ * 人に回すコメントを書くことを確かめる。gh は存在しないパスに向け、呼ばれれば失敗するようにしておく
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { LABEL_NEEDS_HUMAN } from "./forge.ts";
+import { readRunRecords, runsDirOf } from "./records.ts";
+import { type CliRun, cliEntry, fakeLogs, runCli } from "./testing/cli-run.ts";
+import type { FakeRun } from "./testing/fake-claude.ts";
+
+const baseEnv = (() => {
+  const { NODE_TEST_CONTEXT: _, ...rest } = process.env;
+  return rest;
+})();
+const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
+// 子プロセスの cwd は実体のパスで返るので、実体のパスにしておく（macOS の /var → /private/var、Windows の短い名前）
+const workDir = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-local-e2e-")));
+after(() => rmSync(workDir, { recursive: true, force: true }));
+
+function git(args: readonly string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+function write(root: string, files: Record<string, string>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+}
+
+const CHECK = `import { readFileSync } from "node:fs";
+const value = readFileSync("src/value.txt", "utf8").trim();
+if (value === "broken") {
+  console.error("check: value is broken");
+  process.exit(1);
+}
+console.log("check: " + value);
+`;
+const E2E = `import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+const value = readFileSync("src/value.txt", "utf8").trim();
+mkdirSync("evidence", { recursive: true });
+writeFileSync("evidence/result.txt", "value=" + value + "\\n");
+`;
+const config = {
+  version: 1,
+  check: { commands: ["node check.mjs"] },
+  e2e: { commands: ["node e2e.mjs"], evidence: ["evidence/"] },
+  protectedPaths: ["check.mjs", "e2e.mjs"],
+  issueLabels: ["okloom"],
+  maxFailures: 1,
+  approval: { maxChangedFiles: 5, maxChangedLines: 50 },
+};
+
+// GitHub のリモートのない、手元だけのリポジトリ
+const repo = join(workDir, "trial");
+mkdirSync(repo, { recursive: true });
+git(["init", "--quiet", "--initial-branch=main"], repo);
+git(["config", "user.name", "okloom-test"], repo);
+git(["config", "user.email", "okloom-test@example.invalid"], repo);
+git(["config", "commit.gpgsign", "false"], repo);
+write(repo, {
+  "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,
+  "app/.gitignore": "evidence/\n.okloom/inbox/\n.okloom/outbox/\n",
+  "app/check.mjs": CHECK,
+  "app/e2e.mjs": E2E,
+  "app/src/value.txt": "base\n",
+});
+git(["add", "-A"], repo);
+git(["commit", "--quiet", "-m", "init"], repo);
+const baseCommit = git(["rev-parse", "HEAD"], repo);
+const inbox = join(repo, "app", ".okloom", "inbox");
+const outbox = join(repo, "app", ".okloom", "outbox");
+const home = join(workDir, "home");
+
+const issueText = (title: string, goal: string): string =>
+  `# ${title}\n\n## ゴール\n\n${goal}\n\n## 理由\n\n使う人がいるため\n\n## 完了条件\n\n- src/value.txt が ok になっている\n`;
+
+function worker(value: string, promptIncludes: readonly string[]): FakeRun {
+  return {
+    expect: { agent: "okloom:worker", allowedTools: "Bash,WebFetch,WebSearch", promptIncludes },
+    writeFiles: { "src/value.txt": `${value}\n` },
+    commands: [
+      ["git", "add", "-A"],
+      ["git", "commit", "--quiet", "-m", `value を ${value} にする`],
+    ],
+    result: `value を ${value} にしてコミットしました`,
+    costUsd: 0.5,
+  };
+}
+
+const evaluator: FakeRun = {
+  expect: { agent: "okloom:evaluator", promptIncludes: ["src/value.txt が ok になっている"] },
+  structuredOutput: {
+    criteria: [
+      { index: 1, result: "pass", reason: "value は ok", evidence: ["app/src/value.txt"] },
+    ],
+    concerns: [],
+    summary: "完了条件を満たしている",
+  },
+  result: "判定しました",
+  costUsd: 0.25,
+};
+
+let scripts = 0;
+/** 偽の claude の台本で `okloom run --local`（か retry など）を動かす。gh は呼べない場所に向ける */
+function local(runs: FakeRun[], ...args: string[]): CliRun & { readonly script: string } {
+  scripts += 1;
+  const script = join(workDir, `claude-script-${scripts}.json`);
+  writeFileSync(script, JSON.stringify({ runs }));
+  const result = runCli(args, {
+    cwd: join(repo, "app"),
+    logs: fakeLogs({ script }),
+    env: {
+      ...baseEnv,
+      OKLOOM_HOME: home,
+      OKLOOM_GH: join(workDir, "no-gh-here"),
+      OKLOOM_CLAUDE: fakeClaude,
+      OKLOOM_FAKE_CLAUDE_SCRIPT: script,
+    },
+  });
+  return Object.assign(result, { script });
+}
+
+const callsOf = (script: string): number =>
+  existsSync(`${script}.calls.jsonl`)
+    ? readFileSync(`${script}.calls.jsonl`, "utf8").split("\n").filter(Boolean).length
+    : 0;
+const runsOf = (issue: number) =>
+  readRunRecords(runsDirOf(repo)).runs.filter((r) => r.run.issue.number === issue);
+const okloomBranches = (): string[] =>
+  git(["for-each-ref", "--format=%(refname:short)", "refs/heads/okloom/"], repo)
+    .split("\n")
+    .filter(Boolean);
+
+test("お試しモード：inbox の Issue を取り込み、合格したら手元のブランチと報告のファイルを残す", () => {
+  assert.ok(
+    existsSync(cliEntry),
+    `${cliEntry} がありません。先に npm run build を実行してください`,
+  );
+  write(inbox, {
+    "1-value-ok.md": issueText("value を ok にする", "value を ok にする"),
+    "memo.md": "番号のないファイルは取り込まない\n",
+  });
+  const result = local(
+    [worker("ok", ["Issue #1", '"goal": "value を ok にする"']), evaluator],
+    "run",
+    "--local",
+  );
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /ベースのブランチ: main（手元のいまのブランチ）/, result.detail);
+  assert.match(result.stdout, /お試しモード: Issue は .+ から読み/, result.detail);
+  assert.match(
+    result.stderr,
+    /memo\.md はファイル名が番号で始まらないので取り込みません/,
+    result.detail,
+  );
+  assert.match(result.stdout, /Issue #1「value を ok にする」を取り込みました/, result.detail);
+  assert.match(result.stdout, /お試しモードなので、自動マージしません/, result.detail);
+  assert.match(result.stdout, /手元の PR を作りました（ブランチ okloom\/issue-1-/, result.detail);
+
+  // 手元のブランチに合格したコミットが残り、利用者のブランチとリモートは変わらない
+  const [branch] = okloomBranches();
+  assert.ok(branch?.startsWith("okloom/issue-1-"), result.detail);
+  assert.equal(git(["show", `${branch}:app/src/value.txt`], repo), "ok");
+  assert.equal(git(["rev-parse", "main"], repo), baseCommit);
+  assert.equal(git(["remote"], repo), "");
+
+  // 実行記録と報告のファイル
+  const [record] = runsOf(1);
+  assert.equal(record?.run.status, "pr_created", result.detail);
+  assert.equal(record?.run.merge, null);
+  assert.match(record?.run.pullRequest ?? "", /^file:.+\/outbox\/1\.md#pr-1$/);
+  const report = readFileSync(join(outbox, "1.md"), "utf8");
+  assert.match(report, /^# Issue #1 の報告（Okloom のお試しモード）/);
+  assert.match(report, new RegExp(`git merge ${branch}`));
+  assert.match(report, /Okloom-Verified-By/, "PR の本文（検証の記録）を書く");
+
+  // ブランチが残っている間は取り込み直さない
+  const again = local([], "run", "--local");
+  assert.equal(again.status, 0, again.detail);
+  assert.match(again.stdout, /取り込む Issue はありません/, again.detail);
+  assert.equal(callsOf(again.script), 0);
+});
+
+test("お試しモード：不合格なら報告のファイルに人に回すコメントを書き、ファイルを書き換えると取り込み直す", () => {
+  write(inbox, { "2-value.md": issueText("value を直す", "value を直す") });
+  const failed = local([worker("broken", ["Issue #2"])], "run", "--local");
+  assert.equal(failed.status, 1, failed.detail);
+  assert.match(failed.stderr, /Issue #2 を人に回しました/, failed.detail);
+  assert.equal(runsOf(2)[0]?.run.status, "needs_human", failed.detail);
+  const report = readFileSync(join(outbox, "2.md"), "utf8");
+  assert.match(report, /Okloom のコメント/);
+  assert.match(report, new RegExp(LABEL_NEEDS_HUMAN));
+
+  // 人に回した印が付いているので、書き換えなければ取り込まない
+  const waiting = local([], "run", "--local");
+  assert.match(waiting.stdout, /取り込む Issue はありません/, waiting.detail);
+  assert.equal(callsOf(waiting.script), 0);
+
+  // inbox のファイルを書き換えると印が外れ、取り込み直して合格する
+  write(inbox, { "2-value.md": issueText("value を直す", "value を ok に直す") });
+  const passed = local(
+    [worker("ok", ['"goal": "value を ok に直す"']), evaluator],
+    "run",
+    "--local",
+  );
+  assert.equal(passed.status, 0, passed.detail);
+  assert.match(passed.stdout, /手元の PR を作りました（ブランチ okloom\/issue-2-/, passed.detail);
+  assert.deepEqual(
+    runsOf(2)
+      .map((r) => r.run.status)
+      .sort(),
+    ["needs_human", "pr_created"],
+    passed.detail,
+  );
+});

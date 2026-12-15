@@ -107,6 +107,19 @@ For an incident, the worker is asked to write a failing test that reproduces the
 - **Emergency stop**: `okloom stop --reason "<reason>"` (or adding the `okloom:stop` label to an open Issue on GitHub) makes `okloom run` and auto-merge stop at their next checkpoint and start no new work until `okloom resume`. Only a signal from someone with write access counts. Work in progress is kept, and the stopped Issue is picked up again after resuming. See [docs/emergency-stop.md](docs/emergency-stop.md) (Japanese).
 - **Audit log**: what the agents read and changed (paths only, never file contents), the commands they ran, what hooks blocked, the gate and evaluator verdicts, and who merged or approved each PR are appended to one hash-chained log (`.git/okloom/audit/audit.jsonl`). `okloom audit show` filters it by period, Issue or PR, `okloom audit verify` detects edited or deleted lines, and `okloom audit sync` catches up from run records and GitHub. Secrets and personal data are redacted.
 
+### Try it without GitHub (trial mode)
+
+To see what Okloom does and what it costs before setting up GitHub, run it on a local git repository with `--local`. It needs no GitHub repository, no `gh` and no `origin`; only `claude`, git and your project's tools.
+
+1. Run `okloom init`, `okloom init --confirm` and `okloom init --commands --run` (step 3). Copy the proposed `config` for your project from `.okloom/readiness.json` into `<project>/.okloom/config.json` (or write it by hand) and **commit it**: Okloom reads the settings from the base commit.
+2. Write an Issue as a Markdown file `<project>/.okloom/inbox/<number>-<name>.md`, for example `.okloom/inbox/1-add-filter.md`. You choose the number (the leading digits of the file name). The first `# ` line is the title; the rest uses the same headings as step 4 (`## ゴール`, `## 理由`, `## 完了条件`). Labels are not used: every file in the inbox is processed. Files without a number, or two files with the same number, are skipped with a warning.
+3. Run `okloom run --local` in the project directory. The base is the branch you have checked out (or `--base <branch>`), as committed: uncommitted changes are not given to the worker.
+4. Read the results in `<project>/.okloom/outbox/<number>.md`. When the Issue passes, the report has the same text as a PR body, and the change is on a local branch `okloom/issue-<number>-<run ID>`. Okloom never merges in trial mode: look at the branch and run `git merge <branch>` yourself, or `git branch -D <branch>` to drop it. While the branch exists, the Issue is not picked up again. When Okloom hands the Issue to a person (verification failed too often, the Issue is unclear, a budget limit was reached), it writes the reason to the same file; edit the Issue file and run again (editing it plays the part of removing `okloom:needs-human` on GitHub). For an incident, answer the questions by adding the fields to the Issue file.
+
+Add `.okloom/inbox/` and `.okloom/outbox/` to your `.gitignore` unless you want to commit them. The run records, the audit log, `okloom metrics` and `okloom clean` work as usual (`okloom metrics` counts a trial-mode branch as a PR whose merge is not known). Since you write the files on your own machine, Okloom treats you as a writer with write access.
+
+**Moving to GitHub.** `.okloom/config.json` and the run records stay as they are. Push the repository to GitHub, create an Issue from each inbox file you still want done (same headings) and add the labels in `issueLabels`, then run `okloom run` without `--local`.
+
 ## Install the Claude Code plugin
 
 The plugin ships the worker agent that `okloom run` starts. This repository is its marketplace:
@@ -270,6 +283,19 @@ okloom run              # 自動マージせず PR で止めるなら --no-merge
 - **`okloom metrics`**：実行記録から、結末・費用・時間・リバート率を出します。終わった実行の worktree は `okloom clean` で片付けます
 - **緊急停止**：`okloom stop --reason "<理由>"`（または GitHub の画面で開いている Issue にラベル `okloom:stop` を付ける）で、`okloom run` と自動マージを次の区切りで止め、再開（`okloom resume`）まで新しい作業を始めません。効くのは書き込み権限のある人の合図だけです。止まった Issue の途中の作業は残り、再開すると取り込み直します。手順は [docs/emergency-stop.md](docs/emergency-stop.md)
 - **監査ログ**：エージェントが読んだ・変えたファイル（パスだけで、中身は残しません）・動かしたコマンド・hook が止めた操作・ゲートと評価役の判定・PR をマージや承認した人を、前の行のハッシュとつないで 1 か所（`.git/okloom/audit/audit.jsonl`）に追記だけで残します。`okloom audit show` で期間・Issue・PR で絞って読み、`okloom audit verify` で書き換えや削除を見つけ、`okloom audit sync` で実行記録と GitHub から追いつかせます。秘密と個人情報は伏せます
+
+#### 6. GitHub なしで試す（お試しモード）
+
+GitHub を整える前に、Okloom が何をしてくれるか・費用がどれくらいかを見たいときは、手元の git のリポジトリで `--local` を付けて動かします。GitHub のリポジトリ・`gh`・`origin` は要りません。要るのは `claude` と git と、プロジェクトの道具だけです。
+
+1. `okloom init`・`okloom init --confirm`・`okloom init --commands --run`（3 の段）を動かします。`.okloom/readiness.json` のプロジェクトの `config` の案を `<プロジェクト>/.okloom/config.json` に写し（手で書いてもかまいません）、**コミットします**。Okloom は設定をベースのコミットから読みます
+2. Issue を Markdown のファイル `<プロジェクト>/.okloom/inbox/<番号>-<名前>.md`（例：`.okloom/inbox/1-add-filter.md`）に書きます。番号はファイル名の先頭の数字で、自分で付けます。最初の `# ` の行が題名で、残りは 4 の段と同じ見出し（`## ゴール`・`## 理由`・`## 完了条件`）で書きます。ラベルは使わず、inbox のファイルはすべて取り込みます。番号のないファイルと、番号が重なるファイルは、警告を出して取り込みません
+3. プロジェクトのディレクトリで `okloom run --local` を動かします。ベースは、いまチェックアウトしているブランチ（か `--base <ブランチ>`）のコミット済みの中身です。コミットしていない変更は作業役に渡りません
+4. 結果は `<プロジェクト>/.okloom/outbox/<番号>.md` で見ます。合格すると、PR の本文と同じ報告が書かれ、変更は手元のブランチ `okloom/issue-<番号>-<実行 ID>` に残ります。お試しモードでは自動マージしません。ブランチを確かめて、自分で `git merge <ブランチ>` で取り込むか、`git branch -D <ブランチ>` で捨ててください。ブランチが残っている間は、その Issue を取り込み直しません。人に回すとき（検証に何度も落ちた・Issue のままでは決められない・費用や時間の上限に達した）も、理由を同じファイルに書きます。Issue のファイルを書き換えてから動かし直してください（書き換えが、GitHub で `okloom:needs-human` を外すことに当たります）。障害の Issue で質問されたら、Issue のファイルに項目を書き足して答えます
+
+`.okloom/inbox/` と `.okloom/outbox/` は、コミットしないなら `.gitignore` に足してください。実行記録・監査ログ・`okloom metrics`・`okloom clean` はいつもどおり使えます（`okloom metrics` は、お試しモードのブランチを、マージしたかのわからない PR として数えます）。ファイルは自分のマシンで書くものなので、Okloom は書いた人を書き込み権限のある人として扱います。
+
+**GitHub の運用に移るとき。** `.okloom/config.json` と実行記録はそのまま使えます。リポジトリを GitHub に push し、まだ片付いていない inbox のファイルを同じ見出しの Issue にして `issueLabels` のラベルを付け、`--local` を外して `okloom run` を動かします。
 
 ### 利用者向けの注意（安全）
 

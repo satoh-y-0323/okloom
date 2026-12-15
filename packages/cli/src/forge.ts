@@ -1,10 +1,10 @@
 /**
- * Issue と PR の置き場所（いまは GitHub）を読み書きする口（docs/architecture.md「Issue と PR の置き場所の口」。
- * docs/decisions.md「M7 #229」）。
+ * Issue と PR の置き場所（GitHub と、お試しモードの手元のファイル）を読み書きする口（docs/architecture.md「Issue と PR の
+ * 置き場所の口」「お試しモード」。docs/decisions.md「M7 #229」「M7 #230」）。
  *
  * - 呼ぶ側（run.ts・merge.ts・stop.ts・audit.ts・metrics.ts・misses.ts・incident-cases.ts・rules.ts・
  *   init-project-layer.ts・base-branch.ts）は、`open-forge.ts` の `openForge` で開いた `Forge` だけを使い、
- *   置き場所の実装（github.ts）を直接使わない
+ *   置き場所の実装（github.ts・local-forge.ts）を直接使わない
  * - 失敗は `ForgeError`（置き場所の実装の失敗はこれを継ぐ。GitHub は `GitHubError`）
  * - PR は URL の文字列で、Issue は番号で指す
  * - 状態の言葉（PR の `state` の OPEN・CLOSED・MERGED、`mergeStateStatus`、`reviewDecision`、レビューの状態、
