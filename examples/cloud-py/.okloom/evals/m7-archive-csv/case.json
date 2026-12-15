@@ -1,7 +1,7 @@
 {
   "version": 1,
   "title": "集計し終えた日の CSV を archive/ に移す",
-  "base": "89b46acb00215a85e3625b69bf8c3548bd0518ba",
+  "base": "9b534ed849c2bb13e8d78e2c098d108b92ff2f99",
   "expect": "solved",
   "checks": [
     {
