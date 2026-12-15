@@ -16,10 +16,10 @@ import { fileURLToPath } from "node:url";
 import { type BaselineFile, type Case, recordCases, type Target } from "./baseline.ts";
 import { REWRITES_REASON } from "./command-discovery.ts";
 import type { ProjectReport, ReadinessFile } from "./readiness.ts";
+import { cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 
-const entry = fileURLToPath(new URL("../dist/okloom.js", import.meta.url));
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
 const workDir = mkdtempSync(join(tmpdir(), "okloom-baseline-format-e2e-"));
@@ -264,9 +264,9 @@ function repository(name: string, excluded: ProjectReport["excluded"]) {
   return {
     remote,
     run: () =>
-      spawnSync(process.execPath, [entry, "run", "--no-merge"], {
+      runCli(["run", "--no-merge"], {
         cwd: join(user, "cli"),
-        encoding: "utf8",
+        logs: fakeLogs({ ghState, script }),
         env: {
           ...env,
           OKLOOM_HOME: join(dir, "home"),
@@ -290,12 +290,16 @@ test("okloom run：記録し直したファイルだけをプロジェクトの�
     { command: "node fmt.mjs --write", reason: REWRITES_REASON, sources: [] },
   ]);
   const result = repo.run();
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-  assert.match(result.stdout, /記録し直したファイルを整形します: node fmt\.mjs --write/);
-  assert.match(result.stdout, /プロジェクトの整形のコマンドで記録を整えました/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(
+    result.stdout,
+    /記録し直したファイルを整形します: node fmt\.mjs --write/,
+    result.detail,
+  );
+  assert.match(result.stdout, /プロジェクトの整形のコマンドで記録を整えました/, result.detail);
 
   const pr = repo.state().pullRequests?.[0];
-  assert.ok(pr, result.stdout);
+  assert.ok(pr, result.detail);
   assert.equal(pr.headCommit, git(["rev-parse", `refs/heads/${pr.head}`], repo.remote));
   // 記録し直したコミットは、記録のファイルだけを変える（整形のコマンドが書き換えた notes.txt は入らない）
   assert.deepEqual(
@@ -322,9 +326,17 @@ test("okloom run：記録し直したファイルだけをプロジェクトの�
 test("okloom run：整形のコマンドがなければ Okloom の書き方のまま進み、回し直す ① で落ちて人に回る", () => {
   const repo = repository("unformatted", []);
   const result = repo.run();
-  assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
-  assert.match(result.stdout, /整形のコマンドがないので、Okloom の書き方のまま記録しました/);
-  assert.match(`${result.stdout}${result.stderr}`, /記録し直した後の検証ゲートで落ちました/);
+  assert.equal(result.status, 1, result.detail);
+  assert.match(
+    result.stdout,
+    /整形のコマンドがないので、Okloom の書き方のまま記録しました/,
+    result.detail,
+  );
+  assert.match(
+    `${result.stdout}${result.stderr}`,
+    /記録し直した後の検証ゲートで落ちました/,
+    result.detail,
+  );
   const state = repo.state();
   assert.deepEqual(state.pullRequests ?? [], []);
   assert.ok(state.issues[0]?.labels.includes("okloom:needs-human"));

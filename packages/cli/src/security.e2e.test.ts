@@ -25,6 +25,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { isReadOnlyGhCall } from "./github.ts";
 import { findLeaks, leakFragments, PLAN_MD_FILE, parseAdvisory } from "./security.ts";
+import { type CliRun, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 
@@ -122,10 +123,10 @@ function okloom(
   fixture: ReturnType<typeof setup>,
   args: readonly string[],
   extraEnv: Record<string, string> = {},
-) {
-  return spawnSync(process.execPath, [entry, ...args], {
+): CliRun {
+  return runCli(args, {
     cwd: fixture.repo,
-    encoding: "utf8",
+    logs: fakeLogs({ ghState: fixture.ghState, script: fixture.script }),
     env: {
       ...baseEnv,
       OKLOOM_HOME: join(fixture.root, "home"),
@@ -209,13 +210,13 @@ test("okloom security：アドバイザリーを読んで下書きを手元に�
 
   // --run なし：計画だけ。claude を起動せず、何も書かない
   const dry = okloom(fixture, ["security", GHSA]);
-  assert.equal(dry.status, 0, `${dry.stdout}\n${dry.stderr}`);
-  assert.match(dry.stdout, /計画だけを示しました/);
+  assert.equal(dry.status, 0, dry.detail);
+  assert.match(dry.stdout, /計画だけを示しました/, dry.detail);
   assert.equal(existsSync(`${fixture.script}.calls.jsonl`), false);
   assertNothingPublic(fixture, before);
 
   const result = okloom(fixture, ["security", GHSA, "--run"]);
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.equal(result.status, 0, result.detail);
   assertNothingPublic(fixture, before);
   // 端末にも題名と本文は出さない（ID と置き場所だけ）
   const parsed = parseAdvisory(ADVISORY);
@@ -223,8 +224,12 @@ test("okloom security：アドバイザリーを読んで下書きを手元に�
   const contentFragments = leakFragments(parsed.value).filter(
     (f) => f !== GHSA.toLowerCase() && f !== FORK,
   );
-  assert.deepEqual(findLeaks(`${result.stdout}\n${result.stderr}`, contentFragments), []);
-  assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, new RegExp(FAKE_TOKEN));
+  assert.deepEqual(
+    findLeaks(`${result.stdout}\n${result.stderr}`, contentFragments),
+    [],
+    result.detail,
+  );
+  assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, new RegExp(FAKE_TOKEN), result.detail);
 
   // claude は読むだけの道具で、エージェント定義なしに起動し、秘密を止める印を渡す
   const [call, ...more] = readFileSync(`${fixture.script}.calls.jsonl`, "utf8")
@@ -285,17 +290,17 @@ test("okloom security：作業役の中からの起動と、公開済みのア�
   const before = publicText(fixture);
 
   const inside = okloom(fixture, ["security", GHSA, "--run"], { OKLOOM_RUN_ID: "r-1" });
-  assert.equal(inside.status, 1);
-  assert.match(inside.stderr, /作業役・評価役の中からは動かしません/);
+  assert.equal(inside.status, 1, inside.detail);
+  assert.match(inside.stderr, /作業役・評価役の中からは動かしません/, inside.detail);
   assert.deepEqual(ghCalls(fixture), []);
 
   const published = okloom(fixture, ["security", "GHSA-5555-6666-7777", "--run"]);
-  assert.equal(published.status, 1);
-  assert.match(published.stderr, /状態が published/);
+  assert.equal(published.status, 1, published.detail);
+  assert.match(published.stderr, /状態が published/, published.detail);
 
   const missing = okloom(fixture, ["security", "GHSA-8888-9999-cccc", "--run"]);
-  assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /アドバイザリーを読めません/);
+  assert.equal(missing.status, 1, missing.detail);
+  assert.match(missing.stderr, /アドバイザリーを読めません/, missing.detail);
 
   assert.equal(existsSync(`${fixture.script}.calls.jsonl`), false);
   assertNothingPublic(fixture, before);

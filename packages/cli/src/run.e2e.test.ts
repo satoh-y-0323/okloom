@@ -7,12 +7,12 @@
  * 共通の準備は testing/run-e2e-fixture.ts にある。
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DEFAULT_MODES } from "./config.ts";
 import { readRunRecords, runsDirOf } from "./records.ts";
+import { runCli } from "./testing/cli-run.ts";
 import {
   argOf,
   baseCommit,
@@ -63,13 +63,14 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
     ],
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, result.detail);
   assert.match(
     result.stdout,
     /Issue #1 は見出しが足りないので取り込まず、人に回しました（理由、完了条件）/,
+    result.detail,
   );
-  assert.match(result.stdout, /Issue #2「value を ok にする」を取り込みました/);
-  assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/);
+  assert.match(result.stdout, /Issue #2「value を ok にする」を取り込みました/, result.detail);
+  assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/, result.detail);
 
   // GitHub：#1 は人に回してコメント、#2 は取り込み中の印を外して PR、ほかは触らない
   assert.deepEqual(s.issue(1)?.labels, ["okloom", "example:app", "okloom:needs-human"]);
@@ -107,6 +108,7 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.match(
     result.stdout,
     /スタックの注意点: app\/\.okloom\/stack\.json のスタックに当てはまる注意点を 3 件渡します/,
+    result.detail,
   );
   assert.match(
     workerCall.prompt,
@@ -163,6 +165,7 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.match(
     result.stderr,
     /okloom run: 警告: プロジェクト app は準備完了ではありません（止めずに進みます。/,
+    result.detail,
   );
   assert.deepEqual(summary.readiness, {
     ready: false,
@@ -205,7 +208,7 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   const pr = prs[0];
   assert.ok(pr);
   assert.equal(summary.pullRequest, pr.url);
-  assert.match(result.stdout, new RegExp(`PR を作りました: ${pr.url}`));
+  assert.match(result.stdout, new RegExp(`PR を作りました: ${pr.url}`), result.detail);
   assert.equal(pr.base, "main");
   assert.equal(pr.head, summary.branch);
   assert.equal(pr.headCommit, head);
@@ -223,7 +226,7 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.equal(readFileSync(join(runDir, "pr-body.md"), "utf8"), pr.body);
 
   // 承認判定：規則に当たらないので自動マージしてよい。PR に印を付けず、判定を本文と実行記録に残す
-  assert.match(result.stdout, /承認判定：自動マージしてよい/);
+  assert.match(result.stdout, /承認判定：自動マージしてよい/, result.detail);
   assert.match(pr.body, /### 承認判定\n\n判定：\*\*自動マージしてよい\*\*/);
   assert.match(pr.body, /差分の大きさ：1 ファイル、2 行/);
   assert.deepEqual(pr.labels, []);
@@ -249,7 +252,7 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   });
 
   // --no-merge なので自動マージに進まない。ベースブランチは動かない
-  assert.match(result.stdout, /--no-merge なので、自動マージしません/);
+  assert.match(result.stdout, /--no-merge なので、自動マージしません/, result.detail);
   assert.equal(summary.merge, null);
   assert.equal(git(["rev-parse", "refs/heads/main"], remote), baseCommit);
   assert.equal(pr.state ?? "OPEN", "OPEN");
@@ -260,8 +263,8 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
 
   // もう一度動かしても、PR が開いている #2 は取り込み直さない（Issue はマージまで開いている）
   const again = s.run();
-  assert.equal(again.status, 0, again.stderr);
-  assert.match(again.stdout, /取り込む Issue はありません/);
+  assert.equal(again.status, 0, again.detail);
+  assert.match(again.stdout, /取り込む Issue はありません/, again.detail);
   assert.equal(s.calls().length, 2);
   assert.equal(s.state().pullRequests?.length, 1);
 });
@@ -277,12 +280,13 @@ test("2 回目で合格：①の落ちた理由を渡して同じ worktree で�
     ],
   );
   const result = s.run();
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, result.detail);
   assert.match(
     result.stdout,
     /1 回目：検証ゲートの「①型・lint・テスト」で不合格（command_failed）/,
+    result.detail,
   );
-  assert.match(result.stdout, /2 回目：検証ゲートと評価役に合格しました/);
+  assert.match(result.stdout, /2 回目：検証ゲートと評価役に合格しました/, result.detail);
 
   const calls = s.calls();
   assert.equal(calls.length, 3);
@@ -316,7 +320,7 @@ test("2 回目で合格：①の落ちた理由を渡して同じ worktree で�
   assert.deepEqual(s.issue(7)?.labels, ["okloom", "example:app", "security"]);
 
   // 承認判定：Issue のラベルの規則に当たるので人に回す。PR に印を付け、当たった規則を本文と実行記録に残す
-  assert.match(result.stdout, /承認判定：人に回す（issue_label）/);
+  assert.match(result.stdout, /承認判定：人に回す（issue_label）/, result.detail);
   assert.deepEqual(pr.labels, ["okloom:needs-review"]);
   assert.match(pr.body, /判定：\*\*人に回す\*\*[\s\S]*- `issue_label`：[^\n]*\n {2}- `security`/);
   assert.equal(summary.approval.autoMerge, false);
@@ -343,10 +347,14 @@ test("3 回不合格：①・③・② の理由を順に渡し、上限で Issu
     ],
   );
   const result = s.run();
-  assert.equal(result.status, 1, result.stdout);
-  assert.match(result.stdout, /2 回目：評価役の判定で不合格（fail）/);
-  assert.match(result.stdout, /3 回目：検証ゲートの「②E2E」で不合格（command_failed）/);
-  assert.match(result.stderr, /Issue #8 を人に回しました/);
+  assert.equal(result.status, 1, result.detail);
+  assert.match(result.stdout, /2 回目：評価役の判定で不合格（fail）/, result.detail);
+  assert.match(
+    result.stdout,
+    /3 回目：検証ゲートの「②E2E」で不合格（command_failed）/,
+    result.detail,
+  );
+  assert.match(result.stderr, /Issue #8 を人に回しました/, result.detail);
   assert.equal(s.calls().length, 4);
 
   const issue = s.issue(8);
@@ -401,8 +409,12 @@ test("評価役が人が決めるべきと判定したら、やり直しに回�
     ],
   );
   const result = s.run();
-  assert.equal(result.status, 1, result.stdout);
-  assert.match(result.stdout, /1 回目：評価役が、Issue のままでは決められないと判定しました/);
+  assert.equal(result.status, 1, result.detail);
+  assert.match(
+    result.stdout,
+    /1 回目：評価役が、Issue のままでは決められないと判定しました/,
+    result.detail,
+  );
   // 作業役をもう一度起動しない
   assert.equal(s.calls().length, 2);
 
@@ -440,8 +452,8 @@ test("取り込める Issue がなければ、作業役を起動せずに終わ�
     [],
   );
   const result = s.run();
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /取り込む Issue はありません/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /取り込む Issue はありません/, result.detail);
   assert.equal(s.calls().length, 0);
 });
 
@@ -455,12 +467,13 @@ test("refs/remotes/origin/HEAD がなくても、git ls-remote で origin の既
       [worker("ok", ["Issue #30"]), evaluator(true)],
     );
     const result = s.run("--no-merge");
-    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.equal(result.status, 0, result.detail);
     assert.match(
       result.stdout,
       /ベースのブランチ: origin\/main（origin の HEAD から（git ls-remote））/,
+      result.detail,
     );
-    assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/);
+    assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/, result.detail);
     const pr = s.state().pullRequests?.[0];
     assert.equal(pr?.base, "main");
     const read = readRunRecords(runsDirOf(user), [s.calls()[0]?.env.OKLOOM_RUN_ID ?? ""]);
@@ -476,15 +489,15 @@ test("origin の既定のブランチが見つからなければ、--base を求
   mkdirSync(lone, { recursive: true });
   git(["init", "--quiet", "--initial-branch=main"], lone);
   git(["remote", "add", "origin", join(workDir, "missing.git")], lone);
-  const result = spawnSync(process.execPath, [entry, "run"], {
+  const result = runCli(["run"], {
     cwd: lone,
-    encoding: "utf8",
     env: { ...baseEnv, OKLOOM_HOME: home, OKLOOM_GH: join(workDir, "missing-gh") },
   });
-  assert.equal(result.status, 1, result.stdout);
+  assert.equal(result.status, 1, result.detail);
   assert.match(
     result.stderr,
     /origin の既定のブランチがわかりません: refs\/remotes\/origin\/HEAD がなく、git ls-remote でも gh repo view でもわかりませんでした[\s\S]*--base でベースのブランチを指定する/,
+    result.detail,
   );
 });
 
@@ -500,9 +513,9 @@ test("作業役が環境のせいで動けなければ Issue を戻し、claude 
     ],
   );
   const notLoggedIn = s.run();
-  assert.equal(notLoggedIn.status, 1);
-  assert.match(notLoggedIn.stderr, /ログインしていない/);
-  assert.match(notLoggedIn.stderr, /Issue #6 を取り込む前に戻しました/);
+  assert.equal(notLoggedIn.status, 1, notLoggedIn.detail);
+  assert.match(notLoggedIn.stderr, /ログインしていない/, notLoggedIn.detail);
+  assert.match(notLoggedIn.stderr, /Issue #6 を取り込む前に戻しました/, notLoggedIn.detail);
   assert.deepEqual(s.issue(6)?.labels, ["okloom", "example:app"]);
   assert.equal(s.issue(6)?.comments, undefined);
   const firstWorktree = /worktree: (.+)/.exec(notLoggedIn.stdout)?.[1]?.trim();
@@ -511,8 +524,8 @@ test("作業役が環境のせいで動けなければ Issue を戻し、claude 
   assert.doesNotMatch(git(["branch", "--list", "okloom/issue-6-*"], user), /okloom/);
 
   const failed = s.run();
-  assert.equal(failed.status, 1);
-  assert.match(failed.stderr, /Issue #6 を人に回しました/);
+  assert.equal(failed.status, 1, failed.detail);
+  assert.match(failed.stderr, /Issue #6 を人に回しました/, failed.detail);
   assert.deepEqual(s.issue(6)?.labels, ["okloom", "example:app", "okloom:needs-human"]);
   const comment = s.issue(6)?.comments?.[0] ?? "";
   assert.match(comment, /作業役が 1 回目で終わりませんでした/);

@@ -13,12 +13,11 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { checkSkillFile } from "./project-layer.ts";
 import { DEFAULT_APPROVAL } from "./readiness.ts";
+import { fakeClaudeLog, fakeGhLog, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeScript } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 import { RULE_CASES } from "./testing/rule-cases.ts";
 
-const packageDir = fileURLToPath(new URL("..", import.meta.url));
-const entry = join(packageDir, "dist", "okloom.js");
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
 const workDir = mkdtempSync(join(tmpdir(), "okloom-rules-e2e-"));
@@ -36,12 +35,17 @@ function git(args: readonly string[], cwd: string): string {
 }
 
 function okloom(args: readonly string[], cwd: string, extraEnv: Record<string, string> = {}) {
-  const result = spawnSync(process.execPath, [entry, ...args], {
+  const result = runCli(args, {
     cwd,
-    encoding: "utf8",
     env: { ...baseEnv, ...extraEnv },
+    logs: [
+      ...(extraEnv.OKLOOM_FAKE_GH_STATE ? [fakeGhLog(extraEnv.OKLOOM_FAKE_GH_STATE)] : []),
+      ...(extraEnv.OKLOOM_FAKE_CLAUDE_SCRIPT
+        ? [fakeClaudeLog(extraEnv.OKLOOM_FAKE_CLAUDE_SCRIPT)]
+        : []),
+    ],
   });
-  return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+  return { ...result, code: result.status };
 }
 
 function write(root: string, files: Record<string, string>): void {
@@ -143,18 +147,22 @@ test("rules から PR まで：計画だけでは何も書かず、--run で振�
   const before = snapshotLocal(repo);
 
   const plan = okloom(["rules"], repo);
-  assert.equal(plan.code, 0, plan.stderr);
-  assert.match(plan.stdout, /\.okloom\/rules\.md のルール（11 件）/);
-  assert.match(plan.stdout, /R6（15 行目、変えてはいけない場所）: 適用済みのマイグレーション/);
-  assert.match(plan.stdout, /origin\/main/);
-  assert.match(plan.stdout, /何も書いていません/);
+  assert.equal(plan.code, 0, plan.detail);
+  assert.match(plan.stdout, /\.okloom\/rules\.md のルール（11 件）/, plan.detail);
+  assert.match(
+    plan.stdout,
+    /R6（15 行目、変えてはいけない場所）: 適用済みのマイグレーション/,
+    plan.detail,
+  );
+  assert.match(plan.stdout, /origin\/main/, plan.detail);
+  assert.match(plan.stdout, /何も書いていません/, plan.detail);
   assert.deepEqual(snapshotLocal(repo), before);
 
   const { result, claudeScript } = runRules("plain-claude", repo, state, ruleCase.answer);
-  assert.equal(result.code, 0, result.stderr + result.stdout);
-  assert.match(result.stdout, /R1: 機械：自作のチェック（例のとおりに効いた）/);
-  assert.match(result.stdout, /R4: 機械：リンターの設定\n/);
-  assert.match(result.stdout, /PR を作りました/);
+  assert.equal(result.code, 0, result.detail);
+  assert.match(result.stdout, /R1: 機械：自作のチェック（例のとおりに効いた）/, result.detail);
+  assert.match(result.stdout, /R4: 機械：リンターの設定\n/, result.detail);
+  assert.match(result.stdout, /PR を作りました/, result.detail);
 
   // claude は読み取りだけのツールで、決まった形の応答を求めて 1 回だけ起動する
   const [call, ...rest] = calls(claudeScript);
@@ -211,17 +219,17 @@ test("rules から PR まで：計画だけでは何も書かず、--run で振�
   const merged = join(workDir, "plain-merged");
   git(["clone", "--quiet", "--branch", pr.head, origin, merged], workDir);
   const pass = okloom(["rules", "check"], merged);
-  assert.equal(pass.code, 0, pass.stderr);
-  assert.match(pass.stdout, /ルールのチェック 3 件に違反はありません/);
+  assert.equal(pass.code, 0, pass.detail);
+  assert.match(pass.stdout, /ルールのチェック 3 件に違反はありません/, pass.detail);
   write(merged, {
     "src/debug.ts": "// SPDX-License-Identifier: MIT\nconsole.log('x'); // TODO 消す\n",
     "src/plain.ts": "export {};\n",
   });
   const fail = okloom(["rules", "check"], merged);
-  assert.equal(fail.code, 1);
-  assert.match(fail.stderr, /src\/debug\.ts:2: \[R1\]/);
-  assert.match(fail.stderr, /src\/debug\.ts:2: \[R3\]/);
-  assert.match(fail.stderr, /src\/plain\.ts: \[R2\]/);
+  assert.equal(fail.code, 1, fail.detail);
+  assert.match(fail.stderr, /src\/debug\.ts:2: \[R1\]/, fail.detail);
+  assert.match(fail.stderr, /src\/debug\.ts:2: \[R3\]/, fail.detail);
+  assert.match(fail.stderr, /src\/plain\.ts: \[R2\]/, fail.detail);
 });
 
 test("例のとおりにならないルールは採用せず、いまのコードの違反は PR に警告として書く", () => {
@@ -240,10 +248,14 @@ test("例のとおりにならないルールは採用せず、いまのコー�
     ),
   };
   const { result } = runRules("rejected-claude", repo, state, answer);
-  assert.equal(result.code, 0, result.stderr + result.stdout);
-  assert.match(result.stdout, /R1: 機械：自作のチェック（例のとおりにならないので採用しない）/);
-  assert.match(result.stdout, /採用しなかったルール: R1/);
-  assert.match(result.stdout, /src\/legacy\.ts:2: \[R3\]/);
+  assert.equal(result.code, 0, result.detail);
+  assert.match(
+    result.stdout,
+    /R1: 機械：自作のチェック（例のとおりにならないので採用しない）/,
+    result.detail,
+  );
+  assert.match(result.stdout, /採用しなかったルール: R1/, result.detail);
+  assert.match(result.stdout, /src\/legacy\.ts:2: \[R3\]/, result.detail);
   const [pr] = ghState(state).pullRequests ?? [];
   assert.ok(pr);
   assert.match(pr.body, /例のとおりにならない（\*\*採用しない\*\*）/);
@@ -267,9 +279,9 @@ test("claude の応答の形が違えば何も push せず、ベースに設定�
   const { result } = runRules("broken-claude", repo, state, {
     rules: ruleCase.answer.rules.filter((r) => r.id !== "R5"),
   });
-  assert.equal(result.code, 1);
-  assert.match(result.stderr, /ルール R5 の振り分けがありません/);
-  assert.match(result.stderr, /何も push していません/);
+  assert.equal(result.code, 1, result.detail);
+  assert.match(result.stderr, /ルール R5 の振り分けがありません/, result.detail);
+  assert.match(result.stderr, /何も push していません/, result.detail);
   assert.equal(git(["branch", "--list", "--all"], origin), "* main");
   assert.equal(ghState(state).pullRequests?.length ?? 0, 0);
   assert.deepEqual(snapshotLocal(repo), before);
@@ -281,15 +293,15 @@ test("claude の応答の形が違えば何も push せず、ベースに設定�
     noConfig.state,
     ruleCase.answer,
   );
-  assert.equal(refused.code, 1);
-  assert.match(refused.stderr, /\.okloom\/config\.json がない/);
+  assert.equal(refused.code, 1, refused.detail);
+  assert.match(refused.stderr, /\.okloom\/config\.json がない/, refused.detail);
   assert.deepEqual(calls(claudeScript), []);
 
   const empty = setUp("empty");
   write(empty.repo, { ".okloom/rules.md": "# 規約\n\nまだない\n" });
   const nothing = okloom(["rules"], empty.repo);
-  assert.equal(nothing.code, 1);
-  assert.match(nothing.stderr, /ルールがありません/);
+  assert.equal(nothing.code, 1, nothing.detail);
+  assert.match(nothing.stderr, /ルールがありません/, nothing.detail);
 });
 
 /** `.okloom/` の JSON をタブの字下げに整えるフォーマッター。--write のときは Okloom のファイル以外（notes.txt）も変える */
@@ -345,7 +357,7 @@ test("Okloom が書いた JSON は、コマンドの報告の整形のコマン�
   assert.equal(okloom(["init"], repo).code, 0);
   assert.equal(okloom(["init", "--confirm"], repo).code, 0);
   const commands = okloom(["init", "--commands", "--run", "--runs", "1"], repo);
-  assert.equal(commands.code, 0, commands.stderr + commands.stdout);
+  assert.equal(commands.code, 0, commands.detail);
   const readiness = readFileSync(join(repo, ".okloom/readiness.json"), "utf8");
   assert.match(readiness, /npm run format/);
   write(repo, { ".okloom/config.json": `${JSON.stringify(config, null, "\t")}\n` });
@@ -354,7 +366,7 @@ test("Okloom が書いた JSON は、コマンドの報告の整形のコマン�
   git(["push", "--quiet", "origin", "main"], repo);
 
   const { result } = runRules("formatted-claude", repo, state, ruleCase.answer);
-  assert.equal(result.code, 0, result.stderr + result.stdout);
+  assert.equal(result.code, 0, result.detail);
   const [pr] = ghState(state).pullRequests ?? [];
   assert.ok(pr);
   assert.match(
@@ -382,16 +394,18 @@ test("origin/HEAD がなくても、git ls-remote で origin の既定のブラ�
   const { repo, state } = setUp("nohead");
   git(["remote", "set-head", "origin", "--delete"], repo);
   const plan = okloom(["rules"], repo);
-  assert.equal(plan.code, 0, plan.stderr);
+  assert.equal(plan.code, 0, plan.detail);
   assert.match(
     plan.stdout,
     /origin\/main（origin の HEAD から（git ls-remote）） から、一時的な git worktree/,
+    plan.detail,
   );
   const { result } = runRules("nohead-claude", repo, state, ruleCase.answer);
-  assert.equal(result.code, 0, result.stderr + result.stdout);
+  assert.equal(result.code, 0, result.detail);
   assert.match(
     result.stdout,
     /ベースのブランチ: origin\/main（origin の HEAD から（git ls-remote））/,
+    result.detail,
   );
   assert.equal(ghState(state).pullRequests?.[0]?.base, "main");
 });

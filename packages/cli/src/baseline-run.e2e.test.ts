@@ -24,10 +24,10 @@ import {
   type Target,
 } from "./baseline.ts";
 import { runGate } from "./gate.ts";
+import { cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 
-const entry = fileURLToPath(new URL("../dist/okloom.js", import.meta.url));
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
 const workDir = mkdtempSync(join(tmpdir(), "okloom-baseline-run-e2e-"));
@@ -299,9 +299,9 @@ function scenario(
   writeFileSync(script, JSON.stringify({ runs }));
   return {
     run: () =>
-      spawnSync(process.execPath, [entry, "run", "--no-merge"], {
+      runCli(["run", "--no-merge"], {
         cwd: join(user, "cli"),
-        encoding: "utf8",
+        logs: fakeLogs({ ghState, script }),
         env: {
           ...env,
           OKLOOM_HOME: home,
@@ -373,10 +373,18 @@ test("okloom run：Issue が求める違いは、評価役の判定の後に Okl
     ],
   );
   const result = s.run();
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-  assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/);
-  assert.match(result.stdout, /現在の動作の記録を、違った 1 件の入力について記録し直します/);
-  assert.match(result.stdout, /記録し直したコミットで、検証ゲートをもう一度回します/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/, result.detail);
+  assert.match(
+    result.stdout,
+    /現在の動作の記録を、違った 1 件の入力について記録し直します/,
+    result.detail,
+  );
+  assert.match(
+    result.stdout,
+    /記録し直したコミットで、検証ゲートをもう一度回します/,
+    result.detail,
+  );
 
   // PR の head は、記録し直したコミット。記録の help だけが変わり、greet はそのまま
   const pr = s.state().pullRequests?.[0];
@@ -436,10 +444,10 @@ test("okloom run：Issue が求めていない違いは不合格で、作業役�
     ],
   );
   const result = s.run();
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-  assert.match(result.stdout, /1 回目：評価役の判定で不合格（fail）/);
-  assert.match(result.stdout, /2 回目：検証ゲートと評価役に合格しました/);
-  assert.doesNotMatch(result.stdout, /記録し直します/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /1 回目：評価役の判定で不合格（fail）/, result.detail);
+  assert.match(result.stdout, /2 回目：検証ゲートと評価役に合格しました/, result.detail);
+  assert.doesNotMatch(result.stdout, /記録し直します/, result.detail);
   // 2 回目の評価役には、記録との違いの判定を求めない
   const calls = s.calls();
   assert.equal(calls.length, 4);

@@ -28,6 +28,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { FailuresReport } from "./failures.ts";
 import { evalsDirOf, runsDirOf } from "./records.ts";
+import { type CliRun, fakeLogs, runCli } from "./testing/cli-run.ts";
 import { TRIAL_FAILURE_CASES } from "./testing/failure-cases.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 
@@ -146,10 +147,10 @@ const evaluatorPass: FakeRun = {
 const ghState = join(workDir, "gh-state.json");
 writeFileSync(ghState, JSON.stringify({ labels: [], issues: [] }));
 
-function cli(command: string, args: readonly string[], script: string | null = null) {
-  return spawnSync(process.execPath, [entry, command, ...args], {
+function cli(command: string, args: readonly string[], script: string | null = null): CliRun {
+  return runCli([command, ...args], {
     cwd: join(repo, "app"),
-    encoding: "utf8",
+    logs: fakeLogs({ ghState, ...(script === null ? {} : { script }) }),
     env: {
       ...baseEnv,
       OKLOOM_HOME: join(workDir, "home"),
@@ -194,13 +195,13 @@ test("採点の結果から、点数に数えなかった回を原因ごとに�
     }),
   );
   const evaluated = cli("eval", [], script);
-  assert.equal(evaluated.status, 0, `${evaluated.stdout}\n${evaluated.stderr}`);
+  assert.equal(evaluated.status, 0, evaluated.detail);
   const [evalId] = readdirSync(evalsDirOf(repo));
   assert.ok(evalId);
   const before = snapshot(join(evalsDirOf(repo), evalId));
 
   const json = cli("failures", ["--eval", evalId, "--json"]);
-  assert.equal(json.status, 0, json.stderr);
+  assert.equal(json.status, 0, json.detail);
   const report = JSON.parse(json.stdout) as FailuresReport;
   assert.equal(report.version, 1);
   assert.deepEqual(report.source, {
@@ -246,13 +247,18 @@ test("採点の結果から、点数に数えなかった回を原因ごとに�
   assert.equal(byCase["gate-stuck"]?.reports.length, 2);
 
   const table = cli("failures", ["--eval", evalId]);
-  assert.equal(table.status, 0, table.stderr);
-  assert.match(table.stdout, new RegExp(`# 失敗の原因（採点 ${evalId}）`));
-  assert.match(table.stdout, /採点の 4 回のうち、点数に数えなかった回 3 回。/);
-  assert.match(table.stdout, /\| 1 \| 環境：claude が動けなかった（not_logged_in） \|/);
+  assert.equal(table.status, 0, table.detail);
+  assert.match(table.stdout, new RegExp(`# 失敗の原因（採点 ${evalId}）`), table.detail);
+  assert.match(table.stdout, /採点の 4 回のうち、点数に数えなかった回 3 回。/, table.detail);
+  assert.match(
+    table.stdout,
+    /\| 1 \| 環境：claude が動けなかった（not_logged_in） \|/,
+    table.detail,
+  );
   assert.match(
     table.stdout,
     /\| 1 \| 作業役の申告：gate \| `reported\.worker\.gate` \| 1 \| gate-stuck/,
+    table.detail,
   );
 
   // 記録は書き換えず、GitHub は使わない
@@ -260,8 +266,8 @@ test("採点の結果から、点数に数えなかった回を原因ごとに�
   assert.equal(existsSync(`${ghState}.calls.jsonl`), false);
 
   const missing = cli("failures", ["--eval", "20990101T000000Z-000000"]);
-  assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /result\.json がありません/);
+  assert.equal(missing.status, 1, missing.detail);
+  assert.match(missing.stderr, /result\.json がありません/, missing.detail);
 });
 
 test("通し試験の実行記録（M1〜M3 の写し）を、試験で見つけた原因どおりに分類する", () => {
@@ -289,8 +295,8 @@ test("通し試験の実行記録（M1〜M3 の写し）を、試験で見つけ
   const before = snapshot(runsDir);
 
   const json = cli("failures", ["--json"]);
-  assert.equal(json.status, 0, json.stderr);
-  assert.match(json.stderr, /読み飛ばしました: 20261210T000000Z-noruns\/run\.json/);
+  assert.equal(json.status, 0, json.detail);
+  assert.match(json.stderr, /読み飛ばしました: 20261210T000000Z-noruns\/run\.json/, json.detail);
   const report = JSON.parse(json.stdout) as FailuresReport;
   assert.equal(report.total, TRIAL_FAILURE_CASES.length);
   const expected = TRIAL_FAILURE_CASES.filter((c) => c.expected !== null);
@@ -323,13 +329,14 @@ test("通し試験の実行記録（M1〜M3 の写し）を、試験で見つけ
     "--until",
     "2026-12-11T00:00:00Z",
   ]);
-  assert.equal(m2.status, 0, m2.stderr);
-  assert.match(m2.stdout, /実行 7 回のうち、失敗 4 回。/);
+  assert.equal(m2.status, 0, m2.detail);
+  assert.match(m2.stdout, /実行 7 回のうち、失敗 4 回。/, m2.detail);
   assert.match(
     m2.stdout,
     /\| 1 \| 自動マージ：GitHub のチェック（CI）が落ちた \| `merge\.checks_failed` \| 2 \|/,
+    m2.detail,
   );
-  assert.doesNotMatch(m2.stdout, /evaluator\.fail/);
+  assert.doesNotMatch(m2.stdout, /evaluator\.fail/, m2.detail);
 
   assert.deepEqual(snapshot(runsDir), before);
   assert.equal(existsSync(`${ghState}.calls.jsonl`), false);

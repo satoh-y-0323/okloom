@@ -21,6 +21,7 @@ import { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import { INCIDENT_FIELDS } from "../incident.ts";
 import { readRunRecords, runsDirOf } from "../records.ts";
+import { type CliRun, cliEntry, fakeLogs, runCli } from "./cli-run.ts";
 import type { FakeCall, FakeRun } from "./fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./fake-gh.ts";
 
@@ -31,7 +32,7 @@ export const baseEnv = (() => {
 })();
 
 export const packageDir = fileURLToPath(new URL("../..", import.meta.url));
-export const entry = join(packageDir, "dist", "okloom.js");
+export const entry = cliEntry;
 export const fakeClaude = fileURLToPath(new URL("./fake-claude.ts", import.meta.url));
 export const fakeGh = fileURLToPath(new URL("./fake-gh.ts", import.meta.url));
 export const pluginDir = fileURLToPath(new URL("../../../../plugin", import.meta.url));
@@ -449,10 +450,11 @@ export function scenario(
   writeFileSync(ghState, JSON.stringify(initial));
   writeFileSync(script, JSON.stringify({ runs }));
   const state = (): FakeGhState => JSON.parse(readFileSync(ghState, "utf8"));
-  const cli = (...args: string[]) =>
-    spawnSync(process.execPath, [entry, ...args], {
+  // 確かめが合わなかったときは `detail`（起動の結果と、この起動の間の偽の gh・偽の claude の呼び出し）を失敗の文に渡す
+  const cli = (...args: string[]): CliRun =>
+    runCli(args, {
       cwd: join(user, project),
-      encoding: "utf8",
+      logs: fakeLogs({ ghState, script }),
       env: {
         ...baseEnv,
         OKLOOM_HOME: home,

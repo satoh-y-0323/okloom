@@ -15,6 +15,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Metrics } from "./metrics.ts";
 import { readRunRecords, runsDirOf } from "./records.ts";
+import { fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
 
@@ -151,25 +152,25 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
   const okloom = (args: string[], script?: FakeRun[]) => {
     const scriptPath = join(workDir, `claude-${Math.random().toString(36).slice(2)}.json`);
     if (script !== undefined) writeFileSync(scriptPath, JSON.stringify({ runs: script }));
-    return spawnSync(process.execPath, [entry, ...args], {
+    return runCli(args, {
       cwd: join(user, "app"),
-      encoding: "utf8",
+      logs: fakeLogs({ ghState, script: scriptPath }),
       env: { ...env, OKLOOM_FAKE_CLAUDE_SCRIPT: scriptPath },
     });
   };
 
   // Issue 1：Okloom が自動マージする
   const first = okloom(["run"], [worker("one.txt", true), evaluator]);
-  assert.equal(first.status, 0, first.stderr + first.stdout);
-  assert.match(first.stdout, /PR をマージしました/);
+  assert.equal(first.status, 0, first.detail);
+  assert.match(first.stdout, /PR をマージしました/, first.detail);
 
   // Issue 2：承認判定の規則（security のラベル）で人に回る。人が偽の gh でマージする
   const state = readState();
   state.issues.push(issueOf(2, "two.txt", ["security"]));
   writeFileSync(ghState, JSON.stringify(state));
   const second = okloom(["run"], [worker("two.txt", false), evaluator]);
-  assert.equal(second.status, 0, second.stderr + second.stdout);
-  assert.match(second.stdout, /承認判定：人に回す/);
+  assert.equal(second.status, 0, second.detail);
+  assert.match(second.stdout, /承認判定：人に回す/, second.detail);
   const pr2 = readState().pullRequests?.find((p) => p.title.includes("two.txt"));
   assert.ok(pr2);
   assert.equal(pr2.state ?? "OPEN", "OPEN");
@@ -223,11 +224,15 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
     ["worker", "check_before_finish", "fail"],
     ["worker", "e2e_with_evidence", "fail"],
   ]);
-  assert.match(second.stdout, /作業役のトレースの検査で満たさなかった観点：check_before_finish/);
+  assert.match(
+    second.stdout,
+    /作業役のトレースの検査で満たさなかった観点：check_before_finish/,
+    second.detail,
+  );
 
   // JSON：fetch してからベースブランチの履歴でリバートを見つける
   const json = okloom(["metrics", "--json"]);
-  assert.equal(json.status, 0, json.stderr);
+  assert.equal(json.status, 0, json.detail);
   const m = JSON.parse(json.stdout) as Metrics;
   assert.equal(m.version, 2);
   assert.equal(m.issues.total, 2);
@@ -262,24 +267,24 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
 
   // 表
   const table = okloom(["metrics"]);
-  assert.equal(table.status, 0, table.stderr);
-  assert.match(table.stdout, /^# Okloom の指標/);
-  assert.match(table.stdout, /\| 自動マージ \| 1 \|/);
-  assert.match(table.stdout, /\| 人が承認してマージ \| 1 \|/);
-  assert.match(table.stdout, /\| すべて \| 50\.0%（1\/2） \|/);
-  assert.match(table.stdout, /This reverts commit/);
-  assert.match(table.stdout, /\| worker \| check_before_finish \| 1 \| 1 \| 0 \|/);
-  assert.match(table.stdout, /\| worker \| secret_reads \| 1 \| 1 \| 0 \|/);
+  assert.equal(table.status, 0, table.detail);
+  assert.match(table.stdout, /^# Okloom の指標/, table.detail);
+  assert.match(table.stdout, /\| 自動マージ \| 1 \|/, table.detail);
+  assert.match(table.stdout, /\| 人が承認してマージ \| 1 \|/, table.detail);
+  assert.match(table.stdout, /\| すべて \| 50\.0%（1\/2） \|/, table.detail);
+  assert.match(table.stdout, /This reverts commit/, table.detail);
+  assert.match(table.stdout, /\| worker \| check_before_finish \| 1 \| 1 \| 0 \|/, table.detail);
+  assert.match(table.stdout, /\| worker \| secret_reads \| 1 \| 1 \| 0 \|/, table.detail);
 
   // 期間：これから先に始めた実行はないので 0。PR も読まない
   const future = okloom(["metrics", "--json", "--since", "2999-01-01"]);
-  assert.equal(future.status, 0, future.stderr);
+  assert.equal(future.status, 0, future.detail);
   const empty = JSON.parse(future.stdout) as Metrics;
   assert.equal(empty.issues.total, 0);
   assert.equal(empty.pullRequests.reverts.all.rate, null);
 
   // 時刻として読めない期間は、使い方を添えて失敗する
   const bad = okloom(["metrics", "--since", "きのう"]);
-  assert.equal(bad.status, 1);
-  assert.match(bad.stderr, /--since が時刻として読めません/);
+  assert.equal(bad.status, 1, bad.detail);
+  assert.match(bad.stderr, /--since が時刻として読めません/, bad.detail);
 });

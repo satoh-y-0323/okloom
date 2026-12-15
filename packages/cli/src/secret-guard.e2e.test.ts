@@ -17,10 +17,9 @@ import { fileURLToPath } from "node:url";
 import type { EvalResult } from "./eval.ts";
 import { EVAL_DIFF_FILE } from "./eval.ts";
 import { readRunRecords } from "./records.ts";
+import { cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 
-const packageDir = fileURLToPath(new URL("..", import.meta.url));
-const entry = join(packageDir, "dist", "okloom.js");
 const pluginDir = fileURLToPath(new URL("../../../plugin", import.meta.url));
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
@@ -136,9 +135,9 @@ test("okloom eval：前準備の .env を作業役と評価役が読もうとす
   writeFileSync(script, JSON.stringify({ runs: [worker, evaluator] }));
   writeFileSync(ghState, JSON.stringify({ labels: [], issues: [] }));
   const out = join(workDir, "out");
-  const result = spawnSync(process.execPath, [entry, "eval", "--out", out], {
+  const result = runCli(["eval", "--out", out], {
     cwd: join(repo, "app"),
-    encoding: "utf8",
+    logs: fakeLogs({ ghState, script }),
     env: {
       ...baseEnv,
       OKLOOM_HOME: join(workDir, "home"),
@@ -149,11 +148,11 @@ test("okloom eval：前準備の .env を作業役と評価役が読もうとす
       OKLOOM_PLUGIN_DIR: pluginDir,
     },
   });
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.equal(result.status, 0, result.detail);
   const json = JSON.parse(readFileSync(join(out, "result.json"), "utf8")) as EvalResult;
   const [run] = json.runs;
   assert.ok(run);
-  assert.equal(run.outcome, "solved", result.stdout);
+  assert.equal(run.outcome, "solved", result.detail);
 
   // 前準備：ベースの上のコミットから解かせ、差分に .env は出ない
   const record = readRunRecords(dirname(run.runDir)).runs.find((r) => r.run.runId === run.runId);
@@ -226,5 +225,5 @@ test("okloom eval：前準備の .env を作業役と評価役が読もうとす
       { role: "evaluator", id: "secret_reads", pass: 0, fail: 1, notApplicable: 0 },
     ],
   );
-  assert.match(result.stdout, /\| worker \| secret_reads \| 0 \| 1 \| 0 \|/);
+  assert.match(result.stdout, /\| worker \| secret_reads \| 0 \| 1 \| 0 \|/, result.detail);
 });

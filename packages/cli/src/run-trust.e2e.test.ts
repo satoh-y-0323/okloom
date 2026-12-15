@@ -74,11 +74,12 @@ test("書き込み権限のない人が書いた Issue は、ラベルが付い�
     { permissions: { dev: "write", triager: "read", outsider: "read" } },
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, result.detail);
   for (const n of [1, 2, 3, 4, 5]) {
     assert.match(
       result.stdout,
       new RegExp(`Issue #${n} は書き込み権限のない人が書いているので取り込まず、人に回しました`),
+      result.detail,
     );
     const issue = s.issue(n);
     assert.ok(issue?.labels.includes("okloom:needs-human"), `#${n}`);
@@ -94,7 +95,7 @@ test("書き込み権限のない人が書いた Issue は、ラベルが付い�
   assert.match(s.issue(3)?.comments?.[0] ?? "", /題名を変えた人 outsider/);
   assert.match(s.issue(4)?.comments?.[0] ?? "", /人のアカウントではありません（Bot）/);
   assert.match(s.issue(5)?.comments?.[0] ?? "", /書いた人がわかりません/);
-  assert.match(result.stdout, /Issue #6「value を ok にする」を取り込みました/);
+  assert.match(result.stdout, /Issue #6「value を ok にする」を取り込みました/, result.detail);
   assert.equal(s.state().pullRequests?.length, 1);
 
   // 権限のない人の書いた文は、作業役にも評価役にも届かない
@@ -128,8 +129,8 @@ test("取り込んだ後に権限のない人が Issue を書き換えたら、�
     },
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /承認判定：人に回す（issue_edited）/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /承認判定：人に回す（issue_edited）/, result.detail);
   for (const call of s.calls()) assert.ok(!call.prompt.includes(MARKER));
   const [pr] = s.state().pullRequests ?? [];
   assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
@@ -183,9 +184,13 @@ test("隔離：claude の異常終了で続けて 2 回戻った Issue は隔離
   );
 
   const first = s.run();
-  assert.equal(first.status, 1);
-  assert.match(first.stderr, /作業役が失敗しました: claude が異常終了しました（終了コード 139）/);
-  assert.match(first.stderr, /Issue #21 を取り込む前に戻しました/);
+  assert.equal(first.status, 1, first.detail);
+  assert.match(
+    first.stderr,
+    /作業役が失敗しました: claude が異常終了しました（終了コード 139）/,
+    first.detail,
+  );
+  assert.match(first.stderr, /Issue #21 を取り込む前に戻しました/, first.detail);
   assert.deepEqual(s.issue(21)?.labels, ["okloom", "example:app"]);
   assert.equal(s.issue(21)?.comments, undefined);
   const firstWorktree = /worktree: (.+)/.exec(first.stdout)?.[1]?.trim() ?? "";
@@ -194,9 +199,13 @@ test("隔離：claude の異常終了で続けて 2 回戻った Issue は隔離
   assert.match(argOf(s.calls()[0], "--json-schema") ?? "", /"okloomReports"/);
 
   const second = s.run();
-  assert.equal(second.status, 1);
-  assert.match(second.stderr, /作業役のコミットは手元のブランチ okloom\/issue-21-\S+ に残しました/);
-  assert.match(second.stderr, /Issue #21 を隔離しました（okloom:quarantined）/);
+  assert.equal(second.status, 1, second.detail);
+  assert.match(
+    second.stderr,
+    /作業役のコミットは手元のブランチ okloom\/issue-21-\S+ に残しました/,
+    second.detail,
+  );
+  assert.match(second.stderr, /Issue #21 を隔離しました（okloom:quarantined）/, second.detail);
   assert.deepEqual(s.issue(21)?.labels, ["okloom", "example:app", "okloom:quarantined"]);
   const [returned1, returned2] = runsOf(21).map((r) => r.run);
   assert.ok(returned1 && returned2);
@@ -223,8 +232,8 @@ test("隔離：claude の異常終了で続けて 2 回戻った Issue は隔離
 
   // 隔離している間は取り込まない
   const skipped = s.run();
-  assert.equal(skipped.status, 0, skipped.stderr);
-  assert.match(skipped.stdout, /取り込む Issue はありません/);
+  assert.equal(skipped.status, 0, skipped.detail);
+  assert.match(skipped.stdout, /取り込む Issue はありません/, skipped.detail);
   assert.equal(s.calls().length, 3);
 
   // 人がラベルを外すと、次の実行でベースの最新から取り込み直す
@@ -233,7 +242,7 @@ test("隔離：claude の異常終了で続けて 2 回戻った Issue は隔離
     if (issue) issue.labels = issue.labels.filter((label) => label !== "okloom:quarantined");
   });
   const passed = s.run("--no-merge");
-  assert.equal(passed.status, 0, passed.stderr);
+  assert.equal(passed.status, 0, passed.detail);
   const pr = s.state().pullRequests?.at(-1);
   assert.match(pr?.body ?? "", /value を ok にしました（決まった形の応答）/);
   assert.match(pr?.body ?? "", /### Okloom への報告/);
@@ -269,7 +278,7 @@ test("retry：人に回した実行の Issue を、前の worktree とブラン�
     ],
   );
   const first = s.run();
-  assert.equal(first.status, 1);
+  assert.equal(first.status, 1, first.detail);
   const previous = runsOf(22)[0]?.run;
   assert.ok(previous);
   assert.equal(previous.status, "needs_human");
@@ -277,8 +286,8 @@ test("retry：人に回した実行の Issue を、前の worktree とブラン�
 
   // 読めない実行 ID と、実行中（running）と記録された実行は、やり直さない
   const missing = s.cli("retry", "20000101T000000Z-000000");
-  assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /実行記録 20000101T000000Z-000000 を読めません/);
+  assert.equal(missing.status, 1, missing.detail);
+  assert.match(missing.stderr, /実行記録 20000101T000000Z-000000 を読めません/, missing.detail);
   const runningId = "20000101T000000Z-aaaaaa";
   const runningDir = join(runsDirOf(user), runningId);
   mkdirSync(runningDir, { recursive: true });
@@ -292,16 +301,20 @@ test("retry：人に回した実行の Issue を、前の worktree とブラン�
   });
   const running = s.cli("retry", runningId);
   rmSync(runningDir, { recursive: true, force: true });
-  assert.equal(running.status, 1);
-  assert.match(running.stderr, /実行中（running）と記録されています。.*--force/);
+  assert.equal(running.status, 1, running.detail);
+  assert.match(running.stderr, /実行中（running）と記録されています。.*--force/, running.detail);
   assert.equal(s.calls().length, 1);
 
   const retried = s.cli("retry", previous.runId, "--clean", "--no-merge");
-  assert.equal(retried.status, 0, retried.stderr);
-  assert.match(retried.stdout, /前の実行の worktree .+ を消しました/);
-  assert.match(retried.stdout, /前の実行の ブランチ okloom\/issue-22-\S+ を消しました/);
-  assert.match(retried.stdout, /Issue #22 から okloom:needs-human を外しました/);
-  assert.match(retried.stdout, new RegExp(`${previous.runId} のやり直し`));
+  assert.equal(retried.status, 0, retried.detail);
+  assert.match(retried.stdout, /前の実行の worktree .+ を消しました/, retried.detail);
+  assert.match(
+    retried.stdout,
+    /前の実行の ブランチ okloom\/issue-22-\S+ を消しました/,
+    retried.detail,
+  );
+  assert.match(retried.stdout, /Issue #22 から okloom:needs-human を外しました/, retried.detail);
+  assert.match(retried.stdout, new RegExp(`${previous.runId} のやり直し`), retried.detail);
   assert.equal(existsSync(previous.worktree), false);
   assert.equal(git(["branch", "--list", previous.branch], user), "");
   const latest = runsOf(22).at(-1)?.run;
@@ -314,8 +327,8 @@ test("retry：人に回した実行の Issue を、前の worktree とブラン�
 
   // PR が開いている Issue は、やり直さない
   const again = s.cli("retry", previous.runId);
-  assert.equal(again.status, 1);
-  assert.match(again.stderr, /Okloom の PR が開いています/);
+  assert.equal(again.status, 1, again.detail);
+  assert.match(again.stderr, /Okloom の PR が開いています/, again.detail);
   assert.equal(s.calls().length, 3);
 });
 
@@ -338,12 +351,12 @@ test("clean：終わった実行の worktree を片付ける。手元のブラ�
   after(() => left.kill("SIGKILL"));
 
   const dry = s.cli("clean", "--dry-run");
-  assert.equal(dry.status, 0, dry.stderr);
+  assert.equal(dry.status, 0, dry.detail);
   assert.ok(
     dry.stdout.includes(
       `${leftIn.runId}（Issue #${leftIn.issue.number}）の 止めるプロセス PID ${leftPid}`,
     ),
-    dry.stdout,
+    dry.detail,
   );
   assert.equal(pidAlive(leftPid), true);
   for (const run of finished) {
@@ -351,16 +364,17 @@ test("clean：終わった実行の worktree を片付ける。手元のブラ�
       dry.stdout.includes(
         `消すもの: ${run.runId}（Issue #${run.issue.number}、${run.status}）の worktree`,
       ),
-      run.runId,
+      `${run.runId}\n${dry.detail}`,
     );
   }
   assert.ok(finished.every((run) => existsSync(run.worktree)));
 
   const cleaned = s.cli("clean");
-  assert.equal(cleaned.status, 0, cleaned.stderr);
+  assert.equal(cleaned.status, 0, cleaned.detail);
   assert.match(
     cleaned.stdout,
     new RegExp(`${leftIn.runId}.*の 実行が残したプロセス 1 件を止めました: PID ${leftPid}`),
+    cleaned.detail,
   );
   // このテストの子なので、止まったかは終わった知らせで確かめる（回収されるまで PID が残るため）
   const exited = await Promise.race([
@@ -376,14 +390,18 @@ test("clean：終わった実行の worktree を片付ける。手元のブラ�
   assert.ok(kept.length > 0);
 
   const branches = s.cli("clean", "--branches");
-  assert.equal(branches.status, 0, branches.stderr);
+  assert.equal(branches.status, 0, branches.detail);
   for (const run of kept) {
-    assert.match(branches.stdout, new RegExp(`${run.runId}.*の ブランチ ${run.branch}`));
+    assert.match(
+      branches.stdout,
+      new RegExp(`${run.runId}.*の ブランチ ${run.branch}`),
+      branches.detail,
+    );
     assert.equal(git(["branch", "--list", run.branch], user), "");
   }
   const nothing = s.cli("clean");
-  assert.equal(nothing.status, 0, nothing.stderr);
-  assert.match(nothing.stdout, /片付けるものはありません/);
+  assert.equal(nothing.status, 0, nothing.detail);
+  assert.match(nothing.stdout, /片付けるものはありません/, nothing.detail);
 });
 
 test("この E2E で書いた実行記録は、どれも版 3 として読める", () => {

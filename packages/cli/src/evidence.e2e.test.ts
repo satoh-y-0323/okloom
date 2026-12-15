@@ -10,7 +10,7 @@
  * - 手順の下書きの claude が写しを読もうとすると hook が止める。`okloom clean` は写しを消さない
  */
 import assert from "node:assert/strict";
-import { type SpawnSyncReturns, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -28,12 +28,10 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { EVIDENCE_MANIFEST, type EvidenceManifest } from "./evidence.ts";
 import { isReadOnlyGhCall } from "./github.ts";
-import { describeRun } from "./testing/cli-run.ts";
+import { type CliRun, cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 
-const packageDir = fileURLToPath(new URL("..", import.meta.url));
-const entry = join(packageDir, "dist", "okloom.js");
 const pluginDir = fileURLToPath(new URL("../../../plugin", import.meta.url));
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
@@ -158,23 +156,18 @@ function setup(name: string) {
 
 type Fixture = ReturnType<typeof setup>;
 
-/** 起動した結果と、合わなかったときの失敗の文に載せる記録（`detail`。Issue #246） */
-type CliRun = SpawnSyncReturns<string> & { readonly detail: string };
-
 /**
  * ビルドした CLI を起動する。確かめが合わなかったときに原因を記録から決められるよう、終了コード・シグナル・標準出力・
- * エラー出力と、この起動の間の偽の gh の呼び出しを `detail` にまとめる
+ * エラー出力と、この起動の間の偽の gh の呼び出しを `detail` にまとめる（Issue #246・#248）
  */
 function okloom(
   fixture: Fixture,
   args: readonly string[],
   extraEnv: Record<string, string> = {},
 ): CliRun {
-  const callsBefore = ghCallLines(fixture).length;
-  const started = performance.now();
-  const result = spawnSync(process.execPath, [entry, ...args], {
+  return runCli(args, {
     cwd: fixture.repo,
-    encoding: "utf8",
+    logs: fakeLogs({ ghState: fixture.ghState, script: fixture.script }),
     env: {
       ...baseEnv,
       OKLOOM_HOME: join(fixture.root, "home"),
@@ -186,17 +179,6 @@ function okloom(
       ...extraEnv,
     },
   });
-  const elapsedMs = performance.now() - started;
-  const calls = ghCallLines(fixture).slice(callsBefore);
-  const detail = describeRun({
-    command: `okloom ${args.join(" ")}`,
-    result,
-    elapsedMs,
-    extra: {
-      [`偽の gh の呼び出し（この起動の分。${fixture.ghState}.calls.jsonl）`]: calls.join("\n"),
-    },
-  });
-  return { ...result, detail };
 }
 
 /** 偽の gh の呼び出しの記録（1 行が 1 回の呼び出し） */
@@ -260,7 +242,10 @@ test("okloom security --preserve：認証情報と秘密の形だけを伏せて
   assertNothingPublic(fixture, before);
   // 端末に写しの中身は出さない。claude も起動しない
   for (const fragment of CONTENT) {
-    assert.ok(!`${result.stdout}\n${result.stderr}`.includes(fragment), fragment);
+    assert.ok(
+      !`${result.stdout}\n${result.stderr}`.includes(fragment),
+      `${fragment}\n${result.detail}`,
+    );
   }
   assert.equal(existsSync(`${fixture.script}.calls.jsonl`), false);
 

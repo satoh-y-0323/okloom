@@ -10,11 +10,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
 import type { ReadinessFile } from "./readiness.ts";
+import { runCli } from "./testing/cli-run.ts";
 
-const packageDir = fileURLToPath(new URL("..", import.meta.url));
-const entry = join(packageDir, "dist", "okloom.js");
 const workDir = mkdtempSync(join(tmpdir(), "okloom-init-commands-e2e-"));
 after(() => rmSync(workDir, { recursive: true, force: true }));
 
@@ -35,12 +33,11 @@ function git(args: readonly string[], cwd: string): string {
 }
 
 function okloom(args: readonly string[], cwd: string) {
-  const result = spawnSync(process.execPath, [entry, "init", ...args], {
+  const result = runCli(["init", ...args], {
     cwd,
-    encoding: "utf8",
     env,
   });
-  return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+  return { ...result, code: result.status };
 }
 
 function write(root: string, files: Record<string, string>): void {
@@ -105,10 +102,10 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
   // 確定の前は断る
   assert.equal(okloom(["--root", repo], workDir).code, 0);
   const unconfirmed = okloom(["--root", repo, "--commands"], workDir);
-  assert.equal(unconfirmed.code, 1);
-  assert.match(unconfirmed.stderr, /まだ確定していません/);
+  assert.equal(unconfirmed.code, 1, unconfirmed.detail);
+  assert.match(unconfirmed.stderr, /まだ確定していません/, unconfirmed.detail);
   const confirmed = okloom(["--root", repo, "--confirm"], workDir);
-  assert.equal(confirmed.code, 0, confirmed.stderr);
+  assert.equal(confirmed.code, 0, confirmed.detail);
 
   // 使い方の誤り
   assert.equal(okloom(["--root", repo, "--run"], workDir).code, 1);
@@ -120,14 +117,18 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
 
   // 計画：どこで何を何回動かすかを示し、何も動かさず何も書かない
   const plan = okloom(["--root", repo, "--commands"], workDir);
-  assert.equal(plan.code, 0, plan.stderr);
-  assert.match(plan.stdout, /動かす場所: 一時的な git worktree/);
-  assert.match(plan.stdout, /手元にコミットしていない変更があるが、worktree には入らない/);
-  assert.match(plan.stdout, /setup {2}npm ci\n/);
-  assert.match(plan.stdout, /check {2}npm run typecheck {2}×3/);
-  assert.match(plan.stdout, /e2e {4}npm run e2e {2}×3/);
-  assert.match(plan.stdout, /使わない: npm run format（ファイルを書き換えるので/);
-  assert.match(plan.stdout, /まだ何も動かしていません/);
+  assert.equal(plan.code, 0, plan.detail);
+  assert.match(plan.stdout, /動かす場所: 一時的な git worktree/, plan.detail);
+  assert.match(
+    plan.stdout,
+    /手元にコミットしていない変更があるが、worktree には入らない/,
+    plan.detail,
+  );
+  assert.match(plan.stdout, /setup {2}npm ci\n/, plan.detail);
+  assert.match(plan.stdout, /check {2}npm run typecheck {2}×3/, plan.detail);
+  assert.match(plan.stdout, /e2e {4}npm run e2e {2}×3/, plan.detail);
+  assert.match(plan.stdout, /使わない: npm run format（ファイルを書き換えるので/, plan.detail);
+  assert.match(plan.stdout, /まだ何も動かしていません/, plan.detail);
   assert.ok(!existsSync(join(repo, ".okloom", "readiness.json")));
   assert.ok(!existsSync(join(repo, ".flaky-count")));
   assert.ok(!existsSync(join(repo, "node_modules")));
@@ -135,13 +136,13 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
   // 時間の上限は既定（600 秒）のまま。ここで動かすコマンドはどれもすぐ終わるので、負荷で遅くなっても
   // 時間切れにならない。時間切れの見分けは、下の別のプロジェクトで確かめる
   const run = okloom(["--root", repo, "--commands", "--run", "--runs", "2"], workDir);
-  assert.equal(run.code, 0, `${run.stdout}\n${run.stderr}`);
+  assert.equal(run.code, 0, run.detail);
   const worktree = /^worktree: (.+)$/m.exec(run.stdout)?.[1];
-  assert.ok(worktree !== undefined, run.stdout);
+  assert.ok(worktree !== undefined, run.detail);
   assert.ok(!existsSync(worktree), "一時的な worktree は消す");
   assert.equal(git(["worktree", "list", "--porcelain"], repo), worktreesBefore);
-  assert.match(run.stdout, /不安定 {2}npm run test（通る→落ちる）/);
-  assert.match(run.stdout, /\.okloom\/readiness\.json に書きました/);
+  assert.match(run.stdout, /不安定 {2}npm run test（通る→落ちる）/, run.detail);
+  assert.match(run.stdout, /\.okloom\/readiness\.json に書きました/, run.detail);
 
   const report: ReadinessFile = JSON.parse(
     readFileSync(join(repo, ".okloom", "readiness.json"), "utf8"),
@@ -215,13 +216,13 @@ test("--commands --run は、上限の時間を過ぎたコマンドを時間切
   git(["commit", "--quiet", "-m", "初期"], repo);
   assert.equal(okloom(["--root", repo], workDir).code, 0);
   const confirmed = okloom(["--root", repo, "--confirm"], workDir);
-  assert.equal(confirmed.code, 0, confirmed.stderr);
+  assert.equal(confirmed.code, 0, confirmed.detail);
 
   const run = okloom(
     ["--root", repo, "--commands", "--run", "--runs", "1", "--timeout", "1"],
     workDir,
   );
-  assert.equal(run.code, 0, `${run.stdout}\n${run.stderr}`);
+  assert.equal(run.code, 0, run.detail);
   const report: ReadinessFile = JSON.parse(
     readFileSync(join(repo, ".okloom", "readiness.json"), "utf8"),
   );

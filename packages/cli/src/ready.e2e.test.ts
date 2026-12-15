@@ -10,12 +10,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
 import type { ReadinessFile } from "./readiness.ts";
 import type { ReadyResult } from "./ready.ts";
+import { runCli } from "./testing/cli-run.ts";
 
-const packageDir = fileURLToPath(new URL("..", import.meta.url));
-const entry = join(packageDir, "dist", "okloom.js");
 const workDir = mkdtempSync(join(tmpdir(), "okloom-ready-e2e-"));
 after(() => rmSync(workDir, { recursive: true, force: true }));
 
@@ -35,8 +33,8 @@ function git(args: readonly string[], cwd: string): string {
 }
 
 function okloom(args: readonly string[], cwd: string) {
-  const result = spawnSync(process.execPath, [entry, ...args], { cwd, encoding: "utf8", env });
-  return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+  const result = runCli(args, { cwd, env });
+  return { ...result, code: result.status };
 }
 
 function write(root: string, files: Record<string, string>): void {
@@ -84,17 +82,18 @@ test("okloom ready：報告と評価セットから、条件ごとの合否と�
 
   // 報告がなければ判定できない
   const noReport = okloom(["ready", "--root", repo], workDir);
-  assert.equal(noReport.code, 1);
+  assert.equal(noReport.code, 1, noReport.detail);
   assert.match(
     noReport.stderr,
     /\.okloom\/readiness\.json がありません（okloom init --commands --run で作る）/,
+    noReport.detail,
   );
 
   assert.equal(okloom(["init", "--root", repo], workDir).code, 0);
   assert.equal(okloom(["init", "--root", repo, "--confirm"], workDir).code, 0);
   const run = okloom(["init", "--root", repo, "--commands", "--run", "--runs", "1"], workDir);
-  assert.equal(run.code, 0, `${run.stdout}\n${run.stderr}`);
-  assert.match(run.stdout, /評価セットがある ×/);
+  assert.equal(run.code, 0, run.detail);
+  assert.match(run.stdout, /評価セットがある ×/, run.detail);
   const report: ReadinessFile = JSON.parse(
     readFileSync(join(repo, ".okloom", "readiness.json"), "utf8"),
   );
@@ -107,11 +106,19 @@ test("okloom ready：報告と評価セットから、条件ごとの合否と�
   assert.ok(report.projects[0]?.gaps.some((g) => g.kind === "eval-set-missing"));
 
   const missing = okloom(["ready", "--root", repo], workDir);
-  assert.equal(missing.code, 1, missing.stderr);
-  assert.match(missing.stdout, /^プロジェクト \.: 準備完了でない$/m);
-  assert.match(missing.stdout, /^ {2}○ チェックが通る\n.*\n {6}npm run check: 通る（1 回）$/m);
-  assert.match(missing.stdout, /^ {6}npm run e2e: 通る（1 回）、証拠 reports\/$/m);
-  assert.match(missing.stdout, /^ {2}× 評価セットがある\n {6}\.okloom\/evals\/ がありません$/m);
+  assert.equal(missing.code, 1, missing.detail);
+  assert.match(missing.stdout, /^プロジェクト \.: 準備完了でない$/m, missing.detail);
+  assert.match(
+    missing.stdout,
+    /^ {2}○ チェックが通る\n.*\n {6}npm run check: 通る（1 回）$/m,
+    missing.detail,
+  );
+  assert.match(missing.stdout, /^ {6}npm run e2e: 通る（1 回）、証拠 reports\/$/m, missing.detail);
+  assert.match(
+    missing.stdout,
+    /^ {2}× 評価セットがある\n {6}\.okloom\/evals\/ がありません$/m,
+    missing.detail,
+  );
 
   // 事例を置いてコミットすると準備完了（報告は前のコミットのものなので、添え書きが出る）
   write(repo, {
@@ -128,21 +135,23 @@ test("okloom ready：報告と評価セットから、条件ごとの合否と�
   commit(repo, "評価セット");
   const before = git(["status", "--porcelain", "--ignored"], repo);
   const ready = okloom(["ready", "--root", repo], workDir);
-  assert.equal(ready.code, 0, `${ready.stdout}\n${ready.stderr}`);
-  assert.match(ready.stdout, /^プロジェクト \.: 準備完了$/m);
+  assert.equal(ready.code, 0, ready.detail);
+  assert.match(ready.stdout, /^プロジェクト \.: 準備完了$/m, ready.detail);
   assert.match(
     ready.stdout,
     /^ {2}○ 評価セットがある\n {6}\.okloom\/evals\/ に 1 件（解けるはず 1・人に回るはず 0）: first$/m,
+    ready.detail,
   );
   assert.match(
     ready.stdout,
     /^ {2}メモ: チェックと E2E の結果は、コミット [0-9a-f]{12} で動かしたもの/m,
+    ready.detail,
   );
-  assert.match(ready.stdout, /すべてのプロジェクトが準備完了です。/);
+  assert.match(ready.stdout, /すべてのプロジェクトが準備完了です。/, ready.detail);
   assert.equal(git(["status", "--porcelain", "--ignored"], repo), before, "何も書かない");
 
   const json = okloom(["ready", "--root", repo, "--json"], workDir);
-  assert.equal(json.code, 0);
+  assert.equal(json.code, 0, json.detail);
   const result: ReadyResult = JSON.parse(json.stdout);
   assert.equal(result.ready, true);
   assert.deepEqual(
@@ -162,12 +171,13 @@ test("okloom ready：報告と評価セットから、条件ごとの合否と�
     }),
   });
   const configured = okloom(["ready", "--root", repo], workDir);
-  assert.equal(configured.code, 1);
+  assert.equal(configured.code, 1, configured.detail);
   assert.match(
     configured.stdout,
     /^ {2}× チェックが通る\n {6}npm run check: 通る（1 回）\n {6}npm run lint: 報告で動かしていない（設定にだけある）$/m,
+    configured.detail,
   );
-  assert.match(configured.stdout, /^ {2}○ E2E が 1 本以上通る$/m);
+  assert.match(configured.stdout, /^ {2}○ E2E が 1 本以上通る$/m, configured.detail);
 
   // ベースのコミットがリポジトリにない事例は使えない
   write(repo, {
@@ -189,20 +199,22 @@ test("okloom ready：報告と評価セットから、条件ごとの合否と�
     ".okloom/evals/second/issue.md": "本文\n",
   });
   const unknownBase = okloom(["ready", "--root", repo], workDir);
-  assert.equal(unknownBase.code, 1);
-  assert.match(unknownBase.stdout, /^ {2}○ チェックが通る$/m);
+  assert.equal(unknownBase.code, 1, unknownBase.detail);
+  assert.match(unknownBase.stdout, /^ {2}○ チェックが通る$/m, unknownBase.detail);
   assert.match(
     unknownBase.stdout,
     /^ {6}事例 second: base: コミット f{40} がリポジトリにありません/m,
+    unknownBase.detail,
   );
 });
 
 test("okloom ready：知らないオプションは断り、--help で説明を出す", () => {
   const bad = okloom(["ready", "--nope"], workDir);
-  assert.equal(bad.code, 1);
-  assert.match(bad.stderr, /使い方: okloom ready/);
+  assert.equal(bad.code, 1, bad.detail);
+  assert.match(bad.stderr, /使い方: okloom ready/, bad.detail);
   const help = okloom(["ready", "--help"], workDir);
-  assert.equal(help.code, 0);
-  assert.match(help.stdout, /準備完了の条件/);
-  assert.match(okloom(["--help"], workDir).stdout, /^ {2}ready /m);
+  assert.equal(help.code, 0, help.detail);
+  assert.match(help.stdout, /準備完了の条件/, help.detail);
+  const all = okloom(["--help"], workDir);
+  assert.match(all.stdout, /^ {2}ready /m, all.detail);
 });

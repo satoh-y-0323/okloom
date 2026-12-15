@@ -24,10 +24,10 @@ import { fileURLToPath } from "node:url";
 import type { BaselineFile } from "./baseline.ts";
 import { DEFAULT_INCIDENT_DRAFT } from "./incident.ts";
 import type { ReadinessFile } from "./readiness.ts";
+import { cliEntry as entry, runCli } from "./testing/cli-run.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
-const entry = join(repoRoot, "packages", "cli", "dist", "okloom.js");
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
 const selected = (process.env.OKLOOM_INIT_SAMPLES ?? "").split(",").map((name) => name.trim());
@@ -48,12 +48,11 @@ function git(args: readonly string[], cwd: string): string {
 }
 
 function okloom(args: readonly string[], cwd: string, extraEnv: NodeJS.ProcessEnv = {}) {
-  const result = spawnSync(process.execPath, [entry, "init", ...args], {
+  const result = runCli(["init", ...args], {
     cwd,
-    encoding: "utf8",
     env: { ...env, ...extraEnv },
   });
-  return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+  return { ...result, code: result.status };
 }
 
 /** 記録する入力（README の例・--help の選択肢・E2E の経路・フォームなど。docs/decisions.md「M3 #92」） */
@@ -137,9 +136,9 @@ for (const name of ["web-ts", "cli-py"]) {
 
     assert.equal(okloom(["--root", repo], workDir).code, 0);
     const confirmed = okloom(["--root", repo, "--confirm"], workDir);
-    assert.equal(confirmed.code, 0, confirmed.stderr);
+    assert.equal(confirmed.code, 0, confirmed.detail);
     const run = okloom(["--root", repo, "--commands", "--run", "--runs", "2"], workDir);
-    assert.equal(run.code, 0, `${run.stdout}\n${run.stderr}`);
+    assert.equal(run.code, 0, run.detail);
 
     const report: ReadinessFile = JSON.parse(
       readFileSync(join(repo, ".okloom", "readiness.json"), "utf8"),
@@ -180,7 +179,7 @@ for (const name of ["web-ts", "cli-py"]) {
 
     // 現在の動作を記録し（M3 #92）、同じコードでは通り、振る舞いを変えると落ちることを確かめる
     const recorded = okloom(["--root", repo, "--baseline", "--run", "--runs", "2"], workDir);
-    assert.equal(recorded.code, 0, `${recorded.stdout}\n${recorded.stderr}`);
+    assert.equal(recorded.code, 0, recorded.detail);
     const baseline: BaselineFile = JSON.parse(
       readFileSync(join(repo, ".okloom", "baseline.json"), "utf8"),
     );
@@ -203,20 +202,19 @@ for (const name of ["web-ts", "cli-py"]) {
       assert.equal(setup.status, 0, `${command}: ${setup.stdout}\n${setup.stderr}`);
     }
     const verify = () =>
-      spawnSync(process.execPath, [entry, "baseline", "--project", repo], {
+      runCli(["baseline", "--project", repo], {
         cwd: workDir,
-        encoding: "utf8",
         env,
       });
     const same = verify();
-    assert.equal(same.status, 0, `${same.stdout}\n${same.stderr}`);
+    assert.equal(same.status, 0, same.detail);
     const [file, from, to] = SAMPLE_CHANGES[name] as [string, string, string];
     const original = readFileSync(join(repo, file), "utf8");
     assert.ok(original.includes(from));
     writeFileSync(join(repo, file), original.replace(from, to));
     const changed = verify();
-    assert.equal(changed.status, 1, `${changed.stdout}\n${changed.stderr}`);
-    assert.match(changed.stdout, /記録（\.okloom\/baseline\.json）と違います/);
+    assert.equal(changed.status, 1, changed.detail);
+    assert.match(changed.stdout, /記録（\.okloom\/baseline\.json）と違います/, changed.detail);
     writeFileSync(join(repo, file), original);
 
     // プロジェクト層の PR を作り、PR の中身で本物の setup・整形・check が通ることを確かめる（M3 #104）
@@ -250,7 +248,7 @@ for (const name of ["web-ts", "cli-py"]) {
       OKLOOM_FAKE_GH_STATE: ghState,
       [pathKey]: `${okloomOnPath()}${delimiter}${baseEnv[pathKey] ?? ""}`,
     });
-    assert.equal(layer.code, 0, `${layer.stdout}\n${layer.stderr}`);
+    assert.equal(layer.code, 0, layer.detail);
     const [pr] = (JSON.parse(readFileSync(ghState, "utf8")) as FakeGhState).pullRequests ?? [];
     assert.ok(pr !== undefined);
     assert.match(pr.body, /#### プロジェクト `\.`：通る/, pr.body);
@@ -268,7 +266,7 @@ for (const name of ["web-ts", "cli-py"]) {
         assert.match(
           written.stdout,
           /\.okloom\/readiness\.json[^\n]*をプロジェクトの整形のコマンドで整えました/,
-          written.stdout,
+          written.detail,
         );
       }
       assert.ok(

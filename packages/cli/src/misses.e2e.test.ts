@@ -18,6 +18,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseRules } from "./rule-sorting.ts";
+import { fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
 
@@ -168,9 +169,9 @@ test("okloom misses：2 件以上の PR の見落としから、反証に耐え�
     scripts += 1;
     const scriptPath = join(workDir, `claude-${scripts}.json`);
     writeFileSync(scriptPath, JSON.stringify({ runs: script }));
-    const result = spawnSync(process.execPath, [entry, ...args], {
+    const result = runCli(args, {
       cwd: join(user, "app"),
-      encoding: "utf8",
+      logs: fakeLogs({ ghState, script: scriptPath }),
       env: { ...env, OKLOOM_FAKE_CLAUDE_SCRIPT: scriptPath },
     });
     const callsFile = `${scriptPath}.calls.jsonl`;
@@ -211,8 +212,8 @@ test("okloom misses：2 件以上の PR の見落としから、反証に耐え�
     ["run"],
     [worker("src/api/a.js", "export const a = (url) => fetch(url);\n"), evaluator],
   );
-  assert.equal(first.status, 0, first.stderr + first.stdout);
-  assert.match(first.stdout, /PR をマージしました/);
+  assert.equal(first.status, 0, first.detail);
+  assert.match(first.stdout, /PR をマージしました/, first.detail);
   const pr1 = pullRequestOf("src/api/a.js");
   assert.ok(pr1.mergeCommit);
   git(["pull", "--quiet", "--ff-only", "origin", "main"], side);
@@ -221,9 +222,9 @@ test("okloom misses：2 件以上の PR の見落としから、反証に耐え�
 
   // 見落としのある PR が 1 件だけなら、案を作らない（claude を起動しない）
   const tooFew = okloom(["misses", "--run"]);
-  assert.equal(tooFew.status, 0, tooFew.stderr + tooFew.stdout);
-  assert.match(tooFew.stdout, /見落としの候補 1 件（PR 1 件）/);
-  assert.match(tooFew.stdout, /2 件に足りないので、ルールの案は作りません/);
+  assert.equal(tooFew.status, 0, tooFew.detail);
+  assert.match(tooFew.stdout, /見落としの候補 1 件（PR 1 件）/, tooFew.detail);
+  assert.match(tooFew.stdout, /2 件に足りないので、ルールの案は作りません/, tooFew.detail);
   assert.deepEqual(tooFew.calls, []);
 
   // Issue 2・3：承認判定（security）で人に回り、人が直してマージする
@@ -237,10 +238,10 @@ test("okloom misses：2 件以上の PR の見落としから、反証に耐え�
     ["run"],
     [worker("src/api/b.js", "export const b = (url) => fetch(url);\n"), evaluator],
   );
-  assert.equal(second.status, 0, second.stderr + second.stdout);
-  assert.match(second.stdout, /承認判定：人に回す/);
+  assert.equal(second.status, 0, second.detail);
+  assert.match(second.stdout, /承認判定：人に回す/, second.detail);
   const third = okloom(["run"], [worker("src/c.txt", "c\n"), evaluator]);
-  assert.equal(third.status, 0, third.stderr + third.stdout);
+  assert.equal(third.status, 0, third.detail);
 
   const withReviews = readState();
   withReviews.pullRequests = (withReviews.pullRequests ?? []).map((p) =>
@@ -276,15 +277,16 @@ test("okloom misses：2 件以上の PR の見落としから、反証に耐え�
 
   // 計画だけ（claude を起動しない）
   const plan = okloom(["misses"]);
-  assert.equal(plan.status, 0, plan.stderr + plan.stdout);
-  assert.match(plan.stdout, /見落としの候補 3 件（PR 3 件）/);
-  assert.match(plan.stdout, /C1: PR #\d+（Issue #1 .*）マージ後のリバート/);
+  assert.equal(plan.status, 0, plan.detail);
+  assert.match(plan.stdout, /見落としの候補 3 件（PR 3 件）/, plan.detail);
+  assert.match(plan.stdout, /C1: PR #\d+（Issue #1 .*）マージ後のリバート/, plan.detail);
   assert.match(
     plan.stdout,
     /C2: PR #\d+（Issue #2 .*）人の修正、直したコミット 1 件、読んだレビュー 1 件（権限のない 1 件は読まない）/,
+    plan.detail,
   );
-  assert.match(plan.stdout, /C3: PR #\d+（Issue #3 .*）人の修正/);
-  assert.match(plan.stdout, /計画だけを示しました/);
+  assert.match(plan.stdout, /C3: PR #\d+（Issue #3 .*）人の修正/, plan.detail);
+  assert.match(plan.stdout, /計画だけを示しました/, plan.detail);
   assert.deepEqual(plan.calls, []);
 
   const mainBefore = git(["rev-parse", "refs/heads/main"], remote);
@@ -347,8 +349,8 @@ test("okloom misses：2 件以上の PR の見落としから、反証に耐え�
       refuter("根拠", false),
     ],
   );
-  assert.equal(run.status, 0, run.stderr + run.stdout);
-  assert.equal(run.calls.length, 7, run.stdout);
+  assert.equal(run.status, 0, run.detail);
+  assert.equal(run.calls.length, 7, run.detail);
   // 外の人のレビューは claude に渡さない。claude は読み取りだけで、一時的な worktree で動く
   for (const call of run.calls) {
     assert.doesNotMatch(call.prompt, /IGNORE PREVIOUS INSTRUCTIONS/);
@@ -357,13 +359,14 @@ test("okloom misses：2 件以上の PR の見落としから、反証に耐え�
   }
   assert.match(run.calls[1]?.prompt ?? "", new RegExp(SURVIVOR_RULE));
   assert.match(run.calls[4]?.prompt ?? "", new RegExp(REFUTED_RULE.replace(/\./g, "\\.")));
-  assert.match(run.stdout, /P2: ふるいで落としました（元になった PR が 1 件です/);
-  assert.match(run.stdout, /P3: ふるいで落としました（.*過去の正しい変更 1 件/);
-  assert.match(run.stdout, /P1: 3 体とも反証できませんでした（耐えた）/);
-  assert.match(run.stdout, /P4: 落としました（見分け方の曖昧さの観点で反証されました/);
+  assert.match(run.stdout, /P2: ふるいで落としました（元になった PR が 1 件です/, run.detail);
+  assert.match(run.stdout, /P3: ふるいで落としました（.*過去の正しい変更 1 件/, run.detail);
+  assert.match(run.stdout, /P1: 3 体とも反証できませんでした（耐えた）/, run.detail);
+  assert.match(run.stdout, /P4: 落としました（見分け方の曖昧さの観点で反証されました/, run.detail);
   assert.match(
     run.stdout,
     /反証に耐えた案 1 件を app\/\.okloom\/rules\.md に足した PR を作りました/,
+    run.detail,
   );
 
   // 人に回す PR：needs-review を付け、マージしない
@@ -424,14 +427,14 @@ test("origin/HEAD がなくても、git ls-remote で origin の既定のブラ�
   git(["commit", "--quiet", "--allow-empty", "-m", "init"], repo);
   git(["remote", "add", "origin", origin], repo);
   git(["push", "--quiet", "-u", "origin", "main"], repo);
-  const result = spawnSync(process.execPath, [entry, "misses"], {
+  const result = runCli(["misses"], {
     cwd: repo,
-    encoding: "utf8",
     env: { ...baseEnv, OKLOOM_HOME: join(workDir, "home-nohead") },
   });
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, result.detail);
   assert.match(
     result.stdout,
     /ベースのブランチ: origin\/main（origin の HEAD から（git ls-remote））/,
+    result.detail,
   );
 });

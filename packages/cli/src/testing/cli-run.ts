@@ -5,7 +5,16 @@
  * 終了コードやエラー出力の一部だけでなく、終了コード・シグナル・起動のエラー・かかった時間・標準出力・エラー出力と、
  * 呼ぶ側が足す記録（偽の gh の呼び出しなど）をまとめて失敗の文に入れる。
  */
-import type { SpawnSyncReturns } from "node:child_process";
+import {
+  type ChildProcess,
+  type SpawnOptions,
+  type SpawnSyncOptionsWithStringEncoding,
+  type SpawnSyncReturns,
+  spawn,
+  spawnSync,
+} from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 /** 長い出力は先頭と末尾を残す。CI の記録が読めなくなるほど長くしない */
 const MAX_SECTION = 8000;
@@ -48,4 +57,161 @@ export function describeRun(run: RunDescription): string {
     section("エラー出力", result.stderr),
     ...Object.entries(run.extra ?? {}).map(([title, text]) => section(title, text)),
   ].join("\n");
+}
+
+/** 呼び出しの記録（偽の gh・偽の claude が 1 行に 1 回の呼び出しを追記する JSON Lines のファイル） */
+export type CallLog = { readonly title: string; readonly file: string };
+
+/** 偽の gh の呼び出しの記録（`<gh-state.json>.calls.jsonl`。testing/fake-gh.ts） */
+export const fakeGhLog = (ghState: string): CallLog => ({
+  title: `偽の gh の呼び出し（この起動の分。${ghState}.calls.jsonl）`,
+  file: `${ghState}.calls.jsonl`,
+});
+
+/** 偽の claude の呼び出しの記録（`<台本>.calls.jsonl`。testing/fake-claude.ts） */
+export const fakeClaudeLog = (script: string): CallLog => ({
+  title: `偽の claude の呼び出し（この起動の分。${script}.calls.jsonl）`,
+  file: `${script}.calls.jsonl`,
+});
+
+/** 偽の gh と偽の claude の両方の記録（どちらかを使わないテストは undefined を渡す） */
+export function fakeLogs(files: {
+  ghState?: string | undefined;
+  script?: string | undefined;
+}): CallLog[] {
+  return [
+    ...(files.ghState === undefined ? [] : [fakeGhLog(files.ghState)]),
+    ...(files.script === undefined ? [] : [fakeClaudeLog(files.script)]),
+  ];
+}
+
+/** 1 回の呼び出しの行が長い（偽の claude はプロンプトを丸ごと残す）ときは、行ごとに先頭だけを残す */
+const MAX_CALL_LINE = 1500;
+
+function logLines(file: string): string[] {
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8").split("\n").filter(Boolean);
+}
+
+function callsSince(log: CallLog, before: number): string {
+  return logLines(log.file)
+    .slice(before)
+    .map((line) =>
+      line.length > MAX_CALL_LINE
+        ? `${line.slice(0, MAX_CALL_LINE)}…（${line.length - MAX_CALL_LINE} 文字を省略）`
+        : line,
+    )
+    .join("\n");
+}
+
+/** ビルドした CLI（packages/cli/dist/okloom.js） */
+export const cliEntry = fileURLToPath(new URL("../../dist/okloom.js", import.meta.url));
+
+/** 起動した結果と、確かめが合わなかったときに失敗の文に載せる記録（`detail`） */
+export type CliRun = SpawnSyncReturns<string> & { readonly detail: string };
+
+export type CliOptions = Omit<SpawnSyncOptionsWithStringEncoding, "encoding"> & {
+  /** この起動の間に増えた分を `detail` に載せる呼び出しの記録 */
+  readonly logs?: readonly CallLog[];
+  /** CLI の前に node に渡す引数（`--import` など） */
+  readonly nodeArgs?: readonly string[];
+};
+
+function commandOf(args: readonly string[]): string {
+  return `okloom ${args.map((arg) => (/\s/.test(arg) || arg === "" ? JSON.stringify(arg) : arg)).join(" ")}`;
+}
+
+/**
+ * ビルドした CLI を同期で起動し、終了コード・シグナル・起動のエラー・かかった時間・標準出力・エラー出力と、この起動の
+ * 間に増えた呼び出しの記録を `detail` にまとめて返す（Issue #248）。確かめの行は `assert.equal(run.status, 0, run.detail)`
+ * のように `detail` を失敗の文に渡す
+ */
+export function runCli(args: readonly string[], options: CliOptions = {}): CliRun {
+  const { logs = [], nodeArgs = [], ...spawnOptions } = options;
+  const before = logs.map((log) => logLines(log.file).length);
+  const started = performance.now();
+  let result: SpawnSyncReturns<string>;
+  try {
+    result = spawnSync(process.execPath, [...nodeArgs, cliEntry, ...args], {
+      ...spawnOptions,
+      encoding: "utf8",
+    });
+  } catch (error) {
+    // 上限（scripts/test-timeout.ts）で止めたときも、それまでの呼び出しの記録を残す
+    const calls = logs.map((log, i) => `--- ${log.title} ---\n${callsSince(log, before[i] ?? 0)}`);
+    throw new Error([`${commandOf(args)}: ${String(error)}`, ...calls].join("\n"), {
+      cause: error,
+    });
+  }
+  return withDetail(args, result, performance.now() - started, logs, before);
+}
+
+function withDetail(
+  args: readonly string[],
+  result: SpawnSyncReturns<string>,
+  elapsedMs: number,
+  logs: readonly CallLog[],
+  before: readonly number[],
+): CliRun {
+  const detail = describeRun({
+    command: commandOf(args),
+    result,
+    elapsedMs,
+    extra: Object.fromEntries(logs.map((log, i) => [log.title, callsSince(log, before[i] ?? 0)])),
+  });
+  return { ...result, detail };
+}
+
+/** 非同期で起動した CLI。終わるのを `done` で待つ。途中の標準出力は `stdout()` で読む */
+export type StartedCli = {
+  readonly child: ChildProcess;
+  readonly done: Promise<CliRun>;
+  readonly stdout: () => string;
+};
+
+/**
+ * ビルドした CLI を非同期で起動する（同じプロセスの偽のサーバーが応答するときや、途中で止めるとき）。終われば
+ * `runCli` と同じ形の結果を返す
+ */
+export function startCli(
+  args: readonly string[],
+  options: Omit<SpawnOptions, "stdio"> & {
+    readonly logs?: readonly CallLog[];
+    readonly nodeArgs?: readonly string[];
+  } = {},
+): StartedCli {
+  const { logs = [], nodeArgs = [], ...spawnOptions } = options;
+  const before = logs.map((log) => logLines(log.file).length);
+  const started = performance.now();
+  const child = spawn(process.execPath, [...nodeArgs, cliEntry, ...args], {
+    ...spawnOptions,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
+    stdout += chunk;
+  });
+  child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+  const done = new Promise<CliRun>((resolve) => {
+    let spawnError: Error | undefined;
+    child.on("error", (error) => {
+      spawnError = error;
+    });
+    child.on("close", (status, signal) => {
+      const result: SpawnSyncReturns<string> = {
+        pid: child.pid ?? 0,
+        output: [null, stdout, stderr],
+        stdout,
+        stderr,
+        status,
+        signal,
+        ...(spawnError === undefined ? {} : { error: spawnError }),
+      };
+      resolve(withDetail(args, result, performance.now() - started, logs, before));
+    });
+  });
+  return { child, done, stdout: () => stdout };
 }

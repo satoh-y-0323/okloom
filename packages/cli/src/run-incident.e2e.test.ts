@@ -65,11 +65,12 @@ test("障害の Issue：必須項目が足りなければ作業役を起動せ�
     "incident",
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, result.detail);
   // #61：足りない項目と理由だけを質問し、返事待ちにする。作業役は起動しない（M6 #201）
   assert.match(
     result.stdout,
     /Issue #61 は障害の Issue で、必須項目が足りないので取り込まず、足りない項目だけを質問して返事を待ちます（質問 1 回目: 期待した動き（中身が空）、再現手順（テンプレートの記入例のまま）、発生日時（中身が空）、影響範囲（中身が空））/,
+    result.detail,
   );
   assert.deepEqual(s.issue(61)?.labels, [...labels, "okloom:waiting-info"]);
   const comment = s.issue(61)?.comments?.[0] ?? "";
@@ -77,7 +78,7 @@ test("障害の Issue：必須項目が足りなければ作業役を起動せ�
   assert.doesNotMatch(comment, /起きたこと|環境（/);
   // #62：障害として作業役と評価役を起動し、PR を作る
   assert.equal(s.calls().length, 2);
-  assert.match(result.stdout, /Issue #62「value が base のまま」を取り込みました/);
+  assert.match(result.stdout, /Issue #62「value が base のまま」を取り込みました/, result.detail);
   const summary = JSON.parse(readFileSync(join(runDirOf(result.stdout), "run.json"), "utf8"));
   assert.equal(summary.status, "pr_created");
   // 重大度のラベルがないので、設定の既定値（medium）。medium は重大度では人に回さない
@@ -134,11 +135,12 @@ test("障害の Issue：重大度が high なら合格しても人に回し、�
   );
   // --no-merge を付けない。重大度が high でなければ自動マージに進む変更でも、マージしない
   const result = s.run();
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, result.detail);
   // #63：セキュリティの事案。作業役を起動せず、中身を引用しない決まった文で人に回す
   assert.match(
     result.stdout,
     /Issue #63 はセキュリティの事案のラベル（security）が付いているので取り込まず、人に回しました/,
+    result.detail,
   );
   assert.deepEqual(s.issue(63)?.labels, [
     "okloom",
@@ -152,11 +154,11 @@ test("障害の Issue：重大度が high なら合格しても人に回し、�
   assert.equal(comments.length, 1);
   assert.match(comments[0] ?? "", /Private vulnerability reporting/);
   assert.doesNotMatch(comments[0] ?? "", new RegExp(`${secret}|鍵が漏れた|トークン`));
-  assert.doesNotMatch(result.stdout + result.stderr, new RegExp(secret));
+  assert.doesNotMatch(result.stdout + result.stderr, new RegExp(secret), result.detail);
   // #64：重大度は当たったラベルの高い方（high）。合格しても規則に関係なく人に回す
   assert.equal(s.calls().length, 2);
   assert.doesNotMatch(JSON.stringify(s.calls()), new RegExp(secret));
-  assert.match(result.stdout, /承認判定：人に回す（incident_high_severity）/);
+  assert.match(result.stdout, /承認判定：人に回す（incident_high_severity）/, result.detail);
   const summary = JSON.parse(readFileSync(join(runDirOf(result.stdout), "run.json"), "utf8"));
   const { fields: _, ...incident } = summary.incident;
   assert.deepEqual(incident, {
@@ -206,8 +208,12 @@ test("障害の Issue：再現テストを先に作らせ、ないと作業役�
     "incident",
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /1 回目：検証ゲートの「再現テスト」で不合格（reproduction_missing）/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(
+    result.stdout,
+    /1 回目：検証ゲートの「再現テスト」で不合格（reproduction_missing）/,
+    result.detail,
+  );
   assert.equal(s.calls().length, 3);
   const runDir = runDirOf(result.stdout);
   const summary = JSON.parse(readFileSync(join(runDir, "run.json"), "utf8"));
@@ -276,8 +282,8 @@ test("障害の Issue：足りない項目だけを聞いて待ち、権限の�
   );
   // 1 回目の実行：足りない 2 項目だけを聞き、返事待ちの印を付ける
   const first = s.run("--no-merge");
-  assert.equal(first.status, 0, first.stderr);
-  assert.match(first.stdout, /質問 1 回目: 再現手順（中身が空）、環境（中身が空）/);
+  assert.equal(first.status, 0, first.detail);
+  assert.match(first.stdout, /質問 1 回目: 再現手順（中身が空）、環境（中身が空）/, first.detail);
   assert.deepEqual(s.issue(66)?.labels, [...labels, "okloom:waiting-info"]);
   const question = s.issue(66)?.comments?.[0] ?? "";
   assert.match(question, /<!-- okloom:incident-question fields=steps,environment -->/);
@@ -287,8 +293,12 @@ test("障害の Issue：足りない項目だけを聞いて待ち、権限の�
 
   // 2 回目の実行：新しい答えがなければ、何も書かずに待つ
   const second = s.run("--no-merge");
-  assert.equal(second.status, 0, second.stderr);
-  assert.match(second.stdout, /Issue #66 は質問への返事を待っています（新しい答えはありません/);
+  assert.equal(second.status, 0, second.detail);
+  assert.match(
+    second.stdout,
+    /Issue #66 は質問への返事を待っています（新しい答えはありません/,
+    second.detail,
+  );
   assert.equal(s.issue(66)?.comments?.length, 1);
 
   // 答えにしないコメント（権限のない人・bot・権限のない人が書き換えた）と、権限のある人の答え
@@ -306,8 +316,8 @@ test("障害の Issue：足りない項目だけを聞いて待ち、権限の�
   });
   // 3 回目の実行：再現手順は埋まり、残りの環境だけを聞き直す
   const third = s.run("--no-merge");
-  assert.equal(third.status, 0, third.stderr);
-  assert.match(third.stdout, /質問 2 回目: 環境（中身が空）/);
+  assert.equal(third.status, 0, third.detail);
+  assert.match(third.stdout, /質問 2 回目: 環境（中身が空）/, third.detail);
   const reask = s.issue(66)?.comments?.[1] ?? "";
   assert.match(reask, /fields=environment -->/);
   assert.doesNotMatch(reask, /- 再現手順/);
@@ -334,10 +344,11 @@ test("障害の Issue：足りない項目だけを聞いて待ち、権限の�
   });
   // 4 回目の実行：そろったので返事待ちの印を外して障害の流れを続ける
   const fourth = s.run("--no-merge");
-  assert.equal(fourth.status, 0, fourth.stdout + fourth.stderr);
+  assert.equal(fourth.status, 0, fourth.detail);
   assert.match(
     fourth.stdout,
     /Issue #66 は質問への答えで必須項目がそろったので、取り込みます（答えで埋めた項目: 再現手順、環境、答えに使ったコメント 2 件）/,
+    fourth.detail,
   );
   assert.equal(s.calls().length, 2);
   // 権限のない人・bot・権限のない人が書き換えたコメントは、作業役にも評価役にも渡らない
@@ -349,7 +360,7 @@ test("障害の Issue：足りない項目だけを聞いて待ち、権限の�
   );
   assert.ok(!(s.issue(66)?.labels ?? []).includes("okloom:waiting-info"));
   // 答えに使ったコメントが取り込んだ後に変わったので、PR を人に回す
-  assert.match(fourth.stdout, /承認判定：人に回す（issue_edited）/);
+  assert.match(fourth.stdout, /承認判定：人に回す（issue_edited）/, fourth.detail);
   const [pr] = s.state().pullRequests ?? [];
   assert.match(pr?.body ?? "", /答えに使ったコメント（1 件が書き換えられたか消された）/);
 });
@@ -408,7 +419,7 @@ test("障害の Issue：返事を待つ期間か質問の回数の上限を超�
     "incident",
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, result.detail);
   assert.equal(s.calls().length, 0);
   for (const n of [67, 68]) {
     const issue = s.issue(n);
@@ -420,7 +431,7 @@ test("障害の Issue：返事を待つ期間か質問の回数の上限を超�
   }
   assert.match(s.issue(67)?.comments?.at(-1) ?? "", /最後の質問から 14 日たっても/);
   assert.match(s.issue(68)?.comments?.at(-1) ?? "", /質問が上限の 3 回に達しても/);
-  assert.match(result.stdout, /Issue #69 [^\n]*質問 1 回目: 環境（中身が空）/);
+  assert.match(result.stdout, /Issue #69 [^\n]*質問 1 回目: 環境（中身が空）/, result.detail);
   assert.deepEqual(s.issue(69)?.labels, [...labels.slice(0, 3), "okloom:waiting-info"]);
 });
 
@@ -494,8 +505,8 @@ test("障害の Issue：調査キットの情報源から集めて個人情報�
     { LOG_API_TOKEN, OKLOOM_PLUGIN_DIR: pluginDir },
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.stdout + result.stderr);
-  assert.match(result.stdout, /調査キットの情報源 2 件から記録を集めます/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /調査キットの情報源 2 件から記録を集めます/, result.detail);
   const runDir = runDirOf(result.stdout);
   const dir = join(runDir, "investigation");
 

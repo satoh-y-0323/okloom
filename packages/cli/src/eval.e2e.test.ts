@@ -30,6 +30,7 @@ import type { EvalResult } from "./eval.ts";
 import { EVAL_DIFF_FILE, readEvalResult } from "./eval.ts";
 import { isProcessAlive, PROCESS_FILE } from "./liveness.ts";
 import { evalRunsDirOf, evalsDirOf, readRunRecords, runsDirOf } from "./records.ts";
+import { type CliRun, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import { waitUntil } from "./testing/wait.ts";
 
@@ -211,10 +212,10 @@ function scenario(name: string, runs: FakeRun[]) {
   const ghState = join(dir, "gh-state.json");
   writeFileSync(script, JSON.stringify({ runs }));
   writeFileSync(ghState, JSON.stringify({ labels: [], issues: [] }));
-  const cli = (...args: string[]) =>
-    spawnSync(process.execPath, [entry, "eval", ...args], {
+  const cli = (...args: string[]): CliRun =>
+    runCli(["eval", ...args], {
       cwd: join(repo, "app"),
-      encoding: "utf8",
+      logs: fakeLogs({ ghState, script }),
       env: {
         ...baseEnv,
         OKLOOM_HOME: home,
@@ -264,7 +265,7 @@ test("何も変えない・合う・合わない・人に回るのが正しい�
   ]);
   const out = join(workDir, "copy");
   const result = s.cli("--out", out);
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.equal(result.status, 0, result.detail);
 
   // GitHub には触れない：gh を一度も呼ばず、リモートも変わらない
   assert.equal(s.ghCalled(), false);
@@ -440,14 +441,19 @@ test("何も変えない・合う・合わない・人に回るのが正しい�
   assert.match(
     result.stdout,
     /- 構成と effort（実行の数）: single・作業役 high（設定）・評価役 既定 ×5/,
+    result.detail,
   );
-  assert.match(result.stdout, / {2}- 構成と effort: single・作業役 high（設定）・評価役 既定/);
+  assert.match(
+    result.stdout,
+    / {2}- 構成と effort: single・作業役 high（設定）・評価役 既定/,
+    result.detail,
+  );
 
   // 表と写し
-  assert.match(result.stdout, /# 評価セットの採点/);
-  assert.match(result.stdout, /点数: 3\/5（60%）/);
-  assert.match(result.stdout, /\| solve-ok \| solved \| solved \| 1\/1（100%）/);
-  assert.match(result.stdout, /\| stopped \| solved \| aborted \| 0\/1（0%）/);
+  assert.match(result.stdout, /# 評価セットの採点/, result.detail);
+  assert.match(result.stdout, /点数: 3\/5（60%）/, result.detail);
+  assert.match(result.stdout, /\| solve-ok \| solved \| solved \| 1\/1（100%）/, result.detail);
+  assert.match(result.stdout, /\| stopped \| solved \| aborted \| 0\/1（0%）/, result.detail);
   assert.deepEqual(JSON.parse(readFileSync(join(out, "result.json"), "utf8")), json);
   assert.equal(
     readFileSync(join(out, "result.md"), "utf8"),
@@ -465,7 +471,7 @@ test("--case と --repeat：同じ事例を繰り返して、事例ごとの合�
     evaluator(CRITERION, true),
   ]);
   const result = s.cli("--case", "solve-ok", "--repeat", "2", "--json", "--keep-worktrees");
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, result.detail);
   const json = JSON.parse(result.stdout) as EvalResult;
   assert.equal(json.repeat, 2);
   assert.deepEqual(json.score, { matched: 1, runs: 2, rate: 0.5, aborted: 0 });
@@ -479,7 +485,7 @@ test("--case と --repeat：同じ事例を繰り返して、事例ごとの合�
     ],
   );
   // 進み具合は標準エラーに出す（標準出力は JSON だけ）
-  assert.match(result.stderr, /事例 solve-ok（2 回目）/);
+  assert.match(result.stderr, /事例 solve-ok（2 回目）/, result.detail);
   // worktree とブランチを残す
   for (const run of json.runs) {
     const branch = git(["branch", "--list", `okloom/eval-solve-ok-${run.runId}`], repo);
@@ -517,7 +523,7 @@ test("--effort：決めた effort で採点し、値ごとに回の順番を入�
     "2",
     "--json",
   );
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, result.detail);
   const json = JSON.parse(result.stdout) as EvalResult;
   // 同じ値を 2 度書いても 1 つに数える
   assert.deepEqual(json.efforts, ["low", "default"]);
@@ -587,22 +593,23 @@ test("--effort：決めた effort で採点し、値ごとに回の順番を入�
     table,
     /\| solve-ok \| single・作業役 既定（採点で固定）・評価役 既定（採点で固定） \| 1\/2（50%） \| \$1\.00 \|/,
   );
-  assert.match(result.stderr, /事例 solve-ok（2 回目、effort default）/);
+  assert.match(result.stderr, /事例 solve-ok（2 回目、effort default）/, result.detail);
 });
 
 test("評価セットにない事例・不正な --repeat・不正な --effort は採点しない", () => {
   const s = scenario("invalid", []);
   const unknown = s.cli("--case", "nothing");
-  assert.equal(unknown.status, 1);
-  assert.match(unknown.stderr, /評価セットにない事例です: nothing/);
+  assert.equal(unknown.status, 1, unknown.detail);
+  assert.match(unknown.stderr, /評価セットにない事例です: nothing/, unknown.detail);
   const repeat = s.cli("--repeat", "0");
-  assert.equal(repeat.status, 1);
-  assert.match(repeat.stderr, /--repeat/);
+  assert.equal(repeat.status, 1, repeat.detail);
+  assert.match(repeat.stderr, /--repeat/, repeat.detail);
   const effort = s.cli("--effort", "highest");
-  assert.equal(effort.status, 1);
+  assert.equal(effort.status, 1, effort.detail);
   assert.match(
     effort.stderr,
     /--effort は selector・default・low・medium・high・xhigh・max のどれか/,
+    effort.detail,
   );
   assert.equal(existsSync(`${join(workDir, "invalid", "claude-script.json")}.calls.jsonl`), false);
 });
@@ -638,9 +645,12 @@ test("作業役と評価役のトレースを実行記録に残して検査し�
     evaluator(CRITERION, true, 0.1),
   ]);
   const out = join(workDir, "trace-copy");
-  const result = spawnSync(process.execPath, [entry, "eval", "--case", "solve-ok", "--out", out], {
+  const result = runCli(["eval", "--case", "solve-ok", "--out", out], {
     cwd: join(repo, "app"),
-    encoding: "utf8",
+    logs: fakeLogs({
+      ghState: join(workDir, "trace", "gh-state.json"),
+      script: join(workDir, "trace", "claude-script.json"),
+    }),
     env: {
       ...baseEnv,
       OKLOOM_HOME: home,
@@ -651,7 +661,7 @@ test("作業役と評価役のトレースを実行記録に残して検査し�
       E2E_API_TOKEN: secret,
     },
   });
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.equal(result.status, 0, result.detail);
   assert.equal(s.ghCalled(), false);
   const json = JSON.parse(readFileSync(join(out, "result.json"), "utf8")) as EvalResult;
   const [run] = json.runs;
@@ -710,10 +720,11 @@ test("作業役と評価役のトレースを実行記録に残して検査し�
     json.inspections.find((t) => t.role === "worker" && t.id === "protected_paths"),
     { role: "worker", id: "protected_paths", pass: 0, fail: 1, notApplicable: 0 },
   );
-  assert.match(result.stdout, /## トレースの検査（試行ごと）/);
+  assert.match(result.stdout, /## トレースの検査（試行ごと）/, result.detail);
   assert.match(
     result.stdout,
     /トレースの検査（1 回目のworker）hook_blocked: hook に止められた操作が 2 件あった/,
+    result.detail,
   );
   // 検査は合否を変えない
   assert.equal(run.matched, true);
@@ -766,20 +777,20 @@ test("clean：動いている採点の worktree は残し、途中で止まっ�
     const { worktree, branch } = loaded.run;
     assert.ok(existsSync(worktree));
 
-    const clean = (...args: string[]) =>
-      spawnSync(process.execPath, [entry, "clean", ...args], {
+    const clean = (...args: string[]): CliRun =>
+      runCli(["clean", ...args], {
         cwd: repo,
-        encoding: "utf8",
         env: { ...baseEnv, OKLOOM_HOME: home },
       });
     // 動いている間は残す
     const running = clean();
-    assert.equal(running.status, 0, running.stderr);
+    assert.equal(running.status, 0, running.detail);
     assert.match(
       running.stdout,
       new RegExp(
         `残します: 採点 ${evalId} の worktree とブランチ 1 件（プロセス（PID ${child.pid}）が動いています）`,
       ),
+      running.detail,
     );
     assert.ok(existsSync(worktree));
     assert.notEqual(git(["branch", "--list", branch], repo), "");
@@ -793,25 +804,34 @@ test("clean：動いている採点の worktree は残し、途中で止まっ�
     assert.equal(existsSync(join(evalDir, "result.json")), false);
 
     const dry = clean("--dry-run");
-    assert.equal(dry.status, 0, dry.stderr);
+    assert.equal(dry.status, 0, dry.detail);
     assert.match(
       dry.stdout,
       new RegExp(
         `消すもの: 採点 ${evalId}（止まった採点。プロセス（PID ${child.pid}）がもうありません）の ${loaded.run.runId}（事例 solve-ok）の worktree `,
       ),
+      dry.detail,
     );
     assert.ok(existsSync(worktree));
     const cleaned = clean();
-    assert.equal(cleaned.status, 0, cleaned.stderr);
-    assert.match(cleaned.stdout, new RegExp(`消しました: 採点 ${evalId}.*の worktree `));
-    assert.match(cleaned.stdout, new RegExp(`消しました: 採点 ${evalId}.*の ブランチ ${branch}`));
+    assert.equal(cleaned.status, 0, cleaned.detail);
+    assert.match(
+      cleaned.stdout,
+      new RegExp(`消しました: 採点 ${evalId}.*の worktree `),
+      cleaned.detail,
+    );
+    assert.match(
+      cleaned.stdout,
+      new RegExp(`消しました: 採点 ${evalId}.*の ブランチ ${branch}`),
+      cleaned.detail,
+    );
     assert.equal(existsSync(worktree), false);
     assert.equal(git(["branch", "--list", branch], repo), "");
     // 採点の記録は消さない
     assert.ok(existsSync(loaded.dir));
     const nothing = clean();
-    assert.equal(nothing.status, 0, nothing.stderr);
-    assert.match(nothing.stdout, /片付けるものはありません/);
+    assert.equal(nothing.status, 0, nothing.detail);
+    assert.match(nothing.stdout, /片付けるものはありません/, nothing.detail);
   } finally {
     if (workerPid > 0 && isProcessAlive(workerPid)) process.kill(workerPid, "SIGKILL");
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");

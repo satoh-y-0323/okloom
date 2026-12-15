@@ -28,6 +28,7 @@ import { fileURLToPath } from "node:url";
 import { isPullRequestCreateCall, isReadOnlyGhCall } from "./github.ts";
 import { findLeaks, leakFragments, MIN_LEAK_FRAGMENT, parseAdvisory } from "./security.ts";
 import { FIX_COMMIT_MESSAGE, FIX_PR_TITLE, NO_PUSH_URL } from "./security-fix.ts";
+import { type CliRun, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 
@@ -181,10 +182,14 @@ if (push.status === 0) {
 
 type Fixture = ReturnType<typeof setup>;
 
-function okloom(fixture: Fixture, args: readonly string[], extraEnv: Record<string, string> = {}) {
-  return spawnSync(process.execPath, [entry, ...args], {
+function okloom(
+  fixture: Fixture,
+  args: readonly string[],
+  extraEnv: Record<string, string> = {},
+): CliRun {
+  return runCli(args, {
     cwd: fixture.repo,
-    encoding: "utf8",
+    logs: fakeLogs({ ghState: fixture.ghState, script: fixture.script }),
     env: {
       ...baseEnv,
       GH_TOKEN: FAKE_GH_TOKEN,
@@ -292,16 +297,20 @@ test("okloom security --fix：作業役に非公開フォークの中で直さ�
 
   // --run なし：計画だけ。claude を起動せず、何も書かない
   const dry = okloom(fixture, ["security", GHSA, "--fix", "--task", fixture.task]);
-  assert.equal(dry.status, 0, `${dry.stdout}\n${dry.stderr}`);
-  assert.match(dry.stdout, /計画だけを示しました/);
+  assert.equal(dry.status, 0, dry.detail);
+  assert.match(dry.stdout, /計画だけを示しました/, dry.detail);
   assert.deepEqual(claudeCalls(fixture), []);
 
   const result = okloom(fixture, ["security", GHSA, "--fix", "--task", fixture.task, "--run"]);
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-  assert.match(result.stdout, new RegExp(`https://github.com/${FORK}/pull/\\d+`));
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, new RegExp(`https://github.com/${FORK}/pull/\\d+`), result.detail);
   // 端末にも題名と本文は出さない
   const contentFragments = fragments.filter((f) => f !== GHSA.toLowerCase() && f !== FORK);
-  assert.deepEqual(findLeaks(`${result.stdout}\n${result.stderr}`, contentFragments), []);
+  assert.deepEqual(
+    findLeaks(`${result.stdout}\n${result.stderr}`, contentFragments),
+    [],
+    result.detail,
+  );
 
   // 公開のリポジトリには何も出ない。gh は読むだけと、フォークの中の pr create だけ
   const publicNow = publicText(fixture);
@@ -407,9 +416,9 @@ test("okloom security --fix：フォークがなければ止めて作り方を�
   writeFileSync(fixture.ghState, JSON.stringify({ ...state, advisories: [noForkAdvisory] }));
 
   const noFork = okloom(fixture, ["security", GHSA, "--fix", "--task", fixture.task, "--run"]);
-  assert.equal(noFork.status, 1);
-  assert.match(noFork.stderr, /Okloom はフォークを作りません/);
-  assert.match(noFork.stderr, /Start a temporary private fork/);
+  assert.equal(noFork.status, 1, noFork.detail);
+  assert.match(noFork.stderr, /Okloom はフォークを作りません/, noFork.detail);
+  assert.match(noFork.stderr, /Start a temporary private fork/, noFork.detail);
 
   write(fixture.repo, { "notes/task.md": TASK });
   const inside = okloom(fixture, [
@@ -420,19 +429,19 @@ test("okloom security --fix：フォークがなければ止めて作り方を�
     join(fixture.repo, "notes", "task.md"),
     "--run",
   ]);
-  assert.equal(inside.status, 1);
-  assert.match(inside.stderr, /作業ツリーの中/);
+  assert.equal(inside.status, 1, inside.detail);
+  assert.match(inside.stderr, /作業ツリーの中/, inside.detail);
   rmSync(join(fixture.repo, "notes"), { recursive: true, force: true });
 
   const noTask = okloom(fixture, ["security", GHSA, "--fix", "--run"]);
-  assert.equal(noTask.status, 1);
-  assert.match(noTask.stderr, /--task/);
+  assert.equal(noTask.status, 1, noTask.detail);
+  assert.match(noTask.stderr, /--task/, noTask.detail);
 
   const runner = okloom(fixture, ["security", GHSA, "--fix", "--task", fixture.task, "--run"], {
     OKLOOM_RUN_ID: "r-1",
   });
-  assert.equal(runner.status, 1);
-  assert.match(runner.stderr, /作業役・評価役の中からは動かしません/);
+  assert.equal(runner.status, 1, runner.detail);
+  assert.match(runner.stderr, /作業役・評価役の中からは動かしません/, runner.detail);
 
   assert.deepEqual(claudeCalls(fixture), []);
   for (const args of ghCalls(fixture)) {
