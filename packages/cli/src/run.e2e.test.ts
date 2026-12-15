@@ -496,7 +496,7 @@ test("origin の既定のブランチが見つからなければ、--base を求
   assert.equal(result.status, 1, result.detail);
   assert.match(
     result.stderr,
-    /origin の既定のブランチがわかりません: refs\/remotes\/origin\/HEAD がなく、git ls-remote でも gh repo view でもわかりませんでした[\s\S]*--base でベースのブランチを指定する/,
+    /origin の既定のブランチがわかりません: refs\/remotes\/origin\/HEAD がなく、git ls-remote でも置き場所（gh・glab）でもわかりませんでした[\s\S]*--base でベースのブランチを指定する/,
     result.detail,
   );
 });

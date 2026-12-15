@@ -6,7 +6,7 @@
  *
  * 1. 手元の `refs/remotes/origin/HEAD`（clone したリポジトリにはある。ネットワークを使わない）
  * 2. `git ls-remote --symref origin HEAD`（`git init` から push したリポジトリには 1 がない。git だけで origin に聞く）
- * 3. `gh repo view --json defaultBranchRef`（2 で origin の HEAD が読めないとき。GitHub に聞く）
+ * 3. 置き場所の既定のブランチ（2 で origin の HEAD が読めないとき。GitHub は `gh repo view`、GitLab は `glab api` で聞く）
  *
  * origin がなければ探さない。見つけた方法を表示に使い、見つからないときだけ `--base` を求める。
  */
@@ -90,14 +90,22 @@ export function resolveBaseBranch(top: string, options: BaseBranchOptions = {}):
     };
   }
   try {
-    const branch = openForge({ cwd: top, repo: options.repo, env }).defaultBranch();
-    return { ok: true, branch, source: "GitHub のリポジトリの設定から（gh repo view）" };
+    const forge = openForge({ cwd: top, repo: options.repo, env });
+    const branch = forge.defaultBranch();
+    return {
+      ok: true,
+      branch,
+      source:
+        forge.kind === "gitlab"
+          ? "GitLab のプロジェクトの設定から（glab api）"
+          : "GitHub のリポジトリの設定から（gh repo view）",
+    };
   } catch (error) {
     // gh の失敗は 1 行目だけを示す（起動できないときの出力は長い）
     const message = (error instanceof Error ? error.message : String(error)).split("\n")[0];
     return {
       ok: false,
-      reason: `refs/remotes/${REMOTE}/HEAD がなく、git ls-remote でも gh repo view でもわかりませんでした（${message?.trim()}）`,
+      reason: `refs/remotes/${REMOTE}/HEAD がなく、git ls-remote でも置き場所（gh・glab）でもわかりませんでした（${message?.trim()}）`,
     };
   }
 }

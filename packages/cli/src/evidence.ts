@@ -52,6 +52,7 @@ import {
 import { inspectRepository } from "./readiness.ts";
 import { newRunId } from "./run.ts";
 import { GHSA_ID_PATTERN, parseAdvisory, securityDirOf, startedInsideRunner } from "./security.ts";
+import { securityForgeRefusal } from "./security-forge.ts";
 
 /** 置き場所（okloom/security/<GHSA ID>/）の下の、写しを置くディレクトリの名前 */
 export const EVIDENCE_DIR = "evidence";
@@ -468,6 +469,12 @@ export async function securityPreserveCommand(
   const info = inspectRepository(options.root);
   if (!info.ok) {
     say(info.reason);
+    return 1;
+  }
+  // GitLab のプロジェクトでは、設定も読まずに理由を示して止まる（security-forge.ts）
+  const refusal = securityForgeRefusal(info.top, env);
+  if (refusal !== null) {
+    say(refusal);
     return 1;
   }
   let config: OkloomConfig;

@@ -27,14 +27,9 @@ import {
   type CiExpectation,
   type CiProgress,
   ciProgress,
-  EXTERNAL_CI_FILES,
-  externalCiFiles,
   formatCiExpectation,
   judgeCiExpectation,
   type RequiredChecksRead,
-  readWorkflowTrigger,
-  skipCiMarker,
-  WORKFLOWS_DIR,
 } from "./ci-expectation.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
@@ -350,27 +345,25 @@ function readCiExpectation(options: AutoMergeOptions, commit: string): CiExpecta
     if (!(error instanceof ForgeError)) throw error;
     required = { ok: false, error: error.message };
   }
-  const paths = [WORKFLOWS_DIR, ...EXTERNAL_CI_FILES.map((entry) => entry.replace(/\/$/, ""))];
+  // CI の定義の読み方は置き場所ごと（GitHub Actions・GitLab CI。ci-expectation.ts の CiDefinitions）
+  const definitions = ci.definitions;
   const files = git(
-    ["ls-tree", "-r", "-z", "--name-only", commit, "--", ...paths],
+    ["ls-tree", "-r", "-z", "--name-only", commit, "--", ...definitions.paths()],
     options.worktree,
   )
     .split("\0")
     .filter((file) => file !== "");
-  const workflows = files
-    .filter((file) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file))
-    .map((file) =>
-      readWorkflowTrigger(
-        file,
-        git(["show", `${commit}:${file}`], options.worktree),
-        options.baseBranch,
-      ),
-    );
+  const workflows = definitions.triggers(
+    files,
+    (file) => git(["show", `${commit}:${file}`], options.worktree),
+    options.baseBranch,
+  );
   return judgeCiExpectation({
     required,
     workflows,
-    externalCi: externalCiFiles(files),
-    skipCi: skipCiMarker(git(["log", "-1", "--format=%B", commit], options.worktree)),
+    externalCi: definitions.externalCi(files),
+    skipCi: definitions.skipCi(git(["log", "-1", "--format=%B", commit], options.worktree)),
+    definitions,
   });
 }
 

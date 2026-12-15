@@ -11,7 +11,7 @@
  * - 本文は標準入力で渡す（コマンドラインの長さの上限とクォートの違いを避ける）
  */
 import { spawnSync } from "node:child_process";
-import type { WorkflowRun } from "./ci-expectation.ts";
+import { type CiDefinitions, GITHUB_ACTIONS, type WorkflowRun } from "./ci-expectation.ts";
 import {
   type Forge,
   type ForgeCi,
@@ -115,9 +115,12 @@ export function isNotLaunchable(error: Error): boolean {
 }
 
 export class GitHub implements Forge, ForgeCi {
+  readonly kind = "github";
   readonly #options: GitHubOptions;
   /** CI を待つ材料（必須チェックと GitHub Actions のワークフローの実行）は、いつも持つ */
   readonly ci: ForgeCi = this;
+  /** CI の定義は GitHub Actions の .github/workflows を読む */
+  readonly definitions: CiDefinitions = GITHUB_ACTIONS;
 
   constructor(options: GitHubOptions) {
     this.#options = options;

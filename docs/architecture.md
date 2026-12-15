@@ -229,10 +229,10 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 
 ### Issue と PR の置き場所の口（M7 #229）
 
-Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベースブランチの既定を読み書きする処理は、置き場所（いまは GitHub）に依らない 1 つの口 `Forge`（`packages/cli/src/forge.ts`）を通す。M7 でお試しモード（手元のファイル）と GitLab を足すときに、呼ぶ側を変えずに実装を足すため。決めたことと理由は `docs/decisions.md`「M7 #229」。
+Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベースブランチの既定を読み書きする処理は、置き場所（GitHub・GitLab・お試しモードの手元のファイル）に依らない 1 つの口 `Forge`（`packages/cli/src/forge.ts`）を通す。M7 でお試しモード（手元のファイル）と GitLab を足すときに、呼ぶ側を変えずに実装を足すため。決めたことと理由は `docs/decisions.md`「M7 #229」。
 
-- **開き方**：呼ぶ側は `open-forge.ts` の `openForge` で開いた `Forge` だけを使い、置き場所の実装を直接作らない。置き場所の種類は `kind` で選ぶ：既定の `github`（`github.ts` の `GitHub`。`gh` を起動するのは Okloom でここだけ）と、お試しモードの `local`（`local-forge.ts` の `LocalForge`。次の節）。GitLab を足すときも、ここに種類を足す
-- **失敗**：どの操作も `ForgeError` を投げる。GitHub の失敗 `GitHubError` はこれを継ぐので、呼ぶ側は `ForgeError` で受ける
+- **開き方**：呼ぶ側は `open-forge.ts` の `openForge` で開いた `Forge` だけを使い、置き場所の実装を直接作らない。置き場所の種類は `kind` で選ぶ：`github`（`github.ts` の `GitHub`。`gh` を起動するのは Okloom でここだけ）・`gitlab`（`gitlab.ts` の `GitLab`。`glab` を起動するのは Okloom でここだけ。「GitLab」の節）・お試しモードの `local`（`local-forge.ts` の `LocalForge`。次の節）。`kind` を渡さなければリポジトリから決める（`detectForge`）：git の設定 `okloom.forge`（`github`・`gitlab`。クローンごとの設定で、コミットされない）、なければ origin の URL のホストが gitlab.com なら GitLab、ほかは GitHub
+- **失敗**：どの操作も `ForgeError` を投げる。GitHub の失敗 `GitHubError`・GitLab の失敗 `GitLabError` はこれを継ぐので、呼ぶ側は `ForgeError` で受ける
 - **指し方**：Issue は番号、PR は URL の文字列で指す
 - **口の操作**
 
@@ -241,10 +241,11 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
   | リポジトリ | `defaultBranch`（既定のブランチ）・`permissionOf`（ユーザーの権限：admin・write・read・none）・`ensureLabels`（Okloom のラベル `OKLOOM_LABELS` を作る） |
   | Issue | `listOpenIssues`（ラベルがすべて付いた開いている Issue）・`issueContent`（題名・本文と書き手）・`issueComments`（コメントと書き手）・`labelEvents`（ラベルを付けた出来事）・`issueState`・`issueLabels`・`editLabels`・`comment`・`closeIssue`・`createIssue` |
   | PR | `listOpenPullRequestHeads`・`createPullRequest`・`viewPullRequest`（自動マージが読む状態）・`pullRequestTimeline`（指標）・`pullRequestReviewed`（見落とし）・`pullRequestActivities`（監査ログ。読めない PR だけを `ForgeError` にする）・`addPullRequestLabels`・`commentPullRequest`・`mergePullRequest`（squash。判定した head でなければ断る） |
-  | 任意の機能 `ci` | `requiredStatusChecks`（ベースブランチの必須チェック）・`workflowRuns`（コミットに付いた CI の実行）。自動マージが CI を待つ材料（`ci-expectation.ts`）。持たない置き場所では、自動マージは CI が来ないものとして待たない。GitHub の実装はいつも持つ |
+  | 任意の機能 `ci` | `requiredStatusChecks`（ベースブランチの必須チェック）・`workflowRuns`（コミットに付いた CI の実行）・`definitions`（head のコミットの CI の定義の読み方。GitHub Actions は `.github/workflows`、GitLab CI は `.gitlab-ci.yml`。`ci-expectation.ts` の `CiDefinitions`）。自動マージが CI を待つ材料（`ci-expectation.ts`）。持たない置き場所では、自動マージは CI が来ないものとして待たない。GitHub と GitLab の実装はいつも持つ |
+  | 任意の機能（ほか） | `kind`（置き場所の種類。監査ログの人の `kind` に使う）・`isUserName`（ユーザー名の形。なければ GitHub のログイン名の形。`trust.ts` の `userNameCheck`） |
 
-- **共通の言葉**：状態の言葉は GitHub の言葉をそのまま共通の言葉にする（PR の `state` の OPEN・CLOSED・MERGED、`mergeStateStatus` の CLEAN・BEHIND・DIRTY・BLOCKED・UNKNOWN など、`reviewDecision`、レビューの状態、PR の操作の種類 `MergedEvent` など、書き手の `type` の User・Bot）。ほかの置き場所の実装は、この言葉に写して返す。実行記録と監査ログに残す値（停止の合図の `source: "github"`、監査ログの人の `kind: "github"`）も変えない
-- **口の外に残すもの**：GitHub だけの機能（セキュリティアドバイザリー `securityAdvisory`・一時的な非公開フォーク `repositoryInfo`・`nameWithOwner`・フォークの中の PR の作成、読むだけの gh に絞る守り `readOnly`・`allowPullRequestCreate`）は口に入れない。`okloom security` の処理（`security.ts`・`security-fix.ts`・`evidence.ts`）だけが `github.ts` の `GitHub` を直接使う。GitHub のセキュリティアドバイザリーそのものの流れ（13 章）で、GitLab では別の仕組み（機密の Issue など）になり、お試しモードには無い。守りは「公開の場所に書かない」を gh の引数で決定論に守るもので、置き場所ごとに形が違う
+- **共通の言葉**：状態の言葉は GitHub の言葉をそのまま共通の言葉にする（PR の `state` の OPEN・CLOSED・MERGED、`mergeStateStatus` の CLEAN・BEHIND・DIRTY・BLOCKED・UNKNOWN など、`reviewDecision`、レビューの状態、PR の操作の種類 `MergedEvent` など、書き手の `type` の User・Bot）。ほかの置き場所の実装は、この言葉に写して返す（GitLab の写し方は「GitLab」の節）。実行記録に残す値（停止の合図の `source: "github"`）も変えない。監査ログの人の `kind` は、GitHub は `github`、GitLab は `gitlab`
+- **口の外に残すもの**：GitHub だけの機能（セキュリティアドバイザリー `securityAdvisory`・一時的な非公開フォーク `repositoryInfo`・`nameWithOwner`・フォークの中の PR の作成、読むだけの gh に絞る守り `readOnly`・`allowPullRequestCreate`）は口に入れない。`okloom security` の処理（`security.ts`・`security-fix.ts`・`evidence.ts`）だけが `github.ts` の `GitHub` を直接使う。GitHub のセキュリティアドバイザリーそのものの流れ（13 章）で、GitLab では別の仕組み（機密の Issue など）になり、お試しモードには無い。GitLab のプロジェクトでは、何も読まずに理由を示して止まる（`security-forge.ts`。「GitLab」の節）。守りは「公開の場所に書かない」を gh の引数で決定論に守るもので、置き場所ごとに形が違う
 - **検証ゲートとの関係**：検証ゲート（`gate.ts`）は `gh` を呼ばず、置き場所を読み書きしない（証拠の一覧を PR の本文に載せる文を作るだけで、PR を作るのは `run.ts` が口で行う）
 
 ### お試しモード（M7 #230）
@@ -256,8 +257,23 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
 - **状態**：Okloom の印（取り込み中・人に回した・隔離・返事待ち）・Okloom のコメント・手元の PR は、git の共通ディレクトリの下の `okloom/local/<プロジェクト>/state.json` に置く。人に回した・返事待ち・隔離の印は、inbox のファイルの中身が印を付けたときから変わると外れる（GitHub で人がラベルを外すのに当たる）。緊急停止はファイルの合図（`okloom/STOP`）だけが効く
 - **報告**：PR の本文と人に回すコメント（見出しの不足・不合格の理由・障害の質問など）を、`<プロジェクト>/.okloom/outbox/<番号>.md` に時刻つきで追記する。ファイルの頭に、GitHub の言葉（PR・ラベルを外す）の手元での読み替えを書く。障害の Issue の質問への答えは、inbox のファイルに項目を書き足してもらう（コメントの仕組みは持たない）
 - **手元の PR**：合格したコミットを指す手元のブランチ `okloom/issue-<番号>-<実行 ID>`。URL は報告のファイルの `file:` の URL に `#pr-<連番>` を付けたもの。記録したコミットがベースのブランチに取り込まれていればマージ済み、ブランチが残っていれば開いている（その Issue を取り込み直さない）、消えていれば閉じた、として読む。自動マージはしない（`mergePullRequest` は断る）。CI を待つ機能 `ci` は持たない。監査ログの同期・`okloom metrics`・`okloom misses`・`okloom incident-cases` は、手元の PR（`file:` の URL）を置き場所に聞かない
-- **ベースとリモート**：ベースのブランチとコミットを決め、合格したコミットを置く処理は、口の外の小さな部品 `repo-remote.ts` の `RepoRemote` にまとめる。`originRemote`（GitHub。後の GitLab も同じ）は `base-branch.ts` の順でベースのブランチを探し、origin から fetch した先頭をベースのコミットにし、合格したコミットを push する。`localRemote` は `--base` か利用者のチェックアウトのいまのブランチをベースにし、fetch せずに手元のブランチの先頭を使い、合格したコミットは手元のブランチに残すだけで push しない
+- **ベースとリモート**：ベースのブランチとコミットを決め、合格したコミットを置く処理は、口の外の小さな部品 `repo-remote.ts` の `RepoRemote` にまとめる。`originRemote`（GitHub と GitLab）は `base-branch.ts` の順でベースのブランチを探し、origin から fetch した先頭をベースのコミットにし、合格したコミットを push する。`localRemote` は `--base` か利用者のチェックアウトのいまのブランチをベースにし、fetch せずに手元のブランチの先頭を使い、合格したコミットは手元のブランチに残すだけで push しない
 - **GitHub の運用に移る**：設定（`.okloom/config.json`）と実行記録はそのまま使える。リポジトリを GitHub に push し、まだ片付いていない inbox のファイルを同じ見出しの Issue にして `issueLabels` のラベルを付け、`--local` を外す。inbox を Issue に写すコマンドはまだない
+
+### GitLab（M7 #231）
+
+他社で多い GitLab（gitlab.com と自前の GitLab）のプロジェクトでも、Issue の取り込みからマージリクエスト（MR）の作成・パイプラインを待つ・自動マージまでを、GitHub と同じ検証と安全対策で動かす。置き場所の口の実装 `gitlab.ts` の `GitLab` を足しただけで、呼ぶ側（`run.ts`・`merge.ts` など）は変えていない。ベース・fetch・push は GitHub と同じ origin の扱い（`repo-remote.ts` の `originRemote`）を使う。決めたことと理由は `docs/decisions.md`「M7 #231」。
+
+- **選び方**：git の設定 `okloom.forge gitlab`（自前の GitLab）か、origin の URL のホストが gitlab.com なら GitLab。すべてのコマンド（`run`・`retry`・`stop`・`resume`・`audit`・`metrics`・`misses`・`rules`・`incident-cases`・`init --project-layer`）が同じように選ぶ
+- **呼び方**：利用者の `glab`（GitLab CLI）の `glab api` で、GitLab の REST API と GraphQL を呼ぶ。glab の表示（版で変わる）には頼らず、API の JSON だけを読む。書き込みの本文は JSON にして標準入力で渡す。認証は glab に任せ（`glab auth login`、自前の GitLab は `--hostname`）、Okloom はトークンを持たない。ホストとプロジェクトのパス（`group/sub/project`）は origin の URL（https・ssh・scp の形）から決め、`--hostname` と `projects/<URL エンコードしたパス>` で渡す。`--repo` で `group/sub/project` を指定できる。起動するコマンドは環境変数 `OKLOOM_GLAB`、なければ `glab`
+- **書き込み権限**：プロジェクトの役割（継いだメンバーと招待されたグループを含む `members/all`）を写す。Maintainer・Owner を admin、Developer を write、Reporter・Planner・Guest を read、メンバーでない人を none とし、`trust.ts` の規則（write 以上だけを受け付ける）をそのまま通す。bot（プロジェクトやグループのアクセストークンの bot）と止められたユーザーは none。ユーザー名の形は GitLab のもの（`.`・`_` を使える）で確かめる
+- **書き換えた人**：Issue の本文と題名を変えると GitLab が残すシステムノート（GraphQL の `systemNoteMetadata.action` が `description`・`task`・`title`）の書き手を、本文・題名を書き換えた人にする。コメントは最後に書き換えた人（`lastEditedBy`）。GitLab ではコメントを書き換えられるのは書いた人と Maintainer 以上だけなので、最後の 1 人で GitHub と同じ強さになる。ノートが多すぎて読み切れなければ（500 件）受け付けない
+- **状態の写し方**：MR を PR として扱い、番号はプロジェクトの中の番号（iid）。`opened`・`closed`・`merged` を OPEN・CLOSED・MERGED に。マージできるか（`detailed_merge_status`）は、`mergeable` → CLEAN、`need_rebase` → BEHIND、`conflict`・`broken_status` → DIRTY、`not_approved`・`discussions_not_resolved` → BLOCKED と REVIEW_REQUIRED（人に回す）、`requested_changes` → BLOCKED と CHANGES_REQUESTED（人に回す）、`checking` など → UNKNOWN（待つ）、`draft` → DRAFT、ほか（`ci_must_pass`・`ci_still_running` など）→ BLOCKED（待つ）。マージは `sha`（判定したコミット。違えば GitLab が断る）と `squash` で、元のブランチは消さない。squash とマージのコミットのメッセージは、MR の題名と本文（検証の記録のトレーラー）にする
+- **パイプラインを待つ**：head のコミットのパイプラインを 1 つのチェック「GitLab のパイプライン」にする。「来るはず」（M7 #244）の材料は、プロジェクトの「パイプラインが成功しないとマージできない」（`only_allow_merge_if_pipeline_succeeds`。GitHub の必須チェックに当たる）と、head のコミットの CI の定義（プロジェクトの `ci_config_path`、既定 `.gitlab-ci.yml`）。前者が有効か、定義があって `rules`・`only`・`except`・`workflow`・`include`・`trigger`・`when` のどれもなければ expected。定義に条件があるか、別のプロジェクトの定義なら unknown（現れるまで待ち、現れなければ時間の上限で人に回す）。どちらもなければ none。コミットのメッセージの `[skip ci]`・`[ci skip]` も unknown。push と MR のパイプラインの両方を、この MR の CI として数える
+- **監査ログ**：MR の状態の出来事（merged・closed・reopened）・ラベルの出来事・承認と取り消し（システムノートの `approved`・`unapproved`）を、PR の操作（`MergedEvent`・`LabeledEvent`・`PullRequestReview` など）に写す。人の `kind` は `gitlab`
+- **障害の Issue**：Issue フォームはないが、同じ見出し（`### 起きたこと` など）で本文を書けば同じに動く。質問と再開は、Developer 以上が書いたノートの見出しの下だけを答えとして取り込む
+- **セキュリティ事案の流れは動かない**：`okloom security`（下書き・`--fix`・`--preserve`）は、GitHub のセキュリティアドバイザリー（アドバイザリーの ID で読める非公開の報告）と、修正だけを置く一時的な非公開フォークが前提（13 章）。GitLab にはそれに当たるものがない（機密の Issue と機密の MR は、同じプロジェクトの中の別の仕組み）ので、GitLab のプロジェクトでは何も読まずに理由を示して止まる（`security-forge.ts`）。GitLab では、機密の Issue と MR で人が対応する。`--verify-evidence` は手元の写しだけを読むので動く
+- **確かめ方**：偽の glab（`testing/fake-glab.ts`。`OKLOOM_GLAB`・`OKLOOM_FAKE_GLAB_STATE`）の E2E（`run-gitlab.e2e.test.ts`）で、取り込み・合格してパイプラインを待って自動マージ・人に回す・取り込んだ後の書き換えで人に回す・障害の Issue の質問と再開・`okloom security` が止まることを確かめる。本物の GitLab での試しは #239 の通し試験でする
 
 ## 8. テストの品質ルール（既定のルールパック）
 
@@ -427,6 +443,7 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
 
 情報漏洩・不正アクセス・脆弱性の悪用などのセキュリティ事案は、障害（11 章）とは別の流れにする。公開の Issue・PR・コメント・コミットに中身を書くこと自体が漏えいになり、報告は外の人（攻撃者を含む）が書き、急ぐのは直すことより人の判断（鍵の失効・影響の範囲・証拠の保全・告知）だから。決めたことと理由は `docs/decisions.md`「M6 #205」「M6 #218」「M6 #219」。
 
+- **置き場所**：GitHub だけ。GitLab のプロジェクトでは `okloom security` は何も読まずに理由を示して止まる（7 章「GitLab」）
 - **受け付けの入り口**：GitHub のセキュリティアドバイザリーだけ（Private vulnerability reporting で届いた報告と、人が作った下書き）。メールなどほかの窓口で届いたものは、人がアドバイザリーの下書きに写す。セキュリティのラベルが付いた公開の Issue は、これまでどおり作業役も調査キットも動かさずに、決まった文で非公開の報告へ案内する（11 章）
 - **起動**：人が `okloom security <GHSA ID> --run` で明示して起動したときだけ動く（`packages/cli/src/security.ts`）。`okloom run` の無人の取り込みからは動かず、作業役・評価役の中（`OKLOOM_RUN_ID`・`OKLOOM_EVALUATOR_RUN_ID` がある）からの起動は断る。下書きを作るのはアドバイザリーの状態が `triage` か `draft` のときだけ
 - **中身を書いてよい場所**：アドバイザリーの下書きと、その一時的な非公開フォークと、手元の置き場所（`<git の共通ディレクトリ>/okloom/security/<GHSA ID>/<実行 ID>/`。git の管理外で、実行記録の `okloom/runs` とも分ける）だけ。手順の下書きは手元にだけ書き、GitHub には何も書かない。直す段（`--fix`）が GitHub に書くのは、非公開フォークへの push と、フォークの中の PR の 2 つだけ

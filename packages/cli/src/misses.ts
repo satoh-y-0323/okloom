@@ -53,7 +53,7 @@ import { type RunRecord, readRunRecords, runsDirOf } from "./records.ts";
 import { listFiles, readTextFile } from "./rule-checks.ts";
 import { RULES_FILE } from "./rule-sorting.ts";
 import { stamp } from "./rules.ts";
-import { isLogin, type Permission, TRUSTED_PERMISSIONS } from "./trust.ts";
+import { type Permission, TRUSTED_PERMISSIONS, userNameCheck } from "./trust.ts";
 
 const REMOTE = "origin";
 const TOOLS = ["Read", "Grep", "Glob"];
@@ -186,8 +186,9 @@ export function collectCandidates(input: {
     latest.set(run.pullRequest, run);
   }
   const permissions = new Map<string, Permission>();
+  const isName = userNameCheck(input.forge);
   const trusted = (login: string): boolean => {
-    if (!isLogin(login)) return false;
+    if (!isName(login)) return false;
     if (!permissions.has(login)) permissions.set(login, input.forge.permissionOf(login));
     return TRUSTED_PERMISSIONS.has(permissions.get(login) ?? "none");
   };
