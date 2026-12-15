@@ -83,6 +83,14 @@ export type Project = {
    * 前の版の stack.json にはないので、読むときはないものを空とみなす
    */
   readonly desktop: readonly Item[];
+  /**
+   * スマホの印（docs/decisions.md「M7 #235」）：スマホのアプリの枠組みと E2E の道具（react-native・expo・flutter・
+   * android（ネイティブ）・ios（ネイティブ）・xtool・capacitor・nativescript・maui・kotlin-multiplatform・maestro・
+   * detox・appium など）。依存と、プロジェクトの下のファイル（AndroidManifest.xml・Xcode のプロジェクト・
+   * Flutter の pubspec.yaml と android/・ios/ など）から見つける。前の版の stack.json にはないので、読むときは
+   * ないものを空とみなす
+   */
+  readonly mobile: readonly Item[];
   readonly workspaces: readonly string[];
   readonly unsupported: readonly string[];
 };
@@ -234,6 +242,7 @@ function readProject(value: unknown, path: string): Project {
     databases: readItems(value.databases, `${path}.databases`),
     cloud: value.cloud === undefined ? [] : readItems(value.cloud, `${path}.cloud`),
     desktop: value.desktop === undefined ? [] : readItems(value.desktop, `${path}.desktop`),
+    mobile: value.mobile === undefined ? [] : readItems(value.mobile, `${path}.mobile`),
     workspaces: readStrings(value.workspaces ?? [], `${path}.workspaces`),
     unsupported: readStrings(value.unsupported ?? [], `${path}.unsupported`),
   };
@@ -378,6 +387,9 @@ export function flatten(projects: readonly Project[]): Fact[] {
     }
     for (const item of project.desktop) {
       facts.push(...itemFacts(`${at} のデスクトップ`, item));
+    }
+    for (const item of project.mobile) {
+      facts.push(...itemFacts(`${at} のスマホ`, item));
     }
   }
   return facts;

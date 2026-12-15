@@ -48,6 +48,10 @@ export type Mode = (typeof MODES)[number];
  * stopHook・preToolUseHook：作業役の hook（preToolUseHook は評価役の秘密らしいファイルの読み取りの判定にも効く。
  * M5 #179）。設定・未コミット・保護されたパスの確かめ（ゲートの前の段）と setup は選べず、常に enforce。
  */
+/** スマホの E2E を動かす OS（設定の e2e.platforms のキー。docs/decisions.md「M7 #235」） */
+export const MOBILE_PLATFORMS = ["android", "ios"] as const;
+export type MobilePlatform = (typeof MOBILE_PLATFORMS)[number];
+
 export const MODE_TARGETS = ["check", "e2e", "evaluator", "stopHook", "preToolUseHook"] as const;
 export type ModeTarget = (typeof MODE_TARGETS)[number];
 export type VerificationModes = { readonly [K in ModeTarget]: Mode };
@@ -104,6 +108,15 @@ export type OkloomConfig = {
      * Issue の求める変化かを判定する。protectedPaths より優先する。書かなければ空（decisions.md「M4 #88」）
      */
     readonly tests: readonly string[];
+    /**
+     * スマホの E2E の、OS ごとのコマンド（docs/decisions.md「M7 #235」）。検証ゲートは、この機械で動かせる OS
+     * （packages/cli/src/mobile-platforms.ts の判定）のコマンドだけを commands の後に動かし、動かせない OS は
+     * 「未確認」として記録して、合格しても人に回す。iOS のシミュレーターは macOS だけで動く。各コマンドは、
+     * エミュレーター・シミュレーターの起動から終了までを自分で行う。書かなければ空
+     */
+    readonly platforms: Readonly<
+      Partial<Record<MobilePlatform, { readonly commands: readonly string[] }>>
+    >;
   };
   /**
    * E2E 以外のテスト（単体テストなど）の置き場所（形は protectedPaths と同じで、ワイルドカード `*`・`**` も書ける。
@@ -558,6 +571,7 @@ function commandsOf(
   at: string,
   extraKeys: readonly string[],
   problems: string[],
+  options: { readonly nonEmpty: boolean } = { nonEmpty: true },
 ): { readonly commands: string[]; readonly fields: Record<string, unknown> } {
   if (!isRecord(value)) {
     problems.push(`${at}: 必須です（{ "commands": [...] } の形）`);
@@ -566,9 +580,33 @@ function commandsOf(
   problems.push(...unknownKeys(value, ["commands", ...extraKeys], `${at}.`));
   const commands = stringList(value.commands, `${at}.commands`, problems, {
     required: true,
-    nonEmpty: true,
+    nonEmpty: options.nonEmpty,
   });
   return { commands, fields: value };
+}
+
+/** e2e.platforms（OS ごとの E2E のコマンド）を読む。書かなければ空 */
+function platformsOf(
+  value: unknown,
+  problems: string[],
+): Partial<Record<MobilePlatform, { readonly commands: string[] }>> {
+  if (value === undefined) return {};
+  if (!isRecord(value)) {
+    problems.push(
+      `e2e.platforms: { "android": { "commands": [...] }, "ios": { "commands": [...] } } の形にしてください`,
+    );
+    return {};
+  }
+  const result: Partial<Record<MobilePlatform, { readonly commands: string[] }>> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (!(MOBILE_PLATFORMS as readonly string[]).includes(key)) {
+      problems.push(`e2e.platforms.${key}: ${MOBILE_PLATFORMS.join("・")} のどれかにしてください`);
+      continue;
+    }
+    const { commands } = commandsOf(entry, `e2e.platforms.${key}`, [], problems);
+    result[key as MobilePlatform] = { commands };
+  }
+  return result;
 }
 
 /** JSON.parse した値を検証し、既定値を埋めた設定を返す。不正なら、理由をすべて返す。 */
@@ -584,7 +622,18 @@ export function validateConfig(value: unknown): ValidationResult {
   }
   const setup = stringList(value.setup, "setup", problems, { required: false, nonEmpty: false });
   const check = commandsOf(value.check, "check", [], problems);
-  const e2e = commandsOf(value.e2e, "e2e", ["evidence", "tests"], problems);
+  const platforms = isRecord(value.e2e) ? platformsOf(value.e2e.platforms, problems) : {};
+  const byPlatform = Object.keys(platforms).length > 0;
+  // OS ごとのコマンドがあれば、どの OS でも動かす commands は書かなくても空でもよい
+  const e2e = commandsOf(
+    byPlatform && isRecord(value.e2e) && value.e2e.commands === undefined
+      ? { ...value.e2e, commands: [] }
+      : value.e2e,
+    "e2e",
+    ["evidence", "tests", "platforms"],
+    problems,
+    { nonEmpty: !byPlatform },
+  );
   const evidence = pathList(e2e.fields.evidence, "e2e.evidence", problems, {
     required: true,
     nonEmpty: true,
@@ -652,7 +701,7 @@ export function validateConfig(value: unknown): ValidationResult {
       version: 1,
       setup,
       check: { commands: check.commands },
-      e2e: { commands: e2e.commands, evidence, tests },
+      e2e: { commands: e2e.commands, evidence, tests, platforms },
       tests: unitTests,
       protectedPaths: [
         ...ALWAYS_PROTECTED_PATHS.filter((path) => !protectedPaths.includes(path)),

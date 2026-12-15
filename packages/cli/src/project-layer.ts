@@ -188,6 +188,63 @@ export const DESKTOP_PERSPECTIVES: readonly Perspective[] = [
   },
 ];
 
+/**
+ * スマホのアプリの汎用の観点（docs/decisions.md「M7 #235」）。verify の種類に mobile が入るとき、SKILL.md に
+ * 決定論で書く。アプリに固有の観点は claude の下書き
+ */
+export const MOBILE_PERSPECTIVES: readonly Perspective[] = [
+  {
+    target: "起動と最初の画面",
+    check:
+      "ビルドした本物のアプリをエミュレーター（Android）・シミュレーター（iOS）に入れて起動し、最初の画面が出て操作できるようになるのを、時間ではなく画面の要素が現れることで待ってから操作する。毎回まっさらなアプリのデータで始める（入れ直すか、データを消す）",
+  },
+  {
+    target: "エミュレーター・シミュレーターの起動と片付け",
+    check:
+      "E2E のコマンドが、エミュレーター・シミュレーターの起動から起動の完了を状態（Android は sys.boot_completed、iOS は simctl bootstatus）で待つところ、終わった後の停止までを受け持つ。落ちても止め、プロセスと作った端末を残さない",
+  },
+  {
+    target: "画面の操作",
+    check:
+      "利用者と同じように、タップ・入力・スクロール・戻る操作で画面を動かし、表示と状態（保存したデータ・送ったリクエスト）を確かめる。要素は表示の文言ではなく、変わりにくい識別子（アクセシビリティの ID など）で探す",
+  },
+  {
+    target: "権限の許可と拒否",
+    check:
+      "通知・位置・カメラなどの権限を、許可したときと拒否したときの両方で確かめる。拒否されても落ちず、理由と次にできることを示す。権限は E2E の道具でアプリの起動のときに決め（Maestro の launchApp の permissions など）、OS のダイアログの文言に頼らない",
+  },
+  {
+    target: "回転",
+    check:
+      "縦向きと横向きを切り替えても、入力中の値と選んだものが消えず、横向きの配置（2 列の表示など）に変わる。切り替えた後も操作できる",
+  },
+  {
+    target: "通信が切れたとき",
+    check:
+      "相手のサーバーに届かない・遅い・エラーを返すときに、落ちずにオフラインであることを示し、手元のデータを失わない。つながり直したら、送れなかったものを 1 回だけ送り直す。通信の切断は、E2E が手元のサーバーを止めるか、エラーを返すようにして作る",
+  },
+  {
+    target: "バックグラウンドと復帰",
+    check:
+      "ホームに戻して再び開いても、状態が残る。アプリを終了して起動し直しても、保存したデータが残る",
+  },
+  {
+    target: "OS ごとの違いと動かせない OS",
+    check:
+      "Android と iOS の両方で同じ流れを確かめる。iOS のシミュレーターは macOS でだけ、Android のエミュレーターはハードウェアの仮想化があるときだけ動く。動かせない OS は Okloom が未確認として人に回すので、E2E の中で黙って飛ばさない",
+  },
+  {
+    target: "証拠",
+    check:
+      "操作の区切りごとのスクリーンショット（PNG）と、操作の記録（E2E の道具の出力）と、テストの結果（JUnit XML など）を OS ごとに証拠の置き場所に残す。秘密の値は写さない",
+  },
+  {
+    target: "ストアと実機に触れない",
+    check:
+      "ストアへの提出・テスターへの配布・OTA の更新・実機への署名とインストールはしない（Okloom の hook とゲートが止める）。E2E はエミュレーター・シミュレーターだけで動かす",
+  },
+];
+
 /** API のフレームワーク（依存の名前は stack-detect.ts の表の名前） */
 const API_FRAMEWORKS = new Set([
   "express",
@@ -770,6 +827,16 @@ export function renderVerifySkill(
           "",
         ]
       : []),
+    ...(draft.verify.kinds.includes("mobile")
+      ? [
+          "## スマホのアプリで確かめること",
+          "",
+          "どのスマホのアプリにも当てはまる観点（Okloom が決まった文で書く）。上の観点と重なるものは、上を優先する。",
+          "",
+          ...MOBILE_PERSPECTIVES.map((p) => `- **${p.target}**：${p.check}`),
+          "",
+        ]
+      : []),
   ];
   return lines.join("\n");
 }
@@ -832,6 +899,14 @@ function materialsSummary(materials: ProjectMaterials): string {
   if (desktop.length > 0) {
     lines.push(
       `デスクトップの印: ${desktop.map((d) => `${d.name}（${[...new Set(d.evidence.map((e) => e.file))].join("・")}）`).join("、")}（verify.kinds に desktop を入れるかは、実装を読んで決める。画面のない Linux では xvfb-run の中で動かす）`,
+      "",
+    );
+  }
+  // スマホの印（M7 #235）。種類を決めるのは claude の下書きで、これはその材料
+  const mobile = materials.project.mobile;
+  if (mobile.length > 0) {
+    lines.push(
+      `スマホの印: ${mobile.map((m) => `${m.name}（${[...new Set(m.evidence.map((e) => e.file))].join("・")}）`).join("、")}（verify.kinds に mobile を入れるかは、実装を読んで決める。iOS のシミュレーターは macOS でだけ動き、E2E は OS ごとに設定の e2e.platforms に書く）`,
       "",
     );
   }

@@ -10,6 +10,7 @@ import {
   DESKTOP_PERSPECTIVES,
   formatLayerPullRequestBody,
   type LayerMaterials,
+  MOBILE_PERSPECTIVES,
   normalizeMapPath,
   type ProjectDraft,
   type ProjectMaterials,
@@ -57,6 +58,7 @@ const project: Project = {
   databases: [],
   cloud: [],
   desktop: [],
+  mobile: [],
   workspaces: [],
   unsupported: [],
 };
@@ -707,4 +709,55 @@ test("PR の中身で動かした check の結果をまとめ、通らなけれ�
   assert.doesNotMatch(skipped, /\[!WARNING\]/);
   assert.match(skipped, /#### プロジェクト `web`：動かしていない（\.okloom\/config\.json がない/);
   assert.doesNotMatch(skipped, /整形のコマンドが見つからなかった/);
+});
+
+test("verify の種類に mobile が入るときだけ、スマホの汎用の観点を決まった文で書き、スマホの印を材料に入れる（M7 #235）", () => {
+  assert.deepEqual(
+    MOBILE_PERSPECTIVES.map((p) => p.target),
+    [
+      "起動と最初の画面",
+      "エミュレーター・シミュレーターの起動と片付け",
+      "画面の操作",
+      "権限の許可と拒否",
+      "回転",
+      "通信が切れたとき",
+      "バックグラウンドと復帰",
+      "OS ごとの違いと動かせない OS",
+      "証拠",
+      "ストアと実機に触れない",
+    ],
+  );
+  assert.doesNotMatch(
+    renderVerifySkill(materials, draft, "2026-12-16"),
+    /スマホのアプリで確かめること/,
+  );
+  const mobile = renderVerifySkill(
+    materials,
+    { ...draft, verify: { ...draft.verify, kinds: ["mobile"] } },
+    "2026-12-16",
+  );
+  assert.deepEqual(checkSkillFile(mobile, "verify"), []);
+  for (const p of MOBILE_PERSPECTIVES)
+    assert.ok(mobile.includes(`- **${p.target}**：${p.check}`), p.target);
+
+  const mobileLayer: LayerMaterials = {
+    ...layer,
+    projects: [
+      {
+        ...materials,
+        project: {
+          ...project,
+          mobile: [
+            {
+              name: "flutter",
+              version: { status: "unknown" },
+              evidence: [{ file: "pubspec.yaml", detail: "flutter（android・ios）" }],
+            },
+          ],
+        },
+      },
+    ],
+  };
+  assert.match(buildLayerPrompt(mobileLayer), /スマホの印: flutter（pubspec\.yaml）（/);
+  assert.doesNotMatch(buildLayerPrompt(layer), /スマホの印/);
 });

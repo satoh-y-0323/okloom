@@ -11,6 +11,9 @@
  * 動かすとき（`CLAUDE_CODE_USE_BEDROCK` など）は、claude に渡す環境だけそのクラウドの分を残す（残さないと claude が
  * 起動できない）。その場合も、hook とゲートの字句の判定は効き、検証ゲートのコマンドからは取り除く。
  *
+ * スマホのアプリのストアへの提出と配布の認証情報（Expo・fastlane・App Store Connect・Google Play・App Center）も
+ * 同じく除く（M7 #235）。
+ *
  * 限り：Cloudflare の wrangler がログインで手元に保存する認証情報は、置き場所を OS をまたいで環境変数で動かせない
  * ので、ここでは守れない（`CLOUDFLARE_API_TOKEN` などの環境変数だけを除く）。wrangler の本番の操作は 1 層目で止める。
  */
@@ -59,6 +62,23 @@ export const CLOUD_CREDENTIAL_ENV: Readonly<Record<string, Cloud>> = {
   CF_API_TOKEN: "cloudflare",
   CF_API_KEY: "cloudflare",
   PULUMI_ACCESS_TOKEN: "other",
+  // スマホのアプリのストアと配布（M7 #235）。fastlane の名前付きのレーンや npm の scripts の中の提出は字句で
+  // 見えないので、提出と署名に要る認証情報を渡さない
+  EXPO_TOKEN: "other",
+  FASTLANE_PASSWORD: "other",
+  FASTLANE_SESSION: "other",
+  FASTLANE_APPLE_APPLICATION_SPECIFIC_PASSWORD: "other",
+  APP_STORE_CONNECT_API_KEY: "other",
+  APP_STORE_CONNECT_API_KEY_PATH: "other",
+  APP_STORE_CONNECT_API_KEY_CONTENT: "other",
+  APP_STORE_CONNECT_API_KEY_KEY: "other",
+  SPACESHIP_CONNECT_API_KEY_PATH: "other",
+  MATCH_PASSWORD: "other",
+  MATCH_GIT_BASIC_AUTHORIZATION: "other",
+  SUPPLY_JSON_KEY: "other",
+  SUPPLY_JSON_KEY_DATA: "other",
+  GOOGLE_PLAY_JSON_KEY: "other",
+  APPCENTER_ACCESS_TOKEN: "other",
 };
 
 /** 名前の頭で取り除く環境変数（Terraform のホストごとのトークン） */

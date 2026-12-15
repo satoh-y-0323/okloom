@@ -29,11 +29,14 @@ import {
   DEFAULT_MAX_FAILURES,
   DEFAULT_PROFILE,
   type IncidentSeverity,
+  MOBILE_PLATFORMS,
+  type MobilePlatform,
   type ProcessProfile,
   validateConfig,
 } from "./config.ts";
 import { type EvalSet, evalSetProblems } from "./eval-set.ts";
 import { executeCommand } from "./gate.ts";
+import { platformAvailability } from "./mobile-platforms.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import type { Project } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
@@ -78,6 +81,11 @@ export type CommandResult = Candidate & {
   readonly evidence: readonly string[];
   /** 動かさなかった理由など。なければ null */
   readonly reason: string | null;
+  /**
+   * スマホの OS ごとの E2E で、この機械ではその OS を動かせないので動かさなかったときの理由（M7 #235）。
+   * 動かしたか、OS ごとの E2E でなければ書かない
+   */
+  readonly unverifiedPlatform?: string;
 };
 
 export const GAP_KINDS = [
@@ -90,6 +98,7 @@ export const GAP_KINDS = [
   "e2e-missing",
   "e2e-not-passing",
   "e2e-no-evidence",
+  "e2e-platform-unverified",
   "eval-set-missing",
   "eval-set-invalid",
   "tests-missing",
@@ -130,6 +139,8 @@ export type DraftConfig = {
      * 仕様の変化に合わせてここを変えられ、評価役が判定する（decisions.md「M4 #88」）。M4 #88 より前の報告にはない
      */
     readonly tests?: readonly string[];
+    /** スマホの OS ごとの E2E（M7 #235）。なければ書かない */
+    readonly platforms?: Partial<Record<MobilePlatform, { readonly commands: readonly string[] }>>;
   };
   /**
    * 単体テストなどの置き場所（test-paths.ts で見つけたもの）。見つからなければ書かない（設定の既定値の空と同じ）。
@@ -311,7 +322,20 @@ export type RunOptions = {
   readonly progress: Progress;
   /** 追跡しているファイル（証拠から除く）。既定は git ls-files */
   readonly tracked?: (dir: string) => ReadonlySet<string>;
+  /**
+   * スマホの OS を、この機械で動かせるか（動かせれば null、動かせなければ理由。M7 #235）。既定は
+   * mobile-platforms.ts の判定（環境変数 OKLOOM_MOBILE_PLATFORMS があればそれ）
+   */
+  readonly platformReason?: (platform: MobilePlatform) => string | null;
 };
+
+/** 既定の、スマホの OS を動かせるかの判定 */
+function defaultPlatformReason(platform: MobilePlatform): string | null {
+  const { unverified } = platformAvailability({
+    e2e: { commands: [], evidence: [], tests: [], platforms: { [platform]: { commands: ["-"] } } },
+  });
+  return unverified[0]?.reason ?? null;
+}
 
 function seconds(ms: number): string {
   return `${(ms / 1000).toFixed(1)} 秒`;
@@ -342,10 +366,27 @@ export async function runProject(
 ): Promise<CommandResult[]> {
   const state = new Map<
     Candidate,
-    { outcomes: Outcome[]; attempts: Attempt[]; evidence: string[]; reason: string | null }
+    {
+      outcomes: Outcome[];
+      attempts: Attempt[];
+      evidence: string[];
+      reason: string | null;
+      unverifiedPlatform?: string;
+    }
   >();
+  const platformReason = options.platformReason ?? defaultPlatformReason;
+  const reasons = new Map<MobilePlatform, string | null>();
   for (const candidate of project.candidates) {
     state.set(candidate, { outcomes: [], attempts: [], evidence: [], reason: null });
+    if (candidate.platform === undefined) continue;
+    if (!reasons.has(candidate.platform))
+      reasons.set(candidate.platform, platformReason(candidate.platform));
+    const unavailable = reasons.get(candidate.platform) ?? null;
+    const entry = state.get(candidate);
+    if (unavailable !== null && entry !== undefined) {
+      entry.reason = `この機械では ${candidate.platform} の E2E を動かせない: ${unavailable}`;
+      entry.unverifiedPlatform = unavailable;
+    }
   }
   const once = async (candidate: Candidate, label: string): Promise<Outcome> => {
     options.progress(`  ${label} ${candidate.command} …`);
@@ -379,7 +420,12 @@ export async function runProject(
     for (let round = 1; round <= options.runs; round++) {
       for (const candidate of repeated) {
         const entry = state.get(candidate);
-        if (entry === undefined || entry.outcomes[0] === "missing") continue;
+        if (
+          entry === undefined ||
+          entry.outcomes[0] === "missing" ||
+          entry.unverifiedPlatform !== undefined
+        )
+          continue;
         const label = `${candidate.stage}（${round}/${options.runs} 回目）`;
         if (candidate.stage === "e2e" && round === 1) {
           const before = snapshot(projectAbs);
@@ -405,6 +451,9 @@ export async function runProject(
       attempts: entry.attempts,
       evidence: entry.evidence,
       reason: entry.reason,
+      ...(entry.unverifiedPlatform === undefined
+        ? {}
+        : { unverifiedPlatform: entry.unverifiedPlatform }),
     };
   });
 }
@@ -525,12 +574,21 @@ export function assessProject(
     });
   }
   const e2ePassing = passing("e2e");
+  // この機械で動かせない OS の E2E（M7 #235）。設定の案の e2e.platforms には入れ、確かめていないことを示す
+  const unverifiedE2e = e2e.filter((r) => r.unverifiedPlatform !== undefined);
+  if (unverifiedE2e.length > 0) {
+    gaps.push({
+      kind: "e2e-platform-unverified",
+      message: `この機械で動かせない OS の E2E を確かめていない（${unverifiedE2e.map((r) => `${r.command}: ${r.unverifiedPlatform}`).join("、")}）。設定の案の e2e.platforms には入れ、okloom run はその OS を未確認として人に回す`,
+      commands: unverifiedE2e.map((r) => r.command),
+    });
+  }
   if (e2e.length === 0) {
     gaps.push({ kind: "e2e-missing", message: "E2E のコマンドが見つからない", commands: [] });
   } else if (e2ePassing.length === 0) {
     gaps.push({
       kind: "e2e-not-passing",
-      message: `通る E2E がない（${e2e.map((r) => `${r.command}: ${verdictLabel(r.verdict)}`).join("、")}）`,
+      message: `通る E2E がない（${e2e.map((r) => `${r.command}: ${r.unverifiedPlatform === undefined ? verdictLabel(r.verdict) : "この機械で動かせない OS"}`).join("、")}）`,
       commands: e2e.map((r) => r.command),
     });
   }
@@ -573,8 +631,9 @@ export function assessProject(
     setup: passing("setup").map((r) => r.command),
     check: { commands: passing("check").map((r) => r.command) },
     e2e: {
-      commands: e2ePassing.map((r) => r.command),
+      commands: e2ePassing.filter((r) => r.platform === undefined).map((r) => r.command),
       evidence,
+      ...platformsDraft([...e2ePassing, ...unverifiedE2e]),
       // E2E のテストのディレクトリがなければ書かない（設定の既定値の空と同じ）
       ...(e2eTests.length === 0 ? {} : { tests: e2eTests }),
     },
@@ -609,6 +668,21 @@ export function assessProject(
     config,
     configProblems,
   };
+}
+
+/**
+ * 設定の案の e2e.platforms（M7 #235）。通った OS ごとの E2E と、この機械で動かせず確かめていない OS の E2E を
+ * OS ごとにまとめる。1 つもなければ書かない
+ */
+function platformsDraft(results: readonly CommandResult[]): {
+  platforms?: Partial<Record<MobilePlatform, { commands: string[] }>>;
+} {
+  const platforms: Partial<Record<MobilePlatform, { commands: string[] }>> = {};
+  for (const platform of MOBILE_PLATFORMS) {
+    const commands = results.filter((r) => r.platform === platform).map((r) => r.command);
+    if (commands.length > 0) platforms[platform] = { commands };
+  }
+  return Object.keys(platforms).length === 0 ? {} : { platforms };
 }
 
 /** 一時的な worktree。dir はリポジトリのルートに当たるディレクトリ、rootInRepo は init をかけたディレクトリの位置 */

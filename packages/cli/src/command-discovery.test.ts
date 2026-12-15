@@ -6,6 +6,7 @@ import {
   discoverCommands,
   discoverProject,
   parseWorkflow,
+  platformOfCommand,
   readmeCommands,
 } from "./command-discovery.ts";
 import type { Project, Stack, StackFile, Value } from "./stack.ts";
@@ -36,7 +37,16 @@ function stack(ecosystem: "node" | "python", pm: string | null, tools: string[] 
 }
 
 function project(path: string, stacks: Stack[]): Project {
-  return { path, stacks, databases: [], cloud: [], desktop: [], workspaces: [], unsupported: [] };
+  return {
+    path,
+    stacks,
+    databases: [],
+    cloud: [],
+    desktop: [],
+    mobile: [],
+    workspaces: [],
+    unsupported: [],
+  };
 }
 
 test("classify：コマンドの文と名前から受け持つものを決める", () => {
@@ -388,4 +398,25 @@ test("README だけのとき：依存のインストールは 1 つにし、E2E 
       ],
     ],
   );
+});
+
+test("スマホの道具のコマンドを見分ける（M7 #235）", () => {
+  assert.deepEqual(classify("flutter pub get"), ["install"]);
+  assert.deepEqual(classify("flutter analyze"), ["lint"]);
+  assert.deepEqual(classify("flutter test"), ["test"]);
+  assert.deepEqual(classify("flutter test integration_test"), ["e2e"]);
+  assert.deepEqual(classify("maestro test .maestro --format junit"), ["e2e"]);
+  assert.deepEqual(classify("npx detox test -c android.emu.debug"), ["e2e"]);
+  assert.deepEqual(classify("dart format --output=none --set-exit-if-changed ."), ["format"]);
+  assert.equal(classify("dart format ."), "rewrites");
+  // ストアへの提出は候補にしない
+  assert.deepEqual(classify("bundle exec fastlane deliver"), []);
+});
+
+test("スマホのプロジェクトの E2E は、コマンドの語の android・ios で OS を見分ける（M7 #235）", () => {
+  assert.equal(platformOfCommand("dart run tool/e2e.dart android"), "android");
+  assert.equal(platformOfCommand("maestro test --platform=ios .maestro"), "ios");
+  assert.equal(platformOfCommand("npx detox test -c ios.sim.debug"), null, "語の一部は見ない");
+  assert.equal(platformOfCommand("dart run tool/e2e.dart android ios"), null);
+  assert.equal(platformOfCommand("npm run e2e"), null);
 });

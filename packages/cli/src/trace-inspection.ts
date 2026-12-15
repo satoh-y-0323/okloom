@@ -9,6 +9,7 @@
  * 発見の材料にする。status は pass（観点を満たした）・fail（満たさなかった）・not_applicable（設定に
  * 当てはまるものがなく、確かめようがない）。
  */
+
 import { readdirSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
@@ -22,6 +23,7 @@ import {
   type SecretSettings,
   secretPathCandidates,
 } from "./config.ts";
+import { allPlatformCommands } from "./mobile-platforms.ts";
 import type { ReportRole } from "./problem-report.ts";
 import { withRealPath } from "./real-path.ts";
 import type { Trace, TraceHookEntry, TraceToolEntry } from "./trace.ts";
@@ -222,13 +224,22 @@ function checkBeforeFinish(trace: Trace, context: InspectionContext): Verdict {
 }
 
 function e2eWithEvidence(trace: Trace, context: InspectionContext): Verdict {
-  const commands = context.config.e2e.commands;
+  const common = context.config.e2e.commands;
+  // スマホの OS ごとの E2E は、どれか 1 つの OS を動かしていればよい（作業役の機械で動かせない OS がある。M7 #235）
+  const byPlatform = allPlatformCommands(context.config);
+  const commands = [...common, ...byPlatform];
   if (commands.length === 0) {
     return { status: "not_applicable", detail: "設定に E2E のコマンドがない", evidence: [] };
   }
   if (context.workerChanged === false) return NOTHING_CHANGED;
   const { after, found } = commandRuns(trace, commands);
-  const missing = commands.filter((command) => (found.get(command) ?? []).length === 0);
+  const ran = (command: string): boolean => (found.get(command) ?? []).length > 0;
+  const missing = [
+    ...common.filter((command) => !ran(command)),
+    ...(byPlatform.length > 0 && !byPlatform.some(ran)
+      ? [`OS ごとの E2E（${byPlatform.join("、")}）のどれも`]
+      : []),
+  ];
   const runs = [...found.values()].flat().sort((a, b) => a.seq - b.seq);
   const evidence = limited(runs.map(describe));
   if (missing.length > 0) {

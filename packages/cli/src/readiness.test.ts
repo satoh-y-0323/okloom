@@ -203,6 +203,7 @@ const nodeProject: Project = {
   databases: [],
   cloud: [],
   desktop: [],
+  mobile: [],
   workspaces: [],
   unsupported: [],
 };
@@ -530,4 +531,63 @@ test("inspectRepository：別の書き方のパス（リンク・Windows の短�
     assert.equal(info.rootInRepo, expected, root);
     assert.equal(info.uncommittedChanges, false);
   }
+});
+
+test("runProject と assessProject：この機械で動かせない OS の E2E は動かさず、設定の案の e2e.platforms に入れる（M7 #235）", async () => {
+  const calls: string[] = [];
+  const execute: Executor = async (command) => {
+    calls.push(command);
+    if (command.endsWith("android")) write(workDir, "mobile-out/android/shot.png");
+    return attempt(0);
+  };
+  const android = {
+    ...candidate("e2e", "dart run tool/e2e.dart android", ["e2e"]),
+    platform: "android" as const,
+  };
+  const ios = {
+    ...candidate("e2e", "dart run tool/e2e.dart ios", ["e2e"]),
+    platform: "ios" as const,
+  };
+  const check = candidate("check", "flutter test", ["test"]);
+  const found: ProjectCommands = {
+    path: ".",
+    candidates: [check, android, ios],
+    excluded: [],
+    notes: [],
+  };
+  const results = await runProject(found, workDir, {
+    runs: 1,
+    timeoutMs: 1000,
+    execute,
+    progress: quiet,
+    tracked: noTracked,
+    platformReason: (p) => (p === "ios" ? "iOS のシミュレーターは macOS でだけ動きます" : null),
+  });
+  assert.deepEqual(calls, ["flutter test", "dart run tool/e2e.dart android"]);
+  assert.deepEqual(
+    results.map((r) => [r.command, r.verdict, r.unverifiedPlatform ?? null]),
+    [
+      ["flutter test", "pass", null],
+      ["dart run tool/e2e.dart android", "pass", null],
+      ["dart run tool/e2e.dart ios", "skipped", "iOS のシミュレーターは macOS でだけ動きます"],
+    ],
+  );
+  const report = assessProject(
+    { ...nodeProject, path: "." },
+    found,
+    results,
+    { files: [], read: () => null },
+    noEvalSet,
+  );
+  assert.ok(report.gaps.some((g) => g.kind === "e2e-platform-unverified"));
+  assert.equal(report.criteria.e2ePasses, true);
+  assert.deepEqual(report.config.e2e.commands, []);
+  assert.deepEqual(report.config.e2e.platforms, {
+    android: { commands: ["dart run tool/e2e.dart android"] },
+    ios: { commands: ["dart run tool/e2e.dart ios"] },
+  });
+  assert.ok(
+    !report.configProblems.some((p) => p.includes("e2e")),
+    report.configProblems.join("\n"),
+  );
 });

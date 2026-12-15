@@ -435,6 +435,7 @@ test("okloom run の注意点：ベースのコミットの確定した stack.js
         databases: [],
         cloud: [],
         desktop: [],
+        mobile: [],
         workspaces: [],
         unsupported: [],
       },

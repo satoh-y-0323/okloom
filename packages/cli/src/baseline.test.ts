@@ -234,6 +234,21 @@ describe("サンプルアプリの記録の対象と入力", () => {
     assert.match(detected.ok ? "" : detected.reason, /デスクトップアプリ（qt）/);
   });
 
+  test("スマホのアプリは、scripts.start があっても記録の対象にしない（M7 #235）", () => {
+    const files: Record<string, string> = {
+      "package.json": JSON.stringify({
+        scripts: { start: "react-native start" },
+        dependencies: { "react-native": "0.80.0" },
+      }),
+    };
+    const view = { files: Object.keys(files), read: (f: string) => files[f] ?? null };
+    const project = detectStacks(view).projects[0];
+    assert.ok(project !== undefined);
+    const detected = detectTarget(view, project);
+    assert.equal(detected.ok, false);
+    assert.match(detected.ok ? "" : detected.reason, /スマホのアプリ（react-native）/);
+  });
+
   test("入口もサーバーもなければ、理由を返す", () => {
     const view = { files: ["package.json"], read: () => '{"name":"x"}' };
     const project = detectStacks(view).projects[0];

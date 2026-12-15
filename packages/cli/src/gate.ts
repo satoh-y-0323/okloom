@@ -73,6 +73,7 @@ import {
   isEvidencePath,
   isProtectedPath,
   isTestPath,
+  type MobilePlatform,
   type Mode,
   matchesAnyProtectedPattern,
   type OkloomConfig,
@@ -86,6 +87,13 @@ import {
   summarizeHar,
 } from "./http-evidence.ts";
 import { KILL_GRACE_MS, signalPids, waitForExit } from "./leftover-processes.ts";
+import {
+  allPlatformCommands,
+  PLATFORM_LABELS,
+  platformAvailability,
+  platformCommands,
+  type UnverifiedPlatform,
+} from "./mobile-platforms.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 
@@ -365,6 +373,15 @@ type GateResultBase = {
   readonly e2eRetry: E2eRetry | null;
   /** 再現テストの段を動かしたなら、その結果。動かしていなければ（障害の Issue でない・前の段で落ちた）null */
   readonly reproduction: Reproduction | null;
+  /**
+   * スマホの E2E の OS ごとの結果（docs/decisions.md「M7 #235」）。verified はこの機械で E2E を動かした OS、
+   * unverified は設定にあるがこの機械で動かせず動かしていない OS（合格しても人に回す）。設定の e2e.platforms が
+   * なければ（設定を読めなかったときも）null
+   */
+  readonly mobilePlatforms: {
+    readonly verified: readonly MobilePlatform[];
+    readonly unverified: readonly UnverifiedPlatform[];
+  } | null;
 };
 
 export type GateResult =
@@ -660,6 +677,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   let modes: GateModes = { check: "enforce", e2e: "enforce" };
   let e2eRetry: E2eRetry | null = null;
   let reproduction: Reproduction | null = null;
+  let mobilePlatforms: GateResultBase["mobilePlatforms"] = null;
 
   const finish = (failure: GateFailure | null): GateResult => {
     const finishedAt = new Date();
@@ -681,6 +699,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       e2eTestChanges,
       e2eRetry,
       reproduction,
+      mobilePlatforms,
     };
     const result: GateResult =
       failure === null ? { ...base, ok: true, failure: null } : { ...base, ok: false, failure };
@@ -727,11 +746,15 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     );
   }
   // 本番に触れるコマンド（デプロイと本番のリソースの書き換え）は、設定に書いてあっても動かさない（M7 #233）
-  const production = [...config.setup, ...config.check.commands, ...config.e2e.commands].flatMap(
-    (command) =>
-      productionCommandsIn(command, config.production.deny).map(
-        (hit) => `${command}（${hit.command}: ${hit.rule}）`,
-      ),
+  const production = [
+    ...config.setup,
+    ...config.check.commands,
+    ...config.e2e.commands,
+    ...allPlatformCommands(config),
+  ].flatMap((command) =>
+    productionCommandsIn(command, config.production.deny).map(
+      (hit) => `${command}（${hit.command}: ${hit.rule}）`,
+    ),
   );
   if (production.length > 0) {
     return fail(
@@ -741,6 +764,11 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     );
   }
   passedStages.push("config");
+  // スマホの E2E は、この機械で動かせる OS のものだけを動かす。動かせない OS は未確認として残す（M7 #235）
+  const platforms = platformAvailability(config, { env });
+  if (Object.keys(config.e2e.platforms).length > 0)
+    mobilePlatforms = { verified: platforms.available, unverified: platforms.unverified };
+  const e2eCommands = [...config.e2e.commands, ...platformCommands(config, platforms.available)];
 
   // 2. コミットされていない変更（ignore されたファイルと、証拠の置き場所の中の管理外のファイルは数えない）
   const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir);
@@ -828,7 +856,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   const stages: readonly [CommandStage, readonly string[]][] = [
     ["setup", config.setup],
     ["check", config.check.commands],
-    ["e2e", config.e2e.commands],
+    ["e2e", e2eCommands],
   ];
   mkdirSync(join(outDir, "logs"), { recursive: true });
   /**
@@ -912,7 +940,8 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   };
   for (const [stage, list] of stages) {
     const mode = modeOf(stage);
-    if (mode === "off") {
+    // OS ごとの E2E しかなく、この機械で動かせる OS がないときは、E2E を動かさない（未確認として人に回す）
+    if (mode === "off" || (stage === "e2e" && list.length === 0)) {
       skippedStages.push(stage);
       continue;
     }
@@ -954,7 +983,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   }
 
   // 7. 証拠（e2e のモードに従う）
-  if (modes.e2e === "off") {
+  if (modes.e2e === "off" || e2eCommands.length === 0) {
     skippedStages.push("evidence");
   } else if (evidence.length === 0) {
     const missing: GateFailure = {
@@ -1233,6 +1262,15 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
       lines.push(`- ${STAGE_LABELS[o.stage]}（${o.kind}）：${cell(o.reason)}`);
     }
     lines.push("");
+  }
+  if (result.mobilePlatforms !== null) {
+    const { verified, unverified } = result.mobilePlatforms;
+    lines.push(
+      `**スマホの E2E の OS**：動かした OS ${verified.length === 0 ? "なし" : verified.map((p) => PLATFORM_LABELS[p]).join("・")}${unverified.length === 0 ? "" : "。この機械で動かせず確かめていない OS があるので、合格しても人に回します"}`,
+      "",
+      ...unverified.map((u) => `- ${PLATFORM_LABELS[u.platform]}（未確認）：${cell(u.reason)}`),
+      ...(unverified.length === 0 ? [] : [""]),
+    );
   }
   if (result.baselineChanges.length > 0) {
     lines.push(

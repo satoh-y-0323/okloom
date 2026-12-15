@@ -14,6 +14,7 @@
  * ファイルを書き換えるコマンド（`--write`・`--fix` など）は check に入れず、外した理由を残す。
  * ここではコマンドを動かさない。動かして確かめるのは readiness.ts。
  */
+import { MOBILE_PLATFORMS, type MobilePlatform } from "./config.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import type { Ecosystem, Evidence, Item, Project, StackFile, Value } from "./stack.ts";
 import { STACK_FILE } from "./stack.ts";
@@ -55,7 +56,19 @@ export type Candidate = {
   readonly sources: readonly Source[];
   /** 見つけたコマンドから変えたところ（E2E の証拠を出させるオプションを足した、など）。なければ null */
   readonly note: string | null;
+  /**
+   * スマホの E2E のうち、1 つの OS だけのもの（コマンドの語に android か ios の片方だけがある。M7 #235）。
+   * 設定の案では e2e.platforms に入れ、この機械で動かせない OS のものは動かさない。それ以外は書かない
+   */
+  readonly platform?: MobilePlatform;
 };
+
+/** スマホのプロジェクトの E2E のコマンドが、どの OS のものか。語に android か ios の片方だけがあれば、その OS */
+export function platformOfCommand(command: string): MobilePlatform | null {
+  const words = command.toLowerCase().split(/[\s=:/,]+/);
+  const found = MOBILE_PLATFORMS.filter((p) => words.includes(p));
+  return found.length === 1 ? (found[0] ?? null) : null;
+}
 
 export type Excluded = {
   readonly command: string;
@@ -101,6 +114,10 @@ const KNOWN_RUNNERS = new Set([
   "playwright",
   "python",
   "python3",
+  "flutter",
+  "dart",
+  "maestro",
+  "detox",
 ]);
 
 /** npm の scripts のうち、アプリを起動して動き続けるもの */
@@ -120,6 +137,10 @@ function rewrites(command: string): boolean {
   if (/(^|\s)--(write|fix|apply|fix-only)(\s|=|$)/.test(command)) return true;
   if (/(^|\s)-w(\s|$)/.test(command) && /\b(prettier|biome)\b/.test(command)) return true;
   // フォーマッタを確認のオプションなしで動かすと、ファイルを直す
+  // dart format は --set-exit-if-changed と --output=none のときだけ確かめるだけ（M7 #235）
+  if (/\bdart\s+format\b/.test(command)) {
+    return !(/--set-exit-if-changed/.test(command) && /--output[=\s]none\b/.test(command));
+  }
   if (/\b(ruff\s+format|black|isort|prettier|biome\s+format)\b/.test(command)) {
     return !/(^|\s)--(check|diff|list-different)(\s|$)|(^|\s)-c(\s|$)/.test(command);
   }
@@ -137,7 +158,7 @@ export function classify(text: string, name: string | null = null): Category[] |
   if (productionCommandsIn(text).length > 0) return [];
   if (rewrites(command)) return "rewrites";
   if (
-    /^(npm\s+(ci|install|i)|pnpm\s+(install|i)|yarn\s+install|yarn$|bun\s+install|uv\s+sync|poetry\s+install|pdm\s+(install|sync)|pipenv\s+(install|sync)|(python3?\s+-m\s+)?pip\s+install)(\s|$)/.test(
+    /^(npm\s+(ci|install|i)|pnpm\s+(install|i)|yarn\s+install|yarn$|bun\s+install|uv\s+sync|poetry\s+install|pdm\s+(install|sync)|pipenv\s+(install|sync)|(python3?\s+-m\s+)?pip\s+install|(flutter|dart)\s+pub\s+get)(\s|$)/.test(
       command,
     )
   ) {
@@ -150,7 +171,7 @@ export function classify(text: string, name: string | null = null): Category[] |
     return ["setup"];
   }
   if (
-    /(^|[^a-z0-9])e2e([^a-z0-9]|$)|\bplaywright\s+test\b|\bcypress\s+run\b|\bscreenshots?\b|\bacceptance\b|\bemulators:exec\b/.test(
+    /(^|[^a-z0-9])e2e([^a-z0-9]|$)|\bplaywright\s+test\b|\bcypress\s+run\b|\bscreenshots?\b|\bacceptance\b|\bemulators:exec\b|\b(maestro|detox|patrol)\s+test\b|\bflutter\s+(test\s+\S*integration_test|drive)\b/.test(
       `${command} ${label}`,
     )
   ) {
@@ -159,11 +180,15 @@ export function classify(text: string, name: string | null = null): Category[] |
   const categories = new Set<Category>();
   const text2 = `${command} ${label}`;
   if (/\b(tsc|vue-tsc|mypy|pyright)\b|type-?check/.test(text2)) categories.add("type");
-  if (/\b(eslint|flake8|pylint|lint)\b|\bruff\s+check\b|\bbiome\s+(check|lint|ci)\b/.test(text2)) {
+  if (
+    /\b(eslint|flake8|pylint|lint)\b|\bruff\s+check\b|\bbiome\s+(check|lint|ci)\b|\b(flutter|dart)\s+analyze\b/.test(
+      text2,
+    )
+  ) {
     categories.add("lint");
   }
   if (
-    /\bbiome\s+(check|ci|format)\b|\bformat\b.*--check|--check.*\bformat\b|\b(prettier|black)\b.*(--check|-c\b)|\b(format|fmt)[:-]check\b/.test(
+    /\bbiome\s+(check|ci|format)\b|\bformat\b.*--check|--check.*\bformat\b|\b(prettier|black)\b.*(--check|-c\b)|\b(format|fmt)[:-]check\b|\bdart\s+format\b/.test(
       text2,
     )
   ) {
@@ -864,15 +889,21 @@ export function discoverProject(
   }
 
   const stageOrder: Record<Stage, number> = { setup: 0, check: 1, e2e: 2 };
+  const mobile = project.mobile.length > 0;
   const candidates: Candidate[] = chosen
-    .map((entry) => ({
-      command: entry.command,
-      stage: stageOf(entry.categories),
-      categories: entry.categories,
-      sources: entry.sources,
-      note: entry.note,
-      order: entry.order,
-    }))
+    .map((entry) => {
+      const stage = stageOf(entry.categories);
+      const platform = mobile && stage === "e2e" ? platformOfCommand(entry.command) : null;
+      return {
+        command: entry.command,
+        stage,
+        categories: entry.categories,
+        sources: entry.sources,
+        note: entry.note,
+        order: entry.order,
+        ...(platform === null ? {} : { platform }),
+      };
+    })
     .sort(
       (a, b) =>
         stageOrder[a.stage] - stageOrder[b.stage] ||

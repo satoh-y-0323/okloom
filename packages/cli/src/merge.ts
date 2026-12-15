@@ -576,6 +576,8 @@ async function mergeRounds(
         options.repoRoot,
       );
       let e2e = options.e2e;
+      // スマホの E2E で動かせなかった OS（M7 #235）。run の承認判定で人に回るので、ここに来るのは ①② をやり直したときだけ
+      let unverifiedPlatforms: readonly { platform: string; reason: string }[] = [];
       if (isAncestor(base, prCommit, worktree)) {
         // PR はベースの先端を含んでいる。このコミットはもう ①② に合格している
         commit = prCommit;
@@ -640,6 +642,7 @@ async function mergeRounds(
             .length,
           evidenceFiles: gate.evidence.length,
         };
+        unverifiedPlatforms = gate.mobilePlatforms?.unverified ?? [];
       }
 
       // 3. 承認判定をやり直す（いまの Issue のラベル、取り込んだ後の差分、最新のベースの設定）
@@ -659,6 +662,7 @@ async function mergeRounds(
           options.issueAnswers,
         ),
         e2e,
+        unverifiedPlatforms,
         modes: config.modes,
         profile: config.profile,
         // 障害の重大度とセキュリティの事案は、いまのラベルで決め直す（M6 #199）

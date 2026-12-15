@@ -721,3 +721,76 @@ test("E2E のテストの置き場所（e2e.tests）：allow なら保護され�
   assert.equal(changedAllowed.failure?.kind, "protected_path_changed");
   assert.deepEqual(changedAllowed.failure?.paths, ["e2e.mjs"]);
 });
+
+test("スマホの E2E は、この機械で動かせる OS のコマンドだけを動かし、動かせない OS を未確認として残す（M7 #235）", async () => {
+  const platforms = {
+    android: { commands: ["node e2e.mjs android"] },
+    ios: { commands: ['node -e "process.exit(3)"'] },
+  };
+  const { repo, base } = worked("mobile-android", "mobile", {
+    e2e: { evidence: ["evidence/"], platforms },
+  });
+  const result = await runGate({
+    worktreeDir: repo,
+    baseRef: base,
+    projectDir: "app",
+    outDir: outDir(),
+    env: { ...env, OKLOOM_MOBILE_PLATFORMS: "android" },
+  });
+
+  assert.ok(result.ok, formatGateFeedback(result));
+  assert.deepEqual(
+    result.commands.filter((c) => c.stage === "e2e").map((c) => c.command),
+    ["node e2e.mjs android"],
+    "iOS のコマンドは動かさない",
+  );
+  assert.deepEqual(result.mobilePlatforms?.verified, ["android"]);
+  assert.deepEqual(
+    result.mobilePlatforms?.unverified.map((u) => u.platform),
+    ["ios"],
+  );
+  assert.ok(result.passedStages.includes("evidence"));
+  assert.match(formatGateReport(result), /iOS（未確認）/);
+});
+
+test("スマホの E2E で、この機械で動かせる OS が 1 つもなければ、E2E を動かさずに不合格にもしない（M7 #235）", async () => {
+  const { repo, base } = worked("mobile-none", "mobile", {
+    e2e: {
+      evidence: ["evidence/"],
+      platforms: { ios: { commands: ['node -e "process.exit(3)"'] } },
+    },
+  });
+  const result = await runGate({
+    worktreeDir: repo,
+    baseRef: base,
+    projectDir: "app",
+    outDir: outDir(),
+    env: { ...env, OKLOOM_MOBILE_PLATFORMS: "none" },
+  });
+
+  assert.ok(result.ok, formatGateFeedback(result));
+  assert.deepEqual(
+    result.commands.filter((c) => c.stage === "e2e"),
+    [],
+  );
+  assert.ok(result.skippedStages.includes("e2e") && result.skippedStages.includes("evidence"));
+  assert.deepEqual(result.mobilePlatforms?.verified, []);
+});
+
+test("スマホの E2E の OS ごとのコマンドも、本番に触れるものは動かさない（M7 #235）", async () => {
+  const { repo, base } = worked("mobile-store", "mobile", {
+    e2e: {
+      evidence: ["evidence/"],
+      platforms: { android: { commands: ["node e2e.mjs && bundle exec fastlane supply"] } },
+    },
+  });
+  const result = await runGate({
+    worktreeDir: repo,
+    baseRef: base,
+    projectDir: "app",
+    outDir: outDir(),
+    env: { ...env, OKLOOM_MOBILE_PLATFORMS: "none" },
+  });
+  assert.equal(result.failure?.kind, "production_command");
+  assert.match(result.failure?.reason ?? "", /fastlane supply/);
+});
