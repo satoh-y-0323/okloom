@@ -34,6 +34,11 @@ export function dependencyFiles(paths: readonly string[]): string[] {
 export const APPROVAL_RULES = [
   /** E2E のコマンドが合格していないか、証拠が 1 つもない。規則に関係なく人に回す */
   "e2e_evidence_missing",
+  /**
+   * スマホの E2E の OS（設定の e2e.platforms）のうち、この機械で動かせず確かめていないものがある。規則に関係なく
+   * 人に回す（M7 #235）
+   */
+  "mobile_platform_unverified",
   /** 検証の段か hook のモード（設定の modes）が enforce でない。規則に関係なく人に回す（M2 #59） */
   "verification_relaxed",
   /** プロセスプロファイル（設定の profile）が waterfall。規則に関係なく人に回す（M5 #166） */
@@ -91,6 +96,11 @@ export type ApprovalInput = {
     /** 集めた証拠のファイルの数 */
     readonly evidenceFiles: number;
   };
+  /**
+   * スマホの E2E で、この機械で動かせず確かめていない OS と理由（検証ゲートの結果の mobilePlatforms.unverified）。
+   * 省略時は空
+   */
+  readonly unverifiedPlatforms?: readonly { readonly platform: string; readonly reason: string }[];
   /** 検証の段と hook のモード（設定の modes） */
   readonly modes: VerificationModes;
   /** プロセスプロファイル（設定の profile） */
@@ -149,6 +159,15 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
       rule: "e2e_evidence_missing",
       detail: `E2E の証拠がありません（合格した E2E のコマンド ${input.e2e.passedCommands} 個、証拠 ${input.e2e.evidenceFiles} 件）`,
       items: [],
+    });
+  }
+  const unverified = input.unverifiedPlatforms ?? [];
+  if (unverified.length > 0) {
+    hits.push({
+      rule: "mobile_platform_unverified",
+      detail:
+        "スマホの E2E のうち、この機械で動かせず確かめていない OS があるので、人に回します（設定の e2e.platforms）",
+      items: unverified.map((u) => `${u.platform}: ${u.reason}`),
     });
   }
   const relaxed = MODE_TARGETS.filter((target) => input.modes[target] !== "enforce");

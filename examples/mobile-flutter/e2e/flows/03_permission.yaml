@@ -1,0 +1,61 @@
+# 権限の許可と拒否：通知を拒否されたら理由を出し、許可されたらリマインダーをオンにする。
+# OS のダイアログが出たら、そのボタンを押す（Android は拒否の後も出ることがある。iOS は Maestro が
+# launchApp の permissions どおりに先に押して閉じることがあるので、押せなくても続ける）。端末の言語は
+# e2e/run.dart が英語（en_US）に固定する
+appId: ${APP_ID}
+name: 通知の権限
+---
+- runScript:
+    file: scripts/control.js
+    env:
+      ACTION: reset
+- launchApp:
+    clearState: true
+    permissions:
+      notifications: deny
+# アプリが最初の画面を描き終えるまで待つ（上限は止まったときに抜け出すためだけのもの）
+- extendedWaitUntil:
+    visible:
+      id: first-frame
+    timeout: 120000
+- tapOn:
+    id: reminder
+- runFlow:
+    when:
+      visible: "Don.t allow|Don.t Allow"
+    commands:
+      - tapOn:
+          text: "Don.t allow|Don.t Allow"
+          optional: true
+# 許可の結果（文）が出るまで待つ（上限は止まったときに抜け出すためだけのもの）
+- extendedWaitUntil:
+    visible:
+      id: reminder-status
+    timeout: 120000
+- assertVisible: "通知が許可されていません.*"
+- takeScreenshot: permission-denied
+- launchApp:
+    clearState: true
+    permissions:
+      notifications: allow
+# アプリが最初の画面を描き終えるまで待つ（上限は止まったときに抜け出すためだけのもの）
+- extendedWaitUntil:
+    visible:
+      id: first-frame
+    timeout: 120000
+- tapOn:
+    id: reminder
+- runFlow:
+    when:
+      visible: "Allow"
+    commands:
+      - tapOn:
+          text: "Allow"
+          optional: true
+# 許可の結果（文）が出るまで待つ（上限は止まったときに抜け出すためだけのもの）
+- extendedWaitUntil:
+    visible:
+      id: reminder-status
+    timeout: 120000
+- assertVisible: リマインダーをオンにしました
+- takeScreenshot: permission-allowed

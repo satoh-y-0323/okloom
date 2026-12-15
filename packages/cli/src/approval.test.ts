@@ -292,3 +292,17 @@ test("セキュリティの事案のラベルが付いていたら、規則に�
   assert.deepEqual(rulesOf({ ...clean, securityLabels: ["security"] }), ["security_issue"]);
   assert.equal(judgeApproval({ ...clean, securityLabels: [] }).autoMerge, true);
 });
+
+test("スマホの E2E で動かせず確かめていない OS があれば、規則に関係なく人に回す（M7 #235）", () => {
+  const decision = judgeApproval({
+    ...clean,
+    unverifiedPlatforms: [
+      { platform: "ios", reason: "iOS のシミュレーターは macOS でだけ動きます" },
+    ],
+  });
+  assert.equal(decision.autoMerge, false);
+  assert.deepEqual(
+    decision.hits.map((hit) => [hit.rule, hit.items]),
+    [["mobile_platform_unverified", ["ios: iOS のシミュレーターは macOS でだけ動きます"]]],
+  );
+});

@@ -6,6 +6,7 @@ import {
   discoverCommands,
   discoverProject,
   parseWorkflow,
+  platformOfCommand,
   readmeCommands,
 } from "./command-discovery.ts";
 import type { Project, Stack, StackFile, Value } from "./stack.ts";
@@ -36,7 +37,16 @@ function stack(ecosystem: "node" | "python", pm: string | null, tools: string[] 
 }
 
 function project(path: string, stacks: Stack[]): Project {
-  return { path, stacks, databases: [], cloud: [], desktop: [], workspaces: [], unsupported: [] };
+  return {
+    path,
+    stacks,
+    databases: [],
+    cloud: [],
+    desktop: [],
+    mobile: [],
+    workspaces: [],
+    unsupported: [],
+  };
 }
 
 test("classify：コマンドの文と名前から受け持つものを決める", () => {
@@ -107,6 +117,27 @@ jobs:
       [".", "make check", "jobs.second の run（行 26）"],
       ["services/api", "uv run ruff check", "jobs.second の run（行 28）"],
     ],
+  );
+});
+
+test("parseWorkflow：落ちたとき・止めたときだけ動くステップは拾わない（M7 #235）", () => {
+  const text = `jobs:
+  e2e:
+    if: github.event_name == 'push'
+    steps:
+      - run: npm run e2e
+      - name: show logs
+        if: failure()
+        run: tail -n 40 e2e-results/server.log
+      - if: \${{ cancelled() || failure() }}
+        run: cat e2e-results/state.json
+      - if: always()
+        run: npm run report
+      - run: npm test
+`;
+  assert.deepEqual(
+    parseWorkflow("ci.yml", text).map((c) => c.command),
+    ["npm run e2e", "npm run report", "npm test"],
   );
 });
 
@@ -318,6 +349,16 @@ test("このリポジトリ：examples の 3 つの候補が、手で書いた�
     check: ["npm run check"],
     e2e: ["npm run e2e"],
   });
+  // スマホのサンプル（M7 #235）。E2E は OS ごとのコマンド。CI の matrix の式のコマンドは使わず README から拾う
+  assert.deepEqual(commandsOf("examples/mobile-flutter"), {
+    setup: ["flutter pub get --enforce-lockfile"],
+    check: [
+      "flutter analyze",
+      "dart format --output=none --set-exit-if-changed lib test e2e",
+      "flutter test",
+    ],
+    e2e: ["dart run e2e/run.dart android", "dart run e2e/run.dart ios"],
+  });
   assert.deepEqual(commandsOf("examples/cli-py"), {
     setup: ["uv sync --locked"],
     check: [
@@ -388,4 +429,35 @@ test("README だけのとき：依存のインストールは 1 つにし、E2E 
       ],
     ],
   );
+});
+
+test("スマホの道具のコマンドを見分ける（M7 #235）", () => {
+  assert.deepEqual(classify("flutter pub get"), ["install"]);
+  assert.deepEqual(classify("flutter analyze"), ["lint"]);
+  assert.deepEqual(classify("flutter test"), ["test"]);
+  assert.deepEqual(classify("flutter test integration_test"), ["e2e"]);
+  assert.deepEqual(classify("maestro test .maestro --format junit"), ["e2e"]);
+  assert.deepEqual(classify("npx detox test -c android.emu.debug"), ["e2e"]);
+  assert.deepEqual(classify("dart format --output=none --set-exit-if-changed ."), ["format"]);
+  assert.equal(classify("dart format ."), "rewrites");
+  // ストアへの提出は候補にしない
+  assert.deepEqual(classify("bundle exec fastlane deliver"), []);
+  // 整形と lint に渡したパスの e2e は E2E のしるしにしない
+  assert.deepEqual(classify("dart format --output=none --set-exit-if-changed lib test e2e"), [
+    "format",
+  ]);
+  assert.deepEqual(classify("npx biome check src e2e"), ["lint", "format"]);
+  assert.deepEqual(classify("dart run e2e/run.dart android"), ["e2e"]);
+  assert.deepEqual(classify("biome check . && node --test"), ["lint", "format", "test"]);
+  // サーバーのスクリプトを起動して動き続けるコマンドは候補にしない
+  assert.deepEqual(classify("dart run e2e/sync_server.dart"), []);
+  assert.deepEqual(classify("node e2e/serve.mjs"), []);
+});
+
+test("スマホのプロジェクトの E2E は、コマンドの語の android・ios で OS を見分ける（M7 #235）", () => {
+  assert.equal(platformOfCommand("dart run e2e/run.dart android"), "android");
+  assert.equal(platformOfCommand("maestro test --platform=ios .maestro"), "ios");
+  assert.equal(platformOfCommand("npx detox test -c ios.sim.debug"), null, "語の一部は見ない");
+  assert.equal(platformOfCommand("dart run e2e/run.dart android ios"), null);
+  assert.equal(platformOfCommand("npm run e2e"), null);
 });

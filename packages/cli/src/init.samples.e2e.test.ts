@@ -1,9 +1,9 @@
 /**
  * ビルドした CLI の `okloom init`・`--confirm`・`--commands --run` を、本物のサンプルアプリ（examples/web-ts・
- * examples/cli-py・examples/api-ts・examples/cloud-py・examples/desktop-ts）を写した git のリポジトリにかけ、一時的な worktree で本物の setup・check・E2E を動かした結果の
+ * examples/cli-py・examples/api-ts・examples/cloud-py・examples/desktop-ts・examples/mobile-flutter）を写した git のリポジトリにかけ、一時的な worktree で本物の setup・check・E2E を動かした結果の
  * 設定の案が、手で書いた `.okloom/config.json` の setup・check・e2e（証拠と E2E のテストの置き場所を含む）・protectedPaths と同じになる
  * ことを確かめる。続けて `--baseline --run` で現在の動作を記録し、`okloom baseline` が同じコードでは通り、
- * 振る舞いを変えると落ちることを確かめる（M3 #92。デスクトップアプリは記録の対象にしないので、記録しないことを確かめる。M7 #234）。最後に `--project-layer --run`（偽の claude と偽の gh）で
+ * 振る舞いを変えると落ちることを確かめる（M3 #92。デスクトップとスマホのアプリは記録の対象にしないので、記録しないことを確かめる。M7 #234・#235）。最後に `--project-layer --run`（偽の claude と偽の gh）で
  * プロジェクト層の PR を作り、PR の中身で本物の setup・整形・check が通ること（web-ts は Biome が `.okloom/` の
  * JSON も整形の対象にする）を確かめる（M3 #104）。手で書いた設定はリポジトリに写さず、準備されていない状態から
  * 始める。
@@ -12,7 +12,7 @@
  * そのため環境変数 OKLOOM_INIT_SAMPLES にサンプルの名前（カンマ区切り）があるときだけ動かす。CI ではサンプルの
  * ジョブ（ci.yml）で動かす。
  *
- *   OKLOOM_INIT_SAMPLES=web-ts,cli-py,api-ts,cloud-py,desktop-ts node --test packages/cli/src/init.samples.e2e.test.ts
+ *   OKLOOM_INIT_SAMPLES=web-ts,cli-py,api-ts,cloud-py,desktop-ts,mobile-flutter node --test packages/cli/src/init.samples.e2e.test.ts
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -55,10 +55,18 @@ function git(args: readonly string[], cwd: string): string {
   return result.stdout.trim();
 }
 
+/**
+ * `okloom init` の 1 回の上限。本物の setup・check・E2E を繰り返し動かすので、テストが同期で起動するコマンドの既定の
+ * 上限（scripts/test-timeout.ts の 120 秒）では足りない。スマホのサンプルは、E2E のたびにエミュレーターを起動して
+ * アプリをビルドする（M7 #235）。止まったときに抜け出すためだけのもの
+ */
+const INIT_LIMIT_MS = 40 * 60_000;
+
 function okloom(args: readonly string[], cwd: string, extraEnv: NodeJS.ProcessEnv = {}) {
   const result = runCli(["init", ...args], {
     cwd,
     env: { ...env, ...extraEnv },
+    timeout: INIT_LIMIT_MS,
   });
   return { ...result, code: result.status };
 }
@@ -103,6 +111,13 @@ const SAMPLE_DRAFTS: Readonly<Record<string, { kind: string; map: [string, strin
     map: [
       ["src/", "API の本体"],
       ["e2e/", "本物のサーバーにリクエストを送る E2E"],
+    ],
+  },
+  "mobile-flutter": {
+    kind: "mobile",
+    map: [
+      ["lib/", "アプリの本体"],
+      ["e2e/", "エミュレーター・シミュレーターで Maestro を動かす E2E"],
     ],
   },
   "desktop-ts": {
@@ -150,10 +165,11 @@ const SAMPLE_CHANGES: Readonly<Record<string, readonly [string, string, string]>
   ],
 };
 
-for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py", "desktop-ts"]) {
+for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py", "desktop-ts", "mobile-flutter"]) {
   test(`examples/${name}：本物のコマンドを動かした設定の案が、手で書いた設定と同じになる`, {
     skip: selected.includes(name) ? false : "OKLOOM_INIT_SAMPLES にない",
-    timeout: 20 * 60_000,
+    // スマホのサンプルは、E2E のたびにエミュレーターを起動してアプリをビルドする（M7 #235）
+    timeout: (name === "mobile-flutter" ? 90 : 20) * 60_000,
   }, () => {
     const repo = join(workDir, name);
     mkdirSync(repo);
@@ -186,8 +202,11 @@ for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py", "desktop-ts"]) {
     );
     const [project] = report.projects;
     assert.ok(project !== undefined);
+    // この機械で動かせない OS の E2E（iOS は macOS だけ。M7 #235）は、動かさずに未確認として残す
     assert.deepEqual(
-      project.commands.filter((c) => c.verdict !== "pass").map((c) => [c.command, c.verdict]),
+      project.commands
+        .filter((c) => c.verdict !== "pass" && c.unverifiedPlatform === undefined)
+        .map((c) => [c.command, c.verdict]),
       [],
       project.commands
         .filter((c) => c.verdict !== "pass")
@@ -208,6 +227,8 @@ for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py", "desktop-ts"]) {
     assert.deepEqual(project.config.setup, hand.setup);
     assert.deepEqual(project.config.check, hand.check);
     assert.deepEqual(project.config.e2e.commands, hand.e2e.commands);
+    // スマホの OS ごとの E2E（M7 #235）。この機械で動かせない OS のものも、動かさずに案に残す
+    assert.deepEqual(project.config.e2e.platforms ?? {}, hand.e2e.platforms ?? {});
     assert.deepEqual([...project.config.e2e.evidence].sort(), [...hand.e2e.evidence].sort());
     assert.deepEqual(project.config.e2e.tests, hand.e2e.tests);
     // 単体テストなどの置き場所（M6 #222）。手で書いた設定と同じで、根拠は通った check のコマンド
@@ -222,14 +243,17 @@ for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py", "desktop-ts"]) {
     const recorded = okloom(["--root", repo, "--baseline", "--run", "--runs", "2"], workDir);
     assert.equal(recorded.code, 0, recorded.detail);
     const desktop = name === "desktop-ts";
+    const mobile = name === "mobile-flutter";
     const updated: ReadinessFile = JSON.parse(
       readFileSync(join(repo, ".okloom", "readiness.json"), "utf8"),
     );
-    if (desktop) {
-      // デスクトップアプリは記録の対象にしない（M7 #234）。記録も、check の okloom baseline も足さない
+    if (desktop || mobile) {
+      // デスクトップとスマホのアプリは記録の対象にしない（M7 #234・#235）。記録も、check の okloom baseline も足さない
       assert.match(
         recorded.stdout,
-        /記録しない: デスクトップアプリ（electron）は、現在の動作の記録の対象にしません/,
+        desktop
+          ? /記録しない: デスクトップアプリ（electron）は、現在の動作の記録の対象にしません/
+          : /記録しない: スマホのアプリ（android・flutter・ios）は、現在の動作の記録の対象にしません/,
         recorded.detail,
       );
       assert.equal(existsSync(join(repo, ".okloom", "baseline.json")), false);
@@ -305,13 +329,19 @@ for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py", "desktop-ts"]) {
     const [pr] = (JSON.parse(readFileSync(ghState, "utf8")) as FakeGhState).pullRequests ?? [];
     assert.ok(pr !== undefined);
     assert.match(pr.body, /#### プロジェクト `\.`：通る/, pr.body);
-    if (desktop) assert.doesNotMatch(pr.body, /`okloom baseline`/);
+    if (desktop || mobile) assert.doesNotMatch(pr.body, /`okloom baseline`/);
     else assert.match(pr.body, /\| check \| `okloom baseline` \| 通る \|/);
     if (desktop) {
       // verify の種類がデスクトップなら、デスクトップの汎用の観点を決まった文で書く（M7 #234）
       const skill = git(["show", `${pr.head}:.claude/skills/verify/SKILL.md`], origin);
       assert.match(skill, /## デスクトップアプリで確かめること/);
       assert.match(skill, /\*\*画面のない環境\*\*/);
+    }
+    if (mobile) {
+      // verify の種類がスマホなら、スマホの汎用の観点を決まった文で書く（M7 #235）
+      const skill = git(["show", `${pr.head}:.claude/skills/verify/SKILL.md`], origin);
+      assert.match(skill, /## スマホのアプリで確かめること/);
+      assert.match(skill, /\*\*回転\*\*/);
     }
     if (name === "api-ts") {
       // verify の種類が API なら、API の汎用の観点を決まった文で書く（M7 #232）

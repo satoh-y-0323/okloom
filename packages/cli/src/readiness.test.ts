@@ -93,8 +93,18 @@ test("evidenceOf：作られたか変わったファイルを、直下のディ�
     ["dist/main.js", "1:2"],
     ["build/app.js", "1:2"],
     ["e2e-results/build/log.txt", "1:2"],
+    // Flutter と Gradle がビルドで作るものも証拠にしない（M7 #235）
+    [".dart_tool/package_config.json", "1:2"],
+    ["android/.gradle/x.bin", "1:2"],
+    ["android/local.properties", "1:2"],
+    ["ios/Flutter/Generated.xcconfig", "1:2"],
   ]);
-  assert.deepEqual(evidenceOf(before, after, new Set(["golden/out.txt"])), [
+  const tracked = new Set([
+    "golden/out.txt",
+    "android/app/build.gradle.kts",
+    "ios/Runner/Info.plist",
+  ]);
+  assert.deepEqual(evidenceOf(before, after, tracked), [
     "e2e-results/",
     "report.txt",
     "test-results/",
@@ -203,6 +213,7 @@ const nodeProject: Project = {
   databases: [],
   cloud: [],
   desktop: [],
+  mobile: [],
   workspaces: [],
   unsupported: [],
 };
@@ -427,6 +438,24 @@ test("protectedPathsOf：E2E のテストのディレクトリと、依存・版
     "vitest.config.ts",
     "yarn.lock",
   ]);
+  // Flutter のアプリ（M7 #235）：依存の定義と lock、lint の設定
+  const flutter: RepoView = {
+    files: [
+      "pubspec.yaml",
+      "pubspec.lock",
+      "analysis_options.yaml",
+      "lib/main.dart",
+      "e2e/run.dart",
+      "e2e/flows/01.yaml",
+    ],
+    read: () => null,
+  };
+  assert.deepEqual(protectedPathsOf(flutter, "."), [
+    "e2e/",
+    "analysis_options.yaml",
+    "pubspec.lock",
+    "pubspec.yaml",
+  ]);
 });
 
 test("parseReadinessFile：後の段が頼る項目の形を確かめる", () => {
@@ -530,4 +559,63 @@ test("inspectRepository：別の書き方のパス（リンク・Windows の短�
     assert.equal(info.rootInRepo, expected, root);
     assert.equal(info.uncommittedChanges, false);
   }
+});
+
+test("runProject と assessProject：この機械で動かせない OS の E2E は動かさず、設定の案の e2e.platforms に入れる（M7 #235）", async () => {
+  const calls: string[] = [];
+  const execute: Executor = async (command) => {
+    calls.push(command);
+    if (command.endsWith("android")) write(workDir, "mobile-out/android/shot.png");
+    return attempt(0);
+  };
+  const android = {
+    ...candidate("e2e", "dart run tool/e2e.dart android", ["e2e"]),
+    platform: "android" as const,
+  };
+  const ios = {
+    ...candidate("e2e", "dart run tool/e2e.dart ios", ["e2e"]),
+    platform: "ios" as const,
+  };
+  const check = candidate("check", "flutter test", ["test"]);
+  const found: ProjectCommands = {
+    path: ".",
+    candidates: [check, android, ios],
+    excluded: [],
+    notes: [],
+  };
+  const results = await runProject(found, workDir, {
+    runs: 1,
+    timeoutMs: 1000,
+    execute,
+    progress: quiet,
+    tracked: noTracked,
+    platformReason: (p) => (p === "ios" ? "iOS のシミュレーターは macOS でだけ動きます" : null),
+  });
+  assert.deepEqual(calls, ["flutter test", "dart run tool/e2e.dart android"]);
+  assert.deepEqual(
+    results.map((r) => [r.command, r.verdict, r.unverifiedPlatform ?? null]),
+    [
+      ["flutter test", "pass", null],
+      ["dart run tool/e2e.dart android", "pass", null],
+      ["dart run tool/e2e.dart ios", "skipped", "iOS のシミュレーターは macOS でだけ動きます"],
+    ],
+  );
+  const report = assessProject(
+    { ...nodeProject, path: "." },
+    found,
+    results,
+    { files: [], read: () => null },
+    noEvalSet,
+  );
+  assert.ok(report.gaps.some((g) => g.kind === "e2e-platform-unverified"));
+  assert.equal(report.criteria.e2ePasses, true);
+  assert.deepEqual(report.config.e2e.commands, []);
+  assert.deepEqual(report.config.e2e.platforms, {
+    android: { commands: ["dart run tool/e2e.dart android"] },
+    ios: { commands: ["dart run tool/e2e.dart ios"] },
+  });
+  assert.ok(
+    !report.configProblems.some((p) => p.includes("e2e")),
+    report.configProblems.join("\n"),
+  );
 });

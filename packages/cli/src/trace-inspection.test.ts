@@ -197,7 +197,7 @@ test("設定にコマンドがなければ not_applicable。証拠を確かめ�
       config: {
         ...configOf(),
         check: { commands: [] },
-        e2e: { commands: [], evidence: [], tests: [] },
+        e2e: { commands: [], evidence: [], tests: [], platforms: {} },
       },
     }),
   );

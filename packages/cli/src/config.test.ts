@@ -54,7 +54,7 @@ test("最小の設定に既定値を埋める", () => {
     version: 1,
     setup: [],
     check: { commands: ["npm run check"] },
-    e2e: { commands: ["npm run e2e"], evidence: ["test-results/"], tests: [] },
+    e2e: { commands: ["npm run e2e"], evidence: ["test-results/"], tests: [], platforms: {} },
     tests: [],
     protectedPaths: [".okloom/", ".claude/"],
     issueLabels: ["okloom"],
@@ -1052,4 +1052,37 @@ test("matchEvidencePath：セキュリティ事案の証拠の写しとその下
   );
   assert.equal(matchEvidencePath(join(common, "okloom"), common, "tree"), null);
   assert.equal(matchEvidencePath(join(root, "evidence", "app.txt"), common, "file"), null);
+});
+
+test("スマホの E2E の OS ごとのコマンド（e2e.platforms）を読む。あれば e2e.commands は書かなくてよい（M7 #235）", () => {
+  const result = validateConfig({
+    ...minimal,
+    e2e: {
+      evidence: ["e2e-results"],
+      platforms: {
+        android: { commands: ["dart run tool/e2e.dart android"] },
+        ios: { commands: ["dart run tool/e2e.dart ios"] },
+      },
+    },
+  });
+  assert.ok(result.ok, result.ok ? "" : result.problems.join("\n"));
+  assert.deepEqual(result.config.e2e, {
+    commands: [],
+    evidence: ["e2e-results"],
+    tests: [],
+    platforms: {
+      android: { commands: ["dart run tool/e2e.dart android"] },
+      ios: { commands: ["dart run tool/e2e.dart ios"] },
+    },
+  });
+  const problems = problemsOf({
+    ...minimal,
+    e2e: {
+      evidence: ["e2e-results"],
+      platforms: { windows: { commands: ["x"] }, ios: { commands: [] } },
+    },
+  });
+  assert.match(problems, /e2e\.platforms\.windows: android・ios のどれか/);
+  assert.match(problems, /e2e\.platforms\.ios\.commands/);
+  assert.match(problemsOf({ ...minimal, e2e: { evidence: ["e2e-results"] } }), /e2e\.commands/);
 });

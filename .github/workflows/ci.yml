@@ -157,6 +157,94 @@ jobs:
           npm run build
           xvfb-run -a node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
 
+  # スマホのアプリのサンプル（docs/decisions.md「M7 #235」）。E2E は、新しく起動したエミュレーター（Android）か
+  # シミュレーター（iOS）に本物のアプリを入れ、Maestro で画面を操作する。iOS は macOS でしか動かないので、Android は
+  # Ubuntu（KVM を有効にする）、iOS は macOS で回す。道具はサンプルの e2e/setup.sh が版を固定して入れる
+  example-mobile-flutter:
+    name: examples/mobile-flutter (check, E2E, ${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            os: ubuntu-latest
+          - platform: ios
+            os: macos-latest
+    defaults:
+      run:
+        working-directory: examples/mobile-flutter
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Android のエミュレーターは /dev/kvm に書ける必要がある
+      - name: enable KVM (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: install Flutter, Maestro and the ${{ matrix.platform }} tools
+        run: |
+          tools="$RUNNER_TEMP/mobile-tools"
+          bash e2e/setup.sh "$tools" "${{ matrix.platform }}"
+          . "$tools/env.sh"
+          for name in JAVA_HOME ANDROID_HOME ANDROID_SDK_ROOT ANDROID_AVD_HOME PUB_CACHE GRADLE_USER_HOME MAESTRO_CLI_NO_ANALYTICS MAESTRO_DISABLE_UPDATE_CHECK FLUTTER_SUPPRESS_ANALYTICS; do
+            echo "$name=${!name}" >> "$GITHUB_ENV"
+          done
+          for dir in "$ANDROID_HOME/emulator" "$ANDROID_HOME/platform-tools" "$tools/maestro/bin" "$tools/flutter/bin/cache/dart-sdk/bin" "$tools/flutter/bin" "$JAVA_HOME/bin"; do
+            echo "$dir" >> "$GITHUB_PATH"
+          done
+      - run: flutter pub get --enforce-lockfile
+      - run: flutter analyze
+      - run: dart format --output=none --set-exit-if-changed lib test e2e
+      - run: flutter test
+      - run: dart run e2e/run.dart ${{ matrix.platform }}
+      # E2E が落ちたら、原因を調べる材料（ランナーのメモリとディスク、カーネルのログ、端末の出力とログ）を残す
+      - name: show the state of the runner and the device (on failure)
+        if: failure()
+        run: |
+          free -m || vm_stat || true
+          df -h . "$RUNNER_TEMP" || true
+          if [ "$RUNNER_OS" = Linux ]; then sudo dmesg | tail -n 60 || true; fi
+          tail -n 60 e2e-results/android/device.log || true
+          grep -n -E "System server process .* has been created|FATAL EXCEPTION|lowmemorykiller|Watchdog: \*\*\*" e2e-results/android/logcat.txt | tail -n 40 || true
+          tail -n 40 e2e-results/android/logcat.txt || true
+          if [ "${{ matrix.platform }}" = android ]; then
+            adb devices -l || true
+            # adb のサーバーのログ（端末とのつながりが切れた理由）。成果物にも入れる
+            mkdir -p e2e-results/android && cp "${TMPDIR:-/tmp}"/adb.*.log e2e-results/android/ 2>/dev/null || true
+            tail -n 80 e2e-results/android/adb.*.log || true
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mobile-flutter-e2e-results-${{ matrix.platform }}
+          path: examples/mobile-flutter/e2e-results/
+          if-no-files-found: ignore
+          retention-days: 14
+      # 検証ゲートが OS ごとの E2E を動かし、スクリーンショットを証拠に集めることと、init がスマホのコマンドと
+      # 観点を作り、差分テストの対象にしないことを確かめる。Android（Ubuntu）だけで回す
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: matrix.platform == 'android'
+        with:
+          node-version: "26.x"
+          check-latest: true
+      - name: gate and init (packages/cli/src/gate.samples.e2e.test.ts, init.samples.e2e.test.ts)
+        if: matrix.platform == 'android'
+        working-directory: .
+        env:
+          OKLOOM_GATE_SAMPLES: mobile-flutter
+          OKLOOM_INIT_SAMPLES: mobile-flutter
+        # エミュレーターとアプリのビルドはメモリを多く使うので、2 つのファイルを順に動かす
+        run: |
+          npm ci
+          npm run build
+          node --import ./scripts/test-env.ts --test --test-concurrency=1 packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
+
   # 評価セットの伸びしろを作るための、いまの 2 つより大きなサンプル（docs/decisions.md「M5 #176」）。
   # check と E2E だけを回す（ゲートと init の E2E は web-ts と cli-py で確かめている）
   example-shelf-py:

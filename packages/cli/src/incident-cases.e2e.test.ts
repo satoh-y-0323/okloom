@@ -286,7 +286,7 @@ test("直した障害を評価セットの事例にする PR を作り、マー�
   const solvedResult = JSON.parse(solved.stdout) as {
     runs: { outcome: string; checks: { status: string; detail: string }[]; matched: boolean }[];
   };
-  assert.equal(solvedResult.runs[0]?.outcome, "solved");
+  assert.equal(solvedResult.runs[0]?.outcome, "solved", `${solved.stdout}\n${solved.detail}`);
   assert.equal(solvedResult.runs[0]?.checks[0]?.status, "passed", JSON.stringify(solvedResult));
   assert.equal(solvedResult.runs[0]?.matched, true);
 
@@ -301,7 +301,7 @@ if (readFileSync("src/value.txt", "utf8").trim() === "base") process.exit(1);
   );
   assert.equal(wrong.status, 0, wrong.detail);
   const wrongResult = JSON.parse(wrong.stdout) as typeof solvedResult;
-  assert.equal(wrongResult.runs[0]?.outcome, "solved");
+  assert.equal(wrongResult.runs[0]?.outcome, "solved", `${wrong.stdout}\n${wrong.detail}`);
   assert.equal(wrongResult.runs[0]?.checks[0]?.status, "failed", JSON.stringify(wrongResult));
   assert.equal(wrongResult.runs[0]?.matched, false);
 });

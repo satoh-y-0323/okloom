@@ -39,6 +39,18 @@ updates:
         applies-to: version-updates
         update-types: [minor, patch]
 
+  # Flutter のスマホのサンプル（pubspec.lock。docs/decisions.md「M7 #235」）
+  - package-ecosystem: pub
+    directory: "/examples/mobile-flutter"
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      pub-minor-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+
   # ワークフローで使う Actions（コミット ID で固定したものも、版のコメントごと更新される）
   - package-ecosystem: github-actions
     directory: "/"

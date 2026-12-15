@@ -242,6 +242,14 @@ export function detectTarget(view: RepoView, project: Project): Result<Detected>
       reason: `デスクトップアプリ（${project.desktop.map((d) => d.name).join("・")}）は、現在の動作の記録の対象にしません（画面の記録の差分は扱いません）`,
     };
   }
+  // スマホのアプリ（M7 #235）も対象にしない。エミュレーター・シミュレーターの中で動き、scripts.start は開発用の
+  // サーバー（React Native の Metro など）を起動して終わらない
+  if (project.mobile.length > 0) {
+    return {
+      ok: false,
+      reason: `スマホのアプリ（${project.mobile.map((m) => m.name).join("・")}）は、現在の動作の記録の対象にしません（画面の記録の差分は扱いません）`,
+    };
+  }
   const prefix = project.path === "." ? "" : `${project.path}/`;
   const node = project.stacks.find((s) => s.ecosystem === "node");
   const python = project.stacks.find((s) => s.ecosystem === "python");

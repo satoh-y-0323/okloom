@@ -4,6 +4,7 @@
  * リポジトリのファイルと、動かして通った check のコマンドだけから決定論で見つけ、根拠を付ける（claude は使わない）。
  * 見る材料と優先の順（上の材料で 1 つでも見つかれば、下は見ない）:
  * 1. 通った check のコマンドが指すテストの場所（`pytest tests/unit`・`node --test "src/**\/*.test.ts"` など）。
+ *    パスを渡さない `flutter test`・`dart test` は、道具の既定の `test/`。
  *    `npm run check` のような package.json の scripts は、中で呼ぶ scripts をたどる
  * 2. テストの道具の設定：pytest の `testpaths`（pyproject.toml・pytest.ini・tox.ini・setup.cfg）。vitest・jest の
  *    設定はプログラムで書かれていて決定論で読めないので見ない
@@ -186,6 +187,9 @@ function testRunnerArgs(words: readonly string[]): { runner: string; args: strin
   if (tool === undefined) return null;
   if (tool === "pytest" || tool === "py.test") return { runner: "pytest", args };
   if (tool === "node" && args.includes("--test")) return { runner: "node --test", args };
+  if ((tool === "flutter" || tool === "dart") && args[0] === "test") {
+    return { runner: `${tool} test`, args: args.slice(1) };
+  }
   if (tool === "vitest" || tool === "jest" || tool === "mocha") {
     return { runner: tool, args: args[0] === "run" ? args.slice(1) : args };
   }
@@ -237,7 +241,21 @@ function fromCommands(
       }
       const runner = testRunnerArgs(words);
       if (runner === null) continue;
-      for (const path of pathArgs(runner.args, files)) {
+      const paths = pathArgs(runner.args, files);
+      // flutter test・dart test は、パスを渡さなければ test/ を動かす
+      if (
+        (runner.runner === "flutter test" || runner.runner === "dart test") &&
+        runner.args.every((a) => a.startsWith("-")) &&
+        files.some((f) => f.startsWith("test/"))
+      ) {
+        found.push({
+          path: "test/",
+          basis: "command",
+          file,
+          detail: `通った check のコマンド ${[...chain, `${runner.runner} の既定の置き場所 test/`].join(" → ")}`,
+        });
+      }
+      for (const path of paths) {
         found.push({
           path,
           basis: "command",

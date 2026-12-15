@@ -35,6 +35,7 @@ function gate(evidenceCount = 1): GateResult {
     e2eTestChanges: [],
     e2eRetry: null,
     reproduction: null,
+    mobilePlatforms: null,
     passedStages: ["config", "worktree", "protected", "setup", "check", "e2e", "evidence"],
     commands: [
       {

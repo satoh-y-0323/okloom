@@ -12,6 +12,7 @@
  *
  * 報告は動かしたときのコミットのものなので、いまの HEAD と違えば、そのことを根拠に添える（不合格にはしない）。
  */
+
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -26,6 +27,7 @@ import {
   parseConfig,
 } from "./config.ts";
 import { type EvalSet, evalSetProblems, evalSetSummary, readEvalSet } from "./eval-set.ts";
+import { allPlatformCommands } from "./mobile-platforms.ts";
 import {
   type CommandResult,
   type ProjectReport,
@@ -161,7 +163,8 @@ function judgeE2e(project: ProjectReport, config: ProjectConfig): CriterionJudge
   if (config.config.modes.e2e === "off") {
     return { ok: false, reasons: [`${CONFIG_FILE} の modes.e2e が off で、E2E を動かさない`] };
   }
-  const commands = config.config.e2e.commands;
+  // スマホの OS ごとの E2E（M7 #235）も数える。この機械で動かせない OS のものは、確かめていないことを示す
+  const commands = [...config.config.e2e.commands, ...allPlatformCommands(config.config)];
   if (commands.length === 0) {
     return { ok: false, reasons: [`${CONFIG_FILE} に E2E のコマンドがない`] };
   }
@@ -171,6 +174,12 @@ function judgeE2e(project: ProjectReport, config: ProjectConfig): CriterionJudge
     const result = findResult(project, "e2e", command);
     if (result === undefined) {
       reasons.push(`${command}: 報告で動かしていない（設定にだけある）`);
+      continue;
+    }
+    if (result.unverifiedPlatform !== undefined) {
+      reasons.push(
+        `${command}: この機械で動かせない OS なので確かめていない（${result.unverifiedPlatform}）。okloom run はこの OS を未確認として人に回す`,
+      );
       continue;
     }
     if (result.verdict === "pass" && result.evidence.length > 0) ok = true;

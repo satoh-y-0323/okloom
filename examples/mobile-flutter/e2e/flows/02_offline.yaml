@@ -1,0 +1,46 @@
+# 通信が切れたとき：送れなかったものを残して知らせ、つながってから再送すると届く
+appId: ${APP_ID}
+name: 通信が切れたときと再送
+---
+- runScript:
+    file: scripts/control.js
+    env:
+      ACTION: reset
+- launchApp:
+    clearState: true
+# アプリが最初の画面を描き終えるまで待つ（上限は止まったときに抜け出すためだけのもの）
+- extendedWaitUntil:
+    visible:
+      id: first-frame
+    timeout: 120000
+- runScript:
+    file: scripts/control.js
+    env:
+      ACTION: offline
+- tapOn:
+    id: new-title
+- inputText: Offline item
+- tapOn:
+    id: add
+- extendedWaitUntil:
+    visible:
+      id: offline-banner
+    timeout: 120000
+- assertVisible: 'Offline item\n未送信'
+- runScript: scripts/state.js
+- assertTrue: ${output.todoCount == 0 && output.dropped >= 1}
+- takeScreenshot: offline
+- runScript:
+    file: scripts/control.js
+    env:
+      ACTION: online
+- tapOn:
+    id: retry
+- extendedWaitUntil:
+    notVisible:
+      id: offline-banner
+    timeout: 120000
+- assertVisible: 'Offline item\n同期済み'
+- runScript: scripts/state.js
+- assertTrue: ${output.todoCount == 1 && output.titles == 'Offline item'}
+- takeScreenshot: back-online

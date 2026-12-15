@@ -128,6 +128,7 @@ import {
 import { formatSweep, type LeftoverSweep } from "./leftover-processes.ts";
 import { LOCAL_INBOX_DIR, LOCAL_OUTBOX_DIR, type LocalForge } from "./local-forge.ts";
 import { autoMerge, type MergeTiming, mergeTimingFromEnv, summarizeGate } from "./merge.ts";
+import { describedE2eCommands } from "./mobile-platforms.ts";
 import { openForge } from "./open-forge.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
@@ -1496,7 +1497,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
         branch,
         setupCommands: config.setup,
         checkCommands: config.check.commands,
-        e2eCommands: config.e2e.commands,
+        e2eCommands: describedE2eCommands(config),
         evidencePaths: config.e2e.evidence,
         protectedPaths: config.protectedPaths,
         baselineJudged,
@@ -2039,6 +2040,7 @@ export function judgePassed(input: {
     issueLabels: input.issueLabels,
     issueEdit: input.issueEdit,
     e2e,
+    unverifiedPlatforms: gate.mobilePlatforms?.unverified ?? [],
     modes: input.config.modes,
     profile: input.config.profile,
     // 障害の重大度とセキュリティの事案（M6 #199）。取り込んだときのラベルで決める

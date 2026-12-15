@@ -39,3 +39,39 @@ test("設定の production.deny は、語の並びの頭で当てる", () => {
   assert.equal(productionCommandsIn("KUBECTL.EXE Apply -f x.yaml", ["kubectl apply"]).length, 1);
   assert.equal(productionCommandsIn("kubectl get pods", ["kubectl apply"]).length, 0);
 });
+
+test("スマホのストアへの提出・利用者に届く配布・実機への署名は止め、エミュレーターとシミュレーターは通す（M7 #235）", () => {
+  const hit = (text: string) => productionCommandsIn(text).map((h) => h.command);
+  assert.deepEqual(hit("bundle exec fastlane deliver --force"), ["fastlane deliver"]);
+  assert.deepEqual(hit("fastlane run upload_to_play_store track:internal"), [
+    "fastlane run upload_to_play_store",
+  ]);
+  assert.deepEqual(hit("fastlane test"), []);
+  assert.deepEqual(hit("npx eas-cli build --profile e2e"), []);
+  assert.equal(hit("eas update --branch production").length, 1);
+  assert.deepEqual(hit("eas submit -p ios"), ["eas submit ios"]);
+  assert.equal(hit("eas build --platform android --auto-submit").length, 1);
+  assert.deepEqual(hit("eas build --platform android --local"), []);
+  assert.equal(hit("xcrun altool --upload-app -f App.ipa -t ios").length, 1);
+  assert.equal(hit("xcrun notarytool submit App.zip").length, 1);
+  assert.deepEqual(hit("xcrun simctl boot 'iPhone 17'"), []);
+  assert.equal(hit("firebase appdistribution:distribute app.apk").length, 1);
+  assert.equal(hit("appcenter codepush release-react -a o/a").length, 1);
+  assert.equal(hit("./gradlew :app:publishReleaseBundle").length, 1);
+  assert.deepEqual(hit("./gradlew publishToMavenLocal assembleDebug"), []);
+  assert.deepEqual(hit("gradlew.bat assembleDebug connectedAndroidTest"), []);
+  assert.deepEqual(hit("flutter build apk --debug && maestro test .maestro"), []);
+});
+
+test("xtool は Apple の開発者アカウントと実機に触れる操作を止め、署名しないビルドは通す（M7 #235）", () => {
+  const hit = (text: string) => productionCommandsIn(text).length > 0;
+  assert.equal(hit("xtool auth login"), true);
+  assert.equal(hit("xtool ds teams"), true);
+  assert.equal(hit("xtool dev"), true);
+  assert.equal(hit("xtool dev run"), true);
+  assert.equal(hit("xtool dev build --sign"), true);
+  assert.equal(hit("xtool install App.ipa"), true);
+  assert.equal(hit("xtool dev build"), false);
+  assert.equal(hit("xtool dev generate-xcode-project"), false);
+  assert.equal(hit("xtool devices"), false);
+});

@@ -3,6 +3,9 @@
 // クラウドのデプロイと、本番のリソースの書き換え（AWS・Google Cloud・Firebase・Azure・Cloudflare・Terraform・
 // Pulumi など）を、コマンドの名前と引数の字句だけで見分ける。手元のエミュレーターの操作（`sam local`・
 // `firebase emulators:*`・`wrangler dev`・`--endpoint-url` が手元の `aws` など）は通す。
+// スマホのアプリのストアへの提出と、利用者の端末に届く配布（OTA の更新・テスターへの配布）、Apple の開発者
+// アカウントと実機に触れる操作（xtool）も同じ扱いにする（docs/decisions.md「M7 #235」）。エミュレーターと
+// シミュレーターの操作は通す。
 // 使う場所：PreToolUse hook（作業役の Bash・PowerShell。plugin/lib/pre-tool-use-hook.ts）、検証ゲート（設定の
 // setup・check・e2e のコマンド。packages/cli/src/gate.ts）、コマンドの発見（候補から外す。command-discovery.ts）。
 // 字句だけで判定するので、スクリプトのファイルや npm の scripts の中のコマンドは見えない。その分は、コマンドに
@@ -49,6 +52,7 @@ const LAUNCHERS = new Set([
   "time",
   "nohup",
   "command",
+  "bundle",
 ]);
 const LAUNCHER_WORDS = new Set(["exec", "x", "dlx", "run", "--"]);
 
@@ -113,6 +117,9 @@ function endpointOf(args: readonly string[]): string | null {
 const DEPLOY =
   "本番のクラウドへのデプロイとリソースの書き換えは Okloom の外（人か利用者の CI/CD）で行います";
 const LOCAL_ONLY = "手元のエミュレーターだけを使ってください";
+const STORE =
+  "スマホのアプリのストアへの提出と、利用者やテスターの端末に届く配布は Okloom の外（人か利用者の CI/CD）で行います";
+const SIMULATOR_ONLY = "エミュレーターとシミュレーターだけを使ってください";
 
 type Rule = (args: readonly string[]) => string | null;
 
@@ -185,6 +192,39 @@ const RULES: Readonly<Record<string, Rule>> = {
   terraform: (args) => terraformRule(args),
   tofu: (args) => terraformRule(args),
   terragrunt: (args) => terraformRule(args),
+  fastlane: (args) => fastlaneRule(args),
+  eas: (args) => easRule(args),
+  expo: (args) =>
+    ["publish", "publish:rollback", "publish:set"].includes(positionals(args)[0] ?? "")
+      ? `expo ${positionals(args)[0]} は利用者の端末に更新を届けます。${STORE}`
+      : null,
+  appcenter: (args) => {
+    const sub = positionals(args);
+    if (sub[0] === "distribute" || (sub[0] === "codepush" && sub[1]?.startsWith("release")))
+      return `appcenter ${sub.slice(0, 2).join(" ")} は利用者かテスターの端末に届きます。${STORE}`;
+    return null;
+  },
+  "code-push": (args) =>
+    (positionals(args)[0] ?? "").startsWith("release") || positionals(args)[0] === "promote"
+      ? `code-push は利用者の端末に更新を届けます。${STORE}`
+      : null,
+  xcrun: (args) => {
+    const sub = positionals(args)[0] ?? "";
+    if (
+      sub === "altool" &&
+      args.some((a) => /^--(upload|validate)-(app|package)$/.test(a) || a === "--notarize-app")
+    )
+      return `xcrun altool の提出は App Store Connect に届きます。${STORE}`;
+    if (
+      sub === "notarytool" &&
+      ["submit", "store-credentials"].includes(positionals(args)[1] ?? "")
+    )
+      return `xcrun notarytool は Apple の公証のサービスに届きます。${STORE}`;
+    return null;
+  },
+  xtool: (args) => xtoolRule(args),
+  gradle: (args) => gradleRule(args),
+  gradlew: (args) => gradleRule(args),
   pulumi: (args) => {
     const sub = positionals(args);
     if (["up", "update", "destroy", "refresh", "import", "cancel"].includes(sub[0] ?? ""))
@@ -216,6 +256,92 @@ function terraformRule(args: readonly string[]): string | null {
     return DEPLOY;
   if (sub[0] === "workspace" && sub[1] === "delete") return DEPLOY;
   return null;
+}
+
+/** fastlane の、ストアへの提出・署名の資格情報の書き換え・テスターへの配布をするアクション */
+const FASTLANE_ACTIONS = new Set([
+  "deliver",
+  "upload_to_app_store",
+  "appstore",
+  "pilot",
+  "upload_to_testflight",
+  "testflight",
+  "supply",
+  "upload_to_play_store",
+  "upload_to_play_store_internal_app_sharing",
+  "match",
+  "sync_code_signing",
+  "match_nuke",
+  "cert",
+  "get_certificates",
+  "sigh",
+  "get_provisioning_profile",
+  "produce",
+  "create_app_online",
+  "pem",
+  "precheck",
+  "firebase_app_distribution",
+  "appcenter_upload",
+  "app_store_connect_api_key",
+]);
+
+/**
+ * fastlane は、提出などのアクションを直接動かすもの（`fastlane deliver`・`fastlane run upload_to_app_store`）を
+ * 止める。利用者が名前を付けたレーン（`fastlane release`）の中身は字句では見えないので、環境から認証情報を
+ * 取り除くこと（cloud-env.ts）で守る
+ */
+function fastlaneRule(args: readonly string[]): string | null {
+  const sub = positionals(args);
+  const action = sub[0] === "run" ? (sub[1] ?? "") : (sub[0] ?? "");
+  return FASTLANE_ACTIONS.has(action) ? `fastlane ${action} は ${STORE}` : null;
+}
+
+function easRule(args: readonly string[]): string | null {
+  const sub = positionals(args)[0] ?? "";
+  if (sub === "submit" || sub.startsWith("update") || sub === "deploy")
+    return `eas ${sub} は利用者の端末かストアに届きます。${STORE}`;
+  if (sub === "build" && hasOption(args, "--auto-submit"))
+    return `eas build --auto-submit はストアに提出します。${STORE}`;
+  if (
+    /^(channel|branch):(create|edit|delete|rollout|rename|pause|resume|insert)/.test(sub) ||
+    /^(secret|env):(create|update|delete|push)/.test(sub)
+  )
+    return `eas ${sub} は利用者に届く配布の設定か秘密を書き換えます。${STORE}`;
+  return null;
+}
+
+/**
+ * xtool（SwiftPM のアプリを iOS の実機向けに作って入れる道具）は、Apple の開発者アカウントの認証と、
+ * 証明書・プロファイルの作成（署名）と、実機への出し入れを止める。署名しないビルドと Xcode の
+ * プロジェクトの生成、端末の一覧は通す
+ */
+function xtoolRule(args: readonly string[]): string | null {
+  const sub = positionals(args);
+  const first = sub[0] ?? "";
+  if (["auth", "ds", "install", "uninstall", "launch"].includes(first))
+    return `xtool ${first} は Apple の開発者アカウントか実機に触れます。${SIMULATOR_ONLY}`;
+  if (first === "dev") {
+    const second = sub[1] ?? "run";
+    if (
+      second === "run" ||
+      (second === "build" && (hasOption(args, "--sign") || args.includes("-s")))
+    )
+      return `xtool dev ${second} は開発者アカウントで署名して実機に入れます。${SIMULATOR_ONLY}`;
+  }
+  return null;
+}
+
+/**
+ * Gradle は、成果物を公開するタスク（Gradle Play Publisher の publish・promote と、Maven への publish）を止める。
+ * 手元に置くだけの publishToMavenLocal は通す
+ */
+function gradleRule(args: readonly string[]): string | null {
+  const task = positionals(args)
+    .map((w) => w.split(":").pop() ?? w)
+    .find((w) => /^(publish|promote)/.test(w) && !w.startsWith("publishtomavenlocal"));
+  return task === undefined
+    ? null
+    : `gradle の ${task} は成果物をストアかリポジトリに公開します。${STORE}`;
 }
 
 /** wrangler の、手元にも本番にも向けられる資源（--local のときだけ書き換えを通す） */

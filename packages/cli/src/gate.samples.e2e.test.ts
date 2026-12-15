@@ -1,6 +1,6 @@
 /**
- * ビルドした検証ゲート（dist/gate.js）を、本物のサンプルアプリ 5 つ（examples/web-ts・examples/cli-py・examples/api-ts・examples/cloud-py・
- * examples/desktop-ts）に
+ * ビルドした検証ゲート（dist/gate.js）を、本物のサンプルアプリ 6 つ（examples/web-ts・examples/cli-py・examples/api-ts・examples/cloud-py・
+ * examples/desktop-ts・examples/mobile-flutter）に
  * かけて、通る場合と落ちる場合（check の失敗、E2E の失敗、証拠がない、保護されたパスの変更、時間切れ）を
  * 確かめる。障害の Issue の再現テスト（decisions.md「M6 #200」）は、ベースに障害を仕込み、作業役の修正と再現テストを
  * その上にコミットして確かめる。
@@ -9,7 +9,7 @@
  * Chromium や uv・Python・Electron（画面のない Linux では xvfb-run の中で動かす）が要る。そのため環境変数 OKLOOM_GATE_SAMPLES にサンプルの名前（カンマ区切り）が
  * あるときだけ動かす。CI ではサンプルのジョブ（ci.yml）で動かす。
  *
- *   OKLOOM_GATE_SAMPLES=web-ts,cli-py,api-ts,cloud-py,desktop-ts node --test packages/cli/src/gate.samples.e2e.test.ts
+ *   OKLOOM_GATE_SAMPLES=web-ts,cli-py,api-ts,cloud-py,desktop-ts,mobile-flutter node --test packages/cli/src/gate.samples.e2e.test.ts
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -73,6 +73,11 @@ type Sample = {
   readonly stateEvidence?: boolean;
   /** E2E がスクリーンショットと操作の記録（Playwright のトレース）を証拠に残すか（M7 #234） */
   readonly screenEvidence?: boolean;
+  /**
+   * スマホのアプリか（M7 #235）。E2E は設定の e2e.platforms に OS ごとにあり、ゲートはこの機械で動かせる OS のもの
+   * だけを動かして、スクリーンショットと結果を e2e-results/<OS>/ に残す
+   */
+  readonly mobile?: boolean;
   /** ベースで、証拠の置き場所をどこにも出力されない場所に変える（証拠がない場合） */
   readonly configFile: string;
   /** 型や lint で落ちる変更 */
@@ -327,6 +332,50 @@ test("削除すると、編集欄が空になる", { tag: "@delete" }, async ({ 
       failsAt: "e2e",
     },
   },
+  {
+    // スマホのアプリ（M7 #235）。E2E はエミュレーター（Android）かシミュレーター（iOS）を起動し、Maestro で画面を操作する
+    name: "mobile-flutter",
+    mobile: true,
+    configFile: ".okloom/config.json",
+    breakCheck: appendTo("lib/todo.dart", "final int broken = 'x';\n"),
+    // Android の通知の権限を、許可されても拒否されたと返す（単体テストは OS を通らない）
+    breakE2e: replaceIn(
+      "android/app/src/main/kotlin/dev/okloom/okloom_todo/MainActivity.kt",
+      '"requestNotifications" -> requestNotifications(result)',
+      '"requestNotifications" -> result.success(false)',
+    ),
+    // 起動の途中で止まり、画面を出さないアプリにする
+    hangE2e: replaceIn(
+      "lib/main.dart",
+      "  WidgetsFlutterBinding.ensureInitialized();\n",
+      "  WidgetsFlutterBinding.ensureInitialized();\n  await Future<void>.delayed(const Duration(days: 1));\n",
+    ),
+    touchProtected: appendTo("e2e/flows/01_add_and_sync.yaml", "# 期待値を緩める\n"),
+    // 81 文字の題名を断らない障害。既存のテストは 80 文字の境目を見ていない前提で、再現テストを足す
+    incident: {
+      plantBug: replaceIn(
+        "lib/todo.dart",
+        "trimmed.runes.length > 80",
+        "trimmed.runes.length > 800",
+      ),
+      fix: replaceIn("lib/todo.dart", "trimmed.runes.length > 800", "trimmed.runes.length > 80"),
+      reproTest: writeTo(
+        "test/title_limit_test.dart",
+        `import 'package:flutter_test/flutter_test.dart';
+import 'package:okloom_todo/todo.dart';
+
+// 障害の再現：81 文字の題名を断らない
+void main() {
+  test('81 文字の題名は断る', () {
+    expect(validateTitle('a' * 81), '題名は 80 文字までです');
+  });
+}
+`,
+      ),
+      testPath: "examples/mobile-flutter/test/title_limit_test.dart",
+      failsAt: "check",
+    },
+  },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), "okloom-gate-samples-"));
@@ -441,6 +490,28 @@ for (const sample of SAMPLES) {
           ),
           result.evidence.map((file) => file.path).join(", "),
         );
+      }
+      if (sample.mobile === true) {
+        // 動かせた OS ごとに、フローが撮ったスクリーンショット（画像）と結果（JUnit XML）を残す。
+        // iOS は macOS でしか動かないので、ほかの OS では未確認として理由と一緒に残す
+        const verified = result.mobilePlatforms?.verified ?? [];
+        assert.ok(verified.length > 0, JSON.stringify(result.mobilePlatforms));
+        for (const os of verified) {
+          const paths = result.evidence.map((file) => file.path);
+          assert.ok(paths.includes(`e2e-results/${os}/junit.xml`), paths.join(", "));
+          assert.ok(
+            result.evidence.some(
+              (file) => file.kind === "image" && file.path.startsWith(`e2e-results/${os}/maestro/`),
+            ),
+            paths.join(", "),
+          );
+        }
+        if (process.platform !== "darwin") {
+          assert.deepEqual(
+            result.mobilePlatforms?.unverified.map((p) => p.platform),
+            ["ios"],
+          );
+        }
       }
       if (sample.stateEvidence === true) {
         // 処理の後のエミュレーターの状態を、テストごとの JSON で残す

@@ -61,6 +61,7 @@ test("このリポジトリ：Okloom 自身と examples を、プロジェクト
       "examples/cli-py",
       "examples/cloud-py",
       "examples/desktop-ts",
+      "examples/mobile-flutter",
       "examples/shelf-py",
       "examples/web-ts",
     ],
@@ -175,6 +176,21 @@ test("このリポジトリ：Okloom 自身と examples を、プロジェクト
   assert.deepEqual(names(stack(desktop, "node").frameworks), ["electron"]);
   for (const other of projects.filter((p) => p.path !== "examples/desktop-ts"))
     assert.deepEqual(other.desktop, [], other.path);
+
+  // スマホのサンプル（M7 #235）：Flutter と、flutter create が作るネイティブの Android と iOS のプロジェクトを
+  // スマホの印として見つける。android/・ios/ の下の Gradle や Xcode のファイルは、別のプロジェクトにしない
+  const mobile = project(projects, "examples/mobile-flutter");
+  assert.deepEqual(
+    mobile.mobile.map((m) => [m.name, m.evidence.map((e) => e.detail)]),
+    [
+      ["android", ["android/app/build.gradle.kts"]],
+      ["flutter", ["flutter（android・ios）"]],
+      ["ios", ["ios/Runner.xcodeproj/project.pbxproj"]],
+    ],
+  );
+  assert.deepEqual(mobile.desktop, []);
+  for (const other of projects.filter((p) => p.path !== "examples/mobile-flutter"))
+    assert.deepEqual(other.mobile, [], other.path);
 
   const shelf = project(projects, "examples/shelf-py");
   assert.deepEqual(
@@ -439,6 +455,7 @@ test("対応していないスタックでも落ちずに、印を挙げて不�
       databases: [],
       cloud: [],
       desktop: [],
+      mobile: [],
       workspaces: [],
       unsupported: [],
     },
@@ -470,5 +487,68 @@ test("workspaces はオブジェクトの形（packages）と ** も読む", () 
       [".", ["apps/a", "apps/b/c"]],
       ["other", []],
     ],
+  );
+});
+
+test("スマホの印：依存・ネイティブのファイル・Flutter のスマホの OS のディレクトリ・E2E の道具・xtool から見つけ、OS のディレクトリは親のプロジェクトの一部とみなす（M7 #235）", () => {
+  const { projects } = detectStacks(
+    viewOf({
+      "rn/package.json": JSON.stringify({
+        dependencies: { "react-native": "0.80.0", react: "^19" },
+        devDependencies: { detox: "^20" },
+      }),
+      "rn/android/build.gradle": "buildscript {}\n",
+      "rn/android/app/build.gradle": 'apply plugin: "com.android.application"\n',
+      "rn/android/app/src/main/AndroidManifest.xml": "<manifest/>\n",
+      "rn/ios/Rn.xcodeproj/project.pbxproj": "SDKROOT = iphoneos;\n",
+      "rn/ios/Podfile": "",
+      "rn/.detoxrc.js": "module.exports = {}\n",
+      "rn/node_modules/x/android/src/main/AndroidManifest.xml": "<manifest/>\n",
+      "fl/pubspec.yaml": "name: fl\ndependencies:\n  flutter:\n    sdk: flutter\n",
+      "fl/android/build.gradle.kts": "",
+      "fl/android/app/build.gradle.kts": 'plugins { id("com.android.application") }\n',
+      "fl/ios/Runner.xcodeproj/project.pbxproj": "SDKROOT = iphoneos;\n",
+      "fl/.maestro/start.yaml": "appId: x\n---\n- launchApp\n",
+      "native/settings.gradle.kts": "",
+      "native/build.gradle.kts": "",
+      "native/app/build.gradle.kts": 'plugins { id("com.android.application") }\n',
+      "swift/Package.swift": "// swift-tools-version: 6.0\n",
+      "swift/xtool.yml": "version: 1\nbundleID: com.example.app\n",
+      "mac/Package.swift": "",
+      "mac/Mac.xcodeproj/project.pbxproj": "SDKROOT = macosx;\n",
+    }),
+  );
+  const of = (path: string) =>
+    project(projects, path).mobile.map((d) => [d.name, d.evidence.map((e) => e.detail)]);
+  assert.deepEqual(
+    projects.map((p) => p.path),
+    ["fl", "mac", "native", "native/app", "rn", "swift"],
+    "Node と Flutter のプロジェクトの下の android/・ios/ は別のプロジェクトにしない",
+  );
+  assert.deepEqual(of("rn"), [
+    ["android", ["android/app/build.gradle"]],
+    ["detox", [".detoxrc.js", "devDependencies.detox"]],
+    ["ios", ["ios/Rn.xcodeproj/project.pbxproj"]],
+    ["react-native", ["dependencies.react-native"]],
+  ]);
+  assert.deepEqual(of("fl"), [
+    ["android", ["android/app/build.gradle.kts"]],
+    ["flutter", ["flutter（android・ios）"]],
+    ["ios", ["ios/Runner.xcodeproj/project.pbxproj"]],
+    ["maestro", [".maestro/start.yaml"]],
+  ]);
+  // 入れ子のプロジェクト（Gradle のモジュール）の中の印は、そのプロジェクトのもの
+  assert.deepEqual(names(project(projects, "native").mobile), []);
+  assert.deepEqual(names(project(projects, "native/app").mobile), ["android"]);
+  assert.deepEqual(of("swift"), [["xtool", ["xtool.yml"]]]);
+  assert.deepEqual(
+    project(projects, "mac").mobile,
+    [],
+    "macOS の Xcode のプロジェクトはスマホの印にしない",
+  );
+  assert.deepEqual(
+    project(projects, "fl").desktop,
+    [],
+    "スマホの OS のディレクトリだけの Flutter はデスクトップの印にしない",
   );
 });

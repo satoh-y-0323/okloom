@@ -64,6 +64,50 @@ test("discoverTestPaths：pytest の引数のディレクトリ。E2E と重な�
   );
 });
 
+test("discoverTestPaths：パスを渡さない flutter test・dart test は、道具の既定の test/", () => {
+  const view = viewOf({
+    "app/pubspec.yaml": "name: app\n",
+    "app/test/a_test.dart": "",
+    "app/integration_test/b_test.dart": "",
+  });
+  const report = discoverTestPaths(
+    view,
+    "app",
+    [
+      { command: "flutter analyze", file: null },
+      { command: "flutter test --coverage", file: "app/README.md" },
+    ],
+    ["integration_test/"],
+  );
+  assert.deepEqual(report.found, [
+    {
+      path: "test/",
+      basis: "command",
+      file: "app/README.md",
+      detail:
+        "通った check のコマンド `flutter test --coverage` → flutter test の既定の置き場所 test/",
+    },
+  ]);
+  // パスを渡せば、渡したものだけ。test/ がなければ既定は出さない
+  const named = discoverTestPaths(
+    view,
+    "app",
+    [{ command: "dart test test/a_test.dart", file: null }],
+    [],
+  );
+  assert.deepEqual(
+    named.found.map((f) => [f.path, f.basis]),
+    [["test/a_test.dart", "command"]],
+  );
+  const none = discoverTestPaths(
+    viewOf({ "pubspec.yaml": "name: app\n", "lib/a.dart": "" }),
+    ".",
+    [{ command: "flutter test", file: null }],
+    [],
+  );
+  assert.deepEqual(none.found, []);
+});
+
 test("discoverTestPaths：コマンドに場所がなければ pytest の testpaths、それもなければディレクトリの名前", () => {
   const checks = [{ command: "uv run pytest", file: null }];
   const config = discoverTestPaths(

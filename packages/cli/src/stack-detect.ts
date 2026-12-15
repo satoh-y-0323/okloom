@@ -1131,6 +1131,120 @@ function desktopFileEntries(
   return entries;
 }
 
+/**
+ * スマホの印（docs/decisions.md「M7 #235」）。依存の名前（頭が `@capacitor/` などなら頭で当てる）から、
+ * スマホのアプリの枠組みか E2E の道具の名前を引く表
+ */
+const MOBILE_PACKAGES: Readonly<Record<string, string>> = {
+  "react-native": "react-native",
+  expo: "expo",
+  "@nativescript/core": "nativescript",
+  "@nativescript/android": "nativescript",
+  "@nativescript/ios": "nativescript",
+  detox: "detox",
+  appium: "appium",
+  buildozer: "kivy",
+};
+const MOBILE_PACKAGE_PREFIXES: readonly (readonly [string, string])[] = [
+  ["@capacitor/android", "capacitor"],
+  ["@capacitor/ios", "capacitor"],
+];
+
+/** スマホの印になるファイル（プロジェクトのディレクトリからの相対のパス）。中身で決めるものは when で見る */
+const MOBILE_FILES: readonly {
+  readonly file: RegExp;
+  readonly name: string;
+  readonly when?: RegExp;
+}[] = [
+  { file: /(^|\/)src\/main\/AndroidManifest\.xml$/, name: "android" },
+  { file: /(^|\/)build\.gradle(\.kts)?$/, name: "android", when: /com\.android\.application/ },
+  {
+    file: /(^|\/)[^/]+\.xcodeproj\/project\.pbxproj$/,
+    name: "ios",
+    when: /SDKROOT = iphoneos/,
+  },
+  { file: /^xtool\.yml$/, name: "xtool" },
+  { file: /^capacitor\.config\.(json|[cm]?[jt]s)$/, name: "capacitor" },
+  { file: /^\.detoxrc(\.[cm]?js|\.json)?$|^detox\.config\.[cm]?js$/, name: "detox" },
+  { file: /^\.maestro\/.+\.ya?ml$/, name: "maestro" },
+  { file: /^[^/]+\.csproj$/, name: "maui", when: /<UseMaui>\s*true\s*<\/UseMaui>/i },
+  {
+    file: /(^|\/)build\.gradle\.kts$/,
+    name: "kotlin-multiplatform",
+    when: /kotlin\(\s*"multiplatform"\s*\)|kotlin\.multiplatform/,
+  },
+];
+
+/** スマホの OS のディレクトリ（Flutter・React Native などが親のプロジェクトの下に置く） */
+const MOBILE_PLATFORM_DIRS = ["android", "ios"] as const;
+
+/** 依存の名前からスマホの印を引く */
+function mobilePackage(name: string): string | undefined {
+  const lower = name.toLowerCase();
+  return (
+    MOBILE_PACKAGES[lower] ??
+    MOBILE_PACKAGE_PREFIXES.find(([prefix]) => lower.startsWith(prefix))?.[1]
+  );
+}
+
+/**
+ * プロジェクトのディレクトリのファイルから、スマホの印を集める。Flutter は pubspec.yaml に flutter があり、
+ * スマホの OS のディレクトリ（android/・ios/）があるときだけ印にする。同じ名前の印は証拠を 1 つにまとめる
+ */
+function mobileFileEntries(
+  ctx: Context,
+  dir: string,
+  nested: readonly string[],
+): { name: string; tag: string | null; evidence: Evidence }[] {
+  const entries: { name: string; tag: string | null; evidence: Evidence }[] = [];
+  const prefix = dir === "." ? "" : `${dir}/`;
+  // 入れ子のプロジェクトの中の印は、そのプロジェクトのもの
+  const under = ctx
+    .filesUnder(dir)
+    .filter((file) => !nested.some((other) => file.startsWith(`${other}/`)));
+  const seen = new Set<string>();
+  for (const file of under) {
+    const relative = file.slice(prefix.length);
+    if (relative.split("/").some((segment) => IGNORED_SEGMENTS.has(segment))) continue;
+    for (const rule of MOBILE_FILES) {
+      if (seen.has(rule.name) || !rule.file.test(relative)) continue;
+      if (rule.when !== undefined && !rule.when.test(ctx.text(file) ?? "")) continue;
+      seen.add(rule.name);
+      entries.push({ name: rule.name, tag: null, evidence: { file, detail: relative } });
+    }
+  }
+  const pubspec = joinPath(dir, "pubspec.yaml");
+  if (ctx.has(dir, "pubspec.yaml") && /^\s+flutter:/m.test(ctx.text(pubspec) ?? "")) {
+    const platforms = MOBILE_PLATFORM_DIRS.filter((os) =>
+      under.some((f) => f.startsWith(`${prefix}${os}/`)),
+    );
+    if (platforms.length > 0) {
+      entries.push({
+        name: "flutter",
+        tag: null,
+        evidence: { file: pubspec, detail: `flutter（${platforms.join("・")}）` },
+      });
+    }
+  }
+  return entries;
+}
+
+/** スマホの印を探すときに見ないディレクトリ（ビルドの出力と依存） */
+const IGNORED_SEGMENTS = new Set(["node_modules", "build", "Pods", ".dart_tool", ".gradle"]);
+
+/**
+ * スマホとデスクトップの OS のディレクトリ（`android/`・`ios/` など）が、Node か Flutter のプロジェクトの下にあれば、
+ * その中の `build.gradle` などを別のプロジェクトにせず、親のプロジェクトの一部とみなす（M7 #235）
+ */
+function platformChildOf(dir: string, owners: (candidate: string) => boolean): boolean {
+  const segments = dir === "." ? [] : dir.split("/");
+  return segments.some(
+    (segment, index) =>
+      ["android", "ios", "macos", "windows", "linux"].includes(segment) &&
+      owners(index === 0 ? "." : segments.slice(0, index).join("/")),
+  );
+}
+
 /** プロジェクトを見つけ、プロジェクトごとにスタックを検出する */
 export function detectStacks(view: RepoView): Detection {
   const ctx = new Context(view);
@@ -1144,10 +1258,13 @@ export function detectStacks(view: RepoView): Detection {
     }
   }
   const unsupportedDirs = new Map<string, string[]>();
+  const owners = (candidate: string): boolean =>
+    nodeDirs.has(candidate) || view.files.includes(joinPath(candidate, "pubspec.yaml"));
   for (const file of view.files) {
     const base = baseOf(file);
     if ((UNSUPPORTED_MARKERS as readonly string[]).includes(base) || base.endsWith(".csproj")) {
       const dir = dirOf(file);
+      if (platformChildOf(dir, owners)) continue;
       unsupportedDirs.set(dir, [...(unsupportedDirs.get(dir) ?? []), base]);
     }
   }
@@ -1210,6 +1327,11 @@ export function detectStacks(view: RepoView): Detection {
     const databaseEntries: { name: string; tag: string | null; evidence: Evidence }[] = [];
     const cloudEntries = cloudFileEntries(ctx, dir, composeOf.get(dir) ?? []);
     const desktopEntries = desktopFileEntries(ctx, dir);
+    const mobileEntries = mobileFileEntries(
+      ctx,
+      dir,
+      [...projectDirs].filter((other) => other !== dir && within(other, dir)),
+    );
     if (nodeDirs.has(dir) && !members.has(dir)) {
       const stack = nodeStack(ctx, dir);
       stacks.push(stack);
@@ -1232,6 +1354,9 @@ export function detectStacks(view: RepoView): Detection {
         const desktop = desktopPackage(dep.name);
         if (desktop !== undefined)
           desktopEntries.push({ name: desktop, tag: null, evidence: dep.evidence });
+        const mobile = mobilePackage(dep.name);
+        if (mobile !== undefined)
+          mobileEntries.push({ name: mobile, tag: null, evidence: dep.evidence });
       }
     }
     if (pythonDirs.has(dir)) {
@@ -1248,6 +1373,9 @@ export function detectStacks(view: RepoView): Detection {
         const desktop = desktopPackage(dep.name);
         if (desktop !== undefined)
           desktopEntries.push({ name: desktop, tag: null, evidence: dep.evidence });
+        const mobile = mobilePackage(dep.name);
+        if (mobile !== undefined)
+          mobileEntries.push({ name: mobile, tag: null, evidence: dep.evidence });
       }
     }
     for (const file of composeOf.get(dir) ?? []) {
@@ -1259,6 +1387,7 @@ export function detectStacks(view: RepoView): Detection {
       databases: mergeDatabases(databaseEntries),
       cloud: mergeDatabases(cloudEntries),
       desktop: mergeDatabases(desktopEntries),
+      mobile: mergeDatabases(mobileEntries),
       workspaces: workspaceOf.get(dir) ?? [],
       unsupported: unsupportedDirs.get(dir) ?? [],
     });

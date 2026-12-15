@@ -454,7 +454,7 @@ test("費用：残りを --max-budget-usd とプロンプトで渡し、合計�
   );
   const first = overshoot.run("--no-merge");
   assert.equal(first.status, 1, first.detail);
-  assert.equal(overshoot.calls().length, 1);
+  assert.equal(overshoot.calls().length, 1, first.detail);
   assert.equal(argOf(overshoot.calls()[0], "--max-budget-usd"), "1");
   assert.deepEqual(overshoot.issue(30)?.labels, [
     "okloom",

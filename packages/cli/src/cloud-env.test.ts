@@ -64,3 +64,26 @@ test("claude を Bedrock で動かすときは、claude に渡す環境だけ AW
   assert.equal(command.AWS_PROFILE, undefined);
   assert.equal(command.AWS_CONFIG_FILE, join(sealedDir, "aws-config"));
 });
+
+test("スマホのストアへの提出と配布の認証情報も除き、Android の SDK などの置き場所は残す（M7 #235）", () => {
+  const env = withoutCloudCredentials(
+    {
+      EXPO_TOKEN: "e",
+      APP_STORE_CONNECT_API_KEY_PATH: "/k.p8",
+      SUPPLY_JSON_KEY_DATA: "{}",
+      MATCH_PASSWORD: "m",
+      ANDROID_HOME: "/sdk",
+      JAVA_HOME: "/jdk",
+    },
+    { platform: "linux", sealedDir },
+  );
+  for (const name of [
+    "EXPO_TOKEN",
+    "APP_STORE_CONNECT_API_KEY_PATH",
+    "SUPPLY_JSON_KEY_DATA",
+    "MATCH_PASSWORD",
+  ])
+    assert.equal(env[name], undefined, name);
+  assert.equal(env.ANDROID_HOME, "/sdk");
+  assert.equal(env.JAVA_HOME, "/jdk");
+});

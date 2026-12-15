@@ -1,0 +1,682 @@
+// スマホの E2E：dart run e2e/run.dart <android|ios>
+//
+// 1 回の中で、同期のサーバーを起動し、エミュレーター（Android）かシミュレーター（iOS）を
+// 新しく起動して起動しきるのを待ち、アプリをビルドして入れ、Maestro のフロー（e2e/flows/）を動かし、
+// 最後に端末を止める。証拠は e2e-results/<OS>/ に書く：
+//   junit.xml           Maestro の結果
+//   maestro/            フローが撮ったスクリーンショットと、Maestro の操作の記録
+//   server-state.json   終わったときの同期のサーバーの状態
+//   maestro-output.txt  Maestro の出力
+//   driver-startup-timeout.txt  Maestro のドライバーの準備が上限に当たって止まったときの、上限と経った時間
+//   device.log          端末の起動の出力（Android。標準エラーは device-stderr.log）
+//   logcat.txt          起動しきってから止めるまでの端末のログ（Android）
+//   diagnosis.txt       落ちたときの端末の状態（Android。プロセス・adb の見え方・各ログの末尾）。
+//                       同じ内容を標準エラーにも出す（一時的な場所で動かす検証ゲートの失敗の文にも残るように）
+//
+// 端末を起動したままにしないのは、検証ゲートがコマンドの終わりと出力の閉じで次へ進み、
+// 残ったプロセスを片付けるため（ルートの docs/decisions.md「M7 #235」）。
+//
+// 環境変数：
+//   OKLOOM_ANDROID_AVD            使う AVD（既定 okloom-mobile）
+//   OKLOOM_ANDROID_EMULATOR_PORT  エミュレーターのポート（既定は空いているもの）
+//   OKLOOM_IOS_DEVICE_TYPE        シミュレーターの機種の識別子（既定はランタイムで動かせるいちばん新しい iPhone）
+//   OKLOOM_IOS_RUNTIME            iOS のランタイムの識別子（既定はいちばん新しく、動かせる機種がいちばん多いもの）
+//   MAESTRO_DRIVER_STARTUP_TIMEOUT  Maestro がドライバーの準備を待つ上限（ミリ秒。既定 600000）
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'sync_server.dart';
+
+const appId = 'dev.okloom.okloomTodo';
+
+/// 端末が起動しきるのを待つ上限。止まったときに抜け出すためだけのもの
+const bootLimit = Duration(minutes: 10);
+
+/// アプリが同期のサーバーにつなぐ・応答を待つ上限（秒）。アプリの既定（10 秒）は、遅い機械（CI の macOS）が
+/// 止まりがちな間に来て、届いたはずの送信を「未送信」と判定した。E2E の「通信が切れたとき」はサーバーが
+/// すぐにつながりを切るのでこの上限を待たず、ここでは止まったときに抜け出すためだけに使う
+/// （ルートの docs/decisions.md「M7 #235」）
+const syncTimeoutSeconds = 120;
+
+/// Maestro が端末の中のドライバー（iOS は XCTest）の準備を待つ上限（ミリ秒）。準備ができればその時点で進む。
+/// Maestro の既定の値は、遅い機械（CI の macOS）の普通の遅さで落ちるので、止まったときに抜け出すための安全の
+/// 上限として渡す。環境変数 MAESTRO_DRIVER_STARTUP_TIMEOUT で上書きできる（ルートの docs/decisions.md「M7 #235」）
+const driverStartupLimitMs = 600000;
+
+/// Maestro が、ドライバーの準備が上限までに終わらなかったときに出す文
+final driverTimeoutPattern = RegExp(
+  r'driver not ready in time',
+  caseSensitive: false,
+);
+
+Future<void> main(List<String> args) async {
+  if (args.length != 1 || !const {'android', 'ios'}.contains(args.first)) {
+    stderr.writeln('使い方: dart run e2e/run.dart <android|ios>');
+    exit(2);
+  }
+  final os = args.first;
+  final results = Directory('e2e-results/$os');
+  if (results.existsSync()) results.deleteSync(recursive: true);
+  results.createSync(recursive: true);
+
+  final server = await SyncServer.start();
+  final Device device = os == 'android' ? AndroidDevice(results) : IosDevice();
+  var code = 1;
+  try {
+    // ビルドは端末が要らないので先にする（ビルドと端末を同時に動かさず、メモリの少ない機械でも動かす）
+    await device.build(server.port);
+    await device.start();
+    await device.install();
+    code = await runMaestro(results, [
+      '--device',
+      device.id,
+      'test',
+      'e2e/flows',
+      '--format',
+      'junit',
+      '--output',
+      '${results.path}/junit.xml',
+      '--test-output-dir',
+      '${results.path}/maestro',
+      '--debug-output',
+      '${results.path}/maestro/debug',
+      '-e',
+      'SERVER=http://127.0.0.1:${server.port}',
+      '-e',
+      'APP_ID=$appId',
+    ]);
+  } on E2eFailure catch (failure) {
+    stderr.writeln('E2E を動かせませんでした: ${failure.message}');
+    code = 1;
+  } finally {
+    if (code != 0) await device.diagnose();
+    File('${results.path}/server-state.json').writeAsStringSync(
+      '${const JsonEncoder.withIndent('  ').convert(server.state())}\n',
+    );
+    await device.stop();
+    await server.close();
+  }
+  exit(code);
+}
+
+class E2eFailure implements Exception {
+  E2eFailure(this.message);
+  final String message;
+}
+
+abstract class Device {
+  /// Maestro の --device に渡す識別子
+  String get id;
+  Future<void> build(int serverPort);
+  Future<void> start();
+  Future<void> install();
+  Future<void> stop();
+
+  /// 落ちたときの端末の状態を、証拠と標準エラーに残す（止める前に呼ぶ）
+  Future<void> diagnose();
+}
+
+class AndroidDevice implements Device {
+  AndroidDevice(this.results);
+
+  final Directory results;
+  final avd = Platform.environment['OKLOOM_ANDROID_AVD'] ?? 'okloom-mobile';
+  int? _port;
+  Process? _emulator;
+  int? _emulatorExit;
+  Process? _logcat;
+  Future<void>? _logcatDone;
+
+  @override
+  String get id => 'emulator-$_port';
+
+  @override
+  Future<void> build(int serverPort) async {
+    // エミュレーターからは、手元の機械のループバックが 10.0.2.2 に見える
+    await mustRun('flutter', [
+      'build',
+      'apk',
+      '--debug',
+      '--dart-define=SYNC_URL=http://10.0.2.2:$serverPort',
+      '--dart-define=SYNC_TIMEOUT_SECONDS=$syncTimeoutSeconds',
+    ]);
+  }
+
+  @override
+  Future<void> start() async {
+    _port = await _freePort();
+    // 毎回まっさらな端末にする。-read-only は、AVD に書かず（前の回の権限やデータを持ち越さない）、
+    // 同じ AVD のエミュレーターをほかの E2E と同時に動かせる
+    final emulator = await Process.start('emulator', [
+      '-avd',
+      avd,
+      '-port',
+      '$_port',
+      '-read-only',
+      '-no-snapshot',
+      '-no-window',
+      '-no-audio',
+      '-no-boot-anim',
+      '-gpu',
+      'swiftshader_indirect',
+    ], runInShell: Platform.isWindows);
+    _emulator = emulator;
+    unawaited(emulator.exitCode.then((code) => _emulatorExit = code));
+    final log = File('${results.path}/device.log').openWrite();
+    unawaited(emulator.stdout.pipe(log));
+    // 標準エラーも、落ちたときの原因を調べる証拠に残す
+    unawaited(
+      emulator.stderr.pipe(
+        File('${results.path}/device-stderr.log').openWrite(),
+      ),
+    );
+    stdout.writeln('エミュレーター $avd を $id で起動しました。起動しきるのを待ちます');
+
+    final booted = await waitFor(() async {
+      final exited = _emulatorExit;
+      if (exited != null) {
+        throw E2eFailure(
+          'エミュレーターが終了コード $exited で終わりました（${results.path}/device.log）',
+        );
+      }
+      final result = await Process.run('adb', [
+        '-s',
+        id,
+        'shell',
+        'getprop',
+        'sys.boot_completed',
+      ], runInShell: Platform.isWindows);
+      return result.exitCode == 0 && '${result.stdout}'.trim() == '1';
+    });
+    if (!booted) {
+      throw E2eFailure('エミュレーターが ${bootLimit.inMinutes} 分で起動しきりませんでした');
+    }
+    // OS の画面（権限のダイアログなど）の言語は、手元の機械によらず英語（en-US）でなければならない。
+    // エミュレーターの -change-locale は、起動しきった後に Android の実行環境を起動し直し、その間の
+    // インストールが落ちる（docs/decisions.md「M7 #235」）ので使わず、端末の言語を確かめる
+    final locale = await _locale();
+    if (locale != 'en-US') {
+      throw E2eFailure(
+        'エミュレーターの言語が en-US ではありません（$locale）。AVD $avd の言語を en-US にするか、'
+        'e2e/setup.sh で作り直してください',
+      );
+    }
+    // 起動しきってから止めるまでの端末のログを、落ちたときの原因を調べる証拠に残す
+    final logcat = await Process.start('adb', [
+      '-s',
+      id,
+      'logcat',
+      '-b',
+      'main,system,crash',
+      '-v',
+      'threadtime',
+    ], runInShell: Platform.isWindows);
+    _logcat = logcat;
+    _logcatDone = logcat.stdout.pipe(
+      File('${results.path}/logcat.txt').openWrite(),
+    );
+    unawaited(logcat.stderr.drain<void>());
+    // 画面の動きを止め、操作と待ちを安定させる
+    for (final key in [
+      'window_animation_scale',
+      'transition_animation_scale',
+      'animator_duration_scale',
+    ]) {
+      await capture('adb', [
+        '-s',
+        id,
+        'shell',
+        'settings',
+        'put',
+        'global',
+        key,
+        '0',
+      ]);
+    }
+  }
+
+  /// 端末の言語。利用者が決めた言語（persist.sys.locale）がなければ、システムイメージの既定
+  Future<String> _locale() async {
+    for (final key in ['persist.sys.locale', 'ro.product.locale']) {
+      final value = (await capture('adb', [
+        '-s',
+        id,
+        'shell',
+        'getprop',
+        key,
+      ])).trim();
+      if (value.isNotEmpty) return value;
+    }
+    return '';
+  }
+
+  @override
+  Future<void> install() async {
+    await mustRun('adb', [
+      '-s',
+      id,
+      'install',
+      '-r',
+      'build/app/outputs/flutter-apk/app-debug.apk',
+    ]);
+  }
+
+  @override
+  Future<void> stop() async {
+    final emulator = _emulator;
+    if (emulator == null) return;
+    await Process.run('adb', [
+      '-s',
+      id,
+      'emu',
+      'kill',
+    ], runInShell: Platform.isWindows);
+    final code = await emulator.exitCode
+        .then<int?>((code) => code)
+        .timeout(const Duration(minutes: 1), onTimeout: () => null);
+    if (code == null) emulator.kill(ProcessSignal.sigkill);
+    // 端末が止まれば logcat も終わる。終わらなければ止める
+    final logcat = _logcat;
+    if (logcat != null) {
+      final logcatCode = await logcat.exitCode
+          .then<int?>((code) => code)
+          .timeout(const Duration(seconds: 30), onTimeout: () => null);
+      if (logcatCode == null) logcat.kill(ProcessSignal.sigkill);
+      await _logcatDone;
+    }
+  }
+
+  @override
+  Future<void> diagnose() async {
+    if (_emulator == null) return;
+    final exited = _emulatorExit;
+    final adbDevices = await Process.run('adb', [
+      'devices',
+      '-l',
+    ], runInShell: Platform.isWindows);
+    // adb のサーバーのログ（Linux・macOS は一時ディレクトリの adb.<ユーザー ID>.log）
+    final uid = Platform.isWindows
+        ? ''
+        : '${(await Process.run('id', ['-u'])).stdout}'.trim();
+    final tmp = Platform.environment['TMPDIR'] ?? '/tmp';
+    final host = await _hostLoad();
+    final text = StringBuffer()
+      ..writeln('--- 落ちたときの端末の状態（$id）---')
+      ..writeln(
+        exited == null
+            ? 'エミュレーターのプロセス: 動いている'
+            : 'エミュレーターのプロセス: 終了コード $exited で終わっていた',
+      )
+      ..writeln('adb devices -l:')
+      ..write(adbDevices.stdout)
+      ..write(adbDevices.stderr);
+    text
+      ..writeln('手元の機械の負荷（CPU とメモリ・CPU を多く使うプロセス）:')
+      ..writeln(host);
+    for (final (name, path) in [
+      ('エミュレーターの標準エラー', '${results.path}/device-stderr.log'),
+      ('エミュレーターの出力', '${results.path}/device.log'),
+      ('端末のログ（logcat）', '${results.path}/logcat.txt'),
+      if (uid.isNotEmpty) ('adb のサーバーのログ', '$tmp/adb.$uid.log'),
+    ]) {
+      text.writeln('$name の末尾（$path）:');
+      text.writeln(tail(File(path), 30));
+    }
+    File('${results.path}/diagnosis.txt').writeAsStringSync('$text');
+    stderr.write(text);
+  }
+
+  /// 手元の機械の負荷。エミュレーター（qemu）が CPU とメモリをどれだけ使っていたかも、CPU を多く使う順の
+  /// プロセスの一覧に出る。道具がなければ、そのことを返す
+  Future<String> _hostLoad() async {
+    final commands = Platform.isLinux
+        ? [
+            ['uptime'],
+            ['nproc'],
+            ['free', '-m'],
+            ['ps', '-eo', 'pid,pcpu,pmem,etime,comm', '--sort=-pcpu'],
+          ]
+        : Platform.isMacOS
+        ? [
+            ['uptime'],
+            ['sysctl', '-n', 'hw.ncpu'],
+            ['vm_stat'],
+            ['ps', '-Ao', 'pid,pcpu,pmem,etime,comm', '-r'],
+          ]
+        : <List<String>>[];
+    final text = StringBuffer();
+    for (final command in commands) {
+      try {
+        final result = await Process.run(command.first, command.sublist(1));
+        final lines = const LineSplitter().convert('${result.stdout}');
+        text
+          ..writeln('\$ ${command.join(' ')}')
+          ..writeln(lines.take(15).join('\n'));
+      } on ProcessException catch (error) {
+        text.writeln('（${command.first} を動かせません: ${error.message}）');
+      }
+    }
+    return text.isEmpty ? '（この OS では集めません）' : '$text';
+  }
+
+  /// adb に見えていないエミュレーターのポート（5554 から 5584 の偶数）。同時に動く E2E とぶつかりにくいよう、
+  /// プロセス ID で始める場所をずらす。OKLOOM_ANDROID_EMULATOR_PORT があればそれを使う。
+  /// 5584 より上は、エミュレーター自身が「adb のポートが推奨の範囲 [5555,5586] の外で、ADB が正しく
+  /// 動かないことがある」と警告し、CI で途中から adb に端末が見えなくなった（docs/decisions.md「M7 #235」）
+  Future<int> _freePort() async {
+    final fixed = Platform.environment['OKLOOM_ANDROID_EMULATOR_PORT'];
+    if (fixed != null) return int.parse(fixed);
+    final devices = await capture('adb', ['devices']);
+    const count = 16;
+    for (var i = 0; i < count; i++) {
+      final port = 5554 + 2 * ((pid + i) % count);
+      if (!devices.contains('emulator-$port')) return port;
+    }
+    throw E2eFailure('空いているエミュレーターのポートがありません');
+  }
+}
+
+class IosDevice implements Device {
+  String? _udid;
+
+  // シミュレーターのログは Maestro の記録（maestro/ の logs/）に残る
+  @override
+  Future<void> diagnose() async {}
+
+  @override
+  String get id => _udid!;
+
+  @override
+  Future<void> start() async {
+    final (runtime, deviceType) = await _pickDevice();
+    final udid = (await capture('xcrun', [
+      'simctl',
+      'create',
+      'okloom-e2e-$pid',
+      deviceType,
+      runtime,
+    ])).trim();
+    _udid = udid;
+    // OS の画面（権限のダイアログなど）の言語と地域を、手元の機械によらず英語（en_US）にする。
+    // 起動の前に、端末のデータの置き場所の全体の設定に書く。作った直後の書き込みは、端末の
+    // データの用意と重なって残らないことがあるので、起動の後に実際の値を確かめ、違えば端末の
+    // 中で書き直して起動し直す
+    final preferences =
+        '${Platform.environment['HOME']}/Library/Developer/CoreSimulator/Devices/$udid'
+        '/data/Library/Preferences/.GlobalPreferences';
+    Directory(File(preferences).parent.path).createSync(recursive: true);
+    for (final args in _localeSettings) {
+      await capture('defaults', ['write', preferences, ...args]);
+    }
+    stdout.writeln('シミュレーター $udid（$deviceType・$runtime）を作りました。起動しきるのを待ちます');
+    await _boot(udid);
+    if (await _hasLocale(udid)) return;
+    stdout.writeln('端末の言語が en_US になっていないので、書き直して起動し直します');
+    for (final args in _localeSettings) {
+      await capture('xcrun', [
+        'simctl',
+        'spawn',
+        udid,
+        'defaults',
+        'write',
+        '-g',
+        ...args,
+      ]);
+    }
+    await capture('xcrun', ['simctl', 'shutdown', udid]);
+    await _boot(udid);
+    if (!await _hasLocale(udid)) {
+      throw E2eFailure('シミュレーターの言語を en_US にできませんでした');
+    }
+  }
+
+  static const _localeSettings = [
+    ['AppleLanguages', '-array', 'en'],
+    ['AppleLocale', '-string', 'en_US'],
+  ];
+
+  /// 起動して、起動しきるまで待つ（bootstatus -b は、起動してから起動しきるまで待って終わる）
+  Future<void> _boot(String udid) async {
+    final code = await run('xcrun', [
+      'simctl',
+      'bootstatus',
+      udid,
+      '-b',
+    ]).timeout(bootLimit, onTimeout: () => -1);
+    if (code != 0) throw E2eFailure('シミュレーターが起動しきりませんでした（終了コード $code）');
+  }
+
+  /// 起動した端末の全体の設定の言語と地域が、英語（en_US）か
+  Future<bool> _hasLocale(String udid) async {
+    // まだ書かれていないキーは、読むと落ちる。そのときは空とする
+    Future<String> read(String key) async {
+      final result = await Process.run('xcrun', [
+        'simctl',
+        'spawn',
+        udid,
+        'defaults',
+        'read',
+        '-g',
+        key,
+      ]);
+      return result.exitCode == 0 ? '${result.stdout}'.trim() : '';
+    }
+
+    final locale = await read('AppleLocale');
+    final languages = await read('AppleLanguages');
+    stdout.writeln(
+      '端末の地域：$locale、言語：${languages.replaceAll(RegExp(r'\s+'), ' ')}',
+    );
+    // 最初の言語が英語（en か en-US などの地域付き）なら、OS の画面は英語で出る
+    return locale == 'en_US' &&
+        RegExp(r'^\(\s*"?en(-[A-Za-z]+)?"?\s*[,)]').hasMatch(languages);
+  }
+
+  @override
+  Future<void> build(int serverPort) async {
+    // シミュレーターは、手元の機械のループバックをそのまま使う
+    await mustRun('flutter', [
+      'build',
+      'ios',
+      '--simulator',
+      '--debug',
+      '--dart-define=SYNC_URL=http://127.0.0.1:$serverPort',
+      '--dart-define=SYNC_TIMEOUT_SECONDS=$syncTimeoutSeconds',
+    ]);
+  }
+
+  @override
+  Future<void> install() async {
+    await mustRun('xcrun', [
+      'simctl',
+      'install',
+      id,
+      'build/ios/iphonesimulator/Runner.app',
+    ]);
+  }
+
+  @override
+  Future<void> stop() async {
+    final udid = _udid;
+    if (udid == null) return;
+    await Process.run('xcrun', ['simctl', 'shutdown', udid]);
+    await Process.run('xcrun', ['simctl', 'delete', udid]);
+  }
+
+  /// 使う iOS のランタイムと機種。ランタイムは、使える iOS のうち版がいちばん新しく、動かせる機種がいちばん多いもの
+  /// （特定の機種だけのランタイムを避ける）。機種は、そのランタイムで動かせる iPhone のうち、simctl の機種の一覧で
+  /// いちばん後ろ（新しい）もの。環境変数で決め打ちもできる
+  Future<(String, String)> _pickDevice() async {
+    final runtimes = [
+      for (final item in await _list('runtimes'))
+        if (item['platform'] == 'iOS' && item['isAvailable'] == true) item,
+    ];
+    final fixedRuntime = Platform.environment['OKLOOM_IOS_RUNTIME'];
+    Map<String, Object?>? runtime;
+    for (final item in runtimes) {
+      if (fixedRuntime != null) {
+        if (item['identifier'] == fixedRuntime) runtime = item;
+        continue;
+      }
+      if (runtime == null || _better(item, runtime)) runtime = item;
+    }
+    if (runtime == null) throw E2eFailure('使える iOS のシミュレーターのランタイムがありません');
+    final fixedType = Platform.environment['OKLOOM_IOS_DEVICE_TYPE'];
+    if (fixedType != null) return (runtime['identifier']! as String, fixedType);
+    final supported = {
+      for (final type in runtime['supportedDeviceTypes'] as List? ?? const [])
+        if (type is Map && '${type['name']}'.startsWith('iPhone'))
+          type['identifier'],
+    };
+    String? deviceType;
+    for (final type in await _list('devicetypes')) {
+      if (supported.contains(type['identifier'])) {
+        deviceType = type['identifier']! as String;
+      }
+    }
+    if (deviceType == null) {
+      throw E2eFailure('${runtime['identifier']} で動かせる iPhone がありません');
+    }
+    return (runtime['identifier']! as String, deviceType);
+  }
+
+  static bool _better(Map<String, Object?> a, Map<String, Object?> b) {
+    final version = _compareVersions('${a['version']}', '${b['version']}');
+    if (version != 0) return version > 0;
+    return ((a['supportedDeviceTypes'] as List?)?.length ?? 0) >
+        ((b['supportedDeviceTypes'] as List?)?.length ?? 0);
+  }
+
+  static int _compareVersions(String a, String b) {
+    final x = a.split('.').map(int.tryParse).toList();
+    final y = b.split('.').map(int.tryParse).toList();
+    for (var i = 0; i < x.length || i < y.length; i++) {
+      final d = (i < x.length ? x[i] ?? 0 : 0) - (i < y.length ? y[i] ?? 0 : 0);
+      if (d != 0) return d;
+    }
+    return 0;
+  }
+
+  Future<List<Map<String, Object?>>> _list(String kind) async {
+    final decoded = jsonDecode(
+      await capture('xcrun', ['simctl', 'list', kind, '-j']),
+    );
+    return [
+      for (final item in (decoded as Map<String, Object?>)[kind]! as List)
+        if (item is Map<String, Object?>) item,
+    ];
+  }
+}
+
+/// 出力をそのまま流して動かし、終了コードを返す
+Future<int> run(
+  String command,
+  List<String> args, {
+  Map<String, String>? environment,
+}) async {
+  stdout.writeln('\$ $command ${args.join(' ')}');
+  final process = await Process.start(
+    command,
+    args,
+    environment: environment,
+    mode: ProcessStartMode.inheritStdio,
+    runInShell: Platform.isWindows,
+  );
+  return process.exitCode;
+}
+
+/// Maestro を動かす。出力は画面と証拠（maestro-output.txt）の両方に出す。ドライバーの準備が上限に当たって
+/// 止まったら、そのことと上限・経った時間を出力と証拠（driver-startup-timeout.txt）に残す
+Future<int> runMaestro(Directory results, List<String> args) async {
+  final limit =
+      Platform.environment['MAESTRO_DRIVER_STARTUP_TIMEOUT'] ??
+      '$driverStartupLimitMs';
+  stdout.writeln('\$ maestro ${args.join(' ')}');
+  stdout.writeln('（ドライバーの準備を待つ上限 MAESTRO_DRIVER_STARTUP_TIMEOUT=$limit ミリ秒）');
+  final clock = Stopwatch()..start();
+  final process = await Process.start(
+    'maestro',
+    args,
+    environment: {
+      'MAESTRO_CLI_NO_ANALYTICS': '1',
+      'MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED': 'true',
+      'MAESTRO_DISABLE_UPDATE_CHECK': 'true',
+      'MAESTRO_DRIVER_STARTUP_TIMEOUT': limit,
+    },
+    runInShell: Platform.isWindows,
+  );
+  final output = File('${results.path}/maestro-output.txt').openWrite();
+  Duration? timedOutAt;
+  Future<void> forward(Stream<List<int>> stream, IOSink screen) => stream
+      .transform(utf8.decoder)
+      .transform(const LineSplitter())
+      .forEach((line) {
+        screen.writeln(line);
+        output.writeln(line);
+        if (timedOutAt == null && driverTimeoutPattern.hasMatch(line)) {
+          timedOutAt = clock.elapsed;
+        }
+      });
+  await Future.wait([
+    forward(process.stdout, stdout),
+    forward(process.stderr, stderr),
+  ]);
+  final code = await process.exitCode;
+  await output.close();
+  final at = timedOutAt;
+  if (at != null) {
+    final message =
+        'Maestro のドライバーの準備が上限（MAESTRO_DRIVER_STARTUP_TIMEOUT=$limit ミリ秒）までに終わらず、'
+        'Maestro を起動してから ${at.inSeconds} 秒で止まりました';
+    stderr.writeln(message);
+    File('${results.path}/driver-startup-timeout.txt')
+        .writeAsStringSync('$message\n');
+  }
+  return code;
+}
+
+Future<void> mustRun(String command, List<String> args) async {
+  final code = await run(command, args);
+  if (code != 0) {
+    throw E2eFailure('$command ${args.first} が終了コード $code で終わりました');
+  }
+}
+
+/// 動かして標準出力を返す。落ちたら E2eFailure
+Future<String> capture(String command, List<String> args) async {
+  final result = await Process.run(
+    command,
+    args,
+    runInShell: Platform.isWindows,
+  );
+  if (result.exitCode != 0) {
+    throw E2eFailure(
+      '$command ${args.join(' ')} が終了コード ${result.exitCode} で終わりました: ${result.stderr}',
+    );
+  }
+  return '${result.stdout}';
+}
+
+/// 状態が整うまで確かめ直す。上限を過ぎたら false
+Future<bool> waitFor(Future<bool> Function() ready) async {
+  final deadline = DateTime.now().add(bootLimit);
+  while (DateTime.now().isBefore(deadline)) {
+    if (await ready()) return true;
+    await Future<void>.delayed(const Duration(seconds: 2));
+  }
+  return false;
+}
+
+/// ファイルの末尾の行。ないか読めなければ、そのことを返す
+String tail(File file, int lines) {
+  if (!file.existsSync()) return '（ありません）';
+  try {
+    final all = const LineSplitter().convert(
+      utf8.decode(file.readAsBytesSync(), allowMalformed: true),
+    );
+    return all.skip(all.length > lines ? all.length - lines : 0).join('\n');
+  } on FileSystemException catch (error) {
+    return '（読めません: ${error.message}）';
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "setup": ["flutter pub get --enforce-lockfile"],
+  "check": {
+    "commands": [
+      "flutter analyze",
+      "dart format --output=none --set-exit-if-changed lib test e2e",
+      "flutter test"
+    ]
+  },
+  "e2e": {
+    "commands": [],
+    "platforms": {
+      "android": { "commands": ["dart run e2e/run.dart android"] },
+      "ios": { "commands": ["dart run e2e/run.dart ios"] }
+    },
+    "evidence": ["e2e-results/"],
+    "tests": ["e2e/"]
+  },
+  "tests": ["test/"],
+  "protectedPaths": ["e2e/", "analysis_options.yaml", "pubspec.lock", "pubspec.yaml"],
+  "issueLabels": ["okloom", "example:mobile-flutter"],
+  "maxFailures": 3,
+  "approval": {
+    "maxChangedFiles": 10,
+    "maxChangedLines": 300
+  }
+}
