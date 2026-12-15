@@ -1,0 +1,57 @@
+body {
+  margin: 0;
+  font-family: system-ui, sans-serif;
+}
+
+main {
+  display: grid;
+  grid-template-columns: 220px 1fr;
+  height: 100vh;
+}
+
+aside {
+  border-right: 1px solid #ccc;
+  padding: 12px;
+  overflow-y: auto;
+}
+
+aside ul {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+}
+
+aside li button {
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  padding: 6px;
+  cursor: pointer;
+}
+
+aside li button[aria-current="true"] {
+  background: #dde8ff;
+}
+
+section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+}
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.actions {
+  display: flex;
+  gap: 8px;
+}
+
+#error {
+  color: #b00020;
+}

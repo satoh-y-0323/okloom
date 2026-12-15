@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'"
+    />
+    <title>メモ帳</title>
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="../dist/renderer.js"></script>
+  </head>
+  <body>
+    <main>
+      <aside>
+        <button id="new" type="button">新しいメモ</button>
+        <ul id="list" aria-label="メモの一覧"></ul>
+      </aside>
+      <section>
+        <label>タイトル <input id="title" type="text" autocomplete="off" /></label>
+        <label>本文 <textarea id="body" rows="14"></textarea></label>
+        <div class="actions">
+          <button id="save" type="button">保存</button>
+          <button id="delete" type="button">削除</button>
+          <button id="export" type="button">書き出し</button>
+          <button id="import" type="button">読み込み</button>
+        </div>
+        <p id="status" role="status"></p>
+        <p id="error" role="alert"></p>
+      </section>
+    </main>
+  </body>
+</html>
