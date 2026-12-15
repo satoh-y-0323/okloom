@@ -105,6 +105,7 @@ For an incident, the worker is asked to write a failing test that reproduces the
 - **`okloom:needs-human`** on an Issue: Okloom gave up (verification failed too often, the Issue was unclear, a budget limit was reached, or the author lacks write access). Read Okloom's comment, fix the Issue, remove the label, and run again.
 - **`okloom metrics`** shows outcomes, cost, time and the revert rate from the run records. `okloom clean` removes the worktrees of finished runs.
 - **Emergency stop**: `okloom stop --reason "<reason>"` (or adding the `okloom:stop` label to an open Issue on GitHub) makes `okloom run` and auto-merge stop at their next checkpoint and start no new work until `okloom resume`. Only a signal from someone with write access counts. Work in progress is kept, and the stopped Issue is picked up again after resuming. See [docs/emergency-stop.md](docs/emergency-stop.md) (Japanese).
+- **Audit log**: what the agents read and changed (paths only, never file contents), the commands they ran, what hooks blocked, the gate and evaluator verdicts, and who merged or approved each PR are appended to one hash-chained log (`.git/okloom/audit/audit.jsonl`). `okloom audit show` filters it by period, Issue or PR, `okloom audit verify` detects edited or deleted lines, and `okloom audit sync` catches up from run records and GitHub. Secrets and personal data are redacted.
 
 ## Install the Claude Code plugin
 
@@ -268,6 +269,7 @@ okloom run              # 自動マージせず PR で止めるなら --no-merge
 - **Issue の `okloom:needs-human`**：Okloom が人に回しました（検証に何度も落ちた・Issue のままでは決められない・費用や時間の上限に達した・書いた人に書き込み権限がない など）。Okloom のコメントを読んで Issue を直し、ラベルを外してからもう一度動かします
 - **`okloom metrics`**：実行記録から、結末・費用・時間・リバート率を出します。終わった実行の worktree は `okloom clean` で片付けます
 - **緊急停止**：`okloom stop --reason "<理由>"`（または GitHub の画面で開いている Issue にラベル `okloom:stop` を付ける）で、`okloom run` と自動マージを次の区切りで止め、再開（`okloom resume`）まで新しい作業を始めません。効くのは書き込み権限のある人の合図だけです。止まった Issue の途中の作業は残り、再開すると取り込み直します。手順は [docs/emergency-stop.md](docs/emergency-stop.md)
+- **監査ログ**：エージェントが読んだ・変えたファイル（パスだけで、中身は残しません）・動かしたコマンド・hook が止めた操作・ゲートと評価役の判定・PR をマージや承認した人を、前の行のハッシュとつないで 1 か所（`.git/okloom/audit/audit.jsonl`）に追記だけで残します。`okloom audit show` で期間・Issue・PR で絞って読み、`okloom audit verify` で書き換えや削除を見つけ、`okloom audit sync` で実行記録と GitHub から追いつかせます。秘密と個人情報は伏せます
 
 ### 利用者向けの注意（安全）
 

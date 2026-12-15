@@ -330,6 +330,8 @@ export function commandAccess(args: readonly string[]): Access {
     case "ready":
     case "metrics":
     case "failures":
+    // 監査ログは手元のファイルに足すだけで、リポジトリと GitHub は書き換えない（M7 #228）
+    case "audit":
       return "read";
     // 緊急停止は止める合図を置くだけで、脆弱性のある版でも止められるようにする（M7 #227）。再開は書き換える側
     case "stop":

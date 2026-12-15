@@ -33,6 +33,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { type ApprovalDecision, type FileChange, judgeApproval, parseNumstat } from "./approval.ts";
+import { syncAuditAfterRun } from "./audit.ts";
 import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import {
   BASELINE_FILE,
@@ -142,6 +143,7 @@ import {
   type AttemptRecord,
   type EnvironmentFailureRecord,
   type IncidentRecord,
+  type IssueWriters,
   RUN_RECORD_VERSION,
   type RunRecord,
   type RunStatus,
@@ -184,6 +186,7 @@ import {
   type AnswerRef,
   commentWriters,
   formatRejected,
+  type IssueContent,
   issueDigest,
   issueWriters,
   judgeIssue,
@@ -422,6 +425,8 @@ type Picked = {
    * （decisions.md「M6 評価役への報告の項目」）。障害でなければ null
    */
   readonly incidentFields: IncidentFields | null;
+  /** 権限を確かめた書き手（監査ログ。decisions.md「M7 #228」） */
+  readonly writers: IssueWriters;
 };
 
 /**
@@ -515,6 +520,7 @@ function admitIssue(
         fields: answered.fields,
       },
       incidentFields: answered.fields,
+      writers: writersOf(content),
     };
   }
   const parsed = parseIssueBody(issue.body);
@@ -532,6 +538,15 @@ function admitIssue(
     digest: issueDigest(content),
     incident: null,
     incidentFields: null,
+    writers: writersOf(content),
+  };
+}
+
+/** 取り込んだ Issue の書き手（作った人と、題名か本文を書き換えた人） */
+function writersOf(content: IssueContent): IssueWriters {
+  return {
+    author: content.author?.login ?? null,
+    editors: [...new Set([...content.bodyEditors, ...content.titleEditors].map((w) => w.login))],
   };
 }
 
@@ -664,7 +679,30 @@ function pickRetryIssue(
   return { ...admitted, removedLabels: stale };
 }
 
+/**
+ * okloom run・okloom retry の本体を動かし、終わったら（失敗しても）監査ログを実行記録と PR の操作に追いつかせる
+ * （audit.ts。decisions.md「M7 #228」）
+ */
 async function execute(
+  options: RunOptions,
+  output: Output,
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+): Promise<number> {
+  try {
+    return await executeRun(options, output, env, cwd);
+  } finally {
+    let repoRoot: string | null = null;
+    try {
+      repoRoot = git(["rev-parse", "--show-toplevel"], cwd);
+    } catch {
+      // git のリポジトリでなければ、書く先がない
+    }
+    if (repoRoot !== null) syncAuditAfterRun({ repoRoot, env, repo: options.repo, output });
+  }
+}
+
+async function executeRun(
   options: RunOptions,
   output: Output,
   env: NodeJS.ProcessEnv,
@@ -944,7 +982,7 @@ async function runIssue(
     repoRoot,
     projectDir,
     base: { branch: shared.baseBranch, commit: baseCommit },
-    issue: { number: issue.number, title: issue.title, url: issue.url },
+    issue: { number: issue.number, title: issue.title, url: issue.url, writers: picked.writers },
     branch,
     worktree,
     maxFailures: config.maxFailures,

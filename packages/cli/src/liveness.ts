@@ -1,6 +1,6 @@
 /**
  * 長く動く処理（いまは `okloom eval`）が、まだ動いているか途中で止まったかを、後から別のプロセス（`okloom clean`）が
- * 見分けるための印（docs/decisions.md「M4 #148」）。
+ * 見分けるための印（docs/decisions.md「M4 #148」）。監査ログのロック（audit.ts）も、持ち主が止まったかをこの印で見分ける。
  *
  * 処理は始めに、自分の置き場所に `process.json`（PID・ホスト名・開始時刻）を書く。見分けるときは、
  * 開始がいまの OS の起動より前なら止まった（再起動で消えた）、同じホストで PID のプロセスがなければ止まった、
@@ -33,24 +33,36 @@ export type Liveness = {
 /** 開始時刻と OS の起動時刻の比べで、時計のずれと uptime の丸めを見込む幅 */
 export const BOOT_MARGIN_MS = 60_000;
 
-/** dir に、いまのプロセスの印を書く */
-export function writeProcessMark(dir: string, startedAt: Date = new Date()): void {
-  const mark: ProcessMark = {
+/** いまのプロセスの印 */
+export function currentProcessMark(startedAt: Date = new Date()): ProcessMark {
+  return {
     version: PROCESS_MARK_VERSION,
     pid: process.pid,
     hostname: hostname(),
     startedAt: startedAt.toISOString(),
   };
-  writeFileSync(join(dir, PROCESS_FILE), `${JSON.stringify(mark, null, 2)}\n`);
+}
+
+/** dir に、いまのプロセスの印を書く */
+export function writeProcessMark(dir: string, startedAt: Date = new Date()): void {
+  writeFileSync(
+    join(dir, PROCESS_FILE),
+    `${JSON.stringify(currentProcessMark(startedAt), null, 2)}\n`,
+  );
 }
 
 /** dir の印を読む。ない・読めない・形が違えば null */
 export function readProcessMark(dir: string): ProcessMark | null {
   const file = join(dir, PROCESS_FILE);
   if (!existsSync(file)) return null;
+  return parseProcessMark(readFileSync(file, "utf8"));
+}
+
+/** 印の文を読む。JSON でない・形が違えば null（書きかけの空のファイルも null） */
+export function parseProcessMark(text: string): ProcessMark | null {
   let value: unknown;
   try {
-    value = JSON.parse(readFileSync(file, "utf8"));
+    value = JSON.parse(text);
   } catch {
     return null;
   }

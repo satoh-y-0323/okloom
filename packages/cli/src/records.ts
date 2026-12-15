@@ -346,7 +346,16 @@ export type RunRecord = {
   readonly repoRoot: string;
   readonly projectDir: string;
   readonly base: { readonly branch: string; readonly commit: string };
-  readonly issue: { readonly number: number; readonly title: string; readonly url: string };
+  readonly issue: {
+    readonly number: number;
+    readonly title: string;
+    readonly url: string;
+    /**
+     * 取り込んだときに権限を確かめた書き手（M7 #228 で足した項目。監査ログの「Issue の書き手」）。採点・セキュリティ
+     * 事案の修正の実行と、この項目を足す前の記録は省略か null（読むときは、無ければ null とみなす）
+     */
+    readonly writers?: IssueWriters | null;
+  };
   readonly branch: string;
   readonly worktree: string;
   readonly maxFailures: number;
@@ -442,6 +451,14 @@ export type RunRecord = {
    * 記録は null（読むときは、無ければ null とみなす）
    */
   readonly stop: StopRecord | null;
+};
+
+/** 取り込んだ Issue の書き手（GitHub のログイン名。消えたアカウントなどで読めなければ null） */
+export type IssueWriters = {
+  /** 作った人 */
+  readonly author: string | null;
+  /** 題名か本文を書き換えた人（重複なし。作った人を含むことがある） */
+  readonly editors: readonly (string | null)[];
 };
 
 /** run.json に残すセキュリティ事案の修正の印 */
@@ -815,6 +832,17 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
   };
 }
 
+function issueWritersOf(value: unknown, path: string): IssueWriters {
+  const o = objectAt(value, path);
+  const editors = arrayAt(o, "editors", path).map((editor, i) => {
+    if (editor !== null && typeof editor !== "string") {
+      throw new ShapeError(`${path}.editors[${i}] が文字列か null ではありません`);
+    }
+    return editor;
+  });
+  return { author: nullableStringAt(o, "author", path), editors };
+}
+
 function stopOf(value: unknown, path: string): StopRecord {
   const s = objectAt(value, path);
   const signals = arrayAt(s, "signals", path).map((item, i) => {
@@ -1118,6 +1146,13 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         ),
         title: stringAt(issue, "title", `${p}.issue`),
         url: stringAt(issue, "url", `${p}.issue`),
+        // 足す前の記録は省略のまま読む（書いた形のまま読み戻せるように）
+        ...(issue.writers === undefined
+          ? {}
+          : {
+              writers:
+                issue.writers === null ? null : issueWritersOf(issue.writers, `${p}.issue.writers`),
+            }),
       },
       branch: stringAt(r, "branch", p),
       worktree: stringAt(r, "worktree", p),
