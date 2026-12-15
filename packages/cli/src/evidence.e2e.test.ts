@@ -10,7 +10,7 @@
  * - 手順の下書きの claude が写しを読もうとすると hook が止める。`okloom clean` は写しを消さない
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { type SpawnSyncReturns, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -28,6 +28,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { EVIDENCE_MANIFEST, type EvidenceManifest } from "./evidence.ts";
 import { isReadOnlyGhCall } from "./github.ts";
+import { describeRun } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 
@@ -157,8 +158,21 @@ function setup(name: string) {
 
 type Fixture = ReturnType<typeof setup>;
 
-function okloom(fixture: Fixture, args: readonly string[], extraEnv: Record<string, string> = {}) {
-  return spawnSync(process.execPath, [entry, ...args], {
+/** 起動した結果と、合わなかったときの失敗の文に載せる記録（`detail`。Issue #246） */
+type CliRun = SpawnSyncReturns<string> & { readonly detail: string };
+
+/**
+ * ビルドした CLI を起動する。確かめが合わなかったときに原因を記録から決められるよう、終了コード・シグナル・標準出力・
+ * エラー出力と、この起動の間の偽の gh の呼び出しを `detail` にまとめる
+ */
+function okloom(
+  fixture: Fixture,
+  args: readonly string[],
+  extraEnv: Record<string, string> = {},
+): CliRun {
+  const callsBefore = ghCallLines(fixture).length;
+  const started = performance.now();
+  const result = spawnSync(process.execPath, [entry, ...args], {
     cwd: fixture.repo,
     encoding: "utf8",
     env: {
@@ -172,15 +186,28 @@ function okloom(fixture: Fixture, args: readonly string[], extraEnv: Record<stri
       ...extraEnv,
     },
   });
+  const elapsedMs = performance.now() - started;
+  const calls = ghCallLines(fixture).slice(callsBefore);
+  const detail = describeRun({
+    command: `okloom ${args.join(" ")}`,
+    result,
+    elapsedMs,
+    extra: {
+      [`偽の gh の呼び出し（この起動の分。${fixture.ghState}.calls.jsonl）`]: calls.join("\n"),
+    },
+  });
+  return { ...result, detail };
+}
+
+/** 偽の gh の呼び出しの記録（1 行が 1 回の呼び出し） */
+function ghCallLines(fixture: Fixture): string[] {
+  const file = `${fixture.ghState}.calls.jsonl`;
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8").split("\n").filter(Boolean);
 }
 
 function ghCalls(fixture: Fixture): string[][] {
-  const file = `${fixture.ghState}.calls.jsonl`;
-  if (!existsSync(file)) return [];
-  return readFileSync(file, "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => (JSON.parse(line) as { args: string[] }).args);
+  return ghCallLines(fixture).map((line) => (JSON.parse(line) as { args: string[] }).args);
 }
 
 /** 公開の場所（Issue・PR・コメント・ラベル・ブランチ名・コミットのメッセージ）の文字をすべて集める */
@@ -218,9 +245,9 @@ test("okloom security --preserve：認証情報と秘密の形だけを伏せて
 
   // --run なし：計画だけ。何も書かない
   const dry = okloom(fixture, ["security", GHSA, "--preserve", "--since", "2026-12-01T00:00:00Z"]);
-  assert.equal(dry.status, 0, `${dry.stdout}\n${dry.stderr}`);
-  assert.match(dry.stdout, /計画だけを示しました/);
-  assert.match(dry.stdout, /伏せるもの: 認証情報の値と秘密の形だけ/);
+  assert.equal(dry.status, 0, dry.detail);
+  assert.match(dry.stdout, /計画だけを示しました/, dry.detail);
+  assert.match(dry.stdout, /伏せるもの: 認証情報の値と秘密の形だけ/, dry.detail);
   assert.equal(existsSync(evidenceRoot), false);
   assertNothingPublic(fixture, before);
 
@@ -229,7 +256,7 @@ test("okloom security --preserve：認証情報と秘密の形だけを伏せて
     ["security", GHSA, "--preserve", "--run", "--since", "2026-12-01T00:00:00Z"],
     { AUDIT_TOKEN },
   );
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.equal(result.status, 0, result.detail);
   assertNothingPublic(fixture, before);
   // 端末に写しの中身は出さない。claude も起動しない
   for (const fragment of CONTENT) {
@@ -273,21 +300,28 @@ test("okloom security --preserve：認証情報と秘密の形だけを伏せて
   assert.deepEqual(byId.audit?.redactions, { credential: 1 });
   assert.ok(!manifestText.includes(AUDIT_TOKEN));
   // 端末に出した一覧の SHA-256 は一覧のファイルと合う
-  assert.ok(result.stdout.includes(`一覧（manifest.json）の SHA-256: ${sha256(manifestText)}`));
+  assert.ok(
+    result.stdout.includes(`一覧（manifest.json）の SHA-256: ${sha256(manifestText)}`),
+    result.detail,
+  );
   // 実行記録（okloom/runs）には混ぜない
   assert.equal(existsSync(join(commonDir, "okloom", "runs")), false);
 
   // 確かめる：変わっていなければ 0。GitHub には問い合わせない
   const callsBefore = ghCalls(fixture).length;
   const verify = okloom(fixture, ["security", GHSA, "--verify-evidence"]);
-  assert.equal(verify.status, 0, `${verify.stdout}\n${verify.stderr}`);
-  assert.match(verify.stdout, new RegExp(`${collectionId}: 変わっていません（写し 2 件）`));
-  assert.ok(verify.stdout.includes(sha256(manifestText)));
+  assert.equal(verify.status, 0, verify.detail);
+  assert.match(
+    verify.stdout,
+    new RegExp(`${collectionId}: 変わっていません（写し 2 件）`),
+    verify.detail,
+  );
+  assert.ok(verify.stdout.includes(sha256(manifestText)), verify.detail);
   assert.equal(ghCalls(fixture).length, callsBefore);
 
   // okloom clean は写しを消さない
   const clean = okloom(fixture, ["clean"]);
-  assert.equal(clean.status, 0, `${clean.stdout}\n${clean.stderr}`);
+  assert.equal(clean.status, 0, clean.detail);
   assert.deepEqual(readdirSync(dir).sort(), ["access.txt", "audit.txt", EVIDENCE_MANIFEST]);
 
   // 手順の下書きの claude が写しを読もうとしても hook が止める。プロンプトにも写しの中身は入らない
@@ -314,7 +348,7 @@ test("okloom security --preserve：認証情報と秘密の形だけを伏せて
   };
   writeFileSync(fixture.script, JSON.stringify({ runs: [run] }));
   const plan = okloom(fixture, ["security", GHSA, "--run"]);
-  assert.equal(plan.status, 0, `${plan.stdout}\n${plan.stderr}`);
+  assert.equal(plan.status, 0, plan.detail);
   const [call] = readFileSync(`${fixture.script}.calls.jsonl`, "utf8")
     .split("\n")
     .filter(Boolean)
@@ -350,9 +384,9 @@ test("okloom security --preserve：認証情報と秘密の形だけを伏せて
   chmodSync(join(dir, "access.txt"), 0o644);
   writeFileSync(join(dir, "access.txt"), "login from 192.0.2.1\n");
   const tampered = okloom(fixture, ["security", GHSA, "--verify-evidence"]);
-  assert.equal(tampered.status, 1);
-  assert.match(tampered.stdout, /食い違いがあります/);
-  assert.match(tampered.stdout, /access\.txt の SHA-256 が一覧と違います/);
+  assert.equal(tampered.status, 1, tampered.detail);
+  assert.match(tampered.stdout, /食い違いがあります/, tampered.detail);
+  assert.match(tampered.stdout, /access\.txt の SHA-256 が一覧と違います/, tampered.detail);
 });
 
 test("okloom security --preserve：作業役の中からの起動・情報源のない設定・読めないアドバイザリー・組み合わせの誤りは断り、何も書かない", () => {
@@ -363,17 +397,17 @@ test("okloom security --preserve：作業役の中からの起動・情報源の
   const inside = okloom(fixture, ["security", GHSA, "--preserve", "--run"], {
     OKLOOM_RUN_ID: "r-1",
   });
-  assert.equal(inside.status, 1);
-  assert.match(inside.stderr, /作業役・評価役の中からは動かしません/);
+  assert.equal(inside.status, 1, inside.detail);
+  assert.match(inside.stderr, /作業役・評価役の中からは動かしません/, inside.detail);
   const insideVerify = okloom(fixture, ["security", GHSA, "--verify-evidence"], {
     OKLOOM_EVALUATOR_RUN_ID: "r-2",
   });
-  assert.equal(insideVerify.status, 1);
+  assert.equal(insideVerify.status, 1, insideVerify.detail);
   assert.deepEqual(ghCalls(fixture), []);
 
   const missing = okloom(fixture, ["security", "GHSA-8888-9999-cccc", "--preserve", "--run"]);
-  assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /アドバイザリーを読めません/);
+  assert.equal(missing.status, 1, missing.detail);
+  assert.match(missing.stderr, /アドバイザリーを読めません/, missing.detail);
 
   const future = okloom(fixture, [
     "security",
@@ -383,19 +417,19 @@ test("okloom security --preserve：作業役の中からの起動・情報源の
     "--since",
     "2999-01-01T00:00:00Z",
   ]);
-  assert.equal(future.status, 1);
-  assert.match(future.stderr, /--since が今より後です/);
+  assert.equal(future.status, 1, future.detail);
+  assert.match(future.stderr, /--since が今より後です/, future.detail);
 
   const both = okloom(fixture, ["security", GHSA, "--preserve", "--fix", "--task", "x.md"]);
-  assert.equal(both.status, 1);
-  assert.match(both.stderr, /どれか 1 つだけ/);
+  assert.equal(both.status, 1, both.detail);
+  assert.match(both.stderr, /どれか 1 つだけ/, both.detail);
   const sinceAlone = okloom(fixture, ["security", GHSA, "--since", "2026-12-01T00:00:00Z"]);
-  assert.equal(sinceAlone.status, 1);
-  assert.match(sinceAlone.stderr, /--since は --preserve と一緒に使います/);
+  assert.equal(sinceAlone.status, 1, sinceAlone.detail);
+  assert.match(sinceAlone.stderr, /--since は --preserve と一緒に使います/, sinceAlone.detail);
 
   const nothing = okloom(fixture, ["security", GHSA, "--verify-evidence"]);
-  assert.equal(nothing.status, 1);
-  assert.match(nothing.stderr, /写しがありません/);
+  assert.equal(nothing.status, 1, nothing.detail);
+  assert.match(nothing.stderr, /写しがありません/, nothing.detail);
 
   assertNothingPublic(fixture, before);
   assert.equal(existsSync(join(commonDir, "okloom")), false);
