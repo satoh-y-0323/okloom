@@ -81,15 +81,19 @@ class TodoStore {
   }
 }
 
-/// 同期のサーバーに送る。届かない・エラーを返すときは SyncUnavailable を投げる。
+/// 同期のサーバーに送る。届かない・エラーを返す・上限（timeout）までに答えがないときは SyncUnavailable を投げる。
 class SyncClient {
-  SyncClient(this.baseUrl, {HttpClient? client})
-    : _client =
-          client ??
-          (HttpClient()..connectionTimeout = const Duration(seconds: 5));
+  SyncClient(
+    this.baseUrl, {
+    HttpClient? client,
+    this.timeout = const Duration(seconds: 10),
+  }) : _client = client ?? (HttpClient()..connectionTimeout = timeout);
 
   final Uri baseUrl;
   final HttpClient _client;
+
+  /// つなぐ・応答を待つ上限
+  final Duration timeout;
 
   /// 送れたものの id を返す。サーバーは id で上書きするので、送り直しても 1 件のまま
   Future<Set<String>> push(List<Todo> todos) async {
@@ -97,12 +101,10 @@ class SyncClient {
     try {
       final request = await _client
           .postUrl(baseUrl.resolve('/todos'))
-          .timeout(const Duration(seconds: 10));
+          .timeout(timeout);
       request.headers.contentType = ContentType.json;
       request.write(jsonEncode([for (final t in todos) t.toWire()]));
-      final response = await request.close().timeout(
-        const Duration(seconds: 10),
-      );
+      final response = await request.close().timeout(timeout);
       final body = await utf8.decodeStream(response);
       if (response.statusCode != 200) {
         throw SyncUnavailable('サーバーが ${response.statusCode} を返しました');

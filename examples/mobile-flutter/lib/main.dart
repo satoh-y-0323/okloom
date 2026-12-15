@@ -12,6 +12,13 @@ const syncUrl = String.fromEnvironment(
   defaultValue: 'http://127.0.0.1:8787',
 );
 
+/// 同期のサーバーにつなぐ・応答を待つ上限（秒）。E2E は、機械が止まったときに抜け出すためだけの大きな値にする
+/// （e2e/run.dart。通信が切れたときは、サーバーがすぐにつながりを切るので、この上限を待たない）
+const syncTimeoutSeconds = int.fromEnvironment(
+  'SYNC_TIMEOUT_SECONDS',
+  defaultValue: 10,
+);
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final platform = MethodChannelPlatform();
@@ -19,7 +26,10 @@ Future<void> main() async {
   runApp(
     TodoApp(
       store: store,
-      sync: SyncClient(Uri.parse(syncUrl)),
+      sync: SyncClient(
+        Uri.parse(syncUrl),
+        timeout: const Duration(seconds: syncTimeoutSeconds),
+      ),
       platform: platform,
     ),
   );

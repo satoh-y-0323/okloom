@@ -25,7 +25,7 @@ name: 通信が切れたときと再送
 - extendedWaitUntil:
     visible:
       id: offline-banner
-    timeout: 30000
+    timeout: 120000
 - assertVisible: 'Offline item\n未送信'
 - runScript: scripts/state.js
 - assertTrue: ${output.todoCount == 0 && output.dropped >= 1}
@@ -39,7 +39,7 @@ name: 通信が切れたときと再送
 - extendedWaitUntil:
     notVisible:
       id: offline-banner
-    timeout: 30000
+    timeout: 120000
 - assertVisible: 'Offline item\n同期済み'
 - runScript: scripts/state.js
 - assertTrue: ${output.todoCount == 1 && output.titles == 'Offline item'}

@@ -33,6 +33,12 @@ const appId = 'dev.okloom.okloomTodo';
 /// 端末が起動しきるのを待つ上限。止まったときに抜け出すためだけのもの
 const bootLimit = Duration(minutes: 10);
 
+/// アプリが同期のサーバーにつなぐ・応答を待つ上限（秒）。アプリの既定（10 秒）は、遅い機械（CI の macOS）が
+/// 止まりがちな間に来て、届いたはずの送信を「未送信」と判定した。E2E の「通信が切れたとき」はサーバーが
+/// すぐにつながりを切るのでこの上限を待たず、ここでは止まったときに抜け出すためだけに使う
+/// （ルートの docs/decisions.md「M7 #235」）
+const syncTimeoutSeconds = 120;
+
 /// Maestro が端末の中のドライバー（iOS は XCTest）の準備を待つ上限（ミリ秒）。準備ができればその時点で進む。
 /// Maestro の既定の値は、遅い機械（CI の macOS）の普通の遅さで落ちるので、止まったときに抜け出すための安全の
 /// 上限として渡す。環境変数 MAESTRO_DRIVER_STARTUP_TIMEOUT で上書きできる（ルートの docs/decisions.md「M7 #235」）
@@ -133,6 +139,7 @@ class AndroidDevice implements Device {
       'apk',
       '--debug',
       '--dart-define=SYNC_URL=http://10.0.2.2:$serverPort',
+      '--dart-define=SYNC_TIMEOUT_SECONDS=$syncTimeoutSeconds',
     ]);
   }
 
@@ -475,6 +482,7 @@ class IosDevice implements Device {
       '--simulator',
       '--debug',
       '--dart-define=SYNC_URL=http://127.0.0.1:$serverPort',
+      '--dart-define=SYNC_TIMEOUT_SECONDS=$syncTimeoutSeconds',
     ]);
   }
 

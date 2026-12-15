@@ -93,7 +93,9 @@ class TodoController extends ChangeNotifier {
       ];
       offline = false;
       await store.save(todos);
-    } on SyncUnavailable {
+    } on SyncUnavailable catch (error) {
+      // 理由（届かない・エラー・上限）は画面に出さず、端末のログに残す
+      debugPrint('同期できません: $error');
       offline = true;
     } finally {
       _syncing = false;

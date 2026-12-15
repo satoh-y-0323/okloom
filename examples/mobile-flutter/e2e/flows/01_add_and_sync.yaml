@@ -25,7 +25,7 @@ name: 追加して同期する
 # 一覧の 1 件は、題名と状態を 1 つの文字（改行区切り）で読み上げる
 - extendedWaitUntil:
     visible: 'Buy milk\n同期済み'
-    timeout: 15000
+    timeout: 120000
 - runScript: scripts/state.js
 - assertTrue: ${output.todoCount == 1 && output.titles == 'Buy milk'}
 - takeScreenshot: add-and-sync

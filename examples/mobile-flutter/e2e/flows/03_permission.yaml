@@ -27,6 +27,11 @@ name: 通知の権限
       - tapOn:
           text: "Don.t allow|Don.t Allow"
           optional: true
+# 許可の結果（文）が出るまで待つ（上限は止まったときに抜け出すためだけのもの）
+- extendedWaitUntil:
+    visible:
+      id: reminder-status
+    timeout: 120000
 - assertVisible: "通知が許可されていません.*"
 - takeScreenshot: permission-denied
 - launchApp:
@@ -47,5 +52,10 @@ name: 通知の権限
       - tapOn:
           text: "Allow"
           optional: true
+# 許可の結果（文）が出るまで待つ（上限は止まったときに抜け出すためだけのもの）
+- extendedWaitUntil:
+    visible:
+      id: reminder-status
+    timeout: 120000
 - assertVisible: リマインダーをオンにしました
 - takeScreenshot: permission-allowed
