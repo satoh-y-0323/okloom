@@ -429,7 +429,15 @@ test("okloom run の注意点：ベースのコミットの確定した stack.js
     detectedAt: "2026-12-11T00:00:00.000Z",
     confirmedAt,
     projects: [
-      { path, stacks: [nodeStack()], databases: [], cloud: [], workspaces: [], unsupported: [] },
+      {
+        path,
+        stacks: [nodeStack()],
+        databases: [],
+        cloud: [],
+        desktop: [],
+        workspaces: [],
+        unsupported: [],
+      },
     ],
     warnings: [],
   });

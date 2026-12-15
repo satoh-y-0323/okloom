@@ -7,6 +7,7 @@ import {
   buildLayerPrompt,
   CLOUD_PERSPECTIVES,
   checkSkillFile,
+  DESKTOP_PERSPECTIVES,
   formatLayerPullRequestBody,
   type LayerMaterials,
   normalizeMapPath,
@@ -55,6 +56,7 @@ const project: Project = {
   ],
   databases: [],
   cloud: [],
+  desktop: [],
   workspaces: [],
   unsupported: [],
 };
@@ -406,6 +408,61 @@ test("クラウドの印：スタックの検出が見つけたものを、根�
   };
   assert.match(buildLayerPrompt(cloudLayer), /クラウドの印: aws-sam（template\.yaml）/);
   assert.doesNotMatch(buildLayerPrompt(layer), /クラウドの印/);
+});
+
+test("verify の種類に desktop が入るときだけ、デスクトップの汎用の観点を決まった文で書く（M7 #234）", () => {
+  assert.deepEqual(
+    DESKTOP_PERSPECTIVES.map((p) => p.target),
+    [
+      "起動",
+      "データの置き場所",
+      "画面の操作",
+      "ファイルの入出力",
+      "OS ごとの違い",
+      "終了と再起動",
+      "画面のない環境",
+      "証拠",
+    ],
+  );
+  assert.doesNotMatch(
+    renderVerifySkill(materials, draft, "2026-12-15"),
+    /デスクトップアプリで確かめること/,
+  );
+  const desktop = renderVerifySkill(
+    materials,
+    { ...draft, verify: { ...draft.verify, kinds: ["desktop"] } },
+    "2026-12-15",
+  );
+  assert.deepEqual(checkSkillFile(desktop, "verify"), []);
+  assert.match(desktop, /## デスクトップアプリで確かめること\n/);
+  for (const p of DESKTOP_PERSPECTIVES)
+    assert.ok(desktop.includes(`- **${p.target}**：${p.check}`), p.target);
+});
+
+test("デスクトップの印：スタックの検出が見つけたものを、根拠のファイルと一緒に材料に入れる（M7 #234）", () => {
+  const desktopLayer: LayerMaterials = {
+    ...layer,
+    projects: [
+      {
+        ...materials,
+        project: {
+          ...project,
+          desktop: [
+            {
+              name: "electron",
+              version: { status: "unknown" },
+              evidence: [
+                { file: "package.json", detail: "devDependencies.electron" },
+                { file: "package.json", detail: "devDependencies.electron-builder" },
+              ],
+            },
+          ],
+        },
+      },
+    ],
+  };
+  assert.match(buildLayerPrompt(desktopLayer), /デスクトップの印: electron（package\.json）（/);
+  assert.doesNotMatch(buildLayerPrompt(layer), /デスクトップの印/);
 });
 
 test("設定は報告の案をそのまま使い、作れないときは理由を返す", () => {

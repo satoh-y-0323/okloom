@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "setup": ["npm ci", "npm run e2e:install"],
+  "check": {
+    "commands": ["npm run check"]
+  },
+  "e2e": {
+    "commands": ["npm run e2e"],
+    "evidence": ["e2e-results/"],
+    "tests": ["e2e/"]
+  },
+  "tests": ["src/**/*.test.ts"],
+  "protectedPaths": [
+    "e2e/",
+    "playwright.config.ts",
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+    "tsconfig.build.json",
+    "biome.json"
+  ],
+  "issueLabels": ["okloom", "example:desktop-ts"],
+  "maxFailures": 3,
+  "approval": {
+    "maxChangedFiles": 10,
+    "maxChangedLines": 300
+  }
+}

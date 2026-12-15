@@ -208,6 +208,10 @@ test("examples の評価セット：どれも形が正しく、M4 #123 の方針
       "m7-archive-csv": "solved",
       "m7-summary-range": "solved",
     },
+    "examples/desktop-ts": {
+      "m7-import-crlf": "solved",
+      "m7-search-notes": "solved",
+    },
     "examples/web-ts": {
       "m1-clear-done": "solved",
       "m1-filter": "solved",

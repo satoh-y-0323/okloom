@@ -60,6 +60,7 @@ test("このリポジトリ：Okloom 自身と examples を、プロジェクト
       "examples/api-ts",
       "examples/cli-py",
       "examples/cloud-py",
+      "examples/desktop-ts",
       "examples/shelf-py",
       "examples/web-ts",
     ],
@@ -165,6 +166,16 @@ test("このリポジトリ：Okloom 自身と examples を、プロジェクト
   for (const other of projects.filter((p) => p.path !== "examples/cloud-py"))
     assert.deepEqual(other.cloud, [], other.path);
 
+  // デスクトップのサンプル（M7 #234）：Electron をデスクトップの印として見つける
+  const desktop = project(projects, "examples/desktop-ts");
+  assert.deepEqual(
+    desktop.desktop.map((d) => [d.name, d.evidence.map((e) => e.detail)]),
+    [["electron", ["devDependencies.electron"]]],
+  );
+  assert.deepEqual(names(stack(desktop, "node").frameworks), ["electron"]);
+  for (const other of projects.filter((p) => p.path !== "examples/desktop-ts"))
+    assert.deepEqual(other.desktop, [], other.path);
+
   const shelf = project(projects, "examples/shelf-py");
   assert.deepEqual(
     shelf.stacks.map((s) => s.ecosystem),
@@ -213,6 +224,48 @@ test("クラウドの印：依存・直下のファイル（中身で決める�
     "template.yaml は AWS::Serverless がなければ SAM とみなさない",
   );
   assert.deepEqual(names(project(projects, "fn").cloud), ["azure-functions"]);
+});
+
+test("デスクトップの印：依存・設定のファイル（下のディレクトリも）・Flutter のデスクトップの OS のディレクトリから見つける（M7 #234）", () => {
+  const { projects } = detectStacks(
+    viewOf({
+      "package.json": JSON.stringify({
+        dependencies: { "@tauri-apps/api": "^2", react: "^19" },
+        devDependencies: { "@tauri-apps/cli": "^2" },
+      }),
+      "src-tauri/tauri.conf.json": "{}",
+      "src-tauri/Cargo.toml": "[package]\n",
+      "forge/package.json": JSON.stringify({ devDependencies: { "@electron-forge/cli": "^7" } }),
+      "forge/forge.config.ts": "export default {}\n",
+      "qt/pyproject.toml": '[project]\nname = "x"\ndependencies = ["PySide6>=6"]\n',
+      "app/pubspec.yaml": "name: app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+      "app/linux/CMakeLists.txt": "",
+      "app/windows/CMakeLists.txt": "",
+      "mobile/pubspec.yaml": "name: m\ndependencies:\n  flutter:\n    sdk: flutter\n",
+      "mobile/android/build.gradle": "",
+      "go/go.mod": "module x\n",
+      "go/wails.json": "{}",
+    }),
+  );
+  const of = (path: string) =>
+    project(projects, path).desktop.map((d) => [d.name, d.evidence.map((e) => e.detail)]);
+  assert.deepEqual(of("."), [
+    [
+      "tauri",
+      [
+        "src-tauri/tauri.conf.json",
+        "dependencies.@tauri-apps/api",
+        "devDependencies.@tauri-apps/cli",
+      ],
+    ],
+  ]);
+  assert.deepEqual(of("forge"), [
+    ["electron", ["forge.config.ts", "devDependencies.@electron-forge/cli"]],
+  ]);
+  assert.deepEqual(names(project(projects, "qt").desktop), ["qt"]);
+  assert.deepEqual(of("app"), [["flutter", ["flutter（windows・linux）"]]]);
+  assert.deepEqual(of("mobile"), [], "デスクトップの OS のディレクトリのない Flutter は印にしない");
+  assert.deepEqual(names(project(projects, "go").desktop), ["wails"]);
 });
 
 test("engines と .nvmrc が食い違えば、推測せずに候補を根拠つきで並べる", () => {
@@ -380,7 +433,15 @@ test("対応していないスタックでも落ちずに、印を挙げて不�
   );
   const empty = detectStacks(viewOf({ "README.md": "# x\n" }));
   assert.deepEqual(empty.projects, [
-    { path: ".", stacks: [], databases: [], cloud: [], workspaces: [], unsupported: [] },
+    {
+      path: ".",
+      stacks: [],
+      databases: [],
+      cloud: [],
+      desktop: [],
+      workspaces: [],
+      unsupported: [],
+    },
   ]);
 });
 

@@ -89,8 +89,13 @@ test("evidenceOf：作られたか変わったファイルを、直下のディ�
     ["test-results/x/trace.zip", "1:2"],
     ["golden/out.txt", "1:2"],
     ["tsconfig.tsbuildinfo", "1:2"],
+    // E2E の前のビルドの出力は証拠にしない（M7 #234）
+    ["dist/main.js", "1:2"],
+    ["build/app.js", "1:2"],
+    ["e2e-results/build/log.txt", "1:2"],
   ]);
   assert.deepEqual(evidenceOf(before, after, new Set(["golden/out.txt"])), [
+    "e2e-results/",
     "report.txt",
     "test-results/",
   ]);
@@ -197,6 +202,7 @@ const nodeProject: Project = {
   ],
   databases: [],
   cloud: [],
+  desktop: [],
   workspaces: [],
   unsupported: [],
 };

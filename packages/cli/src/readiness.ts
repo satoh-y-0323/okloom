@@ -258,8 +258,23 @@ export function snapshot(dir: string): Map<string, string> {
 }
 
 /**
+ * ビルドの出力の置き場所（プロジェクトの直下）。E2E の前にビルドするもの（`npm run build && playwright test` など）が
+ * 作るので、証拠には数えない（M7 #234）
+ */
+const BUILD_OUTPUTS = new Set([
+  "dist",
+  "build",
+  ".next",
+  ".nuxt",
+  ".svelte-kit",
+  ".turbo",
+  ".parcel-cache",
+]);
+
+/**
  * コマンドの前後のファイルの違いから、コマンドが作ったもの（証拠の置き場所）を決める。
- * git が追跡しているファイルは数えない。プロジェクトの直下のディレクトリ（`test-results/`）か、直下のファイルにまとめる。
+ * git が追跡しているファイルとビルドの出力は数えない。プロジェクトの直下のディレクトリ（`test-results/`）か、
+ * 直下のファイルにまとめる。
  */
 export function evidenceOf(
   before: ReadonlyMap<string, string>,
@@ -271,6 +286,7 @@ export function evidenceOf(
     if (before.get(path) === state || tracked.has(path)) continue;
     if (path.endsWith(".tsbuildinfo")) continue;
     const slash = path.indexOf("/");
+    if (slash !== -1 && BUILD_OUTPUTS.has(path.slice(0, slash))) continue;
     paths.add(slash === -1 ? path : `${path.slice(0, slash + 1)}`);
   }
   return [...paths].sort();

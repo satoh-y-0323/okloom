@@ -393,6 +393,12 @@ class Context {
     return this.view.files.filter((f) => dirOf(f) === dir);
   }
 
+  /** dir の下のすべてのファイル（下のディレクトリも含む） */
+  filesUnder(dir: string): string[] {
+    const prefix = dir === "." ? "" : `${dir}/`;
+    return this.view.files.filter((f) => f.startsWith(prefix));
+  }
+
   text(path: string): string | null {
     const content = this.view.read(path);
     if (content === null) {
@@ -1036,6 +1042,95 @@ function cloudFileEntries(
   return entries;
 }
 
+/**
+ * デスクトップの印（docs/decisions.md「M7 #234」）。依存の名前（頭が `@tauri-apps/` などなら頭で当てる）から、
+ * デスクトップアプリの枠組みの名前を引く表。Node と Python で共通
+ */
+const DESKTOP_PACKAGES: Readonly<Record<string, string>> = {
+  electron: "electron",
+  "electron-builder": "electron",
+  "electron-vite": "electron",
+  "electron-packager": "electron",
+  "@electron/packager": "electron",
+  nw: "nwjs",
+  "nw-builder": "nwjs",
+  "@wailsio/runtime": "wails",
+  pyside6: "qt",
+  pyside2: "qt",
+  pyqt6: "qt",
+  pyqt5: "qt",
+  wxpython: "wxpython",
+  toga: "toga",
+  briefcase: "toga",
+  kivy: "kivy",
+  flet: "flet",
+  customtkinter: "tkinter",
+  pywebview: "pywebview",
+};
+const DESKTOP_PACKAGE_PREFIXES: readonly (readonly [string, string])[] = [
+  ["@electron-forge/", "electron"],
+  ["@tauri-apps/", "tauri"],
+  ["@neutralinojs/", "neutralino"],
+];
+
+/** デスクトップの印になるファイル（プロジェクトのディレクトリからの相対のパス）。中身で決めるものは when で見る */
+const DESKTOP_FILES: readonly {
+  readonly file: RegExp;
+  readonly name: string;
+  readonly when?: RegExp;
+}[] = [
+  { file: /^forge\.config\.[cm]?[jt]s$/, name: "electron" },
+  { file: /^electron-builder\.(ya?ml|json5?|toml|[cm]?[jt]s)$/, name: "electron" },
+  { file: /^(src-tauri\/)?tauri\.conf\.json5?$/, name: "tauri" },
+  { file: /^(src-tauri\/)?Tauri\.toml$/, name: "tauri" },
+  { file: /^neutralino\.config\.json$/, name: "neutralino" },
+  { file: /^wails\.json$/, name: "wails" },
+];
+
+/** 依存の名前からデスクトップの印を引く */
+function desktopPackage(name: string): string | undefined {
+  const lower = name.toLowerCase();
+  return (
+    DESKTOP_PACKAGES[lower] ??
+    DESKTOP_PACKAGE_PREFIXES.find(([prefix]) => lower.startsWith(prefix))?.[1]
+  );
+}
+
+/**
+ * プロジェクトのディレクトリのファイルから、デスクトップの印を集める。Flutter は pubspec.yaml に flutter があり、
+ * デスクトップの OS のディレクトリ（windows/・macos/・linux/）があるときだけ印にする
+ */
+function desktopFileEntries(
+  ctx: Context,
+  dir: string,
+): { name: string; tag: string | null; evidence: Evidence }[] {
+  const entries: { name: string; tag: string | null; evidence: Evidence }[] = [];
+  const prefix = dir === "." ? "" : `${dir}/`;
+  const under = ctx.filesUnder(dir);
+  for (const file of under) {
+    const relative = file.slice(prefix.length);
+    for (const rule of DESKTOP_FILES) {
+      if (!rule.file.test(relative)) continue;
+      if (rule.when !== undefined && !rule.when.test(ctx.text(file) ?? "")) continue;
+      entries.push({ name: rule.name, tag: null, evidence: { file, detail: relative } });
+    }
+  }
+  const pubspec = joinPath(dir, "pubspec.yaml");
+  if (ctx.has(dir, "pubspec.yaml") && /^\s+flutter:/m.test(ctx.text(pubspec) ?? "")) {
+    const platforms = ["windows", "macos", "linux"].filter((os) =>
+      under.some((f) => f.startsWith(`${prefix}${os}/`)),
+    );
+    if (platforms.length > 0) {
+      entries.push({
+        name: "flutter",
+        tag: null,
+        evidence: { file: pubspec, detail: `flutter（${platforms.join("・")}）` },
+      });
+    }
+  }
+  return entries;
+}
+
 /** プロジェクトを見つけ、プロジェクトごとにスタックを検出する */
 export function detectStacks(view: RepoView): Detection {
   const ctx = new Context(view);
@@ -1114,6 +1209,7 @@ export function detectStacks(view: RepoView): Detection {
     const stacks: Stack[] = [];
     const databaseEntries: { name: string; tag: string | null; evidence: Evidence }[] = [];
     const cloudEntries = cloudFileEntries(ctx, dir, composeOf.get(dir) ?? []);
+    const desktopEntries = desktopFileEntries(ctx, dir);
     if (nodeDirs.has(dir) && !members.has(dir)) {
       const stack = nodeStack(ctx, dir);
       stacks.push(stack);
@@ -1133,6 +1229,9 @@ export function detectStacks(view: RepoView): Detection {
       for (const dep of deps) {
         const name = cloudPackage(dep.name);
         if (name !== undefined) cloudEntries.push({ name, tag: null, evidence: dep.evidence });
+        const desktop = desktopPackage(dep.name);
+        if (desktop !== undefined)
+          desktopEntries.push({ name: desktop, tag: null, evidence: dep.evidence });
       }
     }
     if (pythonDirs.has(dir)) {
@@ -1146,6 +1245,9 @@ export function detectStacks(view: RepoView): Detection {
         const cloud = cloudPackage(dep.name);
         if (cloud !== undefined)
           cloudEntries.push({ name: cloud, tag: null, evidence: dep.evidence });
+        const desktop = desktopPackage(dep.name);
+        if (desktop !== undefined)
+          desktopEntries.push({ name: desktop, tag: null, evidence: dep.evidence });
       }
     }
     for (const file of composeOf.get(dir) ?? []) {
@@ -1156,6 +1258,7 @@ export function detectStacks(view: RepoView): Detection {
       stacks,
       databases: mergeDatabases(databaseEntries),
       cloud: mergeDatabases(cloudEntries),
+      desktop: mergeDatabases(desktopEntries),
       workspaces: workspaceOf.get(dir) ?? [],
       unsupported: unsupportedDirs.get(dir) ?? [],
     });

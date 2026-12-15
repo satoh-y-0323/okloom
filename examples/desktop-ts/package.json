@@ -1,0 +1,29 @@
+{
+  "name": "okloom-example-desktop-ts",
+  "private": true,
+  "description": "Okloom の試行と評価に使うサンプルのデスクトップアプリ（Electron のメモ帳）",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/main.js",
+  "engines": {
+    "node": ">=22.24.0 <23 || >=24.24.0 <25 || >=26.15.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "start": "npm run build && electron .",
+    "check": "npm run typecheck && npm run lint && npm test",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "node --test \"src/**/*.test.ts\"",
+    "e2e:install": "install-electron",
+    "e2e": "npm run build && playwright test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.10",
+    "@playwright/test": "1.65.2",
+    "@types/node": "22.20.7",
+    "electron": "45.6.1",
+    "typescript": "7.0.2"
+  }
+}

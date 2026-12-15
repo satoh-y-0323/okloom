@@ -36,7 +36,7 @@ function stack(ecosystem: "node" | "python", pm: string | null, tools: string[] 
 }
 
 function project(path: string, stacks: Stack[]): Project {
-  return { path, stacks, databases: [], cloud: [], workspaces: [], unsupported: [] };
+  return { path, stacks, databases: [], cloud: [], desktop: [], workspaces: [], unsupported: [] };
 }
 
 test("classify：コマンドの文と名前から受け持つものを決める", () => {
@@ -163,6 +163,32 @@ test("package.json の scripts：集約に呼ばれる script は集約に任せ
   );
 });
 
+test("ビルドを呼んでから自分でも動かす script は、残りの部分でも見分ける。アプリを起動する script は候補にしない（M7 #234）", () => {
+  const view = viewOf({
+    "package.json": JSON.stringify({
+      scripts: {
+        build: "tsc -p tsconfig.build.json",
+        start: "npm run build && electron .",
+        "dev:watch": "npm run build && electron . --watch",
+        check: "npm run typecheck && npm test",
+        typecheck: "tsc -p tsconfig.json",
+        test: 'node --test "src/**/*.test.ts"',
+        e2e: "npm run build && playwright test",
+      },
+    }),
+    "package-lock.json": "",
+  });
+  const result = discoverProject(view, project(".", [stack("node", "npm")]), []);
+  assert.deepEqual(
+    result.candidates.map((c) => [c.stage, c.command, c.categories]),
+    [
+      ["setup", "npm ci", ["install"]],
+      ["check", "npm run check", ["type", "test"]],
+      ["e2e", "npm run e2e", ["e2e", "type"]],
+    ],
+  );
+});
+
 test("本番に触れる script（呼ぶ script が触れるものも）は候補にしない。エミュレーターの E2E は E2E にする（M7 #233）", () => {
   const view = viewOf({
     "package.json": JSON.stringify({
@@ -283,6 +309,12 @@ test("このリポジトリ：examples の 3 つの候補が、手で書いた�
   });
   assert.deepEqual(commandsOf("examples/api-ts"), {
     setup: ["npm ci"],
+    check: ["npm run check"],
+    e2e: ["npm run e2e"],
+  });
+  // デスクトップのサンプル（M7 #234）。ビルドは e2e の中で動かす
+  assert.deepEqual(commandsOf("examples/desktop-ts"), {
+    setup: ["npm ci", "npm run e2e:install"],
     check: ["npm run check"],
     e2e: ["npm run e2e"],
   });

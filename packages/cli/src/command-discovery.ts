@@ -103,6 +103,9 @@ const KNOWN_RUNNERS = new Set([
   "python3",
 ]);
 
+/** npm の scripts のうち、アプリを起動して動き続けるもの */
+const LAUNCH_SCRIPT = /^(start|dev|serve|watch|preview)([:-]|$)/;
+
 /** npm の scripts のうち、ライフサイクルのもの（直接は動かさない） */
 const LIFECYCLE_SCRIPT = /^(pre|post)|^(prepare|prepack|install|uninstall|prepublishOnly)$/;
 
@@ -251,7 +254,12 @@ function scriptCandidates(view: RepoView, dir: string, runner: string): Raw[] {
     const body = bodies.get(name) ?? "";
     if (rewrites(body.toLowerCase())) return "rewrites";
     const refs = refsOf(body).filter((r) => !seen.has(r));
-    const own = refs.length > 0 ? [] : classify(body, name);
+    // ほかの script を呼んだうえで自分でも動かすもの（`npm run build && playwright test` など）は、
+    // 呼ぶ部分を除いた残りでも見分ける（M7 #234）
+    const rest = body.replace(/\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?[\w:.-]+/g, (call) =>
+      refsOf(call).length > 0 ? "" : call,
+    );
+    const own = refs.length > 0 && rest.replace(/[&|;\s]/g, "") === "" ? [] : classify(rest, name);
     const all = new Set<Category>(own === "rewrites" ? [] : own);
     for (const ref of refs) {
       const inner = categoriesOf(ref, new Set([...seen, ref]));
@@ -275,6 +283,8 @@ function scriptCandidates(view: RepoView, dir: string, runner: string): Raw[] {
   const out: Raw[] = [];
   for (const name of bodies.keys()) {
     if (production(name, new Set([name]))) continue;
+    // アプリを起動して動き続ける script（start・dev など）は、ビルドを呼んでいても候補にしない（M7 #234）
+    if (LAUNCH_SCRIPT.test(name)) continue;
     const categories = categoriesOf(name, new Set([name]));
     if (categories !== "rewrites" && categories.length === 0) continue;
     // 集約から呼ばれる script は、集約を動かせば動くので候補にしない
