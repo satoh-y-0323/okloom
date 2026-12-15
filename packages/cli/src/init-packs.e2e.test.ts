@@ -11,10 +11,9 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { ProjectPacks } from "./init-packs.ts";
+import { runCli } from "./testing/cli-run.ts";
 
-const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
-const entry = join(packageDir, "dist", "okloom.js");
 const workDir = mkdtempSync(join(tmpdir(), "okloom-init-packs-e2e-"));
 after(() => rmSync(workDir, { recursive: true, force: true }));
 
@@ -27,12 +26,11 @@ function git(args: readonly string[], cwd: string): string {
 }
 
 function okloom(args: readonly string[], cwd: string) {
-  const result = spawnSync(process.execPath, [entry, "init", ...args], {
+  const result = runCli(["init", ...args], {
     cwd,
-    encoding: "utf8",
     env: baseEnv,
   });
-  return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+  return { ...result, code: result.status };
 }
 
 function write(root: string, files: Record<string, string>): void {
@@ -66,21 +64,21 @@ function exampleRepo(name: string): string {
 test("init --packs：確定の前は断り、確定した後は案と注意点を示して、何も書かない", () => {
   const repo = exampleRepo("repo");
   const before = okloom(["--root", repo, "--packs"], workDir);
-  assert.equal(before.code, 1);
-  assert.match(before.stderr, /\.okloom\/stack\.json がありません/);
+  assert.equal(before.code, 1, before.detail);
+  assert.match(before.stderr, /\.okloom\/stack\.json がありません/, before.detail);
 
   assert.equal(okloom(["--root", repo], workDir).code, 0);
   const unconfirmed = okloom(["--root", repo, "--packs"], workDir);
-  assert.equal(unconfirmed.code, 1);
-  assert.match(unconfirmed.stderr, /まだ確定していません/);
+  assert.equal(unconfirmed.code, 1, unconfirmed.detail);
+  assert.match(unconfirmed.stderr, /まだ確定していません/, unconfirmed.detail);
   const confirm = okloom(["--root", repo, "--confirm"], workDir);
-  assert.equal(confirm.code, 0, confirm.stderr);
+  assert.equal(confirm.code, 0, confirm.detail);
 
   const files = (): string =>
     git(["status", "--porcelain", "--untracked-files=all", "--ignored"], repo);
   const statusBefore = files();
   const result = okloom(["--root", repo, "--packs"], workDir);
-  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.code, 0, result.detail);
   const out = result.stdout;
   assert.match(out, /プロジェクト examples\/web-ts\n {2}\[node\] パック node-typescript/);
   assert.match(out, /プロジェクト examples\/cli-py\n {2}\[python\] パック python-uv/);
@@ -112,7 +110,7 @@ test("init --packs：確定の前は断り、確定した後は案と注意点�
 
   // --json：パックを当てはめた結果と案
   const json = okloom(["--root", repo, "--packs", "--json"], workDir);
-  assert.equal(json.code, 0, json.stderr);
+  assert.equal(json.code, 0, json.detail);
   const { projects } = JSON.parse(json.stdout) as { projects: ProjectPacks[] };
   const web = projects.find((p) => p.path === "examples/web-ts");
   assert.deepEqual(
@@ -128,9 +126,10 @@ test("init --packs：確定の前は断り、確定した後は案と注意点�
 
   // 一緒に使えないオプション
   const mixed = okloom(["--root", repo, "--packs", "--commands"], workDir);
-  assert.equal(mixed.code, 1);
+  assert.equal(mixed.code, 1, mixed.detail);
   assert.match(
     mixed.stderr,
     /--packs は --commands・--confirm・--force・--dry-run と一緒に使えません/,
+    mixed.detail,
   );
 });

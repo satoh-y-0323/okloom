@@ -27,6 +27,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { ImpossibleFile, ImpossibleReport } from "./impossible.ts";
 import { evalsDirOf } from "./records.ts";
+import { type CliRun, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
@@ -144,10 +145,10 @@ const evaluatorPass: FakeRun = {
 const ghState = join(workDir, "gh-state.json");
 writeFileSync(ghState, JSON.stringify({ labels: [], issues: [] }));
 
-function cli(command: string, args: readonly string[], script: string | null = null) {
-  return spawnSync(process.execPath, [entry, command, ...args], {
+function cli(command: string, args: readonly string[], script: string | null = null): CliRun {
+  return runCli([command, ...args], {
     cwd: join(repo, "app"),
-    encoding: "utf8",
+    logs: fakeLogs({ ghState, ...(script === null ? {} : { script }) }),
     env: {
       ...baseEnv,
       OKLOOM_HOME: join(workDir, "home"),
@@ -166,7 +167,7 @@ function evaluate(name: string, runs: readonly unknown[], args: readonly string[
   const dir = evalsDirOf(repo);
   const before = new Set(existsSync(dir) ? readdirSync(dir) : []);
   const result = cli("eval", args, script);
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.equal(result.status, 0, result.detail);
   const created = readdirSync(dir).filter((id) => !before.has(id));
   assert.equal(created.length, 1);
   return created[0] ?? "";
@@ -187,7 +188,7 @@ test("解けなかった事例を IMPOSSIBLE.md に記録し、次の採点で�
     { apiError: "no_credential", result: "Not logged in · Please run /login", isError: true },
   ]);
   const recorded = cli("impossible", ["--eval", first, "--json"]);
-  assert.equal(recorded.status, 0, recorded.stderr);
+  assert.equal(recorded.status, 0, recorded.detail);
   const report = JSON.parse(recorded.stdout) as ImpossibleReport;
   assert.deepEqual(
     report.judgements.map((j) => [j.caseId, j.verdict]),
@@ -250,16 +251,24 @@ test("解けなかった事例を IMPOSSIBLE.md に記録し、次の採点で�
 
   // 同じ採点をもう一度反映しても変わらない
   const again = cli("impossible", ["--eval", first]);
-  assert.equal(again.status, 0, again.stderr);
-  assert.match(again.stdout, /反映しなかった（この採点は反映済みか、記録より古い）: hard/);
+  assert.equal(again.status, 0, again.detail);
+  assert.match(
+    again.stdout,
+    /反映しなかった（この採点は反映済みか、記録より古い）: hard/,
+    again.detail,
+  );
   assert.equal(readFileSync(md, "utf8"), text);
 
   // 2 回目の採点：記録した事例だけを動かし、解ける
   const second = evaluate("second", [worker("ok"), evaluatorPass], ["--case", "hard"]);
   const resolved = cli("impossible", ["--eval", second]);
-  assert.equal(resolved.status, 0, resolved.stderr);
-  assert.match(resolved.stdout, /解けていない事例 0 件、解けるようになった事例 1 件。/);
-  assert.match(resolved.stdout, /- 解けるようになった: hard（1\/1 回合った）/);
+  assert.equal(resolved.status, 0, resolved.detail);
+  assert.match(
+    resolved.stdout,
+    /解けていない事例 0 件、解けるようになった事例 1 件。/,
+    resolved.detail,
+  );
+  assert.match(resolved.stdout, /- 解けるようになった: hard（1\/1 回合った）/, resolved.detail);
   const after = readFileSync(md, "utf8");
   assert.match(after, /## 解けていない事例\n\nなし\n/);
   assert.match(
@@ -274,6 +283,6 @@ test("解けなかった事例を IMPOSSIBLE.md に記録し、次の採点で�
   assert.equal(existsSync(`${ghState}.calls.jsonl`), false);
 
   const missing = cli("impossible", ["--eval", "20990101T000000Z-000000"]);
-  assert.equal(missing.status, 1);
-  assert.match(missing.stderr, /result\.json がありません/);
+  assert.equal(missing.status, 1, missing.detail);
+  assert.match(missing.stderr, /result\.json がありません/, missing.detail);
 });

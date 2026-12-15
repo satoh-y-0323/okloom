@@ -36,8 +36,12 @@ test("effort：設定で固定した effort を作業役と評価役の --effort
     "effort",
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /構成と effort: single・作業役 high（設定）・評価役 low（設定）/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(
+    result.stdout,
+    /構成と effort: single・作業役 high（設定）・評価役 low（設定）/,
+    result.detail,
+  );
   const [workerCall, evaluatorCall] = s.calls();
   assert.equal(argOf(workerCall, "--agent"), "okloom:worker");
   assert.equal(argOf(workerCall, "--effort"), "high");
@@ -89,10 +93,11 @@ test("selector：大きい Issue は作業役と評価役を high にして並�
     "selector",
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, result.detail);
   assert.match(
     result.stdout,
     /構成と effort: single・作業役 high（セレクタ）・評価役 high（セレクタ）（.*ほかの Issue と同時に進めない（大きい）。大きい（完了条件 9 個/,
+    result.detail,
   );
   const [workerCall, evaluatorCall] = s.calls();
   assert.equal(argOf(workerCall, "--effort"), "high");
@@ -116,7 +121,7 @@ test("selector：大きい Issue は作業役と評価役を high にして並�
     }),
   );
   const second = s.run("--no-merge");
-  assert.equal(second.status, 0, second.stderr);
+  assert.equal(second.status, 0, second.detail);
   const secondCall = s.calls()[2];
   assert.equal(secondCall?.args.includes("--effort"), false);
   const secondId = secondCall?.env.OKLOOM_RUN_ID;
@@ -149,12 +154,13 @@ test("作業役がコミットを作らなければ、検証ゲートと評価�
     ],
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 1, result.stdout);
+  assert.equal(result.status, 1, result.detail);
   assert.match(
     result.stdout,
     /作業役がコミットを作らなかったので、検証ゲートと評価役を起動しません/,
+    result.detail,
   );
-  assert.match(result.stderr, /Issue #50 を人に回しました/);
+  assert.match(result.stderr, /Issue #50 を人に回しました/, result.detail);
   // 作業役だけが起動され、評価役は起動されない
   assert.deepEqual(
     s.calls().map((call) => argOf(call, "--agent")),
@@ -162,7 +168,7 @@ test("作業役がコミットを作らなければ、検証ゲートと評価�
   );
   // 検証ゲートも動いていない（出力先がない）
   const runDir = /実行記録: (.+)/.exec(result.stderr)?.[1]?.trim();
-  assert.ok(runDir, result.stderr);
+  assert.ok(runDir, result.detail);
   assert.equal(existsSync(join(runDir, "gate-1")), false);
   assert.equal(existsSync(join(runDir, "evaluator-1")), false);
 
@@ -236,9 +242,9 @@ test("作業役と評価役が worktree に残したプロセスを、claude が
       ],
     );
     const result = s.run("--no-merge");
-    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-    assert.match(result.stdout, /1 回目：作業役が残したプロセス 2 件を止めました/);
-    assert.match(result.stdout, /1 回目：評価役が残したプロセス 1 件を止めました/);
+    assert.equal(result.status, 0, `${`${result.stdout}\n${result.stderr}`}\n${result.detail}`);
+    assert.match(result.stdout, /1 回目：作業役が残したプロセス 2 件を止めました/, result.detail);
+    assert.match(result.stdout, /1 回目：評価役が残したプロセス 1 件を止めました/, result.detail);
     const pids = [workerDirect, workerOrphan, evaluatorOrphan].map((file) =>
       Number(readFileSync(file, "utf8")),
     );
@@ -295,10 +301,10 @@ test("作業役が何も変えなければ、check が落ちる（依存がな�
     { OKLOOM_PLUGIN_DIR: fileURLToPath(new URL("../../../plugin", import.meta.url)) },
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 1, result.stdout);
-  assert.match(result.stderr, /Issue #51 を人に回しました/);
+  assert.equal(result.status, 1, result.detail);
+  assert.match(result.stderr, /Issue #51 を人に回しました/, result.detail);
   const runDir = /実行記録: (.+)/.exec(result.stderr)?.[1]?.trim();
-  assert.ok(runDir, result.stderr);
+  assert.ok(runDir, result.detail);
 
   // Stop hook は動いたが、check を動かさずに通した
   const stopRecords = readFileSync(join(runDir, "stop-hook.jsonl"), "utf8")
@@ -340,10 +346,11 @@ test("setup：作業役を起動する前に worktree で setup を動かし、S
     { OKLOOM_PLUGIN_DIR: fileURLToPath(new URL("../../../plugin", import.meta.url)) },
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.equal(result.status, 0, `${`${result.stdout}\n${result.stderr}`}\n${result.detail}`);
   assert.match(
     result.stdout,
     /作業役の起動の前に setup を動かします: node setup\.mjs\n[\s\S]*1 回目：作業役を起動します/,
+    result.detail,
   );
   const run = readRunRecords(runsDirOf(user)).runs.find((r) => r.run.issue.number === 52)?.run;
   assert.ok(run);
@@ -374,10 +381,14 @@ test("setup が落ちたら、作業役を起動せず試行も使わずに Issu
     "setup-fails",
   );
   const first = s.run();
-  assert.equal(first.status, 1, first.stdout);
-  assert.match(first.stderr, /setup の node setup-fail\.mjs が終了コード 3 で終わりました/);
-  assert.match(first.stderr, /レジストリに届きません/);
-  assert.match(first.stderr, /Issue #53 を取り込む前に戻しました/);
+  assert.equal(first.status, 1, first.detail);
+  assert.match(
+    first.stderr,
+    /setup の node setup-fail\.mjs が終了コード 3 で終わりました/,
+    first.detail,
+  );
+  assert.match(first.stderr, /レジストリに届きません/, first.detail);
+  assert.match(first.stderr, /Issue #53 を取り込む前に戻しました/, first.detail);
   assert.equal(s.calls().length, 0);
   assert.deepEqual(s.issue(53)?.labels, ["okloom", "example:setup-fails"]);
   assert.equal(s.issue(53)?.comments, undefined);
@@ -387,8 +398,8 @@ test("setup が落ちたら、作業役を起動せず試行も使わずに Issu
   assert.doesNotMatch(git(["branch", "--list", "okloom/issue-53-*"], user), /okloom/);
 
   const second = s.run();
-  assert.equal(second.status, 1, second.stdout);
-  assert.match(second.stderr, /Issue #53 を隔離しました（okloom:quarantined）/);
+  assert.equal(second.status, 1, second.detail);
+  assert.match(second.stderr, /Issue #53 を隔離しました（okloom:quarantined）/, second.detail);
   assert.equal(s.calls().length, 0);
   assert.deepEqual(s.issue(53)?.labels, ["okloom", "example:setup-fails", "okloom:quarantined"]);
   const comment = s.issue(53)?.comments?.[0] ?? "";
@@ -442,7 +453,7 @@ test("費用：残りを --max-budget-usd とプロンプトで渡し、合計�
     "tight-cost",
   );
   const first = overshoot.run("--no-merge");
-  assert.equal(first.status, 1, first.stdout);
+  assert.equal(first.status, 1, first.detail);
   assert.equal(overshoot.calls().length, 1);
   assert.equal(argOf(overshoot.calls()[0], "--max-budget-usd"), "1");
   assert.deepEqual(overshoot.issue(30)?.labels, [
@@ -482,7 +493,7 @@ test("費用：残りを --max-budget-usd とプロンプトで渡し、合計�
     "tight-cost",
   );
   const second = stopped.run("--no-merge");
-  assert.equal(second.status, 1, second.stdout);
+  assert.equal(second.status, 1, second.detail);
   assert.equal(stopped.calls().length, 2);
   assert.equal(argOf(stopped.calls()[1], "--max-budget-usd"), "0.6");
   const secondComment = stopped.issue(31)?.comments?.[0] ?? "";
@@ -515,7 +526,7 @@ test("時間：残りの時間で作業役を止め、Issue を人に回す", ()
   const result = s.run("--no-merge");
   // 作業役の時間の上限（60 分）ではなく、Issue の残り（12 秒から準備の時間を引いたもの）で止まる
   assert.ok(Date.now() - started < 50_000, String(Date.now() - started));
-  assert.equal(result.status, 1, result.stdout);
+  assert.equal(result.status, 1, result.detail);
   assert.equal(s.calls().length, 1);
   assert.equal(argOf(s.calls()[0], "--max-budget-usd"), "5");
   const comment = s.issue(32)?.comments?.[0] ?? "";

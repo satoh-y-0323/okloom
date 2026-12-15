@@ -16,12 +16,11 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { readRunRecords, runsDirOf } from "./records.ts";
+import { cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 import { readTraceFile } from "./trace.ts";
 
-const packageDir = fileURLToPath(new URL("..", import.meta.url));
-const entry = join(packageDir, "dist", "okloom.js");
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
 const workDir = mkdtempSync(join(tmpdir(), "okloom-inspection-e2e-"));
@@ -147,9 +146,9 @@ test("okloom run：ヒアドキュメントで書き換えて末尾で check と
     scriptPath,
     JSON.stringify({ runs: [worker1, evaluatorOf("fail"), worker2, evaluatorOf("pass")] }),
   );
-  const run = spawnSync(process.execPath, [entry, "run"], {
+  const run = runCli(["run"], {
     cwd: join(user, "app"),
-    encoding: "utf8",
+    logs: fakeLogs({ ghState, script: scriptPath }),
     env: {
       ...baseEnv,
       OKLOOM_HOME: join(workDir, "home"),
@@ -159,14 +158,14 @@ test("okloom run：ヒアドキュメントで書き換えて末尾で check と
       OKLOOM_FAKE_CLAUDE_SCRIPT: scriptPath,
     },
   });
-  assert.equal(run.status, 0, run.stderr + run.stdout);
+  assert.equal(run.status, 0, run.detail);
 
   const { runs, skipped } = readRunRecords(runsDirOf(user));
   assert.deepEqual(skipped, []);
   const [loaded] = runs;
   assert.ok(loaded);
   const attempts = loaded.run.attempts;
-  assert.equal(attempts.length, 2, run.stdout);
+  assert.equal(attempts.length, 2, run.detail);
   const statusOf = (attempt: number) =>
     attempts[attempt - 1]?.inspections
       .filter(
@@ -194,5 +193,5 @@ test("okloom run：ヒアドキュメントで書き換えて末尾で check と
   assert.match(command, /ヒアドキュメントの中身 100 行を省いた/);
   assert.match(command, /node check\.mjs && node e2e\.mjs --quiet/);
   assert.doesNotMatch(command, /before 0/);
-  assert.match(run.stdout, /PR を作りました/);
+  assert.match(run.stdout, /PR を作りました/, run.detail);
 });

@@ -22,10 +22,9 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { EVAL_TABLE_FILE, readEvalResult } from "./eval.ts";
 import { evalsDirOf } from "./records.ts";
+import { cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 
-const packageDir = fileURLToPath(new URL("..", import.meta.url));
-const entry = join(packageDir, "dist", "okloom.js");
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
 
@@ -149,9 +148,9 @@ test("E2E のテストを足した回で、評価役の理由の文が触れて�
     }),
   );
   writeFileSync(ghState, JSON.stringify({ labels: [], issues: [] }));
-  const result = spawnSync(process.execPath, [entry, "eval", "--repeat", "2"], {
+  const result = runCli(["eval", "--repeat", "2"], {
     cwd: join(repo, "app"),
-    encoding: "utf8",
+    logs: fakeLogs({ ghState, script }),
     env: {
       ...baseEnv,
       OKLOOM_HOME: join(workDir, "home"),
@@ -161,7 +160,7 @@ test("E2E のテストを足した回で、評価役の理由の文が触れて�
       OKLOOM_FAKE_CLAUDE_SCRIPT: script,
     },
   });
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+  assert.equal(result.status, 0, result.detail);
   assert.equal(existsSync(`${ghState}.calls.jsonl`), false);
 
   const evalIds = readdirSync(evalsDirOf(repo));

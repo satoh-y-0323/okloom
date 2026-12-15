@@ -75,7 +75,10 @@ export const fakeClaudeLog = (script: string): CallLog => ({
 });
 
 /** 偽の gh と偽の claude の両方の記録（どちらかを使わないテストは undefined を渡す） */
-export function fakeLogs(files: { ghState?: string; script?: string }): CallLog[] {
+export function fakeLogs(files: {
+  ghState?: string | undefined;
+  script?: string | undefined;
+}): CallLog[] {
   return [
     ...(files.ghState === undefined ? [] : [fakeGhLog(files.ghState)]),
     ...(files.script === undefined ? [] : [fakeClaudeLog(files.script)]),

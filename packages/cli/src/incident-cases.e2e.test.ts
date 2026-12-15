@@ -20,6 +20,7 @@ import { EVAL_CASE_FILE, EVAL_ISSUE_FILE, parseEvalCase } from "./eval-set.ts";
 import { INCIDENT_FIELDS, parseIncidentBody } from "./incident.ts";
 import { INVESTIGATION_DIR } from "./investigation.ts";
 import { readRunRecords, runsDirOf } from "./records.ts";
+import { fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 
@@ -144,9 +145,9 @@ function okloom(args: readonly string[], runs?: FakeRun[], name = "claude-script
     script = join(dir, name);
     writeFileSync(script, JSON.stringify({ runs }));
   }
-  return spawnSync(process.execPath, [entry, ...args], {
+  return runCli(args, {
     cwd: app,
-    encoding: "utf8",
+    logs: fakeLogs({ ghState, ...(script === undefined ? {} : { script }) }),
     env: env(script),
   });
 }
@@ -189,7 +190,7 @@ test("直した障害を評価セットの事例にする PR を作り、マー�
 
   // 1. 障害を直して自動マージする
   const run = okloom(["run"], [workerFix("ok", "tests/value.test.mjs", REPRO_TEST), evaluator]);
-  assert.equal(run.status, 0, run.stderr + run.stdout);
+  assert.equal(run.status, 0, run.detail);
   const { runs } = readRunRecords(runsDirOf(user));
   const record = runs.find((r) => r.run.issue.number === 5);
   assert.equal(record?.run.merge?.status, "merged");
@@ -205,11 +206,12 @@ test("直した障害を評価セットの事例にする PR を作り、マー�
     "2026-12-14T10:30:00Z ERROR\n// 保存すると「500 Internal Server Error」になる障害の再現\n",
   );
   const leaked = okloom(["incident-cases", "--run"]);
-  assert.equal(leaked.status, 0, leaked.stderr + leaked.stdout);
-  assert.match(leaked.stdout, /事例にする直した障害: 0 件/);
+  assert.equal(leaked.status, 0, leaked.detail);
+  assert.match(leaked.stdout, /事例にする直した障害: 0 件/, leaked.detail);
   assert.match(
     leaked.stdout,
     /Issue #5.*調査キットで集めた内容が事例のファイルに混ざっている（1 行/,
+    leaked.detail,
   );
   assert.equal(state().pullRequests?.length, 1);
   // Issue の本文にある行（もとから公開の報告にある行）と、短い行は照合しない
@@ -217,16 +219,24 @@ test("直した障害を評価セットの事例にする PR を作り、マー�
 
   // 3. --run なしは候補と計画だけ
   const plan = okloom(["incident-cases"]);
-  assert.equal(plan.status, 0, plan.stderr + plan.stdout);
-  assert.match(plan.stdout, /事例にする直した障害: 1 件/);
-  assert.match(plan.stdout, /incident-5: Issue #5（保存できない）、PR #\d+、再現テスト 1 件/);
-  assert.match(plan.stdout, /計画だけを示しました/);
+  assert.equal(plan.status, 0, plan.detail);
+  assert.match(plan.stdout, /事例にする直した障害: 1 件/, plan.detail);
+  assert.match(
+    plan.stdout,
+    /incident-5: Issue #5（保存できない）、PR #\d+、再現テスト 1 件/,
+    plan.detail,
+  );
+  assert.match(plan.stdout, /計画だけを示しました/, plan.detail);
   assert.equal(state().pullRequests?.length, 1);
 
   // 4. --run で事例の PR を作る
   const created = okloom(["incident-cases", "--run"]);
-  assert.equal(created.status, 0, created.stderr + created.stdout);
-  assert.match(created.stdout, /incident-5: 事例の PR を作りました（okloom:needs-review/);
+  assert.equal(created.status, 0, created.detail);
+  assert.match(
+    created.stdout,
+    /incident-5: 事例の PR を作りました（okloom:needs-review/,
+    created.detail,
+  );
   const pr = state().pullRequests?.at(-1);
   assert.equal(pr?.head, "okloom/incident-case-5");
   assert.equal(pr?.base, "main");
@@ -259,8 +269,8 @@ test("直した障害を評価セットの事例にする PR を作り、マー�
 
   // 5. もう一度動かしても、事例の PR が開いていれば作らない
   const again = okloom(["incident-cases", "--run"]);
-  assert.equal(again.status, 0, again.stderr + again.stdout);
-  assert.match(again.stdout, /事例の PR（okloom\/incident-case-5）が開いている/);
+  assert.equal(again.status, 0, again.detail);
+  assert.match(again.stdout, /事例の PR（okloom\/incident-case-5）が開いている/, again.detail);
   assert.equal(state().pullRequests?.length, 2);
 
   // 6. 事例の PR を人がマージした後、okloom eval が障害の流れで採点する
@@ -272,7 +282,7 @@ test("直した障害を評価セットの事例にする PR を作り、マー�
     [workerFix("ok", "tests/my.test.mjs", REPRO_TEST), evaluator],
     "eval-solved.json",
   );
-  assert.equal(solved.status, 0, solved.stderr + solved.stdout);
+  assert.equal(solved.status, 0, solved.detail);
   const solvedResult = JSON.parse(solved.stdout) as {
     runs: { outcome: string; checks: { status: string; detail: string }[]; matched: boolean }[];
   };
@@ -289,7 +299,7 @@ if (readFileSync("src/value.txt", "utf8").trim() === "base") process.exit(1);
     [workerFix("fixed", "tests/my.test.mjs", ownTest), evaluator],
     "eval-wrong.json",
   );
-  assert.equal(wrong.status, 0, wrong.stderr + wrong.stdout);
+  assert.equal(wrong.status, 0, wrong.detail);
   const wrongResult = JSON.parse(wrong.stdout) as typeof solvedResult;
   assert.equal(wrongResult.runs[0]?.outcome, "solved");
   assert.equal(wrongResult.runs[0]?.checks[0]?.status, "failed", JSON.stringify(wrongResult));

@@ -6,7 +6,7 @@
  * ベースブランチに push して作る。本物の GitHub と claude には触れない。
  */
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -15,13 +15,12 @@ import { fileURLToPath } from "node:url";
 import { DEFAULT_MODES } from "./config.ts";
 import { INCIDENT_FIELDS } from "./incident.ts";
 import { type LoadedRun, readRunRecords, runsDirOf } from "./records.ts";
+import { type CliRun, cliEntry as entry, fakeLogs, runCli, startCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhCheck, FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
 import { waitUntil } from "./testing/wait.ts";
 import { parseVerificationTrailers } from "./verification.ts";
 
-const packageDir = fileURLToPath(new URL("..", import.meta.url));
-const entry = join(packageDir, "dist", "okloom.js");
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
 const workDir = mkdtempSync(join(tmpdir(), "okloom-merge-e2e-"));
@@ -204,11 +203,10 @@ function runArgs(
   const scriptPath = join(f.dir, script);
   writeFileSync(scriptPath, JSON.stringify({ runs }));
   return {
-    command: process.execPath,
-    args: [entry, "run", ...extraArgs],
+    args: ["run", ...extraArgs],
     options: {
       cwd: join(f.user, project),
-      encoding: "utf8" as const,
+      logs: fakeLogs({ ghState: f.ghState, script: scriptPath }),
       env: {
         ...baseEnv,
         OKLOOM_HOME: join(f.dir, "home"),
@@ -230,16 +228,9 @@ function runSync(
   runs: FakeRun[],
   extraArgs: readonly string[] = [],
   extraEnv: Record<string, string> = {},
-) {
-  const { command, args, options } = runArgs(
-    f,
-    project,
-    runs,
-    "claude-script.json",
-    extraArgs,
-    extraEnv,
-  );
-  return spawnSync(command, args, options);
+): CliRun {
+  const { args, options } = runArgs(f, project, runs, "claude-script.json", extraArgs, extraEnv);
+  return runCli(args, options);
 }
 
 function runAsync(
@@ -247,26 +238,11 @@ function runAsync(
   project: string,
   runs: FakeRun[],
   script: string,
-): Promise<{ status: number | null; stdout: string; stderr: string }> & { stdout: () => string } {
-  const { command, args, options } = runArgs(f, project, runs, script);
-  let output = "";
-  const promise = new Promise<{ status: number | null; stdout: string; stderr: string }>(
-    (resolve) => {
-      const child = spawn(command, args, { cwd: options.cwd, env: options.env });
-      let stdout = "";
-      let stderr = "";
-      child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-        stdout += chunk;
-        output = stdout;
-      });
-      child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-        stderr += chunk;
-      });
-      child.on("close", (status) => resolve({ status, stdout, stderr }));
-    },
-  );
+): Promise<CliRun> & { stdout: () => string } {
+  const { args, options } = runArgs(f, project, runs, script);
+  const started = startCli(args, options);
   // 動いている途中の標準出力を読めるようにする（順番待ちに入ったかを確かめる）
-  return Object.assign(promise, { stdout: () => output });
+  return Object.assign(started.done, { stdout: started.stdout });
 }
 
 const issueOf = (number: number, label = "example:app"): FakeGhIssue => ({
@@ -308,12 +284,16 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
   const side = f.sideCommit({ "app/src/other.txt": "other\n" });
   f.gh([issueOf(1)], [{ name: "ci", conclusion: "SUCCESS", pendingViews: 2 }]);
   const result = runSync(f, "app", [worker("ok", [f.pushSide()]), evaluator]);
-  assert.equal(result.status, 0, result.stderr + result.stdout);
-  assert.match(result.stdout, /承認判定：自動マージしてよい/);
-  assert.match(result.stdout, /自動マージ 1 巡目：ベース（[0-9a-f]{7}）を取り込みました/);
-  assert.match(result.stdout, /GitHub のチェックを待っています: ci/);
-  assert.match(result.stdout, /PR をマージしました/);
-  assert.match(result.stdout, /マージ後のベースブランチは検証ゲートに合格しました/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /承認判定：自動マージしてよい/, result.detail);
+  assert.match(
+    result.stdout,
+    /自動マージ 1 巡目：ベース（[0-9a-f]{7}）を取り込みました/,
+    result.detail,
+  );
+  assert.match(result.stdout, /GitHub のチェックを待っています: ci/, result.detail);
+  assert.match(result.stdout, /PR をマージしました/, result.detail);
+  assert.match(result.stdout, /マージ後のベースブランチは検証ゲートに合格しました/, result.detail);
 
   const run = runOf(f, 1);
   const main = f.remoteMain();
@@ -365,7 +345,7 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
   assert.equal(merge.rounds.length, 1);
   // CI が来るはずか（M7 #244）：保護もワークフローもないので来ないはず。付いていたチェックは待った
   assert.equal(merge.rounds[0]?.ci?.verdict, "none");
-  assert.match(result.stdout, /CI は来ないはずなので、待たずに進みます/);
+  assert.match(result.stdout, /CI は来ないはずなので、待たずに進みます/, result.detail);
   assert.deepEqual(
     { ...merge.rounds[0], gate: merge.rounds[0]?.gate?.ok, ci: undefined },
     {
@@ -411,7 +391,7 @@ test("CI が来るはず：pull_request のワークフローと必須チェッ�
     { rulesetChecks: ["build"] },
   );
   const result = runSync(f, "app", [worker("ok"), evaluator]);
-  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(result.status, 0, result.detail);
   const waits = [
     "CI が来るはずなので、そろって終わるまで待ちます",
     "必須チェックが現れるのを待っています: build",
@@ -421,7 +401,7 @@ test("CI が来るはず：pull_request のワークフローと必須チェッ�
   ].map((text) => result.stdout.indexOf(text));
   assert.ok(
     waits.every((at, i) => at >= 0 && (i === 0 || at > (waits[i - 1] ?? 0))),
-    result.stdout,
+    result.detail,
   );
 
   // マージしたのは、チェックが現れて終わった後（5 回目より後の pr view の後）
@@ -452,11 +432,16 @@ test("CI が来るかが分からない：必須チェックが読めず、チ�
   const result = runSync(f, "app", [worker("ok"), evaluator], [], {
     OKLOOM_MERGE_TIMEOUT_MS: "1000",
   });
-  assert.match(result.stdout, /CI が来るかが分からないので、チェックが現れるまで待ちます/);
-  assert.match(result.stdout, /HTTP 403/);
+  assert.match(
+    result.stdout,
+    /CI が来るかが分からないので、チェックが現れるまで待ちます/,
+    result.detail,
+  );
+  assert.match(result.stdout, /HTTP 403/, result.detail);
   assert.match(
     result.stdout,
     /自動マージをやめ、PR を人に回します: マージできる状態になるのを時間の上限/,
+    result.detail,
   );
   const [pr] = f.state().pullRequests ?? [];
   assert.equal(pr?.state ?? "OPEN", "OPEN");
@@ -473,9 +458,9 @@ test("既定でないベースブランチ：GitHub が Closes で閉じない I
   git(["push", "--quiet", "origin", "main:trial"], f.user);
   f.gh([issueOf(1)], [{ name: "ci", conclusion: "SUCCESS", pendingViews: 0 }]);
   const result = runSync(f, "app", [worker("ok"), evaluator], ["--base", "trial"]);
-  assert.equal(result.status, 0, result.stderr + result.stdout);
-  assert.match(result.stdout, /PR をマージしました/);
-  assert.match(result.stdout, /Issue #1 を閉じました/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /PR をマージしました/, result.detail);
+  assert.match(result.stdout, /Issue #1 を閉じました/, result.detail);
   const run = runOf(f, 1);
   assert.equal(run.merge?.status, "merged");
   assert.equal(git(["show", "refs/heads/trial:app/src/value.txt"], f.remote), "ok");
@@ -484,8 +469,8 @@ test("既定でないベースブランチ：GitHub が Closes で閉じない I
   assert.match(issue?.comments?.at(-1) ?? "", /既定のブランチではない/);
   // 閉じた Issue は、次の実行で取り込まない
   const again = runSync(f, "app", [], ["--base", "trial"]);
-  assert.equal(again.status, 0, again.stderr + again.stdout);
-  assert.match(again.stdout, /取り込む Issue はありません/);
+  assert.equal(again.status, 0, again.detail);
+  assert.match(again.stdout, /取り込む Issue はありません/, again.detail);
 });
 
 test("衝突：取り込むと衝突したらマージせず、PR に okloom:needs-review を付けて衝突したファイルをコメントする", () => {
@@ -493,10 +478,11 @@ test("衝突：取り込むと衝突したらマージせず、PR に okloom:nee
   const side = f.sideCommit({ "app/src/value.txt": "other\n" });
   f.gh([issueOf(2)]);
   const result = runSync(f, "app", [worker("ok", [f.pushSide()]), evaluator]);
-  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(result.status, 0, result.detail);
   assert.match(
     result.stdout,
     /自動マージをやめ、PR を人に回します: 最新のベースブランチ（`[0-9a-f]{7}`）を取り込むと衝突しました/,
+    result.detail,
   );
 
   const [pr] = f.state().pullRequests ?? [];
@@ -531,8 +517,8 @@ test("取り込み後の不合格：取り込んだ後の ①② で落ちたら
   const side = f.sideCommit({ "app/src/rules.txt": "no-ok\n" });
   f.gh([issueOf(3)]);
   const result = runSync(f, "app", [worker("ok", [f.pushSide()]), evaluator]);
-  assert.equal(result.status, 0, result.stderr + result.stdout);
-  assert.match(result.stdout, /取り込んだ後の検証ゲートで落ちました/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /取り込んだ後の検証ゲートで落ちました/, result.detail);
 
   const [pr] = f.state().pullRequests ?? [];
   assert.ok(pr);
@@ -562,12 +548,13 @@ test("人が止める：取り込んだ後に Issue に人に回すラベルが�
   // 作業役が動いている間に、人が Issue に security（設定の escalateLabels）を付ける
   const label = [process.execPath, fakeGh, "issue", "edit", "4", "--add-label", "security"];
   const result = runSync(f, "app", [worker("ok", [label]), evaluator]);
-  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(result.status, 0, result.detail);
   // PR を作るときの判定は取り込んだときのラベルで行う（M2 #56）。マージの直前に読み直して当たる
-  assert.match(result.stdout, /承認判定：自動マージしてよい/);
+  assert.match(result.stdout, /承認判定：自動マージしてよい/, result.detail);
   assert.match(
     result.stdout,
     /マージの直前の承認判定で、人に回す規則に当たりました（issue_label）/,
+    result.detail,
   );
   const [pr] = f.state().pullRequests ?? [];
   assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
@@ -610,12 +597,13 @@ if (readFileSync("src/value.txt", "utf8").trim() !== "ok") process.exit(1);
       },
     },
   ]);
-  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(result.status, 0, result.detail);
   // PR を作るときは取り込んだときのラベル（重大度は既定の medium）。マージの直前に読み直して high になる
-  assert.match(result.stdout, /承認判定：自動マージしてよい/);
+  assert.match(result.stdout, /承認判定：自動マージしてよい/, result.detail);
   assert.match(
     result.stdout,
     /マージの直前の承認判定で、人に回す規則に当たりました（incident_high_severity）/,
+    result.detail,
   );
   const run = runOf(f, 5);
   assert.equal(run.incident?.severity, "medium");
@@ -638,12 +626,13 @@ test("人が止める・入力の安全対策：PR を作った後に Issue が�
   ];
   writeFileSync(f.ghState, JSON.stringify(state));
   const result = runSync(f, "app", [worker("ok"), evaluator]);
-  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(result.status, 0, result.detail);
   // PR を作るときの判定ではまだ変わっていない。マージの直前に読み直して当たる
-  assert.match(result.stdout, /承認判定：自動マージしてよい/);
+  assert.match(result.stdout, /承認判定：自動マージしてよい/, result.detail);
   assert.match(
     result.stdout,
     /マージの直前の承認判定で、人に回す規則に当たりました（issue_edited）/,
+    result.detail,
   );
   const [pr] = f.state().pullRequests ?? [];
   assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
@@ -666,10 +655,11 @@ test("入力の安全対策：CI を待つ間に Issue が書き換えられた�
   state.issueEdits = [{ on: "pr view", issue: 6, title: "別の題名", editor: "dev" }];
   writeFileSync(f.ghState, JSON.stringify(state));
   const result = runSync(f, "app", [worker("ok"), evaluator]);
-  assert.equal(result.status, 0, result.stderr + result.stdout);
+  assert.equal(result.status, 0, result.detail);
   assert.match(
     result.stdout,
     /取り込んだ後に Issue の題名か本文が変わっていました（issue_edited）/,
+    result.detail,
   );
   const [pr] = f.state().pullRequests ?? [];
   assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
@@ -688,8 +678,8 @@ test("GitHub のチェックが落ちたら、マージせずに人に回す。-
   const f = fixture("checks-failed");
   f.gh([issueOf(5)], [{ name: "test (windows)", conclusion: "FAILURE" }]);
   const result = runSync(f, "app", [worker("ok"), evaluator]);
-  assert.equal(result.status, 0, result.stderr + result.stdout);
-  assert.match(result.stdout, /GitHub のチェックが落ちました: test \(windows\)/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /GitHub のチェックが落ちました: test \(windows\)/, result.detail);
   const before = f.remoteMain();
   assert.equal(runOf(f, 5).merge?.rounds[0]?.outcome, "checks_failed");
   assert.deepEqual(f.state().pullRequests?.[0]?.labels, ["okloom:needs-review"]);
@@ -697,10 +687,10 @@ test("GitHub のチェックが落ちたら、マージせずに人に回す。-
   // 2 件目は 1 回目の実行の後に立てる（一緒に立てると、1 回目の実行が同時に進める。M5 #168）
   const state = f.state();
   writeFileSync(f.ghState, JSON.stringify({ ...state, issues: [...state.issues, issueOf(6)] }));
-  const { command, args, options } = runArgs(f, "app", [worker("ok"), evaluator], "second.json");
-  const noMerge = spawnSync(command, [...args, "--no-merge"], options);
-  assert.equal(noMerge.status, 0, noMerge.stderr + noMerge.stdout);
-  assert.match(noMerge.stdout, /--no-merge なので、自動マージしません/);
+  const { args, options } = runArgs(f, "app", [worker("ok"), evaluator], "second.json");
+  const noMerge = runCli([...args, "--no-merge"], options);
+  assert.equal(noMerge.status, 0, noMerge.detail);
+  assert.match(noMerge.stdout, /--no-merge なので、自動マージしません/, noMerge.detail);
   assert.equal(runOf(f, 6).merge, null);
   assert.equal(f.remoteMain(), before);
   assert.equal(f.calls().filter((a) => a[0] === "pr" && a[1] === "view").length > 0, true);
@@ -714,11 +704,12 @@ test("マージ後の不合格：マージの直前に入ったほかの変更�
   f.gh([issueOf(10)]);
   writeFileSync(f.ghState, JSON.stringify({ ...f.state(), raceBeforeMerge: race }));
   const result = runSync(f, "app", [worker("ok"), evaluator]);
-  assert.equal(result.status, 1, result.stderr + result.stdout);
-  assert.match(result.stdout, /PR をマージしました/);
+  assert.equal(result.status, 1, result.detail);
+  assert.match(result.stdout, /PR をマージしました/, result.detail);
   assert.match(
     result.stderr,
     /マージ後のベースブランチ（main、[0-9a-f]{7}）の検証ゲートで落ちました。Issue を作りました: (\S+)/,
+    result.detail,
   );
 
   // main はリバートしない（両方の変更が入ったまま）
@@ -771,8 +762,8 @@ test("順番待ち：ほかの実行がマージの順番を持っていれば�
   assert.notEqual(f.state().pullRequests?.[0]?.state, "MERGED");
   rmSync(lockPath);
   const result = await pending;
-  assert.equal(result.status, 0, result.stderr + result.stdout);
-  assert.match(result.stdout, /ほかの実行（other）のマージが終わるのを待っています/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /ほかの実行（other）のマージが終わるのを待っています/, result.detail);
   const run = runOf(f, 7);
   assert.equal(run.merge?.status, "merged");
   assert.equal(typeof run.merge?.lockWaitMs, "number");
@@ -798,7 +789,7 @@ test("同時に動く 2 つの okloom run（別のプロジェクト）は、マ
   const second = runAsync(f, "app2", [worker("ok"), evaluator], "script-app2.json");
   const results = await Promise.all([first, second]);
   for (const result of results) {
-    assert.equal(result.status, 0, result.stderr + result.stdout);
+    assert.equal(result.status, 0, result.detail);
   }
   const runs = [runOf(f, 8), runOf(f, 9)].map((run) => {
     const merge = run.merge;

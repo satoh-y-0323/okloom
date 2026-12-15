@@ -22,11 +22,10 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { GATE_RESULT_FILE, type GateResult } from "./gate.ts";
 import { type LoadedRun, readRunRecords, runsDirOf } from "./records.ts";
+import { cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
 
-const packageDir = fileURLToPath(new URL("..", import.meta.url));
-const entry = join(packageDir, "dist", "okloom.js");
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
 const workDir = mkdtempSync(join(tmpdir(), "okloom-parallel-e2e-"));
@@ -137,10 +136,10 @@ function fixture(name: string, config: Record<string, unknown> = {}) {
     run(byPrompt: Record<string, FakeRun[]>) {
       const scriptPath = join(dir, "claude-script.json");
       writeFileSync(scriptPath, JSON.stringify({ runs: [], byPrompt }));
-      return spawnSync(process.execPath, [entry, "run"], {
+      return runCli(["run"], {
         cwd: join(user, "app"),
-        encoding: "utf8",
         timeout: 150_000,
+        logs: fakeLogs({ ghState, script: scriptPath }),
         env: {
           ...baseEnv,
           OKLOOM_HOME: join(dir, "home"),
@@ -250,15 +249,24 @@ test("並列：同時に進めてよい 3 件を同時に進め、E2E は 1 つ�
     [keyOf(3)]: [worker(2, "three", barrier), evaluator],
     [keyOf(4)]: [worker(4, "four", barrier), evaluator],
   });
-  assert.equal(result.status, 0, result.stderr + result.stdout);
-  assert.match(result.stdout, /3 件の Issue（#1・#3・#4）を同時に進めます（上限 3 件）/);
-  assert.match(result.stdout, /Issue #2 はほかの Issue と同時に進めないので、今回は取り込みません/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(
+    result.stdout,
+    /3 件の Issue（#1・#3・#4）を同時に進めます（上限 3 件）/,
+    result.detail,
+  );
+  assert.match(
+    result.stdout,
+    /Issue #2 はほかの Issue と同時に進めないので、今回は取り込みません/,
+    result.detail,
+  );
   // 出力は Issue ごとに見分けられ、最後に各 Issue の結末が出る
-  assert.match(result.stdout, /^\[#3\] 1 回目：作業役を起動します$/m);
+  assert.match(result.stdout, /^\[#3\] 1 回目：作業役を起動します$/m, result.detail);
   for (const n of [1, 3, 4]) {
     assert.match(
       result.stdout,
       new RegExp(`^  Issue #${n}: PR をマージしました: .*終了コード 0$`, "m"),
+      result.detail,
     );
   }
 
@@ -328,11 +336,19 @@ test("並列：1 件が人に回っても、ほかの Issue は統合まで進�
     [keyOf(1)]: [{ ...worker(1, "one"), writeFiles: {}, commands: [] }],
     [keyOf(2)]: [worker(2, "two"), evaluator],
   });
-  assert.equal(result.status, 1, result.stderr + result.stdout);
-  assert.match(result.stdout, /2 件の Issue（#1・#2）を同時に進めます（上限 2 件）/);
-  assert.match(result.stdout, /^ {2}Issue #1: 人に回しました（実行 ID .*） → 終了コード 1$/m);
-  assert.match(result.stdout, /^ {2}Issue #2: PR をマージしました: .*終了コード 0$/m);
-  assert.match(result.stderr, /^\[#1\] Issue #1 を人に回しました。/m);
+  assert.equal(result.status, 1, result.detail);
+  assert.match(result.stdout, /2 件の Issue（#1・#2）を同時に進めます（上限 2 件）/, result.detail);
+  assert.match(
+    result.stdout,
+    /^ {2}Issue #1: 人に回しました（実行 ID .*） → 終了コード 1$/m,
+    result.detail,
+  );
+  assert.match(
+    result.stdout,
+    /^ {2}Issue #2: PR をマージしました: .*終了コード 0$/m,
+    result.detail,
+  );
+  assert.match(result.stderr, /^\[#1\] Issue #1 を人に回しました。/m, result.detail);
   assert.equal(runOf(f, 1).status, "needs_human");
   assert.equal(runOf(f, 2).merge?.status, "merged");
   assert.equal(runsOf(f).length, 2);
@@ -349,8 +365,8 @@ test("並列：プロファイルが waterfall なら、同時に進めてよい
   const f = fixture("waterfall", { profile: "waterfall" });
   f.gh([issueOf(1), issueOf(2)]);
   const result = f.run({ [keyOf(1)]: [worker(1, "one"), evaluator] });
-  assert.equal(result.status, 0, result.stderr + result.stdout);
-  assert.doesNotMatch(result.stdout, /同時に進めます/);
+  assert.equal(result.status, 0, result.detail);
+  assert.doesNotMatch(result.stdout, /同時に進めます/, result.detail);
   const run = runOf(f, 1);
   assert.equal(run.strategy?.structure, "single");
   assert.equal(run.strategy?.parallelAllowed, false);

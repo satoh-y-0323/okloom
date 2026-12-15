@@ -3,7 +3,6 @@
  * 当たる・当たらない・届かないときの動きを確かめる（docs/decisions.md「#155」）。外には問い合わせない。
  */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -12,10 +11,10 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { formatSecurityDeprecation } from "./deprecation.ts";
+import { type CliRun, startCli } from "./testing/cli-run.ts";
 import { CHECK_TIMEOUT_MS } from "./version-check.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
-const entry = join(packageDir, "dist", "okloom.js");
 const ownVersion: string = JSON.parse(
   readFileSync(join(packageDir, "package.json"), "utf8"),
 ).version;
@@ -63,51 +62,38 @@ function freshHome(): string {
 }
 
 /** サーバーが同じプロセスで応答するので、spawnSync ではなく非同期で起動する */
-function okloom(
-  args: readonly string[],
-  home: string,
-): Promise<{ status: number | null; stdout: string; stderr: string; ms: number }> {
+async function okloom(args: readonly string[], home: string): Promise<CliRun & { ms: number }> {
   const started = Date.now();
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [entry, ...args], {
-      cwd: workDir,
-      env: { ...baseEnv, OKLOOM_NPM_REGISTRY: registry, OKLOOM_HOME: home },
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk;
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk;
-    });
-    child.on("error", reject);
-    child.on("close", (status) => resolve({ status, stdout, stderr, ms: Date.now() - started }));
-  });
+  const result = await startCli(args, {
+    cwd: workDir,
+    env: { ...baseEnv, OKLOOM_NPM_REGISTRY: registry, OKLOOM_HOME: home },
+  }).done;
+  return { ...result, ms: Date.now() - started };
 }
 
 test("当たる：書き換える操作を止め、読むだけの操作は警告して続ける", async () => {
   answer = "vulnerable";
   const home = freshHome();
   const blocked = await okloom(["clean"], home);
-  assert.equal(blocked.status, 1);
-  assert.equal(blocked.stdout, "");
+  assert.equal(blocked.status, 1, blocked.detail);
+  assert.equal(blocked.stdout, "", blocked.detail);
   assert.match(
     blocked.stderr,
     new RegExp(
       `okloom ${ownVersion.replaceAll(".", "\\.")}）には脆弱性があります（GHSA-2c8m-9qx4-wh3f）`,
     ),
+    blocked.detail,
   );
-  assert.match(blocked.stderr, /上げる先: okloom 9\.9\.9 以降/);
-  assert.ok(blocked.stderr.includes(advisory));
-  assert.match(blocked.stderr, /止めました/);
+  assert.match(blocked.stderr, /上げる先: okloom 9\.9\.9 以降/, blocked.detail);
+  assert.ok(blocked.stderr.includes(advisory), blocked.detail);
+  assert.match(blocked.stderr, /止めました/, blocked.detail);
 
   const before = requests.length;
   const read = await okloom(["--version"], home);
-  assert.equal(read.status, 0);
-  assert.equal(read.stdout, `${ownVersion}\n`);
-  assert.match(read.stderr, /脆弱性があります/);
-  assert.match(read.stderr, /読むだけの操作なので続けます/);
+  assert.equal(read.status, 0, read.detail);
+  assert.equal(read.stdout, `${ownVersion}\n`, read.detail);
+  assert.match(read.stderr, /脆弱性があります/, read.detail);
+  assert.match(read.stderr, /読むだけの操作なので続けます/, read.detail);
   // 書き換える操作の結果を覚えているので、読むだけの操作は問い合わせない
   assert.equal(requests.length, before);
 });
@@ -117,26 +103,26 @@ test("当たらない：何も出さずに動き、書き換える操作の前�
   const home = freshHome();
   const before = requests.length;
   const first = await okloom(["--version"], home);
-  assert.equal(first.status, 0);
-  assert.equal(first.stderr, "");
+  assert.equal(first.status, 0, first.detail);
+  assert.equal(first.stderr, "", first.detail);
   const second = await okloom(["--version"], home);
-  assert.equal(second.stderr, "");
+  assert.equal(second.stderr, "", second.detail);
   assert.equal(requests.length, before + 1, "読むだけの操作は 1 日の間は問い合わせない");
 
   const write = await okloom(["clean", "--branches"], home);
   assert.equal(requests.length, before + 2, "書き換える操作は毎回問い合わせる");
-  assert.doesNotMatch(write.stderr, /脆弱性|確かめられませんでした/);
+  assert.doesNotMatch(write.stderr, /脆弱性|確かめられませんでした/, write.detail);
 });
 
 test("届かない：時間の上限で打ち切り、止めずに続ける", async () => {
   answer = "hang";
   const home = freshHome();
   const write = await okloom(["clean", "--branches"], home);
-  assert.match(write.stderr, /確かめられませんでした（時間切れ）。止めずに続けます/);
+  assert.match(write.stderr, /確かめられませんでした（時間切れ）。止めずに続けます/, write.detail);
   assert.ok(write.ms < CHECK_TIMEOUT_MS + 10_000, `${write.ms} ms かかった`);
 
   const read = await okloom(["--version"], home);
-  assert.equal(read.status, 0);
-  assert.equal(read.stdout, `${ownVersion}\n`);
-  assert.equal(read.stderr, "");
+  assert.equal(read.status, 0, read.detail);
+  assert.equal(read.stdout, `${ownVersion}\n`, read.detail);
+  assert.equal(read.stderr, "", read.detail);
 });

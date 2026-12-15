@@ -18,12 +18,11 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
 import type { BaselineFile } from "./baseline.ts";
 import { runGate } from "./gate.ts";
 import type { ReadinessFile } from "./readiness.ts";
+import { cliEntry as entry, runCli } from "./testing/cli-run.ts";
 
-const entry = fileURLToPath(new URL("../dist/okloom.js", import.meta.url));
 const workDir = mkdtempSync(join(tmpdir(), "okloom-baseline-e2e-"));
 after(() => rmSync(workDir, { recursive: true, force: true }));
 
@@ -46,8 +45,8 @@ function git(args: readonly string[], cwd: string): string {
 }
 
 function okloom(args: readonly string[], cwd: string) {
-  const result = spawnSync(process.execPath, [entry, ...args], { cwd, encoding: "utf8", env });
-  return { code: result.status, stdout: result.stdout, stderr: result.stderr };
+  const result = runCli(args, { cwd, env });
+  return { ...result, code: result.status };
 }
 
 function write(root: string, files: Record<string, string>): void {
@@ -143,33 +142,34 @@ test("okloom init --baseline：計画を示し、--run で記録し、okloom bas
 
   // 準備の状況の報告がなければ断る
   const before = okloom(["init", "--root", repo, "--baseline"], workDir);
-  assert.equal(before.code, 1);
-  assert.match(before.stderr, /\.okloom\/stack\.json がまだ確定していません/);
+  assert.equal(before.code, 1, before.detail);
+  assert.match(before.stderr, /\.okloom\/stack\.json がまだ確定していません/, before.detail);
   assert.equal(okloom(["init", "--root", repo, "--confirm"], workDir).code, 0);
   const noReport = okloom(["init", "--root", repo, "--baseline"], workDir);
-  assert.equal(noReport.code, 1);
-  assert.match(noReport.stderr, /okloom init --commands --run/);
+  assert.equal(noReport.code, 1, noReport.detail);
+  assert.match(noReport.stderr, /okloom init --commands --run/, noReport.detail);
   const commands = okloom(["init", "--root", repo, "--commands", "--run", "--runs", "1"], workDir);
-  assert.equal(commands.code, 0, commands.stderr);
+  assert.equal(commands.code, 0, commands.detail);
 
   // 計画だけでは何も動かさず、何も書かない
   const plan = okloom(["init", "--root", repo, "--baseline"], workDir);
-  assert.equal(plan.code, 0, plan.stderr);
-  assert.match(plan.stdout, /プロジェクト cli\n {2}対象 CLI: node cli\.mjs <引数>/);
-  assert.match(plan.stdout, /入力 readme-1: Hello\n {9}理由: README の使い方の例/);
-  assert.match(plan.stdout, /根拠: cli\/README\.md: 4 行目: npx tool Hello/);
+  assert.equal(plan.code, 0, plan.detail);
+  assert.match(plan.stdout, /プロジェクト cli\n {2}対象 CLI: node cli\.mjs <引数>/, plan.detail);
+  assert.match(plan.stdout, /入力 readme-1: Hello\n {9}理由: README の使い方の例/, plan.detail);
+  assert.match(plan.stdout, /根拠: cli\/README\.md: 4 行目: npx tool Hello/, plan.detail);
   assert.match(
     plan.stdout,
     /プロジェクト web\n {2}対象 Web: npm start（PORT に空いているポートを渡す）/,
+    plan.detail,
   );
-  assert.match(plan.stdout, /入力 get-api-notes: GET \/api\/notes/);
-  assert.match(plan.stdout, /まだ何も動かしていません/);
+  assert.match(plan.stdout, /入力 get-api-notes: GET \/api\/notes/, plan.detail);
+  assert.match(plan.stdout, /まだ何も動かしていません/, plan.detail);
   assert.equal(existsSync(join(repo, "cli", ".okloom")), false);
 
   // 記録する
   const run = okloom(["init", "--root", repo, "--baseline", "--run", "--runs", "2"], workDir);
-  assert.equal(run.code, 0, `${run.stdout}\n${run.stderr}`);
-  assert.match(run.stdout, /worktree は消しました/);
+  assert.equal(run.code, 0, run.detail);
+  assert.match(run.stdout, /worktree は消しました/, run.detail);
   const cli = readBaseline(repo, "cli");
   assert.deepEqual(cli.target, {
     kind: "cli",
@@ -227,15 +227,15 @@ test("okloom init --baseline：計画を示し、--run で記録し、okloom bas
   // 照らし合わせる：同じコードでは通る
   for (const project of ["cli", "web"]) {
     const same = okloom(["baseline", "--project", join(repo, project)], workDir);
-    assert.equal(same.code, 0, `${same.stdout}\n${same.stderr}`);
-    assert.match(same.stdout, /すべて記録（\.okloom\/baseline\.json）と同じです/);
+    assert.equal(same.code, 0, same.detail);
+    assert.match(same.stdout, /すべて記録（\.okloom\/baseline\.json）と同じです/, same.detail);
   }
   assert.equal(existsSync(join(repo, "cli", "out")), false);
 
   // 振る舞いを変えると落ち、違いを示す
   writeFileSync(join(repo, "web", "server.mjs"), SERVER.replace("<h1>Notes</h1>", "<h1>Memo</h1>"));
   const changed = okloom(["baseline", "--project", join(repo, "web"), "--json"], workDir);
-  assert.equal(changed.code, 1);
+  assert.equal(changed.code, 1, changed.detail);
   const result = JSON.parse(changed.stdout);
   assert.deepEqual(
     result.cases.filter((c: { ok: boolean }) => !c.ok).map((c: { id: string }) => c.id),
@@ -268,7 +268,7 @@ test("okloom init --baseline：計画を示し、--run で記録し、okloom bas
     `${JSON.stringify(edited, null, 2)}\n`,
   );
   const again = okloom(["init", "--root", repo, "--baseline", "--run", "--runs", "2"], workDir);
-  assert.equal(again.code, 0, `${again.stdout}\n${again.stderr}`);
+  assert.equal(again.code, 0, again.detail);
   const rerecorded = readBaseline(repo, "cli");
   assert.deepEqual(rerecorded.normalize, edited.normalize);
   assert.deepEqual(
@@ -302,7 +302,7 @@ test("okloom init --baseline：計画を示し、--run で記録し、okloom bas
   // 記録をコミットした後の --commands --run は、okloom baseline も check として動かし、報告に残す。
   // --baseline --run が案の check に足したものを報告でも動かしていないと、okloom ready が通らない（M3 #96）
   const rerun = okloom(["init", "--root", repo, "--commands", "--run", "--runs", "1"], workDir);
-  assert.equal(rerun.code, 0, `${rerun.stdout}\n${rerun.stderr}`);
+  assert.equal(rerun.code, 0, rerun.detail);
   const rerunReport: ReadinessFile = JSON.parse(
     readFileSync(join(repo, ".okloom", "readiness.json"), "utf8"),
   );
@@ -320,8 +320,8 @@ test("okloom init --baseline：計画を示し、--run で記録し、okloom bas
     );
   }
   const ready = okloom(["ready", "--root", repo], workDir);
-  assert.match(ready.stdout, /プロジェクト cli: [^\n]*\n {2}○ チェックが通る/);
-  assert.match(ready.stdout, /okloom baseline: 通る（1 回）/);
+  assert.match(ready.stdout, /プロジェクト cli: [^\n]*\n {2}○ チェックが通る/, ready.detail);
+  assert.match(ready.stdout, /okloom baseline: 通る（1 回）/, ready.detail);
   git(["checkout", "--", ".okloom/readiness.json"], repo);
 
   let attempt = 0;

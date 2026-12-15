@@ -17,10 +17,10 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { readRunRecords, runsDirOf } from "./records.ts";
+import { cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 
-const entry = fileURLToPath(new URL("../dist/okloom.js", import.meta.url));
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
 const workDir = mkdtempSync(join(tmpdir(), "okloom-e2e-tests-run-"));
@@ -156,9 +156,9 @@ function fixture(
     pushSide: (): string[] => ["git", "-C", side, "push", "--quiet", "origin", "HEAD:main"],
     run(runs: FakeRun[], args: readonly string[] = []) {
       writeFileSync(script, JSON.stringify({ runs }));
-      return spawnSync(process.execPath, [entry, "run", ...args], {
+      return runCli(["run", ...args], {
         cwd: join(user, "app"),
-        encoding: "utf8",
+        logs: fakeLogs({ ghState, script }),
         env: {
           ...env,
           OKLOOM_HOME: join(dir, "home"),
@@ -270,12 +270,16 @@ test("Issue が求める仕様の変化：作業役が直した E2E の期待値
       ],
     ),
   ]);
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-  assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/);
-  assert.match(result.stdout, /承認判定：自動マージしてよい/);
-  assert.match(result.stdout, /自動マージ 1 巡目：ベース（[0-9a-f]{7}）を取り込みました/);
-  assert.match(result.stdout, /PR をマージしました/);
-  assert.match(result.stdout, /マージ後のベースブランチは検証ゲートに合格しました/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/, result.detail);
+  assert.match(result.stdout, /承認判定：自動マージしてよい/, result.detail);
+  assert.match(
+    result.stdout,
+    /自動マージ 1 巡目：ベース（[0-9a-f]{7}）を取り込みました/,
+    result.detail,
+  );
+  assert.match(result.stdout, /PR をマージしました/, result.detail);
+  assert.match(result.stdout, /マージ後のベースブランチは検証ゲートに合格しました/, result.detail);
 
   // ① ゲートは E2E のテストの変更を保護されたパスに数えず、種類を見分けて残す
   const { run, dir } = onlyRun(f.user);
@@ -373,9 +377,9 @@ test("Issue が求めていない E2E の変更：事例を消して緩めると
     ],
     ["--no-merge"],
   );
-  assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-  assert.match(result.stdout, /1 回目：評価役の判定で不合格（fail）/);
-  assert.match(result.stdout, /2 回目：検証ゲートと評価役に合格しました/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /1 回目：評価役の判定で不合格（fail）/, result.detail);
+  assert.match(result.stdout, /2 回目：検証ゲートと評価役に合格しました/, result.detail);
   // 2 回目は E2E のテストがベースと同じなので、評価役にファイルごとの判定を求めない
   const calls = f.calls();
   assert.equal(calls.length, 4);
@@ -406,14 +410,16 @@ test("評価役が enforce でなければ、E2E のテストの変更はこれ�
       [],
     );
   const result = f.run([change(1), change(2), change(3)], ["--no-merge"]);
-  assert.equal(result.status, 1, `${result.stdout}\n${result.stderr}`);
+  assert.equal(result.status, 1, result.detail);
   assert.match(
     result.stdout,
     /1 回目：検証ゲートの「保護されたパス」で不合格（protected_path_changed）/,
+    result.detail,
   );
   assert.match(
     result.stdout,
     /3 回目：検証ゲートの「保護されたパス」で不合格（protected_path_changed）/,
+    result.detail,
   );
   // 作業役には、E2E のテストを変えてよいと伝えない
   for (const call of f.calls()) assert.doesNotMatch(call.prompt, /## E2E のテスト\n/);

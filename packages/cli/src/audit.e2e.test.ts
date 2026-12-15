@@ -16,11 +16,10 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type AuditLine, auditFileOf, hashOf } from "./audit.ts";
+import { cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
 
-const packageDir = fileURLToPath(new URL("..", import.meta.url));
-const entry = join(packageDir, "dist", "okloom.js");
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
 const pluginDir = fileURLToPath(new URL("../../../plugin", import.meta.url));
@@ -128,9 +127,9 @@ function fixture(name: string) {
     okloom(args: readonly string[], runs: FakeRun[] = []) {
       writeFileSync(scriptPath, JSON.stringify({ runs }));
       rmSync(`${scriptPath}.calls.jsonl`, { force: true });
-      return spawnSync(process.execPath, [entry, ...args], {
+      return runCli(args, {
         cwd: join(user, "app"),
-        encoding: "utf8",
+        logs: fakeLogs({ ghState, script: scriptPath }),
         env,
       });
     },
@@ -189,9 +188,9 @@ test("okloom run の終わりに、取り込み・試行・結末・自動マー
   f.gh({ issues: [issue(1)], permissions: { alice: "write" } });
 
   const run = f.okloom(["run"], [worker, evaluator]);
-  assert.equal(run.status, 0, run.stderr + run.stdout);
-  assert.match(run.stdout, /PR をマージしました/);
-  assert.doesNotMatch(run.stderr, /監査ログ/);
+  assert.equal(run.status, 0, run.detail);
+  assert.match(run.stdout, /PR をマージしました/, run.detail);
+  assert.doesNotMatch(run.stderr, /監査ログ/, run.detail);
 
   const lines = f.lines();
   const types = lines.map((l) => l.event.type);
@@ -256,14 +255,14 @@ test("okloom run の終わりに、取り込み・試行・結末・自動マー
   assert.match(text, /連絡先 \[REDACTED:email\]/);
 
   const verify = f.okloom(["audit", "verify"]);
-  assert.equal(verify.status, 0, verify.stderr + verify.stdout);
-  assert.match(verify.stdout, new RegExp(`行の数: ${lines.length}`));
-  assert.match(verify.stdout, new RegExp(`最後のハッシュ: ${lines.at(-1)?.hash}`));
+  assert.equal(verify.status, 0, verify.detail);
+  assert.match(verify.stdout, new RegExp(`行の数: ${lines.length}`), verify.detail);
+  assert.match(verify.stdout, new RegExp(`最後のハッシュ: ${lines.at(-1)?.hash}`), verify.detail);
 
   // もう一度同期しても、同じ出来事は足さない
   const sync = f.okloom(["audit", "sync"]);
-  assert.equal(sync.status, 0, sync.stderr + sync.stdout);
-  assert.match(sync.stdout, /0 件を足しました/);
+  assert.equal(sync.status, 0, sync.detail);
+  assert.match(sync.stdout, /0 件を足しました/, sync.detail);
   assert.equal(f.lines().length, lines.length);
 });
 
@@ -272,7 +271,7 @@ test("人の承認（レビュー・ラベル・マージ）を okloom audit syn
   f.gh({ issues: [issue(2)], permissions: { alice: "write" } });
 
   const run = f.okloom(["run", "--no-merge"], [worker, evaluator]);
-  assert.equal(run.status, 0, run.stderr + run.stdout);
+  assert.equal(run.status, 0, run.detail);
   const before = f.lines();
   assert.ok(!before.some((l) => l.event.type === "pr_merged"));
 
@@ -290,8 +289,8 @@ test("人の承認（レビュー・ラベル・マージ）を okloom audit syn
   f.setState(state);
 
   const sync = f.okloom(["audit", "sync"]);
-  assert.equal(sync.status, 0, sync.stderr + sync.stdout);
-  assert.match(sync.stdout, /3 件を足しました/);
+  assert.equal(sync.status, 0, sync.detail);
+  assert.match(sync.stdout, /3 件を足しました/, sync.detail);
   const lines = f.lines();
   const human = lines.filter((l) => l.event.actor.kind === "github");
   assert.deepEqual(
@@ -307,8 +306,10 @@ test("人の承認（レビュー・ラベル・マージ）を okloom audit syn
   assert.equal(human[0]?.event.pr, pr.url);
 
   // 緊急停止と再開は、動かした人と一緒に残る
-  assert.equal(f.okloom(["stop", "--local", "--reason", "見直す"]).status, 0);
-  assert.equal(f.okloom(["resume", "--local"]).status, 0);
+  const stopped = f.okloom(["stop", "--local", "--reason", "見直す"]);
+  assert.equal(stopped.status, 0, stopped.detail);
+  const resumed = f.okloom(["resume", "--local"]);
+  assert.equal(resumed.status, 0, resumed.detail);
   const all = f.lines();
   const stop = all.find((l) => l.event.type === "stop");
   assert.equal(stop?.event.actor.kind, "local");
@@ -318,7 +319,7 @@ test("人の承認（レビュー・ラベル・マージ）を okloom audit syn
 
   // 期間・Issue・PR で絞る
   const byPr = f.okloom(["audit", "show", "--pr", String(pr.number), "--json"]);
-  assert.equal(byPr.status, 0, byPr.stderr);
+  assert.equal(byPr.status, 0, byPr.detail);
   const prLines = JSON.parse(byPr.stdout) as AuditLine[];
   assert.ok(prLines.length >= 4);
   assert.ok(prLines.every((l) => l.event.pr === pr.url));
@@ -333,15 +334,17 @@ test("人の承認（レビュー・ラベル・マージ）を okloom audit syn
     ["pr_labeled", "pr_merged"],
   );
   const table = f.okloom(["audit", "show", "--issue", "2"]);
-  assert.match(table.stdout, /pr_merged @bob/);
-  assert.match(table.stdout, /レビュー APPROVED/);
-  assert.equal(f.okloom(["audit", "verify"]).status, 0);
+  assert.match(table.stdout, /pr_merged @bob/, table.detail);
+  assert.match(table.stdout, /レビュー APPROVED/, table.detail);
+  const verified = f.okloom(["audit", "verify"]);
+  assert.equal(verified.status, 0, verified.detail);
 });
 
 test("okloom audit verify が、途中の書き換え・削除と、控えたハッシュより後の末尾の削除を見つける", () => {
   const f = fixture("tamper");
   f.gh({ issues: [issue(3)], permissions: { alice: "write" } });
-  assert.equal(f.okloom(["run"], [worker, evaluator]).status, 0);
+  const run = f.okloom(["run"], [worker, evaluator]);
+  assert.equal(run.status, 0, run.detail);
   const file = f.auditFile();
   const original = readFileSync(file, "utf8");
   const rows = original.split("\n").filter((r) => r !== "");
@@ -353,33 +356,33 @@ test("okloom audit verify が、途中の書き換え・削除と、控えたハ
   const forged = { ...edited, event: { ...edited.event, time: "2000-01-01T00:00:00.000Z" } };
   writeFileSync(file, `${[rows[0], JSON.stringify(forged), ...rows.slice(2)].join("\n")}\n`);
   let verify = f.okloom(["audit", "verify"]);
-  assert.equal(verify.status, 1, verify.stdout);
-  assert.match(verify.stdout, /2 行目: 中身から求めたハッシュと合いません/);
+  assert.equal(verify.status, 1, verify.detail);
+  assert.match(verify.stdout, /2 行目: 中身から求めたハッシュと合いません/, verify.detail);
 
   // ハッシュも求め直して書き換えても、次の行とのつなぎが切れる
   const rehashed = { ...forged, hash: hashOf(forged) };
   writeFileSync(file, `${[rows[0], JSON.stringify(rehashed), ...rows.slice(2)].join("\n")}\n`);
   verify = f.okloom(["audit", "verify"]);
-  assert.equal(verify.status, 1, verify.stdout);
-  assert.match(verify.stdout, /3 行目: 前の行のハッシュとつながっていません/);
+  assert.equal(verify.status, 1, verify.detail);
+  assert.match(verify.stdout, /3 行目: 前の行のハッシュとつながっていません/, verify.detail);
 
   // 途中の行を消す
   writeFileSync(file, `${[rows[0], ...rows.slice(2)].join("\n")}\n`);
   verify = f.okloom(["audit", "verify"]);
-  assert.equal(verify.status, 1, verify.stdout);
-  assert.match(verify.stdout, /2 行目: 番号が続いていません/);
-  assert.match(verify.stdout, /前の行のハッシュとつながっていません/);
+  assert.equal(verify.status, 1, verify.detail);
+  assert.match(verify.stdout, /2 行目: 番号が続いていません/, verify.detail);
+  assert.match(verify.stdout, /前の行のハッシュとつながっていません/, verify.detail);
 
   // 末尾を消すと、つなぎだけでは見分けられないが、控えたハッシュと比べれば見つかる
   writeFileSync(file, `${rows.slice(0, -1).join("\n")}\n`);
   verify = f.okloom(["audit", "verify"]);
-  assert.equal(verify.status, 0, verify.stdout);
+  assert.equal(verify.status, 0, verify.detail);
   verify = f.okloom(["audit", "verify", "--expect", head]);
-  assert.equal(verify.status, 1, verify.stdout);
-  assert.match(verify.stdout, /控えたハッシュ .* が記録にありません/);
+  assert.equal(verify.status, 1, verify.detail);
+  assert.match(verify.stdout, /控えたハッシュ .* が記録にありません/, verify.detail);
 
   // 元に戻せば、控えたハッシュも見つかる
   writeFileSync(file, original);
   verify = f.okloom(["audit", "verify", "--expect", head.slice(0, 16)]);
-  assert.equal(verify.status, 0, verify.stdout);
+  assert.equal(verify.status, 0, verify.detail);
 });

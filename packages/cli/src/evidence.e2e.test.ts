@@ -242,7 +242,10 @@ test("okloom security --preserve：認証情報と秘密の形だけを伏せて
   assertNothingPublic(fixture, before);
   // 端末に写しの中身は出さない。claude も起動しない
   for (const fragment of CONTENT) {
-    assert.ok(!`${result.stdout}\n${result.stderr}`.includes(fragment), fragment);
+    assert.ok(
+      !`${result.stdout}\n${result.stderr}`.includes(fragment),
+      `${fragment}\n${result.detail}`,
+    );
   }
   assert.equal(existsSync(`${fixture.script}.calls.jsonl`), false);
 

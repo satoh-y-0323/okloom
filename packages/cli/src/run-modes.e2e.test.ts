@@ -58,14 +58,15 @@ test("observe：①③ と hook が落ちても止めずに PR を作り、止�
     "observe",
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, result.detail);
   // やり直さない（作業役と評価役を 1 回ずつ）
   assert.equal(s.calls().length, 2);
   assert.match(
     result.stdout,
     /1 回目：検証ゲートと評価役に合格しました。observe で止めなかったもの：check（command_failed）、evaluator（fail）/,
+    result.detail,
   );
-  assert.match(result.stdout, /承認判定：人に回す（verification_relaxed）/);
+  assert.match(result.stdout, /承認判定：人に回す（verification_relaxed）/, result.detail);
 
   const runDir = runDirOf(result.stdout);
   const runId = runDir.split(/[\\/]/).at(-1) ?? "";
@@ -151,9 +152,9 @@ test("証拠の置き場所が .gitignore になくても、作業役が手元�
     "evidence-unignored",
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, result.detail);
   assert.equal(s.calls().length, 2);
-  assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/);
+  assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/, result.detail);
   const gate = JSON.parse(
     readFileSync(join(runDirOf(result.stdout), "gate-1", "gate.json"), "utf8"),
   ) as { ok: boolean; evidence: { path: string }[] };
@@ -174,9 +175,9 @@ test("off：①②③ を動かさずに PR を作り、検証の方法は「な
     "relaxed-off",
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.status, 0, result.detail);
   assert.equal(s.calls().length, 1);
-  assert.match(result.stdout, /1 回目：検証ゲートに合格しました（評価役は off）/);
+  assert.match(result.stdout, /1 回目：検証ゲートに合格しました（評価役は off）/, result.detail);
   const runDir = runDirOf(result.stdout);
   assert.ok(!existsSync(join(runDir, "evaluator-1")));
   const gate = JSON.parse(readFileSync(join(runDir, "gate-1", "gate.json"), "utf8"));
@@ -211,8 +212,8 @@ test("waterfall：合格しても自動マージせず、承認判定で人に�
   );
   // --no-merge を付けない。agile なら自動マージに進む変更でも、マージしない
   const result = s.run();
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /承認判定：人に回す（waterfall_profile）/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /承認判定：人に回す（waterfall_profile）/, result.detail);
   const summary = JSON.parse(readFileSync(join(runDirOf(result.stdout), "run.json"), "utf8"));
   assert.equal(summary.approval.autoMerge, false);
   assert.deepEqual(

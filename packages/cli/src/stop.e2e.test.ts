@@ -14,11 +14,10 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type LoadedRun, readRunRecords, runsDirOf } from "./records.ts";
 import { STOP_EXIT_CODE, stopFileOf } from "./stop.ts";
+import { cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhIssue, FakeGhIssueEdit, FakeGhState } from "./testing/fake-gh.ts";
 
-const packageDir = fileURLToPath(new URL("..", import.meta.url));
-const entry = join(packageDir, "dist", "okloom.js");
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
 const workDir = mkdtempSync(join(tmpdir(), "okloom-stop-e2e-"));
@@ -125,9 +124,9 @@ function fixture(name: string) {
       // 台本の何回目かは呼び出しの記録の行数で決まるので、台本を変えるときは記録も消す
       writeFileSync(scriptPath, JSON.stringify({ runs }));
       rmSync(`${scriptPath}.calls.jsonl`, { force: true });
-      return spawnSync(process.execPath, [entry, ...args], {
+      return runCli(args, {
         cwd: join(user, "app"),
-        encoding: "utf8",
+        logs: fakeLogs({ ghState, script: scriptPath }),
         env,
       });
     },
@@ -166,7 +165,7 @@ test("手元の合図：止めている間は Issue を取り込まず（終了�
   f.gh({ issues: [issue(1)] });
 
   const stop = f.okloom(["stop", "--local", "--reason", "設定を見直す"]);
-  assert.equal(stop.status, 0, stop.stderr + stop.stdout);
+  assert.equal(stop.status, 0, stop.detail);
   const file = stopFileOf(f.user);
   const saved = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
   assert.equal(saved.reason, "設定を見直す");
@@ -174,28 +173,28 @@ test("手元の合図：止めている間は Issue を取り込まず（終了�
   assert.ok(!Number.isNaN(Date.parse(String(saved.at))));
 
   const status = f.okloom(["stop", "--status"]);
-  assert.equal(status.status, STOP_EXIT_CODE, status.stderr + status.stdout);
-  assert.match(status.stdout, /緊急停止中です/);
-  assert.match(status.stdout, /設定を見直す/);
+  assert.equal(status.status, STOP_EXIT_CODE, status.detail);
+  assert.match(status.stdout, /緊急停止中です/, status.detail);
+  assert.match(status.stdout, /設定を見直す/, status.detail);
 
   const blocked = f.okloom(["run"], [worker(), evaluator]);
-  assert.equal(blocked.status, STOP_EXIT_CODE, blocked.stderr + blocked.stdout);
-  assert.match(blocked.stderr, /緊急停止中なので、Issue を取り込みません/);
-  assert.match(blocked.stderr, /設定を見直す/);
+  assert.equal(blocked.status, STOP_EXIT_CODE, blocked.detail);
+  assert.match(blocked.stderr, /緊急停止中なので、Issue を取り込みません/, blocked.detail);
+  assert.match(blocked.stderr, /設定を見直す/, blocked.detail);
   // 取り込んでいない：印も実行記録も claude の起動もない
   assert.deepEqual(f.state().issues[0]?.labels, ["okloom", "example:app"]);
   assert.deepEqual(f.runs(), []);
   assert.equal(f.claudeCalls(), 0);
 
   const resume = f.okloom(["resume", "--local"]);
-  assert.equal(resume.status, 0, resume.stderr + resume.stdout);
+  assert.equal(resume.status, 0, resume.detail);
   assert.equal(existsSync(file), false);
   const status2 = f.okloom(["stop", "--status"]);
-  assert.equal(status2.status, 0, status2.stderr + status2.stdout);
+  assert.equal(status2.status, 0, status2.detail);
 
   const run = f.okloom(["run"], [worker(), evaluator]);
-  assert.equal(run.status, 0, run.stderr + run.stdout);
-  assert.match(run.stdout, /PR をマージしました/);
+  assert.equal(run.status, 0, run.detail);
+  assert.match(run.stdout, /PR をマージしました/, run.detail);
 });
 
 test("途中で止まる：作業役の間に GitHub で止めると、検証ゲートの前で止まって途中を残し、再開すると取り込み直す", () => {
@@ -206,8 +205,8 @@ test("途中で止まる：作業役の間に GitHub で止めると、検証ゲ
   // 作業役が動いている間に、人が別の端末で okloom stop を動かす
   const stopping = [process.execPath, entry, "stop", "--reason", "本番で障害"];
   const first = f.okloom(["run"], [worker([stopping]), evaluator]);
-  assert.equal(first.status, STOP_EXIT_CODE, first.stderr + first.stdout);
-  assert.match(first.stdout, /緊急停止の合図があったので、検証ゲートの前で止めます/);
+  assert.equal(first.status, STOP_EXIT_CODE, first.detail);
+  assert.match(first.stdout, /緊急停止の合図があったので、検証ゲートの前で止めます/, first.detail);
   // 評価役は起動しない
   assert.equal(f.claudeCalls(), 1);
 
@@ -244,18 +243,18 @@ test("途中で止まる：作業役の間に GitHub で止めると、検証ゲ
 
   // 止めている間は取り込まない
   const blocked = f.okloom(["run"], [worker(), evaluator]);
-  assert.equal(blocked.status, STOP_EXIT_CODE, blocked.stderr + blocked.stdout);
+  assert.equal(blocked.status, STOP_EXIT_CODE, blocked.detail);
   assert.equal(f.runs().length, 1);
 
   // 再開：停止の Issue を閉じ、ラベルを外す
   const resume = f.okloom(["resume"]);
-  assert.equal(resume.status, 0, resume.stderr + resume.stdout);
+  assert.equal(resume.status, 0, resume.detail);
   const stopIssue = f.state().issues.find((i) => i.number === 3);
   assert.equal(stopIssue?.state, "CLOSED");
   assert.deepEqual(stopIssue?.labels, []);
 
   const second = f.okloom(["run"], [worker(), evaluator]);
-  assert.equal(second.status, 0, second.stderr + second.stdout);
+  assert.equal(second.status, 0, second.detail);
   const runs = f.runs();
   assert.deepEqual(
     runs.map((r) => r.status),
@@ -278,9 +277,13 @@ test("自動マージを止める：PR を作った後に止めると、マー�
   const base = git(["rev-parse", "refs/heads/main"], f.remote);
 
   const result = f.okloom(["run"], [worker(), evaluator]);
-  assert.equal(result.status, STOP_EXIT_CODE, result.stderr + result.stdout);
-  assert.match(result.stdout, /承認判定：自動マージしてよい/);
-  assert.match(result.stdout, /緊急停止の合図があったので、自動マージを止めて PR を人に回します/);
+  assert.equal(result.status, STOP_EXIT_CODE, result.detail);
+  assert.match(result.stdout, /承認判定：自動マージしてよい/, result.detail);
+  assert.match(
+    result.stdout,
+    /緊急停止の合図があったので、自動マージを止めて PR を人に回します/,
+    result.detail,
+  );
   // マージしない
   assert.equal(git(["rev-parse", "refs/heads/main"], f.remote), base);
   const [pr] = f.state().pullRequests ?? [];
@@ -316,16 +319,17 @@ test("止められる人：書き込み権限のない人が okloom:stop を付�
   f.gh({ issues: [issue(5), fake], permissions: { outsider: "read" } });
 
   const status = f.okloom(["stop", "--status"]);
-  assert.equal(status.status, 0, status.stderr + status.stdout);
+  assert.equal(status.status, 0, status.detail);
   assert.match(
     status.stdout,
     /無視した合図: Issue #60.*outsider に書き込み権限がありません（read）/,
+    status.detail,
   );
 
   const result = f.okloom(["run"], [worker(), evaluator]);
-  assert.equal(result.status, 0, result.stderr + result.stdout);
-  assert.match(result.stderr, /停止の合図を無視しました: Issue #60/);
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stderr, /停止の合図を無視しました: Issue #60/, result.detail);
   // 同じ合図の警告は 1 回だけ
-  assert.equal(result.stderr.match(/停止の合図を無視しました/g)?.length, 1);
-  assert.match(result.stdout, /PR をマージしました/);
+  assert.equal(result.stderr.match(/停止の合図を無視しました/g)?.length, 1, result.detail);
+  assert.match(result.stdout, /PR をマージしました/, result.detail);
 });
