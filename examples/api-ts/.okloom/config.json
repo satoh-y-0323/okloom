@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "setup": ["npm ci"],
+  "check": {
+    "commands": ["npm run check"]
+  },
+  "e2e": {
+    "commands": ["npm run e2e"],
+    "evidence": ["e2e-results/"],
+    "tests": ["e2e/"]
+  },
+  "tests": ["src/**/*.test.ts"],
+  "protectedPaths": ["e2e/", "package.json", "package-lock.json", "tsconfig.json", "biome.json"],
+  "issueLabels": ["okloom", "example:api-ts"],
+  "maxFailures": 3,
+  "approval": {
+    "maxChangedFiles": 10,
+    "maxChangedLines": 300
+  }
+}

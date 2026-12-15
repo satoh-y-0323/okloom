@@ -1,0 +1,27 @@
+{
+  "name": "okloom-example-api-ts",
+  "private": true,
+  "description": "Okloom の試行と評価に使うサンプル API（メモ）",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.24.0 <23 || >=24.24.0 <25 || >=26.15.0"
+  },
+  "scripts": {
+    "start": "node src/server.ts",
+    "check": "npm run typecheck && npm run lint && npm test",
+    "typecheck": "tsc -p tsconfig.json",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "test": "node --test \"src/**/*.test.ts\"",
+    "e2e": "node --test --test-concurrency=1 \"e2e/**/*.test.ts\""
+  },
+  "dependencies": {
+    "fastify": "5.12.8"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.10",
+    "@types/node": "22.20.7",
+    "typescript": "7.0.2"
+  }
+}
