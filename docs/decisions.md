@@ -1403,6 +1403,7 @@ M6 #200 で足した設定の `tests`（障害の Issue の再現テストを見
 | 検出（`stack-detect.ts`） | スタックの検出（`.okloom/stack.json`）のプロジェクトに `desktop`（デスクトップの印）を足す。依存と、プロジェクトの下のファイル（Electron Forge の `forge.config.*`・`electron-builder.*`・Tauri の `src-tauri/tauri.conf.json`・`neutralino.config.json`・`wails.json`・Flutter の `pubspec.yaml` とデスクトップの OS のディレクトリ）から根拠付きで見つける。前の版の stack.json にはないので、読むときはないものを空とみなす | API・クラウドの印と同じく、種類を最後に決めるのは claude の下書きと人で、検出はその材料にとどめる |
 | verify スキルの観点 | verify の種類にデスクトップが入るとき、汎用の観点（起動・データの置き場所・画面の操作・ファイルの入出力・OS ごとの違い・終了と再起動・画面のない環境・証拠。`DESKTOP_PERSPECTIVES`）を SKILL.md の「デスクトップアプリで確かめること」に決まった文で書く | API・クラウドと同じく、汎用の観点は決定論で毎回同じにする |
 | 差分テスト | デスクトップの印のあるプロジェクトは、現在の動作の記録（`okloom baseline`）の対象にしない。CLI の入口があっても対象にしない。画面の記録の差分は `docs/roadmap.md` の候補に残す | 起動すると画面が開き、CLI の入口から起動しても終わらないことがある。画面の記録の差分は、OS やフォントで変わる部分の正規化の設計が要る |
+| init の証拠の置き場所の案 | `okloom init --commands --run` が E2E の前後で作られたファイルから証拠の置き場所を決めるとき、プロジェクトの直下のビルドの出力（`dist`・`build`・`.next`・`.nuxt`・`.svelte-kit`・`.turbo`・`.parcel-cache`）は数えない。`out` は証拠の置き場所にも使われる名前なので外さない | E2E の前にビルドするアプリでは、ビルドの出力を証拠と取り違えていた |
 | コマンドの発見 | ほかの script を呼んだうえで自分でも動かす script（`npm run build && playwright test` など）は、呼ぶ部分を除いた残りでも見分ける。アプリを起動して動き続ける script（`start`・`dev`・`serve`・`watch`・`preview`）は、ビルドを呼んでいても候補にしない | ビルドの要るアプリでは、E2E と起動の script がビルドを呼ぶのがふつうで、これまでは呼んだビルドだけを見て check の候補にしていた |
 
 ## 未決（次に決めること）
