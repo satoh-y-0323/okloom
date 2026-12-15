@@ -25,13 +25,13 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { EvalResult } from "./eval.ts";
 import { EVAL_DIFF_FILE, readEvalResult } from "./eval.ts";
 import { isProcessAlive, PROCESS_FILE } from "./liveness.ts";
 import { evalRunsDirOf, evalsDirOf, readRunRecords, runsDirOf } from "./records.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
+import { waitUntil } from "./testing/wait.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const entry = join(packageDir, "dist", "okloom.js");
@@ -719,15 +719,6 @@ test("作業役と評価役のトレースを実行記録に残して検査し�
   assert.equal(run.matched, true);
 });
 
-/** cond が真になるまで待つ。timeoutMs を過ぎたら失敗 */
-async function waitFor(what: string, cond: () => boolean, timeoutMs = 60_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!cond()) {
-    assert.ok(Date.now() < deadline, `${what}を待ちきれませんでした`);
-    await sleep(100);
-  }
-}
-
 test("clean：動いている採点の worktree は残し、途中で止まった採点の worktree とブランチを片付ける", async () => {
   // 作業役（偽の claude）は自分の PID を書いてから、長く待つ。待っている間は採点が動いている
   const pidFile = join(workDir, "stopped-worker.pid");
@@ -763,7 +754,7 @@ test("clean：動いている採点の worktree は残し、途中で止まっ�
   const exited = new Promise((resolve) => child.once("exit", resolve));
   let workerPid = 0;
   try {
-    await waitFor("作業役の起動", () => existsSync(pidFile));
+    await waitUntil("作業役の起動", () => existsSync(pidFile));
     workerPid = Number(readFileSync(pidFile, "utf8"));
     const evalId = readdirNames(evalsDir).find((id) => !before.has(id));
     assert.ok(evalId !== undefined, "採点の置き場所ができていません");
@@ -797,7 +788,7 @@ test("clean：動いている採点の worktree は残し、途中で止まっ�
     process.kill(workerPid, "SIGKILL");
     child.kill("SIGKILL");
     await exited;
-    await waitFor("作業役の終わり", () => !isProcessAlive(workerPid));
+    await waitUntil("作業役の終わり", () => !isProcessAlive(workerPid));
     assert.ok(existsSync(worktree), "止まった採点が worktree を残していません");
     assert.equal(existsSync(join(evalDir, "result.json")), false);
 

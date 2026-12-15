@@ -12,6 +12,7 @@ import {
   nextMergeStep,
 } from "./merge.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
+import { fakeClock } from "./testing/fake-clock.ts";
 
 const root = mkdtempSync(join(tmpdir(), "okloom-merge-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -126,7 +127,9 @@ test("マージの順番：取れるのは 1 つだけで、放すと次が取�
   const first = await acquireMergeLock(lockPath, "run-1", { pollMs: 5, timeoutMs: 1000 });
   assert.ok(first);
   assert.equal(JSON.parse(readFileSync(lockPath, "utf8")).runId, "run-1");
+  // 時間の上限は偽の時計で確かめる。待つたびに 5 ms 進み、50 ms で諦める
   let waitedFor = "";
+  const clock = fakeClock();
   const second = await acquireMergeLock(
     lockPath,
     "run-2",
@@ -134,9 +137,12 @@ test("マージの順番：取れるのは 1 つだけで、放すと次が取�
     (holder) => {
       waitedFor = holder;
     },
+    clock,
   );
   assert.equal(second, null);
   assert.equal(waitedFor, "run-1");
+  assert.equal(clock.now(), 50);
+  assert.equal(clock.sleeps(), 10);
   // 最初に確かめたときにもう上限を過ぎていても（負荷で 1 巡目が遅れたときと同じ）、持ち主は知らせる
   let waitedAtOnce = "";
   const atOnce = await acquireMergeLock(
@@ -150,11 +156,16 @@ test("マージの順番：取れるのは 1 つだけで、放すと次が取�
   assert.equal(atOnce, null);
   assert.equal(waitedAtOnce, "run-1");
 
-  const third = acquireMergeLock(lockPath, "run-3", { pollMs: 5, timeoutMs: 5000 });
-  setTimeout(() => first.release(), 100);
-  const got = await third;
+  // 待っていると知らせた（待ちに入った）ときに持ち主が放すと、次に確かめたときに取れる
+  const got = await acquireMergeLock(
+    lockPath,
+    "run-3",
+    { pollMs: 5, timeoutMs: 5000 },
+    () => first.release(),
+    fakeClock(),
+  );
   assert.ok(got);
-  assert.ok(got.waitedMs >= 50, String(got.waitedMs));
+  assert.equal(got.waitedMs, 5);
   got.release();
   assert.equal(existsSync(lockPath), false);
 });
@@ -173,7 +184,13 @@ test("マージの順番：止まった実行（もういないプロセス）�
 
   // 別のホストの印は確かめられないので、消さずに待つ
   writeFileSync(lockPath, JSON.stringify({ pid, host: `${hostname()}-other`, runId: "remote" }));
-  assert.equal(await acquireMergeLock(lockPath, "x", { pollMs: 5, timeoutMs: 30 }), null);
+  const clock = fakeClock();
+  assert.equal(
+    await acquireMergeLock(lockPath, "x", { pollMs: 5, timeoutMs: 30 }, () => {}, clock),
+    null,
+  );
+  assert.equal(clock.now(), 30);
+  assert.ok(existsSync(lockPath));
 });
 
 test("マージの順番：同時に取りに行く複数のプロセスは、放してすぐ終わる持ち主がいても、重ならずに 1 つずつ進む", async () => {

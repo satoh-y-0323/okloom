@@ -188,14 +188,40 @@ test("E2E をやり直して通ったら、PR の本文に 1 回目の理由・�
 test("E2E の順番は来た順に 1 つずつ渡し、放すまで次に渡さない。放す関数は何度呼んでもよい（M5 #168）", async () => {
   const turn = createE2eTurn();
   const events: string[] = [];
-  const job = async (name: string, ms: number): Promise<void> => {
+  // 各ジョブは、テストが finish を呼ぶまで順番を持ち続ける（時間ではなく、終わらせた出来事で進める）
+  const finish = new Map<string, () => void>();
+  const started = new Map<string, () => void>();
+  const startedOf = (name: string) =>
+    new Promise<void>((resolve) => {
+      started.set(name, resolve);
+    });
+  const job = async (name: string): Promise<void> => {
     const release = await turn();
     events.push(`${name}:start`);
-    await new Promise((resolve) => setTimeout(resolve, ms));
+    const done = new Promise<void>((resolve) => {
+      finish.set(name, resolve);
+    });
+    started.get(name)?.();
+    await done;
     events.push(`${name}:end`);
     release();
     release();
   };
-  await Promise.all([job("a", 30), job("b", 0), job("c", 10)]);
+  const aStarted = startedOf("a");
+  const bStarted = startedOf("b");
+  const cStarted = startedOf("c");
+  const jobs = [job("a"), job("b"), job("c")];
+  await aStarted;
+  // a が順番を持っている間は、b と c は始まらない。待っている間に動ける処理をすべて先に流してから確かめる
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(events, ["a:start"]);
+  finish.get("a")?.();
+  await bStarted;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(events, ["a:start", "a:end", "b:start"]);
+  finish.get("b")?.();
+  await cStarted;
+  finish.get("c")?.();
+  await Promise.all(jobs);
   assert.deepEqual(events, ["a:start", "a:end", "b:start", "b:end", "c:start", "c:end"]);
 });

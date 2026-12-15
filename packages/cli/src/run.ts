@@ -181,7 +181,12 @@ import {
   withStructure,
 } from "./strategy.ts";
 import type { Trace } from "./trace.ts";
-import { evidenceUpdatedSince, type InspectionResult, inspectTrace } from "./trace-inspection.ts";
+import {
+  evidenceChangedSince,
+  type InspectionResult,
+  inspectTrace,
+  snapshotEvidence,
+} from "./trace-inspection.ts";
 import {
   type AnswerRef,
   commentWriters,
@@ -1442,7 +1447,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     output.stdout(`${attempt} 回目：作業役を起動します\n`);
     const recordName = `worker-${attempt}.json`;
     const traceName = `worker-${attempt}.trace.jsonl`;
-    const workerStartedAt = new Date();
+    const evidenceBeforeWorker = snapshotEvidence(workDir, config.e2e.evidence);
     const headBeforeWorker = git(["rev-parse", "HEAD"], worktree);
     const workerBudget = budget.status();
     const workerLimits = launchLimits(workerBudget, WORKER_TIMEOUT_MS);
@@ -1542,7 +1547,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       "worker",
       traceName,
       result.trace,
-      evidenceUpdatedSince(workDir, config.e2e.evidence, workerStartedAt),
+      evidenceChangedSince(workDir, config.e2e.evidence, evidenceBeforeWorker),
       headCommit !== headBeforeWorker,
     );
     const addAttempt: typeof log.addAttempt = (record) =>

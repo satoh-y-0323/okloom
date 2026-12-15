@@ -9,10 +9,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type * as Gate from "./gate.ts";
 import type * as OutputEncoding from "./output-encoding.ts";
+import { pidAlive, waitUntil } from "./testing/wait.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const built = join(packageDir, "dist", "gate.js");
@@ -54,18 +54,21 @@ const value = readFileSync("src/value.txt", "utf8").trim();
 console.log("check: " + value);
 if (value === "bad-check") { console.error("型エラー: value が不正です"); process.exit(1); }
 `;
-const E2E = `import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+const E2E = `import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 const value = readFileSync("src/value.txt", "utf8").trim();
 console.log("e2e: " + value);
 if (value === "slow-detached") {
   // Playwright の webServer のように、別のプロセスグループ（セッション）に移る孫を作る
-  spawn(process.execPath, ["-e", "setTimeout(() => require('node:fs').writeFileSync('late-detached.txt', 'x'), 4000)"], { stdio: "ignore", detached: true });
-  setTimeout(() => {}, 60000);
+  // 孫は止められるまで動き続ける。PID を残し、テストは孫が終わったことを確かめる
+  const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true });
+  appendFileSync("grandchild.pids", grandchild.pid + "\\n");
+  setInterval(() => {}, 1000);
 } else if (value === "slow") {
   // 孫プロセスも作る。時間切れのとき、孫まで止まることを確かめる
-  spawn(process.execPath, ["-e", "setTimeout(() => require('node:fs').writeFileSync('late.txt', 'x'), 4000)"], { stdio: "inherit" });
-  setTimeout(() => {}, 60000);
+  const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" });
+  appendFileSync("grandchild.pids", grandchild.pid + "\\n");
+  setInterval(() => {}, 1000);
 } else {
   if (value !== "no-evidence") {
     mkdirSync("evidence/shots", { recursive: true });
@@ -111,7 +114,7 @@ function makeRepo(name: string, override: ConfigOverride = {}): { repo: string; 
   write(repo, {
     "README.md": "# repo\n",
     "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,
-    "app/.gitignore": "evidence/\nlate.txt\nlate-detached.txt\nflaky.txt\n",
+    "app/.gitignore": "evidence/\ngrandchild.pids\nflaky.txt\n",
     "app/check.mjs": CHECK,
     "app/e2e.mjs": E2E,
     "app/src/value.txt": "base\n",
@@ -503,9 +506,45 @@ test("証拠の置き場所の外に残ったファイルは、これまでど�
   assert.deepEqual(result.failure?.paths, ["app/evidence.txt", "evidence/root.txt"]);
 });
 
+/**
+ * 止まったままの E2E に渡す時間の上限。E2E は孫を作って PID を残した後、止められるまで終わらない。
+ * 上限は、遅い実行環境でも孫を作り終えるまでの余裕で、合否はこの長さに頼らない（#242）
+ */
+const SLOW_E2E_LIMIT_MS = 5000;
+
+/** 止まったはずの孫プロセス。テストが落ちても残さない */
+const grandchildPids: number[] = [];
+after(() => {
+  for (const pid of grandchildPids) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {
+      // もう止まっている
+    }
+  }
+});
+
+/**
+ * E2E が作った孫（1 回目とやり直しの 2 つ）が、ゲートが終わった後に止まっていることを確かめる。孫は止められるまで
+ * 動き続けるので、止まったのはゲートが止めたから。止まったプロセスが OS に回収されるまでの間だけ待つ
+ */
+async function assertGrandchildrenStopped(repo: string): Promise<void> {
+  const file = join(repo, "app", "grandchild.pids");
+  assert.ok(existsSync(file), "E2E が孫を作る前に時間切れになりました");
+  const pids = readFileSync(file, "utf8").split("\n").filter(Boolean).map(Number);
+  grandchildPids.push(...pids);
+  assert.equal(pids.length, 2, String(pids));
+  await waitUntil(
+    "孫プロセスが止まるの",
+    () => pids.every((pid) => !pidAlive(pid)),
+    30_000,
+    () => `動いている PID: ${pids.filter(pidAlive).join(", ")}`,
+  );
+}
+
 test("時間の上限を超えたら、孫プロセスまで止めて不合格", async () => {
   const { repo, base } = worked("timeout", "slow");
-  const result = await gate(repo, base, { timeoutMs: { e2e: 1500 } });
+  const result = await gate(repo, base, { timeoutMs: { e2e: SLOW_E2E_LIMIT_MS } });
 
   assert.equal(result.failure?.stage, "e2e");
   assert.equal(result.failure?.kind, "timeout");
@@ -515,20 +554,16 @@ test("時間の上限を超えたら、孫プロセスまで止めて不合格",
   assert.equal(result.e2eRetry?.passed, false);
   const e2eRun = result.commands.find((run) => run.stage === "e2e");
   assert.equal(e2eRun?.timedOut, true);
-  // 孫プロセスは 4 秒後にファイルを書く。止まっていれば書かれない
-  await sleep(5000);
-  assert.equal(existsSync(join(repo, "app", "late.txt")), false);
+  await assertGrandchildrenStopped(repo);
 });
 
 test("時間切れでは、別のプロセスグループに移った孫も止める（M4 #149。残るとやり直した E2E がポートを取れない）", async () => {
   const { repo, base } = worked("timeout-detached", "slow-detached");
-  const result = await gate(repo, base, { timeoutMs: { e2e: 1500 } });
+  const result = await gate(repo, base, { timeoutMs: { e2e: SLOW_E2E_LIMIT_MS } });
 
   assert.equal(result.failure?.kind, "timeout");
   assert.equal(result.e2eRetry?.firstFailure.kind, "timeout");
-  // 孫は 4 秒後にファイルを書く。止まっていれば書かれない
-  await sleep(5000);
-  assert.equal(existsSync(join(repo, "app", "late-detached.txt")), false);
+  await assertGrandchildrenStopped(repo);
 });
 
 test("出力先が worktree の中か、空でなければ例外を投げる", async () => {
