@@ -149,7 +149,6 @@ function fixture(name: string, config: Record<string, unknown> = {}) {
           OKLOOM_CLAUDE: fakeClaude,
           OKLOOM_FAKE_CLAUDE_SCRIPT: scriptPath,
           OKLOOM_MERGE_POLL_MS: "20",
-          OKLOOM_MERGE_SETTLE_MS: "0",
           OKLOOM_MERGE_TIMEOUT_MS: "60000",
           OKLOOM_TEST_PORT: port,
         },

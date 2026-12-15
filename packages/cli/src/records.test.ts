@@ -127,6 +127,12 @@ function mergedRecord(runId: string): RunRecord {
           gate: gateSummary,
           approval: autoMergeApproval,
           outcome: "merged",
+          ci: {
+            verdict: "expected",
+            requiredChecks: ["build"],
+            workflows: ["CI"],
+            reasons: ["ベースブランチの必須チェック：build"],
+          },
         },
       ],
       mergeCommit: "e".repeat(40),
@@ -260,6 +266,20 @@ test("自動マージの記録（merge）を読む。足す前の版 3 の記録
   const parsed = parseRunRecord(old);
   assert.equal(parsed.ok, true);
   if (parsed.ok) assert.equal(parsed.value.merge, null);
+});
+
+test("自動マージの巡の、CI が来るはずかの判定（ci）を読む。足す前の記録は null として読む（M7 #244）", () => {
+  const merged = mergedRecord("r");
+  const rounds = merged.merge?.rounds ?? [];
+  const { ci: _, ...oldRound } = rounds[0] ?? ({} as never);
+  const parsed = parseRunRecord({ ...merged, merge: { ...merged.merge, rounds: [oldRound] } });
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) assert.equal(parsed.value.merge?.rounds[0]?.ci, null);
+  const broken = parseRunRecord({
+    ...merged,
+    merge: { ...merged.merge, rounds: [{ ...rounds[0], ci: { verdict: "maybe" } }] },
+  });
+  assert.equal(broken.ok, false);
 });
 
 test("モード（modes）・検証の記録（verification）・試行の observed を読む。足す前の版 3 の記録は null と空として読む", () => {

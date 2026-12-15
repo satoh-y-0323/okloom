@@ -23,6 +23,19 @@ import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:f
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { type ApprovalDecision, judgeApproval, parseNumstat } from "./approval.ts";
+import {
+  type CiExpectation,
+  type CiProgress,
+  ciProgress,
+  EXTERNAL_CI_FILES,
+  externalCiFiles,
+  formatCiExpectation,
+  judgeCiExpectation,
+  type RequiredChecksRead,
+  readWorkflowTrigger,
+  skipCiMarker,
+  WORKFLOWS_DIR,
+} from "./ci-expectation.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
 import { ConfigError, readConfigAtRef } from "./config.ts";
@@ -61,19 +74,19 @@ export const MAX_MERGE_ROUNDS = 3;
 export type MergeTiming = {
   /** GitHub と順番待ちを読み直す間隔 */
   readonly pollMs: number;
-  /** push の後、チェックが 1 つも現れないときに待つ時間。過ぎたら CI はないとみなす */
-  readonly settleMs: number;
   /** 順番待ちと、取り込みからマージまで（CI を待つ時間を含む）の、それぞれの上限 */
   readonly timeoutMs: number;
 };
 
 export const DEFAULT_MERGE_TIMING: MergeTiming = {
   pollMs: 15_000,
-  settleMs: 60_000,
   timeoutMs: 60 * 60 * 1000,
 };
 
-/** 環境変数 OKLOOM_MERGE_POLL_MS・OKLOOM_MERGE_SETTLE_MS・OKLOOM_MERGE_TIMEOUT_MS で変える。不正なら例外 */
+/**
+ * 環境変数 OKLOOM_MERGE_POLL_MS・OKLOOM_MERGE_TIMEOUT_MS で変える。不正なら例外。CI を待つかは時間ではなく
+ * 状態で決める（ci-expectation.ts。decisions.md「M7 #244」）ので、チェックが現れるのを待つ時間はない
+ */
 export function mergeTimingFromEnv(env: NodeJS.ProcessEnv): MergeTiming {
   const read = (name: string, fallback: number): number => {
     const raw = env[name];
@@ -86,7 +99,6 @@ export function mergeTimingFromEnv(env: NodeJS.ProcessEnv): MergeTiming {
   };
   return {
     pollMs: read("OKLOOM_MERGE_POLL_MS", DEFAULT_MERGE_TIMING.pollMs),
-    settleMs: read("OKLOOM_MERGE_SETTLE_MS", DEFAULT_MERGE_TIMING.settleMs),
     timeoutMs: read("OKLOOM_MERGE_TIMEOUT_MS", DEFAULT_MERGE_TIMING.timeoutMs),
   };
 }
@@ -220,12 +232,12 @@ export type MergeStep =
     };
 
 /**
- * PR の状態から、次にすることを決める。expectedHead は push した（判定した）コミット、checksSettled は
- * push の後、チェックが現れるのを待つ時間を過ぎたか
+ * PR の状態から、次にすることを決める。headCommit は push した（判定した）コミット、ci は来るはずの CI が
+ * そろって終わったか（ci-expectation.ts の ciProgress）
  */
 export function nextMergeStep(
   view: PullRequestView,
-  expected: { readonly headCommit: string; readonly checksSettled: boolean },
+  expected: { readonly headCommit: string; readonly ci: CiProgress },
 ): MergeStep {
   if (view.state === "MERGED") return { kind: "stop", reason: "PR はすでにマージされていました" };
   if (view.state !== "OPEN") return { kind: "stop", reason: "PR が閉じられていました" };
@@ -243,6 +255,9 @@ export function nextMergeStep(
       outcome: "checks_failed",
       reason: `GitHub のチェックが落ちました: ${failed.map((check) => check.name).join("、")}`,
     };
+  }
+  if (expected.ci.kind === "fail") {
+    return { kind: "hand_off", outcome: "checks_failed", reason: expected.ci.reason };
   }
   const pending = view.checks.filter((check) => check.bucket === "pending");
   if (pending.length > 0) {
@@ -272,9 +287,7 @@ export function nextMergeStep(
     case "DRAFT":
       return { kind: "stop", reason: "PR が下書きに戻されていました" };
   }
-  if (view.checks.length === 0 && !expected.checksSettled) {
-    return { kind: "wait", reason: "GitHub のチェックが現れるのを待っています" };
-  }
+  if (expected.ci.kind === "wait") return { kind: "wait", reason: expected.ci.reason };
   return { kind: "merge" };
 }
 
@@ -312,6 +325,42 @@ function isAncestor(ancestor: string, commit: string, cwd: string): boolean {
 function remoteHead(branch: string, cwd: string): string | null {
   const out = git(["ls-remote", REMOTE, `refs/heads/${branch}`], cwd);
   return out === "" ? null : (out.split(/\s/)[0] ?? null);
+}
+
+/**
+ * push したコミットに CI が来るはずかを決める材料を読む（ci-expectation.ts）。必須チェックは gh で、ワークフローと
+ * 外部の CI の定義とコミットのメッセージは git で、そのコミットから読む
+ */
+function readCiExpectation(options: AutoMergeOptions, commit: string): CiExpectation {
+  let required: RequiredChecksRead;
+  try {
+    required = { ok: true, names: options.github.requiredStatusChecks(options.baseBranch) };
+  } catch (error) {
+    if (!(error instanceof GitHubError)) throw error;
+    required = { ok: false, error: error.message };
+  }
+  const paths = [WORKFLOWS_DIR, ...EXTERNAL_CI_FILES.map((entry) => entry.replace(/\/$/, ""))];
+  const files = git(
+    ["ls-tree", "-r", "-z", "--name-only", commit, "--", ...paths],
+    options.worktree,
+  )
+    .split("\0")
+    .filter((file) => file !== "");
+  const workflows = files
+    .filter((file) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file))
+    .map((file) =>
+      readWorkflowTrigger(
+        file,
+        git(["show", `${commit}:${file}`], options.worktree),
+        options.baseBranch,
+      ),
+    );
+  return judgeCiExpectation({
+    required,
+    workflows,
+    externalCi: externalCiFiles(files),
+    skipCi: skipCiMarker(git(["log", "-1", "--format=%B", commit], options.worktree)),
+  });
 }
 
 /** run.json に残す ①② の要約 */
@@ -472,8 +521,10 @@ async function mergeRounds(
   const { github, output, worktree, pullRequest, timing, projectDir } = options;
   const deadline = Date.now() + timing.timeoutMs;
   let prCommit = options.headCommit;
-  const record = (round: Omit<MergeRoundRecord, "round">): void => {
-    rounds.push({ round: rounds.length + 1, ...round });
+  /** この巡で決めた、CI が来るはずか。push の前は null */
+  let ci: CiExpectation | null = null;
+  const record = (round: Omit<MergeRoundRecord, "round" | "ci">): void => {
+    rounds.push({ round: rounds.length + 1, ...round, ci });
   };
   const fail = (outcome: MergeRoundOutcome, base: string, commit: string | null) =>
     record({ base, commit, gate: null, approval: null, outcome });
@@ -510,6 +561,7 @@ async function mergeRounds(
     let commit: string | null = null;
     let gateSummary: GateSummary | null = null;
     let approval: ApprovalDecision | null = null;
+    ci = null;
     const beforeRound = stopIfSignaled("", null, null, null);
     if (beforeRound !== null) return beforeRound;
     try {
@@ -622,15 +674,19 @@ async function mergeRounds(
         git(["push", "--quiet", REMOTE, `${commit}:refs/heads/${options.branch}`], worktree);
         prCommit = commit;
       }
-      const pushedAt = Date.now();
+      // CI が来るはずかを、時間ではなく状態（必須チェックと pull_request で動くワークフロー）で決める（M7 #244）
+      const expectation = readCiExpectation(options, commit);
+      ci = expectation;
+      output.stdout(`自動マージ ${round} 巡目：${formatCiExpectation(expectation)}\n`);
       let lastWait = "";
       for (;;) {
         const waiting = stopIfSignaled(base, commit, gateSummary, approval);
         if (waiting !== null) return waiting;
         const view = github.viewPullRequest(pullRequest);
+        const runs = expectation.verdict === "none" ? [] : github.workflowRuns(commit);
         const step = nextMergeStep(view, {
           headCommit: commit,
-          checksSettled: Date.now() - pushedAt >= timing.settleMs,
+          ci: ciProgress(expectation, view.checks, runs),
         });
         if (step.kind === "wait") {
           if (view.headRefOid !== commit && remoteHead(options.branch, worktree) !== commit) {

@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { ciProgress, judgeCiExpectation } from "./ci-expectation.ts";
 import type { PullRequestView } from "./github.ts";
 import {
   acquireMergeLock,
@@ -29,7 +30,7 @@ const view = (change: Partial<PullRequestView> = {}): PullRequestView => ({
   mergeCommit: null,
   ...change,
 });
-const settled = { headCommit: head, checksSettled: true };
+const settled = { headCommit: head, ci: { kind: "done" } as const };
 
 test("チェックがすべて通り、マージできる状態ならマージする", () => {
   assert.deepEqual(nextMergeStep(view(), settled), { kind: "merge" });
@@ -99,10 +100,70 @@ test("ベースが進んで取り込みが要る（BEHIND・DIRTY）なら、取
   });
 });
 
-test("チェックが 1 つもなければ、現れるのを待つ時間が過ぎてからマージする", () => {
+test("CI がそろうのを待つ間は待ち、ワークフローが落ちたら人に回す。チェックが落ちたのと同じく先に見る", () => {
   const none = view({ checks: [] });
-  assert.equal(nextMergeStep(none, { headCommit: head, checksSettled: false }).kind, "wait");
+  const waiting = {
+    kind: "wait",
+    reason: "ワークフローの実行が現れるのを待っています: CI",
+  } as const;
+  assert.deepEqual(nextMergeStep(none, { headCommit: head, ci: waiting }), {
+    kind: "wait",
+    reason: waiting.reason,
+  });
   assert.equal(nextMergeStep(none, settled).kind, "merge");
+  const failed = {
+    kind: "fail",
+    reason: "GitHub のワークフローが落ちました: CI（failure）",
+  } as const;
+  assert.deepEqual(
+    nextMergeStep(view({ checks: [{ name: "e2e", bucket: "pending" }] }), {
+      headCommit: head,
+      ci: failed,
+    }),
+    { kind: "hand_off", outcome: "checks_failed", reason: failed.reason },
+  );
+  // ベースが進んでいれば、CI を待たずに取り込み直す
+  assert.equal(
+    nextMergeStep(view({ checks: [], mergeStateStatus: "BEHIND" }), {
+      headCommit: head,
+      ci: waiting,
+    }).kind,
+    "base_moved",
+  );
+});
+
+test("チェックが 1 つもないとき：来るはずなら待ち、来ないはずならマージし、分からなければ待つ（M7 #244）", () => {
+  const noChecks = view({ checks: [] });
+  const stepOf = (input: Parameters<typeof judgeCiExpectation>[0]) =>
+    nextMergeStep(noChecks, {
+      headCommit: head,
+      ci: ciProgress(judgeCiExpectation(input), noChecks.checks, []),
+    });
+  const base = {
+    required: { ok: true, names: [] },
+    workflows: [],
+    externalCi: [],
+    skipCi: null,
+  } as const;
+  const workflow = {
+    file: ".github/workflows/ci.yml",
+    name: "CI",
+    pullRequest: "always",
+    detail: "",
+  } as const;
+  // 来るはず：必須チェックか、pull_request で動くワークフローがある
+  assert.equal(stepOf({ ...base, required: { ok: true, names: ["build"] } }).kind, "wait");
+  assert.equal(stepOf({ ...base, workflows: [workflow] }).kind, "wait");
+  // 来ないはず：待たずにマージへ進む
+  assert.deepEqual(stepOf(base), { kind: "merge" });
+  // 分からない：チェックが現れるまで待つ（時間の上限を過ぎたら autoMerge が人に回す）
+  assert.equal(stepOf({ ...base, required: { ok: false, error: "HTTP 403" } }).kind, "wait");
+  assert.equal(stepOf({ ...base, skipCi: "[skip ci]" }).kind, "wait");
+  assert.equal(
+    stepOf({ ...base, workflows: [{ ...workflow, pullRequest: "conditional", detail: "paths" }] })
+      .kind,
+    "wait",
+  );
 });
 
 test("待ち時間は環境変数で変えられ、不正な値は例外にする", () => {
@@ -110,10 +171,11 @@ test("待ち時間は環境変数で変えられ、不正な値は例外にす�
   assert.deepEqual(
     mergeTimingFromEnv({
       OKLOOM_MERGE_POLL_MS: "10",
-      OKLOOM_MERGE_SETTLE_MS: "0",
       OKLOOM_MERGE_TIMEOUT_MS: "5000",
+      // チェックが現れるのを待つ時間はもうない（M7 #244）。残っていても読まない
+      OKLOOM_MERGE_SETTLE_MS: "0",
     }),
-    { pollMs: 10, settleMs: 0, timeoutMs: 5000 },
+    { pollMs: 10, timeoutMs: 5000 },
   );
   assert.throws(
     () => mergeTimingFromEnv({ OKLOOM_MERGE_POLL_MS: "1.5" }),
@@ -238,6 +300,7 @@ test("自動マージをやめるときの PR のコメントと、マージ後�
         gate: null,
         approval: null,
         outcome: "conflict",
+        ci: null,
       },
     ],
   });

@@ -1,0 +1,410 @@
+/**
+ * 自動マージ（merge.ts）で、push した PR に「CI が来るはずか」を状態から決め、来るはずのものがそろって終わったかを
+ * 確かめる（docs/decisions.md「M7 #244」）。経った時間では決めない。時間の上限は merge.ts が安全の上限としてだけ持つ。
+ *
+ * 材料は 2 つ。
+ * - ベースブランチの必須チェック：ブランチ保護（`gh api repos/<o>/<r>/branches/<b>` の
+ *   `protection.required_status_checks`）とルールセット（`gh api repos/<o>/<r>/rules/branches/<b>` の
+ *   `required_status_checks`）。どちらも読み取り権限で読める
+ * - PR の head のコミットの `.github/workflows/*.yml` のうち、`pull_request` で動くワークフロー
+ *
+ * 判定：
+ * - expected（来るはず）：必須チェックがある、または条件なしで pull_request で動くワークフローがある。必須チェックは
+ *   名前ごとに現れて終わるまで、ワークフローはワークフローごとに head のコミットの実行（`gh run list`）が現れて
+ *   完了するまで待つ
+ * - none（来ないはず）：必須チェックが読めて空で、pull_request で動くワークフローも、外部の CI の定義もない。待たない
+ * - unknown（分からない）：必須チェックが読めない・ワークフローに条件がある・読めない・head のコミットのメッセージに
+ *   `[skip ci]` などがある・外部の CI の定義がある（そのうえで expected の材料がない）。チェックか実行が現れるまで
+ *   待ち、現れたら expected と同じに終わるまで待つ。現れないまま時間の上限を過ぎたら、merge.ts が人に回す
+ */
+import type { PullRequestCheck } from "./github.ts";
+
+export const CI_VERDICTS = ["expected", "none", "unknown"] as const;
+export type CiVerdict = (typeof CI_VERDICTS)[number];
+
+/** CI が来るはずかの判定と、その根拠（run.json の merge.rounds[].ci に残す） */
+export type CiExpectation = {
+  readonly verdict: CiVerdict;
+  /** 名前ごとに現れて終わるまで待つ必須チェック */
+  readonly requiredChecks: readonly string[];
+  /** 実行が現れて完了するまで待つワークフローの名前（`name:` がなければファイルのパス） */
+  readonly workflows: readonly string[];
+  /** 判定の根拠（端末にも出す） */
+  readonly reasons: readonly string[];
+};
+
+/** ワークフロー 1 つが、この PR の pull_request で動くか */
+export type WorkflowTrigger = {
+  /** リポジトリのルートからのパス */
+  readonly file: string;
+  /** `gh run list` の workflowName と同じ名前（`name:` がなければファイルのパス） */
+  readonly name: string;
+  /** always：条件なしで動く。never：動かない。conditional：条件があるか読めず、分からない */
+  readonly pullRequest: "always" | "never" | "conditional";
+  /** conditional・never の理由 */
+  readonly detail: string;
+};
+
+/** head のコミットに付いたワークフローの実行（`gh run list --commit`） */
+export type WorkflowRun = {
+  readonly workflowName: string;
+  readonly event: string;
+  /** completed・in_progress・queued など */
+  readonly status: string;
+  /** success・failure・cancelled など。終わっていなければ空 */
+  readonly conclusion: string;
+};
+
+export type RequiredChecksRead =
+  | { readonly ok: true; readonly names: readonly string[] }
+  | { readonly ok: false; readonly error: string };
+
+/** ワークフローのファイルの置き場所 */
+export const WORKFLOWS_DIR = ".github/workflows";
+
+/** GitHub Actions 以外の CI の定義（リポジトリのルートからのパス。ディレクトリは末尾に /） */
+export const EXTERNAL_CI_FILES: readonly string[] = [
+  ".circleci/",
+  ".travis.yml",
+  "azure-pipelines.yml",
+  ".azure-pipelines/",
+  ".buildkite/",
+  "Jenkinsfile",
+  ".drone.yml",
+  "appveyor.yml",
+  ".appveyor.yml",
+  ".cirrus.yml",
+  ".semaphore/",
+  "codemagic.yaml",
+  "bitrise.yml",
+  ".woodpecker.yml",
+  ".woodpecker/",
+];
+
+/** リポジトリのファイルの一覧から、外部の CI の定義を拾う */
+export function externalCiFiles(files: readonly string[]): string[] {
+  return EXTERNAL_CI_FILES.filter((entry) =>
+    entry.endsWith("/") ? files.some((file) => file.startsWith(entry)) : files.includes(entry),
+  );
+}
+
+/**
+ * GitHub Actions のワークフローを動かさない印（https://docs.github.com/actions/managing-workflow-runs/skipping-workflow-runs）。
+ * head のコミットのメッセージにあれば、印を返す
+ */
+export function skipCiMarker(message: string): string | null {
+  const marker = /\[(?:skip ci|ci skip|no ci|skip actions|actions skip)\]/i.exec(message);
+  if (marker !== null) return marker[0];
+  const trailer = /^skip-checks:\s*true\s*$/im.exec(message);
+  return trailer === null ? null : "skip-checks: true";
+}
+
+// ---- ワークフローの読み取り（YAML の読み取り器は持たず、字下げで読む。読めないものは conditional） ----
+
+type Line = { readonly indent: number; readonly text: string };
+
+function linesOf(source: string): Line[] {
+  const lines: Line[] = [];
+  for (const raw of source.split(/\r?\n/)) {
+    // 行の頭か空白の後の # からはコメント（引用符の中の # は扱わない。読み違えたら conditional になるだけ）
+    const text = raw.replace(/(^|\s)#.*$/, "").trimEnd();
+    if (text.trim() === "") continue;
+    lines.push({ indent: text.length - text.trimStart().length, text: text.trim() });
+  }
+  return lines;
+}
+
+function unquote(value: string): string {
+  const v = value.trim();
+  if (v.length >= 2 && (v.startsWith('"') || v.startsWith("'")) && v.endsWith(v[0] ?? "")) {
+    return v.slice(1, -1);
+  }
+  return v;
+}
+
+/** `key: value` を分ける。キーでなければ null */
+function keyOf(text: string): { readonly key: string; readonly value: string } | null {
+  const match = /^("[^"]*"|'[^']*'|[^\s:'"[\]{}][^:]*?)\s*:(?:\s+(.*))?$/.exec(text);
+  if (match === null) return null;
+  return { key: unquote(match[1] ?? ""), value: (match[2] ?? "").trim() };
+}
+
+/** インデントが parent より深い、続く行（ブロック） */
+function blockAfter(lines: readonly Line[], index: number): Line[] {
+  const parent = lines[index]?.indent ?? 0;
+  const block: Line[] = [];
+  for (let i = index + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (line === undefined || line.indent <= parent) break;
+    block.push(line);
+  }
+  return block;
+}
+
+/** `[a, b]` の形か、ブロックの `- a` の並び。読めなければ null */
+function listOf(value: string, block: readonly Line[]): string[] | null {
+  if (value !== "") {
+    if (value.startsWith("[") && value.endsWith("]")) {
+      const inner = value.slice(1, -1).trim();
+      return inner === "" ? [] : inner.split(",").map(unquote);
+    }
+    if (/^[[{|>&*!]/.test(value)) return null;
+    return [unquote(value)];
+  }
+  const items: string[] = [];
+  for (const line of block) {
+    if (!line.text.startsWith("- ")) return null;
+    items.push(unquote(line.text.slice(2)));
+  }
+  return items;
+}
+
+const GLOB = /[*?[\]!+]/;
+
+/** pull_request の下の絞り込み（branches・paths・types など）から、この PR で動くかを決める */
+function judgeFilters(
+  block: readonly Line[],
+  baseBranch: string,
+): Pick<WorkflowTrigger, "pullRequest" | "detail"> {
+  if (block.length === 0) return { pullRequest: "always", detail: "" };
+  const childIndent = block[0]?.indent ?? 0;
+  for (let i = 0; i < block.length; i++) {
+    const line = block[i];
+    if (line === undefined || line.indent !== childIndent) continue;
+    const entry = keyOf(line.text);
+    if (entry === null)
+      return { pullRequest: "conditional", detail: "pull_request の下を読めません" };
+    const list = listOf(entry.value, blockAfter(block, i));
+    switch (entry.key) {
+      case "types": {
+        if (list === null) return { pullRequest: "conditional", detail: "types を読めません" };
+        // Okloom の PR の head は、PR を作ったとき（opened）か push したとき（synchronize）に付く
+        if (list.includes("opened") && list.includes("synchronize")) break;
+        return {
+          pullRequest: "conditional",
+          detail: `types が opened と synchronize の両方を含みません（${list.join(", ")}）`,
+        };
+      }
+      case "branches":
+      case "branches-ignore": {
+        if (list === null || list.some((pattern) => GLOB.test(pattern))) {
+          return {
+            pullRequest: "conditional",
+            detail: `${entry.key} にワイルドカードがあるか、読めません`,
+          };
+        }
+        const listed = list.includes(baseBranch);
+        if (entry.key === "branches" ? !listed : listed) {
+          return {
+            pullRequest: "never",
+            detail: `${entry.key} により、ベースブランチ ${baseBranch} への PR では動きません`,
+          };
+        }
+        break;
+      }
+      case "paths":
+      case "paths-ignore":
+        return {
+          pullRequest: "conditional",
+          detail: `${entry.key} があり、変えたファイルで動くかが決まります`,
+        };
+      default:
+        return {
+          pullRequest: "conditional",
+          detail: `pull_request の下の ${entry.key} を読めません`,
+        };
+    }
+  }
+  return { pullRequest: "always", detail: "" };
+}
+
+/**
+ * ワークフローのファイル 1 つを読み、ベースブランチへの PR の pull_request で動くかを決める。
+ * pull_request_target は head のコミットに実行が付くとは限らないので、conditional にする
+ */
+export function readWorkflowTrigger(
+  file: string,
+  source: string,
+  baseBranch: string,
+): WorkflowTrigger {
+  const lines = linesOf(source);
+  let name = file;
+  let onIndex = -1;
+  for (const [index, line] of lines.entries()) {
+    if (line.indent !== 0) continue;
+    const entry = keyOf(line.text);
+    if (entry === null) continue;
+    if (entry.key === "name" && entry.value !== "") name = unquote(entry.value);
+    if (entry.key === "on" || entry.key === "true") onIndex = index;
+  }
+  const result = (
+    pullRequest: WorkflowTrigger["pullRequest"],
+    detail: string,
+  ): WorkflowTrigger => ({ file, name, pullRequest, detail });
+  if (onIndex < 0) return result("conditional", "on: を読めません");
+  const onLine = lines[onIndex];
+  const onValue = onLine === undefined ? "" : (keyOf(onLine.text)?.value ?? "");
+  const block = blockAfter(lines, onIndex);
+
+  // on: pull_request・on: [push, pull_request]・on: のブロックの - pull_request
+  const events = listOf(onValue, block);
+  if (events !== null && (onValue !== "" || block.every((line) => line.text.startsWith("- ")))) {
+    if (events.includes("pull_request")) return result("always", "");
+    if (events.includes("pull_request_target")) {
+      return result(
+        "conditional",
+        "pull_request_target は head のコミットに実行が付くとは限りません",
+      );
+    }
+    return result("never", "pull_request で動きません");
+  }
+  if (onValue !== "") return result("conditional", "on: を読めません");
+
+  const childIndent = block[0]?.indent ?? 0;
+  let target = false;
+  for (let i = 0; i < block.length; i++) {
+    const line = block[i];
+    if (line === undefined || line.indent !== childIndent) continue;
+    const entry = keyOf(line.text);
+    if (entry === null) return result("conditional", "on: の下を読めません");
+    if (entry.key === "pull_request_target") target = true;
+    if (entry.key !== "pull_request") continue;
+    if (
+      entry.value !== "" &&
+      entry.value !== "{}" &&
+      entry.value !== "null" &&
+      entry.value !== "~"
+    ) {
+      return result("conditional", "pull_request の下を読めません");
+    }
+    const judged = judgeFilters(blockAfter(block, i), baseBranch);
+    return result(judged.pullRequest, judged.detail);
+  }
+  if (target) {
+    return result(
+      "conditional",
+      "pull_request_target は head のコミットに実行が付くとは限りません",
+    );
+  }
+  return result("never", "pull_request で動きません");
+}
+
+// ---- 判定 ----
+
+export function judgeCiExpectation(input: {
+  readonly required: RequiredChecksRead;
+  readonly workflows: readonly WorkflowTrigger[];
+  readonly externalCi: readonly string[];
+  readonly skipCi: string | null;
+}): CiExpectation {
+  const requiredChecks = input.required.ok ? [...new Set(input.required.names)] : [];
+  const always = input.workflows.filter((w) => w.pullRequest === "always");
+  const workflows = [...new Set(always.map((w) => w.name))];
+  const reasons: string[] = [];
+  const uncertain: string[] = [];
+  if (input.required.ok) {
+    reasons.push(
+      requiredChecks.length > 0
+        ? `ベースブランチの必須チェック：${requiredChecks.join("、")}`
+        : "ベースブランチに必須チェックはありません",
+    );
+  } else {
+    uncertain.push(`ベースブランチの必須チェックを読めません（${input.required.error}）`);
+  }
+  for (const w of always) {
+    reasons.push(`ワークフロー ${w.name}（${w.file}）が pull_request で動きます`);
+  }
+  for (const w of input.workflows) {
+    if (w.pullRequest === "conditional") {
+      uncertain.push(`ワークフロー ${w.name}（${w.file}）は動くかが分かりません：${w.detail}`);
+    }
+  }
+  if (input.workflows.every((w) => w.pullRequest === "never")) {
+    reasons.push(
+      input.workflows.length === 0
+        ? `${WORKFLOWS_DIR} にワークフローはありません`
+        : "pull_request で動くワークフローはありません",
+    );
+  }
+  if (input.externalCi.length > 0) {
+    uncertain.push(`GitHub Actions 以外の CI の定義があります：${input.externalCi.join("、")}`);
+  }
+  if (input.skipCi !== null) {
+    uncertain.push(
+      `head のコミットのメッセージに ${input.skipCi} があり、ワークフローが動かないことがあります`,
+    );
+  }
+  const definite = requiredChecks.length > 0 || workflows.length > 0;
+  const verdict: CiVerdict = definite ? "expected" : uncertain.length > 0 ? "unknown" : "none";
+  return { verdict, requiredChecks, workflows, reasons: [...reasons, ...uncertain] };
+}
+
+/** 判定を端末に出す 1 行 */
+export function formatCiExpectation(expectation: CiExpectation): string {
+  const head =
+    expectation.verdict === "expected"
+      ? "CI が来るはずなので、そろって終わるまで待ちます"
+      : expectation.verdict === "none"
+        ? "CI は来ないはずなので、待たずに進みます"
+        : "CI が来るかが分からないので、チェックが現れるまで待ちます（現れないまま時間の上限を過ぎたら人に回します）";
+  return `${head}（根拠：${expectation.reasons.join("。")}）`;
+}
+
+export type CiProgress =
+  | { readonly kind: "done" }
+  | { readonly kind: "wait"; readonly reason: string }
+  | { readonly kind: "fail"; readonly reason: string };
+
+/** pull_request（と pull_request_target）の実行だけを見る。push などで動いた実行は、この PR の CI ではない */
+const PR_EVENTS = new Set(["pull_request", "pull_request_target"]);
+const PASSED_RUN_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
+
+/**
+ * 判定と、いまのチェック・ワークフローの実行から、CI がそろって終わったかを決める。落ちたチェックとブランチ保護は
+ * merge.ts の nextMergeStep が見る。ここは、来るはずのものが現れて終わったかだけを見る
+ */
+export function ciProgress(
+  expectation: CiExpectation,
+  checks: readonly PullRequestCheck[],
+  runs: readonly WorkflowRun[],
+): CiProgress {
+  const prRuns = runs.filter((run) => PR_EVENTS.has(run.event));
+  const failed = prRuns.filter(
+    (run) => run.status === "completed" && !PASSED_RUN_CONCLUSIONS.has(run.conclusion),
+  );
+  if (failed.length > 0) {
+    return {
+      kind: "fail",
+      reason: `GitHub のワークフローが落ちました: ${failed.map((run) => `${run.workflowName}（${run.conclusion}）`).join("、")}`,
+    };
+  }
+  if (expectation.verdict === "none") return { kind: "done" };
+  const names = new Set(checks.map((check) => check.name));
+  const missing = expectation.requiredChecks.filter((name) => !names.has(name));
+  if (missing.length > 0) {
+    return { kind: "wait", reason: `必須チェックが現れるのを待っています: ${missing.join("、")}` };
+  }
+  const notStarted = expectation.workflows.filter(
+    (name) => !prRuns.some((run) => run.workflowName === name),
+  );
+  if (notStarted.length > 0) {
+    return {
+      kind: "wait",
+      reason: `ワークフローの実行が現れるのを待っています: ${notStarted.join("、")}`,
+    };
+  }
+  const running = prRuns.filter((run) => run.status !== "completed");
+  if (running.length > 0) {
+    return {
+      kind: "wait",
+      reason: `ワークフローの実行が終わるのを待っています: ${[...new Set(running.map((run) => run.workflowName))].join("、")}`,
+    };
+  }
+  if (expectation.verdict === "unknown" && checks.length === 0 && prRuns.length === 0) {
+    return {
+      kind: "wait",
+      reason: "CI が来るかが分からないので、チェックが現れるのを待っています",
+    };
+  }
+  return { kind: "done" };
+}

@@ -7,6 +7,7 @@
  * - 本文は標準入力で渡す（コマンドラインの長さの上限とクォートの違いを避ける）
  */
 import { spawnSync } from "node:child_process";
+import type { WorkflowRun } from "./ci-expectation.ts";
 import type { IssueComment, IssueComments, IssueContent, Permission, Writer } from "./trust.ts";
 
 /** 取り込み中の印 */
@@ -655,6 +656,78 @@ export class GitHub {
     };
   }
 
+  /**
+   * ベースブランチの必須チェックの名前（自動マージが CI を待つ材料。ci-expectation.ts）。ブランチ保護
+   * （`gh api repos/<o>/<r>/branches/<b>` の protection.required_status_checks）とルールセット
+   * （`gh api repos/<o>/<r>/rules/branches/<b>` の required_status_checks）を合わせる。どちらも読み取り権限で読める。
+   * 読めなければ GitHubError
+   */
+  requiredStatusChecks(branch: string): string[] {
+    const { owner, name } = this.#repository();
+    const path = `repos/${owner}/${name}`;
+    const ref = branch.split("/").map(encodeURIComponent).join("/");
+    const names: string[] = [];
+    const protection = (
+      this.#jsonOf(
+        this.#gh(["api", `${path}/branches/${ref}`], undefined, false),
+        "gh api branches",
+      ) as {
+        protection?: { required_status_checks?: { contexts?: unknown; checks?: unknown } };
+      }
+    ).protection?.required_status_checks;
+    if (Array.isArray(protection?.contexts)) {
+      names.push(...protection.contexts.filter((c): c is string => typeof c === "string"));
+    }
+    if (Array.isArray(protection?.checks)) {
+      for (const check of protection.checks as Array<{ context?: unknown }>) {
+        if (typeof check?.context === "string") names.push(check.context);
+      }
+    }
+    const rules = this.#jsonArrayOf(
+      this.#gh(["api", `${path}/rules/branches/${ref}?per_page=100`], undefined, false),
+      "gh api rules/branches",
+    );
+    for (const rule of rules as Array<Record<string, unknown>>) {
+      if (rule?.type !== "required_status_checks") continue;
+      const checks = (rule.parameters as { required_status_checks?: unknown } | undefined)
+        ?.required_status_checks;
+      if (!Array.isArray(checks)) continue;
+      for (const check of checks as Array<{ context?: unknown }>) {
+        if (typeof check?.context === "string") names.push(check.context);
+      }
+    }
+    return [...new Set(names)];
+  }
+
+  /** コミットに付いた GitHub Actions のワークフローの実行（`gh run list --commit`。自動マージが CI を待つ） */
+  workflowRuns(commit: string): WorkflowRun[] {
+    const raw = this.#jsonArrayOf(
+      this.#gh([
+        "run",
+        "list",
+        "--commit",
+        commit,
+        "--limit",
+        String(LIST_LIMIT),
+        "--json",
+        "workflowName,event,status,conclusion",
+      ]),
+      "gh run list",
+    );
+    return raw.map((value: unknown) => {
+      const v = (typeof value === "object" && value !== null ? value : {}) as Record<
+        string,
+        unknown
+      >;
+      return {
+        workflowName: String(v.workflowName ?? ""),
+        event: String(v.event ?? ""),
+        status: String(v.status ?? ""),
+        conclusion: String(v.conclusion ?? ""),
+      };
+    });
+  }
+
   /** PR を作った時刻とマージ・閉じた時刻（指標。metrics.ts） */
   pullRequestTimeline(pr: string): PullRequestTimeline {
     const raw = this.#json(
@@ -768,6 +841,18 @@ export class GitHub {
 
   #json(args: readonly string[], shown: string): unknown {
     return this.#jsonOf(this.#gh(args), shown);
+  }
+
+  /** JSON の配列の出力（gh run list・gh api rules/branches）を読む */
+  #jsonArrayOf(stdout: string, shown: string): unknown[] {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(stdout);
+    } catch {
+      throw new GitHubError(`${shown} の出力を JSON として読めません: ${stdout.slice(0, 200)}`);
+    }
+    if (!Array.isArray(raw)) throw new GitHubError(`${shown} の出力が配列ではありません`);
+    return raw;
   }
 
   /** PR を作り、URL を返す。ブランチ（head）は先に push しておく。ラベルは先に作っておく */

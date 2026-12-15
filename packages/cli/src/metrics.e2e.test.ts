@@ -146,7 +146,6 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
     OKLOOM_FAKE_GH_STATE: ghState,
     OKLOOM_CLAUDE: fakeClaude,
     OKLOOM_MERGE_POLL_MS: "20",
-    OKLOOM_MERGE_SETTLE_MS: "0",
     OKLOOM_MERGE_TIMEOUT_MS: "30000",
   };
   const okloom = (args: string[], script?: FakeRun[]) => {

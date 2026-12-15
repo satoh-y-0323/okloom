@@ -104,7 +104,7 @@ const goodBody = (goal: string): string =>
  * 1 つのテスト用の、リモート（bare）・利用者の clone・「ほかの PR」を push する clone。
  * プロジェクトは app（ラベル example:app）と app2（ラベル example:app2）
  */
-function fixture(name: string) {
+function fixture(name: string, seedFiles: Record<string, string> = {}) {
   const dir = join(workDir, name);
   const seed = join(dir, "seed");
   const remote = join(dir, "remote.git");
@@ -117,6 +117,7 @@ function fixture(name: string) {
     "README.md": "# repo\n",
     ...projectFiles("app", "example:app"),
     ...projectFiles("app2", "example:app2"),
+    ...seedFiles,
   });
   git(["add", "-A"], seed);
   git(["commit", "--quiet", "-m", "init"], seed);
@@ -143,7 +144,7 @@ function fixture(name: string) {
     },
     /** side のコミットをリモートの main に push する、作業役の台本のコマンド */
     pushSide: (): string[] => ["git", "-C", side, "push", "--quiet", "origin", "HEAD:main"],
-    gh(issues: FakeGhIssue[], ci?: FakeGhCheck[]): void {
+    gh(issues: FakeGhIssue[], ci?: FakeGhCheck[], extra: Partial<FakeGhState> = {}): void {
       const labels = [
         "okloom",
         "example:app",
@@ -154,7 +155,7 @@ function fixture(name: string) {
       ].map((n) => ({
         name: n,
       }));
-      const state: FakeGhState = { labels, issues, ...(ci === undefined ? {} : { ci }) };
+      const state: FakeGhState = { labels, issues, ...(ci === undefined ? {} : { ci }), ...extra };
       writeFileSync(ghState, JSON.stringify(state));
     },
     state: (): FakeGhState => readGhState(ghState),
@@ -198,6 +199,7 @@ function runArgs(
   runs: FakeRun[],
   script = "claude-script.json",
   extraArgs: readonly string[] = [],
+  extraEnv: Record<string, string> = {},
 ) {
   const scriptPath = join(f.dir, script);
   writeFileSync(scriptPath, JSON.stringify({ runs }));
@@ -215,15 +217,28 @@ function runArgs(
         OKLOOM_CLAUDE: fakeClaude,
         OKLOOM_FAKE_CLAUDE_SCRIPT: scriptPath,
         OKLOOM_MERGE_POLL_MS: "20",
-        OKLOOM_MERGE_SETTLE_MS: "0",
         OKLOOM_MERGE_TIMEOUT_MS: "30000",
+        ...extraEnv,
       },
     },
   };
 }
 
-function runSync(f: Fixture, project: string, runs: FakeRun[], extraArgs: readonly string[] = []) {
-  const { command, args, options } = runArgs(f, project, runs, "claude-script.json", extraArgs);
+function runSync(
+  f: Fixture,
+  project: string,
+  runs: FakeRun[],
+  extraArgs: readonly string[] = [],
+  extraEnv: Record<string, string> = {},
+) {
+  const { command, args, options } = runArgs(
+    f,
+    project,
+    runs,
+    "claude-script.json",
+    extraArgs,
+    extraEnv,
+  );
   return spawnSync(command, args, options);
 }
 
@@ -348,8 +363,11 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
   assert.equal(merge.reason, null);
   assert.equal(merge.mergeCommit, main);
   assert.equal(merge.rounds.length, 1);
+  // CI が来るはずか（M7 #244）：保護もワークフローもないので来ないはず。付いていたチェックは待った
+  assert.equal(merge.rounds[0]?.ci?.verdict, "none");
+  assert.match(result.stdout, /CI は来ないはずなので、待たずに進みます/);
   assert.deepEqual(
-    { ...merge.rounds[0], gate: merge.rounds[0]?.gate?.ok },
+    { ...merge.rounds[0], gate: merge.rounds[0]?.gate?.ok, ci: undefined },
     {
       round: 1,
       base: side,
@@ -357,6 +375,7 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
       gate: true,
       approval: { autoMerge: true, hits: [], changedFiles: 1, changedLines: 2 },
       outcome: "merged",
+      ci: undefined,
     },
   );
   assert.equal(merge.afterMerge?.commit, main);
@@ -373,6 +392,80 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
   // 順番の印は残らない。利用者の作業ツリーは変わらない
   assert.equal(existsSync(join(runsDirOf(f.user), "..", "merge.lock")), false);
   assert.equal(git(["status", "--porcelain"], f.user), "");
+});
+
+test("CI が来るはず：pull_request のワークフローと必須チェックがあれば、チェックが遅れて現れても、現れて終わるまでマージしない（M7 #244）", () => {
+  const f = fixture("ci-expected", {
+    ".github/workflows/ci.yml":
+      "name: CI\non:\n  pull_request:\n  push:\n    branches: [main]\njobs: {}\n",
+    ".github/workflows/release.yml": "name: Release\non:\n  push:\n    tags: ['v*']\njobs: {}\n",
+  });
+  // GitHub がチェックを遅れて登録する：必須チェック build は 1 回目の pr view では無く、ワークフロー CI の
+  // チェック test は 3 回目まで無く、5 回目までは動いている
+  f.gh(
+    [issueOf(1)],
+    [
+      { name: "build", conclusion: "SUCCESS", hiddenViews: 1 },
+      { name: "test", conclusion: "SUCCESS", workflow: "CI", hiddenViews: 3, pendingViews: 5 },
+    ],
+    { rulesetChecks: ["build"] },
+  );
+  const result = runSync(f, "app", [worker("ok"), evaluator]);
+  assert.equal(result.status, 0, result.stderr + result.stdout);
+  const waits = [
+    "CI が来るはずなので、そろって終わるまで待ちます",
+    "必須チェックが現れるのを待っています: build",
+    "ワークフローの実行が現れるのを待っています: CI",
+    "GitHub のチェックを待っています: test",
+    "PR をマージしました",
+  ].map((text) => result.stdout.indexOf(text));
+  assert.ok(
+    waits.every((at, i) => at >= 0 && (i === 0 || at > (waits[i - 1] ?? 0))),
+    result.stdout,
+  );
+
+  // マージしたのは、チェックが現れて終わった後（5 回目より後の pr view の後）
+  const calls = f.calls().map((args) => args.slice(0, 2).join(" "));
+  const mergedAt = calls.indexOf("pr merge");
+  assert.ok(mergedAt > 0);
+  assert.ok(
+    calls.slice(0, mergedAt).filter((call) => call === "pr view").length > 5,
+    calls.join("\n"),
+  );
+  assert.ok(calls.slice(0, mergedAt).includes("run list"));
+
+  // 根拠を実行記録に残す
+  const ci = runOf(f, 1).merge?.rounds[0]?.ci;
+  assert.equal(ci?.verdict, "expected");
+  assert.deepEqual(ci?.requiredChecks, ["build"]);
+  assert.deepEqual(ci?.workflows, ["CI"]);
+  assert.match(
+    ci?.reasons.join("\n") ?? "",
+    /ワークフロー CI（\.github\/workflows\/ci\.yml）が pull_request で動きます/,
+  );
+});
+
+test("CI が来るかが分からない：必須チェックが読めず、チェックが現れないまま上限を過ぎたら、マージせずに人に回す（M7 #244）", () => {
+  const f = fixture("ci-unknown");
+  // GitHub がチェックを登録しないまま（待つものが起きない）。上限は安全のためだけで、短くしても結果は変わらない
+  f.gh([issueOf(1)], [], { branchUnreadable: true });
+  const result = runSync(f, "app", [worker("ok"), evaluator], [], {
+    OKLOOM_MERGE_TIMEOUT_MS: "1000",
+  });
+  assert.match(result.stdout, /CI が来るかが分からないので、チェックが現れるまで待ちます/);
+  assert.match(result.stdout, /HTTP 403/);
+  assert.match(
+    result.stdout,
+    /自動マージをやめ、PR を人に回します: マージできる状態になるのを時間の上限/,
+  );
+  const [pr] = f.state().pullRequests ?? [];
+  assert.equal(pr?.state ?? "OPEN", "OPEN");
+  assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
+  assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));
+  const merge = runOf(f, 1).merge;
+  assert.equal(merge?.status, "needs_review");
+  assert.equal(merge?.rounds[0]?.outcome, "timeout");
+  assert.equal(merge?.rounds[0]?.ci?.verdict, "unknown");
 });
 
 test("既定でないベースブランチ：GitHub が Closes で閉じない Issue を、自動マージの後に Okloom がコメントして閉じる（M2 #62）", () => {
