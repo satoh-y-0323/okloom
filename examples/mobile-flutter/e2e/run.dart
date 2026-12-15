@@ -10,6 +10,8 @@
 //   driver-startup-timeout.txt  Maestro のドライバーの準備が上限に当たって止まったときの、上限と経った時間
 //   device.log          端末の起動の出力（Android。標準エラーは device-stderr.log）
 //   logcat.txt          起動しきってから止めるまでの端末のログ（Android）
+//   diagnosis.txt       落ちたときの端末の状態（Android。プロセス・adb の見え方・各ログの末尾）。
+//                       同じ内容を標準エラーにも出す（一時的な場所で動かす検証ゲートの失敗の文にも残るように）
 //
 // 端末を起動したままにしないのは、検証ゲートがコマンドの終わりと出力の閉じで次へ進み、
 // 残ったプロセスを片付けるため（ルートの docs/decisions.md「M7 #235」）。
@@ -82,6 +84,7 @@ Future<void> main(List<String> args) async {
     stderr.writeln('E2E を動かせませんでした: ${failure.message}');
     code = 1;
   } finally {
+    if (code != 0) await device.diagnose();
     File('${results.path}/server-state.json').writeAsStringSync(
       '${const JsonEncoder.withIndent('  ').convert(server.state())}\n',
     );
@@ -103,6 +106,9 @@ abstract class Device {
   Future<void> start();
   Future<void> install();
   Future<void> stop();
+
+  /// 落ちたときの端末の状態を、証拠と標準エラーに残す（止める前に呼ぶ）
+  Future<void> diagnose();
 }
 
 class AndroidDevice implements Device {
@@ -112,6 +118,7 @@ class AndroidDevice implements Device {
   final avd = Platform.environment['OKLOOM_ANDROID_AVD'] ?? 'okloom-mobile';
   int? _port;
   Process? _emulator;
+  int? _emulatorExit;
   Process? _logcat;
   Future<void>? _logcatDone;
 
@@ -148,8 +155,7 @@ class AndroidDevice implements Device {
       'swiftshader_indirect',
     ], runInShell: Platform.isWindows);
     _emulator = emulator;
-    int? exited;
-    unawaited(emulator.exitCode.then((code) => exited = code));
+    unawaited(emulator.exitCode.then((code) => _emulatorExit = code));
     final log = File('${results.path}/device.log').openWrite();
     unawaited(emulator.stdout.pipe(log));
     // 標準エラーも、落ちたときの原因を調べる証拠に残す
@@ -161,6 +167,7 @@ class AndroidDevice implements Device {
     stdout.writeln('エミュレーター $avd を $id で起動しました。起動しきるのを待ちます');
 
     final booted = await waitFor(() async {
+      final exited = _emulatorExit;
       if (exited != null) {
         throw E2eFailure(
           'エミュレーターが終了コード $exited で終わりました（${results.path}/device.log）',
@@ -273,13 +280,51 @@ class AndroidDevice implements Device {
     }
   }
 
-  /// adb に見えていないエミュレーターのポート（5554 から 5682 の偶数）。同時に動く E2E とぶつかりにくいよう、
-  /// プロセス ID で始める場所をずらす。OKLOOM_ANDROID_EMULATOR_PORT があればそれを使う
+  @override
+  Future<void> diagnose() async {
+    if (_emulator == null) return;
+    final exited = _emulatorExit;
+    final adbDevices = await Process.run('adb', [
+      'devices',
+      '-l',
+    ], runInShell: Platform.isWindows);
+    // adb のサーバーのログ（Linux・macOS は一時ディレクトリの adb.<ユーザー ID>.log）
+    final uid = Platform.isWindows
+        ? ''
+        : '${(await Process.run('id', ['-u'])).stdout}'.trim();
+    final tmp = Platform.environment['TMPDIR'] ?? '/tmp';
+    final text = StringBuffer()
+      ..writeln('--- 落ちたときの端末の状態（$id）---')
+      ..writeln(
+        exited == null
+            ? 'エミュレーターのプロセス: 動いている'
+            : 'エミュレーターのプロセス: 終了コード $exited で終わっていた',
+      )
+      ..writeln('adb devices -l:')
+      ..write(adbDevices.stdout)
+      ..write(adbDevices.stderr);
+    for (final (name, path) in [
+      ('エミュレーターの標準エラー', '${results.path}/device-stderr.log'),
+      ('エミュレーターの出力', '${results.path}/device.log'),
+      ('端末のログ（logcat）', '${results.path}/logcat.txt'),
+      if (uid.isNotEmpty) ('adb のサーバーのログ', '$tmp/adb.$uid.log'),
+    ]) {
+      text.writeln('$name の末尾（$path）:');
+      text.writeln(tail(File(path), 30));
+    }
+    File('${results.path}/diagnosis.txt').writeAsStringSync('$text');
+    stderr.write(text);
+  }
+
+  /// adb に見えていないエミュレーターのポート（5554 から 5584 の偶数）。同時に動く E2E とぶつかりにくいよう、
+  /// プロセス ID で始める場所をずらす。OKLOOM_ANDROID_EMULATOR_PORT があればそれを使う。
+  /// 5584 より上は、エミュレーター自身が「adb のポートが推奨の範囲 [5555,5586] の外で、ADB が正しく
+  /// 動かないことがある」と警告し、CI で途中から adb に端末が見えなくなった（docs/decisions.md「M7 #235」）
   Future<int> _freePort() async {
     final fixed = Platform.environment['OKLOOM_ANDROID_EMULATOR_PORT'];
     if (fixed != null) return int.parse(fixed);
     final devices = await capture('adb', ['devices']);
-    const count = 64;
+    const count = 16;
     for (var i = 0; i < count; i++) {
       final port = 5554 + 2 * ((pid + i) % count);
       if (!devices.contains('emulator-$port')) return port;
@@ -290,6 +335,10 @@ class AndroidDevice implements Device {
 
 class IosDevice implements Device {
   String? _udid;
+
+  // シミュレーターのログは Maestro の記録（maestro/ の logs/）に残る
+  @override
+  Future<void> diagnose() async {}
 
   @override
   String get id => _udid!;
@@ -572,4 +621,17 @@ Future<bool> waitFor(Future<bool> Function() ready) async {
     await Future<void>.delayed(const Duration(seconds: 2));
   }
   return false;
+}
+
+/// ファイルの末尾の行。ないか読めなければ、そのことを返す
+String tail(File file, int lines) {
+  if (!file.existsSync()) return '（ありません）';
+  try {
+    final all = const LineSplitter().convert(
+      utf8.decode(file.readAsBytesSync(), allowMalformed: true),
+    );
+    return all.skip(all.length > lines ? all.length - lines : 0).join('\n');
+  } on FileSystemException catch (error) {
+    return '（読めません: ${error.message}）';
+  }
 }

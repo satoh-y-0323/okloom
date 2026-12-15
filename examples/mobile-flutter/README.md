@@ -60,6 +60,8 @@ Android のエミュレーターから手元のサーバーに届けるには `f
 
 Android の文字の入力（Maestro の `inputText`）は ASCII だけなので、フローの題名は英語にしています。
 
+アプリは最初の画面を描き終えると、題名に印（`first-frame`）を付けます。フローは起動のたびにこの印が出るまで待ってから操作します。描画のシェーダーのコンパイルが遅い端末では、画面の木ができても描けておらず、その間の操作の結果が画面に出ないためです。
+
 証拠は `e2e-results/<OS>/`（git の対象外）に書きます。評価役が変更の証拠として見る想定です。
 
 | 場所 | 中身 |
@@ -71,6 +73,7 @@ Android の文字の入力（Maestro の `inputText`）は ASCII だけなので
 | `e2e-results/android/logcat.txt` | 起動しきってから止めるまでの端末のログ（落ちたときの原因を調べる） |
 | `e2e-results/android/device-stderr.log` | エミュレーターの標準エラー |
 | `e2e-results/<OS>/maestro-output.txt` | Maestro の出力 |
+| `e2e-results/android/diagnosis.txt` | 落ちたときだけ。エミュレーターのプロセスが動いていたか・`adb devices -l`・各ログの末尾（同じ内容を標準エラーにも出す） |
 | `e2e-results/<OS>/driver-startup-timeout.txt` | Maestro のドライバーの準備が上限（`MAESTRO_DRIVER_STARTUP_TIMEOUT`、既定 600000 ミリ秒）に当たって止まったときだけ。上限と経った時間 |
 
 Okloom の設定（`.okloom/config.json`）は、E2E を `e2e.platforms` に OS ごとに書きます。検証ゲートはこの機械で動かせる OS だけを動かし、動かせない OS（Windows と Linux の iOS など）は「未確認」として記録して、合格しても PR を人に回します。

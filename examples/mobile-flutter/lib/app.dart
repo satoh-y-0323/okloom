@@ -1,3 +1,4 @@
+import 'package:flutter/scheduler.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'platform.dart';
@@ -162,11 +163,27 @@ class _TodoHomeState extends State<TodoHome> {
   // 入力中の値は画面の向きを変えても消えないよう、ここで持つ
   final input = TextEditingController();
   String? error;
+  // 最初の画面を描き終えた（ラスタライズまで終わった）か。E2E はこの印（first-frame）が
+  // 出るまで待ってから操作する。描画のシェーダーのコンパイルが遅い端末では、画面の木が
+  // できても描けておらず、その間の状態の変化が画面に出ない
+  bool firstFrame = false;
 
   TodoController get c => widget.controller;
 
   @override
+  void initState() {
+    super.initState();
+    SchedulerBinding.instance.addTimingsCallback(_onTimings);
+  }
+
+  void _onTimings(List<FrameTiming> timings) {
+    SchedulerBinding.instance.removeTimingsCallback(_onTimings);
+    if (mounted) setState(() => firstFrame = true);
+  }
+
+  @override
   void dispose() {
+    SchedulerBinding.instance.removeTimingsCallback(_onTimings);
     input.dispose();
     super.dispose();
   }
@@ -180,7 +197,12 @@ class _TodoHomeState extends State<TodoHome> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('ToDo')),
+      appBar: AppBar(
+        title: Semantics(
+          identifier: firstFrame ? 'first-frame' : null,
+          child: const Text('ToDo'),
+        ),
+      ),
       body: SafeArea(
         child: LayoutBuilder(
           builder: (context, constraints) {

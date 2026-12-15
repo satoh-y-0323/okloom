@@ -13,6 +13,11 @@ name: 通知の権限
     clearState: true
     permissions:
       notifications: deny
+# アプリが最初の画面を描き終えるまで待つ（上限は止まったときに抜け出すためだけのもの）
+- extendedWaitUntil:
+    visible:
+      id: first-frame
+    timeout: 120000
 - tapOn:
     id: reminder
 - runFlow:
@@ -28,6 +33,11 @@ name: 通知の権限
     clearState: true
     permissions:
       notifications: allow
+# アプリが最初の画面を描き終えるまで待つ（上限は止まったときに抜け出すためだけのもの）
+- extendedWaitUntil:
+    visible:
+      id: first-frame
+    timeout: 120000
 - tapOn:
     id: reminder
 - runFlow:

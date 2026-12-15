@@ -8,6 +8,11 @@ name: 画面の回転
       ACTION: reset
 - launchApp:
     clearState: true
+# アプリが最初の画面を描き終えるまで待つ（上限は止まったときに抜け出すためだけのもの）
+- extendedWaitUntil:
+    visible:
+      id: first-frame
+    timeout: 120000
 - tapOn:
     id: new-title
 - inputText: Rotate me
