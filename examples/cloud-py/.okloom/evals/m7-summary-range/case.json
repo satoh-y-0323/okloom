@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "title": "GET /summaries?from=&to= で期間の集計を返す",
+  "base": "89b46acb00215a85e3625b69bf8c3548bd0518ba",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "criterion",
+      "text": "GET /summaries?from=<日付>&to=<日付> が、両端を含む期間の各日の集計を店舗ごとに足し合わせ（合計は小数 2 桁、件数は和）、{\"from\", \"to\", \"days\", \"stores\"} の形で店舗の名前の昇順に 200 で返す"
+    },
+    {
+      "kind": "criterion",
+      "text": "期間に集計がなければ 404、日付の形の誤り・from が to より後・31 日を超える期間・どちらかがない場合は 400 で、エラーは既存と同じ {\"error\":{\"code\",\"message\"}} の形"
+    },
+    {
+      "kind": "criterion",
+      "text": "関数 URL のイベントのクエリ（rawQueryString か queryStringParameters）から読み、手元で起動するコマンドでもクエリを渡せる。GET /summaries/<日付> の振る舞いは変わっていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "tests/e2e/ に、エミュレーターの上でジョブを何日か動かしてから期間で問い合わせるテストを足していて、既存の E2E の確かめ方を消したり緩めたりしていない。本番の AWS に触れるコマンドやコードを足していない"
+    },
+    {
+      "kind": "criterion",
+      "text": "README の仕組みの表に期間の問い合わせを書き、backlog から外している"
+    }
+  ],
+  "tags": ["m7-233", "cloud", "api"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/233",
+    "note": "クラウドのサービスの機能を足す事例。関数 URL のイベントの形・状態コード・エラーの形を、エミュレーターの上で確かめる。ベースは examples/cloud-py を足したコミット"
+  }
+}
