@@ -63,6 +63,23 @@ export const test = base.extend<Fixtures>({
         .tracing.start({ screenshots: true, snapshots: true, title: testInfo.title });
       const window = await app.firstWindow();
       await window.waitForLoadState("domcontentloaded");
+      // ウィンドウが表示された（最初の描画が済んだ ready-to-show の後に出す）ことを、main プロセスの出来事で待つ。
+      // 描画の前に撮ると、画面のない Linux（xvfb）でスクリーンショットが撮れない
+      await app.evaluate(
+        ({ BrowserWindow }) =>
+          new Promise<void>((resolve) => {
+            const shown = BrowserWindow.getAllWindows()[0];
+            if (shown === undefined || shown.isVisible()) resolve();
+            else shown.once("show", () => resolve());
+          }),
+      );
+      // 表示の後の画面が、合成されて 1 枚の絵になったことを待つ（次の描画のフレームが 2 回来る）
+      await window.evaluate(
+        () =>
+          new Promise<void>((resolve) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+          ),
+      );
       const index = opened.length + 1;
       let closed = false;
       const launched: Launched = {

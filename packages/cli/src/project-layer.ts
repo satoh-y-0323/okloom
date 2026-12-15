@@ -149,7 +149,7 @@ export const DESKTOP_PERSPECTIVES: readonly Perspective[] = [
   {
     target: "起動",
     check:
-      "ビルドした本物のアプリを、テストの道具（Electron なら Playwright の _electron.launch、Tauri なら WebDriver など）で起動し、最初のウィンドウが出て画面を読み込むまで待ってから操作する。テストが落ちてもアプリは必ず閉じる",
+      "ビルドした本物のアプリを、テストの道具（Electron なら Playwright の _electron.launch、Tauri なら WebDriver など）で起動し、最初のウィンドウが表示されて最初の描画が済むまで（Electron なら ready-to-show の後の表示と、描画のフレーム）、時間ではなく出来事で待ってから操作する。描画の前のスクリーンショットは、画面のない環境で撮れない。テストが落ちてもアプリは必ず閉じる",
   },
   {
     target: "データの置き場所",

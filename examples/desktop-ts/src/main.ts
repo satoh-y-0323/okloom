@@ -130,6 +130,8 @@ function createWindow(): void {
     width: 900,
     height: 600,
     title: "メモ帳",
+    // 最初の描画が済んでから出す（描かれていない白いウィンドウを見せない）
+    show: false,
     webPreferences: {
       preload: join(root, "dist", "preload.cjs"),
       contextIsolation: true,
@@ -137,6 +139,7 @@ function createWindow(): void {
       nodeIntegration: false,
     },
   });
+  window.once("ready-to-show", () => window.show());
   void window.loadFile(join(root, "static", "index.html"));
 }
 
