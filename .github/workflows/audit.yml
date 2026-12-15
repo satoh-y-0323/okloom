@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        dir: [".", "examples/web-ts", "examples/api-ts"]
+        dir: [".", "examples/web-ts", "examples/api-ts", "examples/desktop-ts"]
     defaults:
       run:
         working-directory: ${{ matrix.dir }}

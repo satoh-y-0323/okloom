@@ -212,6 +212,28 @@ describe("サンプルアプリの記録の対象と入力", () => {
     assert.ok(cases[1]?.evidence.some((e) => e.file === "e2e/tasks.spec.ts"));
   });
 
+  test("desktop-ts はデスクトップアプリなので、記録の対象にしない（M7 #234）", () => {
+    const { view, project } = projectOf("desktop-ts");
+    assert.deepEqual(detectTarget(view, project), {
+      ok: false,
+      reason:
+        "デスクトップアプリ（electron）は、現在の動作の記録の対象にしません（画面の記録の差分は扱いません）",
+    });
+  });
+
+  test("デスクトップの印があれば、CLI の入口があっても対象にしない（起動すると画面が開く）", () => {
+    const files: Record<string, string> = {
+      "pyproject.toml":
+        '[project]\nname = "x"\ndependencies = ["PySide6"]\n[project.scripts]\nx = "x:main"\n',
+    };
+    const view = { files: Object.keys(files), read: (f: string) => files[f] ?? null };
+    const project = detectStacks(view).projects[0];
+    assert.ok(project !== undefined);
+    const detected = detectTarget(view, project);
+    assert.equal(detected.ok, false);
+    assert.match(detected.ok ? "" : detected.reason, /デスクトップアプリ（qt）/);
+  });
+
   test("入口もサーバーもなければ、理由を返す", () => {
     const view = { files: ["package.json"], read: () => '{"name":"x"}' };
     const project = detectStacks(view).projects[0];

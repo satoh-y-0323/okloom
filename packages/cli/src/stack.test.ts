@@ -50,6 +50,7 @@ const project: Project = {
   ],
   databases: [],
   cloud: [],
+  desktop: [],
   workspaces: [],
   unsupported: [],
 };

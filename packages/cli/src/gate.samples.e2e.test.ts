@@ -1,14 +1,15 @@
 /**
- * ビルドした検証ゲート（dist/gate.js）を、本物のサンプルアプリ 4 つ（examples/web-ts・examples/cli-py・examples/api-ts・examples/cloud-py）に
+ * ビルドした検証ゲート（dist/gate.js）を、本物のサンプルアプリ 5 つ（examples/web-ts・examples/cli-py・examples/api-ts・examples/cloud-py・
+ * examples/desktop-ts）に
  * かけて、通る場合と落ちる場合（check の失敗、E2E の失敗、証拠がない、保護されたパスの変更、時間切れ）を
  * 確かめる。障害の Issue の再現テスト（decisions.md「M6 #200」）は、ベースに障害を仕込み、作業役の修正と再現テストを
  * その上にコミットして確かめる。
  *
  * 依存のインストールと本物の check・E2E を毎回動かすので時間がかかり、Node だけでなく Playwright の
- * Chromium や uv・Python が要る。そのため環境変数 OKLOOM_GATE_SAMPLES にサンプルの名前（カンマ区切り）が
+ * Chromium や uv・Python・Electron（画面のない Linux では xvfb-run の中で動かす）が要る。そのため環境変数 OKLOOM_GATE_SAMPLES にサンプルの名前（カンマ区切り）が
  * あるときだけ動かす。CI ではサンプルのジョブ（ci.yml）で動かす。
  *
- *   OKLOOM_GATE_SAMPLES=web-ts,cli-py,api-ts,cloud-py node --test packages/cli/src/gate.samples.e2e.test.ts
+ *   OKLOOM_GATE_SAMPLES=web-ts,cli-py,api-ts,cloud-py,desktop-ts node --test packages/cli/src/gate.samples.e2e.test.ts
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -70,6 +71,8 @@ type Sample = {
   readonly httpEvidence?: boolean;
   /** E2E が処理の後のエミュレーターの状態（JSON）を証拠に残すか（M7 #233） */
   readonly stateEvidence?: boolean;
+  /** E2E がスクリーンショットと操作の記録（Playwright のトレース）を証拠に残すか（M7 #234） */
+  readonly screenEvidence?: boolean;
   /** ベースで、証拠の置き場所をどこにも出力されない場所に変える（証拠がない場合） */
   readonly configFile: string;
   /** 型や lint で落ちる変更 */
@@ -281,6 +284,49 @@ def test_store_name_is_trimmed() -> None:
       failsAt: "check",
     },
   },
+  {
+    // デスクトップアプリ（M7 #234）。E2E は Playwright で本物の Electron のアプリを起動して画面を操作する
+    name: "desktop-ts",
+    screenEvidence: true,
+    configFile: ".okloom/config.json",
+    breakCheck: appendTo("src/notes.ts", 'export const broken: number = "x";\n'),
+    // 保存の後の知らせを変える。単体テストは画面を見ない
+    breakE2e: replaceIn("src/renderer.ts", 'show("保存しました")', 'show("保存済み")'),
+    // ウィンドウを開かないアプリにする。最後のウィンドウが閉じることもないので、終わらない
+    hangE2e: replaceIn("src/main.ts", "  createWindow();\n", ""),
+    touchProtected: appendTo("e2e/notes.spec.ts", "// 期待値を緩める\n"),
+    // 削除した後も、消したメモが編集欄に残る障害。既存の E2E は削除の後の一覧だけを見ている
+    incident: {
+      plantBug: replaceIn(
+        "src/renderer.ts",
+        "  await api.remove(currentId);\n  select(null);\n",
+        "  await api.remove(currentId);\n",
+      ),
+      fix: replaceIn(
+        "src/renderer.ts",
+        "  await api.remove(currentId);\n",
+        "  await api.remove(currentId);\n  select(null);\n",
+      ),
+      reproTest: writeTo(
+        "e2e/delete.spec.ts",
+        `import { expect, test } from "./app.ts";
+
+// 障害の再現：削除したメモが編集欄に残る
+test("削除すると、編集欄が空になる", { tag: "@delete" }, async ({ launch }) => {
+  const { window } = await launch();
+  await window.getByLabel("タイトル").fill("消すメモ");
+  await window.getByRole("button", { name: "保存", exact: true }).click();
+  await expect(window.getByRole("status")).toHaveText("保存しました");
+  await window.getByRole("button", { name: "削除" }).click();
+  await expect(window.getByRole("status")).toHaveText("削除しました");
+  await expect(window.getByLabel("タイトル")).toHaveValue("");
+});
+`,
+      ),
+      testPath: "examples/desktop-ts/e2e/delete.spec.ts",
+      failsAt: "e2e",
+    },
+  },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), "okloom-gate-samples-"));
@@ -381,6 +427,20 @@ for (const sample of SAMPLES) {
         );
         assert.ok((http[0]?.http?.requests ?? 0) > 0);
         assert.ok(Object.keys(http[0]?.http?.statuses ?? {}).length > 1);
+      }
+      if (sample.screenEvidence === true) {
+        // 操作の区切りごとのスクリーンショットは画像（PR に添えられる）、操作の記録はトレース
+        const shots = result.evidence.filter((file) => file.kind === "image");
+        assert.ok(
+          shots.length > 0 && shots.every((f) => f.path.startsWith("e2e-results/screenshots/")),
+          result.evidence.map((file) => file.path).join(", "),
+        );
+        assert.ok(
+          result.evidence.some(
+            (file) => file.path.startsWith("e2e-results/traces/") && file.path.endsWith(".zip"),
+          ),
+          result.evidence.map((file) => file.path).join(", "),
+        );
       }
       if (sample.stateEvidence === true) {
         // 処理の後のエミュレーターの状態を、テストごとの JSON で残す

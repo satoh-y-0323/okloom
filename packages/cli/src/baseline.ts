@@ -235,6 +235,13 @@ export type Detected = { readonly target: Target; readonly names: readonly strin
  * `[project.scripts]`（`[tool.poetry.scripts]`）があれば CLI。どちらでもなければ理由を返す。
  */
 export function detectTarget(view: RepoView, project: Project): Result<Detected> {
+  // デスクトップアプリ（M7 #234）は対象にしない。起動すると画面が開き、CLI の入口があっても終わらないことがある
+  if (project.desktop.length > 0) {
+    return {
+      ok: false,
+      reason: `デスクトップアプリ（${project.desktop.map((d) => d.name).join("・")}）は、現在の動作の記録の対象にしません（画面の記録の差分は扱いません）`,
+    };
+  }
   const prefix = project.path === "." ? "" : `${project.path}/`;
   const node = project.stacks.find((s) => s.ecosystem === "node");
   const python = project.stacks.find((s) => s.ecosystem === "python");

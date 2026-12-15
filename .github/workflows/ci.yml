@@ -107,6 +107,56 @@ jobs:
           npm run build
           node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
 
+  # デスクトップアプリのサンプル（docs/decisions.md「M7 #234」）。E2E は Playwright で本物の Electron のアプリを
+  # 起動して画面を操作し、スクリーンショットと操作の記録を残す。画面の扱いが OS ごとに違うので 3 つの OS で回す。
+  # Linux は仮想の画面（xvfb-run）の中で動かす。Windows と macOS のランナーには画面のあるセッションがある
+  example-desktop-ts:
+    name: examples/desktop-ts (check, E2E, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        working-directory: examples/desktop-ts
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.x"
+          check-latest: true
+      # Ubuntu 24.04 以降は AppArmor が非特権のユーザー名前空間を止め、Electron の sandbox が起動できないので緩める。
+      # 仮想の画面の xvfb も入れる
+      - name: allow the Electron sandbox and install xvfb (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+      - run: npm ci
+      - run: npm run e2e:install
+      - run: npm run check
+      - name: npm run e2e
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then xvfb-run -a npm run e2e; else npm run e2e; fi
+      # 検証ゲートがスクリーンショットと操作の記録を証拠に集めることと、init がコマンド・デスクトップの観点を作り、
+      # 差分テストの対象にしないことを確かめる。Ubuntu だけで回す（ほかのサンプルと同じ）
+      - name: gate and init (packages/cli/src/gate.samples.e2e.test.ts, init.samples.e2e.test.ts)
+        if: runner.os == 'Linux'
+        working-directory: .
+        env:
+          OKLOOM_GATE_SAMPLES: desktop-ts
+          OKLOOM_INIT_SAMPLES: desktop-ts
+        run: |
+          npm ci
+          npm run build
+          xvfb-run -a node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
+
   # 評価セットの伸びしろを作るための、いまの 2 つより大きなサンプル（docs/decisions.md「M5 #176」）。
   # check と E2E だけを回す（ゲートと init の E2E は web-ts と cli-py で確かめている）
   example-shelf-py:

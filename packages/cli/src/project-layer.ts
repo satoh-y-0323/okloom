@@ -141,6 +141,53 @@ export const CLOUD_PERSPECTIVES: readonly Perspective[] = [
   },
 ];
 
+/**
+ * デスクトップアプリの E2E の汎用の観点（architecture.md 9 章「E2E の種類ごとの観点」。M7 #234）。
+ * verify の種類に desktop が入るとき、SKILL.md に決定論で書く。アプリに固有の観点は claude の下書き
+ */
+export const DESKTOP_PERSPECTIVES: readonly Perspective[] = [
+  {
+    target: "起動",
+    check:
+      "ビルドした本物のアプリを、テストの道具（Electron なら Playwright の _electron.launch、Tauri なら WebDriver など）で起動し、最初のウィンドウが出て画面を読み込むまで待ってから操作する。テストが落ちてもアプリは必ず閉じる",
+  },
+  {
+    target: "データの置き場所",
+    check:
+      "アプリのデータ・設定・キャッシュの置き場所（Electron の userData など）を、テストごとの一時ディレクトリに向ける。利用者のデータや設定、ほかのアプリには触れない",
+  },
+  {
+    target: "画面の操作",
+    check:
+      "利用者と同じように、ボタン・入力欄・一覧・メニューを操作し、表示と状態（保存先のファイルの中身など）を確かめる。キーボードのショートカットも押して確かめる。誤った入力ではエラーが出て、状態が変わらない",
+  },
+  {
+    target: "ファイルの入出力",
+    check:
+      "書き出したファイルの中身（文字コード・改行・バイト列）と、読み込んだ結果を確かめる。読めないファイル（文字コードの違い・大きすぎる・壊れた形）は断る。OS のファイルのダイアログは画面の操作では動かせないので、テストで差し替えて選んだパスを返し、ダイアログに渡したもの（既定のファイル名など）も確かめる",
+  },
+  {
+    target: "OS ごとの違い",
+    check:
+      "Windows・Linux・macOS で動かす。ショートカットの修飾キー（macOS は Command、ほかは Ctrl）・メニューの形（macOS はアプリの名前のメニューが先頭）・パスの区切りとファイル名に使えない文字・改行を、OS に頼らず決まった結果になるように確かめる",
+  },
+  {
+    target: "終了と再起動",
+    check:
+      "終了して同じデータで起動し直しても、保存した状態が残る。終了の後にアプリのプロセスが残らない",
+  },
+  {
+    target: "画面のない環境",
+    check:
+      "CI などの画面のない Linux では、仮想の画面（xvfb-run）の中で動かす。画面を隠す特別なオプションは使わず、本物と同じ見え方で動かす",
+  },
+  {
+    target: "証拠",
+    check:
+      "操作の区切りごとのスクリーンショット（PNG）と、操作と画面の記録（Playwright のトレースなど）と、テストの結果（JUnit XML など）を証拠の置き場所に残す。秘密の値は写さない",
+  },
+];
+
 /** API のフレームワーク（依存の名前は stack-detect.ts の表の名前） */
 const API_FRAMEWORKS = new Set([
   "express",
@@ -713,6 +760,16 @@ export function renderVerifySkill(
           "",
         ]
       : []),
+    ...(draft.verify.kinds.includes("desktop")
+      ? [
+          "## デスクトップアプリで確かめること",
+          "",
+          "どのデスクトップアプリにも当てはまる観点（Okloom が決まった文で書く）。上の観点と重なるものは、上を優先する。",
+          "",
+          ...DESKTOP_PERSPECTIVES.map((p) => `- **${p.target}**：${p.check}`),
+          "",
+        ]
+      : []),
   ];
   return lines.join("\n");
 }
@@ -767,6 +824,14 @@ function materialsSummary(materials: ProjectMaterials): string {
   if (cloud.length > 0) {
     lines.push(
       `クラウドの印: ${cloud.map((c) => `${c.name}（${c.evidence.map((e) => e.file).join("・")}）`).join("、")}（verify.kinds に cloud を入れるかは、実装を読んで決める。E2E は手元のエミュレーターで動かし、本番には触れない）`,
+      "",
+    );
+  }
+  // デスクトップの印（M7 #234）。種類を決めるのは claude の下書きで、これはその材料
+  const desktop = materials.project.desktop;
+  if (desktop.length > 0) {
+    lines.push(
+      `デスクトップの印: ${desktop.map((d) => `${d.name}（${[...new Set(d.evidence.map((e) => e.file))].join("・")}）`).join("、")}（verify.kinds に desktop を入れるかは、実装を読んで決める。画面のない Linux では xvfb-run の中で動かす）`,
       "",
     );
   }

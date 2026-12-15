@@ -1,9 +1,9 @@
 /**
  * ビルドした CLI の `okloom init`・`--confirm`・`--commands --run` を、本物のサンプルアプリ（examples/web-ts・
- * examples/cli-py・examples/api-ts・examples/cloud-py）を写した git のリポジトリにかけ、一時的な worktree で本物の setup・check・E2E を動かした結果の
+ * examples/cli-py・examples/api-ts・examples/cloud-py・examples/desktop-ts）を写した git のリポジトリにかけ、一時的な worktree で本物の setup・check・E2E を動かした結果の
  * 設定の案が、手で書いた `.okloom/config.json` の setup・check・e2e（証拠と E2E のテストの置き場所を含む）・protectedPaths と同じになる
  * ことを確かめる。続けて `--baseline --run` で現在の動作を記録し、`okloom baseline` が同じコードでは通り、
- * 振る舞いを変えると落ちることを確かめる（M3 #92）。最後に `--project-layer --run`（偽の claude と偽の gh）で
+ * 振る舞いを変えると落ちることを確かめる（M3 #92。デスクトップアプリは記録の対象にしないので、記録しないことを確かめる。M7 #234）。最後に `--project-layer --run`（偽の claude と偽の gh）で
  * プロジェクト層の PR を作り、PR の中身で本物の setup・整形・check が通ること（web-ts は Biome が `.okloom/` の
  * JSON も整形の対象にする）を確かめる（M3 #104）。手で書いた設定はリポジトリに写さず、準備されていない状態から
  * 始める。
@@ -12,11 +12,19 @@
  * そのため環境変数 OKLOOM_INIT_SAMPLES にサンプルの名前（カンマ区切り）があるときだけ動かす。CI ではサンプルの
  * ジョブ（ci.yml）で動かす。
  *
- *   OKLOOM_INIT_SAMPLES=web-ts,cli-py,api-ts,cloud-py node --test packages/cli/src/init.samples.e2e.test.ts
+ *   OKLOOM_INIT_SAMPLES=web-ts,cli-py,api-ts,cloud-py,desktop-ts node --test packages/cli/src/init.samples.e2e.test.ts
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -97,6 +105,13 @@ const SAMPLE_DRAFTS: Readonly<Record<string, { kind: string; map: [string, strin
       ["e2e/", "本物のサーバーにリクエストを送る E2E"],
     ],
   },
+  "desktop-ts": {
+    kind: "desktop",
+    map: [
+      ["src/", "main プロセス・preload・画面"],
+      ["e2e/", "Playwright で本物のアプリを動かす E2E"],
+    ],
+  },
   "cloud-py": {
     kind: "cloud",
     map: [
@@ -135,7 +150,7 @@ const SAMPLE_CHANGES: Readonly<Record<string, readonly [string, string, string]>
   ],
 };
 
-for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py"]) {
+for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py", "desktop-ts"]) {
   test(`examples/${name}：本物のコマンドを動かした設定の案が、手で書いた設定と同じになる`, {
     skip: selected.includes(name) ? false : "OKLOOM_INIT_SAMPLES にない",
     timeout: 20 * 60_000,
@@ -206,42 +221,54 @@ for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py"]) {
     // 現在の動作を記録し（M3 #92）、同じコードでは通り、振る舞いを変えると落ちることを確かめる
     const recorded = okloom(["--root", repo, "--baseline", "--run", "--runs", "2"], workDir);
     assert.equal(recorded.code, 0, recorded.detail);
-    const baseline: BaselineFile = JSON.parse(
-      readFileSync(join(repo, ".okloom", "baseline.json"), "utf8"),
-    );
-    assert.deepEqual(
-      baseline.cases.map((c) => c.id).sort(),
-      [...(SAMPLE_CASES[name] ?? [])].sort(),
-    );
-    assert.deepEqual(baseline.excluded, []);
-    assert.ok(baseline.cases.every((c) => c.reason !== "" && c.expected !== null));
+    const desktop = name === "desktop-ts";
     const updated: ReadinessFile = JSON.parse(
       readFileSync(join(repo, ".okloom", "readiness.json"), "utf8"),
     );
-    assert.deepEqual(updated.projects[0]?.config.check.commands, [
-      ...hand.check.commands,
-      "okloom baseline",
-    ]);
-    // 記録は一時的な worktree で作ったので、手元で照らし合わせるには依存を入れる
-    for (const command of hand.setup) {
-      const setup = spawnSync(command, { cwd: repo, shell: true, encoding: "utf8", env });
-      assert.equal(setup.status, 0, `${command}: ${setup.stdout}\n${setup.stderr}`);
+    if (desktop) {
+      // デスクトップアプリは記録の対象にしない（M7 #234）。記録も、check の okloom baseline も足さない
+      assert.match(
+        recorded.stdout,
+        /記録しない: デスクトップアプリ（electron）は、現在の動作の記録の対象にしません/,
+        recorded.detail,
+      );
+      assert.equal(existsSync(join(repo, ".okloom", "baseline.json")), false);
+      assert.deepEqual(updated.projects[0]?.config.check.commands, hand.check.commands);
+    } else {
+      const baseline: BaselineFile = JSON.parse(
+        readFileSync(join(repo, ".okloom", "baseline.json"), "utf8"),
+      );
+      assert.deepEqual(
+        baseline.cases.map((c) => c.id).sort(),
+        [...(SAMPLE_CASES[name] ?? [])].sort(),
+      );
+      assert.deepEqual(baseline.excluded, []);
+      assert.ok(baseline.cases.every((c) => c.reason !== "" && c.expected !== null));
+      assert.deepEqual(updated.projects[0]?.config.check.commands, [
+        ...hand.check.commands,
+        "okloom baseline",
+      ]);
+      // 記録は一時的な worktree で作ったので、手元で照らし合わせるには依存を入れる
+      for (const command of hand.setup) {
+        const setup = spawnSync(command, { cwd: repo, shell: true, encoding: "utf8", env });
+        assert.equal(setup.status, 0, `${command}: ${setup.stdout}\n${setup.stderr}`);
+      }
+      const verify = () =>
+        runCli(["baseline", "--project", repo], {
+          cwd: workDir,
+          env,
+        });
+      const same = verify();
+      assert.equal(same.status, 0, same.detail);
+      const [file, from, to] = SAMPLE_CHANGES[name] as [string, string, string];
+      const original = readFileSync(join(repo, file), "utf8");
+      assert.ok(original.includes(from));
+      writeFileSync(join(repo, file), original.replace(from, to));
+      const changed = verify();
+      assert.equal(changed.status, 1, changed.detail);
+      assert.match(changed.stdout, /記録（\.okloom\/baseline\.json）と違います/, changed.detail);
+      writeFileSync(join(repo, file), original);
     }
-    const verify = () =>
-      runCli(["baseline", "--project", repo], {
-        cwd: workDir,
-        env,
-      });
-    const same = verify();
-    assert.equal(same.status, 0, same.detail);
-    const [file, from, to] = SAMPLE_CHANGES[name] as [string, string, string];
-    const original = readFileSync(join(repo, file), "utf8");
-    assert.ok(original.includes(from));
-    writeFileSync(join(repo, file), original.replace(from, to));
-    const changed = verify();
-    assert.equal(changed.status, 1, changed.detail);
-    assert.match(changed.stdout, /記録（\.okloom\/baseline\.json）と違います/, changed.detail);
-    writeFileSync(join(repo, file), original);
 
     // プロジェクト層の PR を作り、PR の中身で本物の setup・整形・check が通ることを確かめる（M3 #104）
     const origin = join(workDir, `${name}-origin.git`);
@@ -278,7 +305,14 @@ for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py"]) {
     const [pr] = (JSON.parse(readFileSync(ghState, "utf8")) as FakeGhState).pullRequests ?? [];
     assert.ok(pr !== undefined);
     assert.match(pr.body, /#### プロジェクト `\.`：通る/, pr.body);
-    assert.match(pr.body, /\| check \| `okloom baseline` \| 通る \|/);
+    if (desktop) assert.doesNotMatch(pr.body, /`okloom baseline`/);
+    else assert.match(pr.body, /\| check \| `okloom baseline` \| 通る \|/);
+    if (desktop) {
+      // verify の種類がデスクトップなら、デスクトップの汎用の観点を決まった文で書く（M7 #234）
+      const skill = git(["show", `${pr.head}:.claude/skills/verify/SKILL.md`], origin);
+      assert.match(skill, /## デスクトップアプリで確かめること/);
+      assert.match(skill, /\*\*画面のない環境\*\*/);
+    }
     if (name === "api-ts") {
       // verify の種類が API なら、API の汎用の観点を決まった文で書く（M7 #232）
       const skill = git(["show", `${pr.head}:.claude/skills/verify/SKILL.md`], origin);

@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "title": "CRLF のテキストファイルを読み込むと本文に CR が残るのを直す",
+  "base": "0bacc4b1a9f48f8b468bb59fe445e48de3a1e268",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "criterion",
+      "text": "改行が CRLF（Windows のメモ帳の既定）や CR だけのテキストファイルを読み込むと、本文の改行が LF にそろい、CR が残らない。LF のファイルは今までどおり"
+    },
+    {
+      "kind": "criterion",
+      "text": "読み込んだメモを書き出すと、改行が LF だけのファイルになる（CRLF と LF が混ざらない）。UTF-8 の BOM は本文に入らない"
+    },
+    {
+      "kind": "criterion",
+      "text": "UTF-8 でないファイル・大きすぎるファイルを断る振る舞いと、エラーの文は変わっていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "単体テストと、e2e/ に本物のアプリで CRLF のファイルを読み込んで本文と保存先のファイルを確かめるテストを足していて、既存の E2E の確かめ方を消したり緩めたりしていない"
+    }
+  ],
+  "tags": ["m7-234", "desktop"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/234",
+    "note": "デスクトップアプリの OS ごとの違い（改行）の不具合を直す事例。ファイルの入出力をダイアログを差し替えた E2E で確かめる。ベースは examples/desktop-ts を足したコミット"
+  }
+}

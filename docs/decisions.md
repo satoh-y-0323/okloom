@@ -1387,6 +1387,24 @@ M6 #200 で足した設定の `tests`（障害の Issue の再現テストを見
 | 事例のベースとマージの仕方 | 評価セットの事例 2 件（ジョブの機能追加・サービスの機能追加）のベースは、このブランチのサンプルを足したコミット。PR は merge commit でマージする（M5 #176・M7 #232 と同じ） | squash や rebase でマージすると、ベースのコミットが main の履歴から消え、採点で取り出せなくなる |
 | CI でのエミュレーター | moto は `uv sync` で入る Python の依存なので、Docker もサービスコンテナも使わない。ジョブは Ubuntu（ほかのサンプルと同じ）。Windows・Linux・macOS は手で確かめる | ほかのサンプルと同じ形で回せる |
 
+## 2026-12-15（M7 #234 アプリの種類：デスクトップ）
+
+決めることは、推奨の案を利用者に示して決めた（すべて推奨のとおり）。E2E の種類の一覧（`project-layer.ts` の `E2E_KINDS`）は desktop を前から持っていたので、足りなかったのは、デスクトップの印・観点・それを確かめるサンプルと、画面のない CI での動かし方。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 対象のフレームワーク（この Issue で決めること） | Electron を Playwright（`_electron.launch`）で動かす。検出は Tauri・Neutralino・NW.js・Wails・Flutter（デスクトップ）・Python の GUI（Qt・wxPython・Toga・Kivy・Flet・Tkinter・pywebview）も「デスクトップの印」として見分け、観点は共通にする（ほかの案は、Tauri か、両方のサンプル） | Web の E2E（Playwright）と同じ道具・書き方で、npm の依存だけで 3 つの OS で動く。Tauri は Rust のツールチェーンが要り、WebDriver の tauri-driver が macOS で動かない |
+| 画面のない CI での動かし方（この Issue で決めること） | Linux は仮想の画面の `xvfb-run -a` でテストのコマンドごと包む。GitHub の Windows・macOS のランナーには画面のあるセッションがあるので、そのまま動かす。アプリに画面を隠す特別なオプションや offscreen の描画は足さない（ほかの案は、隠したウィンドウや offscreen の描画で動かす） | 本物と同じ見え方で動かせる。アプリの作りを E2E のために変えずに済む |
+| 3 つの OS | サンプルの check と E2E の CI のジョブを Ubuntu・Windows・macOS の matrix で回す。`gate.samples`・`init.samples` の E2E は Ubuntu だけ（ほかのサンプルと同じ）。Ubuntu 24.04 以降は AppArmor が Electron の sandbox を止めるので、CI のジョブで `kernel.apparmor_restrict_unprivileged_userns=0` にする（アプリの sandbox は外さない）（ほかの案は、Ubuntu だけで回し、ほかは手で確かめる） | デスクトップは画面とキーボードの扱いが OS ごとに違い、そこが E2E の観点そのものなので、CI で毎回確かめる |
+| 手元で動かすときのウィンドウ | テストごとにアプリを起動し、テストが落ちても必ず閉じて、終了の後にプロセスが残っていないことを確かめる。ウィンドウはテストの間（数秒）だけ出る。データと設定の置き場所（Electron の `userData`）はテストごとの一時ディレクトリにする | 利用者の画面にウィンドウを残さず、利用者のデータやほかのアプリに触れない |
+| 証拠 | 新しい種類は足さない。サンプルの E2E は、操作の区切りごとのスクリーンショット（`e2e-results/screenshots/*.png`。検証ゲートは前から画像として PR に添える）と、操作と画面の記録（Playwright のトレース `e2e-results/traces/*.zip`。`npx playwright show-trace` で開ける）と JUnit XML を書く。ファイル名はテストのタグから作る（テストの題名は長く、Windows のパスの長さの上限に当たりうる）（ほかの案は、動画も残す） | スクリーンショットは今の仕組みのまま PR で見られる。トレースは操作の順番と各時点の画面を後から追える。動画は重い |
+| サンプルと依存 | 新しく `examples/desktop-ts/`（Electron のメモ帳。一覧と編集・保存、テキストファイルへの書き出しと読み込み、メニューとショートカット）。依存は開発用の `electron`（45.6.1）・`@playwright/test`・`typescript`・`@biomejs/biome`・`@types/node`。バンドラーは使わず `tsc` でビルドする。版は公開から 7 日を過ぎたもの | web-ts と同じ道具に electron を足すだけで済む |
+| 事例のベースとマージの仕方 | 評価セットの事例 2 件（検索の機能の追加・CRLF のファイルの読み込みの不具合の修正）のベースは、このブランチのサンプルを足したコミット。PR は merge commit でマージする（M5 #176・M7 #232・#233 と同じ） | squash や rebase でマージすると、ベースのコミットが main の履歴から消え、採点で取り出せなくなる |
+| 検出（`stack-detect.ts`） | スタックの検出（`.okloom/stack.json`）のプロジェクトに `desktop`（デスクトップの印）を足す。依存と、プロジェクトの下のファイル（Electron Forge の `forge.config.*`・`electron-builder.*`・Tauri の `src-tauri/tauri.conf.json`・`neutralino.config.json`・`wails.json`・Flutter の `pubspec.yaml` とデスクトップの OS のディレクトリ）から根拠付きで見つける。前の版の stack.json にはないので、読むときはないものを空とみなす | API・クラウドの印と同じく、種類を最後に決めるのは claude の下書きと人で、検出はその材料にとどめる |
+| verify スキルの観点 | verify の種類にデスクトップが入るとき、汎用の観点（起動・データの置き場所・画面の操作・ファイルの入出力・OS ごとの違い・終了と再起動・画面のない環境・証拠。`DESKTOP_PERSPECTIVES`）を SKILL.md の「デスクトップアプリで確かめること」に決まった文で書く | API・クラウドと同じく、汎用の観点は決定論で毎回同じにする |
+| 差分テスト | デスクトップの印のあるプロジェクトは、現在の動作の記録（`okloom baseline`）の対象にしない。CLI の入口があっても対象にしない。画面の記録の差分は `docs/roadmap.md` の候補に残す | 起動すると画面が開き、CLI の入口から起動しても終わらないことがある。画面の記録の差分は、OS やフォントで変わる部分の正規化の設計が要る |
+| コマンドの発見 | ほかの script を呼んだうえで自分でも動かす script（`npm run build && playwright test` など）は、呼ぶ部分を除いた残りでも見分ける。アプリを起動して動き続ける script（`start`・`dev`・`serve`・`watch`・`preview`）は、ビルドを呼んでいても候補にしない | ビルドの要るアプリでは、E2E と起動の script がビルドを呼ぶのがふつうで、これまでは呼んだビルドだけを見て check の候補にしていた |
+
 ## 未決（次に決めること）
 
 - 構成図（architecture.png）に、上の「検証の仕組みの追加」を描き足すか（いまは architecture.md の本文だけにある）
