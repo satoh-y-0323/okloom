@@ -13,7 +13,7 @@
  * 作業役の起動の前に Okloom が worktree で動かす設定の setup のコマンドが落ちた実行（`SETUP_FAILURE_KIND`）も、
  * 作業役を起動せず、試行も使わずに同じく戻し、隔離の回数に数える（docs/decisions.md「M4 #152」）。
  */
-import { LABEL_QUARANTINED } from "./github.ts";
+import { LABEL_QUARANTINED } from "./forge.ts";
 import type { RunRecord } from "./records.ts";
 
 /** Issue を人に回さずに戻す、claude の失敗の種類（claude.ts の ClaudeFailureKind） */

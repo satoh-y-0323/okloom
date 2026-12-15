@@ -22,7 +22,8 @@ import { formatterCommands } from "./baseline-format.ts";
 import { type ClaudeRun, runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { CONFIG_FILE, ConfigError, e2eTestsJudged, parseConfig } from "./config.ts";
-import { GitHub, LABEL_NEEDS_REVIEW } from "./github.ts";
+import { type Forge, LABEL_NEEDS_REVIEW } from "./forge.ts";
+import { openForge } from "./open-forge.ts";
 import { type Executor, inspectRepository, outcomeOf, shellExecutor } from "./readiness.ts";
 import {
   formatViolations,
@@ -404,11 +405,11 @@ export async function rulesCommand(options: RulesOptions, output: Output): Promi
       return 1;
     }
     pushed = true;
-    const github = new GitHub({ cwd: info.top, repo: options.repo, env });
+    const forge = openForge({ cwd: info.top, repo: options.repo, env });
     let url: string;
     try {
-      github.ensureLabels();
-      url = github.createPullRequest({
+      forge.ensureLabels();
+      url = forge.createPullRequest({
         base,
         head: branch,
         title: "Okloom のルール変換：チェック・hook とスキルへの振り分け",

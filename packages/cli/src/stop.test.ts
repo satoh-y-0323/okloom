@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { GitHubError, type Issue, LABEL_STOP, type LabelEvent } from "./github.ts";
+import { type Issue, LABEL_STOP, type LabelEvent } from "./forge.ts";
+import { GitHubError } from "./github.ts";
 import {
   createStopGuard,
   formatStoppedIssueComment,

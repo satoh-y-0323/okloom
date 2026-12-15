@@ -23,7 +23,8 @@
 import { spawnSync } from "node:child_process";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
-import { GitHub, GitHubError, type PullRequestTimeline } from "./github.ts";
+import { type Forge, ForgeError, type PullRequestTimeline } from "./forge.ts";
+import { openForge } from "./open-forge.ts";
 import {
   RUN_STATUSES,
   type RunRecord,
@@ -711,16 +712,16 @@ export function metricsCommand(
   }
   const runs = loaded.map((l) => l.run).filter((run) => inPeriod(run.startedAt, period));
 
-  const github = new GitHub({ cwd, repo: values.repo });
+  const forge = openForge({ cwd, repo: values.repo });
   const pullRequests = new Map<string, PullRequestTimeline>();
   try {
     for (const run of runs) {
       if (run.pullRequest !== null && !pullRequests.has(run.pullRequest)) {
-        pullRequests.set(run.pullRequest, github.pullRequestTimeline(run.pullRequest));
+        pullRequests.set(run.pullRequest, forge.pullRequestTimeline(run.pullRequest));
       }
     }
   } catch (error) {
-    if (!(error instanceof GitHubError)) throw error;
+    if (!(error instanceof ForgeError)) throw error;
     output.stderr(`okloom metrics: PR の経過を読めません: ${error.message}\n`);
     return 1;
   }

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { PullRequestTimeline } from "./github.ts";
+import type { PullRequestTimeline } from "./forge.ts";
 import {
   type BaseCommit,
   computeMetrics,

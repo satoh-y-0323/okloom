@@ -18,7 +18,8 @@ import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { recordAuditEvent } from "./audit.ts";
 import type { Output } from "./cli.ts";
-import { GitHub, GitHubError, LABEL_STOP } from "./github.ts";
+import { type Forge, ForgeError, LABEL_STOP } from "./forge.ts";
+import { openForge } from "./open-forge.ts";
 import { isLogin, TRUSTED_PERMISSIONS } from "./trust.ts";
 
 /** 止まっているときの `okloom run`・`okloom retry`・`okloom stop --status` の終了コード */
@@ -156,14 +157,14 @@ export function writeLocalStop(file: string, content: LocalStopFile): void {
 }
 
 /** GitHub から読むもの（テストで差し替えられるように、GitHub の一部だけ） */
-export type StopReader = Pick<GitHub, "listOpenIssues" | "labelEvents" | "permissionOf">;
+export type StopReader = Pick<Forge, "listOpenIssues" | "labelEvents" | "permissionOf">;
 
-/** GitHub の合図を読む。gh が失敗すれば GitHubError を投げる */
-export function readGitHubStop(github: StopReader): StopState {
+/** 置き場所（GitHub）の合図を読む。読めなければ ForgeError を投げる */
+export function readGitHubStop(forge: StopReader): StopState {
   const signals: StopSignal[] = [];
   const ignored: string[] = [];
-  for (const issue of github.listOpenIssues([LABEL_STOP])) {
-    const last = github.labelEvents(issue.number, LABEL_STOP).at(-1);
+  for (const issue of forge.listOpenIssues([LABEL_STOP])) {
+    const last = forge.labelEvents(issue.number, LABEL_STOP).at(-1);
     const where = `Issue #${issue.number}（${issue.url}）`;
     if (last === undefined) {
       ignored.push(`${where}：${LABEL_STOP} を付けた人がわかりません`);
@@ -176,7 +177,7 @@ export function readGitHubStop(github: StopReader): StopState {
       );
       continue;
     }
-    const permission = github.permissionOf(actor.login);
+    const permission = forge.permissionOf(actor.login);
     if (!TRUSTED_PERMISSIONS.has(permission)) {
       ignored.push(
         `${where}：${LABEL_STOP} を付けた ${actor.login} に書き込み権限がありません（${permission}）`,
@@ -195,14 +196,14 @@ export function readGitHubStop(github: StopReader): StopState {
 }
 
 /** 手元と GitHub の合図を読む。GitHub を読めなければ、読めなかったことを合図とする（安全側） */
-export function readStop(file: string, github: StopReader | null): StopState {
+export function readStop(file: string, forge: StopReader | null): StopState {
   const local = readLocalStop(file);
   let remote: StopState = { signals: [], ignored: [] };
-  if (github !== null) {
+  if (forge !== null) {
     try {
-      remote = readGitHubStop(github);
+      remote = readGitHubStop(forge);
     } catch (error) {
-      if (!(error instanceof GitHubError)) throw error;
+      if (!(error instanceof ForgeError)) throw error;
       remote = {
         signals: [
           {
@@ -281,10 +282,10 @@ export function formatStoppedPullRequestComment(input: {
 export type StopGuard = (checkpoint: StopCheckpoint) => StopRecord | null;
 
 /** 実行中の区切りで使う StopGuard を作る。無視した合図は、同じものを 1 回だけ警告する */
-export function createStopGuard(file: string, github: StopReader, output: Output): StopGuard {
+export function createStopGuard(file: string, forge: StopReader, output: Output): StopGuard {
   const warned = new Set<string>();
   return (checkpoint) => {
-    const state = readStop(file, github);
+    const state = readStop(file, forge);
     for (const line of state.ignored) {
       if (warned.has(line)) continue;
       warned.add(line);
@@ -374,9 +375,9 @@ export function stopCommand(
     return 1;
   }
   const file = stopFileOf(repoRoot);
-  const github = new GitHub({ cwd: repoRoot, repo: values.repo, env });
+  const forge = openForge({ cwd: repoRoot, repo: values.repo, env });
   if (values.status === true) {
-    const state = readStop(file, values.local === true ? null : github);
+    const state = readStop(file, values.local === true ? null : forge);
     for (const line of state.ignored) output.stdout(`無視した合図: ${line}\n`);
     if (state.signals.length === 0) {
       output.stdout("緊急停止の合図はありません（Okloom は動けます）\n");
@@ -410,8 +411,8 @@ export function stopCommand(
     return 0;
   }
   try {
-    github.ensureLabels();
-    const url = github.createIssue({
+    forge.ensureLabels();
+    const url = forge.createIssue({
       title: `Okloom の緊急停止${reason === null ? "" : `：${reason}`}`.slice(0, 200),
       body: [
         "Okloom の緊急停止の合図です（`okloom stop` が作りました）。",
@@ -441,7 +442,7 @@ export function stopCommand(
     );
     return 0;
   } catch (error) {
-    if (!(error instanceof GitHubError)) throw error;
+    if (!(error instanceof ForgeError)) throw error;
     output.stderr(
       `okloom stop: GitHub に停止の合図を置けませんでした: ${error.message}\nこの機械のランナーだけでも止めるなら okloom stop --local を使ってください\n`,
     );
@@ -495,12 +496,12 @@ export function resumeCommand(
     );
   }
   if (values.local === true) return 0;
-  const github = new GitHub({ cwd: repoRoot, repo: values.repo, env });
+  const forge = openForge({ cwd: repoRoot, repo: values.repo, env });
   try {
-    for (const issue of github.listOpenIssues([LABEL_STOP])) {
-      github.comment(issue.number, "`okloom resume` で緊急停止を解きました。");
-      github.editLabels(issue.number, { remove: [LABEL_STOP] });
-      github.closeIssue(issue.number);
+    for (const issue of forge.listOpenIssues([LABEL_STOP])) {
+      forge.comment(issue.number, "`okloom resume` で緊急停止を解きました。");
+      forge.editLabels(issue.number, { remove: [LABEL_STOP] });
+      forge.closeIssue(issue.number);
       output.stdout(`停止の Issue #${issue.number} を閉じました（${issue.url}）\n`);
       recordAuditEvent(
         repoRoot,
@@ -517,7 +518,7 @@ export function resumeCommand(
       );
     }
   } catch (error) {
-    if (!(error instanceof GitHubError)) throw error;
+    if (!(error instanceof ForgeError)) throw error;
     output.stderr(`okloom resume: GitHub の停止の合図を外せませんでした: ${error.message}\n`);
     return 1;
   }

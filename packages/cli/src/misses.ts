@@ -19,7 +19,7 @@ import { parseArgs } from "node:util";
 import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
-import { GitHub, GitHubError, LABEL_NEEDS_REVIEW } from "./github.ts";
+import { type Forge, ForgeError, LABEL_NEEDS_REVIEW } from "./forge.ts";
 import { type BaseCommit, findRevert, readBaseCommits } from "./metrics.ts";
 import {
   appendMissRules,
@@ -46,6 +46,7 @@ import {
   screenDraft,
   type TrustedReview,
 } from "./miss-rules.ts";
+import { openForge } from "./open-forge.ts";
 import { inspectRepository } from "./readiness.ts";
 import { type RunRecord, readRunRecords, runsDirOf } from "./records.ts";
 import { listFiles, readTextFile } from "./rule-checks.ts";
@@ -163,7 +164,7 @@ export function collectCandidates(input: {
   readonly base: string;
   readonly runs: readonly RunRecord[];
   readonly baseCommits: readonly BaseCommit[];
-  readonly github: GitHub;
+  readonly forge: Forge;
 }): CollectResult {
   const warnings: string[] = [];
   const latest = new Map<string, RunRecord>();
@@ -184,13 +185,13 @@ export function collectCandidates(input: {
   const permissions = new Map<string, Permission>();
   const trusted = (login: string): boolean => {
     if (!isLogin(login)) return false;
-    if (!permissions.has(login)) permissions.set(login, input.github.permissionOf(login));
+    if (!permissions.has(login)) permissions.set(login, input.forge.permissionOf(login));
     return TRUSTED_PERMISSIONS.has(permissions.get(login) ?? "none");
   };
   const candidates: MissCandidate[] = [];
   let mergedPullRequests = 0;
   for (const [url, run] of latest) {
-    const pr = input.github.pullRequestReviewed(url);
+    const pr = input.forge.pullRequestReviewed(url);
     if (pr.state !== "MERGED") continue;
     mergedPullRequests += 1;
     const okloomHead = run.commits.at(-1) as string;
@@ -368,7 +369,7 @@ export async function missesCommand(options: MissesOptions, output: Output): Pro
   }
   const read = readBaseCommits(info.top, base, true);
   if (read.warning !== null) output.stderr(`okloom misses: ${read.warning}\n`);
-  const github = new GitHub({ cwd: info.top, repo: options.repo, env });
+  const forge = openForge({ cwd: info.top, repo: options.repo, env });
   let collected: CollectResult;
   try {
     collected = collectCandidates({
@@ -377,7 +378,7 @@ export async function missesCommand(options: MissesOptions, output: Output): Pro
       base,
       runs: runs.map((l) => l.run),
       baseCommits: read.commits,
-      github,
+      forge,
     });
   } catch (error) {
     output.stderr(
@@ -597,8 +598,8 @@ export async function missesCommand(options: MissesOptions, output: Output): Pro
     pushed = true;
     let url: string;
     try {
-      github.ensureLabels();
-      url = github.createPullRequest({
+      forge.ensureLabels();
+      url = forge.createPullRequest({
         base,
         head: branch,
         title: `Okloom の見落としからのルールの案（${survivors.length} 件）`,
@@ -623,7 +624,7 @@ export async function missesCommand(options: MissesOptions, output: Output): Pro
     return 0;
   } catch (error) {
     output.stderr(
-      `okloom misses: ${error instanceof GitHubError || error instanceof Error ? error.message : String(error)}\n`,
+      `okloom misses: ${error instanceof ForgeError || error instanceof Error ? error.message : String(error)}\n`,
     );
     return 1;
   } finally {

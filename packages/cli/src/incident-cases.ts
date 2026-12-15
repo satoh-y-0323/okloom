@@ -48,10 +48,11 @@ import {
   INCIDENT_CASE_TAG,
   parseEvalCase,
 } from "./eval-set.ts";
+import { type Forge, ForgeError, LABEL_NEEDS_REVIEW, type PullRequestReviewed } from "./forge.ts";
 import { GATE_RESULT_FILE } from "./gate.ts";
-import { GitHub, GitHubError, LABEL_NEEDS_REVIEW, type PullRequestReviewed } from "./github.ts";
 import { INCIDENT_FIELDS, type IncidentFields } from "./incident.ts";
 import { INVESTIGATION_DIR } from "./investigation.ts";
+import { openForge } from "./open-forge.ts";
 import { inspectRepository, shellExecutor } from "./readiness.ts";
 import { type LoadedRun, readRunRecords, runsDirOf } from "./records.ts";
 
@@ -509,7 +510,7 @@ export async function incidentCasesCommand(
   }
   const baseRef = `refs/remotes/${REMOTE}/${base}`;
   const prefix = info.rootInRepo === "." ? "" : `${info.rootInRepo}/`;
-  const github = new GitHub({ cwd: info.top, repo: options.repo, env });
+  const forge = openForge({ cwd: info.top, repo: options.repo, env });
   let collected: IncidentCollectResult;
   try {
     collected = collectIncidentCases({
@@ -517,11 +518,11 @@ export async function incidentCasesCommand(
       projectDir: info.rootInRepo,
       base,
       runs,
-      openHeads: new Set(github.listOpenPullRequestHeads()),
+      openHeads: new Set(forge.listOpenPullRequestHeads()),
       exists: (id) =>
         git(["cat-file", "-e", `${baseRef}:${prefix}${EVAL_DIR}/${id}/${EVAL_CASE_FILE}`], info.top)
           .ok,
-      pullRequest: (url) => github.pullRequestReviewed(url),
+      pullRequest: (url) => forge.pullRequestReviewed(url),
     });
   } catch (error) {
     say(`障害の実行を集められません: ${error instanceof Error ? error.message : String(error)}`);
@@ -562,7 +563,7 @@ export async function incidentCasesCommand(
   const baseCommit = mustGit(["rev-parse", "--verify", `${baseRef}^{commit}`], info.top);
   let failed = 0;
   try {
-    github.ensureLabels();
+    forge.ensureLabels();
   } catch (error) {
     say(error instanceof Error ? error.message : String(error));
     return 1;
@@ -574,7 +575,7 @@ export async function incidentCasesCommand(
       projectDir: info.rootInRepo,
       base,
       baseCommit,
-      github,
+      forge,
       output,
     });
     if (!ok) failed += 1;
@@ -588,10 +589,10 @@ async function createCasePullRequest(input: {
   readonly projectDir: string;
   readonly base: string;
   readonly baseCommit: string;
-  readonly github: GitHub;
+  readonly forge: Forge;
   readonly output: Output;
 }): Promise<boolean> {
-  const { draft, top, projectDir, base, baseCommit, github, output } = input;
+  const { draft, top, projectDir, base, baseCommit, forge, output } = input;
   const say = (text: string): void =>
     output.stderr(`okloom incident-cases: ${draft.id}: ${text}\n`);
   const branch = incidentCaseBranch(draft.issue.number);
@@ -639,7 +640,7 @@ async function createCasePullRequest(input: {
       return false;
     }
     pushed = true;
-    const url = github.createPullRequest({
+    const url = forge.createPullRequest({
       base,
       head: branch,
       title: `直した障害を評価セットの事例にする：${draft.issue.title}（#${draft.issue.number}）`,
@@ -657,7 +658,7 @@ async function createCasePullRequest(input: {
     return true;
   } catch (error) {
     say(
-      `${error instanceof GitHubError || error instanceof Error ? error.message : String(error)}${pushed ? `（ブランチ ${branch} は push しました）` : ""}`,
+      `${error instanceof ForgeError || error instanceof Error ? error.message : String(error)}${pushed ? `（ブランチ ${branch} は push しました）` : ""}`,
     );
     return false;
   } finally {

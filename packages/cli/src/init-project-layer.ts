@@ -30,13 +30,14 @@ import { type ClaudeRun, runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { REWRITES_REASON } from "./command-discovery.ts";
 import { CONFIG_FILE, type OkloomConfig, parseConfig } from "./config.ts";
-import { GitHub, LABEL_NEEDS_REVIEW } from "./github.ts";
+import { type Forge, LABEL_NEEDS_REVIEW } from "./forge.ts";
 import {
   DEFAULT_INCIDENT_LABEL,
   INCIDENT_TEMPLATE_FILE,
   renderIncidentTemplate,
 } from "./incident.ts";
 import { planPacks } from "./init-packs.ts";
+import { openForge } from "./open-forge.ts";
 import {
   buildLayerPrompt,
   CLAUDE_MD,
@@ -636,11 +637,11 @@ export async function projectLayerCommand(
       return 1;
     }
     pushed = true;
-    const github = new GitHub({ cwd: info.top, repo: options.repo, env });
+    const forge = openForge({ cwd: info.top, repo: options.repo, env });
     let url: string;
     try {
-      github.ensureLabels();
-      url = github.createPullRequest({
+      forge.ensureLabels();
+      url = forge.createPullRequest({
         base,
         head: branch,
         title: "Okloom の立ち上げ：プロジェクト層と設定",
