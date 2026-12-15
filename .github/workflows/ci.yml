@@ -216,10 +216,11 @@ jobs:
         env:
           OKLOOM_GATE_SAMPLES: mobile-flutter
           OKLOOM_INIT_SAMPLES: mobile-flutter
+        # エミュレーターとアプリのビルドはメモリを多く使うので、2 つのファイルを順に動かす
         run: |
           npm ci
           npm run build
-          node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
+          node --import ./scripts/test-env.ts --test --test-concurrency=1 packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
 
   # 評価セットの伸びしろを作るための、いまの 2 つより大きなサンプル（docs/decisions.md「M5 #176」）。
   # check と E2E だけを回す（ゲートと init の E2E は web-ts と cli-py で確かめている）

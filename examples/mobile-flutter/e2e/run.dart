@@ -13,7 +13,7 @@
 //
 // 環境変数：
 //   OKLOOM_ANDROID_AVD            使う AVD（既定 okloom-mobile）
-//   OKLOOM_ANDROID_EMULATOR_PORT  エミュレーターのポート（既定 5584）
+//   OKLOOM_ANDROID_EMULATOR_PORT  エミュレーターのポート（既定は空いているもの）
 //   OKLOOM_IOS_DEVICE_TYPE        シミュレーターの機種の識別子（既定はいちばん新しい iPhone）
 //   OKLOOM_IOS_RUNTIME            iOS のランタイムの識別子（既定はいちばん新しいもの）
 import 'dart:async';
@@ -41,8 +41,10 @@ Future<void> main(List<String> args) async {
   final Device device = os == 'android' ? AndroidDevice(results) : IosDevice();
   var code = 1;
   try {
+    // ビルドは端末が要らないので先にする（ビルドと端末を同時に動かさず、メモリの少ない機械でも動かす）
+    await device.build(server.port);
     await device.start();
-    await device.install(server.port);
+    await device.install();
     code = await run(
       'maestro',
       [
@@ -90,8 +92,9 @@ class E2eFailure implements Exception {
 abstract class Device {
   /// Maestro の --device に渡す識別子
   String get id;
+  Future<void> build(int serverPort);
   Future<void> start();
-  Future<void> install(int serverPort);
+  Future<void> install();
   Future<void> stop();
 }
 
@@ -100,33 +103,38 @@ class AndroidDevice implements Device {
 
   final Directory results;
   final avd = Platform.environment['OKLOOM_ANDROID_AVD'] ?? 'okloom-mobile';
-  final port = int.parse(
-    Platform.environment['OKLOOM_ANDROID_EMULATOR_PORT'] ?? '5584',
-  );
+  int? _port;
   Process? _emulator;
 
   @override
-  String get id => 'emulator-$port';
+  String get id => 'emulator-$_port';
+
+  @override
+  Future<void> build(int serverPort) async {
+    // エミュレーターからは、手元の機械のループバックが 10.0.2.2 に見える
+    await mustRun('flutter', [
+      'build',
+      'apk',
+      '--debug',
+      '--dart-define=SYNC_URL=http://10.0.2.2:$serverPort',
+    ]);
+  }
 
   @override
   Future<void> start() async {
-    final devices = await capture('adb', ['devices']);
-    if (devices.contains(id)) {
-      throw E2eFailure(
-        '$id はもう動いています。ほかのエミュレーターと重ならないポートを OKLOOM_ANDROID_EMULATOR_PORT で選んでください',
-      );
-    }
-    // 毎回まっさらな端末にする（前の回の権限やデータを持ち越さない）
+    _port = await _freePort();
+    // 毎回まっさらな端末にする。-read-only は、AVD に書かず（前の回の権限やデータを持ち越さない）、
+    // 同じ AVD のエミュレーターをほかの E2E と同時に動かせる
     final emulator = await Process.start('emulator', [
       '-avd',
       avd,
       '-port',
-      '$port',
+      '$_port',
+      '-read-only',
+      '-no-snapshot',
       '-no-window',
       '-no-audio',
       '-no-boot-anim',
-      '-no-snapshot',
-      '-wipe-data',
       '-gpu',
       'swiftshader_indirect',
     ], runInShell: Platform.isWindows);
@@ -176,14 +184,7 @@ class AndroidDevice implements Device {
   }
 
   @override
-  Future<void> install(int serverPort) async {
-    // エミュレーターからは、手元の機械のループバックが 10.0.2.2 に見える
-    await mustRun('flutter', [
-      'build',
-      'apk',
-      '--debug',
-      '--dart-define=SYNC_URL=http://10.0.2.2:$serverPort',
-    ]);
+  Future<void> install() async {
     await mustRun('adb', [
       '-s',
       id,
@@ -207,6 +208,20 @@ class AndroidDevice implements Device {
         .then<int?>((code) => code)
         .timeout(const Duration(minutes: 1), onTimeout: () => null);
     if (code == null) emulator.kill(ProcessSignal.sigkill);
+  }
+
+  /// adb に見えていないエミュレーターのポート（5554 から 5682 の偶数）。同時に動く E2E とぶつかりにくいよう、
+  /// プロセス ID で始める場所をずらす。OKLOOM_ANDROID_EMULATOR_PORT があればそれを使う
+  Future<int> _freePort() async {
+    final fixed = Platform.environment['OKLOOM_ANDROID_EMULATOR_PORT'];
+    if (fixed != null) return int.parse(fixed);
+    final devices = await capture('adb', ['devices']);
+    const count = 64;
+    for (var i = 0; i < count; i++) {
+      final port = 5554 + 2 * ((pid + i) % count);
+      if (!devices.contains('emulator-$port')) return port;
+    }
+    throw E2eFailure('空いているエミュレーターのポートがありません');
   }
 }
 
@@ -250,7 +265,7 @@ class IosDevice implements Device {
   }
 
   @override
-  Future<void> install(int serverPort) async {
+  Future<void> build(int serverPort) async {
     // シミュレーターは、手元の機械のループバックをそのまま使う
     await mustRun('flutter', [
       'build',
@@ -259,6 +274,10 @@ class IosDevice implements Device {
       '--debug',
       '--dart-define=SYNC_URL=http://127.0.0.1:$serverPort',
     ]);
+  }
+
+  @override
+  Future<void> install() async {
     await mustRun('xcrun', [
       'simctl',
       'install',

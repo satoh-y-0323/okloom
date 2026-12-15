@@ -212,6 +212,10 @@ test("examples の評価セット：どれも形が正しく、M4 #123 の方針
       "m7-import-crlf": "solved",
       "m7-search-notes": "solved",
     },
+    "examples/mobile-flutter": {
+      "m7-filter-todos": "solved",
+      "m7-resend-on-resume": "solved",
+    },
     "examples/web-ts": {
       "m1-clear-done": "solved",
       "m1-filter": "solved",

@@ -30,6 +30,22 @@ mkdir -p "$ROOT"/{dl,cache/pub,cache/gradle,android-sdk,avd}
 ROOT="$(cd "$ROOT" && pwd)"
 cd "$ROOT/dl"
 log() { echo "[$(date +%H:%M:%S)] $*"; }
+# zip を展開する。unzip がなければ Python で展開し、実行の権限も残す
+unzip_to() {
+  if command -v unzip > /dev/null; then
+    unzip -q "$1" -d "$2"
+  else
+    python3 - "$1" "$2" <<'PY'
+import os, sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    for info in archive.infolist():
+        path = archive.extract(info, sys.argv[2])
+        mode = info.external_attr >> 16
+        if mode:
+            os.chmod(path, mode & 0o7777)
+PY
+  fi
+}
 
 if [ ! -d "$ROOT/jdk" ]; then
   log "JDK 17"
@@ -45,7 +61,7 @@ if [ ! -x "$ROOT/flutter/bin/flutter" ]; then
     suffix=""
     [ "$ARCH" = aarch64 ] && suffix="_arm64"
     curl -fsSL -o flutter.zip "https://storage.googleapis.com/flutter_infra_release/releases/stable/macos/flutter_macos${suffix}_${FLUTTER_VERSION}-stable.zip"
-    unzip -q flutter.zip -d "$ROOT"
+    unzip_to flutter.zip "$ROOT"
   else
     curl -fsSL -o flutter.tar.xz "https://storage.googleapis.com/flutter_infra_release/releases/stable/linux/flutter_linux_${FLUTTER_VERSION}-stable.tar.xz"
     tar -xJf flutter.tar.xz -C "$ROOT"
@@ -55,7 +71,7 @@ fi
 if [ ! -x "$ROOT/maestro/bin/maestro" ]; then
   log "Maestro $MAESTRO_VERSION"
   curl -fsSL -o maestro.zip "https://github.com/mobile-dev-inc/Maestro/releases/download/cli-${MAESTRO_VERSION}/maestro.zip"
-  unzip -q maestro.zip -d "$ROOT"
+  unzip_to maestro.zip "$ROOT"
 fi
 
 ANDROID_HOME="$ROOT/android-sdk"
@@ -65,7 +81,7 @@ if [ "$TARGET" = android ]; then
     log "Android の command-line tools"
     if [ "$OS" = mac ]; then tools=commandlinetools-mac-15641748_latest.zip; else tools=commandlinetools-linux-17093898_latest.zip; fi
     curl -fsSL -o cmdline.zip "https://dl.google.com/android/repository/$tools"
-    rm -rf "$ROOT/ct-tmp" && mkdir -p "$ROOT/ct-tmp" && unzip -q cmdline.zip -d "$ROOT/ct-tmp"
+    rm -rf "$ROOT/ct-tmp" && mkdir -p "$ROOT/ct-tmp" && unzip_to cmdline.zip "$ROOT/ct-tmp"
     mkdir -p "$ANDROID_HOME/cmdline-tools" && rm -rf "$ANDROID_HOME/cmdline-tools/latest"
     mv "$ROOT/ct-tmp/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest" && rmdir "$ROOT/ct-tmp"
   fi

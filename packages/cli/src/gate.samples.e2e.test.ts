@@ -338,11 +338,11 @@ test("削除すると、編集欄が空になる", { tag: "@delete" }, async ({ 
     mobile: true,
     configFile: ".okloom/config.json",
     breakCheck: appendTo("lib/todo.dart", "final int broken = 'x';\n"),
-    // デバッグのビルドで平文の通信を許さない。手元の同期のサーバーに届かなくなる（単体テストは OS を通らない）
+    // Android の通知の権限を、許可されても拒否されたと返す（単体テストは OS を通らない）
     breakE2e: replaceIn(
-      "android/app/src/debug/AndroidManifest.xml",
-      'android:usesCleartextTraffic="true"',
-      'android:usesCleartextTraffic="false"',
+      "android/app/src/main/kotlin/dev/okloom/okloom_todo/MainActivity.kt",
+      '"requestNotifications" -> requestNotifications(result)',
+      '"requestNotifications" -> result.success(false)',
     ),
     // 起動の途中で止まり、画面を出さないアプリにする
     hangE2e: replaceIn(

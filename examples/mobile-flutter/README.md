@@ -42,11 +42,12 @@ Android のエミュレーターから手元のサーバーに届けるには `f
 `e2e/run.dart` が 1 回の中で次をして、最後に端末を止めます。端末を起動したままにはしません。
 
 1. 同期のサーバー（`e2e/sync_server.dart`）を空いているポートで起動する
-2. 新しい端末を起動し、起動しきるのを状態で待つ
-   - Android：AVD（`OKLOOM_ANDROID_AVD`、既定 `okloom-mobile`）のエミュレーターを、データを消して画面なしで起動し、`sys.boot_completed` を待つ。ポートは `OKLOOM_ANDROID_EMULATOR_PORT`（既定 5584）
+2. サーバーの場所を `--dart-define` で渡してアプリをビルドする。ビルドと端末を同時に動かさないよう、端末の起動の前にする（Gradle もビルドの後に残さない。`android/gradle.properties`）
+3. 新しい端末を起動し、起動しきるのを状態で待つ
+   - Android：AVD（`OKLOOM_ANDROID_AVD`、既定 `okloom-mobile`）のエミュレーターを、AVD に書かない読み取り専用（前の回のデータを持ち越さず、ほかの E2E と同時にも動かせる）で画面なしで起動し、`sys.boot_completed` を待つ。ポートは空いているものを選ぶ（`OKLOOM_ANDROID_EMULATOR_PORT` で決め打ちもできる）
    - iOS：シミュレーターを新しく作り（機種と版は `OKLOOM_IOS_DEVICE_TYPE`・`OKLOOM_IOS_RUNTIME`、既定はいちばん新しいもの）、`simctl bootstatus` で待つ。終わったら消す
-3. サーバーの場所を `--dart-define` で渡してアプリをビルドし、端末に入れる
-4. Maestro で `e2e/flows/` のフローを動かす。フローはアプリを本物の利用者と同じように操作し、同期のサーバーの状態も確かめる
+4. アプリを端末に入れる
+5. Maestro で `e2e/flows/` のフローを動かす。フローはアプリを本物の利用者と同じように操作し、同期のサーバーの状態も確かめる
 
 | フロー | 確かめること |
 |---|---|
@@ -77,7 +78,7 @@ Okloom の設定（`.okloom/config.json`）は、E2E を `e2e.platforms` に OS 
 | `lib/app.dart` | 画面の状態（`TodoController`）と画面 |
 | `lib/platform.dart` | OS に頼むこと（`MethodChannel`） |
 | `lib/main.dart` | 起動 |
-| `android/`・`ios/` | `flutter create` が作ったもの。`MainActivity.kt`・`AppDelegate.swift` と、権限・ローカルの通信の許可だけ足した |
+| `android/`・`ios/` | `flutter create` が作ったもの。`MainActivity.kt`・`AppDelegate.swift` と、通知の権限だけ足した |
 | `test/` | 単体テストとウィジェットのテスト |
 | `e2e/flows/` | E2E のフロー（`scripts/` はフローから同期のサーバーを操作する JavaScript） |
 | `e2e/run.dart`・`e2e/sync_server.dart` | E2E を動かす道具と、同期のサーバー |
