@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { test } from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
 import { describeRun } from "./cli-run.ts";
 
 test("起動した結果の終了コード・シグナル・起動のエラー・時間・標準出力・エラー出力・足した記録を載せる（Issue #246）", () => {
@@ -27,16 +30,15 @@ test("起動した結果の終了コード・シグナル・起動のエラー�
 });
 
 test("空の出力は空と書き、起動できなかったときはそのエラーを、長い出力は先頭と末尾を残す", () => {
-  const missing = spawnSync("okloom-no-such-command-for-cli-run-test", [], {
-    encoding: "utf8",
-    timeout: 60_000,
-  });
-  const text = describeRun({ command: "okloom-no-such-command", result: missing });
+  // PATH の探し方に左右されないよう（WSL では読めないディレクトリで EACCES になる）、空の一時ディレクトリの中の
+  // ない絶対パスを起動する
+  const dir = mkdtempSync(join(tmpdir(), "okloom-cli-run-test-"));
+  after(() => rmSync(dir, { recursive: true, force: true }));
+  const command = join(dir, "no-such-command");
+  const missing = spawnSync(command, [], { encoding: "utf8", timeout: 60_000 });
+  const text = describeRun({ command: "no-such-command", result: missing });
   assert.match(text, /終了コード: なし/);
-  assert.match(
-    text,
-    /起動のエラー: Error: spawnSync okloom-no-such-command-for-cli-run-test ENOENT/,
-  );
+  assert.ok(text.includes(`起動のエラー: Error: spawnSync ${command} ENOENT`), text);
   assert.match(text, /--- 標準出力 ---\n（空）/);
   assert.doesNotMatch(text, /かかった時間/);
 
