@@ -10,7 +10,8 @@
  *    （E2E のコマンドが毎回作る出力で、.gitignore にあるかはプロジェクトによる。decisions.md「M3 #105」）
  * 3. protected：ベースから保護されたパス（設定の protectedPaths と常に保護するパス、リポジトリのルートの REPO_PROTECTED_PATHS）を変えていない
  * 4. setup → 5. check → 6. e2e：設定のコマンドを、プロジェクトのディレクトリで shell を通して順に動かす
- * 7. evidence：E2E が作った証拠を集め、1 つもなければ不合格
+ * 7. evidence：E2E が作った証拠を集め、1 つもなければ不合格。HAR（`.har`）は中身を読み、応答の記録の形なら種類を http にして
+ *    リクエストの数と状態コードの内訳を残す（http-evidence.ts。M7 #232）
  *
  * E2E のコマンドが落ちたら（enforce のときだけ）、同じコミットで E2E の段だけを 1 回やり直す。通れば環境の揺らぎ
  * （ブラウザがスクリーンショットを撮れないなど）とみなして合格にし、落ちたら不合格にする。出力の形では見分けない。
@@ -77,6 +78,12 @@ import {
   REPO_PROTECTED_PATHS,
   readConfigAtRef,
 } from "./config.ts";
+import {
+  formatHttpSummary,
+  HAR_EXTENSION,
+  type HttpSummary,
+  summarizeHar,
+} from "./http-evidence.ts";
 import { KILL_GRACE_MS, signalPids, waitForExit } from "./leftover-processes.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 
@@ -281,8 +288,13 @@ export type EvidenceFile = {
   readonly stored: string;
   readonly bytes: number;
   readonly sha256: string;
-  /** PR に画像として添えられるか（`gh pr create --attach` は画像と動画だけを受け付ける） */
-  readonly kind: "image" | "video" | "other";
+  /**
+   * 種類。image・video は PR に添えられる（`gh pr create --attach` は画像と動画だけを受け付ける）。
+   * http は API の E2E の応答の記録（HAR。http-evidence.ts）
+   */
+  readonly kind: "image" | "video" | "http" | "other";
+  /** kind が http のとき、リクエストの数と状態コードの内訳 */
+  readonly http?: HttpSummary;
 };
 
 export type GateFailure = {
@@ -573,11 +585,19 @@ export function executeCommand(
   });
 }
 
-function evidenceKind(path: string): EvidenceFile["kind"] {
+/** 証拠の種類。HAR は中身を読み、応答の記録の形のときだけ http にする */
+function evidenceKind(
+  path: string,
+  content: Buffer,
+): Pick<EvidenceFile, "kind"> & { http?: HttpSummary } {
   const ext = extname(path).toLowerCase();
-  if (IMAGE_EXTENSIONS.has(ext)) return "image";
-  if (VIDEO_EXTENSIONS.has(ext)) return "video";
-  return "other";
+  if (IMAGE_EXTENSIONS.has(ext)) return { kind: "image" };
+  if (VIDEO_EXTENSIONS.has(ext)) return { kind: "video" };
+  if (ext === HAR_EXTENSION) {
+    const http = summarizeHar(content.toString("utf8"));
+    if (http !== null) return { kind: "http", http };
+  }
+  return { kind: "other" };
 }
 
 /** 証拠の置き場所の下のファイルを集める（シンボリックリンクはたどらない）。プロジェクトからの相対パス */
@@ -1096,7 +1116,7 @@ function collectEvidence(
       stored,
       bytes: content.length,
       sha256: createHash("sha256").update(content).digest("hex"),
-      kind: evidenceKind(path),
+      ...evidenceKind(path, content),
     };
   });
 }
@@ -1275,7 +1295,7 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
   lines.push(`**証拠**：${result.evidence.length} 件、計 ${formatBytes(total)}`, "");
   const evidenceRows = result.evidence.map(
     (file) =>
-      `| \`${cell(file.path)}\` | ${file.kind} | ${formatBytes(file.bytes)} | \`${file.sha256.slice(0, 12)}\` |`,
+      `| \`${cell(file.path)}\` | ${file.http === undefined ? file.kind : `${file.kind}：${formatHttpSummary(file.http)}`} | ${formatBytes(file.bytes)} | \`${file.sha256.slice(0, 12)}\` |`,
   );
   const tailBlock =
     !result.ok && result.failure.outputTail !== null && result.failure.outputTail.trim() !== ""

@@ -50,12 +50,12 @@ function uvLocked(name: string, lock = "examples/cli-py/uv.lock"): string {
   return match[1];
 }
 
-test("このリポジトリ：Okloom 自身と examples の 3 つを、プロジェクトごとに検出する", () => {
+test("このリポジトリ：Okloom 自身と examples を、プロジェクトごとに検出する", () => {
   const { projects, warnings } = detectStacks(repoViewOf(repoRoot));
   assert.deepEqual(warnings, []);
   assert.deepEqual(
     projects.map((p) => p.path),
-    [".", "examples/cli-py", "examples/shelf-py", "examples/web-ts"],
+    [".", "examples/api-ts", "examples/cli-py", "examples/shelf-py", "examples/web-ts"],
     "packages/cli は npm の workspaces なので、ルートの一部として扱う",
   );
 
@@ -104,6 +104,15 @@ test("このリポジトリ：Okloom 自身と examples の 3 つを、プロジ
   );
   assert.deepEqual(webNode.frameworks, []);
   assert.deepEqual(web.databases, []);
+
+  // API のサンプル（M7 #232）：Fastify をフレームワークとして、ロックファイルの版で見つける
+  const api = stack(project(projects, "examples/api-ts"), "node");
+  assert.deepEqual(names(api.frameworks), ["fastify"]);
+  assert.equal(
+    detected(api.frameworks[0]?.version ?? { status: "unknown" }),
+    npmLocked("examples/api-ts/package-lock.json", "fastify"),
+  );
+  assert.deepEqual(names(api.tools), ["biome"]);
 
   const cli = project(projects, "examples/cli-py");
   assert.deepEqual(

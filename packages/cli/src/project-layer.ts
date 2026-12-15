@@ -49,6 +49,96 @@ const E2E_KIND_LABELS: Readonly<Record<E2eKind, string>> = {
   cloud: "クラウドのジョブ・サービス",
 };
 
+/**
+ * API の E2E の汎用の観点（architecture.md 9 章「E2E の種類ごとの観点」。M7 #232）。
+ * verify の種類に API が入るとき、SKILL.md に決定論で書く。アプリに固有の観点は claude の下書き
+ */
+export const API_PERSPECTIVES: readonly Perspective[] = [
+  {
+    target: "起動",
+    check:
+      "本物のサーバーを別のプロセスで、空いているポートで起動し、起動の印（ログの行かヘルスチェックの応答）を待ってから送る。終わったら止める",
+  },
+  {
+    target: "状態コード",
+    check:
+      "成功（取得・作成・削除）と、入力の誤り・認証・ない・衝突などのエラーで、決まった状態コードを返す",
+  },
+  {
+    target: "応答の形",
+    check:
+      "項目の名前と型・余計な項目がないこと・Content-Type を確かめる。スキーマや API の定義があれば照らす",
+  },
+  {
+    target: "エラーの形",
+    check:
+      "どのエラーも決まった形（コードと文など）で返し、内部の詳細やスタックトレースを出さない。想定外の入力（形の違う本文・大きすぎる本文）も 500 にしない",
+  },
+  {
+    target: "認証",
+    check: "認証が要る操作を、認証なし・誤った認証で拒み、そのとき状態を変えない",
+  },
+  {
+    target: "冪等性",
+    check:
+      "同じリクエストを送り直したとき（PUT・DELETE・冪等キー付きの POST）、結果と状態が 1 回分になる",
+  },
+  {
+    target: "DB の状態",
+    check:
+      "書き換えの後に、応答だけでなく DB（保存先）の中身を確かめる。テストごとに一時的な DB を使い、再起動の後も残るかを確かめる",
+  },
+  {
+    target: "証拠",
+    check:
+      "送ったリクエストと受けた応答を HAR（`.har`）で証拠の置き場所に残す。認証の値などの秘密は伏せる",
+  },
+];
+
+/** API のフレームワーク（依存の名前は stack-detect.ts の表の名前） */
+const API_FRAMEWORKS = new Set([
+  "express",
+  "fastify",
+  "koa",
+  "hono",
+  "nestjs",
+  "fastapi",
+  "starlette",
+  "litestar",
+  "flask",
+  "aiohttp",
+  "sanic",
+  "tornado",
+]);
+/** 画面を作るフレームワーク。あれば API だけのアプリとはみなさない */
+const UI_FRAMEWORKS = new Set([
+  "next",
+  "react",
+  "vue",
+  "nuxt",
+  "svelte",
+  "sveltekit",
+  "angular",
+  "solid",
+  "astro",
+  "remix",
+  "gatsby",
+  "streamlit",
+  "electron",
+  "react-native",
+  "expo",
+]);
+
+/**
+ * API の印（M7 #232）。API のフレームワークがあり、画面のフレームワークがなければ、そのフレームワークを返す。
+ * 種類を決めるのは claude の下書きで、これはその材料
+ */
+export function apiSigns(project: Project): Item[] {
+  const frameworks = project.stacks.flatMap((s) => s.frameworks);
+  if (frameworks.some((f) => UI_FRAMEWORKS.has(f.name))) return [];
+  return frameworks.filter((f) => API_FRAMEWORKS.has(f.name));
+}
+
 /** 1 つのプロジェクトの材料 */
 export type ProjectMaterials = {
   readonly project: Project;
@@ -557,6 +647,16 @@ export function renderVerifySkill(
     "",
     ...draft.verify.perspectives.map((p) => `- **${p.target}**：${p.check}`),
     "",
+    ...(draft.verify.kinds.includes("api")
+      ? [
+          "## API で確かめること",
+          "",
+          "どの API にも当てはまる観点（Okloom が決まった文で書く）。上の観点と重なるものは、上を優先する。",
+          "",
+          ...API_PERSPECTIVES.map((p) => `- **${p.target}**：${p.check}`),
+          "",
+        ]
+      : []),
   ];
   return lines.join("\n");
 }
@@ -599,6 +699,13 @@ function materialsSummary(materials: ProjectMaterials): string {
     "",
   ];
   lines.push("起動:", ...startLines(materials), "");
+  const api = apiSigns(materials.project);
+  if (api.length > 0) {
+    lines.push(
+      `API の印: API のフレームワーク ${api.map((f) => f.name).join("・")} があり、画面のフレームワークはない（verify.kinds に api を入れるかは、実装を読んで決める）`,
+      "",
+    );
+  }
   lines.push(...commandLines(materials), "");
   if (materials.report !== null) {
     const failing = materials.report.commands.filter((c) => c.verdict !== "pass");

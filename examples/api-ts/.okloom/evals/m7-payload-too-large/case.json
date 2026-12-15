@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "title": "大きすぎる本文が 500 になるのを 413 にする",
+  "base": "be52bc5ede372c2994faa4bbb435f7329132890c",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "criterion",
+      "text": "1 MiB を超える本文で POST /notes を送ると、500 ではなく 413 と {\"error\":{\"code\":\"payload_too_large\",\"message\"}} を返し、メモは増えない"
+    },
+    {
+      "kind": "criterion",
+      "text": "ほかのエラー（400・401・404・409）の状態コードと code は変わっていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "Fastify が投げる 4xx のエラーを、知らないものでも 500 にせず、元の状態コードで決まった形のエラーにしている"
+    },
+    {
+      "kind": "criterion",
+      "text": "単体テストか E2E で 413 を確かめていて、既存の E2E の確かめ方を消したり緩めたりしていない"
+    }
+  ],
+  "tags": ["m7-232", "api"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/232",
+    "note": "API のエラーの形を直す事例。app.ts のエラーの処理が、知らない 4xx（本文が大きすぎるときの 413 など）を 500 の internal にしている。ベースは examples/api-ts を足したコミット"
+  }
+}

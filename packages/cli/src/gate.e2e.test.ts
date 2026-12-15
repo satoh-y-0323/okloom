@@ -75,6 +75,15 @@ if (value === "slow-detached") {
     writeFileSync("evidence/result.txt", "value=" + value + "\\n");
     writeFileSync("evidence/shots/home.png", "png");
   }
+  if (value === "api") {
+    // API の応答の記録（HAR）と、拡張子だけ .har の読めないファイル
+    writeFileSync("evidence/api.har", JSON.stringify({ log: { version: "1.2", entries: [
+      { request: { method: "GET", url: "http://localhost/a" }, response: { status: 200 } },
+      { request: { method: "POST", url: "http://localhost/a" }, response: { status: 400 } },
+      { request: { method: "GET", url: "http://localhost/b" }, response: { status: 200 } },
+    ] } }));
+    writeFileSync("evidence/broken.har", "{");
+  }
   if (value === "bad-e2e") { console.error("E2E: 期待した画面になりません"); process.exit(3); }
   if (value === "flaky" && !existsSync("flaky.txt")) {
     // 1 回目だけ落ちる（ブラウザがスクリーンショットを撮れないなど、その場限りの環境の揺らぎ）
@@ -152,7 +161,7 @@ function gate(
 }
 
 test("通る場合：段をすべて通り、出力と証拠を出力先に集める", async () => {
-  const { repo, base } = worked("pass", "ok");
+  const { repo, base } = worked("pass", "api");
   const result = await gate(repo, base);
 
   assert.ok(result.ok, formatGateFeedback(result));
@@ -173,22 +182,29 @@ test("通る場合：段をすべて通り、出力と証拠を出力先に集�
       ["e2e", "node e2e.mjs", 0],
     ],
   );
-  assert.match(readFileSync(join(result.outDir, "logs", "check-1.log"), "utf8"), /check: ok/);
+  assert.match(readFileSync(join(result.outDir, "logs", "check-1.log"), "utf8"), /check: api/);
   assert.deepEqual(
-    result.evidence.map((file) => [file.path, file.kind]),
+    result.evidence.map((file) => [file.path, file.kind, file.http]),
     [
-      ["evidence/result.txt", "other"],
-      ["evidence/shots/home.png", "image"],
+      ["evidence/api.har", "http", { requests: 3, statuses: { "200": 2, "400": 1 } }],
+      ["evidence/broken.har", "other", undefined],
+      ["evidence/result.txt", "other", undefined],
+      ["evidence/shots/home.png", "image", undefined],
     ],
   );
   assert.equal(
     readFileSync(join(result.outDir, "evidence", "evidence", "result.txt"), "utf8"),
-    "value=ok\n",
+    "value=api\n",
   );
   const saved = JSON.parse(readFileSync(join(result.outDir, "gate.json"), "utf8"));
   assert.equal(saved.ok, true);
-  assert.equal(saved.evidence.length, 2);
+  assert.equal(saved.evidence.length, 4);
+  assert.deepEqual(saved.evidence[0].http, { requests: 3, statuses: { "200": 2, "400": 1 } });
   assert.match(formatGateReport(result), /検証ゲート：合格[\s\S]*evidence\/shots\/home.png/);
+  assert.match(
+    formatGateReport(result),
+    /\| `evidence\/api\.har` \| http：リクエスト 3 件（200×2・400×1） \|/,
+  );
 });
 
 test("check が落ちたら、E2E に進まずに理由と出力を返す", async () => {

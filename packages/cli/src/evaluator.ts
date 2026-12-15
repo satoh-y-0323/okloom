@@ -794,7 +794,7 @@ ${input.investigation ?? ""}
 ${readCommands.replace(/^/gm, "    ")}
   - テスト:
 ${commands.replace(/^/gm, "    ")}
-- 検証ゲートの記録（読み取りだけ）: \`${input.gateOutDir}\`。\`gate.json\` が判定の全体、\`logs/\` がコマンドの出力、\`evidence/\` が E2E の証拠（プロジェクトからのパスと同じ並び）です
+- 検証ゲートの記録（読み取りだけ）: \`${input.gateOutDir}\`。\`gate.json\` が判定の全体、\`logs/\` がコマンドの出力、\`evidence/\` が E2E の証拠（プロジェクトからのパスと同じ並び）です。\`.har\` は API の E2E が送ったリクエストと受けた応答の記録（HAR）で、\`gate.json\` の evidence の \`http\` にリクエストの数と状態コードの内訳があります
 ${input.budget === undefined ? "" : `\n${input.budget}`}
 ## 返す形
 最後に、決まった形の JSON で判定を返してください。

@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "title": "PATCH /notes/:id でメモを更新する",
+  "base": "be52bc5ede372c2994faa4bbb435f7329132890c",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "criterion",
+      "text": "PATCH /notes/:id に {\"title\"} か {\"body\"} かその両方を送ると、渡した項目だけを変えたメモを 200 で返し、GET /notes/:id と保存先のファイルにも反映される"
+    },
+    {
+      "kind": "criterion",
+      "text": "API キーがない・違うと 401 で、メモは変わらない"
+    },
+    {
+      "kind": "criterion",
+      "text": "ないメモは 404、空の本文・空のタイトル・長すぎる値・知らない項目・型の違う値は 400 で、エラーは既存と同じ {\"error\":{\"code\",\"message\"}} の形"
+    },
+    {
+      "kind": "criterion",
+      "text": "e2e/ に、本物のサーバーに PATCH を送って応答と保存先のファイルを確かめるテストを足していて、既存の E2E の確かめ方を消したり緩めたりしていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "README の API の表に PATCH を足し、backlog から更新を外している"
+    }
+  ],
+  "tags": ["m7-232", "api"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/232",
+    "note": "API の機能を足す事例。状態コード・エラーの形・認証・DB の状態を E2E で確かめ、HAR の証拠を残す。ベースは examples/api-ts を足したコミット"
+  }
+}

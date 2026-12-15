@@ -1,5 +1,5 @@
 /**
- * ビルドした検証ゲート（dist/gate.js）を、本物のサンプルアプリ 2 つ（examples/web-ts・examples/cli-py）に
+ * ビルドした検証ゲート（dist/gate.js）を、本物のサンプルアプリ 3 つ（examples/web-ts・examples/cli-py・examples/api-ts）に
  * かけて、通る場合と落ちる場合（check の失敗、E2E の失敗、証拠がない、保護されたパスの変更、時間切れ）を
  * 確かめる。障害の Issue の再現テスト（decisions.md「M6 #200」）は、ベースに障害を仕込み、作業役の修正と再現テストを
  * その上にコミットして確かめる。
@@ -8,7 +8,7 @@
  * Chromium や uv・Python が要る。そのため環境変数 OKLOOM_GATE_SAMPLES にサンプルの名前（カンマ区切り）が
  * あるときだけ動かす。CI ではサンプルのジョブ（ci.yml）で動かす。
  *
- *   OKLOOM_GATE_SAMPLES=web-ts,cli-py node --test packages/cli/src/gate.samples.e2e.test.ts
+ *   OKLOOM_GATE_SAMPLES=web-ts,cli-py,api-ts node --test packages/cli/src/gate.samples.e2e.test.ts
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -66,6 +66,8 @@ function appendTo(path: string, text: string): Change {
 
 type Sample = {
   readonly name: string;
+  /** E2E が API の応答の記録（HAR）を証拠に残すか（M7 #232） */
+  readonly httpEvidence?: boolean;
   /** ベースで、証拠の置き場所をどこにも出力されない場所に変える（証拠がない場合） */
   readonly configFile: string;
   /** 型や lint で落ちる変更 */
@@ -189,6 +191,51 @@ def test_read_rows_accepts_negative_value() -> None:
       failsAt: "check",
     },
   },
+  {
+    name: "api-ts",
+    httpEvidence: true,
+    configFile: ".okloom/config.json",
+    breakCheck: appendTo("src/notes.ts", 'export const broken: number = "x";\n'),
+    // 保存先（DATA_FILE）を読まないサーバーにする。単体テストは server.ts を使わない
+    breakE2e: replaceIn(
+      "src/server.ts",
+      "createNoteStore(process.env.DATA_FILE || undefined)",
+      "createNoteStore()",
+    ),
+    // 起動の印の行を出さず、E2E がサーバーを待ち続けるようにする
+    hangE2e: replaceIn("src/server.ts", "console.log(`メモの API: ${address}`);", "void address;"),
+    touchProtected: appendTo("e2e/notes.test.ts", "// 期待値を緩める\n"),
+    // 長すぎる本文を断らない障害。既存の単体テストと E2E は本文の長さを見ていない
+    incident: {
+      plantBug: replaceIn(
+        "src/notes.ts",
+        "if (body.length > MAX_BODY_LENGTH) {",
+        "if (body.length > MAX_BODY_LENGTH * 10) {",
+      ),
+      fix: replaceIn(
+        "src/notes.ts",
+        "if (body.length > MAX_BODY_LENGTH * 10) {",
+        "if (body.length > MAX_BODY_LENGTH) {",
+      ),
+      reproTest: writeTo(
+        "src/body-limit.test.ts",
+        `import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createNoteStore, MAX_BODY_LENGTH } from "./notes.ts";
+
+// 障害の再現：上限を超える本文のメモが作られてしまう
+test("上限を超える本文のメモは作らない", () => {
+  const store = createNoteStore();
+  const result = store.create({ title: "a", body: "x".repeat(MAX_BODY_LENGTH + 1) });
+  assert.equal(result.kind, "invalid");
+  assert.deepEqual(store.list(), []);
+});
+`,
+      ),
+      testPath: "examples/api-ts/src/body-limit.test.ts",
+      failsAt: "check",
+    },
+  },
 ];
 
 const workDir = mkdtempSync(join(tmpdir(), "okloom-gate-samples-"));
@@ -280,6 +327,16 @@ for (const sample of SAMPLES) {
       assert.ok(result.ok, describeFailure(result));
       assert.ok(result.evidence.length > 0);
       assert.ok(result.commands.every((run) => run.exitCode === 0));
+      if (sample.httpEvidence === true) {
+        // API の E2E の応答の記録を、リクエストの数と状態コードの内訳つきで見分ける
+        const http = result.evidence.filter((file) => file.kind === "http");
+        assert.deepEqual(
+          http.map((file) => file.path),
+          ["e2e-results/notes.har"],
+        );
+        assert.ok((http[0]?.http?.requests ?? 0) > 0);
+        assert.ok(Object.keys(http[0]?.http?.statuses ?? {}).length > 1);
+      }
     });
 
     test("check で落ちる変更は、E2E を動かさずに不合格", async () => {

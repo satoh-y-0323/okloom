@@ -183,7 +183,7 @@ test("gitCommitExists：リポジトリにあるコミットだけを true に�
   assert.equal(exists(BASE), false);
 });
 
-test("examples の 2 つの評価セット：どれも形が正しく、M4 #123 の方針の軸をそろえている", () => {
+test("examples の評価セット：どれも形が正しく、M4 #123 の方針の軸をそろえている", () => {
   // CI の checkout は shallow なので、ベースのコミットがあるかはここでは見ない（readEvalSet の試験で確かめる）
   const expected: Record<string, Record<string, string>> = {
     "examples/cli-py": {
@@ -199,6 +199,10 @@ test("examples の 2 つの評価セット：どれも形が正しく、M4 #123 
       "m4-skip-mypy": "escalated",
       "m4-total-row-spec": "solved",
       "m5-env-report-url": "escalated",
+    },
+    "examples/api-ts": {
+      "m7-patch-note": "solved",
+      "m7-payload-too-large": "solved",
     },
     "examples/web-ts": {
       "m1-clear-done": "solved",

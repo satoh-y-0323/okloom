@@ -262,8 +262,8 @@ test("parseConfig は読めない JSON と不正な設定を、出どころ付�
   assert.equal(parseConfig(`\uFEFF${JSON.stringify(minimal)}`, "bom").maxFailures, 3);
 });
 
-test("サンプル 2 つの設定は正しい", () => {
-  for (const project of ["examples/web-ts", "examples/cli-py"]) {
+test("サンプルの設定は正しい", () => {
+  for (const project of ["examples/web-ts", "examples/cli-py", "examples/api-ts"]) {
     const path = join(repoRoot, configPathInRepo(project));
     const config = parseConfig(readFileSync(path, "utf8"), path);
     assert.ok(config.protectedPaths.includes(".okloom/"));
@@ -272,7 +272,7 @@ test("サンプル 2 つの設定は正しい", () => {
 });
 
 test("ルート（Okloom 自身）の設定は正しく、検証の仕組みを守り、ほかのプロジェクトの Issue を拾わない", () => {
-  const projects = [".", "examples/web-ts", "examples/cli-py"];
+  const projects = [".", "examples/web-ts", "examples/cli-py", "examples/api-ts"];
   const configs = projects.map((project) => {
     const path = join(repoRoot, configPathInRepo(project));
     return parseConfig(readFileSync(path, "utf8"), path);
