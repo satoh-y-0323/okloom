@@ -12,6 +12,9 @@
  * お試しモード（local-forge.ts。decisions.md「M7 #230」）の手元のファイルは、書けるのが手元の人だけなので、書き手を
  * 固定の名前 `local` とし、置き場所がその権限を admin として返す。規則はそのまま通す。
  *
+ * GitLab（gitlab.ts。decisions.md「M7 #231」）は、プロジェクトの役割を権限に写す（Developer 以上を write、Maintainer
+ * 以上を admin）。ユーザー名の形は置き場所ごとに確かめる（置き場所の isUserName。GitHub はログイン名の形 isLogin）。
+ *
  * 受け付けた入力も、作業役と評価役にはデータとして渡す（JSON の文字列。issue.ts・evaluator.ts）。
  */
 import { createHash } from "node:crypto";
@@ -70,17 +73,35 @@ export function isLogin(login: string): boolean {
   return /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(login);
 }
 
-/** 権限を読む必要のある書き手のログイン名（重複なし）。bot などは読まずに受け付けない */
-export function loginsToCheck(writers: readonly Writer[]): string[] {
+/**
+ * 置き場所のユーザー名として正しい形かを確かめる関数。置き場所（forge.ts の Forge）が isUserName を持てばそれ、
+ * なければ GitHub のログイン名の形（isLogin）。名前の形は置き場所ごとに違う（GitLab は gitlab.ts。decisions.md「M7 #231」）
+ */
+export function userNameCheck(reader: {
+  readonly isUserName?: ((name: string) => boolean) | undefined;
+}): (name: string) => boolean {
+  const check = reader.isUserName;
+  return check === undefined ? isLogin : (name) => check.call(reader, name);
+}
+
+/**
+ * 権限を読む必要のある書き手のログイン名（重複なし）。bot などは読まずに受け付けない。isName は置き場所の
+ * ユーザー名の形（既定は GitHub のログイン名の形）
+ */
+export function loginsToCheck(
+  writers: readonly Writer[],
+  isName: (name: string) => boolean = isLogin,
+): string[] {
   const logins = writers.flatMap((writer) =>
-    writer.type === "User" && writer.login !== null && isLogin(writer.login) ? [writer.login] : [],
+    writer.type === "User" && writer.login !== null && isName(writer.login) ? [writer.login] : [],
   );
   return [...new Set(logins)];
 }
 
 /**
  * 1 つの入力を受け付けるか。permissions はログイン名ごとの権限（loginsToCheck の分）。
- * complete が false（書き換えの履歴を読み切れなかった）なら受け付けない
+ * complete が false（書き換えの履歴を読み切れなかった）なら受け付けない。名前の形は、permissions にある名前（置き場所が
+ * 自分の名前の形で確かめてから権限を読んだもの）か、GitHub のログイン名の形のものだけを正しいとみなす
  */
 export function judgeInput(input: {
   readonly kind: InputKind;
@@ -125,7 +146,7 @@ export function judgeInput(input: {
       reject(null, "アカウントが消えているか、読めません");
     } else if (writer.type !== "User") {
       reject(null, `人のアカウントではありません（${writer.type}）`);
-    } else if (!isLogin(writer.login)) {
+    } else if (!input.permissions.has(writer.login) && !isLogin(writer.login)) {
       reject(null, "ログイン名の形が正しくありません");
     } else {
       const permission = input.permissions.get(writer.login) ?? "none";
@@ -273,11 +294,13 @@ ${formatRejected(rejected)
 書き込み権限のある人が中身を確かめ、新しい Issue として書き直してから、取り込むラベルを付けてください。この Issue には \`${label}\` を付けたので、Okloom はもう拾いません。`;
 }
 
-/** 権限と Issue を読む相手（github.ts の GitHub。テストでは差し替える） */
+/** 権限と Issue を読む相手（置き場所の口 forge.ts の Forge。テストでは差し替える） */
 export type TrustReader = {
   issueContent(issue: number): IssueContent;
   issueComments(issue: number): IssueComments;
   permissionOf(login: string): Permission;
+  /** 置き場所のユーザー名として正しい形か。なければ GitHub のログイン名の形（isLogin） */
+  readonly isUserName?: ((name: string) => boolean) | undefined;
 };
 
 /** 書き手の権限を読む。cache に同じ実行で読んだ分を置き、同じ人を何度も読まない */
@@ -286,7 +309,7 @@ export function readPermissions(
   writers: readonly Writer[],
   cache: Map<string, Permission> = new Map(),
 ): Map<string, Permission> {
-  for (const login of loginsToCheck(writers)) {
+  for (const login of loginsToCheck(writers, userNameCheck(reader))) {
     if (!cache.has(login)) cache.set(login, reader.permissionOf(login));
   }
   return cache;

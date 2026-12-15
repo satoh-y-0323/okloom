@@ -30,6 +30,7 @@ import { withoutCredentials } from "./investigation.ts";
 import { inspectRepository } from "./readiness.ts";
 import { newRunId } from "./run.ts";
 import { securityFixCommand } from "./security-fix.ts";
+import { securityForgeRefusal } from "./security-forge.ts";
 
 /** GitHub のアドバイザリーの ID（GHSA-xxxx-xxxx-xxxx）。英小文字のうち使う文字は GitHub が決めている */
 export const GHSA_ID_PATTERN = /^GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}$/;
@@ -480,6 +481,12 @@ export async function securityCommand(options: SecurityOptions, output: Output):
   const info = inspectRepository(options.root);
   if (!info.ok) {
     say(info.reason);
+    return 1;
+  }
+  // GitLab のプロジェクトでは、設定も読まずに理由を示して止まる（security-forge.ts）
+  const refusal = securityForgeRefusal(info.top, env);
+  if (refusal !== null) {
+    say(refusal);
     return 1;
   }
   let config: OkloomConfig;

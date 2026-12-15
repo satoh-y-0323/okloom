@@ -52,6 +52,7 @@ import {
   securityDirOf,
   startedInsideRunner,
 } from "./security.ts";
+import { securityForgeRefusal } from "./security-forge.ts";
 import { stackNotesAtRef } from "./stack-pack.ts";
 import { chooseStrategy } from "./strategy.ts";
 
@@ -276,6 +277,12 @@ export async function securityFixCommand(
   const info = inspectRepository(options.root);
   if (!info.ok) {
     say(info.reason);
+    return 1;
+  }
+  // GitLab のプロジェクトでは、設定も読まずに理由を示して止まる（security-forge.ts）
+  const refusal = securityForgeRefusal(info.top, env);
+  if (refusal !== null) {
+    say(refusal);
     return 1;
   }
   let baseDir: string;

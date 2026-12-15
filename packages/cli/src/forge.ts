@@ -1,19 +1,21 @@
 /**
- * Issue と PR の置き場所（GitHub と、お試しモードの手元のファイル）を読み書きする口（docs/architecture.md「Issue と PR の
- * 置き場所の口」「お試しモード」。docs/decisions.md「M7 #229」「M7 #230」）。
+ * Issue と PR の置き場所（GitHub・GitLab と、お試しモードの手元のファイル）を読み書きする口（docs/architecture.md「Issue と
+ * PR の置き場所の口」「お試しモード」「GitLab」。docs/decisions.md「M7 #229」「M7 #230」「M7 #231」）。
  *
  * - 呼ぶ側（run.ts・merge.ts・stop.ts・audit.ts・metrics.ts・misses.ts・incident-cases.ts・rules.ts・
  *   init-project-layer.ts・base-branch.ts）は、`open-forge.ts` の `openForge` で開いた `Forge` だけを使い、
- *   置き場所の実装（github.ts・local-forge.ts）を直接使わない
- * - 失敗は `ForgeError`（置き場所の実装の失敗はこれを継ぐ。GitHub は `GitHubError`）
+ *   置き場所の実装（github.ts・gitlab.ts・local-forge.ts）を直接使わない
+ * - 失敗は `ForgeError`（置き場所の実装の失敗はこれを継ぐ。GitHub は `GitHubError`、GitLab は `GitLabError`）
  * - PR は URL の文字列で、Issue は番号で指す
  * - 状態の言葉（PR の `state` の OPEN・CLOSED・MERGED、`mergeStateStatus`、`reviewDecision`、レビューの状態、
  *   PR の操作の種類）は GitHub の言葉をそのまま共通の言葉にする。ほかの置き場所の実装は、この言葉に写して返す
+ *   （GitLab のマージリクエストは PR として扱い、写し方は gitlab.ts に書く）
  * - CI を待つ材料（`ci`）は任意の機能。持たない置き場所では、自動マージは CI を待たない
  * - GitHub だけの機能（セキュリティアドバイザリー・一時的な非公開フォーク・読むだけの gh に絞る守り）は口に入れない。
- *   `okloom security`（security.ts・security-fix.ts・evidence.ts）は github.ts の `GitHub` を直接使う
+ *   `okloom security`（security.ts・security-fix.ts・evidence.ts）は github.ts の `GitHub` を直接使い、GitLab の
+ *   プロジェクトでは理由を示して止まる（security-forge.ts）
  */
-import type { WorkflowRun } from "./ci-expectation.ts";
+import type { CiDefinitions, WorkflowRun } from "./ci-expectation.ts";
 import type { IssueComments, IssueContent, Permission, Writer } from "./trust.ts";
 
 /** 取り込み中の印 */
@@ -183,17 +185,26 @@ export type PullRequestActivity = {
 export type ForgeCi = {
   /** ベースブランチの必須チェックの名前。読めなければ ForgeError */
   requiredStatusChecks(branch: string): string[];
-  /** コミットに付いた CI の実行 */
+  /** コミットに付いた CI の実行（GitHub はワークフローの実行、GitLab はパイプライン） */
   workflowRuns(commit: string): WorkflowRun[];
+  /** head のコミットの CI の定義の読み方（GitHub Actions・GitLab CI） */
+  readonly definitions: CiDefinitions;
 };
 
 /** Issue と PR の置き場所の口。失敗はどれも ForgeError を投げる */
 export type Forge = {
+  /** 置き場所の種類（監査ログの書き手の種類に使う。なければ GitHub として扱う） */
+  readonly kind?: "github" | "gitlab" | "local" | undefined;
   // ---- リポジトリ ----
   /** 既定のブランチ */
   defaultBranch(): string;
   /** ユーザーのリポジトリへの権限。ユーザーがいなければ none */
   permissionOf(login: string): Permission;
+  /**
+   * 置き場所のユーザー名として正しい形か（API に渡す前に確かめる。trust.ts の userNameCheck）。なければ GitHub の
+   * ログイン名の形
+   */
+  readonly isUserName?: ((name: string) => boolean) | undefined;
   /** Okloom が使うラベル（OKLOOM_LABELS）を作る。あれば色と説明を合わせる */
   ensureLabels(): void;
 

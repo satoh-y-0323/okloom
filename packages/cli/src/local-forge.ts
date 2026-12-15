@@ -176,6 +176,7 @@ function gitOf(
 
 /** 手元のファイルの置き場所。ひとつの okloom の実行の中で使う（ほかの実行と同時に書くことは考えない） */
 export class LocalForge implements Forge {
+  readonly kind = "local";
   readonly #repoRoot: string;
   readonly #projectDir: string;
   readonly #issueLabels: readonly string[];

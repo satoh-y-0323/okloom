@@ -20,7 +20,7 @@ import { recordAuditEvent } from "./audit.ts";
 import type { Output } from "./cli.ts";
 import { type Forge, ForgeError, LABEL_STOP } from "./forge.ts";
 import { openForge } from "./open-forge.ts";
-import { isLogin, TRUSTED_PERMISSIONS } from "./trust.ts";
+import { TRUSTED_PERMISSIONS, userNameCheck } from "./trust.ts";
 
 /** 止まっているときの `okloom run`・`okloom retry`・`okloom stop --status` の終了コード */
 export const STOP_EXIT_CODE = 3;
@@ -157,7 +157,10 @@ export function writeLocalStop(file: string, content: LocalStopFile): void {
 }
 
 /** GitHub から読むもの（テストで差し替えられるように、GitHub の一部だけ） */
-export type StopReader = Pick<Forge, "listOpenIssues" | "labelEvents" | "permissionOf">;
+export type StopReader = Pick<
+  Forge,
+  "listOpenIssues" | "labelEvents" | "permissionOf" | "isUserName"
+>;
 
 /** 置き場所（GitHub）の合図を読む。読めなければ ForgeError を投げる */
 export function readGitHubStop(forge: StopReader): StopState {
@@ -171,7 +174,12 @@ export function readGitHubStop(forge: StopReader): StopState {
       continue;
     }
     const actor = last.actor;
-    if (actor === null || actor.type !== "User" || actor.login === null || !isLogin(actor.login)) {
+    if (
+      actor === null ||
+      actor.type !== "User" ||
+      actor.login === null ||
+      !userNameCheck(forge)(actor.login)
+    ) {
       ignored.push(
         `${where}：${LABEL_STOP} を付けたのが人のアカウントではありません（${actor?.type ?? "不明"} ${actor?.login ?? ""}）`.trimEnd(),
       );

@@ -564,7 +564,7 @@ test("origin/HEAD がなくても、origin の既定のブランチを見つけ�
   assert.equal(unknown.code, 1, unknown.detail);
   assert.match(
     unknown.stderr,
-    /origin の既定のブランチがわかりません: [^\n]*gh repo view でもわかりませんでした[\s\S]*--base でベースのブランチを指定する/,
+    /origin の既定のブランチがわかりません: [^\n]*置き場所（gh・glab）でもわかりませんでした[\s\S]*--base でベースのブランチを指定する/,
     unknown.detail,
   );
 });

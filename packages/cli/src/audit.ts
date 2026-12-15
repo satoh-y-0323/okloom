@@ -79,6 +79,8 @@ export type AuditActor =
   | { readonly kind: "okloom" }
   /** GitHub で操作した人（ログイン名と、User・Bot などの種類） */
   | { readonly kind: "github"; readonly login: string | null; readonly type: string }
+  /** GitLab で操作した人（ユーザー名と、User・Bot などの種類。decisions.md「M7 #231」） */
+  | { readonly kind: "gitlab"; readonly login: string | null; readonly type: string }
   /** 手元でコマンドを動かした人（OS のユーザー名と git の user.name） */
   | { readonly kind: "local"; readonly name: string };
 
@@ -782,18 +784,19 @@ const ACTIVITY_TYPES: Record<PullRequestActivity["kind"], AuditEventType> = {
   PullRequestReview: "pr_reviewed",
 };
 
-/** GitHub の PR の操作を出来事にする */
+/** 置き場所（GitHub・GitLab）の PR の操作を出来事にする。forge はした人の置き場所 */
 export function activityEvents(
   pr: string,
   owner: { readonly runId: string; readonly issue: number | null },
   activity: readonly PullRequestActivity[],
+  forge: "github" | "gitlab" = "github",
 ): AuditEvent[] {
   return activity.map((a) => ({
     key: `gh:${pr}:${a.id}`,
     type: ACTIVITY_TYPES[a.kind],
     time: a.at,
     actor: {
-      kind: "github",
+      kind: forge,
       login: a.actor?.login ?? null,
       type: a.actor?.type ?? "Unknown",
     },
@@ -831,8 +834,10 @@ export type SyncResult = {
   readonly warnings: readonly string[];
 };
 
-/** PR の操作を読むもの（GitHub。テストで差し替える） */
+/** PR の操作を読むもの（GitHub・GitLab。テストで差し替える） */
 export type ActivityReader = {
+  /** 置き場所の種類（した人の書き方に使う。なければ GitHub） */
+  readonly kind?: "github" | "gitlab" | "local" | undefined;
   /** PR ごとの操作か、読めなかった理由（forge.ts。まとめて読み、PR の数だけ gh を起動しない） */
   readonly pullRequestActivities: (
     prs: readonly string[],
@@ -883,13 +888,18 @@ export function syncAudit(input: {
     const read = open.length === 0 ? new Map() : input.forge.pullRequestActivities(open);
     for (const pr of open) {
       const owner = owners.get(pr);
-      const activity = read.get(pr) ?? new ForgeError("GitHub が答えを返しませんでした");
+      const activity = read.get(pr) ?? new ForgeError("置き場所が答えを返しませんでした");
       if (owner === undefined) continue;
       if (activity instanceof ForgeError) {
-        warnings.push(`${pr} の操作を GitHub から読めません: ${activity.message}`);
+        warnings.push(`${pr} の操作を置き場所から読めません: ${activity.message}`);
         continue;
       }
-      for (const event of activityEvents(pr, owner, activity)) {
+      for (const event of activityEvents(
+        pr,
+        owner,
+        activity,
+        input.forge.kind === "gitlab" ? "gitlab" : "github",
+      )) {
         if (!keys.has(event.key)) events.push(event);
       }
     }
@@ -1105,6 +1115,7 @@ function actorText(actor: AuditActor): string {
     case "okloom":
       return "Okloom";
     case "github":
+    case "gitlab":
       return `@${actor.login ?? "（不明）"}${actor.type === "User" ? "" : `（${actor.type}）`}`;
     case "local":
       return actor.name;

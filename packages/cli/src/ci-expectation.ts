@@ -16,6 +16,10 @@
  * - unknown（分からない）：必須チェックが読めない・ワークフローに条件がある・読めない・head のコミットのメッセージに
  *   `[skip ci]` などがある・外部の CI の定義がある（そのうえで expected の材料がない）。チェックか実行が現れるまで
  *   待ち、現れたら expected と同じに終わるまで待つ。現れないまま時間の上限を過ぎたら、merge.ts が人に回す
+ *
+ * CI の定義の読み方は置き場所ごと（CiDefinitions。置き場所の口 forge.ts の ForgeCi.definitions）。GitHub は上のとおり
+ * （GITHUB_ACTIONS）。GitLab は gitlab.ts（プロジェクトの「パイプラインが成功しないとマージできない」と .gitlab-ci.yml。
+ * docs/decisions.md「M7 #231」）
  */
 import type { PullRequestCheck } from "./forge.ts";
 
@@ -41,7 +45,7 @@ export type WorkflowTrigger = {
   readonly name: string;
   /** always：条件なしで動く。never：動かない。conditional：条件があるか読めず、分からない */
   readonly pullRequest: "always" | "never" | "conditional";
-  /** conditional・never の理由 */
+  /** conditional・never の理由（always では GitHub Actions は空、GitLab CI は根拠の文） */
   readonly detail: string;
 };
 
@@ -289,6 +293,42 @@ export function readWorkflowTrigger(
   return result("never", "pull_request で動きません");
 }
 
+/**
+ * head のコミットの CI の定義の読み方（置き場所ごと。forge.ts の ForgeCi.definitions）。merge.ts が git で
+ * paths の下のファイルの一覧と中身を読み、ここに渡す
+ */
+export type CiDefinitions = {
+  /** 表示に使う CI の名前（GitHub Actions・GitLab CI） */
+  readonly name: string;
+  /** git ls-tree で一覧を読むパス（ディレクトリは末尾の / なし） */
+  paths(): readonly string[];
+  /** 一覧のファイルから、この PR で CI が動くかを読む。read はそのコミットのファイルの中身 */
+  triggers(
+    files: readonly string[],
+    read: (file: string) => string,
+    baseBranch: string,
+  ): WorkflowTrigger[];
+  /** この置き場所の CI 以外の CI の定義 */
+  externalCi(files: readonly string[]): string[];
+  /** head のコミットのメッセージの、CI を動かさない印 */
+  skipCi(message: string): string | null;
+  /** CI の定義が 1 つもないときの根拠の文 */
+  readonly noDefinitions: string;
+};
+
+/** GitHub Actions（.github/workflows/*.yml） */
+export const GITHUB_ACTIONS: CiDefinitions = {
+  name: "GitHub Actions",
+  paths: () => [WORKFLOWS_DIR, ...EXTERNAL_CI_FILES.map((entry) => entry.replace(/\/$/, ""))],
+  triggers: (files, read, baseBranch) =>
+    files
+      .filter((file) => /^\.github\/workflows\/[^/]+\.ya?ml$/.test(file))
+      .map((file) => readWorkflowTrigger(file, read(file), baseBranch)),
+  externalCi: externalCiFiles,
+  skipCi: skipCiMarker,
+  noDefinitions: `${WORKFLOWS_DIR} にワークフローはありません`,
+};
+
 // ---- 判定 ----
 
 export function judgeCiExpectation(input: {
@@ -296,7 +336,10 @@ export function judgeCiExpectation(input: {
   readonly workflows: readonly WorkflowTrigger[];
   readonly externalCi: readonly string[];
   readonly skipCi: string | null;
+  /** CI の定義の読み方（根拠の文に使う）。既定は GitHub Actions */
+  readonly definitions?: Pick<CiDefinitions, "name" | "noDefinitions">;
 }): CiExpectation {
+  const definitions = input.definitions ?? GITHUB_ACTIONS;
   const requiredChecks = input.required.ok ? [...new Set(input.required.names)] : [];
   const always = input.workflows.filter((w) => w.pullRequest === "always");
   const workflows = [...new Set(always.map((w) => w.name))];
@@ -312,7 +355,11 @@ export function judgeCiExpectation(input: {
     uncertain.push(`ベースブランチの必須チェックを読めません（${input.required.error}）`);
   }
   for (const w of always) {
-    reasons.push(`ワークフロー ${w.name}（${w.file}）が pull_request で動きます`);
+    reasons.push(
+      w.detail === ""
+        ? `ワークフロー ${w.name}（${w.file}）が pull_request で動きます`
+        : `${w.name}（${w.file}）：${w.detail}`,
+    );
   }
   for (const w of input.workflows) {
     if (w.pullRequest === "conditional") {
@@ -322,12 +369,14 @@ export function judgeCiExpectation(input: {
   if (input.workflows.every((w) => w.pullRequest === "never")) {
     reasons.push(
       input.workflows.length === 0
-        ? `${WORKFLOWS_DIR} にワークフローはありません`
+        ? definitions.noDefinitions
         : "pull_request で動くワークフローはありません",
     );
   }
   if (input.externalCi.length > 0) {
-    uncertain.push(`GitHub Actions 以外の CI の定義があります：${input.externalCi.join("、")}`);
+    uncertain.push(
+      `${definitions.name} 以外の CI の定義があります：${input.externalCi.join("、")}`,
+    );
   }
   if (input.skipCi !== null) {
     uncertain.push(

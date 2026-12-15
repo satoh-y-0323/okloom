@@ -120,6 +120,17 @@ Add `.okloom/inbox/` and `.okloom/outbox/` to your `.gitignore` unless you want 
 
 **Moving to GitHub.** `.okloom/config.json` and the run records stay as they are. Push the repository to GitHub, create an Issue from each inbox file you still want done (same headings) and add the labels in `issueLabels`, then run `okloom run` without `--local`.
 
+### Use it with GitLab
+
+Okloom also works with GitLab (gitlab.com and self-managed GitLab): Issues, merge requests, waiting for the pipeline and auto-merge go through the same verification and safety checks as on GitHub. Write Issues with the same headings and labels; Okloom opens a merge request where it would open a PR.
+
+1. Install the GitLab CLI `glab` (see the [glab install page](https://gitlab.com/gitlab-org/cli#installation); for example `winget install glab.glab`, `brew install glab`) and log in: `glab auth login`, or `glab auth login --hostname gitlab.example.com` for a self-managed GitLab. Okloom calls only `glab api` and never handles your token.
+2. Okloom uses GitLab when `origin` points to gitlab.com. For a self-managed GitLab, set it once per clone: `git config okloom.forge gitlab`. The host and project path (`group/subgroup/project`) come from the `origin` URL.
+3. Writers need the Developer role or higher in the project (Maintainer and Owner count as admin); Reporter, Guest, bots and non-members are not trusted, just like read-only users on GitHub.
+4. Okloom waits for the pipeline of the merge request's head commit when "Pipelines must succeed" is on or `.gitlab-ci.yml` runs on every push; a `.gitlab-ci.yml` with `rules`, `only`, `except`, `workflow`, `include`, `trigger` or `when` is waited for until it appears or the time limit is reached.
+
+`okloom security` does not work on GitLab: it relies on GitHub security advisories and temporary private forks, which GitLab does not have. On GitLab, handle a security report with confidential issues and merge requests yourself.
+
 ## Install the Claude Code plugin
 
 The plugin ships the worker agent that `okloom run` starts. This repository is its marketplace:
@@ -296,6 +307,17 @@ GitHub を整える前に、Okloom が何をしてくれるか・費用がどれ
 `.okloom/inbox/` と `.okloom/outbox/` は、コミットしないなら `.gitignore` に足してください。実行記録・監査ログ・`okloom metrics`・`okloom clean` はいつもどおり使えます（`okloom metrics` は、お試しモードのブランチを、マージしたかのわからない PR として数えます）。ファイルは自分のマシンで書くものなので、Okloom は書いた人を書き込み権限のある人として扱います。
 
 **GitHub の運用に移るとき。** `.okloom/config.json` と実行記録はそのまま使えます。リポジトリを GitHub に push し、まだ片付いていない inbox のファイルを同じ見出しの Issue にして `issueLabels` のラベルを付け、`--local` を外して `okloom run` を動かします。
+
+#### 7. GitLab で使う
+
+Okloom は GitLab（gitlab.com と自前の GitLab）でも動きます。Issue・マージリクエスト・パイプラインを待つ・自動マージを、GitHub と同じ検証と安全対策で通します。Issue は同じ見出しとラベルで書きます。PR を作るところで、マージリクエストを作ります。
+
+1. GitLab の CLI `glab` を入れ（[glab のインストールのページ](https://gitlab.com/gitlab-org/cli#installation)。例：`winget install glab.glab`・`brew install glab`）、ログインします：`glab auth login`、自前の GitLab は `glab auth login --hostname gitlab.example.com`。Okloom は `glab api` だけを呼び、トークンを扱いません
+2. `origin` が gitlab.com なら GitLab として動きます。自前の GitLab は、クローンごとに 1 回 `git config okloom.forge gitlab` を設定します。ホストとプロジェクトのパス（`group/subgroup/project`）は `origin` の URL から決まります
+3. Issue を書く人と書き換える人には、プロジェクトの Developer 以上の役割が要ります（Maintainer と Owner は admin として扱います）。Reporter・Guest・bot・メンバーでない人は、GitHub の読み取りだけの人と同じく受け付けません
+4. 「パイプラインが成功しないとマージできない」が有効か、`.gitlab-ci.yml` が push のたびに動く形なら、マージリクエストの head のコミットのパイプラインを待ちます。`.gitlab-ci.yml` に `rules`・`only`・`except`・`workflow`・`include`・`trigger`・`when` があれば、パイプラインが現れるか時間の上限まで待ちます
+
+`okloom security` は GitLab では動きません。GitHub のセキュリティアドバイザリーと一時的な非公開フォークが前提で、GitLab にはそれに当たるものがないためです。GitLab では、機密の Issue とマージリクエストで人が対応してください。
 
 ### 利用者向けの注意（安全）
 
