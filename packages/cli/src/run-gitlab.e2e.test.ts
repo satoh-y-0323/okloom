@@ -7,13 +7,17 @@
  *
  * 確かめること：取り込み（Developer 以上だけを受け付ける。名前の形は GitLab のもの）・合格して自動マージ（パイプラインを
  * 待つ）・人に回す・取り込んだ後の書き換えで人に回す・障害の Issue の質問と再開・マージした Issue を GitLab が MR の
- * `Closes` で後で閉じるのを待つ（#266）
+ * `Closes` で後で閉じるのを待つ（#266）・置き場所に合った言葉（自動マージの出力・okloom metrics の表とヘルプ・緊急停止の
+ * run.json と監査ログ。#267）
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { auditFileOf } from "./audit.ts";
+import { readRunRecords, runsDirOf } from "./records.ts";
+import { STOP_EXIT_CODE } from "./stop.ts";
 import { type CliRun, fakeClaudeLog, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGlabIssue, FakeGlabState } from "./testing/fake-glab.ts";
@@ -21,6 +25,7 @@ import {
   baseEnv,
   CHECK,
   E2E,
+  entry,
   evaluator,
   fakeClaude,
   fakeGh,
@@ -140,30 +145,35 @@ function scenario(
             .filter(Boolean)
             .map((line) => JSON.parse(line) as FakeCall)
         : [],
-    run: (...args: string[]): CliRun =>
-      runCli(["run", ...args], {
-        cwd: join(user, "app"),
-        logs: [
-          {
-            title: `偽の glab の呼び出し（${glabState}.calls.jsonl）`,
-            file: `${glabState}.calls.jsonl`,
-          },
-          fakeClaudeLog(script),
-        ],
-        env: {
-          ...baseEnv,
-          OKLOOM_HOME: home,
-          OKLOOM_GLAB: fakeGlab,
-          OKLOOM_FAKE_GLAB_STATE: glabState,
-          OKLOOM_GH: fakeGh,
-          OKLOOM_FAKE_GH_STATE: ghState,
-          OKLOOM_CLAUDE: fakeClaude,
-          OKLOOM_FAKE_CLAUDE_SCRIPT: script,
-          OKLOOM_MERGE_POLL_MS: "10",
-          ...env,
-        },
-      }),
+    run: (...args: string[]): CliRun => cli("run", ...args),
+    cli,
   };
+
+  /** 同じ偽の glab・claude で okloom のコマンドを動かす */
+  function cli(...args: string[]): CliRun {
+    return runCli(args, {
+      cwd: join(user, "app"),
+      logs: [
+        {
+          title: `偽の glab の呼び出し（${glabState}.calls.jsonl）`,
+          file: `${glabState}.calls.jsonl`,
+        },
+        fakeClaudeLog(script),
+      ],
+      env: {
+        ...baseEnv,
+        OKLOOM_HOME: home,
+        OKLOOM_GLAB: fakeGlab,
+        OKLOOM_FAKE_GLAB_STATE: glabState,
+        OKLOOM_GH: fakeGh,
+        OKLOOM_FAKE_GH_STATE: ghState,
+        OKLOOM_CLAUDE: fakeClaude,
+        OKLOOM_FAKE_CLAUDE_SCRIPT: script,
+        OKLOOM_MERGE_POLL_MS: "10",
+        ...env,
+      },
+    });
+  }
 }
 
 const issueOf = (
@@ -359,6 +369,20 @@ test("GitLab：Developer 以上が書いた Issue だけを取り込み、合格
   }
   assert.ok(calls.some((args) => args.includes("projects/group%2Fapp/merge_requests/1/merge")));
   assert.equal(s.ghCalled(), false);
+  // 置き場所に合った言葉（#267）：自動マージの出力に GitHub と書かない
+  assert.doesNotMatch(result.stdout, /GitHub/, result.detail);
+
+  // okloom metrics の Issue ごとの表は、MR を GitLab の書き方（!<iid>）で書き、URL の前に # を付けない（#267）
+  const metrics = s.cli("metrics");
+  assert.equal(metrics.status, 0, metrics.detail);
+  assert.match(metrics.stdout, /\| #1 \| [^\n]*!1 \|/, metrics.detail);
+  assert.doesNotMatch(metrics.stdout, /#https?:/, metrics.detail);
+  assert.equal(s.ghCalled(), false);
+  const help = s.cli("metrics", "--help");
+  assert.equal(help.status, 0, help.detail);
+  assert.match(help.stdout, /置き場所（GitHub・GitLab）から/, help.detail);
+  assert.match(help.stdout, /OKLOOM_GLAB/, help.detail);
+  assert.doesNotMatch(help.stdout, /gh がいまのリポジトリから決める/, help.detail);
 });
 
 // #266：GitLab は MR の Closes で Issue を閉じる処理を後でする。上の試験の後に置き、ベースブランチを順に進める
@@ -464,4 +488,73 @@ test("GitLab：okloom security は GitHub のアドバイザリーが前提な�
   }
   assert.equal(s.ghCalled(), false);
   assert.deepEqual(s.glabCalls(), []);
+});
+
+// #267：緊急停止の合図を GitLab のものとして記録し、表示も GitLab と書く。作業役の間に止め、push しないので最後に置く
+test("GitLab：作業役の間に okloom stop で止めると、合図を GitLab のものとして run.json と監査ログに残し、resume で外す", () => {
+  const stopping = [process.execPath, entry, "stop", "--reason", "本番で障害"];
+  const base = worker("stopped", ["Issue #1"]);
+  const s = scenario(
+    "stop",
+    [issueOf(1, "value を stopped にする", "dev.user")],
+    [{ ...base, commands: [...(base.commands ?? []), stopping] }],
+    // okloom stop が作る停止の Issue のラベルは、Developer の dev.user が付けたことになる
+    { viewer: "dev.user" },
+  );
+  const before = remoteMain();
+  const first = s.run();
+  assert.equal(first.status, STOP_EXIT_CODE, first.detail);
+  assert.match(first.stdout, /緊急停止の合図があったので、検証ゲートの前で止めます/, first.detail);
+  const stopIssue = s.state().issues.find((i) => i.labels.includes("okloom:stop"));
+  assert.ok(stopIssue, first.detail);
+  const stopUrl = `https://gitlab.example.test/group/app/-/issues/${stopIssue.iid}`;
+
+  // run.json：合図の出どころは gitlab
+  const runs = readRunRecords(runsDirOf(user)).runs.filter(
+    (r) => r.run.issue.title === "value を stopped にする",
+  );
+  assert.equal(runs.length, 1);
+  const stopped = runs[0]?.run;
+  assert.equal(stopped?.status, "stopped");
+  const [signal] = stopped?.stop?.signals ?? [];
+  assert.equal(signal?.source, "gitlab");
+  assert.equal(signal?.by, "dev.user");
+  assert.equal(signal?.issue, stopUrl);
+  assert.equal(remoteMain(), before);
+
+  // 止まっている間の表示
+  const status = s.cli("stop", "--status");
+  assert.equal(status.status, STOP_EXIT_CODE, status.detail);
+  assert.match(
+    status.stdout,
+    new RegExp(`緊急停止中です:\\n  - ${stopUrl}・止めた人 dev\\.user`),
+    status.detail,
+  );
+
+  const resumed = s.cli("resume");
+  assert.equal(resumed.status, 0, resumed.detail);
+  assert.match(
+    resumed.stdout,
+    new RegExp(`停止の Issue #${stopIssue.iid} を閉じました（${stopUrl}）`),
+  );
+  assert.equal(s.issue(stopIssue.iid)?.state, "closed");
+
+  // 監査ログ：scope は gitlab で、表示は GitLab
+  const lines = readFileSync(auditFileOf(user), "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { event: { type: string; data: Record<string, unknown> } });
+  const scopes = lines
+    .filter((l) => l.event.type === "stop" || l.event.type === "resume")
+    .map((l) => [l.event.type, l.event.data.scope]);
+  assert.deepEqual(scopes, [
+    ["stop", "gitlab"],
+    ["resume", "gitlab"],
+  ]);
+  const show = s.cli("audit", "show");
+  assert.equal(show.status, 0, show.detail);
+  assert.match(show.stdout, /緊急停止（GitLab）/, show.detail);
+  assert.match(show.stdout, /再開（GitLab）/, show.detail);
+  assert.doesNotMatch(show.stdout, /（github）|（GitHub）/, show.detail);
+  assert.equal(s.ghCalled(), false);
 });

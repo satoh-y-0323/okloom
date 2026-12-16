@@ -9,7 +9,8 @@ import {
   createStopGuard,
   formatStoppedIssueComment,
   formatStopReason,
-  readGitHubStop,
+  formatStopSignal,
+  readForgeStop,
   readLocalStop,
   readStop,
   type StopReader,
@@ -74,7 +75,7 @@ test("GitHub の合図：最後に okloom:stop を付けた人に書き込み権
     },
     permissions: { admin1: "admin", outsider: "read" },
   });
-  const state = readGitHubStop(github);
+  const state = readForgeStop(github);
   assert.deepEqual(state.signals, [
     {
       source: "github",
@@ -99,6 +100,44 @@ test("GitHub を読めなければ、止まっているものとして扱う（�
   assert.equal(state.signals[0]?.source, "github");
   assert.equal(state.signals[0]?.by, null);
   assert.match(state.signals[0]?.reason ?? "", /読めませんでした.*HTTP 502/);
+});
+
+test("GitLab の合図：出どころを gitlab として残し、表示も GitLab と書く（#267）", () => {
+  const gitlab = {
+    ...reader({
+      issues: [stopIssue(1)],
+      events: { 1: [{ actor: user("dev.user"), createdAt: "2026-12-14T01:00:00Z" }] },
+      permissions: { "dev.user": "write" },
+    }),
+    kind: "gitlab" as const,
+    isUserName: (name: string) => /^[\w.-]+$/.test(name),
+  };
+  const [signal] = readForgeStop(gitlab).signals;
+  assert.equal(signal?.source, "gitlab");
+  assert.equal(signal?.by, "dev.user");
+
+  const failed = readStop(join(dir, "none", "STOP"), {
+    ...reader({ issues: [], events: {}, fail: true }),
+    kind: "gitlab",
+  });
+  const [unreadable] = failed.signals;
+  assert.equal(unreadable?.source, "gitlab");
+  assert.match(unreadable?.reason ?? "", /^GitLab の停止の合図を読めませんでした/);
+  assert.ok(unreadable);
+  assert.match(formatStopSignal(unreadable), /^GitLab・理由「GitLab の停止の合図を/);
+  assert.match(
+    formatStoppedIssueComment({
+      runId: "r",
+      branch: "b",
+      stop: { checkpoint: "gate", detectedAt: "2026-12-14T01:00:00Z", signals: [unreadable] },
+    }),
+    /- GitLab の停止の合図を読めなかった/,
+  );
+  // 古い実行記録の "github" は GitHub の合図として読む
+  assert.match(
+    formatStopSignal({ source: "github", by: null, at: null, reason: null, issue: null }),
+    /^GitHub$/,
+  );
 });
 
 test("手元の合図：ファイルの止めた人・時刻・理由を読み、読めないファイルも合図とみなす。GitHub の合図と合わせる", () => {

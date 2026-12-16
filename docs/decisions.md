@@ -1525,6 +1525,19 @@ M7 の通し試験（#239）の GitLab #2 で、main（既定のブランチ）�
 | 既定のブランチを読めなかったとき | 待たずに、開いていれば閉じる（これまでと同じ）。理由は「既定のブランチを読めず、`Closes` で閉じられるかが分からない」と事実に合わせる | 閉じないと次の実行が取り込み直す（M2 #62）。読めないことを既定のブランチ以外と言わない |
 | 確かめ方 | 偽の glab に、既定のブランチへのマージの後、`Closes` の Issue を決めた回数の読み取りまで開いたまま返し、その後に閉じる状態 `issueCloseAfterViews`（null なら閉じない）を足す。`run-gitlab.e2e.test.ts` で、①後で閉じるのを待ち、Okloom がコメントも閉じもしない、②閉じないまま上限（0）を過ぎると事実に合わせた理由で閉じる、③既定でないブランチ（`--base trial`）はこれまでどおりの理由で閉じる、を確かめる。文は `report.test.ts` で確かめる | Issue の完了条件 |
 
+## 2026-12-17（M7 #267 GitLab でも「GitHub」と書く表示）
+
+M7 の通し試験（#239）で、GitLab のプロジェクトでも、自動マージの「GitHub のチェックを待っています: GitLab のパイプライン」、`run.json` の停止の合図の `source: "github"`、監査ログの「緊急停止（github）」「再開（github）」、`okloom metrics` の Issue ごとの表の PR の `#https://gitlab.com/…`、`okloom metrics --help` の「GitHub から」「gh」が出た。記録の値の決め方は、推奨の案を利用者に示して決めた（すべて推奨のとおり）。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| `run.json` の停止の合図の `source` | 値を置き場所の種類にする：置き場所の合図は口の `kind`（gitlab なら `gitlab`、ほかは `github`）、手元の停止のファイルは `local`。`STOP_SOURCES` に `gitlab` を足すだけで、古い `github` はそのまま GitHub の合図として読む（書き換えない）（ほかの案は、置き場所の合図をまとめて `forge` にする） | `forge` にまとめると、どの置き場所で止めたかが記録から消える。種類を値にすれば、古い値はそのまま正しい意味を持ち、移行の処理が要らない。お試しモードの口は停止のラベルの出来事を持たないので、置き場所の合図に `local` は来ず、手元のファイルの `local` と重ならない |
+| 監査ログの緊急停止・再開の `scope` | `source` と同じ値（`github`・`gitlab`・`local`）を残し、`okloom audit show` は「緊急停止（GitLab）」「再開（手元）」のように名前（`stop.ts` の `STOP_SOURCE_NAMES`）で出す。古い行の `github` も「GitHub」と出る。知らない値はそのまま出す | 監査ログは追記だけでハッシュでつなぐので、古い行は書き換えられない。値はそのまま、表示だけを名前に写す |
+| 自動マージの文 | 「CI のチェックが落ちました / を待っています」「置き場所が PR の head の更新を反映するのを待っています」「置き場所がマージできるかを確かめるのを待っています」にする。`okloom failures` の原因の名前と人に回す理由の名前も「CI のチェック」にする | チェックは GitHub Actions でも GitLab のパイプラインでも CI のもので、置き場所によらない言い方で足りる |
+| `okloom metrics` の表の PR | GitHub の PR は `#<番号>`、GitLab の MR は `!<iid>`（GitLab の書き方）、手元の PR は `手元 #<連番>`、読めない形は URL のまま | GitLab は MR を `!` で書く。URL の前に `#` を付けない |
+| ヘルプと緊急停止の表示 | `okloom metrics --help` は「置き場所（GitHub・GitLab）から」と書き、`--repo` の既定は「origin から決める」、環境変数に `OKLOOM_GLAB` を足す。`okloom stop`・`resume` の表示とヘルプ、停止のコメント、合図を読めなかったときの文も、置き場所の名前か「置き場所」と書く | 利用者が GitLab で使っても、書いてあることが事実に合う |
+| 確かめ方 | `run-gitlab.e2e.test.ts` で、自動マージの出力に GitHub と書かないこと、`okloom metrics` の表が `!1` で `#https` がないこと、`--help` の文、作業役の間に `okloom stop` で止めたときの `run.json` の `source: "gitlab"`・`okloom stop --status`・`okloom resume`・監査ログの `scope: "gitlab"` と `okloom audit show` の「緊急停止（GitLab）」「再開（GitLab）」を確かめる。古い値の読み方は `stop.test.ts` で確かめる | Issue の完了条件 |
+
 ## 未決（次に決めること）
 
 - 構成図（architecture.png）に、上の「検証の仕組みの追加」を描き足すか（いまは architecture.md の本文だけにある）

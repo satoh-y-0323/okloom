@@ -291,7 +291,7 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
     /自動マージ 1 巡目：ベース（[0-9a-f]{7}）を取り込みました/,
     result.detail,
   );
-  assert.match(result.stdout, /GitHub のチェックを待っています: ci/, result.detail);
+  assert.match(result.stdout, /CI のチェックを待っています: ci/, result.detail);
   assert.match(result.stdout, /PR をマージしました/, result.detail);
   assert.match(result.stdout, /マージ後のベースブランチは検証ゲートに合格しました/, result.detail);
 
@@ -396,7 +396,7 @@ test("CI が来るはず：pull_request のワークフローと必須チェッ�
     "CI が来るはずなので、そろって終わるまで待ちます",
     "必須チェックが現れるのを待っています: build",
     "ワークフローの実行が現れるのを待っています: CI",
-    "GitHub のチェックを待っています: test",
+    "CI のチェックを待っています: test",
     "PR をマージしました",
   ].map((text) => result.stdout.indexOf(text));
   assert.ok(
@@ -674,12 +674,12 @@ test("入力の安全対策：CI を待つ間に Issue が書き換えられた�
   assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));
 });
 
-test("GitHub のチェックが落ちたら、マージせずに人に回す。--no-merge なら自動マージに進まない", () => {
+test("CI のチェックが落ちたら、マージせずに人に回す。--no-merge なら自動マージに進まない", () => {
   const f = fixture("checks-failed");
   f.gh([issueOf(5)], [{ name: "test (windows)", conclusion: "FAILURE" }]);
   const result = runSync(f, "app", [worker("ok"), evaluator]);
   assert.equal(result.status, 0, result.detail);
-  assert.match(result.stdout, /GitHub のチェックが落ちました: test \(windows\)/, result.detail);
+  assert.match(result.stdout, /CI のチェックが落ちました: test \(windows\)/, result.detail);
   const before = f.remoteMain();
   assert.equal(runOf(f, 5).merge?.rounds[0]?.outcome, "checks_failed");
   assert.deepEqual(f.state().pullRequests?.[0]?.labels, ["okloom:needs-review"]);

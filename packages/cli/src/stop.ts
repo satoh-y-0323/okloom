@@ -3,12 +3,12 @@
  * 自動マージ）を止め、再開するまで新しい作業を始めないようにする。
  *
  * 合図は 2 か所に置け、どちらか 1 つでもあれば止まる。
- * - GitHub：ラベル `okloom:stop` の付いた開いている Issue。ラベルを付けた人（タイムラインの LabeledEvent の実行者）に
+ * - 置き場所（GitHub・GitLab）：ラベル `okloom:stop` の付いた開いている Issue。ラベルを付けた人（タイムラインの LabeledEvent の実行者）に
  *   書き込み権限（write・admin）があるときだけ有効。権限のない人・bot・読めない人が付けたものは無視して警告を出す
  * - 手元：git の共通ディレクトリの下の `okloom/STOP`（JSON。止めた人・時刻・理由）。ランナーの機械に入れる人なら誰でも
  *
  * ランナーは決まった区切り（Issue の取り込み・setup・作業役・検証ゲート・評価役・PR の作成・自動マージの各巡と CI 待ち・
- * マージの直前）の前に合図を読む。動いている claude は途中で止めない。GitHub の合図を読めなければ（gh の失敗など）、
+ * マージの直前）の前に合図を読む。動いている claude は途中で止めない。置き場所の合図を読めなければ（gh・glab の失敗など）、
  * 止まっているものとして扱う（安全側）。合図の中身（Issue の題名など）は記録と表示にだけ使い、LLM には渡さない。
  */
 import { spawnSync } from "node:child_process";
@@ -54,19 +54,35 @@ export const CHECKPOINT_LABELS: Readonly<Record<StopCheckpoint, string>> = {
   merge: "自動マージ",
 };
 
-export const STOP_SOURCES = ["github", "local"] as const;
+/**
+ * 合図の出どころ。置き場所の合図は置き場所の種類（github・gitlab）、手元の停止のファイルは local。古い実行記録の
+ * "github" はそのまま GitHub の合図として読む（decisions.md「M7 #267」）
+ */
+export const STOP_SOURCES = ["github", "gitlab", "local"] as const;
 export type StopSource = (typeof STOP_SOURCES)[number];
+
+/** 合図の出どころ・監査ログの停止と再開の scope の表示の名前 */
+export const STOP_SOURCE_NAMES: Readonly<Record<StopSource, string>> = {
+  github: "GitHub",
+  gitlab: "GitLab",
+  local: "手元",
+};
+
+/** 置き場所の合図の出どころ。GitLab は gitlab、ほか（kind のない口を含む）は github */
+export function forgeStopSource(forge: Pick<Forge, "kind">): "github" | "gitlab" {
+  return forge.kind === "gitlab" ? "gitlab" : "github";
+}
 
 /** 有効な停止の合図 1 つ */
 export type StopSignal = {
   readonly source: StopSource;
-  /** 止めた人（GitHub はログイン名、手元は OS のユーザー名と git の user.name）。読めなければ null */
+  /** 止めた人（置き場所はユーザー名、手元は OS のユーザー名と git の user.name）。読めなければ null */
   readonly by: string | null;
   /** 止めた時刻（ISO 8601）。読めなければ null */
   readonly at: string | null;
-  /** 理由（GitHub は Issue の題名、手元はファイルの reason）。合図を読めなかったときはその理由 */
+  /** 理由（置き場所は Issue の題名、手元はファイルの reason）。合図を読めなかったときはその理由 */
   readonly reason: string | null;
-  /** GitHub の合図の Issue の URL。手元の合図は null */
+  /** 置き場所の合図の Issue の URL。手元の合図は null */
   readonly issue: string | null;
 };
 
@@ -156,14 +172,15 @@ export function writeLocalStop(file: string, content: LocalStopFile): void {
   writeFileSync(file, `${JSON.stringify(content, null, 2)}\n`);
 }
 
-/** GitHub から読むもの（テストで差し替えられるように、GitHub の一部だけ） */
+/** 置き場所から読むもの（テストで差し替えられるように、口の一部だけ） */
 export type StopReader = Pick<
   Forge,
-  "listOpenIssues" | "labelEvents" | "permissionOf" | "isUserName"
+  "kind" | "listOpenIssues" | "labelEvents" | "permissionOf" | "isUserName"
 >;
 
-/** 置き場所（GitHub）の合図を読む。読めなければ ForgeError を投げる */
-export function readGitHubStop(forge: StopReader): StopState {
+/** 置き場所（GitHub・GitLab）の合図を読む。読めなければ ForgeError を投げる */
+export function readForgeStop(forge: StopReader): StopState {
+  const source = forgeStopSource(forge);
   const signals: StopSignal[] = [];
   const ignored: string[] = [];
   for (const issue of forge.listOpenIssues([LABEL_STOP])) {
@@ -193,7 +210,7 @@ export function readGitHubStop(forge: StopReader): StopState {
       continue;
     }
     signals.push({
-      source: "github",
+      source,
       by: actor.login,
       at: last.createdAt,
       reason: issue.title,
@@ -203,22 +220,22 @@ export function readGitHubStop(forge: StopReader): StopState {
   return { signals, ignored };
 }
 
-/** 手元と GitHub の合図を読む。GitHub を読めなければ、読めなかったことを合図とする（安全側） */
+/** 手元と置き場所の合図を読む。置き場所を読めなければ、読めなかったことを合図とする（安全側） */
 export function readStop(file: string, forge: StopReader | null): StopState {
   const local = readLocalStop(file);
   let remote: StopState = { signals: [], ignored: [] };
   if (forge !== null) {
     try {
-      remote = readGitHubStop(forge);
+      remote = readForgeStop(forge);
     } catch (error) {
       if (!(error instanceof ForgeError)) throw error;
       remote = {
         signals: [
           {
-            source: "github",
+            source: forgeStopSource(forge),
             by: null,
             at: null,
-            reason: `GitHub の停止の合図を読めませんでした（止まっているものとして扱います）: ${error.message}`,
+            reason: `${STOP_SOURCE_NAMES[forgeStopSource(forge)]} の停止の合図を読めませんでした（止まっているものとして扱います）: ${error.message}`,
             issue: null,
           },
         ],
@@ -238,7 +255,7 @@ export function formatStopSignal(signal: StopSignal): string {
     signal.source === "local"
       ? "手元の停止のファイル"
       : signal.issue === null
-        ? "GitHub"
+        ? STOP_SOURCE_NAMES[signal.source]
         : signal.issue;
   const who = signal.by === null ? "" : `・止めた人 ${signal.by}`;
   const when = signal.at === null ? "" : `・${signal.at}`;
@@ -261,7 +278,7 @@ export function formatStoppedIssueComment(input: {
     signal.source === "local"
       ? "- ランナーの機械の停止のファイル"
       : signal.issue === null
-        ? "- GitHub の停止の合図を読めなかった（止まっているものとして扱った）"
+        ? `- ${STOP_SOURCE_NAMES[signal.source]} の停止の合図を読めなかった（止まっているものとして扱った）`
         : `- ${signal.issue}${signal.by === null ? "" : `（${signal.by}）`}`,
   );
   return [
@@ -315,17 +332,17 @@ Okloom の無人の作業（okloom run・okloom retry・自動マージ）を緊
 （作業役・検証ゲート・評価役・PR の作成・自動マージの前）で止まり、途中の worktree・ブランチ・PR を残す。
 再開するまで、okloom run は Issue を取り込まず、自動マージもしない（終了コード ${STOP_EXIT_CODE}）。再開は okloom resume。
 
-既定では GitHub に、ラベル ${LABEL_STOP} の付いた停止の Issue を作る（どの機械のランナーも止まる）。GitHub の画面で
+既定では置き場所（GitHub・GitLab）に、ラベル ${LABEL_STOP} の付いた停止の Issue を作る（どの機械のランナーも止まる）。置き場所の画面で
 開いている Issue に ${LABEL_STOP} を付けても同じ。合図が効くのは、ラベルを付けた人に書き込み権限があるときだけ。
 
 終了コード: 0 = 止めた（--status なら、止まっていない）、${STOP_EXIT_CODE} = 止まっている（--status だけ）、1 = 失敗
 
 オプション:
   --reason <text>  止める理由（停止の Issue の題名・手元のファイルに残す）
-  --local          GitHub ではなく、この機械の停止のファイル（git の共通ディレクトリの下の okloom/STOP）に書く。
-                   この機械のランナーだけが止まる。GitHub を使えないときにも効く
+  --local          置き場所ではなく、この機械の停止のファイル（git の共通ディレクトリの下の okloom/STOP）に書く。
+                   この機械のランナーだけが止まる。置き場所を使えないときにも効く
   --status         止めずに、いまの合図（と無視した合図）を表示する
-  --repo <o/r>     停止の Issue を作る・読むリポジトリ（既定: gh がいまのリポジトリから決める）
+  --repo <o/r>     停止の Issue を作る・読むリポジトリ（既定: origin から決める）
   -h, --help       この説明を表示する
 
 手順は docs/emergency-stop.md。
@@ -340,8 +357,8 @@ export const RESUME_HELP = `使い方: okloom resume [オプション]
 終了コード: 0 = 再開した、1 = 失敗（合図が残っている）
 
 オプション:
-  --local          この機械の停止のファイルだけを消す（GitHub の合図は残す）
-  --repo <o/r>     停止の Issue のリポジトリ（既定: gh がいまのリポジトリから決める）
+  --local          この機械の停止のファイルだけを消す（置き場所の合図は残す）
+  --repo <o/r>     停止の Issue のリポジトリ（既定: origin から決める）
   -h, --help       この説明を表示する
 `;
 
@@ -440,7 +457,7 @@ export function stopCommand(
         issue: null,
         pr: null,
         ghsa: null,
-        data: { scope: "github", reason, url },
+        data: { scope: forgeStopSource(forge), reason, url },
       },
       output,
       now(),
@@ -452,7 +469,7 @@ export function stopCommand(
   } catch (error) {
     if (!(error instanceof ForgeError)) throw error;
     output.stderr(
-      `okloom stop: GitHub に停止の合図を置けませんでした: ${error.message}\nこの機械のランナーだけでも止めるなら okloom stop --local を使ってください\n`,
+      `okloom stop: ${STOP_SOURCE_NAMES[forgeStopSource(forge)]} に停止の合図を置けませんでした: ${error.message}\nこの機械のランナーだけでも止めるなら okloom stop --local を使ってください\n`,
     );
     return 1;
   }
@@ -520,14 +537,16 @@ export function resumeCommand(
           issue: null,
           pr: null,
           ghsa: null,
-          data: { scope: "github", url: issue.url },
+          data: { scope: forgeStopSource(forge), url: issue.url },
         },
         output,
       );
     }
   } catch (error) {
     if (!(error instanceof ForgeError)) throw error;
-    output.stderr(`okloom resume: GitHub の停止の合図を外せませんでした: ${error.message}\n`);
+    output.stderr(
+      `okloom resume: ${STOP_SOURCE_NAMES[forgeStopSource(forge)]} の停止の合図を外せませんでした: ${error.message}\n`,
+    );
     return 1;
   }
   output.stdout("Okloom を再開しました。次の okloom run から Issue を取り込みます\n");
