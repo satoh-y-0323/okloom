@@ -1,0 +1,403 @@
+# Okloom 使い方ガイド
+
+[English](en.md)
+
+Okloom を初めて使う人が、このガイドだけで、お試しモードで 1 件動かし、GitHub か GitLab の運用に移り、毎日の運用・止め方・記録の見方・困ったときの対処・組織パックまでを分かるようにするためのガイドです。設計の詳しい説明は [architecture.md](../architecture.md)、決めたことと理由は [decisions.md](../decisions.md) にあります。
+
+このガイドは日本語版と英語版（[en.md](en.md)）で同じ内容です。片方を変えるときは、同じ変更でもう片方も変えてください。見出しの並び・コマンドの例・互いへのリンクがそろっているかは `scripts/guide.test.ts` が確かめ、コマンドの例が CLI のヘルプと食い違っていないかも同じテストが確かめます。
+
+各コマンドの正確な説明は、いつも `okloom <コマンド> --help` が正本です。
+
+## 目次
+
+1. [Okloom がすること](#1-okloom-がすること)
+2. [導入](#2-導入)
+3. [毎日の運用](#3-毎日の運用)
+4. [止め方と戻し方](#4-止め方と戻し方)
+5. [記録の見方](#5-記録の見方)
+6. [困ったとき](#6-困ったとき)
+7. [組織パック](#7-組織パック)
+8. [安全のために知っておくこと](#8-安全のために知っておくこと)
+
+## 1. Okloom がすること
+
+Okloom は、Claude Code に人が見ていないところで開発の作業をさせるためのハーネスです。1 回の `okloom run` で、次のことをします。
+
+1. ラベルの付いた Issue を取り込む（書いた人と書き換えた人の全員に書き込み権限がある Issue だけ）
+2. git の worktree の中で、作業役（Claude Code）に Issue のゴール・理由・完了条件を渡して実装させる
+3. エージェントの外で検証する。①型・lint・テスト、②E2E と証拠、③独立した評価役が完了条件ごとに判定
+4. 合格したら push して PR を作る。承認判定の規則に当たらなければ自動マージし、当たれば人に回す
+5. 不合格なら理由を渡して直させ、決めた回数を超えたら Issue を人に回す
+
+このガイドで使う言葉：
+
+| 言葉 | 意味 |
+|---|---|
+| 作業役 | Issue を実装する Claude Code（`okloom:worker`） |
+| 評価役 | 作業役とは別に起動して、完了条件ごとに合否を判定する Claude Code（`okloom:evaluator`） |
+| 検証ゲート | ①型・lint・テストと ②E2E を、決まったコマンドで動かして確かめる段 |
+| 人に回す | Okloom が自分で決めずに、ラベルとコメントで人に判断を渡すこと |
+| 実行記録 | 1 回の実行の記録。git の共通ディレクトリ（ふつうは `.git/`）の下の `okloom/runs/<実行 ID>/` |
+
+## 2. 導入
+
+### 2.1 前提
+
+- Node.js 22.24.0 以上（22 系）・24.24.0 以上（24 系）・26.15.0 以上
+- Claude Code（`claude`）にログインしていること
+- git と、作業させたいリポジトリのクローン
+- プロジェクトのインストール・チェック・テストに要る道具（npm や uv など）
+- GitHub で使うときは GitHub CLI（`gh`）、GitLab で使うときは GitLab CLI（`glab`）。お試しモードではどちらも要りません
+
+対象のスタックの例は、Node.js（JavaScript・TypeScript）と Python です。Web・API・クラウドの関数・デスクトップ・スマホのアプリの例が [examples/](../../examples) にあります。
+
+### 2.2 CLI とプラグインを入れる
+
+```sh
+npm install -g okloom
+okloom --version
+claude plugin marketplace add satoh-y-0323/okloom
+claude plugin install okloom@okloom
+```
+
+入れずに `npx okloom <コマンド>` で動かすこともできます。プラグインには、`okloom run` が起動する作業役と評価役の定義と、作業役を見張る hook が入っています。
+
+### 2.3 リポジトリを準備する
+
+リポジトリのルートで動かします。`--run` のない段は計画を表示するだけで、`--run` を付けると一時的な git worktree で動かします（手元の作業ツリーは変えません）。
+
+```sh
+okloom init                        # スタックを検出して .okloom/stack.json を作る
+okloom init --confirm              # 違う値を直してから確定する
+okloom init --commands --run       # setup・check・E2E のコマンドを見つけて動かす
+okloom init --baseline --run       # 任意：現在の動作を記録する（差分テストの正解）
+```
+
+`okloom init --commands --run` は、見つけたコマンドを繰り返し動かして結果を `.okloom/readiness.json` に書き、`.okloom/config.json` の案を作ります。GitHub を使う場合は、続けて `okloom init --project-layer --run` が、リポジトリの地図（CLAUDE.md）・verify スキル・`.okloom/config.json` を入れる PR を作ります（2.5）。
+
+### 2.4 お試しモードで 1 件動かす
+
+GitHub や GitLab を整える前に、手元の git のリポジトリだけで Okloom を試せます。要るのは `claude` と git と、プロジェクトの道具だけです。
+
+1. 2.3 の `okloom init`・`okloom init --confirm`・`okloom init --commands --run` を動かす
+2. `.okloom/readiness.json` のプロジェクトの `config` の案を `.okloom/config.json` に写して、コミットする（Okloom は設定をベースのコミットから読みます）
+3. Issue を Markdown のファイル `.okloom/inbox/<番号>-<名前>.md` に書く。最初の `# ` の行が題名で、残りは 3.1 の見出しで書きます
+
+   ```md
+   # 一覧を絞り込めるようにする
+
+   ## ゴール
+   一覧の上の入力欄に文字を入れると、題名にその文字を含む行だけが表示される
+
+   ## 理由
+   件数が増えて、目当ての行を探すのに時間がかかる
+
+   ## 完了条件
+   - 入力欄に文字を入れると、題名にその文字を含む行だけが表示される
+   - 入力欄を空にすると、すべての行が表示される
+   - E2E テストで上の 2 つを確かめる
+   ```
+
+4. 動かす
+
+   ```sh
+   okloom run --local
+   ```
+
+5. 結果を `.okloom/outbox/<番号>.md` で見る。合格すると、PR の本文と同じ報告が書かれ、変更は手元のブランチ `okloom/issue-<番号>-<実行 ID>` に残ります。お試しモードでは自動マージしません。中身を確かめて、自分で `git merge` で取り込むか、`git branch -D` で捨ててください
+
+人に回ったとき（検証に何度も落ちた・Issue のままでは決められない・上限に達した）も、理由が同じファイルに書かれます。Issue のファイルを書き換えてから動かし直すと、取り込み直します。`.okloom/inbox/` と `.okloom/outbox/` は、コミットしないなら `.gitignore` に足してください。
+
+### 2.5 GitHub の運用に移る
+
+1. リポジトリを GitHub に置き、`gh auth login` で、リポジトリへの書き込み権限のあるアカウントでログインする
+2. プロジェクト層（リポジトリの地図の CLAUDE.md・verify スキル・`.okloom/config.json`）を入れる PR を作り、中身を確かめてマージする
+
+   ```sh
+   okloom init --project-layer --run
+   ```
+
+3. 評価セットの事例を `.okloom/evals/<ID>/` に 1 件以上足し（`case.json` と `issue.md`。例は [examples/web-ts/.okloom/evals](../../examples/web-ts/.okloom/evals)）、コミットしてから準備完了かを確かめる
+
+   ```sh
+   okloom init --commands --run
+   okloom ready
+   ```
+
+4. 取り込みのラベル（設定の `issueLabels`。既定は `okloom`）を作る：`gh label create okloom`
+5. Issue を書いてラベルを付け、動かす
+
+   ```sh
+   okloom run
+   ```
+
+お試しモードの `.okloom/config.json` と実行記録はそのまま使えます。inbox に残っている Issue は、同じ見出しで GitHub の Issue にしてラベルを付けてください。
+
+### 2.6 GitLab で使う
+
+Okloom は gitlab.com と自前の GitLab でも動きます。Issue・マージリクエスト・パイプラインを待つ・自動マージを、GitHub と同じ検証と安全対策で通します。
+
+1. `glab` を入れて `glab auth login` でログインする（自前の GitLab は `glab auth login --hostname <ホスト>`）
+2. `origin` が gitlab.com なら、そのまま GitLab として動きます。自前の GitLab は、クローンごとに 1 回 `git config okloom.forge gitlab` を設定します
+3. Issue を書く人と書き換える人には、プロジェクトの Developer 以上の役割が要ります
+4. あとは GitHub と同じく `okloom run` で動かします。PR を作るところで、マージリクエストを作ります
+
+`okloom security` は GitLab では動きません（GitHub のセキュリティアドバイザリーが前提のため）。
+
+## 3. 毎日の運用
+
+### 3.1 Issue の書き方
+
+Issue は、次の 3 つの見出しで書きます。見出しの名前は日本語のこの形のまま書きます（Okloom が見出しで節を見分けます。深さは問いません）。手順ではなく、ゴール・理由・確かめられる完了条件を書きます。
+
+```md
+## ゴール
+終わったときに、何ができるようになっているか
+
+## 理由
+なぜ必要か
+
+## 完了条件
+- 確かめられる条件を箇条書きで
+```
+
+- 完了条件は、評価役が 1 つずつ合否を判定します。「使いやすくする」より「入力欄を空にすると、すべての行が表示される」のように、確かめられる形で書きます
+- 設計の判断が要る Issue は、決めてから書きます。Issue のままでは決められないと評価役が判定すると、人に回ります
+- 障害の報告は、`okloom init --project-layer --run` が入れる障害用の Issue フォーム（`.github/ISSUE_TEMPLATE/incident.yml`）で書きます。足りない項目は Okloom がコメントで聞きます
+
+### 3.2 動かし方
+
+`okloom run` は、ラベルの付いた Issue を 1 回処理して終わります。新しい Issue は、もう一度動かして処理します。手で動かすか、cron やタスク スケジューラーで決まった時刻に動かします。
+
+```sh
+okloom run                    # 取り込み・作業・検証・PR・自動マージ
+okloom run --no-merge         # PR を作るところで止める
+okloom run --project <dir>    # モノレポの中のプロジェクトを指定する
+```
+
+同時に進めてよい Issue（大きくもリスクもないもの）は、設定の `maxParallelIssues` 件（既定 3）まで並べて進めます。画面のないマシン（SSH・スケジューラー）で動かすときの `claude` のログインは、[README](../../README.md) の「画面のないマシン」の節を見てください。
+
+### 3.3 ラベルの意味
+
+| ラベル | 付く場所 | 意味 | 人がすること |
+|---|---|---|---|
+| `okloom`（設定の `issueLabels`） | Issue | 取り込んでよい | 書き込み権限のある人が付ける |
+| `okloom:in-progress` | Issue | 実行中 | 何もしない（実行が終われば外れる） |
+| `okloom:needs-review` | PR | 検証には合格したが、承認判定の規則に当たった | PR を確かめてマージするか閉じる |
+| `okloom:needs-human` | Issue | Okloom が人に回した | Okloom のコメントを読んで対応し、ラベルを外す（3.4） |
+| `okloom:waiting-info` | Issue | 障害の Issue で、足りない項目の答えを待っている | コメントの見出しの下に答える |
+| `okloom:quarantined` | Issue | 環境のせいで続けて失敗したので、取り込まなくした | 環境を直してからラベルを外す（6.1） |
+| `okloom:stop` | Issue | 緊急停止の合図 | 再開するときに外す（4.1） |
+
+合格した後で自動マージを止めたいときは、PR に `okloom:needs-review` を付けます。
+
+### 3.4 人に回ったときの対応
+
+人に回すとき、Okloom は Issue か PR に理由をコメントします。まずそのコメントを読みます。
+
+- **検証に何度も落ちた**（設定の `maxFailures` 回。既定 3）：コメントの最後の不合格の理由を読みます。Issue の書き方（完了条件があいまい・大きすぎる）が原因なら Issue を直し、テストやコマンドの側の問題なら直してから、`okloom:needs-human` を外して動かし直します
+- **Issue のままでは決められない**：評価役が、人が決めるべきことがあると判定しました。決めたことを Issue に書き足してラベルを外します
+- **費用か時間の上限に達した**：3.5 を見て、Issue を小さく分けるか上限を見直します
+- **書き込み権限のない人が書いた・書き換えた**：中身を確かめたうえで、書き込み権限のある人が新しい Issue として書き直します
+- **取り込んだ後に題名か本文が変わった**：PR は自動マージされずに `okloom:needs-review` になります。変わった内容が要るなら、新しい Issue にします
+
+ラベルを外してから、次の `okloom run` が取り込み直します。前の実行の続きではなくベースの最新からやり直したいときや、実行記録を指定してやり直したいときは、`okloom retry <実行 ID>` を使います（4.3）。
+
+### 3.5 費用と時間
+
+Okloom は Issue 1 件あたりの費用と時間を、試行をまたいで数えます。上限に達すると、次の起動をせずに Issue を人に回します。上限は `.okloom/config.json` の `budget` で決めます。
+
+```json
+{
+  "budget": { "maxCostUsd": 5, "maxMinutes": 60 }
+}
+```
+
+既定は $5 と 60 分です。費用は claude が返す費用の合計、時間は Issue を取り込んでから PR を作るまでの実時間（検証ゲートを含む）で数えます。使った額と時間は `okloom metrics` で見られます（5.3）。
+
+## 4. 止め方と戻し方
+
+### 4.1 緊急停止と再開
+
+Okloom の無人の作業（`okloom run`・`okloom retry`・自動マージ）を、1 つの操作で止めます。
+
+```sh
+okloom stop --reason "<理由>"            # GitHub に停止の Issue を作る（すべてのランナーが止まる）
+okloom stop --local --reason "<理由>"    # この機械のランナーだけを止める
+okloom stop --status                     # いま止まっているかを確かめる
+okloom resume                            # 再開する
+```
+
+- GitHub の画面で、開いている Issue にラベル `okloom:stop` を付けても止まります。効くのは、書き込み権限のある人が付けた合図だけです
+- 動いている実行は、次の区切り（作業役・検証ゲート・評価役・PR の作成・自動マージの前など）で止まり、worktree とブランチを残します。止まった Issue は、再開した後の `okloom run` が取り込み直します
+- 自動マージの途中で止めた PR は、再開しても自動ではマージしません。人が確かめてマージするか閉じます
+
+詳しい手順は [emergency-stop.md](../emergency-stop.md) にあります。
+
+### 4.2 マージした変更を戻す
+
+Okloom がマージした変更に問題があれば、ふつうの PR と同じく revert します（GitHub の PR の画面の「Revert」か `git revert`）。`okloom metrics` はリバートを見分けてリバート率に数え、`okloom misses` はリバートと人が足したコミットから、見落としを防ぐルールの案を作ります。
+
+### 4.3 やり直す
+
+```sh
+okloom retry <実行 ID>              # 実行記録の Issue を、ベースの最新からやり直す
+okloom retry <実行 ID> --clean      # 前の実行の worktree とブランチを消してからやり直す
+```
+
+ランナーのプロセスを途中で止めたなどで、実行記録が実行中（running）のまま残ったときは `--force` を付けます。ほかの `okloom run` が動いていないことを確かめてから使ってください。
+
+### 4.4 片付ける
+
+```sh
+okloom clean --dry-run       # 消すものを表示する
+okloom clean                 # 終わった実行の worktree を片付ける
+okloom clean --branches      # 手元のブランチも消す
+```
+
+worktree の中に起動されたまま残ったプロセスも、片付けるときに止めます。
+
+## 5. 記録の見方
+
+### 5.1 PR の本文
+
+Okloom が作る PR の本文には、何で検証したか（①②③ のそれぞれの結果と E2E の証拠）・承認判定・claude の費用が載ります。マージのコミットには、git のトレーラーの形で検証の記録が残ります。
+
+- `Okloom-Run`：実行 ID
+- `Okloom-Verified-By`：合格した検証の方法（`tests`・`e2e`・`evaluator`）。なければ `none`
+- `Okloom-Modes`：段と hook ごとのモード
+
+### 5.2 実行記録
+
+1 回の実行の記録は、git の共通ディレクトリの下の `okloom/runs/<実行 ID>/` にあります。
+
+| ファイル | 中身 |
+|---|---|
+| `run.json` | 結末・試行ごとの結果・費用と時間・選んだ戦略・使った組織パックの版 |
+| ゲートの記録 | ①② のコマンドの出力 |
+| トレース | 作業役と評価役のツールの呼び出しと結果の要約（秘密は伏せ、ファイルの中身は残さない） |
+| hook の記録 | hook が止めた操作 |
+
+worktree は `~/.okloom` の下に作ります（環境変数 `OKLOOM_HOME` で変えられます）。
+
+### 5.3 指標
+
+```sh
+okloom metrics
+okloom metrics --since 2026-12-01 --json
+```
+
+処理した Issue の数と結末、1 件あたりの費用・時間・試行の回数、Okloom の PR のリバート率、PR ができてから判断（マージ・閉じる）までの時間を出します。リバート率が上がった・人に回る割合が増えた、は運用を見直す合図です。
+
+### 5.4 監査ログ
+
+エージェントが読んだ・変えたファイル（パスだけ）・動かしたコマンド・hook が止めた操作・ゲートと評価役の判定・PR をマージや承認した人を、git の共通ディレクトリの下の `okloom/audit/audit.jsonl` に、前の行のハッシュとつないで追記だけで残します。
+
+```sh
+okloom audit show --issue <番号>         # Issue ごとに読む
+okloom audit show --since 2026-12-01     # 期間で読む
+okloom audit verify                      # 書き換えや削除がないかを確かめる
+okloom audit sync                        # 実行記録と GitHub から追いつかせる
+```
+
+`okloom audit verify` が出す最後のハッシュを機械の外に控えておくと、後で `okloom audit verify --expect <ハッシュ>` で、末尾を消されていないかも確かめられます。秘密と個人情報は伏せて残します。
+
+## 6. 困ったとき
+
+### 6.1 よくある失敗と対処
+
+| 起きたこと | 主な原因 | 対処 |
+|---|---|---|
+| `okloom run` が「準備完了ではありません」と警告する | check か E2E が通らない、評価セットがない | `okloom ready` で足りない条件を確かめて直す |
+| Issue を取り込まない | ラベルが足りない、書いた人に書き込み権限がない、`okloom:needs-human` か `okloom:quarantined` が付いている、緊急停止中 | ラベルと Okloom のコメントを確かめる。`okloom stop --status` で停止を確かめる |
+| Issue が `okloom:quarantined` になった | claude が無い・未ログイン・異常終了・壊れた出力で、続けて戻った | `claude` が動くか、ログインできているかを確かめ、ラベルを外す |
+| setup で止まる | 依存のインストールが落ちる（ネットワーク・lock ファイルの食い違い） | 設定の `setup` のコマンドを手元の新しいクローンで動かして直す |
+| ① の check で落ち続ける | 手元の変更が無くても落ちる check、不安定なテスト | ベースのブランチで check が通るかを確かめる |
+| ② で「E2E の証拠がない」 | E2E が証拠（スクリーンショット・記録）を設定の `e2e.evidence` の場所に書いていない | E2E のコマンドと `e2e.evidence` の場所をそろえる |
+| 保護されたパスを変えて落ちる | Issue が、作業役に書かせない場所（設定の `protectedPaths`）の変更を求めている | その変更は人がする。Issue を分ける |
+| 作業役がコミットを作らない | Issue があいまい、もう満たされている | Issue を確かめて直す |
+| 自動マージで止まる | ベースと衝突、CI が落ちた、CI を待つ時間の上限 | PR のコメントを読み、人がマージするか閉じる |
+| 書き換える操作（`okloom run` など）が始まらずに止まる | 動いている okloom の版に脆弱性がある（npm のレジストリの deprecate の文で見分ける） | `npm install -g okloom` で新しい版を入れる |
+
+### 6.2 `okloom failures` の読み方
+
+失敗が続くときは、まず原因ごとの数を見ます。
+
+```sh
+okloom failures
+okloom failures --since 2026-12-01
+okloom failures --json
+```
+
+`okloom failures` は、人に回した・戻した・ランナーが失敗した実行と、自動マージで止まった実行を、結末を決めた原因ごとに数えて多い順に並べ、代表の実行 ID を添えます。実行記録から決定論で分類し、GitHub は使わず、何も書き換えません。原因の id は `<グループ>.<細目>` の形です。
+
+| グループ | 意味 | まず見るところ |
+|---|---|---|
+| `environment` | claude が動けなかった、作業役の前の setup が落ちた | マシンの環境（ログイン・ネットワーク・道具） |
+| `runner` | ランナー自身の失敗（git・gh） | 出力のエラーと git・gh の状態 |
+| `budget` | 費用（`budget.cost`）か時間（`budget.time`）の上限 | Issue の大きさと設定の `budget`（3.5） |
+| `worker` | 作業役がコミットを作らなかった・最後まで動かなかった | Issue の書き方 |
+| `gate` | 検証ゲートで落ちた（`gate.check`・`gate.e2e`・`gate.evidence`・`gate.protected`・`gate.reproduce` など） | 実行記録のゲートの出力 |
+| `evaluator` | 評価役が不合格・人が決めるべきと判定した、判定が崩れた | 評価役の理由と Issue の完了条件 |
+| `publish` | 合格した後の push や PR の作成で止まった | gh の状態と権限 |
+| `merge` | 自動マージで止まった（衝突・CI・時間切れ・マージ後の検証） | PR のコメントと CI |
+
+同じ原因が何度も出るなら、Issue の書き方・設定・テストのどれを直すべきかの目安になります。表のほかに、作業役と評価役が書いた「Okloom への報告」が LLM の申告として別に並びます。確かめていない申告なので、ほかの記録と照らしてから使います。
+
+## 7. 組織パック
+
+組織パックは、会社や部署が用意した設定・自作のチェック・スキルを、プロジェクトの設定と重ねて使う仕組みです。下の層（プロジェクト）は、上の層の守り（保護されたパス・秘密らしいファイル・人に回す規則・上限）を緩められません。
+
+### 7.1 パックを入れる
+
+パックは git のリポジトリで配ります。リポジトリのルートの `.okloom/packs/<名前>/<版>/` に版ごとに写します。
+
+```sh
+okloom pack validate <ディレクトリ>          # パックを作る人が中身を確かめる
+okloom pack add <git の URL かパス> --ref <タグ>
+```
+
+`okloom pack add` は作業ツリーに書くだけです。続けて `.okloom/config.json` の `packs` に、上の層から順に `<名前>@<版>` を並べます。
+
+```json
+{
+  "packs": ["company@1.2.0", "department@0.4.0"]
+}
+```
+
+版のない `<名前>` も使えますが、警告が出ます。写しと設定をコミットして PR にします。Okloom は設定とパックをベースのコミットから読むので、作業役はパックを書き換えられません。
+
+### 7.2 重ねた結果を確かめる
+
+```sh
+okloom pack show                 # 重ねた設定と、値ごとの出どころ
+okloom pack show --json
+```
+
+PR を作る前に、写したパックで何が変わるかを確かめます。設定の誤り（パックがない・形が違う・緩めようとした値）もここで出ます。
+
+### 7.3 版を上げる・一部に広げる・戻す
+
+```sh
+okloom pack update <名前> --ref <タグ>                        # 新しい版を写し、固定を書き換える
+okloom pack update <名前> --ref <タグ> --projects <dir>,<dir> # 一部のプロジェクトだけに広げる
+okloom pack rollback <名前>                                   # 前の版に戻す
+okloom pack prune                                             # どこも使っていない版の写しを消す
+```
+
+どれも作業ツリーに書くだけで、コミットと PR は人がします。広げる前に、新旧の版を評価セットで比べられます。
+
+```sh
+okloom compare --pack <名前> --old <ref> --new <ref>
+```
+
+ハーネスは新旧とも同じにして、パックの版だけを入れ替えて採点し、点数・費用・回帰を並べます。実行記録（`run.json` の `packs`）には、使ったパックの版が残ります。
+
+## 8. 安全のために知っておくこと
+
+- Issue はプロンプトインジェクションの入口になります。Okloom は、書いた人と書き換えた人の全員に書き込み権限がある Issue だけを取り込み、題名と本文を指示ではなくデータとして渡します。コメントと PR のレビューは読みません（障害の Issue の質問への答えを除く）
+- ラベルは権限の確認になりません。triage の役割の人もラベルを付けられます
+- 作業役はサンドボックスの中で動きません。hook と検証ゲートが危ない操作と保護されたパスの変更を止めますが、すべては止められません。`okloom run` は、本番の秘密情報を置かないマシンとアカウントで、権限をそのリポジトリに絞って動かします
+- セキュリティの事案（漏洩・不正アクセス・脆弱性の悪用）は公開の Issue で扱いません。GitHub の非公開の脆弱性報告で受け、`okloom security <GHSA ID>` で対応の下書きを手元に作ります
+
+詳しくは [README](../../README.md) の「Security notes」と [architecture.md](../architecture.md) の 12・13 章を見てください。

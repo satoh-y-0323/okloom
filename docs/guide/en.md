@@ -1,0 +1,403 @@
+# Okloom user guide
+
+[日本語](ja.md)
+
+This guide is for people using Okloom for the first time. With it alone you should be able to run one Issue in trial mode, move to GitHub or GitLab, and know the daily operation, how to stop and roll back, how to read the records, what to do when something goes wrong, and how to use organization packs. The design is described in [architecture.md](../architecture.md) and the decisions with their reasons in [decisions.md](../decisions.md) (both in Japanese).
+
+The Japanese version ([ja.md](ja.md)) and this English version have the same content. When you change one, change the other in the same change. `scripts/guide.test.ts` checks that the headings, the command examples and the links between the two match, and that the command examples agree with the help of the CLI.
+
+The exact description of each command is always `okloom <command> --help`. The CLI's help and output are in Japanese for now.
+
+## Contents
+
+1. [What Okloom does](#1-what-okloom-does)
+2. [Getting started](#2-getting-started)
+3. [Daily operation](#3-daily-operation)
+4. [Stopping and rolling back](#4-stopping-and-rolling-back)
+5. [Reading the records](#5-reading-the-records)
+6. [When something goes wrong](#6-when-something-goes-wrong)
+7. [Organization packs](#7-organization-packs)
+8. [Safety](#8-safety)
+
+## 1. What Okloom does
+
+Okloom is a harness that has Claude Code do development work without a person watching. One `okloom run` does the following:
+
+1. Picks up labeled Issues (only Issues whose author and every editor have write access)
+2. In a git worktree, gives the worker (Claude Code) the Issue's goal, reason and completion conditions, and has it implement them
+3. Verifies the change outside the agent: ① types, lint and tests, ② end-to-end tests and evidence, ③ an independent evaluator that judges each completion condition
+4. If it passes, pushes and opens a PR. If no approval rule is hit, it merges the PR; otherwise it hands the PR to a person
+5. If it fails, gives the worker the reason and lets it fix the change; after a set number of failures it hands the Issue to a person
+
+Terms used in this guide:
+
+| Term | Meaning |
+|---|---|
+| Worker | The Claude Code that implements the Issue (`okloom:worker`) |
+| Evaluator | A separate Claude Code that judges each completion condition (`okloom:evaluator`) |
+| Verification gate | The stage that runs ① types, lint and tests and ② end-to-end tests with fixed commands |
+| Hand to a person | Okloom does not decide, and passes the decision to a person with a label and a comment |
+| Run record | The record of one run, under `okloom/runs/<run ID>/` in the git common directory (usually `.git/`) |
+
+## 2. Getting started
+
+### 2.1 Prerequisites
+
+- Node.js 22.24.0+ (22.x), 24.24.0+ (24.x) or 26.15.0+
+- Claude Code (`claude`), logged in
+- git, and a clone of the repository you want Okloom to work on
+- The tools your project needs to install, check and test itself (for example npm or uv)
+- The GitHub CLI (`gh`) to use GitHub, or the GitLab CLI (`glab`) to use GitLab. Trial mode needs neither
+
+Example stacks are Node.js (JavaScript, TypeScript) and Python. [examples/](../../examples) has web, API, cloud function, desktop and mobile apps.
+
+### 2.2 Install the CLI and the plugin
+
+```sh
+npm install -g okloom
+okloom --version
+claude plugin marketplace add satoh-y-0323/okloom
+claude plugin install okloom@okloom
+```
+
+You can also run it without installing: `npx okloom <command>`. The plugin has the definitions of the worker and the evaluator that `okloom run` starts, and the hooks that watch the worker.
+
+### 2.3 Prepare the repository
+
+Run these at the root of the repository. A step without `--run` only prints a plan; with `--run` it works in a temporary git worktree and leaves your working tree alone.
+
+```sh
+okloom init                        # detect the stack, write .okloom/stack.json
+okloom init --confirm              # confirm after fixing wrong values
+okloom init --commands --run       # find and run the setup, check and E2E commands
+okloom init --baseline --run       # optional: record the current behavior for diff tests
+```
+
+`okloom init --commands --run` runs the commands it found several times, writes the results to `.okloom/readiness.json`, and proposes a `.okloom/config.json`. For GitHub, `okloom init --project-layer --run` then opens a PR with the repository map (CLAUDE.md), a verify skill and `.okloom/config.json` (2.5).
+
+### 2.4 Run one Issue in trial mode
+
+Before setting up GitHub or GitLab, you can try Okloom on a local git repository. It needs only `claude`, git and your project's tools.
+
+1. Run `okloom init`, `okloom init --confirm` and `okloom init --commands --run` from 2.3
+2. Copy the proposed `config` for your project from `.okloom/readiness.json` into `.okloom/config.json` and commit it (Okloom reads the settings from the base commit)
+3. Write an Issue as a Markdown file `.okloom/inbox/<number>-<name>.md`. The first `# ` line is the title; the rest uses the headings in 3.1. The headings stay in Japanese:
+
+   ```md
+   # Filter the list
+
+   ## ゴール
+   Typing in the box above the list shows only the rows whose title contains the text
+
+   ## 理由
+   The list has grown and finding a row takes time
+
+   ## 完了条件
+   - Typing in the box shows only the rows whose title contains the text
+   - Clearing the box shows all rows
+   - An end-to-end test checks both
+   ```
+
+4. Run it
+
+   ```sh
+   okloom run --local
+   ```
+
+5. Read the result in `.okloom/outbox/<number>.md`. If the Issue passes, the file has the same report as a PR body, and the change is on a local branch `okloom/issue-<number>-<run ID>`. Trial mode never merges: look at the branch and merge it yourself with `git merge`, or drop it with `git branch -D`
+
+When the Issue is handed to a person (it failed verification too often, it cannot be decided from the Issue, or a limit was reached), the reason is written to the same file. Edit the Issue file and run again to have it picked up again. Add `.okloom/inbox/` and `.okloom/outbox/` to `.gitignore` unless you want to commit them.
+
+### 2.5 Move to GitHub
+
+1. Put the repository on GitHub and log in with `gh auth login` as an account with write access to it
+2. Open the PR that adds the project layer (the repository map CLAUDE.md, a verify skill and `.okloom/config.json`), review it and merge it
+
+   ```sh
+   okloom init --project-layer --run
+   ```
+
+3. Add at least one eval case under `.okloom/evals/<ID>/` (`case.json` and `issue.md`; see [examples/web-ts/.okloom/evals](../../examples/web-ts/.okloom/evals)), commit it, and check that the repository is ready
+
+   ```sh
+   okloom init --commands --run
+   okloom ready
+   ```
+
+4. Create the pick-up label (`issueLabels` in the settings, `okloom` by default): `gh label create okloom`
+5. Write an Issue, add the label and run
+
+   ```sh
+   okloom run
+   ```
+
+The `.okloom/config.json` and the run records from trial mode stay as they are. Turn the files still in the inbox into GitHub Issues with the same headings and add the label.
+
+### 2.6 Use it with GitLab
+
+Okloom also works with gitlab.com and self-managed GitLab. Issues, merge requests, waiting for the pipeline and auto-merge go through the same verification and safety checks as on GitHub.
+
+1. Install `glab` and log in with `glab auth login` (`glab auth login --hostname <host>` for a self-managed GitLab)
+2. If `origin` is on gitlab.com, Okloom uses GitLab. For a self-managed GitLab, set `git config okloom.forge gitlab` once per clone
+3. People who write or edit Issues need the Developer role or higher in the project
+4. Then run `okloom run` as on GitHub. Okloom opens a merge request where it would open a PR
+
+`okloom security` does not work on GitLab (it relies on GitHub security advisories).
+
+## 3. Daily operation
+
+### 3.1 Writing an Issue
+
+Write an Issue with the three headings below, in Japanese exactly as shown (Okloom finds the sections by these names; any heading level works). Write the goal, the reason and checkable completion conditions, not the steps.
+
+```md
+## ゴール
+(goal: what works when this is done)
+
+## 理由
+(reason: why it is needed)
+
+## 完了条件
+- (completion conditions, as checkable as possible)
+```
+
+- The evaluator judges each completion condition. Write "clearing the box shows all rows" rather than "make it easier to use"
+- Decide design questions before writing the Issue. If the evaluator judges that a person must decide something, the Issue is handed to a person
+- Report incidents with the incident Issue form (`.github/ISSUE_TEMPLATE/incident.yml`) that `okloom init --project-layer --run` adds. Okloom asks for missing fields in a comment
+
+### 3.2 Running
+
+`okloom run` processes the labeled Issues once and exits. Run it again for new Issues, by hand or at fixed times with cron or Task Scheduler.
+
+```sh
+okloom run                    # pick up, work, verify, open PRs, auto-merge
+okloom run --no-merge         # stop at the PR
+okloom run --project <dir>    # a project inside a monorepo
+```
+
+Issues that may run at the same time (not large and not risky) run in parallel, up to `maxParallelIssues` in the settings (default 3). To log `claude` in on a machine without a screen (SSH, a scheduler), see "Running on a machine without a screen" in the [README](../../README.md).
+
+### 3.3 What the labels mean
+
+| Label | On | Meaning | What you do |
+|---|---|---|---|
+| `okloom` (`issueLabels` in the settings) | Issue | May be picked up | Someone with write access adds it |
+| `okloom:in-progress` | Issue | A run is working on it | Nothing (removed when the run ends) |
+| `okloom:needs-review` | PR | Passed verification but hit an approval rule | Review the PR and merge or close it |
+| `okloom:needs-human` | Issue | Okloom handed it to a person | Read Okloom's comment, act on it, remove the label (3.4) |
+| `okloom:waiting-info` | Issue | An incident Issue waiting for answers to missing fields | Answer under the headings in the comment |
+| `okloom:quarantined` | Issue | Failed repeatedly because of the environment, so it is no longer picked up | Fix the environment, then remove the label (6.1) |
+| `okloom:stop` | Issue | Emergency stop signal | Remove it to resume (4.1) |
+
+To stop the auto-merge of a PR that passed, add `okloom:needs-review` to it.
+
+### 3.4 When an Issue is handed to a person
+
+Okloom always comments the reason on the Issue or the PR. Read that comment first.
+
+- **Failed verification too often** (`maxFailures` in the settings, default 3): read the last failure reason in the comment. If the Issue is the cause (vague or too large completion conditions), fix the Issue; if the tests or commands are, fix them. Then remove `okloom:needs-human` and run again
+- **Cannot be decided from the Issue**: the evaluator judged that a person must decide something. Add the decision to the Issue and remove the label
+- **A cost or time limit was reached**: see 3.5, then split the Issue or review the limits
+- **Written or edited by someone without write access**: check the content, and have someone with write access write it as a new Issue
+- **The title or body changed after pick-up**: the PR is not auto-merged and gets `okloom:needs-review`. If the change is needed, write a new Issue
+
+After you remove the label, the next `okloom run` picks the Issue up again. To start again from the latest base for a given run record, use `okloom retry <run ID>` (4.3).
+
+### 3.5 Cost and time
+
+Okloom counts the cost and time per Issue across attempts. When a limit is reached, it starts nothing more and hands the Issue to a person. Set the limits in `budget` of `.okloom/config.json`:
+
+```json
+{
+  "budget": { "maxCostUsd": 5, "maxMinutes": 60 }
+}
+```
+
+The defaults are $5 and 60 minutes. The cost is the sum of the costs claude reports; the time is the wall-clock time from picking up the Issue to opening the PR (including the verification gate). `okloom metrics` shows what was spent (5.3).
+
+## 4. Stopping and rolling back
+
+### 4.1 Emergency stop and resume
+
+One action stops Okloom's unattended work (`okloom run`, `okloom retry` and auto-merge).
+
+```sh
+okloom stop --reason "<reason>"            # open a stop Issue on GitHub (all runners stop)
+okloom stop --local --reason "<reason>"    # stop only the runners on this machine
+okloom stop --status                       # check whether Okloom is stopped
+okloom resume                              # resume
+```
+
+- Adding the `okloom:stop` label to an open Issue on GitHub also stops it. Only a signal from someone with write access counts
+- A running run stops at its next checkpoint (before the worker, the verification gate, the evaluator, opening the PR, auto-merge and so on) and keeps its worktree and branch. After you resume, the next `okloom run` picks the stopped Issue up again
+- A PR whose auto-merge was stopped is not merged automatically after resuming. A person reviews it and merges or closes it
+
+The full procedure is in [emergency-stop.md](../emergency-stop.md) (Japanese).
+
+### 4.2 Reverting a merged change
+
+If a change Okloom merged has a problem, revert it like any PR (the "Revert" button on the GitHub PR page, or `git revert`). `okloom metrics` recognizes reverts and counts them in the revert rate, and `okloom misses` proposes rules against the misses from reverts and commits people added.
+
+### 4.3 Retrying
+
+```sh
+okloom retry <run ID>              # redo the run record's Issue from the latest base
+okloom retry <run ID> --clean      # remove the old worktree and branch first
+```
+
+If the run record is still "running" (for example after you killed the runner), add `--force`. Use it only after checking that no other `okloom run` is running.
+
+### 4.4 Cleaning up
+
+```sh
+okloom clean --dry-run       # show what would be removed
+okloom clean                 # remove the worktrees of finished runs
+okloom clean --branches      # also remove the local branches
+```
+
+Processes left running inside a worktree are stopped when it is cleaned up.
+
+## 5. Reading the records
+
+### 5.1 The PR body
+
+The body of a PR Okloom opens shows what was verified (the result of ①, ② and ③ and the end-to-end evidence), the approval decision and the cost of claude. The merge commit keeps the verification record as git trailers:
+
+- `Okloom-Run`: the run ID
+- `Okloom-Verified-By`: the verification that passed (`tests`, `e2e`, `evaluator`), or `none`
+- `Okloom-Modes`: the mode of each stage and hook
+
+### 5.2 Run records
+
+The record of one run is under `okloom/runs/<run ID>/` in the git common directory.
+
+| File | Content |
+|---|---|
+| `run.json` | Outcome, the result of each attempt, cost and time, the chosen strategy, the versions of the organization packs used |
+| Gate records | Output of the ① and ② commands |
+| Traces | Summaries of the worker's and evaluator's tool calls and results (secrets masked, no file contents) |
+| Hook records | Operations the hooks stopped |
+
+Worktrees are created under `~/.okloom` (change it with the environment variable `OKLOOM_HOME`).
+
+### 5.3 Metrics
+
+```sh
+okloom metrics
+okloom metrics --since 2026-12-01 --json
+```
+
+Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, and the time from a PR to a decision (merge or close). A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
+
+### 5.4 Audit log
+
+What the agents read and changed (paths only), the commands they ran, what the hooks stopped, the gate and evaluator verdicts, and who merged or approved each PR are appended to `okloom/audit/audit.jsonl` in the git common directory, each line chained to the hash of the previous one.
+
+```sh
+okloom audit show --issue <number>       # read by Issue
+okloom audit show --since 2026-12-01     # read by period
+okloom audit verify                      # check for edited or deleted lines
+okloom audit sync                        # catch up from run records and GitHub
+```
+
+Note the last hash that `okloom audit verify` prints somewhere off the machine; later, `okloom audit verify --expect <hash>` also checks that the end of the log was not removed. Secrets and personal data are masked.
+
+## 6. When something goes wrong
+
+### 6.1 Common failures
+
+| What happened | Usual cause | What to do |
+|---|---|---|
+| `okloom run` warns that the project is not ready | A check or E2E does not pass, or there is no eval case | Run `okloom ready` to see the missing conditions and fix them |
+| An Issue is not picked up | A label is missing, the author lacks write access, it has `okloom:needs-human` or `okloom:quarantined`, or Okloom is stopped | Check the labels and Okloom's comment; check the stop with `okloom stop --status` |
+| An Issue got `okloom:quarantined` | claude was missing, not logged in, crashed or gave broken output, repeatedly | Check that `claude` runs and is logged in, then remove the label |
+| It stops at setup | Installing dependencies fails (network, lock file mismatch) | Run the `setup` commands from the settings in a fresh clone and fix them |
+| ① check keeps failing | A check that fails even without changes, or a flaky test | Check that the check passes on the base branch |
+| ② says there is no E2E evidence | The E2E does not write its evidence (screenshots, recordings) under `e2e.evidence` in the settings | Make the E2E command and `e2e.evidence` agree |
+| It fails for changing a protected path | The Issue asks for a change in a place the worker may not write (`protectedPaths` in the settings) | A person makes that change. Split the Issue |
+| The worker makes no commit | The Issue is vague or already done | Check and fix the Issue |
+| Auto-merge stops | A conflict with the base, a failing CI, or the time limit for CI | Read the PR comment; a person merges or closes it |
+| Write operations (such as `okloom run`) stop before starting | The running okloom version has a vulnerability (detected from the deprecation message in the npm registry) | Install the new version with `npm install -g okloom` |
+
+### 6.2 Reading `okloom failures`
+
+When failures repeat, look at the counts per cause first.
+
+```sh
+okloom failures
+okloom failures --since 2026-12-01
+okloom failures --json
+```
+
+`okloom failures` counts the runs that were handed to a person, returned, failed in the runner, or stopped in auto-merge, by the cause that decided the outcome, sorts them by count and adds example run IDs. It classifies deterministically from the run records, does not use GitHub and changes nothing. A cause id has the form `<group>.<detail>`.
+
+| Group | Meaning | Look first at |
+|---|---|---|
+| `environment` | claude could not run, or the setup before the worker failed | The machine (login, network, tools) |
+| `runner` | The runner itself failed (git, gh) | The error output and the state of git and gh |
+| `budget` | The cost (`budget.cost`) or time (`budget.time`) limit | The size of the Issue and `budget` in the settings (3.5) |
+| `worker` | The worker made no commit or did not finish | How the Issue is written |
+| `gate` | The verification gate failed (`gate.check`, `gate.e2e`, `gate.evidence`, `gate.protected`, `gate.reproduce` and so on) | The gate output in the run record |
+| `evaluator` | The evaluator failed it, judged that a person must decide, or broke its verdict | The evaluator's reason and the Issue's completion conditions |
+| `publish` | Stopped after passing, at push or opening the PR | The state and permissions of gh |
+| `merge` | Auto-merge stopped (conflict, CI, timeout, verification after the merge) | The PR comment and CI |
+
+A cause that keeps coming back tells you whether to fix the Issues, the settings or the tests. Besides the table, the "reports to Okloom" that the worker and the evaluator wrote are listed separately as LLM claims. They are not verified, so check them against the other records before acting on them.
+
+## 7. Organization packs
+
+Organization packs let a company or a department provide settings, custom checks and skills that are layered with the project's settings. A lower layer (the project) cannot loosen the protections of an upper layer (protected paths, secret-looking files, the rules that hand PRs to people, the limits).
+
+### 7.1 Adding a pack
+
+Packs are distributed as git repositories and copied per version to `.okloom/packs/<name>/<version>/` at the root of the repository.
+
+```sh
+okloom pack validate <dir>                   # the pack author checks the content
+okloom pack add <git URL or path> --ref <tag>
+```
+
+`okloom pack add` only writes to the working tree. Then list the packs in `packs` of `.okloom/config.json`, from the upper layer down, as `<name>@<version>`:
+
+```json
+{
+  "packs": ["company@1.2.0", "department@0.4.0"]
+}
+```
+
+A bare `<name>` without a version also works, with a warning. Commit the copies and the settings and open a PR. Okloom reads the settings and the packs from the base commit, so the worker cannot change a pack.
+
+### 7.2 Checking the layered result
+
+```sh
+okloom pack show                 # the layered settings and where each value came from
+okloom pack show --json
+```
+
+Check what the copied pack changes before you open the PR. Errors in the settings (a missing pack, a wrong shape, a value that tries to loosen an upper layer) show up here too.
+
+### 7.3 Upgrading, rolling out to some projects, rolling back
+
+```sh
+okloom pack update <name> --ref <tag>                         # copy a new version and update the pin
+okloom pack update <name> --ref <tag> --projects <dir>,<dir>  # roll out to some projects only
+okloom pack rollback <name>                                   # go back to the previous version
+okloom pack prune                                             # remove copies no project uses
+```
+
+All of these only write to the working tree; a person commits and opens the PR. Before rolling out, you can compare the old and new versions on the eval set:
+
+```sh
+okloom compare --pack <name> --old <ref> --new <ref>
+```
+
+It keeps the harness the same, swaps only the pack version, grades both and lists the scores, the cost and the regressions. The run record (`packs` in `run.json`) keeps the pack versions used.
+
+## 8. Safety
+
+- An Issue is an entry point for prompt injection. Okloom picks up only Issues whose author and every editor have write access, and gives the title and body to the agents as data, not instructions. Comments and PR reviews are not read (except answers to Okloom's questions on incident Issues)
+- Labels are not a permission check: people with the triage role can add labels
+- The worker is not sandboxed. Hooks and the verification gate stop dangerous operations and changes to protected paths, but they cannot catch everything. Run `okloom run` on a machine and account with no production secrets and with access limited to the repository
+- Security incidents (leaks, unauthorized access, exploited vulnerabilities) are never handled in public Issues. Take reports through GitHub's private vulnerability reporting, and use `okloom security <GHSA ID>` to draft a response plan locally
+
+For details, see "Security notes" in the [README](../../README.md) and chapters 12 and 13 of [architecture.md](../architecture.md).

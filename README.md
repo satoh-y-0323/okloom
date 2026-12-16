@@ -7,6 +7,8 @@ The name combines **O**mni (general-purpose), **K**aizen (continuous improvement
 
 ## Quick start
 
+The [user guide](docs/guide/en.md) ([日本語](docs/guide/ja.md)) covers everything from a first trial to daily operation: labels, what to do when an Issue is handed to you, cost limits, stopping and rolling back, reading the records, troubleshooting and organization packs. This section is the short version.
+
 Okloom works on your own repository: it reads labeled GitHub Issues, has Claude Code implement them in a git worktree, verifies the change outside the agent (checks, end-to-end tests, an independent evaluator), and opens a PR. The commands and the output of the CLI are in Japanese for now. The first supported stacks are Node.js (JavaScript, TypeScript) and Python.
 
 ### 1. Prerequisites
@@ -187,6 +189,8 @@ Okloom（オーケールーム）は、Claude Code で無人運転するため�
 いまの版は 0.1.1 です（最初の公開は 0.1.0）。[ロードマップ](docs/roadmap.md)の M1〜M5（最小のループ・統合と安全・立ち上げフェーズ・Eval と改善・戦略セレクタと並列）が終わっています。0.x の間は、使い方が変わることがあります。設計の全体像は [docs/architecture.md](docs/architecture.md)、決定事項は [docs/decisions.md](docs/decisions.md) を参照してください。
 
 ### クイックスタート
+
+[使い方ガイド](docs/guide/ja.md)（[English](docs/guide/en.md)）に、お試しから毎日の運用（ラベル・人に回ったときの対応・費用の上限）・止め方と戻し方・記録の見方・困ったときの対処・組織パックまでをまとめています。この節はその要点です。
 
 Okloom は、利用者のリポジトリで動きます。ラベルの付いた GitHub の Issue を読み、git の worktree で Claude Code に実装させ、エージェントの外で検証して（チェック・E2E テスト・独立した評価役）、PR を作ります。最初に対応するスタックは Node.js（JavaScript・TypeScript）と Python です。
 

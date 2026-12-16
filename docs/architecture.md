@@ -475,6 +475,7 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
    - ランナーは区切り（Issue の取り込み・setup・各回の作業役・検証ゲート・評価役・PR の作成の前、自動マージの各巡の前・CI を待つたび・マージの直前）で合図を読む。動いている claude は途中で止めない。GitHub の合図を読めなければ（gh の失敗）、止まっているものとして扱う。取り込みの前なら、Issue を取り込まずに終了コード 3 で終わる
    - PR を作る前に止まった実行は、worktree とブランチを残し、Issue の `okloom:in-progress` を外して止めたことをコメントし（取り込む前に戻す。再開した後の実行が取り込み直す）、`run.json` の status を `stopped` にして `stop`（止まった区切り・見つけた時刻・合図ごとの止めた人・時刻・理由・停止の Issue）を残す。自動マージの途中なら、マージせずに PR に `okloom:needs-review` を付けて人に回し、`run.json` は `pr_created` のまま `merge.status` を `stopped` にして `stop` を残す。合図の Issue の題名は記録と表示にだけ使い、Okloom のコメントと LLM には渡さない
    - 再開は `okloom resume`（停止の Issue のラベルを外して閉じ、手元のファイルを消す）。人が手で起動するコマンド（`okloom eval`・`okloom compare`・`okloom security` など）は合図を見ない
+   - 使い方ガイド（M7 #238）：`docs/guide/ja.md` と `docs/guide/en.md`。導入（お試し → GitHub・GitLab）・毎日の運用（ラベル・人に回ったときの対応・費用）・止め方と戻し方・記録の見方・困ったとき（`okloom failures` の読み方）・組織パックを、初めて使う人が読む順に並べる。コマンドの例が CLI のヘルプと食い違わないこと、日本語版と英語版の見出しの並び・コマンドの例がそろうことは `scripts/guide.test.ts` が `npm test` で確かめる
 
 ## 13. セキュリティ事案の対応の流れ（M6 #205・#218・#219）
 
