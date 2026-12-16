@@ -2,7 +2,8 @@
  * お試しモード（`okloom run --local`。docs/decisions.md「M7 #230」）の E2E。GitHub のリモートも gh もない手元の
  * リポジトリで、`.okloom/inbox/` の Markdown を Issue として取り込み、偽の claude の作業役 → 検証ゲート ①② → 評価役 ③
  * を通して、合格したら手元のブランチと報告のファイル（`.okloom/outbox/<番号>.md`）を残し、不合格なら報告のファイルに
- * 人に回すコメントを書くことを確かめる。gh は存在しないパスに向け、呼ばれれば失敗するようにしておく
+ * 人に回すコメントを書くことを確かめる。最後に、お試しの実行記録で `okloom metrics` が手元の PR を数えることを
+ * 確かめる（M7 #265）。gh は存在しないパスに向け、呼ばれれば失敗するようにしておく
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -20,6 +21,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { LABEL_NEEDS_HUMAN } from "./forge.ts";
+import type { Metrics } from "./metrics.ts";
 import { readRunRecords, runsDirOf } from "./records.ts";
 import { type CliRun, cliEntry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
@@ -231,4 +233,79 @@ test("お試しモード：不合格なら報告のファイルに人に回す�
     ["needs_human", "pr_created"],
     passed.detail,
   );
+});
+
+/** `okloom metrics` を、gh を呼べない場所に向けて動かす（M7 #265） */
+function metrics(...args: string[]): CliRun {
+  return runCli(["metrics", ...args], {
+    cwd: join(repo, "app"),
+    env: { ...baseEnv, OKLOOM_HOME: home, OKLOOM_GH: join(workDir, "no-gh-here") },
+  });
+}
+
+function metricsJson(): { run: CliRun; metrics: Metrics } {
+  const run = metrics("--json");
+  assert.equal(run.status, 0, run.detail);
+  return { run, metrics: JSON.parse(run.stdout) as Metrics };
+}
+
+test("お試しモード：okloom metrics が手元の PR を判断待ち・取り込んだ・捨てたで見分けて数え、読めない PR は理由を出す", () => {
+  const prRun = (issue: number) => {
+    const record = runsOf(issue).find((r) => r.run.status === "pr_created");
+    assert.ok(record !== undefined, `Issue #${issue} の PR を作った実行がありません`);
+    return record.run;
+  };
+  const prBranch = (issue: number): string => prRun(issue).branch;
+
+  // どちらの手元の PR もブランチが残っている：判断待ち
+  const pending = metricsJson();
+  assert.equal(pending.metrics.issues.outcomes.escalated, 2, pending.run.detail);
+  assert.equal(pending.metrics.pullRequests.total, 2, pending.run.detail);
+  assert.equal(pending.metrics.pullRequests.decisionSeconds.pending.count, 2, pending.run.detail);
+  assert.deepEqual(pending.metrics.pullRequests.unreadable, [], pending.run.detail);
+  const table = metrics();
+  assert.equal(table.status, 0, table.detail);
+  assert.match(
+    table.stdout,
+    /\| #1 \| 人に回した（判断待ちを含む） \|.*\| 手元 #1 \|/,
+    table.detail,
+  );
+  assert.equal(table.stderr, "", table.detail);
+
+  // #1 を取り込んでから戻し、#2 はブランチを消して捨てる
+  const head1 = git(["rev-parse", prBranch(1)], repo);
+  git(["merge", "--quiet", "--ff-only", prBranch(1)], repo);
+  git(["revert", "--no-edit", head1], repo);
+  // 実行の worktree がブランチを使っているので、先に worktree を片付ける（okloom clean と同じ）
+  git(["worktree", "remove", "--force", prRun(2).worktree], repo);
+  git(["branch", "--quiet", "-D", prBranch(2)], repo);
+  const decided = metricsJson();
+  assert.deepEqual(
+    decided.metrics.perIssue.map((i) => [i.issue, i.outcome]),
+    [
+      [1, "human_merged"],
+      [2, "rejected"],
+    ],
+    decided.run.detail,
+  );
+  assert.deepEqual(
+    decided.metrics.pullRequests.reverts.human,
+    { merged: 1, reverted: 1, rate: 1 },
+    decided.run.detail,
+  );
+  assert.equal(decided.metrics.pullRequests.decisionSeconds.human.count, 2, decided.run.detail);
+  // origin がないので fetch しない（警告も出さない）
+  assert.equal(decided.run.stderr, "", decided.run.detail);
+
+  // お試しの状態がなくなると PR の経過を読めない：落ちずに理由を出し、結末を「読めない」に数える
+  rmSync(join(repo, ".git", "okloom", "local", "app", "state.json"));
+  const unreadable = metricsJson();
+  assert.equal(unreadable.metrics.issues.outcomes.unknown, 2, unreadable.run.detail);
+  assert.equal(unreadable.metrics.pullRequests.unreadable.length, 2, unreadable.run.detail);
+  assert.match(
+    unreadable.run.stderr,
+    /PR の経過を読めません（結末を「PR の経過を読めない」に数えます）: file:.+#pr-1: お試しモード: 手元の PR .+ がありません/,
+    unreadable.run.detail,
+  );
+  assert.doesNotMatch(unreadable.run.stderr, /\n\s+at /, "スタックトレースを出さない");
 });

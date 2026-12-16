@@ -116,9 +116,16 @@ test("手元の PR は、ブランチが残れば開いている・ベースに�
   assert.match(readFileSync(forge.reportFileOf(5), "utf8"), /git merge okloom\/issue-5-run/);
   assert.deepEqual(forge.listOpenPullRequestHeads(), [branch]);
   assert.equal(forge.viewPullRequest(url).state, "OPEN");
+  assert.equal(forge.pullRequestTimeline(url).mergeCommit, null);
+  const head = git(["rev-parse", branch], repo);
   git(["merge", "--quiet", "--ff-only", branch], repo);
   assert.equal(forge.viewPullRequest(url).state, "MERGED");
-  assert.notEqual(forge.pullRequestTimeline(url).mergedAt, null);
+  const timeline = forge.pullRequestTimeline(url);
+  assert.notEqual(timeline.mergedAt, null);
+  // 取り込んだ head のコミットをマージのコミットとする（リバートを見分けるため）
+  assert.equal(timeline.mergeCommit, head);
+  // 取り込んだ時刻は、初めて読んだときのものを残す
+  assert.equal(forge.pullRequestTimeline(url).mergedAt, timeline.mergedAt);
   assert.deepEqual(forge.listOpenPullRequestHeads(), []);
   assert.throws(() => forge.mergePullRequest(url, { headCommit: "x", body: "" }), ForgeError);
   assert.throws(() => forge.createIssue({ title: "t", body: "b" }), ForgeError);
@@ -137,4 +144,6 @@ test("手元の PR は、ブランチが残れば開いている・ベースに�
   });
   git(["branch", "--quiet", "-D", "okloom/issue-6-run"], repo);
   assert.equal(forge.viewPullRequest(closed).state, "CLOSED");
+  assert.equal(forge.pullRequestTimeline(closed).mergeCommit, null);
+  assert.notEqual(forge.pullRequestTimeline(closed).closedAt, null);
 });

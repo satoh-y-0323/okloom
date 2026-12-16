@@ -8,9 +8,15 @@
  * - PR ができてから、マージまたは人の判断（マージ・閉じる）までの時間。判断待ちの PR は、いままでの経過
  * - 作業役と評価役のトレースの検査（trace-inspection.ts）の結果を、役と観点ごとに試行で数えたもの（M4 #117）
  *
- * 読むもの：実行記録（records.ts の readRunRecords）、PR の経過（`gh pr view`）、ベースブランチの履歴
+ * 読むもの：実行記録（records.ts の readRunRecords）、PR の経過（置き場所の口の `pullRequestTimeline`）、ベースブランチの履歴
  * （`git log`。リバートを見分ける）。数え方は `computeMetrics` が入力だけから決める（決定論。時刻も渡す）。
- * 何も書き換えない（ベースブランチの fetch だけ行う。`--no-fetch` で止める）。
+ * 実行記録・PR・Issue は書き換えない（ベースブランチの fetch だけ行う。`--no-fetch` で止める）。
+ *
+ * お試しモード（`okloom run --local`）の手元の PR（docs/decisions.md「M7 #230」「M7 #265」）は、GitHub などに聞かず
+ * 手元の置き場所（local-forge.ts）で読む。ブランチが残っていれば判断待ち、記録したコミットがベースのブランチに
+ * 取り込まれていれば人がマージした、ブランチが消えていれば人が閉じた、として数える。取り込んだ・捨てた時刻は、
+ * Okloom がそれを初めて読んだ時刻（お試しの状態に残す）。
+ * 経過を読めない PR は、理由を知らせて結末 unknown に数え、PR ごとの指標には入れない。
  *
  * リバートの見分け方（`findRevert`）：ベースブランチの履歴に、次のどれかに当たるコミットがあれば、その PR は
  * リバートされたとする。GitHub の Revert ボタンで作った PR をマージしたときも、`git revert` を直接 push した
@@ -24,7 +30,7 @@ import { spawnSync } from "node:child_process";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { type Forge, ForgeError, type PullRequestTimeline } from "./forge.ts";
-import { isLocalPullRequestUrl } from "./local-forge.ts";
+import { isLocalPullRequestUrl, LocalForge } from "./local-forge.ts";
 import { openForge } from "./open-forge.ts";
 import {
   RUN_STATUSES,
@@ -37,14 +43,15 @@ import {
 import { type InspectionTally, tallyInspections } from "./trace-inspection.ts";
 
 /** JSON の出力の版。形を変えたら上げる */
-export const METRICS_VERSION = 2;
+export const METRICS_VERSION = 3;
 
 /**
  * Issue の結末。期間の中の、その Issue の最後の実行で決める。
  * auto_merged：Okloom が自動マージした。human_merged：人に回した PR（または自動マージを止めた PR）を人がマージした。
  * escalated：人に回した（Issue を人に回した、または PR が開いたまま人の判断を待っている）。
  * rejected：PR を人がマージせずに閉じた。failed：ランナーが失敗した、または claude が環境のせいで動かず戻した。
- * in_progress：実行中。stopped：緊急停止（M7 #227）で PR を作る前に止め、取り込む前に戻した（再開の後の実行で決まる）
+ * in_progress：実行中。stopped：緊急停止（M7 #227）で PR を作る前に止め、取り込む前に戻した（再開の後の実行で決まる）。
+ * unknown：PR を作ったが、PR の経過を読めなかった（M7 #265。版 3 で足した）
  */
 export const ISSUE_OUTCOMES = [
   "auto_merged",
@@ -54,6 +61,7 @@ export const ISSUE_OUTCOMES = [
   "failed",
   "in_progress",
   "stopped",
+  "unknown",
 ] as const;
 export type IssueOutcome = (typeof ISSUE_OUTCOMES)[number];
 
@@ -65,6 +73,7 @@ export const OUTCOME_LABELS: Readonly<Record<IssueOutcome, string>> = {
   failed: "失敗",
   in_progress: "処理中",
   stopped: "緊急停止で止めた",
+  unknown: "PR の経過を読めない",
 };
 
 /** リバートを見分けた規則（上の 1・2・3） */
@@ -93,7 +102,7 @@ export type RevertEvidence = {
 
 export type MetricsInput = {
   readonly runs: readonly RunRecord[];
-  /** Okloom の PR の経過。キーは PR の URL。期間の中の実行が作った PR はすべて入っていること */
+  /** Okloom の PR の経過。キーは PR の URL。経過を読めなかった PR は入れない（結末 unknown に数える） */
   readonly pullRequests: ReadonlyMap<string, PullRequestTimeline>;
   /** ベースブランチの履歴（古い順） */
   readonly commits: readonly BaseCommit[];
@@ -172,7 +181,10 @@ export type Metrics = {
     readonly attempts: Stats;
   };
   readonly pullRequests: {
+    /** 経過を読めた PR の数 */
     readonly total: number;
+    /** 経過を読めなかった PR の URL（M7 #265。版 3 で足した項目） */
+    readonly unreadable: readonly string[];
     readonly reverts: {
       readonly all: Rate;
       readonly okloom: Rate;
@@ -242,6 +254,20 @@ function pullRequestRef(url: string): { repo: string | null; number: number } | 
   return { repo: `${match[1]}/${match[2]}`.toLowerCase(), number: Number(match[3]) };
 }
 
+/** お試しモードの手元の PR の URL（`file:…/.okloom/outbox/<番号>.md#pr-<連番>`）の連番 */
+const localPullRequestNumber = (url: string): number | null => {
+  const match = isLocalPullRequestUrl(url) ? /#pr-(\d+)$/.exec(url) : null;
+  return match?.[1] === undefined ? null : Number(match[1]);
+};
+
+/** 表に書く PR の名前。GitHub の PR は `#<番号>`、手元の PR は `手元 #<連番>`、読めない形は URL のまま */
+function pullRequestLabel(url: string): string {
+  const local = localPullRequestNumber(url);
+  if (local !== null) return `手元 #${local}`;
+  const ref = pullRequestRef(url);
+  return ref === null ? url : `#${ref.number}`;
+}
+
 const subjectOf = (message: string): string => message.split("\n", 1)[0]?.trim() ?? "";
 
 /**
@@ -308,9 +334,7 @@ function outcomeOf(
       return "stopped";
     case "pr_created": {
       const pr = run.pullRequest === null ? undefined : pullRequests.get(run.pullRequest);
-      if (pr === undefined) {
-        throw new Error(`PR の経過がありません: ${run.pullRequest ?? "(なし)"}（${run.runId}）`);
-      }
+      if (pr === undefined) return "unknown";
       if (pr.state === "MERGED") return mergedByOkloom(run) ? "auto_merged" : "human_merged";
       return pr.state === "CLOSED" ? "rejected" : "escalated";
     }
@@ -376,9 +400,10 @@ export function computeMetrics(input: MetricsInput): Metrics {
   // PR ごと（同じ PR を指す実行が複数あれば、最後の実行で数える）
   const prRuns = new Map<string, RunRecord>();
   for (const run of runs) if (run.pullRequest !== null) prRuns.set(run.pullRequest, run);
-  const perPullRequest: PullRequestMetrics[] = [...prRuns.entries()].map(([url, run]) => {
+  const unreadable = [...prRuns.keys()].filter((url) => !input.pullRequests.has(url)).sort();
+  const perPullRequest: PullRequestMetrics[] = [...prRuns.entries()].flatMap(([url, run]) => {
     const pr = input.pullRequests.get(url);
-    if (pr === undefined) throw new Error(`PR の経過がありません: ${url}（${run.runId}）`);
+    if (pr === undefined) return [];
     const decidedAt =
       pr.state === "MERGED" ? pr.mergedAt : pr.state === "CLOSED" ? pr.closedAt : null;
     const decidedBy: Decider | null =
@@ -401,7 +426,7 @@ export function computeMetrics(input: MetricsInput): Metrics {
       waitSeconds: secondsBetween(pr.createdAt, decidedAt ?? input.now),
       mergeCommit,
       revert: findRevert({ url, mergeCommit }, input.commits),
-    };
+    } satisfies PullRequestMetrics;
   });
   perPullRequest.sort((a, b) => a.number - b.number || (a.url < b.url ? -1 : 1));
 
@@ -430,6 +455,7 @@ export function computeMetrics(input: MetricsInput): Metrics {
     },
     pullRequests: {
       total: perPullRequest.length,
+      unreadable,
       reverts: {
         all: rateOf(perPullRequest),
         okloom: rateOf(perPullRequest.filter((pr) => pr.decidedBy === "okloom")),
@@ -516,12 +542,20 @@ export function formatMetricsTable(m: Metrics): string {
   lines.push(`| すべて | ${rateText(reverts.all)} |`);
   lines.push(`| Okloom（自動マージ） | ${rateText(reverts.okloom)} |`);
   lines.push(`| 人 | ${rateText(reverts.human)} |`);
+  if (m.pullRequests.unreadable.length > 0) {
+    lines.push(
+      "",
+      `経過を読めなかった PR（${m.pullRequests.unreadable.length} 件。リバート率と判断までの時間に数えていません）:`,
+      "",
+    );
+    for (const url of m.pullRequests.unreadable) lines.push(`- ${url}`);
+  }
   const reverted = m.perPullRequest.filter((pr) => pr.revert !== null);
   if (reverted.length > 0) {
     lines.push("", "リバートされた PR:", "");
     for (const pr of reverted) {
       lines.push(
-        `- #${pr.number}（Issue #${pr.issue}）: ${pr.revert?.commit.slice(0, 12)}（${RULE_LABELS[pr.revert?.rule ?? "reverts_commit"]}）`,
+        `- ${pullRequestLabel(pr.url)}（Issue #${pr.issue}）: ${pr.revert?.commit.slice(0, 12)}（${RULE_LABELS[pr.revert?.rule ?? "reverts_commit"]}）`,
       );
     }
   }
@@ -556,9 +590,7 @@ export function formatMetricsTable(m: Metrics): string {
       "|---:|---|---:|---:|---:|---:|---|",
     );
     for (const issue of m.perIssue) {
-      const prs = issue.pullRequests
-        .map((url) => `#${pullRequestRef(url)?.number ?? url}`)
-        .join(" ");
+      const prs = issue.pullRequests.map(pullRequestLabel).join(" ");
       lines.push(
         `| #${issue.issue} | ${OUTCOME_LABELS[issue.outcome]} | ${issue.runs} | ${issue.attempts} | ${usd(issue.costUsd)} | ${formatDuration(issue.durationSeconds)} | ${prs || "-"} |`,
       );
@@ -576,9 +608,12 @@ export const METRICS_HELP = `使い方: okloom metrics [オプション]
 作業役と評価役のトレースの検査で、観点を満たした・満たさなかった試行の数。
 期間は実行を始めた時刻で区切る。リバートは、ベースブランチの履歴の \`This reverts commit <sha>\`・
 \`Reverts <owner>/<repo>#<番号>\`・\`Revert "<件名>"\` で見分ける（docs/decisions.md「M2 #61」）。
+お試しモード（okloom run --local）の手元の PR は、ブランチが残っていれば判断待ち、ベースのブランチに取り込んで
+いれば人がマージした、ブランチを消していれば人が閉じた、として数える（取り込んだ・捨てた時刻は、Okloom が初めて
+それを読んだ時刻）。経過を読めない PR は、理由を出して結末「PR の経過を読めない」に数える。
 実行記録・PR・Issue は書き換えない。
 
-終了コード: 0 = 出した、1 = 出せなかった（GitHub や git の失敗、引数の誤り）
+終了コード: 0 = 出した、1 = 出せなかった（実行記録の置き場所がわからない、引数の誤り）
 
 オプション:
   --since <時刻>   この時刻以後に始めた実行を数える（例: 2026-12-01、2026-12-01T09:00:00+09:00。
@@ -656,6 +691,48 @@ export function readBaseCommits(
   return { commits, warning };
 }
 
+/**
+ * 実行の PR の経過を読む。お試しモードの手元の PR（`file:` の URL）は、実行のプロジェクトの手元の置き場所で、
+ * ほかは origin から決まる置き場所（GitHub・GitLab）で読む。置き場所は要るときにだけ開く（手元の PR だけなら gh を
+ * 起動しない）。読めない PR は理由を unreadable に知らせて、結果に入れない
+ */
+export function readPullRequests(
+  runs: readonly RunRecord[],
+  cwd: string,
+  repo: string | undefined,
+  unreadable: (url: string, reason: string) => void,
+): Map<string, PullRequestTimeline> {
+  const pullRequests = new Map<string, PullRequestTimeline>();
+  const failed = new Set<string>();
+  let remote: Forge | null = null;
+  const locals = new Map<string, LocalForge>();
+  const forgeOf = (run: RunRecord, url: string): Forge => {
+    if (!isLocalPullRequestUrl(url)) {
+      remote ??= openForge({ cwd, repo });
+      return remote;
+    }
+    let local = locals.get(run.projectDir);
+    if (local === undefined) {
+      // 状態は git の共通ディレクトリの下にあるので、どの worktree からでも同じものを読む
+      local = new LocalForge({ repoRoot: cwd, projectDir: run.projectDir, issueLabels: [] });
+      locals.set(run.projectDir, local);
+    }
+    return local;
+  };
+  for (const run of runs) {
+    const url = run.pullRequest;
+    if (url === null || pullRequests.has(url) || failed.has(url)) continue;
+    try {
+      pullRequests.set(url, forgeOf(run, url).pullRequestTimeline(url));
+    } catch (error) {
+      if (!(error instanceof ForgeError)) throw error;
+      failed.add(url);
+      unreadable(url, error.message);
+    }
+  }
+  return pullRequests;
+}
+
 /** `okloom metrics` の入口。終了コードを返す */
 export function metricsCommand(
   args: readonly string[],
@@ -713,33 +790,26 @@ export function metricsCommand(
   }
   const runs = loaded.map((l) => l.run).filter((run) => inPeriod(run.startedAt, period));
 
-  const forge = openForge({ cwd, repo: values.repo });
-  const pullRequests = new Map<string, PullRequestTimeline>();
-  try {
-    for (const run of runs) {
-      // お試しモードの手元の PR（decisions.md「M7 #230」）は置き場所に聞かず、経過のわからない PR として数える
-      if (run.pullRequest === null || isLocalPullRequestUrl(run.pullRequest)) continue;
-      if (!pullRequests.has(run.pullRequest)) {
-        pullRequests.set(run.pullRequest, forge.pullRequestTimeline(run.pullRequest));
-      }
-    }
-  } catch (error) {
-    if (!(error instanceof ForgeError)) throw error;
-    output.stderr(`okloom metrics: PR の経過を読めません: ${error.message}\n`);
-    return 1;
-  }
+  const pullRequests = readPullRequests(runs, cwd, values.repo, (url, reason) =>
+    output.stderr(
+      `okloom metrics: PR の経過を読めません（結末を「${OUTCOME_LABELS.unknown}」に数えます）: ${url}: ${reason}\n`,
+    ),
+  );
 
-  // リバートは、マージした PR のある実行のベースブランチの履歴から探す
-  const bases = new Set(
-    runs
-      .filter(
-        (run) => run.pullRequest !== null && pullRequests.get(run.pullRequest)?.state === "MERGED",
-      )
+  // リバートは、マージした PR のある実行のベースブランチの履歴から探す。origin から fetch するのは、
+  // 置き場所（GitHub など）の PR をマージしたベースブランチだけ（お試しの手元の PR は手元のブランチに取り込む）
+  const merged = runs.filter(
+    (run) => run.pullRequest !== null && pullRequests.get(run.pullRequest)?.state === "MERGED",
+  );
+  const bases = new Set(merged.map((run) => run.base.branch));
+  const fetched = new Set(
+    merged
+      .filter((run) => run.pullRequest !== null && !isLocalPullRequestUrl(run.pullRequest))
       .map((run) => run.base.branch),
   );
   const commits: BaseCommit[] = [];
   for (const branch of [...bases].sort()) {
-    const read = readBaseCommits(cwd, branch, values["no-fetch"] !== true);
+    const read = readBaseCommits(cwd, branch, values["no-fetch"] !== true && fetched.has(branch));
     if (read.warning !== null) output.stderr(`okloom metrics: ${read.warning}\n`);
     commits.push(...read.commits);
   }

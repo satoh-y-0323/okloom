@@ -289,6 +289,8 @@ okloom metrics --since 2026-12-01 --json
 
 Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, and the time from a PR to a decision (merge or close). A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
 
+Runs from trial mode are counted too. A local PR (a branch) is waiting for a decision while the branch exists, merged by a person once you take it in with `git merge`, and closed by a person once you delete it with `git branch -D`. The time of a merge or close is when Okloom first sees it. A PR whose history cannot be read is reported with the reason and counted as "PR history unreadable".
+
 ### 5.4 Audit log
 
 What the agents read and changed (paths only), the commands they ran, what the hooks stopped, the gate and evaluator verdicts, and who merged or approved each PR are appended to `okloom/audit/audit.jsonl` in the git common directory, each line chained to the hash of the previous one.
