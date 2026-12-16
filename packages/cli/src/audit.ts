@@ -52,7 +52,7 @@ import {
   type StopHookLine,
 } from "./records.ts";
 import { GHSA_ID_PATTERN } from "./security.ts";
-import { localStopper, type StopRecord } from "./stop.ts";
+import { localStopper, STOP_SOURCE_NAMES, type StopRecord } from "./stop.ts";
 import { readTraceFile, type Trace, type TraceToolEntry } from "./trace.ts";
 
 /** 監査ログの行の形の版。形を変えたら上げ、decisions.md に書く */
@@ -1122,6 +1122,17 @@ function actorText(actor: AuditActor): string {
   }
 }
 
+/**
+ * 緊急停止・再開の scope（github・gitlab・local）を表示の名前にする。知らない値はそのまま出す
+ * （decisions.md「M7 #267」）
+ */
+function scopeText(value: JsonValue | undefined): string {
+  const scope = str(value);
+  return Object.hasOwn(STOP_SOURCE_NAMES, scope)
+    ? STOP_SOURCE_NAMES[scope as keyof typeof STOP_SOURCE_NAMES]
+    : scope;
+}
+
 const str = (value: JsonValue | undefined): string =>
   value === undefined || value === null
     ? ""
@@ -1169,9 +1180,9 @@ export function summaryOf(event: AuditEvent): string {
     case "pr_reviewed":
       return `レビュー ${str(d.state)}`;
     case "stop":
-      return `緊急停止（${str(d.scope)}）`;
+      return `緊急停止（${scopeText(d.scope)}）`;
     case "resume":
-      return `再開（${str(d.scope)}）`;
+      return `再開（${scopeText(d.scope)}）`;
     case "security":
       return `セキュリティ事案 ${str(d.kind)}（終了コード ${str(d.exitCode)}）`;
   }

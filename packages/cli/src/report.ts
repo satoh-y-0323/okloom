@@ -342,7 +342,7 @@ const MERGE_ROUND_LABELS: Readonly<Record<MergeRoundOutcome, string>> = {
   conflict: "衝突",
   gate_failed: "①② で不合格",
   escalated: "承認判定で人に回す",
-  checks_failed: "GitHub のチェックが落ちた",
+  checks_failed: "CI のチェックが落ちた",
   stopped: "人が止めた",
   timeout: "時間切れ",
   error: "失敗",

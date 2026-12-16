@@ -1,5 +1,5 @@
 /**
- * `okloom metrics`：実行記録と GitHub から、自動マージの判断の良し悪しを測る指標を出す（docs/decisions.md「M2 #61」）。
+ * `okloom metrics`：実行記録と置き場所（GitHub・GitLab）から、自動マージの判断の良し悪しを測る指標を出す（docs/decisions.md「M2 #61」）。
  *
  * 数えるもの（期間は実行を始めた時刻 `startedAt` で区切る）：
  * - 処理した Issue の数と結末（自動マージ・人がマージ・人に回した・人が閉じた・失敗・処理中）
@@ -30,6 +30,7 @@ import { spawnSync } from "node:child_process";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { type Forge, ForgeError, type PullRequestTimeline } from "./forge.ts";
+import { mergeRequestRefOf } from "./gitlab.ts";
 import { isLocalPullRequestUrl, LocalForge } from "./local-forge.ts";
 import { openForge } from "./open-forge.ts";
 import {
@@ -260,10 +261,15 @@ const localPullRequestNumber = (url: string): number | null => {
   return match?.[1] === undefined ? null : Number(match[1]);
 };
 
-/** 表に書く PR の名前。GitHub の PR は `#<番号>`、手元の PR は `手元 #<連番>`、読めない形は URL のまま */
-function pullRequestLabel(url: string): string {
+/**
+ * 表に書く PR の名前。GitHub の PR は `#<番号>`、GitLab の MR は `!<iid>`（GitLab の書き方）、手元の PR は
+ * `手元 #<連番>`、読めない形は URL のまま（decisions.md「M7 #267」）
+ */
+export function pullRequestLabel(url: string): string {
   const local = localPullRequestNumber(url);
   if (local !== null) return `手元 #${local}`;
+  const mergeRequest = mergeRequestRefOf(url);
+  if (mergeRequest !== null) return `!${mergeRequest.iid}`;
   const ref = pullRequestRef(url);
   return ref === null ? url : `#${ref.number}`;
 }
@@ -603,8 +609,8 @@ export function formatMetricsTable(m: Metrics): string {
 
 export const METRICS_HELP = `使い方: okloom metrics [オプション]
 
-実行記録（git の共通ディレクトリの下の okloom/runs/）と GitHub から、指標を出す：処理した Issue の数と結末、
-1 件あたりの費用・時間・試行の回数、Okloom の PR のリバート率、PR ができてから判断（マージ・閉じる）までの時間、
+実行記録（git の共通ディレクトリの下の okloom/runs/）と置き場所（GitHub・GitLab）から、指標を出す：
+処理した Issue の数と結末、1 件あたりの費用・時間・試行の回数、Okloom の PR のリバート率、PR ができてから判断（マージ・閉じる）までの時間、
 作業役と評価役のトレースの検査で、観点を満たした・満たさなかった試行の数。
 期間は実行を始めた時刻で区切る。リバートは、ベースブランチの履歴の \`This reverts commit <sha>\`・
 \`Reverts <owner>/<repo>#<番号>\`・\`Revert "<件名>"\` で見分ける（docs/decisions.md「M2 #61」）。
@@ -620,12 +626,13 @@ export const METRICS_HELP = `使い方: okloom metrics [オプション]
                    日付だけなら UTC の 0 時）
   --until <時刻>   この時刻より前に始めた実行を数える
   --json           表の代わりに JSON（機械が読む形）を出す
-  --repo <o/r>     PR を読むリポジトリ（既定: gh がいまのリポジトリから決める）
+  --repo <o/r>     PR を読むリポジトリ（既定: origin から決める）
   --no-fetch       リバートを探す前に、ベースブランチを fetch しない（手元の origin/<ブランチ> を読む）
   -h, --help       この説明を表示する
 
 環境変数:
-  OKLOOM_GH        gh の代わりに起動するコマンド
+  OKLOOM_GH        gh の代わりに起動するコマンド（GitHub）
+  OKLOOM_GLAB      glab の代わりに起動するコマンド（GitLab）
 `;
 
 function parseTime(value: string | undefined, name: string): Date | null {

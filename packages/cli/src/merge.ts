@@ -221,7 +221,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-// ---- GitHub の状態からの判断 ----
+// ---- 置き場所（GitHub・GitLab）の状態からの判断 ----
 
 export type MergeStep =
   | { readonly kind: "merge" }
@@ -251,14 +251,14 @@ export function nextMergeStep(
   }
   if (view.isDraft) return { kind: "stop", reason: "PR が下書きに戻されていました" };
   if (view.headRefOid !== expected.headCommit) {
-    return { kind: "wait", reason: "GitHub が PR の head の更新を反映するのを待っています" };
+    return { kind: "wait", reason: "置き場所が PR の head の更新を反映するのを待っています" };
   }
   const failed = view.checks.filter((check) => check.bucket === "fail");
   if (failed.length > 0) {
     return {
       kind: "hand_off",
       outcome: "checks_failed",
-      reason: `GitHub のチェックが落ちました: ${failed.map((check) => check.name).join("、")}`,
+      reason: `CI のチェックが落ちました: ${failed.map((check) => check.name).join("、")}`,
     };
   }
   if (expected.ci.kind === "fail") {
@@ -268,7 +268,7 @@ export function nextMergeStep(
   if (pending.length > 0) {
     return {
       kind: "wait",
-      reason: `GitHub のチェックを待っています: ${pending.map((check) => check.name).join("、")}`,
+      reason: `CI のチェックを待っています: ${pending.map((check) => check.name).join("、")}`,
     };
   }
   switch (view.mergeStateStatus) {
@@ -288,7 +288,7 @@ export function nextMergeStep(
       }
       return { kind: "wait", reason: "ブランチ保護が求める条件（チェックなど）を待っています" };
     case "UNKNOWN":
-      return { kind: "wait", reason: "GitHub がマージできるかを確かめるのを待っています" };
+      return { kind: "wait", reason: "置き場所がマージできるかを確かめるのを待っています" };
     case "DRAFT":
       return { kind: "stop", reason: "PR が下書きに戻されていました" };
   }

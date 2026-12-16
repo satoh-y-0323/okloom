@@ -333,7 +333,7 @@ test("通し試験の実行記録（M1〜M3 の写し）を、試験で見つけ
   assert.match(m2.stdout, /実行 7 回のうち、失敗 4 回。/, m2.detail);
   assert.match(
     m2.stdout,
-    /\| 1 \| 自動マージ：GitHub のチェック（CI）が落ちた \| `merge\.checks_failed` \| 2 \|/,
+    /\| 1 \| 自動マージ：CI のチェックが落ちた \| `merge\.checks_failed` \| 2 \|/,
     m2.detail,
   );
   assert.doesNotMatch(m2.stdout, /evaluator\.fail/, m2.detail);

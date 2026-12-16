@@ -73,10 +73,10 @@ test("チェックが落ちたら人に回し、待ちがあれば待つ", () =>
   assert.deepEqual(failed, {
     kind: "hand_off",
     outcome: "checks_failed",
-    reason: "GitHub のチェックが落ちました: test (windows)",
+    reason: "CI のチェックが落ちました: test (windows)",
   });
   const pending = nextMergeStep(view({ checks: [{ name: "e2e", bucket: "pending" }] }), settled);
-  assert.deepEqual(pending, { kind: "wait", reason: "GitHub のチェックを待っています: e2e" });
+  assert.deepEqual(pending, { kind: "wait", reason: "CI のチェックを待っています: e2e" });
 });
 
 test("GitHub が head を反映するまで・マージできるかわかるまで・ブランチ保護の条件を待つ", () => {

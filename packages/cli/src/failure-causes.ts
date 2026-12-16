@@ -127,7 +127,7 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "publish.failed": "検証に合格した後（記録し直し・push・PR の作成）で止まった",
   "merge.conflict": "自動マージ：ベースと衝突した",
   "merge.gate_failed": "自動マージ：ベースを取り込んだ後の ①② で落ちた",
-  "merge.checks_failed": "自動マージ：GitHub のチェック（CI）が落ちた",
+  "merge.checks_failed": "自動マージ：CI のチェックが落ちた",
   "merge.timeout": "自動マージ：待ち時間の上限に達した",
   "merge.error": "自動マージ：gh か git が失敗した",
   "merge.base_failed": "自動マージ：マージ後のベースブランチの検証で落ちた",

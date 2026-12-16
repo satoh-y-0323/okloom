@@ -222,13 +222,13 @@ The defaults are $5 and 60 minutes. The cost is the sum of the costs claude repo
 One action stops Okloom's unattended work (`okloom run`, `okloom retry` and auto-merge).
 
 ```sh
-okloom stop --reason "<reason>"            # open a stop Issue on GitHub (all runners stop)
+okloom stop --reason "<reason>"            # open a stop Issue on GitHub or GitLab (all runners stop)
 okloom stop --local --reason "<reason>"    # stop only the runners on this machine
 okloom stop --status                       # check whether Okloom is stopped
 okloom resume                              # resume
 ```
 
-- Adding the `okloom:stop` label to an open Issue on GitHub also stops it. Only a signal from someone with write access counts
+- Adding the `okloom:stop` label to an open Issue on GitHub or GitLab also stops it. Only a signal from someone with write access counts
 - A running run stops at its next checkpoint (before the worker, the verification gate, the evaluator, opening the PR, auto-merge and so on) and keeps its worktree and branch. After you resume, the next `okloom run` picks the stopped Issue up again
 - A PR whose auto-merge was stopped is not merged automatically after resuming. A person reviews it and merges or closes it
 
@@ -287,7 +287,7 @@ okloom metrics
 okloom metrics --since 2026-12-01 --json
 ```
 
-Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, and the time from a PR to a decision (merge or close). A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
+Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, and the time from a PR to a decision (merge or close). In the per-Issue table a GitHub PR is written `#<number>` and a GitLab MR `!<number>`. A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
 
 Runs from trial mode are counted too. A local PR (a branch) is waiting for a decision while the branch exists, merged by a person once you take it in with `git merge`, and closed by a person once you delete it with `git branch -D`. The time of a merge or close is when Okloom first sees it. A PR whose history cannot be read is reported with the reason and counted as "PR history unreadable".
 
