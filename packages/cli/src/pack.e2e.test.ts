@@ -1,9 +1,11 @@
 /**
- * 組織パック（docs/decisions.md「M7 #236」）の E2E。ビルドした CLI で、偽のパック（会社 acme と部署 acme-sales の
+ * 組織パック（docs/decisions.md「M7 #236」「M7 #237」）の E2E。ビルドした CLI で、偽のパック（会社 acme と部署 acme-sales の
  * git のリポジトリ）を `okloom pack add` で写し、`okloom pack show` が重ねた値と出どころを出すこと、プロジェクトの
  * 設定で緩めようとしても効かないこと（保護されたパスへの書き込みと秘密らしいファイルの読み取りを本物の PreToolUse hook
  * が止める・承認判定の上限と人に回すパスがパックのものになる）、パックの自作のチェックを `okloom rules check` が動かすこと、
- * パックのスキルを作業役に渡すこと、`okloom pack update` で版を上げて戻せることを確かめる。
+ * パックのスキルを作業役に渡すこと、実行記録に使ったパックと版が残ること、版の固定（固定のない設定の警告）・
+ * 一部のプロジェクトへの展開（`okloom pack update --projects`）・戻し（`okloom pack rollback`）・使わない版の片付け
+ * （`okloom pack prune`）を、2 つのプロジェクト（app と web）を持つリポジトリで確かめる。
  * GitHub は使わず、お試しモード（`okloom run --local`）と偽の claude で動かす
  */
 import assert from "node:assert/strict";
@@ -114,6 +116,9 @@ write(acmeSource, {
   }),
 });
 const acmeV2 = commit(acmeSource, "v2", "v2.0.0");
+// release を上げずに中身を変えたもの（写さない）
+write(acmeSource, { "README.md": "acme の組織パック（release を上げ忘れた）\n" });
+commit(acmeSource, "v2 の直し", "v2.0.0-fix");
 
 // 部署のパック
 const salesSource = join(workDir, "sales-pack");
@@ -130,7 +135,9 @@ write(salesSource, {
   }),
   "skills/checklist/SKILL.md": skill("checklist", "部署の信頼性チェックリスト"),
 });
-commit(salesSource, "v1", "v1.0.0");
+const salesV1 = commit(salesSource, "v1", "v1.0.0");
+/** release のないパックの写しの版（コミット ID の先頭 12 文字） */
+const salesVersion = salesV1.slice(0, 12);
 
 // プロジェクト（GitHub のリモートのない、手元だけのリポジトリ）。設定で緩めようとしている
 const CHECK = `import { readFileSync } from "node:fs";
@@ -152,6 +159,8 @@ const projectConfig = {
   modes: { preToolUseHook: "off" },
   secrets: { allow: ["db.secret"] },
 };
+/** acme の版を固定した設定（acme-sales は固定しない） */
+const pinnedConfig = { ...projectConfig, packs: ["acme@1.0.0", "acme-sales"] };
 const repo = join(workDir, "trial");
 initRepo(repo);
 write(repo, {
@@ -162,6 +171,14 @@ write(repo, {
   "app/src/value.txt": "base\n",
   "app/contracts/terms.md": "契約の条項\n",
   "app/config/db.secret": "fake-db-password-for-okloom-e2e\n",
+  // 同じリポジトリのもう 1 つのプロジェクト（段階的な展開を先に受ける）
+  "web/.okloom/config.json": json({
+    version: 1,
+    packs: ["acme"],
+    check: { commands: ["node -e 0"] },
+    e2e: { commands: ["node -e 0"], evidence: ["evidence/"] },
+    issueLabels: ["okloom"],
+  }),
 });
 commit(repo, "init");
 const app = join(repo, "app");
@@ -181,10 +198,13 @@ function cli(args: readonly string[], extraEnv: NodeJS.ProcessEnv = {}, script?:
 }
 
 type Show = {
+  readonly warnings: readonly string[];
   readonly layers: readonly {
     name: string;
     layer: string | null;
     release: string | null;
+    version: string | null;
+    pinned: boolean | null;
     source: { url: string; ref: string; commit: string } | null;
   }[];
   readonly origins: readonly { key: string; value: unknown; layers: string[]; rule: string }[];
@@ -195,8 +215,8 @@ type Show = {
   };
 };
 
-function showJson(): Show {
-  const result = cli(["pack", "show", "--json"]);
+function showJson(project = "app"): Show {
+  const result = cli(["pack", "show", "--json", "--project", project]);
   assert.equal(result.status, 0, result.detail);
   return JSON.parse(result.stdout) as Show;
 }
@@ -209,22 +229,24 @@ test("okloom pack add：パックのリポジトリのタグを写し、出ど�
   // まだ写していなければ、設定を読めない
   const missing = cli(["pack", "show"]);
   assert.equal(missing.status, 1, missing.detail);
-  assert.match(
-    missing.stderr,
-    /packs: acme: \.okloom\/packs\/acme\/okloom-pack\.json がありません/,
-  );
+  assert.match(missing.stderr, /packs: acme: \.okloom\/packs\/acme\/ に写しがありません/);
 
   const added = cli(["pack", "add", acmeSource, "--ref", "v1.0.0"]);
   assert.equal(added.status, 0, added.detail);
   assert.match(
     added.stdout,
-    /\.okloom\/packs\/acme に acme（版 1\.0\.0）を写しました/,
+    /\.okloom\/packs\/acme\/1\.0\.0 に acme（版 1\.0\.0）を写しました/,
     added.detail,
   );
+  assert.match(added.stdout, /packs に "acme@1\.0\.0" を/, added.detail);
   const sales = cli(["pack", "add", salesSource]);
   assert.equal(sales.status, 0, sales.detail);
-  // 写すのはリポジトリのルートの .okloom/packs/<名前>/。出どころを残す
-  const packDir = join(repo, ".okloom", "packs", "acme");
+  // release のないパックは、コミット ID の先頭 12 文字を版にする
+  assert.ok(
+    existsSync(join(repo, ".okloom", "packs", "acme-sales", salesVersion, "okloom-pack.json")),
+  );
+  // 写すのはリポジトリのルートの .okloom/packs/<名前>/<版>/。出どころを残す
+  const packDir = join(repo, ".okloom", "packs", "acme", "1.0.0");
   assert.ok(existsSync(join(packDir, "skills", "coding-rules", "SKILL.md")));
   assert.ok(existsSync(join(packDir, "README.md")));
   const source = JSON.parse(readFileSync(join(packDir, "source.json"), "utf8"));
@@ -234,17 +256,32 @@ test("okloom pack add：パックのリポジトリのタグを写し、出ど�
   // 同じパックを 2 回は写さない
   const again = cli(["pack", "add", acmeSource]);
   assert.equal(again.status, 1, again.detail);
-  assert.match(again.stderr, /もうあります。版を変えるなら okloom pack update acme/);
+  assert.match(again.stderr, /もうあります（版 1\.0\.0）。新しい版は okloom pack update acme/);
 
+  // 版を固定していない設定は、止めずに警告する
+  const unpinned = cli(["pack", "show"]);
+  assert.equal(unpinned.status, 0, unpinned.detail);
+  assert.match(unpinned.stderr, /警告: packs: acme: 版を固定していません。"acme@1\.0\.0" のように/);
+  assert.match(
+    unpinned.stderr,
+    new RegExp(`警告: packs: acme-sales: .+"acme-sales@${salesVersion}"`),
+  );
+  assert.match(unpinned.stdout, /1\. acme（層 company・版 1\.0\.0（固定していません）/);
+
+  // acme の版を固定する（acme-sales は固定しないまま。okloom run の警告を確かめる）
+  write(app, {
+    ".okloom/config.json": json({ ...projectConfig, packs: ["acme@1.0.0", "acme-sales"] }),
+  });
   const shown = showJson();
   assert.deepEqual(
-    shown.layers.map((l) => [l.name, l.layer, l.release]),
+    shown.layers.map((l) => [l.name, l.layer, l.release, l.version, l.pinned]),
     [
-      ["acme", "company", "1.0.0"],
-      ["acme-sales", "department", null],
-      ["project", null, null],
+      ["acme", "company", "1.0.0", "1.0.0", true],
+      ["acme-sales", "department", null, salesVersion, false],
+      ["project", null, null, null, null],
     ],
   );
+  assert.equal(shown.warnings.length, 1);
   // 緩めようとしても効かない：上限は小さいほう、モードは強いほう、保護されたパスは合わせる
   assert.equal(shown.config.approval.maxChangedFiles, 3);
   assert.equal(shown.config.approval.maxChangedLines, 100);
@@ -266,7 +303,10 @@ test("okloom pack add：パックのリポジトリのタグを写し、出ど�
 
   const text = cli(["pack", "show"]);
   assert.equal(text.status, 0, text.detail);
-  assert.match(text.stdout, /1\. acme（層 company・版 1\.0\.0・.+ の v1\.0\.0（[0-9a-f]{12}））/);
+  assert.match(
+    text.stdout,
+    /1\. acme（層 company・版 1\.0\.0（固定）・.+ の v1\.0\.0（[0-9a-f]{12}））/,
+  );
   assert.match(text.stdout, /3\. プロジェクト（app\/\.okloom\/config\.json）/);
   assert.match(
     text.stdout,
@@ -282,7 +322,7 @@ test("okloom pack add：パックのリポジトリのタグを写し、出ど�
 test("下の層の e2e.tests がパックの保護されたパスと重なれば、設定の誤りにする", () => {
   write(app, {
     ".okloom/config.json": json({
-      ...projectConfig,
+      ...pinnedConfig,
       e2e: { ...projectConfig.e2e, tests: ["contracts/"] },
     }),
   });
@@ -294,7 +334,7 @@ test("下の層の e2e.tests がパックの保護されたパスと重なれば
       /e2e\.tests\[0\]: contracts\/: 組織パック acme の保護されたパス（contracts\/）と重なるので書けません/,
     );
   } finally {
-    write(app, { ".okloom/config.json": json(projectConfig) });
+    write(app, { ".okloom/config.json": json(pinnedConfig) });
   }
 });
 
@@ -365,10 +405,23 @@ test("okloom run：パックの保護されたパスと秘密らしいファイ�
     result.detail,
   );
   assert.match(result.stdout, /承認判定：人に回す（.*escalate_path/, result.detail);
+  assert.match(
+    result.stderr,
+    /okloom run: 警告: packs: acme-sales: 版を固定していません/,
+    result.detail,
+  );
 
   const [record] = readRunRecords(runsDirOf(repo)).runs.filter((r) => r.run.issue.number === 1);
   assert.ok(record, result.detail);
   assert.equal(record.run.status, "pr_created", result.detail);
+  // 実行記録に、使ったパックと版を残す
+  assert.deepEqual(
+    record.run.packs?.map((p) => [p.name, p.version, p.pinned, p.release, p.commit, p.ref]),
+    [
+      ["acme", "1.0.0", true, "1.0.0", acmeV1, "v1.0.0"],
+      ["acme-sales", salesVersion, false, null, salesV1, "HEAD"],
+    ],
+  );
   assert.ok(
     record.run.approval?.hits.some((hit) => hit.rule === "escalate_path"),
     JSON.stringify(record.run.approval),
@@ -403,24 +456,102 @@ test("okloom run：パックの保護されたパスと秘密らしいファイ�
   }
 });
 
-test("okloom pack update：版を上げて重ねた値が変わり、前の ref で写し直すと戻る", () => {
-  const up = cli(["pack", "update", "acme", "--ref", "v2.0.0"]);
-  assert.equal(up.status, 0, up.detail);
-  assert.match(up.stdout, /acme（版 2\.0\.0）を写しました.+前は [0-9a-f]{12}/, up.detail);
-  let shown = showJson();
-  assert.equal(shown.layers[0]?.release, "2.0.0");
-  assert.equal(shown.layers[0]?.source?.commit, acmeV2);
-  assert.equal(shown.config.approval.maxChangedFiles, 2);
+/** プロジェクトの設定の packs */
+function packsOf(project: "app" | "web"): string[] {
+  return JSON.parse(readFileSync(join(repo, project, ".okloom", "config.json"), "utf8")).packs;
+}
 
-  const back = cli(["pack", "update", "acme", "--ref", "v1.0.0"]);
+test("段階的な展開：update --projects で web だけ新しい版にし、rollback で戻し、prune で使わない版を消す", () => {
+  // 誤ったプロジェクトを指定したら、何も写さない
+  const wrong = cli(["pack", "update", "acme", "--ref", "v2.0.0", "--projects", "nope"]);
+  assert.equal(wrong.status, 1, wrong.detail);
+  assert.match(
+    wrong.stderr,
+    /プロジェクト nope の設定（nope\/\.okloom\/config\.json）は acme を packs に書いていません/,
+  );
+  assert.ok(!existsSync(join(repo, ".okloom", "packs", "acme", "2.0.0")));
+
+  const up = cli(["pack", "update", "acme", "--ref", "v2.0.0", "--projects", "web"]);
+  assert.equal(up.status, 0, up.detail);
+  assert.match(
+    up.stdout,
+    /\.okloom\/packs\/acme\/2\.0\.0 に acme（版 2\.0\.0）を写しました/,
+    up.detail,
+  );
+  assert.match(
+    up.stdout,
+    /web\/\.okloom\/config\.json: packs の "acme" を "acme@2\.0\.0" にしました/,
+  );
+  assert.match(up.stdout, /次のプロジェクトはいまの版のままです: app（acme@1\.0\.0）/);
+  // 前の版の写しは残し、app は前の版のまま
+  assert.ok(existsSync(join(repo, ".okloom", "packs", "acme", "1.0.0", "okloom-pack.json")));
+  assert.deepEqual(packsOf("web"), ["acme@2.0.0"]);
+  assert.deepEqual(packsOf("app"), ["acme@1.0.0", "acme-sales"]);
+  assert.equal(showJson("web").config.approval.maxChangedFiles, 2);
+  assert.equal(showJson("web").layers[0]?.source?.commit, acmeV2);
+  assert.equal(showJson("app").config.approval.maxChangedFiles, 3);
+  // 設定のほかの書き方は変えない（packs の項目だけを書き換える）
+  assert.equal(
+    readFileSync(join(repo, "web", ".okloom", "config.json"), "utf8"),
+    json({
+      version: 1,
+      packs: ["acme@2.0.0"],
+      check: { commands: ["node -e 0"] },
+      e2e: { commands: ["node -e 0"], evidence: ["evidence/"] },
+      issueLabels: ["okloom"],
+    }),
+  );
+  // 写しが 2 つの版になったので、固定していない設定は使えない（どちらかを選べない）
+  write(join(repo, "web"), {
+    ".okloom/config.json": readFileSync(
+      join(repo, "web", ".okloom", "config.json"),
+      "utf8",
+    ).replace("acme@2.0.0", "acme"),
+  });
+  const ambiguous = cli(["pack", "show", "--project", "web"]);
+  assert.equal(ambiguous.status, 1, ambiguous.detail);
+  assert.match(ambiguous.stderr, /版が 2 つあります（1\.0\.0・2\.0\.0）/);
+  const again = cli(["pack", "update", "acme", "--ref", "v2.0.0", "--projects", "web"]);
+  assert.equal(again.status, 0, again.detail);
+  assert.match(again.stdout, /同じコミットの acme（版 2\.0\.0）が写してあります/, again.detail);
+  assert.deepEqual(packsOf("web"), ["acme@2.0.0"]);
+
+  // release を上げずに中身を変えた ref は写さない
+  const sameRelease = cli(["pack", "update", "acme", "--ref", "v2.0.0-fix", "--projects", "web"]);
+  assert.equal(sameRelease.status, 1, sameRelease.detail);
+  assert.match(sameRelease.stderr, /版 2\.0\.0 はもう写してあり、中身のコミットが違います/);
+
+  // 戻す：web を前の版に
+  const back = cli(["pack", "rollback", "acme", "--projects", "web"]);
   assert.equal(back.status, 0, back.detail);
-  shown = showJson();
-  assert.equal(shown.layers[0]?.source?.commit, acmeV1);
-  assert.equal(shown.config.approval.maxChangedFiles, 3);
-  // 写し直したものはコミットしたものと同じ（source.json の時刻だけが違う）
-  assert.deepEqual(git(["status", "--porcelain", "--", ".okloom/packs"], repo).split("\n"), [
-    "M .okloom/packs/acme/source.json",
-  ]);
+  assert.match(
+    back.stdout,
+    /web\/\.okloom\/config\.json: packs の "acme@2\.0\.0" を "acme@1\.0\.0" にしました/,
+  );
+  assert.deepEqual(packsOf("web"), ["acme@1.0.0"]);
+  assert.equal(showJson("web").config.approval.maxChangedFiles, 3);
+  // app には前の版がない
+  const noEarlier = cli(["pack", "rollback", "acme", "--projects", "app"]);
+  assert.equal(noEarlier.status, 1, noEarlier.detail);
+  assert.match(noEarlier.stderr, /版 1\.0\.0 より前に写した版がありません/);
+
+  // 全部のプロジェクトに広げ（--projects なし）、全部を戻し（rollback も既定は全部）、使わない版を消す
+  const all = cli(["pack", "update", "acme", "--ref", "v2.0.0"]);
+  assert.equal(all.status, 0, all.detail);
+  assert.deepEqual(packsOf("app"), ["acme@2.0.0", "acme-sales"]);
+  assert.deepEqual(packsOf("web"), ["acme@2.0.0"]);
+  const allBack = cli(["pack", "rollback", "acme", "--to", "1.0.0"]);
+  assert.equal(allBack.status, 0, allBack.detail);
+  assert.deepEqual(packsOf("app"), ["acme@1.0.0", "acme-sales"]);
+  assert.deepEqual(packsOf("web"), ["acme@1.0.0"]);
+  const pruned = cli(["pack", "prune"]);
+  assert.equal(pruned.status, 0, pruned.detail);
+  assert.match(pruned.stdout, /\.okloom\/packs\/acme\/2\.0\.0\/ を消しました/);
+  assert.ok(!existsSync(join(repo, ".okloom", "packs", "acme", "2.0.0")));
+  assert.ok(existsSync(join(repo, ".okloom", "packs", "acme", "1.0.0")));
+  assert.ok(existsSync(join(repo, ".okloom", "packs", "acme-sales", salesVersion)));
+  // 戻した後の写しはコミットしたものと同じで、変わったのは web の設定（固定を書いた）だけ
+  assert.deepEqual(git(["status", "--porcelain"], repo).split("\n"), ["M web/.okloom/config.json"]);
 
   // コミットした版はベースのコミットから読める（--ref）
   const atHead = cli(["pack", "show", "--ref", "HEAD"]);

@@ -6,6 +6,7 @@
  * 旧と、作業役の定義を変えた新の 2 つのコミットを持つ。比べる間はそれぞれのコミットから取り出した固定の場所の CLI が
  * 採点し、claude にはその場所のプラグインを `--plugin-dir` で渡すことを、偽の claude の呼び出しの記録で確かめる。
  * 新旧で作業役の答えが違う（差が出る）場合と、同じ（差が出ない）場合を確かめる。
+ * `--pack` で、ハーネスの代わりに組織パックの新旧（パックなしと v2）を比べられることも確かめる（M7 #237）。
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -270,7 +271,8 @@ test("差が出る：新の作業役が fix を解けなくなった回帰を見
 
   const json = compareResultOf(result.stdout);
   fullResult = json;
-  assert.equal(json.version, 4);
+  assert.equal(json.version, 5);
+  assert.equal(json.pack, null);
   assert.equal(json.projectDir, "app");
   assert.equal(json.old.commit, oldCommit);
   assert.equal(json.new.commit, newCommit);
@@ -512,4 +514,96 @@ test("比べられないもの：観察モードに対応する前のコミッ�
   assert.equal(badId.status, 1, badId.detail);
   assert.match(badId.stderr, /比較 ID の形が違います/, badId.detail);
   assert.equal(existsSync(`${join(workDir, "errors", "claude-script.json")}.calls.jsonl`), false);
+});
+
+test("組織パックの新旧を比べる（--pack）：ハーネスは同じで、事例のベースにパックを差し替えて採点し、使った版を確かめる", () => {
+  // パックのリポジトリ（v2 だけ。スキルと保護されたパスを持つ）
+  const packRepo = join(workDir, "acme-pack");
+  initRepo(packRepo);
+  write(packRepo, {
+    "okloom-pack.json": `${JSON.stringify({ version: 1, name: "acme", release: "2.0.0", settings: { protectedPaths: ["docs/"] } }, null, 2)}\n`,
+    "skills/checklist/SKILL.md":
+      "---\nname: checklist\ndescription: 会社のチェックリスト\n---\n\n会社のチェックリスト\n",
+  });
+  git(["add", "-A"], packRepo);
+  git(["commit", "--quiet", "-m", "v2"], packRepo);
+  git(["tag", "v2.0.0"], packRepo);
+  const packCommit = git(["rev-parse", "HEAD"], packRepo);
+
+  const s = scenario("pack", [...evalRuns("ok").slice(0, 2), ...evalRuns("ok").slice(0, 2)]);
+  // ハーネスの比較だけのオプションの誤り
+  const wrongNone = s.cli(
+    "--pack",
+    "acme",
+    "--pack-repo",
+    packRepo,
+    "--old",
+    "v2.0.0",
+    "--new",
+    "none",
+  );
+  assert.equal(wrongNone.status, 1, wrongNone.detail);
+  assert.match(wrongNone.stderr, /--new は none にできません/);
+  const packOnly = s.cli("--old", "old", "--new", "new", "--harness", "new");
+  assert.equal(packOnly.status, 1, packOnly.detail);
+  assert.match(packOnly.stderr, /--harness は --pack と一緒に使います/);
+
+  const result = s.cli(
+    "--pack",
+    "acme",
+    "--pack-repo",
+    packRepo,
+    "--old",
+    "none",
+    "--new",
+    "v2.0.0",
+    "--harness",
+    "new",
+    "--case",
+    "fix",
+    "--repeat",
+    "1",
+  );
+  assert.equal(result.status, 0, result.detail);
+  const json = compareResultOf(result.stdout);
+  assert.deepEqual(json.pack, {
+    name: "acme",
+    repo: packRepo,
+    old: null,
+    new: { ref: "v2.0.0", commit: packCommit, version: "2.0.0" },
+  });
+  // ハーネスは新旧とも同じ
+  assert.equal(json.old.commit, newCommit);
+  assert.equal(json.new.commit, newCommit);
+  assert.match(result.stdout, /# 組織パック acme の新旧の比較/, result.detail);
+  assert.match(result.stdout, /- 旧のパック: acme なし/, result.detail);
+  assert.match(
+    result.stdout,
+    /- 新のパック: acme@2\.0\.0（v2\.0\.0、[0-9a-f]{12}）/,
+    result.detail,
+  );
+
+  // 採点の実行記録に、差し替えたパックが残る（旧はパックなし、新は v2 のコミット）
+  for (const side of ["old", "new"] as const) {
+    for (const evalId of json[side].evalIds) {
+      for (const run of readEvalResult(join(evalsDirOf(repo), evalId)).runs) {
+        assert.ok(run.runRecord, `${JSON.stringify(run)}\n${result.detail}`);
+        const record = JSON.parse(readFileSync(run.runRecord, "utf8"));
+        assert.deepEqual(
+          (record.packs as { name: string; commit: string }[]).map((p) => [p.name, p.commit]),
+          side === "old" ? [] : [["acme", packCommit]],
+        );
+      }
+    }
+  }
+  // claude には新旧とも同じハーネスのプラグインを渡し、新だけにパックのスキルのプラグインを足した
+  const calls = s.calls();
+  assert.deepEqual(calls.map(pluginArg), Array(4).fill(pluginDirOf(newCommit)));
+  const packPluginDirs = calls.map(
+    (call) => call.args.filter((arg) => arg === "--plugin-dir").length,
+  );
+  assert.deepEqual(packPluginDirs, [1, 1, 2, 2]);
+  // プロジェクトのリポジトリ（評価セットのベース）は変えない
+  assert.equal(git(["status", "--porcelain"], repo), "");
+  assert.equal(s.ghCalled(), false);
 });

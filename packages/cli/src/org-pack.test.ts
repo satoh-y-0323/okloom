@@ -1,5 +1,5 @@
 /**
- * 組織パック（docs/decisions.md「M7 #236」）の重ね方の単体テスト。重ね方と読み方の正本は config.ts、
+ * 組織パック（docs/decisions.md「M7 #236」「M7 #237」）の重ね方と版の固定の単体テスト。重ね方と読み方の正本は config.ts、
  * コマンドとスキルのプラグインの組み立ては pack.ts
  */
 import assert from "node:assert/strict";
@@ -10,19 +10,28 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import {
   ConfigError,
+  choosePackVersion,
   DEFAULT_SECRET_PATHS,
   isProtectedPath,
   matchSecretPath,
   mergePackLayers,
   PACK_MERGE_RULES,
   PROJECT_LAYER,
+  packEntryProblem,
   packNameProblem,
+  parsePackEntry,
   readResolvedConfigAtRef,
   resolveConfigText,
   validateConfig,
   validatePack,
 } from "./config.ts";
-import { buildPackSkillsPlugin, packContentProblems, withoutCredentials } from "./pack.ts";
+import {
+  buildPackSkillsPlugin,
+  packContentProblems,
+  packEntryIn,
+  rewritePackEntry,
+  withoutCredentials,
+} from "./pack.ts";
 
 const workDir = mkdtempSync(join(tmpdir(), "okloom-org-pack-"));
 after(() => rmSync(workDir, { recursive: true, force: true }));
@@ -37,21 +46,41 @@ const project = {
 const pack = (name: string, settings: Record<string, unknown>, extra = {}) => ({
   version: 1,
   name,
+  release: "1.0.0",
   ...extra,
   settings,
 });
 
-/** パックの置き場所を中身にしたファイルの読み取り */
-function reader(packs: Record<string, unknown>): (path: string) => string | null {
-  return (path) => {
-    const match = /^\.okloom\/packs\/([^/]+)\/okloom-pack\.json$/.exec(path);
-    const value = match === null ? undefined : packs[match[1] as string];
-    return value === undefined ? null : JSON.stringify(value);
+/**
+ * パックの置き場所を中身にしたファイルの読み取りと、版のディレクトリの一覧。packs のキーは `<名前>` か
+ * `<名前>@<版>`（版を書かなければ中身の release の版に置く）
+ */
+function layout(packs: Record<string, unknown>): {
+  read: (path: string) => string | null;
+  list: (path: string) => string[];
+} {
+  const placed = new Map<string, unknown>();
+  for (const [key, value] of Object.entries(packs)) {
+    const [name, version] = key.split("@");
+    const release = (value as { release?: string }).release ?? "none";
+    placed.set(`.okloom/packs/${name}/${version ?? release}`, value);
+  }
+  return {
+    read: (path) => {
+      const match = /^(\.okloom\/packs\/[^/]+\/[^/]+)\/okloom-pack\.json$/.exec(path);
+      const value = match === null ? undefined : placed.get(match[1] as string);
+      return value === undefined ? null : JSON.stringify(value);
+    },
+    list: (path) =>
+      [...placed.keys()]
+        .filter((dir) => dir.startsWith(`${path}/`))
+        .map((dir) => dir.slice(path.length + 1)),
   };
 }
 
 function resolve(config: Record<string, unknown>, packs: Record<string, unknown>) {
-  return resolveConfigText(JSON.stringify(config), "config.json", reader(packs));
+  const { read, list } = layout(packs);
+  return resolveConfigText(JSON.stringify(config), "config.json", read, list);
 }
 
 test("パックの名前は英小文字・数字・-・_ で、project は使えない", () => {
@@ -255,10 +284,10 @@ test("パックがない・形が違う・名前が違うときは設定の誤�
     assert.fail("誤りになりません");
   };
   assert.deepEqual(problems({ ...project, packs: ["acme"] }, {}), [
-    "packs: acme: .okloom/packs/acme/okloom-pack.json がありません（okloom pack add で写してください）",
+    "packs: acme: .okloom/packs/acme/ に写しがありません（okloom pack add で写してください）",
   ]);
   assert.deepEqual(problems({ ...project, packs: ["acme"] }, { acme: pack("other", {}) }), [
-    ".okloom/packs/acme/okloom-pack.json: name: other: 置き場所のディレクトリの名前（acme）と同じにしてください",
+    ".okloom/packs/acme/1.0.0/okloom-pack.json: name: other: 置き場所のディレクトリの名前（acme）と同じにしてください",
   ]);
   assert.match(
     problems({ ...project, packs: ["acme", "acme"] }, { acme: pack("acme", {}) }).join("\n"),
@@ -268,6 +297,93 @@ test("パックがない・形が違う・名前が違うときは設定の誤�
     problems({ ...project, packs: ["../x"] }, {}).join("\n"),
     /packs\[0\]: \.\.\/x: 英小文字/,
   );
+});
+
+test("版の固定：固定した版の写しを読み、固定がなければ 1 つの版だけ読んで警告する（M7 #237）", () => {
+  const two = {
+    "acme@1.0.0": pack("acme", { protectedPaths: ["old/"] }),
+    "acme@2.0.0": pack("acme", { protectedPaths: ["new/"] }, { release: "2.0.0" }),
+  };
+  const pinned = resolve({ ...project, packs: ["acme@2.0.0"] }, two);
+  assert.deepEqual(pinned.warnings, []);
+  assert.ok(isProtectedPath(pinned.config, "new/a"));
+  assert.ok(!isProtectedPath(pinned.config, "old/a"));
+  assert.deepEqual(
+    pinned.packs.map((p) => [p.name, p.version, p.pinned, p.dir]),
+    [["acme", "2.0.0", true, ".okloom/packs/acme/2.0.0"]],
+  );
+  assert.deepEqual(pinned.config.packs, ["acme@2.0.0"]);
+
+  const unpinned = resolve({ ...project, packs: ["acme"] }, { acme: pack("acme", {}) });
+  assert.equal(unpinned.packs[0]?.pinned, false);
+  assert.deepEqual(unpinned.warnings, [
+    'packs: acme: 版を固定していません。"acme@1.0.0" のように版を書いてください（いまの写しは 1.0.0）',
+  ]);
+
+  const problems = (config: Record<string, unknown>, packs: Record<string, unknown>) => {
+    try {
+      resolve(config, packs);
+    } catch (error) {
+      assert.ok(error instanceof ConfigError);
+      return error.problems.join("\n");
+    }
+    assert.fail("誤りになりません");
+  };
+  assert.match(
+    problems({ ...project, packs: ["acme"] }, two),
+    /版が 2 つあります（1\.0\.0・2\.0\.0）/,
+  );
+  assert.match(
+    problems({ ...project, packs: ["acme@3.0.0"] }, two),
+    /acme@3\.0\.0: \.okloom\/packs\/acme\/3\.0\.0\/ がありません.*いまある版: 1\.0\.0・2\.0\.0/,
+  );
+  // 置き場所の版と写しの release が違う（写しを手で差し替えた）
+  assert.match(
+    problems(
+      { ...project, packs: ["acme@1.0.0"] },
+      { "acme@1.0.0": pack("acme", {}, { release: "1.1.0" }) },
+    ),
+    /写しの版（1\.1\.0）が、置き場所の版（1\.0\.0）と違います/,
+  );
+  assert.match(
+    problems({ ...project, packs: ["acme@../x"] }, {}),
+    /packs\[0\]: acme@\.\.\/x: 版は/,
+  );
+  assert.match(
+    problems({ ...project, packs: ["acme@1.0.0", "acme@2.0.0"] }, two),
+    /packs\[1\]: acme@2\.0\.0: 同じ名前が 2 回あります/,
+  );
+  assert.ok(
+    !validatePack(pack("acme", {}, { release: "1.0/x" })).ok,
+    "release はパスに使える文字だけ",
+  );
+});
+
+test("parsePackEntry・choosePackVersion", () => {
+  assert.deepEqual(parsePackEntry("acme@1.2.0"), { name: "acme", version: "1.2.0" });
+  assert.deepEqual(parsePackEntry("acme"), { name: "acme", version: null });
+  assert.equal(packEntryProblem("acme@1.2.0+build.1"), undefined);
+  assert.notEqual(packEntryProblem("acme@"), undefined);
+  assert.deepEqual(choosePackVersion({ name: "acme", version: null }, ["3"]), {
+    ok: true,
+    version: "3",
+  });
+  assert.equal(choosePackVersion({ name: "acme", version: "2" }, ["1"]).ok, false);
+});
+
+test("rewritePackEntry：packs のそのパックの項目だけを書き換え、ほかの書き方は変えない", () => {
+  const text =
+    '{\n  "version": 1,\n  "packs": ["acme", "acme-sales@1.0.0"],\n  "note": "packs"\n}\n';
+  assert.equal(
+    rewritePackEntry(text, "acme", "acme@2.0.0"),
+    '{\n  "version": 1,\n  "packs": ["acme@2.0.0", "acme-sales@1.0.0"],\n  "note": "packs"\n}\n',
+  );
+  assert.equal(
+    rewritePackEntry(text, "acme-sales", "acme-sales@0.9.0"),
+    '{\n  "version": 1,\n  "packs": ["acme", "acme-sales@0.9.0"],\n  "note": "packs"\n}\n',
+  );
+  assert.equal(packEntryIn(text, "acme-sales"), "acme-sales@1.0.0");
+  assert.equal(packEntryIn(text, "other"), undefined);
 });
 
 test("mergePackLayers：プロジェクトの値の形が違えば、検証で誤りが出るようにそのまま残す", () => {
@@ -305,33 +421,41 @@ test("readResolvedConfigAtRef と buildPackSkillsPlugin：ベースのコミッ�
   git(["config", "user.name", "okloom-test"], repo);
   git(["config", "user.email", "okloom-test@example.invalid"], repo);
   write(repo, {
-    "app/.okloom/config.json": JSON.stringify({ ...project, packs: ["acme", "acme-sales"] }),
-    ".okloom/packs/acme/okloom-pack.json": JSON.stringify(
+    "app/.okloom/config.json": JSON.stringify({ ...project, packs: ["acme@1.0.0", "acme-sales"] }),
+    ".okloom/packs/acme/1.0.0/okloom-pack.json": JSON.stringify(
       pack("acme", { protectedPaths: ["contracts/"] }),
     ),
-    ".okloom/packs/acme/skills/coding-rules/SKILL.md": skill("coding-rules", "会社の規約"),
-    ".okloom/packs/acme/skills/checklist/SKILL.md": skill("checklist", "会社のチェックリスト"),
-    ".okloom/packs/acme/skills/glossary/SKILL.md": skill("glossary", "会社の用語集"),
-    ".okloom/packs/acme-sales/okloom-pack.json": JSON.stringify(pack("acme-sales", {})),
-    ".okloom/packs/acme-sales/skills/checklist/SKILL.md": skill(
+    ".okloom/packs/acme/1.0.0/skills/coding-rules/SKILL.md": skill("coding-rules", "会社の規約"),
+    ".okloom/packs/acme/1.0.0/skills/checklist/SKILL.md": skill(
+      "checklist",
+      "会社のチェックリスト",
+    ),
+    ".okloom/packs/acme/1.0.0/skills/glossary/SKILL.md": skill("glossary", "会社の用語集"),
+    ".okloom/packs/acme/2.0.0/okloom-pack.json": JSON.stringify(
+      pack("acme", {}, { release: "2.0.0" }),
+    ),
+    ".okloom/packs/acme/2.0.0/skills/coding-rules/SKILL.md": skill("coding-rules", "新しい規約"),
+    ".okloom/packs/acme-sales/1.0.0/okloom-pack.json": JSON.stringify(pack("acme-sales", {})),
+    ".okloom/packs/acme-sales/1.0.0/skills/checklist/SKILL.md": skill(
       "checklist",
       "部署のチェックリスト",
     ),
-    ".okloom/packs/acme-sales/skills/checklist/refs/incident.md": "障害 #12\n",
+    ".okloom/packs/acme-sales/1.0.0/skills/checklist/refs/incident.md": "障害 #12\n",
     "app/.claude/skills/glossary/SKILL.md": skill("glossary", "プロジェクトの用語集"),
   });
   git(["add", "-A"], repo);
   git(["commit", "--quiet", "-m", "init"], repo);
   const base = git(["rev-parse", "HEAD"], repo);
   // コミットの後に作業ツリーで変えても、ベースのコミットのものを読む
-  write(repo, { ".okloom/packs/acme/okloom-pack.json": JSON.stringify(pack("acme", {})) });
+  write(repo, { ".okloom/packs/acme/1.0.0/okloom-pack.json": JSON.stringify(pack("acme", {})) });
 
   const resolved = readResolvedConfigAtRef({ repoDir: repo, ref: base, projectDir: "app" });
   assert.ok(isProtectedPath(resolved.config, "contracts/a.md"));
   assert.deepEqual(
-    resolved.packs.map((p) => p.name),
-    ["acme", "acme-sales"],
+    resolved.packs.map((p) => `${p.name}@${p.version}`),
+    ["acme@1.0.0", "acme-sales@1.0.0"],
   );
+  assert.equal(resolved.warnings.length, 1, "固定していない acme-sales だけ警告する");
 
   const out = join(workDir, "plugin");
   const built = buildPackSkillsPlugin({
@@ -347,7 +471,11 @@ test("readResolvedConfigAtRef と buildPackSkillsPlugin：ベースのコミッ�
     readFileSync(join(out, "skills", "checklist", "refs", "incident.md"), "utf8"),
     "障害 #12\n",
   );
-  assert.match(readFileSync(join(out, "skills", "coding-rules", "SKILL.md"), "utf8"), /会社の規約/);
+  assert.match(
+    readFileSync(join(out, "skills", "coding-rules", "SKILL.md"), "utf8"),
+    /会社の規約/,
+    "固定した版のスキルを渡す",
+  );
   assert.ok(!existsSync(join(out, "skills", "glossary")), "プロジェクトに同じ名前があれば渡さない");
   assert.ok(existsSync(join(out, ".claude-plugin", "plugin.json")));
   assert.equal(

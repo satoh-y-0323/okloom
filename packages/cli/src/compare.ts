@@ -23,6 +23,11 @@
  *   理由の文と同じく実行記録（run.json）から読み直す。記録を持たない旧のハーネスの実行は「記録なし」と数える
  * - 新旧それぞれの構成と effort の組み合わせごとの点数・費用・時間と、選んだ effort が新旧で違った事例を並べ、
  *   選び方の規則（strategy.ts）を変えたときの違いを見られるようにする（M5 #169）。判定には使わない
+ * - `--pack <名前>` を付けると、ハーネスの代わりに組織パックの新旧の版を比べる（docs/decisions.md「M7 #237」）。
+ *   ハーネスは新旧とも同じもの（`--harness` のコミット。既定は HEAD）を取り出して使い、パックの新旧の版を
+ *   パックのリポジトリから比較の置き場所（`<比較>/packs/<old か new>/`）に写して、`okloom eval --pack` で事例の
+ *   ベースのコミットの上に差し替えて解かせる。旧を `none` にすると、パックなしと比べる。採点した実行の記録
+ *   （run.json の packs）が、用意した版と違えば比べない
  * - 本番の `okloom run` の判定・PR・マージには触れない。採点は GitHub を使わず（eval.ts）、記録は `okloom run` と
  *   別の場所（`okloom/evals/`・`okloom/compares/`）に書き、プラグインの差し替えはその起動の間だけ
  */
@@ -32,6 +37,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { PLUGIN_DIR_ENV } from "./claude.ts";
 import type { Output } from "./cli.ts";
+import { PACK_SOURCE_FILE, packNameProblem, packVersionOf } from "./config.ts";
 import {
   EVAL_OUTCOMES,
   EVAL_RESULT_FILE,
@@ -43,6 +49,14 @@ import {
   summarizeByStrategy,
 } from "./eval.ts";
 import { HarnessError, type PreparedHarness, prepareHarness } from "./harness.ts";
+import {
+  copiedVersions,
+  fetchPack,
+  PackError,
+  parsePackSource,
+  withoutCredentials,
+  writePack,
+} from "./pack.ts";
 import {
   REASON_CHECK_NOTE,
   type ReasonTally,
@@ -56,15 +70,16 @@ import { countStrategies, type StrategyCount, type StrategyRecord } from "./stra
 /**
  * compare.json の版。形を変えたら上げ、decisions.md に書く（2：評価役の理由の文と E2E のテストの変更の照らし合わせ
  * `reasonChecks` を足した。M4 #151。3：実行ごとの構成と effort の数 `strategies` を足した。M5 #165。4：構成と effort
- * の組み合わせごとの点数とコスト `byStrategy` と、選んだ effort が新旧で違った事例 `strategyChanges` を足した。M5 #169）
+ * の組み合わせごとの点数とコスト `byStrategy` と、選んだ effort が新旧で違った事例 `strategyChanges` を足した。M5 #169。
+ * 5：組織パックの新旧の比較 `pack` を足した。M7 #237）
  */
-export const COMPARE_RESULT_VERSION = 4;
+export const COMPARE_RESULT_VERSION = 5;
 export const COMPARE_RESULT_FILE = "compare.json";
 export const COMPARE_TABLE_FILE = "compare.md";
 /** 比較を始めるときに書く計画。続けるときに読む */
 export const COMPARE_PLAN_FILE = "plan.json";
-/** plan.json の版。形を変えたら上げ、decisions.md に書く */
-export const COMPARE_PLAN_VERSION = 1;
+/** plan.json の版。形を変えたら上げ、decisions.md に書く（2：組織パックの新旧の比較 `pack` を足した。M7 #237） */
+export const COMPARE_PLAN_VERSION = 2;
 /** 差が偶然とは言いにくいとみなす p 値の上限 */
 export const SIGNIFICANCE_LEVEL = 0.05;
 /** 差が偶然でないかを判断するのに要る、1 つの事例を動かす回数 */
@@ -141,8 +156,28 @@ export type CaseComparison = {
 export type Decision = "adopt" | "reject" | "inconclusive";
 
 /** compare.json の中身 */
+/** 比べたパックの 1 つの側（パックなしは null） */
+export type PackSide = {
+  /** 指定した ref（タグ・ブランチ・コミット） */
+  readonly ref: string;
+  readonly commit: string;
+  /** 写しの版（`release`、なければコミット ID の先頭） */
+  readonly version: string;
+};
+
+/** 組織パックの新旧の比較（`--pack`。M7 #237） */
+export type PackComparison = {
+  readonly name: string;
+  /** パックのリポジトリ（URL の利用者名とパスワードは落とす） */
+  readonly repo: string;
+  readonly old: PackSide | null;
+  readonly new: PackSide;
+};
+
 export type CompareResult = {
   readonly version: typeof COMPARE_RESULT_VERSION;
+  /** 組織パックの新旧を比べたとき（新旧のハーネスは同じ）。ハーネスの新旧を比べたときは null */
+  readonly pack: PackComparison | null;
   readonly compareId: string;
   readonly repoRoot: string;
   readonly projectDir: string;
@@ -187,6 +222,7 @@ export type CompareResult = {
 };
 
 export const COMPARE_HELP = `使い方: okloom compare --old <コミット> --new <コミット> [オプション]
+       okloom compare --pack <名前> --old <ref|none> --new <ref> [オプション]
        okloom compare --resume <比較 ID> [--out <dir>] [--json]
 
 観察モード。ハーネス（CLI と、作業役・評価役の定義と hook を含むプラグイン）を変える前と後を、同じ評価セットで
@@ -196,6 +232,11 @@ export const COMPARE_HELP = `使い方: okloom compare --old <コミット> --ne
 下の okloom/harnesses/<コミット>/ に取り出し、そこから okloom eval を動かす。プラグインもそこにあるものを
 claude --plugin-dir で読ませる。手元のチェックアウトや入っているプラグインを途中で変えても、物差しは変わらない。
 観察モードに対応する前のコミットは比べられない。
+
+--pack を付けると、ハーネスの代わりに組織パックの新旧の版を比べる。ハーネスは新旧とも --harness のコミットを
+取り出して使い、パックの新旧をパックのリポジトリから比較の置き場所の packs/<old か new>/ に写して、事例の
+ベースのコミットの上で設定の packs のそのパックを差し替えて解かせる（--old none ならパックなしと比べる）。
+採点の実行記録（run.json の packs）が用意した版と違えば比べない。
 
 新旧は同時には動かさず、回ごとに順番を入れ替えて（旧→新、新→旧、…）1 回ずつ採点する。事例ごと・全体の
 点数とコスト、回帰（旧より新の合った割合が低い事例）、差が偶然でないかの目安（片側の Fisher の正確検定で
@@ -217,8 +258,14 @@ compare.json（版 ${COMPARE_RESULT_VERSION}）と compare.md（表）を書く�
             採点が失敗した・オプションの誤り）
 
 オプション:
-  --old <ref>           旧のハーネス（必須）
-  --new <ref>           新のハーネス（必須。旧と同じでもよい：ばらつきだけを見る）
+  --old <ref>           旧のハーネス（必須）。--pack のときは旧のパックの ref（none ならパックなし）
+  --new <ref>           新のハーネス（必須。旧と同じでもよい：ばらつきだけを見る）。--pack のときは新のパックの ref
+  --pack <名前>         ハーネスの代わりに、この組織パックの新旧の版を比べる。事例のベースのコミットの上で、
+                        設定の packs のこのパックを新旧の版に差し替えて解かせる（使っていなければ、いちばん下の
+                        層に足す）。ハーネスは新旧とも --harness のもの
+  --pack-repo <url>     --pack：パックのリポジトリ（git の URL かパス。既定: プロジェクトのリポジトリの写しの
+                        source.json の URL）
+  --harness <ref>       --pack：新旧とも使うハーネスのコミット（既定: HEAD）
   --harness-repo <dir>  新旧のコミットを取り出すリポジトリ（既定: いまのディレクトリのリポジトリ）
   --project <dir>       リポジトリのルートからのプロジェクトのディレクトリ（既定: いまのディレクトリ）
   --case <id>           採点する事例（何度でも指定できる。既定: すべて）
@@ -416,6 +463,8 @@ export function decide(input: {
  * 事例の一覧は新旧の最初の結果から取り、すべての結果で同じでなければ例外
  */
 export function compareResults(input: {
+  /** 組織パックの新旧を比べたとき（省略はハーネスの比較） */
+  readonly pack?: PackComparison | null;
   readonly compareId: string;
   readonly repoRoot: string;
   readonly projectDir: string;
@@ -481,6 +530,7 @@ export function compareResults(input: {
   const enoughRepeat = input.repeat >= MIN_REPEAT;
   return {
     version: COMPARE_RESULT_VERSION,
+    pack: input.pack ?? null,
     compareId: input.compareId,
     repoRoot: input.repoRoot,
     projectDir: input.projectDir,
@@ -544,15 +594,33 @@ function outcomesText(side: CaseSide): string {
 /** 人が読む表（Markdown） */
 export function formatCompareTable(result: CompareResult): string {
   const side = (s: Side): SideSummary => result[s];
+  const pack = result.pack;
+  const packSide = (p: PackSide | null): string =>
+    pack === null
+      ? ""
+      : p === null
+        ? `${pack.name} なし`
+        : `${pack.name}@${p.version}（${p.ref}、${p.commit.slice(0, 12)}）`;
   const lines = [
-    `# 新旧のハーネスの比較 ${result.compareId}`,
+    pack === null
+      ? `# 新旧のハーネスの比較 ${result.compareId}`
+      : `# 組織パック ${pack.name} の新旧の比較 ${result.compareId}`,
     "",
     `- 判定: **${DECISION_LABELS[result.verdict.decision]}**（最後に決めるのは人）`,
     ...result.verdict.reasons.map((reason) => `  - ${reason}`),
     `- プロジェクト: ${result.projectDir}（${result.repoRoot}）`,
     `- ハーネスのリポジトリ: ${result.harnessRepo}`,
-    `- 旧: ${result.old.ref}（${result.old.commit.slice(0, 12)}、okloom ${result.old.okloomVersion}）`,
-    `- 新: ${result.new.ref}（${result.new.commit.slice(0, 12)}、okloom ${result.new.okloomVersion}）`,
+    ...(pack === null
+      ? [
+          `- 旧: ${result.old.ref}（${result.old.commit.slice(0, 12)}、okloom ${result.old.okloomVersion}）`,
+          `- 新: ${result.new.ref}（${result.new.commit.slice(0, 12)}、okloom ${result.new.okloomVersion}）`,
+        ]
+      : [
+          `- パックのリポジトリ: ${pack.repo}`,
+          `- 旧のパック: ${packSide(pack.old)}`,
+          `- 新のパック: ${packSide(pack.new)}`,
+          `- ハーネス（新旧とも）: ${result.new.ref}（${result.new.commit.slice(0, 12)}、okloom ${result.new.okloomVersion}）`,
+        ]),
     `- 1 つの事例を新旧それぞれ ${result.repeat} 回、回ごとに順番を入れ替えて順に動かした（${result.order.map((o) => o.map((s) => SIDE_LABELS[s]).join("→")).join("、")}）`,
     `- 差が偶然でないかの目安: 片側の Fisher の正確検定で p < ${result.significance.level}、1 つの事例を ${result.significance.minRepeat} 回以上（新が高い p = ${result.significance.pValueUp.toFixed(3)}、新が低い p = ${result.significance.pValueDown.toFixed(3)}）`,
     "",
@@ -788,6 +856,8 @@ export function comparesDirOf(cwd: string): string {
 /** 比較を始めるときに書く計画（plan.json）。続けるときは、ここにある回を、ここにある順に動かす */
 export type ComparePlan = {
   readonly version: typeof COMPARE_PLAN_VERSION;
+  /** 組織パックの新旧を比べるとき。old・new は新旧とも同じハーネス（M7 #237） */
+  readonly pack: PackComparison | null;
   readonly compareId: string;
   /** 採点を動かすリポジトリのルート（eval の cwd） */
   readonly repoRoot: string;
@@ -811,7 +881,26 @@ export function parseComparePlan(value: unknown): ComparePlan {
   const problems: string[] = [];
   if (typeof v !== "object" || v === null)
     throw new Error("計画が JSON のオブジェクトではありません");
-  if (v.version !== COMPARE_PLAN_VERSION) problems.push(`版が ${String(v.version)}`);
+  if (v.version !== COMPARE_PLAN_VERSION && v.version !== 1)
+    problems.push(`版が ${String(v.version)}`);
+  if (v.pack !== undefined && v.pack !== null) {
+    const pack = v.pack as Record<string, unknown>;
+    const sideOk = (x: unknown) =>
+      typeof x === "object" &&
+      x !== null &&
+      isString((x as Record<string, unknown>).ref) &&
+      isString((x as Record<string, unknown>).commit) &&
+      isString((x as Record<string, unknown>).version);
+    if (
+      typeof pack !== "object" ||
+      !isString(pack.name) ||
+      !isString(pack.repo) ||
+      !(pack.old === null || sideOk(pack.old)) ||
+      !sideOk(pack.new)
+    ) {
+      problems.push("pack の形が違う");
+    }
+  }
   for (const key of ["compareId", "repoRoot", "projectDir", "harnessRepo", "startedAt"] as const) {
     if (!isString(v[key])) problems.push(`${key} がない`);
   }
@@ -830,7 +919,8 @@ export function parseComparePlan(value: unknown): ComparePlan {
     problems.push("order が回数から決まる順番と違う");
   }
   if (problems.length > 0) throw new Error(`計画の形が違います: ${problems.join("、")}`);
-  return v as unknown as ComparePlan;
+  // 版 1 の計画（パックの比較の前）は、ハーネスの比較
+  return { ...(v as unknown as ComparePlan), pack: (v.pack as PackComparison | undefined) ?? null };
 }
 
 /** 比較の計画を読む。なければ・形が違えば例外 */
@@ -871,6 +961,14 @@ type CompareOptions =
       readonly old: string;
       readonly new: string;
       readonly harnessRepo: string | undefined;
+      /** --pack のとき（パックの名前・リポジトリ・新旧で使うハーネス） */
+      readonly pack:
+        | {
+            readonly name: string;
+            readonly repo: string | undefined;
+            readonly harness: string;
+          }
+        | undefined;
       readonly project: string | undefined;
       readonly cases: readonly string[];
       readonly repeat: number;
@@ -901,16 +999,40 @@ function startCompare(
     ["rev-parse", "--show-toplevel"],
     options.harnessRepo === undefined ? cwd : resolve(cwd, options.harnessRepo),
   );
-  const harness: Record<Side, PreparedHarness> = {
-    old: prepareHarness(harnessRepo, options.old),
-    new: prepareHarness(harnessRepo, options.new),
-  };
+  let harness: Record<Side, PreparedHarness>;
+  if (options.pack === undefined) {
+    harness = {
+      old: prepareHarness(harnessRepo, options.old),
+      new: prepareHarness(harnessRepo, options.new),
+    };
+  } else {
+    // パックの比較：ハーネスは新旧とも同じもの
+    const one = prepareHarness(harnessRepo, options.pack.harness);
+    harness = { old: one, new: one };
+  }
   reportHarness(harness, progress);
   const compareId = newRunId();
   const compareDir = join(comparesDirOf(repoRoot), compareId);
+  let pack: PackComparison | null = null;
+  if (options.pack !== undefined) {
+    const repo = packRepoOf(options.pack.name, options.pack.repo, repoRoot, cwd);
+    mkdirSync(compareDir, { recursive: true });
+    const side = (s: Side, ref: string): PackSide | null =>
+      ref === "none" && s === "old"
+        ? null
+        : fetchPackSide(compareDir, s, options.pack?.name as string, repo, ref);
+    pack = {
+      name: options.pack.name,
+      repo: withoutCredentials(repo),
+      old: side("old", options.old),
+      new: side("new", options.new) as PackSide,
+    };
+    reportPack(pack, progress);
+  }
   mkdirSync(compareDir, { recursive: true });
   const plan: ComparePlan = {
     version: COMPARE_PLAN_VERSION,
+    pack,
     compareId,
     repoRoot,
     projectDir,
@@ -960,8 +1082,116 @@ function resumeCompare(
     harness[side] = { ...prepared, ref: plan[side].ref };
   }
   reportHarness(harness, progress);
+  if (plan.pack !== null) {
+    // 写しが消えていれば、始めたときのコミットで写し直す
+    for (const side of SIDES) {
+      const wanted = plan.pack[side];
+      if (wanted === null || packSideReady(compareDir, side, wanted)) continue;
+      fetchPackSide(compareDir, side, plan.pack.name, plan.pack.repo, wanted.commit);
+    }
+    reportPack(plan.pack, progress);
+  }
   progress.stdout(`比較 ${compareId} を続けます（始めたのは ${plan.startedAt}）\n`);
   return { plan, harness, compareDir };
+}
+
+/** パックのリポジトリ。指定がなければ、プロジェクトのリポジトリの写しの source.json の URL */
+function packRepoOf(name: string, repo: string | undefined, repoRoot: string, cwd: string): string {
+  if (repo !== undefined) return existsSync(resolve(cwd, repo)) ? resolve(cwd, repo) : repo;
+  const recorded = copiedVersions(repoRoot, name)
+    .map((copied) => copied.source)
+    .filter((source) => source !== null)
+    .at(-1);
+  if (recorded === undefined) {
+    throw new CompareCommandError(
+      `${name} の写しの出どころ（.okloom/packs/${name}/<版>/source.json）がありません。--pack-repo でパックのリポジトリを指定してください`,
+    );
+  }
+  return recorded.url;
+}
+
+/** パックの 1 つの側の写しの置き場所（`<比較>/packs/<old か new>/`） */
+export function packSideDirOf(compareDir: string, side: Side): string {
+  return join(compareDir, "packs", side);
+}
+
+function packSideReady(compareDir: string, side: Side, wanted: PackSide): boolean {
+  const file = join(packSideDirOf(compareDir, side), PACK_SOURCE_FILE);
+  return existsSync(file) && parsePackSource(readFileSync(file, "utf8"))?.commit === wanted.commit;
+}
+
+/** パックのリポジトリの ref を、比較の置き場所に写す */
+function fetchPackSide(
+  compareDir: string,
+  side: Side,
+  name: string,
+  repo: string,
+  ref: string,
+): PackSide {
+  const fetched = fetchPack(repo, ref);
+  if (!fetched.ok) {
+    throw new CompareCommandError(
+      `${SIDE_LABELS[side]}のパック（${ref}）を取得できません: ${fetched.reason}`,
+    );
+  }
+  if (fetched.pack.name !== name) {
+    throw new CompareCommandError(
+      `${SIDE_LABELS[side]}のパック（${ref}）の名前が ${fetched.pack.name} で、--pack の ${name} と違います`,
+    );
+  }
+  writePack(packSideDirOf(compareDir, side), fetched.files, {
+    version: 1,
+    url: withoutCredentials(repo),
+    ref,
+    commit: fetched.commit,
+    copiedAt: new Date().toISOString(),
+  });
+  const version = packVersionOf(fetched.pack.release, {
+    url: repo,
+    ref,
+    commit: fetched.commit,
+  }) as string;
+  return { ref, commit: fetched.commit, version };
+}
+
+function reportPack(pack: PackComparison, progress: Output): void {
+  for (const side of SIDES) {
+    const p = pack[side];
+    progress.stdout(
+      `${SIDE_LABELS[side]}のパック: ${p === null ? `${pack.name} なし` : `${pack.name}@${p.version}（${p.ref}、${p.commit.slice(0, 12)}）`}\n`,
+    );
+  }
+}
+
+/**
+ * 採点した実行の記録（run.json の packs）が、用意したパックの版で動いたかを確かめる。違ったところを返す
+ */
+export function packMismatches(
+  result: EvalResult,
+  name: string,
+  wanted: PackSide | null,
+): string[] {
+  const problems: string[] = [];
+  for (const run of result.runs) {
+    if (run.runRecord === null || !existsSync(run.runRecord)) continue;
+    let packs: readonly { name: string; commit: string | null }[];
+    try {
+      const parsed = parseRunRecord(JSON.parse(readFileSync(run.runRecord, "utf8")));
+      if (!parsed.ok) continue;
+      packs = parsed.value.packs ?? [];
+    } catch {
+      continue;
+    }
+    const used = packs.find((p) => p.name === name);
+    if (wanted === null && used !== undefined) {
+      problems.push(`${run.runId} が ${name} を重ねています`);
+    } else if (wanted !== null && used?.commit !== wanted.commit) {
+      problems.push(
+        `${run.runId} の ${name} が ${used === undefined ? "重なっていません" : `コミット ${used.commit ?? "不明"}`}`,
+      );
+    }
+  }
+  return problems;
 }
 
 function reportHarness(harness: Readonly<Record<Side, PreparedHarness>>, progress: Output): void {
@@ -1040,9 +1270,16 @@ async function execute(
         progress.stdout(
           `比較 ${compareId}: ${round} 回目の${SIDE_LABELS[side]}（${h.commit.slice(0, 12)}）を採点します\n`,
         );
+        const packArgs =
+          plan.pack === null
+            ? []
+            : [
+                "--pack",
+                `${plan.pack.name}=${plan.pack[side] === null ? "none" : packSideDirOf(compareDir, side)}`,
+              ];
         const code = await runEval(
           h,
-          ["--project", projectDir, ...caseArgs, "--repeat", "1", "--out", outDir],
+          ["--project", projectDir, ...caseArgs, ...packArgs, "--repeat", "1", "--out", outDir],
           repoRoot,
           env,
           progress,
@@ -1055,10 +1292,13 @@ async function execute(
         }
         result = readComparableEvalResult(outDir);
       }
-      const problems = harnessMismatches(result, h);
+      const problems = [
+        ...harnessMismatches(result, h),
+        ...(plan.pack === null ? [] : packMismatches(result, plan.pack.name, plan.pack[side])),
+      ];
       if (problems.length > 0) {
         throw new CompareCommandError(
-          `${round} 回目の${SIDE_LABELS[side]}の採点（${result.evalId}）が、用意したハーネスで動いていません: ${problems.join("、")}`,
+          `${round} 回目の${SIDE_LABELS[side]}の採点（${result.evalId}）が、用意したハーネス${plan.pack === null ? "" : "とパック"}で動いていません: ${problems.join("、")}`,
         );
       }
       // 理由の文の照らし合わせは、採点したハーネスの版によらず、実行記録から数え直す（旧のハーネスは数えない）
@@ -1070,6 +1310,7 @@ async function execute(
   let result: CompareResult;
   try {
     result = compareResults({
+      pack: plan.pack,
       compareId,
       repoRoot,
       projectDir,
@@ -1106,6 +1347,9 @@ export async function compareCommand(
   let values: {
     old?: string;
     new?: string;
+    pack?: string;
+    "pack-repo"?: string;
+    harness?: string;
     "harness-repo"?: string;
     project?: string;
     case?: string[];
@@ -1121,6 +1365,9 @@ export async function compareCommand(
       options: {
         old: { type: "string" },
         new: { type: "string" },
+        pack: { type: "string" },
+        "pack-repo": { type: "string" },
+        harness: { type: "string" },
         "harness-repo": { type: "string" },
         project: { type: "string" },
         case: { type: "string", multiple: true },
@@ -1143,9 +1390,19 @@ export async function compareCommand(
   }
   let options: CompareOptions;
   if (values.resume !== undefined) {
-    const extra = (["old", "new", "harness-repo", "project", "case", "repeat"] as const).filter(
-      (key) => values[key] !== undefined,
-    );
+    const extra = (
+      [
+        "old",
+        "new",
+        "pack",
+        "pack-repo",
+        "harness",
+        "harness-repo",
+        "project",
+        "case",
+        "repeat",
+      ] as const
+    ).filter((key) => values[key] !== undefined);
     if (extra.length > 0) {
       output.stderr(
         `okloom compare: --resume には ${extra.map((key) => `--${key}`).join("・")} を付けられません（始めたときの計画を使います）\n`,
@@ -1170,10 +1427,37 @@ export async function compareCommand(
       );
       return 1;
     }
+    if (values.pack === undefined) {
+      const packOnly = (["pack-repo", "harness"] as const).filter(
+        (key) => values[key] !== undefined,
+      );
+      if (packOnly.length > 0) {
+        output.stderr(
+          `okloom compare: ${packOnly.map((key) => `--${key}`).join("・")} は --pack と一緒に使います\n`,
+        );
+        return 1;
+      }
+    } else {
+      const problem = packNameProblem(values.pack);
+      if (problem !== undefined) {
+        output.stderr(`okloom compare: --pack ${values.pack}: ${problem}\n`);
+        return 1;
+      }
+      if (values.new === "none") {
+        output.stderr(
+          "okloom compare: --new は none にできません（パックなしと比べるなら --old none）\n",
+        );
+        return 1;
+      }
+    }
     options = {
       kind: "start",
       old: values.old,
       new: values.new,
+      pack:
+        values.pack === undefined
+          ? undefined
+          : { name: values.pack, repo: values["pack-repo"], harness: values.harness ?? "HEAD" },
       harnessRepo: values["harness-repo"],
       project: values.project,
       cases: values.case ?? [],
@@ -1185,7 +1469,11 @@ export async function compareCommand(
   try {
     return await execute(options, output, env, cwd);
   } catch (error) {
-    if (error instanceof CompareCommandError || error instanceof HarnessError) {
+    if (
+      error instanceof CompareCommandError ||
+      error instanceof HarnessError ||
+      error instanceof PackError
+    ) {
       output.stderr(`okloom compare: ${error.message}\n`);
       return 1;
     }

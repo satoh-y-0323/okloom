@@ -14,7 +14,15 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
-import { CONFIG_FILE, PACK_FILE, packDirInRepo } from "./config.ts";
+import {
+  CONFIG_FILE,
+  choosePackVersion,
+  listSubdirs,
+  PACK_FILE,
+  packDirInRepo,
+  packVersionDirInRepo,
+  parsePackEntry,
+} from "./config.ts";
 
 export const RULE_CHECKS_FILE = ".okloom/rule-checks.json";
 export const RULE_CHECKS_VERSION = 1;
@@ -418,7 +426,7 @@ export function rulesCheckCommand(args: readonly string[], output: Output): numb
 /**
  * `okloom rules check` が、プロジェクトの自作のチェックに足して動かす、組織パックの自作のチェック
  * （docs/decisions.md「M7 #236」）。プロジェクトの設定（作業ツリーの .okloom/config.json）の packs を読み、
- * リポジトリのルートの `.okloom/packs/<名前>/rule-checks.json` を上の層から順に返す。設定や packs がなければ空
+ * リポジトリのルートの `.okloom/packs/<名前>/<版>/rule-checks.json` を上の層から順に返す。設定や packs がなければ空
  */
 export function packRuleChecksFiles(projectRoot: string): {
   readonly files: readonly {
@@ -455,17 +463,28 @@ export function packRuleChecksFiles(projectRoot: string): {
   const root = top.stdout.trim();
   const files: { pack: string; path: string; text: string }[] = [];
   const problems: string[] = [];
-  for (const pack of packs) {
-    const dir = join(root, ...packDirInRepo(pack).split("/"));
+  for (const entry of packs) {
+    const parsed = parsePackEntry(entry);
+    const pack = parsed.name;
+    const chosen = choosePackVersion(
+      parsed,
+      listSubdirs(join(root, ...packDirInRepo(pack).split("/"))),
+    );
+    if (!chosen.ok) {
+      problems.push(`組織パック ${entry}: ${chosen.problem}`);
+      continue;
+    }
+    const packDir = packVersionDirInRepo(pack, chosen.version);
+    const dir = join(root, ...packDir.split("/"));
     if (!existsSync(join(dir, PACK_FILE))) {
-      problems.push(`組織パック ${pack} が ${packDirInRepo(pack)} にありません`);
+      problems.push(`組織パック ${entry} が ${packDir} にありません`);
       continue;
     }
     const path = join(dir, PACK_RULE_CHECKS_FILE);
     if (existsSync(path)) {
       files.push({
         pack,
-        path: `${packDirInRepo(pack)}/${PACK_RULE_CHECKS_FILE}`,
+        path: `${packDir}/${PACK_RULE_CHECKS_FILE}`,
         text: readFileSync(path, "utf8"),
       });
     }
