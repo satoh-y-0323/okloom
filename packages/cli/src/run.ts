@@ -52,6 +52,7 @@ import {
 import { pluginDirsWith, runClaude } from "./claude.ts";
 import { cleanRun } from "./clean.ts";
 import type { Output } from "./cli.ts";
+import { type Clock, systemClock } from "./clock.ts";
 import {
   type BaselineChange,
   CONFIG_FILE,
@@ -159,9 +160,11 @@ import {
 import { localRemote, originRemote, type RepoRemote } from "./repo-remote.ts";
 import {
   formatHandOffComment,
+  formatMergedIssueCloseReason,
   formatMergedIssueComment,
   formatNoChangesFeedback,
   formatPullRequestBody,
+  type MergedIssueCloseReason,
   pullRequestTitle,
 } from "./report.ts";
 import { stackNotesAtRef } from "./stack-pack.ts";
@@ -2248,13 +2251,18 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       found.stop = null;
     }
     if (merge.mergeCommit !== null) {
-      closeMergedIssue(forge, output, {
-        issue: summary.issue.number,
-        runId: summary.runId,
-        pullRequest,
-        baseBranch: summary.base.branch,
-        mergeCommit: merge.mergeCommit,
-      });
+      await closeMergedIssue(
+        forge,
+        output,
+        {
+          issue: summary.issue.number,
+          runId: summary.runId,
+          pullRequest,
+          baseBranch: summary.base.branch,
+          mergeCommit: merge.mergeCommit,
+        },
+        context.timing,
+      );
     }
   } else if (approval.autoMerge) {
     output.stdout(
@@ -2269,11 +2277,13 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
 }
 
 /**
- * 自動マージした Issue が開いたままなら、コメントして閉じる。既定のブランチ以外へのマージでは GitHub が
+ * 自動マージした Issue が開いたままなら、コメントして閉じる。既定のブランチ以外へのマージでは GitHub と GitLab が
  * PR の `Closes` で閉じないので、閉じないと次の実行が取り込み直す（マージ済みの PR は開いていないので
- * 飛ばされない。decisions.md「M2 #62」）。失敗してもマージは済んでいるので、理由を出して進む
+ * 飛ばされない。decisions.md「M2 #62」）。既定のブランチへのマージでは、置き場所が `Closes` で閉じるのを
+ * Issue の状態で待つ（GitLab は後で閉じる）。閉じたら何もしない。待つ上限を過ぎても開いていれば、事実に合わせた
+ * 理由で閉じる（decisions.md「M7 #266」）。失敗してもマージは済んでいるので、理由を出して進む
  */
-function closeMergedIssue(
+async function closeMergedIssue(
   forge: Forge,
   output: Output,
   merged: {
@@ -2283,12 +2293,45 @@ function closeMergedIssue(
     readonly baseBranch: string;
     readonly mergeCommit: string;
   },
-): void {
+  timing: Pick<MergeTiming, "pollMs" | "issueCloseTimeoutMs">,
+  clock: Clock = systemClock,
+): Promise<void> {
   try {
-    if (forge.issueState(merged.issue) !== "OPEN") return;
-    forge.comment(merged.issue, formatMergedIssueComment(merged));
+    let defaultBranch: string | null;
+    try {
+      defaultBranch = forge.defaultBranch();
+    } catch (error) {
+      if (!(error instanceof ForgeError)) throw error;
+      defaultBranch = null;
+    }
+    let reason: MergedIssueCloseReason;
+    if (defaultBranch === merged.baseBranch) {
+      const started = clock.now();
+      let waiting = false;
+      for (;;) {
+        if (forge.issueState(merged.issue) !== "OPEN") return;
+        const waitedMs = clock.now() - started;
+        if (waitedMs >= timing.issueCloseTimeoutMs) {
+          reason = { kind: "not_closed", waitedMs };
+          break;
+        }
+        if (!waiting) {
+          output.stdout(
+            `Issue #${merged.issue} が PR の Closes で閉じられるのを待ちます（上限 ${Math.ceil(timing.issueCloseTimeoutMs / 1000)} 秒）\n`,
+          );
+          waiting = true;
+        }
+        await clock.sleep(timing.pollMs);
+      }
+    } else {
+      if (forge.issueState(merged.issue) !== "OPEN") return;
+      reason = defaultBranch === null ? { kind: "unknown_default" } : { kind: "not_default" };
+    }
+    forge.comment(merged.issue, formatMergedIssueComment({ ...merged, reason }));
     forge.closeIssue(merged.issue);
-    output.stdout(`Issue #${merged.issue} を閉じました（既定のブランチ以外へのマージのため）\n`);
+    output.stdout(
+      `Issue #${merged.issue} を閉じました（${formatMergedIssueCloseReason(reason)}）\n`,
+    );
   } catch (error) {
     if (!(error instanceof ForgeError)) throw error;
     output.stderr(

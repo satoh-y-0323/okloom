@@ -25,6 +25,7 @@
  *   PUT  projects/<p>/merge_requests/<iid>（add_labels）・POST projects/<p>/merge_requests/<iid>/notes
  *   PUT  projects/<p>/merge_requests/<iid>/merge          origin の bare リポジトリで squash のコミットを作り、ベースを進める。
  *                                                         既定のブランチへのマージなら本文の `Closes #<iid>` の Issue を閉じる
+ *                                                         （状態の issueCloseAfterViews があれば、閉じるのを後にする）
  *   GET  projects/<p>/merge_requests/<iid>/approvals・resource_state_events・resource_label_events
  *   GET  projects/<p>/pipelines?sha=<sha>                 その sha を head にした MR のパイプライン
  *   POST graphql                                         Issue のノート（システムノートとコメント）・MR のノート
@@ -76,6 +77,11 @@ export type FakeGlabIssue = {
   /** コメント（Okloom が書いたものと、ほかの人のもの。書いた順） */
   notes?: FakeGlabNote[];
   labelEvents?: FakeGlabLabelEvent[];
+  /**
+   * MR の `Closes` で後で閉じるまでに、開いたまま返す GET の残りの回数（null なら閉じない）。マージのときに状態の
+   * issueCloseAfterViews から付ける
+   */
+  closeAfterViews?: number | null;
 };
 
 export type FakeGlabMergeRequest = {
@@ -143,6 +149,11 @@ export type FakeGlabState = {
   issues: FakeGlabIssue[];
   mergeRequests?: FakeGlabMergeRequest[];
   issueEdits?: FakeGlabIssueEdit[];
+  /**
+   * 既定のブランチへのマージの後、`Closes` の Issue を、その Issue の GET でこの回数だけ開いたまま返し、次の GET で
+   * 閉じる（本物の GitLab は Issue を閉じる処理を後でする）。null なら閉じない。既定は 0（マージで閉じる）
+   */
+  issueCloseAfterViews?: number | null;
 };
 
 type Json = Record<string, unknown>;
@@ -514,7 +525,15 @@ function handle(statePath: string): void {
     });
     out({ iid, web_url: `${webBase}/-/issues/${iid}` });
   } else if (key === "GET issues/:n") {
-    out(issueJson(state, findIssue(state, parts[1])));
+    const issue = findIssue(state, parts[1]);
+    // MR の Closes で後で閉じる Issue
+    if (issue.closeAfterViews !== undefined && issue.closeAfterViews !== null) {
+      if (issue.closeAfterViews <= 0) {
+        issue.state = "closed";
+        delete issue.closeAfterViews;
+      } else issue.closeAfterViews -= 1;
+    }
+    out(issueJson(state, issue));
   } else if (key === "PUT issues/:n") {
     const issue = findIssue(state, parts[1]);
     for (const label of splitLabels(body.add_labels)) {
@@ -629,7 +648,10 @@ function handle(statePath: string): void {
     if (mr.target_branch === (state.defaultBranch ?? "main")) {
       for (const match of mr.description.matchAll(/Closes #(\d+)/g)) {
         const issue = state.issues.find((i) => String(i.iid) === match[1]);
-        if (issue !== undefined) issue.state = "closed";
+        if (issue === undefined || (issue.state ?? "opened") !== "opened") continue;
+        const after = state.issueCloseAfterViews === undefined ? 0 : state.issueCloseAfterViews;
+        if (after === 0) issue.state = "closed";
+        else issue.closeAfterViews = after;
       }
     }
     out(mrJson(state, mr));

@@ -350,20 +350,53 @@ const MERGE_ROUND_LABELS: Readonly<Record<MergeRoundOutcome, string>> = {
 
 /** 自動マージの各巡の表 */
 /**
- * 自動マージした後も開いていた Issue に付けるコメント。GitHub は既定のブランチへのマージでしか PR の
- * `Closes #<番号>` で Issue を閉じないので、ほかのベースブランチでは Okloom が閉じる
+ * 自動マージした後も開いていた Issue を Okloom が閉じる理由。
+ * - `not_default`：既定のブランチ以外へのマージ。GitHub と GitLab は既定のブランチへのマージでしか PR の `Closes` で閉じない
+ * - `not_closed`：既定のブランチへのマージなのに、待つ上限を過ぎても `Closes` で閉じられなかった（GitLab は後で閉じる）
+ * - `unknown_default`：既定のブランチを読めず、`Closes` で閉じられるかが分からない
  */
+export type MergedIssueCloseReason =
+  | { readonly kind: "not_default" }
+  | { readonly kind: "not_closed"; readonly waitedMs: number }
+  | { readonly kind: "unknown_default" };
+
+/** Okloom が Issue を閉じたときに標準出力に出す理由（括弧の中） */
+export function formatMergedIssueCloseReason(reason: MergedIssueCloseReason): string {
+  switch (reason.kind) {
+    case "not_default":
+      return "既定のブランチ以外へのマージのため";
+    case "not_closed":
+      return "既定のブランチへのマージだが、待つ上限を過ぎても Closes で閉じられなかったため";
+    case "unknown_default":
+      return "既定のブランチを読めず、Closes で閉じられるかが分からないため";
+  }
+}
+
+/** 自動マージした後も開いていた Issue に付けるコメント。理由は事実（ベースが既定のブランチか・待ったか）に合わせる */
 export function formatMergedIssueComment(input: {
   readonly runId: string;
   readonly pullRequest: string;
   readonly baseBranch: string;
   readonly mergeCommit: string;
+  readonly reason: MergedIssueCloseReason;
 }): string {
+  const base = `\`${input.baseBranch}\``;
+  const why =
+    input.reason.kind === "not_default"
+      ? `${base} はリポジトリの既定のブランチではないので、PR の \`Closes\` ではこの Issue が閉じられません。`
+      : input.reason.kind === "not_closed"
+        ? `${base} はリポジトリの既定のブランチなので PR の \`Closes\` でこの Issue が閉じられるはずですが、マージの後 ${formatWaited(input.reason.waitedMs)}待っても開いたままでした。`
+        : "リポジトリの既定のブランチを読めなかったので、PR の `Closes` でこの Issue が閉じられるかが分かりません。";
   return [
-    `Okloom が ${input.pullRequest} を \`${input.baseBranch}\` に自動マージしました（\`${input.mergeCommit.slice(0, 7)}\`、実行 ID \`${input.runId}\`）。`,
+    `Okloom が ${input.pullRequest} を ${base} に自動マージしました（\`${input.mergeCommit.slice(0, 7)}\`、実行 ID \`${input.runId}\`）。`,
     "",
-    `\`${input.baseBranch}\` はリポジトリの既定のブランチではないので、GitHub は PR の \`Closes\` でこの Issue を閉じません。取り込み直さないよう、Okloom が閉じます。`,
+    `${why}取り込み直さないよう、Okloom が閉じます。`,
   ].join("\n");
+}
+
+function formatWaited(ms: number): string {
+  if (ms < 60_000) return `${Math.round(ms / 1000)} 秒`;
+  return `${Math.round(ms / 60_000)} 分`;
 }
 
 export function formatMergeRoundsTable(rounds: readonly MergeRoundRecord[]): string {

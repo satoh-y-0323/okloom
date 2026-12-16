@@ -172,10 +172,11 @@ test("待ち時間は環境変数で変えられ、不正な値は例外にす�
     mergeTimingFromEnv({
       OKLOOM_MERGE_POLL_MS: "10",
       OKLOOM_MERGE_TIMEOUT_MS: "5000",
+      OKLOOM_ISSUE_CLOSE_TIMEOUT_MS: "0",
       // チェックが現れるのを待つ時間はもうない（M7 #244）。残っていても読まない
       OKLOOM_MERGE_SETTLE_MS: "0",
     }),
-    { pollMs: 10, timeoutMs: 5000 },
+    { pollMs: 10, timeoutMs: 5000, issueCloseTimeoutMs: 0 },
   );
   assert.throws(
     () => mergeTimingFromEnv({ OKLOOM_MERGE_POLL_MS: "1.5" }),

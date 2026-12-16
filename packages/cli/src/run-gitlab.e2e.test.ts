@@ -6,7 +6,8 @@
  * GitHub・claude には触れない（偽の gh を置き、1 度も呼ばれないことも確かめる）。
  *
  * 確かめること：取り込み（Developer 以上だけを受け付ける。名前の形は GitLab のもの）・合格して自動マージ（パイプラインを
- * 待つ）・人に回す・取り込んだ後の書き換えで人に回す・障害の Issue の質問と再開
+ * 待つ）・人に回す・取り込んだ後の書き換えで人に回す・障害の Issue の質問と再開・マージした Issue を GitLab が MR の
+ * `Closes` で後で閉じるのを待つ（#266）
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -96,6 +97,7 @@ function scenario(
   issues: FakeGlabIssue[],
   runs: FakeRun[],
   extra: Partial<FakeGlabState> = {},
+  env: Record<string, string> = {},
 ) {
   const sdir = join(dir, name);
   mkdirSync(sdir, { recursive: true });
@@ -158,6 +160,7 @@ function scenario(
           OKLOOM_CLAUDE: fakeClaude,
           OKLOOM_FAKE_CLAUDE_SCRIPT: script,
           OKLOOM_MERGE_POLL_MS: "10",
+          ...env,
         },
       }),
   };
@@ -356,6 +359,86 @@ test("GitLab：Developer 以上が書いた Issue だけを取り込み、合格
   }
   assert.ok(calls.some((args) => args.includes("projects/group%2Fapp/merge_requests/1/merge")));
   assert.equal(s.ghCalled(), false);
+});
+
+// #266：GitLab は MR の Closes で Issue を閉じる処理を後でする。上の試験の後に置き、ベースブランチを順に進める
+test("GitLab：既定のブランチに自動マージした Issue は、GitLab が Closes で後で閉じるのを状態で待ち、Okloom はコメントも閉じもしない", () => {
+  const s = scenario(
+    "close-later",
+    [issueOf(5, "value を ok2 にする", "dev.user")],
+    [worker("ok2", ["Issue #5"]), evaluator(true)],
+    // マージの直後の GET では開いたまま、3 回目の GET で閉じる
+    { issueCloseAfterViews: 2 },
+  );
+  const result = s.run();
+  assert.equal(result.status, 0, result.detail);
+  assert.equal(s.state().mergeRequests?.[0]?.state, "merged", result.detail);
+  assert.match(
+    result.stdout,
+    /Issue #5 が PR の Closes で閉じられるのを待ちます（上限 300 秒）/,
+    result.detail,
+  );
+  assert.doesNotMatch(result.stdout, /Issue #5 を閉じました/, result.detail);
+  const issue = s.issue(5);
+  assert.equal(issue?.state, "closed");
+  assert.deepEqual(issue?.notes ?? [], [], "Okloom はコメントを書かない");
+  // マージの後も Issue を読み直して、閉じたのを見届けた
+  const reads = s
+    .glabCalls()
+    .filter((args) => args.includes("GET") && args.some((a) => /\/issues\/5$/.test(a)));
+  assert.ok(reads.length >= 3, `Issue を読み直して待つ（${reads.length} 回）`);
+});
+
+test("GitLab：既定のブランチへのマージで、待つ上限を過ぎても Closes で閉じられなければ、事実に合わせた理由で Okloom が閉じる", () => {
+  const s = scenario(
+    "close-never",
+    [issueOf(6, "value を ok3 にする", "dev.user")],
+    [worker("ok3", ["Issue #6"]), evaluator(true)],
+    { issueCloseAfterViews: null },
+    // 待つ上限は安全のためだけのもの。閉じない状態で、上限を過ぎた後の道を確かめる
+    { OKLOOM_ISSUE_CLOSE_TIMEOUT_MS: "0" },
+  );
+  const result = s.run();
+  assert.equal(result.status, 0, result.detail);
+  assert.match(
+    result.stdout,
+    /Issue #6 を閉じました（既定のブランチへのマージだが、待つ上限を過ぎても Closes で閉じられなかったため）/,
+    result.detail,
+  );
+  assert.doesNotMatch(result.stdout, /既定のブランチ以外へのマージのため/, result.detail);
+  const issue = s.issue(6);
+  assert.equal(issue?.state, "closed");
+  const body = issue?.notes?.at(-1)?.body ?? "";
+  assert.match(
+    body,
+    /`main` はリポジトリの既定のブランチなので PR の `Closes` でこの Issue が閉じられるはずですが/,
+  );
+  assert.doesNotMatch(body, /既定のブランチではない/);
+});
+
+test("GitLab：既定のブランチ以外へのマージでは、待たずにこれまでどおりの理由で Okloom が閉じる", () => {
+  git(["push", "--quiet", "origin", "main:trial"], user);
+  const s = scenario(
+    "close-non-default",
+    [issueOf(7, "value を ok4 にする", "dev.user")],
+    [worker("ok4", ["Issue #7"]), evaluator(true)],
+  );
+  const result = s.run("--base", "trial");
+  assert.equal(result.status, 0, result.detail);
+  assert.equal(s.state().mergeRequests?.[0]?.target_branch, "trial", result.detail);
+  assert.doesNotMatch(result.stdout, /閉じられるのを待ちます/, result.detail);
+  assert.match(
+    result.stdout,
+    /Issue #7 を閉じました（既定のブランチ以外へのマージのため）/,
+    result.detail,
+  );
+  const issue = s.issue(7);
+  assert.equal(issue?.state, "closed");
+  assert.match(
+    issue?.notes?.at(-1)?.body ?? "",
+    /`trial` はリポジトリの既定のブランチではないので/,
+  );
+  assert.equal(git(["show", "refs/heads/trial:app/src/value.txt"], remote), "ok4");
 });
 
 test("GitLab：okloom security は GitHub のアドバイザリーが前提なので、何も読まずに理由を示して止まる", () => {

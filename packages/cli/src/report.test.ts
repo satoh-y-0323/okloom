@@ -9,6 +9,8 @@ import type { AttemptRecord } from "./records.ts";
 import {
   formatAttemptsTable,
   formatHandOffComment,
+  formatMergedIssueCloseReason,
+  formatMergedIssueComment,
   formatNoChangesFeedback,
   formatPullRequestBody,
   PR_BODY_MAX_CHARS,
@@ -456,4 +458,71 @@ test("各回の結果の表に、E2E を同じコミットでやり直したこ�
     /\| 2 \| [^|]* \| 合格（E2E が 1 回落ち、やり直して通った：command_failed） \|/,
   );
   assert.match(formatAttemptsTable([second]), /\| 2 \| [^|]* \| 合格 \|/);
+});
+
+test("自動マージした後に Okloom が Issue を閉じるときの理由は、ベースが既定のブランチか・待ったかの事実に合わせる（M7 #266）", () => {
+  const merged = {
+    runId: "20261217T000000Z-abcdef",
+    pullRequest: "https://gitlab.example.test/group/app/-/merge_requests/2",
+    mergeCommit: base,
+  };
+  const notDefault = formatMergedIssueComment({
+    ...merged,
+    baseBranch: "trial",
+    reason: { kind: "not_default" },
+  });
+  assert.match(
+    notDefault,
+    /を `trial` に自動マージしました（`0123456`、実行 ID `20261217T000000Z-abcdef`）/,
+  );
+  assert.match(
+    notDefault,
+    /`trial` はリポジトリの既定のブランチではないので、PR の `Closes` ではこの Issue が閉じられません。/,
+  );
+  assert.doesNotMatch(notDefault, /GitHub/);
+
+  const notClosed = formatMergedIssueComment({
+    ...merged,
+    baseBranch: "main",
+    reason: { kind: "not_closed", waitedMs: 300_000 },
+  });
+  assert.match(
+    notClosed,
+    /`main` はリポジトリの既定のブランチなので PR の `Closes` でこの Issue が閉じられるはずですが、マージの後 5 分待っても開いたままでした。/,
+  );
+  assert.doesNotMatch(notClosed, /既定のブランチではない/);
+  assert.match(
+    formatMergedIssueComment({
+      ...merged,
+      baseBranch: "main",
+      reason: { kind: "not_closed", waitedMs: 0 },
+    }),
+    /マージの後 0 秒待っても/,
+  );
+
+  const unknown = formatMergedIssueComment({
+    ...merged,
+    baseBranch: "main",
+    reason: { kind: "unknown_default" },
+  });
+  assert.match(
+    unknown,
+    /既定のブランチを読めなかったので、PR の `Closes` でこの Issue が閉じられるかが分かりません。/,
+  );
+  for (const body of [notDefault, notClosed, unknown]) {
+    assert.match(body, /取り込み直さないよう、Okloom が閉じます。$/);
+  }
+
+  assert.equal(
+    formatMergedIssueCloseReason({ kind: "not_default" }),
+    "既定のブランチ以外へのマージのため",
+  );
+  assert.equal(
+    formatMergedIssueCloseReason({ kind: "not_closed", waitedMs: 1 }),
+    "既定のブランチへのマージだが、待つ上限を過ぎても Closes で閉じられなかったため",
+  );
+  assert.equal(
+    formatMergedIssueCloseReason({ kind: "unknown_default" }),
+    "既定のブランチを読めず、Closes で閉じられるかが分からないため",
+  );
 });
