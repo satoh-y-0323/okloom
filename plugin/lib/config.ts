@@ -6,7 +6,7 @@
 // 食い違いは scripts/shared-files.test.ts が検出する。直すときは正本を直して写す。
 
 import { execFileSync } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 
 /** リポジトリのルートから見た、プロジェクトのディレクトリの中の設定ファイルの場所。 */
@@ -179,8 +179,9 @@ export type OkloomConfig = {
    */
   readonly production: ProductionSettings;
   /**
-   * 重ねる組織パックの名前（docs/decisions.md「M7 #236」）。上の層から順に並べ、リポジトリのルートの
-   * `.okloom/packs/<名前>/` から読む。この設定（プロジェクト）がいちばん下の層。書かなければ空で、重ねない。
+   * 重ねる組織パック（docs/decisions.md「M7 #236」「M7 #237」）。`<名前>@<版>`（版を固定する）か `<名前>`（固定しない。
+   * 警告する）を上の層から順に並べ、リポジトリのルートの `.okloom/packs/<名前>/<版>/` から読む。この設定
+   * （プロジェクト）がいちばん下の層。書かなければ空で、重ねない。分けるのは parsePackEntry。
    * 重ねた結果は readConfigAtRef・readResolvedConfig が返す（parseConfig・validateConfig は重ねない）
    */
   readonly packs: readonly string[];
@@ -706,11 +707,12 @@ export function validateConfig(value: unknown): ValidationResult {
       : investigationOf(value.investigation, secrets, problems);
   const production = productionOf(value.production, problems);
   const packs = stringList(value.packs, "packs", problems, { required: false, nonEmpty: false });
-  packs.forEach((name, index) => {
-    const problem = packNameProblem(name);
-    if (problem !== undefined) problems.push(`packs[${index}]: ${name}: ${problem}`);
-    if (packs.indexOf(name) !== index) {
-      problems.push(`packs[${index}]: ${name}: 同じ名前が 2 回あります`);
+  const packNames = packs.map((entry) => parsePackEntry(entry).name);
+  packs.forEach((entry, index) => {
+    const problem = packEntryProblem(entry);
+    if (problem !== undefined) problems.push(`packs[${index}]: ${entry}: ${problem}`);
+    if (packNames.indexOf(packNames[index] as string) !== index) {
+      problems.push(`packs[${index}]: ${entry}: 同じ名前が 2 回あります`);
     }
   });
 
@@ -1257,7 +1259,24 @@ export function readResolvedConfigAtRef(options: ReadConfigOptions): ResolvedCon
     }
     return execFileSync("git", ["show", spec], git);
   };
-  return resolveConfigText(text, source, readAtRef);
+  const listAtRef = (dir: string): string[] => {
+    let listed: string;
+    try {
+      listed = execFileSync("git", ["ls-tree", "-z", "--full-tree", options.ref, "--", `${dir}/`], {
+        cwd: options.repoDir,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch {
+      return [];
+    }
+    return listed
+      .split("\0")
+      .map((line) => /^\S+ tree \S+\t(.*)$/.exec(line)?.[1])
+      .filter((path): path is string => path?.startsWith(`${dir}/`) === true)
+      .map((path) => path.slice(dir.length + 1));
+  };
+  return resolveConfigText(text, source, readAtRef, listAtRef);
 }
 
 /**
@@ -1278,7 +1297,18 @@ export function readResolvedConfigFromFiles(options: {
   };
   const text = read(path);
   if (text === null) throw new ConfigError(path, ["設定ファイルがありません"]);
-  return resolveConfigText(text, path, read);
+  return resolveConfigText(text, path, read, (dir) => listSubdirs(resolve(options.repoDir, dir)));
+}
+
+/** ディレクトリのすぐ下のディレクトリの名前（なければ空） */
+export function listSubdirs(dir: string): string[] {
+  try {
+    return readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name);
+  } catch {
+    return [];
+  }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1313,9 +1343,57 @@ export function packNameProblem(name: string): string | undefined {
   return undefined;
 }
 
-/** リポジトリのルートから見た、パックのディレクトリ */
+/** リポジトリのルートから見た、パックの名前のディレクトリ（中に版ごとのディレクトリを並べる。M7 #237） */
 export function packDirInRepo(name: string): string {
   return `${PACKS_DIR}/${name}`;
+}
+
+/** リポジトリのルートから見た、パックの 1 つの版の写しのディレクトリ（`.okloom/packs/<名前>/<版>/`） */
+export function packVersionDirInRepo(name: string, version: string): string {
+  return `${packDirInRepo(name)}/${version}`;
+}
+
+/**
+ * 版の文字（パックの `release`、写しのディレクトリの名前、設定の `<名前>@<版>` の版）。ディレクトリの名前に
+ * 使うので、英数字で始まる英数字・`.`・`_`・`+`・`-` の 64 文字までに限る
+ */
+const PACK_VERSION = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/;
+
+/** 版の文字の誤り。正しければ undefined */
+export function packVersionProblem(version: string): string | undefined {
+  if (!PACK_VERSION.test(version)) {
+    return "版は英数字で始まる英数字・.・_・+・- の 64 文字までにしてください";
+  }
+  return undefined;
+}
+
+/** `release` のないパックの写しの版（出どころのコミット ID の先頭 12 文字） */
+export const UNRELEASED_VERSION_LENGTH = 12;
+
+/** 設定の packs の 1 つ（`<名前>@<版>` か `<名前>`） */
+export type PackEntry = {
+  readonly name: string;
+  /** 固定した版。固定していなければ null */
+  readonly version: string | null;
+};
+
+/** 設定の packs の 1 つを、名前と固定した版に分ける（形の確かめは packEntryProblem） */
+export function parsePackEntry(entry: string): PackEntry {
+  const at = entry.indexOf("@");
+  return at < 0
+    ? { name: entry, version: null }
+    : { name: entry.slice(0, at), version: entry.slice(at + 1) };
+}
+
+/** 設定の packs の 1 つを書く */
+export function formatPackEntry(entry: PackEntry): string {
+  return entry.version === null ? entry.name : `${entry.name}@${entry.version}`;
+}
+
+/** 設定の packs の 1 つの誤り。正しければ undefined */
+export function packEntryProblem(entry: string): string | undefined {
+  const { name, version } = parsePackEntry(entry);
+  return packNameProblem(name) ?? (version === null ? undefined : packVersionProblem(version));
 }
 
 /** 組織パック（`okloom-pack.json`。版 1） */
@@ -1390,12 +1468,30 @@ export type ConfigOrigin = {
   readonly rule: PackMergeRule;
 };
 
+/** 写しから読んだパック（M7 #237） */
+export type LoadedPack = OrgPack & {
+  /** 写しの版（ディレクトリの名前。`release`、なければ出どころのコミット ID の先頭 12 文字） */
+  readonly version: string;
+  /** 設定で版を固定していたか */
+  readonly pinned: boolean;
+  /** リポジトリのルートから見た写しのディレクトリ */
+  readonly dir: string;
+  /** 写しの出どころ（`source.json`。なければ null） */
+  readonly source: {
+    readonly url: string;
+    readonly ref: string;
+    readonly commit: string;
+  } | null;
+};
+
 /** 組織パックを重ねた設定 */
 export type ResolvedConfig = {
   readonly config: OkloomConfig;
   /** 重ねたパック（上の層から順） */
-  readonly packs: readonly OrgPack[];
+  readonly packs: readonly LoadedPack[];
   readonly origins: readonly ConfigOrigin[];
+  /** 止めずに知らせること（版を固定していないパック。M7 #237） */
+  readonly warnings: readonly string[];
 };
 
 type PackValidation =
@@ -1436,6 +1532,10 @@ export function validatePack(value: unknown, expectedName?: string): PackValidat
     return text;
   };
   const release = optionalText("release");
+  if (release !== null) {
+    const problem = packVersionProblem(release);
+    if (problem !== undefined) problems.push(`release: ${release}: ${problem}`);
+  }
   const layer = optionalText("layer");
   const description = optionalText("description");
   let settings: Record<string, unknown> = {};
@@ -1641,44 +1741,45 @@ export function mergePackLayers(
   return { value, origins };
 }
 
+/** リポジトリのルートから見たパスの中身を読む（なければ null） */
+export type RepoFileReader = (path: string) => string | null;
+/** リポジトリのルートから見たディレクトリの、すぐ下のディレクトリの名前を並べる（なければ空） */
+export type RepoDirLister = (path: string) => readonly string[];
+
 /**
- * 設定ファイルの中身（JSON の文字列）を読み、設定の packs のパックを readRepoFile（リポジトリのルートから見た
- * パスの中身。なければ null）で読んで重ね、検証する。不正なら ConfigError を投げる
+ * 設定ファイルの中身（JSON の文字列）を読み、設定の packs のパックを readRepoFile と listRepoDir（リポジトリの
+ * ルートから見たパス）で読んで重ね、検証する。不正なら ConfigError を投げる。版を固定したパックは
+ * `.okloom/packs/<名前>/<版>/` を読み、写しの版（`release`、なければ出どころのコミット ID の先頭）が固定した版と
+ * 違えば誤り。固定していないパックは、写しが 1 つの版だけなら読んで警告し、2 つ以上なら誤り（M7 #237）
  */
 export function resolveConfigText(
   text: string,
   source: string,
-  readRepoFile: (path: string) => string | null,
+  readRepoFile: RepoFileReader,
+  listRepoDir: RepoDirLister,
 ): ResolvedConfig {
   const raw = parseJson(text, source);
   if (!isRecord(raw) || raw.packs === undefined) {
-    return { config: parseConfig(text, source), packs: [], origins: [] };
+    return { config: parseConfig(text, source), packs: [], origins: [], warnings: [] };
   }
   const problems: string[] = [];
-  const packs: OrgPack[] = [];
-  const names = Array.isArray(raw.packs) ? raw.packs : [];
-  for (const name of names) {
-    // 名前の誤りは設定の検証で出す。読むのは正しい名前だけ
-    if (typeof name !== "string" || packNameProblem(name) !== undefined) continue;
-    const path = `${packDirInRepo(name)}/${PACK_FILE}`;
-    const packText = readRepoFile(path);
-    if (packText === null) {
-      problems.push(`packs: ${name}: ${path} がありません（okloom pack add で写してください）`);
+  const warnings: string[] = [];
+  const packs: LoadedPack[] = [];
+  const entries = Array.isArray(raw.packs) ? raw.packs : [];
+  for (const entry of entries) {
+    // 形の誤りは設定の検証で出す。読むのは正しいものだけ
+    if (typeof entry !== "string" || packEntryProblem(entry) !== undefined) continue;
+    const loaded = loadPack(parsePackEntry(entry), readRepoFile, listRepoDir);
+    if (!loaded.ok) {
+      problems.push(...loaded.problems);
       continue;
     }
-    let packValue: unknown;
-    try {
-      packValue = JSON.parse(packText.replace(/^\uFEFF/, ""));
-    } catch (error) {
-      problems.push(`${path}: JSON として読めません: ${(error as Error).message}`);
-      continue;
+    packs.push(loaded.pack);
+    if (!loaded.pack.pinned) {
+      warnings.push(
+        `packs: ${entry}: 版を固定していません。"${formatPackEntry({ name: loaded.pack.name, version: loaded.pack.version })}" のように版を書いてください（いまの写しは ${loaded.pack.version}）`,
+      );
     }
-    const validated = validatePack(packValue, name);
-    if (!validated.ok) {
-      problems.push(...validated.problems.map((p) => `${path}: ${p}`));
-      continue;
-    }
-    packs.push(validated.pack);
   }
   if (problems.length > 0) throw new ConfigError(source, problems);
   const merged = mergePackLayers(
@@ -1693,6 +1794,113 @@ export function resolveConfigText(
     config: { ...result.config, secrets: withUpperSecrets(result.config.secrets, packs) },
     packs,
     origins: merged.origins,
+    warnings,
+  };
+}
+
+/**
+ * 写しの版のディレクトリを選ぶ。固定した版があればそれ、なければ写しが 1 つの版だけのときそれ。
+ * versions は `.okloom/packs/<名前>/` のすぐ下のディレクトリの名前
+ */
+export function choosePackVersion(
+  entry: PackEntry,
+  versions: readonly string[],
+):
+  | { readonly ok: true; readonly version: string }
+  | { readonly ok: false; readonly problem: string } {
+  const dir = packDirInRepo(entry.name);
+  if (entry.version !== null) {
+    if (versions.includes(entry.version)) return { ok: true, version: entry.version };
+    return {
+      ok: false,
+      problem: `packs: ${formatPackEntry(entry)}: ${dir}/${entry.version}/ がありません（okloom pack add か okloom pack update --ref <ref> で写してください${versions.length > 0 ? `。いまある版: ${[...versions].sort().join("・")}` : ""}）`,
+    };
+  }
+  if (versions.length === 1) return { ok: true, version: versions[0] as string };
+  if (versions.length === 0) {
+    return {
+      ok: false,
+      problem: `packs: ${entry.name}: ${dir}/ に写しがありません（okloom pack add で写してください）`,
+    };
+  }
+  return {
+    ok: false,
+    problem: `packs: ${entry.name}: ${dir}/ に版が ${versions.length} つあります（${[...versions].sort().join("・")}）。"${entry.name}@<版>" と版を固定してください`,
+  };
+}
+
+/** 写しの出どころ（`source.json`）から、表示と記録に使う項目だけを読む。形が違えば null */
+export function readPackSourceFacts(text: string | null): LoadedPack["source"] {
+  if (text === null) return null;
+  try {
+    const value: unknown = JSON.parse(text.replace(/^\uFEFF/, ""));
+    if (
+      isRecord(value) &&
+      typeof value.url === "string" &&
+      typeof value.ref === "string" &&
+      typeof value.commit === "string"
+    ) {
+      return { url: value.url, ref: value.ref, commit: value.commit };
+    }
+  } catch {
+    // 形が違う
+  }
+  return null;
+}
+
+/** 写しの版のディレクトリの名前になる版（`release`、なければ出どころのコミット ID の先頭 12 文字） */
+export function packVersionOf(release: string | null, source: LoadedPack["source"]): string | null {
+  if (release !== null) return release;
+  return source === null ? null : source.commit.slice(0, UNRELEASED_VERSION_LENGTH);
+}
+
+function loadPack(
+  entry: PackEntry,
+  readRepoFile: RepoFileReader,
+  listRepoDir: RepoDirLister,
+):
+  | { readonly ok: true; readonly pack: LoadedPack }
+  | { readonly ok: false; readonly problems: string[] } {
+  const chosen = choosePackVersion(entry, listRepoDir(packDirInRepo(entry.name)));
+  if (!chosen.ok) return { ok: false, problems: [chosen.problem] };
+  const dir = packVersionDirInRepo(entry.name, chosen.version);
+  const path = `${dir}/${PACK_FILE}`;
+  const packText = readRepoFile(path);
+  if (packText === null) {
+    return {
+      ok: false,
+      problems: [
+        `packs: ${formatPackEntry(entry)}: ${path} がありません（okloom pack add で写してください）`,
+      ],
+    };
+  }
+  let packValue: unknown;
+  try {
+    packValue = JSON.parse(packText.replace(/^\uFEFF/, ""));
+  } catch (error) {
+    return { ok: false, problems: [`${path}: JSON として読めません: ${(error as Error).message}`] };
+  }
+  const validated = validatePack(packValue, entry.name);
+  if (!validated.ok) return { ok: false, problems: validated.problems.map((p) => `${path}: ${p}`) };
+  const source = readPackSourceFacts(readRepoFile(`${dir}/${PACK_SOURCE_FILE}`));
+  const actual = packVersionOf(validated.pack.release, source);
+  if (actual !== chosen.version) {
+    return {
+      ok: false,
+      problems: [
+        `packs: ${formatPackEntry(entry)}: ${dir}/ の写しの版（${actual ?? "release も出どころの記録もない"}）が、置き場所の版（${chosen.version}）と違います（okloom pack update で写し直してください）`,
+      ],
+    };
+  }
+  return {
+    ok: true,
+    pack: {
+      ...validated.pack,
+      version: chosen.version,
+      pinned: entry.version !== null,
+      dir,
+      source,
+    },
   };
 }
 

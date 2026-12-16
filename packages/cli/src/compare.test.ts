@@ -346,13 +346,29 @@ test("比較の計画：形を確かめ、順番が回数から決まるもの�
     order: orderOf(3),
     startedAt: "2026-12-12T00:00:00.000Z",
   };
-  assert.deepEqual(parseComparePlan(plan), plan);
+  // 版 1 の計画（パックの比較の前）は、ハーネスの比較として読む
+  assert.deepEqual(parseComparePlan(plan), { ...plan, pack: null });
+  const packPlan = {
+    ...plan,
+    version: 2,
+    pack: {
+      name: "acme",
+      repo: "/packs/acme",
+      old: null,
+      new: { ref: "v2.0.0", commit: "3".repeat(40), version: "2.0.0" },
+    },
+  };
+  assert.deepEqual(parseComparePlan(packPlan), packPlan);
+  assert.throws(
+    () => parseComparePlan({ ...packPlan, pack: { ...packPlan.pack, new: null } }),
+    /pack の形が違う/,
+  );
   assert.throws(() => parseComparePlan({ ...plan, order: orderOf(2) }), /order が回数から/);
   assert.throws(
     () => parseComparePlan({ ...plan, order: [["new", "old"], ...orderOf(3).slice(1)] }),
     /order が回数から/,
   );
-  assert.throws(() => parseComparePlan({ ...plan, version: 2 }), /版が 2/);
+  assert.throws(() => parseComparePlan({ ...plan, version: 3 }), /版が 3/);
   assert.throws(() => parseComparePlan({ ...plan, new: { ref: "topic" } }), /new がない/);
   assert.throws(() => parseComparePlan(null), /オブジェクトではありません/);
 
@@ -362,7 +378,7 @@ test("比較の計画：形を確かめ、順番が回数から決まるもの�
   writeFileSync(join(dir, "plan.json"), "{");
   assert.throws(() => readComparePlan(dir), /を読めません/);
   writeFileSync(join(dir, "plan.json"), JSON.stringify(plan));
-  assert.deepEqual(readComparePlan(dir), plan);
+  assert.deepEqual(readComparePlan(dir), { ...plan, pack: null });
 });
 
 test("評価役の理由の文の照らし合わせを、新旧・事例ごとに数えて並べる。判定には使わない（M4 #151）", () => {
@@ -490,7 +506,7 @@ test("選び方の規則が違う新旧：effort ごとの点数・費用・時�
     },
     3,
   );
-  assert.equal(result.version, 4);
+  assert.equal(result.version, 5);
   assert.deepEqual(result.strategyChanges, ["a"]);
   const highKey = "single・作業役 high（セレクタ）・評価役 high（セレクタ）";
   const plainKey = "single・作業役 既定・評価役 既定";

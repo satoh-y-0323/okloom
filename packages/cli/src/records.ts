@@ -22,6 +22,7 @@ import {
   EFFORTS,
   INCIDENT_SEVERITIES,
   type IncidentSeverity,
+  type LoadedPack,
   MODE_TARGETS,
   MODES,
   type Mode,
@@ -457,6 +458,26 @@ export type RunRecord = {
    * 記録は null（読むときは、無ければ null とみなす）
    */
   readonly stop: StopRecord | null;
+  /**
+   * 重ねた組織パックと版（ベースのコミットの設定から読んだもの。M7 #237 で足した項目）。上の層から順。
+   * パックを重ねない実行は空、この項目を足す前の記録は省略（読むときは、無ければ空とみなす）
+   */
+  readonly packs?: readonly PackRecord[];
+};
+
+/** run.json に残す組織パック（M7 #237） */
+export type PackRecord = {
+  readonly name: string;
+  /** 写しの版（`.okloom/packs/<名前>/<版>/` の版） */
+  readonly version: string;
+  /** 設定で版を固定していたか */
+  readonly pinned: boolean;
+  /** パックの `release`（なければ null） */
+  readonly release: string | null;
+  /** 写しの出どころ（source.json）。なければ null */
+  readonly commit: string | null;
+  readonly url: string | null;
+  readonly ref: string | null;
 };
 
 /** 取り込んだ Issue の書き手（GitHub のログイン名。消えたアカウントなどで読めなければ null） */
@@ -849,6 +870,32 @@ function issueWritersOf(value: unknown, path: string): IssueWriters {
   return { author: nullableStringAt(o, "author", path), editors };
 }
 
+/** 重ねたパック（readResolvedConfigAtRef の packs）を run.json に残す形にする */
+export function packRecordsOf(packs: readonly LoadedPack[]): PackRecord[] {
+  return packs.map((pack) => ({
+    name: pack.name,
+    version: pack.version,
+    pinned: pack.pinned,
+    release: pack.release,
+    commit: pack.source?.commit ?? null,
+    url: pack.source?.url ?? null,
+    ref: pack.source?.ref ?? null,
+  }));
+}
+
+function packRecordOf(value: unknown, path: string): PackRecord {
+  const o = objectAt(value, path);
+  return {
+    name: stringAt(o, "name", path),
+    version: stringAt(o, "version", path),
+    pinned: booleanAt(o, "pinned", path),
+    release: nullableStringAt(o, "release", path),
+    commit: nullableStringAt(o, "commit", path),
+    url: nullableStringAt(o, "url", path),
+    ref: nullableStringAt(o, "ref", path),
+  };
+}
+
 function stopOf(value: unknown, path: string): StopRecord {
   const s = objectAt(value, path);
   const signals = arrayAt(s, "signals", path).map((item, i) => {
@@ -1227,6 +1274,11 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
           ? null
           : investigationOf(r.investigation, `${p}.investigation`),
       stop: r.stop === undefined || r.stop === null ? null : stopOf(r.stop, `${p}.stop`),
+      ...(r.packs === undefined
+        ? {}
+        : {
+            packs: arrayAt(r, "packs", p).map((pack, i) => packRecordOf(pack, `${p}.packs[${i}]`)),
+          }),
     };
     if (
       record.approval !== null &&

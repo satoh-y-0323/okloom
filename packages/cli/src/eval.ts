@@ -34,7 +34,13 @@ import { parseArgs } from "node:util";
 import { Budget } from "./budget.ts";
 import { killTree } from "./claude.ts";
 import type { Output } from "./cli.ts";
-import { ConfigError, type OkloomConfig, readConfigAtRef } from "./config.ts";
+import {
+  ConfigError,
+  type OkloomConfig,
+  packNameProblem,
+  type ResolvedConfig,
+  readResolvedConfigAtRef,
+} from "./config.ts";
 import {
   EVAL_DIR,
   type EvalCase,
@@ -58,6 +64,7 @@ import { withoutCredentials } from "./investigation.ts";
 import { type IssueSections, parseIssueBody } from "./issue.ts";
 import { writeProcessMark } from "./liveness.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
+import { overlayPack } from "./pack.ts";
 import {
   REASON_CHECK_NOTE,
   type ReasonCheck,
@@ -68,6 +75,7 @@ import {
 import {
   evalRunsDirOf,
   evalsDirOf,
+  packRecordsOf,
   RUN_RECORD_FILE,
   RUN_RECORD_VERSION,
   type RunStatus,
@@ -404,6 +412,10 @@ result.md（表）を書き、実行ごとの記録を runs/<実行 ID>/ に置�
                     selector = okloom run と同じく戦略セレクタが選ぶ、default = --effort を渡さない
                     （claude の既定）、${EFFORTS_TEXT} = 両方をその段に固定する（設定の effort より優先）。
                     複数書くと値ごとに全事例を動かし、回ごとに値の順番を入れ替える
+  --pack <名前>=<dir|none>
+                    設定が重ねる組織パックを、ディレクトリ（パックの写し。source.json を含む）のものに差し替えて
+                    解かせる（none ならそのパックを外す）。事例のベースのコミットの上に、差し替えたパックと設定の
+                    固定を置いたコミットを作る。okloom compare --pack が使う（M7 #237）
   --keep-worktrees  終わった実行の worktree とブランチを残す（既定: 差分を記録に残して片付ける）
   --out <dir>       result.json と result.md の写しを置くディレクトリ
   --json            表の代わりに result.json の中身を標準出力に出す
@@ -449,6 +461,41 @@ export function prepareFixtures(evalCase: EvalCase, worktree: string, workDir: s
       "--no-verify",
       "-m",
       `okloom eval: 事例 ${evalCase.id} の前準備`,
+    ],
+    worktree,
+  );
+  return git(["rev-parse", "HEAD"], worktree);
+}
+
+/** 組織パックを差し替えて（pack.ts の overlayPack）コミットし、そのコミット ID を返す */
+function applyPackOverride(
+  override: PackOverride,
+  evalCase: EvalCase,
+  worktree: string,
+  projectDir: string,
+): string {
+  const { entry, paths } = overlayPack({ worktree, projectDir, ...override });
+  // 作業ツリーにも git にもないパス（もとからなかったパックを外した）は git add に渡さない
+  const staged = paths.filter(
+    (path) =>
+      existsSync(join(worktree, ...path.split("/"))) ||
+      git(["ls-files", "--", path], worktree) !== "",
+  );
+  git(["add", "--all", "--force", "--", ...staged], worktree);
+  git(
+    [
+      "-c",
+      "user.name=Okloom",
+      "-c",
+      "user.email=okloom@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "--quiet",
+      "--no-verify",
+      "--allow-empty",
+      "-m",
+      `okloom eval: 事例 ${evalCase.id} の組織パックを ${entry ?? `${override.name} なし`} にする`,
     ],
     worktree,
   );
@@ -1040,7 +1087,11 @@ async function runChecks(
   return { checks: checks as CheckResult[], gradingCostUsd };
 }
 
+/** 設定が重ねる組織パックの差し替え（`--pack <名前>=<dir|none>`）。dir が null ならパックを外す */
+export type PackOverride = { readonly name: string; readonly dir: string | null };
+
 type EvalContext = {
+  readonly packOverride: PackOverride | undefined;
   readonly evalId: string;
   readonly repoRoot: string;
   readonly projectDir: string;
@@ -1113,9 +1164,9 @@ async function runCase(
     effortChoice,
   });
 
-  let config: OkloomConfig;
+  let resolvedConfig: ResolvedConfig;
   try {
-    config = readConfigAtRef({ repoDir: repoRoot, ref: evalCase.base, projectDir });
+    resolvedConfig = readResolvedConfigAtRef({ repoDir: repoRoot, ref: evalCase.base, projectDir });
   } catch (error) {
     if (!(error instanceof ConfigError)) throw error;
     return aborted(`ベースのコミットの設定を読めません: ${error.message}`);
@@ -1156,6 +1207,19 @@ async function runCase(
   } catch (error) {
     return aborted(`事例の前準備のファイルを置けません: ${messageOf(error)}`);
   }
+  // 組織パックの差し替え（okloom compare --pack。M7 #237）は、前準備の上に差し替えたコミットを作って、そこから解かせる
+  if (context.packOverride !== undefined) {
+    try {
+      base = applyPackOverride(context.packOverride, evalCase, worktree, projectDir);
+      resolvedConfig = readResolvedConfigAtRef({ repoDir: worktree, ref: base, projectDir });
+    } catch (error) {
+      return aborted(
+        `組織パック ${context.packOverride.name} を差し替えられません: ${messageOf(error)}`,
+      );
+    }
+  }
+  const config: OkloomConfig = resolvedConfig.config;
+  for (const warning of resolvedConfig.warnings) output.stderr(`okloom eval: 警告: ${warning}\n`);
   const stackNotes = stackNotesAtRef({
     repoDir: repoRoot,
     ref: evalCase.base,
@@ -1205,6 +1269,7 @@ async function runCase(
     environmentFailure: null,
     quarantined: false,
     readiness: null,
+    packs: packRecordsOf(resolvedConfig.packs),
     eval: { id: context.evalId, caseId: evalCase.id, round },
     strategy,
     incident: null,
@@ -1374,6 +1439,7 @@ function gitRaw(args: readonly string[], cwd: string): string {
 }
 
 type EvalOptions = {
+  readonly packOverride: PackOverride | undefined;
   readonly project: string | undefined;
   readonly cases: readonly string[];
   readonly repeat: number;
@@ -1425,6 +1491,7 @@ async function execute(
     `採点 ${evalId}: プロジェクト ${projectDir} の ${cases.length} 件の事例を${options.efforts.length > 1 || options.efforts[0] !== "selector" ? ` effort ${options.efforts.join("・")} で` : ""} ${options.repeat} 回ずつ動かします\n`,
   );
   const context: EvalContext = {
+    packOverride: options.packOverride,
     evalId,
     repoRoot,
     projectDir,
@@ -1485,6 +1552,7 @@ export async function evalCommand(
     case?: string[];
     repeat?: string;
     effort?: string[];
+    pack?: string;
     "keep-worktrees"?: boolean;
     out?: string;
     json?: boolean;
@@ -1498,6 +1566,7 @@ export async function evalCommand(
         case: { type: "string", multiple: true },
         repeat: { type: "string" },
         effort: { type: "string", multiple: true },
+        pack: { type: "string" },
         "keep-worktrees": { type: "boolean" },
         out: { type: "string" },
         json: { type: "boolean" },
@@ -1529,9 +1598,24 @@ export async function evalCommand(
     );
     return 1;
   }
+  let packOverride: PackOverride | undefined;
+  if (values.pack !== undefined) {
+    const at = values.pack.indexOf("=");
+    const name = at < 0 ? "" : values.pack.slice(0, at);
+    const dir = at < 0 ? "" : values.pack.slice(at + 1);
+    const problem = name === "" || dir === "" ? "形" : packNameProblem(name);
+    if (problem !== undefined) {
+      output.stderr(
+        `okloom eval: --pack は <名前>=<ディレクトリ> か <名前>=none にしてください（${values.pack}）\n`,
+      );
+      return 1;
+    }
+    packOverride = { name, dir: dir === "none" ? null : resolve(cwd, dir) };
+  }
   try {
     return await execute(
       {
+        packOverride,
         project: values.project,
         cases: values.case ?? [],
         repeat,

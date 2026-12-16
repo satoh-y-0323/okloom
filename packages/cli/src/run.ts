@@ -63,7 +63,7 @@ import {
   isProtectedPath,
   type ModeTarget,
   type OkloomConfig,
-  readConfigAtRef,
+  readResolvedConfigAtRef,
 } from "./config.ts";
 import {
   DEFAULT_EVALUATOR_TIMEOUT_MS,
@@ -147,6 +147,7 @@ import {
   type EnvironmentFailureRecord,
   type IncidentRecord,
   type IssueWriters,
+  packRecordsOf,
   RUN_RECORD_VERSION,
   type RunRecord,
   type RunStatus,
@@ -754,7 +755,15 @@ async function executeRun(
     output.stdout(`ベースのブランチ: ${remote.baseLabel(baseBranch)}（${resolved.source}）\n`);
   }
   const baseCommit = remote.baseCommit(baseBranch);
-  const config = readConfigAtRef({ repoDir: repoRoot, ref: baseCommit, projectDir });
+  const resolvedConfig = readResolvedConfigAtRef({
+    repoDir: repoRoot,
+    ref: baseCommit,
+    projectDir,
+  });
+  const config = resolvedConfig.config;
+  // 版を固定していない組織パックは、止めずに警告する（docs/decisions.md「M7 #237」）
+  for (const warning of resolvedConfig.warnings) output.stderr(`okloom run: 警告: ${warning}\n`);
+  const packs = packRecordsOf(resolvedConfig.packs);
   // 準備完了かをファイルだけで判定する。準備完了でなくても止めず、警告して run.json に残す（M3 #95）
   const readiness = judgeRunReadiness(repoRoot, projectDir);
   if (!readiness.ready) {
@@ -840,6 +849,7 @@ async function executeRun(
     baseCommit,
     config,
     readiness,
+    packs,
     stackNotes,
     forge,
     remote,
@@ -908,6 +918,8 @@ type SharedRun = {
   readonly baseCommit: string;
   readonly config: OkloomConfig;
   readonly readiness: RunRecord["readiness"];
+  /** 重ねた組織パックと版（run.json の packs） */
+  readonly packs: NonNullable<RunRecord["packs"]>;
   readonly stackNotes: ReturnType<typeof stackNotesAtRef>;
   readonly forge: Forge;
   /** ベースと、合格したコミットを置く先（repo-remote.ts） */
@@ -1044,6 +1056,7 @@ async function runIssue(
     environmentFailure: null,
     quarantined: false,
     readiness: shared.readiness,
+    packs: shared.packs,
     eval: null,
     strategy,
     incident: picked.incident,
