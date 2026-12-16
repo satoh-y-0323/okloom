@@ -75,6 +75,7 @@ test("最小の設定に既定値を埋める", () => {
     incident: null,
     investigation: null,
     production: { deny: [] },
+    packs: [],
   });
 });
 

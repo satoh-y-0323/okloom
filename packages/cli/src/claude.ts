@@ -173,6 +173,19 @@ export function withPluginDirFromEnv(options: ClaudeOptions): ClaudeOptions {
   return dir ? { ...options, pluginDirs: [dir] } : options;
 }
 
+/**
+ * 環境変数 OKLOOM_PLUGIN_DIR のプラグイン（あれば）に、この起動だけで読み込むプラグインを足す
+ * （組織パックのスキル。docs/decisions.md「M7 #236」）。足すものがなければ undefined（withPluginDirFromEnv に任せる）
+ */
+export function pluginDirsWith(
+  extra: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+): readonly string[] | undefined {
+  if (extra.length === 0) return undefined;
+  const dir = env[PLUGIN_DIR_ENV];
+  return [...(dir ? [dir] : []), ...extra];
+}
+
 type Invocation = { readonly file: string; readonly prefix: readonly string[] };
 
 function resolveCommand(options: ClaudeOptions): { readonly command: string } & Invocation {

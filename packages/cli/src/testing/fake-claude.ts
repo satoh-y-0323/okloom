@@ -251,6 +251,12 @@ type HooksJson = {
   };
 };
 
+/** プラグインの hook の定義。hook を持たないプラグイン（組織パックのスキルだけのものなど）は空 */
+function readHooks(root: string): HooksJson {
+  const path = join(root, "hooks", "hooks.json");
+  return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as HooksJson) : {};
+}
+
 /**
  * ツールの呼び出し 1 つに、`--plugin-dir` のプラグインの PreToolUse hook（matcher に当たるもの）を exec form で
  * 動かす。どれかが deny を返したら、その理由を返す。止めなければ null
@@ -266,7 +272,7 @@ function preToolUseDenial(
   const variable = ["$", "{CLAUDE_PLUGIN_ROOT}"].join("");
   for (const dir of pluginDirs) {
     const root = resolve(dir);
-    const hooks = JSON.parse(readFileSync(join(root, "hooks", "hooks.json"), "utf8")) as HooksJson;
+    const hooks = readHooks(root);
     for (const group of hooks.hooks?.PreToolUse ?? []) {
       if (group.matcher !== undefined && !new RegExp(`^(?:${group.matcher})$`).test(event.tool))
         continue;
@@ -313,7 +319,7 @@ function runStopHooks(args: readonly string[], sessionId: string): FakeHookRespo
   const variable = ["$", "{CLAUDE_PLUGIN_ROOT}"].join("");
   for (const dir of pluginDirs) {
     const root = resolve(dir);
-    const hooks = JSON.parse(readFileSync(join(root, "hooks", "hooks.json"), "utf8")) as HooksJson;
+    const hooks = readHooks(root);
     for (const hook of (hooks.hooks?.Stop ?? []).flatMap((group) => group.hooks ?? [])) {
       if (hook.type !== "command" || hook.command === undefined) continue;
       const expand = (value: string) => value.replaceAll(variable, root);

@@ -6,7 +6,7 @@
 // 食い違いは scripts/shared-files.test.ts が検出する。直すときは正本を直して写す。
 
 import { execFileSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 
 /** リポジトリのルートから見た、プロジェクトのディレクトリの中の設定ファイルの場所。 */
@@ -31,10 +31,15 @@ export const DEFAULT_MAX_MINUTES = 60;
 export const ALWAYS_PROTECTED_PATHS: readonly string[] = [".okloom/", ".claude/"];
 
 /**
- * リポジトリのルートから見て、常に保護するパス。CI の定義と、リポジトリのルートの Claude Code の設定と hook。
+ * リポジトリのルートから見て、常に保護するパス。CI の定義と、リポジトリのルートの Claude Code の設定と hook と、
+ * 組織パックの写し（`.okloom/packs/`。docs/decisions.md「M7 #236」）。
  * git の管理領域（`.git`）はファイルの差分に出ないので、PreToolUse hook が別に守る。
  */
-export const REPO_PROTECTED_PATHS: readonly string[] = [".github/workflows/", ".claude/"];
+export const REPO_PROTECTED_PATHS: readonly string[] = [
+  ".github/workflows/",
+  ".claude/",
+  ".okloom/packs/",
+];
 
 /**
  * 検証の段と hook のモード（decisions.md「M2 #59」）。
@@ -173,6 +178,12 @@ export type OkloomConfig = {
    * 止めるコマンドの頭（空白で区切った語の並び。例：`kubectl apply`）。書かなければ空。外す設定はない
    */
   readonly production: ProductionSettings;
+  /**
+   * 重ねる組織パックの名前（docs/decisions.md「M7 #236」）。上の層から順に並べ、リポジトリのルートの
+   * `.okloom/packs/<名前>/` から読む。この設定（プロジェクト）がいちばん下の層。書かなければ空で、重ねない。
+   * 重ねた結果は readConfigAtRef・readResolvedConfig が返す（parseConfig・validateConfig は重ねない）
+   */
+  readonly packs: readonly string[];
 };
 
 /** `production`（本番に触れる操作の守り）の設定 */
@@ -449,6 +460,7 @@ const KNOWN_KEYS = [
   "incident",
   "investigation",
   "production",
+  "packs",
 ];
 
 const PRODUCTION_KEYS = ["deny"];
@@ -693,6 +705,14 @@ export function validateConfig(value: unknown): ValidationResult {
       ? null
       : investigationOf(value.investigation, secrets, problems);
   const production = productionOf(value.production, problems);
+  const packs = stringList(value.packs, "packs", problems, { required: false, nonEmpty: false });
+  packs.forEach((name, index) => {
+    const problem = packNameProblem(name);
+    if (problem !== undefined) problems.push(`packs[${index}]: ${name}: ${problem}`);
+    if (packs.indexOf(name) !== index) {
+      problems.push(`packs[${index}]: ${name}: 同じ名前が 2 回あります`);
+    }
+  });
 
   if (problems.length > 0) return { ok: false, problems };
   return {
@@ -719,6 +739,7 @@ export function validateConfig(value: unknown): ValidationResult {
       incident,
       investigation,
       production,
+      packs,
     },
   };
 }
@@ -1202,6 +1223,11 @@ export type ReadConfigOptions = {
  * worktree の作業中の変更や、作業役のブランチへのコミットは結果に効かない。
  */
 export function readConfigAtRef(options: ReadConfigOptions): OkloomConfig {
+  return readResolvedConfigAtRef(options).config;
+}
+
+/** readConfigAtRef と同じく git のリビジョンから読み、重ねた組織パックと値ごとの出どころも返す */
+export function readResolvedConfigAtRef(options: ReadConfigOptions): ResolvedConfig {
   const path = configPathInRepo(options.projectDir);
   const source = `${options.ref}:${path}`;
   if (options.ref === "" || options.ref.startsWith("-") || options.ref.includes(":")) {
@@ -1221,7 +1247,504 @@ export function readConfigAtRef(options: ReadConfigOptions): OkloomConfig {
         : String(error);
     throw new ConfigError(source, [`設定ファイルを git から読めません: ${stderr}`]);
   }
-  return parseConfig(text, source);
+  const readAtRef = (file: string): string | null => {
+    const spec = `${options.ref}:${file}`;
+    const git = { cwd: options.repoDir, encoding: "utf8" as const, stdio: "pipe" as const };
+    try {
+      execFileSync("git", ["cat-file", "-e", spec], git);
+    } catch {
+      return null;
+    }
+    return execFileSync("git", ["show", spec], git);
+  };
+  return resolveConfigText(text, source, readAtRef);
+}
+
+/**
+ * 作業ツリーのファイルから設定を読み、組織パックを重ねる（`okloom pack show` など、コミットの前に確かめるとき）。
+ * repoDir はリポジトリのルート
+ */
+export function readResolvedConfigFromFiles(options: {
+  readonly repoDir: string;
+  readonly projectDir: string;
+}): ResolvedConfig {
+  const path = configPathInRepo(options.projectDir);
+  const read = (file: string): string | null => {
+    try {
+      return readFileSync(resolve(options.repoDir, file), "utf8");
+    } catch {
+      return null;
+    }
+  };
+  const text = read(path);
+  if (text === null) throw new ConfigError(path, ["設定ファイルがありません"]);
+  return resolveConfigText(text, path, read);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 組織パック（docs/decisions.md「M7 #236」）
+//
+// 会社・部署などが用意したパックを、git のリポジトリから `okloom pack add` でプロジェクトのリポジトリの
+// `.okloom/packs/<名前>/` に写し、設定の `packs` に上の層から順に名前を並べる。設定と同じくベースのコミットから
+// 読むので、hook・検証ゲート・ランナーが同じ重ねた結果を使い、作業役は書き換えられない（REPO_PROTECTED_PATHS）。
+// 重ね方は項目ごとに決まっていて（PACK_MERGE_RULES）、安全に関わる項目は下の層で緩められない。
+
+/** リポジトリのルートから見た、組織パックの写しの置き場所 */
+export const PACKS_DIR = ".okloom/packs";
+/** パックの中身の定義のファイル（パックのディレクトリの中） */
+export const PACK_FILE = "okloom-pack.json";
+/** `okloom pack add` が残す出どころのファイル（パックのディレクトリの中） */
+export const PACK_SOURCE_FILE = "source.json";
+/** パックの形の版 */
+export const PACK_FORMAT_VERSION = 1;
+/** 出どころ（ConfigOrigin.layers）でプロジェクトの設定を表す名前 */
+export const PROJECT_LAYER = "project";
+
+const PACK_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+const PACK_KEYS = ["version", "name", "release", "layer", "description", "settings"];
+/** パックの settings に書けない項目（プロジェクトだけが決める） */
+const PACK_FORBIDDEN_SETTINGS = ["version", "packs"];
+
+/** パックの名前の誤り。正しければ undefined */
+export function packNameProblem(name: string): string | undefined {
+  if (!PACK_NAME.test(name) || name === PROJECT_LAYER) {
+    return `英小文字・数字・-・_ の 64 文字までの名前にしてください（${PROJECT_LAYER} は使えません）`;
+  }
+  return undefined;
+}
+
+/** リポジトリのルートから見た、パックのディレクトリ */
+export function packDirInRepo(name: string): string {
+  return `${PACKS_DIR}/${name}`;
+}
+
+/** 組織パック（`okloom-pack.json`。版 1） */
+export type OrgPack = {
+  readonly name: string;
+  /** パックの版（任意の文字。例：`1.2.0`）。書かなければ null */
+  readonly release: string | null;
+  /** 層の名前（任意の文字。例：`company`・`department`）。表示だけに使う。書かなければ null */
+  readonly layer: string | null;
+  readonly description: string | null;
+  /** 設定の一部（`.okloom/config.json` と同じ形。version と packs は書けない） */
+  readonly settings: Readonly<Record<string, unknown>>;
+};
+
+/** 項目ごとの重ね方 */
+export type PackMergeRule =
+  /** 値を書いたいちばん下の層のものを使う */
+  | "override"
+  /** 全部の層の項目を合わせる（同じものは 1 つ。上の層が先） */
+  | "union"
+  /** 全部の層の項目を順につなぐ */
+  | "concat"
+  /** いちばん小さい値 */
+  | "min"
+  /** いちばん強いモード（enforce ＞ observe ＞ off） */
+  | "strongest"
+  /** どれかの層が waterfall なら waterfall */
+  | "waterfall"
+  /** プロジェクトだけが決める */
+  | "project";
+
+/** 項目ごとの重ね方（`okloom pack show` と docs の正本） */
+export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
+  version: "project",
+  packs: "project",
+  setup: "override",
+  e2e: "override",
+  tests: "override",
+  issueLabels: "override",
+  effort: "override",
+  incident: "override",
+  "check.commands": "union",
+  protectedPaths: "union",
+  "approval.maxChangedFiles": "min",
+  "approval.maxChangedLines": "min",
+  "approval.escalatePaths": "union",
+  "approval.escalateLabels": "union",
+  "secrets.add": "union",
+  "secrets.allow": "union",
+  "production.deny": "union",
+  "investigation.sources": "concat",
+  "investigation.redact": "union",
+  "investigation.maxTotalBytes": "min",
+  maxFailures: "min",
+  maxParallelIssues: "min",
+  "budget.maxCostUsd": "min",
+  "budget.maxMinutes": "min",
+  profile: "waterfall",
+  "modes.check": "strongest",
+  "modes.e2e": "strongest",
+  "modes.evaluator": "strongest",
+  "modes.stopHook": "strongest",
+  "modes.preToolUseHook": "strongest",
+};
+
+/** 重ねた値の出どころ。リストの項目は 1 つずつ、ほかは項目ごとに 1 つ */
+export type ConfigOrigin = {
+  readonly key: string;
+  readonly value: unknown;
+  /** 値を出した層（パックの名前か PROJECT_LAYER）。上の層が先 */
+  readonly layers: readonly string[];
+  readonly rule: PackMergeRule;
+};
+
+/** 組織パックを重ねた設定 */
+export type ResolvedConfig = {
+  readonly config: OkloomConfig;
+  /** 重ねたパック（上の層から順） */
+  readonly packs: readonly OrgPack[];
+  readonly origins: readonly ConfigOrigin[];
+};
+
+type PackValidation =
+  | { readonly ok: true; readonly pack: OrgPack }
+  | { readonly ok: false; readonly problems: readonly string[] };
+
+/**
+ * パックの定義（`okloom-pack.json` の中身）を確かめる。expectedName を渡せば、名前がそれ（ディレクトリの名前）と
+ * 同じかも確かめる。settings は設定と同じ検証にかける
+ */
+export function validatePack(value: unknown, expectedName?: string): PackValidation {
+  if (!isRecord(value)) return { ok: false, problems: ["JSON のオブジェクトにしてください"] };
+  const problems = unknownKeys(value, PACK_KEYS, "");
+  if (value.version !== PACK_FORMAT_VERSION) {
+    problems.push(
+      `version: ${PACK_FORMAT_VERSION} にしてください（いまの値: ${value.version === undefined ? "なし" : JSON.stringify(value.version)}）`,
+    );
+  }
+  const name = value.name;
+  if (typeof name !== "string") {
+    problems.push("name: パックの名前を書いてください");
+  } else {
+    const problem = packNameProblem(name);
+    if (problem !== undefined) problems.push(`name: ${name}: ${problem}`);
+    if (expectedName !== undefined && name !== expectedName) {
+      problems.push(
+        `name: ${name}: 置き場所のディレクトリの名前（${expectedName}）と同じにしてください`,
+      );
+    }
+  }
+  const optionalText = (key: string): string | null => {
+    const text = value[key];
+    if (text === undefined) return null;
+    if (typeof text !== "string" || text.trim() === "") {
+      problems.push(`${key}: 空でない文字列にしてください`);
+      return null;
+    }
+    return text;
+  };
+  const release = optionalText("release");
+  const layer = optionalText("layer");
+  const description = optionalText("description");
+  let settings: Record<string, unknown> = {};
+  if (value.settings !== undefined) {
+    if (!isRecord(value.settings)) {
+      problems.push("settings: オブジェクトにしてください（.okloom/config.json と同じ形の一部）");
+    } else {
+      settings = value.settings;
+      problems.push(...packSettingsProblems(settings).map((p) => `settings.${p}`));
+    }
+  }
+  if (problems.length > 0) return { ok: false, problems };
+  return { ok: true, pack: { name: name as string, release, layer, description, settings } };
+}
+
+/** パックの settings を設定と同じ規則で確かめる。プロジェクトが書く必須の項目は仮の値で埋めて確かめる */
+function packSettingsProblems(settings: Record<string, unknown>): string[] {
+  const problems = PACK_FORBIDDEN_SETTINGS.filter((key) => key in settings).map(
+    (key) => `${key}: パックには書けません（プロジェクトの設定だけが決めます）`,
+  );
+  const probe: Record<string, unknown> = {
+    ...settings,
+    version: 1,
+    check: settings.check ?? { commands: ["check"] },
+    issueLabels: settings.issueLabels ?? ["okloom"],
+    e2e: settings.e2e ?? { commands: ["e2e"], evidence: ["e2e-results/"] },
+  };
+  delete probe.packs;
+  // パックは伏せる形だけを足してもよい（情報源はプロジェクトが書く）
+  if (isRecord(settings.investigation) && settings.investigation.sources === undefined) {
+    probe.investigation = {
+      ...settings.investigation,
+      sources: [{ id: "pack-check", file: "pack-check.log" }],
+    };
+  }
+  const result = validateConfig(probe);
+  return [...problems, ...(result.ok ? [] : result.problems)];
+}
+
+type RawLayer = { readonly name: string; readonly settings: Readonly<Record<string, unknown>> };
+
+/** パスの値（なければ undefined） */
+function valueAt(settings: Readonly<Record<string, unknown>>, path: readonly string[]): unknown {
+  let current: unknown = settings;
+  for (const key of path) {
+    if (!isRecord(current)) return undefined;
+    current = current[key];
+  }
+  return current;
+}
+
+function setAt(target: Record<string, unknown>, path: readonly string[], value: unknown): void {
+  let current = target;
+  for (const key of path.slice(0, -1)) {
+    if (!isRecord(current[key])) current[key] = {};
+    current = current[key] as Record<string, unknown>;
+  }
+  current[path[path.length - 1] as string] = value;
+}
+
+const MODE_STRENGTH: Readonly<Record<string, number>> = { off: 0, observe: 1, enforce: 2 };
+
+/**
+ * パックの settings とプロジェクトの設定（どれも JSON の値のまま）を、PACK_MERGE_RULES のとおりに重ねる。
+ * 結果は validateConfig にかける。パックは validatePack で確かめたものを渡す。プロジェクトの値の形が違うときは、
+ * 検証で誤りが出るようにプロジェクトの値をそのまま使う
+ */
+export function mergePackLayers(
+  packs: readonly RawLayer[],
+  project: Readonly<Record<string, unknown>>,
+): { readonly value: Record<string, unknown>; readonly origins: readonly ConfigOrigin[] } {
+  const layers: readonly RawLayer[] = [...packs, { name: PROJECT_LAYER, settings: project }];
+  const value: Record<string, unknown> = {};
+  const origins: ConfigOrigin[] = [];
+  const defined = (path: readonly string[]) =>
+    layers
+      .map((layer) => ({ layer: layer.name, value: valueAt(layer.settings, path) }))
+      .filter((entry) => entry.value !== undefined);
+  // プロジェクトの値の形が違えば、そのまま使って検証に任せる
+  const projectRaw = (path: readonly string[], ok: (v: unknown) => boolean): boolean => {
+    const own = valueAt(project, path);
+    if (own === undefined || ok(own)) return false;
+    setAt(value, path, own);
+    return true;
+  };
+
+  // 知らない項目は、検証で誤りが出るようにそのまま残す
+  for (const key of Object.keys(project)) {
+    if (
+      !(key in PACK_MERGE_RULES) &&
+      !Object.keys(PACK_MERGE_RULES).some((k) => k.startsWith(`${key}.`))
+    ) {
+      value[key] = project[key];
+    }
+  }
+
+  for (const [key, rule] of Object.entries(PACK_MERGE_RULES)) {
+    const path = key.split(".");
+    const entries = defined(path);
+    if (entries.length === 0) continue;
+    if (rule === "project" || rule === "override") {
+      const last = entries[entries.length - 1] as (typeof entries)[number];
+      if (rule === "project" && last.layer !== PROJECT_LAYER) continue;
+      setAt(value, path, last.value);
+      if (key !== "version") origins.push({ key, value: last.value, layers: [last.layer], rule });
+      continue;
+    }
+    if (rule === "union" || rule === "concat") {
+      if (projectRaw(path, Array.isArray)) continue;
+      const items: { value: unknown; layers: string[] }[] = [];
+      for (const entry of entries) {
+        for (const item of entry.value as unknown[]) {
+          const same =
+            rule === "union"
+              ? items.find((seen) => JSON.stringify(seen.value) === JSON.stringify(item))
+              : undefined;
+          if (same === undefined) items.push({ value: item, layers: [entry.layer] });
+          else if (!same.layers.includes(entry.layer)) same.layers.push(entry.layer);
+        }
+      }
+      setAt(
+        value,
+        path,
+        items.map((item) => item.value),
+      );
+      for (const item of items) origins.push({ key, value: item.value, layers: item.layers, rule });
+      continue;
+    }
+    if (rule === "min") {
+      if (projectRaw(path, (v) => typeof v === "number")) continue;
+      const numbers = entries.filter((entry) => typeof entry.value === "number");
+      const min = Math.min(...numbers.map((entry) => entry.value as number));
+      setAt(value, path, min);
+      origins.push({
+        key,
+        value: min,
+        layers: numbers.filter((entry) => entry.value === min).map((entry) => entry.layer),
+        rule,
+      });
+      continue;
+    }
+    if (rule === "strongest") {
+      if (projectRaw(path, (v) => typeof v === "string" && v in MODE_STRENGTH)) continue;
+      const known = entries.filter((e) => typeof e.value === "string" && e.value in MODE_STRENGTH);
+      const strongest = Math.max(...known.map((e) => MODE_STRENGTH[e.value as string] as number));
+      const winners = known.filter((e) => MODE_STRENGTH[e.value as string] === strongest);
+      setAt(value, path, (winners[0] as (typeof winners)[number]).value);
+      origins.push({
+        key,
+        value: (winners[0] as (typeof winners)[number]).value,
+        layers: winners.map((e) => e.layer),
+        rule,
+      });
+      continue;
+    }
+    // waterfall
+    if (projectRaw(path, (v) => typeof v === "string")) continue;
+    const waterfall = entries.filter((entry) => entry.value === "waterfall");
+    const chosen =
+      waterfall.length > 0 ? waterfall : [entries[entries.length - 1] as (typeof entries)[number]];
+    setAt(value, path, (chosen[0] as (typeof chosen)[number]).value);
+    origins.push({
+      key,
+      value: (chosen[0] as (typeof chosen)[number]).value,
+      layers: chosen.map((entry) => entry.layer),
+      rule,
+    });
+  }
+
+  // 項目をまとめるもの（approval など）は、プロジェクトの値がオブジェクトでなければそのまま使う
+  for (const key of [
+    "check",
+    "approval",
+    "secrets",
+    "production",
+    "investigation",
+    "budget",
+    "modes",
+  ]) {
+    const own = project[key];
+    if (own !== undefined && !isRecord(own)) value[key] = own;
+    else if (isRecord(own) && isRecord(value[key])) {
+      // 知らない下の項目は、検証で誤りが出るようにそのまま残す
+      for (const [inner, innerValue] of Object.entries(own)) {
+        if (!(`${key}.${inner}` in PACK_MERGE_RULES)) {
+          (value[key] as Record<string, unknown>)[inner] = innerValue;
+        }
+      }
+    }
+  }
+  // 情報源のない調査キット（パックが伏せる形だけを足し、プロジェクトは書いていない）は、集めるものがないので外す
+  const investigation = value.investigation;
+  if (
+    isRecord(investigation) &&
+    project.investigation === undefined &&
+    (!Array.isArray(investigation.sources) || investigation.sources.length === 0)
+  ) {
+    delete value.investigation;
+    for (let i = origins.length - 1; i >= 0; i--) {
+      if ((origins[i] as ConfigOrigin).key.startsWith("investigation.")) origins.splice(i, 1);
+    }
+  }
+  return { value, origins };
+}
+
+/**
+ * 設定ファイルの中身（JSON の文字列）を読み、設定の packs のパックを readRepoFile（リポジトリのルートから見た
+ * パスの中身。なければ null）で読んで重ね、検証する。不正なら ConfigError を投げる
+ */
+export function resolveConfigText(
+  text: string,
+  source: string,
+  readRepoFile: (path: string) => string | null,
+): ResolvedConfig {
+  const raw = parseJson(text, source);
+  if (!isRecord(raw) || raw.packs === undefined) {
+    return { config: parseConfig(text, source), packs: [], origins: [] };
+  }
+  const problems: string[] = [];
+  const packs: OrgPack[] = [];
+  const names = Array.isArray(raw.packs) ? raw.packs : [];
+  for (const name of names) {
+    // 名前の誤りは設定の検証で出す。読むのは正しい名前だけ
+    if (typeof name !== "string" || packNameProblem(name) !== undefined) continue;
+    const path = `${packDirInRepo(name)}/${PACK_FILE}`;
+    const packText = readRepoFile(path);
+    if (packText === null) {
+      problems.push(`packs: ${name}: ${path} がありません（okloom pack add で写してください）`);
+      continue;
+    }
+    let packValue: unknown;
+    try {
+      packValue = JSON.parse(packText.replace(/^\uFEFF/, ""));
+    } catch (error) {
+      problems.push(`${path}: JSON として読めません: ${(error as Error).message}`);
+      continue;
+    }
+    const validated = validatePack(packValue, name);
+    if (!validated.ok) {
+      problems.push(...validated.problems.map((p) => `${path}: ${p}`));
+      continue;
+    }
+    packs.push(validated.pack);
+  }
+  if (problems.length > 0) throw new ConfigError(source, problems);
+  const merged = mergePackLayers(
+    packs.map((pack) => ({ name: pack.name, settings: pack.settings })),
+    raw,
+  );
+  const result = validateConfig(merged.value);
+  if (!result.ok) throw new ConfigError(source, result.problems);
+  problems.push(...packE2eTestProblems(result.config, packs));
+  if (problems.length > 0) throw new ConfigError(source, problems);
+  return {
+    config: { ...result.config, secrets: withUpperSecrets(result.config.secrets, packs) },
+    packs,
+    origins: merged.origins,
+  };
+}
+
+/** 下の層の e2e.tests（作業役が書ける）が、パックの保護されたパスと重なれば誤り */
+function packE2eTestProblems(config: OkloomConfig, packs: readonly OrgPack[]): string[] {
+  const problems: string[] = [];
+  config.e2e.tests.forEach((path, index) => {
+    const normalized = normalizeRelativePath(path) ?? "";
+    for (const pack of packs) {
+      const paths = valueAt(pack.settings, ["protectedPaths"]);
+      if (!Array.isArray(paths)) continue;
+      const hit = paths.find((pattern) => {
+        const area = normalizeRelativePath(String(pattern)) ?? "";
+        return (
+          normalized === area ||
+          normalized.startsWith(`${area}/`) ||
+          area.startsWith(`${normalized}/`)
+        );
+      });
+      if (hit !== undefined) {
+        problems.push(
+          `e2e.tests[${index}]: ${path}: 組織パック ${pack.name} の保護されたパス（${String(hit)}）と重なるので書けません`,
+        );
+      }
+    }
+  });
+  return problems;
+}
+
+/** secrets を書いたパックの層ごとの判定を、上の層から順に足す */
+function withUpperSecrets(secrets: SecretSettings, packs: readonly OrgPack[]): SecretSettings {
+  const upper: SecretSettings[] = [];
+  const add: unknown[] = [];
+  const allow: unknown[] = [];
+  for (const pack of packs) {
+    const own = valueAt(pack.settings, ["secrets"]);
+    if (!isRecord(own)) continue;
+    if (Array.isArray(own.add)) add.push(...own.add);
+    if (Array.isArray(own.allow)) allow.push(...own.allow);
+    upper.push(secretsOf({ add: [...add], allow: [...allow] }, []));
+  }
+  return upper.length === 0 ? secrets : { ...secrets, upper };
+}
+
+function parseJson(text: string, source: string): unknown {
+  try {
+    return JSON.parse(text.replace(/^\uFEFF/, ""));
+  } catch (error) {
+    throw new ConfigError(source, [
+      `JSON として読めません: ${error instanceof Error ? error.message : String(error)}`,
+    ]);
+  }
 }
 
 /**
@@ -1391,6 +1914,12 @@ export type SecretSettings = {
   readonly paths: readonly string[];
   /** paths に当たっても読んでよいパターン（既定値と secrets.allow） */
   readonly allow: readonly string[];
+  /**
+   * 組織パックの層ごとの判定（docs/decisions.md「M7 #236」）。上の層から順に、その層までの既定値・add・allow を
+   * 重ねたもの。どれかの層の判定で秘密なら秘密とし、下の層の allow で上の層の add を打ち消させない。
+   * secrets を書いた組織パックがなければ省く
+   */
+  readonly upper?: readonly SecretSettings[];
 };
 
 /**
@@ -1671,6 +2200,21 @@ export function matchSecretPath(
   secrets: SecretSettings,
   path: string,
   scope: "file" | "tree" = "file",
+): string | null {
+  const own = matchSecretPathInLayer(secrets, path, scope);
+  if (own !== null) return own;
+  for (const upper of secrets.upper ?? []) {
+    const hit = matchSecretPathInLayer(upper, path, scope);
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+
+/** 1 つの層の判定（matchSecretPath）。upper は見ない */
+function matchSecretPathInLayer(
+  secrets: SecretSettings,
+  path: string,
+  scope: "file" | "tree",
 ): string | null {
   const matches = (segments: readonly string[], pattern: string, scope: "file" | "tree") =>
     expandBraces(pattern).some((form) => matchesSecretPattern(segments, form, scope));
