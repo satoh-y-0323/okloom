@@ -134,7 +134,7 @@ M1 ができたら、Okloom 自身の Issue も Okloom に処理させます（�
 - GitLab に対応する
 - GitHub なしで試せる、手元のファイルだけのお試しモード
 - 組織パックの仕組み（会社 → 部署 → プロジェクトの重ね合わせ。#236。git のリポジトリから `okloom pack add` で写す）と、パックのバージョン固定・段階的な展開・戻し方（#237。版ごとに並べて写し、設定の `packs` に `<名前>@<版>` と書いて固定し、`okloom pack update --projects` で一部のプロジェクトから広げ、`okloom pack rollback` で戻す。新旧は `okloom compare --pack` で採点して比べる）
-- 監査ログ、緊急停止の手順、利用者向けの使い方ガイド
+- 監査ログ、緊急停止の手順、利用者向けの使い方ガイド（#238。`docs/guide/ja.md`・`docs/guide/en.md`）
 
 ## 最初のリリース（npm・プラグインの公開）の前に満たすこと
 
