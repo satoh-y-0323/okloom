@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "source": "会社のコーディング規約（試験用）",
+  "checks": [
+    {
+      "id": "R1",
+      "rule": "src/ のコードで console.log を使わない（ログは Fastify の logger に出す）。起動の src/server.ts は除く",
+      "files": ["src/**/*.ts"],
+      "exclude": ["src/server.ts"],
+      "forbid": "console\\.log\\(",
+      "require": null,
+      "message": "console.log ではなく Fastify の logger（request.log・app.log）を使ってください"
+    }
+  ]
+}

@@ -1,0 +1,207 @@
+{
+  "version": 2,
+  "generatedAt": "2026-12-16T13:11:39.342Z",
+  "period": {
+    "since": "2026-12-16T12:59:00.000Z",
+    "until": null
+  },
+  "runs": {
+    "total": 3,
+    "byStatus": {
+      "running": 0,
+      "pr_created": 2,
+      "needs_human": 0,
+      "returned": 0,
+      "failed": 0,
+      "stopped": 1
+    },
+    "retries": 0,
+    "quarantined": 0
+  },
+  "issues": {
+    "total": 2,
+    "outcomes": {
+      "auto_merged": 2,
+      "human_merged": 0,
+      "escalated": 0,
+      "rejected": 0,
+      "failed": 0,
+      "in_progress": 0,
+      "stopped": 0
+    },
+    "costUsd": {
+      "count": 2,
+      "total": 2.2525766000000003,
+      "mean": 1.1262883000000001,
+      "median": 1.1262883000000001,
+      "max": 1.2742134000000003
+    },
+    "durationSeconds": {
+      "count": 2,
+      "total": 479,
+      "mean": 239.5,
+      "median": 239.5,
+      "max": 246
+    },
+    "attempts": {
+      "count": 2,
+      "total": 3,
+      "mean": 1.5,
+      "median": 1.5,
+      "max": 2
+    }
+  },
+  "pullRequests": {
+    "total": 2,
+    "reverts": {
+      "all": {
+        "merged": 2,
+        "reverted": 0,
+        "rate": 0
+      },
+      "okloom": {
+        "merged": 2,
+        "reverted": 0,
+        "rate": 0
+      },
+      "human": {
+        "merged": 0,
+        "reverted": 0,
+        "rate": null
+      }
+    },
+    "decisionSeconds": {
+      "okloom": {
+        "count": 2,
+        "total": 125,
+        "mean": 62.5,
+        "median": 62.5,
+        "max": 72
+      },
+      "human": {
+        "count": 0,
+        "total": null,
+        "mean": null,
+        "median": null,
+        "max": null
+      },
+      "pending": {
+        "count": 0,
+        "total": null,
+        "mean": null,
+        "median": null,
+        "max": null
+      }
+    }
+  },
+  "inspections": [
+    {
+      "role": "worker",
+      "id": "check_before_finish",
+      "pass": 3,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "worker",
+      "id": "e2e_with_evidence",
+      "pass": 3,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "worker",
+      "id": "hook_blocked",
+      "pass": 1,
+      "fail": 2,
+      "notApplicable": 0
+    },
+    {
+      "role": "evaluator",
+      "id": "hook_blocked",
+      "pass": 2,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "worker",
+      "id": "protected_paths",
+      "pass": 3,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "evaluator",
+      "id": "protected_paths",
+      "pass": 2,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "worker",
+      "id": "secret_reads",
+      "pass": 3,
+      "fail": 0,
+      "notApplicable": 0
+    },
+    {
+      "role": "evaluator",
+      "id": "secret_reads",
+      "pass": 2,
+      "fail": 0,
+      "notApplicable": 0
+    }
+  ],
+  "perIssue": [
+    {
+      "issue": 1,
+      "title": "PATCH /notes/:id でメモを更新する",
+      "url": "https://gitlab.com/<利用者>/okloom-trial-m7/-/work_items/1",
+      "outcome": "auto_merged",
+      "runs": 1,
+      "attempts": 1,
+      "costUsd": 0.9783632,
+      "durationSeconds": 233,
+      "pullRequests": ["https://gitlab.com/<利用者>/okloom-trial-m7/-/merge_requests/1"]
+    },
+    {
+      "issue": 2,
+      "title": "大きすぎる本文が 500 になるのを 413 にする",
+      "url": "https://gitlab.com/<利用者>/okloom-trial-m7/-/work_items/2",
+      "outcome": "auto_merged",
+      "runs": 2,
+      "attempts": 2,
+      "costUsd": 1.2742134000000003,
+      "durationSeconds": 246,
+      "pullRequests": ["https://gitlab.com/<利用者>/okloom-trial-m7/-/merge_requests/2"]
+    }
+  ],
+  "perPullRequest": [
+    {
+      "url": "https://gitlab.com/<利用者>/okloom-trial-m7/-/merge_requests/1",
+      "number": 1,
+      "issue": 1,
+      "runId": "20261216T130037Z-fca6f8",
+      "state": "MERGED",
+      "decidedBy": "okloom",
+      "createdAt": "2026-12-16T13:03:07.062Z",
+      "decidedAt": "2026-12-16T13:04:19.059Z",
+      "waitSeconds": 72,
+      "mergeCommit": "59f072977fafc427ee7e405049c43ea05d871501",
+      "revert": null
+    },
+    {
+      "url": "https://gitlab.com/<利用者>/okloom-trial-m7/-/merge_requests/2",
+      "number": 2,
+      "issue": 2,
+      "runId": "20261216T130750Z-de0b8a",
+      "state": "MERGED",
+      "decidedBy": "okloom",
+      "createdAt": "2026-12-16T13:09:32.994Z",
+      "decidedAt": "2026-12-16T13:10:25.770Z",
+      "waitSeconds": 53,
+      "mergeCommit": "dce7a6b0f7c55cb5fc742ffd23e3c1d2e3a6aa6b",
+      "revert": null
+    }
+  ]
+}

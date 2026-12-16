@@ -1,0 +1,5 @@
+check:
+  image: node:26
+  script:
+    - npm ci
+    - npm run check
