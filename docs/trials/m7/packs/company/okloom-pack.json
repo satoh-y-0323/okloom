@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "name": "company",
+  "release": "1.0.0",
+  "layer": "company",
+  "description": "試験用の会社のパック（M7 #239）。CI の定義を保護し、自作のチェックとスキルを配る",
+  "settings": {
+    "check": {
+      "commands": ["node <Okloom のチェックアウト>/packages/cli/dist/okloom.js rules check"]
+    },
+    "protectedPaths": [".gitlab-ci.yml"],
+    "approval": { "maxChangedFiles": 8, "maxChangedLines": 300 },
+    "maxFailures": 3
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "name": "department",
+  "release": "1.0.0",
+  "layer": "department",
+  "description": "試験用の部署のパック（M7 #239）。Issue 1 件あたりの費用と時間の上限を会社の既定より下げる",
+  "settings": {
+    "budget": { "maxCostUsd": 4, "maxMinutes": 45 }
+  }
+}
