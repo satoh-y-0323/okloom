@@ -21,6 +21,7 @@
  * 書くときはロックのファイル（`audit.lock`）で 1 つずつにする。同じ機械の中の複数のランナーで壊れないための
  * もので、ほかの機械から共有のディレクトリに書くことは想定しない（外に出すときは `okloom audit show --json`）。
  */
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -37,6 +38,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { type Forge, ForgeError, type PullRequestActivity } from "./forge.ts";
+import { nameStatusList } from "./gate.ts";
 import { createInvestigationRedactor } from "./investigation.ts";
 import { currentHost, currentProcessMark, judgeLiveness, parseProcessMark } from "./liveness.ts";
 import { isLocalPullRequestUrl } from "./local-forge.ts";
@@ -400,6 +402,8 @@ const KEEP_KEYS = new Set([
   "login",
   "runId",
   "manifestSha256",
+  "from",
+  "to",
 ]);
 
 /**
@@ -558,6 +562,39 @@ function activityOf(
   return traceActivity(read.trace, projectDir);
 }
 
+/**
+ * 試行のコミットで変わったファイル（パスと、追加・変更・削除）を git の差分から決定論で求める（decisions.md
+ * 「M7 #269」）。作業役がどのツール（Write・Edit・Bash のリダイレクト・スクリプト）で書いても埋まる。
+ * from は前の試行の終わりの HEAD（1 回目はベースのコミット）、to はこの試行の終わりの HEAD。試行の間に worktree を
+ * 戻さないので、前の試行の変更は入らない。名前の変更は削除と追加にする（承認判定の差分と同じ --no-renames）。
+ * パスはリポジトリのルートからの相対（プロジェクトの外の変更も落とさない）。コミットを読めなければ理由を残す
+ */
+export function commitChanges(
+  repoRoot: string,
+  from: string,
+  to: string,
+): { [key: string]: JsonValue } {
+  if (from === to) return { from, to, files: [], omitted: 0 };
+  const result = spawnSync("git", ["diff", "--name-status", "-z", "--no-renames", from, to], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (result.error !== undefined || result.status !== 0) {
+    const reason =
+      result.error?.message ?? (result.stderr || result.stdout || "").trim().split("\n")[0] ?? "";
+    return { from, to, unreadable: `git diff ${from}..${to} を読めません: ${reason}` };
+  }
+  const files = nameStatusList(result.stdout);
+  return {
+    from,
+    to,
+    files: files.slice(0, MAX_ITEMS).map((f) => ({ path: f.path, status: f.status })),
+    omitted: Math.max(0, files.length - MAX_ITEMS),
+  };
+}
+
 const within = (time: string, from: string, to: string): boolean => {
   const t = Date.parse(time);
   return t >= Date.parse(from) && t <= Date.parse(to);
@@ -619,7 +656,7 @@ const OKLOOM: AuditActor = { kind: "okloom" };
 type Candidate = { readonly key: string; readonly build: () => AuditEvent };
 
 /** 1 回の実行の記録から組み立てられる出来事（鍵だけを先に決め、中身は書くときだけ組み立てる） */
-export function runCandidates(loaded: LoadedRun): Candidate[] {
+export function runCandidates(loaded: LoadedRun, repoRoot: string): Candidate[] {
   const { run, dir } = loaded;
   const base = {
     runId: run.runId,
@@ -655,8 +692,10 @@ export function runCandidates(loaded: LoadedRun): Candidate[] {
   // 作業役と評価役はプロジェクトのディレクトリで動き、PreToolUse hook もそこからの相対パスで記録するので、
   // トレースと hook の記録のパスをどの OS でも同じ基準（プロジェクトのディレクトリ）で揃える
   const projectDir = run.projectDir === "." ? run.worktree : join(run.worktree, run.projectDir);
-  for (const attempt of run.attempts) {
+  for (const [index, attempt] of run.attempts.entries()) {
     const key = `run:${run.runId}:attempt:${attempt.attempt}`;
+    const from =
+      index === 0 ? run.base.commit : (run.attempts[index - 1]?.headCommit ?? run.base.commit);
     candidates.push({
       key,
       build: () => ({
@@ -676,6 +715,7 @@ export function runCandidates(loaded: LoadedRun): Candidate[] {
             reason: short(attempt.worker.reason),
             commit: attempt.headCommit,
             activity: activityOf(dir, attempt, "worker", projectDir),
+            changes: commitChanges(repoRoot, from, attempt.headCommit),
           },
           gate:
             attempt.gate === null
@@ -865,7 +905,7 @@ export function syncAudit(input: {
   const events: AuditEvent[] = [];
   for (const loaded of ordered) {
     if (loaded.run.eval !== null) continue;
-    for (const candidate of runCandidates(loaded)) {
+    for (const candidate of runCandidates(loaded, input.repoRoot)) {
       if (!keys.has(candidate.key)) events.push(candidate.build());
     }
   }
@@ -1142,6 +1182,23 @@ const str = (value: JsonValue | undefined): string =>
 
 const countOf = (value: JsonValue | undefined): number => (Array.isArray(value) ? value.length : 0);
 
+/** 試行のコミットで変わったファイルの要約。この項目を足す前（M7 #269 より前）の行は「記録なし」 */
+function changesText(value: JsonValue | undefined): string {
+  if (value === undefined || value === null || typeof value !== "object" || Array.isArray(value)) {
+    return "変えたファイル 記録なし";
+  }
+  const changes = value as { [key: string]: JsonValue };
+  if (typeof changes.unreadable === "string") return "変えたファイル 読めない";
+  const files = Array.isArray(changes.files) ? changes.files : [];
+  const count = (status: string): number =>
+    files.filter((f) => (f as { status?: JsonValue }).status === status).length;
+  const omitted = typeof changes.omitted === "number" ? changes.omitted : 0;
+  const total = files.length + omitted;
+  if (total === 0) return "変えたファイル 0";
+  const detail = `追加 ${count("added")}・変更 ${count("modified")}・削除 ${count("deleted")}${omitted > 0 ? `・ほか ${omitted}` : ""}`;
+  return `変えたファイル ${total}（${detail}）`;
+}
+
 /** 出来事の要約（1 行） */
 export function summaryOf(event: AuditEvent): string {
   const d = event.data;
@@ -1157,7 +1214,7 @@ export function summaryOf(event: AuditEvent): string {
       const evaluator = d.evaluator as { status?: string } | null;
       return [
         `試行 ${str(d.attempt)}: ${str(d.outcome)}`,
-        `作業役 読む ${countOf(activity.reads)}・書く ${countOf(activity.writes)}・コマンド ${countOf(activity.commands)}`,
+        `作業役 読む ${countOf(activity.reads)}・書く ${countOf(activity.writes)}・コマンド ${countOf(activity.commands)}・${changesText(worker.changes)}`,
         `hook ${countOf(d.hooks)}`,
         `ゲート ${gate === null ? "なし" : gate.ok === true ? "合格" : `不合格（${gate.kind ?? ""}）`}`,
         `評価役 ${evaluator === null ? "なし" : (evaluator.status ?? "")}`,

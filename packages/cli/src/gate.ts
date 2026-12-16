@@ -475,7 +475,7 @@ function numstatMap(
  * `git diff --name-status -z --no-renames` の出力を、パスと変更の種類にする。A は追加、D は削除、
  * それ以外（M・T）は書き換え
  */
-function nameStatusList(
+export function nameStatusList(
   text: string,
 ): { readonly status: E2eTestChange["status"]; readonly path: string }[] {
   const items = nulList(text);
