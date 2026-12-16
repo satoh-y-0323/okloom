@@ -71,12 +71,16 @@ E2E のビルドは、アプリの同期の上限（`SYNC_TIMEOUT_SECONDS`、既
 | `e2e-results/<OS>/junit.xml` | フローの結果（JUnit XML） |
 | `e2e-results/<OS>/maestro/` | フローが撮ったスクリーンショット（PNG）と、Maestro の操作の記録（`debug/`） |
 | `e2e-results/<OS>/server-state.json` | 終わったときの同期のサーバーの状態 |
-| `e2e-results/android/device.log` | エミュレーターの起動の出力 |
+| `e2e-results/android/device.log` | エミュレーターの起動の出力とカーネルの出力（`-show-kernel`） |
 | `e2e-results/android/logcat.txt` | 起動しきってから止めるまでの端末のログ（落ちたときの原因を調べる） |
+| `e2e-results/android/emulator-logcat.txt` | 起動から止めるまでの端末のログ。エミュレーターが adb を通さずに書くので、adb のつながりが切れても残る |
+| `e2e-results/android/host-load.txt` | 手元の機械の負荷を 1 秒ごと（Linux は `vmstat`、macOS は `vm_stat`） |
 | `e2e-results/android/device-stderr.log` | エミュレーターの標準エラー |
 | `e2e-results/<OS>/maestro-output.txt` | Maestro の出力 |
 | `e2e-results/android/diagnosis.txt` | 落ちたときだけ。エミュレーターのプロセスが動いていたか・`adb devices -l`・各ログの末尾（同じ内容を標準エラーにも出す） |
 | `e2e-results/<OS>/driver-startup-timeout.txt` | Maestro のドライバーの準備が上限（`MAESTRO_DRIVER_STARTUP_TIMEOUT`、既定 600000 ミリ秒）に当たって止まったときだけ。上限と経った時間 |
+
+環境変数 `OKLOOM_MOBILE_E2E_KEEP` にディレクトリを渡すと、終わったときに証拠と adb のサーバーのログを、その下の 1 回ごとのディレクトリ（`<OS>-<時刻>-<プロセス ID>-<pass か fail>`）に写します。一時的な場所で動かす検証ゲートと init の E2E の記録を CI に残すためのものです（ルートの `docs/decisions.md`「M7 #259」）。
 
 Okloom の設定（`.okloom/config.json`）は、E2E を `e2e.platforms` に OS ごとに書きます。検証ゲートはこの機械で動かせる OS だけを動かし、動かせない OS（Windows と Linux の iOS など）は「未確認」として記録して、合格しても PR を人に回します。
 
