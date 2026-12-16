@@ -71,15 +71,21 @@ export type MergeTiming = {
   readonly pollMs: number;
   /** 順番待ちと、取り込みからマージまで（CI を待つ時間を含む）の、それぞれの上限 */
   readonly timeoutMs: number;
+  /**
+   * 既定のブランチに自動マージした後、置き場所が PR の `Closes` で Issue を閉じるのを待つ上限（安全のための上限。
+   * GitLab は閉じる処理を後でする。decisions.md「M7 #266」）
+   */
+  readonly issueCloseTimeoutMs: number;
 };
 
 export const DEFAULT_MERGE_TIMING: MergeTiming = {
   pollMs: 15_000,
   timeoutMs: 60 * 60 * 1000,
+  issueCloseTimeoutMs: 5 * 60 * 1000,
 };
 
 /**
- * 環境変数 OKLOOM_MERGE_POLL_MS・OKLOOM_MERGE_TIMEOUT_MS で変える。不正なら例外。CI を待つかは時間ではなく
+ * 環境変数 OKLOOM_MERGE_POLL_MS・OKLOOM_MERGE_TIMEOUT_MS・OKLOOM_ISSUE_CLOSE_TIMEOUT_MS で変える。不正なら例外。CI を待つかは時間ではなく
  * 状態で決める（ci-expectation.ts。decisions.md「M7 #244」）ので、チェックが現れるのを待つ時間はない
  */
 export function mergeTimingFromEnv(env: NodeJS.ProcessEnv): MergeTiming {
@@ -95,6 +101,10 @@ export function mergeTimingFromEnv(env: NodeJS.ProcessEnv): MergeTiming {
   return {
     pollMs: read("OKLOOM_MERGE_POLL_MS", DEFAULT_MERGE_TIMING.pollMs),
     timeoutMs: read("OKLOOM_MERGE_TIMEOUT_MS", DEFAULT_MERGE_TIMING.timeoutMs),
+    issueCloseTimeoutMs: read(
+      "OKLOOM_ISSUE_CLOSE_TIMEOUT_MS",
+      DEFAULT_MERGE_TIMING.issueCloseTimeoutMs,
+    ),
   };
 }
 
