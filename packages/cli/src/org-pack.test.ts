@@ -1,0 +1,397 @@
+/**
+ * 組織パック（docs/decisions.md「M7 #236」）の重ね方の単体テスト。重ね方と読み方の正本は config.ts、
+ * コマンドとスキルのプラグインの組み立ては pack.ts
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+import {
+  ConfigError,
+  DEFAULT_SECRET_PATHS,
+  isProtectedPath,
+  matchSecretPath,
+  mergePackLayers,
+  PACK_MERGE_RULES,
+  PROJECT_LAYER,
+  packNameProblem,
+  readResolvedConfigAtRef,
+  resolveConfigText,
+  validateConfig,
+  validatePack,
+} from "./config.ts";
+import { buildPackSkillsPlugin, packContentProblems, withoutCredentials } from "./pack.ts";
+
+const workDir = mkdtempSync(join(tmpdir(), "okloom-org-pack-"));
+after(() => rmSync(workDir, { recursive: true, force: true }));
+
+const project = {
+  version: 1,
+  check: { commands: ["npm test"] },
+  e2e: { commands: ["npm run e2e"], evidence: ["e2e-results/"] },
+  issueLabels: ["okloom"],
+};
+
+const pack = (name: string, settings: Record<string, unknown>, extra = {}) => ({
+  version: 1,
+  name,
+  ...extra,
+  settings,
+});
+
+/** パックの置き場所を中身にしたファイルの読み取り */
+function reader(packs: Record<string, unknown>): (path: string) => string | null {
+  return (path) => {
+    const match = /^\.okloom\/packs\/([^/]+)\/okloom-pack\.json$/.exec(path);
+    const value = match === null ? undefined : packs[match[1] as string];
+    return value === undefined ? null : JSON.stringify(value);
+  };
+}
+
+function resolve(config: Record<string, unknown>, packs: Record<string, unknown>) {
+  return resolveConfigText(JSON.stringify(config), "config.json", reader(packs));
+}
+
+test("パックの名前は英小文字・数字・-・_ で、project は使えない", () => {
+  assert.equal(packNameProblem("acme-sales_1"), undefined);
+  assert.notEqual(packNameProblem("Acme"), undefined);
+  assert.notEqual(packNameProblem("../acme"), undefined);
+  assert.notEqual(packNameProblem(PROJECT_LAYER), undefined);
+});
+
+test("validatePack：形・名前・settings を設定と同じ規則で確かめる", () => {
+  const ok = validatePack(
+    pack("acme", { protectedPaths: ["contracts/"] }, { release: "1.0.0", layer: "company" }),
+    "acme",
+  );
+  assert.ok(ok.ok);
+  assert.equal(ok.pack.release, "1.0.0");
+  assert.equal(ok.pack.layer, "company");
+
+  const bad = validatePack(
+    {
+      version: 2,
+      name: "acme",
+      color: "red",
+      settings: { packs: ["x"], version: 1, approval: { maxChangedFiles: 0, maxChangedLines: 5 } },
+    },
+    "other",
+  );
+  assert.ok(!bad.ok);
+  assert.deepEqual(bad.problems, [
+    "color: 知らない項目です（書き間違いでないか確かめてください）",
+    "version: 1 にしてください（いまの値: 2）",
+    "name: acme: 置き場所のディレクトリの名前（other）と同じにしてください",
+    "settings.version: パックには書けません（プロジェクトの設定だけが決めます）",
+    "settings.packs: パックには書けません（プロジェクトの設定だけが決めます）",
+    "settings.approval.maxChangedFiles: 1 以上の整数にしてください（いまの値: 0）",
+  ]);
+
+  // 伏せる形だけを足すパック（情報源はプロジェクトが書く）
+  assert.ok(
+    validatePack(pack("acme", { investigation: { redact: [{ name: "emp", pattern: "E-\\d+" }] } }))
+      .ok,
+  );
+});
+
+test("重ね方の一覧は、設定の項目をすべて扱う", () => {
+  const valid = validateConfig(project);
+  assert.ok(valid.ok);
+  for (const key of Object.keys(valid.config)) {
+    if (key === "check") continue;
+    assert.ok(
+      Object.keys(PACK_MERGE_RULES).some((rule) => rule === key || rule.startsWith(`${key}.`)),
+      `${key} の重ね方がありません`,
+    );
+  }
+});
+
+test("安全に関わる項目は、下の層で緩められない", () => {
+  const resolved = resolve(
+    {
+      ...project,
+      packs: ["acme", "acme-sales"],
+      protectedPaths: [],
+      approval: { maxChangedFiles: 100, maxChangedLines: 1000, escalateLabels: ["p-label"] },
+      modes: { preToolUseHook: "off", check: "observe" },
+      profile: "agile",
+      budget: { maxCostUsd: 50 },
+      maxFailures: 9,
+      production: { deny: ["deploy-project"] },
+    },
+    {
+      acme: pack("acme", {
+        protectedPaths: ["contracts/"],
+        approval: { maxChangedFiles: 5, maxChangedLines: 200, escalatePaths: ["billing/"] },
+        modes: { preToolUseHook: "enforce" },
+        profile: "waterfall",
+        budget: { maxCostUsd: 3 },
+        production: { deny: ["kubectl apply"] },
+      }),
+      "acme-sales": pack("acme-sales", {
+        protectedPaths: ["contracts/", "pricing/"],
+        approval: { maxChangedFiles: 20, maxChangedLines: 100, escalateLabels: ["sales"] },
+        maxFailures: 2,
+      }),
+    },
+  );
+  const { config } = resolved;
+  assert.deepEqual(config.packs, ["acme", "acme-sales"]);
+  assert.ok(isProtectedPath(config, "contracts/terms.md"));
+  assert.ok(isProtectedPath(config, "pricing/table.csv"));
+  assert.deepEqual(config.approval, {
+    maxChangedFiles: 5,
+    maxChangedLines: 100,
+    escalatePaths: ["billing/"],
+    escalateLabels: ["sales", "p-label"],
+  });
+  assert.equal(config.modes.preToolUseHook, "enforce");
+  assert.equal(config.modes.check, "observe", "パックが書かないモードはプロジェクトが決める");
+  assert.equal(config.profile, "waterfall");
+  assert.equal(config.budget.maxCostUsd, 3);
+  assert.equal(config.maxFailures, 2);
+  assert.deepEqual(config.production.deny, ["kubectl apply", "deploy-project"]);
+  // 出どころ
+  const from = (key: string, value?: unknown) =>
+    resolved.origins.find(
+      (o) =>
+        o.key === key && (value === undefined || JSON.stringify(o.value) === JSON.stringify(value)),
+    );
+  assert.deepEqual(from("protectedPaths", "contracts/")?.layers, ["acme", "acme-sales"]);
+  assert.deepEqual(from("approval.maxChangedFiles")?.layers, ["acme"]);
+  assert.deepEqual(from("approval.maxChangedLines")?.layers, ["acme-sales"]);
+  assert.deepEqual(from("modes.preToolUseHook")?.layers, ["acme"]);
+  assert.equal(from("modes.preToolUseHook")?.rule, "strongest");
+  assert.deepEqual(from("issueLabels")?.layers, [PROJECT_LAYER]);
+});
+
+test("秘密らしいファイル：下の層の allow で、上の層の add と既定を打ち消せない", () => {
+  const resolved = resolve(
+    { ...project, packs: ["acme"], secrets: { allow: ["db.secret", ".npmrc", "keep.txt"] } },
+    { acme: pack("acme", { secrets: { add: ["*.secret"], allow: ["public.secret"] } }) },
+  );
+  const { secrets } = resolved.config;
+  assert.equal(secrets.upper?.length, 1);
+  assert.equal(matchSecretPath(secrets, "config/db.secret"), "*.secret");
+  assert.equal(matchSecretPath(secrets, ".npmrc"), ".npmrc", "パックの層は既定も含めて判定する");
+  assert.equal(matchSecretPath(secrets, "public.secret"), null, "パック自身の allow は効く");
+  assert.equal(matchSecretPath(secrets, "keep.txt"), null);
+
+  // secrets を書かないパックは層の判定を足さず、プロジェクトがこれまでどおり決める
+  const free = resolve(
+    { ...project, packs: ["acme"], secrets: { allow: [".npmrc"] } },
+    { acme: pack("acme", { protectedPaths: ["x/"] }) },
+  );
+  assert.equal(free.config.secrets.upper, undefined);
+  assert.equal(matchSecretPath(free.config.secrets, ".npmrc"), null);
+  assert.ok(DEFAULT_SECRET_PATHS.includes(".npmrc"));
+});
+
+test("上書きする項目は下の層が、足す項目は上の層が先", () => {
+  const resolved = resolve(
+    { ...project, packs: ["acme"], setup: ["npm ci"] },
+    {
+      acme: pack("acme", {
+        setup: ["make setup"],
+        issueLabels: ["acme-okloom"],
+        check: { commands: ["okloom rules check", "npm test"] },
+        effort: { worker: "high" },
+      }),
+    },
+  );
+  assert.deepEqual(resolved.config.setup, ["npm ci"]);
+  assert.deepEqual(resolved.config.issueLabels, ["okloom"]);
+  assert.deepEqual(resolved.config.check.commands, ["okloom rules check", "npm test"]);
+  assert.equal(resolved.config.effort.worker, "high", "プロジェクトが書かなければパックのもの");
+});
+
+test("調査キット：情報源はつなぎ、伏せる形は合わせ、情報源がなければ集めない", () => {
+  const redact = { name: "emp", pattern: "E-\\d+" };
+  const withSources = resolve(
+    {
+      ...project,
+      packs: ["acme"],
+      investigation: { sources: [{ id: "app", file: "/var/log/app.log" }] },
+    },
+    { acme: pack("acme", { investigation: { redact: [redact], maxTotalBytes: 1024 } }) },
+  );
+  assert.deepEqual(withSources.config.investigation?.redact, [redact]);
+  assert.equal(withSources.config.investigation?.maxTotalBytes, 1024);
+  assert.equal(withSources.config.investigation?.sources.length, 1);
+
+  const none = resolve(
+    { ...project, packs: ["acme"] },
+    { acme: pack("acme", { investigation: { redact: [redact] } }) },
+  );
+  assert.equal(none.config.investigation, null);
+  assert.ok(!none.origins.some((o) => o.key.startsWith("investigation.")));
+});
+
+test("e2e.tests が上の層の保護されたパスと重なれば誤り", () => {
+  assert.throws(
+    () =>
+      resolve(
+        { ...project, packs: ["acme"], e2e: { ...project.e2e, tests: ["contracts/e2e/"] } },
+        { acme: pack("acme", { protectedPaths: ["contracts/"] }) },
+      ),
+    (error: unknown) =>
+      error instanceof ConfigError &&
+      error.problems.some((p) =>
+        p.includes("e2e.tests[0]: contracts/e2e/: 組織パック acme の保護されたパス（contracts/）"),
+      ),
+  );
+});
+
+test("パックがない・形が違う・名前が違うときは設定の誤り", () => {
+  const problems = (config: Record<string, unknown>, packs: Record<string, unknown>) => {
+    try {
+      resolve(config, packs);
+    } catch (error) {
+      assert.ok(error instanceof ConfigError);
+      return error.problems;
+    }
+    assert.fail("誤りになりません");
+  };
+  assert.deepEqual(problems({ ...project, packs: ["acme"] }, {}), [
+    "packs: acme: .okloom/packs/acme/okloom-pack.json がありません（okloom pack add で写してください）",
+  ]);
+  assert.deepEqual(problems({ ...project, packs: ["acme"] }, { acme: pack("other", {}) }), [
+    ".okloom/packs/acme/okloom-pack.json: name: other: 置き場所のディレクトリの名前（acme）と同じにしてください",
+  ]);
+  assert.match(
+    problems({ ...project, packs: ["acme", "acme"] }, { acme: pack("acme", {}) }).join("\n"),
+    /packs\[1\]: acme: 同じ名前が 2 回あります/,
+  );
+  assert.match(
+    problems({ ...project, packs: ["../x"] }, {}).join("\n"),
+    /packs\[0\]: \.\.\/x: 英小文字/,
+  );
+});
+
+test("mergePackLayers：プロジェクトの値の形が違えば、検証で誤りが出るようにそのまま残す", () => {
+  const merged = mergePackLayers([{ name: "acme", settings: { protectedPaths: ["a/"] } }], {
+    ...project,
+    protectedPaths: "b/",
+    approval: 3,
+    unknownKey: true,
+  });
+  assert.equal(merged.value.protectedPaths, "b/");
+  assert.equal(merged.value.approval, 3);
+  assert.equal(merged.value.unknownKey, true);
+});
+
+function git(args: readonly string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+function write(root: string, files: Record<string, string>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+}
+
+const skill = (name: string, body: string) =>
+  `---\nname: ${name}\ndescription: ${name} の説明\n---\n\n${body}\n`;
+
+test("readResolvedConfigAtRef と buildPackSkillsPlugin：ベースのコミットのパックを読み、スキルは下の層が上書きする", () => {
+  const repo = join(workDir, "repo");
+  mkdirSync(repo, { recursive: true });
+  git(["init", "--quiet", "--initial-branch=main"], repo);
+  git(["config", "user.name", "okloom-test"], repo);
+  git(["config", "user.email", "okloom-test@example.invalid"], repo);
+  write(repo, {
+    "app/.okloom/config.json": JSON.stringify({ ...project, packs: ["acme", "acme-sales"] }),
+    ".okloom/packs/acme/okloom-pack.json": JSON.stringify(
+      pack("acme", { protectedPaths: ["contracts/"] }),
+    ),
+    ".okloom/packs/acme/skills/coding-rules/SKILL.md": skill("coding-rules", "会社の規約"),
+    ".okloom/packs/acme/skills/checklist/SKILL.md": skill("checklist", "会社のチェックリスト"),
+    ".okloom/packs/acme/skills/glossary/SKILL.md": skill("glossary", "会社の用語集"),
+    ".okloom/packs/acme-sales/okloom-pack.json": JSON.stringify(pack("acme-sales", {})),
+    ".okloom/packs/acme-sales/skills/checklist/SKILL.md": skill(
+      "checklist",
+      "部署のチェックリスト",
+    ),
+    ".okloom/packs/acme-sales/skills/checklist/refs/incident.md": "障害 #12\n",
+    "app/.claude/skills/glossary/SKILL.md": skill("glossary", "プロジェクトの用語集"),
+  });
+  git(["add", "-A"], repo);
+  git(["commit", "--quiet", "-m", "init"], repo);
+  const base = git(["rev-parse", "HEAD"], repo);
+  // コミットの後に作業ツリーで変えても、ベースのコミットのものを読む
+  write(repo, { ".okloom/packs/acme/okloom-pack.json": JSON.stringify(pack("acme", {})) });
+
+  const resolved = readResolvedConfigAtRef({ repoDir: repo, ref: base, projectDir: "app" });
+  assert.ok(isProtectedPath(resolved.config, "contracts/a.md"));
+  assert.deepEqual(
+    resolved.packs.map((p) => p.name),
+    ["acme", "acme-sales"],
+  );
+
+  const out = join(workDir, "plugin");
+  const built = buildPackSkillsPlugin({
+    repoDir: join(repo, "app"),
+    ref: base,
+    projectDir: "app",
+    packs: resolved.config.packs,
+    outDir: out,
+  });
+  assert.deepEqual(built?.skills, ["checklist", "coding-rules"]);
+  assert.match(readFileSync(join(out, "skills", "checklist", "SKILL.md"), "utf8"), /部署の/);
+  assert.equal(
+    readFileSync(join(out, "skills", "checklist", "refs", "incident.md"), "utf8"),
+    "障害 #12\n",
+  );
+  assert.match(readFileSync(join(out, "skills", "coding-rules", "SKILL.md"), "utf8"), /会社の規約/);
+  assert.ok(!existsSync(join(out, "skills", "glossary")), "プロジェクトに同じ名前があれば渡さない");
+  assert.ok(existsSync(join(out, ".claude-plugin", "plugin.json")));
+  assert.equal(
+    buildPackSkillsPlugin({ repoDir: repo, ref: base, projectDir: "app", packs: [], outDir: out }),
+    null,
+  );
+});
+
+test("packContentProblems：パックのリポジトリの中身を確かめる", () => {
+  const files = (entries: Record<string, string>) =>
+    new Map(Object.entries(entries).map(([k, v]) => [k, Buffer.from(v)]));
+  const ok = packContentProblems(
+    files({
+      "okloom-pack.json": JSON.stringify(pack("acme", {})),
+      "rule-checks.json": JSON.stringify({ version: 1, source: "rules.md", checks: [] }),
+      "skills/rules/SKILL.md": skill("rules", "x"),
+    }),
+  );
+  assert.deepEqual(ok.problems, []);
+  assert.equal(ok.pack?.name, "acme");
+  const bad = packContentProblems(
+    files({
+      "rule-checks.json": "{}",
+      "skills/rules/SKILL.md": skill("other", "x"),
+      "skills/Bad/SKILL.md": "x",
+      "skills/empty/notes.md": "x",
+    }),
+  );
+  assert.equal(bad.pack, null);
+  assert.match(bad.problems.join("\n"), /okloom-pack\.json がありません/);
+  assert.match(bad.problems.join("\n"), /rule-checks\.json: /);
+  assert.match(bad.problems.join("\n"), /skills\/rules\/SKILL\.md: /);
+  assert.match(bad.problems.join("\n"), /skills\/Bad: スキルの名前/);
+  assert.match(bad.problems.join("\n"), /skills\/empty\/SKILL\.md がありません/);
+});
+
+test("withoutCredentials：URL の利用者名とパスワードを落とす", () => {
+  assert.equal(
+    withoutCredentials("https://user:token@example.com/acme/pack.git"),
+    "https://example.com/acme/pack.git",
+  );
+  assert.equal(
+    withoutCredentials("git@example.com:acme/pack.git"),
+    "git@example.com:acme/pack.git",
+  );
+  assert.equal(withoutCredentials("/tmp/pack"), "/tmp/pack");
+});

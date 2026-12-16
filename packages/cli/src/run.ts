@@ -49,7 +49,7 @@ import {
   formatExceededHeadline,
   launchLimits,
 } from "./budget.ts";
-import { runClaude } from "./claude.ts";
+import { pluginDirsWith, runClaude } from "./claude.ts";
 import { cleanRun } from "./clean.ts";
 import type { Output } from "./cli.ts";
 import {
@@ -131,6 +131,7 @@ import { autoMerge, type MergeTiming, mergeTimingFromEnv, summarizeGate } from "
 import { describedE2eCommands } from "./mobile-platforms.ts";
 import { openForge } from "./open-forge.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
+import { buildPackSkillsPlugin, PACK_SKILLS_PLUGIN } from "./pack.ts";
 import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
 import {
   consecutiveEnvironmentFailures,
@@ -1451,6 +1452,21 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     output.stdout(`緊急停止の合図があったので、${CHECKPOINT_LABELS[checkpoint]}で止めます\n`);
     return context.stop.stopped(stop);
   };
+  // 組織パックのスキルを、作業役と評価役に 1 つのプラグインとして渡す（docs/decisions.md「M7 #236」）
+  const packSkills =
+    config.packs.length === 0
+      ? null
+      : buildPackSkillsPlugin({
+          repoDir: worktree,
+          ref: baseCommit,
+          projectDir,
+          packs: config.packs,
+          outDir: join(runDir, PACK_SKILLS_PLUGIN),
+        });
+  if (packSkills !== null) {
+    output.stdout(`組織パックのスキルを渡します: ${packSkills.skills.join("、")}\n`);
+  }
+  const pluginDirs = pluginDirsWith(packSkills === null ? [] : [packSkills.dir], env);
   const beforeSetup = stopIfSignaled("setup");
   if (beforeSetup !== undefined) return beforeSetup;
   // 作業役を起動する前に、設定の setup で依存を入れる。落ちたら作業役を起動せず、試行も使わずに環境の失敗として
@@ -1521,6 +1537,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       jsonSchema: WORKER_OUTPUT_SCHEMA,
       permissionMode: "acceptEdits",
       ...(investigation === null ? {} : { addDirs: [investigation.dir] }),
+      ...(pluginDirs === undefined ? {} : { pluginDirs }),
       env: {
         ...env,
         OKLOOM_RUN_ID: runId,
@@ -1756,6 +1773,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
           maxBudgetUsd: evaluatorLimits.maxBudgetUsd,
           ...effortOption(context.strategy.evaluator),
           budget: formatBudgetSection(evaluatorBudget, evaluatorLimits),
+          ...(pluginDirs === undefined ? {} : { pluginDirs }),
         });
         reportSweep(output, attempt, "評価役", evaluation.leftoverProcesses);
         budget.add(evaluation.costUsd);

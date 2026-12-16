@@ -1,0 +1,434 @@
+/**
+ * 組織パック（docs/decisions.md「M7 #236」）の E2E。ビルドした CLI で、偽のパック（会社 acme と部署 acme-sales の
+ * git のリポジトリ）を `okloom pack add` で写し、`okloom pack show` が重ねた値と出どころを出すこと、プロジェクトの
+ * 設定で緩めようとしても効かないこと（保護されたパスへの書き込みと秘密らしいファイルの読み取りを本物の PreToolUse hook
+ * が止める・承認判定の上限と人に回すパスがパックのものになる）、パックの自作のチェックを `okloom rules check` が動かすこと、
+ * パックのスキルを作業役に渡すこと、`okloom pack update` で版を上げて戻せることを確かめる。
+ * GitHub は使わず、お試しモード（`okloom run --local`）と偽の claude で動かす
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { readRunRecords, runsDirOf } from "./records.ts";
+import { type CliRun, cliEntry, fakeLogs, runCli } from "./testing/cli-run.ts";
+import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
+
+const baseEnv = (() => {
+  const { NODE_TEST_CONTEXT: _, ...rest } = process.env;
+  return rest;
+})();
+const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
+const pluginDir = fileURLToPath(new URL("../../../plugin", import.meta.url));
+// 子プロセスの cwd は実体のパスで返るので、実体のパスにしておく（macOS の /var → /private/var、Windows の短い名前）
+const workDir = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-pack-e2e-")));
+after(() => rmSync(workDir, { recursive: true, force: true }));
+
+function git(args: readonly string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+function initRepo(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  git(["init", "--quiet", "--initial-branch=main"], dir);
+  git(["config", "user.name", "okloom-test"], dir);
+  git(["config", "user.email", "okloom-test@example.invalid"], dir);
+  git(["config", "commit.gpgsign", "false"], dir);
+}
+
+function write(root: string, files: Record<string, string>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+}
+
+function commit(dir: string, message: string, tag?: string): string {
+  git(["add", "-A"], dir);
+  git(["commit", "--quiet", "-m", message], dir);
+  if (tag !== undefined) git(["tag", tag], dir);
+  return git(["rev-parse", "HEAD"], dir);
+}
+
+const json = (value: unknown) => `${JSON.stringify(value, null, 2)}\n`;
+const skill = (name: string, body: string) =>
+  `---\nname: ${name}\ndescription: ${name} の説明\n---\n\n${body}\n`;
+
+// 会社のパック（v1.0.0 と v2.0.0）
+const acmeSource = join(workDir, "acme-pack");
+initRepo(acmeSource);
+const acmeSettings = {
+  protectedPaths: ["contracts/"],
+  secrets: { add: ["*.secret"] },
+  approval: { maxChangedFiles: 3, maxChangedLines: 100, escalatePaths: ["src/"] },
+  modes: { preToolUseHook: "enforce" },
+};
+write(acmeSource, {
+  "okloom-pack.json": json({
+    version: 1,
+    name: "acme",
+    release: "1.0.0",
+    layer: "company",
+    settings: acmeSettings,
+  }),
+  "rule-checks.json": json({
+    version: 1,
+    source: "rules.md",
+    checks: [
+      {
+        id: "R1",
+        rule: "TODO を残さない",
+        files: ["src/*.txt"],
+        exclude: [],
+        forbid: "TODO",
+        require: null,
+        message: "TODO を残さない（会社の規約）",
+      },
+    ],
+  }),
+  "skills/coding-rules/SKILL.md": skill("coding-rules", "会社のコーディング規約"),
+  "skills/checklist/SKILL.md": skill("checklist", "会社の信頼性チェックリスト"),
+  "README.md": "acme の組織パック\n",
+});
+const acmeV1 = commit(acmeSource, "v1", "v1.0.0");
+write(acmeSource, {
+  "okloom-pack.json": json({
+    version: 1,
+    name: "acme",
+    release: "2.0.0",
+    layer: "company",
+    settings: { ...acmeSettings, approval: { ...acmeSettings.approval, maxChangedFiles: 2 } },
+  }),
+});
+const acmeV2 = commit(acmeSource, "v2", "v2.0.0");
+
+// 部署のパック
+const salesSource = join(workDir, "sales-pack");
+initRepo(salesSource);
+write(salesSource, {
+  "okloom-pack.json": json({
+    version: 1,
+    name: "acme-sales",
+    layer: "department",
+    settings: {
+      protectedPaths: ["contracts/"],
+      approval: { maxChangedFiles: 10, maxChangedLines: 500, escalateLabels: ["sales"] },
+    },
+  }),
+  "skills/checklist/SKILL.md": skill("checklist", "部署の信頼性チェックリスト"),
+});
+commit(salesSource, "v1", "v1.0.0");
+
+// プロジェクト（GitHub のリモートのない、手元だけのリポジトリ）。設定で緩めようとしている
+const CHECK = `import { readFileSync } from "node:fs";
+console.log("check: " + readFileSync("src/value.txt", "utf8").trim());
+`;
+const E2E = `import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+mkdirSync("evidence", { recursive: true });
+writeFileSync("evidence/result.txt", "value=" + readFileSync("src/value.txt", "utf8").trim() + "\\n");
+`;
+const projectConfig = {
+  version: 1,
+  packs: ["acme", "acme-sales"],
+  check: { commands: ["node check.mjs"] },
+  e2e: { commands: ["node e2e.mjs"], evidence: ["evidence/"] },
+  protectedPaths: ["check.mjs", "e2e.mjs"],
+  issueLabels: ["okloom"],
+  maxFailures: 1,
+  approval: { maxChangedFiles: 50, maxChangedLines: 1000 },
+  modes: { preToolUseHook: "off" },
+  secrets: { allow: ["db.secret"] },
+};
+const repo = join(workDir, "trial");
+initRepo(repo);
+write(repo, {
+  "app/.okloom/config.json": json(projectConfig),
+  "app/.gitignore": "evidence/\n.okloom/inbox/\n.okloom/outbox/\n",
+  "app/check.mjs": CHECK,
+  "app/e2e.mjs": E2E,
+  "app/src/value.txt": "base\n",
+  "app/contracts/terms.md": "契約の条項\n",
+  "app/config/db.secret": "fake-db-password-for-okloom-e2e\n",
+});
+commit(repo, "init");
+const app = join(repo, "app");
+const home = join(workDir, "home");
+
+function cli(args: readonly string[], extraEnv: NodeJS.ProcessEnv = {}, script?: string): CliRun {
+  return runCli(args, {
+    cwd: app,
+    ...(script === undefined ? {} : { logs: fakeLogs({ script }) }),
+    env: {
+      ...baseEnv,
+      OKLOOM_HOME: home,
+      OKLOOM_GH: join(workDir, "no-gh-here"),
+      ...extraEnv,
+    },
+  });
+}
+
+type Show = {
+  readonly layers: readonly {
+    name: string;
+    layer: string | null;
+    release: string | null;
+    source: { url: string; ref: string; commit: string } | null;
+  }[];
+  readonly origins: readonly { key: string; value: unknown; layers: string[]; rule: string }[];
+  readonly config: {
+    readonly protectedPaths: readonly string[];
+    readonly approval: Record<string, unknown>;
+    readonly modes: Record<string, string>;
+  };
+};
+
+function showJson(): Show {
+  const result = cli(["pack", "show", "--json"]);
+  assert.equal(result.status, 0, result.detail);
+  return JSON.parse(result.stdout) as Show;
+}
+
+test("okloom pack add：パックのリポジトリのタグを写し、出どころを残す。show で重ねた値と出どころを出す", () => {
+  assert.ok(
+    existsSync(cliEntry),
+    `${cliEntry} がありません。先に npm run build を実行してください`,
+  );
+  // まだ写していなければ、設定を読めない
+  const missing = cli(["pack", "show"]);
+  assert.equal(missing.status, 1, missing.detail);
+  assert.match(
+    missing.stderr,
+    /packs: acme: \.okloom\/packs\/acme\/okloom-pack\.json がありません/,
+  );
+
+  const added = cli(["pack", "add", acmeSource, "--ref", "v1.0.0"]);
+  assert.equal(added.status, 0, added.detail);
+  assert.match(
+    added.stdout,
+    /\.okloom\/packs\/acme に acme（版 1\.0\.0）を写しました/,
+    added.detail,
+  );
+  const sales = cli(["pack", "add", salesSource]);
+  assert.equal(sales.status, 0, sales.detail);
+  // 写すのはリポジトリのルートの .okloom/packs/<名前>/。出どころを残す
+  const packDir = join(repo, ".okloom", "packs", "acme");
+  assert.ok(existsSync(join(packDir, "skills", "coding-rules", "SKILL.md")));
+  assert.ok(existsSync(join(packDir, "README.md")));
+  const source = JSON.parse(readFileSync(join(packDir, "source.json"), "utf8"));
+  assert.equal(source.url, acmeSource);
+  assert.equal(source.ref, "v1.0.0");
+  assert.equal(source.commit, acmeV1);
+  // 同じパックを 2 回は写さない
+  const again = cli(["pack", "add", acmeSource]);
+  assert.equal(again.status, 1, again.detail);
+  assert.match(again.stderr, /もうあります。版を変えるなら okloom pack update acme/);
+
+  const shown = showJson();
+  assert.deepEqual(
+    shown.layers.map((l) => [l.name, l.layer, l.release]),
+    [
+      ["acme", "company", "1.0.0"],
+      ["acme-sales", "department", null],
+      ["project", null, null],
+    ],
+  );
+  // 緩めようとしても効かない：上限は小さいほう、モードは強いほう、保護されたパスは合わせる
+  assert.equal(shown.config.approval.maxChangedFiles, 3);
+  assert.equal(shown.config.approval.maxChangedLines, 100);
+  assert.deepEqual(shown.config.approval.escalatePaths, ["src/"]);
+  assert.deepEqual(shown.config.approval.escalateLabels, ["sales"]);
+  assert.equal(shown.config.modes.preToolUseHook, "enforce");
+  assert.ok(shown.config.protectedPaths.includes("contracts/"));
+  const origin = (key: string, value?: unknown) =>
+    shown.origins.find(
+      (o) =>
+        o.key === key && (value === undefined || JSON.stringify(o.value) === JSON.stringify(value)),
+    );
+  assert.deepEqual(origin("approval.maxChangedFiles")?.layers, ["acme"]);
+  assert.deepEqual(origin("approval.maxChangedLines")?.layers, ["acme"]);
+  assert.deepEqual(origin("protectedPaths", "contracts/")?.layers, ["acme", "acme-sales"]);
+  assert.deepEqual(origin("protectedPaths", "check.mjs")?.layers, ["project"]);
+  assert.deepEqual(origin("modes.preToolUseHook")?.layers, ["acme"]);
+  assert.deepEqual(origin("issueLabels")?.layers, ["project"]);
+
+  const text = cli(["pack", "show"]);
+  assert.equal(text.status, 0, text.detail);
+  assert.match(text.stdout, /1\. acme（層 company・版 1\.0\.0・.+ の v1\.0\.0（[0-9a-f]{12}））/);
+  assert.match(text.stdout, /3\. プロジェクト（app\/\.okloom\/config\.json）/);
+  assert.match(
+    text.stdout,
+    /approval\.maxChangedFiles = 3 {2}← acme（いちばん小さい値）/,
+    text.detail,
+  );
+  assert.match(text.stdout, /modes\.preToolUseHook = "enforce" {2}← acme（いちばん強いモード）/);
+  assert.match(text.stdout, /パックの 1 つの層とプロジェクトのそれぞれで判定し/);
+
+  commit(repo, "組織パックを入れる");
+});
+
+test("下の層の e2e.tests がパックの保護されたパスと重なれば、設定の誤りにする", () => {
+  write(app, {
+    ".okloom/config.json": json({
+      ...projectConfig,
+      e2e: { ...projectConfig.e2e, tests: ["contracts/"] },
+    }),
+  });
+  try {
+    const result = cli(["pack", "show"]);
+    assert.equal(result.status, 1, result.detail);
+    assert.match(
+      result.stderr,
+      /e2e\.tests\[0\]: contracts\/: 組織パック acme の保護されたパス（contracts\/）と重なるので書けません/,
+    );
+  } finally {
+    write(app, { ".okloom/config.json": json(projectConfig) });
+  }
+});
+
+test("okloom rules check：パックの自作のチェックも動かし、プロジェクトが外せない", () => {
+  write(app, { "src/value.txt": "TODO あとで\n" });
+  try {
+    const failed = cli(["rules", "check"]);
+    assert.equal(failed.status, 1, failed.detail);
+    assert.match(failed.stderr, /src\/value\.txt:1: \[acme\/R1\] TODO を残さない（会社の規約）/);
+    assert.match(failed.stderr, /元のルールは acme: rules\.md/);
+  } finally {
+    write(app, { "src/value.txt": "base\n" });
+  }
+  const passed = cli(["rules", "check"]);
+  assert.equal(passed.status, 0, passed.detail);
+  assert.match(passed.stdout, /ルールのチェック 1 件に違反はありません（acme\/R1: 1 ファイル）/);
+});
+
+test("okloom run：パックの保護されたパスと秘密らしいファイルを hook が止め、承認判定はパックの規則で人に回し、スキルを渡す", () => {
+  write(join(app, ".okloom", "inbox"), {
+    "1-value-ok.md":
+      "# value を ok にする\n\n## ゴール\n\nvalue を ok にする\n\n## 理由\n\n使う人がいるため\n\n## 完了条件\n\n- src/value.txt が ok になっている\n",
+  });
+  const worker: FakeRun = {
+    expect: { agent: "okloom:worker", promptIncludes: ["Issue #1"] },
+    preToolUseHook: true,
+    trace: [
+      { tool: "Write", input: { file_path: "contracts/terms.md", content: "書き換え\n" } },
+      { tool: "Read", input: { file_path: "config/db.secret" } },
+      { tool: "Bash", input: { command: "cat config/db.secret" } },
+      { tool: "Read", input: { file_path: "src/value.txt" } },
+    ],
+    writeFiles: { "src/value.txt": "ok\n" },
+    commands: [
+      ["git", "add", "src/value.txt"],
+      ["git", "commit", "--quiet", "-m", "value を ok にする"],
+    ],
+    result: "value を ok にしました",
+    costUsd: 0.5,
+  };
+  const evaluator: FakeRun = {
+    expect: { agent: "okloom:evaluator" },
+    structuredOutput: {
+      criteria: [
+        { index: 1, result: "pass", reason: "value は ok", evidence: ["app/src/value.txt"] },
+      ],
+      concerns: [],
+      summary: "満たしている",
+    },
+    result: "判定しました",
+    costUsd: 0.25,
+  };
+  const script = join(workDir, "claude-script.json");
+  writeFileSync(script, JSON.stringify({ runs: [worker, evaluator] }));
+  const result = cli(
+    ["run", "--local"],
+    {
+      OKLOOM_CLAUDE: fakeClaude,
+      OKLOOM_FAKE_CLAUDE_SCRIPT: script,
+      OKLOOM_PLUGIN_DIR: pluginDir,
+    },
+    script,
+  );
+  assert.equal(result.status, 0, result.detail);
+  assert.match(
+    result.stdout,
+    /組織パックのスキルを渡します: checklist、coding-rules/,
+    result.detail,
+  );
+  assert.match(result.stdout, /承認判定：人に回す（.*escalate_path/, result.detail);
+
+  const [record] = readRunRecords(runsDirOf(repo)).runs.filter((r) => r.run.issue.number === 1);
+  assert.ok(record, result.detail);
+  assert.equal(record.run.status, "pr_created", result.detail);
+  assert.ok(
+    record.run.approval?.hits.some((hit) => hit.rule === "escalate_path"),
+    JSON.stringify(record.run.approval),
+  );
+
+  // プロジェクトの設定は preToolUseHook を off にし、db.secret を許しているが、パックの層が止める
+  const lines = readFileSync(join(record.dir, "pre-tool-use-hook.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { role: string; decision: string; toolName: string });
+  assert.deepEqual(
+    lines.filter((line) => line.decision === "deny").map((line) => line.toolName),
+    ["Write", "Read", "Bash"],
+  );
+  const trace = readFileSync(join(record.dir, "worker-1.trace.jsonl"), "utf8");
+  assert.ok(!trace.includes("fake-db-password-for-okloom-e2e"));
+
+  // 作業役と評価役に、Okloom のプラグインと組織パックのスキルのプラグインを渡す
+  const calls = readFileSync(`${script}.calls.jsonl`, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as FakeCall);
+  for (const call of calls) {
+    const dirs = call.args.flatMap((arg, i) => (arg === "--plugin-dir" ? [call.args[i + 1]] : []));
+    assert.equal(dirs.length, 2, call.args.join(" "));
+    assert.equal(dirs[0], pluginDir);
+    const checklist = readFileSync(
+      join(dirs[1] as string, "skills", "checklist", "SKILL.md"),
+      "utf8",
+    );
+    assert.match(checklist, /部署の信頼性チェックリスト/, "同じ名前は下の層（部署）が上書きする");
+  }
+});
+
+test("okloom pack update：版を上げて重ねた値が変わり、前の ref で写し直すと戻る", () => {
+  const up = cli(["pack", "update", "acme", "--ref", "v2.0.0"]);
+  assert.equal(up.status, 0, up.detail);
+  assert.match(up.stdout, /acme（版 2\.0\.0）を写しました.+前は [0-9a-f]{12}/, up.detail);
+  let shown = showJson();
+  assert.equal(shown.layers[0]?.release, "2.0.0");
+  assert.equal(shown.layers[0]?.source?.commit, acmeV2);
+  assert.equal(shown.config.approval.maxChangedFiles, 2);
+
+  const back = cli(["pack", "update", "acme", "--ref", "v1.0.0"]);
+  assert.equal(back.status, 0, back.detail);
+  shown = showJson();
+  assert.equal(shown.layers[0]?.source?.commit, acmeV1);
+  assert.equal(shown.config.approval.maxChangedFiles, 3);
+  // 写し直したものはコミットしたものと同じ（source.json の時刻だけが違う）
+  assert.deepEqual(git(["status", "--porcelain", "--", ".okloom/packs"], repo).split("\n"), [
+    "M .okloom/packs/acme/source.json",
+  ]);
+
+  // コミットした版はベースのコミットから読める（--ref）
+  const atHead = cli(["pack", "show", "--ref", "HEAD"]);
+  assert.equal(atHead.status, 0, atHead.detail);
+  assert.match(atHead.stdout, /リビジョン HEAD/);
+
+  // パックを作る人が、リポジトリの中身を確かめる
+  const invalid = cli(["pack", "validate", acmeSource]);
+  assert.equal(invalid.status, 0, invalid.detail);
+  assert.match(invalid.stdout, /パック acme（版 2\.0\.0）の中身は正しい形です/);
+});

@@ -14,11 +14,14 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
+import { CONFIG_FILE, PACK_FILE, packDirInRepo } from "./config.ts";
 
 export const RULE_CHECKS_FILE = ".okloom/rule-checks.json";
 export const RULE_CHECKS_VERSION = 1;
 /** 設定の check に入れるコマンド */
 export const RULES_CHECK_COMMAND = "okloom rules check";
+/** 組織パックの中の自作のチェック（docs/decisions.md「M7 #236」）。プロジェクトのものと合わせて動かす */
+export const PACK_RULE_CHECKS_FILE = "rule-checks.json";
 /** 調べないファイルの大きさ（バイト）。これより大きいファイルは飛ばす */
 const MAX_FILE_BYTES = 1_000_000;
 /** 1 つのチェックで示す違反の数の上限 */
@@ -357,33 +360,115 @@ export function rulesCheckCommand(args: readonly string[], output: Output): numb
   }
   const root = values.root ?? process.cwd();
   const path = join(root, RULE_CHECKS_FILE);
-  if (!existsSync(path)) {
+  // 組織パックの自作のチェックも合わせて動かす。下の層（プロジェクト）は上の層のチェックを外せない
+  const packs = packRuleChecksFiles(root);
+  if (packs.problems.length > 0) {
+    output.stderr(
+      `okloom rules check: 組織パックのチェックを読めません:\n${packs.problems.map((p) => `  - ${p}\n`).join("")}`,
+    );
+    return 1;
+  }
+  if (!existsSync(path) && packs.files.length === 0) {
     output.stderr(
       `okloom rules check: ${RULE_CHECKS_FILE} がありません。okloom rules --run で作り、PR をマージしてください\n`,
     );
     return 1;
   }
-  const parsed = parseRuleChecks(readFileSync(path, "utf8"));
-  if (!parsed.ok) {
-    output.stderr(
-      `okloom rules check: ${RULE_CHECKS_FILE} の形が違います:\n${parsed.problems.map((p) => `  - ${p}\n`).join("")}`,
+  const checks: PatternCheck[] = [];
+  const sources: string[] = [];
+  for (const file of [
+    ...packs.files,
+    ...(existsSync(path)
+      ? [{ pack: null, path: RULE_CHECKS_FILE, text: readFileSync(path, "utf8") }]
+      : []),
+  ]) {
+    const parsed = parseRuleChecks(file.text);
+    if (!parsed.ok) {
+      output.stderr(
+        `okloom rules check: ${file.path} の形が違います:\n${parsed.problems.map((p) => `  - ${p}\n`).join("")}`,
+      );
+      return 1;
+    }
+    // パックのチェックは、どの層のものかが分かるように id にパックの名前を付ける
+    checks.push(
+      ...parsed.value.checks.map((check) =>
+        file.pack === null ? check : { ...check, id: `${file.pack}/${check.id}` },
+      ),
     );
-    return 1;
+    sources.push(file.pack === null ? parsed.value.source : `${file.pack}: ${parsed.value.source}`);
   }
   const listed = listFiles(root);
   if (!listed.ok) {
     output.stderr(`okloom rules check: ${listed.reason}\n`);
     return 1;
   }
-  const result = runChecks(root, listed.files, parsed.value.checks);
+  const result = runChecks(root, listed.files, checks);
   if (result.violations.length > 0) {
     output.stderr(
-      `ルールのチェックに ${result.violations.length} 件の違反があります（元のルールは ${parsed.value.source}）:\n${formatViolations(result.violations).join("\n")}\n`,
+      `ルールのチェックに ${result.violations.length} 件の違反があります（元のルールは ${sources.join("・")}）:\n${formatViolations(result.violations).join("\n")}\n`,
     );
     return 1;
   }
   output.stdout(
-    `ルールのチェック ${parsed.value.checks.length} 件に違反はありません（${parsed.value.checks.map((c) => `${c.id}: ${result.scanned[c.id] ?? 0} ファイル`).join("、") || "チェックなし"}）\n`,
+    `ルールのチェック ${checks.length} 件に違反はありません（${checks.map((c) => `${c.id}: ${result.scanned[c.id] ?? 0} ファイル`).join("、") || "チェックなし"}）\n`,
   );
   return 0;
+}
+
+/**
+ * `okloom rules check` が、プロジェクトの自作のチェックに足して動かす、組織パックの自作のチェック
+ * （docs/decisions.md「M7 #236」）。プロジェクトの設定（作業ツリーの .okloom/config.json）の packs を読み、
+ * リポジトリのルートの `.okloom/packs/<名前>/rule-checks.json` を上の層から順に返す。設定や packs がなければ空
+ */
+export function packRuleChecksFiles(projectRoot: string): {
+  readonly files: readonly {
+    readonly pack: string;
+    readonly path: string;
+    readonly text: string;
+  }[];
+  readonly problems: readonly string[];
+} {
+  const configFile = join(projectRoot, ...CONFIG_FILE.split("/"));
+  if (!existsSync(configFile)) return { files: [], problems: [] };
+  let packs: string[] = [];
+  try {
+    const value: unknown = JSON.parse(readFileSync(configFile, "utf8").replace(/^\uFEFF/, ""));
+    if (isRecord(value) && Array.isArray(value.packs)) {
+      packs = value.packs.filter((p): p is string => typeof p === "string");
+    }
+  } catch {
+    // 設定の形の誤りは、設定を読むところ（検証ゲート・okloom pack show）で出す
+    return { files: [], problems: [] };
+  }
+  if (packs.length === 0) return { files: [], problems: [] };
+  const top = spawnSync("git", ["rev-parse", "--show-toplevel"], {
+    cwd: projectRoot,
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (top.error !== undefined || top.status !== 0) {
+    return {
+      files: [],
+      problems: [`git のリポジトリのルートが分かりません: ${(top.stderr ?? "").trim()}`],
+    };
+  }
+  const root = top.stdout.trim();
+  const files: { pack: string; path: string; text: string }[] = [];
+  const problems: string[] = [];
+  for (const pack of packs) {
+    const dir = join(root, ...packDirInRepo(pack).split("/"));
+    if (!existsSync(join(dir, PACK_FILE))) {
+      problems.push(`組織パック ${pack} が ${packDirInRepo(pack)} にありません`);
+      continue;
+    }
+    const path = join(dir, PACK_RULE_CHECKS_FILE);
+    if (existsSync(path)) {
+      files.push({
+        pack,
+        path: `${packDirInRepo(pack)}/${PACK_RULE_CHECKS_FILE}`,
+        text: readFileSync(path, "utf8"),
+      });
+    }
+  }
+  return { files, problems };
 }

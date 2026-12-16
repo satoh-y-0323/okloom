@@ -340,6 +340,9 @@ export function commandAccess(args: readonly string[]): Access {
       return "write";
     case "rules":
       return rest[0] === "check" || !has("--run") ? "read" : "write";
+    // 組織パックは、写す（add・update）ときだけ作業ツリーを書き換える（M7 #236）
+    case "pack":
+      return rest[0] === "add" || rest[0] === "update" ? "write" : "read";
     case "misses":
     case "incident-cases":
     case "security":
