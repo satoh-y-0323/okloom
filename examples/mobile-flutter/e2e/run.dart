@@ -25,6 +25,9 @@
 //   OKLOOM_IOS_DEVICE_TYPE        シミュレーターの機種の識別子（既定はランタイムで動かせるいちばん新しい iPhone）
 //   OKLOOM_IOS_RUNTIME            iOS のランタイムの識別子（既定はいちばん新しく、動かせる機種がいちばん多いもの）
 //   MAESTRO_DRIVER_STARTUP_TIMEOUT  Maestro がドライバーの準備を待つ上限（ミリ秒。既定 600000）
+//   OKLOOM_MOBILE_E2E_KEEP        あれば、終わったときに証拠（e2e-results/<OS>/）と adb のサーバーのログを
+//                                 このディレクトリの下の 1 回ごとのディレクトリに写す。一時的な場所で動かす
+//                                 検証ゲートと init の E2E の記録を CI に残すため（ルートの docs/decisions.md「M7 #259」）
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -100,7 +103,49 @@ Future<void> main(List<String> args) async {
     await device.stop();
     await server.close();
   }
+  await keepResults(results, code);
   exit(code);
+}
+
+/// OKLOOM_MOBILE_E2E_KEEP があれば、証拠と adb のサーバーのログを、その下の 1 回ごとのディレクトリ
+/// （`<OS>-<時刻>-<プロセス ID>-<成否>`）に写す。写せなくても E2E の結果は変えない
+Future<void> keepResults(Directory results, int code) async {
+  final keep = Platform.environment['OKLOOM_MOBILE_E2E_KEEP'];
+  if (keep == null || keep.isEmpty) return;
+  final stamp = DateTime.now().toUtc().toIso8601String().replaceAll(
+    RegExp(r'[:.]'),
+    '-',
+  );
+  final name = results.uri.pathSegments.where((s) => s.isNotEmpty).last;
+  final target = Directory(
+    '$keep/$name-$stamp-$pid-${code == 0 ? 'pass' : 'fail'}',
+  );
+  try {
+    copyDirectory(results, target);
+    if (!Platform.isWindows) {
+      final uid = '${(await Process.run('id', ['-u'])).stdout}'.trim();
+      final tmp = Platform.environment['TMPDIR'] ?? '/tmp';
+      final log = File('$tmp/adb.$uid.log');
+      if (log.existsSync()) log.copySync('${target.path}/adb-server.log');
+    }
+    File('${target.path}/where.txt')
+        .writeAsStringSync('動かした場所: ${Directory.current.path}\n終了コード: $code\n');
+    stdout.writeln('証拠を ${target.path} に写しました');
+  } on FileSystemException catch (error) {
+    stderr.writeln('証拠を ${target.path} に写せませんでした: ${error.message}');
+  }
+}
+
+void copyDirectory(Directory from, Directory to) {
+  to.createSync(recursive: true);
+  for (final entity in from.listSync(followLinks: false)) {
+    final name = entity.uri.pathSegments.where((s) => s.isNotEmpty).last;
+    if (entity is Directory) {
+      copyDirectory(entity, Directory('${to.path}/$name'));
+    } else if (entity is File) {
+      entity.copySync('${to.path}/$name');
+    }
+  }
 }
 
 class E2eFailure implements Exception {

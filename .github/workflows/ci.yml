@@ -260,13 +260,17 @@ jobs:
         env:
           OKLOOM_GATE_SAMPLES: mobile-flutter
           OKLOOM_INIT_SAMPLES: mobile-flutter
+          # ゲートと init は E2E を一時的な場所で動かすので、サンプルの E2E に毎回の証拠をここへ写させ、artifact に
+          # 残す（ルートの docs/decisions.md「M7 #259」）
+          OKLOOM_MOBILE_E2E_KEEP: ${{ runner.temp }}/adb-log/gate-and-init
         # エミュレーターとアプリのビルドはメモリを多く使うので、2 つのファイルを順に動かす
         run: |
           npm ci
           npm run build
           node --import ./scripts/test-env.ts --test --test-concurrency=1 packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
       # adb のサーバーのログは、通った回も残す（ジョブの中のすべての起動の、adb のつながりの記録。止めるとき以外に
-      # 切れていないかを数える。ルートの docs/decisions.md「M7 #259」）
+      # 切れていないかを数える。ルートの docs/decisions.md「M7 #259」）。ゲートと init の E2E の毎回の証拠
+      # （gate-and-init/）も同じ artifact に入る
       - name: keep the adb server log (Android)
         if: always() && matrix.platform == 'android'
         run: |
