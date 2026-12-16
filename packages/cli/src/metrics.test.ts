@@ -156,6 +156,7 @@ test("Issue の結末は、期間の中の最後の実行と PR の状態で決�
     failed: 2,
     in_progress: 1,
     stopped: 1,
+    unknown: 0,
   });
   assert.equal(m.issues.total, 9);
   assert.equal(m.runs.total, 11);
@@ -336,11 +337,74 @@ test("リバート率は、マージした PR を分母に、自動マージと�
   assert.equal(computeMetrics(input({})).pullRequests.reverts.all.rate, null);
 });
 
-test("PR の経過が無い PR の実行は、数えずに例外にする（GitHub を読み損ねたまま数えない）", () => {
+test("経過を読めない PR は、結末「PR の経過を読めない」に数え、PR ごとの指標には入れない（M7 #265）", () => {
   const runs = [
     run("a", 1, "2026-12-10T00:00:00Z", { status: "pr_created", pullRequest: prUrl(1) }),
+    run("b", 2, "2026-12-10T00:01:00Z", { status: "pr_created", pullRequest: prUrl(2) }),
   ];
-  assert.throws(() => computeMetrics(input({ runs })), /PR の経過がありません/);
+  const pullRequests = new Map([[prUrl(2), pr(2, "OPEN", "2026-12-10T00:02:00Z")]]);
+  const m = computeMetrics(input({ runs, pullRequests }));
+  assert.deepEqual(
+    m.perIssue.map((i) => [i.issue, i.outcome]),
+    [
+      [1, "unknown"],
+      [2, "escalated"],
+    ],
+  );
+  assert.equal(m.issues.outcomes.unknown, 1);
+  assert.equal(m.pullRequests.total, 1);
+  assert.deepEqual(m.pullRequests.unreadable, [prUrl(1)]);
+  assert.deepEqual(
+    m.perPullRequest.map((p) => p.number),
+    [2],
+  );
+  const text = formatMetricsTable(m);
+  assert.match(text, /\| PR の経過を読めない \| 1 \|/);
+  assert.match(text, /経過を読めなかった PR（1 件。/);
+  assert.match(text, new RegExp(`- ${prUrl(1)}`));
+});
+
+test("お試しモードの手元の PR：判断待ち・取り込んだ・捨てたを人の判断として数え、表には手元の連番を書く", () => {
+  const local = (n: number): string => `file:///C:/trial/app/.okloom/outbox/${n}.md#pr-${n}`;
+  const localPr = (
+    n: number,
+    state: PullRequestTimeline["state"],
+    decidedAt: string | null = null,
+    mergeCommit: string | null = null,
+  ): PullRequestTimeline => ({
+    ...pr(n, state, "2026-12-10T01:00:00Z", decidedAt, mergeCommit),
+    url: local(n),
+  });
+  const runs = [1, 2, 3].map((n) =>
+    run(String(n), n, `2026-12-10T00:0${n}:00Z`, { status: "pr_created", pullRequest: local(n) }),
+  );
+  const pullRequests = new Map([
+    [local(1), localPr(1, "MERGED", "2026-12-10T01:10:00Z", sha("a"))],
+    [local(2), localPr(2, "CLOSED", "2026-12-10T01:20:00Z")],
+    [local(3), localPr(3, "OPEN")],
+  ]);
+  const commits: BaseCommit[] = [
+    { sha: sha("a"), message: "value を ok にする" },
+    { sha: sha("b"), message: `Revert "value を ok にする"\n\nThis reverts commit ${sha("a")}.` },
+  ];
+  const m = computeMetrics(input({ runs, pullRequests, commits }));
+  assert.deepEqual(
+    m.perIssue.map((i) => [i.issue, i.outcome]),
+    [
+      [1, "human_merged"],
+      [2, "rejected"],
+      [3, "escalated"],
+    ],
+  );
+  assert.deepEqual(m.pullRequests.reverts.human, { merged: 1, reverted: 1, rate: 1 });
+  assert.equal(m.pullRequests.decisionSeconds.human.count, 2);
+  assert.equal(m.pullRequests.decisionSeconds.pending.count, 1);
+  const text = formatMetricsTable(m);
+  assert.match(text, /- 手元 #1（Issue #1）: bbbbbbbbbbbb（This reverts commit）/);
+  assert.match(
+    text,
+    /\| #2 \| 人が閉じた（マージしない） \| 1 \| 1 \| \$1\.00 \| 1 分 0 秒 \| 手元 #2 \|/,
+  );
 });
 
 test("時間の書き方", () => {
@@ -414,7 +478,7 @@ test("トレースの検査の結果を、役と観点ごとに期間の中の�
     }),
   ];
   const m = computeMetrics(input({ runs }));
-  assert.equal(m.version, 2);
+  assert.equal(m.version, 3);
   assert.deepEqual(m.inspections, [
     { role: "worker", id: "check_before_finish", pass: 1, fail: 1, notApplicable: 0 },
     { role: "evaluator", id: "hook_blocked", pass: 1, fail: 0, notApplicable: 0 },

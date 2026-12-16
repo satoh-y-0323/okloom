@@ -571,6 +571,11 @@ export class LocalForge implements Forge {
     }));
   }
 
+  /**
+   * 手元の PR の経過。取り込んだ・捨てた時刻は、Okloom がそれを初めて読んだ時刻。取り込んだ PR のマージのコミットは、
+   * 記録した head のコミットとする（`git merge` の早送りならベースにできたコミットそのもので、`git revert` が書く
+   * `This reverts commit <sha>` でリバートを見分けられる。docs/decisions.md「M7 #265」）
+   */
   pullRequestTimeline(url: string): PullRequestTimeline {
     return this.#pull(url, (pull, state) => ({
       number: pull.number,
@@ -579,7 +584,7 @@ export class LocalForge implements Forge {
       createdAt: pull.createdAt,
       mergedAt: state === "MERGED" ? pull.mergedAt : null,
       closedAt: state === "OPEN" ? null : pull.closedAt,
-      mergeCommit: null,
+      mergeCommit: state === "MERGED" ? pull.headCommit : null,
     }));
   }
 
