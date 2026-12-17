@@ -11,9 +11,14 @@
 //   device.log          端末の起動の出力（Android。標準エラーは device-stderr.log）
 //   logcat.txt          起動から止めるまでの端末のログ（Android。エミュレーターが adb を通さずに書くので、
 //                       adb のつながりが切れても残る。カーネルの出力は device.log に出る）
-//   host-load.txt       手元の機械の負荷を 1 秒ごと（Android。Linux は vmstat、macOS は vm_stat）
-//   diagnosis.txt       落ちたときの端末の状態（Android。プロセス・adb の見え方・各ログの末尾）。
-//                       同じ内容を標準エラーにも出す（一時的な場所で動かす検証ゲートの失敗の文にも残るように）
+//   host-load.txt       手元の機械の負荷（Android は 1 秒ごと。Linux は vmstat、macOS は vm_stat。
+//                       iOS は 2 秒ごとの top。CPU・メモリと CPU を多く使うプロセス）
+//   host-log.txt        手元の macOS のログのうち、シミュレーターの描画（SimMetalHost）・プロセスの起動と
+//                       コード署名の確かめ・カーネルのもの（iOS。ルートの docs/decisions.md「M7 #262」）
+//   diagnosis.txt       落ちたときの端末の状態（Android はプロセス・adb の見え方・各ログの末尾。iOS は起動ごとの
+//                       シェーダーのコンパイラーの遅れ・Maestro のドライバーの応答と止まったか・手元の機械の
+//                       状態・各ログの末尾）。同じ内容を標準エラーにも出す（一時的な場所で動かす検証ゲートの
+//                       失敗の文にも残るように）
 //
 // 端末を起動したままにしないのは、検証ゲートがコマンドの終わりと出力の閉じで次へ進み、
 // 残ったプロセスを片付けるため（ルートの docs/decisions.md「M7 #235」）。
@@ -31,6 +36,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'ios_diagnosis.dart';
 import 'sync_server.dart';
 
 const appId = 'dev.okloom.okloomTodo';
@@ -66,7 +72,9 @@ Future<void> main(List<String> args) async {
   results.createSync(recursive: true);
 
   final server = await SyncServer.start();
-  final Device device = os == 'android' ? AndroidDevice(results) : IosDevice();
+  final Device device = os == 'android'
+      ? AndroidDevice(results)
+      : IosDevice(results);
   var code = 1;
   try {
     // ビルドは端末が要らないので先にする（ビルドと端末を同時に動かさず、メモリの少ない機械でも動かす）
@@ -172,8 +180,7 @@ class AndroidDevice implements Device {
   int? _port;
   Process? _emulator;
   int? _emulatorExit;
-  Process? _loadRecorder;
-  Future<void>? _loadRecorderDone;
+  Recorder? _loadRecorder;
 
   @override
   String get id => 'emulator-$_port';
@@ -217,8 +224,16 @@ class AndroidDevice implements Device {
       '-show-kernel',
     ], runInShell: Platform.isWindows);
     _emulator = emulator;
-    // 負荷の記録は、止める処理（stop）が必ず止められるよう、エミュレーターを起動できた後に始める
-    await _startLoadRecorder();
+    // 負荷の記録は、止める処理（stop）が必ず止められるよう、エミュレーターを起動できた後に始める。
+    // adb のつながりが切れた時刻と負荷を突き合わせるため（ルートの docs/decisions.md「M7 #259」）
+    _loadRecorder = await Recorder.start(
+      Platform.isLinux
+          ? ['vmstat', '-n', '-t', '1']
+          : Platform.isMacOS
+          ? ['vm_stat', '1']
+          : null,
+      File('${results.path}/host-load.txt'),
+    );
     unawaited(emulator.exitCode.then((code) => _emulatorExit = code));
     final log = File('${results.path}/device.log').openWrite();
     unawaited(emulator.stdout.pipe(log));
@@ -319,34 +334,7 @@ class AndroidDevice implements Device {
         .timeout(const Duration(minutes: 1), onTimeout: () => null);
     if (code == null) emulator.kill(ProcessSignal.sigkill);
     // 負荷の記録は自分では終わらないので止める
-    final recorder = _loadRecorder;
-    if (recorder != null) {
-      recorder.kill();
-      await recorder.exitCode;
-      await _loadRecorderDone;
-    }
-  }
-
-  /// 手元の機械の負荷を 1 秒ごとに host-load.txt に書き続ける（adb のつながりが切れた時刻と負荷を
-  /// 突き合わせるため。ルートの docs/decisions.md「M7 #259」）。道具のない OS では書かない
-  Future<void> _startLoadRecorder() async {
-    final command = Platform.isLinux
-        ? ['vmstat', '-n', '-t', '1']
-        : Platform.isMacOS
-        ? ['vm_stat', '1']
-        : null;
-    if (command == null) return;
-    try {
-      final recorder = await Process.start(command.first, command.sublist(1));
-      _loadRecorder = recorder;
-      _loadRecorderDone = recorder.stdout.pipe(
-        File('${results.path}/host-load.txt').openWrite(),
-      );
-      unawaited(recorder.stderr.drain<void>());
-    } on ProcessException catch (error) {
-      File('${results.path}/host-load.txt')
-          .writeAsStringSync('（${command.first} を動かせません: ${error.message}）\n');
-    }
+    await _loadRecorder?.stop();
   }
 
   @override
@@ -362,7 +350,7 @@ class AndroidDevice implements Device {
         ? ''
         : '${(await Process.run('id', ['-u'])).stdout}'.trim();
     final tmp = Platform.environment['TMPDIR'] ?? '/tmp';
-    final host = await _hostLoad();
+    final host = await hostLoad();
     final text = StringBuffer()
       ..writeln('--- 落ちたときの端末の状態（$id）---')
       ..writeln(
@@ -390,39 +378,6 @@ class AndroidDevice implements Device {
     stderr.write(text);
   }
 
-  /// 手元の機械の負荷。エミュレーター（qemu）が CPU とメモリをどれだけ使っていたかも、CPU を多く使う順の
-  /// プロセスの一覧に出る。道具がなければ、そのことを返す
-  Future<String> _hostLoad() async {
-    final commands = Platform.isLinux
-        ? [
-            ['uptime'],
-            ['nproc'],
-            ['free', '-m'],
-            ['ps', '-eo', 'pid,pcpu,pmem,etime,comm', '--sort=-pcpu'],
-          ]
-        : Platform.isMacOS
-        ? [
-            ['uptime'],
-            ['sysctl', '-n', 'hw.ncpu'],
-            ['vm_stat'],
-            ['ps', '-Ao', 'pid,pcpu,pmem,etime,comm', '-r'],
-          ]
-        : <List<String>>[];
-    final text = StringBuffer();
-    for (final command in commands) {
-      try {
-        final result = await Process.run(command.first, command.sublist(1));
-        final lines = const LineSplitter().convert('${result.stdout}');
-        text
-          ..writeln('\$ ${command.join(' ')}')
-          ..writeln(lines.take(15).join('\n'));
-      } on ProcessException catch (error) {
-        text.writeln('（${command.first} を動かせません: ${error.message}）');
-      }
-    }
-    return text.isEmpty ? '（この OS では集めません）' : '$text';
-  }
-
   /// adb に見えていないエミュレーターのポート（5554 から 5584 の偶数）。同時に動く E2E とぶつかりにくいよう、
   /// プロセス ID で始める場所をずらす。OKLOOM_ANDROID_EMULATOR_PORT があればそれを使う。
   /// 5584 より上は、エミュレーター自身が「adb のポートが推奨の範囲 [5555,5586] の外で、ADB が正しく
@@ -441,17 +396,104 @@ class AndroidDevice implements Device {
 }
 
 class IosDevice implements Device {
-  String? _udid;
+  IosDevice(this.results);
 
-  // シミュレーターのログは Maestro の記録（maestro/ の logs/）に残る
+  final Directory results;
+  String? _udid;
+  final _recorders = <Recorder>[];
+
+  /// 手元の macOS のログのうち、残すもの。シミュレーターの中のプロセスのログは Maestro の記録（maestro/ の
+  /// logs/）に残るので除き、描画を受け持つ SimMetalHost・CoreSimulator・プロセスの起動（launchd）・コード署名の
+  /// 確かめ（taskgated・amfid・syspolicyd）・クラッシュの記録・カーネル（通信の行を除く）を残す。
+  /// シミュレーターの部品が止まった間に手元で何が起きていたかを、次に落ちたときに決めるため
+  /// （ルートの docs/decisions.md「M7 #262」）
+  static const hostLogPredicate =
+      'process IN {"SimMetalHost", "com.apple.CoreSimulator.CoreSimulatorService", '
+      '"launchd", "taskgated", "amfid", "syspolicyd", "XprotectService", '
+      '"ReportCrashService"} OR (process == "kernel" AND NOT eventMessage CONTAINS "tcp")';
+
   @override
-  Future<void> diagnose() async {}
+  Future<void> diagnose() async {
+    final text = StringBuffer()
+      ..writeln('--- 落ちたときの端末と手元の機械の状態（${_udid ?? 'シミュレーターなし'}）---')
+      ..write(await summarizeIosRun(Directory('${results.path}/maestro')))
+      ..writeln('手元の機械の負荷（CPU とメモリ・CPU を多く使うプロセス）:')
+      ..writeln(await hostLoad());
+    // シミュレーターの部品が残っているか・止まっているか（STAT の U は待ちで止まっている）
+    try {
+      final ps = await Process.run('ps', ['-Ao', 'pid,stat,etime,pcpu,comm']);
+      // comm は実行ファイルの場所の全体なので、名前だけにする
+      final parts = const LineSplitter()
+          .convert('${ps.stdout}')
+          .map((line) => line.replaceFirst(RegExp(r'/.*/'), ''))
+          .where(
+            (line) => RegExp(
+              r'MTLCompilerService|SimMetalHost|SpringBoard|testmanagerd|launchd_sim|maestro-driver',
+            ).hasMatch(line),
+          );
+      text
+        ..writeln('シミュレーターの部品のプロセス（pid stat etime pcpu comm）:')
+        ..writeln(parts.isEmpty ? '（ありません）' : parts.join('\n'));
+    } on ProcessException catch (error) {
+      text.writeln('（ps を動かせません: ${error.message}）');
+    }
+    for (final (name, path) in [
+      ('手元の機械の負荷（2 秒ごと）', '${results.path}/host-load.txt'),
+      ('手元の macOS のログ', '${results.path}/host-log.txt'),
+    ]) {
+      text.writeln('$name の末尾（$path）:');
+      text.writeln(tail(File(path), 30));
+    }
+    File('${results.path}/diagnosis.txt').writeAsStringSync('$text');
+    stderr.write(text);
+  }
 
   @override
   String get id => _udid!;
 
   @override
   Future<void> start() async {
+    // 手元の機械の負荷と macOS のログを、シミュレーターを起動する前から止めるまで書き続ける
+    // （ルートの docs/decisions.md「M7 #262」）
+    for (final (command, name) in [
+      (
+        Platform.isMacOS
+            ? [
+                'top',
+                '-l',
+                '0',
+                '-s',
+                '2',
+                '-n',
+                '10',
+                '-o',
+                'cpu',
+                '-stats',
+                'pid,command,cpu,state,time',
+              ]
+            : null,
+        'host-load.txt',
+      ),
+      (
+        Platform.isMacOS
+            ? [
+                '/usr/bin/log',
+                'stream',
+                '--style',
+                'compact',
+                '--predicate',
+                hostLogPredicate,
+              ]
+            : null,
+        'host-log.txt',
+      ),
+    ]) {
+      final recorder = await Recorder.start(
+        command,
+        File('${results.path}/$name'),
+      );
+      if (recorder != null) _recorders.add(recorder);
+    }
     final (runtime, deviceType) = await _pickDevice();
     final udid = (await capture('xcrun', [
       'simctl',
@@ -562,9 +604,14 @@ class IosDevice implements Device {
   @override
   Future<void> stop() async {
     final udid = _udid;
-    if (udid == null) return;
-    await Process.run('xcrun', ['simctl', 'shutdown', udid]);
-    await Process.run('xcrun', ['simctl', 'delete', udid]);
+    if (udid != null) {
+      await Process.run('xcrun', ['simctl', 'shutdown', udid]);
+      await Process.run('xcrun', ['simctl', 'delete', udid]);
+    }
+    // 記録は自分では終わらないので止める
+    for (final recorder in _recorders) {
+      await recorder.stop();
+    }
   }
 
   /// 使う iOS のランタイムと機種。ランタイムは、使える iOS のうち版がいちばん新しく、動かせる機種がいちばん多いもの
@@ -629,6 +676,69 @@ class IosDevice implements Device {
       for (final item in (decoded as Map<String, Object?>)[kind]! as List)
         if (item is Map<String, Object?>) item,
     ];
+  }
+}
+
+/// 手元の機械の負荷。エミュレーター（qemu）やシミュレーターの部品が CPU とメモリをどれだけ使っていたかも、
+/// CPU を多く使う順のプロセスの一覧に出る。道具がなければ、そのことを返す
+Future<String> hostLoad() async {
+  final commands = Platform.isLinux
+      ? [
+          ['uptime'],
+          ['nproc'],
+          ['free', '-m'],
+          ['ps', '-eo', 'pid,pcpu,pmem,etime,comm', '--sort=-pcpu'],
+        ]
+      : Platform.isMacOS
+      ? [
+          ['uptime'],
+          ['sysctl', '-n', 'hw.ncpu'],
+          ['vm_stat'],
+          ['ps', '-Ao', 'pid,pcpu,pmem,etime,comm', '-r'],
+        ]
+      : <List<String>>[];
+  final text = StringBuffer();
+  for (final command in commands) {
+    try {
+      final result = await Process.run(command.first, command.sublist(1));
+      final lines = const LineSplitter().convert('${result.stdout}');
+      text
+        ..writeln('\$ ${command.join(' ')}')
+        ..writeln(lines.take(15).join('\n'));
+    } on ProcessException catch (error) {
+      text.writeln('（${command.first} を動かせません: ${error.message}）');
+    }
+  }
+  return text.isEmpty ? '（この OS では集めません）' : '$text';
+}
+
+/// 自分では終わらないコマンド（負荷やログの記録）を動かし、標準出力をファイルに書き続ける。
+/// コマンドがなければ（[command] が null か、動かせなければ）そのことをファイルに書いて null
+class Recorder {
+  Recorder._(this._process, this._done);
+
+  final Process _process;
+  final Future<void> _done;
+
+  static Future<Recorder?> start(List<String>? command, File output) async {
+    if (command == null) return null;
+    try {
+      final process = await Process.start(command.first, command.sublist(1));
+      final done = process.stdout.pipe(output.openWrite());
+      unawaited(process.stderr.drain<void>());
+      return Recorder._(process, done);
+    } on ProcessException catch (error) {
+      output.writeAsStringSync(
+        '（${command.first} を動かせません: ${error.message}）\n',
+      );
+      return null;
+    }
+  }
+
+  Future<void> stop() async {
+    _process.kill();
+    await _process.exitCode;
+    await _done;
   }
 }
 
