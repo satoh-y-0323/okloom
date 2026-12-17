@@ -203,7 +203,7 @@ jobs:
       - name: restore the NDK (Android)
         id: ndk-cache
         if: matrix.platform == 'android'
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/mobile-tools/android-sdk/ndk/${{ steps.ndk.outputs.version }}
           key: android-ndk-${{ runner.os }}-${{ steps.ndk.outputs.version }}
@@ -229,7 +229,7 @@ jobs:
           echo "NDK ${{ steps.ndk.outputs.version }} は取り置きから戻し、setup はダウンロードしませんでした"
       - name: save the NDK (Android)
         if: matrix.platform == 'android' && steps.ndk-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/mobile-tools/android-sdk/ndk/${{ steps.ndk.outputs.version }}
           key: ${{ steps.ndk-cache.outputs.cache-primary-key }}
@@ -243,7 +243,7 @@ jobs:
       - name: restore the Gradle cache (Android)
         id: gradle-cache
         if: matrix.platform == 'android'
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/mobile-tools/cache/gradle/caches/modules-2
@@ -253,7 +253,7 @@ jobs:
       # アプリのビルドが通った（APK ができた）ときだけ保存する。E2E の結果によらない
       - name: save the Gradle cache (Android)
         if: always() && matrix.platform == 'android' && steps.gradle-cache.outputs.cache-hit != 'true' && hashFiles('examples/mobile-flutter/build/app/outputs/flutter-apk/app-debug.apk') != ''
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/mobile-tools/cache/gradle/caches/modules-2
