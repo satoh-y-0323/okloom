@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
-import { describeRun, fakeGhLog, fakeLogs, runCli, startCli } from "./cli-run.ts";
+import { describeRecords, describeRun, fakeGhLog, fakeLogs, runCli, startCli } from "./cli-run.ts";
 
 test("起動した結果の終了コード・シグナル・起動のエラー・時間・標準出力・エラー出力・足した記録を載せる（Issue #246）", () => {
   const result = spawnSync(
@@ -91,10 +91,37 @@ test("runCli と startCli は、起動の結果と、この起動の間に増え
 test("fakeLogs は渡した偽の gh・偽の claude の記録だけを返す", () => {
   assert.deepEqual(
     fakeLogs({ script: "s.json" }).map((log) => log.file),
-    ["s.json.calls.jsonl"],
+    ["s.json.calls.jsonl", "s.json.launches.jsonl"],
   );
   assert.deepEqual(
     fakeLogs({ ghState: "g.json", script: "s.json" }).map((log) => log.file),
-    ["g.json.calls.jsonl", "s.json.calls.jsonl"],
+    ["g.json.calls.jsonl", "s.json.calls.jsonl", "s.json.launches.jsonl"],
   );
+});
+
+test("describeRecords は実行記録の置き場所のファイルの名前と中身を載せ、長いものは切り、ないときはないと書く（Issue #257）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "okloom-records-"));
+  try {
+    mkdirSync(join(dir, "setup"));
+    writeFileSync(join(dir, "run.json"), '{"status":"returned","reason":"setup が落ちました"}');
+    writeFileSync(join(dir, "setup", "setup-1.log"), "レジストリに届きません\n");
+    writeFileSync(
+      join(dir, "worker-1.json"),
+      `{"prompt":"${"あ".repeat(10_000)}","reason":"末尾の理由"}`,
+    );
+    writeFileSync(join(dir, "trace.bin"), Buffer.from([0, 1, 2]));
+    const text = describeRecords(dir);
+    assert.match(
+      text,
+      /\[run\.json\]（\d+ バイト）\n\{"status":"returned","reason":"setup が落ちました"\}/,
+    );
+    assert.match(text, /\[setup\/setup-1\.log\]（\d+ バイト）\nレジストリに届きません/);
+    // 長いものは先頭と末尾を残す
+    assert.match(text, /\[worker-1\.json\][\s\S]*文字を省略[\s\S]*末尾の理由/);
+    // 中身を載せないファイルは名前と大きさだけ
+    assert.match(text, /\[trace\.bin\]（3 バイト）/);
+    assert.match(describeRecords(join(dir, "none")), /（ありません）/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

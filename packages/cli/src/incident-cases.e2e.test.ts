@@ -20,7 +20,7 @@ import { EVAL_CASE_FILE, EVAL_ISSUE_FILE, parseEvalCase } from "./eval-set.ts";
 import { INCIDENT_FIELDS, parseIncidentBody } from "./incident.ts";
 import { INVESTIGATION_DIR } from "./investigation.ts";
 import { readRunRecords, runsDirOf } from "./records.ts";
-import { fakeLogs, runCli } from "./testing/cli-run.ts";
+import { describeRecords, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 
@@ -284,9 +284,23 @@ test("直した障害を評価セットの事例にする PR を作り、マー�
   );
   assert.equal(solved.status, 0, solved.detail);
   const solvedResult = JSON.parse(solved.stdout) as {
-    runs: { outcome: string; checks: { status: string; detail: string }[]; matched: boolean }[];
+    runs: {
+      outcome: string;
+      runDir: string;
+      checks: { status: string; detail: string }[];
+      matched: boolean;
+    }[];
   };
-  assert.equal(solvedResult.runs[0]?.outcome, "solved", `${solved.stdout}\n${solved.detail}`);
+  // 結末が合わなければ、採点の実行記録（run.json・試行の記録・ログ）も載せる（Issue #257）
+  const recordsOf = (result: typeof solvedResult): string =>
+    result.runs[0] === undefined
+      ? "（採点の実行がありません）"
+      : describeRecords(result.runs[0].runDir);
+  assert.equal(
+    solvedResult.runs[0]?.outcome,
+    "solved",
+    `${solved.stdout}\n${solved.detail}\n${recordsOf(solvedResult)}`,
+  );
   assert.equal(solvedResult.runs[0]?.checks[0]?.status, "passed", JSON.stringify(solvedResult));
   assert.equal(solvedResult.runs[0]?.matched, true);
 
@@ -301,7 +315,11 @@ if (readFileSync("src/value.txt", "utf8").trim() === "base") process.exit(1);
   );
   assert.equal(wrong.status, 0, wrong.detail);
   const wrongResult = JSON.parse(wrong.stdout) as typeof solvedResult;
-  assert.equal(wrongResult.runs[0]?.outcome, "solved", `${wrong.stdout}\n${wrong.detail}`);
+  assert.equal(
+    wrongResult.runs[0]?.outcome,
+    "solved",
+    `${wrong.stdout}\n${wrong.detail}\n${recordsOf(wrongResult)}`,
+  );
   assert.equal(wrongResult.runs[0]?.checks[0]?.status, "failed", JSON.stringify(wrongResult));
   assert.equal(wrongResult.runs[0]?.matched, false);
 });

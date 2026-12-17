@@ -20,6 +20,8 @@
  * 含まれる起動は、runs の代わりにそのキーの台本を、同じキーに当たった前の起動の数で使う（同時に動く起動の
  * 順番に左右されずに、Issue ごとの台本を決めるため）。テストはこの記録を読んで、
  * 渡された引数・作業ディレクトリ・プロンプト・OKLOOM_ で始まる環境変数を確かめられる。
+ * `--version` を含むすべての起動は、別に <台本>.launches.jsonl に 1 行ずつ残す（呼び出しの記録が 0 回のときに、
+ * 起動されなかったのか、版の確かめで止まったのかを見分けるため。Issue #257）。
  *
  * npm の依存を持たず、ビルドもしない（Node が型を取り除いてそのまま動かす）。公開する tarball には入れない。
  */
@@ -34,6 +36,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { leftProcessCode } from "./left-process.ts";
 
 /**
  * stream-json に出すツールの呼び出し 1 回と、その結果。本物の claude 2.1.345 と同じ形の assistant（tool_use）と
@@ -196,19 +199,16 @@ function checkExpect(run: FakeRun, args: readonly string[], prompt: string): voi
   }
 }
 
-/** 残すプロセスのコード。標準入出力を持たず（claude の出力のパイプを閉じるため）、止められるまで動く */
-const LEFT_PROCESS_CODE = "setInterval(() => {}, 1000)";
-
 /** 作業ディレクトリでプロセスを起動したまま残す。途中の親を挟むときは、親が PID を書いてから終わるのを待つ */
 function leaveProcesses(items: readonly FakeLeftProcess[], cwd: string): void {
   for (const item of items) {
     if (item.orphan === true) {
-      const code = `const c=require("node:child_process").spawn(process.execPath,["-e",${JSON.stringify(LEFT_PROCESS_CODE)}],{detached:true,stdio:"ignore",windowsHide:true});c.unref();require("node:fs").writeFileSync(${JSON.stringify(item.pidFile)},String(c.pid));`;
+      const code = `const c=require("node:child_process").spawn(process.execPath,["-e",${JSON.stringify(leftProcessCode(item.pidFile))}],{detached:true,stdio:"ignore",windowsHide:true});c.unref();require("node:fs").writeFileSync(${JSON.stringify(item.pidFile)},String(c.pid));`;
       const parent = spawnSync(process.execPath, ["-e", code], { cwd, stdio: "ignore" });
       if (parent.status !== 0) fail(`残すプロセスを起動できません（終了コード ${parent.status}）`);
       continue;
     }
-    const child = spawn(process.execPath, ["-e", LEFT_PROCESS_CODE], {
+    const child = spawn(process.execPath, ["-e", leftProcessCode(item.pidFile)], {
       cwd,
       detached: true,
       stdio: "ignore",
@@ -477,6 +477,10 @@ function respond(run: FakeRun, stream: boolean, args: readonly string[]): void {
 function main(): void {
   const args = process.argv.slice(2);
   const { script, path } = loadScript();
+  appendFileSync(
+    `${path}.launches.jsonl`,
+    `${JSON.stringify({ args, cwd: process.cwd(), pid: process.pid, at: new Date().toISOString() })}\n`,
+  );
   if (args.includes("--version")) {
     process.stdout.write(`${script.version ?? "0.0.0 (fake claude)"}\n`);
     return;
