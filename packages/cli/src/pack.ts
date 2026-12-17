@@ -65,6 +65,12 @@ export const PACK_SKILLS_PLUGIN = "okloom-org-packs";
 const SOURCE_VERSION = 1;
 const SKILL_NAME = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
+/**
+ * 写しを整形・lint の対象から外す案内（docs/decisions.md「M7 #271」）。写しはパックのコミットと同じ中身のまま
+ * 置き、プロジェクトの整形で書き換えない（出どころの確かめ・compare --pack の採点と食い違わないように）
+ */
+export const PACK_FORMAT_HINT = `写し（${PACKS_DIR}/）はパックのコミットと同じ中身のまま置きます。プロジェクトの整形・lint の対象から外してください（Biome：biome.json の files.includes に "!**/${PACKS_DIR}"、Prettier：.prettierignore に ${PACKS_DIR}/）`;
+
 /** `source.json`（`okloom pack add` が書く出どころ） */
 export type PackSource = {
   readonly version: typeof SOURCE_VERSION;
@@ -92,6 +98,7 @@ export const PACK_HELP = `使い方: okloom pack <サブコマンド> [オプシ
 組織パック（会社・部署などが用意した設定・自作のチェック・スキル）を、プロジェクトの設定と重ねて使う。
 パックは git のリポジトリで配り、リポジトリのルートの .okloom/packs/<名前>/ に写して版を固定する。
 重ねるパックは、設定（.okloom/config.json）の packs に上の層から順に名前を並べる。
+写しはパックのコミットと同じ中身のまま置くので、プロジェクトの整形・lint の対象から .okloom/packs/ を外す。
 
 パックの写しは版ごとに .okloom/packs/<名前>/<版>/ に並べ、設定の packs に "<名前>@<版>" と書いて版を固定する
 （版を書かない "<名前>" は、写しが 1 つの版だけなら使えるが、警告する）。
@@ -623,6 +630,7 @@ function copyPack(
     output.stdout(
       `${packVersionDirInRepo(name, version)} に ${name}${release}を写しました（${withoutCredentials(source)} の ${ref}、コミット ${fetched.commit.slice(0, 12)}）\n`,
     );
+    output.stdout(`${PACK_FORMAT_HINT}\n`);
   } else {
     output.stdout(
       `${packVersionDirInRepo(name, version)} に同じコミットの ${name}${release}が写してあります\n`,

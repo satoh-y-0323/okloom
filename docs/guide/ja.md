@@ -369,7 +369,17 @@ okloom pack add <git の URL かパス> --ref <タグ>
 }
 ```
 
-版のない `<名前>` も使えますが、警告が出ます。写しと設定をコミットして PR にします。Okloom は設定とパックをベースのコミットから読むので、作業役はパックを書き換えられません。
+版のない `<名前>` も使えますが、警告が出ます。
+
+写しはパックのコミットと同じ中身のまま置き、Okloom はプロジェクトの書き方に整えません。パックの書き方はプロジェクトの整形と違うことが多いので、`.okloom/packs/` をプロジェクトの整形・lint の対象から一度だけ外します（`okloom pack add`・`update` の出力にも出ます）。外さないと、写した直後の check が整形の違いで落ちます。
+
+| 道具 | 外し方 |
+|---|---|
+| Biome | `biome.json` の `files.includes` に `"!**/.okloom/packs"` を足す（例：`["**", "!**/.okloom/packs"]`） |
+| Prettier | `.prettierignore` に `.okloom/packs/` を足す |
+| ESLint | `eslint.config.js` の `ignores` に `".okloom/packs/"` を足す |
+
+写しと設定をコミットして PR にします。Okloom は設定とパックをベースのコミットから読むので、作業役はパックを書き換えられません。
 
 ### 7.2 重ねた結果を確かめる
 
