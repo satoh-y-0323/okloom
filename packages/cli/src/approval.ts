@@ -7,7 +7,7 @@
  *
  * 次のどれかに当たったら人に回す。当たったものはすべて返す（最初の 1 つで止めない）。
  * - 規則に関係なく：E2E の証拠がない、検証の段か hook が enforce でない（M2 #59）、プロファイルが waterfall（M5 #166）、
- *   重大度が high の障害・セキュリティの事案のラベル（M6 #199）、
+ *   重大度が high の障害・セキュリティの事案のラベル（M6 #199）、Issue の okloom:no-auto-merge（#288）、
  *   設定に規則（approval）がない、プロジェクトの外を変えた、
  *   依存の定義ファイルを変えた、取り込んだ後に Issue の題名か本文が変わった（M2 #58）
  * - 設定の規則：触ったら人に回すパス、ファイル数・行数の上限、Issue のラベル
@@ -21,6 +21,7 @@ import {
   type ProcessProfile,
   type VerificationModes,
 } from "./config.ts";
+import { LABEL_NEEDS_REVIEW, LABEL_NO_AUTO_MERGE } from "./forge.ts";
 
 /** 依存の定義ファイル。変わっていれば人に回し、PR の「追加した依存」に挙げる */
 const DEPENDENCY_FILES =
@@ -47,6 +48,11 @@ export const APPROVAL_RULES = [
   "incident_high_severity",
   /** セキュリティの事案のラベル（設定の incident.securityLabels）が付いている。規則に関係なく人に回す（M6 #199） */
   "security_issue",
+  /**
+   * 人が Issue に okloom:no-auto-merge（forge.ts の LABEL_NO_AUTO_MERGE）を付けた。規則に関係なく、設定の approval が
+   * なくても人に回す（#288）
+   */
+  "no_auto_merge_label",
   /** 設定に approval がない。何も書かなければ、すべて人に回す */
   "not_configured",
   /** プロジェクトのディレクトリの外のファイルを変えた */
@@ -202,6 +208,13 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
       detail:
         "Issue にセキュリティの事案のラベル（設定の incident.securityLabels）が付いているので、規則に関係なく人に回します",
       items: [...security],
+    });
+  }
+  if (input.issueLabels.includes(LABEL_NO_AUTO_MERGE)) {
+    hits.push({
+      rule: "no_auto_merge_label",
+      detail: `Issue に ${LABEL_NO_AUTO_MERGE} が付いているので、規則に関係なく自動マージせず、${LABEL_NEEDS_REVIEW} を付けて人に回します`,
+      items: [LABEL_NO_AUTO_MERGE],
     });
   }
   if (rules === null) {

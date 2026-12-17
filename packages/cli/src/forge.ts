@@ -42,6 +42,13 @@ export const LABEL_WAITING_INFO = "okloom:waiting-info";
  * あれば、okloom run と自動マージは次の区切りで止まり、外すか Issue を閉じるまで新しい作業を始めない
  */
 export const LABEL_STOP = "okloom:stop";
+/**
+ * 自動マージをさせない合図（decisions.md「#288」）。人が Issue に付けると、Okloom は取り込んで作業するが、合格しても
+ * 自動マージせず、PR に LABEL_NEEDS_REVIEW を付けて人に回す（approval.ts の `no_auto_merge_label`。設定の approval が
+ * なくても効く）。戦略セレクタはリスクがあるとみなす（strategy.ts）。LABEL_NEEDS_REVIEW は Okloom が人に知らせる印で、
+ * こちらは人が Okloom に指示する印（LABEL_STOP と同じ側）
+ */
+export const LABEL_NO_AUTO_MERGE = "okloom:no-auto-merge";
 
 /** Okloom が使うラベル。無ければ作る */
 export const OKLOOM_LABELS: ReadonlyArray<{
@@ -70,6 +77,11 @@ export const OKLOOM_LABELS: ReadonlyArray<{
     name: LABEL_STOP,
     color: "b60205",
     description: "緊急停止。開いている Issue に付けると Okloom が止まる（外すか閉じると再開）",
+  },
+  {
+    name: LABEL_NO_AUTO_MERGE,
+    color: "0e8a16",
+    description: "Issue に付けると、Okloom は作業するが自動マージせず PR を人に回す",
   },
 ];
 

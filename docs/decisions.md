@@ -1628,6 +1628,19 @@ CI の `examples/mobile-flutter (check, E2E, ios)` が、サンプルに触れ�
 | しないこと | 上限を延ばす・やり直す（M7 #242）。入れ直す回数を減らす（clearState をやめる。失敗 1 の起きる回数はおよそ半分になるが、サンプルのアプリとフローを変え、評価セットの事例のベースが動き、失敗 2 には効かない）。Maestro への報告。Maestro 2.14.0 に上げる（直しがなく、公開から 7 日たっていない） | satoh-y-0323 が選んだ |
 | 確かめ方 | CI の iOS のジョブを 5 回続けて動かし、すべて通ること・新しい記録が成果物に残ること・時間と成果物の大きさが増えすぎないことを見る。Mac mini で、わざと落とした回に `diagnosis.txt` が出ることを見る。いまの割合で「落ちにくくなった」と言うには約 75 回続けて通す必要があるので、それは言わない。Issue は、次に落ちた回の記録で原因を決めるまで開けておく | 足したのは記録で、直しではない |
 
+## 2026-12-18（#288 Issue に付けた okloom:no-auto-merge で、合格した PR を必ず人に回す）
+
+人が「この Issue のレビューは自分でしたい」と Okloom に伝える決まった方法がなかった。Issue に `okloom:needs-review` を付けると、戦略セレクタはリスクとみなして effort を上げるが、承認判定は設定の `approval.escalateLabels` しか見ないので、ほかの規則に当たらなければ自動マージしていた。ラベルの名前は satoh-y-0323 が決めた。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| ラベル | `okloom:no-auto-merge`（`forge.ts` の `LABEL_NO_AUTO_MERGE`）。`okloom run` が作るラベルの一覧（`OKLOOM_LABELS`）に足す。人が Issue に付けて Okloom に指示する印で、`okloom:stop` と同じ側に置く | `okloom:needs-*` は Okloom が人に知らせる印。指示の印を分ければ意味が混ざらない。名前は `okloom:needs-review` と取り違えないよう、Okloom にさせたいことが分かるものにした |
+| 承認判定 | 付いていれば、規則に関係なく（設定の `approval` がなくても）人に回す（`approval.ts` の規則 `no_auto_merge_label`。PR に `okloom:needs-review` と理由を付ける）。順番は、規則に関係なく人に回すもののうちセキュリティの事案の後・`not_configured` の前。自動マージの直前の決め直し（`merge.ts`）もいまのラベルで同じ関数を通るので、合格した後に Issue に付けても効く | Okloom を入れたばかりで様子を見たい人ほど設定を書いていない。ラベルを付けるだけで効くほうが安全 |
+| 戦略セレクタ | リスクのラベルに数え（`strategy.ts` の `CAUTION_LABELS`）、effort を high にして並列しない。費用で上げない決まり（最近の平均費用が予算の上限の半分を超えたら上げない）はいまと同じ。判定の材料（`signals.riskLabels`）と理由が `run.json` の `strategy` に残る | 人が慎重に扱いたいと示した Issue で、ほかのリスクのラベルと同じ扱いにする |
+| `okloom:needs-review` を Issue に付けたとき | いまの動きを変えない（戦略セレクタはリスクとみなし、承認判定は `approval.escalateLabels` に書いたときだけ見る）。ガイドで、Issue には `okloom:no-auto-merge` を付けると案内する | 既存の設定と記録の意味を変えない |
+| 置き場所 | 承認判定と戦略セレクタは置き場所の口（`Forge`）が返すラベルだけを見るので、GitHub と GitLab で同じに効く。お試しモード（`--local`）は inbox のファイルにラベルを書く方法がなく、もともと自動マージしない | inbox の書き方は変えず、ガイドと `local-forge.ts` のコメントに書く。置き場所によらず効くことは単体テスト（判定は口が返すラベルだけから決め、ラベルの一覧は GitHub と GitLab の口が作る）で示す（2026-12-18、satoh-y-0323 が推奨のとおり選んだ）。お試しモードで人に止めさせる対象がなく、書き方を増やすと保守が増える |
+| 確かめ方 | `approval.test.ts`（`approval` の有無・`escalateLabels` との重なり・`okloom:needs-review` を Issue に付けたときは変わらない）、`strategy.test.ts`（approval なしでも high・並列しない・費用で上げない・判定の材料）、`run.e2e.test.ts`（偽の gh で `--no-merge` を付けずに動かし、マージされずに `okloom:needs-review` の PR になり、作業役と評価役に `--effort high` を渡す） | Issue の完了条件 |
+
 ## 未決（次に決めること）
 
 - 構成図（architecture.png）に、上の「検証の仕組みの追加」を描き足すか（いまは architecture.md の本文だけにある）

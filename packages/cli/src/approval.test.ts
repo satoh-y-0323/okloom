@@ -9,6 +9,7 @@ import {
   parseNumstat,
 } from "./approval.ts";
 import { type ApprovalRules, DEFAULT_MODES, DEFAULT_PROFILE } from "./config.ts";
+import { LABEL_NO_AUTO_MERGE, OKLOOM_LABELS } from "./forge.ts";
 
 const change = (path: string, added = 1, deleted = 0): FileChange => ({ path, added, deleted });
 
@@ -155,6 +156,41 @@ test("Issue に人に回すラベルが付いていたら人に回す", () => {
   assert.deepEqual(hit?.items, ["security"]);
 });
 
+test("Issue に okloom:no-auto-merge が付いていたら、設定の approval の有無にかかわらず人に回す（#288）", () => {
+  const labeled = { ...clean, issueLabels: ["okloom", "self", "okloom:no-auto-merge"] };
+  const decision = judgeApproval(labeled);
+  assert.equal(decision.autoMerge, false);
+  assert.deepEqual(decision.hits, [
+    {
+      rule: "no_auto_merge_label",
+      detail:
+        "Issue に okloom:no-auto-merge が付いているので、規則に関係なく自動マージせず、okloom:needs-review を付けて人に回します",
+      items: ["okloom:no-auto-merge"],
+    },
+  ]);
+  assert.match(
+    formatApprovalReport(decision),
+    /`no_auto_merge_label`：Issue に okloom:no-auto-merge が付いているので/,
+  );
+  assert.deepEqual(rulesOf({ ...labeled, rules: null }), ["no_auto_merge_label", "not_configured"]);
+  // escalateLabels に書いていなくても効き、書いてあれば issue_label にも当たる
+  assert.deepEqual(
+    rulesOf({ ...labeled, rules: { ...baseRules, escalateLabels: ["okloom:no-auto-merge"] } }),
+    ["no_auto_merge_label", "issue_label"],
+  );
+  // okloom:needs-review を Issue に付けたときの動きは変えない（escalateLabels に書いたときだけ人に回す）
+  assert.equal(judgeApproval({ ...clean, issueLabels: ["okloom:needs-review"] }).autoMerge, true);
+});
+
+test("okloom:no-auto-merge は、GitHub と GitLab の口が作るラベルの一覧にあり、判定は口が返すラベルだけから決める（#288）", () => {
+  // GitHub（github.ts）と GitLab（gitlab.ts）の ensureLabels は、どちらも OKLOOM_LABELS を作る
+  assert.ok(OKLOOM_LABELS.some((label) => label.name === LABEL_NO_AUTO_MERGE));
+  // 判定は置き場所を知らない。どの口でも、Issue のラベルにあれば同じ規則に当たる
+  for (const issueLabels of [[LABEL_NO_AUTO_MERGE], ["okloom", LABEL_NO_AUTO_MERGE, "x"]]) {
+    assert.deepEqual(rulesOf({ ...clean, issueLabels }), ["no_auto_merge_label"]);
+  }
+});
+
 test("当たった規則はすべて、決まった順に返す", () => {
   const decision = judgeApproval({
     rules: {
@@ -165,7 +201,7 @@ test("当たった規則はすべて、決まった順に返す", () => {
     },
     projectDir: "app",
     changes: [change("app/src/a.ts", 5), change("app/package.json"), change("docs/a.md")],
-    issueLabels: ["x"],
+    issueLabels: ["x", "okloom:no-auto-merge"],
     issueEdit: { untrusted: [] },
     e2e: { passedCommands: 0, evidenceFiles: 0 },
     modes: { ...DEFAULT_MODES, evaluator: "off" },
@@ -182,6 +218,7 @@ test("当たった規則はすべて、決まった順に返す", () => {
       "waterfall_profile",
       "incident_high_severity",
       "security_issue",
+      "no_auto_merge_label",
       "outside_project",
       "dependency_files",
       "escalate_path",
