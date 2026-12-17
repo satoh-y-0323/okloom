@@ -10,7 +10,9 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { readRunRecords, runsDirOf } from "./records.ts";
+import { describeRecords } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
+import { leftProcessState, stopLeftProcess } from "./testing/left-process.ts";
 import {
   argOf,
   baseCommit,
@@ -25,6 +27,10 @@ import {
   workDir,
   worker,
 } from "./testing/run-e2e-fixture.ts";
+
+/** 起動の出力に書かれた実行記録の置き場所。書かれていなければ undefined */
+const runDirIn = (run: { stdout: string; stderr: string }): string | undefined =>
+  /実行記録: (.+)/.exec(`${run.stdout}\n${run.stderr}`)?.[1]?.trim();
 
 // M5 #165 構成と effort
 test("effort：設定で固定した effort を作業役と評価役の --effort に渡し、構成と理由と一緒に run.json に残す", () => {
@@ -202,15 +208,8 @@ test("作業役がコミットを作らなければ、検証ゲートと評価�
 /** このファイルのテストが残したかもしれないプロセス。テストが落ちても必ず止める */
 const leftPidFiles: string[] = [];
 after(() => {
-  for (const file of leftPidFiles) {
-    const pid = existsSync(file) ? Number(readFileSync(file, "utf8")) : Number.NaN;
-    if (!Number.isInteger(pid) || pid <= 0) continue;
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // もう止まっている
-    }
-  }
+  // PID は使い回されるので、印の付いた残したプロセスのときだけ止める（Issue #257）
+  for (const file of leftPidFiles) stopLeftProcess(file);
 });
 
 test("作業役と評価役が worktree に残したプロセスを、claude が終わったら止めて実行記録に残す（M5 #185）", () => {
@@ -248,7 +247,11 @@ test("作業役と評価役が worktree に残したプロセスを、claude が
     const pids = [workerDirect, workerOrphan, evaluatorOrphan].map((file) =>
       Number(readFileSync(file, "utf8")),
     );
-    for (const pid of pids) assert.equal(pidAlive(pid), false, `PID ${pid} が残っています`);
+    // PID が生きていても、コマンドラインに印がなければ使い回された別のプロセス（Issue #257）
+    for (const file of [workerDirect, workerOrphan, evaluatorOrphan]) {
+      const left = leftProcessState(file);
+      assert.equal(left.alive, false, `残っています: ${left.detail}\n${result.detail}`);
+    }
     assert.ok(
       outside.pid !== undefined && pidAlive(outside.pid),
       "worktree の外のプロセスを止めました",
@@ -454,7 +457,11 @@ test("費用：残りを --max-budget-usd とプロンプトで渡し、合計�
   );
   const first = overshoot.run("--no-merge");
   assert.equal(first.status, 1, first.detail);
-  assert.equal(overshoot.calls().length, 1, first.detail);
+  assert.equal(
+    overshoot.calls().length,
+    1,
+    `${first.detail}\n${describeRecords(runDirIn(first) ?? runsDirOf(user))}`,
+  );
   assert.equal(argOf(overshoot.calls()[0], "--max-budget-usd"), "1");
   assert.deepEqual(overshoot.issue(30)?.labels, [
     "okloom",

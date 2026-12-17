@@ -13,7 +13,8 @@ import {
   spawn,
   spawnSync,
 } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** 長い出力は先頭と末尾を残す。CI の記録が読めなくなるほど長くしない */
@@ -74,6 +75,12 @@ export const fakeClaudeLog = (script: string): CallLog => ({
   file: `${script}.calls.jsonl`,
 });
 
+/** 偽の claude の起動の記録（`--version` を含む。`<台本>.launches.jsonl`。Issue #257） */
+export const fakeClaudeLaunchLog = (script: string): CallLog => ({
+  title: `偽の claude の起動（--version を含む。この起動の分。${script}.launches.jsonl）`,
+  file: `${script}.launches.jsonl`,
+});
+
 /** 偽の gh と偽の claude の両方の記録（どちらかを使わないテストは undefined を渡す） */
 export function fakeLogs(files: {
   ghState?: string | undefined;
@@ -81,7 +88,9 @@ export function fakeLogs(files: {
 }): CallLog[] {
   return [
     ...(files.ghState === undefined ? [] : [fakeGhLog(files.ghState)]),
-    ...(files.script === undefined ? [] : [fakeClaudeLog(files.script)]),
+    ...(files.script === undefined
+      ? []
+      : [fakeClaudeLog(files.script), fakeClaudeLaunchLog(files.script)]),
   ];
 }
 
@@ -214,4 +223,50 @@ export function startCli(
     });
   });
   return { child, done, stdout: () => stdout };
+}
+
+/** 中身も載せる記録のファイル（実行記録・ログ）。ほかは名前と大きさだけ */
+const RECORD_TEXT = /\.(json|jsonl|log|txt|md)$/;
+/** ファイルごと・全体の上限。CI の記録が読めなくなるほど長くしない */
+const MAX_RECORD_FILE = 3000;
+const MAX_RECORDS = 40_000;
+
+function filesUnder(dir: string): string[] {
+  const result: string[] = [];
+  const walk = (current: string): void => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      const path = join(current, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else result.push(path);
+    }
+  };
+  walk(dir);
+  return result.sort();
+}
+
+/**
+ * 実行記録の置き場所（`okloom run`・`okloom eval` の実行 1 つの run.json・試行の記録・setup のログなど）の中身を、
+ * 確かめが合わなかったときの失敗の文に載せる形にする（Issue #257）。テストの一時ディレクトリは CI に残らないので、
+ * 結末を決めた理由とログをここで文にしておく
+ */
+export function describeRecords(dir: string): string {
+  if (!existsSync(dir)) return `--- 実行記録（${dir}） ---\n（ありません）`;
+  const parts: string[] = [`--- 実行記録（${dir}） ---`];
+  let total = 0;
+  for (const file of filesUnder(dir)) {
+    const name = relative(dir, file).replace(/\\/g, "/");
+    const size = statSync(file).size;
+    if (!RECORD_TEXT.test(name) || total >= MAX_RECORDS) {
+      parts.push(`[${name}]（${size} バイト）`);
+      continue;
+    }
+    const text = readFileSync(file, "utf8");
+    const body =
+      text.length > MAX_RECORD_FILE
+        ? `${text.slice(0, MAX_RECORD_FILE / 2)}\n…（${text.length - MAX_RECORD_FILE} 文字を省略）…\n${text.slice(-MAX_RECORD_FILE / 2)}`
+        : text;
+    total += body.length;
+    parts.push(`[${name}]（${size} バイト）\n${body}`);
+  }
+  return parts.join("\n");
 }
