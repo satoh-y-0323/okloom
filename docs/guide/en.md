@@ -369,7 +369,17 @@ okloom pack add <git URL or path> --ref <tag>
 }
 ```
 
-A bare `<name>` without a version also works, with a warning. Commit the copies and the settings and open a PR. Okloom reads the settings and the packs from the base commit, so the worker cannot change a pack.
+A bare `<name>` without a version also works, with a warning.
+
+The copies keep exactly the content of the pack's commit; Okloom does not reformat them to your project's style. A pack's style often differs from your project's formatter, so exclude `.okloom/packs/` from your project's formatter and linter once (`okloom pack add` and `update` also print this). Otherwise the check fails on formatting right after the copy.
+
+| Tool | How to exclude |
+|---|---|
+| Biome | Add `"!**/.okloom/packs"` to `files.includes` in `biome.json` (e.g. `["**", "!**/.okloom/packs"]`) |
+| Prettier | Add `.okloom/packs/` to `.prettierignore` |
+| ESLint | Add `".okloom/packs/"` to `ignores` in `eslint.config.js` |
+
+Commit the copies and the settings and open a PR. Okloom reads the settings and the packs from the base commit, so the worker cannot change a pack.
 
 ### 7.2 Checking the layered result
 
