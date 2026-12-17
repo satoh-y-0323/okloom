@@ -1,7 +1,7 @@
 {
   "version": 1,
   "title": "バックグラウンドから戻ったときに、送れていない ToDo を送り直す",
-  "base": "cac881b80a9714970722d31eb03af28cf7a690c0",
+  "base": "37c8e9b23015d101a7ae3cafce3ea7ca7b2cf5fa",
   "expect": "solved",
   "checks": [
     {

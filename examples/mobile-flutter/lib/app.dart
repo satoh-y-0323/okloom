@@ -190,10 +190,15 @@ class _TodoHomeState extends State<TodoHome> {
     super.dispose();
   }
 
+  // 受け付けたらすぐ入力欄を空にし、保存と同期はその後で待つ。同期の後で空にすると、同期が遅い間に
+  // 打った次の文字まで消える（ルートの docs/decisions.md「M7 #282」）
   Future<void> _add() async {
-    final problem = await c.add(input.text);
+    final title = input.text;
+    final problem = validateTitle(title);
     setState(() => error = problem);
-    if (problem == null) input.clear();
+    if (problem != null) return;
+    input.clear();
+    await c.add(title);
   }
 
   @override

@@ -71,5 +71,28 @@ void main() {
       expect(server.state()['todos'], isEmpty);
       expect(server.state()['droppedRequests'], 1);
     });
+
+    test('hold の間は応答を返さず、release で返す', () async {
+      Future<void> control(String action) => HttpClient()
+          .postUrl(Uri.parse('http://127.0.0.1:${server.port}/control/$action'))
+          .then((r) => r.close())
+          .then((r) => r.drain<void>());
+      await control('hold');
+      var answered = false;
+      final pushed = client
+          .push(const [Todo(id: 'a', title: 'x')])
+          .whenComplete(() => answered = true);
+      // サーバーが要求を受けて止めたことを、状態の数で待つ
+      while (server.state()['heldRequests'] != 1) {
+        await Future<void>.delayed(Duration.zero);
+      }
+      expect(answered, isFalse);
+      expect(server.state()['acceptedRequests'], 0);
+
+      await control('release');
+      expect(await pushed, {'a'});
+      expect(server.state()['holding'], isFalse);
+      expect(server.state()['acceptedRequests'], 1);
+    });
   });
 }

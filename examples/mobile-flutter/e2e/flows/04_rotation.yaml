@@ -1,4 +1,6 @@
-# 回転：横向きは一覧と詳細を並べ、縦向きに戻しても入力中の文字は消えず、詳細は別の画面で開く
+# 回転：横向きは一覧と詳細を並べ、縦向きに戻しても入力中の文字は消えず、詳細は別の画面で開く。
+# 同期の応答は「draft」を確かめるまで止めておく。同期が遅い間に打った文字が、足した題名の後ろに付いたり
+# 同期の後で消えたりしないことも確かめる（ルートの docs/decisions.md「M7 #282」）
 appId: ${APP_ID}
 name: 画面の回転
 ---
@@ -13,6 +15,10 @@ name: 画面の回転
     visible:
       id: first-frame
     timeout: 120000
+- runScript:
+    file: scripts/control.js
+    env:
+      ACTION: hold
 - tapOn:
     id: new-title
 - inputText: Rotate me
@@ -37,6 +43,12 @@ name: 画面の回転
 - inputText: draft
 - setOrientation: PORTRAIT
 - waitForAnimationToEnd
+- assertVisible: draft
+- runScript:
+    file: scripts/control.js
+    env:
+      ACTION: release
+- assertVisible: 'Rotate me\n同期済み'
 - assertVisible: draft
 - assertNotVisible:
     id: detail-pane
