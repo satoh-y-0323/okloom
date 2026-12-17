@@ -72,9 +72,8 @@ E2E のビルドは、アプリの同期の上限（`SYNC_TIMEOUT_SECONDS`、既
 | `e2e-results/<OS>/maestro/` | フローが撮ったスクリーンショット（PNG）と、Maestro の操作の記録（`debug/`） |
 | `e2e-results/<OS>/server-state.json` | 終わったときの同期のサーバーの状態 |
 | `e2e-results/android/device.log` | エミュレーターの起動の出力とカーネルの出力（`-show-kernel`） |
-| `e2e-results/android/logcat.txt` | 起動しきってから止めるまでの端末のログ（落ちたときの原因を調べる） |
-| `e2e-results/android/emulator-logcat.txt` | 起動から止めるまでの端末のログ。エミュレーターが adb を通さずに書くので、adb のつながりが切れても残る |
-| `e2e-results/android/host-load.txt` | 手元の機械の負荷を 1 秒ごと（Linux は `vmstat`、macOS は `vm_stat`） |
+| `e2e-results/android/logcat.txt` | 起動から止めるまでの端末のログ（重さはすべて）。エミュレーターが adb を通さずに書くので、adb のつながりが切れても残る。adb で端末のログを流すと起動しきった直後に adb のつながりが切れることがあるので、adb では流さない（ルートの `docs/decisions.md`「M7 #259」） |
+| `e2e-results/android/host-load.txt` | 手元の機械の負荷を 1 秒ごと（Linux は `vmstat -t`。CPU の列は `us sy id wa st gu` で、最後の `gu` は仮想機械（エミュレーター）の実行に使った割合。macOS は `vm_stat`） |
 | `e2e-results/android/device-stderr.log` | エミュレーターの標準エラー |
 | `e2e-results/<OS>/maestro-output.txt` | Maestro の出力 |
 | `e2e-results/android/diagnosis.txt` | 落ちたときだけ。エミュレーターのプロセスが動いていたか・`adb devices -l`・各ログの末尾（同じ内容を標準エラーにも出す） |
