@@ -9,8 +9,7 @@
 //   maestro-output.txt  Maestro の出力
 //   driver-startup-timeout.txt  Maestro のドライバーの準備が上限に当たって止まったときの、上限と経った時間
 //   device.log          端末の起動の出力（Android。標準エラーは device-stderr.log）
-//   logcat.txt          起動しきってから止めるまでの端末のログ（Android。adb の logcat）
-//   emulator-logcat.txt 起動から止めるまでの端末のログ（Android。エミュレーターが adb を通さずに書くので、
+//   logcat.txt          起動から止めるまでの端末のログ（Android。エミュレーターが adb を通さずに書くので、
 //                       adb のつながりが切れても残る。カーネルの出力は device.log に出る）
 //   host-load.txt       手元の機械の負荷を 1 秒ごと（Android。Linux は vmstat、macOS は vm_stat）
 //   diagnosis.txt       落ちたときの端末の状態（Android。プロセス・adb の見え方・各ログの末尾）。
@@ -173,8 +172,6 @@ class AndroidDevice implements Device {
   int? _port;
   Process? _emulator;
   int? _emulatorExit;
-  Process? _logcat;
-  Future<void>? _logcatDone;
   Process? _loadRecorder;
   Future<void>? _loadRecorderDone;
 
@@ -198,8 +195,9 @@ class AndroidDevice implements Device {
     _port = await _freePort();
     // 毎回まっさらな端末にする。-read-only は、AVD に書かず（前の回の権限やデータを持ち越さない）、
     // 同じ AVD のエミュレーターをほかの E2E と同時に動かせる。
-    // 端末のログ（-logcat-output）とカーネルの出力（-show-kernel）は、エミュレーターが adb を通さずに書く。
-    // CI で adb のつながりが切れた瞬間の、端末の側の記録を残すため（ルートの docs/decisions.md「M7 #259」）
+    // 端末のログ（-logcat-output。重さはすべて）とカーネルの出力（-show-kernel）は、エミュレーターが
+    // adb を通さずに書く。adb で端末のログを流さないのは、起動しきった直後に起動からたまったログを
+    // adb で流し始めると、その直後に adb のつながりが切れることがあるため（ルートの docs/decisions.md「M7 #259」）
     final emulator = await Process.start('emulator', [
       '-avd',
       avd,
@@ -213,9 +211,9 @@ class AndroidDevice implements Device {
       '-gpu',
       'swiftshader_indirect',
       '-logcat',
-      '*:i',
+      '*:v',
       '-logcat-output',
-      '${results.path}/emulator-logcat.txt',
+      '${results.path}/logcat.txt',
       '-show-kernel',
     ], runInShell: Platform.isWindows);
     _emulator = emulator;
@@ -261,21 +259,6 @@ class AndroidDevice implements Device {
         'e2e/setup.sh で作り直してください',
       );
     }
-    // 起動しきってから止めるまでの端末のログを、落ちたときの原因を調べる証拠に残す
-    final logcat = await Process.start('adb', [
-      '-s',
-      id,
-      'logcat',
-      '-b',
-      'main,system,crash',
-      '-v',
-      'threadtime',
-    ], runInShell: Platform.isWindows);
-    _logcat = logcat;
-    _logcatDone = logcat.stdout.pipe(
-      File('${results.path}/logcat.txt').openWrite(),
-    );
-    unawaited(logcat.stderr.drain<void>());
     // 画面の動きを止め、操作と待ちを安定させる
     for (final key in [
       'window_animation_scale',
@@ -335,15 +318,6 @@ class AndroidDevice implements Device {
         .then<int?>((code) => code)
         .timeout(const Duration(minutes: 1), onTimeout: () => null);
     if (code == null) emulator.kill(ProcessSignal.sigkill);
-    // 端末が止まれば logcat も終わる。終わらなければ止める
-    final logcat = _logcat;
-    if (logcat != null) {
-      final logcatCode = await logcat.exitCode
-          .then<int?>((code) => code)
-          .timeout(const Duration(seconds: 30), onTimeout: () => null);
-      if (logcatCode == null) logcat.kill(ProcessSignal.sigkill);
-      await _logcatDone;
-    }
     // 負荷の記録は自分では終わらないので止める
     final recorder = _loadRecorder;
     if (recorder != null) {
@@ -405,8 +379,7 @@ class AndroidDevice implements Device {
     for (final (name, path) in [
       ('エミュレーターの標準エラー', '${results.path}/device-stderr.log'),
       ('エミュレーターの出力', '${results.path}/device.log'),
-      ('端末のログ（adb の logcat）', '${results.path}/logcat.txt'),
-      ('端末のログ（エミュレーターが書く。adb を通らない）', '${results.path}/emulator-logcat.txt'),
+      ('端末のログ（エミュレーターが書く。adb を通らない）', '${results.path}/logcat.txt'),
       ('手元の機械の負荷（1 秒ごと）', '${results.path}/host-load.txt'),
       if (uid.isNotEmpty) ('adb のサーバーのログ', '$tmp/adb.$uid.log'),
     ]) {
