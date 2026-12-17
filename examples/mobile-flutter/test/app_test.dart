@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -18,15 +19,17 @@ class MemoryStore extends TodoStore {
   Future<void> save(List<Todo> todos) async => saved = todos;
 }
 
-/// online が false の間は送れない同期
+/// online が false の間は送れない同期。hold があれば、それが終わるまで応答しない
 class FakeSync extends SyncClient {
   FakeSync() : super(Uri.parse('http://127.0.0.1'));
   bool online = true;
+  Completer<void>? hold;
   final received = <String>[];
 
   @override
   Future<Set<String>> push(List<Todo> todos) async {
     if (!online) throw SyncUnavailable('切れています');
+    await hold?.future;
     received.addAll(todos.map((t) => t.title));
     return {for (final t in todos) t.id};
   }
@@ -72,6 +75,28 @@ void main() {
     expect(find.text('同期済み'), findsOneWidget);
     expect(store.saved.single.synced, isTrue);
     expect(sync.received, ['牛乳を買う']);
+  });
+
+  testWidgets('同期の応答を待たずに入力欄を空にし、待つ間に打った文字は消さない', (tester) async {
+    await pumpApp(tester);
+    sync.hold = Completer<void>();
+    await tester.enterText(find.byType(TextField), '牛乳を買う');
+    await tester.tap(find.text('追加'));
+    await tester.pump();
+    expect(find.text('未送信'), findsOneWidget);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      '',
+    );
+
+    await tester.enterText(find.byType(TextField), 'draft');
+    sync.hold!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('同期済み'), findsOneWidget);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      'draft',
+    );
   });
 
   testWidgets('空の題名は断る', (tester) async {

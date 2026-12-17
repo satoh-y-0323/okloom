@@ -176,6 +176,11 @@ jobs:
       run:
         working-directory: examples/mobile-flutter
         shell: bash
+    env:
+      # 起動しきった後の adb の切断（起動 1 回あたり約 2%）は、引き金を記録から決められなかった。adb のサーバーの
+      # ログ（adb.*.log。artifact に残す）に、つながりの出来事（どちらがどう閉じたか）も書かせる（ルートの
+      # docs/decisions.md「M7 #282」）
+      ADB_TRACE: ${{ matrix.platform == 'android' && 'transport' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -187,6 +192,25 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      # NDK（約 1 GB）を毎回ダウンロードすると、途中で接続が切れて setup が落ちることがある（ルートの
+      # docs/decisions.md「M7 #282」）。版は e2e/setup.sh が入れるもの。鍵は NDK の版と OS
+      - name: find the NDK version (Android)
+        id: ndk
+        if: matrix.platform == 'android'
+        # e2e/ の中で読む（コマンドに e2e の字句を書くと、okloom init のコマンドの発見が E2E の候補に数える）
+        working-directory: examples/mobile-flutter/e2e
+        run: echo "version=$(grep -o 'ndk;[0-9.]*' setup.sh | cut -d';' -f2)" >> "$GITHUB_OUTPUT"
+      - name: restore the NDK (Android)
+        id: ndk-cache
+        if: matrix.platform == 'android'
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/mobile-tools/android-sdk/ndk/${{ steps.ndk.outputs.version }}
+          key: android-ndk-${{ runner.os }}-${{ steps.ndk.outputs.version }}
+      # 戻した NDK に印を置く。setup の後も印が残っていれば、setup は NDK を入れ直していない（ダウンロードしていない）
+      - name: mark the restored NDK (Android)
+        if: steps.ndk-cache.outputs.cache-hit == 'true'
+        run: touch "$RUNNER_TEMP/mobile-tools/android-sdk/ndk/${{ steps.ndk.outputs.version }}/.okloom-restored"
       - name: install Flutter, Maestro and the ${{ matrix.platform }} tools
         run: |
           tools="$RUNNER_TEMP/mobile-tools"
@@ -198,6 +222,17 @@ jobs:
           for dir in "$ANDROID_HOME/emulator" "$ANDROID_HOME/platform-tools" "$tools/maestro/bin" "$tools/flutter/bin/cache/dart-sdk/bin" "$tools/flutter/bin" "$JAVA_HOME/bin"; do
             echo "$dir" >> "$GITHUB_PATH"
           done
+      - name: check that the restored NDK was not downloaded again (Android)
+        if: steps.ndk-cache.outputs.cache-hit == 'true'
+        run: |
+          test -f "$ANDROID_HOME/ndk/${{ steps.ndk.outputs.version }}/.okloom-restored"
+          echo "NDK ${{ steps.ndk.outputs.version }} は取り置きから戻し、setup はダウンロードしませんでした"
+      - name: save the NDK (Android)
+        if: matrix.platform == 'android' && steps.ndk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: ${{ runner.temp }}/mobile-tools/android-sdk/ndk/${{ steps.ndk.outputs.version }}
+          key: ${{ steps.ndk-cache.outputs.cache-primary-key }}
       - run: flutter pub get --enforce-lockfile
       - run: flutter analyze
       - run: dart format --output=none --set-exit-if-changed lib test e2e
