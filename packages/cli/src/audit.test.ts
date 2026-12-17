@@ -25,12 +25,14 @@ import {
   auditFileOf,
   auditSecurity,
   canonicalJson,
+  commitChanges,
   createAuditRedactor,
   displayPath,
   filterAudit,
   GENESIS_HASH,
   hashOf,
   pullRequestSettled,
+  summaryOf,
   traceActivity,
   verifyAuditText,
 } from "./audit.ts";
@@ -428,4 +430,88 @@ test("ロックは経った時間ではなく持ち主の状態で取り上げ�
   assert.equal(existsSync(lock), true);
   rmSync(lock);
   assert.equal(appendAuditEvents(audit, [event("b")]).length, 1);
+});
+
+test("試行のコミットで変わったファイルを、git の差分から追加・変更・削除で求め、読めなければ理由を残す", () => {
+  const repo = join(dir, "changes");
+  mkdirSync(join(repo, "src"), { recursive: true });
+  const git = (...args: string[]): string => {
+    const r = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git("init", "--quiet");
+  git("config", "user.name", "t");
+  git("config", "user.email", "t@example.invalid");
+  git("config", "commit.gpgsign", "false");
+  writeFileSync(join(repo, "a.txt"), "a\n");
+  writeFileSync(join(repo, "src", "old name.txt"), "b\n");
+  git("add", "-A");
+  git("commit", "--quiet", "-m", "base");
+  const base = git("rev-parse", "HEAD");
+  writeFileSync(join(repo, "a.txt"), "a2\n");
+  git("mv", "src/old name.txt", "src/new name.txt");
+  writeFileSync(join(repo, "c.txt"), "c\n");
+  git("add", "-A");
+  git("commit", "--quiet", "-m", "change");
+  const head = git("rev-parse", "HEAD");
+
+  // 名前の変更は削除と追加。空白を含むパスもそのまま
+  assert.deepEqual(commitChanges(repo, base, head), {
+    from: base,
+    to: head,
+    files: [
+      { path: "a.txt", status: "modified" },
+      { path: "c.txt", status: "added" },
+      { path: "src/new name.txt", status: "added" },
+      { path: "src/old name.txt", status: "deleted" },
+    ],
+    omitted: 0,
+  });
+  assert.deepEqual(commitChanges(repo, head, head), {
+    from: head,
+    to: head,
+    files: [],
+    omitted: 0,
+  });
+  const missing = "0123456789".repeat(4);
+  const unreadable = commitChanges(repo, base, missing);
+  assert.match(String(unreadable.unreadable), /を読めません/);
+  assert.equal(unreadable.files, undefined);
+});
+
+test("試行の要約は変えたファイルの数を出し、この項目より前の行は「記録なし」と出す", () => {
+  const attempt = (changes: unknown): AuditEvent =>
+    event("a", {
+      type: "attempt",
+      data: {
+        attempt: 1,
+        outcome: "passed",
+        worker: {
+          activity: { reads: [], writes: [], commands: ["cat > a"] },
+          ...(changes === undefined ? {} : { changes: changes as AuditEvent["data"] }),
+        },
+        gate: null,
+        evaluator: null,
+        hooks: [],
+      },
+    });
+  const files = [
+    { path: "a", status: "added" },
+    { path: "b", status: "modified" },
+    { path: "c", status: "modified" },
+  ];
+  assert.match(
+    summaryOf(attempt({ from: "x", to: "y", files, omitted: 2 })),
+    /書く 0・コマンド 1・変えたファイル 5（追加 1・変更 2・削除 0・ほか 2）/,
+  );
+  assert.match(
+    summaryOf(attempt({ from: "x", to: "x", files: [], omitted: 0 })),
+    /変えたファイル 0・/,
+  );
+  assert.match(
+    summaryOf(attempt({ from: "x", to: "y", unreadable: "…" })),
+    /変えたファイル 読めない/,
+  );
+  assert.match(summaryOf(attempt(undefined)), /変えたファイル 記録なし/);
 });

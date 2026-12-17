@@ -96,6 +96,7 @@ function fixture(name: string) {
     "app/check.mjs": CHECK,
     "app/e2e.mjs": E2E,
     "app/src/value.txt": "base\n",
+    "app/src/old.txt": "old\n",
   });
   git(["add", "-A"], seed);
   git(["commit", "--quiet", "-m", "init"], seed);
@@ -153,9 +154,13 @@ const worker: FakeRun = {
     { tool: "Edit", input: { file_path: "check.mjs", old_string: "a", new_string: "b" } },
     { tool: "Bash", input: { command: `node check.mjs && echo ${TOKEN}` } },
     { tool: "Bash", input: { command: `echo ${ENV_SECRET} owner@example.com` } },
+    // Write・Edit を使わずに書く・消す（監査ログの「書く」には入らないが、変えたファイルには入る。M7 #269）
+    { tool: "Bash", input: { command: "cat > src/extra.txt <<'EOF'\nextra\nEOF" } },
+    { tool: "Bash", input: { command: "git rm --quiet src/old.txt" } },
   ],
-  writeFiles: { "src/value.txt": "ok\n" },
+  writeFiles: { "src/value.txt": "ok\n", "src/extra.txt": "extra\n" },
   commands: [
+    ["git", "rm", "--quiet", "src/old.txt"],
     ["git", "add", "-A"],
     ["git", "commit", "--quiet", "-m", "value を ok"],
   ],
@@ -211,7 +216,7 @@ test("okloom run の終わりに、取り込み・試行・結末・自動マー
   assert.deepEqual(workerActivity.reads, ["src/value.txt"]);
   assert.deepEqual(workerActivity.writes, ["src/value.txt"]);
   assert.deepEqual(workerActivity.searches, ["value（src）"]);
-  assert.equal((workerActivity.commands as string[]).length, 2);
+  assert.equal((workerActivity.commands as string[]).length, 4);
   assert.match((workerActivity.commands as string[])[0] ?? "", /^node check\.mjs/);
   assert.deepEqual(workerActivity.refused, [{ tool: "Edit", target: "check.mjs", by: "hook" }]);
   const hooks = attempt.hooks as Data[];
@@ -230,6 +235,16 @@ test("okloom run の終わりに、取り込み・試行・結末・自動マー
   assert.equal(evaluated.status, "pass");
   assert.deepEqual((evaluated.activity as Data).reads, ["src/value.txt"]);
   assert.deepEqual((evaluated.activity as Data).commands, ["git diff HEAD~1"]);
+  // 試行のコミットで変わったファイル（ツールに関係なく、git の差分から。パスはリポジトリのルートから）
+  const changes = (attempt.worker as Data).changes as Data;
+  assert.equal(changes.from, (data(started).base as Data).commit);
+  assert.deepEqual(changes.files, [
+    { path: "app/src/extra.txt", status: "added" },
+    { path: "app/src/old.txt", status: "deleted" },
+    { path: "app/src/value.txt", status: "modified" },
+  ]);
+  assert.equal(changes.omitted, 0);
+  assert.equal(changes.to, (attempt.worker as Data).commit);
   // ファイルの中身（Write の content）は載せない
   assert.doesNotMatch(JSON.stringify(attempt), /"content"/);
 
@@ -264,6 +279,64 @@ test("okloom run の終わりに、取り込み・試行・結末・自動マー
   assert.equal(sync.status, 0, sync.detail);
   assert.match(sync.stdout, /0 件を足しました/, sync.detail);
   assert.equal(f.lines().length, lines.length);
+
+  // 表示の要約にも、変えたファイルの数を出す
+  const table = f.okloom(["audit", "show", "--issue", "1"]);
+  assert.equal(table.status, 0, table.detail);
+  assert.match(
+    table.stdout,
+    /作業役 読む 1・書く 1・コマンド 4・変えたファイル 3（追加 1・変更 1・削除 1）/,
+    table.detail,
+  );
+});
+
+test("やり直した試行は、前の試行の終わりからの差分だけを変えたファイルに残す", () => {
+  const f = fixture("retry");
+  f.gh({ issues: [issue(4)], permissions: { alice: "write" } });
+  const first: FakeRun = {
+    expect: { agent: "okloom:worker" },
+    trace: [{ tool: "Bash", input: { command: "python - <<'EOF'\n...\nEOF" } }],
+    writeFiles: { "src/value.txt": "ok\n", "src/draft.txt": "draft\n" },
+    commands: [
+      ["git", "add", "-A"],
+      ["git", "commit", "--quiet", "-m", "1 回目"],
+    ],
+    result: "1 回目",
+    costUsd: 0.5,
+  };
+  const failing: FakeRun = {
+    ...evaluator,
+    structuredOutput: {
+      criteria: [{ index: 1, result: "fail", reason: "下書きが残っている", evidence: [] }],
+      concerns: [],
+      summary: "下書きを消す",
+    },
+  };
+  const second: FakeRun = {
+    expect: { agent: "okloom:worker" },
+    trace: [{ tool: "Bash", input: { command: "git rm --quiet src/draft.txt" } }],
+    commands: [
+      ["git", "rm", "--quiet", "src/draft.txt"],
+      ["git", "commit", "--quiet", "-m", "2 回目"],
+    ],
+    result: "2 回目",
+    costUsd: 0.5,
+  };
+  const run = f.okloom(["run"], [first, failing, second, evaluator]);
+  assert.equal(run.status, 0, run.detail);
+
+  const attempts = f.lines().filter((l) => l.event.type === "attempt");
+  assert.equal(attempts.length, 2, JSON.stringify(attempts));
+  const changesOf = (line: AuditLine | undefined): Data =>
+    (data(line).worker as Data).changes as Data;
+  const [one, two] = attempts.map(changesOf);
+  assert.deepEqual(one?.files, [
+    { path: "app/src/draft.txt", status: "added" },
+    { path: "app/src/value.txt", status: "modified" },
+  ]);
+  // 2 回目は 1 回目の終わりの HEAD からの差分だけ（1 回目の変更は入らない）
+  assert.equal(two?.from, one?.to);
+  assert.deepEqual(two?.files, [{ path: "app/src/draft.txt", status: "deleted" }]);
 });
 
 test("人の承認（レビュー・ラベル・マージ）を okloom audit sync が拾い、緊急停止と再開も残り、show で絞れる", () => {

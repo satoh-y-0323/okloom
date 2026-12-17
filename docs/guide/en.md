@@ -295,6 +295,8 @@ Runs from trial mode are counted too. A local PR (a branch) is waiting for a dec
 
 What the agents read and changed (paths only), the commands they ran, what the hooks stopped, the gate and evaluator verdicts, and who merged or approved each PR are appended to `okloom/audit/audit.jsonl` in the git common directory, each line chained to the hash of the previous one.
 
+In an attempt line, "read" and "write" count the files the worker read or wrote with the Read, Write and Edit tools. Files written with `cat >` or a script are not in them. However the worker changed them, the files changed by the attempt's commits (added, modified, deleted; paths from the repository root) are recorded under "changed files", from the git diff. `okloom audit show` prints the counts, and `--json` the list.
+
 ```sh
 okloom audit show --issue <number>       # read by Issue
 okloom audit show --since 2026-12-01     # read by period
