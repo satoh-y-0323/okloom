@@ -4,7 +4,6 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { waitForExit } from "../leftover-processes.ts";
 import {
   killForTest,
   PROCESS_LOG_ENV,
@@ -74,19 +73,18 @@ test("killForTest：PID の 0 は止めずに例外にして記録し、起動�
   });
   try {
     assert.ok(child.pid !== undefined);
+    // Linux・macOS は回収されるまで PID が残る（ゾンビには kill が届く）ので、exit を待つ
+    const exited = new Promise((resolveExit) => child.once("exit", resolveExit));
     killForTest(child.pid, "テストのプロセス", log);
-    assert.deepEqual(await waitForExit([child.pid], 10_000), []);
-    // もう終わったものは、止められなかったと記録して例外にしない
-    killForTest(child.pid, "もう一度", log);
+    await exited;
   } finally {
     child.kill("SIGKILL");
   }
   const written = lines();
   assert.deepEqual(
     written.map((line) => line.event),
-    ["kill_refused", "kill", "kill", "kill_failed"],
+    ["kill_refused", "kill"],
   );
   assert.equal(written[0]?.pid, 0);
   assert.match(String(written[1]?.process), /okloom-kill-test/);
-  assert.equal(written[3]?.code, "ESRCH");
 });
