@@ -407,3 +407,14 @@ test("依存の脆弱性を直す更新は、approval.vulnerabilityUpdates の�
   // 依存の脆弱性の対応でなければ、いままでどおり依存の規則に当たる
   assert.deepEqual(rulesOf({ ...input, vulnerability: null }), ["dependency_files"]);
 });
+
+test("ステージングの一時環境の片付けが落ちたら、規則に関係なく人に回し、落ちたコマンドを根拠に載せる（#311）", () => {
+  const [hit] = judgeApproval({
+    ...clean,
+    stagingCleanupFailed: { name: "okloom-run-1", commands: ["sam delete --no-prompts"] },
+  }).hits;
+  assert.equal(hit?.rule, "staging_cleanup_failed");
+  assert.match(hit?.detail ?? "", /okloom-run-1/);
+  assert.deepEqual(hit?.items, ["sam delete --no-prompts"]);
+  assert.deepEqual(rulesOf({ ...clean, stagingCleanupFailed: null }), []);
+});

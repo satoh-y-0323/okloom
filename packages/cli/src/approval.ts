@@ -46,6 +46,10 @@ export const APPROVAL_RULES = [
    * 人に回す（M7 #235）
    */
   "mobile_platform_unverified",
+  /**
+   * ステージングへのデプロイの段（設定の staging）で、一時環境の片付けが落ちた。規則に関係なく人に回す（#311）
+   */
+  "staging_cleanup_failed",
   /** 検証の段か hook のモード（設定の modes）が enforce でない。規則に関係なく人に回す（M2 #59） */
   "verification_relaxed",
   /** プロセスプロファイル（設定の profile）が waterfall。規則に関係なく人に回す（M5 #166） */
@@ -118,6 +122,14 @@ export type ApprovalInput = {
    * 省略時は空
    */
   readonly unverifiedPlatforms?: readonly { readonly platform: string; readonly reason: string }[];
+  /**
+   * ステージングへのデプロイの段（#311）で片付けが落ちたなら、一時環境の名前と落ちたコマンド。落ちていない・段を
+   * 動かしていなければ null。省略時は null
+   */
+  readonly stagingCleanupFailed?: {
+    readonly name: string;
+    readonly commands: readonly string[];
+  } | null;
   /** 検証の段と hook のモード（設定の modes） */
   readonly modes: VerificationModes;
   /** プロセスプロファイル（設定の profile） */
@@ -193,6 +205,14 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
       detail:
         "スマホの E2E のうち、この機械で動かせず確かめていない OS があるので、人に回します（設定の e2e.platforms）",
       items: unverified.map((u) => `${u.platform}: ${u.reason}`),
+    });
+  }
+  const cleanupFailed = input.stagingCleanupFailed ?? null;
+  if (cleanupFailed !== null) {
+    hits.push({
+      rule: "staging_cleanup_failed",
+      detail: `ステージングの一時環境（${cleanupFailed.name}）の片付けが落ちたので、人に回します。残った資源を片付けてください`,
+      items: [...cleanupFailed.commands],
     });
   }
   const relaxed = MODE_TARGETS.filter((target) => input.modes[target] !== "enforce");

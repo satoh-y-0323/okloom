@@ -324,6 +324,62 @@ okloom perf propose --run --max 3    # run the profiler and open Issues for the 
 - Only proposals whose files exist in the base commit and whose evidence (function names and the like) appears verbatim in the profiler output become Issues. Proposals whose title or body still contains a secret or a local path, proposals that match an open Issue, and proposals beyond `--max` (default 3, up to 10) are not opened. The completion criteria of the Issue come from the config's `target`, `guards` and `runs`
 - Records are kept under `okloom/perf/<run ID>/` in the git common directory (collected output, logs, the claude record, and the proposals with the reasons some were not opened). Trial mode (`--local`) is not supported yet
 
+### 3.8 Deploying to staging
+
+With `staging` in `.okloom/config.json`, Okloom deploys a change that passed the verification gate and the evaluator (and the performance comparison) to a temporary environment made for the run, once, before it opens the PR. It checks that the app starts there and cleans up whether or not it passed. This catches differences that local emulators hardly reproduce: permissions, networking and resource settings. Without it nothing changes.
+
+```json
+{
+  "staging": {
+    "credentials": {
+      "AWS_ACCESS_KEY_ID": "OKLOOM_STAGING_AWS_ACCESS_KEY_ID",
+      "AWS_SECRET_ACCESS_KEY": "OKLOOM_STAGING_AWS_SECRET_ACCESS_KEY",
+      "AWS_REGION": "OKLOOM_STAGING_AWS_REGION"
+    },
+    "identity": {
+      "command": "aws sts get-caller-identity --query Account --output text",
+      "expect": ["123456789012"]
+    },
+    "deploy": ["node scripts/staging-deploy.mjs"],
+    "verify": ["node scripts/staging-verify.mjs"],
+    "cleanup": ["node scripts/staging-cleanup.mjs"],
+    "timeoutMinutes": 30,
+    "cleanupTimeoutMinutes": 30
+  }
+}
+```
+
+| Key | Meaning | Default |
+|---|---|---|
+| `credentials` | Environment variable names given to the stage's commands → the aliases set in the runner's environment. Aliases must start with `OKLOOM_STAGING_` (`OKLOOM_STAGING_NAME` and `OKLOOM_STAGING_EVIDENCE` are reserved) | (required) |
+| `identity` | The identity check. Okloom deploys only when the standard output of `command` (trimmed) equals one of `expect` exactly | (required) |
+| `deploy` | Deploy commands, run in order | (required) |
+| `verify` | Commands that check the app started. They write evidence to the directory in the environment variable `OKLOOM_STAGING_EVIDENCE` (HAR files are counted by requests and status codes) | (required) |
+| `cleanup` | Commands that remove the temporary environment. Once a deploy command ran, they always run, even after a failure. If one fails, the rest still run | (required) |
+| `timeoutMinutes` | Time limit (minutes) for deploy and verify. The Issue's remaining time wins if shorter | 30 |
+| `cleanupTimeoutMinutes` | Time limit (minutes) for cleanup, counted apart from the Issue's limit | 30 |
+
+Okloom gives the stage's commands the temporary environment's name in `OKLOOM_STAGING_NAME` (`okloom-<run ID>-<attempt>`). Use it for the stack or service name, so each run creates and removes its own environment. Overwriting a shared staging environment is not supported. The commands run through the shell in the project directory of the candidate commit's worktree. To keep one config for all three OSes, make them scripts that read the environment variables (`scripts/staging-*.mjs` in the example).
+
+The guards against touching production stay on.
+
+- Put the staging credentials in the runner's environment under aliases starting with `OKLOOM_STAGING_`. Okloom always removes the aliases from the environments of the worker, the evaluator, the verification gate, hooks and performance measurement, and gives them only to this stage's commands, renamed to the names in `credentials`. The stage's environment is sealed like the others, so real cloud credentials in the runner's environment (`AWS_ACCESS_KEY_ID` and so on) are not passed
+- Use credentials that only have access to staging (a separate account, or a role limited to its resources). `identity` checks every time that the credentials are the staging ones. If not, Okloom does not deploy and hands the Issue to a person
+- The stage's commands are deploys by nature, so the built-in command rules do not apply to them; only `production.deny` in the config does (for example, list the production config name in `production.deny`). Setup, check, E2E, the performance tests and the worker's hook still stop commands that touch production
+- Okloom cannot read the cloud bill. Besides the temporary environment and cleanup, set a budget alert on the staging account on the cloud side
+
+What happens on failure is below. Records are kept in `staging` of the run record and in `staging` of each attempt (logs of each command in `staging-<attempt>/`, with credential values and secret patterns redacted).
+
+| What failed | What happens |
+|---|---|
+| The identity check (missing alias, mismatched value, failed command) or `production.deny` | No deploy; handed to a person (the worker cannot fix it) |
+| Deploy or verify | Cleaned up, then the redacted tail of the output goes back to the worker for another try (outcome `staging_failed`, counted toward `maxFailures`) |
+| Cleanup (verify passed) | The PR is opened and handed to a person with `okloom:needs-review` (approval rule `staging_cleanup_failed`). The PR body names the leftover environment and the failed commands |
+| Cleanup (deploy or verify also failed) | Handed to a person without another try |
+| The Issue's cost or time limit | Before the stage, it does not run. If the time limit is reached during the stage, Okloom stops it, cleans up and hands the Issue to a person |
+
+The "ステージング" section of the PR body shows only the result and counts (passed commands, cleanup, evidence files and HAR request counts), never URLs or log contents. The emergency stop also applies before the deploy (checkpoint `staging`). Scoring (`okloom eval`, `okloom compare`) and security fixes (`okloom security --fix`) never run this stage.
+
 ## 4. Stopping and rolling back
 
 ### 4.1 Emergency stop and resume
@@ -521,7 +577,7 @@ It keeps the harness the same, swaps only the pack version, grades both and list
 - An Issue is an entry point for prompt injection. Okloom picks up only Issues whose author and every editor have write access, and gives the title and body to the agents as data, not instructions. Comments and PR reviews are not read (except answers to Okloom's questions on incident Issues)
 - Labels are not a permission check: people with the triage role can add labels
 - The worker is not sandboxed. Hooks and the verification gate stop dangerous operations and changes to protected paths, but they cannot catch everything. Run `okloom run` on a machine and account with no production secrets and with access limited to the repository
-- Operations that touch production (cloud deploys, mobile store submissions, publishing desktop app distributables) are stopped by the worker's hook and the verification gate, and command discovery never suggests them. Cloud, store and publishing credentials and GitHub tokens (`GH_TOKEN`, `GITHUB_TOKEN`) are removed from the environment given to the worker, the evaluator and the verification gate. Because of this, setup fails in projects whose `.npmrc` uses `GITHUB_TOKEN` to install private dependencies from GitHub Packages. You can add commands to stop with `production.deny` in the config
+- Operations that touch production (cloud deploys, mobile store submissions, publishing desktop app distributables) are stopped by the worker's hook and the verification gate, and command discovery never suggests them. Cloud, store and publishing credentials and GitHub tokens (`GH_TOKEN`, `GITHUB_TOKEN`) are removed from the environment given to the worker, the evaluator and the verification gate. Because of this, setup fails in projects whose `.npmrc` uses `GITHUB_TOKEN` to install private dependencies from GitHub Packages. You can add commands to stop with `production.deny` in the config. Deploying to staging (3.8) uses credentials that only have access to staging, kept under aliases and given only to that stage's commands
 - Security incidents (leaks, unauthorized access, exploited vulnerabilities) are never handled in public Issues. Take reports through GitHub's private vulnerability reporting, and use `okloom security <GHSA ID>` to draft a response plan locally
 
 For details, see "Security notes" in the [README](../../README.md) and chapters 12 and 13 of [architecture.md](../architecture.md).

@@ -183,6 +183,13 @@ import {
 } from "./report.ts";
 import { stackNotesAtRef } from "./stack-pack.ts";
 import {
+  formatStagingFeedback,
+  runStaging,
+  type StagingAttemptSummary,
+  stagingName,
+  withoutStagingAliases,
+} from "./staging.ts";
+import {
   CHECKPOINT_LABELS,
   createStopGuard,
   formatStoppedIssueComment,
@@ -1174,12 +1181,13 @@ async function runIssue(
     stop: null,
     vulnerability: picked.vulnerability,
     perf: null,
+    staging: null,
   });
   // 時間は実行を始めたとき（run.json の startedAt）から数える（decisions.md M2 #55）
   const budget = new Budget(config.budget, Date.parse(log.record.startedAt));
   // 調査キットの認証情報は、ランナーの側（情報源のコマンド）にだけ渡す。作業役・検証ゲート・評価役・hook・
   // 自動マージのコマンドに渡す環境からは取り除く（decisions.md「M6 #202」）
-  const childEnv = withoutCredentials(env, config.investigation);
+  const childEnv = withoutStagingAliases(withoutCredentials(env, config.investigation));
 
   const finish = finishOf(log, baseCommit, worktree);
   const handOff = (headline: string, pushed = false): number => {
@@ -1269,6 +1277,11 @@ async function runIssue(
       incident: picked.incidentFields,
       investigation,
       perf: picked.perf ? config.perf : null,
+      // ステージングの段だけに、別名を残したランナーの環境を渡す（decisions.md「#311」）
+      staging:
+        config.staging === null
+          ? null
+          : { runnerEnv: withoutCredentials(env, config.investigation) },
       stop: { guard: shared.stopGuard, stopped: stopRun },
       outlet: {
         handOff,
@@ -1519,11 +1532,23 @@ export type LoopContext = {
    */
   readonly perf?: PerfSettings | null;
   /**
+   * ステージングへのデプロイの段（decisions.md「#311」）。設定に staging があり、`okloom run`・`okloom retry` が
+   * ランナーの環境（ステージングの認証情報の別名を含む）を渡したときだけ、評価役の合格と性能の比較の後に動かす。
+   * 採点とセキュリティ事案の修正では省く
+   */
+  readonly staging?: LoopStaging | null;
+  /**
    * 緊急停止（decisions.md「M7 #227」）。setup・各回の作業役・検証ゲート・評価役の前に guard で合図を読み、あれば
    * stopped で止める。`okloom run` だけが渡し、採点とセキュリティ事案の修正では省く
    */
   readonly stop?: LoopStop;
   readonly outlet: Outlet;
+};
+
+/** ステージングへのデプロイの段に渡すもの */
+export type LoopStaging = {
+  /** ランナーの環境。ステージングの認証情報の別名を含む（ほかの段に渡す env からは除いてある） */
+  readonly runnerEnv: NodeJS.ProcessEnv;
 };
 
 /** 試行のループの緊急停止 */
@@ -2085,6 +2110,110 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
             continue;
           }
         }
+        // ⑤ ステージングへのデプロイ（decisions.md「#311」）。合格した変更を一時環境にデプロイして起動を確かめ、片付ける
+        let stagingSummary: StagingAttemptSummary | null = null;
+        const stagingSettings =
+          context.staging === undefined || context.staging === null ? null : config.staging;
+        if (stagingSettings !== null && context.staging !== undefined && context.staging !== null) {
+          const stagingBlocked = (feedback: string, staging: StagingAttemptSummary | null): void =>
+            addAttempt({
+              attempt,
+              ...timing(),
+              worker,
+              headCommit,
+              gate: gateSummary,
+              evaluator: evaluatorSummary,
+              outcome: "blocked",
+              feedback,
+              observed,
+              ...(perfSummary === null ? {} : { perf: perfSummary }),
+              staging,
+            });
+          const stopBeforeStaging = stopIfSignaled("staging", () =>
+            stagingBlocked(
+              "緊急停止の合図があったので、ステージングにデプロイしませんでした。",
+              null,
+            ),
+          );
+          if (stopBeforeStaging !== undefined) return stopBeforeStaging;
+          const beforeStaging = stopIfExceeded(() =>
+            stagingBlocked(
+              "費用か時間の上限に達したので、ステージングにデプロイしませんでした。",
+              null,
+            ),
+          );
+          if (beforeStaging !== undefined) return beforeStaging;
+          const stagingDir = `staging-${attempt}`;
+          output.stdout(`${attempt} 回目：ステージングにデプロイして起動を確かめます\n`);
+          const staged = await runStaging({
+            settings: stagingSettings,
+            deny: config.production.deny,
+            workDir,
+            outDir: join(runDir, stagingDir),
+            dir: stagingDir,
+            runnerEnv: context.staging.runnerEnv,
+            name: stagingName(`${runId}-${attempt}`),
+            headCommit,
+            remainingMs: () => budget.status().remainingMs,
+          });
+          const { record: stagingRecord } = staged;
+          log.update({ staging: stagingRecord });
+          stagingSummary = {
+            dir: stagingDir,
+            outcome: stagingRecord.outcome,
+            cleanup: stagingRecord.cleanup.status,
+          };
+          output.stdout(
+            `${attempt} 回目：ステージングで${stagingRecord.outcome === "passed" ? "起動を確かめました" : `落ちました（${stagingRecord.reason ?? stagingRecord.outcome}）`}。片付け: ${stagingRecord.cleanup.status}\n`,
+          );
+          const cleanupNote =
+            stagingRecord.cleanup.status === "failed"
+              ? `ステージングの一時環境（${stagingRecord.name}）の片付けも落ちました（${stagingRecord.cleanup.failedCommands.join("、")}）。残った資源を片付けてください。`
+              : "";
+          if (stagingRecord.outcome === "budget_exceeded") {
+            const exceeded = stopIfExceeded(() =>
+              stagingBlocked(`${stagingRecord.reason ?? ""}${cleanupNote}`, stagingSummary),
+            );
+            if (exceeded !== undefined) return exceeded;
+            stagingBlocked(`${stagingRecord.reason ?? ""}${cleanupNote}`, stagingSummary);
+            return handOff(`${stagingRecord.reason ?? "時間の上限に達しました"}${cleanupNote}`);
+          }
+          if (stagingRecord.outcome === "denied" || stagingRecord.outcome === "identity_failed") {
+            // 設定と環境の問題で、作業役には直せない
+            const reason = `${stagingRecord.reason ?? stagingRecord.outcome}${cleanupNote}`;
+            stagingBlocked(reason, stagingSummary);
+            return handOff(`ステージングへのデプロイの段で止めました: ${reason}`);
+          }
+          if (stagingRecord.outcome !== "passed") {
+            const feedback = `${formatStagingFeedback(stagingRecord, staged.failureOutput)}${cleanupNote === "" ? "" : `\n\n${cleanupNote}`}`;
+            addAttempt({
+              attempt,
+              ...timing(),
+              worker,
+              headCommit,
+              gate: gateSummary,
+              evaluator: evaluatorSummary,
+              outcome: "staging_failed",
+              feedback,
+              observed,
+              ...(perfSummary === null ? {} : { perf: perfSummary }),
+              staging: stagingSummary,
+            });
+            failures.push({ attempt, stage: "staging", feedback });
+            if (stagingRecord.cleanup.status === "failed") {
+              // 残った資源があるまま、作業役にやり直させない
+              return handOff(
+                `ステージングで落ち、一時環境の片付けも落ちたので、人に回しました。${cleanupNote}`,
+              );
+            }
+            if (failures.length >= config.maxFailures) {
+              return handOff(
+                `Okloom は作業役に ${failures.length} 回直させましたが、ステージングでの確かめに合格しませんでした（上限 ${config.maxFailures} 回）。最後の理由: ${stagingRecord.reason ?? stagingRecord.outcome}`,
+              );
+            }
+            continue;
+          }
+        }
         addAttempt({
           attempt,
           ...timing(),
@@ -2096,6 +2225,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
           feedback: null,
           observed,
           ...(perfSummary === null ? {} : { perf: perfSummary }),
+          ...(stagingSummary === null ? {} : { staging: stagingSummary }),
         });
         output.stdout(
           `${attempt} 回目：${evaluation === null ? "検証ゲートに合格しました（評価役は off）" : "検証ゲートと評価役に合格しました"}${observed.length === 0 ? "" : `。observe で止めなかったもの：${observed.map((o) => `${o.target}（${o.kind}）`).join("、")}`}\n`,
@@ -2368,6 +2498,10 @@ export function judgePassed(input: {
     issueEdit: input.issueEdit,
     e2e,
     unverifiedPlatforms: gate.mobilePlatforms?.unverified ?? [],
+    stagingCleanupFailed:
+      summary.staging?.cleanup.status === "failed"
+        ? { name: summary.staging.name, commands: summary.staging.cleanup.failedCommands }
+        : null,
     modes: input.config.modes,
     profile: input.config.profile,
     // 障害の重大度とセキュリティの事案（M6 #199）。取り込んだときのラベルで決める
@@ -2472,6 +2606,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     // 承認判定で確かめた上げ幅を載せる（judgePassed が run.json に書いた後の記録）
     vulnerability: log.record.vulnerability ?? null,
     perf: log.record.perf ?? null,
+    staging: log.record.staging ?? null,
   });
   writeFileSync(join(runDir, PR_BODY_FILE), body);
 

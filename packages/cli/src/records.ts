@@ -33,6 +33,7 @@ import {
   type VerificationModes,
   VULNERABILITY_SEVERITIES,
 } from "./config.ts";
+import type { HttpSummary } from "./http-evidence.ts";
 import { INCIDENT_FIELD_IDS, type IncidentFields } from "./incident.ts";
 import { INVESTIGATION_STATUSES, type InvestigationRecord } from "./investigation.ts";
 import type { PerfMachine, PerfMetricSummary, PerfRecord, PerfStats } from "./perf.ts";
@@ -42,6 +43,15 @@ import {
   type ReportRole,
   type ReportTarget,
 } from "./problem-report.ts";
+import {
+  STAGING_CLEANUP_STATUSES,
+  STAGING_IDENTITY_STATUSES,
+  STAGING_OUTCOMES,
+  STAGING_PHASES,
+  type StagingAttemptSummary,
+  type StagingRecord,
+  type StagingStep,
+} from "./staging.ts";
 import { STOP_CHECKPOINTS, STOP_SOURCES, type StopRecord } from "./stop.ts";
 import {
   BODY_BASES,
@@ -112,6 +122,11 @@ export const ATTEMPT_OUTCOMES = [
    * 許す幅を超えて悪くなった・候補のコミットの性能のテストが止まった。作業役にやり直させる（#306 で足した値。版は上げない）
    */
   "perf_failed",
+  /**
+   * ①②③（と性能の比較）に合格したが、ステージングへのデプロイか起動の確かめが落ちた。作業役にやり直させる
+   * （#311 で足した値。版は上げない）
+   */
+  "staging_failed",
 ] as const;
 export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
 
@@ -227,6 +242,11 @@ export type AttemptRecord = {
    * 足す前の記録とほかの Issue は省略（読むときは、無ければ null とみなす）
    */
   readonly perf?: PerfAttemptSummary | null;
+  /**
+   * ステージングへのデプロイの段（#311 で足した項目）を動かしたなら、その要約。動かしていなければ null、この項目を
+   * 足す前の記録とステージングの設定のない実行は省略（読むときは、無ければ null とみなす）
+   */
+  readonly staging?: StagingAttemptSummary | null;
 };
 
 /** 1 回の試行の性能の比較の要約。中身は run.json の perf（最後の比較）と、出力先の perf.json */
@@ -503,6 +523,12 @@ export type RunRecord = {
    * 比べる前に終わった実行とほかの実行は null、この項目を足す前の記録は省略（読むときは、無ければ null とみなす）
    */
   readonly perf?: PerfRecord | null;
+  /**
+   * ステージングへのデプロイの段（staging.ts。#311 で足した項目）を動かしたなら、最後の段の結果（結末・身元の確かめ・
+   * 動かしたコマンド・片付け・証拠）。動かす前に終わった実行とほかの実行は null、この項目を足す前の記録は省略
+   * （読むときは、無ければ null とみなす）
+   */
+  readonly staging?: StagingRecord | null;
 };
 
 /** run.json に残す組織パック（M7 #237） */
@@ -912,6 +938,77 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
                   };
                 })(),
         }),
+    ...(a.staging === undefined
+      ? {}
+      : {
+          staging:
+            a.staging === null
+              ? null
+              : (() => {
+                  const sp = `${path}.staging`;
+                  const o = objectAt(a.staging, sp);
+                  return {
+                    dir: stringAt(o, "dir", sp),
+                    outcome: oneOf(o, "outcome", sp, STAGING_OUTCOMES),
+                    cleanup: oneOf(o, "cleanup", sp, STAGING_CLEANUP_STATUSES),
+                  };
+                })(),
+        }),
+  };
+}
+
+function stagingOf(value: unknown, path: string): StagingRecord {
+  const o = objectAt(value, path);
+  const cp = `${path}.cleanup`;
+  const c = objectAt(o.cleanup, cp);
+  return {
+    dir: stringAt(o, "dir", path),
+    name: stringAt(o, "name", path),
+    headCommit: stringAt(o, "headCommit", path),
+    outcome: oneOf(o, "outcome", path, STAGING_OUTCOMES),
+    reason: nullableStringAt(o, "reason", path),
+    identity: oneOf(o, "identity", path, STAGING_IDENTITY_STATUSES),
+    steps: arrayAt(o, "steps", path).map((item, i): StagingStep => {
+      const stp = `${path}.steps[${i}]`;
+      const st = objectAt(item, stp);
+      const exitCode = st.exitCode;
+      if (exitCode !== null && (typeof exitCode !== "number" || !Number.isInteger(exitCode))) {
+        throw new ShapeError(`${stp}.exitCode が整数か null ではありません`);
+      }
+      return {
+        phase: oneOf(st, "phase", stp, STAGING_PHASES),
+        command: stringAt(st, "command", stp),
+        exitCode,
+        signal: nullableStringAt(st, "signal", stp),
+        timedOut: booleanAt(st, "timedOut", stp),
+        durationMs: numberAt(st, "durationMs", stp),
+        log: stringAt(st, "log", stp),
+      };
+    }),
+    cleanup: {
+      status: oneOf(c, "status", cp, STAGING_CLEANUP_STATUSES),
+      failedCommands: stringsAt(c, "failedCommands", cp),
+    },
+    evidence: arrayAt(o, "evidence", path).map((item, i) => {
+      const ep = `${path}.evidence[${i}]`;
+      const e = objectAt(item, ep);
+      let http: HttpSummary | null = null;
+      if (e.http !== null && e.http !== undefined) {
+        const hp = `${ep}.http`;
+        const h = objectAt(e.http, hp);
+        const statuses: Record<string, number> = {};
+        for (const [status, n] of Object.entries(objectAt(h.statuses, `${hp}.statuses`))) {
+          if (typeof n !== "number" || !Number.isInteger(n)) {
+            throw new ShapeError(`${hp}.statuses.${status} が整数ではありません`);
+          }
+          statuses[status] = n;
+        }
+        http = { requests: integerAt(h, "requests", hp, 0), statuses };
+      }
+      return { path: stringAt(e, "path", ep), bytes: integerAt(e, "bytes", ep, 0), http };
+    }),
+    startedAt: stringAt(o, "startedAt", path),
+    durationMs: numberAt(o, "durationMs", path),
   };
 }
 
@@ -1455,6 +1552,9 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
       ...(r.perf === undefined
         ? {}
         : { perf: r.perf === null ? null : perfOf(r.perf, `${p}.perf`) }),
+      ...(r.staging === undefined
+        ? {}
+        : { staging: r.staging === null ? null : stagingOf(r.staging, `${p}.staging`) }),
     };
     if (
       record.approval !== null &&

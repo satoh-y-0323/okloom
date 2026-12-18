@@ -21,6 +21,9 @@
  * など）は手元で閉じた操作に使うので残す。限り：`.npmrc` で `GITHUB_TOKEN` を使って GitHub Packages の非公開の依存を
  * 入れるプロジェクトは、setup が落ちる。
  *
+ * ステージングの認証情報の別名（`OKLOOM_STAGING_` で始まる環境変数。#311）も、どこでも除く。ステージングへの
+ * デプロイの段だけが、この封じをかけた環境に、設定で決めた名前で写して足す（staging.ts）。
+ *
  * 限り：Cloudflare の wrangler がログインで手元に保存する認証情報は、置き場所を OS をまたいで環境変数で動かせない
  * ので、ここでは守れない（`CLOUDFLARE_API_TOKEN` などの環境変数だけを除く）。wrangler の本番の操作は 1 層目で止める。
  */
@@ -108,8 +111,15 @@ export const CLOUD_CREDENTIAL_ENV: Readonly<Record<string, Cloud>> = {
   APPLE_API_ISSUER: "other",
 };
 
-/** 名前の頭で取り除く環境変数（Terraform のホストごとのトークン） */
-const CLOUD_CREDENTIAL_PREFIXES: readonly (readonly [string, Cloud])[] = [["TF_TOKEN_", "other"]];
+/**
+ * 名前の頭で取り除く環境変数。Terraform のホストごとのトークンと、ステージングの認証情報の別名
+ * （`OKLOOM_STAGING_`。docs/decisions.md「#311」）。別名はステージングへのデプロイの段（staging.ts）にだけ、
+ * 設定の `staging.credentials` の名前に写して渡す
+ */
+const CLOUD_CREDENTIAL_PREFIXES: readonly (readonly [string, Cloud])[] = [
+  ["TF_TOKEN_", "other"],
+  ["OKLOOM_STAGING_", "other"],
+];
 
 /** 設定ファイルの置き場所を、ない場所に向ける環境変数（中身は SEALED_DIR の下の名前） */
 export const CLOUD_CONFIG_ENV: Readonly<Record<string, readonly [Cloud, string]>> = {

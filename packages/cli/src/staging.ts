@@ -1,0 +1,605 @@
+/**
+ * ステージングへのデプロイの段（docs/decisions.md「#311」、docs/architecture.md 9 章）。
+ *
+ * 評価役の合格と性能の比較の後、PR を作る前に 1 回、候補のコミットを実行ごとの一時環境にデプロイして起動を確かめ、
+ * 成否にかかわらず片付ける。本番に触れる操作の 3 層の守り（M7 #233）は外さない：
+ *
+ * - 認証情報：ステージングの認証情報は、ランナーの環境に `OKLOOM_STAGING_` で始まる別名で置き、設定の
+ *   `staging.credentials` の名前に写して、この段のコマンドにだけ渡す。段の環境は、ほかの段と同じく
+ *   withoutCloudCredentials で封じたうえで写した名前だけを足すので、ランナーにある本物の認証情報は渡らない。
+ *   別名は cloud-env.ts がどこでも除くので、作業役・評価役・検証ゲート・hook には渡らない
+ * - 身元の確かめ：デプロイの前に `staging.identity.command` を段の環境で動かし、標準出力が `expect` のどれかと
+ *   ちょうど同じときだけデプロイする。照合した値は記録にも残さない
+ * - 字句の判定：段のコマンドはデプロイそのものなので組み込みの規則には当てず、設定の `production.deny` だけを
+ *   当てる。当たれば設定の誤りとして何も動かさない。ほかの段と hook の判定は今のまま
+ *
+ * 時間の上限は、デプロイと確かめが `timeoutMinutes` と Issue の時間の残りの短いほう、片付けが
+ * `cleanupTimeoutMinutes`（Issue の上限の外）。出力は認証情報の値と秘密の形を伏せてから実行記録に書く。
+ */
+import { spawn } from "node:child_process";
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import { killTree } from "./claude.ts";
+import { withoutCloudCredentials } from "./cloud-env.ts";
+import {
+  STAGING_CREDENTIAL_PREFIX,
+  STAGING_EVIDENCE_ENV,
+  STAGING_NAME_ENV,
+  type StagingSettings,
+} from "./config.ts";
+import { type CommandExit, executeCommand } from "./gate.ts";
+import { HAR_EXTENSION, type HttpSummary, summarizeHar } from "./http-evidence.ts";
+import { deniedCommandsIn } from "./production-commands.ts";
+import { createRedactor } from "./trace.ts";
+
+/** 段の結末 */
+export const STAGING_OUTCOMES = [
+  /** デプロイして起動を確かめた */
+  "passed",
+  /** 段のコマンドが設定の production.deny に当たった。何も動かさない */
+  "denied",
+  /** 認証情報の別名がない・身元が合わない・身元のコマンドが落ちた。デプロイしない */
+  "identity_failed",
+  /** デプロイのコマンドが落ちた */
+  "deploy_failed",
+  /** 起動を確かめるコマンドが落ちた */
+  "verify_failed",
+  /** Issue の時間の上限で止めた */
+  "budget_exceeded",
+] as const;
+export type StagingOutcome = (typeof STAGING_OUTCOMES)[number];
+
+/** 身元の確かめ。not_run は確かめる前に止まった（production.deny） */
+export const STAGING_IDENTITY_STATUSES = [
+  "matched",
+  "mismatched",
+  "failed",
+  "missing_credentials",
+  "not_run",
+] as const;
+export type StagingIdentityStatus = (typeof STAGING_IDENTITY_STATUSES)[number];
+
+/** 片付け。not_needed はデプロイのコマンドを 1 つも動かさなかった */
+export const STAGING_CLEANUP_STATUSES = ["done", "failed", "not_needed"] as const;
+export type StagingCleanupStatus = (typeof STAGING_CLEANUP_STATUSES)[number];
+
+export const STAGING_PHASES = ["identity", "deploy", "verify", "cleanup"] as const;
+export type StagingPhase = (typeof STAGING_PHASES)[number];
+
+/** 動かしたコマンド 1 つ */
+export type StagingStep = {
+  readonly phase: StagingPhase;
+  readonly command: string;
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly timedOut: boolean;
+  readonly durationMs: number;
+  /** 伏せた出力のログ。段の出力先からの相対パス */
+  readonly log: string;
+};
+
+/** 確かめのコマンドが残した証拠のファイル */
+export type StagingEvidence = {
+  /** 証拠のディレクトリからの相対パス（区切りは /） */
+  readonly path: string;
+  readonly bytes: number;
+  /** HAR（応答の記録）なら件数と状態コードの内訳。ほかは null */
+  readonly http: HttpSummary | null;
+};
+
+/** run.json の `staging`（最後に動かした段）。照合した身元の値と認証情報の値は残さない */
+export type StagingRecord = {
+  /** 出力先。実行記録のディレクトリからの相対パス（`staging-<回>`） */
+  readonly dir: string;
+  /** 一時環境の名前（段に OKLOOM_STAGING_NAME で渡したもの） */
+  readonly name: string;
+  readonly headCommit: string;
+  readonly outcome: StagingOutcome;
+  /** 合格でないときの理由。合格なら null */
+  readonly reason: string | null;
+  readonly identity: StagingIdentityStatus;
+  readonly steps: readonly StagingStep[];
+  readonly cleanup: {
+    readonly status: StagingCleanupStatus;
+    /** 落ちた片付けのコマンド */
+    readonly failedCommands: readonly string[];
+  };
+  readonly evidence: readonly StagingEvidence[];
+  readonly startedAt: string;
+  readonly durationMs: number;
+};
+
+/** 試行ごとの要約（run.json の attempts[].staging） */
+export type StagingAttemptSummary = {
+  readonly dir: string;
+  readonly outcome: StagingOutcome;
+  readonly cleanup: StagingCleanupStatus;
+};
+
+/** 段の出力先の中の、証拠のディレクトリの名前（段に OKLOOM_STAGING_EVIDENCE で渡す） */
+export const STAGING_EVIDENCE_DIR = "evidence";
+/** 段の出力先に書く記録のファイル */
+export const STAGING_RESULT_FILE = "staging.json";
+/** 作業役に返す出力の末尾の長さ */
+const FEEDBACK_TAIL_CHARS = 4000;
+
+export type StagingOptions = {
+  readonly settings: StagingSettings;
+  /** 設定の production.deny */
+  readonly deny: readonly string[];
+  /** 候補のコミットの worktree のプロジェクトのディレクトリ */
+  readonly workDir: string;
+  /** 段の出力先（実行記録の置き場所の `staging-<回>`） */
+  readonly outDir: string;
+  /** 実行記録の置き場所からの相対の出力先 */
+  readonly dir: string;
+  /** ランナーの環境（ステージングの認証情報の別名を含む） */
+  readonly runnerEnv: NodeJS.ProcessEnv;
+  /** 一時環境の名前 */
+  readonly name: string;
+  readonly headCommit: string;
+  /** Issue の時間の残り（ミリ秒）。呼ぶたびに今の残りを返す */
+  readonly remainingMs: () => number;
+  readonly now?: () => number;
+};
+
+export type StagingResult = {
+  readonly record: StagingRecord;
+  /** 落ちたコマンドの伏せた出力の末尾（作業役に返す材料）。なければ null */
+  readonly failureOutput: string | null;
+};
+
+/** 環境変数の名前を比べる形。Windows の環境変数の名前は大文字小文字を区別しない */
+const envKey = (name: string): string => (process.platform === "win32" ? name.toUpperCase() : name);
+
+/** ランナーの環境から別名の値を読む。ないもの（空を含む）の別名を missing に返す */
+export function stagingCredentials(
+  settings: StagingSettings,
+  runnerEnv: NodeJS.ProcessEnv,
+): { readonly values: Record<string, string>; readonly missing: readonly string[] } {
+  const lookup = new Map(Object.entries(runnerEnv).map(([key, value]) => [envKey(key), value]));
+  const values: Record<string, string> = {};
+  const missing: string[] = [];
+  for (const [name, alias] of Object.entries(settings.credentials)) {
+    const value = lookup.get(envKey(alias));
+    if (value === undefined || value === "") missing.push(alias);
+    else values[name] = value;
+  }
+  return { values, missing };
+}
+
+/**
+ * 段のコマンドに渡す環境。ほかの段と同じく封じた環境（クラウドの認証情報と別名を除き、設定ファイルの置き場所を
+ * ない場所に向けたもの）に、写した認証情報と一時環境の名前・証拠のディレクトリだけを足す
+ */
+export function stagingEnv(
+  credentials: Readonly<Record<string, string>>,
+  runnerEnv: NodeJS.ProcessEnv,
+  name: string,
+  evidenceDir: string,
+): NodeJS.ProcessEnv {
+  const sealed = withoutCloudCredentials(runnerEnv);
+  const added: Record<string, string> = {
+    ...credentials,
+    [STAGING_NAME_ENV]: name,
+    [STAGING_EVIDENCE_ENV]: evidenceDir,
+  };
+  const addedKeys = new Set(Object.keys(added).map(envKey));
+  const result: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(sealed))
+    if (!addedKeys.has(envKey(key))) result[key] = value;
+  return { ...result, ...added };
+}
+
+/**
+ * ステージングの認証情報の別名（`OKLOOM_STAGING_` で始まる環境変数）を除いた環境。作業役・評価役・検証ゲート・
+ * 自動マージに渡す環境のもとにする。コマンドと claude を起動するところ（cloud-env.ts）でも除くので、二重の守り
+ */
+export function withoutStagingAliases(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    Object.entries(env).filter(([key]) => !envKey(key).startsWith(STAGING_CREDENTIAL_PREFIX)),
+  );
+}
+
+/** 伏せる関数。認証情報の値は名前によらず伏せ（4 文字以上）、秘密らしい名前の値と秘密の形も伏せる */
+function stagingRedactor(
+  credentials: Readonly<Record<string, string>>,
+  env: NodeJS.ProcessEnv,
+): (text: string) => string {
+  const base = createRedactor(env);
+  const values = [...new Set(Object.values(credentials).filter((v) => v.length >= 4))].sort(
+    (a, b) => b.length - a.length,
+  );
+  return (text: string): string => {
+    let out = text;
+    for (const value of values) out = out.split(value).join("[REDACTED:staging-credential]");
+    return base(out);
+  };
+}
+
+/** 一時環境の名前。実行 ID の先頭から作る（クラウドの資源の名前に使えるよう、英小文字と数字とハイフンだけ） */
+export function stagingName(runId: string): string {
+  const id = runId
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return `okloom-${id}`.slice(0, 40).replace(/-+$/, "");
+}
+
+/** 段を 1 回動かす：字句の判定 → 認証情報 → 身元 → デプロイ → 確かめ → 片付け */
+export async function runStaging(options: StagingOptions): Promise<StagingResult> {
+  const { settings, workDir, outDir, runnerEnv, name } = options;
+  const now = options.now ?? Date.now;
+  const startedAtMs = now();
+  const startedAt = new Date(startedAtMs).toISOString();
+  const evidenceDir = join(outDir, STAGING_EVIDENCE_DIR);
+  mkdirSync(evidenceDir, { recursive: true });
+  const steps: StagingStep[] = [];
+  let identity: StagingIdentityStatus = "not_run";
+  let cleanup: StagingRecord["cleanup"] = { status: "not_needed", failedCommands: [] };
+  let failureOutput: string | null = null;
+
+  const finish = (outcome: StagingOutcome, reason: string | null): StagingResult => {
+    const record: StagingRecord = {
+      dir: options.dir,
+      name,
+      headCommit: options.headCommit,
+      outcome,
+      reason,
+      identity,
+      steps,
+      cleanup,
+      evidence: listEvidence(evidenceDir),
+      startedAt,
+      durationMs: Math.max(0, now() - startedAtMs),
+    };
+    writeFileSync(join(outDir, STAGING_RESULT_FILE), `${JSON.stringify(record, null, 2)}\n`);
+    return { record, failureOutput };
+  };
+
+  // 字句の判定（設定の production.deny だけ）。当たれば何も動かさない
+  const commands = [
+    settings.identity.command,
+    ...settings.deploy,
+    ...settings.verify,
+    ...settings.cleanup,
+  ];
+  const denied = commands.flatMap((command) =>
+    deniedCommandsIn(command, options.deny).map((hit) => `${command}（${hit.command}）`),
+  );
+  if (denied.length > 0) {
+    return finish(
+      "denied",
+      `ステージングの段のコマンドが、設定の production.deny に当たりました: ${denied.join("、")}`,
+    );
+  }
+
+  const { values, missing } = stagingCredentials(settings, runnerEnv);
+  if (missing.length > 0) {
+    identity = "missing_credentials";
+    return finish(
+      "identity_failed",
+      `ステージングの認証情報の別名がランナーの環境にありません: ${missing.join("、")}`,
+    );
+  }
+  const env = stagingEnv(values, runnerEnv, name, evidenceDir);
+  const redact = stagingRedactor(values, env);
+  const stageLimitMs = settings.timeoutMinutes * 60_000;
+  /** デプロイと確かめのコマンドに渡す上限と、それが Issue の残りで決まったか */
+  const stageTimeout = (): { readonly ms: number; readonly byBudget: boolean } => {
+    const stageLeft = Math.max(0, stageLimitMs - (now() - startedAtMs));
+    const budgetLeft = Math.max(0, options.remainingMs());
+    return budgetLeft < stageLeft
+      ? { ms: budgetLeft, byBudget: true }
+      : { ms: stageLeft, byBudget: false };
+  };
+
+  // 身元の確かめ。標準出力は照合にだけ使い、ログには書かない
+  {
+    const limit = stageTimeout();
+    if (limit.ms <= 0) {
+      return finish(
+        "budget_exceeded",
+        "時間の上限に達したので、ステージングの段を動かしませんでした",
+      );
+    }
+    const begun = now();
+    const log = "identity.log";
+    const exit = await captureStdout(settings.identity.command, workDir, env, limit.ms);
+    writeFileSync(
+      join(outDir, log),
+      `${redact(exit.stderr)}\n（標準出力は照合にだけ使い、記録しません）\n`,
+    );
+    steps.push({
+      phase: "identity",
+      command: settings.identity.command,
+      exitCode: exit.exitCode,
+      signal: exit.signal,
+      timedOut: exit.timedOut,
+      durationMs: Math.max(0, now() - begun),
+      log,
+    });
+    if (exit.timedOut && limit.byBudget) {
+      identity = "failed";
+      return finish("budget_exceeded", "時間の上限に達したので、身元の確かめの途中で止めました");
+    }
+    if (exit.exitCode !== 0 || exit.spawnError !== null) {
+      identity = "failed";
+      return finish(
+        "identity_failed",
+        `身元を確かめるコマンドが落ちました（${describeExit(exit)}）`,
+      );
+    }
+    if (!settings.identity.expect.includes(exit.stdout.trim())) {
+      identity = "mismatched";
+      return finish(
+        "identity_failed",
+        "身元を確かめるコマンドの出力が、設定の staging.identity.expect のどれとも合いませんでした。本番か別の環境の認証情報かもしれないので、デプロイしませんでした",
+      );
+    }
+    identity = "matched";
+  }
+
+  let outcome: StagingOutcome = "passed";
+  let reason: string | null = null;
+  let deployed = false;
+  const phases: readonly (readonly [StagingPhase, readonly string[]])[] = [
+    ["deploy", settings.deploy],
+    ["verify", settings.verify],
+  ];
+  run: for (const [phase, list] of phases) {
+    for (const [index, command] of list.entries()) {
+      const limit = stageTimeout();
+      if (limit.ms <= 0) {
+        outcome = limit.byBudget ? "budget_exceeded" : failedOutcome(phase);
+        reason = limit.byBudget
+          ? "Issue の時間の上限に達したので、ステージングの段を止めました"
+          : `ステージングの段の時間の上限（${settings.timeoutMinutes} 分）に達しました`;
+        break run;
+      }
+      if (phase === "deploy") deployed = true;
+      const log = `${phase}-${index + 1}.log`;
+      const begun = now();
+      const exit = await executeCommand(command, workDir, env, limit.ms, join(outDir, log), null, {
+        sealedEnv: true,
+        redact,
+      });
+      steps.push(stepOf(phase, command, exit, Math.max(0, now() - begun), log));
+      if (exit.exitCode === 0 && !exit.timedOut && exit.spawnError === null) continue;
+      if (exit.timedOut && limit.byBudget) {
+        outcome = "budget_exceeded";
+        reason = `Issue の時間の上限に達したので、${PHASE_LABELS[phase]}のコマンド（${command}）を止めました`;
+      } else {
+        outcome = failedOutcome(phase);
+        reason = `${PHASE_LABELS[phase]}のコマンド（${command}）が落ちました（${describeExit(exit)}）`;
+        failureOutput = exit.outputTail.slice(-FEEDBACK_TAIL_CHARS);
+      }
+      break run;
+    }
+  }
+
+  if (deployed) cleanup = await runCleanup(settings, workDir, env, outDir, redact, steps, now);
+  return finish(outcome, reason);
+}
+
+const PHASE_LABELS: Readonly<Record<StagingPhase, string>> = {
+  identity: "身元の確かめ",
+  deploy: "デプロイ",
+  verify: "起動の確かめ",
+  cleanup: "片付け",
+};
+
+function failedOutcome(phase: StagingPhase): StagingOutcome {
+  return phase === "verify" ? "verify_failed" : "deploy_failed";
+}
+
+/** 片付けのコマンドを、1 つが落ちても残りも順に動かす。上限は Issue の上限の外で数える */
+async function runCleanup(
+  settings: StagingSettings,
+  workDir: string,
+  env: NodeJS.ProcessEnv,
+  outDir: string,
+  redact: (text: string) => string,
+  steps: StagingStep[],
+  now: () => number,
+): Promise<StagingRecord["cleanup"]> {
+  const limitMs = settings.cleanupTimeoutMinutes * 60_000;
+  const begunAll = now();
+  const failedCommands: string[] = [];
+  for (const [index, command] of settings.cleanup.entries()) {
+    const left = limitMs - (now() - begunAll);
+    if (left <= 0) {
+      failedCommands.push(command);
+      continue;
+    }
+    const log = `cleanup-${index + 1}.log`;
+    const begun = now();
+    const exit = await executeCommand(command, workDir, env, left, join(outDir, log), null, {
+      sealedEnv: true,
+      redact,
+    });
+    steps.push(stepOf("cleanup", command, exit, Math.max(0, now() - begun), log));
+    if (exit.exitCode !== 0 || exit.timedOut || exit.spawnError !== null)
+      failedCommands.push(command);
+  }
+  return { status: failedCommands.length === 0 ? "done" : "failed", failedCommands };
+}
+
+function stepOf(
+  phase: StagingPhase,
+  command: string,
+  exit: CommandExit,
+  durationMs: number,
+  log: string,
+): StagingStep {
+  return {
+    phase,
+    command,
+    exitCode: exit.exitCode,
+    signal: exit.signal,
+    timedOut: exit.timedOut,
+    durationMs,
+    log,
+  };
+}
+
+function describeExit(exit: {
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly timedOut: boolean;
+  readonly spawnError: string | null;
+}): string {
+  if (exit.spawnError !== null) return `起動できませんでした: ${exit.spawnError}`;
+  if (exit.timedOut) return "時間の上限で止めました";
+  if (exit.signal !== null) return `シグナル ${exit.signal}`;
+  return `終了コード ${exit.exitCode}`;
+}
+
+type CapturedExit = {
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly timedOut: boolean;
+  readonly spawnError: string | null;
+  readonly stdout: string;
+  readonly stderr: string;
+};
+
+/** 標準出力と標準エラーを分けて受け取って、コマンドを 1 つ動かす（身元の確かめ） */
+function captureStdout(
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+): Promise<CapturedExit> {
+  return new Promise((resolvePromise) => {
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let spawnError: string | null = null;
+    const child = spawn(command, {
+      cwd,
+      env,
+      shell: true,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      windowsHide: true,
+    });
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killTree(child, "SIGKILL");
+    }, timeoutMs);
+    child.on("error", (error) => {
+      spawnError = error.message;
+    });
+    child.on("close", (exitCode, signal) => {
+      clearTimeout(timer);
+      resolvePromise({ exitCode, signal, timedOut, spawnError, stdout, stderr });
+    });
+  });
+}
+
+/** 証拠のディレクトリの中のファイル */
+function listEvidence(dir: string): StagingEvidence[] {
+  const result: StagingEvidence[] = [];
+  const walk = (current: string): void => {
+    let entries: string[];
+    try {
+      entries = readdirSync(current).sort();
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const path = join(current, entry);
+      const stat = statSync(path, { throwIfNoEntry: false });
+      if (stat === undefined) continue;
+      if (stat.isDirectory()) {
+        walk(path);
+        continue;
+      }
+      const rel = relative(dir, path).split("\\").join("/");
+      const http = rel.toLowerCase().endsWith(HAR_EXTENSION)
+        ? summarizeHar(readFileSync(path, "utf8"))
+        : null;
+      result.push({ path: rel, bytes: stat.size, http });
+    }
+  };
+  walk(dir);
+  return result;
+}
+
+/** 作業役に返す、デプロイか確かめが落ちたときのやり直しの材料 */
+export function formatStagingFeedback(record: StagingRecord, failureOutput: string | null): string {
+  const lines = [
+    `ステージングへのデプロイの段で落ちました: ${record.reason ?? record.outcome}`,
+    "検証ゲートと評価役には合格しましたが、ステージング（本番と切り離した検証用の環境）にデプロイして起動を確かめたところ、落ちました。手元のエミュレーターでは再現しにくい違い（権限・ネットワーク・資源の設定）を疑ってください。",
+  ];
+  if (failureOutput !== null && failureOutput.trim() !== "") {
+    lines.push(
+      "",
+      "落ちたコマンドの出力の末尾（認証情報と秘密は伏せてあります）:",
+      "```",
+      failureOutput.trimEnd(),
+      "```",
+    );
+  }
+  return lines.join("\n");
+}
+
+/** PR の本文の「ステージング」の節。公開されうるので、結果と数だけを書く（URL やログの中身は書かない） */
+export function formatStagingSection(record: StagingRecord): string {
+  const lines = ["## ステージング", ""];
+  const result =
+    record.outcome === "passed"
+      ? "デプロイして起動を確かめました"
+      : `落ちました（${record.outcome}）`;
+  lines.push(`- 結果：${result}`);
+  const count = (phase: StagingPhase): string => {
+    const ran = record.steps.filter((s) => s.phase === phase);
+    const ok = ran.filter((s) => s.exitCode === 0 && !s.timedOut).length;
+    return `${ok}/${ran.length}`;
+  };
+  lines.push(`- 身元の確かめ：${IDENTITY_LABELS[record.identity]}`);
+  lines.push(
+    `- 通ったコマンド：デプロイ ${count("deploy")}・起動の確かめ ${count("verify")}・片付け ${count("cleanup")}`,
+  );
+  lines.push(`- 片付け：${CLEANUP_LABELS[record.cleanup.status]}`);
+  if (record.cleanup.status === "failed") {
+    lines.push(
+      `  - 一時環境 \`${record.name}\` が残っているかもしれません。落ちた片付けのコマンド：${record.cleanup.failedCommands.map((c) => `\`${c}\``).join("、")}`,
+    );
+  }
+  const http = record.evidence.filter((e) => e.http !== null);
+  lines.push(
+    `- 証拠：ファイル ${record.evidence.length} 件（実行記録の \`${record.dir}/${STAGING_EVIDENCE_DIR}/\`）`,
+  );
+  for (const item of http) {
+    const summary = item.http as HttpSummary;
+    const parts = Object.entries(summary.statuses).map(([status, n]) => `${status}×${n}`);
+    lines.push(
+      `  - \`${item.path}\`：リクエスト ${summary.requests} 件${parts.length === 0 ? "" : `（${parts.join("・")}）`}`,
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+const IDENTITY_LABELS: Readonly<Record<StagingIdentityStatus, string>> = {
+  matched: "設定の値と合いました",
+  mismatched: "設定の値と合いませんでした",
+  failed: "コマンドが落ちました",
+  missing_credentials: "認証情報の別名がありません",
+  not_run: "動かしていません",
+};
+
+const CLEANUP_LABELS: Readonly<Record<StagingCleanupStatus, string>> = {
+  done: "済みました",
+  failed: "落ちました（人が片付けてください）",
+  not_needed: "デプロイしていないので要りません",
+};
