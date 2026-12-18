@@ -19,6 +19,9 @@
  * worktree を消す前に、その中で起動されたまま残ったプロセス（作業役のテストが起動したサーバーなど）を止める
  * （leftover-processes.ts。docs/decisions.md「M5 #185」）。見つけ方は作業ディレクトリとコマンドラインで、
  * Windows はコマンドラインだけ（ジョブは Okloom が終われば OS が片付けている）。
+ *
+ * ステージングの段で片付けが落ちた実行は、`--staging` を付けたときだけ片付けをやり直す（staging-cleanup.ts。
+ * docs/decisions.md「#311」）。付けなければ、片付けが残っている実行と、やり直し方を示すだけにする。
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, rmSync } from "node:fs";
@@ -29,6 +32,7 @@ import { isEvidencePath, readConfigAtRef } from "./config.ts";
 import { findProcessesIn, formatSweep, sweepLeftoverProcesses } from "./leftover-processes.ts";
 import { type Liveness, livenessOf } from "./liveness.ts";
 import { evalsDirOf, type RunRecord, readRunRecords, runsDirOf } from "./records.ts";
+import { hasPendingStagingCleanup, retryRunStagingCleanup } from "./staging-cleanup.ts";
 
 /** eval.ts の EVAL_RESULT_FILE の写し（eval.ts → run.ts → clean.ts の循環を避ける。clean.test.ts が食い違いを検出する） */
 export const EVAL_RESULT_FILE_COPY = "result.json";
@@ -47,12 +51,19 @@ okloom eval・okloom compare の採点（okloom/evals/）が残した worktree �
 採点（PC の再起動より前に始めたか、採点のプロセスがもうない）。動いている採点と、動いているか
 分からない採点（別の機械で動かした・この版より前の okloom で動かした）のものは消さない。
 
-終了コード: 0 = 片付けた（片付けるものがなかった）、1 = 消せないものがあった
+ステージングの段（設定の staging）で一時環境の片付けが落ちた実行は、--staging を付けたときだけ
+片付けをやり直す。段を動かしたコミットの一時的な worktree を作り、ベースのコミットの設定の setup を
+動かしてから、段と同じく production.deny・認証情報の別名（OKLOOM_STAGING_）・身元を確かめて、
+片付けのコマンドを動かす。結果は run.json の staging.cleanup.retries に残す。付けなければ、
+片付けが残っている実行を示すだけにする。
+
+終了コード: 0 = 片付けた（片付けるものがなかった）、1 = 消せないもの・片付けられない一時環境があった
 
 オプション:
   --branches   worktree に加えて、手元のブランチ（okloom/issue-<番号>-<実行 ID>）も消す。
                push していないコミットは消える（採点のブランチは、これがなくても消す）
   --force      コミットされていない変更があっても worktree を消す
+  --staging    ステージングの一時環境の片付けが落ちた実行の、片付けをやり直す
   --dry-run    消さずに、消すものを表示する
   -h, --help   この説明を表示する
 `;
@@ -75,6 +86,8 @@ export type CleanOptions = {
   readonly force: boolean;
   /** 消さずに、消すものだけを返す */
   readonly dryRun: boolean;
+  /** ステージングの一時環境の片付けをやり直す（`okloom clean` の入口だけが使う。省けばやり直さない） */
+  readonly staging?: boolean;
 };
 
 /** 1 つの実行の片付けの結果 */
@@ -174,7 +187,13 @@ export function cleanCommand(
   output: Output,
   cwd: string = process.cwd(),
 ): number | Promise<number> {
-  let values: { branches?: boolean; force?: boolean; "dry-run"?: boolean; help?: boolean };
+  let values: {
+    branches?: boolean;
+    force?: boolean;
+    "dry-run"?: boolean;
+    staging?: boolean;
+    help?: boolean;
+  };
   try {
     ({ values } = parseArgs({
       args: [...args],
@@ -182,6 +201,7 @@ export function cleanCommand(
         branches: { type: "boolean" },
         force: { type: "boolean" },
         "dry-run": { type: "boolean" },
+        staging: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
       strict: true,
@@ -201,6 +221,7 @@ export function cleanCommand(
     branches: values.branches === true,
     force: values.force === true,
     dryRun: values["dry-run"] === true,
+    staging: values.staging === true,
   };
   let runsDir: string;
   try {
@@ -221,6 +242,32 @@ async function cleanAll(
   const { runs } = readRunRecords(runsDir);
   let removedCount = 0;
   let failedCount = 0;
+  // 片付けのやり直しは、実行の worktree を消す前に済ませる（どちらも互いに使わないが、出力の順をそろえる）
+  for (const { run, dir } of runs) {
+    if (!hasPendingStagingCleanup(run)) continue;
+    const label = `${run.runId}（Issue #${run.issue.number}）のステージングの一時環境 ${run.staging?.name ?? "?"}`;
+    if (options.staging !== true) {
+      output.stdout(
+        `片付けが残っています: ${label}。okloom clean --staging で片付けをやり直せます\n`,
+      );
+      continue;
+    }
+    const outcome = await retryRunStagingCleanup({
+      repoDir: cwd,
+      runDir: dir,
+      run,
+      env: process.env,
+      dryRun: options.dryRun,
+      output,
+    });
+    if (outcome.ok) {
+      output.stdout(`${label}: ${outcome.message}\n`);
+      removedCount += 1;
+    } else {
+      output.stderr(`片付けられません: ${label}: ${outcome.message}\n`);
+      failedCount += 1;
+    }
+  }
   for (const { run } of runs) {
     if (run.status === "running") continue;
     const result = await cleanRun(cwd, run, options);

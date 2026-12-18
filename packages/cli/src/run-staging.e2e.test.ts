@@ -251,7 +251,7 @@ function scenario(
   writeFileSync(ghState, JSON.stringify(initial));
   writeFileSync(script, JSON.stringify({ runs }));
   const state = (): FakeGhState => JSON.parse(readFileSync(ghState, "utf8"));
-  const cli = (...args: string[]): CliRun =>
+  const cliWith = (env: Record<string, string>, ...args: string[]): CliRun =>
     runCli(args, {
       cwd: join(user, project),
       logs: fakeLogs({ ghState, script }),
@@ -267,8 +267,10 @@ function scenario(
         FAKE_CLOUD_DIR: cloud,
         FAKE_ENV_DIR: envDir,
         ...extraEnv,
+        ...env,
       },
     });
+  const cli = (...args: string[]): CliRun => cliWith({}, ...args);
   const record = () => {
     const found = readRunRecords(runsDirOf(user)).runs.filter((r) =>
       r.run.issue.title.includes(`（${name}）`),
@@ -296,6 +298,7 @@ function scenario(
     claudeCalls,
     run: () => cli("run", "--no-merge"),
     cli,
+    cliWith,
     record,
   };
 }
@@ -390,7 +393,7 @@ test("ステージングでの確かめが落ちたら、片付けてから出�
   assert.ok(s.state().pullRequests?.[0], result.detail);
 });
 
-test("片付けが落ちたら、PR は作って okloom:needs-review で人に回し、残った一時環境を PR の本文に書く", () => {
+test("片付けが落ちたら、PR は作って okloom:needs-review で人に回し、残った一時環境を PR の本文に書く。okloom clean --staging で片付けをやり直せる", () => {
   const s = scenario("cleanup", "staged", [worker("good"), evaluator()], {
     FAKE_CLEANUP_FAIL: "1",
   });
@@ -407,6 +410,72 @@ test("片付けが落ちたら、PR は作って okloom:needs-review で人に�
   assert.ok(pr.labels?.includes(LABEL_NEEDS_REVIEW), result.detail);
   assert.match(pr.body, /一時環境 `okloom-[a-z0-9-]+` が残っているかもしれません/);
   assert.match(pr.body, /staging_cleanup_failed/);
+  const name = run.staging?.name ?? "";
+  assert.deepEqual(readdirSync(s.cloud), [name]);
+
+  // --staging がなければ、片付けが残っていることを示すだけ
+  const listed = s.cliWith({ FAKE_CLEANUP_FAIL: "0" }, "clean");
+  assert.equal(listed.status, 0, listed.detail);
+  assert.match(
+    listed.stdout,
+    new RegExp(`片付けが残っています: .*${name}.*okloom clean --staging`),
+  );
+  assert.deepEqual(readdirSync(s.cloud), [name]);
+  assert.equal(s.record().run.staging?.cleanup.retries, undefined);
+
+  // --dry-run なら、動かすコマンドを示すだけ
+  const dry = s.cliWith({ FAKE_CLEANUP_FAIL: "0" }, "clean", "--staging", "--dry-run");
+  assert.equal(dry.status, 0, dry.detail);
+  assert.match(dry.stdout, /片付けをやり直すコマンド.*node staging\/cleanup\.mjs/);
+  assert.equal(s.record().run.staging?.cleanup.retries, undefined);
+
+  // 身元が合わなければ、片付けを動かさない
+  const mismatched = s.cliWith(
+    { FAKE_CLEANUP_FAIL: "0", OKLOOM_STAGING_FAKE_TOKEN: "production-token-e2e-999" },
+    "clean",
+    "--staging",
+  );
+  assert.equal(mismatched.status, 1, mismatched.detail);
+  assert.match(mismatched.stderr, /片付けられません: .*staging\.identity\.expect/);
+  assert.deepEqual(readdirSync(s.cloud), [name]);
+
+  // 片付けのコマンドがまた落ちる
+  const failed = s.cliWith({}, "clean", "--staging");
+  assert.equal(failed.status, 1, failed.detail);
+  assert.deepEqual(readdirSync(s.cloud), [name]);
+
+  // 片付ける。段を動かしたコミットの一時的な worktree で動かし、終わったら消す
+  const done = s.cliWith({ FAKE_CLEANUP_FAIL: "0" }, "clean", "--staging");
+  assert.equal(done.status, 0, done.detail);
+  assert.match(done.stdout, new RegExp(`一時環境 ${name} を片付けました`));
+  assert.deepEqual(readdirSync(s.cloud), []);
+  const { run: after, dir } = s.record();
+  assert.equal(after.staging?.cleanup.status, "done");
+  assert.equal(after.attempts[0]?.staging?.cleanup, "done");
+  assert.deepEqual(
+    after.staging?.cleanup.retries?.map((r) => [r.status, r.dir, r.failedCommands]),
+    [
+      ["skipped", "cleanup-retry-1", []],
+      ["failed", "cleanup-retry-2", ["node staging/cleanup.mjs"]],
+      ["done", "cleanup-retry-3", []],
+    ],
+  );
+  assert.equal(existsSync(`${run.worktree}-staging-cleanup`), false);
+  assert.doesNotMatch(git(["worktree", "list"], user), /staging-cleanup/);
+  for (const k of [1, 2, 3]) {
+    for (const file of readdirSync(join(dir, "staging-1", `cleanup-retry-${k}`))) {
+      if (file.endsWith(".log")) {
+        assert.doesNotMatch(
+          readFileSync(join(dir, "staging-1", `cleanup-retry-${k}`, file), "utf8"),
+          new RegExp(TOKEN),
+        );
+      }
+    }
+  }
+  // もう片付けるものはない
+  const again = s.cliWith({ FAKE_CLEANUP_FAIL: "0" }, "clean", "--staging");
+  assert.equal(again.status, 0, again.detail);
+  assert.doesNotMatch(again.stdout, /片付けが残っています|一時環境/);
 });
 
 test("身元が合わない（本番か別の環境の認証情報）なら、デプロイせずに人に回す", () => {

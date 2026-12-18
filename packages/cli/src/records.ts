@@ -44,11 +44,13 @@ import {
   type ReportTarget,
 } from "./problem-report.ts";
 import {
+  STAGING_CLEANUP_RETRY_STATUSES,
   STAGING_CLEANUP_STATUSES,
   STAGING_IDENTITY_STATUSES,
   STAGING_OUTCOMES,
   STAGING_PHASES,
   type StagingAttemptSummary,
+  type StagingCleanupRetry,
   type StagingRecord,
   type StagingStep,
 } from "./staging.ts";
@@ -988,6 +990,21 @@ function stagingOf(value: unknown, path: string): StagingRecord {
     cleanup: {
       status: oneOf(c, "status", cp, STAGING_CLEANUP_STATUSES),
       failedCommands: stringsAt(c, "failedCommands", cp),
+      ...(c.retries === undefined
+        ? {}
+        : {
+            retries: arrayAt(c, "retries", cp).map((item, i): StagingCleanupRetry => {
+              const rp = `${cp}.retries[${i}]`;
+              const r = objectAt(item, rp);
+              return {
+                at: stringAt(r, "at", rp),
+                status: oneOf(r, "status", rp, STAGING_CLEANUP_RETRY_STATUSES),
+                failedCommands: stringsAt(r, "failedCommands", rp),
+                reason: nullableStringAt(r, "reason", rp),
+                dir: stringAt(r, "dir", rp),
+              };
+            }),
+          }),
     },
     evidence: arrayAt(o, "evidence", path).map((item, i) => {
       const ep = `${path}.evidence[${i}]`;

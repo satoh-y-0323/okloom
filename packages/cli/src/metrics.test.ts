@@ -13,6 +13,7 @@ import {
 } from "./metrics.ts";
 import { judgePerf, machineOf, type PerfRecord } from "./perf.ts";
 import type { AttemptRecord, MergeRecord, RunRecord } from "./records.ts";
+import type { StagingRecord } from "./staging.ts";
 
 const REPO = "https://github.com/example/repo";
 const prUrl = (n: number): string => `${REPO}/pull/${n}`;
@@ -479,7 +480,7 @@ test("トレースの検査の結果を、役と観点ごとに期間の中の�
     }),
   ];
   const m = computeMetrics(input({ runs }));
-  assert.equal(m.version, 5);
+  assert.equal(m.version, 6);
   assert.deepEqual(m.inspections, [
     { role: "worker", id: "check_before_finish", pass: 1, fail: 1, notApplicable: 0 },
     { role: "evaluator", id: "hook_blocked", pass: 1, fail: 0, notApplicable: 0 },
@@ -603,4 +604,85 @@ test("性能の改善の Issue の最後の新旧の比較を数え、採否・�
     /\| #1 \| 採用 \| scanned \| 1000（1000〜1000） \| 100（100〜100） \| \+90% \| 0\.014 \| 4 \| - \|/,
   );
   assert.match(table, /\| #2 \| 却下 \| scanned \| .*求める 50% 以上の改善に届きません/);
+});
+
+test("ステージングの段の最後の結末・身元・片付けのやり直し・段で落ちた試行を数え、表にも出す（#311）", () => {
+  const staging = (
+    outcome: StagingRecord["outcome"],
+    cleanup: StagingRecord["cleanup"],
+  ): StagingRecord => ({
+    dir: "staging-1",
+    name: "okloom-r",
+    headCommit: sha("b"),
+    outcome,
+    reason: null,
+    identity: "matched",
+    steps: [],
+    cleanup,
+    evidence: [],
+    startedAt: "2026-12-10T00:00:00Z",
+    durationMs: 1000,
+  });
+  const failedAttempt = { ...attempt(1), outcome: "staging_failed" } as AttemptRecord;
+  const m = computeMetrics(
+    input({
+      runs: [
+        run("r1", 1, "2026-12-10T00:00:00Z", {
+          attempts: [failedAttempt, attempt(1)],
+          staging: staging("passed", { status: "done", failedCommands: [] }),
+        }),
+        run("r2", 2, "2026-12-10T01:00:00Z", {
+          attempts: [failedAttempt],
+          staging: staging("deploy_failed", { status: "failed", failedCommands: ["down"] }),
+        }),
+        run("r3", 3, "2026-12-10T02:00:00Z", {
+          staging: staging("verify_failed", {
+            status: "done",
+            failedCommands: ["down"],
+            retries: [
+              {
+                at: "2026-12-11T00:00:00Z",
+                status: "skipped",
+                failedCommands: [],
+                reason: "x",
+                dir: "cleanup-retry-1",
+              },
+              {
+                at: "2026-12-11T01:00:00Z",
+                status: "done",
+                failedCommands: [],
+                reason: null,
+                dir: "cleanup-retry-2",
+              },
+            ],
+          }),
+        }),
+        run("r4", 4, "2026-12-10T03:00:00Z"),
+      ],
+    }),
+  );
+  assert.deepEqual(m.staging, {
+    total: 3,
+    passed: 1,
+    failed: 2,
+    cleanupPending: 1,
+    cleanedByRetry: 1,
+  });
+  assert.deepEqual(m.perIssue[0]?.staging, {
+    outcome: "passed",
+    identity: "matched",
+    cleanup: "done",
+    cleanupRetries: 0,
+    cleanedByRetry: false,
+    failedAttempts: 1,
+  });
+  assert.equal(m.perIssue[2]?.staging?.cleanupRetries, 2);
+  assert.equal(m.perIssue[3]?.staging, null);
+  const table = formatMetricsTable(m);
+  assert.match(
+    table,
+    /## ステージングへのデプロイ（3 件。合格 1・不合格 2・片付けが残っている 1・やり直して片付けた 1）/,
+  );
+  assert.match(table, /\| #2 \| デプロイが落ちた \| 合った \| 残っている \| 0 \| 1 \|/);
+  assert.match(table, /\| #3 \| 確かめが落ちた \| 合った \| 済み（やり直しで） \| 2 \| 0 \|/);
 });

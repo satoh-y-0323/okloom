@@ -41,10 +41,11 @@ import {
   runsDirOf,
   totalCostUsd,
 } from "./records.ts";
+import type { StagingCleanupStatus, StagingIdentityStatus, StagingOutcome } from "./staging.ts";
 import { type InspectionTally, tallyInspections } from "./trace-inspection.ts";
 
 /** JSON の出力の版。形を変えたら上げる */
-export const METRICS_VERSION = 5;
+export const METRICS_VERSION = 6;
 
 /**
  * Issue の結末。期間の中の、その Issue の最後の実行で決める。
@@ -148,6 +149,26 @@ export type IssueMetrics = {
    * 揺れ・回数）。比べていなければ null
    */
   readonly perf: PerfMetrics | null;
+  /**
+   * ステージングへのデプロイの段（#311。版 6 で足した）を動かした Issue なら、最後の段の結末・身元・片付け
+   * （`okloom clean --staging` のやり直しを含む）と、段で落ちた試行の数。動かしていなければ null
+   */
+  readonly staging: StagingMetrics | null;
+};
+
+/** ステージングへのデプロイの段の、Issue ごとの結果（run.json の staging と試行の結末） */
+export type StagingMetrics = {
+  /** 最後の段の結末（staging.ts の STAGING_OUTCOMES） */
+  readonly outcome: StagingOutcome;
+  readonly identity: StagingIdentityStatus;
+  /** 最後の段の片付け。やり直して片付けたら done */
+  readonly cleanup: StagingCleanupStatus;
+  /** 片付けをやり直した回数 */
+  readonly cleanupRetries: number;
+  /** 段の片付けは落ちたが、やり直して片付けた */
+  readonly cleanedByRetry: boolean;
+  /** 段で落ちた試行（結末 staging_failed）の数。Issue の実行をすべて数える */
+  readonly failedAttempts: number;
 };
 
 /** 性能の改善の Issue の、最後の新旧の比較（run.json の perf） */
@@ -250,6 +271,17 @@ export type Metrics = {
     readonly total: number;
     readonly adopted: number;
     readonly rejected: number;
+  };
+  /**
+   * ステージングへのデプロイの段（#311。版 6 で足した）を動かした Issue の数と、最後の段の合格・不合格、片付けが
+   * 残っている数、やり直して片付けた数。内訳は perIssue の staging
+   */
+  readonly staging: {
+    readonly total: number;
+    readonly passed: number;
+    readonly failed: number;
+    readonly cleanupPending: number;
+    readonly cleanedByRetry: number;
   };
   readonly perIssue: readonly IssueMetrics[];
   readonly perPullRequest: readonly PullRequestMetrics[];
@@ -444,6 +476,26 @@ function perfMetricsOf(run: RunRecord): PerfMetrics | null {
   };
 }
 
+/** Issue の実行記録からステージングの段の結果を数える。段を動かしていなければ null */
+function stagingMetricsOf(issueRuns: readonly RunRecord[]): StagingMetrics | null {
+  const lastStaged = issueRuns.findLast((run) => run.staging !== undefined && run.staging !== null);
+  const staging = lastStaged?.staging ?? null;
+  if (staging === null) return null;
+  const retries = staging.cleanup.retries ?? [];
+  return {
+    outcome: staging.outcome,
+    identity: staging.identity,
+    cleanup: staging.cleanup.status,
+    cleanupRetries: retries.length,
+    cleanedByRetry: retries.some((retry) => retry.status === "done"),
+    failedAttempts: issueRuns.reduce(
+      (sum, run) =>
+        sum + run.attempts.filter((attempt) => attempt.outcome === "staging_failed").length,
+      0,
+    ),
+  };
+}
+
 export function computeMetrics(input: MetricsInput): Metrics {
   const runs = input.runs
     .filter((run) => run.eval === null && inPeriod(run.startedAt, input.period))
@@ -480,6 +532,7 @@ export function computeMetrics(input: MetricsInput): Metrics {
       pullRequests: issueRuns.flatMap((r) => (r.pullRequest === null ? [] : [r.pullRequest])),
       vulnerability: vulnerabilityMetricsOf(last),
       perf: perfMetricsOf(last),
+      staging: stagingMetricsOf(issueRuns),
     };
   });
   perIssue.sort((a, b) => a.issue - b.issue || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
@@ -579,12 +632,42 @@ export function computeMetrics(input: MetricsInput): Metrics {
       adopted: perIssue.filter((issue) => issue.perf?.outcome === "adopted").length,
       rejected: perIssue.filter((issue) => issue.perf?.outcome === "rejected").length,
     },
+    staging: {
+      total: perIssue.filter((issue) => issue.staging !== null).length,
+      passed: perIssue.filter((issue) => issue.staging?.outcome === "passed").length,
+      failed: perIssue.filter(
+        (issue) => issue.staging !== null && issue.staging.outcome !== "passed",
+      ).length,
+      cleanupPending: perIssue.filter((issue) => issue.staging?.cleanup === "failed").length,
+      cleanedByRetry: perIssue.filter((issue) => issue.staging?.cleanedByRetry === true).length,
+    },
     perIssue,
     perPullRequest,
   };
 }
 
 // ---- 表（人が読む。Markdown の表） ----
+
+const STAGING_OUTCOME_LABELS: Readonly<Record<StagingOutcome, string>> = {
+  passed: "合格",
+  denied: "production.deny に当たった",
+  identity_failed: "身元が合わない",
+  deploy_failed: "デプロイが落ちた",
+  verify_failed: "確かめが落ちた",
+  budget_exceeded: "上限",
+};
+const STAGING_IDENTITY_LABELS: Readonly<Record<StagingIdentityStatus, string>> = {
+  matched: "合った",
+  mismatched: "合わない",
+  failed: "落ちた",
+  missing_credentials: "別名がない",
+  not_run: "動かさず",
+};
+const STAGING_CLEANUP_LABELS: Readonly<Record<StagingCleanupStatus, string>> = {
+  done: "済み",
+  failed: "残っている",
+  not_needed: "不要",
+};
 
 const usd = (value: number | null): string => (value === null ? "-" : `$${value.toFixed(2)}`);
 const count = (value: number | null): string =>
@@ -736,6 +819,22 @@ export function formatMetricsTable(m: Metrics): string {
           : `${p.improvementPercent >= 0 ? "+" : ""}${num(p.improvementPercent)}%`;
       lines.push(
         `| #${issue.issue} | ${p.outcome === "adopted" ? "採用" : "却下"} | ${p.metric} | ${num(p.old.median)}（${num(p.old.min)}〜${num(p.old.max)}） | ${num(p.new.median)}（${num(p.new.min)}〜${num(p.new.max)}） | ${change} | ${p.pValue < 0.001 ? p.pValue.toExponential(2) : p.pValue.toFixed(3)} | ${p.runs} | ${p.reasons.join(" / ").replaceAll("|", "\\|") || "-"} | ${OUTCOME_LABELS[issue.outcome]} |`,
+      );
+    }
+  }
+  if (m.staging.total > 0) {
+    lines.push(
+      "",
+      `## ステージングへのデプロイ（${m.staging.total} 件。合格 ${m.staging.passed}・不合格 ${m.staging.failed}・片付けが残っている ${m.staging.cleanupPending}・やり直して片付けた ${m.staging.cleanedByRetry}）`,
+      "",
+      "| Issue | 最後の段 | 身元 | 片付け | やり直し | 段で落ちた試行 | 結末 |",
+      "|---:|---|---|---|---:|---:|---|",
+    );
+    for (const issue of m.perIssue) {
+      const st = issue.staging;
+      if (st === null) continue;
+      lines.push(
+        `| #${issue.issue} | ${STAGING_OUTCOME_LABELS[st.outcome]} | ${STAGING_IDENTITY_LABELS[st.identity]} | ${STAGING_CLEANUP_LABELS[st.cleanup]}${st.cleanedByRetry ? "（やり直しで）" : ""} | ${st.cleanupRetries} | ${st.failedAttempts} | ${OUTCOME_LABELS[issue.outcome]} |`,
       );
     }
   }
