@@ -154,6 +154,17 @@ function okloomOnPath(): string {
 }
 
 /** 振る舞いを変える書き換え（ファイル・前・後） */
+/**
+ * 手で書いた設定の protectedPaths にだけあってよいもの（サンプルごと。値は理由）。init の案に出す手がかりのない
+ * 設定（ステージングの段など）のために、手で足した保護。ここにないものの食い違いは落とす（docs/decisions.md「#315」）
+ */
+const HAND_ONLY_PROTECTED: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  "cloud-py": {
+    "staging/":
+      "ステージングの段のスクリプト。ステージングの認証情報で動くので作業役に書き換えさせない。init は staging の設定を作らない（#315）",
+  },
+};
+
 const SAMPLE_CHANGES: Readonly<Record<string, readonly [string, string, string]>> = {
   "web-ts": ["src/views.ts", "<h1>タスク一覧</h1>", "<h1>タスク</h1>"],
   "api-ts": ["src/app.ts", "はありません`", "が見つかりません`"],
@@ -237,7 +248,18 @@ for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py", "desktop-ts", "mob
       project.tests?.found.every((f) => f.basis === "command"),
       JSON.stringify(project.tests),
     );
-    assert.deepEqual([...project.config.protectedPaths].sort(), [...hand.protectedPaths].sort());
+    // 手で足した保護（HAND_ONLY_PROTECTED）は、init の案に足してから比べる。例外が init の案に出たら、例外の
+    // 一覧から外すよう落とす
+    const handOnly = Object.keys(HAND_ONLY_PROTECTED[name] ?? {});
+    assert.deepEqual(
+      project.config.protectedPaths.filter((path) => handOnly.includes(path)),
+      [],
+      "init の案に出るようになった保護は、HAND_ONLY_PROTECTED から外す",
+    );
+    assert.deepEqual(
+      [...project.config.protectedPaths, ...handOnly].sort(),
+      [...hand.protectedPaths].sort(),
+    );
 
     // 現在の動作を記録し（M3 #92）、同じコードでは通り、振る舞いを変えると落ちることを確かめる
     const recorded = okloom(["--root", repo, "--baseline", "--run", "--runs", "2"], workDir);
