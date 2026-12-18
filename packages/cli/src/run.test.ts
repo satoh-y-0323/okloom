@@ -75,9 +75,9 @@ test("okloom run --help は run の使い方を表示し、知らないオプシ
       stderr += text;
     },
   };
-  assert.equal(await run(["run", "--help"], "v26.15.0", output), 0);
+  assert.equal(await run(["run", "--help"], "v26.15.1", output), 0);
   assert.match(stdout, /使い方: okloom run/);
-  assert.equal(await run(["run", "--bogus"], "v26.15.0", output), 1);
+  assert.equal(await run(["run", "--bogus"], "v26.15.1", output), 1);
   assert.match(stderr, /okloom run: .*bogus/);
 });
 

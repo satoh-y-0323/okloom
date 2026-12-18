@@ -43,7 +43,7 @@ Terms used in this guide:
 
 ### 2.1 Prerequisites
 
-- Node.js 22.24.0+ (22.x), 24.24.0+ (24.x) or 26.15.0+
+- Node.js 22.24.0+ (22.x), 24.24.0+ (24.x) or 26.15.1+
 - Claude Code (`claude`), logged in
 - git, and a clone of the repository you want Okloom to work on
 - The tools your project needs to install, check and test itself (for example npm or uv)

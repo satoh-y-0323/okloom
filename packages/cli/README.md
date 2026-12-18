@@ -12,7 +12,7 @@ This package is the `okloom` CLI. Okloom also needs its Claude Code plugin. The 
 
 ## Install
 
-Requires Node.js 22.24.0+ (22.x), 24.24.0+ (24.x) or 26.15.0+, plus `claude`, `gh` and `git`.
+Requires Node.js 22.24.0+ (22.x), 24.24.0+ (24.x) or 26.15.1+, plus `claude`, `gh` and `git`.
 
 ```sh
 npm install -g okloom

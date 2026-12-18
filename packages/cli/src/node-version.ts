@@ -1,7 +1,8 @@
 /**
  * Okloom を動かしてよい Node.js の版を判定する。
  *
- * 系列ごとの最低版は、2026-12-09 のセキュリティリリースで脆弱性が修正された版。
+ * 系列ごとの最低版は、セキュリティリリースで脆弱性が修正された版（22 系・24 系は 2026-12-09、
+ * 26 系は 2026-12-17 の JSON.parse の脆弱性 CVE-2026-143945 の修正）。
  * docs/decisions.md の「Node.js のバージョン」と package.json の engines は、この一覧から作る値と
  * 一致していることをテストで確かめている。新しいセキュリティリリースが出たら、ここを上げる。
  */
@@ -16,7 +17,7 @@ export type Version = {
 export const MINIMUM_VERSIONS: readonly Version[] = [
   { major: 22, minor: 24, patch: 0 },
   { major: 24, minor: 24, patch: 0 },
-  { major: 26, minor: 15, patch: 0 },
+  { major: 26, minor: 15, patch: 1 },
 ];
 
 export type CheckResult = { readonly ok: true } | { readonly ok: false; readonly reason: string };
@@ -45,7 +46,7 @@ function newestLine(): Version {
   return newest;
 }
 
-/** package.json の engines に書く範囲。例：">=22.24.0 <23 || >=24.24.0 <25 || >=26.15.0" */
+/** package.json の engines に書く範囲。例：">=22.24.0 <23 || >=24.24.0 <25 || >=26.15.1" */
 export function enginesRange(): string {
   const newest = newestLine();
   return MINIMUM_VERSIONS.map((min) =>
