@@ -1,0 +1,310 @@
+/**
+ * ステージングへのデプロイの段（staging.ts。docs/decisions.md「#311」）の単体テスト。本物のクラウドの代わりに、
+ * 手元のディレクトリを「クラウド」に見立てる Node のスクリプトを段のコマンドにする
+ */
+import assert from "node:assert/strict";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { withoutCloudCredentials } from "./cloud-env.ts";
+import { type StagingSettings, validateConfig } from "./config.ts";
+import { deniedCommandsIn } from "./production-commands.ts";
+import {
+  formatStagingFeedback,
+  formatStagingSection,
+  runStaging,
+  stagingEnv,
+  stagingName,
+  withoutStagingAliases,
+} from "./staging.ts";
+
+const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-staging-")));
+after(() => rmSync(root, { recursive: true, force: true }));
+
+const TOKEN = "staging-token-0123456789";
+const PROD_KEY = "AKIAPRODUCTION000001";
+
+/** 段のコマンドが読む「クラウド」（手元のディレクトリ）と、各スクリプト */
+const SCRIPTS: Record<string, string> = {
+  // 身元：渡されたトークンがステージングのものなら staging-account を出す
+  "identity.mjs": `process.stdout.write(process.env.FAKE_CLOUD_TOKEN === ${JSON.stringify(TOKEN)} ? "staging-account\\n" : "prod-account\\n");`,
+  // デプロイ：環境を記録し、クラウドに名前のディレクトリを作る。トークンを出力にも出す（伏せられることを確かめる）
+  "deploy.mjs": `import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const cloud = process.env.FAKE_CLOUD_DIR;
+writeFileSync(join(cloud, "deploy-env.json"), JSON.stringify({
+  token: process.env.FAKE_CLOUD_TOKEN ?? null,
+  alias: process.env.OKLOOM_STAGING_FAKE_TOKEN ?? null,
+  aws: process.env.AWS_ACCESS_KEY_ID ?? null,
+  name: process.env.OKLOOM_STAGING_NAME ?? null,
+}));
+console.log("deploying with token " + process.env.FAKE_CLOUD_TOKEN);
+if (process.env.FAKE_DEPLOY_FAIL === "1") { console.error("deploy failed: quota"); process.exit(2); }
+mkdirSync(join(cloud, process.env.OKLOOM_STAGING_NAME), { recursive: true });
+writeFileSync(join(cloud, process.env.OKLOOM_STAGING_NAME, "app.txt"), "up");`,
+  // 確かめ：クラウドにあることを確かめ、HAR を証拠に書く
+  "verify.mjs": `import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const app = join(process.env.FAKE_CLOUD_DIR, process.env.OKLOOM_STAGING_NAME, "app.txt");
+const ok = existsSync(app) && process.env.FAKE_VERIFY_FAIL !== "1";
+writeFileSync(join(process.env.OKLOOM_STAGING_EVIDENCE, "health.har"), JSON.stringify({ log: { entries: [
+  { request: { method: "GET", url: "https://staging.invalid/health" }, response: { status: ok ? 200 : 503 } },
+] } }));
+if (!ok) { console.error("health check returned 503"); process.exit(1); }`,
+  // 片付け：クラウドから名前のディレクトリを消す
+  "cleanup.mjs": `import { rmSync } from "node:fs";
+import { join } from "node:path";
+if (process.env.FAKE_CLEANUP_FAIL === "1") { console.error("cleanup failed"); process.exit(3); }
+rmSync(join(process.env.FAKE_CLOUD_DIR, process.env.OKLOOM_STAGING_NAME), { recursive: true, force: true });`,
+};
+
+const settings: StagingSettings = {
+  credentials: { FAKE_CLOUD_TOKEN: "OKLOOM_STAGING_FAKE_TOKEN" },
+  identity: { command: "node identity.mjs", expect: ["staging-account"] },
+  deploy: ["node deploy.mjs"],
+  verify: ["node verify.mjs"],
+  cleanup: ["node cleanup.mjs"],
+  timeoutMinutes: 5,
+  cleanupTimeoutMinutes: 5,
+};
+
+let count = 0;
+function setup(extraEnv: Record<string, string> = {}) {
+  count += 1;
+  const dir = join(root, `case-${count}`);
+  const work = join(dir, "work");
+  const cloud = join(dir, "cloud");
+  mkdirSync(work, { recursive: true });
+  mkdirSync(cloud, { recursive: true });
+  for (const [name, content] of Object.entries(SCRIPTS)) writeFileSync(join(work, name), content);
+  const runnerEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    OKLOOM_STAGING_FAKE_TOKEN: TOKEN,
+    AWS_ACCESS_KEY_ID: PROD_KEY,
+    FAKE_CLOUD_DIR: cloud,
+    ...extraEnv,
+  };
+  const run = (overrides: Partial<StagingSettings> = {}, remainingMs = 600_000) =>
+    runStaging({
+      settings: { ...settings, ...overrides },
+      deny: ["node danger.mjs"],
+      workDir: work,
+      outDir: join(dir, "out"),
+      dir: "staging-1",
+      runnerEnv,
+      name: "okloom-test-1",
+      headCommit: "abc",
+      remainingMs: () => remainingMs,
+    });
+  return { dir, work, cloud, out: join(dir, "out"), run };
+}
+
+test("合格：身元を確かめてデプロイし、起動を確かめて片付ける。認証情報は写した名前でだけ渡り、ランナーの本物の認証情報は渡らない", async () => {
+  const s = setup();
+  const { record, failureOutput } = await s.run();
+  assert.equal(record.outcome, "passed", JSON.stringify(record));
+  assert.equal(record.identity, "matched");
+  assert.equal(record.cleanup.status, "done");
+  assert.equal(failureOutput, null);
+  assert.deepEqual(
+    record.steps.map((step) => [step.phase, step.exitCode]),
+    [
+      ["identity", 0],
+      ["deploy", 0],
+      ["verify", 0],
+      ["cleanup", 0],
+    ],
+  );
+  const env = JSON.parse(readFileSync(join(s.cloud, "deploy-env.json"), "utf8"));
+  assert.deepEqual(env, { token: TOKEN, alias: null, aws: null, name: "okloom-test-1" });
+  // 片付けで一時環境が消えている
+  assert.equal(existsSync(join(s.cloud, "okloom-test-1")), false);
+  // 証拠の HAR を数える
+  assert.deepEqual(record.evidence, [
+    {
+      path: "health.har",
+      bytes: record.evidence[0]?.bytes ?? 0,
+      http: { requests: 1, statuses: { "200": 1 } },
+    },
+  ]);
+  // ログには認証情報の値を残さない。身元の値も残さない
+  const deployLog = readFileSync(join(s.out, "deploy-1.log"), "utf8");
+  assert.doesNotMatch(deployLog, new RegExp(TOKEN));
+  assert.match(deployLog, /deploying with token \[REDACTED:staging-credential\]/);
+  assert.doesNotMatch(readFileSync(join(s.out, "identity.log"), "utf8"), /staging-account/);
+  assert.doesNotMatch(
+    readFileSync(join(s.out, "staging.json"), "utf8"),
+    /staging-account|staging-token/,
+  );
+  // PR の本文の節は結果と数だけ
+  const section = formatStagingSection(record);
+  assert.match(section, /デプロイして起動を確かめました/);
+  assert.match(section, /`health\.har`：リクエスト 1 件（200×1）/);
+  assert.doesNotMatch(section, /staging\.invalid|staging-account/);
+});
+
+test("身元が合わなければ（本番の認証情報）、デプロイせず片付けも動かさない", async () => {
+  const s = setup({ OKLOOM_STAGING_FAKE_TOKEN: "production-token-999" });
+  const { record } = await s.run();
+  assert.equal(record.outcome, "identity_failed");
+  assert.equal(record.identity, "mismatched");
+  assert.equal(record.cleanup.status, "not_needed");
+  assert.deepEqual(
+    record.steps.map((step) => step.phase),
+    ["identity"],
+  );
+  assert.equal(existsSync(join(s.cloud, "deploy-env.json")), false);
+});
+
+test("別名がランナーの環境になければ、何も動かさない", async () => {
+  const s = setup({ OKLOOM_STAGING_FAKE_TOKEN: "" });
+  const { record } = await s.run();
+  assert.equal(record.outcome, "identity_failed");
+  assert.equal(record.identity, "missing_credentials");
+  assert.match(record.reason ?? "", /OKLOOM_STAGING_FAKE_TOKEN/);
+  assert.deepEqual(record.steps, []);
+});
+
+test("段のコマンドが production.deny に当たれば、何も動かさない", async () => {
+  const s = setup();
+  const { record } = await s.run({ deploy: ["node deploy.mjs", "node danger.mjs --all"] });
+  assert.equal(record.outcome, "denied");
+  assert.deepEqual(record.steps, []);
+  assert.match(record.reason ?? "", /production\.deny/);
+});
+
+test("デプロイが落ちても片付けを動かし、作業役に返す出力の末尾を伏せて残す", async () => {
+  const s = setup({ FAKE_DEPLOY_FAIL: "1" });
+  const { record, failureOutput } = await s.run();
+  assert.equal(record.outcome, "deploy_failed");
+  assert.equal(record.cleanup.status, "done");
+  assert.deepEqual(
+    record.steps.map((step) => step.phase),
+    ["identity", "deploy", "cleanup"],
+  );
+  assert.match(failureOutput ?? "", /deploy failed: quota/);
+  assert.doesNotMatch(failureOutput ?? "", new RegExp(TOKEN));
+  const feedback = formatStagingFeedback(record, failureOutput);
+  assert.match(feedback, /デプロイのコマンド（node deploy\.mjs）が落ちました（終了コード 2）/);
+});
+
+test("起動の確かめが落ちても片付ける", async () => {
+  const s = setup({ FAKE_VERIFY_FAIL: "1" });
+  const { record } = await s.run();
+  assert.equal(record.outcome, "verify_failed");
+  assert.equal(record.cleanup.status, "done");
+  assert.equal(existsSync(join(s.cloud, "okloom-test-1")), false);
+  assert.deepEqual(record.evidence[0]?.http, { requests: 1, statuses: { "503": 1 } });
+});
+
+test("片付けが落ちたら、落ちたコマンドを残し、PR の本文と承認判定で人に回す", async () => {
+  const s = setup({ FAKE_CLEANUP_FAIL: "1" });
+  const { record } = await s.run({ cleanup: ["node cleanup.mjs", "node identity.mjs"] });
+  assert.equal(record.outcome, "passed");
+  assert.deepEqual(record.cleanup, { status: "failed", failedCommands: ["node cleanup.mjs"] });
+  // 1 つが落ちても残りの片付けは動かす
+  assert.deepEqual(
+    record.steps.filter((step) => step.phase === "cleanup").map((step) => step.command),
+    ["node cleanup.mjs", "node identity.mjs"],
+  );
+  assert.match(formatStagingSection(record), /一時環境 `okloom-test-1` が残っているかもしれません/);
+});
+
+test("Issue の時間の残りがなければ動かさず、デプロイの途中で尽きたら止めて片付ける", async () => {
+  const none = setup();
+  const before = await none.run({}, 0);
+  assert.equal(before.record.outcome, "budget_exceeded");
+  assert.deepEqual(before.record.steps, []);
+
+  // デプロイが止まったまま終わらない（時間の上限まで待つ）。Issue の残り 1.5 秒で止まり、片付けは動く
+  const s = setup();
+  writeFileSync(join(s.work, "hang.mjs"), "setInterval(() => {}, 1000);");
+  const { record } = await s.run({ deploy: ["node hang.mjs"] }, 1_500);
+  assert.equal(record.outcome, "budget_exceeded");
+  assert.equal(record.steps.find((step) => step.phase === "deploy")?.timedOut, true);
+  assert.equal(record.cleanup.status, "done");
+});
+
+test("別名は、ほかの段に渡す環境からどこでも除く", () => {
+  const env = { OKLOOM_STAGING_FAKE_TOKEN: TOKEN, OKLOOM_RUN_ID: "x", PATH: "p" };
+  assert.deepEqual(withoutStagingAliases(env), { OKLOOM_RUN_ID: "x", PATH: "p" });
+  const sealed = withoutCloudCredentials(env, { forClaude: true });
+  assert.equal(sealed.OKLOOM_STAGING_FAKE_TOKEN, undefined);
+  assert.equal(sealed.OKLOOM_RUN_ID, "x");
+  // 段の環境は封じたうえで、写した名前と一時環境の名前・証拠の置き場所だけを足す
+  const stage = stagingEnv(
+    { FAKE_CLOUD_TOKEN: TOKEN },
+    { ...env, AWS_SECRET_ACCESS_KEY: "s" },
+    "n",
+    "e",
+  );
+  assert.equal(stage.FAKE_CLOUD_TOKEN, TOKEN);
+  assert.equal(stage.OKLOOM_STAGING_FAKE_TOKEN, undefined);
+  assert.equal(stage.AWS_SECRET_ACCESS_KEY, undefined);
+  assert.equal(stage.OKLOOM_STAGING_NAME, "n");
+  assert.equal(stage.OKLOOM_STAGING_EVIDENCE, "e");
+});
+
+test("一時環境の名前は英小文字と数字とハイフンだけ", () => {
+  assert.equal(stagingName("20261218T101500Z-Issue_12-1"), "okloom-20261218t101500z-issue-12-1");
+  assert.ok(stagingName("x".repeat(100)).length <= 40);
+});
+
+test("production.deny だけを当てる判定は、組み込みの規則（デプロイ）には当てない", () => {
+  assert.deepEqual(deniedCommandsIn("sam deploy --config-env staging", []), []);
+  assert.equal(
+    deniedCommandsIn("sam deploy --config-env prod", ["sam deploy --config-env prod"]).length,
+    1,
+  );
+});
+
+test("設定の staging を読む：別名の頭・必須の項目・予約した名前", () => {
+  const base = {
+    version: 1,
+    check: { commands: ["true"] },
+    e2e: { commands: ["true"], evidence: ["out/"] },
+    issueLabels: ["okloom"],
+  };
+  const good = {
+    credentials: { AWS_ACCESS_KEY_ID: "OKLOOM_STAGING_AWS_ACCESS_KEY_ID" },
+    identity: { command: "aws sts get-caller-identity", expect: [" 123 "] },
+    deploy: ["sam deploy"],
+    verify: ["node verify.mjs"],
+    cleanup: ["sam delete"],
+  };
+  const ok = validateConfig({ ...base, staging: good });
+  assert.ok(ok.ok);
+  assert.deepEqual(ok.config.staging?.identity.expect, ["123"]);
+  assert.equal(ok.config.staging?.timeoutMinutes, 30);
+  assert.equal(ok.config.staging?.cleanupTimeoutMinutes, 30);
+  const none = validateConfig(base);
+  assert.ok(none.ok);
+  assert.equal(none.config.staging, null);
+
+  const problems = (staging: unknown): readonly string[] => {
+    const result = validateConfig({ ...base, staging });
+    assert.equal(result.ok, false);
+    return result.ok ? [] : result.problems;
+  };
+  assert.match(
+    problems({ ...good, credentials: { AWS_ACCESS_KEY_ID: "STAGING_KEY" } }).join("\n"),
+    /OKLOOM_STAGING_ で始まる名前にしてください/,
+  );
+  assert.match(
+    problems({ ...good, credentials: { A: "OKLOOM_STAGING_NAME" } }).join("\n"),
+    /Okloom が段に渡す名前なので、別名に使えません/,
+  );
+  const { cleanup: _, identity: __, ...withoutCleanup } = good;
+  const missing = problems(withoutCleanup).join("\n");
+  assert.match(missing, /staging\.cleanup: 必須です/);
+  assert.match(missing, /staging\.identity: 身元を確かめるコマンド/);
+});

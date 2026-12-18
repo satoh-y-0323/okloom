@@ -241,18 +241,27 @@ ${commands.map((command) => `  - \`${command}\``).join("\n")}
 export type PreviousFailure = {
   /** 何回目の作業役の後の検証で落ちたか（1 から） */
   readonly attempt: number;
-  /** 落ちた検証。①②（検証ゲート）か ③（評価役）か、性能の改善の Issue の新旧の比較（perf） */
-  readonly stage: "gate" | "evaluator" | "perf";
+  /**
+   * 落ちた検証。①②（検証ゲート）か ③（評価役）か、性能の改善の Issue の新旧の比較（perf）か、ステージングへの
+   * デプロイ（staging。#311）
+   */
+  readonly stage: "gate" | "evaluator" | "perf" | "staging";
   /** 落ちた理由の文章（formatGateFeedback・formatEvaluationFeedback） */
   readonly feedback: string;
+};
+
+const STAGE_LABELS: Readonly<Record<PreviousFailure["stage"], string>> = {
+  gate: "検証ゲート ①②",
+  evaluator: "評価役 ③",
+  perf: "性能の比較",
+  staging: "ステージングへのデプロイ",
 };
 
 function retrySection(baseCommit: string, failures: readonly PreviousFailure[]): string {
   const attempt = (failures.at(-1)?.attempt ?? 0) + 1;
   const data = failures.map((f) => ({
     attempt: f.attempt,
-    check:
-      f.stage === "gate" ? "検証ゲート ①②" : f.stage === "evaluator" ? "評価役 ③" : "性能の比較",
+    check: STAGE_LABELS[f.stage],
     feedback: f.feedback,
   }));
   return `

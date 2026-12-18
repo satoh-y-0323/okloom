@@ -192,6 +192,46 @@ export type OkloomConfig = {
    * 測定と判定は packages/cli/src/perf.ts
    */
   readonly perf: PerfSettings | null;
+  /**
+   * ステージングへのデプロイの段（docs/decisions.md「#311」）。書かなければ null で、デプロイしない。評価役の合格と
+   * 性能の比較の後、PR を作る前に、実行ごとの一時環境にデプロイして確かめ、片付ける。処理は packages/cli/src/staging.ts
+   */
+  readonly staging: StagingSettings | null;
+};
+
+/** ステージングの認証情報の、ランナーの環境での別名の頭。これで始まる環境変数は段のコマンドのほかに渡さない */
+export const STAGING_CREDENTIAL_PREFIX = "OKLOOM_STAGING_";
+
+/** Okloom が段のコマンドに渡す環境変数（別名に使えない）。一時環境の名前と、証拠を書くディレクトリ */
+export const STAGING_NAME_ENV = "OKLOOM_STAGING_NAME";
+export const STAGING_EVIDENCE_ENV = "OKLOOM_STAGING_EVIDENCE";
+
+/** デプロイと確かめの上限（分）・片付けの上限（分）の既定値 */
+export const DEFAULT_STAGING_TIMEOUT_MINUTES = 30;
+export const DEFAULT_STAGING_CLEANUP_TIMEOUT_MINUTES = 30;
+
+/** ステージングへのデプロイの段の設定（docs/decisions.md「#311」） */
+export type StagingSettings = {
+  /**
+   * 段のコマンドに渡す環境変数の名前 → ランナーの環境の別名（`OKLOOM_STAGING_` で始まる）。別名の値を、段の
+   * コマンドにだけ左の名前で渡す。作業役・評価役・検証ゲート・hook には別名も左の名前も渡らない
+   */
+  readonly credentials: Readonly<Record<string, string>>;
+  /**
+   * 身元の確かめ。デプロイの前に段の環境で command を動かし、標準出力の前後の空白を除いたものが expect のどれかと
+   * ちょうど同じときだけデプロイする（本番の認証情報を渡していないことを確かめる）
+   */
+  readonly identity: { readonly command: string; readonly expect: readonly string[] };
+  /** デプロイのコマンド。順に動かす */
+  readonly deploy: readonly string[];
+  /** 起動を確かめるコマンド。順に動かす。証拠は環境変数 OKLOOM_STAGING_EVIDENCE のディレクトリに書く */
+  readonly verify: readonly string[];
+  /** 一時環境を片付けるコマンド。デプロイを動かしたら、成否にかかわらず順に動かす */
+  readonly cleanup: readonly string[];
+  /** デプロイと確かめの時間の上限（分）。Issue の時間の残りが短ければそちら */
+  readonly timeoutMinutes: number;
+  /** 片付けの時間の上限（分）。Issue の上限とは別に数える */
+  readonly cleanupTimeoutMinutes: number;
 };
 
 /** 指標の良い向き。lower は小さいほど良い（時間・メモリ）、higher は大きいほど良い（処理の数） */
@@ -547,6 +587,17 @@ const KNOWN_KEYS = [
   "packs",
   "vulnerabilityAlerts",
   "perf",
+  "staging",
+];
+
+const STAGING_KEYS = [
+  "credentials",
+  "identity",
+  "deploy",
+  "verify",
+  "cleanup",
+  "timeoutMinutes",
+  "cleanupTimeoutMinutes",
 ];
 
 const PERF_KEYS = ["commands", "runs", "metrics", "target", "guards", "profile"];
@@ -812,6 +863,7 @@ export function validateConfig(value: unknown): ValidationResult {
   const production = productionOf(value.production, problems);
   const vulnerabilityAlerts = vulnerabilityAlertsOf(value.vulnerabilityAlerts, problems);
   const perf = value.perf === undefined ? null : perfOf(value.perf, problems);
+  const staging = value.staging === undefined ? null : stagingOf(value.staging, problems);
   const packs = stringList(value.packs, "packs", problems, { required: false, nonEmpty: false });
   const packNames = packs.map((entry) => parsePackEntry(entry).name);
   packs.forEach((entry, index) => {
@@ -850,8 +902,85 @@ export function validateConfig(value: unknown): ValidationResult {
       packs,
       vulnerabilityAlerts,
       perf,
+      staging,
     },
   };
+}
+
+/** `staging`（ステージングへのデプロイの段）を読む（docs/decisions.md「#311」） */
+function stagingOf(value: unknown, problems: string[]): StagingSettings | null {
+  if (!isRecord(value)) {
+    problems.push(
+      'staging: オブジェクトにしてください（例: { "credentials": { "AWS_ACCESS_KEY_ID": "OKLOOM_STAGING_AWS_ACCESS_KEY_ID" }, "identity": { … }, "deploy": [ … ], "verify": [ … ], "cleanup": [ … ] }）',
+    );
+    return null;
+  }
+  const before = problems.length;
+  problems.push(...unknownKeys(value, STAGING_KEYS, "staging."));
+  const credentials: Record<string, string> = {};
+  if (!isRecord(value.credentials) || Object.keys(value.credentials).length === 0) {
+    problems.push(
+      `staging.credentials: 段のコマンドに渡す名前と、ランナーの環境の別名（${STAGING_CREDENTIAL_PREFIX} で始まる）の対応を 1 つ以上書いてください（例: { "AWS_ACCESS_KEY_ID": "${STAGING_CREDENTIAL_PREFIX}AWS_ACCESS_KEY_ID" }）`,
+    );
+  } else {
+    for (const [name, alias] of Object.entries(value.credentials)) {
+      const at = `staging.credentials.${name}`;
+      if (!ENV_NAME.test(name)) problems.push(`${at}: 左は環境変数の名前にしてください`);
+      if (typeof alias !== "string" || !ENV_NAME.test(alias)) {
+        problems.push(`${at}: 別名は環境変数の名前にしてください`);
+        continue;
+      }
+      const upper = alias.toUpperCase();
+      if (!alias.startsWith(STAGING_CREDENTIAL_PREFIX) || alias === STAGING_CREDENTIAL_PREFIX) {
+        problems.push(
+          `${at}: 別名（${alias}）は ${STAGING_CREDENTIAL_PREFIX} で始まる名前にしてください（作業役・評価役・検証ゲートの環境から必ず除くため）`,
+        );
+      } else if (upper === STAGING_NAME_ENV || upper === STAGING_EVIDENCE_ENV) {
+        problems.push(`${at}: ${alias} は Okloom が段に渡す名前なので、別名に使えません`);
+      }
+      const upperName = name.toUpperCase();
+      if (upperName === STAGING_NAME_ENV || upperName === STAGING_EVIDENCE_ENV) {
+        problems.push(`${at}: ${name} は Okloom が段に渡す名前なので、渡す名前に使えません`);
+      }
+      credentials[name] = alias;
+    }
+  }
+  let identity: StagingSettings["identity"] = { command: "", expect: [] };
+  if (!isRecord(value.identity)) {
+    problems.push(
+      'staging.identity: 身元を確かめるコマンドと、期待する値を書いてください（例: { "command": "aws sts get-caller-identity --query Account --output text", "expect": ["123456789012"] }）',
+    );
+  } else {
+    problems.push(...unknownKeys(value.identity, ["command", "expect"], "staging.identity."));
+    const command = value.identity.command;
+    if (typeof command !== "string" || command.trim() === "") {
+      problems.push("staging.identity.command: 空でない文字列にしてください");
+    }
+    const expect = stringList(value.identity.expect, "staging.identity.expect", problems, {
+      required: true,
+      nonEmpty: true,
+    });
+    identity = {
+      command: typeof command === "string" ? command : "",
+      expect: expect.map((item) => item.trim()),
+    };
+  }
+  const list = (key: "deploy" | "verify" | "cleanup"): string[] =>
+    stringList(value[key], `staging.${key}`, problems, { required: true, nonEmpty: true });
+  const deploy = list("deploy");
+  const verify = list("verify");
+  const cleanup = list("cleanup");
+  const minutes = (key: "timeoutMinutes" | "cleanupTimeoutMinutes", fallback: number): number =>
+    value[key] === undefined
+      ? fallback
+      : (positiveInteger(value[key], `staging.${key}`, problems) ?? fallback);
+  const timeoutMinutes = minutes("timeoutMinutes", DEFAULT_STAGING_TIMEOUT_MINUTES);
+  const cleanupTimeoutMinutes = minutes(
+    "cleanupTimeoutMinutes",
+    DEFAULT_STAGING_CLEANUP_TIMEOUT_MINUTES,
+  );
+  if (problems.length > before) return null;
+  return { credentials, identity, deploy, verify, cleanup, timeoutMinutes, cleanupTimeoutMinutes };
 }
 
 /** 割合（%）。0 以上の有限の数 */
@@ -1780,6 +1909,7 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "approval.vulnerabilityUpdates": "project",
   "vulnerabilityAlerts.enabled": "override",
   perf: "project",
+  staging: "project",
   "secrets.add": "union",
   "secrets.allow": "union",
   "production.deny": "union",

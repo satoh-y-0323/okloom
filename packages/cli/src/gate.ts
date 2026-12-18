@@ -536,6 +536,17 @@ export function descendantPids(root: number): number[] {
   return result;
 }
 
+/** executeCommand の任意の指定 */
+export type ExecuteOptions = {
+  /**
+   * env をそのまま渡す（クラウドの認証情報を取り除かない）。呼ぶ側が withoutCloudCredentials で封じた環境に
+   * 認証情報を足して渡すときだけ（ステージングへのデプロイの段。decisions.md「#311」）
+   */
+  readonly sealedEnv?: boolean;
+  /** ログと outputTail を伏せる関数。渡せば、出力をすべて持ってから伏せて書く */
+  readonly redact?: (text: string) => string;
+};
+
 /**
  * コマンドを shell を通して 1 つ動かし、出力をログに書く。時間の上限を超えたら子孫ごと止め、別のプロセス
  * グループに移った子孫も終わるのを待ってから返す（同じコマンドを続けて動かしてもポートなどがぶつからないように）
@@ -547,16 +558,21 @@ export function executeCommand(
   timeoutMs: number,
   logPath: string,
   outputEncoding: string | null,
+  options: ExecuteOptions = {},
 ): Promise<CommandExit> {
   return new Promise((resolvePromise) => {
-    const log = createWriteStream(logPath);
+    const redact = options.redact;
+    // 伏せるときは、値が区切りをまたいでも伏せられるよう、出力をすべて持ってから終わりに書く
+    const log = redact === undefined ? createWriteStream(logPath) : null;
+    let full = "";
     let output = "";
     let timedOut = false;
     let spawnError: string | null = null;
     const child = spawn(command, {
       cwd,
-      // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）
-      env: withoutCloudCredentials(env),
+      // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）。ステージングへのデプロイの段は、封じた
+      // 環境に認証情報を足して渡す（staging.ts。decisions.md「#311」）
+      env: options.sealedEnv === true ? env : withoutCloudCredentials(env),
       shell: true,
       stdio: ["ignore", "pipe", "pipe"],
       // プロセスグループごと止めるため。Windows は taskkill /T で子孫を止める
@@ -565,7 +581,8 @@ export function executeCommand(
     });
     const append = (text: string): void => {
       if (text === "") return;
-      log.write(text);
+      if (log === null) full += text;
+      else log.write(text);
       output = tail(output + text);
     };
     // 標準出力と標準エラーは、それぞれ別に文字列にする（文字の途中で混ざらないように）
@@ -602,6 +619,12 @@ export function executeCommand(
       }
       clearTimeout(killTimer);
       for (const decoder of decoders) append(decoder.end());
+      if (log === null) {
+        const redacted = redact === undefined ? full : redact(full);
+        writeFileSync(logPath, redacted);
+        resolvePromise({ exitCode, signal, timedOut, spawnError, outputTail: tail(redacted) });
+        return;
+      }
       log.end(() => resolvePromise({ exitCode, signal, timedOut, spawnError, outputTail: output }));
     });
   });

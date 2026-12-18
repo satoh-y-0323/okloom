@@ -29,6 +29,7 @@ import {
   type MergeRoundRecord,
   totalCostUsd,
 } from "./records.ts";
+import { formatStagingSection, type StagingRecord } from "./staging.ts";
 import { formatVerificationSection, type VerificationRecord } from "./verification.ts";
 import { formatVulnerabilityUpdate, type VulnerabilityRecord } from "./vulnerability.ts";
 
@@ -62,6 +63,7 @@ const OUTCOME_LABELS: Readonly<Record<AttemptOutcome, string>> = {
   no_changes: "中断（作業役がコミットを作らなかった）",
   evaluator_needs_human: "人に回す（③ が Issue のままでは決められないと判定）",
   perf_failed: "不合格（性能の比較）",
+  staging_failed: "不合格（ステージング）",
 };
 
 /**
@@ -159,6 +161,8 @@ export type PullRequestInput = {
   readonly vulnerability?: VulnerabilityRecord | null;
   /** 性能の改善の Issue なら、新旧の比較（run.json の perf）。ほかは null か省略 */
   readonly perf?: PerfRecord | null;
+  /** ステージングへのデプロイの段を動かしたなら、その結果（run.json の staging）。ほかは null か省略（#311） */
+  readonly staging?: StagingRecord | null;
 };
 
 /** 依存の脆弱性の対応の節（#298）。ほかの実行なら空 */
@@ -248,6 +252,9 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     ...incidentSection(input.incident),
     ...vulnerabilitySection(input.vulnerability),
     ...(input.perf === undefined || input.perf === null ? [] : [formatPerfSection(input.perf), ""]),
+    ...(input.staging === undefined || input.staging === null
+      ? []
+      : [formatStagingSection(input.staging), ""]),
     "## 何で検証したか（証拠）",
     "",
     `- E2E：${stageLine(modes.e2e, verification.methods.includes("e2e"), `${code(e2e)} を Okloom が動かして`, `。証拠 ${gate.evidence.length} 件（下の「検証ゲート」の表）`)}`,

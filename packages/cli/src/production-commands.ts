@@ -605,3 +605,22 @@ export function splitCommandLine(text: string): CommandWords[] {
 export function productionCommandsIn(text: string, deny: readonly string[] = []): ProductionHit[] {
   return productionCommands(splitCommandLine(text), deny);
 }
+
+/**
+ * コマンドの文字列のうち、設定の `production.deny` だけに当たるもの。ステージングへのデプロイの段のコマンド
+ * （docs/decisions.md「#311」）は、デプロイそのものなので組み込みの規則には当てず、利用者が足した頭だけで止める
+ */
+export function deniedCommandsIn(text: string, deny: readonly string[]): ProductionHit[] {
+  const hits: ProductionHit[] = [];
+  for (const use of splitCommandLine(text)) {
+    const words = unwrap([use.name, ...use.args]);
+    if (words === null) continue;
+    const extra = deny.find((d) => matchesDeny(words, d));
+    if (extra !== undefined && !hits.some((h) => h.command === extra.trim()))
+      hits.push({
+        command: extra.trim(),
+        rule: `設定の production.deny で止めるコマンドです。${DEPLOY}`,
+      });
+  }
+  return hits;
+}
