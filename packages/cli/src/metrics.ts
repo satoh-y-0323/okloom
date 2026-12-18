@@ -44,7 +44,7 @@ import {
 import { type InspectionTally, tallyInspections } from "./trace-inspection.ts";
 
 /** JSON の出力の版。形を変えたら上げる */
-export const METRICS_VERSION = 4;
+export const METRICS_VERSION = 5;
 
 /**
  * Issue の結末。期間の中の、その Issue の最後の実行で決める。
@@ -143,6 +143,23 @@ export type IssueMetrics = {
    * 依存の脆弱性の対応の Issue（#298。版 4 で足した）なら、最後の実行のアラートと、何を何から何に上げたか。ほかは null
    */
   readonly vulnerability: VulnerabilityMetrics | null;
+  /**
+   * 性能の改善の Issue（#306。版 5 で足した）なら、最後の実行の最後の新旧の比較（採否・理由・目標の指標の中央値と
+   * 揺れ・回数）。比べていなければ null
+   */
+  readonly perf: PerfMetrics | null;
+};
+
+/** 性能の改善の Issue の、最後の新旧の比較（run.json の perf） */
+export type PerfMetrics = {
+  readonly outcome: "adopted" | "rejected";
+  readonly reasons: readonly string[];
+  readonly metric: string;
+  readonly runs: number;
+  readonly old: { readonly median: number; readonly min: number; readonly max: number };
+  readonly new: { readonly median: number; readonly min: number; readonly max: number };
+  readonly improvementPercent: number | null;
+  readonly pValue: number;
 };
 
 /** okloom：Okloom が自動マージした。human：人がマージした・閉じた。null：判断待ち */
@@ -225,6 +242,14 @@ export type Metrics = {
   readonly vulnerabilities: {
     readonly total: number;
     readonly outcomes: Readonly<Record<IssueOutcome, number>>;
+  };
+  /**
+   * 性能の改善の Issue（#306。版 5 で足した）のうち、新旧を比べたものの数と、最後の比較の採否。内訳は perIssue の perf
+   */
+  readonly performance: {
+    readonly total: number;
+    readonly adopted: number;
+    readonly rejected: number;
   };
   readonly perIssue: readonly IssueMetrics[];
   readonly perPullRequest: readonly PullRequestMetrics[];
@@ -396,6 +421,29 @@ function vulnerabilityMetricsOf(run: RunRecord): VulnerabilityMetrics | null {
   };
 }
 
+/** 実行記録の性能の比較（#306）を指標の形にする。比べていなければ null */
+function perfMetricsOf(run: RunRecord): PerfMetrics | null {
+  const p = run.perf ?? null;
+  if (p === null) return null;
+  const target = p.metrics.find((m) => m.metric === p.target.metric);
+  if (target === undefined) return null;
+  const pick = (s: { median: number; min: number; max: number }) => ({
+    median: s.median,
+    min: s.min,
+    max: s.max,
+  });
+  return {
+    outcome: p.outcome,
+    reasons: p.reasons,
+    metric: p.target.metric,
+    runs: p.runs,
+    old: pick(target.old),
+    new: pick(target.new),
+    improvementPercent: p.target.improvementPercent,
+    pValue: p.target.pValue,
+  };
+}
+
 export function computeMetrics(input: MetricsInput): Metrics {
   const runs = input.runs
     .filter((run) => run.eval === null && inPeriod(run.startedAt, input.period))
@@ -431,6 +479,7 @@ export function computeMetrics(input: MetricsInput): Metrics {
       ),
       pullRequests: issueRuns.flatMap((r) => (r.pullRequest === null ? [] : [r.pullRequest])),
       vulnerability: vulnerabilityMetricsOf(last),
+      perf: perfMetricsOf(last),
     };
   });
   perIssue.sort((a, b) => a.issue - b.issue || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
@@ -524,6 +573,11 @@ export function computeMetrics(input: MetricsInput): Metrics {
     vulnerabilities: {
       total: perIssue.filter((issue) => issue.vulnerability !== null).length,
       outcomes: vulnerabilityOutcomes,
+    },
+    performance: {
+      total: perIssue.filter((issue) => issue.perf !== null).length,
+      adopted: perIssue.filter((issue) => issue.perf?.outcome === "adopted").length,
+      rejected: perIssue.filter((issue) => issue.perf?.outcome === "rejected").length,
     },
     perIssue,
     perPullRequest,
@@ -661,6 +715,27 @@ export function formatMetricsTable(m: Metrics): string {
           : `${v.from.join("・") || "-"} → ${v.to.join("・") || "（なし）"}`;
       lines.push(
         `| #${issue.issue} | #${v.alert}（${v.ghsaId}） | ${v.package} | ${v.severity} | ${versions} | ${v.bump ?? "-"} | ${OUTCOME_LABELS[issue.outcome]} |`,
+      );
+    }
+  }
+  if (m.performance.total > 0) {
+    lines.push(
+      "",
+      `## 性能の改善（${m.performance.total} 件。採用 ${m.performance.adopted}・却下 ${m.performance.rejected}）`,
+      "",
+      "| Issue | 採否 | 目標の指標 | 旧の中央値（範囲） | 新の中央値（範囲） | 変化 | p 値 | 回数 | 理由 | 結末 |",
+      "|---:|---|---|---|---|---:|---:|---:|---|---|",
+    );
+    const num = (n: number): string => (Number.isInteger(n) ? String(n) : n.toFixed(2));
+    for (const issue of m.perIssue) {
+      const p = issue.perf;
+      if (p === null) continue;
+      const change =
+        p.improvementPercent === null
+          ? "-"
+          : `${p.improvementPercent >= 0 ? "+" : ""}${num(p.improvementPercent)}%`;
+      lines.push(
+        `| #${issue.issue} | ${p.outcome === "adopted" ? "採用" : "却下"} | ${p.metric} | ${num(p.old.median)}（${num(p.old.min)}〜${num(p.old.max)}） | ${num(p.new.median)}（${num(p.new.min)}〜${num(p.new.max)}） | ${change} | ${p.pValue < 0.001 ? p.pValue.toExponential(2) : p.pValue.toFixed(3)} | ${p.runs} | ${p.reasons.join(" / ").replaceAll("|", "\\|") || "-"} | ${OUTCOME_LABELS[issue.outcome]} |`,
       );
     }
   }

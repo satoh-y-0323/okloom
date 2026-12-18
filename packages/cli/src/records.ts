@@ -35,6 +35,7 @@ import {
 } from "./config.ts";
 import { INCIDENT_FIELD_IDS, type IncidentFields } from "./incident.ts";
 import { INVESTIGATION_STATUSES, type InvestigationRecord } from "./investigation.ts";
+import type { PerfMachine, PerfMetricSummary, PerfRecord, PerfStats } from "./perf.ts";
 import {
   REPORT_ROLES,
   REPORT_TARGETS,
@@ -106,6 +107,11 @@ export const ATTEMPT_OUTCOMES = [
    * （M5 #188 で足した値。版は上げない）
    */
   "evaluator_needs_human",
+  /**
+   * ①②③ に合格したが、性能の改善の Issue（ラベル okloom:perf）で新旧の性能の比較が目標に届かなかった・ほかの指標が
+   * 許す幅を超えて悪くなった・候補のコミットの性能のテストが止まった。作業役にやり直させる（#306 で足した値。版は上げない）
+   */
+  "perf_failed",
 ] as const;
 export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
 
@@ -216,6 +222,20 @@ export type AttemptRecord = {
    * 記録は空（読むときは、無ければ空とみなす）
    */
   readonly inspections: readonly InspectionResult[];
+  /**
+   * 性能の改善の Issue（#306 で足した項目）で、新旧の性能を比べたなら、その要約。比べていなければ null、この項目を
+   * 足す前の記録とほかの Issue は省略（読むときは、無ければ null とみなす）
+   */
+  readonly perf?: PerfAttemptSummary | null;
+};
+
+/** 1 回の試行の性能の比較の要約。中身は run.json の perf（最後の比較）と、出力先の perf.json */
+export type PerfAttemptSummary = {
+  /** 出力先。実行記録のディレクトリからの相対パス */
+  readonly dir: string;
+  /** adopted・rejected は比べた結果、failed は測定が止まった */
+  readonly outcome: "adopted" | "rejected" | "failed";
+  readonly reasons: readonly string[];
 };
 
 /** 残したトレース 1 つ（trace.ts の TraceHeader の数） */
@@ -478,6 +498,11 @@ export type RunRecord = {
    * 確かめた上げ幅。ほかの実行は null、この項目を足す前の記録は省略（読むときは、無ければ null とみなす）
    */
   readonly vulnerability?: VulnerabilityRecord | null;
+  /**
+   * 性能の改善の Issue（perf.ts。#306 で足した項目）なら、最後に新旧を比べた結果（測った値・回数・揺れ・採否と理由）。
+   * 比べる前に終わった実行とほかの実行は null、この項目を足す前の記録は省略（読むときは、無ければ null とみなす）
+   */
+  readonly perf?: PerfRecord | null;
 };
 
 /** run.json に残す組織パック（M7 #237） */
@@ -871,6 +896,96 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
               evidence: stringsAt(r, "evidence", ip),
             };
           }),
+    ...(a.perf === undefined
+      ? {}
+      : {
+          perf:
+            a.perf === null
+              ? null
+              : (() => {
+                  const pp = `${path}.perf`;
+                  const o = objectAt(a.perf, pp);
+                  return {
+                    dir: stringAt(o, "dir", pp),
+                    outcome: oneOf(o, "outcome", pp, ["adopted", "rejected", "failed"] as const),
+                    reasons: stringsAt(o, "reasons", pp),
+                  };
+                })(),
+        }),
+  };
+}
+
+function perfStatsOf(value: unknown, path: string): PerfStats {
+  const o = objectAt(value, path);
+  return {
+    values: arrayAt(o, "values", path).map((item, i) => {
+      if (typeof item !== "number" || !Number.isFinite(item)) {
+        throw new ShapeError(`${path}.values[${i}] が数ではありません`);
+      }
+      return item;
+    }),
+    median: numberAt(o, "median", path),
+    min: numberAt(o, "min", path),
+    max: numberAt(o, "max", path),
+    q1: numberAt(o, "q1", path),
+    q3: numberAt(o, "q3", path),
+  };
+}
+
+function perfMachineOf(value: unknown, path: string): PerfMachine {
+  const o = objectAt(value, path);
+  return {
+    platform: stringAt(o, "platform", path),
+    arch: stringAt(o, "arch", path),
+    cpus: integerAt(o, "cpus", path, 0),
+    cpuModel: nullableStringAt(o, "cpuModel", path),
+    totalMemoryBytes: numberAt(o, "totalMemoryBytes", path),
+    nodeVersion: stringAt(o, "nodeVersion", path),
+  };
+}
+
+function perfOf(value: unknown, path: string): PerfRecord {
+  const o = objectAt(value, path);
+  const t = objectAt(o.target, `${path}.target`);
+  const tp = `${path}.target`;
+  return {
+    outcome: oneOf(o, "outcome", path, ["adopted", "rejected"] as const),
+    reasons: stringsAt(o, "reasons", path),
+    target: {
+      metric: stringAt(t, "metric", tp),
+      minImprovementPercent: numberAt(t, "minImprovementPercent", tp),
+      improvementPercent: nullableNumberAt(t, "improvementPercent", tp),
+      pValue: numberAt(t, "pValue", tp),
+      ok: booleanAt(t, "ok", tp),
+    },
+    guards: arrayAt(o, "guards", path).map((item, i) => {
+      const gp = `${path}.guards[${i}]`;
+      const g = objectAt(item, gp);
+      return {
+        metric: stringAt(g, "metric", gp),
+        maxRegressionPercent: numberAt(g, "maxRegressionPercent", gp),
+        regressionPercent: nullableNumberAt(g, "regressionPercent", gp),
+        ok: booleanAt(g, "ok", gp),
+      };
+    }),
+    metrics: arrayAt(o, "metrics", path).map((item, i): PerfMetricSummary => {
+      const mp = `${path}.metrics[${i}]`;
+      const m = objectAt(item, mp);
+      return {
+        metric: stringAt(m, "metric", mp),
+        direction: oneOf(m, "direction", mp, ["lower", "higher"] as const),
+        old: perfStatsOf(m.old, `${mp}.old`),
+        new: perfStatsOf(m.new, `${mp}.new`),
+        improvementPercent: nullableNumberAt(m, "improvementPercent", mp),
+      };
+    }),
+    dir: stringAt(o, "dir", path),
+    runs: integerAt(o, "runs", path, 1),
+    warmup: integerAt(o, "warmup", path, 0),
+    order: stringsAt(o, "order", path),
+    baseCommit: stringAt(o, "baseCommit", path),
+    headCommit: stringAt(o, "headCommit", path),
+    machine: perfMachineOf(o.machine, `${path}.machine`),
   };
 }
 
@@ -1337,6 +1452,9 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
                 ? null
                 : vulnerabilityOf(r.vulnerability, `${p}.vulnerability`),
           }),
+      ...(r.perf === undefined
+        ? {}
+        : { perf: r.perf === null ? null : perfOf(r.perf, `${p}.perf`) }),
     };
     if (
       record.approval !== null &&

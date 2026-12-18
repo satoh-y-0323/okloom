@@ -751,6 +751,8 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     ...config.check.commands,
     ...config.e2e.commands,
     ...allPlatformCommands(config),
+    // 性能のテストのコマンドも、性能の比較の前にここで止める（decisions.md「#306」）
+    ...(config.perf?.commands ?? []),
   ].flatMap((command) =>
     productionCommandsIn(command, config.production.deny).map(
       (hit) => `${command}（${hit.command}: ${hit.rule}）`,
@@ -760,7 +762,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     return fail(
       "config",
       "production_command",
-      `設定の setup・check・e2e のコマンドに、本番に触れるコマンドがあるので動かしません。手元のエミュレーターで動くコマンドにしてください: ${production.join("、")}`,
+      `設定の setup・check・e2e・perf のコマンドに、本番に触れるコマンドがあるので動かしません。手元のエミュレーターで動くコマンドにしてください: ${production.join("、")}`,
     );
   }
   passedStages.push("config");

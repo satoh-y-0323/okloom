@@ -37,6 +37,8 @@ export const CAUSE_GROUPS = [
   "gate",
   /** 評価役 ③ */
   "evaluator",
+  /** 性能の改善の Issue の新旧の比較（#306） */
+  "perf",
   /** 検証に合格した後（記録し直し・push・PR の作成） */
   "publish",
   /** 自動マージ（CI・衝突・取り込み後の ①②・マージ後のベースブランチ） */
@@ -124,6 +126,8 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "evaluator.invalid_verdict": "評価役 ③：判定の形が崩れた",
   "evaluator.worktree_modified": "評価役 ③：worktree か ①② の出力を変えた",
   "evaluator.claude_failed": "評価役 ③：claude が最後まで動かなかった",
+  "perf.rejected": "性能の比較：目標に届かないか、ほかの指標が許す幅を超えて悪くなった",
+  "perf.failed": "性能の比較：性能のテストのコマンドが止まった",
   "publish.failed": "検証に合格した後（記録し直し・push・PR の作成）で止まった",
   "merge.conflict": "自動マージ：ベースと衝突した",
   "merge.gate_failed": "自動マージ：ベースを取り込んだ後の ①② で落ちた",
@@ -267,12 +271,17 @@ export function attemptCause(
     case "gate_failed":
     case "evaluator_failed":
     case "evaluator_needs_human":
+    case "perf_failed":
     case "blocked": {
       const { gate, evaluator } = attempt;
       if (gate !== null && !gate.ok) return at(gateCause(gate, readCommand(loaded, gate.dir)));
       if (evaluator !== null && evaluator.status !== "pass") {
         if (exceeded !== null) return at(cause(`budget.${exceeded}`, evaluator.reason));
         return at(cause(`evaluator.${evaluator.status}`, evaluator.reason));
+      }
+      const perf = attempt.perf ?? null;
+      if (perf !== null && perf.outcome !== "adopted") {
+        return at(cause(`perf.${perf.outcome}`, perf.reasons.join(" / ")));
       }
       // ゲートか評価役の前に上限に達して止めた
       return at(

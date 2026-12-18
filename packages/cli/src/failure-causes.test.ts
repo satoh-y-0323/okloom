@@ -571,3 +571,62 @@ test("原因の名前：決まった id と、種類を含む id", () => {
   assert.equal(causeLabel("hook.stop_block"), "hook：stop_block");
   assert.equal(causeLabel("observed.e2e"), "observe で止めなかった段（e2e）");
 });
+
+test("性能の比較で却下された・測定が止まった試行は perf に分ける（#306）", () => {
+  const okGate = {
+    dir: "gate-1",
+    ok: true,
+    stage: null,
+    kind: null,
+    reason: null,
+    durationMs: 1,
+  };
+  const passEvaluator = {
+    dir: "evaluator-1",
+    status: "pass",
+    reason: "満たしている",
+    durationMs: 1,
+    costUsd: null,
+  };
+  const rejected = classify(
+    loaded({
+      attempts: [
+        attemptOf({
+          outcome: "perf_failed",
+          gate: okGate,
+          evaluator: passEvaluator,
+          perf: {
+            dir: "perf-1",
+            outcome: "rejected",
+            reasons: [
+              "目標の指標 wallMs の中央値が 100 → 98（+2%）で、求める 10% 以上の改善に届きません",
+            ],
+          },
+        }),
+      ],
+    }),
+  );
+  assert.equal(rejected.cause.id, "perf.rejected");
+  assert.match(rejected.cause.detail, /求める 10% 以上の改善に届きません/);
+  assert.equal(
+    causeLabel(rejected.cause.id),
+    "性能の比較：目標に届かないか、ほかの指標が許す幅を超えて悪くなった",
+  );
+  const failed = classify(
+    loaded({
+      attempts: [
+        attemptOf({
+          outcome: "blocked",
+          gate: okGate,
+          evaluator: passEvaluator,
+          perf: {
+            dir: "perf-1",
+            outcome: "failed",
+            reasons: ["ベースのコミットの性能のテストが止まりました"],
+          },
+        }),
+      ],
+    }),
+  );
+  assert.equal(failed.cause.id, "perf.failed");
+});

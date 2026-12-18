@@ -159,6 +159,16 @@ export function classify(text: string, name: string | null = null): Category[] |
   // サーバーのスクリプトを起動して動き続けるコマンド（`dart run e2e/sync_server.dart` など）は、パスに e2e があっても
   // 候補にしない（M7 #235。scripts の start・dev と同じ。M7 #234）
   if (/(^|[\s/])[\w.-]*serv(er|e)\.(dart|[cm]?js|ts|py)(\s|$)/.test(command)) return [];
+  // 性能のテスト（`npm run perf`・`node e2e/notes.perf.ts`・`pytest-benchmark` など）は、E2E の置き場所にあっても
+  // setup・check・e2e の候補にしない。性能の改善のループは設定の perf で別に動かす（#306）
+  if (
+    /^(perf|bench|benchmarks?)([:_-]|$)/.test(label) ||
+    /(^|[\s/._-])(perf|bench|benchmarks?)\.[cm]?[jt]s(\s|$)|\.(perf|bench)\.(py|[cm]?[jt]s)(\s|$)|\bpytest-benchmark\b|--benchmark-only\b/.test(
+      command,
+    )
+  ) {
+    return [];
+  }
   if (rewrites(command)) return "rewrites";
   if (
     /^(npm\s+(ci|install|i)|pnpm\s+(install|i)|yarn\s+install|yarn$|bun\s+install|uv\s+sync|poetry\s+install|pdm\s+(install|sync)|pipenv\s+(install|sync)|(python3?\s+-m\s+)?pip\s+install|(flutter|dart)\s+pub\s+get)(\s|$)/.test(

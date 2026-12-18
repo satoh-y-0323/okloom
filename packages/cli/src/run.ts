@@ -64,6 +64,7 @@ import {
   isProtectedPath,
   type ModeTarget,
   type OkloomConfig,
+  type PerfSettings,
   readResolvedConfigAtRef,
 } from "./config.ts";
 import {
@@ -81,6 +82,7 @@ import {
   LABEL_IN_PROGRESS,
   LABEL_NEEDS_HUMAN,
   LABEL_NEEDS_REVIEW,
+  LABEL_PERF,
   LABEL_QUARANTINED,
   LABEL_WAITING_INFO,
 } from "./forge.ts";
@@ -134,6 +136,16 @@ import { describedE2eCommands } from "./mobile-platforms.ts";
 import { openForge } from "./open-forge.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { buildPackSkillsPlugin, PACK_SKILLS_PLUGIN } from "./pack.ts";
+import {
+  formatPerfFailureFeedback,
+  formatPerfFeedback,
+  judgePerf,
+  machineOf,
+  measurePerf,
+  PERF_RESULT_FILE,
+  type PerfRecord,
+  perfWorkerSection,
+} from "./perf.ts";
 import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
 import {
   consecutiveEnvironmentFailures,
@@ -149,6 +161,7 @@ import {
   type EnvironmentFailureRecord,
   type IncidentRecord,
   type IssueWriters,
+  type PerfAttemptSummary,
   packRecordsOf,
   RUN_RECORD_VERSION,
   type RunRecord,
@@ -286,12 +299,16 @@ PR の本文（と自動マージのコミット）には、検証の記録（Ok
 設定の vulnerabilityAlerts.enabled が true なら、取り込みの前に GitHub の Dependabot alerts を読み、
 アラートごとに ${LABEL_DEPS} の Issue を作ってから取り込む（npm だけ。直した版がなければ人に回す）。
 直した版に上げる PR は、設定の approval.vulnerabilityUpdates の条件に合えば自動マージする。
+${LABEL_PERF} の付いた性能の改善の Issue は、評価役の合格の後に、ベースと候補のコミットで設定の
+perf のコマンドを交互に測り、目標の指標が決めた割合以上良くなり（揺れの範囲を出て）、ほかの指標が
+許す幅を超えて悪くならないときだけ PR にする。届かなければ測った値を渡して直させる。設定に perf が
+なければ取り込まずに人に回す。
 --local を付けるとお試しモードになる（GitHub と gh を使わない）。プロジェクトの ${LOCAL_INBOX_DIR}/ の
 <番号>-<名前>.md を Issue として取り込み（ラベルは見ない）、ベースは手元のいまのブランチ、合格したコミットは
 手元のブランチに残して push せず、PR の本文と人に回すコメントを ${LOCAL_OUTBOX_DIR}/<番号>.md に書く。
 自動マージはしない。人に回した Issue は、inbox のファイルを書き換えると取り込み直す。
 緊急停止（okloom stop。手順は docs/emergency-stop.md）の合図があれば、Issue を取り込まずに終わる。
-動いている実行は次の区切り（setup・作業役・検証ゲート・評価役・PR の作成・自動マージの前）で止まり、
+動いている実行は次の区切り（setup・作業役・検証ゲート・評価役・性能の比較・PR の作成・自動マージの前）で止まり、
 worktree・ブランチ・PR を残して、Issue を取り込む前に戻す（自動マージを止めた PR は人に回す）。
 
 終了コード: 0 = PR を作った（マージした・人に回した PR を含む）、または取り込む Issue がない。
@@ -467,6 +484,8 @@ type Picked = {
   readonly writers: IssueWriters;
   /** 依存の脆弱性の対応の Issue（ラベル okloom:deps）なら、取り込むときに読み直したアラート（#298）。ほかは null */
   readonly vulnerability: VulnerabilityRecord | null;
+  /** 性能の改善の Issue（ラベル okloom:perf。decisions.md「#306」）なら true */
+  readonly perf: boolean;
 };
 
 /**
@@ -491,7 +510,15 @@ function pickIssues(
   const permissions = new Map<string, Permission>();
   const chosen: Chosen[] = [];
   for (const listed of candidates) {
-    const picked = admitIssue(forge, config.incident, projectDir, listed, permissions, output);
+    const picked = admitIssue(
+      forge,
+      config.incident,
+      config.perf,
+      projectDir,
+      listed,
+      permissions,
+      output,
+    );
     if (picked === undefined) continue;
     const strategy = choose(picked);
     if (chosen.length > 0 && strategy.parallelAllowed !== true) {
@@ -515,6 +542,7 @@ function pickIssues(
 function admitIssue(
   forge: Forge,
   incident: IncidentSettings | null,
+  perfSettings: PerfSettings | null,
   projectDir: string,
   listed: Issue,
   permissions: Map<string, Permission>,
@@ -544,6 +572,17 @@ function admitIssue(
     return undefined;
   }
   const issue: Issue = { ...listed, title: content.title, body: content.body, url: content.url };
+  // 性能の改善の Issue（decisions.md「#306」）。目標の指標と悪化させてはいけない指標は人が先に設定に書く。
+  // 書いていなければ改善のループを動かさず、人に回す
+  const perf = issue.labels.includes(LABEL_PERF);
+  if (perf && perfSettings === null) {
+    forge.comment(issue.number, perfNotConfiguredComment());
+    forge.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN] });
+    output.stdout(
+      `Issue #${issue.number} は性能の改善の Issue ですが、設定に perf（目標の指標）がないので取り込まず、人に回しました\n`,
+    );
+    return undefined;
+  }
   // 依存の脆弱性の対応の Issue（#298）。本文ではなく、いまのアラートを読み直してゴール・理由・完了条件を決定論で組む
   if (issue.labels.includes(LABEL_DEPS)) {
     const admitted = admitAlert({ forge, body: issue.body, projectDir });
@@ -573,6 +612,7 @@ function admitIssue(
       incidentFields: null,
       writers: writersOf(content),
       vulnerability: vulnerabilityRecordOf(admitted.alert),
+      perf: false,
     };
   }
   // 障害の Issue（decisions.md「M6 #199」）。必須項目が足りなければ、作業役を起動せずに人に回す
@@ -595,6 +635,7 @@ function admitIssue(
       incidentFields: answered.fields,
       writers: writersOf(content),
       vulnerability: null,
+      perf,
     };
   }
   const parsed = parseIssueBody(issue.body);
@@ -614,7 +655,16 @@ function admitIssue(
     incidentFields: null,
     writers: writersOf(content),
     vulnerability: null,
+    perf,
   };
+}
+
+/** 性能の改善の Issue を、設定に perf がないので取り込まないときのコメント */
+export function perfNotConfiguredComment(): string {
+  return `Okloom はこの Issue を取り込まず、人に回します（\`${LABEL_NEEDS_HUMAN}\`）。
+
+理由: ラベル \`${LABEL_PERF}\` の性能の改善の Issue ですが、\`.okloom/config.json\` に \`perf\`（性能のテストのコマンド・目標の指標・悪化させてはいけない指標）がありません。目標と許す幅は人が先に決めます。設定に書いてから \`${LABEL_NEEDS_HUMAN}\` を外してください。
+`;
 }
 
 /** 取り込んだ Issue の書き手（作った人と、題名か本文を書き換えた人） */
@@ -746,6 +796,7 @@ function pickRetryIssue(
   const admitted = admitIssue(
     forge,
     config.incident,
+    config.perf,
     projectDir,
     { number, title: "", body: "", url: "", labels: labels.filter((l) => !stale.includes(l)) },
     new Map(),
@@ -1122,6 +1173,7 @@ async function runIssue(
     investigation: null,
     stop: null,
     vulnerability: picked.vulnerability,
+    perf: null,
   });
   // 時間は実行を始めたとき（run.json の startedAt）から数える（decisions.md M2 #55）
   const budget = new Budget(config.budget, Date.parse(log.record.startedAt));
@@ -1216,6 +1268,7 @@ async function runIssue(
       e2eTurn: shared.e2eTurn,
       incident: picked.incidentFields,
       investigation,
+      perf: picked.perf ? config.perf : null,
       stop: { guard: shared.stopGuard, stopped: stopRun },
       outlet: {
         handOff,
@@ -1461,6 +1514,11 @@ export type LoopContext = {
    */
   readonly security?: boolean;
   /**
+   * 性能の改善の Issue（ラベル okloom:perf）なら設定の perf（decisions.md「#306」）。評価役の合格の後に、ベースの
+   * コミットと候補のコミットの性能を交互に測って比べ、目標に届かなければ作業役にやり直させる。ほかは null か省略
+   */
+  readonly perf?: PerfSettings | null;
+  /**
    * 緊急停止（decisions.md「M7 #227」）。setup・各回の作業役・検証ゲート・評価役の前に guard で合図を読み、あれば
    * stopped で止める。`okloom run` だけが渡し、採点とセキュリティ事案の修正では省く
    */
@@ -1485,6 +1543,19 @@ export type LoopInvestigation = {
  * 出口（outlet）だけが違う
  */
 export async function attemptLoop(context: LoopContext): Promise<number> {
+  // 性能の比較でベースのコミットを測る worktree は、ループが終わったら（途中で失敗しても）片付ける
+  const cleanups: (() => void)[] = [];
+  try {
+    return await runAttempts(context, cleanups);
+  } finally {
+    for (const cleanup of cleanups) cleanup();
+  }
+}
+
+/** 性能の比較でベースのコミットを測る worktree の、実行記録の置き場所の中のログのディレクトリ */
+export const PERF_BASE_DIR = "perf-base";
+
+async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Promise<number> {
   const { issue, sections, config, projectDir, baseCommit, branch, worktree, runDir, env } =
     context;
   const { output, log, budget } = context;
@@ -1540,6 +1611,35 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     output.stdout(`組織パックのスキルを渡します: ${packSkills.skills.join("、")}\n`);
   }
   const pluginDirs = pluginDirsWith(packSkills === null ? [] : [packSkills.dir], env);
+  const perfSettings = context.perf ?? null;
+  /** ベースのコミットを測る worktree のプロジェクトのディレクトリ。最初の比較の前に作って setup を動かす */
+  let perfBase: Promise<{ ok: true; workDir: string } | { ok: false; reason: string }> | null =
+    null;
+  const preparePerfBase = (): NonNullable<typeof perfBase> => {
+    if (perfBase !== null) return perfBase;
+    const baseWorktree = `${worktree}-${PERF_BASE_DIR}`;
+    git(["worktree", "add", "--quiet", "--detach", baseWorktree, baseCommit], worktree);
+    cleanups.push(() => {
+      try {
+        git(["worktree", "remove", "--force", baseWorktree], worktree);
+      } catch {
+        // 片付けられなくても結末は変えない（okloom clean と git worktree prune で片付く）
+      }
+    });
+    const baseWorkDir = projectDir === "." ? baseWorktree : join(baseWorktree, projectDir);
+    perfBase = runSetupBeforeWorker({
+      commands: config.setup,
+      workDir: baseWorkDir,
+      runDir: join(runDir, PERF_BASE_DIR),
+      env,
+      output,
+    }).then((failure) =>
+      failure === null
+        ? { ok: true as const, workDir: baseWorkDir }
+        : { ok: false as const, reason: failure.reason },
+    );
+    return perfBase;
+  };
   const beforeSetup = stopIfSignaled("setup");
   if (beforeSetup !== undefined) return beforeSetup;
   // 作業役を起動する前に、設定の setup で依存を入れる。落ちたら作業役を起動せず、試行も使わずに環境の失敗として
@@ -1581,6 +1681,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       prompt: buildWorkerPrompt({
         issue,
         sections,
+        ...(perfSettings === null ? {} : { perf: perfWorkerSection(perfSettings) }),
         projectDir,
         baseCommit,
         branch,
@@ -1862,6 +1963,128 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       }
       const observed = observationsOf(gate, evaluation, evaluatorMode);
       if (evaluation === null || evaluation.passed || evaluatorMode === "observe") {
+        // ④ 性能の改善の Issue なら、新旧の性能を比べる（decisions.md「#306」）
+        let perfSummary: PerfAttemptSummary | null = null;
+        if (perfSettings !== null) {
+          const perfBlocked = (feedback: string, perf: PerfAttemptSummary | null): void =>
+            addAttempt({
+              attempt,
+              ...timing(),
+              worker,
+              headCommit,
+              gate: gateSummary,
+              evaluator: evaluatorSummary,
+              outcome: "blocked",
+              feedback,
+              observed,
+              perf,
+            });
+          const stopBeforePerf = stopIfSignaled("perf", () =>
+            perfBlocked("緊急停止の合図があったので、性能の比較をしませんでした。", null),
+          );
+          if (stopBeforePerf !== undefined) return stopBeforePerf;
+          const beforePerf = stopIfExceeded(() =>
+            perfBlocked("費用か時間の上限に達したので、性能の比較をしませんでした。", null),
+          );
+          if (beforePerf !== undefined) return beforePerf;
+          const perfDir = `perf-${attempt}`;
+          const base = await preparePerfBase();
+          if (!base.ok) {
+            const reason = `性能の比較で、ベースのコミットを測る worktree の setup が落ちました: ${base.reason}`;
+            perfBlocked(reason, { dir: perfDir, outcome: "failed", reasons: [reason] });
+            return handOff(reason);
+          }
+          output.stdout(
+            `${attempt} 回目：新旧の性能を測ります（新旧それぞれ暖機 1 回と ${perfSettings.runs} 回を交互に）\n`,
+          );
+          const measured = await measurePerf({
+            settings: perfSettings,
+            dirs: { old: base.workDir, new: workDir },
+            outDir: join(runDir, perfDir),
+            env,
+            timeoutMs: () => launchLimits(budget.status(), DEFAULT_COMMAND_TIMEOUT_MS).timeoutMs,
+          });
+          if (!measured.ok) {
+            const { failure } = measured;
+            const reason = `${failure.side === "old" ? "ベース" : "候補"}のコミットの性能のテスト（${failure.command}）が止まりました: ${failure.reason}`;
+            const summary: PerfAttemptSummary = {
+              dir: perfDir,
+              outcome: "failed",
+              reasons: [reason],
+            };
+            // 上限で止まったなら、上限に達したとして人に回す
+            const exceeded = stopIfExceeded(() => perfBlocked(reason, summary));
+            if (exceeded !== undefined) return exceeded;
+            if (failure.side === "old") {
+              // ベースが測れないのは作業役には直せない
+              perfBlocked(reason, summary);
+              return handOff(`性能の比較で、${reason}`);
+            }
+            const feedback = formatPerfFailureFeedback(failure);
+            addAttempt({
+              attempt,
+              ...timing(),
+              worker,
+              headCommit,
+              gate: gateSummary,
+              evaluator: evaluatorSummary,
+              outcome: "perf_failed",
+              feedback,
+              observed,
+              perf: summary,
+            });
+            output.stdout(`${attempt} 回目：性能の比較で、${reason}\n`);
+            failures.push({ attempt, stage: "perf", feedback });
+            if (failures.length >= config.maxFailures) {
+              return handOff(
+                `Okloom は作業役に ${failures.length} 回直させましたが、性能の比較で採用できませんでした（上限 ${config.maxFailures} 回）。`,
+              );
+            }
+            continue;
+          }
+          const judgment = judgePerf(perfSettings, measured.runs);
+          const record: PerfRecord = {
+            ...judgment,
+            dir: perfDir,
+            runs: perfSettings.runs,
+            warmup: 1,
+            order: measured.order,
+            baseCommit,
+            headCommit,
+            machine: machineOf(),
+          };
+          writeFileSync(
+            join(runDir, perfDir, PERF_RESULT_FILE),
+            `${JSON.stringify({ record, runs: measured.runs }, null, 2)}\n`,
+          );
+          log.update({ perf: record });
+          perfSummary = { dir: perfDir, outcome: judgment.outcome, reasons: judgment.reasons };
+          output.stdout(
+            `${attempt} 回目：性能の比較で${judgment.outcome === "adopted" ? "採用" : `却下（${judgment.reasons.join(" / ")}）`}\n`,
+          );
+          if (judgment.outcome === "rejected") {
+            const feedback = formatPerfFeedback(judgment);
+            addAttempt({
+              attempt,
+              ...timing(),
+              worker,
+              headCommit,
+              gate: gateSummary,
+              evaluator: evaluatorSummary,
+              outcome: "perf_failed",
+              feedback,
+              observed,
+              perf: perfSummary,
+            });
+            failures.push({ attempt, stage: "perf", feedback });
+            if (failures.length >= config.maxFailures) {
+              return handOff(
+                `Okloom は作業役に ${failures.length} 回直させましたが、性能の比較で採用できなかったので却下しました（上限 ${config.maxFailures} 回）。最後の比較: ${judgment.reasons.join(" / ")}`,
+              );
+            }
+            continue;
+          }
+        }
         addAttempt({
           attempt,
           ...timing(),
@@ -1872,6 +2095,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
           outcome: "passed",
           feedback: null,
           observed,
+          ...(perfSummary === null ? {} : { perf: perfSummary }),
         });
         output.stdout(
           `${attempt} 回目：${evaluation === null ? "検証ゲートに合格しました（評価役は off）" : "検証ゲートと評価役に合格しました"}${observed.length === 0 ? "" : `。observe で止めなかったもの：${observed.map((o) => `${o.target}（${o.kind}）`).join("、")}`}\n`,
@@ -2247,6 +2471,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     incident: summary.incident,
     // 承認判定で確かめた上げ幅を載せる（judgePassed が run.json に書いた後の記録）
     vulnerability: log.record.vulnerability ?? null,
+    perf: log.record.perf ?? null,
   });
   writeFileSync(join(runDir, PR_BODY_FILE), body);
 

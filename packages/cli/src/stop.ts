@@ -37,6 +37,8 @@ export const STOP_CHECKPOINTS = [
   "gate",
   /** 評価役の前 */
   "evaluator",
+  /** 性能の比較の前（decisions.md「#306」） */
+  "perf",
   /** push して PR を作る前 */
   "pull_request",
   /** 自動マージの各巡の前・CI を待つ間・マージの直前 */
@@ -50,6 +52,7 @@ export const CHECKPOINT_LABELS: Readonly<Record<StopCheckpoint, string>> = {
   worker: "作業役の前",
   gate: "検証ゲートの前",
   evaluator: "評価役の前",
+  perf: "性能の比較の前",
   pull_request: "PR の作成の前",
   merge: "自動マージ",
 };
