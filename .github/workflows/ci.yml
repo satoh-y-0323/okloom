@@ -1,9 +1,17 @@
 name: CI
 
+# PR のときは、変えたパスでサンプルのジョブを選ぶ（対応の表と選び方は scripts/ci-jobs.ts。理由は docs/decisions.md「#294」）。
+# Node の check は PR でもいつも動かす。main への push・毎日の定時の実行・手での実行では、すべてのジョブを動かす。
+# 選ばなかったジョブはジョブの if で飛ばし（skipped）、必須チェックの待ちで PR を止めない
 on:
   pull_request:
   push:
     branches: [main]
+  # 毎日、日本時間の 3:37。人が PR を動かさない時間に回し、macOS の枠を PR と取り合わない（audit.yml ともずらす）。
+  # 落ちたら GitHub の失敗したワークフローの通知で気づき、記録を既知の Issue に足すか新しい Issue にする
+  schedule:
+    - cron: "37 18 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,6 +21,45 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # サンプルのジョブのどれを動かすかを決める。PR のときは変えたファイルの一覧を API で読む
+  changes:
+    name: choose the jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      web_ts: ${{ steps.choose.outputs.web_ts }}
+      api_ts: ${{ steps.choose.outputs.api_ts }}
+      desktop_ts: ${{ steps.choose.outputs.desktop_ts }}
+      mobile_flutter: ${{ steps.choose.outputs.mobile_flutter }}
+      shelf_py: ${{ steps.choose.outputs.shelf_py }}
+      cli_py: ${{ steps.choose.outputs.cli_py }}
+      cloud_py: ${{ steps.choose.outputs.cloud_py }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.x"
+          check-latest: true
+      # 名前を変えたファイルは前の名前も渡す
+      - name: list the changed files (pull request)
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR}/files" --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/changed-files.txt"
+      - name: choose the jobs
+        id: choose
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          touch "$RUNNER_TEMP/changed-files.txt"
+          node scripts/ci-jobs.ts "$EVENT" < "$RUNNER_TEMP/changed-files.txt"
+
   check:
     name: check (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
@@ -47,6 +94,8 @@ jobs:
   # Okloom が止まってもプロジェクト側のチェックが単体で動くことの確認を兼ねる（docs/decisions.md「M2 #60」）
   example-web-ts:
     name: examples/web-ts (check, E2E)
+    needs: changes
+    if: needs.changes.outputs.web_ts == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -80,6 +129,8 @@ jobs:
   # HTTP の API のサンプル（docs/decisions.md「M7 #232」）。E2E は本物のサーバーを起動し、応答の記録（HAR）を証拠に残す
   example-api-ts:
     name: examples/api-ts (check, E2E)
+    needs: changes
+    if: needs.changes.outputs.api_ts == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -110,14 +161,17 @@ jobs:
   # デスクトップアプリのサンプル（docs/decisions.md「M7 #234」）。E2E は Playwright で本物の Electron のアプリを
   # 起動して画面を操作し、スクリーンショットと操作の記録を残す。画面の扱いが OS ごとに違うので 3 つの OS で回す。
   # Linux は仮想の画面（xvfb-run）の中で動かす。Windows と macOS のランナーには画面のあるセッションがある
+  # OS の組み合わせ（ubuntu-latest・windows-latest・macos-latest）は scripts/ci-jobs.ts の表に書き、選んだものだけを動かす
   example-desktop-ts:
     name: examples/desktop-ts (check, E2E, ${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.desktop_ts != '[]'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        include: ${{ fromJSON(needs.changes.outputs.desktop_ts) }}
     defaults:
       run:
         working-directory: examples/desktop-ts
@@ -160,18 +214,17 @@ jobs:
   # スマホのアプリのサンプル（docs/decisions.md「M7 #235」）。E2E は、新しく起動したエミュレーター（Android）か
   # シミュレーター（iOS）に本物のアプリを入れ、Maestro で画面を操作する。iOS は macOS でしか動かないので、Android は
   # Ubuntu（KVM を有効にする）、iOS は macOS で回す。道具はサンプルの e2e/setup.sh が版を固定して入れる
+  # OS の組み合わせ（android は ubuntu-latest・ios は macos-latest）は scripts/ci-jobs.ts の表に書き、選んだものだけを動かす
   example-mobile-flutter:
     name: examples/mobile-flutter (check, E2E, ${{ matrix.platform }})
+    needs: changes
+    if: needs.changes.outputs.mobile_flutter != '[]'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: android
-            os: ubuntu-latest
-          - platform: ios
-            os: macos-latest
+        include: ${{ fromJSON(needs.changes.outputs.mobile_flutter) }}
     defaults:
       run:
         working-directory: examples/mobile-flutter
@@ -325,6 +378,8 @@ jobs:
   # check と E2E だけを回す（ゲートと init の E2E は web-ts と cli-py で確かめている）
   example-shelf-py:
     name: examples/shelf-py (check, E2E)
+    needs: changes
+    if: needs.changes.outputs.shelf_py == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -353,6 +408,8 @@ jobs:
 
   example-cli-py:
     name: examples/cli-py (check, E2E)
+    needs: changes
+    if: needs.changes.outputs.cli_py == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -400,6 +457,8 @@ jobs:
   # uv sync で入れて別のプロセスで起動する。Docker もサービスコンテナも使わず、本物の AWS の認証情報は渡さない
   example-cloud-py:
     name: examples/cloud-py (check, E2E)
+    needs: changes
+    if: needs.changes.outputs.cloud_py == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
