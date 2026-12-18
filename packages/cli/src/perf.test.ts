@@ -27,6 +27,7 @@ const settings: PerfSettings = {
   metrics: { wallMs: "lower", comparisons: "lower", indexEntries: "lower" },
   target: { metric: "comparisons", minImprovementPercent: 10 },
   guards: [{ metric: "indexEntries", maxRegressionPercent: 5 }],
+  profile: null,
 };
 
 /** 新旧の数え方の値から、暖機を含む回の並びを作る */

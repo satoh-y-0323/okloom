@@ -45,6 +45,7 @@ API_KEY=dev DATA_FILE=data/notes.json npm start   # http://localhost:3000 （POR
 | `npm run format` | Biome で自動修正する |
 | `npm run e2e` | 本物のサーバーを別のプロセスで起動し（空いているポート）、リクエストを送って状態コード・応答の形・エラーの形・認証・冪等性・保存先のファイルの中身・再起動の後を確かめる |
 | `npm run perf` | 性能のテスト。メモを 5000 件作って取得・削除し、ヒープの使用量（`heapUsedBytes`）と操作の数を JSON で書く。書き先は環境変数 `OKLOOM_PERF_RESULT` のファイル（なければ標準出力）。Okloom の性能の改善（ラベル `okloom:perf`）が新旧の比較に使う |
+| `npm run profile` | プロファイラー。`npm run perf` と同じ処理を `node --cpu-prof` で動かし、`profile-out/` に `.cpuprofile` を書く（git の対象外）。Okloom の `okloom perf propose` が改善案を作るのに使う |
 
 E2E は送ったリクエストと受けた応答を、HTTP の記録の標準形式 HAR（HTTP Archive 1.2）で `e2e-results/notes.har` に書きます（git の対象外）。`Authorization` などの秘密の値は `[REDACTED]` に伏せます。評価役が変更の証拠として見る想定で、ブラウザの開発者ツールなどでも開けます。
 

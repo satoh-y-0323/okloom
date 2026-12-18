@@ -343,6 +343,9 @@ export function commandAccess(args: readonly string[]): Access {
     // 組織パックは、写す（add・update）ときだけ作業ツリーを書き換える（M7 #236）
     case "pack":
       return rest[0] === "add" || rest[0] === "update" ? "write" : "read";
+    // 性能の改善案は、--run で Issue を作るときだけ書き換える（#306）
+    case "perf":
+      return rest[0] === "propose" && has("--run") ? "write" : "read";
     case "misses":
     case "incident-cases":
     case "security":

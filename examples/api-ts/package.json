@@ -15,7 +15,8 @@
     "format": "biome check --write .",
     "test": "node --test \"src/**/*.test.ts\"",
     "e2e": "node --test --test-concurrency=1 \"e2e/**/*.test.ts\"",
-    "perf": "node e2e/notes.perf.ts"
+    "perf": "node e2e/notes.perf.ts",
+    "profile": "node --cpu-prof --cpu-prof-dir=profile-out e2e/notes.perf.ts"
   },
   "dependencies": {
     "fastify": "5.12.8"

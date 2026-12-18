@@ -220,6 +220,16 @@ export type PerfSettings = {
   readonly target: { readonly metric: string; readonly minImprovementPercent: number };
   /** 悪化させてはいけない指標と、許す悪化の割合（%。中央値で比べる） */
   readonly guards: readonly { readonly metric: string; readonly maxRegressionPercent: number }[];
+  /** 改善案を作るプロファイラー（`okloom perf propose`）。書かなければ null */
+  readonly profile: PerfProfileSettings | null;
+};
+
+/** `perf.profile`：`okloom perf propose` がベースのコミットで動かすプロファイラー（docs/decisions.md「#306」） */
+export type PerfProfileSettings = {
+  /** プロファイラーのコマンド。順に動かし、標準出力とエラー出力を集める */
+  readonly commands: readonly string[];
+  /** プロファイラーが出力を書くディレクトリ（プロジェクトからの相対パス）。中のファイルを集める */
+  readonly outputs: readonly string[];
 };
 
 /** `production`（本番に触れる操作の守り）の設定 */
@@ -539,7 +549,8 @@ const KNOWN_KEYS = [
   "perf",
 ];
 
-const PERF_KEYS = ["commands", "runs", "metrics", "target", "guards"];
+const PERF_KEYS = ["commands", "runs", "metrics", "target", "guards", "profile"];
+const PERF_PROFILE_KEYS = ["commands", "outputs"];
 
 const VULNERABILITY_ALERT_KEYS = ["enabled"];
 
@@ -957,8 +968,34 @@ function perfOf(value: unknown, problems: string[]): PerfSettings | null {
       });
     }
   }
+  const profile = value.profile === undefined ? null : perfProfileOf(value.profile, problems);
   if (problems.length > before) return null;
-  return { commands, runs, metrics, target, guards };
+  return { commands, runs, metrics, target, guards, profile };
+}
+
+/** `perf.profile` を読む */
+function perfProfileOf(value: unknown, problems: string[]): PerfProfileSettings | null {
+  if (!isRecord(value)) {
+    problems.push(
+      'perf.profile: オブジェクトにしてください（例: { "commands": ["npm run profile"], "outputs": ["profile-out"] }）',
+    );
+    return null;
+  }
+  problems.push(...unknownKeys(value, PERF_PROFILE_KEYS, "perf.profile."));
+  const commands = stringList(value.commands, "perf.profile.commands", problems, {
+    required: true,
+    nonEmpty: true,
+  });
+  const outputs = stringList(value.outputs, "perf.profile.outputs", problems, {
+    required: false,
+    nonEmpty: false,
+  });
+  outputs.forEach((path, index) => {
+    const problem = pathProblem(path);
+    if (problem !== undefined)
+      problems.push(`perf.profile.outputs[${index}]: ${problem}（${path}）`);
+  });
+  return { commands, outputs: outputs.map((p) => p.replace(/\/$/, "")) };
 }
 
 /** `production`（本番に触れる操作の守り）を読む。 */
