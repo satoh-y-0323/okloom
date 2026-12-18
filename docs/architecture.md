@@ -457,7 +457,7 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
    - 残ったプロセスの後始末（M5 #185）：作業役と評価役の claude が終わったら（正常に終わった・時間切れ・費用の上限のどれでも）、worktree の中で起動されたまま残ったプロセス（テストが起動したサーバーなど）を見つけて止め、`worker-<n>.json`・評価役の `evaluation.json` の `leftoverProcesses` に残す。Linux・macOS は作業ディレクトリとコマンドラインで、Windows は claude を入れたジョブオブジェクトとコマンドラインで見つける。SIGTERM から 5 秒で SIGKILL。止められなくても実行は失敗にしない（`packages/cli/src/leftover-processes.ts`）
    - 片付け：`okloom clean`（`packages/cli/src/clean.ts`）が、終わった実行の worktree を消す（その中に残ったプロセスを先に止める。残っているのが証拠の置き場所の中の管理外のファイルだけなら、それを消してから）。手元のブランチは `--branches` のときだけ消す。実行記録は消さない。`okloom eval`・`okloom compare` の採点が残した worktree と手元のブランチも、終わった採点（`result.json` がある）と途中で止まった採点のものを消す。止まったかどうかは、採点が始めに書く `process.json`（PID・ホスト名・開始時刻。`packages/cli/src/liveness.ts`）で、開始が OS の起動より前か、そのプロセスがもうないかで決める。動いている採点と、動いているか分からない採点（別の機械・印がない）のものは消さない
    - 問題の報告（`packages/cli/src/problem-report.ts`）：作業役と評価役は、最後の応答の決まった形（`--json-schema`）の `okloomReports` に、Okloom 自身の問題（hook の誤検知、ゲートや評価役の判定の誤り、プロンプトの矛盾など）を書ける。報告は合否に使わず、`run.json` の試行の `reports`、PR の本文、人に回すコメントに載せる
-   - プロジェクト側のチェック：サンプルアプリの check と E2E は、CI（`ci.yml` の `example-web-ts`・`example-cli-py`・`example-shelf-py`・`example-api-ts`・`example-cloud-py`）が Okloom を入れずに README のコマンドどおりに回す
+   - プロジェクト側のチェック：サンプルアプリの check と E2E は、CI（`ci.yml` の `example-*` のジョブ）が Okloom を入れずに README のコマンドどおりに回す。PR では変えたパスに関係するジョブだけを動かし、main への push と毎日の実行ではすべてを動かす（対応の表は `scripts/ci-jobs.ts`。#294）
 
 ### 広げる段階で足す（他部署・他社へ）
 
