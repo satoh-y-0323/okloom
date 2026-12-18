@@ -374,7 +374,7 @@ What happens on failure is below. Records are kept in `staging` of the run recor
 |---|---|
 | The identity check (missing alias, mismatched value, failed command) or `production.deny` | No deploy; handed to a person (the worker cannot fix it) |
 | Deploy or verify | Cleaned up, then the redacted tail of the output goes back to the worker for another try (outcome `staging_failed`, counted toward `maxFailures`) |
-| Cleanup (verify passed) | The PR is opened and handed to a person with `okloom:needs-review` (approval rule `staging_cleanup_failed`). The PR body names the leftover environment and the failed commands |
+| Cleanup (verify passed) | The PR is opened and handed to a person with `okloom:needs-review` (approval rule `staging_cleanup_failed`). The PR body names the leftover environment and the failed commands. Once the cause is fixed, `okloom clean --staging` retries the cleanup (4.4) |
 | Cleanup (deploy or verify also failed) | Handed to a person without another try |
 | The Issue's cost or time limit | Before the stage, it does not run. If the time limit is reached during the stage, Okloom stops it, cleans up and hands the Issue to a person |
 
@@ -418,9 +418,12 @@ If the run record is still "running" (for example after you killed the runner), 
 okloom clean --dry-run       # show what would be removed
 okloom clean                 # remove the worktrees of finished runs
 okloom clean --branches      # also remove the local branches
+okloom clean --staging       # retry the cleanup of staging environments
 ```
 
 Processes left running inside a worktree are stopped when it is cleaned up.
+
+For runs whose staging cleanup failed (3.8), `okloom clean` says the cleanup is still pending. With `--staging` it retries only the cleanup: it creates a temporary worktree at the commit the stage deployed, runs the setup from the base commit's config, checks `production.deny`, the credential aliases and the identity just like the stage, and runs the cleanup commands with the same environment name (`OKLOOM_STAGING_NAME`). If the identity does not match, an alias is missing or the cleanup fails, it exits with 1 and prints the reason. The result is kept in `staging.cleanup.retries` of the run record, and `staging.cleanup.status` becomes `done` once it is cleaned up. Logs are written, redacted, to `staging-<attempt>/cleanup-retry-<k>/`. It does not touch PRs or Issues, so a person still decides on the `okloom:needs-review` PR. With `--dry-run` it only shows the commands it would run.
 
 ## 5. Reading the records
 
@@ -452,7 +455,7 @@ okloom metrics
 okloom metrics --since 2026-12-01 --json
 ```
 
-Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, and the time from a PR to a decision (merge or close). If there are dependency vulnerability Issues (3.6), it also shows their outcomes and what was updated from which version to which. If there are performance improvement Issues (3.7), it shows how many were adopted and rejected and, per Issue, the old and new medians and ranges of the target metric, the p-value, the number of runs and the reasons for a rejection. In the per-Issue table a GitHub PR is written `#<number>` and a GitLab MR `!<number>`. A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
+Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, and the time from a PR to a decision (merge or close). If there are dependency vulnerability Issues (3.6), it also shows their outcomes and what was updated from which version to which. If there are performance improvement Issues (3.7), it shows how many were adopted and rejected and, per Issue, the old and new medians and ranges of the target metric, the p-value, the number of runs and the reasons for a rejection. If there are staging deploys (3.8), it shows how many last stages passed and failed, how many cleanups are still pending and how many were cleaned up by `okloom clean --staging`, and per Issue the identity, cleanup, number of retries and number of attempts that failed at the stage. In the per-Issue table a GitHub PR is written `#<number>` and a GitLab MR `!<number>`. A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
 
 Runs from trial mode are counted too. A local PR (a branch) is waiting for a decision while the branch exists, merged by a person once you take it in with `git merge`, and closed by a person once you delete it with `git branch -D`. The time of a merge or close is when Okloom first sees it. A PR whose history cannot be read is reported with the reason and counted as "PR history unreadable".
 

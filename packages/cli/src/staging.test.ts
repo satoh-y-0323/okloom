@@ -21,6 +21,7 @@ import { deniedCommandsIn } from "./production-commands.ts";
 import {
   formatStagingFeedback,
   formatStagingSection,
+  retryStagingCleanup,
   runStaging,
   stagingEnv,
   stagingName,
@@ -307,4 +308,53 @@ test("設定の staging を読む：別名の頭・必須の項目・予約し�
   const missing = problems(withoutCleanup).join("\n");
   assert.match(missing, /staging\.cleanup: 必須です/);
   assert.match(missing, /staging\.identity: 身元を確かめるコマンド/);
+});
+
+test("片付けのやり直し：production.deny・別名・身元を確かめてから片付け、伏せてログに書く（#311）", async () => {
+  const retry = (
+    s: ReturnType<typeof setup>,
+    k: number,
+    env: NodeJS.ProcessEnv = {},
+    deny = ["node danger.mjs"],
+  ) =>
+    retryStagingCleanup({
+      settings,
+      deny,
+      workDir: s.work,
+      outDir: join(s.out, `cleanup-retry-${k}`),
+      dir: `cleanup-retry-${k}`,
+      runnerEnv: {
+        ...process.env,
+        OKLOOM_STAGING_FAKE_TOKEN: TOKEN,
+        FAKE_CLOUD_DIR: s.cloud,
+        ...env,
+      },
+      name: "okloom-test-1",
+      now: () => Date.parse("2026-12-18T00:00:00Z"),
+    });
+  const s = setup();
+  mkdirSync(join(s.cloud, "okloom-test-1"));
+
+  const denied = await retry(s, 1, {}, ["node cleanup.mjs"]);
+  assert.equal(denied.status, "skipped");
+  assert.match(denied.reason ?? "", /production\.deny/);
+  const missing = await retry(s, 2, { OKLOOM_STAGING_FAKE_TOKEN: "" });
+  assert.equal(missing.status, "skipped");
+  assert.match(missing.reason ?? "", /OKLOOM_STAGING_FAKE_TOKEN/);
+  const mismatched = await retry(s, 3, { OKLOOM_STAGING_FAKE_TOKEN: "production-token-999" });
+  assert.equal(mismatched.status, "skipped");
+  assert.match(mismatched.reason ?? "", /staging\.identity\.expect/);
+  const failed = await retry(s, 4, { FAKE_CLEANUP_FAIL: "1" });
+  assert.deepEqual([failed.status, failed.failedCommands], ["failed", ["node cleanup.mjs"]]);
+  assert.equal(existsSync(join(s.cloud, "okloom-test-1")), true);
+
+  const done = await retry(s, 5);
+  assert.deepEqual(done, {
+    at: "2026-12-18T00:00:00.000Z",
+    status: "done",
+    failedCommands: [],
+    reason: null,
+    dir: "cleanup-retry-5",
+  });
+  assert.equal(existsSync(join(s.cloud, "okloom-test-1")), false);
 });

@@ -101,8 +101,13 @@ export type StagingRecord = {
   readonly steps: readonly StagingStep[];
   readonly cleanup: {
     readonly status: StagingCleanupStatus;
-    /** 落ちた片付けのコマンド */
+    /** 落ちた片付けのコマンド（段のとき） */
     readonly failedCommands: readonly string[];
+    /**
+     * `okloom clean --staging` での片付けのやり直し（#311 の 2 つ目で足した項目）。古い順。やり直して片付けたら
+     * status を done にする。やり直していなければ省略（読むときは、無ければ空とみなす）
+     */
+    readonly retries?: readonly StagingCleanupRetry[];
   };
   readonly evidence: readonly StagingEvidence[];
   readonly startedAt: string;
@@ -603,3 +608,99 @@ const CLEANUP_LABELS: Readonly<Record<StagingCleanupStatus, string>> = {
   failed: "落ちました（人が片付けてください）",
   not_needed: "デプロイしていないので要りません",
 };
+
+/** 片付けのやり直しの結果。done：片付けた。failed：片付けのコマンドが落ちた。skipped：身元・別名・production.deny で動かさなかった */
+export const STAGING_CLEANUP_RETRY_STATUSES = ["done", "failed", "skipped"] as const;
+export type StagingCleanupRetryStatus = (typeof STAGING_CLEANUP_RETRY_STATUSES)[number];
+
+/** 片付けのやり直し（`okloom clean --staging`）の結果。run.json の staging.cleanup.retries の 1 つ */
+export type StagingCleanupRetry = {
+  readonly at: string;
+  readonly status: StagingCleanupRetryStatus;
+  readonly failedCommands: readonly string[];
+  /** 動かさなかった・落ちた理由。片付けたら null */
+  readonly reason: string | null;
+  /** ログの置き場所。段の出力先からの相対（`cleanup-retry-<k>`） */
+  readonly dir: string;
+};
+
+export type StagingCleanupRetryOptions = {
+  readonly settings: StagingSettings;
+  readonly deny: readonly string[];
+  /** 段を動かしたコミットの一時的な worktree のプロジェクトのディレクトリ */
+  readonly workDir: string;
+  /** ログを書く場所（段の出力先の `cleanup-retry-<k>`） */
+  readonly outDir: string;
+  readonly dir: string;
+  readonly runnerEnv: NodeJS.ProcessEnv;
+  /** 一時環境の名前（run.json の staging.name） */
+  readonly name: string;
+  readonly now?: () => number;
+};
+
+/**
+ * 片付けが落ちた段の、片付けだけをやり直す（docs/decisions.md「#311」）。段と同じく、production.deny・別名・身元を
+ * 確かめてから、封じた環境に写した認証情報で片付けのコマンドを順に動かす。上限は cleanupTimeoutMinutes
+ */
+export async function retryStagingCleanup(
+  options: StagingCleanupRetryOptions,
+): Promise<StagingCleanupRetry> {
+  const { settings, workDir, outDir, runnerEnv, name } = options;
+  const now = options.now ?? Date.now;
+  const at = new Date(now()).toISOString();
+  mkdirSync(outDir, { recursive: true });
+  const skipped = (reason: string): StagingCleanupRetry => ({
+    at,
+    status: "skipped",
+    failedCommands: [],
+    reason,
+    dir: options.dir,
+  });
+  const denied = [settings.identity.command, ...settings.cleanup].flatMap((command) =>
+    deniedCommandsIn(command, options.deny).map((hit) => `${command}（${hit.command}）`),
+  );
+  if (denied.length > 0) {
+    return skipped(
+      `片付けのコマンドが、設定の production.deny に当たりました: ${denied.join("、")}`,
+    );
+  }
+  const { values, missing } = stagingCredentials(settings, runnerEnv);
+  if (missing.length > 0) {
+    return skipped(
+      `ステージングの認証情報の別名がランナーの環境にありません: ${missing.join("、")}`,
+    );
+  }
+  const evidenceDir = join(outDir, STAGING_EVIDENCE_DIR);
+  mkdirSync(evidenceDir, { recursive: true });
+  const env = stagingEnv(values, runnerEnv, name, evidenceDir);
+  const redact = stagingRedactor(values, env);
+  const exit = await captureStdout(
+    settings.identity.command,
+    workDir,
+    env,
+    settings.cleanupTimeoutMinutes * 60_000,
+  );
+  writeFileSync(
+    join(outDir, "identity.log"),
+    `${redact(exit.stderr)}\n（標準出力は照合にだけ使い、記録しません）\n`,
+  );
+  if (exit.exitCode !== 0 || exit.spawnError !== null || exit.timedOut) {
+    return skipped(`身元を確かめるコマンドが落ちました（${describeExit(exit)}）`);
+  }
+  if (!settings.identity.expect.includes(exit.stdout.trim())) {
+    return skipped(
+      "身元を確かめるコマンドの出力が、設定の staging.identity.expect のどれとも合いませんでした。別の環境の認証情報かもしれないので、片付けませんでした",
+    );
+  }
+  const steps: StagingStep[] = [];
+  const cleanup = await runCleanup(settings, workDir, env, outDir, redact, steps, now);
+  return cleanup.status === "done"
+    ? { at, status: "done", failedCommands: [], reason: null, dir: options.dir }
+    : {
+        at,
+        status: "failed",
+        failedCommands: cleanup.failedCommands,
+        reason: `片付けのコマンドが落ちました: ${cleanup.failedCommands.join("、")}`,
+        dir: options.dir,
+      };
+}
