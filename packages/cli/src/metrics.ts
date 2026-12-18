@@ -44,7 +44,7 @@ import {
 import { type InspectionTally, tallyInspections } from "./trace-inspection.ts";
 
 /** JSON の出力の版。形を変えたら上げる */
-export const METRICS_VERSION = 3;
+export const METRICS_VERSION = 4;
 
 /**
  * Issue の結末。期間の中の、その Issue の最後の実行で決める。
@@ -139,9 +139,26 @@ export type IssueMetrics = {
   /** 終わった実行の時間の合計。実行中の実行は数えない */
   readonly durationSeconds: number;
   readonly pullRequests: readonly string[];
+  /**
+   * 依存の脆弱性の対応の Issue（#298。版 4 で足した）なら、最後の実行のアラートと、何を何から何に上げたか。ほかは null
+   */
+  readonly vulnerability: VulnerabilityMetrics | null;
 };
 
 /** okloom：Okloom が自動マージした。human：人がマージした・閉じた。null：判断待ち */
+/** 依存の脆弱性の対応の Issue の、アラートと上げた版（最後の実行の run.json の vulnerability） */
+export type VulnerabilityMetrics = {
+  readonly alert: number;
+  readonly ghsaId: string;
+  readonly package: string;
+  readonly severity: string;
+  /** ベースにあった脆弱な版。合格しなかった実行では空 */
+  readonly from: readonly string[];
+  /** 合格したコミットの版。合格しなかった実行では空 */
+  readonly to: readonly string[];
+  readonly bump: string | null;
+};
+
 export type Decider = "okloom" | "human";
 
 export type PullRequestMetrics = {
@@ -204,6 +221,11 @@ export type Metrics = {
    * トレースを残す前の試行は数に入らない
    */
   readonly inspections: readonly InspectionTally[];
+  /** 依存の脆弱性の対応の Issue（#298。版 4 で足した）の数と結末。内訳は perIssue の vulnerability */
+  readonly vulnerabilities: {
+    readonly total: number;
+    readonly outcomes: Readonly<Record<IssueOutcome, number>>;
+  };
   readonly perIssue: readonly IssueMetrics[];
   readonly perPullRequest: readonly PullRequestMetrics[];
 };
@@ -359,6 +381,21 @@ const secondsBetween = (from: string, to: string | Date): number =>
   );
 
 /** 指標を数える。runs は期間で絞る前のものでよい（ここで絞る） */
+/** 実行記録の依存の脆弱性の対応（#298）を指標の形にする。ほかの実行は null */
+function vulnerabilityMetricsOf(run: RunRecord): VulnerabilityMetrics | null {
+  const v = run.vulnerability ?? null;
+  if (v === null) return null;
+  return {
+    alert: v.alert,
+    ghsaId: v.ghsaId,
+    package: v.package,
+    severity: v.severity,
+    from: v.update?.from ?? [],
+    to: v.update?.to ?? [],
+    bump: v.update?.bump ?? null,
+  };
+}
+
 export function computeMetrics(input: MetricsInput): Metrics {
   const runs = input.runs
     .filter((run) => run.eval === null && inPeriod(run.startedAt, input.period))
@@ -393,6 +430,7 @@ export function computeMetrics(input: MetricsInput): Metrics {
         issueRuns.reduce((sum, r) => sum + (r.durationMs ?? 0), 0) / 1000,
       ),
       pullRequests: issueRuns.flatMap((r) => (r.pullRequest === null ? [] : [r.pullRequest])),
+      vulnerability: vulnerabilityMetricsOf(last),
     };
   });
   perIssue.sort((a, b) => a.issue - b.issue || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
@@ -402,6 +440,13 @@ export function computeMetrics(input: MetricsInput): Metrics {
     number
   >;
   for (const issue of perIssue) outcomes[issue.outcome] += 1;
+  const vulnerabilityOutcomes = Object.fromEntries(ISSUE_OUTCOMES.map((o) => [o, 0])) as Record<
+    IssueOutcome,
+    number
+  >;
+  for (const issue of perIssue) {
+    if (issue.vulnerability !== null) vulnerabilityOutcomes[issue.outcome] += 1;
+  }
 
   // PR ごと（同じ PR を指す実行が複数あれば、最後の実行で数える）
   const prRuns = new Map<string, RunRecord>();
@@ -476,6 +521,10 @@ export function computeMetrics(input: MetricsInput): Metrics {
     inspections: tallyInspections(
       runs.flatMap((run) => run.attempts.flatMap((attempt) => attempt.inspections)),
     ),
+    vulnerabilities: {
+      total: perIssue.filter((issue) => issue.vulnerability !== null).length,
+      outcomes: vulnerabilityOutcomes,
+    },
     perIssue,
     perPullRequest,
   };
@@ -587,6 +636,34 @@ export function formatMetricsTable(m: Metrics): string {
       lines.push(`| ${t.role} | ${t.id} | ${t.pass} | ${t.fail} | ${t.notApplicable} |`);
     }
   }
+  if (m.vulnerabilities.total > 0) {
+    lines.push(
+      "",
+      `## 依存の脆弱性の対応（${m.vulnerabilities.total} 件）`,
+      "",
+      "| 結末 | 件数 |",
+      "|---|---:|",
+    );
+    for (const outcome of ISSUE_OUTCOMES) {
+      lines.push(`| ${OUTCOME_LABELS[outcome]} | ${m.vulnerabilities.outcomes[outcome]} |`);
+    }
+    lines.push(
+      "",
+      "| Issue | アラート | パッケージ | 重大度 | 上げた版 | 上げ幅 | 結末 |",
+      "|---:|---|---|---|---|---|---|",
+    );
+    for (const issue of m.perIssue) {
+      const v = issue.vulnerability;
+      if (v === null) continue;
+      const versions =
+        v.from.length === 0 && v.to.length === 0
+          ? "-"
+          : `${v.from.join("・") || "-"} → ${v.to.join("・") || "（なし）"}`;
+      lines.push(
+        `| #${issue.issue} | #${v.alert}（${v.ghsaId}） | ${v.package} | ${v.severity} | ${versions} | ${v.bump ?? "-"} | ${OUTCOME_LABELS[issue.outcome]} |`,
+      );
+    }
+  }
   if (m.perIssue.length > 0) {
     lines.push(
       "",
@@ -611,7 +688,8 @@ export const METRICS_HELP = `使い方: okloom metrics [オプション]
 
 実行記録（git の共通ディレクトリの下の okloom/runs/）と置き場所（GitHub・GitLab）から、指標を出す：
 処理した Issue の数と結末、1 件あたりの費用・時間・試行の回数、Okloom の PR のリバート率、PR ができてから判断（マージ・閉じる）までの時間、
-作業役と評価役のトレースの検査で、観点を満たした・満たさなかった試行の数。
+作業役と評価役のトレースの検査で、観点を満たした・満たさなかった試行の数、依存の脆弱性の対応（Dependabot alert から作った Issue）の
+結末と、何を何から何に上げたか。
 期間は実行を始めた時刻で区切る。リバートは、ベースブランチの履歴の \`This reverts commit <sha>\`・
 \`Reverts <owner>/<repo>#<番号>\`・\`Revert "<件名>"\` で見分ける（docs/decisions.md「M2 #61」）。
 お試しモード（okloom run --local）の手元の PR は、ブランチが残っていれば判断待ち、ベースのブランチに取り込んで

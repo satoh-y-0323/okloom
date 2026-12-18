@@ -29,6 +29,7 @@ import {
   totalCostUsd,
 } from "./records.ts";
 import { formatVerificationSection, type VerificationRecord } from "./verification.ts";
+import { formatVulnerabilityUpdate, type VulnerabilityRecord } from "./vulnerability.ts";
 
 /** PR の本文の上限。GitHub の上限（65,536 文字）より少し小さくする */
 export const PR_BODY_MAX_CHARS = 60_000;
@@ -152,7 +153,28 @@ export type PullRequestInput = {
   readonly baselineUpdate?: BaselineUpdate | null;
   /** 障害の Issue なら、その印と重大度（run.json の incident）。障害でなければ null か省略 */
   readonly incident?: IncidentRecord | null;
+  /** 依存の脆弱性の対応なら、アラートの印と lock ファイルで確かめた上げ幅（run.json の vulnerability）。ほかは null か省略 */
+  readonly vulnerability?: VulnerabilityRecord | null;
 };
+
+/** 依存の脆弱性の対応の節（#298）。ほかの実行なら空 */
+function vulnerabilitySection(vulnerability: VulnerabilityRecord | null | undefined): string[] {
+  if (vulnerability === undefined || vulnerability === null) return [];
+  const ids =
+    vulnerability.cveId === null
+      ? vulnerability.ghsaId
+      : `${vulnerability.ghsaId}・${vulnerability.cveId}`;
+  return [
+    "## 依存の脆弱性",
+    "",
+    `この PR は Dependabot alert #${vulnerability.alert}（${ids}、重大度 ${vulnerability.severity}）の対応です。`,
+    "",
+    `- パッケージ：\`${vulnerability.package}\`（${vulnerability.ecosystem}、マニフェスト \`${vulnerability.manifest}\`、依存の関係 ${vulnerability.relationship ?? "不明"}、使いどころ ${vulnerability.scope ?? "不明"}）`,
+    `- 脆弱な版の範囲：\`${vulnerability.vulnerableRange}\`、直した最初の版：\`${vulnerability.patched}\``,
+    `- lock ファイルで確かめた更新：${vulnerability.update === null ? "（確かめていません）" : formatVulnerabilityUpdate(vulnerability, vulnerability.update)}`,
+    "",
+  ];
+}
 
 /** 障害の Issue の節。障害でなければ空 */
 function incidentSection(incident: IncidentRecord | null | undefined): string[] {
@@ -220,6 +242,7 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     ...commits,
     "",
     ...incidentSection(input.incident),
+    ...vulnerabilitySection(input.vulnerability),
     "## 何で検証したか（証拠）",
     "",
     `- E2E：${stageLine(modes.e2e, verification.methods.includes("e2e"), `${code(e2e)} を Okloom が動かして`, `。証拠 ${gate.evidence.length} 件（下の「検証ゲート」の表）`)}`,

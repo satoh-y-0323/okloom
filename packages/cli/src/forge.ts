@@ -49,6 +49,11 @@ export const LABEL_STOP = "okloom:stop";
  * こちらは人が Okloom に指示する印（LABEL_STOP と同じ側）
  */
 export const LABEL_NO_AUTO_MERGE = "okloom:no-auto-merge";
+/**
+ * 依存の脆弱性の対応の Issue の印（decisions.md「#298」）。Okloom が Dependabot alert 1 件ごとに作る Issue に付け、
+ * 本文の印でアラートを指す（vulnerability.ts）
+ */
+export const LABEL_DEPS = "okloom:deps";
 
 /** Okloom が使うラベル。無ければ作る */
 export const OKLOOM_LABELS: ReadonlyArray<{
@@ -82,6 +87,11 @@ export const OKLOOM_LABELS: ReadonlyArray<{
     name: LABEL_NO_AUTO_MERGE,
     color: "0e8a16",
     description: "Issue に付けると、Okloom は作業するが自動マージせず PR を人に回す",
+  },
+  {
+    name: LABEL_DEPS,
+    color: "0366d6",
+    description: "Okloom が Dependabot alert から作った、依存の脆弱性の対応",
   },
 ];
 
@@ -203,6 +213,21 @@ export type ForgeCi = {
   readonly definitions: CiDefinitions;
 };
 
+/**
+ * 依存の脆弱性の知らせ（任意の機能。decisions.md「#298」）。GitHub は Dependabot alerts を読む。GitLab とお試しモードは
+ * 持たず、`okloom run` は取り込みを飛ばす。アラートは REST API の形のまま返し、形は vulnerability.ts が確かめる
+ */
+export type ForgeVulnerabilityAlerts = {
+  /** 開いている Dependabot alerts */
+  openAlerts(): unknown[];
+  /** Dependabot alert 1 件 */
+  alert(number: number): unknown;
+  /** ラベルの付いた Issue（開いているものと閉じたもの）。本文の印でアラートを見分ける */
+  labeledIssues(
+    label: string,
+  ): { readonly number: number; readonly state: string; readonly body: string }[];
+};
+
 /** Issue と PR の置き場所の口。失敗はどれも ForgeError を投げる */
 export type Forge = {
   /** 置き場所の種類（監査ログの書き手の種類に使う。なければ GitHub として扱う） */
@@ -279,4 +304,6 @@ export type Forge = {
   // ---- 任意の機能 ----
   /** CI を待つ材料。持たない置き場所では undefined */
   readonly ci?: ForgeCi | undefined;
+  /** 依存の脆弱性の知らせ。持たない置き場所では undefined */
+  readonly vulnerabilityAlerts?: ForgeVulnerabilityAlerts | undefined;
 };

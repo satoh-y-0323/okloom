@@ -16,6 +16,7 @@ import {
   type Forge,
   type ForgeCi,
   ForgeError,
+  type ForgeVulnerabilityAlerts,
   type Issue,
   type LabelEvent,
   OKLOOM_LABELS,
@@ -114,11 +115,13 @@ export function isNotLaunchable(error: Error): boolean {
   return code === "ENOENT" || code === "EACCES" || code === "EPERM" || code === "ENOTDIR";
 }
 
-export class GitHub implements Forge, ForgeCi {
+export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
   readonly kind = "github";
   readonly #options: GitHubOptions;
   /** CI を待つ材料（必須チェックと GitHub Actions のワークフローの実行）は、いつも持つ */
   readonly ci: ForgeCi = this;
+  /** 依存の脆弱性の知らせ（Dependabot alerts。decisions.md「#298」）は、いつも持つ */
+  readonly vulnerabilityAlerts: ForgeVulnerabilityAlerts = this;
   /** CI の定義は GitHub Actions の .github/workflows を読む */
   readonly definitions: CiDefinitions = GITHUB_ACTIONS;
 
@@ -244,6 +247,71 @@ export class GitHub implements Forge, ForgeCi {
       false,
     );
     return this.#jsonOf(stdout, "gh api security-advisories");
+  }
+
+  /**
+   * 開いている Dependabot alerts（`gh api --paginate repos/<o>/<r>/dependabot/alerts?state=open`。1 件 1 行の JSON で
+   * 受け取る）。読むには、gh のトークンに公開リポジトリなら public_repo、非公開なら security_events のスコープが要る
+   */
+  openAlerts(): unknown[] {
+    const { owner, name } = this.#repository();
+    const stdout = this.#dependabot([
+      "api",
+      "--paginate",
+      `repos/${owner}/${name}/dependabot/alerts?state=open&per_page=100`,
+      "--jq",
+      ".[]",
+    ]);
+    return stdout
+      .split("\n")
+      .filter((line) => line.trim() !== "")
+      .map((line) => this.#jsonOf(line, "gh api dependabot/alerts"));
+  }
+
+  /** Dependabot alert 1 件（`gh api repos/<o>/<r>/dependabot/alerts/<番号>`） */
+  alert(number: number): unknown {
+    const { owner, name } = this.#repository();
+    return this.#jsonOf(
+      this.#dependabot(["api", `repos/${owner}/${name}/dependabot/alerts/${number}`]),
+      "gh api dependabot/alerts",
+    );
+  }
+
+  /** Dependabot alerts を読む。読めなければ、要る権限を添えた GitHubError */
+  #dependabot(args: readonly string[]): string {
+    const result = this.#spawnGh(args, undefined, false);
+    if (result.status !== 0) {
+      throw new GitHubError(
+        `gh ${args.join(" ")} が失敗しました（終了コード ${result.status}）: ${result.stderr.trim() || result.stdout.trim()}。Dependabot alerts を有効にし、gh のトークンに読む権限（非公開のリポジトリなら gh auth refresh -s security_events）があるかを確かめてください`,
+      );
+    }
+    return result.stdout;
+  }
+
+  /** ラベルの付いた Issue（開いているものと閉じたもの）。本文で Dependabot alert を見分ける */
+  labeledIssues(label: string): { number: number; state: string; body: string }[] {
+    const raw = this.#jsonArrayOf(
+      this.#gh([
+        "issue",
+        "list",
+        "--state",
+        "all",
+        "--limit",
+        String(PR_LIST_LIMIT),
+        "--label",
+        label,
+        "--json",
+        "number,state,body",
+      ]),
+      "gh issue list",
+    );
+    return raw.map((item) => {
+      const o = item as Record<string, unknown>;
+      if (typeof o.number !== "number" || typeof o.state !== "string") {
+        throw new GitHubError("gh issue list の出力に number か state がありません");
+      }
+      return { number: o.number, state: o.state, body: typeof o.body === "string" ? o.body : "" };
+    });
   }
 
   /** 対象のリポジトリの `OWNER/REPO`（`gh repo view --json nameWithOwner`） */
