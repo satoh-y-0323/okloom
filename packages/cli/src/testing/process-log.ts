@@ -13,12 +13,17 @@
  * PID の 0 は、Windows では自分自身、Linux・macOS ではプロセスグループの全体を指す。PID のファイルを中身が
  * 書かれる前に読むと `Number("")` が 0 になり、`process.kill(0, "SIGKILL")` がテストのプロセスを黙って終わらせる
  * （#287 の原因の見込み）。止める前に、正の整数で、自分でも親でもないことを確かめる。
+ *
+ * PID は OS 全体で使い回される（手元の Windows では約 25 秒）。終わったプロセスの PID を後から止めると、ほかの
+ * テストのファイルの git などを止める。Windows では、外から止められたプロセスは終了コード 1・シグナルなし・
+ * 出力なしで終わるので、止められた側は理由の分からない失敗になる（Issue #301）。そこで、止める前に OS から
+ * 読み直し、起動したときに控えた開始時刻か、コマンドラインの印が合うときだけ止める。
  */
 
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describeProcess, processInfo } from "./left-process.ts";
+import { describeProcess, type ProcessInfo, processInfo } from "./left-process.ts";
 
 /** 記録の置き場所を渡す環境変数 */
 export const PROCESS_LOG_ENV = "TEST_PROCESS_LOG";
@@ -87,20 +92,55 @@ export function unsafePidReason(pid: number): string | null {
 }
 
 /**
- * テストが起動したプロセスを止める。止める前に守りを確かめ、PID とコマンドライン・親・開始時刻を記録に書く。
- * 止めてはいけない PID なら止めずに例外を投げる。もう終わっていれば（ESRCH）そう記録して返す
+ * 止めるプロセスが、テストが起動したものと同じかを見分ける材料。動いているうちに `processInfo` で読んだ
+ * 開始時刻か、コマンドラインに入れた印のどちらか
  */
-export function killForTest(pid: number, why: string, log: ProcessLog): void {
+export type ExpectedProcess = { readonly started: string } | { readonly marker: string };
+
+/** 読んだプロセスが、控えたものと同じか */
+export function isExpectedProcess(info: ProcessInfo, expected: ExpectedProcess): boolean {
+  return "started" in expected
+    ? info.started === expected.started
+    : info.command.includes(expected.marker);
+}
+
+/**
+ * テストが起動したプロセスを止める。止める前に守りを確かめ、OS から読み直して控えたものと同じときだけ、
+ * PID とコマンドライン・親・開始時刻を記録に書いてから止める。止めてはいけない PID なら止めずに例外を投げる。
+ * もう終わっていれば（`kill_gone`）、PID が別のプロセスに使い回されていれば（`kill_skipped`）止めずに記録して返す
+ */
+export function killForTest(
+  pid: number,
+  why: string,
+  log: ProcessLog,
+  expected: ExpectedProcess,
+): void {
   const reason = unsafePidReason(pid);
   if (reason !== null) {
     log.write("kill_refused", { pid, why, reason });
     throw new Error(`${why}: 止めません。${reason}`);
   }
-  let described: string;
+  let info: ProcessInfo | null;
   try {
-    described = describeProcess(pid, processInfo(pid));
+    info = processInfo(pid);
   } catch (error) {
-    described = `PID ${pid}: 読めない（${error instanceof Error ? error.message : String(error)}）`;
+    // 本人か確かめられないものは止めない
+    log.write("kill_skipped", {
+      pid,
+      why,
+      expected,
+      reason: `読めない（${error instanceof Error ? error.message : String(error)}）`,
+    });
+    return;
+  }
+  if (info === null) {
+    log.write("kill_gone", { pid, why });
+    return;
+  }
+  const described = describeProcess(pid, info);
+  if (!isExpectedProcess(info, expected)) {
+    log.write("kill_skipped", { pid, why, expected, process: described });
+    return;
   }
   log.write("kill", { pid, why, process: described });
   try {

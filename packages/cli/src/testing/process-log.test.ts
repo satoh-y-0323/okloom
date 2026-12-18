@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { processInfo } from "./left-process.ts";
 import {
   killForTest,
   PROCESS_LOG_ENV,
@@ -11,6 +12,7 @@ import {
   readPidFile,
   unsafePidReason,
 } from "./process-log.ts";
+import { waitUntil } from "./wait.ts";
 
 const root = mkdtempSync(join(tmpdir(), "okloom-process-log-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -97,15 +99,18 @@ test("processLog：書けなくても例外にせず、標準エラーに 1 回�
 
 test("killForTest：PID の 0 は止めずに例外にして記録し、起動したプロセスはコマンドラインを記録してから止める", async () => {
   const { log, lines } = logIn("kill");
-  assert.throws(() => killForTest(0, "空の PID のファイル", log), /止めません/);
+  assert.throws(() => killForTest(0, "空の PID のファイル", log, { marker: "x" }), /止めません/);
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000) // okloom-kill-test"], {
     stdio: "ignore",
   });
   try {
     assert.ok(child.pid !== undefined);
+    await new Promise((resolveSpawn) => child.once("spawn", resolveSpawn));
+    const info = processInfo(child.pid);
+    assert.ok(info !== null);
     // Linux・macOS は回収されるまで PID が残る（ゾンビには kill が届く）ので、exit を待つ
     const exited = new Promise((resolveExit) => child.once("exit", resolveExit));
-    killForTest(child.pid, "テストのプロセス", log);
+    killForTest(child.pid, "テストのプロセス", log, { started: info.started });
     await exited;
   } finally {
     child.kill("SIGKILL");
@@ -117,4 +122,39 @@ test("killForTest：PID の 0 は止めずに例外にして記録し、起動�
   );
   assert.equal(written[0]?.pid, 0);
   assert.match(String(written[1]?.process), /okloom-kill-test/);
+});
+
+test("killForTest：控えた開始時刻か印が合わないプロセス（PID の使い回し）と、もう終わったプロセスは止めずに記録する", async () => {
+  const { log, lines } = logIn("kill-skip");
+  const child = spawn(
+    process.execPath,
+    ["-e", "setInterval(() => {}, 1000) // okloom-kill-other"],
+    {
+      stdio: "ignore",
+    },
+  );
+  try {
+    assert.ok(child.pid !== undefined);
+    await new Promise((resolveSpawn) => child.once("spawn", resolveSpawn));
+    const pid = child.pid;
+    // 別のテストが起動した、同じ PID を使い回したプロセスに当たった場面
+    killForTest(pid, "印の違うプロセス", log, { marker: "okloom-kill-test" });
+    killForTest(pid, "開始時刻の違うプロセス", log, { started: "1970-01-01T00:00:00" });
+    assert.equal(child.exitCode, null);
+    assert.equal(child.signalCode, null);
+    const exited = new Promise((resolveExit) => child.once("exit", resolveExit));
+    child.kill("SIGKILL");
+    await exited;
+    await waitUntil("終わったプロセスが一覧から消えるの", () => processInfo(pid) === null);
+    killForTest(pid, "終わったプロセス", log, { marker: "okloom-kill-other" });
+  } finally {
+    child.kill("SIGKILL");
+  }
+  const written = lines();
+  assert.deepEqual(
+    written.map((line) => line.event),
+    ["kill_skipped", "kill_skipped", "kill_gone"],
+  );
+  assert.match(String(written[0]?.process), /okloom-kill-other/);
+  assert.deepEqual(written[1]?.expected, { started: "1970-01-01T00:00:00" });
 });

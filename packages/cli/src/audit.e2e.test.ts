@@ -10,13 +10,21 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type AuditLine, auditFileOf, hashOf } from "./audit.ts";
-import { cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
+import { describeRun, cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
 
@@ -33,10 +41,42 @@ const ENV_SECRET = "s3cr3t-value-for-audit-e2e";
 /** 形で見分ける秘密（GitHub のトークンの形） */
 const TOKEN = `ghp_${"a".repeat(36)}`;
 
+/**
+ * 前準備の git。失敗したら、終了コード・シグナル・標準出力・エラー出力（`GIT_TRACE` の行を含む）と作業ディレクトリの
+ * 中身を失敗の文に載せる（Issue #301）。git は失敗の理由を必ずエラー出力に書くので、Windows で終了コード 1 なのに
+ * 理由がないときは、外から止められた（TerminateProcess は終了コード 1 を付け、シグナルを残さない）見込みが高い
+ */
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
-  assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+  const result = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, GIT_TRACE: "1" },
+  });
+  if (result.status !== 0) {
+    const reasons = result.stderr
+      .split("\n")
+      .filter((line) => /^(fatal|error|warning):/.test(line));
+    const note =
+      process.platform === "win32" && result.status === 1 && reasons.length === 0
+        ? {
+            見込み:
+              "git は理由を書かずに終了コード 1 で終わった。Windows では、ほかのプロセスに止められたときの終わり方（TerminateProcess）と同じ。test-results/process-log/ の kill の行で、この時刻にこの PID を止めたテストがないかを確かめる",
+          }
+        : {};
+    assert.fail(
+      describeRun({
+        command: `git ${args.join(" ")}（PID ${result.pid}）`,
+        result,
+        extra: { 作業ディレクトリ: describeDir(cwd), ...note },
+      }),
+    );
+  }
   return result.stdout.trim();
+}
+
+function describeDir(dir: string): string {
+  if (!existsSync(dir)) return `${dir}: ない`;
+  return `${dir}: ${readdirSync(dir).join(", ") || "（空）"}`;
 }
 
 function identity(repo: string): void {
