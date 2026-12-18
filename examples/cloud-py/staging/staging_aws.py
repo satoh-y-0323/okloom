@@ -14,7 +14,7 @@
 - コードの置き場所のバケット `<名前>-code-<アカウントから決まる 8 文字>`
   （スタックの外。片付けで消す）
 - CloudFormation のスタック `<名前>`（`template.yaml`。SAM の変換はクラウドの側でする）。
-  毎日のスケジュールは止める
+  毎日のスケジュールは止め、ロールには権限の境界 `okloom-staging-boundary` を付ける
 - Lambda が自動で作るロググループ `/aws/lambda/<名前>-…`（スタックの外。片付けで消す）
 
 出力には、アカウント ID・URL・ARN を出さない（実行記録に残るため）。
@@ -52,6 +52,9 @@ ARN = re.compile(r"arn:aws[a-zA-Z-]*:[^\s\"',]*")
 ACCOUNT_ID = re.compile(r"(?<!\d)\d{12}(?!\d)")
 CODE_URI = "CodeUri: src/"
 CODE_KEY = "code.zip"
+# ロールに付ける権限の境界の方針（中身は staging/boundary-policy.json。利用者がアカウントに作る）。
+# デプロイ用の IAM ユーザーは、この境界を付けたロールしか作れない（staging/iam-policy.json）
+BOUNDARY_POLICY = "okloom-staging-boundary"
 # 確かめに使う日と入力（集計の結果も決まる）
 VERIFY_DAY = "2026-12-01"
 VERIFY_FILES = {
@@ -92,6 +95,22 @@ def code_bucket(name: str, account: str) -> str:
     """コードの置き場所のバケットの名前。バケットの名前は世界で一意なので、アカウントから決まる文字を足す。"""
     suffix = hashlib.sha256(account.encode()).hexdigest()[:8]
     return f"{name}-code-{suffix}"
+
+
+def boundary_arn(account: str) -> str:
+    """権限の境界の方針の ARN。
+
+    アカウント ID を含むので、リポジトリにも出力にも書かず、デプロイのときに組み立てる。
+    """
+    return f"arn:aws:iam::{account}:policy/{BOUNDARY_POLICY}"
+
+
+def stack_parameters(account: str) -> list[dict[str, str]]:
+    """一時環境のスタックの引数：毎日のスケジュールを止め、ロールに権限の境界を付ける。"""
+    return [
+        {"ParameterKey": "ScheduleState", "ParameterValue": "DISABLED"},
+        {"ParameterKey": "PermissionsBoundary", "ParameterValue": boundary_arn(account)},
+    ]
 
 
 def render_template(text: str, bucket: str, key: str) -> str:
@@ -170,7 +189,8 @@ def failure_reasons(cloudformation: Any, name: str) -> list[str]:
 
 
 def deploy(name: str) -> None:
-    bucket = code_bucket(name, account_id())
+    account = account_id()
+    bucket = code_bucket(name, account)
     s3 = boto3.client("s3")
     ensure_bucket(s3, bucket, name)
     s3.put_object(Bucket=bucket, Key=CODE_KEY, Body=package_code(PROJECT / "src"))
@@ -182,7 +202,7 @@ def deploy(name: str) -> None:
     cloudformation.create_stack(
         StackName=name,
         TemplateBody=template,
-        Parameters=[{"ParameterKey": "ScheduleState", "ParameterValue": "DISABLED"}],
+        Parameters=stack_parameters(account),
         Capabilities=["CAPABILITY_IAM", "CAPABILITY_AUTO_EXPAND"],
         Tags=tags(name),
     )

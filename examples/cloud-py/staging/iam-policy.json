@@ -42,10 +42,23 @@
       "Resource": "arn:aws:lambda:*:*:function:okloom-*"
     },
     {
+      "Sid": "FunctionUrlsNeedIam",
+      "Effect": "Deny",
+      "Action": ["lambda:CreateFunctionUrlConfig", "lambda:UpdateFunctionUrlConfig"],
+      "Resource": "*",
+      "Condition": { "StringNotEquals": { "lambda:FunctionUrlAuthType": "AWS_IAM" } }
+    },
+    {
+      "Sid": "NoResourcePolicies",
+      "Effect": "Deny",
+      "Action": "lambda:AddPermission",
+      "Resource": "*"
+    },
+    {
       "Sid": "Schedules",
       "Effect": "Allow",
       "Action": "scheduler:*",
-      "Resource": "*"
+      "Resource": "arn:aws:scheduler:*:*:schedule/default/okloom-*"
     },
     {
       "Sid": "Logs",
@@ -54,24 +67,55 @@
       "Resource": "arn:aws:logs:*:*:log-group:/aws/lambda/okloom-*"
     },
     {
-      "Sid": "Roles",
+      "Sid": "RolesWithinBoundary",
       "Effect": "Allow",
       "Action": [
         "iam:CreateRole",
-        "iam:DeleteRole",
-        "iam:GetRole",
-        "iam:PassRole",
-        "iam:TagRole",
-        "iam:UntagRole",
         "iam:PutRolePolicy",
-        "iam:GetRolePolicy",
         "iam:DeleteRolePolicy",
+        "iam:AttachRolePolicy",
+        "iam:DetachRolePolicy",
+        "iam:PutRolePermissionsBoundary"
+      ],
+      "Resource": "arn:aws:iam::*:role/okloom-*",
+      "Condition": {
+        "StringLike": { "iam:PermissionsBoundary": "arn:aws:iam::*:policy/okloom-staging-boundary" }
+      }
+    },
+    {
+      "Sid": "RolesRead",
+      "Effect": "Allow",
+      "Action": [
+        "iam:GetRole",
+        "iam:GetRolePolicy",
         "iam:ListRolePolicies",
         "iam:ListAttachedRolePolicies",
-        "iam:AttachRolePolicy",
-        "iam:DetachRolePolicy"
+        "iam:TagRole",
+        "iam:UntagRole",
+        "iam:DeleteRole"
       ],
       "Resource": "arn:aws:iam::*:role/okloom-*"
+    },
+    {
+      "Sid": "PassRolesToFunctionsAndSchedules",
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": "arn:aws:iam::*:role/okloom-*",
+      "Condition": {
+        "StringEquals": { "iam:PassedToService": ["lambda.amazonaws.com", "scheduler.amazonaws.com"] }
+      }
+    },
+    {
+      "Sid": "KeepBoundary",
+      "Effect": "Deny",
+      "Action": [
+        "iam:DeleteRolePermissionsBoundary",
+        "iam:CreatePolicyVersion",
+        "iam:DeletePolicy",
+        "iam:DeletePolicyVersion",
+        "iam:SetDefaultPolicyVersion"
+      ],
+      "Resource": "*"
     }
   ]
 }

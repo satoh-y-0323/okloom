@@ -10,12 +10,20 @@ Parameters:
     Default: ENABLED
     AllowedValues: [ENABLED, DISABLED]
     Description: 毎日のスケジュールを動かすか（ステージングの一時環境では DISABLED）
+  PermissionsBoundary:
+    Type: String
+    Default: ""
+    Description: ロールに付ける権限の境界の方針の ARN（ステージングでは必須。空なら付けない）
+
+Conditions:
+  HasPermissionsBoundary: !Not [!Equals [!Ref PermissionsBoundary, ""]]
 
 Globals:
   Function:
     Runtime: python3.14
     CodeUri: src/
     Timeout: 60
+    PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundary, !Ref AWS::NoValue]
     Environment:
       Variables:
         SALES_BUCKET: !Ref SalesBucket
@@ -55,6 +63,8 @@ Resources:
           Properties:
             ScheduleExpression: cron(5 0 * * ? *)
             State: !Ref ScheduleState
+            Name: !Sub "${AWS::StackName}-daily"
+            PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundary, !Ref AWS::NoValue]
 
   SummaryService:
     Type: AWS::Serverless::Function

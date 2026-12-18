@@ -10,6 +10,7 @@ import json
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import boto3
 import pytest
@@ -65,6 +66,77 @@ def test_render_template_points_code_at_bucket() -> None:
     assert "CodeUri: src/" not in rendered
     # 毎日のスケジュールは引数で止められる
     assert "State: !Ref ScheduleState" in rendered
+
+
+def test_stack_parameters_stop_schedule_and_set_boundary() -> None:
+    parameters = {
+        p["ParameterKey"]: p["ParameterValue"] for p in staging_aws.stack_parameters("123456789012")
+    }
+    assert parameters == {
+        "ScheduleState": "DISABLED",
+        "PermissionsBoundary": "arn:aws:iam::123456789012:policy/okloom-staging-boundary",
+    }
+
+
+def test_template_puts_boundary_on_every_role() -> None:
+    text = (PROJECT / "template.yaml").read_text(encoding="utf-8")
+    boundary = "PermissionsBoundary: !If [HasPermissionsBoundary, !Ref PermissionsBoundary"
+    # 関数のロール（Globals）とスケジュールのロール
+    assert text.count(boundary) == 2
+    # スケジュールの名前は一時環境の名前で始める（デプロイ用の方針が okloom-* に絞るため）
+    assert 'Name: !Sub "${AWS::StackName}-daily"' in text
+
+
+def policy(name: str) -> list[dict[str, Any]]:
+    statements = json.loads((PROJECT / "staging" / name).read_text(encoding="utf-8"))["Statement"]
+    return list(statements)
+
+
+def actions_of(statement: dict[str, Any]) -> list[str]:
+    action = statement["Action"]
+    return [action] if isinstance(action, str) else list(action)
+
+
+ROLE_WRITES = {
+    "iam:CreateRole",
+    "iam:PutRolePolicy",
+    "iam:DeleteRolePolicy",
+    "iam:AttachRolePolicy",
+    "iam:DetachRolePolicy",
+    "iam:PutRolePermissionsBoundary",
+}
+
+
+def test_deploy_policy_writes_roles_only_within_boundary() -> None:
+    allows = [s for s in policy("iam-policy.json") if s["Effect"] == "Allow"]
+    for statement in allows:
+        written = ROLE_WRITES & set(actions_of(statement))
+        if written:
+            boundary = f"arn:aws:iam::*:policy/{staging_aws.BOUNDARY_POLICY}"
+            condition = {"StringLike": {"iam:PermissionsBoundary": boundary}}
+            assert statement["Condition"] == condition, written
+        assert not any(a in ("iam:*", "*") for a in actions_of(statement))
+        assert "iam:DeleteRolePermissionsBoundary" not in actions_of(statement)
+        if "iam:PassRole" in actions_of(statement):
+            assert set(statement["Condition"]["StringEquals"]["iam:PassedToService"]) == {
+                "lambda.amazonaws.com",
+                "scheduler.amazonaws.com",
+            }
+        if any(a.startswith("scheduler:") for a in actions_of(statement)):
+            assert statement["Resource"] == "arn:aws:scheduler:*:*:schedule/default/okloom-*"
+    granted = {a for s in allows for a in actions_of(s)}
+    assert granted >= ROLE_WRITES
+    denied = {a for s in policy("iam-policy.json") if s["Effect"] == "Deny" for a in actions_of(s)}
+    assert {"iam:DeleteRolePermissionsBoundary", "lambda:AddPermission"} <= denied
+    assert {"lambda:CreateFunctionUrlConfig", "lambda:UpdateFunctionUrlConfig"} <= denied
+
+
+def test_boundary_allows_no_iam_and_no_wildcard_actions() -> None:
+    for statement in policy("boundary-policy.json"):
+        assert statement["Effect"] == "Allow"
+        for action in actions_of(statement):
+            assert not action.startswith("iam:")
+            assert not action.endswith("*")
 
 
 def test_render_template_needs_exactly_one_code_uri() -> None:

@@ -77,6 +77,7 @@ check は lint・フォーマットの確認・型チェック・単体テスト
 | `template.yaml` | AWS SAM の配置の定義（ステージングの一時環境のスタックにだけデプロイする） |
 | `staging/staging_aws.py` | Okloom のステージングの段で動かす、一時環境の身元の確かめ・デプロイ・起動の確かめ・片付け・残りの確かめ |
 | `staging/iam-policy.json` | ステージングのデプロイ用の IAM ユーザーに付ける方針 |
+| `staging/boundary-policy.json` | デプロイで作るロールに必ず付ける権限の境界の方針 |
 | `tests/unit/` | 単体テスト |
 | `tests/e2e/` | E2E（エミュレーター） |
 | `.okloom/config.json` | Okloom が読む設定。E2E の証拠は `e2e-results/`（git の対象外） |
@@ -88,16 +89,16 @@ check は lint・フォーマットの確認・型チェック・単体テスト
 | 段 | コマンド | すること |
 |---|---|---|
 | 身元 | `uv run python staging/staging_aws.py identity` | アカウントのエイリアスを出す。Okloom が `staging.identity.expect` と照らし合わせ、合わなければデプロイしない |
-| デプロイ | `… deploy` | コードの置き場所のバケット（`<名前>-code-<8 文字>`）を作って zip を置き、`template.yaml` をスタック `<名前>` として作る（SAM の変換は CloudFormation の側でする。毎日のスケジュールは止める） |
+| デプロイ | `… deploy` | コードの置き場所のバケット（`<名前>-code-<8 文字>`）を作って zip を置き、`template.yaml` をスタック `<名前>` として作る（SAM の変換は CloudFormation の側でする。毎日のスケジュールは止め、ロールに権限の境界 `okloom-staging-boundary` を付ける） |
 | 確かめ | `… verify` | 売上の CSV を 2 つ置いてジョブを起動し、サービスの関数 URL に署名したリクエストを 3 つ送る（200・400・404）。結果を `OKLOOM_STAGING_EVIDENCE` に `verify.json` と `service.har` で書く（URL は記録に残さない） |
 | 片付け | `… cleanup` | 売上のバケットを空にしてスタックを消し、Lambda のロググループと置き場所のバケットを消す。最後に残りを数え、残っていれば落ちる。2 回動かしても、何もなくても通る |
 | 残りの確かめ | `… remaining --name <名前> [--tagged]` | スタック・名前で始まるバケット・ロググループ（`--tagged` でタグ `okloom-staging=<名前>` の付いた資源も）を数える。人が後から確かめる用 |
 
-- 認証情報は、ステージングだけのアカウントの、`staging/iam-policy.json` を付けた IAM ユーザーのアクセスキーにする。ランナーの環境に別名（`OKLOOM_STAGING_AWS_ACCESS_KEY_ID`・`OKLOOM_STAGING_AWS_SECRET_ACCESS_KEY`・`OKLOOM_STAGING_AWS_REGION`）で置き、Okloom が段のコマンドにだけ `AWS_ACCESS_KEY_ID` などの名前で渡す
+- 認証情報は、ステージングだけのアカウントの、`staging/iam-policy.json` を付けた IAM ユーザーのアクセスキーにする。このユーザーは、権限の境界（`staging/boundary-policy.json` を管理の方針 `okloom-staging-boundary` として作ったもの）を付けたロールしか作れず、境界を外せない。ロールが持てる権限は、境界の中（ロググループへの書き込みと、`okloom-` で始まる S3・DynamoDB・Lambda の呼び出し）に限られる。関数 URL は認証あり（`AWS_IAM`）だけにし、Lambda の資源の方針（`AddPermission`）は拒む。ランナーの環境に別名（`OKLOOM_STAGING_AWS_ACCESS_KEY_ID`・`OKLOOM_STAGING_AWS_SECRET_ACCESS_KEY`・`OKLOOM_STAGING_AWS_REGION`）で置き、Okloom が段のコマンドにだけ `AWS_ACCESS_KEY_ID` などの名前で渡す
 - `staging.identity.expect` の `okloom-staging-example` は仮の値。ステージングのアカウントに付けたエイリアスに書き換える（アカウント ID は公開の設定に書かない）
 - 出力にはアカウント ID・URL・ARN を出さない（実行記録に残るため。失敗の理由の中の ARN とアカウント ID も伏せる）
 - 費用はステージングのアカウントの予算のアラート（月 5 ドル）で見張る。1 回の一時環境は 1 セント未満の見込み
-- `staging/` は保護されたパス（`protectedPaths`）。このスクリプトはステージングの認証情報で動くので、作業役には書き換えさせない。`template.yaml` は機能の追加で変わるので作業役が直せる（どう変えても `iam-policy.json` の範囲で止まる）
+- `staging/` は保護されたパス（`protectedPaths`）。このスクリプトはステージングの認証情報で動くので、作業役には書き換えさせない。`template.yaml` は機能の追加で変わるので作業役が直せる。境界のないロールや境界を超える権限を書いても、デプロイが拒まれて落ちる
 - CI では動かさない。本物での確かめは `docs/trials/staging-315.md` の手順で人が手元で動かす
 
 ## 機能を足す候補（backlog）
