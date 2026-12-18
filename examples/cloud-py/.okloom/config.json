@@ -26,7 +26,7 @@
     },
     "identity": {
       "command": "uv run python staging/staging_aws.py identity",
-      "expect": ["okloom-staging-example"]
+      "expect": ["000000000000"]
     },
     "deploy": ["uv run python staging/staging_aws.py deploy"],
     "verify": ["uv run python staging/staging_aws.py verify"],

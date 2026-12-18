@@ -6,7 +6,6 @@
       "Effect": "Allow",
       "Action": [
         "sts:GetCallerIdentity",
-        "iam:ListAccountAliases",
         "tag:GetResources",
         "s3:ListAllMyBuckets",
         "logs:DescribeLogGroups",

@@ -15,6 +15,7 @@ from typing import Any
 import boto3
 import pytest
 import staging_aws
+from botocore.exceptions import ClientError
 from moto import mock_aws
 
 REGION = "ap-northeast-1"
@@ -23,7 +24,13 @@ PROJECT = Path(__file__).resolve().parents[2]
 
 @pytest.fixture
 def aws(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    for name in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SESSION_TOKEN", "AWS_ENDPOINT_URL"):
+    for name in (
+        "AWS_PROFILE",
+        "AWS_DEFAULT_PROFILE",
+        "AWS_SESSION_TOKEN",
+        "AWS_ENDPOINT_URL",
+        *staging_aws.STAGING_ALIASES.values(),
+    ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
@@ -244,12 +251,15 @@ def test_main_remaining_exit_code(
 
 
 @pytest.mark.usefixtures("aws")
-def test_identity_prints_alias(capsys: pytest.CaptureFixture[str]) -> None:
-    assert staging_aws.main(["identity"]) == 1
-    assert "エイリアスがありません" in capsys.readouterr().err
-    boto3.client("iam").create_account_alias(AccountAlias="okloom-staging-example")
+def test_identity_prints_account_id(capsys: pytest.CaptureFixture[str]) -> None:
+    # moto のアカウント ID は 123456789012
     assert staging_aws.main(["identity"]) == 0
-    assert capsys.readouterr().out.strip() == "okloom-staging-example"
+    assert capsys.readouterr().out.strip() == "123456789012"
+
+
+def test_sample_config_expects_placeholder_account() -> None:
+    config = json.loads((PROJECT / ".okloom" / "config.json").read_text(encoding="utf-8"))
+    assert config["staging"]["identity"]["expect"] == ["000000000000"]
 
 
 def test_main_without_name_is_short_error(
@@ -258,3 +268,140 @@ def test_main_without_name_is_short_error(
     monkeypatch.delenv(staging_aws.NAME_ENV, raising=False)
     assert staging_aws.main(["cleanup"]) == 1
     assert "一時環境の名前がありません" in capsys.readouterr().err
+
+
+def client_error(code: str, message: str) -> ClientError:
+    return ClientError({"Error": {"Code": code, "Message": message}}, "DescribeLogGroups")
+
+
+@pytest.mark.parametrize(
+    ("code", "message", "result"),
+    [
+        (
+            "AccessDeniedException",
+            "User: x is not authorized to perform: logs:DescribeLogGroups with an explicit deny"
+            " in a service control policy",
+            staging_aws.DENIED_BY_AWS,
+        ),
+        (
+            "AccessDeniedException",
+            "User: x is not authorized to perform: logs:DescribeLogGroups because no"
+            " identity-based policy allows the logs:DescribeLogGroups action",
+            staging_aws.DENIED_BY_USER_POLICY,
+        ),
+        ("AccessDeniedException", "denied", "拒まれた（AccessDeniedException）"),
+        (
+            "UnrecognizedClientException",
+            "bad token",
+            "確かめられない（UnrecognizedClientException）",
+        ),
+    ],
+)
+def test_classify_region_error(code: str, message: str, result: str) -> None:
+    assert staging_aws.classify_region_error(client_error(code, message)) == result
+
+
+def test_region_candidates_put_selected_first_without_duplicates() -> None:
+    assert staging_aws.region_candidates("ap-southeast-2", ["eu-north-1", "us-east-1"]) == [
+        "ap-southeast-2",
+        "eu-north-1",
+        "us-east-1",
+        "us-west-2",
+        "ap-northeast-1",
+    ]
+    assert staging_aws.region_candidates(None, []) == list(staging_aws.REGION_CANDIDATES)
+
+
+@pytest.mark.usefixtures("aws")
+def test_main_regions_reports_each_region(capsys: pytest.CaptureFixture[str]) -> None:
+    assert staging_aws.main(["regions"]) == 0
+    out = capsys.readouterr().out
+    assert f"{REGION}（OKLOOM_STAGING_AWS_REGION）: 使える" in out
+    assert "us-east-1: 使える" in out
+
+
+@pytest.mark.usefixtures("aws")
+def test_main_regions_fails_when_selected_is_denied(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def probe(region: str) -> str:
+        return staging_aws.USABLE if region == "us-east-1" else staging_aws.DENIED_BY_AWS
+
+    monkeypatch.setattr(staging_aws, "probe_region", probe)
+    assert staging_aws.main(["regions"]) == 1
+    captured = capsys.readouterr()
+    assert f"{REGION}（OKLOOM_STAGING_AWS_REGION）: AWS の方針で拒まれた" in captured.out
+    assert "使えません" in captured.err
+
+
+def test_main_regions_needs_region(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    monkeypatch.setattr(staging_aws, "probe_region", lambda region: staging_aws.USABLE)
+    assert staging_aws.main(["regions"]) == 1
+    assert "リージョンがありません" in capsys.readouterr().err
+
+
+ALIASES = {
+    "OKLOOM_STAGING_AWS_ACCESS_KEY_ID": "staging-key",
+    "OKLOOM_STAGING_AWS_SECRET_ACCESS_KEY": "staging-secret",
+    "OKLOOM_STAGING_AWS_REGION": "ap-northeast-1",
+}
+
+
+def test_staging_aliases_win_over_other_credentials() -> None:
+    environ = {
+        **ALIASES,
+        "AWS_ACCESS_KEY_ID": "other-key",
+        "AWS_SECRET_ACCESS_KEY": "other-secret",
+        "AWS_SESSION_TOKEN": "other-token",
+        "AWS_PROFILE": "prod",
+        "AWS_ENDPOINT_URL": "http://127.0.0.1:5000",
+        "PATH": "p",
+    }
+    assert staging_aws.use_staging_aliases(environ) is True
+    assert environ["AWS_ACCESS_KEY_ID"] == "staging-key"
+    assert environ["AWS_SECRET_ACCESS_KEY"] == "staging-secret"
+    assert environ["AWS_DEFAULT_REGION"] == environ["AWS_REGION"] == "ap-northeast-1"
+    for name in ("AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_ENDPOINT_URL"):
+        assert name not in environ
+    assert environ["PATH"] == "p"
+
+
+def test_without_aliases_nothing_changes() -> None:
+    # Okloom の段の中：別名は Okloom が除き、本来の名前だけが渡る
+    environ = {"AWS_ACCESS_KEY_ID": "k", "AWS_SESSION_TOKEN": "t"}
+    assert staging_aws.use_staging_aliases(environ) is False
+    assert environ == {"AWS_ACCESS_KEY_ID": "k", "AWS_SESSION_TOKEN": "t"}
+
+
+def test_partial_aliases_fail_without_changes() -> None:
+    environ = {"OKLOOM_STAGING_AWS_ACCESS_KEY_ID": "k", "AWS_PROFILE": "prod"}
+    with pytest.raises(staging_aws.StagingError, match="OKLOOM_STAGING_AWS_SECRET_ACCESS_KEY"):
+        staging_aws.use_staging_aliases(environ)
+    assert environ == {"OKLOOM_STAGING_AWS_ACCESS_KEY_ID": "k", "AWS_PROFILE": "prod"}
+
+
+def test_sample_config_maps_the_same_aliases() -> None:
+    config = json.loads((PROJECT / ".okloom" / "config.json").read_text(encoding="utf-8"))
+    assert config["staging"]["credentials"] == staging_aws.STAGING_ALIASES
+
+
+@pytest.mark.usefixtures("aws")
+def test_main_uses_aliases_from_the_window(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-west-2")
+    for alias, value in ALIASES.items():
+        monkeypatch.setenv(alias, value)
+    seen: list[str] = []
+
+    def probe(region: str) -> str:
+        seen.append(region)
+        return staging_aws.USABLE
+
+    monkeypatch.setattr(staging_aws, "probe_region", probe)
+    assert staging_aws.main(["regions"]) == 0
+    assert seen[0] == "ap-northeast-1"
+    assert "ap-northeast-1（OKLOOM_STAGING_AWS_REGION）: 使える" in capsys.readouterr().out

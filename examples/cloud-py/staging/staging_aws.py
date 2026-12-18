@@ -1,10 +1,11 @@
 """Okloom のステージングへのデプロイの段（設定の `staging`）で動かす、本物の AWS の一時環境の操作。
 
-    python staging/staging_aws.py identity            # アカウントのエイリアスを出す（身元の確かめ）
+    python staging/staging_aws.py identity            # アカウント ID を出す（身元の確かめ）
     python staging/staging_aws.py deploy              # 一時環境を作る
     python staging/staging_aws.py verify              # 一時環境で起動を確かめ、証拠を書く
     python staging/staging_aws.py cleanup             # 一時環境を消し、残りがないことを確かめる
-    python staging/staging_aws.py remaining [--name N] [--tagged]   # 残りを数える（手で確かめる用）
+    python staging/staging_aws.py remaining [--name N] [--tagged]   # 残りを数える
+    python staging/staging_aws.py regions [--region R ...]   # 使えるリージョン（読むだけ）
 
 一時環境の名前は Okloom が渡す `OKLOOM_STAGING_NAME`（`--name` で差し替えられる）。証拠の置き場所は
 `OKLOOM_STAGING_EVIDENCE`。認証情報とリージョンは、Okloom が別名から写した `AWS_ACCESS_KEY_ID`・
@@ -31,7 +32,7 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, MutableMapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -144,12 +145,12 @@ def tags(name: str) -> list[dict[str, str]]:
 
 
 def identity() -> str:
-    aliases = boto3.client("iam").list_account_aliases().get("AccountAliases", [])
-    if not aliases:
-        raise StagingError(
-            "アカウントのエイリアスがありません。IAM のダッシュボードで付けてください"
-        )
-    return str(aliases[0])
+    """認証情報のアカウント ID。Okloom が設定の `staging.identity.expect` と照らし合わせる。
+
+    Okloom は身元のコマンドの標準出力を実行記録にも PR にも書かない（docs/decisions.md「#311」）。
+    期待する ID は、非公開のリポジトリの設定にだけ書く（「#315」）。
+    """
+    return account_id()
 
 
 # ---- デプロイ ----
@@ -515,6 +516,95 @@ def describe_remaining(found: Remaining) -> str:
     return "\n".join(lines)
 
 
+# ---- 使えるリージョンの確かめ（読むだけ。資源を作らない） ----
+
+# 確かめる候補。AWS の新しい形のアカウント（プロジェクト）は、プロジェクトのリージョンと
+# us-east-1・us-west-2 だけを、AWS が管理する方針で許す（docs/decisions.md「#315」）
+REGION_CANDIDATES = ("us-east-1", "us-west-2", "ap-northeast-1", "ap-southeast-2")
+USABLE = "使える"
+DENIED_BY_AWS = "AWS の方針で拒まれた"
+DENIED_BY_USER_POLICY = "デプロイ用の方針で拒まれた"
+
+
+def classify_region_error(e: ClientError) -> str:
+    """読むだけの呼び出しの失敗を、どの方針で拒まれたかに分ける。"""
+    error = e.response.get("Error", {})
+    code = str(error.get("Code", ""))
+    message = str(error.get("Message", ""))
+    if "AccessDenied" in code or "UnauthorizedOperation" in code:
+        if "service control policy" in message or "resource control policy" in message:
+            return DENIED_BY_AWS
+        if "identity-based policy" in message:
+            return DENIED_BY_USER_POLICY
+        return f"拒まれた（{code}）"
+    return f"確かめられない（{code or 'ClientError'}）"
+
+
+def probe_region(region: str) -> str:
+    """ロググループの一覧を 1 件だけ読む。
+
+    デプロイ用の方針は、この読み取りを全リージョンに許している。
+    """
+    try:
+        boto3.client("logs", region_name=region).describe_log_groups(limit=1)
+    except ClientError as e:
+        return classify_region_error(e)
+    except BotoCoreError as e:
+        return f"確かめられない（{type(e).__name__}）"
+    return USABLE
+
+
+def region_candidates(selected: str | None, extra: Iterable[str]) -> list[str]:
+    regions: list[str] = []
+    for region in [*([selected] if selected else []), *extra, *REGION_CANDIDATES]:
+        if region and region not in regions:
+            regions.append(region)
+    return regions
+
+
+# ---- 人が手で動かすときの認証情報 ----
+
+# Okloom の段では、Okloom が別名（ランナーの環境の OKLOOM_STAGING_*）を本来の名前に写して
+# 渡し、別名そのものは必ず除く。人が自分の窓で手で動かす（regions・remaining など）ときは、
+# 窓に別名しかないので、ここで写す
+STAGING_ALIASES = {
+    "AWS_ACCESS_KEY_ID": "OKLOOM_STAGING_AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY": "OKLOOM_STAGING_AWS_SECRET_ACCESS_KEY",
+    "AWS_DEFAULT_REGION": "OKLOOM_STAGING_AWS_REGION",
+}
+# 別名を使うときに外す、ほかの認証情報と接続先（別名の鍵にほかの鍵が混ざらないように）
+OTHER_AWS_ENV = (
+    "AWS_SESSION_TOKEN",
+    "AWS_SECURITY_TOKEN",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_ENDPOINT_URL",
+)
+
+
+def use_staging_aliases(environ: MutableMapping[str, str]) -> bool:
+    """窓に別名がそろっていれば本来の名前に写し、ほかの認証情報を外す。別名がなければ何もしない。"""
+    present = [alias for alias in STAGING_ALIASES.values() if environ.get(alias)]
+    if not present:
+        return False
+    missing = [alias for alias in STAGING_ALIASES.values() if not environ.get(alias)]
+    if missing:
+        raise StagingError(f"別名が足りません（{', '.join(missing)}）")
+    for name in OTHER_AWS_ENV:
+        environ.pop(name, None)
+    for name, alias in STAGING_ALIASES.items():
+        environ[name] = environ[alias]
+    environ["AWS_REGION"] = environ["AWS_DEFAULT_REGION"]
+    return True
+
+
 def describe_error(e: BaseException) -> str:
     if isinstance(e, ClientError):
         return str(e.response.get("Error", {}).get("Code", "ClientError"))
@@ -531,10 +621,29 @@ def main(argv: Iterable[str] | None = None) -> int:
     rest = sub.add_parser("remaining")
     rest.add_argument("--name")
     rest.add_argument("--tagged", action="store_true", help="タグの付いた資源も数える")
+    regions = sub.add_parser("regions")
+    regions.add_argument("--region", action="append", default=[], help="確かめる候補に足す")
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
+        use_staging_aliases(os.environ)
         if args.command == "identity":
             print(identity())
+            return 0
+        if args.command == "regions":
+            selected = os.environ.get("AWS_DEFAULT_REGION")
+            results = {r: probe_region(r) for r in region_candidates(selected, args.region)}
+            for region, result in results.items():
+                mark = "（OKLOOM_STAGING_AWS_REGION）" if region == selected else ""
+                print(f"{region}{mark}: {result}")
+            if not selected:
+                print("リージョンがありません（OKLOOM_STAGING_AWS_REGION）", file=sys.stderr)
+                return 1
+            if results[selected] != USABLE:
+                print(
+                    f"{selected} は使えません。AWS Settings のリージョンを確かめてください",
+                    file=sys.stderr,
+                )
+                return 1
             return 0
         name = staging_name(getattr(args, "name", None) or os.environ.get(NAME_ENV))
         if args.command == "deploy":
