@@ -311,6 +311,25 @@ def get_when_ready(url: str, path: str, sleep: Callable[[float], None]) -> tuple
     return status, body
 
 
+def contains(actual: Any, expected: Any) -> bool:
+    """actual が expected の項目をすべて期待どおりの値で持つか。
+
+    辞書は expected の鍵だけを比べ、項目が増えていても通す（機能を足しても既存の振る舞いを
+    保っていれば合格にする）。並びは数と順を含めて要素ごとに比べる。ほかは値が等しいか。
+    """
+    if isinstance(expected, dict):
+        return isinstance(actual, dict) and all(
+            key in actual and contains(actual[key], value) for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        return (
+            isinstance(actual, list)
+            and len(actual) == len(expected)
+            and all(contains(a, e) for a, e in zip(actual, expected, strict=True))
+        )
+    return bool(actual == expected)
+
+
 def service_checks(
     get: Callable[[str], tuple[int, str]], clock: Callable[[], str]
 ) -> tuple[list[Check], list[dict[str, Any]]]:
@@ -329,7 +348,7 @@ def service_checks(
         ok = status == want
         if ok and want == 200:
             try:
-                ok = json.loads(body) == {"date": VERIFY_DAY, "stores": VERIFY_STORES}
+                ok = contains(json.loads(body), {"date": VERIFY_DAY, "stores": VERIFY_STORES})
             except ValueError:
                 ok = False
         checks.append(Check(f"GET {path}", ok, f"状態コード {status}（期待 {want}）"))
@@ -344,7 +363,7 @@ def verify(name: str, evidence: Path) -> list[Check]:
     checks: list[Check] = []
     result = invoke_job(resources["DailyJob"])
     want = {"date": VERIFY_DAY, "files": len(VERIFY_FILES), "stores": len(VERIFY_STORES)}
-    checks.append(Check("ジョブ", result == want, json.dumps(result, ensure_ascii=False)))
+    checks.append(Check("ジョブ", contains(result, want), json.dumps(result, ensure_ascii=False)))
     url = boto3.client("lambda").get_function_url_config(FunctionName=resources["SummaryService"])[
         "FunctionUrl"
     ]

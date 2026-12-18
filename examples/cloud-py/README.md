@@ -90,7 +90,7 @@ check は lint・フォーマットの確認・型チェック・単体テスト
 |---|---|---|
 | 身元 | `uv run python staging/staging_aws.py identity` | アカウント ID を出す。Okloom が `staging.identity.expect` と照らし合わせ、合わなければデプロイしない（出力は実行記録にも PR にも書かない） |
 | デプロイ | `… deploy` | コードの置き場所のバケット（`<名前>-code-<8 文字>`）を作って zip を置き、`template.yaml` をスタック `<名前>` として作る（SAM の変換は CloudFormation の側でする。毎日のスケジュールは止め、ロールに権限の境界 `okloom-staging-boundary` を付ける） |
-| 確かめ | `… verify` | 売上の CSV を 2 つ置いてジョブを起動し、サービスの関数 URL に署名したリクエストを 3 つ送る（200・400・404）。結果を `OKLOOM_STAGING_EVIDENCE` に `verify.json` と `service.har` で書く（URL は記録に残さない） |
+| 確かめ | `… verify` | 売上の CSV を 2 つ置いてジョブを起動し、サービスの関数 URL に署名したリクエストを 3 つ送る（200・400・404）。ジョブの戻り値と 200 の応答は、期待する項目が期待どおりの値かだけを確かめ、機能を足して項目が増えても落とさない（店舗の並びと数・金額と件数は確かめる）。結果を `OKLOOM_STAGING_EVIDENCE` に `verify.json` と `service.har` で書く（URL は記録に残さない） |
 | 片付け | `… cleanup` | 売上のバケットを空にしてスタックを消し、Lambda のロググループと置き場所のバケットを消す。最後に残りを数え、残っていれば落ちる。2 回動かしても、何もなくても通る |
 | リージョンの確かめ | `… regions [--region <リージョン>]` | `OKLOOM_STAGING_AWS_REGION` のリージョンと候補（us-east-1・us-west-2・ap-northeast-1・ap-southeast-2）で、ロググループの一覧を 1 件だけ読み、「使える」「AWS の方針で拒まれた」「デプロイ用の方針で拒まれた」を出す。資源は作らない。渡したリージョンが使えなければ落ちる。段のコマンドではなく、人が通し試験の最初に動かす |
 | 残りの確かめ | `… remaining --name <名前> [--tagged]` | スタック・名前で始まるバケット・ロググループ（`--tagged` でタグ `okloom-staging=<名前>` の付いた資源も）を数える。人が後から確かめる用 |

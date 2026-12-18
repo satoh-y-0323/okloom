@@ -237,6 +237,43 @@ def test_service_checks_fail_on_wrong_body_or_status() -> None:
     assert [c.ok for c in checks] == [False, False, True]
 
 
+def test_service_checks_pass_when_fields_are_added() -> None:
+    # 機能を足して応答の項目が増えても、期待する項目が期待どおりなら合格
+    stores = [{**s, "max": "1.00"} for s in staging_aws.VERIFY_STORES]
+    body = {"date": staging_aws.VERIFY_DAY, "stores": stores, "generatedBy": "job"}
+    answers = {
+        f"/summaries/{staging_aws.VERIFY_DAY}": (200, json.dumps(body)),
+        "/summaries/not-a-date": (400, "{}"),
+        "/summaries/2000-01-01": (404, "{}"),
+    }
+    checks, _ = staging_aws.service_checks(answers.__getitem__, lambda: "t")
+    assert [c.ok for c in checks] == [True, True, True]
+
+
+@pytest.mark.parametrize(
+    ("actual", "expected", "ok"),
+    [
+        ({"a": 1, "b": 2}, {"a": 1}, True),
+        ({"a": 1}, {"a": 1, "b": 2}, False),
+        ({"a": 2}, {"a": 1}, False),
+        ({"s": [{"x": 1, "y": 9}, {"x": 2}]}, {"s": [{"x": 1}, {"x": 2}]}, True),
+        ({"s": [{"x": 2}, {"x": 1}]}, {"s": [{"x": 1}, {"x": 2}]}, False),
+        ({"s": [{"x": 1}]}, {"s": [{"x": 1}, {"x": 2}]}, False),
+        ({"s": [{"x": 1}, {"x": 2}, {"x": 3}]}, {"s": [{"x": 1}, {"x": 2}]}, False),
+        ({"total": 100.25}, {"total": "100.25"}, False),
+        ([], {"a": 1}, False),
+    ],
+)
+def test_contains_checks_expected_fields_only(actual: Any, expected: Any, ok: bool) -> None:
+    assert staging_aws.contains(actual, expected) is ok
+
+
+def test_job_check_passes_when_fields_are_added() -> None:
+    want = {"date": staging_aws.VERIFY_DAY, "files": 2, "stores": 2}
+    assert staging_aws.contains({**want, "archived": 2}, want)
+    assert not staging_aws.contains({**want, "files": 1}, want)
+
+
 def make_environment(name: str) -> None:
     """一時環境の代わり：スタック（中にバケット）・置き場所のバケット・Lambda のロググループ。"""
     s3 = boto3.client("s3")
