@@ -478,7 +478,7 @@ test("トレースの検査の結果を、役と観点ごとに期間の中の�
     }),
   ];
   const m = computeMetrics(input({ runs }));
-  assert.equal(m.version, 3);
+  assert.equal(m.version, 4);
   assert.deepEqual(m.inspections, [
     { role: "worker", id: "check_before_finish", pass: 1, fail: 1, notApplicable: 0 },
     { role: "evaluator", id: "hook_blocked", pass: 1, fail: 0, notApplicable: 0 },
@@ -486,4 +486,60 @@ test("トレースの検査の結果を、役と観点ごとに期間の中の�
   const text = formatMetricsTable(m);
   assert.match(text, /## トレースの検査（試行ごと）/);
   assert.match(text, /\| worker \| check_before_finish \| 1 \| 1 \| 0 \|/);
+});
+
+test("依存の脆弱性の対応の Issue を数え、何を何から何に上げたかを表にも出す（#298）", () => {
+  const vulnerability = {
+    alert: 4,
+    ghsaId: "GHSA-2222-3333-4444",
+    cveId: null,
+    ecosystem: "npm",
+    package: "left-pad",
+    manifest: "package-lock.json",
+    severity: "high" as const,
+    relationship: "direct" as const,
+    scope: "runtime" as const,
+    vulnerableRange: "< 1.3.1",
+    patched: "1.3.1",
+    update: { from: ["1.3.0"], to: ["1.3.1"], bump: "patch" as const, fixed: true, problems: [] },
+  };
+  const m = computeMetrics(
+    input({
+      runs: [
+        run("r1", 1, "2026-12-10T00:00:00Z", {
+          status: "pr_created",
+          pullRequest: prUrl(10),
+          merge: okloomMerge(sha("a")),
+          vulnerability,
+        }),
+        run("r2", 2, "2026-12-10T01:00:00Z", {
+          vulnerability: { ...vulnerability, alert: 5, update: null },
+        }),
+        run("r3", 3, "2026-12-10T02:00:00Z"),
+      ],
+      pullRequests: new Map([
+        [prUrl(10), pr(10, "MERGED", "2026-12-10T00:10:00Z", "2026-12-10T00:20:00Z", sha("a"))],
+      ]),
+    }),
+  );
+  assert.equal(m.vulnerabilities.total, 2);
+  assert.equal(m.vulnerabilities.outcomes.auto_merged, 1);
+  assert.equal(m.vulnerabilities.outcomes.escalated, 1);
+  assert.deepEqual(m.perIssue[0]?.vulnerability, {
+    alert: 4,
+    ghsaId: "GHSA-2222-3333-4444",
+    package: "left-pad",
+    severity: "high",
+    from: ["1.3.0"],
+    to: ["1.3.1"],
+    bump: "patch",
+  });
+  assert.equal(m.perIssue[2]?.vulnerability, null);
+  const table = formatMetricsTable(m);
+  assert.match(table, /## 依存の脆弱性の対応（2 件）/);
+  assert.match(
+    table,
+    /\| #1 \| #4（GHSA-2222-3333-4444） \| left-pad \| high \| 1\.3\.0 → 1\.3\.1 \| patch \| 自動マージ \|/,
+  );
+  assert.match(table, /\| #2 \| #5（GHSA-2222-3333-4444） \| left-pad \| high \| - \| - \|/);
 });

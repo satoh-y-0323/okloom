@@ -685,6 +685,19 @@ export function runCandidates(loaded: LoadedRun, repoRoot: string): Candidate[] 
           projectDir: run.projectDir,
           retryOf: run.retryOf,
           incident: run.incident === null ? null : { severity: run.incident.severity },
+          // 依存の脆弱性の対応（#298）。ほかの実行には項目を足さない
+          ...(run.vulnerability === undefined || run.vulnerability === null
+            ? {}
+            : {
+                vulnerability: {
+                  alert: run.vulnerability.alert,
+                  ghsaId: run.vulnerability.ghsaId,
+                  package: run.vulnerability.package,
+                  severity: run.vulnerability.severity,
+                  vulnerableRange: run.vulnerability.vulnerableRange,
+                  patched: run.vulnerability.patched,
+                },
+              }),
         },
       }),
     },
@@ -771,6 +784,18 @@ export function runCandidates(loaded: LoadedRun, repoRoot: string): Candidate[] 
               : { role: run.environmentFailure.role, kind: run.environmentFailure.kind },
           quarantined: run.quarantined,
           stop: run.status === "stopped" ? stopData(run.stop) : null,
+          // 依存の脆弱性の対応（#298）で、合格したコミットの lock ファイルで確かめた更新
+          ...(run.vulnerability?.update === undefined || run.vulnerability.update === null
+            ? {}
+            : {
+                vulnerabilityUpdate: {
+                  package: run.vulnerability.package,
+                  from: [...run.vulnerability.update.from],
+                  to: [...run.vulnerability.update.to],
+                  bump: run.vulnerability.update.bump,
+                  fixed: run.vulnerability.update.fixed,
+                },
+              }),
         },
       }),
     });
@@ -1205,7 +1230,8 @@ export function summaryOf(event: AuditEvent): string {
   switch (event.type) {
     case "run_started": {
       const writers = d.writers as { author?: string | null } | null;
-      return `Issue を取り込んだ（書き手 ${writers === null ? "記録なし" : `@${writers.author ?? "不明"}`}）`;
+      const vulnerability = d.vulnerability as { package?: string; ghsaId?: string } | undefined;
+      return `Issue を取り込んだ（書き手 ${writers === null ? "記録なし" : `@${writers.author ?? "不明"}`}${vulnerability === undefined ? "" : `、依存 ${vulnerability.package ?? ""} の脆弱性 ${vulnerability.ghsaId ?? ""}`}）`;
     }
     case "attempt": {
       const worker = (d.worker ?? {}) as { [key: string]: JsonValue };
@@ -1220,8 +1246,16 @@ export function summaryOf(event: AuditEvent): string {
         `評価役 ${evaluator === null ? "なし" : (evaluator.status ?? "")}`,
       ].join("・");
     }
-    case "run_finished":
-      return `結末 ${str(d.status)}${d.reason === null ? "" : `（${str(d.reason).split("\n")[0]}）`}`;
+    case "run_finished": {
+      const update = d.vulnerabilityUpdate as
+        | { package?: string; from?: string[]; to?: string[] }
+        | undefined;
+      const updated =
+        update === undefined
+          ? ""
+          : `・${update.package ?? ""} ${(update.from ?? []).join("・")} → ${(update.to ?? []).join("・") || "（なし）"}`;
+      return `結末 ${str(d.status)}${d.reason === null ? "" : `（${str(d.reason).split("\n")[0]}）`}${updated}`;
+    }
     case "merge":
       return `自動マージ ${str(d.status)}${d.mergeCommit === null ? "" : ` ${str(d.mergeCommit).slice(0, 12)}`}`;
     case "pr_merged":

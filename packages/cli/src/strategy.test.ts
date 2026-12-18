@@ -32,6 +32,7 @@ const CONFIG: Config = {
     maxChangedLines: 300,
     escalatePaths: [],
     escalateLabels: ["risky"],
+    vulnerabilityUpdates: null,
   },
   budget: { maxCostUsd: 5, maxMinutes: 60 },
 };

@@ -77,6 +77,7 @@ import {
   type Forge,
   ForgeError,
   type Issue,
+  LABEL_DEPS,
   LABEL_IN_PROGRESS,
   LABEL_NEEDS_HUMAN,
   LABEL_NEEDS_REVIEW,
@@ -216,6 +217,17 @@ import {
   type VerificationRecord,
   verificationMethodsOf,
 } from "./verification.ts";
+import {
+  admitAlert,
+  alertNumberOf,
+  checkVulnerabilityUpdateAt,
+  closedAlertComment,
+  syncVulnerabilityAlerts,
+  type VulnerabilityRecord,
+  type VulnerabilityUpdate,
+  vulnerabilityRecordOf,
+  vulnerabilitySections,
+} from "./vulnerability.ts";
 
 /** 作業役のエージェント定義（プラグイン okloom の agents/worker.md） */
 export const WORKER_AGENT = "okloom:worker";
@@ -271,6 +283,9 @@ Issue 1 件あたりの費用と時間の上限（設定の budget。既定 $5�
 設定の modes で、①②③ と hook ごとに off・observe・enforce を選べる（既定は enforce）。observe の
 段は落ちても止めずに実行記録に残す。enforce でない段があれば、PR は自動マージせずに人に回す。
 PR の本文（と自動マージのコミット）には、検証の記録（Okloom-Verified-By などの行）を残す。
+設定の vulnerabilityAlerts.enabled が true なら、取り込みの前に GitHub の Dependabot alerts を読み、
+アラートごとに ${LABEL_DEPS} の Issue を作ってから取り込む（npm だけ。直した版がなければ人に回す）。
+直した版に上げる PR は、設定の approval.vulnerabilityUpdates の条件に合えば自動マージする。
 --local を付けるとお試しモードになる（GitHub と gh を使わない）。プロジェクトの ${LOCAL_INBOX_DIR}/ の
 <番号>-<名前>.md を Issue として取り込み（ラベルは見ない）、ベースは手元のいまのブランチ、合格したコミットは
 手元のブランチに残して push せず、PR の本文と人に回すコメントを ${LOCAL_OUTBOX_DIR}/<番号>.md に書く。
@@ -450,6 +465,8 @@ type Picked = {
   readonly incidentFields: IncidentFields | null;
   /** 権限を確かめた書き手（監査ログ。decisions.md「M7 #228」） */
   readonly writers: IssueWriters;
+  /** 依存の脆弱性の対応の Issue（ラベル okloom:deps）なら、取り込むときに読み直したアラート（#298）。ほかは null */
+  readonly vulnerability: VulnerabilityRecord | null;
 };
 
 /**
@@ -462,6 +479,7 @@ type Picked = {
 function pickIssues(
   forge: Forge,
   config: OkloomConfig,
+  projectDir: string,
   output: Output,
   choose: (picked: Picked) => StrategyRecord,
 ): Chosen[] {
@@ -473,7 +491,7 @@ function pickIssues(
   const permissions = new Map<string, Permission>();
   const chosen: Chosen[] = [];
   for (const listed of candidates) {
-    const picked = admitIssue(forge, config.incident, listed, permissions, output);
+    const picked = admitIssue(forge, config.incident, projectDir, listed, permissions, output);
     if (picked === undefined) continue;
     const strategy = choose(picked);
     if (chosen.length > 0 && strategy.parallelAllowed !== true) {
@@ -497,6 +515,7 @@ function pickIssues(
 function admitIssue(
   forge: Forge,
   incident: IncidentSettings | null,
+  projectDir: string,
   listed: Issue,
   permissions: Map<string, Permission>,
   output: Output,
@@ -525,6 +544,37 @@ function admitIssue(
     return undefined;
   }
   const issue: Issue = { ...listed, title: content.title, body: content.body, url: content.url };
+  // 依存の脆弱性の対応の Issue（#298）。本文ではなく、いまのアラートを読み直してゴール・理由・完了条件を決定論で組む
+  if (issue.labels.includes(LABEL_DEPS)) {
+    const admitted = admitAlert({ forge, body: issue.body, projectDir });
+    if (admitted.kind === "closed") {
+      const alertNumber = alertNumberOf(issue.body) ?? 0;
+      forge.comment(issue.number, closedAlertComment(alertNumber, admitted.state));
+      forge.closeIssue(issue.number);
+      output.stdout(
+        `Issue #${issue.number} の Dependabot alert #${alertNumber} が ${admitted.state} になったので、取り込まずに閉じました\n`,
+      );
+      return undefined;
+    }
+    if (admitted.kind === "human") {
+      forge.comment(
+        issue.number,
+        `Okloom はこの Issue を取り込まず、人に回します（\`${LABEL_NEEDS_HUMAN}\`）。\n\n理由: ${admitted.reason}\n`,
+      );
+      forge.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN] });
+      output.stdout(`Issue #${issue.number} を取り込まず、人に回しました（${admitted.reason}）\n`);
+      return undefined;
+    }
+    return {
+      issue,
+      sections: vulnerabilitySections(admitted.alert),
+      digest: issueDigest(content),
+      incident: null,
+      incidentFields: null,
+      writers: writersOf(content),
+      vulnerability: vulnerabilityRecordOf(admitted.alert),
+    };
+  }
   // 障害の Issue（decisions.md「M6 #199」）。必須項目が足りなければ、作業役を起動せずに人に回す
   const incidentLabels = incidentLabelsOf(issue.labels, incident);
   if (incident !== null && incidentLabels.length > 0) {
@@ -544,6 +594,7 @@ function admitIssue(
       },
       incidentFields: answered.fields,
       writers: writersOf(content),
+      vulnerability: null,
     };
   }
   const parsed = parseIssueBody(issue.body);
@@ -562,6 +613,7 @@ function admitIssue(
     incident: null,
     incidentFields: null,
     writers: writersOf(content),
+    vulnerability: null,
   };
 }
 
@@ -663,6 +715,7 @@ function readIncidentAnswers(
 function pickRetryIssue(
   forge: Forge,
   config: OkloomConfig,
+  projectDir: string,
   target: RetryTarget,
   output: Output,
 ): Picked | undefined {
@@ -693,6 +746,7 @@ function pickRetryIssue(
   const admitted = admitIssue(
     forge,
     config.incident,
+    projectDir,
     { number, title: "", body: "", url: "", labels: labels.filter((l) => !stale.includes(l)) },
     new Map(),
     output,
@@ -830,9 +884,11 @@ async function executeRun(
   const { retry } = options;
   let chosen: Chosen[];
   if (retry === undefined) {
-    chosen = pickIssues(forge, config, output, choose);
+    // 依存の脆弱性の知らせ（#298）：取り込みの前に、Dependabot alert ごとの Issue を作る
+    syncVulnerabilityAlerts({ forge, config, projectDir, output });
+    chosen = pickIssues(forge, config, projectDir, output, choose);
   } else {
-    const picked = pickRetryIssue(forge, config, retry, output);
+    const picked = pickRetryIssue(forge, config, projectDir, retry, output);
     chosen = picked === undefined ? [] : [{ picked, strategy: choose(picked) }];
   }
   if (chosen.length === 0) {
@@ -1065,6 +1121,7 @@ async function runIssue(
     incident: picked.incident,
     investigation: null,
     stop: null,
+    vulnerability: picked.vulnerability,
   });
   // 時間は実行を始めたとき（run.json の startedAt）から数える（decisions.md M2 #55）
   const budget = new Budget(config.budget, Date.parse(log.record.startedAt));
@@ -2067,6 +2124,18 @@ export function judgePassed(input: {
     passedCommands: gate.commands.filter((run) => run.stage === "e2e" && run.exitCode === 0).length,
     evidenceFiles: gate.evidence.length,
   };
+  // 依存の脆弱性の対応（#298）：脆弱な版がなくなったかと上げ幅を、ベースと判定したコミットの lock ファイルで確かめる
+  const vulnerability = summary.vulnerability ?? null;
+  let vulnerabilityUpdate: VulnerabilityUpdate | null = null;
+  if (vulnerability !== null) {
+    vulnerabilityUpdate = checkVulnerabilityUpdateAt({
+      cwd: worktree,
+      vulnerability,
+      baseCommit: summary.base.commit,
+      headCommit: input.headCommit,
+    });
+    input.log.update({ vulnerability: { ...vulnerability, update: vulnerabilityUpdate } });
+  }
   const approval = judgeApproval({
     rules: input.config.approval,
     projectDir: input.projectDir,
@@ -2079,6 +2148,10 @@ export function judgePassed(input: {
     profile: input.config.profile,
     // 障害の重大度とセキュリティの事案（M6 #199）。取り込んだときのラベルで決める
     ...incidentApprovalInput(input.issueLabels, input.config.incident),
+    vulnerability:
+      vulnerability === null || vulnerabilityUpdate === null
+        ? null
+        : { record: vulnerability, update: vulnerabilityUpdate },
   });
   // hook が observe で止めなかったものは、この実行の hook の記録から読む
   const hooks = readRunRecords(dirname(input.runDir), [summary.runId]).runs[0];
@@ -2172,6 +2245,8 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     verification,
     baselineUpdate: context.baselineUpdate,
     incident: summary.incident,
+    // 承認判定で確かめた上げ幅を載せる（judgePassed が run.json に書いた後の記録）
+    vulnerability: log.record.vulnerability ?? null,
   });
   writeFileSync(join(runDir, PR_BODY_FILE), body);
 
@@ -2231,6 +2306,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       e2e,
       recordedBaseline: context.baselineUpdate?.recorded ?? null,
       judgedE2eTests: context.judgedE2eTests,
+      vulnerability: summary.vulnerability ?? null,
       trailers: formatVerificationTrailers(verification),
       env: context.env,
       forge,

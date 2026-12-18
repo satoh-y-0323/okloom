@@ -18,6 +18,7 @@ const baseRules: ApprovalRules = {
   maxChangedLines: 100,
   escalatePaths: [],
   escalateLabels: [],
+  vulnerabilityUpdates: null,
 };
 
 /** どの規則にも当たらない入力 */
@@ -198,6 +199,7 @@ test("当たった規則はすべて、決まった順に返す", () => {
       maxChangedLines: 1,
       escalatePaths: ["src/"],
       escalateLabels: ["x"],
+      vulnerabilityUpdates: null,
     },
     projectDir: "app",
     changes: [change("app/src/a.ts", 5), change("app/package.json"), change("docs/a.md")],
@@ -342,4 +344,66 @@ test("スマホの E2E で動かせず確かめていない OS があれば、�
     decision.hits.map((hit) => [hit.rule, hit.items]),
     [["mobile_platform_unverified", ["ios: iOS のシミュレーターは macOS でだけ動きます"]]],
   );
+});
+
+test("依存の脆弱性を直す更新は、approval.vulnerabilityUpdates の条件と lock ファイルの確かめに合えば依存の規則に当てない（#298）", () => {
+  const record = {
+    alert: 3,
+    ghsaId: "GHSA-2222-3333-4444",
+    cveId: null,
+    ecosystem: "npm",
+    package: "left-pad",
+    manifest: "app/package-lock.json",
+    severity: "high" as const,
+    relationship: "direct" as const,
+    scope: "runtime" as const,
+    vulnerableRange: "< 1.3.1",
+    patched: "1.3.1",
+    update: null,
+  };
+  const update = {
+    from: ["1.3.0"],
+    to: ["1.3.1"],
+    bump: "patch" as const,
+    fixed: true,
+    problems: [],
+  };
+  const rules: ApprovalRules = {
+    ...baseRules,
+    vulnerabilityUpdates: {
+      maxBump: "minor",
+      severities: ["low", "medium", "high", "critical"],
+      relationships: ["direct", "transitive"],
+      scopes: ["runtime", "development"],
+      dependencyFilesOnly: true,
+    },
+  };
+  const input: ApprovalInput = {
+    ...clean,
+    rules,
+    projectDir: "app",
+    changes: [change("app/package-lock.json", 3, 3)],
+    vulnerability: { record, update },
+  };
+  assert.deepEqual(rulesOf(input), []);
+  // 条件がなければ、依存の規則と脆弱性の規則の両方に当たる
+  assert.deepEqual(rulesOf({ ...input, rules: baseRules }), [
+    "dependency_files",
+    "vulnerability_update",
+  ]);
+  // 脆弱な版が残っていれば、条件があっても人に回す
+  const remaining = judgeApproval({
+    ...input,
+    vulnerability: {
+      record,
+      update: { ...update, fixed: false, bump: null, problems: ["残っています"] },
+    },
+  });
+  assert.deepEqual(
+    remaining.hits.map((h) => h.rule),
+    ["dependency_files", "vulnerability_update"],
+  );
+  assert.ok(remaining.hits[1]?.items.includes("残っています"));
+  // 依存の脆弱性の対応でなければ、いままでどおり依存の規則に当たる
+  assert.deepEqual(rulesOf({ ...input, vulnerability: null }), ["dependency_files"]);
 });

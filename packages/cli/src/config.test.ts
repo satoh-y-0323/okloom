@@ -76,6 +76,7 @@ test("最小の設定に既定値を埋める", () => {
     investigation: null,
     production: { deny: [] },
     packs: [],
+    vulnerabilityAlerts: { enabled: false },
   });
 });
 
@@ -177,7 +178,58 @@ test("エスカレーション規則（approval）を読む。パスとラベル
     maxChangedLines: 300,
     escalatePaths: ["CLAUDE.md", "src/db/"],
     escalateLabels: [],
+    vulnerabilityUpdates: null,
   });
+});
+
+test("依存の脆弱性を直す更新の自動マージの条件（approval.vulnerabilityUpdates）を読む。省いた項目は既定値（#298）", () => {
+  const result = validateConfig({
+    ...minimal,
+    vulnerabilityAlerts: { enabled: true },
+    approval: {
+      maxChangedFiles: 10,
+      maxChangedLines: 300,
+      vulnerabilityUpdates: { maxBump: "patch", severities: ["critical", "high"] },
+    },
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.config.vulnerabilityAlerts, { enabled: true });
+  assert.deepEqual(result.config.approval?.vulnerabilityUpdates, {
+    maxBump: "patch",
+    severities: ["high", "critical"],
+    relationships: ["direct", "transitive"],
+    scopes: ["runtime", "development"],
+    dependencyFilesOnly: true,
+  });
+  const defaults = validateConfig({
+    ...minimal,
+    approval: { maxChangedFiles: 1, maxChangedLines: 1, vulnerabilityUpdates: {} },
+  });
+  assert.ok(defaults.ok);
+  assert.equal(defaults.config.approval?.vulnerabilityUpdates?.maxBump, "minor");
+  assert.deepEqual(defaults.config.vulnerabilityAlerts, { enabled: false });
+  const problems = problemsOf({
+    ...minimal,
+    vulnerabilityAlerts: { enabled: "yes", labels: [] },
+    approval: {
+      maxChangedFiles: 1,
+      maxChangedLines: 1,
+      vulnerabilityUpdates: {
+        maxBump: "huge",
+        severities: ["urgent"],
+        relationships: [],
+        dependencyFilesOnly: 1,
+        ecosystems: ["npm"],
+      },
+    },
+  });
+  assert.match(problems, /vulnerabilityAlerts\.labels: 知らない項目です/);
+  assert.match(problems, /vulnerabilityAlerts\.enabled: true か false/);
+  assert.match(problems, /approval\.vulnerabilityUpdates\.ecosystems: 知らない項目です/);
+  assert.match(problems, /approval\.vulnerabilityUpdates\.maxBump: patch・minor・major のどれか/);
+  assert.match(problems, /approval\.vulnerabilityUpdates\.severities: .*知らない値: urgent/);
+  assert.match(problems, /approval\.vulnerabilityUpdates\.relationships/);
+  assert.match(problems, /approval\.vulnerabilityUpdates\.dependencyFilesOnly: true か false/);
 });
 
 test("approval の大きさの上限は必須で、不正な値と知らない項目は示す", () => {

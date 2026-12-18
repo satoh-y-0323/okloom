@@ -175,6 +175,7 @@ test("安全に関わる項目は、下の層で緩められない", () => {
     maxChangedLines: 100,
     escalatePaths: ["billing/"],
     escalateLabels: ["sales", "p-label"],
+    vulnerabilityUpdates: null,
   });
   assert.equal(config.modes.preToolUseHook, "enforce");
   assert.equal(config.modes.check, "observe", "パックが書かないモードはプロジェクトが決める");

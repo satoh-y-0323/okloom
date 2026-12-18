@@ -19,6 +19,8 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CI_VERDICTS, type CiExpectation } from "./ci-expectation.ts";
 import {
+  DEPENDENCY_RELATIONSHIPS,
+  DEPENDENCY_SCOPES,
   EFFORTS,
   INCIDENT_SEVERITIES,
   type IncidentSeverity,
@@ -27,7 +29,9 @@ import {
   MODES,
   type Mode,
   type ModeTarget,
+  VERSION_BUMPS,
   type VerificationModes,
+  VULNERABILITY_SEVERITIES,
 } from "./config.ts";
 import { INCIDENT_FIELD_IDS, type IncidentFields } from "./incident.ts";
 import { INVESTIGATION_STATUSES, type InvestigationRecord } from "./investigation.ts";
@@ -48,6 +52,7 @@ import {
   type StrategySignals,
 } from "./strategy.ts";
 import { INSPECTION_STATUSES, type InspectionResult } from "./trace-inspection.ts";
+import type { VulnerabilityRecord, VulnerabilityUpdate } from "./vulnerability.ts";
 
 /** run.json の版。形を変えたら上げ、decisions.md に書く */
 export const RUN_RECORD_VERSION = 3;
@@ -468,6 +473,11 @@ export type RunRecord = {
    * パックを重ねない実行は空、この項目を足す前の記録は省略（読むときは、無ければ空とみなす）
    */
   readonly packs?: readonly PackRecord[];
+  /**
+   * 依存の脆弱性の対応の実行（vulnerability.ts。#298 で足した項目）なら、Dependabot alert の印と、合格したコミットで
+   * 確かめた上げ幅。ほかの実行は null、この項目を足す前の記録は省略（読むときは、無ければ null とみなす）
+   */
+  readonly vulnerability?: VulnerabilityRecord | null;
 };
 
 /** run.json に残す組織パック（M7 #237） */
@@ -1046,6 +1056,40 @@ function budgetOf(value: unknown, path: string): BudgetRecord {
   };
 }
 
+function vulnerabilityOf(value: unknown, path: string): VulnerabilityRecord {
+  const o = objectAt(value, path);
+  const nullableOneOf = <T extends string>(key: string, values: readonly T[]): T | null =>
+    o[key] === null || o[key] === undefined ? null : oneOf(o, key, path, values);
+  return {
+    alert: numberAt(o, "alert", path),
+    ghsaId: stringAt(o, "ghsaId", path),
+    cveId: nullableStringAt(o, "cveId", path),
+    ecosystem: stringAt(o, "ecosystem", path),
+    package: stringAt(o, "package", path),
+    manifest: stringAt(o, "manifest", path),
+    severity: oneOf(o, "severity", path, VULNERABILITY_SEVERITIES),
+    relationship: nullableOneOf("relationship", DEPENDENCY_RELATIONSHIPS),
+    scope: nullableOneOf("scope", DEPENDENCY_SCOPES),
+    vulnerableRange: stringAt(o, "vulnerableRange", path),
+    patched: stringAt(o, "patched", path),
+    update:
+      o.update === null || o.update === undefined
+        ? null
+        : vulnerabilityUpdateOf(o.update, `${path}.update`),
+  };
+}
+
+function vulnerabilityUpdateOf(value: unknown, path: string): VulnerabilityUpdate {
+  const o = objectAt(value, path);
+  return {
+    from: stringsAt(o, "from", path),
+    to: stringsAt(o, "to", path),
+    bump: o.bump === null ? null : oneOf(o, "bump", path, [...VERSION_BUMPS, "removed"] as const),
+    fixed: booleanAt(o, "fixed", path),
+    problems: stringsAt(o, "problems", path),
+  };
+}
+
 function incidentOf(value: unknown, path: string): IncidentRecord {
   const o = objectAt(value, path);
   const labels = stringsAt(o, "labels", path);
@@ -1284,6 +1328,14 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         ? {}
         : {
             packs: arrayAt(r, "packs", p).map((pack, i) => packRecordOf(pack, `${p}.packs[${i}]`)),
+          }),
+      ...(r.vulnerability === undefined
+        ? {}
+        : {
+            vulnerability:
+              r.vulnerability === null
+                ? null
+                : vulnerabilityOf(r.vulnerability, `${p}.vulnerability`),
           }),
     };
     if (

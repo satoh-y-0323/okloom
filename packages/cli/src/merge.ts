@@ -59,6 +59,7 @@ import type {
 } from "./records.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
+import { checkVulnerabilityUpdateAt, type VulnerabilityRecord } from "./vulnerability.ts";
 
 const REMOTE = "origin";
 /** マージの順番の印。git の共通ディレクトリの下の okloom/ に置く */
@@ -458,6 +459,11 @@ export type AutoMergeOptions = {
    */
   readonly judgedE2eTests: readonly JudgedE2eTest[];
   /**
+   * 依存の脆弱性の対応（#298）なら、アラートの印（run.json の vulnerability）。マージの直前の承認判定で、最新のベースと
+   * マージするコミットの lock ファイルを確かめ直す。ほかの実行は null か省略
+   */
+  readonly vulnerability?: VulnerabilityRecord | null;
+  /**
    * 検証の記録のトレーラー（verification.ts の formatVerificationTrailers。`Okloom-Run` を含む）。
    * squash でできるコミットの本文に書く
    */
@@ -692,6 +698,19 @@ async function mergeRounds(
         profile: config.profile,
         // 障害の重大度とセキュリティの事案は、いまのラベルで決め直す（M6 #199）
         ...incidentApprovalInput(labels, config.incident),
+        // 依存の脆弱性の対応（#298）は、最新のベースとマージするコミットの lock ファイルで確かめ直す
+        vulnerability:
+          options.vulnerability === undefined || options.vulnerability === null
+            ? null
+            : {
+                record: options.vulnerability,
+                update: checkVulnerabilityUpdateAt({
+                  cwd: worktree,
+                  vulnerability: options.vulnerability,
+                  baseCommit: base,
+                  headCommit: commit,
+                }),
+              },
       });
       if (!approval.autoMerge) {
         record({ base, commit, gate: gateSummary, approval, outcome: "escalated" });
