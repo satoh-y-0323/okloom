@@ -32,6 +32,7 @@ import { isProcessAlive, PROCESS_FILE } from "./liveness.ts";
 import { evalRunsDirOf, evalsDirOf, readRunRecords, runsDirOf } from "./records.ts";
 import { type CliRun, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
+import { killForTest, processLog, readPidFile } from "./testing/process-log.ts";
 import { waitUntil } from "./testing/wait.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
@@ -762,11 +763,17 @@ test("clean：動いている採点の worktree は残し、途中で止まっ�
       OKLOOM_FAKE_CLAUDE_SCRIPT: join(workDir, "clean-stopped", "claude-script.json"),
     },
   });
+  // 止めた・片付けたものを同期で書き残す。途中でテストのプロセスが終わっても最後の行まで残る（Issue #287）
+  const log = processLog(import.meta.url);
+  log.write("test_start", { test: "clean", evalPid: child.pid });
   const exited = new Promise((resolve) => child.once("exit", resolve));
   let workerPid = 0;
   try {
-    await waitUntil("作業役の起動", () => existsSync(pidFile));
-    workerPid = Number(readFileSync(pidFile, "utf8"));
+    // 作られた直後の空のファイルを読むと PID が 0 になり、0 を止めると自分（Windows）か
+    // プロセスグループ（Linux・macOS）を止める。正の整数が書き終わるまで待つ（Issue #287）
+    await waitUntil("作業役の起動", () => readPidFile(pidFile) !== null);
+    workerPid = readPidFile(pidFile) ?? 0;
+    log.write("worker_pid", { pid: workerPid });
     const evalId = readdirNames(evalsDir).find((id) => !before.has(id));
     assert.ok(evalId !== undefined, "採点の置き場所ができていません");
     const evalDir = join(evalsDir, evalId);
@@ -777,11 +784,20 @@ test("clean：動いている採点の worktree は残し、途中で止まっ�
     const { worktree, branch } = loaded.run;
     assert.ok(existsSync(worktree));
 
-    const clean = (...args: string[]): CliRun =>
-      runCli(["clean", ...args], {
+    const clean = (...args: string[]): CliRun => {
+      log.write("clean_start", { args });
+      const result = runCli(["clean", ...args], {
         cwd: repo,
         env: { ...baseEnv, OKLOOM_HOME: home },
       });
+      log.write("clean_end", {
+        args,
+        status: result.status,
+        stdout: result.stdout,
+        stderr: result.stderr,
+      });
+      return result;
+    };
     // 動いている間は残す
     const running = clean();
     assert.equal(running.status, 0, running.detail);
@@ -796,7 +812,8 @@ test("clean：動いている採点の worktree は残し、途中で止まっ�
     assert.notEqual(git(["branch", "--list", branch], repo), "");
 
     // 採点と作業役のプロセスを殺す（PC の再起動と同じく、採点は片付けずに止まる）
-    process.kill(workerPid, "SIGKILL");
+    killForTest(workerPid, "作業役（偽の claude）", log);
+    log.write("kill_child", { pid: child.pid, why: "採点（okloom eval）" });
     child.kill("SIGKILL");
     await exited;
     await waitUntil("作業役の終わり", () => !isProcessAlive(workerPid));
@@ -833,8 +850,14 @@ test("clean：動いている採点の worktree は残し、途中で止まっ�
     assert.equal(nothing.status, 0, nothing.detail);
     assert.match(nothing.stdout, /片付けるものはありません/, nothing.detail);
   } finally {
-    if (workerPid > 0 && isProcessAlive(workerPid)) process.kill(workerPid, "SIGKILL");
-    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (workerPid > 0 && isProcessAlive(workerPid)) {
+      killForTest(workerPid, "後片付け：作業役（偽の claude）", log);
+    }
+    if (child.exitCode === null && child.signalCode === null) {
+      log.write("kill_child", { pid: child.pid, why: "後片付け：採点（okloom eval）" });
+      child.kill("SIGKILL");
+    }
+    log.write("test_end", { test: "clean" });
   }
 });
 

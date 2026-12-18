@@ -322,6 +322,11 @@ export type MergeRoundRecord = {
    * 進まなかった巡と、この項目を足す前の記録は null
    */
   readonly ci: CiExpectation | null;
+  /**
+   * outcome が error の巡で、失敗した操作と元のエラーの文（git・gh のコマンド・終了コード・エラー出力の要点）。
+   * ほかの巡と、この項目を足す前の記録は null（decisions.md「M7 #286」）
+   */
+  readonly error: string | null;
 };
 
 export type MergeRecord = {
@@ -1165,6 +1170,7 @@ function mergeOf(value: unknown, path: string): MergeRecord {
         approval: r.approval === null ? null : approvalOf(r.approval, `${rp}.approval`),
         outcome: oneOf(r, "outcome", rp, MERGE_ROUND_OUTCOMES),
         ci: r.ci === undefined || r.ci === null ? null : ciExpectationOf(r.ci, `${rp}.ci`),
+        error: r.error === undefined ? null : nullableStringAt(r, "error", rp),
       };
     }),
     mergeCommit: nullableStringAt(m, "mergeCommit", path),
