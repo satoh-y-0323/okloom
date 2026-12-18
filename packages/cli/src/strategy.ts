@@ -10,7 +10,8 @@
  * ルール（docs/decisions.md「M5 #167」）：
  * - 大きい（完了条件が LARGE_CRITERIA 個以上か、本文が LARGE_BODY_CHARS 文字以上。障害の Issue は、本文のうち
  *   「起きたこと」と「期待した動き」だけを数える。docs/decisions.md「M6 #213」）・リスクがある（設定の
- *   approval.escalateLabels か、人に回した印のラベルが付いている）・過去に詰まった（同じ Issue の前の実行が
+ *   approval.escalateLabels か、人に回した印のラベルか、人が自動マージをさせない合図の okloom:no-auto-merge（#288）が
+ *   付いている）・過去に詰まった（同じ Issue の前の実行が
  *   不合格の上限で人に回った、または最近の実行のうち 2 回以上の試行が要った割合が HISTORY_RETRY_RATIO 以上）の
  *   どれかに当たれば、作業役と評価役の effort を high にする。ただし最近の 1 件あたりの平均費用が予算の上限の
  *   半分を超えていれば上げない。どれにも当たらなければ claude の既定（`--effort` を渡さない）
@@ -27,7 +28,7 @@ import {
   type EffortRole,
   type OkloomConfig,
 } from "./config.ts";
-import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
+import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LABEL_NO_AUTO_MERGE } from "./forge.ts";
 import type { RunRecord } from "./records.ts";
 
 /** 構成。single：Issue を 1 つずつ進める。parallel：ほかの Issue と 1 回の okloom run の中で同時に進めた（M5 #168） */
@@ -67,6 +68,8 @@ export const HISTORY_RETRY_RATIO = 0.3;
 export const RAISED_EFFORT: Effort = "high";
 /** 付いていたら、前に人に回ったとみなす Okloom のラベル */
 export const ESCALATED_LABELS: readonly string[] = [LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW];
+/** 人が付けると、リスクがあるとみなす Okloom のラベル（自動マージをさせない合図。#288） */
+export const CAUTION_LABELS: readonly string[] = [LABEL_NO_AUTO_MERGE];
 
 /** 過去の実行記録の集計（summarizeHistory）。okloom eval では使わない（null） */
 export type HistorySummary = {
@@ -220,7 +223,11 @@ export function chooseStrategy(input: StrategyInput): StrategyRecord {
       ? `本文 ${chars} 文字`
       : `障害の報告の起きたことと期待した動き ${chars} 文字`;
   const large = criteria >= LARGE_CRITERIA || chars >= LARGE_BODY_CHARS;
-  const riskSources = [...(config.approval?.escalateLabels ?? []), ...ESCALATED_LABELS];
+  const riskSources = [
+    ...(config.approval?.escalateLabels ?? []),
+    ...ESCALATED_LABELS,
+    ...CAUTION_LABELS,
+  ];
   const riskLabels = issue.labels.filter((label) => riskSources.includes(label));
   const retryRatio =
     history === null || history.runs === 0 ? 0 : history.retriedRuns / history.runs;

@@ -331,6 +331,51 @@ test("2 回目で合格：①の落ちた理由を渡して同じ worktree で�
   assert.ok(s.state().labels.some((label) => label.name === "okloom:needs-review"));
 });
 
+test("Issue に okloom:no-auto-merge が付いていれば、合格しても自動マージせず okloom:needs-review の PR にし、effort を上げて並列しない（#288）", () => {
+  const s = scenario(
+    "no-auto-merge",
+    [
+      issueOf(9, "value を ok にする（レビューしたい）", [
+        "okloom",
+        "example:app",
+        "okloom:no-auto-merge",
+      ]),
+    ],
+    [worker("ok", ["Issue #9"]), evaluator(true)],
+  );
+  // --no-merge を付けない。ラベルがなければ自動マージに進む変更でも、マージしない
+  const result = s.run();
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /承認判定：人に回す（no_auto_merge_label）/, result.detail);
+
+  // 戦略セレクタ：リスクがあるとみなし、作業役と評価役の effort を high にして、並列しない
+  const [workerCall, evaluatorCall] = s.calls();
+  assert.ok(workerCall && evaluatorCall);
+  assert.equal(argOf(workerCall, "--effort"), "high");
+  assert.equal(argOf(evaluatorCall, "--effort"), "high");
+  const summary = JSON.parse(readFileSync(join(runDirOf(result.stdout), "run.json"), "utf8"));
+  assert.equal(summary.strategy.parallelAllowed, false);
+  assert.deepEqual(summary.strategy.signals.riskLabels, ["okloom:no-auto-merge"]);
+  assert.match(summary.strategy.reason, /リスクがある（ラベル okloom:no-auto-merge）/);
+
+  // 承認判定：規則に関係なく人に回し、理由を PR と実行記録に残す。マージはしない
+  assert.equal(summary.status, "pr_created");
+  assert.equal(summary.approval.autoMerge, false);
+  assert.deepEqual(
+    summary.approval.hits.map((hit: { rule: string }) => hit.rule),
+    ["no_auto_merge_label"],
+  );
+  assert.equal(summary.merge, null);
+  const [pr] = s.state().pullRequests ?? [];
+  assert.ok(pr);
+  assert.deepEqual(pr.labels, ["okloom:needs-review"]);
+  assert.notEqual(pr.state, "MERGED");
+  assert.match(pr.body, /- `no_auto_merge_label`：Issue に okloom:no-auto-merge が付いているので/);
+  // 人が付けたラベルは Okloom が外さない。Okloom が使うラベルとして作る
+  assert.deepEqual(s.issue(9)?.labels, ["okloom", "example:app", "okloom:no-auto-merge"]);
+  assert.ok(s.state().labels.some((label) => label.name === "okloom:no-auto-merge"));
+});
+
 test("3 回不合格：①・③・② の理由を順に渡し、上限で Issue にラベルとまとめのコメントを付けて止まる", () => {
   const s = scenario(
     "three-failures",

@@ -188,8 +188,17 @@ Issues that may run at the same time (not large and not risky) run in parallel, 
 | `okloom:waiting-info` | Issue | An incident Issue waiting for answers to missing fields | Answer under the headings in the comment |
 | `okloom:quarantined` | Issue | Failed repeatedly because of the environment, so it is no longer picked up | Fix the environment, then remove the label (6.1) |
 | `okloom:stop` | Issue | Emergency stop signal | Remove it to resume (4.1) |
+| `okloom:no-auto-merge` | Issue | Do not auto-merge even if it passes; hand the PR to a person | Add it to Issues you want to review yourself |
+| `okloom:deps` | Issue | A dependency vulnerability Issue Okloom created from a Dependabot alert (3.6) | Nothing (one without a fixed version also gets `okloom:needs-human`) |
 
-To stop the auto-merge of a PR that passed, add `okloom:needs-review` to it.
+To stop auto-merge, do one of the following.
+
+- **You want to review this Issue yourself, before it is picked up**: add `okloom:no-auto-merge` to the Issue. Okloom picks it up and works on it, but even if it passes verification it does not auto-merge; it hands the PR to a person with `okloom:needs-review` and the reason (the approval rule `no_auto_merge_label`). This works even with no `approval` in the settings. Okloom treats the Issue as one to handle with care: it sets the worker's and evaluator's effort to high and does not run it in parallel with other Issues
+- **You want to stop it after it passed**: add `okloom:needs-review` to the PR
+
+Trial mode (`--local`) has no way to put labels on an Issue and never auto-merges, so neither is needed there.
+
+Adding `okloom:needs-review` to an Issue does not stop auto-merge (it is the label Okloom uses to notify people, so the approval decision looks at it only when it is listed in `approval.escalateLabels` in the settings). Add `okloom:no-auto-merge` to the Issue instead.
 
 ### 3.4 When an Issue is handed to a person
 
@@ -214,6 +223,47 @@ Okloom counts the cost and time per Issue across attempts. When a limit is reach
 ```
 
 The defaults are $5 and 60 minutes. The cost is the sum of the costs claude reports; the time is the wall-clock time from picking up the Issue to opening the PR (including the verification gate). `okloom metrics` shows what was spent (5.3).
+
+### 3.6 Dependency vulnerabilities
+
+When a known vulnerability is found in your app's dependencies, Okloom can take it from updating to the fixed version through verification and merge. For now it handles only GitHub's Dependabot alerts and npm (`package-lock.json`). On GitLab and in trial mode it only skips the intake and says why.
+
+1. Enable Dependabot alerts in the repository settings. For a private repository, give the gh token permission to read the alerts (`gh auth refresh -s security_events`)
+2. Turn on the intake in `.okloom/config.json`:
+
+```json
+{
+  "vulnerabilityAlerts": { "enabled": true }
+}
+```
+
+Before picking up Issues, `okloom run` reads the open alerts and creates one Issue per alert (labels: the `issueLabels` of the config and `okloom:deps`). The body holds only the package, the vulnerable version range, the fixed version, the severity and the advisory IDs and links; the advisory's description is left out and never given to the worker. The worker only updates the version and fixes what the update breaks; after that the Issue goes through the same verification gate and evaluator as any other. The emergency stop and the budget work the same way too.
+
+- An alert with no fixed version yet becomes an Issue with `okloom:needs-human`. When a fixed version is out, remove the label and Okloom picks it up with the alert as it is then
+- Alerts for ecosystems other than npm, and for manifests outside the project directory, are skipped with the reason
+- When an alert is fixed or closed, Okloom closes its Issue
+
+A PR that changes dependency definition files is normally handed to a person. Write the conditions under which an update that fixes a vulnerability may be auto-merged in `approval.vulnerabilityUpdates` (without it, the PR goes to a person):
+
+```json
+{
+  "approval": {
+    "maxChangedFiles": 10,
+    "maxChangedLines": 400,
+    "vulnerabilityUpdates": { "maxBump": "minor" }
+  }
+}
+```
+
+| Key | Meaning | Default |
+|---|---|---|
+| `maxBump` | How far the version may move (`patch`, `minor`, `major`). A minor change in 0.x and a patch change in 0.0.x count as `major` | `minor` |
+| `severities` | Severities that may be auto-merged (`low`, `medium`, `high`, `critical`) | all |
+| `relationships` | A direct dependency (`direct`) or a transitive one (`transitive`) | both |
+| `scopes` | For production (`runtime`) or for development (`development`) | both |
+| `dependencyFilesOnly` | Hand the PR to a person if the worker changed files other than dependency definition files | `true` |
+
+Even when the conditions match, the PR goes to a person if the passed commit's `package-lock.json` still has a version inside the vulnerable range, or if dependency definition files other than the `package.json` and `package-lock.json` next to the alert's manifest changed. The other rules, such as the limit on changed files, still apply. `approval.vulnerabilityUpdates` cannot be set in an organization pack; only the project's config decides it.
 
 ## 4. Stopping and rolling back
 
@@ -287,7 +337,7 @@ okloom metrics
 okloom metrics --since 2026-12-01 --json
 ```
 
-Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, and the time from a PR to a decision (merge or close). In the per-Issue table a GitHub PR is written `#<number>` and a GitLab MR `!<number>`. A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
+Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, and the time from a PR to a decision (merge or close). If there are dependency vulnerability Issues (3.6), it also shows their outcomes and what was updated from which version to which. In the per-Issue table a GitHub PR is written `#<number>` and a GitLab MR `!<number>`. A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
 
 Runs from trial mode are counted too. A local PR (a branch) is waiting for a decision while the branch exists, merged by a person once you take it in with `git merge`, and closed by a person once you delete it with `git branch -D`. The time of a merge or close is when Okloom first sees it. A PR whose history cannot be read is reported with the reason and counted as "PR history unreadable".
 

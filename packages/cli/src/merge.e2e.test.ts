@@ -253,6 +253,25 @@ const issueOf = (number: number, label = "example:app"): FakeGhIssue => ({
 });
 
 /** この clone の実行記録のうち、Issue の番号のもの */
+/**
+ * 自動マージの結末が期待と違ったときの失敗の文。実行記録の merge（失敗した巡の error を含む）、PR のコメント、
+ * CLI の出力と偽の gh・claude の呼び出し（result.detail）を載せる（M7 #286）
+ */
+function describeMerge(
+  f: Fixture,
+  merge: NonNullable<LoadedRun["run"]["merge"]>,
+  results: readonly CliRun[],
+): string {
+  const comments = (f.state().pullRequests ?? []).flatMap((pr) =>
+    (pr.comments ?? []).map((body) => `--- PR #${pr.number} のコメント ---\n${body}`),
+  );
+  return [
+    `--- merge ---\n${JSON.stringify(merge, null, 2)}`,
+    ...comments,
+    ...results.map((result) => result.detail),
+  ].join("\n");
+}
+
 function runOf(f: Fixture, issue: number): LoadedRun["run"] {
   const { runs, skipped } = readRunRecords(runsDirOf(f.user));
   assert.deepEqual(skipped, []);
@@ -356,6 +375,7 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
       approval: { autoMerge: true, hits: [], changedFiles: 1, changedLines: 2 },
       outcome: "merged",
       ci: undefined,
+      error: null,
     },
   );
   assert.equal(merge.afterMerge?.commit, main);
@@ -794,7 +814,7 @@ test("同時に動く 2 つの okloom run（別のプロジェクト）は、マ
   const runs = [runOf(f, 8), runOf(f, 9)].map((run) => {
     const merge = run.merge;
     assert.ok(merge);
-    assert.equal(merge.status, "merged", JSON.stringify(merge));
+    assert.equal(merge.status, "merged", describeMerge(f, merge, results));
     return {
       acquired: Date.parse(merge.startedAt) + merge.lockWaitMs,
       finished: Date.parse(merge.finishedAt),
@@ -812,4 +832,41 @@ test("同時に動く 2 つの okloom run（別のプロジェクト）は、マ
   assert.equal(git(["show", `${main}:app2/src/value.txt`], f.remote), "ok");
   assert.equal(later.merge.mergeCommit, main);
   assert.equal(git(["rev-parse", `${main}^`], f.remote), earlier.merge.mergeCommit);
+});
+
+test("自動マージの途中の失敗：失敗した操作と元のエラーの文を、実行記録・PR のコメント・標準エラーに残して人に回す（M7 #286）", () => {
+  const f = fixture("merge-error");
+  const stderr =
+    "GraphQL: Base branch was modified. Review and try the merge again. (mergePullRequest)";
+  f.gh([issueOf(11)], [], { failOnce: [{ args: ["pr", "merge"], stderr, exitCode: 1 }] });
+  const result = runSync(f, "app", [worker("ok"), evaluator]);
+  assert.equal(result.status, 0, result.detail);
+  // 失敗した操作（コマンド）・終了コード・エラー出力
+  const expected =
+    /gh pr merge \S+ .*が失敗しました（終了コード 1）: GraphQL: Base branch was modified/;
+  assert.match(
+    result.stderr,
+    new RegExp(`自動マージの途中で失敗しました: ${expected.source}`),
+    result.detail,
+  );
+
+  const merge = runOf(f, 11).merge;
+  assert.ok(merge, result.detail);
+  assert.equal(merge.status, "needs_review", describeMerge(f, merge, [result]));
+  assert.equal(merge.reason, "自動マージの途中で失敗しました");
+  const last = merge.rounds.at(-1);
+  assert.equal(last?.outcome, "error");
+  assert.match(last?.error ?? "", expected, describeMerge(f, merge, [result]));
+  assert.deepEqual(
+    merge.rounds.filter((r) => r.outcome !== "error").map((r) => r.error),
+    merge.rounds.slice(0, -1).map(() => null),
+  );
+
+  const [pr] = f.state().pullRequests ?? [];
+  assert.equal(pr?.state ?? "OPEN", "OPEN");
+  assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
+  assert.match(pr?.comments?.at(-1) ?? "", expected);
+
+  // 同時に動く 2 つの okloom run のテストが落ちたときの失敗の文にも出る
+  assert.match(describeMerge(f, merge, [result]), expected);
 });

@@ -29,6 +29,11 @@
  *   gh api repos/<o>/<r>/security-advisories/<GHSA ID>
  *     （状態の advisories から ghsa_id の合うものを、本物の REST API と同じ形のまま返す。一時的な非公開フォークは
  *       本物と同じくアドバイザリーの private_fork に書く。無ければ本物と同じく HTTP 404）
+ *   gh api --paginate repos/<o>/<r>/dependabot/alerts?state=open&per_page=100 --jq .[]
+ *     （状態の dependabotAlerts のうち state が open のものを、本物の --jq .[] と同じく 1 件 1 行で返す）
+ *   gh api repos/<o>/<r>/dependabot/alerts/<番号>
+ *     （状態の dependabotAlerts から番号の合うものを返す。無ければ HTTP 404。dependabotUnreadable なら どちらも HTTP 403）
+ *   gh issue list --state all --limit <n> --label <l>... --json number,state,body
  *   gh api repos/<o>/<r>
  *     （状態の repositories から full_name の合うものを返す（一時的な非公開フォークの clone_url・default_branch・
  *       private）。無ければ本物と同じく HTTP 404）
@@ -62,6 +67,8 @@
  *
  * 状態の issueEdits で、ほかの人が Issue の題名や本文、replies のコメントを書き換えたり消したりしたことにできる
  * （取り込んだ後の書き換えの試験）。addLabels で、ほかの人が Issue にラベルを付けたことにもできる（緊急停止の試験）。
+ * 状態の failOnce で、引数が決まった並びで始まる次の呼び出しを、決まったエラー出力と終了コードで 1 回だけ失敗させる
+ * （自動マージの途中の失敗の試験）。
  *
  * origin は手元の bare リポジトリ（パス）であること。状態の読み書きは、同時に動く複数のランナーから
  * 呼ばれても壊れないよう、状態の隣の <状態>.lock で 1 つずつにする。
@@ -237,6 +244,11 @@ export type FakeGhState = {
    */
   raceBeforeMerge?: string;
   /**
+   * 引数がこの並び（args）で始まる次の gh の呼び出しを、決まったエラー出力（stderr）と終了コード（exitCode）で
+   * 1 回だけ失敗させる（自動マージの途中の失敗の再現。M7 #286）。使ったら消す
+   */
+  failOnce?: Array<{ args: string[]; stderr: string; exitCode: number }>;
+  /**
    * リポジトリの既定のブランチ。無ければ main。PR の `Closes #<番号>` は、ここへのマージでだけ効く。
    * `gh repo view --json defaultBranchRef` もこれを返す
    */
@@ -256,7 +268,21 @@ export type FakeGhState = {
     default_branch: string;
     private: boolean;
   }>;
+  /**
+   * Dependabot alerts（本物の REST API の形。number・state・dependency・security_advisory・security_vulnerability・
+   * html_url）。gh api で読むだけで、偽の gh は書き換えない。dependabotUnreadable なら本物と同じく HTTP 403
+   */
+  dependabotAlerts?: Array<Record<string, unknown>>;
+  dependabotUnreadable?: boolean;
 };
+
+/** 本物と同じく、Dependabot alerts を読む権限がなければ HTTP 403 で終わる */
+function dependabotReadable(state: FakeGhState): void {
+  if (state.dependabotUnreadable !== true) return;
+  process.stdout.write(`{"message":"Resource not accessible by integration","status":"403"}`);
+  process.stderr.write("gh: Resource not accessible by integration (HTTP 403)\n");
+  process.exit(1);
+}
 
 function fail(message: string): never {
   process.stderr.write(`fake-gh: ${message}\n`);
@@ -412,7 +438,34 @@ function handleComments(state: FakeGhState, issue: FakeGhIssue): void {
 
 /** gh api（graphql と collaborators の権限だけ） */
 function handleApi(state: FakeGhState, args: readonly string[]): void {
+  if (args[0] === "--paginate") {
+    const [, endpoint, ...rest] = args;
+    const list = /^repos\/[^/]+\/[^/]+\/dependabot\/alerts\?state=open&per_page=100$/.exec(
+      endpoint ?? "",
+    );
+    if (list === null || rest.join(" ") !== "--jq .[]") {
+      fail(`対応していない gh api です: ${args.join(" ")}`);
+    }
+    dependabotReadable(state);
+    for (const alert of state.dependabotAlerts ?? []) {
+      if (alert.state === "open") process.stdout.write(`${JSON.stringify(alert)}\n`);
+    }
+    return;
+  }
   const [endpoint, ...rest] = args;
+  const dependabot = /^repos\/[^/]+\/[^/]+\/dependabot\/alerts\/(\d+)$/.exec(endpoint ?? "");
+  if (dependabot !== null) {
+    if (rest.length > 0) fail(`対応していない gh api です: ${args.join(" ")}`);
+    dependabotReadable(state);
+    const found = (state.dependabotAlerts ?? []).find((a) => String(a.number) === dependabot[1]);
+    if (found === undefined) {
+      process.stdout.write(`{"message":"Not Found","status":"404"}`);
+      process.stderr.write("gh: Not Found (HTTP 404)\n");
+      process.exit(1);
+    }
+    process.stdout.write(`${JSON.stringify(found)}\n`);
+    return;
+  }
   if (endpoint === "graphql") {
     const fields = new Map<string, string>();
     for (let i = 0; i < rest.length; i += 2) {
@@ -593,6 +646,16 @@ function handle(statePath: string): void {
   const args = process.argv.slice(2);
   appendFileSync(`${statePath}.calls.jsonl`, `${JSON.stringify({ args, cwd: process.cwd() })}\n`);
   const state = JSON.parse(readFileSync(statePath, "utf8")) as FakeGhState;
+  const failing = (state.failOnce ?? []).findIndex((f) =>
+    f.args.every((arg, i) => args[i] === arg),
+  );
+  if (failing >= 0) {
+    const [injected] = (state.failOnce ?? []).splice(failing, 1);
+    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+    process.stderr.write(`${injected?.stderr ?? ""}\n`);
+    process.exitCode = injected?.exitCode ?? 1;
+    return;
+  }
   const [group, command, ...rest] = args;
   if (group === "api") {
     handleApi(state, args.slice(1));
@@ -620,8 +683,11 @@ function handle(statePath: string): void {
     const wanted = named.get("--label") ?? [];
     const fields = (one("--json") ?? fail("--json がありません")).split(",");
     const limit = Number(one("--limit") ?? "30");
+    const listState = one("--state") ?? "open";
+    if (listState !== "open" && listState !== "all")
+      fail(`--state ${listState} には対応していません`);
     const found = state.issues
-      .filter((issue) => (issue.state ?? "OPEN") === "OPEN")
+      .filter((issue) => listState === "all" || (issue.state ?? "OPEN") === "OPEN")
       .filter((issue) => wanted.every((label) => issue.labels.includes(label)))
       .sort((a, b) => b.number - a.number)
       .slice(0, limit)
@@ -630,6 +696,7 @@ function handle(statePath: string): void {
           number: issue.number,
           title: issue.title,
           body: issue.body,
+          state: issue.state ?? "OPEN",
           url: `https://github.com/example/repo/issues/${issue.number}`,
           labels: issue.labels.map((name) => ({
             id: `L_${name}`,

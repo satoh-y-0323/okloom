@@ -7,9 +7,10 @@
  *
  * 次のどれかに当たったら人に回す。当たったものはすべて返す（最初の 1 つで止めない）。
  * - 規則に関係なく：E2E の証拠がない、検証の段か hook が enforce でない（M2 #59）、プロファイルが waterfall（M5 #166）、
- *   重大度が high の障害・セキュリティの事案のラベル（M6 #199）、
+ *   重大度が high の障害・セキュリティの事案のラベル（M6 #199）、Issue の okloom:no-auto-merge（#288）、
  *   設定に規則（approval）がない、プロジェクトの外を変えた、
- *   依存の定義ファイルを変えた、取り込んだ後に Issue の題名か本文が変わった（M2 #58）
+ *   依存の定義ファイルを変えた（依存の脆弱性を直す更新は、設定の approval.vulnerabilityUpdates の条件と lock ファイルの
+ *   確かめに合えば当たらない。#298）、取り込んだ後に Issue の題名か本文が変わった（M2 #58）
  * - 設定の規則：触ったら人に回すパス、ファイル数・行数の上限、Issue のラベル
  */
 import {
@@ -21,6 +22,12 @@ import {
   type ProcessProfile,
   type VerificationModes,
 } from "./config.ts";
+import { LABEL_NEEDS_REVIEW, LABEL_NO_AUTO_MERGE } from "./forge.ts";
+import {
+  type VulnerabilityRecord,
+  type VulnerabilityUpdate,
+  vulnerabilityUpdateProblems,
+} from "./vulnerability.ts";
 
 /** 依存の定義ファイル。変わっていれば人に回し、PR の「追加した依存」に挙げる */
 const DEPENDENCY_FILES =
@@ -47,12 +54,22 @@ export const APPROVAL_RULES = [
   "incident_high_severity",
   /** セキュリティの事案のラベル（設定の incident.securityLabels）が付いている。規則に関係なく人に回す（M6 #199） */
   "security_issue",
+  /**
+   * 人が Issue に okloom:no-auto-merge（forge.ts の LABEL_NO_AUTO_MERGE）を付けた。規則に関係なく、設定の approval が
+   * なくても人に回す（#288）
+   */
+  "no_auto_merge_label",
   /** 設定に approval がない。何も書かなければ、すべて人に回す */
   "not_configured",
   /** プロジェクトのディレクトリの外のファイルを変えた */
   "outside_project",
   /** 依存の定義ファイル（package.json・lock ファイルなど）を変えた */
   "dependency_files",
+  /**
+   * 依存の脆弱性を直す更新（#298）が、設定の approval.vulnerabilityUpdates の条件か lock ファイルの確かめに合わない
+   * （設定に条件がないときも当たる）
+   */
+  "vulnerability_update",
   /** 設定の approval.escalatePaths に当たるファイルを変えた */
   "escalate_path",
   /** 変わったファイルの数が approval.maxChangedFiles を超えた */
@@ -115,6 +132,14 @@ export type ApprovalInput = {
   } | null;
   /** Issue のラベルのうち、セキュリティの事案を示すもの（incident.ts の securityLabelsOf）。省略時は空 */
   readonly securityLabels?: readonly string[];
+  /**
+   * 依存の脆弱性の対応の実行（#298）なら、アラートの印と lock ファイルで確かめた結果（vulnerability.ts）。
+   * ほかの実行は null。省略時は null
+   */
+  readonly vulnerability?: {
+    readonly record: VulnerabilityRecord;
+    readonly update: VulnerabilityUpdate;
+  } | null;
 };
 
 /** 当たった規則 1 つと、その根拠 */
@@ -204,6 +229,13 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
       items: [...security],
     });
   }
+  if (input.issueLabels.includes(LABEL_NO_AUTO_MERGE)) {
+    hits.push({
+      rule: "no_auto_merge_label",
+      detail: `Issue に ${LABEL_NO_AUTO_MERGE} が付いているので、規則に関係なく自動マージせず、${LABEL_NEEDS_REVIEW} を付けて人に回します`,
+      items: [LABEL_NO_AUTO_MERGE],
+    });
+  }
   if (rules === null) {
     hits.push({
       rule: "not_configured",
@@ -221,12 +253,32 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
     });
   }
   const deps = dependencyFiles(paths);
-  if (deps.length > 0) {
+  // 依存の脆弱性を直す更新（#298）は、条件と確かめに合えば依存の定義ファイルの規則に当てない
+  const vulnerability = input.vulnerability ?? null;
+  const vulnerabilityProblems =
+    vulnerability === null
+      ? []
+      : vulnerabilityUpdateProblems({
+          rules: rules?.vulnerabilityUpdates ?? null,
+          vulnerability: vulnerability.record,
+          update: vulnerability.update,
+          changedPaths: paths.filter((path) => pathInProject(input.projectDir, path) !== null),
+          isDependencyFile: (path) => dependencyFiles([path]).length > 0,
+        });
+  if (deps.length > 0 && (vulnerability === null || vulnerabilityProblems.length > 0)) {
     hits.push({
       rule: "dependency_files",
       detail:
         "依存の定義ファイルを変えています（何を足したか・なぜかは Okloom には判定できません）",
       items: deps,
+    });
+  }
+  if (vulnerabilityProblems.length > 0) {
+    hits.push({
+      rule: "vulnerability_update",
+      detail:
+        "依存の脆弱性を直す更新を、自動マージしてよい条件（approval.vulnerabilityUpdates）か lock ファイルの確かめに当てられませんでした",
+      items: vulnerabilityProblems,
     });
   }
   if (rules !== null) {

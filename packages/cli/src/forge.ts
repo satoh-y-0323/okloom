@@ -42,6 +42,18 @@ export const LABEL_WAITING_INFO = "okloom:waiting-info";
  * あれば、okloom run と自動マージは次の区切りで止まり、外すか Issue を閉じるまで新しい作業を始めない
  */
 export const LABEL_STOP = "okloom:stop";
+/**
+ * 自動マージをさせない合図（decisions.md「#288」）。人が Issue に付けると、Okloom は取り込んで作業するが、合格しても
+ * 自動マージせず、PR に LABEL_NEEDS_REVIEW を付けて人に回す（approval.ts の `no_auto_merge_label`。設定の approval が
+ * なくても効く）。戦略セレクタはリスクがあるとみなす（strategy.ts）。LABEL_NEEDS_REVIEW は Okloom が人に知らせる印で、
+ * こちらは人が Okloom に指示する印（LABEL_STOP と同じ側）
+ */
+export const LABEL_NO_AUTO_MERGE = "okloom:no-auto-merge";
+/**
+ * 依存の脆弱性の対応の Issue の印（decisions.md「#298」）。Okloom が Dependabot alert 1 件ごとに作る Issue に付け、
+ * 本文の印でアラートを指す（vulnerability.ts）
+ */
+export const LABEL_DEPS = "okloom:deps";
 
 /** Okloom が使うラベル。無ければ作る */
 export const OKLOOM_LABELS: ReadonlyArray<{
@@ -70,6 +82,16 @@ export const OKLOOM_LABELS: ReadonlyArray<{
     name: LABEL_STOP,
     color: "b60205",
     description: "緊急停止。開いている Issue に付けると Okloom が止まる（外すか閉じると再開）",
+  },
+  {
+    name: LABEL_NO_AUTO_MERGE,
+    color: "0e8a16",
+    description: "Issue に付けると、Okloom は作業するが自動マージせず PR を人に回す",
+  },
+  {
+    name: LABEL_DEPS,
+    color: "0366d6",
+    description: "Okloom が Dependabot alert から作った、依存の脆弱性の対応",
   },
 ];
 
@@ -191,6 +213,21 @@ export type ForgeCi = {
   readonly definitions: CiDefinitions;
 };
 
+/**
+ * 依存の脆弱性の知らせ（任意の機能。decisions.md「#298」）。GitHub は Dependabot alerts を読む。GitLab とお試しモードは
+ * 持たず、`okloom run` は取り込みを飛ばす。アラートは REST API の形のまま返し、形は vulnerability.ts が確かめる
+ */
+export type ForgeVulnerabilityAlerts = {
+  /** 開いている Dependabot alerts */
+  openAlerts(): unknown[];
+  /** Dependabot alert 1 件 */
+  alert(number: number): unknown;
+  /** ラベルの付いた Issue（開いているものと閉じたもの）。本文の印でアラートを見分ける */
+  labeledIssues(
+    label: string,
+  ): { readonly number: number; readonly state: string; readonly body: string }[];
+};
+
 /** Issue と PR の置き場所の口。失敗はどれも ForgeError を投げる */
 export type Forge = {
   /** 置き場所の種類（監査ログの書き手の種類に使う。なければ GitHub として扱う） */
@@ -267,4 +304,6 @@ export type Forge = {
   // ---- 任意の機能 ----
   /** CI を待つ材料。持たない置き場所では undefined */
   readonly ci?: ForgeCi | undefined;
+  /** 依存の脆弱性の知らせ。持たない置き場所では undefined */
+  readonly vulnerabilityAlerts?: ForgeVulnerabilityAlerts | undefined;
 };

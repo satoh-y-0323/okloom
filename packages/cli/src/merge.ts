@@ -59,6 +59,7 @@ import type {
 } from "./records.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
+import { checkVulnerabilityUpdateAt, type VulnerabilityRecord } from "./vulnerability.ts";
 
 const REMOTE = "origin";
 /** マージの順番の印。git の共通ディレクトリの下の okloom/ に置く */
@@ -311,9 +312,22 @@ function git(args: readonly string[], cwd: string): string {
     throw new MergeError(`git を起動できません: ${result.error.message}`);
   }
   if (result.status !== 0) {
-    throw new MergeError(`git ${args.join(" ")} が失敗しました: ${result.stderr.trim()}`);
+    throw new MergeError(
+      `git ${args.join(" ")} が失敗しました（終了コード ${result.status}）: ${result.stderr.trim() || result.stdout.trim()}`,
+    );
   }
   return result.stdout.trim();
+}
+
+/** 実行記録に残すエラーの文の上限（文字）。長いエラー出力は前後を残して切り詰める */
+export const MERGE_ERROR_MAX_CHARS = 4000;
+
+/** エラーの文を上限まで切り詰める。先頭（操作と終了コード）と末尾（エラー出力の結び）を残す */
+export function clipError(message: string): string {
+  const text = message.trim();
+  if (text.length <= MERGE_ERROR_MAX_CHARS) return text;
+  const half = MERGE_ERROR_MAX_CHARS / 2;
+  return `${text.slice(0, half)}\n…（${text.length - MERGE_ERROR_MAX_CHARS} 文字を省略）…\n${text.slice(-half)}`;
 }
 
 function isAncestor(ancestor: string, commit: string, cwd: string): boolean {
@@ -445,6 +459,11 @@ export type AutoMergeOptions = {
    */
   readonly judgedE2eTests: readonly JudgedE2eTest[];
   /**
+   * 依存の脆弱性の対応（#298）なら、アラートの印（run.json の vulnerability）。マージの直前の承認判定で、最新のベースと
+   * マージするコミットの lock ファイルを確かめ直す。ほかの実行は null か省略
+   */
+  readonly vulnerability?: VulnerabilityRecord | null;
+  /**
    * 検証の記録のトレーラー（verification.ts の formatVerificationTrailers。`Okloom-Run` を含む）。
    * squash でできるコミットの本文に書く
    */
@@ -537,8 +556,10 @@ async function mergeRounds(
   let prCommit = options.headCommit;
   /** この巡で決めた、CI が来るはずか。push の前は null */
   let ci: CiExpectation | null = null;
-  const record = (round: Omit<MergeRoundRecord, "round" | "ci">): void => {
-    rounds.push({ round: rounds.length + 1, ...round, ci });
+  const record = (
+    round: Omit<MergeRoundRecord, "round" | "ci" | "error"> & { readonly error?: string },
+  ): void => {
+    rounds.push({ round: rounds.length + 1, ...round, ci, error: round.error ?? null });
   };
   const fail = (outcome: MergeRoundOutcome, base: string, commit: string | null) =>
     record({ base, commit, gate: null, approval: null, outcome });
@@ -677,6 +698,19 @@ async function mergeRounds(
         profile: config.profile,
         // 障害の重大度とセキュリティの事案は、いまのラベルで決め直す（M6 #199）
         ...incidentApprovalInput(labels, config.incident),
+        // 依存の脆弱性の対応（#298）は、最新のベースとマージするコミットの lock ファイルで確かめ直す
+        vulnerability:
+          options.vulnerability === undefined || options.vulnerability === null
+            ? null
+            : {
+                record: options.vulnerability,
+                update: checkVulnerabilityUpdateAt({
+                  cwd: worktree,
+                  vulnerability: options.vulnerability,
+                  baseCommit: base,
+                  headCommit: commit,
+                }),
+              },
       });
       if (!approval.autoMerge) {
         record({ base, commit, gate: gateSummary, approval, outcome: "escalated" });
@@ -711,10 +745,11 @@ async function mergeRounds(
         });
         if (step.kind === "wait") {
           if (view.headRefOid !== commit && remoteHead(options.branch, worktree) !== commit) {
-            fail("error", base, commit);
+            const pushed = `PR の head：\`${view.headRefOid}\`、Okloom が判定したコミット：\`${commit}\``;
+            record({ base, commit, gate: null, approval: null, outcome: "error", error: pushed });
             return handOff(
               "PR のブランチに、Okloom が判定していないコミットが push されました",
-              `PR の head：\`${view.headRefOid}\`、Okloom が判定したコミット：\`${commit}\``,
+              pushed,
               lockWaitMs,
             );
           }
@@ -794,8 +829,11 @@ async function mergeRounds(
       }
       // マージした後の失敗は、マージしなかったことにしない（checkAfterMerge は自分で扱う）
       if (rounds.at(-1)?.outcome === "merged") throw error;
-      record({ base, commit, gate: gateSummary, approval, outcome: "error" });
-      return handOff("自動マージの途中で失敗しました", error.message, lockWaitMs);
+      // 失敗した操作と元のエラーの文を、PR のコメントだけでなく実行記録と標準エラーにも残す（M7 #286）
+      const detail = clipError(error.message);
+      record({ base, commit, gate: gateSummary, approval, outcome: "error", error: detail });
+      output.stderr(`okloom: 自動マージの途中で失敗しました: ${detail}\n`);
+      return handOff("自動マージの途中で失敗しました", detail, lockWaitMs);
     }
   }
   return handOff(

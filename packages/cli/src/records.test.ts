@@ -133,6 +133,7 @@ function mergedRecord(runId: string): RunRecord {
             workflows: ["CI"],
             reasons: ["ベースブランチの必須チェック：build"],
           },
+          error: null,
         },
       ],
       mergeCommit: "e".repeat(40),
@@ -278,6 +279,28 @@ test("自動マージの巡の、CI が来るはずかの判定（ci）を読む
   const broken = parseRunRecord({
     ...merged,
     merge: { ...merged.merge, rounds: [{ ...rounds[0], ci: { verdict: "maybe" } }] },
+  });
+  assert.equal(broken.ok, false);
+});
+
+test("自動マージの巡の、失敗した操作と元のエラーの文（error）を読む。足す前の記録は null として読む（M7 #286）", () => {
+  const merged = mergedRecord("r");
+  const rounds = merged.merge?.rounds ?? [];
+  const failed = {
+    ...rounds[0],
+    outcome: "error",
+    error: "gh pr merge 1 が失敗しました（終了コード 1）: x",
+  };
+  const parsed = parseRunRecord({ ...merged, merge: { ...merged.merge, rounds: [failed] } });
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) assert.equal(parsed.value.merge?.rounds[0]?.error, failed.error);
+  const { error: _, ...oldRound } = rounds[0] ?? ({} as never);
+  const old = parseRunRecord({ ...merged, merge: { ...merged.merge, rounds: [oldRound] } });
+  assert.equal(old.ok, true);
+  if (old.ok) assert.equal(old.value.merge?.rounds[0]?.error, null);
+  const broken = parseRunRecord({
+    ...merged,
+    merge: { ...merged.merge, rounds: [{ ...rounds[0], error: 1 }] },
   });
   assert.equal(broken.ok, false);
 });

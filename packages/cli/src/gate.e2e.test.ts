@@ -12,6 +12,7 @@ import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type * as Gate from "./gate.ts";
 import type * as OutputEncoding from "./output-encoding.ts";
+import { killForTest, processLog } from "./testing/process-log.ts";
 import { pidAlive, waitUntil } from "./testing/wait.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
@@ -54,6 +55,9 @@ const value = readFileSync("src/value.txt", "utf8").trim();
 console.log("check: " + value);
 if (value === "bad-check") { console.error("型エラー: value が不正です"); process.exit(1); }
 `;
+/** E2E が作る孫のコマンドラインの印。後片付けで、PID が使い回された別のプロセスを止めないため（Issue #301） */
+const GRANDCHILD_MARKER = "okloom-gate-e2e-grandchild";
+
 const E2E = `import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 const value = readFileSync("src/value.txt", "utf8").trim();
@@ -61,12 +65,12 @@ console.log("e2e: " + value);
 if (value === "slow-detached") {
   // Playwright の webServer のように、別のプロセスグループ（セッション）に移る孫を作る
   // 孫は止められるまで動き続ける。PID を残し、テストは孫が終わったことを確かめる
-  const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore", detached: true });
+  const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000) // ${GRANDCHILD_MARKER}"], { stdio: "ignore", detached: true });
   appendFileSync("grandchild.pids", grandchild.pid + "\\n");
   setInterval(() => {}, 1000);
 } else if (value === "slow") {
   // 孫プロセスも作る。時間切れのとき、孫まで止まることを確かめる
-  const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "inherit" });
+  const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000) // ${GRANDCHILD_MARKER}"], { stdio: "inherit" });
   appendFileSync("grandchild.pids", grandchild.pid + "\\n");
   setInterval(() => {}, 1000);
 } else {
@@ -575,15 +579,15 @@ test("証拠の置き場所の外に残ったファイルは、これまでど�
  */
 const SLOW_E2E_LIMIT_MS = 5000;
 
-/** 止まったはずの孫プロセス。テストが落ちても残さない */
+/**
+ * 止まったはずの孫プロセス。テストが落ちても残さない。孫はふつうテストの中で止まっていて、その PID はほかの
+ * テストのファイルの git などに使い回されうるので、印の付いた孫だけを止める（Issue #301）
+ */
 const grandchildPids: number[] = [];
+const log = processLog(import.meta.url);
 after(() => {
   for (const pid of grandchildPids) {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // もう止まっている
-    }
+    killForTest(pid, "後片付け：E2E の孫", log, { marker: GRANDCHILD_MARKER });
   }
 });
 

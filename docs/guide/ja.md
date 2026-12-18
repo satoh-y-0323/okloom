@@ -188,8 +188,17 @@ okloom run --project <dir>    # モノレポの中のプロジェクトを指定
 | `okloom:waiting-info` | Issue | 障害の Issue で、足りない項目の答えを待っている | コメントの見出しの下に答える |
 | `okloom:quarantined` | Issue | 環境のせいで続けて失敗したので、取り込まなくした | 環境を直してからラベルを外す（6.1） |
 | `okloom:stop` | Issue | 緊急停止の合図 | 再開するときに外す（4.1） |
+| `okloom:no-auto-merge` | Issue | 合格しても自動マージせず、PR を人に回す | レビューを自分でしたい Issue に付ける |
+| `okloom:deps` | Issue | Okloom が Dependabot alert から作った、依存の脆弱性の対応（3.6） | 何もしない（直した版がないものは `okloom:needs-human` も付く） |
 
-合格した後で自動マージを止めたいときは、PR に `okloom:needs-review` を付けます。
+自動マージを止めたいときは、次のどちらかにします。
+
+- **取り込む前から、この Issue のレビューは自分でしたい**：Issue に `okloom:no-auto-merge` を付けます。Okloom は取り込んで作業しますが、検証に合格しても自動マージせず、PR に `okloom:needs-review` と理由（承認判定の `no_auto_merge_label`）を付けて人に回します。設定の `approval` に何も書いていなくても効きます。慎重に扱う Issue とみなし、作業役と評価役の effort を high にして、ほかの Issue と並べずに進めます
+- **合格した後で止めたい**：PR に `okloom:needs-review` を付けます
+
+お試しモード（`--local`）は Issue にラベルを書く方法がなく、もともと自動マージしないので、どちらも要りません。
+
+`okloom:needs-review` を Issue に付けても、自動マージは止まりません（Okloom が人に知らせる印なので、承認判定は設定の `approval.escalateLabels` に書いたときだけ見ます）。Issue には `okloom:no-auto-merge` を付けます。
 
 ### 3.4 人に回ったときの対応
 
@@ -214,6 +223,47 @@ Okloom は Issue 1 件あたりの費用と時間を、試行をまたいで数�
 ```
 
 既定は $5 と 60 分です。費用は claude が返す費用の合計、時間は Issue を取り込んでから PR を作るまでの実時間（検証ゲートを含む）で数えます。使った額と時間は `okloom metrics` で見られます（5.3）。
+
+### 3.6 依存の脆弱性の対応
+
+アプリの依存に既知の脆弱性が見つかったとき、Okloom が直した版への更新から検証・マージまでを回せます。いまは GitHub の Dependabot alerts と npm（`package-lock.json`）だけを扱います。GitLab とお試しモードでは、理由を出して取り込みだけを飛ばします。
+
+1. リポジトリの設定で Dependabot alerts を有効にします。非公開のリポジトリでは、gh のトークンにアラートを読む権限を足します（`gh auth refresh -s security_events`）
+2. `.okloom/config.json` で取り込みを有効にします
+
+```json
+{
+  "vulnerabilityAlerts": { "enabled": true }
+}
+```
+
+`okloom run` は Issue を取り込む前に、開いているアラートを読み、アラート 1 件ごとに Issue を作ります（ラベルは設定の `issueLabels` と `okloom:deps`）。本文はパッケージ・脆弱な版の範囲・直した版・重大度・アドバイザリーの ID とリンクだけで、アドバイザリーの説明の文は入れず、作業役にも渡しません。作業役は版を上げることと、それで壊れたところを直すことだけをし、そのあとはほかの Issue と同じ検証ゲートと評価役を通ります。緊急停止と費用の上限も同じに効きます。
+
+- 直した版がまだないアラートは、`okloom:needs-human` を付けた Issue にします。直した版が出たらラベルを外すと、そのときのアラートの内容で取り込みます
+- npm 以外の生態系と、プロジェクトのディレクトリの外のマニフェストのアラートは、理由を出して飛ばします
+- アラートが直ったか閉じたら、Okloom がその Issue を閉じます
+
+依存の定義ファイルを変えた PR は、ふだんは人に回ります。脆弱性を直す更新を自動マージしてよい条件は、`approval.vulnerabilityUpdates` に書きます（書かなければ人に回します）。
+
+```json
+{
+  "approval": {
+    "maxChangedFiles": 10,
+    "maxChangedLines": 400,
+    "vulnerabilityUpdates": { "maxBump": "minor" }
+  }
+}
+```
+
+| 項目 | 意味 | 既定 |
+|---|---|---|
+| `maxBump` | 上げてよい幅（`patch`・`minor`・`major`）。0.x のマイナー版と 0.0.x のパッチ版の変更は `major` に数える | `minor` |
+| `severities` | 自動マージしてよい重大度（`low`・`medium`・`high`・`critical`） | すべて |
+| `relationships` | 直接の依存（`direct`）か推移的な依存（`transitive`）か | 両方 |
+| `scopes` | 本番用（`runtime`）か開発用（`development`）か | 両方 |
+| `dependencyFilesOnly` | 作業役が依存の定義ファイルのほかも変えたら人に回す | `true` |
+
+条件に合っても、合格したコミットの `package-lock.json` に脆弱な版の範囲に入る版が残っていれば人に回します。変えた依存の定義ファイルが、対象のマニフェストと同じディレクトリの `package.json` と `package-lock.json` のほかにあるときも同じです。ファイル数の上限などのほかの規則も、ふだんどおり効きます。`approval.vulnerabilityUpdates` は組織パックには書けず、プロジェクトの設定だけで決めます。
 
 ## 4. 止め方と戻し方
 
@@ -287,7 +337,7 @@ okloom metrics
 okloom metrics --since 2026-12-01 --json
 ```
 
-処理した Issue の数と結末、1 件あたりの費用・時間・試行の回数、Okloom の PR のリバート率、PR ができてから判断（マージ・閉じる）までの時間を出します。Issue ごとの表の PR は、GitHub は `#<番号>`、GitLab の MR は `!<番号>` と書きます。リバート率が上がった・人に回る割合が増えた、は運用を見直す合図です。
+処理した Issue の数と結末、1 件あたりの費用・時間・試行の回数、Okloom の PR のリバート率、PR ができてから判断（マージ・閉じる）までの時間を出します。依存の脆弱性の対応（3.6）があれば、その結末と、何を何から何に上げたかも出します。Issue ごとの表の PR は、GitHub は `#<番号>`、GitLab の MR は `!<番号>` と書きます。リバート率が上がった・人に回る割合が増えた、は運用を見直す合図です。
 
 お試しモードの実行記録も数えます。手元の PR（ブランチ）は、残っていれば判断待ち、`git merge` で取り込んでいれば人がマージした、`git branch -D` で消していれば人が閉じた、として数えます。取り込んだ・捨てた時刻は、Okloom が初めてそれを読んだ時刻です。経過を読めない PR は、理由を出して「PR の経過を読めない」に数えます。
 

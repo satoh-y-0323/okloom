@@ -1628,6 +1628,18 @@ CI の `examples/mobile-flutter (check, E2E, ios)` が、サンプルに触れ�
 | しないこと | 上限を延ばす・やり直す（M7 #242）。入れ直す回数を減らす（clearState をやめる。失敗 1 の起きる回数はおよそ半分になるが、サンプルのアプリとフローを変え、評価セットの事例のベースが動き、失敗 2 には効かない）。Maestro への報告。Maestro 2.14.0 に上げる（直しがなく、公開から 7 日たっていない） | satoh-y-0323 が選んだ |
 | 確かめ方 | CI の iOS のジョブを 5 回続けて動かし、すべて通ること・新しい記録が成果物に残ること・時間と成果物の大きさが増えすぎないことを見る。Mac mini で、わざと落とした回に `diagnosis.txt` が出ることを見る。いまの割合で「落ちにくくなった」と言うには約 75 回続けて通す必要があるので、それは言わない。Issue は、次に落ちた回の記録で原因を決めるまで開けておく | 足したのは記録で、直しではない |
 
+## 2026-12-18（M7 #286 自動マージの途中の失敗の中身を実行記録に残す）
+
+PR #285 の CI の 1 回目（`check (windows-latest, Node 26.x)`）で、`merge.e2e.test.ts` の「同時に動く 2 つの okloom run（別のプロジェクト）は…」が 1 回だけ落ちた。片方の実行の自動マージが「自動マージの途中で失敗しました」で人に回り（round 1 の outcome は `error`、CI の判定は `none`、mergeCommit なし）、何が失敗したかは失敗の文にも結果にも出ていなかった。残し方は 2026-12-18 に satoh-y-0323 が選んだ（推奨の、実行記録にも残す案）。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 失われていた場所 | 元のエラーの文（git・gh の `MergeError`・`ForgeError` の文）は、PR のコメントには書いていた。残っていなかったのは `run.json`（`merge.rounds[]` は outcome だけ）と、テストの失敗の文（`JSON.stringify(merge)` だけで、CLI の出力も PR のコメントも載せていなかった） | PR のコメントは置き場所の側にあり、実行記録から読む処理（`okloom failures` など）とテストからは見えない。テストの一時ディレクトリは CI に残らない |
+| 残す場所 | `run.json` の `merge.rounds[].error`（outcome が `error` の巡だけ文字列、ほかの巡と足す前の記録は null）に、失敗した操作と元のエラーの文を 4000 文字まで（前後を残して切り詰める）残す。同じ文を PR のコメントと標準エラー（`okloom: 自動マージの途中で失敗しました: …`）にも出す。git の失敗の文に終了コードを足す（gh はもとから載せている）。`okloom failures` は原因 `merge.error` の詳しい文に添える | 実行記録を正本にする（作業の状態は外部の正本に置く）。後から数えられる |
+| テストの失敗の文 | `merge.e2e.test.ts` の `describeMerge` が、`merge`（`error` を含む）・PR のコメント・CLI の出力と偽の gh・claude の呼び出し（`detail`）を載せる。同時に動く 2 つの実行のテストはこれを使う | 次に落ちたとき、失敗の文だけで操作と元のエラーが分かる |
+| 確かめ方 | 偽の gh に、引数が決まった並びで始まる次の呼び出しを決まったエラー出力と終了コードで 1 回だけ失敗させる `failOnce` を足し、`gh pr merge` を失敗させた E2E で、`run.json` の `error`・PR のコメント・標準エラー・`describeMerge` に、コマンド・終了コード・エラー出力が出ることを確かめる。`records.test.ts`（読み取りと足す前の記録）、`failure-causes.test.ts`（詳しい文に添える） | 完了条件 |
+| 原因 | まだ決められない。round 1 に CI の判定が残っているので、失敗は push と CI の判定の後（CI 待ちの間の `gh pr view`・`git ls-remote`・Issue の読み直し、または `gh pr merge`。偽の gh の `pr merge` は origin の bare リポジトリのベースブランチを進める）。手元の Windows で同じテストを 15 回続けて動かしても再現しなかった | 記録がないので仮説を選べない。次に落ちたときは `rounds[].error` と失敗の文で決める。上限を延ばす・やり直すはしない（M7 #242）。Issue は `Refs #286` で開けておく |
+
 ## 2026-12-18（M7 #287 eval.e2e が Windows で結果を出さずに落ちる）
 
 2026-12-17、Windows の手元の `npm run check` で、`packages/cli/src/eval.e2e.test.ts` が 1 回だけ、6 件目「clean：動いている採点の worktree は残し、途中で止まった採点の worktree とブランチを片付ける」の結果を出さないまま `'test failed'` だけで落ちた（エラーの文・終了コード・シグナルなし。2 回目と単独の実行では通った）。直し方と記録の残し方は、推奨の案を示して 2026-12-18 に satoh-y-0323 が選んだ（すべて推奨のとおり）。
@@ -1641,6 +1653,77 @@ CI の `examples/mobile-flutter (check, E2E, ios)` が、サンプルに触れ�
 | 止めた・片付けたものの記録 | 6 件目は、止める前の PID とコマンドライン・親・開始時刻と、clean の起動の前と後（終了コード・出力）を、git の管理外の `test-results/process-log/<テストのファイル名>-<PID>.jsonl` に同期で 1 行ずつ書く。置き場所は `scripts/test-env.ts` が `TEST_PROCESS_LOG` で渡し、`npm test` の始めに前の回の記録を消す | プロセスが途中で終わっても、最後に書いた行まで残る。テストの一時ディレクトリは、落ちると後片付けされず場所も分からない |
 | 次に落ちたときに決めること | レポーターの出力で、終了コードとシグナル、記録の最後の行を見る。`kill_refused` で PID 0 が出ていれば見込みのとおり（いまは止めずに失敗になる）。記録の最後が `clean_start` なら clean の中で終わった。終了コードが 1 でなければ（Windows の 3221225477 など）、テストのプロセスそのものの異常終了を疑う | 見込みが外れていても、どの段で終わったかまでは決められる |
 | 確かめ方 | `testing/process-log.test.ts`（空のファイルを PID として読まない・0 と自分と親は止めない・止める前にコマンドラインを書く）、`scripts/exit-reporter.test.ts`（自分を SIGKILL するテストのファイルで、終了コード・シグナルと記録が出る）、`npm run check`・`npm run e2e` と 3 つの OS の CI | 再現しないので回数では確かめない（M7 #242） |
+
+## 2026-12-18（#300 テストのプロセスの記録が、ほかのテストのファイルの起動で消える）
+
+2026-12-18、PR #299 の CI（ubuntu、Node 24.24.0）で、`eval.e2e.test.ts` の clean のテストが、記録（M7 #287）の `appendFileSync` の ENOENT で落ちた。直し方の 2 つは、案と理由を示して satoh-y-0323 が 2026-12-18 に推奨のとおり選びました。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 原因 | `node --import ./scripts/test-env.ts --test …` の `--import` は、テストのファイルごとの子のプロセスでだけ動き、テストを動かす親のプロセスでは動かない。親が `TEST_PROCESS_LOG` を決めて子に渡す前提が成り立たず、子のプロセスが起動するたびに、決まっていないと見て `test-results/process-log/` を消していた。eval.e2e が置き場所を作ってから書くまでの間にほかのファイルが起動すると ENOENT になる。#287 のレポーター（親で動く）も値を受け取れず、`npm test` では記録を出せていなかった | 小さな試し（`--import` で環境変数を決め、どのプロセスで動くかを出す）と、手元の `npm test` に一時的な計測を入れて確かめた。71 個のテストのファイルのプロセスがすべて値を受け継がずに起動し、親は一度も読んでいなかった |
+| 消す処理の置き場所 | `test-env.ts` は置き場所を決めるだけで消さない。前の回の記録は、`npm test`・`npm run e2e` の先頭の段の `scripts/reset-process-log.ts` が 1 回だけ消す。置き場所は `scripts/process-log-dir.ts` に 1 か所で書き、レポーターは `TEST_PROCESS_LOG` がなければ同じ既定の場所を読む | 変更が小さく、CI のサンプルのジョブの起動の形（`node --import ./scripts/test-env.ts --test …`）を変えずに済む。テストを起動するスクリプトを挟む案は、プロセスが 1 段増え、終了コードとシグナルの受け渡しを書く必要がある |
+| 書き込みに失敗したとき | テストを落とさない。置き場所を作り直して 1 回だけ書き直し、それでも書けなければ標準エラーに 1 回だけ警告を出して続ける（`testing/process-log.ts`） | 記録は原因を調べる補助で、記録の失敗でテストが落ちるのは本末転倒 |
+| 確かめ方 | `scripts/exit-reporter.test.ts`（`TEST_PROCESS_LOG` を渡さずに `--import` の test-env で 2 つのファイルを同時に動かし、後から起動したファイルが先のファイルの記録を消さず、レポーターが既定の場所の記録を出す。元のコードでは落ちることを確かめた）、`testing/process-log.test.ts`（置き場所が途中で消えても記録が続く・書けなくても例外にせず警告は 1 回）、`npm run check`・`npm run e2e` | Issue の完了条件 |
+
+## 2026-12-18（#301 テストの前準備の git が、Windows で理由を出さずに終了コード 1 で終わる）
+
+2026-12-18、PR #299 をマージした後の main で、Windows の手元の `npm run check` で、`audit.e2e.test.ts` の前準備の `git clone --quiet` が、エラー出力が空のまま終了コード 1 で終わった（1046 件のうち 1 件。次の回は通った）。直し方は、案と理由を示して satoh-y-0323 が 2026-12-18 に推奨のとおり選びました（テストの git の補助の共通化は、この変更に入れない）。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 原因の見込み | ほかのテストのファイルが、もう終わったプロセスの PID を、同じプロセスか確かめずに止めていた。その PID が audit.e2e の git に使い回されると、git が外から止められる。Windows では、外から止められたプロセス（libuv の `process.kill` と `taskkill /F` は TerminateProcess）は終了コード 1・シグナルなし・出力なしで終わる。当てはまる箇所は 3 つ：`gate.e2e.test.ts` の `after`（止まったと確かめ済みの孫を、ファイルの終わりに毎回もう一度止める）、`leftover-processes.test.ts` の `after`（テストの中で止めた PID をもう一度止める）、`eval.e2e.test.ts` の後片付け（PID が生きているかだけで止める）。確度は中くらい | 手元の Windows で、`git clone --quiet` を別のプロセスから SIGKILL で止めると、結果は終了コード 1・シグナルなし・エラー出力が空で、#301 と同じ形になった。Linux・macOS ではシグナルが残るので、Windows だけで起きることとも合う。`git --version` を続けて起動すると、約 25 秒（1256 回目）で前の PID が使い回された。git は失敗の理由を必ずエラー出力に書き、`die()` の終了コードは 128 で、clone が理由なしに 1 で終わる道はない。落ちた回のどの止め方が当たったかは、記録が残っていないので決められない |
+| 直し方 | テストが PID で止めるときは、止める前に OS から読み直し、起動したときに控えた開始時刻か、コマンドラインに入れた印が合うときだけ止める（`testing/process-log.ts` の `killForTest` に `ExpectedProcess` を渡す）。終わっていれば `kill_gone`、別のプロセスなら `kill_skipped` を記録して止めない。gate.e2e の孫と leftover-processes の孤児はコマンドラインに印を入れ、eval.e2e の作業役は動いているうちに開始時刻を控える。`ChildProcess` を持っているものは `child.kill()` で止める（終わった後は送らない） | 止めるたびに本人かを確かめれば、使い回しの時間に関係なく他人を止めない。止めた・止めなかったことが `test-results/process-log/` に残る |
+| 記録 | audit.e2e の前準備の git は `GIT_TRACE=1` で動かし、失敗したら `describeRun` で終了コード・シグナル・標準出力・エラー出力（trace の行を含む）と作業ディレクトリの中身を失敗の文に載せる。Windows で終了コード 1 なのに `fatal:` などの理由の行がなければ、外から止められた見込みと、process-log で確かめることを添える | 理由のない失敗でも、どこまで進んで止まったか（trace）と、止めた相手の手がかりが分かる。ほかのテストの git の補助（約 70 のファイル）をそろえるのは、変更が大きく原因の直しと混ざるので入れない |
+| 次に落ちたときに決めること | 失敗の文の trace の最後の行と時刻で、git がどこで止まったかを見る。同じ時刻の `test-results/process-log/` に、その PID を止めた `kill` の行があれば止めた相手が決まる。なければ、記録を書かないほかの止め方（本体の `leftover-processes.ts`・`gate.ts` の `taskkill`）か、ウイルス対策などの外の要因を疑う | 見込みが外れていても、止められたのか git の中の失敗かは分けられる |
+| 確かめ方 | `testing/process-log.test.ts`（印や開始時刻が合わないプロセスと、終わったプロセスは止めずに記録する）、`npm run check`・`npm run e2e` と 3 つの OS の CI | 再現しないので回数では確かめない（M7 #242） |
+
+## 2026-12-18（#288 Issue に付けた okloom:no-auto-merge で、合格した PR を必ず人に回す）
+
+人が「この Issue のレビューは自分でしたい」と Okloom に伝える決まった方法がなかった。Issue に `okloom:needs-review` を付けると、戦略セレクタはリスクとみなして effort を上げるが、承認判定は設定の `approval.escalateLabels` しか見ないので、ほかの規則に当たらなければ自動マージしていた。ラベルの名前は satoh-y-0323 が決めた。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| ラベル | `okloom:no-auto-merge`（`forge.ts` の `LABEL_NO_AUTO_MERGE`）。`okloom run` が作るラベルの一覧（`OKLOOM_LABELS`）に足す。人が Issue に付けて Okloom に指示する印で、`okloom:stop` と同じ側に置く | `okloom:needs-*` は Okloom が人に知らせる印。指示の印を分ければ意味が混ざらない。名前は `okloom:needs-review` と取り違えないよう、Okloom にさせたいことが分かるものにした |
+| 承認判定 | 付いていれば、規則に関係なく（設定の `approval` がなくても）人に回す（`approval.ts` の規則 `no_auto_merge_label`。PR に `okloom:needs-review` と理由を付ける）。順番は、規則に関係なく人に回すもののうちセキュリティの事案の後・`not_configured` の前。自動マージの直前の決め直し（`merge.ts`）もいまのラベルで同じ関数を通るので、合格した後に Issue に付けても効く | Okloom を入れたばかりで様子を見たい人ほど設定を書いていない。ラベルを付けるだけで効くほうが安全 |
+| 戦略セレクタ | リスクのラベルに数え（`strategy.ts` の `CAUTION_LABELS`）、effort を high にして並列しない。費用で上げない決まり（最近の平均費用が予算の上限の半分を超えたら上げない）はいまと同じ。判定の材料（`signals.riskLabels`）と理由が `run.json` の `strategy` に残る | 人が慎重に扱いたいと示した Issue で、ほかのリスクのラベルと同じ扱いにする |
+| `okloom:needs-review` を Issue に付けたとき | いまの動きを変えない（戦略セレクタはリスクとみなし、承認判定は `approval.escalateLabels` に書いたときだけ見る）。ガイドで、Issue には `okloom:no-auto-merge` を付けると案内する | 既存の設定と記録の意味を変えない |
+| 置き場所 | 承認判定と戦略セレクタは置き場所の口（`Forge`）が返すラベルだけを見るので、GitHub と GitLab で同じに効く。お試しモード（`--local`）は inbox のファイルにラベルを書く方法がなく、もともと自動マージしない | inbox の書き方は変えず、ガイドと `local-forge.ts` のコメントに書く。置き場所によらず効くことは単体テスト（判定は口が返すラベルだけから決め、ラベルの一覧は GitHub と GitLab の口が作る）で示す（2026-12-18、satoh-y-0323 が推奨のとおり選んだ）。お試しモードで人に止めさせる対象がなく、書き方を増やすと保守が増える |
+| 確かめ方 | `approval.test.ts`（`approval` の有無・`escalateLabels` との重なり・`okloom:needs-review` を Issue に付けたときは変わらない）、`strategy.test.ts`（approval なしでも high・並列しない・費用で上げない・判定の材料）、`run.e2e.test.ts`（偽の gh で `--no-merge` を付けずに動かし、マージされずに `okloom:needs-review` の PR になり、作業役と評価役に `--effort high` を渡す） | Issue の完了条件 |
+
+## 2026-12-18（#294 PR の CI を変えたところに関係するジョブだけにし、関係のない失敗でマージを止めない）
+
+M7 でサンプルのジョブが増え、PR ごとに CI のすべてのジョブが動いていた。承認判定の数行だけを変えた PR #289 でも iOS（1 回 18〜26 分）・Android・デスクトップの 3 OS・クラウドまで動き、変更と関係のない iOS の E2E で落ちた（#262）。1 つの PR で macOS のジョブが 3 つ動き、GitHub の macOS の同時 5 つの枠を PR どうしで取り合って、ランナーが割り当てられないまま取り消された（PR #285）。変更と関係のない不安定な失敗のたびに、マージの判断が止まっていた（#257・#262・#286・#287）。下の 3 つの選び方は、案と理由を示して satoh-y-0323 が選んだ（2026-12-18、すべて推奨のとおり）。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| いつ選ぶか | PR のときだけ、変えたパスでサンプルのジョブ（と OS）を選ぶ。main への push・毎日の定時の実行（`schedule`）・手での実行（`workflow_dispatch`）では、すべてのジョブを動かす。Node の check のジョブ（5 つ）は PR でもいつも動かす | 壊れたものは main への push と毎日の実行で必ず見つかる。check はルートの lint・docs の確かめがあり、`examples/` だけを変えた PR でも要る |
+| パスとジョブの対応（この Issue で決めること） | 対応の表は `scripts/ci-jobs.ts` の 1 か所に書く。① CI の定義（`.github/workflows/ci.yml`）と選び方（`scripts/ci-jobs.ts` とそのテスト）を変えたら、すべてのジョブ。② `examples/<名前>/` を変えたら、そのサンプルのジョブをすべての OS で。③ ゲートと init の E2E（`gate.samples.e2e.test.ts`・`init.samples.e2e.test.ts`）とその道具、それが確かめる CLI の部分（ゲートの `gate.ts` とその部品、init と差分テストの `init*.ts`・`project-layer.ts`・`baseline*.ts`・`readiness.ts`・`command-discovery.ts`・`test-paths.ts`・`stack*.ts` など）、写しの正本（`plugin/lib/` の 3 つ）、ビルドとテストの土台（ルートと CLI の `package.json`・lock・tsconfig、`scripts/test-env.ts`・`test-timeout.ts`）を変えたら、ゲートと init の E2E を回すジョブだけ（web-ts・api-ts・desktop-ts の Ubuntu・mobile-flutter の Android・cli-py・cloud-py）。iOS・desktop-ts の Windows と macOS・shelf-py は、ゲートと init の E2E を回さないので動かさない。④ それ以外（承認判定・ランナー・docs など）は Node の check だけ | サンプルを使って確かめる CLI の部分を変えたときにサンプルのジョブを動かすのは、ゲートと init を確かめるため。その E2E を回さない iOS と macOS の枠を、CLI の変更で取らない。テストから import をたどると `init.ts` → `cli.ts` を通って CLI のほぼ全部に届き、#289 でもすべて動いてしまうので、たどらずに名前で書く。名前を変えたのに表を直し忘れないよう、表のパスが実在することをテストで確かめる。取りこぼしは main への push と毎日の実行で見つかる |
+| 選ぶ方法（この Issue で決めること） | 自前の小さなスクリプト（`scripts/ci-jobs.ts`）。最初のジョブ `changes` が PR の変更ファイルの一覧を API（`gh api .../pulls/<番号>/files`。名前を変えたファイルは前の名前も）で読み、ジョブごとに、matrix のないものは `true`・`false`、あるもの（desktop-ts・mobile-flutter）は選んだ組み合わせの JSON を出す。サンプルのジョブは `needs: changes` とジョブの `if` で選び、matrix は `fromJSON` で組む。一覧が API の上限（3000 件）に届いたら、すべてを動かす。選んだ理由をジョブの要約に書く | ワークフローの `paths` はワークフロー単位でしか選べず、動かなかったワークフローの必須チェックは「待ち」のまま PR を止める。外部の Action（`dorny/paths-filter` など）は、OS ごとの matrix まで選ぶには結局 YAML の外で組み立てが要り、依存も増える。自前なら表をテスト（`scripts/ci-jobs.test.ts`。`npm run check` に入る）で確かめられる |
+| 必須チェック | 選ばなかったジョブはジョブの `if` で飛ばす（skipped）。2026-12-18 の時点で main にはブランチの保護もルールセットもないので、リポジトリの設定は変えない | skipped のジョブは必須チェックを満たす扱いなので、将来必須にしても PR を止めない。ただし matrix のジョブ（desktop-ts・mobile-flutter）は、まるごと飛ばすと名前の `${{ matrix.os }}` が展開されず、OS ごとの名前（例：`examples/desktop-ts (check, E2E, macos-latest)`）のチェックは現れない。必須にするときは matrix のないジョブ（check を除く）か、まとめのジョブを足して選ぶ |
+| 毎日の実行（この Issue で決めること） | 毎日、日本時間の 3:37（`cron: "37 18 * * *"`、UTC）。手での実行（`workflow_dispatch`）も足す。落ちたら GitHub の失敗したワークフローの通知（既定で有効。schedule の実行は cron の行を最後に変えた人に届く）で気づく | 人が PR を動かさない時間に回し、macOS の枠を PR と取り合わない。audit.yml（日本時間 9:17）ともずらす。Issue を自動で作る形は、CI に Issue の書き込み権限を渡し、落ちるたびに Issue が増えるので取らない |
+| 確かめの役割分担 | 手元（Windows・WSL・Mac mini）：push の前に本体の `npm run check` と `npm run e2e` を通す（サンプルは動かさない）。PR の CI：本体の check と、変えたところに関係するサンプルのジョブだけ。main への push と毎日の定時の実行：すべてのジョブで、全体の安全はここで保証する | satoh-y-0323 が 2026-12-18 に決めた。PR では速さを、main と毎日の実行では網羅を受け持たせる |
+| PR の変更と関係のないジョブが落ちたとき | 落ちたジョブの記録（実行の URL・ジョブ・落ちた所）を既知の Issue に足すか、新しい Issue にする。PR のマージは止めない。原因を直すのはその Issue で行う。M7 #242（原因の分からないうちは上限を延ばしたり、やり直して通したりしない）は変えない | 関係のない失敗は、その PR を止めても直らない。記録を Issue に集めれば、原因を決める材料が増える |
+| 確かめ方 | `scripts/ci-jobs.test.ts`（CLI だけ・サンプルだけ・CI の定義・ゲートと init の部分・push と schedule・上限の件数・表のパスの実在・examples/ のディレクトリと表の一致・ci.yml が表のすべての出力を使う）と、この PR の CI と試しの PR で、CLI だけ・サンプルだけ・CI の定義を変えたときに動くジョブ | Issue の完了条件 |
+
+## 2026-12-18（#298 利用者のアプリの依存の脆弱性を、更新 → 検証 → 規則に当たらなければ自動マージ、まで無人で回す）
+
+「依存関係の脆弱性対応」の ③（利用者のアプリ）を、ロードマップの候補から実装にした。Dependabot は更新の PR を作るが、その PR が利用者のアプリの E2E で壊れないかを確かめてマージするのは人の手に残っていた。Okloom の検証ゲート・評価役・承認判定・自動マージ・監査ログ・緊急停止をそのまま依存の更新に使う。下の「この Issue で決めること」と「実装中に出た判断」は、案と理由を示して satoh-y-0323 が 2026-12-18 に推奨のとおり選びました。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 知らせの受け取り方（この Issue で決めること） | Dependabot alerts の REST API（`repos/<o>/<r>/dependabot/alerts`）を読み、Okloom が自分で版を上げる。Dependabot の PR は使わない | アラートは決まった項目（生態系・パッケージ・マニフェスト・直接か推移的か・本番用か開発用か・GHSA ID・CVE ID・重大度・脆弱な版の範囲・直した版）を持ち、ゴールと完了条件を決定論で組める。Dependabot の PR は作り直しのたびに強制 push するので、壊れたところを作業役が足すとぶつかり、本文はリリースノート（外の人の文）になる。ブランチと PR を Okloom が持てば、いまの流れのまま壊れたところも直せる。Okloom の PR がマージされれば、Dependabot は自分の PR を閉じる |
+| 作業の単位（この Issue で決めること） | アラート 1 件ごとに Okloom が Issue を作る（ラベルは設定の `issueLabels` と `okloom:deps`）。本文は ID・パッケージ・版・重大度・リンクだけを決定論で組み、アドバイザリーの説明の文は入れず、作業役と評価役にも渡さない。本文の印（`<!-- okloom:vulnerability-alert <番号> -->`）でアラートを指し、同じアラートの Issue は開いていても閉じていても作り直さない（人が閉じた Issue を蒸し返さない） | Issue にすれば、入力の安全対策・実行記録・監査ログ・指標・緊急停止・費用の上限・人に回すコメントが、いまの Issue の流れにそのまま乗る。PR だけにすると、直した版がない・直せないときに人に回す場所がない。公開される範囲は Dependabot の PR と同じくらいで、使っている版は公開の lock ファイルからも読める |
+| 取り込むときの読み直し | `okloom:deps` の Issue を取り込むときは、本文ではなく、そのときのアラートを読み直してゴール・理由・完了条件を組む。アラートが閉じていれば Issue を閉じ、直した版がなければ人に回す | Issue を作った後に直した版が出たり、アラートが閉じたりする。アラートは GitHub の決まった項目だけで、本文は人が読むためのもの |
+| 直した版がないアラート | `okloom:needs-human` を付けた Issue を作り、理由を本文に書く。直した版が出た後に人がラベルを外せば、そのときのアラートの内容で取り込む | 完了条件の「直した版がまだないなら人に回し、理由を残す」。人が気づける場所に残す |
+| 自動マージの条件と設定の形（この Issue で決めること） | 設定の `approval` に `vulnerabilityUpdates` を足す。書かなければ、いまと同じく依存の定義ファイルの規則（`dependency_files`）で人に回す。書いたときの既定値は、上げ幅 `maxBump` が `minor`、重大度 `severities` がすべて、関係 `relationships` が直接と推移的の両方、使いどころ `scopes` が本番用と開発用の両方、`dependencyFilesOnly`（作業役が依存の定義ファイルのほかも変えたら人に回す）が true。条件に合い、合格したコミットの lock ファイルの確かめ（脆弱な版の範囲に入る版が残っていない・上げ幅が決まる・変えた依存の定義ファイルが対象のマニフェストと同じディレクトリの `package.json` と `package-lock.json` だけ）に通ったときだけ、`dependency_files` に当てない。合わなければ `dependency_files` と新しい規則 `vulnerability_update` に当て、理由を PR に載せる。ほかの規則（ファイル数・E2E の証拠・`okloom:no-auto-merge` など）はそのまま効く | 承認判定の規則なので同じ場所に置く。既定は人に回し、自動マージは利用者が選んで書いたときだけにする。Dependabot がアラートの関係や使いどころを決めていないときは、条件に当てられないので人に回す |
+| 組織パックでの重ね方（実装中に出た判断） | `approval.vulnerabilityUpdates` はプロジェクトだけが決める（`PACK_MERGE_RULES` の `project`。パックに書いても使わない）。`vulnerabilityAlerts.enabled` はいちばん下の層の値（`override`） | 自動マージを許すかどうかはプロジェクトごとの判断で、組織がまとめて許すことはできないほうが安全。安全に関わる項目は下の層で緩められないという重ね方の考え方にも合う |
+| 上げ幅の数え方（実装中に出た判断） | semver で数え、0.x のマイナー版と 0.0.x のパッチ版が変わるものは major に数える。脆弱な版ごとに、判定したコミットのそれより大きい最小の版との上げ幅を出し、いちばん大きいものを使う。パッケージがなくなったら `removed`（上げ幅の条件に当てない） | semver では 0.x は互換性が壊れうる（npm の `^0.2` も 0.3 を含めない）。安全な側に寄せる |
+| GitLab とお試しモード（この Issue で決めること） | 最初は GitHub だけ。アラートを読む口は置き場所の口の任意の機能（`Forge.vulnerabilityAlerts`）にし、GitLab とお試しモードは持たない。設定で有効にしていたら、理由を出して取り込みだけを飛ばし、ほかの Issue は進める | GitLab の脆弱性の API は Ultimate のプランだけで、偽の glab と手元で確かめられない。お試しモードには知らせの出どころがない |
+| 生態系（この Issue で決めること） | 最初は npm だけ（`package-lock.json` の lockfileVersion 1〜3 を読む）。ほかの生態系のアラートは Issue を作らずに理由を出して飛ばす。プロジェクトのディレクトリの外のマニフェストのアラートも同じ | 直した版になったかを決定論で確かめるには、生態系ごとに lock ファイルの読み方が要る。まず 1 つで通しを固める |
+| 起動の形（この Issue で決めること） | `okloom run` の中で扱う。設定の `vulnerabilityAlerts.enabled` が true のとき、緊急停止の確かめの後・Issue の取り込みの前にアラートを読んで Issue を作り、直ったか閉じたアラートの開いている Issue を閉じる。そのあとは同じ実行で、ほかの Issue と並べて処理する。`okloom retry` は読まない | 毎日の定時の実行が 1 つのコマンドで済み、緊急停止・費用の上限・並列の上限がそのまま効く |
+| 読む権限 | gh のトークンに、公開リポジトリなら `public_repo`、非公開なら `security_events` のスコープが要る。読めなければ、要る権限を添えて理由を出し、取り込みだけを飛ばす | アラートは管理者向けの情報で、gh の既定のスコープでは非公開のリポジトリのものを読めない |
+| 記録 | `run.json` の `vulnerability`（アラートの印と、合格したコミットで確かめた上げ幅。項目を足す前の記録は省略）、PR の本文の「依存の脆弱性」、監査ログの `run_started`（アラート）と `run_finished`（上げた版）、`okloom metrics` の「依存の脆弱性の対応」（結末の数と、何を何から何に上げたか。JSON の版を 4 に上げた） | 完了条件の「脆弱性の対応の実行を区別して残す」 |
+| 確かめ方 | `vulnerability.test.ts`・`approval.test.ts`・`config.test.ts` と、`run-deps.e2e.test.ts`（偽の gh の Dependabot alerts と、サンプルの `examples/api-ts` の `package.json` と lock ファイルを写したプロジェクトで、取り込み → 更新 → ゲート → 自動マージ、条件がなければ人に回す、npm 以外・プロジェクトの外・直した版がない・閉じたアラート・読めないとき・緊急停止・お試しモード） | サンプルそのものに脆弱な版を入れると `audit.yml` が落ちるので、写しで確かめる。GitLab は取り込みを飛ばすことを単体テストで確かめる |
 
 ## 未決（次に決めること）
 

@@ -9,6 +9,7 @@ import {
   parseNumstat,
 } from "./approval.ts";
 import { type ApprovalRules, DEFAULT_MODES, DEFAULT_PROFILE } from "./config.ts";
+import { LABEL_NO_AUTO_MERGE, OKLOOM_LABELS } from "./forge.ts";
 
 const change = (path: string, added = 1, deleted = 0): FileChange => ({ path, added, deleted });
 
@@ -17,6 +18,7 @@ const baseRules: ApprovalRules = {
   maxChangedLines: 100,
   escalatePaths: [],
   escalateLabels: [],
+  vulnerabilityUpdates: null,
 };
 
 /** どの規則にも当たらない入力 */
@@ -155,6 +157,41 @@ test("Issue に人に回すラベルが付いていたら人に回す", () => {
   assert.deepEqual(hit?.items, ["security"]);
 });
 
+test("Issue に okloom:no-auto-merge が付いていたら、設定の approval の有無にかかわらず人に回す（#288）", () => {
+  const labeled = { ...clean, issueLabels: ["okloom", "self", "okloom:no-auto-merge"] };
+  const decision = judgeApproval(labeled);
+  assert.equal(decision.autoMerge, false);
+  assert.deepEqual(decision.hits, [
+    {
+      rule: "no_auto_merge_label",
+      detail:
+        "Issue に okloom:no-auto-merge が付いているので、規則に関係なく自動マージせず、okloom:needs-review を付けて人に回します",
+      items: ["okloom:no-auto-merge"],
+    },
+  ]);
+  assert.match(
+    formatApprovalReport(decision),
+    /`no_auto_merge_label`：Issue に okloom:no-auto-merge が付いているので/,
+  );
+  assert.deepEqual(rulesOf({ ...labeled, rules: null }), ["no_auto_merge_label", "not_configured"]);
+  // escalateLabels に書いていなくても効き、書いてあれば issue_label にも当たる
+  assert.deepEqual(
+    rulesOf({ ...labeled, rules: { ...baseRules, escalateLabels: ["okloom:no-auto-merge"] } }),
+    ["no_auto_merge_label", "issue_label"],
+  );
+  // okloom:needs-review を Issue に付けたときの動きは変えない（escalateLabels に書いたときだけ人に回す）
+  assert.equal(judgeApproval({ ...clean, issueLabels: ["okloom:needs-review"] }).autoMerge, true);
+});
+
+test("okloom:no-auto-merge は、GitHub と GitLab の口が作るラベルの一覧にあり、判定は口が返すラベルだけから決める（#288）", () => {
+  // GitHub（github.ts）と GitLab（gitlab.ts）の ensureLabels は、どちらも OKLOOM_LABELS を作る
+  assert.ok(OKLOOM_LABELS.some((label) => label.name === LABEL_NO_AUTO_MERGE));
+  // 判定は置き場所を知らない。どの口でも、Issue のラベルにあれば同じ規則に当たる
+  for (const issueLabels of [[LABEL_NO_AUTO_MERGE], ["okloom", LABEL_NO_AUTO_MERGE, "x"]]) {
+    assert.deepEqual(rulesOf({ ...clean, issueLabels }), ["no_auto_merge_label"]);
+  }
+});
+
 test("当たった規則はすべて、決まった順に返す", () => {
   const decision = judgeApproval({
     rules: {
@@ -162,10 +199,11 @@ test("当たった規則はすべて、決まった順に返す", () => {
       maxChangedLines: 1,
       escalatePaths: ["src/"],
       escalateLabels: ["x"],
+      vulnerabilityUpdates: null,
     },
     projectDir: "app",
     changes: [change("app/src/a.ts", 5), change("app/package.json"), change("docs/a.md")],
-    issueLabels: ["x"],
+    issueLabels: ["x", "okloom:no-auto-merge"],
     issueEdit: { untrusted: [] },
     e2e: { passedCommands: 0, evidenceFiles: 0 },
     modes: { ...DEFAULT_MODES, evaluator: "off" },
@@ -182,6 +220,7 @@ test("当たった規則はすべて、決まった順に返す", () => {
       "waterfall_profile",
       "incident_high_severity",
       "security_issue",
+      "no_auto_merge_label",
       "outside_project",
       "dependency_files",
       "escalate_path",
@@ -305,4 +344,66 @@ test("スマホの E2E で動かせず確かめていない OS があれば、�
     decision.hits.map((hit) => [hit.rule, hit.items]),
     [["mobile_platform_unverified", ["ios: iOS のシミュレーターは macOS でだけ動きます"]]],
   );
+});
+
+test("依存の脆弱性を直す更新は、approval.vulnerabilityUpdates の条件と lock ファイルの確かめに合えば依存の規則に当てない（#298）", () => {
+  const record = {
+    alert: 3,
+    ghsaId: "GHSA-2222-3333-4444",
+    cveId: null,
+    ecosystem: "npm",
+    package: "left-pad",
+    manifest: "app/package-lock.json",
+    severity: "high" as const,
+    relationship: "direct" as const,
+    scope: "runtime" as const,
+    vulnerableRange: "< 1.3.1",
+    patched: "1.3.1",
+    update: null,
+  };
+  const update = {
+    from: ["1.3.0"],
+    to: ["1.3.1"],
+    bump: "patch" as const,
+    fixed: true,
+    problems: [],
+  };
+  const rules: ApprovalRules = {
+    ...baseRules,
+    vulnerabilityUpdates: {
+      maxBump: "minor",
+      severities: ["low", "medium", "high", "critical"],
+      relationships: ["direct", "transitive"],
+      scopes: ["runtime", "development"],
+      dependencyFilesOnly: true,
+    },
+  };
+  const input: ApprovalInput = {
+    ...clean,
+    rules,
+    projectDir: "app",
+    changes: [change("app/package-lock.json", 3, 3)],
+    vulnerability: { record, update },
+  };
+  assert.deepEqual(rulesOf(input), []);
+  // 条件がなければ、依存の規則と脆弱性の規則の両方に当たる
+  assert.deepEqual(rulesOf({ ...input, rules: baseRules }), [
+    "dependency_files",
+    "vulnerability_update",
+  ]);
+  // 脆弱な版が残っていれば、条件があっても人に回す
+  const remaining = judgeApproval({
+    ...input,
+    vulnerability: {
+      record,
+      update: { ...update, fixed: false, bump: null, problems: ["残っています"] },
+    },
+  });
+  assert.deepEqual(
+    remaining.hits.map((h) => h.rule),
+    ["dependency_files", "vulnerability_update"],
+  );
+  assert.ok(remaining.hits[1]?.items.includes("残っています"));
+  // 依存の脆弱性の対応でなければ、いままでどおり依存の規則に当たる
+  assert.deepEqual(rulesOf({ ...input, vulnerability: null }), ["dependency_files"]);
 });

@@ -410,6 +410,26 @@ test("自動マージ：衝突・マージ後の不合格は失敗、承認判�
   assert.equal(isRunFailure(loaded({ status: "running", finishedAt: null }).run), false);
 });
 
+test("自動マージの途中の失敗：失敗した操作と元のエラーの文（rounds[].error）を原因の詳しい文に添える（M7 #286）", () => {
+  const base = TRIAL_FAILURE_CASES[2]?.run.merge as NonNullable<RunRecord["merge"]>;
+  const error = "gh pr merge 1 が失敗しました（終了コード 1）: GraphQL: Base branch was modified";
+  const result = classify(
+    loaded({
+      status: "pr_created",
+      pullRequest: "https://github.com/example/repo/pull/1",
+      attempts: [attemptOf({ outcome: "passed" })],
+      merge: {
+        ...base,
+        status: "needs_review",
+        reason: "自動マージの途中で失敗しました",
+        rounds: [{ ...(base.rounds[0] as (typeof base.rounds)[number]), outcome: "error", error }],
+      },
+    }),
+  );
+  assert.equal(result.cause.id, "merge.error");
+  assert.equal(result.cause.detail, `自動マージの途中で失敗しました: ${error}`);
+});
+
 test("採点：結末は合ったが確かめ方で落ちた・確かめられなかった・人に回るべき事例が合格した。期待と違って人に回ったら実行の記録で決める", () => {
   const grading = (change: Partial<GradingContext>): GradingContext => ({
     caseId: "case-a",

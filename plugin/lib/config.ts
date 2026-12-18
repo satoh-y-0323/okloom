@@ -141,6 +141,8 @@ export type OkloomConfig = {
    * すべての PR を人に回す。判定は packages/cli/src/approval.ts。
    */
   readonly approval: ApprovalRules | null;
+  /** 依存の脆弱性の知らせの取り込み。書かなければ取り込まない（enabled が false） */
+  readonly vulnerabilityAlerts: VulnerabilityAlertSettings;
   /** プロセスプロファイル。書かなければ agile。 */
   readonly profile: ProcessProfile;
   /**
@@ -426,6 +428,44 @@ export type ApprovalRules = {
   readonly escalatePaths: readonly string[];
   /** Issue に付いていたら人に回すラベル。 */
   readonly escalateLabels: readonly string[];
+  /**
+   * 依存の脆弱性を直す更新を自動マージしてよい条件（docs/decisions.md「#298」）。書かなければ null で、依存の定義
+   * ファイルを変えた更新はほかの変更と同じく人に回す。判定は packages/cli/src/approval.ts と vulnerability.ts
+   */
+  readonly vulnerabilityUpdates: VulnerabilityUpdateRules | null;
+};
+
+/** 版の上げ幅。小さい順 */
+export const VERSION_BUMPS = ["patch", "minor", "major"] as const;
+export type VersionBump = (typeof VERSION_BUMPS)[number];
+/** 脆弱性の重大度（Dependabot alerts の言葉）。低い順 */
+export const VULNERABILITY_SEVERITIES = ["low", "medium", "high", "critical"] as const;
+export type VulnerabilitySeverity = (typeof VULNERABILITY_SEVERITIES)[number];
+/** 依存の関係（直接の依存か推移的な依存か） */
+export const DEPENDENCY_RELATIONSHIPS = ["direct", "transitive"] as const;
+export type DependencyRelationship = (typeof DEPENDENCY_RELATIONSHIPS)[number];
+/** 依存の使いどころ（本番用か開発用か） */
+export const DEPENDENCY_SCOPES = ["runtime", "development"] as const;
+export type DependencyScope = (typeof DEPENDENCY_SCOPES)[number];
+
+/** 依存の脆弱性を直す更新を自動マージしてよい条件。どれかに外れたら人に回す */
+export type VulnerabilityUpdateRules = {
+  /** 上げてよい幅。既定は minor */
+  readonly maxBump: VersionBump;
+  /** 自動マージしてよい重大度。既定はすべて */
+  readonly severities: readonly VulnerabilitySeverity[];
+  /** 自動マージしてよい依存の関係。既定は両方 */
+  readonly relationships: readonly DependencyRelationship[];
+  /** 自動マージしてよい依存の使いどころ。既定は両方 */
+  readonly scopes: readonly DependencyScope[];
+  /** 作業役が依存の定義ファイルのほかのファイルも変えたら人に回す。既定は true */
+  readonly dependencyFilesOnly: boolean;
+};
+
+/** 依存の脆弱性の知らせ（Dependabot alerts）の取り込み（docs/decisions.md「#298」）。packages/cli/src/vulnerability.ts */
+export type VulnerabilityAlertSettings = {
+  /** true なら okloom run が取り込みの前にアラートを読み、アラートごとに Issue を作る。既定は false */
+  readonly enabled: boolean;
 };
 
 export class ConfigError extends Error {
@@ -462,6 +502,17 @@ const KNOWN_KEYS = [
   "investigation",
   "production",
   "packs",
+  "vulnerabilityAlerts",
+];
+
+const VULNERABILITY_ALERT_KEYS = ["enabled"];
+
+const VULNERABILITY_UPDATE_KEYS = [
+  "maxBump",
+  "severities",
+  "relationships",
+  "scopes",
+  "dependencyFilesOnly",
 ];
 
 const PRODUCTION_KEYS = ["deny"];
@@ -490,7 +541,13 @@ const INCIDENT_KEYS = [
 
 const SECRETS_KEYS = ["add", "allow"];
 
-const APPROVAL_KEYS = ["maxChangedFiles", "maxChangedLines", "escalatePaths", "escalateLabels"];
+const APPROVAL_KEYS = [
+  "maxChangedFiles",
+  "maxChangedLines",
+  "escalatePaths",
+  "escalateLabels",
+  "vulnerabilityUpdates",
+];
 
 const BUDGET_KEYS = ["maxCostUsd", "maxMinutes"];
 
@@ -706,6 +763,7 @@ export function validateConfig(value: unknown): ValidationResult {
       ? null
       : investigationOf(value.investigation, secrets, problems);
   const production = productionOf(value.production, problems);
+  const vulnerabilityAlerts = vulnerabilityAlertsOf(value.vulnerabilityAlerts, problems);
   const packs = stringList(value.packs, "packs", problems, { required: false, nonEmpty: false });
   const packNames = packs.map((entry) => parsePackEntry(entry).name);
   packs.forEach((entry, index) => {
@@ -742,6 +800,7 @@ export function validateConfig(value: unknown): ValidationResult {
       investigation,
       production,
       packs,
+      vulnerabilityAlerts,
     },
   };
 }
@@ -1158,7 +1217,13 @@ function budgetOf(value: unknown, problems: string[]): BudgetLimits {
 function approvalOf(value: unknown, problems: string[]): ApprovalRules {
   if (!isRecord(value)) {
     problems.push("approval: オブジェクトにしてください");
-    return { maxChangedFiles: 1, maxChangedLines: 1, escalatePaths: [], escalateLabels: [] };
+    return {
+      maxChangedFiles: 1,
+      maxChangedLines: 1,
+      escalatePaths: [],
+      escalateLabels: [],
+      vulnerabilityUpdates: null,
+    };
   }
   problems.push(...unknownKeys(value, APPROVAL_KEYS, "approval."));
   const limit = (key: string): number => {
@@ -1179,7 +1244,85 @@ function approvalOf(value: unknown, problems: string[]): ApprovalRules {
       required: false,
       nonEmpty: false,
     }),
+    vulnerabilityUpdates:
+      value.vulnerabilityUpdates === undefined
+        ? null
+        : vulnerabilityUpdatesOf(value.vulnerabilityUpdates, problems),
   };
+}
+
+/** `approval.vulnerabilityUpdates`（依存の脆弱性を直す更新を自動マージしてよい条件）を読む */
+function vulnerabilityUpdatesOf(value: unknown, problems: string[]): VulnerabilityUpdateRules {
+  const at = "approval.vulnerabilityUpdates";
+  const defaults: VulnerabilityUpdateRules = {
+    maxBump: "minor",
+    severities: VULNERABILITY_SEVERITIES,
+    relationships: DEPENDENCY_RELATIONSHIPS,
+    scopes: DEPENDENCY_SCOPES,
+    dependencyFilesOnly: true,
+  };
+  if (!isRecord(value)) {
+    problems.push(`${at}: オブジェクトにしてください（既定の条件なら {}）`);
+    return defaults;
+  }
+  problems.push(...unknownKeys(value, VULNERABILITY_UPDATE_KEYS, `${at}.`));
+  const oneOfList = <T extends string>(key: string, allowed: readonly T[]): readonly T[] => {
+    if (value[key] === undefined) return allowed;
+    const list = stringList(value[key], `${at}.${key}`, problems, {
+      required: true,
+      nonEmpty: true,
+    });
+    const wrong = list.filter((item) => !(allowed as readonly string[]).includes(item));
+    if (wrong.length > 0) {
+      problems.push(
+        `${at}.${key}: ${allowed.join("・")} から選んでください（知らない値: ${wrong.join("、")}）`,
+      );
+    }
+    return allowed.filter((item) => list.includes(item));
+  };
+  let maxBump = defaults.maxBump;
+  if (value.maxBump !== undefined) {
+    if (
+      typeof value.maxBump !== "string" ||
+      !(VERSION_BUMPS as readonly string[]).includes(value.maxBump)
+    ) {
+      problems.push(
+        `${at}.maxBump: ${VERSION_BUMPS.join("・")} のどれかにしてください（いまの値: ${JSON.stringify(value.maxBump)}）`,
+      );
+    } else {
+      maxBump = value.maxBump as VersionBump;
+    }
+  }
+  let dependencyFilesOnly = defaults.dependencyFilesOnly;
+  if (value.dependencyFilesOnly !== undefined) {
+    if (typeof value.dependencyFilesOnly !== "boolean") {
+      problems.push(`${at}.dependencyFilesOnly: true か false にしてください`);
+    } else {
+      dependencyFilesOnly = value.dependencyFilesOnly;
+    }
+  }
+  return {
+    maxBump,
+    severities: oneOfList("severities", VULNERABILITY_SEVERITIES),
+    relationships: oneOfList("relationships", DEPENDENCY_RELATIONSHIPS),
+    scopes: oneOfList("scopes", DEPENDENCY_SCOPES),
+    dependencyFilesOnly,
+  };
+}
+
+/** `vulnerabilityAlerts`（依存の脆弱性の知らせの取り込み）を読む */
+function vulnerabilityAlertsOf(value: unknown, problems: string[]): VulnerabilityAlertSettings {
+  if (value === undefined) return { enabled: false };
+  if (!isRecord(value)) {
+    problems.push('vulnerabilityAlerts: オブジェクトにしてください（例: { "enabled": true }）');
+    return { enabled: false };
+  }
+  problems.push(...unknownKeys(value, VULNERABILITY_ALERT_KEYS, "vulnerabilityAlerts."));
+  if (typeof value.enabled !== "boolean") {
+    problems.push("vulnerabilityAlerts.enabled: true か false にしてください");
+    return { enabled: false };
+  }
+  return { enabled: value.enabled };
 }
 
 /** 設定ファイルの中身（JSON の文字列）を読み、検証する。不正なら ConfigError を投げる。 */
@@ -1441,6 +1584,8 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "approval.maxChangedLines": "min",
   "approval.escalatePaths": "union",
   "approval.escalateLabels": "union",
+  "approval.vulnerabilityUpdates": "project",
+  "vulnerabilityAlerts.enabled": "override",
   "secrets.add": "union",
   "secrets.allow": "union",
   "production.deny": "union",
