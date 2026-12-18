@@ -302,6 +302,7 @@ test("自動マージをやめるときの PR のコメントと、マージ後�
         approval: null,
         outcome: "conflict",
         ci: null,
+        error: null,
       },
     ],
   });

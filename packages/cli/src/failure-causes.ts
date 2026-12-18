@@ -185,7 +185,9 @@ function mergeFailure(run: RunRecord): Cause | null {
   if (merge.status !== "needs_review") return null;
   const last = merge.rounds[merge.rounds.length - 1];
   if (last === undefined || !MERGE_FAILURE_ROUNDS.has(last.outcome)) return null;
-  return cause(`merge.${last.outcome}`, merge.reason ?? `${last.round} 巡目: ${last.outcome}`);
+  const detail = merge.reason ?? `${last.round} 巡目: ${last.outcome}`;
+  // 失敗した操作と元のエラーの文があれば添える（M7 #286）
+  return cause(`merge.${last.outcome}`, last.error === null ? detail : `${detail}: ${last.error}`);
 }
 
 /** okloom run の実行が失敗か（上の「何を失敗に数えるか」） */

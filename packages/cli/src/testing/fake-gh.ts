@@ -62,6 +62,8 @@
  *
  * 状態の issueEdits で、ほかの人が Issue の題名や本文、replies のコメントを書き換えたり消したりしたことにできる
  * （取り込んだ後の書き換えの試験）。addLabels で、ほかの人が Issue にラベルを付けたことにもできる（緊急停止の試験）。
+ * 状態の failOnce で、引数が決まった並びで始まる次の呼び出しを、決まったエラー出力と終了コードで 1 回だけ失敗させる
+ * （自動マージの途中の失敗の試験）。
  *
  * origin は手元の bare リポジトリ（パス）であること。状態の読み書きは、同時に動く複数のランナーから
  * 呼ばれても壊れないよう、状態の隣の <状態>.lock で 1 つずつにする。
@@ -236,6 +238,11 @@ export type FakeGhState = {
    * Okloom の確認とマージの間に入った競合を作る）。使ったら消す
    */
   raceBeforeMerge?: string;
+  /**
+   * 引数がこの並び（args）で始まる次の gh の呼び出しを、決まったエラー出力（stderr）と終了コード（exitCode）で
+   * 1 回だけ失敗させる（自動マージの途中の失敗の再現。M7 #286）。使ったら消す
+   */
+  failOnce?: Array<{ args: string[]; stderr: string; exitCode: number }>;
   /**
    * リポジトリの既定のブランチ。無ければ main。PR の `Closes #<番号>` は、ここへのマージでだけ効く。
    * `gh repo view --json defaultBranchRef` もこれを返す
@@ -593,6 +600,16 @@ function handle(statePath: string): void {
   const args = process.argv.slice(2);
   appendFileSync(`${statePath}.calls.jsonl`, `${JSON.stringify({ args, cwd: process.cwd() })}\n`);
   const state = JSON.parse(readFileSync(statePath, "utf8")) as FakeGhState;
+  const failing = (state.failOnce ?? []).findIndex((f) =>
+    f.args.every((arg, i) => args[i] === arg),
+  );
+  if (failing >= 0) {
+    const [injected] = (state.failOnce ?? []).splice(failing, 1);
+    writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+    process.stderr.write(`${injected?.stderr ?? ""}\n`);
+    process.exitCode = injected?.exitCode ?? 1;
+    return;
+  }
   const [group, command, ...rest] = args;
   if (group === "api") {
     handleApi(state, args.slice(1));
