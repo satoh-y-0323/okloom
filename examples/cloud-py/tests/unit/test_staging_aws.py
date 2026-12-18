@@ -23,6 +23,20 @@ REGION = "ap-northeast-1"
 PROJECT = Path(__file__).resolve().parents[2]
 
 
+def staging_config() -> dict[str, Any]:
+    """Okloom の設定の `staging`。設定か `staging` がないなら、設定を確かめるテストを飛ばす。
+
+    okloom init の試験は、手で書いた設定のない状態からサンプルの check を動かし、init が作る
+    設定には `staging` がない（ステージングの段は人が足す）。
+    """
+    path = PROJECT / ".okloom" / "config.json"
+    config = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if "staging" not in config:
+        pytest.skip("設定にステージングの段がない（あるときだけ確かめる）")
+    staging: dict[str, Any] = config["staging"]
+    return staging
+
+
 @pytest.fixture
 def aws(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     for name in (
@@ -346,8 +360,7 @@ def test_identity_prints_account_id(capsys: pytest.CaptureFixture[str]) -> None:
 def test_sample_config_expects_account_ids() -> None:
     # 公開のサンプルは仮の値、写したリポジトリは本物のアカウント ID。どちらも同じ形なので、
     # テストは形だけを確かめる（公開のリポジトリに ID を書かないことは README の案内で守る）
-    config = json.loads((PROJECT / ".okloom" / "config.json").read_text(encoding="utf-8"))
-    expect = config["staging"]["identity"]["expect"]
+    expect = staging_config()["identity"]["expect"]
     assert isinstance(expect, list)
     assert expect
     assert all(isinstance(e, str) and re.fullmatch(r"[0-9]{12}", e) for e in expect)
@@ -475,8 +488,7 @@ def test_partial_aliases_fail_without_changes() -> None:
 
 
 def test_sample_config_maps_the_same_aliases() -> None:
-    config = json.loads((PROJECT / ".okloom" / "config.json").read_text(encoding="utf-8"))
-    assert config["staging"]["credentials"] == staging_aws.STAGING_ALIASES
+    assert staging_config()["credentials"] == staging_aws.STAGING_ALIASES
 
 
 @pytest.mark.usefixtures("aws")
