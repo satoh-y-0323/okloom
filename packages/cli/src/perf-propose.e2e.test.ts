@@ -16,6 +16,7 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -26,6 +27,7 @@ import { fileURLToPath } from "node:url";
 import { LABEL_PERF } from "./forge.ts";
 import { proposalKey, proposalKeyOf } from "./perf-profile.ts";
 import { CLAUDE_RECORD_FILE, LOGS_DIR, PROFILE_DIR, PROPOSALS_FILE } from "./perf-propose.ts";
+import { withRealPath } from "./real-path.ts";
 import { type CliRun, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
@@ -285,7 +287,11 @@ test("perf propose --run：プロファイラーの出力をまとめて伏せ�
   assert.equal(call.args[call.args.indexOf("--tools") + 1], "Read,Grep,Glob");
   const dir = recordDir(fixture);
   const addDirs = call.args.flatMap((arg, i) => (arg === "--add-dir" ? [call.args[i + 1]] : []));
-  assert.deepEqual(addDirs, [join(dir, PROFILE_DIR), join(dir, LOGS_DIR)]);
+  // git が返す置き場所は実体のパス（macOS の /private/var、Windows の長い名前）なので、実体のパスで比べる
+  assert.deepEqual(
+    addDirs.map((d) => realpathSync.native(d as string)),
+    [PROFILE_DIR, LOGS_DIR].map((d) => realpathSync.native(join(dir, d))),
+  );
   // 渡したプロンプトに手元のリポジトリの作業ツリーのパスと秘密がない（表はプロジェクトからの相対のパス）
   assert.ok(!call.prompt.includes(FAKE_TOKEN));
   assert.ok(!call.prompt.includes("file://"), call.prompt);
@@ -324,7 +330,9 @@ test("perf propose --run：プロファイラーの出力をまとめて伏せ�
   // 公開の場所に、手元のパスと秘密が出ない
   const published = JSON.stringify(state.issues);
   assert.ok(!published.includes(FAKE_TOKEN));
-  assert.ok(!published.replace(/\\\\/g, "/").includes(workDir.replace(/\\/g, "/")));
+  for (const path of withRealPath(workDir)) {
+    assert.ok(!published.replace(/\\\\/g, "/").includes(path.replace(/\\/g, "/")), path);
+  }
 
   // 捨てた案と理由を記録に残す
   const record = JSON.parse(readFileSync(join(dir, PROPOSALS_FILE), "utf8")) as {
