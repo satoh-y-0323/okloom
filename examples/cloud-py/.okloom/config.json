@@ -15,9 +15,23 @@
     "tests": ["tests/e2e/"]
   },
   "tests": ["tests/unit/"],
-  "protectedPaths": ["tests/e2e/", "pyproject.toml", "uv.lock", ".python-version"],
+  "protectedPaths": ["tests/e2e/", "pyproject.toml", "uv.lock", ".python-version", "staging/"],
   "issueLabels": ["okloom", "example:cloud-py"],
   "maxFailures": 3,
+  "staging": {
+    "credentials": {
+      "AWS_ACCESS_KEY_ID": "OKLOOM_STAGING_AWS_ACCESS_KEY_ID",
+      "AWS_SECRET_ACCESS_KEY": "OKLOOM_STAGING_AWS_SECRET_ACCESS_KEY",
+      "AWS_DEFAULT_REGION": "OKLOOM_STAGING_AWS_REGION"
+    },
+    "identity": {
+      "command": "uv run python staging/staging_aws.py identity",
+      "expect": ["okloom-staging-example"]
+    },
+    "deploy": ["uv run python staging/staging_aws.py deploy"],
+    "verify": ["uv run python staging/staging_aws.py verify"],
+    "cleanup": ["uv run python staging/staging_aws.py cleanup"]
+  },
   "approval": {
     "maxChangedFiles": 10,
     "maxChangedLines": 300

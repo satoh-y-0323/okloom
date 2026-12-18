@@ -2,14 +2,14 @@
 
 S3 に置かれた売上の CSV を日ごとに集計する、AWS Lambda の定期実行のジョブと HTTP のサービスです。Okloom の試行と評価に使う「利用者のアプリの代わり」で、Okloom 本体とは独立した Python のプロジェクトとして扱います。
 
-本物の AWS にはデプロイしません。手元と CI では、AWS のエミュレーター [moto](https://github.com/getmoto/moto) のサーバーを起動して E2E を動かします。Docker は要らず、Windows・Linux・macOS のどれでも動きます。
+手元と CI では、AWS のエミュレーター [moto](https://github.com/getmoto/moto) のサーバーを起動して E2E を動かします。Docker は要らず、Windows・Linux・macOS のどれでも動きます。本物の AWS に触れるのは、Okloom のステージングへのデプロイの段（下の「ステージング」）を人が明示して動かすときだけです。
 
 ## 必要なもの
 
 - [uv](https://docs.astral.sh/uv/) 0.13.13 以上
 - Python 3.14.11 以上（`.python-version` に書いてある版。`uv python install 3.14.11` で入れる）
 
-AWS のアカウントと認証情報は要りません。
+check と E2E には、AWS のアカウントと認証情報は要りません。
 
 ## 仕組み
 
@@ -21,7 +21,7 @@ AWS のアカウントと認証情報は要りません。
 - ジョブは同じ日をもう一度集計すると、その日の行をまるごと置き換える（冪等。入力から消えた店舗の行も消す）
 - CSV に誤りがあれば、何も書かずに失敗する。直してから再実行すれば集計できる
 - サービスは、日付の形の誤りを 400、集計のない日・知らないパスを 404、GET 以外を 405 で返す。エラーは `{"error": {"code", "message"}}` の形
-- 配置の定義は AWS SAM の `template.yaml`（記録として置く。デプロイはしない）
+- 配置の定義は AWS SAM の `template.yaml`。ステージングの一時環境では、引数 `ScheduleState=DISABLED` で毎日のスケジュールを止める（既定は動かす）
 
 ## 手動で起動する
 
@@ -74,10 +74,31 @@ check は lint・フォーマットの確認・型チェック・単体テスト
 | `src/dailysales/service.py` | 集計のサービスの handler |
 | `src/dailysales/invoke.py` | 手元での手動起動（イベントを組み立てて handler を呼ぶ） |
 | `src/dailysales/settings.py` | 環境変数から読む設定 |
-| `template.yaml` | AWS SAM の配置の定義（デプロイはしない） |
+| `template.yaml` | AWS SAM の配置の定義（ステージングの一時環境のスタックにだけデプロイする） |
+| `staging/staging_aws.py` | Okloom のステージングの段で動かす、一時環境の身元の確かめ・デプロイ・起動の確かめ・片付け・残りの確かめ |
+| `staging/iam-policy.json` | ステージングのデプロイ用の IAM ユーザーに付ける方針 |
 | `tests/unit/` | 単体テスト |
 | `tests/e2e/` | E2E（エミュレーター） |
 | `.okloom/config.json` | Okloom が読む設定。E2E の証拠は `e2e-results/`（git の対象外） |
+
+## ステージング（本物の AWS の一時環境）
+
+`.okloom/config.json` の `staging` は、Okloom のステージングへのデプロイの段（使い方ガイドの 3.8）の例です。検証と評価役に合格した変更を、実行ごとの一時環境（名前は Okloom が渡す `OKLOOM_STAGING_NAME`）にデプロイして起動を確かめ、成否にかかわらず消します。決めたことは `docs/decisions.md` の「#315」にあります。
+
+| 段 | コマンド | すること |
+|---|---|---|
+| 身元 | `uv run python staging/staging_aws.py identity` | アカウントのエイリアスを出す。Okloom が `staging.identity.expect` と照らし合わせ、合わなければデプロイしない |
+| デプロイ | `… deploy` | コードの置き場所のバケット（`<名前>-code-<8 文字>`）を作って zip を置き、`template.yaml` をスタック `<名前>` として作る（SAM の変換は CloudFormation の側でする。毎日のスケジュールは止める） |
+| 確かめ | `… verify` | 売上の CSV を 2 つ置いてジョブを起動し、サービスの関数 URL に署名したリクエストを 3 つ送る（200・400・404）。結果を `OKLOOM_STAGING_EVIDENCE` に `verify.json` と `service.har` で書く（URL は記録に残さない） |
+| 片付け | `… cleanup` | 売上のバケットを空にしてスタックを消し、Lambda のロググループと置き場所のバケットを消す。最後に残りを数え、残っていれば落ちる。2 回動かしても、何もなくても通る |
+| 残りの確かめ | `… remaining --name <名前> [--tagged]` | スタック・名前で始まるバケット・ロググループ（`--tagged` でタグ `okloom-staging=<名前>` の付いた資源も）を数える。人が後から確かめる用 |
+
+- 認証情報は、ステージングだけのアカウントの、`staging/iam-policy.json` を付けた IAM ユーザーのアクセスキーにする。ランナーの環境に別名（`OKLOOM_STAGING_AWS_ACCESS_KEY_ID`・`OKLOOM_STAGING_AWS_SECRET_ACCESS_KEY`・`OKLOOM_STAGING_AWS_REGION`）で置き、Okloom が段のコマンドにだけ `AWS_ACCESS_KEY_ID` などの名前で渡す
+- `staging.identity.expect` の `okloom-staging-example` は仮の値。ステージングのアカウントに付けたエイリアスに書き換える（アカウント ID は公開の設定に書かない）
+- 出力にはアカウント ID・URL・ARN を出さない（実行記録に残るため。失敗の理由の中の ARN とアカウント ID も伏せる）
+- 費用はステージングのアカウントの予算のアラート（月 5 ドル）で見張る。1 回の一時環境は 1 セント未満の見込み
+- `staging/` は保護されたパス（`protectedPaths`）。このスクリプトはステージングの認証情報で動くので、作業役には書き換えさせない。`template.yaml` は機能の追加で変わるので作業役が直せる（どう変えても `iam-policy.json` の範囲で止まる）
+- CI では動かさない。本物での確かめは `docs/trials/staging-315.md` の手順で人が手元で動かす
 
 ## 機能を足す候補（backlog）
 

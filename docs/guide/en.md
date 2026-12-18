@@ -368,6 +368,8 @@ The guards against touching production stay on.
 - The stage's commands are deploys by nature, so the built-in command rules do not apply to them; only `production.deny` in the config does (for example, list the production config name in `production.deny`). Setup, check, E2E, the performance tests and the worker's hook still stop commands that touch production
 - Okloom cannot read the cloud bill. Besides the temporary environment and cleanup, set a budget alert on the staging account on the cloud side
 
+An example that runs on real AWS is in the sample `examples/cloud-py`: its `.okloom/config.json` and `staging/staging_aws.py` (#315). The identity check uses the account alias instead of the account ID, so the account ID never goes into a public config. The deploy uses boto3 to create a CloudFormation stack without the AWS CLI or the SAM CLI; the cleanup removes the stack, the code bucket and the Lambda log groups, then counts what is left. The policy for the deploying IAM user is `staging/iam-policy.json`. See "ステージング" in the sample's README for details.
+
 What happens on failure is below. Records are kept in `staging` of the run record and in `staging` of each attempt (logs of each command in `staging-<attempt>/`, with credential values and secret patterns redacted).
 
 | What failed | What happens |

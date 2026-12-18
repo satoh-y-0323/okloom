@@ -1,7 +1,15 @@
-# AWS SAM の定義（どう配置するかの記録）。Okloom の試行ではデプロイしない。手元ではエミュレーター（moto）で E2E を動かす
+# AWS SAM の定義。手元ではエミュレーター（moto）で E2E を動かす。Okloom のステージングの段（設定の staging）では、
+# staging/staging_aws.py が実行ごとの一時環境のスタックとしてデプロイし、片付けで消す（docs/decisions.md「#315」）
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: 売上の CSV を日ごとに集計するジョブと、集計を返すサービス
+
+Parameters:
+  ScheduleState:
+    Type: String
+    Default: ENABLED
+    AllowedValues: [ENABLED, DISABLED]
+    Description: 毎日のスケジュールを動かすか（ステージングの一時環境では DISABLED）
 
 Globals:
   Function:
@@ -46,6 +54,7 @@ Resources:
           Type: ScheduleV2
           Properties:
             ScheduleExpression: cron(5 0 * * ? *)
+            State: !Ref ScheduleState
 
   SummaryService:
     Type: AWS::Serverless::Function

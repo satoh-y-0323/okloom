@@ -1,0 +1,188 @@
+"""ステージングのスクリプト（staging/staging_aws.py）の単体テスト。
+
+本物の AWS には触れない。片付けと残りの確かめは、moto を同じプロセスで動かす（mock_aws）。
+デプロイ（SAM の変換）は moto で再現できないので、組み立てる部品だけを確かめる。
+本物での確かめは通し試験（docs/trials/staging-315.md）でする。
+"""
+
+import io
+import json
+import zipfile
+from collections.abc import Iterator
+from pathlib import Path
+
+import boto3
+import pytest
+import staging_aws
+from moto import mock_aws
+
+REGION = "ap-northeast-1"
+PROJECT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture
+def aws(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    for name in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_SESSION_TOKEN", "AWS_ENDPOINT_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", REGION)
+    with mock_aws():
+        yield
+
+
+@pytest.mark.parametrize("name", ["okloom-run-1", "a", "okloom-" + "x" * 33])
+def test_staging_name_accepts_okloom_names(name: str) -> None:
+    assert staging_aws.staging_name(name) == name
+
+
+@pytest.mark.parametrize("name", [None, "", "Okloom-1", "1-okloom", "okloom_1", "a" * 41])
+def test_staging_name_rejects_others(name: str | None) -> None:
+    with pytest.raises(staging_aws.StagingError):
+        staging_aws.staging_name(name)
+
+
+def test_code_bucket_is_valid_and_hides_account() -> None:
+    bucket = staging_aws.code_bucket("okloom-" + "x" * 33, "123456789012")
+    assert len(bucket) <= 63
+    assert "123456789012" not in bucket
+    assert bucket == staging_aws.code_bucket("okloom-" + "x" * 33, "123456789012")
+    assert bucket != staging_aws.code_bucket("okloom-" + "x" * 33, "210987654321")
+
+
+def test_scrub_hides_arn_and_account() -> None:
+    text = "User: arn:aws:iam::123456789012:user/x is not authorized (account 123456789012)"
+    scrubbed = staging_aws.scrub(text)
+    assert "123456789012" not in scrubbed
+    assert "arn:aws" not in scrubbed
+    assert scrubbed.startswith("User: <ARN> is not authorized")
+
+
+def test_render_template_points_code_at_bucket() -> None:
+    text = (PROJECT / "template.yaml").read_text(encoding="utf-8")
+    rendered = staging_aws.render_template(text, "b", "code.zip")
+    assert "CodeUri: s3://b/code.zip" in rendered
+    assert "CodeUri: src/" not in rendered
+    # 毎日のスケジュールは引数で止められる
+    assert "State: !Ref ScheduleState" in rendered
+
+
+def test_render_template_needs_exactly_one_code_uri() -> None:
+    with pytest.raises(staging_aws.StagingError):
+        staging_aws.render_template("Globals: {}\n", "b", "code.zip")
+
+
+def test_package_code_is_the_package_only_and_stable() -> None:
+    first = staging_aws.package_code(PROJECT / "src")
+    assert first == staging_aws.package_code(PROJECT / "src")
+    names = zipfile.ZipFile(io.BytesIO(first)).namelist()
+    assert "dailysales/job.py" in names
+    assert "dailysales/service.py" in names
+    assert all(n.endswith(".py") and "__pycache__" not in n for n in names)
+
+
+def test_service_checks_record_har_without_real_url() -> None:
+    body = json.dumps({"date": staging_aws.VERIFY_DAY, "stores": staging_aws.VERIFY_STORES})
+    answers = {
+        f"/summaries/{staging_aws.VERIFY_DAY}": (200, body),
+        "/summaries/not-a-date": (400, "{}"),
+        "/summaries/2000-01-01": (404, "{}"),
+    }
+    checks, entries = staging_aws.service_checks(
+        answers.__getitem__, lambda: "2026-12-18T00:00:00Z"
+    )
+    assert [c.ok for c in checks] == [True, True, True]
+    har = staging_aws.har(entries)
+    assert [e["response"]["status"] for e in har["log"]["entries"]] == [200, 400, 404]
+    assert all(
+        e["request"]["url"].startswith("https://function-url.invalid/")
+        for e in har["log"]["entries"]
+    )
+
+
+def test_service_checks_fail_on_wrong_body_or_status() -> None:
+    answers = {
+        f"/summaries/{staging_aws.VERIFY_DAY}": (200, json.dumps({"date": "x", "stores": []})),
+        "/summaries/not-a-date": (500, "{}"),
+        "/summaries/2000-01-01": (404, "{}"),
+    }
+    checks, _ = staging_aws.service_checks(answers.__getitem__, lambda: "t")
+    assert [c.ok for c in checks] == [False, False, True]
+
+
+def make_environment(name: str) -> None:
+    """一時環境の代わり：スタック（中にバケット）・置き場所のバケット・Lambda のロググループ。"""
+    s3 = boto3.client("s3")
+    cloudformation = boto3.client("cloudformation")
+    template = {
+        "Resources": {
+            "SalesBucket": {
+                "Type": "AWS::S3::Bucket",
+                "Properties": {"BucketName": f"{name}-salesbucket-abc"},
+            }
+        }
+    }
+    cloudformation.create_stack(StackName=name, TemplateBody=json.dumps(template))
+    s3.put_object(Bucket=f"{name}-salesbucket-abc", Key="sales/a.csv", Body=b"x")
+    code = staging_aws.code_bucket(name, "123456789012")
+    s3.create_bucket(Bucket=code, CreateBucketConfiguration={"LocationConstraint": REGION})
+    s3.put_object(Bucket=code, Key="code.zip", Body=b"zip")
+    logs = boto3.client("logs")
+    logs.create_log_group(logGroupName=f"/aws/lambda/{name}-DailyJob-abc")
+    logs.create_log_group(logGroupName=f"/aws/lambda/{name}-SummaryService-abc")
+
+
+@pytest.mark.usefixtures("aws")
+def test_cleanup_removes_everything_and_leaves_others() -> None:
+    make_environment("okloom-run-1")
+    make_environment("okloom-run-10")
+    before = staging_aws.remaining("okloom-run-1", tagged=False)
+    assert before.stack is not None
+    assert len(before.buckets) == 2
+    assert len(before.log_groups) == 2
+
+    after = staging_aws.cleanup("okloom-run-1")
+    assert after.count() == 0
+    # 名前の頭が同じほかの一時環境には触れない
+    other = staging_aws.remaining("okloom-run-10", tagged=False)
+    assert other.stack is not None
+    assert len(other.buckets) == 2
+    assert len(other.log_groups) == 2
+
+
+@pytest.mark.usefixtures("aws")
+def test_cleanup_twice_and_without_environment_is_fine() -> None:
+    make_environment("okloom-run-2")
+    assert staging_aws.cleanup("okloom-run-2").count() == 0
+    assert staging_aws.cleanup("okloom-run-2").count() == 0
+    assert staging_aws.cleanup("okloom-never").count() == 0
+
+
+@pytest.mark.usefixtures("aws")
+def test_main_remaining_exit_code(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    make_environment("okloom-run-3")
+    monkeypatch.setenv(staging_aws.NAME_ENV, "okloom-run-3")
+    assert staging_aws.main(["remaining"]) == 1
+    assert staging_aws.main(["cleanup"]) == 0
+    assert staging_aws.main(["remaining", "--tagged"]) == 0
+    out = capsys.readouterr().out
+    assert "123456789012" not in out
+
+
+@pytest.mark.usefixtures("aws")
+def test_identity_prints_alias(capsys: pytest.CaptureFixture[str]) -> None:
+    assert staging_aws.main(["identity"]) == 1
+    assert "エイリアスがありません" in capsys.readouterr().err
+    boto3.client("iam").create_account_alias(AccountAlias="okloom-staging-example")
+    assert staging_aws.main(["identity"]) == 0
+    assert capsys.readouterr().out.strip() == "okloom-staging-example"
+
+
+def test_main_without_name_is_short_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv(staging_aws.NAME_ENV, raising=False)
+    assert staging_aws.main(["cleanup"]) == 1
+    assert "一時環境の名前がありません" in capsys.readouterr().err
