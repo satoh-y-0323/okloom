@@ -110,3 +110,4 @@ uv run python tools/transcript.py --set loans.days=7 "import books books.csv" "i
 | `tools/transcript.py` | 手順を順に動かして記録を出す道具 |
 | `CHANGELOG.md` | 利用者向けの変更の記録 |
 | `.okloom/config.json` | Okloom が読む設定（check と E2E のコマンド、証拠の置き場所、保護するパス、取り込む Issue のラベル） |
+
