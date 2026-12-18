@@ -13,6 +13,7 @@ import {
   sweepLeftoverProcesses,
   waitForExit,
 } from "./leftover-processes.ts";
+import { killForTest, processLog } from "./testing/process-log.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-leftover-")));
 const worktree = join(root, "wt");
@@ -20,15 +21,22 @@ const sibling = join(root, "wt-other");
 mkdirSync(worktree);
 mkdirSync(sibling);
 
-/** このファイルで起動したプロセス。テストが落ちても必ず止める */
+/** このファイルで起動したプロセスの PID。片付けで終わるのを待つ */
 const started: number[] = [];
+/**
+ * 起動したプロセス。テストが落ちても必ず止める。多くはテストの中で止まっていて、その PID はほかのテストの
+ * ファイルの git などに使い回されうるので、PID では止めない。`ChildProcess` は終わった後は送らず、親の
+ * 終わった孤児は印のあるものだけを止める（Issue #301）
+ */
+const children: ChildProcess[] = [];
+const orphans: number[] = [];
+/** 孤児のコマンドラインの印 */
+const ORPHAN_MARKER = "okloom-leftover-test-orphan";
+const log = processLog(import.meta.url);
 after(async () => {
-  for (const pid of started) {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // もう止まっている
-    }
+  for (const child of children) child.kill("SIGKILL");
+  for (const pid of orphans) {
+    killForTest(pid, "後片付け：親の終わった孤児", log, { marker: ORPHAN_MARKER });
   }
   // Windows は止めたプロセスが終わるまで、その作業ディレクトリを消せない
   await waitForExit(started, 10_000);
@@ -39,6 +47,7 @@ const LOOP = "setInterval(() => {}, 1000)";
 
 function startLoop(cwd: string, extraArgs: readonly string[] = []): ChildProcess {
   const child = spawn(process.execPath, ["-e", LOOP, ...extraArgs], { cwd, stdio: "ignore" });
+  children.push(child);
   if (child.pid !== undefined) started.push(child.pid);
   return child;
 }
@@ -117,7 +126,7 @@ test("Windows：ジョブに入れたプロセスの子孫は、途中の親が�
   }
   const pidFile = join(root, "orphan.pid");
   // 途中の親：標準入力を待ってから孫を起動して書き、先に終わる
-  const code = `process.stdin.once("data",()=>{const c=require("node:child_process").spawn(process.execPath,["-e",${JSON.stringify(LOOP)}],{detached:true,stdio:"ignore"});c.unref();require("node:fs").writeFileSync(${JSON.stringify(pidFile)},String(c.pid));process.exit(0)})`;
+  const code = `process.stdin.once("data",()=>{const c=require("node:child_process").spawn(process.execPath,["-e",${JSON.stringify(`${LOOP} // ${ORPHAN_MARKER}`)}],{detached:true,stdio:"ignore"});c.unref();require("node:fs").writeFileSync(${JSON.stringify(pidFile)},String(c.pid));process.exit(0)})`;
   const parent = spawn(process.execPath, ["-e", code], {
     cwd: root,
     stdio: ["pipe", "ignore", "ignore"],
@@ -129,6 +138,7 @@ test("Windows：ジョブに入れたプロセスの子孫は、途中の親が�
     await new Promise((resolveClose) => parent.once("close", resolveClose));
     const orphan = Number(readFileSync(pidFile, "utf8"));
     started.push(orphan);
+    orphans.push(orphan);
     assert.equal(isAlive(orphan), true);
     const sweep = await sweepLeftoverProcesses({
       dir: worktree,

@@ -1665,6 +1665,18 @@ PR #285 の CI の 1 回目（`check (windows-latest, Node 26.x)`）で、`merge
 | 書き込みに失敗したとき | テストを落とさない。置き場所を作り直して 1 回だけ書き直し、それでも書けなければ標準エラーに 1 回だけ警告を出して続ける（`testing/process-log.ts`） | 記録は原因を調べる補助で、記録の失敗でテストが落ちるのは本末転倒 |
 | 確かめ方 | `scripts/exit-reporter.test.ts`（`TEST_PROCESS_LOG` を渡さずに `--import` の test-env で 2 つのファイルを同時に動かし、後から起動したファイルが先のファイルの記録を消さず、レポーターが既定の場所の記録を出す。元のコードでは落ちることを確かめた）、`testing/process-log.test.ts`（置き場所が途中で消えても記録が続く・書けなくても例外にせず警告は 1 回）、`npm run check`・`npm run e2e` | Issue の完了条件 |
 
+## 2026-12-18（#301 テストの前準備の git が、Windows で理由を出さずに終了コード 1 で終わる）
+
+2026-12-18、PR #299 をマージした後の main で、Windows の手元の `npm run check` で、`audit.e2e.test.ts` の前準備の `git clone --quiet` が、エラー出力が空のまま終了コード 1 で終わった（1046 件のうち 1 件。次の回は通った）。直し方は、案と理由を示して satoh-y-0323 が 2026-12-18 に推奨のとおり選びました（テストの git の補助の共通化は、この変更に入れない）。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 原因の見込み | ほかのテストのファイルが、もう終わったプロセスの PID を、同じプロセスか確かめずに止めていた。その PID が audit.e2e の git に使い回されると、git が外から止められる。Windows では、外から止められたプロセス（libuv の `process.kill` と `taskkill /F` は TerminateProcess）は終了コード 1・シグナルなし・出力なしで終わる。当てはまる箇所は 3 つ：`gate.e2e.test.ts` の `after`（止まったと確かめ済みの孫を、ファイルの終わりに毎回もう一度止める）、`leftover-processes.test.ts` の `after`（テストの中で止めた PID をもう一度止める）、`eval.e2e.test.ts` の後片付け（PID が生きているかだけで止める）。確度は中くらい | 手元の Windows で、`git clone --quiet` を別のプロセスから SIGKILL で止めると、結果は終了コード 1・シグナルなし・エラー出力が空で、#301 と同じ形になった。Linux・macOS ではシグナルが残るので、Windows だけで起きることとも合う。`git --version` を続けて起動すると、約 25 秒（1256 回目）で前の PID が使い回された。git は失敗の理由を必ずエラー出力に書き、`die()` の終了コードは 128 で、clone が理由なしに 1 で終わる道はない。落ちた回のどの止め方が当たったかは、記録が残っていないので決められない |
+| 直し方 | テストが PID で止めるときは、止める前に OS から読み直し、起動したときに控えた開始時刻か、コマンドラインに入れた印が合うときだけ止める（`testing/process-log.ts` の `killForTest` に `ExpectedProcess` を渡す）。終わっていれば `kill_gone`、別のプロセスなら `kill_skipped` を記録して止めない。gate.e2e の孫と leftover-processes の孤児はコマンドラインに印を入れ、eval.e2e の作業役は動いているうちに開始時刻を控える。`ChildProcess` を持っているものは `child.kill()` で止める（終わった後は送らない） | 止めるたびに本人かを確かめれば、使い回しの時間に関係なく他人を止めない。止めた・止めなかったことが `test-results/process-log/` に残る |
+| 記録 | audit.e2e の前準備の git は `GIT_TRACE=1` で動かし、失敗したら `describeRun` で終了コード・シグナル・標準出力・エラー出力（trace の行を含む）と作業ディレクトリの中身を失敗の文に載せる。Windows で終了コード 1 なのに `fatal:` などの理由の行がなければ、外から止められた見込みと、process-log で確かめることを添える | 理由のない失敗でも、どこまで進んで止まったか（trace）と、止めた相手の手がかりが分かる。ほかのテストの git の補助（約 70 のファイル）をそろえるのは、変更が大きく原因の直しと混ざるので入れない |
+| 次に落ちたときに決めること | 失敗の文の trace の最後の行と時刻で、git がどこで止まったかを見る。同じ時刻の `test-results/process-log/` に、その PID を止めた `kill` の行があれば止めた相手が決まる。なければ、記録を書かないほかの止め方（本体の `leftover-processes.ts`・`gate.ts` の `taskkill`）か、ウイルス対策などの外の要因を疑う | 見込みが外れていても、止められたのか git の中の失敗かは分けられる |
+| 確かめ方 | `testing/process-log.test.ts`（印や開始時刻が合わないプロセスと、終わったプロセスは止めずに記録する）、`npm run check`・`npm run e2e` と 3 つの OS の CI | 再現しないので回数では確かめない（M7 #242） |
+
 ## 2026-12-18（#288 Issue に付けた okloom:no-auto-merge で、合格した PR を必ず人に回す）
 
 人が「この Issue のレビューは自分でしたい」と Okloom に伝える決まった方法がなかった。Issue に `okloom:needs-review` を付けると、戦略セレクタはリスクとみなして effort を上げるが、承認判定は設定の `approval.escalateLabels` しか見ないので、ほかの規則に当たらなければ自動マージしていた。ラベルの名前は satoh-y-0323 が決めた。
