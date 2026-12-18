@@ -78,7 +78,7 @@
       ],
       "Resource": "arn:aws:iam::*:role/okloom-*",
       "Condition": {
-        "StringLike": { "iam:PermissionsBoundary": "arn:aws:iam::*:policy/okloom-staging-boundary" }
+        "ArnLike": { "iam:PermissionsBoundary": "arn:aws:iam::*:policy/okloom-staging-boundary" }
       }
     },
     {

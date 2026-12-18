@@ -120,7 +120,8 @@ def test_deploy_policy_writes_roles_only_within_boundary() -> None:
         written = ROLE_WRITES & set(actions_of(statement))
         if written:
             boundary = f"arn:aws:iam::*:policy/{staging_aws.BOUNDARY_POLICY}"
-            condition = {"StringLike": {"iam:PermissionsBoundary": boundary}}
+            # iam:PermissionsBoundary は ARN の条件キーなので、ARN の演算子で比べる
+            condition = {"ArnLike": {"iam:PermissionsBoundary": boundary}}
             assert statement["Condition"] == condition, written
         assert not any(a in ("iam:*", "*") for a in actions_of(statement))
         assert "iam:DeleteRolePermissionsBoundary" not in actions_of(statement)
@@ -136,6 +137,26 @@ def test_deploy_policy_writes_roles_only_within_boundary() -> None:
     denied = {a for s in policy("iam-policy.json") if s["Effect"] == "Deny" for a in actions_of(s)}
     assert {"iam:DeleteRolePermissionsBoundary", "lambda:AddPermission"} <= denied
     assert {"lambda:CreateFunctionUrlConfig", "lambda:UpdateFunctionUrlConfig"} <= denied
+
+
+# ARN の値を取る条件キー（IAM のポリシーの検証が、String の演算子を指摘する）
+ARN_CONDITION_KEYS = {
+    "iam:PermissionsBoundary",
+    "iam:PolicyARN",
+    "aws:SourceArn",
+    "aws:PrincipalArn",
+}
+
+
+@pytest.mark.parametrize("name", ["iam-policy.json", "boundary-policy.json"])
+def test_arn_condition_keys_use_arn_operators(name: str) -> None:
+    for statement in policy(name):
+        for operator, keys in statement.get("Condition", {}).items():
+            for key in keys:
+                if key in ARN_CONDITION_KEYS:
+                    assert operator.startswith("Arn"), (statement["Sid"], operator, key)
+                else:
+                    assert not operator.startswith("Arn"), (statement["Sid"], operator, key)
 
 
 def test_boundary_allows_no_iam_and_no_wildcard_actions() -> None:
