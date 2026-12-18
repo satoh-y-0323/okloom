@@ -10,10 +10,14 @@
  * 自分で決めて動かした人）変えない。確かめそのものを試すテスト（`version-check*.test.ts`）は、自分で決めた値を渡す。
  *
  * テストが同期で起動するコマンドに上限を付ける処理（`scripts/test-timeout.ts`）も、ここから読み込む。
+ *
+ * テストが止める・片付けるプロセスの記録（`packages/cli/src/testing/process-log.ts`。Issue #287）の置き場所を、
+ * 決まっていなければ、いまのディレクトリの `test-results/process-log/` にして `TEST_PROCESS_LOG` で渡し、
+ * 前の回の記録を消す。テストのファイルのプロセスは受け継いだ値を使うので、消すのは始めの 1 回だけ。
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import "./test-timeout.ts";
 
@@ -24,4 +28,10 @@ if (process.env.OKLOOM_NPM_REGISTRY === undefined || process.env.OKLOOM_NPM_REGI
     process.env.OKLOOM_HOME = join(dir, "home");
   }
   process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+}
+
+if (process.env.TEST_PROCESS_LOG === undefined || process.env.TEST_PROCESS_LOG === "") {
+  const dir = resolve("test-results", "process-log");
+  rmSync(dir, { recursive: true, force: true });
+  process.env.TEST_PROCESS_LOG = dir;
 }
