@@ -111,6 +111,7 @@ export const SAMPLES_E2E_PATHS: readonly string[] = [
   "packages/cli/package.json",
   "packages/cli/tsconfig.build.json",
   "scripts/test-env.ts",
+  "scripts/process-log-dir.ts",
   "scripts/test-timeout.ts",
 ];
 

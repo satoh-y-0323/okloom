@@ -7,9 +7,13 @@
  * （`failureType` が `testCodeFailure`）だけを拾い、終了コード・シグナルと、記録
  * （`TEST_PROCESS_LOG` の下の `<テストのファイル名>-<PID>.jsonl`。`packages/cli/src/testing/process-log.ts`）
  * の末尾を出す。ほかの出来事は何も出さない。
+ *
+ * レポーターはテストを動かす親のプロセスで動き、`--import` の `scripts/test-env.ts` は親では動かない（Issue #300）。
+ * `TEST_PROCESS_LOG` が渡されていなければ、`test-env.ts` と同じ既定の場所（`scripts/process-log-dir.ts`）を読む。
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { defaultProcessLogDir } from "./process-log-dir.ts";
 
 /** 記録を載せる行数の上限（ファイルごと、末尾から） */
 const LOG_TAIL_LINES = 50;
@@ -75,8 +79,10 @@ export function describeSilentExit(event: FailEvent, dir: string | undefined): s
 export default async function* exitReporter(
   source: AsyncIterable<FailEvent>,
 ): AsyncGenerator<string> {
+  const fromEnv = process.env.TEST_PROCESS_LOG;
+  const logDir = fromEnv === undefined || fromEnv === "" ? defaultProcessLogDir() : fromEnv;
   for await (const event of source) {
-    const text = describeSilentExit(event, process.env.TEST_PROCESS_LOG);
+    const text = describeSilentExit(event, logDir);
     if (text !== null) yield `\n${text}`;
   }
 }
