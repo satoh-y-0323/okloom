@@ -464,6 +464,13 @@ test("スマホの道具のコマンドを見分ける（M7 #235）", () => {
   assert.deepEqual(classify("node e2e/serve.mjs"), []);
 });
 
+test("デスクトップの配布物の公開は候補にせず、手元に作るだけのコマンドは見分ける（#309）", () => {
+  assert.deepEqual(classify("npx electron-builder --publish always"), []);
+  assert.deepEqual(classify("npm run build && electron-forge publish"), []);
+  assert.deepEqual(classify("gh release upload v1 dist/app.dmg"), []);
+  assert.deepEqual(classify("snapcraft upload app.snap"), []);
+});
+
 test("スマホのプロジェクトの E2E は、コマンドの語の android・ios で OS を見分ける（M7 #235）", () => {
   assert.equal(platformOfCommand("dart run e2e/run.dart android"), "android");
   assert.equal(platformOfCommand("maestro test --platform=ios .maestro"), "ios");

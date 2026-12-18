@@ -90,7 +90,7 @@ if (value === "slow-detached") {
   }
   if (value === "cloud-env") {
     // コマンドに渡ったクラウドの認証情報の環境変数（M7 #233）
-    const names = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDFLARE_API_TOKEN", "AWS_CONFIG_FILE", "AWS_REGION"];
+    const names = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "CLOUDFLARE_API_TOKEN", "AWS_CONFIG_FILE", "AWS_REGION", "GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR", "APPLE_APP_SPECIFIC_PASSWORD", "CSC_LINK"];
     writeFileSync("evidence/env.json", JSON.stringify(Object.fromEntries(names.map((n) => [n, process.env[n] ?? null]))));
   }
   if (value === "bad-e2e") { console.error("E2E: 期待した画面になりません"); process.exit(3); }
@@ -449,6 +449,20 @@ test("設定のコマンドに本番に触れるコマンドがあれば、ど�
   assert.equal(result.commands.length, 0);
 });
 
+test("設定のコマンドにデスクトップの配布物の公開があれば、どのコマンドも動かさずに設定の段で不合格（#309）", async () => {
+  const { repo, base } = worked("desktop-publish", "ok", {
+    e2e: {
+      commands: ["node e2e.mjs && npx electron-builder --publish always"],
+      evidence: ["evidence/"],
+    },
+  });
+  const result = await gate(repo, base);
+
+  assert.equal(result.failure?.kind, "production_command");
+  assert.match(result.failure?.reason ?? "", /electron-builder/);
+  assert.equal(result.commands.length, 0);
+});
+
 test("コマンドに渡す環境から、クラウドの認証情報を除き、設定ファイルの置き場所をない場所に向ける（M7 #233）", async () => {
   const { repo, base } = worked("cloud-env", "cloud-env");
   const result = await runGate({
@@ -464,6 +478,12 @@ test("コマンドに渡す環境から、クラウドの認証情報を除き�
       CLOUDFLARE_API_TOKEN: "cf-real",
       AWS_CONFIG_FILE: "/home/u/.aws/config",
       AWS_REGION: "ap-northeast-1",
+      // デスクトップの配布物の公開に使う認証情報（#309）と、残す署名の鍵
+      GH_TOKEN: "gh-real",
+      GITHUB_TOKEN: "github-real",
+      GH_CONFIG_DIR: "/home/u/.config/gh",
+      APPLE_APP_SPECIFIC_PASSWORD: "apple-real",
+      CSC_LINK: "/home/u/cert.p12",
     },
   });
 
@@ -475,8 +495,13 @@ test("コマンドに渡す環境から、クラウドの認証情報を除き�
   assert.equal(seen.CLOUDFLARE_API_TOKEN, null);
   assert.notEqual(seen.AWS_CONFIG_FILE, "/home/u/.aws/config");
   assert.match(seen.AWS_CONFIG_FILE, /okloom-no-cloud-credentials/);
-  // 認証情報でないもの（リージョン）はそのまま
+  assert.equal(seen.GH_TOKEN, null);
+  assert.equal(seen.GITHUB_TOKEN, null);
+  assert.equal(seen.APPLE_APP_SPECIFIC_PASSWORD, null);
+  assert.match(seen.GH_CONFIG_DIR, /okloom-no-cloud-credentials/);
+  // 認証情報でないもの（リージョン）と署名の鍵はそのまま
   assert.equal(seen.AWS_REGION, "ap-northeast-1");
+  assert.equal(seen.CSC_LINK, "/home/u/cert.p12");
 });
 
 test("証拠の置き場所に git で管理されたファイルがある設定は不合格", async () => {

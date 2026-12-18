@@ -6,6 +6,8 @@
 // スマホのアプリのストアへの提出と、利用者の端末に届く配布（OTA の更新・テスターへの配布）、Apple の開発者
 // アカウントと実機に触れる操作（xtool）も同じ扱いにする（docs/decisions.md「M7 #235」）。エミュレーターと
 // シミュレーターの操作は通す。
+// デスクトップアプリの配布物の公開（GitHub のリリース・Snap Store・Microsoft Store・winget などへの公開。自動更新で
+// 利用者の端末に届く）も同じ扱いにする（docs/decisions.md「#309」）。配布物を手元に作るだけのコマンドは通す。
 // 使う場所：PreToolUse hook（作業役の Bash・PowerShell。plugin/lib/pre-tool-use-hook.ts）、検証ゲート（設定の
 // setup・check・e2e のコマンド。packages/cli/src/gate.ts）、コマンドの発見（候補から外す。command-discovery.ts）。
 // 字句だけで判定するので、スクリプトのファイルや npm の scripts の中のコマンドは見えない。その分は、コマンドに
@@ -120,6 +122,8 @@ const LOCAL_ONLY = "手元のエミュレーターだけを使ってください
 const STORE =
   "スマホのアプリのストアへの提出と、利用者やテスターの端末に届く配布は Okloom の外（人か利用者の CI/CD）で行います";
 const SIMULATOR_ONLY = "エミュレーターとシミュレーターだけを使ってください";
+const DESKTOP =
+  "デスクトップアプリの配布物の公開は、自動更新で利用者の端末に届きます。公開は Okloom の外（人か利用者の CI/CD）で行い、配布物は手元に作るだけにしてください";
 
 type Rule = (args: readonly string[]) => string | null;
 
@@ -225,6 +229,54 @@ const RULES: Readonly<Record<string, Rule>> = {
   xtool: (args) => xtoolRule(args),
   gradle: (args) => gradleRule(args),
   gradlew: (args) => gradleRule(args),
+  "electron-builder": (args) => electronBuilderRule(args),
+  "electron-forge": (args) =>
+    positionals(args)[0] === "publish" &&
+    !(hasOption(args, "--dry-run") && !hasOption(args, "--from-dry-run"))
+      ? `electron-forge publish は配布物を公開します。${DESKTOP}（electron-forge make か publish --dry-run）`
+      : null,
+  snapcraft: (args) =>
+    SNAPCRAFT_PUBLISH.has(positionals(args)[0] ?? "")
+      ? `snapcraft ${positionals(args)[0]} は Snap Store に届きます。${DESKTOP}（snapcraft pack）`
+      : null,
+  msstore: (args) => {
+    const sub = positionals(args);
+    if (
+      sub[0] === "publish" ||
+      (sub[0] === "submission" &&
+        ["update", "updatemetadata", "publish", "delete", "rollout"].includes(sub[1] ?? ""))
+    )
+      return `msstore ${sub.slice(0, 2).join(" ")} は Microsoft Store に届きます。${DESKTOP}`;
+    return null;
+  },
+  wingetcreate: (args) => {
+    const sub = positionals(args)[0] ?? "";
+    if (
+      sub === "submit" ||
+      (["new", "update"].includes(sub) && (hasOption(args, "--submit") || args.includes("-s")))
+    )
+      return `wingetcreate の提出は winget のリポジトリに届きます。${DESKTOP}`;
+    return null;
+  },
+  dart: (args) => msixRule(args),
+  flutter: (args) => msixRule(args),
+  flutter_distributor: (args) => distributorRule("flutter_distributor", args),
+  fastforge: (args) => distributorRule("fastforge", args),
+  briefcase: (args) =>
+    positionals(args)[0] === "publish"
+      ? `briefcase publish は配布物を公開します。${DESKTOP}（briefcase package）`
+      : null,
+  gh: (args) => {
+    // 頭のオプションのうち値を取る -R・--repo の値を外して、サブコマンドを見る
+    const rest = args.filter(
+      (arg, index) => !(index > 0 && ["-R", "--repo"].includes(args[index - 1] ?? "")),
+    );
+    const sub = positionals(rest);
+    const action = sub[0] === "release" ? (sub[1] ?? "") : "";
+    return GH_RELEASE_WRITES.has(action)
+      ? `gh release ${action} は GitHub のリリース（配布物の公開先）を書き換えます。${DESKTOP}`
+      : null;
+  },
   pulumi: (args) => {
     const sub = positionals(args);
     if (["up", "update", "destroy", "refresh", "import", "cancel"].includes(sub[0] ?? ""))
@@ -256,6 +308,64 @@ function terraformRule(args: readonly string[]): string | null {
     return DEPLOY;
   if (sub[0] === "workspace" && sub[1] === "delete") return DEPLOY;
   return null;
+}
+
+/** electron-builder の --publish の値のうち、公開するもの（never は通す） */
+const ELECTRON_BUILDER_PUBLISH = new Set(["always", "ontag", "ontagordraft"]);
+
+/**
+ * electron-builder は、`--publish`・`-p` に公開する値を渡したものと、作った配布物を公開する `electron-builder publish` を
+ * 止める。設定ファイル（`build.publish`）や CI でタグのとき・`npm run release` から起動したときの自動の公開は字句では
+ * 見えないので、環境から公開先のトークンを取り除くこと（cloud-env.ts）で守る
+ */
+function electronBuilderRule(args: readonly string[]): string | null {
+  for (const [index, arg] of args.entries()) {
+    const value =
+      arg === "--publish" || arg === "-p"
+        ? args[index + 1]
+        : arg.startsWith("--publish=")
+          ? arg.slice("--publish=".length)
+          : undefined;
+    if (value !== undefined && ELECTRON_BUILDER_PUBLISH.has(value.toLowerCase()))
+      return `electron-builder --publish ${value} は配布物を公開します。${DESKTOP}（--publish never）`;
+  }
+  const values = new Set(
+    args.flatMap((arg, index) => (arg === "--publish" || arg === "-p" ? [index + 1] : [])),
+  );
+  const first = args.find((arg, index) => !arg.startsWith("-") && !values.has(index));
+  return first?.toLowerCase() === "publish"
+    ? `electron-builder publish は配布物を公開します。${DESKTOP}`
+    : null;
+}
+
+/** snapcraft の、Snap Store に届くサブコマンド */
+const SNAPCRAFT_PUBLISH = new Set([
+  "upload",
+  "push",
+  "release",
+  "promote",
+  "close",
+  "register",
+  "upload-metadata",
+  "set-default-track",
+]);
+
+/** gh release の書き換え（一覧・表示・ダウンロードは通す） */
+const GH_RELEASE_WRITES = new Set(["create", "upload", "edit", "delete", "delete-asset"]);
+
+/** Flutter のデスクトップの msix パッケージの公開（`dart run msix:publish`・`flutter pub run msix:publish`） */
+function msixRule(args: readonly string[]): string | null {
+  return positionals(args).includes("msix:publish")
+    ? `msix:publish は Microsoft Store に届きます。${DESKTOP}（msix:create）`
+    : null;
+}
+
+/** flutter_distributor・fastforge の公開（release は配布の設定に従って公開まで行う） */
+function distributorRule(name: string, args: readonly string[]): string | null {
+  const sub = positionals(args)[0] ?? "";
+  return ["publish", "release"].includes(sub)
+    ? `${name} ${sub} は配布物を公開します。${DESKTOP}（${name} package）`
+    : null;
 }
 
 /** fastlane の、ストアへの提出・署名の資格情報の書き換え・テスターへの配布をするアクション */

@@ -1762,6 +1762,17 @@ M7 でサンプルのジョブが増え、PR ごとに CI のすべてのジョ�
 | サンプル（実装中に出た判断。satoh-y-0323 が 2026-12-18 に推奨のとおり選びました） | `examples/api-ts` に `npm run profile`（`node --cpu-prof --cpu-prof-dir=profile-out e2e/notes.perf.ts`）と設定の `perf.profile` を足し、`profile-out/` を git の管理外にした | ガイドの Node の例を、そのまま動く形で置く |
 | 確かめ方 | `perf-profile.test.ts`（`.cpuprofile` のまとめ方・パスの直し方・案の形と確かめ・Issue の本文）と `perf-propose.e2e.test.ts`（決まった中身の `.cpuprofile` と表を書く偽のプロファイラーと、偽の gh・claude で、計画だけ・案を確かめて Issue にする・秘密と手元のパスが公開の場所に出ない・作らなかった理由・設定がない・お試しモード・プロファイラーの失敗） | 本物のプロファイラーの時間の数は揺れるので、E2E は決まった中身の出力で確かめる |
 
+## 2026-12-18（#309 デスクトップアプリの配布物の公開を、本番に触れる操作として止める）
+
+デスクトップアプリの配布物の公開は、自動更新で利用者の端末に届き、取り消しにくい。本番に触れる操作の守り（M7 #233・#235）と同じ 3 層（hook の字句の判定・環境から認証情報を除く・ゲートとコマンドの発見）に足す。下の 4 つは、案と理由を示して satoh-y-0323 が 2026-12-18 に推奨のとおり選びました。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 止める範囲（この Issue で決めること） | デスクトップの印（M7 #234）の枠組みのうち、字句で公開と分かるコマンドを止める：`electron-builder` の `--publish`・`-p` が `always`・`onTag`・`onTagOrDraft` のものと `electron-builder publish`、`electron-forge publish`（`--dry-run` だけのものは通す）、`snapcraft upload`・`push`・`release`・`promote` など、`msstore publish`・`msstore submission update` など、`wingetcreate submit`（`new`・`update` の `--submit` も）、`msix:publish`（`dart run`・`flutter pub run`）、`flutter_distributor`・`fastforge` の `publish`・`release`、`briefcase publish`。Tauri の CLI には公開のコマンドがないので、字句では止めず環境で守る。配布物を手元に作るだけのコマンド（`electron-builder`・`--publish never`・`electron-forge make`・`tauri build`・`flutter build`・`pyinstaller`・`briefcase package`）は止めない（ほかの案は、Electron だけと、パッケージのレジストリへの公開（`npm publish` など）も入れる形） | 利用者に届く公開はどの枠組みでも同じ重さで、検出で印にしている枠組みとそろえる。レジストリへの公開はライブラリの話で論点が違う |
+| `gh release`（この Issue で決めること） | `gh release` の書き換え（`create`・`upload`・`edit`・`delete`・`delete-asset`）だけを字句で止め、`list`・`view`・`download` は通す。作業役は前から hook が gh 全体を止めているので、新しく効くのは検証ゲートとコマンドの発見（ほかの案は、ゲートと発見で gh をすべて止める形と、字句では止めない形） | 配布物の公開にちょうど当たり、読み取りの gh を巻き込まない |
+| GitHub のトークン（この Issue で決めること） | 作業役・評価役・検証ゲート・init・差分テストに渡す環境（`cloud-env.ts`）から、`GH_TOKEN`・`GITHUB_TOKEN`・`GH_ENTERPRISE_TOKEN`・`GITHUB_ENTERPRISE_TOKEN`・`GITHUB_RELEASE_TOKEN` を除き、`GH_CONFIG_DIR` をない場所に向ける（gh のログインも効かない）。公開先の認証情報（`GITLAB_TOKEN`・`BITBUCKET_TOKEN`・`DO_KEY_ID`・`KEYGEN_TOKEN`・`SNAPCRAFT_STORE_CREDENTIALS` など）と Apple の公証の認証情報（`APPLE_ID`・`APPLE_APP_SPECIFIC_PASSWORD`・`APPLE_API_KEY` など）も除く。署名の鍵（`CSC_LINK`・`TAURI_SIGNING_PRIVATE_KEY` など）は残す。外す設定は作らない（ほかの案は、署名の鍵も除く形と、GitHub のトークンを残す形） | 作業役は前から gh を使えず、Okloom 自身の Issue・PR の操作はランナーの環境で動くので、除いても困らない。electron-builder・electron-forge の GitHub への公開はこのトークンで決まる。署名は手元で閉じた操作で、除くと Tauri の自動更新の成果物を作るビルドが落ちる。限り：`.npmrc` で `GITHUB_TOKEN` を使って GitHub Packages の非公開の依存を入れるプロジェクトは setup が落ちる（使い方ガイドの 8 章に書く） |
+| 設定ファイルで公開が既定のとき（この Issue で決めること） | 字句で見える公開だけを止め、electron-builder の設定ファイル（`build.publish`・`electron-builder.yml`）・CI でタグのとき・`npm run release` から起動したときの自動の公開は、トークンを除くことで守る（ほかの案は、プロジェクトの設定を読んで、公開先があれば `--publish never` のない electron-builder を止める形） | `build.publish` は手元のビルドでも自動更新の情報を作るのに書かれるので、設定で止めると正しいビルドまで止まる。公開はトークンがなければ失敗する |
+
 ## 未決（次に決めること）
 
 - 構成図（architecture.png）に、上の「検証の仕組みの追加」を描き足すか（いまは architecture.md の本文だけにある）
