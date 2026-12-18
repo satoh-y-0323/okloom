@@ -76,7 +76,7 @@ check は lint・フォーマットの確認・型チェック・単体テスト
 | `src/dailysales/settings.py` | 環境変数から読む設定 |
 | `template.yaml` | AWS SAM の配置の定義（ステージングの一時環境のスタックにだけデプロイする） |
 | `staging/staging_aws.py` | Okloom のステージングの段で動かす、一時環境の身元の確かめ・デプロイ・起動の確かめ・片付け・残りの確かめ |
-| `staging/iam-policy.json` | ステージングのデプロイ用の IAM ユーザーに付ける方針 |
+| `staging/iam-policy.json` | ステージングのデプロイ用の IAM ユーザーに付ける方針（管理ポリシー `okloom-staging-deploy` として作る） |
 | `staging/boundary-policy.json` | デプロイで作るロールに必ず付ける権限の境界の方針 |
 | `tests/unit/` | 単体テスト |
 | `tests/e2e/` | E2E（エミュレーター） |
@@ -95,7 +95,7 @@ check は lint・フォーマットの確認・型チェック・単体テスト
 | リージョンの確かめ | `… regions [--region <リージョン>]` | `OKLOOM_STAGING_AWS_REGION` のリージョンと候補（us-east-1・us-west-2・ap-northeast-1・ap-southeast-2）で、ロググループの一覧を 1 件だけ読み、「使える」「AWS の方針で拒まれた」「デプロイ用の方針で拒まれた」を出す。資源は作らない。渡したリージョンが使えなければ落ちる。段のコマンドではなく、人が通し試験の最初に動かす |
 | 残りの確かめ | `… remaining --name <名前> [--tagged]` | スタック・名前で始まるバケット・ロググループ（`--tagged` でタグ `okloom-staging=<名前>` の付いた資源も）を数える。人が後から確かめる用 |
 
-- 認証情報は、ステージングだけのアカウントの、`staging/iam-policy.json` を付けた IAM ユーザーのアクセスキーにする。このユーザーは、権限の境界（`staging/boundary-policy.json` を管理の方針 `okloom-staging-boundary` として作ったもの）を付けたロールしか作れず、境界を外せない。ロールが持てる権限は、境界の中（ロググループへの書き込みと、`okloom-` で始まる S3・DynamoDB・Lambda の呼び出し）に限られる。関数 URL は認証あり（`AWS_IAM`）だけにし、Lambda の資源の方針（`AddPermission`）は拒む。ランナーの環境に別名（`OKLOOM_STAGING_AWS_ACCESS_KEY_ID`・`OKLOOM_STAGING_AWS_SECRET_ACCESS_KEY`・`OKLOOM_STAGING_AWS_REGION`）で置き、Okloom が段のコマンドにだけ `AWS_ACCESS_KEY_ID` などの名前で渡す
+- 認証情報は、ステージングだけのアカウントの、`staging/iam-policy.json` を管理ポリシー `okloom-staging-deploy` として作って付けた IAM ユーザーのアクセスキーにする（インラインポリシーは空白を除いて 2048 文字までで収まらないので、上限 6144 文字の管理ポリシーにする。単体テストが上限に収まることを確かめる）。このユーザーは、権限の境界（`staging/boundary-policy.json` を管理の方針 `okloom-staging-boundary` として作ったもの）を付けたロールしか作れず、境界を外せない。このユーザーは方針の版を作れない（`KeepBoundary` の拒否は資源を問わないので、`okloom-staging-deploy` 自身も書き換えられない。方針を直すのは、アカウントの管理者の側で行う）。ロールが持てる権限は、境界の中（ロググループへの書き込みと、`okloom-` で始まる S3・DynamoDB・Lambda の呼び出し）に限られる。関数 URL は認証あり（`AWS_IAM`）だけにし、Lambda の資源の方針（`AddPermission`）は拒む。ランナーの環境に別名（`OKLOOM_STAGING_AWS_ACCESS_KEY_ID`・`OKLOOM_STAGING_AWS_SECRET_ACCESS_KEY`・`OKLOOM_STAGING_AWS_REGION`）で置き、Okloom が段のコマンドにだけ `AWS_ACCESS_KEY_ID` などの名前で渡す
 - `staging.identity.expect` の `000000000000` は仮の値。ステージングのアカウントの ID に書き換えるのは、非公開のリポジトリの設定だけにする（公開のリポジトリにアカウント ID を書かない）
 - 人が自分の窓で手で動かす（`regions`・`remaining`）ときは、スクリプトが窓の別名を読んで本来の名前に写し、ほかの認証情報（`AWS_SESSION_TOKEN`・`AWS_PROFILE` など）と接続先（`AWS_ENDPOINT_URL`）を外す。窓に本物の `AWS_*` があっても別名が使われる。別名が一部だけなら落ちる。Okloom の段の中では別名は渡らないので、Okloom が写した本来の名前を使う
 - リージョンは設定にもスクリプトにも書かず、`OKLOOM_STAGING_AWS_REGION` で渡す。AWS の新しい形のアカウント（プロジェクト）はリージョンが決まっているので、AWS Settings で確かめた値を入れ、`regions` で使えることを確かめる

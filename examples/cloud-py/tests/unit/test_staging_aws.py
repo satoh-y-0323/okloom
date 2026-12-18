@@ -159,6 +159,33 @@ def test_arn_condition_keys_use_arn_operators(name: str) -> None:
                     assert not operator.startswith("Arn"), (statement["Sid"], operator, key)
 
 
+# 管理ポリシーの上限（空白を除いた文字数）。インラインの上限 2048 には収まらないので、
+# どちらも管理ポリシーとして作る
+MANAGED_POLICY_LIMIT = 6144
+DEPLOY_POLICY = "okloom-staging-deploy"
+
+
+@pytest.mark.parametrize("name", ["iam-policy.json", "boundary-policy.json"])
+def test_policies_fit_the_managed_policy_limit(name: str) -> None:
+    text = (PROJECT / "staging" / name).read_text(encoding="utf-8")
+    assert len("".join(text.split())) <= MANAGED_POLICY_LIMIT
+
+
+def test_deploy_policy_cannot_change_policies_or_users() -> None:
+    # 2 つの管理ポリシーは名前が違い、ロールの資源（role/okloom-*）にも当たらない
+    assert DEPLOY_POLICY != staging_aws.BOUNDARY_POLICY
+    statements = policy("iam-policy.json")
+    for statement in statements:
+        iam = [a for a in actions_of(statement) if a.startswith("iam:")]
+        if iam and statement["Effect"] == "Allow":
+            assert statement["Resource"] == "arn:aws:iam::*:role/okloom-*", statement["Sid"]
+    # 方針の版の作成と削除は、境界の方針にもデプロイ用の方針にも、資源を問わず拒む
+    keep = next(s for s in statements if s["Sid"] == "KeepBoundary")
+    assert keep["Effect"] == "Deny"
+    assert keep["Resource"] == "*"
+    assert {"iam:CreatePolicyVersion", "iam:SetDefaultPolicyVersion"} <= set(actions_of(keep))
+
+
 def test_boundary_allows_no_iam_and_no_wildcard_actions() -> None:
     for statement in policy("boundary-policy.json"):
         assert statement["Effect"] == "Allow"

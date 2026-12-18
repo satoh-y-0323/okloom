@@ -5,7 +5,7 @@
 > いまは手順の下書きです。結果（「結果」の節）は、通し試験の後の PR で書き足します。
 
 - 試験の場所：`examples/cloud-py` を写した非公開の GitHub リポジトリ。PR と自動マージの先はそのリポジトリの main で、このリポジトリの main には何も入れない
-- クラウド：ステージングだけに使う AWS のアカウント（本番の資源を置かない）。リージョンはプロジェクトのリージョン（AWS Settings で確かめる。設定とスクリプトには書かず、`OKLOOM_STAGING_AWS_REGION` で渡す）。デプロイ用の IAM ユーザーには [`examples/cloud-py/staging/iam-policy.json`](../../examples/cloud-py/staging/iam-policy.json) だけを付け、[`boundary-policy.json`](../../examples/cloud-py/staging/boundary-policy.json) を管理の方針 `okloom-staging-boundary` として作る（デプロイで作るロールに必ず付ける権限の境界）。予算のアラートは月 5 ドル
+- クラウド：ステージングだけに使う AWS のアカウント（本番の資源を置かない）。リージョンはプロジェクトのリージョン（AWS Settings で確かめる。設定とスクリプトには書かず、`OKLOOM_STAGING_AWS_REGION` で渡す）。デプロイ用の IAM ユーザーには [`examples/cloud-py/staging/iam-policy.json`](../../examples/cloud-py/staging/iam-policy.json) を管理ポリシー `okloom-staging-deploy` として作ってそれだけを付け、[`boundary-policy.json`](../../examples/cloud-py/staging/boundary-policy.json) を管理の方針 `okloom-staging-boundary` として作る（デプロイで作るロールに必ず付ける権限の境界）。予算のアラートは月 5 ドル
 - 認証情報：その IAM ユーザーのアクセスキー。試験の間だけ有効にし、終わったら無効にする。Okloom を動かすシェルにだけ別名で入れる（ファイルに書かない）
 - 記録に書かないもの：アカウント ID・URL・ARN・認証情報・手元のパス・利用者名
 
@@ -46,9 +46,9 @@ $env:OKLOOM_PLUGIN_DIR = "<Okloom のチェックアウト>/plugin"
 0. 使えるリージョンを確かめる：試験のリポジトリで `uv run python staging/staging_aws.py regions` を動かし、`OKLOOM_STAGING_AWS_REGION` のリージョンが「使える」であることを確かめる（資源は作らない）。使えなければ、AWS Settings のリージョンを読み直す
 1. 場面 1：設定の `staging.identity.expect` を仮の値（`000000000000`）のまま、Issue #1 にラベルを付けて `node <Okloom のチェックアウト>/packages/cli/dist/okloom.js run --no-merge`。人に回ったら、`uv run python staging/staging_aws.py remaining --name <run.json の staging.name> --tagged` が 0 を確かめる
 2. 場面 2・3：satoh-y-0323 が `expect` をアカウント ID に直してコミットし、Issue #2 にラベルを付けて `okloom run --no-merge`。合格の PR ができたら、PR の本文と `run.json` の `staging` を読み、`remaining --tagged` が 0 を確かめる（タグの API は消した直後の資源を少しの間返すので、0 でなければ時間をおいて数え直す）。コンソールでも資源を見る
-3. 場面 4：IAM ユーザーのインラインポリシーに、`cloudformation:DeleteStack` を拒む文（`"Effect": "Deny"`）を一時的に足し、Issue #3 にラベルを付けて `okloom run --no-merge`。`okloom:needs-review` の PR と、PR の本文の残った一時環境の名前を確かめる
+3. 場面 4：管理者の側で、`okloom-staging-deploy` に `cloudformation:DeleteStack` を拒む文（`"Effect": "Deny"`）を足した新しい版を作って既定にし（デプロイ用のユーザーは方針の版を作れない）、Issue #3 にラベルを付けて `okloom run --no-merge`。`okloom:needs-review` の PR と、PR の本文の残った一時環境の名前を確かめる
 4. 場面 6：場面 4 で残った一時環境のロールを、片付けをやり直す前にコンソールで開き、「許可の境界」が `okloom-staging-boundary` であることを確かめる
-5. 場面 5：拒む文を外し、`okloom clean` が片付けの残りを示すことを確かめてから `okloom clean --staging`。`run.json` の `staging.cleanup` と `remaining --tagged` を確かめる
+5. 場面 5：拒む文のない元の版を既定に戻し、`okloom clean` が片付けの残りを示すことを確かめてから `okloom clean --staging`。`run.json` の `staging.cleanup` と `remaining --tagged` を確かめる
 6. 場面 7：実行記録の置き場所（`.git/okloom/runs/`）を、別名（`OKLOOM_STAGING_`）と `AWS_ACCESS_KEY_ID` の値で検索し、段のログのほかに出てこないことを確かめる（値は画面に出さず、件数だけを見る）
 
 ### 記録を集める
