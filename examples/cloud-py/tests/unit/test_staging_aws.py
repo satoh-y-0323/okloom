@@ -7,6 +7,7 @@
 
 import io
 import json
+import re
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
@@ -342,9 +343,14 @@ def test_identity_prints_account_id(capsys: pytest.CaptureFixture[str]) -> None:
     assert capsys.readouterr().out.strip() == "123456789012"
 
 
-def test_sample_config_expects_placeholder_account() -> None:
+def test_sample_config_expects_account_ids() -> None:
+    # 公開のサンプルは仮の値、写したリポジトリは本物のアカウント ID。どちらも同じ形なので、
+    # テストは形だけを確かめる（公開のリポジトリに ID を書かないことは README の案内で守る）
     config = json.loads((PROJECT / ".okloom" / "config.json").read_text(encoding="utf-8"))
-    assert config["staging"]["identity"]["expect"] == ["000000000000"]
+    expect = config["staging"]["identity"]["expect"]
+    assert isinstance(expect, list)
+    assert expect
+    assert all(isinstance(e, str) and re.fullmatch(r"[0-9]{12}", e) for e in expect)
 
 
 def test_main_without_name_is_short_error(
