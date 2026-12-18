@@ -552,6 +552,7 @@ test("性能の改善の Issue の最後の新旧の比較を数え、採否・�
     metrics: { wallMs: "lower" as const, scanned: "lower" as const },
     target: { metric: "scanned", minImprovementPercent: 50 },
     guards: [],
+    profile: null,
   };
   const record = (oldScanned: number, newScanned: number): PerfRecord => {
     const sample = (side: "old" | "new", round: number, scanned: number) => ({

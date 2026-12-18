@@ -12,6 +12,7 @@ import { metricsCommand } from "./metrics.ts";
 import { missesEntry } from "./misses.ts";
 import { checkNodeVersion } from "./node-version.ts";
 import { packCommand } from "./pack.ts";
+import { perfEntry } from "./perf-propose.ts";
 import { readyCommand } from "./ready.ts";
 import { rulesEntry } from "./rules.ts";
 import { retryCommand, runCommand } from "./run.ts";
@@ -48,6 +49,7 @@ const HELP = `使い方: okloom <コマンド>
   impossible     採点で解けなかった事例を .okloom/IMPOSSIBLE.md に記録し、解けるようになったら示す
   rules          自然言語のルールを、チェック・hook とスキルに振り分けた案を PR にする（rules check で動かす）
   misses         見落とし（リバート・人の修正）から、2 件以上の PR で起きて反証に耐えたルールの案を PR にする
+  perf propose   プロファイラーをベースのブランチで動かし、性能の改善案を okloom:perf の Issue にする
   incident-cases 直した障害（マージした障害の Issue の PR）を、評価セットの事例にする PR を作る
   security <ID>  セキュリティアドバイザリーを読み、対応の手順の下書きを手元にだけ書く（GitHub には書かない）。--fix で作業役に非公開フォークの中で直させる
   pack           組織パック（会社・部署の設定・チェック・スキル）を写し（add・update）、重ねた設定と出どころを表示する（show）
@@ -143,6 +145,9 @@ export function run(
   }
   if (first === "misses") {
     return missesEntry(args.slice(1), output);
+  }
+  if (first === "perf") {
+    return perfEntry(args.slice(1), output);
   }
   if (first === "incident-cases") {
     return incidentCasesEntry(args.slice(1), output);

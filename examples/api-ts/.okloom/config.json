@@ -21,6 +21,7 @@
     "commands": ["npm run perf"],
     "metrics": { "heapUsedBytes": "lower" },
     "target": { "metric": "wallMs", "minImprovementPercent": 10 },
-    "guards": [{ "metric": "heapUsedBytes", "maxRegressionPercent": 20 }]
+    "guards": [{ "metric": "heapUsedBytes", "maxRegressionPercent": 20 }],
+    "profile": { "commands": ["npm run profile"], "outputs": ["profile-out"] }
   }
 }

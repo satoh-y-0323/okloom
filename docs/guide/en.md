@@ -289,13 +289,40 @@ Add `okloom:perf` to an Issue that should make the app faster or use less memory
 | `metrics` | The good direction of each metric (`lower` or `higher`). `wallMs` (the command's time, measured by Okloom) is `lower` without writing it | `wallMs` only |
 | `target` | The target metric and the smallest improvement (%) that counts | (required) |
 | `guards` | Metrics that must not get worse and how much worse (%) they may get | none |
+| `profile` | The profiler that drafts improvement proposals (`okloom perf propose`; see "Drafting proposals" below) | none |
 
 Okloom creates worktrees of the base commit and the candidate commit and, on the same machine, measures them in turns after the warm-up: old → new, new → old, and so on (it does not measure on CI runners). It adopts the change only when the median of the target metric improves by at least the given percentage, the difference is beyond the noise (Mann–Whitney U test, p < 0.05; with 4 runs each, p ≈ 0.014 when every new value beats every old one), and no guarded metric's median worsens by more than allowed. Otherwise it gives the measured values to the worker to try again, and after `maxFailures` misses it rejects the change, leaves the reason and the values on the Issue and hands it to a person (no PR). Behavior is protected as usual by the verification gate and the baseline difference test (`okloom baseline`).
 
 - Metrics are most reliable when the app measures itself (`process.memoryUsage()` and `process.resourceUsage()` in Node.js, `resource.getrusage()` and `tracemalloc` in Python). The noisier a metric, the larger the improvement percentage and `runs` should be
 - Put the performance test script under the E2E test location (`e2e.tests`) or a protected path so the worker cannot change how it is measured. The sample `examples/api-ts` keeps it in `e2e/notes.perf.ts`
-- To find the bottleneck, letting the worker read a profiler's output helps: `node --cpu-prof` (writes a `.cpuprofile`) for Node.js, `python -m cProfile -s tottime` for Python
 - The measured values, the number of runs, the spread, and the decision with its reasons are kept in `perf` of the run record, in the "性能" section of the PR body, and in the "performance improvements" part of `okloom metrics`. The emergency stop and the cost and time limits also apply before the comparison
+
+#### Drafting proposals (okloom perf propose)
+
+When `perf.profile` names profiler commands, `okloom perf propose --run` runs the profiler on the latest base branch, has a read-only claude (Read, Grep and Glob only; cost limit $5) draft improvement proposals, and opens them as Issues labeled `okloom:perf` and the config's `issueLabels`. `okloom run` picks these Issues up like any other `okloom:perf` Issue and decides with the comparison above whether to adopt the change.
+
+```json
+{
+  "perf": {
+    "profile": {
+      "commands": ["node --cpu-prof --cpu-prof-dir=profile-out e2e/notes.perf.ts"],
+      "outputs": ["profile-out"]
+    }
+  }
+}
+```
+
+```sh
+okloom perf propose                  # show the config and what --run would do (writes nothing)
+okloom perf propose --run --max 3    # run the profiler and open Issues for the checked proposals
+```
+
+- `commands` run in the project directory of a temporary worktree of the base commit, after the config's `setup`. Standard output and error are always collected. Have the profiler write files into the `outputs` directories (relative to the project). Relative paths, not environment variables, keep the config the same on all three OSes
+- For Node.js, use `node --cpu-prof --cpu-prof-dir=profile-out <script>`. A `.cpuprofile` is large, so Okloom summarizes it into a table of the top 30 functions by self time
+- For Python, use `python -m cProfile -s tottime <script>`. The table goes to standard output, so it works without `outputs` (the binary format written by `-o` is not collected)
+- Before the collected output and logs reach claude, secret values and personal information are redacted and local absolute paths are turned into paths relative to the project. At most 64 MiB is collected in total
+- Only proposals whose files exist in the base commit and whose evidence (function names and the like) appears verbatim in the profiler output become Issues. Proposals whose title or body still contains a secret or a local path, proposals that match an open Issue, and proposals beyond `--max` (default 3, up to 10) are not opened. The completion criteria of the Issue come from the config's `target`, `guards` and `runs`
+- Records are kept under `okloom/perf/<run ID>/` in the git common directory (collected output, logs, the claude record, and the proposals with the reasons some were not opened). Trial mode (`--local`) is not supported yet
 
 ## 4. Stopping and rolling back
 

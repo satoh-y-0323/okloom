@@ -289,13 +289,40 @@ Okloom は Issue 1 件あたりの費用と時間を、試行をまたいで数�
 | `metrics` | 指標ごとの良い向き（`lower` は小さいほど良い、`higher` は大きいほど良い）。`wallMs`（コマンドの時間。Okloom が測る）は書かなくても `lower` | `wallMs` だけ |
 | `target` | 目標の指標と、改善とみなす最小の割合（%） | （必須） |
 | `guards` | 悪化させてはいけない指標と、許す悪化の割合（%） | なし |
+| `profile` | 改善案を作るプロファイラー（`okloom perf propose`。下の「改善案を作る」） | なし |
 
 Okloom は、ベースのコミットと候補のコミットの worktree を作り、同じマシンで暖機の後に旧 → 新・新 → 旧…と交互に測ります（CI のランナーでは測りません）。採用するのは、目標の指標の中央値が決めた割合以上良くなり、その差が揺れの範囲を出て（Mann–Whitney の U 検定で p < 0.05。4 回ずつなら新旧が全部入れ替わったときに p ≈ 0.014）、悪化させてはいけない指標の中央値が許す幅を超えないときだけです。届かなければ測った値を作業役に返してやり直させ、`maxFailures` 回届かなければ却下として、理由と測った値を Issue に残して人に回します（PR は作りません）。振る舞いは、ふだんどおり検証ゲートと現在の動作の記録の差分テスト（`okloom baseline`）が守ります。
 
 - 指標は、アプリが自分で測って書くのが確かです（Node.js なら `process.memoryUsage()`・`process.resourceUsage()`、Python なら `resource.getrusage()`・`tracemalloc`）。揺れの大きい指標ほど、改善とみなす割合と `runs` を大きくします
 - 性能のテストのスクリプトは、E2E のテストの置き場所（`e2e.tests`）か保護されたパスに置き、作業役が測り方を変えられないようにします。サンプルの `examples/api-ts` は `e2e/notes.perf.ts` に置いています
-- ボトルネックを探すときは、プロファイラーの出力を作業役に読ませると近道です。Node.js は `node --cpu-prof`（`.cpuprofile` を書く）、Python は `python -m cProfile -s tottime` が使えます
 - 測った値・回数・揺れ・採否と理由は、実行記録の `perf`、PR の本文の「性能」、`okloom metrics` の「性能の改善」に残ります。緊急停止と費用・時間の上限は、比べる前にも効きます
+
+#### 改善案を作る（okloom perf propose）
+
+`perf.profile` にプロファイラーのコマンドを書くと、`okloom perf propose --run` が、ベースのブランチの最新でプロファイラーを動かし、読むだけの claude（Read・Grep・Glob だけ。費用の上限は 5 ドル）に改善案を作らせて、`okloom:perf` と設定の `issueLabels` を付けた Issue にします。作った Issue は、ほかの `okloom:perf` の Issue と同じく `okloom run` が取り込み、上の比べ方で採用か却下かを決めます。
+
+```json
+{
+  "perf": {
+    "profile": {
+      "commands": ["node --cpu-prof --cpu-prof-dir=profile-out e2e/notes.perf.ts"],
+      "outputs": ["profile-out"]
+    }
+  }
+}
+```
+
+```sh
+okloom perf propose                  # 設定と、--run で何をするかを示す（何も書かない）
+okloom perf propose --run --max 3    # プロファイラーを動かし、確かめた案を Issue にする
+```
+
+- `commands` はベースのコミットの一時的な worktree の、プロジェクトのディレクトリで、設定の `setup` の後に動かします。標準出力とエラー出力はいつも集めます。出力のファイルは `outputs` のディレクトリ（プロジェクトからの相対のパス）に書かせます。3 つの OS で同じ設定になるよう、環境変数ではなく相対のパスを使います
+- Node.js は `node --cpu-prof --cpu-prof-dir=profile-out <スクリプト>` です。`.cpuprofile` は大きいので、Okloom が自分の時間の長い関数の上位 30 件の表にまとめて渡します
+- Python は `python -m cProfile -s tottime <スクリプト>` です。表が標準出力に出るので、`outputs` がなくても使えます（`-o` で書く形はテキストでないので集めません）
+- 集めた出力とログは、秘密の値と個人情報を伏せ、手元の絶対パスをプロジェクトからの相対のパスに直してから claude に渡します。集める量は全体で 64 MiB までです
+- Issue にするのは、触るファイルがベースのコミットにあり、根拠（関数名など）がプロファイラーの出力に文字どおりある案だけです。題名か本文に秘密や手元のパスが残る案、開いている同じ案の Issue があるもの、`--max`（既定 3、10 まで）を超えるものは作りません。Issue の完了条件は、設定の `target`・`guards`・`runs` から決まります
+- 記録は git の共通ディレクトリの下の `okloom/perf/<実行 ID>/`（集めた出力・ログ・claude の記録・案と作らなかった理由）に残ります。お試しモード（`--local`）ではまだ使えません
 
 ## 4. 止め方と戻し方
 

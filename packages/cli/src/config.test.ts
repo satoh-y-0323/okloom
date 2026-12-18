@@ -1158,6 +1158,7 @@ test("性能の改善のループ（perf）を読む。runs の既定は 5、wal
     metrics: { wallMs: "lower", heapBytes: "lower", requests: "higher" },
     target: { metric: "wallMs", minImprovementPercent: 10 },
     guards: [{ metric: "heapBytes", maxRegressionPercent: 5 }],
+    profile: null,
   });
   const runs = validateConfig({
     ...minimal,
@@ -1193,4 +1194,31 @@ test("perf：目標がない・回数が少ない・知らない指標・目標�
   assert.match(problems, /perf\.target\.minImprovementPercent: 0 以上の数/);
   assert.match(problems, /perf\.guards\[0\]\.metric: 目標の指標（ops）と同じです/);
   assert.match(problems, /perf\.guards\[1\]\.maxRegressionPercent: 0 以上の数/);
+});
+
+test("perf.profile：プロファイラーのコマンドと出力のディレクトリを読み、相対パスでなければ理由を出す（#306）", () => {
+  const base = {
+    commands: ["npm run perf"],
+    target: { metric: "wallMs", minImprovementPercent: 10 },
+  };
+  const result = validateConfig({
+    ...minimal,
+    perf: { ...base, profile: { commands: ["npm run profile"], outputs: ["profile-out/"] } },
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.config.perf?.profile, {
+    commands: ["npm run profile"],
+    outputs: ["profile-out"],
+  });
+  const logsOnly = validateConfig({ ...minimal, perf: { ...base, profile: { commands: ["x"] } } });
+  assert.ok(logsOnly.ok);
+  assert.deepEqual(logsOnly.config.perf?.profile?.outputs, []);
+  const problems = problemsOf({
+    ...minimal,
+    perf: { ...base, profile: { commands: [], outputs: ["../out", "C:/tmp"], dir: "x" } },
+  });
+  assert.match(problems, /perf\.profile\.dir: 知らない項目です/);
+  assert.match(problems, /perf\.profile\.commands/);
+  assert.match(problems, /perf\.profile\.outputs\[0\]/);
+  assert.match(problems, /perf\.profile\.outputs\[1\]: プロジェクトのディレクトリからの相対パス/);
 });
