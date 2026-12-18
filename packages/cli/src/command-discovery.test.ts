@@ -245,6 +245,16 @@ test("本番に触れる script（呼ぶ script が触れるものも）は候�
   assert.deepEqual(classify("npx wrangler deploy", "deploy"), []);
 });
 
+test("性能のテストは、E2E の置き場所にあっても setup・check・e2e の候補にしない（#306）", () => {
+  assert.deepEqual(classify("node e2e/notes.perf.ts", "perf"), []);
+  assert.deepEqual(classify("node e2e/notes.perf.ts"), []);
+  assert.deepEqual(classify("node bench.mjs", "bench:api"), []);
+  assert.deepEqual(classify("uv run python e2e/report.perf.py"), []);
+  assert.deepEqual(classify("uv run pytest --benchmark-only"), []);
+  assert.deepEqual(classify("node e2e/run.mjs", "e2e"), ["e2e"]);
+  assert.deepEqual(classify("node --test", "test"), ["test"]);
+});
+
 test("Makefile：前提とレシピから集約を見分け、場所の優先で CI と README の同じ種類を使わない", () => {
   const view = viewOf({
     "pyproject.toml": "",

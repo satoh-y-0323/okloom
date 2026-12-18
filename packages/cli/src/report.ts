@@ -18,6 +18,7 @@ import {
   STAGE_LABELS,
 } from "./gate.ts";
 import { formatSeverity } from "./incident.ts";
+import { formatPerfSection, type PerfRecord } from "./perf.ts";
 import { formatReportsSection } from "./problem-report.ts";
 import { verdictLabel } from "./readiness.ts";
 import {
@@ -60,6 +61,7 @@ const OUTCOME_LABELS: Readonly<Record<AttemptOutcome, string>> = {
   worker_failed: "中断（作業役が終わらなかった）",
   no_changes: "中断（作業役がコミットを作らなかった）",
   evaluator_needs_human: "人に回す（③ が Issue のままでは決められないと判定）",
+  perf_failed: "不合格（性能の比較）",
 };
 
 /**
@@ -155,6 +157,8 @@ export type PullRequestInput = {
   readonly incident?: IncidentRecord | null;
   /** 依存の脆弱性の対応なら、アラートの印と lock ファイルで確かめた上げ幅（run.json の vulnerability）。ほかは null か省略 */
   readonly vulnerability?: VulnerabilityRecord | null;
+  /** 性能の改善の Issue なら、新旧の比較（run.json の perf）。ほかは null か省略 */
+  readonly perf?: PerfRecord | null;
 };
 
 /** 依存の脆弱性の対応の節（#298）。ほかの実行なら空 */
@@ -243,6 +247,7 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     "",
     ...incidentSection(input.incident),
     ...vulnerabilitySection(input.vulnerability),
+    ...(input.perf === undefined || input.perf === null ? [] : [formatPerfSection(input.perf), ""]),
     "## 何で検証したか（証拠）",
     "",
     `- E2E：${stageLine(modes.e2e, verification.methods.includes("e2e"), `${code(e2e)} を Okloom が動かして`, `。証拠 ${gate.evidence.length} 件（下の「検証ゲート」の表）`)}`,

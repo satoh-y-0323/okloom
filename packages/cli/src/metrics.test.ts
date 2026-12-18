@@ -11,6 +11,7 @@ import {
   type MetricsInput,
   statsOf,
 } from "./metrics.ts";
+import { judgePerf, machineOf, type PerfRecord } from "./perf.ts";
 import type { AttemptRecord, MergeRecord, RunRecord } from "./records.ts";
 
 const REPO = "https://github.com/example/repo";
@@ -478,7 +479,7 @@ test("トレースの検査の結果を、役と観点ごとに期間の中の�
     }),
   ];
   const m = computeMetrics(input({ runs }));
-  assert.equal(m.version, 4);
+  assert.equal(m.version, 5);
   assert.deepEqual(m.inspections, [
     { role: "worker", id: "check_before_finish", pass: 1, fail: 1, notApplicable: 0 },
     { role: "evaluator", id: "hook_blocked", pass: 1, fail: 0, notApplicable: 0 },
@@ -542,4 +543,63 @@ test("依存の脆弱性の対応の Issue を数え、何を何から何に上�
     /\| #1 \| #4（GHSA-2222-3333-4444） \| left-pad \| high \| 1\.3\.0 → 1\.3\.1 \| patch \| 自動マージ \|/,
   );
   assert.match(table, /\| #2 \| #5（GHSA-2222-3333-4444） \| left-pad \| high \| - \| - \|/);
+});
+
+test("性能の改善の Issue の最後の新旧の比較を数え、採否・中央値と範囲・p 値・回数・理由を表にも出す（#306）", () => {
+  const settings = {
+    commands: ["node perf.mjs"],
+    runs: 4,
+    metrics: { wallMs: "lower" as const, scanned: "lower" as const },
+    target: { metric: "scanned", minImprovementPercent: 50 },
+    guards: [],
+  };
+  const record = (oldScanned: number, newScanned: number): PerfRecord => {
+    const sample = (side: "old" | "new", round: number, scanned: number) => ({
+      side,
+      round,
+      values: { wallMs: 10, scanned },
+    });
+    const runs = [1, 2, 3, 4].flatMap((round) => [
+      sample("old", round, oldScanned),
+      sample("new", round, newScanned),
+    ]);
+    return {
+      ...judgePerf(settings, runs),
+      dir: "perf-1",
+      runs: 4,
+      warmup: 1,
+      order: [],
+      baseCommit: sha("a"),
+      headCommit: sha("b"),
+      machine: machineOf(),
+    };
+  };
+  const m = computeMetrics(
+    input({
+      runs: [
+        run("r1", 1, "2026-12-10T00:00:00Z", { perf: record(1000, 100) }),
+        run("r2", 2, "2026-12-10T01:00:00Z", { perf: record(1000, 900) }),
+        run("r3", 3, "2026-12-10T02:00:00Z"),
+      ],
+    }),
+  );
+  assert.deepEqual(m.performance, { total: 2, adopted: 1, rejected: 1 });
+  assert.deepEqual(m.perIssue[0]?.perf, {
+    outcome: "adopted",
+    reasons: [],
+    metric: "scanned",
+    runs: 4,
+    old: { median: 1000, min: 1000, max: 1000 },
+    new: { median: 100, min: 100, max: 100 },
+    improvementPercent: 90,
+    pValue: 1 / 70,
+  });
+  assert.equal(m.perIssue[2]?.perf, null);
+  const table = formatMetricsTable(m);
+  assert.match(table, /## 性能の改善（2 件。採用 1・却下 1）/);
+  assert.match(
+    table,
+    /\| #1 \| 採用 \| scanned \| 1000（1000〜1000） \| 100（100〜100） \| \+90% \| 0\.014 \| 4 \| - \|/,
+  );
+  assert.match(table, /\| #2 \| 却下 \| scanned \| .*求める 50% 以上の改善に届きません/);
 });

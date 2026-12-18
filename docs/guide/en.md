@@ -190,6 +190,7 @@ Issues that may run at the same time (not large and not risky) run in parallel, 
 | `okloom:stop` | Issue | Emergency stop signal | Remove it to resume (4.1) |
 | `okloom:no-auto-merge` | Issue | Do not auto-merge even if it passes; hand the PR to a person | Add it to Issues you want to review yourself |
 | `okloom:deps` | Issue | A dependency vulnerability Issue Okloom created from a Dependabot alert (3.6) | Nothing (one without a fixed version also gets `okloom:needs-human`) |
+| `okloom:perf` | Issue | A performance improvement. Okloom measures old and new and opens a PR only when the target is met (3.7) | Add it to Issues that should make the app faster or lighter (needs `perf` in the config) |
 
 To stop auto-merge, do one of the following.
 
@@ -265,6 +266,37 @@ A PR that changes dependency definition files is normally handed to a person. Wr
 
 Even when the conditions match, the PR goes to a person if the passed commit's `package-lock.json` still has a version inside the vulnerable range, or if dependency definition files other than the `package.json` and `package-lock.json` next to the alert's manifest changed. The other rules, such as the limit on changed files, still apply. `approval.vulnerabilityUpdates` cannot be set in an organization pack; only the project's config decides it.
 
+### 3.7 Performance improvements
+
+Add `okloom:perf` to an Issue that should make the app faster or use less memory, and Okloom measures the old and the new code under the same conditions before it opens a PR for a change that passed the verification gate and the evaluator. A person writes the target metric, and the metrics that must not get worse with how much they may worsen, in `perf` of `.okloom/config.json` beforehand. Without it, an `okloom:perf` Issue is not picked up and is handed to a person.
+
+```json
+{
+  "perf": {
+    "commands": ["npm run perf"],
+    "runs": 5,
+    "metrics": { "heapUsedBytes": "lower" },
+    "target": { "metric": "wallMs", "minImprovementPercent": 10 },
+    "guards": [{ "metric": "heapUsedBytes", "maxRegressionPercent": 20 }]
+  }
+}
+```
+
+| Key | Meaning | Default |
+|---|---|---|
+| `commands` | The performance test commands. They write a JSON of metric names and numbers (for example `{ "heapUsedBytes": 1234 }`) to the file Okloom passes in the environment variable `OKLOOM_PERF_RESULT` | (required) |
+| `runs` | How many runs of each of old and new are used for the decision (4 to 10; 3 or fewer is a config error with a reason). The warm-up run is not counted: it is measured on top and thrown away (with 5, each of old and new runs 6 times) | 5 |
+| `metrics` | The good direction of each metric (`lower` or `higher`). `wallMs` (the command's time, measured by Okloom) is `lower` without writing it | `wallMs` only |
+| `target` | The target metric and the smallest improvement (%) that counts | (required) |
+| `guards` | Metrics that must not get worse and how much worse (%) they may get | none |
+
+Okloom creates worktrees of the base commit and the candidate commit and, on the same machine, measures them in turns after the warm-up: old → new, new → old, and so on (it does not measure on CI runners). It adopts the change only when the median of the target metric improves by at least the given percentage, the difference is beyond the noise (Mann–Whitney U test, p < 0.05; with 4 runs each, p ≈ 0.014 when every new value beats every old one), and no guarded metric's median worsens by more than allowed. Otherwise it gives the measured values to the worker to try again, and after `maxFailures` misses it rejects the change, leaves the reason and the values on the Issue and hands it to a person (no PR). Behavior is protected as usual by the verification gate and the baseline difference test (`okloom baseline`).
+
+- Metrics are most reliable when the app measures itself (`process.memoryUsage()` and `process.resourceUsage()` in Node.js, `resource.getrusage()` and `tracemalloc` in Python). The noisier a metric, the larger the improvement percentage and `runs` should be
+- Put the performance test script under the E2E test location (`e2e.tests`) or a protected path so the worker cannot change how it is measured. The sample `examples/api-ts` keeps it in `e2e/notes.perf.ts`
+- To find the bottleneck, letting the worker read a profiler's output helps: `node --cpu-prof` (writes a `.cpuprofile`) for Node.js, `python -m cProfile -s tottime` for Python
+- The measured values, the number of runs, the spread, and the decision with its reasons are kept in `perf` of the run record, in the "性能" section of the PR body, and in the "performance improvements" part of `okloom metrics`. The emergency stop and the cost and time limits also apply before the comparison
+
 ## 4. Stopping and rolling back
 
 ### 4.1 Emergency stop and resume
@@ -337,7 +369,7 @@ okloom metrics
 okloom metrics --since 2026-12-01 --json
 ```
 
-Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, and the time from a PR to a decision (merge or close). If there are dependency vulnerability Issues (3.6), it also shows their outcomes and what was updated from which version to which. In the per-Issue table a GitHub PR is written `#<number>` and a GitLab MR `!<number>`. A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
+Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, and the time from a PR to a decision (merge or close). If there are dependency vulnerability Issues (3.6), it also shows their outcomes and what was updated from which version to which. If there are performance improvement Issues (3.7), it shows how many were adopted and rejected and, per Issue, the old and new medians and ranges of the target metric, the p-value, the number of runs and the reasons for a rejection. In the per-Issue table a GitHub PR is written `#<number>` and a GitLab MR `!<number>`. A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
 
 Runs from trial mode are counted too. A local PR (a branch) is waiting for a decision while the branch exists, merged by a person once you take it in with `git merge`, and closed by a person once you delete it with `git branch -D`. The time of a merge or close is when Okloom first sees it. A PR whose history cannot be read is reported with the reason and counted as "PR history unreadable".
 

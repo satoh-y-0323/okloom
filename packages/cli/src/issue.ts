@@ -143,6 +143,11 @@ export type WorkerPromptInput = {
    */
   readonly stackNotes?: string | undefined;
   /**
+   * 性能の改善の Issue（ラベル okloom:perf）なら、目標と測り方の節（perf.ts の perfWorkerSection。decisions.md「#306」）。
+   * 省略時は書かない
+   */
+  readonly perf?: string | undefined;
+  /**
    * check の差分テスト（`okloom baseline`）の記録との違いを評価役が判定するか（decisions.md「M3 #103」）。
    * true なら、記録との違いの扱いを伝える。省略時は false
    */
@@ -236,8 +241,8 @@ ${commands.map((command) => `  - \`${command}\``).join("\n")}
 export type PreviousFailure = {
   /** 何回目の作業役の後の検証で落ちたか（1 から） */
   readonly attempt: number;
-  /** 落ちた検証。①②（検証ゲート）か ③（評価役） */
-  readonly stage: "gate" | "evaluator";
+  /** 落ちた検証。①②（検証ゲート）か ③（評価役）か、性能の改善の Issue の新旧の比較（perf） */
+  readonly stage: "gate" | "evaluator" | "perf";
   /** 落ちた理由の文章（formatGateFeedback・formatEvaluationFeedback） */
   readonly feedback: string;
 };
@@ -246,7 +251,8 @@ function retrySection(baseCommit: string, failures: readonly PreviousFailure[]):
   const attempt = (failures.at(-1)?.attempt ?? 0) + 1;
   const data = failures.map((f) => ({
     attempt: f.attempt,
-    check: f.stage === "gate" ? "検証ゲート ①②" : "評価役 ③",
+    check:
+      f.stage === "gate" ? "検証ゲート ①②" : f.stage === "evaluator" ? "評価役 ③" : "性能の比較",
     feedback: f.feedback,
   }));
   return `
@@ -309,7 +315,7 @@ ${input.baselineJudged === true ? BASELINE_SECTION : ""}${(input.e2eTests ?? [])
 \`\`\`json
 ${JSON.stringify(issueData, null, 2)}
 \`\`\`
-${input.stackNotes === undefined ? "" : `\n${input.stackNotes}`}${failures.length === 0 ? "" : retrySection(input.baseCommit, failures)}${input.budget === undefined ? "" : `\n${input.budget}`}
+${input.stackNotes === undefined ? "" : `\n${input.stackNotes}`}${input.perf === undefined ? "" : `\n${input.perf}\n`}${failures.length === 0 ? "" : retrySection(input.baseCommit, failures)}${input.budget === undefined ? "" : `\n${input.budget}`}
 最後の応答は、決まった形の JSON で返してください。
 - summary: 何を変えたかと、完了条件をどう確かめたか（短く）
 - okloomReports: ${REPORT_INSTRUCTIONS}

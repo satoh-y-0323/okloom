@@ -187,6 +187,39 @@ export type OkloomConfig = {
    * 重ねた結果は readConfigAtRef・readResolvedConfig が返す（parseConfig・validateConfig は重ねない）
    */
   readonly packs: readonly string[];
+  /**
+   * 性能の改善のループ（docs/decisions.md「#306」）。書かなければ null で、ラベル `okloom:perf` の Issue を取り込まない。
+   * 測定と判定は packages/cli/src/perf.ts
+   */
+  readonly perf: PerfSettings | null;
+};
+
+/** 指標の良い向き。lower は小さいほど良い（時間・メモリ）、higher は大きいほど良い（処理の数） */
+export type PerfDirection = "lower" | "higher";
+
+/** Okloom が自分で測る指標（性能のテストのコマンドを動かした時間。ミリ秒） */
+export const PERF_BUILTIN_METRIC = "wallMs";
+
+/** 新旧それぞれ測る回数の既定値・最小・最大（暖機の 1 回は数えない） */
+export const DEFAULT_PERF_RUNS = 5;
+export const MIN_PERF_RUNS = 4;
+export const MAX_PERF_RUNS = 10;
+
+/** 性能の改善のループの設定（docs/decisions.md「#306」） */
+export type PerfSettings = {
+  /**
+   * 性能のテストのコマンド。順に動かす。Okloom が環境変数 OKLOOM_PERF_RESULT で渡すファイルに、指標の名前と数の
+   * JSON（例：`{ "heapBytes": 1234 }`）を書く。動かした時間は組み込みの指標 wallMs として Okloom が測る
+   */
+  readonly commands: readonly string[];
+  /** 新旧それぞれ測る回数（暖機の 1 回は数えない）。既定は DEFAULT_PERF_RUNS */
+  readonly runs: number;
+  /** 指標ごとの良い向き。wallMs は書かなくても lower */
+  readonly metrics: Readonly<Record<string, PerfDirection>>;
+  /** 目標の指標と、改善とみなす最小の割合（%。中央値で比べる） */
+  readonly target: { readonly metric: string; readonly minImprovementPercent: number };
+  /** 悪化させてはいけない指標と、許す悪化の割合（%。中央値で比べる） */
+  readonly guards: readonly { readonly metric: string; readonly maxRegressionPercent: number }[];
 };
 
 /** `production`（本番に触れる操作の守り）の設定 */
@@ -503,7 +536,10 @@ const KNOWN_KEYS = [
   "production",
   "packs",
   "vulnerabilityAlerts",
+  "perf",
 ];
+
+const PERF_KEYS = ["commands", "runs", "metrics", "target", "guards"];
 
 const VULNERABILITY_ALERT_KEYS = ["enabled"];
 
@@ -764,6 +800,7 @@ export function validateConfig(value: unknown): ValidationResult {
       : investigationOf(value.investigation, secrets, problems);
   const production = productionOf(value.production, problems);
   const vulnerabilityAlerts = vulnerabilityAlertsOf(value.vulnerabilityAlerts, problems);
+  const perf = value.perf === undefined ? null : perfOf(value.perf, problems);
   const packs = stringList(value.packs, "packs", problems, { required: false, nonEmpty: false });
   const packNames = packs.map((entry) => parsePackEntry(entry).name);
   packs.forEach((entry, index) => {
@@ -801,8 +838,127 @@ export function validateConfig(value: unknown): ValidationResult {
       production,
       packs,
       vulnerabilityAlerts,
+      perf,
     },
   };
+}
+
+/** 割合（%）。0 以上の有限の数 */
+function percentAt(value: unknown, at: string, problems: string[]): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    problems.push(`${at}: 0 以上の数（%）にしてください`);
+    return 0;
+  }
+  return value;
+}
+
+/** `perf`（性能の改善のループ）を読む（docs/decisions.md「#306」） */
+function perfOf(value: unknown, problems: string[]): PerfSettings | null {
+  if (!isRecord(value)) {
+    problems.push(
+      'perf: オブジェクトにしてください（例: { "commands": ["npm run perf"], "target": { "metric": "wallMs", "minImprovementPercent": 10 } }）',
+    );
+    return null;
+  }
+  const before = problems.length;
+  problems.push(...unknownKeys(value, PERF_KEYS, "perf."));
+  const commands = stringList(value.commands, "perf.commands", problems, {
+    required: true,
+    nonEmpty: true,
+  });
+  let runs = DEFAULT_PERF_RUNS;
+  if (value.runs !== undefined) {
+    if (
+      typeof value.runs !== "number" ||
+      !Number.isInteger(value.runs) ||
+      value.runs < MIN_PERF_RUNS ||
+      value.runs > MAX_PERF_RUNS
+    ) {
+      problems.push(
+        `perf.runs: ${MIN_PERF_RUNS} から ${MAX_PERF_RUNS} の整数にしてください。暖機の 1 回は数えません（${MIN_PERF_RUNS} 回より少ないと、改善が偶然でないと言えません）`,
+      );
+    } else {
+      runs = value.runs;
+    }
+  }
+  const metrics: Record<string, PerfDirection> = { [PERF_BUILTIN_METRIC]: "lower" };
+  if (value.metrics !== undefined) {
+    if (!isRecord(value.metrics)) {
+      problems.push('perf.metrics: オブジェクトにしてください（例: { "heapBytes": "lower" }）');
+    } else {
+      for (const [name, direction] of Object.entries(value.metrics)) {
+        if (direction !== "lower" && direction !== "higher") {
+          problems.push(`perf.metrics.${name}: "lower" か "higher" にしてください`);
+        } else {
+          metrics[name] = direction;
+        }
+      }
+    }
+  }
+  const metricAt = (raw: unknown, at: string): string => {
+    if (typeof raw !== "string" || raw === "") {
+      problems.push(`${at}: 指標の名前を書いてください`);
+      return "";
+    }
+    if (metrics[raw] === undefined) {
+      problems.push(
+        `${at}: ${raw} は perf.metrics にありません（${PERF_BUILTIN_METRIC} のほかは、良い向きを perf.metrics に書いてください）`,
+      );
+    }
+    return raw;
+  };
+  let target: PerfSettings["target"] = { metric: "", minImprovementPercent: 0 };
+  if (!isRecord(value.target)) {
+    problems.push(
+      'perf.target: 目標の指標を書いてください（例: { "metric": "wallMs", "minImprovementPercent": 10 }）。書かなければ改善のループは動きません',
+    );
+  } else {
+    problems.push(
+      ...unknownKeys(value.target, ["metric", "minImprovementPercent"], "perf.target."),
+    );
+    target = {
+      metric: metricAt(value.target.metric, "perf.target.metric"),
+      minImprovementPercent: percentAt(
+        value.target.minImprovementPercent,
+        "perf.target.minImprovementPercent",
+        problems,
+      ),
+    };
+  }
+  const guards: { metric: string; maxRegressionPercent: number }[] = [];
+  if (value.guards !== undefined) {
+    if (!Array.isArray(value.guards)) {
+      problems.push(
+        'perf.guards: 配列にしてください（例: [{ "metric": "heapBytes", "maxRegressionPercent": 5 }]）',
+      );
+    } else {
+      value.guards.forEach((guard: unknown, index: number) => {
+        const at = `perf.guards[${index}]`;
+        if (!isRecord(guard)) {
+          problems.push(`${at}: オブジェクトにしてください`);
+          return;
+        }
+        problems.push(...unknownKeys(guard, ["metric", "maxRegressionPercent"], `${at}.`));
+        const metric = metricAt(guard.metric, `${at}.metric`);
+        if (metric !== "" && metric === target.metric) {
+          problems.push(`${at}.metric: 目標の指標（${metric}）と同じです`);
+        }
+        if (guards.some((g) => g.metric === metric)) {
+          problems.push(`${at}.metric: ${metric} が 2 回あります`);
+        }
+        guards.push({
+          metric,
+          maxRegressionPercent: percentAt(
+            guard.maxRegressionPercent,
+            `${at}.maxRegressionPercent`,
+            problems,
+          ),
+        });
+      });
+    }
+  }
+  if (problems.length > before) return null;
+  return { commands, runs, metrics, target, guards };
 }
 
 /** `production`（本番に触れる操作の守り）を読む。 */
@@ -1586,6 +1742,7 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "approval.escalateLabels": "union",
   "approval.vulnerabilityUpdates": "project",
   "vulnerabilityAlerts.enabled": "override",
+  perf: "project",
   "secrets.add": "union",
   "secrets.allow": "union",
   "production.deny": "union",

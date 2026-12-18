@@ -44,6 +44,7 @@ API_KEY=dev DATA_FILE=data/notes.json npm start   # http://localhost:3000 （POR
 | `npm run check` | 型チェック（tsc）→ lint とフォーマット（Biome）→ 単体テスト（node:test。Fastify の `inject` で HTTP を確かめる） |
 | `npm run format` | Biome で自動修正する |
 | `npm run e2e` | 本物のサーバーを別のプロセスで起動し（空いているポート）、リクエストを送って状態コード・応答の形・エラーの形・認証・冪等性・保存先のファイルの中身・再起動の後を確かめる |
+| `npm run perf` | 性能のテスト。メモを 5000 件作って取得・削除し、ヒープの使用量（`heapUsedBytes`）と操作の数を JSON で書く。書き先は環境変数 `OKLOOM_PERF_RESULT` のファイル（なければ標準出力）。Okloom の性能の改善（ラベル `okloom:perf`）が新旧の比較に使う |
 
 E2E は送ったリクエストと受けた応答を、HTTP の記録の標準形式 HAR（HTTP Archive 1.2）で `e2e-results/notes.har` に書きます（git の対象外）。`Authorization` などの秘密の値は `[REDACTED]` に伏せます。評価役が変更の証拠として見る想定で、ブラウザの開発者ツールなどでも開けます。
 
@@ -56,8 +57,9 @@ E2E は送ったリクエストと受けた応答を、HTTP の記録の標準�
 | `src/server.ts` | 起動（`PORT`・`HOST`・`API_KEY`・`DATA_FILE`） |
 | `src/*.test.ts` | 単体テスト |
 | `e2e/*.test.ts` | E2E |
+| `e2e/notes.perf.ts` | 性能のテスト（`npm run perf`）。作業役に測り方を変えさせないよう、E2E のテストの置き場所に置く |
 | `e2e/server.ts`・`e2e/har.ts` | E2E がサーバーを起動する処理と、HAR に記録する処理 |
-| `.okloom/config.json` | Okloom が読む設定（check と E2E のコマンド、証拠の置き場所、保護するパス、取り込む Issue のラベル）。ベースブランチから読まれるので、作業中に書き換えても判定には効かない |
+| `.okloom/config.json` | Okloom が読む設定（check と E2E と性能のテストのコマンド、性能の目標、証拠の置き場所、保護するパス、取り込む Issue のラベル）。ベースブランチから読まれるので、作業中に書き換えても判定には効かない |
 
 ## 機能を足す候補（backlog）
 

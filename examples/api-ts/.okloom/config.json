@@ -16,5 +16,11 @@
   "approval": {
     "maxChangedFiles": 10,
     "maxChangedLines": 300
+  },
+  "perf": {
+    "commands": ["npm run perf"],
+    "metrics": { "heapUsedBytes": "lower" },
+    "target": { "metric": "wallMs", "minImprovementPercent": 10 },
+    "guards": [{ "metric": "heapUsedBytes", "maxRegressionPercent": 20 }]
   }
 }

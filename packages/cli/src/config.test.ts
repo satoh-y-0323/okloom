@@ -77,6 +77,7 @@ test("最小の設定に既定値を埋める", () => {
     production: { deny: [] },
     packs: [],
     vulnerabilityAlerts: { enabled: false },
+    perf: null,
   });
 });
 
@@ -1138,4 +1139,58 @@ test("スマホの E2E の OS ごとのコマンド（e2e.platforms）を読む�
   assert.match(problems, /e2e\.platforms\.windows: android・ios のどれか/);
   assert.match(problems, /e2e\.platforms\.ios\.commands/);
   assert.match(problemsOf({ ...minimal, e2e: { evidence: ["e2e-results"] } }), /e2e\.commands/);
+});
+
+test("性能の改善のループ（perf）を読む。runs の既定は 5、wallMs は書かなくても小さいほど良い（#306）", () => {
+  const result = validateConfig({
+    ...minimal,
+    perf: {
+      commands: ["npm run perf"],
+      metrics: { heapBytes: "lower", requests: "higher" },
+      target: { metric: "wallMs", minImprovementPercent: 10 },
+      guards: [{ metric: "heapBytes", maxRegressionPercent: 5 }],
+    },
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.config.perf, {
+    commands: ["npm run perf"],
+    runs: 5,
+    metrics: { wallMs: "lower", heapBytes: "lower", requests: "higher" },
+    target: { metric: "wallMs", minImprovementPercent: 10 },
+    guards: [{ metric: "heapBytes", maxRegressionPercent: 5 }],
+  });
+  const runs = validateConfig({
+    ...minimal,
+    perf: { commands: ["x"], runs: 4, target: { metric: "wallMs", minImprovementPercent: 0 } },
+  });
+  assert.ok(runs.ok);
+  assert.equal(runs.config.perf?.runs, 4);
+  assert.deepEqual(runs.config.perf?.guards, []);
+});
+
+test("perf：目標がない・回数が少ない・知らない指標・目標と同じ指標を悪化させない指標に書くと、理由を出す（#306）", () => {
+  const noTarget = problemsOf({ ...minimal, perf: { commands: ["npm run perf"] } });
+  assert.match(noTarget, /perf\.target: 目標の指標を書いてください/);
+  const problems = problemsOf({
+    ...minimal,
+    perf: {
+      commands: [],
+      runs: 3,
+      metrics: { heapBytes: "smaller" },
+      target: { metric: "ops", minImprovementPercent: -1 },
+      guards: [
+        { metric: "ops", maxRegressionPercent: 5 },
+        { metric: "wallMs", maxRegressionPercent: "5" },
+      ],
+      warmup: 2,
+    },
+  });
+  assert.match(problems, /perf\.warmup: 知らない項目です/);
+  assert.match(problems, /perf\.commands/);
+  assert.match(problems, /perf\.runs: 4 から 10 の整数/);
+  assert.match(problems, /perf\.metrics\.heapBytes: "lower" か "higher"/);
+  assert.match(problems, /perf\.target\.metric: ops は perf\.metrics にありません/);
+  assert.match(problems, /perf\.target\.minImprovementPercent: 0 以上の数/);
+  assert.match(problems, /perf\.guards\[0\]\.metric: 目標の指標（ops）と同じです/);
+  assert.match(problems, /perf\.guards\[1\]\.maxRegressionPercent: 0 以上の数/);
 });

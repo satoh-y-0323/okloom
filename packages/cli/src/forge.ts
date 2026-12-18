@@ -54,6 +54,11 @@ export const LABEL_NO_AUTO_MERGE = "okloom:no-auto-merge";
  * 本文の印でアラートを指す（vulnerability.ts）
  */
 export const LABEL_DEPS = "okloom:deps";
+/**
+ * 性能の改善の Issue の印（decisions.md「#306」）。付いた Issue は、評価役の合格の後に新旧の性能を比べ（perf.ts）、
+ * 設定の perf の目標に届き、ほかの指標が許す幅を超えて悪くならないときだけ PR にする
+ */
+export const LABEL_PERF = "okloom:perf";
 
 /** Okloom が使うラベル。無ければ作る */
 export const OKLOOM_LABELS: ReadonlyArray<{
@@ -92,6 +97,11 @@ export const OKLOOM_LABELS: ReadonlyArray<{
     name: LABEL_DEPS,
     color: "0366d6",
     description: "Okloom が Dependabot alert から作った、依存の脆弱性の対応",
+  },
+  {
+    name: LABEL_PERF,
+    color: "006b75",
+    description: "性能の改善。Okloom が新旧を同じ条件で測り、目標に届いたときだけ PR にする",
   },
 ];
 
