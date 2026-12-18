@@ -188,8 +188,16 @@ okloom run --project <dir>    # モノレポの中のプロジェクトを指定
 | `okloom:waiting-info` | Issue | 障害の Issue で、足りない項目の答えを待っている | コメントの見出しの下に答える |
 | `okloom:quarantined` | Issue | 環境のせいで続けて失敗したので、取り込まなくした | 環境を直してからラベルを外す（6.1） |
 | `okloom:stop` | Issue | 緊急停止の合図 | 再開するときに外す（4.1） |
+| `okloom:no-auto-merge` | Issue | 合格しても自動マージせず、PR を人に回す | レビューを自分でしたい Issue に付ける |
 
-合格した後で自動マージを止めたいときは、PR に `okloom:needs-review` を付けます。
+自動マージを止めたいときは、次のどちらかにします。
+
+- **取り込む前から、この Issue のレビューは自分でしたい**：Issue に `okloom:no-auto-merge` を付けます。Okloom は取り込んで作業しますが、検証に合格しても自動マージせず、PR に `okloom:needs-review` と理由（承認判定の `no_auto_merge_label`）を付けて人に回します。設定の `approval` に何も書いていなくても効きます。慎重に扱う Issue とみなし、作業役と評価役の effort を high にして、ほかの Issue と並べずに進めます
+- **合格した後で止めたい**：PR に `okloom:needs-review` を付けます
+
+お試しモード（`--local`）は Issue にラベルを書く方法がなく、もともと自動マージしないので、どちらも要りません。
+
+`okloom:needs-review` を Issue に付けても、自動マージは止まりません（Okloom が人に知らせる印なので、承認判定は設定の `approval.escalateLabels` に書いたときだけ見ます）。Issue には `okloom:no-auto-merge` を付けます。
 
 ### 3.4 人に回ったときの対応
 

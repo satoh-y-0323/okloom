@@ -188,8 +188,16 @@ Issues that may run at the same time (not large and not risky) run in parallel, 
 | `okloom:waiting-info` | Issue | An incident Issue waiting for answers to missing fields | Answer under the headings in the comment |
 | `okloom:quarantined` | Issue | Failed repeatedly because of the environment, so it is no longer picked up | Fix the environment, then remove the label (6.1) |
 | `okloom:stop` | Issue | Emergency stop signal | Remove it to resume (4.1) |
+| `okloom:no-auto-merge` | Issue | Do not auto-merge even if it passes; hand the PR to a person | Add it to Issues you want to review yourself |
 
-To stop the auto-merge of a PR that passed, add `okloom:needs-review` to it.
+To stop auto-merge, do one of the following.
+
+- **You want to review this Issue yourself, before it is picked up**: add `okloom:no-auto-merge` to the Issue. Okloom picks it up and works on it, but even if it passes verification it does not auto-merge; it hands the PR to a person with `okloom:needs-review` and the reason (the approval rule `no_auto_merge_label`). This works even with no `approval` in the settings. Okloom treats the Issue as one to handle with care: it sets the worker's and evaluator's effort to high and does not run it in parallel with other Issues
+- **You want to stop it after it passed**: add `okloom:needs-review` to the PR
+
+Trial mode (`--local`) has no way to put labels on an Issue and never auto-merges, so neither is needed there.
+
+Adding `okloom:needs-review` to an Issue does not stop auto-merge (it is the label Okloom uses to notify people, so the approval decision looks at it only when it is listed in `approval.escalateLabels` in the settings). Add `okloom:no-auto-merge` to the Issue instead.
 
 ### 3.4 When an Issue is handed to a person
 

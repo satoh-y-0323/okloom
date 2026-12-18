@@ -186,6 +186,27 @@ const CASES: ReadonlyArray<{
     reason: /リスクがある（ラベル okloom:needs-human）/,
   },
   {
+    name: "人が自動マージをさせない合図（okloom:no-auto-merge）を付けていれば、approval がなくてもリスクがある（#288）",
+    input: {
+      issue: issueOf(5, 500, ["okloom", "okloom:no-auto-merge"]),
+      config: { approval: null },
+    },
+    effort: "high",
+    parallel: false,
+    reason:
+      /ほかの Issue と同時に進めない（リスクがある）。リスクがある（ラベル okloom:no-auto-merge）ので、effort を high に上げる/,
+  },
+  {
+    name: "okloom:no-auto-merge でも、平均費用が予算の上限の半分を超えていれば上げない（並列はしない。#288）",
+    input: {
+      issue: issueOf(5, 500, ["okloom:no-auto-merge"]),
+      history: { ...QUIET, averageCostUsd: 2.6 },
+    },
+    effort: null,
+    parallel: false,
+    reason: /リスクがある（ラベル okloom:no-auto-merge）が、最近の 1 件あたりの平均費用 \$2\.60/,
+  },
+  {
     name: "同じ Issue の前の実行が不合格の上限で人に回っていれば high。大きくもリスクもないので並列はしてよい",
     input: { history: { ...QUIET, sameIssueExhausted: 1 } },
     effort: "high",
@@ -272,6 +293,11 @@ test("判定の材料を残す", () => {
     struggled: false,
     costCapped: false,
   });
+});
+
+test("okloom:no-auto-merge を判定の材料のリスクのラベルに残す（#288）", () => {
+  const strategy = choose({ issue: issueOf(5, 500, ["okloom", "okloom:no-auto-merge"]) });
+  assert.deepEqual(strategy.signals?.riskLabels, ["okloom:no-auto-merge"]);
 });
 
 test("障害の Issue は、項目をすべて埋めた長い報告でも、起きたことと期待した動きが短ければ大きくない（M6 #213）", () => {
