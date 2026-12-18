@@ -15,12 +15,13 @@ function pythonAccepts(spec: string, version: string): boolean {
 }
 
 test("Node.js の版の範囲（semver）を読む", () => {
-  const engines = ">=22.24.0 <23 || >=24.24.0 <25 || >=26.15.0";
+  const engines = ">=22.24.0 <23 || >=24.24.0 <25 || >=26.15.1";
   assert.equal(nodeAccepts(engines, "22.24.0"), true);
   assert.equal(nodeAccepts(engines, "22.23.9"), false);
   assert.equal(nodeAccepts(engines, "23.1.0"), false);
   assert.equal(nodeAccepts(engines, "24.24.1"), true);
-  assert.equal(nodeAccepts(engines, "26.15.0"), true);
+  assert.equal(nodeAccepts(engines, "26.15.1"), true);
+  assert.equal(nodeAccepts(engines, "26.15.0"), false);
   assert.equal(nodeAccepts("^1.2.3", "1.9.0"), true);
   assert.equal(nodeAccepts("^1.2.3", "2.0.0"), false);
   assert.equal(nodeAccepts("^0.2.3", "0.3.0"), false);

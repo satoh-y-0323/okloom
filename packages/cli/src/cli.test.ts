@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { run } from "./cli.ts";
 
-const supported = "v26.15.0";
+const supported = "v26.15.1";
 const ownVersion: string = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf8"),
 ).version;

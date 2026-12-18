@@ -10,7 +10,7 @@ Okloom の試行と評価に使う、小さなデスクトップアプリです�
 
 ## 必要なもの
 
-- Node.js v22.24.0・v24.24.0・v26.15.0 以上（それぞれの系列で。`engines` に書いてある）
+- Node.js v22.24.0・v24.24.0・v26.15.1 以上（それぞれの系列で。`engines` に書いてある）
 - Linux で画面のない環境（CI・SSH）では、仮想の画面の `xvfb-run`（Ubuntu は `sudo apt-get install xvfb`）
 
 ## 起動
