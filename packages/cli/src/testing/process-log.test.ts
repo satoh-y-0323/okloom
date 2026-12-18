@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -63,6 +63,36 @@ test("processLog：置き場所がなければ書かず、あればテストの�
       ["two", process.pid, undefined],
     ],
   );
+});
+
+test("processLog：書く先のディレクトリが途中で消えても、作り直して記録を続ける（Issue #300）", () => {
+  const { log, lines } = logIn("removed");
+  log.write("before");
+  assert.ok(log.file !== null);
+  rmSync(join(root, "removed"), { recursive: true, force: true });
+  log.write("after");
+  assert.deepEqual(
+    lines().map((line) => line.event),
+    ["after"],
+  );
+});
+
+test("processLog：書けなくても例外にせず、標準エラーに 1 回だけ警告してテストを続ける（Issue #300）", (t) => {
+  // 置き場所のディレクトリの場所にファイルがあると、作ることも書くこともできない
+  const blocked = join(root, "blocked");
+  mkdirSync(root, { recursive: true });
+  writeFileSync(blocked, "ディレクトリではない");
+  const log = processLog(import.meta.url, { [PROCESS_LOG_ENV]: blocked });
+  const warnings: string[] = [];
+  t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => {
+    warnings.push(String(chunk));
+    return true;
+  });
+  log.write("one");
+  log.write("two");
+  t.mock.restoreAll();
+  assert.equal(warnings.length, 1, warnings.join(""));
+  assert.match(warnings[0] ?? "", /テストのプロセスの記録を書けませんでした.*テストは続けます/);
 });
 
 test("killForTest：PID の 0 は止めずに例外にして記録し、起動したプロセスはコマンドラインを記録してから止める", async () => {

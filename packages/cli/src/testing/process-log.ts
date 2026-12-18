@@ -5,7 +5,9 @@
  * 残らない。そこで、止める前の PID とコマンドラインと、片付けのコマンドの前後を、git の管理外の
  * `test-results/process-log/<テストのファイル名>-<PID>.jsonl` に同期で 1 行ずつ書く。プロセスが途中で終わっても、
  * 最後に書いた行まで残る。置き場所は `scripts/test-env.ts` が環境変数 `TEST_PROCESS_LOG` で渡し、
- * `npm test` の始めに古い記録を消す。ファイルのプロセスが結果を出さずに終わったときは、`scripts/exit-reporter.ts`
+ * `npm test` の始めに `scripts/reset-process-log.ts` が古い記録を 1 回だけ消す。
+ * 記録は原因を調べる補助なので、書けなくてもテストを落とさない。置き場所を作り直して 1 回だけ書き直し、それでも
+ * 書けなければ標準エラーに 1 回だけ警告を出して続ける（Issue #300）。ファイルのプロセスが結果を出さずに終わったときは、`scripts/exit-reporter.ts`
  * がこの記録を終わり方と一緒にテストの出力に載せる。環境変数がなければ（`node --test` を直接動かした）書かない。
  *
  * PID の 0 は、Windows では自分自身、Linux・macOS ではプロセスグループの全体を指す。PID のファイルを中身が
@@ -35,13 +37,32 @@ export function processLog(testUrl: string, env: NodeJS.ProcessEnv = process.env
     dir === undefined || dir === ""
       ? null
       : join(dir, `${basename(fileURLToPath(testUrl))}-${process.pid}.jsonl`);
+  let warned = false;
+  const append = (target: string, text: string): void => {
+    mkdirSync(dirname(target), { recursive: true });
+    appendFileSync(target, text);
+  };
   return {
     file,
     write(event, fields = {}) {
       if (file === null) return;
-      mkdirSync(dirname(file), { recursive: true });
       const line = { time: new Date().toISOString(), testPid: process.pid, event, ...fields };
-      appendFileSync(file, `${JSON.stringify(line)}\n`);
+      const text = `${JSON.stringify(line)}\n`;
+      try {
+        append(file, text);
+      } catch {
+        // 置き場所を作ってから書くまでの間に消された（Issue #300）などは、作り直して 1 回だけ書き直す
+        try {
+          append(file, text);
+        } catch (error) {
+          if (!warned) {
+            warned = true;
+            process.stderr.write(
+              `テストのプロセスの記録を書けませんでした（${file}）。テストは続けます: ${error instanceof Error ? error.message : String(error)}\n`,
+            );
+          }
+        }
+      }
     },
   };
 }
