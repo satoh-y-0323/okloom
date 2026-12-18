@@ -75,3 +75,62 @@ test("xtool は Apple の開発者アカウントと実機に触れる操作を�
   assert.equal(hit("xtool dev generate-xcode-project"), false);
   assert.equal(hit("xtool devices"), false);
 });
+
+test("デスクトップアプリの配布物の公開を止め、配布物を手元に作るだけのコマンドは通す（#309）", () => {
+  const blocked = [
+    "electron-builder --publish always",
+    "npx electron-builder -p onTag --win",
+    "npx electron-builder --mac -p onTagOrDraft",
+    "electron-builder --publish=always",
+    "electron-builder publish -f dist/app.dmg",
+    "npx electron-forge publish",
+    "npm exec electron-forge publish --from-dry-run",
+    "snapcraft upload app.snap",
+    "snapcraft release app 12 stable",
+    "msstore publish ./app.msix",
+    "msstore submission update 9N123 x.json",
+    "wingetcreate submit manifests/",
+    "wingetcreate update Org.App -u https://x/app.msi --submit",
+    "dart run msix:publish",
+    "flutter pub run msix:publish",
+    "flutter_distributor release --name dev",
+    "fastforge publish --path dist/app.zip --targets github",
+    "briefcase publish",
+    "gh release create v1.0.0 dist/app.dmg",
+    "gh -R org/app release upload v1.0.0 dist/app.exe",
+    "gh release edit v1.0.0 --draft=false",
+    "gh release delete v1.0.0 --yes",
+  ];
+  for (const command of blocked)
+    assert.equal(productionCommandsIn(command).length, 1, `止めるべき: ${command}`);
+  const allowed = [
+    "electron-builder",
+    "npx electron-builder --publish never",
+    "npx electron-builder -p never --mac",
+    "electron-builder --win --x64",
+    "npx electron-forge make",
+    "npx electron-forge package",
+    "npx electron-forge publish --dry-run",
+    "npx tauri build",
+    "cargo tauri build",
+    "flutter build windows",
+    "flutter build macos --release",
+    "dart run msix:create",
+    "flutter_distributor package --platform windows --targets exe",
+    "pyinstaller app.spec",
+    "briefcase build",
+    "briefcase package",
+    "snapcraft pack",
+    "gh release list",
+    "gh release view v1.0.0",
+    "gh release download v1.0.0",
+    "gh issue create --title release --body create",
+    "gh pr view 12",
+  ];
+  for (const command of allowed)
+    assert.deepEqual(productionCommandsIn(command), [], `通すべき: ${command}`);
+  assert.match(
+    productionCommandsIn("npx electron-builder -p always")[0]?.rule ?? "",
+    /利用者の端末に届きます/,
+  );
+});

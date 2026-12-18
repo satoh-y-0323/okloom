@@ -14,6 +14,13 @@
  * スマホのアプリのストアへの提出と配布の認証情報（Expo・fastlane・App Store Connect・Google Play・App Center）も
  * 同じく除く（M7 #235）。
  *
+ * デスクトップアプリの配布物の公開に使う認証情報（GitHub のトークン・公開先のトークン・Apple の公証）も除き、gh の
+ * 設定の置き場所も、ない場所に向ける（#309）。electron-builder は GitHub のトークンがあると、設定ファイルや CI のタグを
+ * 見て `--publish` なしでも公開するので、字句では守りきれない。作業役は前から gh を使えず（hook）、Okloom 自身の
+ * Issue・PR の操作はランナーの環境で動くので、ここで除いても困らない。署名の鍵（`CSC_LINK`・`TAURI_SIGNING_PRIVATE_KEY`
+ * など）は手元で閉じた操作に使うので残す。限り：`.npmrc` で `GITHUB_TOKEN` を使って GitHub Packages の非公開の依存を
+ * 入れるプロジェクトは、setup が落ちる。
+ *
  * 限り：Cloudflare の wrangler がログインで手元に保存する認証情報は、置き場所を OS をまたいで環境変数で動かせない
  * ので、ここでは守れない（`CLOUDFLARE_API_TOKEN` などの環境変数だけを除く）。wrangler の本番の操作は 1 層目で止める。
  */
@@ -79,6 +86,26 @@ export const CLOUD_CREDENTIAL_ENV: Readonly<Record<string, Cloud>> = {
   SUPPLY_JSON_KEY_DATA: "other",
   GOOGLE_PLAY_JSON_KEY: "other",
   APPCENTER_ACCESS_TOKEN: "other",
+  // デスクトップアプリの配布物の公開（#309）。GitHub のリリース（electron-builder・electron-forge・gh release）・
+  // ほかの公開先・Snap Store・Apple の公証（ビルドの途中で Apple に送る）
+  GH_TOKEN: "other",
+  GITHUB_TOKEN: "other",
+  GH_ENTERPRISE_TOKEN: "other",
+  GITHUB_ENTERPRISE_TOKEN: "other",
+  GITHUB_RELEASE_TOKEN: "other",
+  GITLAB_TOKEN: "other",
+  BITBUCKET_TOKEN: "other",
+  BITBUCKET_APP_PASSWORD: "other",
+  DO_KEY_ID: "other",
+  DO_SECRET_KEY: "other",
+  KEYGEN_TOKEN: "other",
+  SNAPCRAFT_STORE_CREDENTIALS: "other",
+  APPLE_ID: "other",
+  APPLE_ID_PASSWORD: "other",
+  APPLE_APP_SPECIFIC_PASSWORD: "other",
+  APPLE_API_KEY: "other",
+  APPLE_API_KEY_ID: "other",
+  APPLE_API_ISSUER: "other",
 };
 
 /** 名前の頭で取り除く環境変数（Terraform のホストごとのトークン） */
@@ -90,6 +117,8 @@ export const CLOUD_CONFIG_ENV: Readonly<Record<string, readonly [Cloud, string]>
   AWS_SHARED_CREDENTIALS_FILE: ["aws", "aws-credentials"],
   CLOUDSDK_CONFIG: ["google", "gcloud"],
   AZURE_CONFIG_DIR: ["azure", "azure"],
+  // gh のログイン（#309）。空の置き場所なので gh はログインしていない
+  GH_CONFIG_DIR: ["other", "gh"],
 };
 
 /** 決めた値にする環境変数（インスタンスのメタデータからの認証も使わせない） */

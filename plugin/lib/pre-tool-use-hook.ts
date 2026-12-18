@@ -1,6 +1,7 @@
 // PreToolUse hook の判定処理。作業役が保護されたパスを書き換えようとしたら、理由を返してツールの呼び出しを止める。
 // また、作業役に許さないコマンド（GitHub の操作・push・ネットワークから取ってきたものの実行。M2 #58）と、
-// 本番に触れるコマンド（クラウドへのデプロイと本番のリソースの書き換え。production-commands.ts。M7 #233）も止める。
+// 本番に触れるコマンド（クラウドへのデプロイと本番のリソースの書き換え・ストアへの提出・デスクトップの配布物の公開。
+// production-commands.ts。M7 #233・#235・#309）も止める。
 //
 // 対象は Write・Edit・MultiEdit・NotebookEdit（ファイルのパス）と Bash・PowerShell（コマンドから取り出した書き込み先。
 // shell-writes.ts）。Bash の matcher には Monitor のコマンドも入る。

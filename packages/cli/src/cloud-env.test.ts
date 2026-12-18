@@ -31,6 +31,7 @@ test("クラウドの認証情報を除き、設定ファイルの置き場所�
     AWS_SHARED_CREDENTIALS_FILE: join(sealedDir, "aws-credentials"),
     CLOUDSDK_CONFIG: join(sealedDir, "gcloud"),
     AZURE_CONFIG_DIR: join(sealedDir, "azure"),
+    GH_CONFIG_DIR: join(sealedDir, "gh"),
     AWS_EC2_METADATA_DISABLED: "true",
     NO_GCE_CHECK: "True",
   });
@@ -86,4 +87,46 @@ test("スマホのストアへの提出と配布の認証情報も除き、Andro
     assert.equal(env[name], undefined, name);
   assert.equal(env.ANDROID_HOME, "/sdk");
   assert.equal(env.JAVA_HOME, "/jdk");
+});
+
+test("デスクトップの配布物の公開に使う認証情報と GitHub のトークンを除き、gh の設定をない場所に向け、署名の鍵は残す（#309）", () => {
+  const env = withoutCloudCredentials(
+    {
+      GH_TOKEN: "g",
+      GITHUB_TOKEN: "g",
+      GH_ENTERPRISE_TOKEN: "g",
+      GITLAB_TOKEN: "l",
+      DO_SECRET_KEY: "d",
+      SNAPCRAFT_STORE_CREDENTIALS: "s",
+      APPLE_APP_SPECIFIC_PASSWORD: "a",
+      APPLE_API_KEY: "/k.p8",
+      GH_CONFIG_DIR: "/home/u/.config/gh",
+      CSC_LINK: "/cert.p12",
+      CSC_KEY_PASSWORD: "p",
+      TAURI_SIGNING_PRIVATE_KEY: "t",
+      APPLE_TEAM_ID: "TEAM",
+    },
+    { platform: "linux", sealedDir, forClaude: true },
+  );
+  for (const name of [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITLAB_TOKEN",
+    "DO_SECRET_KEY",
+    "SNAPCRAFT_STORE_CREDENTIALS",
+    "APPLE_APP_SPECIFIC_PASSWORD",
+    "APPLE_API_KEY",
+  ])
+    assert.equal(env[name], undefined, name);
+  assert.equal(env.GH_CONFIG_DIR, join(sealedDir, "gh"));
+  assert.equal(env.CSC_LINK, "/cert.p12");
+  assert.equal(env.CSC_KEY_PASSWORD, "p");
+  assert.equal(env.TAURI_SIGNING_PRIVATE_KEY, "t");
+  assert.equal(env.APPLE_TEAM_ID, "TEAM");
+  // Windows では大文字小文字を問わない
+  assert.equal(
+    withoutCloudCredentials({ Github_Token: "g" }, { platform: "win32", sealedDir }).Github_Token,
+    undefined,
+  );
 });

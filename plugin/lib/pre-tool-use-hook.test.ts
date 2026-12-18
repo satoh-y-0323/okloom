@@ -689,6 +689,34 @@ test("手元のエミュレーターの操作は止めない（M7 #233）", () =
   }
 });
 
+test("デスクトップの配布物の公開を止め、手元に作るだけのコマンドは止めない（#309）", () => {
+  for (const command of [
+    "npx electron-builder --publish always",
+    "yarn electron-builder -p onTag --mac",
+    "npx electron-forge publish",
+    "snapcraft upload --release=stable app.snap",
+    "dart run msix:publish",
+    "briefcase publish",
+  ]) {
+    const reason = denied(decide(fixture, "Bash", { command }));
+    assert.ok(reason, `止めるべき: ${command}`);
+  }
+  assert.ok(
+    denied(decide(fixture, "PowerShell", { command: "electron-builder.cmd --publish=always" })),
+  );
+  for (const command of [
+    "npx electron-builder --publish never",
+    "npx electron-builder --win --x64",
+    "npx electron-forge make",
+    "npx tauri build",
+    "flutter build windows",
+    "dart run msix:create",
+    "briefcase package",
+  ]) {
+    assert.deepEqual(decide(fixture, "Bash", { command }), {}, command);
+  }
+});
+
 test("設定の production.deny で足したコマンドも止める（M7 #233）", () => {
   const repo = makeRepo(".", { production: { deny: ["kubectl apply"] } });
   const reason = denied(decide(repo, "Bash", { command: "kubectl apply -f prod.yaml" }));
