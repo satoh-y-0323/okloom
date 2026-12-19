@@ -31,6 +31,8 @@ export const CAUSE_GROUPS = [
   "runner",
   /** Issue 1 件あたりの費用・時間の上限 */
   "budget",
+  /** 作業役を起動する前の、ベースのコミットの check（#321） */
+  "base",
   /** 作業役（何も変えなかった・最後まで動かなかった） */
   "worker",
   /** 検証ゲート ①②（段ごと） */
@@ -112,6 +114,7 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "environment.setup_failed": "環境：作業役の起動の前の setup が落ちた",
   "budget.cost": "費用の上限に達した",
   "budget.time": "時間の上限に達した",
+  "base.check_failed": "作業役の起動の前に、ベースのコミットで check が落ちた",
   "worker.no_changes": "作業役がコミットを作らなかった",
   "gate.config": "検証ゲート：設定を読めない",
   "gate.worktree": "検証ゲート：コミットしていない変更がある",
@@ -389,6 +392,9 @@ export function classifyFailure(
       ? cause(`budget.${run.budget.exceeded}`, reason ?? `上限: ${run.budget.exceeded}`)
       : null) ??
     (run.status === "failed" ? cause("runner.failed", reason ?? "ランナーが失敗した") : null) ??
+    (run.baseCheck?.status === "failed" && run.attempts.length === 0
+      ? cause("base.check_failed", run.baseCheck.reason ?? reason ?? "ベースで check が落ちた")
+      : null) ??
     mergeFailure(run) ??
     (lastCause === null ? null : stripAttempt(lastCause)) ??
     (last?.outcome === "passed" && run.status === "needs_human"

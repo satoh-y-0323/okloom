@@ -156,6 +156,11 @@ export const projectConfigs = {
     setup: ["node setup-fail.mjs"],
     issueLabels: ["okloom", "example:setup-fails"],
   },
+  // ベースのコミットで check が落ちるプロジェクト（#321）。src/value.txt がベースで broken
+  "base-broken": {
+    ...config,
+    issueLabels: ["okloom", "example:base-broken"],
+  },
   // 作業役と評価役の effort を設定で固定するプロジェクト（M5 #165）
   effort: {
     ...config,
@@ -288,6 +293,7 @@ if (!existsSync("deps/installed.txt")) {
   process.exit(1);
 }
 `,
+  "base-broken/src/value.txt": "broken\n",
   "setup-fails/setup-fail.mjs": `console.error("setup: レジストリに届きません");
 process.exit(3);
 `,

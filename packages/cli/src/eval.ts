@@ -19,6 +19,7 @@
  *   （claude の既定・low〜max）に固定して採点でき、何度も書けば値ごとに全事例を動かす。結果は、構成と effort の
  *   組み合わせごとに点数・費用・時間・試行を並べる（docs/decisions.md「M5 #169」）
  */
+
 import { spawn, spawnSync } from "node:child_process";
 import {
   copyFileSync,
@@ -31,6 +32,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { BASE_FAILING_OK_TAG } from "./base-check.ts";
 import { Budget } from "./budget.ts";
 import { killTree } from "./claude.ts";
 import type { Output } from "./cli.ts";
@@ -1302,6 +1304,10 @@ async function runCase(
       strategy,
       // 事例はラベルを持たないので、障害の Issue かは tags で見分ける
       incident,
+      // ベースで check が落ちていてよい事例は tags で見分ける（decisions.md「#321」）
+      baseCheckSkippedBy: evalCase.tags.includes(BASE_FAILING_OK_TAG)
+        ? `評価セットの事例のタグ ${BASE_FAILING_OK_TAG}`
+        : null,
       // GitHub には何も出さない。結末を run.json に書くだけ
       outlet: {
         handOff: (headline) => {

@@ -191,6 +191,7 @@ Issues that may run at the same time (not large and not risky) run in parallel, 
 | `okloom:no-auto-merge` | Issue | Do not auto-merge even if it passes; hand the PR to a person | Add it to Issues you want to review yourself |
 | `okloom:deps` | Issue | A dependency vulnerability Issue Okloom created from a Dependabot alert (3.6) | Nothing (one without a fixed version also gets `okloom:needs-human`) |
 | `okloom:perf` | Issue | A performance improvement. Okloom measures old and new and opens a PR only when the target is met (3.7) | Add it to Issues that should make the app faster or lighter (needs `perf` in the config) |
+| `okloom:base-failing-ok` | Issue | The check may fail on the base. Skip the base check before starting the worker (3.4) | Add it to Issues that fix a check failing on the base |
 
 To stop auto-merge, do one of the following.
 
@@ -208,6 +209,7 @@ Okloom always comments the reason on the Issue or the PR. Read that comment firs
 - **Failed verification too often** (`maxFailures` in the settings, default 3): read the last failure reason in the comment. If the Issue is the cause (vague or too large completion conditions), fix the Issue; if the tests or commands are, fix them. Then remove `okloom:needs-human` and run again
 - **Cannot be decided from the Issue**: the evaluator judged that a person must decide something. Add the decision to the Issue and remove the label
 - **A cost or time limit was reached**: see 3.5, then split the Issue or review the limits
+- **The check did not pass on the base commit**: after setup and before starting the worker, Okloom runs the `check` commands from the settings once on the base commit (not the E2E). If one fails, it hands the Issue to a person without starting the worker (cost 0) and comments the failed command, its exit code and where the log is (`base-check/check-<n>.log` in the run record). Make the check pass on the base, then remove the label. If the Issue itself is about fixing a check that fails on the base, have someone with write access add `okloom:base-failing-ok` before removing the label; Okloom then skips the base check and starts the worker (the skip is kept in the run record and the PR body). Trial mode (`--local`) has no such marker and always checks. For an eval case, put `base-failing-ok` in `tags` in `case.json`. With `modes.check` off in the settings it does not check; with observe it records a failure but does not stop
 - **Written or edited by someone without write access**: check the content, and have someone with write access write it as a new Issue
 - **The title or body changed after pick-up**: the PR is not auto-merged and gets `okloom:needs-review`. If the change is needed, write a new Issue
 
@@ -508,6 +510,7 @@ okloom failures --json
 | Group | Meaning | Look first at |
 |---|---|---|
 | `environment` | claude could not run, or the setup before the worker failed | The machine (login, network, tools) |
+| `base` | The check failed on the base commit before the worker started (`base.check_failed`) | The check on the base branch (3.4) |
 | `runner` | The runner itself failed (git, gh) | The error output and the state of git and gh |
 | `budget` | The cost (`budget.cost`) or time (`budget.time`) limit | The size of the Issue and `budget` in the settings (3.5) |
 | `worker` | The worker made no commit or did not finish | How the Issue is written |

@@ -59,6 +59,11 @@ export const LABEL_DEPS = "okloom:deps";
  * 設定の perf の目標に届き、ほかの指標が許す幅を超えて悪くならないときだけ PR にする
  */
 export const LABEL_PERF = "okloom:perf";
+/**
+ * ベースで check が落ちていてよいという明示（base-check.ts。decisions.md「#321」）。人が Issue に付けると、作業役を
+ * 起動する前のベースの check を飛ばす。付けた最後の出来事の人が、人のアカウントで書き込み権限を持つときだけ効く
+ */
+export const LABEL_BASE_FAILING_OK = "okloom:base-failing-ok";
 
 /** Okloom が使うラベル。無ければ作る */
 export const OKLOOM_LABELS: ReadonlyArray<{
@@ -102,6 +107,11 @@ export const OKLOOM_LABELS: ReadonlyArray<{
     name: LABEL_PERF,
     color: "006b75",
     description: "性能の改善。Okloom が新旧を同じ条件で測り、目標に届いたときだけ PR にする",
+  },
+  {
+    name: LABEL_BASE_FAILING_OK,
+    color: "f9d0c4",
+    description: "ベースで check が落ちていてよい。作業役を起動する前のベースの check を飛ばす",
   },
 ];
 

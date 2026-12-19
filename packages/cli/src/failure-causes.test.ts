@@ -245,6 +245,29 @@ test("環境のせいで戻した実行は environment、ランナーの失敗�
   assert.deepEqual(setup.attempts, []);
   assert.equal(causeLabel(setup.cause.id), "環境：作業役の起動の前の setup が落ちた");
 
+  // 作業役の起動の前に、ベースのコミットで check が落ちた実行（#321）。試行はない
+  const base = classify(
+    loaded({
+      status: "needs_human",
+      reason: "ベースで check が通らなかったので人に回しました",
+      attempts: [],
+      baseCheck: {
+        status: "failed",
+        mode: "enforce",
+        durationMs: 10,
+        commands: [
+          { command: "npm test", exitCode: 1, timedOut: false, log: "base-check/check-1.log" },
+        ],
+        skippedBy: null,
+        reason: "ベースのコミットで check の npm test が終了コード 1 で終わりました",
+      },
+    }),
+  );
+  assert.equal(base.cause.id, "base.check_failed");
+  assert.equal(base.cause.group, "base");
+  assert.match(base.cause.detail, /npm test が終了コード 1/);
+  assert.equal(causeLabel(base.cause.id), "作業役の起動の前に、ベースのコミットで check が落ちた");
+
   const failed = classify(loaded({ status: "failed", reason: "git push に失敗", attempts: [] }));
   assert.equal(failed.cause.id, "runner.failed");
   assert.equal(failed.cause.detail, "git push に失敗");
