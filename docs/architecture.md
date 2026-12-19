@@ -91,6 +91,7 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 | `investigation.sources` | 全部の層をつなぐ |
 | `setup`・`e2e`・`tests`・`issueLabels`・`effort`・`incident` | 値を書いたいちばん下の層のもの |
 
+- パックは `approval` の上限（`maxChangedFiles`・`maxChangedLines`）を片方だけ書ける。重ねた結果には、ほかの層の値の小さいほうが入る。プロジェクトが `approval` を書いておらず、どの層にもない上限は既定値（`DEFAULT_APPROVAL`。ファイル 10・行 300）で補い、`okloom pack show` で出どころを「既定値」と出す。プロジェクトが `approval` を書くなら、いままでどおり両方の上限を書く（どれかのパックにあれば省ける）（#270）
 - 下の層の `e2e.tests`（作業役が書ける。M4 #88）がパックの保護されたパスと重なれば、設定の誤りにする
 - 読み方：設定を読む `readConfigAtRef` が、ベースのコミットのパックも読んで重ねるので、ランナー・検証ゲート・PreToolUse hook・Stop hook・自動マージ・採点が同じ結果を使う。`.okloom/packs/` はリポジトリのルートから見て常に保護する（`REPO_PROTECTED_PATHS`）
 - ルール：パックの `rule-checks.json` は、`okloom rules check` がプロジェクトのものと合わせて動かす（プロジェクトは外せない）

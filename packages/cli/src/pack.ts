@@ -36,6 +36,7 @@ import {
   type ConfigOrigin,
   choosePackVersion,
   configPathInRepo,
+  DEFAULT_LAYER,
   formatPackEntry,
   listSubdirs,
   type OkloomConfig,
@@ -858,7 +859,9 @@ export function formatShow(
   if (origins.length === 0) lines.push("  （重ねたパックはありません）");
   for (const origin of origins) {
     const from = origin.layers
-      .map((name) => (name === PROJECT_LAYER ? "プロジェクト" : name))
+      .map((name) =>
+        name === PROJECT_LAYER ? "プロジェクト" : name === DEFAULT_LAYER ? "既定値" : name,
+      )
       .join("・");
     lines.push(
       `  ${origin.key} = ${JSON.stringify(origin.value)}  ← ${from}（${RULE_TEXT[origin.rule]}）`,

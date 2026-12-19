@@ -26,6 +26,7 @@ import { dirname, join, relative } from "node:path";
 import type { Candidate, Category, Excluded, ProjectCommands, Stage } from "./command-discovery.ts";
 import { e2eDirs } from "./command-discovery.ts";
 import {
+  DEFAULT_APPROVAL,
   DEFAULT_MAX_FAILURES,
   DEFAULT_PROFILE,
   type IncidentSeverity,
@@ -122,9 +123,9 @@ export type Criteria = {
 
 /**
  * 設定の案に入れる承認判定の規則（docs/decisions.md「M3 #107」）。差分の大きさの上限だけで、
- * 人に回すパスとラベルは入れない。init の PR を人が承認してから効く
+ * 人に回すパスとラベルは入れない。init の PR を人が承認してから効く。正本は config.ts（組織パックの重ね合わせも使う）
  */
-export const DEFAULT_APPROVAL = { maxChangedFiles: 10, maxChangedLines: 300 } as const;
+export { DEFAULT_APPROVAL };
 
 /** 設定の案。`.okloom/config.json` と同じ形で、ラベルは既定の `okloom` だけを入れる */
 export type DraftConfig = {
