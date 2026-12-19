@@ -1883,6 +1883,17 @@ main への push と PR の CI で、本体の check の Windows と macOS が 1
 | 直し方 | `perf.ts` の測るコマンドと、`perf-propose.ts` の setup とプロファイラーのコマンドの出力を、検証ゲート・setup・ステージングの段と同じく、UTF-8 として読めない行だけをこの OS の文字コード（`systemFallbackEncoding`。Windows は ANSI コードページ、Linux・macOS はロケール）で読み直してログに書く。UTF-8 として読める行はそのまま残すので、UTF-8 のロケールの Linux・macOS では動きが変わらない。文字コードは `measurePerf` と `PerfProposeOptions` の `outputEncoding` で渡せ（省略時は `systemFallbackEncoding()`、null なら読み直さない）、`perf propose` のコマンドを 1 つ動かす処理は `executeProfileCommand` に分けた | Windows の日本語環境で cp932 で書くコマンド（Python など）の日本語が置き換え文字（U+FFFD）になってログに残り、元に戻せない。`perf propose` は、プロファイラーのログを読むだけの claude に渡して改善案を作らせるので、化けたログは案の材料を損なう |
 | 確かめ方 | `perf.test.ts` と `perf-propose.test.ts` が、cp932 の行と UTF-8 の行を出す偽のコマンドで、文字コードを渡せばどの OS でも両方が読めることと、渡さなければこの OS の文字コードを使うことを確かめる（#315 の `staging.test.ts` と同じ形） | Issue の完了条件 |
 
+## 2026-12-19（#319 Windows で、残ったプロセスを探す間に自分で終わったものを数えない）
+
+Windows のジョブオブジェクトの見張り役は、ジョブの PID を読んでから全プロセスの一覧（コマンドライン）を読む。その間に自分で終わったプロセス（claude の起動の木の中で終わる途中だったもの）を、コマンドラインが空のまま「止めた」に数えていた。手元の Windows（作業役の側で期待 2 件・実際 3 件）と CI の Windows（評価役の側で期待 1 件・実際 2 件）で、`run-limits.e2e.test.ts` の M5 #185 のテストが機械の混み具合で落ちた。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 直し方 | 案 A。ジョブの PID のうち、続けて読んだ全プロセスの一覧にないもの（もう終わったもの）は、止める相手と記録（`worker-<n>.json`・`evaluation.json` の `leftoverProcesses`）と経過の 1 行に入れない。一覧にあるものは、コマンドラインを読めなくても（空でも）これまでどおり止めて数える。見張り役の答えを読む処理を `leftover-processes.ts` の `readJobList` に切り出し、`stopAll` が使う（2026-12-19、satoh-y-0323 が選んだ） | 一覧にないプロセスは、Okloom が止める前に終わっているので、止めたと数えるのは事実と合わない。ジョブの一覧を読む前に claude のプロセスが終わるのを待つ案（B）は、待つ相手と時間の上限を足すことになる。テストを印の付いたプロセスだけを確かめる形に緩める案（C）は、件数の食い違いが記録に残る |
+| 作業役と評価役 | 同じ直しで両方を直す。どちらも `runClaude` の `cleanupDir` から同じ `stopAll` を通る | CI の Windows では評価役の側で同じ形が起きた |
+| Linux・macOS | 変えない（作業ディレクトリとコマンドラインで探す） | ジョブを使うのは Windows だけ。Issue の完了条件 |
+| 確かめ方 | `leftover-processes.test.ts` で、見張り役の答え（ジョブの PID と全プロセスの一覧）を偽の文字列にして `readJobList` を呼び、一覧にない PID と自分を数えないこと、一覧にあってコマンドラインが空のものは数えること、読めない答えは理由を返すことを確かめる。PowerShell を起動しないので 3 つの OS で動く。`run-limits.e2e.test.ts` の M5 #185 のテストは確かめを変えずに通す | 隙間で終わるプロセスは機械の混み具合でしか出ないので、E2E では再現を狙わず、読む処理を決定論で確かめる |
+
 ## 未決（次に決めること）
 
 - 構成図（architecture.png）に、上の「検証の仕組みの追加」を描き足すか（いまは architecture.md の本文だけにある）

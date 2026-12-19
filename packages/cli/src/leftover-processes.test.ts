@@ -9,6 +9,7 @@ import {
   isAlive,
   isUnder,
   mentionsDir,
+  readJobList,
   startJobKeeper,
   sweepLeftoverProcesses,
   waitForExit,
@@ -176,4 +177,42 @@ test("formatSweep は止めたもの・止められなかったもの・探し�
       "作業役が残したプロセス 1 件を止められませんでした: PID 2\n" +
       "残ったプロセスの探し方が欠けました: lsof がない",
   );
+});
+
+test("readJobList は、ジョブの PID のうち全プロセスの一覧にないもの（読む間に終わったもの）と自分を数えない（#319）", () => {
+  const answer = `list ${JSON.stringify({
+    job: [100, 200, 300, 400],
+    all: [
+      { p: 100, q: 1, c: "node server.js" },
+      { p: 300, q: 100, c: "" },
+      { p: 400, q: 1, c: "node okloom" },
+      { p: 500, q: 1, c: "other" },
+    ],
+  })}`;
+  const read = readJobList(answer, 400);
+  assert.ok(typeof read !== "string", String(read));
+  // 200 は一覧にない（終わった）ので数えない。300 はコマンドラインを読めなくても一覧にいるので数える
+  assert.deepEqual(read.processes, [
+    { pid: 100, command: "node server.js" },
+    { pid: 300, command: "" },
+  ]);
+  assert.deepEqual(
+    read.rows.map((row) => row.pid),
+    [100, 300, 400, 500],
+  );
+});
+
+test("readJobList は、ジョブの PID と一覧が 1 つだけで配列でない答えも読み、読めない答えは理由を返す", () => {
+  const single = readJobList(
+    `list ${JSON.stringify({ job: 100, all: { p: 100, q: 1, c: "node a.js" } })}`,
+    1,
+  );
+  assert.ok(typeof single !== "string", String(single));
+  assert.deepEqual(single.processes, [{ pid: 100, command: "node a.js" }]);
+  const gone = readJobList(`list ${JSON.stringify({ job: 100, all: [] })}`, 1);
+  assert.ok(typeof gone !== "string", String(gone));
+  assert.deepEqual(gone.processes, []);
+  assert.match(String(readJobList("error QueryInformationJobObject 5", 1)), /ジョブを読めません/);
+  assert.match(String(readJobList("list {", 1)), /ジョブの答えを読めません/);
+  assert.match(String(readJobList("list null", 1)), /ジョブの答えを読めません/);
 });
