@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [base, defender, conc6, defender-conc6, shard1, shard2]
+        variant: [base, base2, conc4, conc6, shard1, shard2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -45,11 +45,13 @@ jobs:
         shell: bash
         run: |
           case "${{ matrix.variant }}" in
-            conc6|defender-conc6) extra="--test-concurrency=6" ;;
+            conc4) extra="--test-concurrency=4" ;;
+            conc6) extra="--test-concurrency=6" ;;
             shard1) extra="--test-shard=1/2" ;;
             shard2) extra="--test-shard=2/2" ;;
             *) extra="" ;;
           esac
           start=$(date +%s)
-          npm test -- $extra
+          node scripts/reset-process-log.ts
+          node --import ./scripts/test-env.ts --test $extra --test-timeout=180000 --test-force-exit --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/exit-reporter.ts --test-reporter-destination=stdout "packages/*/src/**/*.test.ts" "plugin/**/*.test.ts" "scripts/**/*.test.ts" 
           echo "test seconds: $(( $(date +%s) - start ))"
