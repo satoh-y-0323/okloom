@@ -563,3 +563,82 @@ test("段階的な展開：update --projects で web だけ新しい版にし、
   assert.equal(invalid.status, 0, invalid.detail);
   assert.match(invalid.stdout, /パック acme（版 2\.0\.0）の中身は正しい形です/);
 });
+
+test("approval の上限を片方だけ書いたパック：validate が通し、show が下の層の値か既定値と出どころを出す（#270）", () => {
+  const solo = join(workDir, "solo-pack");
+  initRepo(solo);
+  write(solo, {
+    "okloom-pack.json": json({
+      version: 1,
+      name: "solo",
+      release: "1.0.0",
+      settings: { approval: { maxChangedFiles: 8 } },
+    }),
+  });
+  commit(solo, "v1", "v1.0.0");
+  const soloRepo = join(workDir, "solo-project");
+  initRepo(soloRepo);
+  write(soloRepo, {
+    ".okloom/config.json": json({
+      version: 1,
+      packs: ["solo@1.0.0"],
+      check: { commands: ["node -e 0"] },
+      e2e: { commands: ["node -e 0"], evidence: ["evidence/"] },
+      issueLabels: ["okloom"],
+    }),
+  });
+  commit(soloRepo, "init");
+  const run = (args: readonly string[]) =>
+    runCli(args, {
+      cwd: soloRepo,
+      env: { ...baseEnv, OKLOOM_HOME: home, OKLOOM_GH: join(workDir, "no-gh-here") },
+    });
+
+  const validated = run(["pack", "validate", solo]);
+  assert.equal(validated.status, 0, validated.detail);
+  assert.match(validated.stdout, /パック solo（版 1\.0\.0）の中身は正しい形です/);
+  const added = run(["pack", "add", solo, "--ref", "v1.0.0"]);
+  assert.equal(added.status, 0, added.detail);
+
+  // プロジェクトが approval を書いていなければ、どの層にもない上限は既定値
+  const shown = run(["pack", "show", "--json"]);
+  assert.equal(shown.status, 0, shown.detail);
+  const parsed = JSON.parse(shown.stdout) as Show;
+  assert.equal(parsed.config.approval.maxChangedFiles, 8);
+  assert.equal(parsed.config.approval.maxChangedLines, 300);
+  assert.deepEqual(
+    parsed.origins
+      .filter((o) => o.key.startsWith("approval."))
+      .map((o) => [o.key, o.value, o.layers]),
+    [
+      ["approval.maxChangedFiles", 8, ["solo"]],
+      ["approval.maxChangedLines", 300, ["default"]],
+    ],
+  );
+  const text = run(["pack", "show"]);
+  assert.equal(text.status, 0, text.detail);
+  assert.match(text.stdout, /approval\.maxChangedFiles = 8 {2}← solo（いちばん小さい値）/);
+  assert.match(text.stdout, /approval\.maxChangedLines = 300 {2}← 既定値（いちばん小さい値）/);
+
+  // プロジェクトが書いた上限が入る
+  const config = JSON.parse(readFileSync(join(soloRepo, ".okloom", "config.json"), "utf8"));
+  write(soloRepo, {
+    ".okloom/config.json": json({
+      ...config,
+      approval: { maxChangedFiles: 20, maxChangedLines: 150 },
+    }),
+  });
+  const withProject = run(["pack", "show", "--json"]);
+  assert.equal(withProject.status, 0, withProject.detail);
+  const approval = (JSON.parse(withProject.stdout) as Show).config.approval;
+  assert.equal(approval.maxChangedFiles, 8);
+  assert.equal(approval.maxChangedLines, 150);
+
+  // プロジェクトの設定の決まりは変えない：書いて片方を省けば誤り
+  write(soloRepo, {
+    ".okloom/config.json": json({ ...config, approval: { maxChangedFiles: 20 } }),
+  });
+  const partial = run(["pack", "show"]);
+  assert.equal(partial.status, 1, partial.detail);
+  assert.match(partial.stderr, /approval\.maxChangedLines: 必須です/, partial.detail);
+});

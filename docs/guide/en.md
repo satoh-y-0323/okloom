@@ -563,6 +563,8 @@ okloom pack show --json
 
 Check what the copied pack changes before you open the PR. Errors in the settings (a missing pack, a wrong shape, a value that tries to loosen an upper layer) show up here too.
 
+A pack may set only one of the `approval` limits (`maxChangedFiles` or `maxChangedLines`). The other one comes from another layer, or from the default (10 files, 300 lines) when the project does not set `approval`. A value filled in from the default shows "既定値" (default) as its origin.
+
 ### 7.3 Upgrading, rolling out to some projects, rolling back
 
 ```sh

@@ -11,6 +11,8 @@ import { after, test } from "node:test";
 import {
   ConfigError,
   choosePackVersion,
+  DEFAULT_APPROVAL,
+  DEFAULT_LAYER,
   DEFAULT_SECRET_PATHS,
   isProtectedPath,
   matchSecretPath,
@@ -88,6 +90,7 @@ test("パックの名前は英小文字・数字・-・_ で、project は使え
   assert.notEqual(packNameProblem("Acme"), undefined);
   assert.notEqual(packNameProblem("../acme"), undefined);
   assert.notEqual(packNameProblem(PROJECT_LAYER), undefined);
+  assert.notEqual(packNameProblem(DEFAULT_LAYER), undefined);
 });
 
 test("validatePack：形・名前・settings を設定と同じ規則で確かめる", () => {
@@ -122,6 +125,70 @@ test("validatePack：形・名前・settings を設定と同じ規則で確か�
   assert.ok(
     validatePack(pack("acme", { investigation: { redact: [{ name: "emp", pattern: "E-\\d+" }] } }))
       .ok,
+  );
+});
+
+test("validatePack：approval の大きさの上限は片方だけ書ける。書いた値は確かめる（#270）", () => {
+  assert.ok(validatePack(pack("acme", { approval: { maxChangedFiles: 8 } })).ok);
+  assert.ok(validatePack(pack("acme", { approval: { maxChangedLines: 120 } })).ok);
+  const bad = validatePack(pack("acme", { approval: { maxChangedLines: 0, files: 1 } }));
+  assert.ok(!bad.ok);
+  assert.deepEqual(bad.problems, [
+    "settings.approval.files: 知らない項目です（書き間違いでないか確かめてください）",
+    "settings.approval.maxChangedLines: 1 以上の整数にしてください（いまの値: 0）",
+  ]);
+});
+
+test("approval の上限を片方だけ書いたパック：下の層の値か既定値が入る（#270）", () => {
+  const filesOnly = { acme: pack("acme", { approval: { maxChangedFiles: 8 } }) };
+  // プロジェクトが approval を書いていなければ、どの層にもない上限は既定値
+  const defaults = resolve({ ...project, packs: ["acme"] }, filesOnly);
+  assert.deepEqual(defaults.config.approval, {
+    maxChangedFiles: 8,
+    maxChangedLines: DEFAULT_APPROVAL.maxChangedLines,
+    escalatePaths: [],
+    escalateLabels: [],
+    vulnerabilityUpdates: null,
+  });
+  const origin = (resolved: typeof defaults, key: string) =>
+    resolved.origins.find((o) => o.key === key);
+  assert.deepEqual(origin(defaults, "approval.maxChangedFiles")?.layers, ["acme"]);
+  assert.deepEqual(origin(defaults, "approval.maxChangedLines"), {
+    key: "approval.maxChangedLines",
+    value: DEFAULT_APPROVAL.maxChangedLines,
+    layers: [DEFAULT_LAYER],
+    rule: "min",
+  });
+
+  // 下の層（別のパック）が書いた上限が入る
+  const lower = resolve(
+    { ...project, packs: ["acme", "acme-sales"] },
+    {
+      ...filesOnly,
+      "acme-sales": pack("acme-sales", { approval: { maxChangedLines: 900 } }),
+    },
+  );
+  assert.equal(lower.config.approval?.maxChangedFiles, 8);
+  assert.equal(lower.config.approval?.maxChangedLines, 900);
+  assert.deepEqual(origin(lower, "approval.maxChangedLines")?.layers, ["acme-sales"]);
+
+  // プロジェクトが書いた上限が入り、パックの片方はそれより緩められない
+  const withProject = resolve(
+    { ...project, packs: ["acme"], approval: { maxChangedFiles: 20, maxChangedLines: 50 } },
+    filesOnly,
+  );
+  assert.equal(withProject.config.approval?.maxChangedFiles, 8);
+  assert.equal(withProject.config.approval?.maxChangedLines, 50);
+  assert.ok(!withProject.origins.some((o) => o.layers.includes(DEFAULT_LAYER)));
+
+  // プロジェクトの設定の決まりは変えない：approval を書いて片方を省き、どの層にもなければ誤り
+  assert.throws(
+    () => resolve({ ...project, packs: ["acme"], approval: { escalateLabels: ["x"] } }, filesOnly),
+    /approval\.maxChangedLines: 必須です/,
+  );
+  assert.throws(
+    () => resolve({ ...project, approval: { maxChangedFiles: 3 } }, {}),
+    /approval\.maxChangedLines: 必須です/,
   );
 });
 

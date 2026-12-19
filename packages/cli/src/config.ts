@@ -1535,6 +1535,12 @@ function budgetOf(value: unknown, problems: string[]): BudgetLimits {
   return limits;
 }
 
+/**
+ * 差分の大きさの上限の既定値（`okloom init` の設定の案と、組織パックが片方だけを書いたときに補う値。#270）。
+ * 決定は docs/decisions.md「M3 #107」
+ */
+export const DEFAULT_APPROVAL = { maxChangedFiles: 10, maxChangedLines: 300 } as const;
+
 /** `approval`（エスカレーション規則）を読む。大きさの上限は書き忘れると規則が効かないので必須にする。 */
 function approvalOf(value: unknown, problems: string[]): ApprovalRules {
   if (!isRecord(value)) {
@@ -1794,6 +1800,8 @@ export const PACK_SOURCE_FILE = "source.json";
 export const PACK_FORMAT_VERSION = 1;
 /** 出どころ（ConfigOrigin.layers）でプロジェクトの設定を表す名前 */
 export const PROJECT_LAYER = "project";
+/** 出どころ（ConfigOrigin.layers）で Okloom の既定値を表す名前（パックが approval の上限を片方だけ書いたとき。#270） */
+export const DEFAULT_LAYER = "default";
 
 const PACK_NAME = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const PACK_KEYS = ["version", "name", "release", "layer", "description", "settings"];
@@ -1802,8 +1810,8 @@ const PACK_FORBIDDEN_SETTINGS = ["version", "packs"];
 
 /** パックの名前の誤り。正しければ undefined */
 export function packNameProblem(name: string): string | undefined {
-  if (!PACK_NAME.test(name) || name === PROJECT_LAYER) {
-    return `英小文字・数字・-・_ の 64 文字までの名前にしてください（${PROJECT_LAYER} は使えません）`;
+  if (!PACK_NAME.test(name) || name === PROJECT_LAYER || name === DEFAULT_LAYER) {
+    return `英小文字・数字・-・_ の 64 文字までの名前にしてください（${PROJECT_LAYER} と ${DEFAULT_LAYER} は使えません）`;
   }
   return undefined;
 }
@@ -1932,7 +1940,7 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
 export type ConfigOrigin = {
   readonly key: string;
   readonly value: unknown;
-  /** 値を出した層（パックの名前か PROJECT_LAYER）。上の層が先 */
+  /** 値を出した層（パックの名前か PROJECT_LAYER。既定値で補ったものは DEFAULT_LAYER）。上の層が先 */
   readonly layers: readonly string[];
   readonly rule: PackMergeRule;
 };
@@ -2033,6 +2041,10 @@ function packSettingsProblems(settings: Record<string, unknown>): string[] {
     e2e: settings.e2e ?? { commands: ["e2e"], evidence: ["e2e-results/"] },
   };
   delete probe.packs;
+  // パックは大きさの上限を片方だけ書いてもよい（重ねると下の層の値か既定値が入る。#270）
+  if (isRecord(settings.approval)) {
+    probe.approval = { ...DEFAULT_APPROVAL, ...settings.approval };
+  }
   // パックは伏せる形だけを足してもよい（情報源はプロジェクトが書く）
   if (isRecord(settings.investigation) && settings.investigation.sources === undefined) {
     probe.investigation = {
@@ -2101,10 +2113,22 @@ export function mergePackLayers(
     }
   }
 
+  // パックが approval の上限を片方だけ書き、プロジェクトが approval を書いていなければ、どの層にもない上限は
+  // 既定値で補う。プロジェクトが approval を書いたなら、いまと同じく両方の上限を求める（#270）
+  const fillsApprovalDefaults =
+    project.approval === undefined && packs.some((pack) => isRecord(pack.settings.approval));
+
   for (const [key, rule] of Object.entries(PACK_MERGE_RULES)) {
     const path = key.split(".");
     const entries = defined(path);
-    if (entries.length === 0) continue;
+    if (entries.length === 0) {
+      const limit = path[0] === "approval" ? path[1] : undefined;
+      if (fillsApprovalDefaults && (limit === "maxChangedFiles" || limit === "maxChangedLines")) {
+        setAt(value, path, DEFAULT_APPROVAL[limit]);
+        origins.push({ key, value: DEFAULT_APPROVAL[limit], layers: [DEFAULT_LAYER], rule });
+      }
+      continue;
+    }
     if (rule === "project" || rule === "override") {
       const last = entries[entries.length - 1] as (typeof entries)[number];
       if (rule === "project" && last.layer !== PROJECT_LAYER) continue;
