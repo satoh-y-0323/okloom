@@ -8,6 +8,8 @@
 // 迷うときは広く取る：展開できない変数やコマンドの置き換えは「どんな文字列にもなりうる」として、
 // ワイルドカード（ANY）で表す。書き込み先の照合（pre-tool-use-hook.ts）は、ワイルドカードが当たりうるなら止める。
 // ただし同じ呼び出しの `$(mktemp ...)` の値は、一時ディレクトリの下の新しい場所として読む（M3 #106）。
+// hook の環境で展開できない一時ディレクトリの変数（`$TMPDIR/…`・`$env:TEMP\…` など）も、パスの先頭にあれば
+// 同じ一時ディレクトリの下として読む（#268）。
 // あわせて、中身を読みうるパス（中身を読まないコマンドを除く引数・入力のリダイレクト・インラインのコードの文字列）も
 // 取り出す。PreToolUse hook が秘密らしいファイルの読み取りを止めるのに使う（M5 #179）。
 
@@ -25,9 +27,31 @@ const TMPDIR_BASE = "\u0001";
 /** `$(mktemp ...)` の値の始まりと終わり。mktemp が失敗して空の文字列になったときも考えるために印を付ける。 */
 const MKTEMP_START = "\u0002";
 const MKTEMP_END = "\u0003";
+/**
+ * hook の環境に値のない一時ディレクトリの変数（TEMP_VARIABLES）の値（#268）。語の終わりで、パスの先頭にあって
+ * すぐ後に `/` か `\` が続くなら一時ディレクトリ（mktemp の値と同じ印）に、ほかは ANY に直す（settleTempVariable）。
+ */
+const TEMP_VARIABLE = "\u0004";
+/** 一時ディレクトリの変数の名前（#268）。PowerShell の `$env:` は大文字小文字を区別しない。 */
+const TEMP_VARIABLES = ["TMPDIR", "TEMP", "TMP"];
 /** 解析の中で使う印。コマンドの文字列にこれらが入っていたら、印と見分けられないので何にでもなりうるとする。 */
 function hasMark(text: string): boolean {
-  return [ANY, TMPDIR_BASE, MKTEMP_START, MKTEMP_END].some((mark) => text.includes(mark));
+  return [ANY, TMPDIR_BASE, MKTEMP_START, MKTEMP_END, TEMP_VARIABLE].some((mark) =>
+    text.includes(mark),
+  );
+}
+
+/**
+ * 語の中の一時ディレクトリの変数の値を直す（#268）。語の先頭にあり、すぐ後に `/` か `\` が続く 1 つだけなら、
+ * mktemp の値と同じ「一時ディレクトリ（空のときも考える）」の印にする。ほかは何にでもなりうるとする。
+ */
+function settleTempVariable(text: string): string {
+  if (!text.includes(TEMP_VARIABLE)) return text;
+  const rest = text.slice(TEMP_VARIABLE.length);
+  if (text.startsWith(TEMP_VARIABLE) && /^[\\/]/.test(rest) && !rest.includes(TEMP_VARIABLE)) {
+    return MKTEMP_START + TMPDIR_BASE + MKTEMP_END + rest;
+  }
+  return text.replaceAll(TEMP_VARIABLE, ANY);
 }
 
 export type WriteTarget = {
@@ -108,7 +132,8 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
   let pendingHeredoc: { strip: boolean } | null = null;
   let i = 0;
 
-  const expandVar = (name: string): string => vars.get(name) ?? lookup(name) ?? ANY;
+  const expandVar = (name: string): string =>
+    vars.get(name) ?? lookup(name) ?? (TEMP_VARIABLES.includes(name) ? TEMP_VARIABLE : ANY);
 
   /** コマンドの置き換え `$(...)`・バッククォートの値。mktemp だけを動かす形なら作る場所、ほかは ANY。 */
   const substitutionValue = (inner: string): string => {
@@ -132,7 +157,7 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
 
   const endWord = () => {
     if (word === null) return;
-    const text = word;
+    const text = settleTempVariable(word);
     word = null;
     if (pendingHeredoc !== null) {
       const doc = { body: "" };
@@ -369,10 +394,11 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
 
   const endWord = () => {
     if (word === null) return;
+    const text = settleTempVariable(word);
     if (pendingRedirect !== null) {
-      current.redirects.push({ target: word, op: pendingRedirect });
+      current.redirects.push({ target: text, op: pendingRedirect });
       pendingRedirect = null;
-    } else current.words.push(word);
+    } else current.words.push(text);
     word = null;
   };
   const separator = () => {
@@ -418,7 +444,8 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
       : lower === "home"
         ? lookup("HOME")
         : undefined;
-    return [value ?? ANY, start + 1 + name.length];
+    const temp = lower.startsWith("env:") && TEMP_VARIABLES.includes(name.slice(4).toUpperCase());
+    return [value ?? (temp ? TEMP_VARIABLE : ANY), start + 1 + name.length];
   };
 
   while (i < src.length) {
@@ -1046,15 +1073,31 @@ const VARIABLE_SETTERS = new Set([
   ".",
 ]);
 
-/** 同じ呼び出しの中で、mktemp が使う TMPDIR を変えうるか。 */
+/** パスの先頭で一時ディレクトリの変数を読む形（#268）。値を変えないので、書き換えの見分けでは除く。 */
+const TEMP_VARIABLE_READ = {
+  bash: /\$(?:\{(?:TMPDIR|TEMP|TMP)\}|(?:TMPDIR|TEMP|TMP)(?![A-Za-z0-9_]))(?=["']?[\\/])/g,
+  powershell: /\$env:(?:TMPDIR|TEMP|TMP)(?![A-Za-z0-9_])(?=["']?[\\/])/gi,
+};
+
+/**
+ * 同じ呼び出しの中で、一時ディレクトリ（mktemp が使う TMPDIR と、TEMP_VARIABLES）を変えうるか。
+ * パスの先頭で読む形を除いても、どこかに変数の名前があるか、変数を変えうるコマンドがあれば変えうるとする（#268）。
+ */
 function mayChangeTmpdir(
   script: string,
   commands: readonly CommandUse[],
   powershell: boolean,
 ): boolean {
   // Bash の変数名は大文字小文字を区別する（--tmpdir は変数ではない）。PowerShell の $env: は区別しない。
+  const rest = script.replace(
+    powershell ? TEMP_VARIABLE_READ.powershell : TEMP_VARIABLE_READ.bash,
+    "",
+  );
+  const names = /(?<![A-Za-z0-9_])(?:TMPDIR|TEMP|TMP)(?![A-Za-z0-9_])/;
   return (
-    (powershell ? /TMPDIR/i : /TMPDIR/).test(script) ||
+    (powershell ? new RegExp(names.source, "i") : names).test(rest) ||
+    // PowerShell は、env: ドライブ（名前を組み立てられる）と .NET からも環境変数を変えられる
+    (powershell && (/(?<!\$)env:/i.test(rest) || /SetEnvironmentVariable/i.test(rest))) ||
     commands.some(
       (command) =>
         VARIABLE_SETTERS.has(command.name) ||

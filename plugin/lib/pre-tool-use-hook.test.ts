@@ -539,6 +539,77 @@ test("mktemp の結果でも、保護されたパスに当たりうるなら止�
   );
 });
 
+test("hook の環境で展開できない一時ディレクトリの変数の下への書き込みは止めない（#268）", () => {
+  const repo = makeRepo();
+  const commands: [string, string][] = [
+    // M7 の通し試験で止めてしまった形
+    ["Bash", 'cat > "$TMPDIR/p.mjs" <<\'EOF\'\nconsole.log(1)\nEOF\nnode "$TMPDIR/p.mjs"'],
+    ["Bash", "echo x > $TEMP/a.json; cp src/a.ts $TMP/a.ts; echo y >> README.md"],
+    ["Bash", 'cd "$TMPDIR/w" && echo x > package.json'],
+    ["PowerShell", 'Set-Content -Path "$env:TEMP\\p.mjs" -Value x'],
+    ["PowerShell", "echo x > $env:tmp/p.mjs"],
+  ];
+  for (const [tool, command] of commands) {
+    assert.deepEqual(
+      decide(repo, tool, { command }, { env: { OKLOOM_RUN_ID: "run-tmp" } }),
+      {},
+      command,
+    );
+  }
+  assert.equal(records(repo, "run-tmp").length, 0);
+});
+
+test("一時ディレクトリの変数でも、書き換えうるか保護されたパスに当たりうるなら止める（#268）", () => {
+  const project = slash(fixture.project);
+  const unexpandable: [string, string][] = [
+    // 同じ呼び出しで変数を書き換える
+    ["Bash", "TMPDIR=.okloom; cat > $TMPDIR/p.mjs"],
+    ["Bash", "export TMPDIR=e2e; cat > $TMPDIR/p.mjs"],
+    ["Bash", "TMP=e2e bash -c 'cat > $TMP/p.mjs'"],
+    ["PowerShell", "$env:TEMP = 'e2e'; Set-Content -Path $env:TEMP\\p.mjs -Value x"],
+    // パスの先頭にない・後に区切りが続かない
+    ["Bash", "rm -rf $TMPDIR"],
+    ["Bash", "cd $TMPDIR; echo x > package.json"],
+  ];
+  for (const [tool, command] of unexpandable) {
+    const reason = denied(decide(fixture, tool, { command }));
+    assert.ok(reason !== undefined, `止めていない: ${command}`);
+  }
+  // 空のときの書き込み先（ルートの下の全部）が保護されたパスに当たる
+  assert.ok(denied(decide(fixture, "Bash", { command: "rm -rf $TMPDIR/*" })) !== undefined);
+  assert.ok(
+    denied(decide(fixture, "Bash", { command: `echo x > $TMPDIR${project}/package.json` })) !==
+      undefined,
+  );
+  // 基準にする hook の環境の TMPDIR が保護された場所なら止める
+  assert.ok(
+    denied(
+      decide(
+        fixture,
+        "Bash",
+        { command: "echo x > $TEMP/x" },
+        { env: { TMPDIR: `${project}/e2e` } },
+      ),
+    ) !== undefined,
+  );
+});
+
+test("一時ディレクトリの変数を書き換えて止めたときは、書き込み先を決められないと示す（#268・#322）", () => {
+  const repo = makeRepo();
+  const reason = denied(
+    decide(
+      repo,
+      "Bash",
+      { command: "export TMPDIR=x; cat > $TMPDIR/p.mjs" },
+      { env: { OKLOOM_RUN_ID: "run-tmp-u" } },
+    ),
+  );
+  assert.ok(reason !== undefined);
+  assert.match(reason, /^Okloom：書き込み先を決められないので止めました。$/m);
+  assert.ok(reason.includes(`- \`…/p.mjs\`（リダイレクト（>））${UNEXPANDABLE_LINE}`), reason);
+  assert.equal(records(repo, "run-tmp-u")[0]?.hits[0]?.unexpandable, true);
+});
+
 test("Windows では Git Bash の /c/... の書き方も実体のパスとして比べる", {
   skip: process.platform !== "win32",
 }, () => {
