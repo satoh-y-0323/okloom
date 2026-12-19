@@ -288,7 +288,23 @@ test("作業役と評価役が worktree に残したプロセスを、claude が
 test("作業役が何も変えなければ、check が落ちる（依存がない）worktree でも Stop hook は止めない", () => {
   const s = scenario(
     "no-changes-no-deps",
-    [issueOf(51, "調べるだけの Issue", ["okloom", "example:no-deps"])],
+    [
+      {
+        // ベースで check が落ちるプロジェクトなので、ベースの確かめを飛ばす明示を付ける（#321）
+        ...issueOf(51, "調べるだけの Issue", [
+          "okloom",
+          "example:no-deps",
+          "okloom:base-failing-ok",
+        ]),
+        labelEvents: [
+          {
+            label: "okloom:base-failing-ok",
+            actor: "maintainer",
+            createdAt: "2026-12-19T00:00:00Z",
+          },
+        ],
+      },
+    ],
     [
       {
         expect: { agent: "okloom:worker" },
@@ -329,6 +345,8 @@ test("作業役が何も変えなければ、check が落ちる（依存がな�
   );
   const run = readRunRecords(runsDirOf(user)).runs.find((r) => r.run.issue.number === 51)?.run;
   assert.equal(run?.attempts[0]?.outcome, "no_changes");
+  assert.equal(run?.baseCheck?.status, "skipped");
+  assert.equal(run?.baseCheck?.skippedBy, "maintainer");
 });
 
 // M4 #152 作業役の起動の前に setup を動かし、作業役と Stop hook の check が依存の入った worktree で動く
@@ -372,6 +390,20 @@ test("setup：作業役を起動する前に worktree で setup を動かし、S
   assert.equal(run.attempts.length, 1);
   assert.equal(run.attempts[0]?.outcome, "passed");
   assert.equal(run.environmentFailure, null);
+  // ベースのコミットの check は、setup の後に通ってから作業役を起動した（#321）
+  assert.equal(run.baseCheck?.status, "passed");
+  assert.deepEqual(
+    run.baseCheck?.commands.map((c) => [c.command, c.exitCode]),
+    [
+      ["node deps-check.mjs", 0],
+      ["node check.mjs", 0],
+    ],
+  );
+  assert.match(
+    result.stdout,
+    /作業役の起動の前に setup を動かします: node setup\.mjs\n[\s\S]*ベースのコミットで check を動かします: node deps-check\.mjs[\s\S]*1 回目：作業役を起動します/,
+    result.detail,
+  );
 });
 
 test("setup が落ちたら、作業役を起動せず試行も使わずに Issue を戻し、続けば隔離する", () => {
@@ -436,6 +468,111 @@ test("setup が落ちたら、作業役を起動せず試行も使わずに Issu
     readFileSync(join(runDir, "setup", "setup-1.log"), "utf8"),
     /レジストリに届きません/,
   );
+});
+
+// #321 作業役の起動の前に、ベースのコミットで check を動かし、落ちたら作業役を起動せずに人に回す
+test("ベースで check が落ちたら、作業役を起動せずに needs_human で人に回し、落ちたコマンドとログを残す", () => {
+  const s = scenario(
+    "base-broken",
+    [issueOf(54, "ベースで check が落ちる", ["okloom", "example:base-broken"])],
+    // 起動されないはずの作業役。呼ばれたら呼び出しの数で気づく
+    [worker("ok"), evaluator(true)],
+    {},
+    "base-broken",
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 1, result.detail);
+  assert.match(
+    result.stdout,
+    /作業役の起動の前に、ベースのコミットで check を動かします: node check\.mjs/,
+    result.detail,
+  );
+  assert.match(
+    result.stderr,
+    /ベースのコミットで check の node check\.mjs が終了コード 1 で終わりました（ログ: base-check\/check-1\.log）/,
+    result.detail,
+  );
+  assert.doesNotMatch(result.stdout, /作業役を起動します/, result.detail);
+  assert.equal(s.calls().length, 0);
+  assert.deepEqual(s.issue(54)?.labels, ["okloom", "example:base-broken", "okloom:needs-human"]);
+  const comment = s.issue(54)?.comments?.[0] ?? "";
+  assert.match(
+    comment,
+    /ベースのコミットで check が通らなかったので、作業役を起動せずに人に回しました/,
+  );
+  assert.match(comment, /\| `node check\.mjs` \| 1 \| `base-check\/check-1\.log` \|/);
+  assert.match(comment, /okloom:base-failing-ok/);
+
+  const run = readRunRecords(runsDirOf(user)).runs.find((r) => r.run.issue.number === 54)?.run;
+  assert.ok(run, describeRecords(runsDirOf(user)));
+  assert.equal(run.status, "needs_human");
+  assert.equal(run.environmentFailure, null);
+  assert.equal(run.quarantined, false);
+  assert.deepEqual(run.attempts, []);
+  assert.equal(run.baseCheck?.status, "failed");
+  assert.equal(run.baseCheck?.skippedBy, null);
+  assert.deepEqual(
+    run.baseCheck?.commands.map((c) => [c.command, c.exitCode, c.log]),
+    [["node check.mjs", 1, "base-check/check-1.log"]],
+  );
+  const runDir = join(runsDirOf(user), run.runId);
+  assert.match(
+    readFileSync(join(runDir, "base-check", "check-1.log"), "utf8"),
+    /check: value is broken/,
+  );
+});
+
+test("ベースで check が落ちていても、書き込み権限のある人が okloom:base-failing-ok を付けたら作業役を起動する", () => {
+  const label = "okloom:base-failing-ok";
+  const s = scenario(
+    "base-broken-ok",
+    [
+      {
+        ...issueOf(55, "ベースで落ちている check を直す", ["okloom", "example:base-broken", label]),
+        labelEvents: [{ label, actor: "maintainer", createdAt: "2026-12-19T00:00:00Z" }],
+      },
+      {
+        // 書き込み権限のない人が付けたラベルは効かない
+        ...issueOf(56, "権限のない人がラベルを付けた", ["okloom", "example:base-broken", label]),
+        labelEvents: [{ label, actor: "outsider", createdAt: "2026-12-19T00:00:00Z" }],
+      },
+    ],
+    // #56 は作業役を起動しないので、台本は #55 の作業役と評価役だけ
+    [worker("ok"), evaluator(true)],
+    {},
+    "base-broken",
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 1, result.detail);
+  assert.match(
+    result.stdout,
+    /ベースのコミットの check を飛ばしました: maintainer が、ベースで check が落ちていてよいと明示したので飛ばしました/,
+    result.detail,
+  );
+  assert.match(
+    result.stdout,
+    /ベースの check を飛ばす明示を効かせません: okloom:base-failing-ok を付けた outsider に書き込み権限がありません（read）/,
+    result.detail,
+  );
+  const runs = readRunRecords(runsDirOf(user)).runs.map((r) => r.run);
+  const skipped = runs.find((r) => r.issue.number === 55);
+  const ignored = runs.find((r) => r.issue.number === 56);
+  assert.ok(skipped && ignored, describeRecords(runsDirOf(user)));
+  assert.equal(skipped.status, "pr_created");
+  assert.equal(skipped.baseCheck?.status, "skipped");
+  assert.equal(skipped.baseCheck?.skippedBy, "maintainer");
+  assert.equal(skipped.attempts.length, 1);
+  const pr = s.state().pullRequests?.[0];
+  assert.ok(pr);
+  assert.match(
+    pr.body,
+    /maintainer が `okloom:base-failing-ok` で、ベースで check が落ちていてよいと明示したので/,
+  );
+  assert.equal(ignored.status, "needs_human");
+  assert.equal(ignored.baseCheck?.status, "failed");
+  assert.deepEqual(ignored.attempts, []);
+  // 作業役を起動したのは #55 だけ
+  assert.equal(s.calls().filter((c) => argOf(c, "--agent") === "okloom:worker").length, 1);
 });
 
 // M2 #55 費用と時間の上限

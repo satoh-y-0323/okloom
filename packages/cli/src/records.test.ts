@@ -369,6 +369,37 @@ test("費用と時間の上限（budget）を読む。足す前の版 3 の記�
   }
 });
 
+test("ベースのコミットの check（baseCheck）を読む。足す前の記録は省略のまま読む（#321）", () => {
+  const baseCheck = {
+    status: "failed",
+    mode: "enforce",
+    durationMs: 1200,
+    commands: [
+      { command: "npm test", exitCode: 1, timedOut: false, log: "base-check/check-1.log" },
+      { command: "npm run lint", exitCode: null, timedOut: true, log: "base-check/check-2.log" },
+    ],
+    skippedBy: null,
+    reason: "落ちた",
+  } as const;
+  const failed = runRecord("r", { status: "needs_human", reason: "落ちた", baseCheck });
+  assert.deepEqual(parseRunRecord(failed), { ok: true, value: failed });
+  const parsed = parseRunRecord(runRecord("r"));
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) assert.equal(parsed.value.baseCheck ?? null, null);
+  for (const broken of [
+    { ...baseCheck, status: "unknown" },
+    { ...baseCheck, mode: "strict" },
+    { ...baseCheck, commands: [{ command: "x", exitCode: 1.5, timedOut: false, log: "l" }] },
+    { ...baseCheck, skippedBy: 1 },
+  ]) {
+    assert.equal(
+      parseRunRecord({ ...runRecord("r"), baseCheck: broken }).ok,
+      false,
+      JSON.stringify(broken),
+    );
+  }
+});
+
 test("障害の Issue の報告の項目（incident.fields）を読む。足す前の記録は null として読む（M6 #203）", () => {
   const fields = Object.fromEntries(INCIDENT_FIELD_IDS.map((id) => [id, `${id} の中身`]));
   const incident = { labels: ["incident"], severity: "medium", severityLabels: [], answers: [] };

@@ -35,6 +35,12 @@ import { parseArgs } from "node:util";
 import { type ApprovalDecision, type FileChange, judgeApproval, parseNumstat } from "./approval.ts";
 import { syncAuditAfterRun } from "./audit.ts";
 import {
+  baseCheckHeadline,
+  formatBaseCheckComment,
+  judgeBaseCheckLabel,
+  runBaseCheck,
+} from "./base-check.ts";
+import {
   BASELINE_FILE,
   baselineFilePath,
   readBaselineFile,
@@ -1192,9 +1198,13 @@ async function runIssue(
   const finish = finishOf(log, baseCommit, worktree);
   const handOff = (headline: string, pushed = false): number => {
     finish("needs_human", headline);
+    // ベースで check が落ちて作業役を起動しなかったときは、落ちたコマンドとログの場所を書く（decisions.md「#321」）
+    const baseCheck = log.record.baseCheck ?? null;
     forge.comment(
       issue.number,
-      formatHandOffComment({ runId, branch, attempts: log.record.attempts, headline, pushed }),
+      baseCheck !== null && baseCheck.status === "failed" && log.record.attempts.length === 0
+        ? formatBaseCheckComment({ runId, headline, record: baseCheck })
+        : formatHandOffComment({ runId, branch, attempts: log.record.attempts, headline, pushed }),
     );
     forge.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN], remove: [LABEL_IN_PROGRESS] });
     output.stderr(`${headline}\nIssue #${issue.number} を人に回しました。実行記録: ${runDir}\n`);
@@ -1258,6 +1268,11 @@ async function runIssue(
       picked.incident !== null && config.investigation !== null
         ? await investigate(config, projectDir, worktree, runDir, env, log, output)
         : null;
+    // ベースで check が落ちていてよいという明示（decisions.md「#321」）。書き込み権限のある人が付けたときだけ効く
+    const baseCheckSkip = judgeBaseCheckLabel(forge, issue);
+    if (baseCheckSkip.ignored !== null) {
+      output.stdout(`ベースの check を飛ばす明示を効かせません: ${baseCheckSkip.ignored}\n`);
+    }
     const exitCode = await attemptLoop({
       issue,
       sections,
@@ -1268,6 +1283,7 @@ async function runIssue(
       worktree,
       runDir,
       env: childEnv,
+      baseCheckSkippedBy: baseCheckSkip.by,
       output,
       log,
       budget,
@@ -1542,6 +1558,11 @@ export type LoopContext = {
    * stopped で止める。`okloom run` だけが渡し、採点とセキュリティ事案の修正では省く
    */
   readonly stop?: LoopStop;
+  /**
+   * 作業役を起動する前のベースの check（base-check.ts。decisions.md「#321」）を、明示で飛ばすなら明示した人
+   * （ラベル okloom:base-failing-ok を付けた人のログイン名か、評価セットの事例のタグ）。飛ばさないなら null か省略
+   */
+  readonly baseCheckSkippedBy?: string | null;
   readonly outlet: Outlet;
 };
 
@@ -1677,6 +1698,27 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
     output,
   });
   if (setupFailure !== null) return returnIssue(setupFailure, baseCommit);
+  // 作業役を起動する前に、ベースのコミットで check を動かす。落ちたら作業役を起動せず、環境の失敗ではなく人に回す
+  // （docs/decisions.md「#321」）。作業役が直せないベースの手落ちに、作業役の費用を使わないため
+  const baseCheck = await runBaseCheck({
+    config,
+    workDir,
+    runDir,
+    env,
+    skippedBy: context.baseCheckSkippedBy ?? null,
+    timeoutMs: DEFAULT_COMMAND_TIMEOUT_MS,
+    log: output.stdout,
+  });
+  log.update({ baseCheck: baseCheck.record });
+  if (baseCheck.record.status === "skipped") {
+    output.stdout(`ベースのコミットの check を飛ばしました: ${baseCheck.record.reason ?? ""}\n`);
+  } else if (baseCheck.record.status === "failed") {
+    output.stderr(`okloom: ${baseCheck.record.reason ?? ""}\n`);
+  }
+  if (baseCheck.stop) return handOff(baseCheckHeadline(baseCheck.record));
+  if (baseCheck.record.status === "failed") {
+    output.stdout("modes.check が observe なので、ベースで check が落ちても作業役を起動します\n");
+  }
   for (let attempt = 1; ; attempt++) {
     const stopBeforeWorker = stopIfSignaled("worker");
     if (stopBeforeWorker !== undefined) return stopBeforeWorker;
@@ -2607,6 +2649,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     vulnerability: log.record.vulnerability ?? null,
     perf: log.record.perf ?? null,
     staging: log.record.staging ?? null,
+    baseCheck: log.record.baseCheck ?? null,
   });
   writeFileSync(join(runDir, PR_BODY_FILE), body);
 

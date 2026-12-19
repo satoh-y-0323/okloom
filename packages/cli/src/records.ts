@@ -17,6 +17,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { BASE_CHECK_STATUSES, type BaseCheckCommand, type BaseCheckRecord } from "./base-check.ts";
 import { CI_VERDICTS, type CiExpectation } from "./ci-expectation.ts";
 import {
   DEPENDENCY_RELATIONSHIPS,
@@ -531,6 +532,12 @@ export type RunRecord = {
    * （読むときは、無ければ null とみなす）
    */
   readonly staging?: StagingRecord | null;
+  /**
+   * 作業役を起動する前の、ベースのコミットの check（base-check.ts。#321 で足した項目）。結末・モード・かかった時間・
+   * 動かしたコマンドと終了コードとログ・飛ばす明示をした人。setup の前に終わった実行とほかの実行は null、この項目を
+   * 足す前の記録は省略（読むときは、無ければ null とみなす）
+   */
+  readonly baseCheck?: BaseCheckRecord | null;
 };
 
 /** run.json に残す組織パック（M7 #237） */
@@ -1161,6 +1168,31 @@ function stopOf(value: unknown, path: string): StopRecord {
   };
 }
 
+function baseCheckOf(value: unknown, path: string): BaseCheckRecord {
+  const o = objectAt(value, path);
+  return {
+    status: oneOf(o, "status", path, BASE_CHECK_STATUSES),
+    mode: oneOf(o, "mode", path, MODES),
+    durationMs: numberAt(o, "durationMs", path),
+    commands: arrayAt(o, "commands", path).map((item, i): BaseCheckCommand => {
+      const cp = `${path}.commands[${i}]`;
+      const c = objectAt(item, cp);
+      const exitCode = c.exitCode;
+      if (exitCode !== null && (typeof exitCode !== "number" || !Number.isInteger(exitCode))) {
+        throw new ShapeError(`${cp}.exitCode が整数か null ではありません`);
+      }
+      return {
+        command: stringAt(c, "command", cp),
+        exitCode,
+        timedOut: booleanAt(c, "timedOut", cp),
+        log: stringAt(c, "log", cp),
+      };
+    }),
+    skippedBy: nullableStringAt(o, "skippedBy", path),
+    reason: nullableStringAt(o, "reason", path),
+  };
+}
+
 function environmentFailureOf(value: unknown, path: string): EnvironmentFailureRecord {
   const e = objectAt(value, path);
   return {
@@ -1572,6 +1604,11 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
       ...(r.staging === undefined
         ? {}
         : { staging: r.staging === null ? null : stagingOf(r.staging, `${p}.staging`) }),
+      ...(r.baseCheck === undefined
+        ? {}
+        : {
+            baseCheck: r.baseCheck === null ? null : baseCheckOf(r.baseCheck, `${p}.baseCheck`),
+          }),
     };
     if (
       record.approval !== null &&

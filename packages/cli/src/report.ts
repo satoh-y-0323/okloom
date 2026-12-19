@@ -7,6 +7,7 @@
  * （formatEvaluationReport）・承認判定（formatApprovalReport）の文章をそのまま使い、ここでは並べるだけにする。
  */
 import { type ApprovalDecision, dependencyFiles, formatApprovalReport } from "./approval.ts";
+import { type BaseCheckRecord, baseCheckPullRequestLines } from "./base-check.ts";
 import { type EvaluationResult, formatEvaluationReport } from "./evaluator.ts";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
 import {
@@ -163,6 +164,8 @@ export type PullRequestInput = {
   readonly perf?: PerfRecord | null;
   /** ステージングへのデプロイの段を動かしたなら、その結果（run.json の staging）。ほかは null か省略（#311） */
   readonly staging?: StagingRecord | null;
+  /** 作業役を起動する前のベースの check（decisions.md「#321」）。明示で飛ばしたら、そのことを本文に残す */
+  readonly baseCheck?: BaseCheckRecord | null;
 };
 
 /** 依存の脆弱性の対応の節（#298）。ほかの実行なら空 */
@@ -255,6 +258,7 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     ...(input.staging === undefined || input.staging === null
       ? []
       : [formatStagingSection(input.staging), ""]),
+    ...baseCheckPullRequestLines(input.baseCheck),
     "## 何で検証したか（証拠）",
     "",
     `- E2E：${stageLine(modes.e2e, verification.methods.includes("e2e"), `${code(e2e)} を Okloom が動かして`, `。証拠 ${gate.evidence.length} 件（下の「検証ゲート」の表）`)}`,
