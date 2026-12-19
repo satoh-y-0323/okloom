@@ -63,7 +63,10 @@ jobs:
   check:
     name: check (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # 止まったかは、テストの進みで見分けて落とす（テスト 1 件の上限 180 秒・同期の起動の上限 120 秒・
+    # 結果を出さずに終わったファイルの記録）。ジョブの上限は、それでも抜けられないときの安全の上限としてだけ使い、
+    # 通るのにかかる時間（Windows は 8〜15 分）で合否が決まらないよう大きくとる（docs/decisions.md「M7 #242」「#317」）
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
