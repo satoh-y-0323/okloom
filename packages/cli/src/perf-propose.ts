@@ -37,9 +37,10 @@ import {
 } from "./config.ts";
 import { evaluatorEnv } from "./evaluator.ts";
 import { type Forge, ForgeError, LABEL_PERF } from "./forge.ts";
-import { DEFAULT_COMMAND_TIMEOUT_MS, executeCommand } from "./gate.ts";
+import { type CommandExit, DEFAULT_COMMAND_TIMEOUT_MS, executeCommand } from "./gate.ts";
 import { createInvestigationRedactor, type Redactor, withoutCredentials } from "./investigation.ts";
 import { openForge } from "./open-forge.ts";
+import { systemFallbackEncoding } from "./output-encoding.ts";
 import {
   DEFAULT_PROPOSALS,
   findLocalPaths,
@@ -135,7 +136,35 @@ export type PerfProposeOptions = {
   readonly base?: string | undefined;
   readonly repo?: string | undefined;
   readonly env?: NodeJS.ProcessEnv;
+  /**
+   * setup とプロファイラーのコマンドの出力のうち、UTF-8 として読めない行を読み直す文字コード（WHATWG Encoding の
+   * 名前）。null なら読み直さない。省略するとこの OS の文字コード（output-encoding.ts の systemFallbackEncoding）
+   */
+  readonly outputEncoding?: string | null;
 };
+
+/**
+ * setup とプロファイラーのコマンドを 1 つ動かし、出力を logPath に書く。UTF-8 として読めない行だけを
+ * outputEncoding（省略時はこの OS の文字コード）で読み直す。Windows の Python などは OS の文字コードで書き、
+ * 化けたログは claude に渡す改善案の材料を損なうので（docs/decisions.md「#318」）
+ */
+export function executeProfileCommand(input: {
+  readonly command: string;
+  readonly cwd: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly logPath: string;
+  readonly timeoutMs?: number;
+  readonly outputEncoding?: string | null | undefined;
+}): Promise<CommandExit> {
+  return executeCommand(
+    input.command,
+    input.cwd,
+    input.env,
+    input.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+    input.logPath,
+    input.outputEncoding === undefined ? systemFallbackEncoding() : input.outputEncoding,
+  );
+}
 
 /** 設定の perf と perf.profile があるか。なければ理由 */
 function profileSettingsOf(
@@ -497,14 +526,13 @@ export async function perfProposeCommand(
         const name = `${kind}-${index + 1}.log`;
         const logPath = join(logsDir, name);
         output.stdout(`  ${kind === "setup" ? "setup" : "プロファイラー"}: ${command}\n`);
-        const exit = await executeCommand(
+        const exit = await executeProfileCommand({
           command,
-          projectDir,
-          commandEnv,
-          DEFAULT_COMMAND_TIMEOUT_MS,
+          cwd: projectDir,
+          env: commandEnv,
           logPath,
-          null,
-        );
+          outputEncoding: options.outputEncoding,
+        });
         // ログは伏せてから残す（claude に渡すのはプロファイラーのログだけ）
         const text = existsSync(logPath) ? clean(readFileSync(logPath, "utf8")) : "";
         writeFileSync(logPath, text);
