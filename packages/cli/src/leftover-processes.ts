@@ -481,6 +481,41 @@ export type JobKeeper = {
   close(): void;
 };
 
+/** 見張り役の `list` の答えを読んだもの */
+export type JobList = {
+  /** ジョブに残っていて、全プロセスの一覧にもあるもの（止めて数える） */
+  readonly processes: { pid: number; command: string }[];
+  /** 全プロセス（コマンドラインでの探索に使う） */
+  readonly rows: ProcessRow[];
+};
+
+/**
+ * 見張り役の `list` の答え（`list <JSON>`）を読み、ジョブに残っていて止める相手を選ぶ。読めなければ理由を返す。
+ * 見張り役はジョブの PID を読んでから全プロセスの一覧を読むので、その間に自分で終わったプロセスは、ジョブの
+ * PID にはあっても一覧にない。それは止めたものに数えない（#319）。自分（`selfPid`）も除く
+ */
+export function readJobList(answer: string, selfPid: number): JobList | string {
+  if (!answer.startsWith("list ")) return `ジョブを読めません（${answer}）`;
+  let value: { job?: unknown; all?: unknown };
+  try {
+    value = JSON.parse(answer.slice(5)) as { job?: unknown; all?: unknown };
+  } catch {
+    return `ジョブの答えを読めません（${answer.slice(0, 200)}）`;
+  }
+  if (typeof value !== "object" || value === null)
+    return `ジョブの答えを読めません（${answer.slice(0, 200)}）`;
+  const job = Array.isArray(value.job) ? value.job : value.job === undefined ? [] : [value.job];
+  const rows = windowsRows(value.all);
+  const commands = new Map(rows.map((row) => [row.pid, row.command]));
+  const processes = job
+    .filter((pid): pid is number => typeof pid === "number" && pid !== selfPid)
+    .flatMap((pid) => {
+      const command = commands.get(pid);
+      return command === undefined ? [] : [{ pid, command }];
+    });
+  return { processes, rows };
+}
+
 /** 見張り役の答えを待つ上限。超えたら見張り役が固まったとみなして止める（ジョブに残ったものは OS が止める） */
 const KEEPER_ANSWER_TIMEOUT_MS = 60_000;
 
@@ -567,20 +602,10 @@ export async function startJobKeeper(): Promise<JobKeeper | { readonly unavailab
       unavailable: `ジョブオブジェクトを使えないので（${reason}）、コマンドラインに worktree のパスを含むものだけを探しました`,
     };
   }
-  const list = async (): Promise<{ jobPids: number[]; rows: ProcessRow[] } | string> => {
+  const list = async (): Promise<JobList | string> => {
     const answer = await ask("list");
-    if (answer === null || !answer.startsWith("list "))
-      return `ジョブを読めません（${answer ?? "見張り役が終わりました"}）`;
-    try {
-      const value = JSON.parse(answer.slice(5)) as { job?: unknown; all?: unknown };
-      const job = Array.isArray(value.job) ? value.job : value.job === undefined ? [] : [value.job];
-      return {
-        jobPids: job.filter((pid): pid is number => typeof pid === "number"),
-        rows: windowsRows(value.all),
-      };
-    } catch {
-      return `ジョブの答えを読めません（${answer.slice(0, 200)}）`;
-    }
+    if (answer === null) return "ジョブを読めません（見張り役が終わりました）";
+    return readJobList(answer, process.pid);
   };
   return {
     async assign(pid) {
@@ -593,10 +618,7 @@ export async function startJobKeeper(): Promise<JobKeeper | { readonly unavailab
         close();
         return { processes: [], rows: null, error: found };
       }
-      const commands = new Map(found.rows.map((row) => [row.pid, row.command]));
-      const mine = found.jobPids
-        .filter((pid) => pid !== process.pid)
-        .map((pid) => ({ pid, command: commands.get(pid) ?? "" }));
+      const mine = found.processes;
       if (mine.length > 0) await ask("kill");
       const left = new Set(
         await waitForExit(
