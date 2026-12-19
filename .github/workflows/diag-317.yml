@@ -1,0 +1,55 @@
+name: diag-317
+
+# #317 の調べもの用の一時的なワークフロー。PR の前に消す
+on:
+  push:
+    branches: [claude/issue-317-ci-timeout-341287]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: diag (${{ matrix.variant }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, defender, conc6, defender-conc6, shard1, shard2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26.x"
+          check-latest: true
+      - name: show the runner
+        shell: pwsh
+        run: |
+          [Environment]::ProcessorCount
+          node -e "console.log(require('os').availableParallelism(), require('os').tmpdir())"
+          Get-MpComputerStatus | Select-Object RealTimeProtectionEnabled, AntivirusEnabled, OnAccessProtectionEnabled, BehaviorMonitorEnabled | Format-List
+          (Get-MpPreference).ExclusionPath
+      - name: exclude the work from Defender
+        if: startsWith(matrix.variant, 'defender')
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP, (Split-Path (Get-Command node).Source)
+          Add-MpPreference -ExclusionProcess node.exe, git.exe
+          (Get-MpPreference).ExclusionPath
+      - run: npm ci
+      - run: npm run build
+      - name: test
+        shell: bash
+        run: |
+          case "${{ matrix.variant }}" in
+            conc6|defender-conc6) extra="--test-concurrency=6" ;;
+            shard1) extra="--test-shard=1/2" ;;
+            shard2) extra="--test-shard=2/2" ;;
+            *) extra="" ;;
+          esac
+          start=$(date +%s)
+          npm test -- $extra
+          echo "test seconds: $(( $(date +%s) - start ))"
