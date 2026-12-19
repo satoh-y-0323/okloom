@@ -40,7 +40,8 @@ ignore = ["RUF001", "RUF002", "RUF003"]
 [tool.mypy]
 python_version = "3.14"
 strict = true
-files = ["src", "tests"]
+files = ["src", "tests", "staging"]
+mypy_path = "staging"
 
 [[tool.mypy.overrides]]
 # boto3・botocore・moto は型の情報を持たない
@@ -49,4 +50,6 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# ステージングのスクリプト（staging/）を単体テストから読む
+pythonpath = ["staging"]
 addopts = ["--strict-markers", "--import-mode=importlib"]

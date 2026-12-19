@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import { type StagingSettings, validateConfig } from "./config.ts";
+import { systemFallbackEncoding } from "./output-encoding.ts";
 import { deniedCommandsIn } from "./production-commands.ts";
 import {
   formatStagingFeedback,
@@ -357,4 +358,89 @@ test("片付けのやり直し：production.deny・別名・身元を確かめ�
     dir: "cleanup-retry-5",
   });
   assert.equal(existsSync(join(s.cloud, "okloom-test-1")), false);
+});
+
+/** UTF-8 の行と、cp932（Windows の日本語の ANSI コードページ）で書いた行を出すスクリプト */
+const ENCODING_SCRIPT = `const stream = process.argv[2] === "err" ? process.stderr : process.stdout;
+stream.write("ユーティーエフ\\n");
+stream.write(Buffer.from([0x83, 0x58, 0x83, 0x5e, 0x83, 0x62, 0x83, 0x4e, 0x0a]));
+if (process.argv[3] !== undefined) process.stdout.write(process.argv[3] + "\\n");`;
+/** cp932 で書いた「スタック」の行 */
+const CP932_LINE = Buffer.from([0x83, 0x58, 0x83, 0x5e, 0x83, 0x62, 0x83, 0x4e]);
+const encodingSettings: Partial<StagingSettings> = {
+  identity: { command: "node enc.mjs err staging-account", expect: ["staging-account"] },
+  deploy: ["node enc.mjs out"],
+  verify: ["node enc.mjs out"],
+  cleanup: ["node enc.mjs err"],
+};
+const STAGE_LOGS = ["identity.log", "deploy-1.log", "verify-1.log", "cleanup-1.log"];
+
+/** 段（と片付けのやり直し）を、出力の文字コードを決めて動かし、ログを返す */
+async function runWithEncoding(outputEncoding?: string | null) {
+  const s = setup();
+  writeFileSync(join(s.work, "enc.mjs"), ENCODING_SCRIPT);
+  const runnerEnv = { ...process.env, OKLOOM_STAGING_FAKE_TOKEN: TOKEN, FAKE_CLOUD_DIR: s.cloud };
+  const common = {
+    settings: { ...settings, ...encodingSettings },
+    deny: [],
+    workDir: s.work,
+    runnerEnv,
+    name: "okloom-test-1",
+    ...(outputEncoding === undefined ? {} : { outputEncoding }),
+  };
+  const staged = await runStaging({
+    ...common,
+    outDir: s.out,
+    dir: "staging-1",
+    headCommit: "abc",
+    remainingMs: () => 600_000,
+  });
+  const retryDir = join(s.out, "cleanup-retry-1");
+  const retried = await retryStagingCleanup({
+    ...common,
+    outDir: retryDir,
+    dir: "cleanup-retry-1",
+  });
+  const read = (dir: string, logs: string[]) =>
+    logs.map((log) => readFileSync(join(dir, log), "utf8"));
+  return {
+    staged,
+    retried,
+    logs: [...read(s.out, STAGE_LOGS), ...read(retryDir, ["identity.log", "cleanup-1.log"])],
+  };
+}
+
+test("段のコマンドの出力は、UTF-8 として読めない行だけを指定の文字コードで読み直し、UTF-8 の行はそのまま残す（#315）", async () => {
+  // Windows の Python は、パイプへの出力を cp932 で書く。どの OS でも、文字コードを決めて渡せば同じに読める
+  const { staged, retried, logs } = await runWithEncoding("shift_jis");
+  assert.equal(staged.record.outcome, "passed", JSON.stringify(staged.record, null, 2));
+  assert.equal(retried.status, "done");
+  assert.equal(logs.length, 6);
+  for (const log of logs) {
+    assert.match(log, /ユーティーエフ\r?\n/);
+    assert.match(log, /スタック\r?\n/);
+    assert.equal(log.includes("\uFFFD"), false, log);
+  }
+});
+
+test("読み直す文字コードを渡さなければ、この OS の文字コードを使う（UTF-8 のロケールの Linux・macOS は読み直さない）（#315）", async () => {
+  const fallback = systemFallbackEncoding();
+  const { staged, logs } = await runWithEncoding();
+  assert.equal(staged.record.outcome, "passed", JSON.stringify(staged.record, null, 2));
+  // UTF-8 として読める行は、どの OS でもそのまま。読めない行は、この OS の文字コードで読む（null なら
+  // UTF-8 として読み、読めないところは置き換え文字になる。これまでと同じ）
+  const expected = new TextDecoder(fallback ?? "utf-8").decode(CP932_LINE);
+  for (const log of logs) {
+    assert.match(log, /ユーティーエフ\r?\n/);
+    assert.equal(log.includes(`${expected}\n`), true, `${fallback}: ${log}`);
+  }
+});
+
+test("読み直さない（null）なら、UTF-8 の行はそのまま、読めない行は置き換え文字になる（#315）", async () => {
+  const { logs } = await runWithEncoding(null);
+  for (const log of logs) {
+    assert.match(log, /ユーティーエフ\r?\n/);
+    assert.equal(log.includes("スタック"), false, log);
+    assert.equal(log.includes("\uFFFD"), true, log);
+  }
 });

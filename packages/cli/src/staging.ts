@@ -29,6 +29,7 @@ import {
 } from "./config.ts";
 import { type CommandExit, executeCommand } from "./gate.ts";
 import { HAR_EXTENSION, type HttpSummary, summarizeHar } from "./http-evidence.ts";
+import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { deniedCommandsIn } from "./production-commands.ts";
 import { createRedactor } from "./trace.ts";
 
@@ -145,6 +146,12 @@ export type StagingOptions = {
   readonly headCommit: string;
   /** Issue の時間の残り（ミリ秒）。呼ぶたびに今の残りを返す */
   readonly remainingMs: () => number;
+  /**
+   * 段のコマンドの出力のうち、UTF-8 として読めない行を読み直す文字コード（WHATWG Encoding の名前）。null なら
+   * 読み直さない。省略時はこの OS の文字コード（Windows は ANSI コードページ、Linux・macOS はロケール。
+   * output-encoding.ts の systemFallbackEncoding）。UTF-8 として読める行はどちらでもそのまま残す
+   */
+  readonly outputEncoding?: string | null;
   readonly now?: () => number;
 };
 
@@ -231,10 +238,19 @@ export function stagingName(runId: string): string {
   return `okloom-${id}`.slice(0, 40).replace(/-+$/, "");
 }
 
+/**
+ * 段のコマンドの出力を読み直す文字コード。Windows の Python などは OS の文字コード（日本語なら cp932）で書くので、
+ * 検証ゲートと同じく、UTF-8 として読めない行だけをこの OS の文字コードで読み直す（docs/decisions.md「#315」）
+ */
+function outputEncodingOf(options: { readonly outputEncoding?: string | null }): string | null {
+  return options.outputEncoding === undefined ? systemFallbackEncoding() : options.outputEncoding;
+}
+
 /** 段を 1 回動かす：字句の判定 → 認証情報 → 身元 → デプロイ → 確かめ → 片付け */
 export async function runStaging(options: StagingOptions): Promise<StagingResult> {
   const { settings, workDir, outDir, runnerEnv, name } = options;
   const now = options.now ?? Date.now;
+  const encoding = outputEncodingOf(options);
   const startedAtMs = now();
   const startedAt = new Date(startedAtMs).toISOString();
   const evidenceDir = join(outDir, STAGING_EVIDENCE_DIR);
@@ -310,7 +326,7 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
     }
     const begun = now();
     const log = "identity.log";
-    const exit = await captureStdout(settings.identity.command, workDir, env, limit.ms);
+    const exit = await captureStdout(settings.identity.command, workDir, env, limit.ms, encoding);
     writeFileSync(
       join(outDir, log),
       `${redact(exit.stderr)}\n（標準出力は照合にだけ使い、記録しません）\n`,
@@ -365,10 +381,18 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
       if (phase === "deploy") deployed = true;
       const log = `${phase}-${index + 1}.log`;
       const begun = now();
-      const exit = await executeCommand(command, workDir, env, limit.ms, join(outDir, log), null, {
-        sealedEnv: true,
-        redact,
-      });
+      const exit = await executeCommand(
+        command,
+        workDir,
+        env,
+        limit.ms,
+        join(outDir, log),
+        encoding,
+        {
+          sealedEnv: true,
+          redact,
+        },
+      );
       steps.push(stepOf(phase, command, exit, Math.max(0, now() - begun), log));
       if (exit.exitCode === 0 && !exit.timedOut && exit.spawnError === null) continue;
       if (exit.timedOut && limit.byBudget) {
@@ -383,7 +407,8 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
     }
   }
 
-  if (deployed) cleanup = await runCleanup(settings, workDir, env, outDir, redact, steps, now);
+  if (deployed)
+    cleanup = await runCleanup(settings, workDir, env, outDir, redact, steps, now, encoding);
   return finish(outcome, reason);
 }
 
@@ -407,6 +432,7 @@ async function runCleanup(
   redact: (text: string) => string,
   steps: StagingStep[],
   now: () => number,
+  encoding: string | null,
 ): Promise<StagingRecord["cleanup"]> {
   const limitMs = settings.cleanupTimeoutMinutes * 60_000;
   const begunAll = now();
@@ -419,7 +445,7 @@ async function runCleanup(
     }
     const log = `cleanup-${index + 1}.log`;
     const begun = now();
-    const exit = await executeCommand(command, workDir, env, left, join(outDir, log), null, {
+    const exit = await executeCommand(command, workDir, env, left, join(outDir, log), encoding, {
       sealedEnv: true,
       redact,
     });
@@ -475,6 +501,7 @@ function captureStdout(
   cwd: string,
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
+  encoding: string | null,
 ): Promise<CapturedExit> {
   return new Promise((resolvePromise) => {
     let stdout = "";
@@ -489,13 +516,13 @@ function captureStdout(
       detached: process.platform !== "win32",
       windowsHide: true,
     });
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
-      stdout += chunk;
+    const out = createOutputDecoder(encoding);
+    const err = createOutputDecoder(encoding);
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdout += out.write(chunk);
     });
-    child.stderr.on("data", (chunk: string) => {
-      stderr += chunk;
+    child.stderr.on("data", (chunk: Buffer) => {
+      stderr += err.write(chunk);
     });
     const timer = setTimeout(() => {
       timedOut = true;
@@ -506,6 +533,8 @@ function captureStdout(
     });
     child.on("close", (exitCode, signal) => {
       clearTimeout(timer);
+      stdout += out.end();
+      stderr += err.end();
       resolvePromise({ exitCode, signal, timedOut, spawnError, stdout, stderr });
     });
   });
@@ -635,6 +664,12 @@ export type StagingCleanupRetryOptions = {
   readonly runnerEnv: NodeJS.ProcessEnv;
   /** 一時環境の名前（run.json の staging.name） */
   readonly name: string;
+  /**
+   * 段のコマンドの出力のうち、UTF-8 として読めない行を読み直す文字コード（WHATWG Encoding の名前）。null なら
+   * 読み直さない。省略時はこの OS の文字コード（Windows は ANSI コードページ、Linux・macOS はロケール。
+   * output-encoding.ts の systemFallbackEncoding）。UTF-8 として読める行はどちらでもそのまま残す
+   */
+  readonly outputEncoding?: string | null;
   readonly now?: () => number;
 };
 
@@ -674,11 +709,13 @@ export async function retryStagingCleanup(
   mkdirSync(evidenceDir, { recursive: true });
   const env = stagingEnv(values, runnerEnv, name, evidenceDir);
   const redact = stagingRedactor(values, env);
+  const encoding = outputEncodingOf(options);
   const exit = await captureStdout(
     settings.identity.command,
     workDir,
     env,
     settings.cleanupTimeoutMinutes * 60_000,
+    encoding,
   );
   writeFileSync(
     join(outDir, "identity.log"),
@@ -693,7 +730,7 @@ export async function retryStagingCleanup(
     );
   }
   const steps: StagingStep[] = [];
-  const cleanup = await runCleanup(settings, workDir, env, outDir, redact, steps, now);
+  const cleanup = await runCleanup(settings, workDir, env, outDir, redact, steps, now, encoding);
   return cleanup.status === "done"
     ? { at, status: "done", failedCommands: [], reason: null, dir: options.dir }
     : {

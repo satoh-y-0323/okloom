@@ -2,14 +2,14 @@
 
 S3 に置かれた売上の CSV を日ごとに集計する、AWS Lambda の定期実行のジョブと HTTP のサービスです。Okloom の試行と評価に使う「利用者のアプリの代わり」で、Okloom 本体とは独立した Python のプロジェクトとして扱います。
 
-本物の AWS にはデプロイしません。手元と CI では、AWS のエミュレーター [moto](https://github.com/getmoto/moto) のサーバーを起動して E2E を動かします。Docker は要らず、Windows・Linux・macOS のどれでも動きます。
+手元と CI では、AWS のエミュレーター [moto](https://github.com/getmoto/moto) のサーバーを起動して E2E を動かします。Docker は要らず、Windows・Linux・macOS のどれでも動きます。本物の AWS に触れるのは、Okloom のステージングへのデプロイの段（下の「ステージング」）を人が明示して動かすときだけです。
 
 ## 必要なもの
 
 - [uv](https://docs.astral.sh/uv/) 0.13.13 以上
 - Python 3.14.11 以上（`.python-version` に書いてある版。`uv python install 3.14.11` で入れる）
 
-AWS のアカウントと認証情報は要りません。
+check と E2E には、AWS のアカウントと認証情報は要りません。
 
 ## 仕組み
 
@@ -21,7 +21,7 @@ AWS のアカウントと認証情報は要りません。
 - ジョブは同じ日をもう一度集計すると、その日の行をまるごと置き換える（冪等。入力から消えた店舗の行も消す）
 - CSV に誤りがあれば、何も書かずに失敗する。直してから再実行すれば集計できる
 - サービスは、日付の形の誤りを 400、集計のない日・知らないパスを 404、GET 以外を 405 で返す。エラーは `{"error": {"code", "message"}}` の形
-- 配置の定義は AWS SAM の `template.yaml`（記録として置く。デプロイはしない）
+- 配置の定義は AWS SAM の `template.yaml`。ステージングの一時環境では、引数 `ScheduleState=DISABLED` で毎日のスケジュールを止める（既定は動かす）
 
 ## 手動で起動する
 
@@ -74,10 +74,35 @@ check は lint・フォーマットの確認・型チェック・単体テスト
 | `src/dailysales/service.py` | 集計のサービスの handler |
 | `src/dailysales/invoke.py` | 手元での手動起動（イベントを組み立てて handler を呼ぶ） |
 | `src/dailysales/settings.py` | 環境変数から読む設定 |
-| `template.yaml` | AWS SAM の配置の定義（デプロイはしない） |
+| `template.yaml` | AWS SAM の配置の定義（ステージングの一時環境のスタックにだけデプロイする） |
+| `staging/staging_aws.py` | Okloom のステージングの段で動かす、一時環境の身元の確かめ・デプロイ・起動の確かめ・片付け・残りの確かめ |
+| `staging/iam-policy.json` | ステージングのデプロイ用の IAM ユーザーに付ける方針（管理ポリシー `okloom-staging-deploy` として作る） |
+| `staging/boundary-policy.json` | デプロイで作るロールに必ず付ける権限の境界の方針 |
 | `tests/unit/` | 単体テスト |
 | `tests/e2e/` | E2E（エミュレーター） |
 | `.okloom/config.json` | Okloom が読む設定。E2E の証拠は `e2e-results/`（git の対象外） |
+
+## ステージング（本物の AWS の一時環境）
+
+`.okloom/config.json` の `staging` は、Okloom のステージングへのデプロイの段（使い方ガイドの 3.8）の例です。検証と評価役に合格した変更を、実行ごとの一時環境（名前は Okloom が渡す `OKLOOM_STAGING_NAME`）にデプロイして起動を確かめ、成否にかかわらず消します。決めたことは `docs/decisions.md` の「#315」にあります。
+
+| 段 | コマンド | すること |
+|---|---|---|
+| 身元 | `uv run python staging/staging_aws.py identity` | アカウント ID を出す。Okloom が `staging.identity.expect` と照らし合わせ、合わなければデプロイしない（出力は実行記録にも PR にも書かない） |
+| デプロイ | `… deploy` | コードの置き場所のバケット（`<名前>-code-<8 文字>`）を作って zip を置き、`template.yaml` をスタック `<名前>` として作る（SAM の変換は CloudFormation の側でする。毎日のスケジュールは止め、ロールに権限の境界 `okloom-staging-boundary` を付ける） |
+| 確かめ | `… verify` | 売上の CSV を 2 つ置いてジョブを起動し、サービスの関数 URL に署名したリクエストを 3 つ送る（200・400・404）。ジョブの戻り値と 200 の応答は、期待する項目が期待どおりの値かだけを確かめ、機能を足して項目が増えても落とさない（店舗の並びと数・金額と件数は確かめる）。結果を `OKLOOM_STAGING_EVIDENCE` に `verify.json` と `service.har` で書く（URL は記録に残さない） |
+| 片付け | `… cleanup` | 売上のバケットを空にしてスタックを消し、Lambda のロググループと置き場所のバケットを消す。最後に残りを数え、残っていれば落ちる。2 回動かしても、何もなくても通る |
+| リージョンの確かめ | `… regions [--region <リージョン>]` | `OKLOOM_STAGING_AWS_REGION` のリージョンと候補（us-east-1・us-west-2・ap-northeast-1・ap-southeast-2）で、ロググループの一覧を 1 件だけ読み、「使える」「AWS の方針で拒まれた」「デプロイ用の方針で拒まれた」を出す。資源は作らない。渡したリージョンが使えなければ落ちる。段のコマンドではなく、人が通し試験の最初に動かす |
+| 残りの確かめ | `… remaining --name <名前> [--tagged]` | スタック・名前で始まるバケット・ロググループ（`--tagged` でタグ `okloom-staging=<名前>` の付いた資源も）を数える。人が後から確かめる用 |
+
+- 認証情報は、ステージングだけのアカウントの、`staging/iam-policy.json` を管理ポリシー `okloom-staging-deploy` として作って付けた IAM ユーザーのアクセスキーにする（インラインポリシーは空白を除いて 2048 文字までで収まらないので、上限 6144 文字の管理ポリシーにする。単体テストが上限に収まることを確かめる）。このユーザーは、権限の境界（`staging/boundary-policy.json` を管理の方針 `okloom-staging-boundary` として作ったもの）を付けたロールしか作れず、境界を外せない。このユーザーは方針の版を作れない（`KeepBoundary` の拒否は資源を問わないので、`okloom-staging-deploy` 自身も書き換えられない。方針を直すのは、アカウントの管理者の側で行う）。ロールが持てる権限は、境界の中（ロググループへの書き込みと、`okloom-` で始まる S3・DynamoDB・Lambda の呼び出し）に限られる。関数 URL は認証あり（`AWS_IAM`）だけにし、Lambda の資源の方針（`AddPermission`）は拒む。ランナーの環境に別名（`OKLOOM_STAGING_AWS_ACCESS_KEY_ID`・`OKLOOM_STAGING_AWS_SECRET_ACCESS_KEY`・`OKLOOM_STAGING_AWS_REGION`）で置き、Okloom が段のコマンドにだけ `AWS_ACCESS_KEY_ID` などの名前で渡す
+- `staging.identity.expect` の `000000000000` は仮の値。ステージングのアカウントの ID に書き換えるのは、非公開のリポジトリの設定だけにする（公開のリポジトリにアカウント ID を書かない）
+- 人が自分の窓で手で動かす（`regions`・`remaining`）ときは、スクリプトが窓の別名を読んで本来の名前に写し、ほかの認証情報（`AWS_SESSION_TOKEN`・`AWS_PROFILE` など）と接続先（`AWS_ENDPOINT_URL`）を外す。窓に本物の `AWS_*` があっても別名が使われる。別名が一部だけなら落ちる。Okloom の段の中では別名は渡らないので、Okloom が写した本来の名前を使う
+- リージョンは設定にもスクリプトにも書かず、`OKLOOM_STAGING_AWS_REGION` で渡す。AWS の新しい形のアカウント（プロジェクト）はリージョンが決まっているので、AWS Settings で確かめた値を入れ、`regions` で使えることを確かめる
+- 出力にはアカウント ID・URL・ARN を出さない（実行記録に残るため。失敗の理由の中の ARN とアカウント ID も伏せる）
+- 費用はステージングのアカウントの予算のアラート（月 5 ドル）で見張る。1 回の一時環境は 1 セント未満の見込み
+- `staging/` は保護されたパス（`protectedPaths`）。このスクリプトはステージングの認証情報で動くので、作業役には書き換えさせない。`template.yaml` は機能の追加で変わるので作業役が直せる。境界のないロールや境界を超える権限を書いても、デプロイが拒まれて落ちる
+- CI では動かさない。本物での確かめは `docs/trials/staging-315.md` の手順で人が手元で動かす
 
 ## 機能を足す候補（backlog）
 
