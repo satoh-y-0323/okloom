@@ -345,6 +345,122 @@ test("PowerShell での書き換えを止める", () => {
   }
 });
 
+// ---------------------------------------------------------------------------------------------
+// 展開できない部分のせいで当たった書き込み先（#322）
+
+const UNEXPANDABLE_LINE =
+  "→ 書き込み先に展開できない部分（変数・コマンドの置き換えなど）を含むので、保護されたパスに当たらないと確かめられません";
+
+test("展開できない書き込み先は、保護されたパスの名前ではなく「書き込み先を決められない」と示し、記録に印を残す", () => {
+  const repo = makeRepo();
+  const cases: [string, string, string, string, string][] = [
+    // [ツール, コマンド, 実行 ID, 書き込み先の表示, どこで見つけたか]
+    ["Bash", "for f in src/a.ts src/b.ts; do sed -i 's/x/y/' $f; done", "run-u-sed", "…", "sed -i"],
+    [
+      "Bash",
+      "echo x > $UNSET_OKLOOM_TEST_VAR/t.json",
+      "run-u-redirect",
+      "…/t.json",
+      "リダイレクト（>）",
+    ],
+    ["PowerShell", "Set-Content -Path $path -Value x", "run-u-ps", "…", "set-content"],
+  ];
+  for (const [tool, command, runId, path, source] of cases) {
+    const reason = denied(decide(repo, tool, { command }, { env: { OKLOOM_RUN_ID: runId } }));
+    assert.ok(reason !== undefined, `止めていない: ${command}`);
+    assert.match(reason, /^Okloom：書き込み先を決められないので止めました。$/m, command);
+    assert.ok(reason.includes(`- \`${path}\`（${source}）${UNEXPANDABLE_LINE}`), reason);
+    assert.doesNotMatch(reason, /保護されたパスを書き換えようとした/, command);
+    assert.doesNotMatch(reason, /protectedPaths|`\.okloom\/`|`e2e\/`/, command);
+    const lines = records(repo, runId);
+    assert.equal(lines.length, 1, command);
+    assert.equal(lines[0]?.decision, "deny");
+    assert.deepEqual(lines[0]?.hits, [
+      {
+        path,
+        source,
+        protectedBy: "書き込み先を決められない（展開できない部分を含む）",
+        unexpandable: true,
+      },
+    ]);
+  }
+});
+
+test("展開できない部分の前のそのままの部分で保護されたパスに入るなら、いまと同じ文でその場所を示す", () => {
+  const repo = makeRepo();
+  const reason = denied(
+    decide(
+      repo,
+      "Bash",
+      { command: "echo x > .okloom/$f" },
+      { env: { OKLOOM_RUN_ID: "run-u-in" } },
+    ),
+  );
+  assert.ok(reason !== undefined);
+  assert.ok(
+    reason.includes(
+      "- `.okloom/…`（リダイレクト（>））→ 保護されたパス（.okloom/config.json の protectedPaths と常に保護するパス）の `.okloom/`",
+    ),
+    reason,
+  );
+  assert.doesNotMatch(reason, /書き込み先を決められない/);
+  assert.equal(records(repo, "run-u-in")[0]?.hits[0]?.unexpandable, undefined);
+});
+
+test("展開できる書き込み先の理由の文は変わらない。両方あれば節を並べる", () => {
+  const repo = makeRepo();
+  const reason = denied(
+    decide(
+      repo,
+      "Bash",
+      { command: "echo x > .okloom/config.json" },
+      { env: { OKLOOM_RUN_ID: "run-u-plain" } },
+    ),
+  );
+  assert.equal(
+    reason,
+    [
+      "Okloom：保護されたパスを書き換えようとしたので止めました。",
+      "- `.okloom/config.json`（リダイレクト（>））→ 保護されたパス（.okloom/config.json の protectedPaths と常に保護するパス）の `.okloom/`",
+      "",
+      "保護されたパスは、仕様のテスト・チェックの設定・CI・hook・実行の記録で、作業役は変えられません。チェックやテストを緩めるのではなく、コードを直して完了条件を満たしてください。展開できない変数やワイルドカードを書き込み先に使ったために止まった場合は、書き込み先をそのままのパスで書いてください。保護されたパスを変えないと満たせないと判断したら、変えずに、その理由を最後の応答に書いてください。検証ゲートも、保護されたパスの差分を不合格にします。",
+    ].join("\n"),
+  );
+  assert.deepEqual(records(repo, "run-u-plain")[0]?.hits, [
+    {
+      path: ".okloom/config.json",
+      source: "リダイレクト（>）",
+      protectedBy:
+        "保護されたパス（.okloom/config.json の protectedPaths と常に保護するパス）の `.okloom/`",
+    },
+  ]);
+  const both = denied(
+    decide(
+      repo,
+      "Bash",
+      { command: "echo x > package.json; echo y > $f" },
+      { env: { OKLOOM_RUN_ID: "run-u-both" } },
+    ),
+  );
+  assert.ok(both !== undefined);
+  const protectedAt = both.indexOf("Okloom：保護されたパスを書き換えようとしたので止めました。");
+  const unexpandableAt = both.indexOf("Okloom：書き込み先を決められないので止めました。");
+  assert.ok(protectedAt !== -1 && unexpandableAt > protectedAt, both);
+  assert.ok(both.includes("- `package.json`（リダイレクト（>））→ 保護されたパス"), both);
+  assert.ok(both.includes(`- \`…\`（リダイレクト（>））${UNEXPANDABLE_LINE}`), both);
+  assert.deepEqual(
+    records(repo, "run-u-both")[0]?.hits.map((hit) => hit.unexpandable ?? false),
+    [false, true],
+  );
+});
+
+test("ワイルドカードで止めたときは、いままでどおり当たった保護されたパスを示す（#322）", () => {
+  const reason = denied(decide(fixture, "Bash", { command: "rm e2e/*" }));
+  assert.ok(reason !== undefined);
+  assert.ok(reason.includes("- `e2e/*`（rm）→ 保護されたパス"), reason);
+  assert.doesNotMatch(reason, /書き込み先を決められない/);
+});
+
 test("同じ呼び出しの mktemp の結果の下への書き込みは止めない（M3 #106）", () => {
   const outside = slash(tempDir("okloom-tmp-"));
   const commands = [
