@@ -61,11 +61,12 @@ jobs:
           node scripts/ci-jobs.ts "$EVENT" < "$RUNNER_TEMP/changed-files.txt"
 
   check:
-    name: check (${{ matrix.os }}, Node ${{ matrix.node }}${{ matrix.shard && format(', {0}', matrix.shard) || '' }})
+    name: check (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    # 止まったテストは、テスト 1 件の上限（180 秒）と同期の起動の上限（120 秒）で見分けて落とす。
-    # ジョブの上限は、それでも抜けられないときの安全の上限（docs/decisions.md「M7 #242」「#317」）
-    timeout-minutes: 15
+    # 止まったかは、テストの進みで見分けて落とす（テスト 1 件の上限 180 秒・同期の起動の上限 120 秒・
+    # 結果を出さずに終わったファイルの記録）。ジョブの上限は、それでも抜けられないときの安全の上限としてだけ使い、
+    # 通るのにかかる時間（Windows は 8〜15 分）で合否が決まらないよう大きくとる（docs/decisions.md「M7 #242」「#317」）
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -73,15 +74,9 @@ jobs:
         # 最低版の各系列と、開発で使う v26 系の最新（docs/decisions.md「Node.js のバージョン」）
         node: ["22.24.0", "24.24.0", "26.x"]
         include:
-          # Windows は開発で使う版だけで回す（理由は docs/decisions.md「M0 #6 CI」）。
-          # テスト 1 件ごとに Ubuntu・macOS の約 2 倍かかり、1 つのジョブではジョブの上限に届くので、
-          # テストのファイルを 2 つのジョブに分ける（TEST_SHARD。scripts/run-tests.ts。docs/decisions.md「#317」）
+          # Windows は開発で使う版だけで回す（理由は docs/decisions.md「M0 #6 CI」）
           - os: windows-latest
             node: "26.x"
-            shard: "1/2"
-          - os: windows-latest
-            node: "26.x"
-            shard: "2/2"
           # macOS も開発で使う版だけで回す（理由は docs/decisions.md「2026-12-12 CI に macOS」）
           - os: macos-latest
             node: "26.x"
@@ -95,8 +90,6 @@ jobs:
           check-latest: true
       - run: npm ci
       - run: npm run check
-        env:
-          TEST_SHARD: ${{ matrix.shard }}
 
   # サンプルアプリは独立したプロジェクトなので、ルートとは別のジョブにする。
   # 組み合わせは Ubuntu と開発で使う版の 1 つずつ（理由は docs/decisions.md「M0 #6 CI」）
