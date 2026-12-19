@@ -241,6 +241,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Spotlight の索引を止める。CPU 3 個の macOS のランナーでは、入れた道具とビルドの出力の索引づけが CPU を使い、
+      # 混んだランナーでシミュレーターのシェーダーのコンパイラーが 2 分以上起動しないことがあった（ルートの
+      # docs/decisions.md「M7 #262」）
+      - name: stop Spotlight indexing (iOS)
+        if: matrix.platform == 'ios'
+        run: sudo mdutil -a -i off
       # Android のエミュレーターは /dev/kvm に書ける必要がある
       - name: enable KVM (Linux)
         if: runner.os == 'Linux'

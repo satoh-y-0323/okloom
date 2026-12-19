@@ -74,12 +74,13 @@ E2E のビルドは、アプリの同期の上限（`SYNC_TIMEOUT_SECONDS`、既
 | `e2e-results/android/device.log` | エミュレーターの起動の出力とカーネルの出力（`-show-kernel`） |
 | `e2e-results/android/logcat.txt` | 起動から止めるまでの端末のログ（重さはすべて）。エミュレーターが adb を通さずに書くので、adb のつながりが切れても残る。adb で端末のログを流すと起動しきった直後に adb のつながりが切れることがあるので、adb では流さない（ルートの `docs/decisions.md`「M7 #259」） |
 | `e2e-results/android/host-load.txt` | 手元の機械の負荷を 1 秒ごと（Linux は `vmstat -t`。CPU の列は `us sy id wa st gu` で、最後の `gu` は仮想機械（エミュレーター）の実行に使った割合。macOS は `vm_stat`） |
-| `e2e-results/ios/host-load.txt` | 手元の機械（macOS）の負荷を 2 秒ごと（`top -l 0 -s 2`。CPU・メモリと、CPU を多く使うプロセス 10 個）。シミュレーターを作る前から止めるまで |
-| `e2e-results/ios/host-log.txt` | 手元の macOS のログのうち、シミュレーターの描画を受け持つ `SimMetalHost`・CoreSimulator・プロセスの起動（`launchd`）・コード署名の確かめ・クラッシュの記録・カーネル（通信の行を除く）のもの（`log stream`）。シミュレーターの中のログは Maestro の記録（`maestro/` の `logs/`）にある。CI でシミュレーターの部品が数十秒〜数分止まり E2E が落ちたことがあり、その間に手元で何が起きていたかを次に落ちたときに決めるため（ルートの `docs/decisions.md`「M7 #262」） |
+| `e2e-results/ios/host-load.txt` | 手元の機械（macOS）の負荷を 10 秒ごと（`top -l 0 -s 10`。CPU・メモリと、CPU を多く使うプロセス 10 個）。シミュレーターを作る前から止めるまで |
+| `e2e-results/ios/host-log.txt` | 手元の macOS のログのうち、シミュレーターの描画を受け持つ `SimMetalHost`・CoreSimulator・プロセスの起動（`launchd`）・コード署名の確かめ・クラッシュの記録・カーネル（通信の行を除く）のもの。落ちたときだけ、シミュレーターを作ってからの分を保存されたログから読み出す（`log show`。流し続けるとログを配る処理が CPU を使い続けるため）。シミュレーターの中のログは Maestro の記録（`maestro/` の `logs/`）にある。CI でシミュレーターの部品が数十秒〜数分止まり E2E が落ちたことがあり、その間に手元で何が起きていたかを次に落ちたときに決めるため（ルートの `docs/decisions.md`「M7 #262」） |
 | `e2e-results/android/device-stderr.log` | エミュレーターの標準エラー |
 | `e2e-results/<OS>/maestro-output.txt` | Maestro の出力 |
+| `e2e-results/ios/apsd.txt` | シミュレーターの中のプッシュの部品（apsd）を止めた結果（`launchctl` の出力と、止まったか）。CI の macOS のランナーでは、apsd が Apple のプッシュのサーバーにつないでは切られるのを繰り返してランナーを混ませていたので、起動しきった後に止める。フローは端末の中だけの通知を使い、apsd は要らない（ルートの `docs/decisions.md`「M7 #262」） |
 | `e2e-results/android/diagnosis.txt` | 落ちたときだけ。エミュレーターのプロセスが動いていたか・`adb devices -l`・各ログの末尾（同じ内容を標準エラーにも出す） |
-| `e2e-results/ios/diagnosis.txt` | 落ちたときだけ。アプリの起動ごとに Metal のシェーダーのコンパイラー（`MTLCompilerService`）が応じるまでの遅れ・Maestro のドライバー（XCTest）が最初の要求に応えた時間と、ドライバーが止まったか・手元の機械の負荷とシミュレーターの部品のプロセス・上の 2 つの記録の末尾（同じ内容を標準エラーにも出す。読み方は `e2e/ios_diagnosis.dart`） |
+| `e2e-results/ios/diagnosis.txt` | 落ちたときだけ。アプリの起動ごとに Metal のシェーダーのコンパイラー（`MTLCompilerService`）が応じるまでの遅れ（アプリはコンパイラーに何本かつなぐので、いちばん待ったもの）・Maestro のドライバー（XCTest）が最初の要求に応えた時間と、ドライバーが止まったか・手元の機械の負荷とシミュレーターの部品のプロセス・上の 2 つの記録の末尾（同じ内容を標準エラーにも出す。読み方は `e2e/ios_diagnosis.dart`） |
 | `e2e-results/<OS>/driver-startup-timeout.txt` | Maestro のドライバーの準備が上限（`MAESTRO_DRIVER_STARTUP_TIMEOUT`、既定 600000 ミリ秒）に当たって止まったときだけ。上限と経った時間 |
 
 環境変数 `OKLOOM_MOBILE_E2E_KEEP` にディレクトリを渡すと、終わったときに証拠と adb のサーバーのログを、その下の 1 回ごとのディレクトリ（`<OS>-<時刻>-<プロセス ID>-<pass か fail>`）に写します。一時的な場所で動かす検証ゲートと init の E2E の記録を CI に残すためのものです（ルートの `docs/decisions.md`「M7 #259」）。

@@ -12,9 +12,11 @@
 //   logcat.txt          起動から止めるまでの端末のログ（Android。エミュレーターが adb を通さずに書くので、
 //                       adb のつながりが切れても残る。カーネルの出力は device.log に出る）
 //   host-load.txt       手元の機械の負荷（Android は 1 秒ごと。Linux は vmstat、macOS は vm_stat。
-//                       iOS は 2 秒ごとの top。CPU・メモリと CPU を多く使うプロセス）
+//                       iOS は 10 秒ごとの top。CPU・メモリと CPU を多く使うプロセス）
 //   host-log.txt        手元の macOS のログのうち、シミュレーターの描画（SimMetalHost）・プロセスの起動と
-//                       コード署名の確かめ・カーネルのもの（iOS。ルートの docs/decisions.md「M7 #262」）
+//                       コード署名の確かめ・カーネルのもの（iOS。落ちたときだけ、シミュレーターを作ってから
+//                       の分を読み出す。ルートの docs/decisions.md「M7 #262」）
+//   apsd.txt            シミュレーターの中のプッシュの部品（apsd）を止めた結果（iOS）
 //   diagnosis.txt       落ちたときの端末の状態（Android はプロセス・adb の見え方・各ログの末尾。iOS は起動ごとの
 //                       シェーダーのコンパイラーの遅れ・Maestro のドライバーの応答と止まったか・手元の機械の
 //                       状態・各ログの末尾）。同じ内容を標準エラーにも出す（一時的な場所で動かす検証ゲートの
@@ -402,6 +404,9 @@ class IosDevice implements Device {
   String? _udid;
   final _recorders = <Recorder>[];
 
+  /// 記録を始めた時刻。落ちたときに手元の macOS のログをここから読み出す
+  DateTime? _started;
+
   /// 手元の macOS のログのうち、残すもの。シミュレーターの中のプロセスのログは Maestro の記録（maestro/ の
   /// logs/）に残るので除き、描画を受け持つ SimMetalHost・CoreSimulator・プロセスの起動（launchd）・コード署名の
   /// 確かめ（taskgated・amfid・syspolicyd）・クラッシュの記録・カーネル（通信の行を除く）を残す。
@@ -414,6 +419,7 @@ class IosDevice implements Device {
 
   @override
   Future<void> diagnose() async {
+    await _saveHostLog();
     final text = StringBuffer()
       ..writeln('--- 落ちたときの端末と手元の機械の状態（${_udid ?? 'シミュレーターなし'}）---')
       ..write(await summarizeIosRun(Directory('${results.path}/maestro')))
@@ -448,52 +454,70 @@ class IosDevice implements Device {
     stderr.write(text);
   }
 
+  /// 手元の macOS のログのうち残すもの（[hostLogPredicate]）を、記録を始めた時刻から読み出して
+  /// host-log.txt に書く。流し続ける（log stream）と、ログを配る処理が CPU を使い続けるので、落ちたときだけ
+  /// 保存されたログから読む（ルートの docs/decisions.md「M7 #262」）
+  Future<void> _saveHostLog() async {
+    final started = _started;
+    if (!Platform.isMacOS || started == null) return;
+    final file = File('${results.path}/host-log.txt');
+    final args = [
+      'show',
+      '--style',
+      'compact',
+      '--start',
+      _logTime(started),
+      '--predicate',
+      hostLogPredicate,
+    ];
+    const encoding = Utf8Codec(allowMalformed: true);
+    try {
+      final result = await Process.run(
+        '/usr/bin/log',
+        args,
+        stdoutEncoding: encoding,
+      );
+      file.writeAsStringSync('${result.stdout}${result.stderr}');
+    } on ProcessException catch (error) {
+      file.writeAsStringSync('（log を動かせません: ${error.message}）\n');
+    }
+  }
+
+  /// `log show --start` の時刻（手元の時間帯の `YYYY-MM-DD HH:MM:SS`）
+  static String _logTime(DateTime time) {
+    final local = time.toLocal();
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${local.year}-${two(local.month)}-${two(local.day)} '
+        '${two(local.hour)}:${two(local.minute)}:${two(local.second)}';
+  }
+
   @override
   String get id => _udid!;
 
   @override
   Future<void> start() async {
-    // 手元の機械の負荷と macOS のログを、シミュレーターを起動する前から止めるまで書き続ける
-    // （ルートの docs/decisions.md「M7 #262」）
-    for (final (command, name) in [
-      (
-        Platform.isMacOS
-            ? [
-                'top',
-                '-l',
-                '0',
-                '-s',
-                '2',
-                '-n',
-                '10',
-                '-o',
-                'cpu',
-                '-stats',
-                'pid,command,cpu,state,time',
-              ]
-            : null,
-        'host-load.txt',
-      ),
-      (
-        Platform.isMacOS
-            ? [
-                '/usr/bin/log',
-                'stream',
-                '--style',
-                'compact',
-                '--predicate',
-                hostLogPredicate,
-              ]
-            : null,
-        'host-log.txt',
-      ),
-    ]) {
-      final recorder = await Recorder.start(
-        command,
-        File('${results.path}/$name'),
-      );
-      if (recorder != null) _recorders.add(recorder);
-    }
+    // 手元の機械の負荷を、シミュレーターを起動する前から止めるまで 10 秒ごとに書き続ける。手元の macOS の
+    // ログは、落ちたときだけ、この時刻から読み出す（ルートの docs/decisions.md「M7 #262」）
+    _started = DateTime.now();
+    final recorder = await Recorder.start(
+      Platform.isMacOS
+          ? [
+              'top',
+              '-l',
+              '0',
+              '-s',
+              '10',
+              '-n',
+              '10',
+              '-o',
+              'cpu',
+              '-stats',
+              'pid,command,cpu,state,time',
+            ]
+          : null,
+      File('${results.path}/host-load.txt'),
+    );
+    if (recorder != null) _recorders.add(recorder);
     final (runtime, deviceType) = await _pickDevice();
     final udid = (await capture('xcrun', [
       'simctl',
@@ -516,7 +540,12 @@ class IosDevice implements Device {
     }
     stdout.writeln('シミュレーター $udid（$deviceType・$runtime）を作りました。起動しきるのを待ちます');
     await _boot(udid);
-    if (await _hasLocale(udid)) return;
+    if (!await _hasLocale(udid)) await _resetLocale(udid);
+    await _stopPush(udid);
+  }
+
+  /// 端末の中で言語と地域を書き直して起動し直す
+  Future<void> _resetLocale(String udid) async {
     stdout.writeln('端末の言語が en_US になっていないので、書き直して起動し直します');
     for (final args in _localeSettings) {
       await capture('xcrun', [
@@ -534,6 +563,46 @@ class IosDevice implements Device {
     if (!await _hasLocale(udid)) {
       throw E2eFailure('シミュレーターの言語を en_US にできませんでした');
     }
+  }
+
+  /// シミュレーターの中のプッシュの部品（apsd）を止める。CI の macOS のランナー（仮想機械）では端末の身元が
+  /// 取れず、apsd は Apple のプッシュのサーバーに 1 秒に何回もつないでは切られるのをジョブの間ずっと繰り返し、
+  /// TLS の握手と大量のログ（それを配る diagnosticd と Maestro の log stream）で、CPU 3 個のランナーを混ませて
+  /// いた。混んだランナーでは、シェーダーのコンパイラーのプロセスが 2 分以上起動しない（ルートの
+  /// docs/decisions.md「M7 #262」）。フローは端末の中だけの通知を使い、apsd は要らない。止められなくても
+  /// E2E は続け、結果を apsd.txt と標準出力に残す
+  Future<void> _stopPush(String udid) async {
+    const label = 'com.apple.apsd';
+    final text = StringBuffer();
+    for (final args in [
+      ['disable', 'system/$label'],
+      ['bootout', 'system/$label'],
+      ['list'],
+    ]) {
+      final result = await Process.run('xcrun', [
+        'simctl',
+        'spawn',
+        udid,
+        'launchctl',
+        ...args,
+      ]);
+      // 一覧は apsd の行（PID・終わり方・名前。動いていなければ PID は -）だけを残す
+      final lines = const LineSplitter().convert(
+        '${result.stdout}${result.stderr}',
+      );
+      final out = args.first == 'list'
+          ? lines.where((line) => line.endsWith(label))
+          : lines;
+      text.writeln('\$ launchctl ${args.join(' ')}（終了コード ${result.exitCode}）');
+      for (final line in out) {
+        text.writeln(line);
+      }
+    }
+    final listed = text.toString().split('launchctl list').last;
+    final running = RegExp(r'^\d+\s', multiLine: true).hasMatch(listed);
+    text.writeln(running ? 'apsd は動いたままです' : 'apsd は動いていません（止めました）');
+    File('${results.path}/apsd.txt').writeAsStringSync('$text');
+    stdout.write(text);
   }
 
   static const _localeSettings = [
