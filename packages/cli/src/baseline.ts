@@ -1027,13 +1027,51 @@ function header(value: string | string[] | undefined): string | null {
 /** 動いているサーバー。stop で子孫ごと止める */
 export type Server = { readonly port: number; readonly stop: () => Promise<void> };
 
-/** Web のサーバーを空いているポートで起動し、`/` が何か応答するまで待つ */
+/** Web のサーバーを起動する回数の上限（選んだポートを取られたときだけ選び直す。#326） */
+export const SERVER_START_ATTEMPTS = 3;
+
+/** サーバーの出力のうち、listen するポートがもう使われていたことを示すもの（Node・Python・Go など） */
+const ADDRESS_IN_USE = /EADDRINUSE|address already in use/i;
+
+/**
+ * Web のサーバーを空いているポートで起動し、`/` が何か応答するまで待つ。
+ * ポートを選んでから listen するまでにほかのプロセスに取られ、サーバーが応答する前に終わって出力が
+ * それを示せば、ポートを選び直して起動し直す（合わせて {@link SERVER_START_ATTEMPTS} 回まで）。
+ * `pickPort` はテストでポートの選び方を差し替える口
+ */
 export async function startServer(
   target: WebTarget,
   projectAbs: string,
   env: NodeJS.ProcessEnv = caseEnv(),
+  pickPort: () => Promise<number> = freePort,
 ): Promise<Result<Server>> {
-  const port = await freePort();
+  let taken: { port: number; tail: string } | null = null;
+  for (let attempt = 1; attempt <= SERVER_START_ATTEMPTS; attempt++) {
+    const started = await startServerOnce(target, projectAbs, env, await pickPort());
+    if (started.kind === "ok") return { ok: true, value: started.server };
+    if (started.kind === "failed") return { ok: false, reason: started.reason };
+    taken = { port: started.port, tail: started.tail };
+  }
+  const last = taken as { port: number; tail: string };
+  return {
+    ok: false,
+    reason:
+      `サーバー（${target.start}）が ${target.portEnv}=${last.port} で listen できなかった` +
+      `（ほかのプロセスにポートを取られた・EADDRINUSE）。${SERVER_START_ATTEMPTS} 回ポートを選び直しても取られた:\n${last.tail}`,
+  };
+}
+
+type StartOnce =
+  | { readonly kind: "ok"; readonly server: Server }
+  | { readonly kind: "port_taken"; readonly port: number; readonly tail: string }
+  | { readonly kind: "failed"; readonly reason: string };
+
+async function startServerOnce(
+  target: WebTarget,
+  projectAbs: string,
+  env: NodeJS.ProcessEnv,
+  port: number,
+): Promise<StartOnce> {
   const { child, done } = spawnShell(target.start, projectAbs, {
     ...env,
     [target.portEnv]: String(port),
@@ -1054,21 +1092,22 @@ export async function startServer(
     if (exited !== null) {
       const e = exited as { code: number | null; out: Buffer; err: Buffer };
       const tail = decode(Buffer.concat([e.out, e.err])).slice(-2000);
+      if (ADDRESS_IN_USE.test(tail)) return { kind: "port_taken", port, tail };
       return {
-        ok: false,
+        kind: "failed",
         reason: `サーバー（${target.start}）が応答する前に終わった（終了コード ${e.code}）:\n${tail}`,
       };
     }
     try {
       await httpRequest(port, { method: "GET", path: "/" }, 2_000);
-      return { ok: true, value: { port, stop } };
+      return { kind: "ok", server: { port, stop } };
     } catch {
       await new Promise((r) => setTimeout(r, 200));
     }
   }
   await stop();
   return {
-    ok: false,
+    kind: "failed",
     reason: `サーバー（${target.start}）が ${SERVER_START_TIMEOUT_MS / 1000} 秒のうちに ${target.portEnv}=${port} で応答しない`,
   };
 }

@@ -8,6 +8,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer, type Server as NetServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -23,6 +24,7 @@ import {
   discoverCases,
   expandCases,
   FORM_VALUE,
+  freePort,
   helpChoices,
   helpOutputOption,
   NOT_FOUND_PATH,
@@ -35,7 +37,9 @@ import {
   recordCases,
   rerecordCases,
   runCliCase,
+  SERVER_START_ATTEMPTS,
   splitWords,
+  startServer,
   verifyBaseline,
   type WebTarget,
 } from "./baseline.ts";
@@ -617,6 +621,73 @@ describe("Web のサーバーを動かして記録し、照らし合わせる", 
     );
     assert.equal(result.ok, false);
     assert.match(result.ok ? "" : result.reason, /応答する前に終わった（終了コード 3）/);
+  });
+
+  // ポートを選んでから listen するまでに、ほかのプロセスに取られた場面（#326）。
+  // テストが先に listen して塞いだポートを選ばせ、サーバーが EADDRINUSE で終わるようにする
+  // 起動を待つ間のリクエストは塞いだ側に届くので、閉じるときにつながりごと切る
+  const connections = new Map<NetServer, Set<Socket>>();
+  async function occupiedPort(): Promise<{ port: number; blocker: NetServer }> {
+    const blocker = createServer();
+    const sockets = new Set<Socket>();
+    connections.set(blocker, sockets);
+    blocker.on("connection", (socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+    });
+    await new Promise<void>((resolveListen, reject) => {
+      blocker.once("error", reject);
+      blocker.listen(0, () => resolveListen());
+    });
+    const address = blocker.address();
+    assert.ok(typeof address === "object" && address !== null);
+    return { port: address.port, blocker };
+  }
+  const closeServer = (server: NetServer): Promise<void> =>
+    new Promise((resolveClose) => {
+      server.close(() => resolveClose());
+      for (const socket of connections.get(server) ?? []) socket.destroy();
+    });
+
+  test("選んだポートを取られたら、ポートを選び直して起動し直す", async () => {
+    const { port: blocked, blocker } = await occupiedPort();
+    try {
+      const picked: number[] = [];
+      const server = await startServer(target, dir, undefined, async () => {
+        const port = picked.length === 0 ? blocked : await freePort();
+        picked.push(port);
+        return port;
+      });
+      assert.ok(server.ok, server.ok ? "" : server.reason);
+      try {
+        assert.equal(picked.length, 2);
+        assert.equal(server.value.port, picked[1]);
+        assert.notEqual(server.value.port, blocked);
+      } finally {
+        await server.value.stop();
+      }
+    } finally {
+      await closeServer(blocker);
+    }
+  });
+
+  test("何度選び直してもポートを取られたら、取られたことを理由に止まる", async () => {
+    const { port: blocked, blocker } = await occupiedPort();
+    try {
+      let picks = 0;
+      const server = await startServer(target, dir, undefined, async () => {
+        picks++;
+        return blocked;
+      });
+      assert.equal(server.ok, false);
+      assert.equal(picks, SERVER_START_ATTEMPTS);
+      const reason = server.ok ? "" : server.reason;
+      assert.match(reason, new RegExp(`PORT=${blocked} で listen できなかった`));
+      assert.match(reason, /ほかのプロセスにポートを取られた・EADDRINUSE/);
+      assert.match(reason, /EADDRINUSE/);
+    } finally {
+      await closeServer(blocker);
+    }
   });
 });
 
