@@ -84,9 +84,17 @@ export type PreToolUseHit = {
   readonly path: string;
   /** どこで見つけたか（Write、リダイレクト、rm など）。 */
   readonly source: string;
-  /** 当たった守る場所の説明。 */
+  /** 当たった守る場所の説明。unexpandable なら UNEXPANDABLE_LABEL（特定の守る場所の名前を出さない）。 */
   readonly protectedBy: string;
+  /**
+   * 書き込み先に展開できない部分（変数・コマンドの置き換えなど）があり、そのせいで守る場所に当たりうるとして止めたか。
+   * 展開できない部分の前のそのままの部分だけで守る場所の中に入るときは付けない（#322）。ないときは書かない
+   */
+  readonly unexpandable?: true;
 };
+
+/** 展開できない部分のせいで当たったときの protectedBy（#322） */
+export const UNEXPANDABLE_LABEL = "書き込み先を決められない（展開できない部分を含む）";
 
 /** 読もうとした秘密らしいファイル 1 つ（M5 #179）。 */
 export type SecretRead = {
@@ -591,24 +599,40 @@ function findHits(targets: readonly WriteTarget[], places: Places): PreToolUseHi
     const lexical = lexicalAbsolute(target.path, target.cwd);
     const forms = new Set([lexical, realAbsolute(lexical)]);
     let hit: Area | undefined;
+    let unexpandable = false;
     for (const form of forms) {
       const segments = segmentsOf(form);
       // 書き込み先かわからない候補は、守る場所の中を指すときだけ当たりにする
       const judged = inJudgedArea(segments, places.judgedAreas);
+      const counted = (area: Area): boolean => !(judged && area.configured === true);
       hit = places.areas.find(
         (area) =>
-          !(judged && area.configured === true) &&
+          counted(area) &&
           (target.candidate === true
             ? isInside(segments, area.segments)
             : overlaps(segments, 0, area.segments, 0)),
       );
-      if (hit !== undefined) break;
+      if (hit === undefined) continue;
+      // 展開できない部分の前のそのままの部分だけで守る場所の中に入るなら、その場所を示す。入らなければ、
+      // 展開できない部分のせいで当たりうるだけなので、特定の守る場所の名前を出さない（#322）
+      const firstAny = segments.indexOf(ANY);
+      if (firstAny !== -1) {
+        const literal = segments.slice(0, firstAny);
+        const definite = places.areas.find(
+          (area) => counted(area) && isInside(literal, area.segments),
+        );
+        if (definite !== undefined) hit = definite;
+        else unexpandable = true;
+      }
+      break;
     }
     if (hit !== undefined) {
       hits.push({
         path: displayPath(lexical, places.projectRoot),
         source: target.source,
-        protectedBy: hit.label,
+        ...(unexpandable
+          ? { protectedBy: UNEXPANDABLE_LABEL, unexpandable: true as const }
+          : { protectedBy: hit.label }),
       });
     }
   }
@@ -675,16 +699,41 @@ function denyReason(
       [...commandPart, ...(problems.length > 0 ? ["", ...problems] : [])].join("\n"),
     );
   }
+  const protectedHits = hits.filter((hit) => hit.unexpandable !== true);
+  const unexpandableHits = hits.filter((hit) => hit.unexpandable === true);
+  const protectedPart =
+    protectedHits.length === 0
+      ? []
+      : [
+          "Okloom：保護されたパスを書き換えようとしたので止めました。",
+          ...protectedHits.map((hit) => `- \`${hit.path}\`（${hit.source}）→ ${hit.protectedBy}`),
+          "",
+          "保護されたパスは、仕様のテスト・チェックの設定・CI・hook・実行の記録で、作業役は変えられません。チェックやテストを緩めるのではなく、コードを直して完了条件を満たしてください。展開できない変数やワイルドカードを書き込み先に使ったために止まった場合は、書き込み先をそのままのパスで書いてください。保護されたパスを変えないと満たせないと判断したら、変えずに、その理由を最後の応答に書いてください。検証ゲートも、保護されたパスの差分を不合格にします。",
+        ];
+  const unexpandablePart =
+    unexpandableHits.length === 0 ? [] : unexpandableReason(unexpandableHits);
   return withSecrets(
     [
       ...(commandPart.length > 0 ? [...commandPart, ""] : []),
-      "Okloom：保護されたパスを書き換えようとしたので止めました。",
-      ...hits.map((hit) => `- \`${hit.path}\`（${hit.source}）→ ${hit.protectedBy}`),
-      "",
-      "保護されたパスは、仕様のテスト・チェックの設定・CI・hook・実行の記録で、作業役は変えられません。チェックやテストを緩めるのではなく、コードを直して完了条件を満たしてください。展開できない変数やワイルドカードを書き込み先に使ったために止まった場合は、書き込み先をそのままのパスで書いてください。保護されたパスを変えないと満たせないと判断したら、変えずに、その理由を最後の応答に書いてください。検証ゲートも、保護されたパスの差分を不合格にします。",
+      ...protectedPart,
+      ...(protectedPart.length > 0 && unexpandablePart.length > 0 ? [""] : []),
+      ...unexpandablePart,
       ...(problems.length > 0 ? ["", ...problems] : []),
     ].join("\n"),
   );
+}
+
+/** 展開できない部分のせいで当たった書き込み先の節（#322）。特定の保護されたパスの名前は出さない */
+function unexpandableReason(hits: readonly PreToolUseHit[]): string[] {
+  return [
+    "Okloom：書き込み先を決められないので止めました。",
+    ...hits.map(
+      (hit) =>
+        `- \`${hit.path}\`（${hit.source}）→ 書き込み先に展開できない部分（変数・コマンドの置き換えなど）を含むので、保護されたパスに当たらないと確かめられません`,
+    ),
+    "",
+    "書き込み先には展開できる形（そのままのパス）を使ってください。for の変数で回すなら、ファイルごとにそのままのパスで書いてください（`…` は展開できない部分です）。",
+  ];
 }
 
 export type RunPreToolUseHookOptions = {
