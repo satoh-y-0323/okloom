@@ -96,7 +96,7 @@ check は lint・フォーマットの確認・型チェック・単体テスト
 | 残りの確かめ | `… remaining --name <名前> [--tagged]` | スタック・名前で始まるバケット・ロググループ（`--tagged` でタグ `okloom-staging=<名前>` の付いた資源も）を数える。人が後から確かめる用 |
 
 - 認証情報は、ステージングだけのアカウントの、`staging/iam-policy.json` を管理ポリシー `okloom-staging-deploy` として作って付けた IAM ユーザーのアクセスキーにする（インラインポリシーは空白を除いて 2048 文字までで収まらないので、上限 6144 文字の管理ポリシーにする。単体テストが上限に収まることを確かめる）。このユーザーは、権限の境界（`staging/boundary-policy.json` を管理の方針 `okloom-staging-boundary` として作ったもの）を付けたロールしか作れず、境界を外せない。このユーザーは方針の版を作れない（`KeepBoundary` の拒否は資源を問わないので、`okloom-staging-deploy` 自身も書き換えられない。方針を直すのは、アカウントの管理者の側で行う）。ロールが持てる権限は、境界の中（ロググループへの書き込みと、`okloom-` で始まる S3・DynamoDB・Lambda の呼び出し）に限られる。関数 URL は認証あり（`AWS_IAM`）だけにし、Lambda の資源の方針（`AddPermission`）は拒む。ランナーの環境に別名（`OKLOOM_STAGING_AWS_ACCESS_KEY_ID`・`OKLOOM_STAGING_AWS_SECRET_ACCESS_KEY`・`OKLOOM_STAGING_AWS_REGION`）で置き、Okloom が段のコマンドにだけ `AWS_ACCESS_KEY_ID` などの名前で渡す
-- `staging.identity.expect` の `000000000000` は仮の値。ステージングのアカウントの ID に書き換えるのは、非公開のリポジトリの設定だけにする（公開のリポジトリにアカウント ID を書かない）
+- `staging.identity.expect` の `000000000000` は仮の値。ステージングのアカウントの ID に書き換えるのは、非公開のリポジトリの設定だけにする（公開のリポジトリにアカウント ID を書かない）。書き換える ID は、IAM のデプロイ用のユーザーの画面に出る ARN の 12 桁（デプロイ用の鍵のアカウント）を写す。コンソールの右上に出る番号は、サインインしている側のアカウントのもので、鍵のアカウントと違うことがあるので取り違えない
 - 人が自分の窓で手で動かす（`regions`・`remaining`）ときは、スクリプトが窓の別名を読んで本来の名前に写し、ほかの認証情報（`AWS_SESSION_TOKEN`・`AWS_PROFILE` など）と接続先（`AWS_ENDPOINT_URL`）を外す。窓に本物の `AWS_*` があっても別名が使われる。別名が一部だけなら落ちる。Okloom の段の中では別名は渡らないので、Okloom が写した本来の名前を使う
 - リージョンは設定にもスクリプトにも書かず、`OKLOOM_STAGING_AWS_REGION` で渡す。AWS の新しい形のアカウント（プロジェクト）はリージョンが決まっているので、AWS Settings で確かめた値を入れ、`regions` で使えることを確かめる
 - 出力にはアカウント ID・URL・ARN を出さない（実行記録に残るため。失敗の理由の中の ARN とアカウント ID も伏せる）
