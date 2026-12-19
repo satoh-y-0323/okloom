@@ -14,6 +14,7 @@ import { arch, cpus, platform, totalmem } from "node:os";
 import { join } from "node:path";
 import { PERF_BUILTIN_METRIC, type PerfDirection, type PerfSettings } from "./config.ts";
 import { type CommandExit, executeCommand } from "./gate.ts";
+import { systemFallbackEncoding } from "./output-encoding.ts";
 
 /** 比較ごとの出力先（`perf-<n>/`）に書く、判定と回ごとの値 */
 export const PERF_RESULT_FILE = "perf.json";
@@ -347,8 +348,14 @@ export type PerfExecute = (
   logPath: string,
 ) => Promise<CommandExit>;
 
-const defaultExecute: PerfExecute = (command, cwd, env, timeoutMs, logPath) =>
-  executeCommand(command, cwd, env, timeoutMs, logPath, null);
+/**
+ * 測るコマンドを動かす既定の口。出力のうち UTF-8 として読めない行だけを encoding で読み直してログに書く
+ * （Windows の Python などは OS の文字コードで書く。検証ゲートと同じ。docs/decisions.md「#318」）
+ */
+function executeWith(encoding: string | null): PerfExecute {
+  return (command, cwd, env, timeoutMs, logPath) =>
+    executeCommand(command, cwd, env, timeoutMs, logPath, encoding);
+}
 
 /**
  * 新旧を交互に測る。outDir に回ごとの結果のファイル（`<side>-<round>.json`）とログ（`<side>-<round>-<n>.log`）を書く。
@@ -361,11 +368,21 @@ export async function measurePerf(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly timeoutMs: () => number;
   readonly execute?: PerfExecute;
+  /**
+   * コマンドの出力のうち、UTF-8 として読めない行を読み直す文字コード（WHATWG Encoding の名前）。null なら
+   * 読み直さない。省略するとこの OS の文字コード（output-encoding.ts の systemFallbackEncoding）。
+   * UTF-8 として読める行はどちらでもそのまま残す。execute を渡したときは使わない
+   */
+  readonly outputEncoding?: string | null;
   /** 時計（ミリ秒）。テストで差し替える */
   readonly now?: () => number;
 }): Promise<PerfMeasurement> {
   const { settings, dirs, outDir } = input;
-  const execute = input.execute ?? defaultExecute;
+  const execute =
+    input.execute ??
+    executeWith(
+      input.outputEncoding === undefined ? systemFallbackEncoding() : input.outputEncoding,
+    );
   const now = input.now ?? (() => performance.now());
   mkdirSync(outDir, { recursive: true });
   const required = reportedMetrics(settings);
