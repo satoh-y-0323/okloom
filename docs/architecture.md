@@ -166,7 +166,7 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 
 **現在の動作の記録（差分テストの正解）**：`okloom init --baseline` が、確定したスタックとリポジトリのファイルから、プロジェクトごとに記録の対象と入力を決定論で決め、理由と根拠と一緒に示す（まだ動かさない）。
 
-- 対象：CLI・バッチ（`package.json` の `bin`・`pyproject.toml` の `[project.scripts]`）は、引数ごとの終了コード・標準出力・標準エラー・作ったファイル。Web（`scripts.start` と、Playwright の `webServer`・README の `http://localhost`・Web のフレームワークのどれか）は、サーバーを空いているポートで起動して、HTTP のリクエストを順に送った応答（状態・content-type・location・本文）。DOM やスクリーンショットは記録しない
+- 対象：CLI・バッチ（`package.json` の `bin`・`pyproject.toml` の `[project.scripts]`）は、引数ごとの終了コード・標準出力・標準エラー・作ったファイル。Web（`scripts.start` と、Playwright の `webServer`・README の `http://localhost`・Web のフレームワークのどれか）は、サーバーを空いているポートで起動して（選んだポートを listen の前にほかのプロセスに取られ、サーバーが EADDRINUSE で終わったら、ポートを選び直して合わせて 3 回まで起動し直す。#326）、HTTP のリクエストを順に送った応答（状態・content-type・location・本文）。DOM やスクリーンショットは記録しない
 - 入力：README の使い方の例、`--help` の選択肢と出力ファイルのオプションで README の例を変えたもの、引数なし、README と E2E のテストに書いてある GET の経路、トップの画面、ない経路、画面の POST のフォームを既定の値で送る流れ。`--help` とフォームは記録のときに読む。利用者は入力（`"source": "manual"`）と正規化の規則を足せ、記録し直しても残る
 - 正規化：改行コード・行末の空白・末尾の空行、動かした場所のパス、ポート、日時と時刻、UUID、32 文字以上の 16 進
 
