@@ -1874,6 +1874,15 @@ main への push と PR の CI で、本体の check の Windows と macOS が 1
 | macOS の runner が割り当てられないとき | 仕組みは作らず、GitHub 側の都合として記録する。起きたら、その回をやり直す（ほかの案は、見分けて自動でやり直す仕組みを別の Issue で作る形） | CI の調整に時間を取られない |
 | Ubuntu の setup-node が止まったとき | ワークフローは変えず、記録だけにする | まれな GitHub 側の詰まり |
 
+## 2026-12-19（#318 性能の改善のコマンドの出力の文字コード）
+
+#315 で見つけたステージングの段の書き漏れ（PR #316 で直した）と同じものが、性能の比較（`perf.ts`）と `okloom perf propose`（`perf-propose.ts`）に残っていた。どちらも `executeCommand` に、読み直さない `null` を渡していた。#315 で、別の Issue で直すと決めていたもの。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 直し方 | `perf.ts` の測るコマンドと、`perf-propose.ts` の setup とプロファイラーのコマンドの出力を、検証ゲート・setup・ステージングの段と同じく、UTF-8 として読めない行だけをこの OS の文字コード（`systemFallbackEncoding`。Windows は ANSI コードページ、Linux・macOS はロケール）で読み直してログに書く。UTF-8 として読める行はそのまま残すので、UTF-8 のロケールの Linux・macOS では動きが変わらない。文字コードは `measurePerf` と `PerfProposeOptions` の `outputEncoding` で渡せ（省略時は `systemFallbackEncoding()`、null なら読み直さない）、`perf propose` のコマンドを 1 つ動かす処理は `executeProfileCommand` に分けた | Windows の日本語環境で cp932 で書くコマンド（Python など）の日本語が置き換え文字（U+FFFD）になってログに残り、元に戻せない。`perf propose` は、プロファイラーのログを読むだけの claude に渡して改善案を作らせるので、化けたログは案の材料を損なう |
+| 確かめ方 | `perf.test.ts` と `perf-propose.test.ts` が、cp932 の行と UTF-8 の行を出す偽のコマンドで、文字コードを渡せばどの OS でも両方が読めることと、渡さなければこの OS の文字コードを使うことを確かめる（#315 の `staging.test.ts` と同じ形） | Issue の完了条件 |
+
 ## 未決（次に決めること）
 
 - 構成図（architecture.png）に、上の「検証の仕組みの追加」を描き足すか（いまは architecture.md の本文だけにある）

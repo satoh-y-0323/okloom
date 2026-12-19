@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { PerfSettings } from "./config.ts";
 import type { CommandExit } from "./gate.ts";
+import { systemFallbackEncoding } from "./output-encoding.ts";
 import {
   formatPerfSection,
   improvementOf,
@@ -301,4 +302,61 @@ test("PR の本文の節と作業役への節に、目標・許す幅・測っ�
   assert.match(worker, /comparisons を中央値で 10% 以上良くする/);
   assert.match(worker, /indexEntries（5% まで）/);
   assert.match(worker, /OKLOOM_PERF_RESULT/);
+});
+
+/** UTF-8 の行と、cp932（Windows の日本語の ANSI コードページ）で書いた行を、標準出力とエラー出力に出すスクリプト */
+const ENCODING_SCRIPT = `process.stdout.write("ユーティーエフ\\n");
+process.stderr.write(Buffer.from([0x83, 0x58, 0x83, 0x5e, 0x83, 0x62, 0x83, 0x4e, 0x0a]));`;
+/** cp932 で書いた「スタック」の行 */
+const CP932_LINE = Buffer.from([0x83, 0x58, 0x83, 0x5e, 0x83, 0x62, 0x83, 0x4e]);
+
+/** 本物のコマンドで新旧を測り、回ごとのログを返す */
+async function measureWithEncoding(outputEncoding?: string | null): Promise<string[]> {
+  const dir = mkdtempSync(join(tmpdir(), "okloom-perf-enc-"));
+  try {
+    writeFileSync(join(dir, "enc.mjs"), ENCODING_SCRIPT);
+    const outDir = join(dir, "out");
+    const measured = await measurePerf({
+      settings: {
+        ...settings,
+        commands: ["node enc.mjs"],
+        runs: 1,
+        metrics: { wallMs: "lower" },
+        target: { metric: "wallMs", minImprovementPercent: 10 },
+        guards: [],
+      },
+      dirs: { old: dir, new: dir },
+      outDir,
+      env: process.env,
+      timeoutMs: () => 60_000,
+      ...(outputEncoding === undefined ? {} : { outputEncoding }),
+    });
+    assert.ok(measured.ok, JSON.stringify(measured, null, 2));
+    assert.deepEqual(measured.order, ["old-0", "new-0", "old-1", "new-1"]);
+    return measured.order.map((name) => readFileSync(join(outDir, `${name}-1.log`), "utf8"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("measurePerf：測るコマンドの出力は、UTF-8 として読めない行だけを指定の文字コードで読み直し、UTF-8 の行はそのまま残す（#318）", async () => {
+  // Windows の Python は、パイプへの出力を cp932 で書く。どの OS でも、文字コードを決めて渡せば同じに読める
+  const logs = await measureWithEncoding("shift_jis");
+  for (const log of logs) {
+    assert.match(log, /ユーティーエフ\r?\n/);
+    assert.match(log, /スタック\r?\n/);
+    assert.equal(log.includes("\uFFFD"), false, log);
+  }
+});
+
+test("measurePerf：読み直す文字コードを渡さなければ、この OS の文字コードを使う（UTF-8 のロケールの Linux・macOS は読み直さない）（#318）", async () => {
+  const fallback = systemFallbackEncoding();
+  const logs = await measureWithEncoding();
+  // UTF-8 として読める行は、どの OS でもそのまま。読めない行は、この OS の文字コードで読む（null なら
+  // UTF-8 として読み、読めないところは置き換え文字になる。これまでと同じ）
+  const expected = new TextDecoder(fallback ?? "utf-8").decode(CP932_LINE);
+  for (const log of logs) {
+    assert.match(log, /ユーティーエフ\r?\n/);
+    assert.equal(log.includes(`${expected}\n`), true, `${fallback}: ${log}`);
+  }
 });
