@@ -7,9 +7,11 @@
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
-import { runCli } from "./testing/cli-run.ts";
+import { runsDirOf } from "./records.ts";
+import { describeRecords, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 import { git, scaffoldFixture, stackFile } from "./testing/scaffold-e2e-fixture.ts";
@@ -112,7 +114,9 @@ test("パックのない言語（Go）も断らず、作業役が書いたコマ
   assert.match(plan.stdout, /go（go） のスタックパックがない/);
 
   const result = goCli.run(goUser, "init", "--scaffold", "--run");
-  assert.equal(result.status, 0, result.detail);
+  // 落ちたら、ゲートの段ごとのログ（実行記録の置き場所）も失敗の文に載せる
+  const scaffoldDir = join(runsDirOf(goUser), "..", "scaffold");
+  assert.equal(result.status, 0, `${result.detail}\n${describeRecords(scaffoldDir)}`);
   assert.equal(git(["rev-parse", "main"], goRemote), goMain);
 
   const state = JSON.parse(readFileSync(goCli.ghState, "utf8")) as FakeGhState;

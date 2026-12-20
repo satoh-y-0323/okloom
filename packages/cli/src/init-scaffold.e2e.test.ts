@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
 import { parseRunRecord, runsDirOf } from "./records.ts";
-import { runCli } from "./testing/cli-run.ts";
+import { describeRecords, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 import { git, scaffoldFixture, stackFile } from "./testing/scaffold-e2e-fixture.ts";
@@ -62,7 +62,9 @@ function skeleton(withCheck: boolean): Record<string, string> {
         type: "module",
         scripts: {
           start: "node src/main.mjs",
-          ...(withCheck ? { check: "node --test test/" } : {}),
+          // 引数のない node --test は既定の型（**/*.test.mjs など）で探す。ディレクトリを渡す形（node --test test/）は
+          // Node 22・24 では探さずに落ちる
+          ...(withCheck ? { check: "node --test" } : {}),
           e2e: "node e2e/run.mjs",
         },
       },
@@ -158,7 +160,9 @@ test("計画だけを示し、何も書かない", () => {
 
 test("骨組みを作り、差し戻しの後に合格したら、評価セットと設定を足した PR を作る。PR のブランチは準備完了になる", () => {
   const result = cli.run(user, "init", "--scaffold", "--adr", "docs/adr/7-poc.md", "--run");
-  assert.equal(result.status, 0, result.detail);
+  // 落ちたら、ゲートの段ごとのログ（実行記録の置き場所）も失敗の文に載せる
+  const scaffoldDir = join(runsDirOf(user), "..", "scaffold");
+  assert.equal(result.status, 0, `${result.detail}\n${describeRecords(scaffoldDir)}`);
 
   // 最初の試行は check のコマンドが見つからないので、パックのまとめ方を手がかりに付けて差し戻された
   const calls = readFileSync(`${cli.script}.calls.jsonl`, "utf8")
@@ -213,7 +217,6 @@ test("骨組みを作り、差し戻しの後に合格したら、評価セッ�
   assert.deepEqual(config.e2e.commands, ["npm run e2e"]);
 
   // 実行記録は okloom/scaffold/ に置き、okloom run の実行記録には混ぜない
-  const scaffoldDir = join(runsDirOf(user), "..", "scaffold");
   const ids = readdirSync(scaffoldDir);
   assert.equal(ids.length, 1);
   const record = parseRunRecord(
