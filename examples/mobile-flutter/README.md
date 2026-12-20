@@ -78,6 +78,7 @@ E2E のビルドは、アプリの同期の上限（`SYNC_TIMEOUT_SECONDS`、既
 | `e2e-results/ios/host-log.txt` | 手元の macOS のログのうち、シミュレーターの描画を受け持つ `SimMetalHost`・CoreSimulator・プロセスの起動（`launchd`）・コード署名の確かめ・クラッシュの記録・カーネル（通信の行を除く）のもの。落ちたときだけ、シミュレーターを作ってからの分を保存されたログから読み出す（`log show`。流し続けるとログを配る処理が CPU を使い続けるため）。シミュレーターの中のログは Maestro の記録（`maestro/` の `logs/`）にある。CI でシミュレーターの部品が数十秒〜数分止まり E2E が落ちたことがあり、その間に手元で何が起きていたかを次に落ちたときに決めるため（ルートの `docs/decisions.md`「M7 #262」） |
 | `e2e-results/android/device-stderr.log` | エミュレーターの標準エラー |
 | `e2e-results/<OS>/maestro-output.txt` | Maestro の出力 |
+| `e2e-results/android/adb-disconnect.txt` | Maestro が落ち、その間に端末のログ（`logcat.txt`）に adb のつながりが切れた行（`adbd: host-N: connection terminated`）があったときだけ。切断の行と、つながりが戻るのを待って落ちたフローだけを 1 回動かし直した結果。動かし直した回の記録は `junit-rerun.xml`・`maestro-rerun/`・`maestro-output-rerun.txt`。CI のエミュレーターは画面を撮る・アプリのデータを消す途中で、まれに adb のつながりを切って 1 秒足らずでつなぎ直し、その間の Maestro の呼び出しが落ちるため。切断がなければ動かし直さない（ルートの `docs/decisions.md`「M7 #313」） |
 | `e2e-results/ios/apsd.txt` | シミュレーターの中のプッシュの部品（apsd）を止めた結果（`launchctl` の出力と、止まったか）。CI の macOS のランナーでは、apsd が Apple のプッシュのサーバーにつないでは切られるのを繰り返してランナーを混ませていたので、起動しきった後に止める。フローは端末の中だけの通知を使い、apsd は要らない（ルートの `docs/decisions.md`「M7 #262」） |
 | `e2e-results/android/diagnosis.txt` | 落ちたときだけ。エミュレーターのプロセスが動いていたか・`adb devices -l`・各ログの末尾（同じ内容を標準エラーにも出す） |
 | `e2e-results/ios/diagnosis.txt` | 落ちたときだけ。アプリの起動ごとに Metal のシェーダーのコンパイラー（`MTLCompilerService`）が応じるまでの遅れ（アプリはコンパイラーに何本かつなぐので、いちばん待ったもの）・Maestro のドライバー（XCTest）が最初の要求に応えた時間と、ドライバーが止まったか・手元の機械の負荷とシミュレーターの部品のプロセス・上の 2 つの記録の末尾（同じ内容を標準エラーにも出す。読み方は `e2e/ios_diagnosis.dart`） |
