@@ -13,7 +13,8 @@
  * - `okloom pack validate <ディレクトリ>`：パックのリポジトリの中身を確かめる（パックを作る人向け）
  *
  * 重ね方と読み方の正本は config.ts（hook も使うので plugin/lib/config.ts が正本）。ここはコマンドと、
- * 作業役に渡すスキルのプラグインの組み立て（buildPackSkillsPlugin）を持つ。
+ * 作業役に渡すスキルのプラグインの組み立て（buildPackSkillsPlugin）と、`okloom tech` に渡す推奨スタック（任意の
+ * `stacks.json`。形は tech.ts の parsePackStacks）を層の順に読む readPackStacksAtRef を持つ。
  */
 import { execFileSync } from "node:child_process";
 import {
@@ -58,6 +59,7 @@ import {
 } from "./config.ts";
 import { checkSkillFile } from "./project-layer.ts";
 import { PACK_RULE_CHECKS_FILE, parseRuleChecks } from "./rule-checks.ts";
+import { type OrgStack, PACK_STACKS_FILE, parsePackStacks } from "./tech.ts";
 
 /** パックの中のスキルの置き場所（`skills/<名前>/SKILL.md`） */
 export const PACK_SKILLS_DIR = "skills";
@@ -193,6 +195,19 @@ export function packContentProblems(files: ReadonlyMap<string, Buffer>): {
   if (checks !== undefined) {
     const parsed = parseRuleChecks(checks);
     if (!parsed.ok) problems.push(...parsed.problems.map((p) => `${PACK_RULE_CHECKS_FILE}: ${p}`));
+  }
+  const stacks = text(PACK_STACKS_FILE);
+  if (stacks !== undefined) {
+    let value: unknown;
+    try {
+      value = JSON.parse(stacks);
+    } catch (error) {
+      problems.push(`${PACK_STACKS_FILE}: JSON として読めません: ${(error as Error).message}`);
+    }
+    if (value !== undefined) {
+      const parsed = parsePackStacks(value);
+      if (!parsed.ok) problems.push(...parsed.problems.map((p) => `${PACK_STACKS_FILE}: ${p}`));
+    }
   }
   const skills = new Set<string>();
   for (const path of files.keys()) {
@@ -980,6 +995,46 @@ export function buildPackSkillsPlugin(options: {
     }
   }
   return { dir: options.outDir, skills: skills.map(([name]) => name).sort() };
+}
+
+/**
+ * 組織パックの推奨スタックの一覧（`stacks.json`。docs/decisions.md「#345」）を、ベースのコミット（ref）の
+ * `.okloom/packs/<名前>/<版>/stacks.json` から、設定の packs の順（上の層から）につないで読む。読めない・形の
+ * 違うファイルは飛ばし、理由を problems に返す（候補は出せるので止めない）
+ */
+export function readPackStacksAtRef(options: {
+  readonly repoDir: string;
+  readonly ref: string;
+  readonly packs: readonly string[];
+}): { readonly stacks: OrgStack[]; readonly problems: string[] } {
+  const stacks: OrgStack[] = [];
+  const problems: string[] = [];
+  for (const entry of options.packs) {
+    const packDir = packDirAtRef(options.repoDir, options.ref, entry);
+    if (packDir === null) continue;
+    const path = `${packDir}/${PACK_STACKS_FILE}`;
+    let text: string;
+    try {
+      text = gitText(["show", `${options.ref}:${path}`], options.repoDir);
+    } catch {
+      continue;
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(text.replace(/^\uFEFF/, ""));
+    } catch (error) {
+      problems.push(`${path}: JSON として読めません: ${(error as Error).message}`);
+      continue;
+    }
+    const parsed = parsePackStacks(value);
+    if (!parsed.ok) {
+      problems.push(...parsed.problems.map((p) => `${path}: ${p}`));
+      continue;
+    }
+    const name = parsePackEntry(entry).name;
+    stacks.push(...parsed.value.map((stack) => ({ ...stack, pack: name })));
+  }
+  return { stacks, problems };
 }
 
 /** ref のコミットで、設定の packs の項目が指す写しのディレクトリ（決まらなければ null。誤りは設定を読むところで出す） */
