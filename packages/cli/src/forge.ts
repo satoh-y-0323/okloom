@@ -77,6 +77,13 @@ export const LABEL_POC_DECIDED = "okloom:poc-decided";
 export const LABEL_POC_DISCARDED = "okloom:poc-discarded";
 
 /** Okloom が使うラベル。無ければ作る */
+/** 技術選定の依頼（docs/decisions.md「#345」）。`okloom tech` が前提を集めて候補を出す。`okloom run` は取り込まない */
+export const LABEL_TECH = "okloom:tech";
+/** 技術選定の候補を出し、PoC の Issue を作った。PoC で人が選ぶのを待っている */
+export const LABEL_TECH_PROPOSED = "okloom:tech-proposed";
+/** 技術選定で選んだ構成を、Okloom が `.okloom/stack.json` の PR にした */
+export const LABEL_TECH_DECIDED = "okloom:tech-decided";
+
 export const OKLOOM_LABELS: ReadonlyArray<{
   readonly name: string;
   readonly color: string;
@@ -143,6 +150,22 @@ export const OKLOOM_LABELS: ReadonlyArray<{
     name: LABEL_POC_DISCARDED,
     color: "e4e669",
     description: "PoC の捨てる日を過ぎ、Okloom が試作を片付けた",
+  },
+  {
+    name: LABEL_TECH,
+    color: "0052cc",
+    description:
+      "技術選定（新規アプリ）。Okloom が前提を集めて技術の候補を出し、PoC の Issue を作る",
+  },
+  {
+    name: LABEL_TECH_PROPOSED,
+    color: "bfdadc",
+    description: "技術の候補を出して PoC の Issue を作った。PoC で人が案を選ぶのを待っている",
+  },
+  {
+    name: LABEL_TECH_DECIDED,
+    color: "c2e0c6",
+    description: "技術選定で選んだ構成を、Okloom が .okloom/stack.json の PR にした",
   },
 ];
 
