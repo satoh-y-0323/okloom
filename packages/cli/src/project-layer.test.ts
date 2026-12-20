@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { DEFAULT_INCIDENT_DRAFT } from "./incident.ts";
 import {
-  API_PERSPECTIVES,
   apiSigns,
   buildLayerPrompt,
-  CLOUD_PERSPECTIVES,
+  CORE_VERIFY_SKILL,
   checkSkillFile,
-  DESKTOP_PERSPECTIVES,
+  E2E_KINDS,
   formatLayerPullRequestBody,
   type LayerMaterials,
-  MOBILE_PERSPECTIVES,
+  legacyGenericHeadings,
   normalizeMapPath,
   type ProjectDraft,
   type ProjectMaterials,
@@ -309,24 +311,58 @@ test("verify スキルは書式の確認に通り、差分テストがあれば 
   assert.match(withBaseline, /差分テスト: `okloom baseline`/);
 });
 
-test("verify の種類に API が入るときだけ、API の汎用の観点を決まった文で書く（M7 #232）", () => {
-  assert.deepEqual(
-    API_PERSPECTIVES.map((p) => p.target),
-    ["起動", "状態コード", "応答の形", "エラーの形", "認証", "冪等性", "DB の状態", "証拠"],
-  );
-  const web = renderVerifySkill(materials, draft, "2026-12-15");
-  assert.doesNotMatch(web, /## API で確かめること/);
-  const api = renderVerifySkill(
+test("verify スキルは汎用の観点を写さず、コアパックの okloom:verify を読むよう書く（#343）", () => {
+  const all = renderVerifySkill(
     materials,
-    { ...draft, verify: { ...draft.verify, kinds: ["api"] } },
-    "2026-12-15",
+    { ...draft, verify: { ...draft.verify, kinds: [...E2E_KINDS] } },
+    "2026-12-20",
   );
-  assert.deepEqual(checkSkillFile(api, "verify"), []);
-  assert.match(api, /description: web の E2E（API）で/);
-  // アプリに固有の観点（claude の下書き）の後に、汎用の観点を置く
-  assert.match(api, /## 観点\n\n- \*\*一覧の画面\*\*[\s\S]*## API で確かめること\n/);
-  for (const p of API_PERSPECTIVES)
-    assert.ok(api.includes(`- **${p.target}**：${p.check}`), p.target);
+  assert.deepEqual(checkSkillFile(all, "verify"), []);
+  assert.match(
+    all,
+    /description: web の E2E（Web・CLI・バッチ・API・デスクトップ・スマホ・クラウド/,
+  );
+  assert.match(
+    all,
+    /コアパックのスキル okloom:verify が持つので、両方を読む。食い違うところは、このスキルに従う/,
+  );
+  // アプリに固有の観点（claude の下書き）だけを置き、汎用の観点の節は書かない
+  assert.match(all, /## 観点\n\n- \*\*一覧の画面\*\*/);
+  assert.deepEqual(legacyGenericHeadings(all), []);
+  assert.match(buildLayerPrompt(layer), /okloom:verify が持つので書かない/);
+});
+
+test("#343 より前に写した汎用の観点の見出しを見つける", () => {
+  assert.deepEqual(legacyGenericHeadings("# verify\n\n## 観点\n\n- x\n"), []);
+  assert.deepEqual(
+    legacyGenericHeadings(
+      "## 観点\r\n\r\n## API で確かめること\r\n\r\n- a\n## スマホのアプリで確かめること \n本文の ## API で確かめること\n",
+    ),
+    ["## API で確かめること", "## スマホのアプリで確かめること"],
+  );
+});
+
+test("コアパックの verify スキル（plugin/skills/verify/）が、E2E の種類ごとの観点のファイルを指す（#343）", () => {
+  const dir = fileURLToPath(new URL("../../../plugin/skills/verify/", import.meta.url));
+  const skill = readFileSync(join(dir, "SKILL.md"), "utf8");
+  assert.deepEqual(checkSkillFile(skill, "verify"), []);
+  assert.equal(CORE_VERIFY_SKILL, "okloom:verify");
+  const linked = [...skill.matchAll(/\]\(([a-z]+\.md)\)/g)].map((m) => m[1] as string);
+  assert.deepEqual(linked, ["web.md", "cli.md", "api.md", "cloud.md", "desktop.md", "mobile.md"]);
+  assert.deepEqual(
+    readdirSync(dir)
+      .filter((f) => f !== "SKILL.md")
+      .sort(),
+    [...linked].sort(),
+  );
+  for (const file of linked) {
+    const text = readFileSync(join(dir, file), "utf8");
+    assert.match(
+      text,
+      /^# .+で確かめること\n\n.+プロジェクトの verify と食い違うところは、プロジェクトに従う。\n\n- \*\*/,
+    );
+    assert.match(text, /- \*\*証拠\*\*：/, file);
+  }
 });
 
 test("API の印：API のフレームワークがあり、画面のフレームワークがなければ材料に入れる（M7 #232）", () => {
@@ -360,35 +396,6 @@ test("API の印：API のフレームワークがあり、画面のフレーム
   assert.doesNotMatch(buildLayerPrompt(layer), /API の印/);
 });
 
-test("verify の種類に cloud が入るときだけ、クラウドの汎用の観点を決まった文で書く（M7 #233）", () => {
-  assert.deepEqual(
-    CLOUD_PERSPECTIVES.map((p) => p.target),
-    [
-      "エミュレーター",
-      "本番に触れない",
-      "ジョブの手動起動",
-      "処理後の資源の状態",
-      "再実行と冪等性",
-      "途中の失敗",
-      "サービス",
-      "証拠",
-    ],
-  );
-  assert.doesNotMatch(
-    renderVerifySkill(materials, draft, "2026-12-15"),
-    /クラウドのジョブ・サービスで確かめること/,
-  );
-  const cloud = renderVerifySkill(
-    materials,
-    { ...draft, verify: { ...draft.verify, kinds: ["cloud", "api"] } },
-    "2026-12-15",
-  );
-  assert.deepEqual(checkSkillFile(cloud, "verify"), []);
-  assert.match(cloud, /## API で確かめること[\s\S]*## クラウドのジョブ・サービスで確かめること\n/);
-  for (const p of CLOUD_PERSPECTIVES)
-    assert.ok(cloud.includes(`- **${p.target}**：${p.check}`), p.target);
-});
-
 test("クラウドの印：スタックの検出が見つけたものを、根拠のファイルと一緒に材料に入れる（M7 #233）", () => {
   const cloudLayer: LayerMaterials = {
     ...layer,
@@ -410,35 +417,6 @@ test("クラウドの印：スタックの検出が見つけたものを、根�
   };
   assert.match(buildLayerPrompt(cloudLayer), /クラウドの印: aws-sam（template\.yaml）/);
   assert.doesNotMatch(buildLayerPrompt(layer), /クラウドの印/);
-});
-
-test("verify の種類に desktop が入るときだけ、デスクトップの汎用の観点を決まった文で書く（M7 #234）", () => {
-  assert.deepEqual(
-    DESKTOP_PERSPECTIVES.map((p) => p.target),
-    [
-      "起動",
-      "データの置き場所",
-      "画面の操作",
-      "ファイルの入出力",
-      "OS ごとの違い",
-      "終了と再起動",
-      "画面のない環境",
-      "証拠",
-    ],
-  );
-  assert.doesNotMatch(
-    renderVerifySkill(materials, draft, "2026-12-15"),
-    /デスクトップアプリで確かめること/,
-  );
-  const desktop = renderVerifySkill(
-    materials,
-    { ...draft, verify: { ...draft.verify, kinds: ["desktop"] } },
-    "2026-12-15",
-  );
-  assert.deepEqual(checkSkillFile(desktop, "verify"), []);
-  assert.match(desktop, /## デスクトップアプリで確かめること\n/);
-  for (const p of DESKTOP_PERSPECTIVES)
-    assert.ok(desktop.includes(`- **${p.target}**：${p.check}`), p.target);
 });
 
 test("デスクトップの印：スタックの検出が見つけたものを、根拠のファイルと一緒に材料に入れる（M7 #234）", () => {
@@ -711,35 +689,7 @@ test("PR の中身で動かした check の結果をまとめ、通らなけれ�
   assert.doesNotMatch(skipped, /整形のコマンドが見つからなかった/);
 });
 
-test("verify の種類に mobile が入るときだけ、スマホの汎用の観点を決まった文で書き、スマホの印を材料に入れる（M7 #235）", () => {
-  assert.deepEqual(
-    MOBILE_PERSPECTIVES.map((p) => p.target),
-    [
-      "起動と最初の画面",
-      "エミュレーター・シミュレーターの起動と片付け",
-      "画面の操作",
-      "権限の許可と拒否",
-      "回転",
-      "通信が切れたとき",
-      "バックグラウンドと復帰",
-      "OS ごとの違いと動かせない OS",
-      "証拠",
-      "ストアと実機に触れない",
-    ],
-  );
-  assert.doesNotMatch(
-    renderVerifySkill(materials, draft, "2026-12-16"),
-    /スマホのアプリで確かめること/,
-  );
-  const mobile = renderVerifySkill(
-    materials,
-    { ...draft, verify: { ...draft.verify, kinds: ["mobile"] } },
-    "2026-12-16",
-  );
-  assert.deepEqual(checkSkillFile(mobile, "verify"), []);
-  for (const p of MOBILE_PERSPECTIVES)
-    assert.ok(mobile.includes(`- **${p.target}**：${p.check}`), p.target);
-
+test("スマホの印を材料に入れる（M7 #235）", () => {
   const mobileLayer: LayerMaterials = {
     ...layer,
     projects: [

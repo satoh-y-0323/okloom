@@ -50,200 +50,27 @@ const E2E_KIND_LABELS: Readonly<Record<E2eKind, string>> = {
 };
 
 /**
- * API の E2E の汎用の観点（architecture.md 9 章「E2E の種類ごとの観点」。M7 #232）。
- * verify の種類に API が入るとき、SKILL.md に決定論で書く。アプリに固有の観点は claude の下書き
+ * E2E の種類ごとの汎用の観点を持つ、Okloom のプラグインに同梱するコアパックの verify スキルの呼び名
+ * （`plugin/skills/verify/`。docs/decisions.md「#343」）。プロジェクトの verify にはアプリに固有のことだけを書く
  */
-export const API_PERSPECTIVES: readonly Perspective[] = [
-  {
-    target: "起動",
-    check:
-      "本物のサーバーを別のプロセスで、空いているポートで起動し、起動の印（ログの行かヘルスチェックの応答）を待ってから送る。終わったら止める",
-  },
-  {
-    target: "状態コード",
-    check:
-      "成功（取得・作成・削除）と、入力の誤り・認証・ない・衝突などのエラーで、決まった状態コードを返す",
-  },
-  {
-    target: "応答の形",
-    check:
-      "項目の名前と型・余計な項目がないこと・Content-Type を確かめる。スキーマや API の定義があれば照らす",
-  },
-  {
-    target: "エラーの形",
-    check:
-      "どのエラーも決まった形（コードと文など）で返し、内部の詳細やスタックトレースを出さない。想定外の入力（形の違う本文・大きすぎる本文）も 500 にしない",
-  },
-  {
-    target: "認証",
-    check: "認証が要る操作を、認証なし・誤った認証で拒み、そのとき状態を変えない",
-  },
-  {
-    target: "冪等性",
-    check:
-      "同じリクエストを送り直したとき（PUT・DELETE・冪等キー付きの POST）、結果と状態が 1 回分になる",
-  },
-  {
-    target: "DB の状態",
-    check:
-      "書き換えの後に、応答だけでなく DB（保存先）の中身を確かめる。テストごとに一時的な DB を使い、再起動の後も残るかを確かめる",
-  },
-  {
-    target: "証拠",
-    check:
-      "送ったリクエストと受けた応答を HAR（`.har`）で証拠の置き場所に残す。認証の値などの秘密は伏せる",
-  },
-];
+export const CORE_VERIFY_SKILL = "okloom:verify";
 
 /**
- * クラウドのジョブ・サービスの E2E の汎用の観点（architecture.md 9 章「E2E の種類ごとの観点」。M7 #233）。
- * verify の種類に cloud が入るとき、SKILL.md に決定論で書く。アプリに固有の観点は claude の下書き
+ * #343 より前の `okloom init --project-layer` が、汎用の観点をプロジェクトの verify スキルに写したときの見出し。
+ * いまはコアパックが持つので、残っていれば `okloom ready` が消してよいと知らせる（判定には効かない）
  */
-export const CLOUD_PERSPECTIVES: readonly Perspective[] = [
-  {
-    target: "エミュレーター",
-    check:
-      "クラウドの資源（ストレージ・DB・キューなど）は手元のエミュレーター（moto・LocalStack・Firebase のエミュレーター・Azurite・wrangler dev など）を別のプロセスで起動し、応答を待ってから使う。テストごとに空にして資源を作る。終わったら止める",
-  },
-  {
-    target: "本番に触れない",
-    check:
-      "本物のクラウドの認証情報を使わない（Okloom は渡す環境から取り除く）。接続先はエミュレーターに向け、偽の認証情報を E2E が自分で入れる。デプロイと本番の資源の書き換え（deploy・apply・--remote など）は動かさない",
-  },
-  {
-    target: "ジョブの手動起動",
-    check:
-      "定期実行のジョブは、スケジュールを待たずに、スケジュールが渡すのと同じ形のイベント（日時を固定する）で手動で起動する。対象の日の決め方（前の日など）も確かめる",
-  },
-  {
-    target: "処理後の資源の状態",
-    check:
-      "戻り値やログだけでなく、処理の後のエミュレーターの資源（ストレージのキー・DB の行・キューのメッセージ）の中身を確かめる。入力を書き換えないことも確かめる",
-  },
-  {
-    target: "再実行と冪等性",
-    check: "同じイベントでもう一度起動しても、結果と資源の状態が 1 回分になる（重複して書かない）",
-  },
-  {
-    target: "途中の失敗",
-    check:
-      "入力の誤りや依存の失敗で、途中まで書いた状態を残さずに失敗し、直してからの再実行で正しく終わる",
-  },
-  {
-    target: "サービス",
-    check:
-      "HTTP で呼ばれるサービスは、API と同じく状態コード・応答の形・エラーの形・認証を確かめる。関数のイベント（関数 URL・API Gateway など）の形でも呼べるようにする",
-  },
-  {
-    target: "証拠",
-    check:
-      "テストの結果（JUnit XML など）と、処理の後のエミュレーターの資源の状態（JSON など）を証拠の置き場所に残す。秘密の値は残さない",
-  },
-];
+export const LEGACY_GENERIC_HEADINGS = [
+  "## API で確かめること",
+  "## クラウドのジョブ・サービスで確かめること",
+  "## デスクトップアプリで確かめること",
+  "## スマホのアプリで確かめること",
+] as const;
 
-/**
- * デスクトップアプリの E2E の汎用の観点（architecture.md 9 章「E2E の種類ごとの観点」。M7 #234）。
- * verify の種類に desktop が入るとき、SKILL.md に決定論で書く。アプリに固有の観点は claude の下書き
- */
-export const DESKTOP_PERSPECTIVES: readonly Perspective[] = [
-  {
-    target: "起動",
-    check:
-      "ビルドした本物のアプリを、テストの道具（Electron なら Playwright の _electron.launch、Tauri なら WebDriver など）で起動し、最初のウィンドウが表示されて最初の描画が済むまで（Electron なら ready-to-show の後の表示と、描画のフレーム）、時間ではなく出来事で待ってから操作する。描画の前のスクリーンショットは、画面のない環境で撮れない。テストが落ちてもアプリは必ず閉じる",
-  },
-  {
-    target: "データの置き場所",
-    check:
-      "アプリのデータ・設定・キャッシュの置き場所（Electron の userData など）を、テストごとの一時ディレクトリに向ける。利用者のデータや設定、ほかのアプリには触れない",
-  },
-  {
-    target: "画面の操作",
-    check:
-      "利用者と同じように、ボタン・入力欄・一覧・メニューを操作し、表示と状態（保存先のファイルの中身など）を確かめる。キーボードのショートカットも押して確かめる。誤った入力ではエラーが出て、状態が変わらない",
-  },
-  {
-    target: "ファイルの入出力",
-    check:
-      "書き出したファイルの中身（文字コード・改行・バイト列）と、読み込んだ結果を確かめる。読めないファイル（文字コードの違い・大きすぎる・壊れた形）は断る。OS のファイルのダイアログは画面の操作では動かせないので、テストで差し替えて選んだパスを返し、ダイアログに渡したもの（既定のファイル名など）も確かめる",
-  },
-  {
-    target: "OS ごとの違い",
-    check:
-      "Windows・Linux・macOS で動かす。ショートカットの修飾キー（macOS は Command、ほかは Ctrl）・メニューの形（macOS はアプリの名前のメニューが先頭）・パスの区切りとファイル名に使えない文字・改行を、OS に頼らず決まった結果になるように確かめる",
-  },
-  {
-    target: "終了と再起動",
-    check:
-      "終了して同じデータで起動し直しても、保存した状態が残る。終了の後にアプリのプロセスが残らない",
-  },
-  {
-    target: "画面のない環境",
-    check:
-      "CI などの画面のない Linux では、仮想の画面（xvfb-run）の中で動かす。画面を隠す特別なオプションは使わず、本物と同じ見え方で動かす",
-  },
-  {
-    target: "証拠",
-    check:
-      "操作の区切りごとのスクリーンショット（PNG）と、操作と画面の記録（Playwright のトレースなど）と、テストの結果（JUnit XML など）を証拠の置き場所に残す。秘密の値は写さない",
-  },
-];
-
-/**
- * スマホのアプリの汎用の観点（docs/decisions.md「M7 #235」）。verify の種類に mobile が入るとき、SKILL.md に
- * 決定論で書く。アプリに固有の観点は claude の下書き
- */
-export const MOBILE_PERSPECTIVES: readonly Perspective[] = [
-  {
-    target: "起動と最初の画面",
-    check:
-      "ビルドした本物のアプリをエミュレーター（Android）・シミュレーター（iOS）に入れて起動し、最初の画面が出て操作できるようになるのを、時間ではなく画面の要素が現れることで待ってから操作する。毎回まっさらなアプリのデータで始める（入れ直すか、データを消す）",
-  },
-  {
-    target: "エミュレーター・シミュレーターの起動と片付け",
-    check:
-      "E2E のコマンドが、エミュレーター・シミュレーターの起動から起動の完了を状態（Android は sys.boot_completed、iOS は simctl bootstatus）で待つところ、終わった後の停止までを受け持つ。落ちても止め、プロセスと作った端末を残さない",
-  },
-  {
-    target: "画面の操作",
-    check:
-      "利用者と同じように、タップ・入力・スクロール・戻る操作で画面を動かし、表示と状態（保存したデータ・送ったリクエスト）を確かめる。要素は表示の文言ではなく、変わりにくい識別子（アクセシビリティの ID など）で探す",
-  },
-  {
-    target: "権限の許可と拒否",
-    check:
-      "通知・位置・カメラなどの権限を、許可したときと拒否したときの両方で確かめる。拒否されても落ちず、理由と次にできることを示す。権限は E2E の道具でアプリの起動のときに決め（Maestro の launchApp の permissions など）、OS のダイアログの文言に頼らない",
-  },
-  {
-    target: "回転",
-    check:
-      "縦向きと横向きを切り替えても、入力中の値と選んだものが消えず、横向きの配置（2 列の表示など）に変わる。切り替えた後も操作できる",
-  },
-  {
-    target: "通信が切れたとき",
-    check:
-      "相手のサーバーに届かない・遅い・エラーを返すときに、落ちずにオフラインであることを示し、手元のデータを失わない。つながり直したら、送れなかったものを 1 回だけ送り直す。通信の切断は、E2E が手元のサーバーを止めるか、エラーを返すようにして作る",
-  },
-  {
-    target: "バックグラウンドと復帰",
-    check:
-      "ホームに戻して再び開いても、状態が残る。アプリを終了して起動し直しても、保存したデータが残る",
-  },
-  {
-    target: "OS ごとの違いと動かせない OS",
-    check:
-      "Android と iOS の両方で同じ流れを確かめる。iOS のシミュレーターは macOS でだけ、Android のエミュレーターはハードウェアの仮想化があるときだけ動く。動かせない OS は Okloom が未確認として人に回すので、E2E の中で黙って飛ばさない",
-  },
-  {
-    target: "証拠",
-    check:
-      "操作の区切りごとのスクリーンショット（PNG）と、操作の記録（E2E の道具の出力）と、テストの結果（JUnit XML など）を OS ごとに証拠の置き場所に残す。秘密の値は写さない",
-  },
-  {
-    target: "ストアと実機に触れない",
-    check:
-      "ストアへの提出・テスターへの配布・OTA の更新・実機への署名とインストールはしない（Okloom の hook とゲートが止める）。E2E はエミュレーター・シミュレーターだけで動かす",
-  },
-];
+/** verify スキルの文に残った、#343 より前の汎用の観点の見出し */
+export function legacyGenericHeadings(skill: string): string[] {
+  const lines = new Set(skill.split(/\r?\n/).map((line) => line.trimEnd()));
+  return LEGACY_GENERIC_HEADINGS.filter((heading) => lines.has(heading));
+}
 
 /** API のフレームワーク（依存の名前は stack-detect.ts の表の名前） */
 const API_FRAMEWORKS = new Set([
@@ -768,7 +595,7 @@ export function renderVerifySkill(
     "",
     `# ${VERIFY_SKILL_NAME}（${projectTitle(materials.project.path)}）`,
     "",
-    "このアプリに固有のことだけを書く。E2E の種類ごとの汎用の観点（Web・CLI など）は、Okloom のコアパックが持つ。",
+    `このアプリに固有のことだけを書く。E2E の種類ごとの汎用の観点（Web・CLI・API など）は、Okloom のコアパックのスキル ${CORE_VERIFY_SKILL} が持つので、両方を読む。食い違うところは、このスキルに従う。`,
     "",
     "## 種類",
     "",
@@ -797,46 +624,6 @@ export function renderVerifySkill(
     "",
     ...draft.verify.perspectives.map((p) => `- **${p.target}**：${p.check}`),
     "",
-    ...(draft.verify.kinds.includes("api")
-      ? [
-          "## API で確かめること",
-          "",
-          "どの API にも当てはまる観点（Okloom が決まった文で書く）。上の観点と重なるものは、上を優先する。",
-          "",
-          ...API_PERSPECTIVES.map((p) => `- **${p.target}**：${p.check}`),
-          "",
-        ]
-      : []),
-    ...(draft.verify.kinds.includes("cloud")
-      ? [
-          "## クラウドのジョブ・サービスで確かめること",
-          "",
-          "どのクラウドのジョブ・サービスにも当てはまる観点（Okloom が決まった文で書く）。上の観点と重なるものは、上を優先する。",
-          "",
-          ...CLOUD_PERSPECTIVES.map((p) => `- **${p.target}**：${p.check}`),
-          "",
-        ]
-      : []),
-    ...(draft.verify.kinds.includes("desktop")
-      ? [
-          "## デスクトップアプリで確かめること",
-          "",
-          "どのデスクトップアプリにも当てはまる観点（Okloom が決まった文で書く）。上の観点と重なるものは、上を優先する。",
-          "",
-          ...DESKTOP_PERSPECTIVES.map((p) => `- **${p.target}**：${p.check}`),
-          "",
-        ]
-      : []),
-    ...(draft.verify.kinds.includes("mobile")
-      ? [
-          "## スマホのアプリで確かめること",
-          "",
-          "どのスマホのアプリにも当てはまる観点（Okloom が決まった文で書く）。上の観点と重なるものは、上を優先する。",
-          "",
-          ...MOBILE_PERSPECTIVES.map((p) => `- **${p.target}**：${p.check}`),
-          "",
-        ]
-      : []),
   ];
   return lines.join("\n");
 }
@@ -952,6 +739,7 @@ export function buildLayerPrompt(materials: LayerMaterials): string {
     `- projects は ${paths.map((p) => JSON.stringify(p)).join("・")} をちょうど 1 回ずつ含む`,
     "- map の場所はすべて実在する（Okloom が確かめ、ないものがあれば下書き全体を採らない）",
     "- 観点は、既存の E2E のテスト・README・画面やコマンドの実装から読み取れるものにする。推測で機能を足さない",
+    `- 観点は、このアプリに固有のこと（どの画面・どのコマンド・どの API を、どう確かめるか）だけにする。E2E の種類ごとの汎用の観点（状態コード・終了コード・冪等性・証拠の残し方など、どのアプリにも当てはまるもの）は、Okloom のコアパックのスキル ${CORE_VERIFY_SKILL} が持つので書かない`,
     "- ファイルは書かない（読むだけ）",
     "",
     "## 材料（Okloom が決定論で集めたもの）",
@@ -1412,6 +1200,7 @@ export function formatLayerPullRequestBody(input: LayerPullRequestInput): string
     "- [ ] `.okloom/config.json` の `approval`（上の「承認判定の規則」）の範囲で、人を待たずに自動マージしてよい",
     "- [ ] CLAUDE.md の概要と地図（claude の下書き）が正しく、作業役の前提にしてよい",
     "- [ ] verify スキルの観点（claude の下書き）が、このアプリで確かめるべきことになっている",
+    `- [ ] verify スキルの観点に、どのアプリにも当てはまる汎用の観点（コアパックのスキル ${CORE_VERIFY_SKILL} が持つ）が混ざっていない`,
     "- [ ] 障害用の Issue テンプレートと `.okloom/config.json` の `incident`（上の「障害の Issue」）が運用に合っている。使うラベルがリポジトリにある",
     "- [ ] 足りないもの（上）を、この PR の後にどう補うか",
     ...(proposals.length > 0 ? ["- [ ] 既存のファイルとの差分の案を、どこまで反映するか"] : []),
