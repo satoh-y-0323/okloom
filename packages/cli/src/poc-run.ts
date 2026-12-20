@@ -259,7 +259,7 @@ function smokeRunner(baseCommit: string, measureOnly: boolean): string {
  * ベースのコミットの設定（組織パックを重ねたもの）を読む。新規アプリの PoC では、ベースに設定がないことがある
  * （そのときは null。既定値で動かす）
  */
-function readPocConfig(
+export function readPocConfig(
   repoDir: string,
   baseCommit: string,
   projectDir: string,

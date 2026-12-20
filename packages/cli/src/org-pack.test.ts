@@ -31,6 +31,7 @@ import {
   buildPackSkillsPlugin,
   packContentProblems,
   packEntryIn,
+  readPackStacksAtRef,
   rewritePackEntry,
   withoutCredentials,
 } from "./pack.ts";
@@ -486,6 +487,11 @@ function write(root: string, files: Record<string, string>): void {
   }
 }
 
+const stacks = (name: string) => ({
+  version: 1,
+  stacks: [{ name, description: "説明", reason: "理由", language: "TypeScript" }],
+});
+
 const skill = (name: string, body: string) =>
   `---\nname: ${name}\ndescription: ${name} の説明\n---\n\n${body}\n`;
 
@@ -506,6 +512,9 @@ test("readResolvedConfigAtRef と buildPackSkillsPlugin：ベースのコミッ�
       "会社のチェックリスト",
     ),
     ".okloom/packs/acme/1.0.0/skills/glossary/SKILL.md": skill("glossary", "会社の用語集"),
+    ".okloom/packs/acme/1.0.0/stacks.json": JSON.stringify(stacks("会社の標準")),
+    ".okloom/packs/acme/2.0.0/stacks.json": JSON.stringify(stacks("新しい版の標準")),
+    ".okloom/packs/acme-sales/1.0.0/stacks.json": JSON.stringify(stacks("部署の標準")),
     ".okloom/packs/acme/2.0.0/okloom-pack.json": JSON.stringify(
       pack("acme", {}, { release: "2.0.0" }),
     ),
@@ -557,6 +566,17 @@ test("readResolvedConfigAtRef と buildPackSkillsPlugin：ベースのコミッ�
     buildPackSkillsPlugin({ repoDir: repo, ref: base, projectDir: "app", packs: [], outDir: out }),
     null,
   );
+
+  // 組織の推奨スタック（#345）：固定した版の stacks.json を、層の上から順につなぐ
+  const read = readPackStacksAtRef({ repoDir: repo, ref: base, packs: resolved.config.packs });
+  assert.deepEqual(read.problems, []);
+  assert.deepEqual(
+    read.stacks.map((s) => [s.pack, s.name]),
+    [
+      ["acme", "会社の標準"],
+      ["acme-sales", "部署の標準"],
+    ],
+  );
 });
 
 test("packContentProblems：パックのリポジトリの中身を確かめる", () => {
@@ -567,6 +587,7 @@ test("packContentProblems：パックのリポジトリの中身を確かめる"
       "okloom-pack.json": JSON.stringify(pack("acme", {})),
       "rule-checks.json": JSON.stringify({ version: 1, source: "rules.md", checks: [] }),
       "skills/rules/SKILL.md": skill("rules", "x"),
+      "stacks.json": JSON.stringify(stacks("標準")),
     }),
   );
   assert.deepEqual(ok.problems, []);
@@ -577,8 +598,10 @@ test("packContentProblems：パックのリポジトリの中身を確かめる"
       "skills/rules/SKILL.md": skill("other", "x"),
       "skills/Bad/SKILL.md": "x",
       "skills/empty/notes.md": "x",
+      "stacks.json": JSON.stringify({ version: 1, stacks: [] }),
     }),
   );
+  assert.match(bad.problems.join("\n"), /stacks\.json: stacks: /);
   assert.equal(bad.pack, null);
   assert.match(bad.problems.join("\n"), /okloom-pack\.json がありません/);
   assert.match(bad.problems.join("\n"), /rule-checks\.json: /);
