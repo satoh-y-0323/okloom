@@ -34,6 +34,7 @@ import {
   type Forge,
   ForgeError,
   type Issue,
+  type IssueFilter,
   LABEL_NEEDS_HUMAN,
   LABEL_QUARANTINED,
   LABEL_WAITING_INFO,
@@ -373,7 +374,11 @@ export class LocalForge implements Forge {
 
   // ---- Issue ----
 
-  listOpenIssues(labels: readonly string[]): Issue[] {
+  listOpenIssues(labels: readonly string[], filter: IssueFilter = {}): Issue[] {
+    // 手元のファイルの Issue には担当者がない（okloom run --local は --assignee を断る）
+    if (filter.assignee !== undefined) {
+      throw new ForgeError("お試しモードの Issue は担当者で絞れません");
+    }
     const issues = this.inbox();
     return this.#update((state) =>
       issues.flatMap((issue) => {

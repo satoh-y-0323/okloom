@@ -131,6 +131,12 @@ export type Issue = {
   readonly labels: readonly string[];
 };
 
+/** Issue の一覧の絞り方 */
+export type IssueFilter = {
+  /** 担当者（ログイン名か `@me`）。省略すれば絞らない */
+  readonly assignee?: string | undefined;
+};
+
 /** CI のチェック 1 つ。結果は 3 つに分ける */
 export type PullRequestCheck = {
   readonly name: string;
@@ -266,8 +272,11 @@ export type Forge = {
   ensureLabels(): void;
 
   // ---- Issue ----
-  /** ラベルがすべて付いた、開いている Issue。番号の小さい順 */
-  listOpenIssues(labels: readonly string[]): Issue[];
+  /**
+   * ラベルがすべて付いた、開いている Issue。番号の小さい順。filter.assignee を渡すと、その人（ログイン名か、
+   * 置き場所にログインしている人を指す `@me`）が担当者に含まれる Issue だけを返す（decisions.md「#334」）
+   */
+  listOpenIssues(labels: readonly string[], filter?: IssueFilter): Issue[];
   /** Issue の題名・本文と、その書き手（作った人・本文を書き換えた人・題名を変えた人） */
   issueContent(issue: number): IssueContent;
   /** Issue のコメントと、その書き手 */

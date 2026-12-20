@@ -173,6 +173,7 @@ Write an Issue with the three headings below, in Japanese exactly as shown (Oklo
 okloom run                    # pick up, work, verify, open PRs, auto-merge
 okloom run --no-merge         # stop at the PR
 okloom run --project <dir>    # a project inside a monorepo
+okloom run --assignee @me     # only the Issues assigned to you (3.9)
 ```
 
 Issues that may run at the same time (not large and not risky) run in parallel, up to `maxParallelIssues` in the settings (default 3). To log `claude` in on a machine without a screen (SSH, a scheduler), see "Running on a machine without a screen" in the [README](../../README.md).
@@ -384,6 +385,30 @@ What happens on failure is below. Records are kept in `staging` of the run recor
 
 The "ステージング" section of the PR body shows only the result and counts (passed commands, cleanup, evidence files and HAR request counts), never URLs or log contents. The emergency stop also applies before the deploy (checkpoint `staging`). Scoring (`okloom eval`, `okloom compare`) and security fixes (`okloom security --fix`) never run this stage.
 
+### 3.9 Using it as a team
+
+Each team member can run `okloom run` on their own machine (their own clone). No settings are needed. Running a single runner works as before.
+
+```sh
+okloom run --assignee @me     # only the Issues assigned to you (the person logged in to gh or glab)
+okloom run --assignee alice   # by login name
+```
+
+With `--assignee`, Issues with no assignee and Issues assigned only to other people are not picked up. An Issue with several assignees is picked up if you are one of them. It cannot be used in trial mode (`--local`).
+
+However many people run it on the same repository at the same time, two markers keep them from colliding. Both are git refs on origin that are not branches, so they start no CI and do not show up in the branch list.
+
+| Marker | Purpose |
+|---|---|
+| `refs/okloom/claims/issue-<number>` | Picking up an Issue. Okloom creates it only if it does not exist yet, and only the run that created it picks the Issue up. If another run holds it, Okloom prints `Issue #<number> はほかの実行が取り込んでいるので、取り込みません（実行 ID …）` and moves on to the next Issue. It is removed when the run ends |
+| `refs/okloom/merge-lock` | The auto-merge order. Only the run that holds it merges; the others wait until it is gone. A PR merged later takes in the earlier merge and reruns ① and ② before merging |
+
+The `okloom:in-progress` label is still added for people to see. In trial mode the pick-up marker is a file under `okloom/locks/` in the git common directory. A marker holds only the run ID, the time it was taken and who started the run, never the host name or other local details (anyone can read it in a public repository).
+
+If the repository's permissions or rulesets refuse to create `refs/okloom/`, Okloom stops with the reason. Allow pushes with write access to create refs under `refs/okloom/`.
+
+Okloom cannot tell whether a run on another machine is still alive, so it never removes a stopped run's marker by itself. Check the holder in the waiting message or the `okloom clean` output, and remove the marker once that run has stopped (4.3, 4.4).
+
 ## 4. Stopping and rolling back
 
 ### 4.1 Emergency stop and resume
@@ -414,7 +439,7 @@ okloom retry <run ID>              # redo the run record's Issue from the latest
 okloom retry <run ID> --clean      # remove the old worktree and branch first
 ```
 
-If the run record is still "running" (for example after you killed the runner), add `--force`. Use it only after checking that no other `okloom run` is running.
+If the run record is still "running" (for example after you killed the runner), add `--force`. Use it only after checking that no other `okloom run` is running. `--force` also removes the pick-up marker (3.9) the stopped run left behind before taking it again.
 
 ### 4.4 Cleaning up
 
@@ -423,7 +448,11 @@ okloom clean --dry-run       # show what would be removed
 okloom clean                 # remove the worktrees of finished runs
 okloom clean --branches      # also remove the local branches
 okloom clean --staging       # retry the cleanup of staging environments
+okloom clean --merge-lock    # remove the auto-merge order marker a stopped run left behind
+okloom clean --claim 12      # remove the pick-up marker of Issue #12 a stopped run left behind
 ```
+
+`--merge-lock` and `--claim` show the holder of the marker (3.9) before removing it, and do not clean up worktrees. Removing the marker of a run that is still alive can make merges overlap or pick up an Issue twice, so check that the holder has stopped first. With `--dry-run` they only show the marker that would be removed.
 
 Processes left running inside a worktree are stopped when it is cleaned up.
 

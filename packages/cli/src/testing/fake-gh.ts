@@ -9,7 +9,8 @@
  *
  * 呼び出しは状態の隣の <状態>.calls.jsonl に 1 行ずつ残す。対応するのは次のコマンドだけで、
  * それ以外は終了コード 2 で止まる（テストが、想定していない操作に気づける）。
- *   gh issue list --state open --limit <n> [--label <l>]... --json <fields>
+ *   gh issue list --state open --limit <n> [--label <l>]... [--assignee <名前|@me>] --json <fields>
+ *     （--assignee は状態の assignees で絞る。@me は状態の viewer）
  *   gh issue edit <番号> [--add-label <a,b>] [--remove-label <c>]
  *   gh repo view [<o/r>] --json nameWithOwner（example/repo か、指定したもの）
  *   gh api graphql -f query=<Issue の題名・本文・書き手の問い合わせ> -F owner=<o> -F name=<n> -F number=<番号>
@@ -94,6 +95,8 @@ export type FakeGhIssue = {
   /** 既定は "OPEN" */
   state?: "OPEN" | "CLOSED";
   labels: string[];
+  /** 担当者のログイン名 */
+  assignees?: string[];
   /** Okloom が gh issue comment で書いたコメント（書いた順） */
   comments?: string[];
   /** comments を書いた時刻（ISO 8601。gh issue comment が足す。無い分は 2026-01-01） */
@@ -681,6 +684,9 @@ function handle(statePath: string): void {
 
   if (group === "issue" && command === "list") {
     const wanted = named.get("--label") ?? [];
+    // 担当者で絞る。@me は状態の viewer（gh を使う人）
+    const assigneeArg = one("--assignee");
+    const assignee = assigneeArg === "@me" ? (state.viewer ?? "maintainer") : (assigneeArg ?? null);
     const fields = (one("--json") ?? fail("--json がありません")).split(",");
     const limit = Number(one("--limit") ?? "30");
     const listState = one("--state") ?? "open";
@@ -689,6 +695,7 @@ function handle(statePath: string): void {
     const found = state.issues
       .filter((issue) => listState === "all" || (issue.state ?? "OPEN") === "OPEN")
       .filter((issue) => wanted.every((label) => issue.labels.includes(label)))
+      .filter((issue) => assignee === null || (issue.assignees ?? []).includes(assignee))
       .sort((a, b) => b.number - a.number)
       .slice(0, limit)
       .map((issue) => {

@@ -18,6 +18,7 @@ import {
   ForgeError,
   type ForgeVulnerabilityAlerts,
   type Issue,
+  type IssueFilter,
   type LabelEvent,
   OKLOOM_LABELS,
   PULL_REQUEST_ACTIVITY_KINDS,
@@ -192,11 +193,13 @@ export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
   }
 
   /** ラベルがすべて付いた、開いている Issue。番号の小さい順 */
-  listOpenIssues(labels: readonly string[]): Issue[] {
+  listOpenIssues(labels: readonly string[], filter: IssueFilter = {}): Issue[] {
     const args = ["issue", "list", "--state", "open", "--limit", String(LIST_LIMIT)];
     for (const label of labels) {
       args.push("--label", label);
     }
+    // gh は @me をログインしている人に読み替える
+    if (filter.assignee !== undefined) args.push("--assignee", filter.assignee);
     args.push("--json", "number,title,body,url,labels");
     const stdout = this.#gh(args);
     let raw: unknown;

@@ -40,6 +40,7 @@ import {
   type ForgeCi,
   ForgeError,
   type Issue,
+  type IssueFilter,
   type LabelEvent,
   OKLOOM_LABELS,
   type PullRequestActivity,
@@ -526,8 +527,16 @@ export class GitLab implements Forge, ForgeCi {
 
   // ---- Issue ----
 
-  listOpenIssues(labels: readonly string[]): Issue[] {
-    const query = labels.length === 0 ? "" : `&labels=${encodeURIComponent(labels.join(","))}`;
+  listOpenIssues(labels: readonly string[], filter: IssueFilter = {}): Issue[] {
+    const labelQuery = labels.length === 0 ? "" : `&labels=${encodeURIComponent(labels.join(","))}`;
+    // 担当者で絞る（decisions.md「#334」）。@me は glab でログインしている人（scope=assigned_to_me）
+    const assigneeQuery =
+      filter.assignee === undefined
+        ? ""
+        : filter.assignee === "@me"
+          ? "&scope=assigned_to_me"
+          : `&assignee_username=${encodeURIComponent(filter.assignee)}`;
+    const query = `${labelQuery}${assigneeQuery}`;
     const { items } = this.#pages(`${this.#projectApi()}/issues?state=opened${query}`, ISSUE_PAGES);
     return items
       .map((value) => {

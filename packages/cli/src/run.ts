@@ -177,6 +177,14 @@ import {
   type TraceRecord,
   writeRunRecord,
 } from "./records.ts";
+import {
+  claimLockName,
+  formatOwner,
+  LockError,
+  type LockStore,
+  localLocks,
+  originLocks,
+} from "./remote-lock.ts";
 import { localRemote, originRemote, type RepoRemote } from "./repo-remote.ts";
 import {
   formatHandOffComment,
@@ -320,6 +328,9 @@ perf のコマンドを交互に測り、目標の指標が決めた割合以上
 <番号>-<名前>.md を Issue として取り込み（ラベルは見ない）、ベースは手元のいまのブランチ、合格したコミットは
 手元のブランチに残して push せず、PR の本文と人に回すコメントを ${LOCAL_OUTBOX_DIR}/<番号>.md に書く。
 自動マージはしない。人に回した Issue は、inbox のファイルを書き換えると取り込み直す。
+チームのメンバーそれぞれが自分のマシンで動かしてよい。同じ Issue を二重に取り込まないよう、取り込む前に
+${REMOTE} に取り込みの印（参照 refs/okloom/claims/issue-<番号>）を作り、ほかの実行が持っていれば取り込まずに
+次の Issue に進む。自動マージも ${REMOTE} の印（refs/okloom/merge-lock）で、別のマシンの実行と 1 件ずつ進める。
 緊急停止（okloom stop。手順は docs/emergency-stop.md）の合図があれば、Issue を取り込まずに終わる。
 動いている実行は次の区切り（setup・作業役・検証ゲート・評価役・性能の比較・PR の作成・自動マージの前）で止まり、
 worktree・ブランチ・PR を残して、Issue を取り込む前に戻す（自動マージを止めた PR は人に回す）。
@@ -333,6 +344,8 @@ worktree・ブランチ・PR を残して、Issue を取り込む前に戻す（
   --project <dir>  リポジトリのルートからのプロジェクトのディレクトリ（既定: いまのディレクトリ）
   --base <branch>  ベースブランチ（既定: ${REMOTE} の既定のブランチ。refs/remotes/${REMOTE}/HEAD がなければ git ls-remote・gh で調べる）
   --repo <o/r>     Issue を読むリポジトリ（既定: gh がいまのリポジトリから決める）
+  --assignee <who> 担当者で絞って取り込む。<who> はログイン名か @me（gh・glab でログインしている人）。
+                   担当者のいない Issue と、ほかの人だけの担当の Issue は取り込まない（--local では使えない）
   --no-merge       PR を作るところで止め、自動マージしない
   --local          お試しモード（手元のファイルの Issue。GitHub を使わない。--base の既定はいまのブランチ）
   -h, --help       この説明を表示する
@@ -429,6 +442,8 @@ type RunOptions = {
   readonly base: string | undefined;
   readonly repo: string | undefined;
   readonly merge: boolean;
+  /** 担当者で絞って取り込む（`--assignee`。decisions.md「#334」）。絞らなければ undefined */
+  readonly assignee?: string | undefined;
   /**
    * お試しモード（decisions.md「M7 #230」）。Issue を手元のファイル（local-forge.ts）から読み、ベースは手元の
    * ブランチ、合格したコミットは手元のブランチに残して報告のファイルに書く。自動マージはしない
@@ -514,37 +529,90 @@ function pickIssues(
   projectDir: string,
   output: Output,
   choose: (picked: Picked) => StrategyRecord,
+  team: TeamPick,
 ): Chosen[] {
-  const issues = forge.listOpenIssues(config.issueLabels);
+  const issues = forge.listOpenIssues(
+    config.issueLabels,
+    team.assignee === undefined ? {} : { assignee: team.assignee },
+  );
   const heads = issues.length === 0 ? [] : forge.listOpenPullRequestHeads();
   const candidates = issues.filter((issue) => isPickable(issue, heads));
   if (candidates.length === 0) return [];
   forge.ensureLabels();
   const permissions = new Map<string, Permission>();
   const chosen: Chosen[] = [];
-  for (const listed of candidates) {
-    const picked = admitIssue(
-      forge,
-      config.incident,
-      config.perf,
-      projectDir,
-      listed,
-      permissions,
-      output,
-    );
-    if (picked === undefined) continue;
-    const strategy = choose(picked);
-    if (chosen.length > 0 && strategy.parallelAllowed !== true) {
-      output.stdout(
-        `Issue #${picked.issue.number} はほかの Issue と同時に進めないので、今回は取り込みません（${strategy.reason}）\n`,
+  for (const candidate of candidates) {
+    // 別の clone・別のマシンの実行と取り合わないよう、受け付けるかを決める前に取り込みの印を取る（decisions.md「#334」）
+    const runId = newRunId();
+    const claim = takeClaim(team, candidate.number, runId, output);
+    if (claim === undefined) continue;
+    let keep = false;
+    try {
+      // 印を取る前に読んだ一覧は古いかもしれない（ほかの実行が終えて印を放した直後など）。読み直して確かめる
+      const labels = forge.issueLabels(candidate.number);
+      const listed: Issue = { ...candidate, labels };
+      if (!isPickable(listed, forge.listOpenPullRequestHeads())) {
+        output.stdout(`Issue #${listed.number} はほかの実行が先に進めていたので、取り込みません\n`);
+        continue;
+      }
+      const picked = admitIssue(
+        forge,
+        config.incident,
+        config.perf,
+        projectDir,
+        listed,
+        permissions,
+        output,
       );
-      continue;
+      if (picked === undefined) continue;
+      const strategy = choose(picked);
+      if (chosen.length > 0 && strategy.parallelAllowed !== true) {
+        output.stdout(
+          `Issue #${picked.issue.number} はほかの Issue と同時に進めないので、今回は取り込みません（${strategy.reason}）\n`,
+        );
+        continue;
+      }
+      forge.editLabels(picked.issue.number, { add: [LABEL_IN_PROGRESS] });
+      chosen.push({ picked, strategy, runId, releaseClaim: claim });
+      keep = true;
+      if (strategy.parallelAllowed !== true || chosen.length >= config.maxParallelIssues) break;
+    } finally {
+      if (!keep) claim();
     }
-    forge.editLabels(picked.issue.number, { add: [LABEL_IN_PROGRESS] });
-    chosen.push({ picked, strategy });
-    if (strategy.parallelAllowed !== true || chosen.length >= config.maxParallelIssues) break;
   }
   return chosen;
+}
+
+/** 取り込みに使う、チームで使うための材料（decisions.md「#334」） */
+type TeamPick = {
+  /** 担当者で絞る（`--assignee`）。絞らなければ undefined */
+  readonly assignee?: string | undefined;
+  /** 取り込みの印の置き場所（remote-lock.ts） */
+  readonly locks: LockStore;
+  /** 起動した人（印の持ち主に書く）。わからなければ null */
+  readonly by: string | null;
+};
+
+/**
+ * Issue の取り込みの印を取る。取れたら放す関数を返す。ほかの実行が持っていれば、理由を出して undefined を返す
+ */
+function takeClaim(
+  team: TeamPick,
+  issueNumber: number,
+  runId: string,
+  output: Output,
+): (() => void) | undefined {
+  const name = claimLockName(issueNumber);
+  const taken = team.locks.tryTake(name, {
+    runId,
+    takenAt: new Date().toISOString(),
+    by: team.by,
+  });
+  if (taken.kind === "taken") return () => taken.release();
+  output.stdout(
+    `Issue #${issueNumber} はほかの実行が取り込んでいるので、取り込みません（${formatOwner(taken.owner)}。印: ${team.locks.where(name)}）\n`,
+  );
+  return undefined;
 }
 
 /**
@@ -781,7 +849,9 @@ function pickRetryIssue(
   projectDir: string,
   target: RetryTarget,
   output: Output,
-): Picked | undefined {
+  team: TeamPick,
+  runId: string,
+): { readonly picked: Picked; readonly release: () => void } | undefined {
   const number = target.issueNumber;
   const labels = forge.issueLabels(number);
   const missing = config.issueLabels.filter((label) => !labels.includes(label));
@@ -800,6 +870,40 @@ function pickRetryIssue(
       `Issue #${number} には Okloom の PR が開いています。PR を閉じてからやり直してください`,
     );
   }
+  // 取り込みの印（decisions.md「#334」）。--force なら、止まった実行が残した印を消してから取る
+  const name = claimLockName(number);
+  if (target.force) {
+    const owner = team.locks.holder(name);
+    if (owner !== undefined && team.locks.remove(name)) {
+      output.stdout(
+        `Issue #${number} の取り込みの印を消しました（${formatOwner(owner)}。印: ${team.locks.where(name)}）\n`,
+      );
+    }
+  }
+  const taken = team.locks.tryTake(name, { runId, takenAt: new Date().toISOString(), by: team.by });
+  if (taken.kind === "held") {
+    throw new RunError(
+      `Issue #${number} はほかの実行が取り込んでいます（${formatOwner(taken.owner)}。印: ${team.locks.where(name)}）。その実行が止まっていることを確かめてから、--force を付けてやり直してください`,
+    );
+  }
+  let keep = false;
+  try {
+    const picked = admitRetryIssue(forge, config, projectDir, number, labels, output);
+    keep = picked !== undefined;
+    return picked === undefined ? undefined : { picked, release: () => taken.release() };
+  } finally {
+    if (!keep) taken.release();
+  }
+}
+
+function admitRetryIssue(
+  forge: Forge,
+  config: OkloomConfig,
+  projectDir: string,
+  number: number,
+  labels: readonly string[],
+  output: Output,
+): Picked | undefined {
   forge.ensureLabels();
   const stale = labels.filter((label) => SKIP_LABELS.includes(label));
   if (stale.length > 0) {
@@ -946,15 +1050,65 @@ async function executeRun(
     });
   };
   const { retry } = options;
+  // チームで使う（decisions.md「#334」）：取り込みの印は origin の参照（お試しモードは手元のファイル）に置く
+  const team: TeamPick = {
+    assignee: options.assignee,
+    locks: remote.kind === "local" ? localLocks(repoRoot) : originLocks(repoRoot, env),
+    by: null,
+  };
   let chosen: Chosen[];
   if (retry === undefined) {
     // 依存の脆弱性の知らせ（#298）：取り込みの前に、Dependabot alert ごとの Issue を作る
     syncVulnerabilityAlerts({ forge, config, projectDir, output });
-    chosen = pickIssues(forge, config, projectDir, output, choose);
+    chosen = pickIssues(forge, config, projectDir, output, choose, team);
   } else {
-    const picked = pickRetryIssue(forge, config, projectDir, retry, output);
-    chosen = picked === undefined ? [] : [{ picked, strategy: choose(picked) }];
+    const runId = newRunId();
+    const taken = pickRetryIssue(forge, config, projectDir, retry, output, team, runId);
+    chosen =
+      taken === undefined
+        ? []
+        : [
+            {
+              picked: taken.picked,
+              strategy: choose(taken.picked),
+              runId,
+              releaseClaim: taken.release,
+            },
+          ];
   }
+  try {
+    return await runChosen(
+      chosen,
+      {
+        options,
+        env,
+        repoRoot,
+        projectDir,
+        baseBranch,
+        baseCommit,
+        config,
+        readiness,
+        packs,
+        stackNotes,
+        forge,
+        remote,
+        timing,
+        stopGuard,
+        locks: team.locks,
+        by: team.by,
+      },
+      output,
+    );
+  } finally {
+    // 取り込みの印は、Issue ごとの実行が終わったら（人に回した・失敗したときも）放す
+    for (const c of chosen) c.releaseClaim();
+  }
+}
+
+/** 取り込んだ Issue を進める（1 件なら単独で、複数なら並べて） */
+async function runChosen(chosen: Chosen[], shared: SharedRun, output: Output): Promise<number> {
+  const { options, config } = shared;
+  const { retry } = options;
   if (chosen.length === 0) {
     if (retry !== undefined) {
       output.stderr(`Issue #${retry.issueNumber} を取り込めませんでした\n`);
@@ -963,22 +1117,6 @@ async function executeRun(
     output.stdout(`取り込む Issue はありません（ラベル: ${config.issueLabels.join(", ")}）\n`);
     return 0;
   }
-  const shared: SharedRun = {
-    options,
-    env,
-    repoRoot,
-    projectDir,
-    baseBranch,
-    baseCommit,
-    config,
-    readiness,
-    packs,
-    stackNotes,
-    forge,
-    remote,
-    timing,
-    stopGuard,
-  };
   const [only] = chosen;
   if (chosen.length === 1 && only !== undefined) {
     return (await runIssue(shared, only, output)).exitCode;
@@ -1028,8 +1166,13 @@ async function executeRun(
   return exitCode;
 }
 
-/** 取り込んだ Issue と、その構成と effort */
-type Chosen = { readonly picked: Picked; readonly strategy: StrategyRecord };
+/** 取り込んだ Issue と、その構成と effort・実行 ID・取り込みの印を放す関数 */
+type Chosen = {
+  readonly picked: Picked;
+  readonly strategy: StrategyRecord;
+  readonly runId: string;
+  readonly releaseClaim: () => void;
+};
 
 /** 1 回の okloom run の中で、Issue ごとの実行が共有するもの */
 type SharedRun = {
@@ -1050,6 +1193,10 @@ type SharedRun = {
   readonly timing: MergeTiming;
   /** 同時に動く検証ゲートの E2E の順番。並べないときは undefined */
   readonly e2eTurn?: E2eTurn | undefined;
+  /** 別の clone・別のマシンと共有する印（取り込みと自動マージの順番。decisions.md「#334」） */
+  readonly locks: LockStore;
+  /** 起動した人（印の持ち主と実行記録に書く）。わからなければ null */
+  readonly by: string | null;
   /** 緊急停止の合図を区切りごとに読む（stop.ts。decisions.md「M7 #227」） */
   readonly stopGuard: StopGuard;
 };
@@ -1058,8 +1205,13 @@ type SharedRun = {
 type IssueRunResult = { readonly exitCode: number; readonly record: RunRecord | null };
 
 /** ランナーが利用者に理由を示して止まる失敗（git・gh・設定）か */
-function isRunnerError(error: unknown): boolean {
-  return error instanceof RunError || error instanceof ForgeError || error instanceof ConfigError;
+function isRunnerError(error: unknown): error is Error {
+  return (
+    error instanceof RunError ||
+    error instanceof ForgeError ||
+    error instanceof ConfigError ||
+    error instanceof LockError
+  );
 }
 
 /** 行の頭に prefix を付けて出す Output（並べた Issue の出力を見分ける） */
@@ -1128,7 +1280,7 @@ async function runIssue(
   const { retry } = options;
   const { stackNotes } = shared;
 
-  const runId = newRunId();
+  const { runId } = chosen;
   const stateDir = repoStateDir(env, repoRoot);
   const runDir = join(runsDirOf(repoRoot), runId);
   const worktree = join(stateDir, "worktrees", runId);
@@ -1314,6 +1466,8 @@ async function runIssue(
             remote: shared.remote,
             timing: shared.timing,
             e2eTurn: shared.e2eTurn,
+            locks: shared.locks,
+            by: shared.by,
             issueLabels: issue.labels,
             issueDigest: digest,
             issueAnswers: picked.incident?.answers ?? [],
@@ -2595,6 +2749,10 @@ type PullRequestContext = PassedResult & {
   readonly timing: MergeTiming;
   /** 同時に動く検証ゲートの E2E の順番。並べないときは undefined */
   readonly e2eTurn: E2eTurn | undefined;
+  /** 別の clone・別のマシンと共有する印（自動マージの順番。decisions.md「#334」） */
+  readonly locks: LockStore;
+  /** 起動した人 */
+  readonly by: string | null;
   readonly issueLabels: readonly string[];
   /** 取り込んだときの Issue の題名と本文の指紋 */
   readonly issueDigest: string;
@@ -2716,6 +2874,8 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       output,
       timing: context.timing,
       e2eTurn: context.e2eTurn,
+      locks: context.locks,
+      by: context.by,
       stop: () => {
         found.stop = context.stopGuard("merge");
         return found.stop === null ? null : formatStopReason(found.stop);
@@ -2832,6 +2992,7 @@ export async function runCommand(
     repo?: string;
     "no-merge"?: boolean;
     local?: boolean;
+    assignee?: string;
     help?: boolean;
   };
   try {
@@ -2841,6 +3002,7 @@ export async function runCommand(
         project: { type: "string" },
         base: { type: "string" },
         repo: { type: "string" },
+        assignee: { type: "string" },
         "no-merge": { type: "boolean" },
         local: { type: "boolean" },
         help: { type: "boolean", short: "h" },
@@ -2858,6 +3020,16 @@ export async function runCommand(
     output.stdout(RUN_HELP);
     return 0;
   }
+  if (values.assignee !== undefined && values.local === true) {
+    output.stderr(
+      "okloom run: --assignee はお試しモード（--local）では使えません（手元のファイルの Issue には担当者がありません）\n",
+    );
+    return 1;
+  }
+  if (values.assignee !== undefined && values.assignee.trim() === "") {
+    output.stderr("okloom run: --assignee に担当者（ログイン名か @me）を指定してください\n");
+    return 1;
+  }
   try {
     return await execute(
       {
@@ -2866,13 +3038,14 @@ export async function runCommand(
         repo: values.repo,
         merge: values["no-merge"] !== true,
         local: values.local === true,
+        assignee: values.assignee?.trim(),
       },
       output,
       env,
       cwd,
     );
   } catch (error) {
-    if (error instanceof RunError || error instanceof ForgeError || error instanceof ConfigError) {
+    if (isRunnerError(error)) {
       output.stderr(`okloom run: ${error.message}\n`);
       return 1;
     }
@@ -2988,7 +3161,7 @@ export async function retryCommand(
       repoRoot,
     );
   } catch (error) {
-    if (error instanceof RunError || error instanceof ForgeError || error instanceof ConfigError) {
+    if (isRunnerError(error)) {
       output.stderr(`okloom retry: ${error.message}\n`);
       return 1;
     }

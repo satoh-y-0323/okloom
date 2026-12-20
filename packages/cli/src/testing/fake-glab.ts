@@ -14,7 +14,8 @@
  *
  *   GET  projects/<p>                                    プロジェクト（default_branch・only_allow_merge_if_pipeline_succeeds・ci_config_path）
  *   GET  projects/<p>/labels・POST projects/<p>/labels・PUT projects/<p>/labels/<名前>
- *   GET  projects/<p>/issues?state=opened&labels=<a,b>   開いている Issue
+ *   GET  projects/<p>/issues?state=opened&labels=<a,b>   開いている Issue（scope=assigned_to_me・assignee_username で
+ *                                                         状態の assignees の担当者に絞る）
  *   GET  projects/<p>/issues/<iid>・PUT projects/<p>/issues/<iid>（add_labels・remove_labels・state_event）
  *   POST projects/<p>/issues/<iid>/notes・POST projects/<p>/issues
  *   GET  projects/<p>/issues/<iid>/resource_label_events
@@ -74,6 +75,8 @@ export type FakeGlabIssue = {
   /** 既定は "opened" */
   state?: "opened" | "closed";
   labels: string[];
+  /** 担当者のユーザー名 */
+  assignees?: string[];
   /** コメント（Okloom が書いたものと、ほかの人のもの。書いた順） */
   notes?: FakeGlabNote[];
   labelEvents?: FakeGlabLabelEvent[];
@@ -506,6 +509,12 @@ function handle(statePath: string): void {
       state.issues
         .filter((i) => (i.state ?? "opened") === (params.get("state") ?? "opened"))
         .filter((i) => wanted.every((label) => i.labels.includes(label)))
+        .filter((i) => {
+          // 担当者で絞る：scope=assigned_to_me は viewer、assignee_username はその名前
+          const who =
+            params.get("scope") === "assigned_to_me" ? viewer : params.get("assignee_username");
+          return who === null || (i.assignees ?? []).includes(who);
+        })
         .map((i) => issueJson(state, i)),
     );
   } else if (key === "POST issues") {

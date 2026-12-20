@@ -32,6 +32,14 @@ import { isEvidencePath, readConfigAtRef } from "./config.ts";
 import { findProcessesIn, formatSweep, sweepLeftoverProcesses } from "./leftover-processes.ts";
 import { type Liveness, livenessOf } from "./liveness.ts";
 import { evalsDirOf, type RunRecord, readRunRecords, runsDirOf } from "./records.ts";
+import {
+  claimLockName,
+  formatOwner,
+  LockError,
+  localLocks,
+  MERGE_LOCK_NAME,
+  originLocks,
+} from "./remote-lock.ts";
 import { hasPendingStagingCleanup, retryRunStagingCleanup } from "./staging-cleanup.ts";
 
 /** eval.ts の EVAL_RESULT_FILE の写し（eval.ts → run.ts → clean.ts の循環を避ける。clean.test.ts が食い違いを検出する） */
@@ -57,6 +65,12 @@ okloom eval・okloom compare の採点（okloom/evals/）が残した worktree �
 片付けのコマンドを動かす。結果は run.json の staging.cleanup.retries に残す。付けなければ、
 片付けが残っている実行を示すだけにする。
 
+チームで使う印（origin の参照 refs/okloom/。docs/decisions.md「#334」）は、止まった実行が残したときだけ人が
+消す。--merge-lock は自動マージの順番の印を、--claim <番号> はその Issue の取り込みの印を、持ち主を表示して
+から消す（origin がなければ、お試しモードの git の共通ディレクトリの下の印）。どちらかを付けたときは、印だけを
+消して worktree は片付けない。まだ動いている実行の印を消すと、マージが重なったり Issue を二重に取り込んだり
+するので、持ち主の実行が止まっていることを確かめてから使う。
+
 終了コード: 0 = 片付けた（片付けるものがなかった）、1 = 消せないもの・片付けられない一時環境があった
 
 オプション:
@@ -64,6 +78,9 @@ okloom eval・okloom compare の採点（okloom/evals/）が残した worktree �
                push していないコミットは消える（採点のブランチは、これがなくても消す）
   --force      コミットされていない変更があっても worktree を消す
   --staging    ステージングの一時環境の片付けが落ちた実行の、片付けをやり直す
+  --merge-lock 止まった実行が残した、自動マージの順番の印（origin の refs/okloom/merge-lock）を消す
+  --claim <番号>
+               止まった実行が残した、Issue の取り込みの印（origin の refs/okloom/claims/issue-<番号>）を消す
   --dry-run    消さずに、消すものを表示する
   -h, --help   この説明を表示する
 `;
@@ -192,6 +209,8 @@ export function cleanCommand(
     force?: boolean;
     "dry-run"?: boolean;
     staging?: boolean;
+    "merge-lock"?: boolean;
+    claim?: string[];
     help?: boolean;
   };
   try {
@@ -202,6 +221,8 @@ export function cleanCommand(
         force: { type: "boolean" },
         "dry-run": { type: "boolean" },
         staging: { type: "boolean" },
+        "merge-lock": { type: "boolean" },
+        claim: { type: "string", multiple: true },
         help: { type: "boolean", short: "h" },
       },
       strict: true,
@@ -217,6 +238,14 @@ export function cleanCommand(
     output.stdout(CLEAN_HELP);
     return 0;
   }
+  if (values["merge-lock"] === true || values.claim !== undefined) {
+    return cleanLocks(
+      { mergeLock: values["merge-lock"] === true, claims: values.claim ?? [] },
+      values["dry-run"] === true,
+      output,
+      cwd,
+    );
+  }
   const options: CleanOptions = {
     branches: values.branches === true,
     force: values.force === true,
@@ -231,6 +260,56 @@ export function cleanCommand(
     return 1;
   }
   return cleanAll(runsDir, options, output, cwd);
+}
+
+/** チームで使う印を消す（decisions.md「#334」）。持ち主を表示してから消す */
+function cleanLocks(
+  target: { readonly mergeLock: boolean; readonly claims: readonly string[] },
+  dryRun: boolean,
+  output: Output,
+  cwd: string,
+): number {
+  const numbers: number[] = [];
+  for (const text of target.claims) {
+    if (!/^[1-9][0-9]*$/.test(text)) {
+      output.stderr(`okloom clean: --claim には Issue の番号を指定してください: ${text}\n`);
+      return 1;
+    }
+    numbers.push(Number(text));
+  }
+  const names = [
+    ...(target.mergeLock ? [MERGE_LOCK_NAME] : []),
+    ...numbers.map((n) => claimLockName(n)),
+  ];
+  try {
+    const top = git(["rev-parse", "--show-toplevel"], cwd);
+    if (!top.ok) throw new LockError(top.out);
+    const locks = git(["remote", "get-url", "origin"], top.out).ok
+      ? originLocks(top.out)
+      : localLocks(top.out);
+    for (const name of names) {
+      const owner = locks.holder(name);
+      const where = locks.where(name);
+      if (owner === undefined) {
+        output.stdout(`印はありません: ${where}\n`);
+        continue;
+      }
+      if (dryRun) {
+        output.stdout(`消す印: ${where}（${formatOwner(owner)}）\n`);
+        continue;
+      }
+      output.stdout(
+        locks.remove(name)
+          ? `印を消しました: ${where}（${formatOwner(owner)}）\n`
+          : `印はもうありませんでした: ${where}\n`,
+      );
+    }
+  } catch (error) {
+    if (!(error instanceof LockError)) throw error;
+    output.stderr(`okloom clean: ${error.message}\n`);
+    return 1;
+  }
+  return 0;
 }
 
 async function cleanAll(
