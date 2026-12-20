@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { discoverCommands } from "./command-discovery.ts";
 import { readEvalSet } from "./eval-set.ts";
 import type { Attempt, Executor } from "./readiness.ts";
 import {
@@ -23,6 +24,7 @@ import {
   verifyScaffold,
 } from "./scaffold.ts";
 import type { Stack, StackFile } from "./stack.ts";
+import { repoViewOf } from "./stack-detect.ts";
 
 /** 同梱のパック（packs/）の監査のコマンド。パックのデータとして持つ（decisions.md「#346」） */
 const AUDIT = {
@@ -536,6 +538,20 @@ test("パックのない言語は、作業役が書いた okloom-commands.json �
   const setupRan: string[] = [];
   assert.equal((await verify("setup", setupRan, [])).ok, true);
   assert.deepEqual(setupRan, ["go mod download"]);
+
+  // 骨組みの外（okloom init --commands・okloom run が使う発見）は、作業役が書いた宣言を読まない。作業役がこのファイルを
+  // 書き換えても、Okloom が動かすコマンドは変わらない（設定の正本は .okloom/config.json）
+  const plain = discoverCommands(repoViewOf(dir), stack)[0];
+  assert.deepEqual(plain?.candidates, []);
+  const declared = discoverCommands(repoViewOf(dir), stack, { declared: true })[0];
+  assert.deepEqual(
+    declared?.candidates.map((c) => [c.stage, c.command, c.sources[0]?.kind]),
+    [
+      ["setup", "go mod download", "declared"],
+      ["check", "go run ./scripts/check", "declared"],
+      ["e2e", "go run ./scripts/e2e", "declared"],
+    ],
+  );
 });
 
 test("E2E の段は、E2E が作ったファイルを証拠に写し、証拠がなければ落とす", async () => {

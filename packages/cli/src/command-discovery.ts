@@ -11,7 +11,8 @@
  * 3. README：コードブロックとインラインのコードのうち、知っている道具（npm・uv など）で始まるもの
  * 4. スタック：パッケージマネージャと lock ファイルから依存のインストール、Python の道具（ruff・mypy・pytest）
  * 5. 作業役の宣言：新規アプリの骨組みで、Okloom が道具を知らない言語のために作業役が書いた `okloom-commands.json`
- *    （scaffold-commands.ts）。上の場所で何も見つからなかった段（setup・check・E2E）にだけ使う
+ *    （scaffold-commands.ts）。骨組みの中（`DiscoverOptions` の declared）でだけ読み、上の場所で何も見つからなかった段
+ *    （setup・check・E2E）にだけ使う
  *
  * ファイルを書き換えるコマンド（`--write`・`--fix` など）は check に入れず、外した理由を残す。
  * ここではコマンドを動かさない。動かして確かめるのは readiness.ts。
@@ -802,11 +803,19 @@ function sourceText(sources: readonly Source[]): string {
   return sources.map((s) => `${s.file}: ${s.detail}`).join(" / ");
 }
 
+/**
+ * 発見の選び方。declared は、作業役が書いた `okloom-commands.json` を候補にするか。新規アプリの骨組み
+ * （`okloom init --scaffold`）の中だけで true にする。ほかでは読まない（作業役がこのファイルを書き換えて、Okloom が
+ * 動かすコマンドを変えられないように。設定の正本は `.okloom/config.json`。docs/decisions.md「#346」）
+ */
+export type DiscoverOptions = { readonly declared?: boolean };
+
 /** 1 つのプロジェクトの候補を決める */
 export function discoverProject(
   view: RepoView,
   project: Project,
   ciCommands: readonly CiCommand[],
+  options: DiscoverOptions = {},
 ): ProjectCommands {
   const notes: string[] = [];
   const { raws: stackRaws, runners } = stackCandidates(view, project, notes);
@@ -960,7 +969,9 @@ export function discoverProject(
         a.order - b.order,
     )
     .map(({ order: _, ...candidate }) => candidate);
-  candidates.push(...declaredCandidates(view, project.path, candidates, excluded, notes));
+  if (options.declared === true) {
+    candidates.push(...declaredCandidates(view, project.path, candidates, excluded, notes));
+  }
   candidates.sort((a, b) => stageOrder[a.stage] - stageOrder[b.stage]);
   return { path: project.path, candidates, excluded, notes };
 }
@@ -1023,14 +1034,18 @@ function declaredCandidates(
 }
 
 /** すべてのプロジェクトの候補を決める。CI の定義はルートの `.github/workflows/` から読む */
-export function discoverCommands(view: RepoView, stack: StackFile): ProjectCommands[] {
+export function discoverCommands(
+  view: RepoView,
+  stack: StackFile,
+  options: DiscoverOptions = {},
+): ProjectCommands[] {
   const ciCommands: CiCommand[] = [];
   for (const file of view.files) {
     if (/^\.github\/workflows\/[^/]+\.ya?ml$/.test(file)) {
       ciCommands.push(...parseWorkflow(file, view.read(file) ?? ""));
     }
   }
-  return stack.projects.map((project) => discoverProject(view, project, ciCommands));
+  return stack.projects.map((project) => discoverProject(view, project, ciCommands, options));
 }
 
 export { sourceText };

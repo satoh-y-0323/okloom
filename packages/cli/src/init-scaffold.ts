@@ -74,6 +74,11 @@ import {
   type VerifyStage,
   verifyScaffold,
 } from "./scaffold.ts";
+import {
+  DECLARED_STAGES,
+  parseScaffoldCommands,
+  SCAFFOLD_COMMANDS_FILE,
+} from "./scaffold-commands.ts";
 import { readStackFile, STACK_FILE, type StackFile } from "./stack.ts";
 import { repoViewOf } from "./stack-detect.ts";
 import { withoutStagingAliases } from "./staging.ts";
@@ -253,6 +258,10 @@ export function formatScaffoldPullRequestBody(input: {
   readonly cutoff: string;
   readonly audit: AuditResult | null;
   readonly unverified: readonly string[];
+  /** 作業役が書いたコマンドの宣言（okloom-commands.json の中身）。なければ null */
+  readonly declared?: string | null;
+  /** 宣言のファイルを設定のコミットで消したか */
+  readonly declaredRemoved?: boolean;
   readonly summary: string;
   readonly evaluation: string | null;
   readonly costUsd: number | null;
@@ -290,6 +299,31 @@ export function formatScaffoldPullRequestBody(input: {
   if (input.unverified.length > 0) {
     lines.push("", "## 未確認", "");
     for (const item of input.unverified) lines.push(`- ${item}`);
+  }
+  const declared =
+    input.declared === undefined || input.declared === null
+      ? null
+      : parseScaffoldCommands(input.declared);
+  if (declared !== null) {
+    lines.push("", "## 作業役が書いたコマンドと出典", "");
+    if (!declared.ok) {
+      lines.push(`\`${SCAFFOLD_COMMANDS_FILE}\` を読めません: ${declared.reason}`);
+    } else {
+      for (const stage of DECLARED_STAGES) {
+        for (const entry of declared.value[stage]) {
+          lines.push(`- ${stage} \`${entry.command}\``);
+          for (const source of entry.sources) {
+            lines.push(`  - ${source.title}: ${source.url}（${source.retrievedAt} 取得）`);
+          }
+        }
+      }
+    }
+    lines.push(
+      "",
+      input.declaredRemoved === true
+        ? `\`${SCAFFOLD_COMMANDS_FILE}\` は、設定（\`${CONFIG_FILE}\`）を作ったので、設定と準備の報告のコミットで消しました。これからは \`${CONFIG_FILE}\` が正本です。`
+        : `\`${SCAFFOLD_COMMANDS_FILE}\` は、設定を作れなかったので残しました。`,
+    );
   }
   lines.push("", "## 作業役のまとめ", "", input.summary === "" ? "（なし）" : input.summary);
   if (input.evaluation !== null) lines.push("", "## 評価役の判定", "", input.evaluation);
@@ -354,6 +388,12 @@ export function formatScaffoldPullRequestBody(input: {
   );
   if (input.costUsd !== null) lines.push("", `claude の費用: $${input.costUsd.toFixed(2)}`);
   return `${lines.join("\n")}\n`;
+}
+
+/** 作業役が書いたコマンドの宣言のファイルの中身。なければ null */
+function readDeclared(projectAbs: string): string | null {
+  const path = join(projectAbs, SCAFFOLD_COMMANDS_FILE);
+  return existsSync(path) ? readFileSync(path, "utf8") : null;
 }
 
 /** 依存の監査を動かした結果（コマンドはパックのデータ） */
@@ -608,8 +648,21 @@ async function build(input: {
     mustGit(["add", "--", ...evals], workDir);
     commitAsOkloom("初期の評価セット（Okloom に同梱した共通の評価セット）", workDir);
     // 2. コマンドを動かして報告と設定を作る（okloom init --commands --run と同じ処理）
+    // 作業役が書いたコマンドの宣言（パックのない言語）を、消す前に読んでおく。未確認の項目と PR の本文に出典を残す
+    const discovered =
+      discoverCommands(repoViewOf(workDir), stackFile, { declared: true })[0] ?? null;
+    const unverified = unverifiedOf(target, discovered);
+    const declaredText = readDeclared(workDir);
     const commandsExit = await commandsCommand(
-      { root: workDir, run: true, runs, timeoutSeconds, json: false, now: options.now },
+      {
+        root: workDir,
+        run: true,
+        runs,
+        timeoutSeconds,
+        json: false,
+        now: options.now,
+        declaredCommands: true,
+      },
       prefixed(output, "  "),
     );
     const readiness = readReadinessFile(workDir);
@@ -626,8 +679,12 @@ async function build(input: {
       added.push(CONFIG_FILE);
     }
     const present = added.filter((file) => existsSync(join(workDir, file)));
-    if (present.length > 0) {
-      mustGit(["add", "--", ...present], workDir);
+    // 宣言のファイルは、設定（.okloom/config.json）を作ったら消す。設定の正本は .okloom/config.json で、
+    // 出典は PR の本文と準備の報告（readiness.json の根拠）に残す（decisions.md「#346」）
+    const removeDeclared = declaredText !== null && rendered.text !== null;
+    if (removeDeclared) mustGit(["rm", "--quiet", "--", SCAFFOLD_COMMANDS_FILE], workDir);
+    if (present.length > 0 || removeDeclared) {
+      if (present.length > 0) mustGit(["add", "--", ...present], workDir);
       commitAsOkloom("Okloom の設定と準備の報告（okloom init --commands --run）", workDir);
     }
     // 3. 準備完了の判定（okloom ready と同じ）
@@ -656,10 +713,6 @@ async function build(input: {
     }
     const dependencies =
       knowledge === null ? null : lockedDependencies(workDir, knowledge.scaffold.lockReader);
-    const unverified = unverifiedOf(
-      target,
-      discoverCommands(repoViewOf(workDir), stackFile)[0] ?? null,
-    );
     // 5. push して PR
     const pushed = git(["push", "--quiet", REMOTE, `HEAD:refs/heads/${branch}`], worktree);
     if (!pushed.ok) {
@@ -688,6 +741,8 @@ async function build(input: {
         cutoff: resolutionCutoff(now),
         audit,
         unverified,
+        declared: declaredText,
+        declaredRemoved: removeDeclared,
         summary: result.workerSummary,
         evaluation: result.evaluation?.verdict?.summary ?? null,
         costUsd: cost(),

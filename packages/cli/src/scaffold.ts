@@ -236,7 +236,7 @@ export function unverifiedOf(target: ScaffoldTarget, discovered: ProjectCommands
   );
   if (declared.length > 0) {
     out.push(
-      `コマンド：${declared.map((c) => `${c.stage} \`${c.command}\``).join("・")} は、作業役が ${SCAFFOLD_COMMANDS_FILE} に書いたものです（出典は同じファイル）。評価役が中身を判定しましたが、型・lint・テストと E2E を本当に動かしているかを人が確かめてください`,
+      `コマンド：${declared.map((c) => `${c.stage} \`${c.command}\``).join("・")} は、作業役が ${SCAFFOLD_COMMANDS_FILE} に書いたものです（出典は下の「作業役が書いたコマンドと出典」）。評価役が中身を判定しましたが、型・lint・テストと E2E を本当に動かしているかを人が確かめてください`,
     );
   }
   return out;
@@ -518,7 +518,7 @@ export async function verifyScaffold(options: {
   if (!target.ok) return { ok: false, problems: target.problems, evidence: [] };
   const { project, knowledge } = target.value;
   const projectAbs = join(repoTop, project.path);
-  const discovered = discoverCommands(repoViewOf(repoTop), stack)[0];
+  const discovered = discoverCommands(repoViewOf(repoTop), stack, { declared: true })[0];
   const candidates = discovered?.candidates ?? [];
   const of = (s: Candidate["stage"]): Candidate[] => candidates.filter((c) => c.stage === s);
   const problems: string[] = [];

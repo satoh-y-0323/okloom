@@ -474,6 +474,21 @@ test("パックのない言語（Go）も断らず、作業役が書いたコマ
   assert.match(pr.body, /言語ごとの知識のパックがありません（go（go））/);
   assert.match(pr.body, /check `node scripts\/check\.mjs`/);
   assert.match(pr.body, /未確認：言語ごとの知識のパックに監査のコマンドがない/);
+  // 作業役が書いた宣言は、設定を作ったコミットで消し、出典は PR の本文と準備の報告に残す
+  assert.match(pr.body, /## 作業役が書いたコマンドと出典/);
+  assert.match(
+    pr.body,
+    /check `node scripts\/check\.mjs`\n {2}- Go: Add a test: https:\/\/go\.dev\/doc\/tutorial\/add-a-test（2026-12-21 取得）/,
+  );
+  assert.match(pr.body, /設定と準備の報告のコミットで消しました/);
+  const goFiles = git(["ls-tree", "-r", "--name-only", pr.head], goRemote).split("\n");
+  assert.ok(!goFiles.includes("okloom-commands.json"), goFiles.join(", "));
+  const skeletonFiles = git(["ls-tree", "-r", "--name-only", `${pr.head}~2`], goRemote).split("\n");
+  assert.ok(skeletonFiles.includes("okloom-commands.json"), skeletonFiles.join(", "));
+  assert.match(
+    git(["show", `${pr.head}:.okloom/readiness.json`], goRemote),
+    /https:\/\/go\.dev\/doc\/tutorial\/add-a-test/,
+  );
 
   // 設定は作業役が書いたコマンドから作る（okloom init --commands --run と同じ発見が宣言を見つける）
   const config = JSON.parse(git(["show", `${pr.head}:.okloom/config.json`], goRemote));
