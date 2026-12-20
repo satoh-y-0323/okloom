@@ -138,9 +138,16 @@ GitHub や GitLab を整える前に、手元の git のリポジトリだけで
 Okloom は gitlab.com と自前の GitLab でも動きます。Issue・マージリクエスト・パイプラインを待つ・自動マージを、GitHub と同じ検証と安全対策で通します。
 
 1. `glab` を入れて `glab auth login` でログインする（自前の GitLab は `glab auth login --hostname <ホスト>`）
-2. `origin` が gitlab.com なら、そのまま GitLab として動きます。自前の GitLab は、クローンごとに 1 回 `git config okloom.forge gitlab` を設定します
-3. Issue を書く人と書き換える人には、プロジェクトの Developer 以上の役割が要ります
-4. あとは GitHub と同じく `okloom run` で動かします。PR を作るところで、マージリクエストを作ります
+2. `origin` が HTTPS（`https://gitlab.com/...`）なら、git の資格情報を glab に任せる設定を、クローンごとに 1 回入れます。`glab auth login` だけでは、git の `push`・`fetch`・`ls-remote` は glab の資格情報を使いません。この設定がないと、`okloom run` が作業ブランチやチームで使う印（`refs/okloom/`）を push するところで、認証に断られるか、資格情報の入力を待って止まります。自前の GitLab は `gitlab.com` を自分のホストに置き換えます。`origin` が SSH（`git@gitlab.com:...`）なら、この設定は要りません
+
+   ```sh
+   git config credential.https://gitlab.com.helper ""
+   git config --add credential.https://gitlab.com.helper "!glab auth git-credential"
+   ```
+
+3. `origin` が gitlab.com なら、そのまま GitLab として動きます。自前の GitLab は、クローンごとに 1 回 `git config okloom.forge gitlab` を設定します
+4. Issue を書く人と書き換える人には、プロジェクトの Developer 以上の役割が要ります
+5. あとは GitHub と同じく `okloom run` で動かします。PR を作るところで、マージリクエストを作ります
 
 `okloom security` は GitLab では動きません（GitHub のセキュリティアドバイザリーが前提のため）。
 

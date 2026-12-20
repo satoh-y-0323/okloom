@@ -138,9 +138,16 @@ The `.okloom/config.json` and the run records from trial mode stay as they are. 
 Okloom also works with gitlab.com and self-managed GitLab. Issues, merge requests, waiting for the pipeline and auto-merge go through the same verification and safety checks as on GitHub.
 
 1. Install `glab` and log in with `glab auth login` (`glab auth login --hostname <host>` for a self-managed GitLab)
-2. If `origin` is on gitlab.com, Okloom uses GitLab. For a self-managed GitLab, set `git config okloom.forge gitlab` once per clone
-3. People who write or edit Issues need the Developer role or higher in the project
-4. Then run `okloom run` as on GitHub. Okloom opens a merge request where it would open a PR
+2. If `origin` uses HTTPS (`https://gitlab.com/...`), let glab provide git's credentials by adding this setting once per clone. `glab auth login` alone does not make git's `push`, `fetch` and `ls-remote` use glab's credentials. Without this setting, `okloom run` is refused authentication, or stops waiting for credentials, when it pushes the work branch or the team markers (`refs/okloom/`). For a self-managed GitLab, replace `gitlab.com` with your host. If `origin` uses SSH (`git@gitlab.com:...`), you do not need this setting
+
+   ```sh
+   git config credential.https://gitlab.com.helper ""
+   git config --add credential.https://gitlab.com.helper "!glab auth git-credential"
+   ```
+
+3. If `origin` is on gitlab.com, Okloom uses GitLab. For a self-managed GitLab, set `git config okloom.forge gitlab` once per clone
+4. People who write or edit Issues need the Developer role or higher in the project
+5. Then run `okloom run` as on GitHub. Okloom opens a merge request where it would open a PR
 
 `okloom security` does not work on GitLab (it relies on GitHub security advisories).
 
