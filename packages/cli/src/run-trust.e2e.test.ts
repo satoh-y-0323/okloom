@@ -104,7 +104,8 @@ test("書き込み権限のない人が書いた Issue は、ラベルが付い�
   // 権限は人ごとに 1 回だけ読む。bot と消えたアカウントは読まない
   const asked = s
     .ghCalls()
-    .filter((args) => args[0] === "api" && args[1] !== "graphql")
+    // 起動した人を読む gh api user（#334）は権限の問い合わせではない
+    .filter((args) => args[0] === "api" && args[1] !== "graphql" && args[1] !== "user")
     .map((args) => /collaborators\/([^/]+)\/permission$/.exec(args[1] ?? "")?.[1]);
   assert.deepEqual(asked.sort(), ["dev", "maintainer", "outsider", "triager"]);
 });
