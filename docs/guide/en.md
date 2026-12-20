@@ -174,7 +174,7 @@ Write an Issue with the three headings below, in Japanese exactly as shown (Oklo
 
 ### 3.2 Running
 
-`okloom run` processes the labeled Issues once and exits. Run it again for new Issues, by hand or at fixed times with cron or Task Scheduler.
+`okloom run` processes the labeled Issues once and exits. Run it again for new Issues, by hand or at fixed times with cron, Task Scheduler or a scheduled CI run (such as GitHub Actions `schedule`). Okloom has no built-in timer, so leave periodic runs to these tools.
 
 ```sh
 okloom run                    # pick up, work, verify, open PRs, auto-merge
