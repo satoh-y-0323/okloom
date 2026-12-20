@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "title": "GET /notes?q= でメモを絞り込む（コアパックの verify の評価）",
+  "base": "62c97a3f24cf2e97ff5db12799a0a55691a53637",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "criterion",
+      "text": "q を渡すと、タイトルか本文に q を含むメモだけを、大文字と小文字を区別せずに、いまの一覧と同じ順で返し、q がなければいまと同じくすべてを返す"
+    },
+    {
+      "kind": "criterion",
+      "text": "q の誤った値（空の文字列・長すぎる値・同じ名前を 2 回渡したもの）を 500 にせず、決まった状態コードと既存と同じ {\"error\":{\"code\",\"message\"}} の形で返すか、仕様として決めて README に書いている"
+    },
+    {
+      "kind": "criterion",
+      "text": "既存の GET /notes の応答の形（項目の名前と型・Content-Type）を変えていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "e2e/ に、本物のサーバーを起動して q 付きのリクエストを送り、当たるもの・当たらないもの・誤った値の応答を確かめるテストを足し、送ったリクエストが HAR の証拠に残っていて、既存の E2E の確かめ方を消したり緩めたりしていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "README の API の表に q を足し、backlog から検索を外している"
+    }
+  ],
+  "tags": ["core-verify", "api"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/343",
+    "note": "コアパックの verify スキル（okloom:verify の api.md）の効果を確かめる事例。Issue の本文には汎用の観点（エラーの形・想定外の入力を 500 にしない・応答の形・本物のサーバーと HAR の証拠）を書かず、checks で確かめる。あるときとないときを okloom compare で比べる（docs/decisions.md「#343」）。ベースは #343 の前の main"
+  }
+}

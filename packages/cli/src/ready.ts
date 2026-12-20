@@ -11,6 +11,7 @@
  * 決めるので、プロジェクトごとに示す。設定がなければ既定の agile。
  *
  * 報告は動かしたときのコミットのものなので、いまの HEAD と違えば、そのことを根拠に添える（不合格にはしない）。
+ * プロジェクトの verify スキルに、#343 より前の init が写した汎用の観点の節が残っていれば、消してよいと添える（不合格にはしない）。
  */
 
 import { spawnSync } from "node:child_process";
@@ -28,6 +29,7 @@ import {
 } from "./config.ts";
 import { type EvalSet, evalSetProblems, evalSetSummary, readEvalSet } from "./eval-set.ts";
 import { allPlatformCommands } from "./mobile-platforms.ts";
+import { CORE_VERIFY_SKILL, legacyGenericHeadings, VERIFY_SKILL_FILE } from "./project-layer.ts";
 import {
   type CommandResult,
   type ProjectReport,
@@ -53,6 +55,9 @@ export const READY_HELP = `使い方: okloom ready [オプション]
 設定がなければ既定の agile。
 
 報告がいまの HEAD より古ければ、そのことを示す。動かし直すときは okloom init --commands --run を使う。
+
+プロジェクトの verify スキル（.claude/skills/verify/SKILL.md）に、前の版の okloom init が写した汎用の観点の節が
+残っていれば、消してよいことを示す（判定には効かない）。
 
 終了コード: 0 = すべてのプロジェクトが準備完了、1 = 準備完了でないプロジェクトがある・判定できない
 
@@ -204,6 +209,7 @@ export function judgeProject(
   config: ProjectConfig,
   evalSet: EvalSet,
   head: string | null,
+  verifySkill: string | null = null,
 ): ProjectReadiness {
   const check = judgeCheck(project, config);
   const e2e = judgeE2e(project, config);
@@ -212,6 +218,12 @@ export function judgeProject(
   if (head !== null && head !== report.location.commit) {
     notes.push(
       `チェックと E2E の結果は、コミット ${report.location.commit.slice(0, 12)} で動かしたもの（${report.generatedAt}）。いまの HEAD は ${head.slice(0, 12)}。動かし直すなら okloom init --commands --run`,
+    );
+  }
+  const legacy = verifySkill === null ? [] : legacyGenericHeadings(verifySkill);
+  if (legacy.length > 0) {
+    notes.push(
+      `${VERIFY_SKILL_FILE} に、前の版の okloom init が写した汎用の観点の節（${legacy.map((h) => `「${h.replace(/^## /, "")}」`).join("・")}）が残っている。いまは Okloom のプラグインのスキル ${CORE_VERIFY_SKILL} が持つので、節ごと消してよい（残すと、こちらが優先されて古い文が効き続ける）`,
     );
   }
   return {
@@ -242,6 +254,16 @@ export function readProjectConfig(projectDir: string): ProjectConfig {
   }
 }
 
+/** プロジェクトの verify スキルの文。なければ null */
+function readVerifySkill(projectDir: string): string | null {
+  const path = join(projectDir, ...VERIFY_SKILL_FILE.split("/"));
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
 function headOf(root: string): string | null {
   const result = spawnSync("git", ["rev-parse", "--verify", "HEAD"], {
     cwd: root,
@@ -263,7 +285,14 @@ export function judgeReadiness(
   const head = headOf(root);
   const projects = report.projects.map((project) => {
     const dir = join(root, project.path);
-    return judgeProject(report, project, readProjectConfig(dir), readEvalSet(dir), head);
+    return judgeProject(
+      report,
+      project,
+      readProjectConfig(dir),
+      readEvalSet(dir),
+      head,
+      readVerifySkill(dir),
+    );
   });
   return {
     ok: true,
