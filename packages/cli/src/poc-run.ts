@@ -57,6 +57,7 @@ import {
   adrDocument,
   adrPathOf,
   adrPullRequestBody,
+  allFailedComment,
   answeredInvalidIds,
   COMPARISON_MARKER,
   type ComparisonData,
@@ -136,11 +137,12 @@ PoC の Issue の見出し: ゴール・理由・案（### A：名前 で 2〜4 
 環境変数は okloom run と同じ（okloom run --help）。お試しモード（--local）では使えない。
 `;
 
-export const POC_SMOKE_HELP = `使い方: okloom poc smoke [--measure-only]
+export const POC_SMOKE_HELP = `使い方: okloom poc smoke --base <commit> [--measure-only]
 
 検証ゲートが PoC の試作のプロジェクトのディレクトリで動かす内部のコマンド。作業役が書いた ${POC_SMOKE_FILE} の
 setup → smoke → measure を、shell を通して順に動かす。--measure-only なら measure だけを動かし、${POC_SMOKE_FILE}
-がなければ何もしない。
+がなければ何もしない。本番に触れるコマンド（組み込みの規則と、--base のコミットの設定の production.deny）は
+動かさない。
 `;
 
 /** okloom poc の入口 */
@@ -248,9 +250,28 @@ export function adrBranchOf(issueNumber: number, runId: string): string {
 }
 
 /** 検証ゲートが動かす、作業役の poc/smoke.json を動かすコマンド（この CLI 自身） */
-function smokeRunner(measureOnly: boolean): string {
+function smokeRunner(baseCommit: string, measureOnly: boolean): string {
   const script = fileURLToPath(new URL("./okloom.js", import.meta.url));
-  return `"${process.execPath}" "${script}" poc smoke${measureOnly ? " --measure-only" : ""}`;
+  return `"${process.execPath}" "${script}" poc smoke --base ${baseCommit}${measureOnly ? " --measure-only" : ""}`;
+}
+
+/**
+ * ベースのコミットの設定（組織パックを重ねたもの）を読む。新規アプリの PoC では、ベースに設定がないことがある
+ * （そのときは null。既定値で動かす）
+ */
+function readPocConfig(
+  repoDir: string,
+  baseCommit: string,
+  projectDir: string,
+): OkloomConfig | null {
+  const hasConfig =
+    spawnSync("git", ["cat-file", "-e", `${baseCommit}:${configPathInRepo(projectDir)}`], {
+      cwd: repoDir,
+      windowsHide: true,
+    }).status === 0;
+  return hasConfig
+    ? readResolvedConfigAtRef({ repoDir, ref: baseCommit, projectDir }).config
+    : null;
 }
 
 /** 設定のない（新規アプリの）PoC の土台の設定 */
@@ -273,14 +294,18 @@ export function pocConfigOf(
   project: OkloomConfig | null,
   poc: PocIssue,
   source: SmokeSource,
+  baseCommit: string,
 ): OkloomConfig {
+  if (!/^[0-9a-f]{7,64}$/.test(baseCommit)) {
+    throw new RunError(`ベースのコミット ID が不正です: ${baseCommit}`);
+  }
   const base = project ?? emptyConfig();
   const commands =
     source === "issue"
-      ? [...poc.smoke, smokeRunner(true)]
+      ? [...poc.smoke, smokeRunner(baseCommit, true)]
       : source === "config"
-        ? [...base.e2e.commands, smokeRunner(true)]
-        : [smokeRunner(false)];
+        ? [...base.e2e.commands, smokeRunner(baseCommit, true)]
+        : [smokeRunner(baseCommit, false)];
   const evidence =
     source === "config"
       ? [...new Set([...base.e2e.evidence, POC_EVIDENCE_DIR])]
@@ -359,15 +384,7 @@ async function executePoc(
   if (!resolved.ok) throw new RunError(remote.baseHint(resolved.reason));
   const baseBranch = resolved.branch;
   const baseCommit = remote.baseCommit(baseBranch);
-  // 新規アプリの PoC では、ベースに設定がないことがある（そのときは既定値で動かす）
-  const hasConfig =
-    spawnSync("git", ["cat-file", "-e", `${baseCommit}:${configPathInRepo(projectDir)}`], {
-      cwd: repoRoot,
-      windowsHide: true,
-    }).status === 0;
-  const config = hasConfig
-    ? readResolvedConfigAtRef({ repoDir: repoRoot, ref: baseCommit, projectDir }).config
-    : null;
+  const config = readPocConfig(repoRoot, baseCommit, projectDir);
   output.stdout(
     `ベースのブランチ: ${remote.baseLabel(baseBranch)}（${resolved.source}）。設定: ${config === null ? "なし（既定値で動かします）" : configPathInRepo(projectDir)}\n`,
   );
@@ -481,7 +498,7 @@ async function build(
   try {
     forge.editLabels(issue.number, { add: [LABEL_IN_PROGRESS] });
     const source = smokeSourceOf(poc, shared.config?.e2e.commands ?? null);
-    const config = pocConfigOf(shared.config, poc, source);
+    const config = pocConfigOf(shared.config, poc, source, shared.baseCommit);
     output.stdout(
       `PoC の Issue #${issue.number}「${issue.title}」の試作を ${poc.options.length} 案（${poc.options.map((o) => o.id).join("・")}）作ります（スモークテスト: ${source}）\n`,
     );
@@ -519,9 +536,18 @@ async function build(
       metrics: poc.metrics,
       results,
     };
+    const passed = results.filter((r) => r.status === "passed").length;
+    if (passed === 0) {
+      // 比べるものがないので、理由をコメントして人に回す（decisions.md「#344」）
+      forge.comment(issue.number, allFailedComment(data, linksOf(issue.url)));
+      forge.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN], remove: [LABEL_IN_PROGRESS] });
+      output.stderr(
+        `Issue #${issue.number} の試作をすべて作れなかったので、理由をコメントして人に回しました\n`,
+      );
+      return 1;
+    }
     forge.comment(issue.number, comparisonComment(data, linksOf(issue.url)));
     forge.editLabels(issue.number, { add: [LABEL_POC_READY], remove: [LABEL_IN_PROGRESS] });
-    const passed = results.filter((r) => r.status === "passed").length;
     output.stdout(
       `Issue #${issue.number} に比べた結果を書きました（動いた案 ${passed} / ${results.length}）。人が案を選ぶのを待ちます\n`,
     );
@@ -1041,14 +1067,34 @@ function smokeCommand(args: readonly string[], output: Output, cwd: string): num
     output.stdout(POC_SMOKE_HELP);
     return 0;
   }
-  const unknown = args.filter((arg) => arg !== "--measure-only");
-  if (unknown.length > 0) {
+  let values: { base?: string; "measure-only"?: boolean };
+  try {
+    ({ values } = parseArgs({
+      args: [...args],
+      options: { base: { type: "string" }, "measure-only": { type: "boolean" } },
+      strict: true,
+      allowPositionals: false,
+    }));
+  } catch (error) {
+    output.stderr(`okloom poc smoke: ${messageOf(error)}\n\n${POC_SMOKE_HELP}`);
+    return 1;
+  }
+  if (values.base === undefined || !/^[0-9a-f]{7,64}$/.test(values.base)) {
     output.stderr(
-      `okloom poc smoke: 知らないオプションです: ${unknown.join(" ")}\n\n${POC_SMOKE_HELP}`,
+      `okloom poc smoke: --base にベースのコミット ID を渡してください\n\n${POC_SMOKE_HELP}`,
     );
     return 1;
   }
-  const measureOnly = args.includes("--measure-only");
+  const measureOnly = values["measure-only"] === true;
+  // 設定の production.deny は、作業役が変えられないベースのコミットの設定（組織パックを重ねたもの）から読む
+  let deny: readonly string[];
+  try {
+    const prefix = git(["rev-parse", "--show-prefix"], cwd).replace(/\/+$/, "");
+    deny = readPocConfig(cwd, values.base, prefix === "" ? "." : prefix)?.production.deny ?? [];
+  } catch (error) {
+    output.stderr(`okloom poc smoke: ベースのコミットの設定を読めません: ${messageOf(error)}\n`);
+    return 1;
+  }
   const file = join(cwd, POC_SMOKE_FILE);
   if (!existsSync(file)) {
     if (measureOnly) return 0;
@@ -1072,7 +1118,7 @@ function smokeCommand(args: readonly string[], output: Output, cwd: string): num
   const commands = measureOnly ? measure : [...setup, ...smoke, ...measure];
   for (const command of commands) {
     // 本番に触れるコマンドは動かさない（M7 #233）
-    const production = productionCommandsIn(command, []);
+    const production = productionCommandsIn(command, deny);
     if (production.length > 0) {
       output.stderr(
         `okloom poc smoke: 本番に触れるコマンドなので動かしません: ${command}（${production.map((hit) => hit.rule).join("、")}）\n`,

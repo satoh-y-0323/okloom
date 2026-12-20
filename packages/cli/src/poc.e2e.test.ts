@@ -4,7 +4,7 @@
  * スモークテストと証拠）→ 評価役に合格した試作を、証拠と一緒に別々のブランチに push し、比べた結果を Issue に
  * コメントすることを確かめる。続けて、書き込み権限のある人の選んだ案から ADR の PR を作り（書き込み権限のない人の
  * コメントは使わない）、選ばれなかった試作を片付けること、捨てる日を過ぎた試作を片付けて人に回すこと、見出しの
- * 足りない Issue を人に回すこと、Issue に書いたスモークテストを使い、作れなかった試作も push して表に載せることを確かめる。試作は main にマージしない
+ * 足りない Issue を人に回すこと、Issue に書いたスモークテストを使い、作れなかった試作も push して表に載せること、すべての案が作れなければ人に回すこと、`okloom poc smoke` が production.deny に当たるコマンドを動かさないことを確かめる。試作は main にマージしない
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -209,6 +209,17 @@ node smoke.mjs
       labels: [LABEL_POC],
     },
     {
+      number: 11,
+      title: "どの案も作れない PoC",
+      body: `${POC_BODY.replace("素の HTML", "動かない一").replace("クライアントで描く", "動かない二")}
+## スモークテスト
+\`\`\`shell
+node smoke.mjs
+\`\`\`
+`,
+      labels: [LABEL_POC],
+    },
+    {
       number: 9,
       title: "見出しの足りない PoC",
       body: "## ゴール\n何かを決める\n\n## 案\n### A：ひとつだけ\n",
@@ -226,6 +237,9 @@ writeFileSync(
       // Issue にスモークテストを書いた PoC：B の試作はスモークテストに落ち続け、やり直しの上限で作れなかったとなる
       "案 A「表で出す」": [issuePrototype("表で出す", true), evaluator("表で出した", 5)],
       "案 B「壊れた試作」": [issuePrototype("壊れた試作", false), retry(), retry()],
+      // どの案もスモークテストに落ち続ける PoC
+      "案 A「動かない一」": [issuePrototype("動かない一", false), retry(), retry()],
+      "案 B「動かない二」": [issuePrototype("動かない二", false), retry(), retry()],
       "案 B「クライアントで描く」": [
         prototype("クライアントで描く", 300),
         evaluator("クライアントで描く試作も表示した"),
@@ -431,6 +445,74 @@ test("Issue に書いたスモークテストをすべての案で動かし、�
     ],
   );
   assert.ok(issue.labels.includes(LABEL_POC_READY), issue.labels.join(", "));
+});
+
+test("すべての案が作れなかったら、比べるものがないので理由をコメントして人に回す", () => {
+  const result = poc("--issue", "11");
+  assert.equal(result.status, 1, result.detail);
+  assert.match(result.stderr, /試作をすべて作れなかった/);
+  const issue = issueOf(11);
+  assert.ok(issue.labels.includes(LABEL_NEEDS_HUMAN), issue.labels.join(", "));
+  assert.ok(!issue.labels.includes(LABEL_POC_READY), issue.labels.join(", "));
+  assert.ok(!issue.labels.includes(LABEL_IN_PROGRESS), issue.labels.join(", "));
+  const comments = issue.comments ?? [];
+  // 比べた結果のコメント（選び方を待つ印）は書かない
+  assert.ok(!comments.some((c) => c.startsWith(COMPARISON_MARKER)), comments.join("\n---\n"));
+  const comment = comments.at(-1) ?? "";
+  assert.match(comment, /試作をすべて作れませんでした/);
+  assert.match(comment, /- 案 A：動かない一：/);
+  assert.match(comment, /\| B：動かない二 \| 作れなかった \|/);
+  assert.equal(git(["rev-parse", "main"], remote), mainCommit);
+});
+
+test("okloom poc smoke は、ベースのコミットの設定の production.deny に当たるコマンドを動かさない", () => {
+  const repo = join(workDir, "smoke-repo");
+  const app = join(repo, "app");
+  mkdirSync(join(app, ".okloom"), { recursive: true });
+  mkdirSync(join(app, "poc"), { recursive: true });
+  git(["init", "--quiet", "--initial-branch=main"], repo);
+  identity(repo);
+  writeFileSync(
+    join(app, "deploy.mjs"),
+    'import { writeFileSync } from "node:fs";\nwriteFileSync("deployed.txt", "x");\n',
+  );
+  writeFileSync(join(app, "poc", "smoke.json"), JSON.stringify({ smoke: ["node deploy.mjs"] }));
+  git(["add", "-A"], repo);
+  git(["commit", "--quiet", "-m", "no config"], repo);
+  const withoutConfig = git(["rev-parse", "HEAD"], repo);
+  const config = {
+    version: 1,
+    check: { commands: ["node -e 0"] },
+    e2e: { commands: ["node -e 0"], evidence: ["poc/evidence/"] },
+    issueLabels: ["okloom"],
+    production: { deny: ["node deploy.mjs"] },
+  };
+  writeFileSync(join(app, ".okloom", "config.json"), JSON.stringify(config));
+  git(["add", "-A"], repo);
+  git(["commit", "--quiet", "-m", "config"], repo);
+  const withConfig = git(["rev-parse", "HEAD"], repo);
+  // 作業役が手元の設定から deny を消しても、ベースのコミットの設定で止める
+  writeFileSync(
+    join(app, ".okloom", "config.json"),
+    JSON.stringify({ ...config, production: { deny: [] } }),
+  );
+  const smoke = (base: string): CliRun => runCli(["poc", "smoke", "--base", base], { cwd: app });
+
+  const denied = smoke(withConfig);
+  assert.equal(denied.status, 1, denied.detail);
+  assert.match(denied.stderr, /本番に触れるコマンドなので動かしません: node deploy\.mjs/);
+  assert.match(denied.stderr, /production\.deny/);
+  assert.equal(existsSync(join(app, "deployed.txt")), false);
+
+  // 設定のない（新規アプリの）ベースでは、組み込みの規則だけを当てる
+  const allowed = smoke(withoutConfig);
+  assert.equal(allowed.status, 0, allowed.detail);
+  assert.equal(existsSync(join(app, "deployed.txt")), true);
+
+  // --base がなければ動かさない
+  const missing = runCli(["poc", "smoke"], { cwd: app });
+  assert.equal(missing.status, 1, missing.detail);
+  assert.match(missing.stderr, /--base/);
 });
 
 test("見出しの足りない PoC の Issue は、作業役を起動せずに足りないものをコメントして人に回す", () => {

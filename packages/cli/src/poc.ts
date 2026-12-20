@@ -571,6 +571,26 @@ A
 ${DATA_PREFIX}${embed(data)} -->`;
 }
 
+/**
+ * すべての案が作れなかったときのコメント（人に回す）。比べるものがないので、選び方は載せず、案ごとの理由と表だけを
+ * 載せる。比べた結果の印（COMPARISON_MARKER）を付けないので、選び方のコメントを待たない
+ */
+export function allFailedComment(data: ComparisonData, link: LinkOf): string {
+  const reasons = data.results.map(
+    (r) =>
+      `- 案 ${r.option}：${r.name}：${r.reason ?? "理由は実行記録にあります"}${r.branch === null ? "" : `（ブランチ \`${r.branch}\`）`}`,
+  );
+  return `## PoC の試作をすべて作れませんでした
+
+どの案の試作も、スモークテストか評価役に合格しなかったので、比べられるものがありません。人に回します。
+
+${reasons.join("\n")}
+
+${comparisonTable(data, link)}
+
+Issue（案・比べる観点・スモークテスト）を直すか、環境を直してから、\`okloom:needs-human\` を外してください。次の \`okloom poc\` が試作を作り直します。`;
+}
+
 /** 人の選んだ案 */
 export type PocChoice = {
   /** 選んだ案の文字。どの案も選ばなければ null */
