@@ -592,6 +592,48 @@ test("E2E の段は、E2E が作ったファイルを証拠に写し、証拠が
   );
 });
 
+test("画面のあるアプリ（Web）は、E2E がスクリーンショットの画像を作らなければ落とし、作れば通す", async () => {
+  const dir = tempDir();
+  const stack = nodeProject(dir);
+  // scripts.start と README の http://localhost で、起動して開く Web のアプリと見分ける
+  writeFileSync(
+    join(dir, "package.json"),
+    JSON.stringify({
+      name: "a",
+      scripts: { start: "node src/main.mjs", check: "node --test", e2e: "node e2e.mjs" },
+    }),
+  );
+  writeFileSync(join(dir, "README.md"), "# a\n\n起動すると http://localhost:3000 で開ける。\n");
+  const verify = (files: Record<string, string>) =>
+    verifyScaffold({
+      stage: "e2e",
+      stack,
+      repoTop: dir,
+      execute: async () => {
+        mkdirSync(join(dir, "e2e-results"), { recursive: true });
+        for (const [name, text] of Object.entries(files)) {
+          writeFileSync(join(dir, "e2e-results", name), text);
+        }
+        return attempt(0);
+      },
+      timeoutMs: 1000,
+      say: () => {},
+    });
+
+  const recordOnly = await verify({ "response.html": "<h1>メモ</h1>" });
+  assert.equal(recordOnly.ok, false);
+  assert.match(
+    recordOnly.problems.join("\n"),
+    /画面のあるアプリなのに、E2E がスクリーンショットの画像（\.png・\.jpg・\.webp）を作っていません/,
+  );
+
+  rmSync(join(dir, "e2e-results"), { recursive: true, force: true });
+  rmSync(join(dir, "okloom-scaffold-evidence"), { recursive: true, force: true });
+  const withImage = await verify({ "response.html": "<h1>メモ</h1>", "screenshot.png": "png" });
+  assert.deepEqual(withImage.problems, []);
+  assert.ok(withImage.evidence.includes("okloom-scaffold-evidence/e2e-results/screenshot.png"));
+});
+
 function tempDirWith(_stack: StackFile): string {
   const dir = tempDir();
   nodeProject(dir);
