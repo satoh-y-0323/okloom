@@ -3066,6 +3066,48 @@ export function isBaselineCommand(command: string): boolean {
 }
 
 /**
+ * プロジェクトのコマンド（setup・check・E2E など）に見せない、ランナーの内部の環境変数（docs/decisions.md「#337」）。
+ * hook が作業役・評価役を見分ける OKLOOM_ の変数、差分テストの報告の置き場所、Claude Code が作業役と hook に渡す
+ * プロジェクトのディレクトリ。プロジェクトのテストが Okloom を動かす（Okloom 自身など）とき、受け継いだこれらで
+ * 振る舞いが変わらないようにする
+ */
+export const RUNNER_ENV_NAMES: readonly string[] = [
+  "OKLOOM_RUN_ID",
+  "OKLOOM_BASE_COMMIT",
+  "OKLOOM_PROJECT_DIR",
+  "OKLOOM_EVAL_ID",
+  "OKLOOM_EVALUATOR_RUN_ID",
+  "OKLOOM_SECURITY_ID",
+  BASELINE_REPORT_ENV,
+  "CLAUDE_PROJECT_DIR",
+];
+
+/** env から RUNNER_ENV_NAMES の変数を除いた写し */
+export function withoutRunnerEnv(
+  env: Readonly<Record<string, string | undefined>>,
+): Record<string, string | undefined> {
+  const copy = { ...env };
+  for (const name of RUNNER_ENV_NAMES) delete copy[name];
+  return copy;
+}
+
+/**
+ * プロジェクトのコマンド 1 つに渡す環境。ランナーの内部の変数を除き、差分テストのコマンド（isBaselineCommand）に
+ * だけ、報告を書く置き場所（baselineReport）を BASELINE_REPORT_ENV で渡す
+ */
+export function projectCommandEnv(
+  env: Readonly<Record<string, string | undefined>>,
+  command: string,
+  baselineReport: string | null = null,
+): Record<string, string | undefined> {
+  const copy = withoutRunnerEnv(env);
+  if (baselineReport !== null && isBaselineCommand(command)) {
+    copy[BASELINE_REPORT_ENV] = baselineReport;
+  }
+  return copy;
+}
+
+/**
  * `okloom baseline` が書いた報告から、記録と違った入力を取り出す。違いが「動かせたが出力が違う」だけ
  * （changed が 1 つ以上で、unrecorded・not_run がない）のときだけ返し、それ以外（形が違う・違いがない・
  * 動かせない入力がある）は null。

@@ -27,6 +27,7 @@ import {
   matchInvestigationFile,
   matchSecretPath,
   parseConfig,
+  projectCommandEnv,
   readConfigAtRef,
   secretPathCandidates,
   validateConfig,
@@ -558,6 +559,36 @@ test("isBaselineCommand：差分テストのコマンドそのものだけを見
   ]) {
     assert.equal(isBaselineCommand(command), false, command);
   }
+});
+
+test("projectCommandEnv：ランナーの内部の変数を除き、差分テストのコマンドにだけ報告の置き場所を渡す（#337）", () => {
+  const env = {
+    PATH: "/bin",
+    OKLOOM_RUN_ID: "run-1",
+    OKLOOM_BASE_COMMIT: "abc",
+    OKLOOM_PROJECT_DIR: "app",
+    OKLOOM_EVAL_ID: "eval-1",
+    OKLOOM_EVALUATOR_RUN_ID: "run-1",
+    OKLOOM_SECURITY_ID: "GHSA-1",
+    OKLOOM_BASELINE_REPORT: "inherited.json",
+    CLAUDE_PROJECT_DIR: "/outer",
+    OKLOOM_GH: "gh",
+  };
+  // 差分テストではないコマンド：受け継いだ報告の置き場所も、渡された置き場所も渡さない
+  assert.deepEqual(projectCommandEnv(env, "npm run check", "report.json"), {
+    PATH: "/bin",
+    OKLOOM_GH: "gh",
+  });
+  // 差分テストのコマンド：渡された置き場所だけを渡す
+  assert.deepEqual(projectCommandEnv(env, "npx okloom baseline", "report.json"), {
+    PATH: "/bin",
+    OKLOOM_GH: "gh",
+    OKLOOM_BASELINE_REPORT: "report.json",
+  });
+  // 置き場所を渡さなければ、差分テストのコマンドにも受け継いだ値を渡さない
+  assert.deepEqual(projectCommandEnv(env, "okloom baseline"), { PATH: "/bin", OKLOOM_GH: "gh" });
+  // 元の環境は変えない
+  assert.equal(env.OKLOOM_RUN_ID, "run-1");
 });
 
 test("baselineReportChanges：記録と違う入力があるだけのときに、その入力を返す（M3 #103）", () => {

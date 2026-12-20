@@ -26,7 +26,7 @@ import { killTree } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import { e2eDirs } from "./command-discovery.ts";
-import { BASELINE_REPORT_ENV, type BaselineCaseStatus } from "./config.ts";
+import { BASELINE_REPORT_ENV, type BaselineCaseStatus, withoutRunnerEnv } from "./config.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { snapshot } from "./readiness.ts";
 import { withRealPath } from "./real-path.ts";
@@ -843,7 +843,8 @@ function contentOf(bytes: Buffer, context: NormalizeContext): Content {
 
 /** 記録と照らし合わせで同じにする環境変数。色を消し、時間帯と Python の文字コードを決める */
 export function caseEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const { NODE_TEST_CONTEXT: _, OKLOOM_RUN_ID: __, FORCE_COLOR: ___, ...env } = base;
+  // ランナーの内部の変数（作業役を見分ける OKLOOM_ の変数など）は記録する入力に見せない（decisions.md「#337」）
+  const { NODE_TEST_CONTEXT: _, FORCE_COLOR: __, ...env } = withoutRunnerEnv(base);
   return {
     ...env,
     NO_COLOR: "1",

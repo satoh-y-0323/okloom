@@ -93,6 +93,7 @@
   ],
   "issueLabels": ["okloom", "self"],
   "maxFailures": 3,
+  "budget": { "maxMinutes": 120 },
   "approval": {
     "maxChangedFiles": 15,
     "maxChangedLines": 400,

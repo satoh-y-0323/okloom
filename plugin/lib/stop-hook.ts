@@ -28,11 +28,11 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  BASELINE_REPORT_ENV,
   baselineReportChanges,
   isBaselineCommand,
   isEvidencePath,
   type OkloomConfig,
+  projectCommandEnv,
   readConfigAtRef,
 } from "./config.ts";
 import {
@@ -161,7 +161,8 @@ function findProblems(
       const report = join(reportDir, `${index + 1}.json`);
       const result = spawnSync(command, {
         cwd: projectRoot,
-        env: { ...process.env, [BASELINE_REPORT_ENV]: report },
+        // ランナーの内部の変数（作業役を見分ける OKLOOM_ の変数など）を見せない。差分テストにだけ報告の置き場所を渡す（#337）
+        env: projectCommandEnv(process.env, command, report),
         shell: true,
         maxBuffer: 64 * 1024 * 1024,
         stdio: ["ignore", "pipe", "pipe"],
