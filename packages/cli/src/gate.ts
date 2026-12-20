@@ -63,7 +63,6 @@ import type { BaselineFormatting } from "./baseline-format.ts";
 import { killTree } from "./claude.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import {
-  BASELINE_REPORT_ENV,
   type BaselineChange,
   baselineReportChanges,
   CONFIG_FILE,
@@ -77,6 +76,7 @@ import {
   type Mode,
   matchesAnyProtectedPattern,
   type OkloomConfig,
+  projectCommandEnv,
   REPO_PROTECTED_PATHS,
   readConfigAtRef,
 } from "./config.ts";
@@ -545,6 +545,11 @@ export type ExecuteOptions = {
   readonly sealedEnv?: boolean;
   /** ログと outputTail を伏せる関数。渡せば、出力をすべて持ってから伏せて書く */
   readonly redact?: (text: string) => string;
+  /**
+   * 差分テストの報告を書く置き場所。コマンドが差分テスト（isBaselineCommand）のときだけ BASELINE_REPORT_ENV で渡す
+   * （decisions.md「#337」）
+   */
+  readonly baselineReport?: string;
 };
 
 /**
@@ -572,7 +577,12 @@ export function executeCommand(
       cwd,
       // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）。ステージングへのデプロイの段は、封じた
       // 環境に認証情報を足して渡す（staging.ts。decisions.md「#311」）
-      env: options.sealedEnv === true ? env : withoutCloudCredentials(env),
+      // ランナーの内部の変数（hook が作業役を見分ける OKLOOM_ の変数・CLAUDE_PROJECT_DIR など）も渡さない（#337）
+      env: projectCommandEnv(
+        options.sealedEnv === true ? env : withoutCloudCredentials(env),
+        command,
+        options.baselineReport ?? null,
+      ),
       shell: true,
       stdio: ["ignore", "pipe", "pipe"],
       // プロセスグループごと止めるため。Windows は taskkill /T で子孫を止める
@@ -906,10 +916,11 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       const exit = await executeCommand(
         command,
         at?.cwd ?? projectAbs,
-        { ...env, [BASELINE_REPORT_ENV]: join(outDir, reportFile) },
+        env,
         timeoutMs,
         join(outDir, logFile),
         outputEncoding,
+        { baselineReport: join(outDir, reportFile) },
       );
       sink.push({
         stage,

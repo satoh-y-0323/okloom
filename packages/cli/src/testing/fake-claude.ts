@@ -251,6 +251,14 @@ type HooksJson = {
   };
 };
 
+/**
+ * hook に渡す環境。本物の Claude Code と同じく、CLAUDE_PLUGIN_ROOT にプラグインの置き場所を、CLAUDE_PROJECT_DIR に
+ * 起動したディレクトリを入れる。受け継いだ CLAUDE_PROJECT_DIR（テストを動かした Claude Code のもの）は使わない（#337）
+ */
+function hookEnv(root: string): NodeJS.ProcessEnv {
+  return { ...process.env, CLAUDE_PLUGIN_ROOT: root, CLAUDE_PROJECT_DIR: process.cwd() };
+}
+
 /** プラグインの hook の定義。hook を持たないプラグイン（組織パックのスキルだけのものなど）は空 */
 function readHooks(root: string): HooksJson {
   const path = join(root, "hooks", "hooks.json");
@@ -291,7 +299,7 @@ function preToolUseDenial(
             tool_use_id: id,
           }),
           encoding: "utf8",
-          env: { ...process.env, CLAUDE_PLUGIN_ROOT: root },
+          env: hookEnv(root),
         });
         if (result.status !== 0) fail(`PreToolUse hook が失敗しました: ${result.stderr}`);
         const stdout = result.stdout.trim();
@@ -334,7 +342,7 @@ function runStopHooks(args: readonly string[], sessionId: string): FakeHookRespo
           last_assistant_message: "done",
         }),
         encoding: "utf8",
-        env: { ...process.env, CLAUDE_PLUGIN_ROOT: root },
+        env: hookEnv(root),
       });
       if (result.status !== 0) fail(`Stop hook が失敗しました: ${result.stderr}`);
       const stdout = result.stdout.trim();

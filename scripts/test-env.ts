@@ -16,13 +16,21 @@
  * `TEST_PROCESS_LOG` で渡す。`--test` と一緒に付けた `--import` は、テストのファイルごとの子のプロセスでだけ動き、
  * 親のプロセスでは動かないので、ここでは消さない。消すとほかのファイルの記録を途中で消す（Issue #300）。
  * 前の回の記録は `scripts/reset-process-log.ts` が `npm test`・`npm run e2e` の始めに 1 回だけ消す。
+ *
+ * ランナーの内部の環境変数（作業役・評価役を見分ける OKLOOM_ の変数・差分テストの報告の置き場所・Claude Code の
+ * CLAUDE_PROJECT_DIR。一覧は `plugin/lib/config.ts` の `RUNNER_ENV_NAMES`）を消す。Okloom 自身を `okloom run` で
+ * 処理したとき、作業役が動かすテストはこれらを受け継ぎ、テストが起動した CLI と hook が作業役の中だと見なして
+ * 振る舞いを変えるため（Issue #337）。テストが要る値は、起動する子のプロセスに自分で渡す。
  */
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { RUNNER_ENV_NAMES } from "../plugin/lib/config.ts";
 import { defaultProcessLogDir } from "./process-log-dir.ts";
 import "./test-timeout.ts";
+
+for (const name of RUNNER_ENV_NAMES) delete process.env[name];
 
 if (process.env.OKLOOM_NPM_REGISTRY === undefined || process.env.OKLOOM_NPM_REGISTRY === "") {
   const dir = mkdtempSync(join(tmpdir(), "okloom-test-registry-"));

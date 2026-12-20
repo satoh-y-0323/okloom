@@ -1975,6 +1975,18 @@ PR #312 の CI（run 50290094216）で、`init.samples.e2e.test.ts` の mobile-f
 | 参照を作れないとき | 印の参照がないのに push が 2 回続けて断られたら、origin が参照の作成を断っているとみなし、git のエラー出力を添えて止まる（取り込みでは実行を失敗で終え、自動マージでは PR を人に回す） | 状態（参照があるか）で「ほかの実行が持っている」と「作れない」を見分ける。断られた直後に持ち主が放したときに、作れないと取り違えないよう 1 回だけ取り直す |
 | 確かめ方 | `remote-lock.test.ts`（手元の bare リポジトリを origin にした clone で、取る・持ち主を読む・放す・人が消す・4 つのプロセスが同時に取っても 1 つだけ・待って取る・お試しモード）、`run-team.e2e.test.ts`（同じ bare リポジトリの 2 つの clone と共有の偽の gh で、担当者で絞る・ほかの実行の取り込みの印で次の Issue に進む・2 つの clone を同時に動かしても二重に取り込まずマージが重ならず後の PR が ①② をやり直す・起動した人が clone ごとに実行記録と監査ログに残り `--launched-by` で絞れる・マージの順番の印が消えるまで待つ・`okloom clean` で消す）、`run-gitlab.e2e.test.ts`（GitLab の `@me`）。本物の GitHub と GitLab が `refs/okloom/` の作成を受け付けるかは、人が本物で確かめる | 本物の GitHub・GitLab は試験で動かさない。git サーバーとしての振る舞い（参照の更新の確かめ）は bare リポジトリで同じに確かめられる |
 
+## 2026-12-20（#337 ランナーの OKLOOM_ の環境変数をプロジェクトのテストに漏らさない）
+
+ガイドだけを変える #336 を `okloom run --project .`（Windows）で処理したら、作業は正しく 2 回目のゲートにも合格したが、評価役の前に Issue 1 件の時間の上限（60 分）に当たって人に回った。時間を使ったのは、変更と関係のない失敗だった。実行 `20261220T073238Z-2d9968` の記録で原因を決めた。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 原因 | 3 つあった。①作業役の環境の `OKLOOM_RUN_ID`・`OKLOOM_BASE_COMMIT`・`OKLOOM_PROJECT_DIR` が、作業役の動かしたテストと Stop hook の check に受け継がれ、テストが起動した `okloom security`・`okloom perf propose` が「作業役の中」と見なして断った。②検証ゲートが check のコマンドすべてに渡す `OKLOOM_BASELINE_REPORT` が、`OKLOOM_` の変数をそのまま比べるテストを落とした（ベースのコミットの check には渡さないので、ベースの確かめでは見つからない）。③本物の git の共通ディレクトリに残った hook の記録だけの 10 件は、すべて PreToolUse hook のもの。hook はリポジトリのルートを `CLAUDE_PROJECT_DIR` があればそこから決める。本物の Claude Code が作業役に渡した `CLAUDE_PROJECT_DIR`（本物の worktree）がテストまで受け継がれ、偽の claude がそのまま hook に渡したので、hook が本物のリポジトリに書いた（記録の problems に、テストのベースのコミットに設定がないという誤りが残っていた） | 記録の `run.json` の `attempts[].reports`・`gate-1/gate.json`・`stop-hook.jsonl` と、残った 10 件の `pre-tool-use-hook.jsonl` |
+| 漏れを切る場所（この Issue で決めること） | ランナーとテストの両方で切る。ランナーは、プロジェクトのコマンドを動かす共通の処理（`gate.ts` の `executeCommand`。setup・ベースのコミットの check・①②・性能の測定・ステージングの段・init が通る）と Stop hook の check と差分テストの入力に渡す環境から、ランナーの内部の変数（hook の見分けの `OKLOOM_` の変数・`OKLOOM_BASELINE_REPORT`・`CLAUDE_PROJECT_DIR`）を除く。一覧は `plugin/lib/config.ts` の `RUNNER_ENV_NAMES` の 1 か所に置く。テストは `scripts/test-env.ts` で同じ一覧を消す。偽の claude は、本物と同じく hook の `CLAUDE_PROJECT_DIR` に自分の起動したディレクトリを入れる（2026-12-20、satoh-y-0323 が推奨のとおり選びました）。ほかの案は、ランナーの側だけ・テストの側だけ | ランナーの側だけでは、作業役が自分で Bash から動かすテストに届かない（claude の環境は hook のために `OKLOOM_RUN_ID` を持つ）。テストの側だけでは、ほかのプロジェクトのテストに Okloom の内部の変数が見え続け、Stop hook とゲートの check がベースの check と違う環境で動く |
+| `OKLOOM_BASELINE_REPORT`（この Issue で決めること） | 差分テストのコマンド（`isBaselineCommand`）にだけ渡す。ほかのコマンドには、受け継いだ値も渡さない（`projectCommandEnv`）（2026-12-20、satoh-y-0323 が推奨のとおり選びました） | 報告を読むのも差分テストのコマンドのときだけなので、ほかに渡す使い道がない。ゲートの check がベースのコミットの check と同じ環境になる |
+| Okloom 自身の時間の上限（この Issue で決めること） | ルートの `.okloom/config.json` の `budget.maxMinutes` を 120 分にする。費用の上限は変えない（2026-12-20、satoh-y-0323 が推奨のとおり選びました）。ほかの案は、延ばさずに #336 のやり直しの結果を見て決める | Windows では Okloom 自身の check と E2E がそれぞれ約 6 分かかり、ベースの check・作業役・Stop hook・ゲート・評価役で、やり直しがなくても 45 分前後かかる。正当なやり直しが 1 回あれば 60 分を超える。120 分なら 2 回目の試行まで評価役に届く |
+| 確かめ方 | `packages/cli/src/run-env.e2e.test.ts`（check と E2E がランナーの環境変数を見たら落ちるプロジェクトを、ランナーに外の `CLAUDE_PROJECT_DIR` を渡して `okloom run` で処理し、ベースの check・Stop hook・ゲートが通り、PreToolUse hook が作業役の worktree のリポジトリに記録を書き、外のリポジトリに何も書かない。直す前に、修正を戻すとベースの check・Stop hook・ゲート・hook の記録の置き場所でそれぞれ落ちることを確かめた）、`scripts/test-env.test.ts`（受け継いだ変数を消し、利用者が渡す `OKLOOM_GATE_SAMPLES` は残す）、`packages/cli/src/config.test.ts`（`projectCommandEnv`） | Issue の完了条件 |
+
 ## 未決（次に決めること）
 
 - 構成図（architecture.png）に、上の「検証の仕組みの追加」を描き足すか（いまは architecture.md の本文だけにある）
