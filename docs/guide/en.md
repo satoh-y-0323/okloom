@@ -60,7 +60,7 @@ claude plugin marketplace add satoh-y-0323/okloom
 claude plugin install okloom@okloom
 ```
 
-You can also run it without installing: `npx okloom <command>`. The plugin has the definitions of the worker and the evaluator that `okloom run` starts, and the hooks that watch the worker.
+You can also run it without installing: `npx okloom <command>`. The plugin has the definitions of the worker and the evaluator that `okloom run` starts, the hooks that watch the worker, and the skill `okloom:verify` with the general E2E perspectives (2.7).
 
 ### 2.3 Prepare the repository
 
@@ -150,6 +150,23 @@ Okloom also works with gitlab.com and self-managed GitLab. Issues, merge request
 5. Then run `okloom run` as on GitHub. Okloom opens a merge request where it would open a PR
 
 `okloom security` does not work on GitLab (it relies on GitHub security advisories).
+
+### 2.7 E2E perspectives (verify skills)
+
+What the worker and the evaluator check in E2E comes from two skills.
+
+- `okloom:verify` in the plugin: perspectives that apply to any app, for the web, CLIs and batches, APIs, cloud jobs and services, desktop apps and mobile apps. They are split into one file per kind, and only the files for the kinds a change touches are read. Updating the plugin reaches every project
+- The project's `verify` (`.claude/skills/verify/SKILL.md`): only what is specific to the app (the E2E kinds, how to run them and what to check). `okloom init --project-layer --run` creates it
+
+Both are read, and where they disagree the project's `verify` wins. If the app does not check one of the general perspectives, write that in the project's `verify` with the reason.
+
+A `verify` created by an earlier `okloom init` has sections that copied the general perspectives ("API で確かめること", "クラウドのジョブ・サービスで確かめること", "デスクトップアプリで確かめること" and "スマホのアプリで確かめること"). The plugin now has them, so delete those sections. If they stay, the project's copy wins and fixes in the plugin do not reach it. `okloom ready` points out the remaining sections in a note. Running `okloom init --project-layer --run` again puts a proposal in the new shape under `.okloom/proposals/` and shows the diff in the PR.
+
+To see the score with and without `okloom:verify`, compare the old and new harness commits on the eval cases tagged `core-verify` ([examples/api-ts](../../examples/api-ts/.okloom/evals) and [examples/cli-py](../../examples/cli-py/.okloom/evals)). The `<ref>`s are the commits before and after `okloom:verify` was added.
+
+```sh
+okloom compare --old <ref> --new <ref> --case core-verify-search
+```
 
 ## 3. Daily operation
 

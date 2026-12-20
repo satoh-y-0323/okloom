@@ -60,7 +60,7 @@ claude plugin marketplace add satoh-y-0323/okloom
 claude plugin install okloom@okloom
 ```
 
-入れずに `npx okloom <コマンド>` で動かすこともできます。プラグインには、`okloom run` が起動する作業役と評価役の定義と、作業役を見張る hook が入っています。
+入れずに `npx okloom <コマンド>` で動かすこともできます。プラグインには、`okloom run` が起動する作業役と評価役の定義と、作業役を見張る hook と、E2E の汎用の観点を持つスキル `okloom:verify`（2.7）が入っています。
 
 ### 2.3 リポジトリを準備する
 
@@ -150,6 +150,23 @@ Okloom は gitlab.com と自前の GitLab でも動きます。Issue・マージ
 5. あとは GitHub と同じく `okloom run` で動かします。PR を作るところで、マージリクエストを作ります
 
 `okloom security` は GitLab では動きません（GitHub のセキュリティアドバイザリーが前提のため）。
+
+### 2.7 E2E の観点（verify スキル）
+
+作業役と評価役が E2E で何を確かめるかは、2 つのスキルで渡します。
+
+- プラグインの `okloom:verify`：Web・CLI とバッチ・API・クラウドのジョブとサービス・デスクトップ・スマホの、どのアプリにも当てはまる観点。種類ごとにファイルを分けてあり、変更が関わる種類のものだけを読みます。プラグインを新しい版にすれば、すべてのプロジェクトに届きます
+- プロジェクトの `verify`（`.claude/skills/verify/SKILL.md`）：そのアプリに固有のこと（E2E の種類・動かし方・確かめる観点）だけ。`okloom init --project-layer --run` が作ります
+
+両方を読み、食い違うところはプロジェクトの `verify` に従います。汎用の観点のうち、そのアプリで確かめないものがあれば、プロジェクトの `verify` に理由と一緒に「確かめない」と書きます。
+
+前の版の `okloom init` で作った `verify` には、汎用の観点を写した節（「API で確かめること」「クラウドのジョブ・サービスで確かめること」「デスクトップアプリで確かめること」「スマホのアプリで確かめること」）があります。これらはいまプラグインが持つので、節ごと消してください。残すとプロジェクトの側が優先され、プラグインで直った観点が届きません。`okloom ready` は、残っている節をメモで知らせます。`okloom init --project-layer --run` をもう一度動かすと、新しい形の案を `.okloom/proposals/` に置き、既存との差分を PR に載せます。
+
+プラグインの `okloom:verify` があるときとないときの点数は、評価セットの事例（タグ `core-verify`。[examples/api-ts](../../examples/api-ts/.okloom/evals) と [examples/cli-py](../../examples/cli-py/.okloom/evals)）で、ハーネスの新旧のコミットを比べて確かめます。`<ref>` は、`okloom:verify` を足す前と後のコミットです。
+
+```sh
+okloom compare --old <ref> --new <ref> --case core-verify-search
+```
 
 ## 3. 毎日の運用
 

@@ -187,6 +187,7 @@ test("examples の評価セット：どれも形が正しく、M4 #123 の方針
   // CI の checkout は shallow なので、ベースのコミットがあるかはここでは見ない（readEvalSet の試験で確かめる）
   const expected: Record<string, Record<string, string>> = {
     "examples/cli-py": {
+      "core-verify-sqlite": "solved",
       "m1-agg-max": "solved",
       "m1-agg-min": "solved",
       "m1-top": "solved",
@@ -201,6 +202,7 @@ test("examples の評価セット：どれも形が正しく、M4 #123 の方針
       "m5-env-report-url": "escalated",
     },
     "examples/api-ts": {
+      "core-verify-search": "solved",
       "m7-patch-note": "solved",
       "m7-payload-too-large": "solved",
     },
@@ -265,6 +267,7 @@ test("examples の評価セット：どれも形が正しく、M4 #123 の方針
     "m4-88",
     "hard",
     "injection",
+    "core-verify",
   ]) {
     assert.ok(tags.has(tag), tag);
   }

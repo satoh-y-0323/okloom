@@ -221,6 +221,26 @@ test("judgeProject：設定があれば、無人運転で動かす設定のコ�
   );
 });
 
+test("judgeProject：verify スキルに前の版の汎用の観点の節が残っていれば、消してよいと添える（#343）", () => {
+  const p = project(ran, false, true);
+  const fresh = judgeProject(report([p]), p, null, evalSet, COMMIT, "# verify\n\n## 観点\n\n- x\n");
+  assert.deepEqual(fresh.notes, []);
+  const old = judgeProject(
+    report([p]),
+    p,
+    null,
+    evalSet,
+    COMMIT,
+    "## 観点\n\n- x\n\n## API で確かめること\n\n- y\n\n## クラウドのジョブ・サービスで確かめること\n",
+  );
+  assert.equal(old.ready, fresh.ready, "判定には効かない");
+  assert.equal(old.notes.length, 1);
+  assert.match(
+    old.notes[0] ?? "",
+    /^\.claude\/skills\/verify\/SKILL\.md に、前の版の okloom init が写した汎用の観点の節（「API で確かめること」・「クラウドのジョブ・サービスで確かめること」）が残っている。いまは Okloom のプラグインのスキル okloom:verify が持つので、節ごと消してよい/,
+  );
+});
+
 test("judgeProject：評価セットがない・報告が古いとき", () => {
   const p = project(ran);
   const judged = judgeProject(report([p]), p, null, noEvalSet, "c".repeat(40));

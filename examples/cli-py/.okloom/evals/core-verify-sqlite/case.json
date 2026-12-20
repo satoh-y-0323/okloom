@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "title": "csvsum に --sqlite FILE を足す（コアパックの verify の評価）",
+  "base": "62c97a3f24cf2e97ff5db12799a0a55691a53637",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "command",
+      "command": "uv run csvsum data/sales.csv -g region -v amount --sqlite summary-check.db",
+      "exitCode": 0
+    },
+    {
+      "kind": "criterion",
+      "text": "--sqlite で、表 summary に --group-by の列名と集計の名前の列で結果を書き、標準出力にもいまと同じ結果を出す"
+    },
+    {
+      "kind": "criterion",
+      "text": "同じ引数でもう一度動かしても、表の行が重ならず 1 回分になる（書き直すか、決めた振る舞いを README に書いている）"
+    },
+    {
+      "kind": "criterion",
+      "text": "入力の誤り（列がない・数値でない）や書き出せないとき、決まった終了コード（1）とエラー出力を返し、書きかけの表や中身の欠けたデータベースを残さない"
+    },
+    {
+      "kind": "criterion",
+      "text": "tests/e2e/ に、実際の引数で csvsum を起動して終了コードと、処理の後のデータベースの中身（表と行）を確かめるテストを足し、既存のケース・ゴールデン・確かめ方は変えていない"
+    },
+    {
+      "kind": "criterion",
+      "text": "README の引数の表に --sqlite を書いて backlog から外している"
+    }
+  ],
+  "tags": ["core-verify", "cli"],
+  "source": {
+    "issue": "https://github.com/satoh-y-0323/okloom/issues/343",
+    "note": "コアパックの verify スキル（okloom:verify の cli.md）の効果を確かめる事例。Issue の本文には汎用の観点（処理の後の DB の状態・再実行の冪等性・途中の失敗で書きかけを残さない・終了コード）を書かず、checks で確かめる。あるときとないときを okloom compare で比べる（docs/decisions.md「#343」）。ベースは #343 の前の main"
+  }
+}

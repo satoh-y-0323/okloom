@@ -31,6 +31,7 @@ import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { BaselineFile } from "./baseline.ts";
 import { DEFAULT_INCIDENT_DRAFT } from "./incident.ts";
+import { legacyGenericHeadings } from "./project-layer.ts";
 import type { ReadinessFile } from "./readiness.ts";
 import { cliEntry as entry, runCli } from "./testing/cli-run.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
@@ -353,29 +354,11 @@ for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py", "desktop-ts", "mob
     assert.match(pr.body, /#### プロジェクト `\.`：通る/, pr.body);
     if (desktop || mobile) assert.doesNotMatch(pr.body, /`okloom baseline`/);
     else assert.match(pr.body, /\| check \| `okloom baseline` \| 通る \|/);
-    if (desktop) {
-      // verify の種類がデスクトップなら、デスクトップの汎用の観点を決まった文で書く（M7 #234）
+    {
+      // 汎用の観点はコアパックの okloom:verify が持ち、プロジェクトの verify には写さない（#343）
       const skill = git(["show", `${pr.head}:.claude/skills/verify/SKILL.md`], origin);
-      assert.match(skill, /## デスクトップアプリで確かめること/);
-      assert.match(skill, /\*\*画面のない環境\*\*/);
-    }
-    if (mobile) {
-      // verify の種類がスマホなら、スマホの汎用の観点を決まった文で書く（M7 #235）
-      const skill = git(["show", `${pr.head}:.claude/skills/verify/SKILL.md`], origin);
-      assert.match(skill, /## スマホのアプリで確かめること/);
-      assert.match(skill, /\*\*回転\*\*/);
-    }
-    if (name === "api-ts") {
-      // verify の種類が API なら、API の汎用の観点を決まった文で書く（M7 #232）
-      const skill = git(["show", `${pr.head}:.claude/skills/verify/SKILL.md`], origin);
-      assert.match(skill, /## API で確かめること/);
-      assert.match(skill, /\*\*冪等性\*\*/);
-    }
-    if (name === "cloud-py") {
-      // verify の種類がクラウドなら、クラウドの汎用の観点を決まった文で書く（M7 #233）
-      const skill = git(["show", `${pr.head}:.claude/skills/verify/SKILL.md`], origin);
-      assert.match(skill, /## クラウドのジョブ・サービスで確かめること/);
-      assert.match(skill, /\*\*本番に触れない\*\*/);
+      assert.match(skill, /okloom:verify/);
+      assert.deepEqual(legacyGenericHeadings(skill), [], skill);
     }
     if (name === "web-ts") {
       // Biome は .okloom/ の JSON も整形の対象にする。Okloom の JSON.stringify の形は、配列を複数行に展開する
