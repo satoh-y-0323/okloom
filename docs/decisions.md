@@ -1945,6 +1945,18 @@ M7 の通し試験（#239）で、`"approval": { "maxChangedFiles": 8 }` だけ�
 | 出どころの表示 | `okloom pack show` は補った値を「← 既定値（いちばん小さい値）」と出し、`--json` の `origins` では層の名前を `default` にする。パックの名前に `default` は使えない（2026-12-20、satoh-y-0323 が推奨のとおり選びました） | 補った値がどこから来たかを、ほかの値と同じ場所で読める |
 | 確かめ方 | `packages/cli/src/org-pack.test.ts`（validatePack と重ね方）と `packages/cli/src/pack.e2e.test.ts`（ビルドした CLI の `okloom pack validate`・`add`・`show`） | Issue の完了条件 |
 
+## 2026-12-20（M7 #313 CI の Android の E2E で、途中の adb の切断のときだけ落ちたフローを動かし直す）
+
+PR #312 の CI（run 50290094216）で、`init.samples.e2e.test.ts` の mobile-flutter が、E2E を繰り返した 1 回だけ落ちて「不安定」と判定された。成果物の記録で原因を決め、直し方は案を利用者に示して決めた（2026-12-20、satoh-y-0323 が推奨のとおり A を選びました）。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 原因 | 決まった。Maestro の「通信が切れたときと再送」のスクリーンショット（`takeScreenshot: offline`）の途中で、端末の adbd が `host-17: connection terminated: write failed`、ホストの adb が `read failed` を出し、エミュレーターと adb のつながりが切れた。adb は約 0.6 秒でつなぎ直して端末は `device` に戻ったが、その間の Maestro の呼び出しが `device offline` で落ち、そのフローを失敗にした。エミュレーターの起動とフローの中身は関係ない。#282 で残した「途中の切断」と同じもの | 落ちた回の `logcat.txt`（画面を撮る `captureDisplay` の 0.13 秒後に adbd の切断）・`adb-server.log`・`junit.xml`（`DeviceServerDiedException … device offline`）・`diagnosis.txt`（落ちた後の `adb devices` は `device`） |
+| 頻度と引き金 | #282 の後の Android のジョブ 65 回（エミュレーターの起動 445 回）で、途中の切断は 3 回（約 0.7%/起動）。そのときの操作は画面を撮る 2 回とアプリのデータを消す（`launchApp` の `clearState`）1 回で、#282 の 6 回も同じ種類だった。データを消すときは大きなデータを送らないので、エミュレーターの中の理由までは決められない。起動しきった直後の切断（#281 で直したもの）は 0 回 | 各起動の `logcat.txt` の adbd の切断の行と、Maestro の各コマンドの時刻（フローごとの `commands.json`）の突き合わせ |
+| 直し方 | `e2e/run.dart` は Maestro が落ちたとき、Maestro の間に端末のログ（エミュレーターが adb を通さずに書く `logcat.txt`。Maestro の前の長さから後ろだけ）に adbd の切断の行があったかを確かめる。あったときだけ、adb のつながりが戻り（`adb get-state` が `device`）起動しきっている（`sys.boot_completed`）のを状態で待ち、`junit.xml` で落ちたフローだけを 1 回動かし直す。切断の行と動かし直した結果は `adb-disconnect.txt` と標準エラーに、動かし直した回の記録は `junit-rerun.xml`・`maestro-rerun/`・`maestro-output-rerun.txt` に残す。切断がなければ動かし直さない。iOS は adb のつながりがないので動かし直さない（ほかの案は、エミュレーターの描画の方式を変える・直さずに記録だけ残す） | 描画の方式を変える案は、ATD のイメージで使えるかが分からず、0.7% の頻度では CI の数回で直ったと示せない。切断は端末の側の記録に残る環境の出来事なので、それで決めれば引き金が決まらなくても製品の失敗とは分けられる |
+| 「やり直して通さない」（M7 #242）との関係 | 例外として認める。動かし直すかを決めるのは切断という環境の出来事（端末のログの行）で、時間でも結果でもない。切断のない失敗（アプリの不具合・わざと壊した変更）は、これまでどおり 1 回で落ちる。動かし直すのは 1 回だけで、動かし直した回が落ちればそのまま落ちる。動かし直したことは証拠に残り、評価役と人が見られる | 製品の失敗を隠さず、環境の出来事だけを除くため。回数を増やして通す形にはしない |
+| 確かめ方 | サンプルは手元で動かさず、CI の Android のジョブ（PR と main への push）で、E2E とゲート・init の E2E が通ること。切断はまれなので、起きた回に `adb-disconnect.txt` が残り、動かし直したフローが通ることは、次に起きたときの成果物で確かめる | 0.7%/起動では数回の実行で起こせない（M7 #242） |
+
 ## 未決（次に決めること）
 
 - 構成図（architecture.png）に、上の「検証の仕組みの追加」を描き足すか（いまは architecture.md の本文だけにある）

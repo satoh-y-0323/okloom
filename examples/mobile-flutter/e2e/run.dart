@@ -7,6 +7,9 @@
 //   maestro/            フローが撮ったスクリーンショットと、Maestro の操作の記録
 //   server-state.json   終わったときの同期のサーバーの状態
 //   maestro-output.txt  Maestro の出力
+//   adb-disconnect.txt  Maestro の間に adb のつながりが切れて、落ちたフローだけを動かし直したとき（Android）の、
+//                       切断の行と動かし直した結果。動かし直した回の記録は junit-rerun.xml・maestro-rerun/・
+//                       maestro-output-rerun.txt（ルートの docs/decisions.md「M7 #313」）
 //   driver-startup-timeout.txt  Maestro のドライバーの準備が上限に当たって止まったときの、上限と経った時間
 //   device.log          端末の起動の出力（Android。標準エラーは device-stderr.log）
 //   logcat.txt          起動から止めるまでの端末のログ（Android。エミュレーターが adb を通さずに書くので、
@@ -83,24 +86,39 @@ Future<void> main(List<String> args) async {
     await device.build(server.port);
     await device.start();
     await device.install();
-    code = await runMaestro(results, [
+    List<String> maestroArgs(List<String> flows, String suffix) => [
       '--device',
       device.id,
       'test',
-      'e2e/flows',
+      ...flows,
       '--format',
       'junit',
       '--output',
-      '${results.path}/junit.xml',
+      '${results.path}/junit$suffix.xml',
       '--test-output-dir',
-      '${results.path}/maestro',
+      '${results.path}/maestro$suffix',
       '--debug-output',
-      '${results.path}/maestro/debug',
+      '${results.path}/maestro$suffix/debug',
       '-e',
       'SERVER=http://127.0.0.1:${server.port}',
       '-e',
       'APP_ID=$appId',
-    ]);
+    ];
+    final mark = device.connectionMark();
+    code = await runMaestro(results, maestroArgs(['e2e/flows'], ''));
+    if (code != 0) {
+      code = await rerunAfterConnectionLoss(
+        results,
+        device,
+        mark,
+        code,
+        (flows) => runMaestro(
+          results,
+          maestroArgs(flows, '-rerun'),
+          output: 'maestro-output-rerun.txt',
+        ),
+      );
+    }
   } on E2eFailure catch (failure) {
     stderr.writeln('E2E を動かせませんでした: ${failure.message}');
     code = 1;
@@ -172,7 +190,76 @@ abstract class Device {
 
   /// 落ちたときの端末の状態を、証拠と標準エラーに残す（止める前に呼ぶ）
   Future<void> diagnose();
+
+  /// Maestro を動かす前の印。この後に端末とのつながりが切れたかを connectionLosses で確かめる
+  int connectionMark();
+
+  /// 印の後に、端末とのつながりが切れた出来事（端末のログの行）。数えない OS は空
+  List<String> connectionLosses(int mark);
+
+  /// つながりが戻り、端末が使える状態になるのを待つ。上限を過ぎたら E2eFailure
+  Future<void> waitConnected();
 }
+
+/// Maestro が落ちたとき、Maestro の間に端末とのつながり（adb）が切れていたら、つながりが戻るのを
+/// 待って、落ちたフローだけを 1 回動かし直す。切れていなければ（アプリの不具合・わざと壊した変更）
+/// 動かし直さず、落ちたままにする。CI のエミュレーターは、画面を撮る・アプリのデータを消す操作の
+/// 途中で、まれ（起動の約 0.7%）に adb のつながりを切り、約 0.6 秒でつなぎ直す。その間の Maestro の
+/// 呼び出しが device offline で落ちる。エミュレーターの中の理由は決められなかったので、切断という
+/// 環境の出来事で決める（ルートの docs/decisions.md「M7 #313」）。
+/// 動かし直したことと切断の行は adb-disconnect.txt と出力に残す
+Future<int> rerunAfterConnectionLoss(
+  Directory results,
+  Device device,
+  int mark,
+  int code,
+  Future<int> Function(List<String> flows) rerun,
+) async {
+  final losses = device.connectionLosses(mark);
+  if (losses.isEmpty) return code;
+  final flows = failedFlows(File('${results.path}/junit.xml'));
+  final report = StringBuffer()
+    ..writeln('Maestro の間に、端末（${device.id}）とのつながりが切れました（端末のログ）:')
+    ..writeln(losses.join('\n'));
+  void write() {
+    File('${results.path}/adb-disconnect.txt').writeAsStringSync('$report');
+    stderr.write(report);
+  }
+
+  if (flows.isEmpty) {
+    report.writeln('落ちたフローを junit.xml から読めないので、動かし直しません');
+    write();
+    return code;
+  }
+  report
+    ..writeln('つながりが戻るのを待って、落ちたフローだけを 1 回動かし直します: ${flows.join(' ')}')
+    ..writeln('（結果は junit-rerun.xml・maestro-rerun/・maestro-output-rerun.txt）');
+  write();
+  await device.waitConnected();
+  final rerunCode = await rerun(flows);
+  report.writeln('動かし直した結果: 終了コード $rerunCode');
+  write();
+  return rerunCode;
+}
+
+/// junit.xml の中の、通らなかったフローのファイル。読めなければ空
+List<String> failedFlows(File junit) {
+  if (!junit.existsSync()) return const [];
+  final text = junit.readAsStringSync();
+  final files = <String>[];
+  for (final tag in RegExp(r'<testcase\b[^>]*>').allMatches(text)) {
+    final attrs = <String, String>{};
+    for (final attr in RegExp(r'(\w+)="([^"]*)"').allMatches(tag.group(0)!)) {
+      attrs[attr.group(1)!] = attr.group(2)!;
+    }
+    final file = attrs['file'];
+    if (file != null && attrs['status'] != 'SUCCESS') files.add(file);
+  }
+  return files;
+}
+
+/// 端末の adbd がホストとのつながりを失った行（例：`adbd    : host-17: connection terminated: write failed`）
+final adbdConnectionLost = RegExp(r'adbd\s*: host-\d+: connection terminated');
 
 class AndroidDevice implements Device {
   AndroidDevice(this.results);
@@ -321,6 +408,56 @@ class AndroidDevice implements Device {
     ]);
   }
 
+  /// 端末のログ（logcat.txt）の長さ。エミュレーターが adb を通さずに書くので、adb のつながりが切れた
+  /// 出来事も残る
+  File get _logcat => File('${results.path}/logcat.txt');
+
+  @override
+  int connectionMark() => _logcat.existsSync() ? _logcat.lengthSync() : 0;
+
+  @override
+  List<String> connectionLosses(int mark) {
+    if (!_logcat.existsSync()) return const [];
+    final bytes = _logcat.readAsBytesSync();
+    if (bytes.length <= mark) return const [];
+    final text = utf8.decode(bytes.sublist(mark), allowMalformed: true);
+    return [
+      for (final line in const LineSplitter().convert(text))
+        if (adbdConnectionLost.hasMatch(line)) line,
+    ];
+  }
+
+  @override
+  Future<void> waitConnected() async {
+    final back = await waitFor(() async {
+      final exited = _emulatorExit;
+      if (exited != null) {
+        throw E2eFailure(
+          'エミュレーターが終了コード $exited で終わりました（${results.path}/device.log）',
+        );
+      }
+      final state = await Process.run('adb', [
+        '-s',
+        id,
+        'get-state',
+      ], runInShell: Platform.isWindows);
+      if (state.exitCode != 0 || '${state.stdout}'.trim() != 'device') {
+        return false;
+      }
+      final booted = await Process.run('adb', [
+        '-s',
+        id,
+        'shell',
+        'getprop',
+        'sys.boot_completed',
+      ], runInShell: Platform.isWindows);
+      return booted.exitCode == 0 && '${booted.stdout}'.trim() == '1';
+    });
+    if (!back) {
+      throw E2eFailure('adb のつながりが ${bootLimit.inMinutes} 分で戻りませんでした');
+    }
+  }
+
   @override
   Future<void> stop() async {
     final emulator = _emulator;
@@ -416,6 +553,16 @@ class IosDevice implements Device {
       'process IN {"SimMetalHost", "com.apple.CoreSimulator.CoreSimulatorService", '
       '"launchd", "taskgated", "amfid", "syspolicyd", "XprotectService", '
       '"ReportCrashService"} OR (process == "kernel" AND NOT eventMessage CONTAINS "tcp")';
+
+  // シミュレーターは adb のようなつながりを持たないので、切断を数えず、動かし直さない
+  @override
+  int connectionMark() => 0;
+
+  @override
+  List<String> connectionLosses(int mark) => const [];
+
+  @override
+  Future<void> waitConnected() async {}
 
   @override
   Future<void> diagnose() async {
@@ -830,7 +977,11 @@ Future<int> run(
 
 /// Maestro を動かす。出力は画面と証拠（maestro-output.txt）の両方に出す。ドライバーの準備が上限に当たって
 /// 止まったら、そのことと上限・経った時間を出力と証拠（driver-startup-timeout.txt）に残す
-Future<int> runMaestro(Directory results, List<String> args) async {
+Future<int> runMaestro(
+  Directory results,
+  List<String> args, {
+  String output = 'maestro-output.txt',
+}) async {
   final limit =
       Platform.environment['MAESTRO_DRIVER_STARTUP_TIMEOUT'] ??
       '$driverStartupLimitMs';
@@ -848,14 +999,14 @@ Future<int> runMaestro(Directory results, List<String> args) async {
     },
     runInShell: Platform.isWindows,
   );
-  final output = File('${results.path}/maestro-output.txt').openWrite();
+  final sink = File('${results.path}/$output').openWrite();
   Duration? timedOutAt;
   Future<void> forward(Stream<List<int>> stream, IOSink screen) => stream
       .transform(utf8.decoder)
       .transform(const LineSplitter())
       .forEach((line) {
         screen.writeln(line);
-        output.writeln(line);
+        sink.writeln(line);
         if (timedOutAt == null && driverTimeoutPattern.hasMatch(line)) {
           timedOutAt = clock.elapsed;
         }
@@ -865,7 +1016,7 @@ Future<int> runMaestro(Directory results, List<String> args) async {
     forward(process.stderr, stderr),
   ]);
   final code = await process.exitCode;
-  await output.close();
+  await sink.close();
   final at = timedOutAt;
   if (at != null) {
     final message =
