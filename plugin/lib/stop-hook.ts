@@ -21,6 +21,10 @@
 // コードページ、Linux・macOS はロケールの環境変数から決める。output-encoding.ts）。日本語の Windows の cmd.exe の
 // エラー（cp932）などが、止める理由と記録で文字化けしないようにする。
 //
+// PoC の試作（`okloom poc`。環境変数 POC_ENV。decisions.md「#344」）では、check を動かさず（PoC では型・lint・テストを
+// 動かさない）、スモークテストの証拠の置き場所（POC_EVIDENCE_DIR）を未コミットに数えない。新規アプリの PoC で設定が
+// ないときも、未コミットの確かめだけはする。
+//
 // 作業役の見分け方（環境変数）と記録の置き場所は hook-common.ts を参照。
 
 import { type SpawnSyncReturns, spawnSync } from "node:child_process";
@@ -32,6 +36,8 @@ import {
   isBaselineCommand,
   isEvidencePath,
   type OkloomConfig,
+  POC_ENV,
+  POC_EVIDENCE_DIR,
   projectCommandEnv,
   readConfigAtRef,
 } from "./config.ts";
@@ -131,18 +137,21 @@ function statusLines(output: string): string[] {
 function findProblems(
   cwd: string,
   env: Env,
-  config: OkloomConfig,
+  config: OkloomConfig | null,
   outputEncoding: string | null,
 ): string[] {
   const projectDir = env.OKLOOM_PROJECT_DIR || ".";
   const repoRoot = git(cwd, ["rev-parse", "--show-toplevel"]).trim();
+  const poc = (env[POC_ENV] ?? "") !== "";
+  const pocEvidence = `${projectDir === "." ? "" : `${projectDir}/`}${POC_EVIDENCE_DIR}`;
+  const isEvidence = (path: string): boolean =>
+    (config !== null && isEvidencePath(config, projectDir, path)) ||
+    (poc && path.startsWith(pocEvidence));
 
   const problems: string[] = [];
   const status = statusLines(
     git(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
-  ).filter(
-    (line) => !(line.startsWith("?? ") && isEvidencePath(config, projectDir, line.slice(3))),
-  );
+  ).filter((line) => !(line.startsWith("?? ") && isEvidence(line.slice(3))));
   if (status.length > 0) {
     const shown = status.slice(0, STATUS_LINES).join("\n");
     const more = status.length > STATUS_LINES ? `\n…ほか ${status.length - STATUS_LINES} 件` : "";
@@ -153,6 +162,8 @@ function findProblems(
     // 何も変えていない。check が落ちてもベースのまま（環境のせいなど）で、作業役には直すものがない
     return problems;
   }
+  // PoC の試作では型・lint・テストを動かさない（decisions.md「#344」）
+  if (poc || config === null) return problems;
 
   const projectRoot = join(repoRoot, projectDir);
   const reportDir = mkdtempSync(join(tmpdir(), "okloom-stop-"));
@@ -264,7 +275,13 @@ export function runStopHook(input: unknown, options: RunStopHookOptions): StopHo
     const worker = workerEnvOf(options.env);
     runId = worker?.runId ?? "";
     parsed = parseInput(input);
-    stateDir = stateDirOf(parsed.cwd, runId, worker?.evalId ?? null, worker?.securityId ?? null);
+    stateDir = stateDirOf(
+      parsed.cwd,
+      runId,
+      worker?.evalId ?? null,
+      worker?.securityId ?? null,
+      worker?.pocId ?? null,
+    );
     mkdirSync(stateDir, { recursive: true });
   } catch (error) {
     // 記録する場所もわからない。止めずに、理由を利用者に見せる。
@@ -288,8 +305,15 @@ export function runStopHook(input: unknown, options: RunStopHookOptions): StopHo
   let problems: string[];
   let mode: OkloomConfig["modes"]["stopHook"];
   try {
-    const config = loadConfig(parsed.cwd, options.env);
-    mode = config.modes.stopHook;
+    // PoC の試作（新規アプリ）では設定がないことがある。そのときも未コミットの確かめはする（decisions.md「#344」）
+    let config: OkloomConfig | null;
+    try {
+      config = loadConfig(parsed.cwd, options.env);
+    } catch (error) {
+      if ((options.env[POC_ENV] ?? "") === "") throw error;
+      config = null;
+    }
+    mode = config === null ? "enforce" : config.modes.stopHook;
     if (mode === "off") return {};
     const outputEncoding =
       options.outputEncoding === undefined ? systemFallbackEncoding() : options.outputEncoding;

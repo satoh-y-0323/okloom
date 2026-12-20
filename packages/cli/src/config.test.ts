@@ -80,6 +80,7 @@ test("最小の設定に既定値を埋める", () => {
     vulnerabilityAlerts: { enabled: false },
     perf: null,
     staging: null,
+    poc: { adrDir: "docs/adr" },
   });
 });
 
@@ -1253,4 +1254,15 @@ test("perf.profile：プロファイラーのコマンドと出力のディレ�
   assert.match(problems, /perf\.profile\.commands/);
   assert.match(problems, /perf\.profile\.outputs\[0\]/);
   assert.match(problems, /perf\.profile\.outputs\[1\]: プロジェクトのディレクトリからの相対パス/);
+});
+
+test("poc.adrDir は、既定で docs/adr にし、プロジェクトの中の相対パスだけを受け付ける（#344）", () => {
+  const omitted = validateConfig(minimal);
+  assert.ok(omitted.ok);
+  assert.deepEqual(omitted.config.poc, { adrDir: "docs/adr" });
+  const written = validateConfig({ ...minimal, poc: { adrDir: "docs/decisions/" } });
+  assert.ok(written.ok);
+  assert.equal(written.config.poc.adrDir, "docs/decisions");
+  assert.match(problemsOf({ ...minimal, poc: { adrDir: "../out" } }), /poc\.adrDir/);
+  assert.match(problemsOf({ ...minimal, poc: { dir: "x" } }), /poc\.dir/);
 });

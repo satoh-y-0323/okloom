@@ -1,0 +1,1096 @@
+/**
+ * `okloom poc`：PoC の流れ（docs/architecture.md 3 章。docs/decisions.md「#344」）。新規アプリと既存アプリで共通。
+ *
+ * 何度動かしても、Issue のラベルと origin のブランチから次にすることを決める（cron などで定期に動かせる）。
+ *
+ * 1. 新しい PoC の Issue（ラベル okloom:poc）：書いた人の権限と見出し（poc.ts）を確かめ、案ごとに別々の worktree と
+ *    ブランチ（`okloom/poc-<番号>-<案>-<実行 ID>`）で、`okloom run` と同じ試行のループ（run.ts の attemptLoop）を
+ *    並べて動かす。検証は E2E のスモークテストと評価役だけに緩め（型・lint・テストは動かさない）、差分テスト・性能・
+ *    ステージング・承認判定・PR・自動マージは動かさない。合格した試作は、証拠（poc/evidence/）を別のコミットに足して
+ *    push する（PR は作らず、main にマージしない）。作れなかった試作も、コミットがあれば push する。全部が終わったら、
+ *    案ごとの結果・指標・スクリーンショット・費用と時間を並べたコメントを Issue に書き、okloom:poc-ready を付ける
+ * 2. 選ぶ（okloom:poc-ready）：比べた結果のコメントの後に、書き込み権限のある人が「## 選んだ案」「## 理由」を書いたら、
+ *    ADR（設定の poc.adrDir。既定 docs/adr/<番号>-poc.md）を足す PR を作り（okloom:needs-review。自動マージしない）、
+ *    選ばれなかった試作のブランチと worktree を片付けて okloom:poc-decided を付ける
+ * 3. 捨てる日を過ぎた：残っている試作のブランチと worktree をすべて片付け、okloom:poc-discarded を付ける。選ばれて
+ *    いなければ人に回す
+ *
+ * 本番の認証情報は、`okloom run` と同じく作業役・ゲート・評価役の環境から除く（cloud-env.ts と、ステージングの別名・
+ * 調査キットの認証情報）。試作の実行記録は okloom/poc/<Issue 番号>/<実行 ID>/ に置き、`okloom metrics` には数えない。
+ *
+ * `okloom poc smoke` は、検証ゲートが試作のプロジェクトのディレクトリで動かす内部のコマンドで、作業役が書いた
+ * poc/smoke.json のコマンドを動かす。
+ */
+import { spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { Budget } from "./budget.ts";
+import type { Output } from "./cli.ts";
+import {
+  ConfigError,
+  configPathInRepo,
+  DEFAULT_POC_ADR_DIR,
+  type OkloomConfig,
+  POC_ENV,
+  POC_EVIDENCE_DIR,
+  readResolvedConfigAtRef,
+  validateConfig,
+} from "./config.ts";
+import {
+  type Forge,
+  ForgeError,
+  type Issue,
+  LABEL_IN_PROGRESS,
+  LABEL_NEEDS_HUMAN,
+  LABEL_NEEDS_REVIEW,
+  LABEL_POC,
+  LABEL_POC_DECIDED,
+  LABEL_POC_DISCARDED,
+  LABEL_POC_READY,
+} from "./forge.ts";
+import { createE2eTurn, type E2eTurn } from "./gate.ts";
+import { withoutCredentials } from "./investigation.ts";
+import { openForge } from "./open-forge.ts";
+import {
+  adrDocument,
+  adrPathOf,
+  adrPullRequestBody,
+  answeredInvalidIds,
+  COMPARISON_MARKER,
+  type ComparisonData,
+  comparisonComment,
+  invalidChoiceComment,
+  isPastDiscardDate,
+  type LinkOf,
+  optionOfBranch,
+  POC_METRICS_FILE,
+  POC_SMOKE_FILE,
+  type PocChoice,
+  type PocIssue,
+  type PocOption,
+  type PrototypeResult,
+  parseChoice,
+  parseComparisonData,
+  parsePocIssue,
+  parseSmokeFile,
+  pocBranchOf,
+  pocBranchPrefix,
+  pocSections,
+  pocWorkerSection,
+  readMetrics,
+  type SmokeSource,
+  smokeSourceOf,
+} from "./poc.ts";
+import { productionCommandsIn } from "./production-commands.ts";
+import { RUN_RECORD_VERSION, runsDirOf } from "./records.ts";
+import { claimLockName, LockError, originLocks } from "./remote-lock.ts";
+import { originRemote } from "./repo-remote.ts";
+import {
+  attemptLoop,
+  environmentFailureReason,
+  finishOf,
+  newRunId,
+  type PassedResult,
+  RunError,
+  RunLog,
+  repoStateDir,
+} from "./run.ts";
+import { withoutStagingAliases } from "./staging.ts";
+import { createStopGuard, STOP_EXIT_CODE, stopFileOf } from "./stop.ts";
+import { chooseStrategy, withStructure } from "./strategy.ts";
+import {
+  commentWriters,
+  issueWriters,
+  judgeComment,
+  judgeIssue,
+  readPermissions,
+  untrustedIssueComment,
+} from "./trust.ts";
+
+export const POC_HELP = `使い方: okloom poc [オプション]
+
+PoC の Issue（ラベル ${LABEL_POC}）を進める。何度動かしても、Issue のラベルと origin のブランチから次にすることを決める。
+
+  新しい PoC の Issue  案ごとの試作を、別々の worktree とブランチで並べて作り、E2E のスモークテストと評価役で
+                       確かめ、比べた結果（指標・スクリーンショット・費用と時間）を Issue にコメントする
+                       （${LABEL_POC_READY}）。試作は push するが、PR は作らず main にマージしない
+  選ぶのを待つ Issue   比べた結果のコメントの後に、書き込み権限のある人が「## 選んだ案」と「## 理由」を書いたら、
+                       ADR を足す PR を作り（自動マージしない）、選ばれなかった試作を片付ける（${LABEL_POC_DECIDED}）
+  捨てる日を過ぎた     残っている試作のブランチと worktree をすべて片付ける（${LABEL_POC_DISCARDED}）
+
+PoC の Issue の見出し: ゴール・理由・案（### A：名前 で 2〜4 案）・比べる観点と指標（\`名前\` と、大きいほうが
+よいか小さいほうがよいか）・捨てる日（YYYY-MM-DD）。任意で スモークテスト（コードブロックに 1 行 1 コマンド）・参考。
+スモークテストは、Issue に書いたもの → 設定の E2E → 作業役が試作に書いた ${POC_SMOKE_FILE} の順に決める。
+
+終了コード: 0 = 進めた（または進める Issue がない）、1 = 人に回した Issue か失敗がある、3 = 緊急停止中
+
+オプション:
+  --issue <番号>   この Issue だけを進める
+  --project <dir>  リポジトリのルートから見たプロジェクトのディレクトリ（既定: いまのディレクトリ）
+  --base <branch>  試作のベースのブランチ（既定: origin の既定のブランチ）
+  --repo <o/r>     Issue を読むリポジトリ（既定: gh がいまのリポジトリから決める）
+  -h, --help       この説明を表示する
+
+環境変数は okloom run と同じ（okloom run --help）。お試しモード（--local）では使えない。
+`;
+
+export const POC_SMOKE_HELP = `使い方: okloom poc smoke [--measure-only]
+
+検証ゲートが PoC の試作のプロジェクトのディレクトリで動かす内部のコマンド。作業役が書いた ${POC_SMOKE_FILE} の
+setup → smoke → measure を、shell を通して順に動かす。--measure-only なら measure だけを動かし、${POC_SMOKE_FILE}
+がなければ何もしない。
+`;
+
+/** okloom poc の入口 */
+export async function pocEntry(
+  args: readonly string[],
+  output: Output,
+  env: NodeJS.ProcessEnv = process.env,
+  cwd: string = process.cwd(),
+): Promise<number> {
+  if (args[0] === "smoke") return smokeCommand(args.slice(1), output, cwd);
+  let values: {
+    issue?: string;
+    project?: string;
+    base?: string;
+    repo?: string;
+    local?: boolean;
+    help?: boolean;
+  };
+  try {
+    ({ values } = parseArgs({
+      args: [...args],
+      options: {
+        issue: { type: "string" },
+        project: { type: "string" },
+        base: { type: "string" },
+        repo: { type: "string" },
+        local: { type: "boolean" },
+        help: { type: "boolean", short: "h" },
+      },
+      strict: true,
+      allowPositionals: false,
+    }));
+  } catch (error) {
+    output.stderr(`okloom poc: ${messageOf(error)}\n\n${POC_HELP}`);
+    return 1;
+  }
+  if (values.help === true) {
+    output.stdout(POC_HELP);
+    return 0;
+  }
+  if (values.local === true) {
+    output.stderr(
+      "okloom poc: お試しモード（--local）では使えません（手元のファイルの Issue には、人が案を選ぶコメントがありません）\n",
+    );
+    return 1;
+  }
+  let only: number | undefined;
+  if (values.issue !== undefined) {
+    only = Number(values.issue);
+    if (!Number.isInteger(only) || only < 1) {
+      output.stderr(`okloom poc: --issue には Issue の番号を指定してください: ${values.issue}\n`);
+      return 1;
+    }
+  }
+  try {
+    return await executePoc(
+      { issue: only, project: values.project, base: values.base, repo: values.repo },
+      output,
+      env,
+      cwd,
+    );
+  } catch (error) {
+    if (
+      error instanceof RunError ||
+      error instanceof ForgeError ||
+      error instanceof ConfigError ||
+      error instanceof LockError
+    ) {
+      output.stderr(`okloom poc: ${error.message}\n`);
+      return 1;
+    }
+    throw error;
+  }
+}
+
+type PocOptions = {
+  readonly issue: number | undefined;
+  readonly project: string | undefined;
+  readonly base: string | undefined;
+  readonly repo: string | undefined;
+};
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function git(args: readonly string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  if (result.error !== undefined)
+    throw new RunError(`git を起動できません: ${result.error.message}`);
+  if (result.status !== 0) {
+    throw new RunError(`git ${args.join(" ")} が失敗しました: ${result.stderr.trim()}`);
+  }
+  return result.stdout.trim();
+}
+
+/** 試作の実行記録の置き場所（`<git の共通ディレクトリ>/okloom/poc/<Issue 番号>`）。hook の stateDirOf と同じ */
+export function pocRunsDirOf(cwd: string, issueNumber: number): string {
+  return join(runsDirOf(cwd), "..", "poc", String(issueNumber));
+}
+
+/** ADR の PR のブランチ（試作のブランチの頭と重ねない。片付けで消さないため） */
+export function adrBranchOf(issueNumber: number, runId: string): string {
+  return `okloom/adr-${issueNumber}-${runId}`;
+}
+
+/** 検証ゲートが動かす、作業役の poc/smoke.json を動かすコマンド（この CLI 自身） */
+function smokeRunner(measureOnly: boolean): string {
+  const script = fileURLToPath(new URL("./okloom.js", import.meta.url));
+  return `"${process.execPath}" "${script}" poc smoke${measureOnly ? " --measure-only" : ""}`;
+}
+
+/** 設定のない（新規アプリの）PoC の土台の設定 */
+function emptyConfig(): OkloomConfig {
+  const result = validateConfig({
+    version: 1,
+    check: { commands: ["true"] },
+    e2e: { commands: ["true"], evidence: [POC_EVIDENCE_DIR] },
+    issueLabels: [LABEL_POC],
+  });
+  if (!result.ok) throw new RunError(`PoC の設定を組めません: ${result.problems.join("、")}`);
+  return result.config;
+}
+
+/**
+ * 試作の検証に使う設定を組む（decisions.md「#344」）。check は動かさず、E2E はスモークテストだけにし、評価役は動かす。
+ * 差分テスト・性能・ステージング・承認判定・障害の流れ・依存の脆弱性は使わない
+ */
+export function pocConfigOf(
+  project: OkloomConfig | null,
+  poc: PocIssue,
+  source: SmokeSource,
+): OkloomConfig {
+  const base = project ?? emptyConfig();
+  const commands =
+    source === "issue"
+      ? [...poc.smoke, smokeRunner(true)]
+      : source === "config"
+        ? [...base.e2e.commands, smokeRunner(true)]
+        : [smokeRunner(false)];
+  const evidence =
+    source === "config"
+      ? [...new Set([...base.e2e.evidence, POC_EVIDENCE_DIR])]
+      : [POC_EVIDENCE_DIR];
+  return {
+    ...base,
+    setup: project?.setup ?? [],
+    check: { commands: [] },
+    e2e: {
+      commands,
+      evidence,
+      tests: [],
+      platforms: source === "config" ? base.e2e.platforms : {},
+    },
+    approval: null,
+    vulnerabilityAlerts: { enabled: false },
+    incident: null,
+    investigation: null,
+    perf: null,
+    staging: null,
+    modes: { ...base.modes, check: "off", e2e: "enforce", evaluator: "enforce" },
+  };
+}
+
+/** Issue の URL から、ブランチとファイルの画面への URL を作る（GitHub と GitLab。わからなければ作らない） */
+export function linksOf(issueUrl: string): LinkOf {
+  const encode = (path: string): string => path.split("/").map(encodeURIComponent).join("/");
+  const github = /^(https:\/\/[^/]+\/[^/]+\/[^/]+)\/issues\/\d+$/.exec(issueUrl);
+  if (github !== null && !issueUrl.includes("/-/")) {
+    const root = github[1] ?? "";
+    return {
+      branch: (branch) => `${root}/tree/${encode(branch)}`,
+      file: (branch, path) => `${root}/blob/${encode(branch)}/${encode(path)}?raw=true`,
+    };
+  }
+  const gitlab = /^(https:\/\/.+)\/-\/issues\/\d+$/.exec(issueUrl);
+  if (gitlab !== null) {
+    const root = gitlab[1] ?? "";
+    return {
+      branch: (branch) => `${root}/-/tree/${encode(branch)}`,
+      file: (branch, path) => `${root}/-/raw/${encode(branch)}/${encode(path)}`,
+    };
+  }
+  return { branch: () => null, file: () => null };
+}
+
+const IMAGE = /\.(png|jpe?g|gif|webp|svg)$/i;
+
+type Shared = {
+  readonly env: NodeJS.ProcessEnv;
+  readonly repoRoot: string;
+  readonly projectDir: string;
+  readonly baseBranch: string;
+  readonly baseCommit: string;
+  readonly config: OkloomConfig | null;
+  readonly forge: Forge;
+  readonly output: Output;
+  readonly now: Date;
+};
+
+async function executePoc(
+  options: PocOptions,
+  output: Output,
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+): Promise<number> {
+  const repoRoot = git(["rev-parse", "--show-toplevel"], cwd);
+  const prefix = git(["rev-parse", "--show-prefix"], cwd).replace(/\/$/, "");
+  const projectDir =
+    (options.project ?? prefix)
+      .replaceAll("\\", "/")
+      .replace(/^\.\/?/, "")
+      .replace(/\/+$/, "") || ".";
+  const remote = originRemote(repoRoot, { repo: options.repo, env, git });
+  const resolved = remote.resolveBase(options.base);
+  if (!resolved.ok) throw new RunError(remote.baseHint(resolved.reason));
+  const baseBranch = resolved.branch;
+  const baseCommit = remote.baseCommit(baseBranch);
+  // 新規アプリの PoC では、ベースに設定がないことがある（そのときは既定値で動かす）
+  const hasConfig =
+    spawnSync("git", ["cat-file", "-e", `${baseCommit}:${configPathInRepo(projectDir)}`], {
+      cwd: repoRoot,
+      windowsHide: true,
+    }).status === 0;
+  const config = hasConfig
+    ? readResolvedConfigAtRef({ repoDir: repoRoot, ref: baseCommit, projectDir }).config
+    : null;
+  output.stdout(
+    `ベースのブランチ: ${remote.baseLabel(baseBranch)}（${resolved.source}）。設定: ${config === null ? "なし（既定値で動かします）" : configPathInRepo(projectDir)}\n`,
+  );
+  const forge = openForge({ cwd: repoRoot, repo: options.repo, env });
+  const stopGuard = createStopGuard(stopFileOf(repoRoot), forge, output);
+  if (stopGuard("pick") !== null) {
+    output.stderr("okloom poc: 緊急停止中なので、PoC を進めません。再開は okloom resume\n");
+    return STOP_EXIT_CODE;
+  }
+  const issues = forge
+    .listOpenIssues([LABEL_POC])
+    .filter((issue) => options.issue === undefined || issue.number === options.issue);
+  if (issues.length === 0) {
+    output.stdout(`進める PoC の Issue はありません（ラベル: ${LABEL_POC}）\n`);
+    return 0;
+  }
+  forge.ensureLabels();
+  const shared: Shared = {
+    env,
+    repoRoot,
+    projectDir,
+    baseBranch,
+    baseCommit,
+    config,
+    forge,
+    output,
+    now: new Date(),
+  };
+  let exitCode = 0;
+  for (const issue of issues) {
+    const code = await processIssue(shared, issue, stopGuard);
+    if (code === STOP_EXIT_CODE) return STOP_EXIT_CODE;
+    if (code !== 0) exitCode = 1;
+  }
+  return exitCode;
+}
+
+/** Issue を人に回す */
+function handOffIssue(shared: Shared, issue: Issue, body: string): number {
+  shared.forge.comment(issue.number, body);
+  shared.forge.editLabels(issue.number, {
+    add: [LABEL_NEEDS_HUMAN],
+    remove: [LABEL_IN_PROGRESS],
+  });
+  shared.output.stderr(`Issue #${issue.number} を人に回しました\n`);
+  return 1;
+}
+
+async function processIssue(
+  shared: Shared,
+  listed: Issue,
+  stopGuard: ReturnType<typeof createStopGuard>,
+): Promise<number> {
+  const { forge, output } = shared;
+  const labels = forge.issueLabels(listed.number);
+  const skip = [LABEL_IN_PROGRESS, LABEL_NEEDS_HUMAN, LABEL_POC_DISCARDED].find((label) =>
+    labels.includes(label),
+  );
+  if (skip !== undefined) {
+    output.stdout(`Issue #${listed.number} は ${skip} が付いているので飛ばします\n`);
+    return 0;
+  }
+  // 書いた人と書き換えた人の全員に書き込み権限があるときだけ受け付ける（decisions.md「M2 #58」）
+  const content = forge.issueContent(listed.number);
+  const permissions = readPermissions(forge, issueWriters(content));
+  const trust = judgeIssue(content, permissions);
+  if (!trust.accepted) {
+    return handOffIssue(shared, listed, untrustedIssueComment(trust.rejected, LABEL_NEEDS_HUMAN));
+  }
+  const issue: Issue = { ...listed, title: content.title, body: content.body, labels };
+  const parsed = parsePocIssue(content.body);
+  if (!parsed.ok) {
+    return handOffIssue(
+      shared,
+      issue,
+      `Okloom はこの PoC の Issue を進めませんでした。次を直してから、ラベル \`${LABEL_NEEDS_HUMAN}\` を外してください:\n\n${parsed.problems.map((p) => `- ${p}`).join("\n")}`,
+    );
+  }
+  const poc = parsed.poc;
+  if (isPastDiscardDate(poc.discardDate, shared.now)) return discard(shared, issue, poc);
+  if (labels.includes(LABEL_POC_DECIDED)) {
+    output.stdout(
+      `Issue #${issue.number} は案が選ばれています。選んだ案の試作は捨てる日（${poc.discardDate}）まで残します\n`,
+    );
+    return 0;
+  }
+  if (labels.includes(LABEL_POC_READY)) return decide(shared, issue, poc, permissions);
+  return build(shared, issue, poc, stopGuard);
+}
+
+/** 1. 案ごとの試作を並べて作り、比べた結果をコメントする */
+async function build(
+  shared: Shared,
+  issue: Issue,
+  poc: PocIssue,
+  stopGuard: ReturnType<typeof createStopGuard>,
+): Promise<number> {
+  const { forge, output, env, repoRoot } = shared;
+  // 別の clone・別のマシンの実行と取り合わない（decisions.md「#334」）
+  const locks = originLocks(repoRoot, env);
+  const claimName = claimLockName(issue.number);
+  const taken = locks.tryTake(claimName, {
+    runId: newRunId(),
+    takenAt: new Date().toISOString(),
+    by: null,
+  });
+  if (taken.kind !== "taken") {
+    output.stdout(`Issue #${issue.number} はほかの実行が進めているので飛ばします\n`);
+    return 0;
+  }
+  try {
+    forge.editLabels(issue.number, { add: [LABEL_IN_PROGRESS] });
+    const source = smokeSourceOf(poc, shared.config?.e2e.commands ?? null);
+    const config = pocConfigOf(shared.config, poc, source);
+    output.stdout(
+      `PoC の Issue #${issue.number}「${issue.title}」の試作を ${poc.options.length} 案（${poc.options.map((o) => o.id).join("・")}）作ります（スモークテスト: ${source}）\n`,
+    );
+    const limit = Math.max(1, shared.config?.maxParallelIssues ?? 3);
+    const e2eTurn = poc.options.length > 1 && limit > 1 ? createE2eTurn() : undefined;
+    const results: PrototypeResult[] = new Array(poc.options.length);
+    let next = 0;
+    let stopped = false;
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        const index = next++;
+        const option = poc.options[index];
+        if (option === undefined) return;
+        const result = await buildPrototype(shared, issue, poc, option, {
+          config,
+          source,
+          e2eTurn,
+          stopGuard,
+          parallel: limit > 1 && poc.options.length > 1,
+        });
+        if (result === "stopped") stopped = true;
+        else results[index] = result;
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, poc.options.length) }, worker));
+    if (stopped) {
+      forge.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
+      output.stderr(`緊急停止の合図があったので、Issue #${issue.number} の試作を止めました\n`);
+      return STOP_EXIT_CODE;
+    }
+    const data: ComparisonData = {
+      version: 1,
+      discardDate: poc.discardDate,
+      smokeSource: source,
+      metrics: poc.metrics,
+      results,
+    };
+    forge.comment(issue.number, comparisonComment(data, linksOf(issue.url)));
+    forge.editLabels(issue.number, { add: [LABEL_POC_READY], remove: [LABEL_IN_PROGRESS] });
+    const passed = results.filter((r) => r.status === "passed").length;
+    output.stdout(
+      `Issue #${issue.number} に比べた結果を書きました（動いた案 ${passed} / ${results.length}）。人が案を選ぶのを待ちます\n`,
+    );
+    return 0;
+  } catch (error) {
+    try {
+      forge.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
+    } catch {
+      // 外せなくても、元の失敗を返す
+    }
+    throw error;
+  } finally {
+    taken.release();
+  }
+}
+
+/** 試作 1 つを作る */
+async function buildPrototype(
+  shared: Shared,
+  issue: Issue,
+  poc: PocIssue,
+  option: PocOption,
+  run: {
+    readonly config: OkloomConfig;
+    readonly source: SmokeSource;
+    readonly e2eTurn: E2eTurn | undefined;
+    readonly stopGuard: ReturnType<typeof createStopGuard>;
+    readonly parallel: boolean;
+  },
+): Promise<PrototypeResult | "stopped"> {
+  const { env, repoRoot, projectDir, baseCommit } = shared;
+  const { config, source } = run;
+  const output = prefixed(shared.output, `[案 ${option.id}] `);
+  const runId = newRunId();
+  const runDir = join(pocRunsDirOf(repoRoot, issue.number), runId);
+  const worktree = join(repoStateDir(env, repoRoot), "worktrees", runId);
+  const branch = pocBranchOf(issue.number, option.id, runId);
+  mkdirSync(runDir, { recursive: true });
+  mkdirSync(dirname(worktree), { recursive: true });
+  git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
+  const sections = pocSections(issue, poc, option, source);
+  const single = chooseStrategy({
+    config,
+    issue: { body: issue.body, done: sections.done, labels: issue.labels, incident: null },
+    history: null,
+  });
+  const numbers = poc.options.map((_, index) => index + 1);
+  const strategy = run.parallel ? withStructure(single, "parallel", numbers) : single;
+  output.stdout(`worktree: ${worktree}\nブランチ: ${branch}\n`);
+  const log = new RunLog(runDir, {
+    version: RUN_RECORD_VERSION,
+    runId,
+    repoRoot,
+    projectDir,
+    base: { branch: shared.baseBranch, commit: baseCommit },
+    issue: { number: issue.number, title: issue.title, url: issue.url },
+    branch,
+    worktree,
+    maxFailures: config.maxFailures,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    durationMs: null,
+    status: "running",
+    reason: null,
+    attempts: [],
+    commits: [],
+    pullRequest: null,
+    approval: null,
+    merge: null,
+    budget: {
+      maxCostUsd: config.budget.maxCostUsd,
+      maxDurationMs: config.budget.maxMinutes * 60_000,
+      exceeded: null,
+    },
+    modes: config.modes,
+    verification: null,
+    retryOf: null,
+    environmentFailure: null,
+    quarantined: false,
+    readiness: null,
+    eval: null,
+    strategy,
+    incident: null,
+    investigation: null,
+    stop: null,
+    poc: { issue: issue.number, option: option.id },
+  });
+  const finish = finishOf(log, baseCommit, worktree);
+  const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
+  // 本番の認証情報は渡さない（cloud-env.ts が claude とゲートで除くのに加え、ステージングの別名と調査キットの認証情報も）
+  const childEnv: NodeJS.ProcessEnv = {
+    ...withoutStagingAliases(withoutCredentials(env, shared.config?.investigation ?? null)),
+    [POC_ENV]: String(issue.number),
+  };
+  const cost = (): number | null => {
+    const costs = log.record.attempts.flatMap((a) => [a.worker.costUsd, a.evaluator?.costUsd]);
+    const known = costs.filter((c): c is number => typeof c === "number");
+    return known.length === 0 ? null : known.reduce((sum, c) => sum + c, 0);
+  };
+  const headOf = (): string => git(["rev-parse", "HEAD"], worktree);
+  /** コミットがあれば push する。push したブランチを返す */
+  const pushIfCommitted = (): string | null => {
+    const head = headOf();
+    if (head === baseCommit) return null;
+    git(["push", "--quiet", "origin", `${head}:refs/heads/${branch}`], worktree);
+    return branch;
+  };
+  let result: PrototypeResult | null = null;
+  const failed = (reason: string): number => {
+    let pushed: string | null = null;
+    try {
+      pushed = pushIfCommitted();
+    } catch (error) {
+      output.stderr(`作れなかった試作を push できませんでした: ${messageOf(error)}\n`);
+    }
+    result = {
+      option: option.id,
+      name: option.name,
+      status: "failed",
+      reason,
+      branch: pushed,
+      commit: pushed === null ? null : headOf(),
+      metrics: readMetrics(null, poc.metrics),
+      screenshots: [],
+      costUsd: cost(),
+      durationMs: log.record.durationMs,
+      summary: "",
+    };
+    return 1;
+  };
+  const passed = async (passedResult: PassedResult): Promise<number> => {
+    const { gate } = passedResult;
+    // 合格した証拠を試作のブランチにコミットする（スクリーンショットを Issue から見られるように）
+    const evidence = gate.evidence.filter((file) => file.path.startsWith(POC_EVIDENCE_DIR));
+    for (const file of evidence) {
+      const target = join(workDir, file.path);
+      mkdirSync(dirname(target), { recursive: true });
+      copyFileSync(join(gate.outDir, file.stored), target);
+    }
+    if (evidence.length > 0) {
+      git(["add", "--force", "--", ...evidence.map((file) => file.path)], workDir);
+      git(
+        [
+          "-c",
+          "user.name=okloom",
+          "-c",
+          "user.email=okloom@users.noreply.github.com",
+          "commit",
+          "--quiet",
+          "--no-verify",
+          "-m",
+          `PoC の証拠（案 ${option.id}。Okloom が検証ゲートで集めたもの）`,
+        ],
+        workDir,
+      );
+    }
+    const metricsFile = evidence.find((file) => file.path === POC_METRICS_FILE);
+    const metrics = readMetrics(
+      metricsFile === undefined
+        ? null
+        : readFileSync(join(gate.outDir, metricsFile.stored), "utf8"),
+      poc.metrics,
+    );
+    finish("passed", null);
+    const pushed = pushIfCommitted();
+    const prefixPath = projectDir === "." ? "" : `${projectDir}/`;
+    result = {
+      option: option.id,
+      name: option.name,
+      status: "passed",
+      reason: null,
+      branch: pushed,
+      commit: pushed === null ? null : headOf(),
+      metrics,
+      screenshots: evidence
+        .filter((file) => file.kind === "image" || IMAGE.test(file.path))
+        .map((file) => `${prefixPath}${file.path}`),
+      costUsd: cost(),
+      durationMs: log.record.durationMs,
+      summary: passedResult.evaluation?.verdict?.summary ?? passedResult.workerSummary,
+    };
+    output.stdout(`試作を push しました: ${branch}\n`);
+    return 0;
+  };
+  try {
+    await attemptLoop({
+      issue: { number: issue.number, title: `${issue.title}（案 ${option.id}）`, url: issue.url },
+      sections,
+      config,
+      projectDir,
+      baseCommit,
+      branch,
+      worktree,
+      runDir,
+      env: childEnv,
+      output,
+      log,
+      budget: new Budget(config.budget, Date.parse(log.record.startedAt)),
+      stackNotes: undefined,
+      strategy,
+      e2eTurn: run.e2eTurn,
+      incident: null,
+      poc: {
+        workerSection: pocWorkerSection({ poc, source, smokeCommands: config.e2e.commands }),
+      },
+      stop: {
+        guard: run.stopGuard,
+        stopped: (stop) => {
+          finish("stopped", "緊急停止の合図があったので止めました", { stop });
+          return STOP_EXIT_CODE;
+        },
+      },
+      outlet: {
+        handOff: (headline) => {
+          finish("needs_human", headline);
+          return failed(headline);
+        },
+        returnIssue: (failure) => {
+          const reason = environmentFailureReason(failure);
+          finish("returned", reason, { environmentFailure: failure });
+          return failed(reason);
+        },
+        passed,
+      },
+    });
+  } catch (error) {
+    if (log.record.status === "running") finish("failed", messageOf(error));
+    failed(`ランナーが失敗しました: ${messageOf(error)}`);
+  }
+  if (log.record.status === "stopped") return "stopped";
+  if (log.record.status === "running") finish("failed", "結末を書かずに止まりました");
+  // push したら worktree は要らない。作れなかったものは調べられるよう残す（捨てる日に片付ける）
+  if (log.record.status === "passed") {
+    try {
+      git(["worktree", "remove", "--force", worktree], repoRoot);
+    } catch (error) {
+      output.stderr(`worktree を片付けられませんでした（${worktree}）: ${messageOf(error)}\n`);
+    }
+  }
+  return (
+    result ?? {
+      option: option.id,
+      name: option.name,
+      status: "failed",
+      reason: log.record.reason ?? "結末がわかりません",
+      branch: null,
+      commit: null,
+      metrics: readMetrics(null, poc.metrics),
+      screenshots: [],
+      costUsd: cost(),
+      durationMs: log.record.durationMs,
+      summary: "",
+    }
+  );
+}
+
+function prefixed(output: Output, prefix: string): Output {
+  const wrap = (write: (text: string) => void) => (text: string) =>
+    write(
+      text
+        .split("\n")
+        .map((line, index, lines) =>
+          index === lines.length - 1 && line === "" ? "" : `${prefix}${line}`,
+        )
+        .join("\n"),
+    );
+  return { stdout: wrap(output.stdout), stderr: wrap(output.stderr) };
+}
+
+/** 2. 人の選んだ案を読み、ADR の PR を作って、選ばれなかった試作を片付ける */
+function decide(
+  shared: Shared,
+  issue: Issue,
+  poc: PocIssue,
+  permissions: Map<string, import("./trust.ts").Permission>,
+): number {
+  const { forge, output } = shared;
+  const { comments } = forge.issueComments(issue.number);
+  readPermissions(forge, comments.flatMap(commentWriters), permissions);
+  const trusted = (index: number): boolean =>
+    judgeComment(comments[index] as (typeof comments)[number], permissions).accepted;
+  let comparisonIndex = -1;
+  let data: ComparisonData | null = null;
+  comments.forEach((comment, index) => {
+    if (!comment.body.startsWith(COMPARISON_MARKER) || !trusted(index)) return;
+    const parsed = parseComparisonData(comment.body);
+    if (parsed === null) return;
+    comparisonIndex = index;
+    data = parsed;
+  });
+  if (data === null) {
+    return handOffIssue(
+      shared,
+      issue,
+      `Okloom は、この PoC の比べた結果のコメントを見つけられませんでした。ラベル \`${LABEL_POC_READY}\` を外すと、次の \`okloom poc\` が試作を作り直します。`,
+    );
+  }
+  const comparison: ComparisonData = data;
+  const answered = answeredInvalidIds(comments.map((c) => c.body));
+  let choice: { choice: PocChoice; chooser: string } | null = null;
+  for (let index = comparisonIndex + 1; index < comments.length; index++) {
+    const comment = comments[index];
+    if (comment === undefined || comment.body.startsWith("<!-- okloom:")) continue;
+    const parsed = parseChoice(
+      comment.body,
+      comparison.results.map((r) => r.option),
+    );
+    if (parsed === null) continue;
+    if (!trusted(index)) {
+      output.stdout(
+        `Issue #${issue.number} の案を選ぶコメントを、書き込み権限のない人が書いたので使いません\n`,
+      );
+      continue;
+    }
+    if (!parsed.ok) {
+      if (!answered.has(comment.id)) {
+        forge.comment(issue.number, invalidChoiceComment(comment.id, parsed.reason));
+      }
+      output.stdout(
+        `Issue #${issue.number} の案を選ぶコメントを読めませんでした: ${parsed.reason}\n`,
+      );
+      return 0;
+    }
+    choice = { choice: parsed.choice, chooser: comment.author?.login ?? "（不明）" };
+    break;
+  }
+  if (choice === null) {
+    output.stdout(`Issue #${issue.number} は、人が案を選ぶのを待っています\n`);
+    return 0;
+  }
+  const chosen = comparison.results.find((r) => r.option === choice.choice.option) ?? null;
+  const url = createAdrPullRequest(shared, issue, poc, comparison, choice.choice, choice.chooser);
+  const removed = removePrototypes(
+    shared,
+    issue.number,
+    (option) => option !== choice.choice.option,
+  );
+  forge.comment(
+    issue.number,
+    [
+      `Okloom は、選んだ案（${choice.choice.option ?? "なし"}）と理由を ADR にした PR を作りました: ${url}`,
+      "",
+      "この PR は自動マージしません。中身を確かめてからマージしてください。マージするとこの Issue は閉じます。",
+      "",
+      removed.length === 0
+        ? "片付けた試作はありません。"
+        : `選ばれなかった試作を片付けました: ${removed.map((b) => `\`${b}\``).join("、")}`,
+      chosen?.branch == null
+        ? ""
+        : `選んだ案の試作 \`${chosen.branch}\` は、捨てる日（${poc.discardDate}）まで参考に残します。`,
+    ]
+      .join("\n")
+      .trimEnd(),
+  );
+  forge.editLabels(issue.number, { add: [LABEL_POC_DECIDED], remove: [LABEL_POC_READY] });
+  output.stdout(`Issue #${issue.number} の ADR の PR を作りました: ${url}\n`);
+  return 0;
+}
+
+/** ADR を足す PR を作る（ベースの一時的な worktree で。手元の作業ツリーは変えない） */
+function createAdrPullRequest(
+  shared: Shared,
+  issue: Issue,
+  poc: PocIssue,
+  data: ComparisonData,
+  choice: PocChoice,
+  chooser: string,
+): string {
+  const { env, repoRoot, projectDir, baseCommit, forge } = shared;
+  const runId = newRunId();
+  const branch = adrBranchOf(issue.number, runId);
+  const worktree = join(repoStateDir(env, repoRoot), "worktrees", runId);
+  mkdirSync(dirname(worktree), { recursive: true });
+  git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
+  try {
+    const adrDir = shared.config?.poc.adrDir ?? DEFAULT_POC_ADR_DIR;
+    const adrPath = adrPathOf(adrDir, issue.number);
+    const repoPath = projectDir === "." ? adrPath : `${projectDir}/${adrPath}`;
+    const file = join(worktree, repoPath);
+    if (existsSync(file)) {
+      throw new RunError(
+        `ADR のファイルがもうあります（${repoPath}）。中身を確かめて、人が書き足してください`,
+      );
+    }
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(
+      file,
+      adrDocument({
+        issue,
+        poc,
+        data,
+        choice,
+        chooser,
+        date: shared.now.toISOString().slice(0, 10),
+      }),
+    );
+    git(["add", "--", repoPath], worktree);
+    git(
+      [
+        "-c",
+        "user.name=okloom",
+        "-c",
+        "user.email=okloom@users.noreply.github.com",
+        "commit",
+        "--quiet",
+        "--no-verify",
+        "-m",
+        `PoC #${issue.number} で選んだ案を ADR に残す`,
+      ],
+      worktree,
+    );
+    git(["push", "--quiet", "origin", `HEAD:refs/heads/${branch}`], worktree);
+    const chosen = data.results.find((r) => r.option === choice.option) ?? null;
+    return forge.createPullRequest({
+      base: shared.baseBranch,
+      head: branch,
+      title: `ADR: ${issue.title}`,
+      body: adrPullRequestBody({
+        issue,
+        adrPath: repoPath,
+        choice,
+        chosenBranch: chosen?.branch ?? null,
+        poc,
+        chosenName: chosen?.name ?? null,
+      }),
+      labels: [LABEL_NEEDS_REVIEW],
+    });
+  } finally {
+    try {
+      git(["worktree", "remove", "--force", worktree], repoRoot);
+      git(["branch", "-D", branch], repoRoot);
+    } catch {
+      // 片付けられなくても、PR は作れている
+    }
+  }
+}
+
+/**
+ * 試作のブランチ（origin と手元）と worktree を片付ける。remove が true を返す案のものだけ。消したブランチを返す
+ */
+export function removePrototypes(
+  shared: Pick<Shared, "repoRoot" | "output">,
+  issueNumber: number,
+  remove: (option: string | null) => boolean,
+): string[] {
+  const { repoRoot, output } = shared;
+  const prefix = `refs/heads/${pocBranchPrefix(issueNumber)}`;
+  const matches = (branch: string): boolean => remove(optionOfBranch(issueNumber, branch));
+  const remoteBranches = git(["ls-remote", "--heads", "origin"], repoRoot)
+    .split("\n")
+    .map((line) => line.split("\t")[1] ?? "")
+    .filter((ref) => ref.startsWith(prefix))
+    .map((ref) => ref.slice("refs/heads/".length))
+    .filter(matches);
+  if (remoteBranches.length > 0) {
+    git(["push", "--quiet", "origin", "--delete", ...remoteBranches], repoRoot);
+  }
+  // 手元の worktree とブランチ（作れなかった試作は、調べられるよう worktree を残していた）
+  const worktrees = git(["worktree", "list", "--porcelain"], repoRoot).split("\n\n");
+  for (const entry of worktrees) {
+    const path = /^worktree (.+)$/m.exec(entry)?.[1];
+    const ref = /^branch (.+)$/m.exec(entry)?.[1];
+    if (path === undefined || ref === undefined || !ref.startsWith(prefix)) continue;
+    if (!matches(ref.slice("refs/heads/".length))) continue;
+    try {
+      git(["worktree", "remove", "--force", path], repoRoot);
+    } catch (error) {
+      output.stderr(`worktree を片付けられませんでした（${path}）: ${messageOf(error)}\n`);
+    }
+  }
+  const localBranches = git(
+    ["for-each-ref", "--format=%(refname:short)", prefix.replace(/-$/, "-*")],
+    repoRoot,
+  )
+    .split("\n")
+    .filter((branch) => branch !== "" && matches(branch));
+  for (const branch of localBranches) {
+    try {
+      git(["branch", "-D", branch], repoRoot);
+    } catch (error) {
+      output.stderr(`手元のブランチ ${branch} を消せませんでした: ${messageOf(error)}\n`);
+    }
+  }
+  return [...new Set([...remoteBranches, ...localBranches])].sort();
+}
+
+/** 3. 捨てる日を過ぎた試作をすべて片付ける */
+function discard(shared: Shared, issue: Issue, poc: PocIssue): number {
+  const { forge, output } = shared;
+  const decided = issue.labels.includes(LABEL_POC_DECIDED);
+  const removed = removePrototypes(shared, issue.number, () => true);
+  const lines = [
+    `捨てる日（${poc.discardDate}）を過ぎたので、Okloom はこの PoC の試作を片付けました。`,
+    "",
+    removed.length === 0
+      ? "残っていた試作はありませんでした。"
+      : `消したブランチ: ${removed.map((b) => `\`${b}\``).join("、")}`,
+  ];
+  if (!decided) {
+    lines.push(
+      "",
+      "案が選ばれないまま捨てる日を過ぎたので、人に回します。続けるなら、捨てる日を延ばした新しい PoC の Issue を立ててください。",
+    );
+  }
+  forge.comment(issue.number, lines.join("\n"));
+  forge.editLabels(issue.number, {
+    add: [LABEL_POC_DISCARDED, ...(decided ? [] : [LABEL_NEEDS_HUMAN])],
+    remove: [LABEL_POC_READY, LABEL_IN_PROGRESS],
+  });
+  output.stdout(`Issue #${issue.number} の試作を片付けました（${removed.length} 本）\n`);
+  return decided ? 0 : 1;
+}
+
+/** `okloom poc smoke`：作業役が書いた poc/smoke.json のコマンドを動かす（検証ゲートの E2E から呼ばれる） */
+function smokeCommand(args: readonly string[], output: Output, cwd: string): number {
+  if (args.includes("-h") || args.includes("--help")) {
+    output.stdout(POC_SMOKE_HELP);
+    return 0;
+  }
+  const unknown = args.filter((arg) => arg !== "--measure-only");
+  if (unknown.length > 0) {
+    output.stderr(
+      `okloom poc smoke: 知らないオプションです: ${unknown.join(" ")}\n\n${POC_SMOKE_HELP}`,
+    );
+    return 1;
+  }
+  const measureOnly = args.includes("--measure-only");
+  const file = join(cwd, POC_SMOKE_FILE);
+  if (!existsSync(file)) {
+    if (measureOnly) return 0;
+    output.stderr(
+      `okloom poc smoke: ${POC_SMOKE_FILE} がありません。試作の中に {"setup": [...], "smoke": [...], "measure": [...]} を書いてコミットしてください\n`,
+    );
+    return 1;
+  }
+  const parsed = parseSmokeFile(readFileSync(file, "utf8"));
+  if (!parsed.ok) {
+    output.stderr(`okloom poc smoke: ${POC_SMOKE_FILE} を読めません: ${parsed.reason}\n`);
+    return 1;
+  }
+  const { setup, smoke, measure } = parsed.value;
+  if (!measureOnly && smoke.length === 0) {
+    output.stderr(
+      `okloom poc smoke: ${POC_SMOKE_FILE} の smoke にコマンドを 1 つ以上書いてください\n`,
+    );
+    return 1;
+  }
+  const commands = measureOnly ? measure : [...setup, ...smoke, ...measure];
+  for (const command of commands) {
+    // 本番に触れるコマンドは動かさない（M7 #233）
+    const production = productionCommandsIn(command, []);
+    if (production.length > 0) {
+      output.stderr(
+        `okloom poc smoke: 本番に触れるコマンドなので動かしません: ${command}（${production.map((hit) => hit.rule).join("、")}）\n`,
+      );
+      return 1;
+    }
+    output.stdout(`$ ${command}\n`);
+    const result = spawnSync(command, { cwd, shell: true, stdio: "inherit", windowsHide: true });
+    if (result.error !== undefined) {
+      output.stderr(`okloom poc smoke: 起動できません: ${result.error.message}\n`);
+      return 1;
+    }
+    if (result.status !== 0) {
+      output.stderr(
+        `okloom poc smoke: 落ちました（${result.signal === null ? `終了コード ${result.status}` : `シグナル ${result.signal}`}）: ${command}\n`,
+      );
+      return 1;
+    }
+  }
+  return 0;
+}

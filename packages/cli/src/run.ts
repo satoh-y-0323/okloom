@@ -71,6 +71,7 @@ import {
   type ModeTarget,
   type OkloomConfig,
   type PerfSettings,
+  POC_ENV,
   readResolvedConfigAtRef,
 } from "./config.ts";
 import {
@@ -89,6 +90,7 @@ import {
   LABEL_NEEDS_HUMAN,
   LABEL_NEEDS_REVIEW,
   LABEL_PERF,
+  LABEL_POC,
   LABEL_QUARANTINED,
   LABEL_WAITING_INFO,
 } from "./forge.ts";
@@ -360,7 +362,7 @@ worktree・ブランチ・PR を残して、Issue を取り込む前に戻す（
   OKLOOM_MERGE_TIMEOUT_MS  順番待ちと、取り込みからマージまでの上限（既定: 3600000）
 `;
 
-class RunError extends Error {
+export class RunError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "RunError";
@@ -425,10 +427,12 @@ function hasOpenPullRequest(issueNumber: number, openPullRequestHeads: readonly 
 
 /**
  * 取り込める Issue か。取り込み中・人に回した・隔離した印があれば飛ばす。Okloom が作った PR が開いていれば
- * （合格して人の確認を待っている）飛ばす。PR を閉じれば、次の実行で取り込み直す
+ * （合格して人の確認を待っている）飛ばす。PR を閉じれば、次の実行で取り込み直す。PoC の Issue（`okloom:poc`）は
+ * `okloom poc` が扱うので取り込まない（decisions.md「#344」）
  */
 export function isPickable(issue: Issue, openPullRequestHeads: readonly string[]): boolean {
   if (issue.labels.some((label) => SKIP_LABELS.includes(label))) return false;
+  if (issue.labels.includes(LABEL_POC)) return false;
   return !hasOpenPullRequest(issue.number, openPullRequestHeads);
 }
 
@@ -1742,7 +1746,18 @@ export type LoopContext = {
    * （ラベル okloom:base-failing-ok を付けた人のログイン名か、評価セットの事例のタグ）。飛ばさないなら null か省略
    */
   readonly baseCheckSkippedBy?: string | null;
+  /**
+   * PoC の試作（`okloom poc`。poc-run.ts。decisions.md「#344」）なら、作業役に渡す PoC の節。このとき config はランナーが
+   * 組んだ PoC の設定で、検証ゲートはベースのコミットから読まずにこれを使い、hook には PoC だと知らせる。ほかは null か省略
+   */
+  readonly poc?: LoopPoc | null;
   readonly outlet: Outlet;
+};
+
+/** PoC の試作 */
+export type LoopPoc = {
+  /** 作業役のプロンプトに足す節（Okloom が書いた文だけ。Issue の中身は sections に入れる） */
+  readonly workerSection: string;
 };
 
 /** ステージングへのデプロイの段に渡すもの */
@@ -1790,6 +1805,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
   const failures: PreviousFailure[] = [];
   const investigation = context.investigation ?? null;
   const security = context.security === true;
+  const poc = context.poc ?? null;
   // 再現テストを先に作らせて確かめるか（障害の Issue とセキュリティ事案の修正。decisions.md「M6 #200」「M6 #218」）
   const reproduction = context.incident !== null || security;
   const investigationSection = (role: "worker" | "evaluator"): string | undefined =>
@@ -1928,6 +1944,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
         issue,
         sections,
         ...(perfSettings === null ? {} : { perf: perfWorkerSection(perfSettings) }),
+        ...(poc === null ? {} : { poc: poc.workerSection }),
         projectDir,
         baseCommit,
         branch,
@@ -1963,6 +1980,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
         OKLOOM_RUN_ID: runId,
         OKLOOM_BASE_COMMIT: baseCommit,
         OKLOOM_PROJECT_DIR: projectDir,
+        ...(poc === null ? {} : { [POC_ENV]: String(issue.number) }),
       },
       recordFile: join(runDir, recordName),
       traceFile: join(runDir, traceName),
@@ -2118,6 +2136,8 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
       e2eTestChanges: e2eJudged ? "allow" : "fail",
       e2eTurn: context.e2eTurn,
       reproduction,
+      // PoC の試作は、ランナーが組んだ設定で動かす（decisions.md「#344」）
+      ...(poc === null ? {} : { config }),
     });
     const gateSummary = summarizeGate(gateDir, gate);
     if (gate.e2eRetry !== null) {

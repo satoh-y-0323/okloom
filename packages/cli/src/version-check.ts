@@ -346,6 +346,9 @@ export function commandAccess(args: readonly string[]): Access {
     // 性能の改善案は、--run で Issue を作るときだけ書き換える（#306）
     case "perf":
       return rest[0] === "propose" && has("--run") ? "write" : "read";
+    // PoC の試作を push し、Issue と PR に書く。poc smoke は検証ゲートが試作の中で動かす内部のコマンド（#344）
+    case "poc":
+      return rest[0] === "smoke" ? "read" : "write";
     case "misses":
     case "incident-cases":
     case "security":

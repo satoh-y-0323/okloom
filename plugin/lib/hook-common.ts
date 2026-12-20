@@ -26,6 +26,8 @@ export type WorkerEnv = {
   readonly evalId: string | null;
   /** セキュリティ事案（OKLOOM_SECURITY_ID）の ID。なければ null */
   readonly securityId: string | null;
+  /** PoC の試作（OKLOOM_POC）なら、PoC の Issue の番号。なければ null */
+  readonly pocId: string | null;
 };
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -50,12 +52,17 @@ export function workerEnvOf(env: Env): WorkerEnv | undefined {
   if (securityId !== "" && !isSafeId(securityId)) {
     throw new Error(`環境変数 OKLOOM_SECURITY_ID が不正です: ${securityId}`);
   }
+  const pocId = env.OKLOOM_POC ?? "";
+  if (pocId !== "" && !/^[1-9][0-9]{0,9}$/.test(pocId)) {
+    throw new Error(`環境変数 OKLOOM_POC が不正です: ${pocId}`);
+  }
   return {
     runId,
     baseCommit: env.OKLOOM_BASE_COMMIT ?? "",
     projectDir: env.OKLOOM_PROJECT_DIR || ".",
     evalId: evalId === "" ? null : evalId,
     securityId: securityId === "" ? null : securityId,
+    pocId: pocId === "" ? null : pocId,
   };
 }
 
@@ -100,15 +107,19 @@ export function git(cwd: string, args: readonly string[]): string {
  * （packages/cli/src/records.ts の evalRunsDirOf。decisions.md「M4 #116」）。指標の実行記録に混ざらない。
  * セキュリティ事案（securityId がある。手順の下書きと修正）なら、okloom/security/<ID>/<実行 ID>/ にする
  * （packages/cli/src/security.ts の securityDirOf。decisions.md「M6 #205」「M6 #218」）。
+ * PoC の試作（pocId がある）なら、okloom/poc/<Issue 番号>/<実行 ID>/ にする（packages/cli/src/poc-run.ts の
+ * pocRunsDirOf。decisions.md「#344」）。
  */
 export function stateDirOf(
   cwd: string,
   runId: string,
   evalId: string | null = null,
   securityId: string | null = null,
+  pocId: string | null = null,
 ): string {
   const commonDir = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
   if (securityId !== null) return join(commonDir, "okloom", "security", securityId, runId);
+  if (pocId !== null) return join(commonDir, "okloom", "poc", pocId, runId);
   if (evalId !== null) return join(commonDir, "okloom", "evals", evalId, "runs", runId);
   return join(commonDir, "okloom", "runs", runId);
 }

@@ -200,6 +200,10 @@ Issues that may run at the same time (not large and not risky) run in parallel, 
 | `okloom:deps` | Issue | A dependency vulnerability Issue Okloom created from a Dependabot alert (3.6) | Nothing (one without a fixed version also gets `okloom:needs-human`) |
 | `okloom:perf` | Issue | A performance improvement. Okloom measures old and new and opens a PR only when the target is met (3.7) | Add it to Issues that should make the app faster or lighter (needs `perf` in the config) |
 | `okloom:base-failing-ok` | Issue | The check may fail on the base. Skip the base check before starting the worker (3.4) | Add it to Issues that fix a check failing on the base |
+| `okloom:poc` | Issue | A PoC: build a prototype per option and compare them (3.10). `okloom run` does not pick it | Added by someone with write permission |
+| `okloom:poc-ready` | Issue | The comparison of the PoC prototypes has been posted | Comment with the option you choose (3.10) |
+| `okloom:poc-decided` | Issue | A PR that records the chosen option as an ADR has been opened | Review and merge the ADR PR |
+| `okloom:poc-discarded` | Issue | The discard date passed, so the prototypes were cleaned up | Nothing |
 
 To stop auto-merge, do one of the following.
 
@@ -417,6 +421,33 @@ If the repository's permissions or rulesets refuse to create `refs/okloom/`, Okl
 Okloom cannot tell whether a run on another machine is still alive, so it never removes a stopped run's marker by itself. Check the holder in the waiting message or the `okloom clean` output, and remove the marker once that run has stopped (4.3, 4.4).
 
 Run records (5.2) and the audit log (5.4) stay in each machine's clone as before. The cost and time limits (3.5) are per Issue, and one Issue runs on only one machine, so nothing is counted twice. To tell whose run it is, `launchedBy` in `run.json` and the start of each run in the audit log record who started it (the login of the person logged in to gh or glab, and the host name of the machine). The host name stays in the local records only and is never written to public places such as PR bodies, comments or the markers on origin. `okloom metrics --launched-by <login>` and `okloom audit show --launched-by <login>` narrow to the runs that person started. For the whole team, gather each member's `okloom metrics --json`.
+
+### 3.10 PoC (compare a prototype per option, then choose)
+
+When there are several ways to do something and you cannot decide, `okloom poc` builds a working prototype per option so you can compare the evidence before choosing. It works the same for new and existing apps.
+
+1. Write an Issue with the "PoC（案ごとの試作）" Issue template. The headings are 「ゴール」 (goal), 「理由」 (reason), 「案」 (options: 2 to 4, each as a `### A：name` heading), 「比べる観点と指標」 (what to compare and the metrics) and 「捨てる日」 (discard date, YYYY-MM-DD), plus the optional 「スモークテスト」 (smoke test) and 「参考」 (references). Write each metric on one line as `name` (letters and digits) with 「大きいほうがよい」 (higher is better) or 「小さいほうがよい」 (lower is better). Add the label `okloom:poc`
+2. Run `okloom poc`. It builds each prototype on its own branch (`okloom/poc-<number>-<option>-<run ID>`), checks it with the smoke test and the evaluator, and comments a comparison table (metrics, cost, time, branch) with links to the screenshots on the Issue. Prototypes are never merged into main
+3. After the comparison comment, comment in the following form. Write 「なし」 (none) to choose no option
+
+```
+## 選んだ案
+A
+
+## 理由
+(why you chose it)
+```
+
+4. Run `okloom poc` again. It opens a PR that adds an ADR (`docs/adr/<number>-poc.md`; change the directory with `poc.adrDir` in the config) with the chosen option, the reason and the comparison table, and cleans up the prototypes that were not chosen. The PR is never auto-merged. Its body has a draft of the Issue for the production implementation; file that Issue from it
+
+```sh
+okloom poc                # advance every open PoC Issue
+okloom poc --issue 12     # advance only this Issue
+```
+
+A PoC relaxes verification to the E2E smoke test only; type checks, lint and unit tests are not run. The smoke test is the command written under 「スモークテスト」 in the Issue (run the same way for every option; the worker cannot change it), then the E2E in the config, and only if neither exists, the `poc/smoke.json` the worker writes in the prototype. In that last case the evaluator judges whether the smoke test really checks what is being compared. The smoke test writes screenshots to `poc/evidence/` and the metric values to `poc/evidence/metrics.json`.
+
+After the discard date, the next `okloom poc` deletes every prototype branch. The chosen prototype is also kept only until the discard date. The production implementation is rebuilt rather than merging the prototype. Production credentials are never given to prototypes. Not available in trial mode (`--local`).
 
 ## 4. Stopping and rolling back
 

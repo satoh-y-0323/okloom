@@ -399,3 +399,38 @@ process.exit(1);
     process.env[pathKey] = savedPath;
   }
 });
+
+test("PoC の試作（OKLOOM_POC）では check を動かさず、証拠の置き場所の poc/evidence/ を未コミットに数えない（#344）", () => {
+  const { repo, base } = makeRepo();
+  git(repo, "rm", "-q", "ok.txt");
+  git(repo, "commit", "-q", "-m", "break");
+  mkdirSync(join(repo, "poc", "evidence"), { recursive: true });
+  writeFileSync(join(repo, "poc", "evidence", "shot.png"), "png");
+  const env = envOf(base, { OKLOOM_POC: "7" });
+  assert.deepEqual(runStopHook(input(repo), { env }), {});
+  const file = join(stateDirOf(repo, "run-1", null, null, "7"), "stop-hook.jsonl");
+  assert.equal(readFileSync(file, "utf8").split("\n").filter(Boolean).length, 1);
+  assert.equal(existsSync(stateDirOf(repo, "run-1")), false);
+
+  // 未コミットの変更は PoC でも止める
+  writeFileSync(join(repo, "app.mjs"), "x");
+  const output = runStopHook(input(repo), { env });
+  assert.ok("decision" in output);
+  assert.match(output.reason, /\?\? app\.mjs/);
+  assert.doesNotMatch(output.reason, /shot\.png|チェックが通っていません/);
+});
+
+test("新規アプリの PoC で設定がなくても、未コミットの変更だけを確かめる（#344）", () => {
+  const repo = mkdtempSync(join(tmpdir(), "okloom-stop-"));
+  tempDirs.push(repo);
+  git(repo, "init", "-q", "-b", "main");
+  writeFileSync(join(repo, "README.md"), "x\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "base");
+  const env = envOf(git(repo, "rev-parse", "HEAD"), { OKLOOM_POC: "7" });
+  assert.deepEqual(runStopHook(input(repo), { env }), {});
+  writeFileSync(join(repo, "app.mjs"), "x");
+  const output = runStopHook(input(repo), { env });
+  assert.ok("decision" in output);
+  assert.match(output.reason, /\?\? app\.mjs/);
+});

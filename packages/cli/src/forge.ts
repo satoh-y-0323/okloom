@@ -64,6 +64,17 @@ export const LABEL_PERF = "okloom:perf";
  * 起動する前のベースの check を飛ばす。付けた最後の出来事の人が、人のアカウントで書き込み権限を持つときだけ効く
  */
 export const LABEL_BASE_FAILING_OK = "okloom:base-failing-ok";
+/**
+ * PoC の Issue の印（poc-run.ts。decisions.md「#344」）。人が付けると、`okloom poc` が案ごとの試作を並べて作り、比べた
+ * 結果を Issue にコメントする。`okloom run` は取り込まない
+ */
+export const LABEL_POC = "okloom:poc";
+/** PoC の試作がそろい、人が案を選ぶのを待っている */
+export const LABEL_POC_READY = "okloom:poc-ready";
+/** 人が案を選び、Okloom が ADR の PR を作った */
+export const LABEL_POC_DECIDED = "okloom:poc-decided";
+/** 捨てる日を過ぎて、Okloom が試作をすべて片付けた */
+export const LABEL_POC_DISCARDED = "okloom:poc-discarded";
 
 /** Okloom が使うラベル。無ければ作る */
 export const OKLOOM_LABELS: ReadonlyArray<{
@@ -112,6 +123,26 @@ export const OKLOOM_LABELS: ReadonlyArray<{
     name: LABEL_BASE_FAILING_OK,
     color: "f9d0c4",
     description: "ベースで check が落ちていてよい。作業役を起動する前のベースの check を飛ばす",
+  },
+  {
+    name: LABEL_POC,
+    color: "bfd4f2",
+    description: "PoC。Okloom が案ごとの試作を並べて作り、証拠を比べた表を Issue に書く",
+  },
+  {
+    name: LABEL_POC_READY,
+    color: "d4c5f9",
+    description: "PoC の試作がそろった。人が案を選んでコメントするのを待っている",
+  },
+  {
+    name: LABEL_POC_DECIDED,
+    color: "c2e0c6",
+    description: "PoC の案が選ばれ、Okloom が ADR の PR を作った",
+  },
+  {
+    name: LABEL_POC_DISCARDED,
+    color: "e4e669",
+    description: "PoC の捨てる日を過ぎ、Okloom が試作を片付けた",
   },
 ];
 

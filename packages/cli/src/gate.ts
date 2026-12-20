@@ -190,6 +190,11 @@ export type GateOptions = {
    * （自動マージの前に最新のベースを取り込んだ後の ①② でも動かさない）
    */
   readonly reproduction?: boolean;
+  /**
+   * ランナーが組んだ設定（PoC の試作。poc.ts。decisions.md「#344」）。渡せば 1. でベースのコミットから読まずにこれを使う。
+   * 作業役は書き換えられないので、ベースから読むのと同じく、変更が自分を判定するチェックを変えられない。省略時はベースから読む
+   */
+  readonly config?: OkloomConfig;
 };
 
 /** 再現テスト 1 つ（作業役の差分で、テストの置き場所の中で足した・書き換えたファイル） */
@@ -758,11 +763,13 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   // 1. 設定（ベースのコミットから読む）
   let config: OkloomConfig;
   try {
-    config = readConfigAtRef({
-      repoDir: worktreeDir,
-      ref: options.baseRef,
-      projectDir: options.projectDir,
-    });
+    config =
+      options.config ??
+      readConfigAtRef({
+        repoDir: worktreeDir,
+        ref: options.baseRef,
+        projectDir: options.projectDir,
+      });
   } catch (error) {
     return fail("config", "config_invalid", error instanceof Error ? error.message : String(error));
   }

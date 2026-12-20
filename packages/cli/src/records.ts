@@ -82,7 +82,7 @@ export const PRE_TOOL_USE_HOOK_RECORD_FILE = "pre-tool-use-hook.jsonl";
  * Issue を人に回さずに取り込む前に戻した（M2 #60。理由は environmentFailure、隔離したかは quarantined）。
  * failed：ランナー自身が途中で失敗した（git・gh の失敗など）。Issue の印は付いたままのことがある。
  * passed：評価セットの採点（`okloom eval`。M4 #116）で検証に合格し、承認判定まで済ませた。採点なので PR は作らない
- * （eval のある記録だけ）
+ * （eval のある記録だけ）。PoC の試作（`okloom poc`。#344）でスモークテストと評価役に合格したときも passed（poc のある記録）
  * stopped：緊急停止の合図（stop.ts。M7 #227）で、PR を作る前の区切りで止まった。止めた人・時刻・区切りは stop。
  * Issue は取り込む前に戻し、worktree とブランチは残す。PR を作った後に自動マージを止めたときは pr_created のまま
  * で、stop と merge の status（stopped）に残す
@@ -506,6 +506,12 @@ export type RunRecord = {
    */
   readonly security?: SecurityRunRef | null;
   /**
+   * PoC の試作（`okloom poc`。poc-run.ts。#344 で足した項目）なら、PoC の Issue の番号と案の文字。記録は okloom/runs ではなく
+   * okloom/poc/<Issue 番号>/<実行 ID>/ に置き、スモークテストと評価役に合格したら status は passed。ほかの実行とこの項目を
+   * 足す前の記録は null か省略
+   */
+  readonly poc?: PocRunRef | null;
+  /**
    * 緊急停止で止まったとき（stop.ts。M7 #227 で足した項目）の、止まった区切り・見つけた時刻・合図（止めた人・時刻・
    * 理由）。status が stopped か、自動マージを止めた pr_created の実行だけが持つ。それ以外とこの項目を足す前の
    * 記録は null（読むときは、無ければ null とみなす）
@@ -607,6 +613,13 @@ export type IncidentRecord = {
 };
 
 /** 評価セットの採点の 1 回（eval.ts） */
+/** PoC の試作の印（#344） */
+export type PocRunRef = {
+  readonly issue: number;
+  /** 案の文字（A・B・C…） */
+  readonly option: string;
+};
+
 export type EvalRunRef = {
   /** 採点 ID（置き場所の okloom/evals/<採点 ID>/） */
   readonly id: string;
@@ -1599,6 +1612,15 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         r.investigation === undefined || r.investigation === null
           ? null
           : investigationOf(r.investigation, `${p}.investigation`),
+      // 無ければ省く（PoC の試作の記録だけが持つ）
+      ...(r.poc === undefined || r.poc === null
+        ? {}
+        : {
+            poc: {
+              issue: integerAt(objectAt(r.poc, `${p}.poc`), "issue", `${p}.poc`, 1),
+              option: stringAt(objectAt(r.poc, `${p}.poc`), "option", `${p}.poc`),
+            },
+          }),
       stop: r.stop === undefined || r.stop === null ? null : stopOf(r.stop, `${p}.stop`),
       ...(r.launchedBy === undefined
         ? {}
@@ -1688,8 +1710,11 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         reason: "run.json の quarantined が true なのに、environmentFailure がありません",
       };
     }
-    if (record.status === "passed" && record.eval === null) {
-      return { ok: false, reason: "run.json の status が passed なのに、eval がありません" };
+    if (record.status === "passed" && record.eval === null && record.poc == null) {
+      return { ok: false, reason: "run.json の status が passed なのに、eval も poc もありません" };
+    }
+    if (record.poc != null && (record.status === "pr_created" || record.pullRequest !== null)) {
+      return { ok: false, reason: "run.json の poc（PoC の試作）なのに、PR を作っています" };
     }
     if (record.eval !== null && (record.status === "pr_created" || record.pullRequest !== null)) {
       return { ok: false, reason: "run.json の eval（採点の実行）なのに、PR を作っています" };

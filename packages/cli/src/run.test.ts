@@ -36,6 +36,8 @@ test("取り込み中・人に回した・隔離した印のある Issue と、O
   assert.equal(isPickable(issue(["okloom", "okloom:in-progress"]), []), false);
   assert.equal(isPickable(issue(["okloom:needs-human"]), []), false);
   assert.equal(isPickable(issue(["okloom", "okloom:quarantined"]), []), false);
+  // PoC の Issue は okloom poc が扱う
+  assert.equal(isPickable(issue(["okloom", "okloom:poc"]), []), false);
   const pr = branchNameOf(1, "20261210T010203Z-abcdef");
   assert.equal(isPickable(issue(["okloom"]), ["main", pr]), false);
   // 別の Issue（#10 や #12）の PR と、Okloom 以外のブランチは関係しない
