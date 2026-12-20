@@ -93,6 +93,7 @@ import {
   LABEL_PERF,
   LABEL_POC,
   LABEL_QUARANTINED,
+  LABEL_TECH,
   LABEL_WAITING_INFO,
 } from "./forge.ts";
 import {
@@ -429,11 +430,12 @@ function hasOpenPullRequest(issueNumber: number, openPullRequestHeads: readonly 
 /**
  * 取り込める Issue か。取り込み中・人に回した・隔離した印があれば飛ばす。Okloom が作った PR が開いていれば
  * （合格して人の確認を待っている）飛ばす。PR を閉じれば、次の実行で取り込み直す。PoC の Issue（`okloom:poc`）は
- * `okloom poc` が扱うので取り込まない（decisions.md「#344」）
+ * `okloom poc` が扱うので取り込まない（decisions.md「#344」）。技術選定の依頼（`okloom:tech`）も `okloom tech` が扱う
+ * （decisions.md「#345」）
  */
 export function isPickable(issue: Issue, openPullRequestHeads: readonly string[]): boolean {
   if (issue.labels.some((label) => SKIP_LABELS.includes(label))) return false;
-  if (issue.labels.includes(LABEL_POC)) return false;
+  if (issue.labels.includes(LABEL_POC) || issue.labels.includes(LABEL_TECH)) return false;
   return !hasOpenPullRequest(issue.number, openPullRequestHeads);
 }
 

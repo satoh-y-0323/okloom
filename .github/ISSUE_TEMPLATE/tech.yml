@@ -1,0 +1,80 @@
+name: 技術選定（新規アプリ）
+description: 新規アプリの前提を書き、Okloom に技術の候補を出してもらう
+labels: ["okloom:tech"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `okloom tech` が、ここに書いた前提から技術の候補を 2〜3 案出し（最新の安定版・サポートの期限・既知の脆弱性を公式のページで調べ、出典を付けます）、案ごとに試作して比べる PoC の Issue を作ります。人が PoC の結果から案を選ぶと、選んだ構成を `.okloom/stack.json` にした PR を作ります。
+        必須の欄が足りないと、Okloom は候補を出さず、足りない欄をコメントで質問します。わからない欄は「不明」と書いてください。
+        各欄の見出しは、Okloom が Issue を読み取るときの目印になるので、変えないでください。
+  - type: textarea
+    id: goal
+    attributes:
+      label: ゴール
+      description: "どんなアプリを作りたいか。誰が何に使うか。"
+      placeholder: |
+        社内の備品を貸し出す Web アプリを作る。社員がブラウザから借りて返す
+    validations:
+      required: true
+  - type: textarea
+    id: reason
+    attributes:
+      label: 理由
+      description: "なぜ作るのか。いまの困りごと。"
+      placeholder: |
+        表計算のファイルで管理していて、貸し出し中かどうかがすぐ分からない
+    validations:
+      required: true
+  - type: textarea
+    id: requirements
+    attributes:
+      label: 要件
+      description: "なくてはならない機能。箇条書きで。"
+      placeholder: |
+        - 備品の一覧と検索
+        - 貸し出しと返却の記録
+        - 社内のアカウントでログイン
+    validations:
+      required: true
+  - type: textarea
+    id: nonFunctional
+    attributes:
+      label: 非機能要件
+      description: "利用者の数・応答の速さ・可用性・セキュリティ・動かす場所（クラウド・社内のサーバー・スマホなど）。わからなければ「不明」と書く。"
+      placeholder: |
+        利用者は 300 人ほど。一覧は 1 秒以内に出る。社内のネットワークの外からは使わない
+    validations:
+      required: true
+  - type: textarea
+    id: budget
+    attributes:
+      label: 予算
+      description: "作る費用と、動かし続ける費用（月額など）。わからなければ「不明」と書く。"
+      placeholder: |
+        動かす費用は月 1 万円まで
+    validations:
+      required: true
+  - type: textarea
+    id: skills
+    attributes:
+      label: チームのスキル
+      description: "作って保守する人が慣れている言語・フレームワーク・クラウド。わからなければ「不明」と書く。"
+      placeholder: |
+        TypeScript と React は全員が書ける。Python は 1 人
+    validations:
+      required: true
+  - type: textarea
+    id: constraints
+    attributes:
+      label: 制約
+      description: "使えない技術・決まっている基盤・期限など。なければ空のまま。"
+    validations:
+      required: false
+  - type: textarea
+    id: references
+    attributes:
+      label: 参考
+      description: "読んでおくとよい資料。なければ空のまま。"
+    validations:
+      required: false

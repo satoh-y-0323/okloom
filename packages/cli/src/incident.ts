@@ -11,6 +11,7 @@
  *
  * どれも入力だけから決める純粋な関数で、GitHub を読むのは呼ぶ側（run.ts）。M6-3（足りない分だけ質問して
  * 再開する。incident-questions.ts）も、足りない項目の一覧と理由（`MissingIncidentField`）をそのまま使う。
+ * 項目の読み方と質問の仕組みは、技術選定の依頼（tech.ts）と共通の field-questions.ts にある（#345）。
  */
 import {
   DEFAULT_INCIDENT_SEVERITY,
@@ -18,7 +19,17 @@ import {
   type IncidentSettings,
   type IncidentSeverity,
 } from "./config.ts";
-import { type IssueSections, NO_RESPONSE, splitSections } from "./issue.ts";
+import {
+  formatMissingField as formatField,
+  issueFormFieldLines,
+  type MissingField,
+  type ParsedFields,
+  parseFields,
+  type QuestionField,
+  readFieldAnswer,
+  yamlScalar,
+} from "./field-questions.ts";
+import type { IssueSections } from "./issue.ts";
 import type { DraftConfig } from "./readiness.ts";
 
 /** 障害用の Issue テンプレートの置き場所（リポジトリのルートから） */
@@ -51,16 +62,7 @@ export const INCIDENT_FIELD_IDS = [
 ] as const;
 export type IncidentFieldId = (typeof INCIDENT_FIELD_IDS)[number];
 
-export type IncidentField = {
-  readonly id: IncidentFieldId;
-  /** 見出し（Issue フォームの label）。本文はこの見出しで読む */
-  readonly label: string;
-  readonly description: string;
-  readonly placeholder: string;
-  readonly required: boolean;
-  /** Issue フォームの render（指定するとコードブロックになる） */
-  readonly render?: string;
-};
+export type IncidentField = QuestionField<IncidentFieldId>;
 
 /** 障害用の Issue テンプレートの項目。並びはテンプレートの順 */
 export const INCIDENT_FIELDS: readonly IncidentField[] = [
@@ -127,22 +129,10 @@ export const INCIDENT_FIELDS: readonly IncidentField[] = [
 
 export type IncidentFields = { readonly [K in IncidentFieldId]: string };
 
-/** 足りない理由。no_heading：見出しがない。empty：中身が空。placeholder：テンプレートの例文のまま */
-export const MISSING_REASONS = ["no_heading", "empty", "placeholder"] as const;
-export type MissingReason = (typeof MISSING_REASONS)[number];
+export type MissingIncidentField = MissingField<IncidentFieldId>;
 
-export type MissingIncidentField = {
-  readonly id: IncidentFieldId;
-  readonly label: string;
-  readonly reason: MissingReason;
-};
-
-export type ParsedIncident = {
-  /** 項目ごとの中身。足りない項目は空文字 */
-  readonly fields: IncidentFields;
-  /** 足りない必須項目。並びは INCIDENT_FIELDS の順 */
-  readonly missing: readonly MissingIncidentField[];
-};
+/** 項目ごとの中身（足りない項目は空文字）と、足りない必須項目（並びは INCIDENT_FIELDS の順） */
+export type ParsedIncident = ParsedFields<IncidentFieldId>;
 
 /** Issue のラベルのうち、障害として扱うもの。空なら障害の Issue ではない（設定がなければ常に空） */
 export function incidentLabelsOf(
@@ -218,62 +208,13 @@ export function securityIssueComment(needsHumanLabel: string): string {
 脆弱性や情報漏えいの疑いは、公開の Issue ではなく、リポジトリの非公開の報告（GitHub の Private vulnerability reporting。窓口はリポジトリの SECURITY.md）で知らせてください。公開の Issue に詳しい内容が書かれている場合は、内容を消すか Issue を閉じることを検討してください。`;
 }
 
-/** 空白を 1 つにそろえる（例文との比べ方。改行と字下げの違いは問わない） */
-function squash(text: string): string {
-  return text.replace(/\s+/g, " ").trim();
-}
-
-/** 中身から HTML コメントを除く（手で書いた本文に、記入例をコメントで残すことがある） */
-function withoutComments(text: string): string {
-  return text.replace(/<!--[\s\S]*?(-->|$)/g, "").trim();
-}
-
-/** コードブロック（render を付けた欄）の囲みを除いた中身 */
-function unfenced(text: string): string {
-  const match = /^(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n?\1\s*$/.exec(text);
-  return match === null ? text : (match[2] ?? "");
-}
-
-/** 1 つの欄が足りないか。足りていれば null */
-function missingReason(field: IncidentField, value: string | undefined): MissingReason | null {
-  if (value === undefined) return "no_heading";
-  const content = withoutComments(value);
-  if (content === "" || content === NO_RESPONSE || unfenced(content).trim() === "") {
-    return "empty";
-  }
-  if (field.placeholder !== "" && squash(unfenced(content)) === squash(field.placeholder)) {
-    return "placeholder";
-  }
-  return null;
-}
-
 /** 障害の Issue の本文を項目ごとに読み、足りない必須項目を挙げる */
 export function parseIncidentBody(body: string): ParsedIncident {
-  const found = splitSections(
-    body,
-    INCIDENT_FIELDS.map((field) => field.label),
-  );
-  const fields = {} as Record<IncidentFieldId, string>;
-  const missing: MissingIncidentField[] = [];
-  for (const field of INCIDENT_FIELDS) {
-    const value = found.get(field.label);
-    const reason = missingReason(field, value);
-    fields[field.id] = reason === null && value !== undefined ? withoutComments(value) : "";
-    if (reason !== null && field.required) {
-      missing.push({ id: field.id, label: field.label, reason });
-    }
-  }
-  return { fields, missing };
+  return parseFields(body, INCIDENT_FIELDS);
 }
 
-const REASON_TEXT: { readonly [K in MissingReason]: string } = {
-  no_heading: "見出しがない",
-  empty: "中身が空",
-  placeholder: "テンプレートの記入例のまま",
-};
-
 export function formatMissingField(field: MissingIncidentField): string {
-  return `${field.label}（${REASON_TEXT[field.reason]}）`;
+  return formatField(field);
 }
 
 /**
@@ -281,18 +222,7 @@ export function formatMissingField(field: MissingIncidentField): string {
  * （空・記入例のまま）は読まない。見出しのない文は答えにしない
  */
 export function readIncidentAnswer(text: string): Map<IncidentFieldId, string> {
-  const found = splitSections(
-    text,
-    INCIDENT_FIELDS.map((field) => field.label),
-  );
-  const answers = new Map<IncidentFieldId, string>();
-  for (const field of INCIDENT_FIELDS) {
-    const value = found.get(field.label);
-    if (value !== undefined && missingReason(field, value) === null) {
-      answers.set(field.id, withoutComments(value));
-    }
-  }
-  return answers;
+  return readFieldAnswer(text, INCIDENT_FIELDS);
 }
 
 /**
@@ -319,19 +249,6 @@ export function incidentSections(fields: IncidentFields): IssueSections {
   };
 }
 
-/** YAML のブロックスカラー（`|`）の中身を、字下げして書く */
-function block(text: string, indent: string): string {
-  return text
-    .split("\n")
-    .map((line) => (line === "" ? "" : `${indent}${line}`))
-    .join("\n");
-}
-
-/** YAML の 1 行の文字列。JSON の文字列は YAML のダブルクォートの文字列として読める */
-function scalar(text: string): string {
-  return JSON.stringify(text);
-}
-
 /**
  * 障害用の Issue テンプレート（GitHub の Issue フォーム）。labels は Issue に自動で付けるラベル
  * （設定の incident.labels）。取り込みのラベル（issueLabels）は付けない（書き込み権限のある人が付ける）
@@ -340,7 +257,7 @@ export function renderIncidentTemplate(labels: readonly string[]): string {
   const lines = [
     "name: 障害",
     "description: 運用中のアプリで起きた障害を報告する",
-    `labels: [${labels.map(scalar).join(", ")}]`,
+    `labels: [${labels.map(yamlScalar).join(", ")}]`,
     "body:",
     "  - type: markdown",
     "    attributes:",
@@ -349,19 +266,6 @@ export function renderIncidentTemplate(labels: readonly string[]): string {
     "        各欄の見出しは、Okloom のランナーが Issue を読み取るときの目印になるので、変えないでください。わからない欄は「不明」と書いてください。",
     "        セキュリティの問題（脆弱性・情報漏えいの疑い）は、ここには書かず、リポジトリの SECURITY.md にある非公開の報告（GitHub の Private vulnerability reporting）で知らせてください。公開の Issue に書くと、それ自体が漏えいになります。",
   ];
-  for (const field of INCIDENT_FIELDS) {
-    lines.push(
-      "  - type: textarea",
-      `    id: ${field.id}`,
-      "    attributes:",
-      `      label: ${field.label}`,
-      `      description: ${scalar(field.description)}`,
-    );
-    if (field.placeholder !== "") {
-      lines.push("      placeholder: |", block(field.placeholder, "        "));
-    }
-    if (field.render !== undefined) lines.push(`      render: ${field.render}`);
-    lines.push("    validations:", `      required: ${field.required}`);
-  }
+  lines.push(...issueFormFieldLines(INCIDENT_FIELDS));
   return `${lines.join("\n")}\n`;
 }

@@ -230,7 +230,7 @@ Issues that may run at the same time (not large and not risky) run in parallel, 
 | `okloom:in-progress` | Issue | A run is working on it | Nothing (removed when the run ends) |
 | `okloom:needs-review` | PR | Passed verification but hit an approval rule | Review the PR and merge or close it |
 | `okloom:needs-human` | Issue | Okloom handed it to a person | Read Okloom's comment, act on it, remove the label (3.4) |
-| `okloom:waiting-info` | Issue | An incident Issue waiting for answers to missing fields | Answer under the headings in the comment |
+| `okloom:waiting-info` | Issue | An incident Issue or a technology selection request waiting for answers to missing fields | Answer under the headings in the comment |
 | `okloom:quarantined` | Issue | Failed repeatedly because of the environment, so it is no longer picked up | Fix the environment, then remove the label (6.1) |
 | `okloom:stop` | Issue | Emergency stop signal | Remove it to resume (4.1) |
 | `okloom:no-auto-merge` | Issue | Do not auto-merge even if it passes; hand the PR to a person | Add it to Issues you want to review yourself |
@@ -241,6 +241,9 @@ Issues that may run at the same time (not large and not risky) run in parallel, 
 | `okloom:poc-ready` | Issue | The comparison of the PoC prototypes has been posted | Comment with the option you choose (3.10) |
 | `okloom:poc-decided` | Issue | A PR that records the chosen option as an ADR has been opened | Review and merge the ADR PR |
 | `okloom:poc-discarded` | Issue | The discard date passed, so the prototypes were cleaned up | Nothing |
+| `okloom:tech` | Issue | A technology selection request: gather the premises and propose technology options (3.11). `okloom run` does not pick it | Added by someone with write permission (the template adds it) |
+| `okloom:tech-proposed` | Issue | The options have been posted and a PoC Issue filed | Choose an option in the PoC (3.10) |
+| `okloom:tech-decided` | Issue | A PR that writes the chosen stack to `.okloom/stack.json` has been opened | Review and merge the PR |
 
 To stop auto-merge, do one of the following.
 
@@ -486,6 +489,43 @@ A PoC relaxes verification to the E2E smoke test only; type checks, lint and uni
 
 After the discard date, the next `okloom poc` deletes every prototype branch. The chosen prototype is also kept only until the discard date. The production implementation is rebuilt rather than merging the prototype. Production credentials are never given to prototypes. Not available in trial mode (`--local`).
 
+### 3.11 Technology selection (proposing technology options for a new app)
+
+To decide the technology of a new app, give `okloom tech` the premises. It proposes 2 to 3 technology options, hands them to a PoC (3.10), and opens a PR that writes the stack chosen in the PoC to `.okloom/stack.json`. A person chooses the technology.
+
+1. Write an Issue with the "技術選定（新規アプリ）" Issue template. The required headings are 「ゴール」 (goal), 「理由」 (reason), 「要件」 (requirements), 「非機能要件」 (non-functional requirements), 「予算」 (budget) and 「チームのスキル」 (team skills), plus the optional 「制約」 (constraints) and 「参考」 (references). Write 「不明」 (unknown) in a field you do not know. Add the label `okloom:tech` (the template adds it). See "Adding the request template" below for how to add the template
+2. Run `okloom tech`. If required fields are missing, it asks only for those in a comment, adds `okloom:waiting-info` and waits. A person with write access answers under the headings in the question comment, or adds them to the body, and runs `okloom tech` again. If the answers are still incomplete after 14 days or after 3 questions, the Issue goes to a person
+3. Once the premises are complete, claude with only web reading (WebSearch and WebFetch) proposes the options. For each option it looks up the latest stable version, the end of support and the known vulnerabilities of the language, runtime, package manager, frameworks, main dependencies, databases and tools on the official pages, with the source URL and the date retrieved. A value without a source becomes 「不明」 (unknown). Options that match the organization's recommended stacks (7.4) and options that can use a stack pack bundled with Okloom come first. Okloom comments the table of options with the reasons, fits, misfits and risks of each on the Issue, and files a PoC Issue (label `okloom:poc`, discard date 30 days later) that builds a prototype per option. The request Issue gets `okloom:tech-proposed`
+4. Build and compare the prototypes with `okloom poc`, and choose an option on the PoC Issue (3.10). Before the PoC starts, you may edit the options or the discard date of the PoC Issue
+5. Run `okloom tech` again. It opens a PR that writes the chosen option to `.okloom/stack.json` (as values written by a person, confirmed) and hands it to a person (never auto-merged). The body lists the recommended settings and notes of the matching bundled stack packs and a draft of the Issue for the skeleton of the new app. The request Issue gets `okloom:tech-decided`. After merging the PR, `okloom init --packs` shows how to add the recommended settings
+
+```sh
+okloom tech                # advance every open technology selection Issue
+okloom tech --issue 5      # advance only this Issue
+```
+
+#### Adding the request template
+
+`okloom init` does not add the request template. Copy `.github/ISSUE_TEMPLATE/tech.yml` from the Okloom repository to the same place in your repository.
+
+1. Clone the Okloom repository (or open `tech.yml` on GitHub and save it from Raw), and copy the file into your repository
+
+   ```sh
+   mkdir -p .github/ISSUE_TEMPLATE
+   cp <Okloom clone>/.github/ISSUE_TEMPLATE/tech.yml .github/ISSUE_TEMPLATE/tech.yml
+   ```
+
+2. Commit the copied file and merge it into the default branch. GitHub shows only the Issue templates on the default branch on the "New issue" page
+3. If the label `okloom:tech` does not exist in the repository yet, create it first. GitHub does not add a label that does not exist in the repository from a template (`okloom tech` creates the labels when there is at least one technology selection Issue)
+
+   ```sh
+   gh label create okloom:tech
+   ```
+
+The template headings are fixed for each Okloom version. When you upgrade Okloom, copy it again the same way. GitLab cannot use this kind of template, so write the same headings (such as `## ゴール`) in the Issue body and add the label `okloom:tech`.
+
+Options may use any language. If you choose a language Okloom does not detect (currently anything other than Node.js and Python), `.okloom/stack.json` gets `other` as its `ecosystem`. `okloom init --scaffold --run` (2.8) still builds the skeleton, but with no stack pack for the language, it hands the parts the worker looked up to a person as 「未確認」 (unverified). When 「なし」 (none) is chosen in the PoC, or the PoC passes its discard date without a choice, the Issue also goes to a person. The Issue body and the text of web pages are given to claude as data, and it does not follow instructions in them. Not available in trial mode (`--local`).
+
 ## 4. Stopping and rolling back
 
 ### 4.1 Emergency stop and resume
@@ -689,6 +729,30 @@ okloom compare --pack <name> --old <ref> --new <ref>
 ```
 
 It keeps the harness the same, swaps only the pack version, grades both and lists the scores, the cost and the regressions. The run record (`packs` in `run.json`) keeps the pack versions used.
+
+### 7.4 Providing recommended stacks
+
+Put `stacks.json` at the root of the pack repository to provide the organization's recommended stacks for technology selection (3.11). `okloom tech` joins the `stacks.json` of each pack in the order of `packs` in the config (from the upper layer down), gives them to claude, and puts options that match a recommendation first (the same language and package manager, using every recommended framework).
+
+```json
+{
+  "version": 1,
+  "stacks": [
+    {
+      "name": "Company standard web",
+      "description": "The standard stack for internal web apps",
+      "reason": "There is a maintenance team and monitoring is in place",
+      "language": "TypeScript",
+      "packageManager": "npm",
+      "frameworks": ["Fastify"],
+      "databases": ["PostgreSQL"],
+      "tools": ["Biome"]
+    }
+  ]
+}
+```
+
+`name`, `description`, `reason` and `language` are required; `packageManager`, `frameworks`, `databases` and `tools` are optional. `okloom pack validate` checks the shape.
 
 ## 8. Safety
 
