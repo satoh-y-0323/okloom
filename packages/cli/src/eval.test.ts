@@ -16,6 +16,7 @@ import {
   readEvalResult,
   summarizeByStrategy,
   summarizeEval,
+  tallyTestQuality,
 } from "./eval.ts";
 import type { EvalCase } from "./eval-set.ts";
 import { chooseStrategy, withFixedEffort } from "./strategy.ts";
@@ -409,4 +410,32 @@ test("採点のときだけ置くファイル：作業役のファイルを上�
     ),
   );
   assert.equal(readFileSync(join(project, "tests", "a.mjs"), "utf8"), "worker a\n");
+});
+
+test("テストの品質の段を動かした実行だけを、テストの数と複雑さの増減で数える（#347）", () => {
+  const quality = (testsAdded: number, complexityDelta: number | null, violations: number) => ({
+    attempt: 1,
+    status: violations > 0 ? ("failed" as const) : ("passed" as const),
+    testsAdded,
+    testsRemoved: 1,
+    complexityDelta,
+    violations,
+  });
+  assert.deepEqual(
+    tallyTestQuality([
+      { testQuality: quality(2, 3, 0) },
+      { testQuality: quality(1, null, 0) },
+      { testQuality: quality(0, 12, 1) },
+      { testQuality: null },
+      {},
+    ]),
+    {
+      runs: 3,
+      testsAdded: 3,
+      testsRemoved: 3,
+      complexityMeasured: 2,
+      complexityDelta: 15,
+      violations: 1,
+    },
+  );
 });

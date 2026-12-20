@@ -19,6 +19,7 @@ import {
   MODES,
   type Mode,
   type ModeTarget,
+  relaxedModeTargets,
   type VerificationModes,
 } from "./config.ts";
 import type { EvaluationResult } from "./evaluator.ts";
@@ -150,13 +151,15 @@ export function parseVerificationTrailers(text: string): VerificationRecord | nu
     modes[target as ModeTarget] = mode as Mode;
     seen.add(target);
   }
-  if (seen.size !== MODE_TARGETS.length) return null;
+  // testQuality（#347）より前のトレーラーにはない。その段はなかったので off として読む
+  if (!seen.has("testQuality")) modes.testQuality = "off";
+  if (MODE_TARGETS.some((target) => target !== "testQuality" && !seen.has(target))) return null;
   return { runId, methods, modes, observed };
 }
 
 /** PR の本文に載せる「検証の記録」の節 */
 export function formatVerificationSection(record: VerificationRecord): string {
-  const relaxed = MODE_TARGETS.filter((target) => record.modes[target] !== "enforce");
+  const relaxed = relaxedModeTargets(record.modes);
   return [
     "### 検証の記録",
     "",

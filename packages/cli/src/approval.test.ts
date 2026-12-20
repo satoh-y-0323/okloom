@@ -292,6 +292,31 @@ test("検証の段か hook が 1 つでも enforce でなければ、規則に�
   assert.deepEqual(all.hits[0]?.items, ["check=observe", "preToolUseHook=off"]);
 });
 
+test("テストの品質（#347）は observe なら人に回さず、off なら回す。enforce で確かめられなければ test_quality_unverified で回す", () => {
+  assert.equal(
+    judgeApproval({ ...clean, modes: { ...DEFAULT_MODES, testQuality: "observe" } }).autoMerge,
+    true,
+  );
+  assert.equal(
+    judgeApproval({ ...clean, modes: { ...DEFAULT_MODES, testQuality: "enforce" } }).autoMerge,
+    true,
+  );
+  assert.deepEqual(
+    judgeApproval({ ...clean, modes: { ...DEFAULT_MODES, testQuality: "off" } }).hits[0]?.items,
+    ["testQuality=off"],
+  );
+  const unverified = judgeApproval({
+    ...clean,
+    modes: { ...DEFAULT_MODES, testQuality: "enforce" },
+    testQualityUnverified: "lizard を起動できません",
+  });
+  assert.equal(unverified.autoMerge, false);
+  assert.deepEqual(
+    unverified.hits.map((h) => [h.rule, h.items]),
+    [["test_quality_unverified", ["lizard を起動できません"]]],
+  );
+});
+
 test("プロファイルが waterfall なら、ほかの規則に当たらなくても人に回し、理由にウォーターフォールと出す", () => {
   const decision = judgeApproval({ ...clean, profile: "waterfall" });
   assert.equal(decision.autoMerge, false);

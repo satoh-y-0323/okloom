@@ -57,7 +57,14 @@ export type Mode = (typeof MODES)[number];
 export const MOBILE_PLATFORMS = ["android", "ios"] as const;
 export type MobilePlatform = (typeof MOBILE_PLATFORMS)[number];
 
-export const MODE_TARGETS = ["check", "e2e", "evaluator", "stopHook", "preToolUseHook"] as const;
+export const MODE_TARGETS = [
+  "check",
+  "e2e",
+  "evaluator",
+  "stopHook",
+  "preToolUseHook",
+  "testQuality",
+] as const;
 export type ModeTarget = (typeof MODE_TARGETS)[number];
 export type VerificationModes = { readonly [K in ModeTarget]: Mode };
 
@@ -76,14 +83,28 @@ export function allowsParallelIssues(config: Pick<OkloomConfig, "profile">): boo
   return config.profile !== "waterfall";
 }
 
-/** 既定のモード。すべて enforce（M2 #59 より前の動き）。 */
+/**
+ * 既定のモード。testQuality（テストの品質の硬いルール。#347）だけは observe で入れ、ほかは enforce（M2 #59 より前の動き）。
+ */
 export const DEFAULT_MODES: VerificationModes = {
   check: "enforce",
   e2e: "enforce",
   evaluator: "enforce",
   stopHook: "enforce",
   preToolUseHook: "enforce",
+  testQuality: "observe",
 };
+
+/**
+ * 検証を緩めた段と hook（承認判定の verification_relaxed と PR の本文の「検証の記録」）。enforce でないものだが、
+ * testQuality の observe は入れた日からの既定なので数えない（off は数える。docs/decisions.md「#347」）
+ */
+export function relaxedModeTargets(modes: VerificationModes): ModeTarget[] {
+  return MODE_TARGETS.filter(
+    (target) =>
+      modes[target] !== "enforce" && !(target === "testQuality" && modes[target] === "observe"),
+  );
+}
 
 /**
  * 作業役と評価役の claude に渡せる effort（`claude -p --effort`）。docs/decisions.md「M5 #165」
@@ -202,6 +223,34 @@ export type OkloomConfig = {
    * （DEFAULT_POC_ADR_DIR）。処理は packages/cli/src/poc-run.ts
    */
   readonly poc: PocSettings;
+  /**
+   * テストの品質の硬いルール（docs/decisions.md「#347」）の閾値・時間の上限・道具の差し替え。書かなければ既定値。
+   * モードは modes.testQuality。処理は packages/cli/src/test-quality.ts
+   */
+  readonly testQuality: TestQualitySettings;
+};
+
+/** テストの品質の硬いルールの設定（docs/decisions.md「#347」） */
+export type TestQualitySettings = {
+  /** 段全体の時間の上限（ミリ秒）。超えたら「確かめられなかった」として記録する */
+  readonly timeoutMs: number;
+  /** 作業役が変えた関数 1 つの、循環的複雑度（CCN）の増えの上限 */
+  readonly maxCcnIncrease: number;
+  /** 作業役が足した・複雑さを増やした関数の CCN の上限 */
+  readonly maxFunctionCcn: number;
+  /**
+   * 複雑さを測る道具のコマンド（シェルを通さない引数の並び。Okloom が `--csv` とファイルを後ろに足す）。
+   * null ならスタックパックの道具を、変わったファイルの拡張子で選ぶ
+   */
+  readonly complexityCommand: readonly string[] | null;
+};
+
+/** テストの品質の硬いルールの既定値（lizard の既定の警告 CCN 15 に合わせる。docs/decisions.md「#347」） */
+export const DEFAULT_TEST_QUALITY: TestQualitySettings = {
+  timeoutMs: 10 * 60 * 1000,
+  maxCcnIncrease: 5,
+  maxFunctionCcn: 15,
+  complexityCommand: null,
 };
 
 /** PoC の流れの設定（docs/decisions.md「#344」） */
@@ -616,9 +665,11 @@ const KNOWN_KEYS = [
   "perf",
   "staging",
   "poc",
+  "testQuality",
 ];
 
 const POC_KEYS = ["adrDir"];
+const TEST_QUALITY_KEYS = ["timeoutMs", "maxCcnIncrease", "maxFunctionCcn", "complexityCommand"];
 
 const STAGING_KEYS = [
   "credentials",
@@ -895,6 +946,7 @@ export function validateConfig(value: unknown): ValidationResult {
   const perf = value.perf === undefined ? null : perfOf(value.perf, problems);
   const staging = value.staging === undefined ? null : stagingOf(value.staging, problems);
   const poc = pocOf(value.poc, problems);
+  const testQuality = testQualityOf(value.testQuality, problems);
   const packs = stringList(value.packs, "packs", problems, { required: false, nonEmpty: false });
   const packNames = packs.map((entry) => parsePackEntry(entry).name);
   packs.forEach((entry, index) => {
@@ -935,7 +987,38 @@ export function validateConfig(value: unknown): ValidationResult {
       perf,
       staging,
       poc,
+      testQuality,
     },
+  };
+}
+
+/** `testQuality`（テストの品質の硬いルール。docs/decisions.md「#347」）を読む */
+function testQualityOf(value: unknown, problems: string[]): TestQualitySettings {
+  if (value === undefined) return DEFAULT_TEST_QUALITY;
+  if (!isRecord(value)) {
+    problems.push(
+      'testQuality: オブジェクトにしてください（例: { "maxCcnIncrease": 5, "maxFunctionCcn": 15 }）',
+    );
+    return DEFAULT_TEST_QUALITY;
+  }
+  problems.push(...unknownKeys(value, TEST_QUALITY_KEYS, "testQuality."));
+  const number = (key: "timeoutMs" | "maxCcnIncrease" | "maxFunctionCcn"): number =>
+    value[key] === undefined
+      ? DEFAULT_TEST_QUALITY[key]
+      : (positiveInteger(value[key], `testQuality.${key}`, problems) ?? DEFAULT_TEST_QUALITY[key]);
+  let complexityCommand: readonly string[] | null = null;
+  if (value.complexityCommand !== undefined) {
+    const list = stringList(value.complexityCommand, "testQuality.complexityCommand", problems, {
+      required: false,
+      nonEmpty: true,
+    });
+    complexityCommand = list.length === 0 ? null : list;
+  }
+  return {
+    timeoutMs: number("timeoutMs"),
+    maxCcnIncrease: number("maxCcnIncrease"),
+    maxFunctionCcn: number("maxFunctionCcn"),
+    complexityCommand,
   };
 }
 
@@ -1991,6 +2074,11 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "modes.evaluator": "strongest",
   "modes.stopHook": "strongest",
   "modes.preToolUseHook": "strongest",
+  "modes.testQuality": "strongest",
+  "testQuality.maxCcnIncrease": "min",
+  "testQuality.maxFunctionCcn": "min",
+  "testQuality.timeoutMs": "override",
+  "testQuality.complexityCommand": "override",
 };
 
 /** 重ねた値の出どころ。リストの項目は 1 つずつ、ほかは項目ごとに 1 つ */
@@ -2264,6 +2352,7 @@ export function mergePackLayers(
     "investigation",
     "budget",
     "modes",
+    "testQuality",
   ]) {
     const own = project[key];
     if (own !== undefined && !isRecord(own)) value[key] = own;
@@ -3125,8 +3214,8 @@ export function isBaselineCommand(command: string): boolean {
 /**
  * プロジェクトのコマンド（setup・check・E2E など）に見せない、ランナーの内部の環境変数（docs/decisions.md「#337」）。
  * hook が作業役・評価役を見分ける OKLOOM_ の変数、差分テストの報告の置き場所、Claude Code が作業役と hook に渡す
- * プロジェクトのディレクトリ。プロジェクトのテストが Okloom を動かす（Okloom 自身など）とき、受け継いだこれらで
- * 振る舞いが変わらないようにする
+ * プロジェクトのディレクトリ、テストの品質の段の道具の差し替え（OKLOOM_COMPLEXITY_COMMAND。#347）。プロジェクトのテストが
+ * Okloom を動かす（Okloom 自身など）とき、受け継いだこれらで振る舞いが変わらないようにする
  */
 export const RUNNER_ENV_NAMES: readonly string[] = [
   "OKLOOM_RUN_ID",
@@ -3138,6 +3227,7 @@ export const RUNNER_ENV_NAMES: readonly string[] = [
   POC_ENV,
   BASELINE_REPORT_ENV,
   "CLAUDE_PROJECT_DIR",
+  "OKLOOM_COMPLEXITY_COMMAND",
 ];
 
 /** env から RUNNER_ENV_NAMES の変数を除いた写し */

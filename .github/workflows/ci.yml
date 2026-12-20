@@ -150,16 +150,23 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm run e2e
+      # テストの品質の段（#347）が本物の lizard を uvx で動かすのに使う
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.13"
+          enable-cache: false
       # 検証ゲートが HAR を応答の記録として見分けることと、init がコマンド・差分テスト・API の観点を作ることを確かめる
-      - name: gate and init (packages/cli/src/gate.samples.e2e.test.ts, init.samples.e2e.test.ts)
+      # テストの品質の段が、本物の lizard で TypeScript の関数の複雑さを測れることも確かめる（docs/decisions.md「#347」）
+      - name: gate, init and test quality (packages/cli/src/gate.samples.e2e.test.ts, init.samples.e2e.test.ts, test-quality.samples.e2e.test.ts)
         working-directory: .
         env:
           OKLOOM_GATE_SAMPLES: api-ts
           OKLOOM_INIT_SAMPLES: api-ts
+          OKLOOM_TEST_QUALITY_SAMPLES: api-ts
         run: |
           npm ci
           npm run build
-          node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
+          node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts packages/cli/src/test-quality.samples.e2e.test.ts
 
   # デスクトップアプリのサンプル（docs/decisions.md「M7 #234」）。E2E は Playwright で本物の Electron のアプリを
   # 起動して画面を操作し、スクリーンショットと操作の記録を残す。画面の扱いが OS ごとに違うので 3 つの OS で回す。
@@ -452,15 +459,17 @@ jobs:
           check-latest: true
       # okloom init のコマンドの発見と実行を本物のサンプルにかけ、案が手で書いた設定と同じになるかを確かめる（docs/decisions.md「M3 #91」）
       # 続けて現在の動作を記録し、差分テストが同じコードで通り、振る舞いを変えると落ちるかを確かめる（docs/decisions.md「M3 #92」）
-      - name: gate and init (packages/cli/src/gate.samples.e2e.test.ts, init.samples.e2e.test.ts)
+      # テストの品質の段が、本物の lizard で Python の関数の複雑さを測れることも確かめる（docs/decisions.md「#347」）
+      - name: gate, init and test quality (packages/cli/src/gate.samples.e2e.test.ts, init.samples.e2e.test.ts, test-quality.samples.e2e.test.ts)
         working-directory: .
         env:
           OKLOOM_GATE_SAMPLES: cli-py
           OKLOOM_INIT_SAMPLES: cli-py
+          OKLOOM_TEST_QUALITY_SAMPLES: cli-py
         run: |
           npm ci
           npm run build
-          node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
+          node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts packages/cli/src/test-quality.samples.e2e.test.ts
 
   # クラウドのジョブとサービスのサンプル（docs/decisions.md「M7 #233」）。E2E は AWS のエミュレーター（moto）を
   # uv sync で入れて別のプロセスで起動する。Docker もサービスコンテナも使わず、本物の AWS の認証情報は渡さない

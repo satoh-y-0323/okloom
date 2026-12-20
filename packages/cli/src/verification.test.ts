@@ -111,11 +111,16 @@ test("トレーラーを書いて読み戻せる。「なし」も残す", () =>
     [
       "Okloom-Run: 20261210T000000Z-abcdef",
       "Okloom-Verified-By: none",
-      "Okloom-Modes: check=enforce e2e=enforce evaluator=off stopHook=observe preToolUseHook=enforce",
+      "Okloom-Modes: check=enforce e2e=enforce evaluator=off stopHook=observe preToolUseHook=enforce testQuality=observe",
       "Okloom-Observed: stopHook",
     ].join("\n"),
   );
   assert.deepEqual(parseVerificationTrailers(text), record);
+  // testQuality（#347）より前のトレーラーは、その段を off として読む
+  assert.deepEqual(parseVerificationTrailers(text.replace(" testQuality=observe", "")), {
+    ...record,
+    modes: { ...record.modes, testQuality: "off" },
+  });
   // squash のコミットの本文や PR の本文（CRLF・前後の文・コードブロック）の中からも読む
   const body = `Okloom が自動マージしました（Issue #1）。\r\n\r\n\`\`\`text\r\n${text.replaceAll("\n", "\r\n")}\r\n\`\`\`\r\n`;
   assert.deepEqual(parseVerificationTrailers(body), record);

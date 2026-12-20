@@ -241,6 +241,7 @@ Okloom always comments the reason on the Issue or the PR. Read that comment firs
 - **The check did not pass on the base commit**: after setup and before starting the worker, Okloom runs the `check` commands from the settings once on the base commit (not the E2E). If one fails, it hands the Issue to a person without starting the worker (cost 0) and comments the failed command, its exit code and where the log is (`base-check/check-<n>.log` in the run record). Make the check pass on the base, then remove the label. If the Issue itself is about fixing a check that fails on the base, have someone with write access add `okloom:base-failing-ok` before removing the label; Okloom then skips the base check and starts the worker (the skip is kept in the run record and the PR body). Trial mode (`--local`) has no such marker and always checks. For an eval case, put `base-failing-ok` in `tags` in `case.json`. With `modes.check` off in the settings it does not check; with observe it records a failure but does not stop
 - **Written or edited by someone without write access**: check the content, and have someone with write access write it as a new Issue
 - **The title or body changed after pick-up**: the PR is not auto-merged and gets `okloom:needs-review`. If the change is needed, write a new Issue
+- **Test quality could not be checked**: `modes.testQuality` is enforce and the complexity or the number of tests could not be checked (no uv, the tool failed, timed out, no test pattern). Read the reason in the "テストの品質（硬いルール）" (test quality, hard rules) section of the PR body, then fix the environment or have a person check the diff (3.11)
 
 After you remove the label, the next `okloom run` picks the Issue up again. To start again from the latest base for a given run record, use `okloom retry <run ID>` (4.3).
 
@@ -465,6 +466,37 @@ okloom poc --issue 12     # advance only this Issue
 A PoC relaxes verification to the E2E smoke test only; type checks, lint and unit tests are not run. The smoke test is the command written under 「スモークテスト」 in the Issue (run the same way for every option; the worker cannot change it), then the E2E in the config, and only if neither exists, the `poc/smoke.json` the worker writes in the prototype. In that last case the evaluator judges whether the smoke test really checks what is being compared. The smoke test writes screenshots to `poc/evidence/` and the metric values to `poc/evidence/metrics.json`. If no option could be built, there is nothing to compare, so Okloom comments the reason for each option and hands the Issue to a person with `okloom:needs-human`. Fix the Issue or the environment and remove the label; the next `okloom poc` builds the prototypes again.
 
 After the discard date, the next `okloom poc` deletes every prototype branch. The chosen prototype is also kept only until the discard date. The production implementation is rebuilt rather than merging the prototype. Production credentials are never given to prototypes. Not available in trial mode (`--local`).
+
+### 3.11 Hard rules for test quality
+
+After the type checks, lint, tests and E2E of the verification gate pass, and before the evaluator, Okloom measures the quality of the worker's diff with fixed yardsticks (for now, function complexity and the number of tests; mutation testing and more come in later versions).
+
+- **Complexity**: for each changed function, Okloom measures the cyclomatic complexity (number of branches) with lizard on the base commit and the worker's commit and compares them. It counts as "over the threshold" when an existing function grows by more than 5, or a new or grown function exceeds 15. lizard runs through `uvx` at the version in the bundled stack pack, so uv is required
+- **Number of tests**: in the changed files under the test locations (`tests` and `e2e.tests` in the settings), Okloom counts the tests added and removed and records them (they do not decide pass or fail). How to recognize tests comes from the stack packs, currently Node (`test(`, `it(`) and Python (`def test_`). Test files in a language without a pattern are not counted and are marked "could not be checked"
+
+The result goes into the "テストの品質（硬いルール）" (test quality, hard rules) section of the PR body and `test-quality-<attempt>/test-quality.json` in the run record, and is also passed to the evaluator. Choose how it runs with `modes.testQuality` in the settings.
+
+| Mode | Over the threshold | Could not be checked (no uv, the tool failed, timed out, no test pattern) |
+|---|---|---|
+| `observe` (default) | Recorded without stopping | Recorded |
+| `enforce` | The worker fixes it before the evaluator runs (counts as a retry) | Even if it passes, it is not auto-merged and goes to a person with `okloom:needs-review` (approval rule `test_quality_unverified`) |
+| `off` | Not measured | Not measured |
+
+You can change the thresholds and the tool with `testQuality` in the settings. When merged with organization packs, the stricter threshold wins.
+
+```json
+{
+  "modes": { "testQuality": "enforce" },
+  "testQuality": {
+    "maxCcnIncrease": 5,
+    "maxFunctionCcn": 15,
+    "timeoutMs": 600000,
+    "complexityCommand": null
+  }
+}
+```
+
+If you set `complexityCommand` to a tool that prints the same `--csv` format as lizard, Okloom uses it instead of the stack pack's tool. We recommend watching the records in observe and switching to enforce once you see few false positives.
 
 ## 4. Stopping and rolling back
 

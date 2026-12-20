@@ -247,13 +247,14 @@ export type PreviousFailure = {
    * 落ちた検証。①②（検証ゲート）か ③（評価役）か、性能の改善の Issue の新旧の比較（perf）か、ステージングへの
    * デプロイ（staging。#311）
    */
-  readonly stage: "gate" | "evaluator" | "perf" | "staging";
+  readonly stage: "gate" | "testQuality" | "evaluator" | "perf" | "staging";
   /** 落ちた理由の文章（formatGateFeedback・formatEvaluationFeedback） */
   readonly feedback: string;
 };
 
 const STAGE_LABELS: Readonly<Record<PreviousFailure["stage"], string>> = {
   gate: "検証ゲート ①②",
+  testQuality: "テストの品質の硬いルール",
   evaluator: "評価役 ③",
   perf: "性能の比較",
   staging: "ステージングへのデプロイ",

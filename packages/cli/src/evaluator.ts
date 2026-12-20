@@ -327,6 +327,11 @@ export type EvaluateOptions = {
   /** runGate() の結果。合格（ok: true）のものだけを受け付ける */
   readonly gate: GateResult;
   /**
+   * テストの品質の硬いルール（test-quality.ts の formatTestQualitySection。#347）の結果の節。ランナーが決定論で測った
+   * 事実としてプロンプトに入れる。動かしていなければ省略
+   */
+  readonly testQuality?: string;
+  /**
    * 判定と起動の記録を書く出力先。worktree の外の、存在しないか空のディレクトリ。実行記録の置き場所
    * （git の共通ディレクトリの下の `okloom/runs/<実行 ID>/`。records.ts）の下に作る（例：`evaluator-1/`）
    */
@@ -641,6 +646,8 @@ export type EvaluatorPromptInput = {
   readonly diffStat: string;
   readonly diff: string;
   readonly gateReport: string;
+  /** テストの品質の硬いルールの結果の節（#347）。省略時は書かない */
+  readonly testQuality?: string;
   /** ①② の段ごとの結果（observe で落ちた段・off で動かさなかった段） */
   readonly gate: Pick<GateResult, "skippedStages" | "observed">;
   readonly gateOutDir: string;
@@ -816,7 +823,14 @@ ${JSON.stringify(issueData, null, 2)}
 
 ## 検証ゲートの結果
 ${input.gateReport}
-
+${
+  input.testQuality === undefined
+    ? ""
+    : `
+## テストの品質（ランナーが差分から決定論で測った事実。合否はランナーが決める）
+${input.testQuality}
+`
+}
 ## 差分（${range}）
 ${fence(input.diffStat)}
 
@@ -958,6 +972,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     diffStat: git(["diff", "--no-color", "--stat", ...range], worktreeDir),
     diff,
     gateReport: formatGateReport(options.gate),
+    ...(options.testQuality === undefined ? {} : { testQuality: options.testQuality }),
     gate: options.gate,
     gateOutDir,
     testCommands,

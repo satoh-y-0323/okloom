@@ -65,6 +65,12 @@ import {
   type StrategyRecord,
   type StrategySignals,
 } from "./strategy.ts";
+import {
+  COMPLEXITY_STATUSES,
+  type ComplexityStatus,
+  TEST_QUALITY_STATUSES,
+  type TestQualityStatus,
+} from "./test-quality.ts";
 import { INSPECTION_STATUSES, type InspectionResult } from "./trace-inspection.ts";
 import type { VulnerabilityRecord, VulnerabilityUpdate } from "./vulnerability.ts";
 
@@ -130,6 +136,11 @@ export const ATTEMPT_OUTCOMES = [
    * （#311 で足した値。版は上げない）
    */
   "staging_failed",
+  /**
+   * ①② に合格したが、テストの品質の硬いルール（modes.testQuality が enforce）で閾値を超えた。作業役にやり直させる
+   * （#347 で足した値。版は上げない）
+   */
+  "test_quality_failed",
 ] as const;
 export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
 
@@ -250,6 +261,30 @@ export type AttemptRecord = {
    * 足す前の記録とステージングの設定のない実行は省略（読むときは、無ければ null とみなす）
    */
   readonly staging?: StagingAttemptSummary | null;
+  /**
+   * テストの品質の硬いルール（test-quality.ts。#347 で足した項目）を動かしたなら、その要約。動かしていなければ
+   * （modes.testQuality が off・①② で落ちた）null、この項目を足す前の記録は省略（読むときは、無ければ null とみなす）
+   */
+  readonly testQuality?: TestQualityAttemptSummary | null;
+};
+
+/** 1 回の試行のテストの品質の要約。中身は出力先の test-quality.json */
+export type TestQualityAttemptSummary = {
+  /** 出力先。実行記録のディレクトリからの相対パス */
+  readonly dir: string;
+  readonly mode: Mode;
+  readonly status: TestQualityStatus;
+  readonly reason: string | null;
+  /** 増えた・減ったテストの数 */
+  readonly testsAdded: number;
+  readonly testsRemoved: number;
+  /** 見分け方がパックになく数えなかったテストのファイルの数 */
+  readonly testsUnverified: number;
+  readonly complexityStatus: ComplexityStatus;
+  /** 測ったファイルの CCN の和の増減。測れなければ null */
+  readonly complexityDelta: number | null;
+  /** 閾値を超えた関数の数 */
+  readonly violations: number;
 };
 
 /** 1 回の試行の性能の比較の要約。中身は run.json の perf（最後の比較）と、出力先の perf.json */
@@ -975,6 +1010,32 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
                   };
                 })(),
         }),
+    ...(a.testQuality === undefined
+      ? {}
+      : {
+          testQuality:
+            a.testQuality === null
+              ? null
+              : (() => {
+                  const qp = `${path}.testQuality`;
+                  const o = objectAt(a.testQuality, qp);
+                  return {
+                    dir: stringAt(o, "dir", qp),
+                    mode: oneOf(o, "mode", qp, MODES),
+                    status: oneOf(o, "status", qp, TEST_QUALITY_STATUSES),
+                    reason: o.reason === null ? null : stringAt(o, "reason", qp),
+                    testsAdded: integerAt(o, "testsAdded", qp, 0),
+                    testsRemoved: integerAt(o, "testsRemoved", qp, 0),
+                    testsUnverified: integerAt(o, "testsUnverified", qp, 0),
+                    complexityStatus: oneOf(o, "complexityStatus", qp, COMPLEXITY_STATUSES),
+                    complexityDelta:
+                      o.complexityDelta === null
+                        ? null
+                        : integerAt(o, "complexityDelta", qp, Number.MIN_SAFE_INTEGER),
+                    violations: integerAt(o, "violations", qp, 0),
+                  };
+                })(),
+        }),
     ...(a.staging === undefined
       ? {}
       : {
@@ -1312,7 +1373,11 @@ function signalsOf(value: unknown, path: string): StrategySignals {
 function modesOf(value: unknown, path: string): VerificationModes {
   const m = objectAt(value, path);
   const modes = {} as Record<ModeTarget, Mode>;
-  for (const target of MODE_TARGETS) modes[target] = oneOf(m, target, path, MODES);
+  for (const target of MODE_TARGETS) {
+    // testQuality（#347）より前の記録にはない。その段はなかったので off として読む
+    modes[target] =
+      target === "testQuality" && m[target] === undefined ? "off" : oneOf(m, target, path, MODES);
+  }
   return modes;
 }
 
