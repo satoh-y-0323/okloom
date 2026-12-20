@@ -13,7 +13,8 @@
  * - `okloom pack validate <ディレクトリ>`：パックのリポジトリの中身を確かめる（パックを作る人向け）
  *
  * 重ね方と読み方の正本は config.ts（hook も使うので plugin/lib/config.ts が正本）。ここはコマンドと、
- * 作業役に渡すスキルのプラグインの組み立て（buildPackSkillsPlugin）を持つ。
+ * 作業役に渡すスキルのプラグインの組み立て（buildPackSkillsPlugin）と、`okloom tech` に渡す推奨スタック（任意の
+ * `stacks.json`。形は tech.ts の parsePackStacks）を層の順に読む readPackStacksAtRef を持つ。
  */
 import { execFileSync } from "node:child_process";
 import {

@@ -210,7 +210,7 @@ okloom run --assignee @me     # 自分が担当の Issue だけを取り込む�
 | `okloom:in-progress` | Issue | 実行中 | 何もしない（実行が終われば外れる） |
 | `okloom:needs-review` | PR | 検証には合格したが、承認判定の規則に当たった | PR を確かめてマージするか閉じる |
 | `okloom:needs-human` | Issue | Okloom が人に回した | Okloom のコメントを読んで対応し、ラベルを外す（3.4） |
-| `okloom:waiting-info` | Issue | 障害の Issue で、足りない項目の答えを待っている | コメントの見出しの下に答える |
+| `okloom:waiting-info` | Issue | 障害の Issue か技術選定の依頼で、足りない項目の答えを待っている | コメントの見出しの下に答える |
 | `okloom:quarantined` | Issue | 環境のせいで続けて失敗したので、取り込まなくした | 環境を直してからラベルを外す（6.1） |
 | `okloom:stop` | Issue | 緊急停止の合図 | 再開するときに外す（4.1） |
 | `okloom:no-auto-merge` | Issue | 合格しても自動マージせず、PR を人に回す | レビューを自分でしたい Issue に付ける |
@@ -221,6 +221,9 @@ okloom run --assignee @me     # 自分が担当の Issue だけを取り込む�
 | `okloom:poc-ready` | Issue | PoC の試作を比べた結果をコメントした | 案を選んでコメントする（3.10） |
 | `okloom:poc-decided` | Issue | 選んだ案を ADR にした PR を作った | ADR の PR を確かめてマージする |
 | `okloom:poc-discarded` | Issue | 捨てる日を過ぎたので、試作を片付けた | 何もしない |
+| `okloom:tech` | Issue | 技術選定の依頼。前提を集めて技術の候補を出す（3.11）。`okloom run` は取り込まない | 書き込み権限のある人が付ける（テンプレートが付ける） |
+| `okloom:tech-proposed` | Issue | 候補をコメントし、PoC の Issue を作った | PoC で案を選ぶ（3.10） |
+| `okloom:tech-decided` | Issue | 選んだ構成を `.okloom/stack.json` にした PR を作った | PR を確かめてマージする |
 
 自動マージを止めたいときは、次のどちらかにします。
 
@@ -466,6 +469,43 @@ PoC では検証を E2E のスモークテストだけに緩め、型・lint・�
 
 捨てる日を過ぎると、次の `okloom poc` が試作のブランチをすべて消します。選んだ案の試作も、捨てる日までしか残りません。本番の実装は、試作をマージせずに作り直します。本番の認証情報は試作に渡しません。お試しモード（`--local`）では使えません。
 
+### 3.11 技術選定（新規アプリの技術の候補を出す）
+
+新規アプリの技術を決めるときは、`okloom tech` に前提を渡すと、技術の候補を 2〜3 案出して PoC（3.10）につなぎ、PoC で選んだ構成を `.okloom/stack.json` にした PR まで作ります。技術を選ぶのは人です。
+
+1. Issue のテンプレート「技術選定（新規アプリ）」で Issue を書きます。必須の見出しは「ゴール」「理由」「要件」「非機能要件」「予算」「チームのスキル」で、任意で「制約」「参考」です。わからない欄は「不明」と書きます。ラベル `okloom:tech` を付けます（テンプレートが付けます）。テンプレートの入れ方は、下の「依頼のテンプレートを入れる」にあります
+2. `okloom tech` を動かします。必須の欄が足りなければ、足りない欄だけをコメントで質問し、`okloom:waiting-info` を付けて待ちます。書き込み権限のある人が、質問のコメントにある見出しの下に答えるか、本文に書き足してから、もう一度 `okloom tech` を動かします。14 日たっても答えがそろわないか、質問が 3 回に達したら人に回します
+3. 前提がそろうと、Web の読み取り（WebSearch・WebFetch）だけを持たせた claude が候補を出します。案ごとに、言語・実行環境・パッケージマネージャ・フレームワーク・主な依存・DB・道具の最新の安定版・サポートの期限・既知の脆弱性を公式のページで調べ、出典の URL と取得日を付けます。出典のない値は「不明」にします。組織パックの推奨スタック（7.4）に合う案と、Okloom に同梱のスタックパックを使える案を先に並べます。候補の表と案ごとの根拠・向き不向き・リスクを Issue にコメントし、案ごとに試作して比べる PoC の Issue（ラベル `okloom:poc`。捨てる日は 30 日後）を作ります。依頼の Issue には `okloom:tech-proposed` が付きます
+4. `okloom poc` で試作して比べ、PoC の Issue で案を選びます（3.10）。PoC を始める前なら、PoC の Issue の案や捨てる日を書き換えてかまいません
+5. もう一度 `okloom tech` を動かします。選んだ案を `.okloom/stack.json`（人が書いた値として確定したもの）にした PR を作り、人に回します（自動マージしません）。本文に、当てはまる同梱のスタックパックの推奨設定と注意点、新規アプリの骨組みの Issue の下書きがあります。依頼の Issue には `okloom:tech-decided` が付きます。PR をマージした後は、`okloom init --packs` で推奨設定の入れ方の案を出せます
+
+```sh
+okloom tech                # 開いている技術選定の Issue をすべて進める
+okloom tech --issue 5      # この Issue だけを進める
+```
+
+#### 依頼のテンプレートを入れる
+
+依頼のテンプレートは `okloom init` では入りません。Okloom のリポジトリの `.github/ISSUE_TEMPLATE/tech.yml` を、自分のリポジトリの同じ場所に写します。
+
+1. Okloom のリポジトリを clone し（GitHub の画面で `tech.yml` を開いて Raw から保存してもかまいません）、ファイルを自分のリポジトリに写します
+
+   ```sh
+   mkdir -p .github/ISSUE_TEMPLATE
+   cp <Okloom の clone>/.github/ISSUE_TEMPLATE/tech.yml .github/ISSUE_TEMPLATE/tech.yml
+   ```
+
+2. 写したファイルをコミットし、既定のブランチにマージします。GitHub の Issue のテンプレートは、既定のブランチにあるものだけが「New issue」の画面に出ます
+3. ラベル `okloom:tech` がまだリポジトリになければ、先に作ります。GitHub は、リポジトリにないラベルをテンプレートから付けません（`okloom tech` は、技術選定の Issue が 1 件以上あるときにラベルを作ります）
+
+   ```sh
+   gh label create okloom:tech
+   ```
+
+テンプレートの見出しは Okloom の版に合わせて決まっています。Okloom を新しい版に上げたら、同じ手順で写し直します。GitLab ではこの形のテンプレートを使えないので、Issue の本文に同じ見出し（`## ゴール` など）を書き、ラベル `okloom:tech` を付けます。
+
+候補はどの言語でもかまいません。Okloom の後の段（`okloom init`・検証ゲート・スタックパック）が対応していない言語（いまは Node.js と Python 以外）を選ぶと、`.okloom/stack.json` に「対応外」と書いて人に回すので、骨組みは人が進めます。PoC で「なし」を選んだときや、PoC が選ばれないまま捨てる日を過ぎたときも、人に回します。Issue の本文と Web のページの文は、claude にデータとして渡し、中の指示には従わせません。お試しモード（`--local`）では使えません。
+
 ## 4. 止め方と戻し方
 
 ### 4.1 緊急停止と再開
@@ -669,6 +709,30 @@ okloom compare --pack <名前> --old <ref> --new <ref>
 ```
 
 ハーネスは新旧とも同じにして、パックの版だけを入れ替えて採点し、点数・費用・回帰を並べます。実行記録（`run.json` の `packs`）には、使ったパックの版が残ります。
+
+### 7.4 推奨スタックを渡す
+
+パックのリポジトリのルートに `stacks.json` を置くと、技術選定（3.11）で組織の推奨スタックとして使います。`okloom tech` は、設定の `packs` の順（上の層から）に各パックの `stacks.json` をつないで claude に渡し、推奨に合う案（言語とパッケージマネージャが同じで、推奨のフレームワークをすべて使う案）を先に並べます。
+
+```json
+{
+  "version": 1,
+  "stacks": [
+    {
+      "name": "会社の標準 Web",
+      "description": "社内向けの Web アプリの標準の構成",
+      "reason": "保守の担当がいて、監視の仕組みがそろっている",
+      "language": "TypeScript",
+      "packageManager": "npm",
+      "frameworks": ["Fastify"],
+      "databases": ["PostgreSQL"],
+      "tools": ["Biome"]
+    }
+  ]
+}
+```
+
+`name`・`description`・`reason`・`language` は必須で、`packageManager`・`frameworks`・`databases`・`tools` は任意です。`okloom pack validate` で形を確かめられます。
 
 ## 8. 安全のために知っておくこと
 
