@@ -57,6 +57,14 @@ import type {
   MergeRoundRecord,
   MergeStatus,
 } from "./records.ts";
+import {
+  formatOwner,
+  LockError,
+  type LockStore,
+  MERGE_LOCK_NAME,
+  type WaitedLock,
+  waitForLock,
+} from "./remote-lock.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
 import { checkVulnerabilityUpdateAt, type VulnerabilityRecord } from "./vulnerability.ts";
@@ -477,6 +485,13 @@ export type AutoMergeOptions = {
    * ほかの Issue の検証ゲートと E2E が重ならないようにする。省略時は順番を取らない
    */
   readonly e2eTurn?: E2eTurn | undefined;
+  /**
+   * 別の clone・別のマシンの実行と共有する順番の印（remote-lock.ts。decisions.md「#334」）。省略時は clone の中の
+   * 順番（merge.lock）だけを守る
+   */
+  readonly locks?: LockStore | undefined;
+  /** 起動した人（印の持ち主に書く） */
+  readonly by?: string | null | undefined;
 };
 
 /** 自動マージを行い、結末を返す。人に回す・Issue を作るところまでここで行う */
@@ -527,11 +542,46 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
       Date.now() - startedAt.getTime(),
     );
   }
-  // 順番待ちは、マージを始めた時刻（startedAt）から順番を取った時刻までにする。startedAt + lockWaitMs が
-  // 順番を取った時刻になり、先の実行の finishedAt（放す前に記録する）より前にならない
-  const lockWaitMs = Date.now() - startedAt.getTime();
   try {
-    return await mergeRounds(options, rounds, lockWaitMs, done, handOff);
+    // 別の clone・別のマシンの実行とも順番を守る（decisions.md「#334」）。clone の中の順番を取った後に、origin の印を取る
+    let shared: WaitedLock | null = null;
+    if (options.locks !== undefined) {
+      const { locks } = options;
+      try {
+        shared = await waitForLock(
+          locks,
+          MERGE_LOCK_NAME,
+          { runId: options.runId, takenAt: new Date().toISOString(), by: options.by ?? null },
+          timing,
+          (owner) =>
+            output.stdout(
+              `ほかの実行（${formatOwner(owner)}）のマージが終わるのを待っています（${locks.where(MERGE_LOCK_NAME)}）\n`,
+            ),
+        );
+      } catch (error) {
+        if (!(error instanceof LockError)) throw error;
+        return handOff(
+          "自動マージの順番の印を取れませんでした",
+          clipError(error.message),
+          Date.now() - startedAt.getTime(),
+        );
+      }
+      if (shared === null) {
+        return handOff(
+          "ほかの実行のマージが時間の上限までに終わりませんでした",
+          `順番の印：\`${locks.where(MERGE_LOCK_NAME)}\`（${formatOwner(locks.holder(MERGE_LOCK_NAME) ?? null)}）。残っている実行が止まっていれば、\`okloom clean --merge-lock\` で印を消してください。`,
+          Date.now() - startedAt.getTime(),
+        );
+      }
+    }
+    // 順番待ちは、マージを始めた時刻（startedAt）から順番を取った時刻までにする。startedAt + lockWaitMs が
+    // 順番を取った時刻になり、先の実行の finishedAt（放す前に記録する）より前にならない
+    const lockWaitMs = Date.now() - startedAt.getTime();
+    try {
+      return await mergeRounds(options, rounds, lockWaitMs, done, handOff);
+    } finally {
+      shared?.release();
+    }
   } finally {
     lock.release();
   }

@@ -9,7 +9,8 @@
  *
  * 呼び出しは状態の隣の <状態>.calls.jsonl に 1 行ずつ残す。対応するのは次のコマンドだけで、
  * それ以外は終了コード 2 で止まる（テストが、想定していない操作に気づける）。
- *   gh issue list --state open --limit <n> [--label <l>]... --json <fields>
+ *   gh issue list --state open --limit <n> [--label <l>]... [--assignee <名前|@me>] --json <fields>
+ *     （--assignee は状態の assignees で絞る。@me は状態の viewer）
  *   gh issue edit <番号> [--add-label <a,b>] [--remove-label <c>]
  *   gh repo view [<o/r>] --json nameWithOwner（example/repo か、指定したもの）
  *   gh api graphql -f query=<Issue の題名・本文・書き手の問い合わせ> -F owner=<o> -F name=<n> -F number=<番号>
@@ -17,6 +18,7 @@
  *   gh api graphql -f query=<Issue のコメントの問い合わせ（comments を含む）> -F owner=<o> -F name=<n> -F number=<番号>
  *     （Okloom が gh issue comment で書いたコメント（書いた人は状態の viewer、既定は maintainer）と、状態の
  *       replies（ほかの人のコメント）を、書いた時刻の順に本物と同じ形で返す）
+ *   gh api user --jq .login（gh を使う人：環境変数 OKLOOM_FAKE_GH_VIEWER、なければ状態の viewer、既定は maintainer）
  *   gh api graphql -f query=<ラベルを付けた出来事の問い合わせ（LabeledEvent を含む）> -F owner=<o> -F name=<n> -F number=<番号>
  *     （Issue の labelEvents を本物と同じ形で返す。gh issue create の --label と gh issue edit の --add-label は、
  *       付けた人を状態の viewer として labelEvents に足す）
@@ -94,6 +96,8 @@ export type FakeGhIssue = {
   /** 既定は "OPEN" */
   state?: "OPEN" | "CLOSED";
   labels: string[];
+  /** 担当者のログイン名 */
+  assignees?: string[];
   /** Okloom が gh issue comment で書いたコメント（書いた順） */
   comments?: string[];
   /** comments を書いた時刻（ISO 8601。gh issue comment が足す。無い分は 2026-01-01） */
@@ -406,7 +410,7 @@ function actorJson(actor: FakeGhActor | null): unknown {
 
 /** Issue のコメントを、書いた時刻の順に本物の GraphQL と同じ形で返す */
 function handleComments(state: FakeGhState, issue: FakeGhIssue): void {
-  const viewer = state.viewer ?? "maintainer";
+  const viewer = viewerOf(state);
   const own = (issue.comments ?? []).map((body, i) => ({
     id: `IC_okloom_${issue.number}_${i}`,
     body,
@@ -437,6 +441,14 @@ function handleComments(state: FakeGhState, issue: FakeGhIssue): void {
 }
 
 /** gh api（graphql と collaborators の権限だけ） */
+/**
+ * gh を使う人。環境変数 OKLOOM_FAKE_GH_VIEWER があればそれ（チームの試験で、同じ状態を共有する clone ごとに
+ * 別の人にする）、なければ状態の viewer、既定は maintainer
+ */
+function viewerOf(state: FakeGhState): string {
+  return process.env.OKLOOM_FAKE_GH_VIEWER ?? state.viewer ?? "maintainer";
+}
+
 function handleApi(state: FakeGhState, args: readonly string[]): void {
   if (args[0] === "--paginate") {
     const [, endpoint, ...rest] = args;
@@ -453,6 +465,12 @@ function handleApi(state: FakeGhState, args: readonly string[]): void {
     return;
   }
   const [endpoint, ...rest] = args;
+  // gh でログインしている人（状態の viewer）
+  if (endpoint === "user") {
+    if (rest.join(" ") !== "--jq .login") fail(`対応していない gh api です: ${args.join(" ")}`);
+    process.stdout.write(`${viewerOf(state)}\n`);
+    return;
+  }
   const dependabot = /^repos\/[^/]+\/[^/]+\/dependabot\/alerts\/(\d+)$/.exec(endpoint ?? "");
   if (dependabot !== null) {
     if (rest.length > 0) fail(`対応していない gh api です: ${args.join(" ")}`);
@@ -681,6 +699,9 @@ function handle(statePath: string): void {
 
   if (group === "issue" && command === "list") {
     const wanted = named.get("--label") ?? [];
+    // 担当者で絞る。@me は状態の viewer（gh を使う人）
+    const assigneeArg = one("--assignee");
+    const assignee = assigneeArg === "@me" ? viewerOf(state) : (assigneeArg ?? null);
     const fields = (one("--json") ?? fail("--json がありません")).split(",");
     const limit = Number(one("--limit") ?? "30");
     const listState = one("--state") ?? "open";
@@ -689,6 +710,7 @@ function handle(statePath: string): void {
     const found = state.issues
       .filter((issue) => listState === "all" || (issue.state ?? "OPEN") === "OPEN")
       .filter((issue) => wanted.every((label) => issue.labels.includes(label)))
+      .filter((issue) => assignee === null || (issue.assignees ?? []).includes(assignee))
       .sort((a, b) => b.number - a.number)
       .slice(0, limit)
       .map((issue) => {
@@ -808,7 +830,7 @@ function handle(statePath: string): void {
     }
     const labels = pr.labels ?? [];
     const at = new Date().toISOString();
-    const actor = state.viewer ?? "maintainer";
+    const actor = viewerOf(state);
     state.pullRequests = (state.pullRequests ?? []).map((p) =>
       p === pr
         ? {
@@ -872,7 +894,7 @@ function handle(statePath: string): void {
       ...(pr.activity ?? []),
       {
         kind: "MergedEvent",
-        actor: state.viewer ?? "maintainer",
+        actor: viewerOf(state),
         at: pr.mergedAt,
         commit: commit.stdout,
       },
@@ -914,7 +936,7 @@ function handle(statePath: string): void {
       labels,
       labelEvents: labels.map((label) => ({
         label,
-        actor: state.viewer ?? "maintainer",
+        actor: viewerOf(state),
         createdAt,
       })),
     });
@@ -932,7 +954,7 @@ function handle(statePath: string): void {
         issue.labels.push(label);
         issue.labelEvents = [
           ...(issue.labelEvents ?? []),
-          { label, actor: state.viewer ?? "maintainer", createdAt: new Date().toISOString() },
+          { label, actor: viewerOf(state), createdAt: new Date().toISOString() },
         ];
       }
     }
@@ -1005,7 +1027,7 @@ function handle(statePath: string): void {
         createdAt: new Date().toISOString(),
         activity: labels.map((label) => ({
           kind: "LabeledEvent" as const,
-          actor: state.viewer ?? "maintainer",
+          actor: viewerOf(state),
           at: new Date().toISOString(),
           label,
         })),

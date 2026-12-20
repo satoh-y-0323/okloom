@@ -183,6 +183,29 @@ const issueOf = (
   labels = ["okloom", "example:app"],
 ): FakeGlabIssue => ({ iid, title, description: goodBody(title), labels, author });
 
+test("GitLab：--assignee @me なら、glab でログインしている人が担当の Issue だけを取り込む（decisions.md「#334」）", () => {
+  const s = scenario(
+    "assignee",
+    [
+      { ...issueOf(21, "ほかの人の担当", "dev.user"), assignees: ["dev.user"] },
+      issueOf(22, "担当者がいない", "dev.user"),
+      { ...issueOf(23, "自分の担当", "dev.user"), assignees: ["maintainer"] },
+    ],
+    [worker("ok", ["Issue #23"]), evaluator(true)],
+  );
+  const result = s.run("--assignee", "@me", "--no-merge");
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /Issue #23「自分の担当」を取り込みました/, result.detail);
+  assert.doesNotMatch(result.stdout, /Issue #2[12]「/, result.detail);
+  assert.ok(
+    s.glabCalls().some((args) => args.some((arg) => arg.includes("scope=assigned_to_me"))),
+    result.detail,
+  );
+  for (const iid of [21, 22]) assert.deepEqual(s.issue(iid)?.labels, ["okloom", "example:app"]);
+  // 取り込みの印は origin の参照に置き、終われば放す
+  assert.equal(git(["for-each-ref", "refs/okloom/"], remote), "", result.detail);
+});
+
 test("GitLab：承認判定の規則に当たれば、合格しても MR に印を付けて人に回し、マージしない", () => {
   const s = scenario(
     "escalate",
