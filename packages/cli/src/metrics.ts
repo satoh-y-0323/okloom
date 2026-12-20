@@ -877,6 +877,8 @@ export const METRICS_HELP = `使い方: okloom metrics [オプション]
   --since <時刻>   この時刻以後に始めた実行を数える（例: 2026-12-01、2026-12-01T09:00:00+09:00。
                    日付だけなら UTC の 0 時）
   --until <時刻>   この時刻より前に始めた実行を数える
+  --launched-by <ログイン名>
+                   この人が起動した実行だけを数える（チームで使うとき。実行記録の launchedBy。#334）
   --json           表の代わりに JSON（機械が読む形）を出す
   --repo <o/r>     PR を読むリポジトリ（既定: origin から決める）
   --no-fetch       リバートを探す前に、ベースブランチを fetch しない（手元の origin/<ブランチ> を読む）
@@ -1002,6 +1004,7 @@ export function metricsCommand(
   let values: {
     since?: string;
     until?: string;
+    "launched-by"?: string;
     json?: boolean;
     repo?: string;
     "no-fetch"?: boolean;
@@ -1014,6 +1017,7 @@ export function metricsCommand(
       options: {
         since: { type: "string" },
         until: { type: "string" },
+        "launched-by": { type: "string" },
         json: { type: "boolean" },
         repo: { type: "string" },
         "no-fetch": { type: "boolean" },
@@ -1047,7 +1051,12 @@ export function metricsCommand(
       `読み飛ばしました: ${s.runId}/${s.file}${s.line === null ? "" : `:${s.line}`}: ${s.reason}\n`,
     );
   }
-  const runs = loaded.map((l) => l.run).filter((run) => inPeriod(run.startedAt, period));
+  const launchedBy = values["launched-by"];
+  const runs = loaded
+    .map((l) => l.run)
+    .filter((run) => inPeriod(run.startedAt, period))
+    // 起動した人で絞る（#334）。起動した人を記録する前の実行は、誰のものかわからないので数えない
+    .filter((run) => launchedBy === undefined || run.launchedBy?.login === launchedBy);
 
   const pullRequests = readPullRequests(runs, cwd, values.repo, (url, reason) =>
     output.stderr(
@@ -1075,7 +1084,9 @@ export function metricsCommand(
 
   const metrics = computeMetrics({ runs, pullRequests, commits, period, now });
   output.stdout(
-    values.json === true ? `${JSON.stringify(metrics, null, 2)}\n` : formatMetricsTable(metrics),
+    values.json === true
+      ? `${JSON.stringify(metrics, null, 2)}\n`
+      : `${launchedBy === undefined ? "" : `起動した人: ${launchedBy} の実行だけを数えます\n`}${formatMetricsTable(metrics)}`,
   );
   return 0;
 }

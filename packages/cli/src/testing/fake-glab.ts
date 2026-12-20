@@ -19,6 +19,7 @@
  *   GET  projects/<p>/issues/<iid>・PUT projects/<p>/issues/<iid>（add_labels・remove_labels・state_event）
  *   POST projects/<p>/issues/<iid>/notes・POST projects/<p>/issues
  *   GET  projects/<p>/issues/<iid>/resource_label_events
+ *   GET  user                                            状態の viewer（glab でログインしている人）
  *   GET  users?username=<名前>                            状態の members にない名前も、ユーザーとしては返す（null は いない）
  *   GET  projects/<p>/members/all/<id>                    状態の members の access_level。なければ HTTP 404
  *   GET  projects/<p>/merge_requests?state=opened・POST projects/<p>/merge_requests（origin に source_branch が要る）
@@ -449,6 +450,10 @@ function handle(statePath: string): void {
 
   if (method === "POST" && route === "graphql") {
     handleGraphql(state, body);
+    return;
+  }
+  if (method === "GET" && route === "user") {
+    out({ username: state.viewer ?? "maintainer" });
     return;
   }
   if (method === "GET" && route === "users") {

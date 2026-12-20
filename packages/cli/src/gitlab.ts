@@ -474,6 +474,15 @@ export class GitLab implements Forge, ForgeCi {
 
   // ---- リポジトリ ----
 
+  /** glab でログインしている人のユーザー名（`GET user`） */
+  viewer(): string {
+    const name = this.#object("GET", "user").username;
+    if (typeof name !== "string" || name === "") {
+      throw new GitLabError("GitLab の user に username がありません");
+    }
+    return name;
+  }
+
   defaultBranch(): string {
     const branch = this.#projectInfo().default_branch;
     if (typeof branch !== "string" || branch === "") {

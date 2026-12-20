@@ -517,6 +517,13 @@ export type RunRecord = {
    */
   readonly packs?: readonly PackRecord[];
   /**
+   * 起動した人（#334 で足した項目）。置き場所のログイン名（お試しモードは local。読めなければ null）と、動かした
+   * マシンのホスト名。チームのメンバーそれぞれのマシンで動かしたときに、誰の実行かを記録だけで見分ける。
+   * ホスト名は手元の記録と監査ログにだけ残し、PR の本文やコメントなど公開される文には書かない。この項目を足す前の記録と
+   * 採点の実行は省略
+   */
+  readonly launchedBy?: LaunchedBy | null;
+  /**
    * 依存の脆弱性の対応の実行（vulnerability.ts。#298 で足した項目）なら、Dependabot alert の印と、合格したコミットで
    * 確かめた上げ幅。ほかの実行は null、この項目を足す前の記録は省略（読むときは、無ければ null とみなす）
    */
@@ -541,6 +548,14 @@ export type RunRecord = {
 };
 
 /** run.json に残す組織パック（M7 #237） */
+/** 起動した人（#334） */
+export type LaunchedBy = {
+  /** 置き場所のログイン名（お試しモードは local）。読めなければ null */
+  readonly login: string | null;
+  /** 動かしたマシンのホスト名 */
+  readonly host: string;
+};
+
 export type PackRecord = {
   readonly name: string;
   /** 写しの版（`.okloom/packs/<名前>/<版>/` の版） */
@@ -1585,6 +1600,25 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
           ? null
           : investigationOf(r.investigation, `${p}.investigation`),
       stop: r.stop === undefined || r.stop === null ? null : stopOf(r.stop, `${p}.stop`),
+      ...(r.launchedBy === undefined
+        ? {}
+        : {
+            launchedBy:
+              r.launchedBy === null
+                ? null
+                : {
+                    login: nullableStringAt(
+                      objectAt(r.launchedBy, `${p}.launchedBy`),
+                      "login",
+                      `${p}.launchedBy`,
+                    ),
+                    host: stringAt(
+                      objectAt(r.launchedBy, `${p}.launchedBy`),
+                      "host",
+                      `${p}.launchedBy`,
+                    ),
+                  },
+          }),
       ...(r.packs === undefined
         ? {}
         : {

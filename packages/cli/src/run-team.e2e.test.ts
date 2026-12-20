@@ -21,7 +21,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -123,6 +123,8 @@ function team(name: string) {
           OKLOOM_HOME: join(dir, `${who}-home`),
           OKLOOM_GH: fakeGh,
           OKLOOM_FAKE_GH_STATE: ghState,
+          // gh でログインしている人は clone ごとに違う
+          OKLOOM_FAKE_GH_VIEWER: who,
           OKLOOM_CLAUDE: fakeClaude,
           OKLOOM_FAKE_CLAUDE_SCRIPT: script,
           OKLOOM_MERGE_POLL_MS: "20",
@@ -349,6 +351,46 @@ test("チーム：2 つの clone を同時に動かしても、同じ Issue を�
   );
   // 印は残らない
   assert.equal(t.remoteLocks(), "");
+
+  // 記録はマシン（clone）ごとに分かれ、実行記録と監査ログに起動した人（ログイン名とホスト名）が残る
+  for (const [who, member] of [
+    ["alice", t.alice],
+    ["bob", t.bob],
+  ] as const) {
+    const [run] = member.runs();
+    assert.deepEqual(run?.launchedBy, { login: who, host: hostname() });
+    const audit = member.cli(["audit", "show", "--launched-by", who, "--json"]);
+    assert.equal(audit.status, 0, audit.detail);
+    const lines = JSON.parse(audit.stdout) as {
+      event: { runId: string | null; type: string; data: Record<string, unknown> };
+    }[];
+    assert.ok(lines.length > 0, audit.detail);
+    assert.ok(
+      lines.every((line) => line.event.runId === run?.runId),
+      audit.detail,
+    );
+    const started = lines.find((line) => line.event.type === "run_started");
+    assert.deepEqual(started?.event.data.launchedBy, { login: who, host: hostname() });
+    const other = member.cli(["audit", "show", "--launched-by", who === "alice" ? "bob" : "alice"]);
+    assert.match(other.stdout, /当てはまる出来事はありません/, other.detail);
+    const metrics = member.cli(["metrics", "--launched-by", who, "--no-fetch", "--json"]);
+    assert.equal(metrics.status, 0, metrics.detail);
+    assert.equal(
+      (JSON.parse(metrics.stdout) as { runs: { total: number } }).runs.total,
+      1,
+      metrics.detail,
+    );
+    const none = member.cli(["metrics", "--launched-by", "carol", "--no-fetch", "--json"]);
+    assert.equal(
+      (JSON.parse(none.stdout) as { runs: { total: number } }).runs.total,
+      0,
+      none.detail,
+    );
+  }
+  // 公開される文（PR の本文とコメント）にホスト名を書かない
+  for (const pr of t.state().pullRequests ?? []) {
+    assert.ok(!pr.body.includes(hostname()), pr.body);
+  }
 });
 
 test("チーム：ほかのマシンの実行が自動マージの順番の印を持っていれば、消えるまでマージせずに待つ。止まった印は okloom clean --merge-lock で消せる", async () => {
@@ -376,6 +418,11 @@ test("チーム：ほかのマシンの実行が自動マージの順番の印�
   );
   // 待っている間はマージしない
   assert.equal(t.remoteMain(), before);
+  // alice の実行は #1 の取り込みの印を持っている。持ち主はログイン名だけで、ホスト名は書かない（公開のリポジトリでは誰でも読める）
+  const claim = originLocks(t.bob.clone).holder(claimLockName(1));
+  assert.equal(claim?.by, "alice");
+  const claimText = git(["log", "-1", "--format=%B", "refs/okloom/claims/issue-1"], t.remote);
+  assert.ok(!claimText.includes(hostname()), claimText);
 
   const dry = t.bob.cli(["clean", "--merge-lock", "--dry-run"]);
   assert.equal(dry.status, 0, dry.detail);

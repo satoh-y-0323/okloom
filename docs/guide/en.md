@@ -409,6 +409,8 @@ If the repository's permissions or rulesets refuse to create `refs/okloom/`, Okl
 
 Okloom cannot tell whether a run on another machine is still alive, so it never removes a stopped run's marker by itself. Check the holder in the waiting message or the `okloom clean` output, and remove the marker once that run has stopped (4.3, 4.4).
 
+Run records (5.2) and the audit log (5.4) stay in each machine's clone as before. The cost and time limits (3.5) are per Issue, and one Issue runs on only one machine, so nothing is counted twice. To tell whose run it is, `launchedBy` in `run.json` and the start of each run in the audit log record who started it (the login of the person logged in to gh or glab, and the host name of the machine). The host name stays in the local records only and is never written to public places such as PR bodies, comments or the markers on origin. `okloom metrics --launched-by <login>` and `okloom audit show --launched-by <login>` narrow to the runs that person started. For the whole team, gather each member's `okloom metrics --json`.
+
 ## 4. Stopping and rolling back
 
 ### 4.1 Emergency stop and resume
@@ -474,7 +476,7 @@ The record of one run is under `okloom/runs/<run ID>/` in the git common directo
 
 | File | Content |
 |---|---|
-| `run.json` | Outcome, the result of each attempt, cost and time, the chosen strategy, the versions of the organization packs used |
+| `run.json` | Outcome, the result of each attempt, cost and time, the chosen strategy, the versions of the organization packs used, who started the run (`launchedBy`: the forge login and the host name; 3.9) |
 | Gate records | Output of the ① and ② commands |
 | Traces | Summaries of the worker's and evaluator's tool calls and results (secrets masked, no file contents) |
 | Hook records | Operations the hooks stopped |
@@ -486,6 +488,7 @@ Worktrees are created under `~/.okloom` (change it with the environment variable
 ```sh
 okloom metrics
 okloom metrics --since 2026-12-01 --json
+okloom metrics --launched-by alice     # only the runs alice started (3.9)
 ```
 
 Shows the number of Issues and their outcomes, cost, time and attempts per Issue, the revert rate of Okloom's PRs, and the time from a PR to a decision (merge or close). If there are dependency vulnerability Issues (3.6), it also shows their outcomes and what was updated from which version to which. If there are performance improvement Issues (3.7), it shows how many were adopted and rejected and, per Issue, the old and new medians and ranges of the target metric, the p-value, the number of runs and the reasons for a rejection. If there are staging deploys (3.8), it shows how many last stages passed and failed, how many cleanups are still pending and how many were cleaned up by `okloom clean --staging`, and per Issue the identity, cleanup, number of retries and number of attempts that failed at the stage. In the per-Issue table a GitHub PR is written `#<number>` and a GitLab MR `!<number>`. A rising revert rate or a growing share of Issues handed to people is a sign to review how you use Okloom.
@@ -501,6 +504,7 @@ In an attempt line, "read" and "write" count the files the worker read or wrote 
 ```sh
 okloom audit show --issue <number>       # read by Issue
 okloom audit show --since 2026-12-01     # read by period
+okloom audit show --launched-by alice    # read the events of the runs alice started (3.9)
 okloom audit verify                      # check for edited or deleted lines
 okloom audit sync                        # catch up from run records and GitHub
 ```

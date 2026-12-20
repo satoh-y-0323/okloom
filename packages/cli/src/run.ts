@@ -29,7 +29,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { type ApprovalDecision, type FileChange, judgeApproval, parseNumstat } from "./approval.ts";
@@ -167,6 +167,7 @@ import {
   type EnvironmentFailureRecord,
   type IncidentRecord,
   type IssueWriters,
+  type LaunchedBy,
   type PerfAttemptSummary,
   packRecordsOf,
   RUN_RECORD_VERSION,
@@ -581,6 +582,25 @@ function pickIssues(
     }
   }
   return chosen;
+}
+
+/**
+ * 起動した人（decisions.md「#334」）。ログイン名は置き場所から読み、読めなければ null にして止めない（取り込みと
+ * 記録の役に立つだけで、なくても安全は変わらない）
+ */
+function readLaunchedBy(forge: Forge, output: Output): LaunchedBy {
+  let login: string | null = null;
+  if (forge.viewer !== undefined) {
+    try {
+      login = forge.viewer();
+    } catch (error) {
+      if (!(error instanceof ForgeError)) throw error;
+      output.stderr(
+        `okloom run: 警告: ログインしている人を読めませんでした（記録の起動した人は不明にします）: ${error.message}\n`,
+      );
+    }
+  }
+  return { login, host: hostname() };
 }
 
 /** 取り込みに使う、チームで使うための材料（decisions.md「#334」） */
@@ -1051,10 +1071,11 @@ async function executeRun(
   };
   const { retry } = options;
   // チームで使う（decisions.md「#334」）：取り込みの印は origin の参照（お試しモードは手元のファイル）に置く
+  const launchedBy = readLaunchedBy(forge, output);
   const team: TeamPick = {
     assignee: options.assignee,
     locks: remote.kind === "local" ? localLocks(repoRoot) : originLocks(repoRoot, env),
-    by: null,
+    by: launchedBy.login,
   };
   let chosen: Chosen[];
   if (retry === undefined) {
@@ -1096,6 +1117,7 @@ async function executeRun(
         stopGuard,
         locks: team.locks,
         by: team.by,
+        launchedBy,
       },
       output,
     );
@@ -1195,8 +1217,10 @@ type SharedRun = {
   readonly e2eTurn?: E2eTurn | undefined;
   /** 別の clone・別のマシンと共有する印（取り込みと自動マージの順番。decisions.md「#334」） */
   readonly locks: LockStore;
-  /** 起動した人（印の持ち主と実行記録に書く）。わからなければ null */
+  /** 起動した人のログイン名（印の持ち主に書く）。わからなければ null */
   readonly by: string | null;
+  /** 起動した人（実行記録の launchedBy。ホスト名は公開される文に書かない） */
+  readonly launchedBy: LaunchedBy;
   /** 緊急停止の合図を区切りごとに読む（stop.ts。decisions.md「M7 #227」） */
   readonly stopGuard: StopGuard;
 };
@@ -1328,6 +1352,7 @@ async function runIssue(
     modes: config.modes,
     verification: null,
     retryOf: retry?.runId ?? null,
+    launchedBy: shared.launchedBy,
     environmentFailure: null,
     quarantined: false,
     readiness: shared.readiness,

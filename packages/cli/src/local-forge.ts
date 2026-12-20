@@ -354,6 +354,11 @@ export class LocalForge implements Forge {
 
   // ---- リポジトリ ----
 
+  /** お試しモードの書き手（Okloom の印の書き手と同じ local） */
+  viewer(): string {
+    return "local";
+  }
+
   defaultBranch(): string {
     const head = gitOf(["symbolic-ref", "--quiet", "--short", "HEAD"], this.#repoRoot);
     if (!head.ok || head.out === "") {

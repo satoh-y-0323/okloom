@@ -685,6 +685,10 @@ export function runCandidates(loaded: LoadedRun, repoRoot: string): Candidate[] 
           projectDir: run.projectDir,
           retryOf: run.retryOf,
           incident: run.incident === null ? null : { severity: run.incident.severity },
+          // 起動した人（#334）。この項目を足す前の実行と採点の実行には項目を足さない
+          ...(run.launchedBy === undefined || run.launchedBy === null
+            ? {}
+            : { launchedBy: { login: run.launchedBy.login, host: run.launchedBy.host } }),
           // 依存の脆弱性の対応（#298）。ほかの実行には項目を足さない
           ...(run.vulnerability === undefined || run.vulnerability === null
             ? {}
@@ -1297,11 +1301,38 @@ export type AuditFilter = {
   /** PR の番号か URL */
   readonly pr: string | null;
   readonly runId: string | null;
+  /** 起動した人のログイン名（#334）。省略すれば絞らない */
+  readonly launchedBy?: string | null;
 };
 
-/** 期間・Issue・PR・実行で絞る */
+/** 実行を始めた出来事に書いた、起動した人のログイン名。なければ null */
+function launchedLogin(event: AuditEvent): string | null {
+  const value = event.data.launchedBy;
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const login = (value as { readonly [key: string]: JsonValue }).login;
+  return typeof login === "string" ? login : null;
+}
+
+/** 期間・Issue・PR・実行・起動した人で絞る */
 export function filterAudit(lines: readonly AuditLine[], filter: AuditFilter): AuditLine[] {
+  // 起動した人で絞るときは、その人が始めた実行の出来事だけを出す（実行の出来事は run_started で起動した人がわかる）
+  const launchedRuns =
+    filter.launchedBy === undefined || filter.launchedBy === null
+      ? null
+      : new Set(
+          lines
+            .filter(
+              ({ event }) =>
+                event.type === "run_started" &&
+                event.runId !== null &&
+                launchedLogin(event) === filter.launchedBy,
+            )
+            .map(({ event }) => event.runId),
+        );
   return lines.filter(({ event }) => {
+    if (launchedRuns !== null && (event.runId === null || !launchedRuns.has(event.runId))) {
+      return false;
+    }
     const time = Date.parse(event.time);
     if (filter.since !== null && time < filter.since.getTime()) return false;
     if (filter.until !== null && time >= filter.until.getTime()) return false;
@@ -1332,6 +1363,8 @@ export const AUDIT_HELP = `使い方: okloom audit <show|verify|sync> [オプシ
     --issue <番号>  この Issue の出来事
     --pr <番号|URL> この PR の出来事
     --run <実行 ID> この実行の出来事
+    --launched-by <ログイン名>
+                    この人が起動した実行の出来事（チームで使うとき。#334）
     --json          機械が読む形（行の配列）で出す
   verify   ハッシュのつなぎを確かめる（途中の書き換え・削除・入れ替えを見つける）。最後のハッシュと行の数を出す
     --expect <ハッシュ>  前に控えた最後のハッシュ（12 文字以上の先頭でもよい）が記録の中にあるかも確かめる。
@@ -1367,6 +1400,7 @@ export function auditEntry(
     issue?: string;
     pr?: string;
     run?: string;
+    "launched-by"?: string;
     json?: boolean;
     expect?: string;
     "no-github"?: boolean;
@@ -1381,6 +1415,7 @@ export function auditEntry(
         issue: { type: "string" },
         pr: { type: "string" },
         run: { type: "string" },
+        "launched-by": { type: "string" },
         json: { type: "boolean" },
         expect: { type: "string" },
         "no-github": { type: "boolean" },
@@ -1434,6 +1469,7 @@ function showCommand(
     issue?: string;
     pr?: string;
     run?: string;
+    "launched-by"?: string;
     json?: boolean;
   },
   output: Output,
@@ -1450,6 +1486,7 @@ function showCommand(
       issue,
       pr: values.pr ?? null,
       runId: values.run ?? null,
+      launchedBy: values["launched-by"] ?? null,
     };
   } catch (error) {
     output.stderr(`okloom audit: ${error instanceof Error ? error.message : String(error)}\n`);

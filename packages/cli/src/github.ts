@@ -356,6 +356,13 @@ export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
     };
   }
 
+  /** gh でログインしている人のログイン名（`gh api user --jq .login`） */
+  viewer(): string {
+    const login = this.#gh(["api", "user", "--jq", ".login"], undefined, false).trim();
+    if (login === "") throw new GitHubError("gh api user の出力に login がありません");
+    return login;
+  }
+
   /** リポジトリの既定のブランチ（`gh repo view --json defaultBranchRef`） */
   defaultBranch(): string {
     const args = [
