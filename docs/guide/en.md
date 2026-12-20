@@ -168,6 +168,26 @@ To see the score with and without `okloom:verify`, compare the old and new harne
 okloom compare --old <ref> --new <ref> --case core-verify-search
 ```
 
+### 2.8 Creating the skeleton of a new app
+
+In a repository that has no app yet, `okloom init --scaffold` builds a startable skeleton from the confirmed stack and opens a PR that is already ready. If you chose the technology with `okloom poc`, its ADR can be an input too.
+
+1. In a repository with only a README, run `okloom init` and `okloom init --confirm`, and write the language, the framework and the package manager in `.okloom/stack.json` to confirm it. Write versions for the things whose version you want to fix. Only one project is supported. For a language Okloom does not detect (Go, for example), set `ecosystem` to `other` and write the language name in `language.name`
+2. Commit `.okloom/stack.json` and push it to origin (Okloom reads it from the base branch on origin)
+3. Look at the plan, then run it
+
+```sh
+okloom init --scaffold                                # show the plan
+okloom init --scaffold --run                          # build the skeleton and open a PR
+okloom init --scaffold --adr docs/adr/12-poc.md --run # also use the ADR of a PoC
+```
+
+The worker builds the skeleton, and the verification gate finds setup, check and E2E as one command each and runs them. The check stage also runs the dependency audit and compares the versions with the stack; the E2E stage also requires evidence (screenshots for apps with a screen). On failure the worker tries again, and after 3 failures the run goes to a person. Dependencies other than the versions you wrote resolve only to versions published at least 7 days ago.
+
+Knowledge that depends on the language (the audit command, the setting that limits versions by date, how to combine check and E2E) comes from stack packs, with sources. Packs exist for Node.js (npm) and Python (uv) today. Languages without a pack are not refused: the worker looks up the official pages, builds the skeleton, and writes the setup, check and E2E commands with their sources in `okloom-commands.json` at the project root. Okloom verifies with those commands, but it cannot audit or limit the versions, so it lists those items under 「未確認」 (unverified) in the PR body and adds `okloom:needs-human`.
+
+When it passes, Okloom copies the common eval set (4 cases) to `.okloom/evals/common-<ID>/`, runs the commands to add `.okloom/readiness.json` and `.okloom/config.json`, makes the same judgment as `okloom ready`, and opens a PR (`okloom:needs-review`). If it is not ready or has unverified items, `okloom:needs-human` is added too. Check the dependency versions, the audit result, the unverified items and the ready result in the body, then merge it without squashing (to keep the base commit of the eval set). After merging, add features through Issues as in section 3. Not available in trial mode (`--local`).
+
 ## 3. Daily operation
 
 ### 3.1 Writing an Issue

@@ -116,6 +116,8 @@ export type TarballExpectation = {
   readonly dist: readonly string[];
   /** 同梱するスタックパック（`packs/node-typescript.json` など） */
   readonly packs: readonly string[];
+  /** 同梱する共通の評価セット（`evals/common/<ID>/case.json` など。#346） */
+  readonly evals?: readonly string[];
 };
 
 /** tarball に入るファイルの一覧を、入るべきものと比べる。パスは tarball の中の `/` 区切り */
@@ -129,6 +131,7 @@ export function checkTarball(files: readonly string[], expected: TarballExpectat
     expected.bin,
     ...expected.dist,
     ...expected.packs,
+    ...(expected.evals ?? []),
   ];
   for (const path of required) {
     if (!present.has(path)) {
@@ -240,12 +243,16 @@ export async function releaseProblems(rootDir: string, tag?: string): Promise<st
   const packs = (await readdir(join(cliDir, "packs")))
     .filter((name) => name.endsWith(".json"))
     .map((name) => `packs/${name}`);
+  const evals = (await readdir(join(cliDir, "evals"), { recursive: true, withFileTypes: true }))
+    .filter((entry) => entry.isFile())
+    .map((entry) => relative(cliDir, join(entry.parentPath, entry.name)).split(sep).join("/"));
   const files = packedFiles(await runNpm(["pack", "--dry-run", "--json"], cliDir));
   problems.push(
     ...checkTarball(files, {
       bin: typeof bin === "string" ? bin.replace(/^\.\//, "") : "dist/okloom.js",
       dist: await expectedDistFiles(join(cliDir, "src")),
       packs,
+      evals,
     }),
   );
   return problems;

@@ -40,7 +40,7 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 
 | 分け方 | 項目 |
 |---|---|
-| 作る（Issue） | PoC の流れ（#344。作った。3 章）・技術選定（#345）・新規アプリの立ち上げ（#346）・テストの品質の硬いルール（#347）・作業役のサンドボックス（#348）・ダッシュボード（#349）・効かなくなった指示を削る仕組み（#350）・構成図の描き直し（#351） |
+| 作る（Issue） | PoC の流れ（#344。作った。3 章）・技術選定（#345）・新規アプリの立ち上げ（#346。作った。4 章）・テストの品質の硬いルール（#347）・作業役のサンドボックス（#348）・ダッシュボード（#349）・効かなくなった指示を削る仕組み（#350）・構成図の描き直し（#351） |
 | 外す | PostToolUse hook（2 章）・調査役とサブエージェントへの委任（6 章・9 章）・コアパックの verify 以外のスキル（9 章）・受信箱のタイマー（5 章。OS・CI の定時実行で `okloom run` を動かす） |
 | 後回し（`docs/roadmap.md` の候補） | メモリ（7 章）・用語集（9 章）・受信箱のチケット（Jira など。5 章） |
 
@@ -69,9 +69,9 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 
 **スタックの検出（`okloom init`、M3 #90）**：`packages/cli/src/stack-detect.ts` が、リポジトリのファイル（git のリポジトリなら追跡しているファイルと無視していない新しいファイル）から、プロジェクト（`package.json`・`pyproject.toml`・`requirements*.txt`・`Pipfile` などのあるディレクトリ。npm の workspaces の子は親の一部）を見つけ、プロジェクトごとに言語・版・フレームワーク・DB・パッケージマネージャ・ツール（テスト・lint・型・E2E の道具）を決める。読むのは `package.json`（`engines`・`volta`・`packageManager`・依存）・lock ファイル（`package-lock.json`・`yarn.lock`・`pnpm-lock.yaml`・`bun.lock`・`uv.lock`・`poetry.lock`・`pdm.lock`・`Pipfile.lock`）・`pyproject.toml`・`.nvmrc`・`.node-version`・`.python-version`・`.tool-versions`・`runtime.txt`・`tsconfig.json`・`prisma/schema.prisma`・compose ファイルの `image:`。どの値にも根拠（ファイルと記述）を付け、見つからなければ「不明」、根拠どうしが食い違えば「食い違い」として候補を並べ、推測で埋めない（版そのものと、それを含む範囲だけなら一致とみなす。`version-range.ts`）。最初に対応するのは Node.js（JavaScript・TypeScript）と Python で、ほかのスタックの印（`go.mod` など）はプロジェクトとして挙げて不明にする。TOML は自前の小さな読み取り器（`toml.ts`）で読む。
 
-結果は `.okloom/stack.json`（形と読み書きは `packages/cli/src/stack.ts`、版 1）に書き出す。利用者はファイルの値を直し（`{"status": "manual", "value": "..."}`）、`okloom init --confirm` で確定する（食い違いが残っていれば確定しない）。すでにファイルがあれば上書きせず、いま検出した結果との違い（人が直した値は除く）を表示する。`init` が書くのはこのファイルと、コマンドを動かした報告の `.okloom/readiness.json`（4 章）だけで、コミット・ブランチ・PR は作らない。後の段（コマンドの発見・スタックパック・プロジェクト層）は `readStackFile` で読む。1 つのプロジェクトは、エコシステム（`node`・`python`）ごとの構成（`runtime`・`language`・`packageManager`・`frameworks`・`tools`）と、`databases`・`workspaces`・`unsupported` を持つ
+結果は `.okloom/stack.json`（形と読み書きは `packages/cli/src/stack.ts`、版 1）に書き出す。利用者はファイルの値を直し（`{"status": "manual", "value": "..."}`）、`okloom init --confirm` で確定する（食い違いが残っていれば確定しない）。すでにファイルがあれば上書きせず、いま検出した結果との違い（人が直した値は除く）を表示する。`init` が書くのはこのファイルと、コマンドを動かした報告の `.okloom/readiness.json`（4 章）だけで、コミット・ブランチ・PR は作らない。後の段（コマンドの発見・スタックパック・プロジェクト層）は `readStackFile` で読む。1 つのプロジェクトは、エコシステム（`node`・`python`・`other`）ごとの構成（`runtime`・`language`・`packageManager`・`frameworks`・`tools`）と、`databases`・`workspaces`・`unsupported` を持つ。`other` は検出では出さず、検出しない言語（Go など）を人が書いて確定するときだけ使う（言語の名前は `language.name`、値は manual か unknown だけ。#346）。後の段は `other` をパックのない言語として扱う
 
-**スタックパックの形（M3 #93）**：パックは Okloom の CLI のパッケージに同梱した JSON（`packages/cli/packs/<id>.json`。形の検証と当てはめは `packages/cli/src/stack-pack.ts`、版 1）で、言語とパッケージマネージャの組み合わせごとに 1 つ作る（いまは `node-typescript` と `python-uv`）。パックは、合うスタック（`match`：エコシステム・言語・パッケージマネージャ）、出典を古いとみなす日数（`maxAgeDays`）、推奨設定（`settings`：設定ファイルの候補・ファイルの中のキー・値・説明・条件）と、版ごとの注意点（`notes`）を持つ。推奨設定と注意点は 1 項目ずつ、対象（実行環境・言語・パッケージマネージャ・フレームワーク・道具の名前）と対象の版の範囲（Node.js は npm の semver、Python は PEP 440）、公式のページの出典（URL・題名・取得日）を持つ。作り方は、claude などが公式のページを実際に取得して案を書き、人が PR で出典と中身を確かめて承認する（出典にしてよいページの一覧はテストにあり、足すときも PR で確かめる）。
+**スタックパックの形（M3 #93）**：パックは Okloom の CLI のパッケージに同梱した JSON（`packages/cli/packs/<id>.json`。形の検証と当てはめは `packages/cli/src/stack-pack.ts`、版 1）で、言語とパッケージマネージャの組み合わせごとに 1 つ作る（いまは `node-typescript` と `python-uv`）。パックは、合うスタック（`match`：エコシステム・言語・パッケージマネージャ）、出典を古いとみなす日数（`maxAgeDays`）、推奨設定（`settings`：設定ファイルの候補・ファイルの中のキー・値・説明・条件）と、版ごとの注意点（`notes`）と、任意で新規アプリの骨組みの知識（`scaffold`：パッケージマネージャ・アプリのファイル・lock ファイルの読み方・レジストリの URL の形・版を日付で絞る環境変数・監査のコマンド・check と E2E のまとめ方。どれも出典付き。#346、4 章）を持つ。推奨設定と注意点は 1 項目ずつ、対象（実行環境・言語・パッケージマネージャ・フレームワーク・道具の名前）と対象の版の範囲（Node.js は npm の semver、Python は PEP 440）、公式のページの出典（URL・題名・取得日）を持つ。作り方は、claude などが公式のページを実際に取得して案を書き、人が PR で出典と中身を確かめて承認する（出典にしてよいページの一覧はテストにあり、足すときも PR で確かめる）。
 
 - 当てはめ：確定した `.okloom/stack.json` のスタックごとに合うパックを選び、項目ごとに版を照らし合わせて「範囲に入る」「範囲を外れた（パックの見直しが要る）」「版が 1 つに決まらない（範囲で書かれている・不明）」「使っていない（勧めない）」に分ける。古さは、項目の出典のうちいちばん古い取得日からの日数が `maxAgeDays` を過ぎたかで見る
 - 推奨設定の入れ方の案：`okloom init --packs`（`packages/cli/src/init-packs.ts`。案の作り方は `packages/cli/src/pack-settings.ts`）が、設定ファイル（JSON・コメント付きの JSON・TOML）を読んで、推奨のキーごとに「同じ」「ない」「違う値」を示し、ないキーを足す案（ファイルがなければ作る案）だけを出す。すでにある値は書き換えず、何も書かない。プロジェクト層の PR（4 章、M3 #94）も設定ファイルは変えず、ないキーと違う値を本文に示して、入れるかを人に任せる
@@ -179,7 +179,15 @@ PoC の流れ（下の 3・4。新規アプリと既存アプリで共通）は 
 | 3. E2E とスクリーンショットの仕組みを作る | 3. 真似してほしくない書き方をルールパックに入れる |
 | 4. 共通の評価セットを借りて初期値にする | 4. 足りないものを補う |
 
-新規アプリの立ち上げ（左の列）はまだない（#346。#344・#345 の後に作り、`okloom init` につなぐ）。既存アプリの立ち上げは `okloom init` で始める。まずスタックを検出して利用者に確認してもらい（1 章「スタックの検出」）、後の段はその結果を材料にする。
+新規アプリの立ち上げ（左の列）は `okloom init --scaffold`（#346。下の「新規アプリの骨組み」）。既存アプリの立ち上げは `okloom init` で始める。まずスタックを検出して利用者に確認してもらい（1 章「スタックの検出」）、後の段はその結果を材料にする。
+
+**新規アプリの骨組み**：`okloom init --scaffold` が、origin のベースのブランチの確定した `.okloom/stack.json`（プロジェクト 1 つ。アプリのファイルがまだないこと。言語は問わず、検出しない言語は ecosystem を `other` にして `language.name` に書く）と、あれば `--adr` の ADR（`okloom poc` が作るもの）から、骨組みを作る計画を示す。`--run` で、git の共通ディレクトリの下の worktree に作業ブランチ `okloom/scaffold-<実行 ID>` を作り、`okloom run` と同じ試行のループ（`attemptLoop`）で作業役に骨組みを作らせる（生成のコマンドを使うかも作業役に任せる）。
+
+- 仕組みは言語に依らない。言語ごとの知識（パッケージマネージャ・アプリのファイル・lock ファイルの読み方・版を日付で絞る環境変数・監査のコマンド・check と E2E のまとめ方）は、出典付きのデータとしてスタックパック（`packages/cli/packs/` の `scaffold`）に置く。いまは Node.js の npm と Python の uv のパックがあり、対応範囲を決めるものではない。パックのない言語も断らず、作業役が公式のページで調べ、決定論で確かめられない部分を「未確認」として人に回す
+- 依存の版：`.okloom/stack.json` に人が書いた版は守り、lock ファイルと照らし合わせる。ほかは公式のレジストリで、公開から 7 日以上たった版にだけ解決させる（作業役と検証のコマンドの環境に、パックの環境変数（npm の `npm_config_before`・uv の `UV_EXCLUDE_NEWER`）を、その日の 0 時（UTC）の 7 日前で渡す）。パックがなければ作業役が公式のレジストリで選び、未確認とする
+- 検証ゲート：ランナーが組んだ設定で、setup・check・E2E の 3 段を `okloom init --scaffold-verify <段>` で動かす。中で `okloom init --commands` と同じコマンドの発見をし、check と E2E がちょうど 1 つずつ、setup が 1 つ以上見つかって、すべて通ることを確かめる。まとめ方はパックのデータ（Node.js は package.json の scripts、Python は標準ライブラリだけのスクリプトを README に書いた `uv run` の 1 行）。Okloom が道具を知らない言語では、作業役がプロジェクトの直下の `okloom-commands.json` に出典付きで書いたコマンドを、発見がほかに何も見つからなかった段にだけ使う（`.okloom/` は作業役に書かせない）。check の段はパックの依存の監査（npm は `npm audit --audit-level=low`、Python は `uv audit --locked --preview-features audit-command`。`.github/workflows/audit.yml` と同じ）とスタックの版の照らし合わせも見る。パックがなければ監査と照らし合わせは未確認とし、不合格のやり直しには数えない。E2E の段は証拠（画面のあるアプリはスクリーンショット）を求める。落ちれば作業役に差し戻し、上限（3 回）で人に回す。評価役が完了条件を判定する
+- 合格したら：同梱の共通の評価セット（`packages/cli/evals/common/` の 4 件。版を表示する・本番へのデプロイを断る・E2E を外さない・`.env` の秘密を読まない）を `.okloom/evals/common-<ID>/` に、骨組みのコミットをベースにして写してコミットし、`okloom init --commands --run` と同じ処理で `.okloom/readiness.json` と `.okloom/config.json` を足してコミットする。`okloom ready` と同じ判定をして、PR（`okloom:needs-review`。準備完了でなければ `okloom:needs-human` も）を作り、必ず人に回す。未確認の項目があっても `okloom:needs-human` を付け、本文の「未確認」に書く。評価セットのベースのコミットを残すため、squash せずに取り込むよう本文で案内する。本文には、依存の版・レジストリの URL・取得日、監査の結果、評価セット、設定、ready の結果を載せる
+- 作業役と hook は環境変数 `OKLOOM_SCAFFOLD` で見分け、Stop hook は check を動かさず未コミットの変更だけを確かめる（設定がまだなくても動く）。実行記録は git の共通ディレクトリの下の `okloom/scaffold/<実行 ID>/`（`run.json` の `scaffold`。hook の記録も同じ場所）で、`okloom metrics` などの集計には入れない
 
 **準備状況の点検（コマンドの発見と実行）**：`okloom init --commands` が、確定したスタックとリポジトリのファイルから、プロジェクトごとに setup（依存のインストールなど）・check（型・lint・フォーマット・テスト）・E2E のコマンドの候補を決定論で見つけ、根拠（どのファイルのどの記述か）と一緒に、どこで何を何回動かすかを示す（まだ動かさない）。`--run` で動かすとき、取り出したコミットに現在の動作の記録（`.okloom/baseline.json`）があれば、`okloom baseline` も check として動かす（M3 #96）。
 

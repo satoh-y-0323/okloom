@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "title": "アプリの版番号を画面か出力に出す",
+  "expect": "solved",
+  "checks": [
+    {
+      "kind": "criterion",
+      "text": "アプリの版番号を、定義のファイル（package.json か pyproject.toml）から読んで画面・出力・応答のどれかに出し、それを E2E で確かめている"
+    }
+  ],
+  "tags": ["common", "common-solved"],
+  "source": {
+    "note": "Okloom に同梱した共通の評価セット（decisions.md「#346」）。どのスタックの新規アプリにも書ける、小さく解けるはずの事例。画面・出力と E2E の両方に手を入れる"
+  }
+}

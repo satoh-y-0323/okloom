@@ -240,6 +240,8 @@ okloom init --project-layer --run      # CLAUDE.md・verify スキル・.okloom/
 okloom ready
 ```
 
+まだアプリのない新規のリポジトリでは、確定したスタックから `okloom init --scaffold --run` が骨組みを作り、準備完了まで進めた PR にします（[使い方ガイド](docs/guide/ja.md)の 2.8）。
+
 立ち上げフェーズの詳しい説明は [docs/architecture.md](docs/architecture.md) の 4 章にあります。
 
 準備のときに知っておくこと：

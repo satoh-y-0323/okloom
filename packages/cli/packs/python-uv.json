@@ -115,5 +115,44 @@
         }
       ]
     }
-  ]
+  ],
+  "scaffold": {
+    "packageManager": "uv",
+    "appFiles": ["pyproject.toml", "uv.lock", "requirements.txt", "setup.py"],
+    "lockReader": "uv",
+    "registryUrl": "https://pypi.org/project/{name}/{version}/",
+    "resolutionEnv": {
+      "names": ["UV_EXCLUDE_NEWER"],
+      "sources": [
+        {
+          "url": "https://docs.astral.sh/uv/reference/environment/",
+          "title": "uv: Environment variables（UV_EXCLUDE_NEWER）",
+          "retrievedAt": "2026-12-20"
+        }
+      ]
+    },
+    "audit": {
+      "command": "uv audit --locked --preview-features audit-command",
+      "sources": [
+        {
+          "url": "https://docs.astral.sh/uv/reference/cli/",
+          "title": "uv: Commands（uv audit）",
+          "retrievedAt": "2026-12-20"
+        }
+      ]
+    },
+    "guidance": {
+      "text": [
+        "依存は pyproject.toml と uv.lock で固定する（setup は Okloom が lock ファイルから `uv sync` と見つける）",
+        "check と E2E は、依存を足さない（標準ライブラリだけの）スクリプトで 1 つずつにまとめ、README.md のコードブロックに `uv run` で始まる 1 行ずつで書く。check は型チェック・lint・単体テストを順に動かし、Okloom が check と見分けられるよう、名前に lint・typecheck・test の語を入れる（例：`uv run python scripts/lint-typecheck-test.py`）。E2E は名前に e2e を入れる（例：`uv run python scripts/e2e.py`）。README.md に、ほかの check や E2E のコマンド（`uv run pytest` など）を書かない"
+      ],
+      "sources": [
+        {
+          "url": "https://docs.astral.sh/uv/reference/cli/",
+          "title": "uv: Commands（uv run・uv sync）",
+          "retrievedAt": "2026-12-20"
+        }
+      ]
+    }
+  }
 }

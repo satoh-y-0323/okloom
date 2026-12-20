@@ -41,11 +41,16 @@ export type Item = {
   readonly evidence: readonly Evidence[];
 };
 
-export const ECOSYSTEMS = ["node", "python"] as const;
+/**
+ * エコシステム。node と python は検出する。other は、検出の対象でない言語（Go など）を人が書いて確定するときだけ使い、
+ * 言語の名前は language.name に書く。後の段は other を「パックのない言語」として扱い、言語ごとの知識に頼らない
+ * （docs/decisions.md「#346」）
+ */
+export const ECOSYSTEMS = ["node", "python", "other"] as const;
 export type Ecosystem = (typeof ECOSYSTEMS)[number];
 
 /**
- * 1 つのエコシステム（Node.js か Python）の構成。
+ * 1 つのエコシステム（Node.js・Python・人が書いたほかの言語）の構成。
  * - runtime：言語と別に実行環境の版があるもの（Node.js）。Python は null（言語の版がインタプリタの版）
  * - language：typescript・javascript・python のどれか（人が直せば別の名前も入る）
  * - packageManager：名前と版（npm・pnpm・yarn・bun・uv・poetry・pipenv・pdm・pip）
@@ -216,7 +221,7 @@ function readStack(value: unknown, path: string): Stack {
   if (!isObject(packageManager)) {
     fail(`${path}.packageManager`, "オブジェクトではありません");
   }
-  return {
+  const stack: Stack = {
     ecosystem: ecosystem as Ecosystem,
     runtime: value.runtime === null ? null : readItem(value.runtime, `${path}.runtime`),
     language: readItem(value.language, `${path}.language`),
@@ -227,6 +232,22 @@ function readStack(value: unknown, path: string): Stack {
     frameworks: readItems(value.frameworks, `${path}.frameworks`),
     tools: readItems(value.tools, `${path}.tools`),
   };
+  if (stack.ecosystem === "other") {
+    const values = [
+      stack.packageManager.name,
+      stack.packageManager.version,
+      ...[stack.runtime, stack.language, ...stack.frameworks, ...stack.tools].flatMap((item) =>
+        item === null ? [] : [item.version],
+      ),
+    ];
+    if (values.some((v) => v.status === "detected" || v.status === "conflict")) {
+      fail(
+        `${path}.ecosystem`,
+        "other は人が書いて確定するものです。値は manual か unknown にしてください（検出の値は入りません）",
+      );
+    }
+  }
+  return stack;
 }
 
 function readProject(value: unknown, path: string): Project {

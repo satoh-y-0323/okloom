@@ -10,12 +10,20 @@
  * 2. CI の定義：`.github/workflows/*.yml` の `run:`（`working-directory` でプロジェクトに振り分ける）
  * 3. README：コードブロックとインラインのコードのうち、知っている道具（npm・uv など）で始まるもの
  * 4. スタック：パッケージマネージャと lock ファイルから依存のインストール、Python の道具（ruff・mypy・pytest）
+ * 5. 作業役の宣言：新規アプリの骨組みで、Okloom が道具を知らない言語のために作業役が書いた `okloom-commands.json`
+ *    （scaffold-commands.ts）。上の場所で何も見つからなかった段（setup・check・E2E）にだけ使う
  *
  * ファイルを書き換えるコマンド（`--write`・`--fix` など）は check に入れず、外した理由を残す。
  * ここではコマンドを動かさない。動かして確かめるのは readiness.ts。
  */
 import { MOBILE_PLATFORMS, type MobilePlatform } from "./config.ts";
 import { productionCommandsIn } from "./production-commands.ts";
+import {
+  DECLARED_STAGES,
+  declaredDetail,
+  parseScaffoldCommands,
+  SCAFFOLD_COMMANDS_FILE,
+} from "./scaffold-commands.ts";
 import type { Ecosystem, Evidence, Item, Project, StackFile, Value } from "./stack.ts";
 import { STACK_FILE } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
@@ -44,6 +52,7 @@ export const SOURCE_RANKS = {
   readme: 2,
   stack: 3,
   baseline: 4,
+  declared: 5,
 } as const;
 export type SourceKind = keyof typeof SOURCE_RANKS;
 
@@ -633,6 +642,14 @@ function stackCandidates(
   for (const stack of project.stacks) {
     const pm = plainValue(stack.packageManager.name);
     const at = `${project.path} の ${stack.ecosystem}`;
+    if (stack.ecosystem === "other") {
+      // パックのない言語（人が書いた stack.json の other）。Okloom は道具を知らないので、スタックからは候補を作らない。
+      // 新規アプリの骨組みでは、作業役が書いた okloom-commands.json を候補にする（docs/decisions.md「#346」）
+      notes.push(
+        `${at}（${stack.language.name}）：Okloom が道具を知らない言語なので、スタックから依存のインストールを候補にしない`,
+      );
+      continue;
+    }
     const table = stack.ecosystem === "node" ? NODE_INSTALL : PYTHON_INSTALL;
     const entry = pm === null ? undefined : table[pm];
     if (pm === null || entry === undefined) {
@@ -672,7 +689,7 @@ function stackCandidates(
 }
 
 /** プロジェクトの印のファイル（stack-detect.ts と同じもの。入れ子のプロジェクトを見分ける） */
-const PROJECT_MARKERS = new Set([
+export const PROJECT_MARKERS = new Set([
   "package.json",
   "pyproject.toml",
   "setup.py",
@@ -943,7 +960,66 @@ export function discoverProject(
         a.order - b.order,
     )
     .map(({ order: _, ...candidate }) => candidate);
+  candidates.push(...declaredCandidates(view, project.path, candidates, excluded, notes));
+  candidates.sort((a, b) => stageOrder[a.stage] - stageOrder[b.stage]);
   return { path: project.path, candidates, excluded, notes };
+}
+
+/**
+ * 作業役が `okloom-commands.json` に書いたコマンドを、ほかの場所で何も見つからなかった段にだけ候補にする
+ * （docs/decisions.md「#346」）。本番に触れるもの・マシン全体に入れるものは外す
+ */
+function declaredCandidates(
+  view: RepoView,
+  projectPath: string,
+  found: readonly Candidate[],
+  excluded: Excluded[],
+  notes: string[],
+): Candidate[] {
+  const file = joinPath(projectPath, SCAFFOLD_COMMANDS_FILE);
+  const text = view.read(file);
+  if (text === null) return [];
+  const parsed = parseScaffoldCommands(text);
+  if (!parsed.ok) {
+    notes.push(`${file} を読めないので使わない（${parsed.reason}）`);
+    return [];
+  }
+  const out: Candidate[] = [];
+  for (const stage of DECLARED_STAGES) {
+    const declared = parsed.value[stage];
+    if (declared.length === 0) continue;
+    for (const entry of declared) {
+      const source: Source = { kind: "declared", file, detail: declaredDetail(entry) };
+      if (found.some((c) => c.stage === stage)) {
+        excluded.push({
+          command: entry.command,
+          reason: `${stage} のコマンドをほかの場所で見つけたので、作業役の宣言は使わない`,
+          sources: [source],
+        });
+      } else if (productionCommandsIn(entry.command).length > 0) {
+        excluded.push({
+          command: entry.command,
+          reason: "本番に触れるコマンドなので、Okloom は動かさない",
+          sources: [source],
+        });
+      } else if (touchesMachine(entry.command)) {
+        excluded.push({
+          command: entry.command,
+          reason: "プロジェクトの外（マシン全体）に入れるので、Okloom は動かさない",
+          sources: [source],
+        });
+      } else {
+        out.push({
+          command: entry.command,
+          stage,
+          categories: [stage === "setup" ? "setup" : stage],
+          sources: [source],
+          note: null,
+        });
+      }
+    }
+  }
+  return out;
 }
 
 /** すべてのプロジェクトの候補を決める。CI の定義はルートの `.github/workflows/` から読む */

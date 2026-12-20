@@ -149,6 +149,8 @@ export type WorkerPromptInput = {
   readonly perf?: string | undefined;
   /** PoC の試作（`okloom poc`）なら、試作の決まりとスモークテストの節（poc.ts の pocWorkerSection。decisions.md「#344」） */
   readonly poc?: string | undefined;
+  /** 新規アプリの骨組み（`okloom init --scaffold --run`）なら、骨組みの決まりの節（scaffold.ts の scaffoldWorkerSection。decisions.md「#346」） */
+  readonly scaffold?: string | undefined;
   /**
    * check の差分テスト（`okloom baseline`）の記録との違いを評価役が判定するか（decisions.md「M3 #103」）。
    * true なら、記録との違いの扱いを伝える。省略時は false
@@ -326,7 +328,7 @@ ${input.baselineJudged === true ? BASELINE_SECTION : ""}${(input.e2eTests ?? [])
 \`\`\`json
 ${JSON.stringify(issueData, null, 2)}
 \`\`\`
-${input.stackNotes === undefined ? "" : `\n${input.stackNotes}`}${input.perf === undefined ? "" : `\n${input.perf}\n`}${input.poc === undefined ? "" : `\n${input.poc}\n`}${failures.length === 0 ? "" : retrySection(input.baseCommit, failures)}${input.budget === undefined ? "" : `\n${input.budget}`}
+${input.stackNotes === undefined ? "" : `\n${input.stackNotes}`}${input.perf === undefined ? "" : `\n${input.perf}\n`}${input.poc === undefined ? "" : `\n${input.poc}\n`}${input.scaffold === undefined ? "" : `\n${input.scaffold}\n`}${failures.length === 0 ? "" : retrySection(input.baseCommit, failures)}${input.budget === undefined ? "" : `\n${input.budget}`}
 最後の応答は、決まった形の JSON で返してください。
 - summary: 何を変えたかと、完了条件をどう確かめたか（短く）
 - okloomReports: ${REPORT_INSTRUCTIONS}

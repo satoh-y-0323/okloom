@@ -83,6 +83,37 @@ export type PackMatch = {
   readonly packageManager: string | null;
 };
 
+/** Okloom が持つ lock ファイルの読み方の名前（scaffold.ts の lockedDependencies） */
+export const LOCK_READERS = ["npm", "uv"] as const;
+export type LockReader = (typeof LOCK_READERS)[number];
+
+/** 出典の付いたコマンド */
+export type SourcedCommand = { readonly command: string; readonly sources: readonly Source[] };
+
+/**
+ * 新規アプリの骨組み（`okloom init --scaffold`。docs/decisions.md「#346」）に使う、言語ごとの知識。仕組み（ゲート・評価役・
+ * hook）はこれをデータとして受け取り、言語に依らない。packageManager がスタックのパッケージマネージャと同じときだけ使う。
+ * パックにない言語も断らず、作業役が公式のページで調べ、決定論で確かめられない部分は「未確認」として人に回す
+ */
+export type PackScaffold = {
+  readonly packageManager: string;
+  /** プロジェクトにすでにあれば、既存アプリとして骨組みを作らないファイル */
+  readonly appFiles: readonly string[];
+  /** 直接の依存と解決した版を読む、Okloom の lock ファイルの読み方 */
+  readonly lockReader: LockReader;
+  /** 版のページの URL の形（`{name}`・`{version}` を置き換える） */
+  readonly registryUrl: string;
+  /** 公開からの日数で版を絞る環境変数。値は絞る時刻（ISO 8601 の UTC） */
+  readonly resolutionEnv: {
+    readonly names: readonly string[];
+    readonly sources: readonly Source[];
+  };
+  /** 依存の監査のコマンド。既知の脆弱性があれば 0 以外で終わるもの */
+  readonly audit: SourcedCommand;
+  /** check と E2E を 1 コマンドずつにまとめる書き方（作業役に渡す） */
+  readonly guidance: { readonly text: readonly string[]; readonly sources: readonly Source[] };
+};
+
 export type StackPack = {
   readonly version: typeof STACK_PACK_VERSION;
   readonly id: string;
@@ -92,6 +123,8 @@ export type StackPack = {
   readonly maxAgeDays: number;
   readonly settings: readonly Setting[];
   readonly notes: readonly Note[];
+  /** 新規アプリの骨組みの知識。なければ null */
+  readonly scaffold: PackScaffold | null;
 };
 
 type Result<T> =
@@ -164,6 +197,7 @@ export function parseRange(
   range: string,
   ecosystem: Ecosystem,
 ): ((v: readonly number[]) => boolean) | null {
+  if (ecosystem === "other") return null;
   return ecosystem === "node" ? parseNodeRange(range) : parsePythonSpecifier(range);
 }
 
@@ -245,6 +279,50 @@ function readNote(value: unknown, path: string, ecosystem: Ecosystem): Note {
   };
 }
 
+function readSourced(value: unknown, path: string): SourcedCommand {
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  return {
+    command: text(value.command, `${path}.command`),
+    sources: readSources(value.sources, `${path}.sources`),
+  };
+}
+
+function readScaffold(value: unknown, path: string): PackScaffold | null {
+  if (value === undefined || value === null) return null;
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const lockReader = value.lockReader as LockReader;
+  if (!LOCK_READERS.includes(lockReader)) {
+    fail(`${path}.lockReader`, `${LOCK_READERS.join("・")} のどれかではありません`);
+  }
+  const registryUrl = text(value.registryUrl, `${path}.registryUrl`);
+  if (!/^https:\/\//.test(registryUrl) || !registryUrl.includes("{name}")) {
+    fail(`${path}.registryUrl`, "{name} を含む https の URL ではありません");
+  }
+  if (!isObject(value.resolutionEnv)) fail(`${path}.resolutionEnv`, "オブジェクトではありません");
+  if (!isObject(value.guidance)) fail(`${path}.guidance`, "オブジェクトではありません");
+  const names = textList(value.resolutionEnv.names, `${path}.resolutionEnv.names`);
+  for (const [i, name] of names.entries()) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      fail(`${path}.resolutionEnv.names[${i}]`, "環境変数の名前ではありません");
+    }
+  }
+  return {
+    packageManager: text(value.packageManager, `${path}.packageManager`),
+    appFiles: textList(value.appFiles, `${path}.appFiles`),
+    lockReader,
+    registryUrl,
+    resolutionEnv: {
+      names,
+      sources: readSources(value.resolutionEnv.sources, `${path}.resolutionEnv.sources`),
+    },
+    audit: readSourced(value.audit, `${path}.audit`),
+    guidance: {
+      text: textList(value.guidance.text, `${path}.guidance.text`),
+      sources: readSources(value.guidance.sources, `${path}.guidance.sources`),
+    },
+  };
+}
+
 /** JSON として読んだ値を、スタックパックの形として検証する */
 export function parseStackPack(value: unknown): Result<StackPack> {
   try {
@@ -256,8 +334,11 @@ export function parseStackPack(value: unknown): Result<StackPack> {
     if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(id)) fail("id", "小文字・数字・- の名前ではありません");
     if (!isObject(value.match)) fail("match", "オブジェクトではありません");
     const ecosystem = value.match.ecosystem as Ecosystem;
-    if (!ECOSYSTEMS.includes(ecosystem)) {
-      fail("match.ecosystem", `${ECOSYSTEMS.join("・")} のどれかではありません`);
+    if (!ECOSYSTEMS.includes(ecosystem) || ecosystem === "other") {
+      fail(
+        "match.ecosystem",
+        `${ECOSYSTEMS.filter((e) => e !== "other").join("・")} のどれかではありません`,
+      );
     }
     const maxAgeDays = value.maxAgeDays;
     if (typeof maxAgeDays !== "number" || !Number.isInteger(maxAgeDays) || maxAgeDays < 1) {
@@ -293,6 +374,7 @@ export function parseStackPack(value: unknown): Result<StackPack> {
         maxAgeDays,
         settings,
         notes,
+        scaffold: readScaffold(value.scaffold, "scaffold"),
       },
     };
   } catch (error) {
