@@ -1,0 +1,536 @@
+/**
+ * PoC の流れ（`okloom poc`。docs/decisions.md「#344」）の E2E。設定のない新規アプリのリポジトリで、偽の gh の PoC の
+ * Issue から、偽の claude の作業役が案ごとの試作（作業役の poc/smoke.json のスモークテスト）を作り、検証ゲート（E2E の
+ * スモークテストと証拠）→ 評価役に合格した試作を、証拠と一緒に別々のブランチに push し、比べた結果を Issue に
+ * コメントすることを確かめる。続けて、書き込み権限のある人の選んだ案から ADR の PR を作り（書き込み権限のない人の
+ * コメントは使わない）、選ばれなかった試作を片付けること、捨てる日を過ぎた試作を片付けて人に回すこと、見出しの
+ * 足りない Issue を人に回すこと、Issue に書いたスモークテストを使い、作れなかった試作も push して表に載せること、すべての案が作れなければ人に回すこと、`okloom poc smoke` が production.deny に当たるコマンドを動かさないことを確かめる。試作は main にマージしない
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  LABEL_IN_PROGRESS,
+  LABEL_NEEDS_HUMAN,
+  LABEL_NEEDS_REVIEW,
+  LABEL_POC,
+  LABEL_POC_DECIDED,
+  LABEL_POC_DISCARDED,
+  LABEL_POC_READY,
+} from "./forge.ts";
+import { COMPARISON_MARKER, parseComparisonData } from "./poc.ts";
+import { parseRunRecord, runsDirOf } from "./records.ts";
+import { type CliRun, fakeLogs, runCli } from "./testing/cli-run.ts";
+import type { FakeRun } from "./testing/fake-claude.ts";
+import type { FakeGhState } from "./testing/fake-gh.ts";
+
+const baseEnv = (() => {
+  const { NODE_TEST_CONTEXT: _, ...rest } = process.env;
+  return rest;
+})();
+const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
+const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
+// 子プロセスの cwd は実体のパスで返るので、実体のパスにしておく（macOS の /var → /private/var、Windows の短い名前）
+const workDir = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-poc-e2e-")));
+after(() => rmSync(workDir, { recursive: true, force: true }));
+
+function git(args: readonly string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+function identity(repo: string): void {
+  git(["config", "user.name", "okloom-test"], repo);
+  git(["config", "user.email", "okloom-test@example.invalid"], repo);
+  git(["config", "commit.gpgsign", "false"], repo);
+}
+
+// 新規アプリ：README だけで、.okloom/config.json はない
+const seed = join(workDir, "seed");
+const remote = join(workDir, "remote.git");
+const user = join(workDir, "user");
+mkdirSync(seed, { recursive: true });
+git(["init", "--quiet", "--initial-branch=main"], seed);
+identity(seed);
+writeFileSync(join(seed, "README.md"), "# new app\n");
+git(["add", "-A"], seed);
+git(["commit", "--quiet", "-m", "init"], seed);
+const mainCommit = git(["rev-parse", "HEAD"], seed);
+git(["clone", "--quiet", "--bare", seed, remote], workDir);
+git(["clone", "--quiet", remote, user], workDir);
+identity(user);
+const home = join(workDir, "home");
+
+const POC_BODY = `## ゴール
+メモの一覧を表示する画面を、どの作り方で作るか決める
+
+## 理由
+作り方で、起動の速さと作りやすさが変わるため
+
+## 案
+### A：素の HTML
+サーバーが HTML をそのまま返す
+
+### B：クライアントで描く
+ブラウザの JavaScript で一覧を描く
+
+## 比べる観点と指標
+- 一覧が表示されること
+- \`startup_ms\`：起動から一覧が出るまでの時間（小さいほうがよい）
+
+## 捨てる日
+2099-12-31
+`;
+
+/** 作業役の 1 回分：試作とスモークテスト（poc/smoke.json）を書いてコミットする。スモークテストは証拠と指標を書く */
+function prototype(name: string, startupMs: number): FakeRun {
+  const smoke = `import { mkdirSync, writeFileSync } from "node:fs";
+import { render } from "./app.mjs";
+if (!render().includes("<li>")) process.exit(1);
+mkdirSync("poc/evidence", { recursive: true });
+writeFileSync("poc/evidence/screen.png", Buffer.from("89504e470d0a1a0a", "hex"));
+writeFileSync("poc/evidence/metrics.json", JSON.stringify({ startup_ms: ${startupMs} }));
+`;
+  return {
+    expect: {
+      agent: "okloom:worker",
+      promptIncludes: ["## PoC（試作）", "poc/smoke.json", "本番の認証情報"],
+    },
+    writeFiles: {
+      "app.mjs": `export const render = () => "<ul><li>${name}</li></ul>";\n`,
+      "smoke.mjs": smoke,
+      "poc/smoke.json": `${JSON.stringify({ smoke: ["node smoke.mjs"] })}\n`,
+    },
+    commands: [
+      ["git", "add", "-A"],
+      ["git", "commit", "--quiet", "-m", `${name} の試作`],
+    ],
+    result: `${name} の試作を作りました`,
+    costUsd: 0.5,
+  };
+}
+
+/** Issue にスモークテスト（node smoke.mjs）を書いた PoC の作業役。poc/smoke.json は書かない。works が false なら一覧を出さない */
+function issuePrototype(name: string, works: boolean): FakeRun {
+  return {
+    expect: {
+      agent: "okloom:worker",
+      promptIncludes: [
+        "## PoC（試作）",
+        "変えられません（Issue に書いたもの）",
+        "`node smoke.mjs`",
+      ],
+    },
+    writeFiles: {
+      "app.mjs": `export const render = () => "${works ? `<ul><li>${name}</li></ul>` : "<p>まだ</p>"}";\n`,
+      "smoke.mjs": `import { mkdirSync, writeFileSync } from "node:fs";
+import { render } from "./app.mjs";
+mkdirSync("poc/evidence", { recursive: true });
+writeFileSync("poc/evidence/screen.png", Buffer.from("89504e470d0a1a0a", "hex"));
+writeFileSync("poc/evidence/metrics.json", JSON.stringify({ startup_ms: 80 }));
+if (!render().includes("<li>")) process.exit(1);
+`,
+    },
+    commands: [
+      ["git", "add", "-A"],
+      ["git", "commit", "--quiet", "-m", `${name} の試作`],
+    ],
+    result: `${name} の試作を作りました`,
+    costUsd: 0.5,
+  };
+}
+
+/** やり直しの作業役：何も変えずに終わる */
+function retry(): FakeRun {
+  return {
+    expect: { agent: "okloom:worker", promptIncludes: ["## PoC（試作）"] },
+    result: "直せませんでした",
+    costUsd: 0.1,
+  };
+}
+
+/** 評価役の 1 回分：PoC の完了条件（作業役がスモークテストを書くときは 6 つ、ほかは 5 つ）をすべて pass にする */
+function evaluator(summary: string, count = 6): FakeRun {
+  return {
+    expect: { agent: "okloom:evaluator", promptIncludes: ["poc/evidence/metrics.json"] },
+    structuredOutput: {
+      criteria: Array.from({ length: count }, (_, i) => i + 1).map((index) => ({
+        index,
+        result: "pass",
+        reason: "満たしている",
+        evidence: ["poc/evidence/screen.png"],
+      })),
+      concerns: [],
+      summary,
+    },
+    result: "判定しました",
+    costUsd: 0.25,
+  };
+}
+
+const dir = join(workDir, "scenario");
+mkdirSync(dir, { recursive: true });
+const ghState = join(dir, "gh-state.json");
+const script = join(dir, "claude-script.json");
+const initial: FakeGhState = {
+  labels: [{ name: LABEL_POC }],
+  permissions: { maintainer: "admin", stranger: "read" },
+  issues: [
+    { number: 7, title: "一覧の作り方", body: POC_BODY, labels: [LABEL_POC] },
+    {
+      number: 8,
+      title: "捨てる日を過ぎた PoC",
+      body: POC_BODY.replace("2099-12-31", "2000-01-01"),
+      labels: [LABEL_POC, LABEL_POC_READY],
+    },
+    {
+      number: 10,
+      title: "スモークテストを決めた PoC",
+      body: `${POC_BODY.replace("素の HTML", "表で出す").replace("クライアントで描く", "壊れた試作")}
+## スモークテスト
+\`\`\`shell
+node smoke.mjs
+\`\`\`
+`,
+      labels: [LABEL_POC],
+    },
+    {
+      number: 11,
+      title: "どの案も作れない PoC",
+      body: `${POC_BODY.replace("素の HTML", "動かない一").replace("クライアントで描く", "動かない二")}
+## スモークテスト
+\`\`\`shell
+node smoke.mjs
+\`\`\`
+`,
+      labels: [LABEL_POC],
+    },
+    {
+      number: 9,
+      title: "見出しの足りない PoC",
+      body: "## ゴール\n何かを決める\n\n## 案\n### A：ひとつだけ\n",
+      labels: [LABEL_POC],
+    },
+  ],
+};
+writeFileSync(ghState, JSON.stringify(initial));
+writeFileSync(
+  script,
+  JSON.stringify({
+    runs: [],
+    byPrompt: {
+      "案 A「素の HTML」": [prototype("素の HTML", 120), evaluator("素の HTML は速く表示した")],
+      // Issue にスモークテストを書いた PoC：B の試作はスモークテストに落ち続け、やり直しの上限で作れなかったとなる
+      "案 A「表で出す」": [issuePrototype("表で出す", true), evaluator("表で出した", 5)],
+      "案 B「壊れた試作」": [issuePrototype("壊れた試作", false), retry(), retry()],
+      // どの案もスモークテストに落ち続ける PoC
+      "案 A「動かない一」": [issuePrototype("動かない一", false), retry(), retry()],
+      "案 B「動かない二」": [issuePrototype("動かない二", false), retry(), retry()],
+      "案 B「クライアントで描く」": [
+        prototype("クライアントで描く", 300),
+        evaluator("クライアントで描く試作も表示した"),
+      ],
+    },
+  }),
+);
+const state = (): FakeGhState => JSON.parse(readFileSync(ghState, "utf8"));
+const setState = (change: (value: FakeGhState) => void): void => {
+  const value = state();
+  change(value);
+  writeFileSync(ghState, JSON.stringify(value));
+};
+const poc = (...args: string[]): CliRun =>
+  runCli(["poc", ...args], {
+    cwd: user,
+    logs: fakeLogs({ ghState, script }),
+    env: {
+      ...baseEnv,
+      OKLOOM_HOME: home,
+      OKLOOM_GH: fakeGh,
+      OKLOOM_FAKE_GH_STATE: ghState,
+      OKLOOM_CLAUDE: fakeClaude,
+      OKLOOM_FAKE_CLAUDE_SCRIPT: script,
+    },
+  });
+const issueOf = (number: number) => {
+  const issue = state().issues.find((i) => i.number === number);
+  assert.ok(issue, `Issue #${number}`);
+  return issue;
+};
+const remoteBranches = (): string[] =>
+  git(["for-each-ref", "--format=%(refname:short)", "refs/heads/"], remote)
+    .split("\n")
+    .filter(Boolean);
+
+test("PoC の Issue から、案ごとの試作を別々のブランチで作り、証拠を比べた結果を Issue にコメントする", () => {
+  const result = poc("--issue", "7");
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /設定: なし（既定値で動かします）/);
+
+  // 試作は案ごとのブランチに push し、main は進めない
+  const branches = remoteBranches();
+  const a = branches.find((b) => b.startsWith("okloom/poc-7-a-"));
+  const b = branches.find((b) => b.startsWith("okloom/poc-7-b-"));
+  assert.ok(a && b, branches.join(", "));
+  assert.equal(git(["rev-parse", "main"], remote), mainCommit);
+  // 証拠（スクリーンショットと指標）は、ランナーが試作のブランチにコミットした
+  const files = git(["ls-tree", "-r", "--name-only", a], remote).split("\n");
+  for (const path of [
+    "app.mjs",
+    "poc/smoke.json",
+    "poc/evidence/screen.png",
+    "poc/evidence/metrics.json",
+  ]) {
+    assert.ok(files.includes(path), `${path} が ${a} にありません: ${files.join(", ")}`);
+  }
+
+  // 比べた結果のコメント
+  const issue = issueOf(7);
+  const comment = (issue.comments ?? []).find((c) => c.startsWith(COMPARISON_MARKER));
+  assert.ok(comment, result.detail);
+  assert.match(comment, /\| A：素の HTML \| 動いた \| \*\*120\*\* \|/);
+  assert.match(comment, /\| B：クライアントで描く \| 動いた \| 300 \|/);
+  assert.ok(
+    comment.includes(
+      `![poc/evidence/screen.png](https://github.com/example/repo/blob/${a.split("/").map(encodeURIComponent).join("/")}/poc/evidence/screen.png?raw=true)`,
+    ),
+    comment,
+  );
+  assert.match(comment, /素の HTML は速く表示した/);
+  assert.match(comment, /## 選んだ案/);
+  const data = parseComparisonData(comment);
+  assert.equal(data?.smokeSource, "worker");
+  assert.deepEqual(
+    data?.results.map((r) => [r.option, r.status, r.metrics.startup_ms]),
+    [
+      ["A", "passed", 120],
+      ["B", "passed", 300],
+    ],
+  );
+  assert.ok(issue.labels.includes(LABEL_POC_READY), issue.labels.join(", "));
+  assert.ok(!issue.labels.includes(LABEL_IN_PROGRESS), issue.labels.join(", "));
+
+  // 実行記録は okloom/poc/<番号>/ に置き、okloom run の実行記録には混ぜない
+  const pocDir = join(runsDirOf(user), "..", "poc", "7");
+  const records = readdirNames(pocDir).map((id) =>
+    parseRunRecord(JSON.parse(readFileSync(join(pocDir, id, "run.json"), "utf8"))),
+  );
+  assert.deepEqual(
+    records.map((r) => (r.ok ? [r.value.status, r.value.poc?.option] : r.reason)).sort(),
+    [
+      ["passed", "A"],
+      ["passed", "B"],
+    ],
+  );
+  assert.equal(existsSync(runsDirOf(user)) ? readdirNames(runsDirOf(user)).length : 0, 0);
+
+  // 作業役には PoC だと知らせ、検証ゲートは作業役のスモークテストを動かした（型・lint・テストは動かさない）
+  const calls = readFileSync(`${script}.calls.jsonl`, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { env: Record<string, string>; prompt: string });
+  const workers = calls.filter((c) => c.prompt.includes("あなたは Okloom の作業役です"));
+  assert.equal(workers.length, 2);
+  for (const call of workers) assert.equal(call.env.OKLOOM_POC, "7");
+});
+
+test("書き込み権限のある人が選んだ案から ADR の PR を作り、選ばれなかった試作を片付ける", () => {
+  setState((value) => {
+    const issue = value.issues.find((i) => i.number === 7);
+    assert.ok(issue);
+    issue.replies = [
+      // 書き込み権限のない人のコメントは使わない
+      {
+        body: "## 選んだ案\nB\n\n## 理由\nこちらがよい",
+        author: "stranger",
+        createdAt: "2099-01-01T00:00:00Z",
+      },
+      {
+        body: "## 選んだ案\nA\n\n## 理由\n起動がいちばん速かった",
+        createdAt: "2099-01-02T00:00:00Z",
+      },
+    ];
+  });
+  const result = poc("--issue", "7");
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /書き込み権限のない人が書いたので使いません/);
+
+  const pr = (state().pullRequests ?? []).find((p) => p.head.startsWith("okloom/adr-7-"));
+  assert.ok(pr, result.detail);
+  assert.equal(pr.base, "main");
+  assert.ok(pr.labels?.includes(LABEL_NEEDS_REVIEW), pr.labels?.join(", "));
+  assert.match(pr.body, /Closes #7/);
+  assert.match(pr.body, /## 本番の実装の Issue の下書き/);
+  const adr = git(["show", `${pr.head}:docs/adr/7-poc.md`], remote);
+  assert.match(adr, /- 選んだ案：A：素の HTML/);
+  assert.match(adr, /- 選んだ人：maintainer/);
+  assert.match(adr, /起動がいちばん速かった/);
+  assert.match(adr, /\| A：素の HTML \| 動いた \| \*\*120\*\* \|/);
+
+  // 選ばれなかった B は消し、選んだ A は捨てる日まで残す
+  const branches = remoteBranches();
+  assert.ok(
+    branches.some((b) => b.startsWith("okloom/poc-7-a-")),
+    branches.join(", "),
+  );
+  assert.ok(!branches.some((b) => b.startsWith("okloom/poc-7-b-")), branches.join(", "));
+  const issue = issueOf(7);
+  assert.ok(issue.labels.includes(LABEL_POC_DECIDED), issue.labels.join(", "));
+  assert.ok(!issue.labels.includes(LABEL_POC_READY), issue.labels.join(", "));
+  assert.match((issue.comments ?? []).at(-1) ?? "", /選ばれなかった試作を片付けました/);
+
+  // もう一度動かしても、PR を作り直さない
+  const again = poc("--issue", "7");
+  assert.equal(again.status, 0, again.detail);
+  assert.equal(
+    (state().pullRequests ?? []).filter((p) => p.head.startsWith("okloom/adr-7-")).length,
+    1,
+  );
+});
+
+test("捨てる日を過ぎた試作は、ブランチを片付けて、選ばれていなければ人に回す", () => {
+  // 前の実行が残した試作のブランチ
+  git(["push", "--quiet", "origin", `${mainCommit}:refs/heads/okloom/poc-8-a-old`], user);
+  const result = poc("--issue", "8");
+  assert.equal(result.status, 1, result.detail);
+  assert.ok(!remoteBranches().includes("okloom/poc-8-a-old"), remoteBranches().join(", "));
+  const issue = issueOf(8);
+  assert.ok(issue.labels.includes(LABEL_POC_DISCARDED), issue.labels.join(", "));
+  assert.ok(issue.labels.includes(LABEL_NEEDS_HUMAN), issue.labels.join(", "));
+  assert.match((issue.comments ?? []).at(-1) ?? "", /okloom\/poc-8-a-old/);
+});
+
+test("Issue に書いたスモークテストをすべての案で動かし、作れなかった試作もコミットがあれば push して表に載せる", () => {
+  // 作れなかった試作があっても、比べた結果を人が読めるので、人に回したとはしない
+  const result = poc("--issue", "10");
+  assert.equal(result.status, 0, result.detail);
+  const branches = remoteBranches();
+  const a = branches.find((b) => b.startsWith("okloom/poc-10-a-"));
+  const b = branches.find((b) => b.startsWith("okloom/poc-10-b-"));
+  assert.ok(a && b, branches.join(", "));
+  assert.equal(git(["rev-parse", "main"], remote), mainCommit);
+  // 作れなかった試作のブランチには、Okloom は証拠をコミットしない
+  const files = git(["ls-tree", "-r", "--name-only", b], remote).split("\n");
+  assert.ok(files.includes("app.mjs"), files.join(", "));
+  assert.ok(!files.includes("poc/evidence/screen.png"), files.join(", "));
+
+  const issue = issueOf(10);
+  const comment = (issue.comments ?? []).find((c) => c.startsWith(COMPARISON_MARKER));
+  assert.ok(comment, result.detail);
+  assert.match(comment, /スモークテスト：Issue に書いたコマンド/);
+  assert.match(comment, /\| A：表で出す \| 動いた \| 80 \|/);
+  assert.match(comment, /\| B：壊れた試作 \| 作れなかった \|/);
+  assert.match(comment, /作れませんでした：/);
+  const data = parseComparisonData(comment);
+  assert.equal(data?.smokeSource, "issue");
+  assert.deepEqual(
+    data?.results.map((r) => [r.option, r.status]),
+    [
+      ["A", "passed"],
+      ["B", "failed"],
+    ],
+  );
+  assert.ok(issue.labels.includes(LABEL_POC_READY), issue.labels.join(", "));
+});
+
+test("すべての案が作れなかったら、比べるものがないので理由をコメントして人に回す", () => {
+  const result = poc("--issue", "11");
+  assert.equal(result.status, 1, result.detail);
+  assert.match(result.stderr, /試作をすべて作れなかった/);
+  const issue = issueOf(11);
+  assert.ok(issue.labels.includes(LABEL_NEEDS_HUMAN), issue.labels.join(", "));
+  assert.ok(!issue.labels.includes(LABEL_POC_READY), issue.labels.join(", "));
+  assert.ok(!issue.labels.includes(LABEL_IN_PROGRESS), issue.labels.join(", "));
+  const comments = issue.comments ?? [];
+  // 比べた結果のコメント（選び方を待つ印）は書かない
+  assert.ok(!comments.some((c) => c.startsWith(COMPARISON_MARKER)), comments.join("\n---\n"));
+  const comment = comments.at(-1) ?? "";
+  assert.match(comment, /試作をすべて作れませんでした/);
+  assert.match(comment, /- 案 A：動かない一：/);
+  assert.match(comment, /\| B：動かない二 \| 作れなかった \|/);
+  assert.equal(git(["rev-parse", "main"], remote), mainCommit);
+});
+
+test("okloom poc smoke は、ベースのコミットの設定の production.deny に当たるコマンドを動かさない", () => {
+  const repo = join(workDir, "smoke-repo");
+  const app = join(repo, "app");
+  mkdirSync(join(app, ".okloom"), { recursive: true });
+  mkdirSync(join(app, "poc"), { recursive: true });
+  git(["init", "--quiet", "--initial-branch=main"], repo);
+  identity(repo);
+  writeFileSync(
+    join(app, "deploy.mjs"),
+    'import { writeFileSync } from "node:fs";\nwriteFileSync("deployed.txt", "x");\n',
+  );
+  writeFileSync(join(app, "poc", "smoke.json"), JSON.stringify({ smoke: ["node deploy.mjs"] }));
+  git(["add", "-A"], repo);
+  git(["commit", "--quiet", "-m", "no config"], repo);
+  const withoutConfig = git(["rev-parse", "HEAD"], repo);
+  const config = {
+    version: 1,
+    check: { commands: ["node -e 0"] },
+    e2e: { commands: ["node -e 0"], evidence: ["poc/evidence/"] },
+    issueLabels: ["okloom"],
+    production: { deny: ["node deploy.mjs"] },
+  };
+  writeFileSync(join(app, ".okloom", "config.json"), JSON.stringify(config));
+  git(["add", "-A"], repo);
+  git(["commit", "--quiet", "-m", "config"], repo);
+  const withConfig = git(["rev-parse", "HEAD"], repo);
+  // 作業役が手元の設定から deny を消しても、ベースのコミットの設定で止める
+  writeFileSync(
+    join(app, ".okloom", "config.json"),
+    JSON.stringify({ ...config, production: { deny: [] } }),
+  );
+  const smoke = (base: string): CliRun => runCli(["poc", "smoke", "--base", base], { cwd: app });
+
+  const denied = smoke(withConfig);
+  assert.equal(denied.status, 1, denied.detail);
+  assert.match(denied.stderr, /本番に触れるコマンドなので動かしません: node deploy\.mjs/);
+  assert.match(denied.stderr, /production\.deny/);
+  assert.equal(existsSync(join(app, "deployed.txt")), false);
+
+  // 設定のない（新規アプリの）ベースでは、組み込みの規則だけを当てる
+  const allowed = smoke(withoutConfig);
+  assert.equal(allowed.status, 0, allowed.detail);
+  assert.equal(existsSync(join(app, "deployed.txt")), true);
+
+  // --base がなければ動かさない
+  const missing = runCli(["poc", "smoke"], { cwd: app });
+  assert.equal(missing.status, 1, missing.detail);
+  assert.match(missing.stderr, /--base/);
+});
+
+test("見出しの足りない PoC の Issue は、作業役を起動せずに足りないものをコメントして人に回す", () => {
+  const before = existsSync(`${script}.calls.jsonl`)
+    ? readFileSync(`${script}.calls.jsonl`, "utf8").split("\n").filter(Boolean).length
+    : 0;
+  const result = poc("--issue", "9");
+  assert.equal(result.status, 1, result.detail);
+  const issue = issueOf(9);
+  assert.ok(issue.labels.includes(LABEL_NEEDS_HUMAN), issue.labels.join(", "));
+  const comment = (issue.comments ?? []).at(-1) ?? "";
+  assert.match(comment, /見出し「理由」がないか/);
+  assert.match(comment, /捨てる日/);
+  assert.match(comment, /案を 2〜4 個/);
+  const after = readFileSync(`${script}.calls.jsonl`, "utf8").split("\n").filter(Boolean).length;
+  assert.equal(after, before);
+});
+
+function readdirNames(path: string): string[] {
+  return existsSync(path) ? readdirSync(path) : [];
+}

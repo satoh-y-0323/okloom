@@ -1,0 +1,71 @@
+name: PoC（案ごとの試作）
+description: 案ごとに試作を作って、証拠で比べてから選ぶ
+labels: ["okloom:poc"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `okloom poc` が、案ごとに試作を別々のブランチで作り、スモークテスト（E2E）・スクリーンショット・測った値を、この Issue のコメントで比べられる形にします。試作は main にマージしません。
+        人が案を選んでコメントすると、選んだ案と理由を ADR にした PR を作り、選ばれなかった試作を片付けます。
+        各欄の見出しは、Okloom が Issue を読み取るときの目印になるので、変えないでください。
+  - type: textarea
+    id: goal
+    attributes:
+      label: ゴール
+      description: 試作で何を確かめたいか。
+    validations:
+      required: true
+  - type: textarea
+    id: reason
+    attributes:
+      label: 理由
+      description: なぜ試して比べる必要があるか。
+    validations:
+      required: true
+  - type: textarea
+    id: options
+    attributes:
+      label: 案
+      description: 案を 2〜4 個、`### A：名前` の形の見出しで書く。見出しの下に、案の説明を書ける。
+      placeholder: |
+        ### A：サーバーで描く
+        HTML をサーバーで組み立てて返す
+
+        ### B：クライアントで描く
+        JSON を返し、ブラウザーで描く
+    validations:
+      required: true
+  - type: textarea
+    id: metrics
+    attributes:
+      label: 比べる観点と指標
+      description: 比べる観点と、測る指標。指標は `名前`（英数字）と、「大きいほうがよい」か「小さいほうがよい」を 1 行に書く。
+      placeholder: |
+        - 一覧が崩れずに表示される
+        - `firstPaintMs`：小さいほうがよい
+        - `linesOfCode`：小さいほうがよい
+    validations:
+      required: true
+  - type: input
+    id: discard
+    attributes:
+      label: 捨てる日
+      description: この日（YYYY-MM-DD）を過ぎたら、Okloom が試作のブランチをすべて消します。
+      placeholder: "2026-12-31"
+    validations:
+      required: true
+  - type: textarea
+    id: smoke
+    attributes:
+      label: スモークテスト
+      description: すべての案で同じに動かすコマンドを、1 行 1 つ書く（作業役は変えられない）。空なら設定の E2E を使い、それもなければ試作ごとに作業役が書いたものを評価役が判定する。
+      render: shell
+    validations:
+      required: false
+  - type: textarea
+    id: references
+    attributes:
+      label: 参考
+      description: 読んでおくとよい docs や記事。なければ空のまま。
+    validations:
+      required: false

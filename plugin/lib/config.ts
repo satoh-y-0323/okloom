@@ -197,7 +197,34 @@ export type OkloomConfig = {
    * 性能の比較の後、PR を作る前に、実行ごとの一時環境にデプロイして確かめ、片付ける。処理は packages/cli/src/staging.ts
    */
   readonly staging: StagingSettings | null;
+  /**
+   * PoC の流れ（docs/decisions.md「#344」）。`okloom poc` が、人が選んだ案の ADR を置く場所。書かなければ既定値
+   * （DEFAULT_POC_ADR_DIR）。処理は packages/cli/src/poc-run.ts
+   */
+  readonly poc: PocSettings;
 };
+
+/** PoC の流れの設定（docs/decisions.md「#344」） */
+export type PocSettings = {
+  /** ADR を置くディレクトリ（プロジェクトのディレクトリからの相対。`/` 区切り） */
+  readonly adrDir: string;
+};
+
+/** ADR を置くディレクトリの既定値 */
+export const DEFAULT_POC_ADR_DIR = "docs/adr";
+
+/**
+ * PoC の試作で、スモークテストが証拠（スクリーンショットと指標の metrics.json）を書くディレクトリ（プロジェクトの
+ * ディレクトリからの相対。docs/decisions.md「#344」）。検証ゲートの証拠の置き場所に足し、Stop hook も未コミットに数えない
+ */
+export const POC_EVIDENCE_DIR = "poc/evidence/";
+
+/**
+ * 作業役が PoC の試作（`okloom poc`）として動いていることを hook に知らせる環境変数（値は PoC の Issue の番号）。Stop hook は
+ * check を動かさず（PoC では型・lint・テストを動かさない）、POC_EVIDENCE_DIR を未コミットに数えない。hook の記録は
+ * okloom/poc/<Issue 番号>/<実行 ID>/ に書く（hook-common.ts の stateDirOf）
+ */
+export const POC_ENV = "OKLOOM_POC";
 
 /** ステージングの認証情報の、ランナーの環境での別名の頭。これで始まる環境変数は段のコマンドのほかに渡さない */
 export const STAGING_CREDENTIAL_PREFIX = "OKLOOM_STAGING_";
@@ -588,7 +615,10 @@ const KNOWN_KEYS = [
   "vulnerabilityAlerts",
   "perf",
   "staging",
+  "poc",
 ];
+
+const POC_KEYS = ["adrDir"];
 
 const STAGING_KEYS = [
   "credentials",
@@ -864,6 +894,7 @@ export function validateConfig(value: unknown): ValidationResult {
   const vulnerabilityAlerts = vulnerabilityAlertsOf(value.vulnerabilityAlerts, problems);
   const perf = value.perf === undefined ? null : perfOf(value.perf, problems);
   const staging = value.staging === undefined ? null : stagingOf(value.staging, problems);
+  const poc = pocOf(value.poc, problems);
   const packs = stringList(value.packs, "packs", problems, { required: false, nonEmpty: false });
   const packNames = packs.map((entry) => parsePackEntry(entry).name);
   packs.forEach((entry, index) => {
@@ -903,8 +934,33 @@ export function validateConfig(value: unknown): ValidationResult {
       vulnerabilityAlerts,
       perf,
       staging,
+      poc,
     },
   };
+}
+
+/** `poc`（PoC の流れ。docs/decisions.md「#344」）を読む */
+function pocOf(value: unknown, problems: string[]): PocSettings {
+  if (value === undefined) return { adrDir: DEFAULT_POC_ADR_DIR };
+  if (!isRecord(value)) {
+    problems.push('poc: オブジェクトにしてください（例: { "adrDir": "docs/adr" }）');
+    return { adrDir: DEFAULT_POC_ADR_DIR };
+  }
+  problems.push(...unknownKeys(value, POC_KEYS, "poc."));
+  if (value.adrDir === undefined) return { adrDir: DEFAULT_POC_ADR_DIR };
+  if (typeof value.adrDir !== "string" || value.adrDir.trim() === "") {
+    problems.push(
+      "poc.adrDir: ADR を置くディレクトリ（プロジェクトからの相対パス）を書いてください",
+    );
+    return { adrDir: DEFAULT_POC_ADR_DIR };
+  }
+  const adrDir = value.adrDir.trim().replace(/\/+$/, "");
+  const problem = pathProblem(adrDir);
+  if (problem !== undefined) {
+    problems.push(`poc.adrDir: ${problem}`);
+    return { adrDir: DEFAULT_POC_ADR_DIR };
+  }
+  return { adrDir };
 }
 
 /** `staging`（ステージングへのデプロイの段）を読む（docs/decisions.md「#311」） */
@@ -1918,6 +1974,7 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "vulnerabilityAlerts.enabled": "override",
   perf: "project",
   staging: "project",
+  "poc.adrDir": "override",
   "secrets.add": "union",
   "secrets.allow": "union",
   "production.deny": "union",
@@ -3078,6 +3135,7 @@ export const RUNNER_ENV_NAMES: readonly string[] = [
   "OKLOOM_EVAL_ID",
   "OKLOOM_EVALUATOR_RUN_ID",
   "OKLOOM_SECURITY_ID",
+  POC_ENV,
   BASELINE_REPORT_ENV,
   "CLAUDE_PROJECT_DIR",
 ];
