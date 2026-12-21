@@ -237,7 +237,7 @@ test("PR の本文は PR テンプレートの見出しの順に並び、Issue�
   // 検証の記録は、機械で読めるトレーラーの形で載せる
   assert.match(
     body,
-    /```text\nOkloom-Run: 20261210T000000Z-abcdef\nOkloom-Verified-By: tests, e2e, evaluator\nOkloom-Modes: check=enforce e2e=enforce evaluator=enforce stopHook=enforce preToolUseHook=enforce testQuality=observe\nOkloom-Observed: none\n```/,
+    /```text\nOkloom-Run: 20261210T000000Z-abcdef\nOkloom-Verified-By: tests, e2e, evaluator\nOkloom-Modes: check=enforce e2e=enforce evaluator=enforce stopHook=enforce preToolUseHook=enforce testQuality=observe sandbox=off\nOkloom-Observed: none\n```/,
   );
   assert.ok(body.indexOf("### 検証の記録") > body.indexOf("## 何で検証したか（証拠）"));
 });

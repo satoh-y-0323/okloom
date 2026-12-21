@@ -220,7 +220,7 @@ test("実行記録と hook の記録（同じ場所）から、試行ごとの�
     },
     budget: { maxCostUsd: 5, exceeded: null },
     // テストの品質の段（#347）より前の記録は、その段を off と読む
-    nonEnforce: ["e2e=observe", "testQuality=off"],
+    nonEnforce: ["e2e=observe", "testQuality=off", "sandbox=off"],
     reports: 1,
   });
   // 読めない記録は、理由を標準エラーに出して飛ばす

@@ -153,7 +153,15 @@ export function parseVerificationTrailers(text: string): VerificationRecord | nu
   }
   // testQuality（#347）より前のトレーラーにはない。その段はなかったので off として読む
   if (!seen.has("testQuality")) modes.testQuality = "off";
-  if (MODE_TARGETS.some((target) => target !== "testQuality" && !seen.has(target))) return null;
+  // sandbox（#348）より前のトレーラーにもない。同じく off として読む
+  if (!seen.has("sandbox")) modes.sandbox = "off";
+  if (
+    MODE_TARGETS.some(
+      (target) => target !== "testQuality" && target !== "sandbox" && !seen.has(target),
+    )
+  ) {
+    return null;
+  }
   return { runId, methods, modes, observed };
 }
 

@@ -193,6 +193,17 @@ export type PackScaffold = {
   readonly guidance: { readonly text: readonly string[]; readonly sources: readonly Source[] };
 };
 
+/**
+ * 作業役のサンドボックス（docs/decisions.md「#348」）に使う、エコシステムごとの知識。プロジェクトに lockFiles のどれかが
+ * あれば、registries（公式の文書の既定のレジストリ）と、その lock ファイルに書かれた URL のホストを、setup と作業役の段で
+ * 許す。仕組み（sandbox.ts）はこれをデータとして受け取り、言語に依らない
+ */
+export type PackSandbox = {
+  readonly lockFiles: readonly string[];
+  readonly registries: readonly string[];
+  readonly sources: readonly Source[];
+};
+
 export type StackPack = {
   readonly version: typeof STACK_PACK_VERSION;
   readonly id: string;
@@ -208,6 +219,8 @@ export type StackPack = {
   readonly tools: readonly QualityTool[];
   /** テストの宣言の見分け方（#347）。書かなければ空 */
   readonly testDeclarations: readonly TestDeclaration[];
+  /** サンドボックスで許すレジストリ（#348）。書かなければ null */
+  readonly sandbox: PackSandbox | null;
 };
 
 type Result<T> =
@@ -413,6 +426,20 @@ function readScaffold(value: unknown, path: string): PackScaffold | null {
   };
 }
 
+function readPackSandbox(value: unknown, path: string): PackSandbox | null {
+  if (value === undefined || value === null) return null;
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const registries = textList(value.registries, `${path}.registries`);
+  for (const [i, host] of registries.entries()) {
+    if (!/^[a-z0-9.-]+$/.test(host)) fail(`${path}.registries[${i}]`, "ホスト名ではありません");
+  }
+  return {
+    lockFiles: textList(value.lockFiles, `${path}.lockFiles`),
+    registries,
+    sources: readSources(value.sources, `${path}.sources`),
+  };
+}
+
 function readTool(value: unknown, path: string): QualityTool {
   if (!isObject(value)) fail(path, "オブジェクトではありません");
   const kind = value.kind as QualityToolKind;
@@ -592,6 +619,7 @@ export function parseStackPack(value: unknown): Result<StackPack> {
         scaffold: readScaffold(value.scaffold, "scaffold"),
         tools,
         testDeclarations,
+        sandbox: readPackSandbox(value.sandbox, "sandbox"),
       },
     };
   } catch (error) {

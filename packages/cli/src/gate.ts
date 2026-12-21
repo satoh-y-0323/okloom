@@ -96,6 +96,7 @@ import {
 } from "./mobile-platforms.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { productionCommandsIn } from "./production-commands.ts";
+import type { CommandWrapper, SandboxSession } from "./sandbox.ts";
 
 /** コマンドを動かす段 */
 export type CommandStage = "setup" | "check" | "e2e";
@@ -195,6 +196,10 @@ export type GateOptions = {
    * 作業役は書き換えられないので、ベースから読むのと同じく、変更が自分を判定するチェックを変えられない。省略時はベースから読む
    */
   readonly config?: OkloomConfig;
+  /**
+   * setup・check・e2e のコマンドを包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。省略時は包まない
+   */
+  readonly sandbox?: SandboxSession | null;
 };
 
 /** 再現テスト 1 つ（作業役の差分で、テストの置き場所の中で足した・書き換えたファイル） */
@@ -555,13 +560,15 @@ export type ExecuteOptions = {
    * （decisions.md「#337」）
    */
   readonly baselineReport?: string;
+  /** コマンドを包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。省略時は包まない */
+  readonly sandbox?: CommandWrapper | null;
 };
 
 /**
  * コマンドを shell を通して 1 つ動かし、出力をログに書く。時間の上限を超えたら子孫ごと止め、別のプロセス
  * グループに移った子孫も終わるのを待ってから返す（同じコマンドを続けて動かしてもポートなどがぶつからないように）
  */
-export function executeCommand(
+export async function executeCommand(
   command: string,
   cwd: string,
   env: NodeJS.ProcessEnv,
@@ -569,6 +576,37 @@ export function executeCommand(
   logPath: string,
   outputEncoding: string | null,
   options: ExecuteOptions = {},
+): Promise<CommandExit> {
+  const wrapped =
+    options.sandbox === undefined || options.sandbox === null
+      ? null
+      : await options.sandbox.wrap(command);
+  try {
+    return await spawnCommand(
+      wrapped?.command ?? command,
+      command,
+      cwd,
+      env,
+      timeoutMs,
+      logPath,
+      outputEncoding,
+      options,
+    );
+  } finally {
+    wrapped?.finish();
+  }
+}
+
+/** executeCommand の本体。launched はシェルで起動する 1 行（包んだもの）、command は利用者のコマンド（環境の判定に使う） */
+function spawnCommand(
+  launched: string,
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  logPath: string,
+  outputEncoding: string | null,
+  options: ExecuteOptions,
 ): Promise<CommandExit> {
   return new Promise((resolvePromise) => {
     const redact = options.redact;
@@ -578,7 +616,7 @@ export function executeCommand(
     let output = "";
     let timedOut = false;
     let spawnError: string | null = null;
-    const child = spawn(command, {
+    const child = spawn(launched, {
       cwd,
       // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）。ステージングへのデプロイの段は、封じた
       // 環境に認証情報を足して渡す（staging.ts。decisions.md「#311」）
@@ -810,7 +848,21 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   const platforms = platformAvailability(config, { env });
   if (Object.keys(config.e2e.platforms).length > 0)
     mobilePlatforms = { verified: platforms.available, unverified: platforms.unverified };
-  const e2eCommands = [...config.e2e.commands, ...platformCommands(config, platforms.available)];
+  const mobileCommands = platformCommands(config, platforms.available);
+  const e2eCommands = [...config.e2e.commands, ...mobileCommands];
+  /** コマンドを包む口。スマホの OS ごとの E2E は、エミュレーターとシミュレーターが中で動かないので外で動かす（#348） */
+  const sandboxFor = (stage: CommandStage, command: string, cwd: string) => {
+    if (options.sandbox === undefined || options.sandbox === null) return null;
+    if (stage === "e2e" && mobileCommands.includes(command)) {
+      options.sandbox.outside(
+        stage,
+        command,
+        "スマホの OS ごとの E2E は、エミュレーターとシミュレーターが中で動かないので外で動かしました",
+      );
+      return null;
+    }
+    return options.sandbox.wrapper(stage, cwd);
+  };
 
   // 2. コミットされていない変更（ignore されたファイルと、証拠の置き場所の中の管理外のファイルは数えない）
   const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir);
@@ -927,7 +979,10 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
         timeoutMs,
         join(outDir, logFile),
         outputEncoding,
-        { baselineReport: join(outDir, reportFile) },
+        {
+          baselineReport: join(outDir, reportFile),
+          sandbox: sandboxFor(stage, command, at?.cwd ?? projectAbs),
+        },
       );
       sink.push({
         stage,

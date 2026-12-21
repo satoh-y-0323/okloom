@@ -64,6 +64,7 @@ export const MODE_TARGETS = [
   "stopHook",
   "preToolUseHook",
   "testQuality",
+  "sandbox",
 ] as const;
 export type ModeTarget = (typeof MODE_TARGETS)[number];
 export type VerificationModes = { readonly [K in ModeTarget]: Mode };
@@ -93,18 +94,53 @@ export const DEFAULT_MODES: VerificationModes = {
   stopHook: "enforce",
   preToolUseHook: "enforce",
   testQuality: "observe",
+  sandbox: "off",
 };
 
 /**
  * 検証を緩めた段と hook（承認判定の verification_relaxed と PR の本文の「検証の記録」）。enforce でないものだが、
- * testQuality の observe は入れた日からの既定なので数えない（off は数える。docs/decisions.md「#347」）
+ * testQuality の observe は入れた日からの既定なので数えない（off は数える。docs/decisions.md「#347」）。
+ * sandbox（作業役のサンドボックス。#348）は検証の段ではなく、いまの守りに足す層なので数えない（既定は off）
  */
 export function relaxedModeTargets(modes: VerificationModes): ModeTarget[] {
   return MODE_TARGETS.filter(
     (target) =>
-      modes[target] !== "enforce" && !(target === "testQuality" && modes[target] === "observe"),
+      target !== "sandbox" &&
+      modes[target] !== "enforce" &&
+      !(target === "testQuality" && modes[target] === "observe"),
   );
 }
+
+/**
+ * サンドボックスの外で動かせる、検証ゲートの段（設定の sandbox.outside。docs/decisions.md「#348」）。
+ * 外で動かした段は「未確認（サンドボックスの外）」として記録する
+ */
+export const SANDBOX_OUTSIDE_STAGES = ["setup", "check", "e2e"] as const;
+export type SandboxOutsideStage = (typeof SANDBOX_OUTSIDE_STAGES)[number];
+
+/**
+ * 作業役のサンドボックスの設定（docs/decisions.md「#348」）。モードは modes.sandbox。処理は packages/cli/src/sandbox.ts
+ */
+export type SandboxSettings = {
+  /**
+   * 許す接続先（ホスト名・`*.example.com`・`:ポート` 付き・IP の直書き）。スタックパックのレジストリと Anthropic の API に
+   * 足す。作業役・評価役・検証ゲートのすべての段に効く
+   */
+  readonly allow: readonly string[];
+  /** 拒む接続先。allow とパックのレジストリより優先する */
+  readonly deny: readonly string[];
+  /** worktree・一時ディレクトリのほかに書き込みを許すパス（`~` は家のディレクトリ） */
+  readonly allowWrite: readonly string[];
+  /** サンドボックスの外で動かす検証ゲートの段（中で動かない道具を使う段） */
+  readonly outside: readonly SandboxOutsideStage[];
+};
+
+export const DEFAULT_SANDBOX: SandboxSettings = {
+  allow: [],
+  deny: [],
+  allowWrite: [],
+  outside: [],
+};
 
 /**
  * 作業役と評価役の claude に渡せる effort（`claude -p --effort`）。docs/decisions.md「M5 #165」
@@ -228,6 +264,11 @@ export type OkloomConfig = {
    * モードは modes.testQuality。処理は packages/cli/src/test-quality.ts
    */
   readonly testQuality: TestQualitySettings;
+  /**
+   * 作業役のサンドボックス（docs/decisions.md「#348」）の許す接続先と書き込みの範囲。書かなければ既定値。
+   * モードは modes.sandbox。処理は packages/cli/src/sandbox.ts
+   */
+  readonly sandbox: SandboxSettings;
 };
 
 /** テストの品質の硬いルールの設定（docs/decisions.md「#347」） */
@@ -679,7 +720,10 @@ const KNOWN_KEYS = [
   "staging",
   "poc",
   "testQuality",
+  "sandbox",
 ];
+
+const SANDBOX_KEYS = ["allow", "deny", "allowWrite", "outside"];
 
 const POC_KEYS = ["adrDir"];
 const TEST_QUALITY_KEYS = [
@@ -966,6 +1010,7 @@ export function validateConfig(value: unknown): ValidationResult {
   const staging = value.staging === undefined ? null : stagingOf(value.staging, problems);
   const poc = pocOf(value.poc, problems);
   const testQuality = testQualityOf(value.testQuality, problems);
+  const sandbox = sandboxOf(value.sandbox, problems);
   const packs = stringList(value.packs, "packs", problems, { required: false, nonEmpty: false });
   const packNames = packs.map((entry) => parsePackEntry(entry).name);
   packs.forEach((entry, index) => {
@@ -1007,6 +1052,7 @@ export function validateConfig(value: unknown): ValidationResult {
       staging,
       poc,
       testQuality,
+      sandbox,
     },
   };
 }
@@ -1044,6 +1090,68 @@ function testQualityOf(value: unknown, problems: string[]): TestQualitySettings 
     maxFunctionCcn: number("maxFunctionCcn"),
     complexityCommand,
     mutation,
+  };
+}
+
+/** 接続先の形（srt の allowedDomains と同じ：ホスト名・先頭の `*.`・`:ポート`・`[IPv6]`）。広すぎる `*` や `*.com` は拒む */
+const SANDBOX_HOST_PATTERN =
+  /^(?:\*\.)?(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?::\d{1,5})?$|^\[[0-9a-f:.]+\](?::\d{1,5})?$/i;
+
+/** 接続先の書き方の誤り。正しければ undefined */
+export function sandboxHostProblem(entry: string): string | undefined {
+  if (!SANDBOX_HOST_PATTERN.test(entry)) {
+    return "ホスト名・`*.example.com`・`:ポート` 付き・`[IPv6]` のどれかにしてください";
+  }
+  const host = entry.replace(/:\d{1,5}$/, "");
+  if (host.startsWith("*.") && !host.slice(2).includes(".")) {
+    return "`*.com` のように広すぎる形は書けません";
+  }
+  return undefined;
+}
+
+/** `sandbox`（作業役のサンドボックス。docs/decisions.md「#348」）を読む */
+function sandboxOf(value: unknown, problems: string[]): SandboxSettings {
+  if (value === undefined) return DEFAULT_SANDBOX;
+  if (!isRecord(value)) {
+    problems.push(
+      'sandbox: オブジェクトにしてください（例: { "allow": ["registry.example.com"] }）',
+    );
+    return DEFAULT_SANDBOX;
+  }
+  problems.push(...unknownKeys(value, SANDBOX_KEYS, "sandbox."));
+  const hosts = (key: "allow" | "deny"): string[] => {
+    const list = stringList(value[key], `sandbox.${key}`, problems, {
+      required: false,
+      nonEmpty: false,
+    }).map((entry) => entry.trim());
+    list.forEach((entry, index) => {
+      const problem = sandboxHostProblem(entry);
+      if (problem !== undefined) problems.push(`sandbox.${key}[${index}]: ${entry}: ${problem}`);
+    });
+    return list;
+  };
+  const allowWrite = stringList(value.allowWrite, "sandbox.allowWrite", problems, {
+    required: false,
+    nonEmpty: false,
+  });
+  const outside = stringList(value.outside, "sandbox.outside", problems, {
+    required: false,
+    nonEmpty: false,
+  });
+  outside.forEach((stage, index) => {
+    if (!(SANDBOX_OUTSIDE_STAGES as readonly string[]).includes(stage)) {
+      problems.push(
+        `sandbox.outside[${index}]: ${SANDBOX_OUTSIDE_STAGES.join("・")} のどれかにしてください（いまの値: ${stage}）`,
+      );
+    }
+  });
+  return {
+    allow: hosts("allow"),
+    deny: hosts("deny"),
+    allowWrite,
+    outside: outside.filter((stage): stage is SandboxOutsideStage =>
+      (SANDBOX_OUTSIDE_STAGES as readonly string[]).includes(stage),
+    ),
   };
 }
 
@@ -2100,6 +2208,11 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "modes.stopHook": "strongest",
   "modes.preToolUseHook": "strongest",
   "modes.testQuality": "strongest",
+  "modes.sandbox": "strongest",
+  "sandbox.allow": "union",
+  "sandbox.deny": "union",
+  "sandbox.allowWrite": "union",
+  "sandbox.outside": "union",
   "testQuality.maxCcnIncrease": "min",
   "testQuality.maxFunctionCcn": "min",
   "testQuality.timeoutMs": "override",
@@ -2379,6 +2492,7 @@ export function mergePackLayers(
     "budget",
     "modes",
     "testQuality",
+    "sandbox",
   ]) {
     const own = project[key];
     if (own !== undefined && !isRecord(own)) value[key] = own;

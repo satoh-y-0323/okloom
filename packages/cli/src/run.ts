@@ -30,7 +30,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { type ApprovalDecision, type FileChange, judgeApproval, parseNumstat } from "./approval.ts";
 import { syncAuditAfterRun } from "./audit.ts";
@@ -201,7 +201,13 @@ import {
   type MergedIssueCloseReason,
   pullRequestTitle,
 } from "./report.ts";
-import { stackNotesAtRef } from "./stack-pack.ts";
+import {
+  type CommandWrapper,
+  openSandbox,
+  SANDBOX_UNVERIFIED,
+  type SandboxSession,
+} from "./sandbox.ts";
+import { loadPacks, stackNotesAtRef } from "./stack-pack.ts";
 import {
   formatStagingFeedback,
   runStaging,
@@ -1624,6 +1630,8 @@ export async function runSetupBeforeWorker(options: {
   readonly env: NodeJS.ProcessEnv;
   readonly output: Output;
   readonly timeoutMs?: number;
+  /** setup を包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。省略時は包まない */
+  readonly sandbox?: CommandWrapper | null;
 }): Promise<EnvironmentFailureRecord | null> {
   const { commands, workDir, runDir, env, output } = options;
   if (commands.length === 0) return null;
@@ -1640,6 +1648,7 @@ export async function runSetupBeforeWorker(options: {
       timeoutMs,
       join(runDir, logFile),
       encoding,
+      { sandbox: options.sandbox ?? null },
     );
     if (exit.exitCode === 0 && !exit.timedOut && exit.spawnError === null) continue;
     const what = exit.timedOut
@@ -1811,17 +1820,55 @@ export type LoopInvestigation = {
 export async function attemptLoop(context: LoopContext): Promise<number> {
   // 性能の比較でベースのコミットを測る worktree は、ループが終わったら（途中で失敗しても）片付ける
   const cleanups: (() => void)[] = [];
+  // 作業役・評価役・検証ゲートのコマンドを包むサンドボックス（docs/decisions.md「#348」）。効かなければ理由を記録して外で動かす
+  const sandbox = await openLoopSandbox(context);
   try {
-    return await runAttempts(context, cleanups);
+    return await runAttempts(context, cleanups, sandbox);
   } finally {
     for (const cleanup of cleanups) cleanup();
+    await sandbox.close();
+    if (sandbox.status !== "off") context.log.update({ sandbox: sandbox.record() });
   }
+}
+
+/** 試行のループのサンドボックスを開き、効かなければ理由を出す */
+async function openLoopSandbox(context: LoopContext): Promise<SandboxSession> {
+  const { config, worktree, projectDir, env, output } = context;
+  const sandbox = await openSandbox({
+    mode: config.modes.sandbox,
+    settings: config.sandbox,
+    worktreeDir: worktree,
+    projectAbs: projectDir === "." ? worktree : join(worktree, projectDir),
+    gitCommonDir: resolve(worktree, git(["rev-parse", "--git-common-dir"], worktree)),
+    packs: loadPacks(),
+    env,
+  });
+  const record = sandbox.record();
+  if (record.status === "unavailable") {
+    output.stderr(
+      `okloom: サンドボックス（modes.sandbox が ${record.mode}）が効かないので、いまの守りだけで動かします: ${record.reason}\n`,
+    );
+  } else if (record.status === "active") {
+    output.stdout(
+      `作業役・評価役・検証ゲートのコマンドをサンドボックス（${record.mode}）で動かします\n`,
+    );
+  }
+  // 誰でも中身を置けるホストを許していれば警告する（共通の防げていないことは docs と PR に書くので出さない）
+  for (const text of record.unverified.filter((t) => !SANDBOX_UNVERIFIED.some((u) => u === t))) {
+    output.stderr(`okloom: サンドボックスの警告: ${text}\n`);
+  }
+  if (record.status !== "off") context.log.update({ sandbox: record });
+  return sandbox;
 }
 
 /** 性能の比較でベースのコミットを測る worktree の、実行記録の置き場所の中のログのディレクトリ */
 export const PERF_BASE_DIR = "perf-base";
 
-async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Promise<number> {
+async function runAttempts(
+  context: LoopContext,
+  cleanups: (() => void)[],
+  sandbox: SandboxSession,
+): Promise<number> {
   const { issue, sections, config, projectDir, baseCommit, branch, worktree, runDir, env } =
     context;
   const { output, log, budget } = context;
@@ -1919,6 +1966,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
     runDir,
     env,
     output,
+    sandbox: sandbox.wrapper("setup", workDir),
   });
   if (setupFailure !== null) return returnIssue(setupFailure, baseCommit);
   // 作業役を起動する前に、ベースのコミットで check を動かす。落ちたら作業役を起動せず、環境の失敗ではなく人に回す
@@ -2030,6 +2078,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
       traceFile: join(runDir, traceName),
       // 作業役がバックグラウンドに残したサーバーなどを止める（decisions.md「M5 #185」）
       cleanupDir: worktree,
+      sandbox: sandbox.wrapper("worker", workDir),
     });
     reportSweep(output, attempt, "作業役", result.record.leftoverProcesses);
     budget.add(result.output?.costUsd ?? null);
@@ -2188,10 +2237,13 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
       e2eTestChanges: e2eJudged ? "allow" : "fail",
       e2eTurn: context.e2eTurn,
       reproduction,
+      sandbox,
       // PoC の試作と新規アプリの骨組みは、ランナーが組んだ設定で動かす（decisions.md「#344」「#346」）
       ...(poc === null && scaffold === null ? {} : { config }),
     });
     const gateSummary = summarizeGate(gateDir, gate);
+    // サンドボックスの記録を、PR の本文と人に回すときに読めるよう、ゲートのたびに書き直す（#348）
+    if (sandbox.status !== "off") log.update({ sandbox: sandbox.record() });
     if (gate.e2eRetry !== null) {
       // 同じコミットで E2E だけをやり直した（decisions.md「M4 #149」）
       output.stdout(
@@ -2294,6 +2346,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
           writeInvestigationFiles(investigation.dir, investigation.collected);
         }
         evaluation = await evaluate({
+          sandbox: sandbox.wrapper("evaluator", workDir),
           issue,
           sections,
           incident: context.incident,
@@ -2319,6 +2372,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
           budget: formatBudgetSection(evaluatorBudget, evaluatorLimits),
           ...(pluginDirs === undefined ? {} : { pluginDirs }),
         });
+        if (sandbox.status !== "off") log.update({ sandbox: sandbox.record() });
         reportSweep(output, attempt, "評価役", evaluation.leftoverProcesses);
         budget.add(evaluation.costUsd);
         reports = [...reports, ...evaluation.reports];
@@ -2594,6 +2648,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
             env,
             output,
             e2eTurn: context.e2eTurn,
+            sandbox,
           });
           if (!updated.ok) return handOff(updated.reason);
           // 記録し直した後の ①② は再現テストを動かさないので、確かめた結果を PR の本文に残すため引き継ぐ
@@ -2702,6 +2757,7 @@ type RecordIntendedOptions = {
   readonly env: NodeJS.ProcessEnv;
   readonly output: Output;
   readonly e2eTurn: E2eTurn | undefined;
+  readonly sandbox: SandboxSession;
 };
 
 /**
@@ -2773,6 +2829,7 @@ async function recordIntendedChanges(
     recordedBaseline: recorded,
     judgedE2eTests: options.judgedE2eTests,
     e2eTurn: options.e2eTurn,
+    sandbox: options.sandbox,
   });
   if (!gate.ok) {
     return {
@@ -2855,6 +2912,13 @@ export function judgePassed(input: {
       input.config.modes.testQuality === "enforce" && input.testQuality?.status === "unverified"
         ? (input.testQuality.reason ?? "確かめられませんでした")
         : null,
+    // enforce のサンドボックスの外で動かしたコマンドがあれば人に回す（#348）
+    sandboxOutside:
+      summary.sandbox?.mode === "enforce" && summary.sandbox.status === "active"
+        ? summary.sandbox.commands
+            .filter((c) => c.status === "outside")
+            .map((c) => `${c.stage}: ${c.command}（${c.reason ?? "理由の記録なし"}）`)
+        : [],
     modes: input.config.modes,
     profile: input.config.profile,
     // 障害の重大度とセキュリティの事案（M6 #199）。取り込んだときのラベルで決める
@@ -2966,6 +3030,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     staging: log.record.staging ?? null,
     baseCheck: log.record.baseCheck ?? null,
     testQuality: context.testQuality,
+    sandbox: log.record.sandbox ?? null,
   });
   writeFileSync(join(runDir, PR_BODY_FILE), body);
 

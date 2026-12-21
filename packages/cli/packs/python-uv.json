@@ -275,5 +275,16 @@
         }
       ]
     }
+  },
+  "sandbox": {
+    "lockFiles": ["uv.lock"],
+    "registries": ["pypi.org", "files.pythonhosted.org"],
+    "sources": [
+      {
+        "url": "https://docs.astral.sh/uv/concepts/indexes/",
+        "title": "uv: Package indexes（既定は PyPI。Simple API は pypi.org、ファイルは files.pythonhosted.org）",
+        "retrievedAt": "2026-12-21"
+      }
+    ]
   }
 }

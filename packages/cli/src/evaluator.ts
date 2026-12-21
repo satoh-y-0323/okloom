@@ -27,6 +27,7 @@
  * 不合格（decisions.md「M4 #88」）。ファイルごとの種類と足した行・消した行の数は、ランナーが差分から数えた事実として、
  * 完了条件の判定の手順にも書く（decisions.md「M4 #136」）。
  */
+
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -51,6 +52,7 @@ import {
   REPORT_INSTRUCTIONS,
   REPORTS_SCHEMA,
 } from "./problem-report.ts";
+import type { CommandWrapper } from "./sandbox.ts";
 import type { Trace } from "./trace.ts";
 
 /** 評価役のエージェント定義（plugin/agents/evaluator.md） */
@@ -306,6 +308,8 @@ export type EvaluationResult = {
 };
 
 export type EvaluateOptions = {
+  /** 評価役の起動を包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。省略時は包まない */
+  readonly sandbox?: CommandWrapper | null;
   readonly issue: { readonly number: number; readonly title: string; readonly url: string };
   readonly sections: IssueSections;
   /**
@@ -1007,6 +1011,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     ),
     // 評価役がテストなどで起動して残したプロセスも止める（decisions.md「M5 #185」）
     cleanupDir: worktreeDir,
+    sandbox: options.sandbox ?? null,
     recordFile: join(outDir, EVALUATOR_RECORD_FILE),
     traceFile: join(outDir, EVALUATOR_TRACE_FILE),
   });

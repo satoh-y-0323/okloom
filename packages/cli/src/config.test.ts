@@ -71,6 +71,7 @@ test("最小の設定に既定値を埋める", () => {
       stopHook: "enforce",
       preToolUseHook: "enforce",
       testQuality: "observe",
+      sandbox: "off",
     },
     effort: { worker: null, evaluator: null },
     secrets: { paths: DEFAULT_SECRET_PATHS, allow: DEFAULT_SECRET_ALLOW },
@@ -82,6 +83,7 @@ test("最小の設定に既定値を埋める", () => {
     perf: null,
     staging: null,
     poc: { adrDir: "docs/adr" },
+    sandbox: { allow: [], deny: [], allowWrite: [], outside: [] },
     testQuality: {
       timeoutMs: 600_000,
       maxCcnIncrease: 5,
@@ -129,7 +131,54 @@ test("検証の段と hook のモード（modes）を読む。書かなかった
     stopHook: "enforce",
     preToolUseHook: "observe",
     testQuality: "observe",
+    sandbox: "off",
   });
+});
+
+test("作業役のサンドボックス（sandbox）を読む。広すぎる接続先・知らない段・知らない項目は示す（#348）", () => {
+  const result = validateConfig({
+    ...minimal,
+    modes: { sandbox: "enforce" },
+    sandbox: {
+      allow: ["registry.example.com", "*.cdn.example.com", "api.example.com:8443"],
+      deny: ["bad.example.com"],
+      allowWrite: ["~/.cache/tool", "build/"],
+      outside: ["e2e"],
+    },
+  });
+  assert.ok(result.ok);
+  assert.equal(result.config.modes.sandbox, "enforce");
+  assert.deepEqual(result.config.sandbox, {
+    allow: ["registry.example.com", "*.cdn.example.com", "api.example.com:8443"],
+    deny: ["bad.example.com"],
+    allowWrite: ["~/.cache/tool", "build/"],
+    outside: ["e2e"],
+  });
+  const broken = validateConfig({
+    ...minimal,
+    sandbox: { allow: ["*", "*.com", "https://x.example.com"], outside: ["worker"], extra: 1 },
+  });
+  assert.ok(!broken.ok);
+  assert.ok(
+    broken.problems.some((p) => p.startsWith("sandbox.allow[0]:")),
+    broken.problems.join("\n"),
+  );
+  assert.ok(
+    broken.problems.some((p) => p.startsWith("sandbox.allow[1]:")),
+    broken.problems.join("\n"),
+  );
+  assert.ok(
+    broken.problems.some((p) => p.startsWith("sandbox.allow[2]:")),
+    broken.problems.join("\n"),
+  );
+  assert.ok(
+    broken.problems.some((p) => p.startsWith("sandbox.outside[0]:")),
+    broken.problems.join("\n"),
+  );
+  assert.ok(
+    broken.problems.some((p) => p.includes("sandbox.extra")),
+    broken.problems.join("\n"),
+  );
 });
 
 test("modes の不正な値と知らない項目は示す", () => {
