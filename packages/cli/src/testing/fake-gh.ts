@@ -73,12 +73,13 @@
  * （自動マージの途中の失敗の試験）。
  *
  * origin は手元の bare リポジトリ（パス）であること。状態の読み書きは、同時に動く複数のランナーから
- * 呼ばれても壊れないよう、状態の隣の <状態>.lock で 1 つずつにする。
+ * 呼ばれても壊れないよう、状態の隣の <状態>.lock で 1 つずつにする（state-lock.ts）。
  *
  * npm の依存を持たず、ビルドもしない。公開する tarball には入れない。
  */
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { withStateLock } from "./state-lock.ts";
 
 /** Issue の書き手。文字列ならその名前の人（User） */
 export type FakeGhActor = string | { readonly login: string | null; readonly type: string };
@@ -370,35 +371,12 @@ function mergedTree(base: string, head: string): string | null {
   return result.status === 0 ? (result.stdout.split("\n")[0] ?? null) : null;
 }
 
-/** 状態の読み書きを 1 つずつにする（同時に動くランナーのため） */
-function withStateLock(statePath: string, body: () => void): void {
-  const lock = `${statePath}.lock`;
-  const started = Date.now();
-  for (;;) {
-    try {
-      mkdirSync(lock);
-      break;
-    } catch {
-      if (Date.now() - started > 30_000) fail(`状態の印が消えません: ${lock}`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-    }
-  }
-  // 失敗の終了（process.exit）は finally を通らないので、終わるときに必ず印を消す
-  const release = (): void => rmSync(lock, { recursive: true, force: true });
-  process.on("exit", release);
-  try {
-    body();
-  } finally {
-    release();
-  }
-}
-
 function main(): void {
   const statePath = process.env.OKLOOM_FAKE_GH_STATE;
   if (!statePath) {
     fail("OKLOOM_FAKE_GH_STATE に状態のパスを指定してください");
   }
-  withStateLock(statePath, () => handle(statePath));
+  withStateLock(`${statePath}.lock`, () => handle(statePath), fail);
 }
 
 function actorJson(actor: FakeGhActor | null): unknown {

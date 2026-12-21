@@ -40,7 +40,13 @@ import type { Output } from "./cli.ts";
 import { type Forge, ForgeError, type PullRequestActivity } from "./forge.ts";
 import { nameStatusList } from "./gate.ts";
 import { createInvestigationRedactor } from "./investigation.ts";
-import { currentHost, currentProcessMark, judgeLiveness, parseProcessMark } from "./liveness.ts";
+import {
+  currentHost,
+  currentProcessMark,
+  judgeLiveness,
+  type Liveness,
+  parseProcessMark,
+} from "./liveness.ts";
 import { isLocalPullRequestUrl } from "./local-forge.ts";
 import { openForge } from "./open-forge.ts";
 import { withRealPath } from "./real-path.ts";
@@ -286,15 +292,25 @@ function withLock<T>(lockPath: string, fn: () => T, waitMs: number = LOCK_WAIT_M
     try {
       fd = openSync(lockPath, "wx");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      let text: string;
+      // Windows では、消している途中のファイルを作ろうとすると EPERM になる（merge.ts・remote-lock.ts と同じ。#286）
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST" && code !== "EPERM") throw error;
+      let text: string | null = null;
+      let readCode = "";
       try {
         text = readFileSync(lockPath, "utf8");
-      } catch {
-        // 持ち主が消したので、もう一度取りにいく
-        continue;
+      } catch (readError) {
+        // 持ち主が消したので、もう一度取りにいく。消している途中（EPERM）なら、消え終わるのを待つ
+        readCode = (readError as NodeJS.ErrnoException).code ?? "";
+        if (readCode === "ENOENT") continue;
       }
-      const holder = judgeLiveness(parseProcessMark(text), currentHost());
+      const holder: Liveness =
+        text === null
+          ? {
+              state: "unknown",
+              reason: `ロックのファイルを作れず（${code}）、読めません（${readCode}）。Windows では消している途中のことがあります`,
+            }
+          : judgeLiveness(parseProcessMark(text), currentHost());
       if (holder.state === "stopped") {
         try {
           // 消す直前にもう一度読み、見分けたのと同じロックのときだけ消す（ほかの待ち手が取り直したロックを消さない）
