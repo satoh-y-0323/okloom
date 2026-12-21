@@ -2294,6 +2294,16 @@ PR #376 の CI の `check (windows-latest, Node 26.x)` で同じテストが落�
 | 元の HTML の置き場所（原則に沿って親の Claude が 2026-12-22 に推奨のとおり決め、satoh-y-0323 に報告しました） | 画像の隣の `docs/architecture.html` に置く。図を変えるときは HTML を直して画像に書き出し直す | 画像だけでは差分が読めず、次の描き直しでまた一から作ることになる。HTML なら変更を PR の差分で読める |
 | 描いた時点 | 2026-12-22。#343〜#348・#350 はできたので実線。破線は #349（ダッシュボード）と、#348 の続きの #372・#373 | 描き直しの間に #343〜#350 の多くができたため |
 
+## 2026-12-22（v0.2.0 の公開の workflow が、サンドボックスの E2E で落ちた）
+
+タグ `v0.2.0` の push で動いた `.github/workflows/release.yml` の check（ubuntu-latest、Node 26.x）が、`run-sandbox.e2e.test.ts` で落ちた。サンドボックスが `unavailable`（`@anthropic-ai/sandbox-runtime` が入っていない）で、CI（`CI` の環境変数がある）では飛ばさずに `active` を求めるため。公開のジョブは動かず、npm には何も出ていない。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 原因 | #348 で、CI（`ci.yml`）の check にだけサンドボックスの準備（bubblewrap・socat・ripgrep・AppArmor の制限を外す・srt を `--no-save` で入れる）を足し、公開の workflow の check には足さなかった。上限も、#317 で CI だけ 45 分に延ばし、公開の workflow は 15 分のままだった | 公開の workflow の check は「CI と同じ組み合わせ」とコメントにあるだけで、手順が同じかを確かめるものがなかった |
+| 直し方（原則に沿って親の Claude が 2026-12-22 に推奨のとおり決め、satoh-y-0323 に報告しました） | 公開の workflow の check の手順（steps）と上限を、CI の check と同じにした。`scripts/workflows.test.ts` が、2 つの check の手順・OS と Node の組み合わせ・上限が同じかを確かめる | CI で通る条件と公開の条件を同じにする。次に CI の check を変えたとき、公開の workflow を直し忘れると `npm run check` が落ちる。workflow を呼び出し可能な形（`workflow_call`）にまとめる案は、CI の check のジョブの形（変えたパスでジョブを選ぶ前の段）まで変えることになるので取らなかった |
+| 確かめ方 | 前の `release.yml` で `workflows.test.ts` を動かすと、手順と上限の 2 件が落ちる。直した後は通る | 落ちる形で確かめてから直す |
+
 ## 未決（次に決めること）
 
 - 準備完了でないプロジェクトを `okloom run` で止めるか（M3 #95 で、#96 の通し試験の後に見直すとした。#96 では準備完了にしてから `okloom run` を動かしたので、判断の材料は出なかった）
