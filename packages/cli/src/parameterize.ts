@@ -148,9 +148,14 @@ export function lexTokens(text: string, shape: TestShape): Token[] {
 /**
  * テストを切り出す。宣言はパックの pattern で見つけ、本文は宣言の行から、宣言より深く字下げした行（空の行は飛ばす）が
  * 続くあいだとする。続かなくなった最初の行は、block が closing-line で深い行が 1 行以上あれば閉じの行として含める。
- * 深い行がない（1 行で書いた）テストは比べない
+ * 深い行がない（1 行で書いた）テストは、oneLine が true のときだけ宣言の行だけを本文として返す（同じ形の比べ方には使わない）
  */
-export function shapeTests(text: string, pattern: string, shape: TestShape): ShapedTest[] {
+export function shapeTests(
+  text: string,
+  pattern: string,
+  shape: TestShape,
+  options: { readonly oneLine?: boolean } = {},
+): ShapedTest[] {
   const normalized = text.replaceAll("\r\n", "\n");
   const lines = normalized.split("\n");
   const lineStarts: number[] = [];
@@ -195,9 +200,13 @@ export function shapeTests(text: string, pattern: string, shape: TestShape): Sha
       if (indentOf(current) > declIndent) lastDeep = j;
       else break;
     }
-    if (lastDeep === line) continue;
+    if (lastDeep === line && options.oneLine !== true) continue;
     // 閉じの行が次のテストの宣言なら、閉じの行のない形（字下げした続きの行だけ）として含めない
-    const closing = shape.block === "closing-line" && j < lines.length && !declarationLines.has(j);
+    const closing =
+      lastDeep !== line &&
+      shape.block === "closing-line" &&
+      j < lines.length &&
+      !declarationLines.has(j);
     const endLine = closing ? j : lastDeep;
     const bodyEnd = (lineStarts[endLine] as number) + (lines[endLine] as string).length;
     const declLineEnd = (lineStarts[line] as number) + declLine.length;
@@ -243,10 +252,7 @@ export function sameShapeGroups(
   min: number,
   parameterize: string,
 ): { groups: SameShapeGroup[]; duplicates: DuplicateGroup[] } {
-  const isWorker = (t: ShapedTest): boolean => {
-    for (let line = t.line; line <= t.endLine; line++) if (added.has(line)) return true;
-    return false;
-  };
+  const isWorker = (t: ShapedTest): boolean => touchesAdded(t, added);
   const byShape = new Map<string, ShapedTest[]>();
   for (const t of tests) {
     const list = byShape.get(t.shape) ?? [];
@@ -286,6 +292,15 @@ export function sameShapeGroups(
     }
   }
   return { groups, duplicates };
+}
+
+/** テストの本文（宣言の行から本文の最後の行まで）が、作業役の足した行に重なるか */
+export function touchesAdded(
+  t: Pick<ShapedTest, "line" | "endLine">,
+  added: ReadonlySet<number>,
+): boolean {
+  for (let line = t.line; line <= t.endLine; line++) if (added.has(line)) return true;
+  return false;
 }
 
 export type ParameterizeInput = {
