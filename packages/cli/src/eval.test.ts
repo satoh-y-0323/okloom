@@ -429,13 +429,16 @@ test("テストの品質の段を動かした実行だけを、テストの数�
       // ミューテーションを動かせた実行（何も見つけないテストを見分けたもの・見分けられなかったもの）
       { testQuality: { ...quality(0, null, 0), mutantsSurvived: 4, uselessTests: 2 } },
       { testQuality: { ...quality(0, null, 0), mutantsSurvived: 1, uselessTests: null } },
+      // パラメータ化を確かめた実行（確かめなかったものは null）
+      { testQuality: { ...quality(0, null, 0), sameShapeGroups: 2 } },
+      { testQuality: { ...quality(0, null, 0), sameShapeGroups: null } },
       { testQuality: null },
       {},
     ]),
     {
-      runs: 5,
+      runs: 7,
       testsAdded: 3,
-      testsRemoved: 5,
+      testsRemoved: 7,
       complexityMeasured: 2,
       complexityDelta: 15,
       violations: 1,
@@ -443,6 +446,8 @@ test("テストの品質の段を動かした実行だけを、テストの数�
       mutantsSurvived: 5,
       uselessMeasured: 1,
       uselessTests: 2,
+      parameterizeMeasured: 1,
+      sameShapeGroups: 2,
     },
   );
 });

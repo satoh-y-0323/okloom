@@ -2,7 +2,7 @@
  * テストの品質の硬いルール（docs/decisions.md「#347」、docs/architecture.md 8 章）。
  *
  * 検証ゲートの ①② に合格した後、評価役の前に、作業役の差分（ベースのコミットから HEAD まで）にだけ効かせて決定論で測る。
- * いまある観点は次の 3 つ（パラメータ化・紐づかないテストは後の PR で足す）。
+ * いまある観点は次の 4 つ（紐づかないテストは後の PR で足す）。
  *
  * - テストの数：変わったテストのファイル（設定の tests と e2e.tests の中）で、テストの宣言（TypeScript・JavaScript は
  *   `test(`・`it(`、Python は `def test_`）をベースと HEAD で数えた差。道具を使わず Okloom が数える。合否には使わず、
@@ -14,6 +14,9 @@
  * - ミューテーション：変わったコードのファイル（テストを除く）に、スタックパックの kind が mutation の道具で変異を作り、
  *   作業役が足した行の変異のうちテストが見つけないもの（生き残り）と、作業役のテストのうち何も見つけないもの（削除か
  *   統合の候補）を示す。合否には使わない（作業役に差し戻さない）。処理は mutation.ts
+ * - パラメータ化：作業役が足した・変えたテストのファイルで、定数だけが違う同じ形のテストと、定数まで同じテストを、
+ *   スタックパックの testDeclarations の字句の知識（shape）で決定論で見つけて示す。本文の切り出しは字下げによる近似なので、
+ *   候補として示すだけで合否には使わない。処理は parameterize.ts
  *
  * 結果は passed（閾値の中）・failed（複雑さが閾値を超えた）・unverified（道具がない・動かない・時間切れ・ミューテーションで
  * 何も見つけないテストを見分けられないなどで確かめられなかった）。
@@ -38,6 +41,14 @@ import {
   runMutation,
   summarizeMutation,
 } from "./mutation.ts";
+import {
+  emptyParameterize,
+  findSameShapeTests,
+  formatParameterizeLines,
+  type ParameterizeInput,
+  type ParameterizeResult,
+  summarizeParameterize,
+} from "./parameterize.ts";
 import { runQualityTool } from "./quality-tool-run.ts";
 import { loadPacks, qualityToolsFor, type StackPack, testDeclarationFor } from "./stack-pack.ts";
 
@@ -153,6 +164,11 @@ export type TestQualityResult = {
   readonly complexity: ComplexityResult;
   /** ミューテーション（mutation.ts）。設定の testQuality.mutation が false なら status が disabled */
   readonly mutation: MutationResult;
+  /**
+   * パラメータ化の候補（parameterize.ts）。設定の testQuality.parameterize が false なら status が disabled。
+   * この観点を足す前の記録にはない
+   */
+  readonly parameterize?: ParameterizeResult;
 };
 
 /** 数えないファイル（文書・データ・画像など、コードでないもの）の拡張子 */
@@ -432,6 +448,11 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
     complexity: ComplexityResult,
     gitError: string | null = null,
     mutation: MutationResult = emptyMutation("disabled", null),
+    parameterize: ParameterizeResult = emptyParameterize(
+      "disabled",
+      null,
+      settings.minSameShapeTests,
+    ),
   ): TestQualityResult => {
     let status: TestQualityStatus = "passed";
     let reason: string | null = null;
@@ -450,6 +471,12 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
     } else if (tests.unverified.length > 0) {
       status = "unverified";
       reason = `テストの宣言の見分け方がスタックパックになく、テストを数えていないファイルがあります（${tests.unverified.join("、")}）`;
+    } else if (parameterize.status === "failed") {
+      status = "unverified";
+      reason = `パラメータ化：${parameterize.reason ?? parameterize.status}`;
+    } else if (parameterize.unverified.length > 0) {
+      status = "unverified";
+      reason = `同じ形のテストの見分け方（字句）がスタックパックになく、確かめていないテストのファイルがあります（${parameterize.unverified.join("、")}）`;
     } else if (!["measured", "no_files", "disabled"].includes(mutation.status)) {
       status = "unverified";
       reason = `ミューテーション：${mutation.reason ?? mutation.status}`;
@@ -476,6 +503,7 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
       tests,
       complexity,
       mutation,
+      parameterize,
     };
     writeFileSync(join(outDir, TEST_QUALITY_RESULT_FILE), `${JSON.stringify(result, null, 2)}\n`);
     return result;
@@ -682,9 +710,37 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
   };
   const { complexity, gitError } = await measureComplexity();
 
+  // パラメータ化（作業役が足した・変えたテストのファイル。作業役のテストを含む同じ形のまとまりだけを示す）
+  const workerTestFiles = changed
+    .filter(
+      (c) =>
+        c.status !== "D" &&
+        (isTestPath(config, inProject(c.path)) || isE2eTestPath(config, inProject(c.path))),
+    )
+    .map((c) => c.path);
+  const measureParameterize = (): ParameterizeResult => {
+    const min = settings.minSameShapeTests;
+    if (!settings.parameterize) return emptyParameterize("disabled", null, min);
+    if (workerTestFiles.length === 0) return emptyParameterize("no_files", null, min);
+    const diff = git(
+      ["diff", "-U0", "--no-renames", "--no-color", baseRef, headCommit, "--", ...workerTestFiles],
+      worktreeDir,
+    );
+    if (!diff.ok) return emptyParameterize("failed", diff.error, min);
+    const added = parseAddedLines(diff.out);
+    const inputs: ParameterizeInput[] = [];
+    for (const path of workerTestFiles) {
+      const text = show(headCommit, path);
+      if (text === null) return emptyParameterize("failed", `${path} を読めませんでした`, min);
+      inputs.push({ path, text, added: added.get(path) ?? new Set() });
+    }
+    return findSameShapeTests(inputs, packs, min);
+  };
+  const parameterize = measureParameterize();
+
   // ミューテーション（変わったコードのファイルのうちテストでないもの。作業役が足した行にだけ数える）
   if (!settings.mutation) {
-    return finish(tests, complexity, gitError, emptyMutation("disabled", null));
+    return finish(tests, complexity, gitError, emptyMutation("disabled", null), parameterize);
   }
   const mutationFiles = changed
     .filter(
@@ -702,7 +758,13 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
       worktreeDir,
     );
     if (!diff.ok) {
-      return finish(tests, complexity, gitError ?? diff.error, emptyMutation("failed", diff.error));
+      return finish(
+        tests,
+        complexity,
+        gitError ?? diff.error,
+        emptyMutation("failed", diff.error),
+        parameterize,
+      );
     }
     addedLines = parseAddedLines(diff.out);
   }
@@ -711,20 +773,14 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
     project,
     codeFiles: mutationFiles,
     addedLines,
-    workerTestFiles: changed
-      .filter(
-        (c) =>
-          c.status !== "D" &&
-          (isTestPath(config, inProject(c.path)) || isE2eTestPath(config, inProject(c.path))),
-      )
-      .map((c) => c.path),
+    workerTestFiles,
     packs,
     env,
     deadline,
     logDir: join(outDir, "logs"),
     deny: config.production.deny,
   });
-  return finish(tests, complexity, gitError, mutation);
+  return finish(tests, complexity, gitError, mutation, parameterize);
 }
 
 /** 1 行の要約（ログと実行記録の試行の要約に使う） */
@@ -740,7 +796,7 @@ export function summarizeTestQuality(result: TestQualityResult): string {
     result.tests.unverified.length === 0
       ? ""
       : `（数えていないテストのファイル ${result.tests.unverified.length} 個）`;
-  return `テスト +${result.tests.added} / -${result.tests.removed}${unverified}、${complexity}、${summarizeMutation(result.mutation)}`;
+  return `テスト +${result.tests.added} / -${result.tests.removed}${unverified}、${complexity}、${summarizeMutation(result.mutation)}${result.parameterize === undefined ? "" : `、${summarizeParameterize(result.parameterize)}`}`;
 }
 
 /** 作業役に返す理由（enforce で閾値を超えたとき） */
@@ -813,6 +869,10 @@ export function formatTestQualitySection(result: TestQualityResult): string {
   // 表の直後に箇条書きを続けると表の行として読まれるので、空の行を挟む
   if (lines.at(-1)?.startsWith("|") === true) lines.push("");
   lines.push(...formatMutationLines(result.mutation));
+  if (result.parameterize !== undefined) {
+    if (lines.at(-1) === "") lines.pop();
+    lines.push(...formatParameterizeLines(result.parameterize));
+  }
   return lines.join("\n");
 }
 
@@ -907,5 +967,9 @@ export function testQualityAttemptSummary(dir: string, result: TestQualityResult
       result.mutation.status === "measured" && result.mutation.tests.unverified === null
         ? result.mutation.tests.candidates.length
         : null,
+    sameShapeGroups:
+      result.parameterize?.status === "measured" ? result.parameterize.groups.length : null,
+    duplicateTests:
+      result.parameterize?.status === "measured" ? result.parameterize.duplicates.length : null,
   };
 }

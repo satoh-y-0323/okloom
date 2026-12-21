@@ -7,6 +7,9 @@
  * （npm ci・uv sync）をした写しにかけ、何も見つけないテストが候補に出ること（Stryker）・テストのない関数の変異が
  * 生き残りに出ること・見つけたテストを出さない道具では候補を出さずに未確認になること（mutmut）を確かめる。
  *
+ * パラメータ化（道具を使わない）も同じ写しにかけ、定数だけが違うテストを足すと候補に出て、形の違うテストでは出ないことを
+ * 確かめる（同梱のスタックパックの字句の知識が、本物のサンプルのテストのファイルで効くか）。
+ *
  * lizard は uvx、Stryker は npx、mutmut は uv で取ってきて動かすので、uv・npm とネットが要る。そのため環境変数 OKLOOM_TEST_QUALITY_SAMPLES にサンプルの
  * 名前（カンマ区切り）があるときだけ動かす。CI ではサンプルのジョブ（ci.yml）で動かす。
  *
@@ -65,6 +68,17 @@ const SAMPLES = {
       ].join("\n"),
     testCase: (name: string) =>
       `\ntest("${name} を確かめる", () => {\n  assert.equal(1, 1);\n});\n`,
+    /** 定数だけが違うテスト（same が true）か、形の違うテスト */
+    shapedCases: (same: boolean) =>
+      [1, 2, 3]
+        .map((n) =>
+          same || n === 1
+            ? `\ntest("count ${n}", () => {\n  const notes = Array.from({ length: ${n} }, () => "x");\n  assert.equal(notes.length, ${n});\n});\n`
+            : n === 2
+              ? `\ntest("empty", () => {\n  assert.deepEqual([], []);\n});\n`
+              : `\ntest("text", () => {\n  const text = "a".repeat(3);\n  assert.equal(text, "aaa");\n  assert.ok(text.startsWith("a"));\n});\n`,
+        )
+        .join(""),
   },
   "cli-py": {
     code: "src/csvsum/aggregate.py",
@@ -79,6 +93,17 @@ const SAMPLES = {
         "",
       ].join("\n"),
     testCase: (name: string) => `\n\ndef test_${name}() -> None:\n    assert 1 == 1\n`,
+    /** 定数だけが違うテスト（same が true）か、形の違うテスト */
+    shapedCases: (same: boolean) =>
+      [1, 2, 3]
+        .map((n) =>
+          same || n === 1
+            ? `\n\ndef test_count_${n}() -> None:\n    values = [${n}] * ${n}\n    assert sum(values) == ${n * n}\n`
+            : n === 2
+              ? `\n\ndef test_empty() -> None:\n    assert [] == []\n`
+              : `\n\ndef test_text() -> None:\n    text = "a" * 3\n    assert text == "aaa"\n    assert text.startswith("a")\n`,
+        )
+        .join(""),
   },
 } as const;
 
@@ -132,6 +157,47 @@ for (const sample of ["api-ts", "cli-py"] as const) {
         env: realEnv,
       });
     }
+
+    /** テストのファイルに cases を足したコミットを作り、パラメータ化まで測る（道具を使わない観点なので setup は要らない） */
+    async function shaped(name: string, cases: string) {
+      const dir = copySample(sample, name);
+      const baseRef = git(["rev-parse", "HEAD"], dir).trim();
+      appendFileSync(join(dir, s.test), cases);
+      git(["add", "-A"], dir);
+      git(["commit", "--quiet", "-m", name], dir);
+      const headCommit = git(["rev-parse", "HEAD"], dir).trim();
+      return runTestQuality({
+        worktreeDir: dir,
+        baseRef,
+        headCommit,
+        projectDir: ".",
+        config: complexityOnly,
+        outDir: join(workDir, `${name}-out`),
+        env: realEnv,
+      });
+    }
+
+    test("定数だけが違うテストを 3 つ足した変更は、パラメータ化の候補に出る（合否は変えない）", async () => {
+      const result = await shaped(`${sample.replace("-", "_")}_same_shape`, s.shapedCases(true));
+      const p = result.parameterize;
+      assert.equal(p?.status, "measured", JSON.stringify(p, null, 2));
+      assert.deepEqual(p?.unverified, []);
+      assert.equal(p?.groups.length, 1, JSON.stringify(p, null, 2));
+      assert.deepEqual(
+        p?.groups[0]?.tests.map((t) => t.worker),
+        [true, true, true],
+      );
+      assert.equal(result.status, "passed", JSON.stringify(result, null, 2));
+    });
+
+    test("形の違うテストを 3 つ足した変更は、パラメータ化の候補に出ない", async () => {
+      const result = await shaped(`${sample.replace("-", "_")}_other_shape`, s.shapedCases(false));
+      const p = result.parameterize;
+      assert.equal(p?.status, "measured", JSON.stringify(p, null, 2));
+      assert.deepEqual(p?.groups, [], JSON.stringify(p, null, 2));
+      assert.deepEqual(p?.duplicates, [], JSON.stringify(p, null, 2));
+      assert.equal(result.status, "passed", JSON.stringify(result, null, 2));
+    });
 
     /** 写しで setup を動かしてから、files を足したコミットを作り、ミューテーションまで測る */
     async function mutate(name: string, files: Readonly<Record<string, string>>) {
