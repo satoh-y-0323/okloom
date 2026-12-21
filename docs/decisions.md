@@ -1638,7 +1638,7 @@ PR #285 の CI の 1 回目（`check (windows-latest, Node 26.x)`）で、`merge
 | 残す場所 | `run.json` の `merge.rounds[].error`（outcome が `error` の巡だけ文字列、ほかの巡と足す前の記録は null）に、失敗した操作と元のエラーの文を 4000 文字まで（前後を残して切り詰める）残す。同じ文を PR のコメントと標準エラー（`okloom: 自動マージの途中で失敗しました: …`）にも出す。git の失敗の文に終了コードを足す（gh はもとから載せている）。`okloom failures` は原因 `merge.error` の詳しい文に添える | 実行記録を正本にする（作業の状態は外部の正本に置く）。後から数えられる |
 | テストの失敗の文 | `merge.e2e.test.ts` の `describeMerge` が、`merge`（`error` を含む）・PR のコメント・CLI の出力と偽の gh・claude の呼び出し（`detail`）を載せる。同時に動く 2 つの実行のテストはこれを使う | 次に落ちたとき、失敗の文だけで操作と元のエラーが分かる |
 | 確かめ方 | 偽の gh に、引数が決まった並びで始まる次の呼び出しを決まったエラー出力と終了コードで 1 回だけ失敗させる `failOnce` を足し、`gh pr merge` を失敗させた E2E で、`run.json` の `error`・PR のコメント・標準エラー・`describeMerge` に、コマンド・終了コード・エラー出力が出ることを確かめる。`records.test.ts`（読み取りと足す前の記録）、`failure-causes.test.ts`（詳しい文に添える） | 完了条件 |
-| 原因 | まだ決められない。round 1 に CI の判定が残っているので、失敗は push と CI の判定の後（CI 待ちの間の `gh pr view`・`git ls-remote`・Issue の読み直し、または `gh pr merge`。偽の gh の `pr merge` は origin の bare リポジトリのベースブランチを進める）。手元の Windows で同じテストを 15 回続けて動かしても再現しなかった | 記録がないので仮説を選べない。次に落ちたときは `rounds[].error` と失敗の文で決める。上限を延ばす・やり直すはしない（M7 #242）。Issue は `Refs #286` で開けておく |
+| 原因 | まだ決められない。round 1 に CI の判定が残っているので、失敗は push と CI の判定の後（CI 待ちの間の `gh pr view`・`git ls-remote`・Issue の読み直し、または `gh pr merge`。偽の gh の `pr merge` は origin の bare リポジトリのベースブランチを進める）。手元の Windows で同じテストを 15 回続けて動かしても再現しなかった | 記録がないので仮説を選べない。次に落ちたときは `rounds[].error` と失敗の文で決める。上限を延ばす・やり直すはしない（M7 #242）。Issue は `Refs #286` で開けておく（2026-12-21 に記録から決めた。下の「#286 の続き」） |
 
 ## 2026-12-18（M7 #287 eval.e2e が Windows で結果を出さずに落ちる）
 
@@ -2254,6 +2254,17 @@ macOS（Apple Git 2.54）で、E2E の準備の `git clone --quiet --bare <seed>
 | テストの環境 | `scripts/test-env.ts` で、git の設定 `gc.auto=0` と `maintenance.auto=false` を環境変数（`GIT_CONFIG_COUNT` と `GIT_CONFIG_KEY_<n>`・`GIT_CONFIG_VALUE_<n>`）で渡す。元からある `GIT_CONFIG_COUNT` の分は残して後ろに足し、同じ設定がすでにあれば足さない | 1 か所で、テストのファイルから、ビルドした CLI・偽の gh と偽の claude・それらが動かす git まで受け継がれる。時間で待たず、整理そのものが動かない状態にする（M7 #242）。`maintenance.auto` は commit・fetch・merge などの後の `git maintenance run --auto` を止め、`gc.auto` は `git maintenance` を通らずに `git gc --auto` を呼ぶ道でも整理を止める。元の分を残すのは、作業役の封じた環境（M6 #218 の `sealedEnv`）の push 先の設定を、Okloom 自身を `okloom run` で処理したときに消さないため。`GIT_CONFIG_*` はランナーの内部の環境変数（#337）ではないので消さない |
 | 取らなかった案：テストごとに `git init` の後で `git config` を書く・clone に `--no-local` を付ける | 取らない | 同じ形はテストに 27 ファイルあり、書き足す場所が多く、新しいテストで漏れる |
 | Okloom 本体 | 手元のパスから clone するのは `okloom pack add`・`update`・`okloom compare --pack` の `fetchPack`（`pack.ts`）だけで、`--no-local` を付けて git の転送の仕組みで取る。worktree の作成・fetch・push は git のオブジェクトの読み取りを通すので、整理と重なっても落ちない | パックのリポジトリは利用者のもので、そこでの整理は Okloom が止められない。転送の仕組みはファイルを写さず、取った側にはパックが届く。手元のパスのときだけ少し遅くなるが、パックは小さい。URL のリポジトリには効き目がない |
+
+## 2026-12-21（#286 の続き：偽の gh が、放した後のロックを終わるときにもう一度消していた）
+
+PR #376 の CI の `check (windows-latest, Node 26.x)` で同じテストが落ち、2026-12-18 に足した `merge.rounds[].error` に失敗の中身が残った。失敗したのは偽の gh の `gh pr view <PR> --json …`（終了コード 1）で、元のエラーは偽の gh の `withStateLock` の `release` が `process.on("exit")` から呼んだ `rmSync` の `EPERM, Permission denied: '…\gh-state.json.lock'`。直し方は、親の Claude が Issue を任せるときに示した方向（決めた回数だけ消し直す・exit のときに二重に消さない・失敗を終了コードにしない）のとおり。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 原因 | 偽の gh（と偽の glab）は、状態のファイルの読み書きを 1 つずつにするロックのディレクトリ（`<状態>.lock`）を、本体の後の `finally` で消し、終わるとき（`process.on("exit")`）にもう一度消していた。2 つの okloom run が同時に偽の gh を呼ぶと、1 回目に消してから終わるまでのあいだに、ほかの偽の gh が同じ名前でロックを取る。2 回目はそのほかのプロセスのロックを消しにいき、Windows では `EPERM` で拒まれて例外のまま終了コード 1 で終わった（`gh pr view` の失敗として自動マージが人に回った）。拒まれない OS では、ほかのプロセスのロックを黙って消し、状態の読み書きの排他が崩れていた | 元のエラーのスタックが exit の聞き手（`process.emit`）からの `release` を指す。古い作りで「放した後にほかのプロセスがロックを取ってから終わる」を動かすと、ほかのプロセスのロックが消えることを手元で確かめた。テストの偽物の不具合で、Okloom 本体ではない |
+| 直し方 | ロックを `packages/cli/src/testing/state-lock.ts` の 1 か所にまとめ、偽の gh と偽の glab が使う。放すのは 1 回だけ（放したら exit の聞き手を外す。exit で放すのは本体の中の `process.exit` で終わるときだけ）。消すのが一時的に拒まれたら（`EPERM`・`EBUSY`・`EACCES`・`ENOTEMPTY`）、消えるまで決めた回数（20 回）だけ消し直す。それでも消せなければ例外にせず、エラー出力に名前を書いて本体の終了コードのまま終わる | 二重に消さないのが原因の直し。消し直しは、ウイルス対策の検査などで自分のロックを一時的に消せないときのため。回数で区切り、時間では決めない（M7 #242）。残ったロックは、ほかの偽の gh が待ちの上限で「状態の印が消えません」と名前を挙げて止まるので、黙って隠れない |
+| 確かめ方 | `state-lock.test.ts`：放した後にほかのプロセスが取ったロックを、終わるときに消さない（子のプロセスで、古い作りでは消える）・本体の中の `process.exit` でもロックを放して本体の終了コードで終わる・放すと exit の聞き手が外れる・消すのが 1 回 `EPERM` で拒まれても消し直して放す・拒まれ続けても例外にせず上限の回数で諦める・そのとき子のプロセスは本体の終了コードで終わりエラー出力に名前を残す | 完了条件。拒まれる場面は、ロックの操作を差し替えて模す |
+| Okloom 本体の手元のロック | 同じ作り（放した後にもう一度消す・exit で消す）はない。自動マージの順番（`merge.ts` の `acquireMergeLock`）とお試しモードの印（`remote-lock.ts` の `okloom/locks/`）は、中身が自分の印のときだけ 1 回消し、作るときの `EPERM`（Windows で消している途中）を「取られている」とみなして待つ。監査ログのロック（`audit.ts` の `withLock`）は 1 回だけ消すが、作るときの `EPERM` で待たずに例外を投げていたので、ほかの 2 つと同じく待つようにした（読めないときも、消え終わるのを待ち、上限を過ぎたら作れなかった・読めなかったエラーの名前を添えて止まる）。E2E の準備（`parallel-e2e-fixture.ts`）のポートの代わりのディレクトリは、重なりを見つけるための印で、E2E の順番（`createE2eTurn`）で 1 つずつ動くので変えない | 監査ログは `okloom run` の終わりで書くので、Windows で同じ機械の 2 つの実行が続けて書くと、前の実行が消している途中のファイルに当たりうる |
 
 ## 未決（次に決めること）
 

@@ -40,7 +40,8 @@
  * 状態の隣の <状態>.lock で 1 つずつにする。npm の依存を持たず、ビルドもしない。公開する tarball には入れない。
  */
 import { spawnSync } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { withStateLock } from "./state-lock.ts";
 
 /** 書き手。文字列ならその名前の人 */
 export type FakeGlabUser = string | { readonly username: string; readonly bot?: boolean };
@@ -214,27 +215,6 @@ function mergedTree(base: string, head: string): string | null {
   }
   const result = remoteGit(["merge-tree", "--write-tree", base, head]);
   return result.status === 0 ? (result.stdout.split("\n")[0] ?? null) : null;
-}
-
-function withStateLock(statePath: string, body: () => void): void {
-  const lock = `${statePath}.lock`;
-  const started = Date.now();
-  for (;;) {
-    try {
-      mkdirSync(lock);
-      break;
-    } catch {
-      if (Date.now() - started > 30_000) fail(`状態の印が消えません: ${lock}`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-    }
-  }
-  const release = (): void => rmSync(lock, { recursive: true, force: true });
-  process.on("exit", release);
-  try {
-    body();
-  } finally {
-    release();
-  }
 }
 
 /** 名前ごとのユーザー ID（メンバーの一覧の順。ほかは名前から決める） */
@@ -737,7 +717,7 @@ function handle(statePath: string): void {
 function main(): void {
   const statePath = process.env.OKLOOM_FAKE_GLAB_STATE;
   if (!statePath) fail("OKLOOM_FAKE_GLAB_STATE に状態のパスを指定してください");
-  withStateLock(statePath, () => handle(statePath));
+  withStateLock(`${statePath}.lock`, () => handle(statePath), fail);
 }
 
 main();
