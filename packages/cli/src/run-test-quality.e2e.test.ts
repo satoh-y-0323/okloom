@@ -230,7 +230,7 @@ test("ミューテーション：作業役の変異を通るのに何も見つ�
         tests: ["tests/classify.test.js"],
       }),
       {
-        ...evaluator(true),
+        ...evaluator(true, { "test-quality-mutation/tests/classify.test.js:1": true }),
         expect: {
           agent: "okloom:evaluator",
           promptIncludes: ["何も見つけないテストのファイル", "tests/classify.test.js"],
@@ -295,7 +295,11 @@ test("パラメータ化：作業役が足した同じ形のテストを、近�
         },
       },
       {
-        ...evaluator(true),
+        ...evaluator(true, {
+          "test-quality-mutation/tests/classify.test.js:1": true,
+          "test-quality-mutation/tests/classify.test.js:6": true,
+          "test-quality-mutation/tests/classify.test.js:11": true,
+        }),
         expect: {
           agent: "okloom:evaluator",
           promptIncludes: ["同じ形のテスト 3 個", "近似の候補"],
@@ -342,7 +346,10 @@ test("ミューテーション：enforce で道具が落ちたら確かめられ
         "example:test-quality-mutation-fails",
       ]),
     ],
-    [mutationWorker({ exit: 1, stderr: "initial test run failed" }), evaluator(true)],
+    [
+      mutationWorker({ exit: 1, stderr: "initial test run failed" }),
+      evaluator(true, { "test-quality-mutation-fails/tests/classify.test.js:1": true }),
+    ],
     {},
     "test-quality-mutation-fails",
   );
@@ -376,7 +383,7 @@ test("ミューテーション：道具が worktree を書き換えたまま止�
         dirty: { write: ["src/classify.js"], create: ["stray/left.txt"] },
         hang: true,
       }),
-      evaluator(true),
+      evaluator(true, { "test-quality-mutation-dirty/tests/classify.test.js:1": true }),
     ],
     {},
     "test-quality-mutation-dirty",
@@ -413,4 +420,97 @@ test("ミューテーション：道具が worktree を書き換えたまま止�
   const [pr] = s.state().pullRequests ?? [];
   assert.ok(pr, result.detail);
   assert.match(pr.body, /道具が worktree を書き換えたので HEAD に戻しました/);
+});
+
+test("テストの紐づけ：enforce で評価役が何にも紐づかないと判定したテストがあれば、ID と評価役の理由を添えて作業役にやり直させる（#347 の 4 つ目）", () => {
+  const linksWorker = (tests: string, promptIncludes: readonly string[] = []): FakeRun => ({
+    expect: { agent: "okloom:worker", allowedTools: "Bash,WebFetch,WebSearch", promptIncludes },
+    writeFiles: { "src/value.txt": "ok\n", "tests/value.test.js": tests },
+    commands: [
+      ["git", "add", "-A"],
+      ["git", "commit", "--quiet", "-m", "value とテストを足す"],
+    ],
+    result: "value とテストを足してコミットしました",
+    costUsd: 0.5,
+  });
+  const id = (line: number): string => `test-quality-links/tests/value.test.js:${line}`;
+  const first = 'test("value", () => {\n  read("src/value.txt");\n});\n\ntest("空", () => {});\n';
+  const second = 'test("value", () => {\n  assert.equal(read("src/value.txt"), "ok");\n});\n';
+  const s = scenario(
+    "test-quality-links",
+    [issueOf(96, "value を ok にする（テストの紐づけ）", ["okloom", "example:test-quality-links"])],
+    [
+      linksWorker(first),
+      {
+        ...evaluator(true, { [id(1)]: true, [id(5)]: false }),
+        expect: {
+          agent: "okloom:evaluator",
+          // 評価役には ID と宣言の行だけを渡し、本文は渡さない
+          promptIncludes: [
+            "## 作業役のテスト（紐づけを判定する単位",
+            `"test": "${id(5)}"`,
+            '"declaration": "test(\\"空\\", () => {});"',
+            "紐づかないテストが 1 つでもあれば不合格になり",
+          ],
+        },
+      },
+      // やり直し：紐づかないテストの ID と評価役の理由を受け取る
+      linksWorker(second, [id(5), "何も確かめていない空のテスト"]),
+      evaluator(true, { [id(1)]: true }),
+    ],
+    {},
+    "test-quality-links",
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 0, result.detail);
+  assert.deepEqual(
+    s.calls().map((c) => c.args[c.args.indexOf("--agent") + 1]),
+    ["okloom:worker", "okloom:evaluator", "okloom:worker", "okloom:evaluator"],
+    result.detail,
+  );
+  assert.match(
+    result.stdout,
+    /1 回目：テストの品質（enforce）：.*テストの紐づけ：評価役が判定する作業役のテスト 2 個/,
+    result.detail,
+  );
+  const { runDir, run } = loadRun(result.stdout);
+  assert.equal(run.status, "pr_created");
+  const [firstAttempt, secondAttempt] = run.attempts;
+  assert.ok(firstAttempt && secondAttempt);
+  assert.equal(firstAttempt.outcome, "evaluator_failed");
+  assert.equal(firstAttempt.testQuality?.linkedTests, 1);
+  assert.equal(firstAttempt.testQuality?.unlinkedTests, 1);
+  assert.match(
+    firstAttempt.evaluator?.reason ?? "",
+    new RegExp(`何にも紐づかないテスト: ${id(5)}`),
+  );
+  assert.match(
+    firstAttempt.feedback ?? "",
+    new RegExp(`テスト \`${id(5)}\` は、[^\n]*（評価役の理由：何も確かめていない空のテスト）`),
+  );
+  assert.equal(secondAttempt.outcome, "passed");
+  assert.equal(secondAttempt.testQuality?.linkedTests, 1);
+  assert.equal(secondAttempt.testQuality?.unlinkedTests, 0);
+  const saved = JSON.parse(
+    readFileSync(join(runDir, "test-quality-1", TEST_QUALITY_RESULT_FILE), "utf8"),
+  ) as TestQualityResult;
+  assert.deepEqual(
+    saved.links?.tests.map((t) => t.id),
+    [id(1), id(5)],
+  );
+  const evaluation = JSON.parse(
+    readFileSync(join(runDir, "evaluator-1", "evaluation.json"), "utf8"),
+  ) as { verdict: { testLinks: { test: string; links: unknown[] }[] }; testLinksEnforced: boolean };
+  assert.equal(evaluation.testLinksEnforced, true);
+  assert.deepEqual(
+    evaluation.verdict.testLinks.map((j) => [j.test, j.links.length]),
+    [
+      [id(1), 1],
+      [id(5), 0],
+    ],
+  );
+  const [pr] = s.state().pullRequests ?? [];
+  assert.ok(pr, result.detail);
+  assert.match(pr.body, /\*\*テストの紐づけ\*\*（enforce。紐づかないテストは不合格）/);
+  assert.match(pr.body, new RegExp(`\\| \`${id(1)}\` \\| 完了条件 1 \\|`));
 });

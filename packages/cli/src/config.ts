@@ -255,6 +255,11 @@ export type TestQualitySettings = {
   readonly parameterize: boolean;
   /** 同じ形のテストが同じファイルにこの数以上並んだら、パラメータ化の候補として示す（2 以上） */
   readonly minSameShapeTests: number;
+  /**
+   * 作業役が足した・変えたテストを、評価役に完了条件・リポジトリの決まり・直したバグのどれに紐づくかを判定させるか。
+   * modes.testQuality が enforce なら、紐づかないテストがあれば評価役の判定を不合格にして作業役にやり直させる
+   */
+  readonly links: boolean;
 };
 
 /** テストの品質の硬いルールの既定値（lizard の既定の警告 CCN 15 に合わせる。docs/decisions.md「#347」） */
@@ -266,6 +271,7 @@ export const DEFAULT_TEST_QUALITY: TestQualitySettings = {
   mutation: true,
   parameterize: true,
   minSameShapeTests: 3,
+  links: true,
 };
 
 /** PoC の流れの設定（docs/decisions.md「#344」） */
@@ -699,6 +705,7 @@ const TEST_QUALITY_KEYS = [
   "mutation",
   "parameterize",
   "minSameShapeTests",
+  "links",
 ];
 
 const STAGING_KEYS = [
@@ -1060,6 +1067,11 @@ function testQualityOf(value: unknown, problems: string[]): TestQualitySettings 
     if (typeof n === "number" && Number.isInteger(n) && n >= 2) minSameShapeTests = n;
     else problems.push("testQuality.minSameShapeTests: 2 以上の整数にしてください");
   }
+  let links = DEFAULT_TEST_QUALITY.links;
+  if (value.links !== undefined) {
+    if (typeof value.links === "boolean") links = value.links;
+    else problems.push("testQuality.links: true か false にしてください");
+  }
   return {
     timeoutMs: number("timeoutMs"),
     maxCcnIncrease: number("maxCcnIncrease"),
@@ -1068,6 +1080,7 @@ function testQualityOf(value: unknown, problems: string[]): TestQualitySettings 
     mutation,
     parameterize,
     minSameShapeTests,
+    links,
   };
 }
 
@@ -2131,6 +2144,7 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "testQuality.mutation": "override",
   "testQuality.parameterize": "override",
   "testQuality.minSameShapeTests": "min",
+  "testQuality.links": "override",
 };
 
 /** 重ねた値の出どころ。リストの項目は 1 つずつ、ほかは項目ごとに 1 つ */
