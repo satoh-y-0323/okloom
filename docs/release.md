@@ -6,7 +6,7 @@ Okloom の npm の CLI（パッケージ `okloom`）と Claude Code プラグイ
 
 | 何を | どう出るか |
 |---|---|
-| npm の CLI | `v0.1.0` の形のタグを push すると、`.github/workflows/release.yml` が CI と同じ組み合わせで `npm run check` を通し、`npm run release-check -- --tag <タグ>` で確かめてから、`npm publish --provenance` で公開する。npm の鍵は持たず、Trusted Publishing（GitHub Actions の OIDC）で公開する |
+| npm の CLI | `v0.1.0` の形のタグを push すると、`.github/workflows/release.yml` が CI の check と同じ組み合わせ・手順・上限で `npm run check` を通し（ずれは `scripts/workflows.test.ts` が見つける）、`npm run release-check -- --tag <タグ>` で確かめてから、`npm publish --provenance` で公開する。npm の鍵は持たず、Trusted Publishing（GitHub Actions の OIDC）で公開する |
 | プラグイン | このリポジトリがマーケットプレイスで、利用者は main のプラグインを取り込む。版番号を上げたコミットが main に入った時点で出る。利用者は `claude plugin marketplace update okloom` と `claude plugin update okloom@okloom` で上げる |
 
 - 版番号は 0.1.0 から始め、安定するまでは 0.x にする。仕様が変わるときは 2 つ目（0.1.3 → 0.2.0）、直しは 3 つ目（0.1.2 → 0.1.3）を上げる。プレリリース（`-rc.1` など）は使わない
@@ -60,6 +60,22 @@ Okloom の npm の CLI（パッケージ `okloom`）と Claude Code プラグイ
    ```
 
 4. Actions の Release が動く。環境 `npm` に承認する人を付けていれば、check の後に承認する
+
+   公開のジョブの前（check）で落ちたときは、npm には何も出ていない。直す PR をマージしてから、同じ版のタグをマージしたコミットに付け直す（例：v0.2.0 では、公開の workflow にサンドボックスの準備がなく check で落ちた。`docs/decisions.md`「2026-12-22（v0.2.0 の公開の workflow が、サンドボックスの E2E で落ちた）」）。公開のジョブまで進んで npm に出た後は、タグを付け直さず、次の版を出す
+
+   ```powershell
+   git push origin :refs/tags/v0.2.0
+   ```
+   ```powershell
+   git fetch origin
+   ```
+   ```powershell
+   git tag -f v0.2.0 origin/main
+   ```
+   ```powershell
+   git push origin v0.2.0
+   ```
+
 5. 出たことを確かめる
 
    ```powershell
