@@ -18,6 +18,7 @@ import { readRunRecords, runsDirOf } from "./records.ts";
 import { fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
+import { MERGE_SAFETY_TIMEOUT_MS } from "./testing/merge-timing.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const entry = join(packageDir, "dist", "okloom.js");
@@ -147,7 +148,7 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
     OKLOOM_FAKE_GH_STATE: ghState,
     OKLOOM_CLAUDE: fakeClaude,
     OKLOOM_MERGE_POLL_MS: "20",
-    OKLOOM_MERGE_TIMEOUT_MS: "30000",
+    OKLOOM_MERGE_TIMEOUT_MS: MERGE_SAFETY_TIMEOUT_MS,
   };
   const okloom = (args: string[], script?: FakeRun[]) => {
     const scriptPath = join(workDir, `claude-${Math.random().toString(36).slice(2)}.json`);

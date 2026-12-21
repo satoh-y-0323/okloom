@@ -23,6 +23,7 @@ import { readRunRecords, runsDirOf } from "./records.ts";
 import { describeRecords, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
+import { MERGE_SAFETY_TIMEOUT_MS } from "./testing/merge-timing.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const entry = join(packageDir, "dist", "okloom.js");
@@ -135,7 +136,7 @@ function env(script?: string): NodeJS.ProcessEnv {
     OKLOOM_CLAUDE: fakeClaude,
     ...(script === undefined ? {} : { OKLOOM_FAKE_CLAUDE_SCRIPT: script }),
     OKLOOM_MERGE_POLL_MS: "20",
-    OKLOOM_MERGE_TIMEOUT_MS: "30000",
+    OKLOOM_MERGE_TIMEOUT_MS: MERGE_SAFETY_TIMEOUT_MS,
   };
 }
 

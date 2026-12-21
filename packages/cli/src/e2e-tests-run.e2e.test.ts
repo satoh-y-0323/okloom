@@ -20,6 +20,7 @@ import { readRunRecords, runsDirOf } from "./records.ts";
 import { cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
+import { MERGE_SAFETY_TIMEOUT_MS } from "./testing/merge-timing.ts";
 
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
@@ -167,7 +168,7 @@ function fixture(
           OKLOOM_CLAUDE: fakeClaude,
           OKLOOM_FAKE_CLAUDE_SCRIPT: script,
           OKLOOM_MERGE_POLL_MS: "20",
-          OKLOOM_MERGE_TIMEOUT_MS: "30000",
+          OKLOOM_MERGE_TIMEOUT_MS: MERGE_SAFETY_TIMEOUT_MS,
         },
       });
     },
