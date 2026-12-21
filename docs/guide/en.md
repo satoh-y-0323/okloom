@@ -265,6 +265,7 @@ Okloom always comments the reason on the Issue or the PR. Read that comment firs
 - **Written or edited by someone without write access**: check the content, and have someone with write access write it as a new Issue
 - **The title or body changed after pick-up**: the PR is not auto-merged and gets `okloom:needs-review`. If the change is needed, write a new Issue
 - **Test quality could not be checked**: `modes.testQuality` is enforce and the complexity, the number of tests, the mutation testing, the parameterization or the test links could not be checked (no uv, the tool failed, timed out, no test pattern, tests that find nothing cannot be identified, the evaluator is off so it did not judge the test links). Read the reason in the "テストの品質（硬いルール）" (test quality, hard rules) section of the PR body, then fix the environment or have a person check the diff (3.12)
+- **A command ran outside the sandbox**: `modes.sandbox` is enforce and a stage listed in `sandbox.outside` in the settings, or the per-OS mobile E2E, ran outside the sandbox. Those commands ran the worker's code with access to files and the network outside, so read the "サンドボックス" (sandbox) section of the PR body and have a person check the diff (3.13)
 
 After you remove the label, the next `okloom run` picks the Issue up again. To start again from the latest base for a given run record, use `okloom retry <run ID>` (4.3).
 
@@ -565,6 +566,38 @@ You can change the thresholds and the tool with `testQuality` in the settings. W
 
 `timeoutMs` is the limit for complexity and mutation testing together; mutation testing runs in the time left after complexity. If you set `complexityCommand` to a tool that prints the same `--csv` format as lizard, Okloom uses it instead of the stack pack's tool. We recommend watching the records in observe and switching to enforce once you see few false positives.
 
+### 3.13 The worker's sandbox
+
+When you turn it on in the settings, Okloom wraps the worker's and the evaluator's claude (not only Bash, but also file reads and writes and hooks) and the setup, check and E2E commands of the verification gate with Anthropic's sandbox-runtime (srt). They cannot write outside fixed places such as the worktree, and cannot connect anywhere except the allowed hosts.
+
+- **Installing it**: srt is not installed with okloom. To use the sandbox, install it where okloom is installed with `npm install @anthropic-ai/sandbox-runtime@0.0.83` (for a global okloom, `npm install -g @anthropic-ai/sandbox-runtime@0.0.83`; with npx, `npx --package=okloom --package=@anthropic-ai/sandbox-runtime@0.0.83 okloom run`). Without it, even observe and enforce print how to install it to the terminal and the run record and run with the current protections only. Installing it also installs zod 3, and `npm audit` reports 3 high findings for a zod vulnerability (GHSA-mrhx-c7xc-m3w5: validating an oversized array can exhaust memory), because the zod 3 that srt 0.0.83 uses has no fixed version. Inside srt, only the srt CLI reading its settings file and the proxy-only mode validate with zod; the part Okloom uses validates nothing with zod, so no input reaches the vulnerable validation the way Okloom uses it
+- **Where it works**: macOS works with nothing extra. On Linux, install bubblewrap, socat and ripgrep (on Ubuntu, `sudo apt-get install bubblewrap socat ripgrep`). On Ubuntu 24.04 and later, AppArmor stops the user namespaces that bubblewrap and srt need, and the reason shows up as why it does not work. To use the sandbox there, an administrator lifts the restriction: `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, and on releases that load the `/etc/apparmor.d/bwrap-userns-restrict` profile (Ubuntu 26.04 does), `sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict` (both last until reboot; this lets every user create user namespaces, so decide it for the machine). Okloom does not change these settings. It does not work on native Windows. If you run `okloom` inside WSL2, it works as on Linux
+- **When it does not work**: even with enforce, Okloom does not stop. It prints the reason to the terminal and the run record and runs with the current protections only (hooks, the verification gate and an environment without credentials)
+- **Allowed hosts**: the Anthropic API for the worker and the evaluator. For the worker and setup, the registries of the bundled stack packs (npm, PyPI) and the hosts written in the lock files (`package-lock.json`, `uv.lock`). For every stage, `sandbox.allow` in the settings. The check and the E2E cannot connect anywhere unless you list hosts in `sandbox.allow` (a server and a browser started in the same command can talk to each other)
+- **Writable places**: the command's working directory, the worktree, git's common directory (except hooks and config), the temporary directory and `sandbox.allowWrite` in the settings. For the claude stages, also `~/.claude` (except settings, plugins, skills and hooks)
+- **Run outside**: list stages that use tools which cannot run inside (Docker, emulators, simulators and so on) in `sandbox.outside` in the settings, and Okloom runs them outside. The per-OS mobile E2E always runs outside. With enforce, if any command ran outside, the PR is not auto-merged even if it passes and goes to a person with `okloom:needs-review` (approval rule `sandbox_outside`)
+- **Not prevented**: the worker's commands can read claude's login (`~/.claude/.credentials.json` and the environment of the claude process). The same is true without the sandbox, so the sandbox does not make it worse. The performance comparison, the test quality tools, staging, the check on the base commit and the verification gate reruns before and after auto-merge run outside the sandbox
+
+| Mode | Behavior |
+|---|---|
+| `off` (default) | Does not wrap |
+| `observe` | Wraps but does not stop; records the hosts and writes it would have stopped (writes on Linux only) in `sandbox` in `run.json` of the run record |
+| `enforce` | Stops them. Records the stopped hosts and writes in `run.json`, and shows the hosts and counts in the "サンドボックス" (sandbox) section of the PR body |
+
+```json
+{
+  "modes": { "sandbox": "enforce" },
+  "sandbox": {
+    "allow": ["registry.example.com"],
+    "deny": [],
+    "allowWrite": ["~/.cache/my-tool"],
+    "outside": []
+  }
+}
+```
+
+Write `allow` and `deny` as host names, `*.example.com` or with `:port`. `deny` wins over `allow` and the stack pack registries. If you allow a host where anyone can put content, such as `github.com`, the worker can send content out, so Okloom prints a warning and keeps it in the run record. The sandbox does not relax verification, so no mode alone sends a PR to a person. We recommend reading the records in observe, adding the missing hosts and writable places to the settings, then switching to enforce.
+
 ## 4. Stopping and rolling back
 
 ### 4.1 Emergency stop and resume
@@ -797,7 +830,7 @@ Put `stacks.json` at the root of the pack repository to provide the organization
 
 - An Issue is an entry point for prompt injection. Okloom picks up only Issues whose author and every editor have write access, and gives the title and body to the agents as data, not instructions. Comments and PR reviews are not read (except answers to Okloom's questions on incident Issues)
 - Labels are not a permission check: people with the triage role can add labels
-- The worker is not sandboxed. Hooks and the verification gate stop dangerous operations and changes to protected paths, but they cannot catch everything. Run `okloom run` on a machine and account with no production secrets and with access limited to the repository
+- The worker runs in a sandbox only when `modes.sandbox` is enforce in the settings (3.13; the default is off, and it does not work on native Windows). Even in the sandbox, the worker's commands can read claude's login. Hooks and the verification gate stop dangerous operations and changes to protected paths, but they cannot catch everything. Run `okloom run` on a machine and account with no production secrets and with access limited to the repository
 - Operations that touch production (cloud deploys, mobile store submissions, publishing desktop app distributables) are stopped by the worker's hook and the verification gate, and command discovery never suggests them. Cloud, store and publishing credentials and GitHub tokens (`GH_TOKEN`, `GITHUB_TOKEN`) are removed from the environment given to the worker, the evaluator and the verification gate. Because of this, setup fails in projects whose `.npmrc` uses `GITHUB_TOKEN` to install private dependencies from GitHub Packages. You can add commands to stop with `production.deny` in the config. Deploying to staging (3.8) uses credentials that only have access to staging, kept under aliases and given only to that stage's commands
 - Security incidents (leaks, unauthorized access, exploited vulnerabilities) are never handled in public Issues. Take reports through GitHub's private vulnerability reporting, and use `okloom security <GHSA ID>` to draft a response plan locally
 

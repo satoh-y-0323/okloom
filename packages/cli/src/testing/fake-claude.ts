@@ -20,6 +20,8 @@
  * 含まれる起動は、runs の代わりにそのキーの台本を、同じキーに当たった前の起動の数で使う（同時に動く起動の
  * 順番に左右されずに、Issue ごとの台本を決めるため）。テストはこの記録を読んで、
  * 渡された引数・作業ディレクトリ・プロンプト・OKLOOM_ で始まる環境変数を確かめられる。
+ * 台本の run の `tryCommands` は、失敗しても止めずに、終了コードと標準エラーの末尾を <台本>.tries.jsonl に 1 行ずつ
+ * 残す（サンドボックスが外への書き込みと接続を止めたかを確かめる。#348）。
  * `--version` を含むすべての起動は、別に <台本>.launches.jsonl に 1 行ずつ残す（呼び出しの記録が 0 回のときに、
  * 起動されなかったのか、版の確かめで止まったのかを見分けるため。Issue #257）。
  *
@@ -84,6 +86,11 @@ export type FakeRun = {
   readonly deleteFiles?: readonly string[];
   /** 作業ディレクトリで順に実行するコマンド（shell を通さない）。例：[["git", "add", "-A"]] */
   readonly commands?: readonly (readonly string[])[];
+  /**
+   * 作業ディレクトリで順に実行するコマンド（shell を通さない）。失敗しても続け、名前・終了コード・標準エラーの末尾を
+   * <台本>.tries.jsonl に残す（#348）
+   */
+  readonly tryCommands?: readonly { readonly name: string; readonly command: readonly string[] }[];
   /** 応答の前に待つ時間（ミリ秒）。時間切れのテストに使う */
   readonly delayMs?: number;
   /** --json-schema を渡されたときの構造化された応答（structured_output）。success のときだけ返す */
@@ -216,6 +223,31 @@ function leaveProcesses(items: readonly FakeLeftProcess[], cwd: string): void {
     });
     child.unref();
     writeFileSync(item.pidFile, String(child.pid));
+  }
+}
+
+/** tryCommands の 1 行 */
+export type FakeTry = {
+  readonly name: string;
+  readonly status: number | null;
+  readonly stderr: string;
+};
+
+function tryCommands(run: FakeRun, cwd: string, scriptPath: string): void {
+  for (const { name, command } of run.tryCommands ?? []) {
+    const [file, ...rest] = command;
+    if (file === undefined) continue;
+    const result = spawnSync(file, rest, {
+      cwd,
+      encoding: "utf8",
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const line: FakeTry = {
+      name,
+      status: result.status,
+      stderr: `${result.stderr ?? ""}${result.error?.message ?? ""}`.slice(-1_000),
+    };
+    appendFileSync(`${scriptPath}.tries.jsonl`, `${JSON.stringify(line)}\n`);
   }
 }
 
@@ -545,6 +577,7 @@ function main(): void {
   }
   checkExpect(run, args, prompt);
   act(run, process.cwd());
+  tryCommands(run, process.cwd(), path);
   leaveProcesses(run.leaveProcesses ?? [], process.cwd());
   setTimeout(() => respond(run, stream, args), run.delayMs ?? 0);
 }

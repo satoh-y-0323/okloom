@@ -505,5 +505,16 @@
         }
       ]
     }
+  },
+  "sandbox": {
+    "lockFiles": ["package-lock.json"],
+    "registries": ["registry.npmjs.org"],
+    "sources": [
+      {
+        "url": "https://docs.npmjs.com/cli/v11/using-npm/config",
+        "title": "npm Docs: Config（registry の既定値）",
+        "retrievedAt": "2026-12-21"
+      }
+    ]
   }
 }

@@ -317,6 +317,22 @@ test("テストの品質（#347）は observe なら人に回さず、off なら
   );
 });
 
+test("サンドボックス（#348）は off・observe・enforce のどれでも検証を緩めたことに数えず、enforce の外で動かしたコマンドがあれば sandbox_outside で回す", () => {
+  for (const sandbox of ["off", "observe", "enforce"] as const) {
+    assert.equal(judgeApproval({ ...clean, modes: { ...DEFAULT_MODES, sandbox } }).autoMerge, true);
+  }
+  const outside = judgeApproval({
+    ...clean,
+    modes: { ...DEFAULT_MODES, sandbox: "enforce" },
+    sandboxOutside: ["e2e: maestro test（外で動かしました）"],
+  });
+  assert.equal(outside.autoMerge, false);
+  assert.deepEqual(
+    outside.hits.map((h) => [h.rule, h.items]),
+    [["sandbox_outside", ["e2e: maestro test（外で動かしました）"]]],
+  );
+});
+
 test("プロファイルが waterfall なら、ほかの規則に当たらなくても人に回し、理由にウォーターフォールと出す", () => {
   const decision = judgeApproval({ ...clean, profile: "waterfall" });
   assert.equal(decision.autoMerge, false);
