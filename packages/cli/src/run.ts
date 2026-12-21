@@ -1834,13 +1834,17 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
 /** 試行のループのサンドボックスを開き、効かなければ理由を出す */
 async function openLoopSandbox(context: LoopContext): Promise<SandboxSession> {
   const { config, worktree, projectDir, env, output } = context;
+  // off（既定）では srt を使わないので、git の起動とパックの読み込みをしない
+  const off = config.modes.sandbox === "off";
   const sandbox = await openSandbox({
     mode: config.modes.sandbox,
     settings: config.sandbox,
     worktreeDir: worktree,
     projectAbs: projectDir === "." ? worktree : join(worktree, projectDir),
-    gitCommonDir: resolve(worktree, git(["rev-parse", "--git-common-dir"], worktree)),
-    packs: loadPacks(),
+    gitCommonDir: off
+      ? worktree
+      : resolve(worktree, git(["rev-parse", "--git-common-dir"], worktree)),
+    packs: off ? [] : loadPacks(),
     env,
   });
   const record = sandbox.record();

@@ -398,7 +398,7 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
 - **書き込みを許す場所**：コマンドの作業ディレクトリ・worktree・git の共通ディレクトリ（`hooks` と `config` を除く）・一時ディレクトリ・設定の `sandbox.allowWrite`。claude の段は、さらに `~/.claude`（`settings.json`・`plugins`・`skills`・`hooks` などの設定と拡張を除く）と claude の状態・ログの場所。Okloom と srt の入っている場所には書けない
 - **observe**：止めずに、止めるはずだった接続先と書き込みを `run.json` の `sandbox` に残す。書き込みは Linux だけ（macOS は止めたときにしか記録が出ない）
 - **外で動かすもの**：設定の `sandbox.outside` の段（中で動かない道具を使う段）とスマホの OS ごとの E2E（エミュレーターとシミュレーター）は、外で動かしたことを理由と一緒に `run.json` と PR に残し、enforce なら承認判定の規則 `sandbox_outside` で人に回す。性能の比較・テストの品質の道具・ステージングの段・ベースのコミットの check・自動マージの前と後の検証ゲートのやり直しは包まない（防げていないことに書く）
-- **効かないとき**：Windows のネイティブ（srt の Windows 対応はアルファで、管理者による導入が要る）・Linux で道具が足りない・Ubuntu 24.04 以降の AppArmor が非特権のユーザー名前空間を止めている、のどれかなら、enforce でも理由を標準エラーと `run.json` に残して、いまの守り（hook・検証ゲート・認証情報を渡さない環境）だけで動く。WSL2 の中なら Linux として効く
+- **効かないとき**：Windows のネイティブ（srt の Windows 対応はアルファで、管理者による導入が要る）・Linux で道具が足りない・Ubuntu 24.04 以降の AppArmor が非特権のユーザー名前空間を止めている（sysctl の `kernel.apparmor_restrict_unprivileged_userns` と、Ubuntu 26.04 などが読み込む `bwrap-userns-restrict` のプロファイル。後者は bwrap の中のプロセスの名前空間から権限を外し、srt の seccomp の層が作る入れ子の名前空間が止まる。理由に原因と直し方を添える）・srt が入っていない、のどれかなら、enforce でも理由を標準エラーと `run.json` に残して、いまの守り（hook・検証ゲート・認証情報を渡さない環境）だけで動く。WSL2 の中なら Linux として効く
 - **記録**：`run.json` の `sandbox`（モード・効いたか・段ごとの許した接続先・書き込みを許した場所・コマンドごとに止めた操作・observe で接続した先・防げていないこと）。PR の本文には、手元のパスを書かずに、接続先と数だけを載せる
 - **広すぎる許可**：`sandbox.allow` が誰でも中身を置けるホスト（`github.com` など。`BROAD_HOSTS`）に当たれば、警告して防げていないことに残す
 - **防げていないこと**：claude のログイン情報（前の節）。claude 自身は `~/.claude` を書けるので、作業役がそこへ書いたものは次の起動に残りうる（設定と拡張の場所は書けない）。上の「外で動かすもの」のうち包まないもの。claude.ai の MCP コネクター（`mcp-proxy.anthropic.com`）は許さないので、作業役は利用者のコネクターを使えない

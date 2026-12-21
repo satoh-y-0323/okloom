@@ -253,6 +253,18 @@ function isInsidePath(path: string, root: string): boolean {
   return path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
 }
 
+/**
+ * srt で包んだ `true` を起動できなかったときの理由。ユーザー名前空間で権限を持てない失敗（Ubuntu 24.04 以降の AppArmor。
+ * sysctl の kernel.apparmor_restrict_unprivileged_userns と、bwrap の中の名前空間から権限を外すプロファイル
+ * bwrap-userns-restrict）なら、原因と直し方を添える（docs/decisions.md「#348」）
+ */
+export function probeFailureReason(code: number | null, stderr: string): string {
+  const last = stderr.trim().split("\n").pop() ?? "";
+  const base = `srt でコマンドを起動できません（終了コード ${code}: ${last}）`;
+  if (!/userns|setgroups|uid_map|capabilit/i.test(stderr)) return base;
+  return `${base}。ユーザー名前空間で権限を持てません。Ubuntu 24.04 以降の AppArmor が止めています（sysctl の kernel.apparmor_restrict_unprivileged_userns と、/etc/apparmor.d/bwrap-userns-restrict のプロファイル）。直し方は docs/guide の「サンドボックス」`;
+}
+
 /** 違反の文から、ファイルの操作のパスを取り出す。接続の違反なら null */
 function deniedPath(line: string): string | null {
   if (/network/i.test(line)) return null;
@@ -550,7 +562,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
       mode,
       "unavailable",
       platform,
-      `srt でコマンドを起動できません（終了コード ${probed.code}: ${probed.stderr.trim().split("\n").pop() ?? ""}）`,
+      probeFailureReason(probed.code, probed.stderr),
       settings,
     );
   }

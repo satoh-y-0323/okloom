@@ -10,6 +10,7 @@ import {
   deniedHost,
   formatSandboxSection,
   openSandbox,
+  probeFailureReason,
   quoteArgv,
   registryHosts,
   type SandboxRecord,
@@ -208,4 +209,16 @@ test("CI は srt を SRT_VERSION の版で入れる（lock の外。版の食い
   assert.ok(
     ci.includes(`npm install --no-save --no-audit --no-fund ${SRT_PACKAGE}@${SRT_VERSION}`),
   );
+});
+
+test("probeFailureReason：ユーザー名前空間の権限の失敗なら、AppArmor の原因と直し方を添える", () => {
+  const userns = probeFailureReason(
+    1,
+    "apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted; caller must provide CAP_SYS_ADMIN): Permission denied\n",
+  );
+  assert.match(userns, /終了コード 1: apply-seccomp/);
+  assert.match(userns, /bwrap-userns-restrict/);
+  assert.match(userns, /apparmor_restrict_unprivileged_userns/);
+  const other = probeFailureReason(2, "bwrap: something else\n");
+  assert.equal(other, "srt でコマンドを起動できません（終了コード 2: bwrap: something else）");
 });
