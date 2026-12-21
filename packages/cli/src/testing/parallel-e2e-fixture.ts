@@ -19,6 +19,7 @@ import { type LoadedRun, readRunRecords, runsDirOf } from "../records.ts";
 import { type CliRun, cliEntry, fakeLogs, startCli } from "./cli-run.ts";
 import type { FakeRun } from "./fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./fake-gh.ts";
+import { MERGE_SAFETY_TIMEOUT_MS } from "./merge-timing.ts";
 
 export const entry = cliEntry;
 const fakeClaude = fileURLToPath(new URL("./fake-claude.ts", import.meta.url));
@@ -151,11 +152,8 @@ export function fixture(name: string, config: Record<string, unknown> = {}) {
           OKLOOM_CLAUDE: fakeClaude,
           OKLOOM_FAKE_CLAUDE_SCRIPT: scriptPath,
           OKLOOM_MERGE_POLL_MS: "20",
-          // 順番待ちと、取り込みからマージまでの上限。通るのに要る時間から決めた値ではなく、テストの上限
-          // （--test-timeout の 180 秒）より上に置いた安全の上限。待ちが終わるかは偽の gh の状態と順番の印で決まる
-          // （testing/merge-e2e-fixture.ts と同じ。#356・#360）。#361 で足す共通の定数
-          // MERGE_SAFETY_TIMEOUT_MS（testing/merge-timing.ts）が main に入ったら、それに置き換える
-          OKLOOM_MERGE_TIMEOUT_MS: "600000",
+          // 安全の上限。待ちが終わるかは偽の gh の状態と順番の印で決まる（testing/merge-timing.ts。#361・#360）
+          OKLOOM_MERGE_TIMEOUT_MS: MERGE_SAFETY_TIMEOUT_MS,
           OKLOOM_TEST_PORT: port,
         },
       }).done;

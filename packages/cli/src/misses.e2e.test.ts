@@ -21,6 +21,7 @@ import { parseRules } from "./rule-sorting.ts";
 import { fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
+import { MERGE_SAFETY_TIMEOUT_MS } from "./testing/merge-timing.ts";
 
 const packageDir = fileURLToPath(new URL("..", import.meta.url));
 const entry = join(packageDir, "dist", "okloom.js");
@@ -162,7 +163,7 @@ test("okloom misses：2 件以上の PR の見落としから、反証に耐え�
     OKLOOM_FAKE_GH_STATE: ghState,
     OKLOOM_CLAUDE: fakeClaude,
     OKLOOM_MERGE_POLL_MS: "20",
-    OKLOOM_MERGE_TIMEOUT_MS: "30000",
+    OKLOOM_MERGE_TIMEOUT_MS: MERGE_SAFETY_TIMEOUT_MS,
   };
   let scripts = 0;
   const okloom = (args: string[], script: FakeRun[] = []) => {

@@ -27,6 +27,7 @@ import { type AuditLine, auditFileOf, hashOf } from "./audit.ts";
 import { describeRun, cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
+import { MERGE_SAFETY_TIMEOUT_MS } from "./testing/merge-timing.ts";
 
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
@@ -154,7 +155,7 @@ function fixture(name: string) {
     OKLOOM_FAKE_CLAUDE_SCRIPT: scriptPath,
     OKLOOM_PLUGIN_DIR: pluginDir,
     OKLOOM_MERGE_POLL_MS: "20",
-    OKLOOM_MERGE_TIMEOUT_MS: "30000",
+    OKLOOM_MERGE_TIMEOUT_MS: MERGE_SAFETY_TIMEOUT_MS,
     OKLOOM_AUDIT_TEST_API_TOKEN: ENV_SECRET,
   };
   return {

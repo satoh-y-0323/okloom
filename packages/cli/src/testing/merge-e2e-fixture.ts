@@ -18,6 +18,7 @@ import { type LoadedRun, readRunRecords, runsDirOf } from "../records.ts";
 import { type CliRun, fakeLogs, runCli, startCli } from "./cli-run.ts";
 import type { FakeRun } from "./fake-claude.ts";
 import type { FakeGhCheck, FakeGhIssue, FakeGhState } from "./fake-gh.ts";
+import { MERGE_SAFETY_TIMEOUT_MS } from "./merge-timing.ts";
 
 export const fakeClaude = fileURLToPath(new URL("./fake-claude.ts", import.meta.url));
 export const fakeGh = fileURLToPath(new URL("./fake-gh.ts", import.meta.url));
@@ -213,11 +214,7 @@ export function runArgs(
         OKLOOM_CLAUDE: fakeClaude,
         OKLOOM_FAKE_CLAUDE_SCRIPT: scriptPath,
         OKLOOM_MERGE_POLL_MS: "20",
-        // 順番待ちと、取り込みからマージまでの上限。通るのに要る時間から決めた値ではなく、テスト 1 件の上限
-        // （--test-timeout の 180 秒）より上に置いた安全の上限。待ちが終わるかは偽の gh の状態（pendingViews の
-        // 回数・順番の印）で決まり、止まったときはテストの上限が名前付きで落とす。30 秒だった間は、混んだ機械で
-        // 状態がそろう前に上限に届き、時間で合否が決まっていた（#356）。上限に届くことを確かめるテストは自分で渡す
-        OKLOOM_MERGE_TIMEOUT_MS: "600000",
+        OKLOOM_MERGE_TIMEOUT_MS: MERGE_SAFETY_TIMEOUT_MS,
         ...extraEnv,
       },
     },

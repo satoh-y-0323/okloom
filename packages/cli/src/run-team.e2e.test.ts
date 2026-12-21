@@ -30,6 +30,7 @@ import { claimLockName, MERGE_LOCK_NAME, originLocks } from "./remote-lock.ts";
 import { cliEntry as entry, fakeLogs, runCli, startCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
+import { MERGE_SAFETY_TIMEOUT_MS } from "./testing/merge-timing.ts";
 import { waitUntil } from "./testing/wait.ts";
 
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
@@ -128,7 +129,7 @@ function team(name: string) {
           OKLOOM_CLAUDE: fakeClaude,
           OKLOOM_FAKE_CLAUDE_SCRIPT: script,
           OKLOOM_MERGE_POLL_MS: "20",
-          OKLOOM_MERGE_TIMEOUT_MS: "120000",
+          OKLOOM_MERGE_TIMEOUT_MS: MERGE_SAFETY_TIMEOUT_MS,
         },
       };
     };

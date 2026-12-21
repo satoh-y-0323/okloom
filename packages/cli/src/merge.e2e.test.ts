@@ -170,7 +170,8 @@ test("CI が来るはず：pull_request のワークフローと必須チェッ�
 
 test("CI が来るかが分からない：必須チェックが読めず、チェックが現れないまま上限を過ぎたら、マージせずに人に回す（M7 #244）", () => {
   const f = fixture("ci-unknown");
-  // GitHub がチェックを登録しないまま（待つものが起きない）。上限は安全のためだけで、短くしても結果は変わらない
+  // GitHub がチェックを登録しないまま（待つものが起きない）。待ちは状態では終わらず、上限に届くことそのものを確かめる
+  // ので、安全の上限（MERGE_SAFETY_TIMEOUT_MS）を使わず短い上限を渡す。どの長さでも結果は変わらない（#361）
   f.gh([issueOf(1)], [], { branchUnreadable: true });
   const result = runSync(f, "app", [worker("ok"), evaluator], [], {
     OKLOOM_MERGE_TIMEOUT_MS: "1000",
