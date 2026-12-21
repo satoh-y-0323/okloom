@@ -298,6 +298,12 @@ export type TestQualityAttemptSummary = {
   readonly sameShapeGroups?: number | null;
   /** 名前のほかは定数まで同じテストのまとまりの数。確かめなければ null */
   readonly duplicateTests?: number | null;
+  /**
+   * 評価役が何かに紐づくと判定した作業役のテストの数と、どれにも紐づかないと判定した数（#347 の 4 つ目の PR で足した項目）。
+   * 評価役が判定しなかった回にはない
+   */
+  readonly linkedTests?: number;
+  readonly unlinkedTests?: number;
 };
 
 /** 1 回の試行の性能の比較の要約。中身は run.json の perf（最後の比較）と、出力先の perf.json */
@@ -1088,6 +1094,12 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
                             o.duplicateTests === null || o.duplicateTests === undefined
                               ? null
                               : integerAt(o, "duplicateTests", qp, 0),
+                        }),
+                    ...(o.unlinkedTests === undefined
+                      ? {}
+                      : {
+                          linkedTests: integerAt(o, "linkedTests", qp, 0),
+                          unlinkedTests: integerAt(o, "unlinkedTests", qp, 0),
                         }),
                   };
                 })(),

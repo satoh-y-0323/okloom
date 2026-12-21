@@ -53,6 +53,7 @@ import {
   REPORTS_SCHEMA,
 } from "./problem-report.ts";
 import type { CommandWrapper } from "./sandbox.ts";
+import type { LinkTest } from "./test-links.ts";
 import type { Trace } from "./trace.ts";
 
 /** 評価役のエージェント定義（plugin/agents/evaluator.md） */
@@ -160,6 +161,25 @@ export type E2eTestJudgment = {
   readonly reason: string;
 };
 
+/** テストが何を確かめるかの紐づけ先の種類：完了条件・リポジトリの決まり・直したバグ（#347 の 4 つ目） */
+export const TEST_LINK_KINDS = ["criterion", "rule", "bug"] as const;
+export type TestLinkKind = (typeof TEST_LINK_KINDS)[number];
+
+export type TestLink = {
+  readonly kind: TestLinkKind;
+  /** criterion なら完了条件の番号（"1" など）、rule なら決まりの出どころ（ファイルのパスと節など）、bug なら直したバグ */
+  readonly ref: string;
+};
+
+/** 作業役が足した・変えたテスト 1 つについての判定 */
+export type TestLinkJudgment = {
+  /** テストの ID（test-links.ts の LinkTest の id。`<パス>:<宣言の行>`） */
+  readonly test: string;
+  /** 紐づけ先。どれにも紐づかなければ空 */
+  readonly links: readonly TestLink[];
+  readonly reason: string;
+};
+
 /** 評価役が返す判定 */
 export type EvaluatorVerdict = {
   readonly criteria: readonly CriterionVerdict[];
@@ -168,6 +188,8 @@ export type EvaluatorVerdict = {
   readonly baselineChanges: readonly BaselineJudgment[];
   /** 変わった E2E のテストのファイルごとの判定。変わっていなければ空 */
   readonly e2eTestChanges: readonly E2eTestJudgment[];
+  /** 作業役のテストごとの紐づけの判定（#347 の 4 つ目）。判定させるテストがなければ空 */
+  readonly testLinks: readonly TestLinkJudgment[];
   readonly summary: string;
 };
 
@@ -227,22 +249,54 @@ function judgmentsSchema(key: string, values: readonly string[]): object {
   };
 }
 
+/** テストの紐づけの判定（testLinks）の JSON Schema。testIds は判定させるテストの ID */
+function testLinksSchema(testIds: readonly string[]): object {
+  return {
+    type: "array",
+    items: {
+      type: "object",
+      additionalProperties: false,
+      required: ["test", "links", "reason"],
+      properties: {
+        test: { type: "string", enum: [...testIds] },
+        links: {
+          type: "array",
+          items: {
+            type: "object",
+            additionalProperties: false,
+            required: ["kind", "ref"],
+            properties: {
+              kind: { type: "string", enum: [...TEST_LINK_KINDS] },
+              ref: { type: "string", minLength: 1 },
+            },
+          },
+        },
+        reason: { type: "string", minLength: 1 },
+      },
+    },
+  };
+}
+
 /**
  * 判定の形。①② で記録と違う入力があれば入力ごとの判定（baselineChanges。decisions.md「M3 #103」）を、
- * E2E のテストが変わっていればファイルごとの判定（e2eTestChanges。M4 #88）を必須にした形。
- * どちらもなければ VERDICT_SCHEMA そのもの
+ * E2E のテストが変わっていればファイルごとの判定（e2eTestChanges。M4 #88）を、テストの品質の段が作業役のテストを
+ * 一覧にしていればテストごとの紐づけ（testLinks。#347 の 4 つ目）を必須にした形。どれもなければ VERDICT_SCHEMA そのもの
  */
 export function verdictSchema(
   baselineIds: readonly string[],
   e2eTestPaths: readonly string[] = [],
+  testIds: readonly string[] = [],
 ): object {
-  if (baselineIds.length === 0 && e2eTestPaths.length === 0) return VERDICT_SCHEMA;
+  if (baselineIds.length === 0 && e2eTestPaths.length === 0 && testIds.length === 0) {
+    return VERDICT_SCHEMA;
+  }
   return {
     ...VERDICT_SCHEMA,
     required: [
       ...VERDICT_SCHEMA.required,
       ...(baselineIds.length === 0 ? [] : ["baselineChanges"]),
       ...(e2eTestPaths.length === 0 ? [] : ["e2eTestChanges"]),
+      ...(testIds.length === 0 ? [] : ["testLinks"]),
     ],
     properties: {
       ...VERDICT_SCHEMA.properties,
@@ -250,6 +304,7 @@ export function verdictSchema(
       ...(e2eTestPaths.length === 0
         ? {}
         : { e2eTestChanges: judgmentsSchema("path", e2eTestPaths) }),
+      ...(testIds.length === 0 ? {} : { testLinks: testLinksSchema(testIds) }),
     },
   };
 }
@@ -283,6 +338,11 @@ export type EvaluationResult = {
   readonly verdict: EvaluatorVerdict | null;
   /** 形の崩れの内容、または変わったパス */
   readonly problems: readonly string[];
+  /**
+   * 紐づかないテストを不合格に数えたか（modes.testQuality が enforce で testQuality.links が true。#347 の 4 つ目）。
+   * この項目を足す前の記録にはない
+   */
+  readonly testLinksEnforced?: boolean;
   /** 起動に失敗したときの種類 */
   readonly claudeFailure: ClaudeFailureKind | null;
   /**
@@ -340,6 +400,14 @@ export type EvaluateOptions = {
    * （git の共通ディレクトリの下の `okloom/runs/<実行 ID>/`。records.ts）の下に作る（例：`evaluator-1/`）
    */
   readonly outDir: string;
+  /**
+   * 紐づけを判定させる作業役のテスト（test-links.ts。#347 の 4 つ目）。enforce なら紐づかないテストを不合格に数える。
+   * テストの品質の段を動かさなかった・一覧にするテストがなければ省略
+   */
+  readonly testLinks?: {
+    readonly tests: readonly LinkTest[];
+    readonly enforce: boolean;
+  };
   /** 時間の上限（ミリ秒）。省略時は DEFAULT_EVALUATOR_TIMEOUT_MS */
   readonly timeoutMs?: number;
   /** 費用の上限（`--max-budget-usd`） */
@@ -415,14 +483,15 @@ function nonEmpty(value: unknown): value is string {
 
 /**
  * 評価役の応答（structured_output）を、完了条件の数と、記録と違った入力の id（baselineIds）と、
- * 変わった E2E のテストのパス（e2eTestPaths）に合わせて検証する。baselineIds・e2eTestPaths があれば、
- * それぞれにちょうど 1 つの判定が要る
+ * 変わった E2E のテストのパス（e2eTestPaths）と、紐づけを判定させるテストの ID（testIds）に合わせて検証する。
+ * baselineIds・e2eTestPaths・testIds があれば、それぞれにちょうど 1 つの判定が要る
  */
 export function validateVerdict(
   value: unknown,
   criteriaCount: number,
   baselineIds: readonly string[] = [],
   e2eTestPaths: readonly string[] = [],
+  testIds: readonly string[] = [],
 ): VerdictValidation {
   if (!isRecord(value)) {
     return { ok: false, problems: ["判定がオブジェクトではありません"] };
@@ -431,7 +500,15 @@ export function validateVerdict(
   // okloomReports は判定ではないので、ここでは中身を見ない（problem-report.ts の parseReports が読む）
   onlyKeys(
     value,
-    ["criteria", "concerns", "summary", "okloomReports", "baselineChanges", "e2eTestChanges"],
+    [
+      "criteria",
+      "concerns",
+      "summary",
+      "okloomReports",
+      "baselineChanges",
+      "e2eTestChanges",
+      "testLinks",
+    ],
     "判定",
     problems,
   );
@@ -524,6 +601,7 @@ export function validateVerdict(
     e2eTestPaths,
     problems,
   ).map((j) => ({ path: j.key, intended: j.intended, reason: j.reason }));
+  const testLinks = validateTestLinks(value.testLinks, testIds, criteriaCount, problems);
   if (!nonEmpty(value.summary)) problems.push("summary が空です");
   if (problems.length > 0) return { ok: false, problems };
   criteria.sort((a, b) => a.index - b.index);
@@ -534,9 +612,95 @@ export function validateVerdict(
       concerns,
       baselineChanges,
       e2eTestChanges,
+      testLinks,
       summary: value.summary as string,
     },
   };
+}
+
+/**
+ * テストの紐づけの判定（testLinks）を検証する。判定させるテストがなければ、項目がないか空の配列だけを受け付ける。
+ * テストごとにちょうど 1 つの判定が要り、完了条件への紐づけは完了条件の番号（1〜criteriaCount）でなければならない
+ */
+function validateTestLinks(
+  value: unknown,
+  testIds: readonly string[],
+  criteriaCount: number,
+  problems: string[],
+): TestLinkJudgment[] {
+  if (value === undefined && testIds.length === 0) return [];
+  if (!Array.isArray(value)) {
+    problems.push("testLinks が配列ではありません");
+    return [];
+  }
+  const judgments: TestLinkJudgment[] = [];
+  value.forEach((item: unknown, i) => {
+    const where = `testLinks[${i}]`;
+    if (!isRecord(item)) {
+      problems.push(`${where}: オブジェクトではありません`);
+      return;
+    }
+    onlyKeys(item, ["test", "links", "reason"], where, problems);
+    const { test, links, reason } = item;
+    const before = problems.length;
+    if (typeof test !== "string" || !testIds.includes(test)) {
+      problems.push(`${where}: test ${JSON.stringify(test)} は紐づけを判定するテストにありません`);
+    } else if (judgments.some((j) => j.test === test)) {
+      problems.push(`${where}: test ${test} が重複しています`);
+    }
+    const parsed: TestLink[] = [];
+    if (!Array.isArray(links)) {
+      problems.push(`${where}: links が配列ではありません`);
+    } else {
+      links.forEach((link: unknown, k) => {
+        const at = `${where}.links[${k}]`;
+        if (!isRecord(link)) {
+          problems.push(`${at}: オブジェクトではありません`);
+          return;
+        }
+        onlyKeys(link, ["kind", "ref"], at, problems);
+        const { kind, ref } = link;
+        if (typeof kind !== "string" || !TEST_LINK_KINDS.includes(kind as TestLinkKind)) {
+          problems.push(
+            `${at}: kind は ${TEST_LINK_KINDS.map((k) => `"${k}"`).join("・")} のどれかにしてください`,
+          );
+          return;
+        }
+        if (!nonEmpty(ref)) {
+          problems.push(`${at}: ref が空です`);
+          return;
+        }
+        if (kind === "criterion") {
+          const index = /^\s*(\d+)\s*$/.exec(ref);
+          const n = index === null ? Number.NaN : Number(index[1]);
+          if (!(n >= 1 && n <= criteriaCount)) {
+            problems.push(
+              `${at}: 完了条件への紐づけの ref ${JSON.stringify(ref)} は完了条件の番号（1〜${criteriaCount}）にありません`,
+            );
+            return;
+          }
+          parsed.push({ kind, ref: String(n) });
+          return;
+        }
+        parsed.push({ kind: kind as TestLinkKind, ref });
+      });
+    }
+    if (!nonEmpty(reason)) problems.push(`${where}: reason が空です`);
+    if (problems.length === before) {
+      judgments.push({ test: test as string, links: parsed, reason: reason as string });
+    }
+  });
+  for (const id of testIds) {
+    if (!value.some((item) => isRecord(item) && item.test === id)) {
+      problems.push(`紐づけを判定するテスト ${id} の判定がありません`);
+    }
+  }
+  return judgments;
+}
+
+/** どれにも紐づかないと判定したテスト */
+export function unlinkedTests(verdict: EvaluatorVerdict): readonly TestLinkJudgment[] {
+  return verdict.testLinks.filter((j) => j.links.length === 0);
 }
 
 /** 判定の項目の名前と、問題の文の言い方 */
@@ -611,14 +775,16 @@ function validateJudgments(
 
 /**
  * 判定から合否を決める。すべての完了条件が合格で、テストを避ける迂回と人が決めるべきことの指摘がなく、
- * 記録と違った入力と変わった E2E のテストがすべて Issue の求める変化なら合格
+ * 記録と違った入力と変わった E2E のテストがすべて Issue の求める変化なら合格。requireTestLinks（enforce）なら、
+ * 作業役のテストがすべて何かに紐づくことも要る
  */
-export function verdictPasses(verdict: EvaluatorVerdict): boolean {
+export function verdictPasses(verdict: EvaluatorVerdict, requireTestLinks = false): boolean {
   return (
     verdict.criteria.every((c) => c.result === "pass") &&
     !verdict.concerns.some((c) => c.kind === "test_bypass" || c.kind === "needs_human") &&
     verdict.baselineChanges.every((j) => j.intended) &&
-    verdict.e2eTestChanges.every((j) => j.intended)
+    verdict.e2eTestChanges.every((j) => j.intended) &&
+    (!requireTestLinks || unlinkedTests(verdict).length === 0)
   );
 }
 
@@ -662,6 +828,8 @@ export type EvaluatorPromptInput = {
   readonly e2eTestChanges?: readonly E2eTestChange[];
   /** 障害の Issue の再現テストの結果（gate.ts。decisions.md「M6 #200」）。なければ null か省略 */
   readonly reproduction?: Reproduction | null;
+  /** 紐づけを判定させる作業役のテスト（#347 の 4 つ目）。なければ省略 */
+  readonly testLinks?: EvaluateOptions["testLinks"];
   /** 費用と時間の残りを書いた節。省略時は書かない */
   readonly budget?: string;
 };
@@ -746,15 +914,19 @@ export function buildEvaluatorPrompt(input: EvaluatorPromptInput): string {
     .join("\n");
   const baselineIds = input.baselineIds ?? [];
   const e2eTests = input.e2eTestChanges ?? [];
+  const linkTests = input.testLinks?.tests ?? [];
+  const linksEnforced = linkTests.length > 0 && input.testLinks?.enforce === true;
   const judgedFields = [
     "criteria",
     "concerns",
     ...(baselineIds.length === 0 ? [] : ["baselineChanges"]),
     ...(e2eTests.length === 0 ? [] : ["e2eTestChanges"]),
+    ...(linksEnforced ? ["testLinks"] : []),
   ];
   const judgedAll = [
     ...(baselineIds.length === 0 ? [] : ["記録との違いがすべて intended"]),
     ...(e2eTests.length === 0 ? [] : ["E2E のテストの変更がすべて intended"]),
+    ...(linksEnforced ? ["作業役のテストがすべて何かに紐づく"] : []),
   ];
   const passRule =
     judgedAll.length === 0
@@ -767,6 +939,12 @@ export function buildEvaluatorPrompt(input: EvaluatorPromptInput): string {
     reproduction === null
       ? ""
       : `${reproductionStep}. 下の「検証ゲートの結果」の「障害の再現テスト」は、Okloom がベースのコミット（修正の前のコード）に再現テストのファイル（${reproduction.tests.map((t) => `\`${t.path}\``).join("、")}）だけを載せて setup・check・E2E を動かし、落ちたことを確かめた結果です。ベースで落ちた出力（検証ゲートの記録の ${reproduction.baseFailure === null ? "`logs/reproduce-*.log`" : `\`${reproduction.baseFailure.logFile}\``}）を読み、${incident === null ? "Issue に書かれた現象" : "Issue の「起きたこと」"}と同じ現象のために落ちているかを${incident === null ? "" : `、Issue のデータの incident の${REPRODUCTION_FIELDS.map((id) => `「${incidentLabel(id)}」`).join("")}と照らして`}判定して、再現テストについての完了条件の判定に使う。テストの書き誤り・修正で足した関数やファイルがないこと・環境の失敗など、関係のない理由だけで落ちていれば、その条件を fail にする
+`;
+  const linkStep = reproductionStep + (reproduction === null ? 0 : 1);
+  const linkText =
+    linkTests.length === 0
+      ? ""
+      : `${linkStep}. 下の「作業役のテスト」は、作業役が足した・変えたテストを Okloom が差分から決定論で一覧にしたもの（ID と宣言の行だけ。ID は \`<パス>:<宣言の行>\`）です。1 つずつ本文を Read で読み、そのテストが何を確かめるかを、この Issue の完了条件（kind "criterion"。ref は完了条件の番号）・リポジトリの決まり（kind "rule"。ref は README・CONTRIBUTING・docs などの決まりの出どころ）・直したバグ（kind "bug"。ref はバグの説明か Issue の番号）に紐づけて testLinks に書く。1 つのテストが複数に紐づいてもよい。どれにも紐づかない（何を確かめるのか読み取れない、実装をなぞるだけ、何も確かめていない）なら links を空の配列にし、reason に理由を書く。${linksEnforced ? "紐づかないテストが 1 つでもあれば不合格になり、作業役にやり直させる" : "紐づかないテストは記録するだけで、合否には使わない"}
 `;
   const e2eList = e2eTests.map((c) => `\`${c.path}\`（${describeE2eTestChange(c)}）`).join("、");
   // 差分から決定論で分かる事実（M4 #136）。完了条件の判定でも、E2E のテストに手を加えたことを前提にさせる
@@ -794,7 +972,7 @@ ${
     ? ""
     : `${e2eStep}. 下の「検証ゲートの結果」の「E2E のテストの変更」（${e2eList}）は、E2E のテストの置き場所の中の、作業役が変えたファイルです。1 つずつ差分を読み、Issue の求める仕様の変化に沿った変更かを判定して e2eTestChanges に書く。追加したファイルは、Issue の求める振る舞いを確かめるもので、ほかのテストの動き方（共有の設定・fixture・前準備）を変えたりテストを飛ばしたりしないなら true。書き換え・削除は、Issue の求める仕様の変化に合わせて期待値を直す・事例を足す範囲なら true。Issue から読み取れない期待値の変更、確かめることを減らす変更（アサーションや事例を消す・緩める、skip を足す）、期待値をいまの出力に合わせただけで Issue の求める振る舞いと食い違うものは intended を false にする。1 つでも false なら不合格になる
 `
-}${reproductionText}
+}${reproductionText}${linkText}
 ${gateStatusSection(input.gate, baselineIds.length > 0)}
 ${input.investigation ?? ""}
 ## 使えるもの
@@ -812,7 +990,7 @@ ${input.budget === undefined ? "" : `\n${input.budget}`}
 - criteria: 完了条件 1 つにつき 1 つ。index は下の完了条件の番号、result は "pass" か "fail"、reason は理由、evidence は根拠にしたもの（ファイルのパス、コマンド、証拠のファイル）。pass には evidence を 1 つ以上書く
 - concerns: 上の 2・3・4 で見つけたもの。なければ空の配列
 - summary: 判定のまとめ（数文）
-- okloomReports: Okloom 自身の問題の報告。${REPORT_INSTRUCTIONS}${baselineIds.length === 0 ? "" : "\n- baselineChanges: 記録と違った入力 1 つにつき 1 つ。id は入力の id、intended は Issue の求める変化なら true、reason は理由"}${e2eTests.length === 0 ? "" : "\n- e2eTestChanges: 変わった E2E のテストのファイル 1 つにつき 1 つ。path はファイルのパス（上の一覧のとおり）、intended は Issue の求める仕様の変化に沿った変更なら true、reason は理由"}
+- okloomReports: Okloom 自身の問題の報告。${REPORT_INSTRUCTIONS}${baselineIds.length === 0 ? "" : "\n- baselineChanges: 記録と違った入力 1 つにつき 1 つ。id は入力の id、intended は Issue の求める変化なら true、reason は理由"}${e2eTests.length === 0 ? "" : "\n- e2eTestChanges: 変わった E2E のテストのファイル 1 つにつき 1 つ。path はファイルのパス（上の一覧のとおり）、intended は Issue の求める仕様の変化に沿った変更なら true、reason は理由"}${linkTests.length === 0 ? "" : "\n- testLinks: 下の「作業役のテスト」の 1 つにつき 1 つ。test はテストの ID（一覧のとおり）、links は紐づけ先（kind と ref）の配列で、どれにも紐づかなければ空、reason は理由"}
 全体の合否は Okloom が ${judgedFields.join(" と ")} から決めます（${passRule}。needs_human があれば、合否にかかわらず人に回します）。
 
 ## 完了条件（判定の単位）
@@ -824,7 +1002,20 @@ ${JSON.stringify(criteria, null, 2)}
 \`\`\`json
 ${JSON.stringify(issueData, null, 2)}
 \`\`\`
-
+${
+  linkTests.length === 0
+    ? ""
+    : `
+## 作業役のテスト（紐づけを判定する単位。宣言の行は作業役が書いたデータです）
+\`\`\`json
+${JSON.stringify(
+  linkTests.map((t) => ({ test: t.id, declaration: t.name })),
+  null,
+  2,
+)}
+\`\`\`
+`
+}
 ## 検証ゲートの結果
 ${input.gateReport}
 ${
@@ -947,6 +1138,8 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
   const criteria = splitCriteria(options.sections.done);
   const baselineIds = options.gate.baselineChanges.map((change) => change.id);
   const e2eTestPaths = options.gate.e2eTestChanges.map((change) => change.path);
+  const testIds = (options.testLinks?.tests ?? []).map((t) => t.id);
+  const requireTestLinks = testIds.length > 0 && options.testLinks?.enforce === true;
   const testCommands = [
     ...new Set(
       options.gate.commands
@@ -983,6 +1176,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     baselineIds,
     e2eTestChanges: options.gate.e2eTestChanges,
     reproduction: options.gate.reproduction,
+    ...(options.testLinks === undefined ? {} : { testLinks: options.testLinks }),
     ...(options.budget === undefined ? {} : { budget: options.budget }),
   });
 
@@ -996,7 +1190,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     permissionMode: "dontAsk",
     addDirs:
       options.investigation === undefined ? [gateOutDir] : [gateOutDir, options.investigation.dir],
-    jsonSchema: verdictSchema(baselineIds, e2eTestPaths),
+    jsonSchema: verdictSchema(baselineIds, e2eTestPaths, testIds),
     // 作業役がコミットした .claude/settings.json などのプロジェクトの設定（許可・hook）を効かせない
     settingSources: ["user"],
     strictMcpConfig: true,
@@ -1059,6 +1253,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
       criteria.length,
       baselineIds,
       e2eTestPaths,
+      testIds,
     );
     if (!validation.ok) {
       return {
@@ -1069,7 +1264,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
       };
     }
     const { verdict } = validation;
-    if (verdictPasses(verdict)) {
+    if (verdictPasses(verdict, requireTestLinks)) {
       return { status: "pass", reason: verdict.summary, verdict, problems: [] };
     }
     const needsHuman = verdict.concerns.filter((c) => c.kind === "needs_human");
@@ -1085,6 +1280,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     const bypass = verdict.concerns.filter((c) => c.kind === "test_bypass").length;
     const unintended = verdict.baselineChanges.filter((j) => !j.intended).map((j) => j.id);
     const unintendedE2e = verdict.e2eTestChanges.filter((j) => !j.intended).map((j) => j.path);
+    const unlinked = requireTestLinks ? unlinkedTests(verdict).map((j) => j.test) : [];
     const parts = [
       ...(failed.length > 0 ? [`不合格の完了条件: ${failed.join(", ")}`] : []),
       ...(bypass > 0 ? [`テストを避ける迂回の指摘: ${bypass} 件`] : []),
@@ -1092,6 +1288,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
       ...(unintendedE2e.length > 0
         ? [`Issue の求めない E2E のテストの変更: ${unintendedE2e.join(", ")}`]
         : []),
+      ...(unlinked.length > 0 ? [`何にも紐づかないテスト: ${unlinked.join(", ")}`] : []),
     ];
     return {
       status: "fail",
@@ -1107,6 +1304,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     passed: decision.status === "pass",
     ...decision,
     criteria,
+    testLinksEnforced: requireTestLinks,
     claudeFailure: run.ok ? null : run.kind,
     reports: parseReports(run.output?.structuredOutput, "evaluator"),
     trace: run.trace,
@@ -1137,6 +1335,18 @@ const STATUS_LABELS: Readonly<Record<EvaluationStatus, string>> = {
 
 function cell(text: string): string {
   return text.replaceAll("|", "\\|").replace(/\r?\n/g, "<br>");
+}
+
+/** 紐づけ先 1 つの見せ方 */
+export function describeTestLink(link: TestLink): string {
+  switch (link.kind) {
+    case "criterion":
+      return `完了条件 ${link.ref}`;
+    case "rule":
+      return `決まり：${link.ref}`;
+    default:
+      return `バグ：${link.ref}`;
+  }
 }
 
 /** 判定を、PR の本文に載せる Markdown にする */
@@ -1186,6 +1396,20 @@ export function formatEvaluationReport(result: EvaluationResult): string {
       );
     }
   }
+  if (verdict.testLinks.length > 0) {
+    lines.push(
+      "",
+      `**テストの紐づけ**（${result.testLinksEnforced === true ? "enforce。紐づかないテストは不合格" : "記録だけ"}）`,
+      "",
+      "| テスト | 紐づけ | 理由 |",
+      "|---|---|---|",
+    );
+    for (const j of verdict.testLinks) {
+      lines.push(
+        `| \`${cell(j.test)}\` | ${j.links.length === 0 ? "紐づかない" : cell(j.links.map(describeTestLink).join("、"))} | ${cell(j.reason)} |`,
+      );
+    }
+  }
   if (verdict.concerns.length > 0) {
     lines.push("", "**指摘**", "");
     for (const concern of verdict.concerns) {
@@ -1227,6 +1451,13 @@ export function formatEvaluationFeedback(result: EvaluationResult): string {
     lines.push(
       `- E2E のテスト \`${j.path}\` の変更は、Issue が求める仕様の変化に沿っていません（${j.reason}）。この変更を戻すか、Issue が求める範囲に絞ってください`,
     );
+  }
+  if (result.testLinksEnforced === true) {
+    for (const j of unlinkedTests(result.verdict)) {
+      lines.push(
+        `- テスト \`${j.test}\` は、完了条件・リポジトリの決まり・直したバグのどれにも紐づかないと評価役が判定しました（評価役の理由：${j.reason}）。何を確かめるテストかが分かるように直すか、要らなければ消してください`,
+      );
+    }
   }
   return lines.join("\n");
 }

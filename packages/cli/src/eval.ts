@@ -224,6 +224,8 @@ export type EvalTestQuality = {
   readonly uselessTests?: number | null;
   /** パラメータ化の候補のまとまりの数（確かめなければ null） */
   readonly sameShapeGroups?: number | null;
+  /** 評価役がどれにも紐づかないと判定した作業役のテストの数（評価役が判定しなかった回にはない） */
+  readonly unlinkedTests?: number;
 };
 
 /** 採点全体の、テストの追加数と複雑さの増減（#347）。テストの品質の段を動かした実行だけを数える */
@@ -246,6 +248,9 @@ export type EvalTestQualityTally = {
   /** パラメータ化を確かめた実行の数と、候補のまとまりの数の和 */
   readonly parameterizeMeasured?: number;
   readonly sameShapeGroups?: number;
+  /** 評価役がテストの紐づけを判定した実行の数と、どれにも紐づかないと判定したテストの数の和 */
+  readonly linksJudged?: number;
+  readonly unlinkedTests?: number;
 };
 
 /** 実行ごとのテストの品質を数える（純粋な関数） */
@@ -266,7 +271,10 @@ export function tallyTestQuality(
   const shaped = own.flatMap((q) =>
     q.sameShapeGroups === undefined || q.sameShapeGroups === null ? [] : [q.sameShapeGroups],
   );
+  const unlinked = own.flatMap((q) => (q.unlinkedTests === undefined ? [] : [q.unlinkedTests]));
   return {
+    linksJudged: unlinked.length,
+    unlinkedTests: sum(unlinked),
     parameterizeMeasured: shaped.length,
     sameShapeGroups: sum(shaped),
     mutationMeasured: survived.length,
@@ -893,6 +901,11 @@ export function formatEvalTable(result: EvalResult): string {
         `- パラメータ化の候補（同じ形のテストのまとまり）: ${quality.sameShapeGroups ?? 0} 組（確かめた実行 ${quality.parameterizeMeasured} 回）`,
       );
     }
+    if (quality.linksJudged !== undefined) {
+      lines.push(
+        `- 何にも紐づかないテスト（評価役の判定）: ${quality.unlinkedTests ?? 0} 個（評価役が判定した実行 ${quality.linksJudged} 回）`,
+      );
+    }
   }
   lines.push("", "## 実行ごと", "");
   for (const run of result.runs) {
@@ -908,7 +921,7 @@ export function formatEvalTable(result: EvalResult): string {
     if (run.testQuality !== undefined && run.testQuality !== null) {
       const q = run.testQuality;
       lines.push(
-        `  - テストの品質（${q.attempt} 回目、${q.status}）: テスト +${q.testsAdded} / -${q.testsRemoved}、複雑さ ${q.complexityDelta === null ? "測れず" : `${q.complexityDelta >= 0 ? "+" : ""}${q.complexityDelta}`}、閾値を超えた関数 ${q.violations} 個${q.mutantsSurvived === undefined ? "" : `、生き残った変異 ${q.mutantsSurvived ?? "測れず"}、何も見つけないテスト ${q.uselessTests ?? "見分けられず"}`}${q.sameShapeGroups === undefined ? "" : `、パラメータ化の候補 ${q.sameShapeGroups ?? "確かめず"} 組`}`,
+        `  - テストの品質（${q.attempt} 回目、${q.status}）: テスト +${q.testsAdded} / -${q.testsRemoved}、複雑さ ${q.complexityDelta === null ? "測れず" : `${q.complexityDelta >= 0 ? "+" : ""}${q.complexityDelta}`}、閾値を超えた関数 ${q.violations} 個${q.mutantsSurvived === undefined ? "" : `、生き残った変異 ${q.mutantsSurvived ?? "測れず"}、何も見つけないテスト ${q.uselessTests ?? "見分けられず"}`}${q.sameShapeGroups === undefined ? "" : `、パラメータ化の候補 ${q.sameShapeGroups ?? "確かめず"} 組`}${q.unlinkedTests === undefined ? "" : `、何にも紐づかないテスト ${q.unlinkedTests} 個`}`,
       );
     }
     for (const check of run.checks.filter((c) => c.status === "failed" || c.status === "error")) {
@@ -1789,6 +1802,7 @@ function evalTestQualityOf(attempts: readonly AttemptRecord[]): EvalTestQuality 
         ? {}
         : { mutantsSurvived: q.mutantsSurvived ?? null, uselessTests: q.uselessTests ?? null }),
       ...(q.sameShapeGroups === undefined ? {} : { sameShapeGroups: q.sameShapeGroups }),
+      ...(q.unlinkedTests === undefined ? {} : { unlinkedTests: q.unlinkedTests }),
     };
   }
   return null;

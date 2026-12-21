@@ -432,13 +432,15 @@ test("テストの品質の段を動かした実行だけを、テストの数�
       // パラメータ化を確かめた実行（確かめなかったものは null）
       { testQuality: { ...quality(0, null, 0), sameShapeGroups: 2 } },
       { testQuality: { ...quality(0, null, 0), sameShapeGroups: null } },
+      // 評価役がテストの紐づけを判定した実行
+      { testQuality: { ...quality(0, null, 0), unlinkedTests: 3 } },
       { testQuality: null },
       {},
     ]),
     {
-      runs: 7,
+      runs: 8,
       testsAdded: 3,
-      testsRemoved: 7,
+      testsRemoved: 8,
       complexityMeasured: 2,
       complexityDelta: 15,
       violations: 1,
@@ -448,6 +450,8 @@ test("テストの品質の段を動かした実行だけを、テストの数�
       uselessTests: 2,
       parameterizeMeasured: 1,
       sameShapeGroups: 2,
+      linksJudged: 1,
+      unlinkedTests: 3,
     },
   );
 });

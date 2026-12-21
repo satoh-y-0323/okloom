@@ -89,6 +89,7 @@ export const SAMPLES_E2E_PATHS: readonly string[] = [
   "packages/cli/src/test-quality.ts",
   "packages/cli/src/mutation.ts",
   "packages/cli/src/parameterize.ts",
+  "packages/cli/src/test-links.ts",
   "packages/cli/src/quality-tool-run.ts",
   "packages/cli/src/stack-pack.ts",
   "packages/cli/packs/node-typescript.json",

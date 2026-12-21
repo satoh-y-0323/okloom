@@ -81,6 +81,7 @@ import {
   type EvaluationResult,
   evaluate,
   formatEvaluationFeedback,
+  unlinkedTests,
 } from "./evaluator.ts";
 import {
   type Forge,
@@ -2367,6 +2368,10 @@ async function runAttempts(
           projectDir,
           gate,
           ...(quality === null ? {} : { testQuality: formatTestQualitySection(quality) }),
+          // 作業役のテストの紐づけ（#347 の 4 つ目）。enforce なら紐づかないテストを不合格に数える
+          ...(quality?.links?.status === "listed" && quality.links.tests.length > 0
+            ? { testLinks: { tests: quality.links.tests, enforce: qualityMode === "enforce" } }
+            : {}),
           outDir: join(runDir, evaluatorDir),
           env,
           runId,
@@ -2387,6 +2392,35 @@ async function runAttempts(
           reason: evaluation.reason,
           durationMs: evaluation.durationMs,
           costUsd: evaluation.costUsd,
+        };
+        if (qualitySummary !== null && evaluation.verdict !== null) {
+          const judged = evaluation.verdict.testLinks;
+          if (judged.length > 0) {
+            const unlinked = unlinkedTests(evaluation.verdict).length;
+            qualitySummary = {
+              ...qualitySummary,
+              linkedTests: judged.length - unlinked,
+              unlinkedTests: unlinked,
+            };
+          }
+        }
+      } else if (
+        qualityMode === "enforce" &&
+        quality !== null &&
+        quality.status === "passed" &&
+        quality.links?.status === "listed" &&
+        quality.links.tests.length > 0
+      ) {
+        // 評価役を起動しないと紐づけを確かめられないので、enforce なら人に回す（承認判定の test_quality_unverified）
+        quality = {
+          ...quality,
+          status: "unverified",
+          reason: "評価役が off なので、作業役のテストの紐づけを判定していません",
+        };
+        qualitySummary = {
+          ...(qualitySummary as TestQualityAttemptSummary),
+          status: quality.status,
+          reason: quality.reason,
         };
       }
       const observed = [...observationsOf(gate, evaluation, evaluatorMode), ...qualityObserved];

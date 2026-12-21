@@ -183,6 +183,14 @@ export const projectConfigs = {
     modes: { testQuality: "observe" },
     testQuality: { timeoutMs: 15_000, complexityCommand: [process.execPath, fakeLizard] },
   },
+  // テストの紐づけ（#347 の 4 つ目）。enforce なら紐づかないテストで作業役にやり直させる。ミューテーションは動かさない
+  "test-quality-links": {
+    ...config,
+    tests: ["tests/"],
+    issueLabels: ["okloom", "example:test-quality-links"],
+    modes: { testQuality: "enforce" },
+    testQuality: { complexityCommand: [process.execPath, fakeLizard], mutation: false },
+  },
   // ①②③ をすべて off にする。検証の方法は「なし」として残す
   "relaxed-off": {
     ...config,
@@ -495,7 +503,11 @@ export function incidentEvaluator(promptIncludes: readonly string[]): FakeRun {
 }
 
 /** 評価役の 1 回分：完了条件 1 つの判定を返す */
-export function evaluator(pass: boolean): FakeRun {
+/**
+ * 評価役の 1 回分。testLinks を渡すと、作業役のテストの紐づけの判定（#347 の 4 つ目）も返す。テストの ID ごとに、
+ * 紐づけ先がなければ空（紐づかない）、あれば完了条件 1 に紐づける
+ */
+export function evaluator(pass: boolean, testLinks?: Readonly<Record<string, boolean>>): FakeRun {
   return {
     expect: { agent: "okloom:evaluator", promptIncludes: ["src/value.txt が ok になっている"] },
     structuredOutput: {
@@ -509,6 +521,15 @@ export function evaluator(pass: boolean): FakeRun {
       ],
       concerns: [],
       summary: pass ? "完了条件を満たしている" : "完了条件 1 を満たしていない",
+      ...(testLinks === undefined
+        ? {}
+        : {
+            testLinks: Object.entries(testLinks).map(([test, linked]) => ({
+              test,
+              links: linked ? [{ kind: "criterion", ref: "1" }] : [],
+              reason: linked ? "value が ok かを確かめる" : "何も確かめていない空のテスト",
+            })),
+          }),
     },
     result: "判定しました",
     costUsd: 0.25,

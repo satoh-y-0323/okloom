@@ -712,3 +712,166 @@ test("障害の Issue なら、報告の項目をすべて Issue のデータの
   );
   assert.match(prompt, /「再現手順」「環境」「ログやエラーの出力」と照らして判定して/);
 });
+
+test("テストの紐づけの判定（#347 の 4 つ目）：テストごとに 1 つずつ要り、完了条件への紐づけは番号の範囲で、enforce なら紐づかないテストで不合格", () => {
+  const ids = ["src/a.test.ts:3", "src/a.test.ts:9"];
+  const links = [
+    {
+      test: "src/a.test.ts:3",
+      links: [{ kind: "criterion", ref: " 2 " }],
+      reason: "期限を確かめる",
+    },
+    { test: "src/a.test.ts:9", links: [], reason: "実装をなぞるだけで何も確かめていない" },
+  ];
+  const ok = validateVerdict({ ...good, testLinks: links }, 2, [], [], ids);
+  assert.ok(ok.ok);
+  assert.deepEqual(ok.verdict.testLinks[0]?.links, [{ kind: "criterion", ref: "2" }]);
+  // observe（requireTestLinks が false）では合否に使わない
+  assert.equal(verdictPasses(ok.verdict), true);
+  assert.equal(verdictPasses(ok.verdict, true), false);
+  const linked = validateVerdict(
+    {
+      ...good,
+      testLinks: [
+        links[0],
+        {
+          test: "src/a.test.ts:9",
+          links: [{ kind: "rule", ref: "CONTRIBUTING.md の入力の検証" }],
+          reason: "決まり",
+        },
+      ],
+    },
+    2,
+    [],
+    [],
+    ids,
+  );
+  assert.ok(linked.ok);
+  assert.equal(verdictPasses(linked.verdict, true), true);
+  // 判定させるテストがなければ、項目がないか空の配列だけ
+  const none = validateVerdict(good, 2);
+  assert.ok(none.ok);
+  assert.deepEqual(none.verdict.testLinks, []);
+  assert.equal(validateVerdict({ ...good, testLinks: links }, 2).ok, false);
+
+  const broken: [unknown, RegExp][] = [
+    [[links[0]], /紐づけを判定するテスト src\/a\.test\.ts:9 の判定がありません/],
+    [[links[0], links[0], links[1]], /test src\/a\.test\.ts:3 が重複しています/],
+    [
+      [{ ...links[0], test: "src/b.test.ts:1" }, links[1]],
+      /"src\/b\.test\.ts:1" は紐づけを判定するテストにありません/,
+    ],
+    [
+      [{ ...links[0], links: [{ kind: "criterion", ref: "3" }] }, links[1]],
+      /完了条件の番号（1〜2）にありません/,
+    ],
+    [
+      [{ ...links[0], links: [{ kind: "criterion", ref: "一" }] }, links[1]],
+      /完了条件の番号（1〜2）にありません/,
+    ],
+    [
+      [{ ...links[0], links: [{ kind: "issue", ref: "1" }] }, links[1]],
+      /kind は "criterion"・"rule"・"bug" のどれか/,
+    ],
+    [[{ ...links[0], links: [{ kind: "bug", ref: " " }] }, links[1]], /ref が空です/],
+    [[{ ...links[0], links: "なし" }, links[1]], /links が配列ではありません/],
+    [[{ ...links[0], reason: "" }, links[1]], /reason が空です/],
+  ];
+  for (const [value, problem] of broken) {
+    const validation = validateVerdict({ ...good, testLinks: value }, 2, [], [], ids);
+    assert.ok(!validation.ok);
+    if (!validation.ok) assert.match(validation.problems.join("\n"), problem);
+  }
+
+  const schema = verdictSchema([], [], ids) as {
+    required: string[];
+    properties: {
+      testLinks: {
+        items: {
+          required: string[];
+          properties: {
+            test: { enum: string[] };
+            links: { items: { properties: { kind: { enum: string[] } } } };
+          };
+        };
+      };
+    };
+  };
+  assert.ok(schema.required.includes("testLinks"));
+  assert.deepEqual(schema.properties.testLinks.items.required, ["test", "links", "reason"]);
+  assert.deepEqual(schema.properties.testLinks.items.properties.test.enum, ids);
+  assert.deepEqual(schema.properties.testLinks.items.properties.links.items.properties.kind.enum, [
+    "criterion",
+    "rule",
+    "bug",
+  ]);
+});
+
+test("作業役のテストがあれば、プロンプトで ID と宣言の行だけを渡して紐づけを判定させる（#347 の 4 つ目）", () => {
+  const tests = [
+    {
+      id: "src/a.test.ts:3",
+      file: "src/a.test.ts",
+      line: 3,
+      name: 'test("期限を表示する", () => {',
+    },
+  ];
+  const without = buildEvaluatorPrompt(promptInput);
+  assert.doesNotMatch(without, /testLinks/);
+  const observe = buildEvaluatorPrompt({ ...promptInput, testLinks: { tests, enforce: false } });
+  assert.match(observe, /\n5\. 下の「作業役のテスト」は、作業役が足した・変えたテストを/);
+  assert.match(observe, /紐づかないテストは記録するだけで、合否には使わない/);
+  assert.match(observe, /- testLinks: 下の「作業役のテスト」の 1 つにつき 1 つ/);
+  // 宣言の行は JSON の文字列としてデータで渡し、本文は渡さない
+  assert.match(
+    observe,
+    /## 作業役のテスト（紐づけを判定する単位。[^\n]*）\n```json\n\[\n {2}\{\n {4}"test": "src\/a\.test\.ts:3",\n {4}"declaration": "test\(\\"期限を表示する\\", \(\) => \{"\n {2}\}\n\]\n```/,
+  );
+  assert.doesNotMatch(observe, /作業役のテストがすべて何かに紐づく/);
+  const enforce = buildEvaluatorPrompt({ ...promptInput, testLinks: { tests, enforce: true } });
+  assert.match(enforce, /紐づかないテストが 1 つでもあれば不合格になり、作業役にやり直させる/);
+  assert.match(enforce, /criteria と concerns と testLinks から決めます/);
+  assert.match(enforce, /test_bypass がなく、作業役のテストがすべて何かに紐づく なら合格/);
+});
+
+test("enforce で紐づかないテストは、PR の表と作業役への理由に ID と評価役の理由をそのまま載せる（#347 の 4 つ目）", () => {
+  const validation = validateVerdict(
+    {
+      ...good,
+      testLinks: [
+        {
+          test: "src/a.test.ts:3",
+          links: [
+            { kind: "criterion", ref: "1" },
+            { kind: "bug", ref: "#12 の重複" },
+          ],
+          reason: "期限",
+        },
+        { test: "src/a.test.ts:9", links: [], reason: "何も確かめていない | 定数を比べるだけ" },
+      ],
+    },
+    2,
+    [],
+    [],
+    ["src/a.test.ts:3", "src/a.test.ts:9"],
+  );
+  assert.ok(validation.ok);
+  const enforced = result({ verdict: validation.verdict, testLinksEnforced: true });
+  const report = formatEvaluationReport(enforced);
+  assert.match(report, /\*\*テストの紐づけ\*\*（enforce。紐づかないテストは不合格）/);
+  assert.match(report, /\| `src\/a\.test\.ts:3` \| 完了条件 1、バグ：#12 の重複 \| 期限 \|/);
+  assert.match(
+    report,
+    /\| `src\/a\.test\.ts:9` \| 紐づかない \| 何も確かめていない \\\| 定数を比べるだけ \|/,
+  );
+  const feedback = formatEvaluationFeedback(enforced);
+  assert.match(
+    feedback,
+    /- テスト `src\/a\.test\.ts:9` は、完了条件・リポジトリの決まり・直したバグのどれにも紐づかないと評価役が判定しました（評価役の理由：何も確かめていない \| 定数を比べるだけ）/,
+  );
+  assert.ok(!feedback.includes("src/a.test.ts:3"));
+  // observe では表に記録だけと書き、作業役への理由には載せない
+  const observed = result({ verdict: validation.verdict, testLinksEnforced: false });
+  assert.match(formatEvaluationReport(observed), /\*\*テストの紐づけ\*\*（記録だけ）/);
+  assert.ok(!formatEvaluationFeedback(observed).includes("src/a.test.ts:9"));
+});

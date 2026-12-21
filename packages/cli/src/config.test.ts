@@ -92,6 +92,7 @@ test("最小の設定に既定値を埋める", () => {
       mutation: true,
       parameterize: true,
       minSameShapeTests: 3,
+      links: true,
     },
   });
 });
@@ -105,6 +106,7 @@ test("テストの品質の硬いルール（testQuality）を読む。書かな
       mutation: false,
       parameterize: false,
       minSameShapeTests: 4,
+      links: false,
     },
   });
   assert.ok(result.ok);
@@ -116,6 +118,7 @@ test("テストの品質の硬いルール（testQuality）を読む。書かな
     mutation: false,
     parameterize: false,
     minSameShapeTests: 4,
+    links: false,
   });
   const broken = validateConfig({
     ...minimal,
@@ -125,6 +128,7 @@ test("テストの品質の硬いルール（testQuality）を読む。書かな
       mutation: "yes",
       parameterize: 1,
       minSameShapeTests: 1,
+      links: "no",
       extra: 1,
     },
   });
@@ -134,6 +138,7 @@ test("テストの品質の硬いルール（testQuality）を読む。書かな
   assert.ok(broken.problems.some((p) => p.startsWith("testQuality.mutation:")));
   assert.ok(broken.problems.some((p) => p.startsWith("testQuality.parameterize:")));
   assert.ok(broken.problems.some((p) => p.startsWith("testQuality.minSameShapeTests:")));
+  assert.ok(broken.problems.some((p) => p.startsWith("testQuality.links:")));
   assert.ok(broken.problems.some((p) => p.includes("testQuality.extra")));
 });
 
