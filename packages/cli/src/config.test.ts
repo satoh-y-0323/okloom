@@ -87,6 +87,7 @@ test("最小の設定に既定値を埋める", () => {
       maxCcnIncrease: 5,
       maxFunctionCcn: 15,
       complexityCommand: null,
+      mutation: true,
     },
   });
 });
@@ -94,7 +95,7 @@ test("最小の設定に既定値を埋める", () => {
 test("テストの品質の硬いルール（testQuality）を読む。書かなかった項目は既定値で、不正な値と知らない項目は示す（#347）", () => {
   const result = validateConfig({
     ...minimal,
-    testQuality: { maxCcnIncrease: 3, complexityCommand: ["lizard"] },
+    testQuality: { maxCcnIncrease: 3, complexityCommand: ["lizard"], mutation: false },
   });
   assert.ok(result.ok);
   assert.deepEqual(result.config.testQuality, {
@@ -102,14 +103,16 @@ test("テストの品質の硬いルール（testQuality）を読む。書かな
     maxCcnIncrease: 3,
     maxFunctionCcn: 15,
     complexityCommand: ["lizard"],
+    mutation: false,
   });
   const broken = validateConfig({
     ...minimal,
-    testQuality: { maxFunctionCcn: 0, complexityCommand: [], extra: 1 },
+    testQuality: { maxFunctionCcn: 0, complexityCommand: [], mutation: "yes", extra: 1 },
   });
   assert.ok(!broken.ok);
   assert.ok(broken.problems.some((p) => p.startsWith("testQuality.maxFunctionCcn:")));
   assert.ok(broken.problems.some((p) => p.startsWith("testQuality.complexityCommand:")));
+  assert.ok(broken.problems.some((p) => p.startsWith("testQuality.mutation:")));
   assert.ok(broken.problems.some((p) => p.includes("testQuality.extra")));
 });
 

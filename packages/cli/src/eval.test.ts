@@ -426,16 +426,23 @@ test("テストの品質の段を動かした実行だけを、テストの数�
       { testQuality: quality(2, 3, 0) },
       { testQuality: quality(1, null, 0) },
       { testQuality: quality(0, 12, 1) },
+      // ミューテーションを動かせた実行（何も見つけないテストを見分けたもの・見分けられなかったもの）
+      { testQuality: { ...quality(0, null, 0), mutantsSurvived: 4, uselessTests: 2 } },
+      { testQuality: { ...quality(0, null, 0), mutantsSurvived: 1, uselessTests: null } },
       { testQuality: null },
       {},
     ]),
     {
-      runs: 3,
+      runs: 5,
       testsAdded: 3,
-      testsRemoved: 3,
+      testsRemoved: 5,
       complexityMeasured: 2,
       complexityDelta: 15,
       violations: 1,
+      mutationMeasured: 2,
+      mutantsSurvived: 5,
+      uselessMeasured: 1,
+      uselessTests: 2,
     },
   );
 });

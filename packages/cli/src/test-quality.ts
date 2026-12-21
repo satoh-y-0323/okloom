@@ -2,7 +2,7 @@
  * テストの品質の硬いルール（docs/decisions.md「#347」、docs/architecture.md 8 章）。
  *
  * 検証ゲートの ①② に合格した後、評価役の前に、作業役の差分（ベースのコミットから HEAD まで）にだけ効かせて決定論で測る。
- * いまある観点は次の 2 つ（ミューテーション・パラメータ化・紐づかないテストは後の PR で足す）。
+ * いまある観点は次の 3 つ（パラメータ化・紐づかないテストは後の PR で足す）。
  *
  * - テストの数：変わったテストのファイル（設定の tests と e2e.tests の中）で、テストの宣言（TypeScript・JavaScript は
  *   `test(`・`it(`、Python は `def test_`）をベースと HEAD で数えた差。道具を使わず Okloom が数える。合否には使わず、
@@ -11,25 +11,34 @@
  *   差し替えられる）でベースと HEAD の両方で測り、差分で足した行を含む関数（変わった関数）ごとに循環的複雑度（CCN）と
  *   引数の数を比べる。関数 1 つの CCN の増えが設定の maxCcnIncrease を超えるか、足した・増やした関数の CCN が
  *   maxFunctionCcn を超えたら、閾値を超えたとする
+ * - ミューテーション：変わったコードのファイル（テストを除く）に、スタックパックの kind が mutation の道具で変異を作り、
+ *   作業役が足した行の変異のうちテストが見つけないもの（生き残り）と、作業役のテストのうち何も見つけないもの（削除か
+ *   統合の候補）を示す。合否には使わない（作業役に差し戻さない）。処理は mutation.ts
  *
- * 結果は passed（閾値の中）・failed（閾値を超えた）・unverified（道具がない・動かない・時間切れで確かめられなかった）。
+ * 結果は passed（閾値の中）・failed（複雑さが閾値を超えた）・unverified（道具がない・動かない・時間切れ・ミューテーションで
+ * 何も見つけないテストを見分けられないなどで確かめられなかった）。
  * モード（設定の modes.testQuality）による扱いは呼ぶ側（run.ts）が決める：enforce の failed は作業役にやり直させ、
  * enforce の unverified は合格しても人に回す（承認判定の test_quality_unverified）。observe はどちらも記録だけ。
  */
-import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { killTree } from "./claude.ts";
-import { withoutCloudCredentials } from "./cloud-env.ts";
 import {
   isE2eTestPath,
   isTestPath,
   type Mode,
   type OkloomConfig,
-  projectCommandEnv,
   type TestQualitySettings,
 } from "./config.ts";
+import {
+  describeMutant,
+  emptyMutation,
+  type MutationResult,
+  runMutation,
+  summarizeMutation,
+} from "./mutation.ts";
+import { runQualityTool } from "./quality-tool-run.ts";
 import { loadPacks, qualityToolsFor, type StackPack, testDeclarationFor } from "./stack-pack.ts";
 
 /** 出力先に書く結果のファイル名 */
@@ -142,6 +151,8 @@ export type TestQualityResult = {
   };
   readonly tests: TestCounts;
   readonly complexity: ComplexityResult;
+  /** ミューテーション（mutation.ts）。設定の testQuality.mutation が false なら status が disabled */
+  readonly mutation: MutationResult;
 };
 
 /** 数えないファイル（文書・データ・画像など、コードでないもの）の拡張子 */
@@ -369,82 +380,6 @@ function git(args: readonly string[], cwd: string): GitOut {
   return { ok: true, out: result.stdout };
 }
 
-type ToolRun =
-  | { readonly kind: "ok"; readonly stdout: string }
-  | { readonly kind: "unavailable" | "failed" | "timeout"; readonly reason: string };
-
-/** 道具をシェルを通さずに動かす。時間の上限を超えたら子孫ごと止める */
-function runTool(
-  argv: readonly string[],
-  cwd: string,
-  env: NodeJS.ProcessEnv,
-  timeoutMs: number,
-  logPath: string,
-): Promise<ToolRun> {
-  return new Promise((resolvePromise) => {
-    const [program, ...args] = argv;
-    if (program === undefined || timeoutMs <= 0) {
-      resolvePromise({ kind: "timeout", reason: "時間の上限に達したので動かしませんでした" });
-      return;
-    }
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let spawnError: string | null = null;
-    let child: ChildProcess;
-    try {
-      child = spawn(program, args, {
-        cwd,
-        // クラウドの認証情報とランナーの内部の変数を渡さない（gate.ts の executeCommand と同じ）
-        env: projectCommandEnv(withoutCloudCredentials(env), argv.join(" ")),
-        stdio: ["ignore", "pipe", "pipe"],
-        detached: process.platform !== "win32",
-        windowsHide: true,
-      });
-    } catch (error) {
-      resolvePromise({
-        kind: "unavailable",
-        reason: `${program} を起動できません: ${String(error)}`,
-      });
-      return;
-    }
-    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killTree(child, "SIGKILL");
-    }, timeoutMs);
-    child.on("error", (error) => {
-      spawnError = error.message;
-    });
-    child.on("close", (exitCode) => {
-      clearTimeout(timer);
-      writeFileSync(logPath, `$ ${argv.join(" ")}\n${stdout}\n--- stderr ---\n${stderr}`);
-      const tailOf = (text: string): string => text.trim().slice(-1000);
-      if (spawnError !== null) {
-        resolvePromise({
-          kind: "unavailable",
-          reason: `${program} を起動できません（入っていないかもしれません）: ${spawnError}`,
-        });
-      } else if (timedOut) {
-        resolvePromise({
-          kind: "timeout",
-          reason: `時間の上限（${timeoutMs} ミリ秒）を超えました`,
-        });
-      } else if (exitCode !== 0) {
-        resolvePromise({
-          kind: "failed",
-          reason: `${argv.join(" ")} が終了コード ${exitCode} で終わりました: ${tailOf(stderr || stdout)}`,
-        });
-      } else resolvePromise({ kind: "ok", stdout });
-    });
-  });
-}
-
 export type TestQualityOptions = {
   /** 作業役の worktree（リポジトリのルート） */
   readonly worktreeDir: string;
@@ -496,6 +431,7 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
     tests: TestCounts,
     complexity: ComplexityResult,
     gitError: string | null = null,
+    mutation: MutationResult = emptyMutation("disabled", null),
   ): TestQualityResult => {
     let status: TestQualityStatus = "passed";
     let reason: string | null = null;
@@ -514,6 +450,15 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
     } else if (tests.unverified.length > 0) {
       status = "unverified";
       reason = `テストの宣言の見分け方がスタックパックになく、テストを数えていないファイルがあります（${tests.unverified.join("、")}）`;
+    } else if (!["measured", "no_files", "disabled"].includes(mutation.status)) {
+      status = "unverified";
+      reason = `ミューテーション：${mutation.reason ?? mutation.status}`;
+    } else if (mutation.unmeasured.length > 0) {
+      status = "unverified";
+      reason = `合うミューテーションの道具がなく変異を作っていないファイルがあります（${mutation.unmeasured.join("、")}）`;
+    } else if (mutation.tests.unverified !== null) {
+      status = "unverified";
+      reason = mutation.tests.unverified;
     }
     const result: TestQualityResult = {
       startedAt: new Date(started).toISOString(),
@@ -530,6 +475,7 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
       },
       tests,
       complexity,
+      mutation,
     };
     writeFileSync(join(outDir, TEST_QUALITY_RESULT_FILE), `${JSON.stringify(result, null, 2)}\n`);
     return result;
@@ -611,113 +557,174 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
   const tests: TestCounts = { added, removed, files: testFiles, unverified: testsUnverified };
 
   // 複雑さ
-  const codeFiles = changed
-    .filter((c) => c.status !== "D" && !NON_CODE_EXTENSIONS.has(extensionOf(c.path)))
-    .map((c) => c.path);
-  if (codeFiles.length === 0) return finish(tests, emptyComplexity("no_files", null));
-  const groups: { tool: ComplexityToolUse; paths: readonly string[] }[] = [];
-  let unmeasured: string[] = [];
-  if (settings.complexityCommand !== null) {
-    groups.push({
-      tool: {
-        id: "config",
-        version: null,
-        command: settings.complexityCommand,
-        origin: "config",
-        packId: null,
-      },
-      paths: codeFiles,
-    });
-  } else {
-    const chosen = qualityToolsFor("complexity", codeFiles, packs);
-    const replaced = complexityCommandFromEnv(env);
-    for (const { tool, packId, paths } of chosen) {
+  type Measured = { complexity: ComplexityResult; gitError: string | null };
+  const done = (complexity: ComplexityResult, gitError: string | null = null): Measured => ({
+    complexity,
+    gitError,
+  });
+  const measureComplexity = async (): Promise<Measured> => {
+    const codeFiles = changed
+      .filter((c) => c.status !== "D" && !NON_CODE_EXTENSIONS.has(extensionOf(c.path)))
+      .map((c) => c.path);
+    if (codeFiles.length === 0) return done(emptyComplexity("no_files", null));
+    const groups: { tool: ComplexityToolUse; paths: readonly string[] }[] = [];
+    let unmeasured: string[] = [];
+    if (settings.complexityCommand !== null) {
       groups.push({
-        tool:
-          replaced === null
-            ? { id: tool.id, version: tool.version, command: tool.command, origin: "pack", packId }
-            : { id: tool.id, version: null, command: replaced, origin: "env", packId },
-        paths,
+        tool: {
+          id: "config",
+          version: null,
+          command: settings.complexityCommand,
+          origin: "config",
+          packId: null,
+        },
+        paths: codeFiles,
       });
-    }
-    const measured = new Set(chosen.flatMap((c) => c.paths));
-    unmeasured = codeFiles.filter((path) => !measured.has(path));
-  }
-  if (groups.length === 0) {
-    return finish(
-      tests,
-      emptyComplexity(
-        "unavailable",
-        "変わったファイルに合う複雑さの道具が、スタックパックにありません",
-        unmeasured,
-      ),
-    );
-  }
-
-  const addedDiff = git(
-    ["diff", "-U0", "--no-renames", "--no-color", baseRef, headCommit, "--", ...codeFiles],
-    worktreeDir,
-  );
-  if (!addedDiff.ok) {
-    return finish(tests, emptyComplexity("failed", addedDiff.error), addedDiff.error);
-  }
-  const addedLines = parseAddedLines(addedDiff.out);
-  const scratch = mkdtempSync(join(tmpdir(), "okloom-test-quality-"));
-  try {
-    const allBefore: LizardFunction[] = [];
-    const allAfter: LizardFunction[] = [];
-    const files: string[] = [];
-    for (const [index, group] of groups.entries()) {
-      for (const side of ["before", "after"] as const) {
-        const root = join(scratch, `${index}-${side}`);
-        mkdirSync(root, { recursive: true });
-        const present: string[] = [];
-        for (const path of group.paths) {
-          const text = show(side === "before" ? baseRef : headCommit, path);
-          if (text === null) continue;
-          const target = join(root, ...path.split("/"));
-          mkdirSync(dirname(target), { recursive: true });
-          writeFileSync(target, text);
-          present.push(path);
-        }
-        if (present.length === 0) continue;
-        const run = await runTool(
-          [...group.tool.command, "--csv", ...present],
-          root,
-          env,
-          deadline - Date.now(),
-          join(outDir, "logs", `complexity-${index}-${side}.log`),
-        );
-        if (run.kind !== "ok") {
-          return finish(tests, {
-            ...emptyComplexity(run.kind, run.reason, unmeasured),
-            tools: groups.map((g) => g.tool),
-          });
-        }
-        const parsed = parseLizardCsv(run.stdout);
-        if (side === "before") allBefore.push(...parsed);
-        else allAfter.push(...parsed);
+    } else {
+      const chosen = qualityToolsFor("complexity", codeFiles, packs);
+      const replaced = complexityCommandFromEnv(env);
+      for (const { tool, packId, paths } of chosen) {
+        groups.push({
+          tool:
+            replaced === null
+              ? {
+                  id: tool.id,
+                  version: tool.version,
+                  command: tool.command,
+                  origin: "pack",
+                  packId,
+                }
+              : { id: tool.id, version: null, command: replaced, origin: "env", packId },
+          paths,
+        });
       }
-      files.push(...group.paths);
+      const measured = new Set(chosen.flatMap((c) => c.paths));
+      unmeasured = codeFiles.filter((path) => !measured.has(path));
     }
-    const { functions, violations } = compareComplexity(allBefore, allAfter, addedLines, settings);
-    const sum = (list: readonly LizardFunction[]): number =>
-      list.reduce((total, fn) => total + fn.ccn, 0);
-    return finish(tests, {
-      status: "measured",
-      reason: null,
-      tools: groups.map((g) => g.tool),
-      files,
-      unmeasured,
-      totalBefore: sum(allBefore),
-      totalAfter: sum(allAfter),
-      delta: sum(allAfter) - sum(allBefore),
-      functions,
-      violations,
-    });
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    if (groups.length === 0) {
+      return done(
+        emptyComplexity(
+          "unavailable",
+          "変わったファイルに合う複雑さの道具が、スタックパックにありません",
+          unmeasured,
+        ),
+      );
+    }
+
+    const addedDiff = git(
+      ["diff", "-U0", "--no-renames", "--no-color", baseRef, headCommit, "--", ...codeFiles],
+      worktreeDir,
+    );
+    if (!addedDiff.ok) {
+      return done(emptyComplexity("failed", addedDiff.error), addedDiff.error);
+    }
+    const addedLines = parseAddedLines(addedDiff.out);
+    const scratch = mkdtempSync(join(tmpdir(), "okloom-test-quality-"));
+    try {
+      const allBefore: LizardFunction[] = [];
+      const allAfter: LizardFunction[] = [];
+      const files: string[] = [];
+      for (const [index, group] of groups.entries()) {
+        for (const side of ["before", "after"] as const) {
+          const root = join(scratch, `${index}-${side}`);
+          mkdirSync(root, { recursive: true });
+          const present: string[] = [];
+          for (const path of group.paths) {
+            const text = show(side === "before" ? baseRef : headCommit, path);
+            if (text === null) continue;
+            const target = join(root, ...path.split("/"));
+            mkdirSync(dirname(target), { recursive: true });
+            writeFileSync(target, text);
+            present.push(path);
+          }
+          if (present.length === 0) continue;
+          const run = await runQualityTool([...group.tool.command, "--csv", ...present], {
+            cwd: root,
+            env,
+            timeoutMs: deadline - Date.now(),
+            logPath: join(outDir, "logs", `complexity-${index}-${side}.log`),
+          });
+          if (run.kind !== "ok") {
+            return done({
+              ...emptyComplexity(run.kind, run.reason, unmeasured),
+              tools: groups.map((g) => g.tool),
+            });
+          }
+          const parsed = parseLizardCsv(run.stdout);
+          if (side === "before") allBefore.push(...parsed);
+          else allAfter.push(...parsed);
+        }
+        files.push(...group.paths);
+      }
+      const { functions, violations } = compareComplexity(
+        allBefore,
+        allAfter,
+        addedLines,
+        settings,
+      );
+      const sum = (list: readonly LizardFunction[]): number =>
+        list.reduce((total, fn) => total + fn.ccn, 0);
+      return done({
+        status: "measured",
+        reason: null,
+        tools: groups.map((g) => g.tool),
+        files,
+        unmeasured,
+        totalBefore: sum(allBefore),
+        totalAfter: sum(allAfter),
+        delta: sum(allAfter) - sum(allBefore),
+        functions,
+        violations,
+      });
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  };
+  const { complexity, gitError } = await measureComplexity();
+
+  // ミューテーション（変わったコードのファイルのうちテストでないもの。作業役が足した行にだけ数える）
+  if (!settings.mutation) {
+    return finish(tests, complexity, gitError, emptyMutation("disabled", null));
   }
+  const mutationFiles = changed
+    .filter(
+      (c) =>
+        c.status !== "D" &&
+        !NON_CODE_EXTENSIONS.has(extensionOf(c.path)) &&
+        !isTestPath(config, inProject(c.path)) &&
+        !isE2eTestPath(config, inProject(c.path)),
+    )
+    .map((c) => c.path);
+  let addedLines = new Map<string, Set<number>>();
+  if (mutationFiles.length > 0) {
+    const diff = git(
+      ["diff", "-U0", "--no-renames", "--no-color", baseRef, headCommit, "--", ...mutationFiles],
+      worktreeDir,
+    );
+    if (!diff.ok) {
+      return finish(tests, complexity, gitError ?? diff.error, emptyMutation("failed", diff.error));
+    }
+    addedLines = parseAddedLines(diff.out);
+  }
+  const mutation = await runMutation({
+    worktreeDir,
+    project,
+    codeFiles: mutationFiles,
+    addedLines,
+    workerTestFiles: changed
+      .filter(
+        (c) =>
+          c.status !== "D" &&
+          (isTestPath(config, inProject(c.path)) || isE2eTestPath(config, inProject(c.path))),
+      )
+      .map((c) => c.path),
+    packs,
+    env,
+    deadline,
+    logDir: join(outDir, "logs"),
+    deny: config.production.deny,
+  });
+  return finish(tests, complexity, gitError, mutation);
 }
 
 /** 1 行の要約（ログと実行記録の試行の要約に使う） */
@@ -733,7 +740,7 @@ export function summarizeTestQuality(result: TestQualityResult): string {
     result.tests.unverified.length === 0
       ? ""
       : `（数えていないテストのファイル ${result.tests.unverified.length} 個）`;
-  return `テスト +${result.tests.added} / -${result.tests.removed}${unverified}、${complexity}`;
+  return `テスト +${result.tests.added} / -${result.tests.removed}${unverified}、${complexity}、${summarizeMutation(result.mutation)}`;
 }
 
 /** 作業役に返す理由（enforce で閾値を超えたとき） */
@@ -803,7 +810,81 @@ export function formatTestQualitySection(result: TestQualityResult): string {
       `- テストの宣言の見分け方がスタックパックになく数えていないテストのファイル：${result.tests.unverified.join("、")}`,
     );
   }
+  // 表の直後に箇条書きを続けると表の行として読まれるので、空の行を挟む
+  if (lines.at(-1)?.startsWith("|") === true) lines.push("");
+  lines.push(...formatMutationLines(result.mutation));
   return lines.join("\n");
+}
+
+/** テスト 1 つの見せ方。名前がファイルのパスと同じ（テストの単位がファイル）ならパスだけ */
+function testLabel(t: { readonly file: string; readonly name: string }): string {
+  return t.file === t.name || t.file.endsWith(`/${t.name}`) ? t.file : `${t.file} ${t.name}`;
+}
+
+/** PR の本文の節のうち、ミューテーションの行 */
+function formatMutationLines(m: MutationResult): string[] {
+  if (m.status === "disabled")
+    return ["- ミューテーション：設定（testQuality.mutation）で止めています"];
+  if (m.status === "no_files") return ["- ミューテーション：変異を作るコードの変更がありません"];
+  const lines: string[] = [];
+  if (m.status !== "measured") {
+    lines.push(`- ミューテーション：確かめられませんでした（${m.reason ?? m.status}）`);
+  } else {
+    const tools = m.tools
+      .map((t) => `${t.id}${t.version === null ? "" : ` ${t.version}`}`)
+      .join("、");
+    lines.push(
+      `- ミューテーション（作業役が足した行の変異）：${m.counts.total} 個のうち、テストが見つけた ${m.counts.detected}・生き残り ${m.counts.survived}${m.counts.other > 0 ? `・道具の誤りなど ${m.counts.other}` : ""}。道具：${tools}`,
+    );
+    if (m.survivors.length > 0) {
+      lines.push(
+        "",
+        "生き残った変異（作業役の変更のうち、テストで見つからないもの）：",
+        "",
+        ...m.survivors.slice(0, 20).map((mutant) => `- ${cell(describeMutant(mutant))}`),
+      );
+      if (m.survivors.length > 20)
+        lines.push(`- ほか ${m.survivors.length - 20} 個（実行記録の test-quality.json）`);
+      lines.push("");
+    }
+    const unit = m.tests.unit === "file" ? "テストのファイル" : "テスト";
+    if (m.tests.candidates.length > 0) {
+      lines.push(
+        `- 何も見つけない${unit}（削除か統合の候補。作業役の変異を通るのに 1 つも見つけない）：`,
+        ...m.tests.candidates.map((t) => `  - ${cell(testLabel(t))}（通った変異 ${t.covered} 個）`),
+      );
+    } else if (
+      m.tests.unverified === null &&
+      m.tests.effective.length + m.tests.undetermined.length > 0
+    ) {
+      lines.push(`- 何も見つけない${unit}：ありません`);
+    }
+    if (m.tests.undetermined.length > 0) {
+      lines.push(
+        `- 作業役の変異を 1 つも通らず判定できない${unit}：${m.tests.undetermined.map(testLabel).join("、")}`,
+      );
+    }
+  }
+  if (m.tests.unverified !== null) lines.push(`- ${m.tests.unverified}`);
+  if (m.unmeasured.length > 0) {
+    lines.push(
+      `- 合うミューテーションの道具がなく変異を作っていないファイル：${m.unmeasured.join("、")}`,
+    );
+  }
+  if (m.restore !== null && m.restore.changed.length > 0) {
+    lines.push(
+      m.restore.restored
+        ? `- 道具が worktree を書き換えたので HEAD に戻しました：${m.restore.changed.join("、")}`
+        : `- 道具が書き換えた worktree を元に戻せませんでした：${m.restore.error ?? m.restore.changed.join("、")}`,
+    );
+  }
+  const left = m.leftoverProcesses;
+  if (left.length > 0) {
+    lines.push(
+      `- 道具が残したプロセス：止めた ${left.filter((p) => p.stopped).length} 件・止められなかった ${left.filter((p) => !p.stopped).length} 件`,
+    );
+  }
+  return lines;
 }
 
 /** 実行記録の試行に残す要約 */
@@ -820,5 +901,11 @@ export function testQualityAttemptSummary(dir: string, result: TestQualityResult
     complexityStatus: c.status,
     complexityDelta: c.status === "measured" ? c.delta : null,
     violations: c.violations.length,
+    mutationStatus: result.mutation.status,
+    mutantsSurvived: result.mutation.status === "measured" ? result.mutation.counts.survived : null,
+    uselessTests:
+      result.mutation.status === "measured" && result.mutation.tests.unverified === null
+        ? result.mutation.tests.candidates.length
+        : null,
   };
 }

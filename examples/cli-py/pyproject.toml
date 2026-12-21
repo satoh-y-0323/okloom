@@ -38,3 +38,8 @@ files = ["src", "tests"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["--strict-markers", "--import-mode=importlib"]
+
+# ミューテーションテストの mutmut（Okloom のテストの品質の段。スタックパック python-uv が版を固定して起動する）の設定。
+# mutmut はプロジェクトを mutants/ に写してテストを動かすので、E2E のテストが読むデータも写す
+[tool.mutmut]
+also_copy = ["data"]

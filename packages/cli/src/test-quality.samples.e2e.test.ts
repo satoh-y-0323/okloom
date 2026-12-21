@@ -3,7 +3,11 @@
  * 本物のサンプルアプリ（examples/api-ts・examples/cli-py）の写しにかけ、閾値の中の変更が通り、分岐の多い関数を足した
  * 変更が落ちることを確かめる。lizard の CSV の形が変わったときに、偽の lizard では気づけないのを補う。
  *
- * lizard は uvx で取ってきて動かすので、uv とネットが要る。そのため環境変数 OKLOOM_TEST_QUALITY_SAMPLES にサンプルの
+ * ミューテーションも、本物の道具（api-ts は Stryker、cli-py は mutmut。同梱のスタックパックの版とコマンド）で、setup
+ * （npm ci・uv sync）をした写しにかけ、何も見つけないテストが候補に出ること（Stryker）・テストのない関数の変異が
+ * 生き残りに出ること・見つけたテストを出さない道具では候補を出さずに未確認になること（mutmut）を確かめる。
+ *
+ * lizard は uvx、Stryker は npx、mutmut は uv で取ってきて動かすので、uv・npm とネットが要る。そのため環境変数 OKLOOM_TEST_QUALITY_SAMPLES にサンプルの
  * 名前（カンマ区切り）があるときだけ動かす。CI ではサンプルのジョブ（ci.yml）で動かす。
  *
  *   OKLOOM_TEST_QUALITY_SAMPLES=api-ts,cli-py node --import ./scripts/test-env.ts --test packages/cli/src/test-quality.samples.e2e.test.ts
@@ -27,8 +31,15 @@ import { runTestQuality } from "./test-quality.ts";
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 const selected = (process.env.OKLOOM_TEST_QUALITY_SAMPLES ?? "").split(",").map((n) => n.trim());
-// scripts/test-env.ts が偽の lizard に差し替える変数を除き、スタックパックの本物の lizard を使う
-const { OKLOOM_COMPLEXITY_COMMAND: _, ...realEnv } = process.env;
+// scripts/test-env.ts が偽の道具に差し替える変数を除き、スタックパックの本物の lizard・Stryker・mutmut を使う
+// node --test の子であることを示す NODE_TEST_CONTEXT も除く。残すと、Stryker が node --test で動かすプロジェクトの
+// テストが TAP ではなく node:test の内部の形で結果を出し、変異ごとの結果が RuntimeError になる
+const {
+  OKLOOM_COMPLEXITY_COMMAND: _complexity,
+  OKLOOM_MUTATION_COMMAND: _mutation,
+  NODE_TEST_CONTEXT: _testContext,
+  ...realEnv
+} = process.env;
 const workDir = mkdtempSync(join(tmpdir(), "okloom-test-quality-samples-"));
 after(() => rmSync(workDir, { recursive: true, force: true }));
 
@@ -100,6 +111,8 @@ for (const sample of ["api-ts", "cli-py"] as const) {
     );
     const parsed = parseConfig(configText, `examples/${sample}/.okloom/config.json`);
     const config = { ...parsed, modes: { ...parsed.modes, testQuality: "enforce" as const } };
+    // 複雑さの確かめでは、ミューテーション（setup が要る）を動かさない
+    const complexityOnly = { ...config, testQuality: { ...config.testQuality, mutation: false } };
 
     async function measure(name: string, branches: number) {
       const dir = copySample(sample, name);
@@ -114,10 +127,44 @@ for (const sample of ["api-ts", "cli-py"] as const) {
         baseRef,
         headCommit,
         projectDir: ".",
+        config: complexityOnly,
+        outDir: join(workDir, `${name}-out`),
+        env: realEnv,
+      });
+    }
+
+    /** 写しで setup を動かしてから、files を足したコミットを作り、ミューテーションまで測る */
+    async function mutate(name: string, files: Readonly<Record<string, string>>) {
+      const dir = copySample(sample, name);
+      for (const command of config.setup) {
+        const setup = spawnSync(command, {
+          cwd: dir,
+          shell: true,
+          encoding: "utf8",
+          timeout: 600_000,
+        });
+        assert.equal(setup.status, 0, `${command}: ${setup.stdout}\n${setup.stderr}`);
+      }
+      const baseRef = git(["rev-parse", "HEAD"], dir).trim();
+      for (const [path, text] of Object.entries(files)) {
+        mkdirSync(dirname(join(dir, path)), { recursive: true });
+        appendFileSync(join(dir, path), text);
+      }
+      git(["add", "-A"], dir);
+      git(["commit", "--quiet", "-m", name], dir);
+      const headCommit = git(["rev-parse", "HEAD"], dir).trim();
+      const result = await runTestQuality({
+        worktreeDir: dir,
+        baseRef,
+        headCommit,
+        projectDir: ".",
         config,
         outDir: join(workDir, `${name}-out`),
         env: realEnv,
       });
+      // 道具が worktree に何も残していない（git の管理外の setup の出力は除く）
+      assert.equal(git(["status", "--porcelain"], dir), "", JSON.stringify(result.mutation));
+      return result;
     }
 
     test("分岐の少ない関数とテストを足した変更は、本物の lizard で測って閾値の中になる", async () => {
@@ -139,5 +186,72 @@ for (const sample of ["api-ts", "cli-py"] as const) {
       assert.equal(violation.name, name);
       assert.equal(violation.ccnAfter, 17);
     });
+
+    if (sample === "api-ts") {
+      test("作業役の変異を通るのに何も見つけないテストのファイルが候補に出て、確かめるテストは候補に出ない", async () => {
+        const result = await mutate("api_ts_mutation", {
+          "src/notes.ts":
+            "\nexport function doubleOrZero(n: number): number {\n  if (n < 0) return 0;\n  return n * 2;\n}\n",
+          "src/double.test.ts": [
+            'import assert from "node:assert/strict";',
+            'import { test } from "node:test";',
+            'import { doubleOrZero } from "./notes.ts";',
+            "",
+            'test("doubleOrZero は 2 倍にし、負の数は 0 にする", () => {',
+            "  assert.equal(doubleOrZero(3), 6);",
+            "  assert.equal(doubleOrZero(-1), 0);",
+            "  assert.equal(doubleOrZero(0), 0);",
+            "});",
+            "",
+          ].join("\n"),
+          "src/useless.test.ts": [
+            'import { test } from "node:test";',
+            'import { doubleOrZero } from "./notes.ts";',
+            "",
+            'test("doubleOrZero を呼ぶだけ", () => {',
+            "  doubleOrZero(3);",
+            "});",
+            "",
+          ].join("\n"),
+        });
+        const m = result.mutation;
+        assert.equal(m.status, "measured", JSON.stringify(m, null, 2));
+        assert.equal(m.tools[0]?.id, "stryker-mutation");
+        assert.ok(m.counts.total > 0, JSON.stringify(m.counts));
+        assert.ok(m.counts.detected > 0, JSON.stringify(m.counts));
+        assert.equal(m.tests.unit, "file");
+        assert.deepEqual(
+          m.tests.candidates.map((t) => t.file),
+          ["src/useless.test.ts"],
+          JSON.stringify(m.tests, null, 2),
+        );
+        assert.ok(
+          m.tests.effective.some((t) => t.file === "src/double.test.ts"),
+          JSON.stringify(m.tests, null, 2),
+        );
+      });
+    }
+
+    if (sample === "cli-py") {
+      test("テストのない関数の変異が生き残りに出て、見つけたテストを出さない道具では何も見つけないテストを未確認にする", async () => {
+        const result = await mutate("cli_py_mutation", {
+          "src/csvsum/aggregate.py":
+            "\n\ndef triple(n: int) -> int:\n    return n * 3\n\n\ndef untested(n: int) -> int:\n    return n + 7\n",
+          "tests/unit/test_aggregate.py":
+            "\n\ndef test_triple() -> None:\n    from csvsum.aggregate import triple\n\n    assert triple(2) == 6\n",
+        });
+        const m = result.mutation;
+        assert.equal(m.status, "measured", JSON.stringify(m, null, 2));
+        assert.equal(m.tools[0]?.id, "mutmut-mutation");
+        assert.ok(m.counts.detected > 0, JSON.stringify(m.counts));
+        assert.ok(
+          m.survivors.some((s) => s.file === "src/csvsum/aggregate.py"),
+          JSON.stringify(m.survivors, null, 2),
+        );
+        assert.equal(m.tests.candidates.length, 0);
+        assert.match(m.tests.unverified ?? "", /見つけたテストを出しません/);
+        assert.equal(result.status, "unverified", JSON.stringify(result, null, 2));
+      });
+    }
   });
 }

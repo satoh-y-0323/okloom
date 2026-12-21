@@ -158,6 +158,31 @@ export const projectConfigs = {
     modes: { testQuality: "enforce" },
     testQuality: { complexityCommand: ["okloom-no-such-complexity-tool"] },
   },
+  // ミューテーション（偽の道具 testing/fake-mutation.ts。scripts/test-env.ts が OKLOOM_MUTATION_COMMAND で渡す）。
+  // 作業役のテストの置き場所は tests/
+  "test-quality-mutation": {
+    ...config,
+    tests: ["tests/"],
+    issueLabels: ["okloom", "example:test-quality-mutation"],
+    modes: { testQuality: "observe" },
+    testQuality: { complexityCommand: [process.execPath, fakeLizard] },
+  },
+  // enforce でミューテーションの道具が落ちる。合格しても人に回す
+  "test-quality-mutation-fails": {
+    ...config,
+    tests: ["tests/"],
+    issueLabels: ["okloom", "example:test-quality-mutation-fails"],
+    modes: { testQuality: "enforce" },
+    testQuality: { complexityCommand: [process.execPath, fakeLizard] },
+  },
+  // ミューテーションの道具が worktree を書き換えたまま止まる（段の時間の上限で止める）
+  "test-quality-mutation-dirty": {
+    ...config,
+    tests: ["tests/"],
+    issueLabels: ["okloom", "example:test-quality-mutation-dirty"],
+    modes: { testQuality: "observe" },
+    testQuality: { timeoutMs: 15_000, complexityCommand: [process.execPath, fakeLizard] },
+  },
   // ①②③ をすべて off にする。検証の方法は「なし」として残す
   "relaxed-off": {
     ...config,

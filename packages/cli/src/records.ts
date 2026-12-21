@@ -37,6 +37,7 @@ import {
 import type { HttpSummary } from "./http-evidence.ts";
 import { INCIDENT_FIELD_IDS, type IncidentFields } from "./incident.ts";
 import { INVESTIGATION_STATUSES, type InvestigationRecord } from "./investigation.ts";
+import { MUTATION_STATUSES, type MutationStatus } from "./mutation.ts";
 import type { PerfMachine, PerfMetricSummary, PerfRecord, PerfStats } from "./perf.ts";
 import {
   REPORT_ROLES,
@@ -285,6 +286,12 @@ export type TestQualityAttemptSummary = {
   readonly complexityDelta: number | null;
   /** 閾値を超えた関数の数 */
   readonly violations: number;
+  /** ミューテーションの状態（#347 の 2 つ目の PR で足した項目。足す前の記録にはない） */
+  readonly mutationStatus?: MutationStatus;
+  /** 作業役が足した行の変異のうち、テストが見つけなかった数。動かせなければ null */
+  readonly mutantsSurvived?: number | null;
+  /** 作業役のテストのうち、何も見つけないもの（削除か統合の候補）の数。見分けられなければ null */
+  readonly uselessTests?: number | null;
 };
 
 /** 1 回の試行の性能の比較の要約。中身は run.json の perf（最後の比較）と、出力先の perf.json */
@@ -1045,6 +1052,19 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
                         ? null
                         : integerAt(o, "complexityDelta", qp, Number.MIN_SAFE_INTEGER),
                     violations: integerAt(o, "violations", qp, 0),
+                    ...(o.mutationStatus === undefined
+                      ? {}
+                      : {
+                          mutationStatus: oneOf(o, "mutationStatus", qp, MUTATION_STATUSES),
+                          mutantsSurvived:
+                            o.mutantsSurvived === null || o.mutantsSurvived === undefined
+                              ? null
+                              : integerAt(o, "mutantsSurvived", qp, 0),
+                          uselessTests:
+                            o.uselessTests === null || o.uselessTests === undefined
+                              ? null
+                              : integerAt(o, "uselessTests", qp, 0),
+                        }),
                   };
                 })(),
         }),

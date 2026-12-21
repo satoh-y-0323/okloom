@@ -87,6 +87,8 @@ export const SAMPLES_E2E_PATHS: readonly string[] = [
   "packages/cli/src/config.ts",
   // テストの品質の段（#347）と、その道具の版とコマンドを持つスタックパック
   "packages/cli/src/test-quality.ts",
+  "packages/cli/src/mutation.ts",
+  "packages/cli/src/quality-tool-run.ts",
   "packages/cli/src/stack-pack.ts",
   "packages/cli/packs/node-typescript.json",
   "packages/cli/packs/python-uv.json",

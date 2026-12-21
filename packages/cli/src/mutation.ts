@@ -1,0 +1,775 @@
+/**
+ * テストの品質の硬いルールのうち、ミューテーションテスト（docs/decisions.md「#347」、docs/architecture.md 8 章）。
+ *
+ * 作業役の差分で変わったコードのファイル（テストのファイルを除く）を、スタックパックの kind が mutation の道具で
+ * 拡張子ごとに選び、作業役の worktree（①② の setup 済み）のプロジェクトのディレクトリで動かす。数えるのは作業役が
+ * 変えたものだけ：
+ *
+ * - 変異は、作業役が足した行にかかるものだけを数える（道具が範囲を絞れれば足した行にだけ作らせ、絞れなければ全体に
+ *   作らせて結果を絞る）。既存のコードで生き残った変異は数えない
+ * - 何も見つけないテストを判定するのは、作業役が足した・変えたテストのファイルの中のテストだけ。変異を 1 つ以上通る
+ *   （coveredBy）のに 1 つも見つけない（killedBy）ものを、削除か統合の候補として示す。変異を 1 つも通らないテストは、
+ *   変異を作業役のコードに限るので判定できないとして別に記録する
+ * - 道具が変異ごとに見つけたテストを出さないとき（パックの capabilities.killers が false）は、候補を出さずに未確認とする
+ *
+ * 合否には使わず（作業役に差し戻さない）、実行記録・PR の本文・評価役に渡す事実に出す。道具がない・落ちた・
+ * 時間切れ・本番に触れるコマンドで止めた・worktree を元に戻せなかったときは「確かめられなかった」とし、enforce なら
+ * 呼ぶ側（test-quality.ts・run.ts）が人に回す。
+ *
+ * 道具は、ゲートのコマンドと同じ封じた環境で起動し（quality-tool-run.ts）、本番に触れるコマンドの判定
+ * （production-commands.ts と設定の production.deny）を当てる。動かした後は、道具が書いた出力（パックの outputs）を
+ * 消し、worktree が動かす前と違えば HEAD に戻す（作業役のコミットは HEAD にあるので、戻して失うものはない）
+ */
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, relative } from "node:path";
+import type { LeftoverProcess } from "./leftover-processes.ts";
+import { productionCommandsIn } from "./production-commands.ts";
+import { runQualityTool } from "./quality-tool-run.ts";
+import {
+  type JsonValue,
+  type MutationReportFormat,
+  type MutationTestUnit,
+  qualityToolsFor,
+  type StackPack,
+} from "./stack-pack.ts";
+
+export const MUTATION_STATUSES = [
+  "measured",
+  "no_files",
+  "disabled",
+  "unavailable",
+  "refused",
+  "failed",
+  "timeout",
+] as const;
+export type MutationStatus =
+  /** 動かして結果を読んだ */
+  | "measured"
+  /** 変異を作るコードの変更がない（テストだけ・文書だけを変えた） */
+  | "no_files"
+  /** 設定の testQuality.mutation が false */
+  | "disabled"
+  /** 合う道具がパックにないか、起動できない */
+  | "unavailable"
+  /** 本番に触れるコマンドに当たったので動かさなかった */
+  | "refused"
+  /** 道具が 0 以外で終わったか、結果を読めなかったか、worktree を元に戻せなかった */
+  | "failed"
+  /** 時間の上限を超えた */
+  | "timeout";
+
+/** 変異の結果。detected：テストが見つけた（時間切れを含む）、survived：見つからなかった（どのテストも通らないものを含む）、other：道具の誤り・飛ばしたもの */
+export type MutantOutcome = "detected" | "survived" | "other";
+
+/** 作業役が足した行にかかる変異 1 つ */
+export type Mutant = {
+  /** リポジトリのルートからのパス */
+  readonly file: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  /** 道具の言う変異の種類か名前 */
+  readonly mutator: string;
+  readonly replacement: string | null;
+  readonly outcome: MutantOutcome;
+  /** 道具の言う状態（Killed・Survived・終了コードなど） */
+  readonly rawStatus: string;
+  /** 通ったテストの id。道具が出さなければ null */
+  readonly coveredBy: readonly string[] | null;
+  /** 見つけたテストの id。道具が出さなければ null */
+  readonly killedBy: readonly string[] | null;
+};
+
+/** 道具の結果の中のテスト 1 つ */
+export type ReportTest = {
+  readonly id: string;
+  /** リポジトリのルートからのテストのファイルのパス */
+  readonly file: string;
+  readonly name: string;
+};
+
+/** 道具の結果を Okloom の形に読んだもの */
+export type ParsedMutationReport = {
+  readonly mutants: readonly Mutant[];
+  readonly tests: readonly ReportTest[];
+};
+
+/** 作業役のテスト 1 つ（テストの単位はパックの capabilities.testUnit） */
+export type MutationTestVerdict = {
+  readonly file: string;
+  readonly name: string;
+  /** 通った・見つけた変異の数（作業役が足した行の変異の中で） */
+  readonly covered: number;
+  readonly killed: number;
+};
+
+export type MutationToolUse = {
+  readonly id: string;
+  readonly version: string | null;
+  readonly command: readonly string[];
+  /** pack：スタックパックの道具、env：環境変数 OKLOOM_MUTATION_COMMAND で起動のしかただけを差し替えたもの */
+  readonly origin: "pack" | "env";
+  readonly packId: string;
+  readonly format: MutationReportFormat;
+  readonly killers: boolean;
+  readonly testUnit: MutationTestUnit;
+  /** 道具が落ちたときに、足りないかもしれないものとして示す、プロジェクトごとの道具の設定の置き場所 */
+  readonly projectSettings: string;
+};
+
+/** 道具を動かした後の worktree の確かめ */
+export type MutationRestore = {
+  /** 動かす前と違っていたパス（道具が書き換えた・残したもの） */
+  readonly changed: readonly string[];
+  /** HEAD に戻した後、動かす前と同じになったか */
+  readonly restored: boolean;
+  /** 戻せなかった理由 */
+  readonly error: string | null;
+};
+
+export type MutationResult = {
+  readonly status: MutationStatus;
+  /** 確かめられなかった理由。measured・no_files・disabled なら null */
+  readonly reason: string | null;
+  readonly tools: readonly MutationToolUse[];
+  /** 変異を作らせたファイル（リポジトリのルートから） */
+  readonly files: readonly string[];
+  /** 変わったコードのファイルのうち、合う道具がなく変異を作っていないもの */
+  readonly unmeasured: readonly string[];
+  /** 作業役が足した行にかかる変異の数 */
+  readonly counts: {
+    readonly total: number;
+    readonly detected: number;
+    readonly survived: number;
+    readonly other: number;
+    /** 道具の言う状態ごとの数（Killed・Survived・CompileError など） */
+    readonly statuses: Readonly<Record<string, number>>;
+  };
+  /** 生き残った変異（作業役の変更のうち、テストで見つからないもの） */
+  readonly survivors: readonly Mutant[];
+  readonly tests: {
+    /** テストの単位。道具を動かしていなければ null */
+    readonly unit: MutationTestUnit | null;
+    /** 何も見つけないテスト（削除か統合の候補） */
+    readonly candidates: readonly MutationTestVerdict[];
+    /** 変異を 1 つも通らず判定できないテスト（変異を作業役のコードに限るため） */
+    readonly undetermined: readonly MutationTestVerdict[];
+    /** 1 つ以上見つけたテスト */
+    readonly effective: readonly MutationTestVerdict[];
+    /** 何も見つけないテストを見分けられなかった理由（道具が見つけたテストを出さないなど）。見分けたなら null */
+    readonly unverified: string | null;
+  };
+  readonly restore: MutationRestore | null;
+  /** 道具が残したプロセス（止めたもの・止められなかったもの） */
+  readonly leftoverProcesses: readonly LeftoverProcess[];
+};
+
+const EMPTY_TESTS: MutationResult["tests"] = {
+  unit: null,
+  candidates: [],
+  undetermined: [],
+  effective: [],
+  unverified: null,
+};
+
+/** 何も動かさなかったときの結果 */
+export function emptyMutation(
+  status: MutationStatus,
+  reason: string | null,
+  unmeasured: readonly string[] = [],
+): MutationResult {
+  return {
+    status,
+    reason,
+    tools: [],
+    files: [],
+    unmeasured,
+    counts: { total: 0, detected: 0, survived: 0, other: 0, statuses: {} },
+    survivors: [],
+    tests: EMPTY_TESTS,
+    restore: null,
+    leftoverProcesses: [],
+  };
+}
+
+/**
+ * 環境変数 OKLOOM_MUTATION_COMMAND（JSON の文字列の配列）があれば、スタックパックのミューテーションの道具の起動の
+ * しかた（command）を差し替える。引数（arguments）と結果の読み方は変えない。テストが本物の道具を取ってこないための
+ * もので、scripts/test-env.ts が偽の道具（testing/fake-mutation.ts）を渡す
+ */
+export function mutationCommandFromEnv(env: NodeJS.ProcessEnv): readonly string[] | null {
+  const raw = env.OKLOOM_MUTATION_COMMAND;
+  if (raw === undefined || raw === "") return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  return Array.isArray(value) && value.length > 0 && value.every((v) => typeof v === "string")
+    ? value
+    : null;
+}
+
+/** 行の集まりを、続いた範囲の並びにする */
+export function lineRanges(lines: ReadonlySet<number>): { start: number; end: number }[] {
+  const sorted = [...lines].sort((a, b) => a - b);
+  const ranges: { start: number; end: number }[] = [];
+  for (const line of sorted) {
+    const last = ranges.at(-1);
+    if (last !== undefined && line === last.end + 1) last.end = line;
+    else ranges.push({ start: line, end: line });
+  }
+  return ranges;
+}
+
+type Marks = {
+  readonly configFile: string;
+  readonly reportFile: string;
+  readonly tempDir: string;
+  readonly mutate: readonly string[];
+};
+
+function substitute(text: string, marks: Marks): string {
+  return text
+    .replaceAll("{configFile}", marks.configFile)
+    .replaceAll("{reportFile}", marks.reportFile)
+    .replaceAll("{tempDir}", marks.tempDir);
+}
+
+/** パックの道具の設定の雛形の置き換えの印を埋める。配列の要素がちょうど `{mutate}` なら範囲の並びに広げる */
+export function fillTemplate(value: JsonValue, marks: Marks): JsonValue {
+  if (typeof value === "string") return substitute(value, marks);
+  if (Array.isArray(value)) {
+    return (value as readonly JsonValue[]).flatMap((item) =>
+      item === "{mutate}" ? [...marks.mutate] : [fillTemplate(item, marks)],
+    );
+  }
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, fillTemplate(item as JsonValue, marks)]),
+    );
+  }
+  return value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function idList(value: unknown): string[] | null {
+  if (!Array.isArray(value)) return null;
+  return value.filter((v) => typeof v === "string" || typeof v === "number").map(String);
+}
+
+/** mutation-testing-report-schema の状態を、Okloom の 3 つに分ける */
+function schemaOutcome(status: string): MutantOutcome {
+  if (status === "Killed" || status === "Timeout") return "detected";
+  if (status === "Survived" || status === "NoCoverage") return "survived";
+  return "other";
+}
+
+/**
+ * mutation-testing-report-schema の JSON（Stryker などが出す、言語をまたいで使われる形）を読む。
+ * files と testFiles のキーはプロジェクトのディレクトリからのパスで、toRepo でリポジトリのルートからのパスにする
+ */
+export function parseMutationTestingReport(
+  value: unknown,
+  toRepo: (path: string) => string,
+): ParsedMutationReport | { readonly error: string } {
+  if (!isRecord(value) || !isRecord(value.files)) {
+    return { error: "mutation-testing-report-schema の JSON ではありません（files がありません）" };
+  }
+  const mutants: Mutant[] = [];
+  for (const [path, file] of Object.entries(value.files)) {
+    if (!isRecord(file) || !Array.isArray(file.mutants)) continue;
+    for (const raw of file.mutants) {
+      if (!isRecord(raw) || !isRecord(raw.location)) continue;
+      const start = isRecord(raw.location.start) ? Number(raw.location.start.line) : Number.NaN;
+      const end = isRecord(raw.location.end) ? Number(raw.location.end.line) : start;
+      if (!Number.isInteger(start)) continue;
+      const status = typeof raw.status === "string" ? raw.status : "";
+      mutants.push({
+        file: toRepo(path.replaceAll("\\", "/")),
+        startLine: start,
+        endLine: Number.isInteger(end) ? end : start,
+        mutator: typeof raw.mutatorName === "string" ? raw.mutatorName : "",
+        replacement: typeof raw.replacement === "string" ? raw.replacement : null,
+        outcome: schemaOutcome(status),
+        rawStatus: status,
+        coveredBy: idList(raw.coveredBy),
+        killedBy: idList(raw.killedBy),
+      });
+    }
+  }
+  const tests: ReportTest[] = [];
+  if (isRecord(value.testFiles)) {
+    for (const [path, file] of Object.entries(value.testFiles)) {
+      if (!isRecord(file) || !Array.isArray(file.tests)) continue;
+      for (const raw of file.tests) {
+        if (!isRecord(raw) || (typeof raw.id !== "string" && typeof raw.id !== "number")) continue;
+        tests.push({
+          id: String(raw.id),
+          file: toRepo(path.replaceAll("\\", "/")),
+          name: typeof raw.name === "string" ? raw.name : String(raw.id),
+        });
+      }
+    }
+  }
+  return { mutants, tests };
+}
+
+/** mutmut 3 の終了コード（mutmut/stats.py の status_by_exit_code）を、Okloom の 3 つに分ける */
+function mutmutOutcome(code: number | null): { outcome: MutantOutcome; status: string } {
+  switch (code) {
+    case 1:
+    case 3:
+      return { outcome: "detected", status: "killed" };
+    case 37:
+      return { outcome: "detected", status: "caught by type check" };
+    case 36:
+    case 24:
+    case -24:
+    case 152:
+    case 255:
+      return { outcome: "detected", status: "timeout" };
+    case 0:
+      return { outcome: "survived", status: "survived" };
+    case 5:
+    case 33:
+      return { outcome: "survived", status: "no tests" };
+    case null:
+      return { outcome: "other", status: "not checked" };
+    case 34:
+      return { outcome: "other", status: "skipped" };
+    default:
+      return { outcome: "other", status: `exit ${code}` };
+  }
+}
+
+function walkFiles(dir: string, suffix: string): string[] {
+  if (!existsSync(dir)) return [];
+  const found: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) found.push(...walkFiles(path, suffix));
+    else if (entry.name.endsWith(suffix)) found.push(path);
+  }
+  return found;
+}
+
+/**
+ * mutmut 3 の置き場所（既定 `mutants/`）の `<ソースのパス>.meta` を読む。exit_code_by_key（変異ごとの終了コード）と
+ * source_span_by_key（変異の [始めの行, 列, 終わりの行, 列]）を使う。mutmut 3.10.0 は見つけたテストを残さない
+ */
+export function readMutmutResults(
+  dir: string,
+  toRepo: (path: string) => string,
+): ParsedMutationReport | { readonly error: string } {
+  if (!existsSync(dir)) return { error: `mutmut の結果の置き場所（${dir}）がありません` };
+  const mutants: Mutant[] = [];
+  for (const meta of walkFiles(dir, ".meta")) {
+    let value: unknown;
+    try {
+      value = JSON.parse(readFileSync(meta, "utf8"));
+    } catch (error) {
+      return { error: `${meta} を JSON として読めません: ${(error as Error).message}` };
+    }
+    if (!isRecord(value) || !isRecord(value.exit_code_by_key)) continue;
+    const spans = isRecord(value.source_span_by_key) ? value.source_span_by_key : {};
+    const source = relative(dir, meta)
+      .replaceAll("\\", "/")
+      .replace(/\.meta$/, "");
+    for (const [key, code] of Object.entries(value.exit_code_by_key)) {
+      const span = spans[key];
+      if (!Array.isArray(span) || !Number.isInteger(span[0])) continue;
+      const { outcome, status } = mutmutOutcome(typeof code === "number" ? code : null);
+      mutants.push({
+        file: toRepo(source),
+        startLine: span[0] as number,
+        endLine: Number.isInteger(span[2]) ? (span[2] as number) : (span[0] as number),
+        mutator: key,
+        replacement: null,
+        outcome,
+        rawStatus: status,
+        coveredBy: null,
+        killedBy: null,
+      });
+    }
+  }
+  return { mutants, tests: [] };
+}
+
+/**
+ * 道具の結果を、作業役が変えたものに絞って数える。変異は作業役が足した行にかかるもの、テストは作業役が足した・変えた
+ * テストのファイルの中のもの
+ */
+export function attributeMutants(
+  report: ParsedMutationReport,
+  addedLines: ReadonlyMap<string, ReadonlySet<number>>,
+  workerTestFiles: readonly string[],
+  killers: boolean,
+): Pick<MutationResult, "counts" | "survivors"> & {
+  readonly mutants: readonly Mutant[];
+  readonly tests: Omit<MutationResult["tests"], "unit" | "unverified">;
+} {
+  const mutants = report.mutants.filter((mutant) => {
+    const added = addedLines.get(mutant.file);
+    if (added === undefined) return false;
+    for (let line = mutant.startLine; line <= mutant.endLine; line++) {
+      if (added.has(line)) return true;
+    }
+    return false;
+  });
+  const counts = {
+    total: mutants.length,
+    detected: mutants.filter((m) => m.outcome === "detected").length,
+    survived: mutants.filter((m) => m.outcome === "survived").length,
+    other: mutants.filter((m) => m.outcome === "other").length,
+    statuses: mutants.reduce<Record<string, number>>((all, m) => {
+      all[m.rawStatus] = (all[m.rawStatus] ?? 0) + 1;
+      return all;
+    }, {}),
+  };
+  const survivors = mutants.filter((m) => m.outcome === "survived");
+  if (!killers) return { mutants, counts, survivors, tests: emptyVerdicts() };
+  const candidates: MutationTestVerdict[] = [];
+  const undetermined: MutationTestVerdict[] = [];
+  const effective: MutationTestVerdict[] = [];
+  const files = new Set(workerTestFiles);
+  const reported = new Set<string>();
+  for (const test of report.tests) {
+    if (!files.has(test.file)) continue;
+    reported.add(test.file);
+    const covered = mutants.filter((m) => m.coveredBy?.includes(test.id)).length;
+    const killed = mutants.filter((m) => m.killedBy?.includes(test.id)).length;
+    const verdict = { file: test.file, name: test.name, covered, killed };
+    if (killed > 0) effective.push(verdict);
+    else if (covered > 0) candidates.push(verdict);
+    else undetermined.push(verdict);
+  }
+  // 道具が動かさなかった作業役のテストのファイル（別のプロセスで動かす E2E など）も、判定できないものに入れる
+  for (const file of workerTestFiles) {
+    if (!reported.has(file)) undetermined.push({ file, name: file, covered: 0, killed: 0 });
+  }
+  return { mutants, counts, survivors, tests: { candidates, undetermined, effective } };
+}
+
+function emptyVerdicts(): Omit<MutationResult["tests"], "unit" | "unverified"> {
+  return { candidates: [], undetermined: [], effective: [] };
+}
+
+type GitOut =
+  | { readonly ok: true; readonly out: string }
+  | { readonly ok: false; readonly error: string };
+
+function git(args: readonly string[], cwd: string): GitOut {
+  const result = spawnSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: 256 * 1024 * 1024,
+    windowsHide: true,
+  });
+  if (result.status !== 0) {
+    return { ok: false, error: `git ${args.join(" ")}: ${result.stderr || result.error?.message}` };
+  }
+  return { ok: true, out: result.stdout };
+}
+
+/** worktree の状態（git status の 1 行ずつ。管理外のファイルも 1 つずつ） */
+function worktreeState(worktreeDir: string): GitOut {
+  return git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir);
+}
+
+function entriesOf(state: string): Map<string, string> {
+  const entries = new Map<string, string>();
+  for (const item of state.split("\0")) {
+    if (item.length < 4) continue;
+    entries.set(item.slice(3), item.slice(0, 2));
+  }
+  return entries;
+}
+
+/**
+ * 道具を動かした後、worktree が動かす前と違えば HEAD に戻す。管理しているファイルは HEAD の中身に戻し、動かす前に
+ * なかった管理外のファイルを消す。動かす前からあった管理外のファイル（証拠の置き場所の出力など）は残す
+ */
+export function restoreWorktree(worktreeDir: string, before: string): MutationRestore {
+  const now = worktreeState(worktreeDir);
+  if (!now.ok) return { changed: [], restored: false, error: now.error };
+  const old = entriesOf(before);
+  const current = entriesOf(now.out);
+  const changed = [...current]
+    .filter(([path, code]) => old.get(path) !== code)
+    .map(([path]) => path);
+  for (const path of old.keys()) if (!current.has(path)) changed.push(path);
+  if (changed.length === 0) return { changed, restored: true, error: null };
+  const reset = git(["reset", "--quiet", "--hard", "HEAD"], worktreeDir);
+  if (!reset.ok) return { changed, restored: false, error: reset.error };
+  for (const [path, code] of current) {
+    if (code !== "??" || old.has(path)) continue;
+    const parts = path.split("/");
+    rmSync(join(worktreeDir, ...parts), { recursive: true, force: true });
+    // 道具が作ったディレクトリも、空になれば消す
+    for (let depth = parts.length - 1; depth > 0; depth--) {
+      const parent = join(worktreeDir, ...parts.slice(0, depth));
+      try {
+        if (readdirSync(parent).length > 0) break;
+        rmSync(parent, { recursive: true, force: true });
+      } catch {
+        break;
+      }
+    }
+  }
+  const after = worktreeState(worktreeDir);
+  if (!after.ok) return { changed, restored: false, error: after.error };
+  const left = [...entriesOf(after.out)].filter(([path, code]) => old.get(path) !== code);
+  return left.length === 0
+    ? { changed, restored: true, error: null }
+    : {
+        changed,
+        restored: false,
+        error: `HEAD に戻しても動かす前と違うパスが残りました（${left.map(([path]) => path).join("、")}）`,
+      };
+}
+
+export type MutationOptions = {
+  readonly worktreeDir: string;
+  /** リポジトリのルートから見たプロジェクトのディレクトリ。ルートなら空文字 */
+  readonly project: string;
+  /** 作業役の差分で変わったコードのファイル（テストのファイルを除く。消したものを除く。リポジトリのルートから） */
+  readonly codeFiles: readonly string[];
+  /** 作業役の差分で足した行（ファイルごと） */
+  readonly addedLines: ReadonlyMap<string, ReadonlySet<number>>;
+  /** 作業役が足した・変えたテストのファイル（リポジトリのルートから） */
+  readonly workerTestFiles: readonly string[];
+  readonly packs: readonly StackPack[];
+  readonly env: NodeJS.ProcessEnv;
+  /** 段の時間の上限の時刻（Date.now() と同じ単位） */
+  readonly deadline: number;
+  /** ログを書くディレクトリ */
+  readonly logDir: string;
+  /** 設定の production.deny */
+  readonly deny: readonly string[];
+};
+
+/** 作業役の差分にミューテーションテストを当てる */
+export async function runMutation(options: MutationOptions): Promise<MutationResult> {
+  const { worktreeDir, project, codeFiles, env } = options;
+  if (codeFiles.length === 0) return emptyMutation("no_files", null);
+  const chosen = qualityToolsFor("mutation", codeFiles, options.packs);
+  const measuredPaths = new Set(chosen.flatMap((c) => c.paths));
+  const unmeasured = codeFiles.filter((path) => !measuredPaths.has(path));
+  if (chosen.length === 0) {
+    return emptyMutation(
+      "unavailable",
+      "変わったファイルに合うミューテーションの道具が、スタックパックにありません",
+      unmeasured,
+    );
+  }
+  const replaced = mutationCommandFromEnv(env);
+  const projectCwd = project === "" ? worktreeDir : join(worktreeDir, ...project.split("/"));
+  const toRepo = (path: string): string =>
+    project === "" ? path.replace(/^\.\//, "") : `${project}/${path.replace(/^\.\//, "")}`;
+  const toProject = (path: string): string =>
+    project === "" ? path : path.slice(project.length + 1);
+
+  const before = worktreeState(worktreeDir);
+  if (!before.ok) return emptyMutation("failed", before.error, unmeasured);
+
+  const tools: MutationToolUse[] = [];
+  const files: string[] = [];
+  const reportMutants: Mutant[] = [];
+  const reportTests: ReportTest[] = [];
+  const leftovers: LeftoverProcess[] = [];
+  let stopped: { status: MutationStatus; reason: string } | null = null;
+
+  for (const [index, group] of chosen.entries()) {
+    const tool = group.tool;
+    const spec = tool.mutation;
+    if (spec === null) continue;
+    const use: MutationToolUse = {
+      id: tool.id,
+      version: replaced === null ? tool.version : null,
+      command: replaced ?? tool.command,
+      origin: replaced === null ? "pack" : "env",
+      packId: group.packId,
+      format: spec.report.format,
+      killers: spec.capabilities.killers,
+      testUnit: spec.capabilities.testUnit,
+      projectSettings: spec.projectSettings,
+    };
+    tools.push(use);
+    const ranges = group.paths.flatMap((path) =>
+      lineRanges(options.addedLines.get(path) ?? new Set()).map((range) =>
+        (spec.mutateRange ?? "{path}:{start}-{end}")
+          .replaceAll("{path}", toProject(path))
+          .replaceAll("{start}", String(range.start))
+          .replaceAll("{end}", String(range.end)),
+      ),
+    );
+    if (ranges.length === 0) continue; // 足した行がない（消しただけ）
+    const scratch = mkdtempSync(join(tmpdir(), "okloom-mutation-"));
+    try {
+      const marks: Marks = {
+        configFile: join(scratch, spec.configFile?.name ?? "config.json"),
+        reportFile: join(scratch, "report.json"),
+        tempDir: join(scratch, "tmp"),
+        mutate: spec.mutateRange === null ? [] : ranges,
+      };
+      if (spec.configFile !== null) {
+        writeFileSync(
+          marks.configFile,
+          `${JSON.stringify(fillTemplate(spec.configFile.content, marks), null, 2)}\n`,
+        );
+      }
+      const argv = [...use.command, ...spec.arguments.map((arg) => substitute(arg, marks))];
+      const production = productionCommandsIn(
+        argv.map((arg) => (/\s/.test(arg) ? `"${arg}"` : arg)).join(" "),
+        options.deny,
+      );
+      if (production.length > 0) {
+        stopped = {
+          status: "refused",
+          reason: `ミューテーションの道具のコマンドが本番に触れるコマンドに当たったので動かしませんでした: ${production.map((hit) => `${hit.command}（${hit.rule}）`).join("、")}`,
+        };
+        break;
+      }
+      const run = await runQualityTool(argv, {
+        cwd: projectCwd,
+        env,
+        timeoutMs: options.deadline - Date.now(),
+        logPath: join(options.logDir, `mutation-${index}.log`),
+        cleanupDirs: [worktreeDir, scratch],
+      });
+      leftovers.push(...run.leftoverProcesses);
+      if (run.kind !== "ok") {
+        stopped = {
+          status: run.kind,
+          reason:
+            run.kind === "failed"
+              ? `${run.reason}。足りないかもしれないもの：${spec.projectSettings}`
+              : run.reason,
+        };
+        break;
+      }
+      const report = readReport(spec.report, projectCwd, marks, toRepo);
+      if ("error" in report) {
+        stopped = {
+          status: "failed",
+          reason: `${report.error}。足りないかもしれないもの：${spec.projectSettings}`,
+        };
+        break;
+      }
+      const inGroup = new Set(group.paths);
+      files.push(...group.paths);
+      reportMutants.push(...report.mutants.filter((m) => inGroup.has(m.file)));
+      reportTests.push(...report.tests);
+    } finally {
+      for (const output of spec.outputs) {
+        rmSync(join(projectCwd, ...output.split("/")), { recursive: true, force: true });
+      }
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+
+  const restore = restoreWorktree(worktreeDir, before.out);
+  if (stopped === null && !restore.restored) {
+    stopped = {
+      status: "failed",
+      reason: `ミューテーションの道具が書き換えた worktree を元に戻せませんでした: ${restore.error ?? ""}`,
+    };
+  }
+  // 作業役のテストのファイルは、拡張子で選んだ道具が見つけたテストを出すときだけ判定する（パックの capabilities）
+  const judged: string[] = [];
+  const unjudged: string[] = [];
+  const units = new Set<MutationTestUnit>();
+  for (const file of options.workerTestFiles) {
+    const [found] = qualityToolsFor("mutation", [file], options.packs);
+    const spec = found?.tool.mutation ?? null;
+    if (spec?.capabilities.killers === true) {
+      judged.push(file);
+      units.add(spec.capabilities.testUnit);
+    } else {
+      unjudged.push(
+        spec === null
+          ? `${file}（合うミューテーションの道具がスタックパックにありません）`
+          : `${file}（${found?.tool.name} ${found?.tool.version} は変異ごとに見つけたテストを出しません）`,
+      );
+    }
+  }
+  const attributed = attributeMutants(
+    { mutants: reportMutants, tests: reportTests },
+    options.addedLines,
+    judged,
+    true,
+  );
+  return {
+    status: stopped?.status ?? "measured",
+    reason: stopped?.reason ?? null,
+    tools,
+    files,
+    unmeasured,
+    counts: attributed.counts,
+    survivors: attributed.survivors,
+    tests: {
+      unit: units.size === 1 ? ([...units][0] as MutationTestUnit) : units.size > 1 ? "file" : null,
+      ...attributed.tests,
+      unverified:
+        unjudged.length === 0
+          ? null
+          : `何も見つけないテストを見分けられないテストのファイルがあります：${unjudged.join("、")}`,
+    },
+    restore,
+    leftoverProcesses: leftovers,
+  };
+}
+
+function readReport(
+  report: { readonly format: MutationReportFormat; readonly path: string },
+  projectCwd: string,
+  marks: Marks,
+  toRepo: (path: string) => string,
+): ParsedMutationReport | { readonly error: string } {
+  const filled = substitute(report.path, marks);
+  const path = filled === report.path ? join(projectCwd, ...report.path.split("/")) : filled;
+  if (report.format === "mutmut-3") return readMutmutResults(path, toRepo);
+  if (!existsSync(path)) return { error: `道具の結果（${path}）がありません` };
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    return { error: `道具の結果（${path}）を JSON として読めません: ${(error as Error).message}` };
+  }
+  return parseMutationTestingReport(value, toRepo);
+}
+
+/** 1 行の要約 */
+export function summarizeMutation(result: MutationResult): string {
+  switch (result.status) {
+    case "disabled":
+      return "ミューテーション：設定で止めています";
+    case "no_files":
+      return "ミューテーション：変異を作るコードの変更なし";
+    case "measured": {
+      const c = result.counts;
+      const candidates =
+        result.tests.unverified !== null
+          ? "・何も見つけないテストは未確認"
+          : `・何も見つけないテスト ${result.tests.candidates.length} 個`;
+      return `ミューテーション 変異 ${c.total} 個（見つけた ${c.detected}・生き残り ${c.survived}）${candidates}`;
+    }
+    default:
+      return `ミューテーション：確かめられませんでした（${result.reason ?? result.status}）`;
+  }
+}
+
+/** 変異 1 つの見せ方（場所・種類・置き換えの先頭） */
+export function describeMutant(mutant: Mutant): string {
+  const at =
+    mutant.startLine === mutant.endLine
+      ? `${mutant.file}:${mutant.startLine}`
+      : `${mutant.file}:${mutant.startLine}-${mutant.endLine}`;
+  return `${at} ${mutant.mutator}${mutant.replacement === null ? "" : `（${mutant.replacement.replaceAll("\n", " ").slice(0, 80)}）`}`;
+}

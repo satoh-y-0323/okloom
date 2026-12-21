@@ -1,0 +1,349 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, before, test } from "node:test";
+import {
+  attributeMutants,
+  fillTemplate,
+  lineRanges,
+  mutationCommandFromEnv,
+  parseMutationTestingReport,
+  readMutmutResults,
+  restoreWorktree,
+  runMutation,
+} from "./mutation.ts";
+import { loadPacks } from "./stack-pack.ts";
+
+let dir: string;
+before(() => {
+  dir = mkdtempSync(join(tmpdir(), "okloom-mutation-unit-"));
+});
+after(() => {
+  rmSync(dir, { recursive: true, force: true });
+});
+
+function git(args: readonly string[], cwd: string): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", timeout: 30_000 });
+}
+
+function repoWith(name: string, files: Record<string, string>): string {
+  const repo = join(dir, name);
+  mkdirSync(repo, { recursive: true });
+  git(["init", "-q", "-b", "main"], repo);
+  git(["config", "user.email", "test@example.com"], repo);
+  git(["config", "user.name", "test"], repo);
+  git(["config", "core.autocrlf", "false"], repo);
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(repo, path)), { recursive: true });
+    writeFileSync(join(repo, path), text);
+  }
+  git(["add", "-A"], repo);
+  git(["commit", "-q", "-m", "c"], repo);
+  return repo;
+}
+
+const toRepo = (path: string): string => `app/${path}`;
+
+test("mutation-testing-report-schema を読む。状態は見つけた・生き残り・その他に分け、パスはリポジトリのルートからにする", () => {
+  const parsed = parseMutationTestingReport(
+    {
+      schemaVersion: "1",
+      files: {
+        "src/a.ts": {
+          mutants: [
+            {
+              id: "1",
+              mutatorName: "ConditionalExpression",
+              replacement: "true",
+              status: "Killed",
+              coveredBy: ["t1"],
+              killedBy: ["t1"],
+              location: { start: { line: 3, column: 1 }, end: { line: 4, column: 2 } },
+            },
+            {
+              id: "2",
+              mutatorName: "BlockStatement",
+              status: "NoCoverage",
+              location: { start: { line: 9, column: 1 }, end: { line: 9, column: 2 } },
+            },
+            { id: "3", status: "CompileError", location: { start: { line: 5 } } },
+          ],
+        },
+      },
+      testFiles: { "src/a.test.ts": { tests: [{ id: "t1", name: "a のテスト" }] } },
+    },
+    toRepo,
+  );
+  assert.ok(!("error" in parsed));
+  assert.deepEqual(
+    parsed.mutants.map((m) => [m.file, m.startLine, m.endLine, m.outcome, m.killedBy]),
+    [
+      ["app/src/a.ts", 3, 4, "detected", ["t1"]],
+      ["app/src/a.ts", 9, 9, "survived", null],
+      ["app/src/a.ts", 5, 5, "other", null],
+    ],
+  );
+  assert.deepEqual(parsed.tests, [{ id: "t1", file: "app/src/a.test.ts", name: "a のテスト" }]);
+  assert.ok("error" in parseMutationTestingReport({ schemaVersion: "1" }, toRepo));
+});
+
+test("mutmut 3 の .meta を読む。終了コードを状態に写し、見つけたテストは出さない", () => {
+  const mutants = join(dir, "mutmut", "mutants");
+  mkdirSync(join(mutants, "src", "pkg"), { recursive: true });
+  writeFileSync(
+    join(mutants, "src", "pkg", "mod.py.meta"),
+    JSON.stringify({
+      exit_code_by_key: {
+        "pkg.mod.x_f__mutmut_1": 1,
+        "pkg.mod.x_f__mutmut_2": 0,
+        "pkg.mod.x_f__mutmut_3": 33,
+        "pkg.mod.x_f__mutmut_4": null,
+      },
+      source_span_by_key: {
+        "pkg.mod.x_f__mutmut_1": [3, 4, 3, 10],
+        "pkg.mod.x_f__mutmut_2": [4, 4, 5, 10],
+        "pkg.mod.x_f__mutmut_3": [6, 4, 6, 10],
+        "pkg.mod.x_f__mutmut_4": [7, 4, 7, 10],
+      },
+    }),
+  );
+  const parsed = readMutmutResults(mutants, toRepo);
+  assert.ok(!("error" in parsed));
+  assert.deepEqual(
+    parsed.mutants.map((m) => [m.file, m.startLine, m.endLine, m.outcome, m.rawStatus, m.killedBy]),
+    [
+      ["app/src/pkg/mod.py", 3, 3, "detected", "killed", null],
+      ["app/src/pkg/mod.py", 4, 5, "survived", "survived", null],
+      ["app/src/pkg/mod.py", 6, 6, "survived", "no tests", null],
+      ["app/src/pkg/mod.py", 7, 7, "other", "not checked", null],
+    ],
+  );
+  assert.deepEqual(parsed.tests, []);
+  assert.ok("error" in readMutmutResults(join(dir, "mutmut", "none"), toRepo));
+});
+
+test("作業役が足した行の変異と作業役のテストだけを数える。通るのに見つけないテストは候補、通らないものは判定できない", () => {
+  const added = new Map([["app/src/a.ts", new Set([10, 11])]]);
+  const mutant = (
+    startLine: number,
+    outcome: "detected" | "survived",
+    covered: string[],
+    killed: string[],
+  ) => ({
+    file: "app/src/a.ts",
+    startLine,
+    endLine: startLine,
+    mutator: "M",
+    replacement: null,
+    outcome,
+    rawStatus: outcome,
+    coveredBy: covered,
+    killedBy: killed,
+  });
+  const result = attributeMutants(
+    {
+      mutants: [
+        mutant(10, "detected", ["good", "lazy"], ["good"]),
+        mutant(11, "survived", ["lazy"], []),
+        // 作業役が触っていない行：数えない（既存のテストの "old" も判定しない）
+        mutant(3, "survived", ["old"], []),
+      ],
+      tests: [
+        { id: "good", file: "app/test/good.test.ts", name: "good" },
+        { id: "lazy", file: "app/test/lazy.test.ts", name: "lazy" },
+        { id: "other", file: "app/test/other.test.ts", name: "other" },
+        { id: "old", file: "app/test/old.test.ts", name: "old" },
+      ],
+    },
+    added,
+    [
+      "app/test/good.test.ts",
+      "app/test/lazy.test.ts",
+      "app/test/other.test.ts",
+      "app/e2e/run.test.ts",
+    ],
+    true,
+  );
+  assert.deepEqual(result.counts, {
+    total: 2,
+    detected: 1,
+    survived: 1,
+    other: 0,
+    statuses: { detected: 1, survived: 1 },
+  });
+  assert.deepEqual(
+    result.survivors.map((m) => m.startLine),
+    [11],
+  );
+  assert.deepEqual(
+    result.tests.candidates.map((t) => [t.file, t.covered, t.killed]),
+    [["app/test/lazy.test.ts", 2, 0]],
+  );
+  assert.deepEqual(
+    result.tests.effective.map((t) => t.file),
+    ["app/test/good.test.ts"],
+  );
+  assert.deepEqual(
+    result.tests.undetermined.map((t) => t.file),
+    [
+      "app/test/other.test.ts",
+      // 道具が動かさなかった作業役のテストのファイル
+      "app/e2e/run.test.ts",
+    ],
+  );
+});
+
+test("雛形の印を埋め、{mutate} の要素を範囲の並びに広げる。行を続いた範囲にまとめる", () => {
+  assert.deepEqual(lineRanges(new Set([5, 1, 2, 3, 9])), [
+    { start: 1, end: 3 },
+    { start: 5, end: 5 },
+    { start: 9, end: 9 },
+  ]);
+  assert.deepEqual(
+    fillTemplate(
+      { mutate: ["{mutate}"], json: { fileName: "{reportFile}" }, tmp: "{tempDir}/x", n: 1 },
+      {
+        configFile: "/c.json",
+        reportFile: "/r.json",
+        tempDir: "/t",
+        mutate: ["a.ts:1-3", "b.ts:5-5"],
+      },
+    ),
+    { mutate: ["a.ts:1-3", "b.ts:5-5"], json: { fileName: "/r.json" }, tmp: "/t/x", n: 1 },
+  );
+  assert.deepEqual(mutationCommandFromEnv({ OKLOOM_MUTATION_COMMAND: '["node","x.ts"]' }), [
+    "node",
+    "x.ts",
+  ]);
+  assert.equal(mutationCommandFromEnv({ OKLOOM_MUTATION_COMMAND: "[]" }), null);
+  assert.equal(mutationCommandFromEnv({}), null);
+});
+
+test("worktree が動かす前と違えば HEAD に戻し、動かす前からあった管理外のファイルは残す", () => {
+  const repo = repoWith("restore", { "src/a.ts": "export const a = 1;\n" });
+  mkdirSync(join(repo, "evidence"), { recursive: true });
+  writeFileSync(join(repo, "evidence", "keep.txt"), "keep\n");
+  const before = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], repo);
+  writeFileSync(join(repo, "src", "a.ts"), "export const a = 2;\n");
+  mkdirSync(join(repo, "stray"), { recursive: true });
+  writeFileSync(join(repo, "stray", "left.txt"), "left\n");
+  const restore = restoreWorktree(repo, before);
+  assert.equal(restore.restored, true, JSON.stringify(restore));
+  assert.deepEqual([...restore.changed].sort(), ["src/a.ts", "stray/left.txt"]);
+  assert.equal(readFileSync(join(repo, "src", "a.ts"), "utf8"), "export const a = 1;\n");
+  assert.ok(!existsSync(join(repo, "stray", "left.txt")));
+  assert.ok(existsSync(join(repo, "evidence", "keep.txt")));
+  // 変わっていなければ何もしない
+  assert.deepEqual(restoreWorktree(repo, before), { changed: [], restored: true, error: null });
+});
+
+const FAKE = join(import.meta.dirname, "testing", "fake-mutation.ts");
+const fakeEnv = {
+  ...process.env,
+  OKLOOM_MUTATION_COMMAND: JSON.stringify([process.execPath, FAKE]),
+};
+
+function mutationOf(repo: string, extra: Partial<Parameters<typeof runMutation>[0]> = {}) {
+  const logDir = join(repo, "..", `${repo.split(/[\\/]/).at(-1)}-logs`);
+  mkdirSync(logDir, { recursive: true });
+  return runMutation({
+    worktreeDir: repo,
+    project: "",
+    codeFiles: ["src/a.ts"],
+    addedLines: new Map([["src/a.ts", new Set([2])]]),
+    workerTestFiles: ["test/a.test.ts"],
+    packs: loadPacks(),
+    env: fakeEnv,
+    deadline: Date.now() + 60_000,
+    logDir,
+    deny: [],
+    ...extra,
+  });
+}
+
+test("偽の道具で動かし、何も見つけないテストのファイルを候補に出す。パックの設定の雛形を一時ディレクトリに書いて渡す", async () => {
+  const repo = repoWith("fake-candidates", {
+    "src/a.ts": "export function a(n: number) {\n  return n > 0;\n}\n",
+    "test/a.test.ts": "test('a', () => {});\n",
+    "okloom-fake-mutation.json": JSON.stringify({
+      mutants: [{ file: "src/a.ts", line: 2, status: "Survived", coveredBy: ["test/a.test.ts"] }],
+      tests: ["test/a.test.ts"],
+    }),
+  });
+  const result = await mutationOf(repo);
+  assert.equal(result.status, "measured", JSON.stringify(result, null, 2));
+  assert.equal(result.tools[0]?.id, "stryker-mutation");
+  assert.equal(result.tools[0]?.origin, "env");
+  assert.equal(result.tests.unit, "file");
+  assert.deepEqual(result.counts, {
+    total: 1,
+    detected: 0,
+    survived: 1,
+    other: 0,
+    statuses: { Survived: 1 },
+  });
+  assert.deepEqual(
+    result.tests.candidates.map((t) => t.file),
+    ["test/a.test.ts"],
+  );
+  assert.equal(result.tests.unverified, null);
+  assert.deepEqual(result.restore, { changed: [], restored: true, error: null });
+});
+
+test("道具が落ちたら failed で、足りないかもしれないプロジェクトの設定を理由に添える。本番に触れるコマンドなら動かさない", async () => {
+  const repo = repoWith("fake-fails", {
+    "src/a.ts": "export const a = 1;\n",
+    "okloom-fake-mutation.json": JSON.stringify({ exit: 2, stderr: "initial test run failed" }),
+  });
+  const failed = await mutationOf(repo);
+  assert.equal(failed.status, "failed");
+  assert.match(failed.reason ?? "", /終了コード 2/);
+  assert.match(failed.reason ?? "", /initial test run failed/);
+  assert.match(failed.reason ?? "", /足りないかもしれないもの/);
+  const refused = await mutationOf(repo, { deny: ["node"] });
+  assert.equal(refused.status, "refused", JSON.stringify(refused));
+});
+
+test("道具が途中で止まって worktree を書き換えたままでも、HEAD に戻し、作ったファイルを消す", async () => {
+  const repo = repoWith("fake-dirty", {
+    "src/a.ts": "export const a = 1;\n",
+    "okloom-fake-mutation.json": JSON.stringify({
+      dirty: { write: ["src/a.ts"], create: ["stray/left.txt"] },
+      hang: true,
+    }),
+  });
+  const result = await mutationOf(repo, { deadline: Date.now() + 3_000 });
+  assert.equal(result.status, "timeout", JSON.stringify(result, null, 2));
+  assert.equal(result.restore?.restored, true, JSON.stringify(result.restore));
+  assert.deepEqual([...(result.restore?.changed ?? [])].sort(), ["src/a.ts", "stray/left.txt"]);
+  assert.equal(readFileSync(join(repo, "src", "a.ts"), "utf8"), "export const a = 1;\n");
+  assert.ok(!existsSync(join(repo, "stray")));
+  assert.equal(git(["status", "--porcelain"], repo), "");
+});
+
+test("見つけたテストを出さない道具（mutmut）のテストのファイルは、候補を出さずに未確認にする。合う道具のないコードは unavailable", async () => {
+  const repo = repoWith("fake-python", {
+    "src/a.py": "def a(n):\n    return n > 0\n",
+    "tests/test_a.py": "def test_a():\n    pass\n",
+  });
+  const result = await mutationOf(repo, {
+    codeFiles: ["src/a.py"],
+    addedLines: new Map([["src/a.py", new Set([2])]]),
+    workerTestFiles: ["tests/test_a.py"],
+  });
+  assert.equal(result.status, "measured", JSON.stringify(result, null, 2));
+  assert.equal(result.tools[0]?.id, "mutmut-mutation");
+  assert.equal(result.tests.candidates.length, 0);
+  assert.match(
+    result.tests.unverified ?? "",
+    /tests\/test_a\.py（mutmut 3\.10\.0 は変異ごとに見つけたテストを出しません）/,
+  );
+  // 道具の出力（mutants/）は消してある
+  assert.ok(!existsSync(join(repo, "mutants")));
+
+  const none = await mutationOf(repo, { codeFiles: ["src/a.go"], workerTestFiles: [] });
+  assert.equal(none.status, "unavailable");
+  assert.deepEqual(none.unmeasured, ["src/a.go"]);
+});
