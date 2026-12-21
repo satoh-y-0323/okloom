@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>Okloom 構成図</title>
+<style>
+  :root {
+    --green: #5ac35a; --yellow: #f4d21f; --orange: #f08a5d; --gray: #c9c9c9;
+    --ink: #1d1d1d; --line: #9a9a9a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; font-family: "Hiragino Sans", "Yu Gothic UI", "Meiryo", sans-serif; color: var(--ink); background: #fff; font-size: 11px; line-height: 1.45; }
+  h1 { font-size: 26px; margin: 0 0 6px; }
+  .sub { max-width: 900px; margin: 0 0 10px; }
+  .legend { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 18px; }
+  .legend span { padding: 4px 10px; border-radius: 14px; font-weight: 600; }
+  .layout { display: grid; grid-template-columns: 250px 270px minmax(1050px, 1fr) 270px; gap: 18px; align-items: start; }
+  .col { display: flex; flex-direction: column; gap: 18px; }
+  .panel { border: 1px solid var(--line); border-radius: 6px; padding: 10px; background: #fafafa; }
+  .panel > .title { font-size: 10px; color: #555; margin: -2px 0 8px; }
+  .row { display: flex; align-items: stretch; gap: 6px; }
+  .row.wrap { flex-wrap: wrap; }
+  .stack { display: flex; flex-direction: column; align-items: stretch; gap: 4px; }
+  .arrow { align-self: center; font-size: 16px; color: #333; flex: none; }
+  .down { text-align: center; font-size: 16px; color: #333; }
+  .box { position: relative; flex: 1 1 0; border-radius: 5px; padding: 8px 9px; min-width: 0; }
+  .box b { display: block; font-size: 11.5px; margin-bottom: 3px; }
+  .green { background: var(--green); }
+  .yellow { background: var(--yellow); }
+  .orange { background: var(--orange); }
+  .gray { background: var(--gray); }
+  .white { background: #fff; border: 1.5px solid #333; }
+  .planned { border: 2px dashed #222; }
+  .badge { display: inline-block; font-size: 9.5px; font-weight: 700; background: #fff; border: 1px dashed #222; border-radius: 3px; padding: 0 4px; margin-left: 4px; vertical-align: 1px; }
+  .mini { margin-top: 5px; padding: 4px 6px; border-radius: 4px; background: rgba(255,255,255,.55); }
+  .mini.planned { border-width: 1.5px; }
+  .loopback { text-align: center; color: #555; border-top: 1.5px dashed #777; margin-top: 8px; padding-top: 2px; font-size: 10px; }
+  .band { margin-top: 8px; padding: 5px 8px; border-radius: 4px; background: #e6e6e6; font-size: 10.5px; }
+  .note { font-size: 10px; color: #444; margin-top: 6px; }
+  table { border-collapse: collapse; width: 100%; background: #fff; }
+  th, td { border-bottom: 1px solid #ddd; text-align: left; padding: 4px 6px; vertical-align: top; }
+  th { background: #f0f0f0; font-weight: 600; }
+  .deferred { border: 1.5px solid #888; background: #fff; border-radius: 6px; padding: 10px; }
+  .deferred ul { margin: 4px 0 0; padding-left: 18px; }
+  .decisions dt { color: #555; margin-top: 6px; }
+  .decisions dd { margin: 0; }
+  .new { font-size: 9.5px; font-weight: 700; color: #b03a00; margin-left: 4px; }
+</style>
+</head>
+<body>
+
+<h1>Okloom（オーケールーム）汎用・無人運転ハーネス 構成図</h1>
+<p class="sub"><b>Okloom = Omni（汎用）＋ Kaizen（改善）＋ Loom（自働化の織機）。MIT ライセンスの個人 OSS、Claude Code 用。</b><br>
+工程を固定しない薄い本体に、利用者がルールとプロセスを差し込む。新規アプリも既存アプリも、立ち上げフェーズで準備を整えてからループに入る。検証はエージェントの外に置き、E2E テストは省略できない。人は規則に該当するものだけを見る。構成はタスクごとに戦略セレクタが自動で選ぶ。ハーネス自体も Eval ループで改善し続ける。Issue と PR の置き場所は GitHub・GitLab・手元のお試しモード。</p>
+<div class="legend">
+  <span class="orange">オレンジ＝Okloom 独自の仕組み</span>
+  <span class="green">緑＝流れの各工程</span>
+  <span class="yellow">黄＝利用者が指定・用意するもの</span>
+  <span class="gray">灰＝機械判定・土台・運用</span>
+  <span class="white planned">破線＋「予定 #N」＝作ると決めて、まだないもの</span>
+  <span style="background:#eee">（2026-12-22 時点。#343〜#348・#350 はできたので実線）</span>
+</div>
+
+<div class="layout">
+
+  <!-- 左の列 -->
+  <div class="col">
+    <div class="panel">
+      <div class="title">技術選定と PoC（新規アプリ。PoC は既存アプリの機能追加にも使う）<span class="new">新</span></div>
+      <div class="stack">
+        <div class="box green"><b>① 前提を集める</b><code>okloom tech</code>（<code>okloom:tech</code> の Issue）：要件・非機能要件・予算・チームのスキル・組織の推奨スタック。足りない項目だけを質問する</div>
+        <div class="down">↓</div>
+        <div class="box green"><b>② 候補を 2〜3 案出す</b>Web を読むだけの claude が案を出す。出典のない版は「不明」。組織の推奨スタックとスタックパックを使える案を先に並べ、PoC の Issue を作る</div>
+        <div class="down">↓</div>
+        <div class="box green"><b>③ PoC で確かめる</b><code>okloom poc</code>（<code>okloom:poc</code>）：案ごとに別の worktree とブランチで試作を作り、証拠と指標を比べる表を Issue に載せる</div>
+        <div class="down">↓</div>
+        <div class="box white"><b>④ 人が決める</b>選んだ案と理由をコメントすると ADR の PR を作る（必ず人に回す）。選ばれなかった試作は片付ける</div>
+        <div class="down">↓</div>
+        <div class="box green"><b>⑤ 選んだ構成を確定する</b>選んだ案を <code>.okloom/stack.json</code> に落とした PR を作り、人に回す（<code>okloom:tech-decided</code>）</div>
+        <div class="down">↓ 立ち上げの「新規アプリ」へ</div>
+        <div class="box yellow"><b>PoC のルール</b>本番の認証情報を使わない・main に統合しない・捨てる日を決める。検証は E2E のスモークテストだけ（人が書いたコマンドを優先）</div>
+      </div>
+      <div class="note">← 既存アプリの「立ち上げ」からも ③ へ細い矢印（機能追加の PoC）</div>
+    </div>
+  </div>
+
+  <!-- 2 列目 -->
+  <div class="col">
+    <div class="panel">
+      <div class="title">機械判定の中身（硬いルール）</div>
+      <div class="stack">
+        <div class="box gray"><b>チェック本体（何を判定するか）</b>型・lint・テスト・自作のチェック・形式検証・マージ判定。LLM を呼ぶ hook は柔らかいルール扱い</div>
+        <div class="box gray"><b>hook で強制（いつ止めるか）</b>PreToolUse：保護パスへの書き込み・危険な操作・本番に触れるコマンド・秘密らしいファイルの読み取り<br>Stop：check 未通過・未コミットなら終わらせない<br>設定は変更する側から書き換えられない場所から読む</div>
+        <div class="box gray"><b>入れ方<span class="new">新</span></b>off → observe → enforce の順（設定の <code>modes</code>）。enforce でない段があれば人に回す</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="title">立ち上げフェーズ（最初に 1 回）</div>
+      <div class="row">
+        <div class="box green"><b>新規アプリ（<code>okloom init --scaffold</code>）<span class="new">新</span></b>1. <code>stack.json</code> と ADR から起動できる骨組み<br>2. 型・lint・テストを 1 コマンドに<br>3. E2E と証拠<br>4. 共通の評価セットを写す<br>5. 確かめられない項目は「未確認」として人に回す PR</div>
+        <div class="box green"><b>既存アプリ（<code>okloom init</code>）</b>1. スタックを検出して確認<br>2. コマンドを見つけて動かす<br>3. 現在の動作を記録（差分テストの正解）<br>4. 地図・verify・設定・障害テンプレートを PR に</div>
+      </div>
+      <div class="down">↓ ↓</div>
+      <div class="box green"><b>準備完了の条件（<code>okloom ready</code>）</b>チェックが通る・E2E が 1 本以上通る・評価セットがある</div>
+      <div class="note">→ 受信箱へ</div>
+    </div>
+
+    <div class="panel">
+      <div class="title">テストの品質ルール（既定のルールパック）</div>
+      <div class="row">
+        <div class="box yellow"><b>仕様テスト</b>E2E・受け入れ・契約。変更する側から書き換えられない。仕様を変える Issue では評価役がファイルごとに判定</div>
+        <div class="box yellow"><b>実装テスト</b>内部構造に依存する単体テスト。要件が変われば書き換え・削除してよい</div>
+      </div>
+      <div class="stack" style="margin-top:6px">
+        <div class="box yellow"><b>機械で測る（硬いルール）<span class="new">新</span></b>検証ゲートの ①② の後・③ の前に、作業役の差分へ当てる。複雑さの差分（閾値を超えたらやり直し）・ミューテーション・パラメータ化の候補・テストと完了条件の紐づけ（評価役が判定）。既定は observe。言語ごとの知識はスタックパック</div>
+        <div class="box yellow"><b>判断に任せる（柔らかいルール）</b>TDD の手順は指示しない。評価役が「最も単純か」「迂回がないか」を見る</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 中央 -->
+  <div class="col">
+    <div class="panel">
+      <div class="title">利用者が指定するもの（スタックパック（自動）→ 組織パック（版を固定）→ プロジェクトの順に重ねる）</div>
+      <div class="row">
+        <div class="box yellow"><b>完了条件</b>タスクごとの「完了」の定義。E2E テストで確かめられる形で書く<br>↓ 受信箱へ</div>
+        <div class="box yellow"><b>プロセスプロファイル</b>agile：小さな Issue を続けて投入<br>waterfall：合格しても人に回し、並列にしない<br>↓ 戦略セレクタへ</div>
+        <div class="box yellow"><b>ルールパック</b>業務ルール・規約を自然言語で書く（<code>.okloom/rules.md</code>）</div>
+        <div class="arrow">→</div>
+        <div class="box orange"><b>ルール変換</b><code>okloom rules</code>：判定できるものは自作のチェック・保護パス、できないものはスキルに振り分けて PR<br>↓ 硬い→検証ゲート／柔らかい→実行</div>
+        <div class="box yellow"><b>エスカレーション規則</b>必ず人が見る領域・ファイル数と行数の上限・ラベル<br>↓ 承認判定へ</div>
+        <div class="box yellow"><b>評価セット</b>実際の事例と正解（<code>.okloom/evals/</code>）。ハーネス自体の採点に使う</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="title">無人運転のループ（1 回の実行）</div>
+      <div class="row">
+        <div class="box green"><b>受信箱</b>Issue（GitHub・GitLab・手元のお試し）から届く。書き手の権限で受け付けを決める。障害なら障害対応へ。定時は OS・CI の定時実行で <code>okloom run</code></div>
+        <div class="arrow">→</div>
+        <div class="box orange"><b>戦略セレクタ</b>並列にしてよいかと effort を決定論で選ぶ（下の表）</div>
+        <div class="arrow">→</div>
+        <div class="box green"><b>実行</b>作業役を worktree で隔離。必要なスキルだけ読む
+          <div class="mini">サンドボックス（sandbox-runtime）の中で動かせる。既定は off<span class="new">新</span></div></div>
+        <div class="arrow">→</div>
+        <div class="box green" style="flex:1.5"><b>検証ゲート</b>① 型・lint・テスト（差分テストを含む）<br>② E2E（必須。証拠を残す）／障害なら再現テスト
+          <div class="mini">①② の後にテストの品質の硬いルール<span class="new">新</span></div>
+          ③ 独立した評価役が最後に 1 回<br>④ 性能の比較（<code>okloom:perf</code>）<span class="new">新</span><br>⑤ ステージング（設定があれば）<span class="new">新</span><br>3 回不合格なら人へ</div>
+        <div class="arrow">→</div>
+        <div class="box green"><b>承認判定・統合</b>規則に当たらなければ自動マージ。1 件ずつ最新のベースを取り込んで ①② をやり直し、CI を待つ。マージ後に再チェック</div>
+        <div class="arrow">→</div>
+        <div class="box white"><b>人</b>規則に当たる変更・3 回不合格・重要な操作の承認だけを見る</div>
+      </div>
+      <div class="loopback">↑ 受信箱へ ・・・・・・・・ 次の仕事へ ・・・・・・・・ 承認判定・統合から</div>
+      <div class="band">区切りごとに緊急停止の合図を読む（<code>okloom stop</code>）・Issue ごとの費用と時間の上限<span class="new">新</span></div>
+    </div>
+
+    <div class="panel">
+      <div class="title">ループに入る特別な Issue<span class="new">新</span></div>
+      <div class="row">
+        <div class="box green"><b>依存の脆弱性</b>Dependabot のアラートごとに <code>okloom:deps</code> の Issue を作る。直した版と上げ幅を lock ファイルで確かめ、条件に合えば自動マージ<br>→ 受信箱へ</div>
+        <div class="box green"><b>性能の改善</b><code>okloom perf propose</code> がプロファイラーの結果から <code>okloom:perf</code> の Issue を作る。ゲートの ④ で新旧を交互に測り、検定で採否を決める<br>→ 受信箱へ</div>
+        <div class="box green"><b>ステージング</b>設定の <code>staging</code> があれば、ゲートの ⑤ で一時環境にデプロイして確かめ、成否にかかわらず片付ける<br>→ 検証ゲート ⑤ へ</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="title">土台（すべての実行が使う）</div>
+      <div class="row">
+        <div class="box gray"><b>外部の正本</b>作業の状態は Issue・PR・ラベルに、実行記録は git の共通ディレクトリに。ハーネスが止まっても失われない</div>
+        <div class="box gray"><b>権限</b>認証情報はランナーだけが持ち、作業役・評価役・ゲートの環境から除く
+          <div class="mini">作業役・評価役・ゲートのコマンドを sandbox-runtime で包み、外への書き込みと許していない接続先を止める（Linux・macOS。Windows のネイティブは理由を記録していまの守りで動く）<span class="new">新</span></div>
+          <div class="mini planned">性能の比較・テストの品質の道具・自動マージのやり直しも包む<span class="badge">予定 #372</span></div>
+          <div class="mini planned">既定を off から上げるかを本物の claude で決める<span class="badge">予定 #373</span></div></div>
+        <div class="box gray"><b>Issue と PR の置き場所<span class="new">新</span></b>GitHub・GitLab・手元のお試しモード（<code>--local</code>）を 1 つの口で扱う</div>
+        <div class="box gray"><b>チームで使う<span class="new">新</span></b>メンバーそれぞれのマシンで <code>okloom run</code>。取り込みと統合の順番は origin の印で守る</div>
+        <div class="box gray"><b>自己改善</b>下の Eval ループで、ルール・スキル・指示を採点しながら直す</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="title">戦略セレクタが選ぶもの（タスクごとに自動）</div>
+      <p style="margin:0 0 6px">判断材料：Issue の大きさ（完了条件の数・本文の長さ）・リスクのラベル・プロセスプロファイル・過去の実行記録</p>
+      <table>
+        <tr><th>選択肢</th><th>向く場面</th><th>弱み</th></tr>
+        <tr><td>単一エージェント</td><td>文脈が一つにまとまる中小のタスク</td><td>並列にしにくい</td></tr>
+        <tr><td>Issue 単位の並列（worktree。既定 3 件まで）</td><td>独立した小さな Issue が多数ある</td><td>調整のコスト・E2E とマージは 1 つずつ</td></tr>
+        <tr><td>effort（既定・high）</td><td>大きい・リスクがある・過去に詰まったら high</td><td>高いほど時間とコストがかかる</td></tr>
+      </table>
+    </div>
+
+    <div class="panel">
+      <div class="title">Eval による自己改善ループ（モデル更新時・ハーネス変更時・定期的に回す）</div>
+      <div class="row">
+        <div class="box green"><b>① 記録</b>トレース・判定・リバート・人の修正を残し、トレースを決まった観点で検査する</div>
+        <div class="arrow">→</div>
+        <div class="box green"><b>② 採点</b><code>okloom eval</code>：評価セットで点数とコスト。effort ごとにも比べる</div>
+        <div class="arrow">→</div>
+        <div class="box green"><b>③ 原因分析</b><code>okloom failures</code>：失敗を原因ごとに分類し、多い順に直す</div>
+        <div class="arrow">→</div>
+        <div class="box green"><b>④ 改善案</b><code>okloom misses</code>：見落としからルール案を作り、3 体の反証に耐えたものを PR
+          <div class="mini"><code>okloom prune</code>：効かない指示を 1 つずつ外した版を採点で比べ、削る PR にする<span class="new">新</span></div></div>
+        <div class="arrow">→</div>
+        <div class="box green"><b>⑤ 観察モード</b><code>okloom compare</code>：新旧のハーネス・組織パックを同じ事例で比べる</div>
+        <div class="arrow">→</div>
+        <div class="box green"><b>⑥ 採用</b>点数が上がり回帰がなければ人が PR で採用。解けないものは <code>okloom impossible</code> で IMPOSSIBLE.md へ</div>
+      </div>
+      <div class="loopback">↑ ① へ ・・・・・・・・ 繰り返す ・・・・・・・・ ⑥ から</div>
+    </div>
+
+    <div class="panel">
+      <div class="title">障害対応の流れ（受信箱が障害と判定したとき）</div>
+      <div class="row">
+        <div class="box green"><b>① 仕分け</b>障害用の流れに切り替える。重大度はエスカレーション規則で決める</div>
+        <div class="arrow">→</div>
+        <div class="box green"><b>② 自分で集める</b>調査キットの情報源から、ログやクラッシュ情報を読み取り専用で取る</div>
+        <div class="arrow">→</div>
+        <div class="box green"><b>③ 足りない分だけ聞く</b>記録にない情報だけを質問。返信が届くまで一時停止</div>
+        <div class="arrow">→</div>
+        <div class="box green"><b>④ 再現してから直す</b>再現する失敗テスト（できれば E2E）を先に作り、通ることを修正完了の証拠にする</div>
+        <div class="arrow">→</div>
+        <div class="box green"><b>⑤ Eval に戻す</b><code>okloom incident-cases</code>：直した障害を評価セットに加える</div>
+      </div>
+      <div class="row" style="margin-top:8px">
+        <div class="box yellow"><b>調査キット（アプリごと）</b>Web・API：サーバーログ・APM・エラー監視／デスクトップ：クラッシュログ／スマホ：Crashlytics など／ジョブ：実行ログ</div>
+        <div class="box yellow"><b>障害用 Issue テンプレート</b>必須項目を決めておき、受信箱で不足を機械的に判定する</div>
+        <div class="box yellow"><b>ログの扱い</b>読み取り専用。秘密と個人情報は伏せてからエージェントに渡す</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="title">セキュリティ事案の流れ（人が <code>okloom security</code> で起動したときだけ。公開の場所に書かない）<span class="new">新</span></div>
+      <div class="row">
+        <div class="box green"><b>① 受け付け</b>GitHub のセキュリティアドバイザリーを読むだけ</div>
+        <div class="arrow">→</div>
+        <div class="box green"><b>② 封じ込めと証拠の保全</b>失効させる鍵の候補と確かめる記録を下書きに。<code>--preserve</code> で証拠を写し、ハッシュを残す</div>
+        <div class="arrow">→</div>
+        <div class="box green"><b>③ 直す</b><code>--fix</code>：人が書いたゴールだけを渡し、非公開フォークの中で直して PR。マージは人</div>
+        <div class="arrow">→</div>
+        <div class="box green"><b>④ 告知</b>影響する版と告知の案を下書きに。公開・CVE・deprecate は人</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="title">運用と安全</div>
+      <p style="margin:0 0 6px"><b>最初に整える（自チームで試す段階）</b></p>
+      <div class="row">
+        <div class="box gray"><b>① 入力の安全対策</b>Issue・PR のコメントはデータとして扱う。書いた人の権限で受け付けを決める</div>
+        <div class="box gray"><b>② コストと時間の上限</b>Issue ごとの予算と時間の上限。実際の値をエージェントに見せる</div>
+        <div class="box gray"><b>③ 実行記録と指標</b><code>okloom metrics</code>：結末・費用・時間・リバート率・判断までの時間
+          <div class="mini planned">層ごとのダッシュボード<span class="badge">予定 #349</span></div></div>
+        <div class="box gray"><b>④ ハーネス自身の故障への備え</b><code>okloom retry</code>・隔離・<code>okloom clean</code>・問題の報告</div>
+      </div>
+      <p style="margin:8px 0 6px"><b>広げる段階で足す（他部署・他社へ）</b></p>
+      <div class="row">
+        <div class="box gray"><b>⑤ 配布物の版管理</b>組織パックの版を固定し、一部のプロジェクトから広げ、戻せる</div>
+        <div class="box gray"><b>⑥ 監査ログ</b><code>okloom audit</code>：何を読み・変え・誰が承認したかを、つないだハッシュで追記だけで残す</div>
+        <div class="box gray"><b>⑦ 運用体制</b>緊急停止（<code>okloom stop</code>・<code>resume</code>）・使い方ガイド（日英）</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 右の列 -->
+  <div class="col">
+    <div class="panel">
+      <div class="title">スキルとエージェントの定義</div>
+      <p style="margin:0 0 6px"><b>エージェント（役割名ではなく、権限と文脈の境界で分ける）</b></p>
+      <div class="stack">
+        <div class="box green"><b>作業役</b>全ツール。worktree で隔離。並列では同じ定義を並べる。委任は自分で決める</div>
+        <div class="box green"><b>評価役（必須）</b>読み取りとテストの実行だけ。編集ツールなし。作業の文脈を見ない</div>
+      </div>
+      <p style="margin:10px 0 6px"><b>スキル（3 層で重ね、下の層が同じ名前で上書きする）</b></p>
+      <div class="stack">
+        <div class="box green"><b>① コアパック（プラグインに同梱・汎用）<span class="new">新</span></b><code>okloom:verify</code>：Web・CLI/バッチ・API・クラウド・デスクトップ・スマホの汎用の観点</div>
+        <div class="down">↓</div>
+        <div class="box yellow"><b>② 組織パック（会社・部署が用意）</b>規約・業務ルール・エスカレーション規則・自作のチェック・スキル・調査キット。版を固定して重ねる</div>
+        <div class="down">↓</div>
+        <div class="box green"><b>③ プロジェクト層（立ち上げで生成し、人が承認）</b>リポジトリの地図（CLAUDE.md）・アプリの verify（固有のことだけ）</div>
+      </div>
+      <div class="note">配布：① はプラグイン、② は git のリポジトリ（<code>okloom pack add</code>）、③ は <code>.claude/</code>。効かなくなった指示は <code>okloom prune</code> で外した版と比べて削る</div>
+    </div>
+
+    <div class="deferred">
+      <b>後回し（ロードマップの候補）</b><span class="new">新</span>
+      <ul>
+        <li>メモリ</li>
+        <li>用語集</li>
+        <li>受信箱のチケット（Jira など）</li>
+      </ul>
+    </div>
+
+    <div class="panel decisions">
+      <div style="font-size:15px;font-weight:700">決定事項</div>
+      <dl>
+        <dt>ルールパックの配布方法</dt><dd>Claude Code プラグイン＋Git リポジトリ</dd>
+        <dt>人への通知・承認の窓口</dt><dd>GitHub / GitLab の Issue と PR（試すときは手元のお試しモード）</dd>
+        <dt>最初に試す対象</dt><dd>自チームの小さな業務アプリ 1 つ</dd>
+        <dt>名前とライセンス</dt><dd>Okloom（略称 OKL）、MIT ライセンスの個人 OSS</dd>
+      </dl>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>

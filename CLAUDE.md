@@ -5,7 +5,7 @@
 Okloom（オーケールーム）は、Claude Code 用の汎用・無人運転ハーネスです。
 名前は Omni（汎用）＋ Kaizen（改善）＋ Loom（自働化の織機）から取っています。MIT ライセンスの個人 OSS です。
 
-現在は M0（土台）を進めています。構成図の正本は `docs/architecture.png`、その説明は `docs/architecture.md`、決定事項は `docs/decisions.md` にあります。
+現在は M0（土台）を進めています。構成図の正本は `docs/architecture.png`（元の HTML は `docs/architecture.html`。図を変えるときは HTML を直して画像に書き出し直す）、その説明は `docs/architecture.md`、決定事項は `docs/decisions.md` にあります。
 
 ## リポジトリの地図
 
