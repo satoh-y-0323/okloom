@@ -8,6 +8,7 @@
  */
 import { type ApprovalDecision, dependencyFiles, formatApprovalReport } from "./approval.ts";
 import { type BaseCheckRecord, baseCheckPullRequestLines } from "./base-check.ts";
+import { formatDuration } from "./budget.ts";
 import { type EvaluationResult, formatEvaluationReport } from "./evaluator.ts";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
 import {
@@ -431,18 +432,13 @@ export function formatMergedIssueComment(input: {
     input.reason.kind === "not_default"
       ? `${base} はリポジトリの既定のブランチではないので、PR の \`Closes\` ではこの Issue が閉じられません。`
       : input.reason.kind === "not_closed"
-        ? `${base} はリポジトリの既定のブランチなので PR の \`Closes\` でこの Issue が閉じられるはずですが、マージの後 ${formatWaited(input.reason.waitedMs)}待っても開いたままでした。`
+        ? `${base} はリポジトリの既定のブランチなので PR の \`Closes\` でこの Issue が閉じられるはずですが、マージの後 ${formatDuration(input.reason.waitedMs)}待っても開いたままでした。`
         : "リポジトリの既定のブランチを読めなかったので、PR の `Closes` でこの Issue が閉じられるかが分かりません。";
   return [
     `Okloom が ${input.pullRequest} を ${base} に自動マージしました（\`${input.mergeCommit.slice(0, 7)}\`、実行 ID \`${input.runId}\`）。`,
     "",
     `${why}取り込み直さないよう、Okloom が閉じます。`,
   ].join("\n");
-}
-
-function formatWaited(ms: number): string {
-  if (ms < 60_000) return `${Math.round(ms / 1000)} 秒`;
-  return `${Math.round(ms / 60_000)} 分`;
 }
 
 export function formatMergeRoundsTable(rounds: readonly MergeRoundRecord[]): string {
