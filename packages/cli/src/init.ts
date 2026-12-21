@@ -17,9 +17,13 @@
  *    示す。`--run` を付けたときだけ、一時的な worktree に作業ブランチを作ってコミットし、push して PR を作る
  *    （init-project-layer.ts・project-layer.ts。docs/decisions.md「M3 #94」）
  *
+ * 8. `okloom init --scaffold`：新規アプリで、確定した `.okloom/stack.json`（と ADR）から骨組みを作る計画を示す。`--run` を
+ *    付けたときだけ、worktree で作業役に骨組みを作らせて検証し、初期の評価セットと設定を足して PR を作る
+ *    （init-scaffold.ts・scaffold.ts。docs/decisions.md「#346」）
+ *
  * すでにファイルがあれば上書きせず、いま検出した結果との違いを表示する（`--force` で作り直す）。
  * 手元に書くのは `.okloom/stack.json`・`.okloom/readiness.json` と、プロジェクトごとの `.okloom/baseline.json` だけで、
- * コミット・ブランチ・PR を作るのは `--project-layer --run` だけ（手元の作業ツリーとブランチは変えない）。
+ * コミット・ブランチ・PR を作るのは `--project-layer --run` と `--scaffold --run` だけ（手元の作業ツリーとブランチは変えない）。
  */
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -30,6 +34,7 @@ import { baselineInitCommand } from "./init-baseline.ts";
 import { commandsCommand } from "./init-commands.ts";
 import { packsCommand } from "./init-packs.ts";
 import { projectLayerCommand } from "./init-project-layer.ts";
+import { scaffoldCommand, scaffoldVerifyCommand } from "./init-scaffold.ts";
 import { DEFAULT_RUNS, DEFAULT_TIMEOUT_SECONDS, READINESS_FILE } from "./readiness.ts";
 import {
   conflictsOf,
@@ -52,7 +57,8 @@ export const INIT_HELP = `使い方: okloom init [オプション]
 リポジトリから、プロジェクトごとに言語・版・フレームワーク・DB・パッケージマネージャ・ツールを
 検出し、根拠（どのファイルのどの記述か）と一緒に表示して ${STACK_FILE} に書き出す。
 見つからないものは「不明」、根拠どうしが食い違うものは「食い違い」と示し、推測で埋めない。
-書くのはこのファイルだけで、コミット・ブランチ・PR は作らない（作るのは --project-layer --run だけ）。
+書くのはこのファイルだけで、コミット・ブランチ・PR は作らない（作るのは --project-layer --run と
+--scaffold --run だけ）。
 
 確認の流れ:
   1. okloom init で検出し、${STACK_FILE} を作る（未確認）
@@ -70,6 +76,10 @@ export const INIT_HELP = `使い方: okloom init [オプション]
      okloom init --project-layer --run で生成し、作業ブランチにコミットして PR を作る
   8. PR をマージしたら、評価セット（.okloom/evals/）を足し、okloom init --commands --run をかけ直す
      （コミットした現在の動作の記録があれば okloom baseline も動かす）。okloom ready で判定する
+
+新規アプリ（まだアプリのファイルがない）は、技術選定で人が確定した ${STACK_FILE} から始める:
+  okloom init --scaffold で計画を示し、okloom init --scaffold --run で骨組みを作って PR にする。PR を
+  取り込んだら okloom init --project-layer --run でプロジェクト層を作る
 すでに ${STACK_FILE} があれば上書きせず、いま検出した結果との違いを表示する。
 
 コマンドの発見と準備の状況（--commands）:
@@ -110,6 +120,20 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   効かせる）・設定の check を動かし、check が通るかを PR の本文に書く。
   既存の CLAUDE.md・verify スキル・設定は書き換えず、案を .okloom/proposals/ の下に置き、差分を PR に載せる。
 
+新規アプリの骨組み（--scaffold）:
+  origin のベースのブランチの、確定した ${STACK_FILE}（プロジェクト 1 つ。言語は問わない。検出しない言語は
+  ecosystem を other にして language.name に書く）と、あれば --adr の ADR を入力にする。--run を付けると、
+  worktree に作業ブランチ okloom/scaffold-<実行 ID> を作り、okloom run と同じ試行のループで作業役に骨組みを
+  作らせる。言語ごとの知識（監査のコマンド・版を日付で絞る設定・check と E2E のまとめ方）はスタックパックから取り、
+  依存は公開から 7 日以上たった版にだけ解決させる。検証ゲートは、コマンドの発見（--commands と同じ。パックのない
+  言語では作業役が出典付きで書いた okloom-commands.json）で setup・check・E2E を 1 つずつ見つけて動かし、
+  パックの依存の監査・${STACK_FILE} の版との照らし合わせ・E2E の証拠（画面のあるアプリはスクリーンショット）を
+  見る。評価役が完了条件を判定する。合格したら、同梱の共通の評価セットを写し、コマンドを動かして
+  ${READINESS_FILE} と .okloom/config.json を足し、okloom ready と同じ判定をして、okloom:needs-review の PR を作る
+  （自動マージしない。squash しないで取り込む）。準備完了でないか、パックがなく確かめられなかった項目（未確認）が
+  あれば okloom:needs-human も付ける。
+  --scaffold-verify <setup|check|e2e> は、検証ゲートが中で動かす確かめ（利用者は使わない）。
+
 終了コード: 0 = 書いた・確定した・違いを表示した・計画を表示した・動かして報告した、1 = 失敗した
 （確定では、食い違いが残っているときも）
 
@@ -128,10 +152,12 @@ export const INIT_HELP = `使い方: okloom init [オプション]
                  ${READINESS_FILE} が要る）
   --project-layer
                  プロジェクト層と設定を作る計画を表示する（${STACK_FILE} の確定と ${READINESS_FILE} が要る）
+  --scaffold     新規アプリの骨組みを作る計画を表示する（${STACK_FILE} の確定が要る。リポジトリのルートで動かす）
+  --adr <path>   --scaffold の入力にする ADR（リポジトリのルートからのパス。okloom poc が作るもの）
   --base <branch>
-                 --project-layer の PR のベース（既定は origin の既定のブランチ。refs/remotes/origin/HEAD がなければ git ls-remote・gh で調べる）
-  --repo <o/r>   --project-layer の PR を作るリポジトリ（既定は gh が origin から決める）
-  --run          --commands・--baseline・--project-layer の計画どおりに、一時的な worktree で動かす
+                 --project-layer・--scaffold の PR のベース（既定は origin の既定のブランチ。refs/remotes/origin/HEAD がなければ git ls-remote・gh で調べる）
+  --repo <o/r>   --project-layer・--scaffold の PR を作るリポジトリ（既定は gh が origin から決める）
+  --run          --commands・--baseline・--project-layer・--scaffold の計画どおりに動かす
   --runs <回数>  check と E2E（--baseline では入力）を動かす回数（既定は ${DEFAULT_RUNS}）
   --timeout <秒> 1 回のコマンドの時間の上限（既定は ${DEFAULT_TIMEOUT_SECONDS}。--baseline では 1 つの
                  入力の上限で、既定は ${DEFAULT_CASE_TIMEOUT_SECONDS}）
@@ -250,6 +276,9 @@ export function initCommand(
     baseline?: boolean;
     packs?: boolean;
     "project-layer"?: boolean;
+    scaffold?: boolean;
+    adr?: string;
+    "scaffold-verify"?: string;
     base?: string;
     repo?: string;
     run?: boolean;
@@ -270,6 +299,9 @@ export function initCommand(
         baseline: { type: "boolean" },
         packs: { type: "boolean" },
         "project-layer": { type: "boolean" },
+        scaffold: { type: "boolean" },
+        adr: { type: "string" },
+        "scaffold-verify": { type: "string" },
         base: { type: "string" },
         repo: { type: "string" },
         run: { type: "boolean" },
@@ -295,10 +327,50 @@ export function initCommand(
     output.stderr(`okloom init: ディレクトリがありません: ${root}\n`);
     return 1;
   }
+  if (values["scaffold-verify"] !== undefined) {
+    return scaffoldVerifyCommand(values["scaffold-verify"], root, output);
+  }
   const layer = values["project-layer"] === true;
-  if ((values.base !== undefined || values.repo !== undefined) && !layer) {
-    output.stderr("okloom init: --base・--repo は --project-layer と一緒に使ってください\n");
+  const scaffold = values.scaffold === true;
+  if (values.adr !== undefined && !scaffold) {
+    output.stderr("okloom init: --adr は --scaffold と一緒に使ってください\n");
     return 1;
+  }
+  if ((values.base !== undefined || values.repo !== undefined) && !layer && !scaffold) {
+    output.stderr(
+      "okloom init: --base・--repo は --project-layer か --scaffold と一緒に使ってください\n",
+    );
+    return 1;
+  }
+  if (scaffold) {
+    if (
+      layer ||
+      values.commands === true ||
+      values.baseline === true ||
+      values.packs === true ||
+      values.confirm === true ||
+      values.force === true ||
+      values["dry-run"] === true ||
+      values.json === true ||
+      values.runs !== undefined ||
+      values.timeout !== undefined
+    ) {
+      output.stderr(
+        "okloom init: --scaffold は --run・--adr・--base・--repo のほかのオプションと一緒に使えません\n",
+      );
+      return 1;
+    }
+    return scaffoldCommand(
+      {
+        root,
+        run: values.run === true,
+        adr: values.adr,
+        base: values.base,
+        repo: values.repo,
+        now,
+      },
+      output,
+    );
   }
   if (layer) {
     if (

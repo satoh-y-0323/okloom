@@ -287,8 +287,11 @@ export type TechCandidate = {
   readonly recommended: { readonly name: string; readonly pack: string } | null;
   /** 使える同梱のスタックパックの id */
   readonly packs: readonly string[];
-  /** Okloom の後の段（init・ゲート・スタックパック）が対応しているエコシステム。対応外なら null */
-  readonly ecosystem: Ecosystem | null;
+  /**
+   * stack.json のエコシステム。Okloom が検出する言語（node・python）のほかは other（パックのない言語。#346 の骨組みは
+   * 断らず、作業役が調べて作り、確かめられない部分を未確認として人に回す）
+   */
+  readonly ecosystem: Ecosystem;
 };
 
 export type TechMetric = {
@@ -412,12 +415,12 @@ export function optionName(name: string): string {
   return oneLine(name).replace(/[ \t#]+$/, "");
 }
 
-/** 言語の名前から、Okloom が対応しているエコシステム */
-export function ecosystemOf(language: string): Ecosystem | null {
+/** 言語の名前から、stack.json のエコシステム（検出する言語のほかは other） */
+export function ecosystemOf(language: string): Ecosystem {
   const name = language.trim().toLowerCase();
   if (name === "typescript" || name === "javascript") return "node";
   if (name === "python") return "python";
-  return null;
+  return "other";
 }
 
 type Draft = {
@@ -569,7 +572,7 @@ export function parseTechDraft(
       return {
         ...candidate,
         recommended,
-        packs: stack === null ? [] : selectPacks(stack, input.packs).map((p) => p.id),
+        packs: selectPacks(stack, input.packs).map((p) => p.id),
       };
     },
   );
@@ -665,10 +668,12 @@ function itemOf(c: Component): Item {
   return { name: c.name.trim().toLowerCase(), version: manualValue(c.version), evidence: [] };
 }
 
-/** 候補を stack.json のスタックにする。Okloom が対応していない言語なら null */
-export function stackOf(candidate: TechCandidate): Stack | null {
+/**
+ * 候補を stack.json のスタックにする。Okloom が検出しない言語は ecosystem を other にし、言語の名前を language.name に
+ * 書く（値は人が書いたもの。#346）
+ */
+export function stackOf(candidate: TechCandidate): Stack {
   const ecosystem = ecosystemOf(candidate.language.name);
-  if (ecosystem === null) return null;
   const language = itemOf(candidate.language);
   return {
     ecosystem,
@@ -677,7 +682,9 @@ export function stackOf(candidate: TechCandidate): Stack | null {
         ? candidate.runtime === null
           ? { name: "node", version: { status: "unknown" }, evidence: [] }
           : itemOf(candidate.runtime)
-        : null,
+        : ecosystem === "other" && candidate.runtime !== null
+          ? itemOf(candidate.runtime)
+          : null,
     language,
     packageManager:
       candidate.packageManager === null
@@ -693,24 +700,21 @@ export function stackOf(candidate: TechCandidate): Stack | null {
 
 /**
  * 選んだ候補の `.okloom/stack.json`（版 1）。値は人が書いた値（manual）にし、出典のない版は不明にする。人が PR を
- * 確かめてマージすることを確定とみなし、confirmedAt に PR を作った時刻を入れる。Okloom が対応していない言語は
- * スタックを書かず、unsupported に残す
+ * 確かめてマージすることを確定とみなし、confirmedAt に PR を作った時刻を入れる。Okloom が検出しない言語は
+ * ecosystem other のスタックにする（#346）
  */
 export function techStackFile(candidate: TechCandidate, now: Date): StackFile {
   const stack = stackOf(candidate);
   const at = now.toISOString();
   const project: Project = {
     path: ".",
-    stacks: stack === null ? [] : [stack],
+    stacks: [stack],
     databases: candidate.databases.map(itemOf),
     cloud: [],
     desktop: [],
     mobile: [],
     workspaces: [],
-    unsupported:
-      stack === null
-        ? [`${candidate.language.name}（技術選定で選んだ言語。Okloom の後の段は対応外）`]
-        : [],
+    unsupported: [],
   };
   return {
     version: STACK_FILE_VERSION,
@@ -827,7 +831,7 @@ ${rows.join("\n")}`;
 }
 
 function support(c: TechCandidate): string {
-  return c.ecosystem === null ? "対応外（骨組みは人が進める）" : "対応";
+  return c.ecosystem === "other" ? "パックなし（骨組みの一部は未確認で人へ）" : "対応";
 }
 
 /** 候補を並べた表 */
@@ -985,8 +989,8 @@ export function packSummary(
   now: Date,
 ): string {
   const stack = stackOf(candidate);
-  if (stack === null) {
-    return "Okloom の同梱のスタックパックは、この言語に対応していません。リンター・フォーマッターの推奨設定と版ごとの注意点は、人が用意してください。";
+  if (stack.ecosystem === "other") {
+    return "Okloom の同梱のスタックパックに、この言語のものはありません。リンター・フォーマッターの推奨設定と版ごとの注意点は、人が用意してください。";
   }
   const selected = selectPacks(stack, packs);
   if (selected.length === 0) {
@@ -1024,8 +1028,8 @@ export function techPullRequestBody(input: {
 }): string {
   const { candidate } = input;
   const unsupported =
-    candidate.ecosystem === null
-      ? `\n> [!WARNING]\n> 選んだ言語（${candidate.language.name}）は、Okloom の後の段（\`okloom init\`・検証ゲート・スタックパック）が対応していません。\`.okloom/stack.json\` には「対応外」と書きました。新規アプリの骨組みは人が進めてください。\n`
+    candidate.ecosystem === "other"
+      ? `\n> [!NOTE]\n> 選んだ言語（${candidate.language.name}）は、Okloom の言語ごとの知識のパックがありません。\`.okloom/stack.json\` には ecosystem \`other\` と書きました。\`okloom init --scaffold --run\` は断らずに骨組みを作りますが、作業役が調べた部分（コマンド・依存の監査・版の決め方）を「未確認」として人に回します。\n`
       : "";
   return `## 関連 Issue
 Closes #${input.techIssue.number}

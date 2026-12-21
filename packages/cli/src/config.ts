@@ -275,6 +275,13 @@ export const POC_EVIDENCE_DIR = "poc/evidence/";
  */
 export const POC_ENV = "OKLOOM_POC";
 
+/**
+ * 作業役が新規アプリの骨組み（`okloom init --scaffold --run`。packages/cli/src/init-scaffold.ts。decisions.md「#346」）を
+ * 作っていることを hook に知らせる環境変数（値は "1"）。ベースのコミットにはまだ設定がないので、Stop hook は設定がなくても
+ * 未コミットの確かめだけをし、hook の記録は okloom/scaffold/<実行 ID>/ に書く（hook-common.ts の stateDirOf）
+ */
+export const SCAFFOLD_ENV = "OKLOOM_SCAFFOLD";
+
 /** ステージングの認証情報の、ランナーの環境での別名の頭。これで始まる環境変数は段のコマンドのほかに渡さない */
 export const STAGING_CREDENTIAL_PREFIX = "OKLOOM_STAGING_";
 
@@ -3225,6 +3232,7 @@ export const RUNNER_ENV_NAMES: readonly string[] = [
   "OKLOOM_EVALUATOR_RUN_ID",
   "OKLOOM_SECURITY_ID",
   POC_ENV,
+  SCAFFOLD_ENV,
   BASELINE_REPORT_ENV,
   "CLAUDE_PROJECT_DIR",
   "OKLOOM_COMPLEXITY_COMMAND",

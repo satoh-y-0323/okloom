@@ -23,7 +23,8 @@
 //
 // PoC の試作（`okloom poc`。環境変数 POC_ENV。decisions.md「#344」）では、check を動かさず（PoC では型・lint・テストを
 // 動かさない）、スモークテストの証拠の置き場所（POC_EVIDENCE_DIR）を未コミットに数えない。新規アプリの PoC で設定が
-// ないときも、未コミットの確かめだけはする。
+// ないときも、未コミットの確かめだけはする。新規アプリの骨組み（`okloom init --scaffold --run`。環境変数 SCAFFOLD_ENV。
+// decisions.md「#346」）も、ベースのコミットに設定がないので、未コミットの確かめだけをする（check はゲートが動かす）。
 //
 // 作業役の見分け方（環境変数）と記録の置き場所は hook-common.ts を参照。
 
@@ -40,6 +41,7 @@ import {
   POC_EVIDENCE_DIR,
   projectCommandEnv,
   readConfigAtRef,
+  SCAFFOLD_ENV,
 } from "./config.ts";
 import {
   appendRecord,
@@ -281,6 +283,7 @@ export function runStopHook(input: unknown, options: RunStopHookOptions): StopHo
       worker?.evalId ?? null,
       worker?.securityId ?? null,
       worker?.pocId ?? null,
+      worker?.scaffold ?? false,
     );
     mkdirSync(stateDir, { recursive: true });
   } catch (error) {
@@ -310,7 +313,10 @@ export function runStopHook(input: unknown, options: RunStopHookOptions): StopHo
     try {
       config = loadConfig(parsed.cwd, options.env);
     } catch (error) {
-      if ((options.env[POC_ENV] ?? "") === "") throw error;
+      // 新規アプリの骨組み（decisions.md「#346」）も、ベースのコミットにはまだ設定がない
+      if ((options.env[POC_ENV] ?? "") === "" && (options.env[SCAFFOLD_ENV] ?? "") === "") {
+        throw error;
+      }
       config = null;
     }
     mode = config === null ? "enforce" : config.modes.stopHook;

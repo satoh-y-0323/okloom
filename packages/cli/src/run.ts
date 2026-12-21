@@ -73,6 +73,7 @@ import {
   type PerfSettings,
   POC_ENV,
   readResolvedConfigAtRef,
+  SCAFFOLD_ENV,
 } from "./config.ts";
 import {
   DEFAULT_EVALUATOR_TIMEOUT_MS,
@@ -1764,7 +1765,19 @@ export type LoopContext = {
    * 組んだ PoC の設定で、検証ゲートはベースのコミットから読まずにこれを使い、hook には PoC だと知らせる。ほかは null か省略
    */
   readonly poc?: LoopPoc | null;
+  /**
+   * 新規アプリの骨組み（`okloom init --scaffold --run`。init-scaffold.ts。decisions.md「#346」）なら、作業役に渡す骨組みの節。
+   * PoC と同じく config はランナーが組んだ設定で、検証ゲートはベースのコミットから読まずにこれを使い、hook には骨組みだと
+   * 知らせる。ほかは null か省略
+   */
+  readonly scaffold?: LoopScaffold | null;
   readonly outlet: Outlet;
+};
+
+/** 新規アプリの骨組み */
+export type LoopScaffold = {
+  /** 作業役のプロンプトに足す節（Okloom が書いた文だけ） */
+  readonly workerSection: string;
 };
 
 /** PoC の試作 */
@@ -1819,6 +1832,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
   const investigation = context.investigation ?? null;
   const security = context.security === true;
   const poc = context.poc ?? null;
+  const scaffold = context.scaffold ?? null;
   // 再現テストを先に作らせて確かめるか（障害の Issue とセキュリティ事案の修正。decisions.md「M6 #200」「M6 #218」）
   const reproduction = context.incident !== null || security;
   const investigationSection = (role: "worker" | "evaluator"): string | undefined =>
@@ -1899,7 +1913,8 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
   // 作業役を起動する前に、設定の setup で依存を入れる。落ちたら作業役を起動せず、試行も使わずに環境の失敗として
   // 戻す（docs/decisions.md「M4 #152」）。やり直しの回は、前の回のゲートが同じ worktree で setup を動かしている
   const setupFailure = await runSetupBeforeWorker({
-    commands: config.setup,
+    // 新規アプリの骨組み（decisions.md「#346」）は、ベースにまだ入れる依存がない。setup はゲートが骨組みに動かす
+    commands: scaffold === null ? config.setup : [],
     workDir,
     runDir,
     env,
@@ -1908,15 +1923,29 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
   if (setupFailure !== null) return returnIssue(setupFailure, baseCommit);
   // 作業役を起動する前に、ベースのコミットで check を動かす。落ちたら作業役を起動せず、環境の失敗ではなく人に回す
   // （docs/decisions.md「#321」）。作業役が直せないベースの手落ちに、作業役の費用を使わないため
-  const baseCheck = await runBaseCheck({
-    config,
-    workDir,
-    runDir,
-    env,
-    skippedBy: context.baseCheckSkippedBy ?? null,
-    timeoutMs: DEFAULT_COMMAND_TIMEOUT_MS,
-    log: output.stdout,
-  });
+  // 新規アプリの骨組み（decisions.md「#346」）は、ベースにまだアプリがなく、check は骨組みのコマンドを探して動かすので飛ばす
+  const baseCheck =
+    scaffold !== null
+      ? {
+          record: {
+            status: "skipped" as const,
+            mode: config.modes.check,
+            durationMs: 0,
+            commands: [],
+            skippedBy: null,
+            reason: "新規アプリの骨組みなので、ベースのコミットにはまだ動かすアプリがありません",
+          },
+          stop: false,
+        }
+      : await runBaseCheck({
+          config,
+          workDir,
+          runDir,
+          env,
+          skippedBy: context.baseCheckSkippedBy ?? null,
+          timeoutMs: DEFAULT_COMMAND_TIMEOUT_MS,
+          log: output.stdout,
+        });
   log.update({ baseCheck: baseCheck.record });
   if (baseCheck.record.status === "skipped") {
     output.stdout(`ベースのコミットの check を飛ばしました: ${baseCheck.record.reason ?? ""}\n`);
@@ -1958,6 +1987,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
         sections,
         ...(perfSettings === null ? {} : { perf: perfWorkerSection(perfSettings) }),
         ...(poc === null ? {} : { poc: poc.workerSection }),
+        ...(scaffold === null ? {} : { scaffold: scaffold.workerSection }),
         projectDir,
         baseCommit,
         branch,
@@ -1994,6 +2024,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
         OKLOOM_BASE_COMMIT: baseCommit,
         OKLOOM_PROJECT_DIR: projectDir,
         ...(poc === null ? {} : { [POC_ENV]: String(issue.number) }),
+        ...(scaffold === null ? {} : { [SCAFFOLD_ENV]: "1" }),
       },
       recordFile: join(runDir, recordName),
       traceFile: join(runDir, traceName),
@@ -2157,8 +2188,8 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
       e2eTestChanges: e2eJudged ? "allow" : "fail",
       e2eTurn: context.e2eTurn,
       reproduction,
-      // PoC の試作は、ランナーが組んだ設定で動かす（decisions.md「#344」）
-      ...(poc === null ? {} : { config }),
+      // PoC の試作と新規アプリの骨組みは、ランナーが組んだ設定で動かす（decisions.md「#344」「#346」）
+      ...(poc === null && scaffold === null ? {} : { config }),
     });
     const gateSummary = summarizeGate(gateDir, gate);
     if (gate.e2eRetry !== null) {

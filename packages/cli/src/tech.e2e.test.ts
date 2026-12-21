@@ -312,7 +312,7 @@ test("書き込み権限のある人の答えで前提がそろうと、候補�
     comment,
     /\| A：TypeScript と Fastify \| .* \| 会社の標準 Web（acme） \| node-typescript \| 対応 \|/,
   );
-  assert.match(comment, /\| C：Go と標準ライブラリ \| .* \| — \| — \| 対応外/);
+  assert.match(comment, /\| C：Go と標準ライブラリ \| .* \| — \| — \| パックなし/);
   assert.match(comment, /Django の最新の安定版「6.0」に出典がないので「不明」にしました/);
   assert.equal(parseProposalData(comment)?.pocIssue, poc.number);
   assert.ok(issue.labels.includes(LABEL_TECH_PROPOSED), issue.labels.join(", "));

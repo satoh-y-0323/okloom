@@ -505,7 +505,7 @@ async function propose(shared: Shared, issue: Issue, fields: TechFields): Promis
   );
   for (const c of proposal.candidates) {
     output.stdout(
-      `  ${c.id}：${c.name}${c.recommended === null ? "" : `（組織の推奨 ${c.recommended.name}）`}${c.packs.length === 0 ? "" : `（スタックパック ${c.packs.join("・")}）`}${c.ecosystem === null ? "（Okloom の後の段は対応外）" : ""}\n`,
+      `  ${c.id}：${c.name}${c.recommended === null ? "" : `（組織の推奨 ${c.recommended.name}）`}${c.packs.length === 0 ? "" : `（スタックパック ${c.packs.join("・")}）`}${c.ecosystem === "other" ? "（言語ごとの知識のパックなし。骨組みの一部は未確認で人へ）" : ""}\n`,
     );
   }
   return 0;

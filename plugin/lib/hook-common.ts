@@ -28,6 +28,8 @@ export type WorkerEnv = {
   readonly securityId: string | null;
   /** PoC の試作（OKLOOM_POC）なら、PoC の Issue の番号。なければ null */
   readonly pocId: string | null;
+  /** 新規アプリの骨組み（OKLOOM_SCAFFOLD）を作っているなら true */
+  readonly scaffold: boolean;
 };
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -63,6 +65,7 @@ export function workerEnvOf(env: Env): WorkerEnv | undefined {
     evalId: evalId === "" ? null : evalId,
     securityId: securityId === "" ? null : securityId,
     pocId: pocId === "" ? null : pocId,
+    scaffold: (env.OKLOOM_SCAFFOLD ?? "") !== "",
   };
 }
 
@@ -109,6 +112,8 @@ export function git(cwd: string, args: readonly string[]): string {
  * （packages/cli/src/security.ts の securityDirOf。decisions.md「M6 #205」「M6 #218」）。
  * PoC の試作（pocId がある）なら、okloom/poc/<Issue 番号>/<実行 ID>/ にする（packages/cli/src/poc-run.ts の
  * pocRunsDirOf。decisions.md「#344」）。
+ * 新規アプリの骨組み（scaffold が true）なら、okloom/scaffold/<実行 ID>/ にする（packages/cli/src/init-scaffold.ts の
+ * scaffoldRunsDirOf。decisions.md「#346」）。
  */
 export function stateDirOf(
   cwd: string,
@@ -116,10 +121,12 @@ export function stateDirOf(
   evalId: string | null = null,
   securityId: string | null = null,
   pocId: string | null = null,
+  scaffold = false,
 ): string {
   const commonDir = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
   if (securityId !== null) return join(commonDir, "okloom", "security", securityId, runId);
   if (pocId !== null) return join(commonDir, "okloom", "poc", pocId, runId);
+  if (scaffold) return join(commonDir, "okloom", "scaffold", runId);
   if (evalId !== null) return join(commonDir, "okloom", "evals", evalId, "runs", runId);
   return join(commonDir, "okloom", "runs", runId);
 }

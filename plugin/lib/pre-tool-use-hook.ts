@@ -846,7 +846,14 @@ export function runPreToolUseHook(
   const writeRecord = (line: PreToolUseEvent) => {
     try {
       appendRecord(
-        stateDirOf(repoRoot, guard.runId, guard.evalId, guard.securityId, guard.pocId),
+        stateDirOf(
+          repoRoot,
+          guard.runId,
+          guard.evalId,
+          guard.securityId,
+          guard.pocId,
+          guard.scaffold,
+        ),
         RECORD_FILE,
         line,
       );

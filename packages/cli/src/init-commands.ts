@@ -41,6 +41,11 @@ export type CommandsOptions = {
   readonly now: () => Date;
   /** テストでコマンドの実行を差し替える。既定は shell で動かす */
   readonly executor?: (logDir: string) => Executor;
+  /**
+   * 作業役が書いた `okloom-commands.json` を候補にするか（command-discovery.ts の DiscoverOptions）。新規アプリの骨組み
+   * （init-scaffold.ts）だけが true にする。CLI の `okloom init --commands` では読まない
+   */
+  readonly declaredCommands?: boolean;
 };
 
 function candidateLines(candidate: Candidate, runs: number): string[] {
@@ -168,7 +173,9 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
     return 1;
   }
   const view = repoViewOf(options.root);
-  const discovered = discoverCommands(view, stack.value);
+  const discovered = discoverCommands(view, stack.value, {
+    declared: options.declaredCommands === true,
+  });
   const say = options.json ? output.stderr : output.stdout;
   say(formatPlan(discovered, info, options.runs, options.timeoutSeconds));
   if (!options.run) {

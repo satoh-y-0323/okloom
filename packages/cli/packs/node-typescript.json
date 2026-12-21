@@ -370,5 +370,50 @@
         }
       ]
     }
-  ]
+  ],
+  "scaffold": {
+    "packageManager": "npm",
+    "appFiles": ["package.json", "package-lock.json"],
+    "lockReader": "npm",
+    "registryUrl": "https://www.npmjs.com/package/{name}/v/{version}",
+    "resolutionEnv": {
+      "names": ["npm_config_before"],
+      "sources": [
+        {
+          "url": "https://docs.npmjs.com/cli/v11/using-npm/config",
+          "title": "npm Docs: Config（before）",
+          "retrievedAt": "2026-12-20"
+        }
+      ]
+    },
+    "audit": {
+      "command": "npm audit --audit-level=low",
+      "sources": [
+        {
+          "url": "https://docs.npmjs.com/cli/v11/commands/npm-audit",
+          "title": "npm Docs: npm-audit（--audit-level と終了コード）",
+          "retrievedAt": "2026-12-20"
+        }
+      ]
+    },
+    "guidance": {
+      "text": [
+        "依存は package.json と package-lock.json で固定する（setup は Okloom が lock ファイルから `npm ci` と見つける）",
+        "check と E2E は、package.json の scripts の `check` と `e2e` の 1 つずつにまとめる（`check` は型チェック・lint・単体テストを順に動かす）。E2E の前の準備（ブラウザのインストールなど）があれば、名前に install を含む scripts にする",
+        "アプリを起動する scripts は `start` にする（起動して動き続けるものは check と E2E の候補にならない）"
+      ],
+      "sources": [
+        {
+          "url": "https://docs.npmjs.com/cli/v11/using-npm/scripts",
+          "title": "npm Docs: scripts",
+          "retrievedAt": "2026-12-20"
+        },
+        {
+          "url": "https://docs.npmjs.com/cli/v11/commands/npm-ci",
+          "title": "npm Docs: npm-ci",
+          "retrievedAt": "2026-12-20"
+        }
+      ]
+    }
+  }
 }

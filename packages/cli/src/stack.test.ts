@@ -123,6 +123,40 @@ test("人が足した項目は evidence を省いてよい", () => {
   assert.deepEqual(result.ok ? result.value.projects[0]?.databases[0]?.evidence : null, []);
 });
 
+test("ecosystem other（パックのない言語）は、人が書いた値（manual・unknown）だけを受け付ける（#346）", () => {
+  const goStack = {
+    ecosystem: "other",
+    runtime: null,
+    language: { name: "go", version: { status: "manual", value: "1.25" } },
+    packageManager: { name: { status: "manual", value: "go" }, version: { status: "unknown" } },
+    frameworks: [{ name: "echo", version: { status: "manual", value: "4" } }],
+    tools: [],
+  };
+  const ok = parseStackFile({ ...file, projects: [{ ...project, stacks: [goStack] }] });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.ok ? ok.value.projects[0]?.stacks[0]?.language.name : null, "go");
+  const detected = parseStackFile({
+    ...file,
+    projects: [
+      {
+        ...project,
+        stacks: [
+          {
+            ...goStack,
+            language: {
+              name: "go",
+              version: { status: "detected", value: "1.25", evidence: [] },
+              evidence: [],
+            },
+          },
+        ],
+      },
+    ],
+  });
+  assert.equal(detected.ok, false);
+  assert.match(detected.ok ? "" : detected.reason, /other は人が書いて確定するもの/);
+});
+
 test("食い違いの場所を挙げる", () => {
   assert.deepEqual(conflictsOf(file), [". の node の実行環境 node の版"]);
 });

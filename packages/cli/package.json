@@ -9,7 +9,8 @@
   },
   "files": [
     "dist",
-    "packs"
+    "packs",
+    "evals"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json"

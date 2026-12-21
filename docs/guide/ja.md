@@ -168,6 +168,26 @@ Okloom は gitlab.com と自前の GitLab でも動きます。Issue・マージ
 okloom compare --old <ref> --new <ref> --case core-verify-search
 ```
 
+### 2.8 新規アプリの骨組みを作る
+
+まだアプリのないリポジトリでは、`okloom init --scaffold` が、確定したスタックから起動できる骨組みを作り、準備完了まで進めた PR にします。技術を `okloom poc` で選んだときは、その ADR も入力にできます。
+
+1. README だけのリポジトリで `okloom init` と `okloom init --confirm` を動かし、`.okloom/stack.json` に言語・フレームワーク・パッケージマネージャーを書いて確定します。版を決めたいものは版も書きます。プロジェクトは 1 つだけです。Okloom が検出しない言語（Go など）は、`ecosystem` を `other` にして、言語の名前を `language.name` に書きます
+2. `.okloom/stack.json` をコミットして origin に push します（Okloom は origin のベースのブランチから読みます）
+3. 計画を見てから動かします
+
+```sh
+okloom init --scaffold                                # 計画を表示する
+okloom init --scaffold --run                          # 骨組みを作って PR にする
+okloom init --scaffold --adr docs/adr/12-poc.md --run # PoC の ADR も入力にする
+```
+
+作業役が骨組みを作り、検証ゲートが setup・check・E2E をそれぞれ 1 つのコマンドとして見つけて動かします。check では依存の監査とスタックの版との照らし合わせも、E2E では証拠（画面のあるアプリはスクリーンショット）も確かめます。落ちれば作業役にやり直させ、3 回落ちると人に回します。依存は、書いた版のほかは、公開から 7 日以上たった版にだけ解決させます。
+
+言語ごとの知識（監査のコマンド・版を日付で絞る設定・check と E2E のまとめ方）は、出典付きのスタックパックから取ります。いまパックがあるのは Node.js（npm）と Python（uv）です。パックのない言語でも断りません。作業役が公式のページで調べて骨組みを作り、setup・check・E2E のコマンドを出典付きでプロジェクトの直下の `okloom-commands.json` に書きます。Okloom はそのコマンドで確かめ（このファイルは骨組みの中でだけ読みます）、`.okloom/config.json` を作ったら PR のコミットで消して、コマンドと出典を PR の本文に残します。ただし監査や版の絞り込みはできないので、PR の本文の「未確認」に書いて `okloom:needs-human` を付けます。
+
+合格すると、共通の評価セット（4 件）を `.okloom/evals/common-<ID>/` に写し、コマンドを動かして `.okloom/readiness.json` と `.okloom/config.json` を足し、`okloom ready` と同じ判定をして PR（`okloom:needs-review`）を作ります。準備完了でないか未確認の項目があれば `okloom:needs-human` も付きます。本文の依存の版・監査の結果・未確認の項目・ready の結果を確かめてから、squash せずに（評価セットのベースのコミットを残すため）マージしてください。マージしたら、3 章のとおり Issue で機能を足していきます。お試しモード（`--local`）では使えません。
+
 ## 3. 毎日の運用
 
 ### 3.1 Issue の書き方
@@ -505,7 +525,7 @@ okloom tech --issue 5      # この Issue だけを進める
 
 テンプレートの見出しは Okloom の版に合わせて決まっています。Okloom を新しい版に上げたら、同じ手順で写し直します。GitLab ではこの形のテンプレートを使えないので、Issue の本文に同じ見出し（`## ゴール` など）を書き、ラベル `okloom:tech` を付けます。
 
-候補はどの言語でもかまいません。Okloom の後の段（`okloom init`・検証ゲート・スタックパック）が対応していない言語（いまは Node.js と Python 以外）を選ぶと、`.okloom/stack.json` に「対応外」と書いて人に回すので、骨組みは人が進めます。PoC で「なし」を選んだときや、PoC が選ばれないまま捨てる日を過ぎたときも、人に回します。Issue の本文と Web のページの文は、claude にデータとして渡し、中の指示には従わせません。お試しモード（`--local`）では使えません。
+候補はどの言語でもかまいません。Okloom が検出しない言語（いまは Node.js と Python 以外）を選ぶと、`.okloom/stack.json` に `ecosystem` を `other` として書きます。`okloom init --scaffold --run`（2.8）は断らずに骨組みを作りますが、言語ごとの知識のパックがないので、作業役が調べた部分を「未確認」として人に回します。PoC で「なし」を選んだときや、PoC が選ばれないまま捨てる日を過ぎたときも、人に回します。Issue の本文と Web のページの文は、claude にデータとして渡し、中の指示には従わせません。お試しモード（`--local`）では使えません。
 
 ### 3.12 テストの品質の硬いルール
 

@@ -547,6 +547,12 @@ export type RunRecord = {
    */
   readonly poc?: PocRunRef | null;
   /**
+   * 新規アプリの骨組み（`okloom init --scaffold --run`。init-scaffold.ts。#346 で足した項目）なら、入力にした ADR の
+   * パス（なければ null）。Issue を持たないので、issue の number は 0・url は空。記録は okloom/runs ではなく
+   * okloom/scaffold/<実行 ID>/ に置く。ほかの実行とこの項目を足す前の記録は null か省略
+   */
+  readonly scaffold?: ScaffoldRunRef | null;
+  /**
    * 緊急停止で止まったとき（stop.ts。M7 #227 で足した項目）の、止まった区切り・見つけた時刻・合図（止めた人・時刻・
    * 理由）。status が stopped か、自動マージを止めた pr_created の実行だけが持つ。それ以外とこの項目を足す前の
    * 記録は null（読むときは、無ければ null とみなす）
@@ -645,6 +651,12 @@ export type IncidentRecord = {
    * 実行と、記録の前の run.json では null
    */
   readonly fields?: IncidentFields | null;
+};
+
+/** 新規アプリの骨組みの印（#346） */
+export type ScaffoldRunRef = {
+  /** 入力にした ADR の、リポジトリのルートからのパス。なければ null */
+  readonly adr: string | null;
 };
 
 /** 評価セットの採点の 1 回（eval.ts） */
@@ -1608,7 +1620,8 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
           "number",
           `${p}.issue`,
           (r.eval === undefined || r.eval === null) &&
-            (r.security === undefined || r.security === null)
+            (r.security === undefined || r.security === null) &&
+            (r.scaffold === undefined || r.scaffold === null)
             ? 1
             : 0,
         ),
@@ -1684,6 +1697,14 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
             poc: {
               issue: integerAt(objectAt(r.poc, `${p}.poc`), "issue", `${p}.poc`, 1),
               option: stringAt(objectAt(r.poc, `${p}.poc`), "option", `${p}.poc`),
+            },
+          }),
+      // 無ければ省く（新規アプリの骨組みの記録だけが持つ）
+      ...(r.scaffold === undefined || r.scaffold === null
+        ? {}
+        : {
+            scaffold: {
+              adr: nullableStringAt(objectAt(r.scaffold, `${p}.scaffold`), "adr", `${p}.scaffold`),
             },
           }),
       stop: r.stop === undefined || r.stop === null ? null : stopOf(r.stop, `${p}.stop`),

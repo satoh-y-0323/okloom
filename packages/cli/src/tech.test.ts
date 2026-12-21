@@ -177,7 +177,7 @@ test("候補を確かめ、組織の推奨に合う案 → 同梱のスタック
     [
       ["A", "社の標準で作る", "社の標準 Web", ["node-typescript"], "node"],
       ["B", "Python で作る", null, ["python-uv"], "python"],
-      ["C", "Go で作る", null, [], null],
+      ["C", "Go で作る", null, [], "other"],
     ],
   );
 });
@@ -299,7 +299,7 @@ test("候補のコメントに埋めた JSON を読み直せる（文の中の -
   );
 });
 
-test("選んだ候補を .okloom/stack.json の形にし、Okloom の対応外の言語は unsupported に残す", () => {
+test("選んだ候補を .okloom/stack.json の形にし、Okloom が検出しない言語は ecosystem other にする（#346）", () => {
   const result = parseTechDraft(
     draft([
       candidate("TS", "TypeScript", { frameworks: [component("Fastify", UNKNOWN, [])] }),
@@ -323,11 +323,14 @@ test("選んだ候補を .okloom/stack.json の形にし、Okloom の対応外�
   });
   assert.equal(file.confirmedAt, now.toISOString());
   const goFile = techStackFile(go, now);
-  assert.deepEqual(goFile.projects[0]?.stacks, []);
-  assert.match(goFile.projects[0]?.unsupported[0] ?? "", /^Go（/);
-  assert.ok(parseStackFile(JSON.parse(JSON.stringify(goFile))).ok);
+  assert.equal(go.ecosystem, "other");
+  assert.equal(goFile.projects[0]?.stacks[0]?.ecosystem, "other");
+  assert.equal(goFile.projects[0]?.stacks[0]?.language.name, "go");
+  assert.deepEqual(goFile.projects[0]?.unsupported, []);
+  const goParsed = parseStackFile(JSON.parse(JSON.stringify(goFile)));
+  assert.ok(goParsed.ok, goParsed.ok ? "" : goParsed.reason);
   assert.match(packSummary(ts, packs, now), /node-typescript/);
-  assert.match(packSummary(go, packs, now), /対応していません/);
+  assert.match(packSummary(go, packs, now), /この言語のものはありません/);
 });
 
 test("組織パックの stacks.json の形を確かめる", () => {
