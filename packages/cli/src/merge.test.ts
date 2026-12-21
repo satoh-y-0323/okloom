@@ -9,6 +9,7 @@ import type { PullRequestView } from "./forge.ts";
 import {
   acquireMergeLock,
   DEFAULT_MERGE_TIMING,
+  formatMergeTimeoutHeadline,
   mergeTimingFromEnv,
   nextMergeStep,
 } from "./merge.ts";
@@ -31,6 +32,22 @@ const view = (change: Partial<PullRequestView> = {}): PullRequestView => ({
   ...change,
 });
 const settled = { headCommit: head, ci: { kind: "done" } as const };
+
+test("時間切れの見出しは、上限を分に丸めず実際の値どおりに出す（#362）", () => {
+  const cases: Array<[number, string]> = [
+    [1000, "1 秒"],
+    [29_000, "29 秒"],
+    [30_000, "30 秒"],
+    [90_000, "1 分 30 秒"],
+    [60 * 60 * 1000, "60 分"],
+  ];
+  for (const [ms, shown] of cases) {
+    assert.equal(
+      formatMergeTimeoutHeadline(ms),
+      `マージできる状態になるのを時間の上限（${shown}）まで待ちました`,
+    );
+  }
+});
 
 test("チェックがすべて通り、マージできる状態ならマージする", () => {
   assert.deepEqual(nextMergeStep(view(), settled), { kind: "merge" });

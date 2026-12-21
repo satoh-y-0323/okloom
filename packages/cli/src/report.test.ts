@@ -499,6 +499,15 @@ test("自動マージした後に Okloom が Issue を閉じるときの理由�
     }),
     /マージの後 0 秒待っても/,
   );
+  // 分に丸めない（#362）：90 秒は「2 分」ではなく「1 分 30 秒」
+  assert.match(
+    formatMergedIssueComment({
+      ...merged,
+      baseBranch: "main",
+      reason: { kind: "not_closed", waitedMs: 90_000 },
+    }),
+    /マージの後 1 分 30 秒待っても/,
+  );
 
   const unknown = formatMergedIssueComment({
     ...merged,

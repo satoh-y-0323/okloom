@@ -23,6 +23,7 @@ import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:f
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { type ApprovalDecision, judgeApproval, parseNumstat } from "./approval.ts";
+import { formatDuration } from "./budget.ts";
 import {
   type CiExpectation,
   type CiProgress,
@@ -149,6 +150,11 @@ function staleContent(lockPath: string): string | null {
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === "ESRCH" ? content : null;
   }
+}
+
+/** 自動マージの時間切れの見出し。上限は分に丸めず、「3 分 12 秒」の形で出す（#362） */
+export function formatMergeTimeoutHeadline(timeoutMs: number): string {
+  return `マージできる状態になるのを時間の上限（${formatDuration(timeoutMs)}）まで待ちました`;
 }
 
 export type MergeLock = { readonly waitedMs: number; release(): void };
@@ -806,7 +812,7 @@ async function mergeRounds(
           if (Date.now() >= deadline) {
             record({ base, commit, gate: gateSummary, approval, outcome: "timeout" });
             return handOff(
-              `マージできる状態になるのを時間の上限（${Math.round(timing.timeoutMs / 60_000)} 分）まで待ちました`,
+              formatMergeTimeoutHeadline(timing.timeoutMs),
               `最後の状態：${step.reason}`,
               lockWaitMs,
             );
