@@ -153,6 +153,27 @@ export type TestDeclaration = {
   readonly pattern: string;
   readonly description: string;
   readonly sources: readonly Source[];
+  /** 同じ形のテストを見分けるための字句の知識。なければ、その言語のパラメータ化の候補は「未確認」にする */
+  readonly shape: TestShape | null;
+};
+
+/** テストの本文の終わりの見つけ方（docs/decisions.md「#347 の 3 つ目」） */
+export const TEST_BLOCK_STYLES = ["closing-line", "dedent"] as const;
+export type TestBlockStyle = (typeof TEST_BLOCK_STYLES)[number];
+
+/**
+ * 同じ形のテスト（定数だけが違う）を見分けるための、言語の字句の知識（docs/decisions.md「#347 の 3 つ目」）。
+ * - block：本文は宣言の行から、宣言より深く字下げした行が続くあいだ。続かなくなった最初の行（宣言と同じか浅い字下げ）を、
+ *   closing-line なら閉じの行として本文に含め、dedent なら含めない
+ * - comments：コメントの正規表現。本文から消す
+ * - literals：定数（文字列と数）の正規表現。本文の中で印に置き換え、値はケースの違いとして示す
+ * - parameterize：その言語でのまとめ方の説明（PR に添える）
+ */
+export type TestShape = {
+  readonly block: TestBlockStyle;
+  readonly comments: readonly string[];
+  readonly literals: readonly string[];
+  readonly parameterize: string;
 };
 
 /** どのスタックに使うか。書いたものがすべて合えば選ぶ */
@@ -526,6 +547,34 @@ function readTestDeclaration(value: unknown, path: string): TestDeclaration {
     pattern,
     description: text(value.description, `${path}.description`),
     sources: readSources(value.sources, `${path}.sources`),
+    shape: value.shape === undefined ? null : readTestShape(value.shape, `${path}.shape`),
+  };
+}
+
+function regexList(value: unknown, path: string): string[] {
+  const list = textList(value, path);
+  for (const [i, pattern] of list.entries()) {
+    try {
+      new RegExp(pattern, "g");
+    } catch (error) {
+      fail(`${path}[${i}]`, `正規表現として読めません（${(error as Error).message}）`);
+    }
+    if (new RegExp(pattern, "g").test("")) fail(`${path}[${i}]`, "空の文字列に当たります");
+  }
+  return list;
+}
+
+function readTestShape(value: unknown, path: string): TestShape {
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const block = value.block as TestBlockStyle;
+  if (!TEST_BLOCK_STYLES.includes(block)) {
+    fail(`${path}.block`, `${TEST_BLOCK_STYLES.join("・")} のどれかではありません`);
+  }
+  return {
+    block,
+    comments: regexList(value.comments, `${path}.comments`),
+    literals: regexList(value.literals, `${path}.literals`),
+    parameterize: text(value.parameterize, `${path}.parameterize`),
   };
 }
 

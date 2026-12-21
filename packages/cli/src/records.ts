@@ -292,6 +292,10 @@ export type TestQualityAttemptSummary = {
   readonly mutantsSurvived?: number | null;
   /** 作業役のテストのうち、何も見つけないもの（削除か統合の候補）の数。見分けられなければ null */
   readonly uselessTests?: number | null;
+  /** パラメータ化の候補（同じ形のテストのまとまり）の数（#347 の 3 つ目の PR で足した項目）。確かめなければ null */
+  readonly sameShapeGroups?: number | null;
+  /** 名前のほかは定数まで同じテストのまとまりの数。確かめなければ null */
+  readonly duplicateTests?: number | null;
 };
 
 /** 1 回の試行の性能の比較の要約。中身は run.json の perf（最後の比較）と、出力先の perf.json */
@@ -1064,6 +1068,18 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
                             o.uselessTests === null || o.uselessTests === undefined
                               ? null
                               : integerAt(o, "uselessTests", qp, 0),
+                        }),
+                    ...(o.sameShapeGroups === undefined
+                      ? {}
+                      : {
+                          sameShapeGroups:
+                            o.sameShapeGroups === null
+                              ? null
+                              : integerAt(o, "sameShapeGroups", qp, 0),
+                          duplicateTests:
+                            o.duplicateTests === null || o.duplicateTests === undefined
+                              ? null
+                              : integerAt(o, "duplicateTests", qp, 0),
                         }),
                   };
                 })(),
