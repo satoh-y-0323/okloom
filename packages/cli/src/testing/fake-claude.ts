@@ -18,7 +18,9 @@
  * 起動のたびに台本の runs を先頭から 1 つずつ使う。何回目かは、台本の隣に置く呼び出しの記録
  * （<台本>.calls.jsonl。1 回の起動につき 1 行）の行数で決める。台本の byPrompt のキーのどれかがプロンプトに
  * 含まれる起動は、runs の代わりにそのキーの台本を、同じキーに当たった前の起動の数で使う（同時に動く起動の
- * 順番に左右されずに、Issue ごとの台本を決めるため）。テストはこの記録を読んで、
+ * 順番に左右されずに、Issue ごとの台本を決めるため）。選んだ run に `ifFile` があり、そのファイル（作業ディレクトリ
+ * からの相対パス。`{{plugin-dir}}` は `--plugin-dir` のパス）が決まった文字列を含めば、代わりに `use` の run を使う
+ * （指示を外した版では作業役の振る舞いが変わる場面。#350）。テストはこの記録を読んで、
  * 渡された引数・作業ディレクトリ・プロンプト・OKLOOM_ で始まる環境変数を確かめられる。
  * 台本の run の `tryCommands` は、失敗しても止めずに、終了コードと標準エラーの末尾を <台本>.tries.jsonl に 1 行ずつ
  * 残す（サンドボックスが外への書き込みと接続を止めたかを確かめる。#348）。
@@ -128,6 +130,11 @@ export type FakeRun = {
    */
   readonly leaveProcesses?: readonly FakeLeftProcess[];
   readonly stderr?: string;
+  /**
+   * 作業ディレクトリからの相対パスのファイルが `includes` の文字列を含めば、この run の代わりに `then` を使う（指示の
+   * あるなしで作業役の振る舞いを変える。起動の順番に左右されない。#350）。パスの `{{plugin-dir}}` は `--plugin-dir` の値
+   */
+  readonly ifFile?: { readonly path: string; readonly includes: string; readonly use: FakeRun };
 };
 
 export type FakeLeftProcess = {
@@ -575,11 +582,22 @@ function main(): void {
       `台本の ${key === undefined ? "runs" : `byPrompt「${key}」`} を使い切りました（${index + 1} 回目の起動）`,
     );
   }
-  checkExpect(run, args, prompt);
-  act(run, process.cwd());
-  tryCommands(run, process.cwd(), path);
-  leaveProcesses(run.leaveProcesses ?? [], process.cwd());
-  setTimeout(() => respond(run, stream, args), run.delayMs ?? 0);
+  const chosen = chooseRun(run, args);
+  checkExpect(chosen, args, prompt);
+  act(chosen, process.cwd());
+  tryCommands(chosen, process.cwd(), path);
+  leaveProcesses(chosen.leaveProcesses ?? [], process.cwd());
+  setTimeout(() => respond(chosen, stream, args), chosen.delayMs ?? 0);
+}
+
+/** run の ifFile の条件に当たれば use を使う（入れ子も順にたどる） */
+function chooseRun(run: FakeRun, args: readonly string[]): FakeRun {
+  const condition = run.ifFile;
+  if (condition === undefined) return run;
+  const pluginDir = optionValue(args, "--plugin-dir") ?? "";
+  const file = resolve(process.cwd(), condition.path.replaceAll("{{plugin-dir}}", pluginDir));
+  const hit = existsSync(file) && readFileSync(file, "utf8").includes(condition.includes);
+  return hit ? chooseRun(condition.use, args) : run;
 }
 
 main();

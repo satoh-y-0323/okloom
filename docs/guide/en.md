@@ -598,6 +598,37 @@ When you turn it on in the settings, Okloom wraps the worker's and the evaluator
 
 Write `allow` and `deny` as host names, `*.example.com` or with `:port`. `deny` wins over `allow` and the stack pack registries. If you allow a host where anyone can put content, such as `github.com`, the worker can send content out, so Okloom prints a warning and keeps it in the run record. The sandbox does not relax verification, so no mode alone sends a PR to a person. We recommend reading the records in observe, adding the missing hosts and writable places to the settings, then switching to enforce.
 
+### 3.14 Removing instructions that no longer help
+
+Some rules, skills and instructions stop being needed as models improve. `okloom prune` scores versions with one instruction removed at a time on the eval set (`.okloom/evals/`), compares them with the version with nothing removed, and proposes a PR that removes only the instructions whose removal neither lowers the score nor causes a regression. A person decides when to run it (for example after changing the eval set or after the model changes).
+
+It covers Markdown instructions: the project's `CLAUDE.md` (at the repository root and in the project) and `.claude/skills/<name>/`, and in Okloom's own repository, `plugin/agents/` and `plugin/skills/<name>/`. The units are files (a skill is a directory), `##` sections and top-level list items. Table rows, paragraphs, deeper list items, prompts in code and organization pack skills are not covered.
+
+First run it without `--run` to see the candidates and their IDs. It does not start claude and writes nothing. Once you pick candidates, it also shows the number of scoring runs and a cost estimate (from past `okloom eval` records; without records it says why it cannot estimate).
+
+```sh
+okloom prune
+okloom prune --candidate <ID> --candidate <ID>
+okloom prune --candidate <ID> --candidate <ID> --run
+```
+
+With `--run`, it scores the baseline version and the versions with each candidate removed, rotating the order each round. Using the same comparison as `okloom compare`, only candidates with no regression in any case, no drop in the overall score, no aborted runs and at least 3 runs per case become "削ってよい" (removable). If two or more remain, it also compares the version with all of them removed. If any candidate is removable, it pushes a commit that removes them to origin and opens a PR with `okloom:needs-review` (it does not auto-merge). The PR body shows the verdict for each candidate and the size of drop these runs can detect. Few runs cannot detect small drops, so if that is not enough, increase the runs or add cases.
+
+You can set the candidates, runs and limits under `prune` in the settings. If the cost limit is about to be exceeded, it does not run the remaining scoring, and unfinished candidates become "未判定" (undecided) and are left out of the PR.
+
+```json
+{
+  "prune": {
+    "repeat": 3,
+    "maxCostUsd": 50,
+    "maxCandidates": 5,
+    "candidates": []
+  }
+}
+```
+
+`repeat` is 3 or more (default 3), `maxCostUsd` is the cost limit for one `okloom prune --run` (default $50), `maxCandidates` is the most candidates compared in one run (default 5), and `candidates` are the candidate IDs compared when you do not pass `--candidate`. Results are kept in `prune.md` and `prune.json` under `okloom/prunes/<ID>/` in git's common directory.
+
 ## 4. Stopping and rolling back
 
 ### 4.1 Emergency stop and resume

@@ -94,6 +94,7 @@ test("最小の設定に既定値を埋める", () => {
       minSameShapeTests: 3,
       links: true,
     },
+    prune: { repeat: 3, maxCostUsd: 50, maxCandidates: 5, candidates: [] },
   });
 });
 
@@ -203,6 +204,29 @@ test("作業役のサンドボックス（sandbox）を読む。広すぎる接�
     broken.problems.some((p) => p.includes("sandbox.extra")),
     broken.problems.join("\n"),
   );
+});
+
+test("効かない指示を削る比較（prune）を読む。回数は 3 以上の整数で、不正な値と知らない項目は示す（#350）", () => {
+  const result = validateConfig({
+    ...minimal,
+    prune: { repeat: 4, maxCostUsd: 20, maxCandidates: 2, candidates: ["p-0123abcd"] },
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.config.prune, {
+    repeat: 4,
+    maxCostUsd: 20,
+    maxCandidates: 2,
+    candidates: ["p-0123abcd"],
+  });
+  const problems = problemsOf({
+    ...minimal,
+    prune: { repeat: 2, maxCostUsd: 0, maxCandidates: 1.5, candidates: "p-0123abcd", extra: 1 },
+  });
+  assert.match(problems, /prune\.repeat: 3 以上の整数/);
+  assert.match(problems, /prune\.maxCostUsd/);
+  assert.match(problems, /prune\.maxCandidates/);
+  assert.match(problems, /prune\.candidates/);
+  assert.match(problems, /prune\.extra/);
 });
 
 test("modes の不正な値と知らない項目は示す", () => {

@@ -353,6 +353,8 @@ export function commandAccess(args: readonly string[]): Access {
     case "tech":
       return "write";
     case "misses":
+    // 効かない指示を削る案は、--run で採点して PR を作るときだけ書き換える（#350）
+    case "prune":
     case "incident-cases":
     case "security":
       return has("--run") ? "write" : "read";

@@ -269,6 +269,31 @@ export type OkloomConfig = {
    * モードは modes.sandbox。処理は packages/cli/src/sandbox.ts
    */
   readonly sandbox: SandboxSettings;
+  /**
+   * 効かない指示を削る `okloom prune`（docs/decisions.md「#350」）の採点の回数・費用と候補の数の上限・既定の候補。
+   * 書かなければ既定値（DEFAULT_PRUNE）。処理は packages/cli/src/prune.ts
+   */
+  readonly prune: PruneSettings;
+};
+
+/** 効かない指示を削る `okloom prune` の設定（docs/decisions.md「#350」） */
+export type PruneSettings = {
+  /** 1 つの事例を、基準の版と候補を外した版のそれぞれで動かす回数（3 以上。差が偶然でないかの目安に要る） */
+  readonly repeat: number;
+  /** 1 回の `okloom prune --run` の claude の費用の上限（USD）。超えたら残りの採点を動かさない */
+  readonly maxCostUsd: number;
+  /** 1 回で比べる候補の数の上限 */
+  readonly maxCandidates: number;
+  /** `--candidate` を付けなかったときに比べる候補の ID（`okloom prune` が出すもの）。既定は空 */
+  readonly candidates: readonly string[];
+};
+
+/** `okloom prune` の既定値（docs/decisions.md「#350」） */
+export const DEFAULT_PRUNE: PruneSettings = {
+  repeat: 3,
+  maxCostUsd: 50,
+  maxCandidates: 5,
+  candidates: [],
 };
 
 /** テストの品質の硬いルールの設定（docs/decisions.md「#347」） */
@@ -736,7 +761,10 @@ const KNOWN_KEYS = [
   "poc",
   "testQuality",
   "sandbox",
+  "prune",
 ];
+
+const PRUNE_KEYS = ["repeat", "maxCostUsd", "maxCandidates", "candidates"];
 
 const SANDBOX_KEYS = ["allow", "deny", "allowWrite", "outside"];
 
@@ -1029,6 +1057,7 @@ export function validateConfig(value: unknown): ValidationResult {
   const poc = pocOf(value.poc, problems);
   const testQuality = testQualityOf(value.testQuality, problems);
   const sandbox = sandboxOf(value.sandbox, problems);
+  const prune = pruneOf(value.prune, problems);
   const packs = stringList(value.packs, "packs", problems, { required: false, nonEmpty: false });
   const packNames = packs.map((entry) => parsePackEntry(entry).name);
   packs.forEach((entry, index) => {
@@ -1071,8 +1100,48 @@ export function validateConfig(value: unknown): ValidationResult {
       poc,
       testQuality,
       sandbox,
+      prune,
     },
   };
+}
+
+/** `prune`（効かない指示を削る `okloom prune`。docs/decisions.md「#350」）を読む */
+function pruneOf(value: unknown, problems: string[]): PruneSettings {
+  if (value === undefined) return DEFAULT_PRUNE;
+  if (!isRecord(value)) {
+    problems.push('prune: オブジェクトにしてください（例: { "repeat": 3, "maxCostUsd": 50 }）');
+    return DEFAULT_PRUNE;
+  }
+  problems.push(...unknownKeys(value, PRUNE_KEYS, "prune."));
+  let repeat = DEFAULT_PRUNE.repeat;
+  if (value.repeat !== undefined) {
+    if (
+      typeof value.repeat === "number" &&
+      Number.isInteger(value.repeat) &&
+      value.repeat >= DEFAULT_PRUNE.repeat
+    ) {
+      repeat = value.repeat;
+    } else {
+      problems.push(
+        `prune.repeat: ${DEFAULT_PRUNE.repeat} 以上の整数にしてください（いまの値: ${JSON.stringify(value.repeat)}）`,
+      );
+    }
+  }
+  const maxCostUsd =
+    value.maxCostUsd === undefined
+      ? DEFAULT_PRUNE.maxCostUsd
+      : (positiveNumber(value.maxCostUsd, "prune.maxCostUsd", problems) ??
+        DEFAULT_PRUNE.maxCostUsd);
+  const maxCandidates =
+    value.maxCandidates === undefined
+      ? DEFAULT_PRUNE.maxCandidates
+      : (positiveInteger(value.maxCandidates, "prune.maxCandidates", problems) ??
+        DEFAULT_PRUNE.maxCandidates);
+  const candidates = stringList(value.candidates, "prune.candidates", problems, {
+    required: false,
+    nonEmpty: false,
+  });
+  return { repeat, maxCostUsd, maxCandidates, candidates };
 }
 
 /** `testQuality`（テストの品質の硬いルール。docs/decisions.md「#347」）を読む */
@@ -2258,6 +2327,10 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "testQuality.parameterize": "override",
   "testQuality.minSameShapeTests": "min",
   "testQuality.links": "override",
+  "prune.repeat": "override",
+  "prune.maxCostUsd": "min",
+  "prune.maxCandidates": "min",
+  "prune.candidates": "project",
 };
 
 /** 重ねた値の出どころ。リストの項目は 1 つずつ、ほかは項目ごとに 1 つ */
@@ -2533,6 +2606,7 @@ export function mergePackLayers(
     "modes",
     "testQuality",
     "sandbox",
+    "prune",
   ]) {
     const own = project[key];
     if (own !== undefined && !isRecord(own)) value[key] = own;

@@ -784,9 +784,12 @@ export function orderOf(repeat: number): Side[][] {
   return Array.from({ length: repeat }, (_, i) => (i % 2 === 0 ? ["old", "new"] : ["new", "old"]));
 }
 
-/** 取り出したハーネスの CLI で、`okloom eval` を 1 回（1 つの事例を 1 回ずつ）動かす */
-function runEval(
-  harness: PreparedHarness,
+/**
+ * 取り出したハーネスの CLI で、`okloom eval` を 1 回（1 つの事例を 1 回ずつ）動かす。pluginDir が null なら
+ * プラグインは受け継いだ環境のまま（動いている CLI で採点する okloom prune。#350）
+ */
+export function runEval(
+  harness: { readonly entry: string; readonly pluginDir: string | null },
   args: readonly string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
@@ -797,7 +800,7 @@ function runEval(
     const { OKLOOM_RUN_ID: _r, OKLOOM_EVAL_ID: _e, ...rest } = env;
     const child = spawn(process.execPath, [harness.entry, "eval", ...args], {
       cwd,
-      env: { ...rest, [PLUGIN_DIR_ENV]: harness.pluginDir },
+      env: harness.pluginDir === null ? rest : { ...rest, [PLUGIN_DIR_ENV]: harness.pluginDir },
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
