@@ -70,6 +70,7 @@ test("最小の設定に既定値を埋める", () => {
       evaluator: "enforce",
       stopHook: "enforce",
       preToolUseHook: "enforce",
+      testQuality: "observe",
     },
     effort: { worker: null, evaluator: null },
     secrets: { paths: DEFAULT_SECRET_PATHS, allow: DEFAULT_SECRET_ALLOW },
@@ -81,7 +82,35 @@ test("最小の設定に既定値を埋める", () => {
     perf: null,
     staging: null,
     poc: { adrDir: "docs/adr" },
+    testQuality: {
+      timeoutMs: 600_000,
+      maxCcnIncrease: 5,
+      maxFunctionCcn: 15,
+      complexityCommand: null,
+    },
   });
+});
+
+test("テストの品質の硬いルール（testQuality）を読む。書かなかった項目は既定値で、不正な値と知らない項目は示す（#347）", () => {
+  const result = validateConfig({
+    ...minimal,
+    testQuality: { maxCcnIncrease: 3, complexityCommand: ["lizard"] },
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.config.testQuality, {
+    timeoutMs: 600_000,
+    maxCcnIncrease: 3,
+    maxFunctionCcn: 15,
+    complexityCommand: ["lizard"],
+  });
+  const broken = validateConfig({
+    ...minimal,
+    testQuality: { maxFunctionCcn: 0, complexityCommand: [], extra: 1 },
+  });
+  assert.ok(!broken.ok);
+  assert.ok(broken.problems.some((p) => p.startsWith("testQuality.maxFunctionCcn:")));
+  assert.ok(broken.problems.some((p) => p.startsWith("testQuality.complexityCommand:")));
+  assert.ok(broken.problems.some((p) => p.includes("testQuality.extra")));
 });
 
 test("検証の段と hook のモード（modes）を読む。書かなかったものは enforce", () => {
@@ -96,6 +125,7 @@ test("検証の段と hook のモード（modes）を読む。書かなかった
     evaluator: "off",
     stopHook: "enforce",
     preToolUseHook: "observe",
+    testQuality: "observe",
   });
 });
 

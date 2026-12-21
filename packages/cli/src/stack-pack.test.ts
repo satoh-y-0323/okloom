@@ -340,6 +340,7 @@ test("同梱のパック：形が正しく、出典は公式のページの http
     "https://raw.githubusercontent.com/astral-sh/ruff/",
     "https://mypy.readthedocs.io/",
     "https://docs.pytest.org/",
+    "https://pypi.org/project/lizard/",
     "https://docs.npmjs.com/cli/",
   ];
   for (const p of packs) {
@@ -353,7 +354,13 @@ test("同梱のパック：形が正しく、出典は公式のページの http
             { id: "scaffold.audit", sources: p.scaffold.audit.sources },
             { id: "scaffold.guidance", sources: p.scaffold.guidance.sources },
           ];
-    for (const entry of [...p.settings, ...p.notes, ...scaffold]) {
+    for (const entry of [
+      ...p.settings,
+      ...p.notes,
+      ...p.tools,
+      ...p.testDeclarations,
+      ...scaffold,
+    ]) {
       for (const s of entry.sources) {
         assert.ok(
           official.some((prefix) => s.url.startsWith(prefix)),

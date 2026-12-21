@@ -9,6 +9,10 @@
  * テストのファイルと、そこから起動する CLI は環境変数を受け継ぐ。すでに決まっていれば（テストが起動した子のプロセス・
  * 自分で決めて動かした人）変えない。確かめそのものを試すテスト（`version-check*.test.ts`）は、自分で決めた値を渡す。
  *
+ * テストの品質の段（#347）がスタックパックの複雑さの道具（本物の lizard を uvx で取ってくる）を起動しないよう、
+ * 決まっていなければ `OKLOOM_COMPLEXITY_COMMAND` を偽の lizard（`packages/cli/src/testing/fake-lizard.ts`）にする。
+ * 本物を確かめるテスト（`test-quality.samples.e2e.test.ts`）は、この変数を除いた環境を渡す。
+ *
  * テストが同期で起動するコマンドに上限を付ける処理（`scripts/test-timeout.ts`）も、ここから読み込む。
  *
  * テストが止める・片付けるプロセスの記録（`packages/cli/src/testing/process-log.ts`。Issue #287）の置き場所を、
@@ -25,7 +29,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { RUNNER_ENV_NAMES } from "../plugin/lib/config.ts";
 import { defaultProcessLogDir } from "./process-log-dir.ts";
 import "./test-timeout.ts";
@@ -39,6 +43,16 @@ if (process.env.OKLOOM_NPM_REGISTRY === undefined || process.env.OKLOOM_NPM_REGI
     process.env.OKLOOM_HOME = join(dir, "home");
   }
   process.on("exit", () => rmSync(dir, { recursive: true, force: true }));
+}
+
+if (
+  process.env.OKLOOM_COMPLEXITY_COMMAND === undefined ||
+  process.env.OKLOOM_COMPLEXITY_COMMAND === ""
+) {
+  process.env.OKLOOM_COMPLEXITY_COMMAND = JSON.stringify([
+    process.execPath,
+    fileURLToPath(new URL("../packages/cli/src/testing/fake-lizard.ts", import.meta.url)),
+  ]);
 }
 
 if (process.env.TEST_PROCESS_LOG === undefined || process.env.TEST_PROCESS_LOG === "") {

@@ -2,12 +2,19 @@
   "version": 1,
   "id": "python-uv",
   "title": "Python と uv（ruff・mypy・pytest）",
-  "match": { "ecosystem": "python", "packageManager": "uv" },
+  "match": {
+    "ecosystem": "python",
+    "packageManager": "uv"
+  },
   "maxAgeDays": 180,
   "settings": [
     {
       "id": "mypy-strict",
-      "target": { "kind": "tool", "name": "mypy", "range": ">=2.0,<3" },
+      "target": {
+        "kind": "tool",
+        "name": "mypy",
+        "range": ">=2.0,<3"
+      },
       "files": ["pyproject.toml"],
       "format": "toml",
       "key": ["tool", "mypy", "strict"],
@@ -25,12 +32,36 @@
           "retrievedAt": "2026-12-11"
         }
       ]
+    },
+    {
+      "id": "mypy-warn-unreachable",
+      "target": {
+        "kind": "tool",
+        "name": "mypy",
+        "range": ">=2.0,<3"
+      },
+      "files": ["pyproject.toml"],
+      "format": "toml",
+      "key": ["tool", "mypy", "warn_unreachable"],
+      "value": true,
+      "description": "型を調べた結果、到達しないか冗長と分かるコードを知らせる（既定は無効）。テストの品質の硬いルールの到達しないコードを、① の check で止める（#347）",
+      "sources": [
+        {
+          "url": "https://mypy.readthedocs.io/en/stable/config_file.html",
+          "title": "mypy: The mypy configuration file（warn_unreachable）",
+          "retrievedAt": "2026-12-20"
+        }
+      ]
     }
   ],
   "notes": [
     {
       "id": "python-314-deferred-annotations",
-      "target": { "kind": "language", "name": "python", "range": ">=3.14,<3.15" },
+      "target": {
+        "kind": "language",
+        "name": "python",
+        "range": ">=3.14,<3.15"
+      },
       "text": "Python 3.14 から、関数・クラス・モジュールの注釈はすぐには評価されない（PEP 649・PEP 749）。前方参照の注釈を文字列で囲む必要はない。実行時に注釈を読むときは annotationlib（get_annotations と Format）を使う。from __future__ import annotations を書いたモジュールでは、注釈はこれまでどおり文字列になる。",
       "sources": [
         {
@@ -42,7 +73,11 @@
     },
     {
       "id": "python-314-asyncio-get-event-loop",
-      "target": { "kind": "language", "name": "python", "range": ">=3.14,<3.15" },
+      "target": {
+        "kind": "language",
+        "name": "python",
+        "range": ">=3.14,<3.15"
+      },
       "text": "Python 3.14 から、asyncio.get_event_loop() は今のイベントループがないと RuntimeError を出し、ループを作らなくなった。非同期の関数を動かすには asyncio.run() を使う。",
       "sources": [
         {
@@ -54,7 +89,11 @@
     },
     {
       "id": "ruff-017-defaults",
-      "target": { "kind": "tool", "name": "ruff", "range": ">=0.17.0,<0.18" },
+      "target": {
+        "kind": "tool",
+        "name": "ruff",
+        "range": ">=0.17.0,<0.18"
+      },
       "text": "Ruff 0.17 で既定の規則の組が変わった（DTZ001 などの flake8-datetimez の一部を外し、F406 を足した）。select を書かなければ、公式の Default Rules の一覧が使われる。Python の版を設定していないと 3.11 として扱うので、project.requires-python（か tool.ruff の target-version）を書く。",
       "sources": [
         {
@@ -76,7 +115,11 @@
     },
     {
       "id": "mypy-2-defaults",
-      "target": { "kind": "tool", "name": "mypy", "range": ">=2.0,<3" },
+      "target": {
+        "kind": "tool",
+        "name": "mypy",
+        "range": ">=2.0,<3"
+      },
       "text": "mypy 2.0 から strict_bytes（bytearray と memoryview を bytes として扱わない）と local_partial_types が既定で有効。allow_redefinition_new は allow_redefinition の非推奨の別名。",
       "sources": [
         {
@@ -88,7 +131,11 @@
     },
     {
       "id": "pytest-9-toml-config",
-      "target": { "kind": "tool", "name": "pytest", "range": ">=9.0,<10" },
+      "target": {
+        "kind": "tool",
+        "name": "pytest",
+        "range": ">=9.0,<10"
+      },
       "text": "pytest 9.0 から、pyproject.toml の [tool.pytest] に TOML の型のまま書ける（addopts を配列で書くなど）。[tool.pytest.ini_options] は INI の書き方で、これまでどおり使える。pytest.toml があれば、空でもほかの設定ファイルより優先される。strict = true は、今後足される厳しさの設定もまとめて有効にするので、pytest の版を固定しているときだけ使う。",
       "sources": [
         {
@@ -105,13 +152,51 @@
     },
     {
       "id": "uv-dependency-groups",
-      "target": { "kind": "packageManager", "name": "uv", "range": ">=0.13.0,<0.14" },
+      "target": {
+        "kind": "packageManager",
+        "name": "uv",
+        "range": ">=0.13.0,<0.14"
+      },
       "text": "uv では、開発用の依存を [dependency-groups]（PEP 735）の dev に書く（uv add --dev）。dev の組は uv run と uv sync で既定で入る。tool.uv.dev-dependencies は古い書き方で、いずれ非推奨になり消える。",
       "sources": [
         {
           "url": "https://docs.astral.sh/uv/concepts/projects/dependencies/",
           "title": "uv: Managing dependencies（Development dependencies・Legacy dev-dependencies）",
           "retrievedAt": "2026-12-11"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "id": "lizard-complexity",
+      "kind": "complexity",
+      "name": "lizard",
+      "version": "1.26.1",
+      "command": ["uvx", "--from", "lizard==1.26.1", "lizard"],
+      "extensions": [".py"],
+      "description": "関数ごとの循環的複雑度（CCN）と引数の数を測る。TypeScript（TSX も）・JavaScript・Python など多くの言語に 1 つの道具で効く。Python の道具なので、uv（uvx）で版を固定して起動する。1.26.1 は 2026-11-16 の公開（公開から 7 日以上たった版）",
+      "sources": [
+        {
+          "url": "https://pypi.org/project/lizard/",
+          "title": "lizard（PyPI）：対応する言語・CCN と引数の数・版の履歴",
+          "retrievedAt": "2026-12-20"
+        }
+      ]
+    }
+  ],
+  "testDeclarations": [
+    {
+      "id": "pytest-test-functions",
+      "name": "test で始まる関数とメソッド",
+      "extensions": [".py"],
+      "pattern": "^[ \\t]*(?:async[ \\t]+)?def[ \\t]+test\\w*[ \\t]*\\(",
+      "description": "pytest が集める test で始まる関数とメソッド（Test で始まるクラスの中のものも）を 1 つのテストと数える",
+      "sources": [
+        {
+          "url": "https://docs.pytest.org/en/stable/explanation/goodpractices.html",
+          "title": "pytest: Good Integration Practices（Conventions for Python test discovery）",
+          "retrievedAt": "2026-12-20"
         }
       ]
     }

@@ -76,6 +76,43 @@ export type Note = {
   readonly sources: readonly Source[];
 };
 
+/**
+ * テストの品質の硬いルール（docs/decisions.md「#347」）で使う道具の種類。complexity：関数ごとの循環的複雑度（CCN）と
+ * 引数の数を測る
+ */
+export const QUALITY_TOOL_KINDS = ["complexity"] as const;
+export type QualityToolKind = (typeof QUALITY_TOOL_KINDS)[number];
+
+/**
+ * テストの品質を測る道具 1 つ。command は版を固定した起動のしかた（シェルを通さない引数の並び。Okloom が出力の形と
+ * ファイルを後ろに足す）。extensions は測れるファイルの拡張子（`.ts` の形）で、作業役が変えたファイルの拡張子で選ぶ。
+ * 版と使い方は公式のページで確かめ、出典と取得日を残す
+ */
+export type QualityTool = {
+  readonly id: string;
+  readonly kind: QualityToolKind;
+  readonly name: string;
+  readonly version: string;
+  readonly command: readonly string[];
+  readonly extensions: readonly string[];
+  readonly description: string;
+  readonly sources: readonly Source[];
+};
+
+/**
+ * テストの宣言の見分け方 1 つ（docs/decisions.md「#347」）。言語ごとの知識はコードに書かず、出典付きのデータとして
+ * パックに置く。pattern は JavaScript の正規表現の文字列で、Okloom が g と m の印を付けて当て、当たった数をテストの数とする。
+ * extensions は対象の拡張子（`.ts` の形）
+ */
+export type TestDeclaration = {
+  readonly id: string;
+  readonly name: string;
+  readonly extensions: readonly string[];
+  readonly pattern: string;
+  readonly description: string;
+  readonly sources: readonly Source[];
+};
+
 /** どのスタックに使うか。書いたものがすべて合えば選ぶ */
 export type PackMatch = {
   readonly ecosystem: Ecosystem;
@@ -125,6 +162,10 @@ export type StackPack = {
   readonly notes: readonly Note[];
   /** 新規アプリの骨組みの知識。なければ null */
   readonly scaffold: PackScaffold | null;
+  /** テストの品質を測る道具（#347）。書かなければ空 */
+  readonly tools: readonly QualityTool[];
+  /** テストの宣言の見分け方（#347）。書かなければ空 */
+  readonly testDeclarations: readonly TestDeclaration[];
 };
 
 type Result<T> =
@@ -323,6 +364,60 @@ function readScaffold(value: unknown, path: string): PackScaffold | null {
   };
 }
 
+function readTool(value: unknown, path: string): QualityTool {
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const kind = value.kind as QualityToolKind;
+  if (!QUALITY_TOOL_KINDS.includes(kind)) {
+    fail(`${path}.kind`, `${QUALITY_TOOL_KINDS.join("・")} のどれかではありません`);
+  }
+  const version = text(value.version, `${path}.version`);
+  if (exactVersion(version) === null)
+    fail(`${path}.version`, `1 つに決まった版ではありません（${version}）`);
+  const command = textList(value.command, `${path}.command`);
+  if (!command.some((arg) => arg.includes(version))) {
+    fail(`${path}.command`, `版（${version}）を固定した起動のしかたではありません`);
+  }
+  const extensions = readExtensions(value.extensions, `${path}.extensions`);
+  return {
+    id: text(value.id, `${path}.id`),
+    kind,
+    name: text(value.name, `${path}.name`),
+    version,
+    command,
+    extensions,
+    description: text(value.description, `${path}.description`),
+    sources: readSources(value.sources, `${path}.sources`),
+  };
+}
+
+function readExtensions(value: unknown, path: string): string[] {
+  const extensions = textList(value, path);
+  for (const [i, extension] of extensions.entries()) {
+    if (!/^\.[a-z0-9]+$/.test(extension)) {
+      fail(`${path}[${i}]`, `.ts の形の拡張子ではありません（${extension}）`);
+    }
+  }
+  return extensions;
+}
+
+function readTestDeclaration(value: unknown, path: string): TestDeclaration {
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const pattern = text(value.pattern, `${path}.pattern`);
+  try {
+    new RegExp(pattern, "gm");
+  } catch (error) {
+    fail(`${path}.pattern`, `正規表現として読めません（${(error as Error).message}）`);
+  }
+  return {
+    id: text(value.id, `${path}.id`),
+    name: text(value.name, `${path}.name`),
+    extensions: readExtensions(value.extensions, `${path}.extensions`),
+    pattern,
+    description: text(value.description, `${path}.description`),
+    sources: readSources(value.sources, `${path}.sources`),
+  };
+}
+
 /** JSON として読んだ値を、スタックパックの形として検証する */
 export function parseStackPack(value: unknown): Result<StackPack> {
   try {
@@ -348,9 +443,18 @@ export function parseStackPack(value: unknown): Result<StackPack> {
     if (!Array.isArray(value.notes)) fail("notes", "配列ではありません");
     const settings = value.settings.map((s, i) => readSetting(s, `settings[${i}]`, ecosystem));
     const notes = value.notes.map((n, i) => readNote(n, `notes[${i}]`, ecosystem));
+    if (value.tools !== undefined && !Array.isArray(value.tools))
+      fail("tools", "配列ではありません");
+    const tools = (value.tools ?? []).map((t: unknown, i: number) => readTool(t, `tools[${i}]`));
+    if (value.testDeclarations !== undefined && !Array.isArray(value.testDeclarations))
+      fail("testDeclarations", "配列ではありません");
+    const testDeclarations = (value.testDeclarations ?? []).map((d: unknown, i: number) =>
+      readTestDeclaration(d, `testDeclarations[${i}]`),
+    );
     const ids = new Set<string>();
-    for (const item of [...settings, ...notes]) {
-      if (ids.has(item.id)) fail("settings・notes", `id が重なっています（${item.id}）`);
+    for (const item of [...settings, ...notes, ...tools, ...testDeclarations]) {
+      if (ids.has(item.id))
+        fail("settings・notes・tools・testDeclarations", `id が重なっています（${item.id}）`);
       ids.add(item.id);
     }
     const keys = new Set<string>();
@@ -375,6 +479,8 @@ export function parseStackPack(value: unknown): Result<StackPack> {
         settings,
         notes,
         scaffold: readScaffold(value.scaffold, "scaffold"),
+        tools,
+        testDeclarations,
       },
     };
   } catch (error) {
@@ -640,4 +746,49 @@ export function stackNotesAtRef(options: {
     };
   }
   return { section: undefined, reason: "確定した .okloom/stack.json がありません" };
+}
+
+/**
+ * 作業役が変えたファイルの拡張子に合う道具を、同梱のパックから選ぶ（docs/decisions.md「#347」）。.okloom/stack.json が
+ * なくても効くように、スタックではなく拡張子で選ぶ。同じ id の道具は 1 つにまとめ、パックの名前の順で最初のものを使う
+ */
+export function qualityToolsFor(
+  kind: QualityToolKind,
+  paths: readonly string[],
+  packs: readonly StackPack[],
+): { readonly tool: QualityTool; readonly packId: string; readonly paths: readonly string[] }[] {
+  const chosen = new Map<string, { tool: QualityTool; packId: string; paths: string[] }>();
+  const extensionOf = (path: string): string => {
+    const match = /\.[^./]+$/.exec(path);
+    return match === null ? "" : match[0].toLowerCase();
+  };
+  for (const path of paths) {
+    const extension = extensionOf(path);
+    for (const pack of packs) {
+      const tool = pack.tools.find((t) => t.kind === kind && t.extensions.includes(extension));
+      if (tool === undefined) continue;
+      const entry = chosen.get(tool.id) ?? { tool, packId: pack.id, paths: [] };
+      entry.paths.push(path);
+      chosen.set(tool.id, entry);
+      break;
+    }
+  }
+  return [...chosen.values()];
+}
+
+/**
+ * テストのファイルの拡張子に合う、テストの宣言の見分け方を同梱のパックから選ぶ（docs/decisions.md「#347」）。
+ * パックの並びで最初に合ったものを使う。どのパックにもなければ null（数えずに確かめられなかったとする）
+ */
+export function testDeclarationFor(
+  path: string,
+  packs: readonly StackPack[],
+): { readonly declaration: TestDeclaration; readonly packId: string } | null {
+  const match = /\.[^./]+$/.exec(path);
+  const extension = match === null ? "" : match[0].toLowerCase();
+  for (const pack of packs) {
+    const declaration = pack.testDeclarations.find((d) => d.extensions.includes(extension));
+    if (declaration !== undefined) return { declaration, packId: pack.id };
+  }
+  return null;
 }

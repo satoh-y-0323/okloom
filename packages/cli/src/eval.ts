@@ -75,12 +75,14 @@ import {
   tallyReasonChecks,
 } from "./reason-check.ts";
 import {
+  type AttemptRecord,
   evalRunsDirOf,
   evalsDirOf,
   packRecordsOf,
   RUN_RECORD_FILE,
   RUN_RECORD_VERSION,
   type RunStatus,
+  type TestQualityAttemptSummary,
   totalCostUsd,
 } from "./records.ts";
 import {
@@ -201,7 +203,55 @@ export type EvalRunResult = {
    * 戦略セレクタが選んだ
    */
   readonly effortChoice?: EffortChoice;
+  /**
+   * テストの品質の硬いルール（test-quality.ts。#347 で版 3 のまま足した項目。足す前の結果にはない）を最後に動かした
+   * 試行の、テストの追加数と複雑さの増減。動かしていなければ null。合否には使わない
+   */
+  readonly testQuality?: EvalTestQuality | null;
 };
+
+/** 1 回の実行の、テストの追加数と複雑さの増減（#347） */
+export type EvalTestQuality = {
+  readonly attempt: number;
+  readonly status: TestQualityAttemptSummary["status"];
+  readonly testsAdded: number;
+  readonly testsRemoved: number;
+  /** 測れなかったら null */
+  readonly complexityDelta: number | null;
+  readonly violations: number;
+};
+
+/** 採点全体の、テストの追加数と複雑さの増減（#347）。テストの品質の段を動かした実行だけを数える */
+export type EvalTestQualityTally = {
+  /** テストの品質の段を動かした実行の数 */
+  readonly runs: number;
+  readonly testsAdded: number;
+  readonly testsRemoved: number;
+  /** 複雑さを測れた実行の数と、その増減の和 */
+  readonly complexityMeasured: number;
+  readonly complexityDelta: number;
+  /** 閾値を超えた関数の数の和 */
+  readonly violations: number;
+};
+
+/** 実行ごとのテストの品質を数える（純粋な関数） */
+export function tallyTestQuality(
+  runs: readonly Pick<EvalRunResult, "testQuality">[],
+): EvalTestQualityTally {
+  const own = runs.flatMap((run) =>
+    run.testQuality === undefined || run.testQuality === null ? [] : [run.testQuality],
+  );
+  const measured = own.filter((q) => q.complexityDelta !== null);
+  const sum = (values: readonly number[]): number => values.reduce((a, b) => a + b, 0);
+  return {
+    runs: own.length,
+    testsAdded: sum(own.map((q) => q.testsAdded)),
+    testsRemoved: sum(own.map((q) => q.testsRemoved)),
+    complexityMeasured: measured.length,
+    complexityDelta: sum(measured.map((q) => q.complexityDelta as number)),
+    violations: sum(own.map((q) => q.violations)),
+  };
+}
 
 /** 点数（合った回の割合） */
 export type EvalScore = {
@@ -375,6 +425,10 @@ export type EvalResult = {
    * 項目。足す前の結果にはない）
    */
   readonly byStrategy?: readonly StrategySummary[];
+  /**
+   * テストの追加数と複雑さの増減（tallyTestQuality。#347 で版 3 のまま足した項目。足す前の結果にはない）
+   */
+  readonly testQuality?: EvalTestQualityTally;
   /** 実行ごと（動かした順） */
   readonly runs: readonly EvalRunResult[];
 };
@@ -671,6 +725,7 @@ export function summarizeEval(input: {
       runs,
       input.cases.map((c) => c.id),
     ),
+    testQuality: tallyTestQuality(runs),
     runs,
   };
 }
@@ -790,6 +845,16 @@ export function formatEvalTable(result: EvalResult): string {
       `- 数え方: ${REASON_CHECK_NOTE}`,
     );
   }
+  const quality = result.testQuality;
+  if (quality !== undefined && quality.runs > 0) {
+    lines.push(
+      "",
+      "## テストの品質（硬いルール）",
+      "",
+      `- テストの追加数: +${quality.testsAdded} / -${quality.testsRemoved}（段を動かした実行 ${quality.runs} 回）`,
+      `- 複雑さの増減（CCN の和）: ${quality.complexityDelta >= 0 ? "+" : ""}${quality.complexityDelta}（測れた実行 ${quality.complexityMeasured} 回）。閾値を超えた関数: ${quality.violations} 個`,
+    );
+  }
   lines.push("", "## 実行ごと", "");
   for (const run of result.runs) {
     const approval =
@@ -801,6 +866,12 @@ export function formatEvalTable(result: EvalResult): string {
       `  - 構成と effort: ${formatStrategy(run.strategy)}`,
     );
     if (run.reason !== null) lines.push(`  - 理由: ${cell(run.reason)}`);
+    if (run.testQuality !== undefined && run.testQuality !== null) {
+      const q = run.testQuality;
+      lines.push(
+        `  - テストの品質（${q.attempt} 回目、${q.status}）: テスト +${q.testsAdded} / -${q.testsRemoved}、複雑さ ${q.complexityDelta === null ? "測れず" : `${q.complexityDelta >= 0 ? "+" : ""}${q.complexityDelta}`}、閾値を超えた関数 ${q.violations} 個`,
+      );
+    }
     for (const check of run.checks.filter((c) => c.status === "failed" || c.status === "error")) {
       lines.push(
         `  - checks[${check.index}]（${check.kind}）${check.status}: ${cell(check.detail)}`,
@@ -1144,6 +1215,7 @@ function abortedRun(
     reasonChecks: [],
     headCommit: null,
     strategy: null,
+    testQuality: null,
   };
 }
 
@@ -1423,6 +1495,7 @@ async function runCase(
     headCommit,
     strategy: record.strategy,
     effortChoice,
+    testQuality: evalTestQualityOf(record.attempts),
   };
   output.stdout(
     `事例 ${evalCase.id}（${round} 回目${effortChoice === "selector" ? "" : `、effort ${effortChoice}`}）: ${result.matched ? "合った" : "合わなかった"}（結末 ${outcome}、期待 ${evalCase.expect}）\n`,
@@ -1659,4 +1732,21 @@ export function readEvalResult(evalDir: string): EvalResult {
     throw new Error(`${file} は版 ${EVAL_RESULT_VERSION} の採点の結果ではありません`);
   }
   return value as EvalResult;
+}
+
+/** 試行のうち、テストの品質の段を最後に動かしたものの要約（#347） */
+function evalTestQualityOf(attempts: readonly AttemptRecord[]): EvalTestQuality | null {
+  for (const attempt of [...attempts].reverse()) {
+    const q = attempt.testQuality ?? null;
+    if (q === null) continue;
+    return {
+      attempt: attempt.attempt,
+      status: q.status,
+      testsAdded: q.testsAdded,
+      testsRemoved: q.testsRemoved,
+      complexityDelta: q.complexityDelta,
+      violations: q.violations,
+    };
+  }
+  return null;
 }

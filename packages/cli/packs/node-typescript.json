@@ -2,12 +2,19 @@
   "version": 1,
   "id": "node-typescript",
   "title": "Node.js と TypeScript（Biome）",
-  "match": { "ecosystem": "node", "language": "typescript" },
+  "match": {
+    "ecosystem": "node",
+    "language": "typescript"
+  },
   "maxAgeDays": 180,
   "settings": [
     {
       "id": "biome-schema",
-      "target": { "kind": "tool", "name": "biome", "range": ">=2.6.10 <3" },
+      "target": {
+        "kind": "tool",
+        "name": "biome",
+        "range": ">=2.6.10 <3"
+      },
       "files": ["biome.json", "biome.jsonc"],
       "format": "json",
       "key": ["$schema"],
@@ -23,7 +30,11 @@
     },
     {
       "id": "biome-vcs-enabled",
-      "target": { "kind": "tool", "name": "biome", "range": ">=2.6.10 <3" },
+      "target": {
+        "kind": "tool",
+        "name": "biome",
+        "range": ">=2.6.10 <3"
+      },
       "files": ["biome.json", "biome.jsonc"],
       "format": "json",
       "key": ["vcs", "enabled"],
@@ -44,7 +55,11 @@
     },
     {
       "id": "biome-vcs-client-kind",
-      "target": { "kind": "tool", "name": "biome", "range": ">=2.6.10 <3" },
+      "target": {
+        "kind": "tool",
+        "name": "biome",
+        "range": ">=2.6.10 <3"
+      },
       "files": ["biome.json", "biome.jsonc"],
       "format": "json",
       "key": ["vcs", "clientKind"],
@@ -65,7 +80,11 @@
     },
     {
       "id": "biome-vcs-use-ignore-file",
-      "target": { "kind": "tool", "name": "biome", "range": ">=2.6.10 <3" },
+      "target": {
+        "kind": "tool",
+        "name": "biome",
+        "range": ">=2.6.10 <3"
+      },
       "files": ["biome.json", "biome.jsonc"],
       "format": "json",
       "key": ["vcs", "useIgnoreFile"],
@@ -86,7 +105,11 @@
     },
     {
       "id": "tsconfig-strip-types-target",
-      "target": { "kind": "language", "name": "typescript", "range": ">=5.8.0" },
+      "target": {
+        "kind": "language",
+        "name": "typescript",
+        "range": ">=5.8.0"
+      },
       "condition": "Node.js の型の除去で .ts を直接動かすとき",
       "files": ["tsconfig.json"],
       "format": "json",
@@ -103,7 +126,11 @@
     },
     {
       "id": "tsconfig-strip-types-module",
-      "target": { "kind": "language", "name": "typescript", "range": ">=5.8.0" },
+      "target": {
+        "kind": "language",
+        "name": "typescript",
+        "range": ">=5.8.0"
+      },
       "condition": "Node.js の型の除去で .ts を直接動かすとき",
       "files": ["tsconfig.json"],
       "format": "json",
@@ -120,7 +147,11 @@
     },
     {
       "id": "tsconfig-strip-types-rewrite-extensions",
-      "target": { "kind": "language", "name": "typescript", "range": ">=5.8.0" },
+      "target": {
+        "kind": "language",
+        "name": "typescript",
+        "range": ">=5.8.0"
+      },
       "condition": "Node.js の型の除去で .ts を直接動かすとき",
       "files": ["tsconfig.json"],
       "format": "json",
@@ -137,7 +168,11 @@
     },
     {
       "id": "tsconfig-strip-types-erasable-syntax-only",
-      "target": { "kind": "language", "name": "typescript", "range": ">=5.8.0" },
+      "target": {
+        "kind": "language",
+        "name": "typescript",
+        "range": ">=5.8.0"
+      },
       "condition": "Node.js の型の除去で .ts を直接動かすとき",
       "files": ["tsconfig.json"],
       "format": "json",
@@ -154,7 +189,11 @@
     },
     {
       "id": "tsconfig-strip-types-verbatim-module-syntax",
-      "target": { "kind": "language", "name": "typescript", "range": ">=5.8.0" },
+      "target": {
+        "kind": "language",
+        "name": "typescript",
+        "range": ">=5.8.0"
+      },
       "condition": "Node.js の型の除去で .ts を直接動かすとき",
       "files": ["tsconfig.json"],
       "format": "json",
@@ -168,12 +207,36 @@
           "retrievedAt": "2026-12-11"
         }
       ]
+    },
+    {
+      "id": "tsconfig-allow-unreachable-code",
+      "target": {
+        "kind": "language",
+        "name": "typescript",
+        "range": ">=5.8.0"
+      },
+      "files": ["tsconfig.json"],
+      "format": "json",
+      "key": ["compilerOptions", "allowUnreachableCode"],
+      "value": false,
+      "description": "構文から到達しないと分かるコードを、型チェックの誤り（TS7027）にする（既定はエディターの提案に出すだけ）。テストの品質の硬いルールの到達しないコードを、① の check で止める（#347）",
+      "sources": [
+        {
+          "url": "https://www.typescriptlang.org/tsconfig/#allowUnreachableCode",
+          "title": "TypeScript: TSConfig Reference（allowUnreachableCode）",
+          "retrievedAt": "2026-12-20"
+        }
+      ]
     }
   ],
   "notes": [
     {
       "id": "typescript-7-removed-options",
-      "target": { "kind": "language", "name": "typescript", "range": ">=7.0.0 <8" },
+      "target": {
+        "kind": "language",
+        "name": "typescript",
+        "range": ">=7.0.0 <8"
+      },
       "text": "TypeScript 7 では、6.0 で非推奨になった設定と書き方がエラーになり、ignoreDeprecations でも逃げられない。target: es5、downlevelIteration、moduleResolution の node（node10）と classic（代わりに nodenext か bundler）、module の amd・umd・systemjs・none、baseUrl（paths をプロジェクトのルートからの相対に書き直す）、esModuleInterop と allowSyntheticDefaultImports の false、alwaysStrict の false は使えない。名前空間の宣言に module キーワードは使えず namespace と書く。import の asserts は with と書く。",
       "sources": [
         {
@@ -190,7 +253,11 @@
     },
     {
       "id": "typescript-6-new-defaults",
-      "target": { "kind": "language", "name": "typescript", "range": ">=6.0.0 <8" },
+      "target": {
+        "kind": "language",
+        "name": "typescript",
+        "range": ">=6.0.0 <8"
+      },
       "text": "TypeScript 6.0 から（7 も同じ）既定値が変わった。strict は true、module は esnext、noUncheckedSideEffectImports は true、rootDir は tsconfig.json のあるディレクトリ、types は []（node_modules/@types を自動では読まない）。process や fs などが見つからないという型エラーは、types に必要なもの（例: \"types\": [\"node\"]）を並べれば直る。出力が dist/src/ の下にできるなら rootDir を書く（例: \"rootDir\": \"./src\"）。",
       "sources": [
         {
@@ -207,7 +274,11 @@
     },
     {
       "id": "typescript-7-0-no-api",
-      "target": { "kind": "language", "name": "typescript", "range": ">=7.0.0 <7.1.0" },
+      "target": {
+        "kind": "language",
+        "name": "typescript",
+        "range": ">=7.0.0 <7.1.0"
+      },
       "text": "TypeScript 7.0 には、プログラムからコンパイラを使う API がない（7.1 で新しい API が出る見込み）。コンパイラの API を使う道具（typescript-eslint など）や、Vue・Svelte・Astro・MDX のような埋め込みの言語の道具は、まだ 7 で動かない。そうした道具のためには @typescript/typescript6（tsc6）を npm の別名で入れ、7 と並べて使う。",
       "sources": [
         {
@@ -219,7 +290,11 @@
     },
     {
       "id": "node-type-stripping",
-      "target": { "kind": "runtime", "name": "node", "range": ">=22.18.0 <23 || >=23.6.0" },
+      "target": {
+        "kind": "runtime",
+        "name": "node",
+        "range": ">=22.18.0 <23 || >=23.6.0"
+      },
       "text": "Node.js は、型を消すだけで済む書き方の .ts ファイルをそのまま動かす（型チェックはしない）。enum、実行時のコードを持つ namespace、パラメータプロパティ、import = の別名は動かず（ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX）、デコレータは解析できない。型だけの import は import type と書く。import には拡張子が要る（./file.ts）。tsconfig.json は読まないので paths は効かない。node_modules の下の .ts は動かさない。",
       "sources": [
         {
@@ -231,7 +306,11 @@
     },
     {
       "id": "node-26-no-transform-types",
-      "target": { "kind": "runtime", "name": "node", "range": ">=26.0.0" },
+      "target": {
+        "kind": "runtime",
+        "name": "node",
+        "range": ">=26.0.0"
+      },
       "text": "Node.js 26 で --experimental-transform-types がなくなった。型を消すだけでは済まない書き方（enum など）を動かすなら、tsx などの別の道具を使うか、その書き方をやめる。",
       "sources": [
         {
@@ -243,13 +322,51 @@
     },
     {
       "id": "biome-rules-preset",
-      "target": { "kind": "tool", "name": "biome", "range": ">=2.6.10 <3" },
+      "target": {
+        "kind": "tool",
+        "name": "biome",
+        "range": ">=2.6.10 <3"
+      },
       "text": "Biome の linter.rules.recommended は非推奨で、次のメジャー版でなくなる。代わりに linter.rules.preset（\"recommended\"・\"all\"・\"none\"。既定は \"recommended\"）を使う。files.experimentalScannerIgnores も非推奨で、files.includes の !! で始まるパターンを使う。どちらも biome migrate で書き換えられる。",
       "sources": [
         {
           "url": "https://biomejs.dev/reference/configuration/",
           "title": "Biome: Configuration（linter.rules.preset・files.experimentalScannerIgnores）",
           "retrievedAt": "2026-12-11"
+        }
+      ]
+    }
+  ],
+  "tools": [
+    {
+      "id": "lizard-complexity",
+      "kind": "complexity",
+      "name": "lizard",
+      "version": "1.26.1",
+      "command": ["uvx", "--from", "lizard==1.26.1", "lizard"],
+      "extensions": [".ts", ".tsx", ".js", ".jsx"],
+      "description": "関数ごとの循環的複雑度（CCN）と引数の数を測る。TypeScript（TSX も）・JavaScript・Python など多くの言語に 1 つの道具で効く。Python の道具なので、uv（uvx）で版を固定して起動する。1.26.1 は 2026-11-16 の公開（公開から 7 日以上たった版）",
+      "sources": [
+        {
+          "url": "https://pypi.org/project/lizard/",
+          "title": "lizard（PyPI）：対応する言語・CCN と引数の数・版の履歴",
+          "retrievedAt": "2026-12-20"
+        }
+      ]
+    }
+  ],
+  "testDeclarations": [
+    {
+      "id": "node-test-declarations",
+      "name": "test() と it()",
+      "extensions": [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
+      "pattern": "(?<![\\w$.])(?:test|it)(?:\\.[A-Za-z]+)*\\s*\\(",
+      "description": "node:test の test() と、その別名の it() の呼び出し（test.skip・it.only などの形も）を 1 つのテストと数える。describe・suite は数えない",
+      "sources": [
+        {
+          "url": "https://nodejs.org/api/test.html",
+          "title": "Node.js: Test runner（test()・it() is an alias for test()・skip・todo・only）",
+          "retrievedAt": "2026-12-20"
         }
       ]
     }

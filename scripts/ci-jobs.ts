@@ -63,7 +63,7 @@ export const ALL_JOBS_PATHS: readonly string[] = [
 
 /**
  * 変えたら、ゲートと init の E2E を回すジョブ（`samplesE2e`）を動かすパス。サンプルを使って確かめる CLI の部分：
- * 2 つのテストとその道具、ゲート（`gate.ts` とその部品）、init と差分テスト、写しの正本、ビルドとテストの土台。
+ * 3 つのテストとその道具、ゲート（`gate.ts` とその部品）、テストの品質の段、init と差分テスト、写しの正本、ビルドとテストの土台。
  * import をたどると `cli.ts` を通って CLI のほぼ全部に届くので、たどらずに名前で書く（取りこぼしは main への push と
  * 毎日の実行で見つかる）。
  */
@@ -71,6 +71,7 @@ export const SAMPLES_E2E_PATHS: readonly string[] = [
   // テストとその道具
   "packages/cli/src/gate.samples.e2e.test.ts",
   "packages/cli/src/init.samples.e2e.test.ts",
+  "packages/cli/src/test-quality.samples.e2e.test.ts",
   "packages/cli/src/testing/cli-run.ts",
   "packages/cli/src/testing/fake-claude.ts",
   "packages/cli/src/testing/fake-gh.ts",
@@ -84,6 +85,11 @@ export const SAMPLES_E2E_PATHS: readonly string[] = [
   "packages/cli/src/leftover-processes.ts",
   "packages/cli/src/real-path.ts",
   "packages/cli/src/config.ts",
+  // テストの品質の段（#347）と、その道具の版とコマンドを持つスタックパック
+  "packages/cli/src/test-quality.ts",
+  "packages/cli/src/stack-pack.ts",
+  "packages/cli/packs/node-typescript.json",
+  "packages/cli/packs/python-uv.json",
   // init と差分テスト
   "packages/cli/src/init.ts",
   "packages/cli/src/init-commands.ts",

@@ -31,6 +31,7 @@ import {
   totalCostUsd,
 } from "./records.ts";
 import { formatStagingSection, type StagingRecord } from "./staging.ts";
+import { formatTestQualitySection, type TestQualityResult } from "./test-quality.ts";
 import { formatVerificationSection, type VerificationRecord } from "./verification.ts";
 import { formatVulnerabilityUpdate, type VulnerabilityRecord } from "./vulnerability.ts";
 
@@ -65,6 +66,7 @@ const OUTCOME_LABELS: Readonly<Record<AttemptOutcome, string>> = {
   evaluator_needs_human: "人に回す（③ が Issue のままでは決められないと判定）",
   perf_failed: "不合格（性能の比較）",
   staging_failed: "不合格（ステージング）",
+  test_quality_failed: "不合格（テストの品質）",
 };
 
 /**
@@ -164,6 +166,8 @@ export type PullRequestInput = {
   readonly perf?: PerfRecord | null;
   /** ステージングへのデプロイの段を動かしたなら、その結果（run.json の staging）。ほかは null か省略（#311） */
   readonly staging?: StagingRecord | null;
+  /** テストの品質の硬いルールの結果（#347）。動かしていなければ null か省略 */
+  readonly testQuality?: TestQualityResult | null;
   /** 作業役を起動する前のベースの check（decisions.md「#321」）。明示で飛ばしたら、そのことを本文に残す */
   readonly baseCheck?: BaseCheckRecord | null;
 };
@@ -269,6 +273,9 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     "",
     formatApprovalReport(input.approval),
     "",
+    ...(input.testQuality === undefined || input.testQuality === null
+      ? []
+      : [formatTestQualitySection(input.testQuality), ""]),
     ...baselineUpdateSection(input.baselineUpdate),
   ];
   const tail = [
