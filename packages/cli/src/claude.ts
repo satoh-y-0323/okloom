@@ -27,6 +27,7 @@ import {
   startJobKeeper,
   sweepLeftoverProcesses,
 } from "./leftover-processes.ts";
+import { type CommandWrapper, quoteArgv, type WrappedCommand } from "./sandbox.ts";
 import { formatTrace, type Trace, TraceCollector } from "./trace.ts";
 
 export type ClaudeOptions = {
@@ -74,6 +75,11 @@ export type ClaudeOptions = {
    * 省略時は何もしない（利用者のプロジェクトで起動するときに、利用者のプロセスを止めないため）
    */
   readonly cleanupDir?: string;
+  /**
+   * claude の起動を包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。渡せば、起動のコマンドを srt で包んで
+   * シェルで起動する。省略時は包まない
+   */
+  readonly sandbox?: CommandWrapper | null;
 };
 
 /** claude が返した結果。`is_error` が true でもここに入る（失敗の理由を読むため） */
@@ -379,26 +385,34 @@ function execute(
   options: ClaudeOptions,
   trace: TraceCollector | undefined,
   job: JobKeeper | null,
+  wrapped: WrappedCommand | null,
 ): Promise<Exit & { readonly jobWarning: string | null }> {
   return new Promise((resolve) => {
-    const child = spawn(invocation.file, [...invocation.prefix, ...args], {
-      cwd: options.cwd,
-      // クラウドの認証情報を渡さない。claude 自身がクラウドの Claude で動くなら、その分だけ残す（M7 #233）
-      // テストの品質の段の道具の差し替え（OKLOOM_COMPLEXITY_COMMAND・OKLOOM_MUTATION_COMMAND。ランナーだけが読む）も
-      // 渡さない（#347）
-      env: (() => {
-        const {
-          OKLOOM_COMPLEXITY_COMMAND: _complexity,
-          OKLOOM_MUTATION_COMMAND: _mutation,
-          ...rest
-        } = withoutCloudCredentials(options.env ?? process.env, { forClaude: true });
-        return rest;
-      })(),
-      stdio: ["pipe", "pipe", "pipe"],
-      // プロセスグループごと止めるため。Windows は taskkill /T で子孫を止める
-      detached: process.platform !== "win32",
-      windowsHide: true,
-    });
+    const argv = [...invocation.prefix, ...args];
+    // サンドボックスで包むときは、srt が組んだ 1 行をシェルで起動する（sandbox.ts）
+    const child = spawn(
+      wrapped === null ? invocation.file : wrapped.command,
+      wrapped === null ? argv : [],
+      {
+        cwd: options.cwd,
+        shell: wrapped !== null,
+        // クラウドの認証情報を渡さない。claude 自身がクラウドの Claude で動くなら、その分だけ残す（M7 #233）
+        // テストの品質の段の道具の差し替え（OKLOOM_COMPLEXITY_COMMAND・OKLOOM_MUTATION_COMMAND。ランナーだけが読む）も
+        // 渡さない（#347）
+        env: (() => {
+          const {
+            OKLOOM_COMPLEXITY_COMMAND: _complexity,
+            OKLOOM_MUTATION_COMMAND: _mutation,
+            ...rest
+          } = withoutCloudCredentials(options.env ?? process.env, { forClaude: true });
+          return rest;
+        })(),
+        stdio: ["pipe", "pipe", "pipe"],
+        // プロセスグループごと止めるため。Windows は taskkill /T で子孫を止める
+        detached: process.platform !== "win32",
+        windowsHide: true,
+      },
+    );
     let pending = "";
     let stdoutTail = "";
     let resultLine: string | undefined;
@@ -552,7 +566,12 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
     if ("unavailable" in started) jobWarning = started.unavailable;
     else job = started;
   }
-  const exit = await execute(invocation, args, options, collector, job);
+  const wrapped =
+    options.sandbox === undefined || options.sandbox === null
+      ? null
+      : await options.sandbox.wrap(quoteArgv([invocation.file, ...invocation.prefix, ...args]));
+  const exit = await execute(invocation, args, options, collector, job, wrapped);
+  wrapped?.finish();
   // 正常に終わったとき・時間切れ・費用の上限のどれでも、残ったプロセスを止めてから記録を書く（decisions.md「M5 #185」）
   const leftoverProcesses =
     options.cleanupDir === undefined

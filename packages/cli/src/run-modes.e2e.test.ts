@@ -75,7 +75,12 @@ test("observe：①③ と hook が落ちても止めずに PR を作り、止�
   const [record] = loaded.runs;
   assert.ok(record);
   const { run } = record;
-  assert.deepEqual(run.modes, { ...projectConfigs.observe.modes, testQuality: "observe" });
+  assert.deepEqual(run.modes, {
+    ...projectConfigs.observe.modes,
+    testQuality: "observe",
+    // 設定に書いていないサンドボックスは既定の off（検証を緩めたことには数えない）
+    sandbox: "off",
+  });
   assert.equal(run.status, "pr_created");
   const [attempt] = run.attempts;
   assert.equal(attempt?.outcome, "passed");
@@ -114,7 +119,7 @@ test("observe：①③ と hook が落ちても止めずに PR を作り、止�
   assert.deepEqual(parseVerificationTrailers(pr.body), {
     runId,
     methods: ["e2e"],
-    modes: { ...projectConfigs.observe.modes, testQuality: "observe" },
+    modes: { ...projectConfigs.observe.modes, testQuality: "observe", sandbox: "off" },
     observed: ["check", "evaluator", "stopHook", "preToolUseHook"],
   });
   assert.match(

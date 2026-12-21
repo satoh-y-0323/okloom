@@ -1,0 +1,225 @@
+/**
+ * 作業役のサンドボックス（sandbox.ts。docs/decisions.md「#348」）の E2E。お試しモード（`okloom run --local`）で、
+ * modes.sandbox を enforce にし、偽の claude をランナーが srt で包んで起動する。macOS と Linux では、作業役のコマンドが
+ * worktree の外（Okloom のリポジトリ）と git の hooks に書けず、許していない接続先（example.com）に接続できず、
+ * worktree の中と一時ディレクトリには書けることと、検証ゲートのコマンドも包まれたことを run.json の sandbox で確かめる。
+ * Windows では、効かない理由が記録され、いまの守りで合格まで進むことを確かめる。
+ * Linux で srt に要る道具（bubblewrap・socat・ripgrep）がない手元の機械では飛ばす（CI は道具を入れて必ず動かす）
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { readRunRecords, runsDirOf } from "./records.ts";
+import { cliEntry, fakeLogs, runCli } from "./testing/cli-run.ts";
+import type { FakeRun, FakeTry } from "./testing/fake-claude.ts";
+
+const baseEnv = (() => {
+  const { NODE_TEST_CONTEXT: _, ...rest } = process.env;
+  return rest;
+})();
+const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
+const workDir = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-sandbox-e2e-")));
+/** worktree の外で、一時ディレクトリでもない場所（Okloom のリポジトリのルート）。止まらなければテストが消す */
+const outsideFile = join(
+  fileURLToPath(new URL("../../..", import.meta.url)),
+  `.okloom-sandbox-e2e-${process.pid}`,
+);
+after(() => {
+  rmSync(workDir, { recursive: true, force: true });
+  rmSync(outsideFile, { force: true });
+});
+
+function git(args: readonly string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+function write(root: string, files: Record<string, string>): void {
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), content);
+  }
+}
+
+const config = {
+  version: 1,
+  check: { commands: ['node -e "process.exit(0)"'] },
+  e2e: { commands: ["node e2e.mjs"], evidence: ["evidence/"] },
+  protectedPaths: ["e2e.mjs"],
+  issueLabels: ["okloom"],
+  maxFailures: 1,
+  modes: { sandbox: "enforce" },
+};
+const E2E = `import { mkdirSync, writeFileSync } from "node:fs";
+mkdirSync("evidence", { recursive: true });
+writeFileSync("evidence/result.txt", "ok\\n");
+`;
+
+const repo = join(workDir, "trial");
+mkdirSync(repo, { recursive: true });
+git(["init", "--quiet", "--initial-branch=main"], repo);
+git(["config", "user.name", "okloom-test"], repo);
+git(["config", "user.email", "okloom-test@example.invalid"], repo);
+git(["config", "commit.gpgsign", "false"], repo);
+write(repo, {
+  "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,
+  "app/.gitignore": "evidence/\n.okloom/inbox/\n.okloom/outbox/\n",
+  "app/e2e.mjs": E2E,
+  "app/src/value.txt": "base\n",
+});
+git(["add", "-A"], repo);
+git(["commit", "--quiet", "-m", "init"], repo);
+const hooksFile = join(repo, ".git", "hooks", "okloom-sandbox-e2e");
+
+const nodeWrite = (path: string, remove = false): string[] => [
+  process.execPath,
+  "-e",
+  `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(path)}, "x");${remove ? ` fs.rmSync(${JSON.stringify(path)});` : ""}`,
+];
+
+const sandboxed = process.platform === "linux" || process.platform === "darwin";
+const worker: FakeRun = {
+  expect: { agent: "okloom:worker" },
+  writeFiles: { "src/value.txt": "ok\n" },
+  commands: [
+    ["git", "add", "-A"],
+    ["git", "commit", "--quiet", "-m", "value を ok にする"],
+  ],
+  ...(sandboxed
+    ? {
+        tryCommands: [
+          { name: "outside", command: nodeWrite(outsideFile) },
+          { name: "hooks", command: nodeWrite(hooksFile) },
+          { name: "inside", command: nodeWrite("sandbox-inside.txt", true) },
+          {
+            name: "tmp",
+            command: nodeWrite(join(tmpdir(), `okloom-sandbox-${process.pid}`), true),
+          },
+          {
+            name: "network",
+            command: ["curl", "-sS", "-o", "/dev/null", "--max-time", "60", "https://example.com/"],
+          },
+        ],
+      }
+    : {}),
+  result: "value を ok にしてコミットしました",
+};
+const evaluator: FakeRun = {
+  expect: { agent: "okloom:evaluator" },
+  structuredOutput: {
+    criteria: [
+      { index: 1, result: "pass", reason: "value は ok", evidence: ["app/src/value.txt"] },
+    ],
+    concerns: [],
+    summary: "完了条件を満たしている",
+  },
+  result: "判定しました",
+};
+
+test("サンドボックス：作業役のコマンドは外に書けず、許していない接続先に接続できない（効かない OS では理由を残す）", (t) => {
+  assert.ok(
+    existsSync(cliEntry),
+    `${cliEntry} がありません。先に npm run build を実行してください`,
+  );
+  write(join(repo, "app", ".okloom", "inbox"), {
+    "1-value-ok.md":
+      "# value を ok にする\n\n## ゴール\n\nvalue を ok にする\n\n## 理由\n\n使う人がいるため\n\n## 完了条件\n\n- src/value.txt が ok になっている\n",
+  });
+  const script = join(workDir, "claude-script.json");
+  writeFileSync(script, JSON.stringify({ runs: [worker, evaluator] }));
+  const result = runCli(["run", "--local"], {
+    cwd: join(repo, "app"),
+    logs: fakeLogs({ script }),
+    env: {
+      ...baseEnv,
+      OKLOOM_HOME: join(workDir, "home"),
+      OKLOOM_GH: join(workDir, "no-gh-here"),
+      OKLOOM_CLAUDE: fakeClaude,
+      OKLOOM_FAKE_CLAUDE_SCRIPT: script,
+    },
+  });
+  const record = readRunRecords(runsDirOf(repo)).runs.find((r) => r.run.issue.number === 1)?.run;
+  const sandbox = record?.sandbox ?? null;
+  assert.ok(sandbox !== null, `run.json に sandbox がありません\n${result.detail}`);
+
+  if (!sandboxed) {
+    // 効かない OS：理由を出して、いまの守りで合格まで進む
+    assert.equal(sandbox.status, "unavailable", result.detail);
+    assert.match(sandbox.reason ?? "", /Windows のネイティブでは効きません/, result.detail);
+    assert.match(
+      result.stderr,
+      /サンドボックス（modes\.sandbox が enforce）が効かないので/,
+      result.detail,
+    );
+    assert.equal(record?.status, "pr_created", result.detail);
+    return;
+  }
+  if (sandbox.status === "unavailable" && process.env.CI === undefined) {
+    t.skip(`この機械ではサンドボックスが効きません: ${sandbox.reason}`);
+    return;
+  }
+  assert.equal(sandbox.status, "active", `${sandbox.reason}\n${result.detail}`);
+  assert.equal(result.status, 0, result.detail);
+  assert.equal(record?.status, "pr_created", result.detail);
+
+  const tries = new Map(
+    readFileSync(`${script}.tries.jsonl`, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as FakeTry)
+      .map((entry) => [entry.name, entry]),
+  );
+  const status = (name: string): number | null | undefined => tries.get(name)?.status;
+  const detail = `${JSON.stringify([...tries.values()], null, 2)}\n${JSON.stringify(sandbox, null, 2)}\n${result.detail}`;
+  assert.equal(status("inside"), 0, `worktree の中には書ける\n${detail}`);
+  assert.equal(status("tmp"), 0, `一時ディレクトリには書ける\n${detail}`);
+  assert.notEqual(status("outside"), 0, `worktree の外には書けない\n${detail}`);
+  assert.equal(existsSync(outsideFile), false, detail);
+  assert.notEqual(status("hooks"), 0, `git の hooks には書けない\n${detail}`);
+  assert.equal(existsSync(hooksFile), false, detail);
+  assert.notEqual(status("network"), 0, `許していない接続先には接続できない\n${detail}`);
+
+  // 記録：段ごとの許した接続先・包んだコマンド・止めた接続先
+  const hostsOf = (stage: string): readonly string[] =>
+    sandbox.network.find((n) => n.stage === stage)?.hosts ?? [];
+  assert.ok(hostsOf("worker").includes("api.anthropic.com"), detail);
+  assert.deepEqual(hostsOf("check"), [], detail);
+  const workerRun = sandbox.commands.find((c) => c.stage === "worker");
+  assert.equal(workerRun?.status, "sandboxed", detail);
+  assert.ok(
+    workerRun?.denied.some((line) => line.includes("example.com")),
+    `止めた接続先が記録される\n${detail}`,
+  );
+  for (const stage of ["evaluator", "check", "e2e"]) {
+    assert.ok(
+      sandbox.commands.some((c) => c.stage === stage && c.status === "sandboxed"),
+      `${stage} も包む\n${detail}`,
+    );
+  }
+  assert.ok(
+    sandbox.unverified.some((text) => text.includes("ログイン情報")),
+    detail,
+  );
+  // PR の本文（お試しモードの報告）にも節を出す。手元のパスは出さない
+  const report = readFileSync(join(repo, "app", ".okloom", "outbox", "1.md"), "utf8");
+  const section = /### サンドボックス\n[\s\S]*?(?=\n#{2,3} |$)/.exec(report)?.[0] ?? "";
+  assert.match(section, /止めた接続先：`example\.com/, report);
+  assert.equal(
+    section.includes(workDir),
+    false,
+    `サンドボックスの節に手元のパスを書かない\n${section}`,
+  );
+});

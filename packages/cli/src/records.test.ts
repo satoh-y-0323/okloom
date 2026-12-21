@@ -85,6 +85,7 @@ function runRecord(runId: string, change: Partial<RunRecord> = {}): RunRecord {
       stopHook: "enforce",
       preToolUseHook: "enforce",
       testQuality: "observe",
+      sandbox: "off",
     },
     verification: { methods: ["tests", "e2e", "evaluator"], observed: [] },
     retryOf: null,
@@ -315,6 +316,7 @@ test("モード（modes）・検証の記録（verification）・試行の obser
       stopHook: "enforce",
       preToolUseHook: "observe",
       testQuality: "enforce",
+      sandbox: "off",
     },
     verification: { methods: ["e2e"], observed: ["check", "preToolUseHook"] },
     attempts: [

@@ -88,7 +88,23 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           check-latest: true
+      # 作業役のサンドボックス（srt）の E2E（run-sandbox.e2e.test.ts）を Linux で動かすため、srt が使う道具を入れ、
+      # Ubuntu 24.04 以降の AppArmor が止める非特権のユーザー名前空間（bubblewrap が使う）を許す。
+      # Ubuntu 26.04 は、bwrap の中のプロセスの名前空間から権限を外すプロファイル bwrap-userns-restrict も読み込んでおり、
+      # srt の seccomp の層（apply-seccomp）が作る入れ子の名前空間が止まるので、使い捨ての Runner の上でだけ外す（docs/decisions.md「#348」）
+      - name: install the sandbox tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if [ -f /etc/apparmor.d/bwrap-userns-restrict ]; then sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict; fi
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap socat ripgrep
       - run: npm ci
+      # srt は okloom の任意の peerDependency で、lock に入れない（入れると zod 3 の脆弱性の警告で audit が落ちる）。
+      # サンドボックスの E2E を動かす Linux と macOS だけ、lock を書き換えずに入れる（docs/decisions.md「#348」）
+      - name: install the sandbox runtime (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: npm install --no-save --no-audit --no-fund @anthropic-ai/sandbox-runtime@0.0.83
       - run: npm run check
 
   # サンプルアプリは独立したプロジェクトなので、ルートとは別のジョブにする。

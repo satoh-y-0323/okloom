@@ -14,6 +14,7 @@
  * `run.json` の形は版（`version`）で区別する。読む側（予算・指標・再実行・隔離・片付け・承認判定・集計）は
  * `readRunRecords` を通し、形を推測しない。壊れた記録・古い版の記録は、理由を添えて読み飛ばす。
  */
+
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -45,6 +46,7 @@ import {
   type ReportRole,
   type ReportTarget,
 } from "./problem-report.ts";
+import { SANDBOX_STAGES, type SandboxRecord } from "./sandbox.ts";
 import {
   STAGING_CLEANUP_RETRY_STATUSES,
   STAGING_CLEANUP_STATUSES,
@@ -604,6 +606,12 @@ export type RunRecord = {
    */
   readonly staging?: StagingRecord | null;
   /**
+   * 作業役・評価役・検証ゲートのサンドボックス（sandbox.ts。#348 で足した項目）。モード・効いたか（効かなければ理由）・
+   * 段ごとに許した接続先・書き込みを許した場所・コマンドごとの止めた操作・防げていないこと。modes.sandbox が off なら
+   * 省略（読むときは、無ければ null とみなす）
+   */
+  readonly sandbox?: SandboxRecord | null;
+  /**
    * 作業役を起動する前の、ベースのコミットの check（base-check.ts。#321 で足した項目）。結末・モード・かかった時間・
    * 動かしたコマンドと終了コードとログ・飛ばす明示をした人。setup の前に終わった実行とほかの実行は null、この項目を
    * 足す前の記録は省略（読むときは、無ければ null とみなす）
@@ -1115,6 +1123,35 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
   };
 }
 
+function sandboxOf(value: unknown, path: string): SandboxRecord {
+  const o = objectAt(value, path);
+  return {
+    mode: oneOf(o, "mode", path, MODES),
+    status: oneOf(o, "status", path, ["active", "unavailable", "off"] as const),
+    platform: stringAt(o, "platform", path),
+    reason: nullableStringAt(o, "reason", path),
+    network: arrayAt(o, "network", path).map((item, i) => {
+      const np = `${path}.network[${i}]`;
+      const n = objectAt(item, np);
+      return { stage: oneOf(n, "stage", np, SANDBOX_STAGES), hosts: stringsAt(n, "hosts", np) };
+    }),
+    writable: stringsAt(o, "writable", path),
+    commands: arrayAt(o, "commands", path).map((item, i) => {
+      const cp = `${path}.commands[${i}]`;
+      const c = objectAt(item, cp);
+      return {
+        stage: oneOf(c, "stage", cp, SANDBOX_STAGES),
+        command: stringAt(c, "command", cp),
+        status: oneOf(c, "status", cp, ["sandboxed", "outside"] as const),
+        reason: nullableStringAt(c, "reason", cp),
+        denied: stringsAt(c, "denied", cp),
+      };
+    }),
+    observedHosts: stringsAt(o, "observedHosts", path),
+    unverified: stringsAt(o, "unverified", path),
+  };
+}
+
 function stagingOf(value: unknown, path: string): StagingRecord {
   const o = objectAt(value, path);
   const cp = `${path}.cleanup`;
@@ -1434,9 +1471,11 @@ function modesOf(value: unknown, path: string): VerificationModes {
   const m = objectAt(value, path);
   const modes = {} as Record<ModeTarget, Mode>;
   for (const target of MODE_TARGETS) {
-    // testQuality（#347）より前の記録にはない。その段はなかったので off として読む
+    // testQuality（#347）・sandbox（#348）より前の記録にはない。その段はなかったので off として読む
     modes[target] =
-      target === "testQuality" && m[target] === undefined ? "off" : oneOf(m, target, path, MODES);
+      (target === "testQuality" || target === "sandbox") && m[target] === undefined
+        ? "off"
+        : oneOf(m, target, path, MODES);
   }
   return modes;
 }
@@ -1794,6 +1833,9 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
       ...(r.staging === undefined
         ? {}
         : { staging: r.staging === null ? null : stagingOf(r.staging, `${p}.staging`) }),
+      ...(r.sandbox === undefined
+        ? {}
+        : { sandbox: r.sandbox === null ? null : sandboxOf(r.sandbox, `${p}.sandbox`) }),
       ...(r.baseCheck === undefined
         ? {}
         : {

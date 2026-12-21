@@ -1,0 +1,732 @@
+/**
+ * 作業役・評価役・検証ゲートのコマンドを、Anthropic の sandbox-runtime（srt）で包む（docs/decisions.md「#348」）。
+ * srt を呼ぶのはこのファイルだけ。外への書き込みと、許していない接続先への接続を、macOS は Seatbelt、Linux は bubblewrap と
+ * ネットワーク名前空間とプロキシで止める。Windows のネイティブと、道具が足りない Linux では効かない理由を記録して、
+ * いまの守り（hook・ゲート・認証情報を渡さない環境）だけで動く。
+ *
+ * 許す接続先は段ごとに決める。作業役と評価役の claude は Anthropic の API、作業役と setup はスタックパックのレジストリと
+ * lock ファイルに書かれたホスト、どの段も設定の `sandbox.allow`。書き込みは、コマンドの作業ディレクトリ・worktree・git の
+ * 共通ディレクトリ（hooks と config を除く）・一時ディレクトリ・設定の `sandbox.allowWrite` と、claude の段は `~/.claude`。
+ * observe は止めずに、止めるはずだった接続先と書き込みを記録する（Linux。macOS は接続先だけ）。
+ */
+
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
+import { homedir, tmpdir } from "node:os";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import type { Mode, SandboxOutsideStage, SandboxSettings } from "./config.ts";
+import type { StackPack } from "./stack-pack.ts";
+
+/** 包む段。claude の 2 つと、検証ゲートの 3 つ */
+export const SANDBOX_STAGES = ["worker", "evaluator", "setup", "check", "e2e"] as const;
+export type SandboxStage = (typeof SANDBOX_STAGES)[number];
+
+/**
+ * claude（Claude Code）が動くのに要る接続先。出典：Claude Code「Enterprise network configuration」の
+ * Network access requirements（https://code.claude.com/docs/en/network-config 。取得日 2026-12-21）。
+ * モデルの呼び出し（api.anthropic.com）と、claude.ai のアカウントの認証とトークンの更新（claude.ai・platform.claude.com）
+ */
+export const CLAUDE_HOSTS = ["api.anthropic.com", "claude.ai", "platform.claude.com"] as const;
+
+/** claude の段で書き込みを許す、利用者の Claude Code の場所のうち、書き換えさせないもの（設定・拡張・指示） */
+const CLAUDE_PROTECTED = [
+  "settings.json",
+  "settings.local.json",
+  "CLAUDE.md",
+  "plugins",
+  "commands",
+  "agents",
+  "skills",
+  "hooks",
+  "keybindings.json",
+];
+
+/** 記録に残すコマンドの長さ */
+const COMMAND_CHARS = 300;
+/** 1 つのコマンドの記録に残す、止めた（止めるはずだった）操作の数 */
+const DENIED_LIMIT = 50;
+
+/** run.json の sandbox の、1 つのコマンドの記録 */
+export type SandboxCommandRecord = {
+  readonly stage: SandboxStage;
+  readonly command: string;
+  /** sandboxed：包んで動かした。outside：設定や道具の都合で外で動かした */
+  readonly status: "sandboxed" | "outside";
+  /** outside の理由 */
+  readonly reason: string | null;
+  /** enforce は止めた操作、observe は止めるはずだった操作（srt の違反の文） */
+  readonly denied: readonly string[];
+};
+
+/** run.json の sandbox（docs/decisions.md「#348」） */
+export type SandboxRecord = {
+  readonly mode: Mode;
+  /** active：包んで動かした。unavailable：効かないので外で動かした（reason に理由）。off：設定で切っている */
+  readonly status: "active" | "unavailable" | "off";
+  readonly platform: string;
+  readonly reason: string | null;
+  /** 段ごとに許した接続先 */
+  readonly network: readonly { readonly stage: SandboxStage; readonly hosts: readonly string[] }[];
+  /** 書き込みを許した場所（コマンドの作業ディレクトリと claude の段の ~/.claude のほか） */
+  readonly writable: readonly string[];
+  readonly commands: readonly SandboxCommandRecord[];
+  /** observe で、許していないのに接続した先 */
+  readonly observedHosts: readonly string[];
+  /** サンドボックスがあっても防げていないこと（docs/architecture.md 7 章） */
+  readonly unverified: readonly string[];
+};
+
+/** 包んだコマンド。command をシェルで起動し、終わったら finish を呼ぶ */
+export type WrappedCommand = {
+  readonly command: string;
+  finish(): void;
+};
+
+/** 1 つの段の、コマンドを包む口 */
+export type CommandWrapper = {
+  wrap(command: string): Promise<WrappedCommand>;
+};
+
+export type SandboxSession = {
+  readonly status: SandboxRecord["status"];
+  /**
+   * 段のコマンドを包む口。cwd はコマンドの作業ディレクトリ（書き込みを許す）。off・unavailable と、設定の
+   * sandbox.outside の段は null（outside の段は、包まなかったことを記録する）
+   */
+  wrapper(stage: SandboxStage, cwd: string): CommandWrapper | null;
+  /** 包まずに外で動かしたコマンドを記録する（中で動かない道具。スマホの OS ごとの E2E など） */
+  outside(stage: SandboxStage, command: string, reason: string): void;
+  record(): SandboxRecord;
+  /** 終わりに 1 回。違反の記録を写してから、最後のセッションなら srt を片付ける */
+  close(): Promise<void>;
+};
+
+export type OpenSandboxOptions = {
+  readonly mode: Mode;
+  readonly settings: SandboxSettings;
+  /** 作業役の worktree */
+  readonly worktreeDir: string;
+  /** worktree の中のプロジェクトのディレクトリ（絶対パス） */
+  readonly projectAbs: string;
+  /** git の共通ディレクトリ（絶対パス） */
+  readonly gitCommonDir: string;
+  readonly packs: readonly StackPack[];
+  readonly env: NodeJS.ProcessEnv;
+  /** テスト用。省略時は process.platform */
+  readonly platform?: NodeJS.Platform;
+};
+
+/** 作業役のコマンドから防げていないこと。enforce・observe の記録と docs/architecture.md 7 章に同じことを書く */
+export const SANDBOX_UNVERIFIED = [
+  "作業役のコマンドから、claude のログイン情報（~/.claude/.credentials.json と、claude のプロセスの環境変数）が読める（未確認（未対策）。サンドボックスのない形でも同じように読める。Linux で /proc/<PID>/environ から読めたことを確かめた。docs/decisions.md「#348」）",
+  "性能の比較・テストの品質の道具・ステージングの段・ベースのコミットの check・自動マージの前と後の検証ゲートのやり直しは、サンドボックスの外で動く",
+] as const;
+
+/**
+ * 誰でも中身を置ける（作業役が中身を外へ持ち出せる）ホスト。設定の sandbox.allow がこれを許すと、防げていないことに
+ * 残して警告する（docs/decisions.md「#348」）
+ */
+export const BROAD_HOSTS = [
+  "github.com",
+  "gist.github.com",
+  "api.github.com",
+  "raw.githubusercontent.com",
+  "gitlab.com",
+  "bitbucket.org",
+  "s3.amazonaws.com",
+  "storage.googleapis.com",
+  "blob.core.windows.net",
+  "pastebin.com",
+] as const;
+
+/** 許した接続先のうち、誰でも中身を置けるホストに当たるもの */
+export function broadAllowed(allow: readonly string[]): string[] {
+  return allow.filter((entry) => {
+    const host = entry.replace(/:\d{1,5}$/, "").toLowerCase();
+    const suffix = host.startsWith("*.") ? host.slice(1) : null;
+    return BROAD_HOSTS.some((broad) =>
+      suffix === null ? broad === host : broad.endsWith(suffix) || `.${broad}` === suffix,
+    );
+  });
+}
+
+/** 防げていないこと（共通のものと、広すぎる許可） */
+function unverifiedOf(settings: SandboxSettings): string[] {
+  return [
+    ...SANDBOX_UNVERIFIED,
+    ...broadAllowed(settings.allow).map(
+      (host) =>
+        `設定の sandbox.allow の ${host} は誰でも中身を置ける場所なので、作業役が中身を外に出せる`,
+    ),
+  ];
+}
+
+/** POSIX のシェルの 1 語に引用する */
+export function shellQuote(word: string): string {
+  return /^[A-Za-z0-9_./:=@%+-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`;
+}
+
+/** 起動するプログラムと引数を、シェルに渡す 1 行にする（claude の起動を包むため） */
+export function quoteArgv(argv: readonly string[]): string {
+  return argv.map(shellQuote).join(" ");
+}
+
+const HOST_PATTERN = /^(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*(?::\d{1,5})?$/;
+
+/** 文字列に書かれた URL のホスト（http・https）。lock ファイルのレジストリを拾う */
+export function urlHostsIn(text: string): string[] {
+  const hosts = new Set<string>();
+  for (const match of text.matchAll(/https?:\/\/([A-Za-z0-9.-]+)(?::(\d{1,5}))?/g)) {
+    const host = (match[1] ?? "").toLowerCase().replace(/\.$/, "");
+    const entry = match[2] === undefined ? host : `${host}:${match[2]}`;
+    if (HOST_PATTERN.test(entry)) hosts.add(entry);
+  }
+  return [...hosts].sort();
+}
+
+/**
+ * スタックパックのレジストリ。プロジェクトにパックの lock ファイルがあれば、パックの既定のレジストリと、その lock
+ * ファイルに書かれた URL のホスト（社内のミラーなど）を返す
+ */
+export function registryHosts(projectAbs: string, packs: readonly StackPack[]): string[] {
+  const hosts = new Set<string>();
+  for (const pack of packs) {
+    if (pack.sandbox === null) continue;
+    const present = pack.sandbox.lockFiles.filter((file) => existsSync(join(projectAbs, file)));
+    if (present.length === 0) continue;
+    for (const host of pack.sandbox.registries) hosts.add(host);
+    for (const file of present) {
+      for (const host of urlHostsIn(readFileSync(join(projectAbs, file), "utf8"))) hosts.add(host);
+    }
+  }
+  return [...hosts].sort();
+}
+
+/** claude の接続先。ANTHROPIC_BASE_URL（LLM のゲートウェイ）があれば、そのホストも */
+export function claudeHosts(env: NodeJS.ProcessEnv): string[] {
+  const hosts = new Set<string>(CLAUDE_HOSTS);
+  for (const host of urlHostsIn(env.ANTHROPIC_BASE_URL ?? "")) hosts.add(host);
+  return [...hosts].sort();
+}
+
+/** 段ごとに許す接続先 */
+export function stageHosts(
+  stage: SandboxStage,
+  parts: {
+    readonly claude: readonly string[];
+    readonly registries: readonly string[];
+    readonly allow: readonly string[];
+  },
+): string[] {
+  const claude = stage === "worker" || stage === "evaluator" ? parts.claude : [];
+  const registries = stage === "worker" || stage === "setup" ? parts.registries : [];
+  return [...new Set([...claude, ...registries, ...parts.allow])].sort();
+}
+
+/** 効かない理由。効くなら null */
+export function unsupportedReason(platform: NodeJS.Platform): string | null {
+  if (platform === "linux" || platform === "darwin") return null;
+  if (platform === "win32") {
+    return "Windows のネイティブでは効きません（srt の Windows 対応はアルファで、管理者による導入が要るため。WSL2 の中なら Linux として効きます）";
+  }
+  return `この OS（${platform}）では効きません（srt が対応するのは macOS と Linux）`;
+}
+
+function realOrSelf(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+function expandHome(path: string): string {
+  if (path === "~") return homedir();
+  if (path.startsWith("~/")) return join(homedir(), path.slice(2));
+  return path;
+}
+
+function isInsidePath(path: string, root: string): boolean {
+  return path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+}
+
+/**
+ * srt で包んだ `true` を起動できなかったときの理由。ユーザー名前空間で権限を持てない失敗（Ubuntu 24.04 以降の AppArmor。
+ * sysctl の kernel.apparmor_restrict_unprivileged_userns と、bwrap の中の名前空間から権限を外すプロファイル
+ * bwrap-userns-restrict）なら、原因と直し方を添える（docs/decisions.md「#348」）
+ */
+export function probeFailureReason(code: number | null, stderr: string): string {
+  const last = stderr.trim().split("\n").pop() ?? "";
+  const base = `srt でコマンドを起動できません（終了コード ${code}: ${last}）`;
+  if (!/userns|setgroups|uid_map|capabilit/i.test(stderr)) return base;
+  return `${base}。ユーザー名前空間で権限を持てません。Ubuntu 24.04 以降の AppArmor が止めています（sysctl の kernel.apparmor_restrict_unprivileged_userns と、/etc/apparmor.d/bwrap-userns-restrict のプロファイル）。直し方は docs/guide の「サンドボックス」`;
+}
+
+/** 違反の文から、ファイルの操作のパスを取り出す。接続の違反なら null */
+function deniedPath(line: string): string | null {
+  if (/network/i.test(line)) return null;
+  const match = /(\/[^\s"'()]+)/.exec(line);
+  return match?.[1] ?? null;
+}
+
+/**
+ * Okloom が使う srt の API の形（srt 0.0.83 の型定義から写した、使う部分だけ）。srt は任意の peerDependency で、
+ * 型チェックの時に入っているとは限らないので、型を import しない
+ */
+type SrtConfig = {
+  network: { allowedDomains: string[]; deniedDomains: string[] };
+  filesystem: { denyRead: string[]; allowWrite: string[]; denyWrite: string[] };
+  allowLocalBinding?: boolean;
+};
+type SrtAsk = (params: {
+  host: string;
+  port?: number;
+}) => Promise<boolean | { allow: false; reason: string }>;
+type Manager = {
+  initialize(config: SrtConfig, ask?: SrtAsk, enableLogMonitor?: boolean): Promise<void>;
+  isSupportedPlatform(): boolean;
+  checkDependencies(): { warnings: string[]; errors: string[] };
+  wrapWithSandbox(
+    command: string,
+    binShell?: string,
+    customConfig?: Partial<SrtConfig>,
+    abortSignal?: AbortSignal,
+    options?: { commandId?: string; commandText?: string },
+  ): Promise<string>;
+  registerCommandNetworkLists(commandId: string, lists: { allowedDomains: string[] }): void;
+  unregisterCommandNetworkLists(commandId: string): void;
+  getSandboxViolationStore(): { getViolationsForCommand(command: string): { line: string }[] };
+  getConfig(): SrtConfig | undefined;
+  updateConfig(config: SrtConfig): void;
+  cleanupAfterCommand(): void;
+  reset(): Promise<void>;
+};
+type Srt = { SandboxManager: Manager };
+
+/** プロセスに 1 つの srt。並べて進める Issue のセッションで分け合う */
+type Shared = {
+  readonly manager: Manager;
+  readonly mode: Mode;
+  readonly sessions: Set<SessionState>;
+  denied: Set<string>;
+};
+
+type SessionState = { observedHosts: Set<string> };
+
+let shared: Shared | null = null;
+let opening: Promise<Shared | string> | null = null;
+
+/**
+ * srt は任意の peerDependency（#348）。npm の okloom には入れず、サンドボックスを使う人だけが入れる。
+ * srt 0.0.83 が使う zod 3 に、Okloom の使い方では届かない脆弱性の警告が出るため（docs/decisions.md「#348」）。
+ * 版は packages/cli/package.json の peerDependencies と同じにする（sandbox.test.ts が確かめる）
+ */
+export const SRT_PACKAGE = "@anthropic-ai/sandbox-runtime";
+export const SRT_VERSION = "0.0.83";
+
+/** srt を読み込めなかったときの理由。入っていなければ入れ方を添える */
+export function srtLoadProblem(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === "ERR_MODULE_NOT_FOUND" || code === "MODULE_NOT_FOUND") {
+    return `${SRT_PACKAGE} が入っていません。サンドボックスを使うには、okloom と同じ場所に \`npm install ${SRT_PACKAGE}@${SRT_VERSION}\` で入れてください（入れると npm audit に zod の警告が出ます。docs/guide の「サンドボックス」）`;
+  }
+  return `${SRT_PACKAGE} を読み込めません: ${error instanceof Error ? error.message : String(error)}`;
+}
+
+async function loadSrt(): Promise<Srt> {
+  return (await import(SRT_PACKAGE)) as Srt;
+}
+
+/** srt の入っている場所（書き換えさせない。srt の README の注意） */
+function packageDirs(): string[] {
+  const dirs = [dirname(dirname(fileURLToPath(import.meta.url)))];
+  try {
+    const require = createRequire(import.meta.url);
+    dirs.push(dirname(dirname(require.resolve(SRT_PACKAGE))));
+  } catch {
+    // 見つからなければ、読み込みの段で効かない理由になる
+  }
+  return dirs.map(realOrSelf);
+}
+
+async function startShared(mode: Mode, deny: readonly string[], platform: NodeJS.Platform) {
+  let srt: Srt;
+  try {
+    srt = await loadSrt();
+  } catch (error) {
+    return srtLoadProblem(error);
+  }
+  const manager = srt.SandboxManager;
+  if (!manager.isSupportedPlatform()) return "srt がこの環境に対応していません";
+  const deps = manager.checkDependencies();
+  if (deps.errors.length > 0) {
+    return `srt に要る道具が足りません（${deps.errors.join("、")}）。Linux は bubblewrap・socat・ripgrep を入れてください`;
+  }
+  const state: Shared = { manager, mode, sessions: new Set(), denied: new Set(deny) };
+  try {
+    await manager.initialize(
+      {
+        network: { allowedDomains: [], deniedDomains: [...deny] },
+        filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+        ...(platform === "darwin" ? { allowLocalBinding: true } : {}),
+      },
+      async ({ host, port }) => {
+        if (state.mode !== "observe") {
+          return { allow: false, reason: "Okloom のサンドボックスで許していない接続先" };
+        }
+        const entry = port === undefined || port === 443 || port === 80 ? host : `${host}:${port}`;
+        for (const session of state.sessions) session.observedHosts.add(entry);
+        return true;
+      },
+      true,
+    );
+  } catch (error) {
+    return `srt を始められません: ${error instanceof Error ? error.message : String(error)}`;
+  }
+  return state;
+}
+
+/** 何もしない、包まない記録を返すセッション */
+function plainSession(
+  mode: Mode,
+  status: "off" | "unavailable",
+  platform: NodeJS.Platform,
+  reason: string | null,
+  settings: SandboxSettings,
+): SandboxSession {
+  const record: SandboxRecord = {
+    mode,
+    status,
+    platform,
+    reason,
+    network: [],
+    writable: [],
+    commands: [],
+    observedHosts: [],
+    unverified: status === "off" ? [] : unverifiedOf(settings),
+  };
+  return {
+    status,
+    wrapper: () => null,
+    outside: () => {},
+    record: () => record,
+    close: async () => {},
+  };
+}
+
+/** 包んだコマンドを 1 回動かし、終わるまで待つ。終了コードと標準エラーを返す（効くかの確かめ） */
+function runProbe(command: string, cwd: string): Promise<{ code: number | null; stderr: string }> {
+  return new Promise((resolvePromise) => {
+    const child = spawn(command, { cwd, shell: true, stdio: ["ignore", "ignore", "pipe"] });
+    let stderr = "";
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      stderr = (stderr + chunk).slice(-2_000);
+    });
+    child.on("error", (error) => resolvePromise({ code: null, stderr: error.message }));
+    child.on("close", (code) => resolvePromise({ code, stderr }));
+  });
+}
+
+/**
+ * 1 回の実行（Issue 1 件）のサンドボックスを開く。モードが off なら何もしない。効かなければ理由を持った
+ * unavailable のセッションを返す（例外は投げない）
+ */
+export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxSession> {
+  const platform = options.platform ?? process.platform;
+  const { mode, settings } = options;
+  if (mode === "off") return plainSession(mode, "off", platform, null, settings);
+  const unsupported = unsupportedReason(platform);
+  if (unsupported !== null)
+    return plainSession(mode, "unavailable", platform, unsupported, settings);
+
+  if (shared === null) {
+    opening ??= startShared(mode, settings.deny, platform);
+    const started = await opening;
+    if (typeof started === "string") {
+      opening = null;
+      return plainSession(mode, "unavailable", platform, started, settings);
+    }
+    shared = started;
+  }
+  const srt = shared;
+  if (srt.mode !== mode) {
+    return plainSession(
+      mode,
+      "unavailable",
+      platform,
+      `同じ実行の中で、ほかの Issue がサンドボックスを ${srt.mode} で動かしています`,
+      settings,
+    );
+  }
+  const newDeny = settings.deny.filter((host) => !srt.denied.has(host));
+  if (newDeny.length > 0) {
+    for (const host of newDeny) srt.denied.add(host);
+    const current = srt.manager.getConfig();
+    if (current !== undefined) {
+      srt.manager.updateConfig({
+        ...current,
+        network: { ...current.network, deniedDomains: [...srt.denied] },
+      });
+    }
+  }
+
+  const home = homedir();
+  const common = realOrSelf(options.gitCommonDir);
+  const temps = [...new Set([tmpdir(), "/tmp", ...(platform === "darwin" ? ["/private/tmp"] : [])])]
+    .filter((dir) => existsSync(dir))
+    .map(realOrSelf);
+  const writable = [
+    realOrSelf(options.worktreeDir),
+    common,
+    ...temps,
+    ...settings.allowWrite.map((path) =>
+      realOrSelf(
+        isAbsolute(expandHome(path)) ? expandHome(path) : resolve(options.projectAbs, path),
+      ),
+    ),
+  ];
+  const denyWrite = [join(common, "hooks"), join(common, "config"), ...packageDirs()];
+  const claudeDir = join(home, ".claude");
+  // claude の状態・ロック・ログ（試しで claude が書いた場所。docs/decisions.md「#348」）。~/.claude.json は家のディレクトリに
+  // 一時ファイルを作って置き換えるので中からは書き換えられないが、claude は書けなくても動く
+  const claudeWritable = [
+    claudeDir,
+    join(home, ".claude.json"),
+    join(home, ".local", "state", "claude"),
+    join(home, ".cache", "claude-cli-nodejs"),
+    ...(platform === "darwin" ? [join(home, "Library", "Caches", "claude-cli-nodejs")] : []),
+  ];
+  const claudeDenyWrite = CLAUDE_PROTECTED.map((name) => join(claudeDir, name));
+
+  const parts = {
+    claude: claudeHosts(options.env),
+    registries: registryHosts(options.projectAbs, options.packs),
+    allow: settings.allow.filter((host) => !srt.denied.has(host)),
+  };
+  const network = SANDBOX_STAGES.map((stage) => ({ stage, hosts: stageHosts(stage, parts) }));
+  const state: SessionState = { observedHosts: new Set() };
+  type Entry = {
+    stage: SandboxStage;
+    command: string;
+    status: "sandboxed" | "outside";
+    reason: string | null;
+    id: string | null;
+    roots: string[];
+    denies: string[];
+    denied: string[] | null;
+  };
+  const entries: Entry[] = [];
+
+  const scopeOf = (stage: SandboxStage, cwd: string) => {
+    const claude = stage === "worker" || stage === "evaluator";
+    return {
+      roots: [realOrSelf(cwd), ...writable, ...(claude ? claudeWritable : [])],
+      denies: [...denyWrite, ...(claude ? claudeDenyWrite : [])],
+    };
+  };
+  const deniedOf = (entry: Entry): string[] => {
+    if (entry.denied !== null) return entry.denied;
+    if (entry.id === null) return [];
+    const lines = srt.manager
+      .getSandboxViolationStore()
+      .getViolationsForCommand(entry.id)
+      .map((violation) => violation.line)
+      .filter((line) => {
+        const path = deniedPath(line);
+        if (path === null) return true;
+        // 開いたディレクトリからの相対の操作は、Linux の見張りがパスを決められない（許した一時ディレクトリの中などで、
+        // 実際には止めていない）ので数えない
+        if (path.startsWith("/proc/self/fd/")) return false;
+        // Linux の見張りは、起動ごとに許した範囲の中の書き込みも報告する。範囲の外か、書き換えさせない場所だけを残す
+        const inDeny = entry.denies.some((root) => isInsidePath(path, root));
+        return inDeny || !entry.roots.some((root) => isInsidePath(path, root));
+      });
+    return [...new Set(lines)].slice(0, DENIED_LIMIT);
+  };
+
+  // 効くかを確かめる（Ubuntu の AppArmor などで、道具がそろっていても起動できないことがある）
+  const probe = await srt.manager.wrapWithSandbox("true", undefined, {
+    filesystem: { denyRead: [], allowWrite: [realOrSelf(options.worktreeDir)], denyWrite: [] },
+  });
+  const probed = await runProbe(probe, options.worktreeDir);
+  if (probed.code !== 0) {
+    if (srt.sessions.size === 0 && shared === srt) {
+      shared = null;
+      opening = null;
+      await srt.manager.reset();
+    }
+    return plainSession(
+      mode,
+      "unavailable",
+      platform,
+      probeFailureReason(probed.code, probed.stderr),
+      settings,
+    );
+  }
+  srt.sessions.add(state);
+  let closed = false;
+
+  return {
+    status: "active",
+    wrapper(stage, cwd) {
+      if ((settings.outside as readonly string[]).includes(stage)) {
+        return {
+          wrap: async (command) => {
+            entries.push({
+              stage,
+              command: command.slice(0, COMMAND_CHARS),
+              status: "outside",
+              reason: `設定の sandbox.outside に ${stage as SandboxOutsideStage} があるので外で動かしました`,
+              id: null,
+              roots: [],
+              denies: [],
+              denied: [],
+            });
+            return { command, finish: () => {} };
+          },
+        };
+      }
+      const hosts = network.find((n) => n.stage === stage)?.hosts ?? [];
+      return {
+        wrap: async (command) => {
+          const id = randomBytes(16).toString("base64url");
+          const scope = scopeOf(stage, cwd);
+          const wrapped = await srt.manager.wrapWithSandbox(
+            command,
+            undefined,
+            {
+              filesystem: {
+                denyRead: [],
+                allowWrite: mode === "observe" ? ["/"] : scope.roots,
+                denyWrite: mode === "observe" ? [] : scope.denies,
+              },
+            },
+            undefined,
+            { commandId: id, commandText: command.slice(0, COMMAND_CHARS) },
+          );
+          if (hosts.length > 0)
+            srt.manager.registerCommandNetworkLists(id, { allowedDomains: hosts });
+          entries.push({
+            stage,
+            command: command.slice(0, COMMAND_CHARS),
+            status: "sandboxed",
+            reason: null,
+            id,
+            ...scope,
+            denied: null,
+          });
+          return {
+            command: wrapped,
+            finish: () => {
+              srt.manager.unregisterCommandNetworkLists(id);
+              srt.manager.cleanupAfterCommand();
+            },
+          };
+        },
+      };
+    },
+    outside(stage, command, reason) {
+      entries.push({
+        stage,
+        command: command.slice(0, COMMAND_CHARS),
+        status: "outside",
+        reason,
+        id: null,
+        roots: [],
+        denies: [],
+        denied: [],
+      });
+    },
+    record() {
+      return {
+        mode,
+        status: "active",
+        platform,
+        reason: null,
+        network,
+        writable,
+        commands: entries.map((entry) => ({
+          stage: entry.stage,
+          command: entry.command,
+          status: entry.status,
+          reason: entry.reason,
+          denied: deniedOf(entry),
+        })),
+        observedHosts: [...state.observedHosts].sort(),
+        unverified: unverifiedOf(settings),
+      };
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      for (const entry of entries) entry.denied = deniedOf(entry);
+      srt.sessions.delete(state);
+      if (srt.sessions.size === 0 && shared === srt) {
+        shared = null;
+        opening = null;
+        await srt.manager.reset();
+      }
+    },
+  };
+}
+
+const STAGE_LABELS: Record<SandboxStage, string> = {
+  worker: "作業役",
+  evaluator: "評価役",
+  setup: "setup",
+  check: "check",
+  e2e: "E2E",
+};
+
+/** 止めた接続の違反の文から、接続先を取り出す（ファイルの違反なら null） */
+export function deniedHost(line: string): string | null {
+  if (!/network/i.test(line)) return null;
+  const match = /network[^\s]*\s+([A-Za-z0-9.*:[\]-]+)/i.exec(line);
+  return match?.[1] ?? null;
+}
+
+/**
+ * PR の本文の節。公開されるので、手元のパス（書き込みを許した場所・止めたファイルのパス）は書かず、数と接続先だけを書く
+ */
+export function formatSandboxSection(record: SandboxRecord): string {
+  const lines = ["### サンドボックス", ""];
+  if (record.status === "unavailable") {
+    lines.push(
+      `- モード ${record.mode}。この環境（${record.platform}）では効かないので、いまの守り（hook・検証ゲート・認証情報を渡さない環境）だけで動かしました: ${record.reason ?? "理由の記録なし"}`,
+    );
+  } else {
+    lines.push(`- モード ${record.mode}（${record.platform}）`);
+    for (const { stage, hosts } of record.network) {
+      lines.push(
+        `- 許した接続先（${STAGE_LABELS[stage]}）：${hosts.length === 0 ? "なし" : hosts.map((h) => `\`${h}\``).join("、")}`,
+      );
+    }
+    const sandboxed = record.commands.filter((c) => c.status === "sandboxed");
+    const outside = record.commands.filter((c) => c.status === "outside");
+    lines.push(
+      `- 包んで動かしたコマンド ${sandboxed.length} 件、外で動かしたコマンド ${outside.length} 件`,
+    );
+    for (const c of outside) {
+      lines.push(
+        `  - ${STAGE_LABELS[c.stage]}：\`${c.command}\`（${c.reason ?? "理由の記録なし"}）`,
+      );
+    }
+    const denied = record.commands.flatMap((c) => c.denied);
+    const hosts = [...new Set(denied.map(deniedHost).filter((h): h is string => h !== null))];
+    const files = denied.filter((line) => deniedHost(line) === null).length;
+    const verb = record.mode === "observe" ? "止めるはずだった" : "止めた";
+    lines.push(
+      `- ${verb}接続先：${hosts.length === 0 ? "なし" : hosts.map((h) => `\`${h}\``).join("、")}。${verb}書き込み ${files} 件（パスは実行記録の run.json の sandbox）`,
+    );
+    if (record.observedHosts.length > 0) {
+      lines.push(
+        `- 許していないのに接続した先（observe）：${record.observedHosts.map((h) => `\`${h}\``).join("、")}`,
+      );
+    }
+  }
+  lines.push("- 防げていないこと：", ...record.unverified.map((text) => `  - ${text}`));
+  return lines.join("\n");
+}

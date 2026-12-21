@@ -6,6 +6,7 @@
  * 追加した依存とその理由）に沿う。判定の中身は検証ゲート（formatGateReport）・評価役
  * （formatEvaluationReport）・承認判定（formatApprovalReport）の文章をそのまま使い、ここでは並べるだけにする。
  */
+
 import { type ApprovalDecision, dependencyFiles, formatApprovalReport } from "./approval.ts";
 import { type BaseCheckRecord, baseCheckPullRequestLines } from "./base-check.ts";
 import { formatDuration } from "./budget.ts";
@@ -31,6 +32,7 @@ import {
   type MergeRoundRecord,
   totalCostUsd,
 } from "./records.ts";
+import { formatSandboxSection, type SandboxRecord } from "./sandbox.ts";
 import { formatStagingSection, type StagingRecord } from "./staging.ts";
 import { formatTestQualitySection, type TestQualityResult } from "./test-quality.ts";
 import { formatVerificationSection, type VerificationRecord } from "./verification.ts";
@@ -171,6 +173,8 @@ export type PullRequestInput = {
   readonly testQuality?: TestQualityResult | null;
   /** 作業役を起動する前のベースの check（decisions.md「#321」）。明示で飛ばしたら、そのことを本文に残す */
   readonly baseCheck?: BaseCheckRecord | null;
+  /** 作業役・評価役・検証ゲートのサンドボックス（run.json の sandbox。#348）。off なら null か省略 */
+  readonly sandbox?: SandboxRecord | null;
 };
 
 /** 依存の脆弱性の対応の節（#298）。ほかの実行なら空 */
@@ -274,6 +278,9 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     "",
     formatApprovalReport(input.approval),
     "",
+    ...(input.sandbox === undefined || input.sandbox === null
+      ? []
+      : [formatSandboxSection(input.sandbox), ""]),
     ...(input.testQuality === undefined || input.testQuality === null
       ? []
       : [formatTestQualitySection(input.testQuality), ""]),
