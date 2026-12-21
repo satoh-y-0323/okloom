@@ -435,6 +435,7 @@ export const TRIAL_FAILURE_CASES: readonly TrialFailureCase[] = [
         evaluator: "enforce",
         stopHook: "enforce",
         preToolUseHook: "enforce",
+        testQuality: "observe",
       },
     }),
     gateCommands: {},

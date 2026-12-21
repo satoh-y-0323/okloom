@@ -340,10 +340,11 @@ test("同梱のパック：形が正しく、出典は公式のページの http
     "https://raw.githubusercontent.com/astral-sh/ruff/",
     "https://mypy.readthedocs.io/",
     "https://docs.pytest.org/",
+    "https://pypi.org/project/lizard/",
   ];
   for (const p of packs) {
     assert.ok(p.settings.length + p.notes.length > 0, p.id);
-    for (const entry of [...p.settings, ...p.notes]) {
+    for (const entry of [...p.settings, ...p.notes, ...p.tools, ...p.testDeclarations]) {
       for (const s of entry.sources) {
         assert.ok(
           official.some((prefix) => s.url.startsWith(prefix)),

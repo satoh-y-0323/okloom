@@ -35,6 +35,8 @@ export const packageDir = fileURLToPath(new URL("../..", import.meta.url));
 export const entry = cliEntry;
 export const fakeClaude = fileURLToPath(new URL("./fake-claude.ts", import.meta.url));
 export const fakeGh = fileURLToPath(new URL("./fake-gh.ts", import.meta.url));
+/** 偽の lizard（テストの品質の段の複雑さの道具。#347） */
+export const fakeLizard = fileURLToPath(new URL("./fake-lizard.ts", import.meta.url));
 export const pluginDir = fileURLToPath(new URL("../../../../plugin", import.meta.url));
 /** 偽の claude の trace で、最初の --add-dir の値に置き換わる文字列（testing/fake-claude.ts の ADD_DIR_PLACEHOLDER） */
 export const ADD_DIR_PLACEHOLDER = "{{add-dir}}";
@@ -134,6 +136,27 @@ export const projectConfigs = {
       stopHook: "observe",
       preToolUseHook: "observe",
     },
+  },
+  // テストの品質の硬いルール（#347）。複雑さは偽の lizard で測る。enforce は閾値を超えたらやり直させる
+  "test-quality": {
+    ...config,
+    issueLabels: ["okloom", "example:test-quality"],
+    modes: { testQuality: "enforce" },
+    testQuality: { complexityCommand: [process.execPath, fakeLizard] },
+  },
+  // observe は閾値を超えても止めずに記録する
+  "test-quality-observe": {
+    ...config,
+    issueLabels: ["okloom", "example:test-quality-observe"],
+    modes: { testQuality: "observe" },
+    testQuality: { complexityCommand: [process.execPath, fakeLizard] },
+  },
+  // enforce で道具がなく確かめられない。合格しても人に回す
+  "test-quality-unavailable": {
+    ...config,
+    issueLabels: ["okloom", "example:test-quality-unavailable"],
+    modes: { testQuality: "enforce" },
+    testQuality: { complexityCommand: ["okloom-no-such-complexity-tool"] },
   },
   // ①②③ をすべて off にする。検証の方法は「なし」として残す
   "relaxed-off": {

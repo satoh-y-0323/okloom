@@ -37,6 +37,8 @@ export const CAUSE_GROUPS = [
   "worker",
   /** 検証ゲート ①②（段ごと） */
   "gate",
+  /** テストの品質の硬いルール（#347。①② の後・③ の前） */
+  "testQuality",
   /** 評価役 ③ */
   "evaluator",
   /** 性能の改善の Issue の新旧の比較（#306） */
@@ -126,6 +128,8 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "gate.evidence": "検証ゲート ②：E2E の証拠がない",
   "gate.reproduce":
     "検証ゲート：障害の再現テストを確かめられなかった（ない・ベースでも通る・修正後も落ちる）",
+  "testQuality.failed":
+    "テストの品質の硬いルール：複雑さが閾値を超えた（modes.testQuality が enforce）",
   "evaluator.fail": "評価役 ③：完了条件を満たさないと判定した",
   "evaluator.needs_human": "評価役 ③：Issue のままでは決められない（人が決めるべき）と判定した",
   "evaluator.invalid_verdict": "評価役 ③：判定の形が崩れた",
@@ -283,9 +287,14 @@ export function attemptCause(
     case "evaluator_needs_human":
     case "perf_failed":
     case "staging_failed":
+    case "test_quality_failed":
     case "blocked": {
       const { gate, evaluator } = attempt;
       if (gate !== null && !gate.ok) return at(gateCause(gate, readCommand(loaded, gate.dir)));
+      const quality = attempt.testQuality ?? null;
+      if (attempt.outcome === "test_quality_failed" && quality !== null) {
+        return at(cause("testQuality.failed", quality.reason ?? quality.status));
+      }
       if (evaluator !== null && evaluator.status !== "pass") {
         if (exceeded !== null) return at(cause(`budget.${exceeded}`, evaluator.reason));
         return at(cause(`evaluator.${evaluator.status}`, evaluator.reason));

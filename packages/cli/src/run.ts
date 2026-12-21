@@ -178,6 +178,7 @@ import {
   type RunStatus,
   readRunRecords,
   runsDirOf,
+  type TestQualityAttemptSummary,
   type TraceRecord,
   writeRunRecord,
 } from "./records.ts";
@@ -227,6 +228,14 @@ import {
   summarizeHistory,
   withStructure,
 } from "./strategy.ts";
+import {
+  formatTestQualityFeedback,
+  formatTestQualitySection,
+  runTestQuality,
+  summarizeTestQuality,
+  type TestQualityResult,
+  testQualityAttemptSummary,
+} from "./test-quality.ts";
 import type { Trace } from "./trace.ts";
 import {
   evidenceChangedSince,
@@ -1664,6 +1673,8 @@ export type PassedResult = {
   /** 合格した回で、observe の段が止めなかったもの */
   readonly observed: readonly Observation[];
   readonly workerSummary: string;
+  /** 合格した回のテストの品質の硬いルールの結果（#347）。動かしていなければ（modes.testQuality が off）null */
+  readonly testQuality: TestQualityResult | null;
 };
 
 /**
@@ -2040,8 +2051,16 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
       evidenceChangedSince(workDir, config.e2e.evidence, evidenceBeforeWorker),
       headCommit !== headBeforeWorker,
     );
+    // テストの品質の硬いルールを動かした回は、その後の結末の記録にも要約を残す（#347）
+    let qualitySummary: TestQualityAttemptSummary | null = null;
     const addAttempt: typeof log.addAttempt = (record) =>
-      log.addAttempt({ reports, traces, inspections, ...record });
+      log.addAttempt({
+        reports,
+        traces,
+        inspections,
+        ...(qualitySummary === null ? {} : { testQuality: qualitySummary }),
+        ...record,
+      });
     const worker: AttemptRecord["worker"] = {
       record: recordName,
       outcome: result.ok ? "ok" : result.kind,
@@ -2172,6 +2191,57 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
       }
       failures.push({ attempt, stage: "gate", feedback });
     } else {
+      // テストの品質の硬いルール（decisions.md「#347」）。①② の後・③ の前に、作業役の差分にだけ効かせる
+      const qualityMode = config.modes.testQuality;
+      let quality: TestQualityResult | null = null;
+      if (qualityMode !== "off") {
+        const qualityDir = `test-quality-${attempt}`;
+        const remaining = budget.status().remainingMs;
+        quality = await runTestQuality({
+          worktreeDir: worktree,
+          baseRef: baseCommit,
+          headCommit,
+          projectDir,
+          config:
+            remaining >= config.testQuality.timeoutMs
+              ? config
+              : {
+                  ...config,
+                  testQuality: { ...config.testQuality, timeoutMs: Math.max(1, remaining) },
+                },
+          outDir: join(runDir, qualityDir),
+          env,
+        });
+        qualitySummary = testQualityAttemptSummary(qualityDir, quality);
+        output.stdout(
+          `${attempt} 回目：テストの品質（${qualityMode}）：${summarizeTestQuality(quality)}\n`,
+        );
+        if (qualityMode === "enforce" && quality.status === "failed") {
+          const feedback = formatTestQualityFeedback(quality);
+          addAttempt({
+            attempt,
+            ...timing(),
+            worker,
+            headCommit,
+            gate: gateSummary,
+            evaluator: null,
+            outcome: "test_quality_failed",
+            feedback,
+            observed: observationsOf(gate, null, "enforce"),
+          });
+          failures.push({ attempt, stage: "testQuality", feedback });
+          if (failures.length >= config.maxFailures) {
+            return handOff(
+              `Okloom は作業役に ${failures.length} 回直させましたが、検証に合格しませんでした（上限 ${config.maxFailures} 回）。`,
+            );
+          }
+          continue;
+        }
+      }
+      const qualityObserved: Observation[] =
+        qualityMode === "observe" && quality !== null && quality.status === "failed"
+          ? [{ target: "testQuality", kind: "complexity_exceeded", reason: quality.reason ?? "" }]
+          : [];
       // ③ 評価役。off なら起動しない（decisions.md M2 #59）
       const evaluatorMode = config.modes.evaluator;
       let evaluation: EvaluationResult | null = null;
@@ -2208,6 +2278,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
           baseRef: baseCommit,
           projectDir,
           gate,
+          ...(quality === null ? {} : { testQuality: formatTestQualitySection(quality) }),
           outDir: join(runDir, evaluatorDir),
           env,
           runId,
@@ -2229,7 +2300,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
           costUsd: evaluation.costUsd,
         };
       }
-      const observed = observationsOf(gate, evaluation, evaluatorMode);
+      const observed = [...observationsOf(gate, evaluation, evaluatorMode), ...qualityObserved];
       if (evaluation === null || evaluation.passed || evaluatorMode === "observe") {
         // ④ 性能の改善の Issue なら、新旧の性能を比べる（decisions.md「#306」）
         let perfSummary: PerfAttemptSummary | null = null;
@@ -2506,6 +2577,7 @@ async function runAttempts(context: LoopContext, cleanups: (() => void)[]): Prom
           evaluation,
           observed,
           workerSummary: workerOutput.summary,
+          testQuality: quality,
         });
       }
       const feedback = formatEvaluationFeedback(evaluation);
@@ -2705,6 +2777,8 @@ export function judgePassed(input: {
   readonly observed: readonly Observation[];
   readonly issueLabels: readonly string[];
   readonly issueEdit: { readonly untrusted: readonly string[] } | null;
+  /** テストの品質の硬いルールの結果（#347）。動かしていなければ null か省略 */
+  readonly testQuality?: TestQualityResult | null;
 }): PassedJudgment {
   const summary = input.log.record;
   const { worktree } = summary;
@@ -2744,6 +2818,11 @@ export function judgePassed(input: {
     stagingCleanupFailed:
       summary.staging?.cleanup.status === "failed"
         ? { name: summary.staging.name, commands: summary.staging.cleanup.failedCommands }
+        : null,
+    // enforce のテストの品質を確かめられなかったら人に回す（#347）
+    testQualityUnverified:
+      input.config.modes.testQuality === "enforce" && input.testQuality?.status === "unverified"
+        ? (input.testQuality.reason ?? "確かめられませんでした")
         : null,
     modes: input.config.modes,
     profile: input.config.profile,
@@ -2855,6 +2934,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     perf: log.record.perf ?? null,
     staging: log.record.staging ?? null,
     baseCheck: log.record.baseCheck ?? null,
+    testQuality: context.testQuality,
   });
   writeFileSync(join(runDir, PR_BODY_FILE), body);
 

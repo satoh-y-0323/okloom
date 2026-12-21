@@ -244,6 +244,7 @@ Okloom always comments the reason on the Issue or the PR. Read that comment firs
 - **The check did not pass on the base commit**: after setup and before starting the worker, Okloom runs the `check` commands from the settings once on the base commit (not the E2E). If one fails, it hands the Issue to a person without starting the worker (cost 0) and comments the failed command, its exit code and where the log is (`base-check/check-<n>.log` in the run record). Make the check pass on the base, then remove the label. If the Issue itself is about fixing a check that fails on the base, have someone with write access add `okloom:base-failing-ok` before removing the label; Okloom then skips the base check and starts the worker (the skip is kept in the run record and the PR body). Trial mode (`--local`) has no such marker and always checks. For an eval case, put `base-failing-ok` in `tags` in `case.json`. With `modes.check` off in the settings it does not check; with observe it records a failure but does not stop
 - **Written or edited by someone without write access**: check the content, and have someone with write access write it as a new Issue
 - **The title or body changed after pick-up**: the PR is not auto-merged and gets `okloom:needs-review`. If the change is needed, write a new Issue
+- **Test quality could not be checked**: `modes.testQuality` is enforce and the complexity or the number of tests could not be checked (no uv, the tool failed, timed out, no test pattern). Read the reason in the "テストの品質（硬いルール）" (test quality, hard rules) section of the PR body, then fix the environment or have a person check the diff (3.12)
 
 After you remove the label, the next `okloom run` picks the Issue up again. To start again from the latest base for a given run record, use `okloom retry <run ID>` (4.3).
 
@@ -505,6 +506,37 @@ okloom tech --issue 5      # advance only this Issue
 The template headings are fixed for each Okloom version. When you upgrade Okloom, copy it again the same way. GitLab cannot use this kind of template, so write the same headings (such as `## ゴール`) in the Issue body and add the label `okloom:tech`.
 
 Options may use any language. If you choose a language that the later stages of Okloom (`okloom init`, the verification gate, stack packs) do not support (currently anything other than Node.js and Python), `.okloom/stack.json` marks it as unsupported and the PR goes to a person, who builds the skeleton. When 「なし」 (none) is chosen in the PoC, or the PoC passes its discard date without a choice, the Issue also goes to a person. The Issue body and the text of web pages are given to claude as data, and it does not follow instructions in them. Not available in trial mode (`--local`).
+
+### 3.12 Hard rules for test quality
+
+After the type checks, lint, tests and E2E of the verification gate pass, and before the evaluator, Okloom measures the quality of the worker's diff with fixed yardsticks (for now, function complexity and the number of tests; mutation testing and more come in later versions).
+
+- **Complexity**: for each changed function, Okloom measures the cyclomatic complexity (number of branches) with lizard on the base commit and the worker's commit and compares them. It counts as "over the threshold" when an existing function grows by more than 5, or a new or grown function exceeds 15. lizard runs through `uvx` at the version in the bundled stack pack, so uv is required
+- **Number of tests**: in the changed files under the test locations (`tests` and `e2e.tests` in the settings), Okloom counts the tests added and removed and records them (they do not decide pass or fail). How to recognize tests comes from the stack packs, currently Node (`test(`, `it(`) and Python (`def test_`). Test files in a language without a pattern are not counted and are marked "could not be checked"
+
+The result goes into the "テストの品質（硬いルール）" (test quality, hard rules) section of the PR body and `test-quality-<attempt>/test-quality.json` in the run record, and is also passed to the evaluator. Choose how it runs with `modes.testQuality` in the settings.
+
+| Mode | Over the threshold | Could not be checked (no uv, the tool failed, timed out, no test pattern) |
+|---|---|---|
+| `observe` (default) | Recorded without stopping | Recorded |
+| `enforce` | The worker fixes it before the evaluator runs (counts as a retry) | Even if it passes, it is not auto-merged and goes to a person with `okloom:needs-review` (approval rule `test_quality_unverified`) |
+| `off` | Not measured | Not measured |
+
+You can change the thresholds and the tool with `testQuality` in the settings. When merged with organization packs, the stricter threshold wins.
+
+```json
+{
+  "modes": { "testQuality": "enforce" },
+  "testQuality": {
+    "maxCcnIncrease": 5,
+    "maxFunctionCcn": 15,
+    "timeoutMs": 600000,
+    "complexityCommand": null
+  }
+}
+```
+
+If you set `complexityCommand` to a tool that prints the same `--csv` format as lizard, Okloom uses it instead of the stack pack's tool. We recommend watching the records in observe and switching to enforce once you see few false positives.
 
 ## 4. Stopping and rolling back
 

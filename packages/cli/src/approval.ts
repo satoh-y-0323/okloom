@@ -16,10 +16,10 @@
 import {
   type ApprovalRules,
   type IncidentSeverity,
-  MODE_TARGETS,
   matchesAnyProtectedPattern,
   normalizeRelativePath,
   type ProcessProfile,
+  relaxedModeTargets,
   type VerificationModes,
 } from "./config.ts";
 import { LABEL_NEEDS_REVIEW, LABEL_NO_AUTO_MERGE } from "./forge.ts";
@@ -50,6 +50,11 @@ export const APPROVAL_RULES = [
    * ステージングへのデプロイの段（設定の staging）で、一時環境の片付けが落ちた。規則に関係なく人に回す（#311）
    */
   "staging_cleanup_failed",
+  /**
+   * テストの品質の硬いルール（modes.testQuality が enforce）を、道具がない・動かない・時間切れで確かめられなかった。
+   * 規則に関係なく人に回す（#347）
+   */
+  "test_quality_unverified",
   /** 検証の段か hook のモード（設定の modes）が enforce でない。規則に関係なく人に回す（M2 #59） */
   "verification_relaxed",
   /** プロセスプロファイル（設定の profile）が waterfall。規則に関係なく人に回す（M5 #166） */
@@ -130,6 +135,11 @@ export type ApprovalInput = {
     readonly name: string;
     readonly commands: readonly string[];
   } | null;
+  /**
+   * テストの品質の硬いルールを enforce で確かめられなかったなら、その理由（#347）。確かめた・enforce でないなら null。
+   * 省略時は null
+   */
+  readonly testQualityUnverified?: string | null;
   /** 検証の段と hook のモード（設定の modes） */
   readonly modes: VerificationModes;
   /** プロセスプロファイル（設定の profile） */
@@ -215,7 +225,16 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
       items: [...cleanupFailed.commands],
     });
   }
-  const relaxed = MODE_TARGETS.filter((target) => input.modes[target] !== "enforce");
+  const qualityUnverified = input.testQualityUnverified ?? null;
+  if (qualityUnverified !== null) {
+    hits.push({
+      rule: "test_quality_unverified",
+      detail:
+        "テストの品質の硬いルール（modes.testQuality が enforce）を確かめられなかったので、人に回します",
+      items: [qualityUnverified],
+    });
+  }
+  const relaxed = relaxedModeTargets(input.modes);
   if (relaxed.length > 0) {
     hits.push({
       rule: "verification_relaxed",

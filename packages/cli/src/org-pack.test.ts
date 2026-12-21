@@ -217,6 +217,7 @@ test("安全に関わる項目は、下の層で緩められない", () => {
       budget: { maxCostUsd: 50 },
       maxFailures: 9,
       production: { deny: ["deploy-project"] },
+      testQuality: { maxCcnIncrease: 8, maxFunctionCcn: 12 },
     },
     {
       acme: pack("acme", {
@@ -226,11 +227,13 @@ test("安全に関わる項目は、下の層で緩められない", () => {
         profile: "waterfall",
         budget: { maxCostUsd: 3 },
         production: { deny: ["kubectl apply"] },
+        testQuality: { maxCcnIncrease: 3 },
       }),
       "acme-sales": pack("acme-sales", {
         protectedPaths: ["contracts/", "pricing/"],
         approval: { maxChangedFiles: 20, maxChangedLines: 100, escalateLabels: ["sales"] },
         maxFailures: 2,
+        modes: { testQuality: "enforce" },
       }),
     },
   );
@@ -251,6 +254,10 @@ test("安全に関わる項目は、下の層で緩められない", () => {
   assert.equal(config.budget.maxCostUsd, 3);
   assert.equal(config.maxFailures, 2);
   assert.deepEqual(config.production.deny, ["kubectl apply", "deploy-project"]);
+  // テストの品質の閾値は厳しいほう（小さい値）、モードは強いほう（#347）
+  assert.equal(config.testQuality.maxCcnIncrease, 3);
+  assert.equal(config.testQuality.maxFunctionCcn, 12);
+  assert.equal(config.modes.testQuality, "enforce");
   // 出どころ
   const from = (key: string, value?: unknown) =>
     resolved.origins.find(
