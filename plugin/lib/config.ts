@@ -289,6 +289,13 @@ export type TestQualitySettings = {
    * 道具はスタックパックの kind が mutation の道具を、変わったファイルの拡張子で選ぶ
    */
   readonly mutation: boolean;
+  /**
+   * 同じ形のテスト（定数だけが違う）を、パラメータ化してまとめる候補として示すか。
+   * 見分け方の字句（コメントと定数の書き方）はスタックパックの testDeclarations の shape から拡張子で選ぶ
+   */
+  readonly parameterize: boolean;
+  /** 同じ形のテストが同じファイルにこの数以上並んだら、パラメータ化の候補として示す（2 以上） */
+  readonly minSameShapeTests: number;
 };
 
 /** テストの品質の硬いルールの既定値（lizard の既定の警告 CCN 15 に合わせる。docs/decisions.md「#347」） */
@@ -298,6 +305,8 @@ export const DEFAULT_TEST_QUALITY: TestQualitySettings = {
   maxFunctionCcn: 15,
   complexityCommand: null,
   mutation: true,
+  parameterize: true,
+  minSameShapeTests: 3,
 };
 
 /** PoC の流れの設定（docs/decisions.md「#344」） */
@@ -732,6 +741,8 @@ const TEST_QUALITY_KEYS = [
   "maxFunctionCcn",
   "complexityCommand",
   "mutation",
+  "parameterize",
+  "minSameShapeTests",
 ];
 
 const STAGING_KEYS = [
@@ -1084,12 +1095,25 @@ function testQualityOf(value: unknown, problems: string[]): TestQualitySettings 
     if (typeof value.mutation === "boolean") mutation = value.mutation;
     else problems.push("testQuality.mutation: true か false にしてください");
   }
+  let parameterize = DEFAULT_TEST_QUALITY.parameterize;
+  if (value.parameterize !== undefined) {
+    if (typeof value.parameterize === "boolean") parameterize = value.parameterize;
+    else problems.push("testQuality.parameterize: true か false にしてください");
+  }
+  let minSameShapeTests = DEFAULT_TEST_QUALITY.minSameShapeTests;
+  if (value.minSameShapeTests !== undefined) {
+    const n = value.minSameShapeTests;
+    if (typeof n === "number" && Number.isInteger(n) && n >= 2) minSameShapeTests = n;
+    else problems.push("testQuality.minSameShapeTests: 2 以上の整数にしてください");
+  }
   return {
     timeoutMs: number("timeoutMs"),
     maxCcnIncrease: number("maxCcnIncrease"),
     maxFunctionCcn: number("maxFunctionCcn"),
     complexityCommand,
     mutation,
+    parameterize,
+    minSameShapeTests,
   };
 }
 
@@ -2218,6 +2242,8 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "testQuality.timeoutMs": "override",
   "testQuality.complexityCommand": "override",
   "testQuality.mutation": "override",
+  "testQuality.parameterize": "override",
+  "testQuality.minSameShapeTests": "min",
 };
 
 /** 重ねた値の出どころ。リストの項目は 1 つずつ、ほかは項目ごとに 1 つ */

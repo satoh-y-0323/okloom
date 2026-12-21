@@ -269,6 +269,70 @@ test("ミューテーション：作業役の変異を通るのに何も見つ�
   assert.match(pr.body, /test-quality-mutation\/src\/classify\.js:2 ConditionalExpression/);
 });
 
+test("パラメータ化：作業役が足した同じ形のテストを、近似の候補として実行記録・PR・評価役に示す", () => {
+  const sameShape = [1, 50, 500]
+    .map(
+      (n) =>
+        `test("classify ${n}", () => {\n  const result = classify(${n});\n  assert.equal(result, ${n});\n});\n`,
+    )
+    .join("\n");
+  const s = scenario(
+    "test-quality-parameterize",
+    [
+      issueOf(94, "value を ok にする（パラメータ化）", [
+        "okloom",
+        "example:test-quality-mutation",
+      ]),
+    ],
+    [
+      {
+        ...mutationWorker({ mutants: [], tests: ["tests/classify.test.js"] }),
+        writeFiles: {
+          "src/value.txt": "ok\n",
+          "src/classify.js": code(2),
+          "tests/classify.test.js": sameShape,
+          "okloom-fake-mutation.json": `${JSON.stringify({ mutants: [], tests: [] })}\n`,
+        },
+      },
+      {
+        ...evaluator(true),
+        expect: {
+          agent: "okloom:evaluator",
+          promptIncludes: ["同じ形のテスト 3 個", "近似の候補"],
+        },
+      },
+    ],
+    {},
+    "test-quality-mutation",
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 0, result.detail);
+  assert.match(
+    result.stdout,
+    /1 回目：テストの品質（observe）：.*パラメータ化の候補 1 組・重複したテスト 0 組/,
+    result.detail,
+  );
+  const { runDir, run } = loadRun(result.stdout);
+  const [attempt] = run.attempts;
+  assert.ok(attempt);
+  assert.equal(attempt.outcome, "passed");
+  assert.equal(attempt.testQuality?.sameShapeGroups, 1);
+  assert.equal(attempt.testQuality?.duplicateTests, 0);
+  const saved = JSON.parse(
+    readFileSync(join(runDir, "test-quality-1", TEST_QUALITY_RESULT_FILE), "utf8"),
+  ) as TestQualityResult;
+  assert.equal(saved.parameterize?.status, "measured");
+  assert.deepEqual(
+    saved.parameterize?.groups.map((g) => [g.file, g.tests.map((t) => t.line)]),
+    [["test-quality-mutation/tests/classify.test.js", [1, 6, 11]]],
+  );
+  const [pr] = s.state().pullRequests ?? [];
+  assert.ok(pr, result.detail);
+  assert.match(pr.body, /近似の候補です/);
+  assert.match(pr.body, /同じ形のテスト 3 個（test-quality-mutation\/tests\/classify\.test\.js/);
+  assert.match(pr.body, /classify\.test\.js:6 test\("classify 50", \(\) => \{ — 定数：50, 50/);
+});
+
 test("ミューテーション：enforce で道具が落ちたら確かめられなかったとし、評価役に合格しても test_quality_unverified で人に回す", () => {
   const s = scenario(
     "test-quality-mutation-fails",

@@ -397,6 +397,47 @@ test("当てはめ：使っていないものは入れず、範囲を外れた�
   );
 });
 
+test("テストの宣言の shape（同じ形のテストの見分け方）を読み、閉じ方・正規表現・まとめ方の説明を確かめる（#347）", () => {
+  const declaration = (shape: unknown): Record<string, unknown> =>
+    pack({
+      testDeclarations: [
+        {
+          id: "d1",
+          name: "宣言",
+          extensions: [".ts"],
+          pattern: "test\\(",
+          description: "説明",
+          sources: [source()],
+          ...(shape === undefined ? {} : { shape }),
+        },
+      ],
+    });
+  const shape = {
+    block: "closing-line",
+    comments: ["//[^\\n]*"],
+    literals: ['"[^"]*"', "\\d+"],
+    parameterize: "まとめ方",
+  };
+  assert.deepEqual(parsed(declaration(shape)).testDeclarations[0]?.shape, shape);
+  assert.equal(parsed(declaration(undefined)).testDeclarations[0]?.shape, null);
+  const reject = (value: Record<string, unknown>, pattern: RegExp): void => {
+    const result = parseStackPack(value);
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.match(result.reason, pattern);
+  };
+  reject(declaration({ ...shape, block: "braces" }), /shape\.block:/);
+  reject(declaration({ ...shape, comments: [] }), /shape\.comments:/);
+  reject(
+    declaration({ ...shape, literals: ["("] }),
+    /shape\.literals\[0\]: 正規表現として読めません/,
+  );
+  reject(
+    declaration({ ...shape, literals: ["\\d*"] }),
+    /shape\.literals\[0\]: 空の文字列に当たります/,
+  );
+  reject(declaration({ ...shape, parameterize: "" }), /shape\.parameterize:/);
+});
+
 test("同梱のパック：形が正しく、出典は公式のページの https の URL で、取得日は今日より前", () => {
   const packs = loadPacks();
   assert.deepEqual(
@@ -409,6 +450,7 @@ test("同梱のパック：形が正しく、出典は公式のページの http
     "https://www.typescriptlang.org/",
     "https://devblogs.microsoft.com/typescript/",
     "https://nodejs.org/api/",
+    "https://tc39.es/ecma262/",
     "https://docs.python.org/3/",
     "https://docs.astral.sh/ruff/",
     "https://docs.astral.sh/uv/",
