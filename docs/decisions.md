@@ -2245,6 +2245,16 @@ PR #355 の CI の check（ubuntu-latest, Node 22.24.0。run 50650864332）で�
 
 選ばなかった理由：2 は observe ができず、srt の依存の版が lock されず、実行時にレジストリが要る。3 は hook と検証ゲートのコマンドが外で動き、Okloom の Stop hook の check（作業役が書いたテスト）を閉じ込められない。コンテナ（Docker Desktop は Windows 11 Home に非対応・言語ごとのイメージが要る）と OS の仕組みを直接使う形（bubblewrap は部品で方針は自前・AppContainer はドメインで許せない・Windows Sandbox は Home に非対応）は、調べた段階で外した（出典は Issue #348 の調べの記録）。
 
+## 2026-12-21（#369 テストが作る git のリポジトリで、裏の自動の整理が直後の clone と競合する）
+
+macOS（Apple Git 2.54）で、E2E の準備の `git clone --quiet --bare <seed> <remote>` が `fatal: failed to copy file ... No such file or directory` で落ちた。残った seed のオブジェクトはすべてパックと multi-pack-index にまとまっていて、commit の後に git が裏で動かした自動の整理（auto gc・auto maintenance）が、手元のパスからの clone のファイルの写しと重なったとみられる。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| テストの環境 | `scripts/test-env.ts` で、git の設定 `gc.auto=0` と `maintenance.auto=false` を環境変数（`GIT_CONFIG_COUNT` と `GIT_CONFIG_KEY_<n>`・`GIT_CONFIG_VALUE_<n>`）で渡す。元からある `GIT_CONFIG_COUNT` の分は残して後ろに足し、同じ設定がすでにあれば足さない | 1 か所で、テストのファイルから、ビルドした CLI・偽の gh と偽の claude・それらが動かす git まで受け継がれる。時間で待たず、整理そのものが動かない状態にする（M7 #242）。`maintenance.auto` は commit・fetch・merge などの後の `git maintenance run --auto` を止め、`gc.auto` は `git maintenance` を通らずに `git gc --auto` を呼ぶ道でも整理を止める。元の分を残すのは、作業役の封じた環境（M6 #218 の `sealedEnv`）の push 先の設定を、Okloom 自身を `okloom run` で処理したときに消さないため。`GIT_CONFIG_*` はランナーの内部の環境変数（#337）ではないので消さない |
+| 取らなかった案：テストごとに `git init` の後で `git config` を書く・clone に `--no-local` を付ける | 取らない | 同じ形はテストに 27 ファイルあり、書き足す場所が多く、新しいテストで漏れる |
+| Okloom 本体 | 手元のパスから clone するのは `okloom pack add`・`update`・`okloom compare --pack` の `fetchPack`（`pack.ts`）だけで、`--no-local` を付けて git の転送の仕組みで取る。worktree の作成・fetch・push は git のオブジェクトの読み取りを通すので、整理と重なっても落ちない | パックのリポジトリは利用者のもので、そこでの整理は Okloom が止められない。転送の仕組みはファイルを写さず、取った側にはパックが届く。手元のパスのときだけ少し遅くなるが、パックは小さい。URL のリポジトリには効き目がない |
+
 ## 未決（次に決めること）
 
 - 準備完了でないプロジェクトを `okloom run` で止めるか（M3 #95 で、#96 の通し試験の後に見直すとした。#96 では準備完了にしてから `okloom run` を動かしたので、判断の材料は出なかった）
