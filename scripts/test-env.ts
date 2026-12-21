@@ -11,7 +11,9 @@
  *
  * テストの品質の段（#347）がスタックパックの複雑さの道具（本物の lizard を uvx で取ってくる）を起動しないよう、
  * 決まっていなければ `OKLOOM_COMPLEXITY_COMMAND` を偽の lizard（`packages/cli/src/testing/fake-lizard.ts`）にする。
- * 本物を確かめるテスト（`test-quality.samples.e2e.test.ts`）は、この変数を除いた環境を渡す。
+ * ミューテーションの道具（本物の Stryker を npx で、mutmut を uv で取ってくる）も同じく、決まっていなければ
+ * `OKLOOM_MUTATION_COMMAND` を偽の道具（`packages/cli/src/testing/fake-mutation.ts`）にする。
+ * 本物を確かめるテスト（`test-quality.samples.e2e.test.ts`）は、この 2 つの変数を除いた環境を渡す。
  *
  * テストが同期で起動するコマンドに上限を付ける処理（`scripts/test-timeout.ts`）も、ここから読み込む。
  *
@@ -52,6 +54,16 @@ if (
   process.env.OKLOOM_COMPLEXITY_COMMAND = JSON.stringify([
     process.execPath,
     fileURLToPath(new URL("../packages/cli/src/testing/fake-lizard.ts", import.meta.url)),
+  ]);
+}
+
+if (
+  process.env.OKLOOM_MUTATION_COMMAND === undefined ||
+  process.env.OKLOOM_MUTATION_COMMAND === ""
+) {
+  process.env.OKLOOM_MUTATION_COMMAND = JSON.stringify([
+    process.execPath,
+    fileURLToPath(new URL("../packages/cli/src/testing/fake-mutation.ts", import.meta.url)),
   ]);
 }
 

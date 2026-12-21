@@ -353,6 +353,75 @@
           "retrievedAt": "2026-12-20"
         }
       ]
+    },
+    {
+      "id": "stryker-mutation",
+      "kind": "mutation",
+      "name": "StrykerJS（tap-runner）",
+      "version": "10.1.1",
+      "command": [
+        "npx",
+        "-y",
+        "-p",
+        "@stryker-mutator/core@10.1.1",
+        "-p",
+        "@stryker-mutator/tap-runner@10.1.1",
+        "stryker"
+      ],
+      "extensions": [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
+      "description": "JavaScript・TypeScript のコードに変異を作り、テストが見つけるかを確かめる。node:test のテストは tap-runner で動かす（テストの単位はファイル）。結果は mutation-testing-report-schema の JSON で、変異ごとに通ったテスト（coveredBy）と見つけたテスト（killedBy）が入る。プロジェクトの依存に足さず、npx で版を固定して起動する。設定・作業用の一時ディレクトリ・結果はプロジェクトの外に置く。tsconfigFile にない名前を渡すのは、Stryker の tsconfig の書き換えが Stryker の隣の typescript を読もうとし、npx で起動すると読めずに落ちるため（変異とテストには関わらない）。10.1.1 は core と tap-runner とも 2026-10-23 の公開（公開から 7 日以上たった版。2026-12-18 公開の 10.2.0 は 7 日たっていない）",
+      "sources": [
+        {
+          "url": "https://stryker-mutator.io/docs/stryker-js/configuration/",
+          "title": "StrykerJS：設定（mutate の行の範囲・tempDirName・cleanTempDir・jsonReporter・coverageAnalysis・tsconfigFile）",
+          "retrievedAt": "2026-12-21"
+        },
+        {
+          "url": "https://stryker-mutator.io/docs/stryker-js/tap-runner/",
+          "title": "StrykerJS：tap-runner（node:test の TAP の出力・テストの単位はファイル）",
+          "retrievedAt": "2026-12-21"
+        },
+        {
+          "url": "https://www.npmjs.com/package/@stryker-mutator/core/v/10.1.1",
+          "title": "@stryker-mutator/core 10.1.1（npm）：公開日",
+          "retrievedAt": "2026-12-21"
+        },
+        {
+          "url": "https://www.npmjs.com/package/@stryker-mutator/tap-runner/v/10.1.1",
+          "title": "@stryker-mutator/tap-runner 10.1.1（npm）：公開日",
+          "retrievedAt": "2026-12-21"
+        }
+      ],
+      "mutation": {
+        "arguments": ["run", "{configFile}"],
+        "configFile": {
+          "name": "stryker.config.json",
+          "content": {
+            "testRunner": "tap",
+            "plugins": ["@stryker-mutator/tap-runner"],
+            "coverageAnalysis": "perTest",
+            "mutate": ["{mutate}"],
+            "reporters": ["json"],
+            "jsonReporter": {
+              "fileName": "{reportFile}"
+            },
+            "tempDirName": "{tempDir}",
+            "cleanTempDir": "always",
+            "tsconfigFile": "okloom-no-tsconfig.json"
+          }
+        },
+        "mutateRange": "{path}:{start}-{end}",
+        "report": {
+          "format": "mutation-testing-report-schema",
+          "path": "{reportFile}"
+        },
+        "capabilities": {
+          "killers": true,
+          "testUnit": "file"
+        },
+        "outputs": [],
+        "projectSettings": "テストのファイルの場所などは、プロジェクトの Stryker の設定ではなく tap-runner の既定（tap.testFiles）で決まる。既定で足りないときは、Okloom の設定で道具を差し替えずに「未確認」として記録する"
+      }
     }
   ],
   "testDeclarations": [

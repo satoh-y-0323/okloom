@@ -243,6 +243,11 @@ export type TestQualitySettings = {
    * null ならスタックパックの道具を、変わったファイルの拡張子で選ぶ
    */
   readonly complexityCommand: readonly string[] | null;
+  /**
+   * ミューテーションテスト（作業役が足した行に変異を作り、作業役のテストが見つけるかを確かめる）を動かすか。
+   * 道具はスタックパックの kind が mutation の道具を、変わったファイルの拡張子で選ぶ
+   */
+  readonly mutation: boolean;
 };
 
 /** テストの品質の硬いルールの既定値（lizard の既定の警告 CCN 15 に合わせる。docs/decisions.md「#347」） */
@@ -251,6 +256,7 @@ export const DEFAULT_TEST_QUALITY: TestQualitySettings = {
   maxCcnIncrease: 5,
   maxFunctionCcn: 15,
   complexityCommand: null,
+  mutation: true,
 };
 
 /** PoC の流れの設定（docs/decisions.md「#344」） */
@@ -676,7 +682,13 @@ const KNOWN_KEYS = [
 ];
 
 const POC_KEYS = ["adrDir"];
-const TEST_QUALITY_KEYS = ["timeoutMs", "maxCcnIncrease", "maxFunctionCcn", "complexityCommand"];
+const TEST_QUALITY_KEYS = [
+  "timeoutMs",
+  "maxCcnIncrease",
+  "maxFunctionCcn",
+  "complexityCommand",
+  "mutation",
+];
 
 const STAGING_KEYS = [
   "credentials",
@@ -1021,11 +1033,17 @@ function testQualityOf(value: unknown, problems: string[]): TestQualitySettings 
     });
     complexityCommand = list.length === 0 ? null : list;
   }
+  let mutation = DEFAULT_TEST_QUALITY.mutation;
+  if (value.mutation !== undefined) {
+    if (typeof value.mutation === "boolean") mutation = value.mutation;
+    else problems.push("testQuality.mutation: true か false にしてください");
+  }
   return {
     timeoutMs: number("timeoutMs"),
     maxCcnIncrease: number("maxCcnIncrease"),
     maxFunctionCcn: number("maxFunctionCcn"),
     complexityCommand,
+    mutation,
   };
 }
 
@@ -2086,6 +2104,7 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "testQuality.maxFunctionCcn": "min",
   "testQuality.timeoutMs": "override",
   "testQuality.complexityCommand": "override",
+  "testQuality.mutation": "override",
 };
 
 /** 重ねた値の出どころ。リストの項目は 1 つずつ、ほかは項目ごとに 1 つ */
@@ -3221,7 +3240,7 @@ export function isBaselineCommand(command: string): boolean {
 /**
  * プロジェクトのコマンド（setup・check・E2E など）に見せない、ランナーの内部の環境変数（docs/decisions.md「#337」）。
  * hook が作業役・評価役を見分ける OKLOOM_ の変数、差分テストの報告の置き場所、Claude Code が作業役と hook に渡す
- * プロジェクトのディレクトリ、テストの品質の段の道具の差し替え（OKLOOM_COMPLEXITY_COMMAND。#347）。プロジェクトのテストが
+ * プロジェクトのディレクトリ、テストの品質の段の道具の差し替え（OKLOOM_COMPLEXITY_COMMAND・OKLOOM_MUTATION_COMMAND。#347）。プロジェクトのテストが
  * Okloom を動かす（Okloom 自身など）とき、受け継いだこれらで振る舞いが変わらないようにする
  */
 export const RUNNER_ENV_NAMES: readonly string[] = [
@@ -3236,6 +3255,7 @@ export const RUNNER_ENV_NAMES: readonly string[] = [
   BASELINE_REPORT_ENV,
   "CLAUDE_PROJECT_DIR",
   "OKLOOM_COMPLEXITY_COMMAND",
+  "OKLOOM_MUTATION_COMMAND",
 ];
 
 /** env から RUNNER_ENV_NAMES の変数を除いた写し */

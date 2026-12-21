@@ -176,6 +176,81 @@ test("パックの形：違うところを場所つきで断る", () => {
   reject(python, /PEP 440 の範囲として読めません/);
 });
 
+test("ミューテーションの道具の形：起動と結果の読み方・できること（capabilities）を読み、違うものは場所つきで断る（#347）", () => {
+  const mutationTool = (
+    patch: Record<string, unknown> = {},
+    spec: Record<string, unknown> = {},
+  ) => ({
+    tools: [
+      {
+        id: "m1",
+        kind: "mutation",
+        name: "道具",
+        version: "1.2.3",
+        command: ["tool@1.2.3"],
+        extensions: [".ts"],
+        description: "説明",
+        sources: [source()],
+        mutation: {
+          arguments: ["run", "{configFile}"],
+          configFile: { name: "tool.json", content: { mutate: ["{mutate}"] } },
+          mutateRange: "{path}:{start}-{end}",
+          report: { format: "mutation-testing-report-schema", path: "{reportFile}" },
+          capabilities: { killers: true, testUnit: "file" },
+          outputs: [],
+          projectSettings: "プロジェクトの設定の置き場所",
+          ...spec,
+        },
+        ...patch,
+      },
+    ],
+  });
+  const tool = parsed(pack(mutationTool())).tools[0];
+  assert.equal(tool?.kind, "mutation");
+  assert.deepEqual(tool?.mutation?.capabilities, { killers: true, testUnit: "file" });
+  assert.equal(tool?.mutation?.configFile?.name, "tool.json");
+  // 範囲を絞れない道具・設定のファイルのない道具
+  const plain = parsed(
+    pack(mutationTool({}, { configFile: null, mutateRange: null, arguments: undefined })),
+  );
+  assert.equal(plain.tools[0]?.mutation?.mutateRange, null);
+  assert.deepEqual(plain.tools[0]?.mutation?.arguments, []);
+
+  const reject = (value: Record<string, unknown>, pattern: RegExp): void => {
+    const result = parseStackPack(value);
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.match(result.reason, pattern);
+  };
+  reject(pack(mutationTool({}, { report: { format: "xml", path: "x" } })), /report\.format:/);
+  reject(
+    pack(mutationTool({}, { capabilities: { killers: "yes", testUnit: "file" } })),
+    /capabilities\.killers:/,
+  );
+  reject(
+    pack(mutationTool({}, { capabilities: { killers: true, testUnit: "suite" } })),
+    /capabilities\.testUnit:/,
+  );
+  reject(pack(mutationTool({}, { mutateRange: "{path}" })), /mutateRange: \{start\} がありません/);
+  reject(
+    pack(mutationTool({}, { outputs: ["../out"] })),
+    /outputs\[0\]: プロジェクトのディレクトリの中の相対パスではありません/,
+  );
+  reject(
+    pack(mutationTool({}, { configFile: { name: "a/b.json", content: {} } })),
+    /configFile\.name:/,
+  );
+  reject(pack(mutationTool({}, { projectSettings: "" })), /projectSettings:/);
+  reject(
+    pack(mutationTool({ mutation: undefined })),
+    /tools\[0\]\.mutation: オブジェクトではありません/,
+  );
+  // 複雑さの道具は mutation を持てない
+  reject(
+    pack(mutationTool({ kind: "complexity" })),
+    /tools\[0\]\.mutation: kind が mutation の道具だけが持てます/,
+  );
+});
+
 test("日付：YYYY-MM-DD だけを UTC の 0 時として読み、古さを日数で数える", () => {
   assert.equal(parseDate("2026-12-11")?.toISOString(), "2026-12-11T00:00:00.000Z");
   assert.equal(parseDate("2026-13-01"), null);
@@ -341,6 +416,10 @@ test("同梱のパック：形が正しく、出典は公式のページの http
     "https://mypy.readthedocs.io/",
     "https://docs.pytest.org/",
     "https://pypi.org/project/lizard/",
+    "https://stryker-mutator.io/docs/",
+    "https://www.npmjs.com/package/@stryker-mutator/",
+    "https://mutmut.readthedocs.io/",
+    "https://pypi.org/project/mutmut/",
     "https://docs.npmjs.com/cli/",
   ];
   for (const p of packs) {

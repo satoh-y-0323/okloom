@@ -384,12 +384,14 @@ function execute(
     const child = spawn(invocation.file, [...invocation.prefix, ...args], {
       cwd: options.cwd,
       // クラウドの認証情報を渡さない。claude 自身がクラウドの Claude で動くなら、その分だけ残す（M7 #233）
-      // テストの品質の段の道具の差し替え（OKLOOM_COMPLEXITY_COMMAND。ランナーだけが読む）も渡さない（#347）
+      // テストの品質の段の道具の差し替え（OKLOOM_COMPLEXITY_COMMAND・OKLOOM_MUTATION_COMMAND。ランナーだけが読む）も
+      // 渡さない（#347）
       env: (() => {
-        const { OKLOOM_COMPLEXITY_COMMAND: _, ...rest } = withoutCloudCredentials(
-          options.env ?? process.env,
-          { forClaude: true },
-        );
+        const {
+          OKLOOM_COMPLEXITY_COMMAND: _complexity,
+          OKLOOM_MUTATION_COMMAND: _mutation,
+          ...rest
+        } = withoutCloudCredentials(options.env ?? process.env, { forClaude: true });
         return rest;
       })(),
       stdio: ["pipe", "pipe", "pipe"],

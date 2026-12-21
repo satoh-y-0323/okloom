@@ -183,6 +183,42 @@
           "retrievedAt": "2026-12-20"
         }
       ]
+    },
+    {
+      "id": "mutmut-mutation",
+      "kind": "mutation",
+      "name": "mutmut",
+      "version": "3.10.0",
+      "command": ["uv", "run", "--with", "mutmut==3.10.0", "mutmut"],
+      "extensions": [".py"],
+      "description": "Python のコードに変異を作り、pytest のテストが見つけるかを確かめる。テストがプロジェクトの依存を読むので、uvx ではなく uv run でプロジェクトの環境に版を固定して足す。変異の範囲を行で絞れないので全体に作り、結果を作業役が足した行で絞る。3.10.0 は変異ごとに見つけたテストを残さない（record_all_killers は公開された版にまだない）ので、何も見つけないテストは見分けられない。3.10.0 は 2026-12-02 の公開（公開から 7 日以上たった版）",
+      "sources": [
+        {
+          "url": "https://mutmut.readthedocs.io/en/latest/",
+          "title": "mutmut：設定（pyproject.toml の [tool.mutmut]・also_copy・source_paths）と結果の置き場所（mutants/）",
+          "retrievedAt": "2026-12-21"
+        },
+        {
+          "url": "https://pypi.org/project/mutmut/3.10.0/",
+          "title": "mutmut 3.10.0（PyPI）：公開日",
+          "retrievedAt": "2026-12-21"
+        }
+      ],
+      "mutation": {
+        "arguments": ["run"],
+        "configFile": null,
+        "mutateRange": null,
+        "report": {
+          "format": "mutmut-3",
+          "path": "mutants"
+        },
+        "capabilities": {
+          "killers": false,
+          "testUnit": "test"
+        },
+        "outputs": ["mutants"],
+        "projectSettings": "プロジェクトの pyproject.toml の [tool.mutmut]（テストが読むデータのファイルを写す also_copy、変異を作る場所の source_paths など）"
+      }
     }
   ],
   "testDeclarations": [

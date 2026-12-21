@@ -78,10 +78,50 @@ export type Note = {
 
 /**
  * テストの品質の硬いルール（docs/decisions.md「#347」）で使う道具の種類。complexity：関数ごとの循環的複雑度（CCN）と
- * 引数の数を測る
+ * 引数の数を測る。mutation：コードを少しずつ変えた変異を作り、テストが見つけるかを確かめる（ミューテーションテスト）
  */
-export const QUALITY_TOOL_KINDS = ["complexity"] as const;
+export const QUALITY_TOOL_KINDS = ["complexity", "mutation"] as const;
 export type QualityToolKind = (typeof QUALITY_TOOL_KINDS)[number];
+
+/**
+ * ミューテーションの道具の結果の形（Okloom が読み方を持つもの）。
+ * mutation-testing-report-schema：Stryker などが出す、言語をまたいで使われる JSON（変異ごとの状態・通ったテスト・
+ * 見つけたテスト）。mutmut-3：mutmut 3 が置き場所に残す、ファイルごとの `.meta`（JSON）
+ */
+export const MUTATION_REPORT_FORMATS = ["mutation-testing-report-schema", "mutmut-3"] as const;
+export type MutationReportFormat = (typeof MUTATION_REPORT_FORMATS)[number];
+
+/** テストの単位。file：テストのファイルごと、test：テスト 1 つごと */
+export const MUTATION_TEST_UNITS = ["file", "test"] as const;
+export type MutationTestUnit = (typeof MUTATION_TEST_UNITS)[number];
+
+/**
+ * ミューテーションの道具の起動と結果の読み方（kind が mutation の道具だけが持つ）。言語と道具ごとの知識はここ（データ）に
+ * 置き、コードは置き換えの印と結果の形だけを知る（docs/decisions.md「#347」）。
+ *
+ * 文字列の中の置き換えの印：`{configFile}`（configFile を書いたファイルの絶対パス）・`{reportFile}`（結果を書かせる
+ * ファイルの絶対パス）・`{tempDir}`（道具の作業用の一時ディレクトリの絶対パス）。configFile の中で、値がちょうど
+ * `{mutate}` の配列の要素は、作業役が足した行の範囲（mutateRange の形）の並びに置き換える
+ */
+export type MutationToolSpec = {
+  /** command の後ろに足す引数 */
+  readonly arguments: readonly string[];
+  /** 一時ディレクトリに書く道具の設定（JSON）。書かなければ null */
+  readonly configFile: { readonly name: string; readonly content: JsonValue } | null;
+  /**
+   * 変異を作る範囲の書き方（`{path}`・`{start}`・`{end}` を置き換える。path はプロジェクトのディレクトリからの相対）。
+   * null なら範囲を絞れない道具で、全体に変異を作り、結果を作業役が足した行で絞る
+   */
+  readonly mutateRange: string | null;
+  /** 結果の形と置き場所（プロジェクトのディレクトリからの相対か `{reportFile}`） */
+  readonly report: { readonly format: MutationReportFormat; readonly path: string };
+  /** 道具ができること。killers：変異ごとに見つけたテストを出すか。testUnit：テストの単位 */
+  readonly capabilities: { readonly killers: boolean; readonly testUnit: MutationTestUnit };
+  /** 道具がプロジェクトのディレクトリに書くもの（プロジェクトのディレクトリからの相対）。動かした後に消す */
+  readonly outputs: readonly string[];
+  /** プロジェクトごとの道具の設定をどこに書くか（道具が落ちたときに、足りないものとして示す） */
+  readonly projectSettings: string;
+};
 
 /**
  * テストの品質を測る道具 1 つ。command は版を固定した起動のしかた（シェルを通さない引数の並び。Okloom が出力の形と
@@ -97,6 +137,8 @@ export type QualityTool = {
   readonly extensions: readonly string[];
   readonly description: string;
   readonly sources: readonly Source[];
+  /** kind が mutation の道具だけが持つ。complexity なら null */
+  readonly mutation: MutationToolSpec | null;
 };
 
 /**
@@ -197,6 +239,13 @@ function textList(value: unknown, path: string): string[] {
   if (!Array.isArray(value) || value.length === 0) {
     fail(path, "空でない配列ではありません");
   }
+  return value.map((entry, i) => text(entry, `${path}[${i}]`));
+}
+
+/** 空でもよい文字列の配列（書かなければ空） */
+function optionalTextList(value: unknown, path: string): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) fail(path, "配列ではありません");
   return value.map((entry, i) => text(entry, `${path}[${i}]`));
 }
 
@@ -378,6 +427,9 @@ function readTool(value: unknown, path: string): QualityTool {
     fail(`${path}.command`, `版（${version}）を固定した起動のしかたではありません`);
   }
   const extensions = readExtensions(value.extensions, `${path}.extensions`);
+  if (kind !== "mutation" && value.mutation !== undefined) {
+    fail(`${path}.mutation`, "kind が mutation の道具だけが持てます");
+  }
   return {
     id: text(value.id, `${path}.id`),
     kind,
@@ -387,6 +439,65 @@ function readTool(value: unknown, path: string): QualityTool {
     extensions,
     description: text(value.description, `${path}.description`),
     sources: readSources(value.sources, `${path}.sources`),
+    mutation: kind === "mutation" ? readMutationSpec(value.mutation, `${path}.mutation`) : null,
+  };
+}
+
+function readMutationSpec(value: unknown, path: string): MutationToolSpec {
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const args = optionalTextList(value.arguments, `${path}.arguments`);
+  let configFile: MutationToolSpec["configFile"] = null;
+  if (value.configFile !== undefined && value.configFile !== null) {
+    const file = value.configFile;
+    if (!isObject(file)) fail(`${path}.configFile`, "オブジェクトではありません");
+    const name = text(file.name, `${path}.configFile.name`);
+    if (!/^[A-Za-z0-9._-]+$/.test(name)) {
+      fail(`${path}.configFile.name`, `ディレクトリを含まないファイル名ではありません（${name}）`);
+    }
+    if (!isObject(file.content)) fail(`${path}.configFile.content`, "オブジェクトではありません");
+    configFile = { name, content: file.content as JsonValue };
+  }
+  let mutateRange: string | null = null;
+  if (value.mutateRange !== undefined && value.mutateRange !== null) {
+    mutateRange = text(value.mutateRange, `${path}.mutateRange`);
+    for (const mark of ["{path}", "{start}", "{end}"]) {
+      if (!mutateRange.includes(mark))
+        fail(`${path}.mutateRange`, `${mark} がありません（${mutateRange}）`);
+    }
+  }
+  if (!isObject(value.report)) fail(`${path}.report`, "オブジェクトではありません");
+  const format = value.report.format as MutationReportFormat;
+  if (!MUTATION_REPORT_FORMATS.includes(format)) {
+    fail(`${path}.report.format`, `${MUTATION_REPORT_FORMATS.join("・")} のどれかではありません`);
+  }
+  if (!isObject(value.capabilities)) fail(`${path}.capabilities`, "オブジェクトではありません");
+  if (typeof value.capabilities.killers !== "boolean") {
+    fail(`${path}.capabilities.killers`, "true か false ではありません");
+  }
+  const testUnit = value.capabilities.testUnit as MutationTestUnit;
+  if (!MUTATION_TEST_UNITS.includes(testUnit)) {
+    fail(
+      `${path}.capabilities.testUnit`,
+      `${MUTATION_TEST_UNITS.join("・")} のどれかではありません`,
+    );
+  }
+  const outputs = optionalTextList(value.outputs, `${path}.outputs`);
+  for (const [i, output] of outputs.entries()) {
+    if (output.startsWith("/") || /^[A-Za-z]:/.test(output) || output.split("/").includes("..")) {
+      fail(
+        `${path}.outputs[${i}]`,
+        `プロジェクトのディレクトリの中の相対パスではありません（${output}）`,
+      );
+    }
+  }
+  return {
+    arguments: args,
+    configFile,
+    mutateRange,
+    report: { format, path: text(value.report.path, `${path}.report.path`) },
+    capabilities: { killers: value.capabilities.killers, testUnit },
+    outputs,
+    projectSettings: text(value.projectSettings, `${path}.projectSettings`),
   };
 }
 
