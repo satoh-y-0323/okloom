@@ -14,6 +14,7 @@ import { checkNodeVersion } from "./node-version.ts";
 import { packCommand } from "./pack.ts";
 import { perfEntry } from "./perf-propose.ts";
 import { pocEntry } from "./poc-run.ts";
+import { pruneEntry } from "./prune.ts";
 import { readyCommand } from "./ready.ts";
 import { rulesEntry } from "./rules.ts";
 import { retryCommand, runCommand } from "./run.ts";
@@ -51,6 +52,7 @@ const HELP = `使い方: okloom <コマンド>
   impossible     採点で解けなかった事例を .okloom/IMPOSSIBLE.md に記録し、解けるようになったら示す
   rules          自然言語のルールを、チェック・hook とスキルに振り分けた案を PR にする（rules check で動かす）
   misses         見落とし（リバート・人の修正）から、2 件以上の PR で起きて反証に耐えたルールの案を PR にする
+  prune          指示（ルール・スキル・エージェントの定義）を 1 つずつ外した版を採点で比べ、効かない指示を削る案を PR にする
   perf propose   プロファイラーをベースのブランチで動かし、性能の改善案を okloom:perf の Issue にする
   tech           技術選定の依頼の前提を集め、技術の候補を 2〜3 案出して PoC の Issue にする。PoC で選んだ構成を .okloom/stack.json の PR にする
   poc            PoC の Issue の案ごとの試作を並べて作り、証拠を比べて Issue に書く。人が選んだ案を ADR の PR にし、試作を片付ける
@@ -149,6 +151,9 @@ export function run(
   }
   if (first === "misses") {
     return missesEntry(args.slice(1), output);
+  }
+  if (first === "prune") {
+    return pruneEntry(args.slice(1), output);
   }
   if (first === "perf") {
     return perfEntry(args.slice(1), output);

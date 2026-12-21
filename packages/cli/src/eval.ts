@@ -68,6 +68,12 @@ import { writeProcessMark } from "./liveness.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { overlayPack } from "./pack.ts";
 import {
+  applyRemovals,
+  candidateProblems,
+  coversPath,
+  type InstructionCandidate,
+} from "./prune-candidates.ts";
+import {
   REASON_CHECK_NOTE,
   type ReasonCheck,
   type ReasonTally,
@@ -208,6 +214,11 @@ export type EvalRunResult = {
    * 試行の、テストの追加数と複雑さの増減。動かしていなければ null。合否には使わない
    */
   readonly testQuality?: EvalTestQuality | null;
+  /**
+   * `--remove` で外すよう渡された指示の候補のうち、この実行の事例のベースで見つかって外したものの ID（#350 で版 3 の
+   * まま足した項目。`--remove` を渡さなかった採点と、足す前の結果にはない）
+   */
+  readonly removedInstructions?: readonly string[];
 };
 
 /** 1 回の実行の、テストの追加数と複雑さの増減（#347） */
@@ -509,6 +520,9 @@ result.md（表）を書き、実行ごとの記録を runs/<実行 ID>/ に置�
                     設定が重ねる組織パックを、ディレクトリ（パックの写し。source.json を含む）のものに差し替えて
                     解かせる（none ならそのパックを外す）。事例のベースのコミットの上に、差し替えたパックと設定の
                     固定を置いたコミットを作る。okloom compare --pack が使う（M7 #237）
+  --remove <file>   ファイル（JSON。okloom prune が書く指示の候補の一覧）の指示を、事例のベースのコミットから外して
+                    解かせる。事例のベースの上に、見つかった候補（同じパスの同じ見出しの節・同じ文の項目・ファイル・
+                    スキル）を外したコミットを作る。okloom prune が使う（#350）
   --keep-worktrees  終わった実行の worktree とブランチを残す（既定: 差分を記録に残して片付ける）
   --out <dir>       result.json と result.md の写しを置くディレクトリ
   --json            表の代わりに result.json の中身を標準出力に出す
@@ -593,6 +607,69 @@ function applyPackOverride(
     worktree,
   );
   return git(["rev-parse", "HEAD"], worktree);
+}
+
+/** 指示の候補を外したファイルを読む（`--remove`。#350）。候補が当たる、作業ツリーの Markdown のファイル */
+function instructionFilesIn(
+  worktree: string,
+  candidates: readonly InstructionCandidate[],
+): Map<string, string> {
+  const files = new Map<string, string>();
+  const listed = git(["ls-files", "-z"], worktree)
+    .split("\0")
+    .filter((path) => path !== "" && candidates.some((c) => coversPath(c, path)));
+  for (const path of listed) {
+    const file = join(worktree, ...path.split("/"));
+    if (existsSync(file)) files.set(path, readFileSync(file, "utf8"));
+  }
+  return files;
+}
+
+/** 指示の候補を外して（`--remove`。#350）コミットし、そのコミット ID と外せた候補の ID を返す */
+function applyInstructionRemovals(
+  candidates: readonly InstructionCandidate[],
+  evalCase: EvalCase,
+  worktree: string,
+): { readonly base: string; readonly applied: readonly string[] } {
+  const { changes, applied } = applyRemovals(instructionFilesIn(worktree, candidates), candidates);
+  for (const [path, content] of changes) {
+    const file = join(worktree, ...path.split("/"));
+    if (content === null) rmSync(file, { force: true });
+    else writeFileSync(file, content);
+  }
+  if (changes.size > 0) git(["add", "--all", "--force", "--", ...changes.keys()], worktree);
+  git(
+    [
+      "-c",
+      "user.name=Okloom",
+      "-c",
+      "user.email=okloom@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "commit",
+      "--quiet",
+      "--no-verify",
+      "--allow-empty",
+      "-m",
+      `okloom eval: 事例 ${evalCase.id} から指示を外す（${applied.length === 0 ? "見つからない" : applied.join("、")}）`,
+    ],
+    worktree,
+  );
+  return { base: git(["rev-parse", "HEAD"], worktree), applied };
+}
+
+/** `--remove` のファイルを読む（#350）。形が違えば例外 */
+export function readRemovalFile(file: string): InstructionCandidate[] {
+  const value: unknown = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  const list = (value as { candidates?: unknown } | null)?.candidates;
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new EvalCommandError(`${file} に candidates（1 つ以上の指示の候補）がありません`);
+  }
+  const problems = list.flatMap((c, i) => candidateProblems(c, `candidates[${i}]`));
+  if (problems.length > 0) {
+    throw new EvalCommandError(`${file} の候補の形が違います: ${problems.join("、")}`);
+  }
+  return list as InstructionCandidate[];
 }
 
 /** 採点のときだけ置いたファイル。restore で元に戻す */
@@ -1217,6 +1294,8 @@ export type PackOverride = { readonly name: string; readonly dir: string | null 
 
 type EvalContext = {
   readonly packOverride: PackOverride | undefined;
+  /** 事例のベースから外す指示の候補（`--remove`。#350） */
+  readonly removals: readonly InstructionCandidate[] | undefined;
   readonly evalId: string;
   readonly repoRoot: string;
   readonly projectDir: string;
@@ -1342,6 +1421,18 @@ async function runCase(
       return aborted(
         `組織パック ${context.packOverride.name} を差し替えられません: ${messageOf(error)}`,
       );
+    }
+  }
+  // 指示の候補を外す（okloom prune。#350）。前準備とパックの差し替えの上に、外したコミットを作って、そこから解かせる
+  let removedInstructions: readonly string[] | undefined;
+  if (context.removals !== undefined) {
+    try {
+      const removed = applyInstructionRemovals(context.removals, evalCase, worktree);
+      base = removed.base;
+      removedInstructions = removed.applied;
+      resolvedConfig = readResolvedConfigAtRef({ repoDir: worktree, ref: base, projectDir });
+    } catch (error) {
+      return aborted(`指示を外せません: ${messageOf(error)}`);
     }
   }
   const config: OkloomConfig = resolvedConfig.config;
@@ -1548,6 +1639,7 @@ async function runCase(
     strategy: record.strategy,
     effortChoice,
     testQuality: evalTestQualityOf(record.attempts),
+    ...(removedInstructions === undefined ? {} : { removedInstructions }),
   };
   output.stdout(
     `事例 ${evalCase.id}（${round} 回目${effortChoice === "selector" ? "" : `、effort ${effortChoice}`}）: ${result.matched ? "合った" : "合わなかった"}（結末 ${outcome}、期待 ${evalCase.expect}）\n`,
@@ -1571,6 +1663,7 @@ function gitRaw(args: readonly string[], cwd: string): string {
 
 type EvalOptions = {
   readonly packOverride: PackOverride | undefined;
+  readonly removals: readonly InstructionCandidate[] | undefined;
   readonly project: string | undefined;
   readonly cases: readonly string[];
   readonly repeat: number;
@@ -1623,6 +1716,7 @@ async function execute(
   );
   const context: EvalContext = {
     packOverride: options.packOverride,
+    removals: options.removals,
     evalId,
     repoRoot,
     projectDir,
@@ -1684,6 +1778,7 @@ export async function evalCommand(
     repeat?: string;
     effort?: string[];
     pack?: string;
+    remove?: string;
     "keep-worktrees"?: boolean;
     out?: string;
     json?: boolean;
@@ -1698,6 +1793,7 @@ export async function evalCommand(
         repeat: { type: "string" },
         effort: { type: "string", multiple: true },
         pack: { type: "string" },
+        remove: { type: "string" },
         "keep-worktrees": { type: "boolean" },
         out: { type: "string" },
         json: { type: "boolean" },
@@ -1744,9 +1840,12 @@ export async function evalCommand(
     packOverride = { name, dir: dir === "none" ? null : resolve(cwd, dir) };
   }
   try {
+    const removals =
+      values.remove === undefined ? undefined : readRemovalFile(resolve(cwd, values.remove));
     return await execute(
       {
         packOverride,
+        removals,
         project: values.project,
         cases: values.case ?? [],
         repeat,
