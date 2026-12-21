@@ -85,6 +85,7 @@ const evaluation: EvaluationResult = {
     concerns: [],
     baselineChanges: [],
     e2eTestChanges: [],
+    testLinks: [],
     summary: "すべて満たしている",
   },
   problems: [],
