@@ -258,13 +258,20 @@ export type Fetched =
     }
   | { readonly ok: false; readonly reason: string };
 
-/** パックのリポジトリの ref のコミットを一時的な場所に取り出して読み、中身を確かめる */
+/**
+ * パックのリポジトリの ref のコミットを一時的な場所に取り出して読み、中身を確かめる。
+ *
+ * 手元のパスのリポジトリも `--no-local` で git の転送の仕組みを通して取る（Issue #369）。手元のパスからの clone は
+ * 既定ではオブジェクトのファイルを写すので、そのリポジトリで git が裏で動かした自動の整理（auto gc・auto maintenance）が
+ * ばらばらのオブジェクトをパックにまとめて元のファイルを消すと、`fatal: failed to copy file` で落ちる。転送の仕組みは
+ * オブジェクトを git のオブジェクトの読み取りで集めるので、整理と重なっても落ちない。URL のリポジトリには効き目がない
+ */
 export function fetchPack(source: string, ref: string, git: GitRun = gitText): Fetched {
   const scratch = mkdtempSync(join(tmpdir(), "okloom-pack-"));
   try {
     const clone = join(scratch, "pack.git");
     try {
-      git(["clone", "--quiet", "--bare", "--", source, clone], scratch);
+      git(["clone", "--quiet", "--bare", "--no-local", "--", source, clone], scratch);
     } catch (error) {
       return {
         ok: false,

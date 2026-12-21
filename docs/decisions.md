@@ -2195,6 +2195,16 @@ PR #355 の CI の check（ubuntu-latest, Node 22.24.0。run 50650864332）で�
 | ファイルの分け方 | 役割ごとに 2 つのファイルに分ける：`parallel.e2e.test.ts`（同時に進めてよい 3 件を同時に進め、E2E を 1 つずつ動かし、1 件ずつ統合する本筋。1 件）・`parallel-limits.e2e.test.ts`（同時に進める数を絞る場面：1 件が人に回ってもほかは統合まで進む・上限を設定で変える・waterfall なら 1 件だけを single で進める。2 件）。共通の準備は `testing/parallel-e2e-fixture.ts` に移し、ファイルごとに別の一時ディレクトリで作る（`testing/merge-e2e-fixture.ts` と同じ形）。3 つともルートの設定の保護されたパスに入れる。テストの中身は変えない | 手元の Windows で全テストを並べて動かすと、分ける前のファイルの合計は 162〜176 秒で、Node 22 ではファイル全体にかかる 180 秒の上限（#356）の 9 割を超えた。上限を延ばさずに重さを分ける（#356 と同じ直し方）。1 件目は 1 件だけで混んだときに約 100 秒かかり、これ以上は分けられない。残りの 2 件を合わせると約 70 秒。3 つに分けると、3 件目だけのファイルが 23 秒になり、起動の分だけ負荷が増えるわりに得がない |
 | かかった時間 | 手元の Windows（Node 26）で、単独で交互に 2 回ずつ測ると、変更前 44.4・44.0 秒、上限を直した後 44.0・43.7 秒（テストごとに約 24・12・7.5 秒）。全体の `npm run e2e` で並べて動かすと、変更前 164 秒（94・47・23 秒）、上限を直した後 162 秒（95・44・23 秒）。main の CI の Node 22（Ubuntu）では変更前の合計 43.8 秒。分けた後の時間は、この Issue の PR の本文に載せる。処理は変えていないので、テストごとの時間は変わらない | Issue の完了条件 |
 
+## 2026-12-21（#369 テストが作る git のリポジトリで、裏の自動の整理が直後の clone と競合する）
+
+macOS（Apple Git 2.54）で、E2E の準備の `git clone --quiet --bare <seed> <remote>` が `fatal: failed to copy file ... No such file or directory` で落ちた。残った seed のオブジェクトはすべてパックと multi-pack-index にまとまっていて、commit の後に git が裏で動かした自動の整理（auto gc・auto maintenance）が、手元のパスからの clone のファイルの写しと重なったとみられる。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| テストの環境 | `scripts/test-env.ts` で、git の設定 `gc.auto=0` と `maintenance.auto=false` を環境変数（`GIT_CONFIG_COUNT` と `GIT_CONFIG_KEY_<n>`・`GIT_CONFIG_VALUE_<n>`）で渡す。元からある `GIT_CONFIG_COUNT` の分は残して後ろに足し、同じ設定がすでにあれば足さない | 1 か所で、テストのファイルから、ビルドした CLI・偽の gh と偽の claude・それらが動かす git まで受け継がれる。時間で待たず、整理そのものが動かない状態にする（M7 #242）。`maintenance.auto` は commit・fetch・merge などの後の `git maintenance run --auto` を止め、`gc.auto` は `git maintenance` を通らずに `git gc --auto` を呼ぶ道でも整理を止める。元の分を残すのは、作業役の封じた環境（M6 #218 の `sealedEnv`）の push 先の設定を、Okloom 自身を `okloom run` で処理したときに消さないため。`GIT_CONFIG_*` はランナーの内部の環境変数（#337）ではないので消さない |
+| 取らなかった案：テストごとに `git init` の後で `git config` を書く・clone に `--no-local` を付ける | 取らない | 同じ形はテストに 27 ファイルあり、書き足す場所が多く、新しいテストで漏れる |
+| Okloom 本体 | 手元のパスから clone するのは `okloom pack add`・`update`・`okloom compare --pack` の `fetchPack`（`pack.ts`）だけで、`--no-local` を付けて git の転送の仕組みで取る。worktree の作成・fetch・push は git のオブジェクトの読み取りを通すので、整理と重なっても落ちない | パックのリポジトリは利用者のもので、そこでの整理は Okloom が止められない。転送の仕組みはファイルを写さず、取った側にはパックが届く。手元のパスのときだけ少し遅くなるが、パックは小さい。URL のリポジトリには効き目がない |
+
 ## 未決（次に決めること）
 
 - 準備完了でないプロジェクトを `okloom run` で止めるか（M3 #95 で、#96 の通し試験の後に見直すとした。#96 では準備完了にしてから `okloom run` を動かしたので、判断の材料は出なかった）
