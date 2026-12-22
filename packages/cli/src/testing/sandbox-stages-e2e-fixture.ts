@@ -44,25 +44,34 @@ export type Probe = {
   readonly connected: boolean | null;
   /** 道具の置き場所の環境変数（段の道具だけ） */
   readonly caches: readonly (string | null)[];
+  /** コマンドに渡ってはいけない認証情報（SECRET_ENV）のうち、見えた環境変数の名前 */
+  readonly secrets: readonly string[];
+};
+
+/** コマンドに渡ってはいけない認証情報：調査キットの情報源のもの（設定の credentials に書く）・クラウド・GitHub */
+export const SECRET_ENV = {
+  LOG_TOKEN: "log-token-value",
+  AWS_SECRET_ACCESS_KEY: "aws-secret-value",
+  GH_TOKEN: "gh-token-value",
 };
 
 const tools = join(workDir, "tools");
 mkdirSync(tools, { recursive: true });
-const probeFile = join(tools, "probe.mjs");
+export const probeFile = join(tools, "probe.mjs");
 writeFileSync(
   probeFile,
   `import { spawnSync } from "node:child_process";
 import { appendFileSync, writeFileSync } from "node:fs";
-export function probe(stage, caches = []) {
+export function probe(stage, caches = [], connect = true) {
   const inside = process.env.SANDBOX_RUNTIME === "1";
   let wrote = null;
   let connected = null;
   if (inside) {
     try { writeFileSync(${JSON.stringify(outsideFile)}, "x"); wrote = true; } catch { wrote = false; }
-    connected = spawnSync("curl", ["-sS", "-f", "-o", "/dev/null", "--max-time", "60", "https://example.com/"]).status === 0;
+    if (connect) connected = spawnSync("curl", ["-sS", "-f", "-o", "/dev/null", "--max-time", "60", "https://example.com/"]).status === 0;
   }
   const head = spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
-  appendFileSync(process.env.PROBE_LOG, JSON.stringify({ stage, inside, head, cwd: process.cwd(), wrote, connected, caches }) + "\\n");
+  appendFileSync(process.env.PROBE_LOG, JSON.stringify({ stage, inside, head, cwd: process.cwd(), wrote, connected, caches, secrets: ${JSON.stringify(Object.keys(SECRET_ENV))}.filter((name) => process.env[name] !== undefined) }) + "\\n");
   return { inside, wrote, connected };
 }
 `,
@@ -96,6 +105,15 @@ const value = readFileSync("src/value.txt", "utf8").trim() === "ok" ? 1 : 100;
 writeFileSync(process.env.OKLOOM_PERF_RESULT, JSON.stringify({ steps: value }));
 `;
 
+/** 記録（PROBE_LOG のファイル）を読む */
+export const readProbes = (log: string): Probe[] =>
+  existsSync(log)
+    ? readFileSync(log, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as Probe)
+    : [];
+
 /** check と perf に記録を足し、サンドボックスを enforce にしたプロジェクト */
 export function project(name: string, sandbox: Record<string, unknown> = {}, check = CHECK) {
   const config = {
@@ -126,14 +144,7 @@ export function project(name: string, sandbox: Record<string, unknown> = {}, che
       PROBE_MODULE: pathToFileURL(probeFile).href,
     });
   };
-  const probes = (): Probe[] =>
-    existsSync(log)
-      ? readFileSync(log, "utf8")
-          .split("\n")
-          .filter(Boolean)
-          .map((line) => JSON.parse(line) as Probe)
-      : [];
-  return { f, run, probes };
+  return { f, run, probes: () => readProbes(log) };
 }
 
 /** コードも足す作業役（複雑さとミューテーションの道具が動く） */

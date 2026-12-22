@@ -61,8 +61,8 @@ export const APPROVAL_RULES = [
    */
   "sandbox_outside",
   /**
-   * サンドボックス（modes.sandbox が enforce）で使おうとした srt の版が、Okloom の確かめた版と違うか読み取れない。効いたか
-   * どうかに関係なく、規則に関係なく人に回す（#382）
+   * サンドボックス（modes.sandbox が enforce）で使おうとした srt の版が、Okloom の確かめた版と違うか読み取れない（効いたかは
+   * 問わない。#382）か、サンドボックスの中で現在の動作を記録し直す間に接続を止めた（#383）。規則に関係なく人に回す
    */
   "sandbox_unverified",
   /** 検証の段か hook のモード（設定の modes）が enforce でない。規則に関係なく人に回す（M2 #59） */
@@ -290,7 +290,7 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
     hits.push({
       rule: "sandbox_unverified",
       detail:
-        "サンドボックス（modes.sandbox が enforce）で使おうとした sandbox-runtime が、Okloom の確かめた版だと言えないので、人に回します（守りが効いていたかを確かめていない）",
+        "サンドボックスの版か、サンドボックスの中で記録し直した現在の動作が正しいかを確かめられなかったので、人に回します",
       items: [...sandboxUnverified],
     });
   }

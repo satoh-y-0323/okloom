@@ -187,6 +187,7 @@ test("enforce のサンドボックスの中で落ちたら、ベースが壊れ
       wrap: async (line) => ({ command: line, finish: () => {} }),
     }),
     outside: () => {},
+    unrouted: () => {},
     record: () => ({
       mode,
       status: "active",

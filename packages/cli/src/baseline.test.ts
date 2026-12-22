@@ -479,6 +479,7 @@ describe("CLI を動かして記録し、照らし合わせる", () => {
 
     // 違った入力だけを記録し直す。ほかの入力・設定はそのまま（M3 #103）
     const rerecorded = await rerecordCases(file, ["mode-lower"], dir, {
+      env: process.env,
       commit: "1".repeat(40),
       now: new Date("2026-12-12T00:00:00.000Z"),
     });
@@ -497,10 +498,13 @@ describe("CLI を動かして記録し、照らし合わせる", () => {
     assert.ok(again.ok && again.value.every((v) => v.status === "same"));
 
     // 記録にない入力・まだ記録していない入力・回によって結果が違う入力は、記録し直さない
-    const unknown = await rerecordCases(file, ["nope"], dir, { commit: "x" });
+    const unknown = await rerecordCases(file, ["nope"], dir, { commit: "x", env: process.env });
     assert.ok(!unknown.ok && /nope: 記録にない入力/.test(unknown.reason));
     const blank = { ...file, cases: [{ ...(file.cases[0] as Case), expected: null }] };
-    const unrecorded = await rerecordCases(blank, [file.cases[0]?.id ?? ""], dir, { commit: "x" });
+    const unrecorded = await rerecordCases(blank, [file.cases[0]?.id ?? ""], dir, {
+      commit: "x",
+      env: process.env,
+    });
     assert.ok(!unrecorded.ok && /まだ記録していない/.test(unrecorded.reason));
     const random = recorded.value.excluded[0]?.case;
     assert.ok(random !== undefined);
@@ -508,7 +512,10 @@ describe("CLI を動かして記録し、照らし合わせる", () => {
       ...file,
       cases: [...file.cases, { ...random, expected: file.cases[0]?.expected ?? null }],
     };
-    const unstable = await rerecordCases(withRandom, ["random"], dir, { commit: "x" });
+    const unstable = await rerecordCases(withRandom, ["random"], dir, {
+      commit: "x",
+      env: process.env,
+    });
     assert.ok(!unstable.ok && /random: 2 回動かして結果が 2 通り/.test(unstable.reason));
     const notRecorded = await verifyBaseline(blank, dir);
     assert.ok(notRecorded.ok);
