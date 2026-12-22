@@ -160,6 +160,7 @@ function gate(
   extra: Partial<Pick<Gate.GateOptions, "timeoutMs" | "outDir" | "outputEncoding">> = {},
 ) {
   return runGate({
+    sandbox: null,
     worktreeDir: repo,
     baseRef: base,
     projectDir: "app",
@@ -466,6 +467,7 @@ test("設定のコマンドにデスクトップの配布物の公開があれ�
 test("コマンドに渡す環境から、クラウドの認証情報を除き、設定ファイルの置き場所をない場所に向ける（M7 #233）", async () => {
   const { repo, base } = worked("cloud-env", "cloud-env");
   const result = await runGate({
+    sandbox: null,
     worktreeDir: repo,
     baseRef: base,
     projectDir: "app",
@@ -685,6 +687,7 @@ test("E2E のテストの置き場所（e2e.tests）：allow なら保護され�
   const head = commit(repo, "仕様を変え、E2E のテストを直す");
   const run = (extra: Partial<Gate.GateOptions>) =>
     runGate({
+      sandbox: null,
       worktreeDir: repo,
       baseRef: base,
       projectDir: "app",
@@ -760,6 +763,7 @@ test("スマホの E2E は、この機械で動かせる OS のコマンドだ�
     e2e: { evidence: ["evidence/"], platforms },
   });
   const result = await runGate({
+    sandbox: null,
     worktreeDir: repo,
     baseRef: base,
     projectDir: "app",
@@ -790,6 +794,7 @@ test("スマホの E2E で、この機械で動かせる OS が 1 つもなけ�
     },
   });
   const result = await runGate({
+    sandbox: null,
     worktreeDir: repo,
     baseRef: base,
     projectDir: "app",
@@ -814,6 +819,7 @@ test("スマホの E2E の OS ごとのコマンドも、本番に触れるも�
     },
   });
   const result = await runGate({
+    sandbox: null,
     worktreeDir: repo,
     baseRef: base,
     projectDir: "app",

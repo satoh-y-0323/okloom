@@ -357,7 +357,7 @@ export type PerfExecute = (
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
   logPath: string,
-  sandbox?: CommandWrapper | null,
+  sandbox: CommandWrapper | null,
 ) => Promise<CommandExit>;
 
 /**
@@ -388,9 +388,9 @@ export async function measurePerf(input: {
   readonly outputEncoding?: string | null;
   /**
    * コマンドを包むサンドボックス（docs/decisions.md「#372」）。比べ方が偏らないよう、新旧の両方を同じように包む。
-   * 包む準備と後片付けは wallMs に入れない（中での起動の時間は入る）。省略時は包まない
+   * 包む準備と後片付けは wallMs に入れない（中での起動の時間は入る）。null なら包まない
    */
-  readonly sandbox?: Readonly<Record<PerfSide, CommandWrapper | null>>;
+  readonly sandbox: Readonly<Record<PerfSide, CommandWrapper | null>> | null;
   /** 時計（ミリ秒）。テストで差し替える */
   readonly now?: () => number;
 }): Promise<PerfMeasurement> {

@@ -736,6 +736,16 @@ export function sandboxOutsideItems(record: SandboxRecord | null | undefined): s
     .map((c) => `${c.stage}: ${c.command}（${c.reason ?? "理由の記録なし"}）`);
 }
 
+/**
+ * 止めた書き込みの違反の文か。macOS の記録（`名前(PID) deny(1) <操作> <対象>`）には、書き込みでも接続でもない操作
+ * （sysctl-read・mach-lookup など。止めても道具はふつう動く）も入るので、操作の名前で見分ける。Linux の見張りは書き込みと接続だけを残す
+ */
+export function isDeniedWrite(line: string): boolean {
+  const mac = /\bdeny\(\d+\)\s+(\S+)/.exec(line);
+  if (mac !== null) return mac[1]?.startsWith("file-write") === true;
+  return !/network/i.test(line);
+}
+
 /** 止めた接続の違反の文から、接続先を取り出す（ファイルの違反なら null） */
 export function deniedHost(line: string): string | null {
   if (!/network/i.test(line)) return null;
@@ -773,7 +783,7 @@ export function formatSandboxSection(record: SandboxRecord): string {
     }
     const denied = record.commands.flatMap((c) => c.denied);
     const hosts = [...new Set(denied.map(deniedHost).filter((h): h is string => h !== null))];
-    const files = denied.filter((line) => deniedHost(line) === null).length;
+    const files = denied.filter(isDeniedWrite).length;
     const verb = record.mode === "observe" ? "止めるはずだった" : "止めた";
     lines.push(
       `- ${verb}接続先：${hosts.length === 0 ? "なし" : hosts.map((h) => `\`${h}\``).join("、")}。${verb}書き込み ${files} 件（パスは実行記録の run.json の sandbox）`,

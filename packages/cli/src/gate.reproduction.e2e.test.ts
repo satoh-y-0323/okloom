@@ -110,6 +110,7 @@ let outCount = 0;
 function gate(repo: string, base: string, reproduction = true) {
   outCount += 1;
   return runGate({
+    sandbox: null,
     worktreeDir: repo,
     baseRef: base,
     projectDir: "app",

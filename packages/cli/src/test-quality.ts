@@ -432,8 +432,8 @@ export type TestQualityOptions = {
   readonly env?: NodeJS.ProcessEnv;
   /** 同梱のスタックパック。省略時は packages/cli/packs から読む */
   readonly packs?: readonly StackPack[];
-  /** 複雑さとミューテーションの道具を包むサンドボックス（docs/decisions.md「#372」）。省略時は包まない */
-  readonly sandbox?: SandboxSession | null;
+  /** 複雑さとミューテーションの道具を包むサンドボックス（docs/decisions.md「#372」）。null なら包まない */
+  readonly sandbox: SandboxSession | null;
 };
 
 /**
@@ -849,6 +849,7 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
     deadline,
     logDir: join(outDir, "logs"),
     deny: config.production.deny,
+    sandbox: options.sandbox,
   });
   return finish(tests, complexity, gitError, mutation, parameterize, links);
 }

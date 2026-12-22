@@ -197,9 +197,10 @@ export type GateOptions = {
    */
   readonly config?: OkloomConfig;
   /**
-   * setup・check・e2e のコマンドを包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。省略時は包まない
+   * setup・check・e2e のコマンドを包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。null なら包まない。
+   * 渡し忘れを型で見つけるため、省略できない（docs/decisions.md「#372」）
    */
-  readonly sandbox?: SandboxSession | null;
+  readonly sandbox: SandboxSession | null;
 };
 
 /** 再現テスト 1 つ（作業役の差分で、テストの置き場所の中で足した・書き換えたファイル） */

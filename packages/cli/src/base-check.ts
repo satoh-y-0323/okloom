@@ -19,7 +19,7 @@ import { type Forge, ForgeError, LABEL_BASE_FAILING_OK, LABEL_NEEDS_HUMAN } from
 import { executeCommand } from "./gate.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { productionCommandsIn } from "./production-commands.ts";
-import { deniedHost, type SandboxSession } from "./sandbox.ts";
+import { deniedHost, isDeniedWrite, type SandboxSession } from "./sandbox.ts";
 import { TRUSTED_PERMISSIONS, userNameCheck } from "./trust.ts";
 
 /** ベースの check のログを置く、実行記録の置き場所の中のディレクトリ */
@@ -137,8 +137,8 @@ export async function runBaseCheck(options: {
   readonly skippedBy: string | null;
   readonly timeoutMs: number;
   readonly log: (text: string) => void;
-  /** check を包むサンドボックス（docs/decisions.md「#372」）。検証ゲートの check と同じ許可で動かす。省略時は包まない */
-  readonly sandbox?: SandboxSession | null;
+  /** check を包むサンドボックス（docs/decisions.md「#372」）。検証ゲートの check と同じ許可で動かす。null なら包まない */
+  readonly sandbox: SandboxSession | null;
 }): Promise<BaseCheckOutcome> {
   const { config, workDir, runDir, env, timeoutMs } = options;
   const mode = config.modes.check;
@@ -241,7 +241,7 @@ function sandboxedFailure(
   const hosts = denied.map(deniedHost).filter((host): host is string => host !== null);
   return {
     deniedHosts: [...new Set(hosts)],
-    deniedWrites: denied.length - hosts.length,
+    deniedWrites: denied.filter(isDeniedWrite).length,
   };
 }
 

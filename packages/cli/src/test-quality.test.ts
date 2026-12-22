@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type OkloomConfig, validateConfig } from "./config.ts";
+import type { SandboxSession } from "./sandbox.ts";
 import { loadPacks, qualityToolsFor } from "./stack-pack.ts";
 import {
   compareComplexity,
@@ -87,6 +88,7 @@ async function measure(
 ): Promise<TestQualityResult> {
   const { repo, baseRef, headCommit } = repoWith(name, base, head);
   return runTestQuality({
+    sandbox: null,
     worktreeDir: repo,
     baseRef,
     headCommit,
@@ -338,4 +340,45 @@ test("OKLOOM_COMPLEXITY_COMMAND はパックの道具の起動のしかただけ
   assert.equal(result.complexity.tools[0]?.origin, "env");
   // .mjs は同梱のパックの lizard の対象の拡張子ではないので、差し替えても測らない
   assert.deepEqual(result.complexity.unmeasured, ["src/b.mjs"]);
+});
+
+test("複雑さとミューテーションの道具のどちらにも、サンドボックスを、道具のレジストリを添えて渡す（#372）", async () => {
+  const { repo, baseRef, headCommit } = repoWith(
+    "sandbox-both",
+    { "src/a.js": SIMPLE, "src/a.test.js": 'test("a", () => {});\n' },
+    { "src/a.js": `${SIMPLE}${BRANCHY(1)}`, "src/a.test.js": 'test("b", () => {});\n' },
+  );
+  const wrapped: string[] = [];
+  const asked = new Map<string, readonly string[]>();
+  const session: SandboxSession = {
+    status: "active",
+    wrapper: (stage, _cwd, extra) => {
+      asked.set(stage, extra?.hosts ?? []);
+      return {
+        inside: false,
+        wrap: async (command) => {
+          wrapped.push(stage);
+          return { command, finish: () => {} };
+        },
+      };
+    },
+    outside: () => {},
+    record: () => assert.fail("記録は使わない"),
+    close: async () => {},
+  };
+  // 複雑さもスタックパックの道具で動かす（偽の道具への差し替えは scripts/test-env.ts）
+  const config = configOf({ testQuality: {} });
+  await runTestQuality({
+    worktreeDir: repo,
+    baseRef,
+    headCommit,
+    projectDir: ".",
+    config,
+    outDir: join(dir, "sandbox-both-out"),
+    env: process.env,
+    sandbox: session,
+  });
+  assert.deepEqual([...new Set(wrapped)], ["complexity", "mutation"]);
+  assert.deepEqual(asked.get("complexity"), ["pypi.org", "files.pythonhosted.org"]);
+  assert.deepEqual(asked.get("mutation"), ["registry.npmjs.org"]);
 });

@@ -502,18 +502,18 @@ export type AutoMergeOptions = {
   readonly by?: string | null | undefined;
   /**
    * 回し直す ①② を包むサンドボックス（この実行のセッション。docs/decisions.md「#372」）と、セッションを開いたときの設定。
-   * 最新のベースの設定が違えば、古い設定で動かさずに人に回す。省略時は包まない
+   * 最新のベースの設定が違えば、古い設定で動かさずに人に回す。null なら包まない
    */
-  readonly sandbox?: {
+  readonly sandbox: {
     readonly session: SandboxSession;
     readonly mode: Mode;
     readonly settings: SandboxSettings;
-  };
+  } | null;
 };
 
 /** 最新のベースのサンドボックスの設定が、セッションを開いたときと違うか。どちらも off なら許可の違いは効かない */
 function sandboxSettingsChanged(options: AutoMergeOptions, base: string): boolean {
-  if (options.sandbox === undefined) return false;
+  if (options.sandbox === null) return false;
   const { mode, settings } = options.sandbox;
   try {
     const latest = readConfigAtRef({

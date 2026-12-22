@@ -553,8 +553,8 @@ export type MutationOptions = {
   readonly logDir: string;
   /** 設定の production.deny */
   readonly deny: readonly string[];
-  /** 道具を包むサンドボックス（docs/decisions.md「#372」）。省略時は包まない */
-  readonly sandbox?: SandboxSession | null;
+  /** 道具を包むサンドボックス（docs/decisions.md「#372」）。null なら包まない */
+  readonly sandbox: SandboxSession | null;
 };
 
 /** 作業役の差分にミューテーションテストを当てる */

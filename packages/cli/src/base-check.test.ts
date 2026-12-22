@@ -36,6 +36,7 @@ const run = (fields: Record<string, unknown>, skippedBy: string | null = null) =
   return {
     runDir,
     outcome: runBaseCheck({
+      sandbox: null,
       config: configOf(fields),
       workDir: dir,
       runDir,

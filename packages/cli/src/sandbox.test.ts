@@ -9,6 +9,7 @@ import {
   claudeHosts,
   deniedHost,
   formatSandboxSection,
+  isDeniedWrite,
   openSandbox,
   probeFailureReason,
   quoteArgv,
@@ -163,6 +164,15 @@ test("PR の本文の節：止めた接続先と書き込みの数を書き、�
   };
   assert.equal(deniedHost(record.commands[0]?.denied[1] ?? ""), "example.com:443");
   assert.equal(deniedHost(record.commands[0]?.denied[0] ?? ""), null);
+  // macOS の記録は、書き込みと接続のほかの操作も残すので、書き込みに数えない（#372）
+  const mac = [
+    "node(12) deny(1) file-write-create /Users/someone/x",
+    "node(12) deny(1) sysctl-read kern.iossupportversion",
+    "uv(13) deny(1) mach-lookup com.apple.SystemConfiguration.configd",
+    "uv(13) deny(1) network-outbound",
+  ];
+  assert.deepEqual(mac.map(isDeniedWrite), [true, false, false, false]);
+  assert.deepEqual(mac.map(deniedHost), [null, null, null, null]);
   const section = formatSandboxSection(record);
   assert.match(section, /許した接続先（作業役）：`api\.anthropic\.com`/);
   assert.match(section, /許した接続先（check）：なし/);

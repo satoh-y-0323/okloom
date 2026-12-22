@@ -36,8 +36,8 @@ export type ToolRunOptions = {
   readonly logPath: string;
   /** 道具が終わった後に、残ったプロセスを探して止めるディレクトリ。渡さなければ探さない */
   readonly cleanupDirs?: readonly string[];
-  /** 道具を包むサンドボックス。省略時は包まない */
-  readonly sandbox?: CommandWrapper | null;
+  /** 道具を包むサンドボックス。null なら包まない */
+  readonly sandbox: CommandWrapper | null;
   /** 道具を取ってきて置く場所を決める環境変数の名前（スタックパックの tools の sandbox.cacheEnv）。包むときだけ使う */
   readonly cacheEnv?: readonly string[];
 };

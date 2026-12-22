@@ -34,7 +34,7 @@ import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "./config.ts";
-import { openSandbox } from "./sandbox.ts";
+import { deniedHost, openSandbox } from "./sandbox.ts";
 import { loadPacks } from "./stack-pack.ts";
 import { runTestQuality, type TestQualityOptions } from "./test-quality.ts";
 
@@ -58,9 +58,15 @@ function git(args: readonly string[], cwd: string): string {
   return result.stdout;
 }
 
-/** 段を動かす。OKLOOM_TEST_QUALITY_SANDBOX=1 なら、道具をサンドボックスで包み、包まれたことと止めたものがないことを確かめる */
-async function measureQuality(options: TestQualityOptions) {
-  if (process.env.OKLOOM_TEST_QUALITY_SANDBOX !== "1") return runTestQuality(options);
+/**
+ * 段を動かす。OKLOOM_TEST_QUALITY_SANDBOX=1 なら、道具をサンドボックスで包み、道具ごとに包まれたことと、許した
+ * 接続先のほかにつなごうとしないことを確かめる（macOS の記録には、止めても道具が動く操作（sysctl-read など）も入るので、
+ * 接続先だけを見る）
+ */
+async function measureQuality(options: Omit<TestQualityOptions, "sandbox">) {
+  if (process.env.OKLOOM_TEST_QUALITY_SANDBOX !== "1") {
+    return runTestQuality({ ...options, sandbox: null });
+  }
   const sandbox = await openSandbox({
     mode: "enforce",
     settings: options.config.sandbox,
@@ -75,11 +81,17 @@ async function measureQuality(options: TestQualityOptions) {
     const result = await runTestQuality({ ...options, sandbox });
     const { commands } = sandbox.record();
     const detail = JSON.stringify({ commands, result }, null, 2);
-    const measured = result.complexity.tools.length + result.mutation.tools.length;
-    assert.ok(measured === 0 || commands.length > 0, detail);
+    for (const stage of ["complexity", "mutation"] as const) {
+      const wrapped = commands.some((c) => c.stage === stage);
+      assert.equal(wrapped, result[stage].tools.length > 0, `${stage}: ${detail}`);
+    }
     for (const command of commands) {
       assert.equal(command.status, "sandboxed", detail);
-      assert.deepEqual(command.denied, [], detail);
+      assert.deepEqual(
+        command.denied.map(deniedHost).filter((host) => host !== null),
+        [],
+        detail,
+      );
     }
     return result;
   } finally {

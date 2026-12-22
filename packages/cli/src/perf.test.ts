@@ -193,6 +193,7 @@ test("measurePerf：新旧の worktree で交互に動かし、結果のファ�
     // 偽の時計：呼ばれるたびに 7 ミリ秒進む
     let clock = 0;
     const measured = await measurePerf({
+      sandbox: null,
       settings: { ...settings, runs: 4 },
       dirs: { old: "OLD", new: "NEW" },
       outDir,
@@ -281,6 +282,7 @@ test("measurePerf：コマンドが落ちる・結果のファイルを書かな
   const outDir = mkdtempSync(join(tmpdir(), "okloom-perf-"));
   try {
     const failed = await measurePerf({
+      sandbox: null,
       settings,
       dirs: { old: "OLD", new: "NEW" },
       outDir,
@@ -300,6 +302,7 @@ test("measurePerf：コマンドが落ちる・結果のファイルを書かな
       logFile: "new-1-1.log",
     });
     const missing = await measurePerf({
+      sandbox: null,
       settings,
       dirs: { old: "OLD", new: "NEW" },
       outDir,
@@ -315,6 +318,7 @@ test("measurePerf：コマンドが落ちる・結果のファイルを書かな
       /結果のファイル（環境変数 OKLOOM_PERF_RESULT）を書きませんでした/,
     );
     const noMetric = await measurePerf({
+      sandbox: null,
       settings,
       dirs: { old: "OLD", new: "NEW" },
       outDir,
@@ -373,6 +377,7 @@ async function measureWithEncoding(outputEncoding?: string | null): Promise<stri
     writeFileSync(join(dir, "enc.mjs"), ENCODING_SCRIPT);
     const outDir = join(dir, "out");
     const measured = await measurePerf({
+      sandbox: null,
       settings: {
         ...settings,
         commands: ["node enc.mjs"],
