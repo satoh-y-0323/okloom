@@ -20,6 +20,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import type { TeamDashboard } from "./dashboard.ts";
 import { LABEL_NEEDS_HUMAN } from "./forge.ts";
 import type { Metrics } from "./metrics.ts";
 import { readRunRecords, runsDirOf } from "./records.ts";
@@ -271,6 +272,29 @@ test("お試しモード：okloom metrics が手元の PR を判断待ち・取�
     table.detail,
   );
   assert.equal(table.stderr, "", table.detail);
+
+  // ダッシュボード（#349）も gh を呼ばずに手元の置き場所を読む。URL は手元のパスなので出さない
+  const dashboard = runCli(["dashboard"], {
+    cwd: join(repo, "app"),
+    env: { ...baseEnv, OKLOOM_HOME: home, OKLOOM_GH: join(workDir, "no-gh-here") },
+  });
+  assert.equal(dashboard.status, 0, dashboard.detail);
+  assert.equal(dashboard.stderr, "", dashboard.detail);
+  const pageDir = join(repo, ".git", "okloom", "dashboard");
+  const data = readFileSync(join(pageDir, "team.json"), "utf8");
+  const team = JSON.parse(data) as TeamDashboard;
+  assert.equal(team.waiting.complete, true, dashboard.detail);
+  assert.ok(
+    team.waiting.items.some((w) => w.name === "手元 #1" && w.url === null),
+    dashboard.detail,
+  );
+  assert.deepEqual(
+    team.people.map((p) => p.login),
+    ["local"],
+  );
+  for (const text of [data, readFileSync(join(pageDir, "team.html"), "utf8")]) {
+    assert.doesNotMatch(text, /file:|okloom-local-e2e-/);
+  }
 
   // #1 を取り込んでから戻し、#2 はブランチを消して捨てる
   const head1 = git(["rev-parse", prBranch(1)], repo);
