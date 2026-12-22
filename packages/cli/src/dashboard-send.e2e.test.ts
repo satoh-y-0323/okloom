@@ -137,7 +137,7 @@ test("緊急停止の間は okloom run の終わりに送らず、再開した�
       worker("ok"),
       evaluator(true),
     ],
-    { viewer: "alice" },
+    { viewer: "alice", permissions: { alice: "write" } },
   );
   git(["config", KEY, to.url], user);
   // 前のテストの行があってもなくても同じになるように、先に承認して参照を作っておく
@@ -179,14 +179,24 @@ test("緊急停止の間は okloom run の終わりに送らず、再開した�
     resumed.detail,
   );
 
-  // 人が手で動かす okloom dashboard send は、止まっていても送る
-  assert.equal(s.cli("stop", "--local").status, 0);
+  // GitHub の合図（権限のある人が付けたラベル okloom:stop）でも送らない。送る行が残っているように、参照を消しておく
   const [ref = ""] = refs(to.dir);
   git(["update-ref", "-d", ref], to.dir);
+  const stop = s.cli("stop", "--reason", "GitHub で止める");
+  assert.equal(stop.status, 0, stop.detail);
+  const byLabel = s.run("--no-merge");
+  assert.equal(byLabel.status, STOP_EXIT_CODE, byLabel.detail);
+  assert.match(
+    byLabel.stderr,
+    /緊急停止中なので、組織のダッシュボードに行を送りません.*\/issues\/\d+・止めた人 alice/,
+    byLabel.detail,
+  );
+  assert.deepEqual(refs(to.dir), [], byLabel.detail);
+
+  // 人が手で動かす okloom dashboard send は、止まっていても送る
   const manual = s.cli("dashboard", "send");
   assert.equal(manual.status, 0, manual.detail);
   assert.equal(sent().length, before.length + 2, manual.detail);
-  assert.equal(s.cli("resume", "--local").status, 0);
 });
 
 test("作業役と評価役の中では、送ることも承認することもできない", () => {
