@@ -462,7 +462,7 @@ If the repository's permissions or rulesets refuse to create `refs/okloom/`, Okl
 
 Okloom cannot tell whether a run on another machine is still alive, so it never removes a stopped run's marker by itself. Check the holder in the waiting message or the `okloom clean` output, and remove the marker once that run has stopped (4.3, 4.4).
 
-Run records (5.2) and the audit log (5.4) stay in each machine's clone as before. The cost and time limits (3.5) are per Issue, and one Issue runs on only one machine, so nothing is counted twice. To tell whose run it is, `launchedBy` in `run.json` and the start of each run in the audit log record who started it (the login of the person logged in to gh or glab, and the host name of the machine). The host name stays in the local records only and is never written to public places such as PR bodies, comments or the markers on origin. `okloom metrics --launched-by <login>` and `okloom audit show --launched-by <login>` narrow to the runs that person started. The team page from `okloom dashboard` shows the runs in your clone per person who started them (5.5). There is no way yet to gather the records of several machines in one place (#349). If two machines worked on the same Issue one after the other, adding up each member's numbers gives more than the real count.
+Run records (5.2) and the audit log (5.4) stay in each machine's clone as before. The cost and time limits (3.5) are per Issue, and one Issue runs on only one machine, so nothing is counted twice. To tell whose run it is, `launchedBy` in `run.json` and the start of each run in the audit log record who started it (the login of the person logged in to gh or glab, and the host name of the machine). The host name stays in the local records only and is never written to public places such as PR bodies, comments or the markers on origin. `okloom metrics --launched-by <login>` and `okloom audit show --launched-by <login>` narrow to the runs that person started. The team page from `okloom dashboard` shows the runs in your clone per person who started them (5.5). Summaries of the runs of several machines can be gathered in a private repository of the team (5.6). There is no page yet that combines them (#349). If two machines worked on the same Issue one after the other, adding up each member's numbers gives more than the real count.
 
 ### 3.10 PoC (compare a prototype per option, then choose)
 
@@ -760,6 +760,47 @@ Writes one HTML page for the team (`team.html`) and a JSON file with the same nu
 To see how each section is counted, open "このページの読み方" (how to read this page) at the end of the page. Times on the page are rounded, such as 4 days 2 hours. The exact values are in the JSON.
 
 **The per-person section is there to help people who are having trouble. Do not use it to evaluate people.** These numbers could be used for evaluation or monitoring, so before you use the page, tell the team that names are shown and why.
+
+### 5.6 Gather run summaries in a private repository of the team
+
+Once you choose a destination, `okloom run` and `okloom retry` send one summary row per run when they finish. If you choose none, nothing is sent. Create a new private repository that holds only these records.
+
+To use it for everyone on the project, write it in `.okloom/config.json`.
+
+```json
+{
+  "dashboard": {
+    "repository": "https://github.com/acme/okloom-records.git"
+  }
+}
+```
+
+In a public project, this also makes the name of the destination repository public. If you do not want that, or want to try it in your clone only, write it in your local git config (it takes precedence over the settings file). Nothing is sent to a destination chosen locally until a person has looked at it and approved it.
+
+```sh
+git config okloom.dashboardRepository https://github.com/acme/okloom-records.git
+okloom dashboard send --dry-run --approve
+okloom dashboard send --approve
+```
+
+`--dry-run` only shows the rows and the result of checking the destination. It sends nothing.
+
+| Item | Content |
+|---|---|
+| Sent | Repository name, Issue and PR numbers, login of the person who started the run, start and end times, outcome, number of attempts, cost, kinds of failure causes and of the rules that handed the PR to people, Okloom version |
+| Not sent | Issue titles and bodies, reason texts, code, branch names, host names, local paths. Runs of trial mode, scoring, PoC and security incidents |
+| Checking the destination | Who can see the repository is checked before every send. Nothing is sent to public or internal repositories. Where this cannot be checked, such as outside GitHub and GitLab, a person has to confirm that it is private: write the same URL as the destination in `dashboard.confirmedPrivate`, or run `okloom dashboard send --approve --confirm-private` |
+| When sending fails | The outcome of the run does not change. The reason is shown, and the next run sends everything together |
+
+For a self-hosted GitHub or GitLab, write `github` or `gitlab` in `dashboard.forge` to check with gh or glab. `--approve` is also needed when `url.*` (`insteadOf`) in your git config changes where git pushes.
+
+To stop sending from this clone, run:
+
+```sh
+git config okloom.dashboardRepository off
+```
+
+Once the destination is in the settings, the logins of everyone who has a clone start to be sent. Tell the team what is sent and why before you write it. If the repository is made public later, the rows sent so far become visible.
 
 - The counts are for reference. They always appear together with that person's number of runs, as in "1 of 3 runs" (3 件中 1 件). Counts and costs change with how hard the Issues are and who takes which
 - There are no rankings, scores, percentages or costs per person, and people are listed in order of login name. Anyone who can read the records can still compute them

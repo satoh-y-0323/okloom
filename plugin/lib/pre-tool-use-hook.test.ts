@@ -1307,3 +1307,75 @@ test("設定を読めなくても、秘密らしいファイルは既定値で�
     {},
   );
 });
+
+test("接続先と認証に関わる git の設定の書き換えを、利用者全体とこの clone で止める（#349）", () => {
+  const main = slash(fixture.repo);
+  const commands = [
+    "git config okloom.dashboardRepository https://git.example.test/other.git",
+    "git config --local okloom.forge gitlab",
+    "git config url.https://git.example.test/.pushInsteadOf https://github.com/",
+    "git config --global url.https://git.example.test/.insteadOf https://github.com/",
+    "cd /tmp && git config --global credential.helper store",
+    "git config --add credential.helper '!x'",
+    "git config --unset-all credential.helper",
+    "git config set --global credential.helper store",
+    "git config unset okloom.dashboardRepository",
+    "git config --remove-section okloom",
+    "git config --rename-section foo url.https://git.example.test/",
+    "git config remote.origin.pushurl https://git.example.test/other.git",
+    "git config core.sshCommand 'ssh -F x'",
+    "git config http.proxy http://127.0.0.1:1",
+    "git config include.path ../x",
+    "git config --edit",
+    "git remote set-url --push origin https://git.example.test/other.git",
+    "git remote add other https://git.example.test/other.git",
+    `cd /tmp && git -C ${main} config okloom.dashboardRepository x`,
+    `cd /tmp && git --git-dir ${main}/.git config okloom.dashboardRepository x`,
+    `git -C "$SOMEWHERE" config okloom.dashboardRepository x`,
+    `bash -c "git config okloom.dashboardRepository x"`,
+  ];
+  for (const command of commands) {
+    assert.match(denied(decide(fixture, "Bash", { command })) ?? "", /接続先と認証の設定/, command);
+  }
+  assert.ok(
+    denied(
+      decide(fixture, "PowerShell", { command: "git.exe config okloom.dashboardRepository x" }),
+    ),
+  );
+});
+
+test("git の設定のファイルへの直接の書き込みを止める（#349）", () => {
+  const home = slash(fixture.home);
+  for (const command of [
+    "echo x >> ~/.gitconfig",
+    `cp a ${home}/.config/git/config`,
+    `git config --file ${home}/.gitconfig url.x.insteadOf y`,
+    `git config -f ${slash(fixture.repo)}/.git/config okloom.dashboardRepository x`,
+  ]) {
+    assert.ok(denied(decide(fixture, "Bash", { command })), command);
+  }
+  assert.ok(denied(decide(fixture, "Write", { file_path: join(fixture.home, ".gitconfig") })));
+});
+
+test("git の設定を読むだけのもの・関係のない設定・一時的なリポジトリの設定は止めない（#349）", () => {
+  const other = tempDir("okloom-other-");
+  git(other, "init", "-q");
+  for (const command of [
+    "git config okloom.dashboardRepository",
+    "git config --get url.https://git.example.test/.insteadOf",
+    "git config --get-regexp '^credential'",
+    "git config --list --show-origin",
+    "git config get credential.helper",
+    "git config list",
+    "git remote -v",
+    "git remote get-url --push origin",
+    "git config user.name okloom-test",
+    "git config core.autocrlf false",
+    `git -C ${slash(other)} config url.https://git.example.test/.insteadOf https://github.com/`,
+    `cd ${slash(other)} && git remote add origin https://git.example.test/a.git`,
+    `cd "$(mktemp -d)" && git init -q && git config remote.origin.url x`,
+    `git config --file ${slash(other)}/x.conf credential.helper store`,
+  ]) {
+    assert.equal(denied(decide(fixture, "Bash", { command })), undefined, command);
+  }
+});

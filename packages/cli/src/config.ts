@@ -282,7 +282,42 @@ export type OkloomConfig = {
    * 書かなければ既定値（DEFAULT_PRUNE）。処理は packages/cli/src/prune.ts
    */
   readonly prune: PruneSettings;
+  /**
+   * 組織のダッシュボードの行の送り先（docs/decisions.md「#349」）。書かなければ null で、どこにも送らない。
+   * 処理は packages/cli/src/dashboard-send.ts
+   */
+  readonly dashboard: DashboardSettings | null;
 };
+
+/** 組織のダッシュボードの行の送り先（docs/decisions.md「#349」） */
+export type DashboardSettings = {
+  /** 行を集める非公開のリポジトリの URL（git の push 先）。認証情報は書けない */
+  readonly repository: string;
+  /** 送り先の種類（公開の範囲を API で確かめる）。書かなければ null で、ホストから決める */
+  readonly forge: "github" | "gitlab" | null;
+  /**
+   * 人が非公開だと確かめた送り先の URL。公開の範囲を Okloom が確かめられない送り先に、repository と同じ URL が
+   * 書いてあるときだけ送る。公開だとわかった送り先には、書いてあっても送らない
+   */
+  readonly confirmedPrivate: string | null;
+};
+
+/** 送り先の URL の誤り。正しければ undefined */
+export function dashboardRepositoryProblem(url: string): string | undefined {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: 制御文字を拒むため
+  if (/[\s\u0000-\u001f\u007f]/.test(url)) return "空白と制御文字は使えません";
+  if (/^https?:\/\/[^/]*@/i.test(url) || /^ssh:\/\/[^/@]*:[^/]*@/i.test(url)) {
+    return "URL に認証情報（ユーザー名・パスワード・トークン）は書けません";
+  }
+  if (/^(?:https|ssh|file):\/\/[^/]*\/./i.test(url)) return undefined;
+  // 暗号化しない http は、この機械の中だけ
+  if (/^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/./i.test(url)) return undefined;
+  // scp の形（git@host:path）。ext:: などの、コマンドを動かす形は通さない
+  if (/^(?:[A-Za-z0-9_.-]+@)?[A-Za-z0-9_][A-Za-z0-9_.-]+:(?![:/\\]{2})[^:\\].*$/.test(url)) {
+    return undefined;
+  }
+  return "git の URL（https://…・ssh://…・git@ホスト:パス・file://…）にしてください";
+}
 
 /** 効かない指示を削る `okloom prune` の設定（docs/decisions.md「#350」） */
 export type PruneSettings = {
@@ -770,7 +805,10 @@ const KNOWN_KEYS = [
   "testQuality",
   "sandbox",
   "prune",
+  "dashboard",
 ];
+
+const DASHBOARD_KEYS = ["repository", "forge", "confirmedPrivate"];
 
 const PRUNE_KEYS = ["repeat", "maxCostUsd", "maxCandidates", "candidates"];
 
@@ -1066,6 +1104,7 @@ export function validateConfig(value: unknown): ValidationResult {
   const testQuality = testQualityOf(value.testQuality, problems);
   const sandbox = sandboxOf(value.sandbox, problems);
   const prune = pruneOf(value.prune, problems);
+  const dashboard = value.dashboard === undefined ? null : dashboardOf(value.dashboard, problems);
   const packs = stringList(value.packs, "packs", problems, { required: false, nonEmpty: false });
   const packNames = packs.map((entry) => parsePackEntry(entry).name);
   packs.forEach((entry, index) => {
@@ -1109,8 +1148,38 @@ export function validateConfig(value: unknown): ValidationResult {
       testQuality,
       sandbox,
       prune,
+      dashboard,
     },
   };
+}
+
+/** `dashboard`（組織のダッシュボードの行の送り先。docs/decisions.md「#349」）を読む */
+function dashboardOf(value: unknown, problems: string[]): DashboardSettings | null {
+  if (!isRecord(value)) {
+    problems.push(
+      'dashboard: オブジェクトにしてください（例: { "repository": "https://github.com/acme/okloom-records.git" }）',
+    );
+    return null;
+  }
+  problems.push(...unknownKeys(value, DASHBOARD_KEYS, "dashboard."));
+  const { repository, forge, confirmedPrivate } = value;
+  if (typeof repository !== "string") {
+    problems.push("dashboard.repository: 送り先のリポジトリの URL を書いてください");
+    return null;
+  }
+  const problem = dashboardRepositoryProblem(repository);
+  if (problem !== undefined) problems.push(`dashboard.repository: ${problem}`);
+  if (forge !== undefined && forge !== "github" && forge !== "gitlab") {
+    problems.push("dashboard.forge: github か gitlab にしてください");
+    return null;
+  }
+  if (confirmedPrivate !== undefined && typeof confirmedPrivate !== "string") {
+    problems.push(
+      "dashboard.confirmedPrivate: 非公開だと人が確かめた送り先の URL（repository と同じもの）を書いてください",
+    );
+    return null;
+  }
+  return { repository, forge: forge ?? null, confirmedPrivate: confirmedPrivate ?? null };
 }
 
 /** `prune`（効かない指示を削る `okloom prune`。docs/decisions.md「#350」）を読む */
@@ -2339,6 +2408,9 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "prune.maxCostUsd": "min",
   "prune.maxCandidates": "min",
   "prune.candidates": "project",
+  "dashboard.repository": "override",
+  "dashboard.forge": "override",
+  "dashboard.confirmedPrivate": "override",
 };
 
 /** 重ねた値の出どころ。リストの項目は 1 つずつ、ほかは項目ごとに 1 つ */
@@ -2615,6 +2687,7 @@ export function mergePackLayers(
     "testQuality",
     "sandbox",
     "prune",
+    "dashboard",
   ]) {
     const own = project[key];
     if (own !== undefined && !isRecord(own)) value[key] = own;
