@@ -144,7 +144,7 @@ export type OpenSandboxOptions = {
 export const SANDBOX_UNVERIFIED = [
   "作業役のコマンドから、claude のログイン情報（~/.claude/.credentials.json と、claude のプロセスの環境変数）が読める（未確認（未対策）。サンドボックスのない形でも同じように読める。Linux で /proc/<PID>/environ から読めたことを確かめた。docs/decisions.md「#348」）",
   "ステージングの段は、クラウドの認証情報と接続先が要るので、サンドボックスの外で動く（作業役のコードを、ステージングの認証情報のある環境でビルドしてデプロイする）",
-  "現在の動作の記録し直し（記録の入力の実行と、その後の整形のコマンド）と、okloom eval の採点のコマンドは、作業役のコードをサンドボックスの外で動かす",
+  "現在の動作の記録し直し（記録の入力の実行と、その後の整形のコマンド）と、okloom eval の採点のコマンドは、作業役のコードをサンドボックスの外で動かす（Okloom の Issue #383）",
 ] as const;
 
 /**
