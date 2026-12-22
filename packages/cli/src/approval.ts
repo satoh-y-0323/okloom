@@ -60,6 +60,11 @@ export const APPROVAL_RULES = [
    * E2E）。規則に関係なく人に回す（#348）
    */
   "sandbox_outside",
+  /**
+   * サンドボックス（modes.sandbox が enforce）で使おうとした srt の版が、Okloom の確かめた版と違うか読み取れない。効いたか
+   * どうかに関係なく、規則に関係なく人に回す（#382）
+   */
+  "sandbox_unverified",
   /** 検証の段か hook のモード（設定の modes）が enforce でない。規則に関係なく人に回す（M2 #59） */
   "verification_relaxed",
   /** プロセスプロファイル（設定の profile）が waterfall。規則に関係なく人に回す（M5 #166） */
@@ -104,6 +109,7 @@ export const APPROVAL_RULE_LABELS: Readonly<Record<ApprovalRule, string>> = {
   staging_cleanup_failed: "ステージングの一時環境の片付けが落ちた",
   test_quality_unverified: "テストの品質を確かめられなかった",
   sandbox_outside: "サンドボックスの外で動かしたコマンドがある",
+  sandbox_unverified: "サンドボックスの版か働きを確かめられなかった",
   verification_relaxed: "検証の段か hook のモードを緩めている",
   waterfall_profile: "プロファイルが waterfall",
   incident_high_severity: "重大度が high の障害",
@@ -172,6 +178,10 @@ export type ApprovalInput = {
    * サンドボックスが enforce で効いているのに、外で動かしたコマンド（段・コマンド・理由の 1 行ずつ。#348）。省略時は空
    */
   readonly sandboxOutside?: readonly string[];
+  /**
+   * サンドボックスが enforce で、使おうとした srt の版が確かめた版と同じだと言えないなら、その説明（#382）。省略時は空
+   */
+  readonly sandboxUnverified?: readonly string[];
   /** 検証の段と hook のモード（設定の modes） */
   readonly modes: VerificationModes;
   /** プロセスプロファイル（設定の profile） */
@@ -273,6 +283,15 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
       detail:
         "サンドボックス（modes.sandbox が enforce）の外で動かしたコマンドがあるので、人に回します（外のファイルとネットワークに触れられた）",
       items: [...sandboxOutside],
+    });
+  }
+  const sandboxUnverified = input.sandboxUnverified ?? [];
+  if (sandboxUnverified.length > 0) {
+    hits.push({
+      rule: "sandbox_unverified",
+      detail:
+        "サンドボックス（modes.sandbox が enforce）で使おうとした sandbox-runtime が、Okloom の確かめた版だと言えないので、人に回します（守りが効いていたかを確かめていない）",
+      items: [...sandboxUnverified],
     });
   }
   const relaxed = relaxedModeTargets(input.modes);

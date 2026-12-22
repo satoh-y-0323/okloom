@@ -266,6 +266,7 @@ okloom run --assignee @me     # 自分が担当の Issue だけを取り込む�
 - **取り込んだ後に題名か本文が変わった**：PR は自動マージされずに `okloom:needs-review` になります。変わった内容が要るなら、新しい Issue にします
 - **テストの品質を確かめられなかった**：`modes.testQuality` が enforce で、複雑さ・テストの数・ミューテーションテスト・パラメータ化・テストの紐づけのどれかを確かめられませんでした（uv がない・道具が落ちた・時間切れ・テストの見分け方がない・何も見つけないテストを見分けられない・評価役が off で紐づけを判定していない）。PR の本文の「テストの品質（硬いルール）」の理由を見て、環境を直すか、差分を人が確かめます（3.12）
 - **サンドボックスの外で動かしたコマンドがある**：`modes.sandbox` が enforce で、設定の `sandbox.outside` の段か、スマホの OS ごとの E2E をサンドボックスの外で動かしました。外で動いたコマンドは、作業役の書いたコードを外のファイルとネットワークに触れられる形で動かしたので、PR の本文の「サンドボックス」の節を見て差分を人が確かめます（3.13）
+- **確かめていない版の sandbox-runtime を使おうとした**：`modes.sandbox` が enforce で、入っている srt の版が Okloom の確かめた版と違うか、読み取れませんでした。守りが効いていたかを確かめていないので、差分を人が確かめます。次からのために、PR の本文に出ているコマンドで確かめた版を入れ直してください（3.13）
 
 ラベルを外してから、次の `okloom run` が取り込み直します。前の実行の続きではなくベースの最新からやり直したいときや、実行記録を指定してやり直したいときは、`okloom retry <実行 ID>` を使います（4.3）。
 
@@ -573,6 +574,7 @@ Okloom は、検証ゲートの型・lint・テストと E2E に合格した後�
 - **入れ方**：srt は okloom と一緒には入りません。サンドボックスを使うときは、okloom と同じ場所に `npm install @anthropic-ai/sandbox-runtime@0.0.83` で入れてください（グローバルに入れた okloom なら `npm install -g @anthropic-ai/sandbox-runtime@0.0.83`、npx なら `npx --package=okloom --package=@anthropic-ai/sandbox-runtime@0.0.83 okloom run`）。入っていなければ、observe・enforce でも入れ方を端末と実行記録に出して、いまの守りで動きます。入れると zod 3 も入り、`npm audit` に zod の脆弱性（GHSA-mrhx-c7xc-m3w5。大きすぎる配列の検証でメモリを使い切る）の high が 3 件出ます。srt 0.0.83 が使う zod 3 に直った版がないためです。srt の中で zod の検証を呼ぶのは srt の CLI の設定ファイルの読み込みと、proxy 専用のモードだけで、Okloom が使う部分は zod で何も検証しないので、Okloom の使い方では脆弱な検証に入力が届きません
 - **効く OS**：macOS は追加なしで効きます。Linux は bubblewrap・socat・ripgrep を入れてください（Ubuntu は `sudo apt-get install bubblewrap socat ripgrep`）。Ubuntu 24.04 以降は、AppArmor が bubblewrap と srt に要るユーザー名前空間を止め、効かない理由に出ます。使うには、管理者が制限を外します：`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` と、`/etc/apparmor.d/bwrap-userns-restrict` のプロファイルを読み込んでいる版（Ubuntu 26.04 など）では `sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict`（どちらも再起動まで。すべてのユーザーがユーザー名前空間を作れるようになるので、機械ごとに決めてください）。Okloom はこの設定を変えません。Windows のネイティブでは効きません。WSL2 の中で `okloom` を動かせば Linux として効きます
 - **効かないとき**：enforce でも止まらずに、理由を端末と実行記録に出して、いまの守り（hook・検証ゲート・認証情報を渡さない環境）だけで動きます
+- **版が違うとき**：Okloom が確かめた srt の版は 0.0.83 だけです。違う版が入っているか、版を読み取れなければ、入っている版・確かめた版・入れ直すコマンドを端末と実行記録（`run.json` の `sandbox.srt`）と PR に出し、サンドボックスは使い続けます。enforce では、合格しても自動マージせず、`okloom:needs-review` で人に回します（承認判定の規則 `sandbox_unverified`。違う版の srt が壊れて使えなかったときも）。observe では知らせるだけです
 - **許す接続先**：作業役と評価役は Anthropic の API。作業役と setup は、同梱のスタックパックのレジストリ（npm・PyPI）と、lock ファイル（`package-lock.json`・`uv.lock`）に書かれたホスト。テストの品質の道具（複雑さ・ミューテーション）は、道具を取るレジストリ（ミューテーションは setup と同じホストも）。どの段も設定の `sandbox.allow`。check・E2E・性能の比較は、`sandbox.allow` に書かなければどこにも接続できません（同じコマンドの中で起動したサーバーとブラウザは通じます）
 - **書ける場所**：コマンドの作業ディレクトリ・worktree・git の共通ディレクトリ（hooks と config を除く）・一時ディレクトリ・設定の `sandbox.allowWrite`。claude の段は `~/.claude`（設定・プラグイン・スキル・hook を除く）も
 - **外で動かすもの**：中で動かない道具（Docker・エミュレーター・シミュレーターなど）を使う段は、設定の `sandbox.outside` に書くと外で動かします（書けるのは `setup`・`check`・`e2e`・`perf`・`complexity`・`mutation`）。スマホの OS ごとの E2E は、いつも外で動かします。enforce で外で動かしたコマンドがあれば、合格しても自動マージせず、`okloom:needs-review` で人に回します（承認判定の規則 `sandbox_outside`）

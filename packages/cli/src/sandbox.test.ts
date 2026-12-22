@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { perfBaseWrapper, perfWrappers } from "./perf.ts";
@@ -21,7 +21,9 @@ import {
   SRT_VERSION,
   type Srt,
   sandboxOutsideItems,
+  sandboxUnverifiedItems,
   srtLoadProblem,
+  srtVersionProblem,
   stageHosts,
   unsupportedReason,
   urlHostsIn,
@@ -189,6 +191,22 @@ test("PR の本文の節：止めた接続先と書き込みの数を書き、�
     reason: "道具がない",
   });
   assert.match(unavailable, /効かないので、いまの守り.*道具がない/);
+  // srt の例外の文に入る手元のパスは隠し、直し方のパスと URL は残す（#382）
+  const reasonOf = (reason: string) =>
+    formatSandboxSection({ ...record, status: "unavailable", reason });
+  for (const path of [
+    "/home/someone/app/node_modules/x/index.js",
+    "file:///Users/someone/app/index.js",
+    "C:\\Users\\someone\\app\\index.js",
+    "file:///C:/Users/someone/app/index.js",
+    join(homedir(), "someone", "index.js"),
+  ]) {
+    const section = reasonOf(`Cannot find package 'zod' imported from ${path}（#1）`);
+    assert.doesNotMatch(section, /someone|index\.js/, path);
+    assert.match(section, /'zod' imported from （手元のパス）（#1）/, path);
+  }
+  const kept = `${srtLoadProblem(null)} ${probeFailureReason(1, "userns")} https://example.com/a/b`;
+  assert.ok(reasonOf(kept).includes(kept));
 });
 
 test("broadAllowed：誰でも中身を置けるホストを許すと、防げていないことに残す（#348）", () => {
@@ -331,6 +349,7 @@ const openFake = (srt: Srt, platform: NodeJS.Platform, settleLimitMs = 60_000) =
     env: {},
     platform,
     loadSrt: async () => srt,
+    srtVersion: () => SRT_VERSION,
     settleLimitMs,
   });
 
@@ -436,6 +455,7 @@ test("性能の比較：プロジェクトがサブディレクトリにあっ�
       env: {},
       platform: "linux",
       loadSrt: async () => fake.srt,
+      srtVersion: () => SRT_VERSION,
     });
     const perfBase = { ...base, workDir: join(base.worktree, project) };
     const allowOf = async (wrapper: CommandWrapper | null): Promise<string[]> => {
@@ -459,4 +479,141 @@ test("性能の比較：プロジェクトがサブディレクトリにあっ�
     }
     await session.close();
   }
+});
+
+const DIFFERENT = "0.0.99";
+/** 版と読み込み方を決めて開く（#382） */
+const openWith = (options: {
+  readonly version: string | null;
+  readonly load?: () => Promise<Srt>;
+  readonly mode?: "observe" | "enforce" | "off";
+  readonly platform?: NodeJS.Platform;
+  readonly deny?: readonly string[];
+}) =>
+  openSandbox({
+    mode: options.mode ?? "enforce",
+    settings: { allow: [], deny: options.deny ?? [], allowWrite: [], outside: [] },
+    worktreeDir: dir,
+    projectAbs: dir,
+    gitCommonDir: dir,
+    packs: [],
+    env: {},
+    platform: options.platform ?? "linux",
+    loadSrt: options.load ?? (async () => fakeSrt(() => {}).srt),
+    srtVersion: () => options.version,
+    settleLimitMs: 50,
+  });
+/** 一部の関数を差し替えた偽の srt */
+const brokenSrt = (over: Record<string, unknown>) => async (): Promise<Srt> =>
+  ({ SandboxManager: { ...fakeSrt(() => {}).srt.SandboxManager, ...over } }) as unknown as Srt;
+const versionTexts = (record: SandboxRecord): string[] =>
+  record.unverified.filter((text) => text.includes(SRT_VERSION));
+
+test("srt の版が確かめた版と違うか読み取れなければ、包み続けて、入っている版・確かめた版・入れ直すコマンドを残す（#382）", async () => {
+  for (const platform of ["linux", "darwin"] as const) {
+    for (const mode of ["enforce", "observe"] as const) {
+      for (const version of [DIFFERENT, null, SRT_VERSION]) {
+        const label = `${platform} ${mode} ${version}`;
+        const session = await openWith({ version, mode, platform });
+        const record = session.record();
+        assert.equal(session.status, "active", label);
+        assert.notEqual(session.wrapper("check", dir), null, label);
+        assert.deepEqual(record.srt, { version, required: SRT_VERSION }, label);
+        const texts = versionTexts(record);
+        assert.equal(texts.length, version === SRT_VERSION ? 0 : 1, label);
+        // observe と、版が同じときは人に回さない
+        assert.deepEqual(sandboxUnverifiedItems(record), mode === "enforce" ? texts : [], label);
+        if (version !== SRT_VERSION) {
+          assert.match(texts[0] ?? "", version === null ? /版を読み取れません/ : /0\.0\.99 で/);
+          assert.ok(texts[0]?.includes(`npm install ${SRT_PACKAGE}@${SRT_VERSION}`), label);
+          assert.ok(formatSandboxSection(record).includes(texts[0] ?? "-"), label);
+        }
+        await session.close();
+      }
+    }
+  }
+  assert.equal(srtVersionProblem(null), null);
+  assert.deepEqual(sandboxUnverifiedItems(null), []);
+});
+
+test("srt を使おうとしていなければ、版が違っても記録せず、人に回さない（#382）", async () => {
+  const missing = Object.assign(new Error("Cannot find package"), { code: "ERR_MODULE_NOT_FOUND" });
+  const cases = {
+    off: { version: DIFFERENT, mode: "off" },
+    "Windows のネイティブ": { version: DIFFERENT, platform: "win32" },
+    "srt がない": { version: null, load: () => Promise.reject(missing) },
+    道具が足りない: {
+      version: DIFFERENT,
+      load: brokenSrt({ checkDependencies: () => ({ warnings: [], errors: ["socat"] }) }),
+    },
+  } as const;
+  for (const [label, options] of Object.entries(cases)) {
+    const session = await openWith(options);
+    const record = session.record();
+    assert.equal(session.status, label === "off" ? "off" : "unavailable", label);
+    assert.equal("srt" in record, false, label);
+    assert.deepEqual(versionTexts(record), [], label);
+    assert.deepEqual(sandboxUnverifiedItems(record), [], label);
+  }
+});
+
+test("srt が例外になれば効かないとし、違う版の enforce だけ人に回す。次に開くサンドボックスには残らない（#382）", async () => {
+  const fail = () => {
+    throw new Error("形が違う");
+  };
+  const loads: Record<string, () => Promise<Srt>> = {
+    読み込み: async () => fail(),
+    部品がない: () =>
+      Promise.reject(Object.assign(new Error("zod"), { code: "ERR_MODULE_NOT_FOUND" })),
+    "SandboxManager がない": async () => ({}) as Srt,
+    関数がない: brokenSrt({ registerCommandNetworkLists: undefined }),
+    checkDependencies: brokenSrt({ checkDependencies: fail }),
+    initialize: brokenSrt({ initialize: fail }),
+    getSandboxViolationStore: brokenSrt({ getSandboxViolationStore: fail }),
+    wrapWithSandbox: brokenSrt({ wrapWithSandbox: fail }),
+    起動できない: brokenSrt({ wrapWithSandbox: async () => "exit 3" }),
+    片付けも例外: brokenSrt({ wrapWithSandbox: fail, reset: fail }),
+  };
+  for (const [name, load] of Object.entries(loads)) {
+    for (const version of [DIFFERENT, SRT_VERSION]) {
+      for (const mode of ["enforce", "observe"] as const) {
+        const label = `${name} ${version} ${mode}`;
+        const session = await openWith({ version, mode, load });
+        const record = session.record();
+        assert.equal(session.status, "unavailable", label);
+        assert.equal(session.wrapper("check", dir), null, label);
+        assert.notEqual(record.reason, null, label);
+        assert.deepEqual(record.srt, { version, required: SRT_VERSION }, label);
+        assert.equal(
+          sandboxUnverifiedItems(record).length,
+          version === DIFFERENT && mode === "enforce" ? 1 : 0,
+          label,
+        );
+        const next = await openWith({ version: SRT_VERSION, mode });
+        assert.equal(next.status, "active", `${label} の次`);
+        assert.deepEqual(versionTexts(next.record()), [], `${label} の次`);
+        await next.close();
+      }
+    }
+  }
+});
+
+test("並べて動かしている間に、後から開いた方が使えなくても、先に開いた方の srt は片付けない（#382）", async () => {
+  let resets = 0;
+  const load = brokenSrt({
+    updateConfig: () => {
+      throw new Error("形が違う");
+    },
+    getConfig: () => ({ network: {}, filesystem: {} }),
+    reset: async () => {
+      resets++;
+    },
+  });
+  const first = await openWith({ version: DIFFERENT, load });
+  const second = await openWith({ version: DIFFERENT, load, deny: ["example.com"] });
+  assert.equal(first.status, "active");
+  assert.equal(second.status, "unavailable");
+  assert.equal(resets, 0);
+  await first.close();
+  assert.equal(resets, 1);
 });

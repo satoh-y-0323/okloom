@@ -124,6 +124,8 @@ export type CliOptions = Omit<SpawnSyncOptionsWithStringEncoding, "encoding"> & 
   readonly logs?: readonly CallLog[];
   /** CLI の前に node に渡す引数（`--import` など） */
   readonly nodeArgs?: readonly string[];
+  /** 起動する CLI（写しを動かすとき）。省略時はビルドした CLI */
+  readonly entry?: string;
 };
 
 function commandOf(args: readonly string[]): string {
@@ -136,12 +138,12 @@ function commandOf(args: readonly string[]): string {
  * のように `detail` を失敗の文に渡す
  */
 export function runCli(args: readonly string[], options: CliOptions = {}): CliRun {
-  const { logs = [], nodeArgs = [], ...spawnOptions } = options;
+  const { logs = [], nodeArgs = [], entry = cliEntry, ...spawnOptions } = options;
   const before = logs.map((log) => logLines(log.file).length);
   const started = performance.now();
   let result: SpawnSyncReturns<string>;
   try {
-    result = spawnSync(process.execPath, [...nodeArgs, cliEntry, ...args], {
+    result = spawnSync(process.execPath, [...nodeArgs, entry, ...args], {
       ...spawnOptions,
       encoding: "utf8",
     });
