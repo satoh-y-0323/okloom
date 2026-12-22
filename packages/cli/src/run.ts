@@ -212,6 +212,7 @@ import {
   SANDBOX_UNVERIFIED_MACOS,
   type SandboxSession,
   sandboxOutsideItems,
+  sandboxUnverifiedItems,
 } from "./sandbox.ts";
 import { loadPacks, stackNotesAtRef } from "./stack-pack.ts";
 import {
@@ -1865,7 +1866,7 @@ async function openLoopSandbox(context: LoopContext): Promise<SandboxSession> {
       `作業役・評価役・検証ゲートのコマンドをサンドボックス（${record.mode}）で動かします\n`,
     );
   }
-  // 誰でも中身を置けるホストを許していれば警告する（共通の防げていないことは docs と PR に書くので出さない）
+  // 確かめていない版の srt と、誰でも中身を置けるホストの許可を警告する（共通の防げていないことは docs と PR に書くので出さない）
   for (const text of record.unverified.filter(
     (t) => t !== SANDBOX_UNVERIFIED_MACOS && !SANDBOX_UNVERIFIED.some((u) => u === t),
   )) {
@@ -2979,6 +2980,8 @@ export function judgePassed(input: {
         : null,
     // enforce のサンドボックスの外で動かしたコマンドがあれば人に回す（#348）
     sandboxOutside: sandboxOutsideItems(summary.sandbox),
+    // enforce で使おうとした srt の版を確かめていなければ人に回す（#382）
+    sandboxUnverified: sandboxUnverifiedItems(summary.sandbox),
     modes: input.config.modes,
     profile: input.config.profile,
     // 障害の重大度とセキュリティの事案（M6 #199）。取り込んだときのラベルで決める

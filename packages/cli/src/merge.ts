@@ -68,7 +68,7 @@ import {
   waitForLock,
 } from "./remote-lock.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
-import { type SandboxSession, sandboxOutsideItems } from "./sandbox.ts";
+import { type SandboxSession, sandboxOutsideItems, sandboxUnverifiedItems } from "./sandbox.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
 import { checkVulnerabilityUpdateAt, type VulnerabilityRecord } from "./vulnerability.ts";
 
@@ -791,6 +791,7 @@ async function mergeRounds(
         unverifiedPlatforms,
         // 回し直した ①② でサンドボックスの外で動かしたコマンドがあれば人に回す（#372）
         sandboxOutside: sandboxOutsideItems(options.sandbox?.session.record()),
+        sandboxUnverified: sandboxUnverifiedItems(options.sandbox?.session.record()),
         modes: config.modes,
         profile: config.profile,
         // 障害の重大度とセキュリティの事案は、いまのラベルで決め直す（M6 #199）

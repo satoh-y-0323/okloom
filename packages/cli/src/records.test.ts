@@ -412,6 +412,32 @@ test("ベースのコミットの check（baseCheck）を読む。足す前の�
   }
 });
 
+test("サンドボックスで使おうとした srt の版（sandbox.srt）を読む。足す前の記録も読める（#382）", () => {
+  const old: NonNullable<RunRecord["sandbox"]> = {
+    mode: "enforce",
+    status: "unavailable",
+    platform: "linux",
+    reason: "使えない",
+    network: [],
+    writable: [],
+    commands: [],
+    observedHosts: [],
+    unverified: [],
+  };
+  for (const sandbox of [
+    old,
+    { ...old, srt: { version: "0.0.99", required: "0.0.83" } },
+    { ...old, srt: { version: null, required: "0.0.83" } },
+  ]) {
+    const value = runRecord("r", { sandbox });
+    assert.deepEqual(parseRunRecord(value), { ok: true, value });
+  }
+  for (const srt of [null, "0.0.83", { version: "0.0.99" }, { version: 1, required: "0.0.83" }]) {
+    const broken = { ...runRecord("r"), sandbox: { ...old, srt } };
+    assert.equal(parseRunRecord(broken).ok, false, JSON.stringify(srt));
+  }
+});
+
 test("障害の Issue の報告の項目（incident.fields）を読む。足す前の記録は null として読む（M6 #203）", () => {
   const fields = Object.fromEntries(INCIDENT_FIELD_IDS.map((id) => [id, `${id} の中身`]));
   const incident = { labels: ["incident"], severity: "medium", severityLabels: [], answers: [] };

@@ -331,6 +331,17 @@ test("サンドボックス（#348）は off・observe・enforce のどれでも
     outside.hits.map((h) => [h.rule, h.items]),
     [["sandbox_outside", ["e2e: maestro test（外で動かしました）"]]],
   );
+  // 使おうとした srt の版を確かめていない（#382）
+  const unverified = judgeApproval({
+    ...clean,
+    modes: { ...DEFAULT_MODES, sandbox: "enforce" },
+    sandboxUnverified: ["入っている sandbox-runtime は 0.0.99"],
+  });
+  assert.equal(unverified.autoMerge, false);
+  assert.deepEqual(
+    unverified.hits.map((h) => [h.rule, h.items]),
+    [["sandbox_unverified", ["入っている sandbox-runtime は 0.0.99"]]],
+  );
 });
 
 test("プロファイルが waterfall なら、ほかの規則に当たらなくても人に回し、理由にウォーターフォールと出す", () => {
