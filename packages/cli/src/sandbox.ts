@@ -1,11 +1,13 @@
 /**
- * 作業役・評価役・検証ゲートのコマンドを、Anthropic の sandbox-runtime（srt）で包む（docs/decisions.md「#348」）。
+ * 作業役・評価役・検証ゲート・ベースの check・性能の比較・テストの品質の道具のコマンドを、Anthropic の sandbox-runtime
+ * （srt）で包む（docs/decisions.md「#348」「#372」）。
  * srt を呼ぶのはこのファイルだけ。外への書き込みと、許していない接続先への接続を、macOS は Seatbelt、Linux は bubblewrap と
  * ネットワーク名前空間とプロキシで止める。Windows のネイティブと、道具が足りない Linux では効かない理由を記録して、
  * いまの守り（hook・ゲート・認証情報を渡さない環境）だけで動く。
  *
- * 許す接続先は段ごとに決める。作業役と評価役の claude は Anthropic の API、作業役と setup はスタックパックのレジストリと
- * lock ファイルに書かれたホスト、どの段も設定の `sandbox.allow`。書き込みは、コマンドの作業ディレクトリ・worktree・git の
+ * 許す接続先は段ごとに決める。作業役と評価役の claude は Anthropic の API、作業役と setup とミューテーションはスタックパックの
+ * レジストリと lock ファイルに書かれたホスト、テストの品質の道具はパックがその道具に書いたレジストリ、どの段も設定の
+ * `sandbox.allow`。書き込みは、コマンドの作業ディレクトリ・worktree・git の
  * 共通ディレクトリ（hooks と config を除く）・一時ディレクトリ・設定の `sandbox.allowWrite` と、claude の段は `~/.claude`。
  * observe は止めずに、止めるはずだった接続先と書き込みを記録する（Linux。macOS は接続先だけ）。
  */
@@ -20,8 +22,17 @@ import { fileURLToPath } from "node:url";
 import type { Mode, SandboxOutsideStage, SandboxSettings } from "./config.ts";
 import type { StackPack } from "./stack-pack.ts";
 
-/** 包む段。claude の 2 つと、検証ゲートの 3 つ */
-export const SANDBOX_STAGES = ["worker", "evaluator", "setup", "check", "e2e"] as const;
+/** 包む段。claude の 2 つと、検証ゲートの 3 つ（ベースの check も check）、性能の比較、テストの品質の道具の 2 つ */
+export const SANDBOX_STAGES = [
+  "worker",
+  "evaluator",
+  "setup",
+  "check",
+  "e2e",
+  "perf",
+  "complexity",
+  "mutation",
+] as const;
 export type SandboxStage = (typeof SANDBOX_STAGES)[number];
 
 /**
@@ -87,7 +98,17 @@ export type WrappedCommand = {
 
 /** 1 つの段の、コマンドを包む口 */
 export type CommandWrapper = {
+  /** サンドボックスの中で動かすか。設定の sandbox.outside の段なら false（包まずに、外で動かしたことだけを記録する） */
+  readonly inside: boolean;
   wrap(command: string): Promise<WrappedCommand>;
+};
+
+/** 段の許可に、起動ごとに足すもの */
+export type WrapperExtra = {
+  /** 足す接続先（パックがその道具に書いたレジストリ） */
+  readonly hosts?: readonly string[];
+  /** 足す書き込みの場所（性能の比較でベースのコミットを測る worktree） */
+  readonly writable?: readonly string[];
 };
 
 export type SandboxSession = {
@@ -96,7 +117,7 @@ export type SandboxSession = {
    * 段のコマンドを包む口。cwd はコマンドの作業ディレクトリ（書き込みを許す）。off・unavailable と、設定の
    * sandbox.outside の段は null（outside の段は、包まなかったことを記録する）
    */
-  wrapper(stage: SandboxStage, cwd: string): CommandWrapper | null;
+  wrapper(stage: SandboxStage, cwd: string, extra?: WrapperExtra): CommandWrapper | null;
   /** 包まずに外で動かしたコマンドを記録する（中で動かない道具。スマホの OS ごとの E2E など） */
   outside(stage: SandboxStage, command: string, reason: string): void;
   record(): SandboxRecord;
@@ -122,7 +143,8 @@ export type OpenSandboxOptions = {
 /** 作業役のコマンドから防げていないこと。enforce・observe の記録と docs/architecture.md 7 章に同じことを書く */
 export const SANDBOX_UNVERIFIED = [
   "作業役のコマンドから、claude のログイン情報（~/.claude/.credentials.json と、claude のプロセスの環境変数）が読める（未確認（未対策）。サンドボックスのない形でも同じように読める。Linux で /proc/<PID>/environ から読めたことを確かめた。docs/decisions.md「#348」）",
-  "性能の比較・テストの品質の道具・ステージングの段・ベースのコミットの check・自動マージの前と後の検証ゲートのやり直しは、サンドボックスの外で動く",
+  "ステージングの段は、クラウドの認証情報と接続先が要るので、サンドボックスの外で動く（作業役のコードを、ステージングの認証情報のある環境でビルドしてデプロイする）",
+  "現在の動作の記録し直し（記録の入力の実行と、その後の整形のコマンド）と、okloom eval の採点のコマンドは、作業役のコードをサンドボックスの外で動かす",
 ] as const;
 
 /**
@@ -222,7 +244,9 @@ export function stageHosts(
   },
 ): string[] {
   const claude = stage === "worker" || stage === "evaluator" ? parts.claude : [];
-  const registries = stage === "worker" || stage === "setup" ? parts.registries : [];
+  // ミューテーションの道具はプロジェクトの環境でテストを動かし、依存をそろえ直すことがある（uv run など）
+  const registries =
+    stage === "worker" || stage === "setup" || stage === "mutation" ? parts.registries : [];
   return [...new Set([...claude, ...registries, ...parts.allow])].sort();
 }
 
@@ -507,6 +531,8 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     allow: settings.allow.filter((host) => !srt.denied.has(host)),
   };
   const network = SANDBOX_STAGES.map((stage) => ({ stage, hosts: stageHosts(stage, parts) }));
+  /** 段ごとに、起動のときに足した接続先（パックがその道具に書いたレジストリ） */
+  const extraHosts = new Map<SandboxStage, Set<string>>();
   const state: SessionState = { observedHosts: new Set() };
   type Entry = {
     stage: SandboxStage;
@@ -520,10 +546,15 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
   };
   const entries: Entry[] = [];
 
-  const scopeOf = (stage: SandboxStage, cwd: string) => {
+  const scopeOf = (stage: SandboxStage, cwd: string, extra: readonly string[]) => {
     const claude = stage === "worker" || stage === "evaluator";
     return {
-      roots: [realOrSelf(cwd), ...writable, ...(claude ? claudeWritable : [])],
+      roots: [
+        realOrSelf(cwd),
+        ...extra.map(realOrSelf),
+        ...writable,
+        ...(claude ? claudeWritable : []),
+      ],
       denies: [...denyWrite, ...(claude ? claudeDenyWrite : [])],
     };
   };
@@ -571,9 +602,10 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
 
   return {
     status: "active",
-    wrapper(stage, cwd) {
+    wrapper(stage, cwd, extra = {}) {
       if ((settings.outside as readonly string[]).includes(stage)) {
         return {
+          inside: false,
           wrap: async (command) => {
             entries.push({
               stage,
@@ -589,11 +621,16 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           },
         };
       }
-      const hosts = network.find((n) => n.stage === stage)?.hosts ?? [];
+      const added = (extra.hosts ?? []).filter((host) => !srt.denied.has(host));
+      extraHosts.set(stage, new Set([...(extraHosts.get(stage) ?? []), ...added]));
+      const hosts = [
+        ...new Set([...(network.find((n) => n.stage === stage)?.hosts ?? []), ...added]),
+      ];
       return {
+        inside: true,
         wrap: async (command) => {
           const id = randomBytes(16).toString("base64url");
-          const scope = scopeOf(stage, cwd);
+          const scope = scopeOf(stage, cwd, extra.writable ?? []);
           const wrapped = await srt.manager.wrapWithSandbox(
             command,
             undefined,
@@ -646,7 +683,10 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
         status: "active",
         platform,
         reason: null,
-        network,
+        network: network.map(({ stage, hosts }) => ({
+          stage,
+          hosts: [...new Set([...hosts, ...(extraHosts.get(stage) ?? [])])].sort(),
+        })),
         writable,
         commands: entries.map((entry) => ({
           stage: entry.stage,
@@ -679,7 +719,22 @@ const STAGE_LABELS: Record<SandboxStage, string> = {
   setup: "setup",
   check: "check",
   e2e: "E2E",
+  perf: "性能の比較",
+  complexity: "複雑さの道具",
+  mutation: "ミューテーションの道具",
 };
+
+/** いつも動くとは限らない段。PR の本文には、動かしたときだけ許した接続先を書く */
+const OPTIONAL_STAGES: readonly SandboxStage[] = ["perf", "complexity", "mutation"];
+
+/** 承認判定の規則 sandbox_outside に渡す、enforce のサンドボックスの外で動かしたコマンド */
+export function sandboxOutsideItems(record: SandboxRecord | null | undefined): string[] {
+  if (record === null || record === undefined) return [];
+  if (record.mode !== "enforce" || record.status !== "active") return [];
+  return record.commands
+    .filter((c) => c.status === "outside")
+    .map((c) => `${c.stage}: ${c.command}（${c.reason ?? "理由の記録なし"}）`);
+}
 
 /** 止めた接続の違反の文から、接続先を取り出す（ファイルの違反なら null） */
 export function deniedHost(line: string): string | null {
@@ -700,6 +755,8 @@ export function formatSandboxSection(record: SandboxRecord): string {
   } else {
     lines.push(`- モード ${record.mode}（${record.platform}）`);
     for (const { stage, hosts } of record.network) {
+      if (OPTIONAL_STAGES.includes(stage) && !record.commands.some((c) => c.stage === stage))
+        continue;
       lines.push(
         `- 許した接続先（${STAGE_LABELS[stage]}）：${hosts.length === 0 ? "なし" : hosts.map((h) => `\`${h}\``).join("、")}`,
       );

@@ -627,3 +627,41 @@ test("okloom run の注意点：ベースのコミットの確定した stack.js
   const broken = commit({ ".okloom/stack.json": { version: 9 } });
   assert.equal(notes(broken, "web").reason, ".okloom/stack.json の形が違います");
 });
+
+test("道具の sandbox：レジストリと置き場所の環境変数を出典付きで読み、同梱のどの道具にもある（#372）", () => {
+  for (const loaded of loadPacks()) {
+    for (const tool of loaded.tools) {
+      assert.ok(tool.sandbox, `${loaded.id} の ${tool.id} に sandbox がありません`);
+      assert.ok(tool.sandbox.registries.length > 0 && tool.sandbox.cacheEnv.length > 0);
+      assert.ok(tool.sandbox.sources.length > 0);
+    }
+  }
+  const sources = [source()];
+  const withSandbox = (sandbox: unknown) =>
+    parseStackPack(
+      pack({
+        tools: [
+          {
+            id: "c1",
+            kind: "complexity",
+            name: "道具",
+            version: "1.2.3",
+            command: ["tool@1.2.3"],
+            extensions: [".ts"],
+            description: "説明",
+            sources,
+            sandbox,
+          },
+        ],
+      }),
+    );
+  assert.equal(withSandbox({ registries: ["x.example"], cacheEnv: ["A"], sources }).ok, true);
+  for (const [sandbox, problem] of [
+    [{ registries: ["https://x"], cacheEnv: ["A"], sources }, /registries\[0\]: ホスト名/],
+    [{ registries: ["x.example"], cacheEnv: ["A=B"], sources }, /cacheEnv\[0\]: 環境変数の名前/],
+  ] as const) {
+    const result = withSandbox(sandbox);
+    assert.equal(result.ok, false);
+    if (!result.ok) assert.match(result.reason, problem);
+  }
+});

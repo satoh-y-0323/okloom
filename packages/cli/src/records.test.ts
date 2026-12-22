@@ -387,6 +387,13 @@ test("ベースのコミットの check（baseCheck）を読む。足す前の�
   } as const;
   const failed = runRecord("r", { status: "needs_human", reason: "落ちた", baseCheck });
   assert.deepEqual(parseRunRecord(failed), { ok: true, value: failed });
+  // サンドボックスの中で落ちた記録（#372）
+  const sandboxed = runRecord("r", {
+    status: "needs_human",
+    reason: "落ちた",
+    baseCheck: { ...baseCheck, sandbox: { deniedHosts: ["example.com:443"], deniedWrites: 2 } },
+  });
+  assert.deepEqual(parseRunRecord(sandboxed), { ok: true, value: sandboxed });
   const parsed = parseRunRecord(runRecord("r"));
   assert.equal(parsed.ok, true);
   if (parsed.ok) assert.equal(parsed.value.baseCheck ?? null, null);
@@ -395,6 +402,7 @@ test("ベースのコミットの check（baseCheck）を読む。足す前の�
     { ...baseCheck, mode: "strict" },
     { ...baseCheck, commands: [{ command: "x", exitCode: 1.5, timedOut: false, log: "l" }] },
     { ...baseCheck, skippedBy: 1 },
+    { ...baseCheck, sandbox: { deniedHosts: "example.com", deniedWrites: 2 } },
   ]) {
     assert.equal(
       parseRunRecord({ ...runRecord("r"), baseCheck: broken }).ok,

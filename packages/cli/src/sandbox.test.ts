@@ -16,6 +16,7 @@ import {
   type SandboxRecord,
   SRT_PACKAGE,
   SRT_VERSION,
+  sandboxOutsideItems,
   srtLoadProblem,
   stageHosts,
   unsupportedReason,
@@ -74,7 +75,7 @@ test("registryHosts：パックの lock ファイルがあるときだけ、既�
   assert.deepEqual(registryHosts(py, packs), ["files.pythonhosted.org", "pypi.org"]);
 });
 
-test("stageHosts：claude の接続先は作業役と評価役だけ、レジストリは作業役と setup だけに許す", () => {
+test("stageHosts：claude の接続先は作業役と評価役だけ、レジストリは作業役と setup とミューテーションだけに許す", () => {
   const parts = {
     claude: claudeHosts({ ANTHROPIC_BASE_URL: "https://llm.example.com/v1" }),
     registries: ["registry.npmjs.org"],
@@ -88,6 +89,10 @@ test("stageHosts：claude の接続先は作業役と評価役だけ、レジス
   assert.deepEqual(stageHosts("setup", parts), ["api.example.com", "registry.npmjs.org"]);
   assert.deepEqual(stageHosts("check", parts), ["api.example.com"]);
   assert.deepEqual(stageHosts("e2e", parts), ["api.example.com"]);
+  // 性能の比較と複雑さの道具は check と同じ。ミューテーションはプロジェクトの環境をそろえ直す（#372）
+  assert.deepEqual(stageHosts("perf", parts), ["api.example.com"]);
+  assert.deepEqual(stageHosts("complexity", parts), ["api.example.com"]);
+  assert.deepEqual(stageHosts("mutation", parts), ["api.example.com", "registry.npmjs.org"]);
 });
 
 test("効かない OS では、理由を持った unavailable のセッションになり、コマンドを包まない", async () => {
@@ -221,4 +226,34 @@ test("probeFailureReason：ユーザー名前空間の権限の失敗なら、Ap
   assert.match(userns, /apparmor_restrict_unprivileged_userns/);
   const other = probeFailureReason(2, "bwrap: something else\n");
   assert.equal(other, "srt でコマンドを起動できません（終了コード 2: bwrap: something else）");
+});
+
+test("sandboxOutsideItems：enforce で効いているときだけ、外で動かしたコマンドを承認判定に渡す（#372）", () => {
+  const command = { stage: "perf", command: "npm run perf", reason: "設定", denied: [] } as const;
+  const record: SandboxRecord = {
+    mode: "enforce",
+    status: "active",
+    platform: "linux",
+    reason: null,
+    network: [
+      { stage: "check", hosts: [] },
+      { stage: "perf", hosts: [] },
+      { stage: "mutation", hosts: ["registry.npmjs.org"] },
+    ],
+    writable: [],
+    commands: [
+      { ...command, status: "outside" },
+      { ...command, stage: "check", status: "sandboxed", reason: null },
+    ],
+    observedHosts: [],
+    unverified: [],
+  };
+  assert.deepEqual(sandboxOutsideItems(record), ["perf: npm run perf（設定）"]);
+  assert.deepEqual(sandboxOutsideItems({ ...record, mode: "observe" }), []);
+  assert.deepEqual(sandboxOutsideItems({ ...record, status: "unavailable" }), []);
+  assert.deepEqual(sandboxOutsideItems(null), []);
+  // PR の本文には、動かした段の接続先だけを書く
+  const section = formatSandboxSection(record);
+  assert.match(section, /許した接続先（性能の比較）/);
+  assert.doesNotMatch(section, /ミューテーションの道具/);
 });

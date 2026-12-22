@@ -53,7 +53,14 @@ import {
   summarizeParameterize,
 } from "./parameterize.ts";
 import { runQualityTool } from "./quality-tool-run.ts";
-import { loadPacks, qualityToolsFor, type StackPack, testDeclarationFor } from "./stack-pack.ts";
+import type { SandboxSession } from "./sandbox.ts";
+import {
+  loadPacks,
+  type PackToolSandbox,
+  qualityToolsFor,
+  type StackPack,
+  testDeclarationFor,
+} from "./stack-pack.ts";
 import {
   emptyTestLinks,
   formatTestLinksLines,
@@ -425,6 +432,8 @@ export type TestQualityOptions = {
   readonly env?: NodeJS.ProcessEnv;
   /** 同梱のスタックパック。省略時は packages/cli/packs から読む */
   readonly packs?: readonly StackPack[];
+  /** 複雑さとミューテーションの道具を包むサンドボックス（docs/decisions.md「#372」）。省略時は包まない */
+  readonly sandbox?: SandboxSession | null;
 };
 
 /**
@@ -621,7 +630,11 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
       .filter((c) => c.status !== "D" && !NON_CODE_EXTENSIONS.has(extensionOf(c.path)))
       .map((c) => c.path);
     if (codeFiles.length === 0) return done(emptyComplexity("no_files", null));
-    const groups: { tool: ComplexityToolUse; paths: readonly string[] }[] = [];
+    const groups: {
+      tool: ComplexityToolUse;
+      paths: readonly string[];
+      sandbox: PackToolSandbox | null;
+    }[] = [];
     let unmeasured: string[] = [];
     if (settings.complexityCommand !== null) {
       groups.push({
@@ -633,6 +646,7 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
           packId: null,
         },
         paths: codeFiles,
+        sandbox: null,
       });
     } else {
       const chosen = qualityToolsFor("complexity", codeFiles, packs);
@@ -650,6 +664,7 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
                 }
               : { id: tool.id, version: null, command: replaced, origin: "env", packId },
           paths,
+          sandbox: tool.sandbox,
         });
       }
       const measured = new Set(chosen.flatMap((c) => c.paths));
@@ -697,6 +712,11 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
             env,
             timeoutMs: deadline - Date.now(),
             logPath: join(outDir, "logs", `complexity-${index}-${side}.log`),
+            sandbox:
+              options.sandbox?.wrapper("complexity", root, {
+                hosts: group.sandbox?.registries ?? [],
+              }) ?? null,
+            cacheEnv: group.sandbox?.cacheEnv ?? [],
           });
           if (run.kind !== "ok") {
             return done({

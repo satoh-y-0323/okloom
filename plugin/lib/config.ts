@@ -112,10 +112,18 @@ export function relaxedModeTargets(modes: VerificationModes): ModeTarget[] {
 }
 
 /**
- * サンドボックスの外で動かせる、検証ゲートの段（設定の sandbox.outside。docs/decisions.md「#348」）。
+ * サンドボックスの外で動かせる段（設定の sandbox.outside。docs/decisions.md「#348」「#372」）。検証ゲートの setup・check・
+ * e2e と、性能の比較（perf）・テストの品質の複雑さの道具（complexity）・ミューテーションの道具（mutation）。
  * 外で動かした段は「未確認（サンドボックスの外）」として記録する
  */
-export const SANDBOX_OUTSIDE_STAGES = ["setup", "check", "e2e"] as const;
+export const SANDBOX_OUTSIDE_STAGES = [
+  "setup",
+  "check",
+  "e2e",
+  "perf",
+  "complexity",
+  "mutation",
+] as const;
 export type SandboxOutsideStage = (typeof SANDBOX_OUTSIDE_STAGES)[number];
 
 /**
@@ -131,7 +139,7 @@ export type SandboxSettings = {
   readonly deny: readonly string[];
   /** worktree・一時ディレクトリのほかに書き込みを許すパス（`~` は家のディレクトリ） */
   readonly allowWrite: readonly string[];
-  /** サンドボックスの外で動かす検証ゲートの段（中で動かない道具を使う段） */
+  /** サンドボックスの外で動かす段（中で動かない道具を使う段） */
   readonly outside: readonly SandboxOutsideStage[];
 };
 

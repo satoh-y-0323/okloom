@@ -207,6 +207,7 @@ import {
   openSandbox,
   SANDBOX_UNVERIFIED,
   type SandboxSession,
+  sandboxOutsideItems,
 } from "./sandbox.ts";
 import { loadPacks, stackNotesAtRef } from "./stack-pack.ts";
 import {
@@ -1686,6 +1687,8 @@ export type PassedResult = {
   readonly workerSummary: string;
   /** 合格した回のテストの品質の硬いルールの結果（#347）。動かしていなければ（modes.testQuality が off）null */
   readonly testQuality: TestQualityResult | null;
+  /** この実行のサンドボックス。自動マージで回し直す ①② も包む（#372） */
+  readonly sandbox: SandboxSession;
 };
 
 /**
@@ -1953,12 +1956,17 @@ async function runAttempts(
       runDir: join(runDir, PERF_BASE_DIR),
       env,
       output,
+      sandbox: sandbox.wrapper("setup", baseWorkDir, { writable: [baseWorktree] }),
     }).then((failure) =>
       failure === null
         ? { ok: true as const, workDir: baseWorkDir }
         : { ok: false as const, reason: failure.reason },
     );
     return perfBase;
+  };
+  /** サンドボックスの記録を、PR の本文・承認判定・人に回すときに読めるよう書き直す（#348） */
+  const saveSandbox = (): void => {
+    if (sandbox.status !== "off") log.update({ sandbox: sandbox.record() });
   };
   const beforeSetup = stopIfSignaled("setup");
   if (beforeSetup !== undefined) return beforeSetup;
@@ -1998,6 +2006,7 @@ async function runAttempts(
           skippedBy: context.baseCheckSkippedBy ?? null,
           timeoutMs: DEFAULT_COMMAND_TIMEOUT_MS,
           log: output.stdout,
+          sandbox,
         });
   log.update({ baseCheck: baseCheck.record });
   if (baseCheck.record.status === "skipped") {
@@ -2248,7 +2257,7 @@ async function runAttempts(
     });
     const gateSummary = summarizeGate(gateDir, gate);
     // サンドボックスの記録を、PR の本文と人に回すときに読めるよう、ゲートのたびに書き直す（#348）
-    if (sandbox.status !== "off") log.update({ sandbox: sandbox.record() });
+    saveSandbox();
     if (gate.e2eRetry !== null) {
       // 同じコミットで E2E だけをやり直した（decisions.md「M4 #149」）
       output.stdout(
@@ -2299,7 +2308,9 @@ async function runAttempts(
                 },
           outDir: join(runDir, qualityDir),
           env,
+          sandbox,
         });
+        saveSandbox();
         qualitySummary = testQualityAttemptSummary(qualityDir, quality);
         output.stdout(
           `${attempt} 回目：テストの品質（${qualityMode}）：${summarizeTestQuality(quality)}\n`,
@@ -2381,7 +2392,7 @@ async function runAttempts(
           budget: formatBudgetSection(evaluatorBudget, evaluatorLimits),
           ...(pluginDirs === undefined ? {} : { pluginDirs }),
         });
-        if (sandbox.status !== "off") log.update({ sandbox: sandbox.record() });
+        saveSandbox();
         reportSweep(output, attempt, "評価役", evaluation.leftoverProcesses);
         budget.add(evaluation.costUsd);
         reports = [...reports, ...evaluation.reports];
@@ -2459,13 +2470,19 @@ async function runAttempts(
           output.stdout(
             `${attempt} 回目：新旧の性能を測ります（新旧それぞれ暖機 1 回と ${perfSettings.runs} 回を交互に）\n`,
           );
+          const perfWrappers = {
+            old: sandbox.wrapper("perf", base.workDir),
+            new: sandbox.wrapper("perf", workDir),
+          };
           const measured = await measurePerf({
             settings: perfSettings,
             dirs: { old: base.workDir, new: workDir },
             outDir: join(runDir, perfDir),
             env,
             timeoutMs: () => launchLimits(budget.status(), DEFAULT_COMMAND_TIMEOUT_MS).timeoutMs,
+            sandbox: perfWrappers,
           });
+          saveSandbox();
           if (!measured.ok) {
             const { failure } = measured;
             const reason = `${failure.side === "old" ? "ベース" : "候補"}のコミットの性能のテスト（${failure.command}）が止まりました: ${failure.reason}`;
@@ -2514,6 +2531,8 @@ async function runAttempts(
             baseCommit,
             headCommit,
             machine: machineOf(),
+            sandbox:
+              perfWrappers.new === null ? "off" : perfWrappers.new.inside ? "inside" : "outside",
           };
           writeFileSync(
             join(runDir, perfDir, PERF_RESULT_FILE),
@@ -2693,6 +2712,7 @@ async function runAttempts(
           finalGate = { ...updated.gate, reproduction: gate.reproduction };
           baselineUpdate = updated.update;
         }
+        saveSandbox();
         return await context.outlet.passed({
           headCommit: baselineUpdate?.commit ?? headCommit,
           gate: finalGate,
@@ -2702,6 +2722,7 @@ async function runAttempts(
           observed,
           workerSummary: workerOutput.summary,
           testQuality: quality,
+          sandbox,
         });
       }
       const feedback = formatEvaluationFeedback(evaluation);
@@ -2951,12 +2972,7 @@ export function judgePassed(input: {
         ? (input.testQuality.reason ?? "確かめられませんでした")
         : null,
     // enforce のサンドボックスの外で動かしたコマンドがあれば人に回す（#348）
-    sandboxOutside:
-      summary.sandbox?.mode === "enforce" && summary.sandbox.status === "active"
-        ? summary.sandbox.commands
-            .filter((c) => c.status === "outside")
-            .map((c) => `${c.stage}: ${c.command}（${c.reason ?? "理由の記録なし"}）`)
-        : [],
+    sandboxOutside: sandboxOutsideItems(summary.sandbox),
     modes: input.config.modes,
     profile: input.config.profile,
     // 障害の重大度とセキュリティの事案（M6 #199）。取り込んだときのラベルで決める
@@ -3137,6 +3153,11 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       e2eTurn: context.e2eTurn,
       locks: context.locks,
       by: context.by,
+      sandbox: {
+        session: context.sandbox,
+        mode: context.config.modes.sandbox,
+        settings: context.config.sandbox,
+      },
       stop: () => {
         found.stop = context.stopGuard("merge");
         return found.stop === null ? null : formatStopReason(found.stop);

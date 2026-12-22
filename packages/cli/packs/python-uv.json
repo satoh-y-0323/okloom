@@ -182,7 +182,28 @@
           "title": "lizard（PyPI）：対応する言語・CCN と引数の数・版の履歴",
           "retrievedAt": "2026-12-20"
         }
-      ]
+      ],
+      "sandbox": {
+        "registries": ["pypi.org", "files.pythonhosted.org"],
+        "cacheEnv": ["UV_CACHE_DIR", "UV_TOOL_DIR"],
+        "sources": [
+          {
+            "url": "https://docs.astral.sh/uv/concepts/indexes/",
+            "title": "uv: Package indexes（既定は PyPI。Simple API は pypi.org、ファイルは files.pythonhosted.org）",
+            "retrievedAt": "2026-12-22"
+          },
+          {
+            "url": "https://docs.astral.sh/uv/reference/environment/",
+            "title": "uv: Environment variables（UV_CACHE_DIR・UV_TOOL_DIR）",
+            "retrievedAt": "2026-12-22"
+          },
+          {
+            "url": "https://docs.astral.sh/uv/reference/storage/",
+            "title": "uv: Storage（道具の置き場所の既定は ~/.local/share/uv/tools。UV_TOOL_DIR で移す）",
+            "retrievedAt": "2026-12-22"
+          }
+        ]
+      }
     },
     {
       "id": "mutmut-mutation",
@@ -218,6 +239,27 @@
         },
         "outputs": ["mutants"],
         "projectSettings": "プロジェクトの pyproject.toml の [tool.mutmut]（テストが読むデータのファイルを写す also_copy、変異を作る場所の source_paths など）"
+      },
+      "sandbox": {
+        "registries": ["pypi.org", "files.pythonhosted.org"],
+        "cacheEnv": ["UV_CACHE_DIR", "UV_TOOL_DIR"],
+        "sources": [
+          {
+            "url": "https://docs.astral.sh/uv/concepts/indexes/",
+            "title": "uv: Package indexes（既定は PyPI。Simple API は pypi.org、ファイルは files.pythonhosted.org）",
+            "retrievedAt": "2026-12-22"
+          },
+          {
+            "url": "https://docs.astral.sh/uv/reference/environment/",
+            "title": "uv: Environment variables（UV_CACHE_DIR・UV_TOOL_DIR）",
+            "retrievedAt": "2026-12-22"
+          },
+          {
+            "url": "https://docs.astral.sh/uv/reference/storage/",
+            "title": "uv: Storage（道具の置き場所の既定は ~/.local/share/uv/tools。UV_TOOL_DIR で移す）",
+            "retrievedAt": "2026-12-22"
+          }
+        ]
       }
     }
   ],

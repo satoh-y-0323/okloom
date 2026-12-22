@@ -11,6 +11,7 @@ import {
 } from "./base-check.ts";
 import { parseConfig } from "./config.ts";
 import { ForgeError, LABEL_BASE_FAILING_OK, type LabelEvent } from "./forge.ts";
+import type { SandboxSession } from "./sandbox.ts";
 import type { Permission } from "./trust.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "okloom-base-check-"));
@@ -174,4 +175,62 @@ test("ラベルは、付けた最後の人が人のアカウントで書き込�
   );
   assert.equal(unreadable.by, null);
   assert.match(unreadable.ignored ?? "", /読めませんでした: network/);
+});
+
+test("enforce のサンドボックスの中で落ちたら、ベースが壊れているとは限らないことと、止めた操作と直し方を添える（#372）", async () => {
+  const command = `${node} -e "process.exit(1)"`;
+  const session = (mode: "enforce" | "observe"): SandboxSession => ({
+    status: "active",
+    wrapper: () => ({
+      inside: true,
+      wrap: async (line) => ({ command: line, finish: () => {} }),
+    }),
+    outside: () => {},
+    record: () => ({
+      mode,
+      status: "active",
+      platform: "linux",
+      reason: null,
+      network: [],
+      writable: [],
+      commands: [
+        {
+          stage: "check",
+          command,
+          status: "sandboxed",
+          reason: null,
+          denied: [
+            "deny network-outbound example.com:443 (host is not on the allow list)",
+            "deny file-write-create /home/someone/.cache/x",
+          ],
+        },
+      ],
+      observedHosts: [],
+      unverified: [],
+    }),
+    close: async () => {},
+  });
+  const runWith = (name: string, mode: "enforce" | "observe") =>
+    runBaseCheck({
+      config: configOf({ check: { commands: [command] } }),
+      workDir: dir,
+      runDir: join(dir, name),
+      env: process.env,
+      skippedBy: null,
+      timeoutMs: 60_000,
+      log: () => {},
+      sandbox: session(mode),
+    });
+  const { record, stop } = await runWith("sandbox-enforce", "enforce");
+  assert.equal(stop, true);
+  assert.deepEqual(record.sandbox, { deniedHosts: ["example.com:443"], deniedWrites: 1 });
+  assert.match(record.reason ?? "", /ベースが壊れているのではなく/);
+  assert.match(record.reason ?? "", /sandbox\.outside に check/);
+  assert.equal(record.reason?.includes("/home/someone"), false);
+  const comment = formatBaseCheckComment({ runId: "r", headline: record.reason ?? "", record });
+  assert.match(comment, /サンドボックスの中で動かないだけなら/);
+  // observe は止めないので、サンドボックスのせいにしない
+  const observed = await runWith("sandbox-observe", "observe");
+  assert.equal(observed.record.sandbox, undefined);
+  assert.doesNotMatch(observed.record.reason ?? "", /サンドボックス/);
 });

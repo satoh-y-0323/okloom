@@ -4,10 +4,14 @@
  * ゲートのコマンドと同じく、クラウドの認証情報（cloud-env.ts）とランナーの内部の環境変数（projectCommandEnv）を除いた
  * 環境で起動し、時間の上限を超えたら子孫ごと止める。cleanupDirs を渡せば、道具が終わった後に、その中で起動されたまま
  * 残ったプロセスを止める（runClaude と同じ leftover-processes.ts。Windows はジョブオブジェクトにも入れる）。
- * ミューテーションの道具はプロジェクトのテストを動かすので、テストが起動したサーバーなどが残らないようにする
+ * ミューテーションの道具はプロジェクトのテストを動かすので、テストが起動したサーバーなどが残らないようにする。
+ *
+ * sandbox を渡せば、サンドボックスで包んでシェルで起動する（docs/decisions.md「#372」）。包むときは、道具を取ってきて
+ * 置く場所（cacheEnv の環境変数）を起動ごとの一時ディレクトリに移し、成功・失敗・時間切れのどれでも、終わったら消す
  */
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { killTree } from "./claude.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
@@ -18,6 +22,7 @@ import {
   startJobKeeper,
   sweepLeftoverProcesses,
 } from "./leftover-processes.ts";
+import { type CommandWrapper, quoteArgv } from "./sandbox.ts";
 
 export type ToolRun =
   | { readonly kind: "ok"; readonly stdout: string }
@@ -31,6 +36,10 @@ export type ToolRunOptions = {
   readonly logPath: string;
   /** 道具が終わった後に、残ったプロセスを探して止めるディレクトリ。渡さなければ探さない */
   readonly cleanupDirs?: readonly string[];
+  /** 道具を包むサンドボックス。省略時は包まない */
+  readonly sandbox?: CommandWrapper | null;
+  /** 道具を取ってきて置く場所を決める環境変数の名前（スタックパックの tools の sandbox.cacheEnv）。包むときだけ使う */
+  readonly cacheEnv?: readonly string[];
 };
 
 export type ToolRunResult = ToolRun & {
@@ -40,10 +49,44 @@ export type ToolRunResult = ToolRun & {
   readonly leftoverWarning: string | null;
 };
 
+/** シェルが、コマンドが見つからないときに返す終了コード（POSIX） */
+const COMMAND_NOT_FOUND = 127;
+
 /** 道具を動かす。時間の上限が 0 以下なら動かさずに timeout を返す */
 export async function runQualityTool(
   argv: readonly string[],
   options: ToolRunOptions,
+): Promise<ToolRunResult> {
+  const sandbox = options.sandbox ?? null;
+  if (sandbox === null || argv.length === 0 || options.timeoutMs <= 0) {
+    return await runTool(argv, options, null);
+  }
+  const names = sandbox.inside ? (options.cacheEnv ?? []) : [];
+  const cache = names.length === 0 ? null : mkdtempSync(join(tmpdir(), "okloom-tool-cache-"));
+  try {
+    const env = { ...options.env };
+    for (const name of cache === null ? [] : names) {
+      const dir = join(cache as string, name);
+      mkdirSync(dir);
+      env[name] = dir;
+    }
+    const wrapped = await sandbox.wrap(quoteArgv(argv));
+    try {
+      // 外で動かす段（設定の sandbox.outside）は、記録だけして、包まないときと同じ形で起動する
+      return await runTool(argv, { ...options, env }, sandbox.inside ? wrapped.command : null);
+    } finally {
+      wrapped.finish();
+    }
+  } finally {
+    if (cache !== null) rmSync(cache, { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+
+/** launched は、包んだときにシェルで起動する 1 行。包まなければ null */
+async function runTool(
+  argv: readonly string[],
+  options: ToolRunOptions,
+  launched: string | null,
 ): Promise<ToolRunResult> {
   const cleanupDirs = options.cleanupDirs ?? [];
   let job: JobKeeper | null = null;
@@ -53,7 +96,7 @@ export async function runQualityTool(
     if ("unavailable" in started) jobWarning = started.unavailable;
     else job = started;
   }
-  const run = await spawnTool(argv, options, job);
+  const run = await spawnTool(argv, options, job, launched);
   if (cleanupDirs.length === 0) {
     job?.close();
     return { ...run, leftoverProcesses: [], leftoverWarning: null };
@@ -84,6 +127,7 @@ function spawnTool(
   argv: readonly string[],
   options: ToolRunOptions,
   job: JobKeeper | null,
+  launched: string | null,
 ): Promise<ToolRun> {
   return new Promise((resolvePromise) => {
     const [program, ...args] = argv;
@@ -102,10 +146,10 @@ function spawnTool(
     try {
       // シェルに渡すときは引数ごとに引用した 1 つのコマンドの文字列にする（引数の配列とシェルは一緒に渡さない）
       child = spawn(
-        viaShell ? [program, ...args].map(quoteForCmd).join(" ") : program,
-        viaShell ? [] : args,
+        launched ?? (viaShell ? [program, ...args].map(quoteForCmd).join(" ") : program),
+        launched !== null || viaShell ? [] : args,
         {
-          shell: viaShell,
+          shell: launched !== null || viaShell,
           cwd: options.cwd,
           // クラウドの認証情報とランナーの内部の変数を渡さない（gate.ts の executeCommand と同じ）
           env: projectCommandEnv(withoutCloudCredentials(options.env), argv.join(" ")),
@@ -148,6 +192,11 @@ function spawnTool(
         resolvePromise({
           kind: "timeout",
           reason: `時間の上限（${timeoutMs} ミリ秒）を超えました`,
+        });
+      } else if (launched !== null && exitCode === COMMAND_NOT_FOUND) {
+        resolvePromise({
+          kind: "unavailable",
+          reason: `${program} を起動できません（入っていないかもしれません）: ${tailOf(stderr)}`,
         });
       } else if (exitCode !== 0) {
         resolvePromise({

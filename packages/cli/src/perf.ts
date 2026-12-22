@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { PERF_BUILTIN_METRIC, type PerfDirection, type PerfSettings } from "./config.ts";
 import { type CommandExit, executeCommand } from "./gate.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
+import type { CommandWrapper } from "./sandbox.ts";
 
 /** 比較ごとの出力先（`perf-<n>/`）に書く、判定と回ごとの値 */
 export const PERF_RESULT_FILE = "perf.json";
@@ -105,7 +106,17 @@ export type PerfRecord = PerfJudgment & {
   readonly baseCommit: string;
   readonly headCommit: string;
   readonly machine: PerfMachine;
+  /** サンドボックスの中で測ったか（#372 で足した項目。古い記録にはなく、そのころは包んでいない） */
+  readonly sandbox?: PerfSandbox;
 };
+
+/**
+ * 測ったときのサンドボックス。inside：新旧とも中で測った。outside：設定の sandbox.outside で外で測った。
+ * off：サンドボックスを使っていないか、この環境では効かない。包むと起動と見張りの時間が乗るので、違うものどうしの
+ * 値は比べられない
+ */
+export const PERF_SANDBOX = ["inside", "outside", "off"] as const;
+export type PerfSandbox = (typeof PERF_SANDBOX)[number];
 
 /** 測定が途中で止まった（コマンドが落ちた・結果が読めない） */
 export type PerfFailure = {
@@ -346,6 +357,7 @@ export type PerfExecute = (
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
   logPath: string,
+  sandbox?: CommandWrapper | null,
 ) => Promise<CommandExit>;
 
 /**
@@ -353,8 +365,8 @@ export type PerfExecute = (
  * （Windows の Python などは OS の文字コードで書く。検証ゲートと同じ。docs/decisions.md「#318」）
  */
 function executeWith(encoding: string | null): PerfExecute {
-  return (command, cwd, env, timeoutMs, logPath) =>
-    executeCommand(command, cwd, env, timeoutMs, logPath, encoding);
+  return (command, cwd, env, timeoutMs, logPath, sandbox) =>
+    executeCommand(command, cwd, env, timeoutMs, logPath, encoding, { sandbox: sandbox ?? null });
 }
 
 /**
@@ -374,6 +386,11 @@ export async function measurePerf(input: {
    * UTF-8 として読める行はどちらでもそのまま残す。execute を渡したときは使わない
    */
   readonly outputEncoding?: string | null;
+  /**
+   * コマンドを包むサンドボックス（docs/decisions.md「#372」）。比べ方が偏らないよう、新旧の両方を同じように包む。
+   * 包む準備と後片付けは wallMs に入れない（中での起動の時間は入る）。省略時は包まない
+   */
+  readonly sandbox?: Readonly<Record<PerfSide, CommandWrapper | null>>;
   /** 時計（ミリ秒）。テストで差し替える */
   readonly now?: () => number;
 }): Promise<PerfMeasurement> {
@@ -397,15 +414,27 @@ export async function measurePerf(input: {
     let wallMs = 0;
     for (const [index, command] of settings.commands.entries()) {
       const logName = `${name}-${index + 1}.log`;
-      const started = now();
-      const exit = await execute(
-        command,
-        dirs[side],
-        env,
-        input.timeoutMs(),
-        join(outDir, logName),
-      );
-      wallMs += now() - started;
+      const wrapped = (await input.sandbox?.[side]?.wrap(command)) ?? null;
+      let exit: CommandExit;
+      try {
+        const started = now();
+        exit = await execute(
+          command,
+          dirs[side],
+          env,
+          input.timeoutMs(),
+          join(outDir, logName),
+          wrapped === null
+            ? null
+            : {
+                inside: true,
+                wrap: async () => ({ command: wrapped.command, finish: () => {} }),
+              },
+        );
+        wallMs += now() - started;
+      } finally {
+        wrapped?.finish();
+      }
       const problem = exitProblem(exit);
       if (problem !== null) {
         return {
@@ -534,6 +563,12 @@ export function formatPerfSection(record: PerfRecord): string {
     formatPerfJudgment(record),
     "",
     `新旧それぞれ ${record.runs} 回（暖機の ${record.warmup} 回を除く）、旧 ${record.baseCommit.slice(0, 7)} と新 ${record.headCommit.slice(0, 7)} を交互に測りました。マシン: ${m.platform}/${m.arch}・CPU ${m.cpus} 個・Node ${m.nodeVersion}`,
+    ...(record.sandbox === "inside"
+      ? [
+          "",
+          "新旧ともサンドボックスの中で測りました。中での起動と見張りの時間が値に乗るので、サンドボックスの外で測ったほかの記録の値とは比べられません。",
+        ]
+      : []),
   ].join("\n");
 }
 

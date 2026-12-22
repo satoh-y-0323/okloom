@@ -168,7 +168,7 @@ test("作業役のサンドボックス（sandbox）を読む。広すぎる接�
       allow: ["registry.example.com", "*.cdn.example.com", "api.example.com:8443"],
       deny: ["bad.example.com"],
       allowWrite: ["~/.cache/tool", "build/"],
-      outside: ["e2e"],
+      outside: ["e2e", "perf", "complexity", "mutation"],
     },
   });
   assert.ok(result.ok);
@@ -177,7 +177,7 @@ test("作業役のサンドボックス（sandbox）を読む。広すぎる接�
     allow: ["registry.example.com", "*.cdn.example.com", "api.example.com:8443"],
     deny: ["bad.example.com"],
     allowWrite: ["~/.cache/tool", "build/"],
-    outside: ["e2e"],
+    outside: ["e2e", "perf", "complexity", "mutation"],
   });
   const broken = validateConfig({
     ...minimal,
