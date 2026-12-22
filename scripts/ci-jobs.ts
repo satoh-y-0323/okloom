@@ -104,6 +104,7 @@ export const SAMPLES_E2E_PATHS: readonly string[] = [
   "packages/cli/src/baseline.ts",
   "packages/cli/src/baseline-format.ts",
   "packages/cli/src/readiness.ts",
+  "packages/cli/src/sandbox-observe.ts",
   "packages/cli/src/command-discovery.ts",
   "packages/cli/src/test-paths.ts",
   "packages/cli/src/stack.ts",

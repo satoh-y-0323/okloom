@@ -39,6 +39,8 @@ import { type EvalSet, evalSetProblems } from "./eval-set.ts";
 import { executeCommand } from "./gate.ts";
 import { platformAvailability } from "./mobile-platforms.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
+import type { CommandWrapper } from "./sandbox.ts";
+import type { Observer, SandboxObservation } from "./sandbox-observe.ts";
 import type { Project } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
 import { discoverTestPaths, type TestPathReport } from "./test-paths.ts";
@@ -87,6 +89,11 @@ export type CommandResult = Candidate & {
    * 動かしたか、OS ごとの E2E でなければ書かない
    */
   readonly unverifiedPlatform?: string;
+  /**
+   * observe のサンドボックスの中で 1 回動かした結果（#374）。判定（verdict）は外で動かした結果で決める。中で動かして
+   * いなければ書かない
+   */
+  readonly sandboxOutcome?: Outcome;
 };
 
 export const GAP_KINDS = [
@@ -157,6 +164,8 @@ export type DraftConfig = {
    * （decisions.md「M5 #166」）。M5 #166 より前の報告にはない
    */
   readonly profile?: ProcessProfile;
+  /** 許す接続先。人が設定に書いたものに、observe で足りなかったものを足す（decisions.md「#374」）。なければ書かない */
+  readonly sandbox?: { readonly allow: readonly string[] };
   /**
    * 障害の Issue の見分け方。`okloom init --project-layer` が既定のラベルを書き、障害用の Issue テンプレートと
    * そろえる（decisions.md「M6 #199」）。コマンドの報告（`--commands`）には入れない
@@ -180,6 +189,8 @@ export type ProjectReport = {
    * 単体テストなどの置き場所を見つけた根拠と、入れなかったもの（decisions.md「M6 #222」）。M6 #222 より前の報告にはない
    */
   readonly tests?: TestPathReport;
+  /** observe のサンドボックスで見えた接続先と根拠（#374）。サンドボックスが効かなければ書かない */
+  readonly sandbox?: SandboxObservation;
   /** 設定の案。置き場所は `<path>/.okloom/config.json` */
   readonly config: DraftConfig;
   /** 案を設定の検証（config.ts の validateConfig）にかけて出た問題。通れば空 */
@@ -204,8 +215,13 @@ export type ReadinessFile = {
   readonly projects: readonly ProjectReport[];
 };
 
-/** 1 つのコマンドを動かす関数。テストで差し替える */
-export type Executor = (command: string, cwd: string, timeoutMs: number) => Promise<Attempt>;
+/** 1 つのコマンドを動かす関数。テストで差し替える。sandbox を渡せば包んで動かす（#374） */
+export type Executor = (
+  command: string,
+  cwd: string,
+  timeoutMs: number,
+  sandbox?: CommandWrapper,
+) => Promise<Attempt>;
 
 /** 進み具合を伝える関数 */
 export type Progress = (text: string) => void;
@@ -339,6 +355,8 @@ export type RunOptions = {
    * mobile-platforms.ts の判定（環境変数 OKLOOM_MOBILE_PLATFORMS があればそれ）
    */
   readonly platformReason?: (platform: MobilePlatform) => string | null;
+  /** observe のサンドボックスで動かす口（#374）。省略時は外でだけ動かす */
+  readonly observer?: Observer;
 };
 
 /** 既定の、スマホの OS を動かせるかの判定 */
@@ -370,6 +388,9 @@ export function verdictLabel(verdict: Verdict): string {
  * 1 つのプロジェクトの候補を動かす。setup は 1 回ずつ順に動かし、落ちたらそこで止めて check と E2E を動かさない。
  * check と E2E は、全部を 1 巡ずつ runs 回繰り返す（前の回の結果が後の回に響くものも見つけるため）。
  * 1 回目に「コマンドがない」になったものは繰り返さない。E2E の 1 回目の前後で、作ったファイルを証拠として拾う。
+ *
+ * observer があれば（#374）、setup は先に observe で動かし、落ちたときだけ外で動かし直す（外で先に動かすと、取ってきた
+ * 依存のキャッシュで接続先が見えなくなる）。check と E2E は、外で全部通ったものだけを終わりに 1 回ずつ observe で動かす。
  */
 export async function runProject(
   project: ProjectCommands,
@@ -384,6 +405,7 @@ export async function runProject(
       evidence: string[];
       reason: string | null;
       unverifiedPlatform?: string;
+      sandboxOutcome?: Outcome;
     }
   >();
   const platformReason = options.platformReason ?? defaultPlatformReason;
@@ -411,12 +433,37 @@ export async function runProject(
     return outcome;
   };
 
+  /** observe のサンドボックスで 1 回動かす。動かさなければ null */
+  const observe = async (candidate: Candidate): Promise<Attempt | null> => {
+    if (options.observer === undefined) return null;
+    options.progress(`  ${candidate.stage}（observe） ${candidate.command} …\n`);
+    const attempt = await options.observer.run(
+      { stage: candidate.stage, command: candidate.command },
+      projectAbs,
+      options.timeoutMs,
+    );
+    const entry = state.get(candidate);
+    if (attempt === null || entry === undefined) return null;
+    entry.sandboxOutcome = outcomeOf(attempt);
+    options.progress(
+      `    ${verdictLabel(entry.sandboxOutcome)}（${seconds(attempt.durationMs)}）\n`,
+    );
+    return attempt;
+  };
+
   options.progress(`${project.path}（${projectAbs}）\n`);
   let setupFailed: Candidate | null = null;
   for (const candidate of project.candidates.filter((c) => c.stage === "setup")) {
     if (setupFailed !== null) {
       const entry = state.get(candidate);
       if (entry !== undefined) entry.reason = `setup の ${setupFailed.command} が通らなかった`;
+      continue;
+    }
+    const observed = await observe(candidate);
+    if (observed !== null && outcomeOf(observed) === "pass") {
+      const entry = state.get(candidate);
+      entry?.attempts.push(observed);
+      entry?.outcomes.push("pass");
       continue;
     }
     if ((await once(candidate, "setup")) !== "pass") setupFailed = candidate;
@@ -448,6 +495,11 @@ export async function runProject(
         }
       }
     }
+    for (const candidate of repeated) {
+      // スマホの OS ごとの E2E は、いつも外で動かす（エミュレーターとシミュレーターは中で動かない。#348）
+      if (candidate.platform !== undefined) continue;
+      if (verdictOf(state.get(candidate)?.outcomes ?? []) === "pass") await observe(candidate);
+    }
   }
   return project.candidates.map((candidate) => {
     const entry = state.get(candidate) ?? {
@@ -466,6 +518,7 @@ export async function runProject(
       ...(entry.unverifiedPlatform === undefined
         ? {}
         : { unverifiedPlatform: entry.unverifiedPlatform }),
+      ...(entry.sandboxOutcome === undefined ? {} : { sandboxOutcome: entry.sandboxOutcome }),
     };
   });
 }
@@ -530,6 +583,11 @@ export function assessProject(
   results: readonly CommandResult[],
   view: RepoView,
   evalSet: EvalSet,
+  /** 人が設定に書いた sandbox.allow と、observe の結果（#374） */
+  sandbox: {
+    readonly allow: readonly string[];
+    readonly observation: SandboxObservation | null;
+  } = { allow: [], observation: null },
 ): ProjectReport {
   const gaps: Gap[] = [];
   const of = (stage: Stage) => results.filter((r) => r.stage === stage);
@@ -638,6 +696,7 @@ export function assessProject(
       commands: [],
     });
   }
+  const allow = [...sandbox.allow, ...(sandbox.observation?.added ?? []).map((a) => a.host)];
   const config: DraftConfig = {
     version: 1,
     setup: passing("setup").map((r) => r.command),
@@ -655,6 +714,7 @@ export function assessProject(
     maxFailures: DEFAULT_MAX_FAILURES,
     approval: { ...DEFAULT_APPROVAL },
     profile: DEFAULT_PROFILE,
+    ...(allow.length === 0 ? {} : { sandbox: { allow } }),
   };
   const validation = validateConfig(JSON.parse(JSON.stringify(config)));
   const configProblems = validation.ok ? [] : validation.problems;
@@ -677,6 +737,7 @@ export function assessProject(
     },
     gaps,
     tests: testPaths,
+    ...(sandbox.observation === null ? {} : { sandbox: sandbox.observation }),
     config,
     configProblems,
   };
@@ -846,7 +907,7 @@ export function shellExecutor(logDir: string): Executor {
   const { NODE_TEST_CONTEXT: _, OKLOOM_RUN_ID: __, ...env } = process.env;
   const encoding = systemFallbackEncoding();
   let count = 0;
-  return async (command, cwd, timeoutMs) => {
+  return async (command, cwd, timeoutMs, sandbox) => {
     count++;
     const missing = missingProgram(command, cwd, env);
     if (missing !== null) {
@@ -867,6 +928,7 @@ export function shellExecutor(logDir: string): Executor {
       timeoutMs,
       join(logDir, `${count}.log`),
       encoding,
+      { sandbox: sandbox ?? null },
     );
     return {
       exitCode: exit.exitCode,

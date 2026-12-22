@@ -2304,6 +2304,22 @@ PR #376 の CI の `check (windows-latest, Node 26.x)` で同じテストが落�
 | 直し方（原則に沿って親の Claude が 2026-12-22 に推奨のとおり決め、satoh-y-0323 に報告しました） | 公開の workflow の check の手順（steps）と上限を、CI の check と同じにした。`scripts/workflows.test.ts` が、2 つの check の手順・OS と Node の組み合わせ・上限が同じかを確かめる | CI で通る条件と公開の条件を同じにする。次に CI の check を変えたとき、公開の workflow を直し忘れると `npm run check` が落ちる。workflow を呼び出し可能な形（`workflow_call`）にまとめる案は、CI の check のジョブの形（変えたパスでジョブを選ぶ前の段）まで変えることになるので取らなかった |
 | 確かめ方 | 前の `release.yml` で `workflows.test.ts` を動かすと、手順と上限の 2 件が落ちる。直した後は通る | 落ちる形で確かめてから直す |
 
+## 2026-12-22（#374 `okloom init` で sandbox-runtime の入れ方を案内し、足りない接続先の案を出す）
+
+#348 のサンドボックスを効かせるまでの準備を、`okloom init` の中で済ませられるようにした（`packages/cli/src/sandbox-observe.ts`・`sandbox.ts` の `srtGuide`。流れは `docs/architecture.md` 7 章）。A〜G は、原則に沿って親の Claude が 2026-12-22 に推奨のとおり決め（A・C・E・F には条件を足した）、satoh-y-0323 に報告しました。
+
+確かめた事実（srt 0.0.83 のコードと README を読んだ）：observe で許していない接続先を尋ねる関数に渡るのはホストとポートだけで、どのコマンドの接続かは渡らない。srt が見るのは環境変数のプロキシを通った接続だけで、Linux ではプロキシを使わない道具の接続は失敗し、記録にも残らない（Node の組み込みの fetch に要る `NODE_USE_ENV_PROXY` は、Windows でしか設定しない）。そのため、observe でも、外では通るコマンドが中では落ちることがある。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| A 案内を示す場所 | `okloom init --commands` の計画と `okloom ready` の終わり。`okloom ready` は、`modes.sandbox` が off なら 1 行だけ、off でなければ srt がない・版が違うときに入れ方と理由まで示す。準備完了の判定と終了コードには効かない。最初の `okloom init` には出さない。Windows のネイティブでは、効かないことを添える。何も入れない | 既定は off で、使わない人のほうが多い。サンドボックスは準備完了の条件ではなく、マシンの状態 |
+| B observe で動かすとき | srt が入っていて効く環境なら、`--commands --run` で自動で動かす。オプションは足さない。効かなければ理由を 1 回示して、いままでどおり動く。`okloom init --scaffold` の中では動かさない | srt は使う人だけが自分で入れるので、入っていることを使う意思とみなせる |
+| C 動かし方 | setup は最初に observe で動かし、落ちたときだけ外で動かし直す。check と E2E は外で `--runs` 回動かして判定し、通ったものだけを終わりに observe で 1 回動かす。中では通らないコマンドは示すだけで、設定の案の `sandbox.outside` には入れない。案が 0 件でも、見えない接続先があることを添える | すべてを observe で動かすと、中で動かない道具のある check が落ちたことになり、設定の案が壊れる。setup を外で先に動かすと、依存のキャッシュで接続先が見えなくなる。「案が出ない」を「つながない」と読ませない |
+| D 接続先とコマンドの紐づけ | `openSandbox` に任意の `onObservedHost` を足し、init が動かしているコマンドに紐づける。`run.json` の形は変えない | init はコマンドを 1 つずつ動かすので、これで決まる |
+| E 案の置き場所 | 設定の案の `sandbox.allow`（人が書いた `allow` に、足りなかったものを足す）。根拠は `.okloom/readiness.json` の `projects[].sandbox`・端末・`--project-layer` の PR の本文。`modes.sandbox` は書かない（off のまま）。既存の `sandbox.deny` と `sandbox.outside` に従う | 設定は PR で人が確かめてから効く。作業役だけが使う接続先は観察に出ないので、人が書いたものを落とさない |
+| F 案に入れないもの | いまの設定の読み取りで示すもの（`BROAD_HOSTS` と書き方の誤り）・IP アドレス・localhost・名前で届くクラウドのメタデータの窓口（`metadata.google.internal`・`metadata.goog`。出典は Google Cloud の https://docs.cloud.google.com/compute/docs/metadata/querying-metadata 、取得日 2026-12-22）・点のない 1 語のホスト名。理由を付けて示すだけにする。`.internal` は一律には外さない | プロキシは外のマシンで接続するので、許すと外の localhost やネットワークの中に届く。メタデータの窓口は認証情報を返す。社内のレジストリの `.internal` は正当な場合がある |
+| G 確かめ方 | `sandbox-observe.test.ts`：偽の srt を本物の `openSandbox` に渡し、案・根拠・外すもの・setup のやり直し・効かない環境を 3 つの OS で確かめる。`init-sandbox.e2e.test.ts`：CI の Linux と macOS で、本物の srt と、存在しないと決まっている名前（`.invalid`）への curl で確かめる | 外のサーバーにつながずに、本物の srt の記録から案が出ることを確かめられる |
+
 ## 2026-12-22（#372 性能の比較・テストの品質の道具・自動マージのやり直し・ベースの check も、作業役のサンドボックスで包む）
 
 #348 で包まなかった段のうち、作業役のコードを動かすものを包んだ。組み立ての前に 1〜8 を親の Claude に相談した。原則に沿って親の Claude が 2026-12-22 に推奨のとおり決め、satoh-y-0323 に報告しました（表の「足した条件」は、親の Claude がそのとき足したもの）。

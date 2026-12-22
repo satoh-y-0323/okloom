@@ -1,0 +1,97 @@
+/**
+ * ビルドした CLI の `okloom init --commands --run` が、本物の srt の observe で setup・check・E2E を動かし、check が
+ * つなごうとした接続先を設定の案の sandbox.allow に出すことを確かめる（docs/decisions.md「#374」）。接続先は、存在しない
+ * ことが決まっている名前（.invalid。RFC 2606）で、外のサーバーにはつながらない。
+ * Windows では、効かない理由を示して外で動かすことを確かめる。srt か道具がない手元の機械では飛ばす（CI では飛ばさない）
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+import type { ReadinessFile } from "./readiness.ts";
+import { runCli } from "./testing/cli-run.ts";
+
+const workDir = mkdtempSync(join(tmpdir(), "okloom-init-sandbox-e2e-"));
+after(() => rmSync(workDir, { recursive: true, force: true }));
+
+const { NODE_TEST_CONTEXT: _, ...baseEnv } = process.env;
+const env = {
+  ...baseEnv,
+  npm_config_offline: "true",
+  npm_config_audit: "false",
+  npm_config_fund: "false",
+  npm_config_update_notifier: "false",
+};
+const HOST = "okloom-374.invalid";
+
+function git(args: readonly string[], cwd: string): void {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+}
+
+test("本物の srt の observe で、check がつなごうとした接続先を根拠付きの案にする（効かない OS では理由を示す）", (t) => {
+  const repo = join(workDir, "repo");
+  const files: Record<string, string> = {
+    "package.json": JSON.stringify({
+      name: "app",
+      private: true,
+      scripts: { lint: "node net.cjs", e2e: "node e2e.cjs" },
+    }),
+    "package-lock.json": JSON.stringify({
+      name: "app",
+      lockfileVersion: 3,
+      requires: true,
+      packages: { "": { name: "app" } },
+    }),
+    "net.cjs": `require("node:child_process").spawnSync("curl", ["-sS", "--max-time", "60", "http://${HOST}/"]);\n`,
+    "e2e.cjs":
+      'const fs = require("node:fs");\nfs.mkdirSync("reports", { recursive: true });\nfs.writeFileSync("reports/result.txt", "ok");\n',
+    ".gitignore": "node_modules/\nreports/\n",
+  };
+  for (const [path, content] of Object.entries(files)) {
+    mkdirSync(dirname(join(repo, path)), { recursive: true });
+    writeFileSync(join(repo, path), content);
+  }
+  git(["init", "--quiet"], repo);
+  git(["add", "-A"], repo);
+  git(
+    ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", "x"],
+    repo,
+  );
+  const init = (args: readonly string[]) => {
+    const result = runCli(["init", ...args], { cwd: repo, env });
+    assert.equal(result.status, 0, result.detail);
+    return result;
+  };
+  init([]);
+  init(["--confirm"]);
+  const run = init(["--commands", "--run", "--runs", "1"]);
+  assert.match(run.stdout, /サンドボックスの sandbox-runtime（/, run.detail);
+  const project = (
+    JSON.parse(readFileSync(join(repo, ".okloom", "readiness.json"), "utf8")) as ReadinessFile
+  ).projects[0];
+  assert.equal(project?.criteria.checkPasses, true, run.detail);
+  assert.equal(project.criteria.e2ePasses, true, run.detail);
+
+  if (process.platform === "win32") {
+    assert.match(run.stdout, /サンドボックスが効かないので.*Windows のネイティブ/, run.detail);
+    assert.equal(project.sandbox, undefined, run.detail);
+    return;
+  }
+  if (project.sandbox === undefined && process.env.CI === undefined) {
+    t.skip("この機械ではサンドボックスが効きません");
+    return;
+  }
+  assert.deepEqual(
+    project.sandbox?.added,
+    [{ host: HOST, seen: [{ stage: "check", command: "npm run lint" }] }],
+    run.detail,
+  );
+  assert.deepEqual(project.config.sandbox, { allow: [HOST] }, run.detail);
+  assert.ok(
+    project.commands.every((c) => c.sandboxOutcome === "pass"),
+    run.detail,
+  );
+});

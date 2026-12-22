@@ -18,6 +18,7 @@ import type { ProjectPacks } from "./init-packs.ts";
 import type { DraftConfig, Outcome, ProjectReport, ReadinessFile } from "./readiness.ts";
 import { DEFAULT_APPROVAL, verdictLabel } from "./readiness.ts";
 import { cell, clip, fence, PR_BODY_MAX_CHARS } from "./report.ts";
+import { observationLines } from "./sandbox-observe.ts";
 import {
   type Evidence,
   flatten,
@@ -1112,6 +1113,21 @@ function incidentSection(input: LayerPullRequestInput): string[] {
   return lines;
 }
 
+/** observe のサンドボックスで見えた接続先の節（docs/decisions.md「#374」）。動かしたプロジェクトがなければ空 */
+function sandboxSection(input: LayerPullRequestInput): string[] {
+  const lines = input.materials.projects.flatMap(({ project, report }) =>
+    report?.sandbox === undefined
+      ? []
+      : [
+          `プロジェクト \`${project.path}\`：`,
+          "",
+          ...observationLines(report.sandbox, report.commands),
+          "",
+        ],
+  );
+  return lines.length === 0 ? [] : ["### サンドボックスの接続先（`sandbox.allow`）", "", ...lines];
+}
+
 /** プロジェクト層の PR の本文 */
 export function formatLayerPullRequestBody(input: LayerPullRequestInput): string {
   const proposals = input.files.filter((f) => f.placement === "proposal");
@@ -1191,6 +1207,7 @@ export function formatLayerPullRequestBody(input: LayerPullRequestInput): string
     "",
     ...incidentSection(input),
     "",
+    ...sandboxSection(input),
     "### 人が確かめるべき点",
     "",
     "- [ ] この PR の中身で、プロジェクトの check が通る（上の「この PR の中身で動かした check」）",
@@ -1198,6 +1215,11 @@ export function formatLayerPullRequestBody(input: LayerPullRequestInput): string
     "- [ ] `.okloom/config.json` の setup・check・E2E と証拠の置き場所が、無人運転で動かしてよいコマンドである",
     "- [ ] `.okloom/config.json` の `protectedPaths` に、作業役に変えさせたくない場所（E2E のテスト・依存・道具の設定）が入っている。`issueLabels` が運用に合っている",
     "- [ ] `.okloom/config.json` の `approval`（上の「承認判定の規則」）の範囲で、人を待たずに自動マージしてよい",
+    ...(input.materials.projects.some((p) => p.report?.config.sandbox !== undefined)
+      ? [
+          "- [ ] `.okloom/config.json` の `sandbox.allow` の接続先を、作業役を含むすべての段に許してよい",
+        ]
+      : []),
     "- [ ] CLAUDE.md の概要と地図（claude の下書き）が正しく、作業役の前提にしてよい",
     "- [ ] verify スキルの観点（claude の下書き）が、このアプリで確かめるべきことになっている",
     `- [ ] verify スキルの観点に、どのアプリにも当てはまる汎用の観点（コアパックのスキル ${CORE_VERIFY_SKILL} が持つ）が混ざっていない`,
