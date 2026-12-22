@@ -393,9 +393,9 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
 | origin への push | 合格したコミットだけを置く | 作業役は push しない。サンドボックスの enforce では、origin のホストに接続できない |
 | claude のログイン情報（`~/.claude/.credentials.json`、`CLAUDE_CODE_OAUTH_TOKEN` など） | 使わない | 作業役と評価役の claude 自身が使う。**作業役のコマンドから読める（未対策）**。ファイルを読めなくして環境変数で渡す形も、claude のプロセスの環境（Linux の `/proc/<pid>/environ`）から読めたので、守りにならなかった（`docs/decisions.md`「#348」）。サンドボックスのない形でも作業役は同じように読めるので、サンドボックスで悪くなったわけではない |
 
-### 作業役のサンドボックス（#348・#372・#382）
+### 作業役のサンドボックス（#348・#372・#382・#383）
 
-作業役・評価役の claude のプロセス全体（Bash だけでなく Read・Edit・Write・hook・MCP も）と、setup・ベースのコミットの check・検証ゲートの check と E2E（自動マージの前と後のやり直しも）・性能の比較・テストの品質の道具（複雑さとミューテーション）のコマンドを、Anthropic の sandbox-runtime（srt。npm の `@anthropic-ai/sandbox-runtime`）で包み、外への書き込みと、許していない接続先への接続を止める。srt を呼ぶのは `packages/cli/src/sandbox.ts` だけ。モードは設定の `modes.sandbox`（off・observe・enforce。既定 off）。決めたことと理由は `docs/decisions.md`「#348」「#372」「#382」。
+作業役・評価役の claude のプロセス全体（Bash だけでなく Read・Edit・Write・hook・MCP も）と、setup・ベースのコミットの check・検証ゲートの check と E2E（自動マージの前と後のやり直しも）・性能の比較・テストの品質の道具（複雑さとミューテーション）・現在の動作の記録し直しとその後の整形・`okloom eval` の採点のコマンドを、Anthropic の sandbox-runtime（srt。npm の `@anthropic-ai/sandbox-runtime`）で包み、外への書き込みと、許していない接続先への接続を止める。srt を呼ぶのは `packages/cli/src/sandbox.ts` だけ。モードは設定の `modes.sandbox`（off・observe・enforce。既定 off）。決めたことと理由は `docs/decisions.md`「#348」「#372」「#382」「#383」。
 
 - **入れ方**：srt は npm の okloom の任意の peerDependency で、okloom と一緒には入らない。使う人が okloom と同じ場所に `npm install @anthropic-ai/sandbox-runtime@0.0.83` で入れる。入っていなければ、observe・enforce でも入れ方を添えた理由を残して、いまの守りで動く。srt 0.0.83 が使う zod 3 には直った版のない脆弱性（GHSA-mrhx-c7xc-m3w5）があり、入れた人の手元には zod 3 が入り、`npm audit` に high が 3 件出る。srt の中で zod の検証を呼ぶのは srt の CLI の設定ファイルの読み込みと proxy 専用のモードだけで、Okloom が使う部分は zod で何も検証しないので、Okloom の使い方では脆弱な検証に入力が届かない。開発と CI では lock に入れず、CI の check のジョブの Linux と macOS だけで `--no-save` で入れる（`docs/decisions.md`「#348」の I）
 - **仕組み**：macOS は Seatbelt（`sandbox-exec`）、Linux は bubblewrap とネットワーク名前空間と srt のプロキシ（socat と ripgrep も要る）。ランナーが段ごとに起動のコマンドを srt で包んでシェルで起動する。プロセスに 1 つの srt を、並べて進める Issue で分け合う
@@ -404,6 +404,10 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
 - **テストの品質の道具の置き場所**：`uvx`・`npx` のキャッシュは家のディレクトリにあって書けないので、包んだときは、スタックパックの `cacheEnv` の環境変数（uv は `UV_CACHE_DIR`・`UV_TOOL_DIR`、npm は `npm_config_cache`）で起動ごとの一時ディレクトリに移し、成功・失敗・時間切れのどれでも消す（作業役のコードが動く場所で書いたキャッシュを、次の起動や利用者に残さない）。そのため起動のたびに道具を取り直す。取れなければ、道具を動かせなかったときと同じく確かめられなかったとし、enforce（`modes.testQuality`）なら人に回す。設定の `testQuality.complexityCommand` の道具にはパックの知識がないので、置き場所を移さず、接続先は `sandbox.allow` だけ
 - **性能の比較**：ベースの worktree の setup と、新旧の両方のコマンドを同じ許可で包む。包む準備の時間は `wallMs` に入れない。包んで測ったかは `run.json` の `perf.sandbox`（`inside`・`outside`・`off`）と PR の性能の節に残す
 - **ベースのコミットの check**：検証ゲートの check と同じ許可で包む。enforce の中で落ちたら、ベースが壊れているとは限らないことと、止めた接続先・書き込みの数・直し方（`sandbox.allow`・`allowWrite`・`outside`）を理由に添える。外で動かし直して見分けることはしない
+- **現在の動作の記録し直し（#383）**：評価役が Issue の求める変化と判定した入力の記録し直しと、その後の整形のコマンドを、check の段の許可で包む。アプリのコマンドだけを包むと、Linux では外の記録する側から中のサーバーに届かないので、記録する側（サーバーの起動・リクエスト・作ったファイルの読み取り）ごと 1 つのプロセスにして中で動かす（`packages/cli/src/baseline-rounds.ts`。CLI と Web で同じ）。どの入力をどう記録に書くかはランナーが決め、中から返った結果は形と入力の ID を確かめてから使う
+  - 記録し直しの間に許していない接続先への接続を止めたら、つながらないときの動きが正解として残りうるので、承認判定の規則 `sandbox_unverified` で人に回す。検証ゲートの差分テストも同じように止まるので、そこでは見つからない。書き込みを止めただけなら PR に示すだけ
+  - Linux で記録に残るのは、プロキシに頼んで断られた接続だけ。プロキシを使わない接続は、中の名前空間でカーネルが数えた「経路がなくて届かなかった送信」の数で見分ける（`src/unrouted.ts`。接続先は分からない。observe でも届かないので、observe でも人に回す）
+- **`okloom eval` の採点（#383）**：採点の setup・command・criterion の評価役を、事例の設定のとおりに、それぞれ setup・check・評価役の段の許可で包む（`okloom compare` と `okloom prune` の採点も同じ）。結果の JSON の実行ごとの `gradingSandbox` に記録し、表に 1 行で示す。外で動かしたもの・効かなかったものがある事例も点数に入れ、印を付ける。中で落ちた command は失敗のまま数え、止めた数を理由に添える。`okloom compare` は、採点のサンドボックスが新旧で違った事例を示す
 - **自動マージの前と後のやり直し**：実行の開始時に開いた同じサンドボックスで包む。最新のベースで `modes.sandbox` か `sandbox` が開始時と違えば、古い設定で動かさずに人に回す。マージの前に外で動かしたコマンドは、マージの直前の承認判定で人に回す。マージの後の検証で外で動かしたものは記録だけ
 - **observe**：止めずに、止めるはずだった接続先と書き込みを `run.json` の `sandbox` に残す。書き込みは Linux だけ（macOS は止めたときにしか記録が出ない）
 - **外で動かすもの**：設定の `sandbox.outside` の段（中で動かない道具を使う段）とスマホの OS ごとの E2E（エミュレーターとシミュレーター）は、外で動かしたことを理由と一緒に `run.json` と PR に残し、enforce なら承認判定の規則 `sandbox_outside` で人に回す。`sandbox.outside` に書けるのは `setup`・`check`・`e2e`・`perf`・`complexity`・`mutation`。中で動かない道具を Okloom が勝手に外へ逃がすことはしない
@@ -418,7 +422,7 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
   - 誰でも中身を置けるホスト・IP アドレス・localhost・クラウドのメタデータの窓口・点のない 1 語のホスト名は、案に入れずに理由と一緒に示す。人が設定に書いた `sandbox.allow` は案に残し、`sandbox.deny` と `sandbox.outside` に従う
   - 根拠は `.okloom/readiness.json` の `projects[].sandbox` と `okloom init --project-layer` の PR の本文に載せる。キャッシュで済んだ取得・プロキシを使わない道具の接続・作業役と評価役だけの接続先は見えないことを、いつも添える
 - **広すぎる許可**：`sandbox.allow` が誰でも中身を置けるホスト（`github.com` など。`BROAD_HOSTS`）に当たれば、警告して防げていないことに残す
-- **防げていないこと**：claude のログイン情報（前の節）。macOS では、サーバーを起動する check・E2E を中で動かすためにポートの待ち受けを許す（srt の `network.allowLocalBinding`）ので、中のコマンドが、このマシンの localhost で動いているほかのサービス（開発用のデータベースなど）に接続でき、中で待ち受けたポートには外からも接続できる（Linux は段ごとに別の localhost なので届かない）。claude 自身は `~/.claude` を書けるので、作業役がそこへ書いたものは次の起動に残りうる（設定と拡張の場所は書けない）。ステージングの段は、認証情報とクラウドへの接続が要るので包まない（作業役のコードを、ステージングの認証情報のある環境でビルドしてデプロイする）。現在の動作の記録し直し（記録の入力の実行と整形）と、`okloom eval` の採点のコマンドも、作業役のコードを外で動かす（#383 で包む予定）。claude.ai の MCP コネクター（`mcp-proxy.anthropic.com`）は許さないので、作業役は利用者のコネクターを使えない
+- **防げていないこと**：claude のログイン情報（前の節）。macOS では、サーバーを起動する check・E2E を中で動かすためにポートの待ち受けを許す（srt の `network.allowLocalBinding`）ので、中のコマンドが、このマシンの localhost で動いているほかのサービス（開発用のデータベースなど）に接続でき、中で待ち受けたポートには外からも接続できる（Linux は段ごとに別の localhost なので届かない）。claude 自身は `~/.claude` を書けるので、作業役がそこへ書いたものは次の起動に残りうる（設定と拡張の場所は書けない）。ステージングの段は、認証情報とクラウドへの接続が要るので包まない（作業役のコードを、ステージングの認証情報のある環境でビルドしてデプロイする）。`okloom init --scaffold` は、骨組み用の設定でいつも off なので、作業役も検証も包まない（`modes.sandbox` を選ぶ口がない）。`okloom init --baseline --run` の最初の記録は、人が動かす、作業役の手が入る前のコードなので包まない。記録し直しで見分けられない接続の失敗がある：Linux では、外の localhost で動いているサービスにつなごうとした失敗が、ふつうの接続の失敗と見分けられない。macOS では、プロキシを使わない接続が止まっても、ふつうの動きと見分けられる記録が残らない。srt は中のコマンドに `JAVA_TOOL_OPTIONS` を足すので、JVM のアプリでは標準エラーに 1 行増えて、包まないときと記録が変わる可能性がある（本物の JVM では未確認）。claude.ai の MCP コネクター（`mcp-proxy.anthropic.com`）は許さないので、作業役は利用者のコネクターを使えない
 
 ## 8. テストの品質ルール（既定のルールパック）
 

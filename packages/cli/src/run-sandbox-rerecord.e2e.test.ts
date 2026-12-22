@@ -274,8 +274,10 @@ for (const kind of ["cli", "web"] as const) {
 }
 
 for (const connect of ["proxy", "direct"]) {
+  // macOS では、プロキシを使わない接続は止まるが、ふつうの動きと見分けられる記録が残らない（docs/decisions.md「#383」）
+  const visible = process.platform === "linux" || (sandboxed && connect === "proxy");
   test(`記録し直しの間に許していない接続（${connect}）を止めたら、記録が正しいとは限らないので人に回す`, {
-    skip: sandboxed ? false : "この OS ではサンドボックスが効かない",
+    skip: visible ? false : "この OS では、止めた接続を見分けられない",
   }, async (t) => {
     const r = await rerecord(`blocked-${connect}`, "cli", { mode: "enforce", connect });
     if (skipUnlessActive(t, r.run, r.detail)) return;
@@ -285,8 +287,8 @@ for (const connect of ["proxy", "direct"]) {
       r.detail,
     );
     const items = r.run.approval?.hits[0]?.items.join("\n") ?? "";
-    // プロキシを使わない接続は、Linux では接続先が分からず、届かなかった送信の数だけが分かる
-    if (connect === "proxy" || process.platform === "darwin") assert.match(items, /example\.com/);
+    // プロキシを使わない接続は、接続先が分からず、届かなかった送信の数だけが分かる
+    if (connect === "proxy") assert.match(items, /example\.com/);
     else assert.match(items, /プロキシを使わない接続が外に届きませんでした/);
     assert.ok(r.pr?.labels?.includes(LABEL_NEEDS_REVIEW), r.detail);
     assert.match(r.pr?.body ?? "", /現在の動作の記録し直しの間に止めた接続先/);

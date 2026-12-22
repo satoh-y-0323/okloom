@@ -1,6 +1,6 @@
 /**
- * 作業役・評価役・検証ゲート・ベースの check・性能の比較・テストの品質の道具のコマンドを、Anthropic の sandbox-runtime
- * （srt）で包む（docs/decisions.md「#348」「#372」）。
+ * 作業役・評価役・検証ゲート・ベースの check・性能の比較・テストの品質の道具・現在の動作の記録し直し・
+ * `okloom eval` の採点のコマンドを、Anthropic の sandbox-runtime（srt）で包む（docs/decisions.md「#348」「#372」「#383」）。
  * srt を呼ぶのはこのファイルだけ。外への書き込みと、許していない接続先への接続を、macOS は Seatbelt、Linux は bubblewrap と
  * ネットワーク名前空間とプロキシで止める。Windows のネイティブと、道具が足りない Linux では効かない理由を記録して、
  * いまの守り（hook・ゲート・認証情報を渡さない環境）だけで動く。
@@ -184,9 +184,9 @@ export const SANDBOX_UNVERIFIED = [
   "ステージングの段は、クラウドの認証情報と接続先が要るので、サンドボックスの外で動く（作業役のコードを、ステージングの認証情報のある環境でビルドしてデプロイする）",
 ] as const;
 
-/** macOS だけの、防げていないこと。サーバーを起動する check・E2E を中で動かすために許す（docs/decisions.md「#372」） */
+/** macOS だけの、防げていないこと。サーバーを起動する check・E2E を中で動かすために許す（docs/decisions.md「#372」「#383」） */
 export const SANDBOX_UNVERIFIED_MACOS =
-  "macOS では、中のコマンドが、このマシンの localhost で動いているほかのサービス（開発用のデータベースなど）に接続できる。中で待ち受けたポートには外からも接続できる（Linux は段ごとに別の localhost なので届かない）";
+  "macOS では、中のコマンドが、このマシンの localhost で動いているほかのサービス（開発用のデータベースなど）に接続できる。中で待ち受けたポートには外からも接続できる（Linux は段ごとに別の localhost なので届かない）。プロキシを使わない外への接続は、止まるが、ふつうの動きと見分けられる記録が残らないことがある。現在の動作の記録し直しでは、その失敗の動きが正解として残りうる";
 
 /** Linux だけの、防げていないこと。段ごとに別の localhost があるため */
 export const SANDBOX_UNVERIFIED_LINUX =
