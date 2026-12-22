@@ -617,7 +617,7 @@ export type RunRecord = {
    */
   readonly staging?: StagingRecord | null;
   /**
-   * 作業役・評価役・検証ゲートのサンドボックス（sandbox.ts。#348 で足した項目）。モード・効いたか（効かなければ理由）・
+   * 作業役・評価役・検証ゲートのサンドボックス（sandbox.ts。#348 で足した項目）。モード・効いたか（効かなければ理由）・使おうとした srt の版・
    * 段ごとに許した接続先・書き込みを許した場所・コマンドごとの止めた操作・防げていないこと。modes.sandbox が off なら
    * 省略（読むときは、無ければ null とみなす）
    */
@@ -1155,6 +1155,18 @@ function sandboxOf(value: unknown, path: string): SandboxRecord {
     status: oneOf(o, "status", path, ["active", "unavailable", "off"] as const),
     platform: stringAt(o, "platform", path),
     reason: nullableStringAt(o, "reason", path),
+    ...(o.srt === undefined
+      ? {}
+      : {
+          srt: (() => {
+            const sp = `${path}.srt`;
+            const s = objectAt(o.srt, sp);
+            return {
+              version: nullableStringAt(s, "version", sp),
+              required: stringAt(s, "required", sp),
+            };
+          })(),
+        }),
     network: arrayAt(o, "network", path).map((item, i) => {
       const np = `${path}.network[${i}]`;
       const n = objectAt(item, np);

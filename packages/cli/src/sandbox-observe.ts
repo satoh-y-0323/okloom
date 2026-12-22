@@ -11,7 +11,12 @@ import { resolve } from "node:path";
 import type { Stage } from "./command-discovery.ts";
 import { type SandboxSettings, sandboxHostProblem } from "./config.ts";
 import type { Attempt, CommandResult, Executor } from "./readiness.ts";
-import { broadAllowed, type openSandbox, type SandboxSession } from "./sandbox.ts";
+import {
+  broadAllowed,
+  type openSandbox,
+  type SandboxSession,
+  srtVersionProblem,
+} from "./sandbox.ts";
 import { loadPacks } from "./stack-pack.ts";
 
 /** 接続先につなごうとしたコマンド */
@@ -149,6 +154,8 @@ export async function openObserver(options: {
       seen.set(host, sources);
     },
   });
+  const version = srtVersionProblem(session.record().srt);
+  if (version !== null) say(`サンドボックスの警告: ${version}\n`);
   if (session.status !== "active") {
     return { ok: false, reason: session.record().reason ?? "理由の記録なし" };
   }

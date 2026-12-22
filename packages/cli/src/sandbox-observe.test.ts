@@ -71,6 +71,11 @@ test("installedSrtVersion と srtGuide：入っているか・版・入れ方・
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "package.json"), JSON.stringify({ name: SRT_PACKAGE, version: "0.0.1" }));
   assert.equal(installedSrtVersion(from), "0.0.1");
+  // 版の形でなければ、読み取れなかったことにする（#382）
+  for (const version of [undefined, 1, "", "x\ny", "`rm`"]) {
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ name: SRT_PACKAGE, version }));
+    assert.equal(installedSrtVersion(from), null, String(version));
+  }
 
   const missing = srtGuide({ installed: null, platform: "linux", brief: false });
   assert.match(missing, /入っていない/);
@@ -144,6 +149,7 @@ async function runInit(
     readonly sandbox?: Record<string, unknown>;
     readonly observeSandbox?: boolean;
     readonly platform?: NodeJS.Platform;
+    readonly srtVersion?: string;
   },
 ) {
   const repo = join(workDir, name);
@@ -215,6 +221,7 @@ async function runInit(
       openSandbox: (o) =>
         openSandbox({
           ...o,
+          srtVersion: () => options.srtVersion ?? SRT_VERSION,
           platform: options.platform ?? "linux",
           loadSrt: async () => fakeSrt(options.connections ?? {}),
         }),
@@ -330,6 +337,15 @@ test("--commands --run：効かない環境では理由を 1 回示し、いま�
   assert.deepEqual(project.config.sandbox, { allow: ["worker-only.example.com"] });
   assert.equal(text.split("サンドボックスが効かないので").length, 2, text);
   assert.match(text, /Windows のネイティブでは効きません/);
+});
+
+test("srt の版が確かめた版と違えば、observe で動かすときに 1 回知らせる（#382）", async () => {
+  const other = await runInit("srt-version", { srtVersion: "0.0.99" });
+  assert.equal(other.text.split("sandbox-runtime は 0.0.99 で").length, 2, other.text);
+  assert.ok(other.text.includes(`npm install ${SRT_PACKAGE}@${SRT_VERSION}`), other.text);
+  assert.notEqual(other.project.sandbox, undefined);
+  const same = await runInit("srt-same", {});
+  assert.doesNotMatch(same.text, /サンドボックスの警告/);
 });
 
 test("observeSandbox でなければ（骨組み）、案内も observe もしない", async () => {
