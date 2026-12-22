@@ -36,6 +36,7 @@ import { inspectRepository } from "./readiness.ts";
 import { readRunRecords, runsDirOf } from "./records.ts";
 import { originRemote } from "./repo-remote.ts";
 import { decodeRows, encodeRows, mergeRows, type RunRow, rowOf } from "./run-rows.ts";
+import { formatStopSignal, type StopSignal } from "./stop.ts";
 import {
   GIT_TIMEOUT_MS,
   type UnattendedGit,
@@ -216,6 +217,8 @@ export type SendInput = {
   readonly dryRun?: boolean;
   /** push の前に、どこに何件送るかを知らせる */
   readonly notice?: (repository: string, rows: number) => void;
+  /** 緊急停止の合図を読む。合図があれば送らない。人が手で送るときは渡さない（docs/emergency-stop.md「対象外」） */
+  readonly stopSignals?: () => readonly StopSignal[];
   readonly gitTimeoutMs?: number;
   readonly httpTimeoutMs?: number;
 };
@@ -223,6 +226,8 @@ export type SendInput = {
 export type SendResult =
   | { readonly kind: "off" }
   | { readonly kind: "no_destination" }
+  /** 緊急停止中なので送らなかった */
+  | { readonly kind: "stopped"; readonly signals: readonly StopSignal[] }
   | {
       readonly kind: "sent" | "unchanged" | "dry_run";
       readonly repository: string;
@@ -345,6 +350,9 @@ export async function sendRows(input: SendInput): Promise<SendResult> {
     const done = { repository: shownUrl, visibility: visibility.how, rows, skipped, ref };
     if (input.dryRun === true) return { kind: "dry_run", ...done };
     if (rows.length === 0) return { kind: "unchanged", ...done };
+    // 緊急停止の間は、無人で外へ送らない。合図は push の直前に読む（途中で止められた実行も含める）
+    const signals = input.stopSignals?.() ?? [];
+    if (signals.length > 0) return { kind: "stopped", signals };
     input.notice?.(shownUrl, rows.length);
     return { kind: await pushRows(git, ref, rows), ...done };
   } finally {
@@ -428,6 +436,7 @@ function warnSkipped(result: SendResult, output: Output): void {
 /** okloom run・okloom retry の終わりに送る。送れなくても実行の結末は変えず、理由だけを出す */
 export async function sendRowsAfterRun(
   input: Pick<SendInput, "repoRoot" | "projectDir" | "settings" | "env"> & {
+    readonly stopSignals: () => readonly StopSignal[];
     readonly output: Output;
   },
 ): Promise<void> {
@@ -441,6 +450,12 @@ export async function sendRowsAfterRun(
           `組織のダッシュボードに、この clone の実行の要約の行 ${rows} 件を送ります: ${repository}（中身は okloom dashboard send --dry-run、止めるには git config ${REPOSITORY_CONFIG_KEY} off）\n`,
         ),
     });
+    if (result.kind === "stopped") {
+      output.stderr(
+        `okloom: 緊急停止中なので、組織のダッシュボードに行を送りません。再開した後の実行の終わりにまとめて送ります（${result.signals.map(formatStopSignal).join(" / ")}）\n`,
+      );
+      return;
+    }
     warnSkipped(result, output);
   } catch (error) {
     output.stderr(
@@ -548,6 +563,8 @@ export async function dashboardSendCommand(
       case "no_destination":
         output.stdout("送り先（設定の dashboard.repository）がないので送りません\n");
         return 0;
+      case "stopped": // stopSignals を渡さないので起きない
+        return 1;
       case "dry_run":
         output.stdout(encodeRows(result.rows));
         output.stderr(

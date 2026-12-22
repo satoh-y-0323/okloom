@@ -657,6 +657,7 @@ okloom resume                              # resume
 - Adding the `okloom:stop` label to an open Issue on GitHub or GitLab also stops it. Only a signal from someone with write access counts
 - A running run stops at its next checkpoint (before the worker, the verification gate, the evaluator, opening the PR, auto-merge and so on) and keeps its worktree and branch. After you resume, the next `okloom run` picks the stopped Issue up again
 - A PR whose auto-merge was stopped is not merged automatically after resuming. A person reviews it and merges or closes it
+- While stopped, the run summary rows (5.6) are not sent automatically either
 
 The full procedure is in [emergency-stop.md](../emergency-stop.md) (Japanese).
 
@@ -761,6 +762,15 @@ To see how each section is counted, open "このページの読み方" (how to r
 
 **The per-person section is there to help people who are having trouble. Do not use it to evaluate people.** These numbers could be used for evaluation or monitoring, so before you use the page, tell the team that names are shown and why.
 
+- The counts are for reference. They always appear together with that person's number of runs, as in "1 of 3 runs" (3 件中 1 件). Counts and costs change with how hard the Issues are and who takes which
+- There are no rankings, scores, percentages or costs per person, and people are listed in order of login name. Anyone who can read the records can still compute them
+- Failures caused by the environment are listed separately as things to fix in the environment. They are included in the number of runs
+- "The person who started it" is whoever ran `okloom run` (the gh or glab login), not necessarily the author or assignee of the Issue. A shared account, such as one for scheduled runs, looks like one person. Runs whose login could not be read are shown as unknown
+
+The page contains login names and Issue titles, and everyone you give the file to can see them. Do not commit it to a public repository or put it in a public place. It contains no host names or local paths. The JSON does not contain titles either.
+
+Only the runs in this clone are included. Runs on other machines and PRs made by commands such as `okloom rules` are not. If GitHub or GitLab cannot be read, the page is made from what could be read and says that something may be missing.
+
 ### 5.6 Gather run summaries in a private repository of the team
 
 Once you choose a destination, `okloom run` and `okloom retry` send one summary row per run when they finish. If you choose none, nothing is sent. Create a new private repository that holds only these records.
@@ -791,6 +801,7 @@ okloom dashboard send --approve
 | Not sent | Issue titles and bodies, reason texts, code, branch names, host names, local paths. Runs of trial mode, scoring, PoC and security incidents |
 | Checking the destination | Who can see the repository is checked before every send. Nothing is sent to public or internal repositories. Where this cannot be checked, such as outside GitHub and GitLab, a person has to confirm that it is private: write the same URL as the destination in `dashboard.confirmedPrivate`, or run `okloom dashboard send --approve --confirm-private` |
 | When sending fails | The outcome of the run does not change. The reason is shown, and the next run sends everything together |
+| During an emergency stop | Nothing is sent automatically. A one-line notice is shown, and the first run after resuming sends everything together. `okloom dashboard send` run by a person still works |
 
 For a self-hosted GitHub or GitLab, write `github` or `gitlab` in `dashboard.forge` to check with gh or glab. `--approve` is also needed when `url.*` (`insteadOf`) in your git config changes where git pushes.
 
@@ -801,15 +812,6 @@ git config okloom.dashboardRepository off
 ```
 
 Once the destination is in the settings, the logins of everyone who has a clone start to be sent. Tell the team what is sent and why before you write it. If the repository is made public later, the rows sent so far become visible.
-
-- The counts are for reference. They always appear together with that person's number of runs, as in "1 of 3 runs" (3 件中 1 件). Counts and costs change with how hard the Issues are and who takes which
-- There are no rankings, scores, percentages or costs per person, and people are listed in order of login name. Anyone who can read the records can still compute them
-- Failures caused by the environment are listed separately as things to fix in the environment. They are included in the number of runs
-- "The person who started it" is whoever ran `okloom run` (the gh or glab login), not necessarily the author or assignee of the Issue. A shared account, such as one for scheduled runs, looks like one person. Runs whose login could not be read are shown as unknown
-
-The page contains login names and Issue titles, and everyone you give the file to can see them. Do not commit it to a public repository or put it in a public place. It contains no host names or local paths. The JSON does not contain titles either.
-
-Only the runs in this clone are included. Runs on other machines and PRs made by commands such as `okloom rules` are not. If GitHub or GitLab cannot be read, the page is made from what could be read and says that something may be missing.
 
 ## 6. When something goes wrong
 

@@ -7,6 +7,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
+import { STOP_EXIT_CODE } from "./stop.ts";
+import { cliEntry } from "./testing/cli-run.ts";
 import {
   evaluator,
   git,
@@ -117,6 +119,74 @@ test("okloom run の終わりに、承認した送り先へ要約の行だけを
   const off = s.cli("dashboard", "send");
   assert.equal(off.status, 0, off.detail);
   assert.match(off.stdout, /off なので送りません/);
+});
+
+test("緊急停止の間は okloom run の終わりに送らず、再開した後の実行の終わりにまとめて送る", () => {
+  const to = bare("stop-records.git");
+  const s = scenario(
+    "dashboard-send-stop",
+    [issueOf(903, "途中で止める")],
+    [
+      {
+        ...worker("ok"),
+        commands: [
+          ...(worker("ok").commands ?? []),
+          [process.execPath, cliEntry, "stop", "--local"],
+        ],
+      },
+      worker("ok"),
+      evaluator(true),
+    ],
+    { viewer: "alice" },
+  );
+  git(["config", KEY, to.url], user);
+  // 前のテストの行があってもなくても同じになるように、先に承認して参照を作っておく
+  const approved = s.cli("dashboard", "send", "--approve", "--confirm-private");
+  assert.equal(approved.status, 0, approved.detail);
+  const sent = (): string[] =>
+    refs(to.dir).flatMap((ref) =>
+      git(["cat-file", "blob", `${ref}:runs.jsonl`], to.dir).split("\n"),
+    );
+  const before = sent();
+
+  // 作業役の間に人が止めた実行：止まって終わり、その行を送らない
+  const halted = s.run("--no-merge");
+  assert.equal(halted.status, STOP_EXIT_CODE, halted.detail);
+  assert.deepEqual(sent(), before, halted.detail);
+  assert.match(
+    halted.stderr,
+    /緊急停止中なので、組織のダッシュボードに行を送りません/,
+    halted.detail,
+  );
+  // 止まっている間に起動した実行：取り込まずに終わり、前の実行の行も送らない
+  const refused = s.run("--no-merge");
+  assert.equal(refused.status, STOP_EXIT_CODE, refused.detail);
+  assert.deepEqual(sent(), before, refused.detail);
+
+  // 再開した後の実行の終わりに、止まった実行の行もまとめて送る
+  assert.equal(s.cli("resume", "--local").status, 0);
+  const resumed = s.run("--no-merge");
+  assert.equal(resumed.status, 0, resumed.detail);
+  const added = sent()
+    .slice(before.length)
+    .map((line) => JSON.parse(line));
+  assert.deepEqual(
+    added.map((row) => [row.status, row.attemptCauses]),
+    [
+      ["stopped", []],
+      ["pr_created", []],
+    ],
+    resumed.detail,
+  );
+
+  // 人が手で動かす okloom dashboard send は、止まっていても送る
+  assert.equal(s.cli("stop", "--local").status, 0);
+  const [ref = ""] = refs(to.dir);
+  git(["update-ref", "-d", ref], to.dir);
+  const manual = s.cli("dashboard", "send");
+  assert.equal(manual.status, 0, manual.detail);
+  assert.equal(sent().length, before.length + 2, manual.detail);
+  assert.equal(s.cli("resume", "--local").status, 0);
 });
 
 test("作業役と評価役の中では、送ることも承認することもできない", () => {

@@ -204,6 +204,23 @@ const noCommand: GateCommandReader = () => null;
 const classify = (l: LoadedRun, grading: GradingContext | null = null): FailureItem =>
   classifyFailure(l, grading, noCommand);
 
+test("緊急停止で途中までになった最後の試行は原因なし。その前の不合格と、上限で止めた試行は分類する", () => {
+  const blocked = attemptOf({ outcome: "blocked", gate: null, evaluator: null });
+  const failed = attemptOf({
+    outcome: "worker_failed",
+    worker: { ...baseWorker, outcome: "crashed" },
+    gate: null,
+    evaluator: null,
+  });
+  const ids = (l: LoadedRun): (string | null)[] =>
+    l.run.attempts.map((a) => attemptCause(l, a, noCommand)?.id ?? null);
+  assert.deepEqual(ids(loaded({ status: "stopped", attempts: [failed, blocked] })), [
+    "environment.crashed",
+    null,
+  ]);
+  assert.deepEqual(ids(loaded({ status: "needs_human", attempts: [blocked] })), ["budget.cost"]);
+});
+
 test("環境のせいで戻した実行は environment、ランナーの失敗は runner に分ける", () => {
   const returned = classify(
     loaded({
