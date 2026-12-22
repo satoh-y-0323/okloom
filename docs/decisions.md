@@ -2333,6 +2333,8 @@ PR #376 の CI の `check (windows-latest, Node 26.x)` で同じテストが落�
 | StrykerJS 10.1.1（`npx`） | `npm_config_cache` | なし | 約 8.9 秒・121 MB |
 | mutmut 3.10.0（`uv run --with`） | `UV_CACHE_DIR`・`UV_TOOL_DIR` | なし（`.venv` と `uv.lock` はプロジェクトの中） | 約 1.6 秒 |
 
+macOS の実物での確かめ（2026-12-22、親の Claude が Mac で動かした。srt 0.0.83）：段の E2E と `run-sandbox.e2e.test.ts` は 5 件とも合格。包んだ lizard（api-ts・cli-py）と StrykerJS（api-ts。7.3 秒）も合格。印の仕組みは、止まる書き込みを 8 回起こした直後に `settle` を呼ぶと 11 ミリ秒で終わり、8 回とも記録に残って、3 秒後に読み直しても増えなかった。未確認：macOS の mutmut（この Mac に Python 3.14.11 がなく、包まない形でも `uv sync` で止まった）と、Linux で包んだ本物の lizard・StrykerJS・mutmut（手元の Linux に srt の道具と uv がない）。
+
 確かめ方：`run-sandbox-stages.e2e.test.ts` は、偽の道具で 1 件の Issue を自動マージまで通し、ベースの check・検証ゲート・複雑さ・ミューテーション・性能の比較の新旧・自動マージの前と後のやり直しのどの起動でも、worktree の外への書き込みと許していない接続が止まること、道具の置き場所が消えていることを確かめる。Windows では、効かない理由が残って、いまの守りでマージまで進むことを確かめる。`run-sandbox-stages-human.e2e.test.ts` は、人に回る場面（`sandbox.outside`・中で動かないベースの check・最新のベースで変わった設定）を確かめる。
 
 ## 未決（次に決めること）
