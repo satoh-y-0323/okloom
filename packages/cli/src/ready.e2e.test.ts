@@ -200,6 +200,21 @@ test("okloom ready：報告と評価セットから、条件ごとの合否と�
   });
   const unknownBase = okloom(["ready", "--root", repo], workDir);
   assert.equal(unknownBase.code, 1, unknownBase.detail);
+  // サンドボックスが off なら srt の有無は 1 行だけ。off でないのに版の合う srt がなければ、入れ方まで示す（#374）
+  assert.match(
+    unknownBase.stdout,
+    /^サンドボックス（modes\.sandbox。いまは off）: sandbox-runtime は.*\n$/m,
+    unknownBase.detail,
+  );
+  assert.doesNotMatch(unknownBase.stdout, /npm install/, unknownBase.detail);
+  const configPath = join(repo, ".okloom", "config.json");
+  const observing = JSON.parse(readFileSync(configPath, "utf8"));
+  writeFileSync(configPath, JSON.stringify({ ...observing, modes: { sandbox: "observe" } }));
+  const used = okloom(["ready", "--root", repo], workDir);
+  const usedJson = okloom(["ready", "--root", repo, "--json"], workDir);
+  const { installed, required } = JSON.parse(usedJson.stdout).sandbox.srt;
+  assert.match(used.stdout, /^サンドボックスの sandbox-runtime（/m, used.detail);
+  assert.equal(used.stdout.includes("npm install"), installed !== required, used.detail);
   assert.match(unknownBase.stdout, /^ {2}○ チェックが通る$/m, unknownBase.detail);
   assert.match(
     unknownBase.stdout,

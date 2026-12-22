@@ -567,6 +567,42 @@ test("PR の本文は根拠・結果・足りないもの・確かめる点と�
     body,
     /- \[ \] `\.okloom\/config\.json` の `approval`（上の「承認判定の規則」）の範囲で、人を待たずに自動マージしてよい/,
   );
+  assert.doesNotMatch(body, /### サンドボックスの接続先/);
+  // observe で見えた接続先（#374）：根拠と、すべての段に許してよいかの確かめる点を載せる
+  const web = layer.projects[0];
+  assert.ok(web !== undefined && web.report !== null);
+  const observed = formatLayerPullRequestBody({
+    materials: {
+      ...layer,
+      projects: [
+        {
+          ...web,
+          report: {
+            ...web.report,
+            config: { ...web.report.config, sandbox: { allow: ["api.example.com"] } },
+            sandbox: {
+              platform: "linux",
+              added: [
+                { host: "api.example.com", seen: [{ stage: "check", command: "npm run check" }] },
+              ],
+              notAdded: [],
+              outside: [],
+            },
+          },
+        },
+      ],
+    },
+    files: [],
+    configProblems: [],
+    base: { branch: "main", commit: "c".repeat(40) },
+    claudeCostUsd: 0,
+    checks: [],
+  });
+  assert.match(
+    observed,
+    /### サンドボックスの接続先（`sandbox\.allow`）[\s\S]*`api\.example\.com`（根拠：check の `npm run check`）/,
+  );
+  assert.match(observed, /- \[ \] `\.okloom\/config\.json` の `sandbox\.allow` の接続先を/);
   // 既存の設定を書き換えなかったときは、案の規則として示す。設定を作れなかったときは、そう書く
   const proposed = formatLayerPullRequestBody({
     materials: layer,

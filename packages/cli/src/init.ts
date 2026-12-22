@@ -92,6 +92,9 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   （チェックが通る・E2E が 1 本以上通る・評価セットがある）に照らして足りないものを挙げ、通ったコマンドから
   .okloom/config.json の案を作って、報告と一緒に ${READINESS_FILE} に書く。評価セットは、プロジェクトの
   .okloom/evals/ にある事例を数える。準備完了かどうかは、後から okloom ready で判定できる。
+  作業役のサンドボックスに要る sandbox-runtime（srt）が入っているか・版・入れ方も示す（Okloom は入れない）。
+  srt が効く環境なら、--run で setup の最初の 1 回と、通った check・E2E の 1 回を observe のサンドボックスで動かし、
+  許していない接続先を、根拠（どのコマンドがつなごうとしたか）を付けて設定の案の sandbox.allow に足す。
 
 スタックパック（--packs）:
   Okloom に同梱したパック（言語・パッケージマネージャごと）から、確定したスタックに合うものを選ぶ。
@@ -453,7 +456,15 @@ export function initCommand(
       return 1;
     }
     return commandsCommand(
-      { root, run: values.run === true, runs, timeoutSeconds, json: values.json === true, now },
+      {
+        root,
+        run: values.run === true,
+        runs,
+        timeoutSeconds,
+        json: values.json === true,
+        now,
+        observeSandbox: true,
+      },
       output,
     );
   }
