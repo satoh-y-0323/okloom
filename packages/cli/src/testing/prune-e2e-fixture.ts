@@ -1,6 +1,6 @@
 /**
- * `okloom prune` の E2E（prune.e2e.test.ts・prune-budget.e2e.test.ts）の共通の準備。プロジェクト（`app/`）の
- * CLAUDE.md に 2 つの項目を置いたリポジトリと、その bare の origin と、利用者の clone を作り、偽の claude と偽の gh で
+ * `okloom prune` の E2E（prune.e2e.test.ts・prune-keep.e2e.test.ts・prune-budget.e2e.test.ts）の共通の準備。
+ * プロジェクト（`app/`）の CLAUDE.md に 2 つの項目を置いたリポジトリと、その bare の origin と、利用者の clone を作り、偽の claude と偽の gh で
  * ビルドした CLI の `okloom prune` を動かす道具を返す。
  *
  * 偽の作業役（`worker`）は、作業ディレクトリの CLAUDE.md に効く項目（EFFECTIVE）があればコミットせずに終え
