@@ -97,6 +97,29 @@ export const APPROVAL_RULES = [
 ] as const;
 export type ApprovalRule = (typeof APPROVAL_RULES)[number];
 
+/** 規則の短い名前（人が読む画面用。ダッシュボードの「人に回った理由」。#349） */
+export const APPROVAL_RULE_LABELS: Readonly<Record<ApprovalRule, string>> = {
+  e2e_evidence_missing: "E2E の合格か証拠がない",
+  mobile_platform_unverified: "確かめていないスマホの OS がある",
+  staging_cleanup_failed: "ステージングの一時環境の片付けが落ちた",
+  test_quality_unverified: "テストの品質を確かめられなかった",
+  sandbox_outside: "サンドボックスの外で動かしたコマンドがある",
+  verification_relaxed: "検証の段か hook のモードを緩めている",
+  waterfall_profile: "プロファイルが waterfall",
+  incident_high_severity: "重大度が high の障害",
+  security_issue: "セキュリティの事案のラベルがある",
+  no_auto_merge_label: "自動マージをさせないラベルがある",
+  not_configured: "設定に承認の規則（approval）がない",
+  outside_project: "プロジェクトの外のファイルを変えた",
+  dependency_files: "依存の定義ファイルを変えた",
+  vulnerability_update: "依存の脆弱性の更新が条件に合わない",
+  escalate_path: "人が見ると決めたファイルを変えた",
+  too_many_files: "変えたファイルの数が上限を超えた",
+  too_many_lines: "変えた行の数が上限を超えた",
+  issue_label: "人が見ると決めたラベルがある",
+  issue_edited: "取り込んだ後に Issue が変わった",
+};
+
 /** 変わったファイル 1 つ。行数は git が数えられない（バイナリ）とき null */
 export type FileChange = {
   /** リポジトリのルートからのパス（`/` 区切り） */

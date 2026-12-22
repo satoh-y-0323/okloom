@@ -596,6 +596,11 @@ export type RunRecord = {
    */
   readonly launchedBy?: LaunchedBy | null;
   /**
+   * 動かした Okloom（ハーネス）の版（#349 で足した項目）。後から版ごとに結末を比べる材料。採点の実行（版は採点の
+   * result.json の harness にある）と、この項目を足す前の記録は省略
+   */
+  readonly harness?: HarnessRecord;
+  /**
    * 依存の脆弱性の対応の実行（vulnerability.ts。#298 で足した項目）なら、Dependabot alert の印と、合格したコミットで
    * 確かめた上げ幅。ほかの実行は null、この項目を足す前の記録は省略（読むときは、無ければ null とみなす）
    */
@@ -633,6 +638,18 @@ export type LaunchedBy = {
   /** 動かしたマシンのホスト名 */
   readonly host: string;
 };
+
+/** 動かした Okloom の版（#349。harness.ts の RunningHarness のうち、場所のパスを除いたもの） */
+export type HarnessRecord = {
+  readonly okloomVersion: string;
+  /** ハーネスのコミット。わからなければ（npm で入れたものなど）"unknown" */
+  readonly commit: string;
+  /** コミットしていない変更が CLI かプラグインにあったか */
+  readonly dirty: boolean;
+  readonly source: (typeof HARNESS_SOURCES)[number];
+};
+
+export const HARNESS_SOURCES = ["snapshot", "checkout", "unknown"] as const;
 
 export type PackRecord = {
   readonly name: string;
@@ -748,6 +765,8 @@ export type PreToolUseHookLine = {
   /** observe：設定のモードが observe なので、止めるはずのものを止めずに通した（M2 #59） */
   readonly decision: "deny" | "error" | "observe";
   readonly hits: readonly { readonly path: string; readonly protectedBy: string }[];
+  /** 止めた、作業役に許さないコマンド（M2 #58。それより前の記録は空。#349 から読む） */
+  readonly commands: readonly { readonly command: string; readonly rule: string }[];
   /** 作業役か評価役か（M5 #179 より前の記録は作業役） */
   readonly role: "worker" | "evaluator";
   /** 読もうとした秘密らしいファイル（M5 #179。それより前の記録は空） */
@@ -1315,6 +1334,16 @@ function issueWritersOf(value: unknown, path: string): IssueWriters {
   return { author: nullableStringAt(o, "author", path), editors };
 }
 
+function harnessRecordOf(value: unknown, path: string): HarnessRecord {
+  const o = objectAt(value, path);
+  return {
+    okloomVersion: stringAt(o, "okloomVersion", path),
+    commit: stringAt(o, "commit", path),
+    dirty: booleanAt(o, "dirty", path),
+    source: oneOf(o, "source", path, HARNESS_SOURCES),
+  };
+}
+
 /** 重ねたパック（readResolvedConfigAtRef の packs）を run.json に残す形にする */
 export function packRecordsOf(packs: readonly LoadedPack[]): PackRecord[] {
   return packs.map((pack) => ({
@@ -1834,6 +1863,7 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
                     ),
                   },
           }),
+      ...(r.harness === undefined ? {} : { harness: harnessRecordOf(r.harness, `${p}.harness`) }),
       ...(r.packs === undefined
         ? {}
         : {
@@ -1987,6 +2017,13 @@ function parsePreToolUseHookLine(value: unknown): PreToolUseHookLine {
       return {
         path: stringAt(h, "path", `行.hits[${i}]`),
         protectedBy: stringAt(h, "protectedBy", `行.hits[${i}]`),
+      };
+    }),
+    commands: (o.commands === undefined ? [] : arrayAt(o, "commands", "行")).map((command, i) => {
+      const c = objectAt(command, `行.commands[${i}]`);
+      return {
+        command: stringAt(c, "command", `行.commands[${i}]`),
+        rule: stringAt(c, "rule", `行.commands[${i}]`),
       };
     }),
     role:
