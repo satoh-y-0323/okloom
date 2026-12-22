@@ -439,6 +439,7 @@ async function gate(
   const { runGate }: typeof Gate = await import(pathToFileURL(built).href);
   count += 1;
   return runGate({
+    sandbox: null,
     worktreeDir: prepared.repo,
     baseRef: prepared.base,
     projectDir: prepared.projectDir,

@@ -167,6 +167,7 @@ test("検証ゲート：記録と違う入力があるだけなら、allow の�
   const dir = worktreeWith({ "cli/app.mjs": APP_LOUD });
   const gate = (name: string, allow: boolean) =>
     runGate({
+      sandbox: null,
       worktreeDir: dir,
       baseRef: baseCommit,
       projectDir: "cli",
@@ -201,6 +202,7 @@ test("検証ゲート：動かせない入力・差分テストでないコマ�
   write(brokenRecord, { "cli/.okloom/baseline.json": "{" });
   git(["commit", "--quiet", "-am", "壊す"], brokenRecord);
   const unreadable = await runGate({
+    sandbox: null,
     worktreeDir: brokenRecord,
     baseRef: git(["rev-parse", "HEAD"], brokenRecord),
     projectDir: "cli",
@@ -222,6 +224,7 @@ process.exit(1);
   });
   git(["commit", "--quiet", "-am", "設定"], dir);
   const result = await runGate({
+    sandbox: null,
     worktreeDir: dir,
     baseRef: git(["rev-parse", "HEAD"], dir),
     projectDir: "cli",
@@ -243,6 +246,7 @@ test("検証ゲート：Okloom が記録し直した記録は、中身が同じ�
   const blob = git(["rev-parse", `HEAD:${path}`], dir);
   const gate = (name: string, recordedBaseline: { path: string; blob: string } | null) =>
     runGate({
+      sandbox: null,
       worktreeDir: dir,
       baseRef: baseCommit,
       projectDir: "cli",

@@ -327,6 +327,7 @@ test("okloom init --baseline：計画を示し、--run で記録し、okloom bas
   let attempt = 0;
   const gate = () =>
     runGate({
+      sandbox: null,
       worktreeDir: repo,
       baseRef: base,
       projectDir: "cli",

@@ -22,6 +22,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { type ApprovalDecision, judgeApproval, parseNumstat } from "./approval.ts";
 import { formatDuration } from "./budget.ts";
 import {
@@ -34,7 +35,7 @@ import {
 } from "./ci-expectation.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
-import { ConfigError, readConfigAtRef } from "./config.ts";
+import { ConfigError, type Mode, readConfigAtRef, type SandboxSettings } from "./config.ts";
 import {
   type Forge,
   ForgeError,
@@ -67,6 +68,7 @@ import {
   waitForLock,
 } from "./remote-lock.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
+import { type SandboxSession, sandboxOutsideItems } from "./sandbox.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
 import { checkVulnerabilityUpdateAt, type VulnerabilityRecord } from "./vulnerability.ts";
 
@@ -498,7 +500,35 @@ export type AutoMergeOptions = {
   readonly locks?: LockStore | undefined;
   /** 起動した人（印の持ち主に書く） */
   readonly by?: string | null | undefined;
+  /**
+   * 回し直す ①② を包むサンドボックス（この実行のセッション。docs/decisions.md「#372」）と、セッションを開いたときの設定。
+   * 最新のベースの設定が違えば、古い設定で動かさずに人に回す。null なら包まない
+   */
+  readonly sandbox: {
+    readonly session: SandboxSession;
+    readonly mode: Mode;
+    readonly settings: SandboxSettings;
+  } | null;
 };
+
+/** 最新のベースのサンドボックスの設定が、セッションを開いたときと違うか。どちらも off なら許可の違いは効かない */
+function sandboxSettingsChanged(options: AutoMergeOptions, base: string): boolean {
+  if (options.sandbox === null) return false;
+  const { mode, settings } = options.sandbox;
+  try {
+    const latest = readConfigAtRef({
+      repoDir: options.worktree,
+      ref: base,
+      projectDir: options.projectDir,
+    });
+    if (mode === "off" && latest.modes.sandbox === "off") return false;
+    return latest.modes.sandbox !== mode || !isDeepStrictEqual(latest.sandbox, settings);
+  } catch (error) {
+    // 設定が読めないことは、次の検証ゲートが config の段で落として理由を出す
+    if (error instanceof ConfigError) return false;
+    throw error;
+  }
+}
 
 /** 自動マージを行い、結末を返す。人に回す・Issue を作るところまでここで行う */
 export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord> {
@@ -704,6 +734,14 @@ async function mergeRounds(
         output.stdout(
           `自動マージ ${round} 巡目：ベース（${base.slice(0, 7)}）を取り込みました。検証ゲートをもう一度回します\n`,
         );
+        if (sandboxSettingsChanged(options, base)) {
+          record({ base, commit, gate: null, approval: null, outcome: "escalated" });
+          return handOff(
+            "最新のベースブランチで、サンドボックスの設定（modes.sandbox か sandbox）が実行の開始時から変わっていました",
+            "この実行のサンドボックスは古い設定で開いているので、検証ゲートを回し直さずに人に回します。",
+            lockWaitMs,
+          );
+        }
         const gateDir = `merge-${round}`;
         const gate = await runGate({
           worktreeDir: worktree,
@@ -714,6 +752,7 @@ async function mergeRounds(
           recordedBaseline: options.recordedBaseline,
           judgedE2eTests: options.judgedE2eTests,
           e2eTurn: options.e2eTurn,
+          sandbox: options.sandbox?.session ?? null,
         });
         gateSummary = summarizeGate(gateDir, gate);
         if (!gate.ok) {
@@ -750,6 +789,8 @@ async function mergeRounds(
         ),
         e2e,
         unverifiedPlatforms,
+        // 回し直した ①② でサンドボックスの外で動かしたコマンドがあれば人に回す（#372）
+        sandboxOutside: sandboxOutsideItems(options.sandbox?.session.record()),
         modes: config.modes,
         profile: config.profile,
         // 障害の重大度とセキュリティの事案は、いまのラベルで決め直す（M6 #199）
@@ -930,6 +971,7 @@ async function checkAfterMerge(
       outDir: join(options.runDir, AFTER_MERGE_GATE_DIR),
       env: options.env,
       e2eTurn: options.e2eTurn,
+      sandbox: options.sandbox?.session ?? null,
     });
     if (gate.ok) {
       output.stdout("マージ後のベースブランチは検証ゲートに合格しました\n");

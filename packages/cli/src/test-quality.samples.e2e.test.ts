@@ -14,6 +14,10 @@
  * 名前（カンマ区切り）があるときだけ動かす。CI ではサンプルのジョブ（ci.yml）で動かす。
  *
  *   OKLOOM_TEST_QUALITY_SAMPLES=api-ts,cli-py node --import ./scripts/test-env.ts --test packages/cli/src/test-quality.samples.e2e.test.ts
+ *
+ * OKLOOM_TEST_QUALITY_SANDBOX=1 を足すと、同じ確かめを、道具を作業役のサンドボックス（sandbox.ts。enforce）で包んで行う
+ * （#372。srt を入れた Linux・macOS だけ）。道具がサンドボックスの中で動ききることと、パックに書いたレジストリのほかに
+ * つなごうとしないことを確かめる
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -30,7 +34,9 @@ import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseConfig } from "./config.ts";
-import { runTestQuality } from "./test-quality.ts";
+import { deniedHost, openSandbox } from "./sandbox.ts";
+import { loadPacks } from "./stack-pack.ts";
+import { runTestQuality, type TestQualityOptions } from "./test-quality.ts";
 
 const repoRoot = fileURLToPath(new URL("../../..", import.meta.url));
 const selected = (process.env.OKLOOM_TEST_QUALITY_SAMPLES ?? "").split(",").map((n) => n.trim());
@@ -50,6 +56,47 @@ function git(args: readonly string[], cwd: string): string {
   const result = spawnSync("git", args, { cwd, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
   return result.stdout;
+}
+
+/**
+ * 段を動かす。OKLOOM_TEST_QUALITY_SANDBOX=1 なら、道具をサンドボックスで包み、道具ごとに包まれたことと、許した
+ * 接続先のほかにつなごうとしないことを確かめる（macOS の記録には、止めても道具が動く操作（sysctl-read など）も入るので、
+ * 接続先だけを見る）
+ */
+async function measureQuality(options: Omit<TestQualityOptions, "sandbox">) {
+  if (process.env.OKLOOM_TEST_QUALITY_SANDBOX !== "1") {
+    return runTestQuality({ ...options, sandbox: null });
+  }
+  const sandbox = await openSandbox({
+    mode: "enforce",
+    settings: options.config.sandbox,
+    worktreeDir: options.worktreeDir,
+    projectAbs: options.worktreeDir,
+    gitCommonDir: join(options.worktreeDir, ".git"),
+    packs: loadPacks(),
+    env: realEnv,
+  });
+  try {
+    assert.equal(sandbox.status, "active", JSON.stringify(sandbox.record(), null, 2));
+    const result = await runTestQuality({ ...options, sandbox });
+    const { commands } = sandbox.record();
+    const detail = JSON.stringify({ commands, result }, null, 2);
+    for (const stage of ["complexity", "mutation"] as const) {
+      const wrapped = commands.some((c) => c.stage === stage);
+      assert.equal(wrapped, result[stage].tools.length > 0, `${stage}: ${detail}`);
+    }
+    for (const command of commands) {
+      assert.equal(command.status, "sandboxed", detail);
+      assert.deepEqual(
+        command.denied.map(deniedHost).filter((host) => host !== null),
+        [],
+        detail,
+      );
+    }
+    return result;
+  } finally {
+    await sandbox.close();
+  }
 }
 
 /** 分岐が branches 個ある関数 */
@@ -147,7 +194,7 @@ for (const sample of ["api-ts", "cli-py"] as const) {
       git(["add", "-A"], dir);
       git(["commit", "--quiet", "-m", name], dir);
       const headCommit = git(["rev-parse", "HEAD"], dir).trim();
-      return runTestQuality({
+      return measureQuality({
         worktreeDir: dir,
         baseRef,
         headCommit,
@@ -166,7 +213,7 @@ for (const sample of ["api-ts", "cli-py"] as const) {
       git(["add", "-A"], dir);
       git(["commit", "--quiet", "-m", name], dir);
       const headCommit = git(["rev-parse", "HEAD"], dir).trim();
-      return runTestQuality({
+      return measureQuality({
         worktreeDir: dir,
         baseRef,
         headCommit,
@@ -219,7 +266,7 @@ for (const sample of ["api-ts", "cli-py"] as const) {
       git(["add", "-A"], dir);
       git(["commit", "--quiet", "-m", name], dir);
       const headCommit = git(["rev-parse", "HEAD"], dir).trim();
-      const result = await runTestQuality({
+      const result = await measureQuality({
         worktreeDir: dir,
         baseRef,
         headCommit,

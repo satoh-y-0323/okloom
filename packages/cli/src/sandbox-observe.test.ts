@@ -110,7 +110,10 @@ function fakeSrt(connections: Readonly<Record<string, readonly [string, number][
       },
       registerCommandNetworkLists: () => {},
       unregisterCommandNetworkLists: () => {},
-      getSandboxViolationStore: () => ({ getViolationsForCommand: () => [] }),
+      getSandboxViolationStore: () => ({
+        getViolationsForCommand: () => [],
+        subscribe: () => () => {},
+      }),
       getConfig: () => undefined,
       updateConfig: () => {},
       cleanupAfterCommand: () => {},

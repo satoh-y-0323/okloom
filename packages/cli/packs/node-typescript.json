@@ -352,7 +352,28 @@
           "title": "lizard（PyPI）：対応する言語・CCN と引数の数・版の履歴",
           "retrievedAt": "2026-12-20"
         }
-      ]
+      ],
+      "sandbox": {
+        "registries": ["pypi.org", "files.pythonhosted.org"],
+        "cacheEnv": ["UV_CACHE_DIR", "UV_TOOL_DIR"],
+        "sources": [
+          {
+            "url": "https://docs.astral.sh/uv/concepts/indexes/",
+            "title": "uv: Package indexes（既定は PyPI。Simple API は pypi.org、ファイルは files.pythonhosted.org）",
+            "retrievedAt": "2026-12-22"
+          },
+          {
+            "url": "https://docs.astral.sh/uv/reference/environment/",
+            "title": "uv: Environment variables（UV_CACHE_DIR・UV_TOOL_DIR）",
+            "retrievedAt": "2026-12-22"
+          },
+          {
+            "url": "https://docs.astral.sh/uv/reference/storage/",
+            "title": "uv: Storage（道具の置き場所の既定は ~/.local/share/uv/tools。UV_TOOL_DIR で移す）",
+            "retrievedAt": "2026-12-22"
+          }
+        ]
+      }
     },
     {
       "id": "stryker-mutation",
@@ -421,6 +442,17 @@
         },
         "outputs": [],
         "projectSettings": "テストのファイルの場所などは、プロジェクトの Stryker の設定ではなく tap-runner の既定（tap.testFiles）で決まる。既定で足りないときは、Okloom の設定で道具を差し替えずに「未確認」として記録する"
+      },
+      "sandbox": {
+        "registries": ["registry.npmjs.org"],
+        "cacheEnv": ["npm_config_cache"],
+        "sources": [
+          {
+            "url": "https://docs.npmjs.com/cli/v11/using-npm/config",
+            "title": "npm Docs: Config（registry と cache の既定値・npm_config_ で始まる環境変数）",
+            "retrievedAt": "2026-12-22"
+          }
+        ]
       }
     }
   ],

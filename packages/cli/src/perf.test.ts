@@ -193,6 +193,7 @@ test("measurePerf：新旧の worktree で交互に動かし、結果のファ�
     // 偽の時計：呼ばれるたびに 7 ミリ秒進む
     let clock = 0;
     const measured = await measurePerf({
+      sandbox: null,
       settings: { ...settings, runs: 4 },
       dirs: { old: "OLD", new: "NEW" },
       outDir,
@@ -221,10 +222,67 @@ test("measurePerf：新旧の worktree で交互に動かし、結果のファ�
   }
 });
 
+test("measurePerf：新旧の両方を包み、包む準備と後片付けの時間を wallMs に入れない（#372）", async () => {
+  const outDir = mkdtempSync(join(tmpdir(), "okloom-perf-"));
+  try {
+    let clock = 0;
+    const launched: string[] = [];
+    let finished = 0;
+    const wrapperOf = (side: string) => ({
+      inside: true,
+      wrap: async (command: string) => {
+        clock += 1_000;
+        return {
+          command: `${side}: ${command}`,
+          finish: () => {
+            clock += 1_000;
+            finished++;
+          },
+        };
+      },
+    });
+    const measured = await measurePerf({
+      settings: {
+        ...settings,
+        runs: 1,
+        metrics: {},
+        target: { metric: "wallMs", minImprovementPercent: 10 },
+        guards: [],
+      },
+      dirs: { old: "OLD", new: "NEW" },
+      outDir,
+      env: {},
+      timeoutMs: () => 1000,
+      sandbox: { old: wrapperOf("old"), new: wrapperOf("new") },
+      execute: async (command, _cwd, _env, _timeoutMs, _logPath, sandbox) => {
+        const wrapped = await sandbox?.wrap(command);
+        launched.push(wrapped?.command ?? "包んでいない");
+        clock += 5;
+        wrapped?.finish();
+        return { exitCode: 0, signal: null, timedOut: false, spawnError: null, outputTail: "" };
+      },
+      now: () => clock,
+    });
+    assert.ok(measured.ok);
+    assert.deepEqual(
+      launched,
+      ["old", "new", "old", "new"].map((side) => `${side}: node perf.ts`),
+    );
+    assert.deepEqual(
+      measured.runs.map((run) => run.values.wallMs),
+      [5, 5, 5, 5],
+    );
+    assert.equal(finished, 4);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
 test("measurePerf：コマンドが落ちる・結果のファイルを書かない・指標がないときは、側と回と理由を返して止める（#306）", async () => {
   const outDir = mkdtempSync(join(tmpdir(), "okloom-perf-"));
   try {
     const failed = await measurePerf({
+      sandbox: null,
       settings,
       dirs: { old: "OLD", new: "NEW" },
       outDir,
@@ -244,6 +302,7 @@ test("measurePerf：コマンドが落ちる・結果のファイルを書かな
       logFile: "new-1-1.log",
     });
     const missing = await measurePerf({
+      sandbox: null,
       settings,
       dirs: { old: "OLD", new: "NEW" },
       outDir,
@@ -259,6 +318,7 @@ test("measurePerf：コマンドが落ちる・結果のファイルを書かな
       /結果のファイル（環境変数 OKLOOM_PERF_RESULT）を書きませんでした/,
     );
     const noMetric = await measurePerf({
+      sandbox: null,
       settings,
       dirs: { old: "OLD", new: "NEW" },
       outDir,
@@ -317,6 +377,7 @@ async function measureWithEncoding(outputEncoding?: string | null): Promise<stri
     writeFileSync(join(dir, "enc.mjs"), ENCODING_SCRIPT);
     const outDir = join(dir, "out");
     const measured = await measurePerf({
+      sandbox: null,
       settings: {
         ...settings,
         commands: ["node enc.mjs"],

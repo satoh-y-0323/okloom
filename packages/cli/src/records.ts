@@ -39,7 +39,13 @@ import type { HttpSummary } from "./http-evidence.ts";
 import { INCIDENT_FIELD_IDS, type IncidentFields } from "./incident.ts";
 import { INVESTIGATION_STATUSES, type InvestigationRecord } from "./investigation.ts";
 import { MUTATION_STATUSES, type MutationStatus } from "./mutation.ts";
-import type { PerfMachine, PerfMetricSummary, PerfRecord, PerfStats } from "./perf.ts";
+import {
+  PERF_SANDBOX,
+  type PerfMachine,
+  type PerfMetricSummary,
+  type PerfRecord,
+  type PerfStats,
+} from "./perf.ts";
 import {
   REPORT_ROLES,
   REPORT_TARGETS,
@@ -1293,6 +1299,8 @@ function perfOf(value: unknown, path: string): PerfRecord {
     baseCommit: stringAt(o, "baseCommit", path),
     headCommit: stringAt(o, "headCommit", path),
     machine: perfMachineOf(o.machine, `${path}.machine`),
+    // #372 より前の記録にはない
+    ...(o.sandbox === undefined ? {} : { sandbox: oneOf(o, "sandbox", path, PERF_SANDBOX) }),
   };
 }
 
@@ -1376,6 +1384,18 @@ function baseCheckOf(value: unknown, path: string): BaseCheckRecord {
     }),
     skippedBy: nullableStringAt(o, "skippedBy", path),
     reason: nullableStringAt(o, "reason", path),
+    // サンドボックスの中で落ちた記録だけにある（#372）
+    ...(o.sandbox === undefined
+      ? {}
+      : { sandbox: baseCheckSandboxOf(o.sandbox, `${path}.sandbox`) }),
+  };
+}
+
+function baseCheckSandboxOf(value: unknown, path: string): NonNullable<BaseCheckRecord["sandbox"]> {
+  const s = objectAt(value, path);
+  return {
+    deniedHosts: stringsAt(s, "deniedHosts", path),
+    deniedWrites: integerAt(s, "deniedWrites", path, 0),
   };
 }
 

@@ -27,6 +27,7 @@ import { join, relative } from "node:path";
 import type { LeftoverProcess } from "./leftover-processes.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import { runQualityTool } from "./quality-tool-run.ts";
+import type { SandboxSession } from "./sandbox.ts";
 import {
   type JsonValue,
   type MutationReportFormat,
@@ -552,6 +553,8 @@ export type MutationOptions = {
   readonly logDir: string;
   /** 設定の production.deny */
   readonly deny: readonly string[];
+  /** 道具を包むサンドボックス（docs/decisions.md「#372」）。null なら包まない */
+  readonly sandbox: SandboxSession | null;
 };
 
 /** 作業役の差分にミューテーションテストを当てる */
@@ -642,6 +645,11 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
         timeoutMs: options.deadline - Date.now(),
         logPath: join(options.logDir, `mutation-${index}.log`),
         cleanupDirs: [worktreeDir, scratch],
+        sandbox:
+          options.sandbox?.wrapper("mutation", projectCwd, {
+            hosts: tool.sandbox?.registries ?? [],
+          }) ?? null,
+        cacheEnv: tool.sandbox?.cacheEnv ?? [],
       });
       leftovers.push(...run.leftoverProcesses);
       if (run.kind !== "ok") {

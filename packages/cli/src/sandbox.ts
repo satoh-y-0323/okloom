@@ -1,18 +1,20 @@
 /**
- * 作業役・評価役・検証ゲートのコマンドを、Anthropic の sandbox-runtime（srt）で包む（docs/decisions.md「#348」）。
+ * 作業役・評価役・検証ゲート・ベースの check・性能の比較・テストの品質の道具のコマンドを、Anthropic の sandbox-runtime
+ * （srt）で包む（docs/decisions.md「#348」「#372」）。
  * srt を呼ぶのはこのファイルだけ。外への書き込みと、許していない接続先への接続を、macOS は Seatbelt、Linux は bubblewrap と
  * ネットワーク名前空間とプロキシで止める。Windows のネイティブと、道具が足りない Linux では効かない理由を記録して、
  * いまの守り（hook・ゲート・認証情報を渡さない環境）だけで動く。
  *
- * 許す接続先は段ごとに決める。作業役と評価役の claude は Anthropic の API、作業役と setup はスタックパックのレジストリと
- * lock ファイルに書かれたホスト、どの段も設定の `sandbox.allow`。書き込みは、コマンドの作業ディレクトリ・worktree・git の
+ * 許す接続先は段ごとに決める。作業役と評価役の claude は Anthropic の API、作業役と setup とミューテーションはスタックパックの
+ * レジストリと lock ファイルに書かれたホスト、テストの品質の道具はパックがその道具に書いたレジストリ、どの段も設定の
+ * `sandbox.allow`。書き込みは、コマンドの作業ディレクトリ・worktree・git の
  * 共通ディレクトリ（hooks と config を除く）・一時ディレクトリ・設定の `sandbox.allowWrite` と、claude の段は `~/.claude`。
  * observe は止めずに、止めるはずだった接続先と書き込みを記録する（Linux。macOS は接続先だけ）。
  */
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -20,8 +22,17 @@ import { fileURLToPath } from "node:url";
 import type { Mode, SandboxOutsideStage, SandboxSettings } from "./config.ts";
 import type { StackPack } from "./stack-pack.ts";
 
-/** 包む段。claude の 2 つと、検証ゲートの 3 つ */
-export const SANDBOX_STAGES = ["worker", "evaluator", "setup", "check", "e2e"] as const;
+/** 包む段。claude の 2 つと、検証ゲートの 3 つ（ベースの check も check）、性能の比較、テストの品質の道具の 2 つ */
+export const SANDBOX_STAGES = [
+  "worker",
+  "evaluator",
+  "setup",
+  "check",
+  "e2e",
+  "perf",
+  "complexity",
+  "mutation",
+] as const;
 export type SandboxStage = (typeof SANDBOX_STAGES)[number];
 
 /**
@@ -48,6 +59,9 @@ const CLAUDE_PROTECTED = [
 const COMMAND_CHARS = 300;
 /** 1 つのコマンドの記録に残す、止めた（止めるはずだった）操作の数 */
 const DENIED_LIMIT = 50;
+/** settle が、届かない印を起こし直すまでの間と、あきらめる安全の上限（ミリ秒） */
+const MARK_RETRY_MS = 1_000;
+const SETTLE_LIMIT_MS = 15_000;
 
 /** run.json の sandbox の、1 つのコマンドの記録 */
 export type SandboxCommandRecord = {
@@ -87,7 +101,17 @@ export type WrappedCommand = {
 
 /** 1 つの段の、コマンドを包む口 */
 export type CommandWrapper = {
+  /** サンドボックスの中で動かすか。設定の sandbox.outside の段なら false（包まずに、外で動かしたことだけを記録する） */
+  readonly inside: boolean;
   wrap(command: string): Promise<WrappedCommand>;
+};
+
+/** 段の許可に、起動ごとに足すもの */
+export type WrapperExtra = {
+  /** 足す接続先（パックがその道具に書いたレジストリ） */
+  readonly hosts?: readonly string[];
+  /** 足す書き込みの場所（性能の比較でベースのコミットを測る worktree） */
+  readonly writable?: readonly string[];
 };
 
 export type SandboxSession = {
@@ -96,10 +120,16 @@ export type SandboxSession = {
    * 段のコマンドを包む口。cwd はコマンドの作業ディレクトリ（書き込みを許す）。off・unavailable と、設定の
    * sandbox.outside の段は null（outside の段は、包まなかったことを記録する）
    */
-  wrapper(stage: SandboxStage, cwd: string): CommandWrapper | null;
+  wrapper(stage: SandboxStage, cwd: string, extra?: WrapperExtra): CommandWrapper | null;
   /** 包まずに外で動かしたコマンドを記録する（中で動かない道具。スマホの OS ごとの E2E など） */
   outside(stage: SandboxStage, command: string, reason: string): void;
   record(): SandboxRecord;
+  /**
+   * ここまでに終わったコマンドの違反の記録が届ききるのを待つ。macOS の記録は OS のログから遅れて届くので、止まると
+   * 分かっている書き込みを印として起こし、印が届くのを待つ。届いたかを確かめられなければ、防げていないことに残す。
+   * ほかの OS と observe（macOS では書き込みの記録が出ない）では何もしない
+   */
+  settle(): Promise<void>;
   /** 終わりに 1 回。違反の記録を写してから、最後のセッションなら srt を片付ける */
   close(): Promise<void>;
 };
@@ -121,13 +151,24 @@ export type OpenSandboxOptions = {
   readonly platform?: NodeJS.Platform;
   /** テスト用に srt を差し替える。省略時は入っている srt を読み込む */
   readonly loadSrt?: () => Promise<Srt>;
+  /** テスト用。settle が印を待つ安全の上限（ミリ秒） */
+  readonly settleLimitMs?: number;
 };
 
 /** 作業役のコマンドから防げていないこと。enforce・observe の記録と docs/architecture.md 7 章に同じことを書く */
 export const SANDBOX_UNVERIFIED = [
   "作業役のコマンドから、claude のログイン情報（~/.claude/.credentials.json と、claude のプロセスの環境変数）が読める（未確認（未対策）。サンドボックスのない形でも同じように読める。Linux で /proc/<PID>/environ から読めたことを確かめた。docs/decisions.md「#348」）",
-  "性能の比較・テストの品質の道具・ステージングの段・ベースのコミットの check・自動マージの前と後の検証ゲートのやり直しは、サンドボックスの外で動く",
+  "ステージングの段は、クラウドの認証情報と接続先が要るので、サンドボックスの外で動く（作業役のコードを、ステージングの認証情報のある環境でビルドしてデプロイする）",
+  "現在の動作の記録し直し（記録の入力の実行と、その後の整形のコマンド）と、okloom eval の採点のコマンドは、作業役のコードをサンドボックスの外で動かす（Okloom の Issue #383）",
 ] as const;
+
+/** macOS だけの、防げていないこと。サーバーを起動する check・E2E を中で動かすために許す（docs/decisions.md「#372」） */
+export const SANDBOX_UNVERIFIED_MACOS =
+  "macOS では、中のコマンドが、このマシンの localhost で動いているほかのサービス（開発用のデータベースなど）に接続できる。中で待ち受けたポートには外からも接続できる（Linux は段ごとに別の localhost なので届かない）";
+
+/** settle が印を待ちきれなかったとき */
+const SANDBOX_UNSETTLED =
+  "止めた操作の記録が届ききったかを確かめられなかった（macOS のログが届かない）。止めた操作は、記録より多いかもしれない";
 
 /**
  * 誰でも中身を置ける（作業役が中身を外へ持ち出せる）ホスト。設定の sandbox.allow がこれを許すと、防げていないことに
@@ -158,9 +199,10 @@ export function broadAllowed(allow: readonly string[]): string[] {
 }
 
 /** 防げていないこと（共通のものと、広すぎる許可） */
-function unverifiedOf(settings: SandboxSettings): string[] {
+function unverifiedOf(settings: SandboxSettings, platform: NodeJS.Platform): string[] {
   return [
     ...SANDBOX_UNVERIFIED,
+    ...(platform === "darwin" ? [SANDBOX_UNVERIFIED_MACOS] : []),
     ...broadAllowed(settings.allow).map(
       (host) =>
         `設定の sandbox.allow の ${host} は誰でも中身を置ける場所なので、作業役が中身を外に出せる`,
@@ -226,7 +268,9 @@ export function stageHosts(
   },
 ): string[] {
   const claude = stage === "worker" || stage === "evaluator" ? parts.claude : [];
-  const registries = stage === "worker" || stage === "setup" ? parts.registries : [];
+  // ミューテーションの道具はプロジェクトの環境でテストを動かし、依存をそろえ直すことがある（uv run など）
+  const registries =
+    stage === "worker" || stage === "setup" || stage === "mutation" ? parts.registries : [];
   return [...new Set([...claude, ...registries, ...parts.allow])].sort();
 }
 
@@ -281,9 +325,8 @@ function deniedPath(line: string): string | null {
  * 型チェックの時に入っているとは限らないので、型を import しない
  */
 type SrtConfig = {
-  network: { allowedDomains: string[]; deniedDomains: string[] };
+  network: { allowedDomains: string[]; deniedDomains: string[]; allowLocalBinding?: boolean };
   filesystem: { denyRead: string[]; allowWrite: string[]; denyWrite: string[] };
-  allowLocalBinding?: boolean;
 };
 type SrtAsk = (params: {
   host: string;
@@ -302,12 +345,17 @@ type Manager = {
   ): Promise<string>;
   registerCommandNetworkLists(commandId: string, lists: { allowedDomains: string[] }): void;
   unregisterCommandNetworkLists(commandId: string): void;
-  getSandboxViolationStore(): { getViolationsForCommand(command: string): { line: string }[] };
+  getSandboxViolationStore(): {
+    getViolationsForCommand(command: string): Violation[];
+    /** 足されるたびに、いま持っている全件（最新の 100 件まで）を渡す。返すのは解除の関数 */
+    subscribe(listener: (violations: Violation[]) => void): () => void;
+  };
   getConfig(): SrtConfig | undefined;
   updateConfig(config: SrtConfig): void;
   cleanupAfterCommand(): void;
   reset(): Promise<void>;
 };
+type Violation = { line: string; encodedCommand?: string };
 export type Srt = { SandboxManager: Manager };
 
 /** プロセスに 1 つの srt。並べて進める Issue のセッションで分け合う */
@@ -430,9 +478,13 @@ async function startShared(
   try {
     await manager.initialize(
       {
-        network: { allowedDomains: [], deniedDomains: [...deny] },
+        network: {
+          allowedDomains: [],
+          deniedDomains: [...deny],
+          // サーバーを起動するコマンドのため。Linux は段ごとに別の localhost があり、いつも待ち受けできる
+          ...(platform === "darwin" ? { allowLocalBinding: true } : {}),
+        },
         filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
-        ...(platform === "darwin" ? { allowLocalBinding: true } : {}),
       },
       async ({ host, port }) => {
         if (state.mode !== "observe") {
@@ -470,13 +522,14 @@ function plainSession(
     writable: [],
     commands: [],
     observedHosts: [],
-    unverified: status === "off" ? [] : unverifiedOf(settings),
+    unverified: status === "off" ? [] : unverifiedOf(settings, platform),
   };
   return {
     status,
     wrapper: () => null,
     outside: () => {},
     record: () => record,
+    settle: async () => {},
     close: async () => {},
   };
 }
@@ -571,6 +624,8 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     allow: settings.allow.filter((host) => !srt.denied.has(host)),
   };
   const network = SANDBOX_STAGES.map((stage) => ({ stage, hosts: stageHosts(stage, parts) }));
+  /** 段ごとに、起動のときに足した接続先（パックがその道具に書いたレジストリ） */
+  const extraHosts = new Map<SandboxStage, Set<string>>();
   const state: SessionState = {
     observedHosts: new Set(),
     onObservedHost: options.onObservedHost,
@@ -583,35 +638,119 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     id: string | null;
     roots: string[];
     denies: string[];
-    denied: string[] | null;
+    /** 止めた操作（接続・書き込み・そのほかの順）。それぞれ DENIED_LIMIT 件まで */
+    denied: readonly [Set<string>, Set<string>, Set<string>];
   };
   const entries: Entry[] = [];
 
-  const scopeOf = (stage: SandboxStage, cwd: string) => {
+  const scopeOf = (stage: SandboxStage, cwd: string, extra: readonly string[]) => {
     const claude = stage === "worker" || stage === "evaluator";
     return {
-      roots: [realOrSelf(cwd), ...writable, ...(claude ? claudeWritable : [])],
+      roots: [
+        realOrSelf(cwd),
+        ...extra.map(realOrSelf),
+        ...writable,
+        ...(claude ? claudeWritable : []),
+      ],
       denies: [...denyWrite, ...(claude ? claudeDenyWrite : [])],
     };
   };
-  const deniedOf = (entry: Entry): string[] => {
-    if (entry.denied !== null) return entry.denied;
-    if (entry.id === null) return [];
-    const lines = srt.manager
-      .getSandboxViolationStore()
-      .getViolationsForCommand(entry.id)
-      .map((violation) => violation.line)
-      .filter((line) => {
-        const path = deniedPath(line);
-        if (path === null) return true;
-        // 開いたディレクトリからの相対の操作は、Linux の見張りがパスを決められない（許した一時ディレクトリの中などで、
-        // 実際には止めていない）ので数えない
-        if (path.startsWith("/proc/self/fd/")) return false;
-        // Linux の見張りは、起動ごとに許した範囲の中の書き込みも報告する。範囲の外か、書き換えさせない場所だけを残す
-        const inDeny = entry.denies.some((root) => isInsidePath(path, root));
-        return inDeny || !entry.roots.some((root) => isInsidePath(path, root));
+  const noDenied = (): Entry["denied"] => [new Set(), new Set(), new Set()];
+  /** macOS の記録には、止めても道具が動く操作が多く入る。それに埋もれないよう、接続と書き込みを先に残す */
+  const deniedOf = (entry: Entry): string[] =>
+    entry.denied.flatMap((lines) => [...lines]).slice(0, DENIED_LIMIT);
+  const isKept = (entry: Entry, line: string): boolean => {
+    const path = deniedPath(line);
+    if (path === null) return true;
+    // 開いたディレクトリからの相対の操作は、Linux の見張りがパスを決められない（許した一時ディレクトリの中などで、
+    // 実際には止めていない）ので数えない
+    if (path.startsWith("/proc/self/fd/")) return false;
+    // Linux の見張りは、起動ごとに許した範囲の中の書き込みも報告する。範囲の外か、書き換えさせない場所だけを残す
+    const inDeny = entry.denies.some((root) => isInsidePath(path, root));
+    return inDeny || !entry.roots.some((root) => isInsidePath(path, root));
+  };
+
+  // srt は違反を全体で最新の 100 件しか持たないので、押し出される前に、足されるたびに起動ごとに控える
+  // （docs/decisions.md「#372」）
+  const store = srt.manager.getSandboxViolationStore();
+  const seen = new WeakSet<Violation>();
+  /** srt の起動の印（encodedCommand）から、このセッションの起動か settle の印。どちらでもなければ null */
+  const owners = new Map<string, Entry | (() => void) | null>();
+  /** settle が待っている印（起動の ID → 届いたときに呼ぶ） */
+  const marks = new Map<string, () => void>();
+  const ownerOf = (violation: Violation): Entry | (() => void) | null => {
+    const key = violation.encodedCommand;
+    if (key === undefined) return null;
+    const known = owners.get(key);
+    if (known !== undefined) return known;
+    const isOf = (id: string) => store.getViolationsForCommand(id).includes(violation);
+    const mark = [...marks].find(([id]) => isOf(id));
+    const owner = mark?.[1] ?? entries.find((entry) => entry.id !== null && isOf(entry.id)) ?? null;
+    owners.set(key, owner);
+    return owner;
+  };
+  const unsubscribe = store.subscribe((violations) => {
+    // 新しいものは後ろに足される。見たものに当たるまで後ろから戻る
+    const fresh: Violation[] = [];
+    for (let i = violations.length - 1; i >= 0; i--) {
+      const violation = violations[i];
+      if (violation === undefined || seen.has(violation)) break;
+      seen.add(violation);
+      fresh.unshift(violation);
+    }
+    for (const violation of fresh) {
+      const owner = ownerOf(violation);
+      if (typeof owner === "function") owner();
+      else if (owner !== null && isKept(owner, violation.line)) {
+        const { line } = violation;
+        const lines = owner.denied[deniedHost(line) !== null ? 0 : isDeniedWrite(line) ? 1 : 2];
+        if (lines.size < DENIED_LIMIT) lines.add(line);
+      }
+    }
+  });
+  let closed = false;
+  let settled = true;
+  const settle = async (): Promise<void> => {
+    if (platform !== "darwin" || mode !== "enforce" || closed) return;
+    if (!entries.some((entry) => entry.status === "sandboxed")) return;
+    const limit = Date.now() + (options.settleLimitMs ?? SETTLE_LIMIT_MS);
+    let arrived = false;
+    const ids: string[] = [];
+    let wake = (): void => {};
+    const arrive = (): void => {
+      arrived = true;
+      wake();
+    };
+    // OS のログを読み始める前の印は届かないことがあるので、届くまで印を起こし直す
+    while (!arrived && Date.now() < limit) {
+      const id = randomBytes(16).toString("base64url");
+      const path = join(common, `okloom-sandbox-mark-${id}`);
+      marks.set(id, arrive);
+      ids.push(id);
+      const command = await srt.manager.wrapWithSandbox(
+        `: > ${shellQuote(path)}`,
+        undefined,
+        { filesystem: { denyRead: [], allowWrite: [], denyWrite: [common] } },
+        undefined,
+        { commandId: id, commandText: "okloom-sandbox-mark" },
+      );
+      await runProbe(command, options.worktreeDir);
+      srt.manager.cleanupAfterCommand();
+      rmSync(path, { force: true });
+      if (arrived) break;
+      await new Promise<void>((resolvePromise) => {
+        const timer = setTimeout(
+          resolvePromise,
+          Math.max(0, Math.min(MARK_RETRY_MS, limit - Date.now())),
+        );
+        wake = () => {
+          clearTimeout(timer);
+          resolvePromise();
+        };
       });
-    return [...new Set(lines)].slice(0, DENIED_LIMIT);
+    }
+    for (const id of ids) marks.delete(id);
+    settled = arrived;
   };
 
   // 効くかを確かめる（Ubuntu の AppArmor などで、道具がそろっていても起動できないことがある）
@@ -620,6 +759,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
   });
   const probed = await runProbe(probe, options.worktreeDir);
   if (probed.code !== 0) {
+    unsubscribe();
     if (srt.sessions.size === 0 && shared === srt) {
       shared = null;
       opening = null;
@@ -634,13 +774,13 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     );
   }
   srt.sessions.add(state);
-  let closed = false;
 
   return {
     status: "active",
-    wrapper(stage, cwd) {
+    wrapper(stage, cwd, extra = {}) {
       if ((settings.outside as readonly string[]).includes(stage)) {
         return {
+          inside: false,
           wrap: async (command) => {
             entries.push({
               stage,
@@ -650,17 +790,22 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
               id: null,
               roots: [],
               denies: [],
-              denied: [],
+              denied: noDenied(),
             });
             return { command, finish: () => {} };
           },
         };
       }
-      const hosts = network.find((n) => n.stage === stage)?.hosts ?? [];
+      const added = (extra.hosts ?? []).filter((host) => !srt.denied.has(host));
+      extraHosts.set(stage, new Set([...(extraHosts.get(stage) ?? []), ...added]));
+      const hosts = [
+        ...new Set([...(network.find((n) => n.stage === stage)?.hosts ?? []), ...added]),
+      ];
       return {
+        inside: true,
         wrap: async (command) => {
           const id = randomBytes(16).toString("base64url");
-          const scope = scopeOf(stage, cwd);
+          const scope = scopeOf(stage, cwd, extra.writable ?? []);
           const wrapped = await srt.manager.wrapWithSandbox(
             command,
             undefined,
@@ -683,7 +828,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
             reason: null,
             id,
             ...scope,
-            denied: null,
+            denied: noDenied(),
           });
           return {
             command: wrapped,
@@ -704,7 +849,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
         id: null,
         roots: [],
         denies: [],
-        denied: [],
+        denied: noDenied(),
       });
     },
     record() {
@@ -713,7 +858,10 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
         status: "active",
         platform,
         reason: null,
-        network,
+        network: network.map(({ stage, hosts }) => ({
+          stage,
+          hosts: [...new Set([...hosts, ...(extraHosts.get(stage) ?? [])])].sort(),
+        })),
         writable,
         commands: entries.map((entry) => ({
           stage: entry.stage,
@@ -723,13 +871,15 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           denied: deniedOf(entry),
         })),
         observedHosts: [...state.observedHosts].sort(),
-        unverified: unverifiedOf(settings),
+        unverified: [...unverifiedOf(settings, platform), ...(settled ? [] : [SANDBOX_UNSETTLED])],
       };
     },
+    settle,
     async close() {
       if (closed) return;
+      await settle();
       closed = true;
-      for (const entry of entries) entry.denied = deniedOf(entry);
+      unsubscribe();
       srt.sessions.delete(state);
       if (srt.sessions.size === 0 && shared === srt) {
         shared = null;
@@ -746,11 +896,37 @@ const STAGE_LABELS: Record<SandboxStage, string> = {
   setup: "setup",
   check: "check",
   e2e: "E2E",
+  perf: "性能の比較",
+  complexity: "複雑さの道具",
+  mutation: "ミューテーションの道具",
 };
+
+/** いつも動くとは限らない段。PR の本文には、動かしたときだけ許した接続先を書く */
+const OPTIONAL_STAGES: readonly SandboxStage[] = ["perf", "complexity", "mutation"];
+
+/** 承認判定の規則 sandbox_outside に渡す、enforce のサンドボックスの外で動かしたコマンド */
+export function sandboxOutsideItems(record: SandboxRecord | null | undefined): string[] {
+  if (record === null || record === undefined) return [];
+  if (record.mode !== "enforce" || record.status !== "active") return [];
+  return record.commands
+    .filter((c) => c.status === "outside")
+    .map((c) => `${c.stage}: ${c.command}（${c.reason ?? "理由の記録なし"}）`);
+}
+
+/**
+ * 止めた書き込みの違反の文か。macOS の記録（`名前(PID) deny(1) <操作> <対象>`）には、書き込みでも接続でもない操作
+ * （sysctl-read・mach-lookup など。止めても道具はふつう動く）も入るので、操作の名前で見分ける。Linux の見張りは書き込みと接続だけを残す
+ */
+export function isDeniedWrite(line: string): boolean {
+  const mac = /\bdeny\(\d+\)\s+(\S+)/.exec(line);
+  if (mac !== null) return mac[1]?.startsWith("file-write") === true;
+  return !/network/i.test(line);
+}
 
 /** 止めた接続の違反の文から、接続先を取り出す（ファイルの違反なら null） */
 export function deniedHost(line: string): string | null {
-  if (!/network/i.test(line)) return null;
+  // ポートの待ち受け（macOS の network-bind・network-inbound）は接続ではない
+  if (!/network/i.test(line) || /network-(bind|inbound)/i.test(line)) return null;
   const match = /network[^\s]*\s+([A-Za-z0-9.*:[\]-]+)/i.exec(line);
   return match?.[1] ?? null;
 }
@@ -767,6 +943,8 @@ export function formatSandboxSection(record: SandboxRecord): string {
   } else {
     lines.push(`- モード ${record.mode}（${record.platform}）`);
     for (const { stage, hosts } of record.network) {
+      if (OPTIONAL_STAGES.includes(stage) && !record.commands.some((c) => c.stage === stage))
+        continue;
       lines.push(
         `- 許した接続先（${STAGE_LABELS[stage]}）：${hosts.length === 0 ? "なし" : hosts.map((h) => `\`${h}\``).join("、")}`,
       );
@@ -783,7 +961,7 @@ export function formatSandboxSection(record: SandboxRecord): string {
     }
     const denied = record.commands.flatMap((c) => c.denied);
     const hosts = [...new Set(denied.map(deniedHost).filter((h): h is string => h !== null))];
-    const files = denied.filter((line) => deniedHost(line) === null).length;
+    const files = denied.filter(isDeniedWrite).length;
     const verb = record.mode === "observe" ? "止めるはずだった" : "止めた";
     lines.push(
       `- ${verb}接続先：${hosts.length === 0 ? "なし" : hosts.map((h) => `\`${h}\``).join("、")}。${verb}書き込み ${files} 件（パスは実行記録の run.json の sandbox）`,

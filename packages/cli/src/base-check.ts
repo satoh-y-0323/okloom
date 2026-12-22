@@ -19,6 +19,7 @@ import { type Forge, ForgeError, LABEL_BASE_FAILING_OK, LABEL_NEEDS_HUMAN } from
 import { executeCommand } from "./gate.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { productionCommandsIn } from "./production-commands.ts";
+import { deniedHost, isDeniedWrite, type SandboxSession } from "./sandbox.ts";
 import { TRUSTED_PERMISSIONS, userNameCheck } from "./trust.ts";
 
 /** ベースの check のログを置く、実行記録の置き場所の中のディレクトリ */
@@ -52,6 +53,14 @@ export type BaseCheckRecord = {
   readonly skippedBy: string | null;
   /** 落ちた・飛ばした理由の 1 文。通ったなら null */
   readonly reason: string | null;
+  /**
+   * enforce のサンドボックスの中で落ちたときに止めた操作（#372 で足した項目。古い記録にはない）。あれば、ベースが
+   * 壊れているのではなく、コマンドがサンドボックスの中で動かないだけかもしれない
+   */
+  readonly sandbox?: {
+    readonly deniedHosts: readonly string[];
+    readonly deniedWrites: number;
+  };
 };
 
 /** 飛ばす明示の判定の結果 */
@@ -128,6 +137,8 @@ export async function runBaseCheck(options: {
   readonly skippedBy: string | null;
   readonly timeoutMs: number;
   readonly log: (text: string) => void;
+  /** check を包むサンドボックス（docs/decisions.md「#372」）。検証ゲートの check と同じ許可で動かす。null なら包まない */
+  readonly sandbox: SandboxSession | null;
 }): Promise<BaseCheckOutcome> {
   const { config, workDir, runDir, env, timeoutMs } = options;
   const mode = config.modes.check;
@@ -167,6 +178,7 @@ export async function runBaseCheck(options: {
   mkdirSync(join(runDir, BASE_CHECK_LOG_DIR), { recursive: true });
   const encoding = systemFallbackEncoding();
   const ran: BaseCheckCommand[] = [];
+  const wrapper = options.sandbox?.wrapper("check", workDir) ?? null;
   for (const [index, command] of commands.entries()) {
     options.log(`作業役の起動の前に、ベースのコミットで check を動かします: ${command}\n`);
     const logFile = `${BASE_CHECK_LOG_DIR}/check-${index + 1}.log`;
@@ -177,6 +189,7 @@ export async function runBaseCheck(options: {
       timeoutMs,
       join(runDir, logFile),
       encoding,
+      { sandbox: wrapper },
     );
     const ok = exit.exitCode === 0 && !exit.timedOut && exit.spawnError === null;
     ran.push({
@@ -191,6 +204,7 @@ export async function runBaseCheck(options: {
       : exit.spawnError !== null
         ? `起動できませんでした（${exit.spawnError}）`
         : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`;
+    const sandbox = wrapper?.inside === true ? await sandboxedFailure(options.sandbox) : null;
     return {
       record: {
         status: "failed",
@@ -198,7 +212,8 @@ export async function runBaseCheck(options: {
         durationMs: Date.now() - startedAt,
         commands: ran,
         skippedBy: null,
-        reason: `ベースのコミットで check の ${command} が${what}（ログ: ${logFile}）`,
+        reason: `ベースのコミットで check の ${command} が${what}（ログ: ${logFile}）${sandbox === null ? "" : `。${formatSandboxedFailure(sandbox)}`}`,
+        ...(sandbox === null ? {} : { sandbox }),
       },
       stop: mode === "enforce",
     };
@@ -214,6 +229,27 @@ export async function runBaseCheck(options: {
     },
     stop: false,
   };
+}
+
+/** 最後に動かした check（落ちたもの）で、enforce のサンドボックスが止めた操作。止めない observe なら null */
+async function sandboxedFailure(
+  session: SandboxSession | null | undefined,
+): Promise<NonNullable<BaseCheckRecord["sandbox"]> | null> {
+  await session?.settle();
+  const record = session?.record() ?? null;
+  if (record === null || record.mode !== "enforce") return null;
+  const denied = record.commands.filter((c) => c.stage === "check").at(-1)?.denied ?? [];
+  const hosts = denied.map(deniedHost).filter((host): host is string => host !== null);
+  return {
+    deniedHosts: [...new Set(hosts)],
+    deniedWrites: denied.filter(isDeniedWrite).length,
+  };
+}
+
+/** サンドボックスの中で落ちたことの説明。ベースが壊れていると読まれないように、ほかの原因と直し方を添える */
+function formatSandboxedFailure(sandbox: NonNullable<BaseCheckRecord["sandbox"]>): string {
+  const hosts = sandbox.deniedHosts.map((host) => `\`${host}\``).join("、");
+  return `サンドボックス（modes.sandbox が enforce）の中で動かしたので、ベースが壊れているのではなく、このコマンドがサンドボックスの中で動かないだけかもしれません（止めた接続先: ${hosts === "" ? "なし" : hosts}、止めた書き込み: ${sandbox.deniedWrites} 件）。足りない接続先と書き込みの場所は設定の sandbox.allow・sandbox.allowWrite に足し、中で動かない道具なら sandbox.outside に check を書いてください（外で動かした実行は人に回ります）`;
 }
 
 /** 人に回すときの見出し（run.json の reason と Issue のコメントの先頭） */
@@ -252,7 +288,7 @@ export function formatBaseCheckComment(input: {
   lines.push(
     "作業役は起動していません（作業役と評価役の費用は 0）。",
     "",
-    `ベースで check が通るように直してから \`${LABEL_NEEDS_HUMAN}\` ラベルを外すと、次の \`okloom run\` でベースの最新から取り込み直します。この Issue がベースで落ちている check を直すためのものなら、書き込み権限のある人が \`${LABEL_BASE_FAILING_OK}\` を付けてから \`${LABEL_NEEDS_HUMAN}\` を外すと、ベースの check を飛ばして作業役を起動します。`,
+    `${record.sandbox === undefined ? "" : "サンドボックスの中で動かないだけなら、上の設定をベースブランチに入れてください。ベースが壊れているなら、"}ベースで check が通るように直してから \`${LABEL_NEEDS_HUMAN}\` ラベルを外すと、次の \`okloom run\` でベースの最新から取り込み直します。この Issue がベースで落ちている check を直すためのものなら、書き込み権限のある人が \`${LABEL_BASE_FAILING_OK}\` を付けてから \`${LABEL_NEEDS_HUMAN}\` を外すと、ベースの check を飛ばして作業役を起動します。`,
   );
   return lines.join("\n");
 }

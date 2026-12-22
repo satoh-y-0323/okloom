@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { perfBaseWrapper, perfWrappers } from "./perf.ts";
 import {
   broadAllowed,
+  type CommandWrapper,
   claudeHosts,
   deniedHost,
   formatSandboxSection,
+  isDeniedWrite,
   openSandbox,
   probeFailureReason,
   quoteArgv,
@@ -16,6 +19,8 @@ import {
   type SandboxRecord,
   SRT_PACKAGE,
   SRT_VERSION,
+  type Srt,
+  sandboxOutsideItems,
   srtLoadProblem,
   stageHosts,
   unsupportedReason,
@@ -74,7 +79,7 @@ test("registryHosts：パックの lock ファイルがあるときだけ、既�
   assert.deepEqual(registryHosts(py, packs), ["files.pythonhosted.org", "pypi.org"]);
 });
 
-test("stageHosts：claude の接続先は作業役と評価役だけ、レジストリは作業役と setup だけに許す", () => {
+test("stageHosts：claude の接続先は作業役と評価役だけ、レジストリは作業役と setup とミューテーションだけに許す", () => {
   const parts = {
     claude: claudeHosts({ ANTHROPIC_BASE_URL: "https://llm.example.com/v1" }),
     registries: ["registry.npmjs.org"],
@@ -88,6 +93,10 @@ test("stageHosts：claude の接続先は作業役と評価役だけ、レジス
   assert.deepEqual(stageHosts("setup", parts), ["api.example.com", "registry.npmjs.org"]);
   assert.deepEqual(stageHosts("check", parts), ["api.example.com"]);
   assert.deepEqual(stageHosts("e2e", parts), ["api.example.com"]);
+  // 性能の比較と複雑さの道具は check と同じ。ミューテーションはプロジェクトの環境をそろえ直す（#372）
+  assert.deepEqual(stageHosts("perf", parts), ["api.example.com"]);
+  assert.deepEqual(stageHosts("complexity", parts), ["api.example.com"]);
+  assert.deepEqual(stageHosts("mutation", parts), ["api.example.com", "registry.npmjs.org"]);
 });
 
 test("効かない OS では、理由を持った unavailable のセッションになり、コマンドを包まない", async () => {
@@ -158,6 +167,15 @@ test("PR の本文の節：止めた接続先と書き込みの数を書き、�
   };
   assert.equal(deniedHost(record.commands[0]?.denied[1] ?? ""), "example.com:443");
   assert.equal(deniedHost(record.commands[0]?.denied[0] ?? ""), null);
+  // macOS の記録は、書き込みと接続のほかの操作も残すので、書き込みに数えない（#372）
+  const mac = [
+    "node(12) deny(1) file-write-create /Users/someone/x",
+    "node(12) deny(1) sysctl-read kern.iossupportversion",
+    "uv(13) deny(1) mach-lookup com.apple.SystemConfiguration.configd",
+    "uv(13) deny(1) network-outbound",
+  ];
+  assert.deepEqual(mac.map(isDeniedWrite), [true, false, false, false]);
+  assert.deepEqual(mac.map(deniedHost), [null, null, null, null]);
   const section = formatSandboxSection(record);
   assert.match(section, /許した接続先（作業役）：`api\.anthropic\.com`/);
   assert.match(section, /許した接続先（check）：なし/);
@@ -221,4 +239,224 @@ test("probeFailureReason：ユーザー名前空間の権限の失敗なら、Ap
   assert.match(userns, /apparmor_restrict_unprivileged_userns/);
   const other = probeFailureReason(2, "bwrap: something else\n");
   assert.equal(other, "srt でコマンドを起動できません（終了コード 2: bwrap: something else）");
+});
+
+test("sandboxOutsideItems：enforce で効いているときだけ、外で動かしたコマンドを承認判定に渡す（#372）", () => {
+  const command = { stage: "perf", command: "npm run perf", reason: "設定", denied: [] } as const;
+  const record: SandboxRecord = {
+    mode: "enforce",
+    status: "active",
+    platform: "linux",
+    reason: null,
+    network: [
+      { stage: "check", hosts: [] },
+      { stage: "perf", hosts: [] },
+      { stage: "mutation", hosts: ["registry.npmjs.org"] },
+    ],
+    writable: [],
+    commands: [
+      { ...command, status: "outside" },
+      { ...command, stage: "check", status: "sandboxed", reason: null },
+    ],
+    observedHosts: [],
+    unverified: [],
+  };
+  assert.deepEqual(sandboxOutsideItems(record), ["perf: npm run perf（設定）"]);
+  assert.deepEqual(sandboxOutsideItems({ ...record, mode: "observe" }), []);
+  assert.deepEqual(sandboxOutsideItems({ ...record, status: "unavailable" }), []);
+  assert.deepEqual(sandboxOutsideItems(null), []);
+  // PR の本文には、動かした段の接続先だけを書く
+  const section = formatSandboxSection(record);
+  assert.match(section, /許した接続先（性能の比較）/);
+  assert.doesNotMatch(section, /ミューテーションの道具/);
+});
+
+/** 本物の srt と同じく、違反を全体で最新の 100 件だけ持つ偽の srt。deny は起動の ID の違反を足す */
+function fakeSrt(onWrap: (id: string, text: string, deny: (line: string) => void) => void) {
+  type Violation = { line: string; encodedCommand?: string };
+  type Config = Parameters<Srt["SandboxManager"]["initialize"]>[0];
+  const encode = (id: string) => Buffer.from(id).toString("base64");
+  let violations: Violation[] = [];
+  const listeners = new Set<(all: Violation[]) => void>();
+  const configs: Config[] = [];
+  /** 起動ごとに渡された、書き込みの許可 */
+  const filesystems: (Config["filesystem"] | undefined)[] = [];
+  const add = (id: string, line: string): void => {
+    violations = [...violations, { line, encodedCommand: encode(id) }].slice(-100);
+    for (const listener of listeners) listener([...violations]);
+  };
+  const ids: string[] = [];
+  const srt: Srt = {
+    SandboxManager: {
+      initialize: async (config) => {
+        configs.push(config);
+      },
+      isSupportedPlatform: () => true,
+      checkDependencies: () => ({ warnings: [], errors: [] }),
+      wrapWithSandbox: async (_command, _shell, config, _signal, options) => {
+        if (options?.commandId !== undefined) {
+          filesystems.push(config?.filesystem);
+          const id = options.commandId;
+          ids.push(id);
+          onWrap(id, options.commandText ?? "", (line) => add(id, line));
+        }
+        return "exit 0";
+      },
+      registerCommandNetworkLists: () => {},
+      unregisterCommandNetworkLists: () => {},
+      getSandboxViolationStore: () => ({
+        getViolationsForCommand: (id) => violations.filter((v) => v.encodedCommand === encode(id)),
+        subscribe: (listener) => {
+          listeners.add(listener);
+          listener([...violations]);
+          return () => listeners.delete(listener);
+        },
+      }),
+      getConfig: () => configs.at(-1),
+      updateConfig: () => {},
+      cleanupAfterCommand: () => {},
+      reset: async () => {},
+    },
+  };
+  return { srt, configs, filesystems, ids, add, listeners };
+}
+const openFake = (srt: Srt, platform: NodeJS.Platform, settleLimitMs = 60_000) =>
+  openSandbox({
+    mode: "enforce",
+    settings: { allow: [], deny: [], allowWrite: [], outside: [] },
+    worktreeDir: dir,
+    projectAbs: dir,
+    gitCommonDir: dir,
+    packs: [],
+    env: {},
+    platform,
+    loadSrt: async () => srt,
+    settleLimitMs,
+  });
+
+test("macOS では、中のコマンドの待ち受けを srt の network の中で許し、防げていないことに書く（#372）", async () => {
+  for (const [platform, allowed] of [
+    ["darwin", true],
+    ["linux", undefined],
+  ] as const) {
+    const fake = fakeSrt(() => {});
+    const session = await openFake(fake.srt, platform);
+    assert.equal(session.status, "active");
+    assert.equal(fake.configs[0]?.network.allowLocalBinding, allowed);
+    const mentions = session.record().unverified.some((text) => text.includes("localhost"));
+    assert.equal(mentions, platform === "darwin");
+    await session.close();
+    assert.equal(fake.listeners.size, 0);
+  }
+});
+
+test("srt が持つ 100 件から押し出されても、先に動いた段の記録が残る。無害な操作で埋まっても接続と書き込みを落とさない（#372）", async () => {
+  const fake = fakeSrt(() => {});
+  const session = await openFake(fake.srt, "linux");
+  const run = async (stage: "check" | "perf") => {
+    const wrapped = await session.wrapper(stage, dir)?.wrap(`${stage} command`);
+    wrapped?.finish();
+    return fake.ids.at(-1) ?? "";
+  };
+  const check = await run("check");
+  const write = "node(1) deny(1) file-write-create /outside/x";
+  const connect = "deny network-outbound example.com:443 (許していない)";
+  for (let i = 0; i < 80; i++) fake.add(check, `node(1) deny(1) sysctl-read a.${i}`);
+  fake.add(check, write);
+  fake.add(check, connect);
+  const perf = await run("perf");
+  for (let i = 0; i < 250; i++) fake.add(perf, `node(2) deny(1) sysctl-read b.${i}`);
+  // 終わった後に遅れて届いたものも、起動ごとに控える
+  fake.add(check, "node(1) deny(1) file-write-create /outside/late");
+  await session.close();
+  const [first, second] = session.record().commands;
+  assert.deepEqual(first?.denied.slice(0, 3), [
+    connect,
+    write,
+    "node(1) deny(1) file-write-create /outside/late",
+  ]);
+  assert.equal(first?.denied.length, 50);
+  assert.equal(second?.denied.length, 50);
+  assert.ok(second?.denied.every((line) => line.includes(" b.")));
+});
+
+test("macOS では、印の違反が届くまで待つ。届かなければ、確かめられなかったことを残す（#372）", async () => {
+  let marks = 0;
+  const late = "node(1) deny(1) file-write-create /outside/late";
+  let checkId = "";
+  const fake = fakeSrt((id, text, deny) => {
+    if (text !== "okloom-sandbox-mark") {
+      checkId = id;
+      return;
+    }
+    marks++;
+    // 1 つ目の印は届かず、2 つ目の印の前に、先のコマンドの記録が届く
+    if (marks === 2) {
+      fake.add(checkId, late);
+      deny("sh(2) deny(1) file-write-create /mark");
+    }
+  });
+  const session = await openFake(fake.srt, "darwin");
+  await session.wrapper("check", dir)?.wrap("check command");
+  await session.settle();
+  assert.equal(marks, 2);
+  assert.deepEqual(session.record().commands[0]?.denied, [late]);
+  assert.equal(session.record().commands.length, 1);
+  assert.equal(
+    session.record().unverified.some((text) => text.includes("届ききったか")),
+    false,
+  );
+  marks = 0;
+  await session.close();
+
+  const silent = fakeSrt(() => {});
+  const never = await openFake(silent.srt, "darwin", 50);
+  await never.wrapper("check", dir)?.wrap("check command");
+  await never.close();
+  assert.ok(never.record().unverified.some((text) => text.includes("届ききったか")));
+});
+
+test("性能の比較：プロジェクトがサブディレクトリにあっても、ベースの worktree の書き込みの許可は作業役の worktree と同じ（#372）", async () => {
+  const fake = fakeSrt(() => {});
+  // 一時ディレクトリはいつも書けるので、書けるかではなく、srt に渡す許可の一覧を比べる
+  const root = join(realpathSync.native(dir), "perf-wrappers");
+  const worktree = join(root, "issue-1");
+  const base = { worktree: join(root, "issue-1-perf-base") };
+  for (const project of [".", join("packages", "app")]) {
+    const workDir = join(worktree, project);
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(join(base.worktree, project), { recursive: true });
+    const session = await openSandbox({
+      mode: "enforce",
+      settings: { allow: [], deny: [], allowWrite: [], outside: [] },
+      worktreeDir: worktree,
+      projectAbs: workDir,
+      gitCommonDir: join(root, "git"),
+      packs: [],
+      env: {},
+      platform: "linux",
+      loadSrt: async () => fake.srt,
+    });
+    const perfBase = { ...base, workDir: join(base.worktree, project) };
+    const allowOf = async (wrapper: CommandWrapper | null): Promise<string[]> => {
+      const wrapped = await wrapper?.wrap("node perf.mjs");
+      wrapped?.finish();
+      return fake.filesystems.at(-1)?.allowWrite ?? [];
+    };
+    const { old, new: candidate } = perfWrappers(session, perfBase, workDir);
+    const allowed = await allowOf(candidate);
+    assert.ok(allowed.includes(worktree), allowed.join("\n"));
+    const expected = allowed.map((path) =>
+      path === worktree || path === workDir ? path.replace(worktree, base.worktree) : path,
+    );
+    for (const wrapper of [old, perfBaseWrapper(session, "setup", perfBase)]) {
+      const actual = await allowOf(wrapper);
+      assert.deepEqual(
+        expected.filter((path) => !actual.includes(path)),
+        [],
+        `${project}：ベースの側だけ書けない場所があります\n${actual.join("\n")}`,
+      );
+    }
+    await session.close();
+  }
 });

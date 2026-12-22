@@ -139,6 +139,20 @@ export type QualityTool = {
   readonly sources: readonly Source[];
   /** kind が mutation の道具だけが持つ。complexity なら null */
   readonly mutation: MutationToolSpec | null;
+  /** サンドボックスの中で動かすときの知識。書かなければ null（設定の sandbox の許可だけで動かす） */
+  readonly sandbox: PackToolSandbox | null;
+};
+
+/**
+ * テストの品質の道具をサンドボックスの中で動かすときの知識（docs/decisions.md「#372」）。
+ * - registries：道具を取ってくるレジストリ（プロジェクトの lock ファイルからは決まらない）
+ * - cacheEnv：道具を取ってきて置く場所を決める環境変数の名前。Okloom が起動ごとの一時ディレクトリを入れる（利用者の
+ *   キャッシュは書かせない。作業役のコードが書き換えたものが、後でサンドボックスの外で動かないように）
+ */
+export type PackToolSandbox = {
+  readonly registries: readonly string[];
+  readonly cacheEnv: readonly string[];
+  readonly sources: readonly Source[];
 };
 
 /**
@@ -447,16 +461,36 @@ function readScaffold(value: unknown, path: string): PackScaffold | null {
   };
 }
 
+function readRegistries(value: unknown, path: string): string[] {
+  const registries = textList(value, path);
+  for (const [i, host] of registries.entries()) {
+    if (!/^[a-z0-9.-]+$/.test(host)) fail(`${path}[${i}]`, "ホスト名ではありません");
+  }
+  return registries;
+}
+
+function readToolSandbox(value: unknown, path: string): PackToolSandbox | null {
+  if (value === undefined || value === null) return null;
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const cacheEnv = textList(value.cacheEnv, `${path}.cacheEnv`);
+  for (const [i, name] of cacheEnv.entries()) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      fail(`${path}.cacheEnv[${i}]`, `環境変数の名前ではありません（${name}）`);
+    }
+  }
+  return {
+    registries: readRegistries(value.registries, `${path}.registries`),
+    cacheEnv,
+    sources: readSources(value.sources, `${path}.sources`),
+  };
+}
+
 function readPackSandbox(value: unknown, path: string): PackSandbox | null {
   if (value === undefined || value === null) return null;
   if (!isObject(value)) fail(path, "オブジェクトではありません");
-  const registries = textList(value.registries, `${path}.registries`);
-  for (const [i, host] of registries.entries()) {
-    if (!/^[a-z0-9.-]+$/.test(host)) fail(`${path}.registries[${i}]`, "ホスト名ではありません");
-  }
   return {
     lockFiles: textList(value.lockFiles, `${path}.lockFiles`),
-    registries,
+    registries: readRegistries(value.registries, `${path}.registries`),
     sources: readSources(value.sources, `${path}.sources`),
   };
 }
@@ -488,6 +522,7 @@ function readTool(value: unknown, path: string): QualityTool {
     description: text(value.description, `${path}.description`),
     sources: readSources(value.sources, `${path}.sources`),
     mutation: kind === "mutation" ? readMutationSpec(value.mutation, `${path}.mutation`) : null,
+    sandbox: readToolSandbox(value.sandbox, `${path}.sandbox`),
   };
 }
 

@@ -107,6 +107,7 @@ async function passedGate() {
   write(repo, { "app/src/value.txt": "ok\n" });
   const head = commit(repo, "value を ok にする");
   const gate = await runGate({
+    sandbox: null,
     worktreeDir: repo,
     baseRef: base,
     projectDir: "app",

@@ -249,6 +249,7 @@ function mutationOf(repo: string, extra: Partial<Parameters<typeof runMutation>[
   const logDir = join(repo, "..", `${repo.split(/[\\/]/).at(-1)}-logs`);
   mkdirSync(logDir, { recursive: true });
   return runMutation({
+    sandbox: null,
     worktreeDir: repo,
     project: "",
     codeFiles: ["src/a.ts"],
