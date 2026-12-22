@@ -21,7 +21,13 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { DashboardSettings } from "./config.ts";
-import { ROWS_FILE, type SendInput, sendRows, visibilityOf } from "./dashboard-send.ts";
+import {
+  ROWS_FILE,
+  readSentRows,
+  type SendInput,
+  sendRows,
+  visibilityOf,
+} from "./dashboard-send.ts";
 import { type RunRecord, writeRunRecord } from "./records.ts";
 import { decodeRows } from "./run-rows.ts";
 import { TRIAL_FAILURE_CASES } from "./testing/failure-cases.ts";
@@ -391,4 +397,90 @@ test("ssh の問い合わせを止め、表示から認証情報を除く", () =
     withoutUserinfo("fatal: https://user:tok@git.example.test/a.git と ssh://git@h/a"),
     "fatal: https://git.example.test/a.git と ssh://h/a",
   );
+});
+
+/** 送り先の参照に、行のファイル（か、ほかの名前のファイル）を置く */
+function putRef(dir: string, name: string, file: string, text: string): void {
+  const run = (args: string[], input?: string): string => {
+    const result = spawnSync("git", args, {
+      cwd: dir,
+      env: {
+        ...env,
+        GIT_AUTHOR_NAME: "x",
+        GIT_AUTHOR_EMAIL: "x@example.invalid",
+        GIT_COMMITTER_NAME: "x",
+        GIT_COMMITTER_EMAIL: "x@example.invalid",
+      },
+      encoding: "utf8",
+      input: input ?? "",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout.trim();
+  };
+  const blob = run(["hash-object", "-w", "--stdin"], text);
+  const tree = run(["mktree"], `100644 blob ${blob}\t${file}\n`);
+  run(["update-ref", `refs/okloom/records/${name}`, run(["commit-tree", tree, "-m", "x"])]);
+}
+
+test("集めた行を全員分読む。読めない行と参照があっても、ほかは読めて、除いた数がわかる", async () => {
+  const to = bare();
+  const settings = settingsOf(to.url);
+  const [a, b] = [clone(), clone()];
+  assert.deepEqual(await readSentRows({ repoRoot: a, settings, env }), {
+    clones: [],
+    unreadableRows: 0,
+    unreadableRefs: 0,
+  });
+  addRun(a, "a1");
+  addRun(b, "b1");
+  await send(a, { settings });
+  await send(b, { settings });
+  const good = git(to.dir, "cat-file", "blob", `${refsOf(to.dir)[0]}:${ROWS_FILE}`);
+  const future = JSON.stringify({ ...JSON.parse(good), v: 2 });
+  const passed = JSON.stringify({ ...JSON.parse(good), status: "passed" });
+  const c1 = JSON.stringify({ ...JSON.parse(good), runId: "c1" });
+  putRef(to.dir, "c".repeat(16), ROWS_FILE, `${future}\n${c1}\nnot json\n${passed}\n`);
+  putRef(to.dir, "d".repeat(16), "other.txt", "x");
+
+  const before = refsOf(a);
+  const read = await readSentRows({ repoRoot: a, settings, env });
+  const ids = read?.clones.map(({ own, rows }) => [own, rows.map((r) => r.runId)]);
+  // この clone の分が最後
+  assert.deepEqual(ids?.at(-1), [true, ["a1"]]);
+  assert.deepEqual(ids?.slice(0, -1).sort(), [
+    [false, ["b1"]],
+    [false, ["c1"]],
+  ]);
+  assert.equal(read?.unreadableRows, 3);
+  assert.equal(read?.unreadableRefs, 1);
+  assert.deepEqual(refsOf(a), before, "clone の参照は増えない");
+});
+
+test("承認していない送り先からは読まない。url.* で読む先が変わったときも読まない", async () => {
+  const to = bare();
+  const evil = bare();
+  const repo = clone();
+  assert.equal(await readSentRows({ repoRoot: repo, settings: null, env }), null);
+  git(repo, "config", "okloom.dashboardRepository", to.url);
+  await assert.rejects(readSentRows({ repoRoot: repo, settings: null, env }), /まだ人が承認して/);
+  await send(repo, { approve: { confirmPrivate: true } });
+  assert.deepEqual((await readSentRows({ repoRoot: repo, settings: null, env }))?.clones, []);
+
+  // push 先は承認したまま、読む先だけを変える
+  writeFileSync(
+    globalConfig,
+    `[url "${evil.url}"]\n\tinsteadOf = ${to.url}\n[url "${to.url}"]\n\tpushInsteadOf = ${to.url}\n`,
+  );
+  try {
+    await assert.rejects(readSentRows({ repoRoot: repo, settings: null, env }), /まだ人が承認して/);
+    await assert.rejects(
+      readSentRows({ repoRoot: clone(), settings: settingsOf(to.url), env }),
+      /まだ人が承認して/,
+    );
+  } finally {
+    writeFileSync(globalConfig, "");
+  }
+
+  git(repo, "config", "okloom.dashboardRepository", "off");
+  assert.equal(await readSentRows({ repoRoot: repo, settings: settingsOf(to.url), env }), null);
 });

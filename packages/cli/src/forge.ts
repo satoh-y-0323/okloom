@@ -316,6 +316,11 @@ export type Forge = {
   /** 既定のブランチ */
   defaultBranch(): string;
   /**
+   * リポジトリの画面の URL（`https://<ホスト>/<パス>`）。チームのページが、集めた行からこのリポジトリのものを選ぶ。
+   * 持たない置き場所では undefined
+   */
+  readonly repositoryUrl?: (() => string) | undefined;
+  /**
    * 置き場所にログインしている人のログイン名（実行記録の「起動した人」と、チームで使う印の持ち主。decisions.md「#334」）。
    * 読めなければ ForgeError。持たない置き場所では undefined
    */

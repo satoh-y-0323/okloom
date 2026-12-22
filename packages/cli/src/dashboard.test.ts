@@ -5,13 +5,17 @@ import {
   buildTeamDashboard,
   type DashboardInput,
   formatTeamData,
+  LOCAL_ONLY,
   stuckCandidates,
+  type TeamSources,
   type WaitingInput,
 } from "./dashboard.ts";
 import { escapeHtml, formatTeamPage } from "./dashboard-html.ts";
 import { LABEL_NEEDS_HUMAN } from "./forge.ts";
 import { ISSUE_OUTCOMES, type IssueOutcome } from "./metrics.ts";
 import type { AttemptRecord, LoadedRun, RunRecord } from "./records.ts";
+import { type RunRow, rowOf } from "./run-rows.ts";
+import { issueKey, mergeTeamRuns, type TeamRun, teamRunOf, teamRunsOfRows } from "./team-runs.ts";
 
 const REPO = "https://github.com/example/repo";
 const HOST = "SECRET-HOST";
@@ -74,10 +78,15 @@ const returned = {
   environmentFailure: { role: "worker", kind: "crashed", reason: "落ちた" },
 } as unknown as Partial<RunRecord>;
 
+const teamRuns = (runs: readonly LoadedRun[]): TeamRun[] =>
+  runs.flatMap((run) => teamRunOf(run) ?? []);
+
 function build(runs: LoadedRun[], change: Partial<DashboardInput> = {}) {
   return buildTeamDashboard({
-    runs,
+    runs: teamRuns(runs),
     skippedRuns: 0,
+    sources: LOCAL_ONLY,
+    titles: new Map(),
     pullRequests: new Map(),
     waiting: { complete: true, items: [] },
     open: { complete: true, issueUrls: new Set() },
@@ -310,7 +319,7 @@ test("詰まっている Issue は、最後の 2 回以上が続けてうまく�
     loaded("alice", 4, handedOff),
   ];
   assert.deepEqual(
-    stuckCandidates(runs).map((run) => run.issue.number),
+    stuckCandidates(teamRuns(runs)).map((run) => run.issue.number),
     [1, 4],
   );
   // 4 は閉じている
@@ -421,4 +430,135 @@ test("承認判定の規則は、どれも人が読む名前で出る", () => {
   ]);
   assert.equal(d.people[0]?.handOffs.length, APPROVAL_RULES.length);
   for (const h of d.people[0]?.handOffs ?? []) assert.notEqual(h.label, h.id);
+});
+
+// ---- ほかの clone の行を合わせる（#349 の 2b） ----
+
+const rowOfRun = (run: LoadedRun): RunRow => {
+  const { runId, issue, startedAt } = run.run;
+  return {
+    v: 1,
+    runId,
+    forge: "github",
+    repository: "github.com/example/repo",
+    issue: issue.number,
+    pullRequest: null,
+    login: "bob",
+    startedAt,
+    finishedAt: startedAt,
+    durationMs: 60_000,
+    status: "needs_human",
+    attempts: 1,
+    firstAttemptPassed: false,
+    mergedByOkloom: false,
+    costUsd: 2,
+    cause: "gate.e2e",
+    attemptCauses: ["gate.e2e"],
+    handOffRules: [],
+    okloomVersion: "0.2.0",
+  };
+};
+
+test("集めた行と手元の記録を実行 ID で合わせ、同じ Issue は 1 件に、続けて不調な回数もまたいで数える", () => {
+  const mine = loaded("alice", 1, { ...handedOff, attempts: [e2eFailed(1)] });
+  const theirs = loaded("bob", 1);
+  const only = loaded("bob", 2);
+  const { runs, otherRepositoryRows } = teamRunsOfRows(
+    [
+      { ...rowOfRun(mine), login: "mallory", costUsd: 99 },
+      rowOfRun(theirs),
+      rowOfRun(only),
+      { ...rowOfRun(only), runId: "elsewhere", repository: "github.com/example/another" },
+    ],
+    "https://github.com/Example/Repo",
+  );
+  assert.equal(otherRepositoryRows, 1);
+  const d = build([], {
+    runs: mergeTeamRuns(runs, teamRuns([mine])),
+    open: { complete: true, issueUrls: new Set(["https://github.com/Example/Repo/issues/1"]) },
+    titles: new Map([[issueKey(issueUrl(2)), "その場で読んだ題名"]]),
+  });
+  // 自分の実行は手元の記録を使い、ほかの人の行で置き換わらない
+  assert.deepEqual(
+    d.outcomes.perIssue.map((i) => [i.number, i.runs, i.costUsd, i.title]),
+    [
+      [1, 2, 3, "題名 1"],
+      [2, 1, 2, "その場で読んだ題名"],
+    ],
+  );
+  assert.deepEqual(
+    d.stuck.items.map((i) => [i.number, i.consecutiveFailures, i.title]),
+    [[1, 2, "題名 1"]],
+  );
+  assert.deepEqual(
+    d.people.map((p) => [p.login, p.runs, p.causes.map((c) => [c.label, c.runs])]),
+    [
+      ["alice", 1, [["検証ゲート ②：E2E が落ちた", 1]]],
+      ["bob", 2, [["検証ゲート ②：E2E が落ちた", 2]]],
+    ],
+  );
+  assert.doesNotMatch(formatTeamData(d), /題名/);
+});
+
+test("手元の記録と、そこから作った行だけでは、ページの数が同じになる", () => {
+  const runs = [
+    loaded("alice", 1, { attempts: [e2eFailed(1), passed(2)] }),
+    loaded("bob", 2, { ...handedOff, attempts: [e2eFailed(1)] }),
+    loaded("bob", 3, returned),
+    loaded("alice", 4, {
+      approval: {
+        autoMerge: false,
+        hits: [{ rule: "dependency_files", detail: "", items: [] }],
+        changedFiles: 1,
+        changedLines: 1,
+      },
+    }),
+  ].map((l) => ({ ...l, run: { ...l.run, finishedAt: l.run.startedAt } }));
+  const rows = runs.map((run) => rowOf(run) ?? assert.fail("行にならない"));
+  const fromRows = build([], { runs: teamRunsOfRows(rows, REPO).runs });
+  assert.equal(formatTeamData(fromRows), formatTeamData(build(runs)));
+});
+
+test("GitLab の行の URL を組み立て、work_items の URL とも同じ Issue にする", () => {
+  const row = { ...rowOfRun(loaded("bob", 7)), forge: "gitlab" as const, pullRequest: 8 };
+  const base = "https://gitlab.example.test/group/sub/app";
+  const [run] = teamRunsOfRows(
+    [{ ...row, repository: "gitlab.example.test/group/sub/app" }],
+    `${base}/`,
+  ).runs;
+  assert.equal(run?.issue.url, `${base}/-/issues/7`);
+  assert.equal(run?.pullRequest, `${base}/-/merge_requests/8`);
+  assert.equal(issueKey(`${base}/-/work_items/7`), issueKey(run?.issue.url ?? ""));
+});
+
+test("新しい版の知らない原因の行があっても、ページは作れる", () => {
+  const row = {
+    ...rowOfRun(loaded("bob", 1)),
+    cause: "constructor",
+    attemptCauses: ["toString", "future.reason"],
+    handOffRules: ["valueOf"],
+  };
+  const page = formatTeamPage(build([], { runs: teamRunsOfRows([row], REPO).runs }));
+  assert.match(page, /future\.reason/);
+  assert.match(page, /constructor/);
+});
+
+test("合わせた記録の数・読めない行・読めなかったことを、ページに出す", () => {
+  const page = (change: Partial<TeamSources>) =>
+    textOf(formatTeamPage(build([loaded("alice", 1)], { sources: { ...LOCAL_ONLY, ...change } })));
+  assert.match(page({}), /このマシンの記録だけ/);
+  const read = page({ collected: "read", otherClones: 2, otherRepositoryRows: 4 });
+  assert.match(read, /このマシンと、ほかの 2 か所の記録/);
+  assert.match(read, /ほかのリポジトリの実行 4 件は入れていません/);
+  assert.doesNotMatch(read, /読めない行|読めなかった/);
+  const partial = page({ collected: "read", unreadableRows: 3, unreadableRefs: 1 });
+  assert.match(partial, /読めない行が 3 行、記録を読めない clone が 1 個あります/);
+  assert.match(page({ collected: "failed" }), /このマシンの記録だけで作りました/);
+});
+
+test("題名を読めない Issue は、番号だけを出す", () => {
+  const runs = teamRunsOfRows([rowOfRun(loaded("bob", 5))], REPO).runs;
+  const page = formatTeamPage(build([], { runs }));
+  assert.match(page, new RegExp(`<a href="${REPO}/issues/5"[^>]*>Issue #5</a>`));
+  assert.doesNotMatch(page, /null|undefined/);
 });

@@ -12,7 +12,7 @@
  *   gh issue list --state open --limit <n> [--label <l>]... [--assignee <名前|@me>] --json <fields>
  *     （--assignee は状態の assignees で絞る。@me は状態の viewer）
  *   gh issue edit <番号> [--add-label <a,b>] [--remove-label <c>]
- *   gh repo view [<o/r>] --json nameWithOwner（example/repo か、指定したもの）
+ *   gh repo view [<o/r>] --json nameWithOwner|url（example/repo か、指定したもの）
  *   gh api graphql -f query=<Issue の題名・本文・書き手の問い合わせ> -F owner=<o> -F name=<n> -F number=<番号>
  *     （Issue の author・bodyEditors・titleEditors から、本物と同じ形で返す。問い合わせの中身は読まない）
  *   gh api graphql -f query=<Issue のコメントの問い合わせ（comments を含む）> -F owner=<o> -F name=<n> -F number=<番号>
@@ -673,7 +673,11 @@ function handle(statePath: string): void {
       process.stdout.write(`${JSON.stringify({ defaultBranchRef: { name } })}\n`);
       return;
     }
-    fail("gh repo view は --json nameWithOwner か defaultBranchRef だけに対応しています");
+    if (field === "url") {
+      process.stdout.write(`${JSON.stringify({ url: `https://github.com/${repo}` })}\n`);
+      return;
+    }
+    fail("gh repo view は --json nameWithOwner・defaultBranchRef・url だけに対応しています");
   }
   const { positional, named } = options(rest);
   const one = (name: string): string | undefined => named.get(name)?.at(-1);
