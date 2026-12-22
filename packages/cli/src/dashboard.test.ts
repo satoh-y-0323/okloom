@@ -10,6 +10,7 @@ import {
 } from "./dashboard.ts";
 import { escapeHtml, formatTeamPage } from "./dashboard-html.ts";
 import { LABEL_NEEDS_HUMAN } from "./forge.ts";
+import { ISSUE_OUTCOMES, type IssueOutcome } from "./metrics.ts";
 import type { AttemptRecord, LoadedRun, RunRecord } from "./records.ts";
 
 const REPO = "https://github.com/example/repo";
@@ -99,6 +100,16 @@ const waitingIssue = (n: number, since: string | null, title = `題名 ${n}`): W
   },
 });
 
+/** タグを除いた、画面に出る文字 */
+const textOf = (markup: string): string => markup.replace(/<style>.*?<\/style>|<[^>]*>/gs, "");
+const peopleOf = (page: string): string =>
+  /<section class="people">.*?<\/section>/s.exec(page)?.[0] ?? assert.fail("人ごとの欄がない");
+/** ログイン名の人の欄だけ */
+const personOf = (page: string, login: string): string =>
+  peopleOf(page)
+    .split("<article")
+    .find((article) => article.includes(`<bdi>${login}</bdi></h3>`)) ?? assert.fail(login);
+
 test("人ごとの件数は実行で数え、環境のせいの失敗を分けて母数には入れる", () => {
   const d = build([
     // E2E で 2 回落ちてから合格した実行は、1 件
@@ -139,9 +150,72 @@ test("人ごとの件数は実行で数え、環境のせいの失敗を分け�
   assert.deepEqual(alice?.firstAttemptPasses, [4]);
 
   const page = formatTeamPage(d);
-  assert.match(page, /参考値：実行 4 件（環境のせいで止まった 1 件を含む）/);
-  assert.match(page, /検証ゲート ②：E2E が落ちた 2 件（実行 4 件のうち）/);
-  assert.match(page, /人の評価には使わないでください/);
+  const text = textOf(personOf(page, "alice"));
+  assert.match(text, /実行 4 件/);
+  assert.match(text, /うち 1 件は環境のせいで止まりました/);
+  assert.match(text, /E2E が落ちた検証ゲート ②4 件中 2 件/);
+  // どの件数も、その人の実行の件数と一緒に出る（原因・環境・人に回った理由 2 つ）
+  const rows = personOf(page, "alice").match(/<p class="of">.*?<\/p>/gs) ?? [];
+  assert.equal(rows.length, 4);
+  for (const row of rows) assert.match(textOf(row), /^4 件中 [1-4] 件$/);
+});
+
+test("人の評価に使わないという注意書きは、閉じた説明の中ではなく、いつも見える所に出る", () => {
+  for (const runs of [[], [loaded("alice", 1)]]) {
+    const page = formatTeamPage(build(runs));
+    assert.match(page, /<details class="card">/);
+    const visible = textOf(page.replace(/<details.*?<\/details>/gs, ""));
+    assert.match(visible, /人の評価には使わないでください/);
+    assert.match(visible, /件数は参考値/);
+  }
+});
+
+test("人ごとの欄は、中身のない項目を出さず、何もない人にはそう書く", () => {
+  const heads = (markup: string) => [...markup.matchAll(/<h4>(.*?)<\/h4>/g)].map((m) => m[1]);
+  const runs = [
+    loaded("alice", 1),
+    loaded("bob", 2, returned),
+    loaded("carol", 3, { ...handedOff, attempts: [e2eFailed(1)] }),
+  ];
+  const page = formatTeamPage(build(runs));
+  const none = /止まっているものも、失敗もありません。/;
+  assert.deepEqual(heads(personOf(page, "alice")), ["1 回目の試行で合格した Issue"]);
+  assert.match(personOf(page, "alice"), none);
+  assert.deepEqual(heads(personOf(page, "bob")), ["環境を直すと助かるもの"]);
+  assert.deepEqual(heads(personOf(page, "carol")), ["多い失敗の原因", "人に回った理由"]);
+  for (const login of ["bob", "carol"]) assert.doesNotMatch(personOf(page, login), none);
+  assert.doesNotMatch(personOf(page, "alice"), /読めた範囲では/);
+  // 置き場所を読めなかったときは、ないと言い切らない
+  const partial = formatTeamPage(
+    build([loaded("alice", 1)], { open: { complete: false, issueUrls: new Set() } }),
+  );
+  assert.match(
+    personOf(partial, "alice"),
+    /読めた範囲では、止まっているものも、失敗もありません。/,
+  );
+});
+
+test("結末は 8 種類とも、色だけでなく文字で出る", () => {
+  assert.equal(ISSUE_OUTCOMES.length, 8);
+  const d = build([loaded("alice", 1)]);
+  const [issue] = d.outcomes.perIssue;
+  assert.ok(issue);
+  const names = ISSUE_OUTCOMES.map((outcome) => {
+    const none = Object.fromEntries(ISSUE_OUTCOMES.map((o) => [o, 0]));
+    const byOutcome = { ...none, [outcome]: 3 } as Record<IssueOutcome, number>;
+    const page = formatTeamPage({
+      ...d,
+      outcomes: { ...d.outcomes, issues: 3, byOutcome, perIssue: [{ ...issue, outcome }] },
+    });
+    // 棒の下の一覧と、Issue ごとの行
+    const marks = [...page.matchAll(/<span class="mark (\w+)">(.*?)<\/span>/g)];
+    assert.equal(marks.length, 2, outcome);
+    assert.equal(marks[0]?.[2], marks[1]?.[2]);
+    assert.match(page, new RegExp(`${marks[0]?.[2]}</span><b>3</b>`));
+    return marks[0]?.[2] ?? "";
+  });
+  assert.equal(new Set(names).size, 8);
+  assert.ok(names.every((name) => name.length > 0));
 });
 
 test("人の並びは件数に依らずログイン名の順で、不明は最後。人ごとに割合・費用を持たない", () => {
@@ -178,8 +252,7 @@ test("人の並びは件数に依らずログイン名の順で、不明は最�
     "stuck",
   ]);
   const page = formatTeamPage(build([loaded("alice", 1, failure), loaded("bob", 2)]));
-  const section = page.slice(page.indexOf("起動した人ごとの手がかり"));
-  assert.doesNotMatch(section, /[%％$]|順位/);
+  assert.doesNotMatch(peopleOf(page), /[%％$]|順位|割合|費用|style=/);
 });
 
 test("待っているものは長い順。止まっているものは、期間の外でも最後に起動した人の欄に出す", () => {
@@ -212,9 +285,14 @@ test("待っているものは長い順。止まっているものは、期間�
     [["bob", 0, [1]]],
   );
   const page = formatTeamPage(d);
-  assert.match(page, /3 件以上/);
-  assert.match(page, /読めなかったものがあり/);
-  assert.match(page, /この期間に始めた実行はありません/);
+  const text = textOf(page);
+  assert.match(text, /いま人を待っているもの3 件以上/);
+  assert.match(text, /読めなかったものがあり/);
+  assert.match(text, /この期間に始めた実行はありません/);
+  assert.match(text, /2 日待ち/);
+  assert.match(text, /不明待ち/);
+  // 期間の中に実行のない人も、止まっているものがあれば出る
+  assert.match(textOf(personOf(page, "bob")), /この期間の実行なし.*いま止まっているもの/);
 });
 
 test("詰まっている Issue は、最後の 2 回以上が続けてうまくいかなかった、開いているもの", () => {
@@ -285,10 +363,49 @@ test("記録の文字列はエスケープし、ホスト名・手元のパス�
   assert.equal(JSON.parse(data).layer, "team");
 });
 
-test("記録がなくてもページができる", () => {
+test("記録がなくてもページができ、読めなかった記録の数と、読めなかった置き場所の警告が出る", () => {
   const page = formatTeamPage(build([]));
   assert.match(page, /この期間に始めた実行はありません/);
+  assert.doesNotMatch(page, /読めない記録|件以上|class="warn"|<table/);
+  const broken = formatTeamPage(
+    build([], {
+      skippedRuns: 2,
+      waiting: { complete: false, items: [] },
+      open: { complete: false, issueUrls: new Set() },
+    }),
+  );
+  assert.match(broken, /読めない記録 2 件を除く/);
+  assert.equal(broken.match(/class="warn"/g)?.length, 2);
+  assert.equal(textOf(broken).match(/0 件以上/g)?.length, 2);
+  assert.equal(broken.match(/読めた範囲にはありません/g)?.length, 2);
   assert.match(page, /<\/html>\n$/);
+});
+
+test("時間は丸めて出し、ページを作った年と違う日には年も書く", () => {
+  const at = (days: number) => new Date(NOW.getTime() - days * 86_400_000).toISOString();
+  const minutes = (n: number) => new Date(NOW.getTime() - n * 60_000 - 5_000).toISOString();
+  const old = { ...handedOff, startedAt: "2025-06-15T12:00:00Z" };
+  const page = formatTeamPage(
+    build([loaded("alice", 1, old), loaded("alice", 1, old)], {
+      open: { complete: true, issueUrls: new Set([issueUrl(1)]) },
+      waiting: {
+        complete: true,
+        items: [
+          waitingIssue(2, at(3)),
+          waitingIssue(3, minutes(26 * 60)),
+          waitingIssue(4, minutes(125)),
+          waitingIssue(5, minutes(60)),
+          waitingIssue(6, minutes(7)),
+          waitingIssue(7, minutes(0)),
+        ],
+      },
+    }),
+  );
+  assert.deepEqual(
+    [...page.matchAll(/<p class="value">(.*?)<small>待ち/g)].map((m) => m[1]),
+    ["3 日", "1 日 2 時間", "2 時間 5 分", "1 時間", "7 分", "5 秒"],
+  );
+  assert.match(page, /最後は 2025年6月15日/);
 });
 
 test("承認判定の規則は、どれも人が読む名前で出る", () => {

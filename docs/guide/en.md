@@ -754,12 +754,14 @@ Writes one HTML page for the team (`team.html`) and a JSON file with the same nu
 |---|---|
 | Waiting for people now | Issues handed to people, waiting for an answer, quarantined or waiting for someone to choose an option, and PRs waiting for a person to check them. Longest wait first |
 | Stuck Issues | Open Issues whose last two or more runs in a row did not work out |
-| Outcomes in the period, cost per Issue | Runs started in the last 7 days by default. The cost is an estimate Claude Code computes from list prices, not a bill |
-| Hints per person who started runs | What is stalled, the most common causes of failure, why runs were handed to people, and Issues that passed on the first attempt |
+| Results in the period, cost per Issue, result of each Issue | Runs started in the last 7 days by default. The cost is an estimate Claude Code computes from list prices, not a bill |
+| Hints per person who started runs | What is stalled, the most common causes of failure, why runs were handed to people, and Issues that passed on the first attempt. Only the items that apply are shown |
+
+To see how each section is counted, open "このページの読み方" (how to read this page) at the end of the page. Times on the page are rounded, such as 4 days 2 hours. The exact values are in the JSON.
 
 **The per-person section is there to help people who are having trouble. Do not use it to evaluate people.** These numbers could be used for evaluation or monitoring, so before you use the page, tell the team that names are shown and why.
 
-- The counts are for reference. Read a failure count together with the number of runs shown next to it. Counts and costs change with how hard the Issues are and who takes which
+- The counts are for reference. They always appear together with that person's number of runs, as in "1 of 3 runs" (3 件中 1 件). Counts and costs change with how hard the Issues are and who takes which
 - There are no rankings, scores, percentages or costs per person, and people are listed in order of login name. Anyone who can read the records can still compute them
 - Failures caused by the environment are listed separately as things to fix in the environment. They are included in the number of runs
 - "The person who started it" is whoever ran `okloom run` (the gh or glab login), not necessarily the author or assignee of the Issue. A shared account, such as one for scheduled runs, looks like one person. Runs whose login could not be read are shown as unknown

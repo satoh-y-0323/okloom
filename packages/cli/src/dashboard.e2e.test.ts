@@ -119,7 +119,9 @@ test("okloom dashboard：実行記録と置き場所から、チームのペー�
     ],
   );
 
-  assert.match(page, /検証ゲート ①：check（型・lint・テスト）が落ちた 1 件（実行 1 件のうち）/);
+  const text = page.replace(/<[^>]*>/g, "");
+  assert.match(text, /check（型・lint・テスト）が落ちた検証ゲート ①1 件中 1 件/);
+  assert.match(text, /人の評価には使わないでください/);
   assert.match(page, /&lt;script&gt;alert\(&quot;x&quot;\)/);
   assert.doesNotMatch(page, /<script/i);
   assert.doesNotMatch(data, /script|二つ目/);
