@@ -568,15 +568,19 @@ Okloom は、検証ゲートの型・lint・テストと E2E に合格した後�
 
 ### 3.13 作業役のサンドボックス
 
-設定で選ぶと、作業役と評価役の claude（Bash だけでなく、ファイルの読み書き・hook も）と、setup・検証ゲートの check と E2E のコマンドを、Anthropic の sandbox-runtime（srt）で包みます。worktree などの決まった場所の外には書けず、許した接続先のほかには接続できません。
+設定で選ぶと、作業役と評価役の claude（Bash だけでなく、ファイルの読み書き・hook も）と、setup・検証ゲートの check と E2E（自動マージの前と後のやり直しも）・ベースのコミットの check・性能の比較・テストの品質の道具のコマンドを、Anthropic の sandbox-runtime（srt）で包みます。worktree などの決まった場所の外には書けず、許した接続先のほかには接続できません。
 
 - **入れ方**：srt は okloom と一緒には入りません。サンドボックスを使うときは、okloom と同じ場所に `npm install @anthropic-ai/sandbox-runtime@0.0.83` で入れてください（グローバルに入れた okloom なら `npm install -g @anthropic-ai/sandbox-runtime@0.0.83`、npx なら `npx --package=okloom --package=@anthropic-ai/sandbox-runtime@0.0.83 okloom run`）。入っていなければ、observe・enforce でも入れ方を端末と実行記録に出して、いまの守りで動きます。入れると zod 3 も入り、`npm audit` に zod の脆弱性（GHSA-mrhx-c7xc-m3w5。大きすぎる配列の検証でメモリを使い切る）の high が 3 件出ます。srt 0.0.83 が使う zod 3 に直った版がないためです。srt の中で zod の検証を呼ぶのは srt の CLI の設定ファイルの読み込みと、proxy 専用のモードだけで、Okloom が使う部分は zod で何も検証しないので、Okloom の使い方では脆弱な検証に入力が届きません
 - **効く OS**：macOS は追加なしで効きます。Linux は bubblewrap・socat・ripgrep を入れてください（Ubuntu は `sudo apt-get install bubblewrap socat ripgrep`）。Ubuntu 24.04 以降は、AppArmor が bubblewrap と srt に要るユーザー名前空間を止め、効かない理由に出ます。使うには、管理者が制限を外します：`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` と、`/etc/apparmor.d/bwrap-userns-restrict` のプロファイルを読み込んでいる版（Ubuntu 26.04 など）では `sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict`（どちらも再起動まで。すべてのユーザーがユーザー名前空間を作れるようになるので、機械ごとに決めてください）。Okloom はこの設定を変えません。Windows のネイティブでは効きません。WSL2 の中で `okloom` を動かせば Linux として効きます
 - **効かないとき**：enforce でも止まらずに、理由を端末と実行記録に出して、いまの守り（hook・検証ゲート・認証情報を渡さない環境）だけで動きます
-- **許す接続先**：作業役と評価役は Anthropic の API。作業役と setup は、同梱のスタックパックのレジストリ（npm・PyPI）と、lock ファイル（`package-lock.json`・`uv.lock`）に書かれたホスト。どの段も設定の `sandbox.allow`。check と E2E は、`sandbox.allow` に書かなければどこにも接続できません（同じコマンドの中で起動したサーバーとブラウザは通じます）
+- **許す接続先**：作業役と評価役は Anthropic の API。作業役と setup は、同梱のスタックパックのレジストリ（npm・PyPI）と、lock ファイル（`package-lock.json`・`uv.lock`）に書かれたホスト。テストの品質の道具（複雑さ・ミューテーション）は、道具を取るレジストリ（ミューテーションは setup と同じホストも）。どの段も設定の `sandbox.allow`。check・E2E・性能の比較は、`sandbox.allow` に書かなければどこにも接続できません（同じコマンドの中で起動したサーバーとブラウザは通じます）
 - **書ける場所**：コマンドの作業ディレクトリ・worktree・git の共通ディレクトリ（hooks と config を除く）・一時ディレクトリ・設定の `sandbox.allowWrite`。claude の段は `~/.claude`（設定・プラグイン・スキル・hook を除く）も
-- **外で動かすもの**：中で動かない道具（Docker・エミュレーター・シミュレーターなど）を使う段は、設定の `sandbox.outside` に書くと外で動かします。スマホの OS ごとの E2E は、いつも外で動かします。enforce で外で動かしたコマンドがあれば、合格しても自動マージせず、`okloom:needs-review` で人に回します（承認判定の規則 `sandbox_outside`）
-- **防げていないこと**：作業役のコマンドから、claude のログイン情報（`~/.claude/.credentials.json` と claude のプロセスの環境変数）を読めます。サンドボックスのない形でも同じように読めるので、サンドボックスで悪くなったわけではありません。性能の比較・テストの品質の道具・ステージング・ベースのコミットの check・自動マージの前と後の検証ゲートのやり直しは、サンドボックスの外で動きます
+- **外で動かすもの**：中で動かない道具（Docker・エミュレーター・シミュレーターなど）を使う段は、設定の `sandbox.outside` に書くと外で動かします（書けるのは `setup`・`check`・`e2e`・`perf`・`complexity`・`mutation`）。スマホの OS ごとの E2E は、いつも外で動かします。enforce で外で動かしたコマンドがあれば、合格しても自動マージせず、`okloom:needs-review` で人に回します（承認判定の規則 `sandbox_outside`）
+- **防げていないこと**：作業役のコマンドから、claude のログイン情報（`~/.claude/.credentials.json` と claude のプロセスの環境変数）を読めます。サンドボックスのない形でも同じように読めるので、サンドボックスで悪くなったわけではありません。ステージングの段（作業役のコードを、ステージングの認証情報のある環境でビルドしてデプロイします）・現在の動作の記録し直し・`okloom eval` の採点のコマンドは、サンドボックスの外で動きます
+- **テストの品質の道具**：`uvx`・`npx` の家のディレクトリのキャッシュには書けないので、起動ごとの一時ディレクトリに道具を取り直し、終わったら消します。そのぶん時間と通信が増えます（手元の Windows で測った目安で、TypeScript のミューテーションの Stryker は 1 回に約 9 秒・121 MB。複雑さの lizard と Python の mutmut は 1〜2 秒）。ネットにつながらない環境では道具を取れないので、確かめられなかったとして記録し、`modes.testQuality` が enforce なら人に回します
+- **性能の比較**：新旧の両方を中で測り、包む準備の時間は数えません。中で測った数は外で測った数と違うことがあるので、中で測ったことを PR の性能の節と `run.json` の `perf.sandbox` に残します
+- **ベースのコミットの check が落ちたとき**：enforce では、ベースが壊れているのではなく、コマンドがサンドボックスの中で動かないだけのことがあります。人に回すコメントに、止めた接続先と書き込みの数を書きます。`sandbox.allow`・`allowWrite`・`outside` のどれかをベースブランチの設定に足してください
+- **実行の途中で設定を変えたとき**：自動マージの前に、最新のベースブランチの `modes.sandbox` か `sandbox` が開始時と違えば、自動マージせずに人に回します
 
 | モード | 動き |
 |---|---|

@@ -58,7 +58,7 @@
   <span class="yellow">黄＝利用者が指定・用意するもの</span>
   <span class="gray">灰＝機械判定・土台・運用</span>
   <span class="white planned">破線＋「予定 #N」＝作ると決めて、まだないもの</span>
-  <span style="background:#eee">（2026-12-22 時点。#343〜#348・#350 はできたので実線）</span>
+  <span style="background:#eee">（2026-12-22 時点。#343〜#348・#350・#372 はできたので実線）</span>
 </div>
 
 <div class="layout">
@@ -170,8 +170,7 @@
       <div class="row">
         <div class="box gray"><b>外部の正本</b>作業の状態は Issue・PR・ラベルに、実行記録は git の共通ディレクトリに。ハーネスが止まっても失われない</div>
         <div class="box gray"><b>権限</b>認証情報はランナーだけが持ち、作業役・評価役・ゲートの環境から除く
-          <div class="mini">作業役・評価役・ゲートのコマンドを sandbox-runtime で包み、外への書き込みと許していない接続先を止める（Linux・macOS。Windows のネイティブは理由を記録していまの守りで動く）<span class="new">新</span></div>
-          <div class="mini planned">性能の比較・テストの品質の道具・自動マージのやり直しも包む<span class="badge">予定 #372</span></div>
+          <div class="mini">作業役・評価役・ゲート・性能の比較・テストの品質の道具・自動マージのやり直しのコマンドを sandbox-runtime で包み、外への書き込みと許していない接続先を止める（Linux・macOS。Windows のネイティブは理由を記録していまの守りで動く）<span class="new">新</span></div>
           <div class="mini planned">既定を off から上げるかを本物の claude で決める<span class="badge">予定 #373</span></div></div>
         <div class="box gray"><b>Issue と PR の置き場所<span class="new">新</span></b>GitHub・GitLab・手元のお試しモード（<code>--local</code>）を 1 つの口で扱う</div>
         <div class="box gray"><b>チームで使う<span class="new">新</span></b>メンバーそれぞれのマシンで <code>okloom run</code>。取り込みと統合の順番は origin の印で守る</div>
