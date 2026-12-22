@@ -84,6 +84,8 @@ export type ReadTarget = {
 export type CommandUse = {
   readonly name: string;
   readonly args: readonly string[];
+  /** 動かすディレクトリ（cd を追ったもの）。どの git のリポジトリの設定を変えるかの判定に使う（#349） */
+  readonly cwd: string;
 };
 
 export type AnalyzeOptions = {
@@ -750,7 +752,7 @@ function analyzeCommand(command: SimpleCommand, context: Context, powershell: bo
   }
   const name = commandName(words[k] as string);
   const args = words.slice(k + 1);
-  context.commands.push({ name, args });
+  context.commands.push({ name, args, cwd: context.cwd });
   // 中身を読みうるパス。書き込むだけのコマンド（rm・tee・Set-Content など）と、cp・mv などの書き込み先は除く。
   // mv などは移した先で読めるので、移すもとを読み取りに数える
   if (
@@ -897,13 +899,96 @@ export function gitSubcommandIndex(args: readonly string[]): number {
   return k;
 }
 
-function analyzeGit(args: readonly string[], context: Context): void {
-  let cwd = context.cwd;
+/** git のサブコマンドの前の -C を反映したディレクトリ */
+export function gitCwd(cwd: string, args: readonly string[], options: AnalyzeOptions): string {
   const k = gitSubcommandIndex(args);
+  let dir = cwd;
   for (let j = 0; j < k; j++) {
-    if (args[j] === "-C") cwd = resolveLike(cwd, localPath(args[j + 1] ?? "", context.options));
+    if (args[j] === "-C") dir = resolveLike(dir, localPath(args[j + 1] ?? "", options));
   }
+  return dir;
+}
+
+/** git config の、値を取るオプション（値を書き換えの引数に数えない） */
+const GIT_CONFIG_VALUE_OPTIONS = new Set([
+  "-f",
+  "--file",
+  "--blob",
+  "--type",
+  "--default",
+  "--comment",
+  "--value",
+  "--url",
+]);
+
+/** git の設定の書き換え 1 つ */
+export type GitConfigWrite = {
+  /** 変える設定の名前（節の操作は節の名前）。エディターで開くなら null */
+  readonly names: readonly string[] | null;
+  /** user は利用者かシステムの全体、repository は動かすリポジトリ、file は --file のファイル */
+  readonly scope: "user" | "repository" | { readonly file: string };
+};
+
+/** `git config` と `git remote` が設定を書き換えるなら、その中身。値を読むだけなら null */
+export function gitConfigWriteOf(args: readonly string[]): GitConfigWrite | null {
+  const k = gitSubcommandIndex(args);
   const sub = args[k];
+  const rest = args.slice(k + 1);
+  if (sub === "remote") {
+    const [action, name] = rest.filter((arg) => !arg.startsWith("-"));
+    return ["add", "set-url", "rename", "rm", "remove"].includes(action ?? "")
+      ? { names: [`remote.${name ?? ""}.url`], scope: "repository" }
+      : null;
+  }
+  if (sub !== "config") return null;
+  const flags: string[] = [];
+  const words: string[] = [];
+  let file: string | undefined;
+  for (let j = 0; j < rest.length; j++) {
+    const arg = rest[j] as string;
+    const [flag = "", inline] = arg.split(/=(.*)/s);
+    if (words.length === 0 && arg.startsWith("-") && arg !== "-") {
+      const value = GIT_CONFIG_VALUE_OPTIONS.has(flag) ? (inline ?? rest[++j]) : undefined;
+      if (flag === "-f" || flag === "--file") file = value;
+      flags.push(flag);
+    } else words.push(arg);
+  }
+  const scope =
+    file !== undefined
+      ? { file }
+      : flags.includes("--global") || flags.includes("--system")
+        ? "user"
+        : "repository";
+  const has = (...names: string[]) => names.some((name) => flags.includes(name));
+  if (has("-e", "--edit")) return { names: null, scope };
+  if (has("--rename-section", "--remove-section")) return { names: words, scope };
+  if (has("--unset", "--unset-all", "--add", "--replace-all"))
+    return { names: words.slice(0, 1), scope };
+  if (flags.some((flag) => /^(?:--get|--list|-l$|--name-only)/.test(flag))) return null;
+  // git 2.46 からのサブコマンドの形。オプションはサブコマンドの後ろにも書ける
+  const action = words[0] ?? "";
+  if (/^(?:set|unset|edit|rename-section|remove-section)$/.test(action)) {
+    const inner = gitConfigWriteOf([
+      "config",
+      ...flags.filter((flag) => /^--(?:global|system)$/.test(flag)),
+      ...(file === undefined ? [] : ["--file", file]),
+      ...(action === "set" ? ["--add"] : [`--${action}`]),
+      ...words.slice(1),
+    ]);
+    return inner;
+  }
+  if (action === "get" || action === "list") return null;
+  return words.length >= 2 ? { names: words.slice(0, 1), scope } : null;
+}
+
+function analyzeGit(args: readonly string[], context: Context): void {
+  const cwd = gitCwd(context.cwd, args, context.options);
+  const k = gitSubcommandIndex(args);
+  const sub = args[k];
+  const configWrite = gitConfigWriteOf(args);
+  if (configWrite !== null && typeof configWrite.scope === "object") {
+    add(context, configWrite.scope.file, "git config --file", cwd);
+  }
   const rest = args.slice(k + 1);
   const dashdash = rest.indexOf("--");
   const operands = operandsOf(rest, false);
@@ -1154,7 +1239,11 @@ function settleMktemp(context: Context, script: string, powershell: boolean): vo
   const commands = context.commands.splice(0);
   for (const command of commands) {
     const strip = (text: string) => settle(text.replace(MKTEMP_VALUE, "$1"));
-    context.commands.push({ name: strip(command.name), args: command.args.map(strip) });
+    context.commands.push({
+      name: strip(command.name),
+      args: command.args.map(strip),
+      cwd: strip(command.cwd),
+    });
   }
 }
 

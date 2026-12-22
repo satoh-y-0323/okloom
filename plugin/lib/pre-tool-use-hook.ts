@@ -18,12 +18,14 @@
 // 止める（decisions.md「M5 #179」）。調査キットのファイルの情報源（M6 #202）と、セキュリティ事案の証拠の写し
 // （git の共通ディレクトリの下の okloom/security/<GHSA ID>/evidence/。M6 #219）も同じく止める。
 // 評価役（環境変数 OKLOOM_EVALUATOR_RUN_ID）には、この判定だけをする。
+// 接続先と認証に関わる git の設定（okloom.*・url.*・credential.*・リモートの URL など）の、利用者全体とこの clone への
+// 書き換えも止める（connectionSettingWrites。#349）。
 // 止めたときは記録（hook-common.ts の stateDirOf の下の pre-tool-use-hook.jsonl）に残す。止める回数に上限は設けない。
 // 設定の modes.preToolUseHook（decisions.md「M2 #59」）が off なら何もしない。observe なら判定するが止めず、
 // 止めていたはずのものを記録に残す（decision "observe"）。設定を読めないときは、モードに関係なく、
 // 常に保護するパスだけで判定して止める（いままでどおり）。
 
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -58,8 +60,11 @@ import {
 import { productionCommands } from "./production-commands.ts";
 import {
   ANY,
+  type AnalyzeOptions,
   analyzeShell,
   type CommandUse,
+  gitConfigWriteOf,
+  gitCwd,
   gitSubcommandIndex,
   hasWildcard,
   INTERPRETERS,
@@ -359,6 +364,11 @@ function placesOf(
   const outside: [string | undefined, string][] = [
     [env.CLAUDE_PLUGIN_ROOT, "Okloom のプラグイン"],
     [join(home, ".claude"), "利用者の Claude Code の設定（~/.claude）"],
+    [join(home, ".gitconfig"), "利用者の git の設定（~/.gitconfig）"],
+    [
+      join(env.XDG_CONFIG_HOME || join(home, ".config"), "git", "config"),
+      "利用者の git の設定（~/.config/git/config）",
+    ],
     [env.CLAUDE_CONFIG_DIR, "利用者の Claude Code の設定（CLAUDE_CONFIG_DIR）"],
     [
       join(env.OKLOOM_HOME || join(home, ".okloom"), "repos", "*", "runs"),
@@ -583,6 +593,79 @@ export function blockedCommands(commands: readonly CommandUse[]): BlockedCommand
     );
   }
   return blocked;
+}
+
+/**
+ * 接続先と認証に関わる git の設定。Okloom の送り先（okloom.*）・URL の書き換え（url.*）・資格情報の補助・通信の相手や
+ * 経路を変えるもの・hook の場所・ほかの設定ファイルの取り込み（#349）
+ */
+const CONNECTION_SETTINGS =
+  /^(?:okloom|url|credential|http|https|include|includeif)(?:\.|$)|^remote(?:$|\.(?:[^.]*$|.*\.(?:url|pushurl|proxy|vcs|receivepack|uploadpack)$))|^core(?:$|\.(?:sshcommand|gitproxy|askpass|hookspath)$)/i;
+
+/**
+ * 作業役が、利用者の git の接続先と認証の設定を書き換えるコマンド（#349）。clone の設定は worktree どうしで共有なので、
+ * 後の Okloom の実行と利用者の git まで変わる。対象は、利用者全体の設定と、この clone の設定だけ。テストが一時的な
+ * ディレクトリに作ったリポジトリの設定は止めない。値を読むだけのものも止めない
+ */
+function connectionSettingWrites(
+  commands: readonly CommandUse[],
+  repoRoot: string,
+  options: AnalyzeOptions,
+): BlockedCommand[] {
+  const blocked: BlockedCommand[] = [];
+  for (const use of commands) {
+    if (use.name !== "git") continue;
+    const write = gitConfigWriteOf(use.args);
+    // --file のファイルは、書き込み先のパスとして判定する
+    if (write === null || typeof write.scope === "object") continue;
+    // 名前に展開できない部分があれば、当たりうるものとして扱う
+    const hit =
+      write.names === null
+        ? "（エディター）"
+        : write.names.find((name) => name.includes(ANY) || CONNECTION_SETTINGS.test(name));
+    if (hit === undefined) continue;
+    if (write.scope === "repository" && !sameRepository(use, repoRoot, options)) continue;
+    const command = `git ${use.args[gitSubcommandIndex(use.args)]} ${hit.replaceAll(ANY, "…")}`;
+    if (blocked.some((b) => b.command === command)) continue;
+    blocked.push({
+      command,
+      rule: "利用者の git の接続先と認証の設定（okloom.*・url.*・credential.*・リモートの URL など）は変えられません。clone の設定は、ほかの実行と利用者の git にも効きます。テストで要るなら、一時的なディレクトリに作ったリポジトリの設定を変えてください（場所は変数でなく、そのままのパスか mktemp で書く）",
+    });
+  }
+  return blocked;
+}
+
+/** git を動かす場所が、この clone（worktree を含む）か。場所を決められなければ、この clone とみなす */
+function sameRepository(use: CommandUse, repoRoot: string, options: AnalyzeOptions): boolean {
+  const gitDir = use.args
+    .slice(0, gitSubcommandIndex(use.args))
+    .flatMap((arg, index, all) =>
+      arg === "--git-dir"
+        ? [all[index + 1] ?? ""]
+        : arg.startsWith("--git-dir=")
+          ? [arg.slice("--git-dir=".length)]
+          : [],
+    )
+    .at(-1);
+  const cwd = gitCwd(use.cwd, use.args, options);
+  const place = gitDir === undefined ? cwd : lexicalAbsolute(gitDir, cwd);
+  if (place.startsWith(ANY)) return true;
+  const common = (dir: string): string | null => {
+    try {
+      const out = git(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
+      return realAbsolute(lexicalAbsolute(out, "/")).toLowerCase();
+    } catch {
+      return null;
+    }
+  };
+  // まだないディレクトリ（同じコマンドで作るもの）は、ある親で判定する。途中に展開できない部分があれば、その前までで判定する
+  let dir = realAbsolute(lexicalAbsolute(place.split(ANY, 1)[0] || "/", "/"));
+  while (!existsSync(dir)) {
+    const parent = dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+  return common(dir) === common(repoRoot);
 }
 
 function displayPath(absolute: string, projectRoot: string): string {
@@ -819,6 +902,14 @@ export function runPreToolUseHook(
   const loaded = loadConfig(repoRoot, guard);
   const mode: Mode = loaded.config?.modes.preToolUseHook ?? "enforce";
   if (mode === "off") return {};
+  // 接続先と認証に関わる git の設定の書き換え（#349）
+  const settingWrites = connectionSettingWrites(used, repoRoot, {
+    cwd,
+    env,
+    home,
+    platform,
+  });
+  commands.push(...settingWrites);
   // 本番に触れるコマンド（M7 #233）。組み込みの判定に、設定の production.deny を足す
   for (const hit of productionCommands(used, loaded.config?.production.deny ?? [])) {
     if (!commands.some((c) => c.command === hit.command && c.rule === hit.rule)) commands.push(hit);

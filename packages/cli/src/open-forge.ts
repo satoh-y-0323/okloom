@@ -69,7 +69,8 @@ export function parseRemoteUrl(url: string): RemoteLocation | null {
   return null;
 }
 
-function gitConfig(cwd: string, key: string, env: NodeJS.ProcessEnv): string | null {
+/** git の設定 1 つ（clone と利用者全体）。なければ null */
+export function gitConfig(cwd: string, key: string, env: NodeJS.ProcessEnv): string | null {
   const result = spawnSync("git", ["config", "--get", key], {
     cwd,
     env,

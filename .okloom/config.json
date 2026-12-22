@@ -109,7 +109,10 @@
       "plugin/",
       "packages/cli/src/run.ts",
       "packages/cli/src/claude.ts",
-      "packages/cli/src/github.ts"
+      "packages/cli/src/github.ts",
+      "packages/cli/src/dashboard-send.ts",
+      "packages/cli/src/run-rows.ts",
+      "packages/cli/src/unattended-git.ts"
     ]
   },
   "incident": {
