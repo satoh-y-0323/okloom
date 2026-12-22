@@ -12,6 +12,7 @@ import {
   type ProjectCommands,
   sourceText,
 } from "./command-discovery.ts";
+import { DEFAULT_SANDBOX } from "./config.ts";
 import { evalSetSummary, readEvalSet } from "./eval-set.ts";
 import { addBaselineCommands } from "./init-baseline.ts";
 import { formatInitFiles } from "./init-format.ts";
@@ -29,6 +30,9 @@ import {
   verdictLabel,
   writeReadinessFile,
 } from "./readiness.ts";
+import { readProjectConfig } from "./ready.ts";
+import { installedSrtVersion, openSandbox, srtGuide } from "./sandbox.ts";
+import { observationLines, openObserver } from "./sandbox-observe.ts";
 import { readStackFile, STACK_FILE } from "./stack.ts";
 import { repoViewOf } from "./stack-detect.ts";
 
@@ -46,6 +50,13 @@ export type CommandsOptions = {
    * （init-scaffold.ts）だけが true にする。CLI の `okloom init --commands` では読まない
    */
   readonly declaredCommands?: boolean;
+  /**
+   * サンドボックス（srt）の案内を出し、`--run` で効けば observe でも動かして接続先の案を出すか（#374）。CLI の
+   * `okloom init --commands` だけが true にする（骨組みでは出さない）
+   */
+  readonly observeSandbox?: boolean;
+  /** テストで srt を差し替える。既定は sandbox.ts の openSandbox */
+  readonly openSandbox?: typeof openSandbox;
 };
 
 function candidateLines(candidate: Candidate, runs: number): string[] {
@@ -121,6 +132,11 @@ export function formatReport(report: ReadinessFile): string {
       lines.push("  足りないもの:");
       for (const gap of gaps) lines.push(`    - ${gap.message}`);
     }
+    if (project.sandbox !== undefined) {
+      lines.push("  サンドボックス（observe で動かした結果）:");
+      for (const line of observationLines(project.sandbox, project.commands))
+        lines.push(`    ${line}`);
+    }
     lines.push(
       `  設定の案（${project.path === "." ? "" : `${project.path}/`}.okloom/config.json）${project.configProblems.length === 0 ? "：設定の検証を通る" : "：設定の検証を通らない"}`,
     );
@@ -178,6 +194,11 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
   });
   const say = options.json ? output.stderr : output.stdout;
   say(formatPlan(discovered, info, options.runs, options.timeoutSeconds));
+  if (options.observeSandbox === true) {
+    say(
+      `${srtGuide({ installed: installedSrtVersion(), platform: process.platform, brief: false })}  効く環境なら、--run で setup の最初の 1 回と、通った check・E2E の 1 回を observe のサンドボックスで動かし、足りない接続先を設定の sandbox.allow の案にする\n\n`,
+    );
+  }
   if (!options.run) {
     if (options.json) output.stdout(`${JSON.stringify(discovered, null, 2)}\n`);
     say("まだ何も動かしていません。この計画で動かすなら、同じ指定に --run を付けてください。\n");
@@ -196,6 +217,7 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
   try {
     say(`worktree: ${worktree.dir}\n`);
     const execute = (options.executor ?? shellExecutor)(join(worktree.scratch, "logs"));
+    let observing = options.observeSandbox === true;
     for (const [index, project] of stack.value.projects.entries()) {
       const found = discovered[index] as ProjectCommands;
       const projectAbs = join(worktree.dir, worktree.rootInRepo, project.path);
@@ -207,16 +229,46 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
         );
         return 1;
       }
-      const results = await runProject(withBaselineCandidate(found, projectAbs), projectAbs, {
-        runs: options.runs,
-        timeoutMs: options.timeoutSeconds * 1000,
-        execute,
-        progress: say,
-      });
+      // 人が書いた sandbox は、コマンドと同じく取り出したコミットの設定から読む
+      const existing = readProjectConfig(projectAbs);
+      const settings = existing?.ok === true ? existing.config.sandbox : DEFAULT_SANDBOX;
+      const opened = observing
+        ? await openObserver({
+            open: options.openSandbox ?? openSandbox,
+            settings,
+            worktreeDir: worktree.dir,
+            projectAbs,
+            execute,
+            say,
+          })
+        : null;
+      if (opened?.ok === false) {
+        // 効かない理由はマシンのもので、どのプロジェクトでも同じ
+        observing = false;
+        say(`サンドボックスが効かないので、接続先の案は出しません: ${opened.reason}\n`);
+      }
+      const observer = opened?.ok === true ? opened.observer : null;
+      let results: Awaited<ReturnType<typeof runProject>>;
+      try {
+        results = await runProject(withBaselineCandidate(found, projectAbs), projectAbs, {
+          runs: options.runs,
+          timeoutMs: options.timeoutSeconds * 1000,
+          execute,
+          progress: say,
+          ...(observer === null ? {} : { observer }),
+        });
+      } finally {
+        await observer?.close();
+      }
       // 評価セットも、コマンドと同じく取り出したコミットにあるものを数える
       const evalSet = readEvalSet(projectAbs);
       say(`  評価セット: ${evalSetSummary(evalSet)}\n`);
-      projects.push(assessProject(project, found, results, view, evalSet));
+      projects.push(
+        assessProject(project, found, results, view, evalSet, {
+          allow: settings.allow,
+          observation: observer?.result() ?? null,
+        }),
+      );
     }
     // 差分テストの記録（M3 #92）があるプロジェクトは、案の check に okloom baseline を足す
     report = addBaselineCommands(options.root, {

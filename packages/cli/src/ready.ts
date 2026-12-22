@@ -39,6 +39,7 @@ import {
   verdictLabel,
 } from "./readiness.ts";
 import type { ReadinessCriterion, ReadinessRecord } from "./records.ts";
+import { installedSrtVersion, SRT_VERSION, srtGuide } from "./sandbox.ts";
 
 export const READY_HELP = `使い方: okloom ready [オプション]
 
@@ -58,6 +59,9 @@ export const READY_HELP = `使い方: okloom ready [オプション]
 
 プロジェクトの verify スキル（.claude/skills/verify/SKILL.md）に、前の版の okloom init が写した汎用の観点の節が
 残っていれば、消してよいことを示す（判定には効かない）。
+
+作業役のサンドボックスに要る sandbox-runtime（srt）が入っているかも示す（判定には効かない）。設定の
+modes.sandbox が off でないのに入っていないか版が違えば、入れ方も示す（Okloom は入れない）。
 
 終了コード: 0 = すべてのプロジェクトが準備完了、1 = 準備完了でないプロジェクトがある・判定できない
 
@@ -425,15 +429,25 @@ export function readyCommand(args: readonly string[], output: Output): number {
     output.stdout(READY_HELP);
     return 0;
   }
-  const judged = judgeReadiness(resolve(values.root ?? "."));
+  const root = resolve(values.root ?? ".");
+  const judged = judgeReadiness(root);
   if (!judged.ok) {
     output.stderr(`okloom ready: ${judged.reason}\n`);
     return 1;
   }
-  output.stdout(
-    values.json === true
-      ? `${JSON.stringify(judged.result, null, 2)}\n`
-      : formatReady(judged.result),
-  );
+  // サンドボックスは条件ではなくマシンの状態なので、判定（judgeReadiness）の外で足す（decisions.md「#374」）
+  const installed = installedSrtVersion();
+  if (values.json === true) {
+    const sandbox = { srt: { installed, required: SRT_VERSION } };
+    output.stdout(`${JSON.stringify({ ...judged.result, sandbox }, null, 2)}\n`);
+  } else {
+    const used = judged.result.projects.some((project) => {
+      const config = readProjectConfig(join(root, project.path));
+      return config?.ok === true && config.config.modes.sandbox !== "off";
+    });
+    output.stdout(
+      `${formatReady(judged.result)}\n${srtGuide({ installed, platform: process.platform, brief: !used })}`,
+    );
+  }
   return judged.result.ready ? 0 : 1;
 }

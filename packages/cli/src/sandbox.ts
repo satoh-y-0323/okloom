@@ -115,8 +115,12 @@ export type OpenSandboxOptions = {
   readonly gitCommonDir: string;
   readonly packs: readonly StackPack[];
   readonly env: NodeJS.ProcessEnv;
+  /** observe で、許していない接続先に接続するたびに呼ぶ（`okloom init --commands --run` の案。docs/decisions.md「#374」） */
+  readonly onObservedHost?: (host: string) => void;
   /** テスト用。省略時は process.platform */
   readonly platform?: NodeJS.Platform;
+  /** テスト用に srt を差し替える。省略時は入っている srt を読み込む */
+  readonly loadSrt?: () => Promise<Srt>;
 };
 
 /** 作業役のコマンドから防げていないこと。enforce・observe の記録と docs/architecture.md 7 章に同じことを書く */
@@ -304,7 +308,7 @@ type Manager = {
   cleanupAfterCommand(): void;
   reset(): Promise<void>;
 };
-type Srt = { SandboxManager: Manager };
+export type Srt = { SandboxManager: Manager };
 
 /** プロセスに 1 つの srt。並べて進める Issue のセッションで分け合う */
 type Shared = {
@@ -314,7 +318,10 @@ type Shared = {
   denied: Set<string>;
 };
 
-type SessionState = { observedHosts: Set<string> };
+type SessionState = {
+  observedHosts: Set<string>;
+  onObservedHost?: ((host: string) => void) | undefined;
+};
 
 let shared: Shared | null = null;
 let opening: Promise<Shared | string> | null = null;
@@ -336,6 +343,55 @@ export function srtLoadProblem(error: unknown): string {
   return `${SRT_PACKAGE} を読み込めません: ${error instanceof Error ? error.message : String(error)}`;
 }
 
+/**
+ * 入っている srt の版（読み込まずに package.json から読む）。入っていなければ null。from は探し始める場所（テスト用）
+ */
+export function installedSrtVersion(from: string = import.meta.url): string | null {
+  try {
+    const path = createRequire(from).resolve(`${SRT_PACKAGE}/package.json`);
+    const version = JSON.parse(readFileSync(path, "utf8")).version;
+    return typeof version === "string" ? version : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * srt が入っているか・版が合うか・入れ方の案内（`okloom ready` と `okloom init --commands`。docs/decisions.md「#374」）。
+ * Okloom は何も入れない。brief は 1 行だけ
+ */
+export function srtGuide(options: {
+  readonly installed: string | null;
+  readonly platform: NodeJS.Platform;
+  readonly brief: boolean;
+}): string {
+  const { installed, platform, brief } = options;
+  const state =
+    installed === null
+      ? "入っていない"
+      : installed === SRT_VERSION
+        ? `${installed} が入っている`
+        : `${installed} が入っている（Okloom が使う ${SRT_VERSION} と版が違う）`;
+  if (brief) {
+    return `サンドボックス（modes.sandbox。いまは off）: sandbox-runtime は${installed === null ? "" : " "}${state}。入れ方と説明は okloom init --commands で示す\n`;
+  }
+  const lines = [`サンドボックスの sandbox-runtime（${SRT_PACKAGE}）: ${state}`];
+  const unsupported = unsupportedReason(platform);
+  if (unsupported !== null) lines.push(`  ${unsupported}`);
+  if (installed !== SRT_VERSION) {
+    const spec = `${SRT_PACKAGE}@${SRT_VERSION}`;
+    lines.push(
+      `  使うなら、okloom と同じ場所に入れる（Okloom は入れない${unsupported === null ? "" : "。効く環境で入れる"}）。okloom の入れ方に合わせて、どれか 1 つ:`,
+      `    npm install ${spec}`,
+      `    npm install -g ${spec}`,
+      `    npx --package=okloom --package=${spec} okloom run`,
+      `  入れると zod 3 も入り、npm audit に zod の警告（GHSA-mrhx-c7xc-m3w5）が出る。srt ${SRT_VERSION} が使う zod 3 に`,
+      "  直った版がないため。Okloom が使う部分は zod で何も検証しないので、脆弱な検証に入力は届かない",
+    );
+  }
+  return `${lines.join("\n")}\n`;
+}
+
 async function loadSrt(): Promise<Srt> {
   return (await import(SRT_PACKAGE)) as Srt;
 }
@@ -352,10 +408,15 @@ function packageDirs(): string[] {
   return dirs.map(realOrSelf);
 }
 
-async function startShared(mode: Mode, deny: readonly string[], platform: NodeJS.Platform) {
+async function startShared(
+  mode: Mode,
+  deny: readonly string[],
+  platform: NodeJS.Platform,
+  load: () => Promise<Srt>,
+) {
   let srt: Srt;
   try {
-    srt = await loadSrt();
+    srt = await load();
   } catch (error) {
     return srtLoadProblem(error);
   }
@@ -378,7 +439,10 @@ async function startShared(mode: Mode, deny: readonly string[], platform: NodeJS
           return { allow: false, reason: "Okloom のサンドボックスで許していない接続先" };
         }
         const entry = port === undefined || port === 443 || port === 80 ? host : `${host}:${port}`;
-        for (const session of state.sessions) session.observedHosts.add(entry);
+        for (const session of state.sessions) {
+          session.observedHosts.add(entry);
+          session.onObservedHost?.(entry);
+        }
         return true;
       },
       true,
@@ -443,7 +507,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     return plainSession(mode, "unavailable", platform, unsupported, settings);
 
   if (shared === null) {
-    opening ??= startShared(mode, settings.deny, platform);
+    opening ??= startShared(mode, settings.deny, platform, options.loadSrt ?? loadSrt);
     const started = await opening;
     if (typeof started === "string") {
       opening = null;
@@ -507,7 +571,10 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     allow: settings.allow.filter((host) => !srt.denied.has(host)),
   };
   const network = SANDBOX_STAGES.map((stage) => ({ stage, hosts: stageHosts(stage, parts) }));
-  const state: SessionState = { observedHosts: new Set() };
+  const state: SessionState = {
+    observedHosts: new Set(),
+    onObservedHost: options.onObservedHost,
+  };
   type Entry = {
     stage: SandboxStage;
     command: string;

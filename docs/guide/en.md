@@ -73,7 +73,7 @@ okloom init --commands --run       # find and run the setup, check and E2E comma
 okloom init --baseline --run       # optional: record the current behavior for diff tests
 ```
 
-`okloom init --commands --run` runs the commands it found several times, writes the results to `.okloom/readiness.json`, and proposes a `.okloom/config.json`. For GitHub, `okloom init --project-layer --run` then opens a PR with the repository map (CLAUDE.md), a verify skill and `.okloom/config.json` (2.5).
+`okloom init --commands --run` runs the commands it found several times, writes the results to `.okloom/readiness.json`, and proposes a `.okloom/config.json`. For GitHub, `okloom init --project-layer --run` then opens a PR with the repository map (CLAUDE.md), a verify skill and `.okloom/config.json` (2.5). If the sandbox-runtime that the sandbox needs is installed and works on the machine, it also proposes the missing hosts (3.13).
 
 ### 2.4 Run one Issue in trial mode
 
@@ -597,6 +597,14 @@ When you turn it on in the settings, Okloom wraps the worker's and the evaluator
 ```
 
 Write `allow` and `deny` as host names, `*.example.com` or with `:port`. `deny` wins over `allow` and the stack pack registries. If you allow a host where anyone can put content, such as `github.com`, the worker can send content out, so Okloom prints a warning and keeps it in the run record. The sandbox does not relax verification, so no mode alone sends a PR to a person. We recommend reading the records in observe, adding the missing hosts and writable places to the settings, then switching to enforce.
+
+You can prepare for it within `okloom init`. Okloom never installs srt.
+
+- **Whether it is installed**: `okloom init --commands` shows whether srt is installed, whether the version matches, and how to install it. `okloom ready` shows it too (one line while `modes.sandbox` is off; it does not affect the readiness judgment)
+- **Proposed hosts**: where srt works, `okloom init --commands --run` runs the first setup and one run of each passing check and E2E command in observe. It shows the hosts that are not allowed together with the command that tried to connect, and adds them to `sandbox.allow` in the proposed settings. The `allow` entries you already wrote are kept. `sandbox.allow` applies to every stage including the worker, so check the hosts before adopting them
+- **Not proposed**: hosts where anyone can put content (such as `github.com`), IP addresses, localhost, cloud metadata endpoints and single-word host names without a dot are only shown, with the reason
+- **Pass or fail**: decided by the runs outside the sandbox (for setup, a pass inside is used as is, and a failure inside is run again outside). Commands that pass outside but not inside are shown. If you cannot fix them, list the stage in `sandbox.outside`
+- **What it cannot see**: downloads already served from caches on the machine, connections from tools that do not use the proxy environment variables, and hosts only the worker and the evaluator use. No proposal does not mean no connections
 
 ### 3.14 Removing instructions that no longer help
 

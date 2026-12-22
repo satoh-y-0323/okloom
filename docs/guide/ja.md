@@ -73,7 +73,7 @@ okloom init --commands --run       # setup・check・E2E のコマンドを見�
 okloom init --baseline --run       # 任意：現在の動作を記録する（差分テストの正解）
 ```
 
-`okloom init --commands --run` は、見つけたコマンドを繰り返し動かして結果を `.okloom/readiness.json` に書き、`.okloom/config.json` の案を作ります。GitHub を使う場合は、続けて `okloom init --project-layer --run` が、リポジトリの地図（CLAUDE.md）・verify スキル・`.okloom/config.json` を入れる PR を作ります（2.5）。
+`okloom init --commands --run` は、見つけたコマンドを繰り返し動かして結果を `.okloom/readiness.json` に書き、`.okloom/config.json` の案を作ります。GitHub を使う場合は、続けて `okloom init --project-layer --run` が、リポジトリの地図（CLAUDE.md）・verify スキル・`.okloom/config.json` を入れる PR を作ります（2.5）。サンドボックスに要る sandbox-runtime が入っていて効く環境なら、足りない接続先の案も出します（3.13）。
 
 ### 2.4 お試しモードで 1 件動かす
 
@@ -597,6 +597,14 @@ Okloom は、検証ゲートの型・lint・テストと E2E に合格した後�
 ```
 
 `allow` と `deny` は、ホスト名・`*.example.com`・`:ポート` 付きで書きます。`deny` は `allow` とスタックパックのレジストリより優先します。`github.com` のように誰でも中身を置けるホストを許すと、作業役が中身を外に出せるので、警告を出して実行記録に残します。サンドボックスは検証を緩めることにはならないので、どのモードでも、それだけで人に回すことはありません。observe で記録を見て、足りない接続先と書き込みの場所を設定に足してから enforce にするのがおすすめです。
+
+準備は `okloom init` の中で確かめられます。Okloom は srt を入れません。
+
+- **入っているか**：`okloom init --commands` が、srt が入っているか・版が合うか・入れ方を示します。`okloom ready` も示します（`modes.sandbox` が off なら 1 行だけ。準備完了の判定には効きません）
+- **接続先の案**：srt が効く環境では、`okloom init --commands --run` が setup の最初の 1 回と、通った check・E2E の 1 回を observe で動かします。許していない接続先を、どのコマンドがつなごうとしたかを付けて示し、設定の案の `sandbox.allow` に足します。すでに設定に書いた `allow` は残します。`sandbox.allow` は作業役を含むすべての段に効くので、足す前に確かめてください
+- **案に入れないもの**：`github.com` のように誰でも中身を置けるホスト・IP アドレス・localhost・クラウドのメタデータの窓口・点のない 1 語のホスト名は、理由を付けて示すだけです
+- **通る・落ちるの判定**：サンドボックスの外で動かした結果で決めます（setup は中で通ればその結果を使い、落ちたら外で動かし直します）。外では通り中では通らないコマンドは、そのことを示します。直せなければ、段を `sandbox.outside` に書きます
+- **見えないもの**：マシンにあるキャッシュで済んだ取得、環境変数のプロキシを使わない道具の接続、作業役と評価役だけが使う接続先は、案に出ません。案が 0 件でも、つながないとは限りません
 
 ### 3.14 効かなくなった指示を削る
 
