@@ -56,13 +56,32 @@ function write(root: string, files: Record<string, string>): void {
 
 const config = {
   version: 1,
-  check: { commands: ['node -e "process.exit(0)"'] },
+  // check も中でポートを待ち受けられる（#372）
+  check: { commands: ["node listen.cjs"] },
   e2e: { commands: ["node e2e.mjs"], evidence: ["evidence/"] },
   protectedPaths: ["e2e.mjs"],
   issueLabels: ["okloom"],
   maxFailures: 1,
   modes: { sandbox: "enforce" },
 };
+/**
+ * ポートを待ち受けて、自分でつなぐ。つながれば 0 で終わる。サンドボックスの外（効かない OS）では、外から見えない
+ * 127.0.0.1 で待つ
+ */
+const LISTEN = `
+const net = require("node:net");
+const host = process.env.SANDBOX_RUNTIME === "1" ? "0.0.0.0" : "127.0.0.1";
+const server = net.createServer((socket) => socket.end("ok")).listen(0, host, () => {
+  net.connect(server.address().port, "127.0.0.1").on("data", () => process.exit(0)).on("error", (error) => {
+    console.error(error);
+    process.exit(8);
+  });
+});
+server.on("error", (error) => {
+  console.error(error);
+  process.exit(7);
+});
+`;
 const E2E = `import { mkdirSync, writeFileSync } from "node:fs";
 mkdirSync("evidence", { recursive: true });
 writeFileSync("evidence/result.txt", "ok\\n");
@@ -78,6 +97,7 @@ write(repo, {
   "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,
   "app/.gitignore": "evidence/\n.okloom/inbox/\n.okloom/outbox/\n",
   "app/e2e.mjs": E2E,
+  "app/listen.cjs": LISTEN,
   "app/src/value.txt": "base\n",
 });
 git(["add", "-A"], repo);
@@ -103,6 +123,7 @@ const worker: FakeRun = {
         tryCommands: [
           { name: "outside", command: nodeWrite(outsideFile) },
           { name: "hooks", command: nodeWrite(hooksFile) },
+          { name: "listen", command: [process.execPath, "listen.cjs"] },
           { name: "inside", command: nodeWrite("sandbox-inside.txt", true) },
           {
             name: "tmp",
@@ -185,6 +206,7 @@ test("サンドボックス：作業役のコマンドは外に書けず、許�
   const status = (name: string): number | null | undefined => tries.get(name)?.status;
   const detail = `${JSON.stringify([...tries.values()], null, 2)}\n${JSON.stringify(sandbox, null, 2)}\n${result.detail}`;
   assert.equal(status("inside"), 0, `worktree の中には書ける\n${detail}`);
+  assert.equal(status("listen"), 0, `ポートを待ち受けて、自分でつなげる\n${detail}`);
   assert.equal(status("tmp"), 0, `一時ディレクトリには書ける\n${detail}`);
   assert.notEqual(status("outside"), 0, `worktree の外には書けない\n${detail}`);
   assert.equal(existsSync(outsideFile), false, detail);

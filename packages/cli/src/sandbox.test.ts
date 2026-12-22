@@ -17,6 +17,7 @@ import {
   type SandboxRecord,
   SRT_PACKAGE,
   SRT_VERSION,
+  type Srt,
   sandboxOutsideItems,
   srtLoadProblem,
   stageHosts,
@@ -266,4 +267,146 @@ test("sandboxOutsideItems：enforce で効いているときだけ、外で動�
   const section = formatSandboxSection(record);
   assert.match(section, /許した接続先（性能の比較）/);
   assert.doesNotMatch(section, /ミューテーションの道具/);
+});
+
+/** 本物の srt と同じく、違反を全体で最新の 100 件だけ持つ偽の srt。deny は起動の ID の違反を足す */
+function fakeSrt(onWrap: (id: string, text: string, deny: (line: string) => void) => void) {
+  type Violation = { line: string; encodedCommand?: string };
+  type Config = Parameters<Srt["SandboxManager"]["initialize"]>[0];
+  const encode = (id: string) => Buffer.from(id).toString("base64");
+  let violations: Violation[] = [];
+  const listeners = new Set<(all: Violation[]) => void>();
+  const configs: Config[] = [];
+  const add = (id: string, line: string): void => {
+    violations = [...violations, { line, encodedCommand: encode(id) }].slice(-100);
+    for (const listener of listeners) listener([...violations]);
+  };
+  const ids: string[] = [];
+  const srt: Srt = {
+    SandboxManager: {
+      initialize: async (config) => {
+        configs.push(config);
+      },
+      isSupportedPlatform: () => true,
+      checkDependencies: () => ({ warnings: [], errors: [] }),
+      wrapWithSandbox: async (_command, _shell, _config, _signal, options) => {
+        if (options?.commandId !== undefined) {
+          const id = options.commandId;
+          ids.push(id);
+          onWrap(id, options.commandText ?? "", (line) => add(id, line));
+        }
+        return "exit 0";
+      },
+      registerCommandNetworkLists: () => {},
+      unregisterCommandNetworkLists: () => {},
+      getSandboxViolationStore: () => ({
+        getViolationsForCommand: (id) => violations.filter((v) => v.encodedCommand === encode(id)),
+        subscribe: (listener) => {
+          listeners.add(listener);
+          listener([...violations]);
+          return () => listeners.delete(listener);
+        },
+      }),
+      getConfig: () => configs.at(-1),
+      updateConfig: () => {},
+      cleanupAfterCommand: () => {},
+      reset: async () => {},
+    },
+  };
+  return { srt, configs, ids, add, listeners };
+}
+const openFake = (srt: Srt, platform: NodeJS.Platform, settleLimitMs = 60_000) =>
+  openSandbox({
+    mode: "enforce",
+    settings: { allow: [], deny: [], allowWrite: [], outside: [] },
+    worktreeDir: dir,
+    projectAbs: dir,
+    gitCommonDir: dir,
+    packs: [],
+    env: {},
+    platform,
+    loadSrt: async () => srt,
+    settleLimitMs,
+  });
+
+test("macOS では、中のコマンドの待ち受けを srt の network の中で許し、防げていないことに書く（#372）", async () => {
+  for (const [platform, allowed] of [
+    ["darwin", true],
+    ["linux", undefined],
+  ] as const) {
+    const fake = fakeSrt(() => {});
+    const session = await openFake(fake.srt, platform);
+    assert.equal(session.status, "active");
+    assert.equal(fake.configs[0]?.network.allowLocalBinding, allowed);
+    const mentions = session.record().unverified.some((text) => text.includes("localhost"));
+    assert.equal(mentions, platform === "darwin");
+    await session.close();
+    assert.equal(fake.listeners.size, 0);
+  }
+});
+
+test("srt が持つ 100 件から押し出されても、先に動いた段の記録が残る。無害な操作で埋まっても接続と書き込みを落とさない（#372）", async () => {
+  const fake = fakeSrt(() => {});
+  const session = await openFake(fake.srt, "linux");
+  const run = async (stage: "check" | "perf") => {
+    const wrapped = await session.wrapper(stage, dir)?.wrap(`${stage} command`);
+    wrapped?.finish();
+    return fake.ids.at(-1) ?? "";
+  };
+  const check = await run("check");
+  const write = "node(1) deny(1) file-write-create /outside/x";
+  const connect = "deny network-outbound example.com:443 (許していない)";
+  for (let i = 0; i < 80; i++) fake.add(check, `node(1) deny(1) sysctl-read a.${i}`);
+  fake.add(check, write);
+  fake.add(check, connect);
+  const perf = await run("perf");
+  for (let i = 0; i < 250; i++) fake.add(perf, `node(2) deny(1) sysctl-read b.${i}`);
+  // 終わった後に遅れて届いたものも、起動ごとに控える
+  fake.add(check, "node(1) deny(1) file-write-create /outside/late");
+  await session.close();
+  const [first, second] = session.record().commands;
+  assert.deepEqual(first?.denied.slice(0, 3), [
+    connect,
+    write,
+    "node(1) deny(1) file-write-create /outside/late",
+  ]);
+  assert.equal(first?.denied.length, 50);
+  assert.equal(second?.denied.length, 50);
+  assert.ok(second?.denied.every((line) => line.includes(" b.")));
+});
+
+test("macOS では、印の違反が届くまで待つ。届かなければ、確かめられなかったことを残す（#372）", async () => {
+  let marks = 0;
+  const late = "node(1) deny(1) file-write-create /outside/late";
+  let checkId = "";
+  const fake = fakeSrt((id, text, deny) => {
+    if (text !== "okloom-sandbox-mark") {
+      checkId = id;
+      return;
+    }
+    marks++;
+    // 1 つ目の印は届かず、2 つ目の印の前に、先のコマンドの記録が届く
+    if (marks === 2) {
+      fake.add(checkId, late);
+      deny("sh(2) deny(1) file-write-create /mark");
+    }
+  });
+  const session = await openFake(fake.srt, "darwin");
+  await session.wrapper("check", dir)?.wrap("check command");
+  await session.settle();
+  assert.equal(marks, 2);
+  assert.deepEqual(session.record().commands[0]?.denied, [late]);
+  assert.equal(session.record().commands.length, 1);
+  assert.equal(
+    session.record().unverified.some((text) => text.includes("届ききったか")),
+    false,
+  );
+  marks = 0;
+  await session.close();
+
+  const silent = fakeSrt(() => {});
+  const never = await openFake(silent.srt, "darwin", 50);
+  await never.wrapper("check", dir)?.wrap("check command");
+  await never.close();
+  assert.ok(never.record().unverified.some((text) => text.includes("届ききったか")));
 });

@@ -209,6 +209,7 @@ test("enforce のサンドボックスの中で落ちたら、ベースが壊れ
       observedHosts: [],
       unverified: [],
     }),
+    settle: async () => {},
     close: async () => {},
   });
   const runWith = (name: string, mode: "enforce" | "observe") =>

@@ -206,6 +206,7 @@ import {
   type CommandWrapper,
   openSandbox,
   SANDBOX_UNVERIFIED,
+  SANDBOX_UNVERIFIED_MACOS,
   type SandboxSession,
   sandboxOutsideItems,
 } from "./sandbox.ts";
@@ -1862,7 +1863,9 @@ async function openLoopSandbox(context: LoopContext): Promise<SandboxSession> {
     );
   }
   // 誰でも中身を置けるホストを許していれば警告する（共通の防げていないことは docs と PR に書くので出さない）
-  for (const text of record.unverified.filter((t) => !SANDBOX_UNVERIFIED.some((u) => u === t))) {
+  for (const text of record.unverified.filter(
+    (t) => t !== SANDBOX_UNVERIFIED_MACOS && !SANDBOX_UNVERIFIED.some((u) => u === t),
+  )) {
     output.stderr(`okloom: サンドボックスの警告: ${text}\n`);
   }
   if (record.status !== "off") context.log.update({ sandbox: record });
@@ -2712,6 +2715,8 @@ async function runAttempts(
           finalGate = { ...updated.gate, reproduction: gate.reproduction };
           baselineUpdate = updated.update;
         }
+        // PR の本文に載せる前に、遅れて届く記録を待つ
+        await sandbox.settle();
         saveSandbox();
         return await context.outlet.passed({
           headCommit: baselineUpdate?.commit ?? headCommit,

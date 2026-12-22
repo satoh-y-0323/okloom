@@ -204,7 +204,7 @@ export async function runBaseCheck(options: {
       : exit.spawnError !== null
         ? `起動できませんでした（${exit.spawnError}）`
         : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`;
-    const sandbox = wrapper?.inside === true ? sandboxedFailure(options.sandbox) : null;
+    const sandbox = wrapper?.inside === true ? await sandboxedFailure(options.sandbox) : null;
     return {
       record: {
         status: "failed",
@@ -232,9 +232,10 @@ export async function runBaseCheck(options: {
 }
 
 /** 最後に動かした check（落ちたもの）で、enforce のサンドボックスが止めた操作。止めない observe なら null */
-function sandboxedFailure(
+async function sandboxedFailure(
   session: SandboxSession | null | undefined,
-): NonNullable<BaseCheckRecord["sandbox"]> | null {
+): Promise<NonNullable<BaseCheckRecord["sandbox"]> | null> {
+  await session?.settle();
   const record = session?.record() ?? null;
   if (record === null || record.mode !== "enforce") return null;
   const denied = record.commands.filter((c) => c.stage === "check").at(-1)?.denied ?? [];
