@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { PERF_BUILTIN_METRIC, type PerfDirection, type PerfSettings } from "./config.ts";
 import { type CommandExit, executeCommand } from "./gate.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
-import type { CommandWrapper } from "./sandbox.ts";
+import type { CommandWrapper, SandboxSession } from "./sandbox.ts";
 
 /** 比較ごとの出力先（`perf-<n>/`）に書く、判定と回ごとの値 */
 export const PERF_RESULT_FILE = "perf.json";
@@ -367,6 +367,30 @@ export type PerfExecute = (
 function executeWith(encoding: string | null): PerfExecute {
   return (command, cwd, env, timeoutMs, logPath, sandbox) =>
     executeCommand(command, cwd, env, timeoutMs, logPath, encoding, { sandbox: sandbox ?? null });
+}
+
+/** ベースのコミットを測る worktree。workDir は、その中のプロジェクトのディレクトリ */
+export type PerfBase = { readonly worktree: string; readonly workDir: string };
+
+/**
+ * ベースのコミットを測る worktree で動かすコマンドの包み方。作業役の worktree はセッションがいつも全体を書けるようにするので、
+ * プロジェクトがサブディレクトリにあっても同じになるよう、ベースの worktree も全体を書けるようにする（docs/decisions.md「#372」）
+ */
+export function perfBaseWrapper(
+  session: SandboxSession,
+  stage: "setup" | "perf",
+  base: PerfBase,
+): CommandWrapper | null {
+  return session.wrapper(stage, base.workDir, { writable: [base.worktree] });
+}
+
+/** 性能の比較の新旧の包み方 */
+export function perfWrappers(
+  session: SandboxSession,
+  base: PerfBase,
+  workDir: string,
+): Record<PerfSide, CommandWrapper | null> {
+  return { old: perfBaseWrapper(session, "perf", base), new: session.wrapper("perf", workDir) };
 }
 
 /**

@@ -154,8 +154,11 @@ import {
   machineOf,
   measurePerf,
   PERF_RESULT_FILE,
+  type PerfBase,
   type PerfRecord,
+  perfBaseWrapper,
   perfWorkerSection,
+  perfWrappers,
 } from "./perf.ts";
 import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
 import {
@@ -1939,8 +1942,7 @@ async function runAttempts(
   const pluginDirs = pluginDirsWith(packSkills === null ? [] : [packSkills.dir], env);
   const perfSettings = context.perf ?? null;
   /** ベースのコミットを測る worktree のプロジェクトのディレクトリ。最初の比較の前に作って setup を動かす */
-  let perfBase: Promise<{ ok: true; workDir: string } | { ok: false; reason: string }> | null =
-    null;
+  let perfBase: Promise<({ ok: true } & PerfBase) | { ok: false; reason: string }> | null = null;
   const preparePerfBase = (): NonNullable<typeof perfBase> => {
     if (perfBase !== null) return perfBase;
     const baseWorktree = `${worktree}-${PERF_BASE_DIR}`;
@@ -1952,17 +1954,20 @@ async function runAttempts(
         // 片付けられなくても結末は変えない（okloom clean と git worktree prune で片付く）
       }
     });
-    const baseWorkDir = projectDir === "." ? baseWorktree : join(baseWorktree, projectDir);
+    const base: PerfBase = {
+      worktree: baseWorktree,
+      workDir: projectDir === "." ? baseWorktree : join(baseWorktree, projectDir),
+    };
     perfBase = runSetupBeforeWorker({
       commands: config.setup,
-      workDir: baseWorkDir,
+      workDir: base.workDir,
       runDir: join(runDir, PERF_BASE_DIR),
       env,
       output,
-      sandbox: sandbox.wrapper("setup", baseWorkDir, { writable: [baseWorktree] }),
+      sandbox: perfBaseWrapper(sandbox, "setup", base),
     }).then((failure) =>
       failure === null
-        ? { ok: true as const, workDir: baseWorkDir }
+        ? { ok: true as const, ...base }
         : { ok: false as const, reason: failure.reason },
     );
     return perfBase;
@@ -2473,17 +2478,14 @@ async function runAttempts(
           output.stdout(
             `${attempt} 回目：新旧の性能を測ります（新旧それぞれ暖機 1 回と ${perfSettings.runs} 回を交互に）\n`,
           );
-          const perfWrappers = {
-            old: sandbox.wrapper("perf", base.workDir),
-            new: sandbox.wrapper("perf", workDir),
-          };
+          const wrappers = perfWrappers(sandbox, base, workDir);
           const measured = await measurePerf({
             settings: perfSettings,
             dirs: { old: base.workDir, new: workDir },
             outDir: join(runDir, perfDir),
             env,
             timeoutMs: () => launchLimits(budget.status(), DEFAULT_COMMAND_TIMEOUT_MS).timeoutMs,
-            sandbox: perfWrappers,
+            sandbox: wrappers,
           });
           saveSandbox();
           if (!measured.ok) {
@@ -2534,8 +2536,7 @@ async function runAttempts(
             baseCommit,
             headCommit,
             machine: machineOf(),
-            sandbox:
-              perfWrappers.new === null ? "off" : perfWrappers.new.inside ? "inside" : "outside",
+            sandbox: wrappers.new === null ? "off" : wrappers.new.inside ? "inside" : "outside",
           };
           writeFileSync(
             join(runDir, perfDir, PERF_RESULT_FILE),

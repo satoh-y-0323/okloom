@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { perfBaseWrapper, perfWrappers } from "./perf.ts";
 import {
   broadAllowed,
+  type CommandWrapper,
   claudeHosts,
   deniedHost,
   formatSandboxSection,
@@ -277,6 +279,8 @@ function fakeSrt(onWrap: (id: string, text: string, deny: (line: string) => void
   let violations: Violation[] = [];
   const listeners = new Set<(all: Violation[]) => void>();
   const configs: Config[] = [];
+  /** 起動ごとに渡された、書き込みの許可 */
+  const filesystems: (Config["filesystem"] | undefined)[] = [];
   const add = (id: string, line: string): void => {
     violations = [...violations, { line, encodedCommand: encode(id) }].slice(-100);
     for (const listener of listeners) listener([...violations]);
@@ -289,8 +293,9 @@ function fakeSrt(onWrap: (id: string, text: string, deny: (line: string) => void
       },
       isSupportedPlatform: () => true,
       checkDependencies: () => ({ warnings: [], errors: [] }),
-      wrapWithSandbox: async (_command, _shell, _config, _signal, options) => {
+      wrapWithSandbox: async (_command, _shell, config, _signal, options) => {
         if (options?.commandId !== undefined) {
+          filesystems.push(config?.filesystem);
           const id = options.commandId;
           ids.push(id);
           onWrap(id, options.commandText ?? "", (line) => add(id, line));
@@ -313,7 +318,7 @@ function fakeSrt(onWrap: (id: string, text: string, deny: (line: string) => void
       reset: async () => {},
     },
   };
-  return { srt, configs, ids, add, listeners };
+  return { srt, configs, filesystems, ids, add, listeners };
 }
 const openFake = (srt: Srt, platform: NodeJS.Platform, settleLimitMs = 60_000) =>
   openSandbox({
@@ -409,4 +414,49 @@ test("macOS では、印の違反が届くまで待つ。届かなければ、�
   await never.wrapper("check", dir)?.wrap("check command");
   await never.close();
   assert.ok(never.record().unverified.some((text) => text.includes("届ききったか")));
+});
+
+test("性能の比較：プロジェクトがサブディレクトリにあっても、ベースの worktree の書き込みの許可は作業役の worktree と同じ（#372）", async () => {
+  const fake = fakeSrt(() => {});
+  // 一時ディレクトリはいつも書けるので、書けるかではなく、srt に渡す許可の一覧を比べる
+  const root = join(realpathSync.native(dir), "perf-wrappers");
+  const worktree = join(root, "issue-1");
+  const base = { worktree: join(root, "issue-1-perf-base") };
+  for (const project of [".", join("packages", "app")]) {
+    const workDir = join(worktree, project);
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(join(base.worktree, project), { recursive: true });
+    const session = await openSandbox({
+      mode: "enforce",
+      settings: { allow: [], deny: [], allowWrite: [], outside: [] },
+      worktreeDir: worktree,
+      projectAbs: workDir,
+      gitCommonDir: join(root, "git"),
+      packs: [],
+      env: {},
+      platform: "linux",
+      loadSrt: async () => fake.srt,
+    });
+    const perfBase = { ...base, workDir: join(base.worktree, project) };
+    const allowOf = async (wrapper: CommandWrapper | null): Promise<string[]> => {
+      const wrapped = await wrapper?.wrap("node perf.mjs");
+      wrapped?.finish();
+      return fake.filesystems.at(-1)?.allowWrite ?? [];
+    };
+    const { old, new: candidate } = perfWrappers(session, perfBase, workDir);
+    const allowed = await allowOf(candidate);
+    assert.ok(allowed.includes(worktree), allowed.join("\n"));
+    const expected = allowed.map((path) =>
+      path === worktree || path === workDir ? path.replace(worktree, base.worktree) : path,
+    );
+    for (const wrapper of [old, perfBaseWrapper(session, "setup", perfBase)]) {
+      const actual = await allowOf(wrapper);
+      assert.deepEqual(
+        expected.filter((path) => !actual.includes(path)),
+        [],
+        `${project}：ベースの側だけ書けない場所があります\n${actual.join("\n")}`,
+      );
+    }
+    await session.close();
+  }
 });

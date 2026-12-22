@@ -87,7 +87,10 @@ const toolEnv = {
 };
 
 const probeImport = `const { probe } = await import(process.env.PROBE_MODULE);\n`;
-const PERF = `import { readFileSync, writeFileSync } from "node:fs";
+/** プロジェクト（app/）の外でリポジトリの中にも書く。新旧のどちらかの worktree だけ書けなければ、測る前に落ちる */
+const PERF = `import { readFileSync, rmSync, writeFileSync } from "node:fs";
+writeFileSync("../.perf-cache", "x");
+rmSync("../.perf-cache");
 ${probeImport}probe("perf");
 const value = readFileSync("src/value.txt", "utf8").trim() === "ok" ? 1 : 100;
 writeFileSync(process.env.OKLOOM_PERF_RESULT, JSON.stringify({ steps: value }));
