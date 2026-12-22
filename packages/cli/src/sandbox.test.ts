@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { perfBaseWrapper, perfWrappers } from "./perf.ts";
@@ -191,6 +191,22 @@ test("PR の本文の節：止めた接続先と書き込みの数を書き、�
     reason: "道具がない",
   });
   assert.match(unavailable, /効かないので、いまの守り.*道具がない/);
+  // srt の例外の文に入る手元のパスは隠し、直し方のパスと URL は残す（#382）
+  const reasonOf = (reason: string) =>
+    formatSandboxSection({ ...record, status: "unavailable", reason });
+  for (const path of [
+    "/home/someone/app/node_modules/x/index.js",
+    "file:///Users/someone/app/index.js",
+    "C:\\Users\\someone\\app\\index.js",
+    "file:///C:/Users/someone/app/index.js",
+    join(homedir(), "someone", "index.js"),
+  ]) {
+    const section = reasonOf(`Cannot find package 'zod' imported from ${path}（#1）`);
+    assert.doesNotMatch(section, /someone|index\.js/, path);
+    assert.match(section, /'zod' imported from （手元のパス）（#1）/, path);
+  }
+  const kept = `${srtLoadProblem(null)} ${probeFailureReason(1, "userns")} https://example.com/a/b`;
+  assert.ok(reasonOf(kept).includes(kept));
 });
 
 test("broadAllowed：誰でも中身を置けるホストを許すと、防げていないことに残す（#348）", () => {

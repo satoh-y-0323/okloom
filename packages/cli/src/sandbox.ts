@@ -1057,13 +1057,26 @@ export function deniedHost(line: string): string | null {
 }
 
 /**
+ * 効かない理由の中の手元のパスを隠す。srt の例外の文（「…が見つからない。/home/… から」など）に入る。直し方に書く
+ * /etc と /proc のパスは残す。元の文は run.json にある（#382）
+ */
+function hidePaths(reason: string): string {
+  return reason
+    .replaceAll(homedir(), "/~")
+    .replace(
+      /(?<![\w.~:/-])(?:file:\/\/)?(?:\/?[A-Za-z]:[\\/]|\/(?!etc\/|proc\/))[^\s'"`（）]+/g,
+      "（手元のパス）",
+    );
+}
+
+/**
  * PR の本文の節。公開されるので、手元のパス（書き込みを許した場所・止めたファイルのパス）は書かず、数と接続先だけを書く
  */
 export function formatSandboxSection(record: SandboxRecord): string {
   const lines = ["### サンドボックス", ""];
   if (record.status === "unavailable") {
     lines.push(
-      `- モード ${record.mode}。この環境（${record.platform}）では効かないので、いまの守り（hook・検証ゲート・認証情報を渡さない環境）だけで動かしました: ${record.reason ?? "理由の記録なし"}`,
+      `- モード ${record.mode}。この環境（${record.platform}）では効かないので、いまの守り（hook・検証ゲート・認証情報を渡さない環境）だけで動かしました: ${hidePaths(record.reason ?? "理由の記録なし")}`,
     );
   } else {
     lines.push(`- モード ${record.mode}（${record.platform}）`);
