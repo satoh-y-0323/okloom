@@ -553,6 +553,7 @@ test("readRunRecords は、読めない実行と hook の記録の崩れた行�
       hits: [
         { path: ".okloom/config.json", source: "リダイレクト", protectedBy: "常に保護するパス" },
       ],
+      commands: [{ command: "git push", rule: "push は Okloom が行います" }],
       problems: [],
     })}\n${JSON.stringify({ decision: "allow" })}\n`,
   );
@@ -568,6 +569,9 @@ test("readRunRecords は、読めない実行と hook の記録の崩れた行�
     ["1-good"],
   );
   const [good] = loaded;
+  assert.deepEqual(good?.preToolUseHook[0]?.commands, [
+    { command: "git push", rule: "push は Okloom が行います" },
+  ]);
   assert.deepEqual(
     good?.stopHook.map((line) => line.decision),
     ["block", "pass", "observe"],
@@ -880,4 +884,21 @@ test("調査キットの結果（investigation）を読む。足す前の記録�
       false,
     );
   }
+});
+
+test("動かした Okloom の版（#349）：読み書きでき、ない記録は省略のまま、崩れていれば断る", () => {
+  const harness = {
+    okloomVersion: "0.2.0",
+    commit: "unknown",
+    dirty: false,
+    source: "unknown" as const,
+  };
+  const parsed = parseRunRecord(JSON.parse(JSON.stringify(runRecord("r", { harness }))));
+  assert.deepEqual(parsed.ok ? parsed.value.harness : parsed.reason, harness);
+  const old = parseRunRecord(runRecord("r"));
+  assert.ok(old.ok && !("harness" in old.value));
+  assert.equal(
+    parseRunRecord({ ...runRecord("r"), harness: { ...harness, source: "npm" } }).ok,
+    false,
+  );
 });

@@ -112,6 +112,7 @@ import {
   runGate,
   STAGE_LABELS,
 } from "./gate.ts";
+import { describeRunningHarness } from "./harness.ts";
 import {
   formatMissingField,
   INCIDENT_FIELDS,
@@ -173,6 +174,7 @@ import { judgeRunReadiness } from "./ready.ts";
 import {
   type AttemptRecord,
   type EnvironmentFailureRecord,
+  type HarnessRecord,
   type IncidentRecord,
   type IssueWriters,
   type LaunchedBy,
@@ -611,6 +613,12 @@ function pickIssues(
     }
   }
   return chosen;
+}
+
+/** 動かした Okloom の版（#349）。プラグインの場所はマシンのパスなので残さない */
+function harnessRecord(env: NodeJS.ProcessEnv): HarnessRecord {
+  const { okloomVersion, commit, dirty, source } = describeRunningHarness(env);
+  return { okloomVersion, commit, dirty, source };
 }
 
 /**
@@ -1147,6 +1155,7 @@ async function executeRun(
         locks: team.locks,
         by: team.by,
         launchedBy,
+        harness: harnessRecord(env),
       },
       output,
     );
@@ -1250,6 +1259,8 @@ type SharedRun = {
   readonly by: string | null;
   /** 起動した人（実行記録の launchedBy。ホスト名は公開される文に書かない） */
   readonly launchedBy: LaunchedBy;
+  /** 動かした Okloom の版（実行記録の harness。#349） */
+  readonly harness: HarnessRecord;
   /** 緊急停止の合図を区切りごとに読む（stop.ts。decisions.md「M7 #227」） */
   readonly stopGuard: StopGuard;
 };
@@ -1382,6 +1393,7 @@ async function runIssue(
     verification: null,
     retryOf: retry?.runId ?? null,
     launchedBy: shared.launchedBy,
+    harness: shared.harness,
     environmentFailure: null,
     quarantined: false,
     readiness: shared.readiness,

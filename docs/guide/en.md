@@ -463,7 +463,7 @@ If the repository's permissions or rulesets refuse to create `refs/okloom/`, Okl
 
 Okloom cannot tell whether a run on another machine is still alive, so it never removes a stopped run's marker by itself. Check the holder in the waiting message or the `okloom clean` output, and remove the marker once that run has stopped (4.3, 4.4).
 
-Run records (5.2) and the audit log (5.4) stay in each machine's clone as before. The cost and time limits (3.5) are per Issue, and one Issue runs on only one machine, so nothing is counted twice. To tell whose run it is, `launchedBy` in `run.json` and the start of each run in the audit log record who started it (the login of the person logged in to gh or glab, and the host name of the machine). The host name stays in the local records only and is never written to public places such as PR bodies, comments or the markers on origin. `okloom metrics --launched-by <login>` and `okloom audit show --launched-by <login>` narrow to the runs that person started. For the whole team, gather each member's `okloom metrics --json`.
+Run records (5.2) and the audit log (5.4) stay in each machine's clone as before. The cost and time limits (3.5) are per Issue, and one Issue runs on only one machine, so nothing is counted twice. To tell whose run it is, `launchedBy` in `run.json` and the start of each run in the audit log record who started it (the login of the person logged in to gh or glab, and the host name of the machine). The host name stays in the local records only and is never written to public places such as PR bodies, comments or the markers on origin. `okloom metrics --launched-by <login>` and `okloom audit show --launched-by <login>` narrow to the runs that person started. The team page from `okloom dashboard` shows the runs in your clone per person who started them (5.5). There is no way yet to gather the records of several machines in one place (#349). If two machines worked on the same Issue one after the other, adding up each member's numbers gives more than the real count.
 
 ### 3.10 PoC (compare a prototype per option, then choose)
 
@@ -708,7 +708,7 @@ The record of one run is under `okloom/runs/<run ID>/` in the git common directo
 
 | File | Content |
 |---|---|
-| `run.json` | Outcome, the result of each attempt, cost and time, the chosen strategy, the versions of the organization packs used, who started the run (`launchedBy`: the forge login and the host name; 3.9) |
+| `run.json` | Outcome, the result of each attempt, cost and time, the chosen strategy, the versions of the organization packs used, who started the run (`launchedBy`: the forge login and the host name; 3.9), the version of Okloom that ran (`harness`) |
 | Gate records | Output of the ① and ② commands |
 | Traces | Summaries of the worker's and evaluator's tool calls and results (secrets masked, no file contents) |
 | Hook records | Operations the hooks stopped |
@@ -742,6 +742,35 @@ okloom audit sync                        # catch up from run records and GitHub
 ```
 
 Note the last hash that `okloom audit verify` prints somewhere off the machine; later, `okloom audit verify --expect <hash>` also checks that the end of the log was not removed. Secrets and personal data are masked.
+
+### 5.5 Team page
+
+```sh
+okloom dashboard
+okloom dashboard --since 2026-12-01 --out ./page
+```
+
+Writes one HTML page for the team (`team.html`) and a JSON file with the same numbers (`team.json`). The default place is `okloom/dashboard/` under the git common directory. The page is in Japanese and opens in a browser straight from the file. It loads nothing from outside and sends nothing anywhere. It does not refresh by itself, so make it again before you look at it.
+
+| Section | Content |
+|---|---|
+| Waiting for people now | Issues handed to people, waiting for an answer, quarantined or waiting for someone to choose an option, and PRs waiting for a person to check them. Longest wait first |
+| Stuck Issues | Open Issues whose last two or more runs in a row did not work out |
+| Results in the period, cost per Issue, result of each Issue | Runs started in the last 7 days by default. The cost is an estimate Claude Code computes from list prices, not a bill |
+| Hints per person who started runs | What is stalled, the most common causes of failure, why runs were handed to people, and Issues that passed on the first attempt. Only the items that apply are shown |
+
+To see how each section is counted, open "このページの読み方" (how to read this page) at the end of the page. Times on the page are rounded, such as 4 days 2 hours. The exact values are in the JSON.
+
+**The per-person section is there to help people who are having trouble. Do not use it to evaluate people.** These numbers could be used for evaluation or monitoring, so before you use the page, tell the team that names are shown and why.
+
+- The counts are for reference. They always appear together with that person's number of runs, as in "1 of 3 runs" (3 件中 1 件). Counts and costs change with how hard the Issues are and who takes which
+- There are no rankings, scores, percentages or costs per person, and people are listed in order of login name. Anyone who can read the records can still compute them
+- Failures caused by the environment are listed separately as things to fix in the environment. They are included in the number of runs
+- "The person who started it" is whoever ran `okloom run` (the gh or glab login), not necessarily the author or assignee of the Issue. A shared account, such as one for scheduled runs, looks like one person. Runs whose login could not be read are shown as unknown
+
+The page contains login names and Issue titles, and everyone you give the file to can see them. Do not commit it to a public repository or put it in a public place. It contains no host names or local paths. The JSON does not contain titles either.
+
+Only the runs in this clone are included. Runs on other machines and PRs made by commands such as `okloom rules` are not. If GitHub or GitLab cannot be read, the page is made from what could be read and says that something may be missing.
 
 ## 6. When something goes wrong
 

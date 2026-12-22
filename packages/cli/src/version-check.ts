@@ -330,6 +330,8 @@ export function commandAccess(args: readonly string[]): Access {
     case "ready":
     case "metrics":
     case "failures":
+    // ダッシュボードは手元のファイル（HTML と JSON）を書くだけ（#349）
+    case "dashboard":
     // 監査ログは手元のファイルに足すだけで、リポジトリと GitHub は書き換えない（M7 #228）
     case "audit":
       return "read";

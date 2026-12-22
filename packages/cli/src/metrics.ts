@@ -889,7 +889,7 @@ export const METRICS_HELP = `使い方: okloom metrics [オプション]
   OKLOOM_GLAB      glab の代わりに起動するコマンド（GitLab）
 `;
 
-function parseTime(value: string | undefined, name: string): Date | null {
+export function parseTime(value: string | undefined, name: string): Date | null {
   if (value === undefined) return null;
   const time = Date.parse(value);
   if (Number.isNaN(time)) throw new Error(`--${name} が時刻として読めません: ${value}`);

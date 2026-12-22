@@ -3,6 +3,7 @@ import { auditEntry, auditSecurity } from "./audit.ts";
 import { baselineCommand } from "./baseline.ts";
 import { cleanCommand } from "./clean.ts";
 import { compareCommand } from "./compare.ts";
+import { dashboardCommand } from "./dashboard.ts";
 import { evalCommand } from "./eval.ts";
 import { failuresCommand } from "./failures.ts";
 import { impossibleCommand } from "./impossible.ts";
@@ -46,6 +47,7 @@ const HELP = `使い方: okloom <コマンド>
   resume         緊急停止を解く
   clean          終わった実行と止まった採点の worktree を片付ける
   metrics        実行記録と GitHub から指標（結末・費用・リバート率・判断までの時間）を出す
+  dashboard      チームのページ（人を待っているもの・結末・費用・人ごとの手がかり）を HTML 1 枚と JSON に書く
   eval           評価セットの事例を GitHub を使わずに解かせ、点数とコストを出す
   compare        新旧のハーネス（Okloom の 2 つのコミット）を同じ評価セットで採点して比べる（観察モード）
   failures       失敗した実行を原因ごとに分類し、多い順に代表の事例を添えて出す
@@ -133,6 +135,9 @@ export function run(
   }
   if (first === "metrics") {
     return metricsCommand(args.slice(1), output);
+  }
+  if (first === "dashboard") {
+    return dashboardCommand(args.slice(1), output);
   }
   if (first === "eval") {
     return evalCommand(args.slice(1), output);
