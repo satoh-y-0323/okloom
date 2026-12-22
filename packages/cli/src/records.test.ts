@@ -918,7 +918,11 @@ test("サンドボックスの記録し直しの印と、届かなかった送�
     reason: null,
     network: [],
     writable: [],
-    commands: [command, { ...command, rerecord: true, unrouted: 2 }],
+    commands: [
+      command,
+      { ...command, rerecord: true, unrouted: 2 },
+      { ...command, rerecord: true, unrouted: null },
+    ],
     observedHosts: [],
     unverified: [],
   };

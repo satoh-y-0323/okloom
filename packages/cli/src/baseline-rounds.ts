@@ -34,7 +34,7 @@ const ROUNDS_GRACE_MS = 120_000;
 /** setTimeout に渡せる最大 */
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
-/** 中のプロセスが書く結果。unrouted は、経路がなくて届かなかった送信の数（数えられない OS では null） */
+/** 中のプロセスが書く結果。unrouted は、経路がなくて届かなかった送信の数（数えられない・読めないときは null） */
 export type RoundsReport = {
   readonly rounds:
     | { readonly ok: true; readonly value: readonly (readonly [string, CaseOutput])[][] }
@@ -179,7 +179,8 @@ export function sandboxedRounds(options: {
       return { ok: false, reason: BROKEN };
     }
     const report = parseRoundsReport(value, request);
-    if (report.unrouted !== null) sandbox.unrouted(report.unrouted);
+    // 数えられるのは Linux の中だけ。そこで読めなかったら 0 とみなさず、確かめられなかったことを残す
+    if (wrapper.inside && process.platform === "linux") sandbox.unrouted(report.unrouted);
     return report.rounds;
   };
 }

@@ -75,8 +75,8 @@ export type SandboxCommandRecord = {
   readonly denied: readonly string[];
   /** 現在の動作の記録し直し（baseline-rounds.ts。#383）。止めた接続があれば、記録が正しいとは限らない */
   readonly rerecord?: true;
-  /** 記録し直しで、経路がなくて届かなかった送信の数（Linux だけ。unrouted.ts）。0 なら省略 */
-  readonly unrouted?: number;
+  /** 記録し直しで、経路がなくて届かなかった送信の数（Linux だけ。unrouted.ts）。0 なら省略。数を読めなければ null */
+  readonly unrouted?: number | null;
 };
 
 /** 使おうとした srt の版（docs/decisions.md「#382」） */
@@ -142,8 +142,8 @@ export type SandboxSession = {
   wrapper(stage: SandboxStage, cwd: string, extra?: WrapperExtra): CommandWrapper | null;
   /** 包まずに外で動かしたコマンドを記録する（中で動かない道具。スマホの OS ごとの E2E など） */
   outside(stage: SandboxStage, command: string, reason: string): void;
-  /** 最後に包んだ記録し直しに、経路がなくて届かなかった送信の数を足す（docs/decisions.md「#383」） */
-  unrouted(count: number): void;
+  /** 最後に包んだ記録し直しに、経路がなくて届かなかった送信の数を残す。数を読めなければ null（docs/decisions.md「#383」） */
+  unrouted(count: number | null): void;
   record(): SandboxRecord;
   /**
    * ここまでに終わったコマンドの違反の記録が届ききるのを待つ。macOS の記録は OS のログから遅れて届くので、止まると
@@ -186,11 +186,11 @@ export const SANDBOX_UNVERIFIED = [
 
 /** macOS だけの、防げていないこと。サーバーを起動する check・E2E を中で動かすために許す（docs/decisions.md「#372」「#383」） */
 export const SANDBOX_UNVERIFIED_MACOS =
-  "macOS では、中のコマンドが、このマシンの localhost で動いているほかのサービス（開発用のデータベースなど）に接続できる。中で待ち受けたポートには外からも接続できる（Linux は段ごとに別の localhost なので届かない）。プロキシを使わない外への接続は、止まるが、ふつうの動きと見分けられる記録が残らないことがある。現在の動作の記録し直しでは、その失敗の動きが正解として残りうる";
+  "macOS では、中のコマンドが、このマシンの localhost で動いているほかのサービス（開発用のデータベースなど）に接続できる。中で待ち受けたポートには外からも接続できる（Linux は段ごとに別の localhost なので届かない）。プロキシを使わない外への接続は、止めても見分けられないことがある。現在の動作の記録し直しで見分けられなければ、その失敗の動きが正解として残る（サンドボックスの外の CI や手元で okloom baseline を動かしていれば、食い違いで落ちる）";
 
 /** Linux だけの、防げていないこと。段ごとに別の localhost があるため */
 export const SANDBOX_UNVERIFIED_LINUX =
-  "Linux では、中のコマンドが、このマシンの localhost で動いているサービスに接続しようとして失敗しても、つながらないふつうの失敗と見分けられず、止めた操作に残らない。現在の動作の記録し直しでも、その失敗の動きが正解として残りうる（docs/decisions.md「#383」）";
+  "Linux では、中のコマンドが、このマシンの localhost で動いているサービスに接続しようとして失敗しても、つながらないふつうの失敗と見分けられず、止めた操作に残らない。現在の動作の記録し直しでも、その失敗の動きが正解として残りうる（サンドボックスの外の CI や手元で okloom baseline を動かしていれば、食い違いで落ちる。docs/decisions.md「#383」）";
 
 /** settle が印を待ちきれなかったとき */
 const SANDBOX_UNSETTLED =
@@ -767,7 +767,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     /** 止めた操作（接続・書き込み・そのほかの順）。それぞれ DENIED_LIMIT 件まで */
     denied: readonly [Set<string>, Set<string>, Set<string>];
     rerecord?: boolean;
-    unrouted?: number;
+    unrouted?: number | null;
   };
   const entries: Entry[] = [];
 
@@ -985,7 +985,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     },
     unrouted(count) {
       const entry = entries.findLast((e) => e.rerecord === true);
-      if (entry !== undefined) entry.unrouted = (entry.unrouted ?? 0) + count;
+      if (entry !== undefined) entry.unrouted = count;
     },
     record() {
       return {
@@ -1006,7 +1006,9 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           reason: entry.reason,
           denied: deniedOf(entry),
           ...(entry.rerecord === true ? { rerecord: true as const } : {}),
-          ...((entry.unrouted ?? 0) > 0 ? { unrouted: entry.unrouted } : {}),
+          ...(entry.unrouted === undefined || entry.unrouted === 0
+            ? {}
+            : { unrouted: entry.unrouted }),
         })),
         observedHosts: [...state.observedHosts].sort(),
         unverified: [
@@ -1081,6 +1083,11 @@ function blockedRerecordItems(record: SandboxRecord): string[] {
       : [
           `現在の動作の記録し直しの間に、プロキシを使わない接続が外に届きませんでした（送信 ${unrouted} 件。接続先は分かりません）。${why}（プロキシの環境変数を見ない接続は、許しても届きません）`,
         ]),
+    ...(rerecords.some((c) => c.unrouted === null)
+      ? [
+          "現在の動作の記録し直しの間に止めた接続があったかを確かめられませんでした（カーネルの数を読めない）。つながらないときの動きを正解として記録していないか、記録の差分を確かめてください",
+        ]
+      : []),
   ];
 }
 

@@ -638,6 +638,13 @@ test("記録し直しの間に止めた接続は、規則 sandbox_unverified で
   // 後のコマンドがあっても、数は記録し直しに足す
   session.unrouted(2);
   const unrouted = session.record();
+  // 数を読めなければ、0 とみなさずに人に回す
+  session.unrouted(null);
+  const unreadable = sandboxUnverifiedItems(session.record());
+  assert.equal(unreadable.length, 1);
+  assert.match(unreadable[0] ?? "", /確かめられませんでした/);
+  session.unrouted(0);
+  assert.deepEqual(sandboxUnverifiedItems(session.record()), []);
   await session.close();
   assert.deepEqual(
     unrouted.commands.map((c) => c.unrouted),
@@ -668,4 +675,49 @@ test("記録し直しの間に止めた接続は、規則 sandbox_unverified で
   const section = formatSandboxSection(quiet);
   assert.match(section, /現在の動作の記録し直しの間に止めた接続先：なし。止めた書き込み 1 件/);
   assert.doesNotMatch(section, /\/Users\/x/);
+});
+
+test("macOS の本物の記録から、接続先が読めた接続だけを人に回す。ふつうの動きと同じ記録では回さない（#383）", () => {
+  // srt 0.0.83 の macOS で、サンドボックスの中のコマンドごとに残った記録（2026-12-23）
+  const noise = [
+    "node(1) deny(1) sysctl-read kern.iossupportversion",
+    "node(1) deny(1) mach-lookup com.apple.SystemConfiguration.DNSConfiguration",
+    "node(1) deny(1) system-info net.link.addr",
+  ];
+  const cases: readonly (readonly [string, readonly string[], string | null])[] = [
+    [
+      "プロキシ",
+      [
+        "deny network-outbound example.com:443 (Okloom のサンドボックスで許していない接続先)",
+        ...noise,
+      ],
+      "example.com:443",
+    ],
+    ["IPv6 の直接の接続", ["node(1) deny(1) network-outbound remote:*:80"], "remote:*:80"],
+    ["自分のサーバー", [...noise, "node(1) deny(1) network-outbound"], null],
+    ["名前の解決だけ（見分けられない）", noise, null],
+    ["IPv4 の直接の接続（見分けられない）", [], null],
+  ];
+  for (const [label, denied, host] of cases) {
+    const items = sandboxUnverifiedItems({
+      mode: "enforce",
+      status: "active",
+      platform: "darwin",
+      reason: null,
+      srt: { version: SRT_VERSION, required: SRT_VERSION },
+      network: [],
+      writable: [],
+      commands: [
+        { stage: "check", command: "x", status: "sandboxed", reason: null, denied, rerecord: true },
+      ],
+      observedHosts: [],
+      unverified: [],
+    });
+    assert.equal(items.length, host === null ? 0 : 1, label);
+    if (host !== null) {
+      assert.ok(items[0]?.includes(host), label);
+      // 版の問題の文と区別できる
+      assert.match(items[0] ?? "", /^現在の動作の記録し直しの間に/);
+    }
+  }
 });

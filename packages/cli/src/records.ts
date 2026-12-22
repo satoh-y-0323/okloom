@@ -1183,7 +1183,9 @@ function sandboxOf(value: unknown, path: string): SandboxRecord {
         reason: nullableStringAt(c, "reason", cp),
         denied: stringsAt(c, "denied", cp),
         ...(c.rerecord === true ? { rerecord: true as const } : {}),
-        ...(c.unrouted === undefined ? {} : { unrouted: numberAt(c, "unrouted", cp) }),
+        ...(c.unrouted === undefined
+          ? {}
+          : { unrouted: c.unrouted === null ? null : numberAt(c, "unrouted", cp) }),
       };
     }),
     observedHosts: stringsAt(o, "observedHosts", path),

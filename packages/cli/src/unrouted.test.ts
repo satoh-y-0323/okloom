@@ -13,11 +13,11 @@ UdpLite: 0 9
 test("/proc/net/snmp と snmp6 から、経路がなくて届かなかった送信の数を読む", () => {
   assert.equal(snmpValue(SNMP, "Ip", "OutNoRoutes"), 4);
   assert.equal(snmpValue(SNMP, "Udp", "NoPorts"), 2);
-  assert.equal(snmpValue(SNMP, "Udp", "ない項目"), 0);
-  assert.equal(snmpValue("", "Ip", "OutNoRoutes"), 0);
+  assert.equal(snmpValue(SNMP, "Udp", "ない項目"), null);
+  assert.equal(snmpValue("", "Ip", "OutNoRoutes"), null);
   const snmp6 = "Ip6InReceives                   \t8\nIp6OutNoRoutes                  \t5\n";
   assert.equal(snmp6Value(snmp6, "Ip6OutNoRoutes"), 5);
-  assert.equal(snmp6Value(snmp6, "Udp6NoPorts"), 0);
+  assert.equal(snmp6Value(snmp6, "Udp6NoPorts"), null);
 });
 
 test("サンドボックスの外では数えない", () => {
