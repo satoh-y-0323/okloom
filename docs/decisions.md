@@ -2449,14 +2449,14 @@ srt は使う人が自分で入れるので、入っている版は環境で決�
 | Codeberg・Bitbucket の公開 / 存在しないリポジトリ | 認証なしの GET は 200（git の形）/ 401。API は試していない |
 | ログイン画面の HTML を 200 で返すサーバー | git の匿名の `ls-remote` は終了コード 0 で、読めたことになる。GET の Content-Type で見分ける |
 | `pushInsteadOf` のある git の設定 | `git ls-remote --get-url` は元の URL、`git remote get-url --push` は書き換えた先。後者で確かめる |
-| 返事のないサーバー・終わらない資格情報の補助 | git だけを止めると待ちが終わらない。子孫ごと止めれば終わり、プロセスも残らない（Windows と WSL。テストにした） |
+| 返事のないサーバー・終わらない資格情報の補助 | git だけを止めると待ちが終わらない。子孫ごと止めれば終わり、プロセスも残らない（Windows と WSL。テストにした。macOS は、2026-12-23 に親の Claude が Mac で全体のテストを動かし、このテストも通った） |
 | 変更の前の PreToolUse hook | `git config okloom.*`・`url.*`・`credential.*`（`--global` も）・`git remote set-url`・`~/.gitconfig` への追記を通した。`.git/config` への直接の書き込みは止めていた |
 | worktree で動かした `git config` | 元の clone の設定が変わる |
 | clone の設定に書いた `url.*` と、別の bare リポジトリ | bare からの push 先は変わらない。利用者全体の設定に書くと変わる |
 | 本物の GitHub・GitLab（gitlab.com）の非公開のリポジトリへの `okloom dashboard send`（2026-12-23。Windows。HTTPS。リポジトリの持ち主で、架空の行 1 件ずつ） | どちらも、API で private と判定して `--approve` だけで送れた。2 回目は「送るものはありません」で、参照のコミットは変わらない。読み直した行は `--dry-run` で見た行と同じ。ブランチとタグは変わらない |
 | 送った参照の削除（同じ試し） | `--force-with-lease` で、送ったコミットを指しているときだけ消せた。参照は残らないが、消した直後は、権限があればコミットの ID で取れる（GitHub・GitLab とも） |
 
-確かめていないこと：internal の実物、GitHub Enterprise、自前の GitLab、Codeberg と Bitbucket の非公開、macOS での止め方、会社のプロキシ（Node の fetch は既定では使わないので「わからない」になり、人の確認が要る）、パスフレーズ付きの ssh の鍵、持ち主でない役割での push、サーバーの整理の後に古いコミットが消えるか、本物の GitHub・GitLab への `okloom run` の終わりの自動の送信（送る処理は `okloom dashboard send` と同じ）、ssh での送信。送った後にリポジトリが公開に変えられたら、それまでの行は見えてしまう（次からは送らない）。
+確かめていないこと：internal の実物、GitHub Enterprise、自前の GitLab、Codeberg と Bitbucket の非公開、会社のプロキシ（Node の fetch は既定では使わないので「わからない」になり、人の確認が要る）、パスフレーズ付きの ssh の鍵、持ち主でない役割での push、サーバーの整理の後に古いコミットが消えるか、本物の GitHub・GitLab への `okloom run` の終わりの自動の送信（送る処理は `okloom dashboard send` と同じ）、ssh での送信。送った後にリポジトリが公開に変えられたら、それまでの行は見えてしまう（次からは送らない）。
 
 ## 未決（次に決めること）
 
