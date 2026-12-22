@@ -330,8 +330,6 @@ export function commandAccess(args: readonly string[]): Access {
     case "ready":
     case "metrics":
     case "failures":
-    // ダッシュボードは手元のファイル（HTML と JSON）を書くだけ（#349）
-    case "dashboard":
     // 監査ログは手元のファイルに足すだけで、リポジトリと GitHub は書き換えない（M7 #228）
     case "audit":
       return "read";
@@ -340,6 +338,9 @@ export function commandAccess(args: readonly string[]): Access {
       return "read";
     case "resume":
       return "write";
+    // ページは手元のファイル（HTML と JSON）を書くだけ。send は組織のダッシュボードのリポジトリに push する（#349）
+    case "dashboard":
+      return rest[0] === "send" && !has("--dry-run") ? "write" : "read";
     case "rules":
       return rest[0] === "check" || !has("--run") ? "read" : "write";
     // 組織パックは、写す（add・update）ときだけ作業ツリーを書き換える（M7 #236）

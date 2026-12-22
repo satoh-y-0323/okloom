@@ -67,6 +67,8 @@ export type GitLabOptions = {
   /** プロジェクトのパス（`group/sub/project`）。なければ GitLabError */
   readonly project?: string | undefined;
   readonly env?: NodeJS.ProcessEnv;
+  /** glab 1 回の時間の上限（ミリ秒）。省略時は GLAB_TIMEOUT_MS */
+  readonly timeoutMs?: number;
 };
 
 /** head のコミットのパイプラインを表すチェックの名前（必須チェックとワークフローの実行も同じ名前で数える） */
@@ -391,7 +393,7 @@ export class GitLab implements Forge, ForgeCi {
       env,
       encoding: "utf8",
       input,
-      timeout: GLAB_TIMEOUT_MS,
+      timeout: this.#options.timeoutMs ?? GLAB_TIMEOUT_MS,
       windowsHide: true,
       maxBuffer: 64 * 1024 * 1024,
     });
@@ -404,6 +406,17 @@ export class GitLab implements Forge, ForgeCi {
       );
     }
     return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+  }
+
+  /**
+   * プロジェクトの公開の範囲（読むだけ）。組織のダッシュボードの行を送ってよい先かを確かめる（decisions.md「#349」）。
+   * 応答に visibility がなければ null
+   */
+  repositoryVisibility(): "public" | "internal" | "private" | null {
+    const { visibility } = this.#object("GET", this.#projectApi());
+    return visibility === "public" || visibility === "internal" || visibility === "private"
+      ? visibility
+      : null;
   }
 
   /** `glab api` を呼んで JSON を返す。本文があれば JSON にして標準入力で渡す */

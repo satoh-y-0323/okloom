@@ -26,6 +26,7 @@ Okloom の無人の作業（`okloom run`・`okloom retry`・自動マージ）�
   - Issue から `okloom:in-progress` を外し、止めたこと・実行 ID・ブランチをコメントします（取り込む前に戻すので、再開した後の `okloom run` がベースの最新から取り込み直します。隔離の回数には数えません）
   - 実行記録（git の共通ディレクトリの下の `okloom/runs/<実行 ID>/run.json`）の status は `stopped`、`stop` に止まった区切り・見つけた時刻・合図（出どころ・止めた人・時刻・理由・停止の Issue）を残します。合図の出どころ（`source`）は、置き場所の合図なら置き場所の種類（`github`・`gitlab`）、`okloom/STOP` なら `local` です（`docs/decisions.md`「M7 #267」）。監査ログの停止と再開の行も同じ値（`scope`）を残し、`okloom audit show` は「緊急停止（GitLab）」のように名前で出します
 - **自動マージの途中で止まった実行**：マージしません。PR は開いたまま `okloom:needs-review` を付け、止めたことをコメントします。再開しても、Okloom はこの PR を自動ではマージしません。人が中身を確かめてマージするか閉じてください。実行記録は status が `pr_created` のまま、`merge.status` が `stopped`、`stop` に止めたことを残します
+- **組織のダッシュボードへの送信**：止めている間は、`okloom run`・`okloom retry` の終わりに実行の要約の行を自動で送りません（途中で止まった実行の行も）。push の直前に合図を読み、送らなかったことを 1 行で知らせます。再開した後の実行の終わりに、まとめて送ります
 
 ## すぐ止めたいとき
 
@@ -47,4 +48,4 @@ okloom resume
 
 ## 対象外
 
-人が手で起動するコマンド（`okloom eval`・`okloom compare`・`okloom security`・`okloom init` など）は、合図を見ません。止めたいときは、そのプロセスを止めてください。
+人が手で起動するコマンド（`okloom eval`・`okloom compare`・`okloom security`・`okloom init`・`okloom dashboard send` など）は、合図を見ません。止めたいときは、そのプロセスを止めてください。

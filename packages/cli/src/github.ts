@@ -54,6 +54,8 @@ export type GitHubOptions = {
    * 修正（security-fix.ts）が、アドバイザリーの一時的な非公開フォークの中にだけ PR を作るのに使う（decisions.md「M6 #218」）
    */
   readonly allowPullRequestCreate?: boolean;
+  /** gh 1 回の時間の上限（ミリ秒）。省略時は GH_TIMEOUT_MS */
+  readonly timeoutMs?: number;
 };
 
 /** gh pr create か（readOnly で allowPullRequestCreate のときに許す、ただ 1 つの書き込み） */
@@ -176,7 +178,7 @@ export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
       env,
       encoding: "utf8",
       input: input ?? "",
-      timeout: GH_TIMEOUT_MS,
+      timeout: this.#options.timeoutMs ?? GH_TIMEOUT_MS,
       windowsHide: true,
       maxBuffer: 64 * 1024 * 1024,
     });
@@ -354,6 +356,26 @@ export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
       defaultBranch: default_branch,
       private: raw.private === true,
     };
+  }
+
+  /**
+   * リポジトリの公開の範囲（`gh api repos/<OWNER/REPO> --hostname <ホスト>`。読むだけ）。組織のダッシュボードの行を
+   * 送ってよい先かを確かめる（decisions.md「#349」）。応答に visibility がなければ、private が false のときだけ
+   * public とし、ほかは null（internal と見分けられない）
+   */
+  repositoryVisibility(host: string, fullName: string): "public" | "internal" | "private" | null {
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(fullName)) {
+      throw new GitHubError(`リポジトリの名前が OWNER/REPO の形ではありません: ${fullName}`);
+    }
+    const raw = this.#jsonOf(
+      this.#gh(["api", `repos/${fullName}`, "--hostname", host], undefined, false),
+      "gh api repos",
+    ) as Record<string, unknown>;
+    const { visibility } = raw;
+    if (visibility === "public" || visibility === "internal" || visibility === "private") {
+      return visibility;
+    }
+    return raw.private === false ? "public" : null;
   }
 
   /** gh でログインしている人のログイン名（`gh api user --jq .login`） */

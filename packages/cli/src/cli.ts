@@ -4,6 +4,7 @@ import { baselineCommand } from "./baseline.ts";
 import { cleanCommand } from "./clean.ts";
 import { compareCommand } from "./compare.ts";
 import { dashboardCommand } from "./dashboard.ts";
+import { dashboardSendCommand } from "./dashboard-send.ts";
 import { evalCommand } from "./eval.ts";
 import { failuresCommand } from "./failures.ts";
 import { impossibleCommand } from "./impossible.ts";
@@ -135,6 +136,9 @@ export function run(
   }
   if (first === "metrics") {
     return metricsCommand(args.slice(1), output);
+  }
+  if (first === "dashboard" && args[1] === "send") {
+    return dashboardSendCommand(args.slice(2), output);
   }
   if (first === "dashboard") {
     return dashboardCommand(args.slice(1), output);

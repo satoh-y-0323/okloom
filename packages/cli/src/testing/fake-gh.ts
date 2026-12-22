@@ -272,6 +272,8 @@ export type FakeGhState = {
     clone_url: string;
     default_branch: string;
     private: boolean;
+    /** 公開の範囲（組織のダッシュボードの送り先の確かめ。#349） */
+    visibility?: "public" | "internal" | "private";
   }>;
   /**
    * Dependabot alerts（本物の REST API の形。number・state・dependency・security_advisory・security_vulnerability・
@@ -612,7 +614,8 @@ function handleApi(state: FakeGhState, args: readonly string[]): void {
   }
   const repository = /^repos\/([^/]+\/[^/]+)$/.exec(endpoint ?? "");
   if (repository !== null) {
-    if (rest.length > 0) fail(`対応していない gh api です: ${args.join(" ")}`);
+    const forHost = rest.length === 2 && rest[0] === "--hostname";
+    if (rest.length > 0 && !forHost) fail(`対応していない gh api です: ${args.join(" ")}`);
     const found = (state.repositories ?? []).find((r) => r.full_name === repository[1]);
     if (found === undefined) {
       process.stdout.write(`{"message":"Not Found","status":"404"}`);

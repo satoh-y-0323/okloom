@@ -257,7 +257,7 @@ function gateCause(gate: NonNullable<AttemptRecord["gate"]>, command: string | n
 }
 
 /**
- * 試行 1 回の不合格の原因。合格した試行は null。
+ * 試行 1 回の不合格の原因。合格した試行と、緊急停止で途中までになった試行は null。
  * 上限に達して止まった試行（作業役が渡した上限で止まった・ゲートや評価役を起動しなかった）は budget にする
  */
 export function attemptCause(
@@ -307,6 +307,8 @@ export function attemptCause(
       if (staging !== null && staging.outcome !== "passed") {
         return at(cause(`staging.${staging.outcome}`, attempt.feedback ?? staging.outcome));
       }
+      // 緊急停止で次の段を起動しなかった試行は、人が止めたもので不合格ではない（M7 #227）
+      if (isLast && exceeded === null && run.status === "stopped") return null;
       // ゲートか評価役の前に上限に達して止めた
       return at(
         cause(
