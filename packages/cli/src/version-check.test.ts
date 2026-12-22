@@ -365,6 +365,8 @@ test("操作を、書き換える操作と読むだけの操作に分ける", ()
     ["incident-cases", "--run"],
     ["security", "GHSA-2222-3333-4444", "--run"],
     ["resume"],
+    ["dashboard", "send"],
+    ["dashboard", "send", "--approve"],
     ["something-new"],
   ];
   const read = [
@@ -377,6 +379,8 @@ test("操作を、書き換える操作と読むだけの操作に分ける", ()
     ["baseline"],
     ["ready"],
     ["metrics", "--json"],
+    ["dashboard"],
+    ["dashboard", "send", "--dry-run"],
     ["failures"],
     ["clean", "--dry-run"],
     ["init", "--dry-run"],

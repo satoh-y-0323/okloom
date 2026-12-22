@@ -65,6 +65,7 @@ import {
   CONFIG_FILE,
   ConfigError,
   configPathInRepo,
+  type DashboardSettings,
   e2eTestsJudged,
   type IncidentSettings,
   isBaselineCommand,
@@ -76,6 +77,7 @@ import {
   readResolvedConfigAtRef,
   SCAFFOLD_ENV,
 } from "./config.ts";
+import { sendRowsAfterRun } from "./dashboard-send.ts";
 import {
   DEFAULT_EVALUATOR_TIMEOUT_MS,
   EVALUATOR_TRACE_FILE,
@@ -232,10 +234,12 @@ import {
   formatStoppedIssueComment,
   formatStopReason,
   formatStopSignal,
+  readStop,
   STOP_EXIT_CODE,
   type StopCheckpoint,
   type StopGuard,
   type StopRecord,
+  type StopSignal,
   stopFileOf,
 } from "./stop.ts";
 import {
@@ -993,8 +997,9 @@ async function execute(
   env: NodeJS.ProcessEnv,
   cwd: string,
 ): Promise<number> {
+  const ended: { rows?: RowSource } = {};
   try {
-    return await executeRun(options, output, env, cwd);
+    return await executeRun(options, output, env, cwd, ended);
   } finally {
     let repoRoot: string | null = null;
     try {
@@ -1004,15 +1009,27 @@ async function execute(
     }
     if (repoRoot !== null) {
       syncAuditAfterRun({ repoRoot, env, repo: options.repo, output, local: options.local });
+      // 組織のダッシュボードの行を送る（decisions.md「#349」）。始めに読んだベースのコミットの設定を使う
+      if (ended.rows !== undefined) {
+        await sendRowsAfterRun({ repoRoot, env, output, ...ended.rows });
+      }
     }
   }
 }
+
+/** 組織のダッシュボードに送る行の、プロジェクトと送り先の設定と、緊急停止の合図の読み方 */
+type RowSource = {
+  readonly projectDir: string;
+  readonly settings: DashboardSettings | null;
+  readonly stopSignals: () => readonly StopSignal[];
+};
 
 async function executeRun(
   options: RunOptions,
   output: Output,
   env: NodeJS.ProcessEnv,
   cwd: string,
+  ended: { rows?: RowSource },
 ): Promise<number> {
   let timing: MergeTiming;
   try {
@@ -1079,7 +1096,15 @@ async function executeRun(
     );
   }
   // 緊急停止の合図があれば、Issue を取り込まずに終わる（decisions.md「M7 #227」）
-  const stopGuard = createStopGuard(stopFileOf(repoRoot), forge, output);
+  const stopFile = stopFileOf(repoRoot);
+  const stopGuard = createStopGuard(stopFile, forge, output);
+  if (!options.local) {
+    ended.rows = {
+      projectDir,
+      settings: config.dashboard,
+      stopSignals: () => readStop(stopFile, forge).signals,
+    };
+  }
   const stopped = stopGuard("pick");
   if (stopped !== null) {
     output.stderr(

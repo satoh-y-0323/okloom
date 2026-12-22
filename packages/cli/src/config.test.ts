@@ -95,6 +95,7 @@ test("最小の設定に既定値を埋める", () => {
       links: true,
     },
     prune: { repeat: 3, maxCostUsd: 50, maxCandidates: 5, candidates: [] },
+    dashboard: null,
   });
 });
 
@@ -227,6 +228,51 @@ test("効かない指示を削る比較（prune）を読む。回数は 3 以上
   assert.match(problems, /prune\.maxCandidates/);
   assert.match(problems, /prune\.candidates/);
   assert.match(problems, /prune\.extra/);
+});
+
+test("組織のダッシュボードの送り先（dashboard）を読む。認証情報の入った URL・コマンドを動かす URL・知らない項目は示す（#349）", () => {
+  const url = "https://github.com/acme/okloom-records.git";
+  const read = (dashboard: unknown) => {
+    const result = validateConfig({ ...minimal, dashboard });
+    assert.ok(result.ok, JSON.stringify(dashboard));
+    return result.config.dashboard;
+  };
+  assert.deepEqual(read({ repository: url }), {
+    repository: url,
+    forge: null,
+    confirmedPrivate: null,
+  });
+  assert.deepEqual(read({ repository: url, forge: "gitlab", confirmedPrivate: url }), {
+    repository: url,
+    forge: "gitlab",
+    confirmedPrivate: url,
+  });
+  for (const repository of [
+    "git@git.example.test:team/records.git",
+    "ssh://git@git.example.test:2222/team/records.git",
+    "file:///srv/git/records.git",
+  ]) {
+    assert.equal(read({ repository })?.repository, repository);
+  }
+  for (const repository of [
+    "https://user:token@git.example.test/a.git",
+    "https://token@git.example.test/a.git",
+    "http://git.example.test/a.git",
+    "ext::sh -c x",
+    "ext::sh",
+    "--upload-pack=x",
+    "../records.git",
+    "",
+  ]) {
+    assert.match(problemsOf({ ...minimal, dashboard: { repository } }), /dashboard\.repository/);
+  }
+  assert.match(problemsOf({ ...minimal, dashboard: {} }), /dashboard\.repository/);
+  assert.match(problemsOf({ ...minimal, dashboard: "x" }), /dashboard: オブジェクト/);
+  assert.match(problemsOf({ ...minimal, dashboard: { repository: url, a: 1 } }), /dashboard\.a/);
+  assert.match(
+    problemsOf({ ...minimal, dashboard: { repository: url, forge: "x" } }),
+    /dashboard\.forge/,
+  );
 });
 
 test("modes の不正な値と知らない項目は示す", () => {
