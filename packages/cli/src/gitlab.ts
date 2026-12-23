@@ -91,6 +91,8 @@ export function isGitLabUsername(name: string): boolean {
 const SCRIPT_EXTENSIONS = /\.(?:[cm]?js|[cm]?ts)$/i;
 const GLAB_TIMEOUT_MS = 120_000;
 const PER_PAGE = 100;
+/** コミットごとに MR を読む回数の上限（1 件 3 秒ほどなので、長くて 5 分） */
+export const MAX_COMMIT_READS = 100;
 /** 開いている Issue を読む上限（GitHub と同じ 200 件） */
 const ISSUE_PAGES = 2;
 /** 開いている MR を読む上限（GitHub と同じ 1000 件） */
@@ -503,6 +505,51 @@ export class GitLab implements Forge, ForgeCi {
       throw new GitLabError("GitLab のプロジェクトに web_url がありません");
     }
     return url;
+  }
+
+  /**
+   * コミットごとの、branch にマージされた MR の番号。マージのコミット・squash のコミット・head は MR の一覧でまとめて引き、
+   * 残り（早送りで入った途中のコミットなど）だけをコミットごとに読む（本物の gitlab.com で 1 件に 3 秒ほどかかる）。
+   * コミットごとに読むのは MAX_COMMIT_READS 回までで、それより古い残りは結果に入れない
+   */
+  pullRequestsOfCommits(branch: string, commits: readonly string[]): Map<string, number | null> {
+    const listed = new Map<string, number>();
+    if (commits.length > 0) {
+      const { items } = this.#pages(
+        `${this.#projectApi()}/merge_requests?state=merged&target_branch=${encodeURIComponent(branch)}&order_by=updated_at`,
+        Math.min(10, Math.ceil(commits.length / PER_PAGE) + 1),
+      );
+      for (const mr of items) {
+        if (!isObject(mr) || !Number.isInteger(mr.iid)) continue;
+        for (const sha of [mr.merge_commit_sha, mr.squash_commit_sha, mr.sha]) {
+          if (typeof sha === "string") listed.set(sha, mr.iid as number);
+        }
+      }
+    }
+    let reads = 0;
+    return new Map(
+      commits.flatMap((commit) => {
+        const known = listed.get(commit);
+        if (known !== undefined) return [[commit, known] as const];
+        if (!/^[0-9a-f]{40,64}$/.test(commit)) {
+          throw new GitLabError("コミットの ID の形が違います");
+        }
+        if (reads >= MAX_COMMIT_READS) return [];
+        reads += 1;
+        const { items } = this.#pages(
+          `${this.#projectApi()}/repository/commits/${commit}/merge_requests`,
+          1,
+        );
+        const merged = items.find(
+          (mr) =>
+            isObject(mr) &&
+            mr.state === "merged" &&
+            mr.target_branch === branch &&
+            Number.isInteger(mr.iid),
+        ) as { readonly iid: number } | undefined;
+        return [[commit, merged?.iid ?? null] as const];
+      }),
+    );
   }
 
   defaultBranch(): string {

@@ -20,7 +20,7 @@ import {
 } from "./dashboard.ts";
 import { ISSUE_OUTCOMES, type IssueOutcome } from "./metrics.ts";
 
-class Markup {
+export class Markup {
   readonly text: string;
   constructor(text: string) {
     this.text = text;
@@ -43,13 +43,14 @@ function render(part: Part): string {
   return part.map((p) => p.text).join("");
 }
 
-function html(strings: TemplateStringsArray, ...parts: readonly Part[]): Markup {
+export function html(strings: TemplateStringsArray, ...parts: readonly Part[]): Markup {
   return new Markup(strings.reduce((out, text, i) => out + render(parts[i - 1] as Part) + text));
 }
 
-const NONE = html``;
+export const NONE = html``;
 
-const usd = (value: number | null): string => (value === null ? "-" : `$${value.toFixed(2)}`);
+export const usd = (value: number | null): string =>
+  value === null ? "-" : `$${value.toFixed(2)}`;
 
 const two = (n: number): string => String(n).padStart(2, "0");
 
@@ -61,12 +62,12 @@ function shortDay(iso: string, generatedAt: string): string {
   return year === new Date(generatedAt).getFullYear() ? day : `${year}年${day}`;
 }
 /** 作った機械の時間帯で `2026年12月22日 14:05` */
-function longTime(iso: string): string {
+export function longTime(iso: string): string {
   const d = new Date(iso);
   return `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${two(d.getHours())}:${two(d.getMinutes())}`;
 }
 /** 時間帯も付ける。夏時間のある場所では日によって変わるので、時刻ごとに書く */
-function zonedTime(iso: string): string {
+export function zonedTime(iso: string): string {
   const offset = -new Date(iso).getTimezoneOffset();
   const abs = Math.abs(offset);
   return `${longTime(iso)}（UTC${offset < 0 ? "-" : "+"}${two(Math.floor(abs / 60))}:${two(abs % 60)}）`;
@@ -99,7 +100,7 @@ const title = (ref: ItemRef): Markup =>
 
 type Tone = "done" | "soft" | "wait" | "bad" | "idle";
 /** 結末の色と短い名前。色だけで見分けさせず、必ず名前と一緒に出す */
-const OUTCOMES: Readonly<Record<IssueOutcome, { tone: Tone; label: string }>> = {
+export const OUTCOMES: Readonly<Record<IssueOutcome, { tone: Tone; label: string }>> = {
   auto_merged: { tone: "done", label: "自動マージ" },
   human_merged: { tone: "soft", label: "人が承認してマージ" },
   escalated: { tone: "wait", label: "人に回した" },
@@ -109,11 +110,11 @@ const OUTCOMES: Readonly<Record<IssueOutcome, { tone: Tone; label: string }>> = 
   stopped: { tone: "idle", label: "緊急停止で止めた" },
   unknown: { tone: "idle", label: "PR の経過を読めない" },
 };
-const mark = (outcome: IssueOutcome): Markup =>
+export const mark = (outcome: IssueOutcome): Markup =>
   html`<span class="mark ${OUTCOMES[outcome].tone}">${OUTCOMES[outcome].label}</span>`;
 
 /** `検証ゲート ②：E2E が落ちた` の前半（どの段か）を小さく分ける */
-function cause(label: string): Markup {
+export function cause(label: string): Markup {
   const at = label.indexOf("：");
   return at < 0
     ? html`<span>${label}</span>`
@@ -372,22 +373,29 @@ details dt{font-weight:600}details dd{color:var(--ink2);max-inline-size:50rem}
 @media print{body{background:none}.card{box-shadow:none;border:1px solid var(--line);break-inside:avoid}}
 `;
 
-export function formatTeamPage(d: TeamDashboard): string {
-  const since = d.period.since === null ? "はじめ" : shortDay(d.period.since, d.generatedAt);
-  const days = `${since} 〜 ${shortDay(d.period.until ?? d.generatedAt, d.generatedAt)}の実行`;
-  const page = html`<!doctype html>
+/** 中身を、ページ 1 枚の HTML にする。style は、共通の見た目に足す CSS */
+export function pageOf(title: string, body: Markup, style = ""): string {
+  return html`<!doctype html>
 <html lang="ja"><head><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><meta name="referrer" content="no-referrer">
-<title>Okloom チームのページ</title><style>${new Markup(STYLE)}</style></head><body><main>
-<header class="top"><div><p class="brand">Okloom</p><h1>チームのページ</h1></div>
+<title>${title}</title><style>${new Markup(STYLE + style)}</style></head><body><main>
+${body}
+</main></body></html>
+`.text;
+}
+
+export function formatTeamPage(d: TeamDashboard): string {
+  const since = d.period.since === null ? "はじめ" : shortDay(d.period.since, d.generatedAt);
+  const days = `${since} 〜 ${shortDay(d.period.until ?? d.generatedAt, d.generatedAt)}の実行`;
+  return pageOf(
+    "Okloom チームのページ",
+    html`<header class="top"><div><p class="brand">Okloom</p><h1>チームのページ</h1></div>
 <div class="asof"><b>${longTime(d.generatedAt)} 時点</b><p class="sub">${days}・${sourceName(d)}${
-    d.skippedRuns === 0 ? "" : `（読めない記録 ${d.skippedRuns} 件を除く）`
-  }</p></div></header>
+      d.skippedRuns === 0 ? "" : `（読めない記録 ${d.skippedRuns} 件を除く）`
+    }</p></div></header>
 ${[sourceWarnings(d), summaryCard(d)]}
 <div class="pair">${[waitingCard(d), stuckCard(d)]}</div>
-${[issuesCard(d), peopleSection(d), guide(d)]}
-</main></body></html>
-`;
-  return page.text;
+${[issuesCard(d), peopleSection(d), guide(d)]}`,
+  );
 }

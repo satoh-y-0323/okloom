@@ -14,6 +14,7 @@
  * `.okloom/` の下は検証ゲートが常に保護する（config.ts の ALWAYS_PROTECTED_PATHS）ので、作業役は事例を書き換えられない。
  */
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { type Dirent, existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { normalizeRelativePath } from "./config.ts";
@@ -405,6 +406,37 @@ export function readEvalSet(
     });
   }
   return { dir: EVAL_DIR, exists: true, cases };
+}
+
+/**
+ * 事例の組の指紋（SHA-256）。同じ事例を同じ中身で採点した結果だけを並べて比べるために使う。題名・ID・中身は指紋からは
+ * 読めないので、上の層にはこれだけを渡す（docs/decisions.md「#349」の 3/3）。事例の順番には依らない。改行の違い
+ * （CRLF）は同じとみなす。中身のファイルを読めなければ例外
+ */
+export function caseSetDigest(cases: readonly EvalCase[]): string {
+  const hash = (data: string | Buffer): string => createHash("sha256").update(data).digest("hex");
+  const fileHash = (dir: string | undefined, from: string): string =>
+    hash(readFileSync(join(dir ?? "", from), "latin1").replaceAll("\r\n", "\n"));
+  const digests = cases.map(({ dir, ...evalCase }) =>
+    hash(
+      JSON.stringify([
+        evalCase.id,
+        evalCase.title,
+        evalCase.base,
+        evalCase.expect,
+        evalCase.checks,
+        evalCase.body.replaceAll("\r\n", "\n"),
+        evalCase.files ?? [],
+        [
+          ...(evalCase.files ?? []),
+          ...evalCase.checks.flatMap((check) =>
+            check.kind === "command" ? (check.files ?? []) : [],
+          ),
+        ].map((file) => fileHash(dir, file.from)),
+      ]),
+    ),
+  );
+  return hash(digests.sort().join("\n"));
 }
 
 /** 準備完了の条件「評価セットがある」：使える事例が 1 件以上あり、使えない事例がない */

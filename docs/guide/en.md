@@ -814,8 +814,8 @@ okloom dashboard send --approve
 
 | Item | Content |
 |---|---|
-| Sent | Repository name, Issue and PR numbers, login of the person who started the run, start and end times, outcome, number of attempts, cost, kinds of failure causes and of the rules that handed the PR to people, Okloom version |
-| Not sent | Issue titles and bodies, reason texts, code, branch names, host names, local paths. Runs of trial mode, scoring, PoC and security incidents |
+| Sent | Repository name, Issue and PR numbers, login of the person who started the run, start and end times, outcome, number of attempts, cost, kinds of failure causes and of the rules that handed the PR to people, whether there is a verification record, number of operations stopped by hooks, Okloom version. For scoring with `okloom eval`, only the score, number of runs, cost, version and a hash that identifies the set of cases |
+| Not sent | Issue titles and bodies, reason texts, code, branch names, host names, local paths. Runs of trial mode, PoC and security incidents. Titles and contents of scoring cases |
 | Checking the destination | Who can see the repository is checked before every send. Nothing is sent to public or internal repositories. Where this cannot be checked, such as outside GitHub and GitLab, a person has to confirm that it is private: write the same URL as the destination in `dashboard.confirmedPrivate`, or run `okloom dashboard send --approve --confirm-private` |
 | When sending fails | The outcome of the run does not change. The reason is shown, and the next run sends everything together |
 | During an emergency stop | Nothing is sent automatically. A one-line notice is shown, and the first run after resuming sends everything together. `okloom dashboard send` run by a person still works |
@@ -831,6 +831,63 @@ git config okloom.dashboardRepository off
 ```
 
 Once the destination is in the settings, the logins of everyone who has a clone start to be sent. Tell the team what is sent and why before you write it. If the repository is made public later, the rows sent so far become visible.
+
+### 5.7 Pages for the department and the company
+
+Numbers only are made from the rows gathered in the team (5.6), then passed to the department and on to the company. Create a new private repository for each layer that holds only these records, so that each layer has its own readers.
+
+| Layer | Shown | Not passed on |
+|---|---|---|
+| Department | For each repository, the share of automatic merges, reverts and Issues handed to people; cost per week; failure causes; scores for each version of the harness | Logins, number of people who started runs, Issue and PR numbers, titles, URLs, reason texts |
+| Company | For each department, the number of repositories and environments; cost and budget per month; share handed to people; number of stopped operations; share of changes with a verification record | The above, plus repository names, failure causes and scores |
+
+Write the destination for the department in `.okloom/config.json` of the project.
+
+```json
+{
+  "dashboard": {
+    "repository": "https://github.com/acme/okloom-records.git",
+    "department": { "repository": "https://github.com/acme/okloom-department.git" }
+  }
+}
+```
+
+The person who does the summary (someone who can write to the department repository) runs this in a clone of the project. `okloom run` does not send it. You can also run it on a schedule, such as once a week.
+
+```sh
+okloom dashboard send --to department --dry-run
+okloom dashboard send --to department
+okloom dashboard --layer department --from https://github.com/acme/okloom-department.git
+```
+
+`--dry-run` only shows the whole summary and sends nothing. However many people send it, and however often, the summary of the same repository is replaced, so nothing is counted twice.
+
+For the company, the summaries that reached the department are added up and sent. First put `okloom-dashboard.json` with the name on the default branch of the department repository.
+
+```json
+{
+  "name": "Development",
+  "monthlyBudgetUsd": 500,
+  "expected": ["github.com/acme/api", "github.com/acme/web"]
+}
+```
+
+```sh
+okloom dashboard send --to company --from https://github.com/acme/okloom-department.git --repository https://github.com/acme/okloom-company.git
+okloom dashboard --layer company --from https://github.com/acme/okloom-company.git
+```
+
+`monthlyBudgetUsd` is the monthly budget. It is only shown on the page, and going over it stops nothing. `expected` lists what should arrive: `<host>/<path>` of repositories for the department, names of departments for the company. With it, the page shows what has not arrived. The company repository can have the same file.
+
+**Numbers of repositories with few people are sent to the department as they are.** No names are sent, but if only one person runs Okloom there, the numbers are that person's. With two people, each can subtract their own part from the total and learn the other's. Tell the people who run it before you start sending. Do not use the numbers to evaluate people.
+
+- One month (UTC) is counted. Choose an earlier one with, for example, `--month 2026-11`
+- What has not arrived is shown as "–", not 0, and totals say how many of the expected sources they cover
+- The share of verification records becomes "cannot be counted" when the clone has only part of the history. `git fetch --unshallow` fixes it. On GitLab, older weeks and months can also become "cannot be counted" when many merges are fast-forward
+- A change pushed without a PR counts as one per commit, so the share of verification records looks low in repositories where people push directly
+- The number of fixes people added to PRs is not shown, because the gathered rows cannot tell whether an added commit is from Okloom or from a person. Run `okloom misses` in a clone of the project to look into them
+- Nothing is sent where GitHub or GitLab cannot confirm that the destination is private. Add `--confirm-private` once a person has confirmed it
+- When `url.*` in your git config changes where git goes, a person checks it and adds `--approve`
 
 ## 6. When something goes wrong
 

@@ -41,6 +41,7 @@ const UNGUARDED: Readonly<Record<string, readonly [count: number, reason: string
   "security.ts": [1, REPO],
   "stack-pack.ts": [1, REPO],
   "stop.ts": [2, REPO],
+  "summary-send.ts": [1, REPO],
   "tech-run.ts": [1, OWN],
   "unattended-git.ts": [1, "Okloom が作る専用の git のディレクトリだけを --git-dir で使う"],
 };

@@ -290,8 +290,17 @@ export type OkloomConfig = {
 };
 
 /** 組織のダッシュボードの行の送り先（docs/decisions.md「#349」） */
-export type DashboardSettings = {
-  /** 行を集める非公開のリポジトリの URL（git の push 先）。認証情報は書けない */
+export type DashboardSettings = DashboardDestination & {
+  /**
+   * 部署の層の送り先。リポジトリごとの週と月の数を集める非公開のリポジトリ。書かなければ null。
+   * 処理は packages/cli/src/summary-send.ts
+   */
+  readonly department: DashboardDestination | null;
+};
+
+/** ダッシュボードの送り先 1 つ */
+export type DashboardDestination = {
+  /** 行（部署の層では集計）を集める非公開のリポジトリの URL（git の push 先）。認証情報は書けない */
   readonly repository: string;
   /** 送り先の種類（公開の範囲を API で確かめる）。書かなければ null で、ホストから決める */
   readonly forge: "github" | "gitlab" | null;
@@ -808,7 +817,8 @@ const KNOWN_KEYS = [
   "dashboard",
 ];
 
-const DASHBOARD_KEYS = ["repository", "forge", "confirmedPrivate"];
+const DESTINATION_KEYS = ["repository", "forge", "confirmedPrivate"];
+const DASHBOARD_KEYS = [...DESTINATION_KEYS, "department"];
 
 const PRUNE_KEYS = ["repeat", "maxCostUsd", "maxCandidates", "candidates"];
 
@@ -1162,20 +1172,46 @@ function dashboardOf(value: unknown, problems: string[]): DashboardSettings | nu
     return null;
   }
   problems.push(...unknownKeys(value, DASHBOARD_KEYS, "dashboard."));
+  const team = destinationOf(value, "dashboard", problems);
+  let department: DashboardDestination | null = null;
+  if (value.department !== undefined) {
+    if (isRecord(value.department)) {
+      problems.push(...unknownKeys(value.department, DESTINATION_KEYS, "dashboard.department."));
+      department = destinationOf(value.department, "dashboard.department", problems);
+    } else {
+      problems.push(
+        'dashboard.department: オブジェクトにしてください（例: { "repository": "https://github.com/acme/okloom-department.git" }）',
+      );
+    }
+  }
+  if (team !== null && team.repository === department?.repository) {
+    problems.push(
+      "dashboard.department.repository: チームの送り先と別のリポジトリにしてください（チームの行には名前があり、読み取りの権限はリポジトリの単位でしか分けられません）",
+    );
+  }
+  return team === null ? null : { ...team, department };
+}
+
+/** ダッシュボードの送り先 1 つを読む。at は設定の中の場所（`dashboard`・`dashboard.department`） */
+function destinationOf(
+  value: Record<string, unknown>,
+  at: string,
+  problems: string[],
+): DashboardDestination | null {
   const { repository, forge, confirmedPrivate } = value;
   if (typeof repository !== "string") {
-    problems.push("dashboard.repository: 送り先のリポジトリの URL を書いてください");
+    problems.push(`${at}.repository: 送り先のリポジトリの URL を書いてください`);
     return null;
   }
   const problem = dashboardRepositoryProblem(repository);
-  if (problem !== undefined) problems.push(`dashboard.repository: ${problem}`);
+  if (problem !== undefined) problems.push(`${at}.repository: ${problem}`);
   if (forge !== undefined && forge !== "github" && forge !== "gitlab") {
-    problems.push("dashboard.forge: github か gitlab にしてください");
+    problems.push(`${at}.forge: github か gitlab にしてください`);
     return null;
   }
   if (confirmedPrivate !== undefined && typeof confirmedPrivate !== "string") {
     problems.push(
-      "dashboard.confirmedPrivate: 非公開だと人が確かめた送り先の URL（repository と同じもの）を書いてください",
+      `${at}.confirmedPrivate: 非公開だと人が確かめた送り先の URL（repository と同じもの）を書いてください`,
     );
     return null;
   }
@@ -2411,6 +2447,7 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "dashboard.repository": "override",
   "dashboard.forge": "override",
   "dashboard.confirmedPrivate": "override",
+  "dashboard.department": "override",
 };
 
 /** 重ねた値の出どころ。リストの項目は 1 つずつ、ほかは項目ごとに 1 つ */

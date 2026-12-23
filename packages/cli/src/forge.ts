@@ -395,6 +395,14 @@ export type Forge = {
   mergePullRequest(pr: string, merge: { readonly headCommit: string; readonly body: string }): void;
 
   // ---- 任意の機能 ----
+  /**
+   * コミットごとの、branch にマージされた PR の番号（PR を通さなかったコミットは null）。リベースや早送りで 1 つの PR が
+   * いくつものコミットになるリポジトリでも、変更を PR ごとに 1 件と数えるため（decisions.md「#349」の 3/3）。commits は
+   * 新しい順に渡す。読む回数の上限を超えた古いコミットは、結果に入れない。読むのに失敗したら ForgeError。持たない置き場所では undefined
+   */
+  readonly pullRequestsOfCommits?:
+    | ((branch: string, commits: readonly string[]) => Map<string, number | null>)
+    | undefined;
   /** CI を待つ材料。持たない置き場所では undefined */
   readonly ci?: ForgeCi | undefined;
   /** 依存の脆弱性の知らせ。持たない置き場所では undefined */

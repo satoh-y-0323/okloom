@@ -46,6 +46,7 @@ import {
   readResolvedConfigAtRef,
 } from "./config.ts";
 import {
+  caseSetDigest,
   EVAL_DIR,
   type EvalCase,
   type EvalCaseFixture,
@@ -520,6 +521,11 @@ export type EvalResult = {
    * テストの追加数と複雑さの増減（tallyTestQuality。#347 で版 3 のまま足した項目。足す前の結果にはない）
    */
   readonly testQuality?: EvalTestQualityTally;
+  /**
+   * 採点した事例の組の指紋（eval-set.ts の caseSetDigest。#349 で版 3 のまま足した項目。足す前の結果と、指示を外した・組織パックを
+   * 差し替えた採点にはない）
+   */
+  readonly caseSet?: string;
   /** 実行ごと（動かした順） */
   readonly runs: readonly EvalRunResult[];
 };
@@ -823,6 +829,7 @@ export function summarizeEval(input: {
   readonly repeat: number;
   readonly efforts?: readonly EffortChoice[];
   readonly cases: readonly EvalCase[];
+  readonly caseSet?: string;
   readonly runs: readonly EvalRunResult[];
 }): EvalResult {
   const { runs } = input;
@@ -887,6 +894,7 @@ export function summarizeEval(input: {
       input.cases.map((c) => c.id),
     ),
     testQuality: tallyTestQuality(runs),
+    ...(input.caseSet === undefined ? {} : { caseSet: input.caseSet }),
     runs,
   };
 }
@@ -1850,6 +1858,8 @@ async function execute(
     cases = cases.filter((c) => options.cases.includes(c.id));
   }
 
+  // 採点の途中で事例が書き換わっても、読んだものの指紋を残す
+  const caseSet = caseSetDigest(cases);
   const evalId = newRunId();
   const evalDir = join(evalsDirOf(repoRoot), evalId);
   const runsDir = evalRunsDirOf(repoRoot, evalId);
@@ -1893,6 +1903,7 @@ async function execute(
     repeat: options.repeat,
     efforts: options.efforts,
     cases,
+    ...(options.removals === undefined && options.packOverride === undefined ? { caseSet } : {}),
     runs,
   });
   const json = `${JSON.stringify(result, null, 2)}\n`;

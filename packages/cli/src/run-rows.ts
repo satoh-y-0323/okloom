@@ -12,6 +12,7 @@ import { APPROVAL_RULE_LABELS } from "./approval.ts";
 import { attemptCause, CAUSE_LABELS, classifyFailure, isRunFailure } from "./failure-causes.ts";
 import { parseRemoteUrl } from "./open-forge.ts";
 import { type LoadedRun, RUN_STATUSES, type RunStatus, totalCostUsd } from "./records.ts";
+import { decodeLines, REPOSITORY, VERSION } from "./row-format.ts";
 
 /** 行の形の版。形を変えたら上げる */
 export const ROW_VERSION = 1;
@@ -42,7 +43,28 @@ export type RunRow = {
   /** 人に回した承認判定の規則の id（approval.ts） */
   readonly handOffRules: readonly string[];
   readonly okloomVersion: string | null;
+  /**
+   * 検証の記録（run.json の verification）を残したか。PR を作っていない実行と、記録がない実行は false。この項目を足す前に
+   * 送られた行にはなく、null として読む（docs/decisions.md「#349」の 3/3）
+   */
+  readonly verified: boolean | null;
+  /** hook が止めた操作の数（observe で通したものは数えない）。この項目を足す前に送られた行は null */
+  readonly denied: DeniedCounts | null;
 };
+
+/** hook が止めた操作の数。1 回の操作が 2 つの種類に当たることがある */
+export type DeniedCounts = {
+  /** 秘密らしいファイルの読み取り */
+  readonly secrets: number;
+  /** 保護されたパスへの書き込み */
+  readonly protectedPaths: number;
+  /** 作業役に許さないコマンド */
+  readonly commands: number;
+};
+export const DENIED_KINDS = ["secrets", "protectedPaths", "commands"] as const;
+
+/** 後から足した項目。ない行も受け付けて null として読む（行の形は公開した版に入る前なので、版は上げない） */
+const ADDED_KEYS = ["verified", "denied"] as const satisfies readonly (keyof RunRow)[];
 
 type Checks = { readonly [K in keyof RunRow]: (value: unknown) => boolean };
 
@@ -66,10 +88,17 @@ const id = matches(/^[A-Za-z][A-Za-z0-9_]{0,39}(?:\.[A-Za-z][A-Za-z0-9_]{0,39})?
 const ids = (value: unknown): boolean =>
   Array.isArray(value) && value.length <= 100 && value.every(id);
 
+/** 止めた操作の数の形。決まった 3 つの項目だけ */
+export function isDeniedCounts(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const counts = value as Record<string, unknown>;
+  return (
+    Object.keys(counts).length === DENIED_KINDS.length &&
+    DENIED_KINDS.every((kind) => Object.hasOwn(counts, kind) && count(counts[kind]))
+  );
+}
+
 const LOGIN = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}(?:\[bot\])?$/;
-const VERSION = /^\d{1,6}\.\d{1,6}\.\d{1,6}(?:-[0-9A-Za-z.-]{1,40})?$/;
-const REPOSITORY =
-  /^[a-z0-9](?:[a-z0-9.-]{0,252})(?::\d{1,5})?(?:\/[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}){1,21}$/;
 
 /** 項目ごとの検証。ここにない項目のある行は受け付けない */
 const CHECKS: Checks = {
@@ -96,6 +125,8 @@ const CHECKS: Checks = {
   attemptCauses: ids,
   handOffRules: ids,
   okloomVersion: orNull(matches(VERSION)),
+  verified: orNull(isBoolean),
+  denied: orNull(isDeniedCounts),
 };
 
 /** 行の項目の一覧（この順に書く） */
@@ -109,7 +140,11 @@ export function rowProblem(value: unknown): string | null {
   const row = value as Record<string, unknown>;
   if (row.v !== ROW_VERSION) return `行の形の版が ${ROW_VERSION} ではありません`;
   if (Object.keys(row).some((key) => !Object.hasOwn(CHECKS, key))) return "知らない項目があります";
-  const bad = ROW_KEYS.find((key) => !Object.hasOwn(row, key) || !CHECKS[key](row[key]));
+  const bad = ROW_KEYS.find((key) =>
+    Object.hasOwn(row, key)
+      ? !CHECKS[key](row[key])
+      : !(ADDED_KEYS as readonly string[]).includes(key),
+  );
   return bad === undefined ? null : `${bad} の形が違います`;
 }
 
@@ -131,6 +166,16 @@ const causeId = (value: string): string => known(CAUSE_LABELS, value, causeFamil
 /** 一覧にない細目（environment.<種類> など）は、形の合うものだけを残す。種類はコードの決まった値で、文ではない */
 function causeFamily(value: string): string {
   return /^(?:environment|worker)\.[a-z_]{1,40}$/.test(value) ? value : "unclassified.unknown";
+}
+
+/** hook が止めた操作を種類ごとに数える（作業役と評価役） */
+export function deniedCountsOf(lines: LoadedRun["preToolUseHook"]): DeniedCounts {
+  const denied = lines.filter((line) => line.decision === "deny");
+  return {
+    secrets: denied.filter((line) => line.secrets.length > 0).length,
+    protectedPaths: denied.filter((line) => line.hits.length > 0).length,
+    commands: denied.filter((line) => line.commands.length > 0).length,
+  };
 }
 
 /** 実行 1 件の行。送らない実行は null。送るはずの実行が行の形に合わなければ例外（値は文に入れない） */
@@ -178,6 +223,8 @@ export function rowOf(loaded: LoadedRun): RunRow | null {
           ]
         : [],
     okloomVersion: version !== null && VERSION.test(version) ? version : null,
+    verified: (run.verification ?? null) !== null,
+    denied: deniedCountsOf(loaded.preToolUseHook),
   };
   const problem = rowProblem(row);
   if (problem !== null) throw new Error(`行にできません: ${problem}`);
@@ -191,32 +238,25 @@ export function encodeRows(rows: readonly RunRow[]): string {
     .map((row) => {
       const problem = rowProblem(row);
       if (problem !== null) throw new Error(`送れない行です: ${problem}`);
-      return `${JSON.stringify(row, ROW_KEYS as string[])}\n`;
+      return `${JSON.stringify(row, [...ROW_KEYS, ...DENIED_KINDS])}\n`;
     })
     .join("");
 }
 
-/** JSON Lines を読む。読めない行は、行の番号と理由を返す */
+/** 行を読む。後から足した項目のない行は、その項目を null にする */
 export function decodeRows(text: string): {
   readonly rows: readonly RunRow[];
   readonly problems: readonly string[];
 } {
-  const rows: RunRow[] = [];
-  const problems: string[] = [];
-  text.split("\n").forEach((line, index) => {
-    if (line.trim() === "") return;
-    let value: unknown;
-    try {
-      value = JSON.parse(line);
-    } catch {
-      problems.push(`${index + 1} 行目: JSON として読めません`);
-      return;
-    }
-    const problem = rowProblem(value);
-    if (problem === null) rows.push(value as RunRow);
-    else problems.push(`${index + 1} 行目: ${problem}`);
-  });
-  return { rows, problems };
+  const { rows, problems } = decodeLines<RunRow>(text, rowProblem);
+  return {
+    rows: rows.map((row) => ({
+      ...row,
+      verified: row.verified ?? null,
+      denied: row.denied ?? null,
+    })),
+    problems,
+  };
 }
 
 /** 実行 ID で合わせる。同じ実行 ID は後の一覧（手元）の行を使う */

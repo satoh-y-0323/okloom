@@ -29,12 +29,13 @@ import {
   dashboardRepositoryProblem,
   readResolvedConfigAtRef,
 } from "./config.ts";
+import { decodeEvalRows, type EvalRow, encodeEvalRows, readEvalRows } from "./eval-rows.ts";
 import { ForgeError } from "./forge.ts";
 import { GitHub } from "./github.ts";
 import { GitLab } from "./gitlab.ts";
 import { gitConfig, parseRemoteUrl } from "./open-forge.ts";
 import { inspectRepository } from "./readiness.ts";
-import { readRunRecords, runsDirOf } from "./records.ts";
+import { evalsDirOf, readRunRecords, runsDirOf } from "./records.ts";
 import { originRemote } from "./repo-remote.ts";
 import { decodeRows, encodeRows, mergeRows, type RunRow, rowOf } from "./run-rows.ts";
 import { formatStopSignal, type StopSignal } from "./stop.ts";
@@ -50,9 +51,15 @@ import {
 export const RECORDS_NAMESPACE = "refs/okloom/records/";
 /** 参照のコミットが持つ、行のファイル */
 export const ROWS_FILE = "runs.jsonl";
+/**
+ * 採点の行を置く参照の名前空間とファイル。実行の行とは別の参照にする（実行の行だけを知る版の Okloom が、行のファイルを
+ * 置き換えるときに採点の行を消さない）
+ */
+export const EVALS_NAMESPACE = "refs/okloom/evals/";
+export const EVALS_FILE = "evals.jsonl";
 /** 手元の git の設定の送り先。`off` なら送らない */
 export const REPOSITORY_CONFIG_KEY = "okloom.dashboardRepository";
-const REMOTE = "records";
+export const REMOTE = "records";
 const CURRENT_REF = "refs/okloom/current";
 /** 同時に送った相手に断られたときに読み直す回数の上限 */
 const MAX_TRIES = 5;
@@ -103,7 +110,7 @@ export function resolveDestination(
 }
 
 /** 送り先を開くための、使い捨ての bare リポジトリ */
-type Store = {
+export type Store = {
   readonly dir: string;
   readonly git: UnattendedGit;
   /** git の url.* を当てた後の、実際に読む・push する URL */
@@ -115,7 +122,7 @@ type Store = {
  * 送り先をリモートに持つ新しい bare リポジトリで use を動かし、終わったら消す。clone の設定・hook・参照を使わず、
  * 同時の実行とも混ざらない
  */
-async function withStore<T>(
+export async function withStore<T>(
   dashboardDir: string,
   repository: string,
   options: { readonly env: NodeJS.ProcessEnv; readonly gitTimeoutMs?: number | undefined },
@@ -148,7 +155,7 @@ type Approval = {
   readonly approvedAt: string;
 };
 
-const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
+export const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
 
 function readApproval(file: string): Approval | null {
   try {
@@ -276,6 +283,8 @@ export type SendResult =
       readonly visibility: string;
       /** 送った（送る）手元の行 */
       readonly rows: readonly RunRow[];
+      /** 送った（送る）手元の採点の行 */
+      readonly evals: readonly EvalRow[];
       /** 行にできなかった実行と理由 */
       readonly skipped: readonly string[];
       /** 送り先の参照 */
@@ -372,22 +381,56 @@ export async function sendRows(input: SendInput): Promise<SendResult> {
         return [];
       }
     });
-    const ref = `${RECORDS_NAMESPACE}${environmentId(dir)}`;
-    const done = { repository: shownUrl, visibility: visibility.how, rows, skipped, ref };
+    const environment = environmentId(dir);
+    const ref = `${RECORDS_NAMESPACE}${environment}`;
+    const origin = parseRemoteUrl(gitConfig(repoRoot, "remote.origin.url", env) ?? "");
+    const evals =
+      origin === null
+        ? []
+        : readEvalRows(evalsDirOf(repoRoot), input.projectDir, `${origin.host}/${origin.path}`);
+    const done = { repository: shownUrl, visibility: visibility.how, rows, evals, skipped, ref };
     if (input.dryRun === true) return { kind: "dry_run", ...done };
-    if (rows.length === 0) return { kind: "unchanged", ...done };
+    if (rows.length === 0 && evals.length === 0) return { kind: "unchanged", ...done };
     // 緊急停止の間は、無人で外へ送らない。合図は push の直前に読む（途中で止められた実行も含める）
     const signals = input.stopSignals?.() ?? [];
     if (signals.length > 0) return { kind: "stopped", signals };
     input.notice?.(shownUrl, rows.length);
-    return { kind: await pushRows(git, ref, rows), ...done };
+    const pushed = [
+      rows.length === 0
+        ? "unchanged"
+        : await replaceFile(git, ref, ROWS_FILE, (old) => {
+            const decoded = decodeRows(old);
+            refuseUnreadable(ref, decoded.problems);
+            return encodeRows(mergeRows(decoded.rows, rows));
+          }),
+      evals.length === 0
+        ? "unchanged"
+        : await replaceFile(git, `${EVALS_NAMESPACE}${environment}`, EVALS_FILE, (old) => {
+            const decoded = decodeEvalRows(old);
+            refuseUnreadable(`${EVALS_NAMESPACE}${environment}`, decoded.problems);
+            return encodeEvalRows([...decoded.rows, ...evals]);
+          }),
+    ];
+    return { kind: pushed.includes("sent") ? "sent" : "unchanged", ...done };
   });
 }
 
-async function pushRows(
+function refuseUnreadable(ref: string, problems: readonly string[]): void {
+  if (problems.length === 0) return;
+  throw new SendError(
+    `送り先の ${ref} に読めない行があるので、消さないように送りません（新しい版の Okloom が書いたか、壊れています。${problems[0]}）`,
+  );
+}
+
+/**
+ * 参照が持つファイル 1 つを、next が返す中身に置き換える。next にはいまの中身（なければ空の文字列）を渡す。読んだときの
+ * 値のままのときだけ置き換え、同時に書いた相手に断られたら読み直す
+ */
+export async function replaceFile(
   git: UnattendedGit,
   ref: string,
-  rows: readonly RunRow[],
+  file: string,
+  next: (old: string) => string,
 ): Promise<"sent" | "unchanged"> {
   let refused = "";
   let before: string | undefined;
@@ -414,18 +457,12 @@ async function pushRows(
         before = undefined;
         continue;
       }
-      old = await git.must(["cat-file", "blob", `${oid}:${ROWS_FILE}`]);
+      old = await git.must(["cat-file", "blob", `${oid}:${file}`]);
     }
-    const decoded = decodeRows(old);
-    if (decoded.problems.length > 0) {
-      throw new SendError(
-        `送り先の ${ref} に読めない行があるので、消さないように送りません（新しい版の Okloom が書いたか、壊れています。${decoded.problems[0]}）`,
-      );
-    }
-    const text = encodeRows(mergeRows(decoded.rows, rows));
+    const text = next(old);
     if (text === old) return "unchanged";
     const blob = (await git.must(["hash-object", "-w", "--stdin"], text)).trim();
-    const tree = (await git.must(["mktree"], `100644 blob ${blob}\t${ROWS_FILE}\n`)).trim();
+    const tree = (await git.must(["mktree"], `100644 blob ${blob}\t${file}\n`)).trim();
     const commit = (await git.must(["commit-tree", tree, "-m", "okloom records"])).trim();
     const pushed = await git.run([
       "push",
@@ -446,6 +483,8 @@ async function pushRows(
 export type SentRows = {
   /** clone（参照）ごとの行。この clone の分が最後 */
   readonly clones: readonly { readonly own: boolean; readonly rows: readonly RunRow[] }[];
+  /** すべての clone の採点の行 */
+  readonly evals: readonly EvalRow[];
   /** 読めずに除いた行の数（新しい版の Okloom が書いた・壊れている） */
   readonly unreadableRows: number;
   /** 行のファイルがない・読めない参照の数 */
@@ -476,27 +515,16 @@ export async function readSentRows(
       );
     }
     // 参照のないリポジトリの浅い fetch は、エラーの文を出さずに失敗する。まだ誰も送っていないことと、失敗を分ける
-    if ((await git.must(["ls-remote", REMOTE, `${RECORDS_NAMESPACE}*`])) === "") {
-      return { clones: [], unreadableRows: 0, unreadableRefs: 0 };
+    if (!(await fetchNamespaces(git, [RECORDS_NAMESPACE, EVALS_NAMESPACE]))) {
+      return { clones: [], evals: [], unreadableRows: 0, unreadableRefs: 0 };
     }
-    await git.must([
-      "fetch",
-      "--quiet",
-      "--no-tags",
-      "--depth=1",
-      "--no-write-fetch-head",
-      REMOTE,
-      `+${RECORDS_NAMESPACE}*:${RECORDS_NAMESPACE}*`,
-    ]);
     let ownRef = "";
     try {
       ownRef = `${RECORDS_NAMESPACE}${readFileSync(join(dir, ENVIRONMENT_FILE), "utf8").trim()}`;
     } catch {
       // まだ一度も送っていない clone
     }
-    const refs = (await git.must(["for-each-ref", "--format=%(refname)", RECORDS_NAMESPACE]))
-      .split("\n")
-      .filter(Boolean);
+    const refs = await refsIn(git, RECORDS_NAMESPACE);
     const clones: { own: boolean; rows: readonly RunRow[] }[] = [];
     let unreadableRows = 0;
     let unreadableRefs = 0;
@@ -510,17 +538,50 @@ export async function readSentRows(
       clones.push({ own: ref === ownRef, rows: decoded.rows });
       unreadableRows += decoded.problems.length;
     }
-    return { clones, unreadableRows, unreadableRefs };
+    const evals: EvalRow[] = [];
+    for (const ref of await refsIn(git, EVALS_NAMESPACE)) {
+      const blob = await git.run(["cat-file", "blob", `${ref}:${EVALS_FILE}`]);
+      if (blob.status !== 0) {
+        unreadableRefs += 1;
+        continue;
+      }
+      const decoded = decodeEvalRows(blob.stdout);
+      evals.push(...decoded.rows);
+      unreadableRows += decoded.problems.length;
+    }
+    return { clones, evals, unreadableRows, unreadableRefs };
   });
 }
 
+/** 送り先の名前空間の参照をすべて取ってくる。1 つもなければ false */
+export async function fetchNamespaces(
+  git: UnattendedGit,
+  namespaces: readonly string[],
+): Promise<boolean> {
+  const patterns = namespaces.map((namespace) => `${namespace}*`);
+  if ((await git.must(["ls-remote", REMOTE, ...patterns])) === "") return false;
+  await git.must([
+    "fetch",
+    "--quiet",
+    "--no-tags",
+    "--depth=1",
+    "--no-write-fetch-head",
+    REMOTE,
+    ...patterns.map((pattern) => `+${pattern}:${pattern}`),
+  ]);
+  return true;
+}
+
+export const refsIn = async (git: UnattendedGit, namespace: string): Promise<string[]> =>
+  (await git.must(["for-each-ref", "--format=%(refname)", namespace])).split("\n").filter(Boolean);
+
 // ---- okloom run の終わり ----
 
-const messageOf = (error: unknown): string =>
+export const messageOf = (error: unknown): string =>
   withoutUserinfo(error instanceof Error ? error.message : String(error));
 
 /** 作業役・評価役の中か。中から送ったり承認したりさせない */
-const insideAgent = (env: NodeJS.ProcessEnv): boolean =>
+export const insideAgent = (env: NodeJS.ProcessEnv): boolean =>
   Boolean(env.OKLOOM_RUN_ID) || Boolean(env.OKLOOM_EVALUATOR_RUN_ID);
 
 function warnSkipped(result: SendResult, output: Output): void {
@@ -567,14 +628,19 @@ export const DASHBOARD_SEND_HELP = `使い方: okloom dashboard send [オプシ�
 
 この clone の実行の要約の行を、組織のダッシュボードの非公開のリポジトリに送る（docs/decisions.md「#349」）。
 okloom run・okloom retry の終わりにも自動で送る。送るのは決まった項目（リポジトリの名前・Issue と PR の番号・起動した人の
-ログイン名・時刻・結末・試行の数・費用・原因と規則の id・Okloom の版）だけで、題名・本文・理由の文・ホスト名・手元のパスは
-送らない。お試しモード・採点・PoC・セキュリティ事案の実行も送らない。
+ログイン名・時刻・結末・試行の数・費用・原因と規則の id・Okloom の版・検証の記録の有無・hook が止めた操作の数）と、
+okloom eval の採点の要約（点数・回数・費用・版・事例の組の指紋）だけで、題名・本文・理由の文・ホスト名・手元のパスは
+送らない。お試しモード・PoC・セキュリティ事案の実行も送らない。
 
 送り先は、設定（.okloom/config.json）の dashboard.repository か、手元の git の設定（こちらが優先）：
   git config ${REPOSITORY_CONFIG_KEY} <URL>   この clone の送り先を決める
   git config ${REPOSITORY_CONFIG_KEY} off     この clone からは送らない
 手元の git の設定で決めた送り先と、git の url.* で行き先が変わる送り先には、--approve で承認するまで送らない。
 公開（public）と internal のリポジトリには、承認しても送らない。
+
+部署と会社の層に、数だけの集計を送る（詳しくは okloom dashboard send --to department --help）:
+  okloom dashboard send --to department
+  okloom dashboard send --to company --from <部署の URL> --repository <会社の URL>
 
 終了コード: 0 = 送った・送るものがない・止めている、1 = 送れなかった
 
@@ -652,15 +718,15 @@ export async function dashboardSendCommand(
       case "stopped": // stopSignals を渡さないので起きない
         return 1;
       case "dry_run":
-        output.stdout(encodeRows(result.rows));
+        output.stdout(encodeRows(result.rows) + encodeEvalRows(result.evals));
         output.stderr(
-          `送り先: ${result.repository}（${result.visibility}）の ${result.ref}\n上の ${result.rows.length} 行が、この clone から送る行のすべてです。まだ送っていません\n`,
+          `送り先: ${result.repository}（${result.visibility}）の ${result.ref}\n上の ${result.rows.length + result.evals.length} 行（実行 ${result.rows.length} 件・採点 ${result.evals.length} 件）が、この clone から送る行のすべてです。まだ送っていません\n`,
         );
         return 0;
       case "sent":
       case "unchanged":
         output.stdout(
-          `${result.kind === "sent" ? "送りました" : "送り先と同じなので、送るものはありません"}: ${result.repository}（${result.visibility}）の ${result.ref}、この clone の行 ${result.rows.length} 件\n`,
+          `${result.kind === "sent" ? "送りました" : "送り先と同じなので、送るものはありません"}: ${result.repository}（${result.visibility}）の ${result.ref}、この clone の実行の行 ${result.rows.length} 件・採点の行 ${result.evals.length} 件\n`,
         );
         return 0;
     }
