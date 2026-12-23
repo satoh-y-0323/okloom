@@ -146,6 +146,12 @@ import {
 } from "./issue.ts";
 import { formatSweep, type LeftoverSweep } from "./leftover-processes.ts";
 import { LOCAL_INBOX_DIR, LOCAL_OUTBOX_DIR, type LocalForge } from "./local-forge.ts";
+import {
+  LOGIN_REFRESH_TIMEOUT_MS,
+  type LoginRefresh,
+  type LoginRefreshRole,
+  refreshLogin,
+} from "./login-refresh.ts";
 import { autoMerge, type MergeTiming, mergeTimingFromEnv, summarizeGate } from "./merge.ts";
 import { describedE2eCommands } from "./mobile-platforms.ts";
 import { openForge } from "./open-forge.ts";
@@ -297,6 +303,7 @@ import {
   vulnerabilityRecordOf,
   vulnerabilitySections,
 } from "./vulnerability.ts";
+import { checkedCwd, guardWorktree, WorktreeChangedError, worktreeGit } from "./worktree-guard.ts";
 
 /** 作業役のエージェント定義（プラグイン okloom の agents/worker.md） */
 export const WORKER_AGENT = "okloom:worker";
@@ -414,7 +421,11 @@ function reportSweep(
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = spawnSync("git", worktreeGit(args, cwd), {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+  });
   if (result.error !== undefined) {
     throw new RunError(`git を起動できません: ${result.error.message}`);
   }
@@ -1380,6 +1391,7 @@ async function runIssue(
     mkdirSync(runDir, { recursive: true });
     mkdirSync(join(stateDir, "worktrees"), { recursive: true });
     git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
+    guardWorktree(worktree);
   } catch (error) {
     forge.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
     throw error;
@@ -1449,7 +1461,14 @@ async function runIssue(
       issue.number,
       baseCheck !== null && baseCheck.status === "failed" && log.record.attempts.length === 0
         ? formatBaseCheckComment({ runId, headline, record: baseCheck })
-        : formatHandOffComment({ runId, branch, attempts: log.record.attempts, headline, pushed }),
+        : formatHandOffComment({
+            runId,
+            branch,
+            attempts: log.record.attempts,
+            ...refreshesOf(log.record),
+            headline,
+            pushed,
+          }),
     );
     forge.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN], remove: [LABEL_IN_PROGRESS] });
     output.stderr(`${headline}\nIssue #${issue.number} を人に回しました。実行記録: ${runDir}\n`);
@@ -1618,6 +1637,12 @@ async function investigate(
   }
   return { collected, dir };
 }
+
+/** 起動の前のログインの更新の記録があれば、報告に渡す */
+const refreshesOf = (
+  record: Pick<RunRecord, "loginRefreshes">,
+): Pick<RunRecord, "loginRefreshes"> =>
+  record.loginRefreshes === undefined ? {} : { loginRefreshes: record.loginRefreshes };
 
 /** 実行の結末を記録する。extra は結末と一緒に書く項目（environmentFailure など） */
 export type Finish = (
@@ -1872,6 +1897,10 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
   const sandbox = await openLoopSandbox(context);
   try {
     return await runAttempts(context, cleanups, sandbox);
+  } catch (error) {
+    // 作業役の動いた worktree の設定が変わっていたら、git を動かさずに人に回す
+    if (!(error instanceof WorktreeChangedError)) throw error;
+    return context.outlet.handOff(error.message);
   } finally {
     for (const cleanup of cleanups) cleanup();
     await sandbox.close();
@@ -1881,9 +1910,9 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
 
 /** 作業役の worktree のサンドボックスを、プロジェクトの設定で開く。試行のループと、`okloom eval` の採点が使う */
 export function openWorktreeSandbox(
-  context: Pick<LoopContext, "config" | "worktree" | "projectDir" | "env">,
+  context: Pick<LoopContext, "config" | "worktree" | "projectDir" | "env" | "runDir">,
 ): Promise<SandboxSession> {
-  const { config, worktree, projectDir, env } = context;
+  const { config, worktree, projectDir, env, runDir } = context;
   // off（既定）では srt を使わないので、git の起動とパックの読み込みをしない
   const off = config.modes.sandbox === "off";
   return openSandbox({
@@ -1896,6 +1925,7 @@ export function openWorktreeSandbox(
       : resolve(worktree, git(["rev-parse", "--git-common-dir"], worktree)),
     packs: off ? [] : loadPacks(),
     env,
+    runDir,
   });
 }
 
@@ -1973,12 +2003,49 @@ async function runAttempts(
     output.stdout(`緊急停止の合図があったので、${CHECKPOINT_LABELS[checkpoint]}で止めます\n`);
     return context.stop.stopped(stop);
   };
+  /**
+   * enforce のサンドボックスの中で claude を起動する直前に、外でログインを更新する（login-refresh.ts）。費用と時間を
+   * 予算に数え、run.json に残す。off・observe・効かない OS・外で動かす段では何もしない（null）
+   */
+  const refreshBefore = async (
+    before: LoginRefreshRole,
+    attempt: number,
+    wrapper: CommandWrapper | null,
+  ): Promise<LoginRefresh | null> => {
+    if (config.modes.sandbox !== "enforce" || wrapper?.inside !== true) return null;
+    const limits = launchLimits(budget.status(), LOGIN_REFRESH_TIMEOUT_MS);
+    const refresh = await refreshLogin({
+      before,
+      attempt,
+      parentDir: dirname(worktree),
+      env,
+      ...limits,
+    });
+    const { record } = refresh;
+    if (record.status !== "skipped") budget.add(record.costUsd);
+    log.update({ loginRefreshes: [...(log.record.loginRefreshes ?? []), record] });
+    if (record.status === "failed" && !refresh.notLoggedIn) {
+      output.stderr(
+        `okloom: 警告: 起動の前のログインの更新に失敗しました。そのまま進みます: ${record.reason}\n`,
+      );
+    }
+    return refresh;
+  };
+  /** 更新してもログインしていなかったので、起動せずに戻すときの理由 */
+  const notLoggedIn = (
+    role: LoginRefreshRole,
+    refresh: LoginRefresh,
+  ): EnvironmentFailureRecord => ({
+    role,
+    kind: "not_logged_in",
+    reason: `起動の前に、サンドボックスの外でログインを更新できませんでした: ${refresh.record.reason ?? ""}`,
+  });
   // 組織パックのスキルを、作業役と評価役に 1 つのプラグインとして渡す（docs/decisions.md「M7 #236」）
   const packSkills =
     config.packs.length === 0
       ? null
       : buildPackSkillsPlugin({
-          repoDir: worktree,
+          repoDir: checkedCwd(worktree),
           ref: baseCommit,
           projectDir,
           packs: config.packs,
@@ -1995,6 +2062,7 @@ async function runAttempts(
     if (perfBase !== null) return perfBase;
     const baseWorktree = `${worktree}-${PERF_BASE_DIR}`;
     git(["worktree", "add", "--quiet", "--detach", baseWorktree, baseCommit], worktree);
+    guardWorktree(baseWorktree);
     cleanups.push(() => {
       try {
         git(["worktree", "remove", "--force", baseWorktree], worktree);
@@ -2079,6 +2147,15 @@ async function runAttempts(
     if (stopBeforeWorker !== undefined) return stopBeforeWorker;
     const beforeWorker = stopIfExceeded();
     if (beforeWorker !== undefined) return beforeWorker;
+    const workerSandbox = sandbox.wrapper("worker", workDir);
+    const workerLogin = await refreshBefore("worker", attempt, workerSandbox);
+    if (workerLogin?.notLoggedIn === true) {
+      return returnIssue(notLoggedIn("worker", workerLogin), git(["rev-parse", "HEAD"], worktree));
+    }
+    if (workerLogin !== null) {
+      const afterLogin = stopIfExceeded();
+      if (afterLogin !== undefined) return afterLogin;
+    }
     const attemptStartedAt = new Date();
     const timing = (): Pick<AttemptRecord, "startedAt" | "finishedAt" | "durationMs"> => {
       const now = new Date();
@@ -2148,7 +2225,8 @@ async function runAttempts(
       traceFile: join(runDir, traceName),
       // 作業役がバックグラウンドに残したサーバーなどを止める（decisions.md「M5 #185」）
       cleanupDir: worktree,
-      sandbox: sandbox.wrapper("worker", workDir),
+      sandbox: workerSandbox,
+      loginRefreshed: workerLogin !== null && workerLogin.record.status !== "skipped",
     });
     reportSweep(output, attempt, "作業役", result.record.leftoverProcesses);
     budget.add(result.output?.costUsd ?? null);
@@ -2411,6 +2489,23 @@ async function runAttempts(
           blocked(gateSummary, null, "費用か時間の上限に達したので、評価役を起動しませんでした。"),
         );
         if (beforeEvaluator !== undefined) return beforeEvaluator;
+        const evaluatorSandbox = sandbox.wrapper("evaluator", workDir);
+        const evaluatorLogin = await refreshBefore("evaluator", attempt, evaluatorSandbox);
+        if (evaluatorLogin?.notLoggedIn === true) {
+          const failure = notLoggedIn("evaluator", evaluatorLogin);
+          blocked(gateSummary, null, failure.reason)();
+          return returnIssue(failure, headCommit);
+        }
+        if (evaluatorLogin !== null) {
+          const afterLogin = stopIfExceeded(
+            blocked(
+              gateSummary,
+              null,
+              "費用か時間の上限に達したので、評価役を起動しませんでした。",
+            ),
+          );
+          if (afterLogin !== undefined) return afterLogin;
+        }
         const evaluatorDir = `evaluator-${attempt}`;
         const evaluatorBudget = budget.status();
         const evaluatorLimits = launchLimits(evaluatorBudget, DEFAULT_EVALUATOR_TIMEOUT_MS);
@@ -2418,7 +2513,8 @@ async function runAttempts(
           writeInvestigationFiles(investigation.dir, investigation.collected);
         }
         evaluation = await evaluate({
-          sandbox: sandbox.wrapper("evaluator", workDir),
+          sandbox: evaluatorSandbox,
+          loginRefreshed: evaluatorLogin !== null && evaluatorLogin.record.status !== "skipped",
           issue,
           sections,
           incident: context.incident,
@@ -2526,7 +2622,7 @@ async function runAttempts(
           output.stdout(
             `${attempt} 回目：新旧の性能を測ります（新旧それぞれ暖機 1 回と ${perfSettings.runs} 回を交互に）\n`,
           );
-          const wrappers = perfWrappers(sandbox, base, workDir);
+          const wrappers = perfWrappers(sandbox, base, workDir, join(runDir, perfDir));
           const measured = await measurePerf({
             settings: perfSettings,
             dirs: { old: base.workDir, new: workDir },
@@ -3130,6 +3226,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     runId: summary.runId,
     issue: summary.issue,
     attempts: summary.attempts,
+    ...refreshesOf(summary),
     gate: context.gate,
     evaluation: context.evaluation,
     workerSummary: context.workerSummary,

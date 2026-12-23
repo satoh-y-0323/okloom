@@ -14,13 +14,14 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Mode, SandboxOutsideStage, SandboxSettings } from "./config.ts";
 import type { StackPack } from "./stack-pack.ts";
+import { GIT_DIR_FILES, worktreeOf } from "./worktree-guard.ts";
 
 /** 包む段。claude の 2 つと、検証ゲートの 3 つ（ベースの check も check）、性能の比較、テストの品質の道具の 2 つ */
 export const SANDBOX_STAGES = [
@@ -54,6 +55,22 @@ const CLAUDE_PROTECTED = [
   "hooks",
   "keybindings.json",
 ];
+
+/**
+ * claude の段で書き込みを許す、利用者の Claude Code の場所の中のディレクトリ（会話の記録・起動ごとの状態・シェルの状態）。
+ * 直下は読むだけにする。本物の claude（2.1.345）が書いた場所を確かめて決めた（docs/decisions.md「サンドボックスで
+ * 書ける場所の絞り込み」）。ログインの更新・設定のバックアップ・使った回数の記録は書けないが、claude は動く
+ */
+const CLAUDE_WRITABLE = ["projects", "session-env", "sessions", "shell-snapshots"] as const;
+
+/**
+ * claude が、`--plugin-dir` のプラグイン（okloom）の hook を起動する前に作るディレクトリ。直下を読むだけにするので先に作る。
+ * ないと hook を起動できず、作業役と評価役のツールがすべて止まる
+ */
+const PLUGIN_DATA_DIR = join("plugins", "data", "okloom-inline");
+
+/** git の共通ディレクトリの中で書き込みを許す場所。直下（設定・hook・まとめた参照）は読むだけにする */
+const GIT_WRITABLE = ["objects", "refs", "logs"] as const;
 
 /** 記録に残すコマンドの長さ */
 const COMMAND_CHARS = 300;
@@ -101,8 +118,10 @@ export type SandboxRecord = {
   readonly srt?: SrtUse;
   /** 段ごとに許した接続先 */
   readonly network: readonly { readonly stage: SandboxStage; readonly hosts: readonly string[] }[];
-  /** 書き込みを許した場所（コマンドの作業ディレクトリと claude の段の ~/.claude のほか） */
+  /** 書き込みを許した場所（コマンドの作業ディレクトリと、claude の段の claude と実行記録の場所のほか） */
   readonly writable: readonly string[];
+  /** okloom を動かしたディレクトリが、書き込みを許した場所の中にある（Linux。違うときと、この項目を足す前の記録では省略） */
+  readonly cwdWritable?: true;
   readonly commands: readonly SandboxCommandRecord[];
   /** observe で、許していないのに接続した先 */
   readonly observedHosts: readonly string[];
@@ -166,10 +185,14 @@ export type OpenSandboxOptions = {
   readonly gitCommonDir: string;
   readonly packs: readonly StackPack[];
   readonly env: NodeJS.ProcessEnv;
+  /** 実行記録の置き場所。作業役と評価役の hook が記録を書く */
+  readonly runDir?: string;
   /** observe で、許していない接続先に接続するたびに呼ぶ（`okloom init --commands --run` の案。docs/decisions.md「#374」） */
   readonly onObservedHost?: (host: string) => void;
   /** テスト用。省略時は process.platform */
   readonly platform?: NodeJS.Platform;
+  /** テスト用。省略時は process.cwd() */
+  readonly cwd?: string;
   /** テスト用に srt を差し替える。省略時は入っている srt を読み込む */
   readonly loadSrt?: () => Promise<Srt>;
   /** テスト用に、入っている srt の版を差し替える。省略時は installedSrtVersion */
@@ -191,6 +214,10 @@ export const SANDBOX_UNVERIFIED_MACOS =
 /** Linux だけの、防げていないこと。段ごとに別の localhost があるため */
 export const SANDBOX_UNVERIFIED_LINUX =
   "Linux では、中のコマンドが、このマシンの localhost で動いているサービスに接続しようとして失敗しても、つながらないふつうの失敗と見分けられず、止めた操作に残らない。現在の動作の記録し直しでも、その失敗の動きが正解として残りうる（サンドボックスの外の CI や手元で okloom baseline を動かしていれば、食い違いで落ちる。docs/decisions.md「#383」）";
+
+/** okloom を動かしたディレクトリが、書き込みを許した場所の中にあるとき */
+export const SANDBOX_CWD_WRITABLE =
+  "okloom を動かしたディレクトリが、サンドボックスで書き込みを許した場所（一時ディレクトリか設定の sandbox.allowWrite）の中にあるので、守りが効いているかを確かめられません。プロジェクトを一時ディレクトリの外に置くか、sandbox.allowWrite からプロジェクトの場所を外してください";
 
 /** settle が印を待ちきれなかったとき */
 const SANDBOX_UNSETTLED =
@@ -316,12 +343,34 @@ export function unsupportedReason(platform: NodeJS.Platform): string | null {
   return `この OS（${platform}）では効きません（srt が対応するのは macOS と Linux）`;
 }
 
+/**
+ * 実体のパス。worktree-guard.ts と同じく native で、シンボリックリンク・Windows の短い名前・大文字小文字の違いを解く
+ * （比べる 2 つのパスの書き方をそろえる）。まだない場所は、ある所までの親を解いて残りを足す
+ */
 function realOrSelf(path: string): string {
   try {
-    return realpathSync(path);
+    return realpathSync.native(path);
   } catch {
-    return path;
+    const parent = dirname(path);
+    return parent === path ? path : join(realOrSelf(parent), basename(path));
   }
+}
+
+/** 利用者の Claude Code の場所。claude と同じく、環境変数 CLAUDE_CONFIG_DIR があればそこ */
+function claudeHome(env: NodeJS.ProcessEnv): string {
+  const dir = env.CLAUDE_CONFIG_DIR;
+  return realOrSelf(dir === undefined || dir === "" ? join(homedir(), ".claude") : resolve(dir));
+}
+
+/**
+ * git の共通ディレクトリの中の、書き込みを許す場所。参照を reftable で持つリポジトリならその場所も。まだない場所は作る
+ * （srt は、ない場所への許可を飛ばす）
+ */
+function gitWritable(common: string): string[] {
+  const dirs = GIT_WRITABLE.map((name) => join(common, name));
+  for (const dir of dirs) mkdirSync(dir, { recursive: true });
+  const reftable = join(common, "reftable");
+  return existsSync(reftable) ? [...dirs, reftable] : dirs;
 }
 
 function expandHome(path: string): string {
@@ -359,7 +408,7 @@ function deniedPath(line: string): string | null {
  */
 type SrtConfig = {
   network: { allowedDomains: string[]; deniedDomains: string[]; allowLocalBinding?: boolean };
-  filesystem: { denyRead: string[]; allowWrite: string[]; denyWrite: string[] };
+  filesystem: { disabled?: boolean; denyRead: string[]; allowWrite: string[]; denyWrite: string[] };
 };
 type SrtAsk = (params: {
   host: string;
@@ -723,7 +772,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     .map(realOrSelf);
   const writable = [
     realOrSelf(options.worktreeDir),
-    common,
+    ...gitWritable(common),
     ...temps,
     ...settings.allowWrite.map((path) =>
       realOrSelf(
@@ -732,12 +781,14 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     ),
   ];
   const denyWrite = [join(common, "hooks"), join(common, "config"), ...packageDirs()];
-  const claudeDir = join(home, ".claude");
-  // claude の状態・ロック・ログ（試しで claude が書いた場所。docs/decisions.md「#348」）。~/.claude.json は家のディレクトリに
-  // 一時ファイルを作って置き換えるので中からは書き換えられないが、claude は書けなくても動く
+  const cwdWritable =
+    platform === "linux" &&
+    mode === "enforce" &&
+    writable.some((root) => isInsidePath(realOrSelf(options.cwd ?? process.cwd()), root));
+  const claudeDir = claudeHome(options.env);
   const claudeWritable = [
-    claudeDir,
-    join(home, ".claude.json"),
+    ...CLAUDE_WRITABLE.map((name) => join(claudeDir, name)),
+    ...(options.runDir === undefined ? [] : [realOrSelf(options.runDir)]),
     join(home, ".local", "state", "claude"),
     join(home, ".cache", "claude-cli-nodejs"),
     ...(platform === "darwin" ? [join(home, "Library", "Caches", "claude-cli-nodejs")] : []),
@@ -773,14 +824,25 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
 
   const scopeOf = (stage: SandboxStage, cwd: string, extra: readonly string[]) => {
     const claude = stage === "worker" || stage === "evaluator";
+    const worktrees = [options.worktreeDir, cwd, ...extra]
+      .map(worktreeOf)
+      .filter((found) => found !== null)
+      .filter((found) => found.commonDir === common);
+    const gitDirs = [...new Set(worktrees.map((found) => found.gitDir))];
     return {
       roots: [
         realOrSelf(cwd),
         ...extra.map(realOrSelf),
         ...writable,
+        ...gitDirs,
         ...(claude ? claudeWritable : []),
       ],
-      denies: [...denyWrite, ...(claude ? claudeDenyWrite : [])],
+      denies: [
+        ...denyWrite,
+        ...new Set(worktrees.map((found) => join(found.root, ".git"))),
+        ...gitDirs.flatMap((dir) => GIT_DIR_FILES.map((name) => join(dir, name))),
+        ...(claude ? claudeDenyWrite : []),
+      ],
     };
   };
   const noDenied = (): Entry["denied"] => [new Set(), new Set(), new Set()];
@@ -936,15 +998,20 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
         wrap: async (command) => {
           const id = randomBytes(16).toString("base64url");
           const scope = scopeOf(stage, cwd, extra.writable ?? []);
+          if (mode === "enforce" && (stage === "worker" || stage === "evaluator")) {
+            // srt は、ない場所への許可を飛ばすので、先に作る
+            for (const name of [...CLAUDE_WRITABLE, PLUGIN_DATA_DIR])
+              mkdirSync(join(claudeDir, name), { recursive: true });
+          }
           const wrapped = await srt.manager.wrapWithSandbox(
             command,
             undefined,
             {
-              filesystem: {
-                denyRead: [],
-                allowWrite: mode === "observe" ? ["/"] : scope.roots,
-                denyWrite: mode === "observe" ? [] : scope.denies,
-              },
+              // observe は止めずに記録だけを残す
+              filesystem:
+                mode === "observe"
+                  ? { disabled: true, denyRead: [], allowWrite: [], denyWrite: [] }
+                  : { denyRead: [], allowWrite: scope.roots, denyWrite: scope.denies },
             },
             undefined,
             { commandId: id, commandText: command.slice(0, COMMAND_CHARS) },
@@ -999,6 +1066,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           hosts: [...new Set([...hosts, ...(extraHosts.get(stage) ?? [])])].sort(),
         })),
         writable,
+        ...(cwdWritable ? { cwdWritable: true as const } : {}),
         commands: entries.map((entry) => ({
           stage: entry.stage,
           command: entry.command,
@@ -1056,13 +1124,18 @@ export function sandboxOutsideItems(record: SandboxRecord | null | undefined): s
  * 承認判定の規則 sandbox_unverified に渡す、確かめられなかったこと。
  * - enforce で使おうとした srt の版の問題（#382）。効いたかどうかではなく版だけで決める：違う版で壊れて使えなかったときを
  *   通すと、違う版で動いたときより守りが弱いのに自動マージへ進む
+ * - Linux の enforce で、okloom を動かしたディレクトリが書き込みを許した場所の中にある
  * - 現在の動作の記録し直しの間に止めた接続（#383）。つながらないときの動きが正解として残り、同じように止まる
  *   検証ゲートの差分テストでは見つからない。経路のない送信は observe でも届かないので、observe でも数える
  */
 export function sandboxUnverifiedItems(record: SandboxRecord | null | undefined): string[] {
   if (record === null || record === undefined) return [];
   const version = record.mode === "enforce" ? srtVersionProblem(record.srt) : null;
-  return [...(version === null ? [] : [version]), ...blockedRerecordItems(record)];
+  return [
+    ...(version === null ? [] : [version]),
+    ...(record.cwdWritable === true ? [SANDBOX_CWD_WRITABLE] : []),
+    ...blockedRerecordItems(record),
+  ];
 }
 
 function blockedRerecordItems(record: SandboxRecord): string[] {

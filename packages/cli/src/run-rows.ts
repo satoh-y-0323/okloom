@@ -204,7 +204,7 @@ export function rowOf(loaded: LoadedRun): RunRow | null {
     attempts: run.attempts.length,
     firstAttemptPassed: run.attempts[0]?.outcome === "passed",
     mergedByOkloom: run.merge !== null && run.merge.mergeCommit !== null,
-    costUsd: totalCostUsd(run.attempts),
+    costUsd: totalCostUsd(run),
     cause: isRunFailure(run) ? causeId(classifyFailure(loaded).cause.id) : null,
     attemptCauses: [
       ...new Set(

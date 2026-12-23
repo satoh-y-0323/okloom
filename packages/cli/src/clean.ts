@@ -41,6 +41,7 @@ import {
   originLocks,
 } from "./remote-lock.ts";
 import { hasPendingStagingCleanup, retryRunStagingCleanup } from "./staging-cleanup.ts";
+import { checkedCwd, guardLeftWorktree, worktreeGit } from "./worktree-guard.ts";
 
 /** eval.ts の EVAL_RESULT_FILE の写し（eval.ts → run.ts → clean.ts の循環を避ける。clean.test.ts が食い違いを検出する） */
 export const EVAL_RESULT_FILE_COPY = "result.json";
@@ -86,7 +87,11 @@ okloom eval・okloom compare の採点（okloom/evals/）が残した worktree �
 `;
 
 function git(args: readonly string[], cwd: string): { ok: boolean; out: string } {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = spawnSync("git", worktreeGit(args, cwd), {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+  });
   if (result.error !== undefined) {
     return { ok: false, out: `git を起動できません: ${result.error.message}` };
   }
@@ -127,7 +132,7 @@ function removeLeftoverEvidence(run: RunRecord): void {
   let config: ReturnType<typeof readConfigAtRef>;
   try {
     config = readConfigAtRef({
-      repoDir: run.worktree,
+      repoDir: checkedCwd(run.worktree),
       ref: run.base.commit,
       projectDir: run.projectDir,
     });
@@ -169,10 +174,15 @@ export async function cleanRun(
       const text = formatSweep(sweep, "実行");
       if (text !== null) processes.push(...text.split("\n"));
     }
-    if (!options.dryRun && !options.force) removeLeftoverEvidence(run);
-    const result = options.dryRun
-      ? { ok: true, out: "" }
-      : git(["worktree", "remove", ...(options.force ? ["--force"] : []), run.worktree], repoDir);
+    // 作業役の動いた worktree の中では、git の設定が作ったときのままのときだけ git を動かす（--force は中を見ない）
+    const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoDir);
+    const unchanged = options.force || (common.ok && guardLeftWorktree(run.worktree, common.out));
+    if (!options.dryRun && !options.force && unchanged) removeLeftoverEvidence(run);
+    const result = !unchanged
+      ? { ok: false, out: "worktree の git の設定が、作ったときから変わっています" }
+      : options.dryRun
+        ? { ok: true, out: "" }
+        : git(["worktree", "remove", ...(options.force ? ["--force"] : []), run.worktree], repoDir);
     if (result.ok) {
       removed.push(label);
     } else {

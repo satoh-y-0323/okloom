@@ -68,6 +68,7 @@ import {
 import { withoutCredentials } from "./investigation.ts";
 import { type IssueSections, parseIssueBody } from "./issue.ts";
 import { writeProcessMark } from "./liveness.ts";
+import { type LoginRefresh, type LoginRefreshRecord, refreshLogin } from "./login-refresh.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { overlayPack } from "./pack.ts";
 import {
@@ -126,6 +127,7 @@ import {
   type InspectionTally,
   tallyInspections,
 } from "./trace-inspection.ts";
+import { checkedCwd, guardWorktree, worktreeGit } from "./worktree-guard.ts";
 
 /** result.json の版。形を変えたら上げ、decisions.md に書く（3：ハーネスを、動いている CLI の場所から記録する。M4 #119） */
 export const EVAL_RESULT_VERSION = 3;
@@ -234,6 +236,11 @@ export type EvalRunResult = {
    * modes.sandbox が off のとき・採点する前に止まったとき・足す前の結果にはない）
    */
   readonly gradingSandbox?: SandboxRecord;
+  /**
+   * 採点の評価役の起動の直前に、サンドボックスの外でログインを更新した記録（login-refresh.ts。版 3 のまま足した項目。
+   * enforce で効いているときだけにある）。費用は gradingCostUsd に入れる
+   */
+  readonly gradingLoginRefresh?: LoginRefreshRecord;
 };
 
 /**
@@ -750,7 +757,11 @@ export function placeCheckFiles(
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = spawnSync("git", worktreeGit(args, cwd), {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+  });
   if (result.error !== undefined)
     throw new EvalCommandError(`git を起動できません: ${result.error.message}`);
   if (result.status !== 0) {
@@ -1179,9 +1190,11 @@ function checkEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
  * 事例の checks を、最後のコミットのプロジェクトのディレクトリで確かめる。criterion は検証に合格したときだけ、
  * 評価役（okloom:evaluator）を作業とは別に 1 回起動し、完了条件として判定させる。command の前に設定の setup を動かす
  */
-async function runChecks(
-  context: CheckContext,
-): Promise<{ checks: CheckResult[]; gradingCostUsd: number | null }> {
+async function runChecks(context: CheckContext): Promise<{
+  checks: CheckResult[];
+  gradingCostUsd: number | null;
+  gradingLoginRefresh?: LoginRefreshRecord;
+}> {
   const { evalCase, runDir, workDir } = context;
   const checks: (CheckResult | undefined)[] = evalCase.checks.map(() => undefined);
   const set = (result: CheckResult): void => {
@@ -1212,6 +1225,7 @@ async function runChecks(
 
   // criterion：評価役で判定する（検証に合格したときだけ）
   let gradingCostUsd: number | null = null;
+  let login: LoginRefresh | null = null;
   const criteria = indexed.flatMap(({ check, index }) =>
     check.kind === "criterion" ? [{ text: check.text, index }] : [],
   );
@@ -1227,6 +1241,17 @@ async function runChecks(
         });
       }
     } else {
+      const wrapper = sandbox.wrapper("evaluator", workDir);
+      // 試行のループと同じく、enforce の中で起動する直前に外でログインを更新する。ログインしていなければ、評価役が
+      // 判定できなかったものとして残る
+      if (context.config.modes.sandbox === "enforce" && wrapper?.inside === true) {
+        login = await refreshLogin({
+          before: "evaluator",
+          attempt: 1,
+          parentDir: dirname(context.worktree),
+          env: context.env,
+        });
+      }
       const grading = await evaluate({
         issue: { number: 0, title: evalCase.title, url: evalCase.source?.issue ?? "" },
         sections: { ...context.sections, done: criteria.map((c) => `- ${c.text}`).join("\n") },
@@ -1238,9 +1263,10 @@ async function runChecks(
         env: { ...context.env, OKLOOM_EVAL_ID: context.evalId },
         // 採点の評価役にも秘密らしいファイルの守りを当てる（記録はこの実行の置き場所。M5 #179）
         runId: basename(runDir),
-        sandbox: sandbox.wrapper("evaluator", workDir),
+        sandbox: wrapper,
+        loginRefreshed: login !== null && login.record.status !== "skipped",
       });
-      gradingCostUsd = grading.costUsd ?? 0;
+      gradingCostUsd = (grading.costUsd ?? 0) + (login?.record.costUsd ?? 0);
       for (const [i, { index }] of criteria.entries()) {
         const verdict = grading.verdict?.criteria.find((v) => v.index === i + 1);
         set({
@@ -1383,7 +1409,11 @@ async function runChecks(
       detail: `${check.detail}。サンドボックスの中で動かし、接続先 ${denied.hosts.length === 0 ? "なし" : denied.hosts.join("、")} と書き込み ${denied.writes} 件を止めた（中で動かないだけなら、設定の sandbox に許可を足す）`,
     };
   }
-  return { checks: checks as CheckResult[], gradingCostUsd };
+  return {
+    checks: checks as CheckResult[],
+    gradingCostUsd,
+    ...(login === null ? {} : { gradingLoginRefresh: login.record }),
+  };
 }
 
 /** 設定が重ねる組織パックの差し替え（`--pack <名前>=<dir|none>`）。dir が null ならパックを外す */
@@ -1498,6 +1528,7 @@ async function runCase(
   try {
     mkdirSync(join(context.stateDir, "worktrees"), { recursive: true });
     git(["worktree", "add", "--quiet", "-b", branch, worktree, evalCase.base], repoRoot);
+    guardWorktree(worktree);
   } catch (error) {
     return aborted(`worktree を作れません: ${messageOf(error)}`);
   }
@@ -1513,7 +1544,11 @@ async function runCase(
   if (context.packOverride !== undefined) {
     try {
       base = applyPackOverride(context.packOverride, evalCase, worktree, projectDir);
-      resolvedConfig = readResolvedConfigAtRef({ repoDir: worktree, ref: base, projectDir });
+      resolvedConfig = readResolvedConfigAtRef({
+        repoDir: checkedCwd(worktree),
+        ref: base,
+        projectDir,
+      });
     } catch (error) {
       return aborted(
         `組織パック ${context.packOverride.name} を差し替えられません: ${messageOf(error)}`,
@@ -1527,7 +1562,11 @@ async function runCase(
       const removed = applyInstructionRemovals(context.removals, evalCase, worktree);
       base = removed.base;
       removedInstructions = removed.applied;
-      resolvedConfig = readResolvedConfigAtRef({ repoDir: worktree, ref: base, projectDir });
+      resolvedConfig = readResolvedConfigAtRef({
+        repoDir: checkedCwd(worktree),
+        ref: base,
+        projectDir,
+      });
     } catch (error) {
       return aborted(`指示を外せません: ${messageOf(error)}`);
     }
@@ -1665,6 +1704,7 @@ async function runCase(
   let checks: CheckResult[];
   let gradingCostUsd: number | null = null;
   let gradingSandbox: SandboxRecord | undefined;
+  let gradingLoginRefresh: LoginRefreshRecord | undefined;
   // 採点でも、調査キットの認証情報を setup・command・評価役に渡さない（#383）
   const gradingEnv = withoutCredentials(context.env, config.investigation);
   try {
@@ -1677,9 +1717,15 @@ async function runCase(
     git(["reset", "--hard", "--quiet", "HEAD"], worktree);
     git(["clean", "-fdq"], worktree);
     // 試行のループのサンドボックスはもう閉じているので、同じ設定で開き直す
-    const sandbox = await openWorktreeSandbox({ config, worktree, projectDir, env: gradingEnv });
+    const sandbox = await openWorktreeSandbox({
+      config,
+      worktree,
+      projectDir,
+      env: gradingEnv,
+      runDir,
+    });
     try {
-      ({ checks, gradingCostUsd } = await runChecks({
+      ({ checks, gradingCostUsd, gradingLoginRefresh } = await runChecks({
         evalCase,
         config,
         workDir,
@@ -1735,7 +1781,7 @@ async function runCase(
       record.approval === null
         ? null
         : { autoMerge: record.approval.autoMerge, rules: record.approval.hits.map((h) => h.rule) },
-    costUsd: totalCostUsd(record.attempts),
+    costUsd: totalCostUsd(record),
     gradingCostUsd,
     durationMs: record.durationMs ?? 0,
     attempts: record.attempts.length,
@@ -1749,6 +1795,7 @@ async function runCase(
     testQuality: evalTestQualityOf(record.attempts),
     ...(removedInstructions === undefined ? {} : { removedInstructions }),
     ...(gradingSandbox === undefined ? {} : { gradingSandbox }),
+    ...(gradingLoginRefresh === undefined ? {} : { gradingLoginRefresh }),
   };
   output.stdout(
     `事例 ${evalCase.id}（${round} 回目${effortChoice === "selector" ? "" : `、effort ${effortChoice}`}）: ${result.matched ? "合った" : "合わなかった"}（結末 ${outcome}、期待 ${evalCase.expect}）\n`,
@@ -1758,7 +1805,7 @@ async function runCase(
 
 /** git の出力をそのまま（trim せずに）返す */
 function gitRaw(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", args, {
+  const result = spawnSync("git", worktreeGit(args, cwd), {
     cwd,
     encoding: "utf8",
     windowsHide: true,

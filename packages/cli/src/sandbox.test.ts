@@ -1,8 +1,17 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { after, test } from "node:test";
 import { perfBaseWrapper, perfWrappers } from "./perf.ts";
 import {
@@ -16,6 +25,7 @@ import {
   probeFailureReason,
   quoteArgv,
   registryHosts,
+  SANDBOX_CWD_WRITABLE,
   SANDBOX_UNVERIFIED_LINUX,
   SANDBOX_UNVERIFIED_MACOS,
   type SandboxRecord,
@@ -34,6 +44,8 @@ import { loadPacks } from "./stack-pack.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "okloom-sandbox-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
+/** 作業役の段を包むと claude の場所の中にディレクトリを作るので、利用者の本物の場所を使わない */
+const claudeEnv = { CLAUDE_CONFIG_DIR: join(dir, "claude-config") };
 
 test("quoteArgv：シェルの 1 行にして、引数の区切りと中身をそのまま渡す", () => {
   const argv = [
@@ -114,7 +126,7 @@ test("効かない OS では、理由を持った unavailable のセッション
     projectAbs: dir,
     gitCommonDir: join(dir, ".git"),
     packs: [],
-    env: {},
+    env: claudeEnv,
     platform: "win32",
   });
   assert.equal(session.status, "unavailable");
@@ -130,7 +142,7 @@ test("効かない OS では、理由を持った unavailable のセッション
     projectAbs: dir,
     gitCommonDir: join(dir, ".git"),
     packs: [],
-    env: {},
+    env: claudeEnv,
   });
   assert.equal(off.status, "off");
   assert.equal(off.wrapper("check", dir), null);
@@ -348,7 +360,7 @@ const openFake = (srt: Srt, platform: NodeJS.Platform, settleLimitMs = 60_000) =
     projectAbs: dir,
     gitCommonDir: dir,
     packs: [],
-    env: {},
+    env: claudeEnv,
     platform,
     loadSrt: async () => srt,
     srtVersion: () => SRT_VERSION,
@@ -455,7 +467,7 @@ test("性能の比較：プロジェクトがサブディレクトリにあっ�
       projectAbs: workDir,
       gitCommonDir: join(root, "git"),
       packs: [],
-      env: {},
+      env: claudeEnv,
       platform: "linux",
       loadSrt: async () => fake.srt,
       srtVersion: () => SRT_VERSION,
@@ -466,16 +478,24 @@ test("性能の比較：プロジェクトがサブディレクトリにあっ�
       wrapped?.finish();
       return fake.filesystems.at(-1)?.allowWrite ?? [];
     };
-    const { old, new: candidate } = perfWrappers(session, perfBase, workDir);
+    const perfDir = join(root, "perf-1");
+    const { old, new: candidate } = perfWrappers(session, perfBase, workDir, perfDir);
     const allowed = await allowOf(candidate);
     assert.ok(allowed.includes(worktree), allowed.join("\n"));
+    // 性能の比較のコマンドは、結果のディレクトリに書ける。隣のログには書けない
+    const results = join(perfDir, "results");
+    assert.ok(allowed.includes(results), allowed.join("\n"));
+    assert.ok(!allowed.includes(perfDir), allowed.join("\n"));
     const expected = allowed.map((path) =>
       path === worktree || path === workDir ? path.replace(worktree, base.worktree) : path,
     );
-    for (const wrapper of [old, perfBaseWrapper(session, "setup", perfBase)]) {
+    for (const [wrapper, needed] of [
+      [old, expected],
+      [perfBaseWrapper(session, "setup", perfBase), expected.filter((path) => path !== results)],
+    ] as const) {
       const actual = await allowOf(wrapper);
       assert.deepEqual(
-        expected.filter((path) => !actual.includes(path)),
+        needed.filter((path) => !actual.includes(path)),
         [],
         `${project}：ベースの側だけ書けない場所があります\n${actual.join("\n")}`,
       );
@@ -500,7 +520,7 @@ const openWith = (options: {
     projectAbs: dir,
     gitCommonDir: dir,
     packs: [],
-    env: {},
+    env: claudeEnv,
     platform: options.platform ?? "linux",
     loadSrt: options.load ?? (async () => fakeSrt(() => {}).srt),
     srtVersion: () => options.version,
@@ -719,5 +739,215 @@ test("macOS の本物の記録から、接続先が読めた接続だけを人�
       // 版の問題の文と区別できる
       assert.match(items[0] ?? "", /^現在の動作の記録し直しの間に/);
     }
+  }
+});
+
+/** コミットのあるリポジトリと、その worktree を作る */
+function repoWithWorktree(name: string): { repo: string; common: string; worktree: string } {
+  const root = join(realpathSync.native(dir), name);
+  const repo = join(root, "repo");
+  const worktree = join(root, "wt");
+  mkdirSync(repo, { recursive: true });
+  const git = (...args: string[]): void => {
+    const result = spawnSync(
+      "git",
+      ["-c", "user.name=okloom-test", "-c", "user.email=okloom-test@example.invalid", ...args],
+      { cwd: repo, encoding: "utf8" },
+    );
+    assert.equal(result.status, 0, result.stderr);
+  };
+  git("init", "--quiet");
+  git("commit", "--quiet", "--allow-empty", "-m", "初期");
+  git("worktree", "add", "--quiet", "--detach", worktree);
+  return { repo, common: join(repo, ".git"), worktree };
+}
+
+/** 偽の srt で開き、段のコマンドを包んだときに srt へ渡した書き込みの許可を返す */
+async function filesystemOf(options: {
+  readonly name: string;
+  readonly mode?: "observe" | "enforce";
+  readonly stage: "worker" | "evaluator" | "check";
+  readonly env?: NodeJS.ProcessEnv;
+  /** 同じ場所の、別の書き方のパスにして渡す */
+  readonly spell?: (path: string) => string;
+}) {
+  const spell = options.spell ?? ((path) => path);
+  const { common, worktree } = repoWithWorktree(options.name);
+  const fake = fakeSrt(() => {});
+  const runDir = join(common, "okloom", "runs", "run-1");
+  mkdirSync(runDir, { recursive: true });
+  const session = await openSandbox({
+    mode: options.mode ?? "enforce",
+    settings: { allow: [], deny: [], allowWrite: [], outside: [] },
+    worktreeDir: spell(worktree),
+    projectAbs: spell(worktree),
+    gitCommonDir: spell(common),
+    packs: [],
+    env: options.env ?? claudeEnv,
+    runDir: spell(runDir),
+    platform: "linux",
+    loadSrt: async () => fake.srt,
+    srtVersion: () => SRT_VERSION,
+  });
+  (await session.wrapper(options.stage, spell(worktree))?.wrap("true"))?.finish();
+  await session.close();
+  const filesystem = fake.filesystems.at(-1);
+  assert.ok(filesystem !== undefined);
+  return { filesystem, common, worktree, runDir };
+}
+
+test("claude の段で書ける場所は、claude が要る所だけ。直下と設定の場所は許さず、要る場所は先に作る", async () => {
+  for (const [name, env, claudeDir] of [
+    ["claude-config", claudeEnv, join(realpathSync.native(dir), "claude-config")],
+    [
+      "claude-other",
+      { CLAUDE_CONFIG_DIR: join(dir, "other-config") },
+      join(realpathSync.native(dir), "other-config"),
+    ],
+  ] as const) {
+    for (const stage of ["worker", "evaluator"] as const) {
+      mkdirSync(claudeDir, { recursive: true });
+      const { filesystem } = await filesystemOf({ name: `${name}-${stage}`, stage, env });
+      const inside = filesystem.allowWrite.filter((path) => path.startsWith(claudeDir + sep));
+      const names = ["projects", "session-env", "sessions", "shell-snapshots"];
+      assert.deepEqual(
+        inside,
+        names.map((n) => join(claudeDir, n)),
+      );
+      for (const path of inside) assert.ok(existsSync(path), path);
+      // 家の直下のファイルも許さない
+      assert.equal(
+        filesystem.allowWrite.some((path) => path.endsWith(".claude.json")),
+        false,
+      );
+    }
+  }
+  const { filesystem } = await filesystemOf({ name: "claude-check", stage: "check" });
+  assert.equal(
+    filesystem.allowWrite.some((path) => path.includes("claude-config")),
+    false,
+  );
+});
+
+/** root の、同じ場所を指す別の書き方。この OS とファイルシステムで使えるものだけ */
+function otherSpellings(root: string): [string, string][] {
+  const link = `${root}-link`;
+  symlinkSync(root, link, "junction");
+  const found: [string, string][] = [["リンク", link]];
+  const upper = join(dirname(root), basename(root).toUpperCase());
+  if (existsSync(upper)) found.push(["大文字小文字", upper]);
+  if (process.platform === "win32") {
+    const result = spawnSync("cmd.exe", ["/d", "/c", `for %I in ("${root}") do @echo %~sI`], {
+      encoding: "utf8",
+      windowsVerbatimArguments: true,
+    });
+    const short = result.stdout.trim();
+    // 短い名前を作らない設定のドライブでは、長い名前のまま返る
+    if (short !== "" && short !== root) found.push(["短い名前", short]);
+  }
+  return found;
+}
+
+test("渡したパスの書き方（リンク・短い名前・大文字小文字）が違っても、書ける場所と書かせない場所は変わらない", async () => {
+  const name = "other spellings";
+  const root = join(realpathSync.native(dir), name);
+  const claudeDir = join(root, "claude");
+  // まだない Claude Code の場所でも、親の書き方をそろえる
+  const expected = await filesystemOf({
+    name,
+    stage: "worker",
+    env: { CLAUDE_CONFIG_DIR: claudeDir },
+  });
+  assert.ok(expected.filesystem.denyWrite.includes(join(expected.worktree, ".git")));
+  for (const [label, other] of otherSpellings(root)) {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    const { filesystem } = await filesystemOf({
+      name,
+      stage: "worker",
+      env: { CLAUDE_CONFIG_DIR: join(other, "claude") },
+      spell: (path) => join(other, relative(root, path)),
+    });
+    assert.deepEqual(filesystem, expected.filesystem, label);
+  }
+});
+
+test("claude が hook の前に作るディレクトリを先に作る。書き込みは許さない", async () => {
+  const { filesystem } = await filesystemOf({
+    name: "plugin-data",
+    stage: "worker",
+    env: { CLAUDE_CONFIG_DIR: join(dir, "plugin-config") },
+  });
+  assert.ok(existsSync(join(dir, "plugin-config", "plugins", "data", "okloom-inline")));
+  assert.equal(
+    filesystem.allowWrite.some((path) => path.includes("plugins")),
+    false,
+  );
+});
+
+test("git の共通ディレクトリで書ける場所は、コミットに要る所と、自分の worktree の分だけ", async () => {
+  const { filesystem, common, worktree, runDir } = await filesystemOf({
+    name: "git-writable",
+    stage: "worker",
+  });
+  const inside = filesystem.allowWrite.filter((path) => path.startsWith(common));
+  assert.deepEqual(
+    inside.sort(),
+    [
+      join(common, "logs"),
+      join(common, "objects"),
+      runDir,
+      join(common, "refs"),
+      join(common, "worktrees", "wt"),
+    ].sort(),
+  );
+  for (const path of [
+    join(worktree, ".git"),
+    join(common, "worktrees", "wt", "commondir"),
+    join(common, "worktrees", "wt", "gitdir"),
+    join(common, "worktrees", "wt", "config.worktree"),
+  ]) {
+    assert.ok(filesystem.denyWrite.includes(path), path);
+  }
+  // 検証ゲートのコマンドには、実行記録の場所を許さない
+  const check = await filesystemOf({ name: "git-writable-check", stage: "check" });
+  assert.equal(check.filesystem.allowWrite.includes(check.runDir), false);
+});
+
+test("observe は書き込みを制限せず、記録だけを残す", async () => {
+  const { filesystem } = await filesystemOf({
+    name: "observe-fs",
+    stage: "worker",
+    mode: "observe",
+  });
+  assert.equal(filesystem.disabled, true);
+});
+
+test("Linux の enforce で、okloom を動かしたディレクトリが書ける場所の中にあれば、人に回す", async () => {
+  const outside = join(process.cwd(), "somewhere");
+  for (const [platform, mode, cwd, flagged] of [
+    ["linux", "enforce", dir, true],
+    ["linux", "enforce", outside, false],
+    ["linux", "observe", dir, false],
+    ["darwin", "enforce", dir, false],
+  ] as const) {
+    const session = await openSandbox({
+      mode,
+      settings: { allow: [], deny: [], allowWrite: [], outside: [] },
+      worktreeDir: dir,
+      projectAbs: dir,
+      gitCommonDir: dir,
+      packs: [],
+      env: claudeEnv,
+      platform,
+      cwd,
+      loadSrt: async () => fakeSrt(() => {}).srt,
+      srtVersion: () => SRT_VERSION,
+      settleLimitMs: 50,
+    });
+    const record = session.record();
+    await session.close();
+    const label = `${platform} ${mode} ${cwd}`;
+    assert.equal(record.cwdWritable, flagged ? true : undefined, label);
+    assert.equal(sandboxUnverifiedItems(record).includes(SANDBOX_CWD_WRITABLE), flagged, label);
   }
 });

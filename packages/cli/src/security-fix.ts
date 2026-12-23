@@ -55,6 +55,7 @@ import {
 import { securityForgeRefusal } from "./security-forge.ts";
 import { stackNotesAtRef } from "./stack-pack.ts";
 import { chooseStrategy } from "./strategy.ts";
+import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
 
 /** 作業役と評価役に渡す Issue の題名。人のファイルからも報告からも取らない、決まった文 */
 export const FIX_TASK_TITLE = "セキュリティの修正";
@@ -234,7 +235,7 @@ export function deliveryLeaks(
 }
 
 function git(args: readonly string[], cwd: string, env?: NodeJS.ProcessEnv): string {
-  const result = spawnSync("git", args, {
+  const result = spawnSync("git", worktreeGit(args, cwd), {
     cwd,
     encoding: "utf8",
     windowsHide: true,
@@ -438,6 +439,7 @@ export async function securityFixCommand(
   try {
     mkdirSync(join(stateDir, "worktrees"), { recursive: true });
     git(["worktree", "add", "--quiet", "-b", branch, worktree, base], info.top);
+    guardWorktree(worktree);
   } catch (error) {
     say(`worktree を作れません: ${messageOf(error)}`);
     return 1;

@@ -18,6 +18,7 @@ import {
   srtVersionProblem,
 } from "./sandbox.ts";
 import { loadPacks } from "./stack-pack.ts";
+import { worktreeGit } from "./worktree-guard.ts";
 
 /** 接続先につなごうとしたコマンド */
 export type HostSource = { readonly stage: Stage; readonly command: string };
@@ -128,7 +129,7 @@ export async function openObserver(options: {
   readonly say: (text: string) => void;
 }): Promise<{ ok: true; observer: Observer } | { ok: false; reason: string }> {
   const { settings, worktreeDir, projectAbs, execute, say } = options;
-  const common = spawnSync("git", ["rev-parse", "--git-common-dir"], {
+  const common = spawnSync("git", worktreeGit(["rev-parse", "--git-common-dir"], worktreeDir), {
     cwd: worktreeDir,
     encoding: "utf8",
     windowsHide: true,

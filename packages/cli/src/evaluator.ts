@@ -55,6 +55,7 @@ import {
 import type { CommandWrapper } from "./sandbox.ts";
 import type { LinkTest } from "./test-links.ts";
 import type { Trace } from "./trace.ts";
+import { worktreeGit } from "./worktree-guard.ts";
 
 /** 評価役のエージェント定義（plugin/agents/evaluator.md） */
 export const EVALUATOR_AGENT = "okloom:evaluator";
@@ -414,6 +415,8 @@ export type EvaluateOptions = {
   readonly maxBudgetUsd?: number;
   /** effort（`--effort`）。省略時は渡さず、claude の既定（docs/decisions.md「M5 #165」） */
   readonly effort?: Effort;
+  /** 起動の直前に、サンドボックスの外でログインを更新したか（claude.ts の loginRefreshed） */
+  readonly loginRefreshed?: boolean;
   /** 費用と時間の残りを書いた節（budget.ts の formatBudgetSection）。プロンプトに入れる */
   readonly budget?: string;
   /** claude に渡す環境変数のもと。hook の見分けに使う OKLOOM_RUN_ID などは取り除く。省略時は process.env */
@@ -1034,7 +1037,7 @@ ${fence(input.diff, "diff")}
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", ["-c", "core.quotepath=false", ...args], {
+  const result = spawnSync("git", worktreeGit(["-c", "core.quotepath=false", ...args], cwd), {
     cwd,
     encoding: "utf8",
     windowsHide: true,
@@ -1206,6 +1209,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     // 評価役がテストなどで起動して残したプロセスも止める（decisions.md「M5 #185」）
     cleanupDir: worktreeDir,
     sandbox: options.sandbox,
+    ...(options.loginRefreshed === undefined ? {} : { loginRefreshed: options.loginRefreshed }),
     recordFile: join(outDir, EVALUATOR_RECORD_FILE),
     traceFile: join(outDir, EVALUATOR_TRACE_FILE),
   });

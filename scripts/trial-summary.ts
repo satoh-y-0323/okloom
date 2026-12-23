@@ -125,7 +125,7 @@ export function summarizeRun({ run, stopHook, preToolUseHook }: LoadedRun): Tria
             },
       observed: a.observed.map((o) => `${o.target}/${o.kind}`),
     })),
-    costUsd: Math.round(totalCostUsd(run.attempts) * 100) / 100,
+    costUsd: Math.round(totalCostUsd(run) * 100) / 100,
     pullRequest: run.pullRequest,
     stopHook: countDecisions(stopHook),
     preToolUseHook: countDecisions(preToolUseHook),

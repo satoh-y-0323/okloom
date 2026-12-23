@@ -526,7 +526,7 @@ export function computeMetrics(input: MetricsInput): Metrics {
       outcome: outcomeOf({ ...last, mergedByOkloom: mergedByOkloom(last) }, input.pullRequests),
       runs: issueRuns.length,
       attempts: issueRuns.reduce((sum, r) => sum + r.attempts.length, 0),
-      costUsd: issueRuns.reduce((sum, r) => sum + totalCostUsd(r.attempts), 0),
+      costUsd: issueRuns.reduce((sum, r) => sum + totalCostUsd(r), 0),
       durationSeconds: Math.round(
         issueRuns.reduce((sum, r) => sum + (r.durationMs ?? 0), 0) / 1000,
       ),

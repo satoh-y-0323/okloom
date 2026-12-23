@@ -40,6 +40,7 @@ import {
 } from "./readiness.ts";
 import type { ReadinessCriterion, ReadinessRecord } from "./records.ts";
 import { installedSrtVersion, SRT_VERSION, srtGuide } from "./sandbox.ts";
+import { worktreeGit } from "./worktree-guard.ts";
 
 export const READY_HELP = `使い方: okloom ready [オプション]
 
@@ -269,7 +270,7 @@ function readVerifySkill(projectDir: string): string | null {
 }
 
 function headOf(root: string): string | null {
-  const result = spawnSync("git", ["rev-parse", "--verify", "HEAD"], {
+  const result = spawnSync("git", worktreeGit(["rev-parse", "--verify", "HEAD"], root), {
     cwd: root,
     encoding: "utf8",
     windowsHide: true,

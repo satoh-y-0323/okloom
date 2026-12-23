@@ -16,6 +16,7 @@ import { after } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type LoadedRun, readRunRecords, runsDirOf } from "../records.ts";
 import { type CliRun, fakeLogs, runCli, startCli } from "./cli-run.ts";
+import { e2eProjectsDir } from "./e2e-projects-dir.ts";
 import type { FakeRun } from "./fake-claude.ts";
 import type { FakeGhCheck, FakeGhIssue, FakeGhState } from "./fake-gh.ts";
 import { isolatedHome } from "./isolated-home.ts";
@@ -24,7 +25,11 @@ import { MERGE_SAFETY_TIMEOUT_MS } from "./merge-timing.ts";
 export const fakeClaude = fileURLToPath(new URL("./fake-claude.ts", import.meta.url));
 export const fakeGh = fileURLToPath(new URL("./fake-gh.ts", import.meta.url));
 export const workDir = mkdtempSync(join(tmpdir(), "okloom-merge-e2e-"));
-after(() => rmSync(workDir, { recursive: true, force: true }));
+/** okloom を動かす clone・worktree・家の置き場所 */
+const projectsDir = e2eProjectsDir("okloom-merge-e2e-");
+after(() => {
+  for (const path of [workDir, projectsDir]) rmSync(path, { recursive: true, force: true });
+});
 
 const { NODE_TEST_CONTEXT: _, ...baseEnv } = process.env;
 
@@ -107,7 +112,8 @@ export function fixture(name: string, seedFiles: Record<string, string> = {}) {
   const dir = join(workDir, name);
   const seed = join(dir, "seed");
   const remote = join(dir, "remote.git");
-  const user = join(dir, "user");
+  const place = join(projectsDir, name);
+  const user = join(place, "user");
   const side = join(dir, "side");
   mkdirSync(seed, { recursive: true });
   git(["init", "--quiet", "--initial-branch=main"], seed);
@@ -129,6 +135,10 @@ export function fixture(name: string, seedFiles: Record<string, string> = {}) {
   const remoteMain = () => git(["rev-parse", "refs/heads/main"], remote);
   return {
     dir,
+    /** worktree の置き場所（OKLOOM_HOME） */
+    home: join(place, "home"),
+    /** 起動する CLI の家のディレクトリを作る場所 */
+    place,
     remote,
     user,
     side,
@@ -209,8 +219,8 @@ export function runArgs(
       logs: fakeLogs({ ghState: f.ghState, script: scriptPath }),
       env: {
         ...baseEnv,
-        ...isolatedHome(f.dir),
-        OKLOOM_HOME: join(f.dir, "home"),
+        ...isolatedHome(f.place),
+        OKLOOM_HOME: f.home,
         OKLOOM_GH: fakeGh,
         OKLOOM_FAKE_GH_STATE: f.ghState,
         OKLOOM_CLAUDE: fakeClaude,

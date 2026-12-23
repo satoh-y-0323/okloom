@@ -38,6 +38,7 @@ import {
 import type { HttpSummary } from "./http-evidence.ts";
 import { INCIDENT_FIELD_IDS, type IncidentFields } from "./incident.ts";
 import { INVESTIGATION_STATUSES, type InvestigationRecord } from "./investigation.ts";
+import type { LoginRefreshRecord } from "./login-refresh.ts";
 import { MUTATION_STATUSES, type MutationStatus } from "./mutation.ts";
 import {
   PERF_SANDBOX,
@@ -628,6 +629,11 @@ export type RunRecord = {
    * 足す前の記録は省略（読むときは、無ければ null とみなす）
    */
   readonly baseCheck?: BaseCheckRecord | null;
+  /**
+   * 作業役と評価役の起動の直前に、サンドボックスの外でログインを更新した記録（login-refresh.ts）。動かした順。
+   * modes.sandbox が enforce で効いている実行だけにあり、ほかの実行と、この項目を足す前の記録は省略
+   */
+  readonly loginRefreshes?: readonly LoginRefreshRecord[];
 };
 
 /** run.json に残す組織パック（M7 #237） */
@@ -1444,6 +1450,19 @@ function baseCheckSandboxOf(value: unknown, path: string): NonNullable<BaseCheck
   };
 }
 
+function loginRefreshOf(value: unknown, path: string): LoginRefreshRecord {
+  const o = objectAt(value, path);
+  return {
+    before: oneOf(o, "before", path, ["worker", "evaluator"] as const),
+    attempt: integerAt(o, "attempt", path, 1),
+    status: oneOf(o, "status", path, ["ok", "failed", "skipped"] as const),
+    kind: nullableStringAt(o, "kind", path),
+    reason: nullableStringAt(o, "reason", path),
+    durationMs: numberAt(o, "durationMs", path),
+    costUsd: nullableNumberAt(o, "costUsd", path),
+  };
+}
+
 function environmentFailureOf(value: unknown, path: string): EnvironmentFailureRecord {
   const e = objectAt(value, path);
   return {
@@ -1907,6 +1926,13 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         : {
             baseCheck: r.baseCheck === null ? null : baseCheckOf(r.baseCheck, `${p}.baseCheck`),
           }),
+      ...(r.loginRefreshes === undefined
+        ? {}
+        : {
+            loginRefreshes: arrayAt(r, "loginRefreshes", p).map((entry, i) =>
+              loginRefreshOf(entry, `${p}.loginRefreshes[${i}]`),
+            ),
+          }),
     };
     if (
       record.approval !== null &&
@@ -2151,10 +2177,18 @@ export function readRunRecords(runsDir: string, ids?: readonly string[]): ReadRu
   return { runs, skipped };
 }
 
-/** 試行ごとの claude の費用（作業役と評価役）の合計。claude が返さなかった分は 0 として足す */
-export function totalCostUsd(attempts: readonly AttemptRecord[]): number {
-  return attempts.reduce(
-    (sum, a) => sum + (a.worker.costUsd ?? 0) + (a.evaluator?.costUsd ?? 0),
-    0,
-  );
+/** 費用を数える、実行の記録の項目 */
+export type CostedRun = Pick<RunRecord, "attempts" | "loginRefreshes">;
+
+/** claude が返した費用（作業役・評価役・起動の前のログインの更新）。返さなかった分は入らない */
+export function knownCostsUsd(run: CostedRun): number[] {
+  return [
+    ...run.attempts.flatMap((a) => [a.worker.costUsd, a.evaluator?.costUsd]),
+    ...(run.loginRefreshes ?? []).map((refresh) => refresh.costUsd),
+  ].filter((cost): cost is number => typeof cost === "number");
+}
+
+/** 1 回の実行の claude の費用の合計。claude が返さなかった分は 0 として足す */
+export function totalCostUsd(run: CostedRun): number {
+  return knownCostsUsd(run).reduce((sum, cost) => sum + cost, 0);
 }

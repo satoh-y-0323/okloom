@@ -85,7 +85,7 @@ import {
   smokeSourceOf,
 } from "./poc.ts";
 import { productionCommandsIn } from "./production-commands.ts";
-import { RUN_RECORD_VERSION, runsDirOf } from "./records.ts";
+import { knownCostsUsd, RUN_RECORD_VERSION, runsDirOf } from "./records.ts";
 import { claimLockName, LockError, originLocks } from "./remote-lock.ts";
 import { originRemote } from "./repo-remote.ts";
 import {
@@ -109,6 +109,7 @@ import {
   readPermissions,
   untrustedIssueComment,
 } from "./trust.ts";
+import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
 
 export const POC_HELP = `使い方: okloom poc [オプション]
 
@@ -230,7 +231,11 @@ function messageOf(error: unknown): string {
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = spawnSync("git", worktreeGit(args, cwd), {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+  });
   if (result.error !== undefined)
     throw new RunError(`git を起動できません: ${result.error.message}`);
   if (result.status !== 0) {
@@ -265,10 +270,14 @@ export function readPocConfig(
   projectDir: string,
 ): OkloomConfig | null {
   const hasConfig =
-    spawnSync("git", ["cat-file", "-e", `${baseCommit}:${configPathInRepo(projectDir)}`], {
-      cwd: repoDir,
-      windowsHide: true,
-    }).status === 0;
+    spawnSync(
+      "git",
+      worktreeGit(["cat-file", "-e", `${baseCommit}:${configPathInRepo(projectDir)}`], repoDir),
+      {
+        cwd: repoDir,
+        windowsHide: true,
+      },
+    ).status === 0;
   return hasConfig
     ? readResolvedConfigAtRef({ repoDir, ref: baseCommit, projectDir }).config
     : null;
@@ -588,6 +597,7 @@ async function buildPrototype(
   mkdirSync(runDir, { recursive: true });
   mkdirSync(dirname(worktree), { recursive: true });
   git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
+  guardWorktree(worktree);
   const sections = pocSections(issue, poc, option, source);
   const single = chooseStrategy({
     config,
@@ -643,8 +653,7 @@ async function buildPrototype(
     [POC_ENV]: String(issue.number),
   };
   const cost = (): number | null => {
-    const costs = log.record.attempts.flatMap((a) => [a.worker.costUsd, a.evaluator?.costUsd]);
-    const known = costs.filter((c): c is number => typeof c === "number");
+    const known = knownCostsUsd(log.record);
     return known.length === 0 ? null : known.reduce((sum, c) => sum + c, 0);
   };
   const headOf = (): string => git(["rev-parse", "HEAD"], worktree);

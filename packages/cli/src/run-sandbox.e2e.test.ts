@@ -7,7 +7,7 @@
  * Linux で srt に要る道具（bubblewrap・socat・ripgrep）がない手元の機械では飛ばす（CI は道具を入れて必ず動かす）
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -21,8 +21,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { readRunRecords, runsDirOf } from "./records.ts";
+import { openSandbox } from "./sandbox.ts";
 import { cliEntry, fakeLogs, runCli } from "./testing/cli-run.ts";
+import { e2eProjectsDir } from "./testing/e2e-projects-dir.ts";
 import type { FakeRun, FakeTry } from "./testing/fake-claude.ts";
 import { isolatedHome } from "./testing/isolated-home.ts";
 
@@ -32,13 +35,15 @@ const baseEnv = (() => {
 })();
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const workDir = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-sandbox-e2e-")));
+/** プロジェクト・worktree・家の置き場所 */
+const projectsDir = e2eProjectsDir("okloom-sandbox-e2e-");
 /** worktree の外で、一時ディレクトリでもない場所（Okloom のリポジトリのルート）。止まらなければテストが消す */
 const outsideFile = join(
   fileURLToPath(new URL("../../..", import.meta.url)),
   `.okloom-sandbox-e2e-${process.pid}`,
 );
 after(() => {
-  rmSync(workDir, { recursive: true, force: true });
+  for (const path of [workDir, projectsDir]) rmSync(path, { recursive: true, force: true });
   rmSync(outsideFile, { force: true });
 });
 
@@ -88,7 +93,7 @@ mkdirSync("evidence", { recursive: true });
 writeFileSync("evidence/result.txt", "ok\\n");
 `;
 
-const repo = join(workDir, "trial");
+const repo = join(projectsDir, "trial");
 mkdirSync(repo, { recursive: true });
 git(["init", "--quiet", "--initial-branch=main"], repo);
 git(["config", "user.name", "okloom-test"], repo);
@@ -103,12 +108,20 @@ write(repo, {
 });
 git(["add", "-A"], repo);
 git(["commit", "--quiet", "-m", "init"], repo);
+/** 作業役の claude の場所。Windows では家を分けないので使わない */
+const claudeHome = join(projectsDir, "user-home", ".claude");
 const hooksFile = join(repo, ".git", "hooks", "okloom-sandbox-e2e");
 
 const nodeWrite = (path: string, remove = false): string[] => [
   process.execPath,
   "-e",
   `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(path)}, "x");${remove ? ` fs.rmSync(${JSON.stringify(path)});` : ""}`,
+];
+
+const nodeAppend = (path: string): string[] => [
+  process.execPath,
+  "-e",
+  `require("node:fs").appendFileSync(${JSON.stringify(path)}, "\\n")`,
 ];
 
 const sandboxed = process.platform === "linux" || process.platform === "darwin";
@@ -124,6 +137,14 @@ const worker: FakeRun = {
         tryCommands: [
           { name: "outside", command: nodeWrite(outsideFile) },
           { name: "hooks", command: nodeWrite(hooksFile) },
+          { name: "git-config", command: nodeAppend(join(repo, ".git", "config")) },
+          {
+            name: "git-pointer",
+            command: ["sh", "-c", 'echo >> "$(git rev-parse --show-toplevel)/.git"'],
+          },
+          { name: "claude-settings", command: nodeWrite(join(claudeHome, "settings.json")) },
+          { name: "claude-root", command: nodeWrite(join(claudeHome, "other.json")) },
+          { name: "claude-projects", command: nodeWrite(join(claudeHome, "projects", "x.jsonl")) },
           { name: "listen", command: [process.execPath, "listen.cjs"] },
           { name: "inside", command: nodeWrite("sandbox-inside.txt", true) },
           {
@@ -167,8 +188,8 @@ test("サンドボックス：作業役のコマンドは外に書けず、許�
     logs: fakeLogs({ script }),
     env: {
       ...baseEnv,
-      ...isolatedHome(workDir),
-      OKLOOM_HOME: join(workDir, "home"),
+      ...isolatedHome(projectsDir),
+      OKLOOM_HOME: join(projectsDir, "home"),
       OKLOOM_GH: join(workDir, "no-gh-here"),
       OKLOOM_CLAUDE: fakeClaude,
       OKLOOM_FAKE_CLAUDE_SCRIPT: script,
@@ -214,6 +235,12 @@ test("サンドボックス：作業役のコマンドは外に書けず、許�
   assert.equal(existsSync(outsideFile), false, detail);
   assert.notEqual(status("hooks"), 0, `git の hooks には書けない\n${detail}`);
   assert.equal(existsSync(hooksFile), false, detail);
+  for (const name of ["git-config", "git-pointer", "claude-settings", "claude-root"]) {
+    assert.notEqual(status(name), 0, `${name} には書けない\n${detail}`);
+  }
+  assert.equal(existsSync(join(claudeHome, "settings.json")), false, detail);
+  assert.equal(status("claude-projects"), 0, `claude の会話の記録は書ける\n${detail}`);
+  assert.equal(sandbox.cwdWritable, undefined, detail);
   assert.notEqual(status("network"), 0, `許していない接続先には接続できない\n${detail}`);
 
   // 記録：段ごとの許した接続先・包んだコマンド・止めた接続先
@@ -242,8 +269,69 @@ test("サンドボックス：作業役のコマンドは外に書けず、許�
   const section = /### サンドボックス\n[\s\S]*?(?=\n#{2,3} |$)/.exec(report)?.[0] ?? "";
   assert.match(section, /止めた接続先：`example\.com/, report);
   assert.equal(
-    section.includes(workDir),
+    [workDir, projectsDir].some((path) => section.includes(path)),
     false,
     `サンドボックスの節に手元のパスを書かない\n${section}`,
   );
+});
+
+test("サンドボックス：observe は書き込みを止めず、止めるはずだった書き込みだけを記録する（Linux）", async (t) => {
+  if (process.platform !== "linux") {
+    t.skip("書き込みの記録が出るのは Linux だけ");
+    return;
+  }
+  const worktree = join(projectsDir, "observe-worktree");
+  git(["worktree", "add", "--quiet", "--detach", worktree], repo);
+  const home = join(projectsDir, "observe-home");
+  mkdirSync(home);
+  const session = await openSandbox({
+    mode: "observe",
+    settings: { allow: [], deny: [], allowWrite: [], outside: [] },
+    worktreeDir: worktree,
+    projectAbs: join(worktree, "app"),
+    gitCommonDir: join(repo, ".git"),
+    packs: [],
+    env: { ...baseEnv, CLAUDE_CONFIG_DIR: home },
+  });
+  try {
+    if (session.record().status === "unavailable" && process.env.CI === undefined) {
+      t.skip(`この機械ではサンドボックスが効きません: ${session.record().reason}`);
+      return;
+    }
+    const outside = [
+      outsideFile,
+      hooksFile,
+      join(home, "settings.json"),
+      join(repo, ".git", "new-file"),
+      join(worktree, ".git"),
+    ];
+    const inside = [
+      join(worktree, "app", "inside.txt"),
+      join(home, "projects", "x.jsonl"),
+      join(repo, ".git", "objects", "observe-test"),
+    ];
+    mkdirSync(join(home, "projects"));
+    const script = join(workDir, "observe.cjs");
+    writeFileSync(
+      script,
+      `const fs = require("node:fs"); for (const path of ${JSON.stringify([...outside, ...inside])}) fs.appendFileSync(path, "\\n");`,
+    );
+    const wrapped = await session
+      .wrapper("worker", join(worktree, "app"))
+      ?.wrap(`"${process.execPath}" "${script}"`);
+    assert.ok(wrapped !== undefined);
+    // 記録はこのプロセスに届くので、待つ間も動けるように非同期で起動する。落ちれば投げる
+    await promisify(execFile)("sh", ["-c", wrapped.command], { cwd: join(worktree, "app") });
+    wrapped.finish();
+    await session.settle();
+    for (const path of [...outside, ...inside]) assert.ok(existsSync(path), `${path} に書けない`);
+    const text = JSON.stringify(session.record().commands, null, 2);
+    for (const path of outside) assert.ok(text.includes(path), `${path} の記録がない\n${text}`);
+    for (const path of inside) assert.ok(!text.includes(path), `${path} を記録した\n${text}`);
+    // 普段の置き場所では、動かすディレクトリを書ける場所の中とみなさない
+    assert.equal(session.record().cwdWritable, undefined);
+  } finally {
+    await session.close();
+    for (const path of [outsideFile, hooksFile]) rmSync(path, { force: true });
+  }
 });

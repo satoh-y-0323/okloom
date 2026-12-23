@@ -97,6 +97,12 @@ import {
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import type { CommandWrapper, SandboxSession } from "./sandbox.ts";
+import {
+  assertWorktreeUnchanged,
+  checkedCwd,
+  guardWorktree,
+  worktreeGit,
+} from "./worktree-guard.ts";
 
 /** コマンドを動かす段 */
 export type CommandStage = "setup" | "check" | "e2e";
@@ -289,6 +295,8 @@ export type BaselineUpdate = {
 export const DEFAULT_COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
 /** 出力先に書く判定結果のファイル名 */
 export const GATE_RESULT_FILE = "gate.json";
+/** 差分テストが報告を書くディレクトリ（ゲートの記録の置き場所の中）。サンドボックスの中からはここだけに書ける */
+const REPORTS_DIR = "reports";
 
 export type CommandRun = {
   readonly stage: CommandStage;
@@ -432,7 +440,7 @@ type GitResult =
   | { readonly ok: false; readonly error: string };
 
 function git(args: readonly string[], cwd: string): GitResult {
-  const result = spawnSync("git", ["-c", "core.quotepath=false", ...args], {
+  const result = spawnSync("git", worktreeGit(["-c", "core.quotepath=false", ...args], cwd), {
     cwd,
     encoding: "utf8",
     windowsHide: true,
@@ -737,6 +745,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   const worktreeDir = resolve(options.worktreeDir);
   const outDir = resolve(options.outDir);
   prepareOutDir(outDir, worktreeDir);
+  assertWorktreeUnchanged(worktreeDir);
   const projectAbs = resolve(worktreeDir, options.projectDir);
   const env = options.env ?? process.env;
   const outputEncoding =
@@ -800,12 +809,13 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     });
 
   // 1. 設定（ベースのコミットから読む）
+  const repoDir = checkedCwd(worktreeDir);
   let config: OkloomConfig;
   try {
     config =
       options.config ??
       readConfigAtRef({
-        repoDir: worktreeDir,
+        repoDir,
         ref: options.baseRef,
         projectDir: options.projectDir,
       });
@@ -862,7 +872,9 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       );
       return null;
     }
-    return options.sandbox.wrapper(stage, cwd);
+    if (!isBaselineCommand(command)) return options.sandbox.wrapper(stage, cwd);
+    // 差分テストの報告だけは実行記録の置き場所に書く
+    return options.sandbox.wrapper(stage, cwd, { writable: [join(outDir, REPORTS_DIR)] });
   };
 
   // 2. コミットされていない変更（ignore されたファイルと、証拠の置き場所の中の管理外のファイルは数えない）
@@ -953,7 +965,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     ["check", config.check.commands],
     ["e2e", e2eCommands],
   ];
-  mkdirSync(join(outDir, "logs"), { recursive: true });
+  for (const dir of ["logs", REPORTS_DIR]) mkdirSync(join(outDir, dir), { recursive: true });
   /**
    * 1 つの段のコマンドを順に動かす。最初に落ちたものを返し、すべて通れば null。logSuffix はログの名前に足す。
    * at を渡すと、そのディレクトリで動かし、記録を at.sink に入れる（再現テストのベースのコミット。差分テストの
@@ -971,7 +983,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     for (const [index, command] of list.entries()) {
       let failure: GateFailure | null = null;
       const logFile = `logs/${prefix}${stage}${logSuffix}-${index + 1}.log`;
-      const reportFile = `logs/${prefix}${stage}-${index + 1}-baseline.json`;
+      const reportFile = `${REPORTS_DIR}/${prefix}${stage}-${index + 1}-baseline.json`;
       const begin = Date.now();
       const exit = await executeCommand(
         command,
@@ -1161,6 +1173,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       `ベースのコミットの一時的な worktree を作れません: ${added.error}`,
     );
   }
+  guardWorktree(baseDir);
   const baseCommands: CommandRun[] = [];
   let baseFailure: GateFailure | null = null;
   try {

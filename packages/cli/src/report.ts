@@ -21,12 +21,14 @@ import {
   STAGE_LABELS,
 } from "./gate.ts";
 import { formatSeverity } from "./incident.ts";
+import type { LoginRefreshRecord } from "./login-refresh.ts";
 import { formatPerfSection, type PerfRecord } from "./perf.ts";
 import { formatReportsSection } from "./problem-report.ts";
 import { verdictLabel } from "./readiness.ts";
 import {
   type AttemptOutcome,
   type AttemptRecord,
+  type CostedRun,
   type IncidentRecord,
   type MergeRoundOutcome,
   type MergeRoundRecord,
@@ -136,8 +138,8 @@ export function formatAttemptReports(attempts: readonly AttemptRecord[]): string
   );
 }
 
-function costLine(attempts: readonly AttemptRecord[]): string {
-  const total = totalCostUsd(attempts);
+function costLine(run: CostedRun): string {
+  const total = totalCostUsd(run);
   return `claude の費用（claude が返した値の合計）: $${total.toFixed(2)}`;
 }
 
@@ -145,6 +147,8 @@ export type PullRequestInput = {
   readonly runId: string;
   readonly issue: { readonly number: number; readonly title: string };
   readonly attempts: readonly AttemptRecord[];
+  /** 起動の前のログインの更新（run.json の loginRefreshes）。費用に数える */
+  readonly loginRefreshes?: readonly LoginRefreshRecord[];
   /** 合格した回の ①② の結果 */
   readonly gate: GateResult;
   /** 合格した回の ③ の結果。評価役が off なら null */
@@ -292,7 +296,7 @@ export function formatPullRequestBody(input: PullRequestInput): string {
     "",
     formatAttemptsTable(attempts),
     "",
-    costLine(attempts),
+    costLine(input),
     ...withBlank(formatAttemptReports(attempts)),
     "",
     "## 追加した依存とその理由",
@@ -337,6 +341,8 @@ export type HandOffInput = {
   readonly runId: string;
   readonly branch: string;
   readonly attempts: readonly AttemptRecord[];
+  /** 起動の前のログインの更新（run.json の loginRefreshes）。費用に数える */
+  readonly loginRefreshes?: readonly LoginRefreshRecord[];
   /** 人に回した理由の 1 文 */
   readonly headline: string;
   /** ブランチを push したか（PR の作成だけが失敗したとき true） */
@@ -350,7 +356,7 @@ export function formatHandOffComment(input: HandOffInput): string {
     "",
     formatAttemptsTable(input.attempts),
     "",
-    costLine(input.attempts),
+    costLine(input),
     "",
   ];
   const reports = formatAttemptReports(input.attempts);
