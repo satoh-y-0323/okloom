@@ -45,7 +45,7 @@ export type SourceRow = {
   readonly generatedAt: string | null;
   /** 選んだ月の数。届いていない・その月の数がなければ null（0 とは分ける） */
   readonly totals: Totals | null;
-  /** 数を足したリポジトリの数（部署のページでは 1） */
+  /** 選んだ月に実行のあったリポジトリの数（部署のページでは 1 か 0） */
   readonly repositories: number;
 };
 
@@ -93,6 +93,9 @@ export type UpperDashboard = {
 };
 
 type Bucket = { readonly start: string; readonly totals: Totals; readonly repositories?: number };
+/** 期間に実行のあったリポジトリの数。リポジトリの集計は数を持たないので、実行の数から決める */
+const activeOf = (bucket: Bucket): number =>
+  bucket.repositories ?? (bucket.totals.runs > 0 ? 1 : 0);
 const nameOf = (summary: Summary): string =>
   summary.kind === "repository" ? summary.repository : summary.name;
 
@@ -115,7 +118,7 @@ export function buildUpperDashboard(input: {
       name: nameOf(summary),
       generatedAt: summary.generatedAt,
       totals: found?.totals ?? null,
-      repositories: found === undefined ? 0 : (found.repositories ?? 1),
+      repositories: found === undefined ? 0 : activeOf(found),
     };
   });
   for (const name of plan.expected) {
@@ -176,7 +179,7 @@ export function buildUpperDashboard(input: {
         return {
           start: at,
           counted: found.length,
-          repositories: found.reduce((sum, b) => sum + (b.repositories ?? 1), 0),
+          repositories: found.reduce((sum, b) => sum + activeOf(b), 0),
           totals: sumTotals(found.map((b) => b.totals)),
         };
       }),

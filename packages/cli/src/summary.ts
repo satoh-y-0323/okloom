@@ -129,7 +129,7 @@ export type RepositorySummary = {
 
 export type DepartmentBucket = {
   readonly start: string;
-  /** 数を足したリポジトリの数 */
+  /** この月に実行のあったリポジトリの数（使っていないリポジトリの 0 も届くので、届いた数とは違う） */
   readonly repositories: number;
   readonly totals: Totals;
 };
@@ -386,7 +386,11 @@ export function summarizeDepartment(
     generatedAt: now.toISOString(),
     months: [...months]
       .sort(([a], [b]) => (a < b ? -1 : 1))
-      .map(([start, list]) => ({ start, repositories: list.length, totals: sumTotals(list) })),
+      .map(([start, list]) => ({
+        start,
+        repositories: list.filter(({ runs }) => runs > 0).length,
+        totals: sumTotals(list),
+      })),
   };
 }
 

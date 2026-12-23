@@ -154,6 +154,26 @@ test("会社のページにリポジトリの名前・原因・採点は出ず�
   assert.match(page, /&lt;img/);
 });
 
+test("推移は、最初に実行のあった期間から並べる。その後の実行のない期間は残し、一度もなければ届いた 0 を出す", () => {
+  const monthsOf = (runs: readonly number[]) =>
+    ["2026-09-01", "2026-10-01", "2026-11-01", "2026-12-01"].map((start, i) => ({
+      start,
+      totals: totals({ runs: runs[i] ?? 0 }),
+      causes: [],
+    }));
+  const pageOf = (runs: readonly number[]) => {
+    const one = repository("h.test/a", { months: monthsOf(runs) });
+    return formatUpperPage(build("company", [summarizeDepartment("開発", [one], NOW)]));
+  };
+  const page = pageOf([0, 2, 0, 1]);
+  assert.doesNotMatch(page, /2026年9月/);
+  assert.match(page, /2026年10月.*リポジトリ 1・環境 0・実行 2/);
+  assert.match(page, /2026年11月.*リポジトリ 0・環境 0・実行 0/);
+  const unused = pageOf([0, 0, 0, 0]);
+  assert.match(unused, /リポジトリ 0・環境 0・実行 0/);
+  assert.doesNotMatch(unused, /まだ何も届いていません/);
+});
+
 test("同じ名前の部署が 2 つ届いたら、二重に数えていることがあると知らせる", () => {
   const one: DepartmentSummary = summarizeDepartment("開発", [repository("h.test/a")], NOW);
   const d = build("company", [one, one]);

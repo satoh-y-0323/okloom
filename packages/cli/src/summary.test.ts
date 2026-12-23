@@ -278,6 +278,18 @@ test("部署に渡す集計に、名前・番号・URL はなく、会社に渡�
   assert.doesNotMatch(JSON.stringify(department), /example|gate\.e2e|dddd|github/);
 });
 
+test("会社に渡すリポジトリの数は、その月に実行のあったものだけ", () => {
+  const used = summarize({ clones: [[row("x", "2026-12-22T00:00:00Z")]] });
+  const unused = summarize({ clones: [[]] });
+  const { months } = summarizeDepartment("開発", [used, unused], NOW);
+  // 初めて送るときも、使っていない前の月の 0 が一緒に届く
+  assert.ok(months.length > 1);
+  assert.deepEqual(
+    months.map((m) => m.repositories),
+    [...months.slice(1).map(() => 0), 1],
+  );
+});
+
 test("読む側は、知らない項目・違う形・別の版を受け付けず、理由に値を書かない", () => {
   const good = summarize({ clones: [[row("r1", "2026-12-22T00:00:00Z")]] });
   const first = good.weeks[0] as RepositoryBucket;

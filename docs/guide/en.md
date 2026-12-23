@@ -839,7 +839,7 @@ Numbers only are made from the rows gathered in the team (5.6), then passed to t
 | Layer | Shown | Not passed on |
 |---|---|---|
 | Department | For each repository, the share of automatic merges, reverts and Issues handed to people; cost per week; failure causes; scores for each version of the harness | Logins, number of people who started runs, Issue and PR numbers, titles, URLs, reason texts |
-| Company | For each department, the number of repositories and environments; cost and budget per month; share handed to people; number of stopped operations; share of changes with a verification record | The above, plus repository names, failure causes and scores |
+| Company | For each department, the number of repositories with runs and of environments; cost and budget per month; share handed to people; number of stopped operations; share of changes with a verification record | The above, plus repository names, failure causes and scores |
 
 Write the destination for the department in `.okloom/config.json` of the project.
 
