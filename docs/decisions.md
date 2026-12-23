@@ -2578,6 +2578,7 @@ Linux で同時に動かすと起動に失敗することがあったのを直�
 | observe | 書き込みを制限せず、許した範囲の外への書き込みを記録するだけにする | 止めないモードなので、制限を組み立てる必要がない。記録は前と同じく残る（`run-sandbox.e2e.test.ts` で確かめる） |
 | 動かすディレクトリが書ける場所の中にあるとき | Linux の enforce では、起動の前に見分けて `run.json` の `sandbox.cwdWritable` に残し、規則 `sandbox_unverified` で人に回す | srt は動かすディレクトリの設定ファイルも守るが、そこが書ける場所だと効いているかを確かめられない。ふつうの置き場所（家の下のプロジェクト）では当たらない。サンドボックスの E2E は、一時ディレクトリの外（`test-results/e2e/`）にプロジェクトを置く（`src/testing/e2e-projects-dir.ts`） |
 | worktree の設定の確かめ | 作業役の後に、worktree の git の設定が、作ったときから変わっていないかを確かめる（`src/worktree-guard.ts`）。違えば、ランナーは git を動かさずに人に回す。確かめを通さない git の起動は、理由と一緒に `scripts/git-calls.test.ts` の一覧に書き、一覧にない起動が増えたらテストで落とす。`okloom clean` は、確かめられない worktree を理由を出して残す（`--force` で消せる） | サンドボックスが off でも、効かない Windows でも効く |
+| Okloom 自身のリポジトリで、人に回すファイル | ルートの設定の `approval.escalatePaths` に、`worktree-guard.ts` を足す（2026-12-23、satoh-y-0323 が選んだ） | 作業役の動いた worktree で git を動かしてよいかを決めるファイルなので、変えた PR を自動マージせずに人が見る |
 | ランナーの git とサブモジュール | 作業役の worktree では、サブモジュールをコミットの違いだけで見る。中の未コミットの変更は、未コミットの検査に数えない | サブモジュールの中の変更は、コミットしない限り PR に入らない |
 
 本物の API での通し（2026-12-23。Linux、claude 2.1.356、srt 0.0.83、お試しモード）：observe の 1 回と、enforce の 2 つ（Claude Code の場所が家のままのものと `CLAUDE_CONFIG_DIR` のもの）を同時に動かした実行が、作業役・検証ゲート・評価役まで合格した。ログインは前後とも有効だった。claude.ai から同期するスキルとプラグイン（`skills/synced`・`plugins/synced`）は書けないので、中の起動では新しくならない。外で claude を起動すれば新しくなるので、書ける場所には足さず、ガイドに書いた。
