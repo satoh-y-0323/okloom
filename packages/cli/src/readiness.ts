@@ -901,10 +901,10 @@ export function missingProgram(
   return dirs.some((dir) => found(join(dir, program))) ? null : program;
 }
 
-/** 本物のコマンドを shell で動かす。ログは logDir に書く */
-export function shellExecutor(logDir: string): Executor {
+/** 本物のコマンドを shell で動かす。ログは logDir に書く。base はコマンドに渡す環境（省略時はこのプロセスのもの） */
+export function shellExecutor(logDir: string, base: NodeJS.ProcessEnv = process.env): Executor {
   mkdirSync(logDir, { recursive: true });
-  const { NODE_TEST_CONTEXT: _, OKLOOM_RUN_ID: __, ...env } = process.env;
+  const { NODE_TEST_CONTEXT: _, OKLOOM_RUN_ID: __, ...env } = base;
   const encoding = systemFallbackEncoding();
   let count = 0;
   return async (command, cwd, timeoutMs, sandbox) => {

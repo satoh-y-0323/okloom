@@ -36,10 +36,12 @@ import { BASE_FAILING_OK_TAG } from "./base-check.ts";
 import { Budget } from "./budget.ts";
 import { killTree } from "./claude.ts";
 import type { Output } from "./cli.ts";
+import { withoutCloudCredentials } from "./cloud-env.ts";
 import {
   ConfigError,
   type OkloomConfig,
   packNameProblem,
+  projectCommandEnv,
   type ResolvedConfig,
   readResolvedConfigAtRef,
 } from "./config.ts";
@@ -97,10 +99,17 @@ import {
   finishOf,
   judgePassed,
   newRunId,
+  openWorktreeSandbox,
   type PassedResult,
   RunLog,
   repoStateDir,
 } from "./run.ts";
+import {
+  type CommandWrapper,
+  deniedCounts,
+  type SandboxRecord,
+  type SandboxSession,
+} from "./sandbox.ts";
 import { stackNotesAtRef } from "./stack-pack.ts";
 import {
   chooseStrategy,
@@ -219,7 +228,34 @@ export type EvalRunResult = {
    * まま足した項目。`--remove` を渡さなかった採点と、足す前の結果にはない）
    */
   readonly removedInstructions?: readonly string[];
+  /**
+   * 採点（setup・command・criterion の評価役）のサンドボックスの記録（#383 で版 3 のまま足した項目。設定の
+   * modes.sandbox が off のとき・採点する前に止まったとき・足す前の結果にはない）
+   */
+  readonly gradingSandbox?: SandboxRecord;
 };
+
+/**
+ * 採点をどこで動かしたかの短い説明。外で動かしたもの・効かなかったことを、点数を見る人に分かるようにする。
+ * 記録がなければ null
+ */
+export function gradingSandboxLabel(record: SandboxRecord | undefined): string | null {
+  if (record === undefined) return null;
+  if (record.status !== "active") return `${record.mode}：効かないので外`;
+  const outside = [
+    ...new Set(record.commands.filter((c) => c.status === "outside").map((c) => c.stage)),
+  ];
+  return outside.length === 0 ? `${record.mode}：中` : `${record.mode}：${outside.join("・")} は外`;
+}
+
+/** 採点のサンドボックスの 1 行（表の実行ごとの節） */
+function gradingSandboxLine(record: SandboxRecord): string {
+  const label = gradingSandboxLabel(record);
+  if (record.status !== "active") return `${label}（${record.reason ?? "理由の記録なし"}）`;
+  const { hosts, writes } = deniedCounts(record.commands.flatMap((c) => c.denied));
+  const verb = record.mode === "observe" ? "止めるはずだった" : "止めた";
+  return `${label}。${verb}接続先 ${hosts.length === 0 ? "なし" : hosts.join("、")}、${verb}書き込み ${writes} 件`;
+}
 
 /** 1 回の実行の、テストの追加数と複雑さの増減（#347） */
 export type EvalTestQuality = {
@@ -995,6 +1031,9 @@ export function formatEvalTable(result: EvalResult): string {
       `  - 構成と effort: ${formatStrategy(run.strategy)}`,
     );
     if (run.reason !== null) lines.push(`  - 理由: ${cell(run.reason)}`);
+    if (run.gradingSandbox !== undefined) {
+      lines.push(`  - 採点のサンドボックス: ${cell(gradingSandboxLine(run.gradingSandbox))}`);
+    }
     if (run.testQuality !== undefined && run.testQuality !== null) {
       const q = run.testQuality;
       lines.push(
@@ -1039,6 +1078,8 @@ type CheckContext = {
   readonly base: string;
   /** 採点の ID。criterion の判定の評価役の hook の記録を、採点の置き場所に書かせる（M5 #179） */
   readonly evalId: string;
+  /** 採点のコマンドと評価役を包むサンドボックス（docs/decisions.md「#383」） */
+  readonly sandbox: SandboxSession;
 };
 
 type CommandOutput = {
@@ -1049,7 +1090,24 @@ type CommandOutput = {
 };
 
 /** command の確かめ方を shell で動かし、標準出力を文字列にする。標準出力と標準エラーはログに書く */
-function runCheckCommand(
+async function runCheckCommand(
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  logPath: string,
+  sandbox: CommandWrapper | null,
+): Promise<CommandOutput> {
+  const wrapped = await sandbox?.wrap(command);
+  try {
+    return await spawnCheckCommand(wrapped?.command ?? command, command, cwd, env, logPath);
+  } finally {
+    wrapped?.finish();
+  }
+}
+
+/** runCheckCommand の本体。launched はシェルで起動する 1 行（包んだもの） */
+function spawnCheckCommand(
+  launched: string,
   command: string,
   cwd: string,
   env: NodeJS.ProcessEnv,
@@ -1061,9 +1119,10 @@ function runCheckCommand(
     let stdout = "";
     let timedOut = false;
     let spawnError: string | null = null;
-    const child = spawn(command, {
+    const child = spawn(launched, {
       cwd,
-      env,
+      // 検証ゲートのコマンドと同じく、クラウドと GitHub の認証情報とランナーの内部の変数を渡さない（#383）
+      env: projectCommandEnv(withoutCloudCredentials(env), command),
       shell: true,
       stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32",
@@ -1136,6 +1195,12 @@ async function runChecks(
   const checksDir = join(runDir, EVAL_CHECKS_DIR);
   mkdirSync(checksDir, { recursive: true });
   const env = checkEnv(context.env);
+  const { sandbox } = context;
+  /** 通らなかった確かめ方と、そのコマンドのサンドボックスの記録の位置。止めた操作の数を理由に添える */
+  const denials: { index: number; entry: number }[] = [];
+  const noteDenials = (index: number): void => {
+    denials.push({ index, entry: sandbox.record().commands.length - 1 });
+  };
 
   // criterion：評価役で判定する（検証に合格したときだけ）
   let gradingCostUsd: number | null = null;
@@ -1165,6 +1230,7 @@ async function runChecks(
         env: { ...context.env, OKLOOM_EVAL_ID: context.evalId },
         // 採点の評価役にも秘密らしいファイルの守りを当てる（記録はこの実行の置き場所。M5 #179）
         runId: basename(runDir),
+        sandbox: sandbox.wrapper("evaluator", workDir),
       });
       gradingCostUsd = grading.costUsd ?? 0;
       for (const [i, { index }] of criteria.entries()) {
@@ -1179,6 +1245,7 @@ async function runChecks(
               : verdict.reason,
           log: `${EVAL_GRADING_DIR}/`,
         });
+        if (verdict === undefined) noteDenials(index);
       }
     }
   }
@@ -1218,9 +1285,11 @@ async function runChecks(
         DEFAULT_COMMAND_TIMEOUT_MS,
         join(checksDir, `setup-${i + 1}.log`),
         systemFallbackEncoding(),
+        { sandbox: sandbox.wrapper("setup", workDir) },
       );
       if (exit.exitCode !== 0) {
         setupProblem = `設定の setup（${command}）が${exit.timedOut ? "時間切れになりました" : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`}`;
+        for (const { index } of commands) noteDenials(index);
         break;
       }
     }
@@ -1247,11 +1316,18 @@ async function runChecks(
     }
     let out: Awaited<ReturnType<typeof runCheckCommand>>;
     try {
-      out = await runCheckCommand(check.command, workDir, env, join(runDir, log));
+      out = await runCheckCommand(
+        check.command,
+        workDir,
+        env,
+        join(runDir, log),
+        sandbox.wrapper("check", workDir),
+      );
     } finally {
       placed.restore();
     }
     if (out.spawnError !== null || out.timedOut) {
+      noteDenials(index);
       set({
         index,
         kind: "command",
@@ -1275,6 +1351,7 @@ async function runChecks(
         `標準出力が違います（期待 ${JSON.stringify(check.stdout)}、実際 ${JSON.stringify(normalizeNewlines(out.stdout))}）`,
       );
     }
+    if (problems.length > 0) noteDenials(index);
     set({
       index,
       kind: "command",
@@ -1285,6 +1362,18 @@ async function runChecks(
           : `${check.command}: ${problems.join("。")}`,
       log,
     });
+  }
+  await sandbox.settle();
+  const record = sandbox.record();
+  for (const { index, entry } of denials) {
+    const check = checks[index];
+    const denied = deniedCounts(record.commands[entry]?.denied ?? []);
+    if (check === undefined || record.mode !== "enforce") continue;
+    if (denied.hosts.length === 0 && denied.writes === 0) continue;
+    checks[index] = {
+      ...check,
+      detail: `${check.detail}。サンドボックスの中で動かし、接続先 ${denied.hosts.length === 0 ? "なし" : denied.hosts.join("、")} と書き込み ${denied.writes} 件を止めた（中で動かないだけなら、設定の sandbox に許可を足す）`,
+    };
   }
   return { checks: checks as CheckResult[], gradingCostUsd };
 }
@@ -1567,6 +1656,9 @@ async function runCase(
   let headCommit: string | null = null;
   let checks: CheckResult[];
   let gradingCostUsd: number | null = null;
+  let gradingSandbox: SandboxRecord | undefined;
+  // 採点でも、調査キットの認証情報を setup・command・評価役に渡さない（#383）
+  const gradingEnv = withoutCredentials(context.env, config.investigation);
   try {
     headCommit = git(["rev-parse", "HEAD"], worktree);
     writeFileSync(
@@ -1576,20 +1668,28 @@ async function runCase(
     // コミットしていない残りは確かめる前に捨てる（検証と同じく、コミットだけを見る）
     git(["reset", "--hard", "--quiet", "HEAD"], worktree);
     git(["clean", "-fdq"], worktree);
-    ({ checks, gradingCostUsd } = await runChecks({
-      evalCase,
-      config,
-      workDir,
-      worktree,
-      projectDir,
-      sections,
-      runDir,
-      outcome,
-      passed,
-      env: context.env,
-      base,
-      evalId: context.evalId,
-    }));
+    // 試行のループのサンドボックスはもう閉じているので、同じ設定で開き直す
+    const sandbox = await openWorktreeSandbox({ config, worktree, projectDir, env: gradingEnv });
+    try {
+      ({ checks, gradingCostUsd } = await runChecks({
+        evalCase,
+        config,
+        workDir,
+        worktree,
+        projectDir,
+        sections,
+        runDir,
+        outcome,
+        passed,
+        env: gradingEnv,
+        base,
+        evalId: context.evalId,
+        sandbox,
+      }));
+    } finally {
+      await sandbox.close();
+      if (sandbox.status !== "off" && outcome !== "aborted") gradingSandbox = sandbox.record();
+    }
   } catch (error) {
     checks = evalCase.checks.map((check, index) => ({
       index,
@@ -1640,6 +1740,7 @@ async function runCase(
     effortChoice,
     testQuality: evalTestQualityOf(record.attempts),
     ...(removedInstructions === undefined ? {} : { removedInstructions }),
+    ...(gradingSandbox === undefined ? {} : { gradingSandbox }),
   };
   output.stdout(
     `事例 ${evalCase.id}（${round} 回目${effortChoice === "selector" ? "" : `、effort ${effortChoice}`}）: ${result.matched ? "合った" : "合わなかった"}（結末 ${outcome}、期待 ${evalCase.expect}）\n`,

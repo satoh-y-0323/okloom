@@ -47,7 +47,7 @@ export const BASELINE_COMMAND = "okloom baseline";
 export const DEFAULT_CASE_TIMEOUT_SECONDS = 60;
 
 /** Web のサーバーが応答するまで待つ時間の上限（ミリ秒） */
-const SERVER_START_TIMEOUT_MS = 60_000;
+export const SERVER_START_TIMEOUT_MS = 60_000;
 
 /** 存在しない経路を確かめるときのパス */
 export const NOT_FOUND_PATH = "/okloom-baseline-not-found";
@@ -1269,8 +1269,35 @@ export type RerecordOptions = {
   /** 記録し直すコミット（記録の commit に書く） */
   readonly commit: string;
   readonly now?: Date;
-  readonly env?: NodeJS.ProcessEnv;
+  /** 入力を動かす環境。差分テスト（okloom baseline）が動く検証ゲートの環境を渡す */
+  readonly env: NodeJS.ProcessEnv;
+  /** 入力を動かす口。サンドボックスの中で動かすときに差し替える（baseline-rounds.ts） */
+  readonly rounds?: (request: RoundsRequest) => Promise<RoundsResult>;
 };
+
+/** 同じ入力を runs 回動かす依頼 */
+export type RoundsRequest = {
+  readonly target: Target;
+  readonly cases: readonly Case[];
+  readonly projectAbs: string;
+  readonly timeoutMs: number;
+  readonly rules: readonly NormalizeRule[];
+  readonly runs: number;
+  readonly env: NodeJS.ProcessEnv;
+};
+export type RoundsResult = Result<Map<string, CaseOutput>[]>;
+
+/** 同じ入力を runs 回動かし、回ごとの出力を返す。動かせない回があれば、その理由 */
+export async function runRounds(request: RoundsRequest): Promise<RoundsResult> {
+  const { target, cases, projectAbs, timeoutMs, rules, runs, env } = request;
+  const rounds: Map<string, CaseOutput>[] = [];
+  for (let round = 1; round <= runs; round++) {
+    const outputs = await runCases(target, cases, projectAbs, timeoutMs, rules, env);
+    if (!outputs.ok) return outputs;
+    rounds.push(outputs.value);
+  }
+  return { ok: true, value: rounds };
+}
 
 /**
  * 記録と違った入力（ids）だけを、いまのコードで記録の回数（runs）だけ動かして記録し直す（M3 #103）。
@@ -1292,19 +1319,17 @@ export async function rerecordCases(
   }
   if (targets.length === 0) return { ok: false, reason: "記録し直す入力がありません" };
   const timeoutMs = file.timeoutSeconds * 1000;
-  const rounds: Map<string, CaseOutput>[] = [];
-  for (let round = 1; round <= file.runs; round++) {
-    const outputs = await runCases(
-      file.target,
-      targets,
-      projectAbs,
-      timeoutMs,
-      file.normalize,
-      options.env,
-    );
-    if (!outputs.ok) return outputs;
-    rounds.push(outputs.value);
-  }
+  const ran = await (options.rounds ?? runRounds)({
+    target: file.target,
+    cases: targets,
+    projectAbs,
+    timeoutMs,
+    rules: file.normalize,
+    runs: file.runs,
+    env: caseEnv(options.env),
+  });
+  if (!ran.ok) return ran;
+  const rounds = ran.value;
   const updated = new Map<string, CaseOutput>();
   for (const c of targets) {
     const stable = stableOutput(rounds, c.id, timeoutMs);

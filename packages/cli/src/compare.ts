@@ -45,6 +45,7 @@ import {
   type EvalResult,
   type EvalRunResult,
   formatStrategySummaryLines,
+  gradingSandboxLabel,
   type StrategySummary,
   summarizeByStrategy,
 } from "./eval.ts";
@@ -137,6 +138,8 @@ export type CaseSide = {
   readonly reasonChecks: ReasonTally;
   /** 構成と effort の組み合わせごとの実行の数（SideSummary と同じ） */
   readonly strategies: readonly StrategyCount[];
+  /** 採点をサンドボックスのどこで動かしたか（eval.ts の gradingSandboxLabel。#383 で足した項目。記録がなければ省略） */
+  readonly gradingSandbox?: readonly string[];
 };
 
 /** 事例ごとの変化。regression：新の合った割合が旧より低い。improvement：高い。same：同じ */
@@ -336,9 +339,15 @@ const rateOf = (matched: number, runs: number): number => (runs === 0 ? 0 : matc
 const reasonTallyOf = (runs: readonly EvalRunResult[]): ReasonTally =>
   tallyReasonChecks(runs.flatMap((run) => run.reasonChecks ?? []));
 
+/** 採点のサンドボックスの記録がない実行 */
+const NOT_RECORDED = "記録なし（off か、記録を足す前の版）";
+
 function caseSide(runs: readonly EvalRunResult[]): CaseSide {
   const matched = runs.filter((run) => run.matched).length;
   const costUsd = sum(runs.map(runCost));
+  const graded = [
+    ...new Set(runs.map((run) => gradingSandboxLabel(run.gradingSandbox) ?? NOT_RECORDED)),
+  ].sort();
   return {
     matched,
     runs: runs.length,
@@ -351,6 +360,7 @@ function caseSide(runs: readonly EvalRunResult[]): CaseSide {
     meanDurationMs: runs.length === 0 ? 0 : sum(runs.map((run) => run.durationMs)) / runs.length,
     reasonChecks: reasonTallyOf(runs),
     strategies: countStrategies(runs.map((run) => run.strategy)),
+    ...(graded.every((label) => label === NOT_RECORDED) ? {} : { gradingSandbox: graded }),
   };
 }
 
@@ -678,6 +688,21 @@ export function formatCompareTable(result: CompareResult): string {
       ...changed.map(
         (c) =>
           `| ${cell(c.id)} | ${strategiesText(c.old.strategies)} | ${strategiesText(c.new.strategies)} | ${ratio(c.old.matched, c.old.runs)} | ${ratio(c.new.matched, c.new.runs)} | ${usd(c.old.meanCostUsd)} | ${usd(c.new.meanCostUsd)} | ${minutes(c.old.meanDurationMs)} | ${minutes(c.new.meanDurationMs)} |`,
+      ),
+    );
+  }
+  // 新旧で採点の条件が違えば、点数の差がハーネスの差とは限らない（#383）
+  const graded = (side: CaseSide): string => (side.gradingSandbox ?? [NOT_RECORDED]).join("、");
+  const gradedApart = result.cases.filter((c) => graded(c.old) !== graded(c.new));
+  if (gradedApart.length > 0) {
+    lines.push(
+      "",
+      "## 採点のサンドボックスが新旧で違った事例（判定には使わない）",
+      "",
+      "| 事例 | 旧 | 新 |",
+      "|---|---|---|",
+      ...gradedApart.map(
+        (c) => `| ${cell(c.id)} | ${cell(graded(c.old))} | ${cell(graded(c.new))} |`,
       ),
     );
   }

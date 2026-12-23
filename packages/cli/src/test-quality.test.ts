@@ -363,6 +363,7 @@ test("複雑さとミューテーションの道具のどちらにも、サン�
       };
     },
     outside: () => {},
+    unrouted: () => {},
     record: () => assert.fail("記録は使わない"),
     settle: async () => {},
     close: async () => {},

@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 import { readRunRecords, runsDirOf } from "./records.ts";
 import { cliEntry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun, FakeTry } from "./testing/fake-claude.ts";
+import { isolatedHome } from "./testing/isolated-home.ts";
 
 const baseEnv = (() => {
   const { NODE_TEST_CONTEXT: _, ...rest } = process.env;
@@ -166,6 +167,7 @@ test("サンドボックス：作業役のコマンドは外に書けず、許�
     logs: fakeLogs({ script }),
     env: {
       ...baseEnv,
+      ...isolatedHome(workDir),
       OKLOOM_HOME: join(workDir, "home"),
       OKLOOM_GH: join(workDir, "no-gh-here"),
       OKLOOM_CLAUDE: fakeClaude,
