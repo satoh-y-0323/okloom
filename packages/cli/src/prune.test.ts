@@ -16,6 +16,7 @@ import {
   formatPrunePullRequestBody,
   judgeVariant,
   type PruneResult,
+  pullRequestChanges,
   readInstructionFiles,
   removedIds,
   roundOrder,
@@ -236,6 +237,55 @@ test("PR に入れる候補：削ってよいもの。2 件以上なら、全部
   assert.deepEqual(removedIds(two, combined("removable")), ["p-1", "p-2"]);
   assert.deepEqual(removedIds(two, combined("keep")), []);
   assert.deepEqual(removedIds(two, combined("undecided")), []);
+});
+
+test("2 つ選んで判定が分かれたら、PR では削ってよい項目だけを外し、残す項目は元のまま残す", () => {
+  const keepLine = "- 完了条件に書いていない値は決めず、コミットせずに理由を書いて終える";
+  const dropLine = "- 古い道具（make）は使わない";
+  const content = `# アプリ
+
+このアプリの決まりをまとめる。
+
+## 決まり
+
+${keepLine}
+  - 迷ったら Issue に質問を書く
+${dropLine}
+
+## コマンド
+
+| 用途 | コマンド |
+|---|---|
+| 確かめ | \`npm run check\` |
+`;
+  const files = new Map([["app/CLAUDE.md", content]]);
+  const listed = enumerateCandidates({ files, projectDir: "app", harness: false });
+  const itemOf = (text: string) => {
+    const found = listed.find((c) => c.unit === "item" && c.text?.includes(text) === true);
+    assert.ok(found, text);
+    return found;
+  };
+  const keep = itemOf("完了条件に書いていない値");
+  const drop = itemOf("古い道具");
+  const selected = [keep, drop];
+
+  // 判定から PR の中身まで、okloom prune --run と同じ順につなぐ
+  const baseline = times(3, (i) => evalResult(`b${i}`, { one: "solved" }));
+  const variants = new Map([
+    [keep.id, times(3, (i) => evalResult(`k${i}`, { one: "escalated" }, [keep.id]))],
+    [drop.id, times(3, (i) => evalResult(`d${i}`, { one: "solved" }, [drop.id]))],
+  ]);
+  const candidates: CandidateOutcome[] = selected.map((c) => ({
+    candidate: c,
+    ...judge(baseline, variants.get(c.id) ?? [], [c.id]),
+  }));
+  assert.deepEqual(
+    candidates.map((c) => c.status),
+    ["keep", "removable"],
+  );
+  const { removed, changes } = pullRequestChanges(files, selected, removedIds(candidates, null));
+  assert.deepEqual(removed, [drop]);
+  assert.deepEqual([...changes], [["app/CLAUDE.md", content.replace(`${dropLine}\n`, "")]]);
 });
 
 test("PR の本文：候補ごとの結果・見分けられる悪化・表の行を単位にしないこと", () => {
