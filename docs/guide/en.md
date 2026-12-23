@@ -881,6 +881,7 @@ okloom dashboard --layer company --from https://github.com/acme/okloom-company.g
 - What has not arrived is shown as "–", not 0, and totals say how many of the expected sources they cover
 - The share of verification records becomes "cannot be counted" when the clone has only part of the history. `git fetch --unshallow` fixes it. On GitLab, older weeks and months can also become "cannot be counted" when many merges are fast-forward
 - A change pushed without a PR counts as one per commit, so the share of verification records looks low in repositories where people push directly
+- The number of fixes people added to PRs is not shown, because the gathered rows cannot tell whether an added commit is from Okloom or from a person. Run `okloom misses` in a clone of the project to look into them
 - Nothing is sent where GitHub or GitLab cannot confirm that the destination is private. Add `--confirm-private` once a person has confirmed it
 - When `url.*` in your git config changes where git goes, a person checks it and adds `--approve`
 

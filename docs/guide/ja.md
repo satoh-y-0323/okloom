@@ -881,6 +881,7 @@ okloom dashboard --layer company --from https://github.com/acme/okloom-company.g
 - 届いていないものは 0 ではなく「–」と書き、合計には「3 件中 2 件の分」のように添えます
 - 検証の記録の割合は、clone が途中までの履歴しか持っていないと「数えられません」になります。`git fetch --unshallow` で直ります。GitLab で早送りのマージが多いと、古い週と月も「数えられません」になることがあります
 - PR を通さずに push した変更は、1 コミットを 1 件に数えます。直接 push するリポジトリでは、検証の記録の割合が低く出ます
+- 人が PR に足した直しの数は出しません。集めた行からは、足したコミットが Okloom のものか人のものかを見分けられないためです。プロジェクトの clone で `okloom misses` を動かすと調べられます
 - GitHub・GitLab で非公開かを確かめられない送り先には送りません。人が非公開だと確かめたら、`--confirm-private` を付けます
 - git の `url.*` で行き先が変わるときは、人が確かめて `--approve` を付けます
 
