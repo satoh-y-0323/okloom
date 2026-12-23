@@ -3,8 +3,8 @@
  * 既定では組み立てて表示するだけで、npm には何も送らない。`--execute` を付けたときだけ `npm deprecate` を動かす。
  *
  * 使い方:
- *   付ける:   npm run deprecate -- --range "<0.1.3" --fixed 0.1.3 --advisory <アドバイザリーの URL> [--execute]
- *   取り消す: npm run deprecate -- --undo --range "0.1.2" [--execute]
+ *   付ける:   node scripts/deprecate.ts --range "<0.1.3" --fixed 0.1.3 --advisory <アドバイザリーの URL> [--execute]
+ *   取り消す: node scripts/deprecate.ts --undo --range "0.1.2" [--execute]
  *
  *   --range     脆弱性のある版の範囲（npm の semver の書き方。`<0.1.3`・`>=0.1.0 <0.1.3`・`0.1.2` など）
  *   --fixed     直した版。範囲に入っていないこと
@@ -12,10 +12,13 @@
  *   --undo      付けた deprecate を取り消す（`npm undeprecate`）
  *   --execute   本当に `npm deprecate` を動かす。付けるときは、先に `npm view` で直した版が公開済みかを確かめる
  *
- * npm は `npm run` の中で起動された npm 自身（`npm_execpath`）を node で動かすので、どの OS でもシェルの
- * 引用符の違いに左右されない。npm へのログインと 2 要素認証は、動かす人がする。
+ * `npm run deprecate -- …` でも動くが、Windows の `npm.cmd` は範囲の `<`・`>` をリダイレクトと読むので、node で直接動かす。
+ * npm 自身（npm-cli.js）も node で動かすので、どの OS でもシェルの引用符の違いに左右されない。npm へのログインと
+ * 2 要素認証は、動かす人がする（確認は npm がこの端末で求める）。
  */
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import {
@@ -120,15 +123,45 @@ export function displayCommand(args: readonly string[]): string {
   return ["npm", ...args.map(quote)].join(" ");
 }
 
-async function runNpm(args: readonly string[]): Promise<string> {
-  const npmCli = process.env.npm_execpath;
-  if (npmCli === undefined || npmCli === "") {
-    throw new Error(
-      "npm run deprecate -- … の形で動かしてください（npm 自身の場所が分かりません）",
-    );
+/**
+ * npm 自身（npm-cli.js）の場所。`npm run` の中なら npm が渡すもの、直接動かしたときは、動いている node と一緒に入った
+ * npm（Windows は node の隣、ほかは `../lib`）。見つからなければ null
+ */
+export function findNpmCli(
+  npmExecpath: string | undefined,
+  nodePath: string,
+  exists: (path: string) => boolean,
+): string | null {
+  if (npmExecpath !== undefined && npmExecpath !== "") return npmExecpath;
+  const cli = join("node_modules", "npm", "bin", "npm-cli.js");
+  const nodeDir = dirname(nodePath);
+  return [join(nodeDir, cli), join(nodeDir, "..", "lib", cli)].find(exists) ?? null;
+}
+
+function npmCliPath(): string {
+  const path = findNpmCli(process.env.npm_execpath, process.execPath, existsSync);
+  if (path === null) {
+    throw new Error("npm 自身の場所が分かりません。npm run deprecate -- … の形で動かしてください");
   }
-  const { stdout } = await execFileAsync(process.execPath, [npmCli, ...args]);
+  return path;
+}
+
+/** npm を動かし、標準出力を返す（読むだけの操作） */
+async function readNpm(args: readonly string[]): Promise<string> {
+  const { stdout } = await execFileAsync(process.execPath, [npmCliPath(), ...args]);
   return stdout;
+}
+
+/**
+ * npm を、この端末の入出力のまま動かし、終了コードを返す。npm は、入力と出力が端末のときだけ 2 要素認証の確認
+ * （ブラウザーか確認コード）を求めるので、出力を受け取る形で動かすと、確認を求めずに失敗する。
+ */
+function runNpmInTerminal(args: readonly string[]): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [npmCliPath(), ...args], { stdio: "inherit" });
+    child.on("error", reject);
+    child.on("close", (code) => resolve(code ?? 1));
+  });
 }
 
 async function main(): Promise<void> {
@@ -172,7 +205,7 @@ async function main(): Promise<void> {
   }
   if (input.kind === "deprecate") {
     const published = (
-      await runNpm(["view", `${PACKAGE_NAME}@${input.fixed}`, "version"]).catch(() => "")
+      await readNpm(["view", `${PACKAGE_NAME}@${input.fixed}`, "version"]).catch(() => "")
     ).trim();
     if (published !== input.fixed) {
       console.error(
@@ -182,8 +215,14 @@ async function main(): Promise<void> {
       return;
     }
   }
-  await runNpm(plan.args);
-  console.log("npm deprecate を動かしました。npm view okloom で確かめてください。");
+  const command = `npm ${plan.args[0]}`;
+  const code = await runNpmInTerminal(plan.args);
+  if (code !== 0) {
+    console.error(`${command} が失敗しました（終了コード ${code}）。上の npm の出力を見てください`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(`${command} を動かしました。npm view okloom で確かめてください。`);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

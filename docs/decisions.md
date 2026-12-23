@@ -812,6 +812,8 @@ Issue で決めたこと（GitHub Actions から公開・タグで CI が check 
 | 取り消し | `npm undeprecate`（`--undo`）を使う（2026-12-12） | 空の文を渡す `npm deprecate <範囲> ""` は、古い PowerShell が空の引数を落とすので崩れやすい |
 | 確かめ方 | `scripts/deprecate.test.ts` で、文と引数の形・受け付けない入力・偽の npm に対する `--execute` の動き（未公開なら止まる・公開済みなら `deprecate`・取り消しは `undeprecate`）を確かめる。手元で表示を確かめた記録は `docs/release.md` | Issue の完了条件（公開の前に確かめられる範囲） |
 
+2026-12-24 の直し：0.3.0 の公開の後に 0.2.0 へ付けたとき、`--execute` では 2 要素認証を通せないと分かった（このときは、組み立てた文で npm を直接動かした）。npm は入力と出力が端末のときだけ確認を求めるのに、スクリプトが出力を裏で受け取っていたため。`npm deprecate`・`npm undeprecate` は端末の入出力のまま動かし、終了コードで成否を決める形にした。あわせて、Windows の `npm.cmd` が範囲の `<`・`>` をリダイレクトと読むので、手順を `node scripts/deprecate.ts …` にし、npm の場所はスクリプトが見つける。
+
 ## 2026-12-12（#155 CLI が起動時に脆弱性のある版かを確かめる）
 
 Issue で決めたこと（確かめる先は npm のレジストリの deprecate の情報・当たったら書き換える操作を止め、読むだけの操作は警告して続ける・結果は 1 日覚え、書き換える操作の前だけは毎回確かめ直す・届かないときは止めずに続ける・確かめを切る手段は作らない）の細部。処理は `packages/cli/src/version-check.ts`、入り口は `packages/cli/src/cli.ts` の `main`。

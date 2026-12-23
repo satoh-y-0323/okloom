@@ -119,8 +119,10 @@ Okloom の npm の CLI（パッケージ `okloom`）と Claude Code プラグイ
 1. 文とコマンドを組み立てて見る（npm には何も送らない）
 
    ```powershell
-   npm run deprecate -- --range "<0.1.3" --fixed 0.1.3 --advisory https://github.com/satoh-y-0323/okloom/security/advisories/GHSA-xxxx-xxxx-xxxx
+   node scripts/deprecate.ts --range "<0.1.3" --fixed 0.1.3 --advisory https://github.com/satoh-y-0323/okloom/security/advisories/GHSA-xxxx-xxxx-xxxx
    ```
+
+   `npm run deprecate -- …` ではなく、node で直接動かす。Windows では、`npm.cmd` を通すと範囲の `<`・`>` がリダイレクトと読まれるため。
 
    `scripts/deprecate.ts` が次を確かめ、`npm deprecate` の引数と表示する文を出す。
    - 範囲は、比較（`<` `<=` `>` `>=` `=`）と `X.Y.Z` の版を空白で並べた形だけ（`<0.1.3`・`>=0.1.0 <0.1.3`・`0.1.2`）。`^`・`~`・`||` は、意図より広く・狭くなりやすいので使わない
@@ -134,13 +136,19 @@ Okloom の npm の CLI（パッケージ `okloom`）と Claude Code プラグイ
    Security vulnerability GHSA-xxxx-xxxx-xxxx. Upgrade to okloom 0.1.3 or later (npm install -g okloom@latest) and update the Claude Code plugin (claude plugin update okloom@okloom). Details: https://github.com/satoh-y-0323/okloom/security/advisories/GHSA-xxxx-xxxx-xxxx
    ```
 
-2. `npm login` してから、同じコマンドに `--execute` を付けて動かす。先に `npm view okloom@0.1.3 version` で直した版が公開済みかを確かめ、まだなら止まる。npm はシェルを通さずに起動するので、PowerShell でも bash でも文が崩れない（表示されたコマンドを手で貼るより、`--execute` を使う）
+2. npm にログインする。前のログインは切れていることがある。PowerShell が `npm`（`npm.ps1`）を「スクリプトの実行が無効」と断るときは、この節の `npm` を `npm.cmd` にする
 
    ```powershell
-   npm run deprecate -- --range "<0.1.3" --fixed 0.1.3 --advisory https://github.com/satoh-y-0323/okloom/security/advisories/GHSA-xxxx-xxxx-xxxx --execute
+   npm login
    ```
 
-3. 付いたことを確かめる
+3. 1 のコマンドに `--execute` を付けて動かす。先に `npm view okloom@0.1.3 version` で直した版が公開済みかを確かめ、まだなら止まる。途中で npm が 2 要素認証（ブラウザーか確認コード）を求めるので、その端末で答える。答えられるように、ほかのコマンドにつないだりファイルに書き出したりせず、端末で直接動かす。npm はシェルを通さずに起動するので、文は崩れない（表示されたコマンドを手で貼るより、`--execute` を使う）
+
+   ```powershell
+   node scripts/deprecate.ts --range "<0.1.3" --fixed 0.1.3 --advisory https://github.com/satoh-y-0323/okloom/security/advisories/GHSA-xxxx-xxxx-xxxx --execute
+   ```
+
+4. 付いたことを確かめる
 
    ```powershell
    npm view okloom@0.1.2 deprecated
@@ -160,10 +168,10 @@ Okloom の npm の CLI（パッケージ `okloom`）と Claude Code プラグイ
 範囲を間違えたとき（直した版や、影響しない版にまで付けた）や、アドバイザリーを取り下げたときに取り消す。`npm undeprecate` を動かす。
 
 ```powershell
-npm run deprecate -- --undo --range "<0.1.3"
+node scripts/deprecate.ts --undo --range "<0.1.3"
 ```
 ```powershell
-npm run deprecate -- --undo --range "<0.1.3" --execute
+node scripts/deprecate.ts --undo --range "<0.1.3" --execute
 ```
 
 取り消した後、正しい範囲で付け直す。取り消せたかは `npm view okloom@<版> deprecated` が何も出さないことで確かめる。
@@ -182,5 +190,7 @@ npm run deprecate -- --undo --range "<0.1.3" --execute
 | 直した版が範囲に入る・URL の形が違う入力 | 理由を出して止まる |
 | #155：ビルドした CLI（0.0.0）の `okloom --version` を本物のレジストリに向けて動かす | レジストリが 404 を返し「未公開」として何も出さずに続く（約 0.3 秒）。`~/.okloom/cache/version-check.json` に結果を覚える |
 | `--execute` の動き | `scripts/deprecate.test.ts` で、偽の npm に対して、直した版が未公開なら `npm deprecate` を動かさず、公開済みなら動かし、取り消しは `npm undeprecate` を動かすことを確かめる |
+| 2026-12-24：`--execute` の 2 要素認証（mac mini の本物の端末と本物の npm。相手は確認コードを求める偽のレジストリ） | 直す前は、npm の出力を裏で受け取っていたので、確認コードを聞かずに失敗した。直した後は `Enter OTP:` と聞き、コードを付けて送り直して成功した。npm のレジストリには何も送っていない |
+| 2026-12-24：Windows の PowerShell で `--range "<0.1.3"` | `npm.cmd run deprecate -- …` は「指定されたファイルが見つかりません」で失敗し、`node scripts/deprecate.ts …` は正しい文を出す |
 
 GitHub Actions の Release の workflow は、main に入るまで手で動かせない。マージした後に Actions から手で動かし（公開しない通し）、check と `npm publish --dry-run` が通ることを確かめる。
