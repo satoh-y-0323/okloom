@@ -145,7 +145,7 @@ function pathsDown(base: string, path: string): string[] {
 }
 
 const changedMessage = (what: string): string =>
-  `作業役が動いた後に、worktree の git の設定が変わっていました（${what}）。git を動かさずに止めました`;
+  `worktree の git の設定が、作ったときから変わっていました（${what}）。git を動かさずに止めました`;
 
 /** 控えた worktree の中なら、設定が変わっていないかを確かめる。変わっていれば投げる */
 export function assertWorktreeUnchanged(cwd: string): void {
@@ -153,6 +153,15 @@ export function assertWorktreeUnchanged(cwd: string): void {
   if (entry === null) return;
   const change = changeOf(entry, cwd);
   if (change !== null) throw new WorktreeChangedError(changedMessage(change));
+}
+
+/**
+ * git を動かすほかの処理（設定をコミットから読む readConfigAtRef など。plugin と写しを共有していて、ここを使えない）に、
+ * worktree を渡してよいかを確かめてから、そのまま返す
+ */
+export function checkedCwd(cwd: string): string {
+  assertWorktreeUnchanged(cwd);
+  return cwd;
 }
 
 /** サブモジュールは、コミットの違いだけを見る */

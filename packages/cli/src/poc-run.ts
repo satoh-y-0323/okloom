@@ -270,10 +270,14 @@ export function readPocConfig(
   projectDir: string,
 ): OkloomConfig | null {
   const hasConfig =
-    spawnSync("git", ["cat-file", "-e", `${baseCommit}:${configPathInRepo(projectDir)}`], {
-      cwd: repoDir,
-      windowsHide: true,
-    }).status === 0;
+    spawnSync(
+      "git",
+      worktreeGit(["cat-file", "-e", `${baseCommit}:${configPathInRepo(projectDir)}`], repoDir),
+      {
+        cwd: repoDir,
+        windowsHide: true,
+      },
+    ).status === 0;
   return hasConfig
     ? readResolvedConfigAtRef({ repoDir, ref: baseCommit, projectDir }).config
     : null;

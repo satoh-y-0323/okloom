@@ -34,12 +34,19 @@ appendFileSync(dir + "/config.worktree", "[core]\\n\\tbare = false\\n");`,
   assert.equal(result.status, 1, result.detail);
   const record = runsOf(1).at(-1)?.run;
   assert.equal(record?.status, "needs_human", result.detail);
-  assert.match(record?.reason ?? "", /worktree の git の設定が変わっていました/, result.detail);
+  assert.match(
+    record?.reason ?? "",
+    /worktree の git の設定が、作ったときから変わっていました/,
+    result.detail,
+  );
   // 作業役のほかは起動しない
   assert.equal(s.calls().length, 1, result.detail);
   const issue = s.issue(1);
   assert.ok(issue?.labels.includes("okloom:needs-human"), result.detail);
-  assert.match((issue?.comments ?? []).join("\n"), /worktree の git の設定が変わっていました/);
+  assert.match(
+    (issue?.comments ?? []).join("\n"),
+    /worktree の git の設定が、作ったときから変わっていました/,
+  );
 
   const clean = s.cli("clean");
   assert.match(

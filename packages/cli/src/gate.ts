@@ -97,7 +97,12 @@ import {
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import type { CommandWrapper, SandboxSession } from "./sandbox.ts";
-import { assertWorktreeUnchanged, guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import {
+  assertWorktreeUnchanged,
+  checkedCwd,
+  guardWorktree,
+  worktreeGit,
+} from "./worktree-guard.ts";
 
 /** コマンドを動かす段 */
 export type CommandStage = "setup" | "check" | "e2e";
@@ -804,12 +809,13 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     });
 
   // 1. 設定（ベースのコミットから読む）
+  const repoDir = checkedCwd(worktreeDir);
   let config: OkloomConfig;
   try {
     config =
       options.config ??
       readConfigAtRef({
-        repoDir: worktreeDir,
+        repoDir,
         ref: options.baseRef,
         projectDir: options.projectDir,
       });
@@ -867,10 +873,8 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       return null;
     }
     if (!isBaselineCommand(command)) return options.sandbox.wrapper(stage, cwd);
-    // 差分テストの報告だけは実行記録の置き場所に書く。srt は、ない場所への許可を飛ばすので先に作る
-    const reports = join(outDir, REPORTS_DIR);
-    mkdirSync(reports, { recursive: true });
-    return options.sandbox.wrapper(stage, cwd, { writable: [reports] });
+    // 差分テストの報告だけは実行記録の置き場所に書く
+    return options.sandbox.wrapper(stage, cwd, { writable: [join(outDir, REPORTS_DIR)] });
   };
 
   // 2. コミットされていない変更（ignore されたファイルと、証拠の置き場所の中の管理外のファイルは数えない）
@@ -961,7 +965,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     ["check", config.check.commands],
     ["e2e", e2eCommands],
   ];
-  mkdirSync(join(outDir, "logs"), { recursive: true });
+  for (const dir of ["logs", REPORTS_DIR]) mkdirSync(join(outDir, dir), { recursive: true });
   /**
    * 1 つの段のコマンドを順に動かす。最初に落ちたものを返し、すべて通れば null。logSuffix はログの名前に足す。
    * at を渡すと、そのディレクトリで動かし、記録を at.sink に入れる（再現テストのベースのコミット。差分テストの

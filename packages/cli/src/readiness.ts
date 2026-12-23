@@ -44,6 +44,7 @@ import type { Observer, SandboxObservation } from "./sandbox-observe.ts";
 import type { Project } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
 import { discoverTestPaths, type TestPathReport } from "./test-paths.ts";
+import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
 
 /** ファイルの形の版。形を変えたら上げる（2：評価セットを判定する。M3 #95） */
 export const READINESS_FILE_VERSION = 2;
@@ -333,7 +334,7 @@ export function evidenceOf(
 
 /** git が追跡しているファイル（dir からの相対パス） */
 export function trackedFiles(dir: string): Set<string> {
-  const result = spawnSync("git", ["ls-files", "-z", "--", "."], {
+  const result = spawnSync("git", worktreeGit(["ls-files", "-z", "--", "."], dir), {
     cwd: dir,
     encoding: "utf8",
     windowsHide: true,
@@ -770,7 +771,11 @@ export type TempWorktree = {
 };
 
 function git(args: readonly string[], cwd: string): { ok: boolean; out: string; err: string } {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = spawnSync("git", worktreeGit(args, cwd), {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+  });
   return {
     ok: result.error === undefined && result.status === 0,
     out: (result.stdout ?? "").trim(),
@@ -822,6 +827,7 @@ export function createTempWorktree(root: string): TempWorktree {
     rmSync(scratch, { recursive: true, force: true });
     throw new Error(`一時的な worktree を作れません: ${added.err}`);
   }
+  guardWorktree(dir);
   return {
     dir,
     rootInRepo: info.rootInRepo,

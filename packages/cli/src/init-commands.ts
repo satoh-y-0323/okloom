@@ -35,6 +35,7 @@ import { installedSrtVersion, openSandbox, srtGuide } from "./sandbox.ts";
 import { observationLines, openObserver } from "./sandbox-observe.ts";
 import { readStackFile, STACK_FILE } from "./stack.ts";
 import { repoViewOf } from "./stack-detect.ts";
+import { WorktreeChangedError } from "./worktree-guard.ts";
 
 export type CommandsOptions = {
   readonly root: string;
@@ -296,6 +297,10 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
       say,
     });
     if (formatted !== "") say(`${formatted}\n`);
+  } catch (error) {
+    if (!(error instanceof WorktreeChangedError)) throw error;
+    output.stderr(`okloom init: ${error.message}\n`);
+    return 1;
   } finally {
     worktree.remove();
   }

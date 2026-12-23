@@ -71,7 +71,7 @@ import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
 import { type SandboxSession, sandboxOutsideItems, sandboxUnverifiedItems } from "./sandbox.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
 import { checkVulnerabilityUpdateAt, type VulnerabilityRecord } from "./vulnerability.ts";
-import { worktreeGit } from "./worktree-guard.ts";
+import { checkedCwd, worktreeGit } from "./worktree-guard.ts";
 
 const REMOTE = "origin";
 /** マージの順番の印。git の共通ディレクトリの下の okloom/ に置く */
@@ -526,7 +526,7 @@ function sandboxSettingsChanged(options: AutoMergeOptions, base: string): boolea
   const { mode, settings } = options.sandbox;
   try {
     const latest = readConfigAtRef({
-      repoDir: options.worktree,
+      repoDir: checkedCwd(options.worktree),
       ref: base,
       projectDir: options.projectDir,
     });
@@ -791,7 +791,7 @@ async function mergeRounds(
       }
 
       // 3. 承認判定をやり直す（いまの Issue のラベル、取り込んだ後の差分、最新のベースの設定）
-      const config = readConfigAtRef({ repoDir: worktree, ref: base, projectDir });
+      const config = readConfigAtRef({ repoDir: checkedCwd(worktree), ref: base, projectDir });
       const labels = forge.issueLabels(options.issueNumber);
       approval = judgeApproval({
         rules: config.approval,

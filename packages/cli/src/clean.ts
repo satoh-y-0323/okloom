@@ -41,7 +41,7 @@ import {
   originLocks,
 } from "./remote-lock.ts";
 import { hasPendingStagingCleanup, retryRunStagingCleanup } from "./staging-cleanup.ts";
-import { guardLeftWorktree, worktreeGit } from "./worktree-guard.ts";
+import { checkedCwd, guardLeftWorktree, worktreeGit } from "./worktree-guard.ts";
 
 /** eval.ts の EVAL_RESULT_FILE の写し（eval.ts → run.ts → clean.ts の循環を避ける。clean.test.ts が食い違いを検出する） */
 export const EVAL_RESULT_FILE_COPY = "result.json";
@@ -132,7 +132,7 @@ function removeLeftoverEvidence(run: RunRecord): void {
   let config: ReturnType<typeof readConfigAtRef>;
   try {
     config = readConfigAtRef({
-      repoDir: run.worktree,
+      repoDir: checkedCwd(run.worktree),
       ref: run.base.commit,
       projectDir: run.projectDir,
     });

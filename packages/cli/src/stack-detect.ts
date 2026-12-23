@@ -23,6 +23,7 @@ import { join } from "node:path";
 import type { Evidence, Item, Project, Stack, Value } from "./stack.ts";
 import { parseToml, type TomlTable, type TomlValue } from "./toml.ts";
 import { type RangeSyntax, reconcileVersions } from "./version-range.ts";
+import { worktreeGit } from "./worktree-guard.ts";
 
 /** プロジェクトの印のうち、対応しているもの */
 const NODE_MARKERS = ["package.json"] as const;
@@ -201,7 +202,7 @@ export type Detection = {
 export function listFiles(root: string): string[] {
   const result = spawnSync(
     "git",
-    ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
+    worktreeGit(["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."], root),
     { cwd: root, encoding: "utf8", windowsHide: true, maxBuffer: 256 * 1024 * 1024 },
   );
   if (result.error === undefined && result.status === 0) {

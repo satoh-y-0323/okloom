@@ -38,6 +38,7 @@ import {
 import type { Evidence, Project } from "./stack.ts";
 import { readStackFile, STACK_FILE } from "./stack.ts";
 import { repoViewOf } from "./stack-detect.ts";
+import { WorktreeChangedError } from "./worktree-guard.ts";
 
 export type BaselineOptions = {
   readonly root: string;
@@ -359,6 +360,10 @@ export async function baselineInitCommand(
         say,
       });
     }
+  } catch (error) {
+    if (!(error instanceof WorktreeChangedError)) throw error;
+    output.stderr(`okloom init: ${error.message}\n`);
+    return 1;
   } finally {
     worktree.remove();
   }

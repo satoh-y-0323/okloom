@@ -125,7 +125,7 @@ import {
   type InspectionTally,
   tallyInspections,
 } from "./trace-inspection.ts";
-import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { checkedCwd, guardWorktree, worktreeGit } from "./worktree-guard.ts";
 
 /** result.json の版。形を変えたら上げ、decisions.md に書く（3：ハーネスを、動いている CLI の場所から記録する。M4 #119） */
 export const EVAL_RESULT_VERSION = 3;
@@ -1511,7 +1511,11 @@ async function runCase(
   if (context.packOverride !== undefined) {
     try {
       base = applyPackOverride(context.packOverride, evalCase, worktree, projectDir);
-      resolvedConfig = readResolvedConfigAtRef({ repoDir: worktree, ref: base, projectDir });
+      resolvedConfig = readResolvedConfigAtRef({
+        repoDir: checkedCwd(worktree),
+        ref: base,
+        projectDir,
+      });
     } catch (error) {
       return aborted(
         `組織パック ${context.packOverride.name} を差し替えられません: ${messageOf(error)}`,
@@ -1525,7 +1529,11 @@ async function runCase(
       const removed = applyInstructionRemovals(context.removals, evalCase, worktree);
       base = removed.base;
       removedInstructions = removed.applied;
-      resolvedConfig = readResolvedConfigAtRef({ repoDir: worktree, ref: base, projectDir });
+      resolvedConfig = readResolvedConfigAtRef({
+        repoDir: checkedCwd(worktree),
+        ref: base,
+        projectDir,
+      });
     } catch (error) {
       return aborted(`指示を外せません: ${messageOf(error)}`);
     }

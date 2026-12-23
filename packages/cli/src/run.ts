@@ -297,7 +297,7 @@ import {
   vulnerabilityRecordOf,
   vulnerabilitySections,
 } from "./vulnerability.ts";
-import { guardWorktree, WorktreeChangedError, worktreeGit } from "./worktree-guard.ts";
+import { checkedCwd, guardWorktree, WorktreeChangedError, worktreeGit } from "./worktree-guard.ts";
 
 /** 作業役のエージェント定義（プラグイン okloom の agents/worker.md） */
 export const WORKER_AGENT = "okloom:worker";
@@ -1989,7 +1989,7 @@ async function runAttempts(
     config.packs.length === 0
       ? null
       : buildPackSkillsPlugin({
-          repoDir: worktree,
+          repoDir: checkedCwd(worktree),
           ref: baseCommit,
           projectDir,
           packs: config.packs,
