@@ -586,7 +586,7 @@
         "pattern": "MachPortRendezvousServer\\.\\d+: Permission denied \\(1100\\)",
         "platform": "darwin",
         "effect": "unsupported",
-        "message": "コードのせいではなく、macOS のサンドボックスの中では Chromium が起動できないためです（sandbox-runtime に、Chromium が要る Mach のポートの登録を許す設定がありません）。人が設定の sandbox.outside に、ブラウザを使う段（E2E なら `e2e`）を足すとサンドボックスの外で動きます。その実行は、守りが外れたまま自動マージしないよう人に回ります。無人で回すなら、ブラウザがサンドボックスの中で動く Linux（WSL2 を含む）で動かしてください",
+        "message": "コードのせいではなく、macOS のサンドボックスの中では Chromium（Electron のアプリも）が起動できないためです（sandbox-runtime に、Chromium が要る Mach のポートの登録を許す設定がありません）。人が設定の sandbox.outside に、ブラウザを使う段（E2E なら `e2e`）を足すとサンドボックスの外で動きます。その実行は、守りが外れたまま自動マージしないよう人に回ります。無人で回すなら、ブラウザがサンドボックスの中で動く Linux（WSL2 を含む）で動かしてください",
         "workerNote": "あなたのコマンドは macOS のサンドボックスの中で動き、Chromium（Playwright・Electron など）は起動できないことがあります。`MachPortRendezvousServer` の `Permission denied (1100)` で落ちたら、コードのせいではありません。起動の引数（`--single-process` など）・テスト・設定を変えて避けようとせず、確かめられなかったことを summary に書いて先に進んでください",
         "srtVersion": "0.0.83",
         "sources": [
@@ -620,7 +620,7 @@
         "pattern": "Download failed: server closed connection",
         "platform": "darwin",
         "effect": "transient",
-        "message": "コードのせいではなく、sandbox-runtime のプロキシが、相手が先に閉じた接続の終わりのデータを捨てるためと考えられます。macOS では半分ほどの起動がこれで落ちたので、前もって手元でブラウザを入れておいてください（`npx playwright install`）。サンドボックスの中では取得せずにそれを使います",
+        "message": "コードのせいではなく、sandbox-runtime のプロキシが、相手が先に閉じた接続の終わりのデータを捨てるためと考えられます。確かめた Mac では半分ほどの起動がこれで落ちたので、macOS では前もって手元でブラウザを入れておいてください（`npx playwright install`）。サンドボックスの中では取得せずにそれを使います",
         "srtVersion": "0.0.83",
         "sources": [
           {

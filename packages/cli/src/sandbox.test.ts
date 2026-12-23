@@ -1266,8 +1266,12 @@ test("止めた書き込みは、家の中の道具の置き場所の単位に�
 test("中で落ちると分かっているものを、出力の印と OS で見分ける。Chromium の起動は macOS だけの作業役に直せない失敗（#407）", async () => {
   const packs = loadPacks();
   const line = (name: string) =>
-    `[1:2:FATAL:mach_port_rendezvous_mac.cc:159] bootstrap_check_in ${name}.MachPortRendezvousServer.51802: Permission denied (1100)`;
-  for (const name of ["org.chromium.Chromium", "com.google.chrome.for.testing"]) {
+    `[1:2:FATAL:mach_port_rendezvous_mac.cc:159] bootstrap_check_in ${name}.MachPortRendezvousServer.${name.length}4768: Permission denied (1100)`;
+  for (const name of [
+    "org.chromium.Chromium",
+    "com.google.chrome.for.testing",
+    "com.github.Electron",
+  ]) {
     const found = knownFailuresIn(`x\n${line(name)}\ny`, packs, "darwin");
     assert.deepEqual(
       found.map((item) => item.effect),
