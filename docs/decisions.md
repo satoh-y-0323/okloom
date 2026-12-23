@@ -2800,7 +2800,7 @@ macOS での確かめ（mac mini、macOS 27.2.1、arm64、Node.js 26.15.1、srt 
 | Rust | 3.2 秒 | 3.8 秒 | 3.8 秒 | 通った（`cacheEnv` と `allow` を書いた設定） |
 | web-ts | 落ちた | 落ちた | 落ちた | setup と check は通り、E2E が落ちた。enforce は Chromium が起動できないため。off は、画面の操作を待ち続けて時間切れになった（この機械の環境の問題と見ているが、原因は確かめていない） |
 
-- web-ts の E2E を `sandbox.outside` でサンドボックスの外で動かして最後まで進む形は、off でも E2E が落ちる機械なので、本物では確かめられていない。印を出して落ちる小さなプロジェクトの E2E（`run-sandbox-cache-help.e2e.test.ts`）で流れを確かめる
+- web-ts の E2E を `sandbox.outside` でサンドボックスの外で動かして最後まで進む形は、off でも E2E が落ちる機械なので、本物では確かめられていない。印を出して落ちる小さなプロジェクトの E2E（`run-sandbox-cache-help.e2e.test.ts`）で流れを確かめ、Linux と macOS の本物の srt で通った
 - Electron の最小のアプリも、サンドボックスの外では起動し、中では Chromium と同じ印で落ちた
 
 取得が切れる原因の確かめ（同じ手順を、そのままの srt と、`http-proxy.js` の 1 行だけを直した写しで比べた）：
