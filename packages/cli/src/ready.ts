@@ -19,6 +19,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
+import { commandsHowTo } from "./command-discovery.ts";
 import {
   CONFIG_FILE,
   ConfigError,
@@ -32,6 +33,7 @@ import { allPlatformCommands } from "./mobile-platforms.ts";
 import { CORE_VERIFY_SKILL, legacyGenericHeadings, VERIFY_SKILL_FILE } from "./project-layer.ts";
 import {
   type CommandResult,
+  evidenceProblem,
   type ProjectReport,
   READINESS_FILE,
   type ReadinessFile,
@@ -115,14 +117,35 @@ function findResult(project: ProjectReport, stage: "check" | "e2e", command: str
   return project.commands.find((r) => r.stage === stage && r.command === command);
 }
 
+/** 種類を決めていないコマンド（#409）が残っていれば、設定があってもチェックの条件を満たさない */
 function judgeCheck(project: ProjectReport, config: ProjectConfig): CriterionJudgement {
+  const judged = judgeCheckCommands(project, config);
+  const undecided = (project.undecided ?? []).filter((u) => u.required);
+  if (undecided.length === 0) return judged;
+  return {
+    ok: false,
+    reasons: [
+      ...judged.reasons,
+      `種類（setup・check・E2E）を決めていないコマンドがある: ${undecided.map((u) => u.command).join("、")}`,
+      `${commandsHowTo(project.path)}。そのまま貼れる形は okloom init --commands が示す`,
+    ],
+  };
+}
+
+function howTo(project: ProjectReport, stage: "check" | "e2e"): string[] {
+  return project.unknownLanguage === true ? [commandsHowTo(project.path, stage)] : [];
+}
+
+function judgeCheckCommands(project: ProjectReport, config: ProjectConfig): CriterionJudgement {
   const ran = project.commands.filter((r) => r.stage === "check");
   if (config === null) {
     return {
       ok: project.criteria.checkPasses,
       reasons: [
         `${CONFIG_FILE} がないので、報告の判定を使う`,
-        ...(ran.length === 0 ? ["check のコマンドが見つからなかった"] : ran.map(resultText)),
+        ...(ran.length === 0
+          ? ["check のコマンドが見つからなかった", ...howTo(project, "check")]
+          : ran.map(resultText)),
       ],
     };
   }
@@ -158,14 +181,18 @@ function judgeE2e(project: ProjectReport, config: ProjectConfig): CriterionJudge
     r.verdict === "pass"
       ? r.evidence.length > 0
         ? `${resultText(r)}、証拠 ${r.evidence.join(", ")}`
-        : `${resultText(r)}、証拠を作らない`
+        : r.evidenceCandidates !== undefined || r.evidenceMissing !== undefined
+          ? `${resultText(r)}、${evidenceProblem(r, project.path, true)}`
+          : `${resultText(r)}、証拠を作らない`
       : resultText(r);
   if (config === null) {
     return {
       ok: project.criteria.e2ePasses,
       reasons: [
         `${CONFIG_FILE} がないので、報告の判定を使う`,
-        ...(ran.length === 0 ? ["E2E のコマンドが見つからなかった"] : ran.map(withEvidence)),
+        ...(ran.length === 0
+          ? ["E2E のコマンドが見つからなかった", ...howTo(project, "e2e")]
+          : ran.map(withEvidence)),
       ],
     };
   }

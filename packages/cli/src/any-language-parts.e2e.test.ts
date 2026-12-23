@@ -1,0 +1,37 @@
+/**
+ * スタックパックのない言語の、いくつもの部品のあるプロジェクトを、まとめて確かめる 1 つの単位として `okloom run --local` まで
+ * 通す E2E（docs/decisions.md「#409」）。ほかの場面は any-language.e2e.test.ts
+ */
+import { test } from "node:test";
+import { flow, ZZ } from "./testing/any-language-e2e-fixture.ts";
+
+test("パックのない言語：いくつもの部品を、まとめて確かめる 1 つの単位として扱う", () => {
+  flow({
+    name: "parts",
+    files: {
+      ".gitignore": "out-zz/\nresults/\n.okloom/inbox/\n.okloom/outbox/\n",
+      "tools/zz.mjs": ZZ,
+      "go.work": "",
+      "parts/app/go.mod": "",
+      "parts/app/greeting.zz": "hello\n",
+      "parts/core/go.mod": "",
+      Makefile: "test:\n\tnode tools/zz.mjs test parts/app\n",
+    },
+    commands: [
+      { command: "make test", stage: "skip" },
+      { command: "node tools/zz.mjs fetch", stage: "setup" },
+      { command: "node tools/zz.mjs test parts/app", stage: "check" },
+      { command: "node tools/zz.mjs e2e parts/app", stage: "e2e" },
+    ],
+    shows: [/make test/],
+    hides: [/プロジェクト parts/],
+    projects: ["."],
+    draft: {
+      setup: ["node tools/zz.mjs fetch"],
+      check: { commands: ["node tools/zz.mjs test parts/app"] },
+      e2e: { commands: ["node tools/zz.mjs e2e parts/app"], evidence: ["parts/app/results/"] },
+    },
+    protects: ["go.work", "parts/app/go.mod", "parts/core/go.mod"],
+    change: ["parts/app/greeting.zz", "hi\n"],
+  });
+});

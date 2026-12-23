@@ -23,8 +23,16 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import type { Candidate, Category, Excluded, ProjectCommands, Stage } from "./command-discovery.ts";
-import { e2eDirs } from "./command-discovery.ts";
+import { dependencyFiles } from "./approval.ts";
+import type {
+  Candidate,
+  Category,
+  Excluded,
+  ProjectCommands,
+  Stage,
+  Undecided,
+} from "./command-discovery.ts";
+import { commandsHowTo, e2eDirs } from "./command-discovery.ts";
 import {
   DEFAULT_APPROVAL,
   DEFAULT_MAX_FAILURES,
@@ -39,6 +47,13 @@ import { type EvalSet, evalSetProblems } from "./eval-set.ts";
 import { executeCommand } from "./gate.ts";
 import { platformAvailability } from "./mobile-platforms.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
+import {
+  groupMarkerLanguageOf,
+  hasUnknownLanguage,
+  isProjectMarker,
+  LANGUAGE_BUILD_OUTPUTS,
+  nestedProjectDirs,
+} from "./project-markers.ts";
 import type { CommandWrapper } from "./sandbox.ts";
 import type { Observer, SandboxObservation } from "./sandbox-observe.ts";
 import type { Project } from "./stack.ts";
@@ -83,6 +98,13 @@ export type CommandResult = Candidate & {
   readonly attempts: readonly Attempt[];
   /** E2E が作ったファイル（プロジェクトからの相対パス。ディレクトリは `/` で終わる）。E2E でなければ空 */
   readonly evidence: readonly string[];
+  /**
+   * E2E が作ったが、setup か check も書く場所なので証拠と見分けられないもの。人が stack.json の commands の evidence で
+   * 決める（#409）。なければ書かない
+   */
+  readonly evidenceCandidates?: readonly string[];
+  /** 人が evidence に書いたが、E2E の後に新しいファイルがなかった場所（#409）。なければ書かない */
+  readonly evidenceMissing?: readonly string[];
   /** 動かさなかった理由など。なければ null */
   readonly reason: string | null;
   /**
@@ -98,6 +120,7 @@ export type CommandResult = Candidate & {
 };
 
 export const GAP_KINDS = [
+  "commands-undecided",
   "install-missing",
   "setup-failed",
   "check-missing",
@@ -184,6 +207,10 @@ export type ProjectReport = {
   readonly commands: readonly CommandResult[];
   readonly excluded: readonly Excluded[];
   readonly notes: readonly string[];
+  /** 種類を決めていないコマンド（#409）。なければ書かない。#409 より前の報告にはない */
+  readonly undecided?: readonly Undecided[];
+  /** Okloom が道具の知識を持たない言語を含むか（#409）。含まなければ書かない */
+  readonly unknownLanguage?: true;
   readonly criteria: Criteria;
   readonly gaps: readonly Gap[];
   /**
@@ -257,6 +284,9 @@ const NOT_EVIDENCE = new Set([
   ".okloom",
 ]);
 
+/** 作り直せるキャッシュのディレクトリに道具が置く、言語に依らない印のファイル（https://bford.info/cachedir/） */
+const CACHE_TAG = "CACHEDIR.TAG";
+
 /** ディレクトリの下のファイルの大きさと更新時刻（キャッシュなどは入らない）。キーは `/` 区切りの相対パス */
 export function snapshot(dir: string): Map<string, string> {
   const out = new Map<string, string>();
@@ -267,6 +297,7 @@ export function snapshot(dir: string): Map<string, string> {
     } catch {
       return;
     }
+    if (prefix !== "" && entries.some((e) => e.name === CACHE_TAG && e.isFile())) return;
     for (const entry of entries) {
       if (NOT_EVIDENCE.has(entry.name)) continue;
       const path = join(abs, entry.name);
@@ -332,6 +363,59 @@ export function evidenceOf(
   return [...paths].sort();
 }
 
+/**
+ * コマンドの前後で変わったものを、git の管理するファイルを含まない、いちばん上のディレクトリ（`crates/app/e2e-results/` など）
+ * にまとめる。Okloom が道具の知識を持たない言語のプロジェクトで使う（#409）。evidenceOf は直下のディレクトリしか見ない
+ */
+export function untrackedUnitsOf(
+  before: ReadonlyMap<string, string>,
+  after: ReadonlyMap<string, string>,
+  tracked: ReadonlySet<string>,
+): string[] {
+  const trackedDirs = new Set<string>();
+  for (const path of tracked) {
+    const segments = path.split("/");
+    for (let i = 1; i < segments.length; i++) trackedDirs.add(segments.slice(0, i).join("/"));
+  }
+  const units = new Set<string>();
+  for (const [path, state] of after) {
+    if (before.get(path) === state || tracked.has(path)) continue;
+    const segments = path.split("/");
+    if (segments.slice(0, -1).some((s) => BUILD_OUTPUTS.has(s) || LANGUAGE_BUILD_OUTPUTS.has(s))) {
+      continue;
+    }
+    let unit = path;
+    for (let i = 1; i < segments.length; i++) {
+      const dir = segments.slice(0, i).join("/");
+      if (trackedDirs.has(dir)) continue;
+      unit = `${dir}/`;
+      break;
+    }
+    units.add(unit);
+  }
+  return [...units].sort();
+}
+
+/** 人が書いた証拠の置き場所の中のファイルの状態。キャッシュの印やビルドの出力の名前では除かない */
+function placeState(projectAbs: string, place: string): { dir: boolean; state: string } | null {
+  const abs = join(projectAbs, place);
+  let stat: ReturnType<typeof statSync>;
+  try {
+    stat = statSync(abs);
+  } catch {
+    return null;
+  }
+  if (!stat.isDirectory()) return { dir: false, state: `${stat.size}:${stat.mtimeMs}` };
+  const files: string[] = [];
+  for (const entry of readdirSync(abs, { withFileTypes: true, recursive: true })) {
+    if (!entry.isFile()) continue;
+    const path = join(entry.parentPath, entry.name);
+    const file = statSync(path, { throwIfNoEntry: false });
+    if (file !== undefined) files.push(`${path}:${file.size}:${file.mtimeMs}`);
+  }
+  return files.length === 0 ? null : { dir: true, state: files.sort().join("\n") };
+}
+
 /** git が追跡しているファイル（dir からの相対パス） */
 export function trackedFiles(dir: string): Set<string> {
   const result = spawnSync("git", worktreeGit(["ls-files", "-z", "--", "."], dir), {
@@ -358,6 +442,11 @@ export type RunOptions = {
   readonly platformReason?: (platform: MobilePlatform) => string | null;
   /** observe のサンドボックスで動かす口（#374）。省略時は外でだけ動かす */
   readonly observer?: Observer;
+  /**
+   * Okloom が道具の知識を持たない言語のプロジェクトか（#409）。true なら、証拠を中のディレクトリでも見分け、setup と check も
+   * 書く場所を証拠に数えない
+   */
+  readonly unknownLanguage?: boolean;
 };
 
 /** 既定の、スマホの OS を動かせるかの判定 */
@@ -404,6 +493,8 @@ export async function runProject(
       outcomes: Outcome[];
       attempts: Attempt[];
       evidence: string[];
+      evidenceCandidates?: string[];
+      evidenceMissing?: string[];
       reason: string | null;
       unverifiedPlatform?: string;
       sandboxOutcome?: Outcome;
@@ -452,6 +543,42 @@ export async function runProject(
     return attempt;
   };
 
+  const loose = options.unknownLanguage === true;
+  const tracked = (options.tracked ?? trackedFiles)(projectAbs);
+  const beforeAll = loose ? snapshot(projectAbs) : null;
+  /** E2E の 1 回目。前後のファイルの違いから、証拠を見分ける */
+  const firstE2e = async (candidate: Candidate, label: string): Promise<void> => {
+    const entry = state.get(candidate);
+    if (entry === undefined) return;
+    if (candidate.evidence !== undefined) {
+      const places = candidate.evidence.map((place) => ({
+        place,
+        before: placeState(projectAbs, place)?.state,
+      }));
+      await once(candidate, label);
+      const missing: string[] = [];
+      for (const { place, before } of places) {
+        const after = placeState(projectAbs, place);
+        if (after === null || after.state === before) missing.push(place);
+        else entry.evidence.push(after.dir ? `${place.replace(/[\\/]+$/, "")}/` : place);
+      }
+      if (missing.length > 0) entry.evidenceMissing = missing;
+      return;
+    }
+    const before = snapshot(projectAbs);
+    await once(candidate, label);
+    const after = snapshot(projectAbs);
+    if (beforeAll === null) {
+      entry.evidence = evidenceOf(before, after, tracked);
+      return;
+    }
+    const made = untrackedUnitsOf(before, after, tracked);
+    entry.evidence = made.filter((unit) => !writtenBefore.has(unit));
+    if (entry.evidence.length === 0 && made.length > 0) entry.evidenceCandidates = made;
+  };
+  /** setup と check が書いた場所（loose のときだけ） */
+  const writtenBefore = new Set<string>();
+
   options.progress(`${project.path}（${projectAbs}）\n`);
   let setupFailed: Candidate | null = null;
   for (const candidate of project.candidates.filter((c) => c.stage === "setup")) {
@@ -476,7 +603,7 @@ export async function runProject(
       if (entry !== undefined) entry.reason = `setup の ${setupFailed.command} が通らなかった`;
     }
   } else {
-    const tracked = (options.tracked ?? trackedFiles)(projectAbs);
+    let checksNoted = false;
     for (let round = 1; round <= options.runs; round++) {
       for (const candidate of repeated) {
         const entry = state.get(candidate);
@@ -488,9 +615,12 @@ export async function runProject(
           continue;
         const label = `${candidate.stage}（${round}/${options.runs} 回目）`;
         if (candidate.stage === "e2e" && round === 1) {
-          const before = snapshot(projectAbs);
-          await once(candidate, label);
-          entry.evidence = evidenceOf(before, snapshot(projectAbs), tracked);
+          if (beforeAll !== null && !checksNoted) {
+            for (const unit of untrackedUnitsOf(beforeAll, snapshot(projectAbs), tracked))
+              writtenBefore.add(unit);
+            checksNoted = true;
+          }
+          await firstE2e(candidate, label);
         } else {
           await once(candidate, label);
         }
@@ -503,7 +633,7 @@ export async function runProject(
     }
   }
   return project.candidates.map((candidate) => {
-    const entry = state.get(candidate) ?? {
+    const entry: NonNullable<ReturnType<typeof state.get>> = state.get(candidate) ?? {
       outcomes: [],
       attempts: [],
       evidence: [],
@@ -515,6 +645,10 @@ export async function runProject(
       outcomes: entry.outcomes,
       attempts: entry.attempts,
       evidence: entry.evidence,
+      ...(entry.evidenceCandidates === undefined
+        ? {}
+        : { evidenceCandidates: entry.evidenceCandidates }),
+      ...(entry.evidenceMissing === undefined ? {} : { evidenceMissing: entry.evidenceMissing }),
       reason: entry.reason,
       ...(entry.unverifiedPlatform === undefined
         ? {}
@@ -538,26 +672,79 @@ const PROTECTED_FILES: readonly RegExp[] = [
  * 保護されたパスの案：E2E のテストのディレクトリ（仕様テストは作業役に書き換えさせない。architecture.md 8 章）と、
  * 依存の定義・lock・実行環境の版・チェックと E2E の道具の設定。
  */
-export function protectedPathsOf(view: RepoView, projectPath: string): string[] {
+export function protectedPathsOf(
+  view: RepoView,
+  projectPath: string,
+  project: Project | null = null,
+): string[] {
   const prefix = projectPath === "." ? "" : `${projectPath}/`;
+  const protect = (name: string): boolean =>
+    PROTECTED_FILES.some((pattern) => pattern.test(name)) ||
+    isProjectMarker(name) ||
+    groupMarkerLanguageOf(name) !== null ||
+    dependencyFiles([name]).length > 0;
+  // まとめた部品（#409）の印と依存の定義も守る
+  const nested = nestedProjectDirs(view.files, projectPath, project?.workspaces);
+  const members = (project?.workspaces ?? []).filter(
+    (dir) => project !== null && hasUnknownLanguage(project) && !nested.has(dir),
+  );
   const files = view.files
-    .filter((f) => f.startsWith(prefix) && !f.slice(prefix.length).includes("/"))
+    .filter((f) => f.startsWith(prefix))
+    .filter((f) => {
+      const rel = f.slice(prefix.length);
+      const slash = f.lastIndexOf("/");
+      return !rel.includes("/") || members.includes(f.slice(0, slash));
+    })
+    .filter((f) => protect(f.slice(f.lastIndexOf("/") + 1)))
     .map((f) => f.slice(prefix.length))
-    .filter((name) => PROTECTED_FILES.some((pattern) => pattern.test(name)))
     .sort();
-  return [...e2eTestDirsOf(view, projectPath), ...files];
+  return [...e2eTestDirsOf(view, projectPath, project), ...files];
 }
 
+/** 名前が E2E のテストのものか（`e2e.rs`・`login_e2e_test.go`・`E2eTests.cs`・`MyApp.E2ETests` など） */
+function namedE2e(name: string): boolean {
+  return (
+    /(^|[^A-Za-z0-9])(e2e|end[-_]to[-_]end)([^A-Za-z0-9]|$)/i.test(name) ||
+    /(^|[^A-Z])(E2[eE]|EndToEnd)([A-Z]|[^A-Za-z0-9]|$)/.test(name)
+  );
+}
+
+/** E2E の結果や、テストでないファイルの名前 */
+const NOT_E2E_TEST =
+  /([-_.]?(results?|reports?|output|artifacts))$|\.(md|ya?ml|json|lock|toml|txt|html|xml)$/i;
+
 /**
- * E2E のテストのディレクトリ（プロジェクトからのパス、`/` で終わる。入れ子のものは外側だけ）。保護されたパスの案に
- * 入れ、e2e.tests の案にもする（作業役は仕様の変化に合わせて変えられ、評価役が判定する。decisions.md「M4 #88」）
+ * E2E のテストの置き場所（プロジェクトからのパス。ディレクトリは `/` で終わる。入れ子のものは外側だけ）。保護されたパスの案に
+ * 入れ、e2e.tests の案にもする（作業役は仕様の変化に合わせて変えられ、評価役が判定する。decisions.md「M4 #88」）。
+ * Okloom が道具の知識を持たない言語を含むプロジェクトでは、名前が E2E のファイルとディレクトリも入れる（#409）
  */
-export function e2eTestDirsOf(view: RepoView, projectPath: string): string[] {
+export function e2eTestDirsOf(
+  view: RepoView,
+  projectPath: string,
+  project: Project | null = null,
+): string[] {
   const dirs: string[] = [];
-  for (const dir of e2eDirs(view, projectPath)) {
+  for (const dir of e2eDirs(view, projectPath, project?.workspaces)) {
     if (!dirs.some((d) => dir.startsWith(`${d}/`))) dirs.push(dir);
   }
-  return dirs.map((d) => `${d}/`);
+  const places = dirs.map((d) => `${d}/`);
+  if (project === null || !hasUnknownLanguage(project)) return places;
+  const prefix = projectPath === "." ? "" : `${projectPath}/`;
+  const nested = nestedProjectDirs(view.files, projectPath, project.workspaces);
+  const named = new Set<string>();
+  for (const file of view.files) {
+    if (!file.startsWith(prefix) || [...nested].some((d) => file.startsWith(`${d}/`))) continue;
+    const segments = file.slice(prefix.length).split("/");
+    if (segments.some((s) => s.startsWith("."))) continue;
+    const index = segments.findIndex((s) => namedE2e(s) && !NOT_E2E_TEST.test(s));
+    if (index === -1) continue;
+    const path = segments.slice(0, index + 1).join("/");
+    named.add(index === segments.length - 1 ? path : `${path}/`);
+  }
+  for (const path of [...named].sort()) {
+    if (!places.some((p) => path === p || path.startsWith(p))) places.push(path);
+  }
+  return places;
 }
 
 const CHECK_CATEGORIES: readonly Category[] = ["type", "lint", "format", "test"];
@@ -575,6 +762,21 @@ const CATEGORY_LABELS: Readonly<Record<Category, string>> = {
 
 export function categoryLabel(category: Category): string {
   return CATEGORY_LABELS[category];
+}
+
+/** 通ったが証拠を決められない E2E の、理由と直し方 */
+export function evidenceProblem(
+  result: CommandResult,
+  projectPath: string,
+  unknownLanguage: boolean,
+): string {
+  if (result.evidenceMissing !== undefined) {
+    return `E2E（${result.command}）は通ったが、commands の evidence に書いた場所（${result.evidenceMissing.join("・")}）に新しいファイルができていない`;
+  }
+  if (result.evidenceCandidates !== undefined) {
+    return `E2E（${result.command}）は通ったが、証拠の場所が決まっていない（作ったファイルの場所 ${result.evidenceCandidates.join("・")} は setup か check も書くので見分けられない。そのうち E2E の結果の場所だけを evidence に残す）。${commandsHowTo(projectPath, "e2e", result.command, result.evidenceCandidates)}`;
+  }
+  return `E2E が証拠（結果のファイル・スクリーンショットなど）を出力しない${unknownLanguage ? `。E2E の中で結果をファイルに書くようにする。ビルドの出力の中に書いているなら、${commandsHowTo(projectPath, "e2e", result.command)}` : ""}`;
 }
 
 /** 結果と評価セットから、準備完了の条件の状況・足りないもの・設定の案を決める */
@@ -597,7 +799,21 @@ export function assessProject(
   const check = of("check");
   const e2e = of("e2e");
 
-  if (project.stacks.length > 0 && !setup.some((r) => r.categories.includes("install"))) {
+  const unknown = hasUnknownLanguage(project);
+  const undecided = discovered.undecided.filter((u) => u.required);
+  if (undecided.length > 0) {
+    gaps.push({
+      kind: "commands-undecided",
+      message: `種類（setup・check・E2E）を決めていないコマンドが ${undecided.length} 個ある（${undecided.map((u) => u.command).join("、")}）。${commandsHowTo(project.path)}`,
+      commands: undecided.map((u) => u.command),
+    });
+  }
+  const humanSetup = setup.some((r) => r.sources.some((s) => s.kind === "manual"));
+  if (
+    project.stacks.length > 0 &&
+    !humanSetup &&
+    !setup.some((r) => r.categories.includes("install"))
+  ) {
     gaps.push({
       kind: "install-missing",
       message: "依存のインストールのコマンドが見つからない",
@@ -613,7 +829,11 @@ export function assessProject(
     });
   }
   if (check.length === 0) {
-    gaps.push({ kind: "check-missing", message: "check のコマンドが見つからない", commands: [] });
+    gaps.push({
+      kind: "check-missing",
+      message: `check のコマンドが見つからない${unknown ? `。${commandsHowTo(project.path, "check")}` : ""}`,
+      commands: [],
+    });
   } else if (!check.some((r) => r.categories.includes("check"))) {
     const covered = new Set(check.flatMap((r) => r.categories));
     const typed = project.stacks.some((s) =>
@@ -655,7 +875,11 @@ export function assessProject(
     });
   }
   if (e2e.length === 0) {
-    gaps.push({ kind: "e2e-missing", message: "E2E のコマンドが見つからない", commands: [] });
+    gaps.push({
+      kind: "e2e-missing",
+      message: `E2E のコマンドが見つからない${unknown ? `。${commandsHowTo(project.path, "e2e")}` : ""}`,
+      commands: [],
+    });
   } else if (e2ePassing.length === 0) {
     gaps.push({
       kind: "e2e-not-passing",
@@ -667,7 +891,7 @@ export function assessProject(
   if (e2ePassing.length > 0 && evidence.length === 0) {
     gaps.push({
       kind: "e2e-no-evidence",
-      message: "E2E が証拠（結果のファイル・スクリーンショットなど）を出力しない",
+      message: e2ePassing.map((r) => evidenceProblem(r, project.path, unknown)).join("、"),
       commands: e2ePassing.map((r) => r.command),
     });
   }
@@ -683,12 +907,13 @@ export function assessProject(
     });
   }
 
-  const e2eTests = e2eTestDirsOf(view, project.path);
+  const e2eTests = e2eTestDirsOf(view, project.path, project);
   const testPaths = discoverTestPaths(
     view,
     project.path,
     passing("check").map((r) => ({ command: r.command, file: r.sources[0]?.file ?? null })),
     e2eTests,
+    project.workspaces,
   );
   if (testPaths.found.length === 0) {
     gaps.push({
@@ -710,7 +935,7 @@ export function assessProject(
       ...(e2eTests.length === 0 ? {} : { tests: e2eTests }),
     },
     ...(testPaths.found.length === 0 ? {} : { tests: testPaths.found.map((f) => f.path) }),
-    protectedPaths: protectedPathsOf(view, project.path),
+    protectedPaths: protectedPathsOf(view, project.path, project),
     issueLabels: ["okloom"],
     maxFailures: DEFAULT_MAX_FAILURES,
     approval: { ...DEFAULT_APPROVAL },
@@ -731,8 +956,11 @@ export function assessProject(
     commands: results,
     excluded: discovered.excluded,
     notes: discovered.notes,
+    ...(discovered.undecided.length === 0 ? {} : { undecided: discovered.undecided }),
+    ...(unknown ? { unknownLanguage: true as const } : {}),
     criteria: {
-      checkPasses: check.length > 0 && check.every((r) => r.verdict === "pass"),
+      checkPasses:
+        undecided.length === 0 && check.length > 0 && check.every((r) => r.verdict === "pass"),
       e2ePasses: e2ePassing.some((r) => r.evidence.length > 0),
       evalSet: evalProblems.length === 0,
     },

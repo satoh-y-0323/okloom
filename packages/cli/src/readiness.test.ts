@@ -126,6 +126,7 @@ test("runProject：setup が落ちたら check と E2E を動かさない", asyn
         candidate("check", "npm run check", ["check"]),
       ],
       excluded: [],
+      undecided: [],
       notes: [],
     },
     workDir,
@@ -170,6 +171,7 @@ test("runProject：1 巡ずつ繰り返し、不安定・コマンドがない�
         candidate("e2e", "e2e", ["e2e"]),
       ],
       excluded: [],
+      undecided: [],
       notes: [],
     },
     dir,
@@ -231,7 +233,13 @@ const emptyView: RepoView = { files: ["app/package.json", "app/e2e/a.spec.ts"], 
 const noEvalSet: EvalSet = { dir: ".okloom/evals", exists: false, cases: [] };
 
 test("assessProject：足りないものを準備完了の条件に照らして挙げ、通ったものだけで案を作る", () => {
-  const found: ProjectCommands = { path: "app", candidates: [], excluded: [], notes: [] };
+  const found: ProjectCommands = {
+    path: "app",
+    candidates: [],
+    excluded: [],
+    undecided: [],
+    notes: [],
+  };
   const lint = candidate("check", "npm run lint", ["lint"]);
   const test1 = candidate("check", "npm test", ["test"]);
   const e2e = candidate("e2e", "npm run e2e", ["e2e"]);
@@ -469,7 +477,7 @@ test("parseReadinessFile：後の段が頼る項目の形を確かめる", () =>
     projects: [
       assessProject(
         nodeProject,
-        { path: "app", candidates: [], excluded: [], notes: [] },
+        { path: "app", candidates: [], excluded: [], undecided: [], notes: [] },
         [],
         emptyView,
         noEvalSet,
@@ -581,6 +589,7 @@ test("runProject と assessProject：この機械で動かせない OS の E2E �
     path: ".",
     candidates: [check, android, ios],
     excluded: [],
+    undecided: [],
     notes: [],
   };
   const results = await runProject(found, workDir, {
@@ -618,4 +627,132 @@ test("runProject と assessProject：この機械で動かせない OS の E2E �
     !report.configProblems.some((p) => p.includes("e2e")),
     report.configProblems.join("\n"),
   );
+});
+
+const unknownProject: Project = {
+  path: ".",
+  stacks: [],
+  databases: [],
+  cloud: [],
+  desktop: [],
+  mobile: [],
+  workspaces: ["parts/app"],
+  unsupported: ["go.work"],
+};
+
+/** 動かすとファイルを書く偽の実行。writes はコマンドごとの、書くファイル */
+function writing(dir: string, writes: Record<string, readonly string[]>): Executor {
+  let n = 0;
+  return async (command) => {
+    for (const path of writes[command] ?? []) write(dir, path, `${"x".repeat(++n)}`);
+    return attempt(0);
+  };
+}
+
+test("証拠（#409）：中のディレクトリでも見分け、キャッシュの印のある場所と、setup・check も書く場所は数えない", async () => {
+  const dir = mkdtempSync(join(workDir, "loose-"));
+  const commands = [candidate("check", "foo test", ["test"]), candidate("e2e", "foo e2e", ["e2e"])];
+  const options = {
+    runs: 1,
+    timeoutMs: 1000,
+    progress: quiet,
+    tracked: () => new Set(["parts/app/main.foo", "parts/app/tests/a.foo"]),
+    unknownLanguage: true,
+  };
+  const found = { path: ".", candidates: commands, excluded: [], undecided: [], notes: [] };
+  const [, clear] = await runProject(found, dir, {
+    ...options,
+    execute: writing(dir, {
+      "foo test": ["target/CACHEDIR.TAG", "target/a", "parts/app/tmp/log"],
+      "foo e2e": [
+        "target/b",
+        "parts/app/tmp/log",
+        "parts/app/bin/x",
+        "parts/app/results/shots/1.png",
+      ],
+    }),
+  });
+  assert.deepEqual(clear?.evidence, ["parts/app/results/"]);
+  assert.equal(clear?.evidenceCandidates, undefined);
+
+  // check も同じ場所に書くと見分けられないので、候補だけを示し、場所が決まっていないと伝える
+  const both = mkdtempSync(join(workDir, "loose-both-"));
+  const execute = writing(both, { "foo test": ["results/a"], "foo e2e": ["results/a"] });
+  const results = await runProject(found, both, { ...options, execute });
+  assert.deepEqual(results[1]?.evidence, []);
+  assert.deepEqual(results[1]?.evidenceCandidates, ["results/"]);
+  const report = assessProject(unknownProject, found, results, emptyView, noEvalSet);
+  const gap = report.gaps.find((g) => g.kind === "e2e-no-evidence");
+  assert.match(gap?.message ?? "", /通ったが、証拠の場所が決まっていない.*results\//);
+
+  // 人が場所を書けば、E2E の後に変わったものだけを証拠にする
+  const human = await runProject(
+    {
+      ...found,
+      candidates: [
+        commands[0] as Candidate,
+        { ...(commands[1] as Candidate), evidence: ["results", "none/"] },
+      ],
+    },
+    both,
+    { ...options, execute },
+  );
+  assert.deepEqual(human[1]?.evidence, ["results/"]);
+  assert.deepEqual(human[1]?.evidenceMissing, ["none/"]);
+});
+
+test("種類を決めていないコマンドが残っていれば、check が通っても条件を満たさず、書き方を示す（#409）", () => {
+  const passed: CommandResult = {
+    ...candidate("check", "foo test", ["test"]),
+    verdict: "pass",
+    outcomes: ["pass"],
+    attempts: [],
+    evidence: [],
+    reason: null,
+  };
+  const undecided = (required: boolean) => [
+    { command: "foo lint-all", sources: [], suggested: null, blocked: null, required },
+  ];
+  const assess = (required: boolean) =>
+    assessProject(
+      unknownProject,
+      { path: ".", candidates: [passed], excluded: [], undecided: undecided(required), notes: [] },
+      [passed],
+      emptyView,
+      noEvalSet,
+    );
+  const left = assess(true);
+  assert.equal(left.criteria.checkPasses, false);
+  assert.equal(left.gaps[0]?.kind, "commands-undecided");
+  assert.match(
+    left.gaps[0]?.message ?? "",
+    /foo lint-all.*stack\.json.*--confirm のやり直しは要らない/,
+  );
+  assert.match(left.gaps.find((g) => g.kind === "e2e-missing")?.message ?? "", /"stage":"e2e"/);
+  assert.equal(assess(false).criteria.checkPasses, true);
+});
+
+test("保護の案（#409）：まとめの印・部品の印・依存の定義と、名前が E2E のファイルとディレクトリを入れる", () => {
+  const files = [
+    "go.work",
+    "go.sum",
+    "main.foo",
+    "parts/app/go.mod",
+    "parts/app/tests/login_e2e_test.foo",
+    "parts/app/tests/unit.foo",
+    "App.E2ETests/Login.foo",
+    "docs/e2e.md",
+    "e2e-results/a.foo",
+    ".github/e2e.foo",
+    "web/package.json",
+    "web/e2e/a.ts",
+  ];
+  const view: RepoView = { files, read: () => null };
+  assert.deepEqual(protectedPathsOf(view, ".", unknownProject), [
+    "App.E2ETests/",
+    "parts/app/tests/login_e2e_test.foo",
+    "go.sum",
+    "go.work",
+    "parts/app/go.mod",
+  ]);
 });

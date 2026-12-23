@@ -14,20 +14,37 @@
  *    （scaffold-commands.ts）。骨組みの中（`DiscoverOptions` の declared）でだけ読み、上の場所で何も見つからなかった段
  *    （setup・check・E2E）にだけ使う
  *
+ * 人が確定したスタックの `commands` に書いた種類は、どの場所で見つけたものよりも優先する（docs/decisions.md「#409」）。
+ * 種類を決められなかったコマンドは黙って捨てず、`undecided` に根拠と一緒に残して、人に種類を決めてもらう。
+ *
  * ファイルを書き換えるコマンド（`--write`・`--fix` など）は check に入れず、外した理由を残す。
  * ここではコマンドを動かさない。動かして確かめるのは readiness.ts。
  */
+import { type CiCommand, type CiCommands, ciCommandsOf } from "./ci-commands.ts";
+import { parseScript } from "./ci-script.ts";
 import { MOBILE_PLATFORMS, type MobilePlatform } from "./config.ts";
 import { productionCommandsIn } from "./production-commands.ts";
+import { hasUnknownLanguage, nestedProjectDirs } from "./project-markers.ts";
 import {
   DECLARED_STAGES,
   declaredDetail,
   parseScaffoldCommands,
   SCAFFOLD_COMMANDS_FILE,
 } from "./scaffold-commands.ts";
-import type { Ecosystem, Evidence, Item, Project, StackFile, Value } from "./stack.ts";
+import type {
+  CommandStage,
+  Ecosystem,
+  Evidence,
+  Item,
+  ManualCommand,
+  Project,
+  StackFile,
+  Value,
+} from "./stack.ts";
 import { STACK_FILE } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
+
+export { type CiCommand, parseWorkflow } from "./ci-commands.ts";
 
 /** コマンドが受け持つもの。install は依存のインストール、setup はそのほかの準備、check は中身の分からない集約 */
 export const CATEGORIES = [
@@ -47,6 +64,7 @@ export type Stage = "setup" | "check" | "e2e";
 
 /** 見つけた場所の種類。数の小さいほうを優先する */
 export const SOURCE_RANKS = {
+  manual: -1,
   scripts: 0,
   makefile: 0,
   ci: 1,
@@ -71,6 +89,8 @@ export type Candidate = {
    * 設定の案では e2e.platforms に入れ、この機械で動かせない OS のものは動かさない。それ以外は書かない
    */
   readonly platform?: MobilePlatform;
+  /** 人が stack.json に書いた、E2E の証拠の置き場所。書いていなければ付けない */
+  readonly evidence?: readonly string[];
 };
 
 /** スマホのプロジェクトの E2E のコマンドが、どの OS のものか。語に android か ios の片方だけがあれば、その OS */
@@ -86,12 +106,29 @@ export type Excluded = {
   readonly sources: readonly Source[];
 };
 
+/** 見つけたが、種類（setup・check・E2E）を決められなかったコマンド（docs/decisions.md「#409」） */
+export type Undecided = {
+  readonly command: string;
+  readonly sources: readonly Source[];
+  /** 種類の見当。付かなければ null */
+  readonly suggested: Stage | null;
+  /** 書いてあるままでは動かせない理由。動かせるなら null */
+  readonly blocked: string | null;
+  /**
+   * 人が種類を決めるまで準備完了にしないか。Okloom が道具の知識を持たない言語のプロジェクトの、CI の定義と Makefile の
+   * ものだけ true
+   */
+  readonly required: boolean;
+};
+
 export type ProjectCommands = {
   readonly path: string;
   /** 動かす候補。setup・check・e2e の順で、setup は依存のインストールが先 */
   readonly candidates: readonly Candidate[];
   /** 見つけたが使わないもの（ファイルを書き換える、上の場所の候補を使う、など） */
   readonly excluded: readonly Excluded[];
+  /** 種類を決められなかったもの。人が stack.json の commands で決める */
+  readonly undecided: readonly Undecided[];
   /** 見つからなかったこと（依存のインストールを決められない、など） */
   readonly notes: readonly string[];
 };
@@ -157,18 +194,20 @@ function rewrites(command: string): boolean {
   return false;
 }
 
-/**
- * コマンドの文から、受け持つものを決める。ファイルを書き換えるなら "rewrites"、どれでもなければ空。
- * 名前（scripts やターゲットの名前）も手がかりにする。
- */
-export function classify(text: string, name: string | null = null): Category[] | "rewrites" {
+export const PRODUCTION_REASON = "本番に触れるコマンドなので、Okloom は動かさない";
+const MACHINE_REASON = "プロジェクトの外（マシン全体）に入れるので、Okloom は動かさない";
+
+/** どの段の候補にもしないコマンドなら、その理由 */
+function withheldReason(text: string, name: string | null = null): string | null {
   const command = text.trim().toLowerCase();
   const label = (name ?? "").toLowerCase();
   // 本番に触れるコマンド（デプロイなど）は、どの段の候補にもしない（M7 #233）
-  if (productionCommandsIn(text).length > 0) return [];
+  if (productionCommandsIn(text).length > 0) return PRODUCTION_REASON;
   // サーバーのスクリプトを起動して動き続けるコマンド（`dart run e2e/sync_server.dart` など）は、パスに e2e があっても
   // 候補にしない（M7 #235。scripts の start・dev と同じ。M7 #234）
-  if (/(^|[\s/])[\w.-]*serv(er|e)\.(dart|[cm]?js|ts|py)(\s|$)/.test(command)) return [];
+  if (/(^|[\s/])[\w.-]*serv(er|e)\.(dart|[cm]?js|ts|py)(\s|$)/.test(command)) {
+    return "サーバーを起動して動き続けるので、setup・check・E2E に入れない";
+  }
   // 性能のテスト（`npm run perf`・`node e2e/notes.perf.ts`・`pytest-benchmark` など）は、E2E の置き場所にあっても
   // setup・check・e2e の候補にしない。性能の改善のループは設定の perf で別に動かす（#306）
   if (
@@ -177,8 +216,19 @@ export function classify(text: string, name: string | null = null): Category[] |
       command,
     )
   ) {
-    return [];
+    return "性能のテストなので、setup・check・E2E に入れない";
   }
+  return null;
+}
+
+/**
+ * コマンドの文から、受け持つものを決める。ファイルを書き換えるなら "rewrites"、どれでもなければ空。
+ * 名前（scripts やターゲットの名前）も手がかりにする。
+ */
+export function classify(text: string, name: string | null = null): Category[] | "rewrites" {
+  const command = text.trim().toLowerCase();
+  const label = (name ?? "").toLowerCase();
+  if (withheldReason(text, name) !== null) return [];
   if (rewrites(command)) return "rewrites";
   if (
     /^(npm\s+(ci|install|i)|pnpm\s+(install|i)|yarn\s+install|yarn$|bun\s+install|uv\s+sync|poetry\s+install|pdm\s+(install|sync)|pipenv\s+(install|sync)|(python3?\s+-m\s+)?pip\s+install|(flutter|dart)\s+pub\s+get)(\s|$)/.test(
@@ -237,6 +287,25 @@ export function classify(text: string, name: string | null = null): Category[] |
   return [...categories];
 }
 
+/** 種類を決められなかったコマンドの、段の見当。言語や道具の名前は使わず、どの道具でも同じ意味の語だけで見る */
+function suggestStage(command: string): Stage | null {
+  const categories = classify(command);
+  if (categories === "rewrites") return null;
+  if (categories.length > 0) return stageOf(categories);
+  const text = command.toLowerCase();
+  // オプション（`--no-restore` など）の中の語は見ない
+  const words = (pattern: RegExp): boolean =>
+    text
+      .split(/\s+/)
+      .filter((word) => !word.startsWith("-"))
+      .some((word) => word.split(/[:_-]/).some((part) => pattern.test(part)));
+  if (/(^|\s)--(check|verify)\b/.test(text) || words(/^(verify|vet|analy[sz]e|check|lint)$/)) {
+    return "check";
+  }
+  if (words(/^(fetch|restore|download|install|deps|bootstrap)$/)) return "setup";
+  return null;
+}
+
 export function stageOf(categories: readonly Category[]): Stage {
   if (categories.includes("install") || categories.includes("setup")) return "setup";
   if (categories.includes("e2e")) return "e2e";
@@ -256,17 +325,6 @@ function joinPath(dir: string, name: string): string {
   return dir === "." ? name : `${dir}/${name}`;
 }
 
-/** `./a/b/` → `a/b`、空や `.` → `.` */
-export function normalizeDir(dir: string): string {
-  const cleaned = dir
-    .trim()
-    .replace(/^["']|["']$/g, "")
-    .replace(/\\/g, "/")
-    .replace(/^(\.\/)+/, "")
-    .replace(/\/+$/, "");
-  return cleaned === "" || cleaned === "." ? "." : cleaned;
-}
-
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -281,6 +339,10 @@ type Raw = {
   readonly categories: readonly Category[] | "rewrites";
   readonly source: Source;
   readonly note?: string;
+  /** 候補にも「決めていないコマンド」にもせず、使わないものとして示す理由 */
+  readonly withheld?: string;
+  /** 書いてあるままでは動かせない理由 */
+  readonly blocked?: string;
 };
 
 /** package.json の scripts。ほかの script を呼ぶもの（集約）に呼ばれる script は、集約に任せる */
@@ -410,148 +472,27 @@ function makefileCandidates(view: RepoView, dir: string): Raw[] {
     if (!production(name, new Set([name]))) for (const ref of refsOf(name)) referenced.add(ref);
   const out: Raw[] = [];
   for (const [name, entry] of targets) {
-    if (production(name, new Set([name]))) continue;
+    const source: Source = {
+      kind: "makefile",
+      file,
+      detail: `ターゲット ${name}（行 ${entry.line}）`,
+    };
+    const command = `make ${name}`;
+    if (production(name, new Set([name]))) {
+      out.push({ command, categories: [], source, withheld: PRODUCTION_REASON });
+      continue;
+    }
     const categories = categoriesOf(name, new Set([name]));
-    if (categories !== "rewrites" && categories.length === 0) continue;
     if (referenced.has(name) && categories !== "rewrites") continue;
-    out.push({
-      command: `make ${name}`,
-      categories,
-      source: { kind: "makefile", file, detail: `ターゲット ${name}（行 ${entry.line}）` },
-    });
+    // 種類を決められないターゲットは、空のまま渡して「決めていないコマンド」にする（#409）
+    if (categories !== "rewrites" && categories.length === 0) {
+      if (entry.recipe.length === 0 && entry.prereqs.length === 0) continue;
+      const withheld = withheldReason(entry.recipe.join(" && "), name);
+      out.push({ command, categories, source, ...(withheld === null ? {} : { withheld }) });
+      continue;
+    }
+    out.push({ command, categories, source });
   }
-  return out;
-}
-
-/** CI の 1 つの run の行と、それを動かすディレクトリ */
-export type CiCommand = {
-  readonly command: string;
-  readonly dir: string;
-  readonly file: string;
-  readonly detail: string;
-};
-
-function indentOf(line: string): number {
-  return line.length - line.trimStart().length;
-}
-
-function scalar(text: string): string {
-  const value = text.replace(/\s+#.*$/, "").trim();
-  if (
-    (value.startsWith('"') && value.endsWith('"')) ||
-    (value.startsWith("'") && value.endsWith("'"))
-  ) {
-    return value.slice(1, -1);
-  }
-  return value;
-}
-
-/**
- * GitHub Actions のワークフローから `run:` のコマンドを行ごとに拾う（YAML の読み取り器は持たず、字下げで読む）。
- * `working-directory` は、ステップのもの・ジョブの `defaults.run` のもの・ワークフローの `defaults.run` のものの順に効く。
- * `${{ }}` を含む行は、手元で同じ値にならないので拾わない。`if:` が `failure()`・`cancelled()` のステップ（落ちたときに
- * 調べる材料を出す・片付ける）も拾わない。
- */
-export function parseWorkflow(file: string, text: string): CiCommand[] {
-  const lines = text.split(/\r?\n/);
-  const out: CiCommand[] = [];
-  let workflowDir: string | null = null;
-  let jobIndent = -1;
-  let job: string | null = null;
-  let jobDir: string | null = null;
-  let stepIndent = -1;
-  let stepDir: string | null = null;
-  let stepOnFailure = false;
-  let stepRuns: { command: string; line: number }[] = [];
-  const flush = (): void => {
-    // 落ちたとき・止めたときだけ動くステップ（調べる材料を出す・片付ける）は、プロジェクトのコマンドではない
-    if (stepOnFailure) stepRuns = [];
-    for (const run of stepRuns) {
-      out.push({
-        command: run.command,
-        dir: normalizeDir(stepDir ?? jobDir ?? workflowDir ?? "."),
-        file,
-        detail: `jobs.${job ?? "?"} の run（行 ${run.line}）`,
-      });
-    }
-    stepRuns = [];
-    stepDir = null;
-    stepOnFailure = false;
-  };
-  let inJobs = false;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i] as string;
-    const trimmed = line.trim();
-    if (trimmed === "" || trimmed.startsWith("#")) continue;
-    const indent = indentOf(line);
-    if (indent === 0) {
-      flush();
-      inJobs = /^jobs\s*:/.test(trimmed);
-      job = null;
-      continue;
-    }
-    const wd = /^(?:-\s+)?working-directory\s*:\s*(.+)$/.exec(trimmed);
-    if (!inJobs) {
-      if (wd !== null) workflowDir = scalar(wd[1] as string);
-      continue;
-    }
-    if (jobIndent === -1) jobIndent = indent;
-    if (indent === jobIndent) {
-      flush();
-      job = trimmed.replace(/\s*:.*$/, "");
-      jobDir = null;
-      stepIndent = -1;
-      continue;
-    }
-    if (trimmed.startsWith("- ")) {
-      if (stepIndent === -1 || indent <= stepIndent) {
-        flush();
-        stepIndent = indent;
-      }
-    }
-    if (wd !== null) {
-      if (stepIndent !== -1 && indent >= stepIndent) {
-        stepDir = scalar(wd[1] as string);
-      } else {
-        jobDir = scalar(wd[1] as string);
-      }
-      continue;
-    }
-    const condition = /^(?:-\s+)?if\s*:\s*(.+)$/.exec(trimmed);
-    if (condition !== null && stepIndent !== -1 && indent >= stepIndent) {
-      if (/\b(failure|cancelled)\(\)/.test(condition[1] as string)) stepOnFailure = true;
-      continue;
-    }
-    const run = /^(?:-\s+)?run\s*:\s*(.*)$/.exec(trimmed);
-    if (run === null || stepIndent === -1 || indent < stepIndent) continue;
-    const value = (run[1] as string).trim();
-    const body: { text: string; line: number }[] = [];
-    if (/^[|>][-+]?\s*(#.*)?$/.test(value)) {
-      const keyIndent = trimmed.startsWith("- ") ? indent + 2 : indent;
-      while (i + 1 < lines.length) {
-        const next = lines[i + 1] as string;
-        if (next.trim() !== "" && indentOf(next) <= keyIndent) break;
-        i++;
-        if (next.trim() !== "") body.push({ text: next.trim(), line: i + 1 });
-      }
-    } else if (value !== "") {
-      body.push({ text: scalar(value), line: i + 1 });
-    }
-    let pending = "";
-    let pendingLine = 0;
-    for (const entry of body) {
-      if (entry.text.startsWith("#")) continue;
-      if (pending === "") pendingLine = entry.line;
-      if (entry.text.endsWith("\\")) {
-        pending += `${entry.text.slice(0, -1).trim()} `;
-        continue;
-      }
-      const command = `${pending}${entry.text}`.trim();
-      pending = "";
-      if (!command.includes("${{")) stepRuns.push({ command, line: pendingLine });
-    }
-  }
-  flush();
   return out;
 }
 
@@ -584,6 +525,46 @@ export function readmeCommands(text: string): { command: string; line: number }[
       continue;
     }
     for (const match of line.matchAll(/`([^`]+)`/g)) take(match[1] as string, index + 1);
+  }
+  return out;
+}
+
+/**
+ * README の、シェルと明記したコードブロックのコマンド（道具の名前では絞らない）。Okloom が道具の知識を持たない言語の
+ * プロジェクトで、人に示すためだけに使う（#409）。`console` のブロックは `$ ` で始まる行だけ読む
+ */
+export function readmeShellCommands(text: string): { command: string; line: number }[] {
+  const out: { command: string; line: number }[] = [];
+  let fence: string | null = null;
+  let kind: "shell" | "console" | null = null;
+  let body: { text: string; line: number }[] = [];
+  for (const [index, line] of text.split(/\r?\n/).entries()) {
+    const open = /^\s*(`{3,}|~{3,})\s*([\w-]*)/.exec(line);
+    if (fence === null) {
+      if (open === null) continue;
+      fence = open[1] as string;
+      const language = (open[2] ?? "").toLowerCase();
+      kind = /^(sh|bash|shell|zsh|powershell|ps1|pwsh|cmd)$/.test(language)
+        ? "shell"
+        : /^(console|shell-session|sh-session)$/.test(language)
+          ? "console"
+          : null;
+      body = [];
+      continue;
+    }
+    if (line.trim().startsWith(fence)) {
+      for (const statement of parseScript(body)) {
+        if (statement.fragment || statement.blocked !== null) continue;
+        const command =
+          statement.dir === null ? statement.text : `cd ${statement.dir} && ${statement.text}`;
+        out.push({ command: command.replace(/\s+#.*$/, "").trim(), line: statement.line });
+      }
+      fence = null;
+      continue;
+    }
+    if (kind === "shell" || (kind === "console" && /^\s*\$\s/.test(line))) {
+      body.push({ text: line.trim().replace(/^[$>]\s+/, ""), line: index + 1 });
+    }
   }
   return out;
 }
@@ -689,35 +670,15 @@ function stackCandidates(
   return { raws, runners };
 }
 
-/** プロジェクトの印のファイル（stack-detect.ts と同じもの。入れ子のプロジェクトを見分ける） */
-export const PROJECT_MARKERS = new Set([
-  "package.json",
-  "pyproject.toml",
-  "setup.py",
-  "setup.cfg",
-  "Pipfile",
-  "go.mod",
-  "Cargo.toml",
-  "Gemfile",
-  "pom.xml",
-  "build.gradle",
-  "build.gradle.kts",
-  "composer.json",
-  "mix.exs",
-  "Package.swift",
-  "pubspec.yaml",
-]);
-
 /** E2E のテストを置くディレクトリ（プロジェクトからの相対パス）。浅いものから */
-export function e2eDirs(view: RepoView, projectPath: string): string[] {
+export function e2eDirs(
+  view: RepoView,
+  projectPath: string,
+  workspaces: readonly string[] = [],
+): string[] {
   const prefix = projectPath === "." ? "" : `${projectPath}/`;
   // 入れ子のプロジェクト（印のファイルのあるディレクトリ）の中は、そのプロジェクトのもの
-  const nested = new Set(
-    view.files
-      .filter((f) => f.startsWith(prefix) && PROJECT_MARKERS.has(baseOf(f)))
-      .map(dirOf)
-      .filter((d) => d !== projectPath),
-  );
+  const nested = nestedProjectDirs(view.files, projectPath, workspaces);
   const dirs = new Set<string>();
   for (const file of view.files) {
     if (!file.startsWith(prefix)) continue;
@@ -754,7 +715,7 @@ function pythonToolCandidates(
   if (names.has("mypy")) add("mypy .", ["type"], "mypy");
   if (names.has("pyright")) add("pyright", ["type"], "pyright");
   if (names.has("pytest")) {
-    const e2e = e2eDirs(view, project.path).filter((d) =>
+    const e2e = e2eDirs(view, project.path, project.workspaces).filter((d) =>
       view.files.some((f) =>
         new RegExp(
           `^${joinPath(project.path, d).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/.*\\.py$`,
@@ -808,7 +769,48 @@ function sourceText(sources: readonly Source[]): string {
  * （`okloom init --scaffold`）の中だけで true にする。ほかでは読まない（作業役がこのファイルを書き換えて、Okloom が
  * 動かすコマンドを変えられないように。設定の正本は `.okloom/config.json`。docs/decisions.md「#346」）
  */
-export type DiscoverOptions = { readonly declared?: boolean };
+export type DiscoverOptions = {
+  readonly declared?: boolean;
+  /** すべてのプロジェクトのパス。中のディレクトリで動く CI のコマンドを、いちばん近いプロジェクトに振り分ける */
+  readonly projects?: readonly string[];
+  /** CI の定義の中の、候補にしなかったシェルの断片の数 */
+  readonly fragments?: CiCommands["fragments"];
+};
+
+/** ディレクトリを囲む、いちばん近いプロジェクト。どのプロジェクトの中でもなければ null */
+function ownerOf(dir: string, projects: readonly string[]): string | null {
+  return (
+    projects
+      .filter((p) => p === dir || (p === "." ? !dir.startsWith("..") : dir.startsWith(`${p}/`)))
+      .sort((a, b) => (b === "." ? 0 : b.length) - (a === "." ? 0 : a.length))[0] ?? null
+  );
+}
+
+/** どのプロジェクトのディレクトリの中でもない場所で動く CI のコマンド。人に示すためだけに使う（#409） */
+export function unownedCiCommands(view: RepoView, stack: StackFile): CiCommand[] {
+  const projects = stack.projects.map((p) => p.path);
+  return ciCommandsOf(view).commands.filter((c) => ownerOf(c.dir, projects) === null);
+}
+
+const HUMAN_SKIP_REASON = "人が使わないと決めた（stage が skip）";
+
+/** 人が stack.json に書いたコマンドを、候補か、動かさないもの（理由付き）にする */
+function manualEntry(
+  entry: ManualCommand,
+  sources: readonly Source[],
+): { readonly excluded: Excluded } | { readonly categories: Category[]; readonly stage: Stage } {
+  const { command } = entry;
+  const stage: CommandStage = entry.stage;
+  const drop = (reason: string) => ({ excluded: { command, reason, sources } });
+  if (productionCommandsIn(command).length > 0) return drop(PRODUCTION_REASON);
+  if (touchesMachine(command)) return drop(MACHINE_REASON);
+  if (stage === "skip") return drop(HUMAN_SKIP_REASON);
+  const found = classify(command);
+  if (stage === "check" && found === "rewrites") return drop(REWRITES_REASON);
+  const categories =
+    found !== "rewrites" && found.length > 0 && stageOf(found) === stage ? found : [stage];
+  return { categories, stage };
+}
 
 /** 1 つのプロジェクトの候補を決める */
 export function discoverProject(
@@ -824,12 +826,22 @@ export function discoverProject(
     raws.push(...scriptCandidates(view, project.path, runners.get("node") ?? "npm"));
   }
   raws.push(...makefileCandidates(view, project.path));
+  const projects = options.projects ?? [project.path];
   for (const ci of ciCommands) {
-    if (ci.dir !== project.path) continue;
+    if (ownerOf(ci.dir, projects) !== project.path) continue;
+    const source: Source = { kind: "ci", file: ci.file, detail: ci.detail };
+    const withheld = withheldReason(ci.command);
+    const inner = ci.dir !== project.path;
+    // 中のディレクトリで動くものは、動かす場所を付けた形で人に示す（#409）
+    const command = inner
+      ? `cd ${project.path === "." ? ci.dir : ci.dir.slice(project.path.length + 1)} && ${ci.command}`
+      : ci.command;
     raws.push({
-      command: ci.command,
-      categories: classify(ci.command),
-      source: { kind: "ci", file: ci.file, detail: ci.detail },
+      command,
+      categories: inner || ci.blocked !== undefined ? [] : classify(ci.command),
+      source,
+      ...(withheld === null ? {} : { withheld }),
+      ...(ci.blocked === undefined ? {} : { blocked: ci.blocked }),
     });
   }
   const readme = view.files.find(
@@ -845,14 +857,63 @@ export function discoverProject(
     }
   }
   raws.push(...stackRaws);
+  const unknown = hasUnknownLanguage(project);
+  if (unknown) {
+    const count = (options.fragments ?? [])
+      .filter((f) => ownerOf(f.dir, projects) === project.path)
+      .reduce((sum, f) => sum + f.count, 0);
+    if (count > 0) {
+      notes.push(
+        `CI の定義のシェルの断片（代入・条件・画面への表示など）${count} 行は、コマンドとして扱わない`,
+      );
+    }
+  }
+
+  // 人が種類を決めたコマンド。見つけた場所の根拠も合わせる
+  const manual = new Map<string, { entry: ManualCommand; sources: Source[] }>();
+  for (const [i, entry] of (project.commands ?? []).entries()) {
+    const key = normalizeCommand(entry.command);
+    if (manual.has(key)) continue;
+    manual.set(key, {
+      entry: { ...entry, command: key },
+      sources: [{ kind: "manual", file: STACK_FILE, detail: `${project.path} の commands[${i}]` }],
+    });
+  }
+  const undecided = new Map<
+    string,
+    { sources: Source[]; blocked: string | null; required: boolean }
+  >();
+  const withheldRaws = new Map<string, { reason: string; sources: Source[] }>();
+  const undecide = (raw: Raw, required: boolean): void => {
+    const key = normalizeCommand(raw.command);
+    const reason = raw.withheld ?? (touchesMachine(raw.command) ? MACHINE_REASON : null);
+    if (reason !== null) {
+      const existing = withheldRaws.get(key);
+      if (existing === undefined) withheldRaws.set(key, { reason, sources: [raw.source] });
+      else existing.sources.push(raw.source);
+      return;
+    }
+    const existing = undecided.get(key);
+    if (existing !== undefined) existing.sources.push(raw.source);
+    else undecided.set(key, { sources: [raw.source], blocked: raw.blocked ?? null, required });
+  };
 
   // 同じコマンドをまとめる（根拠はすべて残す）
   const merged = new Map<
     string,
     { categories: Category[] | "rewrites"; sources: Source[]; note: string | null; order: number }
   >();
-  for (const raw of raws.map(withEvidence)) {
-    if (raw.categories !== "rewrites" && raw.categories.length === 0) continue;
+  for (const original of raws) {
+    const decided = manual.get(normalizeCommand(original.command));
+    if (decided !== undefined) {
+      decided.sources.push(original.source);
+      continue;
+    }
+    const raw = withEvidence(original);
+    if (raw.categories !== "rewrites" && raw.categories.length === 0) {
+      if (raw.source.kind === "ci" || raw.source.kind === "makefile") undecide(raw, unknown);
+      continue;
+    }
     const key = normalizeCommand(raw.command);
     const existing = merged.get(key);
     if (existing === undefined) {
@@ -866,6 +927,22 @@ export function discoverProject(
       existing.sources.push(raw.source);
     }
   }
+  if (unknown && readme !== undefined) {
+    for (const { command, line } of readmeShellCommands(view.read(readme) ?? "")) {
+      const key = normalizeCommand(command);
+      if (manual.has(key) || merged.has(key)) continue;
+      const withheld = withheldReason(command);
+      undecide(
+        {
+          command,
+          categories: [],
+          source: { kind: "readme", file: readme, detail: `行 ${line}` },
+          ...(withheld === null ? {} : { withheld }),
+        },
+        false,
+      );
+    }
+  }
   const rank = (sources: readonly Source[]): number =>
     Math.min(...sources.map((s) => SOURCE_RANKS[s.kind]));
 
@@ -876,12 +953,13 @@ export function discoverProject(
     sources: Source[];
     note: string | null;
     order: number;
+    manual?: ManualCommand;
   }[] = [];
   for (const [command, entry] of merged) {
     if (touchesMachine(command)) {
       excluded.push({
         command,
-        reason: "プロジェクトの外（マシン全体）に入れるので、Okloom は動かさない",
+        reason: MACHINE_REASON,
         sources: entry.sources,
       });
     } else if (entry.categories === "rewrites") {
@@ -908,13 +986,32 @@ export function discoverProject(
   let chosen = usable.filter((entry) =>
     entry.categories.some((c) => rank(entry.sources) === best.get(c)),
   );
+  // 人が決めたものには、場所の優先を当てない
+  const human: typeof usable = [];
+  for (const { entry, sources } of manual.values()) {
+    const result = manualEntry(entry, sources);
+    if ("excluded" in result) {
+      excluded.push(result.excluded);
+      continue;
+    }
+    human.push({
+      command: entry.command,
+      categories: result.categories,
+      sources,
+      note: null,
+      order: merged.size + human.length,
+      manual: entry,
+    });
+  }
   const drop = (entry: (typeof usable)[number], reason: string): void => {
     chosen = chosen.filter((c) => c !== entry);
     excluded.push({ command: entry.command, reason, sources: entry.sources });
   };
   // 依存のインストールは 1 つだけ。スタック（lock ファイル）から決まるものと同じものを選ぶ
   const installs = chosen.filter((c) => c.categories.includes("install"));
-  const install = installs.find((c) => c.sources.some((s) => s.kind === "stack")) ?? installs[0];
+  const humanInstall = human.find((c) => c.categories.includes("install"));
+  const install =
+    humanInstall ?? installs.find((c) => c.sources.some((s) => s.kind === "stack")) ?? installs[0];
   for (const entry of installs) {
     if (entry !== install) {
       drop(entry, `依存のインストールは 1 つにする（${install?.command} を使う）`);
@@ -946,6 +1043,8 @@ export function discoverProject(
     });
   }
 
+  chosen = [...chosen, ...human];
+
   const stageOrder: Record<Stage, number> = { setup: 0, check: 1, e2e: 2 };
   const mobile = project.mobile.length > 0;
   const candidates: Candidate[] = chosen
@@ -960,6 +1059,7 @@ export function discoverProject(
         note: entry.note,
         order: entry.order,
         ...(platform === null ? {} : { platform }),
+        ...(entry.manual?.evidence === undefined ? {} : { evidence: entry.manual.evidence }),
       };
     })
     .sort(
@@ -973,7 +1073,25 @@ export function discoverProject(
     candidates.push(...declaredCandidates(view, project.path, candidates, excluded, notes));
   }
   candidates.sort((a, b) => stageOrder[a.stage] - stageOrder[b.stage]);
-  return { path: project.path, candidates, excluded, notes };
+  const known = new Set([...candidates, ...excluded].map((c) => c.command));
+  for (const [command, { reason, sources }] of withheldRaws) {
+    if (!known.has(command)) excluded.push({ command, reason, sources });
+  }
+  return {
+    path: project.path,
+    candidates,
+    excluded,
+    undecided: [...undecided]
+      .filter(([command]) => !known.has(command))
+      .map(([command, entry]) => ({
+        command,
+        sources: entry.sources,
+        suggested: entry.blocked === null ? suggestStage(command) : null,
+        blocked: entry.blocked,
+        required: entry.required,
+      })),
+    notes,
+  };
 }
 
 /**
@@ -1010,13 +1128,13 @@ function declaredCandidates(
       } else if (productionCommandsIn(entry.command).length > 0) {
         excluded.push({
           command: entry.command,
-          reason: "本番に触れるコマンドなので、Okloom は動かさない",
+          reason: PRODUCTION_REASON,
           sources: [source],
         });
       } else if (touchesMachine(entry.command)) {
         excluded.push({
           command: entry.command,
-          reason: "プロジェクトの外（マシン全体）に入れるので、Okloom は動かさない",
+          reason: MACHINE_REASON,
           sources: [source],
         });
       } else {
@@ -1039,13 +1157,44 @@ export function discoverCommands(
   stack: StackFile,
   options: DiscoverOptions = {},
 ): ProjectCommands[] {
-  const ciCommands: CiCommand[] = [];
-  for (const file of view.files) {
-    if (/^\.github\/workflows\/[^/]+\.ya?ml$/.test(file)) {
-      ciCommands.push(...parseWorkflow(file, view.read(file) ?? ""));
-    }
-  }
-  return stack.projects.map((project) => discoverProject(view, project, ciCommands, options));
+  const ci = ciCommandsOf(view);
+  const projects = stack.projects.map((p) => p.path);
+  return stack.projects.map((project) =>
+    discoverProject(view, project, ci.commands, { ...options, projects, fragments: ci.fragments }),
+  );
+}
+
+/**
+ * 人が stack.json にコマンドを書くときの案内（1 文）。stage を渡すと、その段の書き方のひな形にする。command は、証拠の場所を
+ * 足す E2E のコマンド
+ */
+export function commandsHowTo(
+  projectPath: string,
+  stage: Stage | null = null,
+  command = "<コマンド>",
+  evidence: readonly string[] = ["<結果を書く場所>/"],
+): string {
+  const example =
+    stage === null
+      ? '{ "command": "<コマンド>", "stage": "setup か check か e2e か skip" }'
+      : JSON.stringify({
+          command,
+          stage,
+          ...(stage === "e2e" ? { evidence } : {}),
+        });
+  return `${STACK_FILE} のプロジェクト ${projectPath} の commands に ${example} の形で書き、okloom init --commands --run をかけ直す（--confirm のやり直しは要らない）`;
+}
+
+/** 種類を決めていないコマンドを、そのまま stack.json に貼れる形にする。見当の付かないものの stage は空 */
+export function commandsJson(undecided: readonly Undecided[]): string[] {
+  return [
+    '"commands": [',
+    ...undecided.map(
+      (u, i) =>
+        `  { "command": ${JSON.stringify(u.command)}, "stage": ${JSON.stringify(u.suggested ?? "")} }${i === undecided.length - 1 ? "" : ","}`,
+    ),
+    "]",
+  ];
 }
 
 export { sourceText };
