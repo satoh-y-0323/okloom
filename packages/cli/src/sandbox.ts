@@ -14,7 +14,7 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -54,6 +54,12 @@ const CLAUDE_PROTECTED = [
   "hooks",
   "keybindings.json",
 ];
+
+/**
+ * claude が、`--plugin-dir` のプラグイン（okloom）の hook を起動する前に作るディレクトリ。plugins は読むだけにするので先に作る。
+ * ないと hook を起動できず、作業役と評価役のツールがすべて止まる
+ */
+const PLUGIN_DATA_DIR = join("plugins", "data", "okloom-inline");
 
 /** 記録に残すコマンドの長さ */
 const COMMAND_CHARS = 300;
@@ -936,6 +942,9 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
         wrap: async (command) => {
           const id = randomBytes(16).toString("base64url");
           const scope = scopeOf(stage, cwd, extra.writable ?? []);
+          if (mode === "enforce" && (stage === "worker" || stage === "evaluator")) {
+            mkdirSync(join(claudeDir, PLUGIN_DATA_DIR), { recursive: true });
+          }
           const wrapped = await srt.manager.wrapWithSandbox(
             command,
             undefined,
