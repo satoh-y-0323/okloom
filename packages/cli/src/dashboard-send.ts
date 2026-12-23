@@ -638,6 +638,10 @@ okloom eval の採点の要約（点数・回数・費用・版・事例の組�
 手元の git の設定で決めた送り先と、git の url.* で行き先が変わる送り先には、--approve で承認するまで送らない。
 公開（public）と internal のリポジトリには、承認しても送らない。
 
+部署と会社の層に、数だけの集計を送る（詳しくは okloom dashboard send --to department --help）:
+  okloom dashboard send --to department
+  okloom dashboard send --to company --from <部署の URL> --repository <会社の URL>
+
 終了コード: 0 = 送った・送るものがない・止めている、1 = 送れなかった
 
 オプション:

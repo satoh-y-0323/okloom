@@ -664,6 +664,9 @@ Issue）、1 件あたりの費用（概算）、起動した人ごとの手が�
 サブコマンド:
   send   実行の要約の行を、チームの非公開のリポジトリに送る（詳しくは okloom dashboard send --help）
 
+部署と会社のページ（数だけ。詳しくは okloom dashboard --layer department --help）:
+  okloom dashboard --layer department|company --from <URL>
+
 終了コード: 0 = 書いた、1 = 書けなかった（実行記録の置き場所がわからない、引数の誤り、書き込めない）
 置き場所を読めなかったときは、理由を標準エラーに出し、読めた分だけでページを書く。
 
