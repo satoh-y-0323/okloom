@@ -685,11 +685,28 @@ test("パックの sandbox：依存のキャッシュ・決まった値の環境
     parseStackPack(
       pack({ sandbox: { lockFiles: ["demo.lock"], registries: ["r.example"], sources, ...extra } }),
     );
-  const read = parse({ caches: [cache], env: { DEMO_MODE: "copy" }, downloads: [download] });
+  const inside = {
+    name: "DEMO_CERTS",
+    value: "bundled",
+    platforms: ["darwin"],
+    unless: ["DEMO_OWN_CERTS"],
+    reason: "理由",
+    sources,
+  };
+  const read = parse({
+    caches: [cache],
+    env: { DEMO_MODE: "copy" },
+    insideEnv: [inside],
+    downloads: [download],
+  });
   assert.ok(read.ok, read.ok ? "" : read.reason);
   assert.deepEqual(read.value.sandbox?.caches, [cache]);
   assert.deepEqual(read.value.sandbox?.env, { DEMO_MODE: "copy" });
   assert.equal(read.value.sandbox?.downloads[0]?.caches[0]?.share, "link");
+  assert.deepEqual(
+    read.value.sandbox?.insideEnv.map((item) => [item.name, item.unless]),
+    [["DEMO_CERTS", ["DEMO_OWN_CERTS"]]],
+  );
   // 書かなければ空
   const plain = parse({});
   assert.ok(plain.ok);
@@ -702,6 +719,9 @@ test("パックの sandbox：依存のキャッシュ・決まった値の環境
     [{ caches: [{ ...cache, share: "hardlink" }] }, /caches\[0\]\.share/],
     [{ caches: [{ ...cache, userDir: { linux: "/x", darwin: "~/x" } }] }, /userDir\.linux/],
     [{ env: { "A B": "x" } }, /環境変数の名前/],
+    [{ insideEnv: [{ ...inside, platforms: ["win32"] }] }, /insideEnv\[0\]\.platforms\[0\]/],
+    [{ insideEnv: [{ ...inside, unless: ["A B"] }] }, /insideEnv\[0\]\.unless\[0\]/],
+    [{ insideEnv: [{ ...inside, sources: [] }] }, /insideEnv\[0\]\.sources/],
     [{ downloads: [{ ...download, baseSetupHosts: ["https://x"] }] }, /baseSetupHosts\[0\]/],
     [{ downloads: [{ ...download, sources: [] }] }, /downloads\[0\]\.sources/],
   ] as const) {

@@ -415,6 +415,24 @@ export function cachePlan(options: {
   return { moved, user, fixedEnv: Object.assign({}, ...used.map((pack) => pack.sandbox?.env)) };
 }
 
+/**
+ * サンドボックスの中で動かすときだけ渡す環境変数（スタックパックの insideEnv。#407）。利用者の環境に関係する指定が
+ * あれば、それを優先して渡さない
+ */
+export function insideEnvOf(
+  packs: readonly StackPack[],
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): Record<string, string> {
+  return Object.fromEntries(
+    packs
+      .flatMap((pack) => pack.sandbox?.insideEnv ?? [])
+      .filter((item) => (item.platforms as readonly string[]).includes(platform))
+      .filter((item) => [item.name, ...item.unless].every((name) => (env[name] ?? "") === ""))
+      .map((item) => [item.name, item.value]),
+  );
+}
+
 /** claude の接続先。ANTHROPIC_BASE_URL（LLM のゲートウェイ）があれば、そのホストも */
 export function claudeHosts(env: NodeJS.ProcessEnv): string[] {
   const hosts = new Set<string>(CLAUDE_HOSTS);
@@ -929,6 +947,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     env: options.env,
     platform,
   });
+  const insideEnv = insideEnvOf(options.packs, options.env, platform);
   const caches: CacheStore = openCacheStore({
     root: cacheRootOf(realOrSelf(options.worktreeDir)),
     vars: plan.moved,
@@ -1230,7 +1249,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           });
           return {
             command: wrapped,
-            env: opened.env,
+            env: { ...insideEnv, ...opened.env },
             finish: () => {
               srt.manager.unregisterCommandNetworkLists(id);
               srt.manager.cleanupAfterCommand();

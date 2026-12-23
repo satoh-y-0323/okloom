@@ -14,6 +14,7 @@ import {
   constants,
   copyFileSync,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   readdirSync,
@@ -70,10 +71,16 @@ export function userCacheDir(
 
 /**
  * ディレクトリを写す。同じファイルシステムで使えればクローン（reflink・APFS）、使えなければ普通の写しになる。
- * ハードリンクはどちらでも作らないので、写しを書き換えても元は変わらない。写す場所の中を指す絶対パスのリンクは、
- * 写した先を指すように直す（uv のキャッシュなど）。通常のファイル・ディレクトリ・リンク以外は写さない
+ * 写しと元はファイルの実体を分け合わないので、写しを書き換えても元は変わらない。元の中で実体を分け合うファイル
+ * （ハードリンク。uv のキャッシュに多い）は、写しの中でも 1 つにする。写す場所の中を指す絶対パスのリンクは、写した先を
+ * 指すように直す。通常のファイル・ディレクトリ・リンク以外は写さない
  */
-export function copyTree(from: string, to: string, root: { from: string; to: string }): void {
+export function copyTree(
+  from: string,
+  to: string,
+  root: { readonly from: string; readonly to: string },
+  copied: Map<string, string> = new Map(),
+): void {
   const stat = lstatSync(from);
   if (stat.isSymbolicLink()) {
     const target = readlinkSync(from);
@@ -83,15 +90,22 @@ export function copyTree(from: string, to: string, root: { from: string; to: str
   }
   if (stat.isDirectory()) {
     mkdirSync(to, { recursive: true, mode: 0o700 });
-    for (const name of readdirSync(from)) copyTree(join(from, name), join(to, name), root);
+    for (const name of readdirSync(from)) copyTree(join(from, name), join(to, name), root, copied);
     // 読むだけのディレクトリ（Go のモジュールなど）もあるので、中を書いてから権限を合わせる
     chmodSync(to, stat.mode);
     utimesSync(to, stat.atime, stat.mtime);
     return;
   }
   if (!stat.isFile()) return;
+  const id = `${stat.dev}:${stat.ino}`;
+  const same = stat.nlink > 1 ? copied.get(id) : undefined;
+  if (same !== undefined) {
+    linkSync(same, to);
+    return;
+  }
   copyFileSync(from, to, constants.COPYFILE_FICLONE);
   utimesSync(to, stat.atime, stat.mtime);
+  if (stat.nlink > 1) copied.set(id, to);
 }
 
 /** ディレクトリを消す。書き込みを許さないディレクトリが中にあって消せなければ、書けるようにしてから消す */

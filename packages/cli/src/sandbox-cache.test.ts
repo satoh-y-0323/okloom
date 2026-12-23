@@ -48,11 +48,16 @@ test("setup が書いたものを「元」にし、段には写しを渡す。�
   // setup が、キャッシュのファイルと実体を分け合う形で依存を入れた
   const installed = join(dir, "installed.txt");
   linkSync(join(written, "sub", "a.txt"), installed);
+  // キャッシュの中どうしでも分け合っている
+  linkSync(join(written, "sub", "a.txt"), join(written, "sub", "same.txt"));
   setup.release();
   writeFileSync(installed, "作業役が書き換えた");
 
   const worker = store.open("use");
   assert.equal(readFileSync(join(placeOf(worker), "sub", "a.txt"), "utf8"), "元");
+  // 写しの中どうしだけで分け合い、量が増えない
+  assert.equal(statSync(join(store.base, "DEMO_CACHE", "sub", "a.txt")).nlink, 2);
+  assert.equal(statSync(join(placeOf(worker), "sub", "same.txt")).nlink, 2);
   writeFileSync(join(placeOf(worker), "sub", "a.txt"), "作業役が書き換えた");
   writeFileSync(join(placeOf(worker), "added.txt"), "作業役が足した");
   // 作業役が使っている間に始めた段にも届かない

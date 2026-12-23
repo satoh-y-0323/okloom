@@ -24,6 +24,7 @@ import {
   deniedNote,
   deniedPlaces,
   formatSandboxSection,
+  insideEnvOf,
   isDeniedWrite,
   openSandbox,
   probeFailureReason,
@@ -1253,4 +1254,40 @@ test("止めた書き込みは、家の中の道具の置き場所の単位に�
   assert.match(note ?? "", /`~\/\.cargo`.*sandbox\.cacheEnv/);
   assert.match(note ?? "", /example\.com:443.*sandbox\.allow に足して/);
   assert.equal(deniedNote([], ["storage.googleapis.com"]), null);
+});
+
+test("中で動かすときだけ渡す環境変数：OS が合い、利用者が証明書の指定をしていないときだけ渡す（#407）", async () => {
+  const packs = loadPacks();
+  const expected = { UV_TLS_CA_STORE: "bundled" };
+  assert.deepEqual(insideEnvOf(packs, {}, "darwin"), expected);
+  assert.deepEqual(insideEnvOf(packs, {}, "linux"), {});
+  // 会社の証明書など、利用者の指定を上書きしない
+  for (const name of ["UV_TLS_CA_STORE", "UV_SYSTEM_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR"]) {
+    assert.deepEqual(insideEnvOf(packs, { [name]: "x" }, "darwin"), {}, name);
+  }
+  const fake = fakeSrt((_id, text, deny) => {
+    if (text === "okloom-sandbox-mark") deny("sh(2) deny(1) file-write-create /mark");
+  });
+  const session = await openSandbox({
+    mode: "enforce",
+    settings: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: ["e2e"] },
+    worktreeDir: dir,
+    projectAbs: dir,
+    gitCommonDir: dir,
+    packs,
+    env: claudeEnv,
+    platform: "darwin",
+    loadSrt: async () => fake.srt,
+    srtVersion: () => SRT_VERSION,
+  });
+  for (const [stage, env] of [
+    ["complexity", expected],
+    ["check", expected],
+    ["e2e", {}],
+  ] as const) {
+    const wrapped = await session.wrapper(stage, dir)?.wrap("command");
+    wrapped?.finish();
+    assert.deepEqual(wrapped?.env, env, stage);
+  }
+  await session.close();
 });

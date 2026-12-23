@@ -243,6 +243,8 @@ export type PackSandbox = {
    * 設定など。書かなければ空
    */
   readonly env: Readonly<Record<string, string>>;
+  /** サンドボックスの中で動かすときだけ渡す環境変数（#407）。書かなければ空 */
+  readonly insideEnv: readonly PackInsideEnv[];
   /** プロジェクトの依存が、レジストリのほかから取ってくるもの（ブラウザなど。#407）。書かなければ空 */
   readonly downloads: readonly PackDownload[];
   readonly sources: readonly Source[];
@@ -258,6 +260,21 @@ export type PackCache = {
   readonly share: CacheShare;
   /** 利用者の既定の置き場所（`~/` で始まる）。設定の sandbox.allowWrite がここを許していれば移さない */
   readonly userDir: { readonly linux: string; readonly darwin: string };
+};
+
+/**
+ * サンドボックスの中で動かない道具の動きを、環境変数で変えるもの。プロジェクトの依存に関係なく渡す（テストの品質の道具も
+ * 同じ道具を使うため）
+ */
+export type PackInsideEnv = {
+  readonly name: string;
+  readonly value: string;
+  /** 渡す OS */
+  readonly platforms: readonly ("linux" | "darwin")[];
+  /** 利用者の環境にこのどれかがあれば、利用者の指定を優先して渡さない */
+  readonly unless: readonly string[];
+  readonly reason: string;
+  readonly sources: readonly Source[];
 };
 
 /** 依存の道具が、レジストリのほかから取ってくるもの */
@@ -550,6 +567,30 @@ function readCaches(value: unknown, path: string): PackCache[] {
   });
 }
 
+function readInsideEnv(item: Record<string, unknown>, path: string): PackInsideEnv {
+  const envName = (value: unknown, at: string): string => {
+    const name = text(value, at);
+    if (!ENV_NAME.test(name)) fail(at, "環境変数の名前ではありません");
+    return name;
+  };
+  const list = (value: unknown, at: string): unknown[] =>
+    Array.isArray(value) ? value : fail(at, "配列ではありません");
+  return {
+    name: envName(item.name, `${path}.name`),
+    value: text(item.value, `${path}.value`),
+    platforms: list(item.platforms, `${path}.platforms`).map((platform, i) =>
+      platform === "linux" || platform === "darwin"
+        ? platform
+        : fail(`${path}.platforms[${i}]`, "linux・darwin のどれかではありません"),
+    ),
+    unless: list(item.unless, `${path}.unless`).map((name, i) =>
+      envName(name, `${path}.unless[${i}]`),
+    ),
+    reason: text(item.reason, `${path}.reason`),
+    sources: readSources(item.sources, `${path}.sources`),
+  };
+}
+
 function readFixedEnv(value: unknown, path: string): Record<string, string> {
   if (value === undefined) return {};
   if (!isObject(value)) fail(path, "オブジェクトではありません");
@@ -569,6 +610,9 @@ function readPackSandbox(value: unknown, path: string): PackSandbox | null {
     registries: readRegistries(value.registries, `${path}.registries`),
     caches: readCaches(value.caches, `${path}.caches`),
     env: readFixedEnv(value.env, `${path}.env`),
+    insideEnv: objectList(value.insideEnv, `${path}.insideEnv`).map((item, i) =>
+      readInsideEnv(item, `${path}.insideEnv[${i}]`),
+    ),
     downloads: objectList(value.downloads, `${path}.downloads`).map((item, i) => {
       const at = `${path}.downloads[${i}]`;
       return {
