@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { displayCommand, planDeprecate } from "./deprecate.ts";
+import { displayCommand, findNpmCli, planDeprecate } from "./deprecate.ts";
 
 const execFileAsync = promisify(execFile);
 const script = fileURLToPath(new URL("./deprecate.ts", import.meta.url));
@@ -83,10 +83,12 @@ if (args[0] === "view") process.stdout.write(${JSON.stringify(`${publishedVersio
   return path;
 }
 
-async function run(args: string[], npmExecpath: string) {
-  return execFileAsync(process.execPath, [script, ...args], {
+async function run(args: string[], npmExecpath: string, stdin = "") {
+  const running = execFileAsync(process.execPath, [script, ...args], {
     env: { ...process.env, npm_execpath: npmExecpath },
-  }).then(
+  });
+  running.child.stdin?.end(stdin);
+  return running.then(
     (result) => ({ code: 0, ...result }),
     (error: { code: number; stdout: string; stderr: string }) => error,
   );
@@ -99,6 +101,28 @@ async function calls(dir: string): Promise<string[][]> {
     .filter((line) => line !== "")
     .map((line) => JSON.parse(line));
 }
+
+test("npm の場所は、npm run が渡すもの、node と一緒に入ったものの順に見つける", () => {
+  const node = join("opt", "bin", "node");
+  const beside = join("opt", "bin", "node_modules", "npm", "bin", "npm-cli.js");
+  const lib = join("opt", "lib", "node_modules", "npm", "bin", "npm-cli.js");
+  assert.equal(
+    findNpmCli("given.js", node, () => true),
+    "given.js",
+  );
+  assert.equal(
+    findNpmCli(undefined, node, (path) => path === beside),
+    beside,
+  );
+  assert.equal(
+    findNpmCli("", node, (path) => path === lib),
+    lib,
+  );
+  assert.equal(
+    findNpmCli(undefined, node, () => false),
+    null,
+  );
+});
 
 test("--execute を付けなければ npm を動かさない", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "okloom-deprecate-"));
@@ -141,6 +165,33 @@ test("--undo --execute は npm undeprecate を動かす", async (t) => {
   const result = await run(["--undo", "--range", "0.1.2", "--execute"], await fakeNpm(dir, ""));
   assert.equal(result.code, 0);
   assert.deepEqual(await calls(dir), [["undeprecate", "okloom@0.1.2"]]);
+});
+
+test("--execute は npm に端末の入出力をそのまま渡し、npm が失敗したら終了コード 1 にする", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "okloom-deprecate-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  // 確認コードを標準入力から読み、合わなければ失敗する偽の npm
+  const npm = join(dir, "asking-npm.cjs");
+  await writeFile(
+    npm,
+    `process.stdout.write("Enter OTP: ");
+const code = require("node:fs").readFileSync(0, "utf8").trim();
+process.stdout.write("got " + code + "\\n");
+process.exitCode = code === "right" ? 0 : 7;
+`,
+  );
+  const answer = (code: string) => run(["--undo", "--range", "0.1.2", "--execute"], npm, code);
+
+  const right = await answer("right");
+  assert.equal(right.code, 0, right.stderr);
+  assert.match(right.stdout, /Enter OTP: got right\n/);
+  assert.match(right.stdout, /npm undeprecate を動かしました/);
+
+  const wrong = await answer("wrong");
+  assert.equal(wrong.code, 1);
+  assert.match(wrong.stdout, /got wrong/);
+  assert.match(wrong.stderr, /npm undeprecate が失敗しました（終了コード 7）/);
+  assert.doesNotMatch(wrong.stdout, /動かしました/);
 });
 
 test("入力が確かめに落ちたら終了コード 1 で理由を出す", async (t) => {
