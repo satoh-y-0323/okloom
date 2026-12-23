@@ -303,6 +303,49 @@ test("sandboxOutsideItems：enforce で効いているときだけ、外で動�
   assert.doesNotMatch(section, /ミューテーションの道具/);
 });
 
+test("止めた操作は、パスやプロセス名の文字ではなく、違反の文の操作の種類で見分ける（#401）", () => {
+  // srt 0.0.83 の文の形。Linux の書き込みと接続は本物の出力（2026-12-24）、macOS は srt のソースと #383 の記録による
+  const cases: readonly (readonly [string, "write" | "other" | { host: string }])[] = [
+    ["deny openat /out/networkfirewall/x.txt", "write"],
+    ["deny openat /out/networkfirewall/a network b/evil.example:443 z.txt", "write"],
+    ["deny renameat2 /out/a network evil.example:443", "write"],
+    ['deny openat /out/networkfirewall/a (b) "c" network d', "write"],
+    ["deny openat /out/x(1) deny(1) network-outbound evil.example:443", "write"],
+    ["node(1) deny(1) file-write-create /out/networkfirewall/x", "write"],
+    ["node(1) deny(1) file-write-data /out/a network evil.example:443", "write"],
+    ["node(1) deny(1) file-write-create /out/network-bind x", "write"],
+    [
+      "node(1) deny(1) file-write-create /out/x(2) deny(1) network-outbound evil.example:443",
+      "write",
+    ],
+    ["node(1) deny(1) file-read-data /out/a network evil.example:443", "other"],
+    // プロセス名に、空白・括弧・deny・network が入る
+    ["Google Chrome He(12) deny(1) file-write-create /out/x", "write"],
+    ["my (network) tool(12) deny(1) file-write-create /out/x", "write"],
+    ["deny network-outbound a(12) deny(1) file-write-create /out/x", "write"],
+    ["deny (1) tool(12) deny(1) network-outbound remote:*:80", { host: "remote:*:80" }],
+    ["network x(12) deny(1) sysctl-read kern.osversion", "other"],
+    // 接続
+    ["deny network-outbound example.com:443 (network (x) の理由 /a)", { host: "example.com:443" }],
+    ["deny network-outbound 2001:db8::1:80 (理由)", { host: "2001:db8::1:80" }],
+    ["node(1) deny(1) network-outbound remote:*:80", { host: "remote:*:80" }],
+    ["node(1) deny(1) network-outbound", "other"],
+    ["node(1) deny(1) network-outbound /private/tmp/network x.sock", "other"],
+    ["node(1) deny(1) network-bind local:*:8080", "other"],
+    ["node(1) deny(1) network-inbound local:*:8080", "other"],
+    // 1 つに決められない文・読めない文・Okloom の設定では出ない文
+    ["a(1) deny(1) network-outbound h:1(2) deny(1) file-write-create /out/x", "other"],
+    ["deny http-request GET http://example.com/network x (理由)", "other"],
+    ["deny socks-tunnel example.com:443 (refuseOpaqueTunnels)", "other"],
+    ["network evil.example:443 /out/x", "other"],
+    ["", "other"],
+  ];
+  for (const [line, expected] of cases) {
+    assert.equal(isDeniedWrite(line), expected === "write", line);
+    assert.equal(deniedHost(line), typeof expected === "string" ? null : expected.host, line);
+  }
+});
+
 /** 本物の srt と同じく、違反を全体で最新の 100 件だけ持つ偽の srt。deny は起動の ID の違反を足す */
 function fakeSrt(onWrap: (id: string, text: string, deny: (line: string) => void) => void) {
   type Violation = { line: string; encodedCommand?: string };
@@ -352,10 +395,15 @@ function fakeSrt(onWrap: (id: string, text: string, deny: (line: string) => void
   };
   return { srt, configs, filesystems, ids, add, listeners };
 }
-const openFake = (srt: Srt, platform: NodeJS.Platform, settleLimitMs = 60_000) =>
+const openFake = (
+  srt: Srt,
+  platform: NodeJS.Platform,
+  settleLimitMs = 60_000,
+  allowWrite: string[] = [],
+) =>
   openSandbox({
     mode: "enforce",
-    settings: { allow: [], deny: [], allowWrite: [], outside: [] },
+    settings: { allow: [], deny: [], allowWrite, outside: [] },
     worktreeDir: dir,
     projectAbs: dir,
     gitCommonDir: dir,
@@ -412,6 +460,48 @@ test("srt が持つ 100 件から押し出されても、先に動いた段の�
   assert.equal(first?.denied.length, 50);
   assert.equal(second?.denied.length, 50);
   assert.ok(second?.denied.every((line) => line.includes(" b.")));
+});
+
+test("許した場所の中の書き込みだけを除く。パスの network・空白・前方だけ同じ名前・.. で取り違えない（#401）", {
+  skip:
+    process.platform === "win32" &&
+    "サンドボックスは Windows では動かず、許した場所を / で始まる形で渡せない",
+}, async () => {
+  // 一時ディレクトリはいつも書けるので、その外の、ない場所を使う
+  const root = "/okloom-test-401/ok network dir";
+  const forms = {
+    linux: (path: string) => `deny openat ${path}`,
+    darwin: (path: string) => `node(1) deny(1) file-write-create ${path}`,
+  };
+  const inside = [`${root}/x`, `${root}/networkfirewall/a (b) c.txt`, `${root}/a/../b`, root];
+  const outside = [
+    "/okloom-test-401/networkfirewall/x",
+    "/okloom-test-401/other dir/a network evil.example:443",
+    "/okloom-test-401/ok",
+    "/okloom-test-401/ok network",
+    `${root}-alias/x`,
+    `${root} 2/x`,
+    `${root}/../x`,
+    `${root}/../${"ok network dir"}-alias/x`,
+    // 許した場所の中の、書き換えさせない場所
+    join(realpathSync.native(dir), "hooks", "a network evil.example:443"),
+  ];
+  for (const platform of ["linux", "darwin"] as const) {
+    const fake = fakeSrt(() => {});
+    const session = await openFake(fake.srt, platform, 0, [root]);
+    await session.wrapper("check", dir)?.wrap("check command");
+    const id = fake.ids.at(-1) ?? "";
+    const form = forms[platform];
+    // 1 つに決められない文は、許した場所の中のパスが入っていても捨てない
+    const unclear = `a(1) deny(1) x(2) deny(1) file-write-create ${root}/x`;
+    for (const path of [...inside, ...outside]) fake.add(id, form(path));
+    fake.add(id, unclear);
+    await session.close();
+    const denied = session.record().commands[0]?.denied ?? [];
+    assert.deepEqual(denied, [...outside.map(form), unclear], platform);
+    const section = formatSandboxSection(session.record());
+    assert.match(section, new RegExp(`止めた接続先：なし。止めた書き込み ${outside.length} 件`));
+  }
 });
 
 test("macOS では、印の違反が届くまで待つ。届かなければ、確かめられなかったことを残す（#372）", async () => {

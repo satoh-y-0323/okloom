@@ -17,7 +17,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Mode, SandboxOutsideStage, SandboxSettings } from "./config.ts";
 import type { StackPack } from "./stack-pack.ts";
@@ -395,11 +395,45 @@ export function probeFailureReason(code: number | null, stderr: string): string 
   return `${base}。ユーザー名前空間で権限を持てません。Ubuntu 24.04 以降の AppArmor が止めています（sysctl の kernel.apparmor_restrict_unprivileged_userns と、/etc/apparmor.d/bwrap-userns-restrict のプロファイル）。直し方は docs/guide の「サンドボックス」`;
 }
 
-/** 違反の文から、ファイルの操作のパスを取り出す。接続の違反なら null */
-function deniedPath(line: string): string | null {
-  if (/network/i.test(line)) return null;
-  const match = /(\/[^\s"'()]+)/.exec(line);
-  return match?.[1] ?? null;
+/** srt の違反の文が伝える、止めた操作 */
+type DeniedOperation = {
+  readonly kind: "connect" | "write" | "other";
+  /** 接続先。接続でないか、文に接続先がなければ null */
+  readonly host: string | null;
+  /** ファイルのパス（`..` は畳む）。対象がパスでなければ null */
+  readonly path: string | null;
+};
+
+/** macOS のカーネルの文の頭。プロセス名（実行ファイルの名前なので `/` は入らない）には空白や括弧も入る */
+const MAC_DENIAL = /^[^/]*?\(\d+\) deny\(\d+\) (?=\S)/;
+/** ポートの待ち受け。接続ではない */
+const LISTEN_OPERATION = /^network-(bind|inbound)/;
+
+/**
+ * 違反の文を、操作の種類と対象に分ける。操作の位置は srt の文の形で決まっているので、パスやプロセス名の中の文字では
+ * 見分けない（docs/decisions.md「#401」）。srt 0.0.83 の文の形は次の 3 つ。
+ * - macOS のカーネル：`<プロセス名>(<PID>) deny(<数字>) <操作> [対象]`
+ * - Linux の見張り：`deny <syscall> <絶対パス>`（書き込みだけ。パスは文の終わりまで）
+ * - プロキシ（どの OS も）：`deny network-outbound <ホスト>:<ポート> (<理由>)`
+ * 1 つに決められない文と、どれでもない文は other（記録には残し、接続と書き込みには数えない）
+ */
+function readDenied(line: string): DeniedOperation {
+  const other: DeniedOperation = { kind: "other", host: null, path: null };
+  const head = MAC_DENIAL.exec(line)?.[0];
+  const mac = head !== undefined;
+  const rest = mac ? line.slice(head.length) : /^deny (.*)$/.exec(line)?.[1];
+  if (rest === undefined) return other;
+  // プロセス名そのものがカーネルの文の形をしていると、どちらが操作か決められない
+  if (mac && MAC_DENIAL.test(rest)) return other;
+  const [, operation = "", target = ""] = /^(\S+)\s*(.*)$/.exec(rest) ?? [];
+  if (operation.startsWith("network")) {
+    if (LISTEN_OPERATION.test(operation)) return other;
+    const host = /^[A-Za-z0-9.*:[\]-]+/.exec(target)?.[0] ?? null;
+    return { kind: "connect", host, path: null };
+  }
+  const path = target.startsWith("/") ? posix.normalize(target) : null;
+  const isWrite = mac ? operation.startsWith("file-write") : path !== null;
+  return { kind: isWrite ? "write" : "other", host: null, path };
 }
 
 /**
@@ -850,7 +884,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
   const deniedOf = (entry: Entry): string[] =>
     entry.denied.flatMap((lines) => [...lines]).slice(0, DENIED_LIMIT);
   const isKept = (entry: Entry, line: string): boolean => {
-    const path = deniedPath(line);
+    const { path } = readDenied(line);
     if (path === null) return true;
     // 開いたディレクトリからの相対の操作は、Linux の見張りがパスを決められない（許した一時ディレクトリの中などで、
     // 実際には止めていない）ので数えない
@@ -1176,21 +1210,16 @@ export function deniedCounts(denied: readonly string[]): {
 }
 
 /**
- * 止めた書き込みの違反の文か。macOS の記録（`名前(PID) deny(1) <操作> <対象>`）には、書き込みでも接続でもない操作
- * （sysctl-read・mach-lookup など。止めても道具はふつう動く）も入るので、操作の名前で見分ける。Linux の見張りは書き込みと接続だけを残す
+ * 止めた書き込みの違反の文か。macOS の記録には、書き込みでも接続でもない操作（sysctl-read・mach-lookup など。止めても
+ * 道具はふつう動く）も入るので、それは数えない
  */
 export function isDeniedWrite(line: string): boolean {
-  const mac = /\bdeny\(\d+\)\s+(\S+)/.exec(line);
-  if (mac !== null) return mac[1]?.startsWith("file-write") === true;
-  return !/network/i.test(line);
+  return readDenied(line).kind === "write";
 }
 
-/** 止めた接続の違反の文から、接続先を取り出す（ファイルの違反なら null） */
+/** 止めた接続の違反の文から、接続先を取り出す（接続でないか、文に接続先がなければ null） */
 export function deniedHost(line: string): string | null {
-  // ポートの待ち受け（macOS の network-bind・network-inbound）は接続ではない
-  if (!/network/i.test(line) || /network-(bind|inbound)/i.test(line)) return null;
-  const match = /network[^\s]*\s+([A-Za-z0-9.*:[\]-]+)/i.exec(line);
-  return match?.[1] ?? null;
+  return readDenied(line).host;
 }
 
 /**
