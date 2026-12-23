@@ -41,13 +41,17 @@ import {
   ForgeError,
   type Issue,
   type IssueFilter,
+  LABEL_PREFIX,
+  type LabelDefinition,
   type LabelEvent,
+  labelsUnreadNotice,
   OKLOOM_LABELS,
   type PullRequestActivity,
   type PullRequestCheck,
   type PullRequestReviewed,
   type PullRequestTimeline,
   type PullRequestView,
+  sameLabelLook,
 } from "./forge.ts";
 import type { IssueComment, IssueComments, IssueContent, Permission, Writer } from "./trust.ts";
 
@@ -57,6 +61,11 @@ export class GitLabError extends ForgeError {
     super(message);
     this.name = "GitLabError";
   }
+}
+
+/** GitLab の API が、この番号の HTTP の失敗を返したか（glab は理由の終わりに「(HTTP 番号)」を書く） */
+function isHttpError(error: unknown, status: number): boolean {
+  return error instanceof GitLabError && error.message.includes(`(HTTP ${status})`);
 }
 
 export type GitLabOptions = {
@@ -101,6 +110,8 @@ const MR_PAGES = 10;
 const NOTE_PAGES = 5;
 /** 出来事（ラベル・状態）を読む上限 */
 const EVENT_PAGES = 10;
+/** okloom: で絞ったラベルを読む上限（1 万件）。ページの指定が効かないときに抜け出すための安全の上限 */
+const LABEL_PAGES = 100;
 
 /** 役割の数値（access_level） */
 const ACCESS_DEVELOPER = 30;
@@ -587,18 +598,57 @@ export class GitLab implements Forge, ForgeCi {
     return level > 0 ? "read" : "none";
   }
 
+  /** いまあるラベル（親のグループのものも入る）。読めなければ標準エラーに知らせて null */
+  #existingLabels(): Json[] | null {
+    try {
+      const path = `${this.#projectApi()}/labels?search=${encodeURIComponent(LABEL_PREFIX)}`;
+      return this.#pages(path, LABEL_PAGES).items.filter(isObject);
+    } catch (error) {
+      if (!(error instanceof GitLabError)) throw error;
+      process.stderr.write(labelsUnreadNotice(error));
+      return null;
+    }
+  }
+
+  /**
+   * Okloom が使うラベルをそろえる（decisions.md「#399」）。GitLab は名前の大文字と小文字を区別する。親のグループの
+   * ラベルは、ほかのプロジェクトと共有していて Issue と MR に付けられるので、「ある」とみなして触らない
+   */
   ensureLabels(): void {
-    const existing = new Set(
-      this.#pages(`${this.#projectApi()}/labels`, 10).items.flatMap((label) =>
-        isObject(label) && typeof label.name === "string" ? [label.name] : [],
-      ),
-    );
+    const existing = this.#existingLabels();
     for (const label of OKLOOM_LABELS) {
-      const body = { color: `#${label.color}`, description: label.description };
-      if (existing.has(label.name)) {
-        this.#api("PUT", `${this.#projectApi()}/labels/${encodeURIComponent(label.name)}`, body);
-      } else {
-        this.#api("POST", `${this.#projectApi()}/labels`, { name: label.name, ...body });
+      const same = (existing ?? []).filter((found) => found.name === label.name);
+      const own = same.find((found) => found.is_project_label !== false);
+      if (own !== undefined) {
+        if (!sameLabelLook(own, label)) this.#updateLabel(label);
+      } else if (same.length === 0) {
+        this.#createLabel(label);
+      }
+    }
+  }
+
+  #updateLabel(label: LabelDefinition): void {
+    this.#api("PUT", `${this.#projectApi()}/labels/${encodeURIComponent(label.name)}`, {
+      color: `#${label.color}`,
+      description: label.description,
+    });
+  }
+
+  /** ラベルを作る。もうあれば（一覧を読めなかった・一覧の後にほかの okloom が作った）色と説明を合わせる */
+  #createLabel(label: LabelDefinition): void {
+    try {
+      this.#api("POST", `${this.#projectApi()}/labels`, {
+        name: label.name,
+        color: `#${label.color}`,
+        description: label.description,
+      });
+    } catch (error) {
+      if (!isHttpError(error, 409)) throw error;
+      try {
+        this.#updateLabel(label);
+      } catch (updateError) {
+        // もうあるのにプロジェクトのラベルとしては見つからないのは、親のグループのラベル
+        if (!isHttpError(updateError, 404)) throw updateError;
       }
     }
   }
