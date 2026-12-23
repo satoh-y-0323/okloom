@@ -4,8 +4,7 @@ import { join } from "node:path";
 /**
  * 起動する CLI に渡す、テストごとの家のディレクトリ（環境変数 HOME）。
  *
- * Linux では、同じ利用者の okloom を同時にサンドボックス付きで動かさない。起動に失敗することがあり、正しく働くとは
- * 限らない（docs/decisions.md「#383」）。テストのファイルは並んで動くので、家を分ける。利用者の本物の設定にも触れなくなる。
+ * サンドボックスを開くと Claude Code の場所（~/.claude）にディレクトリを作るので、利用者の本物の家を使わない。
  * Windows では家のディレクトリを HOME で決めず、サンドボックスも効かないので、変えない
  */
 export function isolatedHome(dir: string): Record<string, string> {

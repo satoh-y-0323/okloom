@@ -1891,9 +1891,9 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
 
 /** 作業役の worktree のサンドボックスを、プロジェクトの設定で開く。試行のループと、`okloom eval` の採点が使う */
 export function openWorktreeSandbox(
-  context: Pick<LoopContext, "config" | "worktree" | "projectDir" | "env">,
+  context: Pick<LoopContext, "config" | "worktree" | "projectDir" | "env" | "runDir">,
 ): Promise<SandboxSession> {
-  const { config, worktree, projectDir, env } = context;
+  const { config, worktree, projectDir, env, runDir } = context;
   // off（既定）では srt を使わないので、git の起動とパックの読み込みをしない
   const off = config.modes.sandbox === "off";
   return openSandbox({
@@ -1906,6 +1906,7 @@ export function openWorktreeSandbox(
       : resolve(worktree, git(["rev-parse", "--git-common-dir"], worktree)),
     packs: off ? [] : loadPacks(),
     env,
+    runDir,
   });
 }
 
@@ -2537,7 +2538,7 @@ async function runAttempts(
           output.stdout(
             `${attempt} 回目：新旧の性能を測ります（新旧それぞれ暖機 1 回と ${perfSettings.runs} 回を交互に）\n`,
           );
-          const wrappers = perfWrappers(sandbox, base, workDir);
+          const wrappers = perfWrappers(sandbox, base, workDir, join(runDir, perfDir));
           const measured = await measurePerf({
             settings: perfSettings,
             dirs: { old: base.workDir, new: workDir },

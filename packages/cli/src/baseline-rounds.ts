@@ -28,6 +28,8 @@ import { quoteArgv, type SandboxSession } from "./sandbox.ts";
 /** 依頼と結果のファイルの名前（出力先のディレクトリの中） */
 export const ROUNDS_REQUEST_FILE = "request.json";
 export const ROUNDS_RESULT_FILE = "result.json";
+/** 結果を書くディレクトリ。サンドボックスの中からは、依頼とログの隣ではなくここだけに書ける */
+const ROUNDS_RESULT_DIR = "result";
 const ROUNDS_LOG_FILE = "rounds.log";
 /** 記録する側の起動と片付けの分の余裕（ミリ秒）。時間の上限は、止まったときに抜け出すためだけに使う */
 const ROUNDS_GRACE_MS = 120_000;
@@ -143,16 +145,20 @@ const childEntry = (): string =>
  */
 export function sandboxedRounds(options: {
   readonly sandbox: SandboxSession;
-  /** 依頼・結果・ログの置き場所。git の共通ディレクトリの下（中から書ける） */
+  /** 依頼・結果・ログの置き場所。git の共通ディレクトリの下 */
   readonly outDir: string;
 }): (request: RoundsRequest) => Promise<RoundsResult> {
   return async (request) => {
     const { sandbox, outDir } = options;
-    const wrapper = sandbox.wrapper("check", request.projectAbs, { rerecord: true });
+    const resultDir = join(outDir, ROUNDS_RESULT_DIR);
+    const wrapper = sandbox.wrapper("check", request.projectAbs, {
+      rerecord: true,
+      writable: [resultDir],
+    });
     if (wrapper === null) return runRounds(request);
-    mkdirSync(outDir, { recursive: true });
+    mkdirSync(resultDir, { recursive: true });
     const requestFile = join(outDir, ROUNDS_REQUEST_FILE);
-    const resultFile = join(outDir, ROUNDS_RESULT_FILE);
+    const resultFile = join(resultDir, ROUNDS_RESULT_FILE);
     const { env, ...body } = request;
     writeFileSync(requestFile, JSON.stringify(body));
     const exit = await executeCommand(

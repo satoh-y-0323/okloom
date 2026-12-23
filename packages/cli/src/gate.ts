@@ -290,6 +290,8 @@ export type BaselineUpdate = {
 export const DEFAULT_COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
 /** 出力先に書く判定結果のファイル名 */
 export const GATE_RESULT_FILE = "gate.json";
+/** 差分テストが報告を書くディレクトリ（ゲートの記録の置き場所の中）。サンドボックスの中からはここだけに書ける */
+const REPORTS_DIR = "reports";
 
 export type CommandRun = {
   readonly stage: CommandStage;
@@ -864,7 +866,11 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       );
       return null;
     }
-    return options.sandbox.wrapper(stage, cwd);
+    if (!isBaselineCommand(command)) return options.sandbox.wrapper(stage, cwd);
+    // 差分テストの報告だけは実行記録の置き場所に書く。srt は、ない場所への許可を飛ばすので先に作る
+    const reports = join(outDir, REPORTS_DIR);
+    mkdirSync(reports, { recursive: true });
+    return options.sandbox.wrapper(stage, cwd, { writable: [reports] });
   };
 
   // 2. コミットされていない変更（ignore されたファイルと、証拠の置き場所の中の管理外のファイルは数えない）
@@ -973,7 +979,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     for (const [index, command] of list.entries()) {
       let failure: GateFailure | null = null;
       const logFile = `logs/${prefix}${stage}${logSuffix}-${index + 1}.log`;
-      const reportFile = `logs/${prefix}${stage}-${index + 1}-baseline.json`;
+      const reportFile = `${REPORTS_DIR}/${prefix}${stage}-${index + 1}-baseline.json`;
       const begin = Date.now();
       const exit = await executeCommand(
         command,

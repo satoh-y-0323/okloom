@@ -22,6 +22,8 @@ export const PERF_RESULT_FILE = "perf.json";
 
 /** コマンドに結果のファイルを渡す環境変数 */
 export const PERF_RESULT_ENV = "OKLOOM_PERF_RESULT";
+/** コマンドが結果のファイルを書くディレクトリ（性能の比較の置き場所の中）。サンドボックスの中からはここだけに書ける */
+const PERF_RESULTS_DIR = "results";
 
 /** 改善が偶然でないとみなす p 値の上限（これより小さいとき） */
 export const PERF_SIGNIFICANCE = 0.05;
@@ -380,21 +382,27 @@ export function perfBaseWrapper(
   session: SandboxSession,
   stage: "setup" | "perf",
   base: PerfBase,
+  writable: readonly string[] = [],
 ): CommandWrapper | null {
-  return session.wrapper(stage, base.workDir, { writable: [base.worktree] });
+  return session.wrapper(stage, base.workDir, { writable: [base.worktree, ...writable] });
 }
 
-/** 性能の比較の新旧の包み方 */
+/** 性能の比較の新旧の包み方。outDir は measurePerf に渡すもの */
 export function perfWrappers(
   session: SandboxSession,
   base: PerfBase,
   workDir: string,
+  outDir: string,
 ): Record<PerfSide, CommandWrapper | null> {
-  return { old: perfBaseWrapper(session, "perf", base), new: session.wrapper("perf", workDir) };
+  const writable = [join(outDir, PERF_RESULTS_DIR)];
+  return {
+    old: perfBaseWrapper(session, "perf", base, writable),
+    new: session.wrapper("perf", workDir, { writable }),
+  };
 }
 
 /**
- * 新旧を交互に測る。outDir に回ごとの結果のファイル（`<side>-<round>.json`）とログ（`<side>-<round>-<n>.log`）を書く。
+ * 新旧を交互に測る。outDir に回ごとの結果のファイル（`results/<side>-<round>.json`）とログ（`<side>-<round>-<n>.log`）を書く。
  * どれかのコマンドが落ちるか結果が読めなければ、そこで止めて理由を返す。timeoutMs は 1 つのコマンドの上限
  */
 export async function measurePerf(input: {
@@ -425,14 +433,14 @@ export async function measurePerf(input: {
       input.outputEncoding === undefined ? systemFallbackEncoding() : input.outputEncoding,
     );
   const now = input.now ?? (() => performance.now());
-  mkdirSync(outDir, { recursive: true });
+  mkdirSync(join(outDir, PERF_RESULTS_DIR), { recursive: true });
   const required = reportedMetrics(settings);
   const runs: PerfRun[] = [];
   const order: string[] = [];
   for (const { side, round } of perfOrder(settings.runs)) {
     const name = `${side}-${round}`;
     order.push(name);
-    const resultFile = join(outDir, `${name}.json`);
+    const resultFile = join(outDir, PERF_RESULTS_DIR, `${name}.json`);
     rmSync(resultFile, { force: true });
     const env = { ...input.env, [PERF_RESULT_ENV]: resultFile };
     let wallMs = 0;

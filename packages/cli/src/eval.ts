@@ -1675,7 +1675,13 @@ async function runCase(
     git(["reset", "--hard", "--quiet", "HEAD"], worktree);
     git(["clean", "-fdq"], worktree);
     // 試行のループのサンドボックスはもう閉じているので、同じ設定で開き直す
-    const sandbox = await openWorktreeSandbox({ config, worktree, projectDir, env: gradingEnv });
+    const sandbox = await openWorktreeSandbox({
+      config,
+      worktree,
+      projectDir,
+      env: gradingEnv,
+      runDir,
+    });
     try {
       ({ checks, gradingCostUsd } = await runChecks({
         evalCase,
