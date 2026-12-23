@@ -114,6 +114,8 @@ test("行には許した項目だけが入り、実行記録のほかの文字�
     attemptCauses: ["evaluator.fail"],
     handOffRules: ["dependency_files", "unknown"],
     okloomVersion: "0.2.0",
+    verified: false,
+    denied: { secrets: 0, protectedPaths: 0, commands: 0 },
   });
   assert.doesNotMatch(encodeRows([made as RunRow]), new RegExp(MARK));
 });
@@ -154,7 +156,42 @@ test("送る項目の一覧（増やすときは、公開の範囲を決めて�
     "attemptCauses",
     "handOffRules",
     "okloomVersion",
+    "verified",
+    "denied",
   ]);
+});
+
+test("検証の記録の有無と、hook が止めた操作の数だけを入れ、止めた中身は入れない", () => {
+  const line = { decision: "deny", hits: [], commands: [], secrets: [], problems: [MARK] };
+  const run = loaded({ verification: { verifiedBy: [MARK] } });
+  const made = rowOf({
+    ...run,
+    preToolUseHook: [
+      { ...line, secrets: [{ path: MARK, pattern: MARK }] },
+      {
+        ...line,
+        hits: [{ path: MARK, protectedBy: MARK }],
+        commands: [{ command: MARK, rule: MARK }],
+      },
+      { ...line, decision: "observe", commands: [{ command: MARK, rule: MARK }] },
+    ],
+  } as unknown as LoadedRun);
+  assert.equal(made?.verified, true);
+  assert.deepEqual(made?.denied, { secrets: 1, protectedPaths: 1, commands: 1 });
+  assert.doesNotMatch(encodeRows([made as RunRow]), new RegExp(MARK));
+});
+
+test("検証の記録と止めた操作の数を足す前に送られた行は、記録なし（null）として読める", () => {
+  const { verified: _, denied: __, ...old } = row("r1");
+  const decoded = decodeRows(`${JSON.stringify(old)}\n`);
+  assert.deepEqual(decoded.problems, []);
+  assert.deepEqual(decoded.rows, [{ ...old, verified: null, denied: null }]);
+  // 足した項目のほかは、なければ読めない行のまま
+  const { cause: ___, ...broken } = old;
+  assert.equal(decodeRows(`${JSON.stringify(broken)}\n`).problems.length, 1);
+  for (const denied of [{ secrets: 1 }, { ...row("r1").denied, path: MARK }, { secrets: MARK }]) {
+    assert.match(rowProblem({ ...old, denied }) ?? "", /denied の形が違います/);
+  }
 });
 
 test("原因と承認判定の規則の id は、どれも行に入れられる", () => {

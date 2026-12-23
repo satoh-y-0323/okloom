@@ -456,6 +456,8 @@ const rowOfRun = (run: LoadedRun): RunRow => {
     attemptCauses: ["gate.e2e"],
     handOffRules: [],
     okloomVersion: "0.2.0",
+    verified: false,
+    denied: null,
   };
 };
 

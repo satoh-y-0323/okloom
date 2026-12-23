@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  caseSetDigest,
   EVAL_DIR,
   type EvalCase,
   evalSetProblems,
@@ -46,6 +47,37 @@ function write(root: string, files: Record<string, string>): void {
     writeFileSync(join(root, path), content);
   }
 }
+
+test("caseSetDigest：順番と改行には依らず、中身・置くファイルが変われば変わり、題名は読めない", () => {
+  const root = mkdtempSync(join(workDir, "digest-"));
+  write(root, { "a/t.test.ts": "one\n", "b/t.test.ts": "one\n" });
+  const make = (id: string, change: Partial<EvalCase> = {}): EvalCase => ({
+    version: 1,
+    id,
+    title: "秘密の題名",
+    base: BASE,
+    expect: "solved",
+    checks: [
+      {
+        kind: "command",
+        command: "x",
+        exitCode: 0,
+        files: [{ from: "t.test.ts", to: "t.test.ts" }],
+      },
+    ],
+    tags: [],
+    body: "本文\n",
+    dir: join(root, id),
+    ...change,
+  });
+  const digest = caseSetDigest([make("a"), make("b")]);
+  assert.match(digest, /^[0-9a-f]{64}$/);
+  assert.equal(caseSetDigest([make("b"), make("a", { body: "本文\r\n" })]), digest);
+  assert.notEqual(caseSetDigest([make("a")]), digest);
+  assert.notEqual(caseSetDigest([make("a", { body: "別\n" }), make("b")]), digest);
+  write(root, { "a/t.test.ts": "two\n" });
+  assert.notEqual(caseSetDigest([make("a"), make("b")]), digest);
+});
 
 test("parseEvalCase：正しい事例を読み、ID と本文を付ける", () => {
   const result = parseEvalCase("m1-min", valid(), "## ゴール\nmin を足す\n");

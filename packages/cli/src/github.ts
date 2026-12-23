@@ -105,6 +105,8 @@ export function isReadOnlyGhCall(args: readonly string[]): boolean {
 
 const SCRIPT_EXTENSIONS = /\.(?:[cm]?js|[cm]?ts)$/i;
 const GH_TIMEOUT_MS = 120_000;
+/** 1 回の問い合わせで PR を確かめるコミットの数 */
+const COMMITS_PER_QUERY = 50;
 const LIST_LIMIT = 200;
 /** 開いている PR を読む上限。これを超えると、PR のある Issue を取り込み直すことがある */
 const PR_LIST_LIMIT = 1000;
@@ -406,6 +408,49 @@ export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
       throw new GitHubError("gh repo view の出力に url がありません");
     }
     return url;
+  }
+
+  /** コミットごとの、branch にマージされた PR の番号（GraphQL の associatedPullRequests。COMMITS_PER_QUERY 件ずつ） */
+  pullRequestsOfCommits(branch: string, commits: readonly string[]): Map<string, number | null> {
+    const { owner, name } = this.#repository();
+    const found = new Map<string, number | null>();
+    for (let i = 0; i < commits.length; i += COMMITS_PER_QUERY) {
+      const part = commits.slice(i, i + COMMITS_PER_QUERY);
+      if (part.some((commit) => !/^[0-9a-f]{40,64}$/.test(commit))) {
+        throw new GitHubError("コミットの ID の形が違います");
+      }
+      const objects = part.map(
+        (commit, n) =>
+          `c${n}: object(oid: "${commit}") { ... on Commit { associatedPullRequests(first: 20) { nodes { number state baseRefName } } } }`,
+      );
+      const query = `query CommitPullRequests($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ${objects.join(" ")} } }`;
+      const stdout = this.#gh(
+        ["api", "graphql", "-f", `query=${query}`, "-F", `owner=${owner}`, "-F", `name=${name}`],
+        undefined,
+        false,
+      );
+      const raw = this.#jsonOf(stdout, "gh api graphql") as {
+        data?: { repository?: Record<string, unknown> | null };
+      };
+      part.forEach((commit, n) => {
+        const object = raw.data?.repository?.[`c${n}`] as
+          | { associatedPullRequests?: { nodes?: unknown } }
+          | null
+          | undefined;
+        const nodes = object?.associatedPullRequests?.nodes;
+        if (!Array.isArray(nodes)) {
+          throw new GitHubError(
+            `コミット ${commit.slice(0, 12)} の PR を GitHub で確かめられません`,
+          );
+        }
+        const merged = nodes.find(
+          (pr) =>
+            pr?.state === "MERGED" && pr.baseRefName === branch && Number.isInteger(pr.number),
+        );
+        found.set(commit, merged === undefined ? null : merged.number);
+      });
+    }
+    return found;
   }
 
   /** リポジトリの既定のブランチ（`gh repo view --json defaultBranchRef`） */

@@ -132,6 +132,8 @@ export type FakeGlabIssueEdit = {
 };
 
 export type FakeGlabState = {
+  /** 一覧からは引けないコミット（早送りで入った途中のもの）の MR の番号（GET repository/commits/<sha>/merge_requests） */
+  commitMergeRequests?: Record<string, number>;
   /** glab api の --hostname に来るはずのホスト。既定は gitlab.example.test */
   host?: string;
   /** プロジェクトのパス。既定は group/app */
@@ -562,8 +564,18 @@ function handle(statePath: string): void {
     out(
       (state.mergeRequests ?? [])
         .filter((mr) => mr.state === (params.get("state") ?? "opened"))
-        .map((mr) => ({ iid: mr.iid, source_branch: mr.source_branch, web_url: mr.web_url })),
+        .map((mr) => ({
+          iid: mr.iid,
+          source_branch: mr.source_branch,
+          web_url: mr.web_url,
+          merge_commit_sha: null,
+          squash_commit_sha: mr.squash_commit_sha ?? null,
+          sha: mr.merged_sha ?? null,
+        })),
     );
+  } else if (/^GET repository\/commits\/[^/]+\/merge_requests$/.test(key)) {
+    const iid = state.commitMergeRequests?.[parts[2] ?? ""];
+    out(iid === undefined ? [] : [{ iid, state: "merged", target_branch: "main" }]);
   } else if (key === "POST merge_requests") {
     const source = String(body.source_branch ?? "");
     if (remoteRef(source) === "") httpError(422, `422 Source branch ${source} does not exist`);

@@ -22,12 +22,14 @@ import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { DashboardSettings } from "./config.ts";
 import {
+  EVALS_FILE,
   ROWS_FILE,
   readSentRows,
   type SendInput,
   sendRows,
   visibilityOf,
 } from "./dashboard-send.ts";
+import { decodeEvalRows } from "./eval-rows.ts";
 import { type RunRecord, writeRunRecord } from "./records.ts";
 import { decodeRows } from "./run-rows.ts";
 import { TRIAL_FAILURE_CASES } from "./testing/failure-cases.ts";
@@ -257,6 +259,96 @@ test("送り先に読めない行があれば、消さないように送らな�
   writeFileSync(hook, "#!/bin/sh\necho refused-by-policy >&2\nexit 1\n");
   chmodSync(hook, 0o755);
   await assert.rejects(send(repo, { settings }), /更新を断りました.*refused-by-policy/s);
+});
+
+test("項目を足す前に送った行が残っていても、止まらずに送り、手元にない実行の行も残す", async () => {
+  const to = bare();
+  const settings = settingsOf(to.url);
+  const repo = clone();
+  addRun(repo, "r1");
+  await send(repo, { settings });
+  const [ref = ""] = refsOf(to.dir);
+  const [current] = decodeRows(git(to.dir, "cat-file", "blob", `${ref}:${ROWS_FILE}`)).rows;
+  assert.ok(current);
+  const { verified: _, denied: __, ...old } = current;
+  const file = join(work, "old.jsonl");
+  writeFileSync(file, `${JSON.stringify({ ...old, runId: "gone" })}\n${JSON.stringify(old)}\n`);
+  const blob = git(to.dir, "hash-object", "-w", file);
+  const made = spawnSync("git", ["mktree"], {
+    cwd: to.dir,
+    env,
+    encoding: "utf8",
+    input: `100644 blob ${blob}\t${ROWS_FILE}\n`,
+  });
+  const author = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+  git(
+    to.dir,
+    "update-ref",
+    ref,
+    git(to.dir, ...author, "commit-tree", made.stdout.trim(), "-m", "x"),
+  );
+  const read = await readSentRows({ repoRoot: repo, settings, env });
+  assert.equal(read?.unreadableRows, 0);
+  assert.deepEqual(
+    read?.clones[0]?.rows.map((r) => [r.runId, r.denied]),
+    [
+      ["gone", null],
+      ["r1", null],
+    ],
+  );
+  assert.equal((await send(repo, { settings })).kind, "sent");
+  const after = decodeRows(git(to.dir, "cat-file", "blob", `${ref}:${ROWS_FILE}`)).rows;
+  assert.deepEqual(
+    after.map((r) => [r.runId, r.denied === null]),
+    [
+      ["gone", true],
+      ["r1", false],
+    ],
+  );
+  assert.equal((await send(repo, { settings })).kind, "unchanged");
+});
+
+test("採点の行を別の参照に送る。事例の題名・ID・手元のパスは送らず、比べられない採点は送らない", async () => {
+  const to = bare();
+  const settings = settingsOf(to.url);
+  const repo = clone();
+  git(repo, "remote", "add", "origin", "https://github.com/example/repo.git");
+  const result = {
+    evalId: "e1",
+    repoRoot: "/home/LEAK/repo",
+    projectDir: "app",
+    harness: { okloomVersion: "0.2.0", commit: "a".repeat(40), dirty: false, pluginDir: "/LEAK" },
+    finishedAt: "2026-12-20T00:00:00.000Z",
+    efforts: ["selector"],
+    caseSet: "b".repeat(64),
+    cases: [{ id: "LEAK", title: "LEAK" }],
+    score: { runs: 3, matched: 2 },
+    cost: { totalUsd: 1.5 },
+  };
+  for (const [name, change] of Object.entries({
+    e1: {},
+    e2: { evalId: "e2", caseSet: undefined },
+    e3: { evalId: "e3", efforts: ["high"] },
+    e4: { evalId: "e4", projectDir: "another" },
+  })) {
+    const dir = join(repo, ".git", "okloom", "evals", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "result.json"), JSON.stringify({ ...result, ...change }));
+  }
+  mkdirSync(join(repo, ".git", "okloom", "evals", "running"));
+  assert.equal((await send(repo, { settings })).kind, "sent");
+  const [ref = "", ...rest] = refsOf(to.dir);
+  assert.deepEqual(rest, []);
+  assert.match(ref, /^refs\/okloom\/evals\/[0-9a-f]{16}$/);
+  const text = git(to.dir, "cat-file", "blob", `${ref}:${EVALS_FILE}`);
+  assert.doesNotMatch(text, /LEAK/);
+  const { rows, problems } = decodeEvalRows(text);
+  assert.deepEqual(problems, []);
+  assert.deepEqual(
+    rows.map((r) => [r.evalId, r.repository, r.cases, r.runs, r.matched]),
+    [["e1", "github.com/example/repo", 1, 3, 2]],
+  );
+  assert.equal((await send(repo, { settings })).kind, "unchanged");
 });
 
 // ---- 偽のサーバー ----

@@ -505,6 +505,47 @@ export class GitLab implements Forge, ForgeCi {
     return url;
   }
 
+  /**
+   * コミットごとの、branch にマージされた MR の番号。マージのコミット・squash のコミット・head は MR の一覧でまとめて引き、
+   * 残り（早送りで入った途中のコミットなど）だけをコミットごとに読む（本物の gitlab.com で 1 件に 3 秒ほどかかる）
+   */
+  pullRequestsOfCommits(branch: string, commits: readonly string[]): Map<string, number | null> {
+    const listed = new Map<string, number>();
+    if (commits.length > 0) {
+      const { items } = this.#pages(
+        `${this.#projectApi()}/merge_requests?state=merged&target_branch=${encodeURIComponent(branch)}&order_by=updated_at`,
+        Math.min(10, Math.ceil(commits.length / PER_PAGE) + 1),
+      );
+      for (const mr of items) {
+        if (!isObject(mr) || !Number.isInteger(mr.iid)) continue;
+        for (const sha of [mr.merge_commit_sha, mr.squash_commit_sha, mr.sha]) {
+          if (typeof sha === "string") listed.set(sha, mr.iid as number);
+        }
+      }
+    }
+    return new Map(
+      commits.map((commit) => {
+        const known = listed.get(commit);
+        if (known !== undefined) return [commit, known] as const;
+        if (!/^[0-9a-f]{40,64}$/.test(commit)) {
+          throw new GitLabError("コミットの ID の形が違います");
+        }
+        const { items } = this.#pages(
+          `${this.#projectApi()}/repository/commits/${commit}/merge_requests`,
+          1,
+        );
+        const merged = items.find(
+          (mr) =>
+            isObject(mr) &&
+            mr.state === "merged" &&
+            mr.target_branch === branch &&
+            Number.isInteger(mr.iid),
+        ) as { readonly iid: number } | undefined;
+        return [commit, merged?.iid ?? null] as const;
+      }),
+    );
+  }
+
   defaultBranch(): string {
     const branch = this.#projectInfo().default_branch;
     if (typeof branch !== "string" || branch === "") {
