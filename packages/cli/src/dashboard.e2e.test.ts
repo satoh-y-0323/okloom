@@ -2,10 +2,11 @@
  * ビルドした CLI の `okloom dashboard` を、`okloom run` が本当に書いた実行記録と、偽の gh の Issue・PR で動かす
  * （docs/decisions.md「#349」）。alice と bob が 1 つの clone で Issue を進め、チームのページと JSON に、待っているもの・
  * 結末・詰まっている Issue・費用・人ごとの手がかりが出ること、ホスト名・手元のパスが出ないこと、記録と置き場所を
- * 書き換えないことを確かめる。本物の GitHub と claude には触れない
+ * 書き換えないことを確かめる。`--out`・期間・失敗の場面は dashboard-out.e2e.test.ts で確かめる（分けた理由は
+ * docs/decisions.md「#393」）。本物の GitHub と claude には触れない
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -140,56 +141,15 @@ test("okloom dashboard：実行記録と置き場所から、チームのペー�
   assert.deepEqual(forgeState(), stateBefore);
   assert.equal(git(["status", "--porcelain"], user), userStatusBefore);
 
-  // --no-merge で止めた PR も、印は付かないが、人がマージするまで動かないので待っているものに入る
-  s.setState((state) => {
-    state.issues.push(issueOf(3, "三つ目"));
-  });
-  const noMerge = s.run("--no-merge");
-  assert.equal(noMerge.status, 0, noMerge.detail);
-  const out = join(workDir, "ページ 置き場");
-  const again = s.cli("dashboard", "--out", out);
-  const pulls = (
-    JSON.parse(readFileSync(join(out, "team.json"), "utf8")) as TeamDashboard
-  ).waiting.items.filter((w) => w.kind === "pull_request");
-  assert.deepEqual(pulls.map((w) => w.labels).sort(), [[], ["okloom:needs-review"]], again.detail);
-
-  // --out と期間：これから先の期間に実行はないが、待っているものは出る
-  const future = s.cli("dashboard", "--since", "2999-01-01", "--out", out);
-  assert.equal(future.status, 0, future.detail);
-  const later = JSON.parse(readFileSync(join(out, "team.json"), "utf8")) as TeamDashboard;
-  assert.equal(later.outcomes.issues, 0);
-  assert.equal(later.waiting.items.length, 3);
-
-  // 置き場所を読めなくても、手元の記録の分だけでページを書き、足りないことを示す
-  const broken = scenario("dashboard-offline", [], [], {}, "app", {
+  // 置き場所を読めなくても、PR のない（人に回った）実行も含めて、手元の記録の費用をすべて足す
+  const out = join(workDir, "offline");
+  const offline = scenario("dashboard-offline", [], [], {}, "app", {
     OKLOOM_GH: join(workDir, "no-such-gh"),
-  });
-  const offline = broken.cli("dashboard", "--out", out);
+  }).cli("dashboard", "--out", out);
   assert.equal(offline.status, 0, offline.detail);
-  assert.match(offline.stderr, /を読めません/, offline.detail);
   const partial = JSON.parse(readFileSync(join(out, "team.json"), "utf8")) as TeamDashboard;
   assert.equal(partial.waiting.complete, false);
-  assert.equal(partial.outcomes.costUsd.total, 3);
-  assert.equal(partial.outcomes.byOutcome.unknown, 2);
-  assert.match(readFileSync(join(out, "team.html"), "utf8"), /読めなかったものがあり/);
-
-  // 書けない場所と、読めない引数は失敗する
-  const file = join(workDir, "file.txt");
-  writeFileSync(file, "x");
-  const unwritable = s.cli("dashboard", "--out", join(file, "sub"));
-  assert.equal(unwritable.status, 1, unwritable.detail);
-  assert.match(unwritable.stderr, /書けません/, unwritable.detail);
-  const bad = s.cli("dashboard", "--since", "きのう");
-  assert.equal(bad.status, 1, bad.detail);
-  assert.match(bad.stderr, /--since が時刻として読めません/, bad.detail);
-});
-
-test("okloom dashboard：git のリポジトリの外では、理由を示して何も書かない", () => {
-  const outside = join(workDir, "outside");
-  mkdirSync(outside, { recursive: true });
-  const s = scenario("dashboard-outside", [], [], {}, join("..", "outside"));
-  const result = s.cli("dashboard", "--out", join(outside, "page"));
-  assert.equal(result.status, 1, result.detail);
-  assert.match(result.stderr, /git の共通ディレクトリがわかりません/, result.detail);
-  assert.ok(!existsSync(join(outside, "page")));
+  assert.equal(partial.outcomes.costUsd.total, 2.25);
+  assert.equal(partial.outcomes.byOutcome.unknown, 1);
+  assert.equal(partial.outcomes.byOutcome.escalated, 1);
 });
