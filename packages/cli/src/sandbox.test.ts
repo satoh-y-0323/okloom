@@ -180,7 +180,7 @@ test("PR の本文の節：止めた接続先と書き込みの数を書き、�
         stage: "e2e",
         command: "maestro test",
         status: "outside",
-        reason: "外で動かしました",
+        reason: "サンドボックスの外で動かしました",
         denied: [],
       },
     ],

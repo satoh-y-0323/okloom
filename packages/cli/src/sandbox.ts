@@ -93,7 +93,7 @@ const SETTLE_LIMIT_MS = 15_000;
 export type SandboxCommandRecord = {
   readonly stage: SandboxStage;
   readonly command: string;
-  /** sandboxed：包んで動かした。outside：設定や道具の都合で外で動かした */
+  /** sandboxed：包んで動かした。outside：設定や道具の都合でサンドボックスの外で動かした */
   readonly status: "sandboxed" | "outside";
   /** outside の理由 */
   readonly reason: string | null;
@@ -116,7 +116,7 @@ export type SrtUse = {
 /** run.json の sandbox（docs/decisions.md「#348」） */
 export type SandboxRecord = {
   readonly mode: Mode;
-  /** active：包んで動かした。unavailable：効かないので外で動かした（reason に理由）。off：設定で切っている */
+  /** active：包んで動かした。unavailable：効かないのでサンドボックスの外で動かした（reason に理由）。off：設定で切っている */
   readonly status: "active" | "unavailable" | "off";
   readonly platform: string;
   readonly reason: string | null;
@@ -153,7 +153,7 @@ export type WrappedCommand = {
 
 /** 1 つの段の、コマンドを包む口 */
 export type CommandWrapper = {
-  /** サンドボックスの中で動かすか。設定の sandbox.outside の段なら false（包まずに、外で動かしたことだけを記録する） */
+  /** サンドボックスの中で動かすか。設定の sandbox.outside の段なら false（包まずに、サンドボックスの外で動かしたことだけを記録する） */
   readonly inside: boolean;
   wrap(command: string): Promise<WrappedCommand>;
 };
@@ -195,7 +195,7 @@ export type SandboxSession = {
   failureNote(logPath: string): Promise<SandboxFailureNote | null>;
   /** 作業役に前もって伝える、サンドボックスの中では動かないもの（enforce で効いていて、当てはまる OS のときだけ） */
   workerNotes(): readonly string[];
-  /** 包まずに外で動かしたコマンドを記録する（中で動かない道具。スマホの OS ごとの E2E など） */
+  /** 包まずにサンドボックスの外で動かしたコマンドを記録する（中で動かない道具。スマホの OS ごとの E2E など） */
   outside(stage: SandboxStage, command: string, reason: string): void;
   /** 最後に包んだ記録し直しに、経路がなくて届かなかった送信の数を残す。数を読めなければ null（docs/decisions.md「#383」） */
   unrouted(count: number | null): void;
@@ -1199,7 +1199,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
             stage,
             command: command.slice(0, COMMAND_CHARS),
             status: "outside",
-            reason: `設定の sandbox.outside に ${stage as SandboxOutsideStage} があるので外で動かしました`,
+            reason: `設定の sandbox.outside に ${stage as SandboxOutsideStage} があるのでサンドボックスの外で動かしました`,
             id: null,
             roots: [],
             denies: [],
@@ -1460,7 +1460,7 @@ export function deniedNote(
         ]),
     ...(denied.some((line) => line.includes("com.apple.trustd"))
       ? [
-          "サンドボックスが、macOS の証明書の確かめ（trustd）への接続を止めました（落ちた原因とは限りません）。証明書の検証で落ちているなら、証明書のファイルを自分で読む設定（`SSL_CERT_FILE` など）がその道具にあれば使ってください。なければ、人がその段を設定の sandbox.outside に足すと外で動きます",
+          "サンドボックスが、macOS の証明書の確かめ（trustd）への接続を止めました（落ちた原因とは限りません）。証明書の検証で落ちているなら、証明書のファイルを自分で読む設定（`SSL_CERT_FILE` など）がその道具にあれば使ってください。なければ、人がその段を設定の sandbox.outside に足すとサンドボックスの外で動きます",
         ]
       : []),
   ];
@@ -1605,7 +1605,7 @@ export function formatSandboxSection(record: SandboxRecord): string {
     const sandboxed = record.commands.filter((c) => c.status === "sandboxed");
     const outside = record.commands.filter((c) => c.status === "outside");
     lines.push(
-      `- 包んで動かしたコマンド ${sandboxed.length} 件、外で動かしたコマンド ${outside.length} 件`,
+      `- 包んで動かしたコマンド ${sandboxed.length} 件、サンドボックスの外で動かしたコマンド ${outside.length} 件`,
     );
     for (const c of outside) {
       lines.push(

@@ -255,7 +255,7 @@ async function sandboxedFailure(
 /** サンドボックスの中で落ちたことの説明。ベースが壊れていると読まれないように、ほかの原因と直し方を添える */
 function formatSandboxedFailure(sandbox: NonNullable<BaseCheckRecord["sandbox"]>): string {
   const hosts = sandbox.deniedHosts.map((host) => `\`${host}\``).join("、");
-  return `サンドボックス（modes.sandbox が enforce）の中で動かしたので、ベースが壊れているのではなく、このコマンドがサンドボックスの中で動かないだけかもしれません（止めた接続先: ${hosts === "" ? "なし" : hosts}、止めた書き込み: ${sandbox.deniedWrites} 件）。足りない接続先と書き込みの場所は設定の sandbox.allow・sandbox.cacheEnv・sandbox.allowWrite に足し、中で動かない道具なら sandbox.outside に check を書いてください（外で動かした実行は人に回ります）`;
+  return `サンドボックス（modes.sandbox が enforce）の中で動かしたので、ベースが壊れているのではなく、このコマンドがサンドボックスの中で動かないだけかもしれません（止めた接続先: ${hosts === "" ? "なし" : hosts}、止めた書き込み: ${sandbox.deniedWrites} 件）。足りない接続先と書き込みの場所は設定の sandbox.allow・sandbox.cacheEnv・sandbox.allowWrite に足し、中で動かない道具なら sandbox.outside に check を書いてください（サンドボックスの外で動かした実行は人に回ります）`;
 }
 
 /** 人に回すときの見出し（run.json の reason と Issue のコメントの先頭） */

@@ -91,7 +91,7 @@ export type CommandResult = Candidate & {
    */
   readonly unverifiedPlatform?: string;
   /**
-   * observe のサンドボックスの中で 1 回動かした結果（#374）。判定（verdict）は外で動かした結果で決める。中で動かして
+   * observe のサンドボックスの中で 1 回動かした結果（#374）。判定（verdict）はサンドボックスの外で動かした結果で決める。中で動かして
    * いなければ書かない
    */
   readonly sandboxOutcome?: Outcome;
@@ -390,7 +390,7 @@ export function verdictLabel(verdict: Verdict): string {
  * check と E2E は、全部を 1 巡ずつ runs 回繰り返す（前の回の結果が後の回に響くものも見つけるため）。
  * 1 回目に「コマンドがない」になったものは繰り返さない。E2E の 1 回目の前後で、作ったファイルを証拠として拾う。
  *
- * observer があれば（#374）、setup は先に observe で動かし、落ちたときだけ外で動かし直す（外で先に動かすと、取ってきた
+ * observer があれば（#374）、setup は先に observe で動かし、落ちたときだけサンドボックスの外で動かし直す（外で先に動かすと、取ってきた
  * 依存のキャッシュで接続先が見えなくなる）。check と E2E は、外で全部通ったものだけを終わりに 1 回ずつ observe で動かす。
  */
 export async function runProject(
@@ -497,7 +497,7 @@ export async function runProject(
       }
     }
     for (const candidate of repeated) {
-      // スマホの OS ごとの E2E は、いつも外で動かす（エミュレーターとシミュレーターは中で動かない。#348）
+      // スマホの OS ごとの E2E は、いつもサンドボックスの外で動かす（エミュレーターとシミュレーターは中で動かない。#348）
       if (candidate.platform !== undefined) continue;
       if (verdictOf(state.get(candidate)?.outcomes ?? []) === "pass") await observe(candidate);
     }

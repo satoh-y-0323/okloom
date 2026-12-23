@@ -114,7 +114,7 @@ export function relaxedModeTargets(modes: VerificationModes): ModeTarget[] {
 /**
  * サンドボックスの外で動かせる段（設定の sandbox.outside。docs/decisions.md「#348」「#372」）。検証ゲートの setup・check・
  * e2e と、性能の比較（perf）・テストの品質の複雑さの道具（complexity）・ミューテーションの道具（mutation）。
- * 外で動かした段は「未確認（サンドボックスの外）」として記録する
+ * サンドボックスの外で動かした段は「未確認（サンドボックスの外）」として記録する
  */
 export const SANDBOX_OUTSIDE_STAGES = [
   "setup",

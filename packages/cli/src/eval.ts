@@ -245,7 +245,7 @@ export type EvalRunResult = {
 };
 
 /**
- * 採点をどこで動かしたかの短い説明。外で動かしたもの・効かなかったことを、点数を見る人に分かるようにする。
+ * 採点をどこで動かしたかの短い説明。サンドボックスの外で動かしたもの・効かなかったことを、点数を見る人に分かるようにする。
  * 記録がなければ null
  */
 export function gradingSandboxLabel(record: SandboxRecord | undefined): string | null {

@@ -875,14 +875,14 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
     mobilePlatforms = { verified: platforms.available, unverified: platforms.unverified };
   const mobileCommands = platformCommands(config, platforms.available);
   const e2eCommands = [...config.e2e.commands, ...mobileCommands];
-  /** コマンドを包む口。スマホの OS ごとの E2E は、エミュレーターとシミュレーターが中で動かないので外で動かす（#348） */
+  /** コマンドを包む口。スマホの OS ごとの E2E は、エミュレーターとシミュレーターが中で動かないのでサンドボックスの外で動かす（#348） */
   const sandboxFor = (stage: CommandStage, command: string, cwd: string) => {
     if (options.sandbox === undefined || options.sandbox === null) return null;
     if (stage === "e2e" && mobileCommands.includes(command)) {
       options.sandbox.outside(
         stage,
         command,
-        "スマホの OS ごとの E2E は、エミュレーターとシミュレーターが中で動かないので外で動かしました",
+        "スマホの OS ごとの E2E は、エミュレーターとシミュレーターが中で動かないのでサンドボックスの外で動かしました",
       );
       return null;
     }
