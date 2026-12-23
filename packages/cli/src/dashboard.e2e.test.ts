@@ -83,7 +83,7 @@ test("okloom dashboard：実行記録と置き場所から、チームのペー�
   const data = readFileSync(join(dir, "team.json"), "utf8");
   const d = JSON.parse(data) as TeamDashboard;
 
-  assert.equal(d.version, 1);
+  assert.equal(d.version, 2);
   assert.equal(d.waiting.complete, true, made.detail);
   assert.deepEqual(
     d.waiting.items.map((w) => [w.kind, w.labels]).sort(),

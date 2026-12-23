@@ -165,8 +165,8 @@ const ROLE_LABELS: Readonly<Record<string, string>> = {
 
 /** 原因・印・申告の id を人が読む名前にする */
 export function causeLabel(id: string): string {
-  const fixed = CAUSE_LABELS[id];
-  if (fixed !== undefined) return fixed;
+  // id は、集めた行（run-rows.ts）から来ることもある
+  if (Object.hasOwn(CAUSE_LABELS, id)) return CAUSE_LABELS[id] as string;
   const [head, ...rest] = id.split(".");
   const tail = rest.join(".");
   if (head === "environment") return `環境：claude が動けなかった（${tail}）`;

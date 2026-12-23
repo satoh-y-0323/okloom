@@ -24,6 +24,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import {
+  configPathInRepo,
   type DashboardSettings,
   dashboardRepositoryProblem,
   readResolvedConfigAtRef,
@@ -101,6 +102,43 @@ export function resolveDestination(
   };
 }
 
+/** 送り先を開くための、使い捨ての bare リポジトリ */
+type Store = {
+  readonly dir: string;
+  readonly git: UnattendedGit;
+  /** git の url.* を当てた後の、実際に読む・push する URL */
+  readonly fetchUrl: string;
+  readonly pushUrl: string;
+};
+
+/**
+ * 送り先をリモートに持つ新しい bare リポジトリで use を動かし、終わったら消す。clone の設定・hook・参照を使わず、
+ * 同時の実行とも混ざらない
+ */
+async function withStore<T>(
+  dashboardDir: string,
+  repository: string,
+  options: { readonly env: NodeJS.ProcessEnv; readonly gitTimeoutMs?: number | undefined },
+  use: (store: Store) => Promise<T>,
+): Promise<T> {
+  mkdirSync(dashboardDir, { recursive: true });
+  const dir = mkdtempSync(join(dashboardDir, "send-"));
+  try {
+    const git = unattendedGit(dir, {
+      env: { ...options.env, ...AUTHOR },
+      timeoutMs: options.gitTimeoutMs ?? GIT_TIMEOUT_MS,
+    });
+    await git.must(["init", "--quiet", "--bare", "--template=", dir]);
+    await git.must(["config", "core.hooksPath", join(dir, "no-hooks")]);
+    await git.must(["remote", "add", REMOTE, repository]);
+    const fetchUrl = (await git.must(["remote", "get-url", REMOTE])).trim();
+    const pushUrl = (await git.must(["remote", "get-url", "--push", REMOTE])).trim();
+    return await use({ dir, git, fetchUrl, pushUrl });
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+
 /** 人の承認。push 先の URL には認証情報が入りうるので、指紋だけを残す */
 type Approval = {
   readonly version: 1;
@@ -126,6 +164,10 @@ function readApproval(file: string): Approval | null {
     return null;
   }
 }
+
+const APPROVAL_FILE = "approved.json";
+const isApproved = (approval: Approval, repository: string, pushUrl: string): boolean =>
+  approval.repository === repository && approval.pushUrlSha256 === sha256(pushUrl);
 
 // ---- 公開の範囲 ----
 
@@ -240,20 +282,18 @@ export type SendResult =
       readonly ref: string;
     };
 
+const ENVIRONMENT_FILE = "environment-id";
 /** この clone の印。ホスト名などから作らない乱数で、送り先の参照の名前にする */
 function environmentId(dir: string): string {
-  const file = join(dir, "environment-id");
-  const read = (): string => {
-    const id = readFileSync(file, "utf8").trim();
-    if (!/^[0-9a-f]{16}$/.test(id)) throw new SendError(`${file} の形が違います`);
-    return id;
-  };
+  const file = join(dir, ENVIRONMENT_FILE);
   try {
     writeFileSync(file, `${randomBytes(8).toString("hex")}\n`, { flag: "wx" });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
   }
-  return read();
+  const id = readFileSync(file, "utf8").trim();
+  if (!/^[0-9a-f]{16}$/.test(id)) throw new SendError(`${file} の形が違います`);
+  return id;
 }
 
 const AUTHOR: NodeJS.ProcessEnv = {
@@ -275,26 +315,12 @@ export async function sendRows(input: SendInput): Promise<SendResult> {
 
   const runsDir = runsDirOf(repoRoot);
   const dir = join(runsDir, "..", "dashboard");
-  mkdirSync(dir, { recursive: true });
-  // 送るたびに新しい bare リポジトリを作る。clone の設定・hook・参照を使わず、同時の実行とも混ざらない
-  const store = mkdtempSync(join(dir, "send-"));
-  try {
-    const git = unattendedGit(store, {
-      env: { ...env, ...AUTHOR },
-      timeoutMs: input.gitTimeoutMs ?? GIT_TIMEOUT_MS,
-    });
-    await git.must(["init", "--quiet", "--bare", "--template=", store]);
-    await git.must(["config", "core.hooksPath", join(store, "no-hooks")]);
-    await git.must(["remote", "add", REMOTE, repository]);
-    const pushUrl = (await git.must(["remote", "get-url", "--push", REMOTE])).trim();
+  return await withStore(dir, repository, input, async ({ dir: store, git, pushUrl }) => {
     const shownUrl = withoutUserinfo(pushUrl);
 
-    const approvalFile = join(dir, "approved.json");
+    const approvalFile = join(dir, APPROVAL_FILE);
     const approval = readApproval(approvalFile);
-    const approved =
-      approval !== null &&
-      approval.repository === repository &&
-      approval.pushUrlSha256 === sha256(pushUrl);
+    const approved = approval !== null && isApproved(approval, repository, pushUrl);
     const trusted = destination.source === "project" && pushUrl === repository;
     if (!trusted && !approved && input.approve === undefined) {
       throw new SendError(
@@ -355,9 +381,7 @@ export async function sendRows(input: SendInput): Promise<SendResult> {
     if (signals.length > 0) return { kind: "stopped", signals };
     input.notice?.(shownUrl, rows.length);
     return { kind: await pushRows(git, ref, rows), ...done };
-  } finally {
-    rmSync(store, { recursive: true, force: true, maxRetries: 5 });
-  }
+  });
 }
 
 async function pushRows(
@@ -415,6 +439,79 @@ async function pushRows(
     refused = pushed.stderr;
   }
   throw new SendError(`送り先が ${ref} の更新を断りました: ${refused.slice(-600)}`);
+}
+
+// ---- 集めた行を読む（チームのページ） ----
+
+export type SentRows = {
+  /** clone（参照）ごとの行。この clone の分が最後 */
+  readonly clones: readonly { readonly own: boolean; readonly rows: readonly RunRow[] }[];
+  /** 読めずに除いた行の数（新しい版の Okloom が書いた・壊れている） */
+  readonly unreadableRows: number;
+  /** 行のファイルがない・読めない参照の数 */
+  readonly unreadableRefs: number;
+};
+
+/**
+ * 送り先に集まった、すべての clone の行を読む。送り先がなければ null。送り先は送るときと同じ決まりで信じ、承認して
+ * いない送り先からは読まない（作業役が送り先を変えて、作り物の行をページに出させない）。1 つの参照や行を読めなくても、
+ * 読めた分を返す
+ */
+export async function readSentRows(
+  input: Pick<SendInput, "repoRoot" | "settings" | "env" | "gitTimeoutMs">,
+): Promise<SentRows | null> {
+  const destination = resolveDestination(input.settings, input.repoRoot, input.env);
+  if (destination === null || destination === "off") return null;
+  const { repository, source } = destination;
+  const dir = join(runsDirOf(input.repoRoot), "..", "dashboard");
+  return await withStore(dir, repository, input, async ({ git, fetchUrl, pushUrl }) => {
+    const approval = readApproval(join(dir, APPROVAL_FILE));
+    const approved =
+      approval !== null &&
+      isApproved(approval, repository, pushUrl) &&
+      (fetchUrl === repository || fetchUrl === pushUrl);
+    if (!approved && !(source === "project" && fetchUrl === repository)) {
+      throw new SendError(
+        `行を集めるリポジトリ ${repository}（実際に読む先: ${withoutUserinfo(fetchUrl)}）を、まだ人が承認していません。${APPROVE_HINT}`,
+      );
+    }
+    // 参照のないリポジトリの浅い fetch は、エラーの文を出さずに失敗する。まだ誰も送っていないことと、失敗を分ける
+    if ((await git.must(["ls-remote", REMOTE, `${RECORDS_NAMESPACE}*`])) === "") {
+      return { clones: [], unreadableRows: 0, unreadableRefs: 0 };
+    }
+    await git.must([
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      "--depth=1",
+      "--no-write-fetch-head",
+      REMOTE,
+      `+${RECORDS_NAMESPACE}*:${RECORDS_NAMESPACE}*`,
+    ]);
+    let ownRef = "";
+    try {
+      ownRef = `${RECORDS_NAMESPACE}${readFileSync(join(dir, ENVIRONMENT_FILE), "utf8").trim()}`;
+    } catch {
+      // まだ一度も送っていない clone
+    }
+    const refs = (await git.must(["for-each-ref", "--format=%(refname)", RECORDS_NAMESPACE]))
+      .split("\n")
+      .filter(Boolean);
+    const clones: { own: boolean; rows: readonly RunRow[] }[] = [];
+    let unreadableRows = 0;
+    let unreadableRefs = 0;
+    for (const ref of refs.sort((a, b) => Number(a === ownRef) - Number(b === ownRef))) {
+      const blob = await git.run(["cat-file", "blob", `${ref}:${ROWS_FILE}`]);
+      if (blob.status !== 0) {
+        unreadableRefs += 1;
+        continue;
+      }
+      const decoded = decodeRows(blob.stdout);
+      clones.push({ own: ref === ownRef, rows: decoded.rows });
+      unreadableRows += decoded.problems.length;
+    }
+    return { clones, unreadableRows, unreadableRefs };
+  });
 }
 
 // ---- okloom run の終わり ----
@@ -535,20 +632,9 @@ export async function dashboardSendCommand(
   }
   if (insideAgent(env)) return fail("作業役と評価役の中では動かせません");
   try {
-    const info = inspectRepository(resolve(cwd, values.root ?? "."));
-    if (!info.ok) return fail(info.reason);
-    const remote = originRemote(info.top, { repo: undefined, env, git: runGit });
-    const base = remote.resolveBase(values.base);
-    if (!base.ok) return fail(remote.baseHint(base.reason));
-    const { config } = readResolvedConfigAtRef({
-      repoDir: info.top,
-      ref: remote.baseCommit(base.branch),
-      projectDir: info.rootInRepo,
-    });
+    const project = readProjectSettings(resolve(cwd, values.root ?? "."), values.base, env);
     const result = await sendRows({
-      repoRoot: info.top,
-      projectDir: info.rootInRepo,
-      settings: config.dashboard,
+      ...project,
       env,
       dryRun: values["dry-run"] === true,
       ...(values.approve === true
@@ -581,6 +667,36 @@ export async function dashboardSendCommand(
   } catch (error) {
     return fail(messageOf(error));
   }
+}
+
+/**
+ * プロジェクトの場所と、ベースのコミットの設定の dashboard を読む。optional なら、origin のない clone と、設定ファイルの
+ * ない場所を、送り先がないものとして扱う（チームのページは、設定がなくても作れる）
+ */
+export function readProjectSettings(
+  root: string,
+  baseBranch: string | undefined,
+  env: NodeJS.ProcessEnv,
+  optional = false,
+): Pick<SendInput, "repoRoot" | "projectDir" | "settings"> {
+  const info = inspectRepository(root);
+  if (!info.ok) throw new SendError(info.reason);
+  const without = { repoRoot: info.top, projectDir: info.rootInRepo, settings: null };
+  if (optional && gitConfig(info.top, "remote.origin.url", env) === null) return without;
+  const remote = originRemote(info.top, { repo: undefined, env, git: runGit });
+  const base = remote.resolveBase(baseBranch);
+  if (!base.ok) throw new SendError(remote.baseHint(base.reason));
+  const ref = remote.baseCommit(base.branch);
+  const file = configPathInRepo(info.rootInRepo);
+  if (optional && runGit(["ls-tree", "--full-tree", ref, "--", file], info.top) === "") {
+    return without;
+  }
+  const { config } = readResolvedConfigAtRef({
+    repoDir: info.top,
+    ref,
+    projectDir: info.rootInRepo,
+  });
+  return { repoRoot: info.top, projectDir: info.rootInRepo, settings: config.dashboard };
 }
 
 function runGit(args: readonly string[], cwd: string): string {

@@ -754,7 +754,7 @@ okloom dashboard
 okloom dashboard --since 2026-12-01 --out ./page
 ```
 
-Writes one HTML page for the team (`team.html`) and a JSON file with the same numbers (`team.json`). The default place is `okloom/dashboard/` under the git common directory. The page is in Japanese and opens in a browser straight from the file. It loads nothing from outside and sends nothing anywhere. It does not refresh by itself, so make it again before you look at it.
+Writes one HTML page for the team (`team.html`) and a JSON file with the same numbers (`team.json`). The default place is `okloom/dashboard/` under the git common directory. The page is in Japanese and opens in a browser straight from the file. It loads nothing from outside, and this command sends nothing anywhere. It does not refresh by itself, so make it again before you look at it.
 
 | Section | Content |
 |---|---|
@@ -774,7 +774,15 @@ To see how each section is counted, open "このページの読み方" (how to r
 
 The page contains login names and Issue titles, and everyone you give the file to can see them. Do not commit it to a public repository or put it in a public place. It contains no host names or local paths. The JSON does not contain titles either.
 
-Only the runs in this clone are included. Runs on other machines and PRs made by commands such as `okloom rules` are not. If GitHub or GitLab cannot be read, the page is made from what could be read and says that something may be missing.
+If you have set a repository to gather rows in (5.6), runs of the same repository sent there by other people and machines are included too. Otherwise the page covers only the runs in this clone.
+
+- When several people work on the same Issue, it is counted as one
+- Titles are not sent, so they are read on the spot with the permissions of the person making the page. An Issue that cannot be read is shown by number only. Issues and PRs are read one by one, so many of them take time
+- Runs still in progress on other machines and runs not sent yet are not included
+- Rows that cannot be read, such as ones written by a newer Okloom, are left out and their number is shown on the page. If the repository itself cannot be read, the page is made from this clone only and says so
+- The settings are read from the project directory. Add `--root <project directory>` when you run it from somewhere else
+
+PRs made by commands such as `okloom rules` are not included. If GitHub or GitLab cannot be read, the page is made from what could be read and says that something may be missing.
 
 ### 5.6 Gather run summaries in a private repository of the team
 
@@ -810,7 +818,9 @@ okloom dashboard send --approve
 
 For a self-hosted GitHub or GitLab, write `github` or `gitlab` in `dashboard.forge` to check with gh or glab. `--approve` is also needed when `url.*` (`insteadOf`) in your git config changes where git pushes.
 
-To stop sending from this clone, run:
+`okloom dashboard` (5.5) shows the gathered rows of everyone together. It does not read from a destination that has not been approved.
+
+To stop sending from this clone, run the following. The gathered rows are no longer read either, and the team page covers only the runs in this clone.
 
 ```sh
 git config okloom.dashboardRepository off

@@ -403,8 +403,9 @@ const ISSUE_RUN_STATUSES = RUN_STATUSES.filter(
 );
 type IssueRunStatus = (typeof ISSUE_RUN_STATUSES)[number];
 
-function outcomeOf(
-  run: RunRecord,
+/** 実行の結末と PR の経過から、Issue の結末を決める（Issue の最後の実行を渡す） */
+export function outcomeOf(
+  run: Pick<RunRecord, "runId" | "status" | "pullRequest"> & { readonly mergedByOkloom: boolean },
   pullRequests: ReadonlyMap<string, PullRequestTimeline>,
 ): IssueOutcome {
   switch (run.status) {
@@ -420,7 +421,7 @@ function outcomeOf(
     case "pr_created": {
       const pr = run.pullRequest === null ? undefined : pullRequests.get(run.pullRequest);
       if (pr === undefined) return "unknown";
-      if (pr.state === "MERGED") return mergedByOkloom(run) ? "auto_merged" : "human_merged";
+      if (pr.state === "MERGED") return run.mergedByOkloom ? "auto_merged" : "human_merged";
       return pr.state === "CLOSED" ? "rejected" : "escalated";
     }
     case "passed":
@@ -522,7 +523,7 @@ export function computeMetrics(input: MetricsInput): Metrics {
       issue: last.issue.number,
       title: last.issue.title,
       url: last.issue.url,
-      outcome: outcomeOf(last, input.pullRequests),
+      outcome: outcomeOf({ ...last, mergedByOkloom: mergedByOkloom(last) }, input.pullRequests),
       runs: issueRuns.length,
       attempts: issueRuns.reduce((sum, r) => sum + r.attempts.length, 0),
       costUsd: issueRuns.reduce((sum, r) => sum + totalCostUsd(r.attempts), 0),
@@ -958,7 +959,7 @@ export function readBaseCommits(
  * 起動しない）。読めない PR は理由を unreadable に知らせて、結果に入れない
  */
 export function readPullRequests(
-  runs: readonly RunRecord[],
+  runs: readonly Pick<RunRecord, "pullRequest" | "projectDir">[],
   cwd: string,
   repo: string | undefined,
   unreadable: (url: string, reason: string) => void,
@@ -967,7 +968,7 @@ export function readPullRequests(
   const failed = new Set<string>();
   let remote: Forge | null = null;
   const locals = new Map<string, LocalForge>();
-  const forgeOf = (run: RunRecord, url: string): Forge => {
+  const forgeOf = (run: Pick<RunRecord, "projectDir">, url: string): Forge => {
     if (!isLocalPullRequestUrl(url)) {
       remote ??= openForge({ cwd, repo });
       return remote;
