@@ -83,7 +83,11 @@ const CHECKS: Checks = {
   startedAt: time,
   finishedAt: time,
   durationMs: amount,
-  status: (value) => (RUN_STATUSES as readonly unknown[]).includes(value) && value !== "running",
+  // running は終わっていない実行、passed は採点の実行で、どちらも行にしない
+  status: (value) =>
+    (RUN_STATUSES as readonly unknown[]).includes(value) &&
+    value !== "running" &&
+    value !== "passed",
   attempts: count,
   firstAttemptPassed: isBoolean,
   mergedByOkloom: isBoolean,
@@ -110,7 +114,7 @@ export function rowProblem(value: unknown): string | null {
 }
 
 /** Issue の URL から、置き場所の種類とリポジトリを読む。お試しモードの file: などは null */
-function placeOfIssue(url: string): Pick<RunRow, "forge" | "repository"> | null {
+export function placeOfIssue(url: string): Pick<RunRow, "forge" | "repository"> | null {
   const match = /^(https?:\/\/[^?#]+?)(\/-)?\/(?:issues|work_items)\/\d+$/i.exec(url);
   const location = match === null ? null : parseRemoteUrl(match[1] ?? "");
   if (match === null || location === null) return null;

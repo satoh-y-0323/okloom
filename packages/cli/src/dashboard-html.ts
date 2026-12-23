@@ -88,8 +88,14 @@ function roughDuration(seconds: number): string {
 const link = (text: Part, url: string | null): Markup =>
   url === null ? html`${text}` : html`<a href="${url}" rel="noreferrer noopener">${text}</a>`;
 
+/** 題名を読めなければ、番号だけを出す */
 const title = (ref: ItemRef): Markup =>
-  link(html`<bdi>${ref.title}</bdi> <span class="no">${ref.name}</span>`, ref.url);
+  link(
+    ref.title === null
+      ? html`${ref.kind === "issue" ? "Issue" : "PR"} ${ref.name}`
+      : html`<bdi>${ref.title}</bdi> <span class="no">${ref.name}</span>`,
+    ref.url,
+  );
 
 type Tone = "done" | "soft" | "wait" | "bad" | "idle";
 /** 結末の色と短い名前。色だけで見分けさせず、必ず名前と一緒に出す */
@@ -252,6 +258,38 @@ function personCard(p: PersonSection, complete: boolean): Markup {
   }</article>`;
 }
 
+/** ほかの clone の記録を合わせられなかったことと、除いた行。読み飛ばされないように、結果より上に出す */
+function sourceWarnings({ sources: s }: TeamDashboard): Markup {
+  const unreadable = [
+    ...(s.unreadableRows > 0 ? [`読めない行が ${s.unreadableRows} 行`] : []),
+    ...(s.unreadableRefs > 0 ? [`記録を読めない clone が ${s.unreadableRefs} 個`] : []),
+  ];
+  if (s.collected === "failed") {
+    return html`<p class="warn">ほかの人の記録を読めなかったので、このマシンの記録だけで作りました。理由は、ページを作ったときの端末に出ています。</p>`;
+  }
+  return unreadable.length === 0
+    ? NONE
+    : html`<p class="warn">集めた記録に、${unreadable.join("、")}あります。その分を除いて作りました。新しい版の Okloom が書いた行は、この Okloom を新しくすると読めます。</p>`;
+}
+
+const sourceName = ({ sources: s }: TeamDashboard): string =>
+  s.collected === "read"
+    ? s.otherClones === 0
+      ? "このマシンの記録だけ（ほかの記録はまだ届いていません）"
+      : `このマシンと、ほかの ${s.otherClones} か所の記録`
+    : "このマシンの記録だけ";
+
+function sourceGuide({ sources: s }: TeamDashboard): string {
+  if (s.collected !== "read") {
+    return "この clone の実行記録だけで作り、ほかの clone やマシンの実行は入っていません。";
+  }
+  const other =
+    s.otherRepositoryRows === 0
+      ? ""
+      : `ほかのリポジトリの実行 ${s.otherRepositoryRows} 件は入れていません。`;
+  return `この clone の実行記録と、チームのリポジトリに送られた、同じリポジトリの実行を合わせています。ほかの人の実行中のものと、まだ送られていないものは入っていません。${other}`;
+}
+
 function peopleSection(d: TeamDashboard): Markup {
   return html`<section class="people"><h2>起動した人ごとの手がかり</h2>
 <p class="lead">困っている人を助けるための欄です。人の評価には使わないでください。件数は参考値で、Issue の難しさや担当で変わります。</p>${
@@ -268,7 +306,7 @@ function guide(d: TeamDashboard): Markup {
   const since = d.period.since === null ? "はじめ" : zonedTime(d.period.since);
   const period = `${since} 〜 ${zonedTime(d.period.until ?? d.generatedAt)}`;
   return html`<details class="card"><summary>このページの読み方</summary><dl>
-<div><dt>数える実行</dt><dd>${period}の間に始めたもの。この clone の実行記録だけで作り、ほかの clone やマシンの実行は入っていません。ページは自動では新しくなりません。</dd></div>
+<div><dt>数える実行</dt><dd>${period}の間に始めたもの。${sourceGuide(d)}ページは自動では新しくなりません。</dd></div>
 <div><dt>いま人を待っているもの</dt><dd>期間に関係なく、ページを作ったときの状態です。長く待っているものから並べています。okloom rules などのコマンドが作った PR は入りません。</dd></div>
 <div><dt>詰まっている Issue</dt><dd>開いている Issue のうち、最後の ${STUCK_RUNS} 回以上の実行が続けて、人に回った・環境のせいで戻った・失敗したものです。期間に関係なく数えます。</dd></div>
 <div><dt>結末</dt><dd>Issue ごとに、期間の中の最後の実行で決めます。「人に回した」は判断待ちを含みます。</dd></div>
@@ -343,10 +381,10 @@ export function formatTeamPage(d: TeamDashboard): string {
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><meta name="referrer" content="no-referrer">
 <title>Okloom チームのページ</title><style>${new Markup(STYLE)}</style></head><body><main>
 <header class="top"><div><p class="brand">Okloom</p><h1>チームのページ</h1></div>
-<div class="asof"><b>${longTime(d.generatedAt)} 時点</b><p class="sub">${days}・このマシンの記録だけ${
+<div class="asof"><b>${longTime(d.generatedAt)} 時点</b><p class="sub">${days}・${sourceName(d)}${
     d.skippedRuns === 0 ? "" : `（読めない記録 ${d.skippedRuns} 件を除く）`
   }</p></div></header>
-${summaryCard(d)}
+${[sourceWarnings(d), summaryCard(d)]}
 <div class="pair">${[waitingCard(d), stuckCard(d)]}</div>
 ${[issuesCard(d), peopleSection(d), guide(d)]}
 </main></body></html>
