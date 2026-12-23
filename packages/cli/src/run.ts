@@ -297,6 +297,7 @@ import {
   vulnerabilityRecordOf,
   vulnerabilitySections,
 } from "./vulnerability.ts";
+import { guardWorktree, WorktreeChangedError, worktreeGit } from "./worktree-guard.ts";
 
 /** 作業役のエージェント定義（プラグイン okloom の agents/worker.md） */
 export const WORKER_AGENT = "okloom:worker";
@@ -414,7 +415,11 @@ function reportSweep(
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = spawnSync("git", worktreeGit(args, cwd), {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+  });
   if (result.error !== undefined) {
     throw new RunError(`git を起動できません: ${result.error.message}`);
   }
@@ -1380,6 +1385,7 @@ async function runIssue(
     mkdirSync(runDir, { recursive: true });
     mkdirSync(join(stateDir, "worktrees"), { recursive: true });
     git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
+    guardWorktree(worktree);
   } catch (error) {
     forge.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
     throw error;
@@ -1872,6 +1878,10 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
   const sandbox = await openLoopSandbox(context);
   try {
     return await runAttempts(context, cleanups, sandbox);
+  } catch (error) {
+    // 作業役の動いた worktree の設定が変わっていたら、git を動かさずに人に回す
+    if (!(error instanceof WorktreeChangedError)) throw error;
+    return context.outlet.handOff(error.message);
   } finally {
     for (const cleanup of cleanups) cleanup();
     await sandbox.close();
@@ -1995,6 +2005,7 @@ async function runAttempts(
     if (perfBase !== null) return perfBase;
     const baseWorktree = `${worktree}-${PERF_BASE_DIR}`;
     git(["worktree", "add", "--quiet", "--detach", baseWorktree, baseCommit], worktree);
+    guardWorktree(baseWorktree);
     cleanups.push(() => {
       try {
         git(["worktree", "remove", "--force", baseWorktree], worktree);

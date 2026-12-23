@@ -55,6 +55,7 @@ import {
 import type { CommandWrapper } from "./sandbox.ts";
 import type { LinkTest } from "./test-links.ts";
 import type { Trace } from "./trace.ts";
+import { worktreeGit } from "./worktree-guard.ts";
 
 /** 評価役のエージェント定義（plugin/agents/evaluator.md） */
 export const EVALUATOR_AGENT = "okloom:evaluator";
@@ -1034,7 +1035,7 @@ ${fence(input.diff, "diff")}
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", ["-c", "core.quotepath=false", ...args], {
+  const result = spawnSync("git", worktreeGit(["-c", "core.quotepath=false", ...args], cwd), {
     cwd,
     encoding: "utf8",
     windowsHide: true,

@@ -23,6 +23,7 @@ import {
   READINESS_FILE,
   readReadinessFile,
 } from "./readiness.ts";
+import { worktreeGit } from "./worktree-guard.ts";
 
 /** 整形のコマンドを動かした結果 */
 export type FormatterRun = {
@@ -85,7 +86,7 @@ export function formatterCommands(repoRoot: string, projectDir: string): Formatt
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", ["-c", "core.quotepath=off", ...args], {
+  const result = spawnSync("git", worktreeGit(["-c", "core.quotepath=off", ...args], cwd), {
     cwd,
     encoding: "utf8",
     windowsHide: true,

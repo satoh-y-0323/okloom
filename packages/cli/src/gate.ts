@@ -97,6 +97,7 @@ import {
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import type { CommandWrapper, SandboxSession } from "./sandbox.ts";
+import { assertWorktreeUnchanged, guardWorktree, worktreeGit } from "./worktree-guard.ts";
 
 /** コマンドを動かす段 */
 export type CommandStage = "setup" | "check" | "e2e";
@@ -432,7 +433,7 @@ type GitResult =
   | { readonly ok: false; readonly error: string };
 
 function git(args: readonly string[], cwd: string): GitResult {
-  const result = spawnSync("git", ["-c", "core.quotepath=false", ...args], {
+  const result = spawnSync("git", worktreeGit(["-c", "core.quotepath=false", ...args], cwd), {
     cwd,
     encoding: "utf8",
     windowsHide: true,
@@ -737,6 +738,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
   const worktreeDir = resolve(options.worktreeDir);
   const outDir = resolve(options.outDir);
   prepareOutDir(outDir, worktreeDir);
+  assertWorktreeUnchanged(worktreeDir);
   const projectAbs = resolve(worktreeDir, options.projectDir);
   const env = options.env ?? process.env;
   const outputEncoding =
@@ -1161,6 +1163,7 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
       `ベースのコミットの一時的な worktree を作れません: ${added.error}`,
     );
   }
+  guardWorktree(baseDir);
   const baseCommands: CommandRun[] = [];
   let baseFailure: GateFailure | null = null;
   try {

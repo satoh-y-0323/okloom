@@ -68,6 +68,7 @@ import {
   summarizeTestLinks,
   type TestLinksResult,
 } from "./test-links.ts";
+import { worktreeGit } from "./worktree-guard.ts";
 
 /** 出力先に書く結果のファイル名 */
 export const TEST_QUALITY_RESULT_FILE = "test-quality.json";
@@ -406,7 +407,7 @@ type GitOut =
   | { readonly ok: false; readonly error: string };
 
 function git(args: readonly string[], cwd: string): GitOut {
-  const result = spawnSync("git", args, {
+  const result = spawnSync("git", worktreeGit(args, cwd), {
     cwd,
     encoding: "utf8",
     maxBuffer: 256 * 1024 * 1024,

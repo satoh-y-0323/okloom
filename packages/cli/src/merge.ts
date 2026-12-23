@@ -71,6 +71,7 @@ import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
 import { type SandboxSession, sandboxOutsideItems, sandboxUnverifiedItems } from "./sandbox.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
 import { checkVulnerabilityUpdateAt, type VulnerabilityRecord } from "./vulnerability.ts";
+import { worktreeGit } from "./worktree-guard.ts";
 
 const REMOTE = "origin";
 /** マージの順番の印。git の共通ディレクトリの下の okloom/ に置く */
@@ -323,7 +324,11 @@ class MergeError extends Error {
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = spawnSync("git", worktreeGit(args, cwd), {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+  });
   if (result.error !== undefined) {
     throw new MergeError(`git を起動できません: ${result.error.message}`);
   }
@@ -347,10 +352,14 @@ export function clipError(message: string): string {
 }
 
 function isAncestor(ancestor: string, commit: string, cwd: string): boolean {
-  const result = spawnSync("git", ["merge-base", "--is-ancestor", ancestor, commit], {
-    cwd,
-    windowsHide: true,
-  });
+  const result = spawnSync(
+    "git",
+    worktreeGit(["merge-base", "--is-ancestor", ancestor, commit], cwd),
+    {
+      cwd,
+      windowsHide: true,
+    },
+  );
   if (result.status === 0) return true;
   if (result.status === 1) return false;
   throw new MergeError(`git merge-base --is-ancestor ${ancestor} ${commit} が失敗しました`);
@@ -703,23 +712,33 @@ async function mergeRounds(
         git(["checkout", "--quiet", "--detach", prCommit], worktree);
         const merged = spawnSync(
           "git",
-          [
-            "merge",
-            "--no-ff",
-            "--no-edit",
-            "-m",
-            `Merge ${options.baseBranch} into ${options.branch}`,
-            base,
-          ],
+          worktreeGit(
+            [
+              "merge",
+              "--no-ff",
+              "--no-edit",
+              "-m",
+              `Merge ${options.baseBranch} into ${options.branch}`,
+              base,
+            ],
+            worktree,
+          ),
           { cwd: worktree, encoding: "utf8", windowsHide: true },
         );
         if (merged.status !== 0) {
-          const conflicted = spawnSync("git", ["diff", "--name-only", "--diff-filter=U"], {
+          const conflicted = spawnSync(
+            "git",
+            worktreeGit(["diff", "--name-only", "--diff-filter=U"], worktree),
+            {
+              cwd: worktree,
+              encoding: "utf8",
+              windowsHide: true,
+            },
+          ).stdout.trim();
+          spawnSync("git", worktreeGit(["merge", "--abort"], worktree), {
             cwd: worktree,
-            encoding: "utf8",
             windowsHide: true,
-          }).stdout.trim();
-          spawnSync("git", ["merge", "--abort"], { cwd: worktree, windowsHide: true });
+          });
           fail("conflict", base, null);
           const files = conflicted === "" ? [] : conflicted.split("\n");
           return handOff(

@@ -83,6 +83,7 @@ import { readStackFile, STACK_FILE, type StackFile } from "./stack.ts";
 import { repoViewOf } from "./stack-detect.ts";
 import { withoutStagingAliases } from "./staging.ts";
 import { chooseStrategy } from "./strategy.ts";
+import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
 
 const REMOTE = "origin";
 
@@ -104,7 +105,11 @@ export type ScaffoldOptions = {
 };
 
 function git(args: readonly string[], cwd: string): { ok: boolean; out: string; err: string } {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = spawnSync("git", worktreeGit(args, cwd), {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+  });
   return {
     ok: result.error === undefined && result.status === 0,
     out: (result.stdout ?? "").trim(),
@@ -496,6 +501,7 @@ export async function scaffoldCommand(options: ScaffoldOptions, output: Output):
     output.stderr(`okloom init: worktree を作れません: ${added.err}\n`);
     return 1;
   }
+  guardWorktree(worktree);
   output.stdout(
     `ベースのブランチ: ${REMOTE}/${base}（${resolved.source}。${baseCommit.slice(0, 12)}）\nworktree: ${worktree}\nブランチ: ${branch}\n`,
   );

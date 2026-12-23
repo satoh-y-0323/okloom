@@ -109,6 +109,7 @@ import {
   readPermissions,
   untrustedIssueComment,
 } from "./trust.ts";
+import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
 
 export const POC_HELP = `使い方: okloom poc [オプション]
 
@@ -230,7 +231,11 @@ function messageOf(error: unknown): string {
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = spawnSync("git", worktreeGit(args, cwd), {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+  });
   if (result.error !== undefined)
     throw new RunError(`git を起動できません: ${result.error.message}`);
   if (result.status !== 0) {
@@ -588,6 +593,7 @@ async function buildPrototype(
   mkdirSync(runDir, { recursive: true });
   mkdirSync(dirname(worktree), { recursive: true });
   git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
+  guardWorktree(worktree);
   const sections = pocSections(issue, poc, option, source);
   const single = chooseStrategy({
     config,

@@ -35,6 +35,7 @@ import {
   qualityToolsFor,
   type StackPack,
 } from "./stack-pack.ts";
+import { worktreeGit } from "./worktree-guard.ts";
 
 export const MUTATION_STATUSES = [
   "measured",
@@ -466,7 +467,7 @@ type GitOut =
   | { readonly ok: false; readonly error: string };
 
 function git(args: readonly string[], cwd: string): GitOut {
-  const result = spawnSync("git", args, {
+  const result = spawnSync("git", worktreeGit(args, cwd), {
     cwd,
     encoding: "utf8",
     maxBuffer: 256 * 1024 * 1024,

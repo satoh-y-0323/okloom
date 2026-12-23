@@ -24,6 +24,7 @@ import {
   stagingCredentials,
   withoutStagingAliases,
 } from "./staging.ts";
+import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
 
 /** 片付けのやり直しに使う一時的な worktree の、実行の worktree からの名前の後ろ */
 export const STAGING_CLEANUP_WORKTREE_SUFFIX = "-staging-cleanup";
@@ -34,7 +35,11 @@ export function hasPendingStagingCleanup(run: RunRecord): boolean {
 }
 
 function git(args: readonly string[], cwd: string): { ok: boolean; out: string } {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = spawnSync("git", worktreeGit(args, cwd), {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+  });
   if (result.error !== undefined) {
     return { ok: false, out: `git を起動できません: ${result.error.message}` };
   }
@@ -110,6 +115,7 @@ export async function retryRunStagingCleanup(options: {
       message: `段を動かしたコミット（${staging.headCommit}）の worktree を作れません: ${added.out}`,
     };
   }
+  guardWorktree(tmp);
   try {
     const workDir = join(tmp, run.projectDir);
     const childEnv = withoutStagingAliases(runnerEnv);

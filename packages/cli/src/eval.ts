@@ -125,6 +125,7 @@ import {
   type InspectionTally,
   tallyInspections,
 } from "./trace-inspection.ts";
+import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
 
 /** result.json の版。形を変えたら上げ、decisions.md に書く（3：ハーネスを、動いている CLI の場所から記録する。M4 #119） */
 export const EVAL_RESULT_VERSION = 3;
@@ -744,7 +745,11 @@ export function placeCheckFiles(
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = spawnSync("git", worktreeGit(args, cwd), {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+  });
   if (result.error !== undefined)
     throw new EvalCommandError(`git を起動できません: ${result.error.message}`);
   if (result.status !== 0) {
@@ -1490,6 +1495,7 @@ async function runCase(
   try {
     mkdirSync(join(context.stateDir, "worktrees"), { recursive: true });
     git(["worktree", "add", "--quiet", "-b", branch, worktree, evalCase.base], repoRoot);
+    guardWorktree(worktree);
   } catch (error) {
     return aborted(`worktree を作れません: ${messageOf(error)}`);
   }
@@ -1750,7 +1756,7 @@ async function runCase(
 
 /** git の出力をそのまま（trim せずに）返す */
 function gitRaw(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", args, {
+  const result = spawnSync("git", worktreeGit(args, cwd), {
     cwd,
     encoding: "utf8",
     windowsHide: true,
