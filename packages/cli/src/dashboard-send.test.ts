@@ -23,13 +23,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { DashboardSettings } from "./config.ts";
 import {
   EVALS_FILE,
+  EVALS_NAMESPACE,
   ROWS_FILE,
   readSentRows,
   type SendInput,
   sendRows,
   visibilityOf,
 } from "./dashboard-send.ts";
-import { decodeEvalRows } from "./eval-rows.ts";
+import { decodeEvalRows, type EvalRow, encodeEvalRows } from "./eval-rows.ts";
 import { type RunRecord, writeRunRecord } from "./records.ts";
 import { decodeRows } from "./run-rows.ts";
 import { TRIAL_FAILURE_CASES } from "./testing/failure-cases.ts";
@@ -84,6 +85,7 @@ const settingsOf = (repository: string, confirmed = true): DashboardSettings => 
   repository,
   forge: null,
   confirmedPrivate: confirmed ? repository : null,
+  department: null,
 });
 const send = (repoRoot: string, change: Partial<SendInput> = {}) =>
   sendRows({ repoRoot, projectDir: "app", settings: null, env, ...change });
@@ -492,7 +494,13 @@ test("ssh の問い合わせを止め、表示から認証情報を除く", () =
 });
 
 /** 送り先の参照に、行のファイル（か、ほかの名前のファイル）を置く */
-function putRef(dir: string, name: string, file: string, text: string): void {
+function putRef(
+  dir: string,
+  name: string,
+  file: string,
+  text: string,
+  namespace = "refs/okloom/records/",
+): void {
   const run = (args: string[], input?: string): string => {
     const result = spawnSync("git", args, {
       cwd: dir,
@@ -511,7 +519,7 @@ function putRef(dir: string, name: string, file: string, text: string): void {
   };
   const blob = run(["hash-object", "-w", "--stdin"], text);
   const tree = run(["mktree"], `100644 blob ${blob}\t${file}\n`);
-  run(["update-ref", `refs/okloom/records/${name}`, run(["commit-tree", tree, "-m", "x"])]);
+  run(["update-ref", `${namespace}${name}`, run(["commit-tree", tree, "-m", "x"])]);
 }
 
 test("集めた行を全員分読む。読めない行と参照があっても、ほかは読めて、除いた数がわかる", async () => {
@@ -520,6 +528,7 @@ test("集めた行を全員分読む。読めない行と参照があっても�
   const [a, b] = [clone(), clone()];
   assert.deepEqual(await readSentRows({ repoRoot: a, settings, env }), {
     clones: [],
+    evals: [],
     unreadableRows: 0,
     unreadableRefs: 0,
   });
@@ -533,6 +542,21 @@ test("集めた行を全員分読む。読めない行と参照があっても�
   const c1 = JSON.stringify({ ...JSON.parse(good), runId: "c1" });
   putRef(to.dir, "c".repeat(16), ROWS_FILE, `${future}\n${c1}\nnot json\n${passed}\n`);
   putRef(to.dir, "d".repeat(16), "other.txt", "x");
+  const score: EvalRow = {
+    v: 1,
+    evalId: "e1",
+    repository: "github.com/acme/api",
+    okloomVersion: "0.3.0",
+    harnessCommit: "a".repeat(40),
+    dirty: false,
+    caseSet: "b".repeat(64),
+    finishedAt: "2026-12-20T00:00:00Z",
+    cases: 1,
+    runs: 1,
+    matched: 1,
+    costUsd: 1,
+  };
+  putRef(to.dir, "a".repeat(16), EVALS_FILE, encodeEvalRows([score]), EVALS_NAMESPACE);
 
   const before = refsOf(a);
   const read = await readSentRows({ repoRoot: a, settings, env });
@@ -545,6 +569,7 @@ test("集めた行を全員分読む。読めない行と参照があっても�
   ]);
   assert.equal(read?.unreadableRows, 3);
   assert.equal(read?.unreadableRefs, 1);
+  assert.deepEqual(read?.evals, [score]);
   assert.deepEqual(refsOf(a), before, "clone の参照は増えない");
 });
 

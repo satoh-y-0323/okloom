@@ -59,7 +59,7 @@ export const EVALS_NAMESPACE = "refs/okloom/evals/";
 export const EVALS_FILE = "evals.jsonl";
 /** 手元の git の設定の送り先。`off` なら送らない */
 export const REPOSITORY_CONFIG_KEY = "okloom.dashboardRepository";
-const REMOTE = "records";
+export const REMOTE = "records";
 const CURRENT_REF = "refs/okloom/current";
 /** 同時に送った相手に断られたときに読み直す回数の上限 */
 const MAX_TRIES = 5;
@@ -110,7 +110,7 @@ export function resolveDestination(
 }
 
 /** 送り先を開くための、使い捨ての bare リポジトリ */
-type Store = {
+export type Store = {
   readonly dir: string;
   readonly git: UnattendedGit;
   /** git の url.* を当てた後の、実際に読む・push する URL */
@@ -122,7 +122,7 @@ type Store = {
  * 送り先をリモートに持つ新しい bare リポジトリで use を動かし、終わったら消す。clone の設定・hook・参照を使わず、
  * 同時の実行とも混ざらない
  */
-async function withStore<T>(
+export async function withStore<T>(
   dashboardDir: string,
   repository: string,
   options: { readonly env: NodeJS.ProcessEnv; readonly gitTimeoutMs?: number | undefined },
@@ -155,7 +155,7 @@ type Approval = {
   readonly approvedAt: string;
 };
 
-const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
+export const sha256 = (text: string): string => createHash("sha256").update(text).digest("hex");
 
 function readApproval(file: string): Approval | null {
   try {
@@ -483,6 +483,8 @@ export async function replaceFile(
 export type SentRows = {
   /** clone（参照）ごとの行。この clone の分が最後 */
   readonly clones: readonly { readonly own: boolean; readonly rows: readonly RunRow[] }[];
+  /** すべての clone の採点の行 */
+  readonly evals: readonly EvalRow[];
   /** 読めずに除いた行の数（新しい版の Okloom が書いた・壊れている） */
   readonly unreadableRows: number;
   /** 行のファイルがない・読めない参照の数 */
@@ -513,27 +515,16 @@ export async function readSentRows(
       );
     }
     // 参照のないリポジトリの浅い fetch は、エラーの文を出さずに失敗する。まだ誰も送っていないことと、失敗を分ける
-    if ((await git.must(["ls-remote", REMOTE, `${RECORDS_NAMESPACE}*`])) === "") {
-      return { clones: [], unreadableRows: 0, unreadableRefs: 0 };
+    if (!(await fetchNamespaces(git, [RECORDS_NAMESPACE, EVALS_NAMESPACE]))) {
+      return { clones: [], evals: [], unreadableRows: 0, unreadableRefs: 0 };
     }
-    await git.must([
-      "fetch",
-      "--quiet",
-      "--no-tags",
-      "--depth=1",
-      "--no-write-fetch-head",
-      REMOTE,
-      `+${RECORDS_NAMESPACE}*:${RECORDS_NAMESPACE}*`,
-    ]);
     let ownRef = "";
     try {
       ownRef = `${RECORDS_NAMESPACE}${readFileSync(join(dir, ENVIRONMENT_FILE), "utf8").trim()}`;
     } catch {
       // まだ一度も送っていない clone
     }
-    const refs = (await git.must(["for-each-ref", "--format=%(refname)", RECORDS_NAMESPACE]))
-      .split("\n")
-      .filter(Boolean);
+    const refs = await refsIn(git, RECORDS_NAMESPACE);
     const clones: { own: boolean; rows: readonly RunRow[] }[] = [];
     let unreadableRows = 0;
     let unreadableRefs = 0;
@@ -547,17 +538,50 @@ export async function readSentRows(
       clones.push({ own: ref === ownRef, rows: decoded.rows });
       unreadableRows += decoded.problems.length;
     }
-    return { clones, unreadableRows, unreadableRefs };
+    const evals: EvalRow[] = [];
+    for (const ref of await refsIn(git, EVALS_NAMESPACE)) {
+      const blob = await git.run(["cat-file", "blob", `${ref}:${EVALS_FILE}`]);
+      if (blob.status !== 0) {
+        unreadableRefs += 1;
+        continue;
+      }
+      const decoded = decodeEvalRows(blob.stdout);
+      evals.push(...decoded.rows);
+      unreadableRows += decoded.problems.length;
+    }
+    return { clones, evals, unreadableRows, unreadableRefs };
   });
 }
 
+/** 送り先の名前空間の参照をすべて取ってくる。1 つもなければ false */
+export async function fetchNamespaces(
+  git: UnattendedGit,
+  namespaces: readonly string[],
+): Promise<boolean> {
+  const patterns = namespaces.map((namespace) => `${namespace}*`);
+  if ((await git.must(["ls-remote", REMOTE, ...patterns])) === "") return false;
+  await git.must([
+    "fetch",
+    "--quiet",
+    "--no-tags",
+    "--depth=1",
+    "--no-write-fetch-head",
+    REMOTE,
+    ...patterns.map((pattern) => `+${pattern}:${pattern}`),
+  ]);
+  return true;
+}
+
+export const refsIn = async (git: UnattendedGit, namespace: string): Promise<string[]> =>
+  (await git.must(["for-each-ref", "--format=%(refname)", namespace])).split("\n").filter(Boolean);
+
 // ---- okloom run の終わり ----
 
-const messageOf = (error: unknown): string =>
+export const messageOf = (error: unknown): string =>
   withoutUserinfo(error instanceof Error ? error.message : String(error));
 
 /** 作業役・評価役の中か。中から送ったり承認したりさせない */
-const insideAgent = (env: NodeJS.ProcessEnv): boolean =>
+export const insideAgent = (env: NodeJS.ProcessEnv): boolean =>
   Boolean(env.OKLOOM_RUN_ID) || Boolean(env.OKLOOM_EVALUATOR_RUN_ID);
 
 function warnSkipped(result: SendResult, output: Output): void {
