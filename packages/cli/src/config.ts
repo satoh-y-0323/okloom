@@ -124,7 +124,7 @@ export function relaxedModeTargets(modes: VerificationModes): ModeTarget[] {
 /**
  * サンドボックスの外で動かせる段（設定の sandbox.outside。docs/decisions.md「#348」「#372」）。検証ゲートの setup・check・
  * e2e と、性能の比較（perf）・テストの品質の複雑さの道具（complexity）・ミューテーションの道具（mutation）。
- * 外で動かした段は「未確認（サンドボックスの外）」として記録する
+ * サンドボックスの外で動かした段は「未確認（サンドボックスの外）」として記録する
  */
 export const SANDBOX_OUTSIDE_STAGES = [
   "setup",
@@ -149,6 +149,11 @@ export type SandboxSettings = {
   readonly deny: readonly string[];
   /** worktree・一時ディレクトリのほかに書き込みを許すパス（`~` は家のディレクトリ） */
   readonly allowWrite: readonly string[];
+  /**
+   * 依存のキャッシュの置き場所を決める環境変数の名前。スタックパックにない道具のもの。中で動かすときに、利用者の家ではなく
+   * 実行ごとの場所を入れる（docs/decisions.md「#407」。処理は packages/cli/src/sandbox-cache.ts）
+   */
+  readonly cacheEnv: readonly string[];
   /** サンドボックスの外で動かす段（中で動かない道具を使う段） */
   readonly outside: readonly SandboxOutsideStage[];
 };
@@ -157,6 +162,7 @@ export const DEFAULT_SANDBOX: SandboxSettings = {
   allow: [],
   deny: [],
   allowWrite: [],
+  cacheEnv: [],
   outside: [],
 };
 
@@ -832,7 +838,7 @@ const DASHBOARD_KEYS = [...DESTINATION_KEYS, "department"];
 
 const PRUNE_KEYS = ["repeat", "maxCostUsd", "maxCandidates", "candidates"];
 
-const SANDBOX_KEYS = ["allow", "deny", "allowWrite", "outside"];
+const SANDBOX_KEYS = ["allow", "deny", "allowWrite", "cacheEnv", "outside"];
 
 const POC_KEYS = ["adrDir"];
 const TEST_QUALITY_KEYS = [
@@ -1338,6 +1344,59 @@ export function sandboxHostProblem(entry: string): string | undefined {
   return undefined;
 }
 
+/**
+ * sandbox.cacheEnv に書けない環境変数。キャッシュの置き場所ではなく、起動するプログラム・読み込むコード・通信・家と設定の
+ * 置き場所・ほかの道具と Okloom の動きを決めるもの（大文字にして比べる）
+ */
+const NOT_CACHE_ENV_NAMES: readonly string[] = [
+  "PATH",
+  "PATHEXT",
+  "HOME",
+  "USERPROFILE",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "COMSPEC",
+  "ENV",
+  "PWD",
+  "IFS",
+  "CI",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "XDG_CONFIG_HOME",
+  "XDG_CONFIG_DIRS",
+  "XDG_DATA_DIRS",
+  "XDG_RUNTIME_DIR",
+  "PYTHONPATH",
+  "PYTHONHOME",
+  "PYTHONSTARTUP",
+  "PERL5LIB",
+  "PERL5OPT",
+  "RUBYLIB",
+  "RUBYOPT",
+  "CLASSPATH",
+  "JAVA_TOOL_OPTIONS",
+  "_JAVA_OPTIONS",
+  "EDITOR",
+  "VISUAL",
+  "PAGER",
+];
+const NOT_CACHE_ENV_PATTERN =
+  /^(OKLOOM|CLAUDE|ANTHROPIC|GIT|GH|GITHUB|GITLAB|GLAB|SSH|GPG|GNUPG|LD|DYLD|BASH|ZSH|ZDOTDIR|LC|LANG|NODE|PYTHON|DOCKER|KUBE|AWS|AZURE|ARM|GOOGLE|GCLOUD|CLOUDSDK|CLOUDFLARE|CF|SSL|CURL)(_|$)|KUBECONFIG|PROXY$|USERCONFIG|GLOBALCONFIG|TOKEN|SECRET|PASSW|CREDENTIAL|AUTH|PRIVATE|(^|_)KEYS?(_|$)/;
+
+/** sandbox.cacheEnv に書けない理由。書けるなら undefined */
+export function cacheEnvProblem(name: string): string | undefined {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return "環境変数の名前ではありません";
+  const upper = name.toUpperCase();
+  if (NOT_CACHE_ENV_NAMES.includes(upper) || NOT_CACHE_ENV_PATTERN.test(upper)) {
+    return "認証情報・hook・通信・起動するプログラムなど、キャッシュの置き場所ではないものに関わる環境変数は書けません";
+  }
+  return undefined;
+}
+
 /** `sandbox`（作業役のサンドボックス。docs/decisions.md「#348」）を読む */
 function sandboxOf(value: unknown, problems: string[]): SandboxSettings {
   if (value === undefined) return DEFAULT_SANDBOX;
@@ -1363,6 +1422,14 @@ function sandboxOf(value: unknown, problems: string[]): SandboxSettings {
     required: false,
     nonEmpty: false,
   });
+  const cacheEnv = stringList(value.cacheEnv, "sandbox.cacheEnv", problems, {
+    required: false,
+    nonEmpty: false,
+  });
+  cacheEnv.forEach((name, index) => {
+    const problem = cacheEnvProblem(name);
+    if (problem !== undefined) problems.push(`sandbox.cacheEnv[${index}]: ${name}: ${problem}`);
+  });
   const outside = stringList(value.outside, "sandbox.outside", problems, {
     required: false,
     nonEmpty: false,
@@ -1378,6 +1445,7 @@ function sandboxOf(value: unknown, problems: string[]): SandboxSettings {
     allow: hosts("allow"),
     deny: hosts("deny"),
     allowWrite,
+    cacheEnv: [...new Set(cacheEnv)],
     outside: outside.filter((stage): stage is SandboxOutsideStage =>
       (SANDBOX_OUTSIDE_STAGES as readonly string[]).includes(stage),
     ),
@@ -2441,6 +2509,7 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "sandbox.allow": "union",
   "sandbox.deny": "union",
   "sandbox.allowWrite": "union",
+  "sandbox.cacheEnv": "union",
   "sandbox.outside": "union",
   "testQuality.maxCcnIncrease": "min",
   "testQuality.maxFunctionCcn": "min",

@@ -387,17 +387,20 @@ export function perfBaseWrapper(
   return session.wrapper(stage, base.workDir, { writable: [base.worktree, ...writable] });
 }
 
-/** 性能の比較の新旧の包み方。outDir は measurePerf に渡すもの */
+/**
+ * 性能の比較の新旧の包み方。outDir は measurePerf に渡すもの。sessions は新旧の範囲（SandboxSession の scope）で、
+ * 依存のキャッシュを側ごとに分け、暖機から最後の回まで使い続ける（回ごとに空に戻すと、暖機の意味がなくなる。#407）
+ */
 export function perfWrappers(
-  session: SandboxSession,
+  sessions: Readonly<Record<PerfSide, SandboxSession>>,
   base: PerfBase,
   workDir: string,
   outDir: string,
 ): Record<PerfSide, CommandWrapper | null> {
   const writable = [join(outDir, PERF_RESULTS_DIR)];
   return {
-    old: perfBaseWrapper(session, "perf", base, writable),
-    new: session.wrapper("perf", workDir, { writable }),
+    old: perfBaseWrapper(sessions.old, "perf", base, writable),
+    new: sessions.new.wrapper("perf", workDir, { writable }),
   };
 }
 
@@ -460,7 +463,11 @@ export async function measurePerf(input: {
             ? null
             : {
                 inside: true,
-                wrap: async () => ({ command: wrapped.command, finish: () => {} }),
+                wrap: async () => ({
+                  command: wrapped.command,
+                  env: wrapped.env,
+                  finish: () => {},
+                }),
               },
         );
         wallMs += now() - started;

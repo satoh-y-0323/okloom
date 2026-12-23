@@ -716,8 +716,8 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
             sandbox:
               options.sandbox?.wrapper("complexity", root, {
                 hosts: group.sandbox?.registries ?? [],
+                toolCacheEnv: group.sandbox?.cacheEnv ?? [],
               }) ?? null,
-            cacheEnv: group.sandbox?.cacheEnv ?? [],
           });
           if (run.kind !== "ok") {
             return done({

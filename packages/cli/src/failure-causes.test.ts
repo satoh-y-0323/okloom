@@ -232,6 +232,27 @@ test("緊急停止で途中までになった最後の試行は原因なし。�
   assert.deepEqual(ids(loaded({ status: "needs_human", attempts: [blocked] })), ["budget.cost"]);
 });
 
+test("サンドボックスの中では動かないと分かっているもので落ちた実行は、作業役の失敗ではなく environment に分ける（#407）", () => {
+  const gate = { ...(base.run.attempts[0] as AttemptRecord).gate, ok: false, stage: "e2e" };
+  const item = classify(
+    loaded({
+      status: "needs_human",
+      attempts: [
+        attemptOf({
+          outcome: "blocked",
+          gate: { ...gate, kind: "sandbox_unsupported" } as AttemptRecord["gate"],
+          evaluator: null,
+        }),
+      ],
+    }),
+  );
+  assert.equal(item.cause.id, "environment.sandbox_unsupported");
+  assert.deepEqual(
+    item.attempts.map((a) => a.id),
+    ["environment.sandbox_unsupported"],
+  );
+});
+
 test("環境のせいで戻した実行は environment、ランナーの失敗は runner に分ける", () => {
   const returned = classify(
     loaded({

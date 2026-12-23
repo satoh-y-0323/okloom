@@ -114,6 +114,8 @@ export type FailureItem = {
 export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "runner.failed": "ランナーの失敗（git・gh・事例を始められないなど）",
   "environment.setup_failed": "環境：作業役の起動の前の setup が落ちた",
+  "environment.sandbox_unsupported":
+    "環境：サンドボックスの中では動かないと分かっているもので落ちた",
   "budget.cost": "費用の上限に達した",
   "budget.time": "時間の上限に達した",
   "base.check_failed": "作業役の起動の前に、ベースのコミットで check が落ちた",
@@ -250,6 +252,7 @@ export const readGateCommand: GateCommandReader = (run, gateDir) => {
 function gateCause(gate: NonNullable<AttemptRecord["gate"]>, command: string | null): Cause {
   const stage = gate.stage ?? "unknown";
   const detail = `${stage}/${gate.kind ?? "unknown"}${command === null ? "" : `（${command}）`}`;
+  if (gate.kind === "sandbox_unsupported") return cause("environment.sandbox_unsupported", detail);
   if (stage === "check" && command !== null && isBaselineCommand(command)) {
     return cause("gate.baseline", detail);
   }

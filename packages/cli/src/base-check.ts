@@ -178,57 +178,66 @@ export async function runBaseCheck(options: {
   mkdirSync(join(runDir, BASE_CHECK_LOG_DIR), { recursive: true });
   const encoding = systemFallbackEncoding();
   const ran: BaseCheckCommand[] = [];
-  const wrapper = options.sandbox?.wrapper("check", workDir) ?? null;
-  for (const [index, command] of commands.entries()) {
-    options.log(`作業役の起動の前に、ベースのコミットで check を動かします: ${command}\n`);
-    const logFile = `${BASE_CHECK_LOG_DIR}/check-${index + 1}.log`;
-    const exit = await executeCommand(
-      command,
-      workDir,
-      env,
-      timeoutMs,
-      join(runDir, logFile),
-      encoding,
-      { sandbox: wrapper },
-    );
-    const ok = exit.exitCode === 0 && !exit.timedOut && exit.spawnError === null;
-    ran.push({
-      command,
-      exitCode: exit.timedOut || exit.spawnError !== null ? null : exit.exitCode,
-      timedOut: exit.timedOut,
-      log: logFile,
-    });
-    if (ok) continue;
-    const what = exit.timedOut
-      ? `時間の上限（${Math.round(timeoutMs / 1000)} 秒）を超えたので止めました`
-      : exit.spawnError !== null
-        ? `起動できませんでした（${exit.spawnError}）`
-        : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`;
-    const sandbox = wrapper?.inside === true ? await sandboxedFailure(options.sandbox) : null;
+  const scope = options.sandbox?.scope("group") ?? null;
+  const wrapper = scope?.wrapper("check", workDir) ?? null;
+  try {
+    for (const [index, command] of commands.entries()) {
+      options.log(`作業役の起動の前に、ベースのコミットで check を動かします: ${command}\n`);
+      const logFile = `${BASE_CHECK_LOG_DIR}/check-${index + 1}.log`;
+      const exit = await executeCommand(
+        command,
+        workDir,
+        env,
+        timeoutMs,
+        join(runDir, logFile),
+        encoding,
+        { sandbox: wrapper },
+      );
+      const ok = exit.exitCode === 0 && !exit.timedOut && exit.spawnError === null;
+      ran.push({
+        command,
+        exitCode: exit.timedOut || exit.spawnError !== null ? null : exit.exitCode,
+        timedOut: exit.timedOut,
+        log: logFile,
+      });
+      if (ok) continue;
+      const what = exit.timedOut
+        ? `時間の上限（${Math.round(timeoutMs / 1000)} 秒）を超えたので止めました`
+        : exit.spawnError !== null
+          ? `起動できませんでした（${exit.spawnError}）`
+          : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`;
+      const sandbox = wrapper?.inside === true ? await sandboxedFailure(options.sandbox) : null;
+      const note =
+        sandbox === null
+          ? null
+          : ((await options.sandbox?.failureNote(join(runDir, logFile))) ?? null);
+      return {
+        record: {
+          status: "failed",
+          mode,
+          durationMs: Date.now() - startedAt,
+          commands: ran,
+          skippedBy: null,
+          reason: `ベースのコミットで check の ${command} が${what}（ログ: ${logFile}）${sandbox === null ? "" : `。${formatSandboxedFailure(sandbox)}`}${note === null ? "" : `。${note.text}`}`,
+          ...(sandbox === null ? {} : { sandbox }),
+        },
+        stop: mode === "enforce",
+      };
+    }
     return {
       record: {
-        status: "failed",
+        status: "passed",
         mode,
         durationMs: Date.now() - startedAt,
         commands: ran,
         skippedBy: null,
-        reason: `ベースのコミットで check の ${command} が${what}（ログ: ${logFile}）${sandbox === null ? "" : `。${formatSandboxedFailure(sandbox)}`}`,
-        ...(sandbox === null ? {} : { sandbox }),
+        reason: null,
       },
-      stop: mode === "enforce",
+      stop: false,
     };
+  } finally {
+    scope?.release();
   }
-  return {
-    record: {
-      status: "passed",
-      mode,
-      durationMs: Date.now() - startedAt,
-      commands: ran,
-      skippedBy: null,
-      reason: null,
-    },
-    stop: false,
-  };
 }
 
 /** 最後に動かした check（落ちたもの）で、enforce のサンドボックスが止めた操作。止めない observe なら null */
@@ -246,7 +255,7 @@ async function sandboxedFailure(
 /** サンドボックスの中で落ちたことの説明。ベースが壊れていると読まれないように、ほかの原因と直し方を添える */
 function formatSandboxedFailure(sandbox: NonNullable<BaseCheckRecord["sandbox"]>): string {
   const hosts = sandbox.deniedHosts.map((host) => `\`${host}\``).join("、");
-  return `サンドボックス（modes.sandbox が enforce）の中で動かしたので、ベースが壊れているのではなく、このコマンドがサンドボックスの中で動かないだけかもしれません（止めた接続先: ${hosts === "" ? "なし" : hosts}、止めた書き込み: ${sandbox.deniedWrites} 件）。足りない接続先と書き込みの場所は設定の sandbox.allow・sandbox.allowWrite に足し、中で動かない道具なら sandbox.outside に check を書いてください（外で動かした実行は人に回ります）`;
+  return `サンドボックス（modes.sandbox が enforce）の中で動かしたので、ベースが壊れているのではなく、このコマンドがサンドボックスの中で動かないだけかもしれません（止めた接続先: ${hosts === "" ? "なし" : hosts}、止めた書き込み: ${sandbox.deniedWrites} 件）。足りない接続先と書き込みの場所は設定の sandbox.allow・sandbox.cacheEnv・sandbox.allowWrite に足し、中で動かない道具なら sandbox.outside に check を書いてください（サンドボックスの外で動かした実行は人に回ります）`;
 }
 
 /** 人に回すときの見出し（run.json の reason と Issue のコメントの先頭） */

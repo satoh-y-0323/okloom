@@ -649,8 +649,8 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
         sandbox:
           options.sandbox?.wrapper("mutation", projectCwd, {
             hosts: tool.sandbox?.registries ?? [],
+            toolCacheEnv: tool.sandbox?.cacheEnv ?? [],
           }) ?? null,
-        cacheEnv: tool.sandbox?.cacheEnv ?? [],
       });
       leftovers.push(...run.leftoverProcesses);
       if (run.kind !== "ok") {

@@ -133,6 +133,8 @@ export type GateFailureKind =
   | "git_error"
   /** 設定の setup・check・e2e のコマンドに、本番に触れるコマンド（デプロイなど）がある（M7 #233） */
   | "production_command"
+  /** サンドボックスの中では動かないと分かっているもので、コマンドが落ちた（#407） */
+  | "sandbox_unsupported"
   /** 障害の Issue で、テストの置き場所の中で足した・書き換えたファイル（再現テスト）がない */
   | "reproduction_missing"
   /** 再現テストを載せたベースのコミットで、check と e2e がすべて通った（障害を再現していない） */
@@ -596,7 +598,7 @@ export async function executeCommand(
       wrapped?.command ?? command,
       command,
       cwd,
-      env,
+      { ...env, ...wrapped?.env },
       timeoutMs,
       logPath,
       outputEncoding,
@@ -740,8 +742,20 @@ function removeEvidence(projectAbs: string, config: OkloomConfig): void {
   }
 }
 
-/** 検証ゲートの ① と ② を動かす。結果は出力先の gate.json にも書く */
+/**
+ * 検証ゲートの ① と ② を動かす。結果は出力先の gate.json にも書く。サンドボックスで包むときは、setup・check・E2E が
+ * 1 回のゲートの中だけで依存のキャッシュを分け合う（作業役が書いたものも、前のゲートのものも使わない。decisions.md「#407」）
+ */
 export async function runGate(options: GateOptions): Promise<GateResult> {
+  const scope = options.sandbox?.scope("group") ?? null;
+  try {
+    return await gateIn({ ...options, sandbox: scope });
+  } finally {
+    scope?.release();
+  }
+}
+
+async function gateIn(options: GateOptions): Promise<GateResult> {
   const startedAt = new Date();
   const worktreeDir = resolve(options.worktreeDir);
   const outDir = resolve(options.outDir);
@@ -862,14 +876,14 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
     mobilePlatforms = { verified: platforms.available, unverified: platforms.unverified };
   const mobileCommands = platformCommands(config, platforms.available);
   const e2eCommands = [...config.e2e.commands, ...mobileCommands];
-  /** コマンドを包む口。スマホの OS ごとの E2E は、エミュレーターとシミュレーターが中で動かないので外で動かす（#348） */
+  /** コマンドを包む口。スマホの OS ごとの E2E は、エミュレーターとシミュレーターが中で動かないのでサンドボックスの外で動かす（#348） */
   const sandboxFor = (stage: CommandStage, command: string, cwd: string) => {
     if (options.sandbox === undefined || options.sandbox === null) return null;
     if (stage === "e2e" && mobileCommands.includes(command)) {
       options.sandbox.outside(
         stage,
         command,
-        "スマホの OS ごとの E2E は、エミュレーターとシミュレーターが中で動かないので外で動かしました",
+        "スマホの OS ごとの E2E は、エミュレーターとシミュレーターが中で動かないのでサンドボックスの外で動かしました",
       );
       return null;
     }
@@ -1046,6 +1060,16 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
           reason: `${command} が失敗しました（${status}）`,
           ...common,
         };
+      }
+      if (failure !== null) {
+        const note = (await options.sandbox?.failureNote(join(outDir, logFile))) ?? null;
+        if (note !== null) {
+          failure = {
+            ...failure,
+            kind: note.unsupported ? "sandbox_unsupported" : failure.kind,
+            reason: `${failure.reason}。${note.text}`,
+          };
+        }
       }
       if (failure !== null) return failure;
     }

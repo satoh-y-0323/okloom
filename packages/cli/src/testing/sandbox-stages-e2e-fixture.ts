@@ -42,7 +42,7 @@ export type Probe = {
   /** 外への書き込みと許していない接続が通ったか。サンドボックスの外では試さない（null） */
   readonly wrote: boolean | null;
   readonly connected: boolean | null;
-  /** 道具の置き場所の環境変数（段の道具だけ） */
+  /** 道具の置き場所の環境変数（段の道具だけ）。実行ごとの場所なら toolPlace で見分ける */
   readonly caches: readonly (string | null)[];
   /** コマンドに渡ってはいけない認証情報（SECRET_ENV）のうち、見えた環境変数の名前 */
   readonly secrets: readonly string[];
@@ -104,6 +104,10 @@ ${probeImport}probe("perf");
 const value = readFileSync("src/value.txt", "utf8").trim() === "ok" ? 1 : 100;
 writeFileSync(process.env.OKLOOM_PERF_RESULT, JSON.stringify({ steps: value }));
 `;
+
+/** 道具を起動ごとに空から始める置き場所（sandbox-cache.ts の `<worktree>-cache/tool-<n>/`）か */
+export const toolPlace = (path: string | null): path is string =>
+  path !== null && /-cache[\\/]tool-\d+[\\/]/.test(path);
 
 /** 記録（PROBE_LOG のファイル）を読む */
 export const readProbes = (log: string): Probe[] =>

@@ -3,7 +3,7 @@
  * 接続先を設定の `sandbox.allow` の案にする（docs/decisions.md「#374」）。
  *
  * srt は、どのコマンドの接続かを尋ねる関数に渡さない。init はコマンドを 1 つずつ動かすので、動かしているコマンドに
- * 紐づける。通る・落ちるの判定は外で動かした結果で決め（readiness.ts の runProject）、ここは判定を変えない。
+ * 紐づける。通る・落ちるの判定はサンドボックスの外で動かした結果で決め（readiness.ts の runProject）、ここは判定を変えない。
  */
 import { spawnSync } from "node:child_process";
 import { isIP } from "node:net";
@@ -161,6 +161,8 @@ export async function openObserver(options: {
     return { ok: false, reason: session.record().reason ?? "理由の記録なし" };
   }
   const outside = new Set<Stage>();
+  // ベースのコードだけを動かすので、作業役の起動の前の setup と同じ置き場所を、setup・check・E2E で分け合う（#407）
+  const scope = session.scope("base-setup");
   return {
     ok: true,
     observer: {
@@ -175,7 +177,7 @@ export async function openObserver(options: {
             source.command,
             cwd,
             timeoutMs,
-            session.wrapper(source.stage, cwd) ?? undefined,
+            scope.wrapper(source.stage, cwd) ?? undefined,
           );
         } catch (error) {
           say(
@@ -223,7 +225,7 @@ export function observationLines(
   );
   if (failed.length > 0) {
     lines.push(
-      "- サンドボックスの外では通り、中では通らないコマンド（プロキシを使わない接続・外の localhost・中で動かない道具が考えられる。直せなければ、段を設定の `sandbox.outside` に書くと外で動かす）：",
+      "- サンドボックスの外では通り、中では通らないコマンド（プロキシを使わない接続・外の localhost・中で動かない道具が考えられる。直せなければ、段を設定の `sandbox.outside` に書くとサンドボックスの外で動かす）：",
       ...failed.map((c) => `  - ${c.stage} の \`${c.command}\``),
     );
   }

@@ -541,11 +541,106 @@
   "sandbox": {
     "lockFiles": ["package-lock.json"],
     "registries": ["registry.npmjs.org"],
+    "caches": [
+      {
+        "env": "npm_config_cache",
+        "share": "copy",
+        "userDir": {
+          "linux": "~/.npm",
+          "darwin": "~/.npm"
+        }
+      }
+    ],
+    "downloads": [
+      {
+        "name": "Playwright のブラウザ",
+        "lockMarker": "\"node_modules/playwright-core\"",
+        "hosts": ["cdn.playwright.dev", "playwright.download.prss.microsoft.com"],
+        "baseSetupHosts": ["storage.googleapis.com"],
+        "caches": [
+          {
+            "env": "PLAYWRIGHT_BROWSERS_PATH",
+            "share": "link",
+            "userDir": {
+              "linux": "~/.cache/ms-playwright",
+              "darwin": "~/Library/Caches/ms-playwright"
+            }
+          }
+        ],
+        "sources": [
+          {
+            "url": "https://playwright.dev/docs/browsers",
+            "title": "Playwright: Browsers（置き場所の既定と PLAYWRIGHT_BROWSERS_PATH）",
+            "retrievedAt": "2026-12-24"
+          },
+          {
+            "url": "https://cdn.playwright.dev/builds/cft/159.0.8154.6/linux64/chrome-linux64.zip",
+            "title": "Playwright 1.65.2 の Chromium の取得先（`playwright install --dry-run chromium` が示す URL。HTTP 307 で storage.googleapis.com に移る）",
+            "retrievedAt": "2026-12-24"
+          }
+        ]
+      }
+    ],
+    "knownFailures": [
+      {
+        "pattern": "MachPortRendezvousServer\\.\\d+: Permission denied \\(1100\\)",
+        "platform": "darwin",
+        "effect": "unsupported",
+        "message": "コードのせいではなく、macOS のサンドボックスの中では Chromium（Electron のアプリも）が起動できないためです（sandbox-runtime に、Chromium が要る Mach のポートの登録を許す設定がありません）。人が設定の sandbox.outside に、ブラウザを使う段（E2E なら `e2e`）を足すとサンドボックスの外で動きます。その実行は、守りが外れたまま自動マージしないよう人に回ります。無人で回すなら、ブラウザがサンドボックスの中で動く Linux（WSL2 を含む）で動かしてください",
+        "workerNote": "あなたのコマンドは macOS のサンドボックスの中で動き、Chromium（Playwright・Electron など）は起動できないことがあります。`MachPortRendezvousServer` の `Permission denied (1100)` で落ちたら、コードのせいではありません。起動の引数（`--single-process` など）・テスト・設定を変えて避けようとせず、確かめられなかったことを summary に書いて先に進んでください",
+        "srtVersion": "0.0.83",
+        "sources": [
+          {
+            "url": "https://github.com/anthropics/sandbox-runtime/issues/210",
+            "title": "sandbox-runtime #210: Add allowMachRegister config option (needed for Chromium/Playwright)",
+            "retrievedAt": "2026-12-24"
+          },
+          {
+            "url": "https://github.com/anthropics/sandbox-runtime/pull/598",
+            "title": "sandbox-runtime #598: allowMachRegister, so Chromium can check in its Mach ports",
+            "retrievedAt": "2026-12-24"
+          }
+        ]
+      },
+      {
+        "pattern": "Download failed: server closed connection",
+        "platform": "linux",
+        "effect": "transient",
+        "message": "コードのせいではなく、sandbox-runtime のプロキシが、相手が先に閉じた接続の終わりのデータを捨てることがあるためかもしれません。前もって手元でブラウザを入れておく（`npx playwright install`）と、サンドボックスの中では取得せずにそれを使います",
+        "srtVersion": "0.0.83",
+        "sources": [
+          {
+            "url": "https://github.com/anthropics/sandbox-runtime/issues/877",
+            "title": "sandbox-runtime #877: CONNECT tunnel drops the end of a response",
+            "retrievedAt": "2026-12-24"
+          }
+        ]
+      },
+      {
+        "pattern": "Download failed: server closed connection",
+        "platform": "darwin",
+        "effect": "transient",
+        "message": "コードのせいではなく、sandbox-runtime のプロキシが、相手が先に閉じた接続の終わりのデータを捨てるためと考えられます。確かめた Mac では半分ほどの起動がこれで落ちたので、macOS では前もって手元でブラウザを入れておいてください（`npx playwright install`）。サンドボックスの中では取得せずにそれを使います",
+        "srtVersion": "0.0.83",
+        "sources": [
+          {
+            "url": "https://github.com/anthropics/sandbox-runtime/issues/877",
+            "title": "sandbox-runtime #877: CONNECT tunnel drops the end of a response",
+            "retrievedAt": "2026-12-24"
+          }
+        ]
+      }
+    ],
     "sources": [
       {
         "url": "https://docs.npmjs.com/cli/v11/using-npm/config",
         "title": "npm Docs: Config（registry の既定値）",
         "retrievedAt": "2026-12-21"
+      },
+      {
+        "url": "https://docs.npmjs.com/cli/v11/using-npm/config",
+        "title": "npm Docs: Config（cache の既定値）",
+        "retrievedAt": "2026-12-24"
       }
     ]
   }

@@ -14,6 +14,7 @@ import {
   project,
   sandboxed,
   skipUnlessActive,
+  toolPlace,
 } from "./testing/sandbox-stages-e2e-fixture.ts";
 
 test("性能の比較・テストの品質の道具・自動マージの前と後のやり直し・ベースの check は、外に書けず、許していない接続先に接続できない（#372）", (t) => {
@@ -39,9 +40,7 @@ test("性能の比較・テストの品質の道具・自動マージの前と�
     assert.equal(run.sandbox?.status, "unavailable", detail);
     assert.match(run.sandbox?.reason ?? "", /Windows のネイティブでは効きません/, detail);
     assert.equal(run.perf?.sandbox, "off", detail);
-    assert.ok(
-      list.every((p) => !p.inside && p.caches.every((c) => !c?.includes("okloom-tool-cache-"))),
-    );
+    assert.ok(list.every((p) => !p.inside && p.caches.every((c) => !toolPlace(c))));
     return;
   }
 
@@ -67,12 +66,12 @@ test("性能の比較・テストの品質の道具・自動マージの前と�
   // 性能の比較は、新旧の両方を包む
   assert.equal(new Set(list.filter((p) => p.stage === "perf").map((p) => p.cwd)).size, 2, detail);
   assert.equal(run.perf?.sandbox, "inside", detail);
-  // 道具の置き場所は起動ごとの一時ディレクトリで、終わったら消えている
+  // 道具の置き場所は起動ごとに分けた実行ごとの場所で、終わったら消えている
   const caches = (stage: string): string[] =>
     list
       .filter((p) => p.stage === stage)
       .flatMap((p) => p.caches)
-      .filter((c): c is string => c?.includes("okloom-tool-cache-") === true);
+      .filter(toolPlace);
   assert.ok(caches("complexity").length >= 2, detail);
   assert.ok(caches("mutation").length >= 1, detail);
   for (const cache of [...caches("complexity"), ...caches("mutation")]) {

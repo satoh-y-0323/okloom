@@ -184,8 +184,13 @@ test("enforce のサンドボックスの中で落ちたら、ベースが壊れ
     status: "active",
     wrapper: () => ({
       inside: true,
-      wrap: async (line) => ({ command: line, finish: () => {} }),
+      wrap: async (line) => ({ command: line, env: {}, finish: () => {} }),
     }),
+    scope() {
+      return { ...this, release: () => {} };
+    },
+    failureNote: async () => ({ text: "直し方の文", unsupported: false }),
+    workerNotes: () => [],
     outside: () => {},
     unrouted: () => {},
     record: () => ({
@@ -229,6 +234,7 @@ test("enforce のサンドボックスの中で落ちたら、ベースが壊れ
   assert.deepEqual(record.sandbox, { deniedHosts: ["example.com:443"], deniedWrites: 1 });
   assert.match(record.reason ?? "", /ベースが壊れているのではなく/);
   assert.match(record.reason ?? "", /sandbox\.outside に check/);
+  assert.match(record.reason ?? "", /直し方の文$/);
   assert.equal(record.reason?.includes("/home/someone"), false);
   const comment = formatBaseCheckComment({ runId: "r", headline: record.reason ?? "", record });
   assert.match(comment, /サンドボックスの中で動かないだけなら/);

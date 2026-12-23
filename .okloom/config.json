@@ -118,6 +118,7 @@
       "packages/cli/src/row-format.ts",
       "packages/cli/src/unattended-git.ts",
       "packages/cli/src/sandbox.ts",
+      "packages/cli/src/sandbox-cache.ts",
       "packages/cli/src/baseline-rounds.ts",
       "packages/cli/src/unrouted.ts",
       "packages/cli/src/worktree-guard.ts"
