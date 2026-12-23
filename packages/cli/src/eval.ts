@@ -112,6 +112,7 @@ import {
   type SandboxRecord,
   type SandboxSession,
 } from "./sandbox.ts";
+import { cacheRootOf, removeTree } from "./sandbox-cache.ts";
 import { stackNotesAtRef } from "./stack-pack.ts";
 import {
   chooseStrategy,
@@ -1118,7 +1119,13 @@ async function runCheckCommand(
 ): Promise<CommandOutput> {
   const wrapped = await sandbox?.wrap(command);
   try {
-    return await spawnCheckCommand(wrapped?.command ?? command, command, cwd, env, logPath);
+    return await spawnCheckCommand(
+      wrapped?.command ?? command,
+      command,
+      cwd,
+      { ...env, ...wrapped?.env },
+      logPath,
+    );
   } finally {
     wrapped?.finish();
   }
@@ -1656,6 +1663,7 @@ async function runCase(
       // 事例はラベルを持たないので、障害の Issue かは tags で見分ける
       incident,
       // ベースで check が落ちていてよい事例は tags で見分ける（decisions.md「#321」）
+      keepCache: true,
       baseCheckSkippedBy: evalCase.tags.includes(BASE_FAILING_OK_TAG)
         ? `評価セットの事例のタグ ${BASE_FAILING_OK_TAG}`
         : null,
@@ -1723,7 +1731,10 @@ async function runCase(
       projectDir,
       env: gradingEnv,
       runDir,
+      // 作業役の起動の前の setup が作った依存のキャッシュの元を引き継ぐ（#407）
+      cache: "reuse",
     });
+    const scope = sandbox.scope("group");
     try {
       ({ checks, gradingCostUsd, gradingLoginRefresh } = await runChecks({
         evalCase,
@@ -1738,9 +1749,10 @@ async function runCase(
         env: gradingEnv,
         base,
         evalId: context.evalId,
-        sandbox,
+        sandbox: scope,
       }));
     } finally {
+      scope.release();
       await sandbox.close();
       if (sandbox.status !== "off" && outcome !== "aborted") gradingSandbox = sandbox.record();
     }
@@ -1752,6 +1764,12 @@ async function runCase(
       detail: `確かめられませんでした: ${messageOf(error)}`,
       log: null,
     }));
+  }
+  try {
+    // 採点を始める前に止まったときの残り。ふつうは採点のサンドボックスが閉じるときに消えている
+    removeTree(cacheRootOf(worktree));
+  } catch {
+    // 片付けられなくても結果は変えない（okloom clean が消す）
   }
   if (!context.keepWorktrees) {
     try {

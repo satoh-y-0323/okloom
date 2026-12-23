@@ -1703,6 +1703,8 @@ export async function runSetupBeforeWorker(options: {
   readonly timeoutMs?: number;
   /** setup を包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。省略時は包まない */
   readonly sandbox?: CommandWrapper | null;
+  /** 落ちたときに、サンドボックスが止めたものと直し方を添える（sandbox.ts の failureNote） */
+  readonly explain?: () => Promise<string | null>;
 }): Promise<EnvironmentFailureRecord | null> {
   const { commands, workDir, runDir, env, output } = options;
   if (commands.length === 0) return null;
@@ -1727,11 +1729,14 @@ export async function runSetupBeforeWorker(options: {
       : exit.spawnError !== null
         ? `起動できませんでした（${exit.spawnError}）`
         : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`;
-    output.stderr(`okloom: setup の ${command} が${what}\n${exit.outputTail}\n`);
+    const note = (await options.explain?.()) ?? null;
+    output.stderr(
+      `okloom: setup の ${command} が${what}\n${exit.outputTail}\n${note === null ? "" : `${note}\n`}`,
+    );
     return {
       role: "setup",
       kind: SETUP_FAILURE_KIND,
-      reason: `${command} が${what}（ログ: ${logFile}）`,
+      reason: `${command} が${what}（ログ: ${logFile}）${note === null ? "" : `。${note}`}`,
     };
   }
   return null;
@@ -1853,6 +1858,8 @@ export type LoopContext = {
    * 知らせる。ほかは null か省略
    */
   readonly scaffold?: LoopScaffold | null;
+  /** 依存のキャッシュを、終わっても残す（`okloom eval` が採点で使ってから消す。decisions.md「#407」） */
+  readonly keepCache?: boolean;
   readonly outlet: Outlet;
 };
 
@@ -1910,7 +1917,10 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
 
 /** 作業役の worktree のサンドボックスを、プロジェクトの設定で開く。試行のループと、`okloom eval` の採点が使う */
 export function openWorktreeSandbox(
-  context: Pick<LoopContext, "config" | "worktree" | "projectDir" | "env" | "runDir">,
+  context: Pick<LoopContext, "config" | "worktree" | "projectDir" | "env" | "runDir"> & {
+    /** keep：依存のキャッシュを消さずに残す。reuse：残したものを使い、終わりに消す（#407） */
+    readonly cache?: "keep" | "reuse";
+  },
 ): Promise<SandboxSession> {
   const { config, worktree, projectDir, env, runDir } = context;
   // off（既定）では srt を使わないので、git の起動とパックの読み込みをしない
@@ -1926,13 +1936,17 @@ export function openWorktreeSandbox(
     packs: off ? [] : loadPacks(),
     env,
     runDir,
+    keepCache: context.cache === "keep",
+    reuseCache: context.cache === "reuse",
   });
 }
 
 /** 試行のループのサンドボックスを開き、効かなければ理由を出す */
 async function openLoopSandbox(context: LoopContext): Promise<SandboxSession> {
   const { output } = context;
-  const sandbox = await openWorktreeSandbox(context);
+  const sandbox = await openWorktreeSandbox(
+    context.keepCache === true ? { ...context, cache: "keep" } : context,
+  );
   const record = sandbox.record();
   if (record.status === "unavailable") {
     output.stderr(
@@ -2081,6 +2095,7 @@ async function runAttempts(
       env,
       output,
       sandbox: perfBaseWrapper(sandbox, "setup", base),
+      explain: () => sandbox.failureNote(),
     }).then((failure) =>
       failure === null
         ? { ok: true as const, ...base }
@@ -2096,6 +2111,8 @@ async function runAttempts(
   if (beforeSetup !== undefined) return beforeSetup;
   // 作業役を起動する前に、設定の setup で依存を入れる。落ちたら作業役を起動せず、試行も使わずに環境の失敗として
   // 戻す（docs/decisions.md「M4 #152」）。やり直しの回は、前の回のゲートが同じ worktree で setup を動かしている
+  // ベースのコードだけが動くここで取った依存を、この後の段に渡すキャッシュの元にする（docs/decisions.md「#407」）
+  const baseSetup = sandbox.scope("base-setup");
   const setupFailure = await runSetupBeforeWorker({
     // 新規アプリの骨組み（decisions.md「#346」）は、ベースにまだ入れる依存がない。setup はゲートが骨組みに動かす
     commands: scaffold === null ? config.setup : [],
@@ -2103,8 +2120,10 @@ async function runAttempts(
     runDir,
     env,
     output,
-    sandbox: sandbox.wrapper("setup", workDir),
+    sandbox: baseSetup.wrapper("setup", workDir),
+    explain: () => baseSetup.failureNote(),
   });
+  if (setupFailure === null) baseSetup.release();
   if (setupFailure !== null) return returnIssue(setupFailure, baseCommit);
   // 作業役を起動する前に、ベースのコミットで check を動かす。落ちたら作業役を起動せず、環境の失敗ではなく人に回す
   // （docs/decisions.md「#321」）。作業役が直せないベースの手落ちに、作業役の費用を使わないため
@@ -2622,7 +2641,8 @@ async function runAttempts(
           output.stdout(
             `${attempt} 回目：新旧の性能を測ります（新旧それぞれ暖機 1 回と ${perfSettings.runs} 回を交互に）\n`,
           );
-          const wrappers = perfWrappers(sandbox, base, workDir, join(runDir, perfDir));
+          const scopes = { old: sandbox.scope("group"), new: sandbox.scope("group") };
+          const wrappers = perfWrappers(scopes, base, workDir, join(runDir, perfDir));
           const measured = await measurePerf({
             settings: perfSettings,
             dirs: { old: base.workDir, new: workDir },
@@ -2630,6 +2650,9 @@ async function runAttempts(
             env,
             timeoutMs: () => launchLimits(budget.status(), DEFAULT_COMMAND_TIMEOUT_MS).timeoutMs,
             sandbox: wrappers,
+          }).finally(() => {
+            scopes.old.release();
+            scopes.new.release();
           });
           saveSandbox();
           if (!measured.ok) {

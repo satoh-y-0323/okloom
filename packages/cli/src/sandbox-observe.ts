@@ -161,6 +161,8 @@ export async function openObserver(options: {
     return { ok: false, reason: session.record().reason ?? "理由の記録なし" };
   }
   const outside = new Set<Stage>();
+  // ベースのコードだけを動かすので、作業役の起動の前の setup と同じ置き場所を、setup・check・E2E で分け合う（#407）
+  const scope = session.scope("base-setup");
   return {
     ok: true,
     observer: {
@@ -175,7 +177,7 @@ export async function openObserver(options: {
             source.command,
             cwd,
             timeoutMs,
-            session.wrapper(source.stage, cwd) ?? undefined,
+            scope.wrapper(source.stage, cwd) ?? undefined,
           );
         } catch (error) {
           say(

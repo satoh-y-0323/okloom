@@ -541,11 +541,56 @@
   "sandbox": {
     "lockFiles": ["package-lock.json"],
     "registries": ["registry.npmjs.org"],
+    "caches": [
+      {
+        "env": "npm_config_cache",
+        "share": "copy",
+        "userDir": {
+          "linux": "~/.npm",
+          "darwin": "~/.npm"
+        }
+      }
+    ],
+    "downloads": [
+      {
+        "name": "Playwright のブラウザ",
+        "lockMarker": "\"node_modules/playwright-core\"",
+        "hosts": ["cdn.playwright.dev", "playwright.download.prss.microsoft.com"],
+        "baseSetupHosts": ["storage.googleapis.com"],
+        "caches": [
+          {
+            "env": "PLAYWRIGHT_BROWSERS_PATH",
+            "share": "link",
+            "userDir": {
+              "linux": "~/.cache/ms-playwright",
+              "darwin": "~/Library/Caches/ms-playwright"
+            }
+          }
+        ],
+        "sources": [
+          {
+            "url": "https://playwright.dev/docs/browsers",
+            "title": "Playwright: Browsers（置き場所の既定と PLAYWRIGHT_BROWSERS_PATH）",
+            "retrievedAt": "2026-12-24"
+          },
+          {
+            "url": "https://cdn.playwright.dev/builds/cft/159.0.8154.6/linux64/chrome-linux64.zip",
+            "title": "Playwright 1.65.2 の Chromium の取得先（`playwright install --dry-run chromium` が示す URL。HTTP 307 で storage.googleapis.com に移る）",
+            "retrievedAt": "2026-12-24"
+          }
+        ]
+      }
+    ],
     "sources": [
       {
         "url": "https://docs.npmjs.com/cli/v11/using-npm/config",
         "title": "npm Docs: Config（registry の既定値）",
         "retrievedAt": "2026-12-21"
+      },
+      {
+        "url": "https://docs.npmjs.com/cli/v11/using-npm/config",
+        "title": "npm Docs: Config（cache の既定値）",
+        "retrievedAt": "2026-12-24"
       }
     ]
   }

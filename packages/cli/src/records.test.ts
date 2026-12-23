@@ -428,6 +428,14 @@ test("サンドボックスで使おうとした srt の版（sandbox.srt）を�
     old,
     { ...old, srt: { version: "0.0.99", required: "0.0.83" } },
     { ...old, srt: { version: null, required: "0.0.83" } },
+    // 依存のキャッシュの置き場所（#407）
+    {
+      ...old,
+      caches: [
+        { env: "DEMO_CACHE", place: "moved" as const },
+        { env: "OTHER_CACHE", place: "user" as const },
+      ],
+    },
   ]) {
     const value = runRecord("r", { sandbox });
     assert.deepEqual(parseRunRecord(value), { ok: true, value });
@@ -435,6 +443,10 @@ test("サンドボックスで使おうとした srt の版（sandbox.srt）を�
   for (const srt of [null, "0.0.83", { version: "0.0.99" }, { version: 1, required: "0.0.83" }]) {
     const broken = { ...runRecord("r"), sandbox: { ...old, srt } };
     assert.equal(parseRunRecord(broken).ok, false, JSON.stringify(srt));
+  }
+  for (const caches of [{}, [{ env: "DEMO_CACHE" }], [{ env: "DEMO_CACHE", place: "home" }]]) {
+    const broken = { ...runRecord("r"), sandbox: { ...old, caches } };
+    assert.equal(parseRunRecord(broken).ok, false, JSON.stringify(caches));
   }
 });
 

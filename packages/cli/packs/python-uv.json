@@ -342,11 +342,47 @@
   "sandbox": {
     "lockFiles": ["uv.lock"],
     "registries": ["pypi.org", "files.pythonhosted.org"],
+    "caches": [
+      {
+        "env": "UV_CACHE_DIR",
+        "share": "copy",
+        "userDir": {
+          "linux": "~/.cache/uv",
+          "darwin": "~/.cache/uv"
+        }
+      },
+      {
+        "env": "UV_TOOL_DIR",
+        "share": "copy",
+        "userDir": {
+          "linux": "~/.local/share/uv/tools",
+          "darwin": "~/.local/share/uv/tools"
+        }
+      }
+    ],
+    "env": {
+      "UV_LINK_MODE": "copy"
+    },
     "sources": [
       {
         "url": "https://docs.astral.sh/uv/concepts/indexes/",
         "title": "uv: Package indexes（既定は PyPI。Simple API は pypi.org、ファイルは files.pythonhosted.org）",
         "retrievedAt": "2026-12-21"
+      },
+      {
+        "url": "https://docs.astral.sh/uv/concepts/cache/",
+        "title": "uv: Caching（置き場所の既定と UV_CACHE_DIR）",
+        "retrievedAt": "2026-12-24"
+      },
+      {
+        "url": "https://docs.astral.sh/uv/reference/storage/",
+        "title": "uv: Storage（道具の置き場所の既定と UV_TOOL_DIR）",
+        "retrievedAt": "2026-12-24"
+      },
+      {
+        "url": "https://docs.astral.sh/uv/reference/environment/",
+        "title": "uv: Environment variables（UV_LINK_MODE）",
+        "retrievedAt": "2026-12-24"
       }
     ]
   }

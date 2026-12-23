@@ -595,7 +595,7 @@ export async function executeCommand(
       wrapped?.command ?? command,
       command,
       cwd,
-      env,
+      { ...env, ...wrapped?.env },
       timeoutMs,
       logPath,
       outputEncoding,
@@ -739,8 +739,20 @@ function removeEvidence(projectAbs: string, config: OkloomConfig): void {
   }
 }
 
-/** 検証ゲートの ① と ② を動かす。結果は出力先の gate.json にも書く */
+/**
+ * 検証ゲートの ① と ② を動かす。結果は出力先の gate.json にも書く。サンドボックスで包むときは、setup・check・E2E が
+ * 1 回のゲートの中だけで依存のキャッシュを分け合う（作業役が書いたものも、前のゲートのものも使わない。decisions.md「#407」）
+ */
 export async function runGate(options: GateOptions): Promise<GateResult> {
+  const scope = options.sandbox?.scope("group") ?? null;
+  try {
+    return await gateIn({ ...options, sandbox: scope });
+  } finally {
+    scope?.release();
+  }
+}
+
+async function gateIn(options: GateOptions): Promise<GateResult> {
   const startedAt = new Date();
   const worktreeDir = resolve(options.worktreeDir);
   const outDir = resolve(options.outDir);
@@ -1044,6 +1056,10 @@ export async function runGate(options: GateOptions): Promise<GateResult> {
           reason: `${command} が失敗しました（${status}）`,
           ...common,
         };
+      }
+      if (failure !== null) {
+        const note = (await options.sandbox?.failureNote()) ?? null;
+        if (note !== null) failure = { ...failure, reason: `${failure.reason}。${note}` };
       }
       if (failure !== null) return failure;
     }

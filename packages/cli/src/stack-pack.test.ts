@@ -665,3 +665,48 @@ test("道具の sandbox：レジストリと置き場所の環境変数を出典
     if (!result.ok) assert.match(result.reason, problem);
   }
 });
+
+test("パックの sandbox：依存のキャッシュ・決まった値の環境変数・レジストリのほかの取得先を読み、形の違いを示す（#407）", () => {
+  const sources = [source()];
+  const cache = {
+    env: "DEMO_CACHE",
+    share: "copy",
+    userDir: { linux: "~/.cache/demo", darwin: "~/Library/Caches/demo" },
+  };
+  const download = {
+    name: "ブラウザ",
+    lockMarker: "demo-browser",
+    hosts: ["cdn.example"],
+    baseSetupHosts: ["shared.example"],
+    caches: [{ ...cache, env: "DEMO_BROWSERS", share: "link" }],
+    sources,
+  };
+  const parse = (extra: Record<string, unknown>) =>
+    parseStackPack(
+      pack({ sandbox: { lockFiles: ["demo.lock"], registries: ["r.example"], sources, ...extra } }),
+    );
+  const read = parse({ caches: [cache], env: { DEMO_MODE: "copy" }, downloads: [download] });
+  assert.ok(read.ok, read.ok ? "" : read.reason);
+  assert.deepEqual(read.value.sandbox?.caches, [cache]);
+  assert.deepEqual(read.value.sandbox?.env, { DEMO_MODE: "copy" });
+  assert.equal(read.value.sandbox?.downloads[0]?.caches[0]?.share, "link");
+  // 書かなければ空
+  const plain = parse({});
+  assert.ok(plain.ok);
+  assert.deepEqual(
+    [plain.value.sandbox?.caches, plain.value.sandbox?.env, plain.value.sandbox?.downloads],
+    [[], {}, []],
+  );
+  for (const [extra, problem] of [
+    [{ caches: [{ ...cache, env: "A=B" }] }, /caches\[0\]\.env: 環境変数の名前/],
+    [{ caches: [{ ...cache, share: "hardlink" }] }, /caches\[0\]\.share/],
+    [{ caches: [{ ...cache, userDir: { linux: "/x", darwin: "~/x" } }] }, /userDir\.linux/],
+    [{ env: { "A B": "x" } }, /環境変数の名前/],
+    [{ downloads: [{ ...download, baseSetupHosts: ["https://x"] }] }, /baseSetupHosts\[0\]/],
+    [{ downloads: [{ ...download, sources: [] }] }, /downloads\[0\]\.sources/],
+  ] as const) {
+    const result = parse(extra);
+    assert.equal(result.ok, false, JSON.stringify(extra));
+    if (!result.ok) assert.match(result.reason, problem);
+  }
+});

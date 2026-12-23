@@ -9,6 +9,7 @@
  * レジストリと lock ファイルに書かれたホスト、テストの品質の道具はパックがその道具に書いたレジストリ、どの段も設定の
  * `sandbox.allow`。書き込みは、コマンドの作業ディレクトリ・worktree・git の
  * 共通ディレクトリ（hooks と config を除く）・一時ディレクトリ・設定の `sandbox.allowWrite` と、claude の段は `~/.claude`。
+ * 依存のキャッシュは、利用者の家に書かせず、実行ごとの場所に移す（sandbox-cache.ts。docs/decisions.md「#407」）。
  * observe は止めずに、止めるはずだった接続先と書き込みを記録する（Linux。macOS は接続先だけ）。
  */
 
@@ -20,7 +21,15 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Mode, SandboxOutsideStage, SandboxSettings } from "./config.ts";
-import type { StackPack } from "./stack-pack.ts";
+import {
+  type CacheStore,
+  type CacheUse,
+  type CacheVar,
+  cacheRootOf,
+  openCacheStore,
+  userCacheDir,
+} from "./sandbox-cache.ts";
+import type { CacheShare, PackDownload, StackPack } from "./stack-pack.ts";
 import { GIT_DIR_FILES, worktreeOf } from "./worktree-guard.ts";
 
 /** 包む段。claude の 2 つと、検証ゲートの 3 つ（ベースの check も check）、性能の比較、テストの品質の道具の 2 つ */
@@ -120,6 +129,11 @@ export type SandboxRecord = {
   readonly network: readonly { readonly stage: SandboxStage; readonly hosts: readonly string[] }[];
   /** 書き込みを許した場所（コマンドの作業ディレクトリと、claude の段の claude と実行記録の場所のほか） */
   readonly writable: readonly string[];
+  /**
+   * 依存のキャッシュの置き場所を決める環境変数（#407）。moved：実行ごとの場所に移した。user：設定の sandbox.allowWrite が
+   * 利用者の置き場所を許しているので移していない。この項目を足す前の記録では省略
+   */
+  readonly caches?: readonly { readonly env: string; readonly place: "moved" | "user" }[];
   /** okloom を動かしたディレクトリが、書き込みを許した場所の中にある（Linux。違うときと、この項目を足す前の記録では省略） */
   readonly cwdWritable?: true;
   readonly commands: readonly SandboxCommandRecord[];
@@ -129,9 +143,11 @@ export type SandboxRecord = {
   readonly unverified: readonly string[];
 };
 
-/** 包んだコマンド。command をシェルで起動し、終わったら finish を呼ぶ */
+/** 包んだコマンド。command を、env を足した環境でシェルで起動し、終わったら finish を呼ぶ */
 export type WrappedCommand = {
   readonly command: string;
+  /** コマンドの環境に足すもの（依存のキャッシュの置き場所。#407） */
+  readonly env: Readonly<Record<string, string>>;
   finish(): void;
 };
 
@@ -150,7 +166,15 @@ export type WrapperExtra = {
   readonly writable?: readonly string[];
   /** 現在の動作の記録し直し */
   readonly rerecord?: true;
+  /**
+   * 道具だけを動かす段（テストの品質の道具）で、空から始めて起動ごとに消す置き場所の環境変数（#372）。プロジェクトの
+   * 依存も使う段では、足すとその変数だけ空になる
+   */
+  readonly toolCacheEnv?: readonly string[];
 };
+
+/** 依存のキャッシュを分け合うコマンドの範囲（#407）。wrapper で包んだコマンドが、release まで同じ置き場所を使う */
+export type SandboxScope = SandboxSession & { release(): void };
 
 export type SandboxSession = {
   readonly status: SandboxRecord["status"];
@@ -159,6 +183,13 @@ export type SandboxSession = {
    * sandbox.outside の段は null（outside の段は、包まなかったことを記録する）
    */
   wrapper(stage: SandboxStage, cwd: string, extra?: WrapperExtra): CommandWrapper | null;
+  /**
+   * 依存のキャッシュを分け合う範囲を始める（#407）。base-setup は作業役の起動の前の setup だけが使い、release すると、
+   * その後の段に渡す「元」になる。group は元からの写しで始め、release で消す。範囲を使わないコマンドは起動ごとの写しを使う
+   */
+  scope(kind: "base-setup" | "group"): SandboxScope;
+  /** 最後に包んだコマンドが落ちたとき、サンドボックスが止めた取得先と書き込みから、直し方を書いた文。心当たりがなければ null */
+  failureNote(): Promise<string | null>;
   /** 包まずに外で動かしたコマンドを記録する（中で動かない道具。スマホの OS ごとの E2E など） */
   outside(stage: SandboxStage, command: string, reason: string): void;
   /** 最後に包んだ記録し直しに、経路がなくて届かなかった送信の数を残す。数を読めなければ null（docs/decisions.md「#383」） */
@@ -187,6 +218,10 @@ export type OpenSandboxOptions = {
   readonly env: NodeJS.ProcessEnv;
   /** 実行記録の置き場所。作業役と評価役の hook が記録を書く */
   readonly runDir?: string;
+  /** 前のセッションが残した依存のキャッシュの元を使う（`okloom eval` の採点。#407） */
+  readonly reuseCache?: boolean;
+  /** close で依存のキャッシュを消さずに残す（`okloom eval` の採点に渡すため。呼ぶ側が消す） */
+  readonly keepCache?: boolean;
   /** observe で、許していない接続先に接続するたびに呼ぶ（`okloom init --commands --run` の案。docs/decisions.md「#374」） */
   readonly onObservedHost?: (host: string) => void;
   /** テスト用。省略時は process.platform */
@@ -304,11 +339,80 @@ export function registryHosts(projectAbs: string, packs: readonly StackPack[]): 
     const present = pack.sandbox.lockFiles.filter((file) => existsSync(join(projectAbs, file)));
     if (present.length === 0) continue;
     for (const host of pack.sandbox.registries) hosts.add(host);
+    for (const download of usedDownloads(projectAbs, pack)) {
+      for (const host of download.hosts) hosts.add(host);
+    }
     for (const file of present) {
       for (const host of urlHostsIn(readFileSync(join(projectAbs, file), "utf8"))) hosts.add(host);
     }
   }
   return [...hosts].sort();
+}
+
+/** パックの lock ファイルのうち、プロジェクトにあるもの */
+const lockFilesIn = (projectAbs: string, pack: StackPack): string[] =>
+  (pack.sandbox?.lockFiles ?? []).map((f) => join(projectAbs, f)).filter((f) => existsSync(f));
+
+/** プロジェクトの lock ファイルの依存が、レジストリのほかから取ってくるもの */
+function usedDownloads(projectAbs: string, pack: StackPack): PackDownload[] {
+  const locks = lockFilesIn(projectAbs, pack).map((file) => readFileSync(file, "utf8"));
+  return (pack.sandbox?.downloads ?? []).filter((download) =>
+    locks.some((lock) => lock.includes(download.lockMarker)),
+  );
+}
+
+/** 作業役の起動の前の setup にだけ許す取得先（#407） */
+export function baseSetupHosts(projectAbs: string, packs: readonly StackPack[]): string[] {
+  const hosts = packs.flatMap((pack) =>
+    usedDownloads(projectAbs, pack).flatMap((download) => download.baseSetupHosts),
+  );
+  return [...new Set(hosts)].sort();
+}
+
+/**
+ * 依存のキャッシュの置き場所のうち、実行ごとの場所に移すものと、決まった値で渡す環境変数（#407）。スタックパックの知識
+ * （プロジェクトに lock ファイルがあるパックだけ）と、設定の sandbox.cacheEnv から決める。利用者の置き場所を設定の
+ * sandbox.allowWrite が許しているもの（user）と、環境変数にパスでない値が入っているもの（道具ごとの特別な指定）は移さない
+ */
+export function cachePlan(options: {
+  readonly projectAbs: string;
+  readonly packs: readonly StackPack[];
+  readonly cacheEnv: readonly string[];
+  readonly allowed: readonly string[];
+  readonly env: NodeJS.ProcessEnv;
+  readonly platform: NodeJS.Platform;
+}): {
+  readonly moved: readonly CacheVar[];
+  readonly user: readonly string[];
+  readonly fixedEnv: Readonly<Record<string, string>>;
+} {
+  const { projectAbs, packs, allowed, env, platform } = options;
+  const used = packs.filter((pack) => lockFilesIn(projectAbs, pack).length > 0);
+  const known: { env: string; share: CacheShare; userDir: string | null }[] = used.flatMap((pack) =>
+    [
+      ...(pack.sandbox?.caches ?? []),
+      ...usedDownloads(projectAbs, pack).flatMap((download) => download.caches),
+    ].map((cache) => ({
+      env: cache.env,
+      share: cache.share,
+      userDir: platform === "darwin" ? cache.userDir.darwin : cache.userDir.linux,
+    })),
+  );
+  for (const name of options.cacheEnv) known.push({ env: name, share: "copy", userDir: null });
+  const moved: CacheVar[] = [];
+  const user: string[] = [];
+  const seen = new Set<string>();
+  for (const cache of known) {
+    if (seen.has(cache.env)) continue;
+    seen.add(cache.env);
+    const value = env[cache.env];
+    if (value !== undefined && value !== "" && !isAbsolute(value)) continue;
+    const dir = userCacheDir(cache.env, cache.userDir, env, platform);
+    if (dir !== null && allowed.some((root) => isInsidePath(realOrSelf(dir), root))) {
+      user.push(cache.env);
+    } else moved.push({ env: cache.env, share: cache.share, userDir: dir });
+  }
+  return { moved, user, fixedEnv: Object.assign({}, ...used.map((pack) => pack.sandbox?.env)) };
 }
 
 /** claude の接続先。ANTHROPIC_BASE_URL（LLM のゲートウェイ）があれば、そのホストも */
@@ -715,6 +819,10 @@ function plainSession(
   return {
     status,
     wrapper: () => null,
+    scope() {
+      return { ...this, release: () => {} };
+    },
+    failureNote: async () => null,
     outside: () => {},
     unrouted: () => {},
     record: () => record,
@@ -804,17 +912,36 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
   const temps = [...new Set([tmpdir(), "/tmp", ...(platform === "darwin" ? ["/private/tmp"] : [])])]
     .filter((dir) => existsSync(dir))
     .map(realOrSelf);
+  const allowedByUser = settings.allowWrite.map((path) =>
+    realOrSelf(isAbsolute(expandHome(path)) ? expandHome(path) : resolve(options.projectAbs, path)),
+  );
   const writable = [
     realOrSelf(options.worktreeDir),
     ...gitWritable(common),
     ...temps,
-    ...settings.allowWrite.map((path) =>
-      realOrSelf(
-        isAbsolute(expandHome(path)) ? expandHome(path) : resolve(options.projectAbs, path),
-      ),
-    ),
+    ...allowedByUser,
   ];
-  const denyWrite = [join(common, "hooks"), join(common, "config"), ...packageDirs()];
+  const plan = cachePlan({
+    projectAbs: options.projectAbs,
+    packs: options.packs,
+    cacheEnv: settings.cacheEnv,
+    allowed: allowedByUser,
+    env: options.env,
+    platform,
+  });
+  const caches: CacheStore = openCacheStore({
+    root: cacheRootOf(realOrSelf(options.worktreeDir)),
+    vars: plan.moved,
+    fixedEnv: plan.fixedEnv,
+    reuse: options.reuseCache === true,
+  });
+  const denyWrite = [
+    join(common, "hooks"),
+    join(common, "config"),
+    ...packageDirs(),
+    // 許した一時ディレクトリの中に worktree があっても、キャッシュの元は書かせない
+    caches.base,
+  ];
   const cwdWritable =
     platform === "linux" &&
     mode === "enforce" &&
@@ -834,6 +961,9 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     registries: registryHosts(options.projectAbs, options.packs),
     allow: settings.allow.filter((host) => !srt.denied.has(host)),
   };
+  const baseOnlyHosts = baseSetupHosts(options.projectAbs, options.packs).filter(
+    (host) => !srt.denied.has(host) && !parts.registries.includes(host),
+  );
   const network = SANDBOX_STAGES.map((stage) => ({ stage, hosts: stageHosts(stage, parts) }));
   /** 段ごとに、起動のときに足した接続先（パックがその道具に書いたレジストリ） */
   const extraHosts = new Map<SandboxStage, Set<string>>();
@@ -1001,42 +1131,78 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
   }
   srt.sessions.add(state);
 
-  return {
-    status: "active",
-    wrapper(stage, cwd, extra = {}) {
-      if ((settings.outside as readonly string[]).includes(stage)) {
-        return {
-          inside: false,
-          wrap: async (command) => {
-            entries.push({
-              stage,
-              command: command.slice(0, COMMAND_CHARS),
-              status: "outside",
-              reason: `設定の sandbox.outside に ${stage as SandboxOutsideStage} があるので外で動かしました`,
-              id: null,
-              roots: [],
-              denies: [],
-              denied: noDenied(),
-            });
-            return { command, finish: () => {} };
-          },
-        };
+  /** cache は、範囲の置き場所。なければ起動ごとに作って消す */
+  const wrapperIn = (
+    stage: SandboxStage,
+    cwd: string,
+    extra: WrapperExtra,
+    cache: (() => CacheUse) | null,
+    baseSetup: boolean,
+  ): CommandWrapper => {
+    /** 起動 1 回の置き場所。複雑さの道具は、プロジェクトの依存を使わない */
+    const openCaches = (): { uses: CacheUse[]; env: Record<string, string>; done: () => void } => {
+      const own: CacheUse[] = [];
+      const uses: CacheUse[] = [];
+      if (stage !== "complexity" && plan.moved.length > 0) {
+        const use = cache === null ? caches.open("use") : cache();
+        if (cache === null) own.push(use);
+        uses.push(use);
       }
-      const added = (extra.hosts ?? []).filter((host) => !srt.denied.has(host));
-      extraHosts.set(stage, new Set([...(extraHosts.get(stage) ?? []), ...added]));
-      const hosts = [
-        ...new Set([...(network.find((n) => n.stage === stage)?.hosts ?? []), ...added]),
-      ];
+      const names = extra.toolCacheEnv ?? [];
+      if (names.length > 0) {
+        const use = caches.empty(names);
+        own.push(use);
+        uses.push(use);
+      }
       return {
-        inside: true,
+        uses,
+        env: Object.assign({ ...plan.fixedEnv }, ...uses.map((use) => use.env)),
+        done: () => {
+          for (const use of own) use.release();
+        },
+      };
+    };
+    if ((settings.outside as readonly string[]).includes(stage)) {
+      return {
+        inside: false,
         wrap: async (command) => {
-          const id = randomBytes(16).toString("base64url");
-          const scope = scopeOf(stage, cwd, extra.writable ?? []);
-          if (mode === "enforce" && (stage === "worker" || stage === "evaluator")) {
-            // srt は、ない場所への許可を飛ばすので、先に作る
-            for (const name of [...CLAUDE_WRITABLE, PLUGIN_DATA_DIR])
-              mkdirSync(join(claudeDir, name), { recursive: true });
-          }
+          const opened = openCaches();
+          entries.push({
+            stage,
+            command: command.slice(0, COMMAND_CHARS),
+            status: "outside",
+            reason: `設定の sandbox.outside に ${stage as SandboxOutsideStage} があるので外で動かしました`,
+            id: null,
+            roots: [],
+            denies: [],
+            denied: noDenied(),
+          });
+          return { command, env: opened.env, finish: opened.done };
+        },
+      };
+    }
+    const added = [...(extra.hosts ?? []), ...(baseSetup ? baseOnlyHosts : [])].filter(
+      (host) => !srt.denied.has(host),
+    );
+    extraHosts.set(stage, new Set([...(extraHosts.get(stage) ?? []), ...added]));
+    const hosts = [
+      ...new Set([...(network.find((n) => n.stage === stage)?.hosts ?? []), ...added]),
+    ];
+    return {
+      inside: true,
+      wrap: async (command) => {
+        const id = randomBytes(16).toString("base64url");
+        if (mode === "enforce" && (stage === "worker" || stage === "evaluator")) {
+          // srt は、ない場所への許可を飛ばすので、先に作る
+          for (const name of [...CLAUDE_WRITABLE, PLUGIN_DATA_DIR])
+            mkdirSync(join(claudeDir, name), { recursive: true });
+        }
+        const opened = openCaches();
+        try {
+          const scope = scopeOf(stage, cwd, [
+            ...(extra.writable ?? []),
+            ...opened.uses.map((use) => use.dir),
+          ]);
           const wrapped = await srt.manager.wrapWithSandbox(
             command,
             undefined,
@@ -1064,13 +1230,48 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           });
           return {
             command: wrapped,
+            env: opened.env,
             finish: () => {
               srt.manager.unregisterCommandNetworkLists(id);
               srt.manager.cleanupAfterCommand();
+              opened.done();
             },
           };
-        },
+        } catch (error) {
+          opened.done();
+          throw error;
+        }
+      },
+    };
+  };
+
+  const session: SandboxSession = {
+    status: "active",
+    wrapper: (stage, cwd, extra = {}) => wrapperIn(stage, cwd, extra, null, false),
+    scope(kind) {
+      const baseSetup = kind === "base-setup";
+      let use: CacheUse | null = null;
+      const cache = (): CacheUse => {
+        use ??= caches.open(baseSetup ? "base" : "use");
+        return use;
       };
+      return {
+        ...session,
+        // 範囲の中で始めた範囲は、外の範囲と同じ置き場所を使う（外の範囲が終わるときに片付く）
+        scope() {
+          return { ...this, release: () => {} };
+        },
+        wrapper: (stage, cwd, extra = {}) => wrapperIn(stage, cwd, extra, cache, baseSetup),
+        release: () => use?.release(),
+      };
+    },
+    async failureNote() {
+      if (mode !== "enforce") return null;
+      await settle();
+      const entry = entries.at(-1);
+      return entry === undefined || entry.status === "outside"
+        ? null
+        : deniedNote(deniedOf(entry), baseOnlyHosts);
     },
     outside(stage, command, reason) {
       entries.push({
@@ -1100,6 +1301,10 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           hosts: [...new Set([...hosts, ...(extraHosts.get(stage) ?? [])])].sort(),
         })),
         writable,
+        caches: [
+          ...plan.moved.map((v) => ({ env: v.env, place: "moved" as const })),
+          ...plan.user.map((env) => ({ env, place: "user" as const })),
+        ],
         ...(cwdWritable ? { cwdWritable: true as const } : {}),
         commands: entries.map((entry) => ({
           stage: entry.stage,
@@ -1126,9 +1331,73 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
       closed = true;
       unsubscribe();
       srt.sessions.delete(state);
+      if (options.keepCache !== true) {
+        try {
+          caches.remove();
+        } catch {
+          // 片付けられなくても結末は変えない（okloom clean が消す）
+        }
+      }
       await releaseShared(srt);
     },
   };
+  return session;
+}
+
+/** 記録に書く、書き込みを止めた場所の数 */
+const PLACES_LIMIT = 5;
+
+/**
+ * 止めた書き込みのうち家の中のものを、道具の置き場所の単位（`~/.cache/<名前>`・`~/.<名前>` など）にまとめる。
+ * 公開されるコメントにも書くので、利用者の名前の入る絶対パスと、家の外のパスは書かない
+ */
+export function deniedPlaces(denied: readonly string[], home: string = homedir()): string[] {
+  const places = new Set<string>();
+  for (const line of denied) {
+    const { kind, path } = readDenied(line);
+    if (kind !== "write" || path === null || !isInsidePath(path, home) || path === home) continue;
+    const parts = path.slice(home.length + 1).split("/");
+    const depth =
+      parts[0] === ".cache" || parts[0] === ".config"
+        ? 2
+        : (parts[0] === ".local" && ["share", "state"].includes(parts[1] ?? "")) ||
+            (parts[0] === "Library" && parts[1] === "Caches")
+          ? 3
+          : 1;
+    places.add(`~/${parts.slice(0, depth).join("/")}`);
+  }
+  return [...places].slice(0, PLACES_LIMIT);
+}
+
+/** 落ちたコマンドで止めた操作から、作業役と人の両方に分かる直し方の文を作る。心当たりがなければ null */
+export function deniedNote(
+  denied: readonly string[],
+  baseOnlyHosts: readonly string[],
+): string | null {
+  const { hosts } = deniedCounts(denied);
+  const isBaseOnly = (host: string): boolean => baseOnlyHosts.includes(host.replace(/:\d+$/, ""));
+  const baseOnly = hosts.filter(isBaseOnly);
+  const others = hosts.filter((host) => !isBaseOnly(host));
+  const places = deniedPlaces(denied);
+  const list = (items: readonly string[]): string => items.map((i) => `\`${i}\``).join("、");
+  const notes = [
+    ...(baseOnly.length === 0
+      ? []
+      : [
+          `サンドボックスが取得を止めました（${list(baseOnly)}）。誰でも中身を置ける取得先なので、作業役の起動の前の setup にだけ許し、作業役のコードが動いた後の段には許していません。ブラウザなど、ここから取るものの版を変えたときに起きます。作業役は、版を元に戻して完了条件を満たせるならそうしてください。版を変える必要があるなら、人が版の変更だけを先にベースのブランチに入れて、Issue をもう一度動かしてください`,
+        ]),
+    ...(others.length === 0
+      ? []
+      : [
+          `サンドボックスが、許していない接続先への接続を止めました（${list(others)}）。要る接続先なら、人が設定の sandbox.allow に足してください`,
+        ]),
+    ...(places.length === 0
+      ? []
+      : [
+          `サンドボックスが、家のディレクトリへの書き込みを止めました（${list(places)}。落ちた原因とは限りません）。依存のキャッシュなら、その道具の置き場所を決める環境変数の名前を、人が設定の sandbox.cacheEnv に足すと、実行ごとの場所に移ります。利用者の場所に書かせてよいなら sandbox.allowWrite に足してください`,
+        ]),
+  ];
+  return notes.length === 0 ? null : notes.join("。");
 }
 
 const STAGE_LABELS: Record<SandboxStage, string> = {
@@ -1251,6 +1520,19 @@ export function formatSandboxSection(record: SandboxRecord): string {
         continue;
       lines.push(
         `- 許した接続先（${STAGE_LABELS[stage]}）：${hosts.length === 0 ? "なし" : hosts.map((h) => `\`${h}\``).join("、")}`,
+      );
+    }
+    const cachesAt = (place: "moved" | "user"): string =>
+      (record.caches ?? [])
+        .filter((c) => c.place === place)
+        .map((c) => `\`${c.env}\``)
+        .join("、");
+    if (cachesAt("moved") !== "") {
+      lines.push(`- 依存のキャッシュ：実行ごとの場所に移しました（${cachesAt("moved")}）`);
+    }
+    if (cachesAt("user") !== "") {
+      lines.push(
+        `- 依存のキャッシュ：設定の sandbox.allowWrite が許しているので、利用者の場所をそのまま使いました（${cachesAt("user")}。中のコマンドが書いたものを、ほかの実行と利用者の道具も使います）`,
       );
     }
     const sandboxed = record.commands.filter((c) => c.status === "sandboxed");

@@ -15,10 +15,14 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import { after, test } from "node:test";
 import { perfBaseWrapper, perfWrappers } from "./perf.ts";
 import {
+  baseSetupHosts,
   broadAllowed,
   type CommandWrapper,
+  cachePlan,
   claudeHosts,
   deniedHost,
+  deniedNote,
+  deniedPlaces,
   formatSandboxSection,
   isDeniedWrite,
   openSandbox,
@@ -121,7 +125,7 @@ test("効かない OS では、理由を持った unavailable のセッション
   assert.match(unsupportedReason("win32") ?? "", /Windows のネイティブでは効きません/);
   const session = await openSandbox({
     mode: "enforce",
-    settings: { allow: [], deny: [], allowWrite: [], outside: [] },
+    settings: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: [] },
     worktreeDir: dir,
     projectAbs: dir,
     gitCommonDir: join(dir, ".git"),
@@ -137,7 +141,7 @@ test("効かない OS では、理由を持った unavailable のセッション
   await session.close();
   const off = await openSandbox({
     mode: "off",
-    settings: { allow: [], deny: [], allowWrite: [], outside: [] },
+    settings: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: [] },
     worktreeDir: dir,
     projectAbs: dir,
     gitCommonDir: join(dir, ".git"),
@@ -403,7 +407,7 @@ const openFake = (
 ) =>
   openSandbox({
     mode: "enforce",
-    settings: { allow: [], deny: [], allowWrite, outside: [] },
+    settings: { allow: [], deny: [], allowWrite, cacheEnv: [], outside: [] },
     worktreeDir: dir,
     projectAbs: dir,
     gitCommonDir: dir,
@@ -552,7 +556,7 @@ test("性能の比較：プロジェクトがサブディレクトリにあっ�
     mkdirSync(join(base.worktree, project), { recursive: true });
     const session = await openSandbox({
       mode: "enforce",
-      settings: { allow: [], deny: [], allowWrite: [], outside: [] },
+      settings: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: [] },
       worktreeDir: worktree,
       projectAbs: workDir,
       gitCommonDir: join(root, "git"),
@@ -569,7 +573,12 @@ test("性能の比較：プロジェクトがサブディレクトリにあっ�
       return fake.filesystems.at(-1)?.allowWrite ?? [];
     };
     const perfDir = join(root, "perf-1");
-    const { old, new: candidate } = perfWrappers(session, perfBase, workDir, perfDir);
+    const { old, new: candidate } = perfWrappers(
+      { old: session, new: session },
+      perfBase,
+      workDir,
+      perfDir,
+    );
     const allowed = await allowOf(candidate);
     assert.ok(allowed.includes(worktree), allowed.join("\n"));
     // 性能の比較のコマンドは、結果のディレクトリに書ける。隣のログには書けない
@@ -605,7 +614,7 @@ const openWith = (options: {
 }) =>
   openSandbox({
     mode: options.mode ?? "enforce",
-    settings: { allow: [], deny: options.deny ?? [], allowWrite: [], outside: [] },
+    settings: { allow: [], deny: options.deny ?? [], allowWrite: [], cacheEnv: [], outside: [] },
     worktreeDir: dir,
     projectAbs: dir,
     gitCommonDir: dir,
@@ -868,7 +877,7 @@ async function filesystemOf(options: {
   mkdirSync(runDir, { recursive: true });
   const session = await openSandbox({
     mode: options.mode ?? "enforce",
-    settings: { allow: [], deny: [], allowWrite: [], outside: [] },
+    settings: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: [] },
     worktreeDir: spell(worktree),
     projectAbs: spell(worktree),
     gitCommonDir: spell(common),
@@ -1022,7 +1031,7 @@ test("Linux の enforce で、okloom を動かしたディレクトリが書け�
   ] as const) {
     const session = await openSandbox({
       mode,
-      settings: { allow: [], deny: [], allowWrite: [], outside: [] },
+      settings: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: [] },
       worktreeDir: dir,
       projectAbs: dir,
       gitCommonDir: dir,
@@ -1040,4 +1049,208 @@ test("Linux の enforce で、okloom を動かしたディレクトリが書け�
     assert.equal(record.cwdWritable, flagged ? true : undefined, label);
     assert.equal(sandboxUnverifiedItems(record).includes(SANDBOX_CWD_WRITABLE), flagged, label);
   }
+});
+
+const LOCK_WITH_BROWSER = JSON.stringify({ packages: { "node_modules/playwright-core": {} } });
+/** lock ファイルだけのプロジェクト */
+const lockedProject = (name: string, files: Record<string, string>): string => {
+  const project = join(realpathSync.native(dir), name);
+  mkdirSync(project, { recursive: true });
+  for (const [file, content] of Object.entries(files)) writeFileSync(join(project, file), content);
+  return project;
+};
+
+test("依存のキャッシュ：使っているパックの置き場所と sandbox.cacheEnv を移す。使っていないパックとブラウザは足さない（#407）", () => {
+  const planOf = (project: string, options: Partial<Parameters<typeof cachePlan>[0]> = {}) =>
+    cachePlan({
+      projectAbs: project,
+      packs: loadPacks(),
+      cacheEnv: [],
+      allowed: [],
+      env: {},
+      platform: "linux",
+      ...options,
+    });
+  const names = (plan: ReturnType<typeof cachePlan>) =>
+    plan.moved.map((v) => `${v.env}:${v.share}`);
+  const none = planOf(lockedProject("cache-none", {}), { cacheEnv: ["CARGO_HOME"] });
+  assert.deepEqual(names(none), ["CARGO_HOME:copy"]);
+  assert.deepEqual(none.fixedEnv, {});
+  const uv = planOf(lockedProject("cache-uv", { "uv.lock": "" }), { cacheEnv: ["UV_CACHE_DIR"] });
+  assert.deepEqual(names(uv), ["UV_CACHE_DIR:copy", "UV_TOOL_DIR:copy"]);
+  assert.deepEqual(uv.fixedEnv, { UV_LINK_MODE: "copy" });
+  const npm = lockedProject("cache-npm", { "package-lock.json": "{}" });
+  assert.deepEqual(names(planOf(npm)), ["npm_config_cache:copy"]);
+  assert.deepEqual(baseSetupHosts(npm, loadPacks()), []);
+  const web = lockedProject("cache-web", { "package-lock.json": LOCK_WITH_BROWSER });
+  assert.deepEqual(names(planOf(web)), ["npm_config_cache:copy", "PLAYWRIGHT_BROWSERS_PATH:link"]);
+  assert.deepEqual(baseSetupHosts(web, loadPacks()), ["storage.googleapis.com"]);
+  assert.ok(registryHosts(web, loadPacks()).includes("cdn.playwright.dev"));
+  assert.ok(!registryHosts(web, loadPacks()).includes("storage.googleapis.com"));
+  // パスでない値（node_modules の中に置く PLAYWRIGHT_BROWSERS_PATH=0 など）は、利用者の指定のまま
+  assert.deepEqual(names(planOf(web, { env: { PLAYWRIGHT_BROWSERS_PATH: "0" } })), [
+    "npm_config_cache:copy",
+  ]);
+});
+
+test("依存のキャッシュ：設定の sandbox.allowWrite が利用者の場所を許している道具だけ、移さない（#407）", {
+  skip: process.platform === "win32" && "サンドボックスは Windows では動かない",
+}, () => {
+  const project = lockedProject("cache-allowed", { "uv.lock": "" });
+  const own = join(realpathSync.native(dir), "own-uv");
+  const plan = cachePlan({
+    projectAbs: project,
+    packs: loadPacks(),
+    cacheEnv: [],
+    allowed: [own],
+    env: { UV_CACHE_DIR: join(own, "cache") },
+    platform: "linux",
+  });
+  assert.deepEqual(plan.user, ["UV_CACHE_DIR"]);
+  assert.deepEqual(
+    plan.moved.map((v) => v.env),
+    ["UV_TOOL_DIR"],
+  );
+});
+
+test("範囲：作業役の前の setup の後は元に書けず、範囲の中で置き場所を分け合い、外で動かす段でも移す。閉じると消す（#407）", async () => {
+  const fake = fakeSrt(() => {});
+  const project = lockedProject("cache-scope", { "package-lock.json": LOCK_WITH_BROWSER });
+  const openIn = (keepCache: boolean, reuseCache = false) =>
+    openSandbox({
+      mode: "enforce",
+      settings: { allow: [], deny: [], allowWrite: [], cacheEnv: ["DEMO_CACHE"], outside: ["e2e"] },
+      worktreeDir: project,
+      projectAbs: project,
+      gitCommonDir: join(dir, "git"),
+      packs: loadPacks(),
+      // 利用者の本物のブラウザの場所を見ない
+      env: { ...claudeEnv, PLAYWRIGHT_BROWSERS_PATH: join(dir, "no-browsers") },
+      platform: "linux",
+      loadSrt: async () => fake.srt,
+      srtVersion: () => SRT_VERSION,
+      keepCache,
+      reuseCache,
+    });
+  const root = `${project}-cache`;
+  const session = await openIn(true);
+  const wrap = async (wrapper: CommandWrapper | null) => {
+    const wrapped = await wrapper?.wrap("command");
+    assert.ok(wrapped);
+    return { ...wrapped, place: wrapped.env.DEMO_CACHE ?? "", files: fake.filesystems.at(-1) };
+  };
+
+  const base = session.scope("base-setup");
+  const setup = await wrap(base.wrapper("setup", project));
+  assert.equal(setup.place, join(root, "base-new", "DEMO_CACHE"));
+  assert.ok(setup.files?.allowWrite.includes(join(root, "base-new")));
+  writeFileSync(join(setup.place, "a.txt"), "元");
+  setup.finish();
+  base.release();
+
+  const gate = session.scope("group");
+  const first = await wrap(gate.wrapper("setup", project));
+  const second = await wrap(gate.wrapper("check", project));
+  const outside = await wrap(gate.wrapper("e2e", project));
+  const alone = await wrap(session.wrapper("worker", project));
+  assert.equal(first.place, second.place);
+  assert.equal(first.place, outside.place, "外で動かす段でも移す");
+  assert.notEqual(first.place, alone.place);
+  assert.equal(readFileSync(join(alone.place, "a.txt"), "utf8"), "元");
+  for (const files of [first.files, alone.files]) {
+    assert.ok(files?.denyWrite.includes(join(root, "base")), JSON.stringify(files));
+    assert.ok(!files?.allowWrite.includes(root), JSON.stringify(files));
+  }
+  // 複雑さの道具は、道具の置き場所だけを空で渡す
+  const tool = await wrap(session.wrapper("complexity", project, { toolCacheEnv: ["TOOL"] }));
+  assert.equal(tool.env.DEMO_CACHE, undefined);
+  assert.match(tool.env.TOOL ?? "", /-cache[\\/]tool-\d+[\\/]TOOL$/);
+  for (const wrapped of [first, second, outside, alone, tool]) wrapped.finish();
+  assert.equal(existsSync(alone.place), false);
+  assert.equal(existsSync(first.place), true, "範囲が終わるまで残る");
+  gate.release();
+  assert.equal(existsSync(first.place), false);
+  await session.close();
+  assert.equal(existsSync(join(root, "base")), true, "keepCache なら元を残す");
+  assert.deepEqual(session.record().caches, [
+    { env: "npm_config_cache", place: "moved" },
+    { env: "PLAYWRIGHT_BROWSERS_PATH", place: "moved" },
+    { env: "DEMO_CACHE", place: "moved" },
+  ]);
+  assert.match(
+    formatSandboxSection(session.record()),
+    /依存のキャッシュ：実行ごとの場所.*DEMO_CACHE/,
+  );
+
+  const grading = await openIn(false, true);
+  const reused = await wrap(grading.wrapper("check", project));
+  assert.equal(readFileSync(join(reused.place, "a.txt"), "utf8"), "元");
+  reused.finish();
+  await grading.close();
+  assert.equal(existsSync(root), false);
+});
+
+test("取得先のうち誰でも中身を置けるものは、作業役の前の setup にだけ許し、後の段で止まったら理由と直し方を返す（#407）", async () => {
+  const fake = fakeSrt(() => {});
+  const project = lockedProject("cache-hosts", { "package-lock.json": LOCK_WITH_BROWSER });
+  const lists: string[][] = [];
+  fake.srt.SandboxManager.registerCommandNetworkLists = (_id, lists_) => {
+    lists.push([...(lists_.allowedDomains ?? [])]);
+  };
+  const session = await openSandbox({
+    mode: "enforce",
+    settings: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: [] },
+    worktreeDir: project,
+    projectAbs: project,
+    gitCommonDir: join(dir, "git"),
+    packs: loadPacks(),
+    env: { ...claudeEnv, PLAYWRIGHT_BROWSERS_PATH: join(dir, "no-browsers") },
+    platform: "linux",
+    loadSrt: async () => fake.srt,
+    srtVersion: () => SRT_VERSION,
+  });
+  const base = session.scope("base-setup");
+  (await base.wrapper("setup", project)?.wrap("setup"))?.finish();
+  assert.ok(lists.at(-1)?.includes("storage.googleapis.com"), JSON.stringify(lists));
+  base.release();
+  const gate = session.scope("group");
+  (await gate.wrapper("setup", project)?.wrap("setup"))?.finish();
+  assert.ok(!lists.at(-1)?.includes("storage.googleapis.com"), JSON.stringify(lists));
+  assert.ok(lists.at(-1)?.includes("cdn.playwright.dev"), JSON.stringify(lists));
+  assert.equal(await session.failureNote(), null);
+  fake.add(
+    fake.ids.at(-1) ?? "",
+    "deny network-outbound storage.googleapis.com:443 (許していない)",
+  );
+  const note = (await session.failureNote()) ?? "";
+  assert.match(note, /storage\.googleapis\.com:443/);
+  assert.match(note, /作業役の起動の前の setup にだけ許し/);
+  assert.match(note, /版の変更だけを先にベースのブランチに入れて/);
+  gate.release();
+  await session.close();
+});
+
+test("止めた書き込みは、家の中の道具の置き場所の単位にまとめ、家の外と利用者の名前の入るパスは書かない（#407）", {
+  skip: process.platform === "win32" && "サンドボックスは Windows では動かない",
+}, () => {
+  const home = "/home/someone";
+  const denied = [
+    `deny openat ${home}/.cargo/registry/index/a`,
+    `deny openat ${home}/.cargo/.package-cache`,
+    `node(1) deny(1) file-write-create ${home}/.cache/demo/a/b`,
+    `deny openat ${home}/.local/share/demo/store/v3`,
+    `deny openat ${home}/Library/Caches/demo/x`,
+    "deny openat /etc/passwd",
+    "deny network-outbound example.com:443 (許していない)",
+  ];
+  assert.deepEqual(deniedPlaces(denied, home), [
+    "~/.cargo",
+    "~/.cache/demo",
+    "~/.local/share/demo",
+    "~/Library/Caches/demo",
+  ]);
+  const note = deniedNote([`deny openat ${homedir()}/.cargo/registry/a`, denied.at(-1) ?? ""], []);
+  assert.match(note ?? "", /`~\/\.cargo`.*sandbox\.cacheEnv/);
+  assert.match(note ?? "", /example\.com:443.*sandbox\.allow に足して/);
+  assert.equal(deniedNote([], ["storage.googleapis.com"]), null);
 });

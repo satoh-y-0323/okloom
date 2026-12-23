@@ -236,6 +236,40 @@ export type PackScaffold = {
 export type PackSandbox = {
   readonly lockFiles: readonly string[];
   readonly registries: readonly string[];
+  /** 依存のキャッシュの置き場所（#407）。書かなければ空 */
+  readonly caches: readonly PackCache[];
+  /**
+   * 決まった値で渡す環境変数（#407）。外で動かす段にも渡す。入れた依存とキャッシュがファイルの実体を分け合わないようにする
+   * 設定など。書かなければ空
+   */
+  readonly env: Readonly<Record<string, string>>;
+  /** プロジェクトの依存が、レジストリのほかから取ってくるもの（ブラウザなど。#407）。書かなければ空 */
+  readonly downloads: readonly PackDownload[];
+  readonly sources: readonly Source[];
+};
+
+/** 段に、元のキャッシュをどう渡すか（sandbox-cache.ts） */
+export const CACHE_SHARES = ["copy", "link"] as const;
+export type CacheShare = (typeof CACHE_SHARES)[number];
+
+/** 置き場所を決める環境変数 1 つ（docs/decisions.md「#407」） */
+export type PackCache = {
+  readonly env: string;
+  readonly share: CacheShare;
+  /** 利用者の既定の置き場所（`~/` で始まる）。設定の sandbox.allowWrite がここを許していれば移さない */
+  readonly userDir: { readonly linux: string; readonly darwin: string };
+};
+
+/** 依存の道具が、レジストリのほかから取ってくるもの */
+export type PackDownload = {
+  readonly name: string;
+  /** lock ファイルにこの文字列があれば、プロジェクトが使っているとみなす */
+  readonly lockMarker: string;
+  /** レジストリと同じ段で許す取得先 */
+  readonly hosts: readonly string[];
+  /** 誰でも中身を置けるなどの理由で、作業役の起動の前の setup にだけ許す取得先 */
+  readonly baseSetupHosts: readonly string[];
+  readonly caches: readonly PackCache[];
   readonly sources: readonly Source[];
 };
 
@@ -485,12 +519,67 @@ function readToolSandbox(value: unknown, path: string): PackToolSandbox | null {
   };
 }
 
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function objectList(value: unknown, path: string): Record<string, unknown>[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) fail(path, "配列ではありません");
+  return value.map((item, i) => {
+    if (!isObject(item)) fail(`${path}[${i}]`, "オブジェクトではありません");
+    return item;
+  });
+}
+
+function readCaches(value: unknown, path: string): PackCache[] {
+  return objectList(value, path).map((item, i) => {
+    const at = `${path}[${i}]`;
+    const env = text(item.env, `${at}.env`);
+    if (!ENV_NAME.test(env)) fail(`${at}.env`, `環境変数の名前ではありません（${env}）`);
+    const share = item.share as CacheShare;
+    if (!CACHE_SHARES.includes(share)) {
+      fail(`${at}.share`, `${CACHE_SHARES.join("・")} のどれかではありません`);
+    }
+    if (!isObject(item.userDir)) fail(`${at}.userDir`, "オブジェクトではありません");
+    const dirs = item.userDir;
+    const dirOf = (platform: "linux" | "darwin"): string => {
+      const dir = text(dirs[platform], `${at}.userDir.${platform}`);
+      if (!dir.startsWith("~/")) fail(`${at}.userDir.${platform}`, "`~/` で始まっていません");
+      return dir;
+    };
+    return { env, share, userDir: { linux: dirOf("linux"), darwin: dirOf("darwin") } };
+  });
+}
+
+function readFixedEnv(value: unknown, path: string): Record<string, string> {
+  if (value === undefined) return {};
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const env: Record<string, string> = {};
+  for (const [name, setting] of Object.entries(value)) {
+    if (!ENV_NAME.test(name)) fail(`${path}.${name}`, "環境変数の名前ではありません");
+    env[name] = text(setting, `${path}.${name}`);
+  }
+  return env;
+}
+
 function readPackSandbox(value: unknown, path: string): PackSandbox | null {
   if (value === undefined || value === null) return null;
   if (!isObject(value)) fail(path, "オブジェクトではありません");
   return {
     lockFiles: textList(value.lockFiles, `${path}.lockFiles`),
     registries: readRegistries(value.registries, `${path}.registries`),
+    caches: readCaches(value.caches, `${path}.caches`),
+    env: readFixedEnv(value.env, `${path}.env`),
+    downloads: objectList(value.downloads, `${path}.downloads`).map((item, i) => {
+      const at = `${path}.downloads[${i}]`;
+      return {
+        name: text(item.name, `${at}.name`),
+        lockMarker: text(item.lockMarker, `${at}.lockMarker`),
+        hosts: readRegistries(item.hosts, `${at}.hosts`),
+        baseSetupHosts: readRegistries(item.baseSetupHosts, `${at}.baseSetupHosts`),
+        caches: readCaches(item.caches, `${at}.caches`),
+        sources: readSources(item.sources, `${at}.sources`),
+      };
+    }),
     sources: readSources(value.sources, `${path}.sources`),
   };
 }

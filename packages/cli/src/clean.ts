@@ -40,6 +40,7 @@ import {
   MERGE_LOCK_NAME,
   originLocks,
 } from "./remote-lock.ts";
+import { leftCacheOf, removeTree } from "./sandbox-cache.ts";
 import { hasPendingStagingCleanup, retryRunStagingCleanup } from "./staging-cleanup.ts";
 import { checkedCwd, guardLeftWorktree, worktreeGit } from "./worktree-guard.ts";
 
@@ -188,6 +189,17 @@ export async function cleanRun(
     } else {
       worktreeRemains = true;
       failed.push(`${label}: ${result.out}（変更を確かめてから --force で消せます）`);
+    }
+  }
+  // 途中で止まった実行の依存のキャッシュ（sandbox-cache.ts。decisions.md「#407」）
+  const cache = leftCacheOf(run.worktree);
+  if (cache !== null && !worktreeRemains) {
+    const label = `依存のキャッシュ ${cache}`;
+    try {
+      if (!options.dryRun) removeTree(cache);
+      removed.push(label);
+    } catch (error) {
+      failed.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
   if (options.branches) {
@@ -409,6 +421,7 @@ async function cleanEvals(
     const leftovers = readRunRecords(join(evalDir, "runs")).runs.filter(
       ({ run }) =>
         existsSync(run.worktree) ||
+        leftCacheOf(run.worktree) !== null ||
         git(["show-ref", "--verify", "--quiet", `refs/heads/${run.branch}`], cwd).ok,
     );
     if (leftovers.length === 0) continue;

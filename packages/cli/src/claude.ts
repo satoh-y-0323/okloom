@@ -624,7 +624,11 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
     options.sandbox === undefined || options.sandbox === null
       ? null
       : await options.sandbox.wrap(quoteArgv([invocation.file, ...invocation.prefix, ...args]));
-  const exit = await execute(invocation, args, options, collector, job, wrapped);
+  const launched =
+    wrapped === null
+      ? options
+      : { ...options, env: { ...(options.env ?? process.env), ...wrapped.env } };
+  const exit = await execute(invocation, args, launched, collector, job, wrapped);
   wrapped?.finish();
   // 正常に終わったとき・時間切れ・費用の上限のどれでも、残ったプロセスを止めてから記録を書く（decisions.md「M5 #185」）
   const leftoverProcesses =

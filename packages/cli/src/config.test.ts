@@ -83,7 +83,7 @@ test("最小の設定に既定値を埋める", () => {
     perf: null,
     staging: null,
     poc: { adrDir: "docs/adr" },
-    sandbox: { allow: [], deny: [], allowWrite: [], outside: [] },
+    sandbox: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: [] },
     testQuality: {
       timeoutMs: 600_000,
       maxCcnIncrease: 5,
@@ -169,6 +169,7 @@ test("作業役のサンドボックス（sandbox）を読む。広すぎる接�
       allow: ["registry.example.com", "*.cdn.example.com", "api.example.com:8443"],
       deny: ["bad.example.com"],
       allowWrite: ["~/.cache/tool", "build/"],
+      cacheEnv: [],
       outside: ["e2e", "perf", "complexity", "mutation"],
     },
   });
@@ -178,6 +179,7 @@ test("作業役のサンドボックス（sandbox）を読む。広すぎる接�
     allow: ["registry.example.com", "*.cdn.example.com", "api.example.com:8443"],
     deny: ["bad.example.com"],
     allowWrite: ["~/.cache/tool", "build/"],
+    cacheEnv: [],
     outside: ["e2e", "perf", "complexity", "mutation"],
   });
   const broken = validateConfig({
@@ -205,6 +207,40 @@ test("作業役のサンドボックス（sandbox）を読む。広すぎる接�
     broken.problems.some((p) => p.includes("sandbox.extra")),
     broken.problems.join("\n"),
   );
+});
+
+test("sandbox.cacheEnv：道具の置き場所の環境変数の名前を読み、認証情報・hook・Okloom の内部・起動するものに関わる名前は示す（#407）", () => {
+  const names = ["CARGO_HOME", "GOMODCACHE", "GRADLE_USER_HOME", "npm_config_cache"];
+  const result = validateConfig({
+    ...minimal,
+    sandbox: { cacheEnv: [...names, "CARGO_HOME"] },
+  });
+  assert.ok(result.ok);
+  assert.deepEqual(result.config.sandbox.cacheEnv, names);
+  const refused = [
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "OKLOOM_RUN_ID",
+    "CLAUDE_CONFIG_DIR",
+    "ANTHROPIC_API_KEY",
+    "GIT_CONFIG_GLOBAL",
+    "GH_TOKEN",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "NPM_CONFIG_USERCONFIG",
+    "HTTPS_PROXY",
+    "LD_PRELOAD",
+    "NODE_OPTIONS",
+    "npm_config__authToken",
+    "MY_API_KEY",
+    "A=B",
+    "",
+  ];
+  const problems = problemsOf({ ...minimal, sandbox: { cacheEnv: refused } });
+  for (const [index, name] of refused.entries()) {
+    assert.ok(problems.includes(`sandbox.cacheEnv[${index}]`), `${name} が通りました\n${problems}`);
+  }
 });
 
 test("効かない指示を削る比較（prune）を読む。回数は 3 以上の整数で、不正な値と知らない項目は示す（#350）", () => {
