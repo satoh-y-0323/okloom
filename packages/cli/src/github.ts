@@ -385,18 +385,32 @@ export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
     return login;
   }
 
-  /** リポジトリの既定のブランチ（`gh repo view --json defaultBranchRef`） */
-  defaultBranch(): string {
+  /** `gh repo view --json <項目>` の値 */
+  #repoField(field: string): unknown {
     const args = [
       "repo",
       "view",
       ...(this.#options.repo === undefined ? [] : [this.#options.repo]),
     ];
     const raw = this.#jsonOf(
-      this.#gh([...args, "--json", "defaultBranchRef"], undefined, false),
+      this.#gh([...args, "--json", field], undefined, false),
       "gh repo view",
     );
-    const ref = (raw as Record<string, unknown>).defaultBranchRef;
+    return (raw as Record<string, unknown>)[field];
+  }
+
+  /** リポジトリの画面の URL */
+  repositoryUrl(): string {
+    const url = this.#repoField("url");
+    if (typeof url !== "string" || url === "") {
+      throw new GitHubError("gh repo view の出力に url がありません");
+    }
+    return url;
+  }
+
+  /** リポジトリの既定のブランチ（`gh repo view --json defaultBranchRef`） */
+  defaultBranch(): string {
+    const ref = this.#repoField("defaultBranchRef");
     const name =
       typeof ref === "object" && ref !== null ? (ref as Record<string, unknown>).name : undefined;
     if (typeof name !== "string" || name === "") {

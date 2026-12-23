@@ -1,6 +1,6 @@
 /**
- * 作業役・評価役・検証ゲート・ベースの check・性能の比較・テストの品質の道具のコマンドを、Anthropic の sandbox-runtime
- * （srt）で包む（docs/decisions.md「#348」「#372」）。
+ * 作業役・評価役・検証ゲート・ベースの check・性能の比較・テストの品質の道具・現在の動作の記録し直し・
+ * `okloom eval` の採点のコマンドを、Anthropic の sandbox-runtime（srt）で包む（docs/decisions.md「#348」「#372」「#383」）。
  * srt を呼ぶのはこのファイルだけ。外への書き込みと、許していない接続先への接続を、macOS は Seatbelt、Linux は bubblewrap と
  * ネットワーク名前空間とプロキシで止める。Windows のネイティブと、道具が足りない Linux では効かない理由を記録して、
  * いまの守り（hook・ゲート・認証情報を渡さない環境）だけで動く。
@@ -73,6 +73,10 @@ export type SandboxCommandRecord = {
   readonly reason: string | null;
   /** enforce は止めた操作、observe は止めるはずだった操作（srt の違反の文） */
   readonly denied: readonly string[];
+  /** 現在の動作の記録し直し（baseline-rounds.ts。#383）。止めた接続があれば、記録が正しいとは限らない */
+  readonly rerecord?: true;
+  /** 記録し直しで、経路がなくて届かなかった送信の数（Linux だけ。unrouted.ts）。0 なら省略。数を読めなければ null */
+  readonly unrouted?: number | null;
 };
 
 /** 使おうとした srt の版（docs/decisions.md「#382」） */
@@ -125,6 +129,8 @@ export type WrapperExtra = {
   readonly hosts?: readonly string[];
   /** 足す書き込みの場所（性能の比較でベースのコミットを測る worktree） */
   readonly writable?: readonly string[];
+  /** 現在の動作の記録し直し */
+  readonly rerecord?: true;
 };
 
 export type SandboxSession = {
@@ -136,6 +142,8 @@ export type SandboxSession = {
   wrapper(stage: SandboxStage, cwd: string, extra?: WrapperExtra): CommandWrapper | null;
   /** 包まずに外で動かしたコマンドを記録する（中で動かない道具。スマホの OS ごとの E2E など） */
   outside(stage: SandboxStage, command: string, reason: string): void;
+  /** 最後に包んだ記録し直しに、経路がなくて届かなかった送信の数を残す。数を読めなければ null（docs/decisions.md「#383」） */
+  unrouted(count: number | null): void;
   record(): SandboxRecord;
   /**
    * ここまでに終わったコマンドの違反の記録が届ききるのを待つ。macOS の記録は OS のログから遅れて届くので、止まると
@@ -174,12 +182,15 @@ export type OpenSandboxOptions = {
 export const SANDBOX_UNVERIFIED = [
   "作業役のコマンドから、claude のログイン情報（~/.claude/.credentials.json と、claude のプロセスの環境変数）が読める（未確認（未対策）。サンドボックスのない形でも同じように読める。Linux で /proc/<PID>/environ から読めたことを確かめた。docs/decisions.md「#348」）",
   "ステージングの段は、クラウドの認証情報と接続先が要るので、サンドボックスの外で動く（作業役のコードを、ステージングの認証情報のある環境でビルドしてデプロイする）",
-  "現在の動作の記録し直し（記録の入力の実行と、その後の整形のコマンド）と、okloom eval の採点のコマンドは、作業役のコードをサンドボックスの外で動かす（Okloom の Issue #383）",
 ] as const;
 
-/** macOS だけの、防げていないこと。サーバーを起動する check・E2E を中で動かすために許す（docs/decisions.md「#372」） */
+/** macOS だけの、防げていないこと。サーバーを起動する check・E2E を中で動かすために許す（docs/decisions.md「#372」「#383」） */
 export const SANDBOX_UNVERIFIED_MACOS =
-  "macOS では、中のコマンドが、このマシンの localhost で動いているほかのサービス（開発用のデータベースなど）に接続できる。中で待ち受けたポートには外からも接続できる（Linux は段ごとに別の localhost なので届かない）";
+  "macOS では、中のコマンドが、このマシンの localhost で動いているほかのサービス（開発用のデータベースなど）に接続できる。中で待ち受けたポートには外からも接続できる（Linux は段ごとに別の localhost なので届かない）。プロキシを使わない外への接続は、止めても見分けられないことがある。現在の動作の記録し直しで見分けられなければ、その失敗の動きが正解として残る（サンドボックスの外の CI や手元で okloom baseline を動かしていれば、食い違いで落ちる）";
+
+/** Linux だけの、防げていないこと。段ごとに別の localhost があるため */
+export const SANDBOX_UNVERIFIED_LINUX =
+  "Linux では、中のコマンドが、このマシンの localhost で動いているサービスに接続しようとして失敗しても、つながらないふつうの失敗と見分けられず、止めた操作に残らない。現在の動作の記録し直しでも、その失敗の動きが正解として残りうる（サンドボックスの外の CI や手元で okloom baseline を動かしていれば、食い違いで落ちる。docs/decisions.md「#383」）";
 
 /** settle が印を待ちきれなかったとき */
 const SANDBOX_UNSETTLED =
@@ -224,6 +235,7 @@ function unverifiedOf(
     ...(version === null ? [] : [version]),
     ...SANDBOX_UNVERIFIED,
     ...(platform === "darwin" ? [SANDBOX_UNVERIFIED_MACOS] : []),
+    ...(platform === "linux" ? [SANDBOX_UNVERIFIED_LINUX] : []),
     ...broadAllowed(settings.allow).map(
       (host) =>
         `設定の sandbox.allow の ${host} は誰でも中身を置ける場所なので、作業役が中身を外に出せる`,
@@ -621,6 +633,7 @@ function plainSession(
     status,
     wrapper: () => null,
     outside: () => {},
+    unrouted: () => {},
     record: () => record,
     settle: async () => {},
     close: async () => {},
@@ -753,6 +766,8 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     denies: string[];
     /** 止めた操作（接続・書き込み・そのほかの順）。それぞれ DENIED_LIMIT 件まで */
     denied: readonly [Set<string>, Set<string>, Set<string>];
+    rerecord?: boolean;
+    unrouted?: number | null;
   };
   const entries: Entry[] = [];
 
@@ -944,6 +959,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
             id,
             ...scope,
             denied: noDenied(),
+            rerecord: extra.rerecord === true,
           });
           return {
             command: wrapped,
@@ -967,6 +983,10 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
         denied: noDenied(),
       });
     },
+    unrouted(count) {
+      const entry = entries.findLast((e) => e.rerecord === true);
+      if (entry !== undefined) entry.unrouted = count;
+    },
     record() {
       return {
         mode,
@@ -985,6 +1005,10 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           status: entry.status,
           reason: entry.reason,
           denied: deniedOf(entry),
+          ...(entry.rerecord === true ? { rerecord: true as const } : {}),
+          ...(entry.unrouted === undefined || entry.unrouted === 0
+            ? {}
+            : { unrouted: entry.unrouted }),
         })),
         observedHosts: [...state.observedHosts].sort(),
         unverified: [
@@ -1029,13 +1053,53 @@ export function sandboxOutsideItems(record: SandboxRecord | null | undefined): s
 }
 
 /**
- * 承認判定の規則 sandbox_unverified に渡す、enforce で使おうとした srt の版の問題（#382）。効いたかどうかではなく版だけで決める：
- * 違う版で壊れて使えなかったときを通すと、違う版で動いたときより守りが弱いのに自動マージへ進む
+ * 承認判定の規則 sandbox_unverified に渡す、確かめられなかったこと。
+ * - enforce で使おうとした srt の版の問題（#382）。効いたかどうかではなく版だけで決める：違う版で壊れて使えなかったときを
+ *   通すと、違う版で動いたときより守りが弱いのに自動マージへ進む
+ * - 現在の動作の記録し直しの間に止めた接続（#383）。つながらないときの動きが正解として残り、同じように止まる
+ *   検証ゲートの差分テストでは見つからない。経路のない送信は observe でも届かないので、observe でも数える
  */
 export function sandboxUnverifiedItems(record: SandboxRecord | null | undefined): string[] {
-  if (record === null || record === undefined || record.mode !== "enforce") return [];
-  const problem = srtVersionProblem(record.srt);
-  return problem === null ? [] : [problem];
+  if (record === null || record === undefined) return [];
+  const version = record.mode === "enforce" ? srtVersionProblem(record.srt) : null;
+  return [...(version === null ? [] : [version]), ...blockedRerecordItems(record)];
+}
+
+function blockedRerecordItems(record: SandboxRecord): string[] {
+  const rerecords = record.commands.filter((c) => c.rerecord === true);
+  const hosts =
+    record.mode === "enforce" ? deniedCounts(rerecords.flatMap((c) => c.denied)).hosts : [];
+  const unrouted = rerecords.reduce((sum, c) => sum + (c.unrouted ?? 0), 0);
+  const why =
+    "つながらないときの動きを、現在の動作の正解として記録したかもしれません。要る接続先なら設定の sandbox.allow に足してください";
+  return [
+    ...(hosts.length === 0
+      ? []
+      : [
+          `現在の動作の記録し直しの間に、許していない接続先への接続を止めました（${hosts.join("、")}）。${why}`,
+        ]),
+    ...(unrouted === 0
+      ? []
+      : [
+          `現在の動作の記録し直しの間に、プロキシを使わない接続が外に届きませんでした（送信 ${unrouted} 件。接続先は分かりません）。${why}（プロキシの環境変数を見ない接続は、許しても届きません）`,
+        ]),
+    ...(rerecords.some((c) => c.unrouted === null)
+      ? [
+          "現在の動作の記録し直しの間に止めた接続があったかを確かめられませんでした（カーネルの数を読めない）。つながらないときの動きを正解として記録していないか、記録の差分を確かめてください",
+        ]
+      : []),
+  ];
+}
+
+/** 止めた操作のうち、接続先と書き込みの数。macOS の記録に入る、止めても道具が動く操作は数えない */
+export function deniedCounts(denied: readonly string[]): {
+  readonly hosts: string[];
+  readonly writes: number;
+} {
+  return {
+    hosts: [...new Set(denied.map(deniedHost).filter((h): h is string => h !== null))],
+    writes: denied.filter(isDeniedWrite).length,
+  };
 }
 
 /**
@@ -1098,12 +1162,19 @@ export function formatSandboxSection(record: SandboxRecord): string {
       );
     }
     const denied = record.commands.flatMap((c) => c.denied);
-    const hosts = [...new Set(denied.map(deniedHost).filter((h): h is string => h !== null))];
-    const files = denied.filter(isDeniedWrite).length;
+    const { hosts, writes: files } = deniedCounts(denied);
     const verb = record.mode === "observe" ? "止めるはずだった" : "止めた";
     lines.push(
       `- ${verb}接続先：${hosts.length === 0 ? "なし" : hosts.map((h) => `\`${h}\``).join("、")}。${verb}書き込み ${files} 件（パスは実行記録の run.json の sandbox）`,
     );
+    const rerecords = record.commands.filter((c) => c.rerecord === true);
+    if (rerecords.length > 0) {
+      const { hosts: blocked, writes } = deniedCounts(rerecords.flatMap((c) => c.denied));
+      const unrouted = rerecords.reduce((sum, c) => sum + (c.unrouted ?? 0), 0);
+      lines.push(
+        `- 現在の動作の記録し直しの間に${verb}接続先：${blocked.length === 0 ? "なし" : blocked.map((h) => `\`${h}\``).join("、")}${unrouted === 0 ? "" : `（ほかに、プロキシを使わず届かなかった送信 ${unrouted} 件）`}。${verb}書き込み ${writes} 件`,
+      );
+    }
     if (record.observedHosts.length > 0) {
       lines.push(
         `- 許していないのに接続した先（observe）：${record.observedHosts.map((h) => `\`${h}\``).join("、")}`,

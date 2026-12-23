@@ -124,6 +124,7 @@ async function run(fake: FakeRun, extraEnv: NodeJS.ProcessEnv = {}) {
   const script = join(ctx.runDir, "script.json");
   writeFileSync(script, JSON.stringify({ runs: [fake] }));
   const result = await evaluate({
+    sandbox: null,
     issue,
     sections,
     worktreeDir: ctx.repo,
@@ -308,6 +309,7 @@ test("書き換え：コミットや検証ゲートの記録の書き換えも�
     }),
   );
   const result = await evaluate({
+    sandbox: null,
     issue,
     sections,
     worktreeDir: ctx.repo,
@@ -331,6 +333,7 @@ test("使い方の誤り：①② に不合格の結果や、空でない出力�
     baseRef: ctx.base,
     projectDir: "app",
     env,
+    sandbox: null,
   };
   const failure = {
     stage: "check",

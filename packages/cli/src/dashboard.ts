@@ -2,7 +2,8 @@
  * `okloom dashboard`：チームのページ（HTML 1 枚）と、同じ数の JSON を手元のファイルに書く（docs/decisions.md「#349」）。
  *
  * 出すもの：いま人を待っているもの・期間の中の結末・詰まっている Issue・1 件あたりの費用・起動した人ごとの手がかり。
- * 材料はこの clone の実行記録（records.ts）と、置き場所の口（forge.ts）で読むいまのラベルと PR の経過。
+ * 材料はこの clone の実行記録（records.ts）と、置き場所の口（forge.ts）で読むいまのラベルと PR の経過。行を集める
+ * リポジトリ（dashboard-send.ts）が決まっていれば、ほかの clone の実行も合わせる（team-runs.ts。「#349」の 2b）。
  * 数え方は `buildTeamDashboard` が入力だけから決める（決定論。時刻も渡す）。HTML は dashboard-html.ts が組み立てる。
  * 実行記録・PR・Issue は書き換えず、どこにも送らない（行を集めるリポジトリに送るのは dashboard-send.ts）。
  *
@@ -16,13 +17,8 @@ import { parseArgs } from "node:util";
 import { APPROVAL_RULE_LABELS } from "./approval.ts";
 import type { Output } from "./cli.ts";
 import { formatTeamPage } from "./dashboard-html.ts";
-import {
-  attemptCause,
-  type Cause,
-  causeLabel,
-  classifyFailure,
-  isRunFailure,
-} from "./failure-causes.ts";
+import { readProjectSettings, readSentRows } from "./dashboard-send.ts";
+import { causeLabel } from "./failure-causes.ts";
 import {
   type Forge,
   ForgeError,
@@ -36,21 +32,25 @@ import {
 } from "./forge.ts";
 import { isLocalPullRequestUrl, LocalForge } from "./local-forge.ts";
 import {
-  computeMetrics,
+  ISSUE_OUTCOMES,
   type IssueOutcome,
   inPeriod,
   OUTCOME_LABELS,
+  outcomeOf,
   type Period,
   parseTime,
   pullRequestLabel,
   readPullRequests,
   type Stats,
+  statsOf,
 } from "./metrics.ts";
-import { openForge } from "./open-forge.ts";
-import { type LoadedRun, type RunRecord, readRunRecords, runsDirOf } from "./records.ts";
+import { gitConfig, openForge, parseRemoteUrl } from "./open-forge.ts";
+import { readRunRecords, runsDirOf } from "./records.ts";
+import { issueKey, mergeTeamRuns, type TeamRun, teamRunOf, teamRunsOfRows } from "./team-runs.ts";
+import { withoutUserinfo } from "./unattended-git.ts";
 
 /** JSON の版。形を変えたら上げる */
-export const DASHBOARD_VERSION = 1;
+export const DASHBOARD_VERSION = 2;
 export const TEAM_PAGE_FILE = "team.html";
 export const TEAM_DATA_FILE = "team.json";
 /** 期間を渡さないときの長さ（日） */
@@ -76,7 +76,8 @@ export type ItemRef = {
   /** `#12`・`!3`・`手元 #1` */
   readonly name: string;
   readonly url: string | null;
-  readonly title: string;
+  /** 読めなければ null（画面には番号だけを出す） */
+  readonly title: string | null;
 };
 
 export type WaitingItem = ItemRef & {
@@ -128,6 +129,27 @@ export type OutcomeIssue = ItemRef & {
   readonly pullRequests: readonly { readonly name: string; readonly url: string | null }[];
 };
 
+/** この clone の記録のほかに、何を合わせたか */
+export type TeamSources = {
+  /** none：行を集めるリポジトリを決めていない。read：読んで合わせた。failed：決めてあるが読めなかった */
+  readonly collected: "none" | "read" | "failed";
+  /** この clone のほかに、このリポジトリの行を送っている clone の数 */
+  readonly otherClones: number;
+  /** 読めずに除いた行と、行のファイルを読めなかった参照の数 */
+  readonly unreadableRows: number;
+  readonly unreadableRefs: number;
+  /** ほかのリポジトリの実行なので、このページに入れなかった行の数 */
+  readonly otherRepositoryRows: number;
+};
+
+export const LOCAL_ONLY: TeamSources = {
+  collected: "none",
+  otherClones: 0,
+  unreadableRows: 0,
+  unreadableRefs: 0,
+  otherRepositoryRows: 0,
+};
+
 export type TeamDashboard = {
   readonly version: typeof DASHBOARD_VERSION;
   readonly layer: "team";
@@ -135,6 +157,7 @@ export type TeamDashboard = {
   readonly period: { readonly since: string | null; readonly until: string | null };
   /** 読み飛ばした実行記録の数（run.json がない・形が崩れている） */
   readonly skippedRuns: number;
+  readonly sources: TeamSources;
   readonly waiting: {
     /** 置き場所から、いまの状態をすべて読めたか。false なら items は足りないことがある */
     readonly complete: boolean;
@@ -160,9 +183,12 @@ export type WaitingInput = {
 };
 
 export type DashboardInput = {
-  /** 期間で絞る前の実行（records.ts の並び＝古い順） */
-  readonly runs: readonly LoadedRun[];
+  /** 期間で絞る前の実行（古い順。team-runs.ts の mergeTeamRuns） */
+  readonly runs: readonly TeamRun[];
   readonly skippedRuns: number;
+  readonly sources: TeamSources;
+  /** 実行に題名のない Issue の題名。キーは issueKey */
+  readonly titles: ReadonlyMap<string, string>;
   readonly pullRequests: ReadonlyMap<string, PullRequestTimeline>;
   readonly waiting: { readonly complete: boolean; readonly items: readonly WaitingInput[] };
   /** 詰まっている候補（stuckCandidates）のうち、開いていると確かめた Issue の URL */
@@ -176,7 +202,7 @@ export type DashboardInput = {
 /** 置き場所の画面の URL だけを通す。お試しモードの file: の URL は手元のパス（利用者名を含む）なので出さない */
 const webUrl = (url: string): string | null => (/^https?:\/\//i.test(url) ? url : null);
 
-const issueRef = (issue: { number: number; url: string; title: string }): ItemRef => ({
+const issueRef = (issue: { number: number; url: string; title: string | null }): ItemRef => ({
   kind: "issue",
   number: issue.number,
   name: `#${issue.number}`,
@@ -184,34 +210,36 @@ const issueRef = (issue: { number: number; url: string; title: string }): ItemRe
   title: issue.title,
 });
 
-/** `okloom run` の実行を Issue ごとに分ける（Issue の URL で分ける。中は古い順） */
-function byIssueUrl(runs: readonly LoadedRun[]): Map<string, LoadedRun[]> {
-  const map = new Map<string, LoadedRun[]>();
-  for (const loaded of runs) {
-    if (loaded.run.eval !== null) continue;
-    const list = map.get(loaded.run.issue.url);
-    if (list === undefined) map.set(loaded.run.issue.url, [loaded]);
-    else list.push(loaded);
+/** 実行を Issue ごとに分ける（中は古い順） */
+function byIssue(runs: readonly TeamRun[]): Map<string, TeamRun[]> {
+  const map = new Map<string, TeamRun[]>();
+  for (const run of runs) {
+    const key = issueKey(run.issue.url);
+    const list = map.get(key);
+    if (list === undefined) map.set(key, [run]);
+    else list.push(run);
   }
   return map;
 }
 
 /** 最後から続けて、PR にならずに終わった実行。人に回した・戻した・ランナーが失敗した */
-function trailingFailures(issueRuns: readonly LoadedRun[]): number {
-  const isFailure = ({ run }: LoadedRun): boolean =>
-    run.status === "needs_human" || run.status === "returned" || run.status === "failed";
-  return issueRuns.length - 1 - issueRuns.findLastIndex((loaded) => !isFailure(loaded));
+function trailingFailures(issueRuns: readonly TeamRun[]): number {
+  const isFailure = ({ status }: TeamRun): boolean =>
+    status === "needs_human" || status === "returned" || status === "failed";
+  return issueRuns.length - 1 - issueRuns.findLastIndex((run) => !isFailure(run));
 }
 
 /** 続けて STUCK_RUNS 回以上うまくいかなかった Issue の、最後の実行。開いているかは呼ぶ側が置き場所で確かめる */
-export function stuckCandidates(runs: readonly LoadedRun[]): RunRecord[] {
-  return [...byIssueUrl(runs).values()].flatMap((issueRuns) => {
+export function stuckCandidates(runs: readonly TeamRun[]): TeamRun[] {
+  return [...byIssue(runs).values()].flatMap((issueRuns) => {
     const last = issueRuns.at(-1);
-    return last !== undefined && trailingFailures(issueRuns) >= STUCK_RUNS ? [last.run] : [];
+    return last !== undefined && trailingFailures(issueRuns) >= STUCK_RUNS ? [last] : [];
   });
 }
 
-const isEnvironment = ({ group }: Cause): boolean => group === "environment" || group === "runner";
+/** 原因の id（`<グループ>.<細目>`）が、環境かランナーのせいのものか */
+const isEnvironment = (id: string): boolean => /^(?:environment|runner)\./.test(id);
+const UNKNOWN_CAUSE = "unclassified.unknown";
 
 /** 実行ごとの id の集まりから、id ごとの実行の数を多い順に並べる（同じ数なら id の順） */
 function countRuns(perRun: readonly ReadonlySet<string>[], labelOf: (id: string) => string) {
@@ -229,7 +257,7 @@ const handOffLabel = (id: string): string =>
 
 function personSection(
   login: string | null,
-  runs: readonly LoadedRun[],
+  runs: readonly TeamRun[],
   stalled: readonly WaitingItem[],
   stuck: readonly StuckItem[],
 ): PersonSection {
@@ -237,17 +265,14 @@ function personSection(
   const environmentCauses: Set<string>[] = [];
   const handOffs: Set<string>[] = [];
   let environmentRuns = 0;
-  for (const loaded of runs) {
-    const { run } = loaded;
-    const final = isRunFailure(run) ? classifyFailure(loaded).cause : null;
-    if (final !== null && isEnvironment(final)) environmentRuns += 1;
-    const all: Cause[] = run.attempts.flatMap((attempt) => attemptCause(loaded, attempt) ?? []);
-    if (final !== null) all.push(final);
-    causes.push(new Set(all.filter((c) => !isEnvironment(c)).map((c) => c.id)));
-    environmentCauses.push(new Set(all.filter(isEnvironment).map((c) => c.id)));
-    const reasons = new Set<string>();
-    if (run.approval?.autoMerge === false) for (const h of run.approval.hits) reasons.add(h.rule);
-    if (final !== null && !isEnvironment(final) && run.status !== "returned") reasons.add(final.id);
+  for (const run of runs) {
+    const { cause } = run;
+    if (cause !== null && isEnvironment(cause)) environmentRuns += 1;
+    const all = [...run.attemptCauses, ...(cause === null ? [] : [cause])];
+    causes.push(new Set(all.filter((id) => !isEnvironment(id))));
+    environmentCauses.push(new Set(all.filter(isEnvironment)));
+    const reasons = new Set(run.handOffRules);
+    if (cause !== null && !isEnvironment(cause) && run.status !== "returned") reasons.add(cause);
     handOffs.push(reasons);
   }
   return {
@@ -260,11 +285,7 @@ function personSection(
     stalled,
     stuck,
     firstAttemptPasses: [
-      ...new Set(
-        runs.flatMap(({ run }) =>
-          run.attempts[0]?.outcome === "passed" ? [run.issue.number] : [],
-        ),
-      ),
+      ...new Set(runs.flatMap((run) => (run.firstAttemptPassed ? [run.issue.number] : []))),
     ].sort((a, b) => a - b),
   };
 }
@@ -276,18 +297,33 @@ function compareLogins(a: string | null, b: string | null): number {
   return x < y ? -1 : x > y ? 1 : a < b ? -1 : a > b ? 1 : 0;
 }
 
+/** Issue の題名。手元の新しい記録 → 置き場所で読んだもの。なければ null */
+function titleOf(
+  url: string,
+  issues: ReadonlyMap<string, readonly TeamRun[]>,
+  titles: ReadonlyMap<string, string>,
+): string | null {
+  const key = issueKey(url);
+  const recorded = issues.get(key)?.findLast((run) => run.issue.title !== null);
+  return recorded?.issue.title ?? titles.get(key) ?? null;
+}
+
 export function buildTeamDashboard(input: DashboardInput): TeamDashboard {
   const { now, period } = input;
-  const issues = byIssueUrl(input.runs);
-  const lastRunOf = (url: string): RunRecord | undefined => issues.get(url)?.at(-1)?.run;
-  const inRange = input.runs.filter(
-    ({ run }) => run.eval === null && inPeriod(run.startedAt, period),
-  );
+  const issues = byIssue(input.runs);
+  const lastRunOf = (url: string): TeamRun | undefined => issues.get(issueKey(url))?.at(-1);
+  const inRange = input.runs.filter((run) => inPeriod(run.startedAt, period));
+  /** 題名は、手元の新しい記録 → 置き場所で読んだもの */
+  const titled = (issue: TeamRun["issue"]): TeamRun["issue"] => ({
+    ...issue,
+    title: titleOf(issue.url, issues, input.titles),
+  });
 
   const waiting = input.waiting.items
     .map(({ item, issueUrl }) => ({
       item: {
         ...item,
+        title: item.title ?? titleOf(issueUrl, issues, input.titles),
         waitSeconds:
           item.since === null
             ? null
@@ -304,15 +340,14 @@ export function buildTeamDashboard(input: DashboardInput): TeamDashboard {
   const stuck = stuckCandidates(input.runs)
     .filter((run) => input.open.issueUrls.has(run.issue.url))
     .map((run) => {
-      const issueRuns = issues.get(run.issue.url) ?? [];
-      const { cause } = classifyFailure(issueRuns.at(-1) as LoadedRun);
+      const cause = run.cause ?? UNKNOWN_CAUSE;
       return {
         item: {
-          ...issueRef(run.issue),
-          consecutiveFailures: trailingFailures(issueRuns),
+          ...issueRef(titled(run.issue)),
+          consecutiveFailures: trailingFailures(issues.get(issueKey(run.issue.url)) ?? []),
           lastRunAt: run.startedAt,
-          lastCause: cause.id,
-          lastCauseLabel: causeLabel(cause.id),
+          lastCause: cause,
+          lastCauseLabel: causeLabel(cause),
         } satisfies StuckItem,
         run,
       };
@@ -322,59 +357,66 @@ export function buildTeamDashboard(input: DashboardInput): TeamDashboard {
         b.item.consecutiveFailures - a.item.consecutiveFailures || a.item.number - b.item.number,
     );
   // 待ちのラベルが付いているものは、人ごとの欄で二重に出さない
-  const waitingUrls = new Set(input.waiting.items.map((w) => w.issueUrl));
-  const stuckOnly = stuck.filter(({ run }) => !waitingUrls.has(run.issue.url));
+  const waitingKeys = new Set(input.waiting.items.map((w) => issueKey(w.issueUrl)));
+  const stuckOnly = stuck.filter(({ run }) => !waitingKeys.has(issueKey(run.issue.url)));
 
-  // リバートは部署の層で見るので、ベースブランチの履歴は渡さない
-  const metrics = computeMetrics({
-    runs: inRange.map((loaded) => loaded.run),
-    pullRequests: input.pullRequests,
-    commits: [],
-    period,
-    now,
-  });
+  const perIssue = [...byIssue(inRange).values()]
+    .map((issueRuns): OutcomeIssue => {
+      const last = issueRuns.at(-1) as TeamRun;
+      const pullRequests = issueRuns.flatMap((run) => run.pullRequest ?? []);
+      const sum = (of: (run: TeamRun) => number): number =>
+        issueRuns.reduce((total, run) => total + of(run), 0);
+      return {
+        ...issueRef(titled(last.issue)),
+        outcome: outcomeOf(last, input.pullRequests),
+        runs: issueRuns.length,
+        attempts: sum((run) => run.attempts),
+        costUsd: sum((run) => run.costUsd),
+        durationSeconds: Math.round(sum((run) => run.durationMs) / 1000),
+        pullRequests: pullRequests.map((url) => ({
+          name: pullRequestLabel(url),
+          url: webUrl(url),
+        })),
+      };
+    })
+    .sort((a, b) => a.number - b.number || ((a.url ?? "") < (b.url ?? "") ? -1 : 1));
+  const byOutcome = Object.fromEntries(ISSUE_OUTCOMES.map((o) => [o, 0])) as Record<
+    IssueOutcome,
+    number
+  >;
+  for (const issue of perIssue) byOutcome[issue.outcome] += 1;
 
-  const loginOf = (run: RunRecord): string | null => run.launchedBy?.login ?? null;
   const logins = new Set<string | null>([
-    ...inRange.map(({ run }) => loginOf(run)),
-    ...waiting.flatMap(({ run }) => (run === undefined ? [] : [loginOf(run)])),
-    ...stuckOnly.map(({ run }) => loginOf(run)),
+    ...inRange.map((run) => run.login),
+    ...waiting.flatMap(({ run }) => (run === undefined ? [] : [run.login])),
+    ...stuckOnly.map(({ run }) => run.login),
   ]);
 
   return {
     version: DASHBOARD_VERSION,
     layer: "team",
     generatedAt: now.toISOString(),
-    period: metrics.period,
+    period: {
+      since: period.since?.toISOString() ?? null,
+      until: period.until?.toISOString() ?? null,
+    },
     skippedRuns: input.skippedRuns,
+    sources: input.sources,
     waiting: { complete: input.waiting.complete, items: waiting.map(({ item }) => item) },
     outcomes: {
-      runs: metrics.runs.total,
-      issues: metrics.issues.total,
-      byOutcome: metrics.issues.outcomes,
-      costUsd: metrics.issues.costUsd,
-      perIssue: metrics.perIssue.map((issue) => ({
-        ...issueRef({ number: issue.issue, url: issue.url, title: issue.title }),
-        outcome: issue.outcome,
-        runs: issue.runs,
-        attempts: issue.attempts,
-        costUsd: issue.costUsd,
-        durationSeconds: issue.durationSeconds,
-        pullRequests: issue.pullRequests.map((url) => ({
-          name: pullRequestLabel(url),
-          url: webUrl(url),
-        })),
-      })),
+      runs: inRange.length,
+      issues: perIssue.length,
+      byOutcome,
+      costUsd: statsOf(perIssue.map((issue) => issue.costUsd)),
+      perIssue,
     },
     stuck: { complete: input.open.complete, items: stuck.map(({ item }) => item) },
     people: [...logins].sort(compareLogins).map((login) =>
       personSection(
         login,
-        inRange.filter(({ run }) => loginOf(run) === login),
-        waiting
-          .filter(({ run }) => run !== undefined && loginOf(run) === login)
-          .map(({ item }) => item),
-        stuckOnly.filter(({ run }) => loginOf(run) === login).map(({ item }) => item),
+        inRange.filter((run) => run.login === login),
+        waiting.filter(({ run }) => run?.login === login).map(({ item }) => item),
+        stuckOnly.filter(({ run }) => run.login === login).map(({ item }) => item),
       ),
     ),
   };
@@ -388,18 +430,16 @@ export function formatTeamData(dashboard: TeamDashboard): string {
 // ---- 置き場所から読む ----
 
 /** 置き場所 1 つと、そこに Issue がある実行 */
-type Place = { readonly open: () => Forge; readonly runs: readonly LoadedRun[] };
+type Place = { readonly open: () => Forge; readonly runs: readonly TeamRun[] };
 
 /** 実行の置き場所を分ける。お試しモードの実行はプロジェクトごとの手元の置き場所、ほかは origin から決まる置き場所 */
-function placesOf(runs: readonly LoadedRun[], cwd: string, repo: string | undefined): Place[] {
-  const local = new Map<string, LoadedRun[]>();
-  const remote: LoadedRun[] = [];
-  for (const loaded of runs) {
-    const { run } = loaded;
-    if (run.eval !== null) continue;
+function placesOf(runs: readonly TeamRun[], cwd: string, repo: string | undefined): Place[] {
+  const local = new Map<string, TeamRun[]>();
+  const remote: TeamRun[] = [];
+  for (const run of runs) {
     if (isLocalPullRequestUrl(run.issue.url)) {
-      local.set(run.projectDir, [...(local.get(run.projectDir) ?? []), loaded]);
-    } else remote.push(loaded);
+      local.set(run.projectDir, [...(local.get(run.projectDir) ?? []), run]);
+    } else remote.push(run);
   }
   const places: Place[] = [...local].map(([projectDir, projectRuns]) => ({
     open: () => new LocalForge({ repoRoot: cwd, projectDir, issueLabels: [] }),
@@ -412,10 +452,12 @@ function placesOf(runs: readonly LoadedRun[], cwd: string, repo: string | undefi
   return places;
 }
 
+type Warn = (what: string, reason: string) => void;
+
 type Now = Pick<DashboardInput, "waiting" | "open">;
 
 /** いま人を待っているものと、詰まっている候補が開いているかを、置き場所から読む。読めないものは理由を warn に知らせる */
-function readNow(places: readonly Place[], warn: (what: string, reason: string) => void): Now {
+function readNow(places: readonly Place[], warn: Warn): Now {
   const items: WaitingInput[] = [];
   const openIssues = new Set<string>();
   let waitingComplete = true;
@@ -467,7 +509,7 @@ function readNow(places: readonly Place[], warn: (what: string, reason: string) 
 
     // PR は、開いている PR のブランチを 1 回で読み、Okloom の実行が作ったものだけを 1 件ずつ読む
     const byBranch = new Map(
-      place.runs.flatMap(({ run }) => (run.pullRequest === null ? [] : [[run.branch, run]])),
+      place.runs.flatMap((run) => (run.pullRequest === null ? [] : [[run.branch, run]])),
     );
     const heads =
       byBranch.size === 0 ? [] : attempt("開いている PR", () => forge.listOpenPullRequestHeads());
@@ -514,6 +556,94 @@ function readNow(places: readonly Place[], warn: (what: string, reason: string) 
   };
 }
 
+/** 集めた行だけの実行など、題名のわからない Issue の題名を読む。読めなければ、番号だけを出すことを知らせる */
+function readTitles(
+  runs: readonly TeamRun[],
+  now: Now,
+  period: Period,
+  forge: () => Forge,
+  warn: Warn,
+): Map<string, string> {
+  const shown = [
+    ...runs.filter((run) => inPeriod(run.startedAt, period)),
+    ...stuckCandidates(runs).filter((run) => now.open.issueUrls.has(run.issue.url)),
+  ].map((run) => run.issue);
+  const issues = byIssue(runs);
+  const titles = new Map<string, string>();
+  for (const { item, issueUrl } of now.waiting.items) {
+    if (item.kind === "issue" && item.title !== null) titles.set(issueKey(issueUrl), item.title);
+    const run = issues.get(issueKey(issueUrl))?.at(-1);
+    if (item.title === null && run !== undefined) shown.push(run.issue);
+  }
+  const missing = new Map(
+    shown
+      .filter(({ url }) => titleOf(url, issues, titles) === null)
+      .map((issue) => [issueKey(issue.url), issue.number]),
+  );
+  const failed: string[] = [];
+  for (const [key, number] of missing) {
+    try {
+      titles.set(key, forge().issueContent(number).title);
+    } catch (error) {
+      if (!(error instanceof ForgeError)) throw error;
+      failed.push(error.message);
+    }
+  }
+  if (failed.length > 0) {
+    warn(`Issue ${failed.length} 件の題名（番号だけを出します）`, failed[0] ?? "");
+  }
+  return titles;
+}
+
+/** 行を集めるリポジトリから、ほかの clone の実行を読む。読めなければ理由を知らせ、この clone の記録だけにする */
+async function readCollected(
+  input: {
+    readonly root: string;
+    readonly base: string | undefined;
+    readonly repo: string | undefined;
+    readonly env: NodeJS.ProcessEnv;
+  },
+  warn: Warn,
+): Promise<{ readonly runs: readonly TeamRun[]; readonly sources: TeamSources }> {
+  const { root, env } = input;
+  const failed = (reason: string) => {
+    warn("ほかの clone の実行（この clone の記録だけで作ります）", reason);
+    return { runs: [], sources: { ...LOCAL_ONLY, collected: "failed" as const } };
+  };
+  try {
+    const { repoRoot, settings } = readProjectSettings(root, input.base, env, true);
+    const sent = await readSentRows({ repoRoot, settings, env });
+    if (sent === null) return { runs: [], sources: LOCAL_ONLY };
+    const { clones, unreadableRows, unreadableRefs } = sent;
+    let url: string | null = null;
+    if (clones.some(({ rows }) => rows.length > 0)) {
+      try {
+        url = openForge({ cwd: root, repo: input.repo, env }).repositoryUrl?.() ?? null;
+      } catch (error) {
+        if (!(error instanceof ForgeError)) throw error;
+        // 置き場所につながらなくても、origin の URL から選べる
+        const origin = parseRemoteUrl(gitConfig(root, "remote.origin.url", env) ?? "");
+        if (origin === null || input.repo !== undefined) return failed(error.message);
+        url = `https://${origin.host}/${origin.path}`;
+      }
+    }
+    const read = clones.map(({ own, rows }) => ({ own, ...teamRunsOfRows(rows, url ?? "") }));
+    return {
+      // 同じ実行 ID は後の一覧を使う。この clone の分が最後なので、ほかの人の行で置き換わらない
+      runs: mergeTeamRuns(...read.map(({ runs }) => runs)),
+      sources: {
+        collected: "read",
+        otherClones: read.filter(({ own, runs }) => !own && runs.length > 0).length,
+        unreadableRows,
+        unreadableRefs,
+        otherRepositoryRows: read.reduce((sum, r) => sum + r.otherRepositoryRows, 0),
+      },
+    };
+  } catch (error) {
+    return failed(withoutUserinfo(error instanceof Error ? error.message : String(error)));
+  }
+}
+
 // ---- コマンド ----
 
 export const DASHBOARD_HELP = `使い方: okloom dashboard [オプション]
@@ -524,7 +654,10 @@ Issue）、1 件あたりの費用（概算）、起動した人ごとの手が�
 1 回目の試行で合格した Issue）。人ごとの件数は参考値で、困っている人を助けるためのもの。人の評価には使わない。
 
 材料は、この clone の実行記録（git の共通ディレクトリの下の okloom/runs/）と、置き場所（GitHub・GitLab）のいまの
-ラベルと PR。ほかのマシンの実行は入らない。okloom rules などが作った PR も入らない。
+ラベルと PR。okloom rules などが作った PR は入らない。
+行を集めるリポジトリ（設定の dashboard.repository か、git の設定 okloom.dashboardRepository）を決めていれば、そこに
+送られた、同じリポジトリのほかの clone の実行も合わせる。題名は、ページを作る人の権限でその場で読む。読めない行は
+除いて、数をページに出す。集めるリポジトリを読めなければ、この clone の記録だけで作る。
 ページは外部のものを読み込まず、ファイルのまま開ける。ログイン名と Issue の題名が入る（JSON に題名は入れない）。
 どこにも送らず、実行記録・PR・Issue は書き換えない。
 
@@ -538,6 +671,8 @@ Issue）、1 件あたりの費用（概算）、起動した人ごとの手が�
   --since <時刻>   この時刻以後に始めた実行を数える（既定: --until の ${DEFAULT_DAYS} 日前。例: 2026-12-01）
   --until <時刻>   この時刻より前に始めた実行を数える（既定: いま）
   --out <場所>     書くディレクトリ（既定: git の共通ディレクトリの下の okloom/dashboard/）
+  --root <dir>     プロジェクトの場所（既定: いまのディレクトリ）。行を集めるリポジトリの設定を読む
+  --base <branch>  設定を読むベースのブランチ（既定: origin の既定のブランチ）
   --repo <o/r>     Issue と PR を読むリポジトリ（既定: origin から決める）
   -h, --help       この説明を表示する
 
@@ -547,15 +682,24 @@ Issue）、1 件あたりの費用（概算）、起動した人ごとの手が�
 `;
 
 /** `okloom dashboard` の入口。終了コードを返す */
-export function dashboardCommand(
+export async function dashboardCommand(
   args: readonly string[],
   output: Output,
   cwd: string = process.cwd(),
   now: Date = new Date(),
-): number {
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<number> {
   const messageOf = (error: unknown): string =>
     error instanceof Error ? error.message : String(error);
-  let values: { since?: string; until?: string; out?: string; repo?: string; help?: boolean };
+  let values: {
+    since?: string;
+    until?: string;
+    out?: string;
+    repo?: string;
+    root?: string;
+    base?: string;
+    help?: boolean;
+  };
   let period: Period;
   try {
     ({ values } = parseArgs({
@@ -565,6 +709,8 @@ export function dashboardCommand(
         until: { type: "string" },
         out: { type: "string" },
         repo: { type: "string" },
+        root: { type: "string" },
+        base: { type: "string" },
         help: { type: "boolean", short: "h" },
       },
       strict: true,
@@ -601,11 +747,16 @@ export function dashboardCommand(
   }
   const warn = (what: string, reason: string): void =>
     output.stderr(`okloom dashboard: ${what}を読めません: ${reason}\n`);
-  const inRange = runs.filter(({ run }) => run.eval === null && inPeriod(run.startedAt, period));
+  const root = resolve(cwd, values.root ?? ".");
+  const collected = await readCollected({ root, base: values.base, repo: values.repo, env }, warn);
+  const teamRuns = mergeTeamRuns(
+    collected.runs,
+    runs.flatMap((loaded) => teamRunOf(loaded) ?? []),
+  );
   let pullRequests: Map<string, PullRequestTimeline>;
   try {
     pullRequests = readPullRequests(
-      inRange.map(({ run }) => run),
+      teamRuns.filter((run) => inPeriod(run.startedAt, period)),
       cwd,
       values.repo,
       (url, reason) =>
@@ -615,11 +766,25 @@ export function dashboardCommand(
     output.stderr(`okloom dashboard: ${messageOf(error)}\n`);
     return 1;
   }
+  const current = readNow(placesOf(teamRuns, cwd, values.repo), warn);
+  let forge: Forge | undefined;
+  const titles = readTitles(
+    teamRuns,
+    current,
+    period,
+    () => {
+      forge ??= openForge({ cwd, repo: values.repo });
+      return forge;
+    },
+    warn,
+  );
   const dashboard = buildTeamDashboard({
-    runs,
+    runs: teamRuns,
+    sources: collected.sources,
+    titles,
     skippedRuns: new Set(skipped.filter((s) => s.line === null).map((s) => s.runId)).size,
     pullRequests,
-    ...readNow(placesOf(runs, cwd, values.repo), warn),
+    ...current,
     period,
     now,
   });
@@ -635,6 +800,19 @@ export function dashboardCommand(
   } catch (error) {
     output.stderr(`okloom dashboard: 書けません: ${messageOf(error)}\n`);
     return 1;
+  }
+  const { sources } = dashboard;
+  if (sources.collected === "read") {
+    const left = [
+      ...(sources.unreadableRows > 0 ? [`読めない行 ${sources.unreadableRows} 行`] : []),
+      ...(sources.unreadableRefs > 0 ? [`読めない参照 ${sources.unreadableRefs} 個`] : []),
+      ...(sources.otherRepositoryRows > 0
+        ? [`ほかのリポジトリの行 ${sources.otherRepositoryRows} 行`]
+        : []),
+    ];
+    output.stdout(
+      `ほかの clone ${sources.otherClones} 個の実行も合わせました${left.length === 0 ? "" : `（除いたもの: ${left.join("、")}）`}\n`,
+    );
   }
   output.stdout(
     `チームのページ: ${page}\n同じ数の JSON: ${data}\n` +

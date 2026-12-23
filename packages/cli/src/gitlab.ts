@@ -496,6 +496,15 @@ export class GitLab implements Forge, ForgeCi {
     return name;
   }
 
+  /** プロジェクトの画面の URL（web_url） */
+  repositoryUrl(): string {
+    const url = this.#projectInfo().web_url;
+    if (typeof url !== "string" || url === "") {
+      throw new GitLabError("GitLab のプロジェクトに web_url がありません");
+    }
+    return url;
+  }
+
   defaultBranch(): string {
     const branch = this.#projectInfo().default_branch;
     if (typeof branch !== "string" || branch === "") {

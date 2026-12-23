@@ -902,3 +902,35 @@ test("動かした Okloom の版（#349）：読み書きでき、ない記録�
     false,
   );
 });
+
+test("サンドボックスの記録し直しの印と、届かなかった送信の数を読む（#383）", () => {
+  const command = {
+    stage: "check",
+    command: "node rounds",
+    status: "sandboxed",
+    reason: null,
+    denied: [],
+  } as const;
+  const sandbox: NonNullable<RunRecord["sandbox"]> = {
+    mode: "enforce",
+    status: "active",
+    platform: "linux",
+    reason: null,
+    network: [],
+    writable: [],
+    commands: [
+      command,
+      { ...command, rerecord: true, unrouted: 2 },
+      { ...command, rerecord: true, unrouted: null },
+    ],
+    observedHosts: [],
+    unverified: [],
+  };
+  const value = runRecord("r", { sandbox });
+  assert.deepEqual(parseRunRecord(value), { ok: true, value });
+  const broken = {
+    ...value,
+    sandbox: { ...sandbox, commands: [{ ...command, unrouted: "2" }] },
+  };
+  assert.equal(parseRunRecord(broken).ok, false);
+});

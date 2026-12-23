@@ -18,6 +18,7 @@ import { type LoadedRun, readRunRecords, runsDirOf } from "../records.ts";
 import { type CliRun, fakeLogs, runCli, startCli } from "./cli-run.ts";
 import type { FakeRun } from "./fake-claude.ts";
 import type { FakeGhCheck, FakeGhIssue, FakeGhState } from "./fake-gh.ts";
+import { isolatedHome } from "./isolated-home.ts";
 import { MERGE_SAFETY_TIMEOUT_MS } from "./merge-timing.ts";
 
 export const fakeClaude = fileURLToPath(new URL("./fake-claude.ts", import.meta.url));
@@ -208,6 +209,7 @@ export function runArgs(
       logs: fakeLogs({ ghState: f.ghState, script: scriptPath }),
       env: {
         ...baseEnv,
+        ...isolatedHome(f.dir),
         OKLOOM_HOME: join(f.dir, "home"),
         OKLOOM_GH: fakeGh,
         OKLOOM_FAKE_GH_STATE: f.ghState,

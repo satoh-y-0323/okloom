@@ -595,3 +595,50 @@ test("構成と effort は、採点したハーネスによらず実行記録（
     [strategy, null],
   );
 });
+
+test("採点のサンドボックスが新旧で違った事例を示す。同じなら示さない（#383）", () => {
+  const record = (outside: boolean): NonNullable<EvalResult["runs"][number]["gradingSandbox"]> => ({
+    mode: "enforce",
+    status: "active",
+    platform: "linux",
+    reason: null,
+    network: [],
+    writable: [],
+    commands: [
+      {
+        stage: "check",
+        command: "npm test",
+        status: outside ? "outside" : "sandboxed",
+        reason: null,
+        denied: [],
+      },
+    ],
+    observedHosts: [],
+    unverified: [],
+  });
+  const graded =
+    (outside: boolean | null) =>
+    (result: EvalResult): EvalResult => ({
+      ...result,
+      runs: result.runs.map((run) =>
+        outside === null ? run : { ...run, gradingSandbox: record(outside) },
+      ),
+    });
+  const tableOf = (old: boolean | null, next: boolean | null): string =>
+    formatCompareTable(
+      compare(
+        {
+          old: rounds("old", 1, () => ({ a: true })).map(graded(old)),
+          new: rounds("new", 1, () => ({ a: true })).map(graded(next)),
+        },
+        1,
+      ),
+    );
+  assert.match(tableOf(true, false), /\| a \| enforce：check は外 \| enforce：中 \|/);
+  assert.match(
+    tableOf(null, false),
+    /\| a \| 記録なし（off か、記録を足す前の版） \| enforce：中 \|/,
+  );
+  assert.doesNotMatch(tableOf(false, false), /採点のサンドボックス/);
+  assert.doesNotMatch(tableOf(null, null), /採点のサンドボックス/);
+});
