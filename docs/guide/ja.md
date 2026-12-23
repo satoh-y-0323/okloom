@@ -810,8 +810,8 @@ okloom dashboard send --approve
 
 | こと | 中身 |
 |---|---|
-| 送るもの | リポジトリの名前・Issue と PR の番号・起動した人のログイン名・始まりと終わりの時刻・結末・試行の数・費用・失敗の原因と人に回った規則の種類・Okloom の版 |
-| 送らないもの | Issue の題名と本文・理由の文・コード・ブランチの名前・ホスト名・手元のパス。お試しモード・採点・PoC・セキュリティ事案の実行 |
+| 送るもの | リポジトリの名前・Issue と PR の番号・起動した人のログイン名・始まりと終わりの時刻・結末・試行の数・費用・失敗の原因と人に回った規則の種類・検証の記録の有無・hook が止めた操作の数・Okloom の版。`okloom eval` の採点は、点数・回数・費用・版と、事例の組を見分けるハッシュだけ |
+| 送らないもの | Issue の題名と本文・理由の文・コード・ブランチの名前・ホスト名・手元のパス。お試しモード・PoC・セキュリティ事案の実行。採点の事例の題名と中身 |
 | 送り先の確かめ | 送る前に毎回、公開の範囲を確かめます。公開（public）と internal のリポジトリには送りません。GitHub・GitLab 以外などで確かめられないときは、人が非公開だと確かめた印が要ります。設定の `dashboard.confirmedPrivate` に送り先と同じ URL を書くか、`okloom dashboard send --approve --confirm-private` を動かします |
 | 送れなかったとき | 実行の結末は変わりません。理由を表示し、次の実行の終わりにまとめて送ります |
 | 緊急停止の間 | 自動では送りません。1 行で知らせ、再開した後の実行の終わりにまとめて送ります。人が動かす `okloom dashboard send` は止まりません |
@@ -827,6 +827,63 @@ git config okloom.dashboardRepository off
 ```
 
 設定に送り先を書くと、clone を持つ全員のログイン名が送られ始めます。書く前に、送る中身と目的をチームに伝えてください。送った後にそのリポジトリを公開に変えると、それまでの行が見えます。
+
+### 5.7 部署と会社のページ
+
+チームに集めた行（5.6）から数だけの集計を作り、部署、会社の順に渡します。層ごとに、記録だけを入れる非公開のリポジトリを新しく作ってください。読める人を層ごとに分けるためです。
+
+| 層 | 見えるもの | 渡さないもの |
+|---|---|---|
+| 部署 | リポジトリごとの自動マージ・リバート・人に回った割合、週ごとの費用、失敗の原因、ハーネスの版ごとの採点の点数 | ログイン名・起動した人の数・Issue と PR の番号・題名・URL・理由の文 |
+| 会社 | 部署ごとのリポジトリと環境の数、月ごとの費用と予算、人に回った割合、止めた操作の数、検証の記録の付いた変更の割合 | 上に加えて、リポジトリの名前・失敗の原因・採点 |
+
+部署の送り先は、プロジェクトの `.okloom/config.json` に書きます。
+
+```json
+{
+  "dashboard": {
+    "repository": "https://github.com/acme/okloom-records.git",
+    "department": { "repository": "https://github.com/acme/okloom-department.git" }
+  }
+}
+```
+
+集計する人（部署のリポジトリに書ける人）が、プロジェクトの clone で動かします。`okloom run` の終わりには送りません。毎週など、決まった時刻に動かしてもかまいません。
+
+```sh
+okloom dashboard send --to department --dry-run
+okloom dashboard send --to department
+okloom dashboard --layer department --from https://github.com/acme/okloom-department.git
+```
+
+`--dry-run` は、送る集計をすべて表示するだけで、送りません。何人が何回送っても、同じリポジトリの集計を置き換えるだけで、二重には数えません。
+
+会社には、部署に届いた集計を足して送ります。部署のリポジトリの既定のブランチに、名前を書いた `okloom-dashboard.json` を先に置いてください。
+
+```json
+{
+  "name": "開発部",
+  "monthlyBudgetUsd": 500,
+  "expected": ["github.com/acme/api", "github.com/acme/web"]
+}
+```
+
+```sh
+okloom dashboard send --to company --from https://github.com/acme/okloom-department.git --repository https://github.com/acme/okloom-company.git
+okloom dashboard --layer company --from https://github.com/acme/okloom-company.git
+```
+
+`monthlyBudgetUsd` は月の予算で、ページに示すだけです。超えても何も止めません。`expected` は集計が来るはずのもので、部署ではリポジトリの `<ホスト>/<パス>`、会社では部署の名前を書きます。書いておくと、届いていないものがページに出ます。会社のリポジトリにも同じファイルを置けます。
+
+**人数の少ないリポジトリの数も、そのまま部署に送ります。** 名前は送りませんが、動かす人が 1 人なら、その数はその人のものです。2 人なら、合計から自分の分を引くと相手の分がわかります。送り始める前に、動かす人に伝えてください。人の評価には使わないでください。
+
+- 数えるのは 1 か月分（UTC）で、`--month 2026-11` のように前の月も選べます
+- 届いていないものは 0 ではなく「–」と書き、合計には「3 件中 2 件の分」のように添えます
+- 検証の記録の割合は、clone が途中までの履歴しか持っていないと「数えられません」になります。`git fetch --unshallow` で直ります。GitLab で早送りのマージが多いと、古い週と月も「数えられません」になることがあります
+- PR を通さずに push した変更は、1 コミットを 1 件に数えます。直接 push するリポジトリでは、検証の記録の割合が低く出ます
+- 人が PR に足した直しの数は出しません。集めた行からは、足したコミットが Okloom のものか人のものかを見分けられないためです。プロジェクトの clone で `okloom misses` を動かすと調べられます
+- GitHub・GitLab で非公開かを確かめられない送り先には送りません。人が非公開だと確かめたら、`--confirm-private` を付けます
+- git の `url.*` で行き先が変わるときは、人が確かめて `--approve` を付けます
 
 ## 6. 困ったとき
 

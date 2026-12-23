@@ -223,6 +223,8 @@ export type FakeGhIssueEdit = {
 };
 
 export type FakeGhState = {
+  /** コミットごとの、main にマージされた PR の番号（gh api graphql の CommitPullRequests で返す）。無いコミットは PR なし */
+  commitPullRequests?: Record<string, number>;
   issueEdits?: FakeGhIssueEdit[];
   /** gh を使う人（Okloom のコメントの書き手）。既定は "maintainer" */
   viewer?: string;
@@ -472,6 +474,21 @@ function handleApi(state: FakeGhState, args: readonly string[]): void {
       fields.set(key, value.join("="));
     }
     const query = fields.get("query") ?? "";
+    if (query.includes("CommitPullRequests")) {
+      const objects = [...query.matchAll(/(c\d+): object\(oid: "([0-9a-f]+)"\)/g)].map(
+        ([, alias = "", oid = ""]) => {
+          const merged = (state.pullRequests ?? []).find((pr) => pr.mergeCommit === oid);
+          const number = state.commitPullRequests?.[oid] ?? merged?.number;
+          const nodes =
+            number === undefined ? [] : [{ number, state: "MERGED", baseRefName: "main" }];
+          return [alias, { associatedPullRequests: { nodes } }] as const;
+        },
+      );
+      process.stdout.write(
+        `${JSON.stringify({ data: { repository: Object.fromEntries(objects) } })}\n`,
+      );
+      return;
+    }
     if (query.includes("PullRequestActivity")) {
       // 本物と同じく、PR ごとの別名（p0: repository(owner: "o", name: "n") { pullRequest(number: N) …）で返す
       const data: Record<string, unknown> = {};

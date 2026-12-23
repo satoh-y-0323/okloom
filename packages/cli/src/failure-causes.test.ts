@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import type { EvaluationStatus } from "./evaluator.ts";
 import {
   attemptCause,
+  CAUSE_LABELS,
   causeLabel,
   classifyFailure,
   type FailureItem,
@@ -14,7 +16,16 @@ import {
   signalsOf,
   unstartedFailure,
 } from "./failure-causes.ts";
-import { type AttemptRecord, type LoadedRun, parseRunRecord, type RunRecord } from "./records.ts";
+import { STAGE_LABELS } from "./gate.ts";
+import {
+  type AttemptRecord,
+  type LoadedRun,
+  MERGE_ROUND_OUTCOMES,
+  type PerfAttemptSummary,
+  parseRunRecord,
+  type RunRecord,
+} from "./records.ts";
+import { STAGING_OUTCOMES } from "./staging.ts";
 import { TRIAL_FAILURE_CASES, type TrialFailureCase } from "./testing/failure-cases.ts";
 
 const loadedOf = (c: TrialFailureCase): LoadedRun => ({
@@ -670,4 +681,35 @@ test("性能の比較で却下された・測定が止まった試行は perf �
     }),
   );
   assert.equal(failed.cause.id, "perf.failed");
+});
+
+test("いまの版が付ける原因には、どれも表示の名前がある。知らない id は、言葉に id を添えて出す", () => {
+  // 結末の種類が増えると、ここの型が合わなくなる
+  const evaluator: Record<Exclude<EvaluationStatus, "pass">, true> = {
+    fail: true,
+    needs_human: true,
+    invalid_verdict: true,
+    worktree_modified: true,
+    claude_failed: true,
+  };
+  const perf: Record<Exclude<PerfAttemptSummary["outcome"], "adopted">, true> = {
+    rejected: true,
+    failed: true,
+  };
+  const notFailures = ["merged", "base_moved", "escalated", "stopped"];
+  const ids = [
+    ...Object.keys(CAUSE_LABELS),
+    ...Object.keys(STAGE_LABELS).map((stage) => `gate.${stage}`),
+    ...Object.keys(evaluator).map((status) => `evaluator.${status}`),
+    ...Object.keys(perf).map((outcome) => `perf.${outcome}`),
+    ...STAGING_OUTCOMES.filter((o) => o !== "passed").map((outcome) => `staging.${outcome}`),
+    ...MERGE_ROUND_OUTCOMES.filter((o) => !notFailures.includes(o)).map((o) => `merge.${o}`),
+    ...["budget.cost", "budget.time", "environment.crashed", "worker.timeout"],
+  ];
+  for (const id of ids) {
+    const label = causeLabel(id);
+    assert.match(label, /[ぁ-んァ-ヶ一-龠]/, id);
+    assert.doesNotMatch(label, /名前のわからない/, id);
+  }
+  assert.equal(causeLabel("evaluator.future"), "evaluator.future：この版では名前のわからない原因");
 });

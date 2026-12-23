@@ -241,11 +241,28 @@ test("組織のダッシュボードの送り先（dashboard）を読む。認�
     repository: url,
     forge: null,
     confirmedPrivate: null,
+    department: null,
   });
+  const upper = "https://github.com/acme/okloom-department.git";
+  assert.deepEqual(read({ repository: url, department: { repository: upper } })?.department, {
+    repository: upper,
+    forge: null,
+    confirmedPrivate: null,
+  });
+  for (const [department, expected] of [
+    ["x", /dashboard\.department: オブジェクト/],
+    [{}, /dashboard\.department\.repository/],
+    [{ repository: "https://token@git.example.test/a.git" }, /dashboard\.department\.repository/],
+    [{ repository: upper, a: 1 }, /dashboard\.department\.a/],
+    [{ repository: url }, /チームの送り先と別のリポジトリ/],
+  ] as const) {
+    assert.match(problemsOf({ ...minimal, dashboard: { repository: url, department } }), expected);
+  }
   assert.deepEqual(read({ repository: url, forge: "gitlab", confirmedPrivate: url }), {
     repository: url,
     forge: "gitlab",
     confirmedPrivate: url,
+    department: null,
   });
   for (const repository of [
     "git@git.example.test:team/records.git",
