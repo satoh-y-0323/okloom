@@ -4,7 +4,7 @@
  * ものではなく、代入・制御の語・画面への表示などを候補に入れないための見分け。
  *
  * - fragment：それだけでは確かめにならない行（代入・`if`・`fi`・`}`・`echo`・`cd` など）。数だけを示す
- * - blocked：コマンドだが、そのままでは手元で同じ意味にならないもの（`if` の中・スクリプトの変数や CI の変数を使うもの）。
+ * - blocked：コマンドだが、そのままでは手元で同じ意味にならないもの（`if` の中・値の分からない変数を使うもの）。
  *   黙って捨てず、理由と一緒に人に示す
  */
 
@@ -144,14 +144,78 @@ function depthChange(bare: string): number {
   return change;
 }
 
-/** 使っている変数のうち、手元では同じ値にならないもの */
+/** どの OS のシェルにもはじめからある変数。手元でも、その機械の正しい値になる */
+const SHELL_VARIABLES = new Set(
+  (
+    "HOME PATH PWD OLDPWD USER LOGNAME SHELL LANG TMPDIR TMP TEMP USERPROFILE USERNAME HOMEDRIVE HOMEPATH APPDATA " +
+    "LOCALAPPDATA PROGRAMDATA SYSTEMROOT WINDIR COMSPEC PSSCRIPTROOT"
+  ).split(" "),
+);
+
+/** シェルが変数を置き換える部分だけの文（引用符の外の `'…'` の中と、エスケープした文字を除く） */
+function expandable(text: string): string {
+  let double = false;
+  let out = "";
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i] as string;
+    if (c === "\\") {
+      i++;
+      out += " ";
+    } else if (c === '"') {
+      double = !double;
+      out += c;
+    } else if (c === "'" && !double && text.includes("'", i + 1)) {
+      i = text.indexOf("'", i + 1);
+      out += " ";
+    } else {
+      out += c;
+    }
+  }
+  return out;
+}
+
+/**
+ * 使っている変数のうち、手元で同じ値になると分からないもの。CI の定義の `env:` や手での実行の入力から来るものも、
+ * スクリプトの中で代入したものも、手元の 1 行のコマンドでは空になる
+ */
 function unavailableVariable(text: string, assigned: ReadonlySet<string>): string | null {
-  const single = text.replace(/'[^']*'/g, "");
-  for (const match of single.matchAll(/\$\{?(?:env:|script:|global:)?([A-Za-z_]\w*)/gi)) {
-    const name = match[1] as string;
-    if (assigned.has(name) || /^(RUNNER|GITHUB|CI)_/.test(name)) return name;
+  const pattern = /\$\{?[#!]?(?:env:|script:|global:)?([A-Za-z_]\w*|[0-9@*])|%([A-Za-z_]\w+)%/gi;
+  for (const match of expandable(text).matchAll(pattern)) {
+    const name = (match[1] ?? match[2]) as string;
+    if (assigned.has(name) || !SHELL_VARIABLES.has(name.toUpperCase())) return name;
   }
   return null;
+}
+
+/**
+ * `case` の中の行の、見出し（`a|b)`・`''|*[!0-9]*)`・`(a)`）の終わりの位置。見出しがなければ 0。
+ * 引用符と `[…]` の中のかっこは数えない
+ */
+function caseLabelEnd(text: string): number {
+  let quote: string | null = null;
+  let depth = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i] as string;
+    if (quote !== null) {
+      if (c === quote) quote = null;
+    } else if (c === "\\") {
+      i++;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === "(") {
+      if (i > 0) depth++;
+    } else if (c === ")") {
+      if (depth === 0) return i + 1;
+      depth--;
+    } else if (
+      /\s/.test(c) &&
+      !/^\s*(\||\))/.test(text.slice(i)) &&
+      !/[|(]\s*$/.test(text.slice(0, i))
+    ) {
+      return 0;
+    }
+  }
+  return 0;
 }
 
 /** スクリプトの行を文に分け、1 つずつ見分ける */
@@ -161,7 +225,24 @@ export function parseScript(lines: readonly ScriptLine[]): ScriptStatement[] {
   let depth = 0;
   let dir: string | null = null;
   let lostDir: string | null = null;
-  for (const { text, line } of joinLines(lines)) {
+  let cases = 0;
+  for (const { text: whole, line } of joinLines(lines)) {
+    let text = whole;
+    if (cases > 0) {
+      // `case` の見出しと終わりの `;;` は断片。見出しと同じ行のコマンドは、ほかの中の行と同じに読む
+      const end = caseLabelEnd(text);
+      const rest = text
+        .slice(end)
+        .replace(/;;&?\s*$/, "")
+        .trim();
+      if (rest === "") {
+        out.push({ text, line, fragment: true, blocked: null, dir });
+        continue;
+      }
+      text = rest;
+    }
+    if (/^case\s/.test(text) && !/\besac\b/.test(text)) cases++;
+    if (/^esac\b/.test(text)) cases = Math.max(0, cases - 1);
     const { closed, bare } = scan(text);
     const word = bare.trim().split(/[\s;]+/)[0] ?? "";
     const fragment = { text, line, fragment: true, blocked: null, dir };
@@ -196,7 +277,12 @@ export function parseScript(lines: readonly ScriptLine[]): ScriptStatement[] {
       continue;
     }
     // 1 行の中で条件や繰り返しからコマンドを動かすもの（`if …; then cmd; fi`・`if (…) { cmd }`）は、中のコマンドを捨てない
-    if (isBlockWord(word) && /\b(then|do)\s+[^\s;]+.*\b(fi|done)\b|\{[^{}]*\w[^{}]*\}/.test(bare)) {
+    if (
+      isBlockWord(word) &&
+      /\b(then|do)\s+[^\s;]+.*\b(fi|done)\b|\bin\s.*\)\s*[^\s;].*\besac\b|\{[^{}]*\w[^{}]*\}/.test(
+        bare,
+      )
+    ) {
       out.push({
         text,
         line,
@@ -219,7 +305,7 @@ export function parseScript(lines: readonly ScriptLine[]): ScriptStatement[] {
     const blocked = inside
       ? "条件や繰り返しの中で動くので、そのままでは候補にしない"
       : variable !== null
-        ? `スクリプトか CI の変数 ${variable} を使うので、手元では同じ意味にならない`
+        ? `変数 ${variable} の値が手元では決まらないので、そのままでは動かせない`
         : text.includes("\n")
           ? "複数の行にまたがる文字列を含むので、1 行のコマンドとして動かせない"
           : lostDir !== null

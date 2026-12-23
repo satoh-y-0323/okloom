@@ -31,7 +31,7 @@ import { parseArgs } from "node:util";
 import { BASELINE_FILE, DEFAULT_CASE_TIMEOUT_SECONDS } from "./baseline.ts";
 import type { Output } from "./cli.ts";
 import { baselineInitCommand } from "./init-baseline.ts";
-import { commandsCommand } from "./init-commands.ts";
+import { commandsCommand, DROP_PROJECT_HINT } from "./init-commands.ts";
 import { packsCommand } from "./init-packs.ts";
 import { projectLayerCommand } from "./init-project-layer.ts";
 import { scaffoldCommand, scaffoldVerifyCommand } from "./init-scaffold.ts";
@@ -251,12 +251,20 @@ export function formatProjects(
     lines.push(...itemsLines("DB", project.databases, "  "));
     lines.push("");
   }
+  if (projects.length > 1) lines.push(DROP_PROJECT_HINT, "");
   if (warnings.length > 0) {
     lines.push("読み飛ばしたもの:");
     lines.push(...warnings.map((w) => `  - ${w}`));
     lines.push("");
   }
   return lines.join("\n");
+}
+
+/** 検出したが、ファイルにないプロジェクト。人が消したものなら、そのままで対象にならない（#409） */
+function droppedText(saved: readonly Project[], detected: readonly Project[]): string {
+  const paths = detected.map((p) => p.path).filter((path) => !saved.some((p) => p.path === path));
+  if (paths.length === 0) return "";
+  return `プロジェクト ${paths.join("・")} はファイルにないので、Okloom は対象にしません（消したものなら、このままでかまいません）。\n`;
 }
 
 /** Okloom が道具の知識を持たない言語のプロジェクトで、次にすること（#409） */
@@ -540,7 +548,7 @@ export function initCommand(
     say(
       diff.length === 0
         ? `${STACK_FILE}（${state}）と、いま検出した結果に違いはありません。\n`
-        : `${STACK_FILE}（${state}）は上書きしません。いま検出した結果との違い（人が直した値は除く）:\n${diff.map((d) => `  ${d}\n`).join("")}作り直すなら --force を付けてください。\n`,
+        : `${STACK_FILE}（${state}）は上書きしません。いま検出した結果との違い（人が直した値は除く）:\n${diff.map((d) => `  ${d}\n`).join("")}${droppedText(existing.value.projects, detection.projects)}作り直すなら --force を付けてください。\n`,
     );
     return 0;
   }

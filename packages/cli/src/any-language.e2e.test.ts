@@ -34,7 +34,7 @@ test("パックのない言語：CI の定義があれば、決められない�
       /e2e {4}node tools\/zz\.mjs e2e/,
       /3 個は、決めるまで準備完了にならない/,
       /"command": "node tools\/zz\.mjs layout", "stage": ""/,
-      /スクリプトか CI の変数 log を使う/,
+      /変数 log の値が手元では決まらない/,
     ],
     hides: [/mktemp/, /echo "done"/],
     projects: ["."],

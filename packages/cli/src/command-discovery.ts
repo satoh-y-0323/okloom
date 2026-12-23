@@ -287,9 +287,31 @@ export function classify(text: string, name: string | null = null): Category[] |
   return [...categories];
 }
 
+/**
+ * Okloom が道具の知識を持たない言語のコマンドの種類。オプションとその値（`--tests`・`-p <名前>` など）の中の語は、道具に
+ * よって意味が違うので見ない。見るのは、道具の名前とサブコマンド（最初のオプションより前の語）だけにして、同じ道具の
+ * コマンドの判定がオプションで変わらないようにする。E2E かどうかは、名前で決めるものなので全体を見る（#409）
+ */
+function classifyForeign(command: string): Category[] | "rewrites" {
+  const parts = command.split(/&&|\|\||[;|]/).map((p) => p.trim().split(/\s+/));
+  if (parts.some((words) => words.some((w) => KNOWN_RUNNERS.has(w) || w === "node"))) {
+    return classify(command);
+  }
+  const whole = classify(command);
+  if (whole === "rewrites" || whole.length === 0 || stageOf(whole) !== "check") return whole;
+  const heads = parts.map((words) => {
+    const option = words.findIndex((w) => w.startsWith("-"));
+    return words
+      .slice(0, option === -1 ? words.length : option)
+      .filter((w, i) => i === 0 || !/[/\\]/.test(w))
+      .join(" ");
+  });
+  return classify(heads.join(" && "));
+}
+
 /** 種類を決められなかったコマンドの、段の見当。言語や道具の名前は使わず、どの道具でも同じ意味の語だけで見る */
 function suggestStage(command: string): Stage | null {
-  const categories = classify(command);
+  const categories = classifyForeign(command);
   if (categories === "rewrites") return null;
   if (categories.length > 0) return stageOf(categories);
   const text = command.toLowerCase();
@@ -533,8 +555,10 @@ export function readmeCommands(text: string): { command: string; line: number }[
  * README の、シェルと明記したコードブロックのコマンド（道具の名前では絞らない）。Okloom が道具の知識を持たない言語の
  * プロジェクトで、人に示すためだけに使う（#409）。`console` のブロックは `$ ` で始まる行だけ読む
  */
-export function readmeShellCommands(text: string): { command: string; line: number }[] {
-  const out: { command: string; line: number }[] = [];
+export function readmeShellCommands(
+  text: string,
+): { command: string; line: number; blocked?: string }[] {
+  const out: { command: string; line: number; blocked?: string }[] = [];
   let fence: string | null = null;
   let kind: "shell" | "console" | null = null;
   let body: { text: string; line: number }[] = [];
@@ -554,10 +578,14 @@ export function readmeShellCommands(text: string): { command: string; line: numb
     }
     if (line.trim().startsWith(fence)) {
       for (const statement of parseScript(body)) {
-        if (statement.fragment || statement.blocked !== null) continue;
+        if (statement.fragment) continue;
         const command =
           statement.dir === null ? statement.text : `cd ${statement.dir} && ${statement.text}`;
-        out.push({ command: command.replace(/\s+#.*$/, "").trim(), line: statement.line });
+        out.push({
+          command: command.replace(/\s+#.*$/, "").trim(),
+          line: statement.line,
+          ...(statement.blocked === null ? {} : { blocked: statement.blocked }),
+        });
       }
       fence = null;
       continue;
@@ -827,6 +855,8 @@ export function discoverProject(
   }
   raws.push(...makefileCandidates(view, project.path));
   const projects = options.projects ?? [project.path];
+  const unknown = hasUnknownLanguage(project);
+  const kindOf = unknown ? classifyForeign : classify;
   for (const ci of ciCommands) {
     if (ownerOf(ci.dir, projects) !== project.path) continue;
     const source: Source = { kind: "ci", file: ci.file, detail: ci.detail };
@@ -838,7 +868,7 @@ export function discoverProject(
       : ci.command;
     raws.push({
       command,
-      categories: inner || ci.blocked !== undefined ? [] : classify(ci.command),
+      categories: inner || ci.blocked !== undefined ? [] : kindOf(ci.command),
       source,
       ...(withheld === null ? {} : { withheld }),
       ...(ci.blocked === undefined ? {} : { blocked: ci.blocked }),
@@ -857,7 +887,6 @@ export function discoverProject(
     }
   }
   raws.push(...stackRaws);
-  const unknown = hasUnknownLanguage(project);
   if (unknown) {
     const count = (options.fragments ?? [])
       .filter((f) => ownerOf(f.dir, projects) === project.path)
@@ -904,12 +933,14 @@ export function discoverProject(
     { categories: Category[] | "rewrites"; sources: Source[]; note: string | null; order: number }
   >();
   for (const original of raws) {
-    const decided = manual.get(normalizeCommand(original.command));
+    const raw = withEvidence(original);
+    // 表示した形（証拠のオプションを足した後）で書いても、見つけたままの形で書いても当てる
+    const decided =
+      manual.get(normalizeCommand(original.command)) ?? manual.get(normalizeCommand(raw.command));
     if (decided !== undefined) {
       decided.sources.push(original.source);
       continue;
     }
-    const raw = withEvidence(original);
     if (raw.categories !== "rewrites" && raw.categories.length === 0) {
       if (raw.source.kind === "ci" || raw.source.kind === "makefile") undecide(raw, unknown);
       continue;
@@ -928,7 +959,7 @@ export function discoverProject(
     }
   }
   if (unknown && readme !== undefined) {
-    for (const { command, line } of readmeShellCommands(view.read(readme) ?? "")) {
+    for (const { command, line, blocked } of readmeShellCommands(view.read(readme) ?? "")) {
       const key = normalizeCommand(command);
       if (manual.has(key) || merged.has(key)) continue;
       const withheld = withheldReason(command);
@@ -938,6 +969,7 @@ export function discoverProject(
           categories: [],
           source: { kind: "readme", file: readme, detail: `行 ${line}` },
           ...(withheld === null ? {} : { withheld }),
+          ...(blocked === undefined ? {} : { blocked }),
         },
         false,
       );

@@ -649,3 +649,69 @@ test("commandsJson：貼れる JSON で、見当の付かないものは stage �
     ],
   });
 });
+
+test("道具の知識のない言語では、オプションとその値の語で種類を決めず、同じ道具の判定を分けない（#409）", () => {
+  const ci = [
+    "zz lint-all --part a-test-kit --deny",
+    "zz inspect --part a-test-kit --deny",
+    "zz inspect --all",
+    "zz build --all --tests",
+    "zz build --part a",
+    "zz test --locked",
+    "zz run --part a e2e",
+  ];
+  const files = {
+    "go.mod": "",
+    ".github/workflows/ci.yml": `jobs:\n  t:\n    steps:\n${ci.map((c) => `      - run: ${c}\n`).join("")}`,
+  };
+  const view = viewOf(files);
+  const projects = [{ ...project(".", []), unsupported: ["go.mod"] }];
+  const file: StackFile = {
+    version: 1,
+    detectedAt: "2026-12-24T00:00:00.000Z",
+    confirmedAt: "2026-12-24T00:00:00.000Z",
+    projects,
+    warnings: [],
+  };
+  const [found] = discoverCommands(view, file);
+  assert.deepEqual(
+    found?.candidates.map((c) => [c.command, c.stage]),
+    [
+      ["zz lint-all --part a-test-kit --deny", "check"],
+      ["zz test --locked", "check"],
+      ["zz run --part a e2e", "e2e"],
+    ],
+  );
+  assert.deepEqual(
+    found?.undecided.map((u) => [u.command, u.suggested]),
+    [
+      ["zz inspect --part a-test-kit --deny", null],
+      ["zz inspect --all", null],
+      ["zz build --all --tests", null],
+      ["zz build --part a", null],
+    ],
+  );
+});
+
+test("候補になったコマンドも、表示された形のまま stage を skip にすれば外せる（#409）", () => {
+  const view = viewOf({
+    "uv.lock": "",
+    "tests/test_a.py": "",
+    "tests/e2e/test_b.py": "",
+  });
+  const python = project(".", [stack("python", "uv", ["pytest"])]);
+  const before = discoverProject(view, python, []);
+  assert.ok(before.candidates.some((c) => c.command.includes("--junitxml")));
+  for (const candidate of before.candidates) {
+    const after = discoverProject(
+      view,
+      { ...python, commands: [{ command: candidate.command, stage: "skip" }] },
+      [],
+    );
+    assert.ok(!after.candidates.some((c) => c.command === candidate.command), candidate.command);
+    assert.match(
+      after.excluded.find((e) => e.command === candidate.command)?.reason ?? "",
+      /人が使わないと決めた/,
+    );
+  }
+});

@@ -210,7 +210,9 @@ Languages without a bundled stack pack, such as Rust, Go or C#, reach `okloom ru
 - **With a CI definition**: write only the undecided commands. The project is not ready until every one from CI and the `Makefile` is decided. Set `stage` to `skip` for those you do not use (such as storing artifacts)
 - **Without a CI definition**: write setup, check and E2E yourself, as above. Commands in shell code blocks of the README are shown as hints (you may leave them undecided)
 - **Where the evidence is**: Okloom finds it from the files E2E creates. It cannot tell when check runs the same E2E (`cargo test` above) or when the results go inside the build output, so write `evidence`. Make E2E write at least one result file
-- **Commands that cannot run as they are**: commands that use CI variables or conditions are shown with the reason. Set them to `skip` and add a version that runs on your machine
+- **Commands that cannot run as they are**: commands that use conditions or variables with unknown values are shown with the reason. Set them to `skip` and add a version that runs on your machine
+- **Dropping a candidate**: for duplicates such as the same tests for another OS, copy the candidate as it is into `commands` and set `stage` to `skip`. `--timeout` extends the limit only inside `init`; the verification gate of `okloom run` stops each command at 600 seconds
+- **Directories to leave out**: if vendored source shows up as its own project, remove it from `projects` in `.okloom/stack.json`. Running `okloom init` again does not bring it back (recreating the file with `--force` does)
 - **Several parts**: a workspace or a solution (`*.sln`) is treated as one project, and the reason is shown. To split it, add a project for that directory to `projects` in `.okloom/stack.json` and remove it from `workspaces` of the original project
 - Commands that touch production or install machine-wide never run, even if you write them. The worker cannot change `.okloom/stack.json`
 

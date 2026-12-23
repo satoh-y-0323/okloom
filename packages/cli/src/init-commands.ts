@@ -17,6 +17,7 @@ import {
 } from "./command-discovery.ts";
 import { DEFAULT_SANDBOX } from "./config.ts";
 import { evalSetSummary, readEvalSet } from "./eval-set.ts";
+import { DEFAULT_COMMAND_TIMEOUT_MS } from "./gate.ts";
 import { addBaselineCommands } from "./init-baseline.ts";
 import { formatInitFiles } from "./init-format.ts";
 import { hasUnknownLanguage } from "./project-markers.ts";
@@ -72,6 +73,9 @@ function candidateLines(candidate: Candidate, runs: number): string[] {
   return lines;
 }
 
+/** 対象にしないプロジェクトの外し方（取り込んだ外部のソースなど。#409） */
+export const DROP_PROJECT_HINT = `対象にしないプロジェクト（取り込んだ外部のソースなど）は、${STACK_FILE} の projects から消す（消したままにすれば、init をかけ直しても戻らない。戻るのは --force で作り直したときだけ）`;
+
 const STAGE_LABELS = { setup: "setup", check: "check", e2e: "E2E" } as const;
 
 /** 種類を決めていないコマンドと、種類の決め方（#409） */
@@ -100,7 +104,8 @@ function undecidedLines(undecided: readonly Undecided[]): string[] {
   ) {
     lines.push(
       `    決め方: ${STACK_FILE} のこのプロジェクトに次を足し（すでに commands があれば中に足す）、stage を setup・check・e2e・skip（使わない）の`,
-      "    どれかにして、okloom init --commands をかけ直す（--confirm のやり直しは要らない）。stage が空のものは、見当が付かなかったもの。",
+      "    どれかにして、okloom init --commands をかけ直す（--confirm のやり直しは要らない）。stage が空のものは、見当が付かなかったもの",
+      "    （見当は、道具の名前とサブコマンドの語だけで付ける。オプションの意味は道具によって違うので見ない）。",
       "    そのままでは動かせないものは skip にし、手元で動く形に直したコマンドを別に足す。",
       ...commandsJson(undecided).map((l) => `      ${l}`),
     );
@@ -158,12 +163,18 @@ export function formatPlan(
       : "  手元にコミットしていない変更はない",
     "  依存のキャッシュ（npm・uv など）や E2E のブラウザなど、マシン全体の置き場所には書くことがある",
     `回数: setup は 1 回ずつ、check と E2E は ${runs} 回ずつ（結果が変われば不安定）。時間の上限は 1 回 ${timeoutSeconds} 秒`,
+    `  回数は --runs、時間の上限は --timeout <秒> で変える（init の中だけ。okloom run の検証ゲートは 1 回 ${DEFAULT_COMMAND_TIMEOUT_MS / 1000} 秒で止めるので、超えるコマンドは分けるか外す）`,
     "",
   ];
   for (const project of projects) {
     lines.push(`プロジェクト ${project.path}`);
     if (project.candidates.length === 0) lines.push("  動かすコマンドが見つからない");
     for (const candidate of project.candidates) lines.push(...candidateLines(candidate, runs));
+    if (project.candidates.length > 0) {
+      lines.push(
+        `  候補を外す・種類を変えるときは、${STACK_FILE} のこのプロジェクトの commands に、同じコマンドを { "command": "…", "stage": "skip" } の形で書く（ほかの OS 用の、同じ確かめの重複など）`,
+      );
+    }
     for (const excluded of project.excluded) {
       lines.push(`  使わない: ${excluded.command}（${excluded.reason}）`);
       lines.push(`         根拠: ${sourceText(excluded.sources)}`);
@@ -174,6 +185,7 @@ export function formatPlan(
     lines.push("");
   }
   lines.push(...unownedLines(unowned));
+  if (projects.length > 1) lines.push(DROP_PROJECT_HINT, "");
   return lines.join("\n");
 }
 

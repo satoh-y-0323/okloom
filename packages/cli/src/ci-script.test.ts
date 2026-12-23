@@ -92,3 +92,50 @@ test("parseScript：cd の後のコマンドには動かす場所を付け、行
 test("parseScript：閉じない引用符があっても、後の行を飲み込まない", () => {
   assert.deepEqual(commands("echo it's fine\ntool a"), ["tool a"]);
 });
+
+test("parseScript：値の分からない変数を使うコマンドは、代入がなくても理由を付ける（どのシェルにもある変数は通す）", () => {
+  const script = [
+    'tool test -p "$PACKAGE"',
+    'tool test ${TARGET:+--only "$TARGET"}',
+    "tool test $env:FEATURE",
+    "tool test %FEATURE%",
+    'tool test "$@"',
+    "tool test --out \"$HOME/out\" --only '$1' --price \\$5",
+    "tool log --format=%H%n%s",
+  ].join("\n");
+  assert.deepEqual(blocked(script), [
+    'tool test -p "$PACKAGE"',
+    'tool test ${TARGET:+--only "$TARGET"}',
+    "tool test $env:FEATURE",
+    "tool test %FEATURE%",
+    'tool test "$@"',
+  ]);
+  assert.deepEqual(commands(script), [
+    "tool test --out \"$HOME/out\" --only '$1' --price \\$5",
+    "tool log --format=%H%n%s",
+  ]);
+});
+
+test("parseScript：case の見出しは断片にし、中のコマンドは捨てずに理由を付ける", () => {
+  const script = [
+    'case "$COUNT" in',
+    "  ''|*[!0-9]*|0*)",
+    "    echo bad >&2",
+    "    exit 1",
+    "    ;;",
+    "  (a | b) tool one ;;",
+    '  "x y")',
+    "    tool two $(tool name)",
+    "    ;;",
+    "  *) ;;",
+    "esac",
+    "case $OS in linux) tool three ;; esac",
+    "tool last (all)",
+  ].join("\n");
+  assert.deepEqual(blocked(script), [
+    "tool one",
+    "tool two $(tool name)",
+    "case $OS in linux) tool three ;; esac",
+  ]);
+  assert.deepEqual(commands(script), ["tool last (all)"], "esac の後は、また読む");
+});
