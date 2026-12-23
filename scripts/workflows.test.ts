@@ -10,6 +10,7 @@ const repoRoot = fileURLToPath(new URL("..", import.meta.url));
  * 公開の workflow（release.yml）は、CI（ci.yml）の check と同じ条件で `npm run check` を通してから公開する。
  * 2 つの check がずれると、CI では通るのに公開のときだけ落ちる（v0.2.0 では、#348 で CI にだけ足した
  * サンドボックスの準備がなく、サンドボックスの E2E で落ちた）。手順・組み合わせ・上限が同じかを確かめる。
+ * 組み合わせは macOS だけが違う。公開の前に実機で確かめるので、release.yml には置かない（docs/release.md）。
  */
 function readWorkflow(name: string): string {
   return readFileSync(join(repoRoot, ".github", "workflows", name), "utf8").replaceAll(
@@ -59,12 +60,17 @@ test("公開の workflow の check は、CI の check と同じ手順で npm run
   assert.deepEqual(section(release, "steps"), section(ci, "steps"));
 });
 
-test("公開の workflow の check は、CI の check と同じ OS と Node の組み合わせで動く", () => {
+test("公開の workflow の check は、CI の check から macOS だけを外した OS と Node の組み合わせで動く", () => {
   const matrix = (job: readonly string[]) => {
     const strategy = section(job, "strategy");
     return strategy.slice(strategy.findIndex((line) => line.trim() === "matrix:"));
   };
-  assert.deepEqual(matrix(release), matrix(ci));
+  const macos = ["          - os: macos-latest", '            node: "26.x"'];
+  const all = matrix(ci);
+  const at = all.indexOf(macos[0] ?? "");
+  assert.notEqual(at, -1, "CI の check に macOS がない");
+  assert.deepEqual(all.slice(at, at + macos.length), macos);
+  assert.deepEqual(matrix(release), all.toSpliced(at, macos.length));
 });
 
 test("公開の workflow の check は、CI の check と同じ上限で動く", () => {

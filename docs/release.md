@@ -44,7 +44,18 @@ Okloom の npm の CLI（パッケージ `okloom`）と Claude Code プラグイ
 
 1. 版番号を上げるブランチを作り、`packages/cli/package.json` と `plugin/.claude-plugin/plugin.json` の `version` を同じ値にする（例：`0.1.0` → `0.2.0`）。`package-lock.json` の `packages/cli` の版も `npm install` で合わせる
 2. `npm run check` を通し、PR にして CI を通してからマージする。このときプラグインは出る
-3. マージしたコミットにタグを付けて push する
+3. マージしたコミットを、macOS の実機で確かめる。Release の workflow は macOS を動かさないので、ここで通るまでタグを付けない。CI の check と同じ手順（srt を入れて、サンドボックスの E2E も動かす）に、`npm run e2e` を足す
+
+   ```bash
+   git clone https://github.com/satoh-y-0323/okloom.git okloom-release && cd okloom-release
+   git rev-parse HEAD   # タグを付けるコミットと同じか
+   npm ci
+   npm install --no-save --no-audit --no-fund @anthropic-ai/sandbox-runtime@0.0.83
+   npm run check && npm run e2e
+   ```
+
+   実機が使えないときだけ、同じコミットの main の CI で `check (macos-latest, Node 26.x)` が通るのを待つ（`docs/decisions.md`「2026-12-24（macOS の CI を待たない）」）
+4. 確かめたコミットにタグを付けて push する
 
    ```powershell
    git switch main
@@ -59,9 +70,9 @@ Okloom の npm の CLI（パッケージ `okloom`）と Claude Code プラグイ
    git push origin v0.2.0
    ```
 
-4. Actions の Release が動く。環境 `npm` に承認する人を付けていれば、check の後に承認する
+5. Actions の Release が動く。環境 `npm` に承認する人を付けていれば、check の後に承認する
 
-   公開のジョブの前（check）で落ちたときは、npm には何も出ていない。直す PR をマージしてから、同じ版のタグをマージしたコミットに付け直す（例：v0.2.0 では、公開の workflow にサンドボックスの準備がなく check で落ちた。`docs/decisions.md`「2026-12-22（v0.2.0 の公開の workflow が、サンドボックスの E2E で落ちた）」）。公開のジョブまで進んで npm に出た後は、タグを付け直さず、次の版を出す
+   公開のジョブの前（check）で落ちたときは、npm には何も出ていない。直す PR をマージし、3 をもう一度通してから、同じ版のタグをマージしたコミットに付け直す（例：v0.2.0 では、公開の workflow にサンドボックスの準備がなく check で落ちた。`docs/decisions.md`「2026-12-22（v0.2.0 の公開の workflow が、サンドボックスの E2E で落ちた）」）。公開のジョブまで進んで npm に出た後は、タグを付け直さず、次の版を出す
 
    ```powershell
    git push origin :refs/tags/v0.2.0
@@ -76,7 +87,7 @@ Okloom の npm の CLI（パッケージ `okloom`）と Claude Code プラグイ
    git push origin v0.2.0
    ```
 
-5. 出たことを確かめる
+6. 出たことを確かめる
 
    ```powershell
    npm view okloom@0.2.0 version
@@ -86,7 +97,7 @@ Okloom の npm の CLI（パッケージ `okloom`）と Claude Code プラグイ
    ```
 
    npmjs.com のパッケージのページで、版に provenance（Built and signed on GitHub Actions）が付いていることも見る
-6. 必要なら GitHub の Releases に、タグから変更点を書く（`gh release create v0.2.0 --generate-notes`）
+7. 必要なら GitHub の Releases に、タグから変更点を書く（`gh release create v0.2.0 --generate-notes`）
 
 ## 脆弱性を直した版（パッチ版）を出す
 
@@ -96,7 +107,7 @@ Okloom の npm の CLI（パッケージ `okloom`）と Claude Code プラグイ
 2. **非公開の場所で直す。** 下書きの「Start a temporary private fork」で一時的な非公開のフォークを作り、そこで直す。同じ変更の中で、`packages/cli/package.json` と `plugin/.claude-plugin/plugin.json` の版番号を 3 つ目だけ上げる（`0.1.2` → `0.1.3`）
 3. **手元で確かめる。** 一時的なフォークでは GitHub Actions が動かないので、Windows・Linux・macOS のうち使えるもので `npm run check` と `npm run e2e` を通す。直したことを確かめるテストも足す
 4. **main に入れる。** 下書きの画面から、フォークの PR を main にマージする。プラグインはこの時点で出る
-5. **すぐにタグを付けて npm に出す。** 上の「普通のリリース」の 3〜5 と同じ（`v0.1.3`）。プラグインと npm の間が空かないように、マージの直後に動かす
+5. **すぐにタグを付けて npm に出す。** 上の「普通のリリース」の 3〜6 と同じ（`v0.1.3`）。プラグインと npm の間が空かないように、マージの直後に動かす
 6. **アドバイザリーを公開する。** 影響する版・直した版・回避の方法を確かめ、必要なら CVE を求めてから Publish advisory を押す。公開すると、`okloom` を依存に持つリポジトリに Dependabot の通知が届く
 7. **脆弱性のある版に deprecate を付ける。** 次の節
 8. 直した版と告知のことを、関係する Issue と PR に書く

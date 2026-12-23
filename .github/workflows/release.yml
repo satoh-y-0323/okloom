@@ -1,5 +1,5 @@
 # npm への公開（手順は docs/release.md、決めたことは docs/decisions.md「#153」）。
-# v0.1.0 の形のタグを push すると、CI と同じ組み合わせで check を通してから、npm に provenance を付けて公開する。
+# v0.1.0 の形のタグを push すると、Ubuntu と Windows で CI と同じ check を通してから、npm に provenance を付けて公開する。
 # 手で動かすと（workflow_dispatch）、同じ確かめをして `npm publish --dry-run` までにする（何も公開しない）。
 name: Release
 
@@ -23,14 +23,13 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: true
-      # .github/workflows/ci.yml の check と同じ組み合わせ。手順（steps）も同じにする（scripts/workflows.test.ts が確かめる）
+      # .github/workflows/ci.yml の check から macOS だけを外した組み合わせ。手順（steps）は同じにする（scripts/workflows.test.ts が確かめる）。
+      # macOS は、タグを push する前に実機で確かめる（docs/release.md。理由は docs/decisions.md「2026-12-24（macOS の CI を待たない）」）
       matrix:
         os: [ubuntu-latest]
         node: ["22.24.0", "24.24.0", "26.x"]
         include:
           - os: windows-latest
-            node: "26.x"
-          - os: macos-latest
             node: "26.x"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
