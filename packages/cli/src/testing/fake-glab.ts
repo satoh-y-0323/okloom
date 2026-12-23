@@ -13,7 +13,11 @@
  * `glab: <理由> (HTTP <番号>)` をエラー出力に書いて 1 で終わる。対応するパス（projects/<p> は URL エンコードしたパス）：
  *
  *   GET  projects/<p>                                    プロジェクト（default_branch・only_allow_merge_if_pipeline_succeeds・ci_config_path）
- *   GET  projects/<p>/labels・POST projects/<p>/labels・PUT projects/<p>/labels/<名前>
+ *   GET  projects/<p>/labels?search=<語>                  名前か説明に語を含むラベル（ページごと。親のグループのラベル
+ *                                                         （状態の groupLabels）は is_project_label を false にして混ぜる）
+ *   POST projects/<p>/labels・PUT projects/<p>/labels/<名前>
+ *                                                         もうあれば（グループのものも）POST は HTTP 409。グループの
+ *                                                         ラベルへの PUT は HTTP 404（GitLab のソースで確かめた。#399）
  *   GET  projects/<p>/issues?state=opened&labels=<a,b>   開いている Issue（scope=assigned_to_me・assignee_username で
  *                                                         状態の assignees の担当者に絞る）
  *   GET  projects/<p>/issues/<iid>・PUT projects/<p>/issues/<iid>（add_labels・remove_labels・state_event）
@@ -35,6 +39,9 @@
  * 状態の issueEdits で、ほかの人が Issue の題名や本文、コメントを書き換えたり消したりしたことにできる（取り込んだ後の
  * 書き換えの試験）。on は `<メソッド> <パス>`（プロジェクトの部分を除き、番号を :n にしたもの。例：`POST merge_requests`）で、
  * それが最初に呼ばれた後に当て、使ったら消す。
+ *
+ * 状態の failOnce で、`<メソッド> <パス>`（プロジェクトの部分と問い合わせを除く）が合う次の呼び出しを、決まった HTTP の
+ * 失敗で 1 回だけ終わらせる。labelsAfterList は、次のラベルの一覧の後に、ほかの okloom が作ったことにするラベル。
  *
  * origin は手元の bare リポジトリ（insteadOf で GitLab の URL から書き換えたものでもよい）であること。状態の読み書きは、
  * 状態の隣の <状態>.lock で 1 つずつにする。npm の依存を持たず、ビルドもしない。公開する tarball には入れない。
@@ -152,7 +159,13 @@ export type FakeGlabState = {
   onlyAllowMergeIfPipelineSucceeds?: boolean;
   ciConfigPath?: string;
   pipeline?: FakeGlabPipeline;
-  labels: Array<{ name: string; color?: string; description?: string }>;
+  labels: FakeGlabLabel[];
+  /** 親のグループのラベル */
+  groupLabels?: FakeGlabLabel[];
+  /** 次のラベルの一覧が答えた後に、ほかの okloom が作ったことにするラベル（#399）。使ったら消す */
+  labelsAfterList?: FakeGlabLabel[];
+  /** 次に on（例：`GET labels`）が呼ばれたときに、1 回だけこの HTTP の失敗で終わる。使ったら消す */
+  failOnce?: Array<{ on: string; status: number; message: string }>;
   issues: FakeGlabIssue[];
   mergeRequests?: FakeGlabMergeRequest[];
   issueEdits?: FakeGlabIssueEdit[];
@@ -162,6 +175,9 @@ export type FakeGlabState = {
    */
   issueCloseAfterViews?: number | null;
 };
+
+/** ラベル。color は本物と同じく # 付き */
+export type FakeGlabLabel = { name: string; color?: string; description?: string | null };
 
 type Json = Record<string, unknown>;
 
@@ -425,7 +441,8 @@ function handle(statePath: string): void {
   const body = (input ? JSON.parse(readFileSync(0, "utf8") || "{}") : {}) as Json;
   const [route = "", query = ""] = path.split("?");
   const params = new URLSearchParams(query);
-  if (params.has("page") && params.get("page") !== "1") {
+  const labelList = method === "GET" && route.endsWith("/labels");
+  if (params.has("page") && params.get("page") !== "1" && !labelList) {
     out([]);
     return;
   }
@@ -467,6 +484,13 @@ function handle(statePath: string): void {
   const viewer = state.viewer ?? "maintainer";
   const webBase = `https://${state.host ?? "gitlab.example.test"}/${state.project ?? "group/app"}`;
 
+  const failing = (state.failOnce ?? []).findIndex((f) => f.on === `${method} ${rest}`);
+  if (failing >= 0) {
+    const [injected] = (state.failOnce ?? []).splice(failing, 1);
+    writeFileSync(statePath, JSON.stringify(state, null, 2));
+    httpError(injected?.status ?? 500, injected?.message ?? "");
+  }
+
   if (key === "GET ") {
     out({
       id: 1,
@@ -477,9 +501,24 @@ function handle(statePath: string): void {
       ci_config_path: state.ciConfigPath ?? "",
     });
   } else if (key === "GET labels") {
-    out(state.labels.map((label, index) => ({ id: index + 1, ...label })));
+    const search = (params.get("search") ?? "").toLowerCase();
+    const perPage = Number(params.get("per_page") ?? "20");
+    const start = (Number(params.get("page") ?? "1") - 1) * perPage;
+    out(
+      [
+        ...state.labels.map((label) => ({ ...label, is_project_label: true })),
+        ...(state.groupLabels ?? []).map((label) => ({ ...label, is_project_label: false })),
+      ]
+        .map((label, index) => ({ id: index + 1, ...label }))
+        .filter((l) => `${l.name}\n${l.description ?? ""}`.toLowerCase().includes(search))
+        .slice(start, start + perPage),
+    );
+    state.labels.push(...(state.labelsAfterList ?? []));
+    delete state.labelsAfterList;
   } else if (key === "POST labels") {
-    if (state.labels.some((l) => l.name === body.name)) httpError(409, "409 Label already exists");
+    if ([...state.labels, ...(state.groupLabels ?? [])].some((l) => l.name === body.name)) {
+      httpError(409, "Label already exists");
+    }
     state.labels.push({
       name: String(body.name),
       color: String(body.color ?? ""),

@@ -20,6 +20,7 @@ import {
   type Issue,
   type IssueFilter,
   type LabelEvent,
+  labelsUnreadNotice,
   OKLOOM_LABELS,
   PULL_REQUEST_ACTIVITY_KINDS,
   type PullRequestActivity,
@@ -27,6 +28,7 @@ import {
   type PullRequestReviewed,
   type PullRequestTimeline,
   type PullRequestView,
+  sameLabelLook,
 } from "./forge.ts";
 import type { IssueComment, IssueComments, IssueContent, Permission, Writer } from "./trust.ts";
 
@@ -110,6 +112,11 @@ const COMMITS_PER_QUERY = 50;
 const LIST_LIMIT = 200;
 /** 開いている PR を読む上限。これを超えると、PR のある Issue を取り込み直すことがある */
 const PR_LIST_LIMIT = 1000;
+/**
+ * ラベルの一覧を読む上限。gh label list は既定で 30 件しか返さず、「すべて」の指定がないので、リポジトリのラベルの数が
+ * 届かない大きな数を渡す。gh は 100 件ずつ、最後のページまで読んで止まる（この数だけ問い合わせるのではない）
+ */
+const LABEL_LIST_LIMIT = 1_000_000;
 
 /**
  * コマンドが見つからない・起動できない失敗か。PATH に入れないディレクトリがあると、Linux では見つからない
@@ -694,9 +701,41 @@ export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
     );
   }
 
-  /** Okloom が使うラベルを作る。あれば色と説明を合わせる */
+  /**
+   * いまあるラベル。鍵は小文字にした名前（GitHub は大文字と小文字だけ違う名前を同じラベルとみなす）。読めなければ
+   * 標準エラーに知らせて null
+   */
+  #existingLabels(): Map<string, Record<string, unknown>> | null {
+    try {
+      const args = ["label", "list", "--limit", String(LABEL_LIST_LIMIT)];
+      args.push("--json", "name,color,description");
+      const raw = this.#jsonArrayOf(this.#gh(args), "gh label list");
+      return new Map(
+        raw.flatMap((label: unknown) =>
+          typeof label === "object" &&
+          label !== null &&
+          "name" in label &&
+          typeof label.name === "string"
+            ? [[label.name.toLowerCase(), label as Record<string, unknown>] as const]
+            : [],
+        ),
+      );
+    } catch (error) {
+      if (!(error instanceof GitHubError)) throw error;
+      process.stderr.write(labelsUnreadNotice(error));
+      return null;
+    }
+  }
+
+  /**
+   * Okloom が使うラベルをそろえる（decisions.md「#399」）。書き込みの --force は、もうあれば色と説明だけを直すので、
+   * 一覧の後にほかの okloom が同じラベルを作っていても失敗しない
+   */
   ensureLabels(): void {
+    const existing = this.#existingLabels();
     for (const label of OKLOOM_LABELS) {
+      const found = existing?.get(label.name.toLowerCase());
+      if (found !== undefined && sameLabelLook(found, label)) continue;
       this.#gh([
         "label",
         "create",

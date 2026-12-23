@@ -40,7 +40,9 @@
  *     （状態の repositories から full_name の合うものを返す（一時的な非公開フォークの clone_url・default_branch・
  *       private）。無ければ本物と同じく HTTP 404）
  *   gh issue comment <番号> --body-file -
+ *   gh label list --limit <n> --json name,color,description
  *   gh label create <名前> [--color <c>] [--description <d>] [--force]
+ *     （本物と同じく、大文字と小文字だけ違う名前は同じラベルとみなす。--force は名前を変えずに色と説明を直す）
  *   gh pr list --state open --limit <n> --json headRefName
  *   gh pr create --base <b> --head <h> --title <t> [--label <l>]... --body-file -
  *     （ラベルが状態に無ければ、本物と同じく失敗する）
@@ -232,6 +234,8 @@ export type FakeGhState = {
   permissions?: Record<string, "admin" | "write" | "read" | null>;
   /** 本物と同じく、ここにないラベルを Issue に付けようとすると失敗する */
   labels: Array<{ name: string; color?: string; description?: string }>;
+  /** 次の gh label list が答えた後に、ほかの okloom が作ったことにするラベル（#399）。使ったら消す */
+  labelsAfterList?: Array<{ name: string; color?: string; description?: string }>;
   issues: FakeGhIssue[];
   pullRequests?: FakeGhPullRequest[];
   /** すべての PR の head に付ける偽の CI。無ければチェックなし */
@@ -1036,15 +1040,26 @@ function handle(statePath: string): void {
       },
     ];
     process.stdout.write(`${url}\n`);
+  } else if (group === "label" && command === "list") {
+    const fields = (one("--json") ?? fail("--json がありません")).split(",");
+    const found = state.labels.slice(0, Number(one("--limit") ?? "30")).map((label) => {
+      const full: Record<string, unknown> = { color: "", description: "", ...label };
+      return Object.fromEntries(fields.map((field) => [field, full[field]]));
+    });
+    process.stdout.write(`${JSON.stringify(found)}\n`);
+    if (state.labelsAfterList === undefined) return;
+    state.labels.push(...state.labelsAfterList);
+    delete state.labelsAfterList;
   } else if (group === "label" && command === "create") {
     const name = positional[0] ?? fail("ラベルの名前がありません");
-    const existing = state.labels.find((l) => l.name === name);
+    const existing = state.labels.find((l) => l.name.toLowerCase() === name.toLowerCase());
     if (existing !== undefined && !named.has("--force")) {
       process.stderr.write(`label with name "${name}" already exists; use \`--force\` to update\n`);
       process.exit(1);
     }
-    const label = { name, color: one("--color") ?? "", description: one("--description") ?? "" };
-    state.labels = [...state.labels.filter((l) => l.name !== name), label];
+    const look = { color: one("--color") ?? "", description: one("--description") ?? "" };
+    if (existing === undefined) state.labels.push({ name, ...look });
+    else Object.assign(existing, look);
   } else {
     fail(`対応していないコマンドです: ${args.join(" ")}`);
   }

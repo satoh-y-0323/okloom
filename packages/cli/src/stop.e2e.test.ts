@@ -198,6 +198,20 @@ test("手元の合図：止めている間は Issue を取り込まず（終了�
   assert.match(run.stdout, /PR をマージしました/, run.detail);
 });
 
+test("ラベルの一覧を読めなくても okloom stop は止める。知らせは標準エラーにだけ出す（#399）", () => {
+  const f = fixture("labels-unread");
+  f.gh({
+    issues: [issue(1)],
+    failOnce: [{ args: ["label", "list"], stderr: "HTTP 502: Bad Gateway", exitCode: 1 }],
+  });
+  const stop = f.okloom(["stop", "--reason", "本番で障害"]);
+  assert.equal(stop.status, 0, stop.detail);
+  assert.match(stop.stdout, /Okloom を止めました/, stop.detail);
+  assert.match(stop.stderr, /^ラベルの一覧を読めないので、.*HTTP 502/m, stop.detail);
+  assert.doesNotMatch(stop.stdout, /ラベルの一覧/, stop.detail);
+  assert.deepEqual(f.state().issues.at(-1)?.labels, ["okloom:stop"]);
+});
+
 test("途中で止まる：作業役の間に GitHub で止めると、検証ゲートの前で止まって途中を残し、再開すると取り込み直す", () => {
   const f = fixture("midway");
   f.gh({ issues: [issue(2)] });

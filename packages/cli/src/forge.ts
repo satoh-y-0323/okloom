@@ -84,11 +84,17 @@ export const LABEL_TECH_PROPOSED = "okloom:tech-proposed";
 /** 技術選定で選んだ構成を、Okloom が `.okloom/stack.json` の PR にした */
 export const LABEL_TECH_DECIDED = "okloom:tech-decided";
 
-export const OKLOOM_LABELS: ReadonlyArray<{
+/** ラベルの名前と見た目。色は `#` なしの 16 進 6 桁 */
+export type LabelDefinition = {
   readonly name: string;
   readonly color: string;
   readonly description: string;
-}> = [
+};
+
+/** すべてのラベルの名前の始まり。gitlab.ts は、これで一覧を絞る */
+export const LABEL_PREFIX = "okloom:";
+
+export const OKLOOM_LABELS: readonly LabelDefinition[] = [
   { name: LABEL_IN_PROGRESS, color: "1d76db", description: "Okloom が取り込んで作業中" },
   { name: LABEL_NEEDS_HUMAN, color: "d93f0b", description: "Okloom が人に回した" },
   {
@@ -168,6 +174,27 @@ export const OKLOOM_LABELS: ReadonlyArray<{
     description: "技術選定で選んだ構成を、Okloom が .okloom/stack.json の PR にした",
   },
 ];
+
+/**
+ * 置き場所にあるラベルの色と説明が、決めたものと同じか（docs/decisions.md「#399」）。書き方だけの違い（色の `#` と
+ * 大文字・小文字、説明の空と null）は同じとみなし、毎回書き直さない。名前の比べ方は置き場所ごとに違うので、ここでは見ない
+ */
+export function sameLabelLook(
+  existing: { readonly color?: unknown; readonly description?: unknown },
+  label: LabelDefinition,
+): boolean {
+  const color = typeof existing.color === "string" ? existing.color : "";
+  return (
+    color.replace(/^#/, "").toLowerCase() === label.color.toLowerCase() &&
+    (existing.description ?? "") === label.description
+  );
+}
+
+/** ラベルの一覧を読めず、すべてを書く道に戻ることを知らせる 1 行（標準エラーに出す） */
+export function labelsUnreadNotice(error: ForgeError): string {
+  const reason = error.message.replace(/\s+/g, " ").trim().slice(0, 500);
+  return `ラベルの一覧を読めないので、Okloom のラベルをすべて書き直します: ${reason}\n`;
+}
 
 /** 置き場所の読み書きの失敗。置き場所の実装の失敗（GitHubError など）はこれを継ぐ */
 export class ForgeError extends Error {
@@ -332,7 +359,10 @@ export type Forge = {
    * ログイン名の形
    */
   readonly isUserName?: ((name: string) => boolean) | undefined;
-  /** Okloom が使うラベル（OKLOOM_LABELS）を作る。あれば色と説明を合わせる */
+  /**
+   * Okloom が使うラベル（OKLOOM_LABELS）をそろえる。一覧を読み、ないものを作り、色か説明の違うものだけを直す。一覧を
+   * 読めなければ標準エラーに 1 行出し、すべてを書く（decisions.md「#399」）
+   */
   ensureLabels(): void;
 
   // ---- Issue ----

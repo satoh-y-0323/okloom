@@ -332,7 +332,7 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
 
   | まとまり | 操作 |
   |---|---|
-  | リポジトリ | `defaultBranch`（既定のブランチ）・`permissionOf`（ユーザーの権限：admin・write・read・none）・`ensureLabels`（Okloom のラベル `OKLOOM_LABELS` を作る） |
+  | リポジトリ | `defaultBranch`（既定のブランチ）・`permissionOf`（ユーザーの権限：admin・write・read・none）・`ensureLabels`（Okloom のラベル `OKLOOM_LABELS` をそろえる。一覧を読み、ないものと、色か説明の違うものだけを書く。一覧を読めなければ標準エラーに知らせてすべてを書く。#399） |
   | Issue | `listOpenIssues`（ラベルがすべて付いた開いている Issue）・`issueContent`（題名・本文と書き手）・`issueComments`（コメントと書き手）・`labelEvents`（ラベルを付けた出来事）・`issueState`・`issueLabels`・`editLabels`・`comment`・`closeIssue`・`createIssue` |
   | PR | `listOpenPullRequestHeads`・`createPullRequest`・`viewPullRequest`（自動マージが読む状態）・`pullRequestTimeline`（指標）・`pullRequestReviewed`（見落とし）・`pullRequestActivities`（監査ログ。読めない PR だけを `ForgeError` にする）・`addPullRequestLabels`・`commentPullRequest`・`mergePullRequest`（squash。判定した head でなければ断る） |
   | 任意の機能 `ci` | `requiredStatusChecks`（ベースブランチの必須チェック）・`workflowRuns`（コミットに付いた CI の実行）・`definitions`（head のコミットの CI の定義の読み方。GitHub Actions は `.github/workflows`、GitLab CI は `.gitlab-ci.yml`。`ci-expectation.ts` の `CiDefinitions`）。自動マージが CI を待つ材料（`ci-expectation.ts`）。持たない置き場所では、自動マージは CI が来ないものとして待たない。GitHub と GitLab の実装はいつも持つ |
