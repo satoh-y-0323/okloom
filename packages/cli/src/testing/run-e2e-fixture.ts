@@ -536,11 +536,14 @@ export function evaluator(pass: boolean, testLinks?: Readonly<Record<string, boo
   };
 }
 
-/** 偽の gh の状態と偽の claude の台本を 1 組作り、それで `okloom run` を動かす道具を返す */
+/**
+ * 偽の gh の状態と偽の claude の台本を 1 組作り、それで `okloom run` を動かす道具を返す。Issue を同時に進めるときは、
+ * 台本を Issue ごとに分けて渡す（キーは `Issue #1 ` のような、プロンプトに含まれる文字列。偽の claude の byPrompt）
+ */
 export function scenario(
   name: string,
   issues: FakeGhIssue[],
-  runs: FakeRun[],
+  runs: readonly FakeRun[] | Readonly<Record<string, readonly FakeRun[]>>,
   extra: Pick<FakeGhState, "permissions" | "issueEdits" | "viewer"> = {},
   project = "app",
   env: Readonly<Record<string, string>> = {},
@@ -555,7 +558,10 @@ export function scenario(
     ...extra,
   };
   writeFileSync(ghState, JSON.stringify(initial));
-  writeFileSync(script, JSON.stringify({ runs }));
+  writeFileSync(
+    script,
+    JSON.stringify(Array.isArray(runs) ? { runs } : { runs: [], byPrompt: runs }),
+  );
   const state = (): FakeGhState => JSON.parse(readFileSync(ghState, "utf8"));
   // 確かめが合わなかったときは `detail`（起動の結果と、この起動の間の偽の gh・偽の claude の呼び出し）を失敗の文に渡す
   const cli = (...args: string[]): CliRun =>
