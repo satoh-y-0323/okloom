@@ -181,7 +181,8 @@ export function causeLabel(id: string): string {
     const [role = "", target = ""] = rest;
     return `${ROLE_LABELS[role] ?? role}の申告：${target}`;
   }
-  return id;
+  // 新しい版が送った行と集計にだけある id。言葉で出し、調べられるように id を添える
+  return `${id}：この版では名前のわからない原因`;
 }
 
 /** 失敗に数える自動マージの巡の結末（承認判定の escalated と人の stopped は数えない） */

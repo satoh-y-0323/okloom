@@ -122,6 +122,21 @@ test("採点は事例の組ごとに分け、原因は全リポジトリで足�
   );
 });
 
+test("失敗の原因は日本語の名前で出し、新しい版の知らない原因は id を添える", () => {
+  const month = repository("github.com/acme/api").months[0];
+  assert.ok(month);
+  const causes = ["evaluator.fail", "evaluator.future"].map((id) => ({ id, runs: 1 }));
+  const page = formatUpperPage(
+    build("department", [repository("github.com/acme/api", { months: [{ ...month, causes }] })]),
+  );
+  assert.match(page, /<span>完了条件を満たさないと判定した<\/span>/);
+  assert.doesNotMatch(page, /evaluator\.fail/);
+  assert.match(
+    page,
+    /<span>この版では名前のわからない原因<\/span><small>evaluator\.future<\/small>/,
+  );
+});
+
 test("会社のページにリポジトリの名前・原因・採点は出ず、名前はエスケープする", () => {
   const name = '<img src=x onerror="1">';
   const department = summarizeDepartment(
