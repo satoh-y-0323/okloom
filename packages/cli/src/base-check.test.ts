@@ -189,7 +189,8 @@ test("enforce のサンドボックスの中で落ちたら、ベースが壊れ
     scope() {
       return { ...this, release: () => {} };
     },
-    failureNote: async () => "直し方の文",
+    failureNote: async () => ({ text: "直し方の文", unsupported: false }),
+    workerNotes: () => [],
     outside: () => {},
     unrouted: () => {},
     record: () => ({

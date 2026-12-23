@@ -124,6 +124,8 @@ export type WorkerPromptInput = {
    * 作業役を起動する前に Okloom が worktree で動かした setup のコマンド（設定の setup。decisions.md「M4 #152」）。
    * 省略時は空
    */
+  /** サンドボックスの中では動かないと分かっているものの注意（sandbox.ts の workerNotes。#407）。省略時は書かない */
+  readonly sandboxNotes?: readonly string[];
   readonly setupCommands?: readonly string[];
   readonly checkCommands: readonly string[];
   readonly e2eCommands: readonly string[];
@@ -315,7 +317,7 @@ Issue のデータの goal（ゴール）を、reason（理由）に沿って達
 ${list(input.protectedPaths)}
 - 終わる前に、変更をすべてこのブランチにコミットしてください。push・PR の作成・ブランチの切り替え・ベースのコミット（\`${input.baseCommit}\`）より前の履歴の書き換えはしないでください。検証と PR は Okloom が行います
 - 終わったあと、Okloom はプロジェクトのディレクトリで次のコマンドを動かして検証します。通る状態にしてからコミットしてください。手元で確かめるときも、コマンドは書いてあるとおりに動かしてください（\`npx\` などを前に付けないでください）
-${setupNote(input.setupCommands ?? [])}
+${setupNote(input.setupCommands ?? [])}${(input.sandboxNotes ?? []).map((note) => `- ${note}\n`).join("")}
 check:
 ${list(input.checkCommands)}
 

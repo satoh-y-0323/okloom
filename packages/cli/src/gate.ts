@@ -132,6 +132,8 @@ export type GateFailureKind =
   | "git_error"
   /** 設定の setup・check・e2e のコマンドに、本番に触れるコマンド（デプロイなど）がある（M7 #233） */
   | "production_command"
+  /** サンドボックスの中では動かないと分かっているもので、コマンドが落ちた（#407） */
+  | "sandbox_unsupported"
   /** 障害の Issue で、テストの置き場所の中で足した・書き換えたファイル（再現テスト）がない */
   | "reproduction_missing"
   /** 再現テストを載せたベースのコミットで、check と e2e がすべて通った（障害を再現していない） */
@@ -1058,8 +1060,14 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
         };
       }
       if (failure !== null) {
-        const note = (await options.sandbox?.failureNote()) ?? null;
-        if (note !== null) failure = { ...failure, reason: `${failure.reason}。${note}` };
+        const note = (await options.sandbox?.failureNote(join(outDir, logFile))) ?? null;
+        if (note !== null) {
+          failure = {
+            ...failure,
+            kind: note.unsupported ? "sandbox_unsupported" : failure.kind,
+            reason: `${failure.reason}。${note.text}`,
+          };
+        }
       }
       if (failure !== null) return failure;
     }

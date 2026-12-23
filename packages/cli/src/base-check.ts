@@ -207,7 +207,10 @@ export async function runBaseCheck(options: {
           ? `起動できませんでした（${exit.spawnError}）`
           : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`;
       const sandbox = wrapper?.inside === true ? await sandboxedFailure(options.sandbox) : null;
-      const note = sandbox === null ? null : ((await options.sandbox?.failureNote()) ?? null);
+      const note =
+        sandbox === null
+          ? null
+          : ((await options.sandbox?.failureNote(join(runDir, logFile))) ?? null);
       return {
         record: {
           status: "failed",
@@ -215,7 +218,7 @@ export async function runBaseCheck(options: {
           durationMs: Date.now() - startedAt,
           commands: ran,
           skippedBy: null,
-          reason: `ベースのコミットで check の ${command} が${what}（ログ: ${logFile}）${sandbox === null ? "" : `。${formatSandboxedFailure(sandbox)}`}${note === null ? "" : `。${note}`}`,
+          reason: `ベースのコミットで check の ${command} が${what}（ログ: ${logFile}）${sandbox === null ? "" : `。${formatSandboxedFailure(sandbox)}`}${note === null ? "" : `。${note.text}`}`,
           ...(sandbox === null ? {} : { sandbox }),
         },
         stop: mode === "enforce",

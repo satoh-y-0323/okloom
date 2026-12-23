@@ -366,6 +366,7 @@ test("複雑さとミューテーションの道具のどちらにも、サン�
     },
     scope: () => assert.fail("範囲は使わない"),
     failureNote: async () => null,
+    workerNotes: () => [],
     outside: () => {},
     unrouted: () => {},
     record: () => assert.fail("記録は使わない"),

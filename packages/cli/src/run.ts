@@ -222,6 +222,7 @@ import {
   SANDBOX_UNVERIFIED,
   SANDBOX_UNVERIFIED_LINUX,
   SANDBOX_UNVERIFIED_MACOS,
+  type SandboxFailureNote,
   type SandboxSession,
   sandboxOutsideItems,
   sandboxUnverifiedItems,
@@ -330,6 +331,7 @@ const GATE_UNFIXABLE: ReadonlySet<GateFailureKind> = new Set([
   "production_command",
   "git_error",
   "reproduction_setup_failed",
+  "sandbox_unsupported",
 ]);
 
 export const RUN_HELP = `使い方: okloom run [オプション]
@@ -1704,7 +1706,7 @@ export async function runSetupBeforeWorker(options: {
   /** setup を包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。省略時は包まない */
   readonly sandbox?: CommandWrapper | null;
   /** 落ちたときに、サンドボックスが止めたものと直し方を添える（sandbox.ts の failureNote） */
-  readonly explain?: () => Promise<string | null>;
+  readonly explain?: (logPath: string) => Promise<SandboxFailureNote | null>;
 }): Promise<EnvironmentFailureRecord | null> {
   const { commands, workDir, runDir, env, output } = options;
   if (commands.length === 0) return null;
@@ -1729,7 +1731,7 @@ export async function runSetupBeforeWorker(options: {
       : exit.spawnError !== null
         ? `起動できませんでした（${exit.spawnError}）`
         : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`;
-    const note = (await options.explain?.()) ?? null;
+    const note = (await options.explain?.(join(runDir, logFile)))?.text ?? null;
     output.stderr(
       `okloom: setup の ${command} が${what}\n${exit.outputTail}\n${note === null ? "" : `${note}\n`}`,
     );
@@ -2095,7 +2097,7 @@ async function runAttempts(
       env,
       output,
       sandbox: perfBaseWrapper(sandbox, "setup", base),
-      explain: () => sandbox.failureNote(),
+      explain: (logPath) => sandbox.failureNote(logPath),
     }).then((failure) =>
       failure === null
         ? { ok: true as const, ...base }
@@ -2121,7 +2123,7 @@ async function runAttempts(
     env,
     output,
     sandbox: baseSetup.wrapper("setup", workDir),
-    explain: () => baseSetup.failureNote(),
+    explain: (logPath) => baseSetup.failureNote(logPath),
   });
   if (setupFailure === null) baseSetup.release();
   if (setupFailure !== null) return returnIssue(setupFailure, baseCommit);
@@ -2206,6 +2208,7 @@ async function runAttempts(
         baseCommit,
         branch,
         setupCommands: config.setup,
+        sandboxNotes: sandbox.workerNotes(),
         checkCommands: config.check.commands,
         e2eCommands: describedE2eCommands(config),
         evidencePaths: config.e2e.evidence,

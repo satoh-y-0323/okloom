@@ -12,6 +12,7 @@ import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type * as Gate from "./gate.ts";
 import type * as OutputEncoding from "./output-encoding.ts";
+import type * as Sandbox from "./sandbox.ts";
 import { killForTest, processLog } from "./testing/process-log.ts";
 import { pidAlive, waitUntil } from "./testing/wait.ts";
 
@@ -157,7 +158,9 @@ function outDir(): string {
 function gate(
   repo: string,
   base: string,
-  extra: Partial<Pick<Gate.GateOptions, "timeoutMs" | "outDir" | "outputEncoding">> = {},
+  extra: Partial<
+    Pick<Gate.GateOptions, "timeoutMs" | "outDir" | "outputEncoding" | "sandbox">
+  > = {},
 ) {
   return runGate({
     sandbox: null,
@@ -396,6 +399,37 @@ test("E2E がその場限りで落ちたら、同じコミットで 1 回やり�
   const saved = JSON.parse(readFileSync(join(result.outDir, "gate.json"), "utf8"));
   assert.equal(saved.e2eRetry.passed, true);
   assert.match(formatGateReport(result), /\*\*E2E のやり直し\*\*[\s\S]*Protocol error/);
+});
+
+test("サンドボックスの中では動かないと分かっているもので落ちたら、E2E をやり直さず、作業役に直させない種類で止める（#407）", async () => {
+  const { repo, base } = worked("e2e-unsupported", "flaky");
+  const logs: string[] = [];
+  const session: Sandbox.SandboxSession = {
+    status: "active",
+    wrapper: () => null,
+    scope() {
+      return { ...this, release: () => {} };
+    },
+    failureNote: async (logPath) => {
+      logs.push(readFileSync(logPath, "utf8"));
+      return { text: "中では動かない", unsupported: true };
+    },
+    workerNotes: () => [],
+    outside: () => {},
+    unrouted: () => {},
+    record: () => assert.fail("記録は使わない"),
+    settle: async () => {},
+    close: async () => {},
+  };
+  const result = await gate(repo, base, { sandbox: session });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.failure?.stage, "e2e");
+  assert.equal(result.failure?.kind, "sandbox_unsupported");
+  assert.match(result.failure?.reason ?? "", /終了コード 4.*中では動かない/);
+  assert.equal(result.e2eRetry, null);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0] ?? "", /Protocol error/);
 });
 
 test("E2E が observe なら、落ちてもやり直さない", async () => {

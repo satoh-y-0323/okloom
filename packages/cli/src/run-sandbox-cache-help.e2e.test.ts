@@ -68,3 +68,33 @@ test("作業役の前の setup にだけ許す取得先が要る変更は、理�
     assert.match(text, /先にベースのブランチに入れて/, `${text}\n${result.detail}`);
   }
 });
+
+test("中では動かないと分かっているもので E2E が落ちたら、作業役に直させずに直し方を添えて人に回し、sandbox.outside に足せば外で進む（#407）", {
+  skip,
+}, (t) => {
+  const mac = process.platform === "darwin";
+  const inside = cacheProject("unsupported", { cacheEnv: ["DEMO_CACHE"] }, { noChromium: true });
+  const failed = inside.start(4, [inside.worker({}), evaluator]);
+  const run = runOf(inside.f, 4);
+  if (skipUnlessActive(t, run, failed.detail)) return;
+  assert.equal(run.status, "needs_human", failed.detail);
+  assert.equal(run.attempts.length, 1, failed.detail);
+  // 印は OS ごと。ほかの OS では、ふつうの失敗として扱う
+  const gate = run.attempts[0]?.gate;
+  assert.equal(gate?.kind, mac ? "sandbox_unsupported" : "command_failed", failed.detail);
+  assert.equal(run.attempts[0]?.outcome, mac ? "blocked" : "gate_failed", failed.detail);
+  assert.equal(/sandbox\.outside/.test(gate?.reason ?? ""), mac, failed.detail);
+
+  const outside = cacheProject(
+    "unsupported-outside",
+    { cacheEnv: ["DEMO_CACHE"], outside: ["e2e"] },
+    { noChromium: true },
+  );
+  const passed = outside.start(5, [outside.worker({}), evaluator]);
+  const second = runOf(outside.f, 5);
+  assert.equal(second.attempts[0]?.gate?.ok, true, passed.detail);
+  assert.ok(
+    second.approval?.hits.some((hit) => hit.rule === "sandbox_outside"),
+    passed.detail,
+  );
+});

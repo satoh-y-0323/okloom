@@ -29,7 +29,7 @@ import {
   openCacheStore,
   userCacheDir,
 } from "./sandbox-cache.ts";
-import type { CacheShare, PackDownload, StackPack } from "./stack-pack.ts";
+import type { CacheShare, PackDownload, PackKnownFailure, StackPack } from "./stack-pack.ts";
 import { GIT_DIR_FILES, worktreeOf } from "./worktree-guard.ts";
 
 /** 包む段。claude の 2 つと、検証ゲートの 3 つ（ベースの check も check）、性能の比較、テストの品質の道具の 2 つ */
@@ -188,8 +188,13 @@ export type SandboxSession = {
    * その後の段に渡す「元」になる。group は元からの写しで始め、release で消す。範囲を使わないコマンドは起動ごとの写しを使う
    */
   scope(kind: "base-setup" | "group"): SandboxScope;
-  /** 最後に包んだコマンドが落ちたとき、サンドボックスが止めた取得先と書き込みから、直し方を書いた文。心当たりがなければ null */
-  failureNote(): Promise<string | null>;
+  /**
+   * 最後に包んだコマンドが落ちたとき、サンドボックスが止めたものと、出力のログ（logPath）に出た既知の印から、直し方を書いた文を
+   * 作る。心当たりがなければ null
+   */
+  failureNote(logPath: string): Promise<SandboxFailureNote | null>;
+  /** 作業役に前もって伝える、サンドボックスの中では動かないもの（enforce で効いていて、当てはまる OS のときだけ） */
+  workerNotes(): readonly string[];
   /** 包まずに外で動かしたコマンドを記録する（中で動かない道具。スマホの OS ごとの E2E など） */
   outside(stage: SandboxStage, command: string, reason: string): void;
   /** 最後に包んだ記録し直しに、経路がなくて届かなかった送信の数を残す。数を読めなければ null（docs/decisions.md「#383」） */
@@ -204,6 +209,9 @@ export type SandboxSession = {
   /** 終わりに 1 回。違反の記録を写してから、最後のセッションなら srt を片付ける */
   close(): Promise<void>;
 };
+
+/** 中で落ちたコマンドの直し方。unsupported なら、サンドボックスの中では動かないと分かっている（作業役には直せない） */
+export type SandboxFailureNote = { readonly text: string; readonly unsupported: boolean };
 
 export type OpenSandboxOptions = {
   readonly mode: Mode;
@@ -841,6 +849,7 @@ function plainSession(
       return { ...this, release: () => {} };
     },
     failureNote: async () => null,
+    workerNotes: () => [],
     outside: () => {},
     unrouted: () => {},
     record: () => record,
@@ -1284,14 +1293,28 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
         release: () => use?.release(),
       };
     },
-    async failureNote() {
+    async failureNote(logPath) {
       if (mode !== "enforce") return null;
       await settle();
       const entry = entries.at(-1);
-      return entry === undefined || entry.status === "outside"
-        ? null
-        : deniedNote(deniedOf(entry), baseOnlyHosts);
+      if (entry === undefined || entry.status === "outside") return null;
+      const known = knownFailuresIn(readLog(logPath), options.packs, platform);
+      const unsupported = known.filter((item) => item.effect === "unsupported");
+      // 中では動かないと分かっていれば、止めた操作からの推測は添えない
+      if (unsupported.length > 0) {
+        return { text: unsupported.map((item) => item.message).join("。"), unsupported: true };
+      }
+      const denied = deniedNote(deniedOf(entry), baseOnlyHosts);
+      const notes = [...known.map((item) => item.message), ...(denied === null ? [] : [denied])];
+      return notes.length === 0 ? null : { text: notes.join("。"), unsupported: false };
     },
+    workerNotes: () =>
+      mode !== "enforce"
+        ? []
+        : options.packs
+            .flatMap((pack) => pack.sandbox?.knownFailures ?? [])
+            .filter((item) => item.platform === platform)
+            .flatMap((item) => (item.workerNote === undefined ? [] : [item.workerNote])),
     outside(stage, command, reason) {
       entries.push({
         stage,
@@ -1363,6 +1386,26 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
   return session;
 }
 
+function readLog(path: string): string {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+/** 中で落ちたコマンドの出力に出た、落ちると分かっているものの印（スタックパックの knownFailures。#407） */
+export function knownFailuresIn(
+  output: string,
+  packs: readonly StackPack[],
+  platform: NodeJS.Platform,
+): PackKnownFailure[] {
+  return packs
+    .flatMap((pack) => pack.sandbox?.knownFailures ?? [])
+    .filter((item) => item.platform === platform)
+    .filter((item) => new RegExp(item.pattern, "m").test(output));
+}
+
 /** 記録に書く、書き込みを止めた場所の数 */
 const PLACES_LIMIT = 5;
 
@@ -1415,6 +1458,11 @@ export function deniedNote(
       : [
           `サンドボックスが、家のディレクトリへの書き込みを止めました（${list(places)}。落ちた原因とは限りません）。依存のキャッシュなら、その道具の置き場所を決める環境変数の名前を、人が設定の sandbox.cacheEnv に足すと、実行ごとの場所に移ります。利用者の場所に書かせてよいなら sandbox.allowWrite に足してください`,
         ]),
+    ...(denied.some((line) => line.includes("com.apple.trustd"))
+      ? [
+          "サンドボックスが、macOS の証明書の確かめ（trustd）への接続を止めました（落ちた原因とは限りません）。証明書の検証で落ちているなら、証明書のファイルを自分で読む設定（`SSL_CERT_FILE` など）がその道具にあれば使ってください。なければ、人がその段を設定の sandbox.outside に足すと外で動きます",
+        ]
+      : []),
   ];
   return notes.length === 0 ? null : notes.join("。");
 }

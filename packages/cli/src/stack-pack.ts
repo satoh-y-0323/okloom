@@ -247,6 +247,28 @@ export type PackSandbox = {
   readonly insideEnv: readonly PackInsideEnv[];
   /** プロジェクトの依存が、レジストリのほかから取ってくるもの（ブラウザなど。#407）。書かなければ空 */
   readonly downloads: readonly PackDownload[];
+  /** 中で動かすと落ちると分かっているもの（#407）。書かなければ空 */
+  readonly knownFailures: readonly PackKnownFailure[];
+  readonly sources: readonly Source[];
+};
+
+/**
+ * 中で動かすと落ちると分かっているものの扱い。unsupported は中では動かないので、作業役に直させずに人に回す。
+ * transient はときどき落ちるだけなので、結末は変えずに案内を添える
+ */
+export const KNOWN_FAILURE_EFFECTS = ["unsupported", "transient"] as const;
+
+/** サンドボックスの中で落ちたコマンドの出力の印と、人と作業役に示す案内（docs/decisions.md「#407」） */
+export type PackKnownFailure = {
+  /** 出力の 1 行に当てる正規表現 */
+  readonly pattern: string;
+  readonly platform: "linux" | "darwin";
+  readonly effect: (typeof KNOWN_FAILURE_EFFECTS)[number];
+  readonly message: string;
+  /** 作業役の起動のときに前もって伝える文（unsupported だけ。作業役もサンドボックスの中で動くため） */
+  readonly workerNote?: string;
+  /** 確かめた srt の版。sandbox.ts の SRT_VERSION を上げるときに確かめ直し、直っていれば項目を消す */
+  readonly srtVersion: string;
   readonly sources: readonly Source[];
 };
 
@@ -567,6 +589,35 @@ function readCaches(value: unknown, path: string): PackCache[] {
   });
 }
 
+function readPlatform(value: unknown, path: string): "linux" | "darwin" {
+  return value === "linux" || value === "darwin"
+    ? value
+    : fail(path, "linux・darwin のどれかではありません");
+}
+
+function readKnownFailure(item: Record<string, unknown>, path: string): PackKnownFailure {
+  const pattern = text(item.pattern, `${path}.pattern`);
+  try {
+    new RegExp(pattern);
+  } catch {
+    fail(`${path}.pattern`, "正規表現として読めません");
+  }
+  const effect = KNOWN_FAILURE_EFFECTS.find((known) => known === item.effect);
+  return {
+    pattern,
+    platform: readPlatform(item.platform, `${path}.platform`),
+    effect:
+      effect ??
+      fail(`${path}.effect`, `${KNOWN_FAILURE_EFFECTS.join("・")} のどれかではありません`),
+    message: text(item.message, `${path}.message`),
+    ...(effect === "unsupported"
+      ? { workerNote: text(item.workerNote, `${path}.workerNote`) }
+      : {}),
+    srtVersion: text(item.srtVersion, `${path}.srtVersion`),
+    sources: readSources(item.sources, `${path}.sources`),
+  };
+}
+
 function readInsideEnv(item: Record<string, unknown>, path: string): PackInsideEnv {
   const envName = (value: unknown, at: string): string => {
     const name = text(value, at);
@@ -579,9 +630,7 @@ function readInsideEnv(item: Record<string, unknown>, path: string): PackInsideE
     name: envName(item.name, `${path}.name`),
     value: text(item.value, `${path}.value`),
     platforms: list(item.platforms, `${path}.platforms`).map((platform, i) =>
-      platform === "linux" || platform === "darwin"
-        ? platform
-        : fail(`${path}.platforms[${i}]`, "linux・darwin のどれかではありません"),
+      readPlatform(platform, `${path}.platforms[${i}]`),
     ),
     unless: list(item.unless, `${path}.unless`).map((name, i) =>
       envName(name, `${path}.unless[${i}]`),
@@ -612,6 +661,9 @@ function readPackSandbox(value: unknown, path: string): PackSandbox | null {
     env: readFixedEnv(value.env, `${path}.env`),
     insideEnv: objectList(value.insideEnv, `${path}.insideEnv`).map((item, i) =>
       readInsideEnv(item, `${path}.insideEnv[${i}]`),
+    ),
+    knownFailures: objectList(value.knownFailures, `${path}.knownFailures`).map((item, i) =>
+      readKnownFailure(item, `${path}.knownFailures[${i}]`),
     ),
     downloads: objectList(value.downloads, `${path}.downloads`).map((item, i) => {
       const at = `${path}.downloads[${i}]`;

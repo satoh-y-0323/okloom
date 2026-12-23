@@ -26,6 +26,7 @@ import {
   formatSandboxSection,
   insideEnvOf,
   isDeniedWrite,
+  knownFailuresIn,
   openSandbox,
   probeFailureReason,
   quoteArgv,
@@ -1218,15 +1219,21 @@ test("取得先のうち誰でも中身を置けるものは、作業役の前�
   (await gate.wrapper("setup", project)?.wrap("setup"))?.finish();
   assert.ok(!lists.at(-1)?.includes("storage.googleapis.com"), JSON.stringify(lists));
   assert.ok(lists.at(-1)?.includes("cdn.playwright.dev"), JSON.stringify(lists));
-  assert.equal(await session.failureNote(), null);
+  const log = join(project, "setup.log");
+  assert.equal(await session.failureNote(log), null);
   fake.add(
     fake.ids.at(-1) ?? "",
     "deny network-outbound storage.googleapis.com:443 (許していない)",
   );
-  const note = (await session.failureNote()) ?? "";
+  const note = (await session.failureNote(log))?.text ?? "";
   assert.match(note, /storage\.googleapis\.com:443/);
   assert.match(note, /作業役の起動の前の setup にだけ許し/);
   assert.match(note, /版の変更だけを先にベースのブランチに入れて/);
+  // 出力に既知の印があれば、止めた操作の案内と並べる
+  writeFileSync(log, "Error: Download failed: server closed connection. URL: https://x\n");
+  const cut = await session.failureNote(log);
+  assert.equal(cut?.unsupported, false);
+  assert.match(cut?.text ?? "", /playwright install.*storage\.googleapis\.com:443/);
   gate.release();
   await session.close();
 });
@@ -1254,6 +1261,90 @@ test("止めた書き込みは、家の中の道具の置き場所の単位に�
   assert.match(note ?? "", /`~\/\.cargo`.*sandbox\.cacheEnv/);
   assert.match(note ?? "", /example\.com:443.*sandbox\.allow に足して/);
   assert.equal(deniedNote([], ["storage.googleapis.com"]), null);
+});
+
+test("中で落ちると分かっているものを、出力の印と OS で見分ける。Chromium の起動は macOS だけの作業役に直せない失敗（#407）", async () => {
+  const packs = loadPacks();
+  const line = (name: string) =>
+    `[1:2:FATAL:mach_port_rendezvous_mac.cc:159] bootstrap_check_in ${name}.MachPortRendezvousServer.51802: Permission denied (1100)`;
+  for (const name of ["org.chromium.Chromium", "com.google.chrome.for.testing"]) {
+    const found = knownFailuresIn(`x\n${line(name)}\ny`, packs, "darwin");
+    assert.deepEqual(
+      found.map((item) => item.effect),
+      ["unsupported"],
+    );
+  }
+  assert.deepEqual(knownFailuresIn(line("org.chromium.Chromium"), packs, "linux"), []);
+  assert.deepEqual(knownFailuresIn("1 failed", packs, "darwin"), []);
+  const fake = fakeSrt((_id, text, deny) => {
+    if (text === "okloom-sandbox-mark") deny("sh(2) deny(1) file-write-create /mark");
+  });
+  const open = (
+    mode: "off" | "observe" | "enforce",
+    platform: "darwin" | "linux",
+    srt = fake.srt,
+  ) =>
+    openSandbox({
+      mode,
+      settings: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: ["check"] },
+      worktreeDir: dir,
+      projectAbs: dir,
+      gitCommonDir: dir,
+      packs,
+      env: claudeEnv,
+      platform,
+      loadSrt: async () => srt,
+      srtVersion: () => SRT_VERSION,
+    });
+  const session = await open("enforce", "darwin");
+  const log = join(dir, "chromium.log");
+  writeFileSync(log, line("org.chromium.Chromium"));
+  (await session.wrapper("e2e", dir)?.wrap("e2e"))?.finish();
+  const note = await session.failureNote(log);
+  assert.equal(note?.unsupported, true);
+  assert.match(note?.text ?? "", /コードのせいではなく.*sandbox\.outside/);
+  // 外で動かしたコマンドには当てない
+  (await session.wrapper("check", dir)?.wrap("check"))?.finish();
+  assert.equal(await session.failureNote(log), null);
+  // 作業役にも前もって伝える
+  assert.equal(session.workerNotes().length, 1);
+  assert.match(session.workerNotes()[0] ?? "", /--single-process/);
+  await session.close();
+  // off・observe・ほかの OS・サンドボックスが使えなかった実行では、照らさず、作業役にも伝えない
+  const unusable = {
+    ...fake.srt,
+    SandboxManager: {
+      ...fake.srt.SandboxManager,
+      initialize: async () => {
+        throw new Error("使えない");
+      },
+    },
+  } as typeof fake.srt;
+  for (const [mode, platform, srt] of [
+    ["off", "darwin", fake.srt],
+    ["observe", "darwin", fake.srt],
+    ["enforce", "linux", fake.srt],
+    ["enforce", "darwin", unusable],
+  ] as const) {
+    const other = await open(mode, platform, srt);
+    (await other.wrapper("e2e", dir)?.wrap("e2e"))?.finish();
+    const label = `${mode} ${platform} ${other.status}`;
+    assert.equal(await other.failureNote(log), null, label);
+    assert.deepEqual(other.workerNotes(), [], label);
+    await other.close();
+  }
+  // srt の版を上げるときは確かめ直し、直っていれば項目を消す
+  for (const pack of packs) {
+    for (const item of pack.sandbox?.knownFailures ?? []) {
+      assert.equal(item.srtVersion, SRT_VERSION, item.pattern);
+    }
+  }
+});
+
+test("macOS の証明書の確かめを止めた記録があれば、直し方を添える（#407）", () => {
+  const note = deniedNote(["tool(9) deny(1) mach-lookup com.apple.trustd.agent"], []);
+  assert.match(note ?? "", /証明書.*SSL_CERT_FILE.*sandbox\.outside/);
+  assert.equal(deniedNote(["tool(9) deny(1) mach-lookup com.apple.other"], []), null);
 });
 
 test("中で動かすときだけ渡す環境変数：OS が合い、利用者が証明書の指定をしていないときだけ渡す（#407）", async () => {

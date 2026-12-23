@@ -707,6 +707,18 @@ test("パックの sandbox：依存のキャッシュ・決まった値の環境
     read.value.sandbox?.insideEnv.map((item) => [item.name, item.unless]),
     [["DEMO_CERTS", ["DEMO_OWN_CERTS"]]],
   );
+  const known = {
+    pattern: "cannot start \\d+",
+    platform: "darwin",
+    effect: "unsupported",
+    message: "案内",
+    workerNote: "作業役への注意",
+    srtVersion: "0.0.1",
+    sources,
+  };
+  const withKnown = parse({ knownFailures: [known] });
+  assert.ok(withKnown.ok);
+  assert.deepEqual(withKnown.value.sandbox?.knownFailures, [known]);
   // 書かなければ空
   const plain = parse({});
   assert.ok(plain.ok);
@@ -722,6 +734,12 @@ test("パックの sandbox：依存のキャッシュ・決まった値の環境
     [{ insideEnv: [{ ...inside, platforms: ["win32"] }] }, /insideEnv\[0\]\.platforms\[0\]/],
     [{ insideEnv: [{ ...inside, unless: ["A B"] }] }, /insideEnv\[0\]\.unless\[0\]/],
     [{ insideEnv: [{ ...inside, sources: [] }] }, /insideEnv\[0\]\.sources/],
+    [{ knownFailures: [{ ...known, pattern: "(" }] }, /knownFailures\[0\]\.pattern/],
+    [{ knownFailures: [{ ...known, effect: "x" }] }, /knownFailures\[0\]\.effect/],
+    [{ knownFailures: [{ ...known, platform: "win32" }] }, /knownFailures\[0\]\.platform/],
+    [{ knownFailures: [{ ...known, workerNote: undefined }] }, /knownFailures\[0\]\.workerNote/],
+    [{ knownFailures: [{ ...known, srtVersion: undefined }] }, /knownFailures\[0\]\.srtVersion/],
+    [{ knownFailures: [{ ...known, sources: [] }] }, /knownFailures\[0\]\.sources/],
     [{ downloads: [{ ...download, baseSetupHosts: ["https://x"] }] }, /baseSetupHosts\[0\]/],
     [{ downloads: [{ ...download, sources: [] }] }, /downloads\[0\]\.sources/],
   ] as const) {

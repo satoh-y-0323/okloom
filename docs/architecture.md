@@ -26,7 +26,7 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 - 緑：流れの各工程（技術選定と PoC、立ち上げ、無人運転のループ、ループに入る特別な Issue、Eval、障害対応、セキュリティ事案、エージェント、スキル）
 - 黄：利用者が指定するもの、ルール、障害対応のために用意するもの
 - 灰：機械判定の中身、土台、運用と安全
-- 破線の枠と「予定 #N」：作ると決めて、まだないもの（いまはサンドボックスの続きの #407）。できたら印を外し、実線に戻す
+- 破線の枠と「予定 #N」：作ると決めて、まだないもの（いまはない）。できたら印を外し、実線に戻す
 - 「新」の印：M0 の構成図の後に足したもの
 - 右の列の「後回し」の枠：#342 で後回しにしたもの（ロードマップの候補）。流れの中には置かない
 
@@ -69,7 +69,7 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 - 中身の中心は、リンターとフォーマッターの推奨設定（そのまま硬いルールになる）と、バージョン固有の差分（非推奨 API、新しい推奨の書き方）
 - 参照するのは公式ガイドだけにし、出典 URL と取得日を記録する
 - テストの品質の硬いルール（8 章）が使う道具（複雑さを測る lizard、ミューテーションの Stryker と mutmut）の版を固定したコマンドと対象の拡張子を `tools` に、テストの宣言の見分け方を `testDeclarations` に持つ（#347）。`testDeclarations` は、同じ形のテストを見分けるための字句の知識（`shape`。本文の終わりの見つけ方・コメントと定数の正規表現・その言語でのまとめ方）も持つ。ミューテーションの道具は、起動の引数と設定の雛形・結果の形と置き場所・できること（`capabilities`。変異ごとに見つけたテストを出すか・テストの単位がファイルか 1 つずつか）・道具が書く出力・プロジェクトごとの道具の設定の置き場所も持つ
-- 作業役のサンドボックス（7 章）が作業役と setup に許すレジストリを `sandbox` に持つ（見分けに使う lock ファイル・公式の文書の既定のレジストリ・出典。#348）。プロジェクトに lock ファイルがあれば、そのレジストリと lock ファイルに書かれた URL のホストを許す
+- 作業役のサンドボックス（7 章）が作業役と setup に許すレジストリを `sandbox` に持つ（見分けに使う lock ファイル・公式の文書の既定のレジストリ・出典。#348）。プロジェクトに lock ファイルがあれば、そのレジストリと lock ファイルに書かれた URL のホストを許す。同じ `sandbox` に、依存のキャッシュの置き場所（`caches`）・決まった値で渡す環境変数（`env`）・中で動かすときだけ渡す環境変数（`insideEnv`）・レジストリのほかから取ってくるもの（`downloads`。ブラウザなど）・中で落ちると分かっているものの出力の印と案内（`knownFailures`。OS と、確かめた srt の版も）も、出典付きで持つ（#407）
 - テストの品質の道具（`tools`）は、サンドボックスの中で取ってきて動かすための知識（道具を取るレジストリ `registries`・キャッシュと道具の置き場所を決める環境変数の名前 `cacheEnv`・出典）を、道具ごとの `sandbox` に持つ（7 章。#372）
 - スタックの組み合わせごとに一度作り、組織で共有する。バージョンが上がったときや定期的に再調査する
 - 既存アプリでは、変更した部分にだけ適用し、既存コードの一斉書き換えはしない
@@ -393,19 +393,25 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
 | origin への push | 合格したコミットだけを置く | 作業役は push しない。サンドボックスの enforce では、origin のホストに接続できない |
 | claude のログイン情報（`~/.claude/.credentials.json`、`CLAUDE_CODE_OAUTH_TOKEN` など） | 使わない | 作業役と評価役の claude 自身が使う。**作業役のコマンドから読める（未対策）**。ファイルを読めなくして環境変数で渡す形も、claude のプロセスの環境（Linux の `/proc/<pid>/environ`）から読めたので、守りにならなかった（`docs/decisions.md`「#348」）。サンドボックスのない形でも作業役は同じように読めるので、サンドボックスで悪くなったわけではない |
 
-### 作業役のサンドボックス（#348・#372・#382・#383）
+### 作業役のサンドボックス（#348・#372・#382・#383・#407）
 
 作業役・評価役の claude のプロセス全体（Bash だけでなく Read・Edit・Write・hook・MCP も）と、setup・ベースのコミットの check・検証ゲートの check と E2E（自動マージの前と後のやり直しも）・性能の比較・テストの品質の道具（複雑さとミューテーション）・現在の動作の記録し直しとその後の整形・`okloom eval` の採点のコマンドを、Anthropic の sandbox-runtime（srt。npm の `@anthropic-ai/sandbox-runtime`）で包み、外への書き込みと、許していない接続先への接続を止める。srt を呼ぶのは `packages/cli/src/sandbox.ts` だけ。モードは設定の `modes.sandbox`（off・observe・enforce。既定 off）。決めたことと理由は `docs/decisions.md`「#348」「#372」「#382」「#383」「サンドボックスで書ける場所の絞り込み」。既定を上げるかは本物の claude での試験で確かめ、off のままにした（`docs/decisions.md`「#373」、試験の記録は `docs/trials/sandbox-373.md`）。
 
 - **入れ方**：srt は npm の okloom の任意の peerDependency で、okloom と一緒には入らない。使う人が okloom と同じ場所に `npm install @anthropic-ai/sandbox-runtime@0.0.83` で入れる。入っていなければ、observe・enforce でも入れ方を添えた理由を残して、いまの守りで動く。srt 0.0.83 が使う zod 3 には直った版のない脆弱性（GHSA-mrhx-c7xc-m3w5）があり、入れた人の手元には zod 3 が入り、`npm audit` に high が 3 件出る。srt の中で zod の検証を呼ぶのは srt の CLI の設定ファイルの読み込みと proxy 専用のモードだけで、Okloom が使う部分は zod で何も検証しないので、Okloom の使い方では脆弱な検証に入力が届かない。開発と CI では lock に入れず、CI の check のジョブの Linux と macOS だけで `--no-save` で入れる（`docs/decisions.md`「#348」の I）
 - **仕組み**：macOS は Seatbelt（`sandbox-exec`）、Linux は bubblewrap とネットワーク名前空間と srt のプロキシ（socat と ripgrep も要る）。ランナーが段ごとに起動のコマンドを srt で包んでシェルで起動する。プロセスに 1 つの srt を、並べて進める Issue で分け合う
 - **許す接続先**：作業役と評価役は Anthropic の API（`api.anthropic.com`・`claude.ai`・`platform.claude.com`。Claude Code の network-config の文書の一覧から。`ANTHROPIC_BASE_URL` があればそのホストも）。作業役と setup は、プロジェクトにスタックパックの `sandbox.lockFiles` があれば、パックの `sandbox.registries` と、その lock ファイルに書かれた URL のホスト。テストの品質の道具は、スタックパックがその道具に書いたレジストリ（`tools` の `sandbox.registries`）。ミューテーションの道具はプロジェクトのテストも動かすので、setup と同じレジストリも。どの段も設定の `sandbox.allow`。`sandbox.deny` はそれより優先する。check・E2E・性能の比較は、`sandbox.allow` がなければどこにも接続できない（Linux は localhost も段ごとに分かれる）
-- **書き込みを許す場所**：コマンドの作業ディレクトリ・worktree・git の共通ディレクトリの中の `objects`・`refs`・`logs`（reftable のリポジトリは `reftable` も）と自分の worktree の分（`worktrees/<名前>`。git の読む場所と設定を決めるファイルを除く）・一時ディレクトリ・設定の `sandbox.allowWrite`。claude の段は、さらに Claude Code の場所（`~/.claude` か `CLAUDE_CONFIG_DIR`）の中の `projects`・`session-env`・`sessions`・`shell-snapshots` と、claude の状態・ログの場所と、その実行の記録の置き場所。差分テストの報告・性能の結果・記録し直しの結果は、それぞれ専用のディレクトリにだけ書ける。Okloom と srt の入っている場所には書けない。依存のキャッシュとブラウザの置き場所（Linux の `~/.cache/uv`・`~/.npm`・`~/.cache/ms-playwright` など）も入っていないので、enforce では `sandbox.allowWrite` に足さないと setup などが落ちることがある（#407 で直す予定）。observe は書き込みを制限せず、この範囲の外への書き込みを記録するだけ
+- **書き込みを許す場所**：コマンドの作業ディレクトリ・worktree・git の共通ディレクトリの中の `objects`・`refs`・`logs`（reftable のリポジトリは `reftable` も）と自分の worktree の分（`worktrees/<名前>`。git の読む場所と設定を決めるファイルを除く）・一時ディレクトリ・設定の `sandbox.allowWrite`。claude の段は、さらに Claude Code の場所（`~/.claude` か `CLAUDE_CONFIG_DIR`）の中の `projects`・`session-env`・`sessions`・`shell-snapshots` と、claude の状態・ログの場所と、その実行の記録の置き場所。差分テストの報告・性能の結果・記録し直しの結果は、それぞれ専用のディレクトリにだけ書ける。Okloom と srt の入っている場所には書けない。依存のキャッシュとブラウザの置き場所も家には書かせず、実行ごとの場所に移す（次の項目）。observe は書き込みを制限せず、この範囲の外への書き込みを記録するだけ
+- **依存のキャッシュ（#407）**：道具の置き場所を決める環境変数で、作業役の worktree の隣の `<worktree>-cache/` に移す（`packages/cli/src/sandbox-cache.ts`）。作業役の起動の前の setup が書いたものを「元」（`base/`）にし、その後はどの段からも書かせない。作業役・検証ゲートの 1 回ごと・評価役・性能の比較の新旧には、元からの写し（`use-<n>/`）を渡して終わったら消すので、作業役がキャッシュに置いたものは検証に届かない。ブラウザは写さず、元と利用者の置き場所の項目へのリンクを並べる
+  - 移すものは、スタックパックの `sandbox`（`caches`・`downloads`。出典付き）と、パックのない言語のための設定の `sandbox.cacheEnv` で決める。設定の `sandbox.allowWrite` が利用者の置き場所を許していれば、その道具だけ移さない。移したもの・移さなかったものは `run.json` の `sandbox.caches` と PR に残す
+  - 中で動いて落ちたコマンドの出力を、同梱のすべてのパックの `knownFailures` の印と照らす（enforce で効いているときだけ）。中では動かないと分かっているもの（macOS の Chromium の起動）なら、検証ゲートは `sandbox_unsupported` で止め、E2E のやり直しも作業役の直しもせずに人に回す。作業役にも、当てはまる OS のときだけ前もって伝える。ときどき落ちるもの（ブラウザの取得が途中で切れる）は、落ちた理由に案内を添えるだけ
+  - `sandbox.outside` で外で動かす段も同じ場所に移す。採点は、同じ事例の試行が作った元を引き継ぐ。どの場面でどの置き場所を使うかの一覧は `docs/decisions.md`「#407」
+  - 誰でも中身を置ける取得先（ブラウザの `storage.googleapis.com`）は、作業役の起動の前の setup にだけ許す。setup・check・E2E が落ちたとき、止めた取得先と書けなかった場所があれば、直し方と一緒に理由に添える（作業役へのやり直しの指示と、人に回すコメントの両方に出る）
+  - 実行の終わりに消し、途中で止まった分は `okloom clean` が消す
 - **ログインの更新**：サンドボックスの中の claude はログインの更新を保存できないので、enforce で効いているときだけ、作業役と評価役（`okloom eval` の採点の評価役も）の起動の直前に、外で短い `claude -p` を 1 回動かし、要るときは claude に更新させる（`packages/cli/src/login-refresh.ts`）。渡すのは決まった文だけで、ツール・MCP・プラグイン・設定・hook・CLAUDE.md を効かせない。緊急停止と上限の確かめの後に動かし、費用と時間を Issue 1 件あたりの上限に数えて `run.json` の `loginRefreshes` に残す。claude.ai のログインでない認証なら動かさない。未ログインと、実行の途中で切れたときは、環境の失敗として Issue を戻す（12 章④）
 - **動かすディレクトリ**：Linux の enforce で、`okloom` を動かしたディレクトリが書き込みを許した場所の中にあれば、`run.json` の `sandbox.cwdWritable` に残し、承認判定の規則 `sandbox_unverified` で人に回す
-- **テストの品質の道具の置き場所**：`uvx`・`npx` のキャッシュは家のディレクトリにあって書けないので、包んだときは、スタックパックの `cacheEnv` の環境変数（uv は `UV_CACHE_DIR`・`UV_TOOL_DIR`、npm は `npm_config_cache`）で起動ごとの一時ディレクトリに移し、成功・失敗・時間切れのどれでも消す（作業役のコードが動く場所で書いたキャッシュを、次の起動や利用者に残さない）。そのため起動のたびに道具を取り直す。取れなければ、道具を動かせなかったときと同じく確かめられなかったとし、enforce（`modes.testQuality`）なら人に回す。設定の `testQuality.complexityCommand` の道具にはパックの知識がないので、置き場所を移さず、接続先は `sandbox.allow` だけ
+- **テストの品質の道具の置き場所**：`uvx`・`npx` のキャッシュは家のディレクトリにあって書けないので、包んだときは、スタックパックの `cacheEnv` の環境変数（uv は `UV_CACHE_DIR`・`UV_TOOL_DIR`、npm は `npm_config_cache`）で、実行ごとの場所の中の起動ごとの空の場所（`<worktree>-cache/tool-<n>/`）に移し、成功・失敗・時間切れのどれでも消す（作業役のコードが動く場所で書いたキャッシュを、次の起動や利用者に残さない）。そのため起動のたびに道具を取り直す。取れなければ、道具を動かせなかったときと同じく確かめられなかったとし、enforce（`modes.testQuality`）なら人に回す。設定の `testQuality.complexityCommand` の道具にはパックの知識がないので、置き場所を移さず、接続先は `sandbox.allow` だけ
 - **性能の比較**：ベースの worktree の setup と、新旧の両方のコマンドを同じ許可で包む。包む準備の時間は `wallMs` に入れない。包んで測ったかは `run.json` の `perf.sandbox`（`inside`・`outside`・`off`）と PR の性能の節に残す
-- **ベースのコミットの check**：検証ゲートの check と同じ許可で包む。enforce の中で落ちたら、ベースが壊れているとは限らないことと、止めた接続先・書き込みの数・直し方（`sandbox.allow`・`allowWrite`・`outside`）を理由に添える。外で動かし直して見分けることはしない
+- **ベースのコミットの check**：検証ゲートの check と同じ許可で包む。enforce の中で落ちたら、ベースが壊れているとは限らないことと、止めた接続先・書き込みの数・直し方（`sandbox.allow`・`cacheEnv`・`allowWrite`・`outside`）を理由に添える。外で動かし直して見分けることはしない
 - **現在の動作の記録し直し（#383）**：評価役が Issue の求める変化と判定した入力の記録し直しと、その後の整形のコマンドを、check の段の許可で包む。アプリのコマンドだけを包むと、Linux では外の記録する側から中のサーバーに届かないので、記録する側（サーバーの起動・リクエスト・作ったファイルの読み取り）ごと 1 つのプロセスにして中で動かす（`packages/cli/src/baseline-rounds.ts`。CLI と Web で同じ）。どの入力をどう記録に書くかはランナーが決め、中から返った結果は形と入力の ID を確かめてから使う
   - 記録し直しの間に許していない接続先への接続を止めたら、つながらないときの動きが正解として残りうるので、承認判定の規則 `sandbox_unverified` で人に回す。検証ゲートの差分テストも同じように止まるので、そこでは見つからない。書き込みを止めただけなら PR に示すだけ
   - Linux で記録に残るのは、プロキシに頼んで断られた接続だけ。プロキシを使わない接続は、中の名前空間でカーネルが数えた「経路がなくて届かなかった送信」の数で見分ける（`src/unrouted.ts`。接続先は分からない。observe でも届かないので、observe でも人に回す。数を読めなければ、0 とみなさずに、確かめられなかったとして人に回す）

@@ -581,6 +581,56 @@
         ]
       }
     ],
+    "knownFailures": [
+      {
+        "pattern": "MachPortRendezvousServer\\.\\d+: Permission denied \\(1100\\)",
+        "platform": "darwin",
+        "effect": "unsupported",
+        "message": "コードのせいではなく、macOS のサンドボックスの中では Chromium が起動できないためです（sandbox-runtime に、Chromium が要る Mach のポートの登録を許す設定がありません）。人が設定の sandbox.outside に、ブラウザを使う段（E2E なら `e2e`）を足すと外で動きます。外で動かした実行は人に回ります",
+        "workerNote": "あなたのコマンドは macOS のサンドボックスの中で動き、Chromium（Playwright・Electron など）は起動できないことがあります。`MachPortRendezvousServer` の `Permission denied (1100)` で落ちたら、コードのせいではありません。起動の引数（`--single-process` など）・テスト・設定を変えて避けようとせず、確かめられなかったことを summary に書いて先に進んでください",
+        "srtVersion": "0.0.83",
+        "sources": [
+          {
+            "url": "https://github.com/anthropics/sandbox-runtime/issues/210",
+            "title": "sandbox-runtime #210: Add allowMachRegister config option (needed for Chromium/Playwright)",
+            "retrievedAt": "2026-12-24"
+          },
+          {
+            "url": "https://github.com/anthropics/sandbox-runtime/pull/598",
+            "title": "sandbox-runtime #598: allowMachRegister, so Chromium can check in its Mach ports",
+            "retrievedAt": "2026-12-24"
+          }
+        ]
+      },
+      {
+        "pattern": "Download failed: server closed connection",
+        "platform": "linux",
+        "effect": "transient",
+        "message": "コードのせいではなく、sandbox-runtime のプロキシが、相手が先に閉じた接続の終わりのデータを捨てることがあるためかもしれません。前もって手元でブラウザを入れておく（`npx playwright install`）と、サンドボックスの中では取得せずにそれを使います",
+        "srtVersion": "0.0.83",
+        "sources": [
+          {
+            "url": "https://github.com/anthropics/sandbox-runtime/issues/877",
+            "title": "sandbox-runtime #877: CONNECT tunnel drops the end of a response",
+            "retrievedAt": "2026-12-24"
+          }
+        ]
+      },
+      {
+        "pattern": "Download failed: server closed connection",
+        "platform": "darwin",
+        "effect": "transient",
+        "message": "コードのせいではなく、sandbox-runtime のプロキシが、相手が先に閉じた接続の終わりのデータを捨てることがあるためかもしれません。前もって手元でブラウザを入れておく（`npx playwright install`）と、サンドボックスの中では取得せずにそれを使います",
+        "srtVersion": "0.0.83",
+        "sources": [
+          {
+            "url": "https://github.com/anthropics/sandbox-runtime/issues/877",
+            "title": "sandbox-runtime #877: CONNECT tunnel drops the end of a response",
+            "retrievedAt": "2026-12-24"
+          }
+        ]
+      }
+    ],
     "sources": [
       {
         "url": "https://docs.npmjs.com/cli/v11/using-npm/config",

@@ -76,6 +76,13 @@ if (readFileSync("src/value.txt", "utf8").trim() !== "base") {
 }
 `;
 
+/** サンドボックスの中でだけ、macOS の Chromium が起動できないときと同じ文を出して落ちる */
+const NO_CHROMIUM = `if (process.env.SANDBOX_RUNTIME === "1") {
+  console.error("bootstrap_check_in org.chromium.Chromium.MachPortRendezvousServer.123: Permission denied (1100)");
+  process.exit(1);
+}
+`;
+
 /** 道具を claude の段（作業役・評価役）の中で動かす台本 */
 export const tryDemo = (stage: string, options: { readonly plant?: true }): Partial<FakeRun> => ({
   tryCommands: [
@@ -90,7 +97,11 @@ export const visitsOf = (visits: readonly DemoVisit[], stage: string): DemoVisit
 export function cacheProject(
   name: string,
   sandbox: Record<string, unknown>,
-  options: { readonly homeCache?: true; readonly fetchLater?: true } = {},
+  options: {
+    readonly homeCache?: true;
+    readonly fetchLater?: true;
+    readonly noChromium?: true;
+  } = {},
 ) {
   const config = {
     ...configOf("example:app"),
@@ -106,7 +117,7 @@ export function cacheProject(
     "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,
     "app/setup.mjs": `${options.fetchLater === true ? FETCH_LATER : ""}${demoImport}demo("setup").install();\n`,
     "app/check.mjs": `${CHECK}\n${demoImport}demo("check");\n`,
-    "app/e2e.mjs": `${E2E}\n${demoImport}demo("e2e");\n`,
+    "app/e2e.mjs": `${options.noChromium === true ? NO_CHROMIUM : ""}${E2E}\n${demoImport}demo("e2e");\n`,
     // 取得先の知識（スタックパックの downloads）が当たる lock ファイル
     ...(options.fetchLater === true
       ? { "app/package-lock.json": '{ "packages": { "node_modules/playwright-core": {} } }\n' }
