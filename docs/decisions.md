@@ -791,7 +791,7 @@ Issue で決めたこと（GitHub Actions から公開・タグで CI が check 
 
 | 項目 | 決定 | 理由 |
 |---|---|---|
-| 公開の workflow | `.github/workflows/release.yml`。`v*` のタグの push で、CI の check と同じ組み合わせ（Ubuntu の Node 22・24・26、Windows と macOS の 26）で `npm run check` を通し、次に Ubuntu で `npm run release-check -- --tag <タグ>` と `npm publish --provenance --access public`。手で動かすと（workflow_dispatch）、同じ確かめの後に `npm publish --dry-run` までにする。権限は全体が `contents: read`、公開のジョブだけ `id-token: write` を足す（2026-12-12） | 公開する版を、CI と同じ条件で確かめた後にだけ出す。公開しない通しを、本物の Actions の上で確かめられるようにする |
+| 公開の workflow | `.github/workflows/release.yml`。`v*` のタグの push で、CI の check と同じ組み合わせ（Ubuntu の Node 22・24・26、Windows と macOS の 26）で `npm run check` を通し、次に Ubuntu で `npm run release-check -- --tag <タグ>` と `npm publish --provenance --access public`。手で動かすと（workflow_dispatch）、同じ確かめの後に `npm publish --dry-run` までにする。権限は全体が `contents: read`、公開のジョブだけ `id-token: write` を足す（2026-12-12）。2026-12-24 に macOS を外し、タグの前に実機で確かめる形にした（「2026-12-24（macOS の CI を待たない）」） | 公開する版を、CI と同じ条件で確かめた後にだけ出す。公開しない通しを、本物の Actions の上で確かめられるようにする |
 | main に入ったコミットだけを公開する | 公開のジョブが `git merge-base --is-ancestor` で、タグのコミットが main に入っているかを確かめる。入っていなければ公開しない（2026-12-12） | レビューと CI を通っていないブランチのコミットにタグを付けても、npm に出ないようにする。プラグインは main から出るので、npm とプラグインが同じコミットになる |
 | 環境 `npm` | 公開のジョブに GitHub の環境 `npm` を付け、npm の Trusted Publishing にも同じ環境の名前を登録する。承認する人は satoh-y-0323 が GitHub の設定で付ける（2026-12-12） | 公開の直前に人が止められる。Trusted Publishing を環境で絞ると、ほかの workflow やジョブからは公開できない |
 | Trusted Publishing が使えないとき | GitHub の秘密 `NPM_TOKEN` を `NODE_AUTH_TOKEN` に渡す行を workflow に置き、秘密が空なら OIDC だけで公開する。npm 11.5.1 より古ければ公開の前に止める（2026-12-12） | Issue で決めた「使えなければ秘密に入れる」を、workflow を書き換えずにできるようにする。npm は OIDC が使えればそれを先に使う |
@@ -2616,6 +2616,25 @@ Linux で同時に動かすと起動に失敗することがあったのを直�
 | 取らなかった案：上限を延ばす・やり直す | 取らない | 起動の数が減らず、時間で合否が決まるまま残る |
 | 製品を速くする案 | この Issue ではしない（`okloom run` の始めと PR の前に、ラベルの用意で `gh` を 17 回起動する。単独で約 1.25 秒） | テストを分けるだけで目標に届いた。#388 でも見送っている |
 | かかった時間 | 開発機の Windows の全体の `npm run e2e` で測った。前は misses が 1 件で 149 秒、dashboard が 1 件で 133 秒。1 回目（misses を 2 つに分けた形）は、`misses` 84.2 秒・`misses-collect` 93.7 秒、`dashboard` 75.8 秒・`dashboard-out` 57.2 秒。2 回目（misses を 3 つに分けた形）は、`misses` 75.6 秒・`misses-collect` 68.5 秒・`misses-few` 44.7 秒と 5.2 秒、`dashboard` 75.7 秒・`dashboard-out` 54.7 秒と 5.2 秒と 0.7 秒。最後のコミットの数字は PR に書く。2 回目では、ファイルの合計も、いちばん長いもので約 76 秒。単独では `misses` 18.1 秒・`misses-collect` 17.4 秒・`misses-few` 11.9 秒、`dashboard` 18.3 秒・`dashboard-out` 14.4 秒 | Issue の完了条件 |
+
+## 2026-12-24（macOS の CI を待たない）
+
+GitHub の macOS のランナーが割り当てられず、PR のマージとリリースが何時間も止まっていた。v0.3.0 の公開では、Release の check の macOS が約 6 時間に 10 回ほど割り当てられず、11 回目で通った。同じコミットは、main の CI の macOS と Mac の実機で先に通っていた。satoh-y-0323 が、待つ時間に見合わないと指摘し、2026-12-24 に親の Claude の案を選んだ。
+
+判断の材料（2026-12-11〜12-23 の CI の実行 393 回の、動かし直しを含む `check (macos-latest, Node 26.x)` のジョブ）：
+
+- 実際に動いたのは 336 回。macOS だけで落ちたのは 1 回（main の「チーム：2 つの clone を同時に動かしても…」）、ほかの OS と一緒に落ちたのが 3 回
+- 1 つの手順も動かずに取り消されたのが 59 回（割り当て不足と、新しい push などほかの理由の取り消しは分けて数えていない）。12-22 は 36 回のうち 17 回、12-23 は 21 回のうち 8 回
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| PR | 実機の Mac で PR の head の `npm run check` と `npm run e2e` が通れば、CI の macOS のジョブを待たずにマージする。ジョブは PR でも動かしたままにする | 実機で同じテストが通っていれば、CI の macOS で新しく分かることは少ない。動かしたままにするのは、実機が使えないときの受け皿と、実機との違いを後から見つけるため |
+| リリース | `release.yml` の check から macOS を外す。代わりに、タグを付けるコミットを実機で通してからタグを push する（`docs/release.md`） | 公開の条件に、割り当てを待つしかないジョブを置かない。確かめる中身は減らさず、場所と時を前に移す |
+| 実機での確かめ方 | リリースの前は、CI と同じく srt を入れて動かす | srt がないとサンドボックスの E2E が飛び、CI の macOS より確かめる範囲が狭くなる。2026-12-24 に実機で ab388cf を動かすと、check で飛ばしたテストは srt なしで 30 件、ありで 14 件で、どちらも失敗 0。残りの 14 件は、Windows か Linux だけのテストと、環境変数で選ぶサンプルアプリのテスト |
+| main への push と毎日の実行 | 今までどおり macOS も動かす。テストが実際に落ちたら、すぐ直す | 実機は 1 台で、OS の版や入れてある道具が CI と違う。その違いで落ちるものをここで見つける |
+| 割り当て不足で取り消されたジョブ | 動かし直さない | テストの結果ではなく、次の push か毎日の実行でまた動く |
+| 実機が使えないとき | CI の macOS のジョブを待つ | macOS で一度も確かめずにマージや公開をしない |
+| 取らなかった案：CI から macOS をなくす | 取らない | 実機だけになると、実機の環境に頼った合格に気づけない |
 
 ## 未決（次に決めること）
 
