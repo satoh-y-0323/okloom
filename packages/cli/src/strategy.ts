@@ -29,7 +29,7 @@ import {
   type OkloomConfig,
 } from "./config.ts";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW, LABEL_NO_AUTO_MERGE } from "./forge.ts";
-import type { RunRecord } from "./records.ts";
+import { type RunRecord, totalCostUsd } from "./records.ts";
 
 /** 構成。single：Issue を 1 つずつ進める。parallel：ほかの Issue と 1 回の okloom run の中で同時に進めた（M5 #168） */
 export const STRUCTURES = ["single", "parallel"] as const;
@@ -187,12 +187,7 @@ export function summarizeHistory(
     )
     .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))
     .slice(0, HISTORY_LIMIT);
-  const cost = counted.reduce(
-    (sum, run) =>
-      sum +
-      run.attempts.reduce((s, a) => s + (a.worker.costUsd ?? 0) + (a.evaluator?.costUsd ?? 0), 0),
-    0,
-  );
+  const cost = counted.reduce((sum, run) => sum + totalCostUsd(run), 0);
   return {
     runs: counted.length,
     retriedRuns: counted.filter((run) => run.attempts.length >= 2).length,

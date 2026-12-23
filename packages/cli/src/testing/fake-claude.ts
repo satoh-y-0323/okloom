@@ -27,6 +27,9 @@
  * `--version` を含むすべての起動は、別に <台本>.launches.jsonl に 1 行ずつ残す（呼び出しの記録が 0 回のときに、
  * 起動されなかったのか、版の確かめで止まったのかを見分けるため。Issue #257）。
  *
+ * `auth status` には、環境変数 OKLOOM_FAKE_CLAUDE_AUTH_METHOD の認証の種類（既定は "api_key"。ログインの更新が要らない）を
+ * 返す。"claude.ai" なら、enforce のサンドボックスの起動の前のログインの更新（login-refresh.ts）も台本を 1 つ使う。
+ *
  * npm の依存を持たず、ビルドもしない（Node が型を取り除いてそのまま動かす）。公開する tarball には入れない。
  */
 import { spawn, spawnSync } from "node:child_process";
@@ -530,6 +533,11 @@ function main(): void {
   );
   if (args.includes("--version")) {
     process.stdout.write(`${script.version ?? "0.0.0 (fake claude)"}\n`);
+    return;
+  }
+  if (args[0] === "auth" && args[1] === "status") {
+    const authMethod = process.env.OKLOOM_FAKE_CLAUDE_AUTH_METHOD ?? "api_key";
+    process.stdout.write(`${JSON.stringify({ loggedIn: authMethod !== "none", authMethod })}\n`);
     return;
   }
   const format = optionValue(args, "--output-format");

@@ -61,7 +61,7 @@ export function teamRunOf(loaded: LoadedRun): TeamRun | null {
     attempts: run.attempts.length,
     firstAttemptPassed: run.attempts[0]?.outcome === "passed",
     mergedByOkloom: (run.merge?.mergeCommit ?? null) !== null,
-    costUsd: totalCostUsd(run.attempts),
+    costUsd: totalCostUsd(run),
     cause: isRunFailure(run) ? classifyFailure(loaded).cause.id : null,
     attemptCauses: run.attempts.flatMap((attempt) => attemptCause(loaded, attempt)?.id ?? []),
     handOffRules: run.approval?.autoMerge === false ? run.approval.hits.map((hit) => hit.rule) : [],

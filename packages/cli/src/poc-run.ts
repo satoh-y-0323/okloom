@@ -85,7 +85,7 @@ import {
   smokeSourceOf,
 } from "./poc.ts";
 import { productionCommandsIn } from "./production-commands.ts";
-import { RUN_RECORD_VERSION, runsDirOf } from "./records.ts";
+import { knownCostsUsd, RUN_RECORD_VERSION, runsDirOf } from "./records.ts";
 import { claimLockName, LockError, originLocks } from "./remote-lock.ts";
 import { originRemote } from "./repo-remote.ts";
 import {
@@ -653,8 +653,7 @@ async function buildPrototype(
     [POC_ENV]: String(issue.number),
   };
   const cost = (): number | null => {
-    const costs = log.record.attempts.flatMap((a) => [a.worker.costUsd, a.evaluator?.costUsd]);
-    const known = costs.filter((c): c is number => typeof c === "number");
+    const known = knownCostsUsd(log.record);
     return known.length === 0 ? null : known.reduce((sum, c) => sum + c, 0);
   };
   const headOf = (): string => git(["rev-parse", "HEAD"], worktree);

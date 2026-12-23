@@ -415,6 +415,8 @@ export type EvaluateOptions = {
   readonly maxBudgetUsd?: number;
   /** effort（`--effort`）。省略時は渡さず、claude の既定（docs/decisions.md「M5 #165」） */
   readonly effort?: Effort;
+  /** 起動の直前に、サンドボックスの外でログインを更新したか（claude.ts の loginRefreshed） */
+  readonly loginRefreshed?: boolean;
   /** 費用と時間の残りを書いた節（budget.ts の formatBudgetSection）。プロンプトに入れる */
   readonly budget?: string;
   /** claude に渡す環境変数のもと。hook の見分けに使う OKLOOM_RUN_ID などは取り除く。省略時は process.env */
@@ -1207,6 +1209,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     // 評価役がテストなどで起動して残したプロセスも止める（decisions.md「M5 #185」）
     cleanupDir: worktreeDir,
     sandbox: options.sandbox,
+    ...(options.loginRefreshed === undefined ? {} : { loginRefreshed: options.loginRefreshed }),
     recordFile: join(outDir, EVALUATOR_RECORD_FILE),
     traceFile: join(outDir, EVALUATOR_TRACE_FILE),
   });

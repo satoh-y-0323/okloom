@@ -44,7 +44,7 @@ import {
   verdictLabel,
 } from "./readiness.ts";
 import { formatReady, judgeReadiness, type ReadyResult } from "./ready.ts";
-import { RUN_RECORD_VERSION, runsDirOf } from "./records.ts";
+import { knownCostsUsd, RUN_RECORD_VERSION, runsDirOf } from "./records.ts";
 import {
   attemptLoop,
   environmentFailureReason,
@@ -637,8 +637,7 @@ async function build(input: {
     ...resolutionEnv(target, now),
   };
   const cost = (): number | null => {
-    const costs = log.record.attempts.flatMap((a) => [a.worker.costUsd, a.evaluator?.costUsd]);
-    const known = costs.filter((c): c is number => typeof c === "number");
+    const known = knownCostsUsd(log.record);
     return known.length === 0 ? null : known.reduce((sum, c) => sum + c, 0);
   };
   const runs = options.runs ?? DEFAULT_RUNS;

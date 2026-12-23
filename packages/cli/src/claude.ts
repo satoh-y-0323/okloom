@@ -47,6 +47,16 @@ export type ClaudeOptions = {
   readonly maxBudgetUsd?: number;
   /** effort（`--effort`）。省略時は渡さず、claude の既定になる（docs/decisions.md「M5 #165」） */
   readonly effort?: Effort;
+  /** モデル（`--model`）。省略時は渡さず、claude の既定になる */
+  readonly model?: string;
+  /**
+   * 決まった文だけを渡す起動（login-refresh.ts）。ツール・MCP・プラグイン・スキル・hook・CLAUDE.md・利用者と
+   * プロジェクトの設定を効かせず、会話も残さない。渡すと、tools・settingSources・strictMcpConfig・pluginDirs と環境変数
+   * OKLOOM_PLUGIN_DIR は見ない
+   */
+  readonly sealed?: { readonly systemPrompt: string };
+  /** 起動の直前に、サンドボックスの外でログインを更新したか。認証に失敗したときの案内を変える */
+  readonly loginRefreshed?: boolean;
   /** 使える組み込みのツールを絞る（`--tools`）。エージェント定義の `tools` とは別に、起動の側で絞る */
   readonly tools?: readonly string[];
   /** 使わせない組み込みのツール（`--disallowedTools`）。例：セキュリティ事案の修正で ["WebFetch", "WebSearch"] */
@@ -174,7 +184,7 @@ export const PLUGIN_DIR_ENV = "OKLOOM_PLUGIN_DIR";
 
 /** `pluginDirs` の指定がなければ、環境変数 OKLOOM_PLUGIN_DIR のプラグインを読ませる */
 export function withPluginDirFromEnv(options: ClaudeOptions): ClaudeOptions {
-  if (options.pluginDirs !== undefined) return options;
+  if (options.pluginDirs !== undefined || options.sealed !== undefined) return options;
   const dir = (options.env ?? process.env)[PLUGIN_DIR_ENV];
   return dir ? { ...options, pluginDirs: [dir] } : options;
 }
@@ -194,7 +204,9 @@ export function pluginDirsWith(
 
 type Invocation = { readonly file: string; readonly prefix: readonly string[] };
 
-function resolveCommand(options: ClaudeOptions): { readonly command: string } & Invocation {
+function resolveCommand(
+  options: Pick<ClaudeOptions, "command" | "env">,
+): { readonly command: string } & Invocation {
   const env = options.env ?? process.env;
   const command = options.command ?? (env.OKLOOM_CLAUDE || undefined) ?? "claude";
   if (SCRIPT_EXTENSIONS.test(command)) {
@@ -203,12 +215,27 @@ function resolveCommand(options: ClaudeOptions): { readonly command: string } & 
   return { command, file: command, prefix: [] };
 }
 
+/** 何も効かせない起動の引数（ClaudeOptions の sealed）。`--tools` と `--setting-sources` の空文字は「なし」 */
+export const SEALED_ARGS: readonly string[] = [
+  "--safe-mode",
+  "--tools",
+  "",
+  "--setting-sources",
+  "",
+  "--strict-mcp-config",
+  "--disable-slash-commands",
+  "--no-session-persistence",
+];
+
 /** claude に渡す引数を組み立てる。順番も含めて実行記録に残る */
 export function buildArgs(options: ClaudeOptions): string[] {
   // stream-json は -p では --verbose が要る。hook の判定（hook_response）は --include-hook-events で出る
   const args = ["-p", "--output-format", "stream-json", "--verbose", "--include-hook-events"];
   if (options.agent !== undefined) {
     args.push("--agent", options.agent);
+  }
+  if (options.model !== undefined) {
+    args.push("--model", options.model);
   }
   if (options.allowedTools !== undefined && options.allowedTools.length > 0) {
     args.push("--allowedTools", options.allowedTools.join(","));
@@ -221,6 +248,10 @@ export function buildArgs(options: ClaudeOptions): string[] {
   }
   if (options.effort !== undefined) {
     args.push("--effort", options.effort);
+  }
+  if (options.sealed !== undefined) {
+    args.push(...SEALED_ARGS, "--system-prompt", options.sealed.systemPrompt);
+    return args;
   }
   if (options.tools !== undefined) {
     args.push("--tools", options.tools.join(","));
@@ -338,6 +369,29 @@ function readVersion(
     return { error: `終了コード ${result.status}: ${lastLine(result.stderr)}` };
   }
   return { version: result.stdout.trim() };
+}
+
+/**
+ * `claude auth status` の認証の種類（"claude.ai"・"api_key"・"oauth_token"・"third_party"・"none" など）。API には
+ * 依頼しない。出力にはアカウントの情報も入るので、種類のほかは読まず、残さない。読めなければ null
+ */
+export function readAuthMethod(
+  options: Pick<ClaudeOptions, "cwd" | "command" | "env">,
+): string | null {
+  const invocation = resolveCommand(options);
+  const result = spawnSync(invocation.file, [...invocation.prefix, "auth", "status"], {
+    cwd: options.cwd,
+    env: withoutCloudCredentials(options.env ?? process.env, { forClaude: true }),
+    encoding: "utf8",
+    timeout: VERSION_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  try {
+    const status: unknown = JSON.parse(result.stdout);
+    return isRecord(status) && typeof status.authMethod === "string" ? status.authMethod : null;
+  } catch {
+    return null;
+  }
 }
 
 /** 子プロセスとその子孫を止める。Windows は taskkill、それ以外はプロセスグループに送る。検証ゲート（gate.ts）も使う */
@@ -624,7 +678,7 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   if (isNotLoggedIn(output)) {
     return fail(
       "not_logged_in",
-      `claude にログインしていないか、認証に失敗しました（${output.result || output.apiError}）。ターミナルで claude を起動して /login でログインしてください`,
+      `claude にログインしていないか、認証に失敗しました（${output.result || output.apiError}）。${options.loginRefreshed === true ? "サンドボックスの中ではログインの更新を保存できないので、実行の途中で期限が切れたのかもしれません。もう一度動かせば、起動の前に外で更新します。それでも同じなら、" : ""}ターミナルで claude を起動して /login でログインしてください`,
     );
   }
   if (output.isError || exit.exitCode !== 0) {

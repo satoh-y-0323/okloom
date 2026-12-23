@@ -157,7 +157,7 @@ test("版 3 の run.json は検証を通り、そのままの値で読める", (
   const record = runRecord("r1");
   const parsed = parseRunRecord(JSON.parse(JSON.stringify(record)));
   assert.deepEqual(parsed, { ok: true, value: record });
-  assert.equal(totalCostUsd(record.attempts), 0.75);
+  assert.equal(totalCostUsd(record), 0.75);
 });
 
 test("ゲートの E2E のやり直し（e2eRetry）を読む。足す前の記録にはないまま読む（M4 #149）", () => {
