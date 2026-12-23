@@ -366,6 +366,19 @@ export function removedIds(
   return removable;
 }
 
+/**
+ * 選んだ候補のうち、削ると決まったもの（`removedIds` の ID）だけをファイルから外す（純粋な関数）。PR のコミットの中身。
+ * 選んだが残すと決まった候補は、ファイルに元のまま残る
+ */
+export function pullRequestChanges(
+  files: ReadonlyMap<string, string>,
+  selected: readonly InstructionCandidate[],
+  ids: readonly string[],
+): { readonly removed: readonly InstructionCandidate[]; readonly changes: FileChanges } {
+  const removed = selected.filter((c) => ids.includes(c.id));
+  return { removed, changes: applyRemovals(files, removed).changes };
+}
+
 const usd = (value: number): string => `$${value.toFixed(2)}`;
 const cell = (text: string): string => text.replaceAll("|", "\\|").replaceAll("\n", " ");
 const score = (side: VariantSide | null): string =>
@@ -1002,8 +1015,7 @@ async function execute(input: {
 /** 削ってよい候補を、ベースのコミットから外したコミットを push して PR を作る。PR の URL を返す */
 function createPullRequest(input: Parameters<typeof execute>[0], result: PruneResult): string {
   const { top, baseCommit, output } = input;
-  const removed = input.selected.filter((c) => result.removed.includes(c.id));
-  const { changes } = applyRemovals(input.files, removed);
+  const { removed, changes } = pullRequestChanges(input.files, input.selected, result.removed);
   const commit = commitWithChanges({
     top,
     base: baseCommit,
