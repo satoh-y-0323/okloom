@@ -185,12 +185,8 @@ test("okloom misses：2 件以上の PR の見落としから、反証に耐え�
       ["R2", "見落としから（okloom misses）", SURVIVOR_RULE],
     ],
   );
-  assert.match(
-    rules,
-    reverted === "C1"
-      ? /元になった PR: #\d+（マージ後のリバート）・#\d+（人の修正）/
-      : /元になった PR: #\d+（人の修正）・#\d+（マージ後のリバート）/,
-  );
+  // 並びは PR の番号の順ではなく、案の sources の順
+  assert.match(rules, /元になった PR: #\d+（マージ後のリバート）・#\d+（人の修正）/);
   assert.doesNotMatch(rules, /README\.md の API の一覧/);
 
   // 手元の作業ツリーとブランチは変えない。一時的な worktree は片付ける

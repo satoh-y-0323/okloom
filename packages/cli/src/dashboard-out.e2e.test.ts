@@ -36,8 +36,8 @@ test("okloom dashboard：--out の場所に書き、期間と、置き場所を�
   const large = worker("ok");
   const extraFiles = Object.fromEntries([1, 2, 3, 4, 5].map((n) => [`src/extra-${n}.txt`, "x\n"]));
   // Issue 1 は変えたファイルの数（上限 5）で人に回る PR、Issue 2 は人に回っている Issue（ここでは動かさない）、
-  // Issue 3 は --no-merge で
-  // 止めた PR になる。リスクのラベルで人に回すと 1 件ずつしか進まないので、1 と 3 を同時に進められる規則を使う
+  // Issue 3 は --no-merge で止めた PR になる。リスクのラベルで人に回すと 1 件ずつしか進まないので、1 と 3 を
+  // 同時に進められる規則を使う
   const s = scenario(
     "dashboard-out",
     [
