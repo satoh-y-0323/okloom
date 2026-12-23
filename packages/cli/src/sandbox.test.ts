@@ -7,10 +7,11 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { after, test } from "node:test";
 import { perfBaseWrapper, perfWrappers } from "./perf.ts";
 import {
@@ -767,7 +768,10 @@ async function filesystemOf(options: {
   readonly mode?: "observe" | "enforce";
   readonly stage: "worker" | "evaluator" | "check";
   readonly env?: NodeJS.ProcessEnv;
+  /** 同じ場所の、別の書き方のパスにして渡す */
+  readonly spell?: (path: string) => string;
 }) {
+  const spell = options.spell ?? ((path) => path);
   const { common, worktree } = repoWithWorktree(options.name);
   const fake = fakeSrt(() => {});
   const runDir = join(common, "okloom", "runs", "run-1");
@@ -775,17 +779,17 @@ async function filesystemOf(options: {
   const session = await openSandbox({
     mode: options.mode ?? "enforce",
     settings: { allow: [], deny: [], allowWrite: [], outside: [] },
-    worktreeDir: worktree,
-    projectAbs: worktree,
-    gitCommonDir: common,
+    worktreeDir: spell(worktree),
+    projectAbs: spell(worktree),
+    gitCommonDir: spell(common),
     packs: [],
     env: options.env ?? claudeEnv,
-    runDir,
+    runDir: spell(runDir),
     platform: "linux",
     loadSrt: async () => fake.srt,
     srtVersion: () => SRT_VERSION,
   });
-  (await session.wrapper(options.stage, worktree)?.wrap("true"))?.finish();
+  (await session.wrapper(options.stage, spell(worktree))?.wrap("true"))?.finish();
   await session.close();
   const filesystem = fake.filesystems.at(-1);
   assert.ok(filesystem !== undefined);
@@ -823,6 +827,48 @@ test("claude の段で書ける場所は、claude が要る所だけ。直下と
     filesystem.allowWrite.some((path) => path.includes("claude-config")),
     false,
   );
+});
+
+/** root の、同じ場所を指す別の書き方。この OS とファイルシステムで使えるものだけ */
+function otherSpellings(root: string): [string, string][] {
+  const link = `${root}-link`;
+  symlinkSync(root, link, "junction");
+  const found: [string, string][] = [["リンク", link]];
+  const upper = join(dirname(root), basename(root).toUpperCase());
+  if (existsSync(upper)) found.push(["大文字小文字", upper]);
+  if (process.platform === "win32") {
+    const result = spawnSync("cmd.exe", ["/d", "/c", `for %I in ("${root}") do @echo %~sI`], {
+      encoding: "utf8",
+      windowsVerbatimArguments: true,
+    });
+    const short = result.stdout.trim();
+    // 短い名前を作らない設定のドライブでは、長い名前のまま返る
+    if (short !== "" && short !== root) found.push(["短い名前", short]);
+  }
+  return found;
+}
+
+test("渡したパスの書き方（リンク・短い名前・大文字小文字）が違っても、書ける場所と書かせない場所は変わらない", async () => {
+  const name = "other spellings";
+  const root = join(realpathSync.native(dir), name);
+  const claudeDir = join(root, "claude");
+  // まだない Claude Code の場所でも、親の書き方をそろえる
+  const expected = await filesystemOf({
+    name,
+    stage: "worker",
+    env: { CLAUDE_CONFIG_DIR: claudeDir },
+  });
+  assert.ok(expected.filesystem.denyWrite.includes(join(expected.worktree, ".git")));
+  for (const [label, other] of otherSpellings(root)) {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    const { filesystem } = await filesystemOf({
+      name,
+      stage: "worker",
+      env: { CLAUDE_CONFIG_DIR: join(other, "claude") },
+      spell: (path) => join(other, relative(root, path)),
+    });
+    assert.deepEqual(filesystem, expected.filesystem, label);
+  }
 });
 
 test("claude が hook の前に作るディレクトリを先に作る。書き込みは許さない", async () => {

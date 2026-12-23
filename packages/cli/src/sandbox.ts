@@ -17,7 +17,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Mode, SandboxOutsideStage, SandboxSettings } from "./config.ts";
 import type { StackPack } from "./stack-pack.ts";
@@ -343,11 +343,16 @@ export function unsupportedReason(platform: NodeJS.Platform): string | null {
   return `この OS（${platform}）では効きません（srt が対応するのは macOS と Linux）`;
 }
 
+/**
+ * 実体のパス。worktree-guard.ts と同じく native で、シンボリックリンク・Windows の短い名前・大文字小文字の違いを解く
+ * （比べる 2 つのパスの書き方をそろえる）。まだない場所は、ある所までの親を解いて残りを足す
+ */
 function realOrSelf(path: string): string {
   try {
-    return realpathSync(path);
+    return realpathSync.native(path);
   } catch {
-    return path;
+    const parent = dirname(path);
+    return parent === path ? path : join(realOrSelf(parent), basename(path));
   }
 }
 
