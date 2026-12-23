@@ -48,6 +48,7 @@ import {
   writeBaselineFile,
 } from "./baseline.ts";
 import { formatRecordedBaseline, formatterCommands } from "./baseline-format.ts";
+import { sandboxedRounds } from "./baseline-rounds.ts";
 import {
   Budget,
   exceededBy,
@@ -213,6 +214,7 @@ import {
   type CommandWrapper,
   openSandbox,
   SANDBOX_UNVERIFIED,
+  SANDBOX_UNVERIFIED_LINUX,
   SANDBOX_UNVERIFIED_MACOS,
   type SandboxSession,
   sandboxOutsideItems,
@@ -1877,12 +1879,14 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
   }
 }
 
-/** 試行のループのサンドボックスを開き、効かなければ理由を出す */
-async function openLoopSandbox(context: LoopContext): Promise<SandboxSession> {
-  const { config, worktree, projectDir, env, output } = context;
+/** 作業役の worktree のサンドボックスを、プロジェクトの設定で開く。試行のループと、`okloom eval` の採点が使う */
+export function openWorktreeSandbox(
+  context: Pick<LoopContext, "config" | "worktree" | "projectDir" | "env">,
+): Promise<SandboxSession> {
+  const { config, worktree, projectDir, env } = context;
   // off（既定）では srt を使わないので、git の起動とパックの読み込みをしない
   const off = config.modes.sandbox === "off";
-  const sandbox = await openSandbox({
+  return openSandbox({
     mode: config.modes.sandbox,
     settings: config.sandbox,
     worktreeDir: worktree,
@@ -1893,6 +1897,12 @@ async function openLoopSandbox(context: LoopContext): Promise<SandboxSession> {
     packs: off ? [] : loadPacks(),
     env,
   });
+}
+
+/** 試行のループのサンドボックスを開き、効かなければ理由を出す */
+async function openLoopSandbox(context: LoopContext): Promise<SandboxSession> {
+  const { output } = context;
+  const sandbox = await openWorktreeSandbox(context);
   const record = sandbox.record();
   if (record.status === "unavailable") {
     output.stderr(
@@ -1905,7 +1915,7 @@ async function openLoopSandbox(context: LoopContext): Promise<SandboxSession> {
   }
   // 確かめていない版の srt と、誰でも中身を置けるホストの許可を警告する（共通の防げていないことは docs と PR に書くので出さない）
   for (const text of record.unverified.filter(
-    (t) => t !== SANDBOX_UNVERIFIED_MACOS && !SANDBOX_UNVERIFIED.some((u) => u === t),
+    (t) => ![...SANDBOX_UNVERIFIED, SANDBOX_UNVERIFIED_MACOS, SANDBOX_UNVERIFIED_LINUX].includes(t),
   )) {
     output.stderr(`okloom: サンドボックスの警告: ${text}\n`);
   }
@@ -2886,6 +2896,9 @@ async function recordIntendedChanges(
   }
   const rerecorded = await rerecordCases(file.value, ids, projectAbs, {
     commit: options.headCommit,
+    // 検証ゲートの差分テストと同じ環境（調査キットの認証情報を除き、GitHub の設定を外したもの。#383）
+    env: options.env,
+    rounds: sandboxedRounds({ sandbox: options.sandbox, outDir: `${options.outDir}-rerecord` }),
   });
   if (!rerecorded.ok) {
     return {
@@ -2901,12 +2914,14 @@ async function recordIntendedChanges(
   if (formatters.commands.length > 0) {
     output.stdout(`記録し直したファイルを整形します: ${formatters.commands.join("、")}\n`);
   }
+  const execute = shellExecutor(`${options.outDir}-format`, options.env);
   const formatting = await formatRecordedBaseline({
     worktree,
     projectAbs,
     path,
     formatters,
-    execute: shellExecutor(`${options.outDir}-format`),
+    execute: (command, cwd, timeoutMs) =>
+      execute(command, cwd, timeoutMs, options.sandbox.wrapper("check", cwd) ?? undefined),
   });
   output.stdout(`${formatting.note}\n`);
   git(["add", "--", baselineFilePath(projectAbs)], worktree);

@@ -368,8 +368,8 @@ export type EvaluationResult = {
 };
 
 export type EvaluateOptions = {
-  /** 評価役の起動を包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。省略時は包まない */
-  readonly sandbox?: CommandWrapper | null;
+  /** 評価役の起動を包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。包まないなら null（渡し忘れを型で見つけるため省略できない。#383） */
+  readonly sandbox: CommandWrapper | null;
   readonly issue: { readonly number: number; readonly title: string; readonly url: string };
   readonly sections: IssueSections;
   /**
@@ -1205,7 +1205,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     ),
     // 評価役がテストなどで起動して残したプロセスも止める（decisions.md「M5 #185」）
     cleanupDir: worktreeDir,
-    sandbox: options.sandbox ?? null,
+    sandbox: options.sandbox,
     recordFile: join(outDir, EVALUATOR_RECORD_FILE),
     traceFile: join(outDir, EVALUATOR_TRACE_FILE),
   });

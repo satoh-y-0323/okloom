@@ -19,7 +19,7 @@ import { type Forge, ForgeError, LABEL_BASE_FAILING_OK, LABEL_NEEDS_HUMAN } from
 import { executeCommand } from "./gate.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { productionCommandsIn } from "./production-commands.ts";
-import { deniedHost, isDeniedWrite, type SandboxSession } from "./sandbox.ts";
+import { deniedCounts, type SandboxSession } from "./sandbox.ts";
 import { TRUSTED_PERMISSIONS, userNameCheck } from "./trust.ts";
 
 /** ベースの check のログを置く、実行記録の置き場所の中のディレクトリ */
@@ -239,11 +239,8 @@ async function sandboxedFailure(
   const record = session?.record() ?? null;
   if (record === null || record.mode !== "enforce") return null;
   const denied = record.commands.filter((c) => c.stage === "check").at(-1)?.denied ?? [];
-  const hosts = denied.map(deniedHost).filter((host): host is string => host !== null);
-  return {
-    deniedHosts: [...new Set(hosts)],
-    deniedWrites: denied.filter(isDeniedWrite).length,
-  };
+  const { hosts, writes } = deniedCounts(denied);
+  return { deniedHosts: hosts, deniedWrites: writes };
 }
 
 /** サンドボックスの中で落ちたことの説明。ベースが壊れていると読まれないように、ほかの原因と直し方を添える */
