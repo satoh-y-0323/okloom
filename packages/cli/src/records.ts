@@ -1179,6 +1179,18 @@ function sandboxOf(value: unknown, path: string): SandboxRecord {
       return { stage: oneOf(n, "stage", np, SANDBOX_STAGES), hosts: stringsAt(n, "hosts", np) };
     }),
     writable: stringsAt(o, "writable", path),
+    ...(o.caches === undefined
+      ? {}
+      : {
+          caches: arrayAt(o, "caches", path).map((item, i) => {
+            const cp = `${path}.caches[${i}]`;
+            const c = objectAt(item, cp);
+            return {
+              env: stringAt(c, "env", cp),
+              place: oneOf(c, "place", cp, ["moved", "user"] as const),
+            };
+          }),
+        }),
     commands: arrayAt(o, "commands", path).map((item, i) => {
       const cp = `${path}.commands[${i}]`;
       const c = objectAt(item, cp);

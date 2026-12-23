@@ -342,11 +342,68 @@
   "sandbox": {
     "lockFiles": ["uv.lock"],
     "registries": ["pypi.org", "files.pythonhosted.org"],
+    "caches": [
+      {
+        "env": "UV_CACHE_DIR",
+        "share": "copy",
+        "userDir": {
+          "linux": "~/.cache/uv",
+          "darwin": "~/.cache/uv"
+        }
+      },
+      {
+        "env": "UV_TOOL_DIR",
+        "share": "copy",
+        "userDir": {
+          "linux": "~/.local/share/uv/tools",
+          "darwin": "~/.local/share/uv/tools"
+        }
+      }
+    ],
+    "env": {
+      "UV_LINK_MODE": "copy"
+    },
+    "insideEnv": [
+      {
+        "name": "UV_TLS_CA_STORE",
+        "value": "bundled",
+        "platforms": ["darwin"],
+        "unless": ["UV_SYSTEM_CERTS", "UV_NATIVE_TLS", "SSL_CERT_FILE", "SSL_CERT_DIR"],
+        "reason": "uv 0.14 は macOS で証明書の確かめを OS に任せるが、サンドボックスの中からは OS の確かめに届かず、依存の取得が落ちる",
+        "sources": [
+          {
+            "url": "https://docs.astral.sh/uv/concepts/authentication/certificates/",
+            "title": "uv: TLS certificates（既定の証明書の置き場所と UV_TLS_CA_STORE・SSL_CERT_FILE）",
+            "retrievedAt": "2026-12-24"
+          },
+          {
+            "url": "https://docs.astral.sh/uv/reference/environment/",
+            "title": "uv: Environment variables（UV_TLS_CA_STORE は 0.13.17 で追加）",
+            "retrievedAt": "2026-12-24"
+          }
+        ]
+      }
+    ],
     "sources": [
       {
         "url": "https://docs.astral.sh/uv/concepts/indexes/",
         "title": "uv: Package indexes（既定は PyPI。Simple API は pypi.org、ファイルは files.pythonhosted.org）",
         "retrievedAt": "2026-12-21"
+      },
+      {
+        "url": "https://docs.astral.sh/uv/concepts/cache/",
+        "title": "uv: Caching（置き場所の既定と UV_CACHE_DIR）",
+        "retrievedAt": "2026-12-24"
+      },
+      {
+        "url": "https://docs.astral.sh/uv/reference/storage/",
+        "title": "uv: Storage（道具の置き場所の既定と UV_TOOL_DIR）",
+        "retrievedAt": "2026-12-24"
+      },
+      {
+        "url": "https://docs.astral.sh/uv/reference/environment/",
+        "title": "uv: Environment variables（UV_LINK_MODE）",
+        "retrievedAt": "2026-12-24"
       }
     ]
   }

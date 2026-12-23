@@ -175,7 +175,7 @@ export type ApprovalInput = {
    */
   readonly testQualityUnverified?: string | null;
   /**
-   * サンドボックスが enforce で効いているのに、外で動かしたコマンド（段・コマンド・理由の 1 行ずつ。#348）。省略時は空
+   * サンドボックスが enforce で効いているのに、サンドボックスの外で動かしたコマンド（段・コマンド・理由の 1 行ずつ。#348）。省略時は空
    */
   readonly sandboxOutside?: readonly string[];
   /**

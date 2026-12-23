@@ -6,12 +6,11 @@
  * 残ったプロセスを止める（runClaude と同じ leftover-processes.ts。Windows はジョブオブジェクトにも入れる）。
  * ミューテーションの道具はプロジェクトのテストを動かすので、テストが起動したサーバーなどが残らないようにする。
  *
- * sandbox を渡せば、サンドボックスで包んでシェルで起動する（docs/decisions.md「#372」）。包むときは、道具を取ってきて
- * 置く場所（cacheEnv の環境変数）を起動ごとの一時ディレクトリに移し、成功・失敗・時間切れのどれでも、終わったら消す
+ * sandbox を渡せば、サンドボックスで包んでシェルで起動する（docs/decisions.md「#372」）。道具を取ってきて置く場所は、
+ * 包む側（sandbox.ts の toolCacheEnv）が起動ごとの空の場所に移し、成功・失敗・時間切れのどれでも、終わったら消す
  */
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, writeFileSync } from "node:fs";
 import { extname, join } from "node:path";
 import { killTree } from "./claude.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
@@ -38,8 +37,6 @@ export type ToolRunOptions = {
   readonly cleanupDirs?: readonly string[];
   /** 道具を包むサンドボックス。null なら包まない */
   readonly sandbox: CommandWrapper | null;
-  /** 道具を取ってきて置く場所を決める環境変数の名前（スタックパックの tools の sandbox.cacheEnv）。包むときだけ使う */
-  readonly cacheEnv?: readonly string[];
 };
 
 export type ToolRunResult = ToolRun & {
@@ -61,24 +58,16 @@ export async function runQualityTool(
   if (sandbox === null || argv.length === 0 || options.timeoutMs <= 0) {
     return await runTool(argv, options, null);
   }
-  const names = sandbox.inside ? (options.cacheEnv ?? []) : [];
-  const cache = names.length === 0 ? null : mkdtempSync(join(tmpdir(), "okloom-tool-cache-"));
+  const wrapped = await sandbox.wrap(quoteArgv(argv));
   try {
-    const env = { ...options.env };
-    for (const name of cache === null ? [] : names) {
-      const dir = join(cache as string, name);
-      mkdirSync(dir);
-      env[name] = dir;
-    }
-    const wrapped = await sandbox.wrap(quoteArgv(argv));
-    try {
-      // 外で動かす段（設定の sandbox.outside）は、記録だけして、包まないときと同じ形で起動する
-      return await runTool(argv, { ...options, env }, sandbox.inside ? wrapped.command : null);
-    } finally {
-      wrapped.finish();
-    }
+    // 外で動かす段（設定の sandbox.outside）は、記録と置き場所のほかは、包まないときと同じ形で起動する
+    return await runTool(
+      argv,
+      { ...options, env: { ...options.env, ...wrapped.env } },
+      sandbox.inside ? wrapped.command : null,
+    );
   } finally {
-    if (cache !== null) rmSync(cache, { recursive: true, force: true, maxRetries: 5 });
+    wrapped.finish();
   }
 }
 

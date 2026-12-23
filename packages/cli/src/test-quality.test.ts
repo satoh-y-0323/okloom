@@ -350,18 +350,23 @@ test("複雑さとミューテーションの道具のどちらにも、サン�
   );
   const wrapped: string[] = [];
   const asked = new Map<string, readonly string[]>();
+  const caches = new Map<string, readonly string[]>();
   const session: SandboxSession = {
     status: "active",
     wrapper: (stage, _cwd, extra) => {
       asked.set(stage, extra?.hosts ?? []);
+      caches.set(stage, extra?.toolCacheEnv ?? []);
       return {
         inside: false,
         wrap: async (command) => {
           wrapped.push(stage);
-          return { command, finish: () => {} };
+          return { command, env: {}, finish: () => {} };
         },
       };
     },
+    scope: () => assert.fail("範囲は使わない"),
+    failureNote: async () => null,
+    workerNotes: () => [],
     outside: () => {},
     unrouted: () => {},
     record: () => assert.fail("記録は使わない"),
@@ -383,4 +388,7 @@ test("複雑さとミューテーションの道具のどちらにも、サン�
   assert.deepEqual([...new Set(wrapped)], ["complexity", "mutation"]);
   assert.deepEqual(asked.get("complexity"), ["pypi.org", "files.pythonhosted.org"]);
   assert.deepEqual(asked.get("mutation"), ["registry.npmjs.org"]);
+  // 道具を取ってきて置く場所は、包む側が起動ごとの空の場所に移す（#407）
+  assert.deepEqual(caches.get("complexity"), ["UV_CACHE_DIR", "UV_TOOL_DIR"]);
+  assert.deepEqual(caches.get("mutation"), ["npm_config_cache"]);
 });

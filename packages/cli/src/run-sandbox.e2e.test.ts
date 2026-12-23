@@ -286,7 +286,7 @@ test("サンドボックス：observe は書き込みを止めず、止めるは
   mkdirSync(home);
   const session = await openSandbox({
     mode: "observe",
-    settings: { allow: [], deny: [], allowWrite: [], outside: [] },
+    settings: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: [] },
     worktreeDir: worktree,
     projectAbs: join(worktree, "app"),
     gitCommonDir: join(repo, ".git"),

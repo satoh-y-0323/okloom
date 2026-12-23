@@ -107,6 +107,25 @@ test("プロンプトに Issue のデータ・保護されたパス・検証の�
   assert.match(text, /- okloomReports: okloomReports には、Okloom 自身の問題に気づいたときだけ/);
 });
 
+test("サンドボックスの中では動かないものの注意は、渡したときだけ書く（#407）", () => {
+  const input = {
+    issue: { number: 7, title: "題名", url: "https://github.com/o/r/issues/7" },
+    sections,
+    projectDir: ".",
+    baseCommit: "0123456789abcdef0123456789abcdef01234567",
+    branch: "okloom/issue-7-x",
+    checkCommands: ["npm run check"],
+    e2eCommands: ["npm run e2e"],
+    evidencePaths: ["e2e-results/"],
+    protectedPaths: [".okloom/"],
+  };
+  assert.match(
+    buildWorkerPrompt({ ...input, sandboxNotes: ["ブラウザの注意"] }),
+    /\n- ブラウザの注意\n\ncheck:/,
+  );
+  assert.equal(buildWorkerPrompt({ ...input, sandboxNotes: [] }), buildWorkerPrompt(input));
+});
+
 // M4 #152 依存は Okloom が作業役の起動の前に setup で入れる。設定のコマンドは npx を付けずに動かさせる
 test("プロンプトに、起動の前に動かした setup と、コマンドを書いてあるとおりに動かすことを書く", () => {
   const without = prompt();

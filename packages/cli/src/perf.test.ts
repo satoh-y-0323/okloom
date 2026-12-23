@@ -234,6 +234,7 @@ test("measurePerf：新旧の両方を包み、包む準備と後片付けの時
         clock += 1_000;
         return {
           command: `${side}: ${command}`,
+          env: {},
           finish: () => {
             clock += 1_000;
             finished++;

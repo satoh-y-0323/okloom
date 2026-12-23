@@ -236,6 +236,79 @@ export type PackScaffold = {
 export type PackSandbox = {
   readonly lockFiles: readonly string[];
   readonly registries: readonly string[];
+  /** 依存のキャッシュの置き場所（#407）。書かなければ空 */
+  readonly caches: readonly PackCache[];
+  /**
+   * 決まった値で渡す環境変数（#407）。外で動かす段にも渡す。入れた依存とキャッシュがファイルの実体を分け合わないようにする
+   * 設定など。書かなければ空
+   */
+  readonly env: Readonly<Record<string, string>>;
+  /** サンドボックスの中で動かすときだけ渡す環境変数（#407）。書かなければ空 */
+  readonly insideEnv: readonly PackInsideEnv[];
+  /** プロジェクトの依存が、レジストリのほかから取ってくるもの（ブラウザなど。#407）。書かなければ空 */
+  readonly downloads: readonly PackDownload[];
+  /** 中で動かすと落ちると分かっているもの（#407）。書かなければ空 */
+  readonly knownFailures: readonly PackKnownFailure[];
+  readonly sources: readonly Source[];
+};
+
+/**
+ * 中で動かすと落ちると分かっているものの扱い。unsupported は中では動かないので、作業役に直させずに人に回す。
+ * transient はときどき落ちるだけなので、結末は変えずに案内を添える
+ */
+export const KNOWN_FAILURE_EFFECTS = ["unsupported", "transient"] as const;
+
+/** サンドボックスの中で落ちたコマンドの出力の印と、人と作業役に示す案内（docs/decisions.md「#407」） */
+export type PackKnownFailure = {
+  /** 出力の 1 行に当てる正規表現 */
+  readonly pattern: string;
+  readonly platform: "linux" | "darwin";
+  readonly effect: (typeof KNOWN_FAILURE_EFFECTS)[number];
+  readonly message: string;
+  /** 作業役の起動のときに前もって伝える文（unsupported だけ。作業役もサンドボックスの中で動くため） */
+  readonly workerNote?: string;
+  /** 確かめた srt の版。sandbox.ts の SRT_VERSION を上げるときに確かめ直し、直っていれば項目を消す */
+  readonly srtVersion: string;
+  readonly sources: readonly Source[];
+};
+
+/** 段に、元のキャッシュをどう渡すか（sandbox-cache.ts） */
+export const CACHE_SHARES = ["copy", "link"] as const;
+export type CacheShare = (typeof CACHE_SHARES)[number];
+
+/** 置き場所を決める環境変数 1 つ（docs/decisions.md「#407」） */
+export type PackCache = {
+  readonly env: string;
+  readonly share: CacheShare;
+  /** 利用者の既定の置き場所（`~/` で始まる）。設定の sandbox.allowWrite がここを許していれば移さない */
+  readonly userDir: { readonly linux: string; readonly darwin: string };
+};
+
+/**
+ * サンドボックスの中で動かない道具の動きを、環境変数で変えるもの。プロジェクトの依存に関係なく渡す（テストの品質の道具も
+ * 同じ道具を使うため）
+ */
+export type PackInsideEnv = {
+  readonly name: string;
+  readonly value: string;
+  /** 渡す OS */
+  readonly platforms: readonly ("linux" | "darwin")[];
+  /** 利用者の環境にこのどれかがあれば、利用者の指定を優先して渡さない */
+  readonly unless: readonly string[];
+  readonly reason: string;
+  readonly sources: readonly Source[];
+};
+
+/** 依存の道具が、レジストリのほかから取ってくるもの */
+export type PackDownload = {
+  readonly name: string;
+  /** lock ファイルにこの文字列があれば、プロジェクトが使っているとみなす */
+  readonly lockMarker: string;
+  /** レジストリと同じ段で許す取得先 */
+  readonly hosts: readonly string[];
+  /** 誰でも中身を置けるなどの理由で、作業役の起動の前の setup にだけ許す取得先 */
+  readonly baseSetupHosts: readonly string[];
+  readonly caches: readonly PackCache[];
   readonly sources: readonly Source[];
 };
 
@@ -485,12 +558,124 @@ function readToolSandbox(value: unknown, path: string): PackToolSandbox | null {
   };
 }
 
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+function objectList(value: unknown, path: string): Record<string, unknown>[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) fail(path, "配列ではありません");
+  return value.map((item, i) => {
+    if (!isObject(item)) fail(`${path}[${i}]`, "オブジェクトではありません");
+    return item;
+  });
+}
+
+function readCaches(value: unknown, path: string): PackCache[] {
+  return objectList(value, path).map((item, i) => {
+    const at = `${path}[${i}]`;
+    const env = text(item.env, `${at}.env`);
+    if (!ENV_NAME.test(env)) fail(`${at}.env`, `環境変数の名前ではありません（${env}）`);
+    const share = item.share as CacheShare;
+    if (!CACHE_SHARES.includes(share)) {
+      fail(`${at}.share`, `${CACHE_SHARES.join("・")} のどれかではありません`);
+    }
+    if (!isObject(item.userDir)) fail(`${at}.userDir`, "オブジェクトではありません");
+    const dirs = item.userDir;
+    const dirOf = (platform: "linux" | "darwin"): string => {
+      const dir = text(dirs[platform], `${at}.userDir.${platform}`);
+      if (!dir.startsWith("~/")) fail(`${at}.userDir.${platform}`, "`~/` で始まっていません");
+      return dir;
+    };
+    return { env, share, userDir: { linux: dirOf("linux"), darwin: dirOf("darwin") } };
+  });
+}
+
+function readPlatform(value: unknown, path: string): "linux" | "darwin" {
+  return value === "linux" || value === "darwin"
+    ? value
+    : fail(path, "linux・darwin のどれかではありません");
+}
+
+function readKnownFailure(item: Record<string, unknown>, path: string): PackKnownFailure {
+  const pattern = text(item.pattern, `${path}.pattern`);
+  try {
+    new RegExp(pattern);
+  } catch {
+    fail(`${path}.pattern`, "正規表現として読めません");
+  }
+  const effect = KNOWN_FAILURE_EFFECTS.find((known) => known === item.effect);
+  return {
+    pattern,
+    platform: readPlatform(item.platform, `${path}.platform`),
+    effect:
+      effect ??
+      fail(`${path}.effect`, `${KNOWN_FAILURE_EFFECTS.join("・")} のどれかではありません`),
+    message: text(item.message, `${path}.message`),
+    ...(effect === "unsupported"
+      ? { workerNote: text(item.workerNote, `${path}.workerNote`) }
+      : {}),
+    srtVersion: text(item.srtVersion, `${path}.srtVersion`),
+    sources: readSources(item.sources, `${path}.sources`),
+  };
+}
+
+function readInsideEnv(item: Record<string, unknown>, path: string): PackInsideEnv {
+  const envName = (value: unknown, at: string): string => {
+    const name = text(value, at);
+    if (!ENV_NAME.test(name)) fail(at, "環境変数の名前ではありません");
+    return name;
+  };
+  const list = (value: unknown, at: string): unknown[] =>
+    Array.isArray(value) ? value : fail(at, "配列ではありません");
+  return {
+    name: envName(item.name, `${path}.name`),
+    value: text(item.value, `${path}.value`),
+    platforms: list(item.platforms, `${path}.platforms`).map((platform, i) =>
+      readPlatform(platform, `${path}.platforms[${i}]`),
+    ),
+    unless: list(item.unless, `${path}.unless`).map((name, i) =>
+      envName(name, `${path}.unless[${i}]`),
+    ),
+    reason: text(item.reason, `${path}.reason`),
+    sources: readSources(item.sources, `${path}.sources`),
+  };
+}
+
+function readFixedEnv(value: unknown, path: string): Record<string, string> {
+  if (value === undefined) return {};
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const env: Record<string, string> = {};
+  for (const [name, setting] of Object.entries(value)) {
+    if (!ENV_NAME.test(name)) fail(`${path}.${name}`, "環境変数の名前ではありません");
+    env[name] = text(setting, `${path}.${name}`);
+  }
+  return env;
+}
+
 function readPackSandbox(value: unknown, path: string): PackSandbox | null {
   if (value === undefined || value === null) return null;
   if (!isObject(value)) fail(path, "オブジェクトではありません");
   return {
     lockFiles: textList(value.lockFiles, `${path}.lockFiles`),
     registries: readRegistries(value.registries, `${path}.registries`),
+    caches: readCaches(value.caches, `${path}.caches`),
+    env: readFixedEnv(value.env, `${path}.env`),
+    insideEnv: objectList(value.insideEnv, `${path}.insideEnv`).map((item, i) =>
+      readInsideEnv(item, `${path}.insideEnv[${i}]`),
+    ),
+    knownFailures: objectList(value.knownFailures, `${path}.knownFailures`).map((item, i) =>
+      readKnownFailure(item, `${path}.knownFailures[${i}]`),
+    ),
+    downloads: objectList(value.downloads, `${path}.downloads`).map((item, i) => {
+      const at = `${path}.downloads[${i}]`;
+      return {
+        name: text(item.name, `${at}.name`),
+        lockMarker: text(item.lockMarker, `${at}.lockMarker`),
+        hosts: readRegistries(item.hosts, `${at}.hosts`),
+        baseSetupHosts: readRegistries(item.baseSetupHosts, `${at}.baseSetupHosts`),
+        caches: readCaches(item.caches, `${at}.caches`),
+        sources: readSources(item.sources, `${at}.sources`),
+      };
+    }),
     sources: readSources(value.sources, `${path}.sources`),
   };
 }
