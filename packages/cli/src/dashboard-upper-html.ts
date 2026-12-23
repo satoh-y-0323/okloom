@@ -141,8 +141,10 @@ function sourcesCard(d: UpperDashboard): Markup {
 
 function trendCard(d: UpperDashboard): Markup {
   const { unit } = d.trend;
-  // 使い始める前の期間は並べない（途中の欠けは残す）
-  const first = d.trend.points.findIndex((p) => p.counted > 0);
+  // 使い始める前の期間は並べない（途中の欠けは残す）。初めて送るときも前の期間の 0 が届くので、届いたかではなく
+  // 実行があったかで決める。一度も実行がなければ、届いた 0 を出す
+  const used = d.trend.points.findIndex((p) => p.totals.runs > 0);
+  const first = used < 0 ? d.trend.points.findIndex((p) => p.counted > 0) : used;
   const points = first < 0 ? [] : d.trend.points.slice(first);
   const max = Math.max(...points.map((p) => p.totals.costUsd), 0);
   const most = Math.max(...points.map((p) => p.counted), 0);
@@ -256,7 +258,12 @@ function guide(d: UpperDashboard): Markup {
 <div><dt>届いた数</dt><dd>${source}ごとに送られた集計だけで作っています。届いていないものは「–」にし、合計にも入れていません。ページは自動では新しくなりません。</dd></div>
 <div><dt>自動マージ</dt><dd>Issue のうち、Okloom が自動でマージしたものです。まだ途中の Issue も分母に入ります。</dd></div>
 <div><dt>人に回った</dt><dd>1 回でも人の判断に回った Issue です。その後にマージしたものも入ります。</dd></div>
-<div><dt>環境</dt><dd>Okloom を動かした clone の数で、人の数ではありません。1 人が 2 台で動かせば 2 つです。</dd></div>
+${
+  d.layer === "company"
+    ? html`<div><dt>リポジトリ</dt><dd>その月に Okloom の実行があったリポジトリの数です。集計が届いていても、実行がなければ数えません。</dd></div>
+`
+    : NONE
+}<div><dt>環境</dt><dd>Okloom を動かした clone の数で、人の数ではありません。1 人が 2 台で動かせば 2 つです。</dd></div>
 <div><dt>検証の記録</dt><dd>ベースのブランチに入った変更のうち、Okloom の検証の記録があるものです。人が作った変更も分母に入ります。1 つの PR は、コミットがいくつあっても 1 件です。PR を通さない変更はコミットごとに 1 件と数えるので、直接 push するリポジトリでは割合が低く出ます。</dd></div>
 <div><dt>費用</dt><dd>Claude Code が定価から計算した概算で、請求額ではありません。予算は示すだけで、超えても何も止めません。</dd></div>
 </dl></details>`;
