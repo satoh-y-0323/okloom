@@ -76,6 +76,7 @@ test("チームの行から部署へ、部署から会社へ数だけを送り�
   const dry = s.cli("dashboard", "send", "--to", "department", "--dry-run");
   assert.equal(dry.status, 0, dry.detail);
   assert.equal((JSON.parse(dry.stdout) as RepositorySummary).kind, "repository", dry.detail);
+  assert.match(dry.stderr, /数から誰の実行かがわかることがあります/, dry.detail);
   assert.deepEqual(refs(department), []);
 
   // 2 回送っても、同じ集計を置き換えるだけ

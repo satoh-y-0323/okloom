@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { GitHub } from "./github.ts";
-import { GitLab } from "./gitlab.ts";
+import { GitLab, MAX_COMMIT_READS } from "./gitlab.ts";
 
 const work = mkdtempSync(join(tmpdir(), "okloom-commit-pr-"));
 after(() => rmSync(work, { recursive: true, force: true, maxRetries: 5 }));
@@ -57,4 +57,33 @@ test("GitLab：一覧で引けるコミットは 1 件ずつ読まず、残り�
   const calls = readFileSync(`${state}.calls.jsonl`, "utf8");
   assert.doesNotMatch(calls, new RegExp(`commits/${sha(1)}`));
   assert.match(calls, new RegExp(`commits/${sha(2)}/merge_requests`));
+});
+
+test("GitLab：コミットごとに読むのは上限の回数までで、それより古いコミットは結果に入れない", () => {
+  const state = join(work, "glab-many.json");
+  // 新しい順。最後（いちばん古い）は一覧で引けるので、上限に関係なく入る
+  const commits = Array.from({ length: MAX_COMMIT_READS + 3 }, (_, i) => sha(i + 1));
+  const oldest = commits.at(-1) ?? "";
+  writeFileSync(
+    state,
+    JSON.stringify({
+      issues: [],
+      mergeRequests: [
+        { iid: 3, state: "merged", target_branch: "main", labels: [], squash_commit_sha: oldest },
+      ],
+    }),
+  );
+  const env = { ...process.env, OKLOOM_GLAB: fake("fake-glab.ts"), OKLOOM_FAKE_GLAB_STATE: state };
+  const gitlab = new GitLab({ cwd: work, env, host: "gitlab.example.test", project: "group/app" });
+  const found = gitlab.pullRequestsOfCommits("main", commits);
+  assert.deepEqual(
+    commits.filter((commit) => !found.has(commit)),
+    [sha(MAX_COMMIT_READS + 1), sha(MAX_COMMIT_READS + 2)],
+  );
+  assert.equal(found.get(oldest), 3);
+  const calls = readFileSync(`${state}.calls.jsonl`, "utf8").split("\n").filter(Boolean);
+  const perCommit = calls.filter((call) => call.includes("repository/commits/"));
+  assert.equal(perCommit.length, MAX_COMMIT_READS);
+  // 残りは MR の一覧の読み取りだけ
+  assert.ok(calls.length - perCommit.length <= 10, String(calls.length));
 });

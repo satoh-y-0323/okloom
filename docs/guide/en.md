@@ -875,9 +875,11 @@ okloom dashboard --layer company --from https://github.com/acme/okloom-company.g
 
 `monthlyBudgetUsd` is the monthly budget. It is only shown on the page, and going over it stops nothing. `expected` lists what should arrive: `<host>/<path>` of repositories for the department, names of departments for the company. With it, the page shows what has not arrived. The company repository can have the same file.
 
+**Numbers of repositories with few people are sent to the department as they are.** No names are sent, but if only one person runs Okloom there, the numbers are that person's. With two people, each can subtract their own part from the total and learn the other's. Tell the people who run it before you start sending. Do not use the numbers to evaluate people.
+
 - One month (UTC) is counted. Choose an earlier one with, for example, `--month 2026-11`
 - What has not arrived is shown as "–", not 0, and totals say how many of the expected sources they cover
-- The share of verification records becomes "cannot be counted" when the clone has only part of the history. `git fetch --unshallow` fixes it
+- The share of verification records becomes "cannot be counted" when the clone has only part of the history. `git fetch --unshallow` fixes it. On GitLab, older weeks and months can also become "cannot be counted" when many merges are fast-forward
 - A change pushed without a PR counts as one per commit, so the share of verification records looks low in repositories where people push directly
 - Nothing is sent where GitHub or GitLab cannot confirm that the destination is private. Add `--confirm-private` once a person has confirmed it
 - When `url.*` in your git config changes where git goes, a person checks it and adds `--approve`

@@ -5,7 +5,7 @@ import { cleanCommand } from "./clean.ts";
 import { compareCommand } from "./compare.ts";
 import { dashboardCommand } from "./dashboard.ts";
 import { dashboardSendCommand } from "./dashboard-send.ts";
-import { upperPageCommand, upperSendCommand } from "./dashboard-upper.ts";
+import { upperPageCommand } from "./dashboard-upper.ts";
 import { evalCommand } from "./eval.ts";
 import { failuresCommand } from "./failures.ts";
 import { impossibleCommand } from "./impossible.ts";
@@ -23,6 +23,7 @@ import { rulesEntry } from "./rules.ts";
 import { retryCommand, runCommand } from "./run.ts";
 import { securityEntry } from "./security.ts";
 import { resumeCommand, stopCommand } from "./stop.ts";
+import { upperSendCommand } from "./summary-send.ts";
 import { techEntry } from "./tech-run.ts";
 import {
   cacheDirFor,

@@ -1,6 +1,6 @@
 /**
  * 組織のダッシュボードの集計（summary.ts）を、1 つ上の層の非公開のリポジトリに送る・読む処理（docs/decisions.md「#349」の
- * 3/3）。`okloom dashboard send --to department`・`--to company` と、部署と会社のページ（dashboard-upper.ts）が使う。
+ * 3/3）。`okloom dashboard send --to department`・`--to company` の本体で、部署と会社のページ（dashboard-upper.ts）が使う。
  *
  * - 送るのは、集計する人か定時の処理がコマンドで動かしたときだけ。`okloom run` の終わりには送らない（送るには上の層の
  *   リポジトリの書き込みの権限が要り、書ける人は読めるので、自動にすると全員に渡すことになる）
@@ -14,11 +14,16 @@
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import type { Output } from "./cli.ts";
 import { type DashboardDestination, dashboardRepositoryProblem } from "./config.ts";
 import {
   fetchNamespaces,
+  insideAgent,
+  messageOf,
   REMOTE,
+  readProjectSettings,
   readSentRows,
   refsIn,
   replaceFile,
@@ -31,15 +36,17 @@ import {
 } from "./dashboard-send.ts";
 import { type Forge, ForgeError, type PullRequestTimeline } from "./forge.ts";
 import { readBaseCommits } from "./metrics.ts";
-import { parseRemoteUrl } from "./open-forge.ts";
+import { openForge, parseRemoteUrl } from "./open-forge.ts";
 import { runsDirOf } from "./records.ts";
 import {
   type BaseChange,
   departmentNameProblem,
   keepOlder,
+  RECOUNT_WEEKS,
   type RepositorySummary,
   recountSince,
   type Summary,
+  summarizeDepartment,
   summarizeRepository,
   summaryProblem,
 } from "./summary.ts";
@@ -114,7 +121,14 @@ function readBaseChanges(
       branch,
       commits.map(({ sha }) => sha),
     );
-    return commits.map((commit) => ({ ...commit, pullRequest: found.get(commit.sha) ?? null }));
+    const unread = commits.filter(({ sha }) => !found.has(sha)).length;
+    if (unread > 0) {
+      warn(
+        `古い順に ${unread} 件のコミットの PR（その週と月の、検証の記録のある割合は「数えられない」になります）`,
+        "1 件ずつ読む回数の上限に達しました",
+      );
+    }
+    return commits.map((commit) => ({ ...commit, pullRequest: found.get(commit.sha) }));
   } catch (error) {
     if (!(error instanceof ForgeError)) throw error;
     warn(what, error.message);
@@ -436,5 +450,169 @@ export async function withWorkDir<T>(cwd: string, use: (dir: string) => Promise<
     return await use(dir);
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  }
+}
+
+// ---- コマンド ----
+
+/** 人数に関係なく送る（2026-12-23、satoh-y-0323 が決めた）ので、送る前と見るときに知らせる */
+export const SMALL_TEAM_NOTE =
+  "動かす人が少ないリポジトリでは、名前がなくても、数から誰の実行かがわかることがあります。";
+
+export const UPPER_SEND_HELP = `使い方: okloom dashboard send --to department [オプション]
+       okloom dashboard send --to company --from <部署の URL> --repository <会社の URL> [オプション]
+
+集計（数だけ）を、組織のダッシュボードの 1 つ上の層の非公開のリポジトリに送る（docs/decisions.md「#349」）。集計する人か
+定時の処理が動かす。okloom run の終わりには送らない。何人が何回動かしても、同じ集計を置き換えるだけで二重に数えない。
+
+--to department  プロジェクトの clone で動かす。チームのリポジトリに集まった行・PR の経過・ベースの履歴から、この
+                 リポジトリの週と月の数を作り、設定（.okloom/config.json）の dashboard.department.repository に送る。
+                 直近 ${RECOUNT_WEEKS} 週とそれにかかる月を計算し直し、それより前は送り先の数を残す
+--to company     部署のリポジトリに届いた集計を月ごとに足して送る。リポジトリの名前・失敗の原因・採点は入れない。
+                 部署の名前は、部署のリポジトリの既定のブランチの ${PLAN_FILE} の name から読む
+
+ログイン名・起動した人の数・Issue と PR の番号・題名・URL・理由の文は、どちらにも送らない。
+公開（public）と internal のリポジトリには送らない。
+${SMALL_TEAM_NOTE}
+
+終了コード: 0 = 送った、1 = 送れなかった
+
+オプション:
+  --dry-run           送らずに、送り先と送る JSON をすべて表示する
+  --from <URL>        読む部署のリポジトリ（--to company）
+  --repository <URL>  送る会社のリポジトリ（--to company）
+  --approve           git の url.* で変わった読む先と push 先でよいと、人が確かめた（この 1 回だけ）
+  --confirm-private   非公開かを Okloom が確かめられない送り先を、人が非公開だと確かめた（この 1 回だけ）
+  --root <dir>        プロジェクトの場所（--to department。既定: いまのディレクトリ）
+  --base <branch>     設定と変更の数を読むベースのブランチ（--to department。既定: origin の既定のブランチ）
+  -h, --help          この説明を表示する
+`;
+
+/** `okloom dashboard send --to <層>` の入口。終了コードを返す */
+export async function upperSendCommand(
+  args: readonly string[],
+  output: Output,
+  cwd: string = process.cwd(),
+  now: Date = new Date(),
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<number> {
+  const fail = (message: string): number => {
+    output.stderr(`okloom dashboard send: ${message}\n`);
+    return 1;
+  };
+  const warn: Warn = (what, reason) =>
+    output.stderr(`okloom dashboard send: ${what}を読めません: ${reason}\n`);
+  try {
+    const { values } = parseArgs({
+      args: [...args],
+      options: {
+        to: { type: "string" },
+        from: { type: "string" },
+        repository: { type: "string" },
+        "dry-run": { type: "boolean" },
+        approve: { type: "boolean" },
+        "confirm-private": { type: "boolean" },
+        root: { type: "string" },
+        base: { type: "string" },
+        help: { type: "boolean", short: "h" },
+      },
+      strict: true,
+      allowPositionals: false,
+    });
+    if (values.help === true) {
+      output.stdout(UPPER_SEND_HELP);
+      return 0;
+    }
+    const { to, from, repository } = values;
+    if (to !== "department" && to !== "company") {
+      return fail("--to は department か company にしてください");
+    }
+    if (insideAgent(env)) return fail("作業役と評価役の中では動かせません");
+    const options = {
+      env,
+      approve: values.approve === true,
+      confirmPrivate: values["confirm-private"] === true,
+      dryRun: values["dry-run"] === true,
+    };
+    const root = resolve(cwd, values.root ?? ".");
+    return await withWorkDir(root, async (workDir) => {
+      let summary: Summary;
+      let source: string;
+      let destination: Parameters<typeof sendSummary>[0]["destination"];
+      if (to === "department") {
+        if (from !== undefined || repository !== undefined) {
+          return fail(
+            "--from と --repository は --to company で使います。部署の送り先は設定に書いてください",
+          );
+        }
+        const project = readProjectSettings(root, values.base, env);
+        if (project.settings?.department == null) {
+          return fail("部署の送り先（設定の dashboard.department.repository）がありません");
+        }
+        destination = project.settings.department;
+        summary = await collectRepositorySummary(
+          {
+            ...project,
+            env,
+            forge: openForge({ cwd: root, repo: undefined, env }),
+            base: values.base,
+            now,
+          },
+          warn,
+        );
+        source = summary.repository;
+      } else {
+        if (from === undefined || repository === undefined) {
+          return fail(
+            "--to company には、--from <部署の URL> と --repository <会社の URL> が要ります",
+          );
+        }
+        source = sourceOf(from);
+        if (source.toLowerCase() === sourceOf(repository).toLowerCase()) {
+          return fail("--from と --repository が同じリポジトリです");
+        }
+        destination = { repository, forge: null, confirmedPrivate: null };
+        const { summaries, plan, unreadable } = await readSummaries(
+          {
+            repository: from,
+            kind: "repository",
+            workDir,
+            env,
+            redirected: options.approve ? "allow" : "refuse",
+          },
+          warn,
+        );
+        if (plan.name === null) {
+          return fail(
+            `部署の名前がありません。部署のリポジトリの既定のブランチの ${PLAN_FILE} に { "name": "部署の名前" } を書いてください`,
+          );
+        }
+        if (summaries.length === 0) {
+          return fail(
+            `部署のリポジトリに、読める集計がありません（読めない集計 ${unreadable} 件）`,
+          );
+        }
+        // 一部を除いた合計で、会社にある正しい数を置き換えない
+        if (unreadable > 0) {
+          return fail(
+            `読めない集計が ${unreadable} 件あるので、足りない合計を送らないように止めました。Okloom を新しくするか、壊れた集計を直してください`,
+          );
+        }
+        summary = summarizeDepartment(plan.name, summaries as RepositorySummary[], now);
+      }
+      const sent = await sendSummary({ destination, source, summary, workDir, ...options });
+      const where = `${sent.repository}（${sent.visibility}）の ${sent.ref}`;
+      if (options.dryRun) {
+        output.stdout(encodeSummary(summary));
+        output.stderr(
+          `送り先: ${where}\n上の JSON が、送る集計のすべてです。まだ送っていません\n${SMALL_TEAM_NOTE}\n`,
+        );
+      } else {
+        output.stdout(`送りました: ${where}\n`);
+      }
+      return 0;
+    });
+  } catch (error) {
+    return fail(messageOf(error));
   }
 }

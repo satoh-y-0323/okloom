@@ -177,11 +177,11 @@ export const recountSince = (now: Date): Date =>
 
 // ---- 数える ----
 
-/** ベースの本流（first-parent）のコミット 1 つと、それを入れた PR の番号（PR を通さなければ null） */
+/** ベースの本流（first-parent）のコミット 1 つと、それを入れた PR の番号（PR を通さなければ null、読んでいなければ undefined） */
 export type BaseChange = {
   readonly sha: string;
   readonly at: string;
-  readonly pullRequest: number | null;
+  readonly pullRequest: number | null | undefined;
 };
 
 export type RepositoryInput = {
@@ -314,7 +314,13 @@ function countBuckets(
 
   // 1 つの PR のコミットは、まとめて 1 件にする（リベースと早送りのマージ）
   const changes = new Map<string, BaseChange>();
+  /** PR を読んでいないコミットのある週と月。一部だけを数えて、割合に見せない */
+  const uncounted = new Set<string>();
   for (const change of input.baseChanges ?? []) {
+    if (change.pullRequest === undefined) {
+      uncounted.add(bucketStart(Date.parse(change.at), unit));
+      continue;
+    }
     const key = change.pullRequest === null ? change.sha : `#${change.pullRequest}`;
     const known = changes.get(key);
     if (known === undefined || Date.parse(change.at) > Date.parse(known.at)) {
@@ -323,13 +329,18 @@ function countBuckets(
   }
   for (const change of changes.values()) {
     const base = at(change.at)?.totals.base;
-    if (base === undefined) continue;
+    if (base === undefined || uncounted.has(bucketStart(Date.parse(change.at), unit))) continue;
     base.changes += 1;
-    const row = change.pullRequest === null ? undefined : okloomPrs.get(change.pullRequest);
+    const row = change.pullRequest == null ? undefined : okloomPrs.get(change.pullRequest);
     if (row === undefined) continue;
     base.okloom += 1;
     if (row.verified === null) base.unknown += 1;
     else if (row.verified) base.verified += 1;
+  }
+
+  for (const start of uncounted) {
+    const totals = counted.get(start)?.totals;
+    if (totals !== undefined) totals.baseMissing = 1;
   }
 
   return [...counted].map(([start, { totals, clones, causes }]) => ({

@@ -91,6 +91,8 @@ export function isGitLabUsername(name: string): boolean {
 const SCRIPT_EXTENSIONS = /\.(?:[cm]?js|[cm]?ts)$/i;
 const GLAB_TIMEOUT_MS = 120_000;
 const PER_PAGE = 100;
+/** コミットごとに MR を読む回数の上限（1 件 3 秒ほどなので、長くて 5 分） */
+export const MAX_COMMIT_READS = 100;
 /** 開いている Issue を読む上限（GitHub と同じ 200 件） */
 const ISSUE_PAGES = 2;
 /** 開いている MR を読む上限（GitHub と同じ 1000 件） */
@@ -507,7 +509,8 @@ export class GitLab implements Forge, ForgeCi {
 
   /**
    * コミットごとの、branch にマージされた MR の番号。マージのコミット・squash のコミット・head は MR の一覧でまとめて引き、
-   * 残り（早送りで入った途中のコミットなど）だけをコミットごとに読む（本物の gitlab.com で 1 件に 3 秒ほどかかる）
+   * 残り（早送りで入った途中のコミットなど）だけをコミットごとに読む（本物の gitlab.com で 1 件に 3 秒ほどかかる）。
+   * コミットごとに読むのは MAX_COMMIT_READS 回までで、それより古い残りは結果に入れない
    */
   pullRequestsOfCommits(branch: string, commits: readonly string[]): Map<string, number | null> {
     const listed = new Map<string, number>();
@@ -523,13 +526,16 @@ export class GitLab implements Forge, ForgeCi {
         }
       }
     }
+    let reads = 0;
     return new Map(
-      commits.map((commit) => {
+      commits.flatMap((commit) => {
         const known = listed.get(commit);
-        if (known !== undefined) return [commit, known] as const;
+        if (known !== undefined) return [[commit, known] as const];
         if (!/^[0-9a-f]{40,64}$/.test(commit)) {
           throw new GitLabError("コミットの ID の形が違います");
         }
+        if (reads >= MAX_COMMIT_READS) return [];
+        reads += 1;
         const { items } = this.#pages(
           `${this.#projectApi()}/repository/commits/${commit}/merge_requests`,
           1,
@@ -541,7 +547,7 @@ export class GitLab implements Forge, ForgeCi {
             mr.target_branch === branch &&
             Number.isInteger(mr.iid),
         ) as { readonly iid: number } | undefined;
-        return [commit, merged?.iid ?? null] as const;
+        return [[commit, merged?.iid ?? null] as const];
       }),
     );
   }

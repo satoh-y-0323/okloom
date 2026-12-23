@@ -18,6 +18,7 @@ import {
 import { LAYER_LABELS, type SourceRow, type UpperDashboard } from "./dashboard-upper.ts";
 import { ISSUE_OUTCOMES } from "./metrics.ts";
 import { DECISION_BANDS, nextStart, type Totals } from "./summary.ts";
+import { SMALL_TEAM_NOTE } from "./summary-send.ts";
 
 const TOP_CAUSES = 8;
 const TOP_EVALS = 6;
@@ -130,6 +131,8 @@ function sourcesCard(d: UpperDashboard): Markup {
         ];
   };
   return html`<section class="card"><header><h2>${source}ごとの数</h2></header>${
+    department ? html`<p class="sub">${SMALL_TEAM_NOTE}人の評価には使わないでください。</p>` : NONE
+  }${
     d.sources.length === 0
       ? html`<p class="empty">まだ何も届いていません。</p>`
       : table(`${source}ごとの数`, columns, d.sources.map(row))

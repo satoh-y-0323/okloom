@@ -175,6 +175,20 @@ test("ベースに入った変更は、リベースで何コミットになっ�
     assert.deepEqual(total(list).base, { changes: 4, okloom: 2, verified: 1, unknown: 1 });
     assert.equal(total(list).baseMissing, 0);
   }
+  // PR を読んでいない古いコミットのある週だけを、数えられないものにする
+  const partly = summarize({
+    clones,
+    baseChanges: [
+      { sha: "a", at: "2026-12-22T00:00:00Z", pullRequest: null },
+      { sha: "b", at: "2026-12-01T00:00:00Z", pullRequest: null },
+      { sha: "c", at: "2026-12-01T00:00:00Z", pullRequest: undefined },
+    ],
+  });
+  const [older, newer] = ["2026-11-30", "2026-12-21"].map(
+    (start) => bucket(partly.weeks, start).totals,
+  );
+  assert.deepEqual([older?.base.changes, older?.baseMissing], [0, 1]);
+  assert.deepEqual([newer?.base.changes, newer?.baseMissing], [1, 0]);
   // 数えられなければ、0 件とは見分けられる
   const missing = summarize({ clones, baseChanges: null });
   assert.equal(bucket(missing.weeks, "2026-11-30").totals.baseMissing, 1);

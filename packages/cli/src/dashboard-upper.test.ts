@@ -78,6 +78,7 @@ test("届いていないリポジトリは 0 にせず、合計にも入れな�
   const page = formatUpperPage(d);
   assert.match(page, /リポジトリ 3 件中 1 件の分/);
   assert.match(page, /まだ一度も届いていません/);
+  assert.match(page, /数から誰の実行かがわかることがあります.*人の評価には使わないで/);
   assert.match(page, /この月の分はまだ届いていません/);
   assert.match(page, /月の予算を超えています/);
   assert.match(page, /75%<small>4 件中 3 件/);
