@@ -1219,6 +1219,10 @@ export function discoverCommands(
   );
 }
 
+/** E2E が見つからないときに、最初の E2E の作り方を示す案内（1 文。docs/decisions.md「#432」） */
+export const FIRST_E2E_HINT =
+  "E2E がまだないなら、okloom init --first-e2e で最初の E2E を作る計画を示す（--run で作って PR にする）";
+
 /**
  * 人が stack.json にコマンドを書くときの案内（1 文）。stage を渡すと、その段の書き方のひな形にする。command は、証拠の場所を
  * 足す E2E のコマンド

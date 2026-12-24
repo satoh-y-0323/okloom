@@ -316,7 +316,8 @@ export function scaffoldWorkerSection(target: ScaffoldTarget, now: Date): string
   ].join("\n");
 }
 
-const IMAGE = /\.(png|jpe?g|webp|gif)$/i;
+/** スクリーンショットの画像のファイルの名前 */
+export const IMAGE = /\.(png|jpe?g|webp|gif)$/i;
 
 /** 名前を比べる形（大文字小文字と、Python の区切りの `_`・`.`・`-` を同じにする） */
 function normalizeName(name: string): string {
@@ -477,7 +478,8 @@ export type VerifyResult = {
   readonly evidence: readonly string[];
 };
 
-function filesUnder(projectAbs: string, entry: string): string[] {
+/** ディレクトリの下のファイル（プロジェクトからの相対パス） */
+export function filesUnder(projectAbs: string, entry: string): string[] {
   const abs = join(projectAbs, entry);
   if (!existsSync(abs)) return [];
   if (!statSync(abs).isDirectory()) return [entry];

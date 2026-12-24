@@ -753,6 +753,16 @@ test("証拠の置き場所の途中が worktree の外へのリンクなら、�
   outside.assertKept();
 });
 
+test("証拠の置き場所そのものがリンクなら、リンクだけを外して証拠を集め直す", async () => {
+  const outside = makeOutside(join(workDir, "evidence-itself-outside"), { "keep.txt": "外\n" });
+  const { repo, base } = worked("evidence-itself", "ok");
+  rmSync(join(repo, "app", "evidence"), { recursive: true, force: true });
+  symlinkSync(outside.dir, join(repo, "app", "evidence"), "junction");
+  const result = await gate(repo, base);
+  assert.equal(result.ok, true, result.failure?.reason);
+  outside.assertKept();
+});
+
 test("証拠の置き場所の外に残ったファイルは、これまでどおり未コミットで不合格", async () => {
   const { repo, base } = worked("evidence-dirty", "ok");
   write(repo, { "app/.gitignore": "late.txt\n" });

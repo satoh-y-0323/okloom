@@ -40,7 +40,7 @@ function write(root: string, files: Record<string, string>): void {
   }
 }
 
-function setup(name: string) {
+function setup(name: string, evidence = "out/results") {
   const root = join(workDir, name);
   const repo = join(root, "repo");
   const home = join(root, "home");
@@ -48,7 +48,7 @@ function setup(name: string) {
     version: 1,
     setup: [],
     check: { commands: ["node check.mjs"] },
-    e2e: { commands: ["node e2e.mjs"], evidence: ["out/results"] },
+    e2e: { commands: ["node e2e.mjs"], evidence: [evidence] },
     protectedPaths: [],
     issueLabels: ["okloom"],
   };
@@ -164,4 +164,21 @@ test("証拠の置き場所の途中が worktree の外へのリンクなら、�
   assert.ok(!existsSync(worktree));
   outside.assertKept();
   assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "a\n");
+});
+
+test("証拠の置き場所そのものがリンクなら、リンクだけを外して worktree を片付ける", async () => {
+  const s = setup("evidence-itself", "out/");
+  const worktree = s.add("wt", "-b", "okloom/issue-3-x");
+  const outside = makeOutside(join(s.root, "outside"), { "keep.txt": "外\n" });
+  symlinkSync(outside.dir, join(worktree, "out"), "junction");
+  const run = {
+    worktree,
+    branch: "okloom/issue-3-x",
+    projectDir: ".",
+    base: { commit: git(["rev-parse", "HEAD"], s.repo) },
+  } as unknown as RunRecord;
+  const result = await cleanRun(s.repo, run, { branches: false, force: false, dryRun: false });
+  assert.deepEqual(result.failed, []);
+  assert.ok(!existsSync(worktree));
+  outside.assertKept();
 });

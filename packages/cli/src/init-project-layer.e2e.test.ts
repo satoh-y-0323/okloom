@@ -521,7 +521,7 @@ test("確定と報告の前は断り、一緒に使えないオプションも�
   succeeds(["--confirm"]);
   refused(["--project-layer"], /--commands --run/);
   refused(["--project-layer", "--commands"], /一緒に使えません/);
-  refused(["--base", "main"], /--project-layer か --scaffold と一緒に/);
+  refused(["--base", "main"], /--project-layer・--scaffold・--first-e2e のどれかと一緒に/);
 });
 
 test("origin/HEAD がなくても、origin の既定のブランチを見つけて、見つけた方法を示す（#194）", () => {

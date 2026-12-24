@@ -305,6 +305,11 @@ test("assessProject：足りないものを準備完了の条件に照らして�
       "config-invalid",
     ],
   );
+  assert.match(
+    none.gaps.find((g) => g.kind === "e2e-missing")?.message ?? "",
+    /okloom init --first-e2e/,
+    "作り方を案内する（#432）",
+  );
   const failing = assessProject(
     nodeProject,
     found,

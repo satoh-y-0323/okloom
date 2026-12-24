@@ -1013,6 +1013,16 @@ test("設定を読めないときは、モードに関係なく、常に保護�
   assert.equal(records(repo, "run-off-noconfig")[0]?.decision, "deny");
 });
 
+test("E2E のコマンドがまだない設定でも、書いてある守りを効かせる（#432）", () => {
+  for (const e2e of [undefined, { commands: [], evidence: [] }]) {
+    const repo = makeRepo(".", { e2e, protectedPaths: ["guarded/"] });
+    const write = (path: string) =>
+      denied(decide(repo, "Write", { file_path: join(repo.project, path) }));
+    assert.match(write("guarded/a.txt") ?? "", /guarded\//);
+    assert.equal(write("src/a.txt"), undefined);
+  }
+});
+
 // ---------------------------------------------------------------------------------------------
 // E2E のテストの置き場所（e2e.tests。decisions.md「M4 #88」）
 

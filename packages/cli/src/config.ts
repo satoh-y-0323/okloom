@@ -463,6 +463,13 @@ export const POC_ENV = "OKLOOM_POC";
  */
 export const SCAFFOLD_ENV = "OKLOOM_SCAFFOLD";
 
+/**
+ * 作業役が既存のアプリの最初の E2E（`okloom init --first-e2e --run`。packages/cli/src/init-first-e2e.ts。decisions.md「#432」）を
+ * 作っていることを hook に知らせる環境変数（値は "1"）。Stop hook は未コミットの確かめだけをし（check はゲートが動かす。
+ * ベースで落ちる check を外していることがある）、hook の記録は okloom/first-e2e/<実行 ID>/ に書く
+ */
+export const FIRST_E2E_ENV = "OKLOOM_FIRST_E2E";
+
 /** ステージングの認証情報の、ランナーの環境での別名の頭。これで始まる環境変数は段のコマンドのほかに渡さない */
 export const STAGING_CREDENTIAL_PREFIX = "OKLOOM_STAGING_";
 
@@ -2294,7 +2301,29 @@ export type ReadConfigOptions = {
   readonly ref: string;
   /** リポジトリのルートから見たプロジェクトのディレクトリ。ルートなら `.`。 */
   readonly projectDir: string;
+  /** E2E のコマンドがまだない設定も読む（withMissingE2e）。省略時は不正な設定とする */
+  readonly allowMissingE2e?: boolean;
 };
+
+/** allowMissingE2e で読んだ設定で、まだない E2E のコマンドの代わりに入る値。動かさない */
+export const MISSING_E2E_COMMAND = "okloom-missing-e2e";
+
+/**
+ * E2E のコマンドがまだない設定（`e2e` がないか、`commands` が空）なら、仮の値を入れて、ほかの設定（守り・サンドボックス・
+ * 時間の上限など）を読めるようにする。最初の E2E を作る `okloom init --first-e2e` と、その作業役と評価役の PreToolUse hook が
+ * 使う（docs/decisions.md「#432」）。`okloom run` では、いままでどおり不正な設定とする
+ */
+function withMissingE2e(raw: unknown): unknown {
+  if (!isRecord(raw)) return raw;
+  const e2e = raw.e2e ?? {};
+  if (!isRecord(e2e) || e2e.platforms !== undefined) return raw;
+  if (e2e.commands !== undefined && !(Array.isArray(e2e.commands) && e2e.commands.length === 0))
+    return raw;
+  return {
+    ...raw,
+    e2e: { ...e2e, commands: [MISSING_E2E_COMMAND], evidence: ["okloom-missing-e2e/"] },
+  };
+}
 
 /**
  * 設定を、作業中のファイルではなく git のリビジョン（ベースブランチ）から読む。
@@ -2352,7 +2381,7 @@ export function readResolvedConfigAtRef(options: ReadConfigOptions): ResolvedCon
       .filter((path): path is string => path?.startsWith(`${dir}/`) === true)
       .map((path) => path.slice(dir.length + 1));
   };
-  return resolveConfigText(text, source, readAtRef, listAtRef);
+  return resolveConfigText(text, source, readAtRef, listAtRef, options.allowMissingE2e);
 }
 
 /**
@@ -2362,6 +2391,7 @@ export function readResolvedConfigAtRef(options: ReadConfigOptions): ResolvedCon
 export function readResolvedConfigFromFiles(options: {
   readonly repoDir: string;
   readonly projectDir: string;
+  readonly allowMissingE2e?: boolean;
 }): ResolvedConfig {
   const path = configPathInRepo(options.projectDir);
   const read = (file: string): string | null => {
@@ -2373,7 +2403,13 @@ export function readResolvedConfigFromFiles(options: {
   };
   const text = read(path);
   if (text === null) throw new ConfigError(path, ["設定ファイルがありません"]);
-  return resolveConfigText(text, path, read, (dir) => listSubdirs(resolve(options.repoDir, dir)));
+  return resolveConfigText(
+    text,
+    path,
+    read,
+    (dir) => listSubdirs(resolve(options.repoDir, dir)),
+    options.allowMissingE2e,
+  );
 }
 
 /** ディレクトリのすぐ下のディレクトリの名前（なければ空） */
@@ -2884,10 +2920,12 @@ export function resolveConfigText(
   source: string,
   readRepoFile: RepoFileReader,
   listRepoDir: RepoDirLister,
+  allowMissingE2e = false,
 ): ResolvedConfig {
   const raw = parseJson(text, source);
   if (!isRecord(raw) || raw.packs === undefined) {
-    return { config: parseConfig(text, source), packs: [], origins: [], warnings: [] };
+    const own = allowMissingE2e ? JSON.stringify(withMissingE2e(raw)) : text;
+    return { config: parseConfig(own, source), packs: [], origins: [], warnings: [] };
   }
   const problems: string[] = [];
   const warnings: string[] = [];
@@ -2913,7 +2951,7 @@ export function resolveConfigText(
     packs.map((pack) => ({ name: pack.name, settings: pack.settings })),
     raw,
   );
-  const result = validateConfig(merged.value);
+  const result = validateConfig(allowMissingE2e ? withMissingE2e(merged.value) : merged.value);
   if (!result.ok) throw new ConfigError(source, result.problems);
   problems.push(...packE2eTestProblems(result.config, packs));
   if (problems.length > 0) throw new ConfigError(source, problems);
@@ -3720,6 +3758,7 @@ export const RUNNER_ENV_NAMES: readonly string[] = [
   "OKLOOM_SECURITY_ID",
   POC_ENV,
   SCAFFOLD_ENV,
+  FIRST_E2E_ENV,
   WORKER_DEADLINE_ENV,
   BASELINE_REPORT_ENV,
   "CLAUDE_PROJECT_DIR",

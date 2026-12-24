@@ -152,6 +152,11 @@ export const ATTEMPT_OUTCOMES = [
    * （#347 で足した値。版は上げない）
    */
   "test_quality_failed",
+  /**
+   * ①② に合格したが、最初の E2E（`okloom init --first-e2e`）をランナーが確かめて、安定して通らない・アプリを壊しても
+   * 落ちないなどが分かった。作業役にやり直させる（#432 で足した値。版は上げない）
+   */
+  "first_e2e_failed",
 ] as const;
 export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
 
@@ -605,6 +610,11 @@ export type RunRecord = {
    */
   readonly scaffold?: ScaffoldRunRef | null;
   /**
+   * 既存のアプリの最初の E2E（`okloom init --first-e2e --run`。init-first-e2e.ts。#432 で足した項目）なら、最後の確かめの
+   * 結果のファイル（まだなければ null）。記録は okloom/first-e2e/<実行 ID>/ に置く。ほかの実行は null か省略
+   */
+  readonly firstE2e?: FirstE2eRunRef | null;
+  /**
    * 緊急停止で止まったとき（stop.ts。M7 #227 で足した項目）の、止まった区切り・見つけた時刻・合図（止めた人・時刻・
    * 理由）。status が stopped か、自動マージを止めた pr_created の実行だけが持つ。それ以外とこの項目を足す前の
    * 記録は null（読むときは、無ければ null とみなす）
@@ -741,6 +751,12 @@ export type IncidentRecord = {
    * 実行と、記録の前の run.json では null
    */
   readonly fields?: IncidentFields | null;
+};
+
+/** 既存のアプリの最初の E2E の印（#432） */
+export type FirstE2eRunRef = {
+  /** 最後の確かめの結果（実行記録の置き場所からのパス）。確かめる前は null */
+  readonly result: string | null;
 };
 
 /** 新規アプリの骨組みの印（#346） */
@@ -1902,7 +1918,8 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
           `${p}.issue`,
           (r.eval === undefined || r.eval === null) &&
             (r.security === undefined || r.security === null) &&
-            (r.scaffold === undefined || r.scaffold === null)
+            (r.scaffold === undefined || r.scaffold === null) &&
+            (r.firstE2e === undefined || r.firstE2e === null)
             ? 1
             : 0,
         ),
@@ -1986,6 +2003,18 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         : {
             scaffold: {
               adr: nullableStringAt(objectAt(r.scaffold, `${p}.scaffold`), "adr", `${p}.scaffold`),
+            },
+          }),
+      // 無ければ省く（最初の E2E の記録だけが持つ）
+      ...(r.firstE2e === undefined || r.firstE2e === null
+        ? {}
+        : {
+            firstE2e: {
+              result: nullableStringAt(
+                objectAt(r.firstE2e, `${p}.firstE2e`),
+                "result",
+                `${p}.firstE2e`,
+              ),
             },
           }),
       stop: r.stop === undefined || r.stop === null ? null : stopOf(r.stop, `${p}.stop`),

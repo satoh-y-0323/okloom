@@ -72,6 +72,7 @@ const OUTCOME_LABELS: Readonly<Record<AttemptOutcome, string>> = {
   perf_failed: "不合格（性能の比較）",
   staging_failed: "不合格（ステージング）",
   test_quality_failed: "不合格（テストの品質）",
+  first_e2e_failed: "不合格（最初の E2E の確かめ）",
 };
 
 /**

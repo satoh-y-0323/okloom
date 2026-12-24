@@ -117,13 +117,17 @@ export type ScaffoldCli = {
   readonly run: (cwd: string, ...args: string[]) => CliRun;
 };
 
-export function scaffoldFixture(prefix: string): ScaffoldFixture {
+/** projectsDir（リポジトリと worktree の置き場所）は、サンドボックスを使う E2E だけが渡す（e2e-projects-dir.ts） */
+export function scaffoldFixture(prefix: string, projectsDir?: string): ScaffoldFixture {
   const workDir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
-  after(() => rmSync(workDir, { recursive: true, force: true }));
+  const projects = projectsDir ?? workDir;
+  after(() => {
+    for (const dir of new Set([workDir, projects])) rmSync(dir, { recursive: true, force: true });
+  });
   const { NODE_TEST_CONTEXT: _, ...rest } = process.env;
   const baseEnv = {
     ...rest,
-    OKLOOM_HOME: join(workDir, "home"),
+    OKLOOM_HOME: join(projects, "home"),
     // 骨組みは依存を持たないので、npm ci・npm audit・npm の更新の確かめにネットワークを使わせない
     npm_config_offline: "true",
     npm_config_audit: "false",
@@ -132,9 +136,9 @@ export function scaffoldFixture(prefix: string): ScaffoldFixture {
   };
 
   const repo = (name: string, files: Readonly<Record<string, string>>): ScaffoldRepo => {
-    const seed = join(workDir, `${name}-seed`);
-    const remote = join(workDir, `${name}-remote.git`);
-    const user = join(workDir, `${name}-user`);
+    const seed = join(projects, `${name}-seed`);
+    const remote = join(projects, `${name}-remote.git`);
+    const user = join(projects, `${name}-user`);
     mkdirSync(seed, { recursive: true });
     git(["init", "--quiet", "--initial-branch=main"], seed);
     identity(seed);

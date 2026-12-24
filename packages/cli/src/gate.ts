@@ -616,6 +616,8 @@ export type ExecuteOptions = {
   readonly baselineReport?: string;
   /** コマンドを包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。省略時は包まない */
   readonly sandbox?: CommandWrapper | null;
+  /** 起動した直後に、起動したシェルの PID を渡して呼ぶ（残ったプロセスを見つける見張り役に入れる。decisions.md「#432」） */
+  readonly onSpawn?: (pid: number) => void;
 };
 
 /**
@@ -684,6 +686,7 @@ function spawnCommand(
       detached: process.platform !== "win32",
       windowsHide: true,
     });
+    if (child.pid !== undefined) options.onSpawn?.(child.pid);
     const append = (text: string): void => {
       if (text === "") return;
       if (log === null) full += text;
@@ -794,7 +797,8 @@ function removeEvidence(
     };
   }
   for (const path of config.e2e.evidence) {
-    rmSync(join(projectAbs, path), { recursive: true, force: true });
+    // 末尾の / を外し、置き場所がリンクならリンクだけを外す
+    rmSync(resolve(projectAbs, path), { recursive: true, force: true });
   }
   return null;
 }

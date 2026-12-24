@@ -453,6 +453,39 @@ test("新規アプリの骨組み（OKLOOM_SCAFFOLD）では、設定がなく�
   assert.match(output.reason, /\?\? package\.json/);
 });
 
+test("最初の E2E（OKLOOM_FIRST_E2E）では、設定の check を動かさずに未コミットの変更だけを確かめ、記録を okloom/first-e2e/ に書く（#432）", async () => {
+  const repo = mkdtempSync(join(tmpdir(), "okloom-stop-"));
+  tempDirs.push(repo);
+  git(repo, "init", "-q", "-b", "main");
+  mkdirSync(join(repo, ".okloom"));
+  writeFileSync(
+    join(repo, ".okloom", "config.json"),
+    JSON.stringify({
+      version: 1,
+      check: { commands: ["exit 1"] },
+      e2e: { commands: ["exit 1"], evidence: ["out/"] },
+      issueLabels: ["okloom"],
+    }),
+  );
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "base");
+  const base = git(repo, "rev-parse", "HEAD");
+  writeFileSync(join(repo, "e2e.mjs"), "x");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "e2e");
+  // 印がなければ、同じ変更は落ちる check で止まる
+  assert.ok("decision" in (await runStopHook(input(repo), { env: envOf(base) })));
+  const env = envOf(base, { OKLOOM_FIRST_E2E: "1" });
+  assert.deepEqual(await runStopHook(input(repo), { env }), {});
+  const file = join(stateDirOf(repo, "run-1", null, null, null, false, true), "stop-hook.jsonl");
+  assert.match(file.split("\\").join("/"), /okloom\/first-e2e\/run-1\/stop-hook\.jsonl$/);
+  assert.ok(existsSync(file));
+  writeFileSync(join(repo, "left.mjs"), "x");
+  const output = await runStopHook(input(repo), { env });
+  assert.ok("decision" in output);
+  assert.match(output.reason, /\?\? left\.mjs/);
+});
+
 test("新規アプリの PoC で設定がなくても、未コミットの変更だけを確かめる（#344）", async () => {
   const repo = mkdtempSync(join(tmpdir(), "okloom-stop-"));
   tempDirs.push(repo);

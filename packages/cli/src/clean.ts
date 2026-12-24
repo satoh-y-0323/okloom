@@ -176,7 +176,8 @@ function removeLeftoverEvidence(run: RunRecord): void {
     staysInside(run.worktree, dirname(join(run.worktree, run.projectDir, path)));
   if (!config.e2e.evidence.every(inside)) return;
   for (const path of config.e2e.evidence) {
-    rmSync(join(run.worktree, run.projectDir, path), { recursive: true, force: true });
+    // 末尾の / を外し、置き場所がリンクならリンクだけを外す
+    rmSync(resolve(run.worktree, run.projectDir, path), { recursive: true, force: true });
   }
 }
 
