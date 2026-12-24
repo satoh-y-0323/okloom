@@ -374,3 +374,25 @@ test("judgeRunReadiness：プロジェクトから上へ報告を探し、その
     ".okloom/readiness.json に、このプロジェクト（other）の結果がない",
   ]);
 });
+
+test("judgeProject：種類を決めていないコマンドが残っていれば、設定があってもチェックを満たさず、書き方を示す（#409）", () => {
+  const undecided = (required: boolean) => [
+    { command: "foo lint-all", sources: [], suggested: null, blocked: null, required },
+  ];
+  const judge = (required: boolean) => {
+    const target = { ...project(ran), undecided: undecided(required) };
+    return judgeProject(report([target]), target, null, evalSet, COMMIT).check;
+  };
+  const left = judge(true);
+  assert.equal(left.ok, false);
+  assert.match(left.reasons.join("\n"), /foo lint-all/);
+  assert.match(left.reasons.join("\n"), /stack\.json.*commands/);
+  assert.equal(judge(false).ok, true, "示すだけのものは、判定を変えない");
+});
+
+test("judgeProject：知識のない言語で check も E2E も見つからなければ、何を書けばよいかを示す（#409）", () => {
+  const target = { ...project([], false, false), unknownLanguage: true as const };
+  const judged = judgeProject(report([target]), target, null, evalSet, COMMIT);
+  assert.match(judged.check.reasons.join("\n"), /"stage":"check"/);
+  assert.match(judged.e2e.reasons.join("\n"), /"stage":"e2e","evidence"/);
+});

@@ -8,14 +8,19 @@ import { BASELINE_COMMAND, BASELINE_FILE, existsBaseline } from "./baseline.ts";
 import type { Output } from "./cli.ts";
 import {
   type Candidate,
+  commandsJson,
   discoverCommands,
   type ProjectCommands,
   sourceText,
+  type Undecided,
+  unownedCiCommands,
 } from "./command-discovery.ts";
 import { DEFAULT_SANDBOX } from "./config.ts";
 import { evalSetSummary, readEvalSet } from "./eval-set.ts";
+import { DEFAULT_COMMAND_TIMEOUT_MS } from "./gate.ts";
 import { addBaselineCommands } from "./init-baseline.ts";
 import { formatInitFiles } from "./init-format.ts";
+import { hasUnknownLanguage } from "./project-markers.ts";
 import {
   assessProject,
   createTempWorktree,
@@ -68,12 +73,87 @@ function candidateLines(candidate: Candidate, runs: number): string[] {
   return lines;
 }
 
+/** 対象にしないプロジェクトの外し方（取り込んだ外部のソースなど。#409） */
+export const DROP_PROJECT_HINT = `対象にしないプロジェクト（取り込んだ外部のソースなど）は、${STACK_FILE} の projects から消す（消したままにすれば、init をかけ直しても戻らない。戻るのは --force で作り直したときだけ）`;
+
+const STAGE_LABELS = { setup: "setup", check: "check", e2e: "E2E" } as const;
+
+/** 種類を決めていないコマンドと、種類の決め方（#409） */
+function undecidedLines(undecided: readonly Undecided[]): string[] {
+  if (undecided.length === 0) return [];
+  const required = undecided.filter((u) => u.required);
+  const lines = [
+    required.length > 0
+      ? `  種類（setup・check・E2E）を決めていないコマンド（${required.length} 個は、決めるまで準備完了にならない）:`
+      : "  種類（setup・check・E2E）を決めていないコマンド（示すだけで、準備完了の判定には効かない）:",
+  ];
+  for (const u of undecided) {
+    const guess =
+      u.blocked !== null
+        ? `（${u.blocked}）`
+        : u.suggested !== null
+          ? `（${STAGE_LABELS[u.suggested]} の見当）`
+          : "";
+    const optional = required.length > 0 && !u.required ? "（決めなくてもよい）" : "";
+    lines.push(`    - ${u.command}${guess}${optional}`);
+    lines.push(`         根拠: ${sourceText(u.sources)}`);
+  }
+  if (
+    undecided.some((u) => u.required) ||
+    undecided.every((u) => u.sources[0]?.kind === "readme")
+  ) {
+    lines.push(
+      `    決め方: ${STACK_FILE} のこのプロジェクトに次を足し（すでに commands があれば中に足す）、stage を setup・check・e2e・skip（使わない）の`,
+      "    どれかにして、okloom init --commands をかけ直す（--confirm のやり直しは要らない）。stage が空のものは、見当が付かなかったもの",
+      "    （見当は、道具の名前とサブコマンドの語だけで付ける。オプションの意味は道具によって違うので見ない）。",
+      "    そのままでは動かせないものは skip にし、手元で動く形に直したコマンドを別に足す。",
+      ...commandsJson(undecided).map((l) => `      ${l}`),
+    );
+  }
+  return lines;
+}
+
+/** コマンドのない段があるときの、書き足し方（Okloom が道具の知識を持たない言語のプロジェクトだけ。#409） */
+function missingStageLines(project: ProjectCommands): string[] {
+  const missing = (["check", "e2e"] as const).filter(
+    (stage) =>
+      !project.candidates.some((c) => c.stage === stage) &&
+      !project.undecided.some((u) => u.suggested === stage),
+  );
+  if (missing.length === 0) return [];
+  return [
+    `  準備完了までに要るもの: ${missing.map((s) => STAGE_LABELS[s]).join(" と ")} のコマンド。${STACK_FILE} のこのプロジェクトの commands に書く（依存のインストールなどが要れば setup も）:`,
+    ...missing.map((stage) =>
+      stage === "check"
+        ? '      { "command": "<型・lint・テストのコマンド>", "stage": "check" }'
+        : '      { "command": "<E2E のコマンド>", "stage": "e2e", "evidence": ["<結果を書く場所>/"] }',
+    ),
+    ...(missing.includes("e2e")
+      ? ["      evidence は、E2E が作ったファイルから Okloom が見分けられれば書かなくてよい"]
+      : []),
+  ];
+}
+
+/** どのプロジェクトの中でもない場所で動く CI のコマンド（#409） */
+function unownedLines(commands: ReturnType<typeof unownedCiCommands>): string[] {
+  if (commands.length === 0) return [];
+  return [
+    "どのプロジェクトのディレクトリでもない場所で動く CI のコマンド（候補にしていない）:",
+    ...commands.map((c) => `  - ${c.command}（場所 ${c.dir}。${c.file}: ${c.detail}）`),
+    `  Okloom で使うなら、${STACK_FILE} の projects に、その場所のプロジェクトを足す（形: { "path": "${commands[0]?.dir}", "stacks": [], "databases": [], "workspaces": [], "unsupported": [], "commands": [ … ] }）`,
+    "",
+  ];
+}
+
 /** 動かす前に示す計画 */
 export function formatPlan(
   projects: readonly ProjectCommands[],
   location: { commit: string; uncommittedChanges: boolean },
   runs: number,
   timeoutSeconds: number,
+  /** Okloom が道具の知識を持たない言語を含むプロジェクトのパス（#409） */
+  unknown: ReadonlySet<string> = new Set(),
+  unowned: ReturnType<typeof unownedCiCommands> = [],
 ): string {
   const lines = [
     `動かす場所: 一時的な git worktree（OS の一時ディレクトリの下）。コミット ${location.commit.slice(0, 12)} を取り出し、終わったら消す`,
@@ -83,19 +163,29 @@ export function formatPlan(
       : "  手元にコミットしていない変更はない",
     "  依存のキャッシュ（npm・uv など）や E2E のブラウザなど、マシン全体の置き場所には書くことがある",
     `回数: setup は 1 回ずつ、check と E2E は ${runs} 回ずつ（結果が変われば不安定）。時間の上限は 1 回 ${timeoutSeconds} 秒`,
+    `  回数は --runs、時間の上限は --timeout <秒> で変える（init の中だけ。okloom run の検証ゲートは 1 回 ${DEFAULT_COMMAND_TIMEOUT_MS / 1000} 秒で止めるので、超えるコマンドは分けるか外す）`,
     "",
   ];
   for (const project of projects) {
     lines.push(`プロジェクト ${project.path}`);
     if (project.candidates.length === 0) lines.push("  動かすコマンドが見つからない");
     for (const candidate of project.candidates) lines.push(...candidateLines(candidate, runs));
+    if (project.candidates.length > 0) {
+      lines.push(
+        `  候補を外す・種類を変えるときは、${STACK_FILE} のこのプロジェクトの commands に、同じコマンドを { "command": "…", "stage": "skip" } の形で書く（ほかの OS 用の、同じ確かめの重複など）`,
+      );
+    }
     for (const excluded of project.excluded) {
       lines.push(`  使わない: ${excluded.command}（${excluded.reason}）`);
       lines.push(`         根拠: ${sourceText(excluded.sources)}`);
     }
+    lines.push(...undecidedLines(project.undecided));
+    if (unknown.has(project.path)) lines.push(...missingStageLines(project));
     for (const note of project.notes) lines.push(`  メモ: ${note}`);
     lines.push("");
   }
+  lines.push(...unownedLines(unowned));
+  if (projects.length > 1) lines.push(DROP_PROJECT_HINT, "");
   return lines.join("\n");
 }
 
@@ -194,7 +284,17 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
     declared: options.declaredCommands === true,
   });
   const say = options.json ? output.stderr : output.stdout;
-  say(formatPlan(discovered, info, options.runs, options.timeoutSeconds));
+  const unknown = new Set(stack.value.projects.filter(hasUnknownLanguage).map((p) => p.path));
+  say(
+    formatPlan(
+      discovered,
+      info,
+      options.runs,
+      options.timeoutSeconds,
+      unknown,
+      unownedCiCommands(view, stack.value),
+    ),
+  );
   if (options.observeSandbox === true) {
     say(
       `${srtGuide({ installed: installedSrtVersion(), platform: process.platform, brief: false })}  効く環境なら、--run で setup の最初の 1 回と、通った check・E2E の 1 回を observe のサンドボックスで動かし、足りない接続先を設定の sandbox.allow の案にする\n\n`,
@@ -256,6 +356,7 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
           timeoutMs: options.timeoutSeconds * 1000,
           execute,
           progress: say,
+          unknownLanguage: unknown.has(project.path),
           ...(observer === null ? {} : { observer }),
         });
       } finally {

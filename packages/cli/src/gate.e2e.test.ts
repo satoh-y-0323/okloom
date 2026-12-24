@@ -863,3 +863,13 @@ test("スマホの E2E の OS ごとのコマンドも、本番に触れるも�
   assert.equal(result.failure?.kind, "production_command");
   assert.match(result.failure?.reason ?? "", /fastlane supply/);
 });
+
+test("プロジェクトの外側の .okloom/stack.json（人が決めたコマンド）を変えたコミットも不合格（#409）", async () => {
+  const { repo, base } = worked("protected-stack", "ok");
+  write(repo, { ".okloom/stack.json": "{}\n" });
+  commit(repo, "コマンドの種類を書き換える");
+  const result = await gate(repo, base);
+  assert.equal(result.failure?.kind, "protected_path_changed");
+  assert.deepEqual(result.failure?.paths, [".okloom/stack.json"]);
+  assert.equal(result.commands.length, 0);
+});

@@ -15,6 +15,7 @@
  * - 同梱の共通の評価セット（`packages/cli/evals/common/`）を、骨組みのコミットをベースにしてプロジェクトに写す
  * - lock ファイルから直接の依存と版を読み、PR の本文に出典（レジストリの URL）と取得日を付けて載せる
  */
+
 import {
   copyFileSync,
   existsSync,
@@ -27,14 +28,10 @@ import {
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { detectTarget } from "./baseline.ts";
-import {
-  type Candidate,
-  discoverCommands,
-  PROJECT_MARKERS,
-  type ProjectCommands,
-} from "./command-discovery.ts";
+import { type Candidate, discoverCommands, type ProjectCommands } from "./command-discovery.ts";
 import { EVAL_CASE_FILE, EVAL_DIR, EVAL_ISSUE_FILE, parseEvalCase } from "./eval-set.ts";
 import type { IssueSections } from "./issue.ts";
+import { MARKER_LANGUAGES } from "./project-markers.ts";
 import {
   type Executor,
   evidenceOf,
@@ -142,7 +139,7 @@ export function scaffoldTargetOf(
   }
   const stack = project.stacks[0] as Stack;
   const appFiles = new Set<string>([
-    ...PROJECT_MARKERS,
+    ...MARKER_LANGUAGES.flatMap((l) => l.markers).filter((name) => !name.includes("*")),
     ...packs.flatMap((pack) => pack.scaffold?.appFiles ?? []),
   ]);
   const found = [

@@ -6,8 +6,9 @@
  * ファイルの記述だけから決める（決定論。ネットワークにもコマンドの実行にも頼らない）。値には根拠（ファイルと記述）
  * を付け、見つからなければ「不明」、根拠どうしが食い違えば「食い違い」にして、推測で埋めない。
  *
- * 最初に対応するのは Node.js（JavaScript・TypeScript）と Python。ほかのスタックの印（`go.mod` など）は
- * プロジェクトとして挙げ、`unsupported` に印を入れて、スタックは空（不明）にする。
+ * 言語・版・道具を自動で調べるのは Node.js（JavaScript・TypeScript）と Python。ほかの言語の印（`go.mod` など。名前は
+ * project-markers.ts のデータ）はプロジェクトとして挙げ、`unsupported` に印を入れて、スタックは空（不明）にする。
+ * 印のファイルの置き方と CI の動かす場所から、まとめて確かめる単位を決める（`groupUnits`。docs/decisions.md「#409」）。
  *
  * 版の読み方：
  * - Node.js：package.json の `engines.node`・`volta.node`、`.nvmrc`、`.node-version`、`.tool-versions` の `nodejs`
@@ -20,27 +21,16 @@
 import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { ciCommandsOf } from "./ci-commands.ts";
+import { groupMarkerLanguageOf, KNOWN_LANGUAGES, markerLanguageOf } from "./project-markers.ts";
 import type { Evidence, Item, Project, Stack, Value } from "./stack.ts";
 import { parseToml, type TomlTable, type TomlValue } from "./toml.ts";
 import { type RangeSyntax, reconcileVersions } from "./version-range.ts";
 import { worktreeGit } from "./worktree-guard.ts";
 
-/** プロジェクトの印のうち、対応しているもの */
+/** 言語・版・道具を自動で調べる言語の印 */
 const NODE_MARKERS = ["package.json"] as const;
 const PYTHON_MARKERS = ["pyproject.toml", "setup.py", "setup.cfg", "Pipfile"] as const;
-/** 対応していないスタックの印 */
-const UNSUPPORTED_MARKERS = [
-  "go.mod",
-  "Cargo.toml",
-  "Gemfile",
-  "pom.xml",
-  "build.gradle",
-  "build.gradle.kts",
-  "composer.json",
-  "mix.exs",
-  "Package.swift",
-  "pubspec.yaml",
-] as const;
 const COMPOSE_FILE = /^(docker-)?compose(\.[\w-]+)?\.ya?ml$/;
 const REQUIREMENTS_FILE = /^(requirements([-_.][\w-]+)?|[\w-]+[-_]requirements)\.txt$/;
 
@@ -193,6 +183,14 @@ export type Detection = {
   readonly projects: readonly Project[];
   /** 読めなかったファイルなど。検出は止めずに読み飛ばす */
   readonly warnings: readonly string[];
+  /** 印のあるディレクトリをまとめたときの、まとめ先・まとめたもの・理由（docs/decisions.md「#409」） */
+  readonly groups: readonly UnitGroup[];
+};
+
+export type UnitGroup = {
+  readonly path: string;
+  readonly members: readonly string[];
+  readonly reason: string;
 };
 
 /**
@@ -1246,6 +1244,95 @@ function platformChildOf(dir: string, owners: (candidate: string) => boolean): b
   );
 }
 
+/**
+ * 道具の知識のない言語の印のあるディレクトリを、まとめて確かめる単位にする（docs/decisions.md「#409」）。印のファイルの
+ * 中は読まず、置き方だけで決める。dirs は印のあるディレクトリと印、known は node か python のプロジェクトのディレクトリ。
+ * 1. 同じ言語の印か、まとめの印（`*.sln`・`go.work` など）が上のディレクトリにあれば、いちばん外側にまとめる
+ * 2. どちらもなくても、上のディレクトリで CI のコマンドが動き、そのディレクトリの中では動いていなければ、上にまとめる。
+ *    上が別のプロジェクトなら、その CI のコマンドは上のプロジェクトのものとみなしてまとめない
+ */
+function groupUnits(
+  view: RepoView,
+  dirs: ReadonlyMap<string, readonly string[]>,
+  known: ReadonlySet<string>,
+): { units: Map<string, string[]>; groups: UnitGroup[] } {
+  const depth = (dir: string): number => (dir === "." ? 0 : dir.split("/").length);
+  const languagesIn = new Map<string, Map<string, string>>();
+  const note = (dir: string, language: string | null, base: string): void => {
+    if (language === null) return;
+    const entry = languagesIn.get(dir) ?? new Map<string, string>();
+    if (!entry.has(language)) entry.set(language, base);
+    languagesIn.set(dir, entry);
+  };
+  for (const file of view.files)
+    note(dirOf(file), groupMarkerLanguageOf(baseOf(file)), baseOf(file));
+  for (const [dir, bases] of dirs)
+    for (const base of bases) note(dir, markerLanguageOf(base), base);
+  const ciDirs = new Set(
+    ciCommandsOf(view)
+      .commands.map((c) => c.dir)
+      .filter((dir) => !dir.split("/").includes("..")),
+  );
+
+  const units = new Map<string, string[]>();
+  const grouped = new Map<string, { members: string[]; reasons: Set<string> }>();
+  for (const [dir, bases] of [...dirs].sort(
+    ([a], [b]) => depth(a) - depth(b) || a.localeCompare(b),
+  )) {
+    const languages = new Set(bases.map(markerLanguageOf));
+    const outer = [...languagesIn]
+      .filter(
+        ([other, ids]) => within(dir, other) && [...ids.keys()].some((id) => languages.has(id)),
+      )
+      .sort(([a], [b]) => depth(a) - depth(b))[0];
+    let owner = dir;
+    let reason = "";
+    if (outer !== undefined && outer[0] !== dir) {
+      owner = outer[0];
+      const mark = [...outer[1]].find(([id]) => languages.has(id))?.[1];
+      reason = `${joinPath(owner, mark ?? "")} がある`;
+    } else if (![...ciDirs].some((c) => within(c, dir))) {
+      const above = [...ciDirs]
+        .filter((c) => c !== dir && within(dir, c))
+        .sort((a, b) => depth(b) - depth(a))[0];
+      const inProject =
+        above !== undefined && [...known, ...dirs.keys()].some((d) => d !== dir && within(dir, d));
+      if (above !== undefined && !inProject) {
+        owner = above;
+        reason = `CI のコマンドが ${owner === "." ? "ルート" : owner} で動き、中のディレクトリでは動いていない`;
+      }
+    }
+    if (owner === dir) {
+      units.set(dir, [...new Set([...(units.get(dir) ?? []), ...bases])]);
+      continue;
+    }
+    const marks = [
+      ...(dirs.get(owner) ?? []),
+      ...[...(languagesIn.get(owner)?.values() ?? [])].filter(
+        (b) => !(dirs.get(owner) ?? []).includes(b),
+      ),
+    ];
+    units.set(owner, [
+      ...new Set([
+        ...(units.get(owner) ?? []),
+        ...(marks.length > 0 ? marks : bases.map((b) => `${dir}/${b}`)),
+      ]),
+    ]);
+    const entry = grouped.get(owner) ?? { members: [], reasons: new Set<string>() };
+    entry.members.push(dir);
+    entry.reasons.add(reason);
+    grouped.set(owner, entry);
+  }
+  return {
+    units,
+    groups: [...grouped].map(([path, { members, reasons }]) => ({
+      path,
+      members: members.sort(),
+      reason: [...reasons].join("、"),
+    })),
+  };
+}
+
 /** プロジェクトを見つけ、プロジェクトごとにスタックを検出する */
 export function detectStacks(view: RepoView): Detection {
   const ctx = new Context(view);
@@ -1258,17 +1345,23 @@ export function detectStacks(view: RepoView): Detection {
       pythonDirs.add(dirOf(file));
     }
   }
-  const unsupportedDirs = new Map<string, string[]>();
+  const markedDirs = new Map<string, string[]>();
   const owners = (candidate: string): boolean =>
     nodeDirs.has(candidate) || view.files.includes(joinPath(candidate, "pubspec.yaml"));
   for (const file of view.files) {
     const base = baseOf(file);
-    if ((UNSUPPORTED_MARKERS as readonly string[]).includes(base) || base.endsWith(".csproj")) {
+    const language = markerLanguageOf(base);
+    if (language !== null && !KNOWN_LANGUAGES.includes(language)) {
       const dir = dirOf(file);
       if (platformChildOf(dir, owners)) continue;
-      unsupportedDirs.set(dir, [...(unsupportedDirs.get(dir) ?? []), base]);
+      markedDirs.set(dir, [...(markedDirs.get(dir) ?? []), base]);
     }
   }
+  const { units: unsupportedDirs, groups } = groupUnits(
+    view,
+    markedDirs,
+    new Set([...nodeDirs, ...pythonDirs]),
+  );
 
   // npm の workspaces に含まれるパッケージは、親のプロジェクトの一部として扱う
   const workspaceOf = new Map<string, string[]>();
@@ -1389,9 +1482,14 @@ export function detectStacks(view: RepoView): Detection {
       cloud: mergeDatabases(cloudEntries),
       desktop: mergeDatabases(desktopEntries),
       mobile: mergeDatabases(mobileEntries),
-      workspaces: workspaceOf.get(dir) ?? [],
+      workspaces: [
+        ...new Set([
+          ...(workspaceOf.get(dir) ?? []),
+          ...(groups.find((g) => g.path === dir)?.members ?? []),
+        ]),
+      ].sort(),
       unsupported: unsupportedDirs.get(dir) ?? [],
     });
   }
-  return { projects, warnings: [...new Set(ctx.warnings)] };
+  return { projects, warnings: [...new Set(ctx.warnings)], groups };
 }

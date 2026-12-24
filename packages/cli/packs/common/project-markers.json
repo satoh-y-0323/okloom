@@ -1,0 +1,193 @@
+{
+  "version": 1,
+  "description": "プロジェクトの印（そのディレクトリがプロジェクトだと分かるファイル）と、まとめの印（いくつものプロジェクトを 1 つの単位にまとめるファイル）の名前、ビルドの道具が作業の結果を置くディレクトリの名前（buildOutputs。E2E の証拠に数えない）。`*` は区切りをまたがない 0 文字以上。この一覧にない言語も断らない（docs/decisions.md「#409」）",
+  "languages": [
+    {
+      "id": "node",
+      "name": "Node.js",
+      "markers": ["package.json"],
+      "groupMarkers": [],
+      "sources": [
+        {
+          "url": "https://docs.npmjs.com/cli/v11/configuring-npm/package-json",
+          "title": "npm Docs: package.json",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "python",
+      "name": "Python",
+      "markers": ["pyproject.toml", "setup.py", "setup.cfg", "Pipfile"],
+      "groupMarkers": [],
+      "sources": [
+        {
+          "url": "https://packaging.python.org/en/latest/guides/writing-pyproject-toml/",
+          "title": "Python Packaging User Guide: Writing your pyproject.toml",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://setuptools.pypa.io/en/latest/userguide/quickstart.html",
+          "title": "setuptools: Quickstart（setup.py・setup.cfg）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://pipenv.pypa.io/en/latest/pipfile.html",
+          "title": "pipenv: Pipfile & Pipfile.lock",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "go",
+      "name": "Go",
+      "markers": ["go.mod"],
+      "groupMarkers": ["go.work"],
+      "sources": [
+        {
+          "url": "https://go.dev/ref/mod",
+          "title": "Go Modules Reference（go.mod・go.work）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "rust",
+      "name": "Rust",
+      "markers": ["Cargo.toml"],
+      "groupMarkers": [],
+      "sources": [
+        {
+          "url": "https://doc.rust-lang.org/cargo/reference/manifest.html",
+          "title": "The Cargo Book: The Manifest Format",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://doc.rust-lang.org/cargo/reference/workspaces.html",
+          "title": "The Cargo Book: Workspaces（まとめるファイルも Cargo.toml）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "ruby",
+      "name": "Ruby",
+      "markers": ["Gemfile"],
+      "groupMarkers": [],
+      "sources": [
+        {
+          "url": "https://bundler.io/",
+          "title": "Bundler（Gemfile）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "maven",
+      "name": "Java など（Maven）",
+      "markers": ["pom.xml"],
+      "groupMarkers": [],
+      "sources": [
+        {
+          "url": "https://maven.apache.org/guides/introduction/introduction-to-the-pom.html",
+          "title": "Maven: Introduction to the POM（まとめるファイルも pom.xml）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "gradle",
+      "name": "Java・Kotlin など（Gradle）",
+      "markers": ["build.gradle", "build.gradle.kts"],
+      "groupMarkers": ["settings.gradle", "settings.gradle.kts"],
+      "sources": [
+        {
+          "url": "https://docs.gradle.org/current/userguide/build_file_basics.html",
+          "title": "Gradle User Manual: Build File Basics",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.gradle.org/current/userguide/settings_file_basics.html",
+          "title": "Gradle User Manual: Settings File Basics",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "php",
+      "name": "PHP",
+      "markers": ["composer.json"],
+      "groupMarkers": [],
+      "sources": [
+        {
+          "url": "https://getcomposer.org/doc/04-schema.md",
+          "title": "Composer: The composer.json schema",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "elixir",
+      "name": "Elixir",
+      "markers": ["mix.exs"],
+      "groupMarkers": [],
+      "sources": [
+        {
+          "url": "https://hexdocs.pm/mix/Mix.html",
+          "title": "Mix（mix.exs）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "swift",
+      "name": "Swift",
+      "markers": ["Package.swift"],
+      "groupMarkers": [],
+      "sources": [
+        {
+          "url": "https://www.swift.org/getting-started/cli-swiftpm/",
+          "title": "Swift.org: Build a Command-line Tool（Package.swift）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "dart",
+      "name": "Dart・Flutter",
+      "markers": ["pubspec.yaml"],
+      "groupMarkers": [],
+      "sources": [
+        {
+          "url": "https://dart.dev/tools/pub/pubspec",
+          "title": "Dart: The pubspec file",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "dotnet",
+      "name": "C#（.NET）",
+      "markers": ["*.csproj"],
+      "groupMarkers": ["*.sln", "*.slnx"],
+      "buildOutputs": ["bin", "obj"],
+      "sources": [
+        {
+          "url": "https://learn.microsoft.com/en-us/dotnet/core/project-sdk/overview",
+          "title": "Microsoft Learn: .NET project SDK overview（.csproj）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-sln",
+          "title": "Microsoft Learn: dotnet sln command（.sln・.slnx）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-clean",
+          "title": "Microsoft Learn: dotnet clean（ビルドの出力 obj と bin）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    }
+  ]
+}

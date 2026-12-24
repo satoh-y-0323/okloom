@@ -486,6 +486,13 @@ jobs:
           npm ci
           npm run build
           node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts packages/cli/src/test-quality.samples.e2e.test.ts
+      # スタックパックのない言語でも okloom init から okloom run まで進めるかを、ランナーに入っている本物の cargo で確かめる
+      # （docs/decisions.md「#409」）
+      - name: a language without a stack pack (packages/cli/src/any-language.samples.e2e.test.ts)
+        working-directory: .
+        env:
+          OKLOOM_ANY_LANGUAGE_SAMPLES: rust
+        run: node --import ./scripts/test-env.ts --test packages/cli/src/any-language.samples.e2e.test.ts
 
   # クラウドのジョブとサービスのサンプル（docs/decisions.md「M7 #233」）。E2E は AWS のエミュレーター（moto）を
   # uv sync で入れて別のプロセスで起動する。Docker もサービスコンテナも使わず、本物の AWS の認証情報は渡さない

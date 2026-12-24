@@ -14,7 +14,8 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { normalizeDir, REWRITES_REASON } from "./command-discovery.ts";
+import { normalizeDir } from "./ci-commands.ts";
+import { REWRITES_REASON } from "./command-discovery.ts";
 import {
   DEFAULT_TIMEOUT_SECONDS,
   type Executor,

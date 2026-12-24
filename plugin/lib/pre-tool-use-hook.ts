@@ -27,7 +27,7 @@
 
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import {
   ALWAYS_PROTECTED_PATHS,
   CONFIG_FILE,
@@ -41,6 +41,7 @@ import {
   matchInvestigationFile,
   matchSecretPath,
   type OkloomConfig,
+  outerStackFiles,
   REPO_PROTECTED_PATHS,
   readConfigAtRef,
   type SecretSettings,
@@ -347,6 +348,13 @@ function placesOf(
   }
   for (const pattern of REPO_PROTECTED_PATHS) {
     addArea(areas, join(repoRoot, pattern), `リポジトリのルートの \`${pattern}\`（常に保護する）`);
+  }
+  for (const path of outerStackFiles(relative(repoRoot, projectRoot))) {
+    addArea(
+      areas,
+      join(repoRoot, path),
+      `リポジトリの \`${path}\`（okloom init の結果。常に保護する）`,
+    );
   }
   const gitDirs = git(repoRoot, [
     "rev-parse",

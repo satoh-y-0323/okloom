@@ -31,10 +31,11 @@ import { parseArgs } from "node:util";
 import { BASELINE_FILE, DEFAULT_CASE_TIMEOUT_SECONDS } from "./baseline.ts";
 import type { Output } from "./cli.ts";
 import { baselineInitCommand } from "./init-baseline.ts";
-import { commandsCommand } from "./init-commands.ts";
+import { commandsCommand, DROP_PROJECT_HINT } from "./init-commands.ts";
 import { packsCommand } from "./init-packs.ts";
 import { projectLayerCommand } from "./init-project-layer.ts";
 import { scaffoldCommand, scaffoldVerifyCommand } from "./init-scaffold.ts";
+import { hasUnknownLanguage } from "./project-markers.ts";
 import { DEFAULT_RUNS, DEFAULT_TIMEOUT_SECONDS, READINESS_FILE } from "./readiness.ts";
 import {
   conflictsOf,
@@ -50,12 +51,13 @@ import {
   type Value,
   writeStackFile,
 } from "./stack.ts";
-import { detectStacks, repoViewOf } from "./stack-detect.ts";
+import { detectStacks, repoViewOf, type UnitGroup } from "./stack-detect.ts";
 
 export const INIT_HELP = `使い方: okloom init [オプション]
 
 リポジトリから、プロジェクトごとに言語・版・フレームワーク・DB・パッケージマネージャ・ツールを
 検出し、根拠（どのファイルのどの記述か）と一緒に表示して ${STACK_FILE} に書き出す。
+版などを自動で調べるのは Node.js と Python で、ほかの言語も同じ流れで進める（足りないことは人が書く）。
 見つからないものは「不明」、根拠どうしが食い違うものは「食い違い」と示し、推測で埋めない。
 書くのはこのファイルだけで、コミット・ブランチ・PR は作らない（作るのは --project-layer --run と
 --scaffold --run だけ）。
@@ -93,6 +95,10 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   .okloom/config.json の案を作って、報告と一緒に ${READINESS_FILE} に書く。評価セットは、プロジェクトの
   .okloom/evals/ にある事例を数える。準備完了かどうかは、後から okloom ready で判定できる。
   作業役のサンドボックスに要る sandbox-runtime（srt）が入っているか・版・入れ方も示す（Okloom は入れない）。
+  種類（setup・check・E2E）を決められなかったコマンドは、根拠と、${STACK_FILE} にそのまま貼れる形で示す。人が
+  プロジェクトの "commands" に {"command": "...", "stage": "setup か check か e2e か skip"} と書いて決める
+  （E2E には "evidence": ["結果を書く場所/"] も書ける）。書いた後に --confirm をやり直さなくてよい。
+  本番に触れるコマンドとマシン全体に入れるコマンドは、書いても動かさない。
   srt が効く環境なら、--run で setup の最初の 1 回と、通った check・E2E の 1 回を observe のサンドボックスで動かし、
   許していない接続先を、根拠（どのコマンドがつなごうとしたか）を付けて設定の案の sandbox.allow に足す。
 
@@ -144,7 +150,7 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   --root <dir>   検出するディレクトリ（既定は今のディレクトリ）。git のリポジトリなら、
                  追跡しているファイルと、無視していない新しいファイルだけを見る
   --confirm      ${STACK_FILE} の形を確かめ、食い違いがなければ確定する
-  --force        すでにある ${STACK_FILE} を作り直す（人が直した値は消える）
+  --force        すでにある ${STACK_FILE} を作り直す（人が直した値と commands は消える）
   --dry-run      書かずに表示だけする
   --json         表の代わりに、検出した結果を ${STACK_FILE} と同じ形の JSON で出す
                  （--commands では、見つけた候補か、動かした報告を JSON で出す。
@@ -199,20 +205,35 @@ function itemsLines(label: string, items: readonly Item[], indent: string): stri
 }
 
 /** 検出した結果を、人が読む文章にする */
-export function formatProjects(projects: readonly Project[], warnings: readonly string[]): string {
+export function formatProjects(
+  projects: readonly Project[],
+  warnings: readonly string[],
+  groups: readonly UnitGroup[] = [],
+): string {
   const lines: string[] = [];
   for (const project of projects) {
     lines.push(`プロジェクト ${project.path}`);
     if (project.workspaces.length > 0) {
       lines.push(`  workspaces: ${project.workspaces.join(", ")}`);
     }
-    if (project.unsupported.length > 0) {
-      lines.push(`  対応していないスタックの印: ${project.unsupported.join(", ")}`);
-    }
-    if (project.stacks.length === 0) {
+    const group = groups.find((g) => g.path === project.path);
+    if (group !== undefined) {
       lines.push(
-        "  言語・版・フレームワーク・パッケージマネージャ: 不明（対応しているスタックが見つからない）",
+        `    1 つにまとめた理由: ${group.reason}。分けたいときは、${STACK_FILE} の projects にそのディレクトリのプロジェクトを足し、ここの workspaces から消す`,
       );
+    }
+    if (project.unsupported.length > 0) {
+      lines.push(`  見つけた印: ${project.unsupported.join(", ")}`);
+    }
+    if (hasUnknownLanguage(project)) {
+      lines.push(
+        project.stacks.length > 0
+          ? "  この印の言語は、版・フレームワーク・ツールを自動では調べない（なくても進める。コマンドは CI の定義・Makefile・README から探す）"
+          : "  言語・版・フレームワーク・パッケージマネージャ: 自動では調べない（なくても進める。コマンドは CI の定義・Makefile・README から探す）",
+      );
+    }
+    if ((project.commands ?? []).length > 0) {
+      lines.push(`  人が決めたコマンド: ${(project.commands ?? []).length} 個`);
     }
     for (const stack of project.stacks) {
       lines.push(`  [${stack.ecosystem}]`);
@@ -230,12 +251,34 @@ export function formatProjects(projects: readonly Project[], warnings: readonly 
     lines.push(...itemsLines("DB", project.databases, "  "));
     lines.push("");
   }
+  if (projects.length > 1) lines.push(DROP_PROJECT_HINT, "");
   if (warnings.length > 0) {
     lines.push("読み飛ばしたもの:");
     lines.push(...warnings.map((w) => `  - ${w}`));
     lines.push("");
   }
   return lines.join("\n");
+}
+
+/** 検出したが、ファイルにないプロジェクト。人が消したものなら、そのままで対象にならない（#409） */
+function droppedText(saved: readonly Project[], detected: readonly Project[]): string {
+  const paths = detected.map((p) => p.path).filter((path) => !saved.some((p) => p.path === path));
+  if (paths.length === 0) return "";
+  return `プロジェクト ${paths.join("・")} はファイルにないので、Okloom は対象にしません（消したものなら、このままでかまいません）。\n`;
+}
+
+/** Okloom が道具の知識を持たない言語のプロジェクトで、次にすること（#409） */
+function nextSteps(projects: readonly Project[], confirmed: boolean): string {
+  const unknown = projects.filter(hasUnknownLanguage).map((p) => p.path);
+  if (unknown.length === 0) return "";
+  return [
+    `次にすること（プロジェクト ${unknown.join("・")}。スタックパックのない言語でも、同じ流れで okloom run まで進める）:`,
+    ...(confirmed ? [] : ["  - okloom init --confirm で確定する"]),
+    "  - okloom init --commands で、見つけたコマンドを見る。種類（setup・check・E2E）を決められなかったものと足りないものは、",
+    `    表示に従って ${STACK_FILE} の commands に書く（書いた後に --confirm をやり直さなくてよい）`,
+    "  - okloom init --commands --run で動かし、okloom ready で、あと何が要るかを見る",
+    "",
+  ].join("\n");
 }
 
 function confirm(root: string, output: Output, now: Date): number {
@@ -253,7 +296,7 @@ function confirm(root: string, output: Output, now: Date): number {
   }
   writeStackFile(root, { ...read.value, confirmedAt: now.toISOString() });
   output.stdout(
-    `${formatProjects(read.value.projects, [])}${STACK_FILE} を確定しました（${now.toISOString()}）。\n`,
+    `${formatProjects(read.value.projects, [])}${STACK_FILE} を確定しました（${now.toISOString()}）。\n${nextSteps(read.value.projects, true)}`,
   );
   return 0;
 }
@@ -490,7 +533,7 @@ export function initCommand(
   if (values.json === true) {
     output.stdout(`${JSON.stringify(file, null, 2)}\n`);
   } else {
-    output.stdout(formatProjects(detection.projects, detection.warnings));
+    output.stdout(formatProjects(detection.projects, detection.warnings, detection.groups));
   }
   const say = values.json === true ? output.stderr : output.stdout;
 
@@ -505,7 +548,7 @@ export function initCommand(
     say(
       diff.length === 0
         ? `${STACK_FILE}（${state}）と、いま検出した結果に違いはありません。\n`
-        : `${STACK_FILE}（${state}）は上書きしません。いま検出した結果との違い（人が直した値は除く）:\n${diff.map((d) => `  ${d}\n`).join("")}作り直すなら --force を付けてください。\n`,
+        : `${STACK_FILE}（${state}）は上書きしません。いま検出した結果との違い（人が直した値は除く）:\n${diff.map((d) => `  ${d}\n`).join("")}${droppedText(existing.value.projects, detection.projects)}作り直すなら --force を付けてください。\n`,
     );
     return 0;
   }
@@ -520,7 +563,7 @@ export function initCommand(
       conflicts.length > 0
         ? `\n食い違いが ${conflicts.length} 件あります。確定の前に直してください。`
         : ""
-    }\n`,
+    }\n${nextSteps(detection.projects, false)}`,
   );
   return 0;
 }
