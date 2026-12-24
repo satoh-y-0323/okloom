@@ -10,7 +10,7 @@ test("パックのない言語：CI の定義があれば、決められない�
   flow({
     name: "with-ci",
     files: {
-      ".gitignore": "out-zz/\nresults/\n.okloom/inbox/\n.okloom/outbox/\n",
+      ".gitignore": "out-zz/\nzz-wrapper\nzz-native/\nresults/\n.okloom/inbox/\n.okloom/outbox/\n",
       "tools/zz.mjs": ZZ,
       "greeting.zz": "hello\n",
       ".github/workflows/ci.yml": ci(
@@ -52,7 +52,7 @@ test("パックのない言語：CI がなくても、人がコマンドを書�
   flow({
     name: "without-ci",
     files: {
-      ".gitignore": "out-zz/\nresults/\n.okloom/inbox/\n.okloom/outbox/\n",
+      ".gitignore": "out-zz/\nzz-wrapper\nzz-native/\nresults/\n.okloom/inbox/\n.okloom/outbox/\n",
       "tools/zz.mjs": ZZ,
       "greeting.zz": "hello\n",
       "e2e.zz": "e2e\n",

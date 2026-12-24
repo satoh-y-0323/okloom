@@ -33,7 +33,8 @@ function write(root: string, files: Record<string, string>): void {
   }
 }
 
-/** 架空の言語の道具。成果物は CACHEDIR.TAG のある out-zz/ に置き、e2e は部品の results/ に結果を書く */
+/** 架空の言語の道具。成果物は CACHEDIR.TAG のある out-zz/ に置き、e2e は部品の results/ に結果を毎回書き、
+ * ビルドの出力（追跡しているファイルの隣の zz-wrapper と、zz-native/）を 1 回だけ作る */
 export const ZZ = `import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 const [verb, part = "."] = process.argv.slice(2);
 const built = () => {
@@ -50,6 +51,11 @@ if (verb === "test" && greeting() === "") process.exit(1);
 if (verb === "e2e") {
   mkdirSync(part + "/results", { recursive: true });
   writeFileSync(part + "/results/greeting.txt", greeting() + "\\n");
+  if (!existsSync(part + "/zz-wrapper")) {
+    writeFileSync(part + "/zz-wrapper", "");
+    mkdirSync(part + "/zz-native/lib", { recursive: true });
+    writeFileSync(part + "/zz-native/lib/a", "");
+  }
 }
 `;
 
@@ -127,7 +133,7 @@ export function flow(c: AnyLanguageCase): void {
     stackPath,
     `${JSON.stringify({ ...stack, projects: stack.projects.map((p) => ({ ...p, commands: c.commands })) }, null, 2)}\n`,
   );
-  const ran = okloom("init", "--commands", "--run", "--runs", "1");
+  const ran = okloom("init", "--commands", "--run", "--runs", "2");
   assert.equal(ran.status, 0, ran.detail);
   const report = JSON.parse(
     readFileSync(join(repo, ".okloom", "readiness.json"), "utf8"),

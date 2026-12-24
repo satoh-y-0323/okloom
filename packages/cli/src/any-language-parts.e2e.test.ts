@@ -9,7 +9,7 @@ test("パックのない言語：いくつもの部品を、まとめて確か�
   flow({
     name: "parts",
     files: {
-      ".gitignore": "out-zz/\nresults/\n.okloom/inbox/\n.okloom/outbox/\n",
+      ".gitignore": "out-zz/\nzz-wrapper\nzz-native/\nresults/\n.okloom/inbox/\n.okloom/outbox/\n",
       "tools/zz.mjs": ZZ,
       "go.work": "",
       "parts/app/go.mod": "",

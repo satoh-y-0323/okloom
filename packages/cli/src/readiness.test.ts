@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -14,6 +24,7 @@ import {
   type Executor,
   evidenceOf,
   inspectRepository,
+  markUnwritten,
   missingProgram,
   outcomeOf,
   parseReadinessFile,
@@ -653,7 +664,7 @@ test("証拠（#409）：中のディレクトリでも見分け、キャッシ�
   const dir = mkdtempSync(join(workDir, "loose-"));
   const commands = [candidate("check", "foo test", ["test"]), candidate("e2e", "foo e2e", ["e2e"])];
   const options = {
-    runs: 1,
+    runs: 2,
     timeoutMs: 1000,
     progress: quiet,
     tracked: () => new Set(["parts/app/main.foo", "parts/app/tests/a.foo"]),
@@ -755,4 +766,131 @@ test("保護の案（#409）：まとめの印・部品の印・依存の定義�
     "go.work",
     "parts/app/go.mod",
   ]);
+});
+
+/** E2E を runs 回動かす。once は 1 回目だけ作るもの（使い回すビルドの出力）、always は毎回同じ中身で書くもの */
+async function e2eOf(
+  tracked: readonly string[],
+  files: { once?: readonly string[]; always?: readonly string[] },
+  runs = 2,
+  human?: readonly string[],
+): Promise<{ result: CommandResult; dir: string }> {
+  const dir = mkdtempSync(join(workDir, "places-"));
+  for (const path of tracked) write(dir, path);
+  const e2e = candidate("e2e", "foo e2e", ["e2e"]);
+  const [result] = await runProject(
+    {
+      path: ".",
+      candidates: [human === undefined ? e2e : { ...e2e, evidence: human }],
+      excluded: [],
+      undecided: [],
+      notes: [],
+    },
+    dir,
+    {
+      runs,
+      timeoutMs: 1000,
+      progress: quiet,
+      tracked: () => new Set(tracked),
+      unknownLanguage: true,
+      execute: async () => {
+        for (const path of files.once ?? []) if (!existsSync(join(dir, path))) write(dir, path);
+        for (const path of files.always ?? []) write(dir, path);
+        return attempt(0);
+      },
+    },
+  );
+  assert.ok(result !== undefined);
+  return { result, dir };
+}
+
+const MOBILE_TRACKED = [
+  "pubspec.yaml",
+  "android/build.gradle.kts",
+  "android/gradle/wrapper/gradle-wrapper.properties",
+  "ios/Runner/AppDelegate.swift",
+];
+const ANDROID_BUILD = [
+  "android/gradle/wrapper/gradle-wrapper.jar",
+  "android/gradlew",
+  "android/gradlew.bat",
+];
+const IOS_BUILD = ["ios/Pods/Manifest.lock", "ios/.symlinks/plugins/a"];
+
+test("証拠（#409）：E2E の中のビルドが追跡しているディレクトリに作るものは、証拠にも候補にもしない", async () => {
+  for (const once of [ANDROID_BUILD, IOS_BUILD]) {
+    const { result } = await e2eOf(MOBILE_TRACKED, { once, always: ["e2e-results/a.png"] });
+    assert.deepEqual(result.evidence, ["e2e-results/"]);
+    assert.equal(result.evidenceCandidates, undefined);
+
+    // 毎回書き直すビルドでも、直下に結果があれば直下だけにする
+    const rebuilt = await e2eOf(MOBILE_TRACKED, { always: [...once, "e2e-results/a.png"] });
+    assert.deepEqual(rebuilt.result.evidence, ["e2e-results/"]);
+
+    // 結果を書かない E2E は、ビルドの出力があっても「証拠がある」にならない
+    const none = await e2eOf(MOBILE_TRACKED, { once });
+    assert.deepEqual(none.result.evidence, []);
+    assert.equal(none.result.evidenceCandidates, undefined);
+    const found = {
+      path: ".",
+      candidates: [none.result],
+      excluded: [],
+      undecided: [],
+      notes: [],
+    };
+    const report = assessProject(unknownProject, found, [none.result], emptyView, noEvalSet);
+    assert.equal(report.criteria.e2ePasses, false);
+    assert.match(
+      report.gaps.find((g) => g.kind === "e2e-no-evidence")?.message ?? "",
+      /証拠（結果のファイル・スクリーンショットなど）を出力しない/,
+    );
+  }
+});
+
+test("証拠（#409）：直下のものが全部、一度だけ作るビルドの出力なら、中の毎回書かれる場所を見る", async () => {
+  const { result } = await e2eOf(["parts/app/main.foo"], {
+    once: ["out/lib", "parts/app/native/lib"],
+    always: ["parts/app/results/a.txt"],
+  });
+  assert.deepEqual(result.evidence, ["parts/app/results/"]);
+});
+
+test("証拠（#409）：1 回しか動かさなければ、中の場所は案にせず、候補として人に決めてもらう", async () => {
+  const tracked = ["parts/app/main.foo"];
+  const { result } = await e2eOf(tracked, { always: ["parts/app/results/a.txt"] }, 1);
+  assert.deepEqual(result.evidence, []);
+  assert.deepEqual(result.evidenceCandidates, ["parts/app/results/"]);
+  const found = { path: ".", candidates: [result], excluded: [], undecided: [], notes: [] };
+  assert.match(
+    assessProject(unknownProject, found, [result], emptyView, noEvalSet).gaps.find(
+      (g) => g.kind === "e2e-no-evidence",
+    )?.message ?? "",
+    /証拠の場所が決まっていない.*parts\/app\/results\/.*--runs を 2 以上/,
+  );
+  const direct = await e2eOf(tracked, { always: ["results/a.txt"] }, 1);
+  assert.deepEqual(direct.result.evidence, ["results/"], "直下の場所は、1 回でも案にする");
+});
+
+test("markUnwritten（#409）：中身も時刻も前と同じに書き直しても見分け、触らなければ書かれたことにしない", () => {
+  const dir = mkdtempSync(join(workDir, "marks-"));
+  for (const path of ["a/same", "b/kept", "c/gone", "d/old"]) write(dir, path);
+  const before = statSync(join(dir, "a/same"));
+  const rewritten = markUnwritten(dir, ["a/", "b/", "c/", "d/", "e/"]);
+  // 時刻の粗いファイルシステムで、前の回と同じ時刻になった場合
+  write(dir, "a/same");
+  utimesSync(join(dir, "a/same"), before.atime, before.mtime);
+  rmSync(join(dir, "c/gone"));
+  write(dir, "d/new");
+  assert.deepEqual([...rewritten()], ["a/", "d/"]);
+});
+
+test("証拠（#409）：人が書いた場所は、名前や場所で除かず、書かれたかだけを見る", async () => {
+  const { result } = await e2eOf(
+    ["parts/app/main.foo"],
+    { always: ["parts/app/bin/report.txt", "parts/app/report.xml"] },
+    1,
+    ["parts/app/bin", "parts/app/report.xml", "none/"],
+  );
+  assert.deepEqual(result.evidence, ["parts/app/bin/", "parts/app/report.xml"]);
+  assert.deepEqual(result.evidenceMissing, ["none/"]);
 });

@@ -19,6 +19,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -99,7 +100,7 @@ export type CommandResult = Candidate & {
   /** E2E が作ったファイル（プロジェクトからの相対パス。ディレクトリは `/` で終わる）。E2E でなければ空 */
   readonly evidence: readonly string[];
   /**
-   * E2E が作ったが、setup か check も書く場所なので証拠と見分けられないもの。人が stack.json の commands の evidence で
+   * E2E が作ったが、setup か check も書く場所か、1 回しか動かしていない中の場所なので、証拠と見分けられないもの。人が stack.json の commands の evidence で
    * 決める（#409）。なければ書かない
    */
   readonly evidenceCandidates?: readonly string[];
@@ -396,24 +397,84 @@ export function untrackedUnitsOf(
   return [...units].sort();
 }
 
-/** 人が書いた証拠の置き場所の中のファイルの状態。キャッシュの印やビルドの出力の名前では除かない */
-function placeState(projectAbs: string, place: string): { dir: boolean; state: string } | null {
-  const abs = join(projectAbs, place);
-  let stat: ReturnType<typeof statSync>;
-  try {
-    stat = statSync(abs);
-  } catch {
-    return null;
+/**
+ * E2E の 1 回目が作ったものを、証拠かもしれない場所に分ける。Okloom が道具の知識を持たない言語のプロジェクトで使う（#409）。
+ * - top：evidenceOf が見つけるもの（git が追跡しているファイルのない、直下のディレクトリと直下のファイル）
+ * - nested：git が追跡しているファイルのあるディレクトリの中に、丸ごと新しくできたディレクトリ。追跡しているファイルの隣に
+ *   できたファイルは、ビルドの道具が置くもの（ラッパーのスクリプトなど）と見分けられないので入れない
+ * - shared：そのうち setup か check も書くもの。見分けられないので人が決める
+ */
+export function evidencePlaces(
+  before: ReadonlyMap<string, string>,
+  after: ReadonlyMap<string, string>,
+  tracked: ReadonlySet<string>,
+  writtenBefore: ReadonlySet<string> = new Set(),
+): { readonly top: string[]; readonly nested: string[]; readonly shared: string[] } {
+  const direct = new Set(evidenceOf(before, after, tracked));
+  const units = untrackedUnitsOf(before, after, tracked).filter(
+    (unit) => direct.has(unit) || unit.endsWith("/"),
+  );
+  const own = units.filter((unit) => !writtenBefore.has(unit));
+  return {
+    top: own.filter((unit) => direct.has(unit)),
+    nested: own.filter((unit) => !direct.has(unit)),
+    shared: units.filter((unit) => writtenBefore.has(unit)),
+  };
+}
+
+/** 場所の中のファイル（プロジェクトからの相対パス）。キャッシュなどは入らない */
+function filesIn(projectAbs: string, unit: string): string[] {
+  if (!unit.endsWith("/")) return existsSync(join(projectAbs, unit)) ? [unit] : [];
+  return [...snapshot(join(projectAbs, unit)).keys()].map((file) => `${unit}${file}`);
+}
+
+/**
+ * 場所のファイルに「まだ書き直されていない」印を付け、その後に 1 つでも書かれた場所だけを選ぶ関数を返す。印は、更新時刻を
+ * 1 年先にすること。書き直せば必ず今の時刻になるので、中身が同じでも、ファイルシステムの時刻が粗くても見分けられる。
+ * 前もって消さないのは、消すとビルドの出力も作り直されて証拠と見分けられなくなるため。古い時刻にしないのは、ソースより
+ * 古い出力と見なされて作り直されるため。印を付けられないファイルは、書かれたことに数えない
+ */
+export function markUnwritten(
+  projectAbs: string,
+  units: readonly string[],
+  list: (projectAbs: string, unit: string) => string[] = filesIn,
+): () => ReadonlySet<string> {
+  const YEAR_MS = 365 * 24 * 60 * 60 * 1000;
+  const stateOf = (file: string): number | null =>
+    statSync(join(projectAbs, file), { throwIfNoEntry: false })?.mtimeMs ?? null;
+  const marks = new Map<string, number | null>();
+  for (const file of units.flatMap((unit) => list(projectAbs, unit))) {
+    const original = stateOf(file);
+    if (original === null) continue;
+    try {
+      const mark = new Date(original + YEAR_MS);
+      utimesSync(join(projectAbs, file), mark, mark);
+      // ファイルシステムが丸めた値を、印として覚える
+      const marked = stateOf(file);
+      marks.set(file, marked === original ? null : marked);
+    } catch {
+      marks.set(file, null);
+    }
   }
-  if (!stat.isDirectory()) return { dir: false, state: `${stat.size}:${stat.mtimeMs}` };
-  const files: string[] = [];
-  for (const entry of readdirSync(abs, { withFileTypes: true, recursive: true })) {
-    if (!entry.isFile()) continue;
-    const path = join(entry.parentPath, entry.name);
-    const file = statSync(path, { throwIfNoEntry: false });
-    if (file !== undefined) files.push(`${path}:${file.size}:${file.mtimeMs}`);
-  }
-  return files.length === 0 ? null : { dir: true, state: files.sort().join("\n") };
+  return () =>
+    new Set(
+      units.filter((unit) =>
+        list(projectAbs, unit).some((file) => {
+          const mark = marks.get(file);
+          return mark === undefined || (mark !== null && stateOf(file) !== mark);
+        }),
+      ),
+    );
+}
+
+/** 人が書いた証拠の置き場所の中のファイル。キャッシュの印やビルドの出力の名前では除かない */
+function filesInPlace(projectAbs: string, place: string): string[] {
+  const stat = statSync(join(projectAbs, place), { throwIfNoEntry: false });
+  if (stat === undefined) return [];
+  if (!stat.isDirectory()) return [place];
+  return readdirSync(join(projectAbs, place), { withFileTypes: true, recursive: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => relative(projectAbs, join(entry.parentPath, entry.name)));
 }
 
 /** git が追跡しているファイル（dir からの相対パス） */
@@ -551,16 +612,13 @@ export async function runProject(
     const entry = state.get(candidate);
     if (entry === undefined) return;
     if (candidate.evidence !== undefined) {
-      const places = candidate.evidence.map((place) => ({
-        place,
-        before: placeState(projectAbs, place)?.state,
-      }));
+      const rewritten = markUnwritten(projectAbs, candidate.evidence, filesInPlace);
       await once(candidate, label);
-      const missing: string[] = [];
-      for (const { place, before } of places) {
-        const after = placeState(projectAbs, place);
-        if (after === null || after.state === before) missing.push(place);
-        else entry.evidence.push(after.dir ? `${place.replace(/[\\/]+$/, "")}/` : place);
+      const written = rewritten();
+      const missing = candidate.evidence.filter((place) => !written.has(place));
+      for (const place of candidate.evidence.filter((p) => written.has(p))) {
+        const dir = statSync(join(projectAbs, place), { throwIfNoEntry: false })?.isDirectory();
+        entry.evidence.push(dir === true ? `${place.replace(/[\\/]+$/, "")}/` : place);
       }
       if (missing.length > 0) entry.evidenceMissing = missing;
       return;
@@ -572,9 +630,34 @@ export async function runProject(
       entry.evidence = evidenceOf(before, after, tracked);
       return;
     }
-    const made = untrackedUnitsOf(before, after, tracked);
-    entry.evidence = made.filter((unit) => !writtenBefore.has(unit));
-    if (entry.evidence.length === 0 && made.length > 0) entry.evidenceCandidates = made;
+    const places = evidencePlaces(before, after, tracked, writtenBefore);
+    found.set(candidate, places);
+    // 1 回しか動かさないときは、毎回書くかを確かめられない。中の場所は案にせず、人に決めてもらう
+    entry.evidence = places.top;
+    const unsure = [...places.nested, ...places.shared].sort();
+    if (places.top.length === 0 && unsure.length > 0) entry.evidenceCandidates = unsure;
+  };
+  /** 1 回目の E2E が作った場所（loose のときだけ） */
+  const found = new Map<Candidate, ReturnType<typeof evidencePlaces>>();
+  /**
+   * E2E の 2 回目。1 回目が作った場所のうち、また書かれたものだけを証拠にする（検証ゲートは毎回、証拠を消してから E2E を
+   * 動かすので、本物の証拠は必ず書き直される）。一度作って使い回すビルドの出力は外れる。直下が全部外れたら中の場所を見る
+   */
+  const secondE2e = async (candidate: Candidate, label: string): Promise<void> => {
+    const entry = state.get(candidate);
+    const places = found.get(candidate);
+    if (entry === undefined || places === undefined) {
+      await once(candidate, label);
+      return;
+    }
+    const rewritten = markUnwritten(projectAbs, [...places.top, ...places.nested]);
+    await once(candidate, label);
+    const written = rewritten();
+    const top = places.top.filter((unit) => written.has(unit));
+    entry.evidence = top.length > 0 ? top : places.nested.filter((unit) => written.has(unit));
+    if (entry.evidence.length === 0 && places.shared.length > 0)
+      entry.evidenceCandidates = places.shared;
+    else delete entry.evidenceCandidates;
   };
   /** setup と check が書いた場所（loose のときだけ） */
   const writtenBefore = new Set<string>();
@@ -621,6 +704,8 @@ export async function runProject(
             checksNoted = true;
           }
           await firstE2e(candidate, label);
+        } else if (candidate.stage === "e2e" && round === 2) {
+          await secondE2e(candidate, label);
         } else {
           await once(candidate, label);
         }
@@ -774,9 +859,9 @@ export function evidenceProblem(
     return `E2E（${result.command}）は通ったが、commands の evidence に書いた場所（${result.evidenceMissing.join("・")}）に新しいファイルができていない`;
   }
   if (result.evidenceCandidates !== undefined) {
-    return `E2E（${result.command}）は通ったが、証拠の場所が決まっていない（作ったファイルの場所 ${result.evidenceCandidates.join("・")} は setup か check も書くので見分けられない。そのうち E2E の結果の場所だけを evidence に残す）。${commandsHowTo(projectPath, "e2e", result.command, result.evidenceCandidates)}`;
+    return `E2E（${result.command}）は通ったが、証拠の場所が決まっていない（作ったファイルの場所 ${result.evidenceCandidates.join("・")} は、${result.outcomes.length < 2 ? "1 回しか動かしていないので毎回書くものか確かめられないか、" : ""}setup か check も書くので見分けられない。そのうち E2E の結果の場所だけを evidence に残す${result.outcomes.length < 2 ? "か、--runs を 2 以上にする" : ""}）。${commandsHowTo(projectPath, "e2e", result.command, result.evidenceCandidates)}`;
   }
-  return `E2E が証拠（結果のファイル・スクリーンショットなど）を出力しない${unknownLanguage ? `。E2E の中で結果をファイルに書くようにする。ビルドの出力の中に書いているなら、${commandsHowTo(projectPath, "e2e", result.command)}` : ""}`;
+  return `E2E が証拠（結果のファイル・スクリーンショットなど）を出力しない${unknownLanguage ? `。E2E の中で結果をファイルに書くようにする。ビルドの出力の中や、git が管理するファイルの隣に書いているなら、${commandsHowTo(projectPath, "e2e", result.command)}` : ""}`;
 }
 
 /** 結果と評価セットから、準備完了の条件の状況・足りないもの・設定の案を決める */
