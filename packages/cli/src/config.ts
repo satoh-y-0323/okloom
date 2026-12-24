@@ -463,6 +463,13 @@ export const POC_ENV = "OKLOOM_POC";
  */
 export const SCAFFOLD_ENV = "OKLOOM_SCAFFOLD";
 
+/**
+ * 作業役が既存のアプリの最初の E2E（`okloom init --first-e2e --run`。packages/cli/src/init-first-e2e.ts。decisions.md「#432」）を
+ * 作っていることを hook に知らせる環境変数（値は "1"）。Stop hook は未コミットの確かめだけをし（check はゲートが動かす。
+ * ベースで落ちる check を外していることがある）、hook の記録は okloom/first-e2e/<実行 ID>/ に書く
+ */
+export const FIRST_E2E_ENV = "OKLOOM_FIRST_E2E";
+
 /** ステージングの認証情報の、ランナーの環境での別名の頭。これで始まる環境変数は段のコマンドのほかに渡さない */
 export const STAGING_CREDENTIAL_PREFIX = "OKLOOM_STAGING_";
 
@@ -3720,6 +3727,7 @@ export const RUNNER_ENV_NAMES: readonly string[] = [
   "OKLOOM_SECURITY_ID",
   POC_ENV,
   SCAFFOLD_ENV,
+  FIRST_E2E_ENV,
   WORKER_DEADLINE_ENV,
   BASELINE_REPORT_ENV,
   "CLAUDE_PROJECT_DIR",

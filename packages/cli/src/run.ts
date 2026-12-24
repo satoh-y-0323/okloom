@@ -74,6 +74,7 @@ import {
   configPathInRepo,
   type DashboardSettings,
   e2eTestsJudged,
+  FIRST_E2E_ENV,
   type IncidentSettings,
   isBaselineCommand,
   isProtectedPath,
@@ -90,6 +91,7 @@ import {
   EVALUATOR_TRACE_FILE,
   type EvaluationResult,
   evaluate,
+  evaluatorEnv,
   formatEvaluationFeedback,
   unlinkedTests,
 } from "./evaluator.ts";
@@ -330,6 +332,8 @@ export const WORKER_ALLOWED_TOOLS: readonly string[] = ["Bash", "WebFetch", "Web
  * 外に出るため（decisions.md「M6 #218」）
  */
 export const SECURITY_DISALLOWED_TOOLS: readonly string[] = ["WebFetch", "WebSearch"];
+/** 読むだけの claude に渡すツール（最初の E2E の確かめで、アプリの壊し方の案を作る。decisions.md「#432」） */
+const READ_ONLY_TOOLS: readonly string[] = ["Read", "Grep", "Glob"];
 const REMOTE = "origin";
 /** 実行記録に残す PR の本文 */
 export const PR_BODY_FILE = "pr-body.md";
@@ -1882,9 +1886,46 @@ export type LoopContext = {
    * 知らせる。ほかは null か省略
    */
   readonly scaffold?: LoopScaffold | null;
+  /**
+   * 既存のアプリの最初の E2E（`okloom init --first-e2e --run`。init-first-e2e.ts。decisions.md「#432」）なら、作業役に渡す節と、
+   * ①② の後・評価役の前にランナーが動かす確かめ。config はランナーが組んだ設定。ほかは null か省略
+   */
+  readonly firstE2e?: LoopFirstE2e | null;
   /** 依存のキャッシュを、終わっても残す（`okloom eval` が採点で使ってから消す。decisions.md「#407」） */
   readonly keepCache?: boolean;
   readonly outlet: Outlet;
+};
+
+/** 既存のアプリの最初の E2E */
+export type LoopFirstE2e = {
+  /** 作業役のプロンプトに足す節（Okloom が書いた文と、同梱のデータだけ） */
+  readonly workerSection: string;
+  /** 繰り返し動かして安定するかと、アプリを壊すと落ちるかを確かめる */
+  readonly check: (input: FirstE2eCheckInput) => Promise<FirstE2eCheckOutcome>;
+};
+
+export type FirstE2eCheckInput = {
+  readonly attempt: number;
+  readonly headCommit: string;
+  readonly sandbox: SandboxSession;
+  /** コマンド 1 回の上限（予算の残りで縮む） */
+  readonly timeoutMs: () => number;
+  /** 読むだけの claude を 1 回起動する。費用は予算に数える */
+  readonly launch: (request: {
+    readonly name: string;
+    readonly prompt: string;
+    readonly schema: object;
+  }) => Promise<
+    | { readonly ok: true; readonly output: unknown }
+    | { readonly ok: false; readonly reason: string }
+  >;
+};
+
+export type FirstE2eCheckOutcome = {
+  /** 合格なら null。不合格なら、作業役に返す文 */
+  readonly feedback: string | null;
+  /** 1 行のまとめ */
+  readonly summary: string;
 };
 
 /** 新規アプリの骨組み */
@@ -2065,6 +2106,7 @@ async function runAttempts(
   const security = context.security === true;
   const poc = context.poc ?? null;
   const scaffold = context.scaffold ?? null;
+  const firstE2e = context.firstE2e ?? null;
   // 再現テストを先に作らせて確かめるか（障害の Issue とセキュリティ事案の修正。decisions.md「M6 #200」「M6 #218」）
   const reproduction = context.incident !== null || security;
   const investigationSection = (role: "worker" | "evaluator"): string | undefined =>
@@ -2289,6 +2331,7 @@ async function runAttempts(
         ...(perfSettings === null ? {} : { perf: perfWorkerSection(perfSettings) }),
         ...(poc === null ? {} : { poc: poc.workerSection }),
         ...(scaffold === null ? {} : { scaffold: scaffold.workerSection }),
+        ...(firstE2e === null ? {} : { firstE2e: firstE2e.workerSection }),
         projectDir,
         baseCommit,
         branch,
@@ -2330,6 +2373,7 @@ async function runAttempts(
         OKLOOM_PROJECT_DIR: projectDir,
         ...(poc === null ? {} : { [POC_ENV]: String(issue.number) }),
         ...(scaffold === null ? {} : { [SCAFFOLD_ENV]: "1" }),
+        ...(firstE2e === null ? {} : { [FIRST_E2E_ENV]: "1" }),
       },
       recordFile: join(runDir, recordName),
       traceFile: join(runDir, traceName),
@@ -2509,8 +2553,8 @@ async function runAttempts(
       reproduction,
       sandbox,
       sandboxProbe,
-      // PoC の試作と新規アプリの骨組みは、ランナーが組んだ設定で動かす（decisions.md「#344」「#346」）
-      ...(poc === null && scaffold === null ? {} : { config }),
+      // PoC の試作・新規アプリの骨組み・最初の E2E は、ランナーが組んだ設定で動かす（decisions.md「#344」「#346」「#432」）
+      ...(poc === null && scaffold === null && firstE2e === null ? {} : { config }),
     });
     const gateSummary = summarizeGate(gateDir, gate);
     if (sandboxProbe.record !== null && log.record.sandboxProbe === undefined) {
@@ -2601,6 +2645,86 @@ async function runAttempts(
         qualityMode === "observe" && quality !== null && quality.status === "failed"
           ? [{ target: "testQuality", kind: "complexity_exceeded", reason: quality.reason ?? "" }]
           : [];
+      // 最初の E2E を、作業役の申告ではなくランナーが確かめる（decisions.md「#432」）
+      if (firstE2e !== null) {
+        const stopBeforeCheck = stopIfSignaled(
+          "evaluator",
+          blocked(gateSummary, null, "緊急停止の合図があったので、E2E を確かめませんでした。"),
+        );
+        if (stopBeforeCheck !== undefined) return stopBeforeCheck;
+        const beforeCheck = stopIfExceeded(
+          blocked(gateSummary, null, "費用か時間の上限に達したので、E2E を確かめませんでした。"),
+        );
+        if (beforeCheck !== undefined) return beforeCheck;
+        output.stdout(
+          `${attempt} 回目：E2E を繰り返し動かし、アプリを一時的に壊して落ちるかを確かめます\n`,
+        );
+        const checked = await firstE2e.check({
+          attempt,
+          headCommit,
+          sandbox,
+          timeoutMs: () => launchLimits(budget.status(), commandTimeoutMs).timeoutMs,
+          launch: async ({ name, prompt, schema }) => {
+            const wrapper = sandbox.wrapper("evaluator", workDir);
+            const login = await refreshBefore("evaluator", attempt, wrapper);
+            if (login?.notLoggedIn === true)
+              return { ok: false, reason: notLoggedIn("evaluator", login).reason };
+            const status = budget.status();
+            if (exceededBy(status) !== null)
+              return { ok: false, reason: "費用か時間の上限に達しました" };
+            const limits = launchLimits(status, evaluatorTimeoutMs(config));
+            const run = await runClaude({
+              cwd: workDir,
+              prompt,
+              ...limits,
+              ...effortOption(context.strategy.evaluator),
+              tools: READ_ONLY_TOOLS,
+              allowedTools: READ_ONLY_TOOLS,
+              permissionMode: "dontAsk",
+              jsonSchema: schema,
+              settingSources: ["user"],
+              strictMcpConfig: true,
+              env: evaluatorEnv(env, { runId, baseRef: baseCommit, projectDir }),
+              recordFile: join(runDir, `${name}.json`),
+              traceFile: join(runDir, `${name}.trace.jsonl`),
+              cleanupDir: worktree,
+              sandbox: wrapper,
+              loginRefreshed: login !== null && login.record.status !== "skipped",
+            });
+            budget.add(run.output?.costUsd ?? null);
+            return run.ok
+              ? { ok: true, output: run.output.structuredOutput }
+              : { ok: false, reason: run.reason };
+          },
+        });
+        saveSandbox();
+        output.stdout(`${attempt} 回目：${checked.summary}\n`);
+        const { feedback } = checked;
+        if (feedback !== null) {
+          const failed = (): void =>
+            addAttempt({
+              attempt,
+              ...timing(),
+              worker,
+              headCommit,
+              gate: gateSummary,
+              evaluator: null,
+              outcome: "first_e2e_failed",
+              feedback,
+              observed: observationsOf(gate, null, "enforce"),
+            });
+          const exceeded = stopIfExceeded(failed);
+          if (exceeded !== undefined) return exceeded;
+          failed();
+          failures.push({ attempt, stage: "firstE2e", feedback });
+          if (failures.length >= config.maxFailures) {
+            return handOff(
+              `Okloom は作業役に ${failures.length} 回直させましたが、E2E の確かめに合格しませんでした（上限 ${config.maxFailures} 回）。`,
+            );
+          }
+          continue;
+        }
+      }
       // ③ 評価役。off なら起動しない（decisions.md M2 #59）
       const evaluatorMode = config.modes.evaluator;
       let evaluation: EvaluationResult | null = null;

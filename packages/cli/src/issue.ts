@@ -153,6 +153,8 @@ export type WorkerPromptInput = {
   readonly poc?: string | undefined;
   /** 新規アプリの骨組み（`okloom init --scaffold --run`）なら、骨組みの決まりの節（scaffold.ts の scaffoldWorkerSection。decisions.md「#346」） */
   readonly scaffold?: string | undefined;
+  /** 既存のアプリの最初の E2E（`okloom init --first-e2e --run`）なら、その決まりの節（first-e2e.ts。decisions.md「#432」） */
+  readonly firstE2e?: string | undefined;
   /**
    * check の差分テスト（`okloom baseline`）の記録との違いを評価役が判定するか（decisions.md「M3 #103」）。
    * true なら、記録との違いの扱いを伝える。省略時は false
@@ -251,7 +253,7 @@ export type PreviousFailure = {
    * 落ちた検証。①②（検証ゲート）か ③（評価役）か、性能の改善の Issue の新旧の比較（perf）か、ステージングへの
    * デプロイ（staging。#311）
    */
-  readonly stage: "gate" | "testQuality" | "evaluator" | "perf" | "staging";
+  readonly stage: "gate" | "testQuality" | "firstE2e" | "evaluator" | "perf" | "staging";
   /** 落ちた理由の文章（formatGateFeedback・formatEvaluationFeedback） */
   readonly feedback: string;
 };
@@ -259,6 +261,7 @@ export type PreviousFailure = {
 const STAGE_LABELS: Readonly<Record<PreviousFailure["stage"], string>> = {
   gate: "検証ゲート ①②",
   testQuality: "テストの品質の硬いルール",
+  firstE2e: "最初の E2E の確かめ（繰り返し動かす・アプリを壊して落ちるかを見る）",
   evaluator: "評価役 ③",
   perf: "性能の比較",
   staging: "ステージングへのデプロイ",
@@ -331,7 +334,7 @@ ${input.baselineJudged === true ? BASELINE_SECTION : ""}${(input.e2eTests ?? [])
 \`\`\`json
 ${JSON.stringify(issueData, null, 2)}
 \`\`\`
-${input.stackNotes === undefined ? "" : `\n${input.stackNotes}`}${input.perf === undefined ? "" : `\n${input.perf}\n`}${input.poc === undefined ? "" : `\n${input.poc}\n`}${input.scaffold === undefined ? "" : `\n${input.scaffold}\n`}${failures.length === 0 ? "" : retrySection(input.baseCommit, failures)}${input.budget === undefined ? "" : `\n${input.budget}`}
+${input.stackNotes === undefined ? "" : `\n${input.stackNotes}`}${input.perf === undefined ? "" : `\n${input.perf}\n`}${input.poc === undefined ? "" : `\n${input.poc}\n`}${input.scaffold === undefined ? "" : `\n${input.scaffold}\n`}${input.firstE2e === undefined ? "" : `\n${input.firstE2e}\n`}${failures.length === 0 ? "" : retrySection(input.baseCommit, failures)}${input.budget === undefined ? "" : `\n${input.budget}`}
 最後の応答は、決まった形の JSON で返してください。
 - summary: 何を変えたかと、完了条件をどう確かめたか（短く）
 - okloomReports: ${REPORT_INSTRUCTIONS}

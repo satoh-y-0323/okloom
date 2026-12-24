@@ -952,6 +952,7 @@ export function runPreToolUseHook(
           guard.securityId,
           guard.pocId,
           guard.scaffold,
+          guard.firstE2e,
         ),
         RECORD_FILE,
         line,

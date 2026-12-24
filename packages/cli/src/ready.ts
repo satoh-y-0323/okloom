@@ -20,7 +20,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { commandTimeoutBudgetNotice } from "./budget.ts";
 import type { Output } from "./cli.ts";
-import { commandsHowTo } from "./command-discovery.ts";
+import { commandsHowTo, FIRST_E2E_HINT } from "./command-discovery.ts";
 import {
   CONFIG_FILE,
   ConfigError,
@@ -193,7 +193,7 @@ function judgeE2e(project: ProjectReport, config: ProjectConfig): CriterionJudge
       reasons: [
         `${CONFIG_FILE} がないので、報告の判定を使う`,
         ...(ran.length === 0
-          ? ["E2E のコマンドが見つからなかった", ...howTo(project, "e2e")]
+          ? ["E2E のコマンドが見つからなかった", FIRST_E2E_HINT, ...howTo(project, "e2e")]
           : ran.map(withEvidence)),
       ],
     };
@@ -205,7 +205,7 @@ function judgeE2e(project: ProjectReport, config: ProjectConfig): CriterionJudge
   // スマホの OS ごとの E2E（M7 #235）も数える。この機械で動かせない OS のものは、確かめていないことを示す
   const commands = [...config.config.e2e.commands, ...allPlatformCommands(config.config)];
   if (commands.length === 0) {
-    return { ok: false, reasons: [`${CONFIG_FILE} に E2E のコマンドがない`] };
+    return { ok: false, reasons: [`${CONFIG_FILE} に E2E のコマンドがない`, FIRST_E2E_HINT] };
   }
   const reasons: string[] = [];
   let ok = false;

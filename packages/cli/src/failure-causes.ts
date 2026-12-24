@@ -294,6 +294,7 @@ export function attemptCause(
     case "perf_failed":
     case "staging_failed":
     case "test_quality_failed":
+    case "first_e2e_failed":
     case "blocked": {
       const { gate, evaluator } = attempt;
       if (gate !== null && !gate.ok) return at(gateCause(gate, readCommand(loaded, gate.dir)));

@@ -25,6 +25,8 @@
 // 動かさない）、スモークテストの証拠の置き場所（POC_EVIDENCE_DIR）を未コミットに数えない。新規アプリの PoC で設定が
 // ないときも、未コミットの確かめだけはする。新規アプリの骨組み（`okloom init --scaffold --run`。環境変数 SCAFFOLD_ENV。
 // decisions.md「#346」）も、ベースのコミットに設定がないので、未コミットの確かめだけをする（check はゲートが動かす）。
+// 既存のアプリの最初の E2E（`okloom init --first-e2e --run`。環境変数 FIRST_E2E_ENV。decisions.md「#432」）は、設定があっても
+// 未コミットの確かめだけをする（ベースで落ちる check を、ランナーが外していることがある）。
 //
 // check のコマンド 1 回の時間の上限は、検証ゲートと同じ設定（commandTimeoutSeconds。decisions.md「#410」）。超えたら子孫ごと
 // 止めて、通っていないとして作業役に返す。Claude Code は、hook 自体が hooks.json の timeout を超えると、判定も記録もなしに
@@ -40,6 +42,7 @@ import { fileURLToPath } from "node:url";
 import {
   baselineReportChanges,
   commandTimeoutText,
+  FIRST_E2E_ENV,
   isBaselineCommand,
   isEvidencePath,
   type OkloomConfig,
@@ -376,6 +379,7 @@ export async function runStopHook(
       worker?.securityId ?? null,
       worker?.pocId ?? null,
       worker?.scaffold ?? false,
+      worker?.firstE2e ?? false,
     );
     mkdirSync(stateDir, { recursive: true });
   } catch (error) {
@@ -404,7 +408,8 @@ export async function runStopHook(
     // PoC の試作（新規アプリ）では設定がないことがある。そのときも未コミットの確かめはする（decisions.md「#344」）
     let config: OkloomConfig | null;
     try {
-      config = loadConfig(parsed.cwd, options.env);
+      config =
+        (options.env[FIRST_E2E_ENV] ?? "") === "" ? loadConfig(parsed.cwd, options.env) : null;
     } catch (error) {
       // 新規アプリの骨組み（decisions.md「#346」）も、ベースのコミットにはまだ設定がない
       if ((options.env[POC_ENV] ?? "") === "" && (options.env[SCAFFOLD_ENV] ?? "") === "") {

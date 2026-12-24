@@ -32,6 +32,8 @@ export type WorkerEnv = {
   readonly pocId: string | null;
   /** 新規アプリの骨組み（OKLOOM_SCAFFOLD）を作っているなら true */
   readonly scaffold: boolean;
+  /** 既存のアプリの最初の E2E（OKLOOM_FIRST_E2E）を作っているなら true */
+  readonly firstE2e: boolean;
 };
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -68,6 +70,7 @@ export function workerEnvOf(env: Env): WorkerEnv | undefined {
     securityId: securityId === "" ? null : securityId,
     pocId: pocId === "" ? null : pocId,
     scaffold: (env.OKLOOM_SCAFFOLD ?? "") !== "",
+    firstE2e: (env.OKLOOM_FIRST_E2E ?? "") !== "",
   };
 }
 
@@ -116,6 +119,8 @@ export function git(cwd: string, args: readonly string[]): string {
  * pocRunsDirOf。decisions.md「#344」）。
  * 新規アプリの骨組み（scaffold が true）なら、okloom/scaffold/<実行 ID>/ にする（packages/cli/src/init-scaffold.ts の
  * scaffoldRunsDirOf。decisions.md「#346」）。
+ * 既存のアプリの最初の E2E（firstE2e が true）なら、okloom/first-e2e/<実行 ID>/ にする（packages/cli/src/init-first-e2e.ts の
+ * firstE2eRunsDirOf。decisions.md「#432」）。
  */
 export function stateDirOf(
   cwd: string,
@@ -124,11 +129,13 @@ export function stateDirOf(
   securityId: string | null = null,
   pocId: string | null = null,
   scaffold = false,
+  firstE2e = false,
 ): string {
   const commonDir = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
   if (securityId !== null) return join(commonDir, "okloom", "security", securityId, runId);
   if (pocId !== null) return join(commonDir, "okloom", "poc", pocId, runId);
   if (scaffold) return join(commonDir, "okloom", "scaffold", runId);
+  if (firstE2e) return join(commonDir, "okloom", "first-e2e", runId);
   if (evalId !== null) return join(commonDir, "okloom", "evals", evalId, "runs", runId);
   return join(commonDir, "okloom", "runs", runId);
 }
