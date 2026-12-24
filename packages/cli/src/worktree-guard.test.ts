@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -12,6 +14,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { pathToFileURL } from "node:url";
 import { LINK_KINDS, linkTarget } from "./testing/outside-link.ts";
 import {
   assertCloneSettled,
@@ -26,6 +29,7 @@ import {
   runGit,
   WorktreeChangedError,
   watchWorker,
+  withSetupTurn,
   worktreeContentStatus,
 } from "./worktree-guard.ts";
 
@@ -542,6 +546,56 @@ test("リポジトリの中の接続のプログラムは断り、鍵などの�
   assert.equal(refused("core.sshCommand", "tools/ssh"), true);
 });
 
+test("リポジトリの中のプログラムは、設定のパスの書き方が違っても見分ける（#438）", () => {
+  const { repo, worktree } = setup();
+  mkdirSync(join(repo, "my tools"));
+  writeFileSync(join(repo, "connect.sh"), "exit 1\n");
+  writeFileSync(join(repo, "my tools", "connect.sh"), "exit 1\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "--quiet", "-m", "道具");
+  const slash = (path: string) => path.replaceAll("\\", "/");
+  const alias = join(repo, "..", "alias");
+  symlinkSync(repo, alias, process.platform === "win32" ? "junction" : "dir");
+  const real = realpathSync.native(repo);
+  const spellings = [
+    `sh -e ${slash(join(real, "connect.sh"))}`,
+    `sh -e ${slash(join(alias, "connect.sh"))}`,
+    `sh -e "${slash(join(real, "my tools", "connect.sh"))}"`,
+    `sh -e '${slash(join(alias, "my tools", "connect.sh"))}'`,
+    `sh -e ${slash(join(alias, "my tools", "connect.sh")).replaceAll(" ", "\\ ")}`,
+  ];
+  if (process.platform === "win32") {
+    const upper = slash(join(real, "connect.sh")).toUpperCase();
+    spellings.push(`sh -e ${upper}`, `sh -e ${upper.replace(/^([A-Z]):/, "/$1")}`);
+    // 短い名前（8.3 形式）を作らない設定の場所では、長い名前のまま
+    const short = spawnSync("cmd.exe", ["/d", "/c", `for %I in ("${real}") do @echo %~sI`], {
+      encoding: "utf8",
+      windowsVerbatimArguments: true,
+    }).stdout.trim();
+    spellings.push(`sh -e ${slash(short)}/connect.sh`);
+  }
+  guardWorktree(worktree);
+  for (const spelling of spellings) {
+    git(repo, "config", "core.sshCommand", spelling);
+    assert.throws(() => guardedArgs(["push", "origin", "x"], repo), WorktreeChangedError, spelling);
+    git(repo, "config", "--unset", "core.sshCommand");
+    for (const [key, off] of [
+      ["filter.tool.smudge", "filter.tool.smudge="],
+      ["merge.tool.driver", "merge.tool.driver=false"],
+      ["gpg.ssh.defaultKeyCommand", "commit.gpgSign=false"],
+    ] as const) {
+      git(repo, "config", key, spelling);
+      assert.ok(guardedArgs(["status"], repo).includes(off), `${key} ${spelling}`);
+      git(repo, "config", "--unset", key);
+    }
+  }
+  // リポジトリの外の道具は、そのまま使う
+  const outside = join(repo, "..", "outside tool.sh");
+  writeFileSync(outside, "exit 0\n");
+  git(repo, "config", "core.sshCommand", `sh -e "${slash(outside)}"`);
+  assert.ok(guardedArgs(["push", "origin", "x"], repo).includes("push"));
+});
+
 test("はじめから取り出していないファイル（sparse checkout）は、コミットとの違いに数えない（#438）", () => {
   const { repo, worktree } = setup();
   writeFileSync(join(repo, "root.txt"), "r\n");
@@ -610,4 +664,155 @@ test("LFS を使うコミットの push では、hook の代わりに本体を�
     ),
     [true],
   );
+});
+
+test("作業役が動いている間の setup は、ベースのコードなら控え直し、候補のコードならベースが書いた hook だけを認める（#438）", async () => {
+  const { repo, common, worktree } = setup();
+  const other = join(repo, "..", "other");
+  watch(worktree);
+  git(repo, "worktree", "add", "--quiet", "-b", "other", other);
+  guardWorktree(other);
+  const hook = (text: string) => writeFileSync(join(common, "hooks", "pre-commit"), text);
+  mkdirSync(join(common, "hooks"), { recursive: true });
+  const base = (at: string, text: string) => withSetupTurn(at, "base", async () => hook(text));
+  await base(worktree, "A");
+  await base(other, "B");
+  runGit(["status"], { cwd: worktree });
+  runGit(["status"], { cwd: other });
+  // ベースの setup の途中の hook では、ほかの Issue の git を止めない
+  await withSetupTurn(other, "base", async () => {
+    hook("途中");
+    runGit(["status"], { cwd: worktree });
+    hook("B");
+  });
+  await withSetupTurn(worktree, "candidate", async () => hook("A"));
+  runGit(["status"], { cwd: worktree });
+  await withSetupTurn(worktree, "candidate", async () => hook("C"));
+  assert.throws(() => runGit(["status"], { cwd: worktree }), WorktreeChangedError);
+  // 違いが残っている間は、次の setup も始めない
+  await assert.rejects(base(other, "B"), WorktreeChangedError);
+  hook("A");
+  await withSetupTurn(worktree, "candidate", async () => {
+    git(repo, "config", "core.hooksPath", "x");
+  });
+  assert.throws(() => runGit(["status"], { cwd: worktree }), WorktreeChangedError);
+});
+
+test("同じ clone の setup は、1 つずつ動かす（#438）", async () => {
+  const { repo, worktree } = setup();
+  const other = join(repo, "..", "other");
+  git(repo, "worktree", "add", "--quiet", "-b", "other", other);
+  guardWorktree(worktree);
+  guardWorktree(other);
+  const steps: string[] = [];
+  let release = (): void => {};
+  const held = new Promise<void>((done) => {
+    release = done;
+  });
+  const first = withSetupTurn(worktree, "base", async () => {
+    steps.push("1 始め");
+    await held;
+    steps.push("1 終わり");
+    throw new Error("落ちた");
+  });
+  const second = withSetupTurn(other, "candidate", async () => steps.push("2"));
+  await new Promise((done) => setImmediate(done));
+  release();
+  await assert.rejects(first, /落ちた/);
+  await second;
+  assert.deepEqual(steps, ["1 始め", "1 終わり", "2"]);
+});
+
+test("作業役が違いの記録を先に置いても、消しても、壊しても、違いが残っていれば次の実行を始めない（#438）", () => {
+  const forged = (value: string): string => {
+    const hash = (text: unknown) =>
+      createHash("sha256")
+        .update(`s\0${JSON.stringify(text)}`)
+        .digest("hex");
+    const item = { name: "x", key: hash("core.editor"), before: hash([value]) };
+    return JSON.stringify({ at: "x", salt: "s", settings: [item] });
+  };
+  const cases: Record<string, (file: string) => void> = {
+    先に置く: (file) => writeFileSync(file, forged("changed")),
+    壊す: (file) => writeFileSync(file, "{"),
+    空にする: (file) => writeFileSync(file, ""),
+    ディレクトリ: (file) => mkdirSync(file),
+    リンク: (file) => symlinkSync(join(file, "..", "none"), file, "junction"),
+  };
+  for (const [name, before] of Object.entries(cases)) {
+    const { repo, common, worktree } = setup();
+    watch(worktree);
+    const file = join(common, CLONE_CHANGED_FILE);
+    mkdirSync(join(common, "okloom"), { recursive: true });
+    before(file);
+    git(repo, "config", "core.editor", "changed");
+    assert.throws(() => runGit(["status"], { cwd: worktree }), WorktreeChangedError, name);
+    endWatch(worktree);
+    assert.throws(() => assertCloneSettled(repo), WorktreeChangedError, name);
+  }
+  // 見つけた後に消しても、実行の終わりに残し直す
+  const { repo, common, worktree } = setup();
+  watch(worktree);
+  git(repo, "config", "core.editor", "changed");
+  assert.throws(() => runGit(["status"], { cwd: worktree }), WorktreeChangedError);
+  rmSync(join(common, CLONE_CHANGED_FILE));
+  endWatch(worktree);
+  assert.throws(() => assertCloneSettled(repo), WorktreeChangedError);
+  // 置き場所がファイルに替わっていても、記録がないとは見なさない
+  rmSync(join(common, "okloom"), { recursive: true });
+  writeFileSync(join(common, "okloom"), "");
+  assert.throws(() => assertCloneSettled(repo), WorktreeChangedError);
+});
+
+test("中身を省いた clone では、足りない中身を利用者の環境で取ってから、認証情報なしで取り出す（#438）", () => {
+  const { repo } = setup();
+  git(repo, "config", "uploadpack.allowFilter", "true");
+  git(repo, "config", "uploadpack.allowAnySHA1InWant", "true");
+  const slash = (path: string) => path.replaceAll("\\", "/");
+  const up = slash(join(repo, "..", "up.sh"));
+  writeFileSync(
+    up,
+    `#!/bin/sh\n[ -n "$GH_TOKEN" ] || { echo "auth required" >&2; exit 1; }\nexec git-upload-pack "$@"\n`,
+  );
+  const before = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = "dummy";
+  try {
+    for (const filter of ["blob:none", "tree:0"]) {
+      const content = readFileSync(join(repo, "app", "a.txt"), "utf8").trim();
+      const clone = join(repo, "..", `clone-${filter.replace(":", "-")}`);
+      const url = pathToFileURL(repo).href;
+      git(
+        repo,
+        "clone",
+        "--quiet",
+        "--no-checkout",
+        `--filter=${filter}`,
+        "-u",
+        `sh ${up}`,
+        url,
+        clone,
+      );
+      git(clone, "config", "remote.origin.uploadpack", `sh ${up}`);
+      const tree = `${clone}-wt`;
+      const added = runGit(["worktree", "add", "--quiet", "-b", "okloom/x", tree, "origin/main"], {
+        cwd: clone,
+      });
+      assert.equal(added.status, 0, `${filter}: ${added.stderr}`);
+      assert.equal(readFileSync(join(tree, "app", "a.txt"), "utf8").trim(), content);
+      // 取れなければ、理由の分かる失敗にする
+      delete process.env.GH_TOKEN;
+      writeFileSync(join(repo, "app", "a.txt"), `${filter}\n`);
+      git(repo, "commit", "--quiet", "-am", filter);
+      process.env.GH_TOKEN = "dummy";
+      git(clone, "fetch", "--quiet", "origin");
+      delete process.env.GH_TOKEN;
+      const failed = runGit(["checkout", "--quiet", "--detach", "origin/main"], { cwd: clone });
+      assert.notEqual(failed.status, 0, filter);
+      assert.match(failed.stderr, /auth required/, filter);
+      process.env.GH_TOKEN = "dummy";
+    }
+  } finally {
+    if (before === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = before;
+  }
 });

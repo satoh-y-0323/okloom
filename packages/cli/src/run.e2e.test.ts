@@ -105,6 +105,8 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
     OKLOOM_RUN_ID: runId,
     OKLOOM_BASE_COMMIT: baseCommit,
     OKLOOM_PROJECT_DIR: "app",
+    // プログラムを PATH からだけ探す変数を Okloom が足した印。hook は、これを見て check に渡す環境から変数を除く
+    ...(process.platform === "win32" ? { OKLOOM_SEARCH_PATH_ONLY: "1" } : {}),
   });
   assert.ok(
     workerCall.args.includes("--permission-mode") && workerCall.args.includes("acceptEdits"),

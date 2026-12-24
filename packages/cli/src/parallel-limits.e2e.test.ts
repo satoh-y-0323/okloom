@@ -5,6 +5,8 @@
  * 共通の準備は testing/parallel-e2e-fixture.ts（#360）
  */
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
   BASE_LIST,
@@ -65,4 +67,35 @@ test("並列：プロファイルが waterfall なら、同時に進めてよい
   assert.equal(run.strategy?.parallelAllowed, false);
   assert.equal(runsOf(f).length, 1);
   assert.deepEqual(f.state().issues.find((i) => i.number === 2)?.labels, ["okloom", "example:app"]);
+});
+
+test("並べて進める Issue の setup が hook に worktree のパスを書いても、どちらも統合まで進む（#438）", async (t) => {
+  const f = fixture("setup-hooks", { setup: ["node setup.cjs"] });
+  writeFileSync(
+    join(f.user, "app", "setup.cjs"),
+    `const { execFileSync } = require("node:child_process");
+const { mkdirSync, writeFileSync } = require("node:fs");
+const args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+const hooks = execFileSync("git", args, { encoding: "utf8" }).trim() + "/hooks";
+mkdirSync(hooks, { recursive: true });
+writeFileSync(hooks + "/pre-commit", "#!/bin/sh\\n# " + process.cwd() + "\\n", { mode: 0o755 });
+`,
+  );
+  git(["add", "-A"], f.user);
+  git(["commit", "--quiet", "-m", "setup"], f.user);
+  git(["push", "--quiet", "origin", "main"], f.user);
+  f.gh([issueOf(1), issueOf(3)]);
+  // どちらの作業役も、もう片方の setup の後まで終わらない
+  const barrier = { dir: join(f.dir, "barrier"), count: 2 };
+  const result = await f.run(
+    {
+      [keyOf(1)]: [worker(1, "one", barrier), evaluator],
+      [keyOf(3)]: [worker(3, "three", barrier), evaluator],
+    },
+    t.signal,
+  );
+  assert.equal(result.status, 0, result.detail);
+  for (const number of [1, 3]) {
+    assert.equal(runOf(f, number).merge?.status, "merged", result.detail);
+  }
 });

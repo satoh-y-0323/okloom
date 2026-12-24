@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -183,4 +183,60 @@ test("ディレクトリと変わったファイルの中身が、ID と合う�
     writeFileSync(file, deflateSync(`${type} ${data.length}\0${data}`));
     assert.throws(() => verifyCommits(at.repo, at.base, at.head), GitObjectError, name);
   }
+});
+
+test("前に確かめたコミットも、もう一度確かめるときは、中身を読み直して ID と照らす", () => {
+  for (const name of ["HEAD:app/a.txt", "HEAD~1:app/a.txt", "HEAD:app", "HEAD:same"]) {
+    const at = setup({ "app/a.txt": "1\n", "same/b.txt": "b\n" }, { "app/a.txt": "2\n" });
+    const first = verifyCommits(at.repo, at.base, at.head);
+    assert.deepEqual(verifyCommits(at.repo, at.base, at.head), first);
+    const id = git(at.repo, "rev-parse", name);
+    const file = join(at.repo, ".git", "objects", id.slice(0, 2), id.slice(2));
+    const object = readFileSync(file);
+    const type = name.endsWith(".txt") ? "blob" : "tree";
+    rmSync(file, { force: true });
+    writeFileSync(file, deflateSync(`${type} 0\0`));
+    assert.throws(() => verifyCommits(at.repo, at.base, at.head), GitObjectError, name);
+    rmSync(file, { force: true });
+    assert.throws(() => verifyCommits(at.repo, at.base, at.head), GitObjectError, name);
+    writeFileSync(file, object);
+    assert.deepEqual(verifyCommits(at.repo, at.base, at.head), first);
+  }
+});
+
+test("中身が同じで、実行権か種類だけが変わったファイルも、差分に出す", () => {
+  const at = setup({ "run.sh": "a.txt", "link.txt": "a.txt" }, { "b.txt": "b\n" });
+  const id = git(at.repo, "rev-parse", "HEAD:link.txt");
+  git(at.repo, "update-index", "--chmod=+x", "run.sh");
+  git(at.repo, "update-index", "--cacheinfo", `120000,${id},link.txt`);
+  git(at.repo, "update-index", "--add", "--cacheinfo", `160000,${at.base},module`);
+  git(at.repo, "commit", "--quiet", "-m", "種類");
+  const head = git(at.repo, "rev-parse", "HEAD");
+  assert.equal(
+    judgedNameStatus(at.repo, at.base, head),
+    "A\0b.txt\0T\0link.txt\0A\0module\0M\0run.sh\0",
+  );
+  const { patch } = judgedPatch(at.repo, at.base, head);
+  assert.match(patch, /old mode 100644\nnew mode 100755/);
+  assert.match(patch, /new file mode 160000/);
+  assert.equal(judgedNumstat(at.repo, at.base, head).split("\0").length, 5);
+  // submodule からファイルへ
+  assert.match(judgedNameStatus(at.repo, head, at.base), /^D\0b\.txt\0T\0link\.txt\0D\0module/);
+});
+
+test("ベースと同じコミットと、中身の同じコミットは、差分なしとして見る", () => {
+  const at = setup({ "a.txt": "1\n" }, { "a.txt": "2\n" });
+  git(at.repo, "commit", "--quiet", "--allow-empty", "-m", "empty");
+  for (const head of [at.head, commitIdOf(at.repo, "HEAD")]) {
+    assert.equal(judgedNumstat(at.repo, at.head, head), "");
+    assert.equal(judgedNameStatus(at.repo, at.head, head), "");
+    assert.deepEqual(judgedPatch(at.repo, at.head, head), { patch: "", stat: "" });
+  }
+});
+
+test("変わっていないディレクトリの .gitattributes にも従う", () => {
+  const files = { "same/.gitattributes": "gen.txt -diff\n", "same/gen.txt": "1\n" };
+  const deep = { "x/y/.gitattributes": "*.txt -diff\n", "x/y/z/a.txt": "1\n" };
+  const at = setup({ ...files, ...deep }, { "same/gen.txt": "2\n", "x/y/z/a.txt": "2\n" });
+  assert.deepEqual(numstat(at), ["-\t-\tsame/gen.txt", "-\t-\tx/y/z/a.txt"]);
 });

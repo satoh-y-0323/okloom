@@ -32,44 +32,82 @@ const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
  * 別のコミットを指すため
  */
 export function commitIdOf(worktree: string, name: string): string {
+  return commitIdsOf(worktree, [name])[0] as string;
+}
+
+/** commitIdOf を、1 回の起動でまとめて */
+export function commitIdsOf(worktree: string, names: readonly string[]): string[] {
   assertWorktreeUnchanged(worktree);
-  const [commit] = readObjects([`${name}^{commit}`], { cwd: worktree });
-  if (!commit) throw new GitObjectError(`コミットを読めません: ${name}`);
-  return commit.oid;
+  const commits = readObjects(
+    names.map((name) => `${name}^{commit}`),
+    { cwd: worktree },
+  );
+  return commits.map((commit, i) => {
+    if (commit === null) throw new GitObjectError(`コミットを読めません: ${names[i]}`);
+    return commit.oid;
+  });
 }
 
 /**
- * head のすべてのディレクトリと、base から変わったところの両方の中身を読み、ハッシュが ID と合うことを確かめて、読んだものを
+ * 前に確かめた 2 つのコミットの、読んだオブジェクトの ID。中身は ID で決まるので、次に確かめるときは、ディレクトリの階層を
+ * 1 段ずつたどる代わりに、1 回の起動でまとめて読み直してハッシュを照らす。このプロセスのメモリーだけに置く
+ */
+const readBefore = new Map<string, readonly string[]>();
+
+/** verifyCommits が確かめたもの */
+type Verified = {
+  /** 差分に要るもの：2 つのコミットと、違うところのディレクトリとファイル */
+  readonly changed: ReadonlyMap<string, GitObject>;
+  /** すべてのディレクトリの中身。ID から */
+  readonly trees: ReadonlyMap<string, readonly TreeEntry[]>;
+  /** ベースのコミットのルートのディレクトリの ID */
+  readonly baseTree: string;
+};
+
+/**
+ * head のすべてのディレクトリと、base から変わったところの両方の中身を読み、ハッシュが ID と合うことを確かめて、確かめたものを
  * 返す。合わなければ GitObjectError。変わっていないファイルの中身は、作業ツリーとの照らし合わせ（worktreeContentStatus）で
  * 確かめる。base と head はコミットの ID
  */
-export function verifyCommits(
-  worktree: string,
-  base: string,
-  head: string,
-): ReadonlyMap<string, GitObject> {
+export function verifyCommits(worktree: string, base: string, head: string): Verified {
   for (const id of [base, head]) {
     if (!COMMIT_ID.test(id)) throw new GitObjectError(`コミットの ID ではありません: ${id}`);
   }
   assertWorktreeUnchanged(worktree);
-  const verified = new Map<string, GitObject>();
-  const read = (oids: readonly string[]): GitObject[] =>
-    readObjects(oids, { cwd: worktree }).map((object, i) => {
-      if (object === null) throw new GitObjectError(`git のオブジェクトがありません: ${oids[i]}`);
-      verified.set(object.oid, object);
+  const changed = new Map<string, GitObject>();
+  /** 差分に要るディレクトリ。片方にしかないか、2 つのコミットで違うもの */
+  const differing = new Set<string>();
+  const key = `${base} ${head}`;
+  const again = readBefore.get(key) ?? [];
+  const reread = new Map(
+    readObjects(again, { cwd: worktree }).map((object, i) => [again[i], object] as const),
+  );
+  const used = new Set<string>();
+  const read = (oids: readonly string[]): GitObject[] => {
+    const rest = oids.filter((oid) => !reread.has(oid));
+    const fresh = readObjects(rest, { cwd: worktree });
+    for (const [i, oid] of rest.entries()) reread.set(oid, fresh[i] ?? null);
+    return oids.map((oid) => {
+      const object = reread.get(oid) ?? null;
+      if (object === null) throw new GitObjectError(`git のオブジェクトがありません: ${oid}`);
+      used.add(oid);
       return object;
     });
-  const commits = readObjects([`${base}^{commit}`, `${head}^{commit}`], { cwd: worktree });
-  const [baseTree, headTree] = commits.map((commit, i) => {
-    if (commit === null) throw new GitObjectError(`コミットを読めません: ${[base, head][i]}`);
-    verified.set(commit.oid, commit);
+  };
+  const [baseTree, headTree] = read([base, head]).map((commit, i) => {
+    if (commit.type !== "commit")
+      throw new GitObjectError(`コミットを読めません: ${[base, head][i]}`);
+    changed.set(commit.oid, commit);
     return treeOfCommit(commit);
   });
+  // ルートのディレクトリは、同じでも git が読む
+  for (const oid of [baseTree, headTree]) if (oid !== undefined) differing.add(oid);
   /** 同じ場所のディレクトリの組。片方にしかなければ null */
   let level: { readonly before: string | null; readonly after: string | null }[] = [
     { before: baseTree ?? null, after: headTree ?? null },
   ];
   const known = new Map<string, readonly TreeEntry[]>();
+  const objects = new Map<string, GitObject>();
   const blobs = new Set<string>();
   while (level.length > 0) {
     const wanted = level.flatMap(({ before, after }) =>
@@ -83,9 +121,11 @@ export function verifyCommits(
         throw new GitObjectError(`git のディレクトリではありません: ${tree.oid}`);
       }
       known.set(tree.oid, parseTree(tree.data, tree.oid.length / 2));
+      objects.set(tree.oid, tree);
     }
     const next: typeof level = [];
     for (const { before, after } of level) {
+      if (before !== after) for (const oid of [before, after]) if (oid !== null) differing.add(oid);
       const entries = (oid: string | null) =>
         new Map((oid === null ? [] : (known.get(oid) ?? [])).map((e) => [e.name, e]));
       const [was, now] = [entries(before), entries(after)];
@@ -97,7 +137,8 @@ export function verifyCommits(
         if (treeOf(a) !== null || treeOf(b) !== null) {
           next.push({ before: treeOf(a), after: treeOf(b) });
         }
-        if (a?.oid === b?.oid) continue;
+        // 中身が同じでも、実行権や種類だけが変わることがある
+        if (a?.oid === b?.oid && a?.mode === b?.mode) continue;
         for (const e of [a, b]) {
           if (e !== undefined && !isTreeEntry(e) && e.mode !== "160000") blobs.add(e.oid);
         }
@@ -110,8 +151,31 @@ export function verifyCommits(
     });
   }
   const list = [...blobs];
-  for (let i = 0; i < list.length; i += BLOBS_AT_ONCE) read(list.slice(i, i + BLOBS_AT_ONCE));
-  return verified;
+  for (let i = 0; i < list.length; i += BLOBS_AT_ONCE) {
+    for (const blob of read(list.slice(i, i + BLOBS_AT_ONCE))) changed.set(blob.oid, blob);
+  }
+  for (const oid of differing) changed.set(oid, objects.get(oid) as GitObject);
+  readBefore.set(key, [...used]);
+  return { changed, trees: known, baseTree: baseTree ?? "" };
+}
+
+/** ディレクトリの中（下のディレクトリも）の .gitattributes の、パスと ID */
+function attributeFiles(
+  trees: Verified["trees"],
+  root: string,
+): { readonly path: string; readonly oid: string }[] {
+  const found: { path: string; oid: string }[] = [];
+  const queue = [{ prefix: "", tree: root }];
+  for (let next = queue.pop(); next !== undefined; next = queue.pop()) {
+    for (const entry of trees.get(next.tree) ?? []) {
+      const path = `${next.prefix}${Buffer.from(entry.name, "latin1").toString("utf8")}`;
+      if (isTreeEntry(entry)) queue.push({ prefix: `${path}/`, tree: entry.oid });
+      else if (entry.name === ".gitattributes" && /^100/.test(entry.mode)) {
+        found.push({ path, oid: entry.oid });
+      }
+    }
+  }
+  return found;
 }
 
 /** 実行の終わりに push するコミットを、push の直前にもう一度確かめる。中身と、利用者の clone の設定・参照の両方 */
@@ -155,12 +219,12 @@ export type JudgedRepo = {
 };
 
 /**
- * 2 つのコミットの、ハッシュを確かめたもの（verifyCommits）だけを写した一時的なリポジトリを作る。利用者の clone の
+ * 2 つのコミットの違うところの、ハッシュを確かめたもの（verifyCommits）だけを写した一時的なリポジトリを作る。利用者の clone の
  * オブジェクトと設定が、確かめた後に変わっても、ここで出す差分は変わらない。作業ツリーには、ベースのコミットの
  * .gitattributes だけを置く（コミット同士の差分の属性は、git が作業ツリーから読む。--attr-source は git 2.41 から）
  */
 export function openJudgedRepo(worktree: string, base: string, head: string): JudgedRepo {
-  const verified = verifyCommits(worktree, base, head);
+  const { changed, trees, baseTree } = verifyCommits(worktree, base, head);
   const dir = mkdtempSync(join(tmpdir(), "okloom-diff-"));
   const close = (): void => rmSync(dir, { recursive: true, force: true });
   try {
@@ -182,7 +246,7 @@ export function openJudgedRepo(worktree: string, base: string, head: string): Ju
       const header = Buffer.from(`${type} ${data.length}\0`);
       writeFileSync(file, deflateSync(Buffer.concat([header, data]), { level: 1 }));
     };
-    for (const object of verified.values()) write(object);
+    for (const object of changed.values()) write(object);
     const attributes = join(dir, "attributes");
     const git: DiffGit = (args, { input, asText = [] } = {}) => {
       writeFileSync(attributes, asText.map((path) => `${attributePattern(path)} diff\n`).join(""));
@@ -205,26 +269,24 @@ export function openJudgedRepo(worktree: string, base: string, head: string): Ju
           ...(input === undefined ? {} : { input, stdio: "pipe" as const }),
         },
       );
-      if (result.error !== undefined) throw result.error;
-      if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.trim()}`);
+      if (result.error !== undefined || result.status !== 0) {
+        throw new GitObjectError(
+          `判定に使う差分を出せませんでした（git ${args[0]}）: ${result.error?.message ?? result.stderr.trim()}`,
+        );
+      }
       return result.stdout;
     };
     // git 自身も、この機械で置けない名前のファイルは取り出さない
-    const paths = nulList(git(["ls-tree", "-r", "-z", "--name-only", base])).filter(
-      (path) => /(?:^|\/)\.gitattributes$/.test(path) && !/[\r\n\\:]|(?:^|\/)\.\.?\//.test(path),
+    const attributeList = attributeFiles(trees, baseTree).filter(
+      ({ path }) => !/[\r\n\\:]|(?:^|\/)\.\.?\//.test(path),
     );
     const files = readObjects(
-      paths.map((path) => `${base}:${path}`),
+      attributeList.map(({ oid }) => oid),
       { cwd: worktree },
     );
-    const listed = nulList(git(["ls-tree", "-r", "-z", base])).map((line) => line.split("\t"));
-    const expected = new Map(
-      listed.map(([info = "", ...name]) => [name.join("\t"), info.split(" ")[2]]),
-    );
-    for (const [i, path] of paths.entries()) {
+    for (const [i, { path, oid }] of attributeList.entries()) {
       const file = files[i];
-      if (file?.type !== "blob") continue;
-      if (file.oid !== expected.get(path)) {
+      if (file?.type !== "blob" || file.oid !== oid) {
         throw new GitObjectError(`コミット ${base} の中身を確かめられません: ${path}`);
       }
       mkdirSync(join(tree, dirname(path)), { recursive: true });

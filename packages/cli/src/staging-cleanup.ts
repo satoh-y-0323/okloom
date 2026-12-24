@@ -24,7 +24,15 @@ import {
   stagingCredentials,
   withoutStagingAliases,
 } from "./staging.ts";
-import { endWatch, guardWorktree, runGit, watchWorker } from "./worktree-guard.ts";
+import {
+  endWatch,
+  guardWorktree,
+  needsBaseSetup,
+  runGit,
+  watchWorker,
+  withSetupTurn,
+} from "./worktree-guard.ts";
+import { dropLinks } from "./worktree-links.ts";
 import { discardWorktree } from "./worktree-removal.ts";
 
 /** 片付けのやり直しに使う一時的な worktree の、実行の worktree からの名前の後ろ */
@@ -120,29 +128,50 @@ export async function retryRunStagingCleanup(options: {
     const workDir = join(tmp, run.projectDir);
     const childEnv = withoutStagingAliases(runnerEnv);
     const encoding = systemFallbackEncoding();
-    for (const [index, command] of config.setup.entries()) {
-      output.stdout(`片付けの前に setup を動かします: ${command}\n`);
-      const log = `setup-${index + 1}.log`;
-      const exit = await executeCommand(
-        command,
-        workDir,
-        childEnv,
-        config.commandTimeoutSeconds * 1000,
-        join(outDir, log),
-        encoding,
-      );
-      if (exit.exitCode !== 0 || exit.timedOut || exit.spawnError !== null) {
-        const withheld = withheldTokensNote(childEnv);
-        const retry: StagingCleanupRetry = {
-          at: new Date((options.now ?? Date.now)()).toISOString(),
-          status: "skipped",
-          failedCommands: [],
-          reason: `setup の ${command} が落ちたので、片付けませんでした（ログ: ${staging.dir}/${dir}/${log}）${withheld === null ? "" : `。${withheld}`}`,
-          dir,
-        };
-        recordRetry(runDir, retry);
-        return { ok: false, message: retry.reason ?? "" };
+    const runSetup = async (prefix: string, code: "base" | "candidate") =>
+      withSetupTurn(tmp, code, async () => {
+        for (const [index, command] of config.setup.entries()) {
+          output.stdout(`片付けの前に setup を動かします: ${command}\n`);
+          const log = `${prefix}-${index + 1}.log`;
+          const exit = await executeCommand(
+            command,
+            workDir,
+            childEnv,
+            config.commandTimeoutSeconds * 1000,
+            join(outDir, log),
+            encoding,
+          );
+          const ok = exit.exitCode === 0 && !exit.timedOut && exit.spawnError === null;
+          if (!ok) return { command, log };
+        }
+        return null;
+      });
+    let failed: Awaited<ReturnType<typeof runSetup>> = null;
+    if (config.setup.length > 0 && needsBaseSetup(tmp)) {
+      // hook に worktree のパスを書く道具のため、ベースのコードの setup をここで動かしてから、段を動かしたコミットに移る
+      const atBase = git(["checkout", "--quiet", "--detach", run.base.commit], tmp);
+      if (!atBase.ok) {
+        return { ok: false, message: `ベースのコミットを取り出せません: ${atBase.out}` };
       }
+      failed = await runSetup("setup-base", "base");
+      dropLinks(tmp);
+      const moved = git(["checkout", "--quiet", "--force", "--detach", staging.headCommit], tmp);
+      if (!moved.ok) {
+        return { ok: false, message: `段を動かしたコミットを取り出せません: ${moved.out}` };
+      }
+    }
+    failed ??= await runSetup("setup", "candidate");
+    if (failed !== null) {
+      const withheld = withheldTokensNote(childEnv);
+      const retry: StagingCleanupRetry = {
+        at: new Date((options.now ?? Date.now)()).toISOString(),
+        status: "skipped",
+        failedCommands: [],
+        reason: `setup の ${failed.command} が落ちたので、片付けませんでした（ログ: ${staging.dir}/${dir}/${failed.log}）${withheld === null ? "" : `。${withheld}`}`,
+        dir,
+      };
+      recordRetry(runDir, retry);
+      return { ok: false, message: retry.reason ?? "" };
     }
     const retry = await retryStagingCleanup({
       settings,

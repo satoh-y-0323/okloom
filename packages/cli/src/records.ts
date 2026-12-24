@@ -83,7 +83,7 @@ import {
 } from "./test-quality.ts";
 import { INSPECTION_STATUSES, type InspectionResult } from "./trace-inspection.ts";
 import type { VulnerabilityRecord, VulnerabilityUpdate } from "./vulnerability.ts";
-import { runGit } from "./worktree-guard.ts";
+import { gitCommonDir } from "./worktree-guard.ts";
 
 /** run.json の版。形を変えたら上げ、decisions.md に書く */
 export const RUN_RECORD_VERSION = 3;
@@ -860,9 +860,7 @@ export type ReadRunsResult = {
  * hook（plugin/lib/hook-common.ts の stateDirOf）と同じ決め方で、worktree をまたいで 1 つになる
  */
 export function runsDirOf(cwd: string): string {
-  const result = runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], {
-    cwd,
-  });
+  const result = gitCommonDir(cwd);
   if (result.error !== undefined) {
     throw new Error(`git を起動できません: ${result.error.message}`);
   }

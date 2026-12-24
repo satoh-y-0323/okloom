@@ -130,7 +130,14 @@ import {
   type InspectionTally,
   tallyInspections,
 } from "./trace-inspection.ts";
-import { checkedCwd, endWatch, guardWorktree, runGit, watchWorker } from "./worktree-guard.ts";
+import {
+  checkedCwd,
+  endWatch,
+  guardWorktree,
+  runGit,
+  watchWorker,
+  withSetupTurn,
+} from "./worktree-guard.ts";
 import { dropLinks } from "./worktree-links.ts";
 import { removeWorktree } from "./worktree-removal.ts";
 
@@ -1350,22 +1357,25 @@ async function runChecks(context: CheckContext): Promise<{
   const commands = indexed.filter(({ check }) => check.kind === "command");
   let setupProblem: string | null = null;
   if (commands.length > 0) {
-    for (const [i, command] of context.config.setup.entries()) {
-      const exit = await executeCommand(
-        command,
-        workDir,
-        env,
-        context.config.commandTimeoutSeconds * 1000,
-        join(checksDir, `setup-${i + 1}.log`),
-        systemFallbackEncoding(),
-        { sandbox: sandbox.wrapper("setup", workDir) },
-      );
-      if (exit.exitCode !== 0) {
-        setupProblem = `設定の setup（${command}）が${exit.timedOut ? commandTimeoutText(context.config.commandTimeoutSeconds) : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`}`;
-        for (const { index } of commands) noteDenials(index);
-        break;
+    const runSetup = async (): Promise<void> => {
+      for (const [i, command] of context.config.setup.entries()) {
+        const exit = await executeCommand(
+          command,
+          workDir,
+          env,
+          context.config.commandTimeoutSeconds * 1000,
+          join(checksDir, `setup-${i + 1}.log`),
+          systemFallbackEncoding(),
+          { sandbox: sandbox.wrapper("setup", workDir) },
+        );
+        if (exit.exitCode !== 0) {
+          setupProblem = `設定の setup（${command}）が${exit.timedOut ? commandTimeoutText(context.config.commandTimeoutSeconds) : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`}`;
+          for (const { index } of commands) noteDenials(index);
+          break;
+        }
       }
-    }
+    };
+    if (context.config.setup.length > 0) await withSetupTurn(workDir, "candidate", runSetup);
   }
   for (const { check, index } of commands) {
     if (check.kind !== "command") continue;

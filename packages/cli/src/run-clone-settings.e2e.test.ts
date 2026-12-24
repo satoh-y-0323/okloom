@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { INCIDENT_FIELDS } from "./incident.ts";
 import {
   configOf,
   evaluator,
@@ -103,6 +104,76 @@ test("参照を reftable で持つリポジトリでも、PR まで進む", { sk
   assert.equal(git(["rev-parse", "--show-ref-format"], f.user), "reftable");
   f.gh([issueOf(1)]);
   const result = runSync(f, "app", [worker("ok"), evaluator], ["--no-merge"]);
+  assert.equal(result.status, 0, result.detail);
+  assert.equal(runOf(f, 1).status, "pr_created", result.detail);
+});
+
+/** hook に worktree のパスを書く setup（pre-commit install などと同じ形） */
+const HOOK_SETUP = `import { execFileSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
+const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
+const hooks = git("rev-parse", "--path-format=absolute", "--git-common-dir") + "/hooks";
+mkdirSync(hooks, { recursive: true });
+writeFileSync(hooks + "/pre-push", "#!/bin/sh\\n# " + process.cwd() + "\\n", { mode: 0o755 });
+`;
+
+test("setup が hook に worktree のパスを書いても、再現テストとやり直しを通って PR まで進む", () => {
+  const f = fixture("hook-path", {
+    "app/.okloom/config.json": JSON.stringify({
+      ...configOf("example:app"),
+      setup: ["node setup.mjs"],
+    }),
+    "app/setup.mjs": HOOK_SETUP,
+  });
+  const body = INCIDENT_FIELDS.map(({ label }) => `### ${label}\n\n1. ${label}の中身`).join("\n\n");
+  f.gh([{ ...issueOf(1), body, labels: ["okloom", "example:app", "incident"] }]);
+  const ok = worker("ok");
+  const test = `import { readFileSync } from "node:fs";
+process.exit(readFileSync("src/value.txt", "utf8").trim() === "ok" ? 0 : 1);
+`;
+  const verdict = (result: "pass" | "fail") => ({
+    ...evaluator,
+    structuredOutput: {
+      criteria: [1, 2, 3].map((index) => ({
+        index,
+        result,
+        reason: "理由",
+        evidence: ["src/value.txt"],
+      })),
+      concerns: [],
+      summary: "まとめ",
+    },
+  });
+  const result = runSync(
+    f,
+    "app",
+    [
+      { ...ok, writeFiles: { ...ok.writeFiles, "tests/value.mjs": test } },
+      verdict("fail"),
+      { ...ok, writeFiles: { "src/more.txt": "more\n" } },
+      verdict("pass"),
+    ],
+    ["--no-merge"],
+  );
+  assert.equal(result.status, 0, result.detail);
+  const record = runOf(f, 1);
+  assert.equal(record.status, "pr_created", result.detail);
+  assert.deepEqual(
+    record.attempts.map((a) => a.outcome),
+    ["evaluator_failed", "passed"],
+    result.detail,
+  );
+});
+
+test("実行権だけを変えたファイルがあっても、PR まで進む", () => {
+  const f = fixture("mode-only", { "app/run.sh": "#!/bin/sh\necho 1\n" });
+  f.gh([issueOf(1)]);
+  const mode = [
+    ["git", "update-index", "--chmod=+x", "run.sh"],
+    ["git", "commit", "--quiet", "-m", "実行権"],
+    ["git", "checkout", "--", "."],
+  ];
+  const result = runSync(f, "app", [worker("ok", mode), evaluator], ["--no-merge"]);
   assert.equal(result.status, 0, result.detail);
   assert.equal(runOf(f, 1).status, "pr_created", result.detail);
 });

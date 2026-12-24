@@ -192,6 +192,7 @@ test("動かせないと宣言した E2E は、1 回も動かさずに未確認�
     declaration: parsed({ notRunnable: "データの向き先を変えられない" }),
     config: config.config,
     repoTop: dir,
+    baseCommit: "HEAD",
     dir: join(dir, "never"),
     projectPath: ".",
     changed: [],

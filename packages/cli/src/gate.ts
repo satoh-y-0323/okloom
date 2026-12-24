@@ -62,7 +62,7 @@ import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path
 import type { BaselineFormatting } from "./baseline-format.ts";
 import { killTree } from "./claude.ts";
 import { withheldTokensNote, withoutCloudCredentials } from "./cloud-env.ts";
-import { commitIdOf, judgedNameStatus, judgedNumstat, verifyCommits } from "./commit-view.ts";
+import { commitIdsOf, judgedNameStatus, judgedNumstat, verifyCommits } from "./commit-view.ts";
 import {
   type BaselineChange,
   baselineReportChanges,
@@ -108,8 +108,10 @@ import {
   assertWorktreeUnchanged,
   checkedCwd,
   guardWorktree,
+  needsBaseSetup,
   runGit,
   WorktreeChangedError,
+  withSetupTurn,
   worktreeContentStatus,
 } from "./worktree-guard.ts";
 import { discardScratchWorktree, pruneWorktrees } from "./worktree-removal.ts";
@@ -967,10 +969,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir);
   if (!status.ok) return fail("worktree", "git_error", status.error);
   // 判定するコミットの中身を ID と照らし、作業ツリーのすべてのファイルを、index の控えに頼らずにコミットと比べる（#438）
-  const judgedCommits = [
-    commitIdOf(worktreeDir, options.baseRef),
-    commitIdOf(worktreeDir, "HEAD"),
-  ] as const;
+  const judgedCommits = commitIdsOf(worktreeDir, [options.baseRef, "HEAD"]) as [string, string];
   verifyCommits(worktreeDir, ...judgedCommits);
   let compared: string[];
   try {
@@ -1078,17 +1077,31 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
    * at を渡すと、そのディレクトリで動かし、記録を at.sink に入れる（再現テストのベースのコミット。差分テストの
    * 記録との違いも失敗に数える）。ログの名前の前に at.logPrefix を付ける
    */
+  type RunAt = {
+    readonly cwd: string;
+    readonly sink: CommandRun[];
+    readonly logPrefix: string;
+    readonly sandbox?: SandboxSession | null;
+    /** 動かすコードがベースのコミットだけか */
+    readonly base: boolean;
+  };
   const runCommands = async (
     stage: CommandStage,
     list: readonly string[],
     timeoutMs: number,
     logSuffix: string,
-    at?: {
-      readonly cwd: string;
-      readonly sink: CommandRun[];
-      readonly logPrefix: string;
-      readonly sandbox?: SandboxSession | null;
-    },
+    at?: RunAt,
+  ): Promise<GateFailure | null> => {
+    const run = () => runInOrder(stage, list, timeoutMs, logSuffix, at);
+    if (stage !== "setup" || list.length === 0) return run();
+    return withSetupTurn(at?.cwd ?? projectAbs, at?.base === true ? "base" : "candidate", run);
+  };
+  const runInOrder = async (
+    stage: CommandStage,
+    list: readonly string[],
+    timeoutMs: number,
+    logSuffix: string,
+    at: RunAt | undefined,
   ): Promise<GateFailure | null> => {
     const session = at?.sandbox === undefined ? options.sandbox : at.sandbox;
     const sink = at?.sink ?? commands;
@@ -1211,6 +1224,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
         sink: ran,
         logPrefix: "sandbox-base-",
         sandbox: scope,
+        base: true,
       };
       for (const [stage, list] of stages) {
         if (stage === "check") continue;
@@ -1395,12 +1409,34 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   const baseCommands: CommandRun[] = [];
   let baseFailure: GateFailure | null = null;
   try {
+    const baseProject = resolve(baseDir, options.projectDir);
+    const setupTimeoutMs = options.timeoutMs?.setup ?? config.commandTimeoutSeconds * 1000;
+    const at = { cwd: baseProject, sink: baseCommands, logPrefix: "reproduce-", base: false };
+    if (modeOf("setup") !== "off" && needsBaseSetup(baseDir)) {
+      // 再現テストを載せる前の setup。hook に worktree のパスを書く道具のため
+      const failed = await runCommands("setup", config.setup, setupTimeoutMs, "", {
+        ...at,
+        sink: [],
+        logPrefix: "reproduce-base-",
+        base: true,
+      });
+      if (failed !== null) {
+        return reproduceFail(
+          "reproduction_setup_failed",
+          `ベースのコミットで setup が落ちたので、再現テストを動かせませんでした（${failed.reason}）`,
+          {
+            command: failed.command,
+            paths: testPaths,
+            outputTail: failed.outputTail,
+            logFile: failed.logFile,
+          },
+        );
+      }
+    }
     // 再現テストだけを、作業役のコミットの中身でベースに載せる（足したものは足す）
     verifyCommits(worktreeDir, ...judgedCommits);
     const overlay = git(["checkout", head.stdout.trim(), "--", ...testPaths.map(literal)], baseDir);
     if (!overlay.ok) return reproduceFail("git_error", overlay.error);
-    const baseProject = resolve(baseDir, options.projectDir);
-    const at = { cwd: baseProject, sink: baseCommands, logPrefix: "reproduce-" };
     for (const [stage, list] of stages) {
       if (modeOf(stage) === "off") continue;
       const timeoutMs = options.timeoutMs?.[stage] ?? config.commandTimeoutSeconds * 1000;

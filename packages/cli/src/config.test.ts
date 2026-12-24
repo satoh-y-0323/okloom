@@ -819,6 +819,9 @@ test("projectCommandEnv：ランナーの内部の変数を除き、差分テス
     OKLOOM_SECURITY_ID: "GHSA-1",
     OKLOOM_BASELINE_REPORT: "inherited.json",
     CLAUDE_PROJECT_DIR: "/outer",
+    // プログラムの探し方を変える変数と、Okloom が足した印（#438）
+    NoDefaultCurrentDirectoryInExePath: "1",
+    OKLOOM_SEARCH_PATH_ONLY: "1",
     OKLOOM_GH: "gh",
   };
   // 差分テストではないコマンド：受け継いだ報告の置き場所も、渡された置き場所も渡さない

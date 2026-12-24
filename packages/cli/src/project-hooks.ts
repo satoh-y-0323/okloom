@@ -5,7 +5,7 @@
  */
 import { type Dirent, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { runGit } from "./worktree-guard.ts";
+import { gitCommonDir, runGit } from "./worktree-guard.ts";
 
 /** ランナーの git（worktree の作成・ベースの取り込み・push）が、ふつうなら動かす hook */
 const RUNNER_HOOKS = new Set(["post-checkout", "pre-merge-commit", "post-merge", "pre-push"]);
@@ -24,9 +24,7 @@ function hooksDirOf(repoRoot: string): string | null {
     if (configured[i] !== "command line:") found = configured[i + 1] ?? null;
   }
   if (found !== null) return resolve(repoRoot, found);
-  const common = runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], {
-    cwd: repoRoot,
-  });
+  const common = gitCommonDir(repoRoot);
   return common.status === 0 ? join(common.stdout.trim(), "hooks") : null;
 }
 

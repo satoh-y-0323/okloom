@@ -925,6 +925,7 @@ async function build(input: {
             declaration: read.value,
             config,
             repoTop: top,
+            baseCommit: base.commit,
             dir: `${worktree}-first-e2e`,
             projectPath: projectDir,
             changed: filesSince(worktree, base.commit).changed,

@@ -91,6 +91,7 @@ async function check(options: {
     declaration: parsed.value,
     config: config.config,
     repoTop: repo,
+    baseCommit: git(["rev-parse", "HEAD"], repo),
     dir: join(root, `${name}-worktree`),
     projectPath: ".",
     changed: options.changed ?? [],

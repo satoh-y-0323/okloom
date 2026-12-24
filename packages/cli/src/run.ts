@@ -65,7 +65,7 @@ import { cleanRun } from "./clean.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
 import { readTokensNotice, readTokensOf, withheldTokensNote } from "./cloud-env.ts";
-import { assertReadyToPush, judgedNumstat, verifyCommits } from "./commit-view.ts";
+import { assertReadyToPush, judgedNumstat } from "./commit-view.ts";
 import {
   type BaselineChange,
   CONFIG_FILE,
@@ -331,6 +331,7 @@ import {
   runGit,
   WorktreeChangedError,
   watchWorker,
+  withSetupTurn,
 } from "./worktree-guard.ts";
 import { removeWorktree } from "./worktree-removal.ts";
 
@@ -1744,6 +1745,8 @@ export const SETUP_LOG_DIR = "setup";
  */
 export async function runSetupBeforeWorker(options: {
   readonly commands: readonly string[];
+  /** 動かす worktree（中身はベースのコミット） */
+  readonly worktree: string;
   readonly workDir: string;
   readonly runDir: string;
   readonly env: NodeJS.ProcessEnv;
@@ -1754,8 +1757,14 @@ export async function runSetupBeforeWorker(options: {
   /** 落ちたときに、サンドボックスが止めたものと直し方を添える（sandbox.ts の failureNote） */
   readonly explain?: (logPath: string) => Promise<SandboxFailureNote | null>;
 }): Promise<EnvironmentFailureRecord | null> {
+  if (options.commands.length === 0) return null;
+  return withSetupTurn(options.worktree, "base", () => runSetupCommands(options));
+}
+
+async function runSetupCommands(
+  options: Parameters<typeof runSetupBeforeWorker>[0],
+): Promise<EnvironmentFailureRecord | null> {
   const { commands, workDir, runDir, env, output, timeoutMs } = options;
-  if (commands.length === 0) return null;
   mkdirSync(join(runDir, SETUP_LOG_DIR), { recursive: true });
   const encoding = systemFallbackEncoding();
   for (const [index, command] of commands.entries()) {
@@ -2231,6 +2240,7 @@ async function runAttempts(
     };
     perfBase = runSetupBeforeWorker({
       commands: config.setup,
+      worktree: baseWorktree,
       workDir: base.workDir,
       runDir: join(runDir, PERF_BASE_DIR),
       env,
@@ -2263,6 +2273,7 @@ async function runAttempts(
   const setupFailure = await runSetupBeforeWorker({
     // 新規アプリの骨組み（decisions.md「#346」）は、ベースにまだ入れる依存がない。setup はゲートが骨組みに動かす
     commands: scaffold === null ? config.setup : [],
+    worktree,
     workDir,
     runDir,
     env,
@@ -3370,8 +3381,7 @@ export function judgePassed(input: {
   const { worktree } = summary;
   const range = `${summary.base.commit}..${input.headCommit}`;
   const commits = git(["log", "--reverse", "--format=%H %s", range], worktree);
-  // 検証の後に、同じ clone で動くほかの作業役がオブジェクトを変えていないことも確かめる（#438）
-  verifyCommits(worktree, summary.base.commit, input.headCommit);
+  // 検証の後に、同じ clone で動くほかの作業役がオブジェクトを変えていないことも、judgedNumstat が確かめる（#438）
   const changes = parseNumstat(judgedNumstat(worktree, summary.base.commit, input.headCommit));
   const { gate } = input;
   const e2e = {
