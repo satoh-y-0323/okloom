@@ -25,12 +25,13 @@
  */
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { isEvidencePath, readConfigAtRef } from "./config.ts";
 import { findProcessesIn, formatSweep, sweepLeftoverProcesses } from "./leftover-processes.ts";
 import { type Liveness, livenessOf } from "./liveness.ts";
+import { staysInside } from "./real-path.ts";
 import { evalsDirOf, type RunRecord, readRunRecords, runsDirOf } from "./records.ts";
 import {
   claimLockName,
@@ -146,6 +147,10 @@ function removeLeftoverEvidence(run: RunRecord): void {
     (entry) => entry.startsWith("?? ") && isEvidencePath(config, run.projectDir, entry.slice(3)),
   );
   if (!onlyEvidence) return;
+  // 途中がリンクで worktree の外に出る置き場所には触れない（removeWorktree が未コミットとして断る）
+  const inside = (path: string): boolean =>
+    staysInside(run.worktree, dirname(join(run.worktree, run.projectDir, path)));
+  if (!config.e2e.evidence.every(inside)) return;
   for (const path of config.e2e.evidence) {
     rmSync(join(run.worktree, run.projectDir, path), { recursive: true, force: true });
   }

@@ -7,7 +7,8 @@
  * 置き換えたりするときは両方を使う。
  */
 
-import { realpathSync } from "node:fs";
+import { lstatSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, relative, sep } from "node:path";
 
 /** パスと、その実体のパス（シンボリックリンクと短い名前を解いたもの）。同じなら 1 つ。存在しなければ渡したパスだけ */
 export function withRealPath(path: string): string[] {
@@ -17,4 +18,30 @@ export function withRealPath(path: string): string[] {
   } catch {
     return [path];
   }
+}
+
+/**
+ * path の実体が root の中にあるか。まだないパスは、あるところまでの親で決める。途中にリンク（Windows のジャンクションも）が
+ * あって外を指すか、リンクの先がないなら false。作業役のコードが動いた場所でランナーがファイルを書く・消す・読む前に使う
+ * （docs/decisions.md「#432」）
+ */
+export function staysInside(root: string, path: string): boolean {
+  let current = path;
+  while (lstatSync(current, { throwIfNoEntry: false }) === undefined) {
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
+  try {
+    const rel = relative(realpathSync.native(root), realpathSync.native(current));
+    return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  } catch {
+    return false;
+  }
+}
+
+/** root の中の通常のファイルか。リンクと、別の場所にも名前のあるファイル（ハードリンク）は false */
+export function isPlainFileInside(root: string, path: string): boolean {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  return stat?.isFile() === true && stat.nlink === 1 && staysInside(root, path);
 }

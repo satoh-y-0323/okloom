@@ -130,6 +130,7 @@ import {
   tallyInspections,
 } from "./trace-inspection.ts";
 import { checkedCwd, guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { dropLinks } from "./worktree-links.ts";
 import { removeWorktree } from "./worktree-removal.ts";
 
 /** result.json の版。形を変えたら上げ、decisions.md に書く（3：ハーネスを、動いている CLI の場所から記録する。M4 #119） */
@@ -1738,6 +1739,7 @@ async function runCase(
       gitRaw(["diff", "--binary", base, "HEAD"], worktree),
     );
     // コミットしていない残りは確かめる前に捨てる（検証と同じく、コミットだけを見る）
+    dropLinks(worktree);
     git(["reset", "--hard", "--quiet", "HEAD"], worktree);
     git(["clean", "-fdq"], worktree);
     // 試行のループのサンドボックスはもう閉じているので、同じ設定で開き直す

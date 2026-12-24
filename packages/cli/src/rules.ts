@@ -49,6 +49,7 @@ import {
   renderRulesSkill,
   updateConfigText,
 } from "./rule-sorting.ts";
+import { dropLinks, removeCreatedPath } from "./worktree-links.ts";
 import { discardScratchWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
@@ -185,12 +186,13 @@ async function formatOurs(
     const attempt = await execute(command, join(worktree, projectDir), formatters.timeoutMs);
     results.push(`${command}（${outcomeOf(attempt)}）`);
   }
+  dropLinks(worktree);
   const others = mustGit(["diff", "--name-only", "-z"], worktree)
     .split("\0")
     .filter((f) => f !== "" && !ours.includes(f));
   if (others.length > 0) mustGit(["checkout", "--", ...others], worktree);
   for (const created of untracked().filter((f) => !before.has(f))) {
-    rmSync(join(worktree, created), { force: true });
+    removeCreatedPath(worktree, created, before);
   }
   const restored: string[] = [];
   for (const [file, text] of written) {

@@ -16,6 +16,7 @@ import {
 } from "./mutation.ts";
 import type { SandboxSession } from "./sandbox.ts";
 import { loadPacks } from "./stack-pack.ts";
+import { makeOutside } from "./testing/outside-link.ts";
 
 let dir: string;
 before(() => {
@@ -238,6 +239,19 @@ test("worktree が動かす前と違えば HEAD に戻し、動かす前から�
   assert.ok(existsSync(join(repo, "evidence", "keep.txt")));
   // 変わっていなければ何もしない
   assert.deepEqual(restoreWorktree(repo, before), { changed: [], restored: true, error: null });
+});
+
+test("道具がディレクトリをリンクに替えても HEAD に戻し、外のファイルは変えない", () => {
+  const repo = repoWith("restore-link", { "src/a.ts": "export const a = 1;\n" });
+  const outside = makeOutside(join(dir, "outside"), { "a.ts": "外\n", "keep.txt": "外\n" });
+  const before = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], repo);
+  execFileSync(process.execPath, ["-e", outside.linkCode("src")], { cwd: repo, timeout: 30_000 });
+  execFileSync(process.execPath, ["-e", outside.linkCode("made")], { cwd: repo, timeout: 30_000 });
+  const restore = restoreWorktree(repo, before);
+  assert.equal(restore.restored, true, JSON.stringify(restore));
+  outside.assertKept();
+  assert.equal(readFileSync(join(repo, "src", "a.ts"), "utf8"), "export const a = 1;\n");
+  assert.ok(!existsSync(join(repo, "made")));
 });
 
 const FAKE = join(import.meta.dirname, "testing", "fake-mutation.ts");

@@ -16,6 +16,7 @@ import { DEFAULT_APPROVAL } from "./readiness.ts";
 import { fakeClaudeLog, fakeGhLog, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeScript } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
+import { makeOutside } from "./testing/outside-link.ts";
 import { RULE_CASES } from "./testing/rule-cases.ts";
 
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
@@ -305,6 +306,7 @@ test("claude の応答の形が違えば何も push せず、ベースに設定�
 });
 
 /** `.okloom/` の JSON をタブの字下げに整えるフォーマッター。--write のときは Okloom のファイル以外（notes.txt）も変える */
+const outside = makeOutside(join(workDir, "outside"), { "a.txt": "外\n", "keep.txt": "外\n" });
 const formatter = `const fs = require("node:fs");
 const path = require("node:path");
 const files = [];
@@ -320,6 +322,8 @@ walk(".okloom");
 const want = (p) => JSON.stringify(JSON.parse(fs.readFileSync(p, "utf8")), null, "\\t") + "\\n";
 if (process.argv.includes("--write")) {
   for (const p of files) fs.writeFileSync(p, want(p));
+  // 管理しているディレクトリも、外へのリンクに替える
+  ${outside.linkCode("docs")}
   fs.appendFileSync("notes.txt", "formatted\\n");
 } else {
   const bad = files.filter((p) => fs.readFileSync(p, "utf8") !== want(p));
@@ -351,6 +355,7 @@ test("Okloom が書いた JSON は、コマンドの報告の整形のコマン�
       }),
       "scripts/fmt.cjs": formatter,
       "notes.txt": "notes\n",
+      "docs/a.txt": "a\n",
     },
   });
   // コマンドの報告（整形のコマンドを check から外したもの）を作り、設定と一緒にベースに入れる
@@ -377,6 +382,8 @@ test("Okloom が書いた JSON は、コマンドの報告の整形のコマン�
   assert.match(show(".okloom/rule-checks.json"), /^\{\n\t"version": 1,/);
   assert.match(show(".okloom/config.json"), /\n\t"check": \{\n\t\t"commands": \[/);
   assert.equal(show("notes.txt"), "notes", "Okloom のファイル以外は変えない");
+  assert.equal(show("docs/a.txt"), "a");
+  outside.assertKept(result.detail);
   assert.deepEqual(
     git(["diff", "--name-only", `main...${pr.head}`], origin)
       .split("\n")

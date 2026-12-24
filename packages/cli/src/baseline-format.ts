@@ -25,6 +25,7 @@ import {
   readReadinessFile,
 } from "./readiness.ts";
 import { worktreeGit } from "./worktree-guard.ts";
+import { dropLinks, removeCreatedPath } from "./worktree-links.ts";
 
 /** 整形のコマンドを動かした結果 */
 export type FormatterRun = {
@@ -147,13 +148,14 @@ export async function formatRecordedBaseline(
     commands.push({ command, outcome: outcomeOf(attempt) });
   }
   // 記録のファイル以外への変更は戻す
+  dropLinks(worktree);
   const others = git(["diff", "--name-only", "-z", "HEAD"], worktree)
     .split("\0")
     .filter((f) => f !== "" && f !== path);
   if (others.length > 0) git(["checkout", "HEAD", "--", ...others], worktree);
   // 整形のコマンドが新しく作った、git の管理外のファイルも消す（無視されたファイルはそのまま）
   for (const created of untracked().filter((f) => !before.has(f))) {
-    rmSync(join(worktree, created), { force: true });
+    removeCreatedPath(worktree, created, before);
   }
 
   const formatted = readFileSync(file, "utf8");

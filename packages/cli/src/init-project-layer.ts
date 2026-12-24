@@ -74,6 +74,7 @@ import {
 import { readStackFile, STACK_FILE, type StackFile } from "./stack.ts";
 import { repoViewOf } from "./stack-detect.ts";
 import { loadPacks, type StackPack } from "./stack-pack.ts";
+import { dropLinks } from "./worktree-links.ts";
 import { discardScratchWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
@@ -385,6 +386,7 @@ async function checkProject(
     mustGit(["add", "--", ...ours], dir);
     const before = new Map(ours.map((file) => [file, readText(join(dir, file))]));
     const step = await run(command);
+    dropLinks(dir);
     const changed = mustGit(["diff", "--name-only", "--relative", "-z"], dir)
       .split("\0")
       .filter((f) => f !== "");

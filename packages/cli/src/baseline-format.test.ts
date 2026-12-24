@@ -11,6 +11,7 @@ import {
 } from "./baseline-format.ts";
 import { REWRITES_REASON } from "./command-discovery.ts";
 import { type ProjectReport, type ReadinessFile, shellExecutor } from "./readiness.ts";
+import { makeOutside } from "./testing/outside-link.ts";
 
 const workDir = mkdtempSync(join(tmpdir(), "okloom-baseline-format-"));
 after(() => rmSync(workDir, { recursive: true, force: true }));
@@ -151,6 +152,26 @@ test("formatRecordedBaseline：整形は記録のファイルにだけ効かせ�
   assert.equal(text, `${JSON.stringify(baselineValue, null, "\t")}\n`);
   assert.equal(readFileSync(join(dir, "app", "other.json"), "utf8"), '{ "a": 1 }\n');
   // ほかのファイルの書き換えは戻し、新しく作ったファイルは消す
+  assert.equal(git(["status", "--porcelain"], dir), "M app/.okloom/baseline.json");
+});
+
+test("formatRecordedBaseline：整形のコマンドがディレクトリをリンクに替えても、元に戻し、外のファイルは変えない", async () => {
+  const outside = makeOutside(join(workDir, "outside"), { "a.txt": "外\n", "keep.txt": "外\n" });
+  const dir = prepared(
+    `${FORMATTER.replace("process.exit", "exitWith")}
+${outside.linkCode("docs")}
+${outside.linkCode("made")}
+`.replace("exitWith", "process.exitCode = "),
+  );
+  mkdirSync(join(dir, "app", "docs"));
+  writeFileSync(join(dir, "app", "docs", "a.txt"), "a\n");
+  writeFileSync(join(dir, "app", "docs", "b.txt"), "b\n");
+  git(["add", "app/docs"], dir);
+  git(["commit", "--quiet", "-m", "docs"], dir);
+  const result = await format(dir, formatters("node fmt.cjs"));
+  assert.equal(result.applied, true, result.note);
+  outside.assertKept();
+  assert.equal(readFileSync(join(dir, "app", "docs", "b.txt"), "utf8"), "b\n");
   assert.equal(git(["status", "--porcelain"], dir), "M app/.okloom/baseline.json");
 });
 

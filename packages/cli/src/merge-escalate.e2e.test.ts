@@ -4,6 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { INCIDENT_FIELDS } from "./incident.ts";
 import { runCli } from "./testing/cli-run.ts";
@@ -19,6 +20,7 @@ import {
   runSync,
   worker,
 } from "./testing/merge-e2e-fixture.ts";
+import { makeOutside } from "./testing/outside-link.ts";
 
 test("衝突：取り込むと衝突したらマージせず、PR に okloom:needs-review を付けて衝突したファイルをコメントする", () => {
   const f = fixture("conflict");
@@ -57,6 +59,27 @@ test("衝突：取り込むと衝突したらマージせず、PR に okloom:nee
     git(["rev-parse", `refs/heads/${run.branch}`], f.remote),
     run.attempts.at(-1)?.headCommit,
   );
+});
+
+test("取り込みの前に、管理しているディレクトリがリンクに替わっていたら、worktree を書き換えずに人に回す", {
+  skip:
+    process.platform === "win32"
+      ? false
+      : "git が変更として数えるので、取り込みの前に評価役の段で止まる",
+}, () => {
+  const f = fixture("linked");
+  const side = f.sideCommit({ "app/src/other.txt": "other\n" });
+  const outside = makeOutside(join(f.dir, "outside"), { "value.txt": "ok\n" });
+  f.gh([issueOf(4)]);
+  const result = runSync(f, "app", [
+    worker("ok", [f.pushSide()]),
+    { ...evaluator, commands: [["node", "-e", outside.linkCode("src")]] },
+  ]);
+  outside.assertKept(result.detail);
+  assert.equal(f.remoteMain(), side);
+  const run = runOf(f, 4);
+  assert.equal(run.merge?.status, "needs_review", result.detail);
+  assert.match(run.merge?.rounds[0]?.error ?? "", /リンクに替わっている.*app\/src/, result.detail);
 });
 
 test("取り込み後の不合格：取り込んだ後の ①② で落ちたらマージせず、落ちた理由を PR にコメントして人に回す", () => {

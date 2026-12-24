@@ -5,7 +5,15 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -13,6 +21,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type * as Gate from "./gate.ts";
 import type * as OutputEncoding from "./output-encoding.ts";
 import type * as Sandbox from "./sandbox.ts";
+import { makeOutside } from "./testing/outside-link.ts";
 import { killForTest, processLog } from "./testing/process-log.ts";
 import { pidAlive, waitUntil } from "./testing/wait.ts";
 
@@ -726,6 +735,22 @@ test("証拠の置き場所が .gitignore になくても、そこに残った�
   // E2E が作った証拠は、ゲートの後も管理外のファイルとして残る。続けてかけ直しても同じく合格する
   const again = await gate(repo, base);
   assert.equal(again.ok, true, again.failure?.reason);
+});
+
+test("証拠の置き場所の途中が worktree の外へのリンクなら、何も消さずに不合格", async () => {
+  const outside = makeOutside(join(workDir, "evidence-outside"), { results: "外\n" });
+  const { repo, base } = makeRepo("evidence-linked", {
+    e2e: { commands: ["node e2e.mjs"], evidence: ["out/results"] },
+  });
+  write(repo, { "app/.gitignore": "out\n", "app/src/value.txt": "ok\n" });
+  commit(repo, "value を ok にする");
+  symlinkSync(outside.dir, join(repo, "app", "out"), "junction");
+  const result = await gate(repo, base);
+  assert.equal(result.ok, false);
+  assert.equal(result.failure?.stage, "worktree");
+  assert.match(result.failure?.reason ?? "", /証拠の置き場所（out\/results）の途中/);
+  assert.deepEqual(result.failure?.paths, ["out/results"]);
+  outside.assertKept();
 });
 
 test("証拠の置き場所の外に残ったファイルは、これまでどおり未コミットで不合格", async () => {

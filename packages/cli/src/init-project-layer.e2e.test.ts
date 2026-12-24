@@ -18,6 +18,7 @@ import type { ReadinessFile } from "./readiness.ts";
 import { fakeClaudeLog, fakeGhLog, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeScript } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
+import { makeOutside } from "./testing/outside-link.ts";
 
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
@@ -295,6 +296,7 @@ test("init から PR まで：計画だけでは何も書かず、--run で作�
  * なければ確かめる。整形の形はタブの字下げで、Okloom の JSON.stringify（2 文字の空白）と合わない。
  * 書き換えるときは、Okloom のファイル以外（notes.txt と、追跡していない fmt-cache.txt）も変える
  */
+const outside = makeOutside(join(workDir, "outside"), { "a.txt": "外\n", "keep.txt": "外\n" });
 const formatter = `const fs = require("node:fs");
 const path = require("node:path");
 const files = [];
@@ -310,6 +312,8 @@ walk(".okloom");
 const want = (p) => JSON.stringify(JSON.parse(fs.readFileSync(p, "utf8")), null, "\\t") + "\\n";
 if (process.argv.includes("--write")) {
   for (const p of files) fs.writeFileSync(p, want(p));
+  // 管理しているディレクトリも、外へのリンクに替える
+  ${outside.linkCode("docs")}
   fs.appendFileSync("notes.txt", "formatted\\n");
   fs.writeFileSync("fmt-cache.txt", "cache");
 } else {
@@ -324,7 +328,7 @@ if (process.argv.includes("--write")) {
 test("PR の中身で setup・整形・check を動かし、整形は Okloom のファイルにだけ効かせてコミットする", () => {
   const { origin, repo, state } = setUp("formatted", {
     scripts: { check: "node scripts/fmt.cjs", format: "node scripts/fmt.cjs --write" },
-    files: { "scripts/fmt.cjs": formatter, "notes.txt": "notes\n" },
+    files: { "scripts/fmt.cjs": formatter, "notes.txt": "notes\n", "docs/a.txt": "a\n" },
   });
   const readiness = JSON.parse(
     readFileSync(join(repo, ".okloom/readiness.json"), "utf8"),
@@ -369,6 +373,8 @@ test("PR の中身で setup・整形・check を動かし、整形は Okloom の
     assert.equal(text, JSON.stringify(JSON.parse(text), null, "\t"));
   }
   assert.equal(show("notes.txt"), "notes");
+  assert.equal(show("docs/a.txt"), "a");
+  outside.assertKept(result.detail);
   const changed = git(["diff", "--name-only", "main", pr.head], origin).split("\n").sort();
   assert.deepEqual(changed, [
     ".claude/skills/verify/SKILL.md",
@@ -413,7 +419,7 @@ test("PR の中身で setup・整形・check を動かし、整形は Okloom の
 test("整形のコマンドがなく check が通らなければ、PR の本文の頭で知らせて出力を載せる", () => {
   const { repo, state } = setUp("unformatted", {
     scripts: { check: "node scripts/fmt.cjs" },
-    files: { "scripts/fmt.cjs": formatter, "notes.txt": "notes\n" },
+    files: { "scripts/fmt.cjs": formatter, "notes.txt": "notes\n", "docs/a.txt": "a\n" },
   });
   const claudeScript = script("unformatted-claude", { runs: [{ structuredOutput: draft }] });
   const result = okloom(["--project-layer", "--run"], repo, {
