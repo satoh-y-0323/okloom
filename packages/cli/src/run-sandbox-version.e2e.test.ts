@@ -7,12 +7,11 @@
  * いままでどおり自動マージまで進むことを確かめる
  */
 import assert from "node:assert/strict";
-import { cpSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { LABEL_NEEDS_REVIEW } from "./forge.ts";
 import { SRT_PACKAGE, SRT_VERSION } from "./sandbox.ts";
-import { cliEntry, runCli } from "./testing/cli-run.ts";
+import { runCli } from "./testing/cli-run.ts";
+import { cliWithFakeSrt } from "./testing/fake-srt.ts";
 import {
   configOf,
   evaluator,
@@ -20,67 +19,20 @@ import {
   issueOf,
   runArgs,
   runOf,
-  workDir,
   worker,
 } from "./testing/merge-e2e-fixture.ts";
 
 const sandboxed = process.platform === "linux" || process.platform === "darwin";
 const INSTALL = `npm install ${SRT_PACKAGE}@${SRT_VERSION}`;
 
-/**
- * 偽の srt。broken なら、使い始めるところで例外になる。macOS の settle が待つ印（起こした書き込みの違反）は、すぐに届ける
- */
-const fakeSrt = (broken: boolean): string => `
-let listener = () => {};
-let violations = [];
-export const SandboxManager = {
-  initialize: async () => {},
-  isSupportedPlatform: () => true,
-  checkDependencies: () => ({ warnings: [], errors: [] }),
-  wrapWithSandbox: async (command, _shell, _config, _signal, options) => {
-    if (${broken}) throw new Error("偽の srt は形が違う");
-    if (options?.commandText === "okloom-sandbox-mark") {
-      violations = [...violations, { line: "deny file-write-create /mark", encodedCommand: options.commandId }];
-      listener(violations);
-    }
-    return command;
-  },
-  registerCommandNetworkLists: () => {},
-  unregisterCommandNetworkLists: () => {},
-  getSandboxViolationStore: () => ({
-    getViolationsForCommand: (id) => violations.filter((v) => v.encodedCommand === id),
-    subscribe: (next) => { listener = next; return () => {}; },
-  }),
-  getConfig: () => undefined,
-  updateConfig: () => {},
-  cleanupAfterCommand: () => {},
-  reset: async () => {},
-};
-`;
-
 /** CLI の写しと偽の srt を置き、1 件の Issue を動かす */
 function start(name: string, version: string, broken: boolean) {
-  assert.ok(
-    existsSync(cliEntry),
-    `${cliEntry} がありません。先に npm run build を実行してください`,
-  );
-  const cli = join(workDir, `${name}-cli`);
-  const source = dirname(dirname(cliEntry));
-  for (const part of ["dist", "packs", "package.json"]) {
-    cpSync(join(source, part), join(cli, part), { recursive: true });
-  }
-  const srt = join(cli, "node_modules", ...SRT_PACKAGE.split("/"));
-  mkdirSync(srt, { recursive: true });
-  writeFileSync(
-    join(srt, "package.json"),
-    JSON.stringify({ name: SRT_PACKAGE, version, type: "module", main: "index.js" }),
-  );
-  writeFileSync(join(srt, "index.js"), fakeSrt(broken));
+  const entry = cliWithFakeSrt(name, version, broken);
   const config = { ...configOf("example:app"), modes: { sandbox: "enforce" } };
   const f = fixture(name, { "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n` });
   f.gh([issueOf(1)]);
   const { args, options } = runArgs(f, "app", [worker("ok"), evaluator]);
-  const result = runCli(args, { ...options, entry: join(cli, "dist", "okloom.js") });
+  const result = runCli(args, { ...options, entry });
   const run = runOf(f, 1);
   const detail = `${JSON.stringify(run.sandbox, null, 2)}\n${result.detail}`;
   assert.equal(result.status, 0, detail);

@@ -44,6 +44,7 @@ import {
   srtVersionProblem,
   stageHosts,
   unsupportedReason,
+  unwritableIn,
   urlHostsIn,
 } from "./sandbox.ts";
 import { loadPacks } from "./stack-pack.ts";
@@ -533,7 +534,7 @@ test("macOS では、印の違反が届くまで待つ。届かなければ、�
   assert.deepEqual(session.record().commands[0]?.denied, [late]);
   assert.equal(session.record().commands.length, 1);
   assert.equal(
-    session.record().unverified.some((text) => text.includes("届ききったか")),
+    session.record().unverified.some((text) => text.includes("読めているか")),
     false,
   );
   marks = 0;
@@ -543,7 +544,120 @@ test("macOS では、印の違反が届くまで待つ。届かなければ、�
   const never = await openFake(silent.srt, "darwin", 50);
   await never.wrapper("check", dir)?.wrap("check command");
   await never.close();
-  assert.ok(never.record().unverified.some((text) => text.includes("届ききったか")));
+  assert.ok(never.record().unverified.some((text) => text.includes("読めているか")));
+});
+
+/** 印のコマンドが本当に動いたときだけ、印の違反を届ける偽の srt */
+function markingSrt(place: string) {
+  const fake = fakeSrt(() => {});
+  const marks: string[] = [];
+  const manager = fake.srt.SandboxManager;
+  manager.wrapWithSandbox = async (_command, _shell, _config, _signal, options) => {
+    if (options?.commandText !== "okloom-sandbox-mark") return "exit 0";
+    marks.push(options.commandId ?? "");
+    return `echo ran> "${join(place, `mark-${marks.length}`)}"`;
+  };
+  manager.cleanupAfterCommand = () => {
+    const id = marks.at(-1);
+    if (id !== undefined && existsSync(join(place, `mark-${marks.length}`))) {
+      fake.add(id, "sh(2) deny(1) file-write-create /mark");
+    }
+  };
+  return { srt: fake.srt, marks };
+}
+
+test("macOS の印は、close の前に worktree が消えていても動く。起動できなければ、待たずに確かめられなかったことを残す（#407）", async () => {
+  const place = mkdtempSync(join(dir, "marks-"));
+  const open = (srt: Srt, name: string, gitCommonDir: string) => {
+    const worktree = join(place, name);
+    mkdirSync(worktree);
+    return openSandbox({
+      mode: "enforce",
+      settings: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: [] },
+      worktreeDir: worktree,
+      projectAbs: worktree,
+      gitCommonDir,
+      packs: [],
+      env: claudeEnv,
+      platform: "darwin",
+      loadSrt: async () => srt,
+      srtVersion: () => SRT_VERSION,
+      settleLimitMs: 60_000,
+    });
+  };
+  const unsettled = (session: Awaited<ReturnType<typeof open>>): boolean =>
+    session.record().unverified.some((text) => text.includes("読めているか"));
+
+  const removed = markingSrt(place);
+  const session = await open(removed.srt, "removed", place);
+  (await session.wrapper("setup", join(place, "removed"))?.wrap("setup"))?.finish();
+  rmSync(join(place, "removed"), { recursive: true });
+  await session.close();
+  assert.equal(removed.marks.length, 1);
+  assert.equal(unsettled(session), false);
+
+  const missing = markingSrt(join(place, "nowhere"));
+  const never = await open(missing.srt, "missing", join(place, "no-git"));
+  (await never.wrapper("setup", join(place, "missing"))?.wrap("setup"))?.finish();
+  rmSync(join(place, "no-git"), { recursive: true, force: true });
+  await never.close();
+  // 起こし直していない
+  assert.equal(missing.marks.length, 1);
+  assert.equal(unsettled(never), true);
+});
+
+test("止めた書き込みの記録がなければ、出力に出た OS のエラーとパスから、書けなかった場所を示す（#407）", {
+  skip: process.platform === "win32" && "サンドボックスは Windows では動かない",
+}, async () => {
+  const home = "/home/someone";
+  // 道具や言語ごとに違う形の文
+  const output = [
+    `Error: EPERM: operation not permitted, mkdir '${home}/.demo-tool'`,
+    `PermissionError: [Errno 1] Operation not permitted: '${home}/.cache/demo/a b'`,
+    `open ${home}/.local/share/demo/x.db: read-only file system`,
+    `\u001b[31mtouch: ${home}/.colored\u001b[0m: Operation not permitted`,
+    `Read-only file system (os error 30) at path "${home}/.cargo/.package-cache".`,
+    // 書けないエラーではない・家の外・別のパスの途中・家そのもの・家の外に出るパス
+    `ENOENT: no such file or directory, open '${home}/.missing'`,
+    `cp: /etc/x: Operation not permitted`,
+    `rm: /mnt${home}/.other: Operation not permitted`,
+    `chmod: ${home}/: Operation not permitted`,
+    `rm: ${home}/../else/.x: Operation not permitted`,
+  ].join("\n");
+  assert.deepEqual(unwritableIn(output, home), [
+    `${home}/.demo-tool`,
+    `${home}/.cache/demo/a`,
+    `${home}/.local/share/demo/x.db`,
+    `${home}/.colored`,
+    `${home}/.cargo/.package-cache`,
+  ]);
+
+  const place = mkdtempSync(join(dir, "output-note-"));
+  const log = join(place, "setup.log");
+  for (const platform of ["darwin", "linux"] as const) {
+    const fake = fakeSrt((_id, text, deny) => {
+      if (text === "okloom-sandbox-mark") deny("sh(2) deny(1) file-write-create /mark");
+    });
+    const session = await openFake(fake.srt, platform);
+    (await session.wrapper("setup", dir)?.wrap("setup"))?.finish();
+    writeFileSync(
+      log,
+      `EPERM: operation not permitted, mkdir '${homedir()}/.demo-tool'\nEPERM: operation not permitted, unlink '${join(dir, "inside")}'\n`,
+    );
+    const note = (await session.failureNote(log))?.text ?? "";
+    assert.match(note, /^出力によると.*`~\/\.demo-tool`.*sandbox\.cacheEnv に足す/);
+    // 出力は記録に混ぜない
+    assert.deepEqual(session.record().commands.at(-1)?.denied, []);
+    // 記録があれば、そちらだけを使う
+    fake.add(
+      fake.ids.at(platform === "darwin" ? -2 : -1) ?? "",
+      `deny openat ${homedir()}/.recorded/x`,
+    );
+    const recorded = (await session.failureNote(log))?.text ?? "";
+    assert.match(recorded, /^サンドボックスが、家の.*`~\/\.recorded`/);
+    assert.doesNotMatch(recorded, /出力によると|\.demo-tool/);
+    await session.close();
+  }
 });
 
 test("性能の比較：プロジェクトがサブディレクトリにあっても、ベースの worktree の書き込みの許可は作業役の worktree と同じ（#372）", async () => {
@@ -796,6 +910,77 @@ test("記録し直しの間に止めた接続は、規則 sandbox_unverified で
   const section = formatSandboxSection(quiet);
   assert.match(section, /現在の動作の記録し直しの間に止めた接続先：なし。止めた書き込み 1 件/);
   assert.doesNotMatch(section, /\/Users\/x/);
+});
+
+test("macOS の enforce で記録し直した後、印を起動できないか、上限まで届かなければ人に回す。届けば回さない（#407）", async () => {
+  const place = mkdtempSync(join(dir, "rerecord-marks-"));
+  /** 記録し直しを 1 回動かし、終わった後に settle を呼んだときの、人に回す理由と防げていないこと */
+  const run = async (
+    name: string,
+    options: {
+      readonly arrives: boolean;
+      readonly startable?: false;
+      readonly platform?: "linux";
+      readonly mode?: "observe";
+      readonly rerecord?: false;
+    },
+  ) => {
+    const git = join(place, name);
+    mkdirSync(git);
+    const { srt, marks } = markingSrt(options.arrives ? place : join(place, "nowhere"));
+    const session = await openSandbox({
+      mode: options.mode ?? "enforce",
+      settings: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: [] },
+      worktreeDir: dir,
+      projectAbs: dir,
+      gitCommonDir: git,
+      packs: [],
+      env: claudeEnv,
+      platform: options.platform ?? "darwin",
+      loadSrt: async () => srt,
+      srtVersion: () => SRT_VERSION,
+      settleLimitMs: options.startable === false ? 60_000 : 50,
+    });
+    const extra = options.rerecord === false ? {} : { rerecord: true as const };
+    (await session.wrapper("check", dir, extra)?.wrap("node rounds"))?.finish();
+    if (options.startable === false) rmSync(git, { recursive: true });
+    await session.settle();
+    const items = sandboxUnverifiedItems(session.record());
+    await session.close();
+    return { items, marks: marks.length };
+  };
+  const late = await run("late", { arrives: false });
+  const dead = await run("dead", { arrives: false, startable: false });
+  assert.ok(late.marks >= 1);
+  // settle と close で 1 回ずつ。起こし直していない
+  assert.equal(dead.marks, 2);
+  for (const { items } of [late, dead]) {
+    assert.equal(items.length, 1);
+    assert.match(items[0] ?? "", /止めた接続があったかを確かめられませんでした（macOS のログ/);
+  }
+  // 届いた普通の回・記録し直しのない回・印を使わない observe と Linux では回さない
+  assert.deepEqual((await run("arrived", { arrives: true })).items, []);
+  assert.deepEqual((await run("plain", { arrives: false, rerecord: false })).items, []);
+  assert.deepEqual((await run("observe", { arrives: false, mode: "observe" })).items, []);
+  assert.deepEqual((await run("linux", { arrives: false, platform: "linux" })).items, []);
+});
+
+test("macOS の印より後に動かした記録し直しは、もう一度印が届くまで、確かめられていないとする（#407）", async () => {
+  const { srt } = markingSrt(mkdtempSync(join(dir, "later-marks-")));
+  const session = await openFake(srt, "darwin");
+  const rerecord = async () =>
+    (await session.wrapper("check", dir, { rerecord: true })?.wrap("node rounds"))?.finish();
+  await rerecord();
+  await session.settle();
+  await rerecord();
+  assert.deepEqual(
+    session.record().commands.map((c) => c.unsettled),
+    [undefined, true],
+  );
+  assert.equal(sandboxUnverifiedItems(session.record()).length, 1);
+  await session.settle();
+  assert.deepEqual(sandboxUnverifiedItems(session.record()), []);
+  await session.close();
 });
 
 test("macOS の本物の記録から、接続先が読めた接続だけを人に回す。ふつうの動きと同じ記録では回さない（#383）", () => {
