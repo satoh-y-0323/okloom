@@ -152,6 +152,7 @@ import {
 } from "./issue.ts";
 import { formatSweep, type LeftoverSweep } from "./leftover-processes.ts";
 import { LOCAL_INBOX_DIR, LOCAL_OUTBOX_DIR, type LocalForge } from "./local-forge.ts";
+import { lockNotes } from "./lock-hosts.ts";
 import {
   LOGIN_REFRESH_TIMEOUT_MS,
   type LoginRefresh,
@@ -1935,14 +1936,41 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
   }
 }
 
-/** 作業役の worktree のサンドボックスを、プロジェクトの設定で開く。試行のループと、`okloom eval` の採点が使う */
+/** コミットの中のファイルの中身。なければ undefined、あるのに読めなければ null */
+function readFileAtCommit(
+  worktree: string,
+  commit: string,
+  path: string,
+): string | null | undefined {
+  if (git(["ls-tree", "--name-only", "--full-tree", commit, "--", path], worktree) === "") {
+    return undefined;
+  }
+  const shown = spawnSync("git", worktreeGit(["show", `${commit}:${path}`], worktree), {
+    cwd: worktree,
+    encoding: "utf8",
+    windowsHide: true,
+    maxBuffer: LOCK_MAX_BYTES,
+  });
+  return shown.status === 0 ? shown.stdout : null;
+}
+
+/** 読む lock ファイルの大きさの上限。超えれば、読めなかったものとして扱う */
+const LOCK_MAX_BYTES = 256 * 1024 * 1024;
+
+/**
+ * 作業役の worktree のサンドボックスを、プロジェクトの設定で開く。試行のループと、`okloom eval` の採点が使う。許す取得先は、
+ * どちらもベースのコミットの lock ファイルから決める（docs/decisions.md「#421」）
+ */
 export function openWorktreeSandbox(
-  context: Pick<LoopContext, "config" | "worktree" | "projectDir" | "env" | "runDir"> & {
+  context: Pick<
+    LoopContext,
+    "config" | "worktree" | "projectDir" | "baseCommit" | "env" | "runDir"
+  > & {
     /** keep：依存のキャッシュを消さずに残す。reuse：残したものを使い、終わりに消す（#407） */
     readonly cache?: "keep" | "reuse";
   },
 ): Promise<SandboxSession> {
-  const { config, worktree, projectDir, env, runDir } = context;
+  const { config, worktree, projectDir, baseCommit, env, runDir } = context;
   // off（既定）では srt を使わないので、git の起動とパックの読み込みをしない
   const off = config.modes.sandbox === "off";
   return openSandbox({
@@ -1954,6 +1982,8 @@ export function openWorktreeSandbox(
       ? worktree
       : resolve(worktree, git(["rev-parse", "--git-common-dir"], worktree)),
     packs: off ? [] : loadPacks(),
+    readLock: (file) =>
+      readFileAtCommit(worktree, baseCommit, projectDir === "." ? file : `${projectDir}/${file}`),
     env,
     runDir,
     keepCache: context.cache === "keep",
@@ -1983,6 +2013,7 @@ async function openLoopSandbox(context: LoopContext): Promise<SandboxSession> {
   )) {
     output.stderr(`okloom: サンドボックスの警告: ${text}\n`);
   }
+  for (const note of lockNotes(record.lock)) output.stderr(`okloom: サンドボックス: ${note}\n`);
   if (record.status !== "off") context.log.update({ sandbox: record });
   return sandbox;
 }

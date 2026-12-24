@@ -342,6 +342,39 @@
   "sandbox": {
     "lockFiles": ["uv.lock"],
     "registries": ["pypi.org", "files.pythonhosted.org"],
+    "lockFetch": [
+      {
+        "file": "uv.lock",
+        "format": "toml",
+        "paths": [
+          ["package", "*", "source", "registry"],
+          ["package", "*", "source", "git"],
+          ["package", "*", "source", "url"],
+          ["package", "*", "sdist", "url"],
+          ["package", "*", "wheels", "*", "url"]
+        ],
+        "redirects": [
+          {
+            "host": "github.com",
+            "to": ["codeload.github.com", "release-assets.githubusercontent.com"],
+            "sources": [
+              {
+                "url": "https://docs.github.com/en/actions/reference/runners/self-hosted-runners",
+                "title": "GitHub Docs: Self-hosted runners reference（Accessible domains by function。codeload.github.com と、リリースの配布物の release-assets.githubusercontent.com）",
+                "retrievedAt": "2026-12-24"
+              }
+            ]
+          }
+        ],
+        "sources": [
+          {
+            "url": "https://github.com/astral-sh/uv/blob/0.14.0/crates/uv-lock/src/lock/mod.rs",
+            "title": "uv 0.14.0: uv.lock の読み取り（SourceWire の registry・git・url と、sdist・wheels の url）",
+            "retrievedAt": "2026-12-24"
+          }
+        ]
+      }
+    ],
     "caches": [
       {
         "env": "UV_CACHE_DIR",

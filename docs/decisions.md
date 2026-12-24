@@ -2221,7 +2221,7 @@ PR #355 の CI の check（ubuntu-latest, Node 22.24.0。run 50650864332）で�
 |---|---|---|
 | 1 サンドボックスの形（satoh-y-0323 が 2026-12-21 に選んだ） | srt をライブラリとして使う（版を 0.0.83 に固定。入れ方は下の I）。ランナーが段ごとに起動のコマンドを srt で包んでシェルで起動する。srt を呼ぶのは `sandbox.ts` だけ | 下の表の 3 案を WSL2 の Ubuntu 26.04（Claude Code 2.1.345・srt 0.0.83）で実際に動かして比べた。包める範囲が claude 全体とゲートのコマンドに広く、observe（尋ねる関数で許して記録する）ができ、偽の claude を包んで完了条件の E2E を確かめられるのは、ライブラリだけだった |
 | 2 ブラウザ・エミュレーター・サーバーとの両立 | 同じコマンドの中で起動するもの（サーバーとブラウザ）はサンドボックスの中で動かす（Linux は段ごとに別の localhost、macOS は `allowLocalBinding`）。中で動かない道具を使う段は、設定の `sandbox.outside`（setup・check・e2e）で外で動かす。外で動かしたコマンドは `run.json` と PR に理由とともに残し、enforce なら承認判定の規則 `sandbox_outside` で人に回す | 何が中で動かないかは道具ごとに違い、機械で決められない。外で動かした事実は決定論で残し、確かめられないものは人に回す |
-| 3 許す接続先の決め方 | 既定はすべて拒む。段ごとに、決定論の出どころから組む：Anthropic の API（作業役と評価役。`ANTHROPIC_BASE_URL` のホストも）、スタックパックの `sandbox`（`lockFiles` があれば `registries` と lock ファイルに書かれた URL のホスト。作業役と setup）、設定の `sandbox.allow`（すべての段）。`sandbox.deny` が優先する。`*.com` のような広すぎる形は設定の誤りにする | 言語に依らない（エコシステムの知識は出典付きのパック、事実は lock ファイル）。LLM に許す先を選ばせない |
+| 3 許す接続先の決め方 | 既定はすべて拒む。段ごとに、決定論の出どころから組む：Anthropic の API（作業役と評価役。`ANTHROPIC_BASE_URL` のホストも）、スタックパックの `sandbox`（`lockFiles` があれば `registries` と lock ファイルの取得先のホスト。読み方は下の「#421」。作業役と setup）、設定の `sandbox.allow`（すべての段）。`sandbox.deny` が優先する。`*.com` のような広すぎる形は設定の誤りにする | 言語に依らない（エコシステムの知識は出典付きのパック、事実は lock ファイル）。LLM に許す先を選ばせない |
 | モードの既定 | `modes.sandbox` の既定は off。off・observe・enforce のどれも `verification_relaxed` に数えない。設定・実行記録・トレーラーに書いていない古いものは off と読む | srt はベータで、利用者の E2E（macOS の GUI など）を急に壊さないため。既定の off を数えると、すべての PR が人に回る（組み立ての前に親に「off は数える」と送ったが、この理由で数えないことにし、報告した） |
 | A 効かないとき | Windows のネイティブ・srt の道具が足りない・srt で起動できない（AppArmor など。`true` を包んで起動して確かめる）なら、enforce でも理由を標準エラーと `run.json` に残し、いまの守りで動く | Issue の完了条件。止めると Windows の利用者が使えなくなる |
 | B 書き込みを許す場所 | コマンドの作業ディレクトリ・worktree・git の共通ディレクトリ（`hooks`・`config` は書かせない）・一時ディレクトリ・設定の `sandbox.allowWrite`。claude の段は `~/.claude`（設定・プラグイン・スキル・hook・CLAUDE.md は書かせない）と claude の状態・ログの場所（`~/.local/state/claude`・`~/.cache/claude-cli-nodejs`）。Okloom と srt の入っている場所は書かせない | 本物の claude を包んで、claude が書いた場所を observe で確かめた。`~/.claude.json` は家のディレクトリに一時ファイルを作るので書けないが、claude は動いた。srt の README は、srt の写しを書ける場所の外に置くよう書いている |
@@ -2974,6 +2974,32 @@ Okloom 自身のリポジトリ：
 - `npm run deploy` のような script の名前だけでは止めない。コマンドの発見は、script の中身で決める
 
 確かめ方：前から止まる例・一覧で止める例・止めない例（サンプルの設定・CI・README のコマンドとふだん使うもの）を固定して単体テストで確かめ、hook・検証ゲート・コマンドの発見・`npm pack` した CLI のそれぞれで同じ判定が働くことを確かめる。本物のクラスター・レジストリ・ホスティングでは確かめていない。
+
+## 2026-12-24（#421 サンドボックスで自動で許す接続先を、依存の取得先から決める）
+
+lock ファイルのどの項目を取得先として読むかを、スタックパックの `sandbox.lockFetch` に出典付きで置く。どれも、原則に沿って親の Claude が 2026-12-24 に推奨のとおり決め、satoh-y-0323 に報告しました。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 取得先の書き方 | ファイルの形（json・toml）と、項目までの道筋（キー・`*`・1 回以上の繰り返し）。npm は `packages` の `resolved` と、lockfileVersion 1 の `dependencies` の `resolved`・`version`。uv は `source` の `registry`・`git`・`url` と、`sdist`・`wheels` の `url` | 仕組みのコードは言語と道具を知らずに済む。構造でたどるので、同じ名前のほかの項目と取り違えない |
+| 誰でも中身を置けるホスト（git の依存など） | 転送先と一緒に、作業役の起動の前の setup にだけ許す。一覧は `sandbox.allow` の警告と同じ `BROAD_HOSTS` | #407 の D（ブラウザの取得先）と同じ扱い。まったく許さないと、利用者は `sandbox.allow` に足すことになり、作業役にも届く |
+| 後の段 | そのとき取った依存のキャッシュで動かす。npm の git の依存は、キャッシュにあっても取得先に確かめに行くので、`npm_config_prefer_offline` を渡す。値・条件・出典はパックの `cachedEnv` に置き、setup にだけ許した取得先があるときだけ渡す。利用者の指定があれば渡さない | キャッシュにないものは、npm がレジストリに取りに行く（作業役が新しい依存を足せる） |
+| 社内のレジストリ | lock ファイルの取得先にあれば許す。`.npmrc` だけに書かれたものは読まず、止めたホストと `sandbox.allow` の案内を示す | 道具ごとの設定の読み方を増やさない。足す名前は案内に出る |
+| ネットワークの中に届きうるホスト | localhost・IP アドレス・クラウドのメタデータの窓口・点のない 1 語の名前は許さず、理由を示す | #374 の案と同じ基準 |
+| 読めない lock ファイル | パックのレジストリだけを許して進み、読めなかったことを端末・`run.json`・PR に残す | 止めても、直すものは同じ。レジストリだけで足りるプロジェクトは進める |
+| 読む時点 | ベースのコミットの lock ファイル。`okloom run` と `okloom eval` の採点で同じ関数を使う | 許す接続先を、実行の始めに人の決めた中身で決める |
+
+確かめ方：各項目の読み方・分け方・パックの検証は単体テスト。`okloom run` と採点で許す接続先が作業役の変更によらないことは、本物の srt の E2E（`run-sandbox-lock.e2e.test.ts`）。WSL2 の Ubuntu（srt 0.0.83・npm 11.21.3・uv 0.14.0）で、空の家から、偽の claude と設定なしの enforce で `okloom run --local` を 1 回ずつ通した：
+
+- npm の git の依存（GitHub・GitLab）と URL の依存、uv の git の依存は、作業役の前と検証ゲートの setup の両方が通り、作業役からは `github.com` に届かなかった。作業役が `npm install` で新しい依存を足す形も通った
+- lock ファイルに公開のミラーを書いた npm のプロジェクトは設定なしで通った。`.npmrc` だけにミラーを書いた形は setup が落ち、案内に出たホストと、その転送先を `sandbox.allow` に足すと通った
+- web-ts・api-ts・cli-py・shelf-py・cloud-py は検証ゲートまで通った（cloud-py は、その後のステージングの段で、認証情報がないので人に回った）
+
+限界：
+
+- desktop-ts は、設定なしの enforce では通らない。Electron の本体の取得が環境変数のプロキシを使わず、本体があっても、Linux の中では画面（X）につながらない。macOS は #407 のとおり起動できない
+- レジストリが lock ファイルにないホストへ転送するときは、そのホストを `sandbox.allow` に足す
+- macOS では、git の依存を本物の srt で動かしていない
 
 ## 未決（次に決めること）
 

@@ -6,10 +6,10 @@
  * 紐づける。通る・落ちるの判定はサンドボックスの外で動かした結果で決め（readiness.ts の runProject）、ここは判定を変えない。
  */
 import { spawnSync } from "node:child_process";
-import { isIP } from "node:net";
 import { resolve } from "node:path";
 import type { Stage } from "./command-discovery.ts";
 import { type SandboxSettings, sandboxHostProblem } from "./config.ts";
+import { coveredBy, insideHostReason } from "./hosts.ts";
 import type { Attempt, CommandResult, Executor } from "./readiness.ts";
 import {
   broadAllowed,
@@ -42,56 +42,14 @@ export type SandboxObservation = {
 export const OBSERVE_LIMITS =
   "observe で見えない接続先がある：マシンにあるキャッシュで済んだ取得と、環境変数のプロキシを使わない道具の接続（Linux では中で失敗し、記録に残らない）。作業役と評価役だけが使う接続先も、ここには出ない";
 
-/**
- * 名前で届く、クラウドのメタデータの窓口（認証情報を返す）。出典：Google Cloud「View and query VM metadata」
- * （https://docs.cloud.google.com/compute/docs/metadata/querying-metadata 。取得日 2026-12-22）。
- * ほかのクラウドの窓口は IP アドレス（169.254.169.254 など）なので、IP アドレスとして外れる
- */
-const METADATA_HOSTS = ["metadata.google.internal", "metadata.goog"];
-
-/** `ホスト[:ポート]` を分ける。コロンが 2 つ以上なら IPv6 */
-function splitHost(entry: string): { host: string; port: string | null } {
-  const bracketed = /^\[([^\]]+)\](?::(\d+))?$/.exec(entry);
-  if (bracketed !== null) return { host: bracketed[1] ?? "", port: bracketed[2] ?? null };
-  const match = /^([^:]+):(\d+)$/.exec(entry);
-  return match === null
-    ? { host: entry, port: null }
-    : { host: match[1] ?? "", port: match[2] ?? null };
-}
-
 /** 案に入れない理由。入れてよければ null */
 export function notAddedReason(entry: string): string | null {
-  const host = splitHost(entry).host.toLowerCase().replace(/\.$/, "");
-  if (isIP(host) !== 0 || host.includes(":")) {
-    return "IP アドレス（クラウドのメタデータの窓口や、サンドボックスの外のネットワークに届きうる）";
-  }
-  if (host === "localhost" || host.endsWith(".localhost")) {
-    return "localhost（許すと、サンドボックスの外のこのマシンのサービスに届く）";
-  }
-  if (METADATA_HOSTS.includes(host)) return "クラウドのメタデータの窓口（認証情報を返す）";
-  if (!host.includes(".")) {
-    return "点のない 1 語のホスト名（動かすネットワークによって違う相手に届く）";
-  }
+  const inside = insideHostReason(entry);
+  if (inside !== null) return inside;
   if (broadAllowed([entry]).length > 0) {
     return "誰でも中身を置けるホスト（許すと、作業役が中身を外に出せる）";
   }
   return sandboxHostProblem(entry) ?? null;
-}
-
-/** 人が設定に書いた接続先（ワイルドカード・ポート付きを含む）が、observe で見えた接続先を許しているか */
-export function coveredBy(allow: readonly string[], entry: string): boolean {
-  const seen = splitHost(entry.toLowerCase());
-  return allow.some((pattern) => {
-    const allowed = splitHost(pattern.toLowerCase());
-    const host = allowed.host.startsWith("*.")
-      ? seen.host.endsWith(allowed.host.slice(1))
-      : seen.host === allowed.host;
-    // sandbox.ts は 443 と 80 のポートを省いて記録する
-    const port =
-      allowed.port === null ||
-      (seen.port === null ? ["443", "80"].includes(allowed.port) : seen.port === allowed.port);
-    return host && port;
-  });
 }
 
 /** 見えた接続先を、案に足すもの・示すだけのものに分ける。existing（人が書いた allow）で足りるものは出さない */

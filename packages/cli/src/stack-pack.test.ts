@@ -719,6 +719,21 @@ test("パックの sandbox：依存のキャッシュ・決まった値の環境
   const withKnown = parse({ knownFailures: [known] });
   assert.ok(withKnown.ok);
   assert.deepEqual(withKnown.value.sandbox?.knownFailures, [known]);
+  const cachedEnv = { name: "DEMO_OFFLINE", value: "1", unless: [], reason: "理由", sources };
+  const lockFetch = {
+    file: "demo.lock",
+    format: "json",
+    paths: [
+      ["packages", "*", "url"],
+      [["deps", "*"], "url"],
+    ],
+    redirects: [{ host: "git.example", to: ["files.example"], sources }],
+    cachedEnv: [cachedEnv],
+    sources,
+  };
+  const withLock = parse({ lockFetch: [lockFetch] });
+  assert.ok(withLock.ok, withLock.ok ? "" : withLock.reason);
+  assert.deepEqual(withLock.value.sandbox?.lockFetch, [lockFetch]);
   // 書かなければ空
   const plain = parse({});
   assert.ok(plain.ok);
@@ -742,6 +757,23 @@ test("パックの sandbox：依存のキャッシュ・決まった値の環境
     [{ knownFailures: [{ ...known, sources: [] }] }, /knownFailures\[0\]\.sources/],
     [{ downloads: [{ ...download, baseSetupHosts: ["https://x"] }] }, /baseSetupHosts\[0\]/],
     [{ downloads: [{ ...download, sources: [] }] }, /downloads\[0\]\.sources/],
+    [{ lockFetch: [{ ...lockFetch, file: "other.lock" }] }, /lockFetch\[0\]\.file: lockFiles/],
+    [{ lockFetch: [{ ...lockFetch, format: "yaml" }] }, /lockFetch\[0\]\.format/],
+    [{ lockFetch: [{ ...lockFetch, paths: [] }] }, /lockFetch\[0\]\.paths/],
+    [{ lockFetch: [{ ...lockFetch, paths: [["a", []]] }] }, /lockFetch\[0\]\.paths\[0\]\[1\]/],
+    [{ lockFetch: [{ ...lockFetch, sources: [] }] }, /lockFetch\[0\]\.sources/],
+    [
+      {
+        lockFetch: [
+          { ...lockFetch, redirects: [{ host: "https://x", to: ["y.example"], sources }] },
+        ],
+      },
+      /lockFetch\[0\]\.redirects\[0\]\.host/,
+    ],
+    [
+      { lockFetch: [{ ...lockFetch, cachedEnv: [{ ...cachedEnv, name: "A=B" }] }] },
+      /lockFetch\[0\]\.cachedEnv\[0\]\.name/,
+    ],
   ] as const) {
     const result = parse(extra);
     assert.equal(result.ok, false, JSON.stringify(extra));

@@ -230,12 +230,14 @@ export type PackScaffold = {
 
 /**
  * 作業役のサンドボックス（docs/decisions.md「#348」）に使う、エコシステムごとの知識。プロジェクトに lockFiles のどれかが
- * あれば、registries（公式の文書の既定のレジストリ）と、その lock ファイルに書かれた URL のホストを、setup と作業役の段で
- * 許す。仕組み（sandbox.ts）はこれをデータとして受け取り、言語に依らない
+ * あれば、registries（公式の文書の既定のレジストリ）と、その lock ファイルの取得先の項目（lockFetch）から読んだホストを、
+ * setup と作業役の段で許す。仕組み（sandbox.ts）はこれをデータとして受け取り、言語に依らない
  */
 export type PackSandbox = {
   readonly lockFiles: readonly string[];
   readonly registries: readonly string[];
+  /** lock ファイルのどこを取得先として読むか（#421）。書かなければ空（lock ファイルからは何も許さない） */
+  readonly lockFetch: readonly PackLockFetch[];
   /** 依存のキャッシュの置き場所（#407）。書かなければ空 */
   readonly caches: readonly PackCache[];
   /**
@@ -294,6 +296,38 @@ export type PackInsideEnv = {
   /** 渡す OS */
   readonly platforms: readonly ("linux" | "darwin")[];
   /** 利用者の環境にこのどれかがあれば、利用者の指定を優先して渡さない */
+  readonly unless: readonly string[];
+  readonly reason: string;
+  readonly sources: readonly Source[];
+};
+
+/** lock ファイルの形 */
+export const LOCK_FORMATS = ["json", "toml"] as const;
+
+/** 値までの道筋。文字列はキー（`*` は表か配列のすべての要素）、入れ子の配列は 1 回以上の繰り返し */
+export type LockPath = readonly (string | readonly string[])[];
+
+/** 1 つの lock ファイルの、取得先の読み方（docs/decisions.md「#421」） */
+export type PackLockFetch = {
+  readonly file: string;
+  readonly format: (typeof LOCK_FORMATS)[number];
+  /** 取得先の URL が入る項目 */
+  readonly paths: readonly LockPath[];
+  /** 取得先のホストが、lock ファイルに書かれないほかのホストから中身を返すもの。host と同じ段で許す */
+  readonly redirects: readonly {
+    readonly host: string;
+    readonly to: readonly string[];
+    readonly sources: readonly Source[];
+  }[];
+  /** 作業役の起動の前の setup にだけ許した取得先があるとき、後の段がキャッシュで動くように中に渡す環境変数 */
+  readonly cachedEnv: readonly PackCachedEnv[];
+  readonly sources: readonly Source[];
+};
+
+export type PackCachedEnv = {
+  readonly name: string;
+  readonly value: string;
+  /** 利用者の環境にこのどれかか name があれば、利用者の指定を優先して渡さない */
   readonly unless: readonly string[];
   readonly reason: string;
   readonly sources: readonly Source[];
@@ -618,25 +652,33 @@ function readKnownFailure(item: Record<string, unknown>, path: string): PackKnow
   };
 }
 
-function readInsideEnv(item: Record<string, unknown>, path: string): PackInsideEnv {
+/** 利用者の指定がなければ渡す環境変数（insideEnv と lockFetch の cachedEnv で共通） */
+function readConditionalEnv(item: Record<string, unknown>, path: string): PackCachedEnv {
   const envName = (value: unknown, at: string): string => {
     const name = text(value, at);
     if (!ENV_NAME.test(name)) fail(at, "環境変数の名前ではありません");
     return name;
   };
-  const list = (value: unknown, at: string): unknown[] =>
-    Array.isArray(value) ? value : fail(at, "配列ではありません");
   return {
     name: envName(item.name, `${path}.name`),
     value: text(item.value, `${path}.value`),
-    platforms: list(item.platforms, `${path}.platforms`).map((platform, i) =>
-      readPlatform(platform, `${path}.platforms[${i}]`),
-    ),
-    unless: list(item.unless, `${path}.unless`).map((name, i) =>
+    unless: readList(item.unless, `${path}.unless`).map((name, i) =>
       envName(name, `${path}.unless[${i}]`),
     ),
     reason: text(item.reason, `${path}.reason`),
     sources: readSources(item.sources, `${path}.sources`),
+  };
+}
+
+const readList = (value: unknown, path: string): unknown[] =>
+  Array.isArray(value) ? value : fail(path, "配列ではありません");
+
+function readInsideEnv(item: Record<string, unknown>, path: string): PackInsideEnv {
+  return {
+    ...readConditionalEnv(item, path),
+    platforms: readList(item.platforms, `${path}.platforms`).map((platform, i) =>
+      readPlatform(platform, `${path}.platforms[${i}]`),
+    ),
   };
 }
 
@@ -651,12 +693,53 @@ function readFixedEnv(value: unknown, path: string): Record<string, string> {
   return env;
 }
 
+function readLockPath(value: unknown, path: string): LockPath {
+  if (!Array.isArray(value) || value.length === 0) fail(path, "空でない配列ではありません");
+  return value.map((segment, i) =>
+    Array.isArray(segment) ? textList(segment, `${path}[${i}]`) : text(segment, `${path}[${i}]`),
+  );
+}
+
+function readLockFetch(
+  item: Record<string, unknown>,
+  lockFiles: readonly string[],
+  path: string,
+): PackLockFetch {
+  const file = text(item.file, `${path}.file`);
+  if (!lockFiles.includes(file)) fail(`${path}.file`, `lockFiles にありません（${file}）`);
+  const format = LOCK_FORMATS.find((known) => known === item.format);
+  if (!Array.isArray(item.paths) || item.paths.length === 0) {
+    fail(`${path}.paths`, "空でない配列ではありません");
+  }
+  return {
+    file,
+    format: format ?? fail(`${path}.format`, `${LOCK_FORMATS.join("・")} のどれかではありません`),
+    paths: item.paths.map((p, i) => readLockPath(p, `${path}.paths[${i}]`)),
+    redirects: objectList(item.redirects, `${path}.redirects`).map((redirect, i) => {
+      const at = `${path}.redirects[${i}]`;
+      return {
+        host: readRegistries([redirect.host], `${at}.host`)[0] ?? "",
+        to: readRegistries(redirect.to, `${at}.to`),
+        sources: readSources(redirect.sources, `${at}.sources`),
+      };
+    }),
+    cachedEnv: objectList(item.cachedEnv, `${path}.cachedEnv`).map((env, i) =>
+      readConditionalEnv(env, `${path}.cachedEnv[${i}]`),
+    ),
+    sources: readSources(item.sources, `${path}.sources`),
+  };
+}
+
 function readPackSandbox(value: unknown, path: string): PackSandbox | null {
   if (value === undefined || value === null) return null;
   if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const lockFiles = textList(value.lockFiles, `${path}.lockFiles`);
   return {
-    lockFiles: textList(value.lockFiles, `${path}.lockFiles`),
+    lockFiles,
     registries: readRegistries(value.registries, `${path}.registries`),
+    lockFetch: objectList(value.lockFetch, `${path}.lockFetch`).map((item, i) =>
+      readLockFetch(item, lockFiles, `${path}.lockFetch[${i}]`),
+    ),
     caches: readCaches(value.caches, `${path}.caches`),
     env: readFixedEnv(value.env, `${path}.env`),
     insideEnv: objectList(value.insideEnv, `${path}.insideEnv`).map((item, i) =>
