@@ -737,6 +737,22 @@ node --test e2e/
 
 Keep the script where E2E tests live (`e2e.tests` in the config) or in a protected path (`protectedPaths`).
 
+#### Tokens for reading private packages
+
+Registry tokens that can also publish, such as `NPM_TOKEN` and `CARGO_REGISTRY_TOKEN`, are not given to the worker, the evaluator or the verification commands. When you need one to install private dependencies, create a read-only token and put it in the environment that runs `okloom`, under the name prefixed with `OKLOOM_READ_`. Okloom copies only that value to the original name.
+
+```sh
+export OKLOOM_READ_NPM_TOKEN="$MY_READ_ONLY_TOKEN"
+okloom run
+```
+
+- Always use a read-only token. Okloom cannot check what a token is allowed to do. If you put a token that can publish here, the worker's commands can publish packages and this protection does not work
+- The names that work are `NPM_TOKEN`, `NODE_AUTH_TOKEN`, `NPM_CONFIG_TOKEN`, `npm_config_//<registry>`, `YARN_NPM_AUTH_TOKEN`, `YARN_NPM_AUTH_IDENT`, `CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_<name>_TOKEN`, `POETRY_HTTP_BASIC_<name>_…` and `HEX_API_KEY`. It does not work for `GITHUB_TOKEN`, hosting tokens and so on
+- The names used are shown when `okloom run` starts and kept in `readTokens` in `run.json`. The values are not kept, and are masked in command output and claude's responses
+- If setup fails and you have not set the alias, Okloom shows the names it withheld and how to set them
+- Settings used only for reading (`UV_INDEX_…`, `BUNDLE_…`, `COMPOSER_AUTH`, `NuGetPackageSourceCredentials_…`) are passed as they are. Use read-only tokens for these too
+- `docker login` and logins saved in `~/.npmrc`, `~/.cargo`, `~/.m2`, `~/.nuget`, `~/.pypirc`, `~/.gem` and `~/.netrc` cannot be removed. Do not keep logins that can publish on the account that runs Okloom
+
 ## 4. Stopping and rolling back
 
 ### 4.1 Emergency stop and resume
@@ -1109,7 +1125,7 @@ Put `stacks.json` at the root of the pack repository to provide the organization
 - An Issue is an entry point for prompt injection. Okloom picks up only Issues whose author and every editor have write access, and gives the title and body to the agents as data, not instructions. Comments and PR reviews are not read (except answers to Okloom's questions on incident Issues)
 - Labels are not a permission check: people with the triage role can add labels
 - The worker runs in a sandbox only when `modes.sandbox` is enforce in the settings (3.13; the default is off, and it does not work on native Windows). Even in the sandbox, the worker's commands can read claude's login. Hooks and the verification gate stop dangerous operations and changes to protected paths, but they cannot catch everything. Run `okloom run` on a machine and account with no production secrets and with access limited to the repository
-- Operations that touch production (deploying to clouds, clusters and hosting services, configuration management, publishing images, packages and desktop app distributables, and mobile store submissions; see 3.15) are stopped by the worker's hook and the verification gate, and command discovery never suggests them. Cloud, store and publishing credentials and GitHub tokens (`GH_TOKEN`, `GITHUB_TOKEN`) are removed from the environment given to the worker, the evaluator and the verification gate. Because of this, setup fails in projects whose `.npmrc` uses `GITHUB_TOKEN` to install private dependencies from GitHub Packages. You can add commands to stop with `production.deny` in the config. Deploying to staging (3.8) uses credentials that only have access to staging, kept under aliases and given only to that stage's commands
+- Operations that touch production (deploying to clouds, clusters and hosting services, configuration management, publishing images, packages and desktop app distributables, and mobile store submissions; see 3.15) are stopped by the worker's hook and the verification gate, and command discovery never suggests them. Cloud, store, publishing, hosting and cluster credentials and GitHub tokens (`GH_TOKEN`, `GITHUB_TOKEN`) are removed from the environment given to the worker, the evaluator and the verification gate. Package registry tokens are passed only when you provide a read-only one under an alias (3.15). Because of this, setup fails in projects whose `.npmrc` uses `GITHUB_TOKEN` to install private dependencies from GitHub Packages. You can add commands to stop with `production.deny` in the config. Deploying to staging (3.8) uses credentials that only have access to staging, kept under aliases and given only to that stage's commands
 - Security incidents (leaks, unauthorized access, exploited vulnerabilities) are never handled in public Issues. Take reports through GitHub's private vulnerability reporting, and use `okloom security <GHSA ID>` to draft a response plan locally
 
 For details, see "Security notes" in the [README](../../README.md) and chapters 12 and 13 of [architecture.md](../architecture.md).

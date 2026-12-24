@@ -47,6 +47,7 @@ import {
   POC_EVIDENCE_DIR,
   projectCommandEnv,
   readConfigAtRef,
+  readTokenRedactor,
   SCAFFOLD_ENV,
   WORKER_DEADLINE_ENV,
 } from "./config.ts";
@@ -314,8 +315,12 @@ function checkProblem(
         : result.signal !== null
           ? `シグナル ${result.signal} で止まりました`
           : `終了コード ${result.exitCode}`;
+  // 読み取り専用のトークンの値は、作業役に返す文と hook の記録に残さない（#418）
+  const redact = readTokenRedactor(process.env) ?? ((text: string) => text);
   const output = tail(
-    `${decodeOutput(result.stdout, outputEncoding)}${decodeOutput(result.stderr, outputEncoding)}`,
+    redact(
+      `${decodeOutput(result.stdout, outputEncoding)}${decodeOutput(result.stderr, outputEncoding)}`,
+    ),
   );
   return `チェックが通っていません: \`${command}\`（${projectDir} で実行、${how}）\n${output}`;
 }

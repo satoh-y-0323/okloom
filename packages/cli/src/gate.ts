@@ -61,7 +61,7 @@ import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import type { BaselineFormatting } from "./baseline-format.ts";
 import { killTree } from "./claude.ts";
-import { withoutCloudCredentials } from "./cloud-env.ts";
+import { withheldTokensNote, withoutCloudCredentials } from "./cloud-env.ts";
 import {
   type BaselineChange,
   baselineReportChanges,
@@ -81,6 +81,7 @@ import {
   projectCommandEnv,
   REPO_PROTECTED_PATHS,
   readConfigAtRef,
+  readTokenRedactor,
 } from "./config.ts";
 import {
   formatHttpSummary,
@@ -620,7 +621,11 @@ function spawnCommand(
   options: ExecuteOptions,
 ): Promise<CommandExit> {
   return new Promise((resolvePromise) => {
-    const redact = options.redact;
+    // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）。ステージングへのデプロイの段は、封じた
+    // 環境に認証情報を足して渡す（staging.ts。decisions.md「#311」）
+    const sealed = options.sealedEnv === true ? env : withoutCloudCredentials(env);
+    // 読み取り専用のトークンを渡すときは、その値をログと出力の末尾から伏せる（#418）
+    const redact = options.redact ?? readTokenRedactor(sealed) ?? undefined;
     // 伏せるときは、値が区切りをまたいでも伏せられるよう、出力をすべて持ってから終わりに書く
     const log = redact === undefined ? createWriteStream(logPath) : null;
     let full = "";
@@ -629,14 +634,8 @@ function spawnCommand(
     let spawnError: string | null = null;
     const child = spawn(launched, {
       cwd,
-      // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）。ステージングへのデプロイの段は、封じた
-      // 環境に認証情報を足して渡す（staging.ts。decisions.md「#311」）
       // ランナーの内部の変数（hook が作業役を見分ける OKLOOM_ の変数・CLAUDE_PROJECT_DIR など）も渡さない（#337）
-      env: projectCommandEnv(
-        options.sealedEnv === true ? env : withoutCloudCredentials(env),
-        command,
-        options.baselineReport ?? null,
-      ),
+      env: projectCommandEnv(sealed, command, options.baselineReport ?? null),
       shell: true,
       stdio: ["ignore", "pipe", "pipe"],
       // プロセスグループごと止めるため。Windows は taskkill /T で子孫を止める
@@ -1069,6 +1068,8 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
             reason: `${failure.reason}。${note.text}`,
           };
         }
+        const withheld = stage === "setup" ? withheldTokensNote(env) : null;
+        if (withheld !== null) failure = { ...failure, reason: `${failure.reason}。${withheld}` };
       }
       if (failure !== null) return failure;
     }

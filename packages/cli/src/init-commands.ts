@@ -7,6 +7,7 @@ import { isAbsolute, join, relative } from "node:path";
 import { BASELINE_COMMAND, BASELINE_FILE, existsBaseline } from "./baseline.ts";
 import { commandTimeoutBudgetNotice, formatDuration } from "./budget.ts";
 import type { Output } from "./cli.ts";
+import { withheldTokensNote } from "./cloud-env.ts";
 import {
   type Candidate,
   commandsJson,
@@ -434,6 +435,12 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
     worktree.remove();
   }
   say(`\n${formatReport(report)}`);
+  const withheld = withheldTokensNote(process.env);
+  if (
+    withheld !== null &&
+    report.projects.some((project) => project.gaps.some((gap) => gap.kind === "setup-failed"))
+  )
+    say(`setup が落ちたとき: ${withheld}\n`);
   if (options.json) output.stdout(`${JSON.stringify(report, null, 2)}\n`);
   say(
     `${READINESS_FILE} に書きました。worktree は消しました。準備完了かどうかは okloom ready で判定できます。\n`,

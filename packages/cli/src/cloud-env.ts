@@ -24,11 +24,19 @@
  * ステージングの認証情報の別名（`OKLOOM_STAGING_` で始まる環境変数。#311）も、どこでも除く。ステージングへの
  * デプロイの段だけが、この封じをかけた環境に、設定で決めた名前で写して足す（staging.ts）。
  *
- * 限り：Cloudflare の wrangler がログインで手元に保存する認証情報は、置き場所を OS をまたいで環境変数で動かせない
+ * 配置と公開の道具（#418）のトークン・クラスターの権限・CI の OIDC の要求の権限も除き、kubectl・helm・argocd・fly の
+ * 設定の置き場所をない場所に向ける。パッケージのレジストリのトークンは、公開にも使えるので渡さない。非公開の依存を読むのに
+ * 要るときは、人が読み取り専用のトークンを `OKLOOM_READ_<名前>` でランナーの環境に置く。その値だけを元の名前に写して渡し、
+ * 別名そのものはどこにも渡さない。別名が効くのは REGISTRY_READ_ENV の名前だけ。トークンの権限は Okloom には確かめられない。
+ *
+ * 限り：docker のログインと、`~/.npmrc`・`~/.cargo`・`~/.m2`・`~/.nuget`・`~/.pypirc`・`~/.gem`・`~/.netrc` は、依存の
+ * 取得や道具の動きを変えずには動かせないので、ここでは守れない（1 層目で止める。docs/decisions.md「#418」）。
+ * Cloudflare の wrangler がログインで手元に保存する認証情報は、置き場所を OS をまたいで環境変数で動かせない
  * ので、ここでは守れない（`CLOUDFLARE_API_TOKEN` などの環境変数だけを除く）。wrangler の本番の操作は 1 層目で止める。
  */
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { passedReadTokens, READ_TOKENS_ENV } from "./config.ts";
 
 /** クラウドの種類（claude の認証のために残す単位） */
 export type Cloud = "aws" | "google" | "azure" | "cloudflare" | "other";
@@ -109,7 +117,60 @@ export const CLOUD_CREDENTIAL_ENV: Readonly<Record<string, Cloud>> = {
   APPLE_API_KEY: "other",
   APPLE_API_KEY_ID: "other",
   APPLE_API_ISSUER: "other",
+  // パッケージの公開だけに使うもの（#418）。読み取りの別名は効かない
+  GEM_HOST_API_KEY: "other",
+  HATCH_INDEX_AUTH: "other",
+  FLIT_PASSWORD: "other",
+  COCOAPODS_TRUNK_TOKEN: "other",
+  DOCKER_AUTH_CONFIG: "other",
+  // ホスティングと配置（#418）
+  HEROKU_API_KEY: "other",
+  VERCEL_TOKEN: "other",
+  NETLIFY_AUTH_TOKEN: "other",
+  FLY_API_TOKEN: "other",
+  FLY_ACCESS_TOKEN: "other",
+  RAILWAY_TOKEN: "other",
+  RAILWAY_API_TOKEN: "other",
+  DIGITALOCEAN_ACCESS_TOKEN: "other",
+  SUPABASE_ACCESS_TOKEN: "other",
+  SUPABASE_DB_PASSWORD: "other",
+  ARGOCD_AUTH_TOKEN: "other",
+  HELM_KUBETOKEN: "other",
+  ANSIBLE_VAULT_PASSWORD_FILE: "other",
+  ANSIBLE_BECOME_PASSWORD_FILE: "other",
+  ANSIBLE_CONNECTION_PASSWORD_FILE: "other",
+  // クラスターの中の権限と、CI で公開先の権限に換えられる OIDC の要求
+  KUBERNETES_SERVICE_HOST: "other",
+  KUBERNETES_SERVICE_PORT: "other",
+  ACTIONS_ID_TOKEN_REQUEST_TOKEN: "other",
+  ACTIONS_ID_TOKEN_REQUEST_URL: "other",
 };
+
+/** 読み取り専用のトークンの別名の頭。`OKLOOM_READ_NPM_TOKEN` の値を `NPM_TOKEN` に写して渡す */
+export const READ_ALIAS_PREFIX = "OKLOOM_READ_";
+
+/**
+ * パッケージのレジストリの、依存を読むのにも公開にも使う環境変数（`*` は 1 文字以上）。ふだんは除き、読み取り専用の別名が
+ * あるときだけ、その値を渡す（docs/decisions.md「#418」）
+ */
+const REGISTRY_READ_ENV: readonly string[] = [
+  "NPM_TOKEN",
+  "NODE_AUTH_TOKEN",
+  "NPM_CONFIG_TOKEN",
+  "npm_config_//*",
+  "YARN_NPM_AUTH_TOKEN",
+  "YARN_NPM_AUTH_IDENT",
+  "CARGO_REGISTRY_TOKEN",
+  "CARGO_REGISTRIES_*_TOKEN",
+  "POETRY_HTTP_BASIC_*",
+  "HEX_API_KEY",
+];
+
+/**
+ * 除く代わりに空にするもの。`.npmrc` の `${NPM_TOKEN}` は、変数がないと npm が文字のまま送り、Yarn は設定の誤りで止まる。
+ * 空なら、公開の依存は認証なしで入る
+ */
+const BLANKED_ENV: readonly string[] = ["NPM_TOKEN", "NODE_AUTH_TOKEN"];
 
 /**
  * 名前の頭で取り除く環境変数。Terraform のホストごとのトークンと、ステージングの認証情報の別名
@@ -119,6 +180,13 @@ export const CLOUD_CREDENTIAL_ENV: Readonly<Record<string, Cloud>> = {
 const CLOUD_CREDENTIAL_PREFIXES: readonly (readonly [string, Cloud])[] = [
   ["TF_TOKEN_", "other"],
   ["OKLOOM_STAGING_", "other"],
+  // 読み取りの別名は、元の名前に写して渡し、別名では渡さない（#418）
+  [READ_ALIAS_PREFIX, "other"],
+  // パッケージの公開だけに使うもの（#418）
+  ["TWINE_", "other"],
+  ["UV_PUBLISH_", "other"],
+  ["PDM_PUBLISH_", "other"],
+  ["POETRY_PYPI_TOKEN_", "other"],
 ];
 
 /** 設定ファイルの置き場所を、ない場所に向ける環境変数（中身は SEALED_DIR の下の名前） */
@@ -129,6 +197,11 @@ export const CLOUD_CONFIG_ENV: Readonly<Record<string, readonly [Cloud, string]>
   AZURE_CONFIG_DIR: ["azure", "azure"],
   // gh のログイン（#309）。空の置き場所なので gh はログインしていない
   GH_CONFIG_DIR: ["other", "gh"],
+  // クラスターと配置の道具のログイン（#418）
+  KUBECONFIG: ["other", "kube-config"],
+  HELM_REGISTRY_CONFIG: ["other", "helm-registry.json"],
+  ARGOCD_CONFIG_DIR: ["other", "argocd"],
+  FLY_CONFIG_DIR: ["other", "fly"],
 };
 
 /** 決めた値にする環境変数（インスタンスのメタデータからの認証も使わせない） */
@@ -155,12 +228,121 @@ function keyOf(name: string, platform: NodeJS.Platform): string {
   return platform === "win32" ? name.toUpperCase() : name;
 }
 
+function matchesName(
+  patterns: readonly string[],
+  name: string,
+  platform: NodeJS.Platform,
+): boolean {
+  const key = keyOf(name, platform);
+  return patterns.some((pattern) => {
+    const [head = "", tail] = keyOf(pattern, platform).split("*");
+    return tail === undefined
+      ? key === head
+      : key.length > head.length + tail.length && key.startsWith(head) && key.endsWith(tail);
+  });
+}
+
+export type ReadTokens = {
+  /** 別名の値を渡す環境変数（元の名前） */
+  readonly passed: readonly string[];
+  /** 環境にあったが、別名がないので渡さない環境変数（読み取りにも使うレジストリのものだけ） */
+  readonly withheld: readonly string[];
+  /** 効かない別名（読み取りの別名を使えない名前） */
+  readonly ignored: readonly string[];
+};
+
+/** 読み取り専用のトークンの別名の使われ方。名前だけを返し、値は返さない */
+export function readTokensOf(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): ReadTokens {
+  const aliases = readAliases(env, platform);
+  const passed = [...aliases.values()].map(({ name }) => name).sort();
+  const already = new Set(passedReadTokens(env).map((name) => keyOf(name, platform)));
+  const set = Object.entries(env).filter(([, value]) => value !== undefined && value !== "");
+  return {
+    passed,
+    withheld: set
+      .map(([name]) => name)
+      .filter(
+        (name) =>
+          matchesName(REGISTRY_READ_ENV, name, platform) &&
+          !aliases.has(keyOf(name, platform)) &&
+          !already.has(keyOf(name, platform)),
+      )
+      .sort(),
+    ignored: set
+      .map(([name]) => name)
+      .filter(
+        (name) =>
+          keyOf(name, platform).startsWith(READ_ALIAS_PREFIX) &&
+          !matchesName(REGISTRY_READ_ENV, name.slice(READ_ALIAS_PREFIX.length), platform),
+      )
+      .sort(),
+  };
+}
+
+/** 効く別名（キーは元の名前の比べる形） */
+function readAliases(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): Map<string, { readonly name: string; readonly value: string }> {
+  const aliases = new Map<string, { name: string; value: string }>();
+  for (const [alias, value] of Object.entries(env)) {
+    if (value === undefined || value === "") continue;
+    if (!keyOf(alias, platform).startsWith(READ_ALIAS_PREFIX)) continue;
+    const name = alias.slice(READ_ALIAS_PREFIX.length);
+    if (matchesName(REGISTRY_READ_ENV, name, platform))
+      aliases.set(keyOf(name, platform), { name, value });
+  }
+  return aliases;
+}
+
+/** 読み取りの別名を除いた環境。封じをかけずに起動するコマンド（調査キットの情報源）に使う */
+export function withoutReadAliases(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  return Object.fromEntries(
+    Object.entries(env).filter(([name]) => !keyOf(name, platform).startsWith(READ_ALIAS_PREFIX)),
+  );
+}
+
+/** 別名を使う実行の始めに知らせる文（名前だけ）。使わなければ空 */
+export function readTokensNotice(env: NodeJS.ProcessEnv): string {
+  const { passed, ignored } = readTokensOf(env);
+  return [
+    ...(passed.length === 0
+      ? []
+      : [
+          `読み取り専用として置かれたトークンを、作業役・評価役・検証のコマンドに渡します: ${passed.join("・")}（権限は Okloom には確かめられません）\n`,
+        ]),
+    ...(ignored.length === 0
+      ? []
+      : [
+          `次の別名は、パッケージのレジストリのトークンではないので使いません: ${ignored.join("・")}\n`,
+        ]),
+  ].join("");
+}
+
+/**
+ * setup が落ちたときの案内。環境にあったのに渡さなかったレジストリのトークンがあるときだけ、名前と別名の置き方を返す
+ */
+export function withheldTokensNote(env: NodeJS.ProcessEnv): string | null {
+  const { withheld } = readTokensOf(env);
+  if (withheld.length === 0) return null;
+  const aliases = withheld.map((name) => `${READ_ALIAS_PREFIX}${name}`).join("・");
+  return `環境変数 ${withheld.join("・")} は、公開にも使えるトークンなのでコマンドに渡していません。非公開の依存を読むのに要るなら、読み取り専用のトークンを ${aliases} に置いてください（使い方ガイド 3.15）`;
+}
+
 export type CloudEnvOptions = {
   /** claude に渡す環境か。claude をクラウドの Claude で動かすなら、そのクラウドの分を残す */
   readonly forClaude?: boolean;
   readonly platform?: NodeJS.Platform;
   /** 設定ファイルの置き場所を向ける先（テスト用）。既定は SEALED_DIR */
   readonly sealedDir?: string;
+  /** false なら、読み取り専用の別名の値も渡さない（アプリの動作の記録など、依存を取らないコマンド） */
+  readonly readTokens?: boolean;
 };
 
 /** claude に残すクラウド（claude をクラウドの Claude で動かすときだけ） */
@@ -190,9 +372,27 @@ export function withoutCloudCredentials(
   for (const [name, [cloud, value]] of Object.entries(CLOUD_FIXED_ENV))
     override.set(keyOf(name, platform), { name, cloud, value });
 
+  // 読み取り専用のトークン（#418）。もう封じた環境では、前に写した名前の値をそのまま残す
+  const passing = options.readTokens !== false;
+  const aliases = passing ? readAliases(env, platform) : new Map<string, never>();
+  const already = new Set(
+    (passing ? passedReadTokens(env) : [])
+      .filter((name) => matchesName(REGISTRY_READ_ENV, name, platform))
+      .map((name) => keyOf(name, platform)),
+  );
+  const passed: string[] = [];
+
   const result: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(env)) {
     const key = keyOf(name, platform);
+    if (key === READ_TOKENS_ENV || aliases.has(key)) continue;
+    if (matchesName(REGISTRY_READ_ENV, name, platform)) {
+      if (already.has(key)) {
+        result[name] = value;
+        passed.push(name);
+      } else if (matchesName(BLANKED_ENV, name, platform)) result[name] = "";
+      continue;
+    }
     const cloud =
       drop.get(key) ??
       CLOUD_CREDENTIAL_PREFIXES.find(([prefix]) => key.startsWith(keyOf(prefix, platform)))?.[1] ??
@@ -202,5 +402,10 @@ export function withoutCloudCredentials(
   }
   for (const { name, cloud, value } of override.values())
     if (!kept.has(cloud)) result[name] = value;
+  for (const { name, value } of aliases.values()) {
+    result[name] = value;
+    passed.push(name);
+  }
+  if (passed.length > 0) result[READ_TOKENS_ENV] = passed.sort().join(",");
   return result;
 }

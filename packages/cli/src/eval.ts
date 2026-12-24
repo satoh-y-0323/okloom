@@ -1146,13 +1146,18 @@ function spawnCheckCommand(
   return new Promise((resolvePromise) => {
     const log = createWriteStream(logPath);
     log.write(`$ ${command}\n`);
+    // 検証ゲートのコマンドと同じく、クラウドと GitHub の認証情報とランナーの内部の変数を渡さない（#383）。採点は依存を
+    // 取らないので、読み取り専用のトークンも渡さない（#418）
+    const childEnv = projectCommandEnv(
+      withoutCloudCredentials(env, { readTokens: false }),
+      command,
+    );
     let stdout = "";
     let timedOut = false;
     let spawnError: string | null = null;
     const child = spawn(launched, {
       cwd,
-      // 検証ゲートのコマンドと同じく、クラウドと GitHub の認証情報とランナーの内部の変数を渡さない（#383）
-      env: projectCommandEnv(withoutCloudCredentials(env), command),
+      env: childEnv,
       shell: true,
       stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32",

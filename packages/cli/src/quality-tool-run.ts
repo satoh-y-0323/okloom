@@ -14,7 +14,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { extname, join } from "node:path";
 import { killTree } from "./claude.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
-import { projectCommandEnv } from "./config.ts";
+import { projectCommandEnv, readTokenRedactor } from "./config.ts";
 import {
   type JobKeeper,
   type LeftoverProcess,
@@ -125,6 +125,8 @@ function spawnTool(
       resolvePromise({ kind: "timeout", reason: "時間の上限に達したので動かしませんでした" });
       return;
     }
+    const env = projectCommandEnv(withoutCloudCredentials(options.env), argv.join(" "));
+    const redact = readTokenRedactor(env) ?? ((text: string) => text);
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -141,7 +143,7 @@ function spawnTool(
           shell: launched !== null || viaShell,
           cwd: options.cwd,
           // クラウドの認証情報とランナーの内部の変数を渡さない（gate.ts の executeCommand と同じ）
-          env: projectCommandEnv(withoutCloudCredentials(options.env), argv.join(" ")),
+          env,
           stdio: ["ignore", "pipe", "pipe"],
           detached: process.platform !== "win32",
           windowsHide: true,
@@ -170,6 +172,8 @@ function spawnTool(
     });
     child.on("close", (exitCode) => {
       clearTimeout(timer);
+      stdout = redact(stdout);
+      stderr = redact(stderr);
       writeFileSync(options.logPath, `$ ${argv.join(" ")}\n${stdout}\n--- stderr ---\n${stderr}`);
       const tailOf = (text: string): string => text.trim().slice(-1000);
       if (spawnError !== null) {

@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
-import { withoutCloudCredentials } from "./cloud-env.ts";
+import {
+  readTokensNotice,
+  readTokensOf,
+  withheldTokensNote,
+  withoutCloudCredentials,
+  withoutReadAliases,
+} from "./cloud-env.ts";
+import { READ_TOKENS_ENV, readTokenRedactor } from "./config.ts";
 
 const sealedDir = join("sealed");
 
@@ -32,6 +39,10 @@ test("クラウドの認証情報を除き、設定ファイルの置き場所�
     CLOUDSDK_CONFIG: join(sealedDir, "gcloud"),
     AZURE_CONFIG_DIR: join(sealedDir, "azure"),
     GH_CONFIG_DIR: join(sealedDir, "gh"),
+    KUBECONFIG: join(sealedDir, "kube-config"),
+    HELM_REGISTRY_CONFIG: join(sealedDir, "helm-registry.json"),
+    ARGOCD_CONFIG_DIR: join(sealedDir, "argocd"),
+    FLY_CONFIG_DIR: join(sealedDir, "fly"),
     AWS_EC2_METADATA_DISABLED: "true",
     NO_GCE_CHECK: "True",
   });
@@ -129,4 +140,146 @@ test("デスクトップの配布物の公開に使う認証情報と GitHub の
     withoutCloudCredentials({ Github_Token: "g" }, { platform: "win32", sealedDir }).Github_Token,
     undefined,
   );
+});
+
+/** 別名を置いても渡さないもの：前から除くもの・公開だけに使うもの・ホスティング・クラスターの権限・OIDC */
+const NEVER_PASSED = [
+  "GITHUB_TOKEN",
+  "GH_TOKEN",
+  "GITLAB_TOKEN",
+  "AWS_SECRET_ACCESS_KEY",
+  "CLOUDFLARE_API_TOKEN",
+  "TWINE_PASSWORD",
+  "UV_PUBLISH_TOKEN",
+  "PDM_PUBLISH_PASSWORD",
+  "POETRY_PYPI_TOKEN_PYPI",
+  "GEM_HOST_API_KEY",
+  "HATCH_INDEX_AUTH",
+  "FLIT_PASSWORD",
+  "COCOAPODS_TRUNK_TOKEN",
+  "DOCKER_AUTH_CONFIG",
+  "HEROKU_API_KEY",
+  "VERCEL_TOKEN",
+  "NETLIFY_AUTH_TOKEN",
+  "FLY_API_TOKEN",
+  "FLY_ACCESS_TOKEN",
+  "RAILWAY_TOKEN",
+  "RAILWAY_API_TOKEN",
+  "DIGITALOCEAN_ACCESS_TOKEN",
+  "SUPABASE_ACCESS_TOKEN",
+  "SUPABASE_DB_PASSWORD",
+  "ARGOCD_AUTH_TOKEN",
+  "HELM_KUBETOKEN",
+  "ANSIBLE_VAULT_PASSWORD_FILE",
+  "ANSIBLE_BECOME_PASSWORD_FILE",
+  "ANSIBLE_CONNECTION_PASSWORD_FILE",
+  "KUBERNETES_SERVICE_HOST",
+  "KUBERNETES_SERVICE_PORT",
+  "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+  "ACTIONS_ID_TOKEN_REQUEST_URL",
+];
+
+/** 読み取り専用の別名が効くもの */
+const READABLE = [
+  "NPM_TOKEN",
+  "NODE_AUTH_TOKEN",
+  "NPM_CONFIG_TOKEN",
+  "npm_config_//registry.example.com/:_authToken",
+  "YARN_NPM_AUTH_TOKEN",
+  "YARN_NPM_AUTH_IDENT",
+  "CARGO_REGISTRY_TOKEN",
+  "CARGO_REGISTRIES_PRIVATE_TOKEN",
+  "POETRY_HTTP_BASIC_PRIVATE_PASSWORD",
+  "HEX_API_KEY",
+];
+
+test("配置と公開の道具のトークンを除き、ログインの場所をない場所に向け、読むだけの設定は残す（#418）", () => {
+  const source: NodeJS.ProcessEnv = {
+    KUBECONFIG: "/home/u/.kube/config",
+    UV_INDEX_PRIVATE_PASSWORD: "read",
+    BUNDLE_GEMS__EXAMPLE__COM: "read",
+    CARGO_REGISTRIES_PRIVATE_INDEX: "sparse+https://example.com/",
+    KUBERNETES_SERVICE_NAME: "app",
+  };
+  for (const name of [...NEVER_PASSED, ...READABLE]) source[name] = `value-of-${name}`;
+  for (const forClaude of [false, true]) {
+    const env = withoutCloudCredentials(source, { platform: "linux", sealedDir, forClaude });
+    for (const name of NEVER_PASSED) assert.equal(env[name], undefined, name);
+    // 変数がないと落ちる設定（.npmrc の ${NPM_TOKEN}）のために、この 2 つだけは空で残す
+    for (const name of READABLE)
+      assert.equal(
+        env[name],
+        ["NPM_TOKEN", "NODE_AUTH_TOKEN"].includes(name) ? "" : undefined,
+        name,
+      );
+    assert.equal(env.KUBECONFIG, join(sealedDir, "kube-config"));
+    assert.equal(env.UV_INDEX_PRIVATE_PASSWORD, "read");
+    assert.equal(env.BUNDLE_GEMS__EXAMPLE__COM, "read");
+    assert.equal(env.CARGO_REGISTRIES_PRIVATE_INDEX, "sparse+https://example.com/");
+    assert.equal(env.KUBERNETES_SERVICE_NAME, "app");
+    assert.equal(env[READ_TOKENS_ENV], undefined);
+  }
+  // 置いていない変数は足さない
+  assert.equal("NPM_TOKEN" in withoutCloudCredentials({}, { platform: "linux", sealedDir }), false);
+});
+
+test("読み取り専用の別名は、レジストリの名前にだけ写し、別名そのものは渡さない（#418）", () => {
+  const source: NodeJS.ProcessEnv = { NPM_TOKEN: "publish-token" };
+  for (const name of [...NEVER_PASSED, ...READABLE]) source[`OKLOOM_READ_${name}`] = `read-${name}`;
+  const env = withoutCloudCredentials(source, { platform: "linux", sealedDir, forClaude: true });
+  for (const name of READABLE) assert.equal(env[name], `read-${name}`, name);
+  for (const name of NEVER_PASSED) assert.equal(env[name], undefined, name);
+  assert.deepEqual(
+    Object.keys(env).filter((name) => name.startsWith("OKLOOM_READ_")),
+    [],
+  );
+  assert.ok(!Object.values(env).includes("publish-token"));
+  assert.equal(env[READ_TOKENS_ENV], [...READABLE].sort().join(","));
+  // 中で動く Okloom がもう一度封じても、写した値は残る
+  assert.deepEqual(withoutCloudCredentials(env, { platform: "linux", sealedDir }), env);
+  // 依存を取らないコマンドには渡さない
+  const none = withoutCloudCredentials(source, { platform: "linux", sealedDir, readTokens: false });
+  assert.ok(!Object.values(none).some((value) => value?.startsWith("read-")));
+  assert.equal(none[READ_TOKENS_ENV], undefined);
+  // 封じをかけないコマンドにも別名は見せない
+  assert.deepEqual(withoutReadAliases({ PATH: "/bin", OKLOOM_READ_NPM_TOKEN: "x" }, "linux"), {
+    PATH: "/bin",
+  });
+  // Windows では大文字小文字を問わず、同じ名前を 2 つにしない
+  const windows = withoutCloudCredentials(
+    { npm_token: "publish-token", okloom_read_NPM_TOKEN: "read" },
+    { platform: "win32", sealedDir },
+  );
+  assert.equal(windows.NPM_TOKEN, "read");
+  assert.equal(windows.npm_token, undefined);
+});
+
+test("別名の使われ方は名前だけで示し、値は伏せる（#418）", () => {
+  const source = {
+    NPM_TOKEN: "secret-publish",
+    CARGO_REGISTRY_TOKEN: "secret-publish",
+    TWINE_PASSWORD: "secret-publish",
+    GITHUB_TOKEN: "secret-publish",
+    HEX_API_KEY: "",
+    OKLOOM_READ_CARGO_REGISTRY_TOKEN: "secret-read",
+    OKLOOM_READ_GITHUB_TOKEN: "secret-read",
+  };
+  assert.deepEqual(readTokensOf(source, "linux"), {
+    passed: ["CARGO_REGISTRY_TOKEN"],
+    withheld: ["NPM_TOKEN"],
+    ignored: ["OKLOOM_READ_GITHUB_TOKEN"],
+  });
+  const notice = readTokensNotice(source);
+  assert.match(notice, /渡します: CARGO_REGISTRY_TOKEN（/);
+  assert.match(notice, /使いません: OKLOOM_READ_GITHUB_TOKEN/);
+  const note = withheldTokensNote(source) ?? "";
+  assert.match(note, /NPM_TOKEN .*OKLOOM_READ_NPM_TOKEN に置いて/);
+  assert.doesNotMatch(notice + note, /secret-/);
+  // 環境になければ、何も言わない
+  assert.equal(readTokensNotice({ PATH: "/bin" }), "");
+  assert.equal(withheldTokensNote({ PATH: "/bin", GITHUB_TOKEN: "g" }), null);
+
+  const redact = readTokenRedactor(withoutCloudCredentials(source, { platform: "linux" }));
+  assert.equal(redact?.("token=secret-read end"), "token=[REDACTED:CARGO_REGISTRY_TOKEN] end");
+  assert.equal(readTokenRedactor(withoutCloudCredentials({ NPM_TOKEN: "secret-publish" })), null);
 });

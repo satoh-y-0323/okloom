@@ -65,6 +65,7 @@ import { pluginDirsWith, runClaude } from "./claude.ts";
 import { cleanRun } from "./clean.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
+import { readTokensNotice, readTokensOf, withheldTokensNote } from "./cloud-env.ts";
 import {
   type BaselineChange,
   CONFIG_FILE,
@@ -1155,6 +1156,8 @@ async function executeRun(
     });
   };
   const { retry } = options;
+  const notice = readTokensNotice(env);
+  if (notice !== "") output.stdout(notice);
   // チームで使う（decisions.md「#334」）：取り込みの印は origin の参照（お試しモードは手元のファイル）に置く
   const launchedBy = readLaunchedBy(forge, output);
   const team: TeamPick = {
@@ -1739,7 +1742,11 @@ export async function runSetupBeforeWorker(options: {
       : exit.spawnError !== null
         ? `起動できませんでした（${exit.spawnError}）`
         : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`;
-    const note = (await options.explain?.(join(runDir, logFile)))?.text ?? null;
+    const notes = [
+      (await options.explain?.(join(runDir, logFile)))?.text ?? null,
+      withheldTokensNote(env),
+    ].filter((text) => text !== null);
+    const note = notes.length === 0 ? null : notes.join("。");
     output.stderr(
       `okloom: setup の ${command} が${what}\n${exit.outputTail}\n${note === null ? "" : `${note}\n`}`,
     );
@@ -1910,6 +1917,9 @@ export type LoopInvestigation = {
 export async function attemptLoop(context: LoopContext): Promise<number> {
   // 性能の比較でベースのコミットを測る worktree は、ループが終わったら（途中で失敗しても）片付ける
   const cleanups: (() => void)[] = [];
+  // 読み取り専用の別名から渡すトークンを、名前だけ残す（docs/decisions.md「#418」）
+  const readTokens = readTokensOf(context.env).passed;
+  if (readTokens.length > 0) context.log.update({ readTokens });
   // 作業役・評価役・検証ゲートのコマンドを包むサンドボックス（docs/decisions.md「#348」）。効かなければ理由を記録して外で動かす
   const sandbox = await openLoopSandbox(context);
   try {
