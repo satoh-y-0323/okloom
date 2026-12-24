@@ -752,6 +752,44 @@ test("ほかの作業役が動いている間のベースの setup では、hook
   assertCloneSettled(repo);
 });
 
+test("ほかの作業役が動いている間に setup が書いた hook の置き場所は、実体が自分の worktree の中のときだけ認める（#438）", async () => {
+  // リンクを通った書き方。置き場所は、まだ作られていないことがある
+  const places: Record<string, { inside: boolean; place: (at: string, root: string) => string }> = {
+    まだない置き場所: { inside: true, place: (at) => join(at, ".hooks") },
+    リンクを通った書き方: {
+      inside: true,
+      place: (_, root) => {
+        symlinkSync(root, join(root, "via"), "junction");
+        return join(root, "via", "other", ".hooks", "_");
+      },
+    },
+    外を指すリンク: {
+      inside: false,
+      place: (at, root) => {
+        mkdirSync(join(root, "outside"));
+        symlinkSync(join(root, "outside"), join(at, ".hooks"), "junction");
+        return join(at, ".hooks");
+      },
+    },
+    上に戻る書き方: { inside: false, place: (at) => `${at}/none/../../outside` },
+  };
+  for (const [name, { inside, place }] of Object.entries(places)) {
+    const { repo, worktree } = setup();
+    const root = join(repo, "..");
+    const other = join(root, "other");
+    git(repo, "worktree", "add", "--quiet", "-b", "other", other);
+    guardWorktree(worktree);
+    guardWorktree(other);
+    watchWorker(worktree, git(repo, "rev-parse", "HEAD"));
+    const turn = withSetupTurn(other, "base", async () => {
+      git(repo, "config", "core.hooksPath", place(other, root));
+    });
+    if (inside) await assert.doesNotReject(turn, name);
+    else await assert.rejects(turn, WorktreeChangedError, name);
+    endWatch(worktree);
+  }
+});
+
 test("同じ clone の setup は、1 つずつ動かす（#438）", async () => {
   const { repo, worktree } = setup();
   const other = join(repo, "..", "other");

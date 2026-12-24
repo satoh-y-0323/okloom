@@ -36,7 +36,7 @@ import {
   subcommandIndex,
 } from "./git.ts";
 import { mkdirPrivate } from "./private-dir.ts";
-import { isLink, withRealPath } from "./real-path.ts";
+import { isLink, staysInside, withRealPath } from "./real-path.ts";
 
 /** worktree の git の設定が、作ったときから変わっている */
 export class WorktreeChangedError extends Error {
@@ -794,7 +794,8 @@ function withHooksOf(
   if (places === undefined) return settings;
   const own = (value: string): boolean => {
     const path = nativePath(value);
-    return isAbsolute(path) && withRealPath(path).some((at) => isWithin(worktree, at));
+    // 置き場所は、setup の後で作られることもある。まだないディレクトリを挟んで上に戻る書き方は、解いた形でも確かめる
+    return isAbsolute(path) && [path, resolve(path)].every((at) => staysInside(worktree, at));
   };
   if (entry.baseHooks.get(HOOKS_PATH)?.has(JSON.stringify(places)) || places.every(own)) {
     settings.set(HOOKS_PATH, places);
