@@ -687,7 +687,7 @@ function materialsSummary(materials: ProjectMaterials): string {
   const desktop = materials.project.desktop;
   if (desktop.length > 0) {
     lines.push(
-      `デスクトップの印: ${desktop.map((d) => `${d.name}（${[...new Set(d.evidence.map((e) => e.file))].join("・")}）`).join("、")}（verify.kinds に desktop を入れるかは、実装を読んで決める。画面のない Linux では xvfb-run の中で動かす）`,
+      `デスクトップの印: ${desktop.map((d) => `${d.name}（${[...new Set(d.evidence.map((e) => e.file))].join("・")}）`).join("、")}（verify.kinds に desktop を入れるかは、実装を読んで決める。画面のない Linux では \`xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset"\` の中で動かす）`,
       "",
     );
   }

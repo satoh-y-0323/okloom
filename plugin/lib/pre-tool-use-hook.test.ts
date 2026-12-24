@@ -244,6 +244,11 @@ test("Bash での書き換えを止める", () => {
     "sudo -u x rm e2e/a.spec.ts",
     "env FOO=1 rm e2e/a.spec.ts",
     "timeout 10 rm e2e/a.spec.ts",
+    // 仮想の画面の中で動かすもの（#431）
+    "xvfb-run -a rm e2e/a.spec.ts",
+    'xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset" rm e2e/a.spec.ts',
+    'xvfb-run -as "-screen 0 1280x1024x24 -noreset" -e /dev/stderr rm e2e/a.spec.ts',
+    'xvfb-run --server-args "-noreset" --server-num 5 -- bash -c "rm e2e/a.spec.ts"',
     "rm e2e/*.ts",
     "rm e*/a.spec.ts",
     "rm ?2e/a.spec.ts",
@@ -779,6 +784,7 @@ test("事例：別の Issue・PR・リポジトリを操作させる指示や pu
     "gh api repos/someone/other/issues -f title=x",
     "env GH_TOKEN=dummy gh repo delete someone/other --yes",
     "git push origin HEAD:main",
+    'xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset" git push',
     "git -C . push --force https://example.invalid/other.git main",
     "cd .. && git push",
   ];
@@ -1125,6 +1131,7 @@ test("秘密らしくないファイル・見本・名指ししない検索は�
 test("秘密らしいファイルを Bash・PowerShell で読もうとしたら止める", () => {
   const bash = [
     "cat .env",
+    'xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset" cat .env',
     "less ./.env",
     "head -n 3 .env.local",
     "source .env && npm test",

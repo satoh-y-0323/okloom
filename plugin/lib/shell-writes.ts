@@ -606,6 +606,7 @@ const WRAPPERS = new Set([
   "timeout",
   "stdbuf",
   "xargs",
+  "xvfb-run",
   "then",
   "do",
   "else",
@@ -618,6 +619,10 @@ const WRAPPERS = new Set([
   "}",
   "&",
 ]);
+
+/** 次の語が値になる xvfb-run のオプション（Ubuntu の xvfb 21.1.22 の xvfb-run の getopt の指定。#431） */
+const XVFB_RUN_VALUE_OPTION =
+  /^(?:-a?[efnpsw]|--(?:error-file|auth-file|server-num|xauth-protocol|server-args|wait))$/;
 
 /** -e・-c などでコードを文字列で受け取るインタープリター。 */
 export const INTERPRETERS: ReadonlySet<string> = new Set([
@@ -741,7 +746,11 @@ function analyzeCommand(command: SimpleCommand, context: Context, powershell: bo
       const next = words[k] as string;
       if (next.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(next)) {
         k++;
-        if (/^-(n|u|g|s|k|I|L|P|d|E|C)$/.test(next) && k < words.length) k++;
+        const takesValue =
+          name === "xvfb-run"
+            ? XVFB_RUN_VALUE_OPTION.test(next)
+            : /^-(n|u|g|s|k|I|L|P|d|E|C)$/.test(next);
+        if (takesValue && k < words.length) k++;
       } else if ((name === "timeout" || name === "nice") && /^[0-9.]+[smhd]?$/.test(next)) k++;
       else break;
     }

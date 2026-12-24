@@ -1043,6 +1043,7 @@ okloom dashboard --layer company --from https://github.com/acme/okloom-company.g
 | Issue を取り込まない | ラベルが足りない、書いた人に書き込み権限がない、`okloom:needs-human` か `okloom:quarantined` が付いている、緊急停止中 | ラベルと Okloom のコメントを確かめる。`okloom stop --status` で停止を確かめる |
 | Issue が `okloom:quarantined` になった | claude が無い・未ログイン・異常終了・壊れた出力で、続けて戻った | `claude` が動くか、ログインできているかを確かめ、ラベルを外す |
 | setup で止まる | 依存のインストールが落ちる（ネットワーク・lock ファイルの食い違い） | 設定の `setup` のコマンドを手元の新しいクローンで動かして直す |
+| 画面のない Linux で、デスクトップアプリの E2E がたまに画面につながらずに落ちる（Electron では `Missing X server or $DISPLAY`） | 仮想の画面の Xvfb は、つながっているアプリがなくなるたびにリセットされ、起動の途中だった次のアプリの接続を切る | `xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset" npm run e2e` のように `-noreset` を付けて動かす。`--server-args` は既定の引数を置き換えるので、画面の大きさも書く |
 | ① の check で落ち続ける | 手元の変更が無くても落ちる check、不安定なテスト | ベースのブランチで check が通るかを確かめる |
 | ② で「E2E の証拠がない」 | E2E が証拠（スクリーンショット・記録）を設定の `e2e.evidence` の場所に書いていない | E2E のコマンドと `e2e.evidence` の場所をそろえる |
 | 保護されたパスを変えて落ちる | Issue が、作業役に書かせない場所（設定の `protectedPaths`）の変更を求めている | その変更は人がする。Issue を分ける |
