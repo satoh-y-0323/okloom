@@ -3,7 +3,7 @@
  * どこで何を何回動かすかを示す。`--run` を付けたときだけ、一時的な git worktree で動かして
  * 準備の状況を報告し、`.okloom/readiness.json` に書く（readiness.ts。docs/decisions.md「M3 #91」）。
  */
-import { isAbsolute, join, relative } from "node:path";
+import { isAbsolute, join, posix, relative } from "node:path";
 import { BASELINE_COMMAND, BASELINE_FILE, existsBaseline } from "./baseline.ts";
 import { commandTimeoutBudgetNotice, formatDuration } from "./budget.ts";
 import type { Output } from "./cli.ts";
@@ -26,6 +26,7 @@ import {
 import { evalSetSummary, readEvalSet } from "./eval-set.ts";
 import { addBaselineCommands } from "./init-baseline.ts";
 import { formatInitFiles } from "./init-format.ts";
+import type { LockReader } from "./lock-hosts.ts";
 import { hasUnknownLanguage } from "./project-markers.ts";
 import {
   assessProject,
@@ -43,7 +44,7 @@ import {
   writeReadinessFile,
 } from "./readiness.ts";
 import { readProjectConfig } from "./ready.ts";
-import { repoStateDir } from "./run.ts";
+import { commitLockReader, repoStateDir } from "./run.ts";
 import { installedSrtVersion, openSandbox, srtGuide } from "./sandbox.ts";
 import {
   checkEnforce,
@@ -291,6 +292,14 @@ export function withBaselineCandidate(found: ProjectCommands, projectAbs: string
   return { ...found, candidates: [...setup, ...check, candidate, ...e2e] };
 }
 
+/** 一時的な worktree のコミットから、プロジェクトの lock ファイルを読む口（`okloom run` と同じ。#421） */
+const lockReaderIn = (worktree: ReturnType<typeof createTempWorktree>, path: string): LockReader =>
+  commitLockReader(
+    worktree.dir,
+    worktree.commit,
+    posix.join(worktree.rootInRepo.replaceAll("\\", "/"), path),
+  );
+
 /** 設定の案を、`okloom run` と同じ場所（Okloom のホームの下）に新しく取り出した worktree で、enforce で確かめる（#420） */
 async function enforceInFreshWorktree(
   options: CommandsOptions,
@@ -315,6 +324,7 @@ async function enforceInFreshWorktree(
       worktreeDir: worktree.dir,
       scratch: worktree.scratch,
       projectAbs: join(worktree.dir, worktree.rootInRepo, project.path),
+      readLock: lockReaderIn(worktree, project.path),
       execute: (options.executor ?? shellExecutor)(join(worktree.scratch, "logs")),
       timeoutMs: options.timeoutSeconds * 1000,
       say,
@@ -414,6 +424,7 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
               settings,
               worktreeDir: worktree.dir,
               projectAbs,
+              readLock: lockReaderIn(worktree, project.path),
               execute,
               say,
             })

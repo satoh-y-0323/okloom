@@ -1744,6 +1744,7 @@ async function runCase(
       config,
       worktree,
       projectDir,
+      baseCommit: base,
       env: gradingEnv,
       runDir,
       // 作業役の起動の前の setup が作った依存のキャッシュの元を引き継ぐ（#407）

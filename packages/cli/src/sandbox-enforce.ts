@@ -17,6 +17,7 @@ import {
   type OkloomConfig,
   type SandboxSettings,
 } from "./config.ts";
+import { type LockReader, type LockRecord, lockNotes } from "./lock-hosts.ts";
 import {
   type DraftConfig,
   type Executor,
@@ -70,6 +71,8 @@ export type SandboxEnforceCheck = {
   readonly reasons: readonly string[];
   /** 人がプロジェクトの設定に書いていた modes.sandbox（案でも変えない）。書いていなければ null */
   readonly written: Mode | null;
+  /** lock ファイルの取得先から決めたこと（#421）。`okloom run` でも同じになる。なければ書かない */
+  readonly lock?: LockRecord;
 };
 
 /** 通ったことの限界。通ったと書くところに必ず添える */
@@ -127,6 +130,8 @@ export async function checkEnforce(options: {
   /** worktree を入れたディレクトリ（報告の文から消すため） */
   readonly scratch: string;
   readonly projectAbs: string;
+  /** lock ファイルを読む口。`okloom run` と同じく、コミットの中身を読む（#421） */
+  readonly readLock: LockReader;
   readonly execute: Executor;
   readonly timeoutMs: number;
   readonly say: (text: string) => void;
@@ -135,6 +140,7 @@ export async function checkEnforce(options: {
   const settings: SandboxSettings = { ...DEFAULT_SANDBOX, ...config.sandbox };
   const reasons = missingInDraft(config, settings);
   const commands: EnforceCommand[] = [];
+  let lock: LockRecord | undefined;
   const result = (
     status: SandboxEnforceCheck["status"],
     srt: string | null,
@@ -145,6 +151,7 @@ export async function checkEnforce(options: {
     commands,
     reasons: reasons.map((reason) => withoutLocalPaths(reason, options.scratch)),
     written,
+    ...(lock === undefined ? {} : { lock }),
   });
   if (config.check.commands.length === 0 || config.e2e.commands.length === 0) {
     return result("unverified", null);
@@ -165,9 +172,11 @@ export async function checkEnforce(options: {
     projectAbs,
     gitCommonDir: resolve(worktreeDir, common.stdout.trim()),
     packs: loadPacks(),
+    readLock: options.readLock,
     env: process.env,
   });
   const srt = session.record().srt?.version ?? null;
+  lock = session.record().lock;
   let stopped = false;
   /** 1 つのコマンドを動かす。通ったかを返す */
   const once = async (
@@ -330,6 +339,7 @@ export function enforceLines(check: SandboxEnforceCheck): string[] {
       `- 通ったが、家のディレクトリへの書き込みを止めた（${blocked.map((p) => `\`${p}\``).join("、")}）。この機械にあるキャッシュで足りただけなら、依存を変えたときに落ちる。依存の道具の置き場所なら、それを決める環境変数の名前を \`sandbox.cacheEnv\` に足す`,
     );
   }
+  lines.push(...lockNotes(check.lock).map((note) => `- ${note}`));
   if (check.written !== null) {
     lines.push(
       `- 設定に人が書いた \`modes.sandbox\`（\`${check.written}\`）は、案でも変えていない`,

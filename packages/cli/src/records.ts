@@ -1197,6 +1197,19 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
   };
 }
 
+function lockOf(value: unknown, path: string): NonNullable<SandboxRecord["lock"]> {
+  const o = objectAt(value, path);
+  return {
+    baseSetupOnly: stringsAt(o, "baseSetupOnly", path),
+    notAllowed: arrayAt(o, "notAllowed", path).map((item, i) => {
+      const np = `${path}.notAllowed[${i}]`;
+      const n = objectAt(item, np);
+      return { host: stringAt(n, "host", np), reason: stringAt(n, "reason", np) };
+    }),
+    unreadable: stringsAt(o, "unreadable", path),
+  };
+}
+
 function sandboxOf(value: unknown, path: string): SandboxRecord {
   const o = objectAt(value, path);
   return {
@@ -1234,6 +1247,7 @@ function sandboxOf(value: unknown, path: string): SandboxRecord {
             };
           }),
         }),
+    ...(o.lock === undefined ? {} : { lock: lockOf(o.lock, `${path}.lock`) }),
     commands: arrayAt(o, "commands", path).map((item, i) => {
       const cp = `${path}.commands[${i}]`;
       const c = objectAt(item, cp);

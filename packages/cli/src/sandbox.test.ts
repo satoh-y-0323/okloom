@@ -13,6 +13,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { after, test } from "node:test";
+import { lockReaderOf, readLockFiles } from "./lock-hosts.ts";
 import { perfBaseWrapper, perfWrappers } from "./perf.ts";
 import {
   baseSetupHosts,
@@ -75,32 +76,23 @@ test("quoteArgv：シェルの 1 行にして、引数の区切りと中身を�
   );
 });
 
-test("urlHostsIn：lock ファイルの URL のホストを拾い、ポートを残す", () => {
-  const lock = `"resolved": "https://registry.npmjs.org/zod/-/zod-3.25.76.tgz"
-source = { registry = "https://pypi.example.com:8443/simple" }
-url = "https://files.pythonhosted.org/packages/x.whl"
-"resolved": "file:../local"`;
-  assert.deepEqual(urlHostsIn(lock), [
-    "files.pythonhosted.org",
-    "pypi.example.com:8443",
-    "registry.npmjs.org",
+test("urlHostsIn：文字列の URL のホストを拾い、ポートを残す", () => {
+  assert.deepEqual(urlHostsIn("https://LLM.example.com:8443/v1 http://a.example.com/ file:../x"), [
+    "a.example.com",
+    "llm.example.com:8443",
   ]);
 });
 
-test("registryHosts：パックの lock ファイルがあるときだけ、既定のレジストリと lock ファイルのホストを許す（#348）", () => {
+test("registryHosts：パックの lock ファイルがあるときだけ、既定のレジストリを許す（#348）", () => {
   const packs = loadPacks();
-  const node = join(dir, "node");
-  mkdirSync(node, { recursive: true });
-  assert.deepEqual(registryHosts(node, packs), []);
-  writeFileSync(
-    join(node, "package-lock.json"),
-    `{"packages":{"node_modules/x":{"resolved":"https://npm.mirror.example.com/x/-/x-1.0.0.tgz"}}}`,
-  );
-  assert.deepEqual(registryHosts(node, packs), ["npm.mirror.example.com", "registry.npmjs.org"]);
-  const py = join(dir, "py");
-  mkdirSync(py, { recursive: true });
-  writeFileSync(join(py, "uv.lock"), "version = 1\n");
-  assert.deepEqual(registryHosts(py, packs), ["files.pythonhosted.org", "pypi.org"]);
+  assert.deepEqual(registryHosts(new Map(), packs), []);
+  assert.deepEqual(registryHosts(new Map([["package-lock.json", "{}"]]), packs), [
+    "registry.npmjs.org",
+  ]);
+  assert.deepEqual(registryHosts(new Map([["uv.lock", "version = 1\n"]]), packs), [
+    "files.pythonhosted.org",
+    "pypi.org",
+  ]);
 });
 
 test("stageHosts：claude の接続先は作業役と評価役だけ、レジストリは作業役と setup とミューテーションだけに許す", () => {
@@ -1253,10 +1245,12 @@ const lockedProject = (name: string, files: Record<string, string>): string => {
   return project;
 };
 
+const locksOf = (project: string) => readLockFiles(loadPacks(), lockReaderOf(project));
+
 test("依存のキャッシュ：使っているパックの置き場所と sandbox.cacheEnv を移す。使っていないパックとブラウザは足さない（#407）", () => {
   const planOf = (project: string, options: Partial<Parameters<typeof cachePlan>[0]> = {}) =>
     cachePlan({
-      projectAbs: project,
+      locks: locksOf(project),
       packs: loadPacks(),
       cacheEnv: [],
       allowed: [],
@@ -1274,12 +1268,12 @@ test("依存のキャッシュ：使っているパックの置き場所と sand
   assert.deepEqual(uv.fixedEnv, { UV_LINK_MODE: "copy" });
   const npm = lockedProject("cache-npm", { "package-lock.json": "{}" });
   assert.deepEqual(names(planOf(npm)), ["npm_config_cache:copy"]);
-  assert.deepEqual(baseSetupHosts(npm, loadPacks()), []);
+  assert.deepEqual(baseSetupHosts(locksOf(npm), loadPacks()), []);
   const web = lockedProject("cache-web", { "package-lock.json": LOCK_WITH_BROWSER });
   assert.deepEqual(names(planOf(web)), ["npm_config_cache:copy", "PLAYWRIGHT_BROWSERS_PATH:link"]);
-  assert.deepEqual(baseSetupHosts(web, loadPacks()), ["storage.googleapis.com"]);
-  assert.ok(registryHosts(web, loadPacks()).includes("cdn.playwright.dev"));
-  assert.ok(!registryHosts(web, loadPacks()).includes("storage.googleapis.com"));
+  assert.deepEqual(baseSetupHosts(locksOf(web), loadPacks()), ["storage.googleapis.com"]);
+  assert.ok(registryHosts(locksOf(web), loadPacks()).includes("cdn.playwright.dev"));
+  assert.ok(!registryHosts(locksOf(web), loadPacks()).includes("storage.googleapis.com"));
   // パスでない値（node_modules の中に置く PLAYWRIGHT_BROWSERS_PATH=0 など）は、利用者の指定のまま
   assert.deepEqual(names(planOf(web, { env: { PLAYWRIGHT_BROWSERS_PATH: "0" } })), [
     "npm_config_cache:copy",
@@ -1292,7 +1286,7 @@ test("依存のキャッシュ：設定の sandbox.allowWrite が利用者の場
   const project = lockedProject("cache-allowed", { "uv.lock": "" });
   const own = join(realpathSync.native(dir), "own-uv");
   const plan = cachePlan({
-    projectAbs: project,
+    locks: locksOf(project),
     packs: loadPacks(),
     cacheEnv: [],
     allowed: [own],
@@ -1435,7 +1429,7 @@ test("取得先のうち誰でも中身を置けるものは、作業役の前�
   const note = (await session.failureNote(log))?.text ?? "";
   assert.match(note, /storage\.googleapis\.com:443/);
   assert.match(note, /作業役の起動の前の setup にだけ許し/);
-  assert.match(note, /版の変更だけを先にベースのブランチに入れて/);
+  assert.match(note, /依存の変更だけを先にベースのブランチに入れて/);
   // 出力に既知の印があれば、止めた操作の案内と並べる
   writeFileSync(log, "Error: Download failed: server closed connection. URL: https://x\n");
   const cut = await session.failureNote(log);
@@ -1443,6 +1437,71 @@ test("取得先のうち誰でも中身を置けるものは、作業役の前�
   assert.match(cut?.text ?? "", /playwright install.*storage\.googleapis\.com:443/);
   gate.release();
   await session.close();
+});
+
+test("lock ファイルの取得先：社内のレジストリは作業役にも許し、誰でも中身を置けるものは作業役の前の setup だけ。記録と案内に残す（#421）", async () => {
+  const fake = fakeSrt(() => {});
+  const urls = [
+    "https://npm.corp.internal/a.tgz",
+    "git+ssh://git@github.com/o/r.git#abc",
+    "http://localhost:4873/c.tgz",
+  ];
+  const project = lockedProject("lock-hosts", {
+    // ディスクの上のものではなく、readLock が返すものを読む
+    "package-lock.json": JSON.stringify({ packages: { x: { resolved: "https://disk.example/" } } }),
+  });
+  const lists: string[][] = [];
+  fake.srt.SandboxManager.registerCommandNetworkLists = (_id, lists_) => {
+    lists.push([...(lists_.allowedDomains ?? [])]);
+  };
+  const session = await openSandbox({
+    mode: "enforce",
+    settings: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: [] },
+    worktreeDir: project,
+    projectAbs: project,
+    gitCommonDir: join(dir, "git"),
+    packs: loadPacks(),
+    readLock: (file) =>
+      file === "package-lock.json"
+        ? JSON.stringify({ packages: Object.fromEntries(urls.map((u) => [u, { resolved: u }])) })
+        : undefined,
+    env: claudeEnv,
+    platform: "linux",
+    loadSrt: async () => fake.srt,
+    srtVersion: () => SRT_VERSION,
+  });
+  try {
+    const base = session.scope("base-setup");
+    (await base.wrapper("setup", project)?.wrap("setup"))?.finish();
+    const github = ["codeload.github.com", "github.com", "release-assets.githubusercontent.com"];
+    assert.deepEqual(
+      lists.at(-1)?.sort(),
+      [...github, "npm.corp.internal", "registry.npmjs.org"].sort(),
+    );
+    base.release();
+    const wrapped = await session.wrapper("worker", project)?.wrap("worker");
+    wrapped?.finish();
+    assert.equal(wrapped?.env.npm_config_prefer_offline, "true");
+    assert.ok(lists.at(-1)?.includes("npm.corp.internal"));
+    for (const host of [...github, "localhost:4873", "disk.example"]) {
+      assert.ok(!lists.at(-1)?.includes(host), host);
+    }
+    fake.add(fake.ids.at(-1) ?? "", "deny network-outbound github.com:22 (許していない)");
+    const note = (await session.failureNote(join(project, "none.log")))?.text ?? "";
+    assert.match(
+      note,
+      /github\.com:22.*依存の変更だけを先にベースのブランチに入れて.*localhost:4873/,
+    );
+    const record = session.record();
+    assert.deepEqual(record.lock?.baseSetupOnly, github);
+    assert.deepEqual(
+      record.lock?.notAllowed.map((item) => item.host),
+      ["localhost:4873"],
+    );
+    assert.match(formatSandboxSection(record), /`github\.com`.*setup にだけ許します/);
+  } finally {
+    await session.close();
+  }
 });
 
 test("止めた書き込みは、家の中の道具の置き場所の単位にまとめ、家の外と利用者の名前の入るパスは書かない（#407）", {

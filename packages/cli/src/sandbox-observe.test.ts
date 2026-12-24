@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { DEFAULT_MODES, validateConfig } from "./config.ts";
+import { coveredBy } from "./hosts.ts";
 import { withBaselineCommand } from "./init-baseline.ts";
 import { commandsCommand } from "./init-commands.ts";
 import type { Executor, ReadinessFile } from "./readiness.ts";
@@ -18,7 +19,7 @@ import {
   srtGuide,
 } from "./sandbox.ts";
 import { ENFORCE_LIMITS, enforceMachineNotice } from "./sandbox-enforce.ts";
-import { classifyHosts, coveredBy, notAddedReason, OBSERVE_LIMITS } from "./sandbox-observe.ts";
+import { classifyHosts, notAddedReason, OBSERVE_LIMITS } from "./sandbox-observe.ts";
 import { type StackFile, writeStackFile } from "./stack.ts";
 import { detectStacks, repoViewOf } from "./stack-detect.ts";
 
@@ -103,6 +104,7 @@ test("installedSrtVersion と srtGuide：入っているか・版・入れ方・
 function fakeSrt(
   connections: Readonly<Record<string, readonly [string, number][]>>,
   strict: boolean,
+  allowed: string[][] = [],
 ): Srt {
   let ask: ((params: { host: string; port?: number }) => Promise<unknown>) | undefined;
   return {
@@ -121,7 +123,9 @@ function fakeSrt(
         }
         return command;
       },
-      registerCommandNetworkLists: () => {},
+      registerCommandNetworkLists: (_id, lists) => {
+        if (strict) allowed.push([...lists.allowedDomains]);
+      },
       unregisterCommandNetworkLists: () => {},
       getSandboxViolationStore: () => ({
         getViolationsForCommand: () => [],
@@ -164,6 +168,10 @@ async function runInit(
     readonly observeSandbox?: boolean;
     readonly platform?: NodeJS.Platform;
     readonly srtVersion?: string;
+    /** コミットした package-lock.json の packages */
+    readonly lockPackages?: Record<string, unknown>;
+    /** コミットの後に、手元だけで書き換えるファイル */
+    readonly uncommitted?: Record<string, string>;
   },
 ) {
   const repo = join(workDir, name);
@@ -173,7 +181,11 @@ async function runInit(
       private: true,
       scripts: options.scripts ?? { lint: "lint", test: "test", e2e: "e2e" },
     }),
-    "package-lock.json": JSON.stringify({ name: "app", lockfileVersion: 3, packages: {} }),
+    "package-lock.json": JSON.stringify({
+      name: "app",
+      lockfileVersion: 3,
+      packages: options.lockPackages ?? {},
+    }),
     ".gitignore": "reports/\n",
     ...(options.sandbox === undefined && options.modes === undefined
       ? {}
@@ -203,7 +215,9 @@ async function runInit(
     warnings: [],
   };
   writeStackFile(repo, stack);
+  write(repo, options.uncommitted ?? {});
   const calls: string[] = [];
+  const allowed: string[][] = [];
   const enforcedIn = new Set<string>();
   const execute: Executor = async (command, cwd, _timeout, sandbox, log) => {
     const wrapped = await sandbox?.wrap(command);
@@ -246,7 +260,7 @@ async function runInit(
           ...o,
           srtVersion: () => options.srtVersion ?? SRT_VERSION,
           platform: options.platform ?? "linux",
-          loadSrt: async () => fakeSrt(options.connections ?? {}, o.mode === "enforce"),
+          loadSrt: async () => fakeSrt(options.connections ?? {}, o.mode === "enforce", allowed),
         }),
     },
     { stdout: say, stderr: say },
@@ -257,7 +271,7 @@ async function runInit(
   ) as ReadinessFile;
   const project = file.projects[0];
   assert.ok(project !== undefined, text);
-  return { repo, file, text, calls, project, enforcedIn: [...enforcedIn] };
+  return { repo, file, text, calls, project, allowed, enforcedIn: [...enforcedIn] };
 }
 
 test("--commands --run：observe で止めるはずだった接続先を、根拠付きで設定の案の sandbox.allow に足す（#374）", async () => {
@@ -420,6 +434,27 @@ test("設定の案が enforce で全部通れば、案に modes.sandbox: enforce
   const home = process.env.OKLOOM_HOME ?? "";
   assert.ok(home !== "" && enforcedIn[0]?.startsWith(home), enforcedIn[0]);
   assert.equal(existsSync(enforcedIn[0] ?? ""), false);
+});
+
+test("git の依存の取得先は、enforce の確かめでも作業役の前の setup にだけ許し、コミットの lock ファイルから決める（#421）", async () => {
+  const lock = (url: string) => ({ "node_modules/p": { resolved: url } });
+  const { allowed, project, text } = await runInit("enforce-lock", {
+    lockPackages: lock("git+ssh://git@github.com/o/r.git#abc"),
+    uncommitted: {
+      "package-lock.json": JSON.stringify({
+        lockfileVersion: 3,
+        packages: lock("https://npm.corp.example/a.tgz"),
+      }),
+    },
+  });
+  // 接続先を許すコマンドは setup だけ。1 つ目が作業役の起動の前、2 つ目が検証ゲート
+  const has = (host: string) => allowed.map((hosts) => hosts.includes(host));
+  assert.deepEqual(has("registry.npmjs.org"), [true, true]);
+  assert.deepEqual(has("github.com"), [true, false]);
+  assert.deepEqual(has("codeload.github.com"), [true, false]);
+  assert.deepEqual(has("npm.corp.example"), [false, false]);
+  assert.ok(project.sandboxEnforce?.lock?.baseSetupOnly.includes("github.com"));
+  assert.match(text, /`github\.com`.*setup にだけ許します/);
 });
 
 test("enforce で通らないコマンドがあれば案に入れず、ほかも続けて動かし、分かった原因か分からないことを示す（#420）", async () => {

@@ -6,7 +6,7 @@
  * いまの守り（hook・ゲート・認証情報を渡さない環境）だけで動く。
  *
  * 許す接続先は段ごとに決める。作業役と評価役の claude は Anthropic の API、作業役と setup とミューテーションはスタックパックの
- * レジストリと lock ファイルに書かれたホスト、テストの品質の道具はパックがその道具に書いたレジストリ、どの段も設定の
+ * レジストリと lock ファイルの取得先のホスト（lock-hosts.ts）、テストの品質の道具はパックがその道具に書いたレジストリ、どの段も設定の
  * `sandbox.allow`。書き込みは、コマンドの作業ディレクトリ・worktree・git の
  * 共通ディレクトリ（hooks と config を除く）・一時ディレクトリ・設定の `sandbox.allowWrite` と、claude の段は `~/.claude`。
  * 依存のキャッシュは、利用者の家に書かせず、実行ごとの場所に移す（sandbox-cache.ts。docs/decisions.md「#407」）。
@@ -21,6 +21,15 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Mode, SandboxOutsideStage, SandboxSettings } from "./config.ts";
+import {
+  type LockFiles,
+  type LockReader,
+  type LockRecord,
+  lockHosts,
+  lockNotes,
+  lockReaderOf,
+  readLockFiles,
+} from "./lock-hosts.ts";
 import {
   type CacheStore,
   type CacheUse,
@@ -41,7 +50,13 @@ import {
   UNWRITABLE,
   withNetCounts,
 } from "./sandbox-signs.ts";
-import type { CacheShare, PackDownload, PackKnownFailure, StackPack } from "./stack-pack.ts";
+import type {
+  CacheShare,
+  PackCachedEnv,
+  PackDownload,
+  PackKnownFailure,
+  StackPack,
+} from "./stack-pack.ts";
 import { GIT_DIR_FILES, worktreeOf } from "./worktree-guard.ts";
 
 /** 包む段。claude の 2 つと、検証ゲートの 3 つ（ベースの check も check）、性能の比較、テストの品質の道具の 2 つ */
@@ -151,6 +166,8 @@ export type SandboxRecord = {
    * 利用者の置き場所を許しているので移していない。この項目を足す前の記録では省略
    */
   readonly caches?: readonly { readonly env: string; readonly place: "moved" | "user" }[];
+  /** lock ファイルの取得先から決めたこと（#421）。3 つとも空のときと、この項目を足す前の記録では省略 */
+  readonly lock?: LockRecord;
   /** okloom を動かしたディレクトリが、書き込みを許した場所の中にある（Linux。違うときと、この項目を足す前の記録では省略） */
   readonly cwdWritable?: true;
   readonly commands: readonly SandboxCommandRecord[];
@@ -253,6 +270,8 @@ export type OpenSandboxOptions = {
   /** git の共通ディレクトリ（絶対パス） */
   readonly gitCommonDir: string;
   readonly packs: readonly StackPack[];
+  /** パックの lock ファイルを読む口（#421）。省略時は projectAbs のディスクの上のもの */
+  readonly readLock?: LockReader;
   readonly env: NodeJS.ProcessEnv;
   /** 実行記録の置き場所。作業役と評価役の hook が記録を書く */
   readonly runDir?: string;
@@ -357,7 +376,7 @@ export function quoteArgv(argv: readonly string[]): string {
 
 const HOST_PATTERN = /^(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*(?::\d{1,5})?$/;
 
-/** 文字列に書かれた URL のホスト（http・https）。lock ファイルのレジストリを拾う */
+/** 文字列に書かれた URL のホスト（http・https） */
 export function urlHostsIn(text: string): string[] {
   const hosts = new Set<string>();
   for (const match of text.matchAll(/https?:\/\/([A-Za-z0-9.-]+)(?::(\d{1,5}))?/g)) {
@@ -369,42 +388,37 @@ export function urlHostsIn(text: string): string[] {
 }
 
 /**
- * スタックパックのレジストリ。プロジェクトにパックの lock ファイルがあれば、パックの既定のレジストリと、その lock
- * ファイルに書かれた URL のホスト（社内のミラーなど）を返す
+ * スタックパックのレジストリ。プロジェクトにパックの lock ファイルがあれば、パックの既定のレジストリと、依存がレジストリの
+ * ほかから取ってくるものの取得先を返す。lock ファイルの取得先のホスト（社内のミラーなど）は lockHosts が決める
  */
-export function registryHosts(projectAbs: string, packs: readonly StackPack[]): string[] {
+export function registryHosts(locks: LockFiles, packs: readonly StackPack[]): string[] {
   const hosts = new Set<string>();
   for (const pack of packs) {
-    if (pack.sandbox === null) continue;
-    const present = pack.sandbox.lockFiles.filter((file) => existsSync(join(projectAbs, file)));
-    if (present.length === 0) continue;
-    for (const host of pack.sandbox.registries) hosts.add(host);
-    for (const download of usedDownloads(projectAbs, pack)) {
+    if (!usesPack(locks, pack)) continue;
+    for (const host of pack.sandbox?.registries ?? []) hosts.add(host);
+    for (const download of usedDownloads(locks, pack)) {
       for (const host of download.hosts) hosts.add(host);
-    }
-    for (const file of present) {
-      for (const host of urlHostsIn(readFileSync(join(projectAbs, file), "utf8"))) hosts.add(host);
     }
   }
   return [...hosts].sort();
 }
 
-/** パックの lock ファイルのうち、プロジェクトにあるもの */
-const lockFilesIn = (projectAbs: string, pack: StackPack): string[] =>
-  (pack.sandbox?.lockFiles ?? []).map((f) => join(projectAbs, f)).filter((f) => existsSync(f));
+/** プロジェクトに、パックの lock ファイルがあるか */
+const usesPack = (locks: LockFiles, pack: StackPack): boolean =>
+  (pack.sandbox?.lockFiles ?? []).some((file) => locks.has(file));
 
 /** プロジェクトの lock ファイルの依存が、レジストリのほかから取ってくるもの */
-function usedDownloads(projectAbs: string, pack: StackPack): PackDownload[] {
-  const locks = lockFilesIn(projectAbs, pack).map((file) => readFileSync(file, "utf8"));
+function usedDownloads(locks: LockFiles, pack: StackPack): PackDownload[] {
+  const texts = (pack.sandbox?.lockFiles ?? []).map((file) => locks.get(file) ?? "");
   return (pack.sandbox?.downloads ?? []).filter((download) =>
-    locks.some((lock) => lock.includes(download.lockMarker)),
+    texts.some((text) => text.includes(download.lockMarker)),
   );
 }
 
-/** 作業役の起動の前の setup にだけ許す取得先（#407） */
-export function baseSetupHosts(projectAbs: string, packs: readonly StackPack[]): string[] {
+/** 依存の道具が取ってくるもののうち、作業役の起動の前の setup にだけ許す取得先（#407） */
+export function baseSetupHosts(locks: LockFiles, packs: readonly StackPack[]): string[] {
   const hosts = packs.flatMap((pack) =>
-    usedDownloads(projectAbs, pack).flatMap((download) => download.baseSetupHosts),
+    usedDownloads(locks, pack).flatMap((download) => download.baseSetupHosts),
   );
   return [...new Set(hosts)].sort();
 }
@@ -415,7 +429,7 @@ export function baseSetupHosts(projectAbs: string, packs: readonly StackPack[]):
  * sandbox.allowWrite が許しているもの（user）と、環境変数にパスでない値が入っているもの（道具ごとの特別な指定）は移さない
  */
 export function cachePlan(options: {
-  readonly projectAbs: string;
+  readonly locks: LockFiles;
   readonly packs: readonly StackPack[];
   readonly cacheEnv: readonly string[];
   readonly allowed: readonly string[];
@@ -426,12 +440,12 @@ export function cachePlan(options: {
   readonly user: readonly string[];
   readonly fixedEnv: Readonly<Record<string, string>>;
 } {
-  const { projectAbs, packs, allowed, env, platform } = options;
-  const used = packs.filter((pack) => lockFilesIn(projectAbs, pack).length > 0);
+  const { locks, packs, allowed, env, platform } = options;
+  const used = packs.filter((pack) => usesPack(locks, pack));
   const known: { env: string; share: CacheShare; userDir: string | null }[] = used.flatMap((pack) =>
     [
       ...(pack.sandbox?.caches ?? []),
-      ...usedDownloads(projectAbs, pack).flatMap((download) => download.caches),
+      ...usedDownloads(locks, pack).flatMap((download) => download.caches),
     ].map((cache) => ({
       env: cache.env,
       share: cache.share,
@@ -456,18 +470,22 @@ export function cachePlan(options: {
 }
 
 /**
- * サンドボックスの中で動かすときだけ渡す環境変数（スタックパックの insideEnv。#407）。利用者の環境に関係する指定が
- * あれば、それを優先して渡さない
+ * サンドボックスの中で動かすときだけ渡す環境変数（スタックパックの insideEnv。#407。lock ファイルの取得先から決まる
+ * cachedEnv。#421）。利用者の環境に関係する指定があれば、それを優先して渡さない
  */
 export function insideEnvOf(
   packs: readonly StackPack[],
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
+  cachedEnv: readonly PackCachedEnv[] = [],
 ): Record<string, string> {
   return Object.fromEntries(
-    packs
-      .flatMap((pack) => pack.sandbox?.insideEnv ?? [])
-      .filter((item) => (item.platforms as readonly string[]).includes(platform))
+    [
+      ...packs
+        .flatMap((pack) => pack.sandbox?.insideEnv ?? [])
+        .filter((item) => (item.platforms as readonly string[]).includes(platform)),
+      ...cachedEnv,
+    ]
       .filter((item) => [item.name, ...item.unless].every((name) => (env[name] ?? "") === ""))
       .map((item) => [item.name, item.value]),
   );
@@ -986,15 +1004,22 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     ...temps,
     ...allowedByUser,
   ];
+  const locks = readLockFiles(options.packs, options.readLock ?? lockReaderOf(options.projectAbs));
+  const fromLock = lockHosts({
+    locks,
+    packs: options.packs,
+    broad: (host) => broadAllowed([host]).length > 0,
+    settings,
+  });
   const plan = cachePlan({
-    projectAbs: options.projectAbs,
+    locks,
     packs: options.packs,
     cacheEnv: settings.cacheEnv,
     allowed: allowedByUser,
     env: options.env,
     platform,
   });
-  const insideEnv = insideEnvOf(options.packs, options.env, platform);
+  const insideEnv = insideEnvOf(options.packs, options.env, platform, fromLock.cachedEnv);
   const caches: CacheStore = openCacheStore({
     root: cacheRootOf(realOrSelf(options.worktreeDir)),
     vars: plan.moved,
@@ -1024,12 +1049,12 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
 
   const parts = {
     claude: claudeHosts(options.env),
-    registries: registryHosts(options.projectAbs, options.packs),
+    registries: [...registryHosts(locks, options.packs), ...fromLock.hosts],
     allow: settings.allow.filter((host) => !srt.denied.has(host)),
   };
-  const baseOnlyHosts = baseSetupHosts(options.projectAbs, options.packs).filter(
-    (host) => !srt.denied.has(host) && !parts.registries.includes(host),
-  );
+  const baseOnlyHosts = [
+    ...new Set([...baseSetupHosts(locks, options.packs), ...fromLock.record.baseSetupOnly]),
+  ].filter((host) => !srt.denied.has(host) && !parts.registries.includes(host));
   const network = SANDBOX_STAGES.map((stage) => ({ stage, hosts: stageHosts(stage, parts) }));
   /** 段ごとに、起動のときに足した接続先（パックがその道具に書いたレジストリ） */
   const extraHosts = new Map<SandboxStage, Set<string>>();
@@ -1394,6 +1419,10 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
       const notes = [
         ...known.map((item) => item.message),
         ...(denied === null ? [] : [denied]),
+        // 許していない取得先と読めない lock ファイルは、接続を止めたときだけ、心当たりとして添える
+        ...(deniedCounts(deniedOf(entry)).hosts.length === 0
+          ? []
+          : lockNotes({ ...fromLock.record, baseSetupOnly: [] })),
         ...(clues.length === 0 ? [] : [clueNote(clues)]),
       ];
       return {
@@ -1442,6 +1471,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           ...plan.moved.map((v) => ({ env: v.env, place: "moved" as const })),
           ...plan.user.map((env) => ({ env, place: "user" as const })),
         ],
+        ...(lockNotes(fromLock.record).length === 0 ? {} : { lock: fromLock.record }),
         ...(cwdWritable ? { cwdWritable: true as const } : {}),
         commands: entries.map((entry) => ({
           stage: entry.stage,
@@ -1581,7 +1611,8 @@ export function deniedNote(
   unwritable: readonly string[] = [],
 ): string | null {
   const { hosts } = deniedCounts(denied);
-  const isBaseOnly = (host: string): boolean => baseOnlyHosts.includes(host.replace(/:\d+$/, ""));
+  const isBaseOnly = (host: string): boolean =>
+    baseOnlyHosts.includes(host) || baseOnlyHosts.includes(host.replace(/:\d+$/, ""));
   const baseOnly = hosts.filter(isBaseOnly);
   const others = hosts.filter((host) => !isBaseOnly(host));
   const recorded = deniedPlaces(denied);
@@ -1591,12 +1622,12 @@ export function deniedNote(
     ...(baseOnly.length === 0
       ? []
       : [
-          `サンドボックスが取得を止めました（${list(baseOnly)}）。誰でも中身を置ける取得先なので、作業役の起動の前の setup にだけ許し、作業役のコードが動いた後の段には許していません。ブラウザなど、ここから取るものの版を変えたときに起きます。作業役は、版を元に戻して完了条件を満たせるならそうしてください。版を変える必要があるなら、人が版の変更だけを先にベースのブランチに入れて、Issue をもう一度動かしてください`,
+          `サンドボックスが取得を止めました（${list(baseOnly)}）。誰でも中身を置ける取得先なので、作業役の起動の前の setup にだけ許し、作業役のコードが動いた後の段には許していません。ブラウザや git の依存など、ここから取るものを足したり版を変えたりしたときに起きます。作業役は、依存を元に戻して完了条件を満たせるならそうしてください。変える必要があるなら、人が依存の変更だけを先にベースのブランチに入れて、Issue をもう一度動かしてください`,
         ]),
     ...(others.length === 0
       ? []
       : [
-          `サンドボックスが、許していない接続先への接続を止めました（${list(others)}）。要る接続先なら、人が設定の sandbox.allow に足してください`,
+          `サンドボックスが、許していない接続先への接続を止めました（${list(others)}）。要る接続先なら（依存のレジストリなら、道具の設定に書いた URL のホストか、その転送先です）、ここに出た名前をそのまま、人が設定の sandbox.allow に足してください`,
         ]),
     ...(places.length === 0
       ? []
@@ -1749,6 +1780,7 @@ export function formatSandboxSection(record: SandboxRecord): string {
         `- 依存のキャッシュ：設定の sandbox.allowWrite が許しているので、利用者の場所をそのまま使いました（${cachesAt("user")}。中のコマンドが書いたものを、ほかの実行と利用者の道具も使います）`,
       );
     }
+    lines.push(...lockNotes(record.lock).map((note) => `- ${note}`));
     const sandboxed = record.commands.filter((c) => c.status === "sandboxed");
     const outside = record.commands.filter((c) => c.status === "outside");
     lines.push(
