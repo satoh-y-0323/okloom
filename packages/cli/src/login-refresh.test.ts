@@ -92,6 +92,8 @@ test("外の依頼は決まった文だけを渡し、ツール・MCP・プラ�
     "stream-json",
     "--verbose",
     "--include-hook-events",
+    "--settings",
+    '{"disableClaudeAiConnectors":true}',
     "--model",
     "haiku",
     "--max-budget-usd",

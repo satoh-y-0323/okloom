@@ -14,6 +14,7 @@
  * - 環境変数 OKLOOM_PLUGIN_DIR があれば（`pluginDirs` の指定がないとき）、その起動だけ `--plugin-dir` で
  *   そのプラグインを読ませる。入っている同じ名前のプラグイン（okloom）の代わりに使われる。観察モード
  *   （compare.ts）が、指定したコミットから作った固定の場所のプラグインで採点するのに使う（decisions.md「M4 #119」）
+ * - どの起動も claude.ai のコネクタを読み込まない（CONNECTORS_OFF_ARGS と CONNECTORS_OFF_ENV。decisions.md「#425」）
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -227,10 +228,26 @@ export const SEALED_ARGS: readonly string[] = [
   "--no-session-persistence",
 ];
 
+/**
+ * claude.ai のコネクタを読み込ませない引数。この設定は、どの設定の範囲の true も効き、ほかの設定と環境変数では
+ * 戻せない（https://code.claude.com/docs/en/settings-reference 、取得日 2026-12-24）。`--settings` を渡すのはここだけ。
+ * プロジェクトの `.mcp.json` の MCP サーバーには関係しない（decisions.md「#425」）
+ */
+export const CONNECTORS_OFF_ARGS: readonly string[] = [
+  "--settings",
+  JSON.stringify({ disableClaudeAiConnectors: true }),
+];
+
+/** 同じことをする環境変数。claude が中で起動する claude にも届く。利用者の環境の値より優先する */
+export const CONNECTORS_OFF_ENV: Readonly<Record<string, string>> = {
+  ENABLE_CLAUDEAI_MCP_SERVERS: "false",
+};
+
 /** claude に渡す引数を組み立てる。順番も含めて実行記録に残る */
 export function buildArgs(options: ClaudeOptions): string[] {
   // stream-json は -p では --verbose が要る。hook の判定（hook_response）は --include-hook-events で出る
   const args = ["-p", "--output-format", "stream-json", "--verbose", "--include-hook-events"];
+  args.push(...CONNECTORS_OFF_ARGS);
   if (options.agent !== undefined) {
     args.push("--agent", options.agent);
   }
@@ -462,7 +479,7 @@ function execute(
             OKLOOM_MUTATION_COMMAND: _mutation,
             ...rest
           } = sealed;
-          return rest;
+          return { ...rest, ...CONNECTORS_OFF_ENV };
         })(),
         stdio: ["pipe", "pipe", "pipe"],
         // プロセスグループごと止めるため。Windows は taskkill /T で子孫を止める
