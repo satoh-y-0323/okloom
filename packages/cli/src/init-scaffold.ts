@@ -557,7 +557,7 @@ export async function scaffoldCommand(options: ScaffoldOptions, output: Output):
   } finally {
     if (keepWorktree) {
       output.stdout(
-        `worktree ${worktree}（ブランチ ${branch}）は調べられるよう残しました。要らなければ git worktree remove --force で消してください\n`,
+        `worktree ${worktree}（ブランチ ${branch}）は調べられるよう残しました。要らなければ okloom clean --worktree "${worktree}" --branches --force で消してください\n`,
       );
     } else {
       removeWorktree();

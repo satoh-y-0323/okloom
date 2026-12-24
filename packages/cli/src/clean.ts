@@ -20,19 +20,30 @@
  * （leftover-processes.ts。docs/decisions.md「M5 #185」）。見つけ方は作業ディレクトリとコマンドラインで、
  * Windows はコマンドラインだけ（ジョブは Okloom が終われば OS が片付けている）。
  *
+ * `--worktree <パス>` は、上の対象にならないものも含めて、Okloom が作った worktree を 1 つだけ片付ける（骨組み・
+ * セキュリティ事案・動いているか分からない採点。docs/decisions.md「#435」）。
+ *
  * ステージングの段で片付けが落ちた実行は、`--staging` を付けたときだけ片付けをやり直す（staging-cleanup.ts。
  * docs/decisions.md「#311」）。付けなければ、片付けが残っている実行と、やり直し方を示すだけにする。
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { isEvidencePath, readConfigAtRef } from "./config.ts";
 import { findProcessesIn, formatSweep, sweepLeftoverProcesses } from "./leftover-processes.ts";
 import { type Liveness, livenessOf } from "./liveness.ts";
 import { staysInside } from "./real-path.ts";
-import { evalsDirOf, type RunRecord, readRunRecords, runsDirOf } from "./records.ts";
+import {
+  evalsDirOf,
+  parseRunRecord,
+  RUN_RECORD_FILE,
+  type RunRecord,
+  readRunRecords,
+  runsDirOf,
+} from "./records.ts";
 import {
   claimLockName,
   formatOwner,
@@ -44,7 +55,13 @@ import {
 import { leftCacheOf, removeTree } from "./sandbox-cache.ts";
 import { hasPendingStagingCleanup, retryRunStagingCleanup } from "./staging-cleanup.ts";
 import { checkedCwd, guardLeftWorktree, worktreeGit } from "./worktree-guard.ts";
-import { pruneWorktrees, removeWorktree, WorktreeRemovalError } from "./worktree-removal.ts";
+import {
+  canonical,
+  isInside,
+  pruneWorktrees,
+  removeWorktree,
+  WorktreeRemovalError,
+} from "./worktree-removal.ts";
 
 /** eval.ts の EVAL_RESULT_FILE の写し（eval.ts → run.ts → clean.ts の循環を避ける。clean.test.ts が食い違いを検出する） */
 export const EVAL_RESULT_FILE_COPY = "result.json";
@@ -75,6 +92,10 @@ okloom eval・okloom compare の採点（okloom/evals/）が残した worktree �
 消して worktree は片付けない。まだ動いている実行の印を消すと、マージが重なったり Issue を二重に取り込んだり
 するので、持ち主の実行が止まっていることを確かめてから使う。
 
+--worktree で消すのは、このリポジトリに登録された worktree のうち、Okloom が作ったもの（okloom/ で始まる
+ブランチか、Okloom のホームの worktree の置き場所の中）だけ。ロックした worktree は消さない。動いている採点の
+worktree も消さない。実行記録が実行中（running）のものは、止まっていることを確かめてから --force を付ける。
+
 終了コード: 0 = 片付けた（片付けるものがなかった）、1 = 消せないもの・片付けられない一時環境があった
 
 オプション:
@@ -82,6 +103,9 @@ okloom eval・okloom compare の採点（okloom/evals/）が残した worktree �
                push していないコミットは消える（採点のブランチは、これがなくても消す）
   --force      コミットされていない変更があっても worktree を消す
   --staging    ステージングの一時環境の片付けが落ちた実行の、片付けをやり直す
+  --worktree <パス>
+               指定した worktree を 1 つだけ片付ける。調べられるよう残した骨組み・セキュリティ事案の worktree や、
+               動いているか分からない採点のものに使う。--force・--branches・--dry-run と組み合わせられる
   --merge-lock 止まった実行が残した、自動マージの順番の印（origin の refs/okloom/merge-lock）を消す
   --claim <番号>
                止まった実行が残した、Issue の取り込みの印（origin の refs/okloom/claims/issue-<番号>）を消す
@@ -156,10 +180,25 @@ function removeLeftoverEvidence(run: RunRecord): void {
   }
 }
 
+/** 片付ける worktree とブランチ。record は、証拠の置き場所を決めるのに使う実行記録 */
+type CleanTarget = {
+  readonly worktree: string;
+  readonly branch: string | null;
+  readonly record: RunRecord | null;
+};
+
 /** 1 つの実行の worktree と、指定すればブランチを消す。もう無いものは何もしない */
-export async function cleanRun(
+export function cleanRun(
   repoDir: string,
   run: RunRecord,
+  options: CleanOptions,
+): Promise<CleanResult> {
+  return cleanTarget(repoDir, { worktree: run.worktree, branch: run.branch, record: run }, options);
+}
+
+async function cleanTarget(
+  repoDir: string,
+  run: CleanTarget,
   options: CleanOptions,
 ): Promise<CleanResult> {
   const removed: string[] = [];
@@ -184,7 +223,9 @@ export async function cleanRun(
     // 作業役の動いた worktree の中では、git の設定が作ったときのままのときだけ git を動かす（--force は中を見ない）
     const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoDir);
     const unchanged = options.force || (common.ok && guardLeftWorktree(run.worktree, common.out));
-    if (!options.dryRun && !options.force && unchanged) removeLeftoverEvidence(run);
+    if (!options.dryRun && !options.force && unchanged && run.record !== null) {
+      removeLeftoverEvidence(run.record);
+    }
     try {
       if (!unchanged) {
         throw new WorktreeRemovalError("worktree の git の設定が、作ったときから変わっています");
@@ -208,7 +249,7 @@ export async function cleanRun(
       failed.push(`${label}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  if (options.branches) {
+  if (options.branches && run.branch !== null) {
     const ref = `refs/heads/${run.branch}`;
     if (git(["show-ref", "--verify", "--quiet", ref], repoDir).ok) {
       const label = `ブランチ ${run.branch}`;
@@ -239,6 +280,7 @@ export function cleanCommand(
     staging?: boolean;
     "merge-lock"?: boolean;
     claim?: string[];
+    worktree?: string;
     help?: boolean;
   };
   try {
@@ -251,6 +293,7 @@ export function cleanCommand(
         staging: { type: "boolean" },
         "merge-lock": { type: "boolean" },
         claim: { type: "string", multiple: true },
+        worktree: { type: "string" },
         help: { type: "boolean", short: "h" },
       },
       strict: true,
@@ -266,6 +309,15 @@ export function cleanCommand(
     output.stdout(CLEAN_HELP);
     return 0;
   }
+  if (
+    values.worktree !== undefined &&
+    (values["merge-lock"] === true || values.claim !== undefined || values.staging === true)
+  ) {
+    output.stderr(
+      "okloom clean: --worktree は --staging・--merge-lock・--claim と一緒に使えません\n",
+    );
+    return 1;
+  }
   if (values["merge-lock"] === true || values.claim !== undefined) {
     return cleanLocks(
       { mergeLock: values["merge-lock"] === true, claims: values.claim ?? [] },
@@ -280,6 +332,9 @@ export function cleanCommand(
     dryRun: values["dry-run"] === true,
     staging: values.staging === true,
   };
+  if (values.worktree !== undefined) {
+    return cleanOneWorktree(resolve(cwd, values.worktree), options, output, cwd);
+  }
   let runsDir: string;
   try {
     runsDir = runsDirOf(cwd);
@@ -402,10 +457,132 @@ async function cleanAll(
   return failedCount === 0 ? 0 : 1;
 }
 
+/** このリポジトリに登録された worktree（本体を除く）のうち、path のもの */
+function registeredWorktree(
+  path: string,
+  cwd: string,
+): { readonly path: string; readonly branch: string | null } | null {
+  const list = git(["worktree", "list", "--porcelain"], cwd);
+  if (!list.ok) throw new WorktreeRemovalError(list.out);
+  const wanted = canonical(path);
+  // 最初の項目は、リポジトリの本体
+  for (const entry of list.out.split(/\r?\n\r?\n/).slice(1)) {
+    const found = /^worktree (.+)$/m.exec(entry)?.[1];
+    if (found === undefined || wanted === null || canonical(found) !== wanted) continue;
+    return {
+      path: resolve(found),
+      branch: /^branch refs\/heads\/(.+)$/m.exec(entry)?.[1] ?? null,
+    };
+  }
+  return null;
+}
+
+/** Okloom のホームの、worktree の置き場所（<ホーム>/repos/<リポジトリ>/worktrees/）の中か。run.ts の repoStateDir と同じ */
+function inOkloomHome(path: string): boolean {
+  const home = canonical(resolve(process.env.OKLOOM_HOME || join(homedir(), ".okloom")));
+  const real = canonical(path);
+  if (home === null || real === null || !isInside(join(home, "repos"), real)) return false;
+  const parts = relative(join(home, "repos"), real).split(sep);
+  return parts.length === 3 && parts[1] === "worktrees";
+}
+
+/** worktree を使った実行の記録（run.json）のある場所。okloom/ の下の、実行・採点・骨組み・PoC・事案の記録から探す */
+function recordsOfWorktree(
+  stateDir: string,
+  worktree: string,
+): { readonly dir: string; readonly status: unknown; readonly record: RunRecord | null }[] {
+  const wanted = canonical(worktree);
+  const found: { dir: string; status: unknown; record: RunRecord | null }[] = [];
+  const visit = (dir: string, depth: number): void => {
+    const entries = readdirSync(dir, { withFileTypes: true });
+    if (entries.some((entry) => entry.isFile() && entry.name === RUN_RECORD_FILE)) {
+      let value: { worktree?: unknown; status?: unknown } | null;
+      try {
+        value = JSON.parse(readFileSync(join(dir, RUN_RECORD_FILE), "utf8"));
+      } catch {
+        return;
+      }
+      if (typeof value?.worktree !== "string" || canonical(value.worktree) !== wanted) return;
+      const parsed = parseRunRecord(value);
+      found.push({ dir, status: value.status, record: parsed.ok ? parsed.value : null });
+      return;
+    }
+    if (depth === 0) return;
+    for (const entry of entries) if (entry.isDirectory()) visit(join(dir, entry.name), depth - 1);
+  };
+  // いちばん深いのは evals/<採点 ID>/runs/<実行 ID>/
+  if (existsSync(stateDir)) visit(stateDir, 4);
+  return found;
+}
+
+/** `okloom clean --worktree`：Okloom が作った worktree を 1 つだけ片付ける（docs/decisions.md「#435」） */
+async function cleanOneWorktree(
+  path: string,
+  options: CleanOptions,
+  output: Output,
+  cwd: string,
+): Promise<number> {
+  const refuse = (reason: string): number => {
+    output.stderr(`消せません: worktree ${path}: ${reason}\n`);
+    return 1;
+  };
+  let target: ReturnType<typeof registeredWorktree>;
+  let records: ReturnType<typeof recordsOfWorktree>;
+  try {
+    target = registeredWorktree(path, cwd);
+    if (target === null) {
+      return refuse("このリポジトリに登録された worktree ではありません（本体は消しません）");
+    }
+    if (target.branch?.startsWith("okloom/") !== true && !inOkloomHome(target.path)) {
+      return refuse(
+        "Okloom が作った worktree ではありません（ブランチが okloom/ で始まらず、Okloom の置き場所の中でもありません）",
+      );
+    }
+    records = recordsOfWorktree(join(runsDirOf(cwd), ".."), target.path);
+  } catch (error) {
+    return refuse(error instanceof Error ? error.message : String(error));
+  }
+  for (const { dir, status } of records) {
+    const evalDir = join(dir, "..", "..");
+    if (basename(join(evalDir, "..")) === "evals") {
+      const liveness = evalLiveness(evalDir);
+      if (liveness.state === "alive") return refuse(`採点が動いています（${liveness.reason}）`);
+      if (liveness.state !== "unknown") continue;
+    }
+    if (status === "running" && !options.force) {
+      return refuse(
+        "実行記録が実行中（running）です。止まっていることを確かめてから、--force を付けてください",
+      );
+    }
+  }
+  const result = await cleanTarget(
+    cwd,
+    {
+      worktree: target.path,
+      branch: target.branch?.startsWith("okloom/") === true ? target.branch : null,
+      record: records.find((found) => found.record !== null)?.record ?? null,
+    },
+    options,
+  );
+  for (const item of result.processes) output.stdout(`${item}\n`);
+  for (const item of result.removed) {
+    output.stdout(`${options.dryRun ? "消すもの" : "消しました"}: ${item}\n`);
+  }
+  for (const item of result.failed) output.stderr(`消せません: ${item}\n`);
+  return result.failed.length === 0 ? 0 : 1;
+}
+
 /** 採点が終わったか・止まったか・動いているかを、採点の置き場所（okloom/evals/<採点 ID>/）から決める */
 export function evalLiveness(evalDir: string): Liveness | { readonly state: "finished" } {
   if (existsSync(join(evalDir, EVAL_RESULT_FILE_COPY))) return { state: "finished" };
   return livenessOf(evalDir);
+}
+
+/** 動いているか分からない採点のものを、利用者が消すコマンド */
+function removalHint(run: RunRecord): string {
+  return existsSync(run.worktree)
+    ? `  okloom clean --worktree "${run.worktree}" --branches --force\n`
+    : `  git branch -D ${run.branch}\n`;
 }
 
 /** 採点の worktree とブランチを片付ける。消したものと消せなかったものの数を返す */
@@ -440,7 +617,7 @@ async function cleanEvals(
     }
     if (liveness.state === "unknown") {
       output.stderr(
-        `消せません: 採点 ${evalId} の worktree とブランチ ${leftovers.length} 件（${liveness.reason}。止まっていると確かめてから git worktree remove と git branch -D で消してください）\n`,
+        `消せません: 採点 ${evalId} の worktree とブランチ ${leftovers.length} 件（${liveness.reason}。止まっていると確かめてから、次のコマンドで消してください）\n${leftovers.map(({ run }) => removalHint(run)).join("")}`,
       );
       failed += 1;
       continue;

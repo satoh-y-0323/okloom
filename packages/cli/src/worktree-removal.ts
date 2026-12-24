@@ -31,7 +31,7 @@ function git(args: readonly string[], cwd: string): string {
 }
 
 /** 実体のパス。まだない（もうない）パスは、親の実体のパスで決める */
-function canonical(path: string): string | null {
+export function canonical(path: string): string | null {
   for (const [head, tail] of [
     [path, ""],
     [dirname(path), basename(path)],
@@ -45,7 +45,7 @@ function canonical(path: string): string | null {
   return null;
 }
 
-function isInside(root: string, path: string): boolean {
+export function isInside(root: string, path: string): boolean {
   const rel = relative(root, path);
   return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }

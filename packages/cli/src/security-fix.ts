@@ -614,7 +614,7 @@ export async function securityFixCommand(
     output.stdout(
       [
         `調べられるよう、worktree（${worktree}）と手元のブランチ（${branch}）を残しました。記録は ${runDir} にあります`,
-        `  片付けるとき: git worktree remove --force "${worktree}" と git branch -D ${branch}`,
+        `  片付けるとき: okloom clean --worktree "${worktree}" --branches --force`,
         "",
       ].join("\n"),
     );

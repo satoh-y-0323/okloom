@@ -1,0 +1,167 @@
+/**
+ * `okloom clean --worktree <パス>`（docs/decisions.md「#435」）を、ビルドした CLI で動かす E2E。Okloom が作った worktree だけを
+ * 1 つ片付け、ほかの worktree・リポジトリの本体・動いているもの・変更のあるものは理由を示して残す。
+ * `okloom clean` が、worktree の外を指す証拠の置き場所に触れないことも確かめる。
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+import { cleanRun } from "./clean.ts";
+import type { RunRecord } from "./records.ts";
+import { type CliRun, runCli } from "./testing/cli-run.ts";
+import { makeOutside } from "./testing/outside-link.ts";
+
+const workDir = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-clean-worktree-")));
+after(() => rmSync(workDir, { recursive: true, force: true, maxRetries: 5 }));
+const { NODE_TEST_CONTEXT: _, ...baseEnv } = process.env;
+
+function git(args: readonly string[], cwd: string): string {
+  const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+  assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+function write(root: string, files: Record<string, string>): void {
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+}
+
+function setup(name: string) {
+  const root = join(workDir, name);
+  const repo = join(root, "repo");
+  const home = join(root, "home");
+  const config = {
+    version: 1,
+    setup: [],
+    check: { commands: ["node check.mjs"] },
+    e2e: { commands: ["node e2e.mjs"], evidence: ["out/results"] },
+    protectedPaths: [],
+    issueLabels: ["okloom"],
+  };
+  write(repo, { ".okloom/config.json": JSON.stringify(config), "a.txt": "a\n" });
+  git(["init", "--quiet", "--initial-branch=main"], repo);
+  git(["config", "user.name", "okloom-test"], repo);
+  git(["config", "user.email", "okloom-test@example.invalid"], repo);
+  git(["add", "-A"], repo);
+  git(["commit", "--quiet", "-m", "初期"], repo);
+  const add = (path: string, ...args: string[]): string => {
+    const worktree = join(root, path);
+    git(["worktree", "add", "--quiet", ...args, worktree], repo);
+    return worktree;
+  };
+  const clean = (...args: string[]): CliRun =>
+    runCli(["clean", ...args], { cwd: repo, env: { ...baseEnv, OKLOOM_HOME: home } });
+  const record = (dir: string, worktree: string, status: string): void =>
+    write(repo, { [`.git/okloom/${dir}/run.json`]: JSON.stringify({ worktree, status }) });
+  const branches = (): string => git(["branch", "--list", "okloom/*"], repo);
+  return { root, repo, home, add, clean, record, branches };
+}
+
+test("Okloom のブランチの worktree を 1 つだけ片付ける。変更があれば --force、ブランチは --branches のときだけ", () => {
+  const s = setup("one");
+  const worktree = s.add("left", "-b", "okloom/scaffold-1");
+  const other = s.add("other", "-b", "okloom/scaffold-2");
+  const outside = makeOutside(join(s.root, "outside"), { "keep.txt": "外\n" });
+  write(worktree, { "new.txt": "" });
+  symlinkSync(outside.dir, join(worktree, "link"), "junction");
+  s.record("scaffold/1", worktree, "failed");
+
+  const refused = s.clean("--worktree", worktree);
+  assert.equal(refused.status, 1, refused.detail);
+  assert.match(refused.stderr, /コミットされていない変更.*--force で消せます/, refused.detail);
+  const dry = s.clean("--worktree", worktree, "--force", "--branches", "--dry-run");
+  assert.equal(dry.status, 0, dry.detail);
+  assert.match(dry.stdout, /消すもの: worktree .*left/, dry.detail);
+  assert.ok(existsSync(join(worktree, "new.txt")));
+
+  // パスは、動かしたディレクトリからの相対パスでもよい
+  const done = s.clean("--worktree", "../left", "--force");
+  assert.equal(done.status, 0, done.detail);
+  assert.match(done.stdout, /消しました: worktree .*left/, done.detail);
+  assert.ok(!existsSync(worktree) && existsSync(other));
+  assert.match(s.branches(), /okloom\/scaffold-1/);
+  const both = s.clean("--worktree", other, "--branches");
+  assert.equal(both.status, 0, both.detail);
+  assert.doesNotMatch(s.branches(), /okloom\/scaffold-2/);
+  outside.assertKept();
+});
+
+test("Okloom の置き場所の中なら、ブランチのない worktree も片付ける", () => {
+  const s = setup("home");
+  const worktree = s.add("home/repos/repo-1/worktrees/1-perf-base", "--detach");
+  const done = s.clean("--worktree", worktree);
+  assert.equal(done.status, 0, done.detail);
+  assert.ok(!existsSync(worktree));
+});
+
+test("利用者の worktree・リポジトリの本体・worktree でない場所・ロックしたものは、--force でも消さない", () => {
+  const s = setup("refuse");
+  const mine = s.add("mine", "-b", "feature");
+  const locked = s.add("locked", "-b", "okloom/issue-1-x");
+  git(["worktree", "lock", locked], s.repo);
+  for (const [path, reason] of [
+    [mine, /Okloom が作った worktree ではありません/],
+    [s.repo, /登録された worktree ではありません/],
+    [s.home, /登録された worktree ではありません/],
+    [locked, /ロックされた worktree/],
+  ] as const) {
+    mkdirSync(path, { recursive: true });
+    const result = s.clean("--worktree", path, "--force", "--branches");
+    assert.equal(result.status, 1, result.detail);
+    assert.match(result.stderr, reason, result.detail);
+    assert.ok(existsSync(path));
+  }
+  assert.match(s.branches(), /okloom\/issue-1-x/);
+  const mixed = s.clean("--worktree", mine, "--merge-lock");
+  assert.equal(mixed.status, 1, mixed.detail);
+  assert.match(mixed.stderr, /一緒に使えません/, mixed.detail);
+});
+
+test("実行記録が実行中の worktree は、--force を付けるまで消さない", () => {
+  const s = setup("running");
+  const worktree = s.add("wt", "-b", "okloom/security-1");
+  s.record("security/GHSA-x/1", worktree, "running");
+  const refused = s.clean("--worktree", worktree);
+  assert.equal(refused.status, 1, refused.detail);
+  assert.match(refused.stderr, /実行中（running）/, refused.detail);
+  assert.ok(existsSync(worktree));
+  const forced = s.clean("--worktree", worktree, "--force");
+  assert.equal(forced.status, 0, forced.detail);
+  assert.ok(!existsSync(worktree));
+});
+
+test("証拠の置き場所の途中が worktree の外へのリンクなら、証拠を消さず、worktree も --force まで残す", async () => {
+  const s = setup("evidence");
+  const worktree = s.add("wt", "-b", "okloom/issue-2-x");
+  const outside = makeOutside(join(s.root, "outside"), { results: "外\n" });
+  symlinkSync(outside.dir, join(worktree, "out"), "junction");
+  const run = {
+    worktree,
+    branch: "okloom/issue-2-x",
+    projectDir: ".",
+    base: { commit: git(["rev-parse", "HEAD"], s.repo) },
+  } as unknown as RunRecord;
+  const options = { branches: false, force: false, dryRun: false };
+  const kept = await cleanRun(s.repo, run, options);
+  assert.match(kept.failed.join("\n"), /コミットされていない変更/);
+  outside.assertKept();
+  const forced = await cleanRun(s.repo, run, { ...options, force: true });
+  assert.deepEqual(forced.failed, []);
+  assert.ok(!existsSync(worktree));
+  outside.assertKept();
+  assert.equal(readFileSync(join(s.repo, "a.txt"), "utf8"), "a\n");
+});
