@@ -142,7 +142,7 @@ test("自動マージの上限に足すのは、延ばした分 × コマンド�
       commands: ["e2e"],
       evidence: [],
       tests: [],
-      platforms: { android: ["android-1", "android-2"] },
+      platforms: { android: { commands: ["android-1", "android-2"] } },
     },
   };
   assert.equal(mergeExtraMs({ ...config, commandTimeoutSeconds: 600 }), 0);

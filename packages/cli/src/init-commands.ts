@@ -5,6 +5,7 @@
  */
 import { isAbsolute, join, relative } from "node:path";
 import { BASELINE_COMMAND, BASELINE_FILE, existsBaseline } from "./baseline.ts";
+import { commandTimeoutBudgetNotice, formatDuration } from "./budget.ts";
 import type { Output } from "./cli.ts";
 import {
   type Candidate,
@@ -15,14 +16,14 @@ import {
   type Undecided,
   unownedCiCommands,
 } from "./command-discovery.ts";
-import { DEFAULT_SANDBOX } from "./config.ts";
+import { DEFAULT_COMMAND_TIMEOUT_SECONDS, DEFAULT_SANDBOX, validateConfig } from "./config.ts";
 import { evalSetSummary, readEvalSet } from "./eval-set.ts";
-import { DEFAULT_COMMAND_TIMEOUT_MS } from "./gate.ts";
 import { addBaselineCommands } from "./init-baseline.ts";
 import { formatInitFiles } from "./init-format.ts";
 import { hasUnknownLanguage } from "./project-markers.ts";
 import {
   assessProject,
+  attemptTimeOf,
   createTempWorktree,
   type Executor,
   inspectRepository,
@@ -163,7 +164,7 @@ export function formatPlan(
       : "  手元にコミットしていない変更はない",
     "  依存のキャッシュ（npm・uv など）や E2E のブラウザなど、マシン全体の置き場所には書くことがある",
     `回数: setup は 1 回ずつ、check と E2E は ${runs} 回ずつ（結果が変われば不安定）。時間の上限は 1 回 ${timeoutSeconds} 秒`,
-    `  回数は --runs、時間の上限は --timeout <秒> で変える（init の中だけ。okloom run の検証ゲートは 1 回 ${DEFAULT_COMMAND_TIMEOUT_MS / 1000} 秒で止めるので、超えるコマンドは分けるか外す）`,
+    `  回数は --runs、時間の上限は --timeout <秒> で変える（1〜86400）。既定の ${DEFAULT_COMMAND_TIMEOUT_SECONDS} 秒と違えば、設定の案の commandTimeoutSeconds に入れ、okloom run も同じ上限で止める`,
     "",
   ];
   for (const project of projects) {
@@ -228,6 +229,15 @@ export function formatReport(report: ReadinessFile): string {
       for (const line of observationLines(project.sandbox, project.commands))
         lines.push(`    ${line}`);
     }
+    const attemptMs = attemptTimeOf(project);
+    if (attemptMs > 0) {
+      lines.push(
+        `  検証の時間の目安: 1 回の試行で ${formatDuration(attemptMs)}（いちばん長かった回で、setup 1 回・check 2 回（作業役の終わりと検証ゲート）・E2E 1 回。作業役と評価役の時間は含まない）`,
+      );
+    }
+    const checked = validateConfig(project.config);
+    const notice = checked.ok ? commandTimeoutBudgetNotice(checked.config) : null;
+    if (notice !== null) lines.push(`  注意: ${notice}`);
     lines.push(
       `  設定の案（${project.path === "." ? "" : `${project.path}/`}.okloom/config.json）${project.configProblems.length === 0 ? "：設定の検証を通る" : "：設定の検証を通らない"}`,
     );
@@ -295,6 +305,16 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
       unownedCiCommands(view, stack.value),
     ),
   );
+  // すでにある設定と違う上限で確かめると、okloom run と結果が食い違う（decisions.md「#410」）
+  for (const { path } of discovered) {
+    const existing = readProjectConfig(join(options.root, path));
+    if (existing?.ok !== true) continue;
+    const seconds = existing.config.commandTimeoutSeconds;
+    if (seconds === options.timeoutSeconds) continue;
+    say(
+      `メモ: プロジェクト ${path} の設定の commandTimeoutSeconds は ${seconds} 秒。okloom run と同じ上限で確かめるなら --timeout ${seconds} を付ける\n`,
+    );
+  }
   if (options.observeSandbox === true) {
     say(
       `${srtGuide({ installed: installedSrtVersion(), platform: process.platform, brief: false })}  効く環境なら、--run で setup の最初の 1 回と、通った check・E2E の 1 回を observe のサンドボックスで動かし、足りない接続先を設定の sandbox.allow の案にする\n\n`,
@@ -366,10 +386,18 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
       const evalSet = readEvalSet(projectAbs);
       say(`  評価セット: ${evalSetSummary(evalSet)}\n`);
       projects.push(
-        assessProject(project, found, results, view, evalSet, {
-          allow: settings.allow,
-          observation: observer?.result() ?? null,
-        }),
+        assessProject(
+          project,
+          found,
+          results,
+          view,
+          evalSet,
+          {
+            allow: settings.allow,
+            observation: observer?.result() ?? null,
+          },
+          options.timeoutSeconds,
+        ),
       );
     }
     // 差分テストの記録（M3 #92）があるプロジェクトは、案の check に okloom baseline を足す

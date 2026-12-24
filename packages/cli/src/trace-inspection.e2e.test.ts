@@ -172,6 +172,7 @@ test("okloom run：ヒアドキュメントで書き換えて末尾で check と
         (i) =>
           i.role === "worker" &&
           i.id !== "hook_blocked" &&
+          i.id !== "stop_hook_completed" &&
           i.id !== "protected_paths" &&
           i.id !== "secret_reads",
       )

@@ -66,6 +66,7 @@ import {
   type BaselineChange,
   baselineReportChanges,
   CONFIG_FILE,
+  commandTimeoutText,
   configPathInRepo,
   isBaselineCommand,
   isE2eTestPath,
@@ -156,7 +157,7 @@ export type GateOptions = {
    * （git の共通ディレクトリの下の `okloom/runs/<実行 ID>/`。records.ts）の下に試行ごとに作る（例：`gate-1/`）
    */
   readonly outDir: string;
-  /** 1 つのコマンドの時間の上限（ミリ秒）。段ごとに指定する。省略時は DEFAULT_COMMAND_TIMEOUT_MS */
+  /** 1 つのコマンドの時間の上限（ミリ秒）。段ごとに指定する。省略時は設定の commandTimeoutSeconds */
   readonly timeoutMs?: { readonly setup?: number; readonly check?: number; readonly e2e?: number };
   /** コマンドに渡す環境変数。省略時は process.env */
   readonly env?: NodeJS.ProcessEnv;
@@ -294,8 +295,6 @@ export type BaselineUpdate = {
   readonly formatting: BaselineFormatting;
 };
 
-/** 1 つのコマンドの時間の上限の既定値（10 分） */
-export const DEFAULT_COMMAND_TIMEOUT_MS = 10 * 60 * 1000;
 /** 出力先に書く判定結果のファイル名 */
 export const GATE_RESULT_FILE = "gate.json";
 /** 差分テストが報告を書くディレクトリ（ゲートの記録の置き場所の中）。サンドボックスの中からはここだけに書ける */
@@ -1029,7 +1028,7 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
         failure = {
           stage,
           kind: "timeout",
-          reason: `${command} が時間の上限（${Math.round(timeoutMs / 1000)} 秒）を超えたので止めました`,
+          reason: `${command} が${commandTimeoutText(timeoutMs / 1000)}`,
           ...common,
         };
       } else if (exit.spawnError !== null) {
@@ -1091,7 +1090,7 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
         // setup と check が作ったファイルを証拠に数えないよう、E2E の前にも消す
         removeEvidence(projectAbs, config);
       }
-      const timeoutMs = options.timeoutMs?.[stage] ?? DEFAULT_COMMAND_TIMEOUT_MS;
+      const timeoutMs = options.timeoutMs?.[stage] ?? config.commandTimeoutSeconds * 1000;
       const firstIndex = commands.length;
       failure = await runCommands(stage, list, timeoutMs, "");
       if (
@@ -1210,7 +1209,7 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
     const at = { cwd: baseProject, sink: baseCommands, logPrefix: "reproduce-" };
     for (const [stage, list] of stages) {
       if (modeOf(stage) === "off") continue;
-      const timeoutMs = options.timeoutMs?.[stage] ?? DEFAULT_COMMAND_TIMEOUT_MS;
+      const timeoutMs = options.timeoutMs?.[stage] ?? config.commandTimeoutSeconds * 1000;
       const release =
         stage === "e2e" && options.e2eTurn !== undefined ? await options.e2eTurn() : null;
       try {

@@ -8,13 +8,17 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+  baseCommit,
   evaluator,
+  goodBody,
   issueOf,
   pluginDir,
   projectConfigs,
   runsOf,
   scenario,
+  user,
   worker,
+  write,
 } from "./testing/run-e2e-fixture.ts";
 
 const plugin = { OKLOOM_PLUGIN_DIR: pluginDir };
@@ -58,7 +62,7 @@ test("上限を超えた check は Stop hook でも検証ゲートでも止ま�
   assert.deepEqual(
     run.attempts.map((a) => [a.gate?.ok, a.gate?.kind, a.stopHook?.outcome ?? null]),
     [
-      [false, "protected_paths", null],
+      [false, "protected_path_changed", null],
       [false, "timeout", "block"],
       [true, null, "pass"],
     ],
@@ -123,4 +127,46 @@ test("Stop hook が Claude Code に打ち切られて作業役が終わったら
     readFileSync(join(loaded.dir, "worker-1.trace.jsonl"), "utf8"),
     /"decision":"cancelled"/,
   );
+});
+
+test("作業役の前の setup とベースのコミットの check も、同じ上限で止まり、作業役を起動しない", () => {
+  for (const [project, number] of [
+    ["command-timeout-setup", 413],
+    ["command-timeout-base", 414],
+  ] as const) {
+    const s = scenario(
+      project,
+      [issueOf(number, "value を ok にする", ["okloom", `example:${project}`])],
+      [],
+      {},
+      project,
+    );
+    const result = s.run("--no-merge");
+    assert.equal(result.status, 1, result.detail);
+    assert.match(result.stderr, /時間の上限（3 秒）.*commandTimeoutSeconds/s, result.detail);
+    assert.deepEqual(s.calls(), [], result.detail);
+  }
+});
+
+test("okloom eval の採点のコマンドも、ベースの設定の上限で止まる", () => {
+  const project = "command-timeout";
+  const dir = `${project}/.okloom/evals/endless`;
+  write(user, {
+    [`${dir}/case.json`]: JSON.stringify({
+      version: 1,
+      title: "終わらない採点",
+      base: baseCommit,
+      expect: "solved",
+      checks: [{ kind: "command", command: 'node -e "setInterval(() => {}, 1000)"', exitCode: 0 }],
+      tags: [],
+    }),
+    [`${dir}/issue.md`]: goodBody("value を ok にする"),
+  });
+  const s = scenario("command-timeout-eval", [], [worker("ok"), evaluator(true)], {}, project);
+  const result = s.cli("eval", "--case", "endless", "--json");
+  const json = JSON.parse(result.stdout) as {
+    runs: { matched: boolean; checks: { status: string; reason: string }[] }[];
+  };
+  assert.equal(json.runs[0]?.matched, false, result.detail);
+  assert.match(JSON.stringify(json.runs[0]), /時間の上限（15 秒）/, result.detail);
 });

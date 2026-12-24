@@ -30,6 +30,7 @@ import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { BASELINE_FILE, DEFAULT_CASE_TIMEOUT_SECONDS } from "./baseline.ts";
 import type { Output } from "./cli.ts";
+import { isCommandTimeoutSeconds, MAX_COMMAND_TIMEOUT_SECONDS } from "./config.ts";
 import { baselineInitCommand } from "./init-baseline.ts";
 import { commandsCommand, DROP_PROJECT_HINT } from "./init-commands.ts";
 import { packsCommand } from "./init-packs.ts";
@@ -168,8 +169,9 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   --repo <o/r>   --project-layer・--scaffold の PR を作るリポジトリ（既定は gh が origin から決める）
   --run          --commands・--baseline・--project-layer・--scaffold の計画どおりに動かす
   --runs <回数>  check と E2E（--baseline では入力）を動かす回数（既定は ${DEFAULT_RUNS}）
-  --timeout <秒> 1 回のコマンドの時間の上限（既定は ${DEFAULT_TIMEOUT_SECONDS}。--baseline では 1 つの
-                 入力の上限で、既定は ${DEFAULT_CASE_TIMEOUT_SECONDS}）
+  --timeout <秒> 1 回のコマンドの時間の上限（1〜86400。既定は ${DEFAULT_TIMEOUT_SECONDS}。--commands では、
+                 既定と違えば設定の案の commandTimeoutSeconds に入れる。--baseline では 1 つの入力の上限で、
+                 既定は ${DEFAULT_CASE_TIMEOUT_SECONDS}）
   -h, --help     この説明を表示する
 `;
 
@@ -299,6 +301,12 @@ function confirm(root: string, output: Output, now: Date): number {
     `${formatProjects(read.value.projects, [])}${STACK_FILE} を確定しました（${now.toISOString()}）。\n${nextSteps(read.value.projects, true)}`,
   );
   return 0;
+}
+
+/** `--timeout` の値（秒）。設定の commandTimeoutSeconds と同じ範囲の整数だけを受け付ける */
+function timeoutOf(text: string | undefined, fallback: number): number | null {
+  const seconds = positiveInt(text, fallback);
+  return isCommandTimeoutSeconds(seconds) ? seconds : null;
 }
 
 function positiveInt(text: string | undefined, fallback: number): number | null {
@@ -475,9 +483,11 @@ export function initCommand(
       return 1;
     }
     const runs = positiveInt(values.runs, DEFAULT_RUNS);
-    const timeoutSeconds = positiveInt(values.timeout, DEFAULT_CASE_TIMEOUT_SECONDS);
+    const timeoutSeconds = timeoutOf(values.timeout, DEFAULT_CASE_TIMEOUT_SECONDS);
     if (runs === null || timeoutSeconds === null) {
-      output.stderr("okloom init: --runs と --timeout は 1 以上の整数にしてください\n");
+      output.stderr(
+        `okloom init: --runs は 1 以上、--timeout は 1 から ${MAX_COMMAND_TIMEOUT_SECONDS} までの整数にしてください\n`,
+      );
       return 1;
     }
     return baselineInitCommand(
@@ -493,9 +503,11 @@ export function initCommand(
       return 1;
     }
     const runs = positiveInt(values.runs, DEFAULT_RUNS);
-    const timeoutSeconds = positiveInt(values.timeout, DEFAULT_TIMEOUT_SECONDS);
+    const timeoutSeconds = timeoutOf(values.timeout, DEFAULT_TIMEOUT_SECONDS);
     if (runs === null || timeoutSeconds === null) {
-      output.stderr("okloom init: --runs と --timeout は 1 以上の整数にしてください\n");
+      output.stderr(
+        `okloom init: --runs は 1 以上、--timeout は 1 から ${MAX_COMMAND_TIMEOUT_SECONDS} までの整数にしてください\n`,
+      );
       return 1;
     }
     return commandsCommand(

@@ -91,7 +91,13 @@ test("1 回目で合格：push して PR を作り、取り込み中の印を外
   assert.ok(runId);
   assert.match(runId, /^\d{8}T\d{6}Z-[0-9a-f]{6}$/);
   // npm のレジストリの差し替え（scripts/test-env.ts）はテストの環境から受け継いだもの
-  const { OKLOOM_NPM_REGISTRY: _registry, ...workerEnv } = workerCall.env;
+  const {
+    OKLOOM_NPM_REGISTRY: _registry,
+    OKLOOM_WORKER_DEADLINE: deadline,
+    ...workerEnv
+  } = workerCall.env;
+  // Stop hook が自分で切り上げるための、作業役の締め切り（#410。値は run-command-timeout.e2e で確かめる）
+  assert.match(deadline ?? "", /^\d{13}$/);
   assert.deepEqual(workerEnv, {
     OKLOOM_HOME: home,
     OKLOOM_GH: fakeGh,

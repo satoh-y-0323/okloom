@@ -24,7 +24,6 @@ import type { Output } from "./cli.ts";
 import { formatInitFiles } from "./init-format.ts";
 import {
   createTempWorktree,
-  DEFAULT_TIMEOUT_SECONDS,
   inspectRepository,
   outcomeOf,
   type ProjectReport,
@@ -298,7 +297,12 @@ export async function baselineInitCommand(
       let setupFailed: string | null = null;
       for (const command of plan.setup) {
         say(`  setup ${command} …`);
-        const attempt = await execute(command, projectAbs, DEFAULT_TIMEOUT_SECONDS * 1000);
+        const attempt = await execute(
+          command,
+          projectAbs,
+          // 報告でコマンドを動かしたときと同じ上限
+          readiness.value.timeoutSeconds * 1000,
+        );
         const outcome = outcomeOf(attempt);
         say(` ${verdictLabel(outcome)}\n`);
         if (outcome !== "pass") {

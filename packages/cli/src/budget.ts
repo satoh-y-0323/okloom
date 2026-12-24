@@ -43,7 +43,7 @@ export function evaluatorTimeoutMs(config: Pick<OkloomConfig, "commandTimeoutSec
 export function mergeExtraMs(
   config: Pick<OkloomConfig, "commandTimeoutSeconds" | "setup" | "check" | "e2e">,
 ): number {
-  const platforms = Object.values(config.e2e.platforms).flatMap((p) => p ?? []);
+  const platforms = Object.values(config.e2e.platforms).flatMap((p) => p?.commands ?? []);
   const commands =
     config.setup.length +
     config.check.commands.length +

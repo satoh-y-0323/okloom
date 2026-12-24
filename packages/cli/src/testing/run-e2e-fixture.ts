@@ -277,6 +277,20 @@ export const projectConfigs = {
     protectedPaths: [...config.protectedPaths, "hang.mjs"],
     issueLabels: ["okloom", "example:command-timeout"],
   },
+  // 作業役の前の setup が終わらないプロジェクトと、ベースのコミットの check が終わらないプロジェクト。どちらも作業役を
+  // 起動する前に止まるので、上限は短くてよい
+  "command-timeout-setup": {
+    ...config,
+    commandTimeoutSeconds: 3,
+    setup: ["node endless.mjs"],
+    issueLabels: ["okloom", "example:command-timeout-setup"],
+  },
+  "command-timeout-base": {
+    ...config,
+    commandTimeoutSeconds: 3,
+    check: { commands: ["node endless.mjs"] },
+    issueLabels: ["okloom", "example:command-timeout-base"],
+  },
   // 上限を既定の 10 分より延ばし、Issue 1 件の時間の上限はそのままのプロジェクト
   "command-timeout-long": {
     ...config,
@@ -414,6 +428,8 @@ if (leaked.length > 0) {
   process.exit(1);
 }
 `,
+  "command-timeout-setup/endless.mjs": "setInterval(() => {}, 1000);\n",
+  "command-timeout-base/endless.mjs": "setInterval(() => {}, 1000);\n",
   "command-timeout/hang.mjs": `import { readFileSync } from "node:fs";
 if (readFileSync("src/value.txt", "utf8").trim() === "hang") {
   console.log("hang: waiting");

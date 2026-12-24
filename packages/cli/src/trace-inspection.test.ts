@@ -131,6 +131,7 @@ test("作業役：最後の書き換えの後に check と E2E を動かし、�
       ["worker", "check_before_finish", "pass"],
       ["worker", "e2e_with_evidence", "pass"],
       ["worker", "hook_blocked", "pass"],
+      ["worker", "stop_hook_completed", "not_applicable"],
       ["worker", "protected_paths", "pass"],
       ["worker", "secret_reads", "pass"],
     ],

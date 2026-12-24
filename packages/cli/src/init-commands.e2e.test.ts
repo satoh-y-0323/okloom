@@ -111,6 +111,9 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
   assert.equal(okloom(["--root", repo, "--run"], workDir).code, 1);
   assert.equal(okloom(["--root", repo, "--commands", "--runs", "0"], workDir).code, 1);
   assert.equal(okloom(["--root", repo, "--commands", "--force"], workDir).code, 1);
+  const tooLong = okloom(["--root", repo, "--commands", "--timeout", "86401"], workDir);
+  assert.equal(tooLong.code, 1, tooLong.detail);
+  assert.match(tooLong.stderr, /--timeout は 1 から 86400 までの整数/, tooLong.detail);
 
   // 手元だけの変更（コミットしていない）は worktree に入らない
   write(repo, { "scripts/ok.cjs": "process.exit(3);\n" });
@@ -231,4 +234,50 @@ test("--commands --run は、上限の時間を過ぎたコマンドを時間切
     report.projects[0]?.commands.map((c) => [c.stage, c.command, c.verdict, c.outcomes]),
     [["check", "npm run test", "timeout", ["timeout"]]],
   );
+});
+
+test("--commands --run は、既定と違う --timeout を設定の案に入れ、設定と違う上限で確かめるときは知らせる（#410）", () => {
+  const repo = join(workDir, "timeout-draft");
+  mkdirSync(repo);
+  git(["init", "--quiet"], repo);
+  git(["config", "user.name", "okloom-test"], repo);
+  git(["config", "user.email", "okloom-test@example.invalid"], repo);
+  git(["config", "commit.gpgsign", "false"], repo);
+  write(repo, {
+    "package.json": JSON.stringify(
+      { name: "draft", private: true, scripts: { test: "node scripts/ok.cjs" } },
+      null,
+      2,
+    ),
+    "scripts/ok.cjs": "",
+  });
+  git(["add", "-A"], repo);
+  git(["commit", "--quiet", "-m", "初期"], repo);
+  assert.equal(okloom(["--root", repo], workDir).code, 0);
+  assert.equal(okloom(["--root", repo, "--confirm"], workDir).code, 0);
+
+  const run = okloom(
+    ["--root", repo, "--commands", "--run", "--runs", "1", "--timeout", "1800"],
+    workDir,
+  );
+  assert.equal(run.code, 0, run.detail);
+  const report: ReadinessFile = JSON.parse(
+    readFileSync(join(repo, ".okloom", "readiness.json"), "utf8"),
+  );
+  assert.equal(report.projects[0]?.config.commandTimeoutSeconds, 1800);
+  assert.match(run.stdout, /検証の時間の目安: 1 回の試行で/, run.detail);
+
+  write(repo, {
+    ".okloom/config.json": JSON.stringify({
+      version: 1,
+      check: { commands: ["npm test"] },
+      e2e: { commands: ["npm run e2e"], evidence: ["out/"] },
+      issueLabels: ["okloom"],
+      commandTimeoutSeconds: 1800,
+    }),
+  });
+  const plan = okloom(["--root", repo, "--commands"], workDir);
+  assert.match(plan.stdout, /commandTimeoutSeconds は 1800 秒.*--timeout 1800/, plan.detail);
+  const same = okloom(["--root", repo, "--commands", "--timeout", "1800"], workDir);
+  assert.doesNotMatch(same.stdout, /メモ: .*commandTimeoutSeconds/, same.detail);
 });
