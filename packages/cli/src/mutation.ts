@@ -651,13 +651,15 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
             hosts: tool.sandbox?.registries ?? [],
             toolCacheEnv: tool.sandbox?.cacheEnv ?? [],
           }) ?? null,
+        explain: options.sandbox?.failureNote,
       });
       leftovers.push(...run.leftoverProcesses);
       if (run.kind !== "ok") {
         stopped = {
           status: run.kind,
+          // 中では動かないと分かっているもので落ちたなら、道具の設定のせいではない（#426）
           reason:
-            run.kind === "failed"
+            run.kind === "failed" && run.sandboxUnsupported !== true
               ? `${run.reason}。足りないかもしれないもの：${spec.projectSettings}`
               : run.reason,
         };

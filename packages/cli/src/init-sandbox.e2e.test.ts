@@ -3,7 +3,8 @@
  * つなごうとした接続先を設定の案の sandbox.allow に出すことを確かめる（docs/decisions.md「#374」）。接続先は、存在しない
  * ことが決まっている名前（.invalid。RFC 2606）で、外のサーバーにはつながらない。
  * 続けて設定の案を enforce で動かし、全部通れば案に modes.sandbox: enforce が入り、家のディレクトリに書けずに落ちれば
- * 入らずに書けなかった場所が示されることも確かめる（「#420」）。
+ * 入らずに書けなかった場所が示されることも確かめる（「#420」）。macOS の中では Python の ProcessPoolExecutor を作れず、
+ * 原因が示されて案に入らないこと、Linux では案に入ることも、本物の python3 で確かめる（「#426」）。
  * Windows では、効かない理由を示して外で動かすことを確かめる。srt か道具がない手元の機械では飛ばす（CI では飛ばさない）
  */
 import assert from "node:assert/strict";
@@ -14,6 +15,7 @@ import { after, test } from "node:test";
 import type { ReadinessFile } from "./readiness.ts";
 import { runCli } from "./testing/cli-run.ts";
 import { e2eProjectsDir } from "./testing/e2e-projects-dir.ts";
+import { missingPython3, POOL_PY } from "./testing/process-pool.ts";
 
 // 一時ディレクトリは中から書けるので、その下のプロジェクトでは確かめたことにならない
 const workDir = e2eProjectsDir("okloom-init-sandbox-e2e-");
@@ -158,4 +160,25 @@ test("本物の srt の observe で、check がつなごうとした接続先を
     assert.deepEqual(e2e?.blockedPlaces, ["~/.tool-421"], blocked.detail);
   }
   assert.match(failed[0]?.note ?? "", /~\/\.tool-420.*sandbox\.cacheEnv/, blocked.detail);
+
+  // Python の ProcessPoolExecutor は、macOS の中でだけ落ちる
+  if (missingPython3() !== false) return;
+  writeFileSync(join(repo, "pool.py"), POOL_PY);
+  writeFileSync(
+    join(repo, "net.cjs"),
+    'process.exit(require("node:child_process").spawnSync("python3", ["pool.py"], { stdio: "inherit" }).status ?? 1);\n',
+  );
+  writeFileSync(join(repo, "e2e.cjs"), files["e2e.cjs"] ?? "");
+  commit();
+  const pool = init(["--commands", "--run", "--runs", "1"]);
+  const pooled = (
+    JSON.parse(readFileSync(join(repo, ".okloom", "readiness.json"), "utf8")) as ReadinessFile
+  ).projects[0];
+  const mac = process.platform === "darwin";
+  assert.equal(pooled?.criteria.checkPasses, true, pool.detail);
+  assert.equal(pooled.sandboxEnforce?.status, mac ? "failed" : "passed", pool.detail);
+  assert.deepEqual(pooled.config.modes, mac ? undefined : { sandbox: "enforce" }, pool.detail);
+  const lint = pooled.sandboxEnforce.commands.find((c) => c.command === "npm run lint");
+  if (mac) assert.match(lint?.note ?? "", /ProcessPoolExecutor.*sandbox\.outside/, pool.detail);
+  else assert.equal(lint?.note, null, pool.detail);
 });

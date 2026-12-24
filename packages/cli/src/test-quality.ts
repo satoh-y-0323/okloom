@@ -718,6 +718,7 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
                 hosts: group.sandbox?.registries ?? [],
                 toolCacheEnv: group.sandbox?.cacheEnv ?? [],
               }) ?? null,
+            explain: options.sandbox?.failureNote,
           });
           if (run.kind !== "ok") {
             return done({

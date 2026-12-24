@@ -3049,6 +3049,24 @@ claude.ai のコネクタは人が対話で使うもので、無人の作業役�
 
 出典：https://code.claude.com/docs/en/mcp 、https://code.claude.com/docs/en/env-vars 、https://code.claude.com/docs/en/settings-reference （取得日 2026-12-24）
 
+## 2026-12-24（#426 macOS のサンドボックスの中で動かない Python の並列処理）
+
+macOS の enforce では、Python の `ProcessPoolExecutor` が、作るときに読む OS の値（`os.sysconf("SC_SEM_NSEMS_MAX")`。sysctl の `kern.sysv.semmns`）を srt に断られ、`PermissionError: [Errno 1]` で落ちる。srt 0.0.83 と 0.0.84 は読んでよい名前をコードに固定していて、設定で足す口がない。原則に沿って親の Claude が 2026-12-24 に推奨のとおり決め、satoh-y-0323 に報告しました。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 置き場所 | Python のスタックパックの `sandbox.knownFailures` に、出典付きで `unsupported` として 1 件足す（#407 と同じ仕組み） | 検証ゲート・ベースの check・`okloom init` の確かめ・作業役への前もっての案内・srt の版を上げるときの確かめ直しが、そのまま効く。uv・pip・Poetry のどれで入れた Python でも同じ |
+| 見分け方 | `sysconf("SC_SEM_NSEMS_MAX")` の行のすぐ次（あいだは `^` の印の行だけ）が `PermissionError: [Errno 1]`。pytest の `--tb=line` では `concurrent/futures/process.py:<行>: PermissionError: [Errno 1]` | 値の名前と `PermissionError` が離れて出ただけの出力や、ファイルを読めない `[Errno 13]` と取り違えない。印を当てる前に、出力の端末の色を除く |
+| 止めた操作の記録（`sysctl-read kern.sysv.semmns`） | 見分けに使わない | 記録は欠けることがあり（#407）、落ちずにほかの方法に切り替えた道具でも残る |
+| テストの品質の道具 | 道具が中で落ちたら、検証ゲートと同じ `failureNote` にログを渡し、`unsupported` のときだけ原因と直し方を理由に添え、道具の設定が足りないかもしれないという案内を出さない。複雑さの道具も同じ（`quality-tool-run.ts`） | 道具や言語の名前をコードに書かずに済む。ほかの失敗の理由は変えない |
+| 示す直し方 | `sandbox.outside` に落ちた段を足す（その実行は人に回る）・Linux で動かす（始め方が `fork` か `spawn` のとき）・`ThreadPoolExecutor` か `multiprocessing.Pool` を使う | 確かめたものだけを書く |
+
+Linux で分かったこと：srt は Linux で UNIX ソケットを作らせないので、`forkserver` で始めるプロセスは `PermissionError: [Errno 1]` で落ちる。Python 3.14 からは Linux の既定が `forkserver` なので、`ProcessPoolExecutor` も `multiprocessing.Pool` も、始め方を選ばなければ中で落ちる（3.9・3.12 の既定の `fork` と、3.14 で選んだ `fork`・`spawn` は動く。WSL2、srt 0.0.83）。#426 では Linux の動きを変えず、案内に条件だけを書く（Linux の案内は別の Issue #429）。
+
+限界：落ちた所を出力に出さない設定（pytest の `--tb=no` など）では見分けられず、いまの案内（中で動いたことと外での確かめ方）になる。
+
+確かめ方：Python 3.9・3.11・3.12・3.14 と pytest の見せ方 6 通りなど 40 通りの出力で印が当たることを、`os.sysconf` を同じ種類のエラーを出す関数に差し替えて確かめた（WSL2）。本物の srt 0.0.83 での E2E は、macOS（Python 3.9.6 と 3.14.11、本物の mutmut も）と Linux（WSL2）で通った。`sandbox.outside` に書いた段が外で通ることも、同じ E2E で確かめた。
+
 ## 未決（次に決めること）
 
 - 準備完了でないプロジェクトを `okloom run` で止めるか（M3 #95 で、#96 の通し試験の後に見直すとした。#96 では準備完了にしてから `okloom run` を動かしたので、判断の材料は出なかった）

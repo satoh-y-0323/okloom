@@ -7,7 +7,9 @@
  * ミューテーションの道具はプロジェクトのテストを動かすので、テストが起動したサーバーなどが残らないようにする。
  *
  * sandbox を渡せば、サンドボックスで包んでシェルで起動する（docs/decisions.md「#372」）。道具を取ってきて置く場所は、
- * 包む側（sandbox.ts の toolCacheEnv）が起動ごとの空の場所に移し、成功・失敗・時間切れのどれでも、終わったら消す
+ * 包む側（sandbox.ts の toolCacheEnv）が起動ごとの空の場所に移し、成功・失敗・時間切れのどれでも、終わったら消す。
+ * 中で落ちた出力に、中では動かないと分かっているもの（スタックパックの knownFailures）の印があれば、その原因と直し方を
+ * 理由に添える（docs/decisions.md「#426」）
  */
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
@@ -21,11 +23,16 @@ import {
   startJobKeeper,
   sweepLeftoverProcesses,
 } from "./leftover-processes.ts";
-import { type CommandWrapper, quoteArgv } from "./sandbox.ts";
+import { type CommandWrapper, quoteArgv, type SandboxSession } from "./sandbox.ts";
 
 export type ToolRun =
   | { readonly kind: "ok"; readonly stdout: string }
-  | { readonly kind: "unavailable" | "failed" | "timeout"; readonly reason: string };
+  | {
+      readonly kind: "unavailable" | "failed" | "timeout";
+      readonly reason: string;
+      /** サンドボックスの中では動かないと分かっているもので落ちた（理由に原因と直し方を添えてある） */
+      readonly sandboxUnsupported?: true;
+    };
 
 export type ToolRunOptions = {
   readonly cwd: string;
@@ -37,6 +44,8 @@ export type ToolRunOptions = {
   readonly cleanupDirs?: readonly string[];
   /** 道具を包むサンドボックス。null なら包まない */
   readonly sandbox: CommandWrapper | null;
+  /** 中で落ちた出力（logPath）から、原因と直し方を探す（sandbox.ts の failureNote）。渡さなければ探さない */
+  readonly explain?: SandboxSession["failureNote"] | undefined;
 };
 
 export type ToolRunResult = ToolRun & {
@@ -59,9 +68,10 @@ export async function runQualityTool(
     return await runTool(argv, options, null);
   }
   const wrapped = await sandbox.wrap(quoteArgv(argv));
+  let run: ToolRunResult;
   try {
     // 外で動かす段（設定の sandbox.outside）は、記録と置き場所のほかは、包まないときと同じ形で起動する
-    return await runTool(
+    run = await runTool(
       argv,
       { ...options, env: { ...options.env, ...wrapped.env } },
       sandbox.inside ? wrapped.command : null,
@@ -69,6 +79,11 @@ export async function runQualityTool(
   } finally {
     wrapped.finish();
   }
+  if (run.kind !== "failed" || !sandbox.inside) return run;
+  const note = (await options.explain?.(options.logPath)) ?? null;
+  return note?.unsupported === true
+    ? { ...run, reason: `${run.reason}。${note.text}`, sandboxUnsupported: true }
+    : run;
 }
 
 /** launched は、包んだときにシェルで起動する 1 行。包まなければ null */

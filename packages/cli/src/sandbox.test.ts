@@ -1577,8 +1577,9 @@ test("中で落ちると分かっているものを、出力の印と OS で見�
   (await session.wrapper("check", dir)?.wrap("check"))?.finish();
   assert.equal(await session.failureNote(log), null);
   // 作業役にも前もって伝える
-  assert.equal(session.workerNotes().length, 1);
+  assert.equal(session.workerNotes().length, 2);
   assert.match(session.workerNotes()[0] ?? "", /--single-process/);
+  assert.match(session.workerNotes()[1] ?? "", /ProcessPoolExecutor/);
   await session.close();
   // off・observe・ほかの OS・サンドボックスが使えなかった実行では、照らさず、作業役にも伝えない
   const unusable = {
@@ -1614,6 +1615,39 @@ test("中で落ちると分かっているものを、出力の印と OS で見�
       assert.equal(item.srtVersion, SRT_VERSION, item.pattern);
     }
   }
+});
+
+test("Python の ProcessPoolExecutor を作れない失敗を、Python の版とテストの道具の見せ方によらず見分け、ほかの失敗と取り違えない（#426）", () => {
+  const packs = loadPacks();
+  const call = '    nsems_max = os.sysconf("SC_SEM_NSEMS_MAX")';
+  const denied = "PermissionError: [Errno 1] Operation not permitted";
+  const at = "/usr/lib/python3.14/concurrent/futures/process.py:594";
+  const count = (output: string, platform: NodeJS.Platform = "darwin") =>
+    knownFailuresIn(output, packs, platform).length;
+  // Python 3.9〜3.14 と pytest が出した行の形
+  const seen = {
+    traceback: `${call}\n${denied}\n`,
+    "印の行のある traceback": `${call}\n                ${"^".repeat(30)}\n${denied}\n`,
+    "色の付いた traceback": `${call}\n\u001b[1;35mPermissionError\u001b[0m: \u001b[35m[Errno 1] Operation not permitted\u001b[0m\n`,
+    "例外のまとまりの traceback": `  | ${call}\n  | ${denied}\n`,
+    pytest: `>       ${call.trim()}\nE       ${denied}\n\n${at}: PermissionError\n`,
+    "印の行のある pytest": `>       ${call.trim()}\n                    ${"^".repeat(30)}\nE       ${denied}\n`,
+    "色の付いた pytest": `    \u001b[0mnsems_max = os.sysconf(\u001b[33m"\u001b[39;49;00m\u001b[33mSC_SEM_NSEMS_MAX\u001b[39;49;00m\u001b[33m"\u001b[39;49;00m)\u001b[90m\u001b[39;49;00m\n\u001b[1m\u001b[31mE   ${denied}\u001b[0m\n`,
+    "pytest --tb=line": `${at}: ${denied}\n`,
+  };
+  for (const [name, output] of Object.entries(seen)) {
+    assert.equal(count(`x\n${output}y\n`), 1, name);
+    assert.equal(count(output, "linux"), 0, name);
+  }
+  const others = {
+    "ほかの所の PermissionError": `    os.chroot("/x")\n${denied}: '/x'\n`,
+    同じ所のほかのエラー: `${call}\nValueError: unrecognized configuration name\n`,
+    "ファイルを読めない PermissionError": `${call}\nPermissionError: [Errno 13] Permission denied: 'a'\n`,
+    名前が出ただけ: `${call}\nok\n    os.kill(1, 9)\n${denied}\n`,
+    見つからない同期の部品: "NotImplementedError: system provides too few semaphores\n",
+    "ほかのファイルの PermissionError": `/app/process.py:594: ${denied}\n`,
+  };
+  for (const [name, output] of Object.entries(others)) assert.equal(count(output), 0, name);
 });
 
 test("macOS の証明書の確かめを止めた記録があれば、直し方を添える（#407）", () => {

@@ -14,6 +14,7 @@ import {
   restoreWorktree,
   runMutation,
 } from "./mutation.ts";
+import type { SandboxSession } from "./sandbox.ts";
 import { loadPacks } from "./stack-pack.ts";
 
 let dir: string;
@@ -347,4 +348,53 @@ test("見つけたテストを出さない道具（mutmut）のテストのフ�
   const none = await mutationOf(repo, { codeFiles: ["src/a.go"], workerTestFiles: [] });
   assert.equal(none.status, "unavailable");
   assert.deepEqual(none.unmeasured, ["src/a.go"]);
+});
+
+test("サンドボックスの中で道具が落ちたとき、中では動かないと分かっているものなら、道具の設定ではなく原因と直し方を示す（#426）", async () => {
+  const NOTE = "中では動きません。sandbox.outside に足す";
+  for (const [name, inside, unsupported, known] of [
+    ["known", true, true, true],
+    // ほかの失敗と、外で動かしたものは、いまのまま
+    ["other", true, false, false],
+    ["outside", false, true, false],
+  ] as const) {
+    const repo = repoWith(`fake-sandbox-${name}`, {
+      "src/a.ts": "export function a(n: number) {\n  return n > 0;\n}\n",
+      "test/a.test.ts": "test('a', () => {});\n",
+      "okloom-fake-mutation.json": JSON.stringify({ exit: 1, stderr: "道具の失敗" }),
+    });
+    const read: string[] = [];
+    const sandbox: SandboxSession = {
+      status: "active",
+      wrapper: () => ({
+        inside,
+        // どの OS のシェルでも動く引用で、偽の道具を起動する
+        wrap: async () => ({
+          command: `"${process.execPath}" "${FAKE}"`,
+          env: {},
+          finish: () => {},
+        }),
+      }),
+      scope: () => assert.fail("範囲は使わない"),
+      failureNote: async (logPath) => {
+        read.push(readFileSync(logPath, "utf8"));
+        return { text: NOTE, unsupported, known: true, clues: [] };
+      },
+      workerNotes: () => [],
+      outside: () => {},
+      unrouted: () => {},
+      record: () => assert.fail("記録は使わない"),
+      settle: async () => {},
+      close: async () => {},
+    };
+    const result = await mutationOf(repo, { sandbox });
+    const reason = result.reason ?? "";
+    assert.equal(result.status, "failed", name);
+    assert.match(reason, /道具の失敗/, name);
+    assert.equal(reason.includes(NOTE), known, reason);
+    assert.equal(reason.includes("足りないかもしれないもの"), !known, reason);
+    // 渡すのは、落ちた道具の出力を残したログ
+    assert.equal(read.length, inside ? 1 : 0, name);
+    if (inside) assert.match(read[0] ?? "", /道具の失敗/, name);
+  }
 });

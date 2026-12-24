@@ -1532,10 +1532,11 @@ export function knownFailuresIn(
   packs: readonly StackPack[],
   platform: NodeJS.Platform,
 ): PackKnownFailure[] {
+  const text = output.replace(TERMINAL_CONTROL, "");
   return packs
     .flatMap((pack) => pack.sandbox?.knownFailures ?? [])
     .filter((item) => item.platform === platform)
-    .filter((item) => new RegExp(item.pattern, "m").test(output));
+    .filter((item) => new RegExp(item.pattern, "m").test(text));
 }
 
 /** 記録に書く、書き込みを止めた場所の数 */
