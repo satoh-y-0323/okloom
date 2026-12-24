@@ -93,7 +93,13 @@ function realOrNull(path: string): string | null {
 }
 
 function kindOf(path: string): "file" | "directory" | "link" | "other" | null {
-  const stat = lstatSync(path, { throwIfNoEntry: false });
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(path, { throwIfNoEntry: false });
+  } catch (error) {
+    // 途中がファイルなら、その下には何もない（reftable のリポジトリでは、refs/heads がふつうのファイル）
+    if ((error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+  }
   if (stat === undefined) return null;
   if (isLink(path)) return "link";
   return stat.isFile() ? "file" : stat.isDirectory() ? "directory" : "other";

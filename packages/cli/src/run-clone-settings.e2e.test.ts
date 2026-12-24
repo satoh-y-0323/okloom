@@ -4,6 +4,7 @@
  * 見つけた設定の違いが残っている間は、次の実行を始めない。共通の準備は testing/merge-e2e-fixture.ts
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -81,6 +82,29 @@ writeFileSync(hooks + "/pre-push", "#!/bin/sh\\nexit 1\\n", { mode: 0o755 });
     assert.equal(runOf(f, number).status, "pr_created", result.detail);
   }
   assert.equal(git(["config", "core.hooksPath"], f.user), ".husky/_");
+});
+
+/** reftable のリポジトリを作れない git なら、その理由（git 2.45 から） */
+const noReftable = (): string | false => {
+  const { status, stdout } = spawnSync("git", ["version"], { encoding: "utf8" });
+  const [, major, minor] = /^git version (\d+)\.(\d+)/.exec(stdout) ?? [];
+  const ok = status === 0 && Number(major) * 1000 + Number(minor) >= 2045;
+  return ok ? false : "この git は reftable に対応していない";
+};
+
+test("参照を reftable で持つリポジトリでも、PR まで進む", { skip: noReftable() }, () => {
+  process.env.GIT_DEFAULT_REF_FORMAT = "reftable";
+  let f: ReturnType<typeof fixture>;
+  try {
+    f = fixture("reftable");
+  } finally {
+    delete process.env.GIT_DEFAULT_REF_FORMAT;
+  }
+  assert.equal(git(["rev-parse", "--show-ref-format"], f.user), "reftable");
+  f.gh([issueOf(1)]);
+  const result = runSync(f, "app", [worker("ok"), evaluator], ["--no-merge"]);
+  assert.equal(result.status, 0, result.detail);
+  assert.equal(runOf(f, 1).status, "pr_created", result.detail);
 });
 
 test("実行の間に進んだベースを作業役が取り込んでも、PR まで進む", () => {
