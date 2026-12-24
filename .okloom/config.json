@@ -79,6 +79,20 @@
     "packages/cli/src/impossible.test.ts",
     "packages/cli/src/impossible.e2e.test.ts",
     "packages/cli/src/testing/failure-cases.ts",
+    "packages/cli/src/first-e2e.ts",
+    "packages/cli/src/first-e2e.test.ts",
+    "packages/cli/src/first-e2e-check.ts",
+    "packages/cli/src/first-e2e-check.test.ts",
+    "packages/cli/src/init-first-e2e.ts",
+    "packages/cli/src/init-first-e2e.e2e.test.ts",
+    "packages/cli/src/init-first-e2e-sandbox.e2e.test.ts",
+    "packages/cli/src/init-first-e2e-after.e2e.test.ts",
+    "packages/cli/src/init-first-e2e-other.e2e.test.ts",
+    "packages/cli/src/init-first-e2e-sham.e2e.test.ts",
+    "packages/cli/src/testing/first-e2e-fixture.ts",
+    "packages/cli/src/check-configs.ts",
+    "packages/cli/src/check-configs.test.ts",
+    "packages/cli/packs/common/check-configs.json",
     "scripts/check-versions.ts",
     "scripts/check-versions.test.ts",
     "scripts/shared-files.test.ts",
@@ -129,7 +143,11 @@
       "packages/cli/src/production-tools.ts",
       "packages/cli/src/production-tools.json",
       "packages/cli/src/project-markers.ts",
-      "packages/cli/packs/common/project-markers.json"
+      "packages/cli/packs/common/project-markers.json",
+      "packages/cli/src/real-path.ts",
+      "packages/cli/src/e2e-methods.ts",
+      "packages/cli/src/junit.ts",
+      "packages/cli/packs/common/e2e-methods.json"
     ]
   },
   "incident": {

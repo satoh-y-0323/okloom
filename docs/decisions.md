@@ -3117,6 +3117,7 @@ Okloom は E2E を省かないので、E2E のない既存のアプリは準備�
 | サンドボックス | 設定の `modes.sandbox` が enforce なら、ベースの setup と check・ゲート・繰り返しと壊す確かめ・合格した後の整形と check を、どれも包む。効かない機械で動かしたとき・外で動かしたコマンドがあるときは、PR の「未確認」に書いて `okloom:needs-human` を付ける | 作業役の書いたコードが動く段と、そのほかの段で守りを変えない |
 | ランナーが読み書きするファイル | 実体のパスが worktree の中にあるときだけ扱う。壊すファイルは通常のファイルだけにし、リンクは「判定に使えない」とする。結果と証拠の場所がリンクで外を指せば不合格 | 使い捨ての worktree の外のファイルを変えない |
 | 緊急停止 | 合図を見ない | 人が手で起動する `okloom init` は対象外（「M7 #227」と `docs/emergency-stop.md`）。止めるときはプロセスを止める |
+| Okloom 自身の守る一覧（`.okloom/config.json`） | `protectedPaths` に、確かめの処理（`first-e2e.ts`・`first-e2e-check.ts`・`init-first-e2e.ts`・`check-configs.ts` と `check-configs.json`）とそのテスト・共通の準備を足した。`approval.escalatePaths` に `real-path.ts`・`junit.ts`・`e2e-methods.ts` と `e2e-methods.json` を足した。2026-12-25、satoh-y-0323 が選んだ | 前者は合格の条件を決めるので、作業役に変えさせない。後者は変えてよいが、パスの見分け・テストの結果の読み取り・出典の確かめに関わるので、人が見る |
 
 確かめたこと（2026-12-24）：
 
