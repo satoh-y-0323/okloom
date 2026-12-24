@@ -39,10 +39,13 @@ import {
   DEFAULT_COMMAND_TIMEOUT_SECONDS,
   DEFAULT_MAX_FAILURES,
   DEFAULT_PROFILE,
+  DEFAULT_SANDBOX,
   type IncidentSeverity,
   MOBILE_PLATFORMS,
   type MobilePlatform,
+  type Mode,
   type ProcessProfile,
+  type SandboxSettings,
   validateConfig,
 } from "./config.ts";
 import { type EvalSet, evalSetProblems } from "./eval-set.ts";
@@ -57,6 +60,7 @@ import {
   nestedProjectDirs,
 } from "./project-markers.ts";
 import type { CommandWrapper } from "./sandbox.ts";
+import type { SandboxEnforceCheck } from "./sandbox-enforce.ts";
 import type { Observer, SandboxObservation } from "./sandbox-observe.ts";
 import type { Project } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
@@ -192,8 +196,16 @@ export type DraftConfig = {
   readonly profile?: ProcessProfile;
   /** コマンドを動かした時間の上限（`--timeout`）。既定と違うときだけ書く（decisions.md「#410」） */
   readonly commandTimeoutSeconds?: number;
-  /** 許す接続先。人が設定に書いたものに、observe で足りなかったものを足す（decisions.md「#374」）。なければ書かない */
-  readonly sandbox?: { readonly allow: readonly string[] };
+  /**
+   * 人が設定に書いた sandbox をそのまま残し（decisions.md「#420」）、allow に observe で足りなかった接続先を足す（「#374」）。
+   * 空の項目は書かない
+   */
+  readonly sandbox?: Partial<SandboxSettings>;
+  /**
+   * 人が書いた modes.sandbox か、enforce で全部通ったときの enforce（decisions.md「#420」）。どちらでもなければ書かない
+   * （既定の off）
+   */
+  readonly modes?: { readonly sandbox: Mode };
   /**
    * 障害の Issue の見分け方。`okloom init --project-layer` が既定のラベルを書き、障害用の Issue テンプレートと
    * そろえる（decisions.md「M6 #199」）。コマンドの報告（`--commands`）には入れない
@@ -223,6 +235,8 @@ export type ProjectReport = {
   readonly tests?: TestPathReport;
   /** observe のサンドボックスで見えた接続先と根拠（#374）。サンドボックスが効かなければ書かない */
   readonly sandbox?: SandboxObservation;
+  /** 設定の案を enforce のサンドボックスで動かして確かめた結果（#420）。#420 より前の報告と、確かめない骨組みにはない */
+  readonly sandboxEnforce?: SandboxEnforceCheck;
   /** 設定の案。置き場所は `<path>/.okloom/config.json` */
   readonly config: DraftConfig;
   /** 案を設定の検証（config.ts の validateConfig）にかけて出た問題。通れば空 */
@@ -247,12 +261,16 @@ export type ReadinessFile = {
   readonly projects: readonly ProjectReport[];
 };
 
-/** 1 つのコマンドを動かす関数。テストで差し替える。sandbox を渡せば包んで動かす（#374） */
+/**
+ * 1 つのコマンドを動かす関数。テストで差し替える。sandbox を渡せば包んで動かす（#374）。log は出力のログを書くファイル
+ * （省略時は決めた置き場所の連番）
+ */
 export type Executor = (
   command: string,
   cwd: string,
   timeoutMs: number,
   sandbox?: CommandWrapper,
+  log?: string,
 ) => Promise<Attempt>;
 
 /** 進み具合を伝える関数 */
@@ -543,8 +561,8 @@ export function verdictLabel(verdict: Verdict): string {
  * check と E2E は、全部を 1 巡ずつ runs 回繰り返す（前の回の結果が後の回に響くものも見つけるため）。
  * 1 回目に「コマンドがない」になったものは繰り返さない。E2E の 1 回目の前後で、作ったファイルを証拠として拾う。
  *
- * observer があれば（#374）、setup は先に observe で動かし、落ちたときだけサンドボックスの外で動かし直す（外で先に動かすと、取ってきた
- * 依存のキャッシュで接続先が見えなくなる）。check と E2E は、外で全部通ったものだけを終わりに 1 回ずつ observe で動かす。
+ * observer があれば（#374）、setup は先に observe で動かす（外で先に動かすと、取ってきた依存のキャッシュで接続先が見えなくなる）。
+ * 落ちたときと、置き場所を中だけ移しているとき（中で入れたものが外の check と E2E から見えない。#420）は、続けて外で動かし直す。check と E2E は、外で全部通ったものだけを終わりに 1 回ずつ observe で動かす。
  */
 export async function runProject(
   project: ProjectCommands,
@@ -674,7 +692,11 @@ export async function runProject(
       continue;
     }
     const observed = await observe(candidate);
-    if (observed !== null && outcomeOf(observed) === "pass") {
+    if (
+      observed !== null &&
+      outcomeOf(observed) === "pass" &&
+      options.observer?.movesCaches !== true
+    ) {
       const entry = state.get(candidate);
       entry?.attempts.push(observed);
       entry?.outcomes.push("pass");
@@ -872,11 +894,11 @@ export function assessProject(
   results: readonly CommandResult[],
   view: RepoView,
   evalSet: EvalSet,
-  /** 人が設定に書いた sandbox.allow と、observe の結果（#374） */
+  /** 人が設定に書いた sandbox と、observe の結果（#374） */
   sandbox: {
-    readonly allow: readonly string[];
+    readonly settings: SandboxSettings;
     readonly observation: SandboxObservation | null;
-  } = { allow: [], observation: null },
+  } = { settings: DEFAULT_SANDBOX, observation: null },
   /** コマンドを動かした時間の上限（秒） */
   timeoutSeconds: number = DEFAULT_TIMEOUT_SECONDS,
 ): ProjectReport {
@@ -1010,7 +1032,13 @@ export function assessProject(
       commands: [],
     });
   }
-  const allow = [...sandbox.allow, ...(sandbox.observation?.added ?? []).map((a) => a.host)];
+  const sandboxDraft = draftSandbox({
+    ...sandbox.settings,
+    allow: [
+      ...sandbox.settings.allow,
+      ...(sandbox.observation?.added ?? []).map((added) => added.host),
+    ],
+  });
   const config: DraftConfig = {
     version: 1,
     setup: passing("setup").map((r) => r.command),
@@ -1031,7 +1059,7 @@ export function assessProject(
     ...(timeoutSeconds === DEFAULT_TIMEOUT_SECONDS
       ? {}
       : { commandTimeoutSeconds: timeoutSeconds }),
-    ...(allow.length === 0 ? {} : { sandbox: { allow } }),
+    ...(sandboxDraft === null ? {} : { sandbox: sandboxDraft }),
   };
   const validation = validateConfig(JSON.parse(JSON.stringify(config)));
   const configProblems = validation.ok ? [] : validation.problems;
@@ -1061,6 +1089,12 @@ export function assessProject(
     config,
     configProblems,
   };
+}
+
+/** 設定の案の sandbox。空の項目は書かない。全部空なら null */
+function draftSandbox(settings: SandboxSettings): Partial<SandboxSettings> | null {
+  const filled = Object.entries(settings).filter(([, items]) => items.length > 0);
+  return filled.length === 0 ? null : Object.fromEntries(filled);
 }
 
 /**
@@ -1135,11 +1169,12 @@ export function inspectRepository(
   };
 }
 
-/** HEAD を一時的な worktree（OS の一時ディレクトリの下）に取り出す。remove で worktree ごと消す */
-export function createTempWorktree(root: string): TempWorktree {
+/** HEAD を一時的な worktree（parent の下。省略時は OS の一時ディレクトリ）に取り出す。remove で worktree ごと消す */
+export function createTempWorktree(root: string, parent: string = tmpdir()): TempWorktree {
   const info = inspectRepository(root);
   if (!info.ok) throw new Error(info.reason);
-  const scratch = mkdtempSync(join(tmpdir(), "okloom-init-"));
+  mkdirSync(parent, { recursive: true });
+  const scratch = mkdtempSync(join(parent, "okloom-init-"));
   const dir = join(scratch, "worktree");
   const added = git(["worktree", "add", "--detach", "--quiet", dir, info.commit], info.top);
   if (!added.ok) {
@@ -1232,7 +1267,7 @@ export function shellExecutor(logDir: string, base: NodeJS.ProcessEnv = process.
   const { NODE_TEST_CONTEXT: _, OKLOOM_RUN_ID: __, ...env } = base;
   const encoding = systemFallbackEncoding();
   let count = 0;
-  return async (command, cwd, timeoutMs, sandbox) => {
+  return async (command, cwd, timeoutMs, sandbox, log) => {
     count++;
     const missing = missingProgram(command, cwd, env);
     if (missing !== null) {
@@ -1251,7 +1286,7 @@ export function shellExecutor(logDir: string, base: NodeJS.ProcessEnv = process.
       cwd,
       env,
       timeoutMs,
-      join(logDir, `${count}.log`),
+      log ?? join(logDir, `${count}.log`),
       encoding,
       { sandbox: sandbox ?? null },
     );
@@ -1342,6 +1377,17 @@ export function parseReadinessFile(value: unknown): Result<ReadinessFile> {
       if (!isObject(gap) || !GAP_KINDS.includes(gap.kind as GapKind)) {
         return fail(`${at}.gaps[${j}].kind: ${GAP_KINDS.join("・")} のどれでもありません`);
       }
+    }
+    const enforce = project.sandboxEnforce;
+    if (
+      enforce !== undefined &&
+      (!isObject(enforce) ||
+        typeof enforce.status !== "string" ||
+        typeof enforce.platform !== "string" ||
+        !Array.isArray(enforce.commands) ||
+        !Array.isArray(enforce.reasons))
+    ) {
+      return fail(`${at}.sandboxEnforce: status・platform・commands・reasons がありません`);
     }
     if (!isObject(project.config)) return fail(`${at}.config: オブジェクトではありません`);
   }

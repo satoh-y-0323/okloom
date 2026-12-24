@@ -69,6 +69,7 @@ import {
 } from "./remote-lock.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
 import { type SandboxSession, sandboxOutsideItems, sandboxUnverifiedItems } from "./sandbox.ts";
+import { CacheUnusableError } from "./sandbox-cache.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
 import { checkVulnerabilityUpdateAt, type VulnerabilityRecord } from "./vulnerability.ts";
 import { checkedCwd, worktreeGit } from "./worktree-guard.ts";
@@ -941,7 +942,8 @@ async function mergeRounds(
         !(
           error instanceof MergeError ||
           error instanceof ForgeError ||
-          error instanceof ConfigError
+          error instanceof ConfigError ||
+          error instanceof CacheUnusableError
         )
       ) {
         throw error;
@@ -1005,7 +1007,7 @@ async function checkAfterMerge(
     }
     failure = formatGateFeedback(gate);
   } catch (error) {
-    if (!(error instanceof MergeError)) throw error;
+    if (!(error instanceof MergeError || error instanceof CacheUnusableError)) throw error;
     failure = `検証ゲートを動かせませんでした: ${error.message}`;
   }
   const reason = `マージ後のベースブランチ（${options.baseBranch}、${commit.slice(0, 7)}）の検証ゲートで落ちました`;

@@ -10,6 +10,7 @@ import { resolve } from "node:path";
 import type { Stage } from "./command-discovery.ts";
 import { type SandboxSettings, sandboxHostProblem } from "./config.ts";
 import { coveredBy, insideHostReason } from "./hosts.ts";
+import type { LockReader } from "./lock-hosts.ts";
 import type { Attempt, CommandResult, Executor } from "./readiness.ts";
 import {
   broadAllowed,
@@ -72,6 +73,11 @@ export function classifyHosts(
 export type Observer = {
   /** 包んで 1 回動かす。包まない段か、包めなかったら null */
   run(source: HostSource, cwd: string, timeoutMs: number): Promise<Attempt | null>;
+  /**
+   * 依存のキャッシュなどの置き場所を、中では実行ごとの場所に移しているか（#407）。移していれば、中の setup が入れたもの
+   * （Poetry の仮想環境・ブラウザなど）は、外で動かす check と E2E から見えない
+   */
+  readonly movesCaches: boolean;
   result(): SandboxObservation;
   close(): Promise<void>;
 };
@@ -83,6 +89,8 @@ export async function openObserver(options: {
   readonly settings: SandboxSettings;
   readonly worktreeDir: string;
   readonly projectAbs: string;
+  /** lock ファイルを読む口。`okloom run` と同じく、コミットの中身を読む（#421） */
+  readonly readLock: LockReader;
   readonly execute: Executor;
   readonly say: (text: string) => void;
 }): Promise<{ ok: true; observer: Observer } | { ok: false; reason: string }> {
@@ -105,6 +113,7 @@ export async function openObserver(options: {
     projectAbs,
     gitCommonDir: resolve(worktreeDir, common.stdout.trim()),
     packs: loadPacks(),
+    readLock: options.readLock,
     env: process.env,
     onObservedHost: (host) => {
       if (current === null) return;
@@ -124,6 +133,7 @@ export async function openObserver(options: {
   return {
     ok: true,
     observer: {
+      movesCaches: (session.record().caches ?? []).some((cache) => cache.place === "moved"),
       async run(source, cwd, timeoutMs) {
         if ((settings.outside as readonly string[]).includes(source.stage)) {
           outside.add(source.stage);

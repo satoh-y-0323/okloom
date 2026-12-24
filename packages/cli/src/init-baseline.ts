@@ -35,6 +35,7 @@ import {
   verdictLabel,
   writeReadinessFile,
 } from "./readiness.ts";
+import { withUncheckedCommand } from "./sandbox-enforce.ts";
 import type { Evidence, Project } from "./stack.ts";
 import { readStackFile, STACK_FILE } from "./stack.ts";
 import { repoViewOf } from "./stack-detect.ts";
@@ -200,15 +201,16 @@ export function withBaselineCommand(report: ProjectReport): ProjectReport {
   if (report.commands.some((c) => c.stage === "check" && c.command === BASELINE_COMMAND)) {
     return report;
   }
+  const checked = withUncheckedCommand(report, BASELINE_COMMAND);
   return {
-    ...report,
+    ...checked,
     notes: [
-      ...report.notes,
+      ...checked.notes,
       `差分テストの記録（${BASELINE_FILE}）があるので、check に ${BASELINE_COMMAND} を足した。記録は .okloom/ の下なので、常に保護される`,
     ],
     config: {
-      ...report.config,
-      check: { commands: [...report.config.check.commands, BASELINE_COMMAND] },
+      ...checked.config,
+      check: { commands: [...checked.config.check.commands, BASELINE_COMMAND] },
     },
   };
 }

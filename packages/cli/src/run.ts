@@ -30,7 +30,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, posix, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { type ApprovalDecision, type FileChange, judgeApproval, parseNumstat } from "./approval.ts";
 import { syncAuditAfterRun } from "./audit.ts";
@@ -119,6 +119,7 @@ import {
   type JudgedE2eTest,
   type RecordedBaseline,
   runGate,
+  type SandboxProbe,
   STAGE_LABELS,
 } from "./gate.ts";
 import { describeRunningHarness } from "./harness.ts";
@@ -152,7 +153,7 @@ import {
 } from "./issue.ts";
 import { formatSweep, type LeftoverSweep } from "./leftover-processes.ts";
 import { LOCAL_INBOX_DIR, LOCAL_OUTBOX_DIR, type LocalForge } from "./local-forge.ts";
-import { lockNotes } from "./lock-hosts.ts";
+import { type LockReader, lockNotes } from "./lock-hosts.ts";
 import {
   LOGIN_REFRESH_TIMEOUT_MS,
   type LoginRefresh,
@@ -179,6 +180,7 @@ import {
 } from "./perf.ts";
 import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
 import {
+  CACHE_FAILURE_KIND,
   consecutiveEnvironmentFailures,
   formatQuarantineComment,
   isEnvironmentFailureKind,
@@ -186,7 +188,7 @@ import {
   shouldQuarantine,
 } from "./quarantine.ts";
 import { shellExecutor } from "./readiness.ts";
-import { judgeRunReadiness } from "./ready.ts";
+import { judgeRunReadiness, runEnforceNotice } from "./ready.ts";
 import {
   type AttemptRecord,
   type EnvironmentFailureRecord,
@@ -235,6 +237,7 @@ import {
   sandboxOutsideItems,
   sandboxUnverifiedItems,
 } from "./sandbox.ts";
+import { CacheUnusableError } from "./sandbox-cache.ts";
 import { loadPacks, stackNotesAtRef } from "./stack-pack.ts";
 import {
   formatStagingFeedback,
@@ -1095,6 +1098,8 @@ async function executeRun(
       `okloom run: 警告: プロジェクト ${projectDir} は準備完了ではありません（止めずに進みます。okloom ready で詳しく確かめられます）\n${readiness.reasons.map((r) => `  - ${r}\n`).join("")}`,
     );
   }
+  const enforceNotice = runEnforceNotice(repoRoot, projectDir, config);
+  if (enforceNotice !== null) output.stderr(`okloom run: 警告: ${enforceNotice}\n`);
   // スタックの版ごとの注意点（確定した .okloom/stack.json に合うスタックパック。decisions.md M3 #93）
   const stackNotes = stackNotesAtRef({
     repoDir: repoRoot,
@@ -1694,6 +1699,7 @@ export function finishOf(log: RunLog, baseCommit: string, worktree: string): Fin
 
 /** claude か setup が環境のせいで動けなかったときの、結末の理由 */
 export function environmentFailureReason(failure: EnvironmentFailureRecord): string {
+  if (failure.kind === CACHE_FAILURE_KIND) return failure.reason;
   if (failure.role === "setup") {
     return `作業役の起動の前の setup が落ちたので、作業役を起動しませんでした（${failure.kind}）: ${failure.reason}`;
   }
@@ -1927,8 +1933,21 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     return await runAttempts(context, cleanups, sandbox);
   } catch (error) {
     // 作業役の動いた worktree の設定が変わっていたら、git を動かさずに人に回す
-    if (!(error instanceof WorktreeChangedError)) throw error;
-    return context.outlet.handOff(error.message);
+    if (error instanceof WorktreeChangedError) return context.outlet.handOff(error.message);
+    // 前の段が残したキャッシュを使って検証しないよう、環境の失敗として止める（docs/decisions.md「#420」）
+    if (!(error instanceof CacheUnusableError)) throw error;
+    context.output.stderr(`okloom: ${error.message}\n`);
+    let head: string;
+    try {
+      head = git(["rev-parse", "HEAD"], context.worktree);
+    } catch (changed) {
+      if (!(changed instanceof WorktreeChangedError)) throw changed;
+      return context.outlet.handOff(changed.message);
+    }
+    return context.outlet.returnIssue(
+      { role: "setup", kind: CACHE_FAILURE_KIND, reason: error.message },
+      head,
+    );
   } finally {
     for (const cleanup of cleanups) cleanup();
     await sandbox.close();
@@ -1958,6 +1977,14 @@ function readFileAtCommit(
 const LOCK_MAX_BYTES = 256 * 1024 * 1024;
 
 /**
+ * コミットの lock ファイルを読む口。projectDir はリポジトリのルートからの相対（`/` 区切り）。許す取得先が食い違わないよう、
+ * `okloom init` の observe と enforce も同じものを使う（#420）
+ */
+export function commitLockReader(worktree: string, commit: string, projectDir: string): LockReader {
+  return (file) => readFileAtCommit(worktree, commit, posix.join(projectDir, file));
+}
+
+/**
  * 作業役の worktree のサンドボックスを、プロジェクトの設定で開く。試行のループと、`okloom eval` の採点が使う。許す取得先は、
  * どちらもベースのコミットの lock ファイルから決める（docs/decisions.md「#421」）
  */
@@ -1982,8 +2009,7 @@ export function openWorktreeSandbox(
       ? worktree
       : resolve(worktree, git(["rev-parse", "--git-common-dir"], worktree)),
     packs: off ? [] : loadPacks(),
-    readLock: (file) =>
-      readFileAtCommit(worktree, baseCommit, projectDir === "." ? file : `${projectDir}/${file}`),
+    readLock: commitLockReader(worktree, baseCommit, projectDir),
     env,
     runDir,
     keepCache: context.cache === "keep",
@@ -2160,6 +2186,11 @@ async function runAttempts(
   /** サンドボックスの記録を、PR の本文・承認判定・人に回すときに読めるよう書き直す（#348） */
   const saveSandbox = (): void => {
     if (sandbox.status !== "off") log.update({ sandbox: sandbox.record() });
+  };
+  /** サンドボックスの中で動かないためかもしれない E2E の失敗を、ベースのコミットと比べた結果。試行の間で使い回す（#420） */
+  const sandboxProbe: SandboxProbe = {
+    record: null,
+    remainingMs: () => budget.status().remainingMs,
   };
   const beforeSetup = stopIfSignaled("setup");
   if (beforeSetup !== undefined) return beforeSetup;
@@ -2477,10 +2508,14 @@ async function runAttempts(
       e2eTurn: context.e2eTurn,
       reproduction,
       sandbox,
+      sandboxProbe,
       // PoC の試作と新規アプリの骨組みは、ランナーが組んだ設定で動かす（decisions.md「#344」「#346」）
       ...(poc === null && scaffold === null ? {} : { config }),
     });
     const gateSummary = summarizeGate(gateDir, gate);
+    if (sandboxProbe.record !== null && log.record.sandboxProbe === undefined) {
+      log.update({ sandboxProbe: sandboxProbe.record });
+    }
     // サンドボックスの記録を、PR の本文と人に回すときに読めるよう、ゲートのたびに書き直す（#348）
     saveSandbox();
     if (gate.e2eRetry !== null) {
@@ -2717,7 +2752,8 @@ async function runAttempts(
           output.stdout(
             `${attempt} 回目：新旧の性能を測ります（新旧それぞれ暖機 1 回と ${perfSettings.runs} 回を交互に）\n`,
           );
-          const scopes = { old: sandbox.scope("group"), new: sandbox.scope("group") };
+          // 候補の範囲を先に始めて、依存を入れた検証ゲートと同じパスのキャッシュで動かす（docs/decisions.md「#420」）
+          const scopes = { new: sandbox.scope("group"), old: sandbox.scope("group") };
           const wrappers = perfWrappers(scopes, base, workDir, join(runDir, perfDir));
           const measured = await measurePerf({
             settings: perfSettings,

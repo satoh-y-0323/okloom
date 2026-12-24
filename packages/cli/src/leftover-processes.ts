@@ -20,6 +20,7 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { withRealPath } from "./real-path.ts";
+import { cacheRootOf } from "./sandbox-cache.ts";
 import { createRedactor } from "./trace.ts";
 
 /** SIGTERM のあと、SIGKILL を送るまで待つ時間。claude の時間切れ・ゲートのコマンドの時間切れでも使う */
@@ -255,7 +256,8 @@ export function findProcessesIn(
   /** 読んでおいた全プロセス（Windows の見張り役が返したもの）。省略時はここで読む */
   given: readonly ProcessRow[] | null = null,
 ): { found: Found[]; warning: string | null } {
-  const forms = dirForms(dir);
+  // worktree の隣の依存のキャッシュの置き場所（sandbox-cache.ts）も、worktree と同じく探す（docs/decisions.md「#420」）
+  const forms = [...dirForms(dir), ...dirForms(cacheRootOf(dir))];
   const windows = process.platform === "win32";
   const rows = given ?? (windows ? listWindowsProcesses() : listPosixProcesses());
   if (rows === null) {

@@ -36,8 +36,20 @@ import {
   type CacheVar,
   cacheRootOf,
   openCacheStore,
+  RUNTIME_DIR_ENV,
   userCacheDir,
 } from "./sandbox-cache.ts";
+import {
+  clueNote,
+  cluesOf,
+  type NetCounts,
+  OUTSIDE,
+  type OutsideProbe,
+  readNetCounts,
+  type SandboxClue,
+  UNWRITABLE,
+  withNetCounts,
+} from "./sandbox-signs.ts";
 import type {
   CacheShare,
   PackCachedEnv,
@@ -95,6 +107,9 @@ const PLUGIN_DATA_DIR = join("plugins", "data", "okloom-inline");
 
 /** git の共通ディレクトリの中で書き込みを許す場所。直下（設定・hook・まとめた参照）は読むだけにする */
 const GIT_WRITABLE = ["objects", "refs", "logs"] as const;
+
+/** 終わったときに中の名前空間の数を控える段（検証のコマンド。手がかりを読む） */
+const COUNTED_STAGES: readonly SandboxStage[] = ["setup", "check", "e2e"];
 
 /** 記録に残すコマンドの長さ */
 const COMMAND_CHARS = 300;
@@ -208,8 +223,9 @@ export type SandboxSession = {
    */
   scope(kind: "base-setup" | "group"): SandboxScope;
   /**
-   * 最後に包んだコマンドが落ちたとき、サンドボックスが止めたものと、出力のログ（logPath）に出た既知の印から、直し方を書いた文を
-   * 作る。止めた書き込みの記録がなければ、出力から書けなかった場所を推測する。心当たりがなければ null
+   * 最後に包んだコマンドが落ちたとき、サンドボックスが止めたものと、出力のログ（logPath）に出た既知の印と手がかりから、
+   * 直し方を書いた文を作る。止めた書き込みの記録がなければ、出力から書けなかった場所を推測する。心当たりがなければ、中で
+   * 動いたことと確かめ方だけを書く（docs/decisions.md「#420」）。enforce の中で動かしたのでなければ null
    */
   failureNote(logPath: string): Promise<SandboxFailureNote | null>;
   /** 作業役に前もって伝える、サンドボックスの中では動かないもの（enforce で効いていて、当てはまる OS のときだけ） */
@@ -231,7 +247,18 @@ export type SandboxSession = {
 };
 
 /** 中で落ちたコマンドの直し方。unsupported なら、サンドボックスの中では動かないと分かっている（作業役には直せない） */
-export type SandboxFailureNote = { readonly text: string; readonly unsupported: boolean };
+export type SandboxFailureNote = {
+  readonly text: string;
+  readonly unsupported: boolean;
+  /** 原因の心当たりがあるか。false なら、text は中で動いたことと確かめ方だけ */
+  readonly known: boolean;
+  /** 記録に残らない失敗の手がかり（sandbox-signs.ts）。検証ゲートがベースのコミットと比べる */
+  readonly clues: readonly SandboxClue[];
+};
+
+/** 心当たりのない失敗に添える文 */
+export const SANDBOX_UNKNOWN_FAILURE =
+  "このコマンドは、サンドボックス（modes.sandbox が enforce）の中で動かしました。サンドボックスのために落ちたのかは分かりません。確かめるには、同じコミットで同じコマンドをサンドボックスの外（ふつうの端末）で動かしてください。外では通るなら、中では動かない道具です";
 
 export type OpenSandboxOptions = {
   readonly mode: Mode;
@@ -262,6 +289,8 @@ export type OpenSandboxOptions = {
   readonly loadSrt?: () => Promise<Srt>;
   /** テスト用に、入っている srt の版を差し替える。省略時は installedSrtVersion */
   readonly srtVersion?: () => string | null;
+  /** テスト用。サンドボックスの外の様子（手がかりの確かめ）を差し替える */
+  readonly outside?: OutsideProbe;
   /** テスト用。settle が印を待つ安全の上限（ミリ秒） */
   readonly settleLimitMs?: number;
 };
@@ -1047,6 +1076,8 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     /** 終わった後に起こした印が届いた */
     settled?: boolean;
     unrouted?: number | null;
+    /** 終わったときの、中の名前空間の数（Linux の enforce。sandbox-signs.ts） */
+    counts?: NetCounts | null;
   };
   const entries: Entry[] = [];
 
@@ -1211,9 +1242,17 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     baseSetup: boolean,
   ): CommandWrapper => {
     /** 起動 1 回の置き場所。複雑さの道具は、プロジェクトの依存を使わない */
-    const openCaches = (): { uses: CacheUse[]; env: Record<string, string>; done: () => void } => {
+    const openCaches = (
+      inside: boolean,
+    ): { uses: CacheUse[]; env: Record<string, string>; done: () => void } => {
       const own: CacheUse[] = [];
       const uses: CacheUse[] = [];
+      // 利用者の実行中の場所には書けず、ソケットにもつながらない。外で動かす段には渡さない（docs/decisions.md「#420」）
+      if (inside && (options.env[RUNTIME_DIR_ENV] ?? "") !== "") {
+        const use = caches.runtime();
+        own.push(use);
+        uses.push(use);
+      }
       if (stage !== "complexity" && plan.moved.length > 0) {
         const use = cache === null ? caches.open("use") : cache();
         if (cache === null) own.push(use);
@@ -1237,7 +1276,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
       return {
         inside: false,
         wrap: async (command) => {
-          const opened = openCaches();
+          const opened = openCaches(false);
           entries.push({
             stage,
             command: command.slice(0, COMMAND_CHARS),
@@ -1268,14 +1307,20 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           for (const name of [...CLAUDE_WRITABLE, PLUGIN_DATA_DIR])
             mkdirSync(join(claudeDir, name), { recursive: true });
         }
-        const opened = openCaches();
+        const opened = openCaches(true);
+        const counters =
+          mode === "enforce" && platform === "linux" && COUNTED_STAGES.includes(stage)
+            ? caches.runtime()
+            : null;
+        const countsFile = counters === null ? null : join(counters.dir, "net");
         try {
           const scope = scopeOf(stage, cwd, [
             ...(extra.writable ?? []),
             ...opened.uses.map((use) => use.dir),
+            ...(counters === null ? [] : [counters.dir]),
           ]);
           const wrapped = await srt.manager.wrapWithSandbox(
-            command,
+            countsFile === null ? command : withNetCounts(command, shellQuote(countsFile)),
             undefined,
             {
               // observe は止めずに記録だけを残す
@@ -1289,7 +1334,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           );
           if (hosts.length > 0)
             srt.manager.registerCommandNetworkLists(id, { allowedDomains: hosts });
-          entries.push({
+          const entry: Entry = {
             stage,
             command: command.slice(0, COMMAND_CHARS),
             status: "sandboxed",
@@ -1298,17 +1343,21 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
             ...scope,
             denied: noDenied(),
             rerecord: extra.rerecord === true,
-          });
+          };
+          entries.push(entry);
           return {
             command: wrapped,
             env: { ...insideEnv, ...opened.env },
             finish: () => {
               srt.manager.unregisterCommandNetworkLists(id);
               srt.manager.cleanupAfterCommand();
+              if (countsFile !== null) entry.counts = readNetCounts(countsFile);
+              counters?.release();
               opened.done();
             },
           };
         } catch (error) {
+          counters?.release();
           opened.done();
           throw error;
         }
@@ -1321,9 +1370,11 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     wrapper: (stage, cwd, extra = {}) => wrapperIn(stage, cwd, extra, null, false),
     scope(kind) {
       const baseSetup = kind === "base-setup";
+      // 番号は範囲を始めた順に取る。同時に使う範囲のうち、先に始めたものがほかの段と同じパスで動く
+      const slot = caches.reserve();
       let use: CacheUse | null = null;
       const cache = (): CacheUse => {
-        use ??= caches.open(baseSetup ? "base" : "use");
+        use ??= caches.open(baseSetup ? "base" : "use", slot);
         return use;
       };
       return {
@@ -1333,7 +1384,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           return { ...this, release: () => {} };
         },
         wrapper: (stage, cwd, extra = {}) => wrapperIn(stage, cwd, extra, cache, baseSetup),
-        release: () => use?.release(),
+        release: () => (use === null ? slot.free() : use.release()),
       };
     },
     async failureNote(logPath) {
@@ -1346,12 +1397,24 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
       const unsupported = known.filter((item) => item.effect === "unsupported");
       // 中では動かないと分かっていれば、止めた操作からの推測は添えない
       if (unsupported.length > 0) {
-        return { text: unsupported.map((item) => item.message).join("。"), unsupported: true };
+        return {
+          text: unsupported.map((item) => item.message).join("。"),
+          unsupported: true,
+          known: true,
+          clues: [],
+        };
       }
       const denied = deniedNote(
         deniedOf(entry),
         baseOnlyHosts,
-        unwritableIn(log).filter((path) => isBlocked(entry, realOrSelf(path))),
+        unwritableIn(log)
+          .filter((path) => isBlocked(entry, realOrSelf(path)))
+          .filter((path) => !(options.outside ?? OUTSIDE).isSocket(path)),
+      );
+      const clues = await cluesOf(
+        log.replace(TERMINAL_CONTROL, ""),
+        entry.counts ?? null,
+        options.outside,
       );
       const notes = [
         ...known.map((item) => item.message),
@@ -1360,8 +1423,14 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
         ...(deniedCounts(deniedOf(entry)).hosts.length === 0
           ? []
           : lockNotes({ ...fromLock.record, baseSetupOnly: [] })),
+        ...(clues.length === 0 ? [] : [clueNote(clues)]),
       ];
-      return notes.length === 0 ? null : { text: notes.join("。"), unsupported: false };
+      return {
+        text: notes.length === 0 ? SANDBOX_UNKNOWN_FAILURE : notes.join("。"),
+        unsupported: false,
+        known: notes.length > 0,
+        clues,
+      };
     },
     workerNotes: () =>
       mode !== "enforce"
@@ -1486,14 +1555,12 @@ export function deniedPlaces(denied: readonly string[], home: string = homedir()
   );
 }
 
-/** 書けないときの OS のエラー（EPERM・EROFS）の、番号の名前か文。道具や言語に依らない */
-const UNWRITABLE = /\b(?:EPERM|EROFS)\b|operation not permitted|read-only file system/i;
 /** 色などの端末の制御 */
 // biome-ignore lint/suspicious/noControlCharactersInRegex: 端末の制御の始まりは制御文字
 const TERMINAL_CONTROL = /\u001b\[[0-9;?]*[A-Za-z]/g;
 
 /**
- * 落ちたコマンドの出力で、書けないときの OS のエラーと同じ行に出た、家の中の絶対パス。止めた操作の記録は欠けることが
+ * 落ちたコマンドの出力で、書けないときの文（sandbox-signs.ts）と同じ行に出た、家の中の絶対パス。止めた操作の記録は欠けることが
  * あるので、案内の文を作るときだけに使う。出力は作業役のコードが自由に書けるので、合否・承認判定・記録には使わない
  */
 export function unwritableIn(output: string, home: string = homedir()): string[] {

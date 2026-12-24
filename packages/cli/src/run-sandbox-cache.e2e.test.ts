@@ -6,10 +6,11 @@
  * `okloom clean` が途中で止まった実行の残りを消すことを確かめる。人が直す場面は run-sandbox-cache-help.e2e.test.ts
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { runCli } from "./testing/cli-run.ts";
+import { leftProcessState } from "./testing/left-process.ts";
 import { evaluator, runArgs, runOf } from "./testing/merge-e2e-fixture.ts";
 import {
   cacheProject,
@@ -21,7 +22,11 @@ import { sandboxed, skipUnlessActive } from "./testing/sandbox-stages-e2e-fixtur
 
 test("設定の sandbox.cacheEnv だけで依存の準備が通り、作業役が置いたものは検証に届かず、元と利用者の場所は変わらない（#407）", (t) => {
   const p = cacheProject("isolated", { cacheEnv: ["DEMO_CACHE"] });
-  const worker = tryDemo("worker", { plant: true });
+  // 作業役は、書いたものを残し、終わらないプロセスを残し、写しの場所を外へのリンクに替える（#420）
+  const victim = join(p.f.place, "victim");
+  mkdirSync(victim);
+  writeFileSync(join(victim, "keep.txt"), "外のもの");
+  const worker = tryDemo("worker", { plant: true, linger: true, relink: victim });
   const judge = { ...evaluator, ...tryDemo("evaluator", {}) };
   const result = p.start(1, [p.worker(worker), judge]);
   const run = runOf(p.f, 1);
@@ -39,7 +44,7 @@ test("設定の sandbox.cacheEnv だけで依存の準備が通り、作業役�
     assert.deepEqual(run.sandbox?.caches, [{ env: "DEMO_CACHE", place: "moved" }], detail);
     const [base, ...later] = visitsOf(visits, "setup");
     assert.ok(base, detail);
-    assert.equal(base.place, join(left, "base-new", "DEMO_CACHE"), detail);
+    assert.equal(base.place, join(left, "use-1", "DEMO_CACHE"), detail);
     assert.deepEqual(base.found, [], "空のキャッシュから始まる");
     assert.ok(later.length > 0, detail);
     const [work] = visitsOf(visits, "worker");
@@ -48,14 +53,24 @@ test("設定の sandbox.cacheEnv だけで依存の準備が通り、作業役�
     for (const v of visits.slice(1)) {
       assert.equal(v.inside, true, detail);
       assert.equal(v.found.includes("planted.txt"), false, `${v.stage}\n${detail}`);
+      assert.equal(
+        v.found.includes("late.txt"),
+        false,
+        `${v.stage} に残ったプロセスが書いた\n${detail}`,
+      );
+      // 絶対パスを書く道具のため、どの段も前の setup と同じパスで動く（#420）
+      assert.equal(v.place, base.place, `${v.stage}\n${detail}`);
       assert.ok(v.found.includes("from-setup.txt"), `${v.stage}\n${detail}`);
       assert.equal(v.content, "setup", `${v.stage}\n${detail}`);
       assert.deepEqual(v.wroteBase, [false, false], `${v.stage} が元に書けました\n${detail}`);
     }
     assert.ok(visitsOf(visits, "evaluator").length > 0, detail);
-    // 1 回のゲートの setup・check・E2E は、同じ場所を分け合う
-    const gate = new Set(visits.filter((v) => v.place === later[0]?.place).map((v) => v.stage));
-    assert.deepEqual([...gate].sort(), ["check", "e2e", "setup"], detail);
+    assert.deepEqual(readdirSync(victim), ["keep.txt"], detail);
+    // 残ったプロセスは、次の段の前に止めてある（Linux は名前空間ごと終わる。macOS は探して止める）
+    const lingered = readFileSync(join(p.f.dir, "linger.pid"), "utf8");
+    if (process.platform === "darwin") {
+      assert.equal(leftProcessState(join(p.f.dir, "linger.pid")).alive, false, lingered);
+    }
     // 終われば消える
     assert.equal(existsSync(left), false, detail);
     // 利用者の場所は変わらない

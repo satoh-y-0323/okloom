@@ -27,11 +27,15 @@ export const ENVIRONMENT_FAILURE_KINDS: readonly string[] = [
 /** 作業役の起動の前の setup のコマンドが落ちた（失敗した役は setup。M4 #152） */
 export const SETUP_FAILURE_KIND = "setup_failed";
 
+/** サンドボックスの依存のキャッシュの置き場所を用意できなかった（sandbox-cache.ts の CacheUnusableError。#420） */
+export const CACHE_FAILURE_KIND = "sandbox_cache_unusable";
+
 /** 隔離の回数に数える種類 */
 export const QUARANTINE_KINDS: readonly string[] = [
   "crashed",
   "invalid_output",
   SETUP_FAILURE_KIND,
+  CACHE_FAILURE_KIND,
 ];
 
 /** この回数続けて戻ったら隔離する */

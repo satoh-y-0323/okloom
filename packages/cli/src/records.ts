@@ -35,6 +35,7 @@ import {
   type VerificationModes,
   VULNERABILITY_SEVERITIES,
 } from "./config.ts";
+import type { SandboxProbeRecord } from "./gate.ts";
 import type { HttpSummary } from "./http-evidence.ts";
 import { INCIDENT_FIELD_IDS, type IncidentFields } from "./incident.ts";
 import { INVESTIGATION_STATUSES, type InvestigationRecord } from "./investigation.ts";
@@ -659,6 +660,11 @@ export type RunRecord = {
    * modes.sandbox が enforce で効いている実行だけにあり、ほかの実行と、この項目を足す前の記録は省略
    */
   readonly loginRefreshes?: readonly LoginRefreshRecord[];
+  /**
+   * 検証ゲートの E2E が、サンドボックスの中で動かないためかもしれない手がかりで落ちたときに、ベースのコミットの E2E と
+   * 比べた記録（gate.ts。#420 で足した項目）。比べていない実行と、この項目を足す前の記録は省略
+   */
+  readonly sandboxProbe?: SandboxProbeRecord;
   /**
    * 読み取り専用の別名（`OKLOOM_READ_<名前>`。cloud-env.ts。#418 で足した項目）から、作業役・評価役・検証のコマンドに渡した
    * 環境変数の名前。値は残さない。渡していない実行と、この項目を足す前の記録は省略
@@ -1527,6 +1533,38 @@ function loginRefreshOf(value: unknown, path: string): LoginRefreshRecord {
   };
 }
 
+function sandboxProbeOf(value: unknown, path: string): SandboxProbeRecord {
+  const o = objectAt(value, path);
+  const cluesAt = (key: "clues" | "baseClues") =>
+    arrayAt(o, key, path).map((item, i) => {
+      const at = `${path}.${key}[${i}]`;
+      const clue = objectAt(item, at);
+      return {
+        kind: oneOf(clue, "kind", at, ["localhost", "unix_socket", "unrouted"] as const),
+        target: nullableStringAt(clue, "target", at),
+      };
+    });
+  return {
+    baseCommit: stringAt(o, "baseCommit", path),
+    outcome: oneOf(o, "outcome", path, ["same", "different", "passed", "not_run"] as const),
+    clues: cluesAt("clues"),
+    baseClues: cluesAt("baseClues"),
+    durationMs: numberAt(o, "durationMs", path),
+    commands: arrayAt(o, "commands", path).map((item, i) => {
+      const at = `${path}.commands[${i}]`;
+      const c = objectAt(item, at);
+      return {
+        stage: oneOf(c, "stage", at, ["setup", "e2e"] as const),
+        command: stringAt(c, "command", at),
+        exitCode: nullableNumberAt(c, "exitCode", at),
+        timedOut: booleanAt(c, "timedOut", at),
+        logFile: stringAt(c, "logFile", at),
+      };
+    }),
+    reason: nullableStringAt(o, "reason", path),
+  };
+}
+
 function environmentFailureOf(value: unknown, path: string): EnvironmentFailureRecord {
   const e = objectAt(value, path);
   return {
@@ -2005,6 +2043,9 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
               loginRefreshOf(entry, `${p}.loginRefreshes[${i}]`),
             ),
           }),
+      ...(r.sandboxProbe === undefined
+        ? {}
+        : { sandboxProbe: sandboxProbeOf(r.sandboxProbe, `${p}.sandboxProbe`) }),
       ...(r.readTokens === undefined ? {} : { readTokens: stringsAt(r, "readTokens", p) }),
     };
     if (
