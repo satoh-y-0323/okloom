@@ -934,6 +934,7 @@ test("サンドボックスの記録し直しの印と、届かなかった送�
       command,
       { ...command, rerecord: true, unrouted: 2 },
       { ...command, rerecord: true, unrouted: null },
+      { ...command, rerecord: true, unsettled: true },
     ],
     observedHosts: [],
     unverified: [],

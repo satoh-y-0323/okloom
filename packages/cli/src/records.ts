@@ -1204,6 +1204,7 @@ function sandboxOf(value: unknown, path: string): SandboxRecord {
         ...(c.unrouted === undefined
           ? {}
           : { unrouted: c.unrouted === null ? null : numberAt(c, "unrouted", cp) }),
+        ...(c.unsettled === true ? { unsettled: true as const } : {}),
       };
     }),
     observedHosts: stringsAt(o, "observedHosts", path),

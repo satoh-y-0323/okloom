@@ -912,6 +912,77 @@ test("記録し直しの間に止めた接続は、規則 sandbox_unverified で
   assert.doesNotMatch(section, /\/Users\/x/);
 });
 
+test("macOS の enforce で記録し直した後、印を起動できないか、上限まで届かなければ人に回す。届けば回さない（#407）", async () => {
+  const place = mkdtempSync(join(dir, "rerecord-marks-"));
+  /** 記録し直しを 1 回動かし、終わった後に settle を呼んだときの、人に回す理由と防げていないこと */
+  const run = async (
+    name: string,
+    options: {
+      readonly arrives: boolean;
+      readonly startable?: false;
+      readonly platform?: "linux";
+      readonly mode?: "observe";
+      readonly rerecord?: false;
+    },
+  ) => {
+    const git = join(place, name);
+    mkdirSync(git);
+    const { srt, marks } = markingSrt(options.arrives ? place : join(place, "nowhere"));
+    const session = await openSandbox({
+      mode: options.mode ?? "enforce",
+      settings: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: [] },
+      worktreeDir: dir,
+      projectAbs: dir,
+      gitCommonDir: git,
+      packs: [],
+      env: claudeEnv,
+      platform: options.platform ?? "darwin",
+      loadSrt: async () => srt,
+      srtVersion: () => SRT_VERSION,
+      settleLimitMs: options.startable === false ? 60_000 : 50,
+    });
+    const extra = options.rerecord === false ? {} : { rerecord: true as const };
+    (await session.wrapper("check", dir, extra)?.wrap("node rounds"))?.finish();
+    if (options.startable === false) rmSync(git, { recursive: true });
+    await session.settle();
+    const items = sandboxUnverifiedItems(session.record());
+    await session.close();
+    return { items, marks: marks.length };
+  };
+  const late = await run("late", { arrives: false });
+  const dead = await run("dead", { arrives: false, startable: false });
+  assert.ok(late.marks >= 1);
+  // settle と close で 1 回ずつ。起こし直していない
+  assert.equal(dead.marks, 2);
+  for (const { items } of [late, dead]) {
+    assert.equal(items.length, 1);
+    assert.match(items[0] ?? "", /止めた接続があったかを確かめられませんでした（macOS のログ/);
+  }
+  // 届いた普通の回・記録し直しのない回・印を使わない observe と Linux では回さない
+  assert.deepEqual((await run("arrived", { arrives: true })).items, []);
+  assert.deepEqual((await run("plain", { arrives: false, rerecord: false })).items, []);
+  assert.deepEqual((await run("observe", { arrives: false, mode: "observe" })).items, []);
+  assert.deepEqual((await run("linux", { arrives: false, platform: "linux" })).items, []);
+});
+
+test("macOS の印より後に動かした記録し直しは、もう一度印が届くまで、確かめられていないとする（#407）", async () => {
+  const { srt } = markingSrt(mkdtempSync(join(dir, "later-marks-")));
+  const session = await openFake(srt, "darwin");
+  const rerecord = async () =>
+    (await session.wrapper("check", dir, { rerecord: true })?.wrap("node rounds"))?.finish();
+  await rerecord();
+  await session.settle();
+  await rerecord();
+  assert.deepEqual(
+    session.record().commands.map((c) => c.unsettled),
+    [undefined, true],
+  );
+  assert.equal(sandboxUnverifiedItems(session.record()).length, 1);
+  await session.settle();
+  assert.deepEqual(sandboxUnverifiedItems(session.record()), []);
+  await session.close();
+});
+
 test("macOS の本物の記録から、接続先が読めた接続だけを人に回す。ふつうの動きと同じ記録では回さない（#383）", () => {
   // srt 0.0.83 の macOS で、サンドボックスの中のコマンドごとに残った記録（2026-12-23）
   const noise = [

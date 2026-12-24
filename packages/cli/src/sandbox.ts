@@ -103,6 +103,8 @@ export type SandboxCommandRecord = {
   readonly rerecord?: true;
   /** 記録し直しで、経路がなくて届かなかった送信の数（Linux だけ。unrouted.ts）。0 なら省略。数を読めなければ null */
   readonly unrouted?: number | null;
+  /** 記録し直しで、macOS のログを読めているかを確かめられなかった（enforce。確かめられたら省略。docs/decisions.md「#407」） */
+  readonly unsettled?: true;
 };
 
 /** 使おうとした srt の版（docs/decisions.md「#382」） */
@@ -1017,6 +1019,8 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     /** 止めた操作（接続・書き込み・そのほかの順）。それぞれ DENIED_LIMIT 件まで */
     denied: readonly [Set<string>, Set<string>, Set<string>];
     rerecord?: boolean;
+    /** 終わった後に起こした印が届いた */
+    settled?: boolean;
     unrouted?: number | null;
   };
   const entries: Entry[] = [];
@@ -1112,6 +1116,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
   const settle = async (): Promise<void> => {
     if (platform !== "darwin" || mode !== "enforce" || closed) return;
     if (!entries.some((entry) => entry.status === "sandboxed")) return;
+    const waiting = [...entries];
     const limit = Date.now() + (options.settleLimitMs ?? SETTLE_LIMIT_MS);
     let arrived = false;
     const ids: string[] = [];
@@ -1152,6 +1157,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     }
     for (const id of ids) marks.delete(id);
     settled = arrived;
+    if (arrived) for (const entry of waiting) entry.settled = true;
   };
 
   // 効くかを確かめる（Ubuntu の AppArmor などで、道具がそろっていても起動できないことがある）
@@ -1375,6 +1381,13 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           ...(entry.unrouted === undefined || entry.unrouted === 0
             ? {}
             : { unrouted: entry.unrouted }),
+          ...(platform === "darwin" &&
+          mode === "enforce" &&
+          entry.rerecord === true &&
+          entry.status === "sandboxed" &&
+          entry.settled !== true
+            ? { unsettled: true as const }
+            : {}),
         })),
         observedHosts: [...state.observedHosts].sort(),
         unverified: [
@@ -1559,6 +1572,7 @@ export function sandboxOutsideItems(record: SandboxRecord | null | undefined): s
  * - Linux の enforce で、okloom を動かしたディレクトリが書き込みを許した場所の中にある
  * - 現在の動作の記録し直しの間に止めた接続（#383）。つながらないときの動きが正解として残り、同じように止まる
  *   検証ゲートの差分テストでは見つからない。経路のない送信は observe でも届かないので、observe でも数える
+ * - 記録し直しの間に止めた接続があったかを確かめられなかった（Linux はカーネルの数、macOS は OS のログ）
  */
 export function sandboxUnverifiedItems(record: SandboxRecord | null | undefined): string[] {
   if (record === null || record === undefined) return [];
@@ -1577,6 +1591,8 @@ function blockedRerecordItems(record: SandboxRecord): string[] {
   const unrouted = rerecords.reduce((sum, c) => sum + (c.unrouted ?? 0), 0);
   const why =
     "つながらないときの動きを、現在の動作の正解として記録したかもしれません。要る接続先なら設定の sandbox.allow に足してください";
+  const unknown = (cause: string): string =>
+    `現在の動作の記録し直しの間に止めた接続があったかを確かめられませんでした（${cause}）。つながらないときの動きを正解として記録していないか、記録の差分を確かめてください`;
   return [
     ...(hosts.length === 0
       ? []
@@ -1588,10 +1604,9 @@ function blockedRerecordItems(record: SandboxRecord): string[] {
       : [
           `現在の動作の記録し直しの間に、プロキシを使わない接続が外に届きませんでした（送信 ${unrouted} 件。接続先は分かりません）。${why}（プロキシの環境変数を見ない接続は、許しても届きません）`,
         ]),
-    ...(rerecords.some((c) => c.unrouted === null)
-      ? [
-          "現在の動作の記録し直しの間に止めた接続があったかを確かめられませんでした（カーネルの数を読めない）。つながらないときの動きを正解として記録していないか、記録の差分を確かめてください",
-        ]
+    ...(rerecords.some((c) => c.unrouted === null) ? [unknown("カーネルの数を読めない")] : []),
+    ...(rerecords.some((c) => c.unsettled === true)
+      ? [unknown("macOS のログを読めているかが分からない")]
       : []),
   ];
 }
