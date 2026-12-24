@@ -29,6 +29,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Budget } from "./budget.ts";
 import type { Output } from "./cli.ts";
+import { assertReadyToPush } from "./commit-view.ts";
 import {
   ConfigError,
   configPathInRepo,
@@ -113,7 +114,12 @@ import {
   readPermissions,
   untrustedIssueComment,
 } from "./trust.ts";
-import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import {
+  assertCloneSettled,
+  guardWorktree,
+  runGit,
+  WorktreeChangedError,
+} from "./worktree-guard.ts";
 import { removeWorktree } from "./worktree-removal.ts";
 
 export const POC_HELP = `使い方: okloom poc [オプション]
@@ -215,6 +221,7 @@ export async function pocEntry(
       error instanceof RunError ||
       error instanceof ForgeError ||
       error instanceof ConfigError ||
+      error instanceof WorktreeChangedError ||
       error instanceof LockError
     ) {
       output.stderr(`okloom poc: ${error.message}\n`);
@@ -236,10 +243,8 @@ function messageOf(error: unknown): string {
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (result.error !== undefined)
     throw new RunError(`git を起動できません: ${result.error.message}`);
@@ -275,14 +280,9 @@ export function readPocConfig(
   projectDir: string,
 ): OkloomConfig | null {
   const hasConfig =
-    spawnSync(
-      "git",
-      worktreeGit(["cat-file", "-e", `${baseCommit}:${configPathInRepo(projectDir)}`], repoDir),
-      {
-        cwd: repoDir,
-        windowsHide: true,
-      },
-    ).status === 0;
+    runGit(["cat-file", "-e", `${baseCommit}:${configPathInRepo(projectDir)}`], {
+      cwd: repoDir,
+    }).status === 0;
   return hasConfig
     ? readResolvedConfigAtRef({ repoDir, ref: baseCommit, projectDir }).config
     : null;
@@ -415,6 +415,7 @@ async function executePoc(
     output.stdout(`進める PoC の Issue はありません（ラベル: ${LABEL_POC}）\n`);
     return 0;
   }
+  assertCloneSettled(repoRoot);
   forge.ensureLabels();
   const shared: Shared = {
     env,
@@ -679,6 +680,7 @@ async function buildPrototype(
         `コミットのメッセージに push してはいけないものがあります（${unsafe.map((m) => `${m.id}: ${unsafeReasons([m]).join("・")}`).join("、")}）`,
       );
     }
+    assertReadyToPush(worktree, baseCommit, head);
     git(["push", "--quiet", "origin", `${head}:refs/heads/${branch}`], worktree);
     return branch;
   };

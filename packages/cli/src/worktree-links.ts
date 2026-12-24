@@ -6,11 +6,10 @@
  *   git に戻させる。git がリンクとして管理しているものも、git が元のリンクに戻す
  * - 残っている変更を捨ててはいけない所（自動マージの取り込み）は、assertNoLinkedDirs で確かめ、あれば git を動かさない
  */
-import { spawnSync } from "node:child_process";
 import { rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isLink } from "./real-path.ts";
-import { worktreeGit } from "./worktree-guard.ts";
+import { runGit } from "./worktree-guard.ts";
 
 /** リンクのために、worktree を書き換えずに止めた */
 export class WorktreeLinksError extends Error {
@@ -18,11 +17,9 @@ export class WorktreeLinksError extends Error {
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
     maxBuffer: 256 * 1024 * 1024,
-    windowsHide: true,
   });
   if (result.status !== 0) {
     throw new WorktreeLinksError(

@@ -18,7 +18,6 @@
  * 読み直す。手元で消えた実行の行も残る。
  */
 
-import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -48,6 +47,7 @@ import {
   unattendedGit,
   withoutUserinfo,
 } from "./unattended-git.ts";
+import { runGit } from "./worktree-guard.ts";
 
 /** 送り先に置く参照の名前空間 */
 export const RECORDS_NAMESPACE = "refs/okloom/records/";
@@ -751,12 +751,12 @@ export function readProjectSettings(
   if (!info.ok) throw new SendError(info.reason);
   const without = { repoRoot: info.top, projectDir: info.rootInRepo, settings: null };
   if (optional && gitConfig(info.top, "remote.origin.url", env) === null) return without;
-  const remote = originRemote(info.top, { repo: undefined, env, git: runGit });
+  const remote = originRemote(info.top, { repo: undefined, env, git: clientGit });
   const base = remote.resolveBase(baseBranch);
   if (!base.ok) throw new SendError(remote.baseHint(base.reason));
   const ref = remote.baseCommit(base.branch);
   const file = configPathInRepo(info.rootInRepo);
-  if (optional && runGit(["ls-tree", "--full-tree", ref, "--", file], info.top) === "") {
+  if (optional && clientGit(["ls-tree", "--full-tree", ref, "--", file], info.top) === "") {
     return without;
   }
   const { config } = readResolvedConfigAtRef({
@@ -767,8 +767,8 @@ export function readProjectSettings(
   return { repoRoot: info.top, projectDir: info.rootInRepo, settings: config.dashboard };
 }
 
-function runGit(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+function clientGit(args: readonly string[], cwd: string): string {
+  const result = runGit(args, { cwd });
   if (result.error !== undefined) {
     throw new UnattendedGitError(`git を起動できません: ${result.error.message}`);
   }

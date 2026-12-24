@@ -13,7 +13,6 @@
  * 実行記録は git の共通ディレクトリの下の `okloom/first-e2e/<実行 ID>/` に置き、`okloom metrics` などには数えない。
  */
 
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve } from "node:path";
@@ -23,6 +22,7 @@ import { Budget } from "./budget.ts";
 import { isCheckConfigFile } from "./check-configs.ts";
 import type { Output } from "./cli.ts";
 import { discoverCommands, type ProjectCommands } from "./command-discovery.ts";
+import { assertReadyToPush, commitIdOf } from "./commit-view.ts";
 import {
   CONFIG_FILE,
   MISSING_E2E_COMMAND,
@@ -96,7 +96,7 @@ import { repoViewOf } from "./stack-detect.ts";
 import { withoutStagingAliases } from "./staging.ts";
 import { chooseStrategy } from "./strategy.ts";
 import { discoverTestPaths } from "./test-paths.ts";
-import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { guardWorktree, runGit } from "./worktree-guard.ts";
 import { dropLinks } from "./worktree-links.ts";
 import { discardWorktree } from "./worktree-removal.ts";
 
@@ -116,10 +116,8 @@ export type FirstE2eOptions = {
 };
 
 function git(args: readonly string[], cwd: string): { ok: boolean; out: string; err: string } {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 64 * 1024 * 1024,
   });
   return {
@@ -857,7 +855,9 @@ async function build(input: {
     unverified.push(
       ...sandboxUnverified("作業役の起動から PR を作るまで", result.sandbox.record()),
     );
-    const pushed = git(["push", "--quiet", REMOTE, `HEAD:refs/heads/${branch}`], worktree);
+    const head = commitIdOf(worktree, "HEAD");
+    assertReadyToPush(worktree, base.commit, head);
+    const pushed = git(["push", "--quiet", REMOTE, `${head}:refs/heads/${branch}`], worktree);
     if (!pushed.ok) {
       const reason = `${REMOTE} に push できません: ${pushed.err}`;
       finish("failed", reason);
@@ -928,6 +928,7 @@ async function build(input: {
             declaration: read.value,
             config,
             repoTop: top,
+            baseCommit: base.commit,
             dir: `${worktree}-first-e2e`,
             projectPath: projectDir,
             changed: filesSince(worktree, base.commit).changed,

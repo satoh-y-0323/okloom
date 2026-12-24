@@ -28,6 +28,9 @@
  * 処理したとき、作業役が動かすテストはこれらを受け継ぎ、テストが起動した CLI と hook が作業役の中だと見なして
  * 振る舞いを変えるため（Issue #337）。テストが要る値は、起動する子のプロセスに自分で渡す。
  *
+ * Windows のプログラムの探し方を変える変数（NoDefaultCurrentDirectoryInExePath。Claude Code の中では付いている）と、それを
+ * Okloom が足した印も消す。動かす人の環境に付いているかどうかで、CLI が子に渡す環境が変わるため（Issue #438）。
+ *
  * git の裏の自動の整理（auto gc・auto maintenance）を、git の設定を環境変数（`GIT_CONFIG_COUNT` と
  * `GIT_CONFIG_KEY_<n>`・`GIT_CONFIG_VALUE_<n>`）で渡して止める（Issue #369）。テストは作って commit してすぐ手元の
  * パスから clone する。手元のパスからの clone はオブジェクトのファイルを写すので、commit の後に git が裏で動かした整理が
@@ -44,7 +47,13 @@ import { RUNNER_ENV_NAMES } from "../plugin/lib/config.ts";
 import { defaultProcessLogDir } from "./process-log-dir.ts";
 import "./test-timeout.ts";
 
+/** Windows のプログラムの探し方を変える変数と、それを Okloom が足した印（小文字） */
+const SEARCH_ENV_NAMES = ["nodefaultcurrentdirectoryinexepath", "okloom_search_path_only"];
+
 for (const name of RUNNER_ENV_NAMES) delete process.env[name];
+for (const name of Object.keys(process.env)) {
+  if (SEARCH_ENV_NAMES.includes(name.toLowerCase())) delete process.env[name];
+}
 
 if (process.env.OKLOOM_NPM_REGISTRY === undefined || process.env.OKLOOM_NPM_REGISTRY === "") {
   const dir = mkdtempSync(join(tmpdir(), "okloom-test-registry-"));

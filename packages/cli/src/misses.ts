@@ -10,7 +10,6 @@
  *   反証を試みさせる。耐えた案を `.okloom/rules.md` に足してコミットし、push して PR を作る（`okloom:needs-review`
  *   を付け、自動マージしない）。手元の作業ツリーとブランチは変えない。承認（マージ）するまで案は効かない
  */
-import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -54,6 +53,7 @@ import { listFiles, readTextFile } from "./rule-checks.ts";
 import { RULES_FILE } from "./rule-sorting.ts";
 import { stamp } from "./rules.ts";
 import { type Permission, TRUSTED_PERMISSIONS, userNameCheck } from "./trust.ts";
+import { runGit } from "./worktree-guard.ts";
 import { discardScratchWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
@@ -99,10 +99,8 @@ okloom misses --run  origin のベースのブランチから一時的な worktr
 type GitResult = { ok: boolean; out: string; err: string };
 
 function git(args: readonly string[], cwd: string): GitResult {
-  const result = spawnSync("git", ["-c", "core.quotepath=off", ...args], {
+  const result = runGit(["-c", "core.quotepath=off", ...args], {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 256 * 1024 * 1024,
   });
   return {

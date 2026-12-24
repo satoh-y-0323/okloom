@@ -1354,7 +1354,7 @@ test("設定を読めなくても、秘密らしいファイルは既定値で�
   );
 });
 
-test("接続先と認証に関わる git の設定の書き換えを、利用者全体とこの clone で止める（#349）", () => {
+test("git の設定の書き換えを、利用者全体とこの clone で止める（#349・#438）", () => {
   const main = slash(fixture.repo);
   const commands = [
     "git config okloom.dashboardRepository https://git.example.test/other.git",
@@ -1373,6 +1373,9 @@ test("接続先と認証に関わる git の設定の書き換えを、利用者
     "git config http.proxy http://127.0.0.1:1",
     "git config include.path ../x",
     "git config --edit",
+    "git config user.name okloom-test",
+    "git config core.autocrlf false",
+    "git config --worktree core.hooksPath x",
     "git remote set-url --push origin https://git.example.test/other.git",
     "git remote add other https://git.example.test/other.git",
     `cd /tmp && git -C ${main} config okloom.dashboardRepository x`,
@@ -1381,7 +1384,11 @@ test("接続先と認証に関わる git の設定の書き換えを、利用者
     `bash -c "git config okloom.dashboardRepository x"`,
   ];
   for (const command of commands) {
-    assert.match(denied(decide(fixture, "Bash", { command })) ?? "", /接続先と認証の設定/, command);
+    assert.match(
+      denied(decide(fixture, "Bash", { command })) ?? "",
+      /利用者の git の設定は変えられません/,
+      command,
+    );
   }
   assert.ok(
     denied(
@@ -1403,7 +1410,7 @@ test("git の設定のファイルへの直接の書き込みを止める（#349
   assert.ok(denied(decide(fixture, "Write", { file_path: join(fixture.home, ".gitconfig") })));
 });
 
-test("git の設定を読むだけのもの・関係のない設定・一時的なリポジトリの設定は止めない（#349）", () => {
+test("git の設定を読むだけのもの・コマンドだけに効かせる設定・一時的なリポジトリの設定は止めない（#349・#438）", () => {
   const other = tempDir("okloom-other-");
   git(other, "init", "-q");
   for (const command of [
@@ -1415,12 +1422,51 @@ test("git の設定を読むだけのもの・関係のない設定・一時的�
     "git config list",
     "git remote -v",
     "git remote get-url --push origin",
-    "git config user.name okloom-test",
-    "git config core.autocrlf false",
+    "git -c user.name=okloom-test -c core.autocrlf=false commit -m x",
     `git -C ${slash(other)} config url.https://git.example.test/.insteadOf https://github.com/`,
     `cd ${slash(other)} && git remote add origin https://git.example.test/a.git`,
     `cd "$(mktemp -d)" && git init -q && git config remote.origin.url x`,
     `git config --file ${slash(other)}/x.conf credential.helper store`,
+  ]) {
+    assert.equal(denied(decide(fixture, "Bash", { command })), undefined, command);
+  }
+});
+
+test("コミットの見え方を変える git の操作を止め、読むだけのものは止めない（#438）", () => {
+  const other = tempDir("okloom-other-");
+  git(other, "init", "-q");
+  for (const command of [
+    "git replace HEAD HEAD~1",
+    "git update-ref refs/replace/1111111111111111111111111111111111111111 HEAD",
+    "git update-index --assume a.txt",
+    "git update-index --skip a.txt",
+    "git sparse-checkout set app",
+    "git submodule init",
+    "git submodule update --init --recursive",
+    "git submodule add https://git.example.test/a.git lib",
+    "git lfs install --local",
+    "git replace --graft HEAD",
+    "git update-index --assume-unchanged a.txt",
+    "git update-index --skip-worktree a.txt",
+    `bash -c "git update-index --assume-unchanged a.txt"`,
+  ]) {
+    assert.ok(denied(decide(fixture, "Bash", { command })), command);
+  }
+  for (const command of [
+    "git replace -l",
+    "git update-ref -d refs/replace/1111111111111111111111111111111111111111",
+    "git update-ref refs/heads/okloom/x HEAD",
+    "git update-index --add a.txt",
+    "git update-index --split-index",
+    "git sparse-checkout list",
+    "git submodule status",
+    "git submodule update",
+    "git lfs ls-files",
+    "git replace",
+    "git update-index --refresh",
+    "git update-index --no-assume-unchanged a.txt",
+    "git update-index --no-skip-worktree a.txt",
+    `git -C ${slash(other)} replace HEAD HEAD~1`,
   ]) {
     assert.equal(denied(decide(fixture, "Bash", { command })), undefined, command);
   }

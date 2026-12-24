@@ -9,7 +9,6 @@
  * 報告は `.okloom/readiness.json`（版 2）に書き、後の段（#94 のプロジェクト層と設定の生成、`okloom ready` の準備完了の判定）が
  * `readReadinessFile` で読む。
  */
-import { spawnSync } from "node:child_process";
 import {
   type Dirent,
   existsSync,
@@ -65,7 +64,7 @@ import type { Observer, SandboxObservation } from "./sandbox-observe.ts";
 import type { Project } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
 import { discoverTestPaths, type TestPathReport } from "./test-paths.ts";
-import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { guardWorktree, runGit } from "./worktree-guard.ts";
 import { discardScratchWorktree } from "./worktree-removal.ts";
 
 /** ファイルの形の版。形を変えたら上げる（2：評価セットを判定する。M3 #95） */
@@ -501,10 +500,8 @@ function filesInPlace(projectAbs: string, place: string): string[] {
 
 /** git が追跡しているファイル（dir からの相対パス） */
 export function trackedFiles(dir: string): Set<string> {
-  const result = spawnSync("git", worktreeGit(["ls-files", "-z", "--", "."], dir), {
+  const result = runGit(["ls-files", "-z", "--", "."], {
     cwd: dir,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 256 * 1024 * 1024,
   });
   if (result.status !== 0) return new Set();
@@ -1125,10 +1122,8 @@ export type TempWorktree = {
 };
 
 function git(args: readonly string[], cwd: string): { ok: boolean; out: string; err: string } {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   return {
     ok: result.error === undefined && result.status === 0,

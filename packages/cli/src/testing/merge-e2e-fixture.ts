@@ -212,6 +212,8 @@ export function runArgs(
 ) {
   const scriptPath = join(f.dir, script);
   writeFileSync(scriptPath, JSON.stringify({ runs }));
+  // 同じ場所で続けて動かすときは、台本を始めから使う（偽の claude は、呼び出しの記録の行数で進む）
+  rmSync(`${scriptPath}.calls.jsonl`, { force: true });
   return {
     args: ["run", ...extraArgs],
     options: {
@@ -307,3 +309,14 @@ export function readGhState(path: string): FakeGhState {
     }
   }
 }
+
+/** 作業役の台本のコマンド。git(...) と common（git の共通ディレクトリ）を使える */
+export const gitScript = (code: string): string[] => [
+  process.execPath,
+  "-e",
+  `const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
+const common = git("rev-parse", "--path-format=absolute", "--git-common-dir");
+${code}`,
+];

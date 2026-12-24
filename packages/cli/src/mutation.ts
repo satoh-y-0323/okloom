@@ -20,7 +20,6 @@
  * （production-commands.ts と設定の production.deny）を当てる。動かした後は、道具が書いた出力（パックの outputs）を
  * 消し、worktree が動かす前と違えば HEAD に戻す（作業役のコミットは HEAD にあるので、戻して失うものはない）
  */
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
@@ -36,7 +35,7 @@ import {
   qualityToolsFor,
   type StackPack,
 } from "./stack-pack.ts";
-import { worktreeGit } from "./worktree-guard.ts";
+import { runGit } from "./worktree-guard.ts";
 import { dropLinks, removeCreatedPath } from "./worktree-links.ts";
 
 export const MUTATION_STATUSES = [
@@ -469,11 +468,9 @@ type GitOut =
   | { readonly ok: false; readonly error: string };
 
 function git(args: readonly string[], cwd: string): GitOut {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
     maxBuffer: 256 * 1024 * 1024,
-    windowsHide: true,
   });
   if (result.status !== 0) {
     return { ok: false, error: `git ${args.join(" ")}: ${result.stderr || result.error?.message}` };

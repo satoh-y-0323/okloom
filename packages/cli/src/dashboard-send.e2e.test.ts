@@ -3,7 +3,7 @@
  * 「#349」の 2a）。送り先は手元の bare リポジトリで、本物の GitHub・GitLab・claude には触れない。
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -97,10 +97,15 @@ test("okloom run の終わりに、承認した送り先へ要約の行だけを
     if (value.length >= 12) assert.ok(!text.includes(value), `${path} が行に出ている: ${value}`);
   }
 
-  // 作業役が hook をすり抜けて送り先を変えても、変わった先には送らない
+  // 作業役の間に clone の設定の送り先が変われば、人に回し、変わった先には送らない（#438）
   const second = next.run("--no-merge");
-  assert.equal(second.status, 0, second.detail);
-  assert.match(second.stderr, /まだ人が承認していません/, second.detail);
+  assert.equal(second.status, 1, second.detail);
+  assert.match(
+    second.stderr,
+    /git の設定が、作業役を起動する前から変わっていました（okloom\.dashboardrepository、url\.…\.pushinsteadof）/,
+    second.detail,
+  );
+  assert.match(second.stderr, /行を送れませんでした/, second.detail);
   assert.deepEqual(refs(evil.dir), []);
   assert.equal(git(["cat-file", "blob", `${ref}:runs.jsonl`], to.dir), text);
 
@@ -119,6 +124,9 @@ test("okloom run の終わりに、承認した送り先へ要約の行だけを
   const off = s.cli("dashboard", "send");
   assert.equal(off.status, 0, off.detail);
   assert.match(off.stdout, /off なので送りません/);
+
+  // 変わった設定の記録を人が消すまで、次の実行は始まらない。後のテストのために消す
+  rmSync(join(user, ".git", "okloom", "clone-changed.json"));
 });
 
 test("緊急停止の間は okloom run の終わりに送らず、再開した後の実行の終わりにまとめて送る", () => {

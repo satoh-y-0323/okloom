@@ -103,6 +103,16 @@ test("未コミットの変更があれば止め、ファイルを示す", async
   assert.match(output.reason, /1 回目/);
 });
 
+test("コミットと違う中身のファイルがあれば、index の印で git status に出なくても止める（#438）", async () => {
+  const { repo, base } = makeRepo();
+  git(repo, "update-index", "--assume-unchanged", "ok.txt");
+  writeFileSync(join(repo, "ok.txt"), "変えた\n");
+  assert.equal(git(repo, "status", "--porcelain"), "");
+  const output = await runStopHook(input(repo), { env: envOf(base) });
+  assert.ok("decision" in output);
+  assert.match(output.reason, / M ok\.txt/);
+});
+
 test("証拠の置き場所の中の管理外のファイルは、.gitignore になくても未コミットに数えない（M3 #105）", async () => {
   const { repo, base } = makeRepo("app");
   mkdirSync(join(repo, "app", "out", "shots"), { recursive: true });

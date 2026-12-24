@@ -26,10 +26,10 @@
  * モード（設定の modes.testQuality）による扱いは呼ぶ側（run.ts）が決める：enforce の failed は作業役にやり直させ、
  * enforce の unverified は合格しても人に回す（承認判定の test_quality_unverified）。observe はどちらも記録だけ。
  */
-import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { type JudgedRepo, openJudgedRepo } from "./commit-view.ts";
 import {
   isE2eTestPath,
   isTestPath,
@@ -68,7 +68,6 @@ import {
   summarizeTestLinks,
   type TestLinksResult,
 } from "./test-links.ts";
-import { worktreeGit } from "./worktree-guard.ts";
 
 /** 出力先に書く結果のファイル名 */
 export const TEST_QUALITY_RESULT_FILE = "test-quality.json";
@@ -406,17 +405,15 @@ type GitOut =
   | { readonly ok: true; readonly out: string }
   | { readonly ok: false; readonly error: string };
 
-function git(args: readonly string[], cwd: string): GitOut {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
-    cwd,
-    encoding: "utf8",
-    maxBuffer: 256 * 1024 * 1024,
-    windowsHide: true,
-  });
-  if (result.status !== 0) {
-    return { ok: false, error: `git ${args.join(" ")}: ${result.stderr || result.error?.message}` };
-  }
-  return { ok: true, out: result.stdout };
+/** 判定するコミットだけを写したリポジトリ（commit-view.ts）で git を動かす */
+function gitIn(repo: JudgedRepo): (args: readonly string[]) => GitOut {
+  return (args) => {
+    try {
+      return { ok: true, out: repo.git(args) };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  };
 }
 
 export type TestQualityOptions = {
@@ -458,6 +455,18 @@ export function complexityCommandFromEnv(env: NodeJS.ProcessEnv): readonly strin
 
 /** 作業役の差分にテストの品質の硬いルールを当てる。結果を出力先の test-quality.json にも書く */
 export async function runTestQuality(options: TestQualityOptions): Promise<TestQualityResult> {
+  const repo = openJudgedRepo(options.worktreeDir, options.baseRef, options.headCommit);
+  try {
+    return await measure(options, gitIn(repo));
+  } finally {
+    repo.close();
+  }
+}
+
+async function measure(
+  options: TestQualityOptions,
+  git: ReturnType<typeof gitIn>,
+): Promise<TestQualityResult> {
   const started = Date.now();
   const { worktreeDir, baseRef, headCommit, config, outDir } = options;
   const settings = config.testQuality;
@@ -561,19 +570,16 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
     violations: [],
   });
 
-  const nameStatus = git(
-    [
-      "diff",
-      "--name-status",
-      "--no-renames",
-      "-z",
-      baseRef,
-      headCommit,
-      "--",
-      project === "" ? "." : project,
-    ],
-    worktreeDir,
-  );
+  const nameStatus = git([
+    "diff",
+    "--name-status",
+    "--no-renames",
+    "-z",
+    baseRef,
+    headCommit,
+    "--",
+    project === "" ? "." : project,
+  ]);
   if (!nameStatus.ok) {
     return finish(
       { added: 0, removed: 0, files: [], unverified: [] },
@@ -587,7 +593,7 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
     changed.push({ status: (parts[i] as string)[0] as string, path: parts[i + 1] as string });
   }
   const show = (ref: string, path: string): string | null => {
-    const out = git(["show", `${ref}:${path}`], worktreeDir);
+    const out = git(["show", `${ref}:${path}`]);
     return out.ok ? out.out : null;
   };
 
@@ -681,10 +687,17 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
       );
     }
 
-    const addedDiff = git(
-      ["diff", "-U0", "--no-renames", "--no-color", baseRef, headCommit, "--", ...codeFiles],
-      worktreeDir,
-    );
+    const addedDiff = git([
+      "diff",
+      "--text",
+      "-U0",
+      "--no-renames",
+      "--no-color",
+      baseRef,
+      headCommit,
+      "--",
+      ...codeFiles,
+    ]);
     if (!addedDiff.ok) {
       return done(emptyComplexity("failed", addedDiff.error), addedDiff.error);
     }
@@ -768,10 +781,17 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
     .map((c) => c.path);
   // 作業役のテストのファイルの HEAD の中身と足した行（パラメータ化とテストの紐づけで使う）
   const readWorkerTests = (): { inputs: ParameterizeInput[] } | { error: string } => {
-    const diff = git(
-      ["diff", "-U0", "--no-renames", "--no-color", baseRef, headCommit, "--", ...workerTestFiles],
-      worktreeDir,
-    );
+    const diff = git([
+      "diff",
+      "--text",
+      "-U0",
+      "--no-renames",
+      "--no-color",
+      baseRef,
+      headCommit,
+      "--",
+      ...workerTestFiles,
+    ]);
     if (!diff.ok) return { error: diff.error };
     const added = parseAddedLines(diff.out);
     const inputs: ParameterizeInput[] = [];
@@ -824,10 +844,17 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
     .map((c) => c.path);
   let addedLines = new Map<string, Set<number>>();
   if (mutationFiles.length > 0) {
-    const diff = git(
-      ["diff", "-U0", "--no-renames", "--no-color", baseRef, headCommit, "--", ...mutationFiles],
-      worktreeDir,
-    );
+    const diff = git([
+      "diff",
+      "--text",
+      "-U0",
+      "--no-renames",
+      "--no-color",
+      baseRef,
+      headCommit,
+      "--",
+      ...mutationFiles,
+    ]);
     if (!diff.ok) {
       return finish(
         tests,

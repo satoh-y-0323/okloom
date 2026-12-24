@@ -12,7 +12,6 @@
  * 止まっているものとして扱う（安全側）。合図の中身（Issue の題名など）は記録と表示にだけ使い、LLM には渡さない。
  */
 
-import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
@@ -23,6 +22,7 @@ import { type Forge, ForgeError, LABEL_STOP } from "./forge.ts";
 import { openForge } from "./open-forge.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { TRUSTED_PERMISSIONS, userNameCheck } from "./trust.ts";
+import { gitCommonDir, runGit } from "./worktree-guard.ts";
 
 /** 止まっているときの `okloom run`・`okloom retry`・`okloom stop --status` の終了コード */
 export const STOP_EXIT_CODE = 3;
@@ -117,9 +117,9 @@ export type StopState = {
  * 読んでも同じ場所になる。records.ts を読み込むと型の循環になるので、ここで git に聞く
  */
 export function stopFileOf(cwd: string): string {
-  const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], cwd);
-  if (common === null) throw new Error(`git の共通ディレクトリがわかりません（${cwd}）`);
-  return join(common, "okloom", "STOP");
+  const common = gitCommonDir(cwd);
+  if (common.status !== 0) throw new Error(`git の共通ディレクトリがわかりません（${cwd}）`);
+  return join(common.stdout.trim(), "okloom", "STOP");
 }
 
 /** 手元の合図のファイルの中身 */
@@ -161,10 +161,8 @@ export function localStopper(cwd: string): string {
   } catch {
     // 読めなくても止める
   }
-  const result = spawnSync("git", ["config", "user.name"], {
+  const result = runGit(["config", "user.name"], {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   const gitName = result.status === 0 ? result.stdout.trim() : "";
   const parts = [
@@ -330,7 +328,7 @@ export function createStopGuard(file: string, forge: StopReader, output: Output)
 }
 
 function git(args: readonly string[], cwd: string): string | null {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = runGit(args, { cwd });
   return result.status === 0 ? result.stdout.trim() : null;
 }
 

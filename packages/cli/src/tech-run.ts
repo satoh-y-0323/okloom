@@ -18,7 +18,6 @@
  * に置く。
  */
 
-import { spawnSync } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
@@ -102,6 +101,7 @@ import {
   readPermissions,
   untrustedIssueComment,
 } from "./trust.ts";
+import { runGit } from "./worktree-guard.ts";
 import { removeWorktree } from "./worktree-removal.ts";
 
 /** 候補を出す claude に持たせるツール（Web の読み取りだけ。書き込み・コマンドは持たせない） */
@@ -220,7 +220,7 @@ function messageOf(error: unknown): string {
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = runGit(args, { cwd });
   if (result.error !== undefined)
     throw new RunError(`git を起動できません: ${result.error.message}`);
   if (result.status !== 0) {

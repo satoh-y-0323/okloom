@@ -17,7 +17,6 @@
  *   手元に写し、`--verify-evidence` は写しが変わっていないかを確かめる（evidence.ts。M6 #219）
  */
 
-import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -33,6 +32,7 @@ import { inspectRepository } from "./readiness.ts";
 import { newRunId } from "./run.ts";
 import { securityFixCommand } from "./security-fix.ts";
 import { securityForgeRefusal } from "./security-forge.ts";
+import { runGit } from "./worktree-guard.ts";
 
 /** GitHub のアドバイザリーの ID（GHSA-xxxx-xxxx-xxxx）。英小文字のうち使う文字は GitHub が決めている */
 export const GHSA_ID_PATTERN = /^GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}$/;
@@ -421,10 +421,8 @@ export function renderPlan(input: {
 
 /** セキュリティ事案の置き場所（`<git の共通ディレクトリ>/okloom/security/<GHSA ID>`）。hook の stateDirOf と同じ決め方 */
 export function securityDirOf(cwd: string, ghsaId: string): string {
-  const result = spawnSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+  const result = runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (result.error !== undefined) throw new Error(`git を起動できません: ${result.error.message}`);
   if (result.status !== 0) {

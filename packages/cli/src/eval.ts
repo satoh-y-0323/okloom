@@ -20,7 +20,7 @@
  *   組み合わせごとに点数・費用・時間・試行を並べる（docs/decisions.md「M5 #169」）
  */
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   copyFileSync,
   createWriteStream,
@@ -131,7 +131,14 @@ import {
   type InspectionTally,
   tallyInspections,
 } from "./trace-inspection.ts";
-import { checkedCwd, guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import {
+  checkedCwd,
+  endWatch,
+  guardWorktree,
+  runGit,
+  watchWorker,
+  withSetupTurn,
+} from "./worktree-guard.ts";
 import { dropLinks } from "./worktree-links.ts";
 import { removeWorktree } from "./worktree-removal.ts";
 
@@ -780,10 +787,8 @@ export function placeCheckFiles(
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (result.error !== undefined)
     throw new EvalCommandError(`git を起動できません: ${result.error.message}`);
@@ -1353,22 +1358,25 @@ async function runChecks(context: CheckContext): Promise<{
   const commands = indexed.filter(({ check }) => check.kind === "command");
   let setupProblem: string | null = null;
   if (commands.length > 0) {
-    for (const [i, command] of context.config.setup.entries()) {
-      const exit = await executeCommand(
-        command,
-        workDir,
-        env,
-        context.config.commandTimeoutSeconds * 1000,
-        join(checksDir, `setup-${i + 1}.log`),
-        systemFallbackEncoding(),
-        { sandbox: sandbox.wrapper("setup", workDir) },
-      );
-      if (exit.exitCode !== 0) {
-        setupProblem = `設定の setup（${command}）が${exit.timedOut ? commandTimeoutText(context.config.commandTimeoutSeconds) : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`}`;
-        for (const { index } of commands) noteDenials(index);
-        break;
+    const runSetup = async (): Promise<void> => {
+      for (const [i, command] of context.config.setup.entries()) {
+        const exit = await executeCommand(
+          command,
+          workDir,
+          env,
+          context.config.commandTimeoutSeconds * 1000,
+          join(checksDir, `setup-${i + 1}.log`),
+          systemFallbackEncoding(),
+          { sandbox: sandbox.wrapper("setup", workDir) },
+        );
+        if (exit.exitCode !== 0) {
+          setupProblem = `設定の setup（${command}）が${exit.timedOut ? commandTimeoutText(context.config.commandTimeoutSeconds) : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`}`;
+          for (const { index } of commands) noteDenials(index);
+          break;
+        }
       }
-    }
+    };
+    if (context.config.setup.length > 0) await withSetupTurn(workDir, "candidate", runSetup);
   }
   for (const { check, index } of commands) {
     if (check.kind !== "command") continue;
@@ -1767,6 +1775,8 @@ async function runCase(
   // 採点でも、調査キットの認証情報を setup・command・評価役に渡さない（#383）
   const gradingEnv = withoutCredentials(context.env, config.investigation);
   try {
+    // 採点も、作業役のコミットのコードを動かす
+    watchWorker(worktree, base);
     headCommit = git(["rev-parse", "HEAD"], worktree);
     writeFileSync(
       join(runDir, EVAL_DIFF_FILE),
@@ -1818,6 +1828,7 @@ async function runCase(
       log: null,
     }));
   }
+  endWatch(worktree);
   try {
     // 採点を始める前に止まったときの残り。ふつうは採点のサンドボックスが閉じるときに消えている
     removeTree(cacheRootOf(worktree));
@@ -1876,10 +1887,8 @@ async function runCase(
 
 /** git の出力をそのまま（trim せずに）返す */
 function gitRaw(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 256 * 1024 * 1024,
   });
   if (result.status !== 0) {

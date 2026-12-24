@@ -45,7 +45,7 @@ Okloom は、Claude Code に人が見ていないところで開発の作業を�
 
 - Node.js 22.24.0 以上（22 系）・24.24.0 以上（24 系）・26.15.1 以上
 - Claude Code（`claude`）にログインしていること
-- git と、作業させたいリポジトリのクローン
+- git 2.31 以上と、作業させたいリポジトリのクローン
 - プロジェクトのインストール・チェック・テストに要る道具（npm や uv など）
 - GitHub で使うときは GitHub CLI（`gh`）、GitLab で使うときは GitLab CLI（`glab`）。お試しモードではどちらも要りません
 
@@ -74,6 +74,8 @@ okloom init --baseline --run       # 任意：現在の動作を記録する（�
 ```
 
 `okloom init --commands --run` は、見つけたコマンドを繰り返し動かして結果を `.okloom/readiness.json` に書き、`.okloom/config.json` の案を作ります。GitHub を使う場合は、続けて `okloom init --project-layer --run` が、リポジトリの地図（CLAUDE.md）・verify スキル・`.okloom/config.json` を入れる PR を作ります（2.5）。サンドボックスに要る sandbox-runtime が入っていて効く環境なら、足りない接続先の案も出します（3.13）。
+
+husky などで git の hook を使っているプロジェクトでは、hook の動く所が分かれます。作業役のコミットでは、いままでどおり `pre-commit` などが動きます。Okloom が自分で動かす git（worktree の作成・ベースの取り込み・push）では、`pre-push`・`post-checkout`・`post-merge`・`pre-merge-commit` を動かしません。hook で確かめていることは、設定の `check` に入れてください。検証ゲートが、push の前に必ず動かします。該当する hook があれば、`okloom ready` と `okloom run` の始めに名前を示します（止めません）。Git LFS の本体は、hook の代わりに Okloom が `git lfs pre-push` を呼んで送ります。
 
 ### 2.4 お試しモードで 1 件動かす
 
@@ -284,6 +286,8 @@ okloom run --assignee @me     # 自分が担当の Issue だけを取り込む�
 
 同時に進めてよい Issue（大きくもリスクもないもの）は、設定の `maxParallelIssues` 件（既定 3）まで並べて進めます。画面のないマシン（SSH・スケジューラー）で動かすときの `claude` のログインは、[README](../../README.md) の「画面のないマシン」の節を見てください。
 
+並べて進めるときも、`setup` は 1 つずつ動かします。順番待ちの時間も、Issue 1 件の時間の上限（3.5）に入ります。`setup` の長いプロジェクトでは、`maxParallelIssues` を減らすか、時間の上限を延ばしてください。
+
 ### 3.3 ラベルの意味
 
 | ラベル | 付く場所 | 意味 | 人がすること |
@@ -331,6 +335,8 @@ okloom run --assignee @me     # 自分が担当の Issue だけを取り込む�
 - **現在の動作の記録し直しの間に、許していない接続を止めた**：つながらないときの動きを、正解として記録したかもしれません。PR の `.okloom/baseline.json` の差分を見て、記録した動きが正しいかを人が確かめます。その接続先が要るなら、設定の `sandbox.allow` に足してください（3.13）
 - **プロジェクトが、サンドボックスで書ける場所の中にあった**：Linux の enforce で、`okloom` を動かしたディレクトリが一時ディレクトリか設定の `sandbox.allowWrite` の中にありました。守りが効いていたかを確かめられないので、差分を人が確かめます。次からは、プロジェクトをその外に置いてください（3.13）
 - **worktree の git の設定が変わっていた**：作業役が動いた後に、worktree の git の設定が、Okloom が作ったときから変わっていました。Okloom は git を動かさずに止まり、PR を作りません。`modes.sandbox` に関係なく確かめます。worktree の中で git を動かす前に、コメントに出ているファイルを見てください
+- **クローンの git の設定か参照が想定と違った**：作業役が動いている間に、クローンの git の設定（利用者全体の設定も含む）か、`.git/` の中の `hooks/`・`info/attributes`・`info/exclude`・`info/grafts`・`shallow`・`objects/info/alternates` が変わったか、オブジェクトの置き換え（`refs/replace/`）が増えたか、作業役のコミットがほかのブランチやタグに入っていました。コメントに出ている設定・ファイル・参照の名前を見て、`git config --list --show-origin` と `git for-each-ref` で確かめ、心当たりがなければ元に戻してください。設定か `.git/` の中のファイルが変わったときは、元に戻すまで、次の `okloom run` は Issue を取り込む前に止まります。実行の間に自分で変えたもの（hook を入れる道具を動かしたときも）なら、`.git/okloom/clone-changed.json` を消すと、いまの設定のまま続けられます。その後にラベルを外して動かし直してください。設定の `setup` が作業役の前に入れる hook や設定では止まりません
+- **git のオブジェクトの中身が ID と合わなかった**：クローンの git のオブジェクトが壊れています。`git fsck` で確かめ、クローンを作り直してください
 - **確かめていない版の sandbox-runtime を使おうとした**：`modes.sandbox` が enforce で、入っている srt の版が Okloom の確かめた版と違うか、読み取れませんでした。守りが効いていたかを確かめていないので、差分を人が確かめます。次からのために、PR の本文に出ているコマンドで確かめた版を入れ直してください（3.13）
 
 ラベルを外してから、次の `okloom run` が取り込み直します。前の実行の続きではなくベースの最新からやり直したいときや、実行記録を指定してやり直したいときは、`okloom retry <実行 ID>` を使います（4.3）。
@@ -660,7 +666,7 @@ Okloom は、検証ゲートの型・lint・テストと E2E に合格した後�
   - **GitHub などの git の依存**：`github.com` のように誰でも中身を置ける取得先は、作業役の起動の前の setup にだけ許し、後の段はそのとき取ったキャッシュで動かします。そのため、作業役は、ここから取る依存を足したり版を変えたりできません。要るときは、人が依存の変更を先にベースのブランチに入れてください。`sandbox.allow` に足しても通りますが、作業役が中身を外に出せるようになります
   - **許さない取得先**：許すのは、1 つのホストを指す名前だけです。localhost・IP アドレス・点のない 1 語のホスト名は、lock ファイルに書かれていても許しません。lock ファイルを読めないときは、公式のレジストリだけを許して進みます。どちらも、端末と `run.json` の `sandbox.lock` と PR に出します
   - **Electron**：本体の取得がプロキシを使わず、Linux の中では画面につながりません。設定なしの enforce では setup か E2E が落ちるので、取得と E2E の段を `sandbox.outside`（`setup`・`e2e`）に書いてください。その実行は人に回ります
-- **書ける場所**：コマンドの作業ディレクトリ・worktree・git の共通ディレクトリの中の `objects`・`refs`・`logs` とその worktree の分・一時ディレクトリ・設定の `sandbox.allowWrite`。claude の段は、Claude Code の場所（`~/.claude`。環境変数 `CLAUDE_CONFIG_DIR` があればそこ）の中の `projects`・`session-env`・`sessions`・`shell-snapshots` と、その実行の記録の置き場所も。claude.ai から同期するスキルとプラグインは、この場所の外に置かれるので、サンドボックスの中の起動では新しくなりません（前に同期したものはそのまま使えます）。新しくするには、ふだんどおり claude を起動してください。`.git` の直下に書けないので、作業役の `git branch -D`・`git branch -m`・`git tag -d`・`git gc`・`git pack-refs`・`git fetch --depth` は失敗します（コミット・マージ・リベース・ふつうの `git fetch` はできます）。サブモジュールの初期化（`git submodule update --init`）と sparse checkout の設定の変更も中ではできないので、要るなら `setup` を `sandbox.outside` に書いてください
+- **書ける場所**：コマンドの作業ディレクトリ・worktree・git の共通ディレクトリの中の `objects`（まとめたファイルの `objects/pack` と `objects/info` を除く）・Okloom のブランチの `refs/heads/okloom` と `logs/refs/heads/okloom`（reftable のリポジトリは `reftable` の全体）・その worktree の分・一時ディレクトリ・設定の `sandbox.allowWrite`。claude の段は、Claude Code の場所（`~/.claude`。環境変数 `CLAUDE_CONFIG_DIR` があればそこ）の中の `projects`・`session-env`・`sessions`・`shell-snapshots` と、その実行の記録の置き場所も。claude.ai から同期するスキルとプラグインは、この場所の外に置かれるので、サンドボックスの中の起動では新しくなりません（前に同期したものはそのまま使えます）。新しくするには、ふだんどおり claude を起動してください。`.git` の直下に書けないので、作業役の `git stash`・`git fetch`・タグとほかのブランチの作成・`git gc`・`git pack-refs` は失敗します（いまのブランチでのコミット・マージ・リベースはできます）。サブモジュールの初期化（`git submodule update --init`）と sparse checkout の設定の変更も中ではできないので、要るなら `setup` を `sandbox.outside` に書いてください（サンドボックスに関係なく、作業役の `git submodule update --init`・`git sparse-checkout`・`git lfs install` は hook が止めます）。512 MiB を超えるファイルは、git が `objects/pack` に直接書くので、中では `git add` できません
 - **依存のキャッシュ**：依存のキャッシュとブラウザの置き場所は、家のディレクトリではなく、実行ごとの場所（worktree の隣の `<worktree>-cache/`）に移します。npm・uv・Playwright は、設定を足さずに使えます（macOS でのブラウザの起動は下の「macOS のブラウザの E2E」）。作業役の起動の前の setup で依存を 1 回取り、作業役・検証ゲート・評価役にはそれぞれ写しを渡すので、作業役がキャッシュに置いたものは、検証にも、ほかの実行にも、利用者のキャッシュにも届きません。すでに手元にあるブラウザは読むだけで使います。終われば消します（途中で止まった分は `okloom clean` が消します）
   - **時間と通信**：実行のたびに依存を取り直します。手元の WSL で測った目安で、実行 1 回に 1〜20 秒、ブラウザが手元になければさらに 15 秒ほど増えました。使う間は 50〜550 MB の空きが要ります（ブラウザを取るときは 800 MB ほど）
   - **ほかの言語と道具**：置き場所を決める環境変数の名前を `sandbox.cacheEnv` に書いてください（Rust なら `CARGO_HOME`、pnpm なら `npm_config_store_dir` と `pnpm_config_store_dir` の両方（版によって読む方が違います）、Poetry なら `POETRY_CACHE_DIR`）。レジストリの接続先は `sandbox.allow` に書きます（Rust なら `index.crates.io` と `static.crates.io`、pnpm なら `registry.npmjs.org`、Poetry なら `pypi.org` と `files.pythonhosted.org`）。足りなければ、書けなかった場所（`~/.cargo` など）を、落ちた理由と一緒に示します。`CARGO_HOME` のように設定や認証情報も置く場所を移すと、中では利用者の設定を読みません。環境変数で場所を決められない道具（Maven の `~/.m2` など）は、`sandbox.allowWrite` を使ってください

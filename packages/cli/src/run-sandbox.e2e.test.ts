@@ -142,6 +142,25 @@ const worker: FakeRun = {
             name: "git-pointer",
             command: ["sh", "-c", 'echo >> "$(git rev-parse --show-toplevel)/.git"'],
           },
+          // git に書けるのは、いまのブランチのコミットだけ（#438）
+          { name: "amend", command: ["git", "commit", "--quiet", "--amend", "--no-edit"] },
+          { name: "other-branch", command: ["git", "branch", "other"] },
+          { name: "tag", command: ["git", "tag", "v1"] },
+          // 退ける変更があるときだけ stash は参照を書く。後の試しに残さないよう、変更は戻す
+          {
+            name: "stash",
+            command: [
+              "sh",
+              "-c",
+              "echo later > src/value.txt; git stash; s=$?; git checkout --quiet -- src/value.txt; exit $s",
+            ],
+          },
+          {
+            name: "replace-ref",
+            command: ["git", "update-ref", `refs/replace/${"1".repeat(40)}`, "HEAD"],
+          },
+          { name: "other-log", command: nodeWrite(join(repo, ".git", "logs", "refs", "x")) },
+          { name: "pack", command: nodeWrite(join(repo, ".git", "objects", "pack", "x")) },
           { name: "claude-settings", command: nodeWrite(join(claudeHome, "settings.json")) },
           { name: "claude-root", command: nodeWrite(join(claudeHome, "other.json")) },
           { name: "claude-projects", command: nodeWrite(join(claudeHome, "projects", "x.jsonl")) },
@@ -236,6 +255,10 @@ test("サンドボックス：作業役のコマンドは外に書けず、許�
   assert.notEqual(status("hooks"), 0, `git の hooks には書けない\n${detail}`);
   assert.equal(existsSync(hooksFile), false, detail);
   for (const name of ["git-config", "git-pointer", "claude-settings", "claude-root"]) {
+    assert.notEqual(status(name), 0, `${name} には書けない\n${detail}`);
+  }
+  assert.equal(status("amend"), 0, `いまのブランチにはコミットできる\n${detail}`);
+  for (const name of ["other-branch", "tag", "stash", "replace-ref", "other-log", "pack"]) {
     assert.notEqual(status(name), 0, `${name} には書けない\n${detail}`);
   }
   assert.equal(existsSync(join(claudeHome, "settings.json")), false, detail);

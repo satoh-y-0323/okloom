@@ -13,7 +13,6 @@
  * - 記録した事例が次の採点で 1 回でも合えば「解けるようになった」に移す。また解けなければ「解けていない」に戻す
  * - 同じ採点を 2 回反映しても変わらない。記録より古い採点は、その事例には反映しない
  */
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
@@ -23,6 +22,7 @@ import { EVAL_DIR, EVAL_ISSUE_FILE } from "./eval-set.ts";
 import { causeLabel, type FailureItem } from "./failure-causes.ts";
 import { analyzeEval } from "./failures.ts";
 import { evalRunsDirOf, evalsDirOf, type LoadedRun, readRunRecords } from "./records.ts";
+import { runGit } from "./worktree-guard.ts";
 
 /** impossible.json の版。形を変えたら上げ、decisions.md に書く */
 export const IMPOSSIBLE_VERSION = 1;
@@ -647,7 +647,7 @@ export function formatImpossibleReport(report: ImpossibleReport): string {
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = runGit(args, { cwd });
   if (result.error !== undefined) {
     throw new ImpossibleError(`git を起動できません: ${result.error.message}`);
   }

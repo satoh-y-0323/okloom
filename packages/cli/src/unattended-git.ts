@@ -10,23 +10,12 @@
 import { spawn } from "node:child_process";
 import { basename } from "node:path";
 import { killTree } from "./claude.ts";
+import { gitInvocation } from "./git.ts";
 
 /** git 1 回の安全の上限（ミリ秒） */
 export const GIT_TIMEOUT_MS = 60_000;
 /** git が終わった後、出力の口が閉じるのを待つ上限（残った子孫が持っているとき） */
 const DRAIN_MS = 2_000;
-
-/** ほかのリポジトリを指す・設定を差し込む、git の環境変数。hook の中や git の子で動いたときに受け継がない */
-const REPOSITORY_ENV = [
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_INDEX_FILE",
-  "GIT_COMMON_DIR",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-  "GIT_NAMESPACE",
-  "GIT_PREFIX",
-];
 
 const SETTINGS = [
   "credential.interactive=false",
@@ -91,23 +80,23 @@ export function unattendedGit(
     SSH_ASKPASS: "",
     SSH_ASKPASS_REQUIRE: "never",
   };
-  for (const name of REPOSITORY_ENV) delete env[name];
 
   const execute = (args: readonly string[], input: string): Promise<GitResult> =>
     new Promise((resolve, reject) => {
       const shown = `git ${args[0] ?? ""}`;
-      const child = spawn(
-        "git",
+      // 引数と環境は、ほかの git と同じ形にする（git.ts）
+      const call = gitInvocation(
         ["--git-dir", gitDir, ...SETTINGS.flatMap((s) => ["-c", s]), ...args],
-        {
-          cwd: gitDir,
-          env,
-          windowsHide: true,
-          // killTree が子孫ごと止められるように、POSIX では別のプロセスグループにする。端末からも離れる
-          detached: process.platform !== "win32",
-          stdio: ["pipe", "pipe", "pipe"],
-        },
+        env,
       );
+      const child = spawn(call.file, call.args, {
+        cwd: gitDir,
+        env: call.env,
+        windowsHide: true,
+        // killTree が子孫ごと止められるように、POSIX では別のプロセスグループにする。端末からも離れる
+        detached: process.platform !== "win32",
+        stdio: ["pipe", "pipe", "pipe"],
+      });
       const out: Buffer[] = [];
       const err: Buffer[] = [];
       let timedOut = false;

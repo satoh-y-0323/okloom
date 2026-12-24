@@ -114,3 +114,50 @@ test("並列：同時に進めてよい 3 件を同時に進め、E2E は 1 つ�
     ["one", "keep", "three", "keep", "line-3", "keep", "four"].join("\n"),
   );
 });
+
+test("並列：作業役が動いている間に、ほかの Issue の実行がブランチ・push・fetch・マージで clone を変えても、人に回さない（#438）", async (t) => {
+  const f = fixture("clone-changes");
+  f.gh([issueOf(1), issueOf(3)]);
+  const slow = worker(4, "four");
+  // #1 のマージまで（ブランチの作成・コミット・push・fetch・ベースの前進）が、#3 の作業役の動いている間に終わる
+  const waitForMerge = `const { spawnSync } = require("node:child_process");
+const git = (...args) => {
+  const r = spawnSync("git", args, { encoding: "utf8" });
+  if (r.status !== 0) { console.error(r.stderr); process.exit(1); }
+  return r.stdout.trim();
+};
+const until = Date.now() + 600000;
+while (git("ls-remote", "origin", "refs/heads/main").startsWith(process.argv[1])) {
+  if (Date.now() > until) { console.error("merge: timed out"); process.exit(1); }
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+}
+git("fetch", "--quiet", "origin");
+git("branch", "okloom/other-run", "origin/main");
+git("push", "--quiet", "--set-upstream", "origin", "okloom/other-run");`;
+  const barrier = { dir: join(f.dir, "barrier"), count: 2 };
+  const [add = [], commit = [], wait = []] = worker(4, "four", barrier).commands ?? [];
+  const result = await f.run(
+    {
+      [keyOf(1)]: [worker(1, "one", barrier), evaluator],
+      [keyOf(3)]: [
+        {
+          ...slow,
+          commands: [add, commit, wait, [process.execPath, "-e", waitForMerge, f.baseCommit]],
+        },
+        evaluator,
+      ],
+    },
+    t.signal,
+  );
+  assert.equal(result.status, 0, result.detail);
+  for (const n of [1, 3]) {
+    const record = runOf(f, n);
+    assert.equal(record.attempts.length, 1, result.detail);
+    assert.equal(record.merge?.status, "merged", result.detail);
+  }
+  assert.equal(
+    git(["rev-parse", "--abbrev-ref", "okloom/other-run@{upstream}"], f.user),
+    "origin/okloom/other-run",
+    result.detail,
+  );
+});

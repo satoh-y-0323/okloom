@@ -8,6 +8,7 @@ import { dashboardSendCommand } from "./dashboard-send.ts";
 import { upperPageCommand } from "./dashboard-upper.ts";
 import { evalCommand } from "./eval.ts";
 import { failuresCommand } from "./failures.ts";
+import { installedGitProblem } from "./git-version.ts";
 import { impossibleCommand } from "./impossible.ts";
 import { incidentCasesEntry } from "./incident-cases.ts";
 import { initCommand } from "./init.ts";
@@ -225,5 +226,13 @@ export async function main(
   });
   if (check.message !== "") output.stderr(check.message);
   if (!check.proceed) return 1;
+  // 古い git では中身を確かめられないので、書き換える操作を止める（docs/decisions.md「#438」）
+  if (commandAccess(args) === "write") {
+    const problem = installedGitProblem();
+    if (problem !== null) {
+      output.stderr(`okloom: ${problem}\n`);
+      return 1;
+    }
+  }
   return run(args, nodeVersion, output);
 }

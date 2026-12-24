@@ -11,7 +11,6 @@
  *   （`okloom:needs-review` を付け、自動マージしない）。手元の作業ツリーとブランチは変えない
  * - `okloom rules check`：承認された自作のチェックを動かす（rule-checks.ts）
  */
-import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,7 +21,7 @@ import { formatterCommands } from "./baseline-format.ts";
 import { type ClaudeRun, runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { CONFIG_FILE, ConfigError, e2eTestsJudged, parseConfig } from "./config.ts";
-import { type Forge, LABEL_NEEDS_REVIEW } from "./forge.ts";
+import { LABEL_NEEDS_REVIEW } from "./forge.ts";
 import { openForge } from "./open-forge.ts";
 import { type Executor, inspectRepository, outcomeOf, shellExecutor } from "./readiness.ts";
 import {
@@ -49,6 +48,7 @@ import {
   renderRulesSkill,
   updateConfigText,
 } from "./rule-sorting.ts";
+import { runGit } from "./worktree-guard.ts";
 import { dropLinks, removeCreatedPath } from "./worktree-links.ts";
 import { discardScratchWorktree } from "./worktree-removal.ts";
 
@@ -98,10 +98,8 @@ okloom rules check  承認された自作のチェックを動かす（okloom ru
 `;
 
 function git(args: readonly string[], cwd: string): { ok: boolean; out: string; err: string } {
-  const result = spawnSync("git", ["-c", "core.quotepath=off", ...args], {
+  const result = runGit(["-c", "core.quotepath=off", ...args], {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   return {
     ok: result.error === undefined && result.status === 0,

@@ -2,7 +2,10 @@
 // 判定処理は ../lib/stop-hook.ts。
 
 import { readFileSync } from "node:fs";
+import { searchProgramsInPathOnly } from "../lib/git.ts";
 import { runStopHook } from "../lib/stop-hook.ts";
+
+searchProgramsInPathOnly();
 
 const text = readFileSync(0, "utf8");
 let input: unknown;

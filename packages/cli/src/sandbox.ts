@@ -105,8 +105,18 @@ const CLAUDE_WRITABLE = ["projects", "session-env", "sessions", "shell-snapshots
  */
 const PLUGIN_DATA_DIR = join("plugins", "data", "okloom-inline");
 
-/** git の共通ディレクトリの中で書き込みを許す場所。直下（設定・hook・まとめた参照）は読むだけにする */
-const GIT_WRITABLE = ["objects", "refs", "logs"] as const;
+/**
+ * git の共通ディレクトリの中で書き込みを許す場所。コミットに要る、オブジェクトと、Okloom のブランチ（`okloom/…`）とその記録
+ * だけ。直下（設定・hook・まとめた参照）と、ほかのブランチ・タグ・リモートの参照は読むだけにする（docs/decisions.md「#438」）
+ */
+const GIT_WRITABLE = ["objects", "refs/heads/okloom", "logs/refs/heads/okloom"] as const;
+/** 書ける objects の中で、読むだけにする場所。まとめたオブジェクトと、読み方を変えるファイル */
+const GIT_OBJECTS_PROTECTED = ["objects/pack", "objects/info"] as const;
+/**
+ * git は空になったディレクトリを消し（pack-refs など）、消えると中で書けなくなるので、残すために置く空のディレクトリ
+ * （git は . で始まる名前を参照と見なさず、fsck も何も言わない）
+ */
+const KEEP_DIR = ".okloom-keep";
 
 /** 終わったときに中の名前空間の数を控える段（検証のコマンド。手がかりを読む） */
 const COUNTED_STAGES: readonly SandboxStage[] = ["setup", "check", "e2e"];
@@ -543,13 +553,19 @@ function claudeHome(env: NodeJS.ProcessEnv): string {
 }
 
 /**
- * git の共通ディレクトリの中の、書き込みを許す場所。参照を reftable で持つリポジトリならその場所も。まだない場所は作る
- * （srt は、ない場所への許可を飛ばす）
+ * git の共通ディレクトリの中の、書き込みを許す場所。まだない場所は作る（srt は、ない場所への許可を飛ばす）。参照を reftable で
+ * 持つリポジトリでは、参照の場所は reftable/ だけで、refs/heads は git が置いた目印のファイルなので、触らない
  */
-function gitWritable(common: string): string[] {
-  const dirs = GIT_WRITABLE.map((name) => join(common, name));
-  for (const dir of dirs) mkdirSync(dir, { recursive: true });
+export function gitWritable(common: string): string[] {
   const reftable = join(common, "reftable");
+  const names = existsSync(reftable)
+    ? GIT_WRITABLE.filter((name) => !/^(?:refs|logs)\//.test(name))
+    : GIT_WRITABLE;
+  const dirs = names.map((name) => join(common, name));
+  for (const dir of [...dirs, ...GIT_OBJECTS_PROTECTED.map((name) => join(common, name))]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  for (const dir of dirs.slice(1)) mkdirSync(join(dir, KEEP_DIR), { recursive: true });
   return existsSync(reftable) ? [...dirs, reftable] : dirs;
 }
 
@@ -1044,6 +1060,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
   const denyWrite = [
     join(common, "hooks"),
     join(common, "config"),
+    ...GIT_OBJECTS_PROTECTED.map((name) => join(common, name)),
     ...packageDirs(),
     // 許した一時ディレクトリの中に worktree があっても、キャッシュの元は書かせない
     caches.base,

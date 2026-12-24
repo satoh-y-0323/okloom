@@ -1,0 +1,269 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
+import { deflateSync } from "node:zlib";
+import {
+  commitIdOf,
+  commitMessages,
+  judgedNameStatus,
+  judgedNumstat,
+  judgedPatch,
+  looksLikeText,
+  openJudgedRepo,
+  verifyCommits,
+} from "./commit-view.ts";
+import { GitObjectError } from "./git.ts";
+
+const dir = mkdtempSync(join(tmpdir(), "okloom-view-"));
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+function git(cwd: string, ...args: string[]): string {
+  const result = spawnSync(
+    "git",
+    ["-c", "user.name=okloom-test", "-c", "user.email=okloom-test@example.invalid", ...args],
+    { cwd, encoding: "utf8" },
+  );
+  assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+type Files = Readonly<Record<string, string | Buffer>>;
+let count = 0;
+/** before と after の 2 つのコミットのあるリポジトリ */
+function setup(
+  before: Files,
+  after: Files,
+  format = "sha1",
+): { repo: string; base: string; head: string } {
+  const repo = join(dir, String(++count));
+  mkdirSync(repo);
+  git(repo, "init", "--quiet", "--initial-branch=main", `--object-format=${format}`);
+  git(repo, "config", "core.autocrlf", "false");
+  const commit = (files: Files): string => {
+    for (const [path, data] of Object.entries(files)) {
+      mkdirSync(dirname(join(repo, path)), { recursive: true });
+      writeFileSync(join(repo, path), data);
+    }
+    git(repo, "add", "-A");
+    git(repo, "commit", "--quiet", "-m", "x");
+    return git(repo, "rev-parse", "HEAD");
+  };
+  return { repo, base: commit(before), head: commit(after) };
+}
+
+const noSha256 = (): string | false => {
+  const probe = spawnSync("git", ["init", "--quiet", "--bare", "--object-format=sha256", "p"], {
+    cwd: dir,
+  });
+  return probe.status === 0 ? false : "この git は SHA-256 に対応していない";
+};
+
+const numstat = (at: ReturnType<typeof setup>): string[] =>
+  judgedNumstat(at.repo, at.base, at.head).split("\0").filter(Boolean);
+/** ほとんどが文字にならないもの */
+const BINARY = Buffer.from(Array.from({ length: 3000 }, (_, i) => (i * 151 + 128) % 256));
+
+test("行の数は、head で足した属性に左右されず、ベースの属性には従う", () => {
+  assert.deepEqual(
+    numstat(setup({ "a.txt": "1\n" }, { ".gitattributes": "* -diff\n", "a.txt": "1\n2\n3\n" })),
+    ["1\t0\t.gitattributes", "2\t0\ta.txt"],
+  );
+  const generated = { ".gitattributes": "gen/** -diff\n", "gen/x.txt": "1\n" };
+  assert.deepEqual(numstat(setup(generated, { "gen/x.txt": "2\n", "a.txt": "1\n" })), [
+    "1\t0\ta.txt",
+    "-\t-\tgen/x.txt",
+  ]);
+});
+
+test("HEAD などの名前は、利用者のチェックアウトではなく、渡した worktree のものを使う", () => {
+  const at = setup({ "a.txt": "1\n" }, { "a.txt": "2\n" });
+  const worktree = join(at.repo, "..", "linked");
+  git(at.repo, "worktree", "add", "--quiet", "--detach", worktree, at.base);
+  writeFileSync(join(worktree, "b.txt"), "b\n");
+  git(worktree, "add", "-A");
+  git(worktree, "commit", "--quiet", "-m", "b");
+  const head = commitIdOf(worktree, "HEAD");
+  assert.equal(judgedNumstat(worktree, at.base, head), "1\t0\tb.txt\0");
+  assert.match(judgedPatch(worktree, at.base, head).patch, /\+b/);
+  for (const name of ["HEAD", "main", head.slice(0, 12), "--all"]) {
+    for (const judge of [verifyCommits, judgedNumstat, judgedPatch, judgedNameStatus]) {
+      assert.throws(() => judge(worktree, at.base, name), GitObjectError, name);
+    }
+  }
+});
+
+test("行の数は、利用者の設定の属性のファイルに左右されない", () => {
+  const at = setup({ "a.txt": "1\n" }, { "a.txt": "2\n" });
+  writeFileSync(join(at.repo, "..", "user-attributes"), "* -diff\n");
+  git(at.repo, "config", "core.attributesFile", join(at.repo, "..", "user-attributes"));
+  assert.deepEqual(numstat(at), ["1\t1\ta.txt"]);
+});
+
+test("NUL があっても、ほとんどが文字のファイルは、行を数えて差分を見せる。本物のバイナリは数えない", () => {
+  const at = setup(
+    { "a b.txt": "1\n", "image.bin": BINARY },
+    { "a b.txt": "1\n\0\n見える行\n", "image.bin": Buffer.concat([BINARY, BINARY]) },
+  );
+  assert.deepEqual(numstat(at), ["2\t0\ta b.txt", "-\t-\timage.bin"]);
+  const { patch, stat } = judgedPatch(at.repo, at.base, at.head);
+  assert.match(patch, /\+見える行/);
+  assert.match(patch, /Binary files a\/image\.bin and b\/image\.bin differ/);
+  assert.match(stat, /a b\.txt +\| +2 \+\+/);
+});
+
+test("文字かどうかを、読めない文字の割合で決める", () => {
+  assert.equal(looksLikeText(Buffer.from("const a = 1;\0\n")), true);
+  assert.equal(looksLikeText(Buffer.from("日本語の文\n")), true);
+  assert.equal(looksLikeText(BINARY), false);
+  assert.equal(looksLikeText(Buffer.alloc(100)), false);
+});
+
+test("文字として扱うファイルが多くても、名前に特別な文字があっても、1 回の git で差分を出す", () => {
+  const text = (n: number) => Buffer.from(`\ufeffline of text ${n}\n`, "utf16le");
+  const names = [
+    ...Array.from({ length: 600 }, (_, i) => `${"長い名前".repeat(8)}/${i}.txt`),
+    "a[1]b.txt",
+    "#x.txt",
+    "!y.txt",
+    " z .txt",
+    ...(process.platform === "win32" ? [] : ['q"\\*?.txt', "tab\there.txt"]),
+  ];
+  const at = setup({ "x.txt": "1\n" }, Object.fromEntries(names.map((name, i) => [name, text(i)])));
+  const lines = numstat(at);
+  assert.equal(lines.length, names.length);
+  assert.deepEqual(
+    lines.filter((line) => line.startsWith("-")),
+    [],
+  );
+});
+
+test("SHA-256 のリポジトリでも同じに見る", { skip: noSha256() }, () => {
+  const at = setup({ "a.txt": "1\n" }, { "a.txt": "1\n2\n" }, "sha256");
+  assert.equal(at.head.length, 64);
+  assert.deepEqual(numstat(at), ["1\t0\ta.txt"]);
+});
+
+test("差分を出す間に clone のオブジェクトが変わっても、確かめた中身で出す", () => {
+  const at = setup({ "a.txt": "1\n" }, { "a.txt": "1\n2\n", "b.txt": "b\n" });
+  const repo = openJudgedRepo(at.repo, at.base, at.head);
+  try {
+    rmSync(join(at.repo, ".git", "objects"), { recursive: true, force: true });
+    assert.equal(
+      repo.git(["diff", "--numstat", "-z", at.base, at.head]),
+      "1\t0\ta.txt\x001\t0\tb.txt\0",
+    );
+    assert.equal(repo.git(["show", `${at.head}:a.txt`]), "1\n2\n");
+  } finally {
+    repo.close();
+  }
+});
+
+test("差分の要約は、変わったパスと種類を挙げる", () => {
+  const at = setup({ "a.txt": "1\n" }, { "a.txt": "2\n", "b.txt": "b\n" });
+  assert.equal(judgedNameStatus(at.repo, at.base, at.head), "M\0a.txt\0A\0b.txt\0");
+});
+
+test("ディレクトリと変わったファイルの中身が、ID と合うことを確かめる", () => {
+  const files = { "app/a.txt": "1\n", "same/b.txt": "b\n" };
+  const ok = setup(files, { "app/a.txt": "2\n" });
+  verifyCommits(ok.repo, ok.base, ok.head);
+  for (const [name, type] of [
+    ["HEAD:app/a.txt", "blob"],
+    ["HEAD~1:app/a.txt", "blob"],
+    ["HEAD:app", "tree"],
+    ["HEAD:same", "tree"],
+  ] as const) {
+    const at = setup(files, { "app/a.txt": "2\n" });
+    const id = git(at.repo, "rev-parse", name);
+    const file = join(at.repo, ".git", "objects", id.slice(0, 2), id.slice(2));
+    rmSync(file, { force: true });
+    const data = type === "blob" ? "3\n" : "";
+    writeFileSync(file, deflateSync(`${type} ${data.length}\0${data}`));
+    assert.throws(() => verifyCommits(at.repo, at.base, at.head), GitObjectError, name);
+  }
+});
+
+test("コミットのメッセージは、中身を ID と照らし、履歴の抜けがないことも確かめて読む", () => {
+  const { repo, base } = setup({ "a.txt": "1\n" }, { "a.txt": "2\n" });
+  git(repo, "commit", "--quiet", "--allow-empty", "-m", "2 つ目\n\n本文");
+  git(repo, "commit", "--quiet", "--allow-empty", "-m", "3 つ目");
+  const head = commitIdOf(repo, "HEAD");
+  const middle = commitIdOf(repo, "HEAD~1");
+  const messages = commitMessages(repo, head, [base]);
+  assert.equal(messages.length, 3);
+  assert.deepEqual(messages.at(1), { id: middle, message: "2 つ目\n\n本文\n" });
+  assert.deepEqual(commitMessages(repo, head, [head]), []);
+  const file = join(repo, ".git", "objects", middle.slice(0, 2), middle.slice(2));
+  const [body = ""] = [git(repo, "cat-file", "commit", middle)];
+  for (const changed of [
+    body.replace("本文", "別の文"),
+    // 親をなくすと、それより前のコミットが一覧から抜ける
+    body.replace(/^parent .*\n/m, ""),
+    body.replace(/^parent .*$/m, `parent ${base}`),
+  ]) {
+    assert.notEqual(changed, body);
+    const data = Buffer.from(`${changed}\n`);
+    rmSync(file, { force: true });
+    writeFileSync(file, deflateSync(Buffer.concat([Buffer.from(`commit ${data.length}\0`), data])));
+    assert.throws(() => commitMessages(repo, head, [base]));
+  }
+});
+
+test("前に確かめたコミットも、もう一度確かめるときは、中身を読み直して ID と照らす", () => {
+  for (const name of ["HEAD:app/a.txt", "HEAD~1:app/a.txt", "HEAD:app", "HEAD:same"]) {
+    const at = setup({ "app/a.txt": "1\n", "same/b.txt": "b\n" }, { "app/a.txt": "2\n" });
+    const first = verifyCommits(at.repo, at.base, at.head);
+    assert.deepEqual(verifyCommits(at.repo, at.base, at.head), first);
+    const id = git(at.repo, "rev-parse", name);
+    const file = join(at.repo, ".git", "objects", id.slice(0, 2), id.slice(2));
+    const object = readFileSync(file);
+    const type = name.endsWith(".txt") ? "blob" : "tree";
+    rmSync(file, { force: true });
+    writeFileSync(file, deflateSync(`${type} 0\0`));
+    assert.throws(() => verifyCommits(at.repo, at.base, at.head), GitObjectError, name);
+    rmSync(file, { force: true });
+    assert.throws(() => verifyCommits(at.repo, at.base, at.head), GitObjectError, name);
+    writeFileSync(file, object);
+    assert.deepEqual(verifyCommits(at.repo, at.base, at.head), first);
+  }
+});
+
+test("中身が同じで、実行権か種類だけが変わったファイルも、差分に出す", () => {
+  const at = setup({ "run.sh": "a.txt", "link.txt": "a.txt" }, { "b.txt": "b\n" });
+  const id = git(at.repo, "rev-parse", "HEAD:link.txt");
+  git(at.repo, "update-index", "--chmod=+x", "run.sh");
+  git(at.repo, "update-index", "--cacheinfo", `120000,${id},link.txt`);
+  git(at.repo, "update-index", "--add", "--cacheinfo", `160000,${at.base},module`);
+  git(at.repo, "commit", "--quiet", "-m", "種類");
+  const head = git(at.repo, "rev-parse", "HEAD");
+  assert.equal(
+    judgedNameStatus(at.repo, at.base, head),
+    "A\0b.txt\0T\0link.txt\0A\0module\0M\0run.sh\0",
+  );
+  const { patch } = judgedPatch(at.repo, at.base, head);
+  assert.match(patch, /old mode 100644\nnew mode 100755/);
+  assert.match(patch, /new file mode 160000/);
+  assert.equal(judgedNumstat(at.repo, at.base, head).split("\0").length, 5);
+  // submodule からファイルへ
+  assert.match(judgedNameStatus(at.repo, head, at.base), /^D\0b\.txt\0T\0link\.txt\0D\0module/);
+});
+
+test("ベースと同じコミットと、中身の同じコミットは、差分なしとして見る", () => {
+  const at = setup({ "a.txt": "1\n" }, { "a.txt": "2\n" });
+  git(at.repo, "commit", "--quiet", "--allow-empty", "-m", "empty");
+  for (const head of [at.head, commitIdOf(at.repo, "HEAD")]) {
+    assert.equal(judgedNumstat(at.repo, at.head, head), "");
+    assert.equal(judgedNameStatus(at.repo, at.head, head), "");
+    assert.deepEqual(judgedPatch(at.repo, at.head, head), { patch: "", stat: "" });
+  }
+});
+
+test("変わっていないディレクトリの .gitattributes にも従う", () => {
+  const files = { "same/.gitattributes": "gen.txt -diff\n", "same/gen.txt": "1\n" };
+  const deep = { "x/y/.gitattributes": "*.txt -diff\n", "x/y/z/a.txt": "1\n" };
+  const at = setup({ ...files, ...deep }, { "same/gen.txt": "2\n", "x/y/z/a.txt": "2\n" });
+  assert.deepEqual(numstat(at), ["-\t-\tsame/gen.txt", "-\t-\tx/y/z/a.txt"]);
+});

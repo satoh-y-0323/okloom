@@ -27,7 +27,6 @@
  *    マージ後のベースブランチでも ①② を回す（merge.ts）。`--no-merge` なら PR を作るところで止める
  */
 
-import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
@@ -67,6 +66,7 @@ import { cleanRun } from "./clean.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
 import { readTokensNotice, readTokensOf, withheldTokensNote } from "./cloud-env.ts";
+import { assertReadyToPush, commitMessages, judgedNumstat } from "./commit-view.ts";
 import {
   type BaselineChange,
   CONFIG_FILE,
@@ -125,6 +125,7 @@ import {
   type SandboxProbe,
   STAGE_LABELS,
 } from "./gate.ts";
+import { GitObjectError } from "./git.ts";
 import { describeRunningHarness } from "./harness.ts";
 import {
   formatMissingField,
@@ -184,6 +185,7 @@ import {
 } from "./perf.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
+import { projectHooksNotice } from "./project-hooks.ts";
 import {
   CACHE_FAILURE_KIND,
   consecutiveEnvironmentFailures,
@@ -322,7 +324,19 @@ import {
   vulnerabilityRecordOf,
   vulnerabilitySections,
 } from "./vulnerability.ts";
-import { checkedCwd, guardWorktree, WorktreeChangedError, worktreeGit } from "./worktree-guard.ts";
+import {
+  assertCloneSettled,
+  assertRefsExpected,
+  beginSetup,
+  checkedCwd,
+  endWatch,
+  guardWorktree,
+  readCommitFile,
+  runGit,
+  WorktreeChangedError,
+  watchWorker,
+  withSetupTurn,
+} from "./worktree-guard.ts";
 import { removeWorktree } from "./worktree-removal.ts";
 
 /** 作業役のエージェント定義（プラグイン okloom の agents/worker.md） */
@@ -443,10 +457,8 @@ function reportSweep(
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (result.error !== undefined) {
     throw new RunError(`git を起動できません: ${result.error.message}`);
@@ -1031,15 +1043,15 @@ async function execute(
   cwd: string,
 ): Promise<number> {
   const ended: { rows?: RowSource } = {};
+  let repoRoot: string | null = null;
+  try {
+    repoRoot = git(["rev-parse", "--show-toplevel"], cwd);
+  } catch {
+    // git のリポジトリでなければ、書く先がない。本体が理由を示して止まる
+  }
   try {
     return await executeRun(options, output, env, cwd, ended);
   } finally {
-    let repoRoot: string | null = null;
-    try {
-      repoRoot = git(["rev-parse", "--show-toplevel"], cwd);
-    } catch {
-      // git のリポジトリでなければ、書く先がない
-    }
     if (repoRoot !== null) {
       syncAuditAfterRun({ repoRoot, env, repo: options.repo, output, local: options.local });
       // 組織のダッシュボードの行を送る（decisions.md「#349」）。始めに読んだベースのコミットの設定を使う
@@ -1109,6 +1121,8 @@ async function executeRun(
   }
   const enforceNotice = runEnforceNotice(repoRoot, projectDir, config);
   if (enforceNotice !== null) output.stderr(`okloom run: 警告: ${enforceNotice}\n`);
+  const hooksNotice = projectHooksNotice(repoRoot);
+  if (hooksNotice !== null) output.stderr(`okloom run: 注意: ${hooksNotice}\n`);
   // スタックの版ごとの注意点（確定した .okloom/stack.json に合うスタックパック。decisions.md M3 #93）
   const stackNotes = stackNotesAtRef({
     repoDir: repoRoot,
@@ -1116,6 +1130,13 @@ async function executeRun(
     projectDir,
     now: new Date(),
   });
+
+  // 前の実行の作業役が動いている間に変わった clone の設定が残っていれば、Issue を取り込まずに終わる（decisions.md「#438」）
+  try {
+    assertCloneSettled(repoRoot);
+  } catch (error) {
+    throw new RunError(error instanceof Error ? error.message : String(error));
+  }
 
   const forge = options.local
     ? openForge({
@@ -1341,7 +1362,9 @@ function isRunnerError(error: unknown): error is Error {
     error instanceof RunError ||
     error instanceof ForgeError ||
     error instanceof ConfigError ||
-    error instanceof LockError
+    error instanceof LockError ||
+    error instanceof WorktreeChangedError ||
+    error instanceof GitObjectError
   );
 }
 
@@ -1727,6 +1750,8 @@ export const SETUP_LOG_DIR = "setup";
  */
 export async function runSetupBeforeWorker(options: {
   readonly commands: readonly string[];
+  /** 動かす worktree（中身はベースのコミット） */
+  readonly worktree: string;
   readonly workDir: string;
   readonly runDir: string;
   readonly env: NodeJS.ProcessEnv;
@@ -1737,8 +1762,14 @@ export async function runSetupBeforeWorker(options: {
   /** 落ちたときに、サンドボックスが止めたものと直し方を添える（sandbox.ts の failureNote） */
   readonly explain?: (logPath: string) => Promise<SandboxFailureNote | null>;
 }): Promise<EnvironmentFailureRecord | null> {
+  if (options.commands.length === 0) return null;
+  return withSetupTurn(options.worktree, "base", () => runSetupCommands(options));
+}
+
+async function runSetupCommands(
+  options: Parameters<typeof runSetupBeforeWorker>[0],
+): Promise<EnvironmentFailureRecord | null> {
   const { commands, workDir, runDir, env, output, timeoutMs } = options;
-  if (commands.length === 0) return null;
   mkdirSync(join(runDir, SETUP_LOG_DIR), { recursive: true });
   const encoding = systemFallbackEncoding();
   for (const [index, command] of commands.entries()) {
@@ -1979,10 +2010,13 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
   // 作業役・評価役・検証ゲートのコマンドを包むサンドボックス（docs/decisions.md「#348」）。効かなければ理由を記録して外で動かす
   const sandbox = await openLoopSandbox(context);
   try {
+    beginSetup(context.worktree);
     return await runAttempts(context, cleanups, sandbox);
   } catch (error) {
     // 作業役の動いた worktree の設定が変わっていたら、git を動かさずに人に回す
-    if (error instanceof WorktreeChangedError) return context.outlet.handOff(error.message);
+    if (error instanceof WorktreeChangedError || error instanceof GitObjectError) {
+      return context.outlet.handOff(error.message);
+    }
     // 前の段が残したキャッシュを使って検証しないよう、環境の失敗として止める（docs/decisions.md「#420」）
     if (!(error instanceof CacheUnusableError)) throw error;
     context.output.stderr(`okloom: ${error.message}\n`);
@@ -2001,6 +2035,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     for (const cleanup of cleanups) cleanup();
     await sandbox.close();
     if (sandbox.status !== "off") context.log.update({ sandbox: sandbox.record() });
+    endWatch(context.worktree);
   }
 }
 
@@ -2010,16 +2045,9 @@ function readFileAtCommit(
   commit: string,
   path: string,
 ): string | null | undefined {
-  if (git(["ls-tree", "--name-only", "--full-tree", commit, "--", path], worktree) === "") {
-    return undefined;
-  }
-  const shown = spawnSync("git", worktreeGit(["show", `${commit}:${path}`], worktree), {
-    cwd: worktree,
-    encoding: "utf8",
-    windowsHide: true,
-    maxBuffer: LOCK_MAX_BYTES,
-  });
-  return shown.status === 0 ? shown.stdout : null;
+  const text = readCommitFile(worktree, commit, path);
+  if (text === null) return undefined;
+  return text.length > LOCK_MAX_BYTES ? null : text;
 }
 
 /** 読む lock ファイルの大きさの上限。超えれば、読めなかったものとして扱う */
@@ -2219,6 +2247,7 @@ async function runAttempts(
     };
     perfBase = runSetupBeforeWorker({
       commands: config.setup,
+      worktree: baseWorktree,
       workDir: base.workDir,
       runDir: join(runDir, PERF_BASE_DIR),
       env,
@@ -2251,6 +2280,7 @@ async function runAttempts(
   const setupFailure = await runSetupBeforeWorker({
     // 新規アプリの骨組み（decisions.md「#346」）は、ベースにまだ入れる依存がない。setup はゲートが骨組みに動かす
     commands: scaffold === null ? config.setup : [],
+    worktree,
     workDir,
     runDir,
     env,
@@ -2297,6 +2327,8 @@ async function runAttempts(
   if (baseCheck.record.status === "failed") {
     output.stdout("modes.check が observe なので、ベースで check が落ちても作業役を起動します\n");
   }
+  // ここまでに動いたのはベースのコードだけ。setup が変えた設定も含めて控え、この後の違いを認めない
+  watchWorker(worktree, baseCommit);
   for (let attempt = 1; ; attempt++) {
     const stopBeforeWorker = stopIfSignaled("worker");
     if (stopBeforeWorker !== undefined) return stopBeforeWorker;
@@ -2546,6 +2578,9 @@ async function runAttempts(
       blocked(null, null, "費用か時間の上限に達したので、検証ゲートを動かしませんでした。"),
     );
     if (beforeGate !== undefined) return beforeGate;
+
+    // 利用者の clone の参照が、作業役の後に想定と違えば人に回す（docs/decisions.md「#438」）
+    assertRefsExpected(worktree);
 
     // コミットのメッセージはそのまま push されるので、置いてはいけないものがあれば作業役に直させる（decisions.md「#440」）
     const { messages, resetTo } = unsafeCommitMessagesAt({
@@ -3256,13 +3291,10 @@ export function unsafeCommitMessagesAt(input: {
   const origin = git(["config", "--default", "", "--get", "remote.origin.url"], worktree);
   const repository = parseRemoteUrl(origin)?.path ?? null;
   const unsafeWithout = (known: readonly string[]): UnsafeCommitMessage[] => {
-    const commits = git(
-      ["log", "--reverse", "--format=%h%x00%B%x1e", head, "--not", ...known],
-      worktree,
-    )
-      .split("\x1e")
-      .map((entry) => entry.trim().split("\0"))
-      .flatMap(([id, message]) => (id && message !== undefined ? [{ id, message }] : []));
+    const commits = commitMessages(worktree, head, known).map(({ id, message }) => ({
+      id: id.slice(0, 12),
+      message,
+    }));
     return unsafeCommitMessages(commits, { cwd: worktree, env, issue, repository });
   };
   const messages = unsafeWithout([base.commit]);
@@ -3471,12 +3503,8 @@ export function judgePassed(input: {
   const { worktree } = summary;
   const range = `${summary.base.commit}..${input.headCommit}`;
   const commits = git(["log", "--reverse", "--format=%H %s", range], worktree);
-  const changes = parseNumstat(
-    git(
-      ["diff", "--numstat", "-z", "--no-renames", summary.base.commit, input.headCommit],
-      worktree,
-    ),
-  );
+  // 検証の後に、同じ clone で動くほかの作業役がオブジェクトを変えていないことも、judgedNumstat が確かめる（#438）
+  const changes = parseNumstat(judgedNumstat(worktree, summary.base.commit, input.headCommit));
   const { gate } = input;
   const e2e = {
     passedCommands: gate.commands.filter((run) => run.stage === "e2e" && run.exitCode === 0).length,
@@ -3638,6 +3666,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     return context.stopRun(beforePullRequest);
   }
 
+  assertReadyToPush(worktree, summary.base.commit, headCommit);
   let pushed = false;
   let pullRequest: string;
   try {

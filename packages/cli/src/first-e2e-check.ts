@@ -10,7 +10,6 @@
  * アプリが起動しなくなる壊し方は「落ちた」に数えない。壊しても通ったままなら、別の案をもう 1 巡だけ試す。確かめられなかった
  * ことは「未確認」として返し、合格とは書かない。
  */
-import { spawnSync } from "node:child_process";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isCheckConfigFile } from "./check-configs.ts";
@@ -35,7 +34,7 @@ import { type Executor, outcomeOf, verdictLabel } from "./readiness.ts";
 import { isPlainFileInside, staysInside } from "./real-path.ts";
 import type { FirstE2eCheckInput } from "./run.ts";
 import type { SandboxStage } from "./sandbox.ts";
-import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { guardWorktree, needsBaseSetup, runGit, withSetupTurn } from "./worktree-guard.ts";
 import { dropLinks } from "./worktree-links.ts";
 import { discardWorktree } from "./worktree-removal.ts";
 
@@ -198,10 +197,8 @@ ${JSON.stringify(data, null, 2)}
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 64 * 1024 * 1024,
   });
   if (result.error !== undefined || result.status !== 0)
@@ -224,6 +221,7 @@ export async function checkFirstE2e(
     readonly declaration: FirstE2eDeclaration;
     readonly config: OkloomConfig;
     readonly repoTop: string;
+    readonly baseCommit: string;
     readonly dir: string;
     readonly projectPath: string;
     readonly changed: readonly string[];
@@ -281,13 +279,20 @@ export async function checkFirstE2e(
       unverified.push(`${LEFTOVER_UNVERIFIED}（${swept.warning}）`);
     return swept.processes.length;
   };
-  const all = async (stage: SandboxStage, commands: readonly string[]): Promise<string | null> => {
-    for (const command of commands) {
-      const attempt = await executorOf(stage)(command, workDir, input.timeoutMs());
-      if (outcomeOf(attempt) !== "pass")
-        return `\`${command}\`（${verdictLabel(outcomeOf(attempt))}）\n${attempt.outputTail}`;
-    }
-    return null;
+  const all = async (
+    stage: SandboxStage,
+    commands: readonly string[],
+    code: "base" | "candidate" = "candidate",
+  ): Promise<string | null> => {
+    const run = async (): Promise<string | null> => {
+      for (const command of commands) {
+        const attempt = await executorOf(stage)(command, workDir, input.timeoutMs());
+        if (outcomeOf(attempt) !== "pass")
+          return `\`${command}\`（${verdictLabel(outcomeOf(attempt))}）\n${attempt.outputTail}`;
+      }
+      return null;
+    };
+    return stage === "setup" ? withSetupTurn(dir, code, run) : run();
   };
   const e2e = async (): Promise<E2eRun & { readonly left: number }> => {
     // Windows はほかのプロセスの作業ディレクトリを読めないので、作業役の claude と同じく、ジョブに入れて見つける
@@ -332,6 +337,16 @@ export async function checkFirstE2e(
   };
   try {
     if (!staysInside(dir, workDir)) return done([linkProblem(input.projectPath)]);
+    if (config.setup.length > 0 && needsBaseSetup(dir)) {
+      // hook に worktree のパスを書く道具のため、ベースのコードの setup をここで動かしてから、取り出し直す
+      git(["checkout", "--quiet", "--detach", input.baseCommit], dir);
+      const failed = await all("setup", config.setup, "base");
+      await sweep();
+      dropLinks(dir);
+      git(["checkout", "--quiet", "--force", "--detach", input.headCommit], dir);
+      git(["clean", "-ffdxq"], dir);
+      if (failed !== null) return done([`ベースのコミットの準備が通りません: ${failed}`]);
+    }
     // 1. アプリ本体を変えたときだけ、E2E のディレクトリを除いて、いまある check を動かす
     if (appFilesOf(input).length > 0 && config.check.commands.length > 0) {
       say("  アプリ本体の変更だけの状態で、いまある check を動かします\n");

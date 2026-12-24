@@ -20,7 +20,7 @@
 // 実行の置き場所だけを読ませる。
 // 評価役（環境変数 OKLOOM_EVALUATOR_RUN_ID）には、この判定だけをする。
 // 接続先と認証に関わる git の設定（okloom.*・url.*・credential.*・リモートの URL など）の、利用者全体とこの clone への
-// 書き換えも止める（connectionSettingWrites。#349）。
+// 書き換えも止める（repositoryChanges。#349・#438）。
 // 止めたときは記録（hook-common.ts の stateDirOf の下の pre-tool-use-hook.jsonl）に残す。止める回数に上限は設けない。
 // 設定の modes.preToolUseHook（decisions.md「M2 #59」）が off なら何もしない。observe なら判定するが止めず、
 // 止めていたはずのものを記録に残す（decision "observe"）。設定を読めないときは、モードに関係なく、
@@ -610,43 +610,92 @@ export function blockedCommands(commands: readonly CommandUse[]): BlockedCommand
 }
 
 /**
- * 接続先と認証に関わる git の設定。Okloom の送り先（okloom.*）・URL の書き換え（url.*）・資格情報の補助・通信の相手や
- * 経路を変えるもの・hook の場所・ほかの設定ファイルの取り込み（#349）
+ * 作業役が、利用者の git の設定と、git の見せる中身を変えるコマンド（#349・#438）。clone の設定と置き換えの参照は worktree
+ * どうしで共有なので、後の Okloom の実行と利用者の git まで変わる。対象は、利用者全体の設定と、この clone だけ。テストが
+ * 一時的なディレクトリに作ったリポジトリでは止めない。読むだけのものも止めない
  */
-const CONNECTION_SETTINGS =
-  /^(?:okloom|url|credential|http|https|include|includeif)(?:\.|$)|^remote(?:$|\.(?:[^.]*$|.*\.(?:url|pushurl|proxy|vcs|receivepack|uploadpack)$))|^core(?:$|\.(?:sshcommand|gitproxy|askpass|hookspath)$)/i;
-
-/**
- * 作業役が、利用者の git の接続先と認証の設定を書き換えるコマンド（#349）。clone の設定は worktree どうしで共有なので、
- * 後の Okloom の実行と利用者の git まで変わる。対象は、利用者全体の設定と、この clone の設定だけ。テストが一時的な
- * ディレクトリに作ったリポジトリの設定は止めない。値を読むだけのものも止めない
- */
-function connectionSettingWrites(
+function repositoryChanges(
   commands: readonly CommandUse[],
   repoRoot: string,
   options: AnalyzeOptions,
 ): BlockedCommand[] {
   const blocked: BlockedCommand[] = [];
+  const push = (command: string, rule: string): void => {
+    if (!blocked.some((b) => b.command === command)) blocked.push({ command, rule });
+  };
   for (const use of commands) {
     if (use.name !== "git") continue;
+    const at = gitSubcommandIndex(use.args);
+    const sub = use.args[at];
+    const rest = use.args.slice(at + 1);
+    // git は、ほかと区別の付くところまで短くした名前も受け取る（--assume など）
+    const hides = rest.find((arg) => /^--(?:as|sk|fsmonitor-v)[a-z-]*$/.test(arg));
+    if (sub === "update-index" && hides !== undefined) {
+      if (!sameRepository(use, repoRoot, options)) continue;
+      push(
+        `git update-index ${hides}`,
+        "git に変更を見せない印は付けられません。検証するのはコミットした中身なので、必要な変更はコミットし、不要なものは元に戻してください",
+      );
+      continue;
+    }
+    const replaces =
+      sub === "update-ref" && rest.some((arg) => arg.toLowerCase().startsWith("refs/replace/"));
+    if (sub === "replace" || replaces) {
+      const reads =
+        rest.length === 0 || rest.some((arg) => /^(?:-l|--list|-d|--delete)$/.test(arg));
+      if (reads || !sameRepository(use, repoRoot, options)) continue;
+      push(
+        `git ${sub}${replaces ? " refs/replace/" : ""}`,
+        "オブジェクトの置き換えは使えません。clone の中身の見え方が、ほかの実行と利用者の git でも変わります。直すなら新しいコミットを作ってください",
+      );
+      continue;
+    }
+    const setup = cloneSetupOf(sub, rest);
+    if (setup !== null) {
+      if (!sameRepository(use, repoRoot, options)) continue;
+      push(setup.command, setup.rule);
+      continue;
+    }
     const write = gitConfigWriteOf(use.args);
     // --file のファイルは、書き込み先のパスとして判定する
     if (write === null || typeof write.scope === "object") continue;
-    // 名前に展開できない部分があれば、当たりうるものとして扱う
-    const hit =
-      write.names === null
-        ? "（エディター）"
-        : write.names.find((name) => name.includes(ANY) || CONNECTION_SETTINGS.test(name));
-    if (hit === undefined) continue;
     if (write.scope === "repository" && !sameRepository(use, repoRoot, options)) continue;
-    const command = `git ${use.args[gitSubcommandIndex(use.args)]} ${hit.replaceAll(ANY, "…")}`;
-    if (blocked.some((b) => b.command === command)) continue;
-    blocked.push({
-      command,
-      rule: "利用者の git の接続先と認証の設定（okloom.*・url.*・credential.*・リモートの URL など）は変えられません。clone の設定は、ほかの実行と利用者の git にも効きます。テストで要るなら、一時的なディレクトリに作ったリポジトリの設定を変えてください（場所は変数でなく、そのままのパスか mktemp で書く）",
-    });
+    const name = write.names === null ? "（エディター）" : (write.names[0] ?? "");
+    push(
+      `git ${sub} ${name.replaceAll(ANY, "…")}`,
+      "利用者の git の設定は変えられません。clone の設定は、ほかの実行と利用者の git にも効きます。そのコマンドだけに効かせるなら git -c <名前>=<値> を使い（名前とメールがなくてコミットできないなら git -c user.name=okloom -c user.email=okloom@localhost commit …）、テストで要るなら、一時的なディレクトリに作ったリポジトリの設定を変えてください（場所は変数でなく、そのままのパスか mktemp で書く）",
+    );
   }
   return blocked;
+}
+
+/** clone の設定か hook を書き換える、git config のほかの git のコマンド */
+function cloneSetupOf(
+  sub: string | undefined,
+  rest: readonly string[],
+): { readonly command: string; readonly rule: string } | null {
+  const action = rest.find((arg) => !arg.startsWith("-")) ?? "";
+  const shared = "clone の設定か hook を書き換えるので、ほかの実行と利用者の git にも効きます";
+  if (sub === "sparse-checkout" && /^(?:init|set|add|reapply|disable)$/.test(action)) {
+    return {
+      command: `git sparse-checkout ${action}`,
+      rule: "作業ツリーに取り出すファイルの決まりは変えられません。取り出していないファイルは、git show HEAD:<パス> で読めます",
+    };
+  }
+  if (sub === "lfs" && /^(?:install|uninstall|update)$/.test(action)) {
+    return {
+      command: `git lfs ${action}`,
+      rule: `${shared}。Git LFS は、Okloom を動かす人が先に設定するものです。足りなければ、最後の応答に書いてください`,
+    };
+  }
+  if (sub !== "submodule") return null;
+  // git は --init も短くした名前で受け取る
+  const inits = action === "update" && rest.some((arg) => /^--i[a-z]*$/.test(arg));
+  if (!inits && !/^(?:add|init|deinit|sync|set-url|absorbgitdirs)$/.test(action)) return null;
+  return {
+    command: `git submodule ${action}${inits ? " --init" : ""}`,
+    rule: `${shared}。サブモジュールは、設定の setup で用意するものです。足りなければ、最後の応答に書いてください`,
+  };
 }
 
 /** git を動かす場所が、この clone（worktree を含む）か。場所を決められなければ、この clone とみなす */
@@ -917,7 +966,7 @@ export function runPreToolUseHook(
   const mode: Mode = loaded.config?.modes.preToolUseHook ?? "enforce";
   if (mode === "off") return {};
   // 接続先と認証に関わる git の設定の書き換え（#349）
-  const settingWrites = connectionSettingWrites(used, repoRoot, {
+  const settingWrites = repositoryChanges(used, repoRoot, {
     cwd,
     env,
     home,

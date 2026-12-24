@@ -5,7 +5,10 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { caseEnv, type RoundsRequest, runRounds } from "./baseline.ts";
 import type { RoundsReport } from "./baseline-rounds.ts";
+import { searchProgramsInPathOnly } from "./git.ts";
 import { unroutedPackets } from "./unrouted.ts";
+
+searchProgramsInPathOnly();
 
 const [requestFile = "", resultFile = ""] = process.argv.slice(2);
 const request = JSON.parse(readFileSync(requestFile, "utf8")) as Omit<RoundsRequest, "env">;

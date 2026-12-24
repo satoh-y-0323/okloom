@@ -13,12 +13,11 @@
  * M4 では、事例ごとにベースのコミットから `okloom run` を動かし、`checks` で採点する。
  * `.okloom/` の下は検証ゲートが常に保護する（config.ts の ALWAYS_PROTECTED_PATHS）ので、作業役は事例を書き換えられない。
  */
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { type Dirent, existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { normalizeRelativePath } from "./config.ts";
-import { worktreeGit } from "./worktree-guard.ts";
+import { runGit } from "./worktree-guard.ts";
 
 /**
  * 障害の事例のタグ（decisions.md「M6 #203」）。付いた事例の issue.md は障害の報告の項目（incident.ts の
@@ -290,9 +289,8 @@ export type CommitExists = (commit: string) => boolean;
 /** dir を含む git のリポジトリに、コミットがあるか */
 export function gitCommitExists(dir: string): CommitExists {
   return (commit) =>
-    spawnSync("git", worktreeGit(["cat-file", "-e", `${commit}^{commit}`], dir), {
+    runGit(["cat-file", "-e", `${commit}^{commit}`], {
       cwd: dir,
-      windowsHide: true,
       stdio: "ignore",
     }).status === 0;
 }

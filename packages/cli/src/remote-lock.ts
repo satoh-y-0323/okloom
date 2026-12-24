@@ -14,11 +14,11 @@
  * 公開のリポジトリでは参照は誰でも読めるので、持ち主にはホスト名などの手元の情報を書かない
  */
 
-import { spawnSync } from "node:child_process";
 import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type Clock, systemClock } from "./clock.ts";
 import { mkdirPrivate } from "./private-dir.ts";
+import { runGit, WorktreeChangedError } from "./worktree-guard.ts";
 
 const REMOTE = "origin";
 /** origin の参照の名前空間 */
@@ -93,10 +93,8 @@ type Git = (
 
 function gitIn(cwd: string, baseEnv: NodeJS.ProcessEnv): Git {
   return (args, options = {}) => {
-    const result = spawnSync("git", args, {
+    const result = runGit(args, {
       cwd,
-      encoding: "utf8",
-      windowsHide: true,
       input: options.input ?? "",
       env: { ...baseEnv, ...options.env },
     });
@@ -115,8 +113,15 @@ const LOCK_AUTHOR: NodeJS.ProcessEnv = {
   GIT_COMMITTER_EMAIL: "okloom@users.noreply.invalid",
 };
 
-/** origin の参照を印にする（repoRoot は利用者の clone） */
-export function originLocks(repoRoot: string, env: NodeJS.ProcessEnv = process.env): LockStore {
+/**
+ * origin の参照を印にする（repoRoot は利用者の clone）。clone の git の設定が変わっていて git を動かせず、印を外せなかった
+ * ときは、warn に人が外すコマンドを渡す
+ */
+export function originLocks(
+  repoRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+  warn: (message: string) => void = (message) => process.stderr.write(`okloom: ${message}\n`),
+): LockStore {
   const git = gitIn(repoRoot, env);
   const must = (args: readonly string[], input?: string, extraEnv?: NodeJS.ProcessEnv): string => {
     const result = git(args, {
@@ -184,14 +189,23 @@ export function originLocks(repoRoot: string, env: NodeJS.ProcessEnv = process.e
             kind: "taken",
             release: () => {
               // 自分のコミットを指しているときだけ消す。消せなくても実行は止めない（残った印は人が消す）
-              git([
-                "push",
-                "--quiet",
-                "--no-verify",
-                `--force-with-lease=${ref}:${commit}`,
-                REMOTE,
-                `:${ref}`,
-              ]);
+              try {
+                git([
+                  "push",
+                  "--quiet",
+                  "--no-verify",
+                  `--force-with-lease=${ref}:${commit}`,
+                  REMOTE,
+                  `:${ref}`,
+                ]);
+              } catch (error) {
+                if (!(error instanceof WorktreeChangedError)) throw error;
+                const target =
+                  name === MERGE_LOCK_NAME ? "--merge-lock" : `--claim ${name.split("-").at(-1)}`;
+                warn(
+                  `${REMOTE} の ${ref} の印を外せませんでした。git の設定を確かめてから、okloom clean ${target} で外してください`,
+                );
+              }
             },
           };
         }
@@ -221,10 +235,8 @@ export function originLocks(repoRoot: string, env: NodeJS.ProcessEnv = process.e
 
 /** お試しモード：git の共通ディレクトリの下のファイルを印にする */
 export function localLocks(repoRoot: string): LockStore {
-  const common = spawnSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
+  const common = runGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], {
     cwd: repoRoot,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (common.status !== 0) {
     throw new LockError(`git の共通ディレクトリを決められません: ${common.stderr.trim()}`);

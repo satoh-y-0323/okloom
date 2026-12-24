@@ -47,11 +47,13 @@ const OWN = "Okloom の置き場所の中の、自分が作ったディレクト
 const RECURSIVE: Listed = {
   "baseline.ts": [1, "コマンドが作って空になったディレクトリ。リンクはたどらずに見つけている"],
   "clean.ts": [1, "証拠の置き場所。worktree の中にあることを確かめてから消す"],
+  "commit-view.ts": [1, SCRATCH],
   "compare.ts": [1, OWN],
   "dashboard-send.ts": [1, SCRATCH],
   "first-e2e-check.ts": [1, "E2E のディレクトリ。worktree の中にあることを確かめてから消す"],
   "first-e2e.ts": [1, "証拠の写しの置き場所。プロジェクトの中にあることを確かめてから消す"],
   "gate.ts": [2, "証拠の置き場所（worktree の中にあることを確かめてから消す）と、一時ディレクトリ"],
+  "git.ts": [1, SCRATCH],
   "harness.ts": [2, OWN],
   "incident-cases.ts": [1, SCRATCH],
   "init-first-e2e.ts": [
@@ -84,17 +86,23 @@ test("ディレクトリごと消す所は、理由を一覧に書く", () => {
   );
 });
 
+const INDEX_ONLY = "一時的な index だけを使う read-tree。worktree のファイルは書かない";
 const REWRITES: Listed = {
   "baseline-format.ts": [1, "dropLinks の後"],
   "eval.ts": [2, "dropLinks の後の reset と clean"],
-  "first-e2e-check.ts": [2, "dropLinks の後"],
+  "first-e2e-check.ts": [5, "dropLinks の後と、作ったばかりのまだ何も動かしていない worktree"],
   "gate.ts": [1, "作ったばかりの、まだ何も動かしていないベースの worktree"],
+  "git.ts": [
+    2,
+    "一時的な index と、作ったばかりの一時的な場所への取り出し。worktree のファイルは書かない",
+  ],
   "init-first-e2e.ts": [1, "dropLinks の後"],
   "init-project-layer.ts": [1, "dropLinks の後"],
   "merge.ts": [2, "assertNoLinkedDirs の後"],
   "mutation.ts": [1, "dropLinks の後"],
-  "prune.ts": [1, "一時的な index だけを使う read-tree。worktree のファイルは書かない"],
+  "prune.ts": [1, INDEX_ONLY],
   "rules.ts": [1, "dropLinks の後"],
+  "staging-cleanup.ts": [2, "dropLinks の後と、作ったばかりのまだ何も動かしていない worktree"],
 };
 
 test("worktree のファイルを git で戻す・書き換える所は、前にリンクを確かめる", () => {

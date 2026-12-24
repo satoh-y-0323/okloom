@@ -11,7 +11,6 @@
  * - 既存の CLAUDE.md・verify スキル・設定は書き換えず、案を `.okloom/proposals/` の下に置いて、差分を
  *   PR の本文に載せる
  */
-import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   copyFileSync,
@@ -30,7 +29,7 @@ import { type ClaudeRun, runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { REWRITES_REASON } from "./command-discovery.ts";
 import { CONFIG_FILE, type OkloomConfig, parseConfig } from "./config.ts";
-import { type Forge, LABEL_NEEDS_REVIEW } from "./forge.ts";
+import { LABEL_NEEDS_REVIEW } from "./forge.ts";
 import {
   DEFAULT_INCIDENT_LABEL,
   INCIDENT_TEMPLATE_FILE,
@@ -74,6 +73,7 @@ import {
 import { readStackFile, STACK_FILE, type StackFile } from "./stack.ts";
 import { repoViewOf } from "./stack-detect.ts";
 import { loadPacks, type StackPack } from "./stack-pack.ts";
+import { runGit } from "./worktree-guard.ts";
 import { dropLinks } from "./worktree-links.ts";
 import { discardScratchWorktree } from "./worktree-removal.ts";
 
@@ -103,7 +103,7 @@ function git(
   args: readonly string[],
   cwd: string,
 ): { ok: boolean; out: string; err: string; status: number | null } {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = runGit(args, { cwd });
   return {
     ok: result.error === undefined && result.status === 0,
     out: (result.stdout ?? "").trim(),
@@ -284,10 +284,8 @@ function formatPlan(
 
 /** 既存のファイルとの差分（unified diff）。dir の中の相対パスで比べる */
 function diffFiles(dir: string, oldPath: string, newPath: string): string {
-  const result = spawnSync("git", ["diff", "--no-index", "--no-color", "--", oldPath, newPath], {
+  const result = runGit(["diff", "--no-index", "--no-color", "--", oldPath, newPath], {
     cwd: dir,
-    encoding: "utf8",
-    windowsHide: true,
   });
   return (result.stdout ?? "").trim();
 }

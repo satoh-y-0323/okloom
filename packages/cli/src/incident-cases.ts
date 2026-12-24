@@ -21,7 +21,6 @@
  *   case.json だけをプロジェクトの整形のコマンドで整えてコミットし、push して `okloom:needs-review` の PR を作る。
  *   自動マージしない。手元の作業ツリーとブランチは変えない
  */
-import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -50,12 +49,14 @@ import {
 } from "./eval-set.ts";
 import { type Forge, ForgeError, LABEL_NEEDS_REVIEW, type PullRequestReviewed } from "./forge.ts";
 import { GATE_RESULT_FILE } from "./gate.ts";
+import { readAtCommit } from "./git.ts";
 import { INCIDENT_FIELDS, type IncidentFields } from "./incident.ts";
 import { INVESTIGATION_DIR } from "./investigation.ts";
 import { isLocalPullRequestUrl } from "./local-forge.ts";
 import { openForge } from "./open-forge.ts";
 import { inspectRepository, shellExecutor } from "./readiness.ts";
 import { type LoadedRun, readRunRecords, runsDirOf } from "./records.ts";
+import { runGit } from "./worktree-guard.ts";
 import { discardScratchWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
@@ -103,10 +104,8 @@ okloom incident-cases --run  origin のベースのブランチから、一時�
 type GitResult = { ok: boolean; out: string; err: string };
 
 function git(args: readonly string[], cwd: string): GitResult {
-  const result = spawnSync("git", ["-c", "core.quotepath=off", ...args], {
+  const result = runGit(["-c", "core.quotepath=off", ...args], {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 256 * 1024 * 1024,
   });
   return {
@@ -124,12 +123,8 @@ function mustGit(args: readonly string[], cwd: string): string {
 
 /** コミットの中のファイルの中身（バイト列）。なければ null */
 function showFile(commit: string, path: string, cwd: string): Buffer | null {
-  const result = spawnSync("git", ["show", `${commit}:${path}`], {
-    cwd,
-    windowsHide: true,
-    maxBuffer: 256 * 1024 * 1024,
-  });
-  return result.error === undefined && result.status === 0 ? result.stdout : null;
+  const [object] = readAtCommit(commit, [path], { cwd });
+  return object?.type === "blob" ? object.data : null;
 }
 
 /** 事例の ID */

@@ -15,7 +15,6 @@
  * `readRunRecords` を通し、形を推測しない。壊れた記録・古い版の記録は、理由を添えて読み飛ばす。
  */
 
-import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BASE_CHECK_STATUSES, type BaseCheckCommand, type BaseCheckRecord } from "./base-check.ts";
@@ -84,6 +83,7 @@ import {
 } from "./test-quality.ts";
 import { INSPECTION_STATUSES, type InspectionResult } from "./trace-inspection.ts";
 import type { VulnerabilityRecord, VulnerabilityUpdate } from "./vulnerability.ts";
+import { gitCommonDir } from "./worktree-guard.ts";
 
 /** run.json の版。形を変えたら上げ、decisions.md に書く */
 export const RUN_RECORD_VERSION = 3;
@@ -865,11 +865,7 @@ export type ReadRunsResult = {
  * hook（plugin/lib/hook-common.ts の stateDirOf）と同じ決め方で、worktree をまたいで 1 つになる
  */
 export function runsDirOf(cwd: string): string {
-  const result = spawnSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
-    cwd,
-    encoding: "utf8",
-    windowsHide: true,
-  });
+  const result = gitCommonDir(cwd);
   if (result.error !== undefined) {
     throw new Error(`git を起動できません: ${result.error.message}`);
   }

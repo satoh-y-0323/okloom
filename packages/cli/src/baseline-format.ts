@@ -10,8 +10,7 @@
  * 読み直し、Okloom が書いた値と同じときだけ整形したものを使う。コマンドがない・落ちた・値が変わったときは、
  * Okloom が書いた中身に戻して進む（回し直す ①② が判断する）。
  */
-import { spawnSync } from "node:child_process";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeDir } from "./ci-commands.ts";
@@ -24,7 +23,7 @@ import {
   READINESS_FILE,
   readReadinessFile,
 } from "./readiness.ts";
-import { worktreeGit } from "./worktree-guard.ts";
+import { runGit } from "./worktree-guard.ts";
 import { dropLinks, removeCreatedPath } from "./worktree-links.ts";
 
 /** 整形のコマンドを動かした結果 */
@@ -88,10 +87,8 @@ export function formatterCommands(repoRoot: string, projectDir: string): Formatt
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(["-c", "core.quotepath=off", ...args], cwd), {
+  const result = runGit(["-c", "core.quotepath=off", ...args], {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (result.status !== 0) {
     throw new Error(`git ${args.join(" ")} が失敗しました: ${result.stderr}`);
