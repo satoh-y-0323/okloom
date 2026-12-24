@@ -698,6 +698,60 @@ test("作業役が動いている間の setup は、ベースのコードなら�
   assert.throws(() => runGit(["status"], { cwd: worktree }), WorktreeChangedError);
 });
 
+test("ほかの作業役が動いている間のベースの setup では、hook のほかの設定を控え直さない（#438）", async () => {
+  const twoOf = () => {
+    const at = setup();
+    const other = join(at.repo, "..", "other");
+    git(at.repo, "worktree", "add", "--quiet", "-b", "other", other);
+    guardWorktree(at.worktree);
+    guardWorktree(other);
+    return { ...at, other };
+  };
+  const changes: Record<string, (repo: string, common: string) => void> = {
+    接続の道具: (repo) => git(repo, "config", "core.sshCommand", "sh x.sh"),
+    "hook の置き場所": (repo) => git(repo, "config", "core.hooksPath", "tools"),
+    属性: (_, common) => writeFileSync(join(common, "info", "attributes"), "* -diff\n"),
+  };
+  for (const [name, change] of Object.entries(changes)) {
+    // 作業役が、setup の前から動いているときと、setup の間に動き始めたとき
+    for (const early of [true, false]) {
+      const { repo, common, worktree, other } = twoOf();
+      mkdirSync(join(common, "info"), { recursive: true });
+      if (early) watchWorker(worktree, git(repo, "rev-parse", "HEAD"));
+      await assert.rejects(
+        withSetupTurn(other, "base", async () => {
+          if (!early) watchWorker(worktree, git(repo, "rev-parse", "HEAD"));
+          change(repo, common);
+        }),
+        WorktreeChangedError,
+        name,
+      );
+      assert.throws(() => runGit(["push", "origin", "x"], { cwd: worktree }), WorktreeChangedError);
+      endWatch(worktree);
+      assert.throws(() => assertCloneSettled(repo), WorktreeChangedError, name);
+    }
+  }
+  // 1 つ目の setup が書いたものを同じ値で書き直すのと、hook の置き場所に自分の worktree を書くのでは止まらない
+  const { repo, common, worktree, other } = twoOf();
+  const tools = (at: string) => {
+    git(repo, "config", "core.hooksPath", join(at, ".hooks"));
+    git(repo, "config", "filter.lfs.clean", "git-lfs clean -- %f");
+    git(repo, "config", "submodule.lib.url", "https://example.invalid/lib.git");
+    writeFileSync(join(common, "info", "attributes"), "*.bin filter=lfs\n");
+  };
+  mkdirSync(join(common, "info"), { recursive: true });
+  await withSetupTurn(worktree, "base", async () => tools(worktree));
+  watchWorker(worktree, git(repo, "rev-parse", "HEAD"));
+  await withSetupTurn(other, "base", async () => tools(other));
+  watchWorker(other, git(repo, "rev-parse", "HEAD"));
+  await withSetupTurn(worktree, "candidate", async () => tools(worktree));
+  for (const at of [worktree, other]) {
+    assert.equal(runGit(["status"], { cwd: at }).status, 0);
+    endWatch(at);
+  }
+  assertCloneSettled(repo);
+});
+
 test("同じ clone の setup は、1 つずつ動かす（#438）", async () => {
   const { repo, worktree } = setup();
   const other = join(repo, "..", "other");

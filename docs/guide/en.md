@@ -286,6 +286,8 @@ okloom run --assignee @me     # only the Issues assigned to you (3.9)
 
 Issues that may run at the same time (not large and not risky) run in parallel, up to `maxParallelIssues` in the settings (default 3). To log `claude` in on a machine without a screen (SSH, a scheduler), see "Running on a machine without a screen" in the [README](../../README.md).
 
+Even when Issues run in parallel, `setup` runs one at a time. Time spent waiting for its turn counts toward the time limit of each Issue (3.5). If your project has a long `setup`, lower `maxParallelIssues` or raise the time limit.
+
 ### 3.3 What the labels mean
 
 | Label | On | Meaning | What you do |

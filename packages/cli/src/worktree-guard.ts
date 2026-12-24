@@ -145,13 +145,19 @@ type GuardedConfig = {
   settings: Map<string, readonly string[]>;
   /** 作業役が動き始めたか。動く前の違いは控え直し、動いた後の違いは認めない */
   strict: boolean;
-  /** ベースのコミットの setup が、この実行で書いた hook。名前から様子（hookState）の並び */
+  /** ベースのコミットの setup が、この実行で書いた hook と hook の置き場所（HOOK_SETTINGS）。名前から、値の並び（JSON）の集まり */
   readonly baseHooks: Map<string, Set<string>>;
   /** ベースのコミットの setup が hook を書き換えたか。まだ動かしていなければ null */
   setupWritesHooks: boolean | null;
   /** ベースのコミットの setup が動いている間か */
   settingBase: boolean;
+  /** いま動いているベースのコミットの setup の間に、同じ clone のほかの worktree で作業役を見ていたか */
+  workerDuringSetup: boolean;
 };
+
+/** setup が worktree ごとに違う値を書くことのある、hook とその置き場所 */
+const HOOKS_PATH = "core.hookspath";
+const HOOK_SETTINGS = /^(?:hooks\/|core\.hookspath$)/;
 
 const guardedConfigs = new Map<string, GuardedConfig>();
 
@@ -292,6 +298,7 @@ function readSettings(commonDir: string): GuardedConfig {
     baseHooks: new Map(),
     setupWritesHooks: null,
     settingBase: false,
+    workerDuringSetup: false,
   };
 }
 
@@ -321,8 +328,8 @@ function changedSettings(entry: GuardedConfig): string[] {
     if (key === SHALLOW) return is?.some((line) => was?.includes(line) !== true) === true;
     if (JSON.stringify(was) === JSON.stringify(is)) return false;
     // ランナーの git は hook を動かさないので、setup の途中の様子は、終わってから控え直す
-    if (entry.settingBase && /^(?:hooks\/|core\.hookspath$)/.test(key)) return false;
-    return is === undefined || entry.baseHooks.get(key)?.has(is[0] ?? "") !== true;
+    if (entry.settingBase && HOOK_SETTINGS.test(key)) return false;
+    return is === undefined || entry.baseHooks.get(key)?.has(JSON.stringify(is)) !== true;
   });
   // 効かない所だけが変わったなら、次からはいまの中身と比べる
   if (changed.length === 0 && !entry.settingBase) {
@@ -684,7 +691,9 @@ export function watchWorker(worktree: string, base: string): void {
   if (found === null) return;
   settingUp.delete(keyOf(found.root));
   const { commonDir } = found;
-  guardClone(commonDir).strict = true;
+  const entry = guardClone(commonDir);
+  entry.strict = true;
+  if (entry.settingBase) entry.workerDuringSetup = true;
   watched.set(keyOf(found.root), { commonDir, base, refs: allRefs(commonDir) });
 }
 
@@ -709,7 +718,8 @@ const setupTurns = new Map<string, Promise<void>>();
  * ランナーが設定の setup を動かすときは、いつもここを通す。同じ clone の setup は、並べて進める Issue の間でも 1 つずつ動かす。
  *
  * code が base（worktree の中身がベースのコミットだけ）なら、直前に控えと比べ、終わったら控え直す。ほかの Issue も新しい控えを
- * 使う。candidate（作業役のコミットを含む）なら控え直さない。base の setup が書いたのと同じ hook を書いたときだけ、違いに
+ * 使う。同じ clone のほかの worktree で作業役を見ている間は、控え直すのを hook とその置き場所だけにする（ほかの設定は、同じ値の
+ * 書き直しなら違いにならない）。candidate（作業役のコミットを含む）なら控え直さない。base の setup が書いたのと同じ hook を書いたときだけ、違いに
  * 数えない（worktree ごとに違う中身の hook を入れる道具があるため）
  */
 export async function withSetupTurn<T>(
@@ -736,20 +746,29 @@ export async function withSetupTurn<T>(
     if (code === "candidate" || entry === undefined) return await use();
     const root = keyOf(found.root);
     const already = settingUp.has(root);
-    const before = JSON.stringify(hookState(found.commonDir));
+    const before = JSON.stringify([
+      hookState(found.commonDir),
+      entry.settings.get(HOOKS_PATH) ?? null,
+    ]);
     settingUp.add(root);
     entry.settingBase = true;
+    entry.workerDuringSetup = [...watched].some(
+      ([other, { commonDir }]) => commonDir === found.commonDir && other !== root,
+    );
     try {
       return await use();
     } finally {
       entry.settingBase = false;
       const { files, settings } = readSettings(entry.commonDir);
-      Object.assign(entry, { files, settings });
-      const hooks = hookState(entry.commonDir);
-      for (const [name, state] of hooks) {
-        entry.baseHooks.set(name, (entry.baseHooks.get(name) ?? new Set()).add(state));
+      if (!entry.workerDuringSetup) Object.assign(entry, { files, settings });
+      else entry.settings = withHooksOf(entry, settings, found.root);
+      for (const [name, values] of entry.settings) {
+        if (!HOOK_SETTINGS.test(name)) continue;
+        const seen = entry.baseHooks.get(name) ?? new Set();
+        entry.baseHooks.set(name, seen.add(JSON.stringify(values)));
       }
-      entry.setupWritesHooks ||= JSON.stringify(hooks) !== before;
+      const after = [hookState(entry.commonDir), settings.get(HOOKS_PATH) ?? null];
+      entry.setupWritesHooks ||= JSON.stringify(after) !== before;
       // worktree ごとの設定も、ここまでのものを控え直す
       assertWorktreeUnchanged(worktree);
       if (!already) settingUp.delete(root);
@@ -757,6 +776,30 @@ export async function withSetupTurn<T>(
   } finally {
     finish();
   }
+}
+
+/**
+ * 控えた設定の、hook とその置き場所だけを now のものにする。置き場所の設定は、前にベースの setup が書いた値か、その setup の動いた
+ * worktree の中を指す値だけを認める
+ */
+function withHooksOf(
+  entry: GuardedConfig,
+  now: GuardedConfig["settings"],
+  worktree: string,
+): GuardedConfig["settings"] {
+  const settings = new Map(entry.settings);
+  for (const key of settings.keys()) if (key.startsWith("hooks/")) settings.delete(key);
+  for (const [key, values] of now) if (key.startsWith("hooks/")) settings.set(key, values);
+  const places = now.get(HOOKS_PATH);
+  if (places === undefined) return settings;
+  const own = (value: string): boolean => {
+    const path = nativePath(value);
+    return isAbsolute(path) && withRealPath(path).some((at) => isWithin(worktree, at));
+  };
+  if (entry.baseHooks.get(HOOKS_PATH)?.has(JSON.stringify(places)) || places.every(own)) {
+    settings.set(HOOKS_PATH, places);
+  }
+  return settings;
 }
 
 /**

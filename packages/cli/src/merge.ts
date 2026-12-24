@@ -69,6 +69,7 @@ import {
   type WaitedLock,
   waitForLock,
 } from "./remote-lock.ts";
+import { fetchBranch } from "./repo-remote.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
 import { type SandboxSession, sandboxOutsideItems, sandboxUnverifiedItems } from "./sandbox.ts";
 import { CacheUnusableError } from "./sandbox-cache.ts";
@@ -696,11 +697,7 @@ async function mergeRounds(
     if (beforeRound !== null) return beforeRound;
     try {
       // 2. 最新のベースを取り込み、①② をもう一度回す
-      git(["fetch", "--quiet", REMOTE, options.baseBranch], options.repoRoot);
-      base = git(
-        ["rev-parse", "--verify", `refs/remotes/${REMOTE}/${options.baseBranch}^{commit}`],
-        options.repoRoot,
-      );
+      base = fetchBranch(git, options.baseBranch, options.repoRoot);
       let e2e = options.e2e;
       // スマホの E2E で動かせなかった OS（M7 #235）。run の承認判定で人に回るので、ここに来るのは ①② をやり直したときだけ
       let unverifiedPlatforms: readonly { platform: string; reason: string }[] = [];
@@ -969,11 +966,7 @@ async function checkAfterMerge(
   let gate: GateResult | null = null;
   let failure: string;
   try {
-    git(["fetch", "--quiet", REMOTE, options.baseBranch], options.repoRoot);
-    commit = git(
-      ["rev-parse", "--verify", `refs/remotes/${REMOTE}/${options.baseBranch}^{commit}`],
-      options.repoRoot,
-    );
+    commit = fetchBranch(git, options.baseBranch, options.repoRoot);
     if (mergeCommit === "") mergeCommit = commit;
     assertNoLinkedDirs(worktree, [commit]);
     git(["checkout", "--quiet", "--detach", commit], worktree);

@@ -15,6 +15,27 @@ const REMOTE = "origin";
 /** git を動かして標準出力を返す。失敗は呼ぶ側の例外にする */
 export type GitRunner = (args: readonly string[], cwd: string) => string;
 
+/**
+ * origin のブランチを取ってきて、その先端のコミットを返す。同じ clone でほかの git（ほかの実行や、作業役の git fetch）が同じ
+ * ブランチを同時に取ると、後になった側の fetch は、取ろうとしたコミットが手元に入っていても失敗で終わる。先端のコミットと
+ * その履歴が手元にそろっていれば、取れたことにする（docs/decisions.md「#438」）
+ */
+export function fetchBranch(git: GitRunner, branch: string, repoRoot: string): string {
+  try {
+    git(["fetch", "--quiet", REMOTE, branch], repoRoot);
+  } catch (error) {
+    try {
+      const tip = git(["ls-remote", REMOTE, `refs/heads/${branch}`], repoRoot).split(/\s/)[0] ?? "";
+      if (tip === "") throw error;
+      git(["rev-list", "--objects", "--quiet", tip, "--not", "--all"], repoRoot);
+      return git(["rev-parse", "--verify", `${tip}^{commit}`], repoRoot);
+    } catch {
+      throw error;
+    }
+  }
+  return git(["rev-parse", "--verify", `refs/remotes/${REMOTE}/${branch}^{commit}`], repoRoot);
+}
+
 export type RepoRemote = {
   readonly kind: "origin" | "local";
   /** ベースのブランチを決める */
@@ -49,10 +70,7 @@ export function originRemote(
       resolveBaseBranch(repoRoot, { base, repo: options.repo, env: options.env }),
     baseHint: baseBranchHint,
     baseLabel: (branch) => `${REMOTE}/${branch}`,
-    baseCommit: (branch) => {
-      git(["fetch", "--quiet", REMOTE, branch], repoRoot);
-      return git(["rev-parse", "--verify", `refs/remotes/${REMOTE}/${branch}^{commit}`], repoRoot);
-    },
+    baseCommit: (branch) => fetchBranch(git, branch, repoRoot),
     // 判定したコミットそのものを push する（worktree の HEAD がその後に動いていても載せない）
     publish: ({ worktree, commit, branch }) => {
       git(["push", "--quiet", REMOTE, `${commit}:refs/heads/${branch}`], worktree);
