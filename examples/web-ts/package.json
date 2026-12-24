@@ -19,9 +19,9 @@
     "screenshot": "playwright test --project=screenshot"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.10",
-    "@playwright/test": "1.65.2",
-    "@types/node": "22.20.7",
+    "@biomejs/biome": "2.6.11",
+    "@playwright/test": "1.66.0",
+    "@types/node": "22.20.8",
     "typescript": "7.0.2"
   }
 }
