@@ -5,9 +5,9 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { dataMark, hiddenMark, readDataMark } from "./hidden-marks.ts";
-import { HIDDEN_PATH } from "./local-paths.ts";
+import { createPathHider, HIDDEN_PATH } from "./local-paths.ts";
 import { openForge } from "./open-forge.ts";
-import { createOutgoing, FORGE_OPERATIONS } from "./outgoing.ts";
+import { createOutgoing, FORGE_OPERATIONS, unsafeCommitMessages } from "./outgoing.ts";
 
 const root = mkdtempSync(join(tmpdir(), "okloom-outgoing-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -143,6 +143,73 @@ test("リポジトリの中のファイルは相対パス・行番号のまま�
   }
 });
 
+test("同じ場所の書き方の違い（区切り・大文字と小文字・file:・WSL・/private）も、同じ相対パスになる", () => {
+  const windows = process.platform === "win32";
+  const hide = createPathHider({
+    cwd: windows ? "C:\\zz-okloom\\App" : "/mnt/c/zz-okloom/App",
+    env: {},
+  });
+  for (const text of [
+    "C:\\zz-okloom\\App\\src\\a.ts:3",
+    "c:\\ZZ-okloom\\app\\src\\a.ts:3",
+    "C:/zz-okloom/App/src/a.ts:3",
+    "file:///C:/zz-okloom/App/src/a.ts:3",
+    "/mnt/c/zz-okloom/App/src/a.ts:3",
+    "/mnt/c/ZZ-Okloom/app/src/a.ts:3",
+    "/c/zz-okloom/App/src/a.ts:3",
+  ]) {
+    assert.equal(hide(text).replaceAll("\\", "/"), "src/a.ts:3", text);
+  }
+  if (windows) return;
+  for (const cwd of ["/var/zz-okloom/app", "/private/var/zz-okloom/app"]) {
+    const mac = createPathHider({ cwd, env: {} });
+    for (const text of [
+      "/var/zz-okloom/app/src/a.ts",
+      "/private/var/zz-okloom/app/src/a.ts",
+      "file:///private/var/zz-okloom/app/src/a.ts",
+    ]) {
+      assert.equal(mac(text), "src/a.ts", `${cwd}: ${text}`);
+    }
+  }
+});
+
+test("リポジトリのパスがとても短くても、関係のない所を置き換えない", () => {
+  const windows = process.platform === "win32";
+  const untouched = [
+    "GET /a/users 200",
+    "/a /c/a/items / c a",
+    "https://example.com/a/b/x",
+    "src/a/b/x.ts and/or a/b",
+    "x = a / b",
+    "s/a/b/",
+  ];
+  for (const cwd of windows ? ["C:\\", "C:\\a"] : ["/", "/a"]) {
+    const hide = createPathHider({ cwd, env: {} });
+    for (const text of untouched) assert.equal(hide(text), text, `${cwd}: ${text}`);
+  }
+  if (windows) {
+    const hide = createPathHider({ cwd: "C:\\a", env: {} });
+    assert.equal(hide("C:\\a\\src\\x.ts C:\\ab\\x.ts"), `src\\x.ts ${HIDDEN_PATH}/x.ts`);
+  }
+});
+
+test("コミットのメッセージは書き換えず、秘密の値か手元の絶対パスが入っているものだけを返す", () => {
+  const file = join(homedir(), "work", "a.ts");
+  const found = unsafeCommitMessages(
+    [
+      { id: "1", message: "src/a.ts を直す（#12）\n\nCo-Authored-By: A <a@example.com>" },
+      { id: "2", message: `直す\n\n${file}` },
+      { id: "3", message: `鍵 ${SECRET}` },
+    ],
+    { cwd: repo, env },
+  );
+  assert.deepEqual(
+    found.map((m) => m.id),
+    ["2", "3"],
+  );
+  assert.ok(!found.some((m) => m.shown.includes(SECRET) || m.shown.includes(homedir())));
+});
+
 test("相対パス・コミットの ID・コマンドの結果・URL・経路・どの機械にもある場所は、そのまま残す", () => {
   for (const text of [
     "packages/cli/src/run.ts:120",
@@ -177,6 +244,12 @@ test("メンション・閉じる語・HTML のコメント・文字の参照・
     "FIXES: #12",
     "fixed\n#12",
     "resolves example/repo#12",
+    "Fixes example/repo#7",
+    "Fixes https://github.com/example/repo/issues/7",
+    "Closes: #7",
+    "CLOSES: example/repo#7",
+    "Fix #20, Fixes #21 and Closes group/otherproject#22",
+    "fixes #18, #19 and https://gitlab.example.com/group/app/-/issues/23",
     "resolve GH-12",
     "close https://github.com/example/repo/issues/12",
     "fixes [#12](https://example.com)",
@@ -204,6 +277,8 @@ test("メンション・閉じる語・HTML のコメント・文字の参照・
 test("コードの中のパッケージの名前は写して使え、囲みを抜け出した文は直す", () => {
   const keep = [
     "`npm install @scope/pkg` を使う",
+    "`@types/node` と ``@scope/a`b`` を足した",
+    "- 依存：`@types/node`（`@scope/pkg` は外した）",
     "```sh\nnpx @scope/pkg\n```",
     "説明\n~~~\n@decorator\n~~~\n続き",
     "````text\n```\n@x\n```\n````",
@@ -220,6 +295,9 @@ test("コードの中のパッケージの名前は写して使え、囲みを�
     "- ```\n  x\n@octocat",
     "```a`b\n@octocat\n```",
     "``@octocat`",
+    // 終わりのない囲み
+    "```\n@octocat",
+    "```sh\na\n```\n\n~~~\n@octocat\n```",
   ];
   for (const text of changed) assert.ok(!markdown(text).includes("@octocat"), text);
   // 閉じる語と Okloom の印の形は、コードの中でも直す
@@ -254,6 +332,9 @@ test("上限を超える本文は切り、隠し印は残す。終わりのな�
   const mark = hiddenMark("okloom:test-tail");
   const long = markdown(`${"あ\n".repeat(60_000)}${mark}`);
   assert.ok(long.length < 65_536 && long.endsWith(mark));
+  // 切って囲みが閉じなくなったら、囲みの中も直す
+  const cut = markdown(`\`\`\`\n@octocat\n${"あ\n".repeat(60_000)}\`\`\`\n`);
+  assert.ok(cut.length < 65_536 && !cut.includes("@octocat"));
   const key = `-----BEGIN ${"PRIVATE"} KEY-----\nabc\n${mark}`;
   const out = markdown(key);
   assert.ok(!out.includes("abc") && out.endsWith(mark), out);

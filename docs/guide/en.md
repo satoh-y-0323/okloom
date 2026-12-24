@@ -865,6 +865,7 @@ Every title, body and comment Okloom writes to Issues and PRs goes through the s
 - Secret values become `[REDACTED]` or `[REDACTED:<environment variable name>]`
 - Files in the repository are written as relative paths. Your home directory becomes `~`, and other local places become `<手元のパス>/<file name>` ("local path")
 - Mentions, words that close Issues and HTML comments in claude's responses and commit titles are only shown as text. They contain an invisible space, so retype them if you want to use them (commands inside code can be copied as they are)
+- The worker's commit messages are not rewritten. If one contains a secret value or a local absolute path, Okloom has the worker fix it before pushing, and hands the Issue to a person if it stays. When you merge a PR yourself, even a squash merge can put the commit messages into the default body, so check the merge screen for leftover mentions and closing words
 
 ### 5.2 Run records
 

@@ -60,7 +60,11 @@ export function createOutgoing(options: OutgoingOptions): Outgoing {
     out = hide(out);
     out = kind.markdown ? inertMarkdown(out) : inert(out);
     const room = MAX_LENGTH - kept.reduce((sum, item) => sum + item.text.length, 0);
-    if (out.length > Math.max(room, 0)) out = cutAtLine(out, Math.max(room, 0));
+    // 切って囲みが閉じなくなったら、その中も直す。直した文字の分だけ長くなるので、収まるまで繰り返す
+    while (out.length > Math.max(room, 0)) {
+      out = cutAtLine(out, Math.max(room, 0));
+      if (kind.markdown) out = inertMarkdown(out);
+    }
     for (const { holder, text: value } of kept) {
       // 上限で切れた所にあった印は、最後に付ける
       if (out.includes(holder)) out = out.replaceAll(holder, () => value);
@@ -68,6 +72,22 @@ export function createOutgoing(options: OutgoingOptions): Outgoing {
     }
     return out as OutgoingText;
   };
+}
+
+/**
+ * push するコミットのメッセージのうち、秘密の値か手元の絶対パスが入っているもの。squash でマージするときも、置き場所の既定の
+ * 本文にコミットのメッセージが並ぶことがある。メッセージは書き換えず、呼ぶ側が作業役に直させるか人に回す。返す文は伏せてある
+ */
+export function unsafeCommitMessages(
+  commits: readonly { readonly id: string; readonly message: string }[],
+  options: OutgoingOptions,
+): { readonly id: string; readonly shown: string }[] {
+  const redact = createRedactor({ ...process.env, ...options.env });
+  const hidePaths = createPathHider({ cwd: options.cwd, env: options.env ?? process.env });
+  return commits.flatMap(({ id, message }) => {
+    const shown = hidePaths(redact(message));
+    return shown === message ? [] : [{ id, shown }];
+  });
 }
 
 /** 行の途中で切ると、コードの中の書き方が外に出ることがあるので、行の終わりで切る */
@@ -115,15 +135,15 @@ const HTML_TAG = /<\/?[a-z]/i;
 
 /**
  * Markdown の文の書き方を直す。コードの中は、囲みの形がはっきり読めるときだけそのまま残す（コマンドやパッケージの名前を写して
- * 使えるように）。あいまいな形があれば、そこから後は残さずにすべて直す
+ * 使えるように）。あいまいな形があれば、そこから後は残さずにすべて直す。終わりのない囲みも、始まりから後をすべて直す
  */
 function inertMarkdown(text: string): string {
-  let fence: { readonly char: string; readonly size: number } | null = null;
+  let fence: { readonly char: string; readonly size: number; readonly line: number } | null = null;
   let unsure = false;
   let paragraphUnsure = false;
   let paragraphHtml = false;
   let previousBlank = true;
-  const lines = text.split("\n").map((raw) => {
+  const lines = text.split("\n").map((raw, index) => {
     const line = raw.replace(/\r$/, "");
     if (fence !== null) {
       const { char, size } = fence;
@@ -152,7 +172,7 @@ function inertMarkdown(text: string): string {
         unsure = true;
       } else {
         const mark = opening[1] ?? "";
-        fence = { char: mark.slice(0, 1), size: mark.length };
+        fence = { char: mark.slice(0, 1), size: mark.length, line: index };
         // 囲みの始まりの行の、言語の名前の所
         return `${mark}${inert(raw.slice(mark.length))}`;
       }
@@ -167,8 +187,11 @@ function inertMarkdown(text: string): string {
     if (parts === null) return inert(raw);
     return inertAround(parts);
   });
+  const open = fence as { readonly line: number } | null;
+  const fixed =
+    open === null ? lines : lines.map((line, index) => (index > open.line ? inert(line) : line));
   // 閉じる語と番号が、コードの囲みや行をまたいで並ぶ形も直す
-  return inertCode(lines.join("\n"));
+  return inertCode(fixed.join("\n"));
 }
 
 /**

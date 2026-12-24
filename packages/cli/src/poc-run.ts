@@ -99,6 +99,7 @@ import {
   RunError,
   RunLog,
   repoStateDir,
+  unsafeCommitMessagesAt,
 } from "./run.ts";
 import { withoutStagingAliases } from "./staging.ts";
 import { createStopGuard, STOP_EXIT_CODE, stopFileOf } from "./stop.ts";
@@ -664,6 +665,12 @@ async function buildPrototype(
   const pushIfCommitted = (): string | null => {
     const head = headOf();
     if (head === baseCommit) return null;
+    const unsafe = unsafeCommitMessagesAt(worktree, baseCommit, head, env);
+    if (unsafe.length > 0) {
+      throw new Error(
+        `コミットのメッセージに秘密の値か手元のパスがあります（${unsafe.map((m) => m.id).join("、")}）`,
+      );
+    }
     git(["push", "--quiet", "origin", `${head}:refs/heads/${branch}`], worktree);
     return branch;
   };

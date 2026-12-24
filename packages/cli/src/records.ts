@@ -157,6 +157,11 @@ export const ATTEMPT_OUTCOMES = [
    * 落ちないなどが分かった。作業役にやり直させる（#432 で足した値。版は上げない）
    */
   "first_e2e_failed",
+  /**
+   * 作業役のコミットのメッセージに、秘密の値か手元の絶対パスが入っていた。①②③ を起動せずに作業役にやり直させる
+   * （#440 で足した値。版は上げない）
+   */
+  "commit_message_failed",
 ] as const;
 export type AttemptOutcome = (typeof ATTEMPT_OUTCOMES)[number];
 

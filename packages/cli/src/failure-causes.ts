@@ -122,6 +122,7 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "budget.time": "時間の上限に達した",
   "base.check_failed": "作業役の起動の前に、ベースのコミットで check が落ちた",
   "worker.no_changes": "作業役がコミットを作らなかった",
+  "worker.commit_message": "作業役のコミットのメッセージに、秘密の値か手元のパスが入っていた",
   "gate.config": "検証ゲート：設定を読めない",
   "gate.worktree": "検証ゲート：コミットしていない変更がある",
   "gate.protected": "検証ゲート：保護されたパスを変えた",
@@ -280,6 +281,8 @@ export function attemptCause(
       return null;
     case "no_changes":
       return at(cause("worker.no_changes", attempt.worker.reason ?? "ベースからコミットが 0 件"));
+    case "commit_message_failed":
+      return at(cause("worker.commit_message", attempt.feedback ?? "コミットのメッセージ"));
     case "worker_failed": {
       const kind = attempt.worker.outcome;
       const detail = attempt.worker.reason ?? kind;

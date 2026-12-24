@@ -31,25 +31,35 @@ const REST = `(?:${SEP}${NAME})*${SEP}?`;
 
 type Root = { readonly path: string; readonly kind: "relative" | "worktrees" | "scratch" | "home" };
 
-/** 絶対パスを、書き方の違い（区切り・`file://`・`/c/…`・`/mnt/c/…`・URL の符号化）も含めて照らす形 */
+/**
+ * 絶対パスを、書き方の違い（区切り・`file://`・`/c/…`・`/mnt/c/…`・macOS の `/private`・URL の符号化）も含めて照らす形。
+ * 名前が 1 つだけのパス（`/app`・`C:\\app`）は、API の経路などと見分けられる書き方だけを照らす
+ */
 function pathSource(path: string): string | null {
-  const drive = /^([A-Za-z]):[\\/]/.exec(path);
+  // WSL の /mnt/c/… は、Windows の C:\\… と同じ場所
+  const drive = /^(?:([A-Za-z]):(?=[\\/])|\/mnt\/([a-z])(?=\/))/.exec(path);
+  const linked = /^\/private(?=\/(?:var|tmp|etc)\/)/.exec(path)?.[0] ?? "";
   const names = path
-    .slice(drive === null ? 0 : 2)
+    .slice(drive?.[0].length ?? linked.length)
     .split(/[\\/]+/)
     .filter((name) => name !== "");
-  if (names.length < (drive === null ? 1 : 2)) return null;
+  if (names.length < (drive === null ? 2 : 1)) return null;
   const parts = names.map((name) => {
     const encoded = encodeURI(name);
     return encoded === name
       ? escapeRegExp(name)
       : `(?:${escapeRegExp(name)}|${escapeRegExp(encoded)})`;
   });
-  const letter = drive?.[1] ?? "";
+  const letter = (drive?.[1] ?? drive?.[2] ?? "").toLowerCase();
+  // ドライブの文字は、大文字と小文字を区別しない OS でも 2 通りに書かれる
+  const either = `[${letter}${letter.toUpperCase()}]`;
+  const short = names.length < 2 ? "" : `|/${either}`;
   const head =
-    drive === null
-      ? ""
-      : String.raw`(?:(?:\\{2,4}\?\\{1,2})?${letter}:|/mnt/${letter}|/cygdrive/${letter}|/${letter})`;
+    drive !== null
+      ? String.raw`(?:(?:\\{2,4}\?\\{1,2})?${either}:|/mnt/${either}|/cygdrive/${either}${short})`
+      : /^\/(?:private\/)?(?:var|tmp|etc)\//.test(path)
+        ? "(?:/private)?"
+        : "";
   return `${FILE_URL}${head}${SEP}${parts.join(SEP)}`;
 }
 
@@ -95,7 +105,9 @@ export function createPathHider(input: {
     { path: tmpdir(), kind: "scratch" },
     ...homes.map((path) => ({ path, kind: "home" as const })),
   ];
-  const flags = process.platform === "linux" ? "gu" : "giu";
+  // Linux でも、WSL から見た Windows のドライブは大文字と小文字を区別しない
+  const flagsOf = (path: string): string =>
+    process.platform === "linux" && !/^\/mnt\/[a-z]\//.test(path) ? "gu" : "giu";
   const rules: { readonly pattern: RegExp; readonly replace: (...groups: string[]) => string }[] =
     [];
   const seen = new Set<string>();
@@ -111,6 +123,7 @@ export function createPathHider(input: {
     for (const { path } of known.filter((root) => root.kind === kind)) {
       const source = pathSource(path);
       if (source === null) continue;
+      const flags = flagsOf(path);
       if (kind === "worktrees") {
         rules.push({
           pattern: new RegExp(
