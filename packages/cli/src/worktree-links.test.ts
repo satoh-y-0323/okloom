@@ -14,8 +14,13 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { makeOutside } from "./testing/outside-link.ts";
-import { assertNoLinkedDirs, dropLinks, removeCreatedPath } from "./worktree-links.ts";
+import { LINK_KINDS, type LinkKind, linkTarget, makeOutside } from "./testing/outside-link.ts";
+import {
+  assertNoLinkedDirs,
+  dropLinks,
+  removeCreatedPath,
+  WorktreeLinksError,
+} from "./worktree-links.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "okloom-links-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -27,7 +32,7 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 let count = 0;
-function setup() {
+function setup(kind: LinkKind = "plain") {
   const root = join(dir, String(++count));
   const repo = join(root, "repo");
   mkdirSync(join(repo, "app", "src"), { recursive: true });
@@ -39,10 +44,10 @@ function setup() {
   writeFileSync(join(repo, "b.txt"), "b\n");
   git(repo, "add", "-A");
   git(repo, "commit", "--quiet", "-m", "初期");
-  const outside = makeOutside(join(root, "outside"), { "a.txt": "外\n", "keep.txt": "外\n" });
+  const outside = makeOutside(join(root, "outside"), { "a.txt": "外\n", "keep.txt": "外\n" }, kind);
   const link = (path: string): void => {
     rmSync(join(repo, path), { recursive: true, force: true });
-    symlinkSync(outside.dir, join(repo, path), "junction");
+    symlinkSync(outside.target, join(repo, path), "junction");
   };
   const restore = (): string[] => {
     const dropped = dropLinks(repo);
@@ -145,5 +150,35 @@ test("中のディレクトリを渡しても、worktree の全体のリンク�
     git(repo, "reset", "--hard", "--quiet", "HEAD");
     assert.equal(git(repo, "status", "--porcelain"), "");
     outside.assertKept(path);
+  }
+});
+
+test("どの種類のリンクも見分けて外す。自動マージの前の確かめと、作ったものの片付けも同じ", () => {
+  for (const kind of LINK_KINDS) {
+    const { repo, outside, link, restore } = setup(kind);
+    link("app/src");
+    assert.throws(() => assertNoLinkedDirs(repo, ["HEAD"]), WorktreeLinksError, kind);
+    assert.deepEqual(restore(), ["app/src"], kind);
+    assert.equal(git(repo, "status", "--porcelain"), "");
+    link("made");
+    removeCreatedPath(repo, "made/keep.txt", []);
+    assert.ok(!existsSync(join(repo, "made")), kind);
+    outside.assertKept(kind);
+  }
+});
+
+test("worktree のディレクトリそのものがリンクに替わっていれば、先のものに触れずに断る", () => {
+  for (const kind of LINK_KINDS) {
+    const { repo } = setup();
+    const at = join(dir, `root-link-${kind}`);
+    symlinkSync(linkTarget(repo, kind), at, "junction");
+    writeFileSync(join(repo, "made.txt"), "");
+    for (const run of [
+      () => dropLinks(at),
+      () => assertNoLinkedDirs(at, ["HEAD"]),
+      () => removeCreatedPath(at, "made.txt", []),
+    ])
+      assert.throws(run, WorktreeLinksError, kind);
+    assert.ok(existsSync(join(repo, "made.txt")));
   }
 });

@@ -15,6 +15,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { LINK_KINDS, linkTarget } from "./testing/outside-link.ts";
 import { guardWorktree } from "./worktree-guard.ts";
 import {
   discardScratchWorktree,
@@ -247,4 +248,21 @@ test("一時ディレクトリの worktree は、.git が壊れていても一�
   assert.ok(!existsSync(scratch));
   assert.ok(!git(repo, "worktree", "list").includes("scratch"));
   assertOutsideKept(outside);
+});
+
+test("worktree のパスが別の worktree へのリンクなら、先の worktree も登録も消さない", () => {
+  for (const kind of LINK_KINDS) {
+    const { repo, worktree, root, registration } = setup();
+    const other = join(root, "other");
+    git(repo, "worktree", "add", "--quiet", "--detach", other);
+    rmSync(worktree, { recursive: true, force: true });
+    symlinkSync(linkTarget(other, kind), worktree, "junction");
+    refuses(
+      () => removeWorktree(repo, worktree, { force: true }),
+      /worktree のディレクトリではない/,
+    );
+    assert.ok(existsSync(join(other, "app", "a.txt")) && existsSync(registration), kind);
+    removeWorktree(repo, other, { force: false });
+    assert.ok(!existsSync(other));
+  }
 });

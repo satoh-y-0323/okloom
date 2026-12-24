@@ -22,7 +22,7 @@ import { after, test } from "node:test";
 import { cleanRun } from "./clean.ts";
 import type { RunRecord } from "./records.ts";
 import { type CliRun, runCli } from "./testing/cli-run.ts";
-import { makeOutside } from "./testing/outside-link.ts";
+import { LINK_KINDS, linkTarget, makeOutside } from "./testing/outside-link.ts";
 
 const workDir = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-clean-worktree-")));
 after(() => rmSync(workDir, { recursive: true, force: true, maxRetries: 5 }));
@@ -67,8 +67,8 @@ function setup(name: string, evidence = "out/results") {
   const clean = (...args: string[]): CliRun => cleanIn(repo, ...args);
   const cleanIn = (cwd: string, ...args: string[]): CliRun =>
     runCli(["clean", ...args], { cwd, env: { ...baseEnv, OKLOOM_HOME: home } });
-  const record = (dir: string, worktree: string, status: string): void =>
-    write(repo, { [`.git/okloom/${dir}/run.json`]: JSON.stringify({ worktree, status }) });
+  const record = (dir: string, worktree: string, status: string, branch?: string): void =>
+    write(repo, { [`.git/okloom/${dir}/run.json`]: JSON.stringify({ worktree, status, branch }) });
   const branches = (): string => git(["branch", "--list", "okloom/*"], repo);
   return { root, repo, home, add, clean, cleanIn, record, branches };
 }
@@ -80,7 +80,8 @@ test("Okloom のブランチの worktree を 1 つだけ片付ける。変更が
   const outside = makeOutside(join(s.root, "outside"), { "keep.txt": "外\n" });
   write(worktree, { "new.txt": "" });
   symlinkSync(outside.dir, join(worktree, "link"), "junction");
-  s.record("scaffold/1", worktree, "failed");
+  s.record("scaffold/1", worktree, "failed", "okloom/scaffold-1");
+  s.record("scaffold/2", other, "failed", "okloom/scaffold-2");
 
   const refused = s.clean("--worktree", worktree);
   assert.equal(refused.status, 1, refused.detail);
@@ -113,10 +114,13 @@ test("Okloom の置き場所の中なら、ブランチのない worktree も片
 test("利用者の worktree・リポジトリの本体・worktree でない場所・ロックしたものは、--force でも消さない", () => {
   const s = setup("refuse");
   const mine = s.add("mine", "-b", "feature");
+  const reviewed = s.add("review", "-b", "okloom/issue-9-x");
   const locked = s.add("locked", "-b", "okloom/issue-1-x");
+  s.record("runs/1", locked, "passed", "okloom/issue-1-x");
   git(["worktree", "lock", locked], s.repo);
   for (const [path, reason] of [
     [mine, /Okloom が作った worktree ではありません/],
+    [reviewed, /Okloom が作った worktree ではありません/],
     [s.repo, /登録された worktree ではありません/],
     [s.home, /登録された worktree ではありません/],
     [locked, /ロックされた worktree/],
@@ -188,6 +192,7 @@ test("証拠の置き場所そのものがリンクなら、リンクだけを�
 test("カレントディレクトリが worktree の中なら、何も消さずに断る", () => {
   const s = setup("inside");
   const worktree = s.add("wt", "-b", "okloom/issue-4-x");
+  s.record("runs/4", worktree, "passed", "okloom/issue-4-x");
   mkdirSync(join(worktree, "sub"));
   for (const cwd of [worktree, join(worktree, "sub")]) {
     const result = s.cleanIn(cwd, "--worktree", worktree, "--force", "--branches");
@@ -202,6 +207,7 @@ test("カレントディレクトリが worktree の中なら、何も消さず�
 test("ディレクトリがもうない worktree は、登録を消してからブランチを消す", () => {
   const s = setup("gone");
   const worktree = s.add("wt", "-b", "okloom/issue-5-x");
+  s.record("runs/5", worktree, "passed", "okloom/issue-5-x");
   rmSync(worktree, { recursive: true, force: true });
   const dry = s.clean("--worktree", worktree, "--branches", "--dry-run");
   assert.equal(dry.status, 0, dry.detail);
@@ -216,6 +222,7 @@ test("ディレクトリがもうない worktree は、登録を消してから�
 test("断る worktree の中のプロセスは止めない。消すと決めたら止める。--dry-run も同じ確かめを通す", async () => {
   const s = setup("process");
   const worktree = s.add("wt", "-b", "okloom/issue-6-x");
+  s.record("runs/6", worktree, "passed", "okloom/issue-6-x");
   // 作業ディレクトリを読めない Windows でも見つかるよう、コマンドラインに worktree のパスを含める
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", worktree], {
     cwd: s.root,
@@ -243,4 +250,89 @@ test("断る worktree の中のプロセスは止めない。消すと決めた�
   assert.match(done.stdout, new RegExp(String(child.pid)), done.detail);
   await exited;
   assert.ok(!existsSync(worktree));
+});
+
+test("--branches で消すのは、実行記録のブランチが worktree のブランチと同じときだけ", () => {
+  const s = setup("branches");
+  git(["branch", "okloom/issue-7-other"], s.repo);
+  const switched = s.add("switched", "-b", "okloom/issue-7-x");
+  s.record("runs/7", switched, "passed", "okloom/issue-7-x");
+  git(["checkout", "--quiet", "okloom/issue-7-other"], switched);
+  const result = s.clean("--worktree", switched, "--branches");
+  assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /残します: ブランチ .*実行の記録と違います/, result.detail);
+  assert.match(s.branches(), /issue-7-other/);
+  assert.match(s.branches(), /issue-7-x/);
+
+  const unknown = s.add("home/repos/r/worktrees/8", "-b", "okloom/issue-8-x");
+  const kept = s.clean("--worktree", unknown, "--branches");
+  assert.equal(kept.status, 0, kept.detail);
+  assert.match(kept.stdout, /残します: ブランチ okloom\/issue-8-x/, kept.detail);
+  assert.ok(!existsSync(unknown));
+  assert.match(s.branches(), /issue-8-x/);
+});
+
+test("記録を読めない worktree と、実行中の実行の補助の worktree は、--force を付けるまで消さない", () => {
+  const s = setup("unknown");
+  const home = "home/repos/r/worktrees";
+  const cases: [string, RegExp][] = [];
+  const broken = s.add(`${home}/run-a`, "-b", "okloom/issue-10-x");
+  write(s.repo, { ".git/okloom/runs/run-a/run.json": '{"worktree":' });
+  cases.push([broken, /実行記録を読めない/]);
+  const missing = s.add(`${home}/run-b`, "--detach");
+  mkdirSync(join(s.repo, ".git", "okloom", "poc", "3", "run-b"), { recursive: true });
+  cases.push([missing, /実行記録を読めない/]);
+  const parent = join(s.root, home, "run-c");
+  s.record("runs/run-c", parent, "running", "okloom/issue-11-x");
+  for (const suffix of ["perf-base", "base", "staging-cleanup"])
+    cases.push([s.add(`${home}/run-c-${suffix}`, "--detach"), /実行中（running）/]);
+  cases.push([s.add(`${home}/run-a-base`, "--detach"), /実行記録を読めない/]);
+  for (const [worktree, reason] of cases) {
+    const refused = s.clean("--worktree", worktree);
+    assert.equal(refused.status, 1, refused.detail);
+    assert.match(refused.stderr, reason, refused.detail);
+    assert.ok(existsSync(worktree));
+    const forced = s.clean("--worktree", worktree, "--force");
+    assert.equal(forced.status, 0, forced.detail);
+    assert.ok(!existsSync(worktree));
+  }
+});
+
+test("worktree のパスが別の場所へのリンクなら、その場所のプロセスもファイルも変えずに断る", async () => {
+  for (const kind of LINK_KINDS) {
+    const s = setup(`linked-${kind}`);
+    const worktree = s.add("wt", "-b", "okloom/issue-12-x");
+    const other = s.add("other", "-b", "feature");
+    s.record("runs/12", worktree, "passed", "okloom/issue-12-x");
+    rmSync(worktree, { recursive: true, force: true });
+    symlinkSync(linkTarget(other, kind), worktree, "junction");
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", other], {
+      cwd: s.root,
+      stdio: "ignore",
+    });
+    const exited = once(child, "exit");
+    try {
+      const run = {
+        worktree,
+        branch: "okloom/issue-12-x",
+        projectDir: ".",
+        base: { commit: git(["rev-parse", "HEAD"], s.repo) },
+      } as unknown as RunRecord;
+      for (const force of [false, true]) {
+        const args = ["--worktree", worktree, "--branches", ...(force ? ["--force"] : [])];
+        const result = s.clean(...args);
+        assert.equal(result.status, 1, result.detail);
+        assert.doesNotMatch(result.stdout, /プロセス/, result.detail);
+        const all = await cleanRun(s.repo, run, { branches: true, force, dryRun: false });
+        assert.deepEqual([all.removed, all.processes], [[], []]);
+        assert.equal(all.failed.length, 2);
+      }
+      assert.ok(child.exitCode === null && child.signalCode === null);
+      assert.ok(existsSync(join(other, "a.txt")));
+      assert.match(s.branches(), /issue-12-x/);
+    } finally {
+      child.kill("SIGKILL");
+      await exited;
+    }
+  }
 });

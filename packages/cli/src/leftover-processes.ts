@@ -19,7 +19,7 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { withRealPath } from "./real-path.ts";
+import { isLink, withRealPath } from "./real-path.ts";
 import { cacheRootOf } from "./sandbox-cache.ts";
 import { createRedactor } from "./trace.ts";
 
@@ -123,7 +123,9 @@ function normalize(path: string): string {
 
 /** worktree のパスの書き方（渡したもの・実体）を、比べる形で */
 function dirForms(dir: string): string[] {
-  return [...new Set(withRealPath(dir).map(normalize))].filter((form) => form !== "");
+  return [...new Set((isLink(dir) ? [dir] : withRealPath(dir)).map(normalize))].filter(
+    (form) => form !== "",
+  );
 }
 
 /** path が dir そのものか、その下か */

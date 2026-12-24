@@ -32,6 +32,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, sep } from "node:path";
+import { isLink } from "./real-path.ts";
 import type { CacheShare } from "./stack-pack.ts";
 
 /** 移す環境変数 1 つ */
@@ -136,12 +137,13 @@ const ENTRY = /^(base|base-new|base-next|(use|tool|run)-\d+)$/;
  */
 export function leftCacheOf(worktree: string): string | null {
   const root = cacheRootOf(worktree);
-  if (lstatSync(root, { throwIfNoEntry: false })?.isDirectory() !== true) return null;
+  if (isLink(root) || lstatSync(root, { throwIfNoEntry: false })?.isDirectory() !== true)
+    return null;
   return readdirSync(root).every((name) => ENTRY.test(name)) ? root : null;
 }
 
 function makeWritable(dir: string): void {
-  if (!existsSync(dir) || !lstatSync(dir).isDirectory()) return;
+  if (!existsSync(dir) || isLink(dir) || !lstatSync(dir).isDirectory()) return;
   chmodSync(dir, 0o700);
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) makeWritable(join(dir, entry.name));

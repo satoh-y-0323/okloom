@@ -8,6 +8,7 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isLink } from "./real-path.ts";
 import { removeTree } from "./sandbox-cache.ts";
 import { guardedWorktreeOf, worktreeGit } from "./worktree-guard.ts";
 
@@ -36,11 +37,15 @@ function git(args: readonly string[], cwd: string): string {
   return result.stdout;
 }
 
-/** 実体のパス。まだない（もうない）パスは、あるところまでの親の実体のパスで決める */
+/**
+ * 実体のパス。path そのものがリンクなら、先ではなくリンクのある場所を返す。まだない（もうない）パスは、あるところまでの親の
+ * 実体のパスで決める
+ */
 export function canonical(path: string): string | null {
-  for (let head = resolve(path); ; head = dirname(head)) {
+  const full = resolve(path);
+  for (let head = isLink(full) ? dirname(full) : full; ; head = dirname(head)) {
     try {
-      return join(realpathSync.native(head), relative(head, resolve(path)));
+      return join(realpathSync.native(head), relative(head, full));
     } catch {
       if (dirname(head) === head) return null;
     }
@@ -133,6 +138,7 @@ export function isRegisteredWorktree(repoDir: string, worktree: string): boolean
 export function isEmptyDir(path: string): boolean {
   return (
     lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true &&
+    !isLink(path) &&
     readdirSync(path).length === 0
   );
 }
@@ -160,8 +166,8 @@ export function assertRemovable(
     );
   }
   const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (stat === undefined) return found;
-  if (!stat.isDirectory() || isInside(root, commonDir)) {
+  if (stat === undefined && !isLink(path)) return found;
+  if (stat?.isDirectory() !== true || isLink(path) || isInside(root, commonDir)) {
     throw new WorktreeRemovalError(`worktree のディレクトリではないので消しません: ${path}`);
   }
   if (isEmptyDir(root)) return found;

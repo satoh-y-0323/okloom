@@ -8,6 +8,7 @@
  */
 import { lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isLink } from "./real-path.ts";
 
 /** worktree の git の設定が、作ったときから変わっている */
 export class WorktreeChangedError extends Error {
@@ -31,7 +32,24 @@ type GuardedFile = ".git" | (typeof GIT_DIR_FILES)[number];
 /** worktree ごとの git のディレクトリの中の、git の読む場所と設定を決めるファイル */
 export const GIT_DIR_FILES = ["commondir", "gitdir", "config.worktree"] as const;
 
+/** 控えた worktree。実体のパスと、控えたときに渡されたパスの両方で引く */
 const guarded = new Map<string, GuardedWorktree>();
+
+const keyOf = (path: string): string =>
+  process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
+
+function remember(worktree: string, found: GuardedWorktree): void {
+  for (const path of [worktree, found.root]) guarded.set(keyOf(path), found);
+}
+
+/** path か、その上のディレクトリで控えたもの */
+function lookUp(path: string): GuardedWorktree | null {
+  for (let dir = resolve(path); ; dir = dirname(dir)) {
+    const found = guarded.get(keyOf(dir));
+    if (found !== undefined) return found;
+    if (dirname(dir) === dir) return null;
+  }
+}
 
 function realOrNull(path: string): string | null {
   try {
@@ -44,7 +62,7 @@ function realOrNull(path: string): string | null {
 function kindOf(path: string): "file" | "directory" | "link" | "other" | null {
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (stat === undefined) return null;
-  if (stat.isSymbolicLink()) return "link";
+  if (isLink(path)) return "link";
   return stat.isFile() ? "file" : stat.isDirectory() ? "directory" : "other";
 }
 
@@ -82,19 +100,15 @@ export function guardWorktree(worktree: string): void {
   if (found === null) {
     throw new WorktreeChangedError(`worktree の git の設定を読めません: ${worktree}`);
   }
-  guarded.set(found.root, found);
+  remember(worktree, found);
 }
 
-/** パスを含む、控えた worktree */
+/** パスを含む、控えた worktree。控えた後に別の場所を指すようになったパスでも、控えたものを返す */
 export function guardedWorktreeOf(path: string): GuardedWorktree | null {
   if (guarded.size === 0) return null;
   const real = realOrNull(path);
   if (real === null) return null;
-  for (let dir = real; ; dir = dirname(dir)) {
-    const found = guarded.get(dir);
-    if (found !== undefined) return found;
-    if (dirname(dir) === dir) return null;
-  }
+  return lookUp(path) ?? lookUp(real);
 }
 
 /** パスを含む worktree。控えていれば控えたもの、なければいまの形から読む（ふつうのチェックアウトなら null） */
@@ -112,6 +126,9 @@ export function worktreeOf(path: string): GuardedWorktree | null {
 function changeOf(entry: GuardedWorktree, cwd: string): string | null {
   const where = (name: GuardedFile): string =>
     name === ".git" ? join(entry.root, name) : join(entry.gitDir, name);
+  const real = realOrNull(cwd);
+  if (isLink(entry.root) || realOrNull(entry.root) !== entry.root) return "worktree のディレクトリ";
+  if (real !== null && !isWithin(entry.root, real)) return "コマンドを動かすディレクトリ";
   if (realOrNull(entry.gitDir) !== entry.gitDir) return "worktree ごとの git のディレクトリ";
   for (const name of [".git", ...GIT_DIR_FILES] as const) {
     if (textOf(where(name)) !== entry.files[name]) return name;
@@ -128,7 +145,7 @@ function changeOf(entry: GuardedWorktree, cwd: string): string | null {
   ];
   if (logs.some((path) => kindOf(path) === "link")) return "ブランチの記録";
   // worktree のルートからコマンドのディレクトリまでの間に、ほかの git のディレクトリがないこと
-  const below = relative(entry.root, realOrNull(cwd) ?? entry.root);
+  const below = relative(entry.root, real ?? entry.root);
   for (const dir of pathsDown(entry.root, below.split(sep).join("/"))) {
     if (kindOf(join(dir, ".git")) !== null) return "プロジェクトのディレクトリの .git";
     if (["HEAD", "objects", "refs"].every((name) => kindOf(join(dir, name)) !== null)) {
@@ -136,6 +153,11 @@ function changeOf(entry: GuardedWorktree, cwd: string): string | null {
     }
   }
   return null;
+}
+
+function isWithin(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
 /** base の下の path へたどる途中と終わりのパス（base は含まない） */
@@ -200,7 +222,7 @@ export function worktreeGit(args: readonly string[], cwd: string): string[] {
  * 共通ディレクトリの worktrees/ の中から、この worktree を指すものを探して照らし合わせる
  */
 export function guardLeftWorktree(worktree: string, repoCommonDir: string): boolean {
-  const found = readWorktree(worktree);
+  const found = isLink(worktree) ? null : readWorktree(worktree);
   const common = realOrNull(repoCommonDir);
   if (found === null || found.commonDir !== common) return false;
   if (realOrNull(found.files.gitdir) !== join(found.root, ".git")) return false;
@@ -208,6 +230,6 @@ export function guardLeftWorktree(worktree: string, repoCommonDir: string): bool
   const config = found.files["config.worktree"];
   if (config !== "" && config !== textOf(join(common, "config.worktree"))) return false;
   if (changeOf(found, found.root) !== null) return false;
-  guarded.set(found.root, found);
+  remember(worktree, found);
   return true;
 }

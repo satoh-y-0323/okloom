@@ -7,8 +7,9 @@
  * - 残っている変更を捨ててはいけない所（自動マージの取り込み）は、assertNoLinkedDirs で確かめ、あれば git を動かさない
  */
 import { spawnSync } from "node:child_process";
-import { lstatSync, rmSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { isLink } from "./real-path.ts";
 import { worktreeGit } from "./worktree-guard.ts";
 
 /** リンクのために、worktree を書き換えずに止めた */
@@ -31,12 +32,17 @@ function git(args: readonly string[], cwd: string): string {
   return result.stdout;
 }
 
-function isLink(path: string): boolean {
-  return lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+/** worktree のディレクトリそのものがリンクに替わっていれば、中のものに触れずに投げる */
+function assertNotLink(dir: string): void {
+  if (isLink(dir))
+    throw new WorktreeLinksError(
+      "worktree のディレクトリがリンクに替わっているので、何も変えずに止めました",
+    );
 }
 
 /** worktree のルート。渡されたのが中のディレクトリでも、パスをルートからにそろえる */
 function rootOf(dir: string): string {
+  assertNotLink(dir);
   return resolve(git(["rev-parse", "--show-toplevel"], dir).trim());
 }
 
@@ -108,6 +114,7 @@ export function assertNoLinkedDirs(dir: string, commits: readonly string[]): voi
  * before は、コマンドの前からあった管理外のパス。前からあったリンクの下のものには触れない
  */
 export function removeCreatedPath(worktree: string, path: string, before: Iterable<string>): void {
+  assertNotLink(worktree);
   const parts = path.split("/").filter((part) => part !== "");
   for (let depth = 1; depth < parts.length; depth++) {
     const above = parts.slice(0, depth).join("/");

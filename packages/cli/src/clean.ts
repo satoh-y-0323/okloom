@@ -95,9 +95,10 @@ okloom eval・okloom compare の採点（okloom/evals/）が残した worktree �
 消して worktree は片付けない。まだ動いている実行の印を消すと、マージが重なったり Issue を二重に取り込んだり
 するので、持ち主の実行が止まっていることを確かめてから使う。
 
---worktree で消すのは、このリポジトリに登録された worktree のうち、Okloom が作ったもの（okloom/ で始まる
-ブランチか、Okloom のホームの worktree の置き場所の中）だけ。ロックした worktree は消さない。動いている採点の
-worktree も消さない。実行記録が実行中（running）のものは、止まっていることを確かめてから --force を付ける。
+--worktree で消すのは、このリポジトリに登録された worktree のうち、Okloom が作ったもの（Okloom のホームの
+worktree の置き場所の中か、使った実行の記録があるもの）だけ。ロックした worktree は消さない。動いている採点の
+worktree も消さない。実行記録が実行中（running）か読めないものは、止まっていることを確かめてから --force を
+付ける。--branches で消すのは、実行記録に書いたブランチが worktree のブランチと同じときだけ。
 
 終了コード: 0 = 片付けた（片付けるものがなかった）、1 = 消せないもの・片付けられない一時環境があった
 
@@ -520,25 +521,51 @@ function inOkloomHome(path: string): boolean {
   return parts.length === 3 && parts[1] === "worktrees";
 }
 
-/** worktree を使った実行の記録（run.json）のある場所。okloom/ の下の、実行・採点・骨組み・PoC・事案の記録から探す */
-function recordsOfWorktree(
-  stateDir: string,
-  worktree: string,
-): { readonly dir: string; readonly status: unknown; readonly record: RunRecord | null }[] {
-  const wanted = canonical(worktree);
-  const found: { dir: string; status: unknown; record: RunRecord | null }[] = [];
+type FoundRecord = {
+  readonly dir: string;
+  /** 記録の status。run.json がないか読めなければ null */
+  readonly status: unknown;
+  /** この worktree そのものの記録か。false は、`<実行の worktree>-<用途>` の補助の worktree を作った実行の記録 */
+  readonly own: boolean;
+  readonly branch: string | null;
+  readonly record: RunRecord | null;
+};
+
+/**
+ * worktree を使った実行の記録（run.json）。okloom/ の下の、実行・採点・骨組み・PoC・事案の記録から探す。記録のディレクトリと
+ * worktree はどちらも実行 ID の名前なので、run.json を読めなくても名前が合えば、分からない記録として返す
+ */
+function recordsOfWorktree(stateDir: string, worktree: string): FoundRecord[] {
+  const wanted = canonical(worktree) ?? resolve(worktree);
+  const relationOf = (path: string): "own" | "helper" | null =>
+    path === wanted ? "own" : wanted.startsWith(`${path}-`) ? "helper" : null;
+  const found: FoundRecord[] = [];
   const visit = (dir: string, depth: number): void => {
     const entries = readdirSync(dir, { withFileTypes: true });
-    if (entries.some((entry) => entry.isFile() && entry.name === RUN_RECORD_FILE)) {
-      let value: { worktree?: unknown; status?: unknown } | null;
+    const named = relationOf(join(dirname(wanted), basename(dir)));
+    const hasRecord = entries.some((entry) => entry.name === RUN_RECORD_FILE);
+    if (hasRecord || named !== null) {
+      let value: { worktree?: unknown; status?: unknown; branch?: unknown } | null = null;
       try {
         value = JSON.parse(readFileSync(join(dir, RUN_RECORD_FILE), "utf8"));
       } catch {
+        // 読めない記録は、名前で決める
+      }
+      if (typeof value?.worktree !== "string") {
+        if (named !== null)
+          found.push({ dir, status: null, own: named === "own", branch: null, record: null });
         return;
       }
-      if (typeof value?.worktree !== "string" || canonical(value.worktree) !== wanted) return;
+      const relation = relationOf(canonical(value.worktree) ?? resolve(value.worktree));
+      if (relation === null) return;
       const parsed = parseRunRecord(value);
-      found.push({ dir, status: value.status, record: parsed.ok ? parsed.value : null });
+      found.push({
+        dir,
+        status: value.status ?? null,
+        own: relation === "own",
+        branch: typeof value.branch === "string" ? value.branch : null,
+        record: parsed.ok ? parsed.value : null,
+      });
       return;
     }
     if (depth === 0) return;
@@ -561,20 +588,20 @@ async function cleanOneWorktree(
     return 1;
   };
   let target: ReturnType<typeof registeredWorktree>;
-  let records: ReturnType<typeof recordsOfWorktree>;
+  let records: FoundRecord[];
   try {
     target = registeredWorktree(path, cwd);
     if (target === null) {
       return refuse("このリポジトリに登録された worktree ではありません（本体は消しません）");
     }
-    if (target.branch?.startsWith("okloom/") !== true && !inOkloomHome(target.path)) {
-      return refuse(
-        "Okloom が作った worktree ではありません（ブランチが okloom/ で始まらず、Okloom の置き場所の中でもありません）",
-      );
-    }
     records = recordsOfWorktree(join(runsDirOf(cwd), ".."), target.path);
   } catch (error) {
     return refuse(error instanceof Error ? error.message : String(error));
+  }
+  if (!inOkloomHome(target.path) && !records.some((found) => found.status !== null)) {
+    return refuse(
+      "Okloom が作った worktree ではありません（Okloom の置き場所の中になく、使った実行の記録もありません）",
+    );
   }
   for (const { dir, status } of records) {
     const evalDir = join(dir, "..", "..");
@@ -583,18 +610,22 @@ async function cleanOneWorktree(
       if (liveness.state === "alive") return refuse(`採点が動いています（${liveness.reason}）`);
       if (liveness.state !== "unknown") continue;
     }
-    if (status === "running" && !options.force) {
-      return refuse(
-        "実行記録が実行中（running）です。止まっていることを確かめてから、--force を付けてください",
-      );
-    }
+    if (options.force || (status !== "running" && status !== null)) continue;
+    return refuse(
+      `${status === null ? "実行記録を読めないので、終わったか分かりません" : "実行記録が実行中（running）です"}。止まっていることを確かめてから、--force を付けてください`,
+    );
   }
+  // 消すブランチは、この worktree の実行の記録で決める。worktree のいまのブランチは、後から替えられる
+  const own = records.filter((found) => found.own);
+  const recorded = own.length === 1 ? (own[0]?.branch ?? null) : null;
+  const branch =
+    recorded?.startsWith("okloom/") === true && recorded === target.branch ? recorded : null;
   const result = await cleanTarget(
     cwd,
     {
       worktree: target.path,
-      branch: target.branch?.startsWith("okloom/") === true ? target.branch : null,
-      record: records.find((found) => found.record !== null)?.record ?? null,
+      branch,
+      record: own.find((found) => found.record !== null)?.record ?? null,
     },
     options,
   );
@@ -603,6 +634,12 @@ async function cleanOneWorktree(
     output.stdout(`${options.dryRun ? "消すもの" : "消しました"}: ${item}\n`);
   }
   for (const item of result.failed) output.stderr(`消せません: ${item}\n`);
+  if (options.branches && branch === null && (target.branch ?? recorded) !== null) {
+    const kept = [...new Set([target.branch, recorded])].filter((name) => name !== null);
+    output.stdout(
+      `残します: ブランチ ${kept.join("・")}（${recorded === null ? "この worktree の実行の記録から、消してよいブランチを決められません" : "worktree のブランチが、実行の記録と違います"}。要らなければ、中身を確かめてから git branch -D で消してください）\n`,
+    );
+  }
   return result.failed.length === 0 ? 0 : 1;
 }
 
