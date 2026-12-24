@@ -295,12 +295,20 @@ export function classify(text: string, name: string | null = null): Category[] |
 }
 
 /**
+ * 仮想の画面の中で動かす `xvfb-run` と、そのオプション（値は引用符で囲んだものも）。外して、中のコマンドで種類を決める（#431）
+ */
+const XVFB_RUN =
+  /^xvfb-run(?:\s+(?:-a?[efnpsw]|--(?:error-file|auth-file|server-num|xauth-protocol|server-args|wait))\s+(?:"[^"]*"|'[^']*'|\S+)|\s+-(?:"[^"]*"|'[^']*'|[^\s"'])*)*\s+/;
+
+/**
  * Okloom が道具の知識を持たない言語のコマンドの種類。オプションとその値（`--tests`・`-p <名前>` など）の中の語は、道具に
  * よって意味が違うので見ない。見るのは、道具の名前とサブコマンド（最初のオプションより前の語）だけにして、同じ道具の
  * コマンドの判定がオプションで変わらないようにする。E2E かどうかは、名前で決めるものなので全体を見る（#409）
  */
 function classifyForeign(command: string): Category[] | "rewrites" {
-  const parts = command.split(/&&|\|\||[;|]/).map((p) => p.trim().split(/\s+/));
+  const parts = command
+    .split(/&&|\|\||[;|]/)
+    .map((p) => p.trim().replace(XVFB_RUN, "").split(/\s+/));
   if (parts.some((words) => words.some((w) => KNOWN_RUNNERS.has(w) || w === "node"))) {
     return classify(command);
   }

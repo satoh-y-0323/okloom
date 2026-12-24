@@ -38,7 +38,7 @@ Playwright の Electron の機能（`_electron.launch`）で、テストごと�
 - データの置き場所：テストごとの一時ディレクトリ（`NOTES_USER_DATA`）。利用者のメモや設定に触れない
 - OS のファイルのダイアログ：テストは main プロセスの `dialog.showSaveDialog`・`showOpenDialog` を差し替え、選んだことにするパスを返す（ダイアログは OS の部品で、画面の操作では動かせないため）。ダイアログに渡したファイル名も確かめる
 - OS ごとの違い：ショートカットは `ControlOrMeta`（macOS は Command、ほかは Ctrl）で押す。書き出しのファイル名は、どの OS でも使えない文字（`\ / : * ? " < > |`）を `_` にする。改行は LF のまま書く
-- 画面のない Linux：`xvfb-run -a npm run e2e` のように仮想の画面で動かす。Ubuntu 24.04 以降は、AppArmor が Electron の sandbox を止めるので、`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` が要る（CI のジョブもそうしている）。Windows と macOS はそのまま動き、テストの間だけウィンドウが出る
+- 画面のない Linux：`xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset" npm run e2e` のように仮想の画面で動かす。`-noreset` がないと、仮想の画面はつながっているアプリがなくなるたびにリセットされ、そのとき起動の途中だった次のアプリが `Missing X server or $DISPLAY` でたまに落ちる（`--server-args` は既定の引数を置き換えるので、画面の大きさも書く）。Ubuntu 24.04 以降は、AppArmor が Electron の sandbox を止めるので、`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` が要る（CI のジョブもそうしている）。Windows と macOS はそのまま動き、テストの間だけウィンドウが出る
 
 証拠は `e2e-results/`（git の対象外）に書きます。評価役が変更の証拠として見る想定です。
 

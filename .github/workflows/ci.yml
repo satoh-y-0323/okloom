@@ -187,6 +187,8 @@ jobs:
   # デスクトップアプリのサンプル（docs/decisions.md「M7 #234」）。E2E は Playwright で本物の Electron のアプリを
   # 起動して画面を操作し、スクリーンショットと操作の記録を残す。画面の扱いが OS ごとに違うので 3 つの OS で回す。
   # Linux は仮想の画面（xvfb-run）の中で動かす。Windows と macOS のランナーには画面のあるセッションがある
+  # Xvfb の -noreset は、アプリを閉じた直後に起動した次のアプリの接続が、画面のリセットで切られないようにする
+  # （docs/decisions.md「#431」）。--server-args は xvfb-run の既定の引数を置き換えるので、画面の大きさも書く
   # OS の組み合わせ（ubuntu-latest・windows-latest・macos-latest）は scripts/ci-jobs.ts の表に書き、選んだものだけを動かす
   example-desktop-ts:
     name: examples/desktop-ts (check, E2E, ${{ matrix.os }})
@@ -223,7 +225,7 @@ jobs:
       - run: npm run check
       - name: npm run e2e
         run: |
-          if [ "$RUNNER_OS" = "Linux" ]; then xvfb-run -a npm run e2e; else npm run e2e; fi
+          if [ "$RUNNER_OS" = "Linux" ]; then xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset" npm run e2e; else npm run e2e; fi
       # 検証ゲートがスクリーンショットと操作の記録を証拠に集めることと、init がコマンド・デスクトップの観点を作り、
       # 差分テストの対象にしないことを確かめる。Ubuntu だけで回す（ほかのサンプルと同じ）
       - name: gate and init (packages/cli/src/gate.samples.e2e.test.ts, init.samples.e2e.test.ts)
@@ -235,7 +237,7 @@ jobs:
         run: |
           npm ci
           npm run build
-          xvfb-run -a node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
+          xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset" node --import ./scripts/test-env.ts --test packages/cli/src/gate.samples.e2e.test.ts packages/cli/src/init.samples.e2e.test.ts
 
   # スマホのアプリのサンプル（docs/decisions.md「M7 #235」）。E2E は、新しく起動したエミュレーター（Android）か
   # シミュレーター（iOS）に本物のアプリを入れ、Maestro で画面を操作する。iOS は macOS でしか動かないので、Android は
