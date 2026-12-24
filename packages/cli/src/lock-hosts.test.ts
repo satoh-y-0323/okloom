@@ -186,6 +186,35 @@ test("lockHosts：ネットワークの中に届きうるホストは許さず�
   assert.deepEqual(decide(lock, { allow: hosts }).record.notAllowed, []);
 });
 
+test("lockHosts：1 つのホストを指す名前だけを許し、ほかは理由を示す", () => {
+  const urls = [
+    "https://*.com/a.tgz",
+    "https://*.amazonaws.com/a.tgz",
+    "git+ssh://git@*.example.com:8443/o/r.git",
+    "https://a_b.example.com/a.tgz",
+    "git+ssh://git@日本.example.com/o/r.git",
+    "http://[2001:db8::1]:8080/a.tgz",
+    "https://a..example.com/a.tgz",
+  ];
+  const found = decide({
+    "package-lock.json": resolved("https://npm.corp.example/a.tgz", ...urls),
+  });
+  assert.deepEqual(found.hosts, ["npm.corp.example"]);
+  assert.deepEqual(found.record.baseSetupOnly, []);
+  const reasons = new Map(found.record.notAllowed.map((item) => [item.host, item.reason]));
+  assert.deepEqual([...reasons.keys()].sort(), urls.map((url) => fetchHost(url) ?? "").sort());
+  for (const [host, reason] of reasons) {
+    assert.match(
+      reason,
+      host.startsWith("[") ? /IP アドレス/ : /1 つのホストを指す名前ではない/,
+      host,
+    );
+  }
+  // 日本語の名前は、xn-- の形にそろえてから見る
+  const idn = decide({ "package-lock.json": resolved("https://日本.example.com/a.tgz") });
+  assert.deepEqual(idn.hosts, ["xn--wgv71a.example.com"]);
+});
+
 test("lockHosts：形を読めない・中身を読めない lock ファイルは、許すものを足さずに示す", () => {
   const found = decide({ "package-lock.json": "<<<<<<< HEAD", "uv.lock": null });
   assert.deepEqual(found.hosts, []);

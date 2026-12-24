@@ -34,6 +34,16 @@ export function insideHostReason(entry: string): string | null {
   return null;
 }
 
+/** 英数字とハイフンの語を点でつないだ、1 つのホストを指す名前（日本語などの名前は `xn--` の形） */
+const SINGLE_HOST = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/;
+
+/** 1 つのホストを指す名前でなければ、その理由。IP アドレスは insideHostReason が見分ける */
+export function notSingleHostReason(entry: string): string | null {
+  return SINGLE_HOST.test(splitHost(entry).host.toLowerCase())
+    ? null
+    : "1 つのホストを指す名前ではない（英数字・ハイフン・点だけの名前を許します。日本語などの名前は `xn--` の形）";
+}
+
 /** 人が設定に書いた接続先（ワイルドカード・ポート付きを含む）が、entry を許しているか */
 export function coveredBy(allow: readonly string[], entry: string): boolean {
   const seen = splitHost(entry.toLowerCase());

@@ -6,7 +6,7 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { coveredBy, insideHostReason } from "./hosts.ts";
+import { coveredBy, insideHostReason, notSingleHostReason } from "./hosts.ts";
 import type { LockPath, PackCachedEnv, PackLockFetch, StackPack } from "./stack-pack.ts";
 import { parseToml } from "./toml.ts";
 
@@ -136,7 +136,7 @@ export function lockHosts(options: {
       for (const host of found) {
         if (registries.includes(host)) continue;
         if (coveredBy(settings.deny, host) || coveredBy(settings.allow, host)) continue;
-        const reason = insideHostReason(host);
+        const reason = insideHostReason(host) ?? notSingleHostReason(host);
         if (reason !== null) notAllowed.set(host, reason);
         else if (broad(host) || redirects.some((item) => item.to.includes(host))) {
           baseSetupOnly.add(host);
@@ -172,7 +172,7 @@ export function lockNotes(record: LockRecord | undefined): string[] {
         ]),
     ...record.notAllowed.map(
       ({ host, reason }) =>
-        `lock ファイルの取得先の \`${host}\` は許していません：${reason}。要るなら、名前（FQDN）で届くレジストリにするか、人が設定の sandbox.allow に足してください`,
+        `lock ファイルの取得先の \`${host}\` は許していません：${reason}。要るなら、1 つのホストを指す名前（FQDN）で届くレジストリにするか、そのホストを人が設定の sandbox.allow に足してください`,
     ),
     ...(record.unreadable.length === 0
       ? []

@@ -407,7 +407,7 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
 - **lock ファイルの取得先（#421）**：ベースのコミットの lock ファイルから、スタックパックの `lockFetch` に書いた取得先の項目だけを読む（`packages/cli/src/lock-hosts.ts`）。`okloom run` も `okloom eval` の採点も同じ（`run.ts` の `openWorktreeSandbox`）で、実行の途中では変わらない
   - 社内のレジストリなどのホストは、パックのレジストリと同じ段で許す
   - 誰でも中身を置けるホスト（`BROAD_HOSTS`。GitHub の git の依存など）とその転送先は、作業役の起動の前の setup にだけ許す。後の段は、そのとき取った依存のキャッシュで動く。npm には、そのときだけ `npm_config_prefer_offline` を渡す（`lockFetch` の `cachedEnv`）
-  - localhost・IP アドレス・クラウドのメタデータの窓口・点のない 1 語のホスト名は許さない（`packages/cli/src/hosts.ts`。#374 の案と同じ基準）
+  - 1 つのホストを指す名前だけを許す。localhost・IP アドレス・クラウドのメタデータの窓口・点のない 1 語のホスト名は許さない（`packages/cli/src/hosts.ts`。#374 の案と同じ基準）
   - 取得先を読めない lock ファイルがあれば、パックのレジストリだけを許して進む
   - setup にだけ許したもの・許さなかったもの・読めなかったファイルは、直し方と一緒に、端末・`run.json` の `sandbox.lock`・PR の本文に残す
 - **書き込みを許す場所**：コマンドの作業ディレクトリ・worktree・git の共通ディレクトリの中の `objects`・`refs`・`logs`（reftable のリポジトリは `reftable` も）と自分の worktree の分（`worktrees/<名前>`。git の読む場所と設定を決めるファイルを除く）・一時ディレクトリ・設定の `sandbox.allowWrite`。claude の段は、さらに Claude Code の場所（`~/.claude` か `CLAUDE_CONFIG_DIR`）の中の `projects`・`session-env`・`sessions`・`shell-snapshots` と、claude の状態・ログの場所と、その実行の記録の置き場所。差分テストの報告・性能の結果・記録し直しの結果は、それぞれ専用のディレクトリにだけ書ける。Okloom と srt の入っている場所には書けない。依存のキャッシュとブラウザの置き場所も家には書かせず、実行ごとの場所に移す（次の項目）。observe は書き込みを制限せず、この範囲の外への書き込みを記録するだけ
