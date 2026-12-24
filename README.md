@@ -3,7 +3,7 @@
 **Okloom** (pronounced "oh-kay-loom") is a general-purpose harness for running Claude Code unattended.
 The name combines **O**mni (general-purpose), **K**aizen (continuous improvement), and **Loom** (the self-stopping automatic loom behind Toyota's *jidoka*).
 
-> Status: 0.3.0 (first published as 0.1.0). Milestones M1–M6 of the [roadmap](docs/roadmap.md) (minimal loop, integration and safety, onboarding, evals, strategy selector and parallel runs, incident response) are done, and M7 (more app types, GitLab, local trial mode, organization packs, audit log and emergency stop, team use and dashboards) is in progress. Expect breaking changes while the version is 0.x. The design is in [docs/architecture.md](docs/architecture.md) (Japanese).
+> Status: 0.4.0 (first published as 0.1.0). Milestones M1–M6 of the [roadmap](docs/roadmap.md) (minimal loop, integration and safety, onboarding, evals, strategy selector and parallel runs, incident response) are done, and M7 (more app types, GitLab, local trial mode, organization packs, audit log and emergency stop, team use and dashboards) is in progress. Expect breaking changes while the version is 0.x. The design is in [docs/architecture.md](docs/architecture.md) (Japanese).
 
 ## Quick start
 
@@ -187,7 +187,7 @@ MIT
 Okloom（オーケールーム）は、Claude Code で無人運転するための汎用ハーネスです。
 名前は Omni（汎用）＋ Kaizen（改善）＋ Loom（トヨタの自働化の原点である自動織機）から取っています。
 
-いまの版は 0.3.0 です（最初の公開は 0.1.0）。[ロードマップ](docs/roadmap.md)の M1〜M6（最小のループ・統合と安全・立ち上げフェーズ・Eval と改善・戦略セレクタと並列・障害対応）が終わり、M7（アプリの種類を増やす・GitLab・お試しモード・組織パック・監査ログと緊急停止・チームで使う・ダッシュボード）を進めています。0.x の間は、使い方が変わることがあります。設計の全体像は [docs/architecture.md](docs/architecture.md)、決定事項は [docs/decisions.md](docs/decisions.md) を参照してください。
+いまの版は 0.4.0 です（最初の公開は 0.1.0）。[ロードマップ](docs/roadmap.md)の M1〜M6（最小のループ・統合と安全・立ち上げフェーズ・Eval と改善・戦略セレクタと並列・障害対応）が終わり、M7（アプリの種類を増やす・GitLab・お試しモード・組織パック・監査ログと緊急停止・チームで使う・ダッシュボード）を進めています。0.x の間は、使い方が変わることがあります。設計の全体像は [docs/architecture.md](docs/architecture.md)、決定事項は [docs/decisions.md](docs/decisions.md) を参照してください。
 
 ### クイックスタート
 
