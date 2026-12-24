@@ -93,7 +93,9 @@ export function formatPacks(projects: readonly ProjectPacks[]): string {
   for (const project of projects) {
     lines.push(`プロジェクト ${project.path}`);
     if (project.packs.length === 0) {
-      lines.push("  合うスタックパックがありません");
+      lines.push(
+        "  合うスタックパックがありません（なくても進められます。推奨設定と版ごとの注意点は出ません）",
+      );
       lines.push("");
       continue;
     }

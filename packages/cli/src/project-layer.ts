@@ -469,7 +469,7 @@ export function stackLines(project: Project): string[] {
     lines.push(`- DB: ${project.databases.map(itemText).join("・")}`);
   if (project.workspaces.length > 0) lines.push(`- workspaces: ${project.workspaces.join("・")}`);
   if (project.unsupported.length > 0) {
-    lines.push(`- Okloom が対応していないスタックの印: ${project.unsupported.join("・")}`);
+    lines.push(`- Okloom が道具を自動で調べない言語の印: ${project.unsupported.join("・")}`);
   }
   if (lines.length === 0) lines.push("- スタックは検出できなかった");
   return lines;

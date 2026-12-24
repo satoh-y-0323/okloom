@@ -99,9 +99,11 @@ export const DEFAULT_MERGE_TIMING: MergeTiming = {
 
 /**
  * 環境変数 OKLOOM_MERGE_POLL_MS・OKLOOM_MERGE_TIMEOUT_MS・OKLOOM_ISSUE_CLOSE_TIMEOUT_MS で変える。不正なら例外。CI を待つかは時間ではなく
- * 状態で決める（ci-expectation.ts。decisions.md「M7 #244」）ので、チェックが現れるのを待つ時間はない
+ * 状態で決める（ci-expectation.ts。decisions.md「M7 #244」）ので、チェックが現れるのを待つ時間はない。
+ * extraMs は、コマンドの時間の上限を延ばした設定のとき、timeoutMs の既定値に足す分（budget.ts の mergeExtraMs。環境変数を
+ * 書いていればそちらが優先する。decisions.md「#410」）
  */
-export function mergeTimingFromEnv(env: NodeJS.ProcessEnv): MergeTiming {
+export function mergeTimingFromEnv(env: NodeJS.ProcessEnv, extraMs = 0): MergeTiming {
   const read = (name: string, fallback: number): number => {
     const raw = env[name];
     if (raw === undefined || raw === "") return fallback;
@@ -113,7 +115,7 @@ export function mergeTimingFromEnv(env: NodeJS.ProcessEnv): MergeTiming {
   };
   return {
     pollMs: read("OKLOOM_MERGE_POLL_MS", DEFAULT_MERGE_TIMING.pollMs),
-    timeoutMs: read("OKLOOM_MERGE_TIMEOUT_MS", DEFAULT_MERGE_TIMING.timeoutMs),
+    timeoutMs: read("OKLOOM_MERGE_TIMEOUT_MS", DEFAULT_MERGE_TIMING.timeoutMs + extraMs),
     issueCloseTimeoutMs: read(
       "OKLOOM_ISSUE_CLOSE_TIMEOUT_MS",
       DEFAULT_MERGE_TIMING.issueCloseTimeoutMs,

@@ -49,7 +49,7 @@ Terms used in this guide:
 - The tools your project needs to install, check and test itself (for example npm or uv)
 - The GitHub CLI (`gh`) to use GitHub, or the GitLab CLI (`glab`) to use GitLab. Trial mode needs neither
 
-Example stacks are Node.js (JavaScript, TypeScript) and Python. [examples/](../../examples) has web, API, cloud function, desktop and mobile apps.
+Any language works. Okloom detects versions and tools for Node.js (JavaScript, TypeScript) and Python; for other languages you write a few lines that say what each command is for (2.9). [examples/](../../examples) has web, API, cloud function, desktop and mobile apps.
 
 ### 2.2 Install the CLI and the plugin
 
@@ -188,6 +188,36 @@ Knowledge that depends on the language (the audit command, the setting that limi
 
 When it passes, Okloom copies the common eval set (4 cases) to `.okloom/evals/common-<ID>/`, runs the commands to add `.okloom/readiness.json` and `.okloom/config.json`, makes the same judgment as `okloom ready`, and opens a PR (`okloom:needs-review`). If it is not ready or has unverified items, `okloom:needs-human` is added too. Check the dependency versions, the audit result, the unverified items and the ready result in the body, then merge it without squashing (to keep the base commit of the eval set). After merging, add features through Issues as in section 3. Not available in trial mode (`--local`).
 
+### 2.9 Starting with a language that has no stack pack
+
+Languages without a bundled stack pack, such as Rust, Go or C#, reach `okloom run` through the same flow as 2.3. The only difference is that you decide the stage (setup, check or E2E) of the commands Okloom cannot classify. This example uses Rust.
+
+1. Run `okloom init` and `okloom init --confirm`. You see 「見つけた印: Cargo.toml」 (marker found). Okloom does not look up versions or frameworks, and you can go on without them
+2. Run `okloom init --commands` (nothing runs yet). Commands in the CI definition (`.github/workflows/`) and the `Makefile` whose stage is clear (such as `cargo test`) become candidates. The rest (such as `cargo clippy`) are listed under 「種類を決めていないコマンド」 (stage undecided), with where they were found
+3. Paste the JSON it prints into that project in `.okloom/stack.json` and fill in each `stage`. You do not need `--confirm` again
+4. Run them with `okloom init --commands --run`, then see what is still missing with `okloom ready`
+
+```json
+"commands": [
+  { "command": "cargo fetch --locked", "stage": "setup" },
+  { "command": "cargo fmt --check", "stage": "check" },
+  { "command": "cargo clippy --all-targets --locked -- -D warnings", "stage": "check" },
+  { "command": "cargo test --locked", "stage": "check" },
+  { "command": "cargo test --locked --test e2e", "stage": "e2e", "evidence": ["e2e-results/"] }
+]
+```
+
+- **With a CI definition**: write only the undecided commands. The project is not ready until every one from CI and the `Makefile` is decided. Set `stage` to `skip` for those you do not use (such as storing artifacts)
+- **Without a CI definition**: write setup, check and E2E yourself, as above. Commands in shell code blocks of the README are shown as hints (you may leave them undecided)
+- **Where the evidence is**: Okloom finds it from the files E2E creates. It looks directly under the project first, and in inner directories only if there is nothing there. In both cases it takes only what is written on every E2E run. Write `evidence` yourself when results go both directly under the project and inside, or when they go inside and you use `--runs 1`. Build output inside the project that is rebuilt on every run can be mixed in. Check `e2e.evidence` in the proposed settings, and if there is something extra, write only the right places in `evidence`. It cannot tell when check runs the same E2E (`cargo test` above) or when the results go inside the build output, so write `evidence`. Make E2E write at least one result file
+- **Commands that cannot run as they are**: commands that use conditions or variables with unknown values are shown with the reason. Set them to `skip` and add a version that runs on your machine
+- **Dropping a candidate**: for duplicates such as the same tests for another OS, copy the candidate as it is into `commands` and set `stage` to `skip`. For a command that takes more than 600 seconds, add `--timeout <seconds>`. The value goes into `commandTimeoutSeconds` of the draft settings, so `okloom run` uses it too (3.5)
+- **Directories to leave out**: if vendored source shows up as its own project, remove it from `projects` in `.okloom/stack.json`. Running `okloom init` again does not bring it back (recreating the file with `--force` does)
+- **Several parts**: a workspace or a solution (`*.sln`) is treated as one project, and the reason is shown. To split it, add a project for that directory to `projects` in `.okloom/stack.json` and remove it from `workspaces` of the original project
+- Commands that touch production or install machine-wide never run, even if you write them. The worker cannot change `.okloom/stack.json`
+
+Without a pack you do not get recommended settings, version notes, some of the test quality rules (3.12) or the default registries of the sandbox (3.13). To use the sandbox with enforce, write the environment variables that decide where dependencies are cached in `sandbox.cacheEnv` and the registry hosts in `sandbox.allow` (see "Other languages and tools" in 3.13). Only GitHub Actions definitions are read for CI.
+
 ## 3. Daily operation
 
 ### 3.1 Writing an Issue
@@ -284,6 +314,21 @@ Okloom counts the cost and time per Issue across attempts. When a limit is reach
 ```
 
 The defaults are $5 and 60 minutes. The cost is the sum of the costs claude reports; the time is the wall-clock time from picking up the Issue to opening the PR (including the verification gate). `okloom metrics` shows what was spent (5.3).
+
+Each setup, check and E2E command also has its own time limit. The default is 600 seconds (10 minutes). If a command takes longer, such as a release build or a large E2E suite, set `commandTimeoutSeconds` in seconds (a whole number from 1 to 86400):
+
+```json
+{
+  "commandTimeoutSeconds": 1800,
+  "budget": { "maxCostUsd": 5, "maxMinutes": 240 }
+}
+```
+
+- The same limit applies to setup before the worker, the verification gate, the Stop hook, grading in `okloom eval`, and the re-checks before and after merging. Staging, test quality and recording the current behavior have limits of their own
+- When you go beyond 10 minutes, the limits for one worker run, one evaluator run and the auto-merge grow with it. They are estimates for the case of one long command
+- `budget.maxMinutes` does not grow by itself. Check runs twice per attempt (when the worker finishes and in the verification gate), so raise it as well if needed. `okloom ready` and `okloom run` tell you when it is too short
+- The worker cannot change the limit. A commit that edits the settings fails verification
+- If the check at the end of the worker cannot finish in time, Okloom notes it in the run record and moves on, and the verification gate runs check
 
 ### 3.6 Dependency vulnerabilities
 

@@ -50,7 +50,7 @@ export type TraceToolEntry = {
   } | null;
 };
 
-/** 作業を止めた hook の判定（PreToolUse の deny は、ツールの結果の refusedBy にも出る） */
+/** 作業を止めた hook の判定と、時間切れなどで Claude Code に打ち切られた hook（PreToolUse の deny は、ツールの結果の refusedBy にも出る） */
 export type TraceHookEntry = {
   readonly kind: "hook";
   /** 直前のツールの呼び出しの順番。まだ呼んでいなければ 0 */
@@ -58,7 +58,8 @@ export type TraceHookEntry = {
   /** "Stop"・"PreToolUse" など */
   readonly event: string;
   readonly name: string;
-  readonly decision: "block" | "deny";
+  /** cancelled：Claude Code が打ち切った（時間切れなど）。hook は判定していない（#410） */
+  readonly decision: "block" | "deny" | "cancelled";
   readonly reason: string;
 };
 
@@ -321,10 +322,13 @@ function resultText(content: unknown): string {
     .join("\n");
 }
 
-/** hook の出力（JSON）から、止めた判定を読む。止めていなければ undefined */
+/** hook の結果から、止めた判定か、打ち切られたことを読む。どちらでもなければ undefined */
 function hookBlock(
   event: Record<string, unknown>,
-): { decision: "block" | "deny"; reason: string } | undefined {
+): Pick<TraceHookEntry, "decision" | "reason"> | undefined {
+  if (event.outcome === "cancelled") {
+    return { decision: "cancelled", reason: "Claude Code が hook を打ち切った（時間切れなど）" };
+  }
   if (event.exit_code === 2) {
     const stderr = typeof event.stderr === "string" ? event.stderr : "";
     return { decision: event.hook_event === "PreToolUse" ? "deny" : "block", reason: stderr };

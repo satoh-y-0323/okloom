@@ -18,6 +18,26 @@ export const DEFAULT_MAX_FAILURES = 3;
 /** 1 回の okloom run で同時に進める Issue の数の上限の既定値（decisions.md「M5 #168」）。 */
 export const DEFAULT_MAX_PARALLEL_ISSUES = 3;
 
+/** 設定のコマンド（setup・check・E2E など）1 回の時間の上限の既定値と、書ける最大の値（秒。docs/decisions.md「#410」） */
+export const DEFAULT_COMMAND_TIMEOUT_SECONDS = 600;
+/** 24 時間。Node のタイマーは約 24.8 日（2^31 ミリ秒）を超えると、すぐに時間切れにしてしまう */
+export const MAX_COMMAND_TIMEOUT_SECONDS = 86_400;
+
+/** コマンドの時間の上限（秒）として使える値か */
+export function isCommandTimeoutSeconds(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 1 &&
+    value <= MAX_COMMAND_TIMEOUT_SECONDS
+  );
+}
+
+/** 時間の上限で止めたコマンドの理由。上限の値と、設定での変え方を書く */
+export function commandTimeoutText(seconds: number): string {
+  return `時間の上限（${Math.round(seconds)} 秒）を超えたので止めました。上限は、人がプロジェクトの .okloom/config.json の commandTimeoutSeconds（秒）で変えられます（作業役は変えられません）`;
+}
+
 /** Issue 1 件あたりの費用の上限（USD）の既定値。 */
 export const DEFAULT_MAX_COST_USD = 5;
 
@@ -40,6 +60,16 @@ export const REPO_PROTECTED_PATHS: readonly string[] = [
   ".claude/",
   ".okloom/packs/",
 ];
+
+/**
+ * プロジェクトを囲むディレクトリの `.okloom/stack.json`（リポジトリのルートからのパス）。`okloom init` をリポジトリの
+ * 上のディレクトリでかけると、中のプロジェクトのコマンド（人が決めた種類。docs/decisions.md「#409」）もここに書かれるので、
+ * 作業役に書き換えさせない。プロジェクト自身の `.okloom/` は ALWAYS_PROTECTED_PATHS が守る
+ */
+export function outerStackFiles(projectPath: string): string[] {
+  const segments = projectPath.split(/[\\/]/).filter((s) => s !== "" && s !== ".");
+  return segments.map((_, i) => [...segments.slice(0, i), ".okloom", "stack.json"].join("/"));
+}
 
 /**
  * 検証の段と hook のモード（decisions.md「M2 #59」）。
@@ -221,6 +251,12 @@ export type OkloomConfig = {
    * DEFAULT_MAX_PARALLEL_ISSUES。1 なら並べない。プロファイルが waterfall なら、この値に関係なく並べない
    */
   readonly maxParallelIssues: number;
+  /**
+   * 設定のコマンド 1 回の時間の上限（秒。1〜MAX_COMMAND_TIMEOUT_SECONDS の整数。docs/decisions.md「#410」）。setup・check・
+   * E2E・性能の比較のコマンドを、どの場面（作業役の前・検証ゲート・Stop hook・採点・マージの前後）でもこの値で止める。
+   * 書かなければ DEFAULT_COMMAND_TIMEOUT_SECONDS
+   */
+  readonly commandTimeoutSeconds: number;
   /** Issue 1 件あたりの費用と時間の上限。書かなければ既定値。 */
   readonly budget: BudgetLimits;
   /** 検証の段と hook のモード。書かなかったものは enforce。 */
@@ -805,6 +841,7 @@ const KNOWN_KEYS = [
   "approval",
   "profile",
   "maxParallelIssues",
+  "commandTimeoutSeconds",
   "budget",
   "modes",
   "effort",
@@ -1103,6 +1140,14 @@ export function validateConfig(value: unknown): ValidationResult {
     maxParallelIssues =
       positiveInteger(value.maxParallelIssues, "maxParallelIssues", problems) ?? maxParallelIssues;
   }
+  let commandTimeoutSeconds = DEFAULT_COMMAND_TIMEOUT_SECONDS;
+  if (isCommandTimeoutSeconds(value.commandTimeoutSeconds)) {
+    commandTimeoutSeconds = value.commandTimeoutSeconds;
+  } else if (value.commandTimeoutSeconds !== undefined) {
+    problems.push(
+      `commandTimeoutSeconds: 1 から ${MAX_COMMAND_TIMEOUT_SECONDS} までの整数（秒）にしてください（いまの値: ${JSON.stringify(value.commandTimeoutSeconds)}）`,
+    );
+  }
   const budget = budgetOf(value.budget, problems);
   const modes = modesOf(value.modes, problems);
   const effort = effortOf(value.effort, problems);
@@ -1149,6 +1194,7 @@ export function validateConfig(value: unknown): ValidationResult {
       approval,
       profile,
       maxParallelIssues,
+      commandTimeoutSeconds,
       budget,
       modes,
       effort,
@@ -2486,6 +2532,7 @@ export const PACK_MERGE_RULES: Readonly<Record<string, PackMergeRule>> = {
   "investigation.maxTotalBytes": "min",
   maxFailures: "min",
   maxParallelIssues: "min",
+  commandTimeoutSeconds: "override",
   "budget.maxCostUsd": "min",
   "budget.maxMinutes": "min",
   profile: "waterfall",
@@ -3653,6 +3700,12 @@ export function isBaselineCommand(command: string): boolean {
 }
 
 /**
+ * ランナーが作業役に渡す、作業役ごと止める時刻（エポックからのミリ秒）。Stop hook は、その前に check を切り上げて記録を残す
+ * （docs/decisions.md「#410」）
+ */
+export const WORKER_DEADLINE_ENV = "OKLOOM_WORKER_DEADLINE";
+
+/**
  * プロジェクトのコマンド（setup・check・E2E など）に見せない、ランナーの内部の環境変数（docs/decisions.md「#337」）。
  * hook が作業役・評価役を見分ける OKLOOM_ の変数、差分テストの報告の置き場所、Claude Code が作業役と hook に渡す
  * プロジェクトのディレクトリ、テストの品質の段の道具の差し替え（OKLOOM_COMPLEXITY_COMMAND・OKLOOM_MUTATION_COMMAND。#347）。プロジェクトのテストが
@@ -3667,6 +3720,7 @@ export const RUNNER_ENV_NAMES: readonly string[] = [
   "OKLOOM_SECURITY_ID",
   POC_ENV,
   SCAFFOLD_ENV,
+  WORKER_DEADLINE_ENV,
   BASELINE_REPORT_ENV,
   "CLAUDE_PROJECT_DIR",
   "OKLOOM_COMPLEXITY_COMMAND",

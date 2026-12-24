@@ -11,5 +11,5 @@ try {
 } catch {
   input = undefined;
 }
-const output = runStopHook(input, { env: process.env });
+const output = await runStopHook(input, { env: process.env });
 if (Object.keys(output).length > 0) process.stdout.write(`${JSON.stringify(output)}\n`);

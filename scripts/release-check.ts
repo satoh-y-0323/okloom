@@ -114,7 +114,7 @@ export type TarballExpectation = {
   readonly bin: string;
   /** いまの src から作られる dist のファイル（`dist/cli.js` など） */
   readonly dist: readonly string[];
-  /** 同梱するスタックパック（`packs/node-typescript.json` など） */
+  /** 同梱するスタックパック（`packs/node-typescript.json` など）と、共通のデータ（`packs/common/`） */
   readonly packs: readonly string[];
   /** 同梱する共通の評価セット（`evals/common/<ID>/case.json` など。#346） */
   readonly evals?: readonly string[];
@@ -240,9 +240,9 @@ export async function releaseProblems(rootDir: string, tag?: string): Promise<st
   }
 
   const bin = (pkg.bin as Manifest | undefined)?.okloom;
-  const packs = (await readdir(join(cliDir, "packs")))
+  const packs = (await readdir(join(cliDir, "packs"), { recursive: true }))
     .filter((name) => name.endsWith(".json"))
-    .map((name) => `packs/${name}`);
+    .map((name) => `packs/${name.split(sep).join("/")}`);
   const evals = (await readdir(join(cliDir, "evals"), { recursive: true, withFileTypes: true }))
     .filter((entry) => entry.isFile())
     .map((entry) => relative(cliDir, join(entry.parentPath, entry.name)).split(sep).join("/"));

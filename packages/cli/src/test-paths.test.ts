@@ -169,3 +169,13 @@ test("overlapsE2e：ディレクトリは包み合い、ワイルドカードは
   assert.equal(overlapsE2e("**/*.test.ts", ["e2e/"], files), "e2e/");
   assert.equal(overlapsE2e("E2E/*.ts", ["e2e/"], []), "e2e/");
 });
+
+test("discoverTestPaths：1 つのファイルの E2E と同じディレクトリのほかのテストは、置き場所に入れる（#409）", () => {
+  const view = viewOf({ "tests/e2e.foo": "", "tests/unit.foo": "", "main.foo": "" });
+  assert.deepEqual(
+    discoverTestPaths(view, ".", [], ["tests/e2e.foo"]).found.map((f) => f.path),
+    ["tests/"],
+  );
+  const alone = viewOf({ "tests/e2e.foo": "", "main.foo": "" });
+  assert.deepEqual(discoverTestPaths(alone, ".", [], ["tests/e2e.foo"]).found, []);
+});

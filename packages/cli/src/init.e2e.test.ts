@@ -99,7 +99,7 @@ test("examples の 2 つを写したリポジトリで、検出・確認・再�
   assert.equal(first.code, 0, first.detail);
   assert.match(first.stdout, /実行環境 node: 食い違い（>=22 <23 \/ 20\.11\.0）/, first.detail);
   assert.match(first.stdout, /- 20\.11\.0（\.nvmrc: 20\.11\.0）/, first.detail);
-  assert.match(first.stdout, /対応していないスタックの印: go\.mod/, first.detail);
+  assert.match(first.stdout, /見つけた印: go\.mod/, first.detail);
   assert.match(first.stdout, /食い違いが 1 件あります/, first.detail);
   assert.equal(
     git(["status", "--porcelain"], repo),
@@ -165,6 +165,6 @@ test("対応しているスタックがないディレクトリでも落ちず�
   const result = okloom(["--dry-run"], plain);
   assert.equal(result.code, 0, result.detail);
   assert.match(result.stdout, /プロジェクト \./, result.detail);
-  assert.match(result.stdout, /不明（対応しているスタックが見つからない）/, result.detail);
+  assert.match(result.stdout, /自動では調べない（なくても進める/, result.detail);
   assert.match(result.stdout, /DB: 不明/, result.detail);
 });

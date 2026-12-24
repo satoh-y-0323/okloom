@@ -22,7 +22,7 @@
             "type": "command",
             "command": "node",
             "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/stop.ts"],
-            "timeout": 1800
+            "timeout": 7200
           }
         ]
       }

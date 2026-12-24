@@ -947,3 +947,21 @@ test("サンドボックスの記録し直しの印と、届かなかった送�
   };
   assert.equal(parseRunRecord(broken).ok, false);
 });
+
+test("試行の Stop hook の結末を読む。足す前の記録は省略のまま、知らない結末は断る（#410）", () => {
+  const parse = (stopHook?: unknown) =>
+    parseRunRecord({
+      ...runRecord("20261224-000000-aaaa"),
+      attempts: [stopHook === undefined ? attempt : { ...attempt, stopHook }],
+    });
+  const of = (stopHook?: unknown) => {
+    const parsed = parse(stopHook);
+    assert.ok(parsed.ok, JSON.stringify(parsed));
+    return parsed.value.attempts[0];
+  };
+  assert.equal(of()?.stopHook, undefined);
+  assert.equal(of(null)?.stopHook, null);
+  const summary = { outcome: "unverified", reason: "時間が足りない" };
+  assert.deepEqual(of(summary)?.stopHook, summary);
+  assert.equal(parse({ outcome: "skipped", reason: null }).ok, false);
+});

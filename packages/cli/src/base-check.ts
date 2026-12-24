@@ -14,7 +14,7 @@
  */
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { Mode, OkloomConfig } from "./config.ts";
+import { commandTimeoutText, type Mode, type OkloomConfig } from "./config.ts";
 import { type Forge, ForgeError, LABEL_BASE_FAILING_OK, LABEL_NEEDS_HUMAN } from "./forge.ts";
 import { executeCommand } from "./gate.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
@@ -202,7 +202,7 @@ export async function runBaseCheck(options: {
       });
       if (ok) continue;
       const what = exit.timedOut
-        ? `時間の上限（${Math.round(timeoutMs / 1000)} 秒）を超えたので止めました`
+        ? commandTimeoutText(timeoutMs / 1000)
         : exit.spawnError !== null
           ? `起動できませんでした（${exit.spawnError}）`
           : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`;

@@ -273,3 +273,23 @@ test("readTraceFile は formatTrace の書いたものを読み、形が違え�
   assert.equal(readTraceFile(file).ok, false);
   assert.equal(readTraceFile(join(root, "none.jsonl")).ok, false);
 });
+
+test("Claude Code が打ち切った hook（outcome が cancelled）を、判定のない cancelled として残す（#410）", () => {
+  const collector = new TraceCollector({});
+  collector.addLine(
+    JSON.stringify({
+      type: "system",
+      subtype: "hook_response",
+      hook_name: "Stop",
+      hook_event: "Stop",
+      output: "",
+      stdout: "",
+      stderr: "",
+      outcome: "cancelled",
+    }),
+  );
+  const [entry] = collector.finish().entries;
+  assert.ok(entry?.kind === "hook");
+  assert.equal(entry.decision, "cancelled");
+  assert.equal(entry.event, "Stop");
+});

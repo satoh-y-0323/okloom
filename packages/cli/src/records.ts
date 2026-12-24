@@ -276,6 +276,31 @@ export type AttemptRecord = {
    * （modes.testQuality が off・①② で落ちた）null、この項目を足す前の記録は省略（読むときは、無ければ null とみなす）
    */
   readonly testQuality?: TestQualityAttemptSummary | null;
+  /**
+   * 作業役の終わりの Stop hook の結末（#410 で足した項目）。hook が動かなかったなら null、この項目を足す前の記録は省略
+   * （読むときは、無ければ null とみなす）
+   */
+  readonly stopHook?: StopHookSummary | null;
+};
+
+/** 作業役の終わりの Stop hook の結末 */
+export const STOP_HOOK_OUTCOMES = [
+  "pass",
+  "over_limit",
+  "observe",
+  "unverified",
+  "error",
+  "block",
+  "cancelled",
+] as const;
+export type StopHookSummary = {
+  /**
+   * 最後の判定（stop-hook.jsonl の decision）。cancelled は、Claude Code が hook を打ち切って判定も記録も残らなかった。
+   * unverified と cancelled と error は、check を確かめられないまま作業役が終わっている
+   */
+  readonly outcome: (typeof STOP_HOOK_OUTCOMES)[number];
+  /** 確かめられなかった・満たしていなかった理由。なければ null */
+  readonly reason: string | null;
 };
 
 /** 1 回の試行のテストの品質の要約。中身は出力先の test-quality.json */
@@ -757,8 +782,10 @@ export type BudgetRecord = {
 export type StopHookLine = {
   readonly time: string;
   readonly sessionId: string;
-  /** observe：設定のモードが observe なので、条件を満たしていないが止めずに通した（M2 #59） */
-  readonly decision: "block" | "pass" | "over_limit" | "error" | "observe";
+  /** observe：設定のモードが observe なので、条件を満たしていないが止めずに通した（M2 #59）。
+   * unverified：時間が足りず check を終えられなかったので、確かめずに通した（#410）
+   */
+  readonly decision: "block" | "pass" | "over_limit" | "error" | "observe" | "unverified";
   readonly blocks: number;
   readonly problems: readonly string[];
 };
@@ -1062,6 +1089,11 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
               evidence: stringsAt(r, "evidence", ip),
             };
           }),
+    ...(a.stopHook === undefined
+      ? {}
+      : {
+          stopHook: a.stopHook === null ? null : stopHookSummaryAt(a.stopHook, `${path}.stopHook`),
+        }),
     ...(a.perf === undefined
       ? {}
       : {
@@ -1705,6 +1737,14 @@ function investigationOf(value: unknown, path: string): InvestigationRecord {
   };
 }
 
+function stopHookSummaryAt(value: unknown, path: string): StopHookSummary {
+  const o = objectAt(value, path);
+  return {
+    outcome: oneOf(o, "outcome", path, STOP_HOOK_OUTCOMES),
+    reason: nullableStringAt(o, "reason", path),
+  };
+}
+
 function approvalOf(value: unknown, path: string): ApprovalRecord {
   const a = objectAt(value, path);
   return {
@@ -2046,7 +2086,7 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
   }
 }
 
-const STOP_DECISIONS = ["block", "pass", "over_limit", "error", "observe"] as const;
+const STOP_DECISIONS = ["block", "pass", "over_limit", "error", "observe", "unverified"] as const;
 const PRE_TOOL_USE_DECISIONS = ["deny", "error", "observe"] as const;
 
 function parseStopHookLine(value: unknown): StopHookLine {
@@ -2092,6 +2132,11 @@ function parsePreToolUseHookLine(value: unknown): PreToolUseHookLine {
     }),
     problems: stringsAt(o, "problems", "行"),
   };
+}
+
+/** 実行記録のディレクトリの stop-hook.jsonl の、読める行 */
+export function readStopHookLines(runDir: string): StopHookLine[] {
+  return readLines(runDir, "", STOP_HOOK_RECORD_FILE, parseStopHookLine, []);
 }
 
 function readLines<T>(

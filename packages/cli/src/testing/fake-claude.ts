@@ -68,6 +68,8 @@ export type FakeHookResponse = {
   readonly hook: string;
   /** hook が標準出力に書いた JSON。例：{ decision: "block", reason: "..." } */
   readonly output: unknown;
+  /** 本物の claude の outcome。cancelled は、時間切れなどで hook を打ち切った（#410）。省略時は success */
+  readonly outcome?: "success" | "cancelled";
 };
 
 export type FakeTraceEvent = FakeToolUse | FakeHookResponse;
@@ -437,7 +439,7 @@ function traceLines(
         stdout: output,
         stderr: "",
         exit_code: 0,
-        outcome: "success",
+        outcome: event.outcome ?? "success",
         session_id: sessionId,
       });
       continue;
