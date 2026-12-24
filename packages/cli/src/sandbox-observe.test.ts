@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
+import { coveredBy } from "./hosts.ts";
 import { commandsCommand } from "./init-commands.ts";
 import type { Executor, ReadinessFile } from "./readiness.ts";
 import {
@@ -14,7 +15,7 @@ import {
   type Srt,
   srtGuide,
 } from "./sandbox.ts";
-import { classifyHosts, coveredBy, notAddedReason, OBSERVE_LIMITS } from "./sandbox-observe.ts";
+import { classifyHosts, notAddedReason, OBSERVE_LIMITS } from "./sandbox-observe.ts";
 import { type StackFile, writeStackFile } from "./stack.ts";
 import { detectStacks, repoViewOf } from "./stack-detect.ts";
 

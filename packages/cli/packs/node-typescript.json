@@ -541,6 +541,56 @@
   "sandbox": {
     "lockFiles": ["package-lock.json"],
     "registries": ["registry.npmjs.org"],
+    "lockFetch": [
+      {
+        "file": "package-lock.json",
+        "format": "json",
+        "paths": [
+          ["packages", "*", "resolved"],
+          [["dependencies", "*"], "resolved"],
+          [["dependencies", "*"], "version"]
+        ],
+        "redirects": [
+          {
+            "host": "github.com",
+            "to": ["codeload.github.com", "release-assets.githubusercontent.com"],
+            "sources": [
+              {
+                "url": "https://docs.github.com/en/actions/reference/runners/self-hosted-runners",
+                "title": "GitHub Docs: Self-hosted runners reference（Accessible domains by function。codeload.github.com と、リリースの配布物の release-assets.githubusercontent.com）",
+                "retrievedAt": "2026-12-24"
+              }
+            ]
+          }
+        ],
+        "cachedEnv": [
+          {
+            "name": "npm_config_prefer_offline",
+            "value": "true",
+            "unless": [
+              "NPM_CONFIG_PREFER_OFFLINE",
+              "npm_config_prefer_online",
+              "NPM_CONFIG_PREFER_ONLINE"
+            ],
+            "reason": "npm は git の依存を、キャッシュにあっても取得先に確かめに行く。キャッシュにあるものはそのまま使い、ないものだけを取りに行かせる",
+            "sources": [
+              {
+                "url": "https://docs.npmjs.com/cli/v11/using-npm/config",
+                "title": "npm Docs: Config（prefer-offline。ないデータはサーバーに取りに行く）",
+                "retrievedAt": "2026-12-24"
+              }
+            ]
+          }
+        ],
+        "sources": [
+          {
+            "url": "https://docs.npmjs.com/cli/v11/configuring-npm/package-lock-json",
+            "title": "npm Docs: package-lock.json（packages の resolved と、lockfileVersion 1 の dependencies の resolved・version）",
+            "retrievedAt": "2026-12-24"
+          }
+        ]
+      }
+    ],
     "caches": [
       {
         "env": "npm_config_cache",
