@@ -88,6 +88,8 @@ test("ビルドした起動部分で、偽の claude がファイルを書き換
     "stream-json",
     "--verbose",
     "--include-hook-events",
+    "--settings",
+    '{"disableClaudeAiConnectors":true}',
     "--agent",
     "okloom:worker",
     "--allowedTools",

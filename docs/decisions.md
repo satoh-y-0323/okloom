@@ -3035,6 +3035,20 @@ lock ファイルのどの項目を取得先として読むかを、スタック
 
 案に enforce が入るかは、テストを動かす環境でも変わる。一時ディレクトリの中のプロジェクトで動かすテストでは、Linux は書ける場所の中なので未確認になり、macOS は通って案に入る。テストは、OS・srt・動かした場所から決まる期待値（`src/testing/enforce-draft.ts`）と比べ、どちらでも通る確かめにはしない。本物のサンプルの E2E は、CI のジョブに srt がなく、中で通るかが機械によるので、`modes` を比べない。
 
+## 2026-12-24（#425 作業役が使える MCP サーバーの範囲）
+
+claude.ai のコネクタは人が対話で使うもので、無人の作業役には要らない。次の 2 件は、原則に沿って親の Claude が 2026-12-24 に推奨のとおり決め、satoh-y-0323 に報告しました。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| コネクタを読み込ませない方法 | `--settings` の `disableClaudeAiConnectors: true` と、環境変数 `ENABLE_CLAUDEAI_MCP_SERVERS=false` の両方を渡す。利用者の環境の値より優先する | 設定ファイルの `env` は起動のときの環境変数を上書きするので、環境変数だけでは反対の値に負けることがある。`disableClaudeAiConnectors` は、どの範囲の設定の `true` も効き、ほかの設定と環境変数では戻せない。環境変数は、claude が中で起動する claude にも届く |
+| 渡す場所 | `packages/cli/src/claude.ts` の 1 か所で、`claude -p` の起動すべて | 役や流れ（run・retry・eval・poc・骨組み・セキュリティ事案の修正）が増えても漏れない。`--settings` を渡すのもここだけにする |
+| 利用者の範囲の MCP サーバー | 作業役に渡したままにし、範囲と、使わせたくないツールを許可に入れないことをガイドに書く | 自分で入れて `permissions.allow` で許した社内の文書の検索などを、作業役に使わせる人がいる。`.mcp.json` を残して利用者の範囲だけを外す専用の方法は、公式の説明に見つからなかった。`--setting-sources` で外すと利用者の設定ごと、`--strict-mcp-config` で外すと local の範囲とプラグインのサーバーも読まなくなる |
+
+確かめ方：偽の claude は、2 つのどちらかが欠けた起動を失敗にするので、偽の claude を使うすべての E2E で確かめる。本物の claude では、デバッグの記録のコネクタの件数だけを見た。
+
+出典：https://code.claude.com/docs/en/mcp 、https://code.claude.com/docs/en/env-vars 、https://code.claude.com/docs/en/settings-reference （取得日 2026-12-24）
+
 ## 2026-12-24（#426 macOS のサンドボックスの中で動かない Python の並列処理）
 
 macOS の enforce では、Python の `ProcessPoolExecutor` が、作るときに読む OS の値（`os.sysconf("SC_SEM_NSEMS_MAX")`。sysctl の `kern.sysv.semmns`）を srt に断られ、`PermissionError: [Errno 1]` で落ちる。srt 0.0.83 と 0.0.84 は読んでよい名前をコードに固定していて、設定で足す口がない。原則に沿って親の Claude が 2026-12-24 に推奨のとおり決め、satoh-y-0323 に報告しました。
@@ -3047,7 +3061,7 @@ macOS の enforce では、Python の `ProcessPoolExecutor` が、作るとき�
 | テストの品質の道具 | 道具が中で落ちたら、検証ゲートと同じ `failureNote` にログを渡し、`unsupported` のときだけ原因と直し方を理由に添え、道具の設定が足りないかもしれないという案内を出さない。複雑さの道具も同じ（`quality-tool-run.ts`） | 道具や言語の名前をコードに書かずに済む。ほかの失敗の理由は変えない |
 | 示す直し方 | `sandbox.outside` に落ちた段を足す（その実行は人に回る）・Linux で動かす（始め方が `fork` か `spawn` のとき）・`ThreadPoolExecutor` か `multiprocessing.Pool` を使う | 確かめたものだけを書く |
 
-Linux で分かったこと：srt は Linux で UNIX ソケットを作らせないので、`forkserver` で始めるプロセスは `PermissionError: [Errno 1]` で落ちる。Python 3.14 からは Linux の既定が `forkserver` なので、`ProcessPoolExecutor` も `multiprocessing.Pool` も、始め方を選ばなければ中で落ちる（3.9・3.12 の既定の `fork` と、3.14 で選んだ `fork`・`spawn` は動く。WSL2、srt 0.0.83）。#426 では Linux の動きを変えず、案内に条件だけを書く。
+Linux で分かったこと：srt は Linux で UNIX ソケットを作らせないので、`forkserver` で始めるプロセスは `PermissionError: [Errno 1]` で落ちる。Python 3.14 からは Linux の既定が `forkserver` なので、`ProcessPoolExecutor` も `multiprocessing.Pool` も、始め方を選ばなければ中で落ちる（3.9・3.12 の既定の `fork` と、3.14 で選んだ `fork`・`spawn` は動く。WSL2、srt 0.0.83）。#426 では Linux の動きを変えず、案内に条件だけを書く（Linux の案内は別の Issue #429）。
 
 限界：落ちた所を出力に出さない設定（pytest の `--tb=no` など）では見分けられず、いまの案内（中で動いたことと外での確かめ方）になる。
 

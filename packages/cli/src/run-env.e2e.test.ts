@@ -3,6 +3,7 @@
  * Okloom 自身を `okloom run --project .` で処理したとき、作業役の環境の OKLOOM_RUN_ID などと検証ゲートの
  * OKLOOM_BASELINE_REPORT がテストに漏れ、変更と関係のないテストが落ちた。本物の Claude Code が作業役に渡す
  * CLAUDE_PROJECT_DIR もテストまで受け継がれ、テストが動かした PreToolUse hook が本物のリポジトリに記録を書いた。
+ * 作業役と評価役が読み込む MCP サーバーの範囲も、渡る引数と環境変数で確かめる（#425）。
  * 共通の準備は testing/run-e2e-fixture.ts にある。
  */
 import assert from "node:assert/strict";
@@ -11,6 +12,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { readRunRecords, runsDirOf } from "./records.ts";
 import {
+  argOf,
   evaluator,
   git,
   identity,
@@ -100,4 +102,33 @@ test("ランナーの環境変数：Stop hook とゲートの check・E2E に見
   );
   // ランナーを動かした Claude Code のプロジェクトには何も書かない
   assert.equal(existsSync(join(outerCommon, "okloom")), false, result.detail);
+});
+
+test("MCP サーバー：作業役と評価役は claude.ai のコネクタを読み込まず、作業役はプロジェクトの .mcp.json を読む", () => {
+  const s = scenario(
+    "connectors",
+    [issueOf(91, "value を ok にする")],
+    [worker("ok"), evaluator(true)],
+    {},
+    "app",
+    { ENABLE_CLAUDEAI_MCP_SERVERS: "true" },
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 0, result.detail);
+  const calls = s.calls();
+  assert.deepEqual(
+    calls.map((c) => [
+      argOf(c, "--agent"),
+      argOf(c, "--settings"),
+      c.connectorsEnv,
+      // これを渡すと、プロジェクトの .mcp.json を読まない
+      c.args.includes("--strict-mcp-config"),
+      argOf(c, "--setting-sources") ?? null,
+    ]),
+    [
+      ["okloom:worker", '{"disableClaudeAiConnectors":true}', "false", false, null],
+      ["okloom:evaluator", '{"disableClaudeAiConnectors":true}', "false", true, "user"],
+    ],
+    result.detail,
+  );
 });
