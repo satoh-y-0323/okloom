@@ -520,7 +520,10 @@ export function restoreWorktree(worktreeDir: string, before: string): MutationRe
   }
   const reset = git(["reset", "--quiet", "--hard", "HEAD"], worktreeDir);
   if (!reset.ok) return { changed, restored: false, error: reset.error };
-  for (const [path, code] of current) {
+  // 消すものは、戻した後の状態から選ぶ（リンクに替わっていたディレクトリは、もう元に戻っている）
+  const rest = worktreeState(worktreeDir);
+  if (!rest.ok) return { changed, restored: false, error: rest.error };
+  for (const [path, code] of entriesOf(rest.out)) {
     if (code !== "??" || old.has(path)) continue;
     const parts = path.split("/");
     removeCreatedPath(worktreeDir, path, old.keys());
