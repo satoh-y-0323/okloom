@@ -66,6 +66,7 @@ import type { Project } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
 import { discoverTestPaths, type TestPathReport } from "./test-paths.ts";
 import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { discardScratchWorktree } from "./worktree-removal.ts";
 
 /** ファイルの形の版。形を変えたら上げる（2：評価セットを判定する。M3 #95） */
 export const READINESS_FILE_VERSION = 2;
@@ -1189,9 +1190,7 @@ export function createTempWorktree(root: string, parent: string = tmpdir()): Tem
     uncommittedChanges: info.uncommittedChanges,
     scratch,
     remove: () => {
-      git(["worktree", "remove", "--force", dir], info.top);
-      rmSync(scratch, { recursive: true, force: true });
-      git(["worktree", "prune"], info.top);
+      discardScratchWorktree(info.top, dir, scratch);
     },
   };
 }

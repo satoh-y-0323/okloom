@@ -49,6 +49,7 @@ import {
   renderRulesSkill,
   updateConfigText,
 } from "./rule-sorting.ts";
+import { discardScratchWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
 /** claude の時間の上限の既定値（ミリ秒） */
@@ -449,9 +450,7 @@ export async function rulesCommand(options: RulesOptions, output: Output): Promi
     output.stderr(`okloom rules: ${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   } finally {
-    git(["worktree", "remove", "--force", worktree], info.top);
-    rmSync(scratch, { recursive: true, force: true });
-    git(["worktree", "prune"], info.top);
+    discardScratchWorktree(info.top, worktree, scratch);
     const unpushedCommit =
       !pushed && git(["rev-list", "-1", `${baseCommit}..${branch}`], info.top).out !== "";
     if (!unpushedCommit) git(["branch", "-D", branch], info.top);

@@ -84,6 +84,7 @@ import { repoViewOf } from "./stack-detect.ts";
 import { withoutStagingAliases } from "./staging.ts";
 import { chooseStrategy } from "./strategy.ts";
 import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { discardWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
 
@@ -507,8 +508,7 @@ export async function scaffoldCommand(options: ScaffoldOptions, output: Output):
   );
   let keepWorktree = true;
   const removeWorktree = (): void => {
-    git(["worktree", "remove", "--force", worktree], info.top);
-    git(["worktree", "prune"], info.top);
+    discardWorktree(info.top, worktree);
     git(["branch", "-D", branch], info.top);
   };
   try {

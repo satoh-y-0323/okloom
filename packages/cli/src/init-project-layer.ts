@@ -74,6 +74,7 @@ import {
 import { readStackFile, STACK_FILE, type StackFile } from "./stack.ts";
 import { repoViewOf } from "./stack-detect.ts";
 import { loadPacks, type StackPack } from "./stack-pack.ts";
+import { discardScratchWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
 /** claude の時間の上限の既定値（ミリ秒） */
@@ -680,9 +681,7 @@ export async function projectLayerCommand(
     output.stderr(`okloom init: ${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   } finally {
-    git(["worktree", "remove", "--force", worktree], info.top);
-    rmSync(scratch, { recursive: true, force: true });
-    git(["worktree", "prune"], info.top);
+    discardScratchWorktree(info.top, worktree, scratch);
     // push できたブランチと、何もコミットしなかったブランチは手元に残さない（push できなかったコミットは残す）
     const unpushedCommit =
       !pushed && git(["rev-list", "-1", `${baseCommit}..${branch}`], info.top).out !== "";

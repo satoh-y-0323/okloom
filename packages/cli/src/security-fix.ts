@@ -56,6 +56,7 @@ import { securityForgeRefusal } from "./security-forge.ts";
 import { stackNotesAtRef } from "./stack-pack.ts";
 import { chooseStrategy } from "./strategy.ts";
 import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { removeWorktree } from "./worktree-removal.ts";
 
 /** 作業役と評価役に渡す Issue の題名。人のファイルからも報告からも取らない、決まった文 */
 export const FIX_TASK_TITLE = "セキュリティの修正";
@@ -604,7 +605,7 @@ export async function securityFixCommand(
   if (log.record.status === "running") finish("failed", "結末を書かずに止まりました");
   if (log.record.status === "pr_created") {
     try {
-      git(["worktree", "remove", "--force", worktree], info.top);
+      removeWorktree(info.top, worktree, { force: true });
       git(["branch", "-D", branch], info.top);
     } catch (error) {
       say(`worktree を片付けられませんでした（${worktree}）: ${messageOf(error)}`);

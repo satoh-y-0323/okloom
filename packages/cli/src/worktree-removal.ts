@@ -145,6 +145,16 @@ export function removeWorktree(
   }
 }
 
+/** 使い捨ての worktree を消す。片付けられなくても、呼ぶ側の結末は変えない */
+export function discardWorktree(repoDir: string, worktree: string): void {
+  try {
+    removeWorktree(repoDir, worktree, { force: true });
+  } catch {
+    // 残っても動きは変わらない（ディレクトリだけが消えていれば、登録は prune が消す）
+  }
+  pruneWorktrees(repoDir);
+}
+
 /**
  * 一時ディレクトリ scratch の中に作った worktree を、一時ディレクトリごと消す。worktree を片付けられなくても先に進み、
  * 一時ディレクトリを消せなければ投げる

@@ -107,6 +107,7 @@ import {
   guardWorktree,
   worktreeGit,
 } from "./worktree-guard.ts";
+import { discardScratchWorktree, pruneWorktrees } from "./worktree-removal.ts";
 
 /** コマンドを動かす段 */
 export type CommandStage = "setup" | "check" | "e2e";
@@ -1440,13 +1441,12 @@ function addBaseWorktree(
 
 /** ベースのコミットの一時的な worktree を消す。消せなくても（Windows でファイルが使われているなど）ゲートは止めない */
 function removeTempWorktree(repoDir: string, dir: string, scratch: string): void {
-  git(["worktree", "remove", "--force", dir], repoDir);
   try {
-    rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+    discardScratchWorktree(repoDir, dir, scratch);
   } catch {
     // 一時ディレクトリなので、残っても OS が片付ける
+    pruneWorktrees(repoDir);
   }
-  git(["worktree", "prune"], repoDir);
 }
 
 function collectEvidence(

@@ -130,6 +130,7 @@ import {
   tallyInspections,
 } from "./trace-inspection.ts";
 import { checkedCwd, guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { removeWorktree } from "./worktree-removal.ts";
 
 /** result.json の版。形を変えたら上げ、decisions.md に書く（3：ハーネスを、動いている CLI の場所から記録する。M4 #119） */
 export const EVAL_RESULT_VERSION = 3;
@@ -1789,7 +1790,7 @@ async function runCase(
   }
   if (!context.keepWorktrees) {
     try {
-      git(["worktree", "remove", "--force", worktree], repoRoot);
+      removeWorktree(repoRoot, worktree, { force: true });
       git(["branch", "-D", branch], repoRoot);
     } catch (error) {
       output.stderr(

@@ -2,8 +2,8 @@
  * `okloom clean`：終わった実行の worktree（と、指定すればブランチ）を片付ける（docs/decisions.md「M2 #60」）。
  *
  * 対象は実行記録（records.ts）を読める実行のうち、終わったもの（status が running でない）。
- * worktree は `git worktree remove` で消す。コミットされていない変更や、追跡していないファイルがあれば
- * git が断るので、その worktree は残して理由を出す（--force で消す）。ブランチは --branches のときだけ
+ * worktree は worktree-removal.ts で消す。コミットされていない変更や、追跡していないファイルがあれば
+ * 断られるので、その worktree は残して理由を出す（--force で消す）。ブランチは --branches のときだけ
  * 消す（人に回した実行のコミットは、push していなければ手元のブランチにしかない）。
  * 残っているのが E2E の証拠の置き場所（ベースのコミットの設定の e2e.evidence）の中の管理外のファイルだけなら、
  * 先にそれを消す。.gitignore になくても、ゲートの E2E が毎回作る出力なので（docs/decisions.md「M3 #105」）。リモートのブランチ・
@@ -43,6 +43,7 @@ import {
 import { leftCacheOf, removeTree } from "./sandbox-cache.ts";
 import { hasPendingStagingCleanup, retryRunStagingCleanup } from "./staging-cleanup.ts";
 import { checkedCwd, guardLeftWorktree, worktreeGit } from "./worktree-guard.ts";
+import { pruneWorktrees, removeWorktree, WorktreeRemovalError } from "./worktree-removal.ts";
 
 /** eval.ts の EVAL_RESULT_FILE の写し（eval.ts → run.ts → clean.ts の循環を避ける。clean.test.ts が食い違いを検出する） */
 export const EVAL_RESULT_FILE_COPY = "result.json";
@@ -125,7 +126,7 @@ export type CleanResult = {
 
 /**
  * worktree に残っているのが証拠の置き場所の中の管理外のファイルだけなら、置き場所を消す。
- * ほかの変更があるか、設定を読めなければ何もしない（git worktree remove が断る）
+ * ほかの変更があるか、設定を読めなければ何もしない（removeWorktree が断る）
  */
 function removeLeftoverEvidence(run: RunRecord): void {
   const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], run.worktree);
@@ -179,16 +180,16 @@ export async function cleanRun(
     const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoDir);
     const unchanged = options.force || (common.ok && guardLeftWorktree(run.worktree, common.out));
     if (!options.dryRun && !options.force && unchanged) removeLeftoverEvidence(run);
-    const result = !unchanged
-      ? { ok: false, out: "worktree の git の設定が、作ったときから変わっています" }
-      : options.dryRun
-        ? { ok: true, out: "" }
-        : git(["worktree", "remove", ...(options.force ? ["--force"] : []), run.worktree], repoDir);
-    if (result.ok) {
+    try {
+      if (!unchanged) {
+        throw new WorktreeRemovalError("worktree の git の設定が、作ったときから変わっています");
+      }
+      if (!options.dryRun) removeWorktree(repoDir, run.worktree, { force: options.force });
       removed.push(label);
-    } else {
+    } catch (error) {
       worktreeRemains = true;
-      failed.push(`${label}: ${result.out}（変更を確かめてから --force で消せます）`);
+      const reason = error instanceof Error ? error.message : String(error);
+      failed.push(`${label}: ${reason}（変更を確かめてから --force で消せます）`);
     }
   }
   // 途中で止まった実行の依存のキャッシュ（sandbox-cache.ts。decisions.md「#407」）
@@ -389,7 +390,7 @@ async function cleanAll(
   const evals = await cleanEvals(cwd, options, output);
   removedCount += evals.removed;
   failedCount += evals.failed;
-  if (!options.dryRun) git(["worktree", "prune"], cwd);
+  if (!options.dryRun) pruneWorktrees(cwd);
   if (removedCount === 0 && failedCount === 0) {
     output.stdout("片付けるものはありません\n");
   }

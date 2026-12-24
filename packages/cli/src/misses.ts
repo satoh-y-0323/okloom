@@ -54,6 +54,7 @@ import { listFiles, readTextFile } from "./rule-checks.ts";
 import { RULES_FILE } from "./rule-sorting.ts";
 import { stamp } from "./rules.ts";
 import { type Permission, TRUSTED_PERMISSIONS, userNameCheck } from "./trust.ts";
+import { discardScratchWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
 const TOOLS = ["Read", "Grep", "Glob"];
@@ -632,9 +633,7 @@ export async function missesCommand(options: MissesOptions, output: Output): Pro
     );
     return 1;
   } finally {
-    git(["worktree", "remove", "--force", worktree], info.top);
-    rmSync(scratch, { recursive: true, force: true });
-    git(["worktree", "prune"], info.top);
+    discardScratchWorktree(info.top, worktree, scratch);
     const unpushedCommit =
       !pushed && git(["rev-list", "-1", `${baseCommit}..${branch}`], info.top).out.trim() !== "";
     if (!unpushedCommit) git(["branch", "-D", branch], info.top);
