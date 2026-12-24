@@ -66,11 +66,35 @@ test("ヘッダー・Cookie・構造化ログ・引数の書き方で、値だ�
     [`tool --password ${VALUE} --verbose`, /^tool --password \[REDACTED\] --verbose$/],
     [`tool --api-key=${VALUE}`, /^tool --api-key=\[REDACTED\]$/],
     [`https://user:${VALUE}@example.com/x`, /^https:\/\/user:\[REDACTED\]@example\.com\/x$/],
+    // 1 行に続くヘッダーは、引用符で囲まれていなければ行の終わりまで伏せる
+    [
+      `Authorization: AWS4-HMAC-SHA256 Credential=a/b, SignedHeaders=host, Signature=${VALUE}\n次の行`,
+      /^Authorization: AWS4-HMAC-SHA256 \[REDACTED\]\n次の行$/,
+    ],
+    [
+      `Authorization: Digest username="a", response="${VALUE}"`,
+      /^Authorization: Digest \[REDACTED\]$/,
+    ],
+    [
+      `curl -H 'Authorization: Digest username="a", response="${VALUE}"' https://example.com`,
+      /^curl -H 'Authorization: Digest \[REDACTED\]' https:\/\/example\.com$/,
+    ],
+    [
+      JSON.stringify({ authorization: `Digest username="a", response="${VALUE}"`, n: 1 }),
+      /^\{"authorization":"Digest \[REDACTED\]","n":1\}$/,
+    ],
+    [`Cookie: a="${VALUE}"; b=${VALUE}`, /^Cookie: \[REDACTED\]$/],
+    [`'set-cookie': [ 'a=${VALUE}', 'b=${VALUE}' ], x`, /^'set-cookie': \[REDACTED\], x$/],
+    ...["DB_PASS=", "PGPASS: ", "pwd=", "RAILS_MASTER_KEY=", "ENCRYPTION_KEY=", "STRIPE_KEY: "].map(
+      (name): [string, RegExp] => [`${name}${VALUE}`, new RegExp(`^${name}\\[REDACTED\\]$`)],
+    ),
+    [`password: correcthorse # ${"メモ"}`, /^password: \[REDACTED\] # メモ$/],
+    [`password: correcthorse`, /^password: \[REDACTED\]$/],
     [`https://${VALUE}@example.com/x`, /^https:\/\/\[REDACTED\]@example\.com\/x$/],
   ];
   for (const [input, expected] of cases) {
     const out = redact(input);
-    assert.ok(!out.includes(VALUE), out);
+    assert.ok(!out.includes(VALUE) && !out.includes("horse"), out);
     assert.match(out, expected);
     assert.equal(redact(out), out, "もう一度当てても変わらない");
   }
@@ -89,6 +113,22 @@ test("秘密ではない書き方は、そのまま残す（#440）", () => {
     "the bearer of this message",
     "git commit --author someone",
     "src/auth/session.ts:12",
+    "at Object.<anonymous> (src/token.test.ts:120:5)",
+    "app/secrets.py:210: AssertionError",
+    "src/auth/credentials.ts:42:13: error",
+    "refresh-token.spec.ts:88:3 › logs in",
+    "src/token.ts:120:5 - error TS2322",
+    "tokenizer: BertTokenizer",
+    "secretary: Johnson",
+    "const token = await getToken()",
+    "const token = createToken(user);",
+    "token: 期限切れなら 401 を返す",
+    "- password: 8文字以上",
+    "PWD=/work/app OLDPWD=/work",
+    "pwd=/work/app",
+    "PUBLIC_KEY: abcdefgh1234",
+    "Authorization: Bearer ${TOKEN}",
+    "headers: { authorization: `Bearer ${token}` }",
   ]) {
     assert.equal(redact(text), text);
   }
@@ -109,7 +149,13 @@ test("環境変数の値は、符号化した形と、複数行の値の 1 行�
 test("コミットの作者と画面の種類の環境変数は、秘密に数えない", () => {
   for (const name of ["GIT_AUTHOR_NAME", "XDG_SESSION_TYPE", "DESKTOP_SESSION", "HOME"])
     assert.equal(isSecretEnvName(name), false, name);
-  for (const name of ["AUTH", "BASIC_AUTH", "AUTHORIZATION", "DB_PASSWORD", "SESSION_KEY"])
+  for (const name of ["PWD", "OLDPWD", "BYPASS", "STRIPE_PUBLIC_KEY"])
+    assert.equal(isSecretEnvName(name), false, name);
+  for (const name of [
+    ...["AUTH", "BASIC_AUTH", "AUTHORIZATION", "DB_PASSWORD", "SESSION_KEY"],
+    ...["DB_PASS", "PGPASS", "MYSQL_PWD", "RAILS_MASTER_KEY", "ENCRYPTION_KEY", "STRIPE_KEY"],
+    ...["SUPPLY_JSON_KEY_DATA", "GOOGLE_CLOUD_KEYFILE_JSON", "GOOGLE_PLAY_JSON_KEY"],
+  ])
     assert.equal(isSecretEnvName(name), true, name);
 });
 
@@ -135,6 +181,90 @@ test("流れてくる出力は、どこで区切れても同じように伏せ�
     for (let i = 0; i < text.length; i += size) out += stream.push(text.slice(i, i + size));
     assert.equal(out + stream.end(), whole, String(size));
   }
+});
+
+test("流れてくる構造化ログは待たずに出し、値が次の行に来るヘッダーの名前だけを 1 行待つ", () => {
+  const log = '{"level":30,"name":"api","msg":"x"}\n';
+  const pretty = '  "name": "api",\n';
+  for (const line of [log, pretty]) {
+    const stream = new StreamRedactor(redact);
+    for (let i = 0; i < 60; i++) assert.equal(stream.push(line), line);
+  }
+  const stream = new StreamRedactor(redact);
+  assert.equal(stream.push('  "name": "Cookie",\n'), "");
+  assert.equal(stream.push("  x\n"), '  "name": "Cookie",\n  x\n');
+});
+
+test("流れてくる出力は、量に比例した仕事で伏せる", () => {
+  // 伏せる関数に渡した文字の合計で、仕事の量を数える
+  const work = (chunks: Iterable<string>): { given: number; worked: number } => {
+    let given = 0;
+    let worked = 0;
+    const stream = new StreamRedactor((text) => {
+      worked += text.length;
+      return text;
+    });
+    for (const chunk of chunks) {
+      given += chunk.length;
+      stream.push(chunk);
+    }
+    stream.end();
+    return { given, worked };
+  };
+  const inputs = [
+    Array.from({ length: 5_000 }, () => '{"name":"api","msg":"x"}\n'),
+    Array.from({ length: 5_000 }, () => '"name": "token",\n'),
+    Array.from({ length: 30_000 }, () => ".".repeat(100)),
+    Array.from({ length: 30_000 }, () => "\r progress".padEnd(80, "=")),
+  ];
+  for (const chunks of inputs) {
+    const { given, worked } = work(chunks);
+    assert.ok(worked >= given && worked < given * 1.5, `${worked} / ${given}`);
+  }
+});
+
+// 時間は合否の目安ではなく、量の 2 乗で伸びたときに抜け出すための上限（比例なら 1 秒もかからない）
+test("記号だけが続く長い 1 行でも、止まらない", { timeout: 60_000 }, () => {
+  for (const char of ["\\", '"', '\\"', "a", " ", "token-", "_KEY", "authorization:", "cookie:"]) {
+    const line = `${char.repeat(Math.floor(400_000 / char.length))}\n`;
+    const start = process.hrtime.bigint();
+    const stream = new StreamRedactor(redact);
+    stream.push(line);
+    stream.end();
+    const seconds = Number(process.hrtime.bigint() - start) / 1e9;
+    assert.ok(seconds < 20, `${char}: ${seconds} 秒`);
+  }
+});
+
+test("改行のない長い行を分けて伏せるときも、切れ目にかかった秘密の後ろを残さない", () => {
+  const limit = 1024 * 1024;
+  for (const before of [limit - 20, limit - 4096 - 20, limit - 4096 - 12]) {
+    const stream = new StreamRedactor(redact);
+    let out = stream.push(`${"x".repeat(before)}password=${VALUE.slice(0, 12)}`);
+    out += stream.push(`${VALUE.slice(12)}${"y".repeat(5000)} `);
+    out += stream.push(`${"z".repeat(limit)} TAIL\n`) + stream.end();
+    assert.doesNotMatch(out, /Zx9|yy/, String(before));
+    assert.match(out, /password=\[REDACTED\] z+ TAIL\n$/);
+  }
+});
+
+test("標準出力の構造化ログの後の、標準エラーの失敗のまとめが末尾に残る", async () => {
+  const script = join(root, "order.mjs");
+  writeFileSync(
+    script,
+    `const write = (s, t) => new Promise((done) => s.write(t, done));
+for (let i = 0; i < 200; i++) await write(process.stdout, '{"level":30,"name":"api","msg":"request ' + i + ' done"}\\n');
+await write(process.stderr, "FAIL expected 200, got 500\\n");`,
+  );
+  const exit = await executeCommand(
+    `node "${script}"`,
+    root,
+    process.env,
+    60_000,
+    join(root, "order.log"),
+    null,
+  );
+  assert.match(exit.outputTail, /FAIL expected 200/);
 });
 
 test("コマンドの出力は、末尾を切り出す前に伏せ、ログにも残さない（#440）", async () => {

@@ -30,6 +30,7 @@ import {
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import {
+  declareSecretEnvNames,
   isSecretEnvName,
   MIN_SECRET_LENGTH,
   SECRET_PATTERNS,
@@ -91,6 +92,8 @@ export function withoutCredentials(
 ): NodeJS.ProcessEnv {
   const names = investigationCredentialNames(settings);
   if (names.length === 0) return env;
+  // 渡さない値は、Issue と PR に書く文とコマンドの出力からも伏せる（#440）
+  declareSecretEnvNames(names);
   const drop = new Set(names.map(envKey));
   return Object.fromEntries(Object.entries(env).filter(([key]) => !drop.has(envKey(key))));
 }

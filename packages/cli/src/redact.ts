@@ -44,18 +44,46 @@ export const SECRET_PATTERNS: readonly (readonly [RegExp, string])[] = SECRET_PA
 
 const SECRET_NAME =
   /(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|AUTH(?!OR(?!I[ZT]))|COOKIE|SESSION)/i;
-/** 名前は似ているが、値は画面の種類など秘密ではないもの */
-const NOT_SECRET_NAME = /^(XDG_|DESKTOP_SESSION$)/i;
+/** 終わりの語で見分ける名前（DB_PASS・STRIPE_KEY・SUPPLY_JSON_KEY_DATA など） */
+const SECRET_NAME_END = /PASS$|PWD$|_KEY(?:FILE)?(?:_(?:DATA|JSON|CONTENT|BASE64|B64|PEM))?$/i;
+/** 名前は似ているが、値は画面の種類・作業ディレクトリ・公開の鍵など秘密ではないもの */
+const NOT_SECRET_NAME =
+  /^(?:XDG_|DESKTOP_SESSION$|(?:OLD)?PWD$)|BYPASS$|PUBLIC_KEY$|PUBLISHABLE_KEY$/i;
 
 /** 値を伏せる環境変数の名前か（コミットの作者の名前などの AUTHOR は伏せない） */
 export function isSecretEnvName(name: string): boolean {
   // 渡したトークンの名前の一覧で、値は入っていない。伏せると、名前だけのログまで読めなくなる
   if (name === READ_TOKENS_ENV) return false;
-  return SECRET_NAME.test(name) && !NOT_SECRET_NAME.test(name);
+  return (SECRET_NAME.test(name) || SECRET_NAME_END.test(name)) && !NOT_SECRET_NAME.test(name);
+}
+
+const declaredNames = new Set<string>();
+
+/**
+ * 設定で認証情報と書かれた環境変数の名前（調査キットの credentials）を、名前の形に関係なく伏せるものに加える。
+ * この後に作る伏せる関数に効く
+ */
+export function declareSecretEnvNames(names: readonly string[]): void {
+  for (const name of names) declaredNames.add(name.toUpperCase());
+}
+
+/** 加えた名前の数。伏せる関数を作り直すかを決めるのに使う */
+export const declaredSecretEnvCount = (): number => declaredNames.size;
+
+/** env の、値を伏せる環境変数 */
+export function secretEnvEntries(env: NodeJS.ProcessEnv): [string, string][] {
+  return Object.entries(env).filter(
+    (entry): entry is [string, string] =>
+      typeof entry[1] === "string" &&
+      ((declaredNames.has(entry[0].toUpperCase()) && entry[1].length >= MIN_DECLARED_LENGTH) ||
+        (isSecretEnvName(entry[0]) && entry[1].length >= MIN_SECRET_LENGTH)),
+  );
 }
 
 /** これより短い値は伏せない（短い値は普通の文字列と見分けられず、ほかの文字列まで消してしまう） */
 export const MIN_SECRET_LENGTH = 8;
+/** 設定で認証情報と書かれた環境変数は、短い値も伏せる */
+const MIN_DECLARED_LENGTH = 4;
 /** base64 の形は、これより短ければ照らさない（ほかの文字列に偶然当たる） */
 const MIN_ENCODED_LENGTH = 12;
 
@@ -113,14 +141,7 @@ export function secretValuePattern(
  * 形で見分けられる秘密は `[REDACTED]` に置き換える。一度伏せた文字列にもう一度当てても変わらない
  */
 export function createRedactor(env: NodeJS.ProcessEnv): (text: string) => string {
-  const found = secretValuePattern(
-    Object.entries(env).filter(
-      (entry): entry is [string, string] =>
-        isSecretEnvName(entry[0]) &&
-        typeof entry[1] === "string" &&
-        entry[1].length >= MIN_SECRET_LENGTH,
-    ),
-  );
+  const found = secretValuePattern(secretEnvEntries(env));
   return (text: string): string => {
     let out = text;
     if (found !== null) {
@@ -157,48 +178,56 @@ export function withoutPartialLine(text: string): string {
   return space === -1 ? "" : text.slice(space + 1);
 }
 
-/** 1 行がこれより長ければ、行の終わりを待たずに空白の所で伏せる（文字） */
+/** 1 行がこれより長ければ、行の終わりを待たずに伏せる（文字） */
 const LINE_LIMIT = 1024 * 1024;
+/** 長い 1 行を分けるときに、次に回す文字の数。切れ目にかかった秘密かどうかも、前後のこの長さで見る */
+const CARRY = 4 * 1024;
 /** 終わりの来ない秘密鍵を待つ上限（文字） */
 const KEY_LIMIT = 64 * 1024;
 const KEY_BEGIN = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----/g;
 const KEY_END = /-----END [A-Z ]{0,40}PRIVATE KEY-----/;
-/** 次の行に値が来る、名前だけの行 */
-const NAME_LINE = /\\*["']name\\*["']\s*:[^\n]*$/i;
+/** 値が次の行に来る、秘密らしいヘッダーの名前だけの行（`"name": "Cookie",`） */
+const NAME_LINE =
+  /^\s{0,200}\{?\s{0,200}["']?name["']?\s{0,20}:\s{0,20}["'][\w.-]{0,40}(?:authorization|cookie|session|pass|secret|token|key|credential)[\w.-]{0,40}["'],?\s{0,20}$/i;
+const NAME_LINE_LIMIT = 600;
 
 /**
- * 流れてくる出力を、行の区切りで伏せながら返す。秘密が受け取った区切りをまたいでも伏せられるよう、終わっていない行と、
- * 終わりの来ていない秘密鍵は次まで待つ
+ * 流れてくる出力を、行の区切りで伏せながら返す。秘密が受け取った区切りをまたいでも伏せられるよう、終わっていない行・
+ * 終わりの来ていない秘密鍵・値が次の行に来る名前の行（1 行だけ）は次まで待つ
  */
 export class StreamRedactor {
   readonly #redact: (text: string) => string;
-  #pending = "";
+  /** 区切りを待っている分。区切りが来るまでつなげない（受け取るたびに全体を調べ直さない） */
+  #pending: string[] = [];
+  #length = 0;
 
   constructor(redact: (text: string) => string) {
     this.#redact = redact;
   }
 
   push(text: string): string {
-    this.#pending += text;
-    const cut = this.#cut();
-    if (cut === 0) return "";
-    const ready = this.#pending.slice(0, cut);
-    this.#pending = this.#pending.slice(cut);
-    return this.#redact(ready);
+    if (text === "") return "";
+    this.#pending.push(text);
+    this.#length += text.length;
+    if (!/[\r\n]/.test(text) && this.#length <= LINE_LIMIT) return "";
+    const all = this.#pending.join("");
+    const cut = this.#cut(all);
+    const rest = all.slice(cut);
+    this.#pending = rest === "" ? [] : [rest];
+    this.#length = rest.length;
+    return cut === 0 ? "" : this.#redact(all.slice(0, cut));
   }
 
   end(): string {
-    const rest = this.#pending;
-    this.#pending = "";
+    const rest = this.#pending.join("");
+    this.#pending = [];
+    this.#length = 0;
     return rest === "" ? "" : this.#redact(rest);
   }
 
-  #cut(): number {
-    const text = this.#pending;
-    let cut = text.lastIndexOf("\n") + 1;
-    if (cut === 0 && text.length > LINE_LIMIT) {
-      cut = Math.max(text.lastIndexOf(" "), text.lastIndexOf("\t")) + 1 || text.length;
-    }
+  #cut(text: string): number {
+    let cut = lineEnd(text, text.length);
+    if (text.length - cut > LINE_LIMIT) cut = this.#insideLine(text);
     const begin = [...text.matchAll(KEY_BEGIN)].at(-1)?.index;
     if (
       begin !== undefined &&
@@ -208,11 +237,28 @@ export class StreamRedactor {
     ) {
       cut = begin;
     }
-    while (cut > 0 && text.length - cut < LINE_LIMIT) {
-      const start = text.lastIndexOf("\n", cut - 2) + 1;
-      if (!NAME_LINE.test(text.slice(start, cut).trimEnd())) break;
-      cut = start;
-    }
+    const start = lineEnd(text, cut - 1);
+    if (cut - start <= NAME_LINE_LIMIT && NAME_LINE.test(text.slice(start, cut))) cut = start;
     return cut;
   }
+
+  /** 長い 1 行を分ける所。分けて伏せても、つなげて伏せたのと同じになる所を、終わりの少し手前から探す */
+  #insideLine(text: string): number {
+    const last = text.length - CARRY;
+    for (let step = 0; step < 32; step++) {
+      let at = last - step * (CARRY / 4);
+      const code = text.charCodeAt(at);
+      if (code >= 0xdc00 && code <= 0xdfff) at--;
+      const before = text.slice(at - CARRY, at);
+      const after = text.slice(at, at + CARRY);
+      if (this.#redact(before) + this.#redact(after) === this.#redact(before + after)) return at;
+    }
+    return last;
+  }
+}
+
+/** end より前の、最後の行の終わり（改行か復帰の次の位置）。なければ 0 */
+function lineEnd(text: string, end: number): number {
+  if (end <= 0) return 0;
+  return Math.max(text.lastIndexOf("\n", end - 1), text.lastIndexOf("\r", end - 1)) + 1;
 }

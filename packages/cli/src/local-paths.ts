@@ -19,10 +19,15 @@ const SEP = String.raw`(?:\\{1,4}/?|/{1,2})`;
 /** パスの名前の続きではない所 */
 const END = String.raw`(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])`;
 /**
+ * 手元のファイルを指す URL の中の、パスの始まり：Vite の `/@fs`・ホストのない `webpack:///`・`webpack-internal:///`・
+ * エディターの `vscode://file/`
+ */
+const IN_URL = String.raw`(?:(?<=/@fs/?|://file/?)|(?<=(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]{0,30}://)(?=/)|(?<=:///)(?=[A-Za-z]:))`;
+/**
  * パスの始まり。URL や相対パスの途中と見分ける。`-I/home/…` のような 1 文字のオプション・文字列の中の `\n`・色の
  * 制御文字のすぐ後は、始まりとみなす
  */
-const START = String.raw`(?:(?<![A-Za-z0-9_~.%/\\-])(?<!:(?=//))|(?<=(?:^|[\s"'])-[A-Za-z])|(?<=\\[nrt])|(?<=\x1b\[[\d;]*m))`;
+const START = String.raw`(?:(?<![A-Za-z0-9_~.%/\\-])(?<!:(?=//))|(?<=(?:^|[\s"'])-[A-Za-z])|(?<=\\[nrt])|(?<=\x1b\[[\d;]*m)|${IN_URL})`;
 const FILE_URL = "(?:file:/{2,3})?";
 /** 名前 1 つ（区切り・空白・引用符・括弧まで） */
 const NAME = String.raw`[^\s\\/:*?"'<>|\x60()\[\]{},;]+`;
@@ -176,8 +181,21 @@ const WINDOWS_COMMON =
 /** HTTP のメソッドの後の `/home/…` は、API の経路 */
 const NOT_ROUTE = String.raw`(?<!\b(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)[ \t]+)`;
 const POSIX_PATH = new RegExp(
-  `${START}${NOT_ROUTE}${FILE_URL}\\\\?/(?:(?:home|Users)${SEP}${USER}|(?:(?:mnt|cygdrive)${SEP})?[a-z]${SEP}Users${SEP}${USER}|(?:Volumes|media|mnt|run${SEP}media|run${SEP}user|(?:private${SEP})?var${SEP}folders)${SEP}${NAME}|root(?=\\\\?/))${REST}`,
+  `${START}${NOT_ROUTE}${FILE_URL}\\\\?/(?:(?:System${SEP}Volumes${SEP}Data${SEP})?(?:(?:var|export|usr)${SEP})?(?:home|Users)${SEP}${USER}|(?:(?:mnt|cygdrive)${SEP})?[a-z]${SEP}Users${SEP}${USER}|(?:Volumes|media|mnt|run${SEP}media|run${SEP}user|(?:private${SEP})?var${SEP}folders)${SEP}${NAME}|root(?=\\\\?/))${REST}`,
   "gu",
+);
+
+/** Windows の共有の書き方：WSL の中・ドライブの管理用の共有・利用者のディレクトリを含むもの */
+const UNC_PATH = new RegExp(
+  `${START}(?:(?:\\\\{2,4}|//)wsl(?:\\.localhost|\\$)${SEP}${NAME}|\\\\{2,4}${NAME}${SEP}(?:[A-Za-z]\\$|(?:${NAME}${SEP}){0,3}(?=(?:Users|home)${SEP})))${REST}`,
+  "giu",
+);
+const ENCODED_SEP = "(?:%5C|%2F)+";
+const ENCODED_NAME = String.raw`(?:[^\s"'<>&%#?()\[\]{},;\x60]|%(?!5C|2F|3A)[0-9A-F]{2})+`;
+/** URL の符号化をしたパス。ドライブのない形は、API の経路と見分けるため、利用者の名前の後も続くものだけ */
+const ENCODED_PATH = new RegExp(
+  `(?:[A-Z]%3A${ENCODED_SEP}(?:Users${ENCODED_SEP})|%2F(?:home|Users)%2F(?=${ENCODED_NAME}${ENCODED_SEP}${ENCODED_NAME}))${ENCODED_NAME}(?:${ENCODED_SEP}${ENCODED_NAME})*`,
+  "gi",
 );
 
 /** 知らない利用者やディスクの絶対パスは、最後の名前だけを残す */
@@ -193,6 +211,8 @@ function hideOtherPaths(text: string): string {
     return name === undefined || short.test(path) ? HIDDEN_PATH : `${HIDDEN_PATH}/${name}`;
   };
   return text
+    .replace(ENCODED_PATH, (path) => hide(path.replace(/%5C|%2F/gi, "/")))
+    .replace(UNC_PATH, hide)
     .replace(WINDOWS_PATH, (path) => (WINDOWS_COMMON.test(path) ? path : hide(path)))
     .replace(POSIX_PATH, hide);
 }

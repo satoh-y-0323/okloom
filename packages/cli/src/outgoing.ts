@@ -14,7 +14,7 @@
 import type { Forge, OutgoingText, RawForge } from "./forge.ts";
 import { marksIn } from "./hidden-marks.ts";
 import { createPathHider } from "./local-paths.ts";
-import { createRedactor } from "./redact.ts";
+import { createRedactor, declaredSecretEnvCount } from "./redact.ts";
 
 /** 幅のない空白。書き方の途中に入れて、働かなくする */
 const BREAK = "\u200b";
@@ -51,7 +51,7 @@ export function createOutgoing(options: OutgoingOptions): Outgoing {
     };
     let out = text.replace(/[\ue000\ue001]/g, "");
     if (kind.markdown) {
-      for (const mark of marksIn(out)) out = out.replaceAll(mark.text, keep(mark.rendered(hide)));
+      out = keepMarks(out, (mark) => keep(mark.rendered(hide)));
     }
     if (kind.closes !== undefined) {
       const line = `Closes #${kind.closes}`;
@@ -74,21 +74,66 @@ export function createOutgoing(options: OutgoingOptions): Outgoing {
   };
 }
 
+type Mark = ReturnType<typeof marksIn>[number];
+
+/** Okloom が印を書く所（文の頭に並ぶものと、文の終わりの 1 つ）にある印だけを置き換える。ほかの所の同じ文字列は印とみなさない */
+function keepMarks(text: string, keep: (mark: Mark) => string): string {
+  const marks = marksIn(text);
+  let head = "";
+  let rest = text;
+  for (;;) {
+    const mark = marks.find((m) => rest.startsWith(m.text));
+    if (mark === undefined) break;
+    const next = rest.slice(mark.text.length);
+    const gap = /^\n*/.exec(next)?.[0] ?? "";
+    head += keep(mark) + gap;
+    rest = next.slice(gap.length);
+  }
+  const body = rest.trimEnd();
+  const last = marks.find((m) => body.endsWith(m.text));
+  if (last === undefined) return head + rest;
+  return head + body.slice(0, -last.text.length) + keep(last) + rest.slice(body.length);
+}
+
 /**
- * push するコミットのメッセージのうち、秘密の値か手元の絶対パスが入っているもの。squash でマージするときも、置き場所の既定の
- * 本文にコミットのメッセージが並ぶことがある。メッセージは書き換えず、呼ぶ側が作業役に直させるか人に回す。返す文は伏せてある
+ * push するコミットのメッセージのうち、そのまま置いてはいけないもの：秘密の値・手元の絶対パス・メンション・対象の Issue
+ * （issue）でない番号を閉じる語。squash でマージするときも、置き場所の既定の本文にコミットのメッセージが並ぶことがある。
+ * メッセージは書き換えず、呼ぶ側が作業役に直させるか人に回す。返す文は伏せてある。`@types/node` のようなパッケージの名前は
+ * 数えない
  */
 export function unsafeCommitMessages(
   commits: readonly { readonly id: string; readonly message: string }[],
-  options: OutgoingOptions,
-): { readonly id: string; readonly shown: string }[] {
+  options: OutgoingOptions & { readonly issue: number },
+): UnsafeCommitMessage[] {
   const redact = createRedactor({ ...process.env, ...options.env });
   const hidePaths = createPathHider({ cwd: options.cwd, env: options.env ?? process.env });
+  // 対象の Issue だけを閉じる書き方。番号が続けて並ぶ形は除かない
+  const own = new RegExp(
+    `\\b(?:${WORDS})[ \\t]*:?[ \\t]+#${options.issue}(?!\\d|\\s*(?:,|and)\\s*\\S*#)`,
+    "gi",
+  );
   return commits.flatMap(({ id, message }) => {
-    const shown = hidePaths(redact(message));
-    return shown === message ? [] : [{ id, shown }];
+    const redacted = redact(message);
+    const shown = hidePaths(redacted);
+    const others = message.replace(own, "");
+    const reasons = [
+      ...(redacted === message ? [] : ["秘密の値"]),
+      ...(shown === redacted ? [] : ["手元の絶対パス"]),
+      ...(COMMIT_MENTION.test(message) ? ["メンション（`@名前`）"] : []),
+      ...(others.search(CLOSING) === -1 ? [] : ["ほかの Issue を閉じる語"]),
+    ];
+    return reasons.length === 0 ? [] : [{ id, shown, reasons }];
   });
 }
+
+export type UnsafeCommitMessage = {
+  readonly id: string;
+  /** 秘密と手元のパスを伏せたメッセージ */
+  readonly shown: string;
+  readonly reasons: readonly string[];
+};
+
+const COMMIT_MENTION = /(?<![A-Za-z0-9._-])@[A-Za-z0-9_][\w-]*(?![\w-]*(?:\/|\.\w))/;
 
 /** 行の途中で切ると、コードの中の書き方が外に出ることがあるので、行の終わりで切る */
 function cutAtLine(text: string, max: number): string {
@@ -98,7 +143,7 @@ function cutAtLine(text: string, max: number): string {
 
 // ---- 書き方を働かなくする ----
 
-const REFERENCE = String.raw`(?:#\d|GH-\d|[\w.-]+(?:\/[\w.-]+)+[#!]\d|!\d|https?:\/\/[^\s<>()]+\/(?:issues|pull|merge_requests|work_items)\/\d)`;
+const REFERENCE = String.raw`(?:#\d|GH-\d|[\w.-]{1,100}(?:\/[\w.-]{1,100}){1,20}[#!]\d|!\d|https?:\/\/[^\s<>()]{1,500}\/(?:issues|pull|merge_requests|work_items)\/\d)`;
 /** 語と番号の間に来てもよいもの（記号・`issue`・リンクの文） */
 const BETWEEN = String.raw`[\s:*_~()"'\x60\\<>-]{0,20}(?:issues?[\s:*_~"'\x60\\-]{1,20})?(?:\[[^\]\n]{0,200}\]\(\s*|\[)?`;
 const WORDS = "clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)|implement(?:s|ed|ing)?";
@@ -123,7 +168,7 @@ function inert(text: string): string {
     .replace(/(?<![A-Za-z0-9])@(?=[A-Za-z0-9_/])/g, `@${BREAK}`)
     .replace(/<(?=[!?])/g, `<${BREAK}`)
     .replace(/&(?=#\d+;?|#x[\da-f]+;?|[a-z][a-z\d]*;)/gi, `&${BREAK}`)
-    .replace(/^((?:[\s>]|[-*+] |\d+[.)] )*\/)(?=[a-z_]+(?:\s|$))/gim, `$1${BREAK}`);
+    .replace(/^((?:[ \t>]|[-*+] |\d+[.)] )*\/)(?=[a-z_]+(?:\s|$))/gim, `$1${BREAK}`);
 }
 
 const FENCE = /^(`{3,}|~{3,})([^\r\n]*)$/;
@@ -293,10 +338,12 @@ type Writes = {
 
 /** 文を書く操作を、すべて createOutgoing に通す口にする。ほかの操作は実装をそのまま呼ぶ */
 export function passOutgoing(raw: RawForge, options: OutgoingOptions): Forge {
-  let made: Outgoing | null = null;
+  let made: { readonly pass: Outgoing; readonly names: number } | null = null;
   const pass: Outgoing = (text, kind) => {
-    made ??= createOutgoing(options);
-    return made(text, kind);
+    // 口を開いた後に読んだ設定の認証情報も伏せる
+    const names = declaredSecretEnvCount();
+    if (made?.names !== names) made = { pass: createOutgoing(options), names };
+    return made.pass(text, kind);
   };
   const markdown = { markdown: true };
   const writes: Writes = {

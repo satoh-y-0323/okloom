@@ -59,7 +59,7 @@ test("直らなければ push せずに人に回し、コメントにもパス�
   const s = scenario(
     "commit-message-human",
     [issueOf(441, "value を ok にする")],
-    [first, amended(`まだ ${LOCAL}`), amended(`また ${LOCAL}`)],
+    [first, amended("Fixes #7"), amended("@octocat の案で直す")],
   );
   const result = s.run("--no-merge");
   assert.notEqual(result.status, 0, result.detail);
@@ -71,6 +71,11 @@ test("直らなければ push せずに人に回し、コメントにもパス�
   assert.doesNotMatch(remoteBranches(), /issue-441-/, result.detail);
   const comments = JSON.stringify(s.issue(441));
   assert.match(comments, /コミットのメッセージ/, result.detail);
+  assert.doesNotMatch(comments, /Fixes #7/, result.detail);
+  // コードの囲みの中のメンションは働かないので、文字のまま残る。囲みの外には出さない
+  const outside = comments.replace(/```text\\n.*?\\n```/g, "");
+  assert.notEqual(outside, comments, comments);
+  assert.doesNotMatch(outside, /@octocat/, result.detail);
   assert.ok(
     !comments.includes("work/note.txt\n") && !comments.includes(JSON.stringify(LOCAL).slice(1, -1)),
     comments,

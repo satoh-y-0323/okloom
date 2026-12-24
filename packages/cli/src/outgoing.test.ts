@@ -5,6 +5,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { dataMark, hiddenMark, readDataMark } from "./hidden-marks.ts";
+import { withoutCredentials } from "./investigation.ts";
 import { createPathHider, HIDDEN_PATH } from "./local-paths.ts";
 import { openForge } from "./open-forge.ts";
 import { createOutgoing, FORGE_OPERATIONS, unsafeCommitMessages } from "./outgoing.ts";
@@ -107,6 +108,32 @@ test("手元の置き場所に書くコメントも、伏せる処理を通る�
   assert.match(text, /src\/a\.ts|src\\a\.ts/);
 });
 
+test("調査キットの設定で認証情報と書いた環境変数の値は、口を開いた後に読んだ設定のものも伏せる", () => {
+  const value = ["log", "in"].join("-x9-");
+  const { command, log } = recorder("gh-credential", "https://github.com/example/repo/pull/1\n");
+  const forge = openForge({
+    kind: "github",
+    cwd: repo,
+    env: { ...process.env, LOG_LOGIN: value, OKLOOM_GH: command },
+  });
+  forge.comment(1, "前");
+  const settings = { sources: [{ kind: "command", credentials: ["LOG_LOGIN"] }] };
+  assert.equal(withoutCredentials({ LOG_LOGIN: value }, settings as never).LOG_LOGIN, undefined);
+  forge.comment(1, `値 ${value}`);
+  const text = readFileSync(log, "utf8");
+  assert.ok(!text.includes(value) && text.includes("[REDACTED:LOG_LOGIN]"), text);
+});
+
+// 時間は、量の 2 乗で伸びたときに抜け出すための上限（比例なら 1 秒もかからない）
+test("同じ書き方が続く長い本文でも、止まらない", { timeout: 60_000 }, () => {
+  for (const unit of ["fix.", "fix https://a/", " \n", "> ", "/home/a b ", "@", "` "]) {
+    const start = process.hrtime.bigint();
+    markdown(unit.repeat(Math.floor(300_000 / unit.length)));
+    const seconds = Number(process.hrtime.bigint() - start) / 1e9;
+    assert.ok(seconds < 15, `${unit}: ${seconds} 秒`);
+  }
+});
+
 test("口の操作のうち、文を書くものはこの 5 つ（足したら、伏せる処理に通すかを決める）", () => {
   assert.deepEqual(
     Object.entries(FORGE_OPERATIONS)
@@ -136,6 +163,23 @@ test("リポジトリの中のファイルは相対パス・行番号のまま�
     ['{"e":"x\\nC:\\\\Users\\\\someone\\\\a.ts"}', `{"e":"x\\n${HIDDEN_PATH}/a.ts"}`],
     ["\\/home\\/someone\\/a.ts", `${HIDDEN_PATH}/a.ts`],
     ["/Volumes/Disk/work/a.ts", `${HIDDEN_PATH}/a.ts`],
+    [
+      "http://localhost:5173/@fs/home/someone/p/a.ts:3",
+      `http://localhost:5173/@fs${HIDDEN_PATH}/a.ts:3`,
+    ],
+    ["/@fs/C:/Users/someone/p/a.ts", `/@fs/${HIDDEN_PATH}/a.ts`],
+    ["webpack-internal:///home/someone/p/a.ts", `webpack-internal://${HIDDEN_PATH}/a.ts`],
+    ["webpack:///C:/Users/someone/p/a.ts", `webpack:///${HIDDEN_PATH}/a.ts`],
+    ["vscode://file/home/someone/a.ts", `vscode://file${HIDDEN_PATH}/a.ts`],
+    ["/var/home/someone/a.ts", `${HIDDEN_PATH}/a.ts`],
+    ["/export/home/someone/a.ts", `${HIDDEN_PATH}/a.ts`],
+    ["/System/Volumes/Data/Users/someone/a.ts", `${HIDDEN_PATH}/a.ts`],
+    ["\\\\wsl.localhost\\Ubuntu\\home\\someone\\a.ts", `${HIDDEN_PATH}/a.ts`],
+    ["\\\\wsl$\\Ubuntu\\home\\someone", HIDDEN_PATH],
+    ["//wsl.localhost/Ubuntu/home/someone/a.ts", `${HIDDEN_PATH}/a.ts`],
+    ["\\\\localhost\\C$\\Users\\someone\\a.ts", `${HIDDEN_PATH}/a.ts`],
+    ["f=C%3A%5CUsers%5Csomeone%5Ca.ts&x=1", `f=${HIDDEN_PATH}/a.ts&x=1`],
+    ["f=file%3A%2F%2F%2Fhome%2Fsomeone%2Fp%2Fa.ts", `f=file%3A%2F%2F${HIDDEN_PATH}/a.ts`],
     ["/private/var/folders/ab/cd/T/a.ts", `${HIDDEN_PATH}/a.ts`],
   ];
   for (const [input, expected] of cases) {
@@ -200,12 +244,16 @@ test("コミットのメッセージは書き換えず、秘密の値か手元�
       { id: "1", message: "src/a.ts を直す（#12）\n\nCo-Authored-By: A <a@example.com>" },
       { id: "2", message: `直す\n\n${file}` },
       { id: "3", message: `鍵 ${SECRET}` },
+      { id: "4", message: "Fixes #13" },
+      { id: "5", message: "直す\n\nCloses example/repo#12" },
+      { id: "6", message: "@octocat の案で直す" },
+      { id: "7", message: "Closes #12\n\nFix UTF-8 handling, @types/node を上げる" },
     ],
-    { cwd: repo, env },
+    { cwd: repo, env, issue: 12 },
   );
   assert.deepEqual(
     found.map((m) => m.id),
-    ["2", "3"],
+    ["2", "3", "4", "5", "6"],
   );
   assert.ok(!found.some((m) => m.shown.includes(SECRET) || m.shown.includes(homedir())));
 });
@@ -220,6 +268,9 @@ test("相対パス・コミットの ID・コマンドの結果・URL・経路�
     "https://example.com/home/user/page",
     "GET /home/42 200",
     "/users/42 /api/v1/items",
+    "https://example.com/login?next=%2Fhome%2Fdashboard",
+    "/\\\\d+\\\\w+/ src\\\\lib",
+    "webpack:///./src/a.ts",
     "/usr/bin/env node /etc/hosts /tmp/x",
     "C:\\Windows\\System32\\cmd.exe",
     "C:\\Program Files\\nodejs\\node.exe",
@@ -312,6 +363,10 @@ test("Okloom の隠し印と、渡した番号の Closes の行だけが、そ�
   assert.ok(out.startsWith(`${mark}\nCloses #7\n`), out);
   assert.doesNotMatch(out, /Closes #8|fields=c -->$(?<=<!-- okloom:test-mark fields=c -->)/);
   assert.doesNotMatch(markdown("Closes #7"), /Closes #7/);
+  // 決まった文の印でも、Okloom が書く所（文の頭と終わり）の外にあるものは効かない
+  const copied = markdown(`${mark}\n本文\n${mark}\n続き`);
+  assert.equal(copied.split(mark).length, 2, copied);
+  assert.ok(copied.startsWith(`${mark}\n`));
   // 元の文にある私用の文字で、残すものと取り違えない
   assert.ok(!markdown(`${mark}\n\ue0000\ue001`).endsWith(mark));
 });

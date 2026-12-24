@@ -1392,6 +1392,13 @@ test("matchSecurityRecords：セキュリティ事案の記録のすべてに当
     matchSecurityRecords(path, common, "file", own) === null;
   assert.ok(allowed(join(security, id, "r-1", "task.md")));
   assert.ok(!allowed(join(security, id, "r-1", "advisory.json")));
+  assert.ok(!allowed(join(security, id, "r-1", "advisory.jso?")));
+  assert.ok(!allowed(join(security, id, "r-1", "*")));
+  assert.notEqual(matchSecurityRecords(join(security, id, "r-1"), common, "tree", own), null);
+  assert.equal(
+    matchSecurityRecords(join(security, id, "r-1", "gate-1"), common, "tree", own),
+    null,
+  );
   assert.ok(!allowed(join(security, id, "r-2", "task.md")));
   assert.ok(!allowed(join(security, id, "r-*", "task.md")));
   assert.ok(!allowed(join(security, id, "r-1", "..", "evidence", "c-1", "app.txt")));

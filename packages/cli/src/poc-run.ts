@@ -665,10 +665,10 @@ async function buildPrototype(
   const pushIfCommitted = (): string | null => {
     const head = headOf();
     if (head === baseCommit) return null;
-    const unsafe = unsafeCommitMessagesAt(worktree, baseCommit, head, env);
+    const unsafe = unsafeCommitMessagesAt(worktree, baseCommit, head, env, issue.number);
     if (unsafe.length > 0) {
       throw new Error(
-        `コミットのメッセージに秘密の値か手元のパスがあります（${unsafe.map((m) => m.id).join("、")}）`,
+        `コミットのメッセージに push してはいけないものがあります（${unsafe.map((m) => `${m.id}: ${m.reasons.join("・")}`).join("、")}）`,
       );
     }
     git(["push", "--quiet", "origin", `${head}:refs/heads/${branch}`], worktree);

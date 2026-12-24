@@ -3693,7 +3693,11 @@ export function matchSecurityRecords(
         own !== null &&
         target[n] === own.securityId.toLowerCase() &&
         target[n + 1] === own.runId.toLowerCase() &&
-        target[n + 2] !== "advisory.json";
+        // ワイルドカードで指した写しと、写しの入ったディレクトリの全体の検索にも当てる
+        (target[n + 2] === undefined
+          ? scope === "file"
+          : !/^[*?]+$/.test(target[n + 2] as string) &&
+            !secretSegmentMatches(target[n + 2] as string, "advisory.json"));
       if (!isOwn) return SECURITY_RECORDS_PATTERN;
     }
   }
