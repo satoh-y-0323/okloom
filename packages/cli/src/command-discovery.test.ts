@@ -3,11 +3,13 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   classify,
+  commandsJson,
   discoverCommands,
   discoverProject,
   parseWorkflow,
   platformOfCommand,
   readmeCommands,
+  unownedCiCommands,
 } from "./command-discovery.ts";
 import type { Project, Stack, StackFile, Value } from "./stack.ts";
 import { detectStacks, type RepoView, repoViewOf } from "./stack-detect.ts";
@@ -477,4 +479,239 @@ test("スマホのプロジェクトの E2E は、コマンドの語の android�
   assert.equal(platformOfCommand("npx detox test -c ios.sim.debug"), null, "語の一部は見ない");
   assert.equal(platformOfCommand("dart run e2e/run.dart android ios"), null);
   assert.equal(platformOfCommand("npm run e2e"), null);
+});
+
+const rust = (commands?: Project["commands"]): Project => ({
+  ...project(".", []),
+  unsupported: ["Cargo.toml"],
+  ...(commands === undefined ? {} : { commands }),
+});
+const stackOf = (...projects: Project[]): StackFile => ({
+  version: 1,
+  detectedAt: "2026-12-24T00:00:00.000Z",
+  confirmedAt: "2026-12-24T00:00:00.000Z",
+  projects,
+  warnings: [],
+});
+const ciOf = (script: string, dir = "."): string =>
+  `jobs:\n  a:\n    steps:\n      - working-directory: ${dir}\n        run: |\n${script
+    .split("\n")
+    .map((l) => `          ${l}`)
+    .join("\n")}\n`;
+const only = (view: RepoView, stack: StackFile) => {
+  const [found] = discoverCommands(view, stack);
+  assert.ok(found !== undefined);
+  return found;
+};
+
+test("種類を決められなかった CI と Makefile のコマンドは捨てず、根拠と見当を付けて残す（#409）", () => {
+  const view = viewOf({
+    ".github/workflows/ci.yml": ciOf(
+      "foo fetch\nfoo fmt --check\nfoo build --no-restore\nfoo test\nx=1\nfoo pack $x\nfoo run ${{ matrix.a }}\nterraform apply -auto-approve\nsudo apt-get install foo",
+    ),
+    Makefile: "docs:\n\tfoo doc\n",
+    "README.md": "```sh\nfoo serve\n```\n```\nfoo plain\n```\n```console\n$ foo help\nusage\n```\n",
+  });
+  const found = only(view, stackOf(rust()));
+  assert.deepEqual(
+    found.candidates.map((c) => [c.stage, c.command]),
+    [["check", "foo test"]],
+  );
+  assert.deepEqual(
+    found.undecided.map((u) => [u.command, u.suggested, u.blocked === null, u.required]),
+    [
+      ["make docs", null, true, true],
+      ["foo fetch", "setup", true, true],
+      ["foo fmt --check", "check", true, true],
+      ["foo build --no-restore", null, true, true],
+      ["foo pack $x", null, false, true],
+      ["foo run ${{ matrix.a }}", null, false, true],
+      ["foo serve", null, true, false],
+      ["foo help", null, true, false],
+    ],
+  );
+  assert.ok(found.undecided.every((u) => u.sources.length > 0));
+  assert.deepEqual(
+    found.excluded.map((e) => e.command),
+    ["terraform apply -auto-approve", "sudo apt-get install foo"],
+    "本番とマシン全体のものは、理由付きで使わないものに入る",
+  );
+  assert.ok(found.notes.some((n) => /断片.*1 行/.test(n)));
+});
+
+test("Node と Python だけのプロジェクトでは、決めていないコマンドは示すだけで必須にしない（#409）", () => {
+  const view = viewOf({
+    "package.json": JSON.stringify({ scripts: { check: "tsc" } }),
+    ".github/workflows/ci.yml": ciOf("npm run build\nnpm run check"),
+  });
+  const found = only(view, stackOf(project(".", [stack("node", "npm")])));
+  assert.deepEqual(
+    found.undecided.map((u) => [u.command, u.required]),
+    [["npm run build", false]],
+  );
+  assert.deepEqual(
+    found.candidates.map((c) => c.command),
+    ["npm install", "npm run check"],
+  );
+});
+
+test("人が決めた種類は、見つけた場所と分類より優先し、単体テストを check から落とさない（#409）", () => {
+  const view = viewOf({
+    ".github/workflows/ci.yml": ciOf("foo fetch\nfoo test\nfoo test smoke\nfoo clean"),
+  });
+  const found = only(
+    view,
+    stackOf(
+      rust([
+        { command: "foo fetch", stage: "setup" },
+        { command: "foo  test smoke", stage: "e2e", evidence: ["out/"] },
+        { command: "foo clean", stage: "skip" },
+        { command: "foo extra", stage: "check" },
+      ]),
+    ),
+  );
+  assert.deepEqual(
+    found.candidates.map((c) => [c.stage, c.command, c.evidence]),
+    [
+      ["setup", "foo fetch", undefined],
+      ["check", "foo test", undefined],
+      ["check", "foo extra", undefined],
+      ["e2e", "foo test smoke", ["out/"]],
+    ],
+  );
+  assert.deepEqual(found.undecided, []);
+  assert.match(found.excluded[0]?.reason ?? "", /人が使わない/);
+  assert.deepEqual(
+    found.candidates[0]?.sources.map((s) => s.kind),
+    ["manual", "ci"],
+  );
+});
+
+test("人が書いても、本番に触れるもの・マシン全体に入れるもの・check でファイルを書き換えるものは動かさない（#409）", () => {
+  const found = only(
+    viewOf({}),
+    stackOf(
+      rust([
+        { command: "terraform apply -auto-approve", stage: "check" },
+        { command: "sudo apt-get install foo", stage: "setup" },
+        { command: "npm install -g foo", stage: "setup" },
+        { command: "prettier --write .", stage: "check" },
+      ]),
+    ),
+  );
+  assert.deepEqual(found.candidates, []);
+  assert.deepEqual(
+    found.excluded.map((e) => e.command),
+    [
+      "terraform apply -auto-approve",
+      "sudo apt-get install foo",
+      "npm install -g foo",
+      "prettier --write .",
+    ],
+  );
+  assert.match(found.excluded[0]?.reason ?? "", /本番/);
+});
+
+test("中のディレクトリで動く CI のコマンドは cd を付けて示し、どのプロジェクトにも当たらないものも示す（#409）", () => {
+  const view = viewOf({
+    ".github/workflows/ci.yml": ciOf("foo test", "crates/app"),
+    ".github/workflows/other.yml": ciOf("foo lint", "tools"),
+  });
+  const inner = { ...rust(), path: "crates" };
+  const stackFile = stackOf(inner);
+  const found = only(view, stackFile);
+  assert.deepEqual(
+    found.undecided.map((u) => [u.command, u.suggested, u.required]),
+    [["cd app && foo test", "check", true]],
+    "上にまとめても、中でだけ動くコマンドを見落とさない",
+  );
+  assert.deepEqual(
+    unownedCiCommands(view, stackFile).map((c) => [c.dir, c.command]),
+    [["tools", "foo lint"]],
+  );
+});
+
+test("commandsJson：貼れる JSON で、見当の付かないものは stage が空になる（#409）", () => {
+  const undecided = [
+    { command: 'foo "a"', sources: [], suggested: null, blocked: null, required: true },
+    {
+      command: "foo fetch",
+      sources: [],
+      suggested: "setup" as const,
+      blocked: null,
+      required: true,
+    },
+  ];
+  assert.deepEqual(JSON.parse(`{${commandsJson(undecided).join("\n")}}`), {
+    commands: [
+      { command: 'foo "a"', stage: "" },
+      { command: "foo fetch", stage: "setup" },
+    ],
+  });
+});
+
+test("道具の知識のない言語では、オプションとその値の語で種類を決めず、同じ道具の判定を分けない（#409）", () => {
+  const ci = [
+    "zz lint-all --part a-test-kit --deny",
+    "zz inspect --part a-test-kit --deny",
+    "zz inspect --all",
+    "zz build --all --tests",
+    "zz build --part a",
+    "zz test --locked",
+    "zz run --part a e2e",
+  ];
+  const files = {
+    "go.mod": "",
+    ".github/workflows/ci.yml": `jobs:\n  t:\n    steps:\n${ci.map((c) => `      - run: ${c}\n`).join("")}`,
+  };
+  const view = viewOf(files);
+  const projects = [{ ...project(".", []), unsupported: ["go.mod"] }];
+  const file: StackFile = {
+    version: 1,
+    detectedAt: "2026-12-24T00:00:00.000Z",
+    confirmedAt: "2026-12-24T00:00:00.000Z",
+    projects,
+    warnings: [],
+  };
+  const [found] = discoverCommands(view, file);
+  assert.deepEqual(
+    found?.candidates.map((c) => [c.command, c.stage]),
+    [
+      ["zz lint-all --part a-test-kit --deny", "check"],
+      ["zz test --locked", "check"],
+      ["zz run --part a e2e", "e2e"],
+    ],
+  );
+  assert.deepEqual(
+    found?.undecided.map((u) => [u.command, u.suggested]),
+    [
+      ["zz inspect --part a-test-kit --deny", null],
+      ["zz inspect --all", null],
+      ["zz build --all --tests", null],
+      ["zz build --part a", null],
+    ],
+  );
+});
+
+test("候補になったコマンドも、表示された形のまま stage を skip にすれば外せる（#409）", () => {
+  const view = viewOf({
+    "uv.lock": "",
+    "tests/test_a.py": "",
+    "tests/e2e/test_b.py": "",
+  });
+  const python = project(".", [stack("python", "uv", ["pytest"])]);
+  const before = discoverProject(view, python, []);
+  assert.ok(before.candidates.some((c) => c.command.includes("--junitxml")));
+  for (const candidate of before.candidates) {
+    const after = discoverProject(
+      view,
+      { ...python, commands: [{ command: candidate.command, stage: "skip" }] },
+      [],
+    );
+    assert.ok(!after.candidates.some((c) => c.command === candidate.command), candidate.command);
+    assert.match(
+      after.excluded.find((e) => e.command === candidate.command)?.reason ?? "",
+      /人が使わないと決めた/,
+    );
+  }
 });

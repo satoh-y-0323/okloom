@@ -76,6 +76,7 @@ import {
   type Mode,
   matchesAnyProtectedPattern,
   type OkloomConfig,
+  outerStackFiles,
   projectCommandEnv,
   REPO_PROTECTED_PATHS,
   readConfigAtRef,
@@ -941,9 +942,10 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
     if (!numstat.ok) return fail("protected", "git_error", numstat.error);
     lineCounts = numstatMap(numstat.stdout);
   }
+  const outerStacks = outerStackFiles(projectPrefix);
   const changed = nameStatusList(diff.stdout).flatMap(({ status, path }) => {
     if (recordedUnchanged && path === recorded.path) return [];
-    if (matchesAnyProtectedPattern(REPO_PROTECTED_PATHS, path)) return [path];
+    if (matchesAnyProtectedPattern([...REPO_PROTECTED_PATHS, ...outerStacks], path)) return [path];
     if (!path.toLowerCase().startsWith(projectPrefix.toLowerCase())) return [];
     const inProject = path.slice(projectPrefix.length);
     if (isE2eTestPath(config, inProject)) {
@@ -961,7 +963,7 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
     return fail(
       "protected",
       "protected_path_changed",
-      `保護されたパスを変えています（保護されたパス: ${config.protectedPaths.join(", ")}、リポジトリのルートの ${REPO_PROTECTED_PATHS.join(", ")}）。これらは仕様やチェックの設定なので、変えずに完了条件を満たしてください`,
+      `保護されたパスを変えています（保護されたパス: ${config.protectedPaths.join(", ")}、リポジトリのルートの ${[...REPO_PROTECTED_PATHS, ...outerStacks].join(", ")}）。これらは仕様やチェックの設定なので、変えずに完了条件を満たしてください`,
       { paths: changed },
     );
   }

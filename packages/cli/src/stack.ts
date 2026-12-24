@@ -66,9 +66,27 @@ export type Stack = {
 };
 
 /**
+ * 人が決めたコマンドの受け持つ段（docs/decisions.md「#409」）。setup：依存のインストールなどの準備、check：型・lint・
+ * フォーマットの確認・テスト、e2e：E2E、skip：Okloom では使わない（デプロイの後片付けなど、確かめでないもの）
+ */
+export const COMMAND_STAGES = ["setup", "check", "e2e", "skip"] as const;
+export type CommandStage = (typeof COMMAND_STAGES)[number];
+
+/**
+ * 人が `.okloom/stack.json` に書くコマンド。Okloom が種類を決められなかったコマンドの種類を決めるか、見つからなかった
+ * コマンドを足す。evidence は E2E が結果を書く場所（プロジェクトからの相対パス。ディレクトリは `/` で終わる）
+ */
+export type ManualCommand = {
+  readonly command: string;
+  readonly stage: CommandStage;
+  readonly evidence?: readonly string[];
+};
+
+/**
  * 1 つのプロジェクト。path は init をかけたディレクトリからの相対パス（そのディレクトリなら `.`）。
- * workspaces は、このプロジェクトに含まれる子のパッケージ（npm の workspaces）のパス。
- * unsupported は、対応していないスタックの印のファイル（`go.mod` など）。
+ * workspaces は、このプロジェクトに含まれる子のパッケージ（npm の workspaces・まとめた部品）のパス。
+ * unsupported は、Okloom が道具の知識を持たない言語の印のファイル（`go.mod` など）。使えないという意味ではない（名前は
+ * 前の版の stack.json と合わせるために残している）。
  */
 export type Project = {
   readonly path: string;
@@ -98,6 +116,8 @@ export type Project = {
   readonly mobile: readonly Item[];
   readonly workspaces: readonly string[];
   readonly unsupported: readonly string[];
+  /** 人が決めたコマンド（docs/decisions.md「#409」）。検出では書かない */
+  readonly commands?: readonly ManualCommand[];
 };
 
 /** `.okloom/stack.json` の中身 */
@@ -250,6 +270,40 @@ function readStack(value: unknown, path: string): Stack {
   return stack;
 }
 
+function readCommands(value: unknown, path: string): ManualCommand[] {
+  if (!Array.isArray(value)) {
+    fail(path, "配列ではありません");
+  }
+  return value.map((entry, i) => {
+    const at = `${path}[${i}]`;
+    if (!isObject(entry) || !nonEmptyString(entry.command) || /[\r\n]/.test(entry.command)) {
+      fail(at, "command（1 行の空でない文字列）がありません");
+    }
+    const command = entry.command.trim();
+    if (!COMMAND_STAGES.includes(entry.stage as CommandStage)) {
+      fail(
+        `${at}.stage`,
+        `${COMMAND_STAGES.join("・")} のどれかを書いてください（コマンド: ${command}）。Okloom で使わないなら skip`,
+      );
+    }
+    const stage = entry.stage as CommandStage;
+    if (entry.evidence === undefined) return { command, stage };
+    if (stage !== "e2e") fail(`${at}.evidence`, "stage が e2e のコマンドにだけ書けます");
+    const evidence = readStrings(entry.evidence, `${at}.evidence`);
+    for (const place of evidence) {
+      if (
+        place.trim() === "" ||
+        /^([/\\]|[A-Za-z]:)/.test(place) ||
+        place.split(/[\\/]/).includes("..") ||
+        /^\.?\/*$/.test(place)
+      ) {
+        fail(`${at}.evidence`, `プロジェクトの中の相対パスにしてください（${place}）`);
+      }
+    }
+    return { command, stage, evidence: evidence.map((p) => p.replace(/^(\.\/)+/, "")) };
+  });
+}
+
 function readProject(value: unknown, path: string): Project {
   if (!isObject(value) || !nonEmptyString(value.path)) {
     fail(path, "path（空でない文字列）がありません");
@@ -266,6 +320,9 @@ function readProject(value: unknown, path: string): Project {
     mobile: value.mobile === undefined ? [] : readItems(value.mobile, `${path}.mobile`),
     workspaces: readStrings(value.workspaces ?? [], `${path}.workspaces`),
     unsupported: readStrings(value.unsupported ?? [], `${path}.unsupported`),
+    ...(value.commands === undefined
+      ? {}
+      : { commands: readCommands(value.commands, `${path}.commands`) }),
   };
 }
 

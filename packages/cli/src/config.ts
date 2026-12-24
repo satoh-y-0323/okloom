@@ -42,6 +42,16 @@ export const REPO_PROTECTED_PATHS: readonly string[] = [
 ];
 
 /**
+ * プロジェクトを囲むディレクトリの `.okloom/stack.json`（リポジトリのルートからのパス）。`okloom init` をリポジトリの
+ * 上のディレクトリでかけると、中のプロジェクトのコマンド（人が決めた種類。docs/decisions.md「#409」）もここに書かれるので、
+ * 作業役に書き換えさせない。プロジェクト自身の `.okloom/` は ALWAYS_PROTECTED_PATHS が守る
+ */
+export function outerStackFiles(projectPath: string): string[] {
+  const segments = projectPath.split(/[\\/]/).filter((s) => s !== "" && s !== ".");
+  return segments.map((_, i) => [...segments.slice(0, i), ".okloom", "stack.json"].join("/"));
+}
+
+/**
  * 検証の段と hook のモード（decisions.md「M2 #59」）。
  * off：動かさない。observe：動かすが止めず、止めていたはずのものと理由を実行記録に残す。enforce：実際に止める。
  */

@@ -202,3 +202,39 @@ test("検出との違い：変わった値・増えたもの・消えたもの�
     "- プロジェクト .",
   ]);
 });
+
+test("人が書く commands（#409）：stage と証拠の場所を確かめ、空の stage は何を書けばよいかを返す", () => {
+  const parse = (commands: unknown) =>
+    parseStackFile({
+      version: STACK_FILE_VERSION,
+      detectedAt: "2026-12-24T00:00:00.000Z",
+      confirmedAt: null,
+      warnings: [],
+      projects: [
+        { path: ".", stacks: [], databases: [], workspaces: [], unsupported: [], commands },
+      ],
+    });
+  const ok = parse([
+    { command: " tool test ", stage: "check" },
+    { command: "tool e2e", stage: "e2e", evidence: ["./out/"] },
+    { command: "tool clean", stage: "skip" },
+  ]);
+  assert.ok(ok.ok);
+  assert.deepEqual(ok.value.projects[0]?.commands, [
+    { command: "tool test", stage: "check" },
+    { command: "tool e2e", stage: "e2e", evidence: ["out/"] },
+    { command: "tool clean", stage: "skip" },
+  ]);
+  const reason = (commands: unknown): string => {
+    const result = parse(commands);
+    assert.equal(result.ok, false);
+    return result.ok ? "" : result.reason;
+  };
+  assert.match(reason([{ command: "tool x", stage: "" }]), /setup・check・e2e・skip.*tool x/);
+  assert.match(reason([{ stage: "check" }]), /command/);
+  assert.match(reason([{ command: "a\nb", stage: "check" }]), /1 行/);
+  assert.match(reason([{ command: "a", stage: "check", evidence: ["out/"] }]), /e2e/);
+  for (const place of ["../out/", "/out", "C:/out", "./", ""]) {
+    assert.match(reason([{ command: "a", stage: "e2e", evidence: [place] }]), /相対パス/, place);
+  }
+});

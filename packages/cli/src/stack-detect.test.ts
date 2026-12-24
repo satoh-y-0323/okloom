@@ -522,7 +522,7 @@ test("スマホの印：依存・ネイティブのファイル・Flutter のス
     project(projects, path).mobile.map((d) => [d.name, d.evidence.map((e) => e.detail)]);
   assert.deepEqual(
     projects.map((p) => p.path),
-    ["fl", "mac", "native", "native/app", "rn", "swift"],
+    ["fl", "mac", "native", "rn", "swift"],
     "Node と Flutter のプロジェクトの下の android/・ios/ は別のプロジェクトにしない",
   );
   assert.deepEqual(of("rn"), [
@@ -537,9 +537,9 @@ test("スマホの印：依存・ネイティブのファイル・Flutter のス
     ["ios", ["ios/Runner.xcodeproj/project.pbxproj"]],
     ["maestro", [".maestro/start.yaml"]],
   ]);
-  // 入れ子のプロジェクト（Gradle のモジュール）の中の印は、そのプロジェクトのもの
-  assert.deepEqual(names(project(projects, "native").mobile), []);
-  assert.deepEqual(names(project(projects, "native/app").mobile), ["android"]);
+  // Gradle のモジュールは、外側のプロジェクトにまとめる（#409）
+  assert.deepEqual(names(project(projects, "native").mobile), ["android"]);
+  assert.deepEqual(project(projects, "native").workspaces, ["native/app"]);
   assert.deepEqual(of("swift"), [["xtool", ["xtool.yml"]]]);
   assert.deepEqual(
     project(projects, "mac").mobile,
@@ -550,5 +550,57 @@ test("スマホの印：依存・ネイティブのファイル・Flutter のス
     project(projects, "fl").desktop,
     [],
     "スマホの OS のディレクトリだけの Flutter はデスクトップの印にしない",
+  );
+});
+
+/** まとめて確かめる単位（#409）：プロジェクトのパスと部品 */
+function unitsOf(files: Record<string, string>) {
+  const { projects, groups } = detectStacks(viewOf(files));
+  return { units: projects.map((p) => [p.path, p.workspaces]), groups };
+}
+
+const ciIn = (dir: string | null): string =>
+  `jobs:\n  a:\n    steps:\n      - run: tool test\n${dir === null ? "" : `        working-directory: ${dir}\n`}`;
+
+test("まとめ方 a：同じ言語の印が上にあれば、いちばん外側にまとめる。別の言語の印は分けたまま", () => {
+  const { units, groups } = unitsOf({
+    "Cargo.toml": "",
+    "crates/a/Cargo.toml": "",
+    "crates/b/Cargo.toml": "",
+    "svc/go.mod": "",
+    "gui/package.json": "{}",
+  });
+  assert.deepEqual(units, [
+    [".", ["crates/a", "crates/b"]],
+    ["gui", []],
+    ["svc", []],
+  ]);
+  assert.match(groups[0]?.reason ?? "", /Cargo\.toml がある/);
+});
+
+test("まとめ方 b：まとめの印（ソリューションなど）のあるディレクトリにまとめる", () => {
+  const { units } = unitsOf({ "All.slnx": "", "src/A/A.csproj": "", "tests/e2e/E.csproj": "" });
+  assert.deepEqual(units, [[".", ["src/A", "tests/e2e"]]]);
+});
+
+test("まとめ方 c：印が並ぶだけでも、CI が上で動き中では動いていなければ上にまとめる。中で動けば分ける", () => {
+  const files = { "a/go.mod": "", "b/go.mod": "" };
+  const root = unitsOf({ ...files, ".github/workflows/ci.yml": ciIn(null) });
+  assert.deepEqual(root.units, [[".", ["a", "b"]]]);
+  assert.match(root.groups[0]?.reason ?? "", /CI のコマンドが ルート で動き/);
+  assert.deepEqual(unitsOf({ ...files, ".github/workflows/ci.yml": ciIn("a") }).units, [
+    ["a", []],
+    ["b", []],
+  ]);
+  assert.deepEqual(unitsOf(files).units, [
+    ["a", []],
+    ["b", []],
+  ]);
+  // 上が Node のプロジェクトなら、CI のコマンドはそのプロジェクトのものとみなしてまとめない
+  assert.deepEqual(
+    unitsOf({ ...files, "package.json": "{}", ".github/workflows/ci.yml": ciIn(null) }).units.map(
+      ([path]) => path,
+    ),
+    [".", "a", "b"],
   );
 });

@@ -13,6 +13,7 @@
  * E2E のテストの置き場所（`e2e.tests`）と重なるもの（中にあるもの・中に E2E のテストを含むもの）は入れない。
  */
 import { matchesTestPattern, normalizeRelativePath } from "./config.ts";
+import { nestedProjectDirs } from "./project-markers.ts";
 import type { RepoView } from "./stack-detect.ts";
 import { parseToml, type TomlTable, type TomlValue } from "./toml.ts";
 
@@ -41,34 +42,19 @@ export type TestPathReport = {
 /** 通った check のコマンド 1 つと、それを見つけた場所 */
 export type CheckCommand = { readonly command: string; readonly file: string | null };
 
-const PROJECT_MARKERS = new Set([
-  "package.json",
-  "pyproject.toml",
-  "setup.py",
-  "setup.cfg",
-  "Pipfile",
-  "go.mod",
-  "Cargo.toml",
-  "Gemfile",
-  "pom.xml",
-  "build.gradle",
-  "build.gradle.kts",
-  "composer.json",
-  "mix.exs",
-  "Package.swift",
-  "pubspec.yaml",
-]);
-
 const joinPath = (dir: string, name: string): string => (dir === "." ? name : `${dir}/${name}`);
 
 /** プロジェクトのファイル（プロジェクトからの相対パス）。入れ子のプロジェクトの中は除く */
-function projectFiles(view: RepoView, projectPath: string): string[] {
+function projectFiles(
+  view: RepoView,
+  projectPath: string,
+  workspaces: readonly string[],
+): string[] {
   const prefix = projectPath === "." ? "" : `${projectPath}/`;
-  const inside = view.files.filter((f) => f.startsWith(prefix)).map((f) => f.slice(prefix.length));
-  const nested = inside
-    .filter((f) => f.includes("/") && PROJECT_MARKERS.has(f.slice(f.lastIndexOf("/") + 1)))
-    .map((f) => f.slice(0, f.lastIndexOf("/")));
-  return inside.filter((f) => !nested.some((d) => f.startsWith(`${d}/`)));
+  const nested = [...nestedProjectDirs(view.files, projectPath, workspaces)];
+  return view.files
+    .filter((f) => f.startsWith(prefix) && !nested.some((d) => f.startsWith(`${d}/`)))
+    .map((f) => f.slice(prefix.length));
 }
 
 /** 置き場所のパターン（tests の形）に、プロジェクトのファイルが 1 つでも当たるか */
@@ -398,15 +384,26 @@ export function discoverTestPaths(
   projectPath: string,
   checks: readonly CheckCommand[],
   e2eTests: readonly string[],
+  /** このプロジェクトにまとめた部品（stack.json の workspaces） */
+  workspaces: readonly string[] = [],
 ): TestPathReport {
-  const files = projectFiles(view, projectPath);
+  const files = projectFiles(view, projectPath, workspaces);
+  // 1 つのファイルの E2E（`tests/e2e.rs` など。#409）は、ほかのテストと同じディレクトリに並ぶので、ディレクトリごとは外さない。
+  // そのファイルへの変更は、設定の e2e.tests が先に当たって評価役が判定する
+  const e2eFiles = new Set(e2eTests.filter((p) => files.includes(p)));
+  const onlyE2e = (path: string): boolean => {
+    const inside = files.filter((f) => matchesAny(path, [f]));
+    return inside.length > 0 && inside.every((f) => e2eFiles.has(f));
+  };
+  const areas = (path: string): readonly string[] =>
+    onlyE2e(path) ? e2eTests : e2eTests.filter((p) => !e2eFiles.has(p));
   const excluded: TestPathExcluded[] = [];
   const keep = (findings: readonly TestPathFinding[]): TestPathFinding[] => {
     const kept: TestPathFinding[] = [];
     for (const finding of findings) {
       if (kept.some((k) => k.path === finding.path)) continue;
       if (excluded.some((e) => e.path === finding.path)) continue;
-      const e2e = overlapsE2e(finding.path, e2eTests, files);
+      const e2e = overlapsE2e(finding.path, areas(finding.path), files);
       if (e2e !== null) {
         excluded.push({
           path: finding.path,

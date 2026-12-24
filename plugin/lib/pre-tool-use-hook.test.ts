@@ -1379,3 +1379,23 @@ test("git の設定を読むだけのもの・関係のない設定・一時的�
     assert.equal(denied(decide(fixture, "Bash", { command })), undefined, command);
   }
 });
+
+test("人が決めたコマンドのある .okloom/stack.json は、プロジェクトの中のものも外側のものも書かせない（#409）", () => {
+  const deep = makeRepo("apps/web");
+  for (const path of [
+    "apps/web/.okloom/stack.json",
+    "apps/.okloom/stack.json",
+    ".okloom/stack.json",
+  ]) {
+    const target = join(deep.repo, path);
+    assert.ok(denied(decide(deep, "Write", { file_path: target, content: "{}" })), path);
+    assert.ok(denied(decide(deep, "Bash", { command: `echo x > ${slash(target)}` })), path);
+  }
+  assert.deepEqual(
+    decide(deep, "Write", {
+      file_path: join(deep.repo, "apps", "other", "stack.json"),
+      content: "",
+    }),
+    {},
+  );
+});

@@ -49,7 +49,7 @@ Okloom は、Claude Code に人が見ていないところで開発の作業を�
 - プロジェクトのインストール・チェック・テストに要る道具（npm や uv など）
 - GitHub で使うときは GitHub CLI（`gh`）、GitLab で使うときは GitLab CLI（`glab`）。お試しモードではどちらも要りません
 
-対象のスタックの例は、Node.js（JavaScript・TypeScript）と Python です。Web・API・クラウドの関数・デスクトップ・スマホのアプリの例が [examples/](../../examples) にあります。
+言語は問いません。版と道具を自動で調べるのは Node.js（JavaScript・TypeScript）と Python で、ほかの言語はコマンドの種類を人が少し書いて始めます（2.9）。Web・API・クラウドの関数・デスクトップ・スマホのアプリの例が [examples/](../../examples) にあります。
 
 ### 2.2 CLI とプラグインを入れる
 
@@ -187,6 +187,36 @@ okloom init --scaffold --adr docs/adr/12-poc.md --run # PoC の ADR も入力に
 言語ごとの知識（監査のコマンド・版を日付で絞る設定・check と E2E のまとめ方）は、出典付きのスタックパックから取ります。いまパックがあるのは Node.js（npm）と Python（uv）です。パックのない言語でも断りません。作業役が公式のページで調べて骨組みを作り、setup・check・E2E のコマンドを出典付きでプロジェクトの直下の `okloom-commands.json` に書きます。Okloom はそのコマンドで確かめ（このファイルは骨組みの中でだけ読みます）、`.okloom/config.json` を作ったら PR のコミットで消して、コマンドと出典を PR の本文に残します。ただし監査や版の絞り込みはできないので、PR の本文の「未確認」に書いて `okloom:needs-human` を付けます。
 
 合格すると、共通の評価セット（4 件）を `.okloom/evals/common-<ID>/` に写し、コマンドを動かして `.okloom/readiness.json` と `.okloom/config.json` を足し、`okloom ready` と同じ判定をして PR（`okloom:needs-review`）を作ります。準備完了でないか未確認の項目があれば `okloom:needs-human` も付きます。本文の依存の版・監査の結果・未確認の項目・ready の結果を確かめてから、squash せずに（評価セットのベースのコミットを残すため）マージしてください。マージしたら、3 章のとおり Issue で機能を足していきます。お試しモード（`--local`）では使えません。
+
+### 2.9 スタックパックのない言語で始める
+
+Rust・Go・C# など、同梱のスタックパックのない言語でも、2.3 と同じ流れで `okloom run` まで進められます。違うのは、Okloom が種類（setup・check・E2E）を決められないコマンドを、人が決めることだけです。Rust を例に説明します。
+
+1. `okloom init` と `okloom init --confirm` を動かします。「見つけた印: Cargo.toml」のように出ます。版やフレームワークは調べませんが、なくても進めます
+2. `okloom init --commands` を動かします（まだ何も動かしません）。CI の定義（`.github/workflows/`）と `Makefile` のコマンドのうち、種類が分かるもの（`cargo test` など）は候補に、分からないもの（`cargo clippy` など）は「種類を決めていないコマンド」に、見つけた場所と一緒に出ます
+3. 表示された JSON を `.okloom/stack.json` のそのプロジェクトに貼り、`stage` を決めます。もう一度 `--confirm` をする必要はありません
+4. `okloom init --commands --run` で動かし、`okloom ready` で、あと何が要るかを見ます
+
+```json
+"commands": [
+  { "command": "cargo fetch --locked", "stage": "setup" },
+  { "command": "cargo fmt --check", "stage": "check" },
+  { "command": "cargo clippy --all-targets --locked -- -D warnings", "stage": "check" },
+  { "command": "cargo test --locked", "stage": "check" },
+  { "command": "cargo test --locked --test e2e", "stage": "e2e", "evidence": ["e2e-results/"] }
+]
+```
+
+- **CI の定義がある場合**：書くのは「種類を決めていないコマンド」だけです。CI と `Makefile` のものは、すべて決めるまで準備完了になりません。使わないもの（成果物の保存など）は `stage` を `skip` にします
+- **CI の定義がない場合**：上のように、setup・check・E2E をすべて書きます。README のシェルのコードブロックのコマンドも、候補として示します（決めなくてもかまいません）
+- **証拠の場所**：E2E が作ったファイルから Okloom が見分けます。プロジェクトの直下の場所を先に見て、なければ中のディレクトリを見ます。どちらも、E2E を動かすたびに書かれるものだけです。直下と中の両方に書くときと、中に書いて `--runs 1` で動かすときは、`evidence` に書いてください。毎回作り直されるビルドの出力が中にあると、証拠に混ざることがあります。設定の案の `e2e.evidence` を見て、余分なものがあれば `evidence` に正しい場所だけを書きます。check も同じ E2E を動かすとき（上の `cargo test`）や、ビルドの出力の中に書くときは見分けられないので、`evidence` に書きます。E2E は、結果を 1 つ以上ファイルに書くようにしてください
+- **そのまま動かせないもの**：値の分からない変数や条件を使うコマンドは、理由を付けて示します。`skip` にして、手元で動く形に直したものを別に足してください
+- **候補を外したいとき**：ほかの OS 用の同じテストの重複などは、候補になったコマンドをそのまま `commands` に書き、`stage` を `skip` にします。`--timeout` で延ばせるのは `init` の中の時間の上限だけで、`okloom run` の検証ゲートは 1 回 600 秒で止めます
+- **対象にしないディレクトリ**：取り込んだ外部のソースなどが別のプロジェクトとして出たら、`.okloom/stack.json` の `projects` から消します。`okloom init` をかけ直しても戻りません（`--force` で作り直すと戻ります）
+- **いくつもの部品があるとき**：ワークスペースやソリューション（`*.sln`）は、まとめて 1 つのプロジェクトとして扱い、まとめた理由を示します。分けたいときは、`.okloom/stack.json` の `projects` にそのディレクトリのプロジェクトを足し、元のプロジェクトの `workspaces` から消します
+- 本番に触れるコマンドとマシン全体に入れるコマンドは、書いても動かしません。`.okloom/stack.json` は作業役には書き換えられません
+
+パックがないと、推奨設定・版ごとの注意点・テストの品質の一部（3.12）・サンドボックスのレジストリの既定値（3.13）は出ません。サンドボックスを enforce で使うときは、依存のキャッシュの置き場所を決める環境変数を `sandbox.cacheEnv` に、レジストリの接続先を `sandbox.allow` に書きます（書き方は 3.13 の「ほかの言語と道具」）。CI の定義は GitHub Actions のものだけを読みます。
 
 ## 3. 毎日の運用
 
