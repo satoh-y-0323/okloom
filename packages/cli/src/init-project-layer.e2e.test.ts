@@ -110,13 +110,16 @@ function setUp(
     files?: Record<string, string>;
     /** false なら refs/remotes/origin/HEAD を作らない（git init から push したリポジトリと同じ） */
     setHead?: boolean;
+    /** init をかける場所（リポジトリのルートから）。省略時はルート */
+    sub?: string;
   } = {},
 ) {
   const origin = join(workDir, `${name}-origin.git`);
-  const repo = join(workDir, name);
+  const top = join(workDir, name);
+  const repo = join(top, extra.sub ?? "");
   git(["init", "--quiet", "--bare", "--initial-branch=main", origin], workDir);
-  mkdirSync(repo);
-  git(["init", "--quiet", "--initial-branch=main"], repo);
+  mkdirSync(repo, { recursive: true });
+  git(["init", "--quiet", "--initial-branch=main"], top);
   git(["config", "user.name", "okloom-test"], repo);
   git(["config", "user.email", "okloom-test@example.invalid"], repo);
   git(["config", "commit.gpgsign", "false"], repo);
@@ -145,7 +148,7 @@ function setUp(
     ".gitignore": "node_modules/\ntest-results/\n",
     ...extra.files,
   });
-  git(["add", "-A"], repo);
+  git(["add", "-A"], top);
   git(["commit", "--quiet", "-m", "first"], repo);
   git(["remote", "add", "origin", origin], repo);
   git(["push", "--quiet", "-u", "origin", "main"], repo);
@@ -614,4 +617,40 @@ test("設定を作れないときは、PR を作らずに足りないものと�
   assert.deepEqual(ghState(state).pullRequests ?? [], []);
   assert.equal(git(["branch", "--list", "okloom/*"], origin), "");
   assert.deepEqual(snapshotLocal(repo), before);
+});
+
+test("init の場所がサブディレクトリでも、整形の後は worktree の全体を戻し、Okloom のファイルだけをコミットする", () => {
+  const shared = makeOutside(join(workDir, "outside-sub"), { "a.txt": "外\n" });
+  const { origin, repo, state } = setUp("sub", {
+    sub: "app",
+    scripts: { check: "node scripts/check.cjs", format: "node scripts/fmt.cjs --write" },
+    files: {
+      // 整形の後も、init の場所の中と外の管理しているファイルが元のままか
+      "scripts/check.cjs":
+        'const fs = require("node:fs");\nif (fs.readFileSync("../shared/a.txt", "utf8").trim() !== "a" || fs.readFileSync("docs/a.txt", "utf8").trim() !== "a") process.exit(1);\n',
+      "scripts/fmt.cjs": `${shared.linkCode("../shared")}\n${shared.linkCode("docs")}\n`,
+      "docs/a.txt": "a\n",
+      "../shared/a.txt": "a\n",
+    },
+  });
+  const result = okloom(["--project-layer", "--run"], repo, {
+    OKLOOM_CLAUDE: fakeClaude,
+    OKLOOM_FAKE_CLAUDE_SCRIPT: script("sub-claude", { runs: [{ structuredOutput: draft }] }),
+    OKLOOM_GH: fakeGh,
+    OKLOOM_FAKE_GH_STATE: state,
+  });
+  assert.equal(result.code, 0, result.detail);
+  assert.match(result.stdout, /npm run format: 通る/, result.detail);
+  assert.doesNotMatch(result.stdout, /check が通りません/, result.detail);
+  shared.assertKept(result.detail);
+  const [pr] = ghState(state).pullRequests ?? [];
+  assert.ok(pr, result.detail);
+  assert.deepEqual(git(["diff", "--name-only", "main", pr.head], origin).split("\n").sort(), [
+    ".github/ISSUE_TEMPLATE/incident.yml",
+    "app/.claude/skills/verify/SKILL.md",
+    "app/.okloom/config.json",
+    "app/.okloom/readiness.json",
+    "app/.okloom/stack.json",
+    "app/CLAUDE.md",
+  ]);
 });

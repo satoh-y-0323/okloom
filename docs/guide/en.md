@@ -844,7 +844,7 @@ okloom clean --claim 12      # remove the pick-up marker of Issue #12 a stopped 
 
 `--merge-lock` and `--claim` show the holder of the marker (3.9) before removing it, and do not clean up worktrees. Removing the marker of a run that is still alive can make merges overlap or pick up an Issue twice, so check that the holder has stopped first. With `--dry-run` they only show the marker that would be removed.
 
-Processes left running inside a worktree are stopped when it is cleaned up.
+Processes left running inside a worktree are stopped when it is cleaned up. Processes in a worktree that is kept are not stopped. Run the command from a directory outside the worktree you are cleaning up.
 
 `--worktree <path>` cleans up one worktree that was kept for inspection (scaffolding, security incidents and so on). It only removes worktrees that are registered in this repository and were created by Okloom. It keeps a worktree that has uncommitted changes or whose run record is still "running", so check its contents and that the run has stopped, then add `--force`. Add `--branches` to remove the local branch too. Locked worktrees and the worktrees of an evaluation that is still running are never removed.
 

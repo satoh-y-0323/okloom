@@ -134,3 +134,16 @@ test("removeCreatedPath：コマンドが作ったリンクはリンクだけを
   assert.ok(!existsSync(join(repo, "app", "made.txt")));
   outside.assertKept();
 });
+
+test("中のディレクトリを渡しても、worktree の全体のリンクを確かめる", () => {
+  for (const path of ["app/src", "b.txt"]) {
+    const { repo, outside, link } = setup();
+    link(path);
+    if (path === "app/src")
+      assert.throws(() => assertNoLinkedDirs(join(repo, "app"), ["HEAD"]), /: app\/src$/);
+    assert.deepEqual(dropLinks(join(repo, "app")), [path]);
+    git(repo, "reset", "--hard", "--quiet", "HEAD");
+    assert.equal(git(repo, "status", "--porcelain"), "");
+    outside.assertKept(path);
+  }
+});

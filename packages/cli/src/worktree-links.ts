@@ -8,7 +8,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { lstatSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { worktreeGit } from "./worktree-guard.ts";
 
 /** リンクのために、worktree を書き換えずに止めた */
@@ -33,6 +33,11 @@ function git(args: readonly string[], cwd: string): string {
 
 function isLink(path: string): boolean {
   return lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink() === true;
+}
+
+/** worktree のルート。渡されたのが中のディレクトリでも、パスをルートからにそろえる */
+function rootOf(dir: string): string {
+  return resolve(git(["rev-parse", "--show-toplevel"], dir).trim());
 }
 
 /** git が管理しているパス（index と、渡したコミット）。dirs は管理しているファイルの途中のディレクトリ */
@@ -66,9 +71,10 @@ function trackedPaths(
 
 /**
  * 管理しているパスにあるリンクを外す（リンクの先には触れない）。この後、git で worktree を戻すこと。
- * 外せなければ投げるので、git を動かさない。外したパスを返す
+ * 外せなければ投げるので、git を動かさない。外したパス（worktree のルートから）を返す
  */
-export function dropLinks(worktree: string): string[] {
+export function dropLinks(dir: string): string[] {
+  const worktree = rootOf(dir);
   const { files, dirs } = trackedPaths(worktree, ["HEAD"]);
   const dropped: string[] = [];
   // 短いパスから見る。外した所の下は、もうない
@@ -86,9 +92,10 @@ export function dropLinks(worktree: string): string[] {
  * 管理しているディレクトリがリンクに替わっていれば投げる。commits は、これから取り出す・取り込むコミット。
  * git がリンクとして管理しているものは数えない
  */
-export function assertNoLinkedDirs(worktree: string, commits: readonly string[]): void {
+export function assertNoLinkedDirs(dir: string, commits: readonly string[]): void {
+  const worktree = rootOf(dir);
   const { links, dirs } = trackedPaths(worktree, commits);
-  const found = [...dirs].filter((dir) => !links.has(dir) && isLink(join(worktree, dir)));
+  const found = [...dirs].filter((path) => !links.has(path) && isLink(join(worktree, path)));
   if (found.length > 0) {
     throw new WorktreeLinksError(
       `git で管理しているディレクトリがリンクに替わっているので、worktree を書き換えずに止めました: ${found.sort().join("、")}`,

@@ -6,7 +6,7 @@
  * 消す。消す前に `git worktree remove` と同じことを確かめ、合わなければ何も消さずに WorktreeRemovalError を投げる。
  */
 import { spawnSync } from "node:child_process";
-import { lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { removeTree } from "./sandbox-cache.ts";
 import { guardedWorktreeOf, worktreeGit } from "./worktree-guard.ts";
@@ -14,6 +14,12 @@ import { guardedWorktreeOf, worktreeGit } from "./worktree-guard.ts";
 /** worktree を片付けられなかった。文は利用者に見せる */
 export class WorktreeRemovalError extends Error {
   override name = "WorktreeRemovalError";
+  /** 次にできること。force は、中身を確かめてから --force、retry は、使っているものを閉じてからもう一度 */
+  readonly next: "force" | "retry" | null;
+  constructor(message: string, options: ErrorOptions & { next?: "force" | "retry" } = {}) {
+    super(message, options);
+    this.next = options.next ?? null;
+  }
 }
 
 function git(args: readonly string[], cwd: string): string {
@@ -30,19 +36,15 @@ function git(args: readonly string[], cwd: string): string {
   return result.stdout;
 }
 
-/** 実体のパス。まだない（もうない）パスは、親の実体のパスで決める */
+/** 実体のパス。まだない（もうない）パスは、あるところまでの親の実体のパスで決める */
 export function canonical(path: string): string | null {
-  for (const [head, tail] of [
-    [path, ""],
-    [dirname(path), basename(path)],
-  ] as const) {
+  for (let head = resolve(path); ; head = dirname(head)) {
     try {
-      return join(realpathSync.native(head), tail);
+      return join(realpathSync.native(head), relative(head, resolve(path)));
     } catch {
-      // 親で決める
+      if (dirname(head) === head) return null;
     }
   }
-  return null;
 }
 
 export function isInside(root: string, path: string): boolean {
@@ -76,41 +78,80 @@ function pointsTo(root: string, registration: string): boolean {
   return target !== undefined && canonical(resolve(root, target)) === registration;
 }
 
-/** 消すと失うもの（コミットしていない変更・管理外のファイル・サブモジュール）があれば投げる */
-function assertClean(root: string, registration: string): void {
+/** 消すと失うもの（サブモジュールと、ignoreChanges でなければコミットしていない変更・管理外のファイル）があれば投げる */
+function assertClean(root: string, registration: string, ignoreChanges: boolean): void {
   const modules = join(registration, "modules");
   const hasModules =
     lstatSync(modules, { throwIfNoEntry: false })?.isDirectory() === true &&
     readdirSync(modules).length > 0;
   if (hasModules || /^160000 /m.test(git(["ls-files", "--stage"], root))) {
-    throw new WorktreeRemovalError("サブモジュールのある worktree は、確かめずには消しません");
+    throw new WorktreeRemovalError("サブモジュールのある worktree は、確かめずには消しません", {
+      next: "force",
+    });
   }
-  if (git(["status", "--porcelain=v1"], root) !== "") {
+  if (!ignoreChanges && git(["status", "--porcelain=v1"], root) !== "") {
     throw new WorktreeRemovalError(
       "コミットされていない変更か、git の管理外のファイルがあるので消しません",
+      { next: "force" },
     );
   }
 }
 
-/**
- * worktree を消す。repoDir は、同じリポジトリのチェックアウトか worktree。force でなければ、コミットされていない変更があると
- * 消さない。リポジトリの本体・登録のない場所・ロックした worktree は、force でも消さない。もうディレクトリがなければ登録だけを
- * 消す。途中で消せなくなっても登録は消し、残った場所を書いて投げる
- */
-export function removeWorktree(
-  repoDir: string,
-  worktree: string,
-  options: { readonly force: boolean },
-): void {
-  const path = resolve(worktree);
+type RemovalOptions = {
+  /** コミットされていない変更があっても消す */
+  readonly force: boolean;
+};
+
+type Removal = {
+  readonly root: string;
+  readonly registration: string;
+  readonly commonDir: string;
+};
+
+/** worktree とその登録。このリポジトリに登録がなければ null */
+function findWorktree(repoDir: string, worktree: string): Removal | null {
   const commonDir = canonical(
     git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoDir).trim(),
   );
-  const root = canonical(path);
+  const root = canonical(worktree);
   const registration = commonDir === null || root === null ? null : registrationOf(commonDir, root);
-  if (commonDir === null || root === null || registration === null) {
+  return commonDir === null || root === null || registration === null
+    ? null
+    : { root, registration, commonDir };
+}
+
+/** このリポジトリに登録された worktree か。ディレクトリがもうなくてもよい */
+export function isRegisteredWorktree(repoDir: string, worktree: string): boolean {
+  try {
+    return findWorktree(repoDir, worktree) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** 途中まで消して、空のディレクトリだけが残ったもの */
+export function isEmptyDir(path: string): boolean {
+  return (
+    lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true &&
+    readdirSync(path).length === 0
+  );
+}
+
+/**
+ * 消してよい worktree かを確かめる（何も変えない）。だめなら WorktreeRemovalError を投げる。
+ * ignoreChanges は、コミットされていない変更を呼ぶ側が見たとき（サブモジュールは確かめる）
+ */
+export function assertRemovable(
+  repoDir: string,
+  worktree: string,
+  options: RemovalOptions & { readonly ignoreChanges?: boolean },
+): Removal {
+  const path = resolve(worktree);
+  const found = findWorktree(repoDir, path);
+  if (found === null) {
     throw new WorktreeRemovalError(`このリポジトリの worktree ではないので消しません: ${path}`);
   }
+  const { root, registration, commonDir } = found;
   const lock = lstatSync(join(registration, "locked"), { throwIfNoEntry: false });
   if (lock !== undefined) {
     const why = fileText(join(registration, "locked"));
@@ -119,20 +160,52 @@ export function removeWorktree(
     );
   }
   const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (stat !== undefined) {
-    if (!stat.isDirectory() || isInside(root, commonDir)) {
-      throw new WorktreeRemovalError(`worktree のディレクトリではないので消しません: ${path}`);
-    }
-    // この実行が作って控えた worktree は、.git が壊されていても、どの登録のものか分かっている
-    if (!pointsTo(root, registration) && guardedWorktreeOf(root)?.gitDir !== registration) {
-      throw new WorktreeRemovalError(`worktree の .git が登録と合わないので消しません: ${path}`);
-    }
-    if (!options.force) assertClean(root, registration);
+  if (stat === undefined) return found;
+  if (!stat.isDirectory() || isInside(root, commonDir)) {
+    throw new WorktreeRemovalError(`worktree のディレクトリではないので消しません: ${path}`);
   }
+  if (isEmptyDir(root)) return found;
+  // この実行が作って控えた worktree は、.git が壊されていても、どの登録のものか分かっている
+  if (!pointsTo(root, registration) && guardedWorktreeOf(root)?.gitDir !== registration) {
+    throw new WorktreeRemovalError(`worktree の .git が登録と合わないので消しません: ${path}`);
+  }
+  if (!options.force) assertClean(root, registration, options.ignoreChanges === true);
+  return found;
+}
+
+/** worktree の中のものを消し、最後に .git とディレクトリを消す（途中で止まっても、どの登録のものかが残る） */
+function removeRoot(root: string): void {
+  if (lstatSync(root, { throwIfNoEntry: false }) === undefined) return;
+  try {
+    chmodSync(root, 0o700);
+  } catch {
+    // 変えられなくても、消せるかは次で決まる
+  }
+  for (const name of readdirSync(root)) if (name !== ".git") removeTree(join(root, name));
+  removeTree(join(root, ".git"));
+  removeTree(root);
+}
+
+/**
+ * worktree を消す。repoDir は、同じリポジトリのチェックアウトか worktree。force でなければ、コミットされていない変更があると
+ * 消さない。リポジトリの本体・登録のない場所・ロックした worktree は、force でも消さない。もうディレクトリがなければ登録だけを
+ * 消す。途中で消せなくなっても登録は消し、残った場所を書いて投げる。keepForRetry なら、登録を残し、もう一度消せるようにする
+ */
+export function removeWorktree(
+  repoDir: string,
+  worktree: string,
+  options: RemovalOptions & { readonly keepForRetry?: boolean },
+): void {
+  const { root, registration } = assertRemovable(repoDir, worktree, options);
   let failure: unknown = null;
-  for (const target of [root, registration]) {
+  try {
+    removeRoot(root);
+  } catch (error) {
+    failure = error;
+  }
+  if (failure === null || options.keepForRetry !== true) {
     try {
-      removeTree(target);
+      removeTree(registration);
     } catch (error) {
       failure ??= error;
     }
@@ -140,7 +213,7 @@ export function removeWorktree(
   if (failure !== null) {
     throw new WorktreeRemovalError(
       `消し切れませんでした: ${failure instanceof Error ? failure.message : String(failure)}`,
-      { cause: failure },
+      { cause: failure, ...(options.keepForRetry === true ? { next: "retry" } : {}) },
     );
   }
 }

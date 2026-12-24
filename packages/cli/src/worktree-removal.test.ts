@@ -18,6 +18,7 @@ import { after, test } from "node:test";
 import { guardWorktree } from "./worktree-guard.ts";
 import {
   discardScratchWorktree,
+  isRegisteredWorktree,
   removeWorktree,
   WorktreeRemovalError,
 } from "./worktree-removal.ts";
@@ -193,6 +194,46 @@ test("使われていて消し切れなければ、登録を消して失敗を�
     child.kill();
     await once(child, "exit");
   }
+});
+
+test("途中まで消した worktree は、keepForRetry なら登録を残し、もう一度消せる", {
+  skip: process.platform === "win32" ? false : "使用中のディレクトリを消せない OS だけ",
+}, async () => {
+  for (const cwd of ["app", "."]) {
+    const { repo, worktree, registration } = setup();
+    const child = spawn(
+      process.execPath,
+      ["-e", "console.log('ready'); setInterval(() => {}, 1000)"],
+      { cwd: join(worktree, cwd), stdio: ["ignore", "pipe", "ignore"] },
+    );
+    const remove = () => removeWorktree(repo, worktree, { force: true, keepForRetry: true });
+    try {
+      await once(child.stdout, "data");
+      refuses(remove, /消し切れませんでした/);
+      assert.ok(existsSync(worktree) && existsSync(registration));
+    } finally {
+      child.kill();
+      await once(child, "exit");
+    }
+    remove();
+    assert.ok(!existsSync(worktree) && !existsSync(registration));
+    git(repo, "branch", "-D", "work");
+  }
+});
+
+test("空のディレクトリだけが残った worktree と、親のディレクトリごとない worktree も、登録から見つけて消す", () => {
+  const { repo, worktree, registration } = setup();
+  rmSync(worktree, { recursive: true, force: true });
+  mkdirSync(worktree);
+  removeWorktree(repo, worktree, { force: false });
+  assert.ok(!existsSync(worktree) && !existsSync(registration));
+
+  const deep = join(dir, "gone", "deep", "wt");
+  git(repo, "worktree", "add", "--quiet", "--detach", deep);
+  rmSync(join(dir, "gone"), { recursive: true, force: true });
+  assert.ok(isRegisteredWorktree(repo, deep));
+  removeWorktree(repo, deep, { force: false });
+  assert.ok(!isRegisteredWorktree(repo, deep));
 });
 
 test("一時ディレクトリの worktree は、.git が壊れていても一時ディレクトリごと消す", () => {

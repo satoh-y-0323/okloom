@@ -329,6 +329,8 @@ function readText(path: string): string | null {
 }
 
 type CheckContext = {
+  /** worktree のルート */
+  readonly worktree: string;
   /** init をかけたディレクトリ（worktree の中） */
   readonly dir: string;
   /** Okloom が書いたファイル（dir からのパス） */
@@ -349,7 +351,7 @@ async function checkProject(
   projectPath: string,
   report: ProjectReport | null,
 ): Promise<LayerCheck> {
-  const { dir, ours, execute, timeoutMs, say } = context;
+  const { worktree, dir, ours, execute, timeoutMs, say } = context;
   const projectAbs = join(dir, projectPath);
   const configPath = join(projectAbs, CONFIG_FILE);
   const configText = readText(configPath);
@@ -386,12 +388,13 @@ async function checkProject(
     mustGit(["add", "--", ...ours], dir);
     const before = new Map(ours.map((file) => [file, readText(join(dir, file))]));
     const step = await run(command);
-    dropLinks(dir);
-    const changed = mustGit(["diff", "--name-only", "--relative", "-z"], dir)
+    // init の場所がサブディレクトリでも、worktree の全体を戻す
+    dropLinks(worktree);
+    const kept = new Set(ours.map((file) => join(dir, file)));
+    const others = mustGit(["diff", "--name-only", "-z"], worktree)
       .split("\0")
-      .filter((f) => f !== "");
-    const others = changed.filter((f) => !ours.includes(f));
-    if (others.length > 0) mustGit(["checkout", "--", ...others], dir);
+      .filter((f) => f !== "" && !(kept.has(join(worktree, f)) && existsSync(join(worktree, f))));
+    if (others.length > 0) mustGit(["checkout", "--", ...others], worktree);
     formatters.push({
       ...step,
       formatted: ours.filter((file) => readText(join(dir, file)) !== before.get(file)),
@@ -610,6 +613,7 @@ export async function projectLayerCommand(
       checks.push(
         await checkProject(
           {
+            worktree,
             dir,
             ours,
             execute,

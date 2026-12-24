@@ -16,7 +16,7 @@
  * （liveness.ts）で止まったか動いているかを決める。動いている・分からない採点のものは消さない。
  * 採点のブランチは採点の使い捨てなので、--branches がなくても消す。
  *
- * worktree を消す前に、その中で起動されたまま残ったプロセス（作業役のテストが起動したサーバーなど）を止める
+ * worktree を消してよいと確かめてから、その中で起動されたまま残ったプロセス（作業役のテストが起動したサーバーなど）を止める
  * （leftover-processes.ts。docs/decisions.md「M5 #185」）。見つけ方は作業ディレクトリとコマンドラインで、
  * Windows はコマンドラインだけ（ジョブは Okloom が終われば OS が片付けている）。
  *
@@ -56,8 +56,11 @@ import { leftCacheOf, removeTree } from "./sandbox-cache.ts";
 import { hasPendingStagingCleanup, retryRunStagingCleanup } from "./staging-cleanup.ts";
 import { checkedCwd, guardLeftWorktree, worktreeGit } from "./worktree-guard.ts";
 import {
+  assertRemovable,
   canonical,
+  isEmptyDir,
   isInside,
+  isRegisteredWorktree,
   pruneWorktrees,
   removeWorktree,
   WorktreeRemovalError,
@@ -73,7 +76,7 @@ export const CLEAN_HELP = `使い方: okloom clean [オプション]
 コミットされていない変更や、追跡していないファイル（.gitignore で除いたものと、E2E の証拠の置き場所の
 中のものは除く）が残る worktree は、消さずに理由を出す。
 
-worktree を消す前に、その中で起動されたまま残ったプロセス（テストが起動したサーバーなど）を止める。
+消すと決めた worktree の中で起動されたまま残ったプロセス（テストが起動したサーバーなど）は、消す前に止める。
 
 okloom eval・okloom compare の採点（okloom/evals/）が残した worktree と手元のブランチ
 （okloom/eval-<事例>-<実行 ID>）も片付ける。対象は、終わった採点（result.json がある）と、途中で止まった
@@ -150,12 +153,12 @@ export type CleanResult = {
 };
 
 /**
- * worktree に残っているのが証拠の置き場所の中の管理外のファイルだけなら、置き場所を消す。
- * ほかの変更があるか、設定を読めなければ何もしない（removeWorktree が断る）
+ * worktree に残っているのが証拠の置き場所の中の管理外のファイルだけなら、消してよい置き場所を返す。
+ * 何も残っていない・ほかの変更がある・設定を読めないなら空（変更があれば assertRemovable が断る）
  */
-function removeLeftoverEvidence(run: RunRecord): void {
+function leftoverEvidence(run: RunRecord): string[] {
   const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], run.worktree);
-  if (!status.ok || status.out === "") return;
+  if (!status.ok || status.out === "") return [];
   let config: ReturnType<typeof readConfigAtRef>;
   try {
     config = readConfigAtRef({
@@ -164,21 +167,19 @@ function removeLeftoverEvidence(run: RunRecord): void {
       projectDir: run.projectDir,
     });
   } catch {
-    return;
+    return [];
   }
   const entries = status.out.split("\0").filter((entry) => entry !== "");
   const onlyEvidence = entries.every(
     (entry) => entry.startsWith("?? ") && isEvidencePath(config, run.projectDir, entry.slice(3)),
   );
-  if (!onlyEvidence) return;
-  // 途中がリンクで worktree の外に出る置き場所には触れない（removeWorktree が未コミットとして断る）
+  if (!onlyEvidence) return [];
+  // 途中がリンクで worktree の外に出る置き場所には触れない（未コミットとして断る）
   const inside = (path: string): boolean =>
     staysInside(run.worktree, dirname(join(run.worktree, run.projectDir, path)));
-  if (!config.e2e.evidence.every(inside)) return;
-  for (const path of config.e2e.evidence) {
-    // 末尾の / を外し、置き場所がリンクならリンクだけを外す
-    rmSync(resolve(run.worktree, run.projectDir, path), { recursive: true, force: true });
-  }
+  if (!config.e2e.evidence.every(inside)) return [];
+  // 末尾の / を外し、置き場所がリンクならリンクだけを外す
+  return config.e2e.evidence.map((path) => resolve(run.worktree, run.projectDir, path));
 }
 
 /** 片付ける worktree とブランチ。record は、証拠の置き場所を決めるのに使う実行記録 */
@@ -206,37 +207,69 @@ async function cleanTarget(
   const failed: string[] = [];
   const processes: string[] = [];
   let worktreeRemains = false;
-  if (existsSync(run.worktree)) {
-    const label = `worktree ${run.worktree}`;
-    // 残ったプロセスが worktree を使っていると消せないので、先に止める（decisions.md「M5 #185」）
-    if (options.dryRun) {
-      const { found } = findProcessesIn(run.worktree);
-      for (const item of found) processes.push(`止めるプロセス PID ${item.pid}`);
-    } else {
-      const sweep = await sweepLeftoverProcesses({
-        dir: run.worktree,
-        job: null,
-        env: process.env,
-      });
-      const text = formatSweep(sweep, "実行");
-      if (text !== null) processes.push(...text.split("\n"));
-    }
-    // 作業役の動いた worktree の中では、git の設定が作ったときのままのときだけ git を動かす（--force は中を見ない）
-    const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoDir);
-    const unchanged = options.force || (common.ok && guardLeftWorktree(run.worktree, common.out));
-    if (!options.dryRun && !options.force && unchanged && run.record !== null) {
-      removeLeftoverEvidence(run.record);
-    }
-    try {
-      if (!unchanged) {
-        throw new WorktreeRemovalError("worktree の git の設定が、作ったときから変わっています");
+  const present = existsSync(run.worktree);
+  if (present || isRegisteredWorktree(repoDir, run.worktree)) {
+    const label = present
+      ? `worktree ${run.worktree}`
+      : `worktree の登録 ${run.worktree}（ディレクトリはもうない）`;
+    /** 消してよいかを確かめ、先に消す証拠の置き場所を返す。何も変えない */
+    const check = (): string[] => {
+      const here = canonical(repoDir);
+      const root = canonical(run.worktree);
+      if (here !== null && root !== null && isInside(root, here)) {
+        throw new WorktreeRemovalError(
+          "カレントディレクトリがこの worktree の中なので消しません。外のディレクトリから動かしてください",
+        );
       }
-      if (!options.dryRun) removeWorktree(repoDir, run.worktree, { force: options.force });
+      // 登録・ロック・.git の確かめは、--force でも同じ。worktree の中で git を動かさない
+      assertRemovable(repoDir, run.worktree, { force: true });
+      let evidence: string[] = [];
+      if (present && !options.force && !isEmptyDir(run.worktree)) {
+        // 作業役の動いた worktree の中では、git の設定が作ったときのままのときだけ git を動かす（--force は中を見ない）
+        const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoDir);
+        if (!common.ok || !guardLeftWorktree(run.worktree, common.out)) {
+          throw new WorktreeRemovalError("worktree の git の設定が、作ったときから変わっています", {
+            next: "force",
+          });
+        }
+        if (run.record !== null) evidence = leftoverEvidence(run.record);
+      }
+      assertRemovable(repoDir, run.worktree, {
+        force: options.force,
+        ignoreChanges: evidence.length > 0,
+      });
+      return evidence;
+    };
+    try {
+      check();
+      // 残ったプロセスが worktree を使っていると消せないので、消すと決まってから止める（decisions.md「M5 #185」「#435」）
+      if (options.dryRun) {
+        const { found } = findProcessesIn(run.worktree);
+        for (const item of found) processes.push(`止めるプロセス PID ${item.pid}`);
+      } else {
+        const sweep = await sweepLeftoverProcesses({
+          dir: run.worktree,
+          job: null,
+          env: process.env,
+        });
+        const text = formatSweep(sweep, "実行");
+        if (text !== null) processes.push(...text.split("\n"));
+        // 止めるまでの間に、プロセスが何か書いたかもしれない
+        for (const path of check()) rmSync(path, { recursive: true, force: true });
+        removeWorktree(repoDir, run.worktree, { force: options.force, keepForRetry: true });
+      }
       removed.push(label);
     } catch (error) {
       worktreeRemains = true;
       const reason = error instanceof Error ? error.message : String(error);
-      failed.push(`${label}: ${reason}（変更を確かめてから --force で消せます）`);
+      const next = error instanceof WorktreeRemovalError ? error.next : null;
+      const hint =
+        next === "force"
+          ? "（変更を確かめてから --force で消せます）"
+          : next === "retry"
+            ? "（使っているプログラムや端末を閉じてから、--force を付けてもう一度動かしてください）"
+            : "";
+      failed.push(`${label}: ${reason}${hint}`);
     }
   }
   // 途中で止まった実行の依存のキャッシュ（sandbox-cache.ts。decisions.md「#407」）

@@ -4,7 +4,8 @@
  * `okloom clean` が、worktree の外を指す証拠の置き場所に触れないことも確かめる。
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import {
   existsSync,
   mkdirSync,
@@ -63,12 +64,13 @@ function setup(name: string, evidence = "out/results") {
     git(["worktree", "add", "--quiet", ...args, worktree], repo);
     return worktree;
   };
-  const clean = (...args: string[]): CliRun =>
-    runCli(["clean", ...args], { cwd: repo, env: { ...baseEnv, OKLOOM_HOME: home } });
+  const clean = (...args: string[]): CliRun => cleanIn(repo, ...args);
+  const cleanIn = (cwd: string, ...args: string[]): CliRun =>
+    runCli(["clean", ...args], { cwd, env: { ...baseEnv, OKLOOM_HOME: home } });
   const record = (dir: string, worktree: string, status: string): void =>
     write(repo, { [`.git/okloom/${dir}/run.json`]: JSON.stringify({ worktree, status }) });
   const branches = (): string => git(["branch", "--list", "okloom/*"], repo);
-  return { root, repo, home, add, clean, record, branches };
+  return { root, repo, home, add, clean, cleanIn, record, branches };
 }
 
 test("Okloom のブランチの worktree を 1 つだけ片付ける。変更があれば --force、ブランチは --branches のときだけ", () => {
@@ -181,4 +183,64 @@ test("証拠の置き場所そのものがリンクなら、リンクだけを�
   assert.deepEqual(result.failed, []);
   assert.ok(!existsSync(worktree));
   outside.assertKept();
+});
+
+test("カレントディレクトリが worktree の中なら、何も消さずに断る", () => {
+  const s = setup("inside");
+  const worktree = s.add("wt", "-b", "okloom/issue-4-x");
+  mkdirSync(join(worktree, "sub"));
+  for (const cwd of [worktree, join(worktree, "sub")]) {
+    const result = s.cleanIn(cwd, "--worktree", worktree, "--force", "--branches");
+    assert.equal(result.status, 1, result.detail);
+    assert.match(result.stderr, /カレントディレクトリがこの worktree の中/, result.detail);
+    assert.doesNotMatch(result.stderr, /--force で消せます/, result.detail);
+  }
+  assert.ok(existsSync(join(worktree, "a.txt")));
+  assert.match(s.branches(), /okloom\/issue-4-x/);
+});
+
+test("ディレクトリがもうない worktree は、登録を消してからブランチを消す", () => {
+  const s = setup("gone");
+  const worktree = s.add("wt", "-b", "okloom/issue-5-x");
+  rmSync(worktree, { recursive: true, force: true });
+  const dry = s.clean("--worktree", worktree, "--branches", "--dry-run");
+  assert.equal(dry.status, 0, dry.detail);
+  assert.match(dry.stdout, /消すもの: worktree の登録/, dry.detail);
+  const done = s.clean("--worktree", worktree, "--branches");
+  assert.equal(done.status, 0, done.detail);
+  assert.match(done.stdout, /消しました: worktree の登録/, done.detail);
+  assert.equal(s.branches(), "");
+  assert.doesNotMatch(git(["worktree", "list"], s.repo), /okloom\/issue-5-x/);
+});
+
+test("断る worktree の中のプロセスは止めない。消すと決めたら止める。--dry-run も同じ確かめを通す", async () => {
+  const s = setup("process");
+  const worktree = s.add("wt", "-b", "okloom/issue-6-x");
+  // 作業ディレクトリを読めない Windows でも見つかるよう、コマンドラインに worktree のパスを含める
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", worktree], {
+    cwd: s.root,
+    stdio: "ignore",
+  });
+  const exited = once(child, "exit");
+  after(() => child.kill("SIGKILL"));
+  const refuse = (reason: RegExp, ...args: string[]): void => {
+    for (const extra of [["--dry-run"], []]) {
+      const result = s.clean("--worktree", worktree, ...args, ...extra);
+      assert.equal(result.status, 1, result.detail);
+      assert.match(result.stderr, reason, result.detail);
+      assert.doesNotMatch(result.stdout, /プロセス|消すもの/, result.detail);
+      assert.ok(child.exitCode === null && child.signalCode === null, result.detail);
+    }
+  };
+  git(["worktree", "lock", worktree], s.repo);
+  refuse(/ロックされた worktree/, "--force");
+  git(["worktree", "unlock", worktree], s.repo);
+  write(worktree, { "new.txt": "" });
+  refuse(/コミットされていない変更/);
+
+  const done = s.clean("--worktree", worktree, "--force");
+  assert.equal(done.status, 0, done.detail);
+  assert.match(done.stdout, new RegExp(String(child.pid)), done.detail);
+  await exited;
+  assert.ok(!existsSync(worktree));
 });
