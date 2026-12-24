@@ -165,8 +165,8 @@ import {
 } from "./login-refresh.ts";
 import { autoMerge, type MergeTiming, mergeTimingFromEnv, summarizeGate } from "./merge.ts";
 import { describedE2eCommands } from "./mobile-platforms.ts";
-import { openForge } from "./open-forge.ts";
-import { type UnsafeCommitMessage, unsafeCommitMessages } from "./outgoing.ts";
+import { openForge, parseRemoteUrl } from "./open-forge.ts";
+import { type UnsafeCommitMessage, unsafeCommitMessages, unsafeReasons } from "./outgoing.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { buildPackSkillsPlugin, PACK_SKILLS_PLUGIN } from "./pack.ts";
 import {
@@ -2545,15 +2545,15 @@ async function runAttempts(
     if (beforeGate !== undefined) return beforeGate;
 
     // コミットのメッセージはそのまま push されるので、置いてはいけないものがあれば作業役に直させる（decisions.md「#440」）
-    const messages = unsafeCommitMessagesAt(
+    const { messages, resetTo } = unsafeCommitMessagesAt({
       worktree,
-      baseCommit,
-      headCommit,
+      base: { commit: baseCommit, branch: log.record.base.branch },
+      head: headCommit,
       env,
-      log.record.issue.number,
-    );
+      issue: log.record.issue.number,
+    });
     if (messages.length > 0) {
-      const feedback = formatCommitMessageFeedback(messages, baseCommit);
+      const feedback = formatCommitMessageFeedback(messages, resetTo);
       addAttempt({
         attempt,
         ...timing(),
@@ -2565,12 +2565,12 @@ async function runAttempts(
         feedback,
       });
       output.stdout(
-        `${attempt} 回目：コミットのメッセージに push してはいけないものがあるので、検証ゲートを動かさずに作業役に直させます（${messages.map((m) => `${m.id}: ${m.reasons.join("・")}`).join("、")}）\n`,
+        `${attempt} 回目：コミットのメッセージに push してはいけないものがあるので、検証ゲートを動かさずに作業役に直させます（${messages.map((m) => `${m.id}: ${unsafeReasons([m]).join("・")}`).join("、")}）\n`,
       );
       failures.push({ attempt, stage: "commitMessage", feedback });
       if (failures.length >= config.maxFailures) {
         return handOff(
-          `Okloom は作業役に ${failures.length} 回直させましたが、push できる形になりませんでした（上限 ${config.maxFailures} 回）。最後の理由は、コミットのメッセージに push してはいけないもの（${[...new Set(messages.flatMap((m) => m.reasons))].join("・")}）が残っていることです。`,
+          `Okloom は作業役に ${failures.length} 回直させましたが、push できる形になりませんでした（上限 ${config.maxFailures} 回）。最後の理由は、コミットのメッセージに push してはいけないもの（${unsafeReasons(messages).join("・")}）が残っていることです。`,
         );
       }
       continue;
@@ -3235,33 +3235,56 @@ async function runAttempts(
   }
 }
 
-/** ベースから head までのコミットのうち、メッセージをそのまま push してはいけないもの（outgoing.ts） */
-export function unsafeCommitMessagesAt(
-  worktree: string,
-  base: string,
-  head: string,
-  env: NodeJS.ProcessEnv,
-  issue: number,
-): UnsafeCommitMessage[] {
-  const commits = git(["log", "--reverse", "--format=%h%x00%B%x1e", `${base}..${head}`], worktree)
+/**
+ * ベースから head までのコミットのうち、メッセージをそのまま push してはいけないもの（outgoing.ts）。ベースのブランチを
+ * 取り込んで入ったコミットは、もう置き場所にあって作業役には直せないので除く。resetTo は、書き直すときに戻る所
+ */
+export function unsafeCommitMessagesAt(input: {
+  readonly worktree: string;
+  readonly base: { readonly commit: string; readonly branch: string };
+  readonly head: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly issue: number;
+}): { readonly messages: UnsafeCommitMessage[]; readonly resetTo: string } {
+  const { worktree, base, head, env, issue } = input;
+  // origin のないお試しモードでは、手元のブランチがベースになる
+  const refs = [`refs/remotes/origin/${base.branch}`, `refs/heads/${base.branch}`];
+  const existing = git(["for-each-ref", "--format=%(refname)", ...refs], worktree).split("\n");
+  const baseRef = refs.find((ref) => existing.includes(ref));
+  const known = baseRef === undefined ? [base.commit] : [base.commit, baseRef];
+  const commits = git(
+    ["log", "--reverse", "--format=%h%x00%B%x1e", head, "--not", ...known],
+    worktree,
+  )
     .split("\x1e")
     .map((entry) => entry.trim().split("\0"))
     .flatMap(([id, message]) => (id && message !== undefined ? [{ id, message }] : []));
-  return unsafeCommitMessages(commits, { cwd: worktree, env, issue });
+  const origin = git(["config", "--default", "", "--get", "remote.origin.url"], worktree);
+  const repository = parseRemoteUrl(origin)?.path ?? null;
+  const messages = unsafeCommitMessages(commits, { cwd: worktree, env, issue, repository });
+  return {
+    messages,
+    resetTo:
+      messages.length === 0 || baseRef === undefined
+        ? base.commit
+        : git(["merge-base", head, baseRef], worktree),
+  };
 }
 
 function formatCommitMessageFeedback(
   messages: readonly UnsafeCommitMessage[],
-  baseCommit: string,
+  resetTo: string,
 ): string {
   return [
-    "コミットのメッセージに、push してはいけないものが入っています。push すると残るので、メッセージを書き直してください。秘密の値と手元の絶対パスは消し、メンションは `@` を外し、ほかの Issue は閉じる語（fix・close など）を使わずに書きます。",
-    `最後のコミットなら \`git commit --amend\`、前のコミットなら \`git reset --soft ${baseCommit}\` の後にコミットし直します（ベースのコミットより前は変えない）。打ち消すコミットを足しても、前のメッセージは残ります。`,
-    "直すメッセージ（秘密の値は `[REDACTED]`、手元のパスは相対パス・`~`・`<手元のパス>` に伏せてあります）:",
-    ...messages.map(
-      (m) =>
-        `- ${m.id}（${m.reasons.join("・")}）: ${clip(m.shown.trim(), 1_000).replace(/\r?\n/g, "\n  ")}`,
-    ),
+    "コミットのメッセージに、push してはいけないものが入っています。push すると残るので、次に挙げた所を書き直してください。秘密の値と手元の絶対パスは消すか相対パスにし、ほかの Issue は閉じる語（fix・close など）を使わずに書きます。",
+    `最後のコミットなら \`git commit --amend\`、前のコミットなら \`git reset --soft ${resetTo}\` の後にコミットし直します（それより前のコミットは変えない）。打ち消すコミットを足しても、前のメッセージは残ります。`,
+    ...messages.flatMap((m) => [
+      `- コミット ${m.id}`,
+      ...m.problems.map(
+        (p) => `  - ${p.line} 行目：${p.reason}${p.detail === null ? "" : `（${p.detail}）`}`,
+      ),
+      `  - いまのメッセージ（秘密の値は \`[REDACTED]\`、手元のパスは相対パス・\`~\`・\`<手元のパス>\` に伏せてあります）: ${clip(m.shown.trim(), 1_000).replace(/\r?\n/g, "\n    ")}`,
+    ]),
   ].join("\n");
 }
 

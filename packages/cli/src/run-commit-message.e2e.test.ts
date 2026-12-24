@@ -1,5 +1,5 @@
 /**
- * 作業役のコミットのメッセージに手元の絶対パスが入っていたら、push せずに作業役に直させ、直らなければ人に回すことを
+ * 作業役のコミットのメッセージに push してはいけないものが入っていたら、push せずに作業役に直させ、直らなければ人に回すことを
  * `okloom run` で確かめる（docs/decisions.md「#440」）。共通の準備は testing/run-e2e-fixture.ts にある。
  */
 import assert from "node:assert/strict";
@@ -11,12 +11,15 @@ import type { FakeRun } from "./testing/fake-claude.ts";
 import {
   evaluator,
   git,
+  identity,
   issueOf,
   remote,
   remoteBranches,
   scenario,
   user,
+  workDir,
   worker,
+  write,
 } from "./testing/run-e2e-fixture.ts";
 
 const LOCAL = join(homedir(), "work", "note.txt");
@@ -59,7 +62,7 @@ test("直らなければ push せずに人に回し、コメントにもパス�
   const s = scenario(
     "commit-message-human",
     [issueOf(441, "value を ok にする")],
-    [first, amended("Fixes #7"), amended("@octocat の案で直す")],
+    [first, amended("Fixes #7"), amended("直す\n\nCloses #8")],
   );
   const result = s.run("--no-merge");
   assert.notEqual(result.status, 0, result.detail);
@@ -71,13 +74,40 @@ test("直らなければ push せずに人に回し、コメントにもパス�
   assert.doesNotMatch(remoteBranches(), /issue-441-/, result.detail);
   const comments = JSON.stringify(s.issue(441));
   assert.match(comments, /コミットのメッセージ/, result.detail);
-  assert.doesNotMatch(comments, /Fixes #7/, result.detail);
-  // コードの囲みの中のメンションは働かないので、文字のまま残る。囲みの外には出さない
-  const outside = comments.replace(/```text\\n.*?\\n```/g, "");
-  assert.notEqual(outside, comments, comments);
-  assert.doesNotMatch(outside, /@octocat/, result.detail);
+  assert.doesNotMatch(comments, /Fixes #7|Closes #8/, result.detail);
+  assert.match(comments, /3 行目：ほかの Issue を閉じる語（#8）/, result.detail);
   assert.ok(
     !comments.includes("work/note.txt\n") && !comments.includes(JSON.stringify(LOCAL).slice(1, -1)),
     comments,
   );
+});
+
+test("ベースを取り込んで入ったほかの人のコミットのメッセージでは、やり直させない", () => {
+  // 作業役が動いている間に、ほかの人のコミットが origin のベースに入る
+  const other = join(workDir, "other");
+  git(["clone", "--quiet", remote, other], workDir);
+  identity(other);
+  write(other, { "other.txt": "other\n" });
+  git(["add", "-A"], other);
+  git(["commit", "--quiet", "-m", "ほかの修正\n\nFixes #99"], other);
+  const s = scenario(
+    "commit-message-merged",
+    [issueOf(442, "value を ok にする")],
+    [
+      {
+        ...worker("ok"),
+        commands: [
+          ["git", "add", "-A"],
+          ["git", "commit", "--quiet", "-m", "value を ok にする"],
+          ["git", "-C", other, "push", "--quiet", "origin", "HEAD:main"],
+          ["git", "fetch", "--quiet", "origin", "main"],
+          ["git", "merge", "--quiet", "--no-edit", "origin/main"],
+        ],
+      },
+      evaluator(true),
+    ],
+  );
+  const result = s.run("--no-merge");
+  assert.equal(result.status, 0, result.detail);
+  assert.deepEqual(outcomesOf(442), ["passed"], result.detail);
 });

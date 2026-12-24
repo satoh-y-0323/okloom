@@ -89,6 +89,7 @@ test("ヘッダー・Cookie・構造化ログ・引数の書き方で、値だ�
       (name): [string, RegExp] => [`${name}${VALUE}`, new RegExp(`^${name}\\[REDACTED\\]$`)],
     ),
     [`password: correcthorse # ${"メモ"}`, /^password: \[REDACTED\] # メモ$/],
+    [`db-pass: ${VALUE}`, /^db-pass: \[REDACTED\]$/],
     [`password: correcthorse`, /^password: \[REDACTED\]$/],
     [`https://${VALUE}@example.com/x`, /^https:\/\/\[REDACTED\]@example\.com\/x$/],
   ];
@@ -127,6 +128,14 @@ test("秘密ではない書き方は、そのまま残す（#440）", () => {
     "PWD=/work/app OLDPWD=/work",
     "pwd=/work/app",
     "PUBLIC_KEY: abcdefgh1234",
+    "Two-pass: compiling modules",
+    "ALL_PASS: everything",
+    "test-pass: 12345678 ms",
+    "ARROW_KEY=ArrowDown",
+    "UNIQUE_KEY=user_email",
+    "ROUTING_KEY: order.created",
+    "S3_OBJECT_KEY=images/a/b.png",
+    "SORT_KEY=created_at",
     "Authorization: Bearer ${TOKEN}",
     "headers: { authorization: `Bearer ${token}` }",
   ]) {
@@ -149,7 +158,10 @@ test("環境変数の値は、符号化した形と、複数行の値の 1 行�
 test("コミットの作者と画面の種類の環境変数は、秘密に数えない", () => {
   for (const name of ["GIT_AUTHOR_NAME", "XDG_SESSION_TYPE", "DESKTOP_SESSION", "HOME"])
     assert.equal(isSecretEnvName(name), false, name);
-  for (const name of ["PWD", "OLDPWD", "BYPASS", "STRIPE_PUBLIC_KEY"])
+  for (const name of [
+    ...["PWD", "OLDPWD", "BYPASS", "STRIPE_PUBLIC_KEY"],
+    ...["SORT_KEY", "CACHE_KEY", "PRIMARY_KEY", "S3_OBJECT_KEY", "ALL_PASS"],
+  ])
     assert.equal(isSecretEnvName(name), false, name);
   for (const name of [
     ...["AUTH", "BASIC_AUTH", "AUTHORIZATION", "DB_PASSWORD", "SESSION_KEY"],
@@ -181,6 +193,49 @@ test("流れてくる出力は、どこで区切れても同じように伏せ�
     for (let i = 0; i < text.length; i += size) out += stream.push(text.slice(i, i + size));
     assert.equal(out + stream.end(), whole, String(size));
   }
+});
+
+test("値が次の行に来る名前は、改行の形・行の前の部分・空行に関係なく待つ", () => {
+  const starts = [
+    '{\n  "name": "Cookie",\n',
+    '"headers": [{ "name": "Cookie",\n',
+    '[app] {"name":"Cookie",\n',
+    '{ "name": "Cookie",\n\n\n',
+    '{ "name": "Cookie"\n, "value":\n',
+    `${"x ".repeat(5_000)}{ "name": "Cookie",\n`,
+  ];
+  const texts = [
+    ...starts.map((start) => {
+      const value = start.includes('"value"') ? "" : '  "value": ';
+      return `${start}${value}"a=${VALUE}" }\nlast\n`;
+    }),
+    `rawHeaders: [\n  'Cookie',\n  'a=${VALUE}',\n  'Host'\n]\n`,
+    `'set-cookie': [\n  'a=${VALUE}',\n  'b=${"c".repeat(700)}',\n  'd=${VALUE}'\n],\nlast\n`,
+  ];
+  for (const text of [...texts, ...texts.map((t) => t.replaceAll("\n", "\r\n"))]) {
+    const whole = redact(text);
+    assert.ok(!whole.includes(VALUE), whole);
+    const lines = text.split(/(?<=\n)/);
+    for (const parts of [lines, [...text]]) {
+      const stream = new StreamRedactor(redact);
+      const out = parts.map((part) => stream.push(part)).join("") + stream.end();
+      assert.equal(out, whole);
+    }
+  }
+});
+
+test("CRLF で 1 行ずつ出すコマンドの、次の行の値も伏せる", async () => {
+  const script = join(root, "crlf.mjs");
+  writeFileSync(
+    script,
+    `const write = (t) => new Promise((done) => process.stdout.write(t, done));
+const lines = ['{', '  "name": "Cookie",', '  "value": "a=' + "Zx9".repeat(8) + '"', '}'];
+for (const line of lines) { await write(line + "\\r\\n"); await new Promise((r) => setTimeout(r, 50)); }`,
+  );
+  const log = join(root, "crlf.log");
+  const exit = await executeCommand(`node "${script}"`, root, process.env, 60_000, log, null);
+  assert.match(exit.outputTail, /"value": "\[REDACTED\]"/);
+  assert.doesNotMatch(exit.outputTail + readFileSync(log, "utf8"), /Zx9/);
 });
 
 test("流れてくる構造化ログは待たずに出し、値が次の行に来るヘッダーの名前だけを 1 行待つ", () => {

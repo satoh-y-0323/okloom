@@ -237,25 +237,81 @@ test("リポジトリのパスがとても短くても、関係のない所を�
   }
 });
 
-test("コミットのメッセージは書き換えず、秘密の値か手元の絶対パスが入っているものだけを返す", () => {
+const unsafe = (message: string, more: NodeJS.ProcessEnv = {}) =>
+  unsafeCommitMessages([{ id: "c1", message }], {
+    cwd: repo,
+    env: { ...env, ...more },
+    issue: 12,
+    repository: "o/r",
+  });
+
+test("コミットのメッセージの、確かに害のあるものだけを、どの行の何かと一緒に返す", () => {
   const file = join(homedir(), "work", "a.ts");
-  const found = unsafeCommitMessages(
-    [
-      { id: "1", message: "src/a.ts を直す（#12）\n\nCo-Authored-By: A <a@example.com>" },
-      { id: "2", message: `直す\n\n${file}` },
-      { id: "3", message: `鍵 ${SECRET}` },
-      { id: "4", message: "Fixes #13" },
-      { id: "5", message: "直す\n\nCloses example/repo#12" },
-      { id: "6", message: "@octocat の案で直す" },
-      { id: "7", message: "Closes #12\n\nFix UTF-8 handling, @types/node を上げる" },
-    ],
-    { cwd: repo, env, issue: 12 },
-  );
-  assert.deepEqual(
-    found.map((m) => m.id),
-    ["2", "3", "4", "5", "6"],
-  );
-  assert.ok(!found.some((m) => m.shown.includes(SECRET) || m.shown.includes(homedir())));
+  const token = `glpat-${"aB3x".repeat(6)}`;
+  const cases: [string, string, number, RegExp | null][] = [
+    [`直す\n\n${file} を見た`, "手元の絶対パス", 3, null],
+    [`直す\n鍵 ${SECRET}`, "秘密の値", 2, /^環境変数 \w+ の値$/],
+    [`${token} を消す`, "秘密の値", 1, /^GitLab のトークン/],
+    [`https://user:${"aB3x".repeat(3)}@example.com から取る`, "秘密の値", 1, /URL/],
+    ["Fixes #13", "ほかの Issue を閉じる語", 1, /^#13$/],
+    ["直す\n\nCloses example/repo#12", "ほかの Issue を閉じる語", 3, /^example\/repo#12$/],
+    ["Closes GH-13", "ほかの Issue を閉じる語", 1, /^#13$/],
+    ["Closes issue #13", "ほかの Issue を閉じる語", 1, /^#13$/],
+    ["Closes #12, #13", "ほかの Issue を閉じる語", 1, /^#13$/],
+    ["Closes #12 and #13", "ほかの Issue を閉じる語", 1, /^#13$/],
+    ["Closes https://github.com/o/r/issues/13", "ほかの Issue を閉じる語", 1, /^o\/r#13$/],
+    ["Closes https://github.com/o/x/issues/12", "ほかの Issue を閉じる語", 1, /^o\/x#12$/],
+  ];
+  for (const [message, reason, line, detail] of cases) {
+    const [found, ...rest] = unsafe(message);
+    assert.ok(found !== undefined && rest.length === 0, message);
+    assert.deepEqual(
+      found.problems.map((p) => [p.reason, p.line]),
+      [[reason, line]],
+      message,
+    );
+    if (detail === null) assert.equal(found.problems[0]?.detail, null);
+    else assert.match(found.problems[0]?.detail ?? "", detail, message);
+    const all = JSON.stringify(found);
+    assert.ok(![SECRET, token, homedir()].some((value) => all.includes(value)), all);
+  }
+});
+
+test("コミットのメッセージの、ふつうの文は落とさない", () => {
+  for (const message of [
+    "src/a.ts を直す（#12）\n\nCo-Authored-By: A <a@example.com>",
+    "@Component の引数を直す",
+    "@media print の余白、@deprecated、@types/node",
+    "@octocat の案で直す",
+    "fix(#12): 表示",
+    "Fix (#12)",
+    "Closes issue #12",
+    "Closes GH-12",
+    "Closes https://github.com/o/r/issues/12",
+    "Closes https://gitlab.example.com/o/r/-/issues/12",
+    "Closes O/R#12",
+    "Closes #12 (see #13)",
+    "Fix UTF-8 handling（#13 を参照）",
+    "token: handle expiry",
+    "secrets: rotate on boot",
+    "password: require 12 characters",
+    "--token-file option を足す",
+    "sk-learn-compatible-estimators に合わせる",
+    "glpat-your-token-goes-here の見本を足す",
+    "/home/settings の画面",
+    "/media/cover.png を足す",
+  ]) {
+    assert.deepEqual(unsafe(message), [], message);
+  }
+  const ordinary = {
+    POSTGRES_PASSWORD: "postgres",
+    DB_PASSWORD: "password123",
+    SESSION_NAME: "my-app-session",
+    AUTH_URL: "https://auth.example.com/login",
+    SESSION_DATE: "2026-12-25",
+  };
+  for (const value of Object.values(ordinary))
+    assert.deepEqual(unsafe(`${value} の接続を直す`, ordinary), [], value);
 });
 
 test("相対パス・コミットの ID・コマンドの結果・URL・経路・どの機械にもある場所は、そのまま残す", () => {

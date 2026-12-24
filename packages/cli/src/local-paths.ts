@@ -92,10 +92,14 @@ function repositoryRoots(cwd: string): string[] {
   }
 }
 
-/** 手元のパスを直す関数を作る。cwd は対象のリポジトリの中のディレクトリ */
+/**
+ * 手元のパスを直す関数を作る。cwd は対象のリポジトリの中のディレクトリ。knownOnly なら、この機械に実際にある場所
+ * （リポジトリ・worktree・家のディレクトリ）だけを直し、`/home/…` のような形だけでは直さない
+ */
 export function createPathHider(input: {
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
+  readonly knownOnly?: boolean;
 }): (text: string) => string {
   const { env } = input;
   const homes = [...new Set([env.HOME, env.USERPROFILE, homedir()])].filter(
@@ -165,7 +169,7 @@ export function createPathHider(input: {
   return (text) => {
     let out = text;
     for (const { pattern, replace } of rules) out = out.replace(pattern, replace);
-    return hideOtherPaths(out);
+    return input.knownOnly === true ? out : hideOtherPaths(out);
   };
 }
 

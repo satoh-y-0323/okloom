@@ -54,6 +54,7 @@ import {
 import { createE2eTurn, type E2eTurn } from "./gate.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { openForge } from "./open-forge.ts";
+import { unsafeReasons } from "./outgoing.ts";
 import {
   adrDocument,
   adrPathOf,
@@ -665,10 +666,16 @@ async function buildPrototype(
   const pushIfCommitted = (): string | null => {
     const head = headOf();
     if (head === baseCommit) return null;
-    const unsafe = unsafeCommitMessagesAt(worktree, baseCommit, head, env, issue.number);
+    const { messages: unsafe } = unsafeCommitMessagesAt({
+      worktree,
+      base: { commit: baseCommit, branch: shared.baseBranch },
+      head,
+      env,
+      issue: issue.number,
+    });
     if (unsafe.length > 0) {
       throw new Error(
-        `コミットのメッセージに push してはいけないものがあります（${unsafe.map((m) => `${m.id}: ${m.reasons.join("・")}`).join("、")}）`,
+        `コミットのメッセージに push してはいけないものがあります（${unsafe.map((m) => `${m.id}: ${unsafeReasons([m]).join("・")}`).join("、")}）`,
       );
     }
     git(["push", "--quiet", "origin", `${head}:refs/heads/${branch}`], worktree);

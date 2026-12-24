@@ -18,21 +18,32 @@ const DATA_FILE = join(
   "secret-patterns.json",
 );
 
-export const SECRET_PATTERN_DATA = (
-  JSON.parse(readFileSync(DATA_FILE, "utf8")) as {
-    readonly patterns: readonly {
-      readonly id: string;
-      readonly description: string;
-      readonly pattern: string;
-      readonly flags: string;
-      readonly sources: readonly {
-        readonly url: string;
-        readonly title: string;
-        readonly retrievedAt: string;
-      }[];
+const DATA = JSON.parse(readFileSync(DATA_FILE, "utf8")) as {
+  /** `_KEY` で終わっても秘密ではない名前の、`_KEY` の前の語 */
+  readonly notSecretKeys: readonly string[];
+  /** `_PASS` で終わっても秘密ではない名前の、`_PASS` の前の語 */
+  readonly notSecretPasses: readonly string[];
+  readonly patterns: readonly {
+    readonly id: string;
+    readonly description: string;
+    readonly pattern: string;
+    readonly flags: string;
+    /** 名前や文脈がなくても秘密とみなせる強い形。`random` は、ふつうの語だけでできた見本を除く */
+    readonly certain?: "always" | "random";
+    readonly sources: readonly {
+      readonly url: string;
+      readonly title: string;
+      readonly retrievedAt: string;
     }[];
-  }
-).patterns;
+  }[];
+};
+
+export const SECRET_PATTERN_DATA = DATA.patterns.map((item) => ({
+  ...item,
+  pattern: item.pattern
+    .replaceAll("{{notSecretKeys}}", DATA.notSecretKeys.join("|"))
+    .replaceAll("{{notSecretPasses}}", DATA.notSecretPasses.join("|")),
+}));
 
 /** 形で見分ける秘密。置き換えの `$1` は残す部分（1 つめの括弧がなければ空） */
 export const SECRET_PATTERNS: readonly (readonly [RegExp, string])[] = SECRET_PATTERN_DATA.map(
@@ -49,12 +60,18 @@ const SECRET_NAME_END = /PASS$|PWD$|_KEY(?:FILE)?(?:_(?:DATA|JSON|CONTENT|BASE64
 /** 名前は似ているが、値は画面の種類・作業ディレクトリ・公開の鍵など秘密ではないもの */
 const NOT_SECRET_NAME =
   /^(?:XDG_|DESKTOP_SESSION$|(?:OLD)?PWD$)|BYPASS$|PUBLIC_KEY$|PUBLISHABLE_KEY$/i;
+/** 終わりの語だけが似ている名前（SORT_KEY・ALL_PASS など） */
+const NOT_SECRET_NAME_END = new RegExp(
+  `(?:^|_)(?:(?:${DATA.notSecretKeys.join("|")})_KEY|(?:${DATA.notSecretPasses.join("|")})_PASS)$`,
+  "i",
+);
 
 /** 値を伏せる環境変数の名前か（コミットの作者の名前などの AUTHOR は伏せない） */
 export function isSecretEnvName(name: string): boolean {
   // 渡したトークンの名前の一覧で、値は入っていない。伏せると、名前だけのログまで読めなくなる
   if (name === READ_TOKENS_ENV) return false;
-  return (SECRET_NAME.test(name) || SECRET_NAME_END.test(name)) && !NOT_SECRET_NAME.test(name);
+  if (NOT_SECRET_NAME.test(name)) return false;
+  return SECRET_NAME.test(name) || (SECRET_NAME_END.test(name) && !NOT_SECRET_NAME_END.test(name));
 }
 
 const declaredNames = new Set<string>();
@@ -152,6 +169,58 @@ export function createRedactor(env: NodeJS.ProcessEnv): (text: string) => string
   };
 }
 
+/** ふつうの語（短い英単語・略語・末尾の短い番号・日付やポートの数字・同じ文字の繰り返し） */
+const WORD = /^(?:[A-Z]?[a-z]{0,12}\d{0,4}|[A-Z]{1,12}\d{0,4}|\d{1,8}|(.)\1*)$/;
+
+/** 英数字の部分が、すべてふつうの語か（`postgres`・`your-token-here` など） */
+const onlyWords = (parts: readonly string[]): boolean => parts.every((part) => WORD.test(part));
+
+/** 環境変数の値が、ふつうの語・日付・パスや URL と見分けられないか。文の中に同じ語があっても、秘密とは言えない */
+function looksOrdinary(value: string): boolean {
+  const parts = value.split(/[^A-Za-z0-9]+/).filter((part) => part !== "");
+  return onlyWords(parts) && (parts.length <= 3 || value.includes("/"));
+}
+
+export type CertainSecret = {
+  /** 何の値か。値そのものは入れない */
+  readonly what: string;
+  readonly index: number;
+};
+
+/**
+ * 文の中の、確かに秘密と言えるものだけを見つける関数を作る：強い形（データの `certain`）と、ふつうの語に見えない環境変数の
+ * 値。伏せすぎても困らない所では createRedactor を使う
+ */
+export function createSecretFinder(env: NodeJS.ProcessEnv): (text: string) => CertainSecret[] {
+  const values = secretValuePattern(
+    secretEnvEntries(env).filter(([, value]) => !looksOrdinary(value)),
+  );
+  return (text) => {
+    const found: CertainSecret[] = [];
+    for (const match of values === null ? [] : text.matchAll(values.pattern)) {
+      // 改行のある値の 1 行が、ふつうの語だけのことがある
+      if (looksOrdinary(match[0])) continue;
+      found.push({
+        what: `環境変数 ${values?.names.get(match[0]) ?? ""} の値`,
+        index: match.index,
+      });
+    }
+    for (const { certain, pattern, flags, description } of SECRET_PATTERN_DATA) {
+      if (certain === undefined) continue;
+      const keeps = /^\((?!\?)/.test(pattern);
+      for (const match of text.matchAll(new RegExp(pattern, flags))) {
+        const value = match[0].slice(keeps ? (match[1]?.length ?? 0) : 0);
+        const sample =
+          certain === "random"
+            ? onlyWords(value.split(/[^A-Za-z0-9]+/))
+            : /^(?:[$<{*%]|x+$)/i.test(value);
+        if (!sample) found.push({ what: description.split("。")[0] ?? "", index: match.index });
+      }
+    }
+    return found;
+  };
+}
+
 /**
  * コマンドの出力をログや記録に書く前に伏せる関数を作る。env はコマンドに渡した環境、ほかにランナーの環境の秘密も伏せる。
  * 読み取り専用のトークン（docs/decisions.md「#418」）は、渡した名前で伏せる
@@ -186,14 +255,18 @@ const CARRY = 4 * 1024;
 const KEY_LIMIT = 64 * 1024;
 const KEY_BEGIN = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----/g;
 const KEY_END = /-----END [A-Z ]{0,40}PRIVATE KEY-----/;
-/** 値が次の行に来る、秘密らしいヘッダーの名前だけの行（`"name": "Cookie",`） */
-const NAME_LINE =
-  /^\s{0,200}\{?\s{0,200}["']?name["']?\s{0,20}:\s{0,20}["'][\w.-]{0,40}(?:authorization|cookie|session|pass|secret|token|key|credential)[\w.-]{0,40}["'],?\s{0,20}$/i;
-const NAME_LINE_LIMIT = 600;
+/**
+ * 値が次の行に来る、秘密らしいヘッダーの名前で終わる所：`"name": "Cookie",`・`'Cookie',`（名前と値を続けて並べた配列）・
+ * `'set-cookie': [`。行の前の部分と、後の空行は問わない
+ */
+const NAME_AT_END =
+  /(?:["']name["']\s*:\s*["'][\w.-]{0,40}(?:authorization|cookie|session|pass|secret|token|key|credential)[\w.-]{0,40}["']\s*(?:,\s*(?:["']value["']\s*(?::\s*)?)?)?|(["'])(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-api-key|x-auth-token|x-csrf-token)\1\s*,?\s*|(?:set-)?cookie2?["']?[ \t]*:[ \t]*\[[^\]]*)$/i;
+/** 名前を探す、終わりからの長さ（文字）。空行や値がこれより続けば、待たずに出す */
+const NAME_LIMIT = 4096;
 
 /**
  * 流れてくる出力を、行の区切りで伏せながら返す。秘密が受け取った区切りをまたいでも伏せられるよう、終わっていない行・
- * 終わりの来ていない秘密鍵・値が次の行に来る名前の行（1 行だけ）は次まで待つ
+ * 終わりの来ていない秘密鍵・値が次の行に来る名前の行は次まで待つ
  */
 export class StreamRedactor {
   readonly #redact: (text: string) => string;
@@ -237,8 +310,13 @@ export class StreamRedactor {
     ) {
       cut = begin;
     }
-    const start = lineEnd(text, cut - 1);
-    if (cut - start <= NAME_LINE_LIMIT && NAME_LINE.test(text.slice(start, cut))) cut = start;
+    const from = Math.max(0, cut - NAME_LIMIT);
+    const name = NAME_AT_END.exec(text.slice(from, cut));
+    if (name !== null) {
+      // 名前のある行の頭から待つ。行が長ければ、名前から待つ
+      const start = lineEnd(text, from + name.index);
+      cut = start > from || from === 0 ? start : from + name.index;
+    }
     return cut;
   }
 

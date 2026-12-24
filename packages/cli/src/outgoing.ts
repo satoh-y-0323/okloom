@@ -14,7 +14,7 @@
 import type { Forge, OutgoingText, RawForge } from "./forge.ts";
 import { marksIn } from "./hidden-marks.ts";
 import { createPathHider } from "./local-paths.ts";
-import { createRedactor, declaredSecretEnvCount } from "./redact.ts";
+import { createRedactor, createSecretFinder, declaredSecretEnvCount } from "./redact.ts";
 
 /** 幅のない空白。書き方の途中に入れて、働かなくする */
 const BREAK = "\u200b";
@@ -96,44 +96,99 @@ function keepMarks(text: string, keep: (mark: Mark) => string): string {
 }
 
 /**
- * push するコミットのメッセージのうち、そのまま置いてはいけないもの：秘密の値・手元の絶対パス・メンション・対象の Issue
- * （issue）でない番号を閉じる語。squash でマージするときも、置き場所の既定の本文にコミットのメッセージが並ぶことがある。
- * メッセージは書き換えず、呼ぶ側が作業役に直させるか人に回す。返す文は伏せてある。`@types/node` のようなパッケージの名前は
- * 数えない
+ * push するコミットのメッセージのうち、確かに害があって作業役が直せるもの：強い形の秘密とふつうの語に見えない環境変数の値・
+ * この機械に実際にある場所の絶対パス・対象の Issue（issue）でない番号を閉じる語。squash でマージするときも、置き場所の
+ * 既定の本文にコミットのメッセージが並ぶことがある。メッセージは書き換えず、呼ぶ側が作業役に直させるか人に回す
  */
 export function unsafeCommitMessages(
   commits: readonly { readonly id: string; readonly message: string }[],
-  options: OutgoingOptions & { readonly issue: number },
+  options: OutgoingOptions & {
+    readonly issue: number;
+    /** 対象のリポジトリの、ホストの後のパス（`owner/name`）。分からなければ null（番号だけで見る） */
+    readonly repository: string | null;
+  },
 ): UnsafeCommitMessage[] {
-  const redact = createRedactor({ ...process.env, ...options.env });
-  const hidePaths = createPathHider({ cwd: options.cwd, env: options.env ?? process.env });
-  // 対象の Issue だけを閉じる書き方。番号が続けて並ぶ形は除かない
-  const own = new RegExp(
-    `\\b(?:${WORDS})[ \\t]*:?[ \\t]+#${options.issue}(?!\\d|\\s*(?:,|and)\\s*\\S*#)`,
-    "gi",
-  );
+  const env = { ...process.env, ...options.env };
+  const paths = { cwd: options.cwd, env: options.env ?? process.env };
+  const secretsIn = createSecretFinder(env);
+  const hideKnown = createPathHider({ ...paths, knownOnly: true });
+  const redact = createRedactor(env);
+  const hidePaths = createPathHider(paths);
   return commits.flatMap(({ id, message }) => {
-    const redacted = redact(message);
-    const shown = hidePaths(redacted);
-    const others = message.replace(own, "");
-    const reasons = [
-      ...(redacted === message ? [] : ["秘密の値"]),
-      ...(shown === redacted ? [] : ["手元の絶対パス"]),
-      ...(COMMIT_MENTION.test(message) ? ["メンション（`@名前`）"] : []),
-      ...(others.search(CLOSING) === -1 ? [] : ["ほかの Issue を閉じる語"]),
+    const lineAt = (index: number): number => message.slice(0, index).split("\n").length;
+    const problems: CommitMessageProblem[] = [
+      ...secretsIn(message).map(({ what, index }) => ({
+        reason: "秘密の値" as const,
+        line: lineAt(index),
+        detail: what,
+      })),
+      ...message
+        .split("\n")
+        .flatMap((line, index) =>
+          hideKnown(line) === line
+            ? []
+            : [{ reason: "手元の絶対パス" as const, line: index + 1, detail: null }],
+        ),
+      ...closedIssuesIn(message)
+        .filter(
+          ({ number, repository }) =>
+            number !== options.issue ||
+            (repository !== null &&
+              options.repository !== null &&
+              repository.toLowerCase() !== options.repository.toLowerCase()),
+        )
+        .map(({ number, repository, index }) => ({
+          reason: "ほかの Issue を閉じる語" as const,
+          line: lineAt(index),
+          detail: `${repository ?? ""}#${number}`,
+        })),
     ];
-    return reasons.length === 0 ? [] : [{ id, shown, reasons }];
+    return problems.length === 0 ? [] : [{ id, shown: hidePaths(redact(message)), problems }];
   });
 }
+
+export type CommitMessageProblem = {
+  readonly reason: "秘密の値" | "手元の絶対パス" | "ほかの Issue を閉じる語";
+  /** メッセージの中の行（1 から） */
+  readonly line: number;
+  /** どの種類の秘密か・どの番号か。秘密の値とパスは入れない */
+  readonly detail: string | null;
+};
 
 export type UnsafeCommitMessage = {
   readonly id: string;
   /** 秘密と手元のパスを伏せたメッセージ */
   readonly shown: string;
-  readonly reasons: readonly string[];
+  readonly problems: readonly CommitMessageProblem[];
 };
 
-const COMMIT_MENTION = /(?<![A-Za-z0-9._-])@[A-Za-z0-9_][\w-]*(?![\w-]*(?:\/|\.\w))/;
+/** 見つけたものの種類（重ねない） */
+export const unsafeReasons = (messages: readonly UnsafeCommitMessage[]): string[] => [
+  ...new Set(messages.flatMap((m) => m.problems.map((p) => p.reason))),
+];
+
+/** 閉じる語の後に並ぶ Issue。リポジトリの名前があれば添える */
+function closedIssuesIn(
+  text: string,
+): { readonly number: number; readonly repository: string | null; readonly index: number }[] {
+  return [...text.matchAll(CLOSING)].flatMap((word) => {
+    const found = [];
+    let at = word.index + word[0].length;
+    for (const pattern of [FIRST_ISSUE, ...Array<RegExp>(20).fill(NEXT_ISSUE)]) {
+      pattern.lastIndex = at;
+      const match = pattern.exec(text);
+      if (match === null) break;
+      const [, short, named, namedNumber, url, urlNumber] = match;
+      found.push({
+        number: Number(short ?? namedNumber ?? urlNumber),
+        repository: named ?? url ?? null,
+        index: word.index,
+      });
+      at = pattern.lastIndex;
+    }
+    return found;
+  });
+}
 
 /** 行の途中で切ると、コードの中の書き方が外に出ることがあるので、行の終わりで切る */
 function cutAtLine(text: string, max: number): string {
@@ -149,6 +204,13 @@ const BETWEEN = String.raw`[\s:*_~()"'\x60\\<>-]{0,20}(?:issues?[\s:*_~"'\x60\\-
 const WORDS = "clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)|implement(?:s|ed|ing)?";
 /** Issue を閉じる語。出典は docs/decisions.md「#440」（GitHub と GitLab の公式の文書） */
 const CLOSING = new RegExp(`\\b(${WORDS})(?=${BETWEEN}${REFERENCE})`, "gi");
+const ISSUE = String.raw`(?:(?:#|GH-)(\d+)|([\w.-]{1,100}(?:\/[\w.-]{1,100}){1,20})#(\d+)|https?:\/\/[^\s<>()/]{1,200}\/([^\s<>()]{1,500}?)\/(?:-\/)?(?:issues|work_items)\/(\d+))`;
+/** 閉じる語のすぐ後の Issue と、`,`・`and` で続く Issue */
+const FIRST_ISSUE = new RegExp(`${BETWEEN}${ISSUE}`, "iy");
+const NEXT_ISSUE = new RegExp(
+  String.raw`(?:\]\([^)\s]{0,500}\))?[)\]*_~"'\x60>]{0,5}[ \t]*(?:,(?:[ \t]*and\b)?|and\b)\s{0,5}(?:issues?[ \t]+)?\[?${ISSUE}`,
+  "iy",
+);
 /** GitLab が、つないだ課題管理の番号（ABC-123）も閉じる書き方 */
 const CLOSING_KEY =
   /\b((?:[Cc]los(?:e[sd]?|ing)|[Ff]ix(?:e[sd]|ing)?|[Rr]esolv(?:e[sd]?|ing)|[Ii]mplement(?:s|ed|ing)?):? +(?:issues? +)?)(?=[A-Z][A-Z0-9_]+-\d)/g;
