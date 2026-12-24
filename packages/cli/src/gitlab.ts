@@ -27,6 +27,7 @@
  *
  * GitHub だけの機能（セキュリティアドバイザリー・一時的な非公開フォーク）は GitLab にないので持たない（security-forge.ts）
  */
+
 import { spawnSync } from "node:child_process";
 import {
   type CiDefinitions,
@@ -36,7 +37,6 @@ import {
   type WorkflowTrigger,
 } from "./ci-expectation.ts";
 import {
-  type Forge,
   type ForgeCi,
   ForgeError,
   type Issue,
@@ -45,14 +45,20 @@ import {
   type LabelDefinition,
   type LabelEvent,
   labelsUnreadNotice,
+  type MergeRequest,
+  type NewIssue,
+  type NewPullRequest,
   OKLOOM_LABELS,
+  type OutgoingText,
   type PullRequestActivity,
   type PullRequestCheck,
   type PullRequestReviewed,
   type PullRequestTimeline,
   type PullRequestView,
+  type RawForge,
   sameLabelLook,
 } from "./forge.ts";
+import { redactBeforeCut } from "./redact.ts";
 import type { IssueComment, IssueComments, IssueContent, Permission, Writer } from "./trust.ts";
 
 /** glab の失敗。口の失敗（ForgeError）を継ぐので、呼ぶ側は ForgeError で受ける */
@@ -351,7 +357,7 @@ type IssueNotes = {
   readonly complete: boolean;
 };
 
-export class GitLab implements Forge, ForgeCi {
+export class GitLab implements RawForge, ForgeCi {
   readonly kind = "gitlab";
   readonly #options: GitLabOptions;
   /** CI を待つ材料（パイプラインとプロジェクトの設定）は、いつも持つ */
@@ -447,7 +453,7 @@ export class GitLab implements Forge, ForgeCi {
     const shown = `glab api ${method} ${path}`;
     if (result.status !== 0) {
       throw new GitLabError(
-        `${shown} が失敗しました（終了コード ${result.status}）: ${(result.stderr.trim() || result.stdout.trim()).slice(0, 500)}`,
+        `${shown} が失敗しました（終了コード ${result.status}）: ${redactBeforeCut(result.stderr.trim() || result.stdout.trim()).slice(0, 500)}`,
       );
     }
     try {
@@ -487,7 +493,9 @@ export class GitLab implements Forge, ForgeCi {
       const message = raw.errors
         .map((e) => (isObject(e) && typeof e.message === "string" ? e.message : JSON.stringify(e)))
         .join("; ");
-      throw new GitLabError(`GitLab の GraphQL が失敗しました: ${message.slice(0, 500)}`);
+      throw new GitLabError(
+        `GitLab の GraphQL が失敗しました: ${redactBeforeCut(message).slice(0, 500)}`,
+      );
     }
     if (!isObject(raw.data)) throw new GitLabError("GitLab の GraphQL の出力に data がありません");
     return raw.data;
@@ -809,7 +817,7 @@ export class GitLab implements Forge, ForgeCi {
     this.#api("PUT", `${this.#projectApi()}/issues/${issue}`, body);
   }
 
-  comment(issue: number, body: string): void {
+  comment(issue: number, body: OutgoingText): void {
     this.#api("POST", `${this.#projectApi()}/issues/${issue}/notes`, { body });
   }
 
@@ -817,11 +825,7 @@ export class GitLab implements Forge, ForgeCi {
     this.#api("PUT", `${this.#projectApi()}/issues/${issue}`, { state_event: "close" });
   }
 
-  createIssue(issue: {
-    readonly title: string;
-    readonly body: string;
-    readonly labels?: readonly string[];
-  }): string {
+  createIssue(issue: NewIssue<OutgoingText>): string {
     const created = this.#object("POST", `${this.#projectApi()}/issues`, {
       title: issue.title,
       description: issue.body,
@@ -844,13 +848,7 @@ export class GitLab implements Forge, ForgeCi {
     );
   }
 
-  createPullRequest(pr: {
-    readonly base: string;
-    readonly head: string;
-    readonly title: string;
-    readonly body: string;
-    readonly labels?: readonly string[];
-  }): string {
+  createPullRequest(pr: NewPullRequest<OutgoingText>): string {
     const created = this.#object("POST", `${this.#projectApi()}/merge_requests`, {
       source_branch: pr.head,
       target_branch: pr.base,
@@ -1061,7 +1059,7 @@ export class GitLab implements Forge, ForgeCi {
     this.#api("PUT", this.#mergeRequestApi(pr), { add_labels: labels.join(",") });
   }
 
-  commentPullRequest(pr: string, body: string): void {
+  commentPullRequest(pr: string, body: OutgoingText): void {
     this.#api("POST", `${this.#mergeRequestApi(pr)}/notes`, { body });
   }
 
@@ -1069,10 +1067,7 @@ export class GitLab implements Forge, ForgeCi {
    * MR を squash でマージする。sha が判定したコミットでなければ GitLab が断る。squash のコミットとマージのコミットの
    * メッセージは、MR の題名と本文（検証の記録のトレーラーを含む）にする。元のブランチは消さない
    */
-  mergePullRequest(
-    pr: string,
-    merge: { readonly headCommit: string; readonly body: string },
-  ): void {
+  mergePullRequest(pr: string, merge: MergeRequest<OutgoingText>): void {
     const api = this.#mergeRequestApi(pr);
     const mr = this.#object("GET", api);
     const title = typeof mr.title === "string" ? mr.title : "";

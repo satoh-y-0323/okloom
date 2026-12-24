@@ -26,6 +26,7 @@
  * 8. 自動マージしてよい PR は、1 件ずつ、最新のベースと合わせて ①② をもう一度回してからマージし、
  *    マージ後のベースブランチでも ①② を回す（merge.ts）。`--no-merge` なら PR を作るところで止める
  */
+
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -180,6 +181,7 @@ import {
   perfWorkerSection,
   perfWrappers,
 } from "./perf.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
 import {
   CACHE_FAILURE_KIND,
@@ -1123,7 +1125,7 @@ async function executeRun(
       })
     : openForge({ cwd: repoRoot, repo: options.repo, env });
   if (options.local) {
-    const local = forge as LocalForge;
+    const local = forge as unknown as LocalForge;
     output.stdout(
       `お試しモード: Issue は ${local.inboxDir} から読み、報告は ${local.outboxDir} に書きます。合格したコミットは手元のブランチに残し、自動マージはしません\n`,
     );
@@ -1413,8 +1415,8 @@ async function runIssue(
   const worktree = join(stateDir, "worktrees", runId);
   const branch = branchNameOf(issue.number, runId);
   try {
-    mkdirSync(runDir, { recursive: true });
-    mkdirSync(join(stateDir, "worktrees"), { recursive: true });
+    mkdirPrivate(runDir);
+    mkdirPrivate(join(stateDir, "worktrees"));
     git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
     guardWorktree(worktree);
   } catch (error) {
@@ -3524,6 +3526,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       head: branch,
       title: pullRequestTitle(summary.issue),
       body,
+      closes: summary.issue.number,
       labels: approval.autoMerge ? [] : [LABEL_NEEDS_REVIEW],
     });
   } catch (error) {

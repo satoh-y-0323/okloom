@@ -21,6 +21,7 @@
  * `okloom poc smoke` は、検証ゲートが試作のプロジェクトのディレクトリで動かす内部のコマンドで、作業役が書いた
  * poc/smoke.json のコマンドを動かす。
  */
+
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -84,6 +85,7 @@ import {
   type SmokeSource,
   smokeSourceOf,
 } from "./poc.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import { knownCostsUsd, RUN_RECORD_VERSION, runsDirOf } from "./records.ts";
 import { claimLockName, LockError, originLocks } from "./remote-lock.ts";
@@ -595,8 +597,8 @@ async function buildPrototype(
   const runDir = join(pocRunsDirOf(repoRoot, issue.number), runId);
   const worktree = join(repoStateDir(env, repoRoot), "worktrees", runId);
   const branch = pocBranchOf(issue.number, option.id, runId);
-  mkdirSync(runDir, { recursive: true });
-  mkdirSync(dirname(worktree), { recursive: true });
+  mkdirPrivate(runDir);
+  mkdirPrivate(dirname(worktree));
   git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
   guardWorktree(worktree);
   const sections = pocSections(issue, poc, option, source);
@@ -930,7 +932,7 @@ function createAdrPullRequest(
   const runId = newRunId();
   const branch = adrBranchOf(issue.number, runId);
   const worktree = join(repoStateDir(env, repoRoot), "worktrees", runId);
-  mkdirSync(dirname(worktree), { recursive: true });
+  mkdirPrivate(dirname(worktree));
   git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
   try {
     const adrDir = shared.config?.poc.adrDir ?? DEFAULT_POC_ADR_DIR;
@@ -975,6 +977,7 @@ function createAdrPullRequest(
       base: shared.baseBranch,
       head: branch,
       title: `ADR: ${issue.title}`,
+      closes: issue.number,
       body: adrPullRequestBody({
         issue,
         adrPath: repoPath,

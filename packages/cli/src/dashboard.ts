@@ -30,7 +30,7 @@ import {
   LABEL_WAITING_INFO,
   type PullRequestTimeline,
 } from "./forge.ts";
-import { isLocalPullRequestUrl, LocalForge } from "./local-forge.ts";
+import { isLocalPullRequestUrl } from "./local-forge.ts";
 import {
   ISSUE_OUTCOMES,
   type IssueOutcome,
@@ -442,7 +442,7 @@ function placesOf(runs: readonly TeamRun[], cwd: string, repo: string | undefine
     } else remote.push(run);
   }
   const places: Place[] = [...local].map(([projectDir, projectRuns]) => ({
-    open: () => new LocalForge({ repoRoot: cwd, projectDir, issueLabels: [] }),
+    open: () => openForge({ kind: "local", repoRoot: cwd, projectDir, issueLabels: [] }),
     runs: projectRuns,
   }));
   // お試しモードだけの clone では、GitHub などに問い合わせない

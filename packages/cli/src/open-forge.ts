@@ -11,10 +11,11 @@
  * - local：お試しモードの手元のファイル（local-forge.ts。`okloom run --local`）
  */
 import { spawnSync } from "node:child_process";
-import { type Forge, ForgeError } from "./forge.ts";
+import { type Forge, ForgeError, type RawForge } from "./forge.ts";
 import { GitHub } from "./github.ts";
 import { GitLab } from "./gitlab.ts";
 import { LocalForge, type LocalForgeOptions } from "./local-forge.ts";
+import { passOutgoing } from "./outgoing.ts";
 
 export type GitHubForgeOptions = {
   /** 省略時はリポジトリから決める（detectForge） */
@@ -128,7 +129,15 @@ export class ForgeKindError extends ForgeError {
   }
 }
 
+/** 口を開く。文を書く操作は、すべて `outgoing.ts` の伏せる処理を通る（docs/decisions.md「#440」） */
 export function openForge(options: ForgeOptions): Forge {
+  return passOutgoing(openRaw(options), {
+    cwd: options.kind === "local" ? options.repoRoot : options.cwd,
+    env: options.kind === "local" ? undefined : options.env,
+  });
+}
+
+function openRaw(options: ForgeOptions): RawForge {
   if (options.kind === "local") return new LocalForge(options);
   const env = options.env ?? process.env;
   const detection =

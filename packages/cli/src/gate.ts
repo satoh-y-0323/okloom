@@ -81,7 +81,6 @@ import {
   projectCommandEnv,
   REPO_PROTECTED_PATHS,
   readConfigAtRef,
-  readTokenRedactor,
 } from "./config.ts";
 import {
   formatHttpSummary,
@@ -100,6 +99,7 @@ import {
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import { staysInside } from "./real-path.ts";
+import { createOutputRedactor, StreamRedactor } from "./redact.ts";
 import type { CommandWrapper, SandboxFailureNote, SandboxSession } from "./sandbox.ts";
 import { type SandboxClue, sharedClues } from "./sandbox-signs.ts";
 import {
@@ -607,7 +607,7 @@ export type ExecuteOptions = {
    * 認証情報を足して渡すときだけ（ステージングへのデプロイの段。decisions.md「#311」）
    */
   readonly sealedEnv?: boolean;
-  /** ログと outputTail を伏せる関数。渡せば、出力をすべて持ってから伏せて書く */
+  /** ログと outputTail を伏せる関数。省略時は、環境の秘密と秘密の形を伏せる（redact.ts） */
   readonly redact?: (text: string) => string;
   /**
    * 差分テストの報告を書く置き場所。コマンドが差分テスト（isBaselineCommand）のときだけ BASELINE_REPORT_ENV で渡す
@@ -668,11 +668,9 @@ function spawnCommand(
     // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）。ステージングへのデプロイの段は、封じた
     // 環境に認証情報を足して渡す（staging.ts。decisions.md「#311」）
     const sealed = options.sealedEnv === true ? env : withoutCloudCredentials(env);
-    // 読み取り専用のトークンを渡すときは、その値をログと出力の末尾から伏せる（#418）
-    const redact = options.redact ?? readTokenRedactor(sealed) ?? undefined;
-    // 伏せるときは、値が区切りをまたいでも伏せられるよう、出力をすべて持ってから終わりに書く
-    const log = redact === undefined ? createWriteStream(logPath) : null;
-    let full = "";
+    // 秘密をログと出力の末尾から伏せる（#418・#440）。末尾を切り出すのは、伏せた後
+    const redact = options.redact ?? createOutputRedactor({ ...env, ...sealed });
+    const log = createWriteStream(logPath);
     let output = "";
     let timedOut = false;
     let spawnError: string | null = null;
@@ -689,15 +687,15 @@ function spawnCommand(
     if (child.pid !== undefined) options.onSpawn?.(child.pid);
     const append = (text: string): void => {
       if (text === "") return;
-      if (log === null) full += text;
-      else log.write(text);
+      log.write(text);
       output = tail(output + text);
     };
     // 標準出力と標準エラーは、それぞれ別に文字列にする（文字の途中で混ざらないように）
     const decoders = [child.stdout, child.stderr].map((stream) => {
       const decoder = createOutputDecoder(outputEncoding);
-      stream.on("data", (chunk: Buffer) => append(decoder.write(chunk)));
-      return decoder;
+      const redactor = new StreamRedactor(redact);
+      stream.on("data", (chunk: Buffer) => append(redactor.push(decoder.write(chunk))));
+      return { end: () => redactor.push(decoder.end()) + redactor.end() };
     });
 
     let killTimer: NodeJS.Timeout | undefined;
@@ -727,12 +725,6 @@ function spawnCommand(
       }
       clearTimeout(killTimer);
       for (const decoder of decoders) append(decoder.end());
-      if (log === null) {
-        const redacted = redact === undefined ? full : redact(full);
-        writeFileSync(logPath, redacted);
-        resolvePromise({ exitCode, signal, timedOut, spawnError, outputTail: tail(redacted) });
-        return;
-      }
       log.end(() => resolvePromise({ exitCode, signal, timedOut, spawnError, outputTail: output }));
     });
   });

@@ -1,0 +1,283 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { dataMark, hiddenMark, readDataMark } from "./hidden-marks.ts";
+import { HIDDEN_PATH } from "./local-paths.ts";
+import { openForge } from "./open-forge.ts";
+import { createOutgoing, FORGE_OPERATIONS } from "./outgoing.ts";
+
+const root = mkdtempSync(join(tmpdir(), "okloom-outgoing-"));
+after(() => rmSync(root, { recursive: true, force: true }));
+const repo = join(root, "app");
+mkdirSync(repo);
+execFileSync("git", ["init", "--quiet", repo], { windowsHide: true });
+
+// 作り物の値。秘密の検査に当たる形はソースに書かず、ここで組み立てる
+const SECRET = ["made", "up", "value", "0123456789"].join("-");
+const token = (prefix: string, length = 40): string => prefix + "a1B2".repeat(length / 4);
+const env = { APP_TOKEN: SECRET, OKLOOM_HOME: join(root, "home") };
+const pass = createOutgoing({ cwd: repo, env });
+const markdown = (text: string, closes?: number): string => pass(text, { markdown: true, closes });
+const shown = (text: string): string => text.replaceAll("\u200b", "");
+
+/** 書く操作をすべて呼び、置き場所に届いた文を返す */
+const NASTY = `${SECRET} @octocat fixes #12 <!-- okloom:x --> ${join(repo, "src", "a.ts")}:3`;
+function callWrites(forge: ReturnType<typeof openForge>, pr: string): void {
+  forge.comment(1, `comment ${NASTY}`);
+  forge.createIssue({ title: `it ${NASTY}`, body: `ib ${NASTY}` });
+  forge.createPullRequest({
+    base: "main",
+    head: "b",
+    title: `pt ${NASTY}`,
+    body: `pb ${NASTY}\n\nCloses #1\n`,
+    closes: 1,
+  });
+  forge.commentPullRequest(pr, `pc ${NASTY}`);
+  forge.mergePullRequest(pr, { headCommit: "0".repeat(40), body: `mb ${NASTY}` });
+}
+
+/** 受け取った引数と標準入力を 1 行ずつ残し、決まった答えを返す偽のコマンド */
+function recorder(name: string, answer: string): { command: string; log: string } {
+  const command = join(root, `${name}.mjs`);
+  const log = join(root, `${name}.jsonl`);
+  writeFileSync(
+    command,
+    `import { appendFileSync, readFileSync } from "node:fs";
+let input = "";
+try { input = readFileSync(0, "utf8"); } catch {}
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ args: process.argv.slice(2), input }) + "\\n");
+process.stdout.write(${JSON.stringify(answer)});
+`,
+  );
+  return { command, log };
+}
+
+function assertClean(log: string, writes: number): string {
+  const sent = readFileSync(log, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { args: string[]; input: string })
+    .flatMap((call) => [...call.args, call.input])
+    .filter((text) => text.includes("a.ts:3"));
+  const all = sent.join("\n");
+  assert.ok(sent.length >= writes, all);
+  assert.ok(!all.includes(SECRET), all);
+  assert.ok(!all.includes("@octocat"), all);
+  assert.doesNotMatch(all, /fixes #12/);
+  assert.ok(!all.includes("<!--"), all);
+  assert.ok(!shown(all).includes(root), all);
+  assert.match(all, /(?:^|\\n)Closes #1(?:$|\\n)/m);
+  return all;
+}
+
+test("GitHub に書く題名・本文・コメント・マージのメッセージは、すべて伏せる処理を通る（#440）", () => {
+  const { command, log } = recorder("gh", "https://github.com/example/repo/pull/1\n");
+  const forge = openForge({
+    kind: "github",
+    cwd: repo,
+    env: { ...process.env, ...env, OKLOOM_GH: command },
+  });
+  callWrites(forge, "https://github.com/example/repo/pull/1");
+  assertClean(log, 7);
+});
+
+test("GitLab に書く題名・本文・コメント・マージのメッセージは、すべて伏せる処理を通る（#440）", () => {
+  const url = "https://gitlab.example.test/group/app/-/merge_requests/1";
+  const { command, log } = recorder("glab", JSON.stringify({ web_url: url, title: "t", iid: 1 }));
+  const forge = openForge({
+    kind: "gitlab",
+    cwd: repo,
+    repo: "group/app",
+    env: { ...process.env, ...env, OKLOOM_GLAB: command },
+  });
+  callWrites(forge, url);
+  assertClean(log, 5);
+});
+
+test("手元の置き場所に書くコメントも、伏せる処理を通る（#440）", () => {
+  const forge = openForge({ kind: "local", repoRoot: repo, projectDir: ".", issueLabels: [] });
+  forge.comment(1, `@octocat ${token("ghp_")} ${join(repo, "src", "a.ts")}`);
+  const report = join(repo, ".okloom", "outbox", "1.md");
+  assert.ok(existsSync(report));
+  const text = readFileSync(report, "utf8");
+  assert.ok(!text.includes("@octocat") && !text.includes(token("ghp_")), text);
+  assert.match(text, /src\/a\.ts|src\\a\.ts/);
+});
+
+test("口の操作のうち、文を書くものはこの 5 つ（足したら、伏せる処理に通すかを決める）", () => {
+  assert.deepEqual(
+    Object.entries(FORGE_OPERATIONS)
+      .filter(([, kind]) => kind === "write")
+      .map(([name]) => name),
+    ["comment", "createIssue", "createPullRequest", "commentPullRequest", "mergePullRequest"],
+  );
+});
+
+test("リポジトリの中のファイルは相対パス・行番号のまま読め、家と知らない利用者の場所は出ない", () => {
+  const cases: [string, string][] = [
+    [join(repo, "src", "a.ts"), join("src", "a.ts")],
+    [`${join(repo, "src", "a.ts")}:12:3`, `${join("src", "a.ts")}:12:3`],
+    [repo, "."],
+    [join(root, "home", "repos", "app-1", "worktrees", "r1", "src", "a.ts"), join("src", "a.ts")],
+    [join(homedir(), "x", "y.txt"), `~/${join("x", "y.txt")}`],
+    [`${join(homedir(), "x")}の中`, "~/xの中"],
+    [JSON.stringify(join(homedir(), "x")), '"~/x"'],
+    ["C:\\Users\\Some One\\work\\a.ts:3", `${HIDDEN_PATH}/a.ts:3`],
+    ["file:///C:/Users/someone/work/a.ts", `${HIDDEN_PATH}/a.ts`],
+    ["/c/Users/someone/a.ts", `${HIDDEN_PATH}/a.ts`],
+    ["/mnt/c/Users/someone/a.ts", `${HIDDEN_PATH}/a.ts`],
+    ["at /home/someone/work/a.ts:3:1", `at ${HIDDEN_PATH}/a.ts:3:1`],
+    ["cwd:/Users/someone", `cwd:${HIDDEN_PATH}`],
+    ["PATH=/usr/bin:/home/someone/bin", `PATH=/usr/bin:${HIDDEN_PATH}/bin`],
+    ["-I/home/someone/include", `-I${HIDDEN_PATH}/include`],
+    ['{"e":"x\\nC:\\\\Users\\\\someone\\\\a.ts"}', `{"e":"x\\n${HIDDEN_PATH}/a.ts"}`],
+    ["\\/home\\/someone\\/a.ts", `${HIDDEN_PATH}/a.ts`],
+    ["/Volumes/Disk/work/a.ts", `${HIDDEN_PATH}/a.ts`],
+    ["/private/var/folders/ab/cd/T/a.ts", `${HIDDEN_PATH}/a.ts`],
+  ];
+  for (const [input, expected] of cases) {
+    assert.equal(shown(markdown(input)), expected, input);
+  }
+});
+
+test("相対パス・コミットの ID・コマンドの結果・URL・経路・どの機械にもある場所は、そのまま残す", () => {
+  for (const text of [
+    "packages/cli/src/run.ts:120",
+    "./home/user/a.ts ../Users/x",
+    "9f64dfa1c0b2d3e4f5061728394a5b6c7d8e9f00",
+    "✖ 1 failed, 12 passed (3.2s)",
+    "https://github.com/example/repo/blob/main/src/a.ts#L3",
+    "https://example.com/home/user/page",
+    "GET /home/42 200",
+    "/users/42 /api/v1/items",
+    "/usr/bin/env node /etc/hosts /tmp/x",
+    "C:\\Windows\\System32\\cmd.exe",
+    "C:\\Program Files\\nodejs\\node.exe",
+    "tokens: 1234, token: string, password: undefined",
+    "a@example.com foo@1.2.3",
+    "x < y && a & b; R&D",
+    "fix the bug in #title",
+    "Okloom-Verified-By: gate, evaluator",
+    "Co-Authored-By: Someone <someone@example.com>",
+  ]) {
+    assert.equal(markdown(text), text);
+  }
+});
+
+test("メンション・閉じる語・HTML のコメント・文字の参照・クイックアクションは、文字として表示されるだけになる", () => {
+  for (const text of [
+    "@octocat",
+    "さん@octocat",
+    "\\@octocat _@octocat_ **@org/team** @/ent:team",
+    "&#64;octocat &commat;octocat &#x40;octocat",
+    "Closes #12",
+    "FIXES: #12",
+    "fixed\n#12",
+    "resolves example/repo#12",
+    "resolve GH-12",
+    "close https://github.com/example/repo/issues/12",
+    "fixes [#12](https://example.com)",
+    "**fixes** #12",
+    "Closing issues #1, #2 and #3",
+    "Implements group/sub/app#4",
+    "Resolves PROJ-123",
+    "<!-- hidden -->",
+    "/close",
+    "text\n/label ~bug",
+  ]) {
+    const out = markdown(text);
+    assert.notEqual(out, text, text);
+    assert.equal(shown(out), text);
+    assert.doesNotMatch(out, /(?<![A-Za-z0-9])@[A-Za-z0-9_/]/);
+    assert.doesNotMatch(
+      out,
+      /\b(clos|fix|resolv|implement)\w*[\s:*[]+(issues? )?(\S*#\d|GH-|https|PROJ)/i,
+    );
+    assert.doesNotMatch(out, /<!--|^\/[a-z]|&(#|[a-z]+;)/m);
+    assert.equal(markdown(out), out, "もう一度通しても変わらない");
+  }
+});
+
+test("コードの中のパッケージの名前は写して使え、囲みを抜け出した文は直す", () => {
+  const keep = [
+    "`npm install @scope/pkg` を使う",
+    "```sh\nnpx @scope/pkg\n```",
+    "説明\n~~~\n@decorator\n~~~\n続き",
+    "````text\n```\n@x\n```\n````",
+  ];
+  for (const text of keep) assert.equal(markdown(text), text);
+  const changed = [
+    "```\ncode\n```\n@octocat",
+    "`a\n`@octocat`",
+    "| `a | b` @octocat `c` |",
+    "\\`@octocat`",
+    '<a title="`">@octocat`</a>',
+    "> ```\n> x\n@octocat",
+    "<pre>\n```\n</pre>\n@octocat\n```",
+    "- ```\n  x\n@octocat",
+    "```a`b\n@octocat\n```",
+    "``@octocat`",
+  ];
+  for (const text of changed) assert.ok(!markdown(text).includes("@octocat"), text);
+  // 閉じる語と Okloom の印の形は、コードの中でも直す
+  assert.ok(!markdown("```\nfixes #12\n<!-- okloom:poc-data {} -->\n```").match(/fixes #|<!--/));
+  assert.ok(markdown("```\n<!-- ここに書く -->\n```").includes("<!-- ここに書く -->"));
+});
+
+test("Okloom の隠し印と、渡した番号の Closes の行だけが、そのまま効く", () => {
+  const mark = hiddenMark("okloom:test-mark fields=a,b");
+  const body = `${mark}\nCloses #7\nCloses #8\n<!-- okloom:test-mark fields=c -->`;
+  const out = markdown(body, 7);
+  assert.ok(out.startsWith(`${mark}\nCloses #7\n`), out);
+  assert.doesNotMatch(out, /Closes #8|fields=c -->$(?<=<!-- okloom:test-mark fields=c -->)/);
+  assert.doesNotMatch(markdown("Closes #7"), /Closes #7/);
+  // 元の文にある私用の文字で、残すものと取り違えない
+  assert.ok(!markdown(`${mark}\n\ue0000\ue001`).endsWith(mark));
+});
+
+test("埋めた JSON は、中の秘密とパスだけが伏せられ、形は崩れない", () => {
+  const prefix = "<!-- okloom:test-data ";
+  const data = { a: `x "${SECRET}" @octocat fixes #1 -->`, list: [join(repo, "b.ts")], n: 1 };
+  const out = markdown(`text\n${dataMark(prefix, data)}`);
+  assert.deepEqual(readDataMark(out, prefix, "last"), {
+    a: 'x "[REDACTED:APP_TOKEN]" @octocat fixes #1 -->',
+    list: ["b.ts"],
+    n: 1,
+  });
+  assert.doesNotMatch(out, /@octocat|fixes #1/);
+});
+
+test("上限を超える本文は切り、隠し印は残す。終わりのない秘密鍵の後でも残る", () => {
+  const mark = hiddenMark("okloom:test-tail");
+  const long = markdown(`${"あ\n".repeat(60_000)}${mark}`);
+  assert.ok(long.length < 65_536 && long.endsWith(mark));
+  const key = `-----BEGIN ${"PRIVATE"} KEY-----\nabc\n${mark}`;
+  const out = markdown(key);
+  assert.ok(!out.includes("abc") && out.endsWith(mark), out);
+});
+
+test("Okloom が作った Issue を読むときは、入れた空白を除き、印の形は直したままにする", () => {
+  const { command } = recorder(
+    "gh-read",
+    JSON.stringify([
+      {
+        number: 1,
+        title: markdown("@a/b"),
+        body: markdown("@a/b <!-- okloom:x -->"),
+        url: "u",
+        labels: [],
+      },
+    ]),
+  );
+  const forge = openForge({
+    kind: "github",
+    cwd: repo,
+    env: { ...process.env, OKLOOM_GH: command },
+  });
+  const [issue] = forge.listOpenIssues(["okloom"]);
+  assert.equal(issue?.title, "@a/b");
+  assert.equal(issue?.body, "@a/b <\u200b!-- okloom:x -->");
+});

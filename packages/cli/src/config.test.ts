@@ -12,7 +12,6 @@ import {
   configPathInRepo,
   DEFAULT_SECRET_ALLOW,
   DEFAULT_SECRET_PATHS,
-  EVIDENCE_PATTERN,
   e2eTestsJudged,
   expandBraces,
   investigationCommandProblem,
@@ -23,12 +22,13 @@ import {
   isProtectedPath,
   isSecretSafeCommand,
   isTestPath,
-  matchEvidencePath,
   matchInvestigationFile,
   matchSecretPath,
+  matchSecurityRecords,
   parseConfig,
   projectCommandEnv,
   readConfigAtRef,
+  SECURITY_RECORDS_PATTERN,
   secretPathCandidates,
   validateConfig,
 } from "./config.ts";
@@ -1353,38 +1353,48 @@ test("matchInvestigationFile：調査キットのファイルの情報源を名�
   assert.equal(matchInvestigationFile({ investigation: null }, absolute, project), null);
 });
 
-test("matchEvidencePath：セキュリティ事案の証拠の写しとその下に当たる（M6 #219）", () => {
-  const root = mkdtempSync(join(tmpdir(), "okloom-evidence-path-"));
+test("matchSecurityRecords：セキュリティ事案の記録のすべてに当たり、自分の実行の置き場所だけは当てない（M6 #219・#440）", () => {
+  const root = mkdtempSync(join(tmpdir(), "okloom-security-path-"));
   const common = join(root, "repo", ".git");
-  const evidence = join(common, "okloom", "security", "GHSA-2222-3333-4444", "evidence");
-  const copy = join(evidence, "c-1", "app.txt");
-  assert.equal(matchEvidencePath(copy, common, "file"), EVIDENCE_PATTERN);
-  assert.equal(matchEvidencePath(copy.toUpperCase(), common, "file"), EVIDENCE_PATTERN);
-  assert.ok(matchEvidencePath(join(evidence, "x", "..", "c-1", "manifest.json"), common, "file"));
-  assert.ok(matchEvidencePath(join(evidence, "*", "*.txt"), common, "file"));
-  assert.ok(matchEvidencePath(evidence, common, "file"));
-  assert.ok(matchEvidencePath(evidence, common, "tree"));
-  // Grep のディレクトリが security とその GHSA ID なら、下の写しを読みうるので当てる
-  assert.ok(matchEvidencePath(join(common, "okloom", "security"), common, "tree"));
-  assert.ok(
-    matchEvidencePath(join(common, "okloom", "security", "GHSA-2222-3333-4444"), common, "tree"),
-  );
-  // 手順の下書きと実行記録・ほかの場所は当てない
-  assert.equal(
-    matchEvidencePath(
-      join(common, "okloom", "security", "GHSA-2222-3333-4444", "r-1", "plan.md"),
-      common,
-      "file",
-    ),
-    null,
-  );
-  assert.equal(matchEvidencePath(join(common, "okloom", "security"), common, "file"), null);
-  assert.equal(
-    matchEvidencePath(join(common, "okloom", "runs", "r-1", "run.json"), common, "file"),
-    null,
-  );
-  assert.equal(matchEvidencePath(join(common, "okloom"), common, "tree"), null);
-  assert.equal(matchEvidencePath(join(root, "evidence", "app.txt"), common, "file"), null);
+  const id = "GHSA-2222-3333-4444";
+  const security = join(common, "okloom", "security");
+  const evidence = join(security, id, "evidence");
+  const hits: [string, "file" | "tree"][] = [
+    [join(evidence, "c-1", "app.txt"), "file"],
+    [join(evidence, "c-1", "app.txt").toUpperCase(), "file"],
+    [join(evidence, "x", "..", "c-1", "manifest.json"), "file"],
+    [join(evidence, "*", "*.txt"), "file"],
+    [join(security, id, "r-1", "plan.md"), "file"],
+    [join(security, id, "r-1", "advisory.json"), "file"],
+    [join(security, id), "tree"],
+    [security, "tree"],
+    [security, "file"],
+    [join(common, "okloom", "*", id, "r-1", "plan.md"), "file"],
+    [join(common, "okloom"), "tree"],
+    [join(common, "okloom"), "file"],
+    [common, "tree"],
+  ];
+  for (const [path, scope] of hits) {
+    assert.equal(matchSecurityRecords(path, common, scope), SECURITY_RECORDS_PATTERN, path);
+  }
+  const misses: [string, "file" | "tree"][] = [
+    [join(common, "okloom", "runs", "r-1", "run.json"), "file"],
+    [join(common, "okloom", "runs", "r-1"), "tree"],
+    [join(common, "HEAD"), "file"],
+    [join(root, "repo"), "tree"],
+    [join(root, "okloom", "security", "app.txt"), "file"],
+  ];
+  for (const [path, scope] of misses) {
+    assert.equal(matchSecurityRecords(path, common, scope), null, path);
+  }
+  const own = { securityId: id, runId: "r-1" };
+  const allowed = (path: string): boolean =>
+    matchSecurityRecords(path, common, "file", own) === null;
+  assert.ok(allowed(join(security, id, "r-1", "task.md")));
+  assert.ok(!allowed(join(security, id, "r-1", "advisory.json")));
+  assert.ok(!allowed(join(security, id, "r-2", "task.md")));
+  assert.ok(!allowed(join(security, id, "r-*", "task.md")));
+  assert.ok(!allowed(join(security, id, "r-1", "..", "evidence", "c-1", "app.txt")));
 });
 
 test("スマホの E2E の OS ごとのコマンド（e2e.platforms）を読む。あれば e2e.commands は書かなくてよい（M7 #235）", () => {

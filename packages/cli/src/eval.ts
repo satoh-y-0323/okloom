@@ -72,6 +72,7 @@ import { writeProcessMark } from "./liveness.ts";
 import { type LoginRefresh, type LoginRefreshRecord, refreshLogin } from "./login-refresh.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { overlayPack } from "./pack.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import {
   applyRemovals,
   candidateProblems,
@@ -1544,7 +1545,7 @@ async function runCase(
   const { repoRoot, projectDir, output } = context;
   const runId = newRunId();
   const runDir = join(context.runsDir, runId);
-  mkdirSync(runDir, { recursive: true });
+  mkdirPrivate(runDir);
   output.stdout(
     `事例 ${evalCase.id}（${round} 回目${effortChoice === "selector" ? "" : `、effort ${effortChoice}`}）を始めます（実行 ID ${runId}）\n`,
   );
@@ -1583,7 +1584,7 @@ async function runCase(
   const worktree = join(context.stateDir, "worktrees", runId);
   const branch = `okloom/eval-${evalCase.id}-${runId}`;
   try {
-    mkdirSync(join(context.stateDir, "worktrees"), { recursive: true });
+    mkdirPrivate(join(context.stateDir, "worktrees"));
     git(["worktree", "add", "--quiet", "-b", branch, worktree, evalCase.base], repoRoot);
     guardWorktree(worktree);
   } catch (error) {
@@ -1933,7 +1934,7 @@ async function execute(
   const evalId = newRunId();
   const evalDir = join(evalsDirOf(repoRoot), evalId);
   const runsDir = evalRunsDirOf(repoRoot, evalId);
-  mkdirSync(runsDir, { recursive: true });
+  mkdirPrivate(runsDir);
   const started = new Date();
   writeProcessMark(evalDir, started);
   const harness = describeRunningHarness(env);

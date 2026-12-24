@@ -13,10 +13,12 @@
  * `okloom retry --force`（取り込みの印）か `okloom clean --merge-lock`（マージの順番の印）で消す。
  * 公開のリポジトリでは参照は誰でも読めるので、持ち主にはホスト名などの手元の情報を書かない
  */
+
 import { spawnSync } from "node:child_process";
-import { closeSync, mkdirSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type Clock, systemClock } from "./clock.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 
 const REMOTE = "origin";
 /** origin の参照の名前空間 */
@@ -245,7 +247,7 @@ export function localLocks(repoRoot: string): LockStore {
     },
     tryTake(name, owner) {
       const path = pathOf(name);
-      mkdirSync(dirname(path), { recursive: true });
+      mkdirPrivate(dirname(path));
       const content = JSON.stringify(owner);
       try {
         const fd = openSync(path, "wx");

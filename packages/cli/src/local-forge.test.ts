@@ -12,6 +12,7 @@ import {
   parseInboxContent,
   parseInboxFileName,
 } from "./local-forge.ts";
+import { passedText } from "./testing/passed-text.ts";
 import { judgeIssue } from "./trust.ts";
 
 const workDir = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-local-forge-")));
@@ -47,12 +48,12 @@ test("inbox のファイル名から番号を読む", () => {
 
 test("inbox のファイルの中身から題名と本文を読む", () => {
   assert.deepEqual(parseInboxContent("\uFEFF\r\n# 題名\r\n\r\n## ゴール\r\nなにか\r\n", "x"), {
-    title: "題名",
-    body: "## ゴール\nなにか",
+    title: passedText("題名"),
+    body: passedText("## ゴール\nなにか"),
   });
   assert.deepEqual(parseInboxContent("## ゴール\nなにか\n", "既定"), {
-    title: "既定",
-    body: "## ゴール\nなにか",
+    title: passedText("既定"),
+    body: passedText("## ゴール\nなにか"),
   });
 });
 
@@ -88,8 +89,8 @@ test("人に回した印は、inbox のファイルを書き換えると外れ�
 test("コメントは報告のファイルに追記し、Okloom のコメントとして読み返せる", () => {
   const repo = repoWithCommit("comments");
   const forge = new LocalForge({ repoRoot: repo, projectDir: ".", issueLabels: [] });
-  forge.comment(4, "1 つめ");
-  forge.comment(4, "2 つめ");
+  forge.comment(4, passedText("1 つめ"));
+  forge.comment(4, passedText("2 つめ"));
   const report = readFileSync(forge.reportFileOf(4), "utf8");
   assert.match(report, /^# Issue #4 の報告/);
   assert.ok(report.indexOf("1 つめ") < report.indexOf("2 つめ"));
@@ -111,7 +112,12 @@ test("手元の PR は、ブランチが残れば開いている・ベースに�
   git(["add", "-A"], repo);
   git(["commit", "--quiet", "-m", "b"], repo);
   git(["checkout", "--quiet", "main"], repo);
-  const url = forge.createPullRequest({ base: "main", head: branch, title: "t", body: "本文" });
+  const url = forge.createPullRequest({
+    base: "main",
+    head: branch,
+    title: passedText("t"),
+    body: passedText("本文"),
+  });
   assert.ok(isLocalPullRequestUrl(url));
   assert.match(readFileSync(forge.reportFileOf(5), "utf8"), /git merge okloom\/issue-5-run/);
   assert.deepEqual(forge.listOpenPullRequestHeads(), [branch]);
@@ -127,8 +133,14 @@ test("手元の PR は、ブランチが残れば開いている・ベースに�
   // 取り込んだ時刻は、初めて読んだときのものを残す
   assert.equal(forge.pullRequestTimeline(url).mergedAt, timeline.mergedAt);
   assert.deepEqual(forge.listOpenPullRequestHeads(), []);
-  assert.throws(() => forge.mergePullRequest(url, { headCommit: "x", body: "" }), ForgeError);
-  assert.throws(() => forge.createIssue({ title: "t", body: "b" }), ForgeError);
+  assert.throws(
+    () => forge.mergePullRequest(url, { headCommit: "x", body: passedText("") }),
+    ForgeError,
+  );
+  assert.throws(
+    () => forge.createIssue({ title: passedText("t"), body: passedText("b") }),
+    ForgeError,
+  );
 
   // 取り込まずにブランチを消せば閉じた
   git(["checkout", "--quiet", "-b", "okloom/issue-6-run"], repo);
@@ -139,8 +151,8 @@ test("手元の PR は、ブランチが残れば開いている・ベースに�
   const closed = forge.createPullRequest({
     base: "main",
     head: "okloom/issue-6-run",
-    title: "t",
-    body: "本文",
+    title: passedText("t"),
+    body: passedText("本文"),
   });
   git(["branch", "--quiet", "-D", "okloom/issue-6-run"], repo);
   assert.equal(forge.viewPullRequest(closed).state, "CLOSED");

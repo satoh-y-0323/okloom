@@ -3651,20 +3651,22 @@ export function matchInvestigationFile(
   return null;
 }
 
-/** セキュリティ事案の証拠の写しに当たったときに返す説明（hook の記録の `secrets` の pattern） */
-export const EVIDENCE_PATTERN = "okloom/security/*/evidence";
+/** セキュリティ事案の記録に当たったときに返す説明（hook の記録の `secrets` の pattern） */
+export const SECURITY_RECORDS_PATTERN = "okloom/security";
 
 /**
- * パス（絶対パス）が、セキュリティ事案の証拠の写し（`<git の共通ディレクトリ>/okloom/security/<GHSA ID>/evidence/`。
- * docs/decisions.md「M6 #219」）か、その下に当たるか。写しは攻撃の痕跡を伏せずに残すので、作業役・評価役・下書きの
- * claude には読ませない。scope が tree（Grep のディレクトリ）なら、`okloom/security` と `okloom/security/<GHSA ID>`
- * そのものも当てる（その下の写しを読みうるため）。大文字小文字・区切り・`..` の違いは問わず、共通ディレクトリは実体の
- * 形でも照らす。当たれば EVIDENCE_PATTERN、当たらなければ null
+ * パス（絶対パス）が、セキュリティ事案の記録（`<git の共通ディレクトリ>/okloom/security/`。手順の下書き・修正の記録・証拠の
+ * 写し。docs/decisions.md「M6 #219」「#440」）か、その下に当たるか。公開していない事案の中身なので、作業役・評価役・下書きの
+ * claude には読ませない。own（修正と下書きの実行）を渡せば、その実行の置き場所の中だけは当てない（アドバイザリーの写しは当てる）。
+ * `okloom` のディレクトリそのものと、scope が tree（Grep のディレクトリ）なら共通ディレクトリそのものも当てる（その下の記録を
+ * 読みうるため）。大文字小文字・区切り・`..` の違いは問わず、共通ディレクトリは実体の形でも照らす。当たれば
+ * SECURITY_RECORDS_PATTERN、当たらなければ null
  */
-export function matchEvidencePath(
+export function matchSecurityRecords(
   path: string,
   commonDir: string,
   scope: "file" | "tree",
+  own: { readonly securityId: string; readonly runId: string } | null = null,
 ): string | null {
   const real = (p: string): string => {
     try {
@@ -3678,11 +3680,21 @@ export function matchEvidencePath(
     const prefix = [...secretSegments(base), "okloom", "security"];
     const n = prefix.length;
     for (const target of targets) {
-      if (target.length < n) continue;
-      if (!prefix.every((part, k) => secretSegmentMatches(target[k] as string, part))) continue;
-      if (target.length >= n + 2 && secretSegmentMatches(target[n + 1] as string, "evidence"))
-        return EVIDENCE_PATTERN;
-      if (scope === "tree" && target.length < n + 2) return EVIDENCE_PATTERN;
+      if (target.length < (scope === "tree" ? n - 2 : n - 1)) continue;
+      const inside = prefix
+        .slice(0, target.length)
+        .every(
+          (part, k) =>
+            secretSegmentMatches(target[k] as string, part) ||
+            (k === n - 1 && /^[*?]+$/.test(target[k] as string)),
+        );
+      if (!inside) continue;
+      const isOwn =
+        own !== null &&
+        target[n] === own.securityId.toLowerCase() &&
+        target[n + 1] === own.runId.toLowerCase() &&
+        target[n + 2] !== "advisory.json";
+      if (!isOwn) return SECURITY_RECORDS_PATTERN;
     }
   }
   return null;

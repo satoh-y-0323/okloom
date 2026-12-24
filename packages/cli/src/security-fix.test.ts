@@ -19,6 +19,7 @@ import {
   sealedEnv,
   taskFileProblem,
 } from "./security-fix.ts";
+import { passedText } from "./testing/passed-text.ts";
 
 const workDir = mkdtempSync(join(tmpdir(), "okloom-security-fix-"));
 after(() => rmSync(workDir, { recursive: true, force: true }));
@@ -217,7 +218,7 @@ test("gh：読むだけの GitHub は、許したときだけ --repo のある g
   assert.ok(isReadOnlyGhCall(["api", "repos/example/repo-ghsa-2222-3333-4444"]));
   // 起動できないコマンドにして、止められたか（起動しようとしたか）を見分ける
   const env = { ...process.env, OKLOOM_GH: join(workDir, "no-such-gh") };
-  const pr = { base: "main", head: "b", title: "t", body: "b" };
+  const pr = { base: "main", head: "b", title: passedText("t"), body: passedText("b") };
   const blocked = /書き換えうる gh pr create を止めました/;
   assert.throws(
     () => new GitHub({ cwd: workDir, env, readOnly: true }).createPullRequest(pr),
@@ -241,5 +242,8 @@ test("gh：読むだけの GitHub は、許したときだけ --repo のある g
     allowPullRequestCreate: true,
   });
   assert.throws(() => forkGh.createPullRequest(pr), /起動できません/);
-  assert.throws(() => forkGh.comment(1, "x"), /書き換えうる gh issue comment を止めました/);
+  assert.throws(
+    () => forkGh.comment(1, passedText("x")),
+    /書き換えうる gh issue comment を止めました/,
+  );
 });

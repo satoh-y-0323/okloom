@@ -791,7 +791,7 @@ okloom run
 ```
 
 - Always use a read-only token. Okloom cannot check what a token is allowed to do. If you put a token that can publish here, the worker's commands can publish packages and this protection does not work
-- The names that work are `NPM_TOKEN`, `NODE_AUTH_TOKEN`, `NPM_CONFIG_TOKEN`, `npm_config_//<registry>`, `YARN_NPM_AUTH_TOKEN`, `YARN_NPM_AUTH_IDENT`, `CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_<name>_TOKEN`, `POETRY_HTTP_BASIC_<name>_…` and `HEX_API_KEY`. It does not work for `GITHUB_TOKEN`, hosting tokens and so on
+- The names that work are `NPM_TOKEN`, `NODE_AUTH_TOKEN`, `NPM_CONFIG_TOKEN`, `npm_config_//<registry>`, `YARN_NPM_AUTH_TOKEN`, `YARN_NPM_AUTH_IDENT`, `CARGO_REGISTRY_TOKEN`, `CARGO_REGISTRIES_<name>_TOKEN`, `POETRY_HTTP_BASIC_<name>_…`, `HEX_API_KEY` and `CI_JOB_TOKEN` (GitLab CI). It does not work for `GITHUB_TOKEN`, hosting tokens and so on
 - The names used are shown when `okloom run` starts and kept in `readTokens` in `run.json`. The values are not kept, and are masked in command output and claude's responses
 - If setup fails and you have not set the alias, Okloom shows the names it withheld and how to set them
 - Settings used only for reading (`UV_INDEX_…`, `BUNDLE_…`, `COMPOSER_AUTH`, `NuGetPackageSourceCredentials_…`) are passed as they are. Use read-only tokens for these too
@@ -860,6 +860,12 @@ The body of a PR Okloom opens shows what was verified (the result of ①, ② an
 - `Okloom-Verified-By`: the verification that passed (`tests`, `e2e`, `evaluator`), or `none`
 - `Okloom-Modes`: the mode of each stage and hook
 
+Every title, body and comment Okloom writes to Issues and PRs goes through the same processing:
+
+- Secret values become `[REDACTED]` or `[REDACTED:<environment variable name>]`
+- Files in the repository are written as relative paths. Your home directory becomes `~`, and other local places become `<手元のパス>/<file name>` ("local path")
+- Mentions, words that close Issues and HTML comments in claude's responses and commit titles are only shown as text. They contain an invisible space, so retype them if you want to use them (commands inside code can be copied as they are)
+
 ### 5.2 Run records
 
 The record of one run is under `okloom/runs/<run ID>/` in the git common directory.
@@ -872,6 +878,8 @@ The record of one run is under `okloom/runs/<run ID>/` in the git common directo
 | Hook records | Operations the hooks stopped |
 
 Worktrees are created under `~/.okloom` (change it with the environment variable `OKLOOM_HOME`).
+
+On Linux and macOS, only the user who runs Okloom can read the run records and the worktrees. Do not share one clone between several OS users; give each user their own clone (3.9).
 
 ### 5.3 Metrics
 
@@ -1173,7 +1181,7 @@ Put `stacks.json` at the root of the pack repository to provide the organization
 - An Issue is an entry point for prompt injection. Okloom picks up only Issues whose author and every editor have write access, and gives the title and body to the agents as data, not instructions. Comments and PR reviews are not read (except answers to Okloom's questions on incident Issues)
 - Labels are not a permission check: people with the triage role can add labels
 - The worker runs in a sandbox only when `modes.sandbox` is enforce in the settings (3.13; the default is off, and it does not work on native Windows). Even in the sandbox, the worker's commands can read claude's login. Hooks and the verification gate stop dangerous operations and changes to protected paths, but they cannot catch everything. Run `okloom run` on a machine and account with no production secrets and with access limited to the repository
-- Operations that touch production (deploying to clouds, clusters and hosting services, configuration management, publishing images, packages and desktop app distributables, and mobile store submissions; see 3.15) are stopped by the worker's hook and the verification gate, and command discovery never suggests them. Cloud, store, publishing, hosting and cluster credentials and GitHub tokens (`GH_TOKEN`, `GITHUB_TOKEN`) are removed from the environment given to the worker, the evaluator and the verification gate. Package registry tokens are passed only when you provide a read-only one under an alias (3.15). Because of this, setup fails in projects whose `.npmrc` uses `GITHUB_TOKEN` to install private dependencies from GitHub Packages. You can add commands to stop with `production.deny` in the config. Deploying to staging (3.8) uses credentials that only have access to staging, kept under aliases and given only to that stage's commands
+- Operations that touch production (deploying to clouds, clusters and hosting services, configuration management, publishing images, packages and desktop app distributables, and mobile store submissions; see 3.15) are stopped by the worker's hook and the verification gate, and command discovery never suggests them. Cloud, store, publishing, hosting and cluster credentials and GitHub and GitLab tokens (`GH_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN` and so on) are removed from the environment given to the worker, the evaluator and the verification gate. Package registry tokens are passed only when you provide a read-only one under an alias (3.15). Because of this, setup fails in projects whose `.npmrc` uses `GITHUB_TOKEN` to install private dependencies from GitHub Packages. You can add commands to stop with `production.deny` in the config. Deploying to staging (3.8) uses credentials that only have access to staging, kept under aliases and given only to that stage's commands
 - The worker can use the MCP servers in the project's `.mcp.json` and the ones you added to your own Claude Code (including those from plugins). Only the server tools you allow with `permissions.allow` in your Claude Code settings run (for example, `mcp__<server name>`). The worker also reads your user settings, so do not allow tools you do not want the worker to use. claude.ai connectors are not loaded for the worker or for any other `claude -p` launch, such as the evaluator. The evaluator and the other launches do not use MCP servers. When the sandbox is enforce, list the hosts of servers that connect outside in `sandbox.allow` (3.13)
 - Security incidents (leaks, unauthorized access, exploited vulnerabilities) are never handled in public Issues. Take reports through GitHub's private vulnerability reporting, and use `okloom security <GHSA ID>` to draft a response plan locally
 
