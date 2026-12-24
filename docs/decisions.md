@@ -2960,6 +2960,12 @@ macOS で測ったこと（mac mini、srt 0.0.83。家に書こうとしてす�
 | そのまま渡すもの | `UV_INDEX_*`・`BUNDLE_*`・`COMPOSER_AUTH`・`NuGetPackageSourceCredentials_*` | 読むための設定で、除くと依存が入らない |
 | 除けないもの | docker のログイン、`~/.npmrc`・`~/.cargo`・`~/.m2`・`~/.nuget`・`~/.pypirc`・`~/.gem`・`~/.netrc` | `DOCKER_CONFIG` を動かすと、使うコンテキストとプラグインの場所も変わる。ほかは依存の取得先の設定も兼ねる。字句の判定（1 層目）で守る |
 
+Okloom 自身のリポジトリ：
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 人に回すファイル | ルートの設定の `approval.escalatePaths` に、`cloud-env.ts`・`production-commands.ts`・`production-tools.ts`・`production-tools.json`・`project-markers.ts`（`packages/cli/src/`）と `packages/cli/packs/common/project-markers.json` を足す（2026-12-24、satoh-y-0323 が選んだ） | 何を止め、何を環境から除き、どの依存の変更を人に回すかを決める守りの部品なので、変えた PR を自動マージせずに必ず人が見る |
+
 一覧の読み方で決めたこと：
 
 - `ansible-playbook --check` は止める。`check_mode: false` のタスクは `--check` でも動く。`--syntax-check` と `--list-*` は通す
