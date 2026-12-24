@@ -29,7 +29,14 @@ export type PlatformMethod = {
   /** E2E のためにアプリに要る変更 */
   readonly appChanges: readonly string[];
   /** 本物のアプリで確かめた内容。確かめていなければ null */
-  readonly verified: string | null;
+  readonly verified: {
+    readonly version: string;
+    readonly os: string;
+    readonly date: string;
+    readonly how: string;
+  } | null;
+  /** 確かめていないこと */
+  readonly notVerified: readonly string[];
 };
 
 export type E2eMethod = {
@@ -51,7 +58,10 @@ export const E2E_METHODS = (
   JSON.parse(readFileSync(E2E_METHODS_FILE, "utf8")) as { readonly methods: readonly E2eMethod[] }
 ).methods;
 
-/** プロジェクトの枠組みに当てはまる動かし方。なければ空（断らずに未確認として扱う） */
+/**
+ * プロジェクトの枠組みに当てはまる動かし方。なければ空（断らずに未確認として扱う）。デスクトップかスマホの印があれば、
+ * 画面の部品に使っているだけの Web の枠組みの動かし方は渡さない（本体を通らない E2E になる）
+ */
 export function e2eMethodsOf(project: Project): readonly E2eMethod[] {
   const names = new Set(
     [
@@ -61,7 +71,10 @@ export function e2eMethodsOf(project: Project): readonly E2eMethod[] {
       ...project.stacks.flatMap((s) => s.frameworks),
     ].map((item) => item.name),
   );
-  return E2E_METHODS.filter((m) => m.match.some((name) => names.has(name)));
+  const app = project.desktop.length > 0 || project.mobile.length > 0;
+  return E2E_METHODS.filter(
+    (m) => !(app && m.kind === "web") && m.match.some((name) => names.has(name)),
+  );
 }
 
 /** Node の `process.platform` に当たる OS。データに置かない OS は null */

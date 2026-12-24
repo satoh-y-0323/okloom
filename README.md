@@ -241,7 +241,7 @@ okloom init --project-layer --run      # CLAUDE.md・verify スキル・.okloom/
 okloom ready
 ```
 
-まだアプリのない新規のリポジトリでは、確定したスタックから `okloom init --scaffold --run` が骨組みを作り、準備完了まで進めた PR にします（[使い方ガイド](docs/guide/ja.md)の 2.8）。
+まだアプリのない新規のリポジトリでは、確定したスタックから `okloom init --scaffold --run` が骨組みを作り、準備完了まで進めた PR にします（[使い方ガイド](docs/guide/ja.md)の 2.8）。E2E のない既存のアプリには、`okloom init --first-e2e` が最初の E2E を作る計画を示し、`--run` で作って PR にします（同じガイドの 2.10）。
 
 立ち上げフェーズの詳しい説明は [docs/architecture.md](docs/architecture.md) の 4 章にあります。
 

@@ -564,7 +564,8 @@ function methodLines(method: E2eMethod, here: E2ePlatform | null): string[] {
     const how = method.platforms[os];
     if (how === undefined) continue;
     out.push(
-      `- ${os}${os === here ? "（この機械）" : ""}：${how.verified === null ? "Okloom は本物のアプリで確かめていない（公式の文書だけ）" : `確かめたこと: ${how.verified}`}`,
+      `- ${os}${os === here ? "（この機械）" : ""}：${how.verified === null ? "Okloom は本物のアプリで確かめていない（公式の文書だけ）" : `確かめたこと（${how.verified.date}、${how.verified.version}、${how.verified.os}）: ${how.verified.how}`}`,
+      ...how.notVerified.map((n) => `  - 確かめていない: ${n}`),
       `  - 道具: ${how.tools.join("・")}`,
       ...how.run.map((r) => `  - 動かし方: ${r}`),
       ...(how.headless === null ? [] : [`  - 画面のない環境: ${how.headless}`]),
