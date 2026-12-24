@@ -5,6 +5,8 @@
 // - OKLOOM_RUN_ID：実行の ID。回数と記録の置き場所に使う
 // - OKLOOM_BASE_COMMIT：ベースのコミット ID。設定はここから読む（作業中のファイルは読まない）
 // - OKLOOM_PROJECT_DIR：リポジトリのルートから見たプロジェクトのディレクトリ（既定は `.`）
+// - OKLOOM_WORKER_DEADLINE：ランナーが作業役ごと止める時刻（エポックからのミリ秒）。Stop hook は、その前に check を切り上げる
+//   （docs/decisions.md「#410」）
 // - OKLOOM_EVAL_ID：評価セットの採点（`okloom eval`）の ID。採点のときだけ渡し、記録を採点の置き場所に書く
 // - OKLOOM_EVALUATOR_RUN_ID：評価役として起動したときの実行の ID（OKLOOM_RUN_ID の代わり）。PreToolUse hook は、
 //   秘密らしいファイルの読み取りだけを判定する（docs/decisions.md「M5 #179」）。Stop hook は動かない

@@ -36,6 +36,7 @@ import type {
 import { commandsHowTo, e2eDirs } from "./command-discovery.ts";
 import {
   DEFAULT_APPROVAL,
+  DEFAULT_COMMAND_TIMEOUT_SECONDS,
   DEFAULT_MAX_FAILURES,
   DEFAULT_PROFILE,
   type IncidentSeverity,
@@ -71,8 +72,8 @@ export const READINESS_FILE = ".okloom/readiness.json";
 /** 同じコマンドを動かす回数の既定値。結果が 1 回でも違えば不安定とする */
 export const DEFAULT_RUNS = 3;
 
-/** 1 つのコマンドの時間の上限の既定値（秒）。検証ゲートと同じ */
-export const DEFAULT_TIMEOUT_SECONDS = 600;
+/** 1 つのコマンドの時間の上限の既定値（秒）。設定の commandTimeoutSeconds の既定値と同じ */
+export const DEFAULT_TIMEOUT_SECONDS = DEFAULT_COMMAND_TIMEOUT_SECONDS;
 
 /** 1 回の実行の結果 */
 export type Attempt = {
@@ -189,6 +190,8 @@ export type DraftConfig = {
    * （decisions.md「M5 #166」）。M5 #166 より前の報告にはない
    */
   readonly profile?: ProcessProfile;
+  /** コマンドを動かした時間の上限（`--timeout`）。既定と違うときだけ書く（decisions.md「#410」） */
+  readonly commandTimeoutSeconds?: number;
   /** 許す接続先。人が設定に書いたものに、observe で足りなかったものを足す（decisions.md「#374」）。なければ書かない */
   readonly sandbox?: { readonly allow: readonly string[] };
   /**
@@ -876,6 +879,8 @@ export function assessProject(
     readonly allow: readonly string[];
     readonly observation: SandboxObservation | null;
   } = { allow: [], observation: null },
+  /** コマンドを動かした時間の上限（秒） */
+  timeoutSeconds: number = DEFAULT_TIMEOUT_SECONDS,
 ): ProjectReport {
   const gaps: Gap[] = [];
   const of = (stage: Stage) => results.filter((r) => r.stage === stage);
@@ -1025,6 +1030,9 @@ export function assessProject(
     maxFailures: DEFAULT_MAX_FAILURES,
     approval: { ...DEFAULT_APPROVAL },
     profile: DEFAULT_PROFILE,
+    ...(timeoutSeconds === DEFAULT_TIMEOUT_SECONDS
+      ? {}
+      : { commandTimeoutSeconds: timeoutSeconds }),
     ...(allow.length === 0 ? {} : { sandbox: { allow } }),
   };
   const validation = validateConfig(JSON.parse(JSON.stringify(config)));
@@ -1276,6 +1284,19 @@ type Result<T> =
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * 1 回の試行で検証のコマンドにかかる時間の目安（ミリ秒）。案に入れたコマンドの、いちばん長かった回を足す。check は、作業役の
+ * 終わりの Stop hook と検証ゲートの 2 回動く。作業役と評価役が自分で動かす分は含まない
+ */
+export function attemptTimeOf(project: ProjectReport): number {
+  const draft = project.config;
+  const longest = (commands: readonly string[]): number =>
+    project.commands
+      .filter((r) => commands.includes(r.command))
+      .reduce((sum, r) => sum + Math.max(0, ...r.attempts.map((a) => a.durationMs)), 0);
+  return longest(draft.setup) + 2 * longest(draft.check.commands) + longest(draft.e2e.commands);
 }
 
 /**

@@ -211,7 +211,7 @@ Languages without a bundled stack pack, such as Rust, Go or C#, reach `okloom ru
 - **Without a CI definition**: write setup, check and E2E yourself, as above. Commands in shell code blocks of the README are shown as hints (you may leave them undecided)
 - **Where the evidence is**: Okloom finds it from the files E2E creates. It looks directly under the project first, and in inner directories only if there is nothing there. In both cases it takes only what is written on every E2E run. Write `evidence` yourself when results go both directly under the project and inside, or when they go inside and you use `--runs 1`. Build output inside the project that is rebuilt on every run can be mixed in. Check `e2e.evidence` in the proposed settings, and if there is something extra, write only the right places in `evidence`. It cannot tell when check runs the same E2E (`cargo test` above) or when the results go inside the build output, so write `evidence`. Make E2E write at least one result file
 - **Commands that cannot run as they are**: commands that use conditions or variables with unknown values are shown with the reason. Set them to `skip` and add a version that runs on your machine
-- **Dropping a candidate**: for duplicates such as the same tests for another OS, copy the candidate as it is into `commands` and set `stage` to `skip`. `--timeout` extends the limit only inside `init`; the verification gate of `okloom run` stops each command at 600 seconds
+- **Dropping a candidate**: for duplicates such as the same tests for another OS, copy the candidate as it is into `commands` and set `stage` to `skip`. For a command that takes more than 600 seconds, add `--timeout <seconds>`. The value goes into `commandTimeoutSeconds` of the draft settings, so `okloom run` uses it too (3.5)
 - **Directories to leave out**: if vendored source shows up as its own project, remove it from `projects` in `.okloom/stack.json`. Running `okloom init` again does not bring it back (recreating the file with `--force` does)
 - **Several parts**: a workspace or a solution (`*.sln`) is treated as one project, and the reason is shown. To split it, add a project for that directory to `projects` in `.okloom/stack.json` and remove it from `workspaces` of the original project
 - Commands that touch production or install machine-wide never run, even if you write them. The worker cannot change `.okloom/stack.json`
@@ -314,6 +314,21 @@ Okloom counts the cost and time per Issue across attempts. When a limit is reach
 ```
 
 The defaults are $5 and 60 minutes. The cost is the sum of the costs claude reports; the time is the wall-clock time from picking up the Issue to opening the PR (including the verification gate). `okloom metrics` shows what was spent (5.3).
+
+Each setup, check and E2E command also has its own time limit. The default is 600 seconds (10 minutes). If a command takes longer, such as a release build or a large E2E suite, set `commandTimeoutSeconds` in seconds (a whole number from 1 to 86400):
+
+```json
+{
+  "commandTimeoutSeconds": 1800,
+  "budget": { "maxCostUsd": 5, "maxMinutes": 240 }
+}
+```
+
+- The same limit applies to setup before the worker, the verification gate, the Stop hook, grading in `okloom eval`, and the re-checks before and after merging. Staging, test quality and recording the current behavior have limits of their own
+- When you go beyond 10 minutes, the limits for one worker run, one evaluator run and the auto-merge grow with it. They are estimates for the case of one long command
+- `budget.maxMinutes` does not grow by itself. Check runs twice per attempt (when the worker finishes and in the verification gate), so raise it as well if needed. `okloom ready` and `okloom run` tell you when it is too short
+- The worker cannot change the limit. A commit that edits the settings fails verification
+- If the check at the end of the worker cannot finish in time, Okloom notes it in the run record and moves on, and the verification gate runs check
 
 ### 3.6 Dependency vulnerabilities
 

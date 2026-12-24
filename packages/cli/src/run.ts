@@ -51,10 +51,15 @@ import { formatRecordedBaseline, formatterCommands } from "./baseline-format.ts"
 import { sandboxedRounds } from "./baseline-rounds.ts";
 import {
   Budget,
+  bashTimeoutEnv,
+  commandTimeoutBudgetNotice,
+  evaluatorTimeoutMs,
   exceededBy,
   formatBudgetSection,
   formatExceededHeadline,
   launchLimits,
+  mergeExtraMs,
+  workerTimeoutMs,
 } from "./budget.ts";
 import { pluginDirsWith, runClaude } from "./claude.ts";
 import { cleanRun } from "./clean.ts";
@@ -64,6 +69,7 @@ import {
   type BaselineChange,
   CONFIG_FILE,
   ConfigError,
+  commandTimeoutText,
   configPathInRepo,
   type DashboardSettings,
   e2eTestsJudged,
@@ -76,10 +82,10 @@ import {
   POC_ENV,
   readResolvedConfigAtRef,
   SCAFFOLD_ENV,
+  WORKER_DEADLINE_ENV,
 } from "./config.ts";
 import { sendRowsAfterRun } from "./dashboard-send.ts";
 import {
-  DEFAULT_EVALUATOR_TIMEOUT_MS,
   EVALUATOR_TRACE_FILE,
   type EvaluationResult,
   evaluate,
@@ -103,7 +109,6 @@ import {
 import {
   type BaselineUpdate,
   createE2eTurn,
-  DEFAULT_COMMAND_TIMEOUT_MS,
   type E2eTestChange,
   type E2eTurn,
   executeCommand,
@@ -193,6 +198,7 @@ import {
   type RunRecord,
   type RunStatus,
   readRunRecords,
+  readStopHookLines,
   runsDirOf,
   type TestQualityAttemptSummary,
   type TraceRecord,
@@ -271,6 +277,7 @@ import {
   type InspectionResult,
   inspectTrace,
   snapshotEvidence,
+  stopHookSummaryOf,
 } from "./trace-inspection.ts";
 import {
   type AnswerRef,
@@ -318,7 +325,6 @@ export const WORKER_ALLOWED_TOOLS: readonly string[] = ["Bash", "WebFetch", "Web
  * 外に出るため（decisions.md「M6 #218」）
  */
 export const SECURITY_DISALLOWED_TOOLS: readonly string[] = ["WebFetch", "WebSearch"];
-export const WORKER_TIMEOUT_MS = 60 * 60 * 1000;
 const REMOTE = "origin";
 /** 実行記録に残す PR の本文 */
 export const PR_BODY_FILE = "pr-body.md";
@@ -1044,9 +1050,9 @@ async function executeRun(
   cwd: string,
   ended: { rows?: RowSource },
 ): Promise<number> {
-  let timing: MergeTiming;
   try {
-    timing = mergeTimingFromEnv(env);
+    // 環境変数の形だけを先に確かめる
+    mergeTimingFromEnv(env);
   } catch (error) {
     throw new RunError(error instanceof Error ? error.message : String(error));
   }
@@ -1078,6 +1084,8 @@ async function executeRun(
   // 版を固定していない組織パックは、止めずに警告する（docs/decisions.md「M7 #237」）
   for (const warning of resolvedConfig.warnings) output.stderr(`okloom run: 警告: ${warning}\n`);
   const packs = packRecordsOf(resolvedConfig.packs);
+  const timeoutNotice = commandTimeoutBudgetNotice(config);
+  if (timeoutNotice !== null) output.stderr(`okloom run: 注意: ${timeoutNotice}\n`);
   // 準備完了かをファイルだけで判定する。準備完了でなくても止めず、警告して run.json に残す（M3 #95）
   const readiness = judgeRunReadiness(repoRoot, projectDir);
   if (!readiness.ready) {
@@ -1190,7 +1198,8 @@ async function executeRun(
         stackNotes,
         forge,
         remote,
-        timing,
+        // コマンドの上限を延ばした設定では、取り込み後とマージ後の検証ゲートの分も待つ（decisions.md「#410」）
+        timing: mergeTimingFromEnv(env, mergeExtraMs(config)),
         stopGuard,
         locks: team.locks,
         by: team.by,
@@ -1702,15 +1711,14 @@ export async function runSetupBeforeWorker(options: {
   readonly runDir: string;
   readonly env: NodeJS.ProcessEnv;
   readonly output: Output;
-  readonly timeoutMs?: number;
+  readonly timeoutMs: number;
   /** setup を包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。省略時は包まない */
   readonly sandbox?: CommandWrapper | null;
   /** 落ちたときに、サンドボックスが止めたものと直し方を添える（sandbox.ts の failureNote） */
   readonly explain?: (logPath: string) => Promise<SandboxFailureNote | null>;
 }): Promise<EnvironmentFailureRecord | null> {
-  const { commands, workDir, runDir, env, output } = options;
+  const { commands, workDir, runDir, env, output, timeoutMs } = options;
   if (commands.length === 0) return null;
-  const timeoutMs = options.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
   mkdirSync(join(runDir, SETUP_LOG_DIR), { recursive: true });
   const encoding = systemFallbackEncoding();
   for (const [index, command] of commands.entries()) {
@@ -1727,7 +1735,7 @@ export async function runSetupBeforeWorker(options: {
     );
     if (exit.exitCode === 0 && !exit.timedOut && exit.spawnError === null) continue;
     const what = exit.timedOut
-      ? `時間の上限（${Math.round(timeoutMs / 1000)} 秒）を超えたので止めました`
+      ? commandTimeoutText(timeoutMs / 1000)
       : exit.spawnError !== null
         ? `起動できませんでした（${exit.spawnError}）`
         : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`;
@@ -1983,6 +1991,8 @@ async function runAttempts(
   const { handOff, returnIssue } = context.outlet;
   const runId = log.record.runId;
   const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
+  /** setup・check・E2E と同じ、設定のコマンド 1 回の上限（decisions.md「#410」） */
+  const commandTimeoutMs = config.commandTimeoutSeconds * 1000;
   const failures: PreviousFailure[] = [];
   const investigation = context.investigation ?? null;
   const security = context.security === true;
@@ -2096,6 +2106,7 @@ async function runAttempts(
       runDir: join(runDir, PERF_BASE_DIR),
       env,
       output,
+      timeoutMs: commandTimeoutMs,
       sandbox: perfBaseWrapper(sandbox, "setup", base),
       explain: (logPath) => sandbox.failureNote(logPath),
     }).then((failure) =>
@@ -2122,6 +2133,7 @@ async function runAttempts(
     runDir,
     env,
     output,
+    timeoutMs: commandTimeoutMs,
     sandbox: baseSetup.wrapper("setup", workDir),
     explain: (logPath) => baseSetup.failureNote(logPath),
   });
@@ -2149,7 +2161,7 @@ async function runAttempts(
           runDir,
           env,
           skippedBy: context.baseCheckSkippedBy ?? null,
-          timeoutMs: DEFAULT_COMMAND_TIMEOUT_MS,
+          timeoutMs: commandTimeoutMs,
           log: output.stdout,
           sandbox,
         });
@@ -2190,9 +2202,10 @@ async function runAttempts(
     const recordName = `worker-${attempt}.json`;
     const traceName = `worker-${attempt}.trace.jsonl`;
     const evidenceBeforeWorker = snapshotEvidence(workDir, config.e2e.evidence);
+    const stopHookBefore = readStopHookLines(runDir).length;
     const headBeforeWorker = git(["rev-parse", "HEAD"], worktree);
     const workerBudget = budget.status();
-    const workerLimits = launchLimits(workerBudget, WORKER_TIMEOUT_MS);
+    const workerLimits = launchLimits(workerBudget, workerTimeoutMs(config));
     // 調査キットの記録は、作業役が書き換えていても元の内容に戻す（decisions.md「M6 #202」）
     if (investigation !== null) writeInvestigationFiles(investigation.dir, investigation.collected);
     // 前の回の会話は続けず（--resume しない）、毎回新しく起動して落ちた理由だけを渡す（decisions.md M1 #25）
@@ -2218,7 +2231,7 @@ async function runAttempts(
         reproductionTests: reproduction ? reproductionTestPaths(config, e2eJudged) : null,
         reproductionKind: security ? "security" : "incident",
         previousFailures: failures,
-        budget: formatBudgetSection(workerBudget, workerLimits),
+        budget: formatBudgetSection(workerBudget, workerLimits, config.commandTimeoutSeconds),
         stackNotes: context.stackNotes,
         investigation: investigationSection("worker"),
       }),
@@ -2237,6 +2250,9 @@ async function runAttempts(
       ...(pluginDirs === undefined ? {} : { pluginDirs }),
       env: {
         ...env,
+        ...bashTimeoutEnv(config, env),
+        // Stop hook が、作業役ごと止められる前に check を切り上げるための締め切り（decisions.md「#410」）
+        [WORKER_DEADLINE_ENV]: String(Date.now() + workerLimits.timeoutMs),
         OKLOOM_RUN_ID: runId,
         OKLOOM_BASE_COMMIT: baseCommit,
         OKLOOM_PROJECT_DIR: projectDir,
@@ -2259,6 +2275,16 @@ async function runAttempts(
     );
     /** この回の Okloom への報告。評価役を起動したら、評価役の分を足す */
     let reports: readonly ProblemReport[] = workerOutput.reports;
+    /** 作業役の終わりの Stop hook の結末。前の回の記録は除く */
+    const stopHook = stopHookSummaryOf(
+      result.trace,
+      readStopHookLines(runDir).slice(stopHookBefore),
+    );
+    if (stopHook?.outcome === "unverified" || stopHook?.outcome === "cancelled") {
+      output.stdout(
+        `${attempt} 回目：Stop hook は check を確かめられないまま通しました（検証ゲートで確かめます）: ${stopHook.reason ?? stopHook.outcome}\n`,
+      );
+    }
     /** この回のトレースと検査の結果（decisions.md「M4 #117」）。評価役を起動したら、評価役の分を足す */
     let traces: readonly TraceRecord[] = [];
     let inspections: readonly InspectionResult[] = [];
@@ -2285,6 +2311,7 @@ async function runAttempts(
         workDir,
         evidenceFiles,
         workerChanged,
+        ...(role === "worker" ? { stopHook } : {}),
       });
       inspections = [...inspections, ...results];
       const failed = results.filter((r) => r.status === "fail");
@@ -2308,6 +2335,7 @@ async function runAttempts(
         reports,
         traces,
         inspections,
+        stopHook,
         ...(qualitySummary === null ? {} : { testQuality: qualitySummary }),
         ...record,
       });
@@ -2530,7 +2558,7 @@ async function runAttempts(
         }
         const evaluatorDir = `evaluator-${attempt}`;
         const evaluatorBudget = budget.status();
-        const evaluatorLimits = launchLimits(evaluatorBudget, DEFAULT_EVALUATOR_TIMEOUT_MS);
+        const evaluatorLimits = launchLimits(evaluatorBudget, evaluatorTimeoutMs(config));
         if (investigation !== null) {
           writeInvestigationFiles(investigation.dir, investigation.collected);
         }
@@ -2558,12 +2586,16 @@ async function runAttempts(
             ? { testLinks: { tests: quality.links.tests, enforce: qualityMode === "enforce" } }
             : {}),
           outDir: join(runDir, evaluatorDir),
-          env,
+          env: { ...env, ...bashTimeoutEnv(config, env) },
           runId,
           timeoutMs: evaluatorLimits.timeoutMs,
           maxBudgetUsd: evaluatorLimits.maxBudgetUsd,
           ...effortOption(context.strategy.evaluator),
-          budget: formatBudgetSection(evaluatorBudget, evaluatorLimits),
+          budget: formatBudgetSection(
+            evaluatorBudget,
+            evaluatorLimits,
+            config.commandTimeoutSeconds,
+          ),
           ...(pluginDirs === undefined ? {} : { pluginDirs }),
         });
         saveSandbox();
@@ -2651,7 +2683,7 @@ async function runAttempts(
             dirs: { old: base.workDir, new: workDir },
             outDir: join(runDir, perfDir),
             env,
-            timeoutMs: () => launchLimits(budget.status(), DEFAULT_COMMAND_TIMEOUT_MS).timeoutMs,
+            timeoutMs: () => launchLimits(budget.status(), commandTimeoutMs).timeoutMs,
             sandbox: wrappers,
           }).finally(() => {
             scopes.old.release();

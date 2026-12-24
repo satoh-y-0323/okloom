@@ -29,6 +29,7 @@ import { runClaude } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import {
   ConfigError,
+  commandTimeoutText,
   type InvestigationSettings,
   type OkloomConfig,
   type PerfProfileSettings,
@@ -37,7 +38,7 @@ import {
 } from "./config.ts";
 import { evaluatorEnv } from "./evaluator.ts";
 import { type Forge, ForgeError, LABEL_PERF } from "./forge.ts";
-import { type CommandExit, DEFAULT_COMMAND_TIMEOUT_MS, executeCommand } from "./gate.ts";
+import { type CommandExit, executeCommand } from "./gate.ts";
 import { createInvestigationRedactor, type Redactor, withoutCredentials } from "./investigation.ts";
 import { openForge } from "./open-forge.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
@@ -153,14 +154,14 @@ export function executeProfileCommand(input: {
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
   readonly logPath: string;
-  readonly timeoutMs?: number;
+  readonly timeoutMs: number;
   readonly outputEncoding?: string | null | undefined;
 }): Promise<CommandExit> {
   return executeCommand(
     input.command,
     input.cwd,
     input.env,
-    input.timeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+    input.timeoutMs,
     input.logPath,
     input.outputEncoding === undefined ? systemFallbackEncoding() : input.outputEncoding,
   );
@@ -531,6 +532,7 @@ export async function perfProposeCommand(
           cwd: projectDir,
           env: commandEnv,
           logPath,
+          timeoutMs: config.commandTimeoutSeconds * 1000,
           outputEncoding: options.outputEncoding,
         });
         // ログは伏せてから残す（claude に渡すのはプロファイラーのログだけ）
@@ -542,7 +544,7 @@ export async function perfProposeCommand(
         }
         if (exit.spawnError !== null || exit.timedOut || exit.exitCode !== 0) {
           const why = exit.timedOut
-            ? "時間の上限に達しました"
+            ? commandTimeoutText(config.commandTimeoutSeconds)
             : exit.spawnError !== null
               ? `起動できません: ${exit.spawnError}`
               : `終了コード ${exit.exitCode ?? exit.signal}`;

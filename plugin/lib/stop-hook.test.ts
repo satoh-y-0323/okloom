@@ -4,7 +4,15 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { runStopHook, type StopHookEvent, stateDirOf } from "./stop-hook.ts";
+import { WORKER_DEADLINE_ENV } from "./config.ts";
+import {
+  DEADLINE_MARGIN_MS,
+  FALLBACK_HOOK_TIMEOUT_SECONDS,
+  hookTimeoutSeconds,
+  runStopHook,
+  type StopHookEvent,
+  stateDirOf,
+} from "./stop-hook.ts";
 
 const tempDirs: string[] = [];
 after(() => {
@@ -68,26 +76,26 @@ function events(repo: string, runId = "run-1"): StopHookEvent[] {
     .map((line) => JSON.parse(line) as StopHookEvent);
 }
 
-test("OKLOOM_RUN_ID がなければ何もしない（ふだんの Claude Code）", () => {
+test("OKLOOM_RUN_ID がなければ何もしない（ふだんの Claude Code）", async () => {
   const { repo } = makeRepo();
   writeFileSync(join(repo, "dirty.txt"), "x");
-  assert.deepEqual(runStopHook(input(repo), { env: {} }), {});
-  assert.deepEqual(runStopHook(undefined, { env: { OKLOOM_RUN_ID: "" } }), {});
+  assert.deepEqual(await runStopHook(input(repo), { env: {} }), {});
+  assert.deepEqual(await runStopHook(undefined, { env: { OKLOOM_RUN_ID: "" } }), {});
 });
 
-test("チェックが通り、未コミットの変更もなければ通す", () => {
+test("チェックが通り、未コミットの変更もなければ通す", async () => {
   const { repo, base } = makeRepo();
-  assert.deepEqual(runStopHook(input(repo), { env: envOf(base) }), {});
+  assert.deepEqual(await runStopHook(input(repo), { env: envOf(base) }), {});
   assert.deepEqual(
     events(repo).map((e) => [e.decision, e.blocks]),
     [["pass", 0]],
   );
 });
 
-test("未コミットの変更があれば止め、ファイルを示す", () => {
+test("未コミットの変更があれば止め、ファイルを示す", async () => {
   const { repo, base } = makeRepo();
   writeFileSync(join(repo, "new.txt"), "x");
-  const output = runStopHook(input(repo), { env: envOf(base) });
+  const output = await runStopHook(input(repo), { env: envOf(base) });
   assert.ok("decision" in output);
   assert.equal(output.decision, "block");
   assert.match(output.reason, /コミットしていない変更/);
@@ -95,51 +103,51 @@ test("未コミットの変更があれば止め、ファイルを示す", () =>
   assert.match(output.reason, /1 回目/);
 });
 
-test("証拠の置き場所の中の管理外のファイルは、.gitignore になくても未コミットに数えない（M3 #105）", () => {
+test("証拠の置き場所の中の管理外のファイルは、.gitignore になくても未コミットに数えない（M3 #105）", async () => {
   const { repo, base } = makeRepo("app");
   mkdirSync(join(repo, "app", "out", "shots"), { recursive: true });
   writeFileSync(join(repo, "app", "out", "junit.xml"), "<testsuite/>");
   writeFileSync(join(repo, "app", "out", "shots", "home.png"), "png");
   const env = envOf(base, { OKLOOM_PROJECT_DIR: "app" });
-  assert.deepEqual(runStopHook(input(repo), { env }), {});
+  assert.deepEqual(await runStopHook(input(repo), { env }), {});
 
   // 置き場所の外（ルートの out/ や、名前の似たファイル）は止める
   mkdirSync(join(repo, "out"), { recursive: true });
   writeFileSync(join(repo, "out", "x.txt"), "x");
   writeFileSync(join(repo, "app", "out.txt"), "x");
-  const output = runStopHook(input(repo), { env });
+  const output = await runStopHook(input(repo), { env });
   assert.ok("decision" in output);
   assert.match(output.reason, /\?\? app\/out\.txt/);
   assert.match(output.reason, /\?\? out\/x\.txt/);
   assert.doesNotMatch(output.reason, /junit\.xml|home\.png/);
 });
 
-test("名前を変えたファイルは「元 -> 先」で示す", () => {
+test("名前を変えたファイルは「元 -> 先」で示す", async () => {
   const { repo, base } = makeRepo();
   git(repo, "mv", "ok.txt", "renamed.txt");
   writeFileSync(join(repo, "ok.txt"), "ok\n");
-  const output = runStopHook(input(repo), { env: envOf(base) });
+  const output = await runStopHook(input(repo), { env: envOf(base) });
   assert.ok("decision" in output);
   assert.match(output.reason, /R {2}ok\.txt -> renamed\.txt/);
 });
 
-test("チェックが通らなければ止め、コマンドと出力を示す", () => {
+test("チェックが通らなければ止め、コマンドと出力を示す", async () => {
   const { repo, base } = makeRepo();
   git(repo, "rm", "-q", "ok.txt");
   git(repo, "commit", "-q", "-m", "break");
-  const output = runStopHook(input(repo), { env: envOf(base) });
+  const output = await runStopHook(input(repo), { env: envOf(base) });
   assert.ok("decision" in output);
   assert.match(output.reason, /チェックが通っていません: `node -e/);
   assert.match(output.reason, /ENOENT/);
   assert.doesNotMatch(output.reason, /コミットしていない変更/);
 });
 
-test("何もコミットしておらず未コミットの変更もなければ、check が落ちる（依存がない）worktree でも動かさずに通す（M4 #135）", () => {
+test("何もコミットしておらず未コミットの変更もなければ、check が落ちる（依存がない）worktree でも動かさずに通す（M4 #135）", async () => {
   // ベースのままでは落ちる check（依存が入っていない worktree の tsc のように）
   const { repo, base } = makeRepo(".", {
     check: { commands: [`node -e "process.exit(1)"`] },
   });
-  assert.deepEqual(runStopHook(input(repo), { env: envOf(base) }), {});
+  assert.deepEqual(await runStopHook(input(repo), { env: envOf(base) }), {});
   assert.deepEqual(
     events(repo).map((e) => [e.decision, e.problems]),
     [["pass", []]],
@@ -147,7 +155,7 @@ test("何もコミットしておらず未コミットの変更もなければ�
 
   // 未コミットの変更があれば、check も動かして示す
   writeFileSync(join(repo, "new.txt"), "x");
-  const dirty = runStopHook(input(repo), { env: envOf(base) });
+  const dirty = await runStopHook(input(repo), { env: envOf(base) });
   assert.ok("decision" in dirty);
   assert.match(dirty.reason, /コミットしていない変更/);
   assert.match(dirty.reason, /チェックが通っていません/);
@@ -155,13 +163,13 @@ test("何もコミットしておらず未コミットの変更もなければ�
   // コミットがあれば、check を動かして止める
   git(repo, "add", "-A");
   git(repo, "commit", "-q", "-m", "change");
-  const committed = runStopHook(input(repo), { env: envOf(base) });
+  const committed = await runStopHook(input(repo), { env: envOf(base) });
   assert.ok("decision" in committed);
   assert.match(committed.reason, /チェックが通っていません: `node -e "process\.exit\(1\)"`/);
   assert.doesNotMatch(committed.reason, /コミットしていない変更/);
 });
 
-test("チェックの出力の UTF-8 として読めない行は、指定の文字コード（cp932 など）で読み直す（M4 #135）", () => {
+test("チェックの出力の UTF-8 として読めない行は、指定の文字コード（cp932 など）で読み直す（M4 #135）", async () => {
   // 「あいう」の cp932 のバイト列の行と、UTF-8 の行を出して落ちる
   const script = [
     "process.stdout.write(Buffer.from([0x82, 0xa0, 0x82, 0xa2, 0x82, 0xa4, 0x0a]));",
@@ -173,27 +181,33 @@ test("チェックの出力の UTF-8 として読めない行は、指定の文�
   git(repo, "add", "-A");
   git(repo, "commit", "-q", "-m", "change");
 
-  const sjis = runStopHook(input(repo), { env: envOf(base), outputEncoding: "shift_jis" });
+  const sjis = await runStopHook(input(repo), { env: envOf(base), outputEncoding: "shift_jis" });
   assert.ok("decision" in sjis);
   assert.match(sjis.reason, /あいう\nUTF-8 の行/);
   // 記録にも読める形で残る
   assert.match(events(repo).at(-1)?.problems[0] ?? "", /あいう/);
 
   // 読み直さなければ（Windows 以外の既定）、UTF-8 として読む
-  const utf8 = runStopHook(input(repo, "session-2"), { env: envOf(base), outputEncoding: null });
+  const utf8 = await runStopHook(input(repo, "session-2"), {
+    env: envOf(base),
+    outputEncoding: null,
+  });
   assert.ok("decision" in utf8);
   assert.match(utf8.reason, /\uFFFD/);
   assert.match(utf8.reason, /UTF-8 の行/);
 });
 
-test("同じセッションで上限（既定 2）回止めたら、3 回目は通して記録する", () => {
+test("同じセッションで上限（既定 2）回止めたら、3 回目は通して記録する", async () => {
   const { repo, base } = makeRepo();
   writeFileSync(join(repo, "new.txt"), "x");
   const env = envOf(base);
-  const decisions = [1, 2, 3, 4].map((): string => {
-    const output = runStopHook(input(repo), { env });
-    return "decision" in output ? output.decision : "systemMessage" in output ? "message" : "none";
-  });
+  const decisions: string[] = [];
+  for (let i = 0; i < 4; i += 1) {
+    const output = await runStopHook(input(repo), { env });
+    decisions.push(
+      "decision" in output ? output.decision : "systemMessage" in output ? "message" : "none",
+    );
+  }
   assert.deepEqual(decisions, ["block", "block", "message", "message"]);
   const recorded = events(repo);
   assert.deepEqual(
@@ -208,13 +222,13 @@ test("同じセッションで上限（既定 2）回止めたら、3 回目は�
   assert.match(recorded[2]?.problems[0] ?? "", /new\.txt/);
 
   // 別のセッションと別の実行は、別に数える。
-  const other = runStopHook(input(repo, "session-2"), { env });
+  const other = await runStopHook(input(repo, "session-2"), { env });
   assert.ok("decision" in other);
-  const otherRun = runStopHook(input(repo), { env: { ...env, OKLOOM_RUN_ID: "run-2" } });
+  const otherRun = await runStopHook(input(repo), { env: { ...env, OKLOOM_RUN_ID: "run-2" } });
   assert.ok("decision" in otherRun);
 });
 
-test("設定は作業中のファイルではなく、ベースのコミットから読む", () => {
+test("設定は作業中のファイルではなく、ベースのコミットから読む", async () => {
   const { repo, base } = makeRepo();
   // 作業役が設定を書き換えて check を素通りさせても、効かない。
   writeFileSync(
@@ -228,21 +242,21 @@ test("設定は作業中のファイルではなく、ベースのコミット�
   );
   git(repo, "rm", "-q", "ok.txt");
   git(repo, "commit", "-q", "-am", "weaken");
-  const output = runStopHook(input(repo), { env: envOf(base) });
+  const output = await runStopHook(input(repo), { env: envOf(base) });
   assert.ok("decision" in output);
   assert.match(output.reason, /accessSync/);
 });
 
-test("OKLOOM_PROJECT_DIR のディレクトリでチェックを動かす", () => {
+test("OKLOOM_PROJECT_DIR のディレクトリでチェックを動かす", async () => {
   const { repo, base } = makeRepo("apps/web");
   assert.deepEqual(
-    runStopHook(input(join(repo, "apps", "web")), {
+    await runStopHook(input(join(repo, "apps", "web")), {
       env: envOf(base, { OKLOOM_PROJECT_DIR: "apps/web" }),
     }),
     {},
   );
   rmSync(join(repo, "apps", "web", "ok.txt"));
-  const output = runStopHook(input(repo), {
+  const output = await runStopHook(input(repo), {
     env: envOf(base, { OKLOOM_PROJECT_DIR: "apps/web" }),
   });
   assert.ok("decision" in output);
@@ -250,7 +264,7 @@ test("OKLOOM_PROJECT_DIR のディレクトリでチェックを動かす", () =
   assert.match(output.reason, / D apps\/web\/ok\.txt/);
 });
 
-test("worktree から動かしても、回数は共通の場所に置く", () => {
+test("worktree から動かしても、回数は共通の場所に置く", async () => {
   const { repo, base } = makeRepo();
   const worktree = join(repo, "..", `${repo.split(/[\\/]/).pop()}-wt`);
   tempDirs.push(worktree);
@@ -262,14 +276,14 @@ test("worktree から動かしても、回数は共通の場所に置く", () =>
     join(stateDirOf(repo, "run-1"), "..", "..", "evals", "e-1", "runs", "run-1"),
   );
   writeFileSync(join(worktree, "new.txt"), "x");
-  const output = runStopHook(input(worktree), { env: envOf(base) });
+  const output = await runStopHook(input(worktree), { env: envOf(base) });
   assert.ok("decision" in output);
   assert.equal(events(repo).length, 1);
 });
 
-test("設定を読めないときは、止めずに理由を見せて記録する", () => {
+test("設定を読めないときは、止めずに理由を見せて記録する", async () => {
   const { repo } = makeRepo();
-  const output = runStopHook(input(repo), {
+  const output = await runStopHook(input(repo), {
     env: envOf("0000000000000000000000000000000000000000"),
   });
   assert.ok("systemMessage" in output);
@@ -279,22 +293,22 @@ test("設定を読めないときは、止めずに理由を見せて記録す�
     ["error"],
   );
 
-  const noBase = runStopHook(input(repo), { env: { OKLOOM_RUN_ID: "run-3" } });
+  const noBase = await runStopHook(input(repo), { env: { OKLOOM_RUN_ID: "run-3" } });
   assert.ok("systemMessage" in noBase);
   assert.match(noBase.systemMessage, /OKLOOM_BASE_COMMIT/);
 });
 
-test("評価セットの採点（OKLOOM_EVAL_ID）では、回数と記録を採点の置き場所に書き、okloom run の記録に混ぜない", () => {
+test("評価セットの採点（OKLOOM_EVAL_ID）では、回数と記録を採点の置き場所に書き、okloom run の記録に混ぜない", async () => {
   const { repo, base } = makeRepo();
   writeFileSync(join(repo, "new.txt"), "x");
-  const output = runStopHook(input(repo), { env: envOf(base, { OKLOOM_EVAL_ID: "e-1" }) });
+  const output = await runStopHook(input(repo), { env: envOf(base, { OKLOOM_EVAL_ID: "e-1" }) });
   assert.ok("decision" in output);
   const file = join(stateDirOf(repo, "run-1", "e-1"), "stop-hook.jsonl");
   assert.equal(readFileSync(file, "utf8").split("\n").filter(Boolean).length, 1);
   assert.equal(existsSync(stateDirOf(repo, "run-1")), false);
 });
 
-test("入力や ID が不正なら、止めずに理由を見せる", () => {
+test("入力や ID が不正なら、止めずに理由を見せる", async () => {
   const { repo, base } = makeRepo();
   for (const [value, env] of [
     [undefined, envOf(base)],
@@ -302,17 +316,17 @@ test("入力や ID が不正なら、止めずに理由を見せる", () => {
     [input(repo), envOf(base, { OKLOOM_RUN_ID: "../x" })],
     [input(repo), envOf(base, { OKLOOM_EVAL_ID: "../x" })],
   ] as const) {
-    const output = runStopHook(value, { env });
+    const output = await runStopHook(value, { env });
     assert.ok("systemMessage" in output);
     assert.match(output.systemMessage, /動けませんでした/);
   }
 });
 
-test("modes.stopHook が observe なら、満たしていなくても止めずに、止めていたはずの理由を記録する", () => {
+test("modes.stopHook が observe なら、満たしていなくても止めずに、止めていたはずの理由を記録する", async () => {
   const { repo, base } = makeRepo(".", { modes: { stopHook: "observe" } });
   writeFileSync(join(repo, "new.txt"), "x");
   for (let i = 0; i < 3; i++) {
-    assert.deepEqual(runStopHook(input(repo), { env: envOf(base) }), {});
+    assert.deepEqual(await runStopHook(input(repo), { env: envOf(base) }), {});
   }
   const lines = events(repo);
   assert.deepEqual(
@@ -328,18 +342,18 @@ test("modes.stopHook が observe なら、満たしていなくても止めず�
   assert.equal(existsSync(join(stateDirOf(repo, "run-1"), "stop-hook.json")), false);
   // 満たしていれば、observe でも pass を記録する
   rmSync(join(repo, "new.txt"));
-  runStopHook(input(repo), { env: envOf(base) });
+  await runStopHook(input(repo), { env: envOf(base) });
   assert.equal(events(repo).at(-1)?.decision, "pass");
 });
 
-test("modes.stopHook が off なら、確かめず記録もしない", () => {
+test("modes.stopHook が off なら、確かめず記録もしない", async () => {
   const { repo, base } = makeRepo(".", { modes: { stopHook: "off" } });
   writeFileSync(join(repo, "new.txt"), "x");
-  assert.deepEqual(runStopHook(input(repo), { env: envOf(base) }), {});
+  assert.deepEqual(await runStopHook(input(repo), { env: envOf(base) }), {});
   assert.equal(existsSync(join(stateDirOf(repo, "run-1"), "stop-hook.jsonl")), false);
 });
 
-test("差分テスト（okloom baseline）が記録と違う入力があるだけなら止めない。評価役が判定する（M3 #103）", () => {
+test("差分テスト（okloom baseline）が記録と違う入力があるだけなら止めない。評価役が判定する（M3 #103）", async () => {
   // 報告を書いて終了コード 1 で終わる偽の okloom を PATH の先頭に置く。報告の中身は status.txt で選ぶ
   const bin = mkdtempSync(join(tmpdir(), "okloom-stop-bin-"));
   tempDirs.push(bin);
@@ -369,13 +383,13 @@ process.exit(1);
     writeFileSync(join(judged.repo, "status.txt"), "changed\n");
     git(judged.repo, "add", "-A");
     git(judged.repo, "commit", "-q", "-m", "changed");
-    assert.deepEqual(runStopHook(input(judged.repo), { env: envOf(judged.base) }), {});
+    assert.deepEqual(await runStopHook(input(judged.repo), { env: envOf(judged.base) }), {});
     assert.equal(events(judged.repo).at(-1)?.decision, "pass");
 
     // 後ろのチェックは続けて動かす
     git(judged.repo, "rm", "-q", "ok.txt");
     git(judged.repo, "commit", "-q", "-m", "break");
-    const after = runStopHook(input(judged.repo), { env: envOf(judged.base) });
+    const after = await runStopHook(input(judged.repo), { env: envOf(judged.base) });
     assert.ok("decision" in after);
     assert.match(after.reason, /チェックが通っていません: `node -e/);
 
@@ -384,7 +398,7 @@ process.exit(1);
     writeFileSync(join(notRun.repo, "status.txt"), "not_run\n");
     git(notRun.repo, "add", "-A");
     git(notRun.repo, "commit", "-q", "-m", "not run");
-    const blocked = runStopHook(input(notRun.repo), { env: envOf(notRun.base) });
+    const blocked = await runStopHook(input(notRun.repo), { env: envOf(notRun.base) });
     assert.ok("decision" in blocked);
     assert.match(blocked.reason, /チェックが通っていません: `okloom baseline`/);
 
@@ -392,7 +406,7 @@ process.exit(1);
     writeFileSync(join(observe.repo, "status.txt"), "changed\n");
     git(observe.repo, "add", "-A");
     git(observe.repo, "commit", "-q", "-m", "changed");
-    const unjudged = runStopHook(input(observe.repo), { env: envOf(observe.base) });
+    const unjudged = await runStopHook(input(observe.repo), { env: envOf(observe.base) });
     assert.ok("decision" in unjudged);
     assert.match(unjudged.reason, /チェックが通っていません: `okloom baseline`/);
   } finally {
@@ -400,27 +414,27 @@ process.exit(1);
   }
 });
 
-test("PoC の試作（OKLOOM_POC）では check を動かさず、証拠の置き場所の poc/evidence/ を未コミットに数えない（#344）", () => {
+test("PoC の試作（OKLOOM_POC）では check を動かさず、証拠の置き場所の poc/evidence/ を未コミットに数えない（#344）", async () => {
   const { repo, base } = makeRepo();
   git(repo, "rm", "-q", "ok.txt");
   git(repo, "commit", "-q", "-m", "break");
   mkdirSync(join(repo, "poc", "evidence"), { recursive: true });
   writeFileSync(join(repo, "poc", "evidence", "shot.png"), "png");
   const env = envOf(base, { OKLOOM_POC: "7" });
-  assert.deepEqual(runStopHook(input(repo), { env }), {});
+  assert.deepEqual(await runStopHook(input(repo), { env }), {});
   const file = join(stateDirOf(repo, "run-1", null, null, "7"), "stop-hook.jsonl");
   assert.equal(readFileSync(file, "utf8").split("\n").filter(Boolean).length, 1);
   assert.equal(existsSync(stateDirOf(repo, "run-1")), false);
 
   // 未コミットの変更は PoC でも止める
   writeFileSync(join(repo, "app.mjs"), "x");
-  const output = runStopHook(input(repo), { env });
+  const output = await runStopHook(input(repo), { env });
   assert.ok("decision" in output);
   assert.match(output.reason, /\?\? app\.mjs/);
   assert.doesNotMatch(output.reason, /shot\.png|チェックが通っていません/);
 });
 
-test("新規アプリの骨組み（OKLOOM_SCAFFOLD）では、設定がなくても未コミットの変更だけを確かめ、記録を okloom/scaffold/ に書く（#346）", () => {
+test("新規アプリの骨組み（OKLOOM_SCAFFOLD）では、設定がなくても未コミットの変更だけを確かめ、記録を okloom/scaffold/ に書く（#346）", async () => {
   const repo = mkdtempSync(join(tmpdir(), "okloom-stop-"));
   tempDirs.push(repo);
   git(repo, "init", "-q", "-b", "main");
@@ -428,18 +442,18 @@ test("新規アプリの骨組み（OKLOOM_SCAFFOLD）では、設定がなく�
   git(repo, "add", "-A");
   git(repo, "commit", "-q", "-m", "base");
   const env = envOf(git(repo, "rev-parse", "HEAD"), { OKLOOM_SCAFFOLD: "1" });
-  assert.deepEqual(runStopHook(input(repo), { env }), {});
+  assert.deepEqual(await runStopHook(input(repo), { env }), {});
   const file = join(stateDirOf(repo, "run-1", null, null, null, true), "stop-hook.jsonl");
   assert.match(file.split("\\").join("/"), /okloom\/scaffold\/run-1\/stop-hook\.jsonl$/);
   assert.equal(readFileSync(file, "utf8").split("\n").filter(Boolean).length, 1);
   assert.equal(existsSync(stateDirOf(repo, "run-1")), false);
   writeFileSync(join(repo, "package.json"), "{}");
-  const output = runStopHook(input(repo), { env });
+  const output = await runStopHook(input(repo), { env });
   assert.ok("decision" in output);
   assert.match(output.reason, /\?\? package\.json/);
 });
 
-test("新規アプリの PoC で設定がなくても、未コミットの変更だけを確かめる（#344）", () => {
+test("新規アプリの PoC で設定がなくても、未コミットの変更だけを確かめる（#344）", async () => {
   const repo = mkdtempSync(join(tmpdir(), "okloom-stop-"));
   tempDirs.push(repo);
   git(repo, "init", "-q", "-b", "main");
@@ -447,9 +461,159 @@ test("新規アプリの PoC で設定がなくても、未コミットの変更
   git(repo, "add", "-A");
   git(repo, "commit", "-q", "-m", "base");
   const env = envOf(git(repo, "rev-parse", "HEAD"), { OKLOOM_POC: "7" });
-  assert.deepEqual(runStopHook(input(repo), { env }), {});
+  assert.deepEqual(await runStopHook(input(repo), { env }), {});
   writeFileSync(join(repo, "app.mjs"), "x");
-  const output = runStopHook(input(repo), { env });
+  const output = await runStopHook(input(repo), { env });
   assert.ok("decision" in output);
   assert.match(output.reason, /\?\? app\.mjs/);
+});
+
+/** 自分では終わらない check（孫も起動し、孫の PID を書いてから待ち続ける）を持つ、作業役が 1 つコミットしたリポジトリ */
+function makeEndlessRepo(extra: Record<string, unknown> = {}): {
+  repo: string;
+  base: string;
+  pidFile: string;
+} {
+  const dir = mkdtempSync(join(tmpdir(), "okloom-stop-pid-"));
+  tempDirs.push(dir);
+  const pidFile = join(dir, "grandchild.pid");
+  const { repo, base } = makeRepo(".", { check: { commands: ["node endless.mjs"] }, ...extra });
+  writeFileSync(
+    join(repo, "endless.mjs"),
+    `import { spawn } from "node:child_process";
+import { existsSync, renameSync, writeFileSync } from "node:fs";
+const dir = ${JSON.stringify(dir)};
+// 止められなかったときも、テストの後片付けで dir が消えたら終わる
+const wait = "setInterval(() => { if (!require('fs').existsSync(process.argv[1])) process.exit(); }, 500)";
+const child = spawn(process.execPath, ["-e", wait, dir], { stdio: "inherit" });
+writeFileSync(${JSON.stringify(`${pidFile}.tmp`)}, String(child.pid));
+renameSync(${JSON.stringify(`${pidFile}.tmp`)}, ${JSON.stringify(pidFile)});
+console.log("check を始めました");
+setInterval(() => { if (!existsSync(dir)) process.exit(); }, 500);
+`,
+  );
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "work");
+  return { repo, base, pidFile };
+}
+
+/** 孫のプロセスが終わるのを待つ。上限は、止まったときに抜け出すためだけのもの */
+async function assertStopped(pidFile: string): Promise<void> {
+  const pid = Number(readFileSync(pidFile, "utf8"));
+  assert.ok(Number.isInteger(pid) && pid > 0);
+  const giveUpAt = Date.now() + 60_000;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return;
+    }
+    assert.ok(Date.now() < giveUpAt, `孫のプロセス ${pid} が残っている`);
+    await new Promise((wait) => setTimeout(wait, 50));
+  }
+}
+
+test("check が設定の上限（commandTimeoutSeconds）を超えたら、子孫ごと止めて、上限の値と変え方を示して止める（#410）", async () => {
+  // 上限は、コマンドが孫の PID を書き終わるより長くする
+  const { repo, base, pidFile } = makeEndlessRepo({ commandTimeoutSeconds: 5 });
+  const output = await runStopHook(input(repo), { env: envOf(base) });
+  assert.ok("decision" in output);
+  assert.match(output.reason, /時間の上限（5 秒）を超えたので止めました/);
+  assert.match(output.reason, /commandTimeoutSeconds/);
+  assert.match(output.reason, /check を始めました/);
+  assert.deepEqual(
+    events(repo).map((e) => e.decision),
+    ["block"],
+  );
+  await assertStopped(pidFile);
+});
+
+test("上限は作業役の書き換えた設定ではなく、ベースのコミットの値を使う（#410）", async () => {
+  const { repo, base } = makeEndlessRepo({ commandTimeoutSeconds: 5 });
+  const file = join(repo, ".okloom", "config.json");
+  const config = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  writeFileSync(file, JSON.stringify({ ...config, commandTimeoutSeconds: 86_400 }));
+  git(repo, "commit", "-q", "-am", "raise the limit");
+  const output = await runStopHook(input(repo), { env: envOf(base) });
+  assert.ok("decision" in output);
+  assert.match(output.reason, /時間の上限（5 秒）/);
+});
+
+test("作業役の締め切りが近ければ、check を動かさずに、確かめられなかったと記録して通す（#410）", async () => {
+  const { repo, base, pidFile } = makeEndlessRepo();
+  const env = envOf(base, { [WORKER_DEADLINE_ENV]: String(Date.now()) });
+  const output = await runStopHook(input(repo), { env });
+  assert.ok("systemMessage" in output);
+  assert.match(String(output.systemMessage), /確かめられずに通しました.*作業役の時間の上限/);
+  const [event] = events(repo);
+  assert.equal(event?.decision, "unverified");
+  assert.match(event?.problems[0] ?? "", /node endless\.mjs/);
+  assert.equal(existsSync(pidFile), false);
+});
+
+test("check の途中で作業役の締め切りが来たら、子孫ごと止めて unverified にする（#410）", async () => {
+  const { repo, base, pidFile } = makeEndlessRepo();
+  const env = envOf(base, {
+    [WORKER_DEADLINE_ENV]: String(Date.now() + DEADLINE_MARGIN_MS + 8_000),
+  });
+  const output = await runStopHook(input(repo), { env });
+  assert.ok("systemMessage" in output);
+  assert.equal(events(repo)[0]?.decision, "unverified");
+  await assertStopped(pidFile);
+});
+
+test("時間が足りなくても、未コミットの変更があれば止める（#410）", async () => {
+  const { repo, base } = makeEndlessRepo();
+  writeFileSync(join(repo, "new.txt"), "x");
+  const env = envOf(base, { [WORKER_DEADLINE_ENV]: String(Date.now()) });
+  const output = await runStopHook(input(repo), { env });
+  assert.ok("decision" in output);
+  assert.match(output.reason, /コミットしていない変更/);
+});
+
+test("hook 自身の timeout の前にも切り上げる。締め切りの値が読めなければ timeout だけで決める（#410）", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "okloom-stop-hooks-"));
+  tempDirs.push(dir);
+  const hooksFile = join(dir, "hooks.json");
+  // 余裕より短い timeout なので、check を始める前に切り上げる
+  writeFileSync(hooksFile, hooksJson(1));
+  const { repo, base } = makeEndlessRepo();
+  for (const worker of ["", "いつか"]) {
+    const env = envOf(base, { [WORKER_DEADLINE_ENV]: worker });
+    const output = await runStopHook(input(repo), { env, hooksFile });
+    assert.ok("systemMessage" in output);
+    assert.match(String(output.systemMessage), /Stop hook の時間の上限（1 秒）/);
+  }
+});
+
+/** この hook の登録と同じ形の hooks.json */
+function hooksJson(timeout: unknown): string {
+  const args = ["$" + "{CLAUDE_PLUGIN_ROOT}/hooks/stop.ts"];
+  return JSON.stringify({
+    hooks: { Stop: [{ hooks: [{ type: "command", command: "node", args, timeout }] }] },
+  });
+}
+
+test("hooks.json を読めないか値がおかしければ、短い既定の timeout に倒す（#410）", () => {
+  const dir = mkdtempSync(join(tmpdir(), "okloom-stop-hooks-"));
+  tempDirs.push(dir);
+  const file = join(dir, "hooks.json");
+  assert.equal(hookTimeoutSeconds(file), FALLBACK_HOOK_TIMEOUT_SECONDS);
+  writeFileSync(file, hooksJson(900));
+  assert.equal(hookTimeoutSeconds(file), 900);
+  const broken = [
+    "{",
+    "[]",
+    JSON.stringify({ hooks: { Stop: "x" } }),
+    ...[undefined, null, "900", 0, -1, 86_401].map(hooksJson),
+  ];
+  for (const text of broken) {
+    writeFileSync(file, text);
+    assert.equal(hookTimeoutSeconds(file), FALLBACK_HOOK_TIMEOUT_SECONDS, text);
+  }
+});
+
+test("同梱の hooks.json の Stop hook の timeout は、既定の作業役の上限（60 分）より長い（#410）", () => {
+  // 既定の設定では、作業役の締め切りのほうが先に来る
+  assert.ok(hookTimeoutSeconds() > 60 * 60);
 });

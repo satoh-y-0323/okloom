@@ -20,6 +20,7 @@ import { type EvalSet, readEvalSet } from "./eval-set.ts";
 import {
   type Attempt,
   assessProject,
+  attemptTimeOf,
   type CommandResult,
   type Executor,
   evidenceOf,
@@ -893,4 +894,58 @@ test("証拠（#409）：人が書いた場所は、名前や場所で除かず�
   );
   assert.deepEqual(result.evidence, ["parts/app/bin/", "parts/app/report.xml"]);
   assert.deepEqual(result.evidenceMissing, ["none/"]);
+});
+
+test("assessProject：既定と違う時間の上限で確かめたら、設定の案に同じ秒を入れる。既定なら書かない（#410）", () => {
+  const found: ProjectCommands = {
+    path: "app",
+    candidates: [],
+    excluded: [],
+    undecided: [],
+    notes: [],
+  };
+  const draft = (timeoutSeconds?: number) =>
+    assessProject(nodeProject, found, [], emptyView, noEvalSet, undefined, timeoutSeconds).config;
+  assert.equal("commandTimeoutSeconds" in draft(), false);
+  assert.equal("commandTimeoutSeconds" in draft(600), false);
+  assert.equal(draft(1800).commandTimeoutSeconds, 1800);
+  assert.equal(draft(60).commandTimeoutSeconds, 60);
+});
+
+test("attemptTimeOf：案に入れたコマンドの、いちばん長かった回を足す。check は 2 回分（#410）", () => {
+  const timed = (
+    c: Candidate,
+    verdict: CommandResult["verdict"],
+    durations: readonly number[],
+  ): CommandResult => ({
+    ...result(c, verdict, c.stage === "e2e" ? ["out/"] : []),
+    attempts: durations.map((durationMs) => ({
+      exitCode: 0,
+      signal: null,
+      timedOut: false,
+      spawnError: null,
+      durationMs,
+      outputTail: "",
+    })),
+  });
+  const found: ProjectCommands = {
+    path: "app",
+    candidates: [],
+    excluded: [],
+    undecided: [],
+    notes: [],
+  };
+  const report = assessProject(
+    nodeProject,
+    found,
+    [
+      timed(candidate("setup", "npm ci", []), "pass", [1000]),
+      timed(candidate("check", "npm test", ["test"]), "pass", [20, 30, 10]),
+      timed(candidate("check", "npm run lint", ["lint"]), "fail", [500]),
+      timed(candidate("e2e", "npm run e2e", ["e2e"]), "pass", [400, 300]),
+    ],
+    emptyView,
+    noEvalSet,
+  );
+  assert.equal(attemptTimeOf(report), 1000 + 2 * 30 + 400);
 });

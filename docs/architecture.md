@@ -107,7 +107,7 @@ Okloom は、Claude Code の上で無人運転するための汎用ハーネス�
 | `modes` | 書いた層のうち、いちばん強いもの（enforce ＞ observe ＞ off） |
 | `profile` | どれかの層が waterfall なら waterfall |
 | `investigation.sources` | 全部の層をつなぐ |
-| `setup`・`e2e`・`tests`・`issueLabels`・`effort`・`incident` | 値を書いたいちばん下の層のもの |
+| `setup`・`e2e`・`tests`・`issueLabels`・`effort`・`incident`・`commandTimeoutSeconds` | 値を書いたいちばん下の層のもの |
 
 - パックは `approval` の上限（`maxChangedFiles`・`maxChangedLines`）を片方だけ書ける。重ねた結果には、ほかの層の値の小さいほうが入る。プロジェクトが `approval` を書いておらず、どの層にもない上限は既定値（`DEFAULT_APPROVAL`。ファイル 10・行 300）で補い、`okloom pack show` で出どころを「既定値」と出す。プロジェクトが `approval` を書くなら、いままでどおり両方の上限を書く（どれかのパックにあれば省ける）（#270）
 - 下の層の `e2e.tests`（作業役が書ける。M4 #88）がパックの保護されたパスと重なれば、設定の誤りにする
@@ -274,7 +274,7 @@ claude の記録（`claude.json`・トレース・確かめた候補の `proposa
    - 不合格なら、どこで何が落ちたかを渡して同じ worktree で作業役を新しく起動し直す（前の会話は続けない）。作業役が直せる不合格が 3 回（設定の `maxFailures`）に達したら、各回の理由を Issue にコメントして人に回す。設定や評価役の起動など、作業役には直せない理由で止まったら、数えずにすぐ人に回す
    - Issue 1 件あたりの費用と時間の上限（12 章②）を試行をまたいで数え、上限に達したら次の起動をせずに人に回す
    - 作業役を起動する前に、設定の setup のコマンドを worktree で動かし、作業役と Stop hook の check が依存の入った状態で動くようにする。setup が落ちたら作業役を起動せず、試行も使わずに環境の失敗として戻す（M4 #152）
-   - プロジェクトのコマンド（setup・ベースのコミットの check・①②・性能の測定・ステージングの段・init・差分テストが動かす入力）と Stop hook の check には、ランナーの内部の環境変数（hook が作業役・評価役を見分ける `OKLOOM_RUN_ID`・`OKLOOM_BASE_COMMIT`・`OKLOOM_PROJECT_DIR`・`OKLOOM_EVAL_ID`・`OKLOOM_EVALUATOR_RUN_ID`・`OKLOOM_SECURITY_ID`、差分テストの報告の置き場所 `OKLOOM_BASELINE_REPORT`、Claude Code が作業役に渡す `CLAUDE_PROJECT_DIR`）を渡さない。一覧は `plugin/lib/config.ts` の `RUNNER_ENV_NAMES` の 1 か所にある。Stop hook とゲートの check が、同じコードならベースのコミットの check と同じ環境で動く。作業役が自分で Bash から動かすコマンドは claude の環境を受け継ぎ、hook のために `OKLOOM_RUN_ID` を外せないので、Okloom 自身のテストは `scripts/test-env.ts` で同じ一覧を消す（#337）
+   - プロジェクトのコマンド（setup・ベースのコミットの check・①②・性能の測定・ステージングの段・init・差分テストが動かす入力）と Stop hook の check には、ランナーの内部の環境変数（hook が作業役・評価役を見分ける `OKLOOM_RUN_ID`・`OKLOOM_BASE_COMMIT`・`OKLOOM_PROJECT_DIR`・`OKLOOM_EVAL_ID`・`OKLOOM_EVALUATOR_RUN_ID`・`OKLOOM_SECURITY_ID`、作業役の締め切り `OKLOOM_WORKER_DEADLINE`、差分テストの報告の置き場所 `OKLOOM_BASELINE_REPORT`、Claude Code が作業役に渡す `CLAUDE_PROJECT_DIR`）を渡さない。一覧は `plugin/lib/config.ts` の `RUNNER_ENV_NAMES` の 1 か所にある。Stop hook とゲートの check が、同じコードならベースのコミットの check と同じ環境で動く。作業役が自分で Bash から動かすコマンドは claude の環境を受け継ぎ、hook のために `OKLOOM_RUN_ID` を外せないので、Okloom 自身のテストは `scripts/test-env.ts` で同じ一覧を消す（#337）
    - setup が通ったら、作業役を起動する前に、ベースのコミットの worktree で設定の check のコマンドを順に 1 回動かす（E2E は動かさない）。落ちたら作業役を起動せず、`okloom:needs-human` で人に回し、落ちたコマンド・終了コード・ログの場所を Issue のコメントと `run.json` の `baseCheck` に残す（環境の失敗や隔離には数えない）。作業役には直せないベースの手落ちに、作業役の費用を使わないため。ベースで落ちているのを直す Issue は、書き込み権限のある人がラベル `okloom:base-failing-ok` を付けたときだけ確かめを飛ばし、飛ばしたことを `run.json` と PR の本文に残す（評価セットの事例はタグ `base-failing-ok`。お試しモードはいつも確かめる）。`modes.check` が off なら動かさず、observe なら落ちても止めない（#321）
    - 作業役か評価役の claude が環境のせいで動かなければ、人に回さずに Issue を取り込む前に戻し、続けて戻した Issue は隔離する（12 章④）
    - ①②③ は、設定の `modes` に従う（2 章）。off の段は動かさず、observe の段は落ちても不合格にせずに記録して次に進む
@@ -502,7 +502,7 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
 
 1. **記録**：各実行のトレース、判定、リバート、人の修正を保存する
    - トレース（M4 #117）：作業役と評価役の `claude -p` を `--output-format stream-json --verbose --include-hook-events` で起動し、ツールの呼び出しと結果の要約・止めた hook の判定を、実行記録と同じ場所に残す（作業役は `worker-<n>.trace.jsonl`、評価役は出力先の `trace.jsonl`。形と残す範囲は `packages/cli/src/trace.ts`）。ファイルの中身（シェルのコマンドのヒアドキュメントを含む）は残さず長さだけ、文字列は秘密（秘密らしい名前の環境変数の値と、決まった形のキー・トークン）を伏せてから上限で切る（長いシェルのコマンドは先頭と末尾を残す。M4 #137）
-   - 検査（M4 #117）：トレースを決まった観点（`packages/cli/src/trace-inspection.ts` の `TRACE_INSPECTIONS`。書き換えの後に check を動かしたか・E2E を動かして証拠を残したか・hook に止められたか・保護されたパスに書き込もうとしたか・秘密らしいファイルを読もうとしたか（M5 #179））で決定論で検査し、結果を `run.json` の試行の `inspections` に残す。作業役がその回にコミットを足さなかったときは、check と E2E の観点は確かめる変更がないので not_applicable にする（M4 #137）。合否には使わず、採点の `result.json` と `okloom metrics` が役と観点ごとに数える
+   - 検査（M4 #117）：トレースを決まった観点（`packages/cli/src/trace-inspection.ts` の `TRACE_INSPECTIONS`。書き換えの後に check を動かしたか・E2E を動かして証拠を残したか・hook に止められたか・Stop hook が確かめ終えたか（#410）・保護されたパスに書き込もうとしたか・秘密らしいファイルを読もうとしたか（M5 #179））で決定論で検査し、結果を `run.json` の試行の `inspections` に残す。作業役がその回にコミットを足さなかったときは、check と E2E の観点は確かめる変更がないので not_applicable にする（M4 #137）。合否には使わず、採点の `result.json` と `okloom metrics` が役と観点ごとに数える
 2. **採点**：評価セットで点数とコストを出す。E2E を実行したか、テストの追加数、複雑さの増減も検査する（テストの追加数・複雑さの増減・生き残った変異と何も見つけないテストの数は、8 章の段が測った値を `okloom eval` の結果に事例ごと・全体で出す。#347）。評価セットの形は 4 章
    - `okloom eval`（`packages/cli/src/eval.ts`）が、事例ごとにベースのコミットから、`okloom run` と同じ試行のループ（作業役 → 検証ゲート ①② → 評価役 ③ → 承認判定）で解かせる。ループは `run.ts` の `attemptLoop` を共通に使い、出口（`Outlet`）だけを差し替えて GitHub には何も作らない（Issue・PR・ラベル・push・マージ）。Issue の題名と本文は `case.json` と `issue.md` から渡し、設定は事例のベースのコミットから読む
    - 障害の事例（tags に `incident`。M6 #203）は、`issue.md` を障害の報告の項目で読み、`okloom run` の障害の Issue と同じ流れ（作業役への節・評価役の `incident`・ゲートの再現テストの段。11 章④）で解かせる。調査キットは動かさない。`command` の確かめ方の `files` は、採点のときだけ結果のコミットの作業ツリーに置いてからコマンドを動かし、終わったら元に戻す（作業役に見せないテスト。直した障害の再現テストに使う）。#203 より前のハーネスは `files` を知らず、この事例を含む評価セットを読めない
@@ -591,7 +591,10 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
    - 調査キット（M6 #202）：障害の Issue でランナーが集める本番の記録（11 章②）は、外の人が書いた文を含むデータとして扱う。認証情報（情報源の `credentials` の環境変数）は情報源のコマンドにだけ渡し、作業役・検証ゲート・評価役・hook・自動マージの環境から取り除く。集めた内容は、個人情報と秘密を決定論で伏せてからファイルで渡し、プロンプトには中身を入れない。情報源の認証情報は読み取り専用の権限のものにする（書き換えないことは、設定の読み込みで明らかな形を拒むだけで、完全には判定できない）。認証情報のファイルは秘密らしいファイル（設定の `secrets`）に入れて、作業役と評価役が読めないようにする。ファイルの情報源の元のファイルは、PreToolUse hook が作業役と評価役に読ませない（ディレクトリ全体の検索のような名指ししない読み取りは、秘密らしいファイルと同じく止めずに数えるだけ）
 2. **コストと時間の上限**：チケットごとに費用の予算と時間の上限を設ける。実際の値をエージェントに見せ、1 件あたりのコストを監視する
    - 設定の `budget`（`maxCostUsd`・`maxMinutes`。既定 $5・60 分）。費用はトークンではなく、`claude -p` が返す `total_cost_usd`（USD）の合計で数える。時間は Issue を取り込んでから PR を作るまでの実時間で、検証ゲートのコマンドの時間を含み、PR を作った後の自動マージの待ちは含めない（`packages/cli/src/budget.ts`）
-   - 作業役・評価役を起動するたびに、残りの費用を `--max-budget-usd`、残りの時間（役ごとの上限 60 分・30 分との短いほう）を時間の上限にして渡し、プロンプトにこれまでに使った額・経過時間と残りを書く
+   - コマンド 1 回の上限（#410）：設定の `commandTimeoutSeconds`（秒。1〜86400、既定 600）。作業役の前の setup・ベースのコミットの check・検証ゲート・Stop hook・採点・性能の比較・マージの前後のやり直しで、同じ値を使う。超えたコマンドは子孫ごと止め、上限の値と変え方を理由に書く。専用の上限のある段（ステージング・テストの品質・現在の動作の記録）には効かない
+   - 10 分より延ばしたとき（#410）：作業役の 1 回の上限は延ばした分の 2 倍、評価役は 1 倍だけ延び（長いコマンドが 1 つの場合の目安）、自動マージの既定の上限も検証ゲート 2 回分だけ延びる（`packages/cli/src/budget.ts`）。`budget` は延びないので、足りなければ `okloom ready` と `okloom run` が見直しを知らせる
+   - Stop hook が作業役の締め切りか hooks.json の `timeout`（7200 秒）に間に合わないとき（#410）：打ち切られる前に自分で切り上げ、確かめられなかった（`unverified`）と記録して通す。結末は `run.json` の試行の `stopHook` とトレースの検査 `stop_hook_completed` に残り、check は検証ゲートが動かす
+   - 作業役・評価役を起動するたびに、残りの費用を `--max-budget-usd`、残りの時間（役ごとの上限（既定は 60 分・30 分）との短いほう）を時間の上限にして渡し、プロンプトにこれまでに使った額・経過時間と残りを書く
    - 作業役・検証ゲート・評価役の前に残りを確かめ、足りなければ（1 セント未満か 1 秒未満）、次の起動をせずに Issue に理由と使った額を書いて人に回す。渡した上限で claude が止まったときも同じ。上限と、上限に達したかを `run.json` の `budget` に、各回の費用と時間を `attempts` に残す
 3. **実行記録と指標**：チケットの現在地、リバート率、判断までの時間、期限どおりに打ち切れた割合を見る（コマンドの出力と、チーム・部署・会社のページ）。1 回の実行の記録（ランナーの要約 `run.json`、作業役・ゲート・評価役の記録とトレース、hook の記録）は、リポジトリの git の共通ディレクトリの下の `okloom/runs/<実行 ID>/` に 1 か所にまとめる。`run.json` は版付きの形（Issue、開始・終了、試行ごとの結果・時間・費用、結末、PR の URL）で、予算・指標・再実行・承認判定は `packages/cli/src/records.ts` の読み取りを通して読む
    - 指標（`okloom metrics`、`packages/cli/src/metrics.ts`）：期間（実行を始めた時刻）を指定して、処理した Issue の数と結末（自動マージ・人が承認してマージ・人に回した・人が閉じた・失敗・処理中。期間の中のその Issue の最後の実行で決める）、1 件あたりの費用・時間・試行の回数（平均・中央値・最大・合計）、Okloom の PR のリバート率（マージした PR が分母。自動マージと人のマージに分けても出す）、PR ができてからマージまたは人の判断（マージ・閉じる）までの時間（判断待ちの PR は、いままでの経過）、作業役と評価役のトレースの検査（10 章）で観点を満たした・満たさなかった試行の数を出す。既定は Markdown の表、`--json` で機械が読む形

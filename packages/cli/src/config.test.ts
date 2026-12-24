@@ -63,6 +63,7 @@ test("最小の設定に既定値を埋める", () => {
     approval: null,
     profile: "agile",
     maxParallelIssues: 3,
+    commandTimeoutSeconds: 600,
     budget: { maxCostUsd: 5, maxMinutes: 60 },
     modes: {
       check: "enforce",
@@ -372,6 +373,22 @@ test("同時に進める Issue の数の上限（maxParallelIssues）を読む�
   assert.equal(written.config.maxParallelIssues, 1);
   for (const value of [0, -1, 1.5, "3"]) {
     assert.match(problemsOf({ ...minimal, maxParallelIssues: value }), /maxParallelIssues/);
+  }
+});
+
+test("コマンドの時間の上限（commandTimeoutSeconds）を読む。書かなければ 600 秒、1〜86400 の整数だけ（#410）", () => {
+  for (const value of [1, 600, 86_400]) {
+    const written = validateConfig({ ...minimal, commandTimeoutSeconds: value });
+    assert.ok(written.ok);
+    assert.equal(written.config.commandTimeoutSeconds, value);
+  }
+  for (const value of [0, -1, 1.5, "600", null, 86_401, [600]]) {
+    assert.ok(
+      problemsOf({ ...minimal, commandTimeoutSeconds: value }).includes(
+        `commandTimeoutSeconds: 1 から 86400 までの整数（秒）にしてください（いまの値: ${JSON.stringify(value)}）`,
+      ),
+      JSON.stringify(value),
+    );
   }
 });
 

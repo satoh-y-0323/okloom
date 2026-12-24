@@ -873,3 +873,34 @@ test("プロジェクトの外側の .okloom/stack.json（人が決めたコマ�
   assert.deepEqual(result.failure?.paths, [".okloom/stack.json"]);
   assert.equal(result.commands.length, 0);
 });
+
+test("設定の commandTimeoutSeconds を超えたコマンドは止まり、同じコマンドが延ばした上限の中では通る（#410）", async () => {
+  // 自分のタイマーで 3 秒より前には終わらない check。2 秒の上限では、速さに関係なく必ず時間切れになる
+  const check = { commands: ['node -e "setTimeout(() => {}, 3000)"'] };
+  // setup と E2E は、短い上限でも時間切れにならないように外す（この試験は check だけを見る）
+  const modes = { e2e: "off", evaluator: "enforce" };
+  const short = worked("limit-short", "ok", { setup: [], check, modes, commandTimeoutSeconds: 2 });
+  const stopped = await gate(short.repo, short.base);
+  assert.equal(stopped.failure?.stage, "check");
+  assert.equal(stopped.failure?.kind, "timeout");
+  assert.match(
+    stopped.failure?.reason ?? "",
+    /時間の上限（2 秒）を超えたので止めました.*commandTimeoutSeconds/,
+  );
+
+  const long = worked("limit-long", "ok", { setup: [], check, modes, commandTimeoutSeconds: 120 });
+  const passed = await gate(long.repo, long.base);
+  assert.ok(passed.ok, formatGateFeedback(passed));
+});
+
+test("作業役が上限を書き換えても、ゲートはベースの設定の上限のまま、保護されたパスの変更として不合格にする（#410）", async () => {
+  const { repo, base } = worked("limit-raised", "ok");
+  const file = join(repo, "app", ".okloom", "config.json");
+  const raised = { ...JSON.parse(readFileSync(file, "utf8")), commandTimeoutSeconds: 86_400 };
+  writeFileSync(file, JSON.stringify(raised));
+  commit(repo, "上限を延ばす");
+  const result = await gate(repo, base);
+  assert.equal(result.failure?.kind, "protected_path_changed");
+  assert.deepEqual(result.failure?.paths, [".okloom/config.json"]);
+  assert.equal(result.commands.length, 0);
+});

@@ -18,6 +18,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { commandTimeoutBudgetNotice } from "./budget.ts";
 import type { Output } from "./cli.ts";
 import { commandsHowTo } from "./command-discovery.ts";
 import {
@@ -258,6 +259,8 @@ export function judgeProject(
       `${VERIFY_SKILL_FILE} に、前の版の okloom init が写した汎用の観点の節（${legacy.map((h) => `「${h.replace(/^## /, "")}」`).join("・")}）が残っている。いまは Okloom のプラグインのスキル ${CORE_VERIFY_SKILL} が持つので、節ごと消してよい（残すと、こちらが優先されて古い文が効き続ける）`,
     );
   }
+  const timeoutNotice = config?.ok === true ? commandTimeoutBudgetNotice(config.config) : null;
+  if (timeoutNotice !== null) notes.push(timeoutNotice);
   return {
     path: project.path,
     ready: check.ok && e2e.ok && evals.ok,

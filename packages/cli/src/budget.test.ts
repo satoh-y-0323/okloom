@@ -2,11 +2,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   Budget,
+  bashTimeoutEnv,
+  commandTimeoutBudgetNotice,
+  evaluatorTimeoutMs,
   exceededBy,
   formatBudgetSection,
   formatDuration,
   formatExceededHeadline,
   launchLimits,
+  mergeExtraMs,
+  workerTimeoutMs,
 } from "./budget.ts";
 
 /** 時計を手で進められる予算 */
@@ -114,4 +119,61 @@ test("時間の書き方", () => {
   assert.equal(formatDuration(12_999), "12 秒");
   assert.equal(formatDuration(60_000), "1 分");
   assert.equal(formatDuration(3_661_000), "61 分 1 秒");
+});
+
+const MINUTE = 60_000;
+
+test("コマンドの上限を 10 分より延ばすと、作業役は 2 回分、評価役は 1 回分だけ上限が延びる。10 分以下では変わらない（#410）", () => {
+  const limits = (commandTimeoutSeconds: number) => [
+    workerTimeoutMs({ commandTimeoutSeconds }) / MINUTE,
+    evaluatorTimeoutMs({ commandTimeoutSeconds }) / MINUTE,
+  ];
+  assert.deepEqual(limits(1), [60, 30]);
+  assert.deepEqual(limits(600), [60, 30]);
+  assert.deepEqual(limits(1200), [80, 40]);
+  assert.deepEqual(limits(3600), [160, 80]);
+});
+
+test("自動マージの上限に足すのは、延ばした分 × コマンドの数 × 検証ゲートの 2 回分（#410）", () => {
+  const config = {
+    setup: ["setup"],
+    check: { commands: ["lint", "test"] },
+    e2e: {
+      commands: ["e2e"],
+      evidence: [],
+      tests: [],
+      platforms: { android: { commands: ["android-1", "android-2"] } },
+    },
+  };
+  assert.equal(mergeExtraMs({ ...config, commandTimeoutSeconds: 600 }), 0);
+  assert.equal(mergeExtraMs({ ...config, commandTimeoutSeconds: 660 }), 2 * 6 * MINUTE);
+});
+
+test("作業役と評価役の Bash の上限は、延ばしたときだけ渡し、利用者のもっと長い値はそのままにする（#410）", () => {
+  const long = { commandTimeoutSeconds: 1200 };
+  assert.deepEqual(bashTimeoutEnv({ commandTimeoutSeconds: 600 }, {}), {});
+  assert.deepEqual(bashTimeoutEnv(long, {}), { BASH_MAX_TIMEOUT_MS: "1200000" });
+  assert.deepEqual(bashTimeoutEnv(long, { BASH_MAX_TIMEOUT_MS: "900000" }), {
+    BASH_MAX_TIMEOUT_MS: "1200000",
+  });
+  assert.deepEqual(bashTimeoutEnv(long, { BASH_MAX_TIMEOUT_MS: "x" }), {
+    BASH_MAX_TIMEOUT_MS: "1200000",
+  });
+  assert.deepEqual(bashTimeoutEnv(long, { BASH_MAX_TIMEOUT_MS: "3600000" }), {});
+});
+
+test("延ばした作業役の上限が Issue 1 件の時間の上限を超えるときだけ、budget.maxMinutes の見直しを知らせる（#410）", () => {
+  const notice = (commandTimeoutSeconds: number, maxMinutes: number) =>
+    commandTimeoutBudgetNotice({ commandTimeoutSeconds, budget: { maxCostUsd: 5, maxMinutes } });
+  // 延ばしていなければ、予算が短くても何も言わない（いままでどおり）
+  assert.equal(notice(600, 10), null);
+  assert.equal(notice(1200, 80), null);
+  assert.match(notice(1200, 79) ?? "", /1200 秒.*79 分.*80 分.*budget\.maxMinutes も見直して/);
+});
+
+test("プロンプトの予算の節に、延ばしたコマンドの上限を書く。既定なら書かない（#410）", () => {
+  const status = budgetAt(5, 120).budget.status();
+  const limits = launchLimits(status, 80 * MINUTE);
+  assert.equal(formatBudgetSection(status, limits, 600), formatBudgetSection(status, limits));
+  assert.match(formatBudgetSection(status, limits, 1200), /1200 秒/);
 });

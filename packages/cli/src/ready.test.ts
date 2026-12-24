@@ -396,3 +396,27 @@ test("judgeProject：知識のない言語で check も E2E も見つからな�
   assert.match(judged.check.reasons.join("\n"), /"stage":"check"/);
   assert.match(judged.e2e.reasons.join("\n"), /"stage":"e2e","evidence"/);
 });
+
+test("judgeProject：延ばしたコマンドの上限が Issue 1 件の時間の上限に収まらなければ、見直しを添える。判定には効かない（#410）", () => {
+  const p = project([
+    result("check", "npm test", "pass"),
+    result("e2e", "npm run e2e", "pass", ["out/"]),
+  ]);
+  const judge = (extra: Record<string, unknown>) =>
+    judgeProject(
+      report([p]),
+      p,
+      config({
+        check: { commands: ["npm test"] },
+        e2e: { commands: ["npm run e2e"], evidence: ["out/"] },
+        ...extra,
+      }),
+      evalSet,
+      COMMIT,
+    );
+  assert.deepEqual(judge({}).notes, []);
+  const long = judge({ commandTimeoutSeconds: 1800 });
+  assert.equal(long.ready, true);
+  assert.match(long.notes.join("\n"), /1800 秒.*budget\.maxMinutes も見直して/);
+  assert.deepEqual(judge({ commandTimeoutSeconds: 1800, budget: { maxMinutes: 240 } }).notes, []);
+});

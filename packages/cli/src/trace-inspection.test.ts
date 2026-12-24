@@ -12,7 +12,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { type OkloomConfig, parseConfig } from "./config.ts";
-import type { Trace, TraceEntry, TraceToolEntry } from "./trace.ts";
+import type { StopHookLine } from "./records.ts";
+import type { Trace, TraceEntry, TraceHookEntry, TraceToolEntry } from "./trace.ts";
 import {
   evidenceChangedSince,
   type InspectionContext,
@@ -20,6 +21,7 @@ import {
   inspectTrace,
   runsCommand,
   snapshotEvidence,
+  stopHookSummaryOf,
   TRACE_INSPECTIONS,
   tallyInspections,
 } from "./trace-inspection.ts";
@@ -129,6 +131,7 @@ test("作業役：最後の書き換えの後に check と E2E を動かし、�
       ["worker", "check_before_finish", "pass"],
       ["worker", "e2e_with_evidence", "pass"],
       ["worker", "hook_blocked", "pass"],
+      ["worker", "stop_hook_completed", "not_applicable"],
       ["worker", "protected_paths", "pass"],
       ["worker", "secret_reads", "pass"],
     ],
@@ -480,4 +483,72 @@ test("protected_paths：秘密らしいファイルの読み取りとして hook
   );
   const result = byId(inspectTrace(trace, context()), "protected_paths");
   assert.equal(result?.status, "pass");
+});
+
+test("Stop hook の結末：最後の判定を残し、記録のない打ち切りはトレースから見つける（#410）", () => {
+  const line = (
+    decision: StopHookLine["decision"],
+    problems: readonly string[] = [],
+  ): StopHookLine => ({ time: "t", sessionId: "s", decision, blocks: 0, problems });
+  const cancelled: TraceHookEntry = {
+    kind: "hook",
+    afterSeq: 0,
+    event: "Stop",
+    name: "Stop",
+    decision: "cancelled",
+    reason: "打ち切った",
+  };
+  assert.equal(stopHookSummaryOf(traceOf(), []), null);
+  assert.equal(stopHookSummaryOf(null, []), null);
+  assert.deepEqual(stopHookSummaryOf(traceOf(), [line("block", ["x"]), line("pass")]), {
+    outcome: "pass",
+    reason: null,
+  });
+  assert.deepEqual(stopHookSummaryOf(traceOf(), [line("unverified", ["時間が足りない"])]), {
+    outcome: "unverified",
+    reason: "時間が足りない",
+  });
+  // 1 回止めた後の 2 回目が打ち切られた場面。最後の記録は block のまま残る
+  const summary = { outcome: "cancelled", reason: "打ち切った" };
+  assert.deepEqual(stopHookSummaryOf(traceOf(cancelled), [line("block", ["x"])]), summary);
+  assert.deepEqual(stopHookSummaryOf(traceOf(cancelled), []), summary);
+  // この hook が判定を終えていれば、打ち切られたのは利用者のほかの Stop hook
+  assert.equal(stopHookSummaryOf(traceOf(cancelled), [line("pass")])?.outcome, "pass");
+  // Stop 以外の hook の打ち切りは数えない
+  assert.equal(stopHookSummaryOf(traceOf({ ...cancelled, event: "PreToolUse" }), []), null);
+});
+
+test("stop_hook_completed：確かめられないまま通ったら fail。確かめた判定は pass、記録がなければ not_applicable（#410）", () => {
+  const inspect = (change: Partial<InspectionContext>) =>
+    byId(inspectTrace(traceOf(), context(change)), "stop_hook_completed");
+  const reason = "時間が足りない";
+  for (const outcome of ["unverified", "error", "cancelled"] as const) {
+    const result = inspect({ stopHook: { outcome, reason } });
+    assert.equal(result?.status, "fail", outcome);
+    assert.match(result?.detail ?? "", new RegExp(outcome));
+    assert.deepEqual(result?.evidence, [reason]);
+  }
+  for (const outcome of ["pass", "observe", "over_limit", "block"] as const) {
+    assert.equal(inspect({ stopHook: { outcome, reason } })?.status, "pass", outcome);
+  }
+  assert.equal(inspect({})?.status, "not_applicable");
+  const off = configOf({ modes: { stopHook: "off" } });
+  assert.equal(inspect({ config: off })?.status, "not_applicable");
+  // 評価役には当てない
+  assert.equal(
+    byId(inspectTrace(traceOf(), context({ role: "evaluator" })), "stop_hook_completed"),
+    undefined,
+  );
+});
+
+test("打ち切られた hook は、hook に止められた操作に数えない（#410）", () => {
+  const trace = traceOf({
+    kind: "hook",
+    afterSeq: 0,
+    event: "Stop",
+    name: "Stop",
+    decision: "cancelled",
+    reason: "打ち切った",
+  });
+  assert.equal(byId(inspectTrace(trace, context()), "hook_blocked")?.status, "pass");
 });
