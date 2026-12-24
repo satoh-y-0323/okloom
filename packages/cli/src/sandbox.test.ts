@@ -1312,7 +1312,11 @@ test("範囲：作業役の前の setup の後は元に書けず、範囲の中�
       gitCommonDir: join(dir, "git"),
       packs: loadPacks(),
       // 利用者の本物のブラウザの場所を見ない
-      env: { ...claudeEnv, PLAYWRIGHT_BROWSERS_PATH: join(dir, "no-browsers") },
+      env: {
+        ...claudeEnv,
+        PLAYWRIGHT_BROWSERS_PATH: join(dir, "no-browsers"),
+        XDG_RUNTIME_DIR: join(dir, "user-runtime"),
+      },
       platform: "linux",
       loadSrt: async () => fake.srt,
       srtVersion: () => SRT_VERSION,
@@ -1329,8 +1333,8 @@ test("範囲：作業役の前の setup の後は元に書けず、範囲の中�
 
   const base = session.scope("base-setup");
   const setup = await wrap(base.wrapper("setup", project));
-  assert.equal(setup.place, join(root, "base-new", "DEMO_CACHE"));
-  assert.ok(setup.files?.allowWrite.includes(join(root, "base-new")));
+  assert.equal(setup.place, join(root, "use-1", "DEMO_CACHE"));
+  assert.ok(setup.files?.allowWrite.includes(join(root, "use-1")));
   writeFileSync(join(setup.place, "a.txt"), "元");
   setup.finish();
   base.release();
@@ -1342,6 +1346,12 @@ test("範囲：作業役の前の setup の後は元に書けず、範囲の中�
   const alone = await wrap(session.wrapper("worker", project));
   assert.equal(first.place, second.place);
   assert.equal(first.place, outside.place, "外で動かす段でも移す");
+  assert.equal(first.place, setup.place, "前の段と同じパスで動く（#420）");
+  // 中で動くコマンドにだけ、空の実行中の場所を渡す（#420）
+  assert.match(first.env.XDG_RUNTIME_DIR ?? "", /-cache[\\/]run-\d+$/);
+  assert.ok(first.files?.allowWrite.includes(first.env.XDG_RUNTIME_DIR ?? ""));
+  assert.notEqual(first.env.XDG_RUNTIME_DIR, second.env.XDG_RUNTIME_DIR);
+  assert.equal(outside.env.XDG_RUNTIME_DIR, undefined);
   assert.notEqual(first.place, alone.place);
   assert.equal(readFileSync(join(alone.place, "a.txt"), "utf8"), "元");
   for (const files of [first.files, alone.files]) {

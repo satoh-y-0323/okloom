@@ -3,9 +3,15 @@
  *
  * 利用者の家のキャッシュは書かせず、置き場所を決める環境変数で、実行ごとの場所（作業役の worktree の隣の
  * `<worktree>-cache/`）に移す。中は次のように分ける。
- * - `base-new/`：作業役の起動の前の setup（ベースのコミットのコードだけが動く）が書く
- * - `base/`：その setup の後の「元」。新しいファイルに写し直して作り、その後はどの段からも書かせない
- * - `use-<n>/`：段に渡す場所。元からの写しで始め、使い終わったら消す。作業役が書いたものは、検証ゲートにも評価役にも届かない
+ * - `use-<n>/`：段に渡す場所。元からの写しで始め、使い終わったら消す。作業役が書いたものは、検証ゲートにも評価役にも届かない。
+ *   番号は、使っていない最小のものを使い回す。仮想環境や node_modules に置き場所の絶対パスを書く道具（Poetry・pnpm など）が、
+ *   後の段でも同じパスで動くようにするため（docs/decisions.md「#420」）。同時に使うもの（性能の比較の新旧など）は番号が分かれる
+ * - `base/`：作業役の起動の前の setup（ベースのコミットのコードだけが動く。`use-1` で動かす）の後の「元」。新しいファイルに
+ *   写し直して作り、その後はどの段からも書かせない
+ * - `run-<n>/`：中で動くコマンドの XDG_RUNTIME_DIR。起動ごとに空で始めて消す
+ *
+ * 消し切れなかった場所は使い回さず、CacheUnusableError で止める（run.ts が環境の失敗にする）。消すときと写すときは、
+ * リンクをたどらない
  *
  * どの環境変数を移すかは、スタックパックの `sandbox`（出典付き）と、設定の `sandbox.cacheEnv` で決める。ここは言語に依らない
  */
@@ -118,8 +124,11 @@ export function removeTree(dir: string): void {
   }
 }
 
-/** 置き場所の中に作るものの名前。ほかの名前があれば、Okloom の置き場所ではない */
-const ENTRY = /^(base|base-new|base-next|(use|tool)-\d+)$/;
+/** 利用者の実行中の場所を指す環境変数（https://specifications.freedesktop.org/basedir-spec/latest/） */
+export const RUNTIME_DIR_ENV = "XDG_RUNTIME_DIR";
+
+/** 置き場所の中に作るものの名前（base-new は前の版が使った）。ほかの名前があれば、Okloom の置き場所ではない */
+const ENTRY = /^(base|base-new|base-next|(use|tool|run)-\d+)$/;
 
 /**
  * 途中で止まった実行の置き場所を、`okloom clean` のために見つける。実行記録に書かれたパスだけでは消さず、中身が
@@ -139,22 +148,47 @@ function makeWritable(dir: string): void {
   }
 }
 
+/**
+ * 置き場所を用意できなかった（前の段が残したものを消し切れない・場所が別のものに替わっている・ディスクがいっぱいなど）。
+ * 残ったものを使って検証しないよう、実行を環境の失敗として止める。文は公開されることがあるので、手元のパスを書かない
+ */
+export class CacheUnusableError extends Error {
+  constructor(what: string, cause: unknown) {
+    const code = (cause as NodeJS.ErrnoException | null)?.code;
+    super(
+      `サンドボックスの依存のキャッシュの置き場所を用意できませんでした（${what}${code === undefined ? "" : `: ${code}`}）。前の段が残したものを検証に使わないよう、ここで止めました。残ったプロセスとディスクの空きを確かめてください`,
+      { cause },
+    );
+    this.name = "CacheUnusableError";
+  }
+}
+
 /** 段に渡す置き場所。dir の中だけを書ける場所に足し、env をコマンドの環境に足す */
 export type CacheUse = {
   readonly dir: string;
   readonly env: Readonly<Record<string, string>>;
-  /** 使い終わったら 1 回。base なら「元」にし、それ以外は消す（消せなければ、片付けの remove と okloom clean に任せる） */
+  /**
+   * 使い終わったら 1 回。base なら「元」にしてから消し、それ以外は消す。消せなければ残し、同じ場所を次に使うときに
+   * もう一度消す（それでも消せなければ CacheUnusableError）
+   */
   release(): void;
 };
+
+/** 取っておいた use-<n> の番号 */
+export type CacheSlot = { readonly number: number; free(): void };
 
 export type CacheStore = {
   readonly root: string;
   /** どの段からも書かせない「元」の場所 */
   readonly base: string;
-  /** 段に渡す場所を作る。base は作業役の起動の前の setup だけが使う */
-  open(kind: "base" | "use"): CacheUse;
+  /** 使っていない最小の番号を取る。use の release か free で返す */
+  reserve(): CacheSlot;
+  /** 段に渡す場所を作る。base は作業役の起動の前の setup だけが使う。slot を省略すると、ここで番号を取る */
+  open(kind: "base" | "use", slot?: CacheSlot): CacheUse;
   /** 道具を起動ごとに空の場所で動かすときの場所（テストの品質の道具） */
   empty(names: readonly string[]): CacheUse;
+  /** 中で動くコマンドに渡す、空の XDG_RUNTIME_DIR（利用者のソケットや印のある場所を使わせない） */
+  runtime(): CacheUse;
   remove(): void;
 };
 
@@ -171,11 +205,50 @@ export function openCacheStore(options: {
   const { root, vars, fixedEnv } = options;
   const base = join(root, "base");
   if (!options.reuse) removeTree(root);
+  const once = (action: () => unknown): (() => void) => {
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      action();
+    };
+  };
+  /** 起動ごとに番号を進める場所（tool・run） */
   let count = 0;
+  /** 使っている use-<n> の番号 */
+  const slots = new Set<number>();
+  const reserve = (): CacheSlot => {
+    let number = 1;
+    while (slots.has(number)) number += 1;
+    slots.add(number);
+    return { number, free: once(() => slots.delete(number)) };
+  };
+  const isRealDir = (path: string): boolean =>
+    lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+  const identityOf = (path: string): string => {
+    const { dev, ino } = lstatSync(path);
+    return `${dev}:${ino}`;
+  };
+  /** 作ったときの root。中のコマンドが root を動かせる場所（許した一時ディレクトリの中など）で、替えられたのを見つける */
+  let identity: string | null = null;
+  const isOwnRoot = (): boolean =>
+    isRealDir(root) && (identity === null || identityOf(root) === identity);
+  /** 置き場所の操作を動かし、失敗を CacheUnusableError にする */
+  const guarded = <T>(what: string, action: () => T): T => {
+    try {
+      return action();
+    } catch (error) {
+      if (error instanceof CacheUnusableError) throw error;
+      throw new CacheUnusableError(what, error);
+    }
+  };
   const create = (name: string, names: readonly string[]): string => {
     const dir = join(root, name);
-    mkdirSync(root, { recursive: true, mode: 0o700 });
+    if (identity === null) mkdirSync(root, { recursive: true, mode: 0o700 });
+    if (!isOwnRoot()) throw new CacheUnusableError("場所が別のものに替わっています", null);
+    identity ??= identityOf(root);
     removeTree(dir);
+    // 消した後にまた作られていれば（残ったプロセスなど）、ここで落ちる
     mkdirSync(dir, { mode: 0o700 });
     for (const variable of names) mkdirSync(join(dir, variable));
     return dir;
@@ -184,22 +257,13 @@ export function openCacheStore(options: {
     ...fixedEnv,
     ...Object.fromEntries(names.map((name) => [name, join(dir, name)])),
   });
-  const once = (action: () => void): (() => void) => {
-    let done = false;
-    return () => {
-      if (done) return;
-      done = true;
-      action();
-    };
+  const discard = (dir: string): void => {
+    try {
+      if (isOwnRoot()) removeTree(dir);
+    } catch {
+      // 中に残ったプロセスがまだ書いているなど。同じ場所を次に使うときに、もう一度消す
+    }
   };
-  const discard = (dir: string): (() => void) =>
-    once(() => {
-      try {
-        removeTree(dir);
-      } catch {
-        // 中に残ったプロセスがまだ書いているなど。結末は変えない
-      }
-    });
   const names = vars.map((v) => v.env);
   /** 置き場所の中の項目を、リンクで並べる。同じ名前は先に置いたものを残す */
   const linkEntries = (from: string, to: string): void => {
@@ -216,47 +280,68 @@ export function openCacheStore(options: {
   /** setup が書いた場所を、新しいファイルに写し直して「元」にする。setup が作った依存とファイルの実体を分け合わない */
   const seal = (written: string): void => {
     const next = join(root, "base-next");
+    if (!isOwnRoot() || !isRealDir(written)) {
+      throw new CacheUnusableError("場所が別のものに替わっています", null);
+    }
     removeTree(next);
     mkdirSync(next, { mode: 0o700 });
     for (const { env, share } of vars) {
       const from = join(written, env);
-      if (!existsSync(from)) continue;
+      // リンクに替えられた場所は写さない（使う側には空の場所を渡す）
+      if (!isRealDir(from)) continue;
       if (share === "link") renameSync(from, join(next, env));
       else copyTree(from, join(next, env), { from: written, to: base });
     }
     removeTree(base);
     renameSync(next, base);
-    removeTree(written);
   };
   return {
     root,
     base,
-    open(kind) {
-      if (kind === "base") {
-        const dir = create("base-new", names);
+    reserve,
+    open(kind, slot = reserve()) {
+      const name = `use-${slot.number}`;
+      const prepare = (): CacheUse => {
+        const dir = create(name, []);
         for (const { env, share, userDir } of vars) {
-          if (share === "link" && userDir !== null) linkEntries(userDir, join(dir, env));
+          const from = join(base, env);
+          const to = join(dir, env);
+          const sealed = kind === "use" && isRealDir(from);
+          if (share === "copy" && sealed) copyTree(from, to, { from: base, to: dir });
+          else mkdirSync(to);
+          if (share === "link") {
+            if (sealed) linkEntries(from, to);
+            if (userDir !== null) linkEntries(userDir, to);
+          }
         }
-        return { dir, env: envOf(dir, names), release: once(() => seal(dir)) };
+        const release = once(() => {
+          try {
+            if (kind === "base") guarded("base", () => seal(dir));
+          } finally {
+            discard(dir);
+            slot.free();
+          }
+        });
+        return { dir, env: envOf(dir, names), release };
+      };
+      try {
+        return guarded(name, prepare);
+      } catch (error) {
+        slot.free();
+        throw error;
       }
-      count += 1;
-      const dir = create(`use-${count}`, []);
-      for (const { env, share, userDir } of vars) {
-        const from = join(base, env);
-        const to = join(dir, env);
-        if (share === "copy" && existsSync(from)) copyTree(from, to, { from: base, to: dir });
-        else mkdirSync(to);
-        if (share === "link") {
-          linkEntries(from, to);
-          if (userDir !== null) linkEntries(userDir, to);
-        }
-      }
-      return { dir, env: envOf(dir, names), release: discard(dir) };
     },
     empty(toolNames) {
       count += 1;
-      const dir = create(`tool-${count}`, toolNames);
-      return { dir, env: envOf(dir, toolNames), release: discard(dir) };
+      const name = `tool-${count}`;
+      const dir = guarded(name, () => create(name, toolNames));
+      return { dir, env: envOf(dir, toolNames), release: once(() => discard(dir)) };
+    },
+    runtime() {
+      count += 1;
+      const name = `run-${count}`;
+      const dir = guarded(name, () => create(name, []));
+      return { dir, env: { [RUNTIME_DIR_ENV]: dir }, release: once(() => discard(dir)) };
     },
     remove: () => removeTree(root),
   };

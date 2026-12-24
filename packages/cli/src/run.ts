@@ -178,6 +178,7 @@ import {
 } from "./perf.ts";
 import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
 import {
+  CACHE_FAILURE_KIND,
   consecutiveEnvironmentFailures,
   formatQuarantineComment,
   isEnvironmentFailureKind,
@@ -234,6 +235,7 @@ import {
   sandboxOutsideItems,
   sandboxUnverifiedItems,
 } from "./sandbox.ts";
+import { CacheUnusableError } from "./sandbox-cache.ts";
 import { loadPacks, stackNotesAtRef } from "./stack-pack.ts";
 import {
   formatStagingFeedback,
@@ -1693,6 +1695,7 @@ export function finishOf(log: RunLog, baseCommit: string, worktree: string): Fin
 
 /** claude か setup が環境のせいで動けなかったときの、結末の理由 */
 export function environmentFailureReason(failure: EnvironmentFailureRecord): string {
+  if (failure.kind === CACHE_FAILURE_KIND) return failure.reason;
   if (failure.role === "setup") {
     return `作業役の起動の前の setup が落ちたので、作業役を起動しませんでした（${failure.kind}）: ${failure.reason}`;
   }
@@ -1926,8 +1929,21 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     return await runAttempts(context, cleanups, sandbox);
   } catch (error) {
     // 作業役の動いた worktree の設定が変わっていたら、git を動かさずに人に回す
-    if (!(error instanceof WorktreeChangedError)) throw error;
-    return context.outlet.handOff(error.message);
+    if (error instanceof WorktreeChangedError) return context.outlet.handOff(error.message);
+    // 前の段が残したキャッシュを使って検証しないよう、環境の失敗として止める（docs/decisions.md「#420」）
+    if (!(error instanceof CacheUnusableError)) throw error;
+    context.output.stderr(`okloom: ${error.message}\n`);
+    let head: string;
+    try {
+      head = git(["rev-parse", "HEAD"], context.worktree);
+    } catch (changed) {
+      if (!(changed instanceof WorktreeChangedError)) throw changed;
+      return context.outlet.handOff(changed.message);
+    }
+    return context.outlet.returnIssue(
+      { role: "setup", kind: CACHE_FAILURE_KIND, reason: error.message },
+      head,
+    );
   } finally {
     for (const cleanup of cleanups) cleanup();
     await sandbox.close();
@@ -2686,7 +2702,8 @@ async function runAttempts(
           output.stdout(
             `${attempt} 回目：新旧の性能を測ります（新旧それぞれ暖機 1 回と ${perfSettings.runs} 回を交互に）\n`,
           );
-          const scopes = { old: sandbox.scope("group"), new: sandbox.scope("group") };
+          // 候補の範囲を先に始めて、依存を入れた検証ゲートと同じパスのキャッシュで動かす（docs/decisions.md「#420」）
+          const scopes = { new: sandbox.scope("group"), old: sandbox.scope("group") };
           const wrappers = perfWrappers(scopes, base, workDir, join(runDir, perfDir));
           const measured = await measurePerf({
             settings: perfSettings,

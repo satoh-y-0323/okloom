@@ -27,6 +27,7 @@ import {
   type CacheVar,
   cacheRootOf,
   openCacheStore,
+  RUNTIME_DIR_ENV,
   userCacheDir,
 } from "./sandbox-cache.ts";
 import type { CacheShare, PackDownload, PackKnownFailure, StackPack } from "./stack-pack.ts";
@@ -1186,9 +1187,17 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     baseSetup: boolean,
   ): CommandWrapper => {
     /** 起動 1 回の置き場所。複雑さの道具は、プロジェクトの依存を使わない */
-    const openCaches = (): { uses: CacheUse[]; env: Record<string, string>; done: () => void } => {
+    const openCaches = (
+      inside: boolean,
+    ): { uses: CacheUse[]; env: Record<string, string>; done: () => void } => {
       const own: CacheUse[] = [];
       const uses: CacheUse[] = [];
+      // 利用者の実行中の場所には書けず、ソケットにもつながらない。外で動かす段には渡さない（docs/decisions.md「#420」）
+      if (inside && (options.env[RUNTIME_DIR_ENV] ?? "") !== "") {
+        const use = caches.runtime();
+        own.push(use);
+        uses.push(use);
+      }
       if (stage !== "complexity" && plan.moved.length > 0) {
         const use = cache === null ? caches.open("use") : cache();
         if (cache === null) own.push(use);
@@ -1212,7 +1221,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
       return {
         inside: false,
         wrap: async (command) => {
-          const opened = openCaches();
+          const opened = openCaches(false);
           entries.push({
             stage,
             command: command.slice(0, COMMAND_CHARS),
@@ -1243,7 +1252,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           for (const name of [...CLAUDE_WRITABLE, PLUGIN_DATA_DIR])
             mkdirSync(join(claudeDir, name), { recursive: true });
         }
-        const opened = openCaches();
+        const opened = openCaches(true);
         try {
           const scope = scopeOf(stage, cwd, [
             ...(extra.writable ?? []),
@@ -1296,9 +1305,11 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     wrapper: (stage, cwd, extra = {}) => wrapperIn(stage, cwd, extra, null, false),
     scope(kind) {
       const baseSetup = kind === "base-setup";
+      // 番号は範囲を始めた順に取る。同時に使う範囲のうち、先に始めたものがほかの段と同じパスで動く
+      const slot = caches.reserve();
       let use: CacheUse | null = null;
       const cache = (): CacheUse => {
-        use ??= caches.open(baseSetup ? "base" : "use");
+        use ??= caches.open(baseSetup ? "base" : "use", slot);
         return use;
       };
       return {
@@ -1308,7 +1319,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           return { ...this, release: () => {} };
         },
         wrapper: (stage, cwd, extra = {}) => wrapperIn(stage, cwd, extra, cache, baseSetup),
-        release: () => use?.release(),
+        release: () => (use === null ? slot.free() : use.release()),
       };
     },
     async failureNote(logPath) {

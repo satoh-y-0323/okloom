@@ -633,7 +633,6 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
       ? options
       : { ...options, env: { ...(options.env ?? process.env), ...wrapped.env } };
   const exit = await execute(invocation, args, launched, collector, job, wrapped);
-  wrapped?.finish();
   // 正常に終わったとき・時間切れ・費用の上限のどれでも、残ったプロセスを止めてから記録を書く（decisions.md「M5 #185」）
   const leftoverProcesses =
     options.cleanupDir === undefined
@@ -644,6 +643,8 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
           jobWarning: jobWarning ?? exit.jobWarning,
           env: options.env ?? process.env,
         });
+  // 残ったプロセスを止めてから片付ける。先に消すと、依存のキャッシュの同じ場所を使う次の段に書かれる（decisions.md「#420」）
+  wrapped?.finish();
   const trace = writeTrace(options.traceFile, collector);
   const parsed = exit.resultLine === undefined ? undefined : parseOutput(exit.resultLine);
   const base = {

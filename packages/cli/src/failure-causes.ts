@@ -114,6 +114,8 @@ export type FailureItem = {
 export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "runner.failed": "ランナーの失敗（git・gh・事例を始められないなど）",
   "environment.setup_failed": "環境：作業役の起動の前の setup が落ちた",
+  "environment.sandbox_cache_unusable":
+    "環境：サンドボックスの依存のキャッシュの置き場所を用意できなかった",
   "environment.sandbox_unsupported":
     "環境：サンドボックスの中では動かないと分かっているもので落ちた",
   "budget.cost": "費用の上限に達した",

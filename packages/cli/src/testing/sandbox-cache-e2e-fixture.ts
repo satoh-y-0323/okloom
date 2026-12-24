@@ -8,6 +8,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { FakeRun } from "./fake-claude.ts";
+import { leftMarker } from "./left-process.ts";
 import {
   CHECK,
   configOf,
@@ -40,11 +41,12 @@ mkdirSync(tools, { recursive: true });
 const demoFile = join(tools, "demo.mjs");
 writeFileSync(
   demoFile,
-  `import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+  `import { spawn } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 const works = (action) => { try { action(); return true; } catch { return false; } };
-export function demo(stage, { plant = false } = {}) {
+export function demo(stage, { plant = false, linger = false, relink = null } = {}) {
   const place = process.env.DEMO_CACHE ?? join(homedir(), ".demo-tool");
   mkdirSync(place, { recursive: true });
   const found = readdirSync(place).sort();
@@ -59,12 +61,27 @@ export function demo(stage, { plant = false } = {}) {
     writeFileSync(join(place, "planted.txt"), stage);
     writeFileSync(kept, stage);
   }
+  if (linger && process.env.SANDBOX_RUNTIME === "1") {
+    // コマンドラインに worktree も置き場所も出ない、置き場所の中で動き続けるプロセス
+    const pidFile = join(dirname(process.env.DEMO_LOG), "linger.pid");
+    const child = spawn(process.execPath, ["-e", process.env.DEMO_LINGER], { cwd: place, detached: true, stdio: "ignore" });
+    writeFileSync(pidFile, String(child.pid));
+    child.unref();
+  }
+  if (relink !== null && process.env.SANDBOX_RUNTIME === "1") {
+    renameSync(place, place + "-old");
+    symlinkSync(relink, place);
+  }
   appendFileSync(process.env.DEMO_LOG, JSON.stringify({ stage, inside: process.env.SANDBOX_RUNTIME === "1", place, found, content, wroteBase }) + "\\n");
   return { found, install: () => writeFileSync(kept, "setup") };
 }
 if (process.argv[2] !== undefined) demo(process.argv[2], JSON.parse(process.argv[3]));
 `,
 );
+
+/** 置き場所ができ直すたびに書き込む、終わらないプロセス。止められなかったときの安全の上限で終わる */
+const lingerCode = (pidFile: string): string =>
+  `const fs = require("fs"); setInterval(() => { try { fs.writeFileSync(process.env.DEMO_CACHE + "/late.txt", "x"); } catch {} }, 5); setTimeout(() => process.exit(), 120000); // ${leftMarker(pidFile)}`;
 
 const demoImport = "const { demo } = await import(process.env.DEMO_MODULE);\n";
 /** ベースの setup は通り、版を上げた後の setup は、作業役の前の setup にだけ許す取得先に取りに行く */
@@ -84,7 +101,10 @@ const NO_CHROMIUM = `if (process.env.SANDBOX_RUNTIME === "1") {
 `;
 
 /** 道具を claude の段（作業役・評価役）の中で動かす台本 */
-export const tryDemo = (stage: string, options: { readonly plant?: true }): Partial<FakeRun> => ({
+export const tryDemo = (
+  stage: string,
+  options: { readonly plant?: true; readonly linger?: true; readonly relink?: string },
+): Partial<FakeRun> => ({
   tryCommands: [
     { name: stage, command: [process.execPath, demoFile, stage, JSON.stringify(options)] },
   ],
@@ -137,6 +157,7 @@ export function cacheProject(
       f.gh([issueOf(issue)]);
       return runSync(f, "app", runs, [], {
         DEMO_LOG: log,
+        DEMO_LINGER: lingerCode(join(f.dir, "linger.pid")),
         DEMO_MODULE: pathToFileURL(demoFile).href,
         ...(options.homeCache === true ? {} : { DEMO_CACHE: userDir }),
       });
