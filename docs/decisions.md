@@ -3089,7 +3089,7 @@ main の CI（コミット 9f64dfa）で、`xvfb-run -a` の中で続けて起�
 | 項目 | 決定 | 理由 |
 |---|---|---|
 | 直し方 | `xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset" <コマンド>` で動かす。CI の 2 か所と、サンプルの README・verify スキルの `desktop.md`・`okloom init` が claude に渡すデスクトップの印の説明・ガイドの日英をこの形にそろえる | リセットそのものをなくすので、時間に頼らない。待ち時間・やり直し・上限は変えない。`--server-args` は `xvfb-run` の既定の引数（`-screen 0 1280x1024x24`）を置き換えるので（`xvfb-run` の中身で確かめた）、画面の大きさも書く。`-nolisten tcp` と認証は、置き換えても `xvfb-run` が付ける |
-| コマンドの見分け | PreToolUse hook（`shell-writes.ts`）と、道具の知識のない言語の種類の見分け（`command-discovery.ts` の `classifyForeign`）が、`xvfb-run` とそのオプションを外して中のコマンドを読む | 前からの書き方 `xvfb-run -a` でも、hook は中の `git push`・保護されたパスの書き換え・秘密らしいファイルの読み取りを見ていなかった。知らない言語の check は「決めていないコマンド」になっていた。CI の定義の読み取り・ほかの種類の見分け・本番に触れるコマンドの判定は、新しい書き方でも前と同じに読めたので変えない |
+| コマンドの見分け | PreToolUse hook（`shell-writes.ts`）と、道具の知識のない言語の種類の見分け（`command-discovery.ts` の `classifyForeign`）が、`xvfb-run` とそのオプションを外して中のコマンドを読む | `--server-args` の付いた書き方でも、中のコマンドで判定するため |
 
 `-noreset` では、前のアプリが画面に残した状態（ルートウィンドウのプロパティなど）が次のアプリにも見える。ふつうのデスクトップと同じで、サンプルの E2E を 4 回ずつ（20 件）続けて動かして全部通ることを確かめた。
 
