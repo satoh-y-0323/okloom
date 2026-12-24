@@ -114,6 +114,11 @@ export function classifyHosts(
 export type Observer = {
   /** 包んで 1 回動かす。包まない段か、包めなかったら null */
   run(source: HostSource, cwd: string, timeoutMs: number): Promise<Attempt | null>;
+  /**
+   * 依存のキャッシュなどの置き場所を、中では実行ごとの場所に移しているか（#407）。移していれば、中の setup が入れたもの
+   * （Poetry の仮想環境・ブラウザなど）は、外で動かす check と E2E から見えない
+   */
+  readonly movesCaches: boolean;
   result(): SandboxObservation;
   close(): Promise<void>;
 };
@@ -166,6 +171,7 @@ export async function openObserver(options: {
   return {
     ok: true,
     observer: {
+      movesCaches: (session.record().caches ?? []).some((cache) => cache.place === "moved"),
       async run(source, cwd, timeoutMs) {
         if ((settings.outside as readonly string[]).includes(source.stage)) {
           outside.add(source.stage);

@@ -279,9 +279,10 @@ test("--commands --run：observe で止めるはずだった接続先を、根�
     // llm.corp.example は人が書いたもの。案から落とさず、根拠の一覧には出さない
     sandbox: { allow: ["llm.corp.example", "worker-only.example.com"] },
   });
-  // setup は observe の 1 回だけ。check と E2E は外で 2 回ずつ動かした後に、observe で 1 回ずつ
+  // setup は observe の後に外でも 1 回（中で入れたものは、移した置き場所にあって外から見えない。#420）。check と E2E は外で 2 回ずつ動かした後に、observe で 1 回ずつ
   assert.deepEqual(calls, [
     "中 npm ci",
+    "外 npm ci",
     "外 npm run lint",
     "外 npm run test",
     "外 npm run e2e",

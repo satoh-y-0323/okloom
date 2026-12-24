@@ -133,6 +133,11 @@ test("本物の srt の observe で、check がつなごうとした接続先を
       "",
     ].join("\n"),
   );
+  // 書けなくても続けて通るコマンドは、書き込みを止めた場所だけを示す
+  writeFileSync(
+    join(repo, "e2e.cjs"),
+    `${files["e2e.cjs"]}try { fs.writeFileSync(require("node:path").join(require("node:os").homedir(), ".tool-421"), "x"); } catch {}\n`,
+  );
   commit();
   const blocked = init(["--commands", "--run", "--runs", "1"]);
   const after = (
@@ -147,5 +152,10 @@ test("本物の srt の observe で、check がつなごうとした接続先を
     ["npm run lint"],
     blocked.detail,
   );
+  // macOS は OS のログに残らないことがある
+  if (process.platform === "linux") {
+    const e2e = after.sandboxEnforce.commands.find((c) => c.stage === "e2e");
+    assert.deepEqual(e2e?.blockedPlaces, ["~/.tool-421"], blocked.detail);
+  }
   assert.match(failed[0]?.note ?? "", /~\/\.tool-420.*sandbox\.cacheEnv/, blocked.detail);
 });

@@ -27,6 +27,7 @@ import {
 } from "./readiness.ts";
 import { withRealPath } from "./real-path.ts";
 import {
+  deniedPlaces,
   type openSandbox,
   SANDBOX_CWD_WRITABLE,
   type SandboxScope,
@@ -47,6 +48,11 @@ export type EnforceCommand = {
   readonly outside?: true;
   /** 落ちた原因の心当たりと直し方。心当たりがなければ、分からないことと確かめ方。通ったら null */
   readonly note: string | null;
+  /**
+   * 通ったが、書き込みを止めた家のディレクトリの中の置き場所。この機械にあるもので足りただけなら、依存を変えると落ちうる。
+   * なければ書かない
+   */
+  readonly blockedPlaces?: readonly string[];
 };
 
 /** 1 つのプロジェクトの、enforce で確かめた記録（readiness.json の projects[].sandboxEnforce） */
@@ -227,7 +233,15 @@ export async function checkEnforce(options: {
         group.release();
       }
     }
+    await session.settle();
     const record = session.record();
+    if (record.commands.length === commands.length) {
+      for (const [index, command] of commands.entries()) {
+        const places = deniedPlaces(record.commands[index]?.denied ?? []);
+        if (command.outcome === "pass" && places.length > 0)
+          commands[index] = { ...command, blockedPlaces: places };
+      }
+    }
     const version = srtVersionProblem(record.srt);
     if (version !== null) reasons.push(version);
     if (record.cwdWritable === true) reasons.push(SANDBOX_CWD_WRITABLE);
@@ -310,6 +324,12 @@ export function enforceLines(check: SandboxEnforceCheck): string[] {
         `  - ${STAGE_LABELS[c.stage]}：${verdictLabel(c.outcome)} \`${c.command}\`${c.outside === true ? "（サンドボックスの外）" : ""}${c.note === null ? "" : `。${c.note}`}`,
     ),
   );
+  const blocked = [...new Set(check.commands.flatMap((c) => c.blockedPlaces ?? []))];
+  if (blocked.length > 0) {
+    lines.push(
+      `- 通ったが、家のディレクトリへの書き込みを止めた（${blocked.map((p) => `\`${p}\``).join("、")}）。この機械にあるキャッシュで足りただけなら、依存を変えたときに落ちる。依存の道具の置き場所なら、それを決める環境変数の名前を \`sandbox.cacheEnv\` に足す`,
+    );
+  }
   if (check.written !== null) {
     lines.push(
       `- 設定に人が書いた \`modes.sandbox\`（\`${check.written}\`）は、案でも変えていない`,

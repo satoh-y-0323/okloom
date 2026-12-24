@@ -561,8 +561,8 @@ export function verdictLabel(verdict: Verdict): string {
  * check と E2E は、全部を 1 巡ずつ runs 回繰り返す（前の回の結果が後の回に響くものも見つけるため）。
  * 1 回目に「コマンドがない」になったものは繰り返さない。E2E の 1 回目の前後で、作ったファイルを証拠として拾う。
  *
- * observer があれば（#374）、setup は先に observe で動かし、落ちたときだけサンドボックスの外で動かし直す（外で先に動かすと、取ってきた
- * 依存のキャッシュで接続先が見えなくなる）。check と E2E は、外で全部通ったものだけを終わりに 1 回ずつ observe で動かす。
+ * observer があれば（#374）、setup は先に observe で動かす（外で先に動かすと、取ってきた依存のキャッシュで接続先が見えなくなる）。
+ * 落ちたときと、置き場所を中だけ移しているとき（中で入れたものが外の check と E2E から見えない。#420）は、続けて外で動かし直す。check と E2E は、外で全部通ったものだけを終わりに 1 回ずつ observe で動かす。
  */
 export async function runProject(
   project: ProjectCommands,
@@ -692,7 +692,11 @@ export async function runProject(
       continue;
     }
     const observed = await observe(candidate);
-    if (observed !== null && outcomeOf(observed) === "pass") {
+    if (
+      observed !== null &&
+      outcomeOf(observed) === "pass" &&
+      options.observer?.movesCaches !== true
+    ) {
       const entry = state.get(candidate);
       entry?.attempts.push(observed);
       entry?.outcomes.push("pass");
