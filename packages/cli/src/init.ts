@@ -23,7 +23,7 @@
  *
  * すでにファイルがあれば上書きせず、いま検出した結果との違いを表示する（`--force` で作り直す）。
  * 手元に書くのは `.okloom/stack.json`・`.okloom/readiness.json` と、プロジェクトごとの `.okloom/baseline.json` だけで、
- * コミット・ブランチ・PR を作るのは `--project-layer --run` と `--scaffold --run` だけ（手元の作業ツリーとブランチは変えない）。
+ * コミット・ブランチ・PR を作るのは `--project-layer --run`・`--scaffold --run`・`--first-e2e --run` だけ（手元の作業ツリーとブランチは変えない）。
  */
 import { existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -33,6 +33,7 @@ import type { Output } from "./cli.ts";
 import { isCommandTimeoutSeconds, MAX_COMMAND_TIMEOUT_SECONDS } from "./config.ts";
 import { baselineInitCommand } from "./init-baseline.ts";
 import { commandsCommand, DROP_PROJECT_HINT } from "./init-commands.ts";
+import { firstE2eCommand, firstE2eVerifyCommand } from "./init-first-e2e.ts";
 import { packsCommand } from "./init-packs.ts";
 import { projectLayerCommand } from "./init-project-layer.ts";
 import { scaffoldCommand, scaffoldVerifyCommand } from "./init-scaffold.ts";
@@ -61,7 +62,7 @@ export const INIT_HELP = `使い方: okloom init [オプション]
 版などを自動で調べるのは Node.js と Python で、ほかの言語も同じ流れで進める（足りないことは人が書く）。
 見つからないものは「不明」、根拠どうしが食い違うものは「食い違い」と示し、推測で埋めない。
 書くのはこのファイルだけで、コミット・ブランチ・PR は作らない（作るのは --project-layer --run と
---scaffold --run だけ）。
+--scaffold --run・--first-e2e --run だけ）。
 
 確認の流れ:
   1. okloom init で検出し、${STACK_FILE} を作る（未確認）
@@ -147,6 +148,17 @@ export const INIT_HELP = `使い方: okloom init [オプション]
   あれば okloom:needs-human も付ける。
   --scaffold-verify <setup|check|e2e> は、検証ゲートが中で動かす確かめ（利用者は使わない）。
 
+最初の E2E（--first-e2e）:
+  E2E のない既存のアプリに、本物のアプリを動かして主な操作を確かめる E2E を作る。--run を付けると、origin のベースの
+  ブランチから worktree に作業ブランチ okloom/first-e2e-<実行 ID> を作り、okloom run と同じ試行のループで作業役に
+  作らせる。E2E は新しいディレクトリの中に閉じ、いまある依存の定義ファイルは変えない。いまある check のうち、ベースで
+  落ちるものは外して PR に示す。Okloom は、そのままで 2 回続けて通るか・プロセスを残さないか・利用者のデータの置き場所が
+  変わらないかを見てから、アプリのコードを一時的に 1 か所ずつ壊し、狙ったテストが落ちるかを確かめる（壊した変更は
+  残さない）。評価役の判定の後、E2E のコマンドを ${STACK_FILE} の commands に書き、okloom:needs-review の PR を
+  作る（自動マージしない）。確かめられなかったこと（この機械で動かせない OS など）があれば okloom:needs-human も付ける。
+  E2E がもう見つかっているプロジェクトは断る。
+  --first-e2e-verify <file> は、検証ゲートが中で動かす確かめ（利用者は使わない）。
+
 終了コード: 0 = 書いた・確定した・違いを表示した・計画を表示した・動かして報告した、1 = 失敗した
 （確定では、食い違いが残っているときも）
 
@@ -167,10 +179,13 @@ export const INIT_HELP = `使い方: okloom init [オプション]
                  プロジェクト層と設定を作る計画を表示する（${STACK_FILE} の確定と ${READINESS_FILE} が要る）
   --scaffold     新規アプリの骨組みを作る計画を表示する（${STACK_FILE} の確定が要る。リポジトリのルートで動かす）
   --adr <path>   --scaffold の入力にする ADR（リポジトリのルートからのパス。okloom poc が作るもの）
+  --first-e2e    最初の E2E を作る計画を表示する（${STACK_FILE} の確定が要る）
+  --project <path>
+                 --first-e2e の対象のプロジェクト（${STACK_FILE} の path。1 つだけなら省ける）
   --base <branch>
-                 --project-layer・--scaffold の PR のベース（既定は origin の既定のブランチ。refs/remotes/origin/HEAD がなければ git ls-remote・gh で調べる）
-  --repo <o/r>   --project-layer・--scaffold の PR を作るリポジトリ（既定は gh が origin から決める）
-  --run          --commands・--baseline・--project-layer・--scaffold の計画どおりに動かす
+                 --project-layer・--scaffold・--first-e2e の PR のベース（既定は origin の既定のブランチ。refs/remotes/origin/HEAD がなければ git ls-remote・gh で調べる）
+  --repo <o/r>   --project-layer・--scaffold・--first-e2e の PR を作るリポジトリ（既定は gh が origin から決める）
+  --run          --commands・--baseline・--project-layer・--scaffold・--first-e2e の計画どおりに動かす
   --runs <回数>  check と E2E（--baseline では入力）を動かす回数（既定は ${DEFAULT_RUNS}）
   --timeout <秒> 1 回のコマンドの時間の上限（1〜86400。既定は ${DEFAULT_TIMEOUT_SECONDS}。--commands では、
                  既定と違えば設定の案の commandTimeoutSeconds に入れる。--baseline では 1 つの入力の上限で、
@@ -336,6 +351,9 @@ export function initCommand(
     scaffold?: boolean;
     adr?: string;
     "scaffold-verify"?: string;
+    "first-e2e"?: boolean;
+    "first-e2e-verify"?: string;
+    project?: string;
     base?: string;
     repo?: string;
     run?: boolean;
@@ -359,6 +377,9 @@ export function initCommand(
         scaffold: { type: "boolean" },
         adr: { type: "string" },
         "scaffold-verify": { type: "string" },
+        "first-e2e": { type: "boolean" },
+        "first-e2e-verify": { type: "string" },
+        project: { type: "string" },
         base: { type: "string" },
         repo: { type: "string" },
         run: { type: "boolean" },
@@ -387,17 +408,61 @@ export function initCommand(
   if (values["scaffold-verify"] !== undefined) {
     return scaffoldVerifyCommand(values["scaffold-verify"], root, output);
   }
+  if (values["first-e2e-verify"] !== undefined) {
+    return firstE2eVerifyCommand(resolve(values["first-e2e-verify"]), root, output);
+  }
   const layer = values["project-layer"] === true;
+  const firstE2e = values["first-e2e"] === true;
+  if (values.project !== undefined && !firstE2e) {
+    output.stderr("okloom init: --project は --first-e2e と一緒に使ってください\n");
+    return 1;
+  }
   const scaffold = values.scaffold === true;
   if (values.adr !== undefined && !scaffold) {
     output.stderr("okloom init: --adr は --scaffold と一緒に使ってください\n");
     return 1;
   }
-  if ((values.base !== undefined || values.repo !== undefined) && !layer && !scaffold) {
+  if (
+    (values.base !== undefined || values.repo !== undefined) &&
+    !layer &&
+    !scaffold &&
+    !firstE2e
+  ) {
     output.stderr(
-      "okloom init: --base・--repo は --project-layer か --scaffold と一緒に使ってください\n",
+      "okloom init: --base・--repo は --project-layer・--scaffold・--first-e2e のどれかと一緒に使ってください\n",
     );
     return 1;
+  }
+  if (firstE2e) {
+    if (
+      layer ||
+      scaffold ||
+      values.commands === true ||
+      values.baseline === true ||
+      values.packs === true ||
+      values.confirm === true ||
+      values.force === true ||
+      values["dry-run"] === true ||
+      values.json === true ||
+      values.runs !== undefined ||
+      values.timeout !== undefined
+    ) {
+      output.stderr(
+        "okloom init: --first-e2e は --run・--project・--base・--repo のほかのオプションと一緒に使えません\n",
+      );
+      return 1;
+    }
+    return firstE2eCommand(
+      {
+        root,
+        run: values.run === true,
+        project: values.project,
+        base: values.base,
+        repo: values.repo,
+        now,
+      },
+      output,
+    );
   }
   if (scaffold) {
     if (

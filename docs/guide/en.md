@@ -218,6 +218,38 @@ Languages without a bundled stack pack, such as Rust, Go or C#, reach `okloom ru
 
 Without a pack you do not get recommended settings, version notes, some of the test quality rules (3.12) or the default registries of the sandbox (3.13). To use the sandbox with enforce, write the environment variables that decide where dependencies are cached in `sandbox.cacheEnv` and the registry hosts in `sandbox.allow` (see "Other languages and tools" in 3.13). Only GitHub Actions definitions are read for CI.
 
+### 2.10 Creating the first E2E for an existing app that has none
+
+Okloom never skips E2E in unattended runs, so an app without E2E does not become ready. When `okloom init --commands`, `okloom ready` or the warning of `okloom run` says that no E2E was found, `okloom init --first-e2e` can create the first one.
+
+1. Confirm `.okloom/stack.json` with `okloom init` and `okloom init --confirm`, commit it and push it to origin
+2. Look at the plan, then run it
+
+```sh
+okloom init --first-e2e                          # show the plan (writes nothing)
+okloom init --first-e2e --run                    # create the E2E and open a PR
+okloom init --first-e2e --project apps/web --run # choose one when there are two or more projects
+```
+
+The worker creates, inside one new directory, an E2E that starts the real app and goes through its main operations. Okloom does not rely on what the worker claims; it checks the following itself.
+
+- With the app as it is, the E2E passes twice in a row, leaves no process behind, and does not change the place where the user's data lives
+- When one place in the app's code is broken, the startup test still passes and the targeted test fails. The app is broken only inside a throwaway worktree, which is deleted afterwards. If the E2E still passes on the broken app, the worker has to fix it
+- The existing check passes and the existing dependency files (`package.json` and so on) and the existing tests are unchanged. Changes outside the new directory are accepted only when the worker wrote a reason for them. Dependencies of the E2E tool go in a definition file inside the new directory
+
+The PR has a table of what was broken and which test failed, the changes to the app itself with reasons, the added dependencies, and a list of what is 「未確認」 (unverified). It is never merged automatically and always goes to a person with `okloom:needs-review`. In the following cases the PR says so and also gets `okloom:needs-human`.
+
+- Okloom has no data on how to drive the framework (it does not refuse; the worker looks it up on the official pages), or the way to drive it on this OS was not verified while developing Okloom
+- There is an OS this machine cannot run, or the tool cannot write its results as JUnit XML
+- The app's data cannot be moved to a temporary directory. The E2E is then not run even once, so that the user's data is not touched
+- A check already fails on the base commit and was left out
+- Settings for types, lint or tests (`tsconfig.json`, for example) were changed. The top of the PR says so too
+- `modes.sandbox` is `enforce` in the config, but the sandbox does not work here or some command ran outside it
+
+To decide the protections or the sandbox first, commit a `.okloom/config.json` without `e2e`; it then applies to creating the E2E as well (`okloom run` does need `e2e`).
+
+After merging, run `okloom init --commands --run` again. An existing `.okloom/config.json` is not rewritten, so add the `setup` and `e2e` values shown in the PR. Not available in trial mode (`--local`).
+
 ## 3. Daily operation
 
 ### 3.1 Writing an Issue

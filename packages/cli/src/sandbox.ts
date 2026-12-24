@@ -908,6 +908,21 @@ function plainSession(
   };
 }
 
+/**
+ * srt は、中のコマンドの TMPDIR をこの場所に向けるが、なければ作らない。一時ディレクトリを使うコマンド（E2E など）が
+ * 落ちないように、包む前に作る。作れなければ、いままでどおり中のコマンドの失敗として出る（docs/decisions.md「#432」）
+ */
+function ensureSrtTmpdir(): void {
+  if (process.platform === "win32") return;
+  try {
+    mkdirSync(process.env.CLAUDE_CODE_TMPDIR || process.env.CLAUDE_TMPDIR || "/tmp/claude", {
+      recursive: true,
+    });
+  } catch {
+    // 中のコマンドが使わなければ困らない
+  }
+}
+
 /** 包んだコマンドを 1 回動かし、終わるまで待つ。終了コードと標準エラーを返す（効くかの確かめ） */
 /** 起動できなければ started が false（作業ディレクトリがないなど） */
 function runProbe(
@@ -1302,6 +1317,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
       inside: true,
       wrap: async (command) => {
         const id = randomBytes(16).toString("base64url");
+        if (mode === "enforce") ensureSrtTmpdir();
         if (mode === "enforce" && (stage === "worker" || stage === "evaluator")) {
           // srt は、ない場所への許可を飛ばすので、先に作る
           for (const name of [...CLAUDE_WRITABLE, PLUGIN_DATA_DIR])

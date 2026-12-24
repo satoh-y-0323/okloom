@@ -368,6 +368,8 @@ export function commandAccess(args: readonly string[]): Access {
       if (has("--packs") || has("--commands") || has("--baseline") || has("--project-layer")) {
         return "read";
       }
+      // 計画の表示と、検証ゲートの中の確かめ（docs/decisions.md「#432」）
+      if (has("--first-e2e") || has("--first-e2e-verify")) return "read";
       // 検出だけの init は .okloom/stack.json を書く。--dry-run なら書かない
       return has("--dry-run") ? "read" : "write";
     }

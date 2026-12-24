@@ -1,0 +1,273 @@
+{
+  "version": 1,
+  "description": "枠組みごとの E2E の動かし方（最初の E2E を作る作業役に渡す。docs/decisions.md「#432」）。match は検出した枠組みの ID（.okloom/stack.json の名前）。platforms は OS ごとの動かし方で、verified は Okloom の開発で本物のアプリを動かして確かめた版・OS・日付・確かめ方（なければ null で、公式の文書を読んだだけ）、notVerified は確かめていないこと。この一覧にない枠組みも断らず、未確認として人に回す",
+  "methods": [
+    {
+      "id": "tauri",
+      "name": "Tauri 2",
+      "match": ["tauri"],
+      "kind": "desktop",
+      "notes": [
+        "ビルドしたアプリを起動して画面を操作する。フロントエンドだけをブラウザで開く形は、アプリの本体を通らないので E2E に数えない",
+        "インストーラーは要らない。`tauri build --debug --no-bundle` でアプリの実行ファイルだけを作れる"
+      ],
+      "platforms": {
+        "linux": {
+          "tools": [
+            "WebKitWebDriver（Debian 系のパッケージは webkit2gtk-driver。Ubuntu 26.04 では webkitgtk-webdriver）",
+            "Xvfb"
+          ],
+          "run": [
+            "WebKitWebDriver を起動し、capability の `webkitgtk:browserOptions.binary` にアプリの実行ファイルを渡して WebDriver で操作する",
+            "アプリには環境変数 `TAURI_WEBVIEW_AUTOMATION=true` を渡す（この環境変数が効くのは Linux だけ）"
+          ],
+          "headless": "`xvfb-run -a --server-args=\"-screen 0 1280x1024x24 -noreset\" <コマンド>` で包む。`-noreset` がないと、アプリを起動し直すときに画面への接続がまれに切れる（Okloom の #431 で、Ubuntu の Xvfb 21.1.22 で確かめた）",
+          "data": "XDG_DATA_HOME と XDG_CONFIG_HOME をテストごとの一時ディレクトリに向ける",
+          "appChanges": [],
+          "verified": {
+            "version": "Tauri 2.12",
+            "os": "Ubuntu 26.04（Xvfb の中）",
+            "date": "2026-12-24",
+            "how": "WebKitWebDriver からアプリを直接起動して操作できた"
+          },
+          "notVerified": ["データの置き場所の環境変数（公式の文書を読んだだけ）"]
+        },
+        "windows": {
+          "tools": ["Playwright（chromium.connectOverCDP。ブラウザの取得は要らない）"],
+          "run": [
+            "アプリに環境変数 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=<空いているポート>` を渡して起動し、`connectOverCDP` でつなぐ",
+            "`WEBVIEW2_USER_DATA_FOLDER` をテストごとの一時ディレクトリに向ける（移るのは WebView のデータだけ）"
+          ],
+          "headless": null,
+          "data": "APPDATA・LOCALAPPDATA を変えても、アプリのデータは利用者の本物の置き場所に書かれる。設定の `app.appDirectoriesOverride` を E2E のビルドのときだけ重ねて一時ディレクトリに移す（公式の形は `tauri build --config`。この項目のない古い版もある）。移せないときは、利用者のデータに触れる操作を動かさず、理由を報告に書く",
+          "appChanges": [],
+          "verified": {
+            "version": "Tauri 2.13.1（wry 0.58.2）",
+            "os": "Windows 11",
+            "date": "2026-12-24",
+            "how": "Playwright を CDP でつなぎ、入力・クリック・本文の読み取り・スクリーンショットと、終わった後にプロセスが残らないことを確かめた。APPDATA・LOCALAPPDATA を変えても本物の置き場所に書かれることと、環境変数 `TAURI_CONFIG` で設定を重ねた cargo のビルドなら移ることも確かめた"
+          },
+          "notVerified": [
+            "Edge WebDriver から操作する形",
+            "`tauri build --config` で設定を重ねる形"
+          ]
+        },
+        "macos": {
+          "tools": ["WebdriverIO と @wdio/tauri-service（埋め込みのサーバー）"],
+          "run": [
+            "WKWebView を外から操作する公式のドライバーはない。アプリにサーバーを埋め込むプラグイン `tauri-plugin-wdio-webdriver` を入れて WebdriverIO から操作する"
+          ],
+          "headless": null,
+          "data": "アプリのデータは `$HOME/Library/Application Support` の下。HOME をテストごとの一時ディレクトリに向ける",
+          "appChanges": [
+            "`tauri-plugin-wdio` と `tauri-plugin-wdio-webdriver` を依存に足し、デバッグのビルドのときだけ登録する",
+            "capabilities に `wdio:default` と `wdio-webdriver:default` を足し、`withGlobalTauri` を有効にする"
+          ],
+          "verified": null,
+          "notVerified": ["この OS での動かし方のすべて（公式の文書を読んだだけ）"]
+        }
+      },
+      "sources": [
+        {
+          "url": "https://v2.tauri.app/develop/tests/webdriver/",
+          "title": "Tauri: WebDriver",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://v2.tauri.app/develop/tests/webdriver/manual-setup/",
+          "title": "Tauri: WebDriver の手作業の準備",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://v2.tauri.app/develop/tests/webdriver/ci/",
+          "title": "Tauri: WebDriver の CI",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://v2.tauri.app/reference/environment-variables/",
+          "title": "Tauri: 環境変数",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://v2.tauri.app/reference/config/",
+          "title": "Tauri: 設定（appDirectoriesOverride）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://v2.tauri.app/reference/cli/",
+          "title": "Tauri: CLI（build の --debug・--no-bundle・--config）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.rs/tauri/latest/tauri/path/struct.PathResolver.html",
+          "title": "docs.rs: tauri の PathResolver（OS ごとのデータの置き場所）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://webdriver.io/docs/desktop-testing/tauri/plugin-setup",
+          "title": "WebdriverIO: Tauri のプラグインの準備",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://playwright.dev/docs/webview2",
+          "title": "Playwright: WebView2",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "electron",
+      "name": "Electron",
+      "match": ["electron"],
+      "kind": "desktop",
+      "notes": [
+        "Playwright の `_electron.launch` でアプリを起動し、`firstWindow()` の画面を操作する（Playwright では実験的な機能）",
+        "OS のダイアログは画面から操作できないので、`electronApp.evaluate()` で main プロセスの側を差し替える"
+      ],
+      "platforms": {
+        "linux": {
+          "tools": ["@playwright/test", "Xvfb"],
+          "run": ["`_electron.launch` でアプリを起動して操作する"],
+          "headless": "`xvfb-run -a --server-args=\"-screen 0 1280x1024x24 -noreset\" <コマンド>` で包む。`-noreset` がないと、アプリを起動し直すときに画面への接続がまれに切れる（Okloom の #431 で、Ubuntu の Xvfb 21.1.22 で確かめた）",
+          "data": "アプリが userData の置き場所を環境変数か引数で受け取れるなら、テストごとの一時ディレクトリを渡す",
+          "appChanges": [],
+          "verified": {
+            "version": "Electron 45.7.0・Playwright 1.65.2",
+            "os": "Ubuntu（CI の実行環境。xvfb-run の中）",
+            "date": "2026-12-24",
+            "how": "Okloom のサンプルアプリ（examples/desktop-ts）の E2E が CI で通った"
+          },
+          "notVerified": ["ほかの版の Electron と、データの置き場所を外から変えられないアプリ"]
+        },
+        "windows": {
+          "tools": ["@playwright/test"],
+          "run": ["`_electron.launch` でアプリを起動して操作する"],
+          "headless": null,
+          "data": "アプリが userData の置き場所を環境変数か引数で受け取れるなら、テストごとの一時ディレクトリを渡す",
+          "appChanges": [],
+          "verified": {
+            "version": "Electron 45.7.0・Playwright 1.65.2",
+            "os": "Windows（CI の実行環境）",
+            "date": "2026-12-24",
+            "how": "Okloom のサンプルアプリ（examples/desktop-ts）の E2E が CI で通った"
+          },
+          "notVerified": ["ほかの版の Electron と、データの置き場所を外から変えられないアプリ"]
+        },
+        "macos": {
+          "tools": ["@playwright/test"],
+          "run": ["`_electron.launch` でアプリを起動して操作する"],
+          "headless": null,
+          "data": "アプリが userData の置き場所を環境変数か引数で受け取れるなら、テストごとの一時ディレクトリを渡す",
+          "appChanges": [],
+          "verified": {
+            "version": "Electron 45.7.0・Playwright 1.65.2",
+            "os": "macOS（CI の実行環境）",
+            "date": "2026-12-24",
+            "how": "Okloom のサンプルアプリ（examples/desktop-ts）の E2E が CI で通った"
+          },
+          "notVerified": ["ほかの版の Electron と、データの置き場所を外から変えられないアプリ"]
+        }
+      },
+      "sources": [
+        {
+          "url": "https://playwright.dev/docs/api/class-electron",
+          "title": "Playwright: Electron",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://playwright.dev/docs/ci",
+          "title": "Playwright: CI（Linux の Xvfb）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "web",
+      "name": "Web アプリ（ブラウザ）",
+      "match": [
+        "next",
+        "react",
+        "vue",
+        "nuxt",
+        "svelte",
+        "sveltekit",
+        "angular",
+        "solid",
+        "astro",
+        "remix",
+        "gatsby"
+      ],
+      "kind": "web",
+      "notes": [
+        "アプリのサーバーを本当に起動し、ブラウザで画面を操作する。部品だけを描くテストは E2E に数えない",
+        "デスクトップやスマホのアプリの画面に使っている枠組みなら、この動かし方は使わない"
+      ],
+      "platforms": {
+        "linux": {
+          "tools": [
+            "@playwright/test",
+            "Chromium（`npx playwright install --with-deps chromium`。OS のライブラリも入れる）"
+          ],
+          "run": [
+            "設定の `webServer` にアプリを起動するコマンドと URL を書き、応答するまで待ってから、ブラウザでページを開いて操作する",
+            "`reuseExistingServer` は false にする（人が動かしている別のサーバーを操作しない）",
+            "JUnit XML は `junit` のレポーターで出す"
+          ],
+          "headless": "ブラウザは既定で画面なしで動くので、仮想の画面は要らない",
+          "data": "サーバーの使うデータベースとファイルの場所を、環境変数か引数でテストごとの一時ディレクトリに向ける。外のサービスには本物につながず、手元の代わりを使う",
+          "appChanges": [],
+          "verified": {
+            "version": "Playwright 1.65.2",
+            "os": "Ubuntu（CI の実行環境）",
+            "date": "2026-12-24",
+            "how": "Okloom のサンプルアプリ（examples/web-ts。画面の枠組みは使わない）の E2E が CI で通った"
+          },
+          "notVerified": ["この一覧の画面の枠組みを使ったアプリ"]
+        },
+        "windows": {
+          "tools": ["@playwright/test", "Chromium（`npx playwright install chromium`）"],
+          "run": [
+            "設定の `webServer` にアプリを起動するコマンドと URL を書き、応答するまで待ってから、ブラウザでページを開いて操作する",
+            "`reuseExistingServer` は false にする（人が動かしている別のサーバーを操作しない）",
+            "JUnit XML は `junit` のレポーターで出す"
+          ],
+          "headless": "ブラウザは既定で画面なしで動くので、仮想の画面は要らない",
+          "data": "サーバーの使うデータベースとファイルの場所を、環境変数か引数でテストごとの一時ディレクトリに向ける。外のサービスには本物につながず、手元の代わりを使う",
+          "appChanges": [],
+          "verified": null,
+          "notVerified": ["この OS での動かし方のすべて（公式の文書を読んだだけ）"]
+        },
+        "macos": {
+          "tools": ["@playwright/test", "Chromium（`npx playwright install chromium`）"],
+          "run": [
+            "設定の `webServer` にアプリを起動するコマンドと URL を書き、応答するまで待ってから、ブラウザでページを開いて操作する",
+            "`reuseExistingServer` は false にする（人が動かしている別のサーバーを操作しない）",
+            "JUnit XML は `junit` のレポーターで出す"
+          ],
+          "headless": "ブラウザは既定で画面なしで動くので、仮想の画面は要らない",
+          "data": "サーバーの使うデータベースとファイルの場所を、環境変数か引数でテストごとの一時ディレクトリに向ける。外のサービスには本物につながず、手元の代わりを使う",
+          "appChanges": [],
+          "verified": null,
+          "notVerified": ["この OS での動かし方のすべて（公式の文書を読んだだけ）"]
+        }
+      },
+      "sources": [
+        {
+          "url": "https://playwright.dev/docs/test-webserver",
+          "title": "Playwright: Web server",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://playwright.dev/docs/test-reporters",
+          "title": "Playwright: Reporters（JUnit）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://playwright.dev/docs/ci",
+          "title": "Playwright: CI",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    }
+  ]
+}

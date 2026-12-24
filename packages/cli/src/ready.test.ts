@@ -395,6 +395,11 @@ test("judgeProject：知識のない言語で check も E2E も見つからな�
   const judged = judgeProject(report([target]), target, null, evalSet, COMMIT);
   assert.match(judged.check.reasons.join("\n"), /"stage":"check"/);
   assert.match(judged.e2e.reasons.join("\n"), /"stage":"e2e","evidence"/);
+  assert.match(
+    judged.e2e.reasons.join("\n"),
+    /okloom init --first-e2e/,
+    "作り方を案内する（#432）",
+  );
 });
 
 test("judgeProject：延ばしたコマンドの上限が Issue 1 件の時間の上限に収まらなければ、見直しを添える。判定には効かない（#410）", () => {

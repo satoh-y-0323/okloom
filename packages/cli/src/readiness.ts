@@ -33,7 +33,7 @@ import type {
   Stage,
   Undecided,
 } from "./command-discovery.ts";
-import { commandsHowTo, e2eDirs } from "./command-discovery.ts";
+import { commandsHowTo, e2eDirs, FIRST_E2E_HINT } from "./command-discovery.ts";
 import {
   DEFAULT_APPROVAL,
   DEFAULT_COMMAND_TIMEOUT_SECONDS,
@@ -987,7 +987,7 @@ export function assessProject(
   if (e2e.length === 0) {
     gaps.push({
       kind: "e2e-missing",
-      message: `E2E のコマンドが見つからない${unknown ? `。${commandsHowTo(project.path, "e2e")}` : ""}`,
+      message: `E2E のコマンドが見つからない。${FIRST_E2E_HINT}${unknown ? `。${commandsHowTo(project.path, "e2e")}` : ""}`,
       commands: [],
     });
   } else if (e2ePassing.length === 0) {
