@@ -3156,6 +3156,7 @@ Okloom は E2E を省かないので、E2E のない既存のアプリは準備�
 | `--worktree` と `--branches` | 実行の記録のブランチが、worktree のブランチと同じときだけ消す。違うか記録がなければ、残して知らせる | 記録で確かめられるブランチだけを消す |
 | 実行記録が実行中（running）のままか、読めない worktree | `okloom clean --worktree` は断り、`--force` を付ければ消す。動いていると分かる採点のものは `--force` でも消さない。性能の比較などの補助の worktree（`<実行の worktree>-<用途>`）は、元の実行の記録で決める。パスを指定しない `okloom clean` は、いままでどおり実行中のものを消さない | 途中で止まった骨組みやセキュリティ事案の worktree を片付ける手段を残す。1 つを名指しし、止まっていることを確かめるよう案内する |
 | 通さない片付け | `scripts/worktree-removal-calls.test.ts` が、git で worktree を消すコマンド・ディレクトリごと消す所・worktree を git で戻す所を数え、一覧と違えば落ちる | 後から足した片付けの通し忘れを、機械で見つける |
+| Okloom 自身の守る一覧（`.okloom/config.json`） | `protectedPaths` に、`worktree-removal.ts`・`worktree-links.ts` とそのテスト、`clean-worktree.e2e.test.ts`、`scripts/worktree-removal-calls.test.ts`・`scripts/git-calls.test.ts` を足した。2026-12-25、satoh-y-0323 が選んだ | 片付けの確かめと、通し忘れを見つけるテストを、作業役に変えさせない |
 
 確かめ方：`worktree-removal.test.ts`・`worktree-links.test.ts`・`clean-worktree.e2e.test.ts` と、呼ぶ所のテストで、worktree の外のファイルが変わらないことを確かめる。リンクは、権限なしで作れる種類（Windows はジャンクション、ほかはシンボリックリンク）を使う。Windows でシンボリックリンクを作る権限のない機械では、git が管理しているリンクのテストだけを、理由を出して飛ばす。
 
