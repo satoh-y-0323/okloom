@@ -26,6 +26,7 @@ import {
   withoutStagingAliases,
 } from "./staging.ts";
 import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { discardWorktree } from "./worktree-removal.ts";
 
 /** 片付けのやり直しに使う一時的な worktree の、実行の worktree からの名前の後ろ */
 export const STAGING_CLEANUP_WORKTREE_SUFFIX = "-staging-cleanup";
@@ -107,8 +108,7 @@ export async function retryRunStagingCleanup(options: {
   const outDir = join(runDir, staging.dir, dir);
   mkdirSync(outDir, { recursive: true });
   const tmp = `${run.worktree}${STAGING_CLEANUP_WORKTREE_SUFFIX}`;
-  if (existsSync(tmp)) git(["worktree", "remove", "--force", tmp], repoDir);
-  git(["worktree", "prune"], repoDir);
+  discardWorktree(repoDir, tmp);
   const added = git(["worktree", "add", "--detach", tmp, staging.headCommit], repoDir);
   if (!added.ok) {
     return {
@@ -163,8 +163,7 @@ export async function retryRunStagingCleanup(options: {
           message: `一時環境 ${staging.name} を片付けられませんでした: ${retry.reason ?? retry.status}（ログ: ${staging.dir}/${dir}/）`,
         };
   } finally {
-    git(["worktree", "remove", "--force", tmp], repoDir);
-    git(["worktree", "prune"], repoDir);
+    discardWorktree(repoDir, tmp);
   }
 }
 

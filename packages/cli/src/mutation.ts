@@ -23,10 +23,11 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import type { LeftoverProcess } from "./leftover-processes.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import { runQualityTool } from "./quality-tool-run.ts";
+import { staysInside } from "./real-path.ts";
 import type { SandboxSession } from "./sandbox.ts";
 import {
   type JsonValue,
@@ -36,6 +37,7 @@ import {
   type StackPack,
 } from "./stack-pack.ts";
 import { worktreeGit } from "./worktree-guard.ts";
+import { dropLinks, removeCreatedPath } from "./worktree-links.ts";
 
 export const MUTATION_STATUSES = [
   "measured",
@@ -507,12 +509,24 @@ export function restoreWorktree(worktreeDir: string, before: string): MutationRe
     .map(([path]) => path);
   for (const path of old.keys()) if (!current.has(path)) changed.push(path);
   if (changed.length === 0) return { changed, restored: true, error: null };
+  try {
+    dropLinks(worktreeDir);
+  } catch (error) {
+    return {
+      changed,
+      restored: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
   const reset = git(["reset", "--quiet", "--hard", "HEAD"], worktreeDir);
   if (!reset.ok) return { changed, restored: false, error: reset.error };
-  for (const [path, code] of current) {
+  // 消すものは、戻した後の状態から選ぶ（リンクに替わっていたディレクトリは、もう元に戻っている）
+  const rest = worktreeState(worktreeDir);
+  if (!rest.ok) return { changed, restored: false, error: rest.error };
+  for (const [path, code] of entriesOf(rest.out)) {
     if (code !== "??" || old.has(path)) continue;
     const parts = path.split("/");
-    rmSync(join(worktreeDir, ...parts), { recursive: true, force: true });
+    removeCreatedPath(worktreeDir, path, old.keys());
     // 道具が作ったディレクトリも、空になれば消す
     for (let depth = parts.length - 1; depth > 0; depth--) {
       const parent = join(worktreeDir, ...parts.slice(0, depth));
@@ -679,7 +693,15 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
       reportTests.push(...report.tests);
     } finally {
       for (const output of spec.outputs) {
-        rmSync(join(projectCwd, ...output.split("/")), { recursive: true, force: true });
+        const path = join(projectCwd, ...output.split("/"));
+        if (staysInside(worktreeDir, dirname(path))) {
+          rmSync(path, { recursive: true, force: true });
+        } else {
+          stopped = {
+            status: "failed",
+            reason: `ミューテーションの道具の出力の置き場所（${output}）の途中がリンクになっていて、片付けられませんでした`,
+          };
+        }
       }
       rmSync(scratch, { recursive: true, force: true });
     }

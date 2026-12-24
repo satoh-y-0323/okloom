@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { LINK_KINDS, linkTarget } from "./testing/outside-link.ts";
 import {
   assertWorktreeUnchanged,
   guardLeftWorktree,
@@ -139,4 +140,20 @@ test("前の実行が残した worktree は、リポジトリに登録した形�
   assert.equal(guardLeftWorktree(other.worktree, ok.common), false);
   writeFileSync(join(other.gitDir, "config.worktree"), "[core]\n\tbare = false\n");
   assert.equal(guardLeftWorktree(other.worktree, other.common), false);
+});
+
+test("控えた worktree のパスが別の場所を指すようになれば、git の引数を返さずに例外にする", () => {
+  for (const kind of LINK_KINDS) {
+    const { worktree } = setup();
+    const other = setup().repo;
+    guardWorktree(worktree);
+    const sub = join(worktree, "app");
+    rmSync(sub, { recursive: true });
+    symlinkSync(linkTarget(other, kind), sub, "junction");
+    assert.throws(() => worktreeGit(["status"], sub), WorktreeChangedError, kind);
+    rmSync(worktree, { recursive: true });
+    symlinkSync(linkTarget(other, kind), worktree, "junction");
+    for (const path of [worktree, join(worktree, "app")])
+      assert.throws(() => worktreeGit(["reset", "--hard"], path), WorktreeChangedError, kind);
+  }
 });

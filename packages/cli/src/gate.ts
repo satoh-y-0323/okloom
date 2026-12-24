@@ -99,6 +99,7 @@ import {
 } from "./mobile-platforms.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { productionCommandsIn } from "./production-commands.ts";
+import { staysInside } from "./real-path.ts";
 import type { CommandWrapper, SandboxFailureNote, SandboxSession } from "./sandbox.ts";
 import { type SandboxClue, sharedClues } from "./sandbox-signs.ts";
 import {
@@ -107,6 +108,7 @@ import {
   guardWorktree,
   worktreeGit,
 } from "./worktree-guard.ts";
+import { discardScratchWorktree, pruneWorktrees } from "./worktree-removal.ts";
 
 /** コマンドを動かす段 */
 export type CommandStage = "setup" | "check" | "e2e";
@@ -776,11 +778,29 @@ export function prepareOutDir(outDir: string, worktreeDir: string): void {
   mkdirSync(outDir, { recursive: true });
 }
 
-/** 証拠の置き場所を消す。git で管理されたファイルがないことは、設定の段で確かめてある */
-function removeEvidence(projectAbs: string, config: OkloomConfig): void {
-  for (const path of config.e2e.evidence) {
-    rmSync(join(projectAbs, path), { recursive: true, force: true });
+/**
+ * 証拠の置き場所を消す。git で管理されたファイルがないことは、設定の段で確かめてある。途中がリンクで worktree の外に出る
+ * 置き場所があれば、何も消さずに理由を返す
+ */
+function removeEvidence(
+  worktreeDir: string,
+  projectAbs: string,
+  config: OkloomConfig,
+): { readonly reason: string; readonly paths: string[] } | null {
+  const outside = config.e2e.evidence.filter(
+    (path) => !staysInside(worktreeDir, dirname(join(projectAbs, path))),
+  );
+  if (outside.length > 0) {
+    return {
+      reason: `証拠の置き場所（${outside.join(", ")}）の途中のディレクトリがリンクで、worktree の外を指しています。ふつうのディレクトリに戻してください`,
+      paths: outside,
+    };
   }
+  for (const path of config.e2e.evidence) {
+    // 末尾の / を外し、置き場所がリンクならリンクだけを外す
+    rmSync(resolve(projectAbs, path), { recursive: true, force: true });
+  }
+  return null;
 }
 
 /**
@@ -958,7 +978,10 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   }
   passedStages.push("worktree");
   // 残っていた証拠（作業役が手元で動かした E2E や前の実行の出力）を、どのコマンドにも見せない
-  removeEvidence(projectAbs, config);
+  const linked = removeEvidence(worktreeDir, projectAbs, config);
+  if (linked !== null) {
+    return fail("worktree", "uncommitted_changes", linked.reason, { paths: linked.paths });
+  }
 
   // 3. 保護されたパス（ベースのコミットと HEAD を比べる）。大文字小文字の違いも同じパスとみなすので、
   //    pathspec で絞らずに全体の差分を見る。リポジトリのルートの既定の保護パス（CI の定義など）も見る。
@@ -1229,6 +1252,12 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       reason: `${failure.reason}。${found}。変更のために落ちたのかもしれないので、作業役にやり直させます`,
     };
   };
+  const evidenceUnclear = (): GateFailure | null => {
+    const problem = removeEvidence(worktreeDir, projectAbs, config);
+    if (problem === null) return null;
+    const none = { command: null, outputTail: null, logFile: null };
+    return { stage: "e2e", kind: "evidence_missing", ...problem, ...none };
+  };
   for (const [stage, list] of stages) {
     const mode = modeOf(stage);
     // OS ごとの E2E しかなく、この機械で動かせる OS がないときは、E2E を動かさない（未確認として人に回す）
@@ -1241,13 +1270,12 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       stage === "e2e" && options.e2eTurn !== undefined ? await options.e2eTurn() : null;
     let failure: GateFailure | null;
     try {
-      if (stage === "e2e") {
-        // setup と check が作ったファイルを証拠に数えないよう、E2E の前にも消す
-        removeEvidence(projectAbs, config);
-      }
       const timeoutMs = options.timeoutMs?.[stage] ?? config.commandTimeoutSeconds * 1000;
       const firstIndex = commands.length;
-      failure = await runCommands(stage, list, timeoutMs, "");
+      // setup と check が作ったファイルを証拠に数えないよう、E2E の前にも消す
+      failure =
+        (stage === "e2e" ? evidenceUnclear() : null) ??
+        (await runCommands(stage, list, timeoutMs, ""));
       if (
         stage === "e2e" &&
         mode === "enforce" &&
@@ -1256,8 +1284,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       ) {
         // 同じコミットで E2E だけを 1 回やり直す。落ちた回の出力はログと e2eRetry に残す（decisions.md「M4 #149」）
         const firstCommands = commands.splice(firstIndex);
-        removeEvidence(projectAbs, config);
-        const retried = await runCommands(stage, list, timeoutMs, "-retry");
+        const retried = evidenceUnclear() ?? (await runCommands(stage, list, timeoutMs, "-retry"));
         e2eRetry = { firstFailure: failure, firstCommands, passed: retried === null };
         failure = retried;
       }
@@ -1443,13 +1470,12 @@ function addBaseWorktree(
 
 /** ベースのコミットの一時的な worktree を消す。消せなくても（Windows でファイルが使われているなど）ゲートは止めない */
 function removeTempWorktree(repoDir: string, dir: string, scratch: string): void {
-  git(["worktree", "remove", "--force", dir], repoDir);
   try {
-    rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+    discardScratchWorktree(repoDir, dir, scratch);
   } catch {
     // 一時ディレクトリなので、残っても OS が片付ける
+    pruneWorktrees(repoDir);
   }
-  git(["worktree", "prune"], repoDir);
 }
 
 function collectEvidence(

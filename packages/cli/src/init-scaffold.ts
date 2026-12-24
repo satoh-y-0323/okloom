@@ -84,6 +84,7 @@ import { repoViewOf } from "./stack-detect.ts";
 import { withoutStagingAliases } from "./staging.ts";
 import { chooseStrategy } from "./strategy.ts";
 import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { discardWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
 
@@ -507,8 +508,7 @@ export async function scaffoldCommand(options: ScaffoldOptions, output: Output):
   );
   let keepWorktree = true;
   const removeWorktree = (): void => {
-    git(["worktree", "remove", "--force", worktree], info.top);
-    git(["worktree", "prune"], info.top);
+    discardWorktree(info.top, worktree);
     git(["branch", "-D", branch], info.top);
   };
   try {
@@ -557,7 +557,7 @@ export async function scaffoldCommand(options: ScaffoldOptions, output: Output):
   } finally {
     if (keepWorktree) {
       output.stdout(
-        `worktree ${worktree}（ブランチ ${branch}）は調べられるよう残しました。要らなければ git worktree remove --force で消してください\n`,
+        `worktree ${worktree}（ブランチ ${branch}）は調べられるよう残しました。要らなければ okloom clean --worktree "${worktree}" --branches --force で消してください\n`,
       );
     } else {
       removeWorktree();

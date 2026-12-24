@@ -836,6 +836,7 @@ okloom retry <実行 ID> --clean      # 前の実行の worktree とブランチ
 okloom clean --dry-run       # 消すものを表示する
 okloom clean                 # 終わった実行の worktree と依存のキャッシュを片付ける
 okloom clean --branches      # 手元のブランチも消す
+okloom clean --worktree <パス>  # 残した worktree を 1 つだけ片付ける
 okloom clean --staging       # ステージングの一時環境の片付けをやり直す
 okloom clean --merge-lock    # 止まった実行が残した、自動マージの順番の印を消す
 okloom clean --claim 12      # 止まった実行が残した、Issue #12 の取り込みの印を消す
@@ -843,7 +844,9 @@ okloom clean --claim 12      # 止まった実行が残した、Issue #12 の取
 
 `--merge-lock` と `--claim` は、印（3.9）の持ち主を表示してから消し、worktree は片付けません。まだ動いている実行の印を消すと、マージが重なったり Issue を二重に取り込んだりするので、持ち主の実行が止まっていることを確かめてから使ってください。`--dry-run` と一緒なら、消す印を示すだけです。
 
-worktree の中に起動されたまま残ったプロセスも、片付けるときに止めます。
+worktree の中に起動されたまま残ったプロセスも、片付けるときに止めます。消さずに残す worktree のプロセスは止めません。片付ける worktree の外のディレクトリから動かしてください。
+
+`--worktree <パス>` は、調べられるよう残した worktree（骨組み・セキュリティ事案など）を 1 つだけ片付けます。消すのは、このリポジトリに登録された worktree のうち、Okloom が作ったものだけです。コミットしていない変更があるか、実行記録が実行中のままなら消さないので、中身と、実行が止まっていることを確かめてから `--force` を付けてください。手元のブランチも消すなら `--branches` を付けます。ロックした worktree と、動いている採点の worktree は消しません。
 
 ステージングの段（3.8）で一時環境の片付けが落ちた実行は、`okloom clean` が「片付けが残っています」と示します。`--staging` を付けると、片付けだけをやり直します。段を動かしたコミットの一時的な worktree を作り、ベースのコミットの設定の setup を動かしてから、段と同じく `production.deny`・認証情報の別名・身元を確かめて、片付けのコマンドを同じ一時環境の名前（`OKLOOM_STAGING_NAME`）で動かします。身元が合わない・別名がない・片付けが落ちたときは、終了コード 1 で理由を出します。結果は実行記録の `staging.cleanup.retries` に残り、片付けたら `staging.cleanup.status` が `done` になります。ログは `staging-<回>/cleanup-retry-<k>/` に伏せて書きます。PR と Issue には触れないので、`okloom:needs-review` の PR は人が判断してください。`--dry-run` と一緒なら、動かすコマンドを示すだけです。
 

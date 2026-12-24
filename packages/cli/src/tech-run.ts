@@ -100,6 +100,7 @@ import {
   readPermissions,
   untrustedIssueComment,
 } from "./trust.ts";
+import { removeWorktree } from "./worktree-removal.ts";
 
 /** 候補を出す claude に持たせるツール（Web の読み取りだけ。書き込み・コマンドは持たせない） */
 export const TECH_TOOLS = ["WebSearch", "WebFetch"] as const;
@@ -697,7 +698,7 @@ function createStackPullRequest(
     });
   } finally {
     try {
-      git(["worktree", "remove", "--force", worktree], repoRoot);
+      removeWorktree(repoRoot, worktree, { force: true });
       git(["branch", "-D", branch], repoRoot);
     } catch {
       // 片付けられなくても、PR は作れている

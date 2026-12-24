@@ -15,6 +15,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -33,6 +34,7 @@ import { evalRunsDirOf, evalsDirOf, readRunRecords, runsDirOf } from "./records.
 import { type CliRun, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import { processInfo } from "./testing/left-process.ts";
+import { makeOutside } from "./testing/outside-link.ts";
 import {
   type ExpectedProcess,
   killForTest,
@@ -498,6 +500,31 @@ test("--case と --repeat：同じ事例を繰り返して、事例ごとの合�
     const branch = git(["branch", "--list", `okloom/eval-solve-ok-${run.runId}`], repo);
     assert.notEqual(branch, "", run.runId);
   }
+});
+
+test("採点の前に worktree をコミットの中身に戻すとき、リンクに替わったディレクトリの先のファイルは変えない", () => {
+  const outside = makeOutside(join(workDir, "outside"), {
+    "value.txt": "外\n",
+    "keep.txt": "外\n",
+  });
+  const s = scenario("linked", [
+    worker("ok"),
+    {
+      ...evaluator("src/value.txt が ok になっている", true),
+      commands: [["node", "-e", outside.linkCode("src")]],
+    },
+    evaluator(CRITERION, true),
+  ]);
+  const result = s.cli("--case", "solve-ok", "--json", "--keep-worktrees");
+  outside.assertKept(result.detail);
+  const [run] = (JSON.parse(result.stdout) as EvalResult).runs;
+  const worktree = git(["worktree", "list", "--porcelain"], repo)
+    .split("\n")
+    .find((line) => line.startsWith("worktree ") && line.endsWith(String(run?.runId)))
+    ?.slice("worktree ".length);
+  assert.ok(worktree, result.detail);
+  assert.ok(!lstatSync(join(worktree, "app", "src")).isSymbolicLink(), result.detail);
+  assert.equal(readFileSync(join(worktree, "app", "src", "value.txt"), "utf8").trim(), "ok");
 });
 
 test("--effort：決めた effort で採点し、値ごとに回の順番を入れ替え、構成と effort ごとの点数・費用・時間を並べる（M5 #169）", () => {

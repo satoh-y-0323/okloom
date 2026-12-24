@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
@@ -16,6 +24,8 @@ import {
 } from "./mutation.ts";
 import type { SandboxSession } from "./sandbox.ts";
 import { loadPacks } from "./stack-pack.ts";
+import { LINK_KINDS, linkTarget, makeOutside } from "./testing/outside-link.ts";
+import { guardWorktree, WorktreeChangedError } from "./worktree-guard.ts";
 
 let dir: string;
 before(() => {
@@ -238,6 +248,34 @@ test("worktree が動かす前と違えば HEAD に戻し、動かす前から�
   assert.ok(existsSync(join(repo, "evidence", "keep.txt")));
   // 変わっていなければ何もしない
   assert.deepEqual(restoreWorktree(repo, before), { changed: [], restored: true, error: null });
+});
+
+test("道具がディレクトリをリンクに替えても HEAD に戻し、外のファイルは変えない", () => {
+  const repo = repoWith("restore-link", { "src/a.ts": "export const a = 1;\n" });
+  const outside = makeOutside(join(dir, "outside"), { "a.ts": "外\n", "keep.txt": "外\n" });
+  const before = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], repo);
+  execFileSync(process.execPath, ["-e", outside.linkCode("src")], { cwd: repo, timeout: 30_000 });
+  execFileSync(process.execPath, ["-e", outside.linkCode("made")], { cwd: repo, timeout: 30_000 });
+  const restore = restoreWorktree(repo, before);
+  assert.equal(restore.restored, true, JSON.stringify(restore));
+  outside.assertKept();
+  assert.equal(readFileSync(join(repo, "src", "a.ts"), "utf8"), "export const a = 1;\n");
+  assert.ok(!existsSync(join(repo, "made")));
+});
+
+test("worktree のディレクトリが別のチェックアウトへのリンクに替われば、戻さずに失敗にする", () => {
+  for (const kind of LINK_KINDS) {
+    const main = repoWith(`root-linked-main-${kind}`, { "app/src/a.txt": "a\n" });
+    const worktree = join(dirname(main), `root-linked-${kind}`);
+    git(["worktree", "add", "--quiet", "--detach", worktree], main);
+    guardWorktree(worktree);
+    const other = repoWith(`root-other-${kind}`, { "app/src/a.txt": "other\n" });
+    writeFileSync(join(other, "app", "src", "a.txt"), "編集中\n");
+    rmSync(worktree, { recursive: true, force: true });
+    symlinkSync(linkTarget(other, kind), worktree, "junction");
+    assert.throws(() => restoreWorktree(worktree, ""), WorktreeChangedError, kind);
+    assert.equal(readFileSync(join(other, "app", "src", "a.txt"), "utf8"), "編集中\n");
+  }
 });
 
 const FAKE = join(import.meta.dirname, "testing", "fake-mutation.ts");

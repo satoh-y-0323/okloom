@@ -505,7 +505,10 @@ export async function verifyFirstE2e(input: {
     ...productionProblems(declaration, input.deny),
   ];
   if (early.length > 0) return { ok: false, problems: early };
-  const evidenceAbs = join(projectAbs, FIRST_E2E_EVIDENCE_DIR);
+  // 末尾の / を外し、リンクの先ではなくリンクそのものを見る
+  const evidenceAbs = resolve(projectAbs, FIRST_E2E_EVIDENCE_DIR);
+  if (!staysInside(projectAbs, evidenceAbs))
+    return { ok: false, problems: [linkProblem(FIRST_E2E_EVIDENCE_DIR)] };
   rmSync(evidenceAbs, { recursive: true, force: true });
   mkdirSync(evidenceAbs, { recursive: true });
   // やり直しの回の check（リンターなど）が、写した証拠を読まないように

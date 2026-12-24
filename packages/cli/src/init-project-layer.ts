@@ -74,6 +74,8 @@ import {
 import { readStackFile, STACK_FILE, type StackFile } from "./stack.ts";
 import { repoViewOf } from "./stack-detect.ts";
 import { loadPacks, type StackPack } from "./stack-pack.ts";
+import { dropLinks } from "./worktree-links.ts";
+import { discardScratchWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
 /** claude の時間の上限の既定値（ミリ秒） */
@@ -327,6 +329,8 @@ function readText(path: string): string | null {
 }
 
 type CheckContext = {
+  /** worktree のルート */
+  readonly worktree: string;
   /** init をかけたディレクトリ（worktree の中） */
   readonly dir: string;
   /** Okloom が書いたファイル（dir からのパス） */
@@ -347,7 +351,7 @@ async function checkProject(
   projectPath: string,
   report: ProjectReport | null,
 ): Promise<LayerCheck> {
-  const { dir, ours, execute, timeoutMs, say } = context;
+  const { worktree, dir, ours, execute, timeoutMs, say } = context;
   const projectAbs = join(dir, projectPath);
   const configPath = join(projectAbs, CONFIG_FILE);
   const configText = readText(configPath);
@@ -384,11 +388,13 @@ async function checkProject(
     mustGit(["add", "--", ...ours], dir);
     const before = new Map(ours.map((file) => [file, readText(join(dir, file))]));
     const step = await run(command);
-    const changed = mustGit(["diff", "--name-only", "--relative", "-z"], dir)
+    // init の場所がサブディレクトリでも、worktree の全体を戻す
+    dropLinks(worktree);
+    const kept = new Set(ours.map((file) => join(dir, file)));
+    const others = mustGit(["diff", "--name-only", "-z"], worktree)
       .split("\0")
-      .filter((f) => f !== "");
-    const others = changed.filter((f) => !ours.includes(f));
-    if (others.length > 0) mustGit(["checkout", "--", ...others], dir);
+      .filter((f) => f !== "" && !(kept.has(join(worktree, f)) && existsSync(join(worktree, f))));
+    if (others.length > 0) mustGit(["checkout", "--", ...others], worktree);
     formatters.push({
       ...step,
       formatted: ours.filter((file) => readText(join(dir, file)) !== before.get(file)),
@@ -607,6 +613,7 @@ export async function projectLayerCommand(
       checks.push(
         await checkProject(
           {
+            worktree,
             dir,
             ours,
             execute,
@@ -680,9 +687,7 @@ export async function projectLayerCommand(
     output.stderr(`okloom init: ${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   } finally {
-    git(["worktree", "remove", "--force", worktree], info.top);
-    rmSync(scratch, { recursive: true, force: true });
-    git(["worktree", "prune"], info.top);
+    discardScratchWorktree(info.top, worktree, scratch);
     // push できたブランチと、何もコミットしなかったブランチは手元に残さない（push できなかったコミットは残す）
     const unpushedCommit =
       !pushed && git(["rev-list", "-1", `${baseCommit}..${branch}`], info.top).out !== "";

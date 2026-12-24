@@ -110,6 +110,7 @@ import {
   untrustedIssueComment,
 } from "./trust.ts";
 import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { removeWorktree } from "./worktree-removal.ts";
 
 export const POC_HELP = `使い方: okloom poc [オプション]
 
@@ -791,7 +792,7 @@ async function buildPrototype(
   // push したら worktree は要らない。作れなかったものは調べられるよう残す（捨てる日に片付ける）
   if (log.record.status === "passed") {
     try {
-      git(["worktree", "remove", "--force", worktree], repoRoot);
+      removeWorktree(repoRoot, worktree, { force: true });
     } catch (error) {
       output.stderr(`worktree を片付けられませんでした（${worktree}）: ${messageOf(error)}\n`);
     }
@@ -986,7 +987,7 @@ function createAdrPullRequest(
     });
   } finally {
     try {
-      git(["worktree", "remove", "--force", worktree], repoRoot);
+      removeWorktree(repoRoot, worktree, { force: true });
       git(["branch", "-D", branch], repoRoot);
     } catch {
       // 片付けられなくても、PR は作れている
@@ -1022,7 +1023,7 @@ export function removePrototypes(
     if (path === undefined || ref === undefined || !ref.startsWith(prefix)) continue;
     if (!matches(ref.slice("refs/heads/".length))) continue;
     try {
-      git(["worktree", "remove", "--force", path], repoRoot);
+      removeWorktree(repoRoot, path, { force: true });
     } catch (error) {
       output.stderr(`worktree を片付けられませんでした（${path}）: ${messageOf(error)}\n`);
     }

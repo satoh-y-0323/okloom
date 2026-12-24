@@ -49,6 +49,8 @@ import {
   renderRulesSkill,
   updateConfigText,
 } from "./rule-sorting.ts";
+import { dropLinks, removeCreatedPath } from "./worktree-links.ts";
+import { discardScratchWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
 /** claude の時間の上限の既定値（ミリ秒） */
@@ -184,12 +186,13 @@ async function formatOurs(
     const attempt = await execute(command, join(worktree, projectDir), formatters.timeoutMs);
     results.push(`${command}（${outcomeOf(attempt)}）`);
   }
+  dropLinks(worktree);
   const others = mustGit(["diff", "--name-only", "-z"], worktree)
     .split("\0")
     .filter((f) => f !== "" && !ours.includes(f));
   if (others.length > 0) mustGit(["checkout", "--", ...others], worktree);
   for (const created of untracked().filter((f) => !before.has(f))) {
-    rmSync(join(worktree, created), { force: true });
+    removeCreatedPath(worktree, created, before);
   }
   const restored: string[] = [];
   for (const [file, text] of written) {
@@ -449,9 +452,7 @@ export async function rulesCommand(options: RulesOptions, output: Output): Promi
     output.stderr(`okloom rules: ${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   } finally {
-    git(["worktree", "remove", "--force", worktree], info.top);
-    rmSync(scratch, { recursive: true, force: true });
-    git(["worktree", "prune"], info.top);
+    discardScratchWorktree(info.top, worktree, scratch);
     const unpushedCommit =
       !pushed && git(["rev-list", "-1", `${baseCommit}..${branch}`], info.top).out !== "";
     if (!unpushedCommit) git(["branch", "-D", branch], info.top);

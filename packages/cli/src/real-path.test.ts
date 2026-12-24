@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
+  existsSync,
   linkSync,
   mkdirSync,
   mkdtempSync,
@@ -9,9 +11,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, parse, sep } from "node:path";
 import { after, test } from "node:test";
-import { isPlainFileInside, staysInside, withRealPath } from "./real-path.ts";
+import { isLink, isPlainFileInside, staysInside, withRealPath } from "./real-path.ts";
+import { LINK_KINDS, linkTarget } from "./testing/outside-link.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-real-path-")));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -55,4 +58,50 @@ test("リンクを通って root の外に出るパスと、別の名前のあ�
   assert.equal(isPlainFileInside(inside, join(inside, "out", "b.txt")), false);
   linkSync(join(outside, "b.txt"), join(inside, "hard.txt"));
   assert.equal(isPlainFileInside(inside, join(inside, "hard.txt")), false);
+});
+
+test("isLink：リンクだけを見分け、書き方の違うパスはリンクと見なさない", () => {
+  const base = join(root, "isLink");
+  const real = join(base, "Long Named Directory é");
+  mkdirSync(real, { recursive: true });
+  writeFileSync(join(real, "file.txt"), "");
+  for (const path of [
+    real,
+    join(real, "file.txt"),
+    join(base, "none"),
+    `${real}${sep}`,
+    join(root, ".", "isLink"),
+    parse(root).root,
+  ])
+    assert.equal(isLink(path), false, path);
+  // 大文字・小文字を区別しない場所（Windows・macOS の既定）と、文字の正規化を区別しない場所（macOS）
+  for (const path of [real.toUpperCase(), real.normalize("NFD"), real.normalize("NFC")])
+    if (existsSync(path)) assert.equal(isLink(path), false, path);
+  if (process.platform === "win32") {
+    const short = spawnSync("cmd.exe", ["/d", "/c", 'for %I in (".") do @echo %~sI'], {
+      cwd: real,
+      encoding: "utf8",
+      windowsVerbatimArguments: true,
+    }).stdout.trim();
+    assert.ok(existsSync(short), short);
+    assert.equal(isLink(short), false, short);
+  }
+  for (const kind of LINK_KINDS) {
+    // 同じ親の中のもの・外のもの・もうないものを指すリンク
+    const gone = join(base, `gone-${kind}`);
+    mkdirSync(gone);
+    for (const [name, to] of [
+      ["sibling", real],
+      ["parent", root],
+      ["dangling", gone],
+    ] as const) {
+      const link = join(base, `${kind}-${name}`);
+      symlinkSync(linkTarget(to, kind), link, "junction");
+      if (name === "dangling") rmSync(gone, { recursive: true });
+      assert.equal(isLink(link), true, `${kind} ${name}`);
+      assert.equal(staysInside(link, join(link, "file.txt")), false, `${kind} ${name}`);
+      rmSync(link, { recursive: true, force: true });
+      assert.equal(isLink(link), false, `${kind} ${name} を消した後`);
+    }
+  }
 });

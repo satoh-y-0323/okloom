@@ -65,6 +65,7 @@ import { productionCommandsIn } from "./production-commands.ts";
 import { inspectRepository } from "./readiness.ts";
 import { newRunId } from "./run.ts";
 import { startedInsideRunner } from "./security.ts";
+import { discardScratchWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
 export const PROPOSE_TOOLS: readonly string[] = ["Read", "Grep", "Glob"];
@@ -692,9 +693,7 @@ export async function perfProposeCommand(
     }
     return 0;
   } finally {
-    git(["worktree", "remove", "--force", worktree], info.top);
-    rmSync(scratch, { recursive: true, force: true });
-    git(["worktree", "prune"], info.top);
+    discardScratchWorktree(info.top, worktree, scratch);
   }
 }
 

@@ -18,6 +18,7 @@ import { parseFirstE2eDeclaration } from "./first-e2e.ts";
 import { checkFirstE2e, type FirstE2eCheckResult } from "./first-e2e-check.ts";
 import { openSandbox } from "./sandbox.ts";
 import { APP, BREAK_ADD, declaration, e2eScript } from "./testing/first-e2e-fixture.ts";
+import { makeOutside } from "./testing/outside-link.ts";
 import { git, identity } from "./testing/scaffold-e2e-fixture.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-first-e2e-check-")));
@@ -221,4 +222,24 @@ test("E2E のディレクトリの途中がリンクなら、外のディレク�
   });
   assert.match(result.problems.join(), /リンクでプロジェクトの外を指しています/);
   assert.equal(readFileSync(join(outside, "first-e2e", "keep.txt"), "utf8"), "keep");
+});
+
+test("コードを戻すときも、リンクに替わったディレクトリの先には書かない", async () => {
+  const checked = makeOutside(join(root, "outside-check"), { "add.mjs": "outside\n" });
+  const afterCheck = await check({
+    files: { "lib/add.mjs": "a + b\n", "link.cjs": checked.linkCode("lib") },
+    checkCommand: "node link.cjs",
+    changed: ["app.mjs"],
+  });
+  checked.assertKept("check の後");
+  assert.deepEqual(afterCheck.result.problems, []);
+
+  const broken = makeOutside(join(root, "outside-break"), { "add.mjs": "outside\n" });
+  const afterBreak = await check({
+    files: { "lib/add.mjs": "a + b\n", "first-e2e/link.cjs": broken.linkCode("lib") },
+    declaration: { setup: ["node first-e2e/link.cjs"] },
+  });
+  broken.assertKept("壊した後");
+  assert.deepEqual(afterBreak.result.problems, []);
+  assert.equal(afterBreak.result.breaks[0]?.outcome, "caught");
 });

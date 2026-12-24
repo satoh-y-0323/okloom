@@ -15,7 +15,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, posix, relative } from "node:path";
+import { dirname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { Budget } from "./budget.ts";
@@ -45,7 +45,6 @@ import {
 import {
   type BreakRecord,
   checkFirstE2e,
-  discardWorktree,
   type FirstE2eCheckResult,
   MAX_BREAKS,
 } from "./first-e2e-check.ts";
@@ -96,6 +95,8 @@ import { withoutStagingAliases } from "./staging.ts";
 import { chooseStrategy } from "./strategy.ts";
 import { discoverTestPaths } from "./test-paths.ts";
 import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { dropLinks } from "./worktree-links.ts";
+import { discardWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
 
@@ -539,7 +540,7 @@ export async function firstE2eCommand(options: FirstE2eOptions, output: Output):
   } finally {
     if (keep) {
       output.stdout(
-        `worktree ${worktree}（ブランチ ${branch}）は調べられるよう残しました。要らなければ git worktree remove --force で消してください\n`,
+        `worktree ${worktree}（ブランチ ${branch}）は調べられるよう残しました。要らなければ okloom clean --worktree "${worktree}" --branches --force で消してください\n`,
       );
     } else {
       discardWorktree(info.top, worktree);
@@ -807,6 +808,7 @@ async function build(input: {
     });
     if (formatted !== "") output.stdout(`${formatted}\n`);
     // 整形のコマンドがほかのファイルを変えていれば戻し、Okloom のファイルだけを残す
+    dropLinks(worktree);
     mustGit(
       [
         "checkout",
@@ -836,8 +838,9 @@ async function build(input: {
       ],
       worktree,
     );
-    inside(workDir);
-    rmSync(join(workDir, FIRST_E2E_EVIDENCE_DIR), { recursive: true, force: true });
+    const evidenceDir = resolve(workDir, FIRST_E2E_EVIDENCE_DIR);
+    inside(evidenceDir);
+    rmSync(evidenceDir, { recursive: true, force: true });
     // Okloom が足したコミットの後も、check が通ったままか
     for (const command of probed.check) {
       const outcome = outcomeOf(await execute(command, workDir, timeoutMs));

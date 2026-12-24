@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -14,6 +14,7 @@ import {
   productionProblems,
   snapshotUserData,
   userDataChanges,
+  verifyFirstE2e,
 } from "./first-e2e.ts";
 import {
   type Breakage,
@@ -25,6 +26,7 @@ import {
 import type { openSandbox } from "./sandbox.ts";
 import type { Project } from "./stack.ts";
 import { declaration as declarationText } from "./testing/first-e2e-fixture.ts";
+import { makeOutside } from "./testing/outside-link.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "okloom-first-e2e-unit-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -218,4 +220,28 @@ test("作業役への節：データにある枠組みは出典付きで、な�
   assert.match(known, /macos（この機械）：Okloom は本物のアプリで確かめていない/);
   assert.match(known, /出典: https:\/\/v2\.tauri\.app/);
   assert.match(firstE2eWorkerSection({ ...project, desktop: [] }), /同梱のデータにない/);
+});
+
+test("証拠の写しの置き場所がリンクで外を指せば、外のファイルに触れずに不合格にする", async () => {
+  const projectAbs = join(dir, "evidence-link");
+  mkdirSync(projectAbs);
+  writeFileSync(join(projectAbs, "okloom-first-e2e.json"), declarationText());
+  const outside = makeOutside(join(dir, "evidence-outside"), { "keep.txt": "keep" });
+  symlinkSync(outside.dir, join(projectAbs, "okloom-first-e2e-evidence"), "junction");
+  const result = await verifyFirstE2e({
+    projectAbs,
+    project: { path: "." } as Project,
+    projectPath: ".",
+    changed: ["okloom-first-e2e.json"],
+    baseFiles: [],
+    tests: [],
+    deny: [],
+    execute: () => assert.fail("コマンドは動かさない"),
+    timeoutMs: 1000,
+    env: {},
+    say: () => {},
+  });
+  assert.equal(result.ok, false);
+  assert.match(result.problems.join(), /リンクでプロジェクトの外を指しています/);
+  outside.assertKept();
 });

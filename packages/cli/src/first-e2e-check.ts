@@ -12,7 +12,7 @@
  */
 import { spawnSync } from "node:child_process";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { isCheckConfigFile } from "./check-configs.ts";
 import type { OkloomConfig } from "./config.ts";
 import {
@@ -36,6 +36,8 @@ import { isPlainFileInside, staysInside } from "./real-path.ts";
 import type { FirstE2eCheckInput } from "./run.ts";
 import type { SandboxStage } from "./sandbox.ts";
 import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { dropLinks } from "./worktree-links.ts";
+import { discardWorktree } from "./worktree-removal.ts";
 
 /** 1 回の実行（試行をまたぐ）で試す壊し方の数の上限。1 つごとにアプリをビルドし直すことがある */
 export const MAX_BREAKS = 12;
@@ -214,19 +216,6 @@ function lineOf(text: string, part: string): number {
 }
 
 /**
- * 作業役の書いたコードが動いた worktree を消す。中にリンクがあれば、リンクだけを消して先には触れない。
- * 消せなくても結果は変えない（git worktree prune と okloom clean で片付く）
- */
-export function discardWorktree(repoTop: string, dir: string): void {
-  try {
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
-    git(["worktree", "prune"], repoTop);
-  } catch {
-    // 使い捨ての場所なので、残っても動きは変わらない
-  }
-}
-
-/**
  * 確かめを動かす。dir は使い捨ての worktree を作る場所（作業役の worktree の隣）で、終わったら消す。
  * breaksLeft は、この実行で残っている壊し方の数
  */
@@ -346,12 +335,13 @@ export async function checkFirstE2e(
     // 1. アプリ本体を変えたときだけ、E2E のディレクトリを除いて、いまある check を動かす
     if (appFilesOf(input).length > 0 && config.check.commands.length > 0) {
       say("  アプリ本体の変更だけの状態で、いまある check を動かします\n");
-      if (!staysInside(dir, join(workDir, declaration.directory)))
-        return done([linkProblem(declaration.directory)]);
-      rmSync(join(workDir, declaration.directory), { recursive: true, force: true });
+      const directory = resolve(workDir, declaration.directory);
+      if (!staysInside(dir, directory)) return done([linkProblem(declaration.directory)]);
+      rmSync(directory, { recursive: true, force: true });
       const failed =
         (await all("setup", config.setup)) ?? (await all("check", config.check.commands));
       await sweep();
+      dropLinks(dir);
       git(["checkout", "--quiet", input.headCommit, "--", "."], dir);
       if (failed !== null)
         return done([
@@ -444,6 +434,7 @@ export async function checkFirstE2e(
             );
             run = await e2e();
           } finally {
+            dropLinks(dir);
             git(["checkout", "--quiet", input.headCommit, "--", "."], dir);
           }
           if (git(["diff", "--name-only", input.headCommit], dir).trim() !== "")

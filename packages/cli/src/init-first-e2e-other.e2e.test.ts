@@ -4,6 +4,7 @@
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
 import { e2ePlatformOf } from "./e2e-methods.ts";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
@@ -18,13 +19,20 @@ import {
   evaluator,
   worker,
 } from "./testing/first-e2e-fixture.ts";
+import { makeOutside } from "./testing/outside-link.ts";
 import { scaffoldFixture } from "./testing/scaffold-e2e-fixture.ts";
 
 const fixture = scaffoldFixture("okloom-first-e2e-other-");
 
 test("動かし方のデータがない枠組みも断らず、未確認のことと外した check を PR に示す", () => {
+  // 整形のコマンドは、管理しているディレクトリを外へのリンクに替える
+  const outside = makeOutside(join(fixture.workDir, "outside"), { "a.txt": "outside" });
   const { user } = fixture.repo("other", {
     "app.mjs": APP,
+    "lib/a.txt": "lib",
+    "format.cjs": outside.linkCode("lib"),
+    ".github/workflows/ci.yml":
+      "on: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node format.cjs --write\n",
     ".okloom/stack.json": appStack({
       desktop: "unknown-ui",
       commands: [
@@ -44,6 +52,8 @@ test("動かし方のデータがない枠組みも断らず、未確認のこ�
   ]);
   const result = cli.run(user, "init", "--first-e2e", "--run");
   assert.equal(result.status, 0, `${result.detail}\n${describeRecords(firstE2eRunsDirOf(user))}`);
+  assert.match(result.stdout, /整形 node format\.cjs --write/, result.detail);
+  outside.assertKept("整形の後に戻すときも、片付けでも、worktree の外は変えない");
   const state = JSON.parse(readFileSync(cli.ghState, "utf8")) as FakeGhState;
   const pr = state.pullRequests?.[0];
   assert.ok(pr, result.detail);

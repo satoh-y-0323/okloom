@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -20,6 +28,7 @@ import {
 } from "./eval.ts";
 import type { EvalCase } from "./eval-set.ts";
 import { chooseStrategy, withFixedEffort } from "./strategy.ts";
+import { makeOutside } from "./testing/outside-link.ts";
 
 const root = mkdtempSync(join(tmpdir(), "okloom-eval-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -392,6 +401,7 @@ test("採点のときだけ置くファイル：作業役のファイルを上�
       { from: "repro/b.mjs.txt", to: "tests/new/b.mjs" },
     ],
     project,
+    project,
   );
   assert.equal(readFileSync(join(project, "tests", "a.mjs"), "utf8"), "repro a\n");
   assert.equal(readFileSync(join(project, "tests", "new", "b.mjs"), "utf8"), "repro b\n");
@@ -407,9 +417,61 @@ test("採点のときだけ置くファイル：作業役のファイルを上�
         { from: "repro/none.txt", to: "tests/none.mjs" },
       ],
       project,
+      project,
     ),
   );
   assert.equal(readFileSync(join(project, "tests", "a.mjs"), "utf8"), "worker a\n");
+});
+
+test("採点のときだけ置くファイル：置く所・戻す所がリンクで worktree の外を指せば、外を変えずに投げる（#435）", (t) => {
+  const caseDir = join(root, "place-link-case");
+  const project = join(root, "place-link-project");
+  mkdirSync(caseDir);
+  mkdirSync(join(project, "tests"), { recursive: true });
+  writeFileSync(join(caseDir, "a"), "repro\n");
+  const outside = makeOutside(join(root, "place-link-outside"), { "a.mjs": "外\n" });
+  const tests = join(project, "tests");
+  const place = () =>
+    placeCheckFiles(
+      { dir: caseDir } as EvalCase,
+      [
+        { from: "a", to: "first.mjs" },
+        { from: "a", to: "tests/a.mjs" },
+        { from: "a", to: "tests/new.mjs" },
+      ],
+      project,
+      project,
+    );
+  const link = () => {
+    rmSync(tests, { recursive: true, force: true });
+    symlinkSync(outside.dir, tests, "junction");
+  };
+  link();
+  assert.throws(place, /tests\/a\.mjs の実体が worktree の中にありません/);
+  assert.equal(existsSync(join(project, "first.mjs")), false, "先に置いた分は戻す");
+  outside.assertKept("置く前");
+
+  // 確かめのコマンドがリンクに替えたとき。ほかのファイルは戻す
+  rmSync(tests, { recursive: true, force: true });
+  mkdirSync(tests);
+  writeFileSync(join(tests, "a.mjs"), "worker\n");
+  const placed = place();
+  link();
+  assert.throws(() => placed.restore(), /の実体が worktree の中にありません/);
+  assert.equal(existsSync(join(project, "first.mjs")), false);
+  outside.assertKept("戻すとき");
+
+  // ファイルそのものがリンク
+  rmSync(tests, { recursive: true, force: true });
+  mkdirSync(tests);
+  try {
+    symlinkSync(join(outside.dir, "a.mjs"), join(tests, "a.mjs"), "file");
+  } catch (error) {
+    t.diagnostic(`ファイルのリンクは作れないので確かめない: ${(error as Error).message}`);
+    return;
+  }
+  assert.throws(place, /の実体が worktree の中にありません/);
+  outside.assertKept("ファイルのリンク");
 });
 
 test("テストの品質の段を動かした実行だけを、テストの数と複雑さの増減で数える（#347）", () => {

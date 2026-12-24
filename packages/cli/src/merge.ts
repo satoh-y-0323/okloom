@@ -73,6 +73,7 @@ import { CacheUnusableError } from "./sandbox-cache.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
 import { checkVulnerabilityUpdateAt, type VulnerabilityRecord } from "./vulnerability.ts";
 import { checkedCwd, worktreeGit } from "./worktree-guard.ts";
+import { assertNoLinkedDirs, WorktreeLinksError } from "./worktree-links.ts";
 
 const REMOTE = "origin";
 /** マージの順番の印。git の共通ディレクトリの下の okloom/ に置く */
@@ -712,6 +713,7 @@ async function mergeRounds(
         commit = prCommit;
         output.stdout(`自動マージ ${round} 巡目：ベースは PR に取り込み済みです\n`);
       } else {
+        assertNoLinkedDirs(worktree, [prCommit, base]);
         git(["checkout", "--quiet", "--detach", prCommit], worktree);
         const merged = spawnSync(
           "git",
@@ -941,6 +943,7 @@ async function mergeRounds(
       if (
         !(
           error instanceof MergeError ||
+          error instanceof WorktreeLinksError ||
           error instanceof ForgeError ||
           error instanceof ConfigError ||
           error instanceof CacheUnusableError
@@ -984,6 +987,7 @@ async function checkAfterMerge(
       options.repoRoot,
     );
     if (mergeCommit === "") mergeCommit = commit;
+    assertNoLinkedDirs(worktree, [commit]);
     git(["checkout", "--quiet", "--detach", commit], worktree);
     output.stdout(
       `マージ後のベースブランチ（${commit.slice(0, 7)}）で、検証ゲートをもう一度回します\n`,
@@ -1007,7 +1011,15 @@ async function checkAfterMerge(
     }
     failure = formatGateFeedback(gate);
   } catch (error) {
-    if (!(error instanceof MergeError || error instanceof CacheUnusableError)) throw error;
+    if (
+      !(
+        error instanceof MergeError ||
+        error instanceof WorktreeLinksError ||
+        error instanceof CacheUnusableError
+      )
+    ) {
+      throw error;
+    }
     failure = `検証ゲートを動かせませんでした: ${error.message}`;
   }
   const reason = `マージ後のベースブランチ（${options.baseBranch}、${commit.slice(0, 7)}）の検証ゲートで落ちました`;

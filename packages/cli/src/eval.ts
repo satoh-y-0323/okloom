@@ -30,7 +30,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { BASE_FAILING_OK_TAG } from "./base-check.ts";
 import { Budget, bashTimeoutEnv, evaluatorTimeoutMs } from "./budget.ts";
@@ -78,6 +78,7 @@ import {
   coversPath,
   type InstructionCandidate,
 } from "./prune-candidates.ts";
+import { staysInside } from "./real-path.ts";
 import {
   REASON_CHECK_NOTE,
   type ReasonCheck,
@@ -130,6 +131,8 @@ import {
   tallyInspections,
 } from "./trace-inspection.ts";
 import { checkedCwd, guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { dropLinks } from "./worktree-links.ts";
+import { removeWorktree } from "./worktree-removal.ts";
 
 /** result.json の版。形を変えたら上げ、decisions.md に書く（3：ハーネスを、動いている CLI の場所から記録する。M4 #119） */
 export const EVAL_RESULT_VERSION = 3;
@@ -728,25 +731,42 @@ type PlacedFiles = { restore(): void };
 
 /**
  * command の check の files（事例のディレクトリのファイル）を、結果のコミットの作業ツリーに置く（decisions.md「M6 #203」）。
- * 作業役が同じパスに書いたファイルは上書きし、restore でコミットの中身に戻す（なかったファイルは消す）
+ * 作業役が同じパスに書いたファイルは上書きし、restore でコミットの中身に戻す（なかったファイルは消す）。
+ * 置くのも戻すのも、実体が worktree の中のパスだけにし、外なら投げる
  */
 export function placeCheckFiles(
   evalCase: EvalCase,
   files: readonly EvalCaseFixture[],
   workDir: string,
+  worktree: string,
 ): PlacedFiles {
+  const inside = (path: string): void => {
+    if (!staysInside(worktree, path))
+      throw new Error(
+        `${relative(worktree, path).split(sep).join("/")} の実体が worktree の中にありません（リンクになっています）`,
+      );
+  };
   const saved: { path: string; content: Buffer | null }[] = [];
   const restore = (): void => {
+    let failure: unknown = null;
     for (const { path, content } of saved.reverse()) {
-      if (content === null) rmSync(path, { force: true });
-      else writeFileSync(path, content);
+      try {
+        inside(dirname(path));
+        // 確かめのコマンドがリンクに替えていれば、リンクを外してから戻す
+        if (content === null || !staysInside(worktree, path)) rmSync(path, { force: true });
+        if (content !== null) writeFileSync(path, content);
+      } catch (error) {
+        failure ??= error;
+      }
     }
+    if (failure !== null) throw failure;
   };
   if (files.length === 0) return { restore };
   if (evalCase.dir === undefined) throw new Error("事例のディレクトリがわかりません");
   try {
     for (const file of files) {
       const to = join(workDir, file.to);
+      inside(to);
       saved.push({ path: to, content: existsSync(to) ? readFileSync(to) : null });
       mkdirSync(dirname(to), { recursive: true });
       copyFileSync(join(evalCase.dir, file.from), to);
@@ -1358,7 +1378,7 @@ async function runChecks(context: CheckContext): Promise<{
     }
     let placed: PlacedFiles;
     try {
-      placed = placeCheckFiles(evalCase, check.files ?? [], workDir);
+      placed = placeCheckFiles(evalCase, check.files ?? [], workDir, context.worktree);
     } catch (error) {
       set({
         index,
@@ -1370,6 +1390,7 @@ async function runChecks(context: CheckContext): Promise<{
       continue;
     }
     let out: Awaited<ReturnType<typeof runCheckCommand>>;
+    let restoreProblem: string | null = null;
     try {
       out = await runCheckCommand(
         check.command,
@@ -1380,7 +1401,21 @@ async function runChecks(context: CheckContext): Promise<{
         sandbox.wrapper("check", workDir),
       );
     } finally {
-      placed.restore();
+      try {
+        placed.restore();
+      } catch (error) {
+        restoreProblem = messageOf(error);
+      }
+    }
+    if (restoreProblem !== null) {
+      set({
+        index,
+        kind: "command",
+        status: "error",
+        detail: `採点のときだけ置いたファイルを戻せません: ${restoreProblem}`,
+        log,
+      });
+      continue;
     }
     if (out.spawnError !== null || out.timedOut) {
       noteDenials(index);
@@ -1737,6 +1772,7 @@ async function runCase(
       gitRaw(["diff", "--binary", base, "HEAD"], worktree),
     );
     // コミットしていない残りは確かめる前に捨てる（検証と同じく、コミットだけを見る）
+    dropLinks(worktree);
     git(["reset", "--hard", "--quiet", "HEAD"], worktree);
     git(["clean", "-fdq"], worktree);
     // 試行のループのサンドボックスはもう閉じているので、同じ設定で開き直す
@@ -1789,7 +1825,7 @@ async function runCase(
   }
   if (!context.keepWorktrees) {
     try {
-      git(["worktree", "remove", "--force", worktree], repoRoot);
+      removeWorktree(repoRoot, worktree, { force: true });
       git(["branch", "-D", branch], repoRoot);
     } catch (error) {
       output.stderr(

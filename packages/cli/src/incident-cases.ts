@@ -56,6 +56,7 @@ import { isLocalPullRequestUrl } from "./local-forge.ts";
 import { openForge } from "./open-forge.ts";
 import { inspectRepository, shellExecutor } from "./readiness.ts";
 import { type LoadedRun, readRunRecords, runsDirOf } from "./records.ts";
+import { discardScratchWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
 
@@ -665,9 +666,7 @@ async function createCasePullRequest(input: {
     );
     return false;
   } finally {
-    git(["worktree", "remove", "--force", worktree], top);
-    rmSync(scratch, { recursive: true, force: true });
-    git(["worktree", "prune"], top);
+    discardScratchWorktree(top, worktree, scratch);
     const unpushedCommit =
       !pushed && git(["rev-list", "-1", `${baseCommit}..${branch}`], top).out.trim() !== "";
     if (!unpushedCommit) git(["branch", "-D", branch], top);

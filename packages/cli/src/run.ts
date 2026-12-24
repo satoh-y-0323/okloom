@@ -319,6 +319,7 @@ import {
   vulnerabilitySections,
 } from "./vulnerability.ts";
 import { checkedCwd, guardWorktree, WorktreeChangedError, worktreeGit } from "./worktree-guard.ts";
+import { removeWorktree } from "./worktree-removal.ts";
 
 /** 作業役のエージェント定義（プラグイン okloom の agents/worker.md） */
 export const WORKER_AGENT = "okloom:worker";
@@ -1505,7 +1506,7 @@ async function runIssue(
   const returnIssue = (failure: EnvironmentFailureRecord, headCommit: string): number => {
     finish("returned", environmentFailureReason(failure), { environmentFailure: failure });
     if (headCommit === baseCommit) {
-      git(["worktree", "remove", "--force", worktree], repoRoot);
+      removeWorktree(repoRoot, worktree, { force: true });
       git(["branch", "-D", branch], repoRoot);
     } else {
       output.stderr(
@@ -2200,7 +2201,7 @@ async function runAttempts(
     guardWorktree(baseWorktree);
     cleanups.push(() => {
       try {
-        git(["worktree", "remove", "--force", baseWorktree], worktree);
+        removeWorktree(worktree, baseWorktree, { force: true });
       } catch {
         // 片付けられなくても結末は変えない（okloom clean と git worktree prune で片付く）
       }
