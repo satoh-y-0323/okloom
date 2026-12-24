@@ -31,6 +31,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { DEFAULT_EVALUATOR_TIMEOUT_MS } from "./budget.ts";
 import { type ClaudeFailureKind, runClaude } from "./claude.ts";
 import type { Effort } from "./config.ts";
 import {
@@ -62,7 +63,6 @@ export const EVALUATOR_AGENT = "okloom:evaluator";
 /** 評価役が使える組み込みのツール。編集・書き込みのツールは入れない */
 export const EVALUATOR_TOOLS: readonly string[] = ["Read", "Grep", "Glob", "Bash"];
 /** 評価役の時間の上限の既定値（30 分）。テストを動かし直す分を見込む */
-export const DEFAULT_EVALUATOR_TIMEOUT_MS = 30 * 60 * 1000;
 /** 出力先に書く判定結果のファイル名 */
 export const EVALUATION_RESULT_FILE = "evaluation.json";
 /** 出力先に書く、評価役の起動の記録（runClaude の recordFile） */

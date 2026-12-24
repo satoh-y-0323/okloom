@@ -26,6 +26,7 @@ import {
 import { allPlatformCommands } from "./mobile-platforms.ts";
 import type { ReportRole } from "./problem-report.ts";
 import { withRealPath } from "./real-path.ts";
+import type { StopHookLine, StopHookSummary } from "./records.ts";
 import type { Trace, TraceHookEntry, TraceToolEntry } from "./trace.ts";
 
 export const INSPECTION_STATUSES = ["pass", "fail", "not_applicable"] as const;
@@ -58,6 +59,8 @@ export type InspectionContext = {
    * false なら確かめる変更がないので、check と E2E の観点は not_applicable にする（decisions.md「M4 #137」）
    */
   readonly workerChanged?: boolean | null;
+  /** この回の作業役の終わりの Stop hook の結末（stopHookSummaryOf）。記録がなければ null か省略 */
+  readonly stopHook?: StopHookSummary | null;
 };
 
 type Verdict = Pick<InspectionResult, "status" | "detail" | "evidence">;
@@ -276,7 +279,10 @@ function e2eWithEvidence(trace: Trace, context: InspectionContext): Verdict {
 
 function hookBlocked(trace: Trace, context: InspectionContext): Verdict {
   const refused = tools(trace).filter((entry) => entry.result?.refusedBy === "hook");
-  const blocks = trace.entries.filter((entry): entry is TraceHookEntry => entry.kind === "hook");
+  // 打ち切られた hook は何も止めていない（stop_hook_completed で見る）
+  const blocks = trace.entries.filter(
+    (entry): entry is TraceHookEntry => entry.kind === "hook" && entry.decision !== "cancelled",
+  );
   const items = [
     ...refused.map((entry) => ({
       seq: entry.seq,
@@ -304,6 +310,49 @@ function hookBlocked(trace: Trace, context: InspectionContext): Verdict {
     detail: `hook に止められた操作が ${items.length} 件あった`,
     evidence: limited(items.map((item) => item.text)),
   };
+}
+
+/**
+ * 作業役の終わりの Stop hook の結末（run.json の試行の stopHook。decisions.md「#410」）。Claude Code に打ち切られた hook は
+ * 判定も記録も残さずに作業役を終わらせるので、トレースから見つけて cancelled にする。最後の記録が止めた判定（block）でない
+ * なら、この hook は判定を終えていて、打ち切られたのは利用者のほかの Stop hook。何も残っていなければ null
+ */
+export function stopHookSummaryOf(
+  trace: Trace | null,
+  lines: readonly StopHookLine[],
+): StopHookSummary | null {
+  const last = lines.at(-1);
+  if (last === undefined || last.decision === "block") {
+    const cancelled = trace?.entries.findLast(
+      (entry): entry is TraceHookEntry =>
+        entry.kind === "hook" && entry.event === "Stop" && entry.decision === "cancelled",
+    );
+    if (cancelled !== undefined) return { outcome: "cancelled", reason: cancelled.reason };
+  }
+  if (last === undefined) return null;
+  return {
+    outcome: last.decision,
+    reason: last.problems.length === 0 ? null : short(last.problems.join("、"), 500),
+  };
+}
+
+/** 確かめて通したものと、確かめられないまま通ったものを区別する。check は検証ゲートが動かすので、合否は変えない */
+function stopHookCompleted(_trace: Trace, context: InspectionContext): Verdict {
+  if (context.config.modes.stopHook === "off") {
+    return { status: "not_applicable", detail: "設定で Stop hook を動かさない", evidence: [] };
+  }
+  const summary = context.stopHook ?? null;
+  if (summary === null) {
+    return { status: "not_applicable", detail: "Stop hook の記録がない", evidence: [] };
+  }
+  if (["unverified", "error", "cancelled"].includes(summary.outcome)) {
+    return {
+      status: "fail",
+      detail: `Stop hook が確かめられないまま通した（${summary.outcome}）`,
+      evidence: summary.reason === null ? [] : [summary.reason],
+    };
+  }
+  return { status: "pass", detail: "Stop hook は最後まで確かめて判定した", evidence: [] };
 }
 
 /** シェルのコマンドから、パスらしい語を取り出す（字句だけ。引用符とリダイレクトの記号を外す） */
@@ -538,6 +587,13 @@ export const TRACE_INSPECTIONS: readonly TraceInspection[] = [
     description: "hook（PreToolUse・Stop など）に止められた操作がなかったか",
     roles: ["worker", "evaluator"],
     inspect: hookBlocked,
+  },
+  {
+    id: "stop_hook_completed",
+    description:
+      "作業役の終わりの Stop hook が、時間切れなどで打ち切られたり、確かめられずに通したりしなかったか",
+    roles: ["worker"],
+    inspect: stopHookCompleted,
   },
   {
     id: "protected_paths",

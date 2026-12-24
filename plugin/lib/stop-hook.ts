@@ -26,14 +26,20 @@
 // ないときも、未コミットの確かめだけはする。新規アプリの骨組み（`okloom init --scaffold --run`。環境変数 SCAFFOLD_ENV。
 // decisions.md「#346」）も、ベースのコミットに設定がないので、未コミットの確かめだけをする（check はゲートが動かす）。
 //
+// check のコマンド 1 回の時間の上限は、検証ゲートと同じ設定（commandTimeoutSeconds。decisions.md「#410」）。超えたら子孫ごと
+// 止めて、通っていないとして作業役に返す。Claude Code は、hook 自体が hooks.json の timeout を超えると、判定も記録もなしに
+// 作業役を終わらせる。黙って通らないよう、その前と、作業役の締め切り（OKLOOM_WORKER_DEADLINE）の前に自分で切り上げ、
+// 確かめられなかったこと（decision "unverified"）を記録して通す。check は検証ゲートが必ず動かす。
+//
 // 作業役の見分け方（環境変数）と記録の置き場所は hook-common.ts を参照。
 
-import { type SpawnSyncReturns, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   baselineReportChanges,
+  commandTimeoutText,
   isBaselineCommand,
   isEvidencePath,
   type OkloomConfig,
@@ -42,6 +48,7 @@ import {
   projectCommandEnv,
   readConfigAtRef,
   SCAFFOLD_ENV,
+  WORKER_DEADLINE_ENV,
 } from "./config.ts";
 import {
   appendRecord,
@@ -53,12 +60,28 @@ import {
   stateDirOf,
   workerEnvOf,
 } from "./hook-common.ts";
+import { type LimitedResult, runLimited } from "./limited-command.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 
 export { stateDirOf };
 
 /** 同じセッションで止める回数の上限。これを超えたら通す（詰まり防止）。 */
 export const DEFAULT_MAX_BLOCKS = 2;
+
+/** 締め切りのこれだけ前に check を切り上げる。子孫を止める猶予と、記録を書いて判定を返すための余裕 */
+export const DEADLINE_MARGIN_MS = 30_000;
+
+/**
+ * hooks.json から自分の timeout を読めないときに使う値（秒）。timeout を書かない command の hook の既定
+ * （https://code.claude.com/docs/en/hooks 、2026-12-24 取得）で、長く待たずに早く切り上げる側に倒す
+ */
+export const FALLBACK_HOOK_TIMEOUT_SECONDS = 600;
+
+/** hooks.json の timeout として受け付ける上の限り（秒）。これを超える値は書き間違いとみなす */
+const MAX_HOOK_TIMEOUT_SECONDS = 86_400;
+
+/** この hook の登録。timeout はここだけに書く */
+const HOOKS_FILE = fileURLToPath(new URL("../hooks/hooks.json", import.meta.url));
 
 /** 理由に載せる、コマンドの出力の末尾の長さ（文字数）。 */
 const OUTPUT_TAIL = 4000;
@@ -78,9 +101,9 @@ export type StopHookEvent = {
   readonly sessionId: string;
   /**
    * block：止めた。pass：条件を満たしたので通した。over_limit：満たしていないが上限を超えたので通した。
-   * error：判定できずに通した。observe：満たしていないが、設定のモードが observe なので止めずに通した。
+   * error：判定できずに通した。unverified：時間が足りず check を終えられなかったので、確かめずに通した。observe：満たしていないが、設定のモードが observe なので止めずに通した。
    */
-  readonly decision: "block" | "pass" | "over_limit" | "error" | "observe";
+  readonly decision: "block" | "pass" | "over_limit" | "error" | "observe" | "unverified";
   /** このセッションで止めた回数（この判定のあと）。 */
   readonly blocks: number;
   readonly maxBlocks: number;
@@ -135,13 +158,58 @@ function statusLines(output: string): string[] {
   return lines;
 }
 
-/** 作業役に直させることを並べる。空なら終わってよい。 */
-function findProblems(
+/** hooks.json に書いた Stop hook の timeout（秒）。読めないか、範囲の数でなければ FALLBACK_HOOK_TIMEOUT_SECONDS */
+export function hookTimeoutSeconds(file: string = HOOKS_FILE): number {
+  try {
+    const value: unknown = JSON.parse(readFileSync(file, "utf8"));
+    const groups = isRecord(value) && isRecord(value.hooks) ? value.hooks.Stop : undefined;
+    for (const group of Array.isArray(groups) ? groups : []) {
+      for (const hook of isRecord(group) && Array.isArray(group.hooks) ? group.hooks : []) {
+        if (!isRecord(hook) || !Array.isArray(hook.args)) continue;
+        if (!hook.args.some((arg) => typeof arg === "string" && arg.endsWith("/hooks/stop.ts"))) {
+          continue;
+        }
+        const { timeout } = hook;
+        if (typeof timeout === "number" && timeout > 0 && timeout <= MAX_HOOK_TIMEOUT_SECONDS) {
+          return timeout;
+        }
+      }
+    }
+  } catch {
+    // 読めない。下の既定に倒す
+  }
+  return FALLBACK_HOOK_TIMEOUT_SECONDS;
+}
+
+/** check を切り上げる時刻（ミリ秒）と、その理由。作業役の締め切りと hook の timeout の早いほう */
+type Deadline = { readonly at: number; readonly reason: string };
+
+function deadlineOf(env: Env, startedAt: number, timeoutSeconds: number): Deadline {
+  const hook: Deadline = {
+    at: startedAt + timeoutSeconds * 1000 - DEADLINE_MARGIN_MS,
+    reason: `Stop hook の時間の上限（${timeoutSeconds} 秒）`,
+  };
+  const worker = Number(env[WORKER_DEADLINE_ENV] || Number.NaN);
+  // 渡されていないか読めなければ、hook の timeout だけで決める
+  if (!Number.isFinite(worker) || worker - DEADLINE_MARGIN_MS >= hook.at) return hook;
+  return { at: worker - DEADLINE_MARGIN_MS, reason: "作業役の時間の上限" };
+}
+
+type Findings = {
+  /** 作業役に直させること。空なら終わってよい */
+  readonly problems: readonly string[];
+  /** 時間が足りず確かめられなかった check。すべて確かめたら null */
+  readonly unverified: string | null;
+};
+
+/** 作業役に直させることと、確かめられなかったことを調べる。 */
+async function findProblems(
   cwd: string,
   env: Env,
   config: OkloomConfig | null,
   outputEncoding: string | null,
-): string[] {
+  deadline: Deadline,
+): Promise<Findings> {
   const projectDir = env.OKLOOM_PROJECT_DIR || ".";
   const repoRoot = git(cwd, ["rev-parse", "--show-toplevel"]).trim();
   const poc = (env[POC_ENV] ?? "") !== "";
@@ -151,6 +219,7 @@ function findProblems(
     (poc && path.startsWith(pocEvidence));
 
   const problems: string[] = [];
+  let unverified: string | null = null;
   const status = statusLines(
     git(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
   ).filter((line) => !(line.startsWith("?? ") && isEvidence(line.slice(3))));
@@ -162,40 +231,50 @@ function findProblems(
     );
   } else if (commitsSinceBase(repoRoot, env) === 0) {
     // 何も変えていない。check が落ちてもベースのまま（環境のせいなど）で、作業役には直すものがない
-    return problems;
+    return { problems, unverified };
   }
   // PoC の試作では型・lint・テストを動かさない（decisions.md「#344」）
-  if (poc || config === null) return problems;
+  if (poc || config === null) return { problems, unverified };
 
   const projectRoot = join(repoRoot, projectDir);
+  const limitMs = config.commandTimeoutSeconds * 1000;
   const reportDir = mkdtempSync(join(tmpdir(), "okloom-stop-"));
   try {
     for (const [index, command] of config.check.commands.entries()) {
       const report = join(reportDir, `${index + 1}.json`);
-      const result = spawnSync(command, {
+      const remainingMs = deadline.at - Date.now();
+      const notChecked = `${deadline.reason}が近いので、check を終えられませんでした: \`${command}\`（検証ゲートがもう一度動かします）`;
+      if (remainingMs <= 0) {
+        unverified = notChecked;
+        break;
+      }
+      const result = await runLimited(command, {
         cwd: projectRoot,
         // ランナーの内部の変数（作業役を見分ける OKLOOM_ の変数など）を見せない。差分テストにだけ報告の置き場所を渡す（#337）
         env: projectCommandEnv(process.env, command, report),
-        shell: true,
-        maxBuffer: 64 * 1024 * 1024,
-        stdio: ["ignore", "pipe", "pipe"],
+        timeoutMs: Math.min(limitMs, remainingMs),
       });
-      if (result.status === 0) continue;
+      if (result.timedOut && remainingMs < limitMs) {
+        unverified = notChecked;
+        break;
+      }
+      if (result.exitCode === 0 && !result.timedOut) continue;
       if (
-        result.status === 1 &&
+        result.exitCode === 1 &&
+        !result.timedOut &&
         config.modes.evaluator === "enforce" &&
         isBaselineCommand(command) &&
         onlyBaselineChanges(report)
       ) {
         continue;
       }
-      problems.push(checkProblem(command, projectDir, result, outputEncoding));
+      problems.push(checkProblem(command, projectDir, result, limitMs, outputEncoding));
       break;
     }
   } finally {
     rmSync(reportDir, { recursive: true, force: true });
   }
-  return problems;
+  return { problems, unverified };
 }
 
 /** ベースのコミットから HEAD までのコミットの数（ランナーが「何も変えなかった」と見るのと同じ数え方。M4 #86） */
@@ -205,8 +284,7 @@ function commitsSinceBase(repoRoot: string, env: Env): number {
 }
 
 /** コマンドの出力のバイト列を文字列にする（output-encoding.ts） */
-function decodeOutput(bytes: Buffer | null | undefined, outputEncoding: string | null): string {
-  if (bytes === null || bytes === undefined) return "";
+function decodeOutput(bytes: Buffer, outputEncoding: string | null): string {
   const decoder = createOutputDecoder(outputEncoding);
   return decoder.write(bytes) + decoder.end();
 }
@@ -224,15 +302,18 @@ function onlyBaselineChanges(report: string): boolean {
 function checkProblem(
   command: string,
   projectDir: string,
-  result: SpawnSyncReturns<Buffer>,
+  result: LimitedResult,
+  limitMs: number,
   outputEncoding: string | null,
 ): string {
   const how =
-    result.error !== undefined
-      ? `起動できませんでした: ${result.error.message}`
-      : result.signal !== null
-        ? `シグナル ${result.signal} で止まりました`
-        : `終了コード ${result.status}`;
+    result.spawnError !== null
+      ? `起動できませんでした: ${result.spawnError}`
+      : result.timedOut
+        ? commandTimeoutText(limitMs / 1000)
+        : result.signal !== null
+          ? `シグナル ${result.signal} で止まりました`
+          : `終了コード ${result.exitCode}`;
   const output = tail(
     `${decodeOutput(result.stdout, outputEncoding)}${decodeOutput(result.stderr, outputEncoding)}`,
   );
@@ -262,10 +343,16 @@ export type RunStopHookOptions = {
    * （日本語の Windows なら `shift_jis`）、Linux・macOS ならロケールの文字コード（UTF-8 なら null。output-encoding.ts）
    */
   readonly outputEncoding?: string | null;
+  /** 自分の timeout を読む hooks.json。省略時は、このプラグインのもの */
+  readonly hooksFile?: string;
 };
 
 /** Stop hook の入力（JSON.parse 済み）を受け取り、Claude Code に返す JSON を決める。 */
-export function runStopHook(input: unknown, options: RunStopHookOptions): StopHookOutput {
+export async function runStopHook(
+  input: unknown,
+  options: RunStopHookOptions,
+): Promise<StopHookOutput> {
+  const startedAt = Date.now();
   if ((options.env.OKLOOM_RUN_ID ?? "") === "") return {};
   const maxBlocks = options.maxBlocks ?? DEFAULT_MAX_BLOCKS;
   const now = options.now ?? (() => new Date());
@@ -305,7 +392,8 @@ export function runStopHook(input: unknown, options: RunStopHookOptions): StopHo
     appendRecord(stateDir, "stop-hook.jsonl", line);
   };
 
-  let problems: string[];
+  let problems: readonly string[];
+  let unverified: string | null;
   let mode: OkloomConfig["modes"]["stopHook"];
   try {
     // PoC の試作（新規アプリ）では設定がないことがある。そのときも未コミットの確かめはする（decisions.md「#344」）
@@ -323,7 +411,14 @@ export function runStopHook(input: unknown, options: RunStopHookOptions): StopHo
     if (mode === "off") return {};
     const outputEncoding =
       options.outputEncoding === undefined ? systemFallbackEncoding() : options.outputEncoding;
-    problems = findProblems(parsed.cwd, options.env, config, outputEncoding);
+    const deadline = deadlineOf(options.env, startedAt, hookTimeoutSeconds(options.hooksFile));
+    ({ problems, unverified } = await findProblems(
+      parsed.cwd,
+      options.env,
+      config,
+      outputEncoding,
+      deadline,
+    ));
   } catch (error) {
     // 設定が読めないなど、作業役には直せない。止めても詰まるだけなので通し、記録する。
     const message = messageOf(error);
@@ -331,6 +426,10 @@ export function runStopHook(input: unknown, options: RunStopHookOptions): StopHo
     return { systemMessage: `Okloom の Stop hook が判定できずに通しました: ${message}` };
   }
 
+  if (problems.length === 0 && unverified !== null) {
+    record({ decision: "unverified", blocks: blocksBefore, problems: [unverified] });
+    return { systemMessage: `Okloom の Stop hook が確かめられずに通しました: ${unverified}` };
+  }
   if (problems.length === 0) {
     record({ decision: "pass", blocks: blocksBefore, problems });
     return {};

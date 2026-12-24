@@ -75,6 +75,7 @@ export const RUNNER_ENV_NAMES = [
   "OKLOOM_EVALUATOR_RUN_ID",
   "OKLOOM_SECURITY_ID",
   "OKLOOM_POC",
+  "OKLOOM_WORKER_DEADLINE",
   "OKLOOM_BASELINE_REPORT",
   "CLAUDE_PROJECT_DIR",
 ];
@@ -267,6 +268,21 @@ export const projectConfigs = {
     protectedPaths: [...config.protectedPaths, "no-runner-env.mjs"],
     issueLabels: ["okloom", "example:runner-env"],
   },
+  // コマンドの時間の上限（#410）を短くしたプロジェクト。check は値が hang なら終わらない。上限は、遅い実行環境でも
+  // ほかのコマンドが終わる余裕を取る
+  "command-timeout": {
+    ...config,
+    commandTimeoutSeconds: 15,
+    check: { commands: ["node check.mjs", "node hang.mjs"] },
+    protectedPaths: [...config.protectedPaths, "hang.mjs"],
+    issueLabels: ["okloom", "example:command-timeout"],
+  },
+  // 上限を既定の 10 分より延ばし、Issue 1 件の時間の上限はそのままのプロジェクト
+  "command-timeout-long": {
+    ...config,
+    commandTimeoutSeconds: 1200,
+    issueLabels: ["okloom", "example:command-timeout-long"],
+  },
   // 調査キット（M6 #202）。本番のログのファイルと、認証情報で問い合わせるコマンドの 2 つの情報源。check は
   // 認証情報の環境変数が見えたら落ちる（検証ゲートに渡らないことを確かめる）
   "incident-kit": {
@@ -396,6 +412,12 @@ const leaked = names.filter((name) => process.env[name] !== undefined);
 if (leaked.length > 0) {
   console.error("ランナーの環境変数が見えている: " + leaked.join(", "));
   process.exit(1);
+}
+`,
+  "command-timeout/hang.mjs": `import { readFileSync } from "node:fs";
+if (readFileSync("src/value.txt", "utf8").trim() === "hang") {
+  console.log("hang: waiting");
+  setInterval(() => {}, 1000);
 }
 `,
   "incident-kit/no-credentials.mjs": `if (process.env.LOG_API_TOKEN !== undefined) {

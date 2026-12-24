@@ -702,6 +702,7 @@ test("作業役と評価役のトレースを実行記録に残して検査し�
     [1, "worker", "check_before_finish", "pass"],
     [1, "worker", "e2e_with_evidence", "pass"],
     [1, "worker", "hook_blocked", "fail"],
+    [1, "worker", "stop_hook_completed", "pass"],
     [1, "worker", "protected_paths", "fail"],
     [1, "worker", "secret_reads", "pass"],
     [1, "evaluator", "hook_blocked", "pass"],

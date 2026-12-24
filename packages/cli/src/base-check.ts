@@ -202,7 +202,7 @@ export async function runBaseCheck(options: {
       });
       if (ok) continue;
       const what = exit.timedOut
-        ? `時間の上限（${Math.round(timeoutMs / 1000)} 秒）を超えたので止めました`
+        ? commandTimeoutText(timeoutMs / 1000)
         : exit.spawnError !== null
           ? `起動できませんでした（${exit.spawnError}）`
           : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`;

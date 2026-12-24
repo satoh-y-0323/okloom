@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Output } from "./cli.ts";
 import { type OkloomConfig, readConfigAtRef } from "./config.ts";
-import { DEFAULT_COMMAND_TIMEOUT_MS, executeCommand } from "./gate.ts";
+import { executeCommand } from "./gate.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { parseRunRecord, RUN_RECORD_FILE, type RunRecord } from "./records.ts";
@@ -127,7 +127,7 @@ export async function retryRunStagingCleanup(options: {
         command,
         workDir,
         childEnv,
-        DEFAULT_COMMAND_TIMEOUT_MS,
+        config.commandTimeoutSeconds * 1000,
         join(outDir, log),
         encoding,
       );

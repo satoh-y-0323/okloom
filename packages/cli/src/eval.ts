@@ -33,12 +33,13 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { BASE_FAILING_OK_TAG } from "./base-check.ts";
-import { Budget } from "./budget.ts";
+import { Budget, bashTimeoutEnv, evaluatorTimeoutMs } from "./budget.ts";
 import { killTree } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import {
   ConfigError,
+  commandTimeoutText,
   type OkloomConfig,
   packNameProblem,
   projectCommandEnv,
@@ -57,7 +58,7 @@ import {
   readEvalSet,
 } from "./eval-set.ts";
 import { evaluate } from "./evaluator.ts";
-import { DEFAULT_COMMAND_TIMEOUT_MS, executeCommand } from "./gate.ts";
+import { executeCommand } from "./gate.ts";
 import { describeRunningHarness, type RunningHarness } from "./harness.ts";
 import {
   formatMissingField,
@@ -1115,6 +1116,7 @@ async function runCheckCommand(
   cwd: string,
   env: NodeJS.ProcessEnv,
   logPath: string,
+  timeoutMs: number,
   sandbox: CommandWrapper | null,
 ): Promise<CommandOutput> {
   const wrapped = await sandbox?.wrap(command);
@@ -1125,6 +1127,7 @@ async function runCheckCommand(
       cwd,
       { ...env, ...wrapped?.env },
       logPath,
+      timeoutMs,
     );
   } finally {
     wrapped?.finish();
@@ -1138,6 +1141,7 @@ function spawnCheckCommand(
   cwd: string,
   env: NodeJS.ProcessEnv,
   logPath: string,
+  timeoutMs: number,
 ): Promise<CommandOutput> {
   return new Promise((resolvePromise) => {
     const log = createWriteStream(logPath);
@@ -1166,7 +1170,7 @@ function spawnCheckCommand(
     const timer = setTimeout(() => {
       timedOut = true;
       killTree(child, "SIGKILL");
-    }, DEFAULT_COMMAND_TIMEOUT_MS);
+    }, timeoutMs);
     child.on("error", (error) => {
       spawnError = error.message;
     });
@@ -1267,7 +1271,12 @@ async function runChecks(context: CheckContext): Promise<{
         projectDir: context.projectDir,
         gate: context.passed.gate,
         outDir: join(runDir, EVAL_GRADING_DIR),
-        env: { ...context.env, OKLOOM_EVAL_ID: context.evalId },
+        env: {
+          ...context.env,
+          ...bashTimeoutEnv(context.config, context.env),
+          OKLOOM_EVAL_ID: context.evalId,
+        },
+        timeoutMs: evaluatorTimeoutMs(context.config),
         // 採点の評価役にも秘密らしいファイルの守りを当てる（記録はこの実行の置き場所。M5 #179）
         runId: basename(runDir),
         sandbox: wrapper,
@@ -1323,13 +1332,13 @@ async function runChecks(context: CheckContext): Promise<{
         command,
         workDir,
         env,
-        DEFAULT_COMMAND_TIMEOUT_MS,
+        context.config.commandTimeoutSeconds * 1000,
         join(checksDir, `setup-${i + 1}.log`),
         systemFallbackEncoding(),
         { sandbox: sandbox.wrapper("setup", workDir) },
       );
       if (exit.exitCode !== 0) {
-        setupProblem = `設定の setup（${command}）が${exit.timedOut ? "時間切れになりました" : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`}`;
+        setupProblem = `設定の setup（${command}）が${exit.timedOut ? commandTimeoutText(context.config.commandTimeoutSeconds) : `終了コード ${exit.exitCode ?? exit.signal} で終わりました`}`;
         for (const { index } of commands) noteDenials(index);
         break;
       }
@@ -1362,6 +1371,7 @@ async function runChecks(context: CheckContext): Promise<{
         workDir,
         env,
         join(runDir, log),
+        context.config.commandTimeoutSeconds * 1000,
         sandbox.wrapper("check", workDir),
       );
     } finally {
@@ -1374,7 +1384,7 @@ async function runChecks(context: CheckContext): Promise<{
         kind: "command",
         status: "error",
         detail: out.timedOut
-          ? `${check.command} が時間切れになりました`
+          ? `${check.command} が${commandTimeoutText(context.config.commandTimeoutSeconds)}`
           : `${check.command} を動かせません: ${out.spawnError}`,
         log,
       });
