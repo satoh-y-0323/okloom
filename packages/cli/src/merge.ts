@@ -59,6 +59,7 @@ import type {
   MergeRoundRecord,
   MergeStatus,
 } from "./records.ts";
+import { redactBeforeCut } from "./redact.ts";
 import {
   formatOwner,
   LockError,
@@ -349,7 +350,8 @@ export const MERGE_ERROR_MAX_CHARS = 4000;
 
 /** エラーの文を上限まで切り詰める。先頭（操作と終了コード）と末尾（エラー出力の結び）を残す */
 export function clipError(message: string): string {
-  const text = message.trim();
+  // 切ると秘密の途中で切れて見分けられなくなるので、先に伏せる
+  const text = redactBeforeCut(message.trim());
   if (text.length <= MERGE_ERROR_MAX_CHARS) return text;
   const half = MERGE_ERROR_MAX_CHARS / 2;
   return `${text.slice(0, half)}\n…（${text.length - MERGE_ERROR_MAX_CHARS} 文字を省略）…\n${text.slice(-half)}`;

@@ -355,8 +355,8 @@ test("okloom security --preserve：認証情報と秘密の形だけを伏せて
   assert.deepEqual(
     hook.map((line) => [line.decision, line.toolName, line.secrets[0]?.pattern]),
     [
-      ["deny", "Read", "okloom/security/*/evidence"],
-      ["deny", "Grep", "okloom/security/*/evidence"],
+      ["deny", "Read", "okloom/security"],
+      ["deny", "Grep", "okloom/security"],
     ],
   );
   const trace = readFileSync(

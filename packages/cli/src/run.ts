@@ -26,6 +26,7 @@
  * 8. 自動マージしてよい PR は、1 件ずつ、最新のベースと合わせて ①② をもう一度回してからマージし、
  *    マージ後のベースブランチでも ①② を回す（merge.ts）。`--no-merge` なら PR を作るところで止める
  */
+
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -164,7 +165,8 @@ import {
 } from "./login-refresh.ts";
 import { autoMerge, type MergeTiming, mergeTimingFromEnv, summarizeGate } from "./merge.ts";
 import { describedE2eCommands } from "./mobile-platforms.ts";
-import { openForge } from "./open-forge.ts";
+import { openForge, parseRemoteUrl } from "./open-forge.ts";
+import { type UnsafeCommitMessage, unsafeCommitMessages, unsafeReasons } from "./outgoing.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { buildPackSkillsPlugin, PACK_SKILLS_PLUGIN } from "./pack.ts";
 import {
@@ -180,6 +182,7 @@ import {
   perfWorkerSection,
   perfWrappers,
 } from "./perf.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
 import {
   CACHE_FAILURE_KIND,
@@ -220,6 +223,7 @@ import {
 } from "./remote-lock.ts";
 import { localRemote, originRemote, type RepoRemote } from "./repo-remote.ts";
 import {
+  clip,
   formatHandOffComment,
   formatMergedIssueCloseReason,
   formatMergedIssueComment,
@@ -1123,7 +1127,7 @@ async function executeRun(
       })
     : openForge({ cwd: repoRoot, repo: options.repo, env });
   if (options.local) {
-    const local = forge as LocalForge;
+    const local = forge as unknown as LocalForge;
     output.stdout(
       `お試しモード: Issue は ${local.inboxDir} から読み、報告は ${local.outboxDir} に書きます。合格したコミットは手元のブランチに残し、自動マージはしません\n`,
     );
@@ -1413,8 +1417,8 @@ async function runIssue(
   const worktree = join(stateDir, "worktrees", runId);
   const branch = branchNameOf(issue.number, runId);
   try {
-    mkdirSync(runDir, { recursive: true });
-    mkdirSync(join(stateDir, "worktrees"), { recursive: true });
+    mkdirPrivate(runDir);
+    mkdirPrivate(join(stateDir, "worktrees"));
     git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
     guardWorktree(worktree);
   } catch (error) {
@@ -1568,6 +1572,7 @@ async function runIssue(
       config,
       projectDir,
       baseCommit,
+      baseIn: shared.remote.kind,
       branch,
       worktree,
       runDir,
@@ -1825,6 +1830,8 @@ export type LoopContext = {
   readonly config: OkloomConfig;
   readonly projectDir: string;
   readonly baseCommit: string;
+  /** ベースのブランチのある所。作業役がベースを取り込んで入ったコミットの見分けに使う。push しない採点などでは省く */
+  readonly baseIn?: BaseLocation;
   readonly branch: string;
   readonly worktree: string;
   readonly runDir: string;
@@ -2540,6 +2547,39 @@ async function runAttempts(
     );
     if (beforeGate !== undefined) return beforeGate;
 
+    // コミットのメッセージはそのまま push されるので、置いてはいけないものがあれば作業役に直させる（decisions.md「#440」）
+    const { messages, resetTo } = unsafeCommitMessagesAt({
+      worktree,
+      base: { commit: baseCommit, branch: log.record.base.branch },
+      baseIn: context.baseIn ?? null,
+      head: headCommit,
+      env,
+      issue: log.record.issue.number,
+    });
+    if (messages.length > 0) {
+      const feedback = formatCommitMessageFeedback(messages, resetTo);
+      addAttempt({
+        attempt,
+        ...timing(),
+        worker,
+        headCommit,
+        gate: null,
+        evaluator: null,
+        outcome: "commit_message_failed",
+        feedback,
+      });
+      output.stdout(
+        `${attempt} 回目：コミットのメッセージに push してはいけないものがあるので、検証ゲートを動かさずに作業役に直させます（${messages.map((m) => `${m.id}: ${unsafeReasons([m]).join("・")}`).join("、")}）\n`,
+      );
+      failures.push({ attempt, stage: "commitMessage", feedback });
+      if (failures.length >= config.maxFailures) {
+        return handOff(
+          `Okloom は作業役に ${failures.length} 回直させましたが、push できる形になりませんでした（上限 ${config.maxFailures} 回）。最後の理由は、コミットのメッセージに push してはいけないもの（${unsafeReasons(messages).join("・")}）が残っていることです。`,
+        );
+      }
+      continue;
+    }
+
     // ①② 検証ゲート
     const gateDir = `gate-${attempt}`;
     const gate = await runGate({
@@ -3199,6 +3239,91 @@ async function runAttempts(
   }
 }
 
+/**
+ * ベースから head までのコミットのうち、メッセージをそのまま push してはいけないもの（outgoing.ts）。ベースのブランチを
+ * 取り込んで入ったコミットは、もう置き場所にあって作業役には直せないので除く。resetTo は、書き直すときに戻る所
+ */
+export function unsafeCommitMessagesAt(input: {
+  readonly worktree: string;
+  readonly base: { readonly commit: string; readonly branch: string };
+  /** ベースのブランチのある所。null なら、実行のベースのコミットだけを除く */
+  readonly baseIn: BaseLocation | null;
+  readonly head: string;
+  readonly env: NodeJS.ProcessEnv;
+  readonly issue: number;
+}): { readonly messages: UnsafeCommitMessage[]; readonly resetTo: string } {
+  const { worktree, base, head, env, issue } = input;
+  const origin = git(["config", "--default", "", "--get", "remote.origin.url"], worktree);
+  const repository = parseRemoteUrl(origin)?.path ?? null;
+  const unsafeWithout = (known: readonly string[]): UnsafeCommitMessage[] => {
+    const commits = git(
+      ["log", "--reverse", "--format=%h%x00%B%x1e", head, "--not", ...known],
+      worktree,
+    )
+      .split("\x1e")
+      .map((entry) => entry.trim().split("\0"))
+      .flatMap(([id, message]) => (id && message !== undefined ? [{ id, message }] : []));
+    return unsafeCommitMessages(commits, { cwd: worktree, env, issue, repository });
+  };
+  const messages = unsafeWithout([base.commit]);
+  // 見つかったときだけ、置き場所のベースを確かめる
+  const latest = messages.length === 0 ? null : latestBase(worktree, base.branch, input.baseIn);
+  if (latest === null) return { messages, resetTo: base.commit };
+  const shared = git(["merge-base", head, latest], worktree);
+  // 実行のベースのコミットより前には戻さない
+  const covers = git(["rev-list", "--count", base.commit, "--not", shared], worktree) === "0";
+  return {
+    messages: unsafeWithout([base.commit, latest]),
+    resetTo: covers ? shared : base.commit,
+  };
+}
+
+/** ベースのブランチのある所：置き場所（origin）か、お試しモードの手元のブランチ */
+export type BaseLocation = RepoRemote["kind"];
+
+/**
+ * ベースのブランチの、いまの先頭。origin では、作業役が動かせる手元の追跡ブランチではなく、置き場所に聞く。届かないとき・
+ * 手元に取ってこられないときは null
+ */
+function latestBase(worktree: string, branch: string, where: BaseLocation | null): string | null {
+  if (where === null) return null;
+  const ref = `refs/heads/${branch}`;
+  try {
+    if (where === "local") return git(["rev-parse", "--verify", `${ref}^{commit}`], worktree);
+    const id = git(["ls-remote", "origin", ref], worktree).split(/\s/)[0] ?? "";
+    if (id === "") return null;
+    try {
+      git(["cat-file", "-e", `${id}^{commit}`], worktree);
+    } catch (error) {
+      if (!(error instanceof RunError)) throw error;
+      // 作業役が取り込んだ後に、ベースがさらに進んだ
+      git(["fetch", "--quiet", "--refmap=", "origin", ref], worktree);
+      git(["cat-file", "-e", `${id}^{commit}`], worktree);
+    }
+    return id;
+  } catch (error) {
+    if (error instanceof RunError) return null;
+    throw error;
+  }
+}
+
+function formatCommitMessageFeedback(
+  messages: readonly UnsafeCommitMessage[],
+  resetTo: string,
+): string {
+  return [
+    "コミットのメッセージに、push してはいけないものが入っています。push すると残るので、次に挙げた所を書き直してください。秘密の値と手元の絶対パスは消すか相対パスにし、ほかの Issue は閉じる語（fix・close など）を使わずに書きます。",
+    `最後のコミットなら \`git commit --amend\`、前のコミットなら \`git reset --soft ${resetTo}\` の後にコミットし直します（それより前のコミットは変えない）。打ち消すコミットを足しても、前のメッセージは残ります。`,
+    ...messages.flatMap((m) => [
+      `- コミット ${m.id}`,
+      ...m.problems.map(
+        (p) => `  - ${p.line} 行目：${p.reason}${p.detail === null ? "" : `（${p.detail}）`}`,
+      ),
+      `  - いまのメッセージ（秘密の値は \`[REDACTED]\`、手元のパスは相対パス・\`~\`・\`<手元のパス>\` に伏せてあります）: ${clip(m.shown.trim(), 1_000).replace(/\r?\n/g, "\n    ")}`,
+    ]),
+  ].join("\n");
+}
+
 /** 評価役が判定した E2E のテストの変更を、判定したコミットの中身（blob。消したものは null）と組にする */
 function judgedE2eTestsAt(
   worktree: string,
@@ -3524,6 +3649,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       head: branch,
       title: pullRequestTitle(summary.issue),
       body,
+      closes: summary.issue.number,
       labels: approval.autoMerge ? [] : [LABEL_NEEDS_REVIEW],
     });
   } catch (error) {

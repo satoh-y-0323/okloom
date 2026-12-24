@@ -13,6 +13,7 @@
  * 1 行目が要約（`TraceHeader`）、2 行目からが呼び出し順の項目（`TraceEntry`）。読むのは `readTraceFile`。
  */
 import { readFileSync } from "node:fs";
+import { createRedactor } from "./redact.ts";
 
 /** トレースのファイルの形の版。形を変えたら上げ、decisions.md に書く */
 export const TRACE_VERSION = 1;
@@ -81,70 +82,6 @@ export type Trace = {
   readonly header: TraceHeader;
   readonly entries: readonly TraceEntry[];
 };
-
-// ---- 秘密を伏せる ----
-
-/** 値を伏せる環境変数の名前 */
-export const SECRET_ENV_NAME =
-  /(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|AUTH|COOKIE|SESSION)/i;
-/** これより短い値は伏せない（短い値は普通の文字列と見分けられず、ほかの文字列まで消してしまう） */
-export const MIN_SECRET_LENGTH = 8;
-
-/** 形で見分ける秘密。置き換えの `$1` は残す部分 */
-export const SECRET_PATTERNS: readonly (readonly [RegExp, string])[] = [
-  [
-    /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
-    "[REDACTED]",
-  ],
-  [/\bsk-ant-[A-Za-z0-9_-]{8,}/g, "[REDACTED]"],
-  [/\bsk-[A-Za-z0-9_-]{20,}/g, "[REDACTED]"],
-  [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, "[REDACTED]"],
-  [/\bgithub_pat_[A-Za-z0-9_]{20,}/g, "[REDACTED]"],
-  [/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED]"],
-  [/\bxox[abposr]-[A-Za-z0-9-]{10,}/g, "[REDACTED]"],
-  [/\bAIza[0-9A-Za-z_-]{30,}/g, "[REDACTED]"],
-  [/\bnpm_[A-Za-z0-9]{30,}/g, "[REDACTED]"],
-  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, "[REDACTED]"],
-  // URL の中の利用者名とパスワード（https://user:pass@host）
-  [/(\b[a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)[^\s@/]+@/gi, "$1[REDACTED]@"],
-  // Authorization: Bearer xxx など
-  [/(\bauthorization\s*[:=]\s*(?:bearer|basic|token)?\s*)[^\s"'`]+/gi, "$1[REDACTED]"],
-  // password=xxx、"api_key": "xxx" など（名前は残し、値を伏せる）
-  [
-    /(\b[\w.-]*(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential)[\w.-]*["']?\s*[:=]\s*["']?)(?!\[REDACTED)[^\s"'`,;&]{4,}/gi,
-    "$1[REDACTED]",
-  ],
-];
-
-const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-/**
- * 文字列から秘密を伏せる関数を作る。名前が秘密らしい環境変数（`SECRET_ENV_NAME`）の値と、形で見分けられる
- * 秘密（API キー・トークン・秘密鍵・URL の中のパスワードなど）を `[REDACTED]` に置き換える
- */
-export function createRedactor(env: NodeJS.ProcessEnv): (text: string) => string {
-  const values = Object.entries(env)
-    .filter(
-      (entry): entry is [string, string] =>
-        SECRET_ENV_NAME.test(entry[0]) &&
-        typeof entry[1] === "string" &&
-        entry[1].length >= MIN_SECRET_LENGTH,
-    )
-    .sort((a, b) => b[1].length - a[1].length);
-  const envPattern =
-    values.length === 0 ? null : new RegExp(values.map(([, v]) => escapeRegExp(v)).join("|"), "g");
-  const names = new Map(values.map(([name, value]) => [value, name]));
-  return (text: string): string => {
-    let out = text;
-    if (envPattern !== null) {
-      out = out.replace(envPattern, (value) => `[REDACTED:${names.get(value) ?? "env"}]`);
-    }
-    for (const [pattern, replacement] of SECRET_PATTERNS) {
-      out = out.replace(pattern, replacement);
-    }
-    return out;
-  };
-}
 
 // ---- 組み立て ----
 

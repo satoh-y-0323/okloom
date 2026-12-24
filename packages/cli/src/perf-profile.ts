@@ -6,9 +6,11 @@
  * - claude の改善案の形を確かめ、触るファイルと根拠を決定論で確かめる
  * - 決まった形の Issue（ゴール・理由・完了条件。目標と許す幅は設定から入れる）を組み立てる
  */
+
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { PERF_BUILTIN_METRIC, type PerfSettings } from "./config.ts";
+import { hiddenMark } from "./hidden-marks.ts";
 import { formatNumber } from "./perf.ts";
 
 /** `.cpuprofile` の表に載せる関数の数 */
@@ -362,7 +364,7 @@ export function perfIssueBody(input: {
   const { draft, settings } = input;
   const files = draft.files.map((f) => normalizeProjectPath(f) ?? f);
   return [
-    `<!-- okloom:perf-proposal ${proposalKey(draft)} -->`,
+    hiddenMark(`okloom:perf-proposal ${proposalKey(draft)}`),
     "## ゴール",
     "",
     draft.goal,

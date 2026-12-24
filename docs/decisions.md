@@ -3160,6 +3160,37 @@ Okloom は E2E を省かないので、E2E のない既存のアプリは準備�
 
 確かめ方：`worktree-removal.test.ts`・`worktree-links.test.ts`・`clean-worktree.e2e.test.ts` と、呼ぶ所のテストで、worktree の外のファイルが変わらないことを確かめる。リンクは、権限なしで作れる種類（Windows はジャンクション、ほかはシンボリックリンク）を使う。Windows でシンボリックリンクを作る権限のない機械では、git が管理しているリンクのテストだけを、理由を出して飛ばす。
 
+## 2026-12-25（#440 Issue と PR に書く文を 1 か所で通す）
+
+Okloom が置き場所（GitHub・GitLab・お試しモードの手元）に書く題名・本文・コメント・マージのメッセージを、どれも同じ伏せる処理に通す。次の表は、原則に沿って親の Claude が 2026-12-25 に推奨のとおり決め、satoh-y-0323 に報告しました。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 通す場所 | `openForge` が返す口を `outgoing.ts` の `passOutgoing` が包み、文を書く 5 つの操作（`comment`・`createIssue`・`createPullRequest`・`commentPullRequest`・`mergePullRequest`）を通す。置き場所の実装は、通した文の型 `OutgoingText` だけを受け取る。口に操作を足すと、`FORGE_OPERATIONS` に書くか文を通すかを決めるまで型の検査で落ちる | 呼ぶ所ごとに通すと、後から足した書き込みで忘れる |
+| 秘密の伏せた印 | `[REDACTED]`、環境変数の値なら `[REDACTED:<環境変数の名前>]`。名前・方式・キーは残し、値だけを置き換える | どの設定の値だったかを人が追える |
+| 手元のパス | リポジトリと Okloom の worktree の中は相対パス、家のディレクトリは `~`、ほかの手元の絶対パスは `<手元のパス>/<最後の名前>`。区切りと大文字・小文字の違い、`file:///`、`/c/…`、WSL の `/mnt/c/…` と `\\wsl.localhost\…`、Windows の管理用の共有、macOS の `/private`・`/System/Volumes/Data`、`/var/home`・`/export/home`、Vite の `/@fs/…`・`webpack-internal:///…`、URL の符号化をした形も同じ場所として扱う。リポジトリが `/app` のように浅い所にあるときは、API の経路などと見分けられない形を直さない。行番号・相対パス・コミットの ID・URL と、`/usr`・`/etc`・`/tmp`・`C:\Windows` などどの機械にもある場所は残す | 読む人に要るのはどのファイルかで、どの機械のどこかではない |
+| 秘密の形 | 出典付きのデータ `packs/common/secret-patterns.json` に置き、`redact.ts` が読む。サービスのトークンの頭・ヘッダー・Cookie・HAR の名前と値の組・構造化ログ（文字列の中に入れた JSON も）・コマンドの引数。環境変数の値は、URL・JSON・base64 に符号化した形と、複数行の値の行ごとにも照らす。名前は `PASS`・`PWD`・`_KEY` で終わるものと、調査キットの設定の `credentials` に書いたものも数える（`PWD`・`OLDPWD`・公開の鍵と、`SORT_KEY`・`CACHE_KEY`・`ALL_PASS` など秘密ではない名前は除く。除く語はデータの `notSecretKeys`・`notSecretPasses` に置き、文の中の形と環境変数の名前の両方に使う）。引用符で囲まれていないヘッダーは行の終わりまで伏せる。ファイルの名前の後の行番号・型の名前・関数の呼び出し・日本語の文章は、名前に `token` などが入っていても残す | 仕組みはサービスに依らず、知識はデータに置く |
+| 置き場所で働く書き方 | メンション・Issue を閉じる語・HTML のコメント・文字の参照・GitLab のクイックアクションの途中に、幅のない空白（U+200B）を 1 つ入れる。コードの中は、囲みの形がはっきり読めるときだけそのまま残し、終わりのない囲みと、長さで切れた囲みの中は直す（閉じる語と Okloom の印の形は、コードの中でも直す）。Okloom が作った Issue を取り込むときは、入れた空白を除く | 見た目を変えずに、文字として表示されるだけにする。コードの中のコマンドやパッケージの名前は、写して使える |
+| Okloom 自身の書き方 | `Closes #<番号>` は、口に `closes` で渡した番号の行だけを残す。隠し印は `hidden-marks.ts` の `hiddenMark`・`dataMark` で作ったものを、Okloom が書く所（文の頭と終わり）でだけ残し、埋めた JSON は中の文字列を 1 つずつ伏せる。検証の記録のトレーラーは変わらない | どの文が Okloom のものかを、文字の形ではなく作った所で決める |
+| 埋めた JSON の読み方 | PoC の比べた結果はコメントの最後の印、技術選定の候補は最初の印だけを読む | Okloom が書いた位置のものだけを読む |
+| 作業役のコミットのメッセージ | 書き換えない。確かに害があって作業役が直せるものだけを、検証ゲートの前に作業役に直させ（試行の結末 `commit_message_failed`。`maxFailures` に数える）、直らなければ push せずに人に回す。数えるのは、①強い形の秘密（サービスのトークンの頭・秘密鍵・URL の中の認証情報。データの `certain`）と、ふつうの語に見えない環境変数の値、②リポジトリ・worktree・家のディレクトリに当たる絶対パス、③対象でない番号の Issue を閉じる語。`token: …` のような名前と値の形・`/home/settings` のような経路は数えない。ベースのブランチを取り込んで入ったコミットは、もう置き場所にあるので除く。どこまでがベースかは、手元の追跡ブランチではなく置き場所に聞いた先頭（お試しモードでは手元のベースのブランチ）で決め、置き場所に届かなければ実行のベースのコミットだけを除く。作業役に戻らせる所は、実行のベースのコミットより前にしない。作業役には、どのコミットの何行目の何を直すかを、秘密の値を出さずに渡す。メンションは数えない（`@Component` などの書き方と見分けられない）ので、作業役が書けば push で残る。失敗した PoC の試作も、同じ確かめを通ったときだけ push する | メッセージを書き換えるとコミットの ID が変わり、検証したコミットと違うものになる。人がマージするときは、squash でもコミットのメッセージが既定の本文に入ることがある |
+| 前の版の印 | 0.4.1 が書いた隠し印は、そのまま読む（`hidden-marks.test.ts` に、0.4.1 が書いた文を残した） | 版を上げた後も、途中の Issue を続けられる |
+| 切る前に伏せる | コマンドの出力は、行の区切りで伏せながらログに書き、伏せた後で末尾を切り出す（`StreamRedactor`）。待つのは、終わっていない行・秘密鍵の途中・値が次の行に来るヘッダーの名前で終わる行（後の空行も）だけ。改行の形（LF・CRLF）と、行の前の部分は問わない。1 MiB を超える 1 行は、分けて伏せても結果の変わらない所で分ける。PR の本文・エラーの文・報告も、切る前に伏せる。調査キットの出力は、上限で切れたら欠けた最初の行を捨てる | 切れた値は形で見分けられない |
+| GitLab のログイン | `GITLAB_ACCESS_TOKEN`・`OAUTH_TOKEN`・`GLAB_ENABLE_CI_AUTOLOGIN` も除き、`GLAB_CONFIG_DIR` をない場所に向け、hook は `glab` を `gh` と同じく止める。`CI_JOB_TOKEN` は、読み取りの別名 `OKLOOM_READ_CI_JOB_TOKEN` に置いたときだけ渡す | GitHub とそろえる。CI のジョブのトークンは、非公開のパッケージを読むのにも使う |
+| 置き場所の権限 | Linux と macOS で、git の共通ディレクトリの下の `okloom/` と `~/.okloom/repos/<リポジトリ>/` を 0700 にし、前の版が作ったものも直す。証拠の写しは 0400。Windows では変えない。1 つの clone を複数の OS の利用者で共有する使い方は、できなくなる（2026-12-25、satoh-y-0323 が、clone は 1 人ずつ分けるので問題ないと確かめた）。グループに読ませる設定は足さない | 記録と証拠は、動かした利用者だけのもの。チームで使うときは clone を分ける（#334） |
+| セキュリティ事案の記録 | hook は、`okloom/security/` のすべてを、作業役・評価役・下書きの claude に読ませない。事案の修正と下書きの実行だけ、自分の実行の置き場所を読める（アドバイザリーの写しと証拠は読めない） | 公開していない事案の中身を、ふつうの実行に混ぜない |
+
+出典（2026-12-25 に取得）：
+
+- Issue を閉じる語：[GitHub Docs: Linking a pull request to an issue](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue)、[GitLab Docs: Manage issues](https://docs.gitlab.com/user/project/issues/managing_issues/#default-closing-pattern)
+- マージのコミットの既定の本文：[GitHub Docs: Configuring commit squashing for pull requests](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/configuring-commit-squashing-for-pull-requests)（コミットが 1 件ならそのメッセージ、2 件以上ならコミットの一覧）、[GitLab Docs: Commit message templates](https://docs.gitlab.com/user/project/merge_requests/commit_templates/)（テンプレートの `%{all_commits}` と `%{first_multiline_commit}`）
+- メンション：[GitHub Docs: Basic writing and formatting syntax](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#mentioning-people-and-teams)
+- クイックアクション：[GitLab Docs: Quick actions](https://docs.gitlab.com/user/project/quick_actions/)
+- glab の認証と設定の場所：[GitLab CLI: Authentication](https://docs.gitlab.com/cli/authentication/)、[GitLab CLI: Configuration](https://docs.gitlab.com/cli/configuration/)
+- 秘密の形は、`secret-patterns.json` の項目ごとに書いた
+
+確かめ方：`outgoing.test.ts`（3 つの置き場所の 5 つの操作・残すもの・働かなくするもの）、`redact.test.ts`（形・符号化・切る前の伏せ）、`private-dir.test.ts`（Linux と macOS の権限）、`hidden-marks.test.ts`（前の版の印）、`run-commit-message.e2e.test.ts`（コミットのメッセージ）、`poc.test.ts`・`cloud-env.test.ts`・`config.test.ts`・`pre-tool-use-hook.test.ts`。本物の GitHub と GitLab には、試しの Issue や PR を作っていない。
+
 ## 未決（次に決めること）
 
 - 準備完了でないプロジェクトを `okloom run` で止めるか（M3 #95 で、#96 の通し試験の後に見直すとした。#96 では準備完了にしてから `okloom run` を動かしたので、判断の材料は出なかった）

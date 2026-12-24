@@ -7,6 +7,7 @@
  * （組織の推奨に合う案と同梱のスタックパックを使える案を先に）・PoC の Issue の本文・候補のコメント・
  * 選んだ候補の `.okloom/stack.json` と PR の本文。
  */
+
 import {
   issueFormFieldLines,
   type ParsedFields,
@@ -14,6 +15,7 @@ import {
   type QuestionField,
   yamlScalar,
 } from "./field-questions.ts";
+import { dataMark, hiddenMark, readDataMark } from "./hidden-marks.ts";
 import {
   type Ecosystem,
   type Item,
@@ -728,7 +730,7 @@ export function techStackFile(candidate: TechCandidate, now: Date): StackFile {
 // ---- 文章 ----
 
 /** 候補のコメントの印 */
-export const PROPOSAL_MARKER = "<!-- okloom:tech-proposal -->";
+export const PROPOSAL_MARKER = hiddenMark("okloom:tech-proposal");
 const DATA_PREFIX = "<!-- okloom:tech-data ";
 
 export type ProposalData = {
@@ -738,32 +740,19 @@ export type ProposalData = {
   readonly proposal: TechProposal;
 };
 
-/** JSON を HTML のコメントに埋めても抜け出さないようにする（`<` と `>` は文字列の中にしか出ない） */
-function embed(data: ProposalData): string {
-  return JSON.stringify(data).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
-}
-
-/** 候補のコメントから埋めた JSON を読む。読めなければ null */
+/** 候補のコメントから、Okloom が最初に埋めた JSON を読む。読めなければ null */
 export function parseProposalData(body: string): ProposalData | null {
   if (!body.startsWith(PROPOSAL_MARKER)) return null;
-  const start = body.indexOf(DATA_PREFIX);
-  if (start < 0) return null;
-  const end = body.indexOf(" -->", start);
-  if (end < 0) return null;
-  try {
-    const value = JSON.parse(body.slice(start + DATA_PREFIX.length, end)) as ProposalData;
-    if (
-      value.version !== 1 ||
-      !Number.isInteger(value.pocIssue) ||
-      value.proposal?.version !== 1 ||
-      !Array.isArray(value.proposal.candidates)
-    ) {
-      return null;
-    }
-    return value;
-  } catch {
+  const value = readDataMark(body, DATA_PREFIX, "first") as ProposalData | null;
+  if (
+    value?.version !== 1 ||
+    !Number.isInteger(value.pocIssue) ||
+    value.proposal?.version !== 1 ||
+    !Array.isArray(value.proposal.candidates)
+  ) {
     return null;
   }
+  return value;
 }
 
 function cell(text: string): string {
@@ -853,7 +842,7 @@ export function proposalComment(data: ProposalData, pocUrl: string): string {
       ? ""
       : `\n### 確かめで直したこと\n${list(proposal.corrections)}\n`;
   return `${PROPOSAL_MARKER}
-${DATA_PREFIX}${embed(data)} -->
+${dataMark(DATA_PREFIX, data)}
 ## 技術の候補
 
 Okloom が、この Issue の前提から技術の候補を ${proposal.candidates.length} 案出しました。最新の安定版・サポートの期限・既知の脆弱性は、claude が公式のページで調べたもので、出典のない値は「${UNKNOWN}」にしています。組織パックの推奨に合う案と、Okloom に同梱のスタックパックを使える案を先に並べています。

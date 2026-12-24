@@ -17,6 +17,7 @@
  *
  * どれも入力だけから決める純粋な関数で、置き場所を読み書きするのは呼ぶ側。
  */
+import { hiddenMark } from "./hidden-marks.ts";
 import { NO_RESPONSE, splitSections } from "./issue.ts";
 import {
   type AnswerRef,
@@ -143,7 +144,7 @@ export type QuestionMarkerName = string;
 
 /** 質問の隠し印。聞いた項目の ID を残す */
 export function questionMarker(name: QuestionMarkerName, missing: readonly MissingField[]): string {
-  return `<!-- okloom:${name} fields=${missing.map((field) => field.id).join(",")} -->`;
+  return hiddenMark(`okloom:${name} fields=${missing.map((field) => field.id).join(",")}`);
 }
 
 /** コメントの本文から、質問の隠し印で聞いた項目を読む。印がなければ null */

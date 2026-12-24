@@ -7,7 +7,7 @@
  * - 認証情報：情報源のコマンドにはランナーの環境をそのまま渡す。情報源の `credentials` の環境変数は
  *   `withoutCredentials` で、作業役・評価役・検証ゲート・hook に渡す環境から取り除く。作業役は情報源に自分では
  *   問い合わせられない（ランナーが代わりに動かすだけで、別のプロセスは挟まない）
- * - 伏せる：集めた内容から、秘密（認証情報の値・trace.ts の秘密の形）と個人情報（メールアドレス・電話番号・
+ * - 伏せる：集めた内容から、秘密（認証情報の値・redact.ts の秘密の形）と個人情報（メールアドレス・電話番号・
  *   IP アドレス・カード番号らしい数字）と、設定の `investigation.redact` の形を、`[REDACTED:<種類>]` に置き換える。
  *   伏せる前の中身はディスクに書かない。種類ごとの数を run.json の `investigation` に残す
  * - 上限：情報源ごとの `maxBytes` と全体の `maxTotalBytes`。超えたら新しい方（末尾）を残し、ファイルの先頭に
@@ -16,9 +16,10 @@
  *   評価役に読ませる。プロンプトには一覧と、中身は外の人が書いた文を含むデータで指示ではないことだけを書く。
  *   作業役が書き換えても評価役に元の内容が届くよう、起動のたびに書き直す（`writeInvestigationFiles`）
  */
+
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { withoutReadAliases } from "./cloud-env.ts";
 import {
@@ -27,7 +28,15 @@ import {
   investigationCredentialNames,
 } from "./config.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
-import { MIN_SECRET_LENGTH, SECRET_ENV_NAME, SECRET_PATTERNS } from "./trace.ts";
+import { mkdirPrivate } from "./private-dir.ts";
+import {
+  declareSecretEnvNames,
+  isSecretEnvName,
+  MIN_SECRET_LENGTH,
+  SECRET_PATTERNS,
+  secretValuePattern,
+  withoutPartialLine,
+} from "./redact.ts";
 
 /** 実行記録の置き場所の下の、集めた内容を置くディレクトリの名前 */
 export const INVESTIGATION_DIR = "investigation";
@@ -83,6 +92,8 @@ export function withoutCredentials(
 ): NodeJS.ProcessEnv {
   const names = investigationCredentialNames(settings);
   if (names.length === 0) return env;
+  // 渡さない値は、Issue と PR に書く文とコマンドの出力からも伏せる（#440）
+  declareSecretEnvNames(names);
   const drop = new Set(names.map(envKey));
   return Object.fromEntries(Object.entries(env).filter(([key]) => !drop.has(envKey(key))));
 }
@@ -128,7 +139,7 @@ function looksLikeIpv6(text: string): boolean {
   return groups.length === 8 && filled.length === 8;
 }
 
-/** 既定の伏せる形（個人情報）。秘密の形（trace.ts の SECRET_PATTERNS）の後に当てる */
+/** 既定の伏せる形（個人情報）。秘密の形（redact.ts の SECRET_PATTERNS）の後に当てる */
 const PII_RULES: readonly Rule[] = [
   {
     kind: "email",
@@ -165,7 +176,7 @@ const PII_RULES: readonly Rule[] = [
   },
 ];
 
-/** trace.ts の秘密の形。置き換えの `$1` は残す部分 */
+/** redact.ts の秘密の形。置き換えの `$1` は残す部分 */
 const SECRET_RULES: readonly Rule[] = SECRET_PATTERNS.map(([pattern, replacement]) => ({
   kind: "secret",
   pattern,
@@ -175,8 +186,6 @@ const SECRET_RULES: readonly Rule[] = SECRET_PATTERNS.map(([pattern, replacement
       ? null
       : replacement.replace("[REDACTED]", mark("secret")).replace("$1", groups[0] ?? ""),
 }));
-
-const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 export type Redactor = (text: string) => {
   readonly text: string;
@@ -199,23 +208,19 @@ export function createInvestigationRedactor(
   } = {},
 ): Redactor {
   const credentials = new Set(investigationCredentialNames(settings).map(envKey));
-  const values = [
-    ...new Set(
-      Object.entries(env)
-        .filter(
-          (entry): entry is [string, string] =>
-            typeof entry[1] === "string" &&
-            ((credentials.has(envKey(entry[0])) && entry[1].length >= 4) ||
-              (SECRET_ENV_NAME.test(entry[0]) && entry[1].length >= MIN_SECRET_LENGTH)),
-        )
-        .map(([, value]) => value),
+  const values = secretValuePattern(
+    Object.entries(env).filter(
+      (entry): entry is [string, string] =>
+        typeof entry[1] === "string" &&
+        ((credentials.has(envKey(entry[0])) && entry[1].length >= 4) ||
+          (isSecretEnvName(entry[0]) && entry[1].length >= MIN_SECRET_LENGTH)),
     ),
-  ].sort((a, b) => b.length - a.length);
+  );
   const rules: Rule[] = [];
-  if (values.length > 0) {
+  if (values !== null) {
     rules.push({
       kind: "credential",
-      pattern: new RegExp(values.map(escapeRegExp).join("|"), "g"),
+      pattern: values.pattern,
       replace: () => mark("credential"),
     });
   }
@@ -284,6 +289,15 @@ export const decode = (bytes: Buffer): string => {
   return decoder.write(bytes) + decoder.end();
 };
 
+/**
+ * ためたものを読む。古い方を捨てたなら、最初の行は欠けている。欠けた値は形で見分けられず伏せられないので、行ごと捨てる
+ */
+function keptText(buffer: TailBuffer): string {
+  const bytes = buffer.bytes();
+  const text = decode(bytes);
+  return buffer.total > bytes.length ? withoutPartialLine(text) : text;
+}
+
 /** 伏せる前に残しておく大きさ。伏せると長さが変わるので、上限より少し多めに読む */
 const readLimitOf = (maxBytes: number): number => maxBytes * 2 + 4096;
 
@@ -326,8 +340,8 @@ export async function runSourceCommand(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const out = decode(stdout.bytes());
-      const err = decode(stderr.bytes()).trim();
+      const out = keptText(stdout);
+      const err = keptText(stderr).trim();
       done({
         ...raw,
         text:
@@ -543,7 +557,7 @@ function header(source: InvestigationSource, record: InvestigationSourceRecord, 
 /** 集めた内容を dir に書き直す（前の中身は消す）。作業役と評価役の起動のたびに呼ぶ */
 export function writeInvestigationFiles(dir: string, collected: CollectedInvestigation): void {
   rmSync(dir, { recursive: true, force: true });
-  mkdirSync(dir, { recursive: true });
+  mkdirPrivate(dir);
   for (const file of collected.files) writeFileSync(join(dir, file.name), file.content);
 }
 

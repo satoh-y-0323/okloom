@@ -12,12 +12,13 @@
  *   付けたときだけ飛ばす。付けた最後の出来事の人が、人のアカウントで書き込み権限を持つときだけ効く。お試しモードには
  *   飛ばす明示がない（いつも確かめる）。評価セットの事例は case.json のタグ `base-failing-ok` で飛ばす
  */
-import { mkdirSync } from "node:fs";
+
 import { join } from "node:path";
 import { commandTimeoutText, type Mode, type OkloomConfig } from "./config.ts";
 import { type Forge, ForgeError, LABEL_BASE_FAILING_OK, LABEL_NEEDS_HUMAN } from "./forge.ts";
 import { executeCommand } from "./gate.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import { deniedCounts, type SandboxSession } from "./sandbox.ts";
 import { TRUSTED_PERMISSIONS, userNameCheck } from "./trust.ts";
@@ -175,7 +176,7 @@ export async function runBaseCheck(options: {
       stop: true,
     };
   }
-  mkdirSync(join(runDir, BASE_CHECK_LOG_DIR), { recursive: true });
+  mkdirPrivate(join(runDir, BASE_CHECK_LOG_DIR));
   const encoding = systemFallbackEncoding();
   const ran: BaseCheckCommand[] = [];
   const scope = options.sandbox?.scope("group") ?? null;

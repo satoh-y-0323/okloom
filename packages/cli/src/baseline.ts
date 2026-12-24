@@ -14,6 +14,7 @@
  * 記録は `okloom init --baseline --run`（init-baseline.ts）が一時的な worktree で行い、確かめるのは
  * `okloom baseline`（このファイルの baselineCommand）。後者をプロジェクトの check のコマンドに入れて使う。
  */
+
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -30,6 +31,7 @@ import { BASELINE_REPORT_ENV, type BaselineCaseStatus, withoutRunnerEnv } from "
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { snapshot } from "./readiness.ts";
 import { withRealPath } from "./real-path.ts";
+import { redactBeforeCut } from "./redact.ts";
 import type { Evidence, Project, Value } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
 import { parseToml, type TomlTable } from "./toml.ts";
@@ -1093,7 +1095,7 @@ async function startServerOnce(
   while (Date.now() < deadline) {
     if (exited !== null) {
       const e = exited as { code: number | null; out: Buffer; err: Buffer };
-      const tail = decode(Buffer.concat([e.out, e.err])).slice(-2000);
+      const tail = redactBeforeCut(decode(Buffer.concat([e.out, e.err]))).slice(-2000);
       if (ADDRESS_IN_USE.test(tail)) return { kind: "port_taken", port, tail };
       return {
         kind: "failed",

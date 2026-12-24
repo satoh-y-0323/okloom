@@ -340,6 +340,7 @@ claude の記録（`claude.json`・トレース・確かめた候補の `proposa
 Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベースブランチの既定を読み書きする処理は、置き場所（GitHub・GitLab・お試しモードの手元のファイル）に依らない 1 つの口 `Forge`（`packages/cli/src/forge.ts`）を通す。M7 でお試しモード（手元のファイル）と GitLab を足すときに、呼ぶ側を変えずに実装を足すため。決めたことと理由は `docs/decisions.md`「M7 #229」。
 
 - **開き方**：呼ぶ側は `open-forge.ts` の `openForge` で開いた `Forge` だけを使い、置き場所の実装を直接作らない。置き場所の種類は `kind` で選ぶ：`github`（`github.ts` の `GitHub`。`gh` を起動するのは Okloom でここだけ）・`gitlab`（`gitlab.ts` の `GitLab`。`glab` を起動するのは Okloom でここだけ。「GitLab」の節）・お試しモードの `local`（`local-forge.ts` の `LocalForge`。次の節）。`kind` を渡さなければリポジトリから決める（`detectForge`）：git の設定 `okloom.forge`（`github`・`gitlab`。クローンごとの設定で、コミットされない）、なければ origin の URL のホストが gitlab.com なら GitLab、ほかは GitHub
+- **書く文**：`openForge` は、置き場所の実装を `outgoing.ts` の `passOutgoing` で包んで返す。題名・本文・コメント・マージのメッセージは、どれもここで ① 秘密を伏せ（`redact.ts`。形は出典付きの `packs/common/secret-patterns.json`）、② 手元のパスを直し（`local-paths.ts`。リポジトリの中は相対パス、家は `~`、ほかは `<手元のパス>/<名前>`）、③ メンション・Issue を閉じる語・HTML のコメントなどを文字として表示されるだけにする。Okloom の隠し印（`hidden-marks.ts` で作ったもの）と、`closes` で渡した番号の `Closes` の行は残す。実装は通した文の型 `OutgoingText` だけを受け取るので、通さない書き込みは型の検査で落ちる（`docs/decisions.md`「#440」）。作業役のコミットのメッセージは書き換えず、確かに秘密と言える値・この機械の絶対パス・ほかの Issue を閉じる語があれば（ベースから取り込んだコミットは除く）、`attemptLoop` が検証ゲートの前に作業役に直させる（`unsafeCommitMessages`）
 - **失敗**：どの操作も `ForgeError` を投げる。GitHub の失敗 `GitHubError`・GitLab の失敗 `GitLabError` はこれを継ぐので、呼ぶ側は `ForgeError` で受ける
 - **指し方**：Issue は番号、PR は URL の文字列で指す
 - **口の操作**
@@ -401,8 +402,8 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
 
 | 認証情報 | ランナー | 作業役・評価役・検証ゲート |
 |---|---|---|
-| GitHub・GitLab のトークン（`GH_TOKEN`・`GITHUB_TOKEN`・`GITLAB_TOKEN` など）と gh・glab の設定の場所 | 使う（PR・ラベル・マージ） | 渡さない。環境から除き、設定の場所をない場所に向ける（`cloud-env.ts`。12 章①） |
-| レジストリのトークン（`NPM_TOKEN` など） | 使わない | 渡さない。人が読み取り専用のトークンを別名 `OKLOOM_READ_*` で置いたときだけ渡す（`cloud-env.ts`。12 章①） |
+| GitHub・GitLab のトークン（`GH_TOKEN`・`GITHUB_TOKEN`・`GITLAB_TOKEN`・`GITLAB_ACCESS_TOKEN`・`OAUTH_TOKEN` など）と gh・glab の設定の場所 | 使う（PR・ラベル・マージ） | 渡さない。環境から除き、設定の場所をない場所に向け（`cloud-env.ts`。12 章①）、hook が `gh` と `glab` を止める |
+| レジストリのトークン（`NPM_TOKEN`・`CI_JOB_TOKEN` など） | 使わない | 渡さない。人が読み取り専用のトークンを別名 `OKLOOM_READ_*` で置いたときだけ渡す（`cloud-env.ts`。12 章①） |
 | クラウド・ストア・公開先の認証情報 | 使わない（ステージングの段だけ、別名 `OKLOOM_STAGING_*` から写して段のコマンドに渡す） | 渡さない（`cloud-env.ts`。16 章） |
 | 調査キットの情報源の認証情報 | 情報源のコマンドにだけ渡す | 渡さない（`withoutCredentials`。11 章②） |
 | origin への push | 合格したコミットだけを置く | 作業役は push しない。サンドボックスの enforce では、origin のホストに接続できない |
@@ -700,7 +701,7 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
   - **伏せる**：認証情報の値と秘密の形だけ。IP アドレス・メールアドレスなど攻撃の痕跡と、設定の `investigation.redact` は伏せない（調査キットは個人情報まで伏せるが、証拠は伏せすぎると調べられない）
   - **書く**：`<git の共通ディレクトリ>/okloom/security/<GHSA ID>/evidence/<採取 ID>/` にだけ、情報源ごとの写し（`<id>.txt`）と一覧（`manifest.json`。写しごとと元の中身の SHA-256・集めた時刻・情報源・コマンド・状態・伏せた数・範囲・設定のコミット）を読み取り専用で書く。端末には情報源ごとの状態・大きさ・SHA-256 と、一覧の SHA-256 を出し、人にこのマシンの外へ控えてもらう（一覧ごと書き換えられても見分けるため）。写しの中身は端末に出さない
   - **確かめる**：`okloom security <GHSA ID> --verify-evidence` が、一覧の SHA-256 と写しを照らし、変わった・消えた・一覧にないファイルを挙げる（あれば終了コード 1）。一覧の SHA-256 も出すので、控えた値と比べる。GitHub には問い合わせない
-  - **LLM に渡さない**：写しは作業役・評価役・下書きの claude のプロンプトにも `--add-dir` にも入れない。名指しの読み取り（Read・Grep・Bash・PowerShell）は PreToolUse hook が止める（`plugin/lib/config.ts` の `matchEvidencePath`）
+  - **LLM に渡さない**：写しは作業役・評価役・下書きの claude のプロンプトにも `--add-dir` にも入れない。事案の記録（`okloom/security/`）の名指しの読み取り（Read・Grep・Bash・PowerShell）は、手順の下書きや修正の記録も含めて PreToolUse hook が止める（`plugin/lib/config.ts` の `matchSecurityRecords`。#440）。事案の修正と下書きの実行だけ、自分の実行の置き場所を読める
   - **消す**：Okloom は消さない（`okloom clean` も触らない）。残す期間は事案ごとに人が決め、要らなくなったら人が置き場所のフォルダを消す（写しは読み取り専用なので `rm -rf` か `Remove-Item -Recurse -Force`）
   - **確かめ方**：`evidence.e2e.test.ts` で、偽の情報源と偽の gh で、伏せる範囲・一覧のハッシュ・`--verify-evidence`・公開の場所と作業ツリーが変わらないこと・下書きの claude の読み取りを hook が止めることを確かめる
 

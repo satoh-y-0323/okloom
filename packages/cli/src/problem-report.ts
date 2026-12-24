@@ -8,6 +8,7 @@
  * 読み飛ばす（報告は作業の合否に使わない）。読めた報告は run.json の試行の `reports` に残し、
  * PR の本文と人に回すコメントに載せる。
  */
+import { redactBeforeCut } from "./redact.ts";
 
 /** 報告の対象 */
 export const REPORT_TARGETS = [
@@ -87,7 +88,7 @@ export function parseReports(value: unknown, role: ReportRole): ProblemReport[] 
     const { target, detail } = item;
     if (!(REPORT_TARGETS as readonly unknown[]).includes(target)) continue;
     if (typeof detail !== "string" || detail.trim() === "") continue;
-    const text = detail.trim();
+    const text = redactBeforeCut(detail.trim());
     reports.push({
       role,
       target: target as ReportTarget,

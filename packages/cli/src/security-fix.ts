@@ -19,8 +19,9 @@
  *   （`<git の共通ディレクトリ>/okloom/security/<GHSA ID>/<実行 ID>/`）に書く。okloom/runs には混ぜない
  * - 終わったら worktree と手元のブランチを片付ける。人に回したとき・失敗したときは、調べられるように残す
  */
+
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { Budget } from "./budget.ts";
 import type { Output } from "./cli.ts";
@@ -28,6 +29,8 @@ import { ConfigError, type OkloomConfig, readConfigAtRef } from "./config.ts";
 import { GitHub, GitHubError, type RepositoryInfo } from "./github.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { type IssueSections, parseIssueBody } from "./issue.ts";
+import { passOutgoing } from "./outgoing.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { inspectRepository } from "./readiness.ts";
 import { withRealPath } from "./real-path.ts";
 import { RUN_RECORD_VERSION } from "./records.ts";
@@ -389,7 +392,7 @@ export async function securityFixCommand(
 
   const runId = newRunId();
   const runDir = join(baseDir, runId);
-  mkdirSync(runDir, { recursive: true });
+  mkdirPrivate(runDir);
   writeFileSync(join(runDir, FIX_TASK_FILE), taskBody);
   const branch = fixBranchName(runId);
   const fragments = leakFragments(advisory, taskBody.split(/\r?\n/));
@@ -438,7 +441,7 @@ export async function securityFixCommand(
   const stateDir = repoStateDir(env, info.top);
   const worktree = join(stateDir, "worktrees", runId);
   try {
-    mkdirSync(join(stateDir, "worktrees"), { recursive: true });
+    mkdirPrivate(join(stateDir, "worktrees"));
     git(["worktree", "add", "--quiet", "-b", branch, worktree, base], info.top);
     guardWorktree(worktree);
   } catch (error) {
@@ -446,7 +449,7 @@ export async function securityFixCommand(
     return 1;
   }
   const ghConfigDir = join(runDir, EMPTY_GH_CONFIG_DIR);
-  mkdirSync(ghConfigDir, { recursive: true });
+  mkdirPrivate(ghConfigDir);
   const loopEnv = {
     ...sealedEnv(withoutCredentials(env, config.investigation), { remotes, ghConfigDir }),
     [SECURITY_ID_ENV]: advisory.ghsaId,
@@ -534,13 +537,16 @@ export async function securityFixCommand(
     );
     git(["update-ref", `refs/heads/${branch}`, squashed], worktree);
     git(["push", "--quiet", fork.cloneUrl, `${squashed}:refs/heads/${branch}`], worktree, env);
-    const forkGitHub = new GitHub({
-      cwd: info.top,
-      repo: fork.fullName,
-      env,
-      readOnly: true,
-      allowPullRequestCreate: true,
-    });
+    const forkGitHub = passOutgoing(
+      new GitHub({
+        cwd: info.top,
+        repo: fork.fullName,
+        env,
+        readOnly: true,
+        allowPullRequestCreate: true,
+      }),
+      { cwd: info.top, env },
+    );
     writeFileSync(join(runDir, "pr-body.md"), body);
     const url = forkGitHub.createPullRequest({
       base: fork.defaultBranch,

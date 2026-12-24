@@ -39,6 +39,7 @@ test("クラウドの認証情報を除き、設定ファイルの置き場所�
     CLOUDSDK_CONFIG: join(sealedDir, "gcloud"),
     AZURE_CONFIG_DIR: join(sealedDir, "azure"),
     GH_CONFIG_DIR: join(sealedDir, "gh"),
+    GLAB_CONFIG_DIR: join("sealed", "glab"),
     KUBECONFIG: join(sealedDir, "kube-config"),
     HELM_REGISTRY_CONFIG: join(sealedDir, "helm-registry.json"),
     ARGOCD_CONFIG_DIR: join(sealedDir, "argocd"),
@@ -282,4 +283,23 @@ test("別名の使われ方は名前だけで示し、値は伏せる（#418）"
   const redact = readTokenRedactor(withoutCloudCredentials(source, { platform: "linux" }));
   assert.equal(redact?.("token=secret-read end"), "token=[REDACTED:CARGO_REGISTRY_TOKEN] end");
   assert.equal(readTokenRedactor(withoutCloudCredentials({ NPM_TOKEN: "secret-publish" })), null);
+});
+
+test("GitLab のログインも除き、glab の設定をない場所に向ける。CI のジョブのトークンは読み取りの別名のときだけ渡す（#440）", () => {
+  const names = ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "GLAB_ENABLE_CI_AUTOLOGIN"];
+  const env = {
+    ...Object.fromEntries(names.map((name) => [name, "x"])),
+    CI_JOB_TOKEN: "job",
+    GLAB_CONFIG_DIR: "/somewhere/glab",
+    GITLAB_HOST: "gitlab.example.test",
+  };
+  const sealed = withoutCloudCredentials(env, { platform: "linux", sealedDir: "/none" });
+  for (const name of [...names, "CI_JOB_TOKEN"]) assert.equal(sealed[name], undefined, name);
+  assert.equal(sealed.GLAB_CONFIG_DIR?.replaceAll("\\", "/"), "/none/glab");
+  assert.equal(sealed.GITLAB_HOST, "gitlab.example.test");
+  const passed = withoutCloudCredentials(
+    { ...env, OKLOOM_READ_CI_JOB_TOKEN: "read-only" },
+    { platform: "linux" },
+  );
+  assert.equal(passed.CI_JOB_TOKEN, "read-only");
 });

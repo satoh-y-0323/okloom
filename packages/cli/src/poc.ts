@@ -10,7 +10,9 @@
  *
  * コマンドの流れ（試作・選ぶ・片付け）は poc-run.ts。
  */
+
 import { POC_EVIDENCE_DIR } from "./config.ts";
+import { dataMark, hiddenMark, readDataMark } from "./hidden-marks.ts";
 import type { IssueSections } from "./issue.ts";
 import { NO_RESPONSE, splitSections } from "./issue.ts";
 
@@ -23,7 +25,7 @@ export const MIN_POC_OPTIONS = 2;
 export const MAX_POC_OPTIONS = 4;
 
 /** 比べた結果のコメントの印（本文の先頭） */
-export const COMPARISON_MARKER = "<!-- okloom:poc-comparison -->";
+export const COMPARISON_MARKER = hiddenMark("okloom:poc-comparison");
 const DATA_PREFIX = "<!-- okloom:poc-data ";
 /** 読めなかった選び方のコメントに返した印（同じコメントに 2 度返さない） */
 const INVALID_MARKER_PREFIX = "<!-- okloom:poc-invalid ";
@@ -422,27 +424,14 @@ export type ComparisonData = {
   readonly results: readonly PrototypeResult[];
 };
 
-/** JSON を HTML のコメントに埋めても抜け出さないようにする（`<` と `>` は文字列の中にしか出ない） */
-function embed(data: ComparisonData): string {
-  return JSON.stringify(data).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
-}
-
-/** 比べた結果のコメントから JSON を読む。読めなければ null */
+/** 比べた結果のコメントから、Okloom が最後に埋めた JSON を読む。途中の文は読まない。読めなければ null */
 export function parseComparisonData(body: string): ComparisonData | null {
   if (!body.startsWith(COMPARISON_MARKER)) return null;
-  const start = body.indexOf(DATA_PREFIX);
-  if (start < 0) return null;
-  const end = body.indexOf(" -->", start);
-  if (end < 0) return null;
-  try {
-    const value = JSON.parse(body.slice(start + DATA_PREFIX.length, end)) as ComparisonData;
-    if (value.version !== 1 || !Array.isArray(value.results) || !Array.isArray(value.metrics)) {
-      return null;
-    }
-    return value;
-  } catch {
+  const value = readDataMark(body, DATA_PREFIX, "last") as ComparisonData | null;
+  if (value?.version !== 1 || !Array.isArray(value.results) || !Array.isArray(value.metrics)) {
     return null;
   }
+  return value;
 }
 
 /** 表のセルに入れる文（`|` と改行を崩れない形にする） */
@@ -568,7 +557,7 @@ A
 ## ${CHOICE_HEADINGS.reason}
 （選んだ理由）
 \`\`\`
-${DATA_PREFIX}${embed(data)} -->`;
+${dataMark(DATA_PREFIX, data)}`;
 }
 
 /**
@@ -626,7 +615,7 @@ export function parseChoice(
 
 /** 読めなかった選び方のコメントに返すコメント */
 export function invalidChoiceComment(commentId: string, reason: string): string {
-  return `${INVALID_MARKER_PREFIX}${commentId} -->
+  return `${hiddenMark(`okloom:poc-invalid ${commentId}`)}
 Okloom は、案を選んだコメントを読めませんでした：${reason}
 
 比べた結果のコメントの「選び方」の形で、もう一度コメントしてください。`;

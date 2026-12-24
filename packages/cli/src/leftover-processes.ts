@@ -20,8 +20,8 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isLink, withRealPath } from "./real-path.ts";
+import { createRedactor } from "./redact.ts";
 import { cacheRootOf } from "./sandbox-cache.ts";
-import { createRedactor } from "./trace.ts";
 
 /** SIGTERM のあと、SIGKILL を送るまで待つ時間。claude の時間切れ・ゲートのコマンドの時間切れでも使う */
 export const KILL_GRACE_MS = 5_000;

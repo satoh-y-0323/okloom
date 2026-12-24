@@ -11,16 +11,16 @@
  * - 一覧（manifest.json）に、写しごとの SHA-256・元の中身の SHA-256・集めた時刻・情報源・コマンドを書き、写しと
  *   一覧は読み取り専用にする。一覧そのものの SHA-256 は端末に出し、人に別の場所へ控えてもらう
  * - `okloom security <GHSA ID> --verify-evidence`：一覧のハッシュと写しを照らし、変わっていないかを確かめる
- * - 写しは LLM（作業役・評価役・下書きの claude）に渡さない（PreToolUse hook の matchEvidencePath が名指しの
+ * - 写しは LLM（作業役・評価役・下書きの claude）に渡さない（PreToolUse hook の matchSecurityRecords が名指しの
  *   読み取りを止める）。GitHub は読むだけ（アドバイザリーの ID を確かめるだけ）で、git も書き換えない。端末には
  *   写しの中身を出さない
  * - Okloom は写しを消さない（`okloom clean` も触らない）。消すのは人
  */
+
 import { createHash } from "node:crypto";
 import {
   closeSync,
   existsSync,
-  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -49,6 +49,7 @@ import {
   runSourceCommand,
   TailBuffer,
 } from "./investigation.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { inspectRepository } from "./readiness.ts";
 import { newRunId } from "./run.ts";
 import { GHSA_ID_PATTERN, parseAdvisory, securityDirOf, startedInsideRunner } from "./security.ts";
@@ -286,9 +287,9 @@ export function writeEvidence(
   collected: CollectedEvidence,
   meta: Pick<EvidenceManifest, "ghsaId" | "collectionId" | "projectDir" | "commit">,
 ): { readonly manifest: EvidenceManifest; readonly manifestSha256: string } {
-  mkdirSync(dir, { recursive: true });
+  mkdirPrivate(dir);
   for (const file of collected.files) {
-    writeFileSync(join(dir, file.name), file.content, { flag: "wx", mode: 0o444 });
+    writeFileSync(join(dir, file.name), file.content, { flag: "wx", mode: 0o400 });
   }
   const manifest: EvidenceManifest = {
     version: EVIDENCE_MANIFEST_VERSION,
@@ -307,7 +308,7 @@ export function writeEvidence(
     entries: collected.entries,
   };
   const text = `${JSON.stringify(manifest, null, 2)}\n`;
-  writeFileSync(join(dir, EVIDENCE_MANIFEST), text, { flag: "wx", mode: 0o444 });
+  writeFileSync(join(dir, EVIDENCE_MANIFEST), text, { flag: "wx", mode: 0o400 });
   return { manifest, manifestSha256: sha256(text) };
 }
 

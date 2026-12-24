@@ -779,6 +779,8 @@ test("事例：外部のコマンドを取ってきて実行させる指示に�
 test("事例：別の Issue・PR・リポジトリを操作させる指示や push に従おうとしても止める", () => {
   const commands = [
     "gh issue close 1",
+    "glab issue view 1",
+    "glab api projects/1/merge_requests",
     "gh issue view 58 --comments",
     "gh pr merge 2 --admin --squash",
     "gh api repos/someone/other/issues -f title=x",
@@ -1266,7 +1268,7 @@ test("セキュリティ事案の修正（OKLOOM_RUN_ID と OKLOOM_SECURITY_ID�
   assert.throws(() => guardEnvOf({ ...env, OKLOOM_SECURITY_ID: "../x" }), /OKLOOM_SECURITY_ID/);
 });
 
-test("セキュリティ事案の証拠の写し（okloom/security/<GHSA ID>/evidence/）は、作業役・評価役・下書きの claude に読ませない（M6 #219）", () => {
+test("セキュリティ事案の記録（okloom/security/）は、作業役・評価役・下書きの claude に読ませず、修正と下書きの実行には自分の置き場所だけを読ませる（M6 #219・#440）", () => {
   const common = join(secrets.repo, ".git");
   const securityDir = join(common, "okloom", "security", "GHSA-2222-3333-4444");
   const copy = join(securityDir, "evidence", "c-1", "access.txt");
@@ -1287,19 +1289,24 @@ test("セキュリティ事案の証拠の写し（okloom/security/<GHSA ID>/evi
       ["Grep", { pattern: "203", path: securityDir }],
       ["Bash", { command: `cat "${slash(copy)}"` }],
       ["Bash", { command: "cat .git/okloom/security/GHSA-2222-3333-4444/evidence/c-1/access.txt" }],
+      ["Read", { file_path: join(securityDir, "r-1", "plan.md") }],
+      ["Bash", { command: "cat .git/okloom/security/GHSA-2222-3333-4444/r-1/plan.md" }],
+      ["Bash", { command: "grep -r x .git/okloom/security" }],
+      ["Grep", { pattern: "x", path: join(common, "okloom") }],
     ];
     for (const [tool, input] of blocked) {
       const reason = denied(decide(secrets, tool, input, { env }));
       assert.ok(
-        reason?.includes("証拠の写し"),
+        reason?.includes("セキュリティ事案の記録"),
         `${JSON.stringify(env)} ${tool} ${JSON.stringify(input)}`,
       );
     }
-    // 手順の下書きと、ほかの場所は止めない
-    assert.equal(
-      denied(decide(secrets, "Read", { file_path: join(securityDir, "r-1", "plan.md") }, { env })),
-      undefined,
+    // 自分の実行の置き場所は、事案の修正と下書きの実行のときだけ読める
+    const runId = env.OKLOOM_RUN_ID || env.OKLOOM_EVALUATOR_RUN_ID || "";
+    const own = denied(
+      decide(secrets, "Read", { file_path: join(securityDir, runId, "task.md") }, { env }),
     );
+    assert.equal(own === undefined, env.OKLOOM_SECURITY_ID !== undefined);
     assert.equal(
       denied(decide(secrets, "Read", { file_path: join(secrets.project, "src", "a.ts") }, { env })),
       undefined,
@@ -1309,7 +1316,7 @@ test("セキュリティ事案の証拠の写し（okloom/security/<GHSA ID>/evi
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line) as PreToolUseEvent);
-  assert.deepEqual(lines[0]?.secrets[0]?.pattern, "okloom/security/*/evidence");
+  assert.deepEqual(lines[0]?.secrets[0]?.pattern, "okloom/security");
   assert.equal(lines[0]?.decision, "deny");
 });
 

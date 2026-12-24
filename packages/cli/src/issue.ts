@@ -253,7 +253,14 @@ export type PreviousFailure = {
    * 落ちた検証。①②（検証ゲート）か ③（評価役）か、性能の改善の Issue の新旧の比較（perf）か、ステージングへの
    * デプロイ（staging。#311）
    */
-  readonly stage: "gate" | "testQuality" | "firstE2e" | "evaluator" | "perf" | "staging";
+  readonly stage:
+    | "gate"
+    | "testQuality"
+    | "firstE2e"
+    | "evaluator"
+    | "perf"
+    | "staging"
+    | "commitMessage";
   /** 落ちた理由の文章（formatGateFeedback・formatEvaluationFeedback） */
   readonly feedback: string;
 };
@@ -265,6 +272,7 @@ const STAGE_LABELS: Readonly<Record<PreviousFailure["stage"], string>> = {
   evaluator: "評価役 ③",
   perf: "性能の比較",
   staging: "ステージングへのデプロイ",
+  commitMessage: "コミットのメッセージ",
 };
 
 function retrySection(baseCommit: string, failures: readonly PreviousFailure[]): string {
@@ -318,7 +326,7 @@ Issue のデータの goal（ゴール）を、reason（理由）に沿って達
 - 作業ディレクトリは、ブランチ \`${input.branch}\` の worktree の中の、プロジェクトのディレクトリ（リポジトリのルートから \`${input.projectDir}\`）です。この worktree の外のファイルは変えないでください
 - 次のパスは保護されていて、変えてはいけません（プロジェクトのディレクトリからの相対。\`/\` で終わるものはディレクトリ）:
 ${list(input.protectedPaths)}
-- 終わる前に、変更をすべてこのブランチにコミットしてください。push・PR の作成・ブランチの切り替え・ベースのコミット（\`${input.baseCommit}\`）より前の履歴の書き換えはしないでください。検証と PR は Okloom が行います
+- 終わる前に、変更をすべてこのブランチにコミットしてください。コミットのメッセージはそのまま push するので、秘密の値・手元の絶対パス・メンション（\`@名前\`）と、ほかの Issue を閉じる語（\`fixes #番号\` など）は書かないでください。push・PR の作成・ブランチの切り替え・ベースのコミット（\`${input.baseCommit}\`）より前の履歴の書き換えはしないでください。検証と PR は Okloom が行います
 - 終わったあと、Okloom はプロジェクトのディレクトリで次のコマンドを動かして検証します。通る状態にしてからコミットしてください。手元で確かめるときも、コマンドは書いてあるとおりに動かしてください（\`npx\` などを前に付けないでください）
 ${setupNote(input.setupCommands ?? [])}${(input.sandboxNotes ?? []).map((note) => `- ${note}\n`).join("")}
 check:

@@ -12,6 +12,7 @@
  *
  * 実行記録は git の共通ディレクトリの下の `okloom/first-e2e/<実行 ID>/` に置き、`okloom metrics` などには数えない。
  */
+
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -53,6 +54,7 @@ import { formatInitFiles } from "./init-format.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { allPlatformCommands } from "./mobile-platforms.ts";
 import { openForge } from "./open-forge.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import {
   DEFAULT_TIMEOUT_SECONDS,
   type Executor,
@@ -501,7 +503,7 @@ export async function firstE2eCommand(options: FirstE2eOptions, output: Output):
   const runId = newRunId(now);
   const branch = `okloom/first-e2e-${runId}`;
   const worktree = join(repoStateDir(env, info.top), "worktrees", runId);
-  mkdirSync(dirname(worktree), { recursive: true });
+  mkdirPrivate(dirname(worktree));
   const added = git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], info.top);
   if (!added.ok) return fail(`worktree を作れません: ${added.err}`);
   guardWorktree(worktree);
@@ -663,7 +665,7 @@ async function build(input: {
   const workDir = join(worktree, projectDir);
   const stackRoot = join(worktree, input.rootInRepo);
   const runDir = join(firstE2eRunsDirOf(top), runId);
-  mkdirSync(runDir, { recursive: true });
+  mkdirPrivate(runDir);
   // 本番の認証情報は渡さない
   const childEnv: NodeJS.ProcessEnv = withoutStagingAliases(withoutCredentials(env, null));
   const timeoutMs = (own?.commandTimeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000;
@@ -901,6 +903,7 @@ async function build(input: {
       config,
       projectDir,
       baseCommit: base.commit,
+      baseIn: "origin",
       branch,
       worktree,
       runDir,
