@@ -62,6 +62,7 @@ import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path
 import type { BaselineFormatting } from "./baseline-format.ts";
 import { killTree } from "./claude.ts";
 import { withheldTokensNote, withoutCloudCredentials } from "./cloud-env.ts";
+import { judgedNumstat, verifyCommits } from "./commit-view.ts";
 import {
   type BaselineChange,
   baselineReportChanges,
@@ -83,6 +84,7 @@ import {
   readConfigAtRef,
   readTokenRedactor,
 } from "./config.ts";
+import { GitObjectError } from "./git.ts";
 import {
   formatHttpSummary,
   HAR_EXTENSION,
@@ -106,7 +108,9 @@ import {
   assertWorktreeUnchanged,
   checkedCwd,
   guardWorktree,
-  worktreeGit,
+  runGit,
+  WorktreeChangedError,
+  worktreeContentStatus,
 } from "./worktree-guard.ts";
 import { discardScratchWorktree, pruneWorktrees } from "./worktree-removal.ts";
 
@@ -485,10 +489,8 @@ type GitResult =
   | { readonly ok: false; readonly error: string };
 
 function git(args: readonly string[], cwd: string): GitResult {
-  const result = spawnSync("git", worktreeGit(["-c", "core.quotepath=false", ...args], cwd), {
+  const result = runGit(["-c", "core.quotepath=false", ...args], {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 64 * 1024 * 1024,
   });
   if (result.error !== undefined) return { ok: false, error: result.error.message };
@@ -897,6 +899,8 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
         projectDir: options.projectDir,
       });
   } catch (error) {
+    // ベースのコミットの中身が ID と合わない。作業役には直せないので、人に回す
+    if (error instanceof GitObjectError) throw error;
     return fail("config", "config_invalid", error instanceof Error ? error.message : String(error));
   }
   modes = { check: config.modes.check, e2e: config.modes.e2e };
@@ -962,7 +966,19 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   // 2. コミットされていない変更（ignore されたファイルと、証拠の置き場所の中の管理外のファイルは数えない）
   const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir);
   if (!status.ok) return fail("worktree", "git_error", status.error);
-  const dirty = nulList(status.stdout)
+  // 判定するコミットの中身を ID と照らし、作業ツリーのすべてのファイルを、index の控えに頼らずにコミットと比べる（#438）
+  verifyCommits(worktreeDir, options.baseRef, "HEAD");
+  const visible = nulList(status.stdout);
+  let compared: string[];
+  try {
+    compared = worktreeContentStatus(worktreeDir, "HEAD");
+  } catch (error) {
+    if (error instanceof WorktreeChangedError) throw error;
+    return fail("worktree", "git_error", error instanceof Error ? error.message : String(error));
+  }
+  const shown = new Set(visible.map((line) => line.slice(3)));
+  const hidden = compared.filter((line) => !shown.has(line.slice(3)));
+  const dirty = [...visible, ...hidden]
     .filter(
       (line) =>
         !(line.startsWith("?? ") && isEvidencePath(config, options.projectDir, line.slice(3))),
@@ -972,7 +988,11 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     return fail(
       "worktree",
       "uncommitted_changes",
-      "コミットされていない変更があります。判定するのはコミットした内容なので、すべてコミットしてください",
+      `コミットされていない変更があります。判定するのはコミットした内容なので、すべてコミットしてください${
+        hidden.length === 0
+          ? ""
+          : "。git status に出ないものがあります（git update-index の assume-unchanged か skip-worktree の印など）。git update-index --no-assume-unchanged --no-skip-worktree <パス> で印を外してください"
+      }`,
       { paths: dirty },
     );
   }
@@ -1005,12 +1025,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   const judged = options.judgedE2eTests ?? [];
   let lineCounts: ReturnType<typeof numstatMap> | null = null;
   if (options.e2eTestChanges === "allow") {
-    const numstat = git(
-      ["diff", "--numstat", "-z", "--no-renames", options.baseRef, "HEAD"],
-      worktreeDir,
-    );
-    if (!numstat.ok) return fail("protected", "git_error", numstat.error);
-    lineCounts = numstatMap(numstat.stdout);
+    lineCounts = numstatMap(judgedNumstat(worktreeDir, options.baseRef, "HEAD"));
   }
   const outerStacks = outerStackFiles(projectPrefix);
   const changed = nameStatusList(diff.stdout).flatMap(({ status, path }) => {

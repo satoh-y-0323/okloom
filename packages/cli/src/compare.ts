@@ -31,7 +31,7 @@
  * - 本番の `okloom run` の判定・PR・マージには触れない。採点は GitHub を使わず（eval.ts）、記録は `okloom run` と
  *   別の場所（`okloom/evals/`・`okloom/compares/`）に書き、プラグインの差し替えはその起動の間だけ
  */
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -67,6 +67,7 @@ import {
 import { parseRunRecord, runsDirOf } from "./records.ts";
 import { newRunId } from "./run.ts";
 import { countStrategies, type StrategyCount, type StrategyRecord } from "./strategy.ts";
+import { runGit } from "./worktree-guard.ts";
 
 /**
  * compare.json の版。形を変えたら上げ、decisions.md に書く（2：評価役の理由の文と E2E のテストの変更の照らし合わせ
@@ -857,7 +858,7 @@ export function runEval(
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnGit(args, cwd);
+  const result = tryGit(args, cwd);
   if (result.status !== 0) {
     throw new CompareCommandError(
       `git ${args.join(" ")} が失敗しました（${cwd}）: ${result.stderr.trim()}`,
@@ -866,8 +867,8 @@ function git(args: readonly string[], cwd: string): string {
   return result.stdout.trim();
 }
 
-function spawnGit(args: readonly string[], cwd: string) {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+function tryGit(args: readonly string[], cwd: string) {
+  const result = runGit(args, { cwd });
   if (result.error !== undefined) {
     throw new CompareCommandError(`git を起動できません: ${result.error.message}`);
   }

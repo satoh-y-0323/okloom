@@ -19,7 +19,6 @@
  *   （`<git の共通ディレクトリ>/okloom/security/<GHSA ID>/<実行 ID>/`）に書く。okloom/runs には混ぜない
  * - 終わったら worktree と手元のブランチを片付ける。人に回したとき・失敗したときは、調べられるように残す
  */
-import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { Budget } from "./budget.ts";
@@ -55,7 +54,7 @@ import {
 import { securityForgeRefusal } from "./security-forge.ts";
 import { stackNotesAtRef } from "./stack-pack.ts";
 import { chooseStrategy } from "./strategy.ts";
-import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { guardWorktree, runGit } from "./worktree-guard.ts";
 import { removeWorktree } from "./worktree-removal.ts";
 
 /** 作業役と評価役に渡す Issue の題名。人のファイルからも報告からも取らない、決まった文 */
@@ -236,10 +235,8 @@ export function deliveryLeaks(
 }
 
 function git(args: readonly string[], cwd: string, env?: NodeJS.ProcessEnv): string {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     ...(env === undefined ? {} : { env }),
   });
   if (result.error !== undefined) throw new Error(`git を起動できません: ${result.error.message}`);

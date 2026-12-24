@@ -21,7 +21,6 @@
  * 書くときはロックのファイル（`audit.lock`）で 1 つずつにする。同じ機械の中の複数のランナーで壊れないための
  * もので、ほかの機械から共有のディレクトリに書くことは想定しない（外に出すときは `okloom audit show --json`）。
  */
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -37,7 +36,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
-import { type Forge, ForgeError, type PullRequestActivity } from "./forge.ts";
+import { ForgeError, type PullRequestActivity } from "./forge.ts";
 import { nameStatusList } from "./gate.ts";
 import { createInvestigationRedactor } from "./investigation.ts";
 import {
@@ -62,6 +61,7 @@ import {
 import { GHSA_ID_PATTERN } from "./security.ts";
 import { localStopper, STOP_SOURCE_NAMES, type StopRecord } from "./stop.ts";
 import { readTraceFile, type Trace, type TraceToolEntry } from "./trace.ts";
+import { runGit } from "./worktree-guard.ts";
 
 /** 監査ログの行の形の版。形を変えたら上げ、decisions.md に書く */
 export const AUDIT_VERSION = 1;
@@ -591,10 +591,8 @@ export function commitChanges(
   to: string,
 ): { [key: string]: JsonValue } {
   if (from === to) return { from, to, files: [], omitted: 0 };
-  const result = spawnSync("git", ["diff", "--name-status", "-z", "--no-renames", from, to], {
+  const result = runGit(["diff", "--name-status", "-z", "--no-renames", from, to], {
     cwd: repoRoot,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 64 * 1024 * 1024,
   });
   if (result.error !== undefined || result.status !== 0) {

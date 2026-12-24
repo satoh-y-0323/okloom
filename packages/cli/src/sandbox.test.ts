@@ -1177,14 +1177,16 @@ test("git の共通ディレクトリで書ける場所は、コミットに要�
   assert.deepEqual(
     inside.sort(),
     [
-      join(common, "logs"),
+      join(common, "logs", "refs", "heads", "okloom"),
       join(common, "objects"),
       runDir,
-      join(common, "refs"),
+      join(common, "refs", "heads", "okloom"),
       join(common, "worktrees", "wt"),
     ].sort(),
   );
   for (const path of [
+    join(common, "objects", "pack"),
+    join(common, "objects", "info"),
     join(worktree, ".git"),
     join(common, "worktrees", "wt", "commondir"),
     join(common, "worktrees", "wt", "gitdir"),

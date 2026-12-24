@@ -2,12 +2,12 @@
 //
 // このファイルは plugin/lib/config.ts（正本）と packages/cli/src/config.ts に、同じ内容で置く。
 // プラグインの hook はビルドせず node で直接動かし、CLI は npm で配る。両者はコードを共有できないので、
-// 1 ファイルで完結させ（Node の組み込みモジュールだけを使い、相対 import を持たない）、写しを置く。
-// 食い違いは scripts/shared-files.test.ts が検出する。直すときは正本を直して写す。
+// 使うのは Node の組み込みモジュールと、同じく写しを置く git.ts だけにする。食い違いは scripts/shared-files.test.ts が
+// 検出する。直すときは正本を直して写す。
 
-import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
+import { GitObjectError, listDirsAtCommit, readFileAtCommit, withoutSearchMark } from "./git.ts";
 
 /** リポジトリのルートから見た、プロジェクトのディレクトリの中の設定ファイルの場所。 */
 export const CONFIG_FILE = ".okloom/config.json";
@@ -2340,47 +2340,20 @@ export function readResolvedConfigAtRef(options: ReadConfigOptions): ResolvedCon
   if (options.ref === "" || options.ref.startsWith("-") || options.ref.includes(":")) {
     throw new ConfigError(source, ["ref: リビジョンの名前かコミット ID にしてください"]);
   }
-  let text: string;
+  const git = { cwd: options.repoDir };
+  let text: string | null;
   try {
-    text = execFileSync("git", ["show", `${options.ref}:${path}`], {
-      cwd: options.repoDir,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    text = readFileAtCommit(options.ref, path, git);
   } catch (error) {
-    const stderr =
-      isRecord(error) && typeof error.stderr === "string" && error.stderr.trim() !== ""
-        ? error.stderr.trim()
-        : String(error);
-    throw new ConfigError(source, [`設定ファイルを git から読めません: ${stderr}`]);
+    // 中身が ID と合わないのは、設定の誤りではない
+    if (error instanceof GitObjectError && !/コミットを読めません/.test(error.message)) throw error;
+    throw new ConfigError(source, [`設定ファイルを git から読めません: ${String(error)}`]);
   }
-  const readAtRef = (file: string): string | null => {
-    const spec = `${options.ref}:${file}`;
-    const git = { cwd: options.repoDir, encoding: "utf8" as const, stdio: "pipe" as const };
-    try {
-      execFileSync("git", ["cat-file", "-e", spec], git);
-    } catch {
-      return null;
-    }
-    return execFileSync("git", ["show", spec], git);
-  };
-  const listAtRef = (dir: string): string[] => {
-    let listed: string;
-    try {
-      listed = execFileSync("git", ["ls-tree", "-z", "--full-tree", options.ref, "--", `${dir}/`], {
-        cwd: options.repoDir,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch {
-      return [];
-    }
-    return listed
-      .split("\0")
-      .map((line) => /^\S+ tree \S+\t(.*)$/.exec(line)?.[1])
-      .filter((path): path is string => path?.startsWith(`${dir}/`) === true)
-      .map((path) => path.slice(dir.length + 1));
-  };
+  if (text === null) {
+    throw new ConfigError(source, ["設定ファイルを git から読めません: ファイルがありません"]);
+  }
+  const readAtRef = (file: string): string | null => readFileAtCommit(options.ref, file, git);
+  const listAtRef = (dir: string): string[] => listDirsAtCommit(options.ref, dir, git);
   return resolveConfigText(text, source, readAtRef, listAtRef, options.allowMissingE2e);
 }
 
@@ -3795,7 +3768,7 @@ export function readTokenRedactor(
 export function withoutRunnerEnv(
   env: Readonly<Record<string, string | undefined>>,
 ): Record<string, string | undefined> {
-  const copy = { ...env };
+  const copy = withoutSearchMark(env);
   for (const name of RUNNER_ENV_NAMES) delete copy[name];
   return copy;
 }

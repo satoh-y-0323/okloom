@@ -15,7 +15,6 @@
  * - 比べられるのは、観察モードに対応したコミット（このファイルがあるもの）だけ。それより前の採点は、手元の
  *   プラグインを読み、記録するハーネスのコミットも違うので、新旧の物差しをそろえられない
  */
-import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   existsSync,
@@ -31,6 +30,7 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PLUGIN_DIR_ENV } from "./claude.ts";
 import { runsDirOf } from "./records.ts";
+import { runGit, runGitRaw } from "./worktree-guard.ts";
 
 /** 取り出したハーネスの目印（置き場所の直下）。中身は HarnessStamp */
 export const HARNESS_STAMP_FILE = "okloom-harness.json";
@@ -76,10 +76,8 @@ function git(
   cwd: string,
   options: { env?: NodeJS.ProcessEnv; input?: string } = {},
 ): { status: number | null; stdout: string; stderr: string } {
-  const result = spawnSync("git", args, {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 64 * 1024 * 1024,
     ...(options.env === undefined ? {} : { env: options.env }),
     ...(options.input === undefined ? {} : { input: options.input }),
@@ -135,10 +133,9 @@ function blobsOf(repo: string, commit: string): Map<string, string> {
 /** blob をそのままのバイト列で dir の下に書く */
 function writeBlobs(repo: string, blobs: ReadonlyMap<string, string>, dir: string): void {
   const entries = [...blobs.entries()];
-  const result = spawnSync("git", ["cat-file", "--batch"], {
+  const result = runGitRaw(["cat-file", "--batch"], {
     cwd: repo,
     input: `${entries.map(([, object]) => object).join("\n")}\n`,
-    windowsHide: true,
     maxBuffer: 512 * 1024 * 1024,
   });
   if (result.error !== undefined) {

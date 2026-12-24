@@ -11,7 +11,6 @@
  * マージの直前）の前に合図を読む。動いている claude は途中で止めない。置き場所の合図を読めなければ（gh・glab の失敗など）、
  * 止まっているものとして扱う（安全側）。合図の中身（Issue の題名など）は記録と表示にだけ使い、LLM には渡さない。
  */
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
@@ -21,6 +20,7 @@ import type { Output } from "./cli.ts";
 import { type Forge, ForgeError, LABEL_STOP } from "./forge.ts";
 import { openForge } from "./open-forge.ts";
 import { TRUSTED_PERMISSIONS, userNameCheck } from "./trust.ts";
+import { runGit } from "./worktree-guard.ts";
 
 /** 止まっているときの `okloom run`・`okloom retry`・`okloom stop --status` の終了コード */
 export const STOP_EXIT_CODE = 3;
@@ -159,10 +159,8 @@ export function localStopper(cwd: string): string {
   } catch {
     // 読めなくても止める
   }
-  const result = spawnSync("git", ["config", "user.name"], {
+  const result = runGit(["config", "user.name"], {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   const gitName = result.status === 0 ? result.stdout.trim() : "";
   const parts = [
@@ -328,7 +326,7 @@ export function createStopGuard(file: string, forge: StopReader, output: Output)
 }
 
 function git(args: readonly string[], cwd: string): string | null {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = runGit(args, { cwd });
   return result.status === 0 ? result.stdout.trim() : null;
 }
 

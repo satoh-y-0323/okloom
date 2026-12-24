@@ -5,12 +5,11 @@
  * 消すのは worktree の中のものと、その worktree の git の登録だけ。中にあるリンク（Windows のジャンクションも）は、リンクだけを
  * 消す。消す前に `git worktree remove` と同じことを確かめ、合わなければ何も消さずに WorktreeRemovalError を投げる。
  */
-import { spawnSync } from "node:child_process";
 import { chmodSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isLink } from "./real-path.ts";
 import { removeTree } from "./sandbox-cache.ts";
-import { guardedWorktreeOf, worktreeGit } from "./worktree-guard.ts";
+import { guardedWorktreeOf, runGit } from "./worktree-guard.ts";
 
 /** worktree を片付けられなかった。文は利用者に見せる */
 export class WorktreeRemovalError extends Error {
@@ -24,11 +23,9 @@ export class WorktreeRemovalError extends Error {
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
     maxBuffer: 256 * 1024 * 1024,
-    windowsHide: true,
   });
   if (result.status !== 0) {
     const detail = result.error?.message ?? (result.stderr || result.stdout).trim();

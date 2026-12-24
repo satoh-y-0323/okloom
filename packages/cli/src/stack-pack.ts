@@ -7,12 +7,12 @@
  * 項目ごとの当てはまり（版が範囲に入るか）・古さ（取得日からの日数）の判定と、作業役に渡す注意点の文章を受け持つ。
  * 推奨設定を利用者のリポジトリにどう入れるかの案は pack-settings.ts。
  */
-import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ECOSYSTEMS, type Ecosystem, parseStackFile, type Stack, type Value } from "./stack.ts";
 import { exactVersion, parseNodeRange, parsePythonSpecifier } from "./version-range.ts";
+import { mustRunGit } from "./worktree-guard.ts";
 
 /** パックの形の版。形を変えたら上げる */
 export const STACK_PACK_VERSION = 1;
@@ -1213,9 +1213,8 @@ export function stackNotesAtRef(options: {
     let json: unknown;
     try {
       json = JSON.parse(
-        execFileSync("git", ["show", `${ref}:${candidate.file}`], {
+        mustRunGit(["show", `${ref}:${candidate.file}`], {
           cwd: repoDir,
-          encoding: "utf8",
           stdio: ["ignore", "pipe", "ignore"],
         }),
       );

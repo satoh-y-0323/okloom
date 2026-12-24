@@ -17,7 +17,6 @@
  *
  * 人に回すときは、PR に `okloom:needs-review` を付けて理由をコメントする。人に回した PR は人がマージする。
  */
-import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
@@ -35,6 +34,7 @@ import {
 } from "./ci-expectation.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
+import { judgedNumstat } from "./commit-view.ts";
 import { ConfigError, type Mode, readConfigAtRef, type SandboxSettings } from "./config.ts";
 import {
   type Forge,
@@ -72,7 +72,7 @@ import { type SandboxSession, sandboxOutsideItems, sandboxUnverifiedItems } from
 import { CacheUnusableError } from "./sandbox-cache.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
 import { checkVulnerabilityUpdateAt, type VulnerabilityRecord } from "./vulnerability.ts";
-import { checkedCwd, worktreeGit } from "./worktree-guard.ts";
+import { checkedCwd, runGit } from "./worktree-guard.ts";
 import { assertNoLinkedDirs, WorktreeLinksError } from "./worktree-links.ts";
 
 const REMOTE = "origin";
@@ -328,10 +328,8 @@ class MergeError extends Error {
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (result.error !== undefined) {
     throw new MergeError(`git を起動できません: ${result.error.message}`);
@@ -356,14 +354,9 @@ export function clipError(message: string): string {
 }
 
 function isAncestor(ancestor: string, commit: string, cwd: string): boolean {
-  const result = spawnSync(
-    "git",
-    worktreeGit(["merge-base", "--is-ancestor", ancestor, commit], cwd),
-    {
-      cwd,
-      windowsHide: true,
-    },
-  );
+  const result = runGit(["merge-base", "--is-ancestor", ancestor, commit], {
+    cwd,
+  });
   if (result.status === 0) return true;
   if (result.status === 1) return false;
   throw new MergeError(`git merge-base --is-ancestor ${ancestor} ${commit} が失敗しました`);
@@ -715,34 +708,23 @@ async function mergeRounds(
       } else {
         assertNoLinkedDirs(worktree, [prCommit, base]);
         git(["checkout", "--quiet", "--detach", prCommit], worktree);
-        const merged = spawnSync(
-          "git",
-          worktreeGit(
-            [
-              "merge",
-              "--no-ff",
-              "--no-edit",
-              "-m",
-              `Merge ${options.baseBranch} into ${options.branch}`,
-              base,
-            ],
-            worktree,
-          ),
-          { cwd: worktree, encoding: "utf8", windowsHide: true },
+        const merged = runGit(
+          [
+            "merge",
+            "--no-ff",
+            "--no-edit",
+            "-m",
+            `Merge ${options.baseBranch} into ${options.branch}`,
+            base,
+          ],
+          { cwd: worktree },
         );
         if (merged.status !== 0) {
-          const conflicted = spawnSync(
-            "git",
-            worktreeGit(["diff", "--name-only", "--diff-filter=U"], worktree),
-            {
-              cwd: worktree,
-              encoding: "utf8",
-              windowsHide: true,
-            },
-          ).stdout.trim();
-          spawnSync("git", worktreeGit(["merge", "--abort"], worktree), {
+          const conflicted = runGit(["diff", "--name-only", "--diff-filter=U"], {
             cwd: worktree,
-            windowsHide: true,
+          }).stdout.trim();
+          runGit(["merge", "--abort"], {
+            cwd: worktree,
           });
           fail("conflict", base, null);
           const files = conflicted === "" ? [] : conflicted.split("\n");
@@ -801,9 +783,7 @@ async function mergeRounds(
       approval = judgeApproval({
         rules: config.approval,
         projectDir,
-        changes: parseNumstat(
-          git(["diff", "--numstat", "-z", "--no-renames", base, commit], worktree),
-        ),
+        changes: parseNumstat(judgedNumstat(worktree, base, commit)),
         issueLabels: labels,
         issueEdit: readIssueEdit(
           forge,

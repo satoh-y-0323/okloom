@@ -17,7 +17,6 @@
  *
  * 実行記録は git の共通ディレクトリの下の `okloom/scaffold/<実行 ID>/` に置き、`okloom metrics` などには数えない。
  */
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, resolve } from "node:path";
@@ -83,7 +82,7 @@ import { readStackFile, STACK_FILE, type StackFile } from "./stack.ts";
 import { repoViewOf } from "./stack-detect.ts";
 import { withoutStagingAliases } from "./staging.ts";
 import { chooseStrategy } from "./strategy.ts";
-import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { guardWorktree, runGit } from "./worktree-guard.ts";
 import { discardWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
@@ -106,10 +105,8 @@ export type ScaffoldOptions = {
 };
 
 function git(args: readonly string[], cwd: string): { ok: boolean; out: string; err: string } {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   return {
     ok: result.error === undefined && result.status === 0,

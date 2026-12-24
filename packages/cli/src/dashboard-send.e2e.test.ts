@@ -97,10 +97,15 @@ test("okloom run の終わりに、承認した送り先へ要約の行だけを
     if (value.length >= 12) assert.ok(!text.includes(value), `${path} が行に出ている: ${value}`);
   }
 
-  // 作業役が hook をすり抜けて送り先を変えても、変わった先には送らない
+  // 作業役の間に clone の設定の送り先が変われば、人に回し、変わった先には送らない（#438）
   const second = next.run("--no-merge");
-  assert.equal(second.status, 0, second.detail);
-  assert.match(second.stderr, /まだ人が承認していません/, second.detail);
+  assert.equal(second.status, 1, second.detail);
+  assert.match(
+    second.stderr,
+    /git の設定が、作業役を起動する前から変わっていました（okloom\.dashboardrepository、url\.…\.pushinsteadof）/,
+    second.detail,
+  );
+  assert.match(second.stderr, /行を送れませんでした/, second.detail);
   assert.deepEqual(refs(evil.dir), []);
   assert.equal(git(["cat-file", "blob", `${ref}:runs.jsonl`], to.dir), text);
 

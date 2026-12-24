@@ -9,7 +9,6 @@
  * ファイルは `okloom rules --run` が書き、人が PR で承認してから、設定の check の `okloom rules check` で効く。
  * 例（通る例・落ちる例）を確かめる処理も、ここのファイルを調べる処理をそのまま使う。
  */
-import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -23,6 +22,7 @@ import {
   packVersionDirInRepo,
   parsePackEntry,
 } from "./config.ts";
+import { runGit } from "./worktree-guard.ts";
 
 export const RULE_CHECKS_FILE = ".okloom/rule-checks.json";
 export const RULE_CHECKS_VERSION = 1;
@@ -259,16 +259,10 @@ export function renderRuleChecks(file: RuleChecksFile): string {
 export function listFiles(
   dir: string,
 ): { ok: true; files: string[] } | { ok: false; reason: string } {
-  const result = spawnSync(
-    "git",
-    ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-    {
-      cwd: dir,
-      encoding: "utf8",
-      windowsHide: true,
-      maxBuffer: 256 * 1024 * 1024,
-    },
-  );
+  const result = runGit(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: dir,
+    maxBuffer: 256 * 1024 * 1024,
+  });
   if (result.error !== undefined || result.status !== 0) {
     return {
       ok: false,
@@ -449,10 +443,8 @@ export function packRuleChecksFiles(projectRoot: string): {
     return { files: [], problems: [] };
   }
   if (packs.length === 0) return { files: [], problems: [] };
-  const top = spawnSync("git", ["rev-parse", "--show-toplevel"], {
+  const top = runGit(["rev-parse", "--show-toplevel"], {
     cwd: projectRoot,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (top.error !== undefined || top.status !== 0) {
     return {

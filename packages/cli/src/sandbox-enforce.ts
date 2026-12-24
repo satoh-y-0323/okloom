@@ -5,7 +5,6 @@
  * `okloom run` と同じになるよう、一時ディレクトリでなく Okloom のホームの下に新しく取り出した worktree で、作業役の起動の
  * 前の setup → 検証ゲートの setup・check・E2E の順に、同じキャッシュの範囲で動かす。通る・落ちるの判定（readiness.ts）は変えない。
  */
-import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -35,7 +34,7 @@ import {
   srtVersionProblem,
 } from "./sandbox.ts";
 import { loadPacks } from "./stack-pack.ts";
-import { worktreeGit } from "./worktree-guard.ts";
+import { runGit } from "./worktree-guard.ts";
 
 /** 動かした段。base-setup は作業役の起動の前の setup、setup は検証ゲートの setup */
 export type EnforceStage = "base-setup" | "setup" | "check" | "e2e";
@@ -156,10 +155,8 @@ export async function checkEnforce(options: {
   if (config.check.commands.length === 0 || config.e2e.commands.length === 0) {
     return result("unverified", null);
   }
-  const common = spawnSync("git", worktreeGit(["rev-parse", "--git-common-dir"], worktreeDir), {
+  const common = runGit(["rev-parse", "--git-common-dir"], {
     cwd: worktreeDir,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (common.status !== 0) {
     reasons.push(`git の共通ディレクトリがわからない（${common.stderr.trim()}）`);

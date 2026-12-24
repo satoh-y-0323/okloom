@@ -80,6 +80,9 @@ export const SAMPLES_E2E_PATHS: readonly string[] = [
   "packages/cli/src/testing/fake-gh.ts",
   // 検証ゲート
   "packages/cli/src/gate.ts",
+  "packages/cli/src/git.ts",
+  "packages/cli/src/worktree-guard.ts",
+  "packages/cli/src/commit-view.ts",
   "packages/cli/src/http-evidence.ts",
   "packages/cli/src/mobile-platforms.ts",
   "packages/cli/src/output-encoding.ts",
@@ -121,6 +124,7 @@ export const SAMPLES_E2E_PATHS: readonly string[] = [
   "packages/cli/src/version-range.ts",
   // packages/cli/src/ に写しを置くものの正本
   "plugin/lib/config.ts",
+  "plugin/lib/git.ts",
   "plugin/lib/output-encoding.ts",
   "plugin/lib/production-commands.ts",
   // ビルドとテストの土台

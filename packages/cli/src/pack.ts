@@ -16,7 +16,6 @@
  * 作業役に渡すスキルのプラグインの組み立て（buildPackSkillsPlugin）と、`okloom tech` に渡す推奨スタック（任意の
  * `stacks.json`。形は tech.ts の parsePackStacks）を層の順に読む readPackStacksAtRef を持つ。
  */
-import { execFileSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -57,9 +56,11 @@ import {
   readResolvedConfigFromFiles,
   validatePack,
 } from "./config.ts";
+import { readAtCommit } from "./git.ts";
 import { checkSkillFile } from "./project-layer.ts";
 import { PACK_RULE_CHECKS_FILE, parseRuleChecks } from "./rule-checks.ts";
 import { type OrgStack, PACK_STACKS_FILE, parsePackStacks } from "./tech.ts";
+import { mustRunGit } from "./worktree-guard.ts";
 
 /** パックの中のスキルの置き場所（`skills/<名前>/SKILL.md`） */
 export const PACK_SKILLS_DIR = "skills";
@@ -135,19 +136,17 @@ export const PACK_HELP = `使い方: okloom pack <サブコマンド> [オプシ
 type GitRun = (args: readonly string[], cwd: string) => string;
 
 const gitText: GitRun = (args, cwd) =>
-  execFileSync("git", [...args], {
+  mustRunGit([...args], {
     cwd,
-    encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 256 * 1024 * 1024,
   });
 
-function gitBytes(args: readonly string[], cwd: string): Buffer {
-  return execFileSync("git", [...args], {
-    cwd,
-    stdio: ["ignore", "pipe", "pipe"],
-    maxBuffer: 256 * 1024 * 1024,
-  });
+/** コミットの中のファイルの中身（バイト列）。ハッシュを照らして読む（git.ts） */
+function fileBytes(ref: string, path: string, cwd: string): Buffer {
+  const [object] = readAtCommit(ref, [path], { cwd });
+  if (object?.type !== "blob") throw new Error(`コミットのファイルを読めません: ${path}`);
+  return object.data;
 }
 
 function errorText(error: unknown): string {
@@ -294,7 +293,7 @@ export function fetchPack(source: string, ref: string, git: GitRun = gitText): F
       .split("\0")
       .filter((path) => path !== "" && path !== PACK_SOURCE_FILE);
     const files = new Map<string, Buffer>();
-    for (const path of listed) files.set(path, gitBytes(["show", `${commit}:${path}`], clone));
+    for (const path of listed) files.set(path, fileBytes(commit, path, clone));
     const checked = packContentProblems(files);
     if (checked.pack === null || checked.problems.length > 0) {
       return {
@@ -936,7 +935,7 @@ export function buildPackSkillsPlugin(options: {
   const { repoDir, ref } = options;
   const exists = (path: string): boolean => {
     try {
-      execFileSync("git", ["cat-file", "-e", `${ref}:${path}`], { cwd: repoDir, stdio: "ignore" });
+      mustRunGit(["cat-file", "-e", `${ref}:${path}`], { cwd: repoDir, stdio: "ignore" });
       return true;
     } catch {
       return false;
@@ -998,7 +997,7 @@ export function buildPackSkillsPlugin(options: {
         ...path.slice(base.length).split("/"),
       );
       mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, gitBytes(["show", `${ref}:${path}`], repoDir));
+      writeFileSync(target, fileBytes(ref, path, repoDir));
     }
   }
   return { dir: options.outDir, skills: skills.map(([name]) => name).sort() };

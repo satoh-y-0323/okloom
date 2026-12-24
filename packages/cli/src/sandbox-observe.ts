@@ -5,7 +5,6 @@
  * srt は、どのコマンドの接続かを尋ねる関数に渡さない。init はコマンドを 1 つずつ動かすので、動かしているコマンドに
  * 紐づける。通る・落ちるの判定はサンドボックスの外で動かした結果で決め（readiness.ts の runProject）、ここは判定を変えない。
  */
-import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
 import type { Stage } from "./command-discovery.ts";
 import { type SandboxSettings, sandboxHostProblem } from "./config.ts";
@@ -19,7 +18,7 @@ import {
   srtVersionProblem,
 } from "./sandbox.ts";
 import { loadPacks } from "./stack-pack.ts";
-import { worktreeGit } from "./worktree-guard.ts";
+import { runGit } from "./worktree-guard.ts";
 
 /** 接続先につなごうとしたコマンド */
 export type HostSource = { readonly stage: Stage; readonly command: string };
@@ -95,10 +94,8 @@ export async function openObserver(options: {
   readonly say: (text: string) => void;
 }): Promise<{ ok: true; observer: Observer } | { ok: false; reason: string }> {
   const { settings, worktreeDir, projectAbs, execute, say } = options;
-  const common = spawnSync("git", worktreeGit(["rev-parse", "--git-common-dir"], worktreeDir), {
+  const common = runGit(["rev-parse", "--git-common-dir"], {
     cwd: worktreeDir,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (common.status !== 0) {
     return { ok: false, reason: `git の共通ディレクトリがわかりません（${common.stderr}）` };

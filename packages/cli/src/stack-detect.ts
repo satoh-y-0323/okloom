@@ -18,7 +18,6 @@
  *   `pdm.lock`・`Pipfile.lock`）。lock がなければ宣言の書き方（`^1.2.0` など）をそのまま
  * いずれもプロジェクトのディレクトリの中のファイルだけを見る（親ディレクトリの `.nvmrc` などはたどらない）。
  */
-import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ciCommandsOf } from "./ci-commands.ts";
@@ -26,7 +25,7 @@ import { groupMarkerLanguageOf, KNOWN_LANGUAGES, markerLanguageOf } from "./proj
 import type { Evidence, Item, Project, Stack, Value } from "./stack.ts";
 import { parseToml, type TomlTable, type TomlValue } from "./toml.ts";
 import { type RangeSyntax, reconcileVersions } from "./version-range.ts";
-import { worktreeGit } from "./worktree-guard.ts";
+import { runGit } from "./worktree-guard.ts";
 
 /** 言語・版・道具を自動で調べる言語の印 */
 const NODE_MARKERS = ["package.json"] as const;
@@ -198,10 +197,9 @@ export type UnitGroup = {
  * （`git ls-files --cached --others --exclude-standard`）。git の外なら歩いて集め、`node_modules` などは入らない。
  */
 export function listFiles(root: string): string[] {
-  const result = spawnSync(
-    "git",
-    worktreeGit(["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."], root),
-    { cwd: root, encoding: "utf8", windowsHide: true, maxBuffer: 256 * 1024 * 1024 },
+  const result = runGit(
+    ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "."],
+    { cwd: root, maxBuffer: 256 * 1024 * 1024 },
   );
   if (result.error === undefined && result.status === 0) {
     return [...new Set(result.stdout.split("\0").filter((f) => f !== ""))].sort();

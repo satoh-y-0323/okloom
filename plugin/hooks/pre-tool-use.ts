@@ -2,8 +2,11 @@
 // 判定処理は ../lib/pre-tool-use-hook.ts。作業役か評価役として動いているのに判定処理が例外で落ちたら、止める側に倒す。
 
 import { readFileSync } from "node:fs";
+import { searchProgramsInPathOnly } from "../lib/git.ts";
 import { isGuarded } from "../lib/hook-common.ts";
 import { runPreToolUseHook } from "../lib/pre-tool-use-hook.ts";
+
+searchProgramsInPathOnly();
 
 let output: unknown;
 try {

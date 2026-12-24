@@ -28,11 +28,11 @@
  * 完了条件の判定の手順にも書く（decisions.md「M4 #136」）。
  */
 
-import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DEFAULT_EVALUATOR_TIMEOUT_MS } from "./budget.ts";
 import { type ClaudeFailureKind, runClaude } from "./claude.ts";
+import { judgedPatch } from "./commit-view.ts";
 import type { Effort } from "./config.ts";
 import {
   describeE2eTestChange,
@@ -56,7 +56,7 @@ import {
 import type { CommandWrapper } from "./sandbox.ts";
 import type { LinkTest } from "./test-links.ts";
 import type { Trace } from "./trace.ts";
-import { worktreeGit } from "./worktree-guard.ts";
+import { runGit, worktreeContentStatus } from "./worktree-guard.ts";
 
 /** 評価役のエージェント定義（plugin/agents/evaluator.md） */
 export const EVALUATOR_AGENT = "okloom:evaluator";
@@ -1037,10 +1037,8 @@ ${fence(input.diff, "diff")}
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(["-c", "core.quotepath=false", ...args], cwd), {
+  const result = runGit(["-c", "core.quotepath=false", ...args], {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 256 * 1024 * 1024,
   });
   if (result.error !== undefined) throw result.error;
@@ -1075,9 +1073,14 @@ function listTree(root: string, dir = root, out = new Map<string, string>()): Ma
 function snapshot(worktreeDir: string, gateOutDir: string): Snapshot {
   return {
     head: git(["rev-parse", "HEAD"], worktreeDir).trim(),
-    status: git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir)
-      .split("\0")
-      .filter((line) => line !== ""),
+    status: [
+      ...new Set([
+        ...git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir)
+          .split("\0")
+          .filter((line) => line !== ""),
+        ...worktreeContentStatus(worktreeDir, "HEAD"),
+      ]),
+    ],
     gateFiles: listTree(gateOutDir),
   };
 }
@@ -1152,8 +1155,8 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
   ];
   const before = snapshot(worktreeDir, gateOutDir);
   const headCommit = before.head;
-  const range = [options.baseRef, headCommit];
-  const fullDiff = git(["diff", "--no-color", "--no-ext-diff", ...range], worktreeDir);
+  const judged = judgedPatch(worktreeDir, options.baseRef, headCommit);
+  const fullDiff = judged.patch;
   const diff =
     fullDiff.length > DIFF_MAX_CHARS
       ? `${fullDiff.slice(0, DIFF_MAX_CHARS)}\n…（以下省略。全体は「使えるもの」の git diff で読めます）`
@@ -1169,7 +1172,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     baseRef: options.baseRef,
     headCommit,
     projectDir: options.projectDir,
-    diffStat: git(["diff", "--no-color", "--stat", ...range], worktreeDir),
+    diffStat: judged.stat,
     diff,
     gateReport: formatGateReport(options.gate),
     ...(options.testQuality === undefined ? {} : { testQuality: options.testQuality }),

@@ -10,11 +10,11 @@
  * - gitlab：GitLab（gitlab.ts）。ホストとプロジェクトのパスは origin の URL から決める
  * - local：お試しモードの手元のファイル（local-forge.ts。`okloom run --local`）
  */
-import { spawnSync } from "node:child_process";
 import { type Forge, ForgeError } from "./forge.ts";
 import { GitHub } from "./github.ts";
 import { GitLab } from "./gitlab.ts";
 import { LocalForge, type LocalForgeOptions } from "./local-forge.ts";
+import { runGit } from "./worktree-guard.ts";
 
 export type GitHubForgeOptions = {
   /** 省略時はリポジトリから決める（detectForge） */
@@ -71,11 +71,9 @@ export function parseRemoteUrl(url: string): RemoteLocation | null {
 
 /** git の設定 1 つ（clone と利用者全体）。なければ null */
 export function gitConfig(cwd: string, key: string, env: NodeJS.ProcessEnv): string | null {
-  const result = spawnSync("git", ["config", "--get", key], {
+  const result = runGit(["config", "--get", key], {
     cwd,
     env,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (result.error !== undefined || result.status !== 0) return null;
   const value = result.stdout.trim();

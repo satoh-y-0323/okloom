@@ -26,7 +26,6 @@
  * ステージングの段で片付けが落ちた実行は、`--staging` を付けたときだけ片付けをやり直す（staging-cleanup.ts。
  * docs/decisions.md「#311」）。付けなければ、片付けが残っている実行と、やり直し方を示すだけにする。
  */
-import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
@@ -54,7 +53,7 @@ import {
 } from "./remote-lock.ts";
 import { leftCacheOf, removeTree } from "./sandbox-cache.ts";
 import { hasPendingStagingCleanup, retryRunStagingCleanup } from "./staging-cleanup.ts";
-import { checkedCwd, guardLeftWorktree, worktreeGit } from "./worktree-guard.ts";
+import { checkedCwd, guardLeftWorktree, runGit } from "./worktree-guard.ts";
 import {
   assertRemovable,
   canonical,
@@ -118,10 +117,8 @@ worktree も消さない。実行記録が実行中（running）か読めない�
 `;
 
 function git(args: readonly string[], cwd: string): { ok: boolean; out: string } {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (result.error !== undefined) {
     return { ok: false, out: `git を起動できません: ${result.error.message}` };

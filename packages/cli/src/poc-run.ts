@@ -109,7 +109,7 @@ import {
   readPermissions,
   untrustedIssueComment,
 } from "./trust.ts";
-import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { guardWorktree, runGit } from "./worktree-guard.ts";
 import { removeWorktree } from "./worktree-removal.ts";
 
 export const POC_HELP = `使い方: okloom poc [オプション]
@@ -232,10 +232,8 @@ function messageOf(error: unknown): string {
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (result.error !== undefined)
     throw new RunError(`git を起動できません: ${result.error.message}`);
@@ -271,14 +269,9 @@ export function readPocConfig(
   projectDir: string,
 ): OkloomConfig | null {
   const hasConfig =
-    spawnSync(
-      "git",
-      worktreeGit(["cat-file", "-e", `${baseCommit}:${configPathInRepo(projectDir)}`], repoDir),
-      {
-        cwd: repoDir,
-        windowsHide: true,
-      },
-    ).status === 0;
+    runGit(["cat-file", "-e", `${baseCommit}:${configPathInRepo(projectDir)}`], {
+      cwd: repoDir,
+    }).status === 0;
   return hasConfig
     ? readResolvedConfigAtRef({ repoDir, ref: baseCommit, projectDir }).config
     : null;

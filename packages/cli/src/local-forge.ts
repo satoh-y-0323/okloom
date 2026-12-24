@@ -18,7 +18,6 @@
  *   取り込まれていればマージ済み、ブランチが残っていれば開いている、消えていれば閉じた、として読む。
  *   自動マージはしない（mergePullRequest は断る）。CI を待つ機能（ci）は持たない
  */
-import { spawnSync } from "node:child_process";
 import {
   appendFileSync,
   existsSync,
@@ -51,6 +50,7 @@ import {
   type Permission,
   type Writer,
 } from "./trust.ts";
+import { runGit } from "./worktree-guard.ts";
 
 /** 手元のファイルの書き手の名前。手元の人だけが書けるので、書き込み権限（admin）を持つものとして扱う */
 export const LOCAL_LOGIN = "local";
@@ -169,7 +169,7 @@ function gitOf(
   args: readonly string[],
   cwd: string,
 ): { readonly ok: boolean; readonly out: string; readonly err: string } {
-  const result = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
+  const result = runGit(args, { cwd });
   return {
     ok: result.error === undefined && result.status === 0,
     out: (result.stdout ?? "").trim(),

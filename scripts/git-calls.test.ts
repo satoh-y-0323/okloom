@@ -4,64 +4,68 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-const src = fileURLToPath(new URL("../packages/cli/src/", import.meta.url));
-
 /**
- * `worktreeGit`（packages/cli/src/worktree-guard.ts）を通さずに git を起動してよい所と、その理由。
- * 作業役の動いた worktree で git を動かすなら、ここに足さずに `worktreeGit(引数, cwd)` を通す。控えていない場所では
- * 引数を変えないので、どこで動くか分からないときも通してよい。
+ * git の起動は、引数と環境を決める git.ts（正本は plugin/lib/git.ts）だけを通す。CLI では、その手前で worktree と clone の
+ * 設定を確かめる worktree-guard.ts の runGit・runGitRaw・mustRunGit を使う（docs/decisions.md「#438」）。
  */
-const REPO = "使う人のチェックアウトか git の共通ディレクトリでだけ動かす";
-const OWN = "Okloom が作り、作業役を動かさない worktree とチェックアウトでだけ動かす";
-const UNGUARDED: Readonly<Record<string, readonly [count: number, reason: string]>> = {
-  "audit.ts": [1, REPO],
-  "base-branch.ts": [1, REPO],
-  "compare.ts": [1, REPO],
-  "config.ts": [4, "plugin と同じ写しで、ここを使えない。worktree を渡す側が checkedCwd を通す"],
-  "dashboard-send.ts": [1, REPO],
-  "harness.ts": [2, REPO],
-  "impossible.ts": [1, REPO],
-  "incident-cases.ts": [2, OWN],
-  "init-project-layer.ts": [2, OWN],
-  "local-forge.ts": [1, REPO],
-  "metrics.ts": [1, REPO],
-  "misses.ts": [1, OWN],
-  "open-forge.ts": [1, REPO],
-  "pack.ts": [3, "パックの clone と使う人のチェックアウト。worktree を渡す側が checkedCwd を通す"],
-  "perf-propose.ts": [1, OWN],
-  "prune.ts": [1, REPO],
-  "records.ts": [1, REPO],
-  "remote-lock.ts": [2, REPO],
-  "repo-remote.ts": [1, REPO],
-  "rule-checks.ts": [
-    2,
-    "okloom rules check の中。check のコマンドとして、検証ゲートの子のプロセスで動く",
-  ],
-  "rules.ts": [1, OWN],
-  "security.ts": [1, REPO],
-  "stack-pack.ts": [1, REPO],
-  "stop.ts": [2, REPO],
-  "summary-send.ts": [1, REPO],
-  "tech-run.ts": [1, OWN],
-  "unattended-git.ts": [1, "Okloom が作る専用の git のディレクトリだけを --git-dir で使う"],
+const dirs = ["../packages/cli/src/", "../plugin/lib/", "../plugin/hooks/"].map((dir) =>
+  fileURLToPath(new URL(dir, import.meta.url)),
+);
+const sources = dirs.flatMap((dir) =>
+  readdirSync(dir)
+    .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))
+    .map((name) => ({ name, text: readFileSync(join(dir, name), "utf8") })),
+);
+
+/** 直接の起動。シェルに渡す文（"git …"）と、変数に入れたプログラムの名前も含む */
+const DIRECT =
+  /\b(?:spawn|spawnSync|exec|execSync|execFile|execFileSync)\(\s*["'`]git(?:\.exe)?(?:["'`]| )/g;
+
+/** git.ts の口を、worktree-guard.ts を通さずに使ってよいファイルと、その理由 */
+const DIRECT_ENTRY: Readonly<Record<string, string>> = {
+  "commit-view.ts":
+    "worktree-guard で確かめた後に、ベースの .gitattributes だけを置いた一時的な作業ツリーで動かす",
+  "config.ts":
+    "plugin と同じ写しで、worktree-guard を使えない。worktree を渡す側が checkedCwd を通す",
+  "hook-common.ts": "hook は CLI の部品を使えない",
+  "incident-cases.ts": "readAtCommit。作業役を動かさない自分の worktree",
+  "pack.ts": "readAtCommit。パックの clone と、使う人のチェックアウト",
+  "stop-hook.ts": "hook は CLI の部品を使えない",
+  "unattended-git.ts": "Okloom が作る専用の git のディレクトリだけを --git-dir で使う",
+  "worktree-guard.ts": "確かめてから呼ぶ入り口そのもの",
 };
 
-const sources = readdirSync(src)
-  .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"))
-  .map((name) => ({ name, text: readFileSync(join(src, name), "utf8") }));
-
-test("git の起動は、worktreeGit を通すか、通さない理由を一覧に書く", () => {
-  const found: Record<string, number> = {};
-  for (const { name, text } of sources) {
-    const calls = [...text.matchAll(/\(\s*"git",\s*(worktreeGit\()?/g)].filter((m) => !m[1]).length;
-    if (calls > 0) found[name] = calls;
-  }
-  const listed = Object.fromEntries(Object.entries(UNGUARDED).map(([name, [n]]) => [name, n]));
-  assert.deepEqual(
-    found,
-    listed,
-    "通さない起動の数が一覧と違う。作業役の動いた worktree で動くなら worktreeGit を通し、そうでなければ一覧を直す",
+test("git を直接起動するのは git.ts だけにする", () => {
+  const found = sources.flatMap(({ name, text }) =>
+    [...text.matchAll(DIRECT)].map((m) => `${name}: ${m[0]}`),
   );
+  assert.deepEqual(found, [], "worktree-guard.ts の runGit・mustRunGit を使う");
+});
+
+test("git.ts の口を直接使う所は、理由を一覧に書く", () => {
+  const entries =
+    /\b(?:spawnGit|spawnGitRaw|execGit|gitInvocation|readObjects|readAtCommit|readFileAtCommit|listDirsAtCommit|contentStatus)\b/;
+  const importers = sources
+    .filter(({ text }) =>
+      [...text.matchAll(/import \{([^}]*)\} from "\.\/git\.ts"/g)].some((m) =>
+        entries.test(m[1] ?? ""),
+      ),
+    )
+    .map(({ name }) => name);
+  assert.deepEqual(
+    [...new Set(importers)].sort(),
+    Object.keys(DIRECT_ENTRY).sort(),
+    "worktree-guard.ts の runGit・mustRunGit・readCommitFile を使う。使えないなら理由を一覧に書く",
+  );
+});
+
+test("CLI と hook の入り口は、最初にプログラムの探し方を決める", () => {
+  for (const name of ["okloom.ts", "baseline-rounds-child.ts", "stop.ts", "pre-tool-use.ts"]) {
+    assert.ok(
+      sources.some((s) => s.name === name && s.text.includes("searchProgramsInPathOnly();")),
+      name,
+    );
+  }
 });
 
 test("コミットから設定やパックを読む処理に worktree を渡すときは、checkedCwd を通す", () => {

@@ -1,16 +1,28 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { after, test } from "node:test";
 import { LINK_KINDS, linkTarget } from "./testing/outside-link.ts";
 import {
+  assertRefsExpected,
   assertWorktreeUnchanged,
+  guardedArgs,
   guardLeftWorktree,
   guardWorktree,
+  refsBefore,
+  runGit,
   WorktreeChangedError,
-  worktreeGit,
+  worktreeContentStatus,
 } from "./worktree-guard.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "okloom-guard-"));
@@ -44,7 +56,7 @@ function setup(): { repo: string; common: string; worktree: string; gitDir: stri
 
 test("控えていない場所では、git の引数を変えない", () => {
   const { worktree } = setup();
-  assert.deepEqual(worktreeGit(["status"], worktree), ["status"]);
+  assert.deepEqual(guardedArgs(["status"], worktree), ["status"]);
 });
 
 test("ふつうに編集・コミット・ブランチの切り替えをしても、変わったとは見なさない", () => {
@@ -58,7 +70,7 @@ test("ふつうに編集・コミット・ブランチの切り替えをして�
   writeFileSync(join(gitDir, "config.worktree"), "");
   assertWorktreeUnchanged(worktree);
   assertWorktreeUnchanged(join(worktree, "app"));
-  assert.equal(git(worktree, ...worktreeGit(["status", "--porcelain"], worktree)), "");
+  assert.equal(git(worktree, ...guardedArgs(["status", "--porcelain"], worktree)), "");
 });
 
 test("worktree の git の設定が変わっていれば、git の引数を返さずに例外にする", () => {
@@ -89,7 +101,7 @@ test("worktree の git の設定が変わっていれば、git の引数を返�
     assertWorktreeUnchanged(join(at.worktree, "app"));
     change(at);
     assert.throws(
-      () => worktreeGit(["status"], join(at.worktree, "app")),
+      () => guardedArgs(["status"], join(at.worktree, "app")),
       WorktreeChangedError,
       name,
     );
@@ -125,10 +137,10 @@ test("status と diff は、サブモジュールをコミットの違いだけ�
   guardWorktree(worktree);
   writeFileSync(join(sub, "x.txt"), "y\n");
   assert.notEqual(git(worktree, "status", "--porcelain"), "");
-  assert.equal(git(worktree, ...worktreeGit(["status", "--porcelain"], worktree)), "");
+  assert.equal(git(worktree, ...guardedArgs(["status", "--porcelain"], worktree)), "");
   git(sub, "commit", "--quiet", "-am", "sub を進める");
   assert.match(
-    git(worktree, ...worktreeGit(["-c", "core.quotepath=false", "diff", "--name-only"], worktree)),
+    git(worktree, ...guardedArgs(["-c", "core.quotepath=false", "diff", "--name-only"], worktree)),
     /^sub$/,
   );
 });
@@ -150,10 +162,136 @@ test("控えた worktree のパスが別の場所を指すようになれば、g
     const sub = join(worktree, "app");
     rmSync(sub, { recursive: true });
     symlinkSync(linkTarget(other, kind), sub, "junction");
-    assert.throws(() => worktreeGit(["status"], sub), WorktreeChangedError, kind);
+    assert.throws(() => guardedArgs(["status"], sub), WorktreeChangedError, kind);
     rmSync(worktree, { recursive: true });
     symlinkSync(linkTarget(other, kind), worktree, "junction");
     for (const path of [worktree, join(worktree, "app")])
-      assert.throws(() => worktreeGit(["reset", "--hard"], path), WorktreeChangedError, kind);
+      assert.throws(() => guardedArgs(["reset", "--hard"], path), WorktreeChangedError, kind);
   }
+});
+
+test("clone の git の設定が控えたときから変わっていれば例外にし、利用者のふだんの覚え書きでは止めない（#438）", () => {
+  const { repo, common, worktree } = setup();
+  git(repo, "config", "user.email", "a@example.invalid");
+  guardWorktree(worktree);
+  for (const [key, value] of [
+    ["branch.main.remote", "origin"],
+    ["remote.origin.gh-resolved", "base"],
+    ["lfs.https://git.example.test/x.git/info/lfs.locksverify", "false"],
+  ] as const) {
+    git(repo, "config", key, value);
+  }
+  assertWorktreeUnchanged(worktree);
+  git(repo, "config", "filter.x.clean", "cat");
+  assert.throws(() => runGit(["status"], { cwd: worktree }), /git の設定が.*（filter\.x\.clean）/);
+  assert.throws(() => runGit(["fetch"], { cwd: repo }), WorktreeChangedError);
+  git(repo, "config", "--unset", "filter.x.clean");
+  assertWorktreeUnchanged(worktree);
+  // 有効な設定の値が変わったときも、名前だけを示す
+  git(repo, "config", "user.email", "secret@example.invalid");
+  assert.throws(
+    () => runGit(["status"], { cwd: worktree }),
+    (error: Error) => error.message.includes("user.email") && !error.message.includes("secret"),
+  );
+  git(repo, "config", "user.email", "a@example.invalid");
+  mkdirSync(join(common, "info"), { recursive: true });
+  writeFileSync(join(common, "info", "attributes"), "* -text\n");
+  assert.throws(() => runGit(["status"], { cwd: worktree }), /info\/attributes/);
+});
+
+test("リポジトリの中のプログラムを指す設定は、ランナーの git では動かさない（#438）", () => {
+  const { repo, worktree } = setup();
+  writeFileSync(join(worktree, "tool.sh"), "#!/bin/sh\ntouch ran.txt\ncat\n", { mode: 0o755 });
+  writeFileSync(join(worktree, ".gitattributes"), "*.txt filter=x\n");
+  git(repo, "config", "filter.x.clean", "sh ./tool.sh");
+  git(repo, "config", "filter.x.required", "true");
+  guardWorktree(worktree);
+  writeFileSync(join(worktree, "app", "a.txt"), "b\n");
+  const added = runGit(["add", "-A"], { cwd: worktree });
+  assert.equal(added.status, 0, added.stderr);
+  assert.equal(existsSync(join(worktree, "ran.txt")), false);
+  assert.equal(git(worktree, "show", ":app/a.txt"), "b");
+});
+
+test("参照が増えても、利用者の操作で足したものなら止めない。作業役のコミットを含むものは止める（#438）", () => {
+  const { repo, common, worktree } = setup();
+  git(worktree, "checkout", "--quiet", "-b", "okloom/issue-1");
+  guardWorktree(worktree);
+  const base = git(repo, "rev-parse", "HEAD");
+  const before = refsBefore(worktree);
+  assert.ok(before);
+  assertRefsExpected(before, worktree, base);
+  // 利用者が自分のチェックアウトでコミットし、ブランチとタグを足した
+  git(repo, "commit", "--quiet", "--allow-empty", "-m", "利用者");
+  git(repo, "tag", "v1");
+  for (const name of ["1", "2"]) {
+    git(worktree, "commit", "--quiet", "--allow-empty", "-m", name);
+  }
+  git(repo, "update-ref", "refs/remotes/origin/okloom/issue-1", "refs/heads/okloom/issue-1");
+  assertRefsExpected(before, worktree, base);
+  git(repo, "tag", "taken", "refs/heads/okloom/issue-1~1");
+  assert.throws(() => assertRefsExpected(before, worktree, base), /refs\/tags\/taken/);
+  git(repo, "tag", "-d", "taken");
+  git(repo, "replace", base, "main");
+  assert.throws(() => assertRefsExpected(before, worktree, base), /オブジェクトの置き換え/);
+  // 前からあるものは違いに数えない
+  const later = refsBefore(worktree);
+  assert.ok(later);
+  assertRefsExpected(later, worktree, base);
+  assert.equal(existsSync(common), true);
+});
+
+test("はじめから取り出していないファイル（sparse checkout）は、コミットとの違いに数えない（#438）", () => {
+  const { repo, worktree } = setup();
+  writeFileSync(join(repo, "root.txt"), "r\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "--quiet", "-m", "root");
+  git(worktree, "merge", "--quiet", "--ff-only", "main");
+  git(worktree, "sparse-checkout", "set", "--no-cone", "/root.txt");
+  assert.equal(existsSync(join(worktree, "app", "a.txt")), false);
+  guardWorktree(worktree);
+  assert.deepEqual(worktreeContentStatus(worktree, "HEAD"), []);
+  rmSync(join(worktree, "root.txt"));
+  assert.deepEqual(worktreeContentStatus(worktree, "HEAD"), [" D root.txt"]);
+});
+
+test("LFS を使うコミットの push では、hook の代わりに本体を先に送り、送れなければ push しない（#438）", () => {
+  const { repo, worktree } = setup();
+  const remote = join(repo, "..", "remote.git");
+  git(repo, "init", "--quiet", "--bare", remote);
+  git(repo, "remote", "add", "origin", remote);
+  git(repo, "config", "filter.lfs.clean", "cat");
+  // 呼び出しと標準入力を控える、偽の git-lfs
+  const bin = join(repo, "..", "bin");
+  mkdirSync(bin);
+  const log = join(bin, "log.txt").replaceAll("\\", "/");
+  writeFileSync(
+    join(bin, "git-lfs"),
+    `#!/bin/sh\necho "$@" >> '${log}'\ncat >> '${log}'\nexit "${"$"}{FAKE_LFS_EXIT:-0}"\n`,
+    { mode: 0o755 },
+  );
+  const path = Object.entries(process.env).find(([name]) => name.toUpperCase() === "PATH");
+  const env = { ...process.env, [path?.[0] ?? "PATH"]: `${bin}${delimiter}${path?.[1]}` };
+  guardWorktree(worktree);
+  const push = (extra: Record<string, string> = {}) =>
+    runGit(["push", "origin", "HEAD:refs/heads/work"], {
+      cwd: worktree,
+      env: { ...env, ...extra },
+    });
+  // LFS を使わないコミットでは呼ばない
+  assert.equal(push().status, 0);
+  assert.equal(existsSync(log), false);
+  writeFileSync(join(worktree, ".gitattributes"), "*.bin filter=lfs\n");
+  git(worktree, "add", "-A");
+  git(worktree, "commit", "--quiet", "-m", "lfs");
+  const head = git(worktree, "rev-parse", "HEAD");
+  assert.equal(push({ FAKE_LFS_EXIT: "3" }).status, 3);
+  assert.notEqual(git(remote, "rev-parse", "refs/heads/work"), head);
+  const pushed = push();
+  assert.equal(pushed.status, 0, pushed.stderr);
+  assert.equal(git(remote, "rev-parse", "refs/heads/work"), head);
+  assert.match(
+    readFileSync(log, "utf8"),
+    new RegExp(`^pre-push origin .*remote\\.git\\nrefs/heads/work ${head} refs/heads/work 0+\\n`),
+  );
 });

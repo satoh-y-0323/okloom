@@ -11,7 +11,6 @@
  *   同じ参照を置き換えるので、二重に数えない
  * - 公開の範囲は、行を送るときと同じく push の直前に確かめる
  */
-import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -51,6 +50,7 @@ import {
   summaryProblem,
 } from "./summary.ts";
 import { type UnattendedGit, withoutUserinfo } from "./unattended-git.ts";
+import { runGit } from "./worktree-guard.ts";
 
 export const SUMMARIES_NAMESPACE = "refs/okloom/summaries/";
 export const SUMMARY_FILE = "summary.json";
@@ -83,10 +83,8 @@ function readBaseChanges(
 ): BaseChange[] | null {
   const what = "ベースに入った変更（検証の記録のある割合は「数えられない」になります）";
   const git = (...args: string[]) =>
-    spawnSync("git", args, {
+    runGit(args, {
       cwd: top,
-      encoding: "utf8",
-      windowsHide: true,
       maxBuffer: 256 * 1024 * 1024,
     });
   if (git("rev-parse", "--is-shallow-repository").stdout.trim() !== "false") {

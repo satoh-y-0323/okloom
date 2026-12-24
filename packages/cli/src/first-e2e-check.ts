@@ -10,7 +10,6 @@
  * アプリが起動しなくなる壊し方は「落ちた」に数えない。壊しても通ったままなら、別の案をもう 1 巡だけ試す。確かめられなかった
  * ことは「未確認」として返し、合格とは書かない。
  */
-import { spawnSync } from "node:child_process";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isCheckConfigFile } from "./check-configs.ts";
@@ -35,7 +34,7 @@ import { type Executor, outcomeOf, verdictLabel } from "./readiness.ts";
 import { isPlainFileInside, staysInside } from "./real-path.ts";
 import type { FirstE2eCheckInput } from "./run.ts";
 import type { SandboxStage } from "./sandbox.ts";
-import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { guardWorktree, runGit } from "./worktree-guard.ts";
 import { dropLinks } from "./worktree-links.ts";
 import { discardWorktree } from "./worktree-removal.ts";
 
@@ -198,10 +197,8 @@ ${JSON.stringify(data, null, 2)}
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 64 * 1024 * 1024,
   });
   if (result.error !== undefined || result.status !== 0)

@@ -12,7 +12,6 @@
  *
  * 実行記録は git の共通ディレクトリの下の `okloom/first-e2e/<実行 ID>/` に置き、`okloom metrics` などには数えない。
  */
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve } from "node:path";
@@ -94,7 +93,7 @@ import { repoViewOf } from "./stack-detect.ts";
 import { withoutStagingAliases } from "./staging.ts";
 import { chooseStrategy } from "./strategy.ts";
 import { discoverTestPaths } from "./test-paths.ts";
-import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { guardWorktree, runGit } from "./worktree-guard.ts";
 import { dropLinks } from "./worktree-links.ts";
 import { discardWorktree } from "./worktree-removal.ts";
 
@@ -114,10 +113,8 @@ export type FirstE2eOptions = {
 };
 
 function git(args: readonly string[], cwd: string): { ok: boolean; out: string; err: string } {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 64 * 1024 * 1024,
   });
   return {

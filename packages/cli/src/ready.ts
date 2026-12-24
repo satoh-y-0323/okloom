@@ -14,7 +14,6 @@
  * プロジェクトの verify スキルに、#343 より前の init が写した汎用の観点の節が残っていれば、消してよいと添える（不合格にはしない）。
  */
 
-import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -31,6 +30,7 @@ import {
 } from "./config.ts";
 import { type EvalSet, evalSetProblems, evalSetSummary, readEvalSet } from "./eval-set.ts";
 import { allPlatformCommands } from "./mobile-platforms.ts";
+import { projectHooksNotice, skippedHooks } from "./project-hooks.ts";
 import { CORE_VERIFY_SKILL, legacyGenericHeadings, VERIFY_SKILL_FILE } from "./project-layer.ts";
 import {
   type CommandResult,
@@ -44,7 +44,7 @@ import {
 import type { ReadinessCriterion, ReadinessRecord } from "./records.ts";
 import { installedSrtVersion, SRT_VERSION, srtGuide } from "./sandbox.ts";
 import { enforceMachineNotice } from "./sandbox-enforce.ts";
-import { worktreeGit } from "./worktree-guard.ts";
+import { runGit } from "./worktree-guard.ts";
 
 export const READY_HELP = `使い方: okloom ready [オプション]
 
@@ -67,6 +67,8 @@ export const READY_HELP = `使い方: okloom ready [オプション]
 
 作業役のサンドボックスに要る sandbox-runtime（srt）が入っているかも示す（判定には効かない）。設定の
 modes.sandbox が off でないのに入っていないか版が違えば、入れ方も示す（Okloom は入れない）。
+
+Okloom が自分で動かす git では動かない、プロジェクトの git の hook（pre-push など）があれば示す（判定には効かない）。
 
 終了コード: 0 = すべてのプロジェクトが準備完了、1 = 準備完了でないプロジェクトがある・判定できない
 
@@ -303,10 +305,8 @@ function readVerifySkill(projectDir: string): string | null {
 }
 
 function headOf(root: string): string | null {
-  const result = spawnSync("git", worktreeGit(["rev-parse", "--verify", "HEAD"], root), {
+  const result = runGit(["rev-parse", "--verify", "HEAD"], {
     cwd: root,
-    encoding: "utf8",
-    windowsHide: true,
   });
   return result.status === 0 ? result.stdout.trim() : null;
 }
@@ -497,14 +497,17 @@ export function readyCommand(args: readonly string[], output: Output): number {
   const installed = installedSrtVersion();
   if (values.json === true) {
     const sandbox = { srt: { installed, required: SRT_VERSION } };
-    output.stdout(`${JSON.stringify({ ...judged.result, sandbox }, null, 2)}\n`);
+    output.stdout(
+      `${JSON.stringify({ ...judged.result, sandbox, skippedGitHooks: skippedHooks(root) }, null, 2)}\n`,
+    );
   } else {
     const used = judged.result.projects.some((project) => {
       const config = readProjectConfig(join(root, project.path));
       return config?.ok === true && config.config.modes.sandbox !== "off";
     });
+    const hooks = projectHooksNotice(root);
     output.stdout(
-      `${formatReady(judged.result)}\n${srtGuide({ installed, platform: process.platform, brief: !used })}`,
+      `${formatReady(judged.result)}${hooks === null ? "" : `\nメモ: ${hooks}\n`}\n${srtGuide({ installed, platform: process.platform, brief: !used })}`,
     );
   }
   return judged.result.ready ? 0 : 1;

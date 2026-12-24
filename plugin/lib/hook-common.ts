@@ -14,9 +14,9 @@
 //   OKLOOM_EVALUATOR_RUN_ID と、修正（`--fix`）では作業役の OKLOOM_RUN_ID・評価役の OKLOOM_EVALUATOR_RUN_ID と一緒に渡し、
 //   記録を okloom/security/<ID>/<実行 ID>/ に書く（docs/decisions.md「M6 #205」「M6 #218」）
 
-import { execFileSync } from "node:child_process";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { execGit } from "./git.ts";
 
 export type Env = Readonly<Record<string, string | undefined>>;
 
@@ -99,11 +99,7 @@ export function isGuarded(env: Env): boolean {
 }
 
 export function git(cwd: string, args: readonly string[]): string {
-  return execFileSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  return execGit(args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
 }
 
 /**

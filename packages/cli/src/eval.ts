@@ -20,7 +20,7 @@
  *   組み合わせごとに点数・費用・時間・試行を並べる（docs/decisions.md「M5 #169」）
  */
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   copyFileSync,
   createWriteStream,
@@ -130,7 +130,7 @@ import {
   type InspectionTally,
   tallyInspections,
 } from "./trace-inspection.ts";
-import { checkedCwd, guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { checkedCwd, guardWorktree, runGit } from "./worktree-guard.ts";
 import { dropLinks } from "./worktree-links.ts";
 import { removeWorktree } from "./worktree-removal.ts";
 
@@ -779,10 +779,8 @@ export function placeCheckFiles(
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (result.error !== undefined)
     throw new EvalCommandError(`git を起動できません: ${result.error.message}`);
@@ -1875,10 +1873,8 @@ async function runCase(
 
 /** git の出力をそのまま（trim せずに）返す */
 function gitRaw(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 256 * 1024 * 1024,
   });
   if (result.status !== 0) {

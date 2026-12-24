@@ -26,7 +26,6 @@
  * モード（設定の modes.testQuality）による扱いは呼ぶ側（run.ts）が決める：enforce の failed は作業役にやり直させ、
  * enforce の unverified は合格しても人に回す（承認判定の test_quality_unverified）。observe はどちらも記録だけ。
  */
-import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -68,7 +67,7 @@ import {
   summarizeTestLinks,
   type TestLinksResult,
 } from "./test-links.ts";
-import { worktreeGit } from "./worktree-guard.ts";
+import { runGit } from "./worktree-guard.ts";
 
 /** 出力先に書く結果のファイル名 */
 export const TEST_QUALITY_RESULT_FILE = "test-quality.json";
@@ -407,11 +406,9 @@ type GitOut =
   | { readonly ok: false; readonly error: string };
 
 function git(args: readonly string[], cwd: string): GitOut {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
     maxBuffer: 256 * 1024 * 1024,
-    windowsHide: true,
   });
   if (result.status !== 0) {
     return { ok: false, error: `git ${args.join(" ")}: ${result.stderr || result.error?.message}` };
@@ -682,7 +679,17 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
     }
 
     const addedDiff = git(
-      ["diff", "-U0", "--no-renames", "--no-color", baseRef, headCommit, "--", ...codeFiles],
+      [
+        "diff",
+        "--text",
+        "-U0",
+        "--no-renames",
+        "--no-color",
+        baseRef,
+        headCommit,
+        "--",
+        ...codeFiles,
+      ],
       worktreeDir,
     );
     if (!addedDiff.ok) {
@@ -769,7 +776,17 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
   // 作業役のテストのファイルの HEAD の中身と足した行（パラメータ化とテストの紐づけで使う）
   const readWorkerTests = (): { inputs: ParameterizeInput[] } | { error: string } => {
     const diff = git(
-      ["diff", "-U0", "--no-renames", "--no-color", baseRef, headCommit, "--", ...workerTestFiles],
+      [
+        "diff",
+        "--text",
+        "-U0",
+        "--no-renames",
+        "--no-color",
+        baseRef,
+        headCommit,
+        "--",
+        ...workerTestFiles,
+      ],
       worktreeDir,
     );
     if (!diff.ok) return { error: diff.error };
@@ -825,7 +842,17 @@ export async function runTestQuality(options: TestQualityOptions): Promise<TestQ
   let addedLines = new Map<string, Set<number>>();
   if (mutationFiles.length > 0) {
     const diff = git(
-      ["diff", "-U0", "--no-renames", "--no-color", baseRef, headCommit, "--", ...mutationFiles],
+      [
+        "diff",
+        "--text",
+        "-U0",
+        "--no-renames",
+        "--no-color",
+        baseRef,
+        headCommit,
+        "--",
+        ...mutationFiles,
+      ],
       worktreeDir,
     );
     if (!diff.ok) {

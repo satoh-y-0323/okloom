@@ -15,7 +15,6 @@
  *   リポジトリのときだけ）は、外したハーネスのコミットを作って取り出し（harness.ts）、そのハーネスで採点する
  * - 記録は `<git の共通ディレクトリ>/okloom/prunes/<ID>/`（prune.json と prune.md、外す候補のファイル、回ごとの採点の結果）
  */
-import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -53,6 +52,7 @@ import { inspectRepository } from "./readiness.ts";
 import { evalsDirOf, runsDirOf } from "./records.ts";
 import { stamp } from "./rules.ts";
 import { newRunId } from "./run.ts";
+import { runGit } from "./worktree-guard.ts";
 
 const REMOTE = "origin";
 export const PRUNE_RESULT_VERSION = 1;
@@ -504,10 +504,8 @@ function git(
   cwd: string,
   options: { input?: string; env?: NodeJS.ProcessEnv } = {},
 ): GitResult {
-  const result = spawnSync("git", args, {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     input: options.input,
     env: options.env,
     maxBuffer: 256 * 1024 * 1024,

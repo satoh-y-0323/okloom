@@ -26,7 +26,6 @@
  * 8. 自動マージしてよい PR は、1 件ずつ、最新のベースと合わせて ①② をもう一度回してからマージし、
  *    マージ後のベースブランチでも ①② を回す（merge.ts）。`--no-merge` なら PR を作るところで止める
  */
-import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
@@ -66,6 +65,7 @@ import { cleanRun } from "./clean.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
 import { readTokensNotice, readTokensOf, withheldTokensNote } from "./cloud-env.ts";
+import { judgedNumstat } from "./commit-view.ts";
 import {
   type BaselineChange,
   CONFIG_FILE,
@@ -124,6 +124,7 @@ import {
   type SandboxProbe,
   STAGE_LABELS,
 } from "./gate.ts";
+import { GitObjectError } from "./git.ts";
 import { describeRunningHarness } from "./harness.ts";
 import {
   formatMissingField,
@@ -181,6 +182,7 @@ import {
   perfWrappers,
 } from "./perf.ts";
 import { type ProblemReport, parseWorkerOutput, WORKER_OUTPUT_SCHEMA } from "./problem-report.ts";
+import { projectHooksNotice } from "./project-hooks.ts";
 import {
   CACHE_FAILURE_KIND,
   consecutiveEnvironmentFailures,
@@ -318,7 +320,16 @@ import {
   vulnerabilityRecordOf,
   vulnerabilitySections,
 } from "./vulnerability.ts";
-import { checkedCwd, guardWorktree, WorktreeChangedError, worktreeGit } from "./worktree-guard.ts";
+import {
+  assertRefsExpected,
+  checkedCwd,
+  guardWorktree,
+  type RefsBefore,
+  readCommitFile,
+  refsBefore,
+  runGit,
+  WorktreeChangedError,
+} from "./worktree-guard.ts";
 import { removeWorktree } from "./worktree-removal.ts";
 
 /** 作業役のエージェント定義（プラグイン okloom の agents/worker.md） */
@@ -439,10 +450,8 @@ function reportSweep(
 }
 
 function git(args: readonly string[], cwd: string): string {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (result.error !== undefined) {
     throw new RunError(`git を起動できません: ${result.error.message}`);
@@ -1027,15 +1036,15 @@ async function execute(
   cwd: string,
 ): Promise<number> {
   const ended: { rows?: RowSource } = {};
+  let repoRoot: string | null = null;
+  try {
+    repoRoot = git(["rev-parse", "--show-toplevel"], cwd);
+  } catch {
+    // git のリポジトリでなければ、書く先がない。本体が理由を示して止まる
+  }
   try {
     return await executeRun(options, output, env, cwd, ended);
   } finally {
-    let repoRoot: string | null = null;
-    try {
-      repoRoot = git(["rev-parse", "--show-toplevel"], cwd);
-    } catch {
-      // git のリポジトリでなければ、書く先がない
-    }
     if (repoRoot !== null) {
       syncAuditAfterRun({ repoRoot, env, repo: options.repo, output, local: options.local });
       // 組織のダッシュボードの行を送る（decisions.md「#349」）。始めに読んだベースのコミットの設定を使う
@@ -1105,6 +1114,8 @@ async function executeRun(
   }
   const enforceNotice = runEnforceNotice(repoRoot, projectDir, config);
   if (enforceNotice !== null) output.stderr(`okloom run: 警告: ${enforceNotice}\n`);
+  const hooksNotice = projectHooksNotice(repoRoot);
+  if (hooksNotice !== null) output.stderr(`okloom run: 注意: ${hooksNotice}\n`);
   // スタックの版ごとの注意点（確定した .okloom/stack.json に合うスタックパック。decisions.md M3 #93）
   const stackNotes = stackNotesAtRef({
     repoDir: repoRoot,
@@ -1337,7 +1348,9 @@ function isRunnerError(error: unknown): error is Error {
     error instanceof RunError ||
     error instanceof ForgeError ||
     error instanceof ConfigError ||
-    error instanceof LockError
+    error instanceof LockError ||
+    error instanceof WorktreeChangedError ||
+    error instanceof GitObjectError
   );
 }
 
@@ -1972,10 +1985,12 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
   // 作業役・評価役・検証ゲートのコマンドを包むサンドボックス（docs/decisions.md「#348」）。効かなければ理由を記録して外で動かす
   const sandbox = await openLoopSandbox(context);
   try {
-    return await runAttempts(context, cleanups, sandbox);
+    return await runAttempts({ ...context, refs: refsBefore(context.worktree) }, cleanups, sandbox);
   } catch (error) {
     // 作業役の動いた worktree の設定が変わっていたら、git を動かさずに人に回す
-    if (error instanceof WorktreeChangedError) return context.outlet.handOff(error.message);
+    if (error instanceof WorktreeChangedError || error instanceof GitObjectError) {
+      return context.outlet.handOff(error.message);
+    }
     // 前の段が残したキャッシュを使って検証しないよう、環境の失敗として止める（docs/decisions.md「#420」）
     if (!(error instanceof CacheUnusableError)) throw error;
     context.output.stderr(`okloom: ${error.message}\n`);
@@ -2003,16 +2018,9 @@ function readFileAtCommit(
   commit: string,
   path: string,
 ): string | null | undefined {
-  if (git(["ls-tree", "--name-only", "--full-tree", commit, "--", path], worktree) === "") {
-    return undefined;
-  }
-  const shown = spawnSync("git", worktreeGit(["show", `${commit}:${path}`], worktree), {
-    cwd: worktree,
-    encoding: "utf8",
-    windowsHide: true,
-    maxBuffer: LOCK_MAX_BYTES,
-  });
-  return shown.status === 0 ? shown.stdout : null;
+  const text = readCommitFile(worktree, commit, path);
+  if (text === null) return undefined;
+  return text.length > LOCK_MAX_BYTES ? null : text;
 }
 
 /** 読む lock ファイルの大きさの上限。超えれば、読めなかったものとして扱う */
@@ -2090,7 +2098,8 @@ async function openLoopSandbox(context: LoopContext): Promise<SandboxSession> {
 export const PERF_BASE_DIR = "perf-base";
 
 async function runAttempts(
-  context: LoopContext,
+  /** refs は、作業役を起動する前の利用者の clone の参照の様子 */
+  context: LoopContext & { readonly refs: RefsBefore | null },
   cleanups: (() => void)[],
   sandbox: SandboxSession,
 ): Promise<number> {
@@ -2539,6 +2548,9 @@ async function runAttempts(
       blocked(null, null, "費用か時間の上限に達したので、検証ゲートを動かしませんでした。"),
     );
     if (beforeGate !== undefined) return beforeGate;
+
+    // 利用者の clone の参照が、作業役の後に想定と違えば人に回す（docs/decisions.md「#438」）
+    if (context.refs !== null) assertRefsExpected(context.refs, worktree, baseCommit);
 
     // ①② 検証ゲート
     const gateDir = `gate-${attempt}`;
@@ -3346,12 +3358,7 @@ export function judgePassed(input: {
   const { worktree } = summary;
   const range = `${summary.base.commit}..${input.headCommit}`;
   const commits = git(["log", "--reverse", "--format=%H %s", range], worktree);
-  const changes = parseNumstat(
-    git(
-      ["diff", "--numstat", "-z", "--no-renames", summary.base.commit, input.headCommit],
-      worktree,
-    ),
-  );
+  const changes = parseNumstat(judgedNumstat(worktree, summary.base.commit, input.headCommit));
   const { gate } = input;
   const e2e = {
     passedCommands: gate.commands.filter((run) => run.stage === "e2e" && run.exitCode === 0).length,

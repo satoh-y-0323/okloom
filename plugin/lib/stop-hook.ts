@@ -54,6 +54,7 @@ import {
   SCAFFOLD_ENV,
   WORKER_DEADLINE_ENV,
 } from "./config.ts";
+import { contentStatus } from "./git.ts";
 import {
   appendRecord,
   type Env,
@@ -224,9 +225,17 @@ async function findProblems(
 
   const problems: string[] = [];
   let unverified: string | null = null;
-  const status = statusLines(
+  const visible = statusLines(
     git(repoRoot, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
-  ).filter((line) => !(line.startsWith("?? ") && isEvidence(line.slice(3))));
+  );
+  // 印の付いたファイルなど、git status に出ない違いも、検証ゲートと同じく中身を比べて見つける（#438）。
+  // 取り出していないファイル（sparse checkout）は違いに数えない
+  const status = [
+    ...visible,
+    ...(visible.length > 0
+      ? []
+      : contentStatus(repoRoot, "HEAD").filter((line) => !line.startsWith(" D "))),
+  ].filter((line) => !(line.startsWith("?? ") && isEvidence(line.slice(3))));
   if (status.length > 0) {
     const shown = status.slice(0, STATUS_LINES).join("\n");
     const more = status.length > STATUS_LINES ? `\n…ほか ${status.length - STATUS_LINES} 件` : "";

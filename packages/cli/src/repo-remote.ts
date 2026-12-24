@@ -7,8 +7,8 @@
  * - 手元（お試しモード）：ベースのブランチは `--base` か、利用者のチェックアウトのいまのブランチ。fetch はせず、
  *   手元のブランチの先頭をベースのコミットにする。合格したコミットは手元のブランチに残すだけで、push しない
  */
-import { spawnSync } from "node:child_process";
 import { type BaseBranch, baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
+import { runGit } from "./worktree-guard.ts";
 
 const REMOTE = "origin";
 
@@ -66,10 +66,8 @@ export function localRemote(repoRoot: string, options: { readonly git: GitRunner
     kind: "local",
     resolveBase: (base) => {
       if (base !== undefined) return { ok: true, branch: base, source: "--base で指定" };
-      const head = spawnSync("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], {
+      const head = runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], {
         cwd: repoRoot,
-        encoding: "utf8",
-        windowsHide: true,
       });
       const branch = (head.stdout ?? "").trim();
       if (head.error !== undefined || head.status !== 0 || branch === "") {

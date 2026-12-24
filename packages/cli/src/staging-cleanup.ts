@@ -9,8 +9,7 @@
  * ログは実行記録の置き場所の `staging-<n>/cleanup-retry-<k>/` に伏せて書く。一時的な worktree は成否にかかわらず消す。
  * PR・Issue・監査ログには触れない。
  */
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Output } from "./cli.ts";
 import { withheldTokensNote } from "./cloud-env.ts";
@@ -25,7 +24,7 @@ import {
   stagingCredentials,
   withoutStagingAliases,
 } from "./staging.ts";
-import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
+import { guardWorktree, runGit } from "./worktree-guard.ts";
 import { discardWorktree } from "./worktree-removal.ts";
 
 /** 片付けのやり直しに使う一時的な worktree の、実行の worktree からの名前の後ろ */
@@ -37,10 +36,8 @@ export function hasPendingStagingCleanup(run: RunRecord): boolean {
 }
 
 function git(args: readonly string[], cwd: string): { ok: boolean; out: string } {
-  const result = spawnSync("git", worktreeGit(args, cwd), {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
   });
   if (result.error !== undefined) {
     return { ok: false, out: `git を起動できません: ${result.error.message}` };

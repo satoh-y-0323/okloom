@@ -26,7 +26,6 @@
  * 2. 本文の行頭に `Reverts <owner>/<repo>#<番号>` か `Reverts #<番号>`（GitHub の Revert ボタンの PR の本文）
  * 3. 件名が `Revert "<PR のマージのコミットの件名>"` で始まる（本文を消したリバート）
  */
-import { spawnSync } from "node:child_process";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { type Forge, ForgeError, type PullRequestTimeline } from "./forge.ts";
@@ -43,6 +42,7 @@ import {
 } from "./records.ts";
 import type { StagingCleanupStatus, StagingIdentityStatus, StagingOutcome } from "./staging.ts";
 import { type InspectionTally, tallyInspections } from "./trace-inspection.ts";
+import { runGit } from "./worktree-guard.ts";
 
 /** JSON の出力の版。形を変えたら上げる */
 export const METRICS_VERSION = 6;
@@ -898,10 +898,8 @@ export function parseTime(value: string | undefined, name: string): Date | null 
 }
 
 function git(args: readonly string[], cwd: string): { ok: boolean; out: string } {
-  const result = spawnSync("git", args, {
+  const result = runGit(args, {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 256 * 1024 * 1024,
   });
   if (result.error !== undefined) {

@@ -9,7 +9,6 @@
  *   Grep・Glob だけ）に案を作らせる。触るファイルと根拠を確かめ、本文に秘密や手元のパスが残らない案だけを Issue に
  *   する。記録は `<git の共通ディレクトリ>/okloom/perf/<実行 ID>/`
  */
-import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -65,6 +64,7 @@ import { productionCommandsIn } from "./production-commands.ts";
 import { inspectRepository } from "./readiness.ts";
 import { newRunId } from "./run.ts";
 import { startedInsideRunner } from "./security.ts";
+import { runGit } from "./worktree-guard.ts";
 import { discardScratchWorktree } from "./worktree-removal.ts";
 
 const REMOTE = "origin";
@@ -110,10 +110,8 @@ okloom perf propose --run  origin のベースのブランチの最新から一�
 type GitResult = { ok: boolean; out: string; err: string };
 
 function git(args: readonly string[], cwd: string): GitResult {
-  const result = spawnSync("git", ["-c", "core.quotepath=off", ...args], {
+  const result = runGit(["-c", "core.quotepath=off", ...args], {
     cwd,
-    encoding: "utf8",
-    windowsHide: true,
     maxBuffer: 256 * 1024 * 1024,
   });
   return {
