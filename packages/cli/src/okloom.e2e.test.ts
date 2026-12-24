@@ -3,7 +3,7 @@
  * 最後のテストは、npm に公開するのと同じ tarball を作り、別のディレクトリに入れて npx で起動する。
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -95,4 +95,25 @@ test("npm pack した tarball を入れて npx okloom で起動できる", () =>
     assert.equal(init.status, 0, init.detail);
     if (args[0] === "--packs") assert.match(init.stdout, /パック node-typescript/, init.detail);
   }
+
+  // 本番に触れる道具の一覧も tarball に入り、入れた CLI から読めて判定に使われる（#418）
+  assert.ok(files.includes("dist/production-tools.json"), `tarball に一覧がない: ${files}`);
+  writeFileSync(
+    join(project, "Makefile"),
+    "lint:\n\thelm lint chart\ntest:\n\thelm upgrade --install app chart\n",
+  );
+  for (const args of [["init"], ["add", "-A"], ["commit", "-m", "init"]])
+    execFileSync(
+      "git",
+      ["-c", "user.name=okloom-test", "-c", "user.email=test@example.com", ...args],
+      { cwd: project, stdio: "ignore" },
+    );
+  const commands = npm(
+    ["exec", "--no", "--", "okloom", "init", "--root", project, "--commands"],
+    workDir,
+  );
+  assert.equal(commands.status, 0, commands.detail);
+  assert.match(commands.stdout, /make lint/, commands.detail);
+  assert.match(commands.stdout, /make test.*helm upgrade.*helm template/s, commands.detail);
+  assert.doesNotMatch(commands.stdout, /確かめられません/, commands.detail);
 });

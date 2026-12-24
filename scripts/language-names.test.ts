@@ -21,11 +21,6 @@ const PRODUCTION = "本番に触れる操作の守り。一覧を減らすと守
 
 /** コードに残してよいファイルと、その名前・理由 */
 const ALLOWED: Readonly<Record<string, { names: readonly string[]; reason: string }>> = {
-  "packages/cli/src/approval.ts": {
-    names: ["cargo", "composer", "gradle"],
-    reason:
-      "依存の定義ファイルの名前。変われば人に回す守りで、一覧が欠けても進めなくなる言語はない",
-  },
   "packages/cli/src/readiness.ts": {
     names: ["gradle"],
     reason: "スマホのアプリの E2E で、証拠に数えない作業の置き場所（M7 #235）",

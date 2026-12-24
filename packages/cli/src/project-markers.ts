@@ -31,16 +31,27 @@ export type MarkerLanguage = {
   readonly groupMarkers: readonly string[];
   /** ビルドの道具が作業の結果を置くディレクトリの名前。CACHEDIR.TAG を置かない道具のものだけ書く */
   readonly buildOutputs?: readonly string[];
-  readonly sources: readonly {
-    readonly url: string;
-    readonly title: string;
-    readonly retrievedAt: string;
-  }[];
+  /** 依存の定義ファイルの名前（依存の名前と版を読むか書くファイル）。`*` は 0 文字以上 */
+  readonly dependencyFiles: readonly string[];
+  readonly sources: readonly MarkerSource[];
 };
 
-export const MARKER_LANGUAGES: readonly MarkerLanguage[] = (
-  JSON.parse(readFileSync(PROJECT_MARKERS_FILE, "utf8")) as { languages: MarkerLanguage[] }
-).languages;
+type MarkerSource = {
+  readonly url: string;
+  readonly title: string;
+  readonly retrievedAt: string;
+};
+
+/** 印の言語に入らない道具の、依存の定義ファイル */
+export type DependencyTool = Pick<MarkerLanguage, "id" | "name" | "dependencyFiles" | "sources">;
+
+const DATA = JSON.parse(readFileSync(PROJECT_MARKERS_FILE, "utf8")) as {
+  readonly languages: readonly MarkerLanguage[];
+  readonly dependencyTools: readonly DependencyTool[];
+};
+
+export const MARKER_LANGUAGES = DATA.languages;
+export const DEPENDENCY_TOOLS = DATA.dependencyTools;
 
 /** ビルドの道具が作業の結果を置くディレクトリの名前（すべての言語のもの） */
 export const LANGUAGE_BUILD_OUTPUTS: ReadonlySet<string> = new Set(
@@ -56,6 +67,15 @@ const COMPILED = MARKER_LANGUAGES.map((language) => ({
   markers: language.markers.map(patternOf),
   groupMarkers: language.groupMarkers.map(patternOf),
 }));
+
+const DEPENDENCY_FILES = [...MARKER_LANGUAGES, ...DEPENDENCY_TOOLS]
+  .flatMap((l) => l.dependencyFiles)
+  .map(patternOf);
+
+/** 依存の定義ファイルの名前か（どの言語でも。#418） */
+export function isDependencyFile(base: string): boolean {
+  return DEPENDENCY_FILES.some((p) => p.test(base));
+}
 
 /** 印のファイルの名前なら、その言語の ID */
 export function markerLanguageOf(base: string): string | null {

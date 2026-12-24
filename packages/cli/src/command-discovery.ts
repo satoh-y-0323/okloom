@@ -194,7 +194,13 @@ function rewrites(command: string): boolean {
   return false;
 }
 
-export const PRODUCTION_REASON = "本番に触れるコマンドなので、Okloom は動かさない";
+/** 本番に触れるコマンドなら、使わない理由（何に当たったかと、代わりにどうするか） */
+function productionReason(text: string): string | null {
+  const hits = productionCommandsIn(text);
+  if (hits.length === 0) return null;
+  const found = hits.map((hit) => `${hit.command}: ${hit.rule}`).join("、");
+  return `本番に触れるコマンドなので、Okloom は動かさない（${found}）`;
+}
 const MACHINE_REASON = "プロジェクトの外（マシン全体）に入れるので、Okloom は動かさない";
 
 /** どの段の候補にもしないコマンドなら、その理由 */
@@ -202,7 +208,8 @@ function withheldReason(text: string, name: string | null = null): string | null
   const command = text.trim().toLowerCase();
   const label = (name ?? "").toLowerCase();
   // 本番に触れるコマンド（デプロイなど）は、どの段の候補にもしない（M7 #233）
-  if (productionCommandsIn(text).length > 0) return PRODUCTION_REASON;
+  const production = productionReason(text);
+  if (production !== null) return production;
   // サーバーのスクリプトを起動して動き続けるコマンド（`dart run e2e/sync_server.dart` など）は、パスに e2e があっても
   // 候補にしない（M7 #235。scripts の start・dev と同じ。M7 #234）
   if (/(^|[\s/])[\w.-]*serv(er|e)\.(dart|[cm]?js|ts|py)(\s|$)/.test(command)) {
@@ -484,14 +491,19 @@ function makefileCandidates(view: RepoView, dir: string): Raw[] {
     }
     return [...all];
   };
-  const production = (name: string, seen: Set<string>): boolean => {
-    const body = (targets.get(name)?.recipe ?? []).join("\n");
-    if (productionCommandsIn(body).length > 0) return true;
-    return refsOf(name).some((r) => !seen.has(r) && production(r, new Set([...seen, r])));
+  const production = (name: string, seen: Set<string>): string | null => {
+    const reason = productionReason((targets.get(name)?.recipe ?? []).join("\n"));
+    if (reason !== null) return reason;
+    for (const ref of refsOf(name)) {
+      const inner = seen.has(ref) ? null : production(ref, new Set([...seen, ref]));
+      if (inner !== null) return inner;
+    }
+    return null;
   };
   const referenced = new Set<string>();
   for (const name of targets.keys())
-    if (!production(name, new Set([name]))) for (const ref of refsOf(name)) referenced.add(ref);
+    if (production(name, new Set([name])) === null)
+      for (const ref of refsOf(name)) referenced.add(ref);
   const out: Raw[] = [];
   for (const [name, entry] of targets) {
     const source: Source = {
@@ -500,8 +512,9 @@ function makefileCandidates(view: RepoView, dir: string): Raw[] {
       detail: `ターゲット ${name}（行 ${entry.line}）`,
     };
     const command = `make ${name}`;
-    if (production(name, new Set([name]))) {
-      out.push({ command, categories: [], source, withheld: PRODUCTION_REASON });
+    const deploys = production(name, new Set([name]));
+    if (deploys !== null) {
+      out.push({ command, categories: [], source, withheld: deploys });
       continue;
     }
     const categories = categoriesOf(name, new Set([name]));
@@ -830,7 +843,8 @@ function manualEntry(
   const { command } = entry;
   const stage: CommandStage = entry.stage;
   const drop = (reason: string) => ({ excluded: { command, reason, sources } });
-  if (productionCommandsIn(command).length > 0) return drop(PRODUCTION_REASON);
+  const production = productionReason(command);
+  if (production !== null) return drop(production);
   if (touchesMachine(command)) return drop(MACHINE_REASON);
   if (stage === "skip") return drop(HUMAN_SKIP_REASON);
   const found = classify(command);
@@ -1151,16 +1165,17 @@ function declaredCandidates(
     if (declared.length === 0) continue;
     for (const entry of declared) {
       const source: Source = { kind: "declared", file, detail: declaredDetail(entry) };
+      const production = productionReason(entry.command);
       if (found.some((c) => c.stage === stage)) {
         excluded.push({
           command: entry.command,
           reason: `${stage} のコマンドをほかの場所で見つけたので、作業役の宣言は使わない`,
           sources: [source],
         });
-      } else if (productionCommandsIn(entry.command).length > 0) {
+      } else if (production !== null) {
         excluded.push({
           command: entry.command,
-          reason: PRODUCTION_REASON,
+          reason: production,
           sources: [source],
         });
       } else if (touchesMachine(entry.command)) {

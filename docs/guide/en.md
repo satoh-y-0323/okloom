@@ -349,7 +349,7 @@ Before picking up Issues, `okloom run` reads the open alerts and creates one Iss
 - Alerts for ecosystems other than npm, and for manifests outside the project directory, are skipped with the reason
 - When an alert is fixed or closed, Okloom closes its Issue
 
-A PR that changes dependency definition files is normally handed to a person. Write the conditions under which an update that fixes a vulnerability may be auto-merged in `approval.vulnerabilityUpdates` (without it, the PR goes to a person):
+A PR that changes dependency definition files (files that list dependency names and versions, such as `package.json`, `go.mod`, `*.csproj`, `pubspec.yaml` and lock files) is normally handed to a person, in any language. Write the conditions under which an update that fixes a vulnerability may be auto-merged in `approval.vulnerabilityUpdates` (without it, the PR goes to a person):
 
 ```json
 {
@@ -704,6 +704,38 @@ You can set the candidates, runs and limits under `prune` in the settings. If th
 ```
 
 `repeat` is 3 or more (default 3), `maxCostUsd` is the cost limit for one `okloom prune --run` (default $50), `maxCandidates` is the most candidates compared in one run (default 5), and `candidates` are the candidate IDs compared when you do not pass `--candidate`. Results are kept in `prune.md` and `prune.json` under `okloom/prunes/<ID>/` in git's common directory.
+
+### 3.15 Deploy and publish tools
+
+Commands that change state outside your machine are stopped by the worker's hook and the verification gate, and `okloom init --commands` never suggests them. The message says which command matched and what you can use instead.
+
+| Kind | Examples that are stopped | Examples that are allowed |
+|---|---|---|
+| Deploying to a cluster | `kubectl apply`, `helm upgrade` | `kubectl get`, `helm template`, `helm lint`, `--dry-run` |
+| Publishing images | `docker push`, `docker buildx build --push` | `docker build`, `docker compose up` |
+| Publishing packages | `npm publish`, `cargo publish`, `twine upload` | `npm pack`, `cargo publish --dry-run`, `twine check` |
+| Deploying to hosting services | `vercel deploy`, `netlify deploy` | `vercel dev`, `netlify build` |
+| Configuration management | `ansible-playbook site.yml` | `ansible-playbook --syntax-check` |
+
+For deploy tools, unknown subcommands are stopped too. Add tools that are not listed, or in-house commands, to `production.deny` in the config. To check against a real environment, use the staging stage (3.8).
+
+The text of a command does not tell whether the cluster or registry it connects to is local. So `kubectl apply` to a local cluster and pushes to a `localhost` registry are stopped as well. To run E2E tests on a local cluster, write one script that makes its own `KUBECONFIG` and creates and deletes the cluster, and use it as the E2E command. It does not read your usual `KUBECONFIG`.
+
+```sh
+#!/bin/sh
+# e2e/cluster.sh
+set -eu
+dir=$(mktemp -d)
+export KUBECONFIG="$dir/config"
+name="app-e2e-$$"
+trap 'kind delete cluster --name "$name"; rm -rf "$dir"' EXIT
+kind create cluster --name "$name" --wait 120s
+kind load docker-image app:e2e --name "$name"
+helm install app ./chart --set image.tag=e2e --wait
+node --test e2e/
+```
+
+Keep the script where E2E tests live (`e2e.tests` in the config) or in a protected path (`protectedPaths`).
 
 ## 4. Stopping and rolling back
 
@@ -1077,7 +1109,7 @@ Put `stacks.json` at the root of the pack repository to provide the organization
 - An Issue is an entry point for prompt injection. Okloom picks up only Issues whose author and every editor have write access, and gives the title and body to the agents as data, not instructions. Comments and PR reviews are not read (except answers to Okloom's questions on incident Issues)
 - Labels are not a permission check: people with the triage role can add labels
 - The worker runs in a sandbox only when `modes.sandbox` is enforce in the settings (3.13; the default is off, and it does not work on native Windows). Even in the sandbox, the worker's commands can read claude's login. Hooks and the verification gate stop dangerous operations and changes to protected paths, but they cannot catch everything. Run `okloom run` on a machine and account with no production secrets and with access limited to the repository
-- Operations that touch production (cloud deploys, mobile store submissions, publishing desktop app distributables) are stopped by the worker's hook and the verification gate, and command discovery never suggests them. Cloud, store and publishing credentials and GitHub tokens (`GH_TOKEN`, `GITHUB_TOKEN`) are removed from the environment given to the worker, the evaluator and the verification gate. Because of this, setup fails in projects whose `.npmrc` uses `GITHUB_TOKEN` to install private dependencies from GitHub Packages. You can add commands to stop with `production.deny` in the config. Deploying to staging (3.8) uses credentials that only have access to staging, kept under aliases and given only to that stage's commands
+- Operations that touch production (deploying to clouds, clusters and hosting services, configuration management, publishing images, packages and desktop app distributables, and mobile store submissions; see 3.15) are stopped by the worker's hook and the verification gate, and command discovery never suggests them. Cloud, store and publishing credentials and GitHub tokens (`GH_TOKEN`, `GITHUB_TOKEN`) are removed from the environment given to the worker, the evaluator and the verification gate. Because of this, setup fails in projects whose `.npmrc` uses `GITHUB_TOKEN` to install private dependencies from GitHub Packages. You can add commands to stop with `production.deny` in the config. Deploying to staging (3.8) uses credentials that only have access to staging, kept under aliases and given only to that stage's commands
 - Security incidents (leaks, unauthorized access, exploited vulnerabilities) are never handled in public Issues. Take reports through GitHub's private vulnerability reporting, and use `okloom security <GHSA ID>` to draft a response plan locally
 
 For details, see "Security notes" in the [README](../../README.md) and chapters 12 and 13 of [architecture.md](../architecture.md).

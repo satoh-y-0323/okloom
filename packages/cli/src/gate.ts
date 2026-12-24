@@ -865,7 +865,7 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
     return fail(
       "config",
       "production_command",
-      `設定の setup・check・e2e・perf のコマンドに、本番に触れるコマンドがあるので動かしません。手元のエミュレーターで動くコマンドにしてください: ${production.join("、")}`,
+      `設定の setup・check・e2e・perf のコマンドに、本番に触れるコマンドがあるので動かしません。手元で閉じたコマンド（手元のエミュレーター・ビルド・--dry-run など）にしてください: ${production.join("、")}`,
     );
   }
   passedStages.push("config");

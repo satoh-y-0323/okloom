@@ -1,16 +1,46 @@
 {
   "version": 1,
-  "description": "プロジェクトの印（そのディレクトリがプロジェクトだと分かるファイル）と、まとめの印（いくつものプロジェクトを 1 つの単位にまとめるファイル）の名前、ビルドの道具が作業の結果を置くディレクトリの名前（buildOutputs。E2E の証拠に数えない）。`*` は区切りをまたがない 0 文字以上。この一覧にない言語も断らない（docs/decisions.md「#409」）",
+  "description": "プロジェクトの印（そのディレクトリがプロジェクトだと分かるファイル）と、まとめの印（いくつものプロジェクトを 1 つの単位にまとめるファイル）の名前、ビルドの道具が作業の結果を置くディレクトリの名前（buildOutputs。E2E の証拠に数えない）、依存の定義ファイルの名前（dependencyFiles。その言語の標準の道具か広く使われる道具が、依存の名前と版を読むか書くファイル。変われば人に回す）。印の言語に入らない道具の依存の定義ファイルは dependencyTools に書く。`*` は区切りをまたがない 0 文字以上。この一覧にない言語も断らない（docs/decisions.md「#409」）",
   "languages": [
     {
       "id": "node",
       "name": "Node.js",
       "markers": ["package.json"],
       "groupMarkers": [],
+      "dependencyFiles": [
+        "package.json",
+        "package-lock.json",
+        "npm-shrinkwrap.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
+        "bun.lock",
+        "bun.lockb"
+      ],
       "sources": [
         {
           "url": "https://docs.npmjs.com/cli/v11/configuring-npm/package-json",
           "title": "npm Docs: package.json",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.npmjs.com/cli/v11/configuring-npm/package-lock-json",
+          "title": "npm Docs: package-lock.json（npm-shrinkwrap.json も）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://yarnpkg.com/getting-started/qa",
+          "title": "Yarn: Q&A（yarn.lock）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://pnpm.io/catalogs",
+          "title": "pnpm: Catalogs（pnpm-workspace.yaml と pnpm-lock.yaml）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://bun.com/docs/pm/lockfile",
+          "title": "Bun: Lockfile（bun.lock・bun.lockb）",
           "retrievedAt": "2026-12-24"
         }
       ]
@@ -20,6 +50,18 @@
       "name": "Python",
       "markers": ["pyproject.toml", "setup.py", "setup.cfg", "Pipfile"],
       "groupMarkers": [],
+      "dependencyFiles": [
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "requirements*.txt",
+        "Pipfile",
+        "Pipfile.lock",
+        "uv.lock",
+        "poetry.lock",
+        "pdm.lock",
+        "pylock.toml"
+      ],
       "sources": [
         {
           "url": "https://packaging.python.org/en/latest/guides/writing-pyproject-toml/",
@@ -35,6 +77,31 @@
           "url": "https://pipenv.pypa.io/en/latest/pipfile.html",
           "title": "pipenv: Pipfile & Pipfile.lock",
           "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://pip.pypa.io/en/stable/reference/requirements-file-format/",
+          "title": "pip: Requirements File Format",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://packaging.python.org/en/latest/specifications/pylock-toml/",
+          "title": "Python Packaging User Guide: pylock.toml Specification",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.astral.sh/uv/concepts/projects/layout/",
+          "title": "uv: Project structure and files（uv.lock）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://python-poetry.org/docs/basic-usage/",
+          "title": "Poetry: Basic usage（poetry.lock）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://pdm-project.org/latest/usage/lockfile/",
+          "title": "PDM: Lock file（pdm.lock）",
+          "retrievedAt": "2026-12-24"
         }
       ]
     },
@@ -43,6 +110,7 @@
       "name": "Go",
       "markers": ["go.mod"],
       "groupMarkers": ["go.work"],
+      "dependencyFiles": ["go.mod", "go.sum", "go.work", "go.work.sum"],
       "sources": [
         {
           "url": "https://go.dev/ref/mod",
@@ -56,6 +124,7 @@
       "name": "Rust",
       "markers": ["Cargo.toml"],
       "groupMarkers": [],
+      "dependencyFiles": ["Cargo.toml", "Cargo.lock"],
       "sources": [
         {
           "url": "https://doc.rust-lang.org/cargo/reference/manifest.html",
@@ -66,6 +135,11 @@
           "url": "https://doc.rust-lang.org/cargo/reference/workspaces.html",
           "title": "The Cargo Book: Workspaces（まとめるファイルも Cargo.toml）",
           "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://doc.rust-lang.org/cargo/guide/cargo-toml-vs-cargo-lock.html",
+          "title": "The Cargo Book: Cargo.toml vs Cargo.lock",
+          "retrievedAt": "2026-12-24"
         }
       ]
     },
@@ -74,10 +148,16 @@
       "name": "Ruby",
       "markers": ["Gemfile"],
       "groupMarkers": [],
+      "dependencyFiles": ["Gemfile", "Gemfile.lock", "*.gemspec"],
       "sources": [
         {
           "url": "https://bundler.io/",
           "title": "Bundler（Gemfile）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://guides.rubygems.org/specification-reference/",
+          "title": "RubyGems Guides: Specification Reference（*.gemspec）",
           "retrievedAt": "2026-12-24"
         }
       ]
@@ -87,6 +167,7 @@
       "name": "Java など（Maven）",
       "markers": ["pom.xml"],
       "groupMarkers": [],
+      "dependencyFiles": ["pom.xml"],
       "sources": [
         {
           "url": "https://maven.apache.org/guides/introduction/introduction-to-the-pom.html",
@@ -100,6 +181,15 @@
       "name": "Java・Kotlin など（Gradle）",
       "markers": ["build.gradle", "build.gradle.kts"],
       "groupMarkers": ["settings.gradle", "settings.gradle.kts"],
+      "dependencyFiles": [
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "gradle.lockfile",
+        "*.versions.toml",
+        "verification-metadata.xml"
+      ],
       "sources": [
         {
           "url": "https://docs.gradle.org/current/userguide/build_file_basics.html",
@@ -110,6 +200,21 @@
           "url": "https://docs.gradle.org/current/userguide/settings_file_basics.html",
           "title": "Gradle User Manual: Settings File Basics",
           "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.gradle.org/current/userguide/dependency_locking.html",
+          "title": "Gradle User Manual: Locking Versions（gradle.lockfile）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.gradle.org/current/userguide/version_catalogs.html",
+          "title": "Gradle User Manual: Version Catalogs（*.versions.toml）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.gradle.org/8.14/userguide/dependency_verification.html",
+          "title": "Gradle User Manual: Verifying dependencies（verification-metadata.xml）",
+          "retrievedAt": "2026-12-24"
         }
       ]
     },
@@ -118,10 +223,16 @@
       "name": "PHP",
       "markers": ["composer.json"],
       "groupMarkers": [],
+      "dependencyFiles": ["composer.json", "composer.lock"],
       "sources": [
         {
           "url": "https://getcomposer.org/doc/04-schema.md",
           "title": "Composer: The composer.json schema",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://getcomposer.org/doc/01-basic-usage.md",
+          "title": "Composer: Basic usage（composer.lock）",
           "retrievedAt": "2026-12-24"
         }
       ]
@@ -131,10 +242,16 @@
       "name": "Elixir",
       "markers": ["mix.exs"],
       "groupMarkers": [],
+      "dependencyFiles": ["mix.exs", "mix.lock"],
       "sources": [
         {
           "url": "https://hexdocs.pm/mix/Mix.html",
           "title": "Mix（mix.exs）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://hexdocs.pm/mix/Mix.Tasks.Deps.html",
+          "title": "Mix: mix deps（mix.lock）",
           "retrievedAt": "2026-12-24"
         }
       ]
@@ -144,10 +261,16 @@
       "name": "Swift",
       "markers": ["Package.swift"],
       "groupMarkers": [],
+      "dependencyFiles": ["Package.swift", "Package.resolved"],
       "sources": [
         {
           "url": "https://www.swift.org/getting-started/cli-swiftpm/",
           "title": "Swift.org: Build a Command-line Tool（Package.swift）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/swiftlang/swift-package-manager/main/Sources/PackageManagerDocs/Documentation.docc/ResolvingPackageVersions.md",
+          "title": "Swift Package Manager: Resolving and updating dependencies（Package.resolved）",
           "retrievedAt": "2026-12-24"
         }
       ]
@@ -157,10 +280,16 @@
       "name": "Dart・Flutter",
       "markers": ["pubspec.yaml"],
       "groupMarkers": [],
+      "dependencyFiles": ["pubspec.yaml", "pubspec.lock"],
       "sources": [
         {
           "url": "https://dart.dev/tools/pub/pubspec",
           "title": "Dart: The pubspec file",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://dart.dev/tools/pub/versioning",
+          "title": "Dart: Package versioning（pubspec.lock）",
           "retrievedAt": "2026-12-24"
         }
       ]
@@ -171,6 +300,14 @@
       "markers": ["*.csproj"],
       "groupMarkers": ["*.sln", "*.slnx"],
       "buildOutputs": ["bin", "obj"],
+      "dependencyFiles": [
+        "*.csproj",
+        "*.fsproj",
+        "*.vbproj",
+        "Directory.Packages.props",
+        "packages.lock.json",
+        "packages.config"
+      ],
       "sources": [
         {
           "url": "https://learn.microsoft.com/en-us/dotnet/core/project-sdk/overview",
@@ -185,6 +322,52 @@
         {
           "url": "https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-clean",
           "title": "Microsoft Learn: dotnet clean（ビルドの出力 obj と bin）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://learn.microsoft.com/en-us/nuget/consume-packages/package-references-in-project-files",
+          "title": "Microsoft Learn: PackageReference in project files（packages.lock.json も）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://learn.microsoft.com/en-us/nuget/consume-packages/central-package-management",
+          "title": "Microsoft Learn: Central Package Management（Directory.Packages.props）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://learn.microsoft.com/en-us/nuget/reference/packages-config",
+          "title": "Microsoft Learn: packages.config reference",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://learn.microsoft.com/en-us/visualstudio/msbuild/msbuild",
+          "title": "Microsoft Learn: MSBuild（*.vbproj などのプロジェクトのファイル）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    }
+  ],
+  "dependencyTools": [
+    {
+      "id": "cocoapods",
+      "name": "CocoaPods",
+      "dependencyFiles": ["Podfile", "Podfile.lock"],
+      "sources": [
+        {
+          "url": "https://guides.cocoapods.org/using/using-cocoapods.html",
+          "title": "CocoaPods Guides: Using CocoaPods（Podfile・Podfile.lock）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "sbt",
+      "name": "Scala（sbt）",
+      "dependencyFiles": ["build.sbt"],
+      "sources": [
+        {
+          "url": "https://www.scala-sbt.org/1.x/docs/Library-Dependencies.html",
+          "title": "sbt: Library dependencies（build.sbt）",
           "retrievedAt": "2026-12-24"
         }
       ]

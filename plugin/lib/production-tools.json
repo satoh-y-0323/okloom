@@ -1,0 +1,2602 @@
+{
+  "version": 1,
+  "description": "配置と公開の道具で、外の状態を変えるコマンドの一覧（docs/decisions.md「#418」）。読み方は production-tools.ts。unknown は一覧にない語を止める（stop）か通す（pass）か、bare は語がないときの扱い。語の * は区切りまでの 0 文字以上、~ はそこまで省略できる語、$ は後ろに語がないこと。正本は plugin/lib/ で、packages/cli/src/ に同じ内容の写しを置く",
+  "selection": [
+    {
+      "url": "https://survey.stackoverflow.co/2025/technology",
+      "title": "Stack Overflow Developer Survey 2025: Cloud development",
+      "retrievedAt": "2026-12-24"
+    }
+  ],
+  "launchers": [
+    "doas",
+    "timeout",
+    "gtimeout",
+    "nice",
+    "ionice",
+    "stdbuf",
+    "setsid",
+    "xargs",
+    "exec",
+    "eval",
+    "builtin",
+    "call",
+    "if",
+    "then",
+    "else",
+    "elif",
+    "do",
+    "while",
+    "until",
+    "!",
+    "{",
+    "corepack",
+    "mise",
+    "asdf",
+    "direnv",
+    "dotenv",
+    "cross-env",
+    "xvfb-run",
+    "dnx",
+    "rye",
+    "minikube",
+    "microk8s",
+    "k3s"
+  ],
+  "packages": {
+    "aws-cdk": "cdk",
+    "firebase-tools": "firebase",
+    "netlify-cli": "netlify",
+    "eas-cli": "eas",
+    "expo-cli": "expo",
+    "cdktf-cli": "cdktf",
+    "@railway/cli": "railway",
+    "code-push-cli": "code-push",
+    "appcenter-cli": "appcenter"
+  },
+  "tools": [
+    {
+      "id": "kubectl",
+      "kind": "cluster",
+      "commands": ["kubectl", "oc", "kubecolor"],
+      "unknown": "stop",
+      "valueOptions": [
+        "-n",
+        "--namespace",
+        "-s",
+        "--server",
+        "--context",
+        "--cluster",
+        "--user",
+        "--kubeconfig",
+        "--kuberc",
+        "--as",
+        "--as-group",
+        "--as-uid",
+        "--as-user-extra",
+        "--token",
+        "--username",
+        "--password",
+        "--cache-dir",
+        "--certificate-authority",
+        "--client-certificate",
+        "--client-key",
+        "--tls-server-name",
+        "--request-timeout",
+        "--proxy-url",
+        "--profile",
+        "--profile-output",
+        "-v",
+        "--v",
+        "--vmodule",
+        "-l",
+        "--selector",
+        "-f",
+        "--filename",
+        "-k",
+        "--kustomize",
+        "-o",
+        "--output",
+        "-c",
+        "--container"
+      ],
+      "stopUnless": [
+        {
+          "words": [
+            "annotate",
+            "apply",
+            "autoscale",
+            "cordon",
+            "create",
+            "delete",
+            "drain",
+            "expose",
+            "label",
+            "patch",
+            "replace",
+            "rollout undo",
+            "run",
+            "scale",
+            "set",
+            "taint",
+            "uncordon",
+            "auth reconcile"
+          ],
+          "unless": [
+            {
+              "options": ["--dry-run"],
+              "off": ["false", "none"]
+            }
+          ]
+        }
+      ],
+      "pass": [
+        "get",
+        "describe",
+        "logs",
+        "explain",
+        "diff",
+        "version",
+        "api-resources",
+        "api-versions",
+        "cluster-info",
+        "top",
+        "config",
+        "kuberc",
+        "kustomize",
+        "completion",
+        "help",
+        "options",
+        "events",
+        "wait",
+        "plugin",
+        "auth can-i",
+        "auth whoami",
+        "rollout status",
+        "rollout history",
+        "apply view-last-applied",
+        "projects",
+        "project",
+        "status",
+        "whoami",
+        "login",
+        "logout",
+        "process"
+      ],
+      "effect": "クラスターで動くものを変えます",
+      "instead": "読むだけのもの（get・diff など）か --dry-run=client を使ってください。手元のクラスターを使う E2E の書き方は、使い方ガイドの「配置と公開の道具」（3.15）にあります",
+      "sources": [
+        {
+          "url": "https://kubernetes.io/docs/reference/kubectl/generated/",
+          "title": "Kubernetes: kubectl reference",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://kubernetes.io/docs/reference/kubectl/generated/kubectl_apply/",
+          "title": "Kubernetes: kubectl apply（--dry-run）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "helm",
+      "kind": "cluster",
+      "commands": ["helm"],
+      "unknown": "pass",
+      "valueOptions": [
+        "-n",
+        "--namespace",
+        "--kube-context",
+        "--kubeconfig",
+        "--kube-apiserver",
+        "--kube-token",
+        "--kube-as-user",
+        "--kube-as-group",
+        "--kube-ca-file",
+        "--kube-tls-server-name",
+        "--registry-config",
+        "--repository-config",
+        "--repository-cache",
+        "--content-cache",
+        "--burst-limit",
+        "--qps",
+        "--color",
+        "--colour"
+      ],
+      "stop": ["push", "test", "secrets install", "secrets upgrade", "secrets uninstall"],
+      "stopUnless": [
+        {
+          "words": ["install", "upgrade", "uninstall", "delete", "del", "un", "rollback"],
+          "unless": [
+            {
+              "options": ["--dry-run"],
+              "off": ["false", "none"]
+            }
+          ]
+        }
+      ],
+      "effect": "チャートをクラスターかレジストリに届けます",
+      "instead": "helm template・helm lint・--dry-run を使ってください。手元のクラスターを使う E2E の書き方は、使い方ガイドの「配置と公開の道具」（3.15）にあります",
+      "sources": [
+        {
+          "url": "https://helm.sh/docs/helm/helm/",
+          "title": "Helm: helm",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://helm.sh/docs/helm/helm_uninstall/",
+          "title": "Helm: helm uninstall",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://helm.sh/docs/helm/helm_upgrade/",
+          "title": "Helm: helm upgrade（--dry-run）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "helmfile",
+      "kind": "cluster",
+      "commands": ["helmfile"],
+      "unknown": "pass",
+      "valueOptions": [
+        "-e",
+        "--environment",
+        "-f",
+        "--file",
+        "-n",
+        "--namespace",
+        "-l",
+        "--selector",
+        "-b",
+        "--helm-binary",
+        "--kube-context",
+        "--kubeconfig",
+        "--state-values-set",
+        "--state-values-file",
+        "--state-values-set-string",
+        "--log-level",
+        "--chart"
+      ],
+      "stop": ["apply", "sync", "destroy", "delete", "charts", "test"],
+      "effect": "クラスターで動くものを変えます",
+      "instead": "helmfile template・helmfile diff・helmfile lint を使ってください。手元のクラスターを使う E2E の書き方は、使い方ガイドの「配置と公開の道具」（3.15）にあります",
+      "sources": [
+        {
+          "url": "https://helmfile.readthedocs.io/en/latest/cli/",
+          "title": "Helmfile: CLI Reference",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "skaffold",
+      "kind": "cluster",
+      "commands": ["skaffold"],
+      "unknown": "pass",
+      "valueOptions": [
+        "-f",
+        "--filename",
+        "-m",
+        "--module",
+        "-p",
+        "--profile",
+        "-n",
+        "--namespace",
+        "-v",
+        "--verbosity",
+        "--kube-context",
+        "--kubeconfig",
+        "-d",
+        "--default-repo"
+      ],
+      "stop": ["run", "dev", "debug", "deploy", "apply", "exec", "verify"],
+      "stopUnless": [
+        {
+          "words": ["delete"],
+          "unless": [
+            {
+              "options": ["--dry-run"],
+              "off": ["false", "none"]
+            }
+          ]
+        },
+        {
+          "words": ["build"],
+          "unless": [
+            {
+              "options": ["--dry-run"],
+              "off": ["false", "none"]
+            },
+            {
+              "options": ["--push"],
+              "values": ["false"]
+            }
+          ]
+        },
+        {
+          "words": ["render"],
+          "unless": [
+            {
+              "options": ["--digest-source"],
+              "values": ["tag", "remote", "none"]
+            },
+            {
+              "options": ["-a", "--build-artifacts"]
+            }
+          ]
+        }
+      ],
+      "effect": "イメージを公開するか、クラスターで動くものを変えます",
+      "instead": "skaffold build --push=false か skaffold render --digest-source=tag を使ってください。手元のクラスターを使う E2E の書き方は、使い方ガイドの「配置と公開の道具」（3.15）にあります",
+      "sources": [
+        {
+          "url": "https://skaffold.dev/docs/references/cli/",
+          "title": "Skaffold: CLI References",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "argocd",
+      "kind": "cluster",
+      "commands": ["argocd"],
+      "unknown": "stop",
+      "valueOptions": [
+        "--server",
+        "--auth-token",
+        "--config",
+        "--argocd-context",
+        "-H",
+        "--header",
+        "--logformat",
+        "--loglevel",
+        "--kube-context",
+        "--client-crt",
+        "--client-crt-key",
+        "--server-crt",
+        "--port-forward-namespace",
+        "--controller-name",
+        "--redis-name",
+        "--repo-server-name",
+        "--server-name"
+      ],
+      "stopUnless": [
+        {
+          "words": ["app sync"],
+          "unless": [
+            {
+              "options": ["--dry-run"],
+              "off": ["false", "none"]
+            }
+          ]
+        }
+      ],
+      "pass": [
+        "help",
+        "version",
+        "completion",
+        "context",
+        "login",
+        "logout",
+        "relogin",
+        "configure",
+        "account get",
+        "account get-user-info",
+        "account can-i",
+        "account list",
+        "app get",
+        "app list",
+        "app diff",
+        "app history",
+        "app logs",
+        "app manifests",
+        "app resources",
+        "app wait",
+        "app get-resource",
+        "appset get",
+        "appset list",
+        "appset generate",
+        "cluster get",
+        "cluster list",
+        "proj get",
+        "proj list",
+        "repo get",
+        "repo list",
+        "repocreds list",
+        "cert list",
+        "gpg get",
+        "gpg list"
+      ],
+      "effect": "クラスターで動くものを変えます",
+      "instead": "読むだけのもの（argocd app get・diff など）を使ってください",
+      "sources": [
+        {
+          "url": "https://argo-cd.readthedocs.io/en/stable/user-guide/commands/argocd/",
+          "title": "Argo CD: argocd",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://argo-cd.readthedocs.io/en/stable/user-guide/commands/argocd_app_sync/",
+          "title": "Argo CD: argocd app sync（--dry-run）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "flux",
+      "kind": "cluster",
+      "commands": ["flux"],
+      "unknown": "stop",
+      "valueOptions": [
+        "-n",
+        "--namespace",
+        "--context",
+        "--kubeconfig",
+        "--cluster",
+        "--server",
+        "--token",
+        "--user",
+        "--timeout",
+        "--as",
+        "--as-group",
+        "--kube-api-qps",
+        "--kube-api-burst"
+      ],
+      "stopUnless": [
+        {
+          "words": ["create", "install"],
+          "unless": [
+            {
+              "options": ["--export"]
+            }
+          ]
+        }
+      ],
+      "pass": [
+        "help",
+        "build",
+        "check",
+        "completion",
+        "debug",
+        "diff",
+        "envsubst",
+        "events",
+        "export",
+        "get",
+        "list",
+        "logs",
+        "pull",
+        "stats",
+        "trace",
+        "tree",
+        "version"
+      ],
+      "effect": "クラスターで動くものを変えます",
+      "instead": "flux build・flux diff か、flux create の --export を使ってください",
+      "sources": [
+        {
+          "url": "https://fluxcd.io/flux/cmd/",
+          "title": "Flux: flux CLI",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://fluxcd.io/flux/cmd/flux_create/",
+          "title": "Flux: flux create（--export）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "docker",
+      "kind": "image",
+      "commands": ["docker", "nerdctl"],
+      "unknown": "pass",
+      "valueOptions": [
+        "--config",
+        "-c",
+        "--context",
+        "-H",
+        "--host",
+        "-l",
+        "--log-level",
+        "--tlscacert",
+        "--tlscert",
+        "--tlskey",
+        "-f",
+        "--file",
+        "-p",
+        "--project-name",
+        "--project-directory",
+        "--env-file",
+        "--profile",
+        "--builder",
+        "--ansi",
+        "--parallel",
+        "--progress"
+      ],
+      "stop": [
+        "push",
+        "image push",
+        "manifest push",
+        "plugin push",
+        "model push",
+        "stack deploy",
+        "stack up",
+        "stack rm",
+        "stack remove",
+        "stack down",
+        "service create",
+        "service update",
+        "service scale",
+        "service rollback",
+        "service rm",
+        "service remove"
+      ],
+      "stopUnless": [
+        {
+          "words": [
+            "compose push",
+            "compose publish",
+            "buildx imagetools create",
+            "builder imagetools create"
+          ],
+          "unless": [
+            {
+              "options": ["--dry-run"],
+              "off": ["false", "none"]
+            }
+          ]
+        }
+      ],
+      "stopWhen": [
+        {
+          "words": [
+            "build",
+            "image build",
+            "builder build",
+            "buildx build",
+            "buildx b",
+            "buildx bake",
+            "buildx f",
+            "builder bake",
+            "compose build"
+          ],
+          "when": [
+            {
+              "options": ["--push"]
+            },
+            {
+              "options": ["-o", "--output"],
+              "values": ["*type=registry*", "*push=true*"]
+            },
+            {
+              "options": ["--set"],
+              "values": ["*type=registry*", "*push=true*"]
+            }
+          ]
+        },
+        {
+          "words": ["*"],
+          "when": [
+            {
+              "options": ["-H", "--host"],
+              "except": ["unix://*", "npipe://*", "fd://*"],
+              "global": true
+            },
+            {
+              "options": ["-c", "--context"],
+              "except": ["default"],
+              "global": true
+            }
+          ]
+        }
+      ],
+      "effect": "イメージをレジストリに公開するか、ほかの機械やクラスターで動くものを変えます",
+      "instead": "ビルドは --push を付けず、手元のイメージ（--load）か type=local の出力までにしてください",
+      "sources": [
+        {
+          "url": "https://docs.docker.com/reference/cli/docker/",
+          "title": "Docker Docs: docker（-H・--context）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.docker.com/reference/cli/docker/image/push/",
+          "title": "Docker Docs: docker image push",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.docker.com/reference/cli/docker/buildx/build/",
+          "title": "Docker Docs: docker buildx build（--push・--output）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.docker.com/reference/cli/docker/buildx/imagetools/create/",
+          "title": "Docker Docs: docker buildx imagetools create",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.docker.com/reference/cli/docker/compose/push/",
+          "title": "Docker Docs: docker compose push",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.docker.com/reference/cli/docker/stack/deploy/",
+          "title": "Docker Docs: docker stack deploy",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.docker.com/reference/cli/docker/service/",
+          "title": "Docker Docs: docker service",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/containerd/nerdctl/main/docs/command-reference.md",
+          "title": "nerdctl: Command reference",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "docker-compose",
+      "kind": "image",
+      "commands": ["docker-compose", "podman-compose"],
+      "unknown": "pass",
+      "valueOptions": [
+        "--config",
+        "-c",
+        "--context",
+        "-H",
+        "--host",
+        "-l",
+        "--log-level",
+        "--tlscacert",
+        "--tlscert",
+        "--tlskey",
+        "-f",
+        "--file",
+        "-p",
+        "--project-name",
+        "--project-directory",
+        "--env-file",
+        "--profile",
+        "--builder",
+        "--ansi",
+        "--parallel",
+        "--progress"
+      ],
+      "stopUnless": [
+        {
+          "words": ["push", "publish"],
+          "unless": [
+            {
+              "options": ["--dry-run"],
+              "off": ["false", "none"]
+            }
+          ]
+        }
+      ],
+      "stopWhen": [
+        {
+          "words": ["build"],
+          "when": [
+            {
+              "options": ["--push"]
+            },
+            {
+              "options": ["-o", "--output"],
+              "values": ["*type=registry*", "*push=true*"]
+            },
+            {
+              "options": ["--set"],
+              "values": ["*type=registry*", "*push=true*"]
+            }
+          ]
+        },
+        {
+          "words": ["*"],
+          "when": [
+            {
+              "options": ["-H", "--host"],
+              "except": ["unix://*", "npipe://*", "fd://*"],
+              "global": true
+            }
+          ]
+        }
+      ],
+      "effect": "イメージをレジストリに公開します",
+      "instead": "ビルドは --push を付けず、手元のイメージ（--load）か type=local の出力までにしてください",
+      "sources": [
+        {
+          "url": "https://docs.docker.com/reference/cli/docker/compose/push/",
+          "title": "Docker Docs: docker compose push",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.docker.com/reference/cli/docker/compose/build/",
+          "title": "Docker Docs: docker compose build（--push）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "podman",
+      "kind": "image",
+      "commands": ["podman", "buildah"],
+      "unknown": "pass",
+      "valueOptions": [
+        "-c",
+        "--connection",
+        "--url",
+        "--identity",
+        "--log-level",
+        "--root",
+        "--runroot",
+        "--storage-driver",
+        "--storage-opt",
+        "--creds",
+        "--authfile",
+        "--cert-dir",
+        "-f",
+        "--format",
+        "--digestfile",
+        "--compression-format",
+        "--compression-level"
+      ],
+      "stop": [
+        "push",
+        "image push",
+        "manifest push",
+        "artifact push",
+        "compose push",
+        "farm build"
+      ],
+      "stopWhen": [
+        {
+          "words": ["build", "image build", "buildx build", "bud", "compose build"],
+          "when": [
+            {
+              "options": ["--push"]
+            },
+            {
+              "options": ["-o", "--output"],
+              "values": ["*type=registry*", "*push=true*"]
+            },
+            {
+              "options": ["--set"],
+              "values": ["*type=registry*", "*push=true*"]
+            }
+          ]
+        },
+        {
+          "words": ["*"],
+          "when": [
+            {
+              "options": ["-c", "--connection"],
+              "global": true
+            },
+            {
+              "options": ["--url"],
+              "except": ["unix://*"],
+              "global": true
+            }
+          ]
+        }
+      ],
+      "pass": [
+        "push * docker-archive:*",
+        "push * oci-archive:*",
+        "push * oci:*",
+        "push * dir:*",
+        "push * docker-daemon:*",
+        "push * containers-storage:*",
+        "image push * docker-archive:*",
+        "image push * oci-archive:*",
+        "image push * oci:*",
+        "image push * dir:*",
+        "image push * docker-daemon:*",
+        "image push * containers-storage:*",
+        "manifest push * docker-archive:*",
+        "manifest push * oci-archive:*",
+        "manifest push * oci:*",
+        "manifest push * dir:*",
+        "manifest push * docker-daemon:*",
+        "manifest push * containers-storage:*"
+      ],
+      "effect": "イメージをレジストリに公開します",
+      "instead": "ビルドは --push を付けず、手元のイメージか、docker-archive: などのファイルへの書き出しまでにしてください",
+      "sources": [
+        {
+          "url": "https://docs.podman.io/en/latest/markdown/podman-push.1.html",
+          "title": "Podman: podman-push",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/containers/buildah/main/docs/buildah-push.1.md",
+          "title": "Buildah: buildah-push",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "skopeo",
+      "kind": "image",
+      "commands": ["skopeo"],
+      "unknown": "pass",
+      "valueOptions": [
+        "--command-timeout",
+        "--policy",
+        "--registries.d",
+        "--tmpdir",
+        "--override-arch",
+        "--override-os",
+        "--override-variant",
+        "--src-creds",
+        "--dest-creds",
+        "--authfile",
+        "--src-authfile",
+        "--dest-authfile",
+        "--src-cert-dir",
+        "--dest-cert-dir",
+        "-f",
+        "--format",
+        "--digestfile"
+      ],
+      "stop": ["copy", "delete"],
+      "stopUnless": [
+        {
+          "words": ["sync"],
+          "unless": [
+            {
+              "options": ["-d", "--dest"],
+              "values": ["dir"]
+            }
+          ]
+        }
+      ],
+      "pass": [
+        "copy * docker-archive:*",
+        "copy * oci-archive:*",
+        "copy * oci:*",
+        "copy * dir:*",
+        "copy * docker-daemon:*",
+        "copy * containers-storage:*"
+      ],
+      "effect": "イメージをレジストリに公開します",
+      "instead": "手元のファイル（dir:・oci:・docker-archive: など）への書き出しまでにしてください",
+      "sources": [
+        {
+          "url": "https://raw.githubusercontent.com/containers/skopeo/main/README.md",
+          "title": "Skopeo: README",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/containers/skopeo/main/docs/skopeo-sync.1.md",
+          "title": "Skopeo: skopeo-sync",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "crane",
+      "kind": "image",
+      "commands": ["crane", "gcrane"],
+      "unknown": "pass",
+      "stop": [
+        "push",
+        "copy",
+        "cp",
+        "delete",
+        "tag",
+        "append",
+        "mutate",
+        "rebase",
+        "flatten",
+        "edit",
+        "gc",
+        "index append",
+        "index filter"
+      ],
+      "effect": "イメージをレジストリに公開します",
+      "instead": "読むだけのもの（crane digest・manifest・pull など）を使ってください",
+      "sources": [
+        {
+          "url": "https://raw.githubusercontent.com/google/go-containerregistry/main/cmd/crane/doc/crane.md",
+          "title": "go-containerregistry: crane",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/google/go-containerregistry/main/cmd/crane/doc/crane_index_filter.md",
+          "title": "go-containerregistry: crane index filter",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "oras",
+      "kind": "image",
+      "commands": ["oras"],
+      "unknown": "pass",
+      "stop": [
+        "push",
+        "cp",
+        "copy",
+        "attach",
+        "tag",
+        "restore",
+        "blob push",
+        "blob delete",
+        "manifest push",
+        "manifest delete",
+        "manifest index create",
+        "manifest index update"
+      ],
+      "effect": "成果物をレジストリに公開します",
+      "instead": "読むだけのもの（oras pull・manifest fetch など）を使ってください",
+      "sources": [
+        {
+          "url": "https://oras.land/docs/category/oras-commands/",
+          "title": "ORAS: ORAS Commands",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://oras.land/docs/commands/oras_push",
+          "title": "ORAS: oras push",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "ko",
+      "kind": "image",
+      "commands": ["ko"],
+      "unknown": "pass",
+      "stop": ["apply", "create", "run", "delete"],
+      "stopUnless": [
+        {
+          "words": ["build", "publish", "resolve"],
+          "unless": [
+            {
+              "options": ["-L", "--local"]
+            },
+            {
+              "options": ["--push"],
+              "values": ["false"]
+            }
+          ]
+        }
+      ],
+      "effect": "イメージをレジストリに公開するか、クラスターで動くものを変えます",
+      "instead": "ko build --local か --push=false を使ってください",
+      "sources": [
+        {
+          "url": "https://raw.githubusercontent.com/ko-build/ko/main/docs/reference/ko_build.md",
+          "title": "ko: ko build（--local・--push）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://ko.build/get-started/",
+          "title": "ko: Get started",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "npm",
+      "kind": "package",
+      "commands": ["npm", "pnpm"],
+      "unknown": "pass",
+      "valueOptions": [
+        "--prefix",
+        "-C",
+        "--dir",
+        "--registry",
+        "-w",
+        "--workspace",
+        "--filter",
+        "-F",
+        "--filter-prod",
+        "--tag",
+        "--access",
+        "--otp",
+        "--loglevel",
+        "--cache",
+        "--userconfig",
+        "--globalconfig",
+        "--scope",
+        "--provenance-file",
+        "--publish-branch"
+      ],
+      "stop": [
+        "dep~recate",
+        "und~eprecate",
+        "dist-tag",
+        "dist-tags",
+        "ac~cess set",
+        "ac~cess grant",
+        "ac~cess revoke",
+        "ow~ner add",
+        "ow~ner rm",
+        "ow~ner remove",
+        "author add",
+        "author rm",
+        "org set",
+        "org rm",
+        "tea~m create",
+        "tea~m destroy",
+        "tea~m add",
+        "tea~m rm",
+        "to~ken create",
+        "to~ken revoke",
+        "tr~ust",
+        "stag~e approve",
+        "stag~e reject",
+        "star",
+        "uns~tar",
+        "pro~file set",
+        "pro~file enable-2fa",
+        "pro~file disable-2fa"
+      ],
+      "stopUnless": [
+        {
+          "words": [
+            "pu~blish",
+            "unp~ublish",
+            "stag~e publish",
+            "recursive publish",
+            "multi publish",
+            "m publish"
+          ],
+          "unless": [
+            {
+              "options": ["--dry-run"],
+              "off": ["false", "none"]
+            }
+          ]
+        }
+      ],
+      "pass": [
+        "dist-tag ls",
+        "dist-tags ls",
+        "tr~ust list",
+        "run",
+        "run-script",
+        "test",
+        "t",
+        "exec",
+        "x",
+        "ci",
+        "install",
+        "i"
+      ],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "npm pack か npm publish --dry-run を使ってください",
+      "sources": [
+        {
+          "url": "https://docs.npmjs.com/cli/v11/commands/npm-publish",
+          "title": "npm Docs: npm publish（--dry-run と、効かないコマンド）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.npmjs.com/cli/v11/commands/npm-access",
+          "title": "npm Docs: npm access",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.npmjs.com/cli/v11/commands/npm-token",
+          "title": "npm Docs: npm token",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.npmjs.com/cli/v11/commands/npm-team",
+          "title": "npm Docs: npm team",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.npmjs.com/cli/v11/commands/npm-profile",
+          "title": "npm Docs: npm profile",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.npmjs.com/cli/v11/commands/npm-stage",
+          "title": "npm Docs: npm stage",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://pnpm.io/cli/publish",
+          "title": "pnpm: pnpm publish",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "yarn",
+      "kind": "package",
+      "commands": ["yarn", "yarnpkg"],
+      "unknown": "pass",
+      "valueOptions": ["--cwd", "--registry", "--tag", "--access", "--otp", "--new-version"],
+      "stop": [
+        "publish",
+        "npm unpublish",
+        "npm deprecate",
+        "npm tag add",
+        "npm tag remove",
+        "npm stage approve",
+        "npm stage reject",
+        "tag add",
+        "tag remove",
+        "owner add",
+        "owner remove",
+        "team create",
+        "team destroy",
+        "team add",
+        "team remove",
+        "workspace * publish",
+        "workspaces * publish"
+      ],
+      "stopUnless": [
+        {
+          "words": [
+            "npm publish",
+            "workspace * npm publish",
+            "workspaces foreach npm publish",
+            "workspaces foreach * npm publish"
+          ],
+          "unless": [
+            {
+              "options": ["-n", "--dry-run"]
+            }
+          ]
+        }
+      ],
+      "pass": ["run", "exec", "dlx", "install", "test"],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "yarn pack か yarn npm publish --dry-run を使ってください",
+      "sources": [
+        {
+          "url": "https://yarnpkg.com/cli/npm/publish",
+          "title": "Yarn: yarn npm publish",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://classic.yarnpkg.com/lang/en/docs/cli/publish/",
+          "title": "Yarn Classic: yarn publish",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "bun",
+      "kind": "package",
+      "commands": ["bun"],
+      "unknown": "pass",
+      "valueOptions": [
+        "--cwd",
+        "--registry",
+        "--filter",
+        "--config",
+        "-c",
+        "--tag",
+        "--access",
+        "--otp"
+      ],
+      "stopUnless": [
+        {
+          "words": ["publish"],
+          "unless": [
+            {
+              "options": ["--dry-run"],
+              "off": ["false", "none"]
+            }
+          ]
+        }
+      ],
+      "pass": ["run", "x", "install", "i", "test"],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "bun pm pack か bun publish --dry-run を使ってください",
+      "sources": [
+        {
+          "url": "https://bun.com/docs/pm/cli/publish",
+          "title": "Bun: bun publish",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "twine",
+      "kind": "package",
+      "commands": ["twine"],
+      "unknown": "pass",
+      "stop": ["upload", "register"],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "twine check を使ってください",
+      "sources": [
+        {
+          "url": "https://twine.readthedocs.io/en/stable/",
+          "title": "Twine: documentation",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "setup-py",
+      "kind": "package",
+      "commands": ["python", "python3", "py"],
+      "unknown": "pass",
+      "stop": [
+        "setup.py upload",
+        "setup.py * upload",
+        "setup.py * * upload",
+        "setup.py * * * upload",
+        "setup.py register"
+      ],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "配布物を手元に作るまで（python -m build など）にしてください",
+      "sources": [
+        {
+          "url": "https://twine.readthedocs.io/en/stable/",
+          "title": "Twine: documentation（setup.py upload）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "uv",
+      "kind": "package",
+      "commands": ["uv"],
+      "unknown": "pass",
+      "valueOptions": [
+        "--directory",
+        "--project",
+        "--config-file",
+        "--cache-dir",
+        "--color",
+        "--allow-insecure-host"
+      ],
+      "stopUnless": [
+        {
+          "words": ["publish"],
+          "unless": [
+            {
+              "options": ["--dry-run"],
+              "off": ["false", "none"]
+            }
+          ]
+        }
+      ],
+      "pass": ["run", "sync", "tool"],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "uv build か uv publish --dry-run を使ってください",
+      "sources": [
+        {
+          "url": "https://docs.astral.sh/uv/reference/cli/",
+          "title": "uv: CLI Reference",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.astral.sh/uv/guides/package/",
+          "title": "uv: Building and publishing a package",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "poetry",
+      "kind": "package",
+      "commands": ["poetry"],
+      "unknown": "pass",
+      "valueOptions": ["-C", "--directory", "-P", "--project"],
+      "stopUnless": [
+        {
+          "words": ["publish"],
+          "unless": [
+            {
+              "options": ["--dry-run"],
+              "off": ["false", "none"]
+            }
+          ]
+        }
+      ],
+      "pass": ["run", "install"],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "poetry build か poetry publish --dry-run を使ってください",
+      "sources": [
+        {
+          "url": "https://python-poetry.org/docs/cli/",
+          "title": "Poetry: Commands",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "pdm",
+      "kind": "package",
+      "commands": ["pdm"],
+      "unknown": "pass",
+      "valueOptions": ["-c", "--config"],
+      "stop": ["publish"],
+      "pass": ["run", "install", "sync"],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "pdm build を使ってください",
+      "sources": [
+        {
+          "url": "https://pdm-project.org/latest/reference/cli/",
+          "title": "PDM: CLI Reference",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "hatch",
+      "kind": "package",
+      "commands": ["hatch"],
+      "unknown": "pass",
+      "valueOptions": ["-e", "--env", "-p", "--project", "--data-dir", "--cache-dir", "--config"],
+      "stop": ["publish"],
+      "pass": ["run", "test"],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "hatch build を使ってください",
+      "sources": [
+        {
+          "url": "https://hatch.pypa.io/latest/publish/",
+          "title": "Hatch: Publishing",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "flit",
+      "kind": "package",
+      "commands": ["flit"],
+      "unknown": "pass",
+      "valueOptions": ["-f", "--ini-file"],
+      "stop": ["publish"],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "flit build を使ってください",
+      "sources": [
+        {
+          "url": "https://flit.pypa.io/en/stable/cmdline.html",
+          "title": "Flit: Flit command line interface",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "cargo",
+      "kind": "package",
+      "commands": ["cargo"],
+      "unknown": "pass",
+      "valueOptions": [
+        "--manifest-path",
+        "--config",
+        "-C",
+        "-Z",
+        "--color",
+        "--registry",
+        "--index",
+        "--target-dir",
+        "-p",
+        "--package"
+      ],
+      "stop": ["yank"],
+      "stopUnless": [
+        {
+          "words": ["publish"],
+          "unless": [
+            {
+              "options": ["-n", "--dry-run"]
+            }
+          ]
+        }
+      ],
+      "stopWhen": [
+        {
+          "words": ["owner"],
+          "when": [
+            {
+              "options": ["-a", "--add", "-r", "--remove"]
+            }
+          ]
+        }
+      ],
+      "pass": ["run", "test", "build"],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "cargo package か cargo publish --dry-run を使ってください",
+      "sources": [
+        {
+          "url": "https://doc.rust-lang.org/cargo/commands/cargo-publish.html",
+          "title": "The Cargo Book: cargo publish",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://doc.rust-lang.org/cargo/commands/cargo-yank.html",
+          "title": "The Cargo Book: cargo yank",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://doc.rust-lang.org/cargo/commands/cargo-owner.html",
+          "title": "The Cargo Book: cargo owner",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "dotnet",
+      "kind": "package",
+      "commands": ["dotnet"],
+      "unknown": "pass",
+      "stop": ["nuget push", "nuget delete"],
+      "stopWhen": [
+        {
+          "words": ["publish", "build", "msbuild"],
+          "when": [
+            {
+              "args": ["*:containerregistry=*"]
+            }
+          ]
+        }
+      ],
+      "effect": "パッケージかコンテナのイメージをレジストリに公開します",
+      "instead": "dotnet pack か、レジストリを指定しない dotnet publish を使ってください",
+      "sources": [
+        {
+          "url": "https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-nuget-push",
+          "title": "Microsoft Learn: dotnet nuget push",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://learn.microsoft.com/en-us/dotnet/core/tools/dotnet-nuget-delete",
+          "title": "Microsoft Learn: dotnet nuget delete",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://learn.microsoft.com/en-us/dotnet/core/containers/publish-configuration",
+          "title": "Microsoft Learn: Containerize a .NET app reference（ContainerRegistry）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "nuget",
+      "kind": "package",
+      "commands": ["nuget"],
+      "unknown": "pass",
+      "stop": ["push", "delete"],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "nuget pack を使ってください",
+      "sources": [
+        {
+          "url": "https://learn.microsoft.com/en-us/nuget/reference/cli-reference/cli-ref-push",
+          "title": "Microsoft Learn: nuget push",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://learn.microsoft.com/en-us/nuget/reference/cli-reference/cli-ref-delete",
+          "title": "Microsoft Learn: nuget delete",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "choco",
+      "kind": "package",
+      "commands": ["choco"],
+      "unknown": "pass",
+      "stop": ["push"],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "choco pack を使ってください",
+      "sources": [
+        {
+          "url": "https://docs.chocolatey.org/en-us/create/commands/push/",
+          "title": "Chocolatey: choco push",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "gem",
+      "kind": "package",
+      "commands": ["gem"],
+      "unknown": "pass",
+      "stop": ["pus~h", "y~ank"],
+      "stopWhen": [
+        {
+          "words": ["ow~ner"],
+          "when": [
+            {
+              "options": ["-a", "--add", "-r", "--remove"]
+            }
+          ]
+        }
+      ],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "gem build を使ってください",
+      "sources": [
+        {
+          "url": "https://guides.rubygems.org/command-reference/",
+          "title": "RubyGems Guides: Command Reference",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "rake",
+      "kind": "package",
+      "commands": ["rake"],
+      "unknown": "pass",
+      "scan": "any",
+      "stop": ["release", "release:*", "release[*"],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "rake build を使ってください",
+      "sources": [
+        {
+          "url": "https://raw.githubusercontent.com/ruby/rubygems/master/lib/bundler/gem_helper.rb",
+          "title": "Bundler: gem_helper.rb（rake release の定義）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://guides.rubygems.org/make-your-own-gem/",
+          "title": "RubyGems Guides: Make your own gem",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "maven",
+      "kind": "package",
+      "commands": ["mvn", "mvnw", "mvnd"],
+      "unknown": "pass",
+      "scan": "any",
+      "stop": [
+        "deploy",
+        "deploy:*",
+        "*:deploy",
+        "*:deploy-file",
+        "*:deploy@*",
+        "site-deploy",
+        "scm-publish:*",
+        "release:perform",
+        "release:prepare",
+        "release:prepare-with-pom",
+        "release:branch",
+        "release:stage",
+        "*maven-release-plugin*:perform",
+        "*maven-release-plugin*:prepare",
+        "*maven-release-plugin*:prepare-with-pom",
+        "*maven-release-plugin*:branch",
+        "*maven-release-plugin*:stage",
+        "central-publishing:publish",
+        "*central-publishing-maven-plugin*:publish",
+        "jib:build",
+        "*jib-maven-plugin*:build"
+      ],
+      "effect": "成果物をリポジトリかレジストリに公開します",
+      "instead": "mvn verify か mvn install を使ってください",
+      "sources": [
+        {
+          "url": "https://maven.apache.org/plugins/maven-deploy-plugin/",
+          "title": "Maven: deploy plugin",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://maven.apache.org/guides/introduction/introduction-to-the-lifecycle.html",
+          "title": "Maven: Introduction to the Build Lifecycle（deploy・site-deploy）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://maven.apache.org/maven-release/maven-release-plugin/",
+          "title": "Maven: release plugin",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://central.sonatype.org/publish/publish-portal-maven/",
+          "title": "Sonatype: Publishing By Using the Maven Plugin",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/GoogleContainerTools/jib/master/jib-maven-plugin/README.md",
+          "title": "Jib: jib-maven-plugin",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "gradle",
+      "kind": "package",
+      "commands": ["gradle", "gradlew"],
+      "unknown": "pass",
+      "scan": "any",
+      "stop": ["jib", "*:jib"],
+      "effect": "イメージか成果物をレジストリに公開します",
+      "instead": "jibDockerBuild・jibBuildTar か assemble を使ってください",
+      "sources": [
+        {
+          "url": "https://raw.githubusercontent.com/GoogleContainerTools/jib/master/jib-gradle-plugin/README.md",
+          "title": "Jib: jib-gradle-plugin",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.gradle.org/current/userguide/publishing_maven.html",
+          "title": "Gradle: Maven Publish Plugin",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "sbt",
+      "kind": "package",
+      "commands": ["sbt"],
+      "unknown": "pass",
+      "scan": "any",
+      "stop": [
+        "publish",
+        "+publish",
+        "*/publish",
+        "*:publish",
+        "publishsigned",
+        "+publishsigned",
+        "*/publishsigned"
+      ],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "publishLocal か package を使ってください",
+      "sources": [
+        {
+          "url": "https://www.scala-sbt.org/1.x/docs/Publishing.html",
+          "title": "sbt: Publishing",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://www.scala-sbt.org/1.x/docs/Using-Sonatype.html",
+          "title": "sbt: Using Sonatype（publishSigned）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "mix",
+      "kind": "package",
+      "commands": ["mix"],
+      "unknown": "pass",
+      "scan": "any",
+      "stop": ["hex.retire", "hex.owner add", "hex.owner remove", "hex.owner transfer"],
+      "stopUnless": [
+        {
+          "words": ["hex.publish"],
+          "unless": [
+            {
+              "options": ["--dry-run"],
+              "off": ["false", "none"]
+            }
+          ]
+        }
+      ],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "mix hex.build か mix hex.publish --dry-run を使ってください",
+      "sources": [
+        {
+          "url": "https://hexdocs.pm/hex/Mix.Tasks.Hex.Publish.html",
+          "title": "Hex: mix hex.publish",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://hexdocs.pm/hex/Mix.Tasks.Hex.Owner.html",
+          "title": "Hex: mix hex.owner",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://hexdocs.pm/hex/Mix.Tasks.Hex.Retire.html",
+          "title": "Hex: mix hex.retire",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "pub",
+      "kind": "package",
+      "commands": ["dart", "flutter"],
+      "unknown": "pass",
+      "valueOptions": ["-C", "--directory", "-d", "--device-id"],
+      "stop": ["pub uploader"],
+      "stopUnless": [
+        {
+          "words": ["pub publish", "pub lish"],
+          "unless": [
+            {
+              "options": ["-n", "--dry-run"]
+            }
+          ]
+        }
+      ],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "dart pub publish --dry-run を使ってください",
+      "sources": [
+        {
+          "url": "https://dart.dev/tools/pub/cmd/pub-lish",
+          "title": "Dart: dart pub publish",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "cocoapods",
+      "kind": "package",
+      "commands": ["pod"],
+      "unknown": "pass",
+      "stop": [
+        "trunk push",
+        "trunk delete",
+        "trunk deprecate",
+        "trunk add-owner",
+        "trunk remove-owner"
+      ],
+      "stopUnless": [
+        {
+          "words": ["repo push"],
+          "unless": [
+            {
+              "options": ["--local-only"]
+            }
+          ]
+        }
+      ],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "pod lib lint か pod spec lint を使ってください",
+      "sources": [
+        {
+          "url": "https://guides.cocoapods.org/terminal/commands.html",
+          "title": "CocoaPods: Command-line Reference",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "swift",
+      "kind": "package",
+      "commands": ["swift"],
+      "unknown": "pass",
+      "stopUnless": [
+        {
+          "words": ["package-registry publish"],
+          "unless": [
+            {
+              "options": ["--dry-run"],
+              "off": ["false", "none"]
+            }
+          ]
+        }
+      ],
+      "effect": "パッケージをレジストリに公開するか、公開したものを変えます",
+      "instead": "swift build か swift package-registry publish --dry-run を使ってください",
+      "sources": [
+        {
+          "url": "https://raw.githubusercontent.com/swiftlang/swift-package-manager/main/Documentation/PackageRegistry/PackageRegistryUsage.md",
+          "title": "Swift Package Manager: Package Registry Usage",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "vercel",
+      "kind": "hosting",
+      "commands": ["vercel", "vc"],
+      "unknown": "stop",
+      "bare": "stop",
+      "unless": [
+        {
+          "options": ["-h", "--help", "-v", "--version"]
+        }
+      ],
+      "valueOptions": [
+        "--scope",
+        "-S",
+        "--token",
+        "-t",
+        "--cwd",
+        "-A",
+        "--local-config",
+        "-Q",
+        "--global-config",
+        "--team",
+        "-T",
+        "--target",
+        "--project",
+        "-e",
+        "--env",
+        "-b",
+        "--build-env",
+        "-m",
+        "--meta"
+      ],
+      "pass": [
+        "help",
+        "version",
+        "dev",
+        "build",
+        "inspect",
+        "list",
+        "ls",
+        "logs",
+        "login",
+        "logout",
+        "whoami",
+        "link",
+        "pull",
+        "init",
+        "docs",
+        "doctor",
+        "telemetry",
+        "env ls",
+        "env list",
+        "env pull",
+        "domains ls",
+        "domains inspect",
+        "dns ls",
+        "alias ls",
+        "certs ls",
+        "project ls",
+        "project list",
+        "project inspect",
+        "teams ls"
+      ],
+      "effect": "引数なしでも、ホスティングサービスに公開します",
+      "instead": "vercel dev か vercel build を使ってください",
+      "sources": [
+        {
+          "url": "https://vercel.com/docs/cli",
+          "title": "Vercel: Vercel CLI Overview",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://vercel.com/docs/cli/deploy",
+          "title": "Vercel: vercel deploy",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "netlify",
+      "kind": "hosting",
+      "commands": ["netlify", "ntl"],
+      "unknown": "pass",
+      "valueOptions": ["--auth", "--filter", "-s", "--site"],
+      "stop": [
+        "deploy",
+        "api",
+        "init",
+        "claim",
+        "agents:create",
+        "agents:stop",
+        "env:set",
+        "env:unset",
+        "env:import",
+        "env:clone",
+        "sites:create",
+        "sites:delete",
+        "blobs:set",
+        "blobs:delete"
+      ],
+      "effect": "ホスティングサービスで公開しているものを変えます",
+      "instead": "netlify dev か netlify build を使ってください",
+      "sources": [
+        {
+          "url": "https://cli.netlify.com/",
+          "title": "Netlify: Netlify CLI command reference",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "heroku",
+      "kind": "hosting",
+      "commands": ["heroku"],
+      "unknown": "stop",
+      "valueOptions": [
+        "-a",
+        "--app",
+        "-r",
+        "--remote",
+        "-t",
+        "--team",
+        "-s",
+        "--space",
+        "-n",
+        "--num",
+        "-d",
+        "--dyno"
+      ],
+      "pass": [
+        "help",
+        "version",
+        "commands",
+        "autocomplete",
+        "login",
+        "logout",
+        "whoami",
+        "auth:login",
+        "auth:logout",
+        "auth:whoami",
+        "local",
+        "local:*",
+        "logs",
+        "ps$",
+        "apps$",
+        "apps:info",
+        "apps:errors",
+        "config$",
+        "config:get",
+        "releases$",
+        "releases:info",
+        "addons$",
+        "addons:info",
+        "addons:plans",
+        "addons:services",
+        "addons:docs",
+        "buildpacks$",
+        "buildpacks:info",
+        "buildpacks:search",
+        "buildpacks:versions",
+        "certs$",
+        "certs:info",
+        "domains$",
+        "domains:info",
+        "pipelines$",
+        "pipelines:info",
+        "pipelines:diff",
+        "container:login",
+        "container:logout",
+        "container:pull",
+        "container:run",
+        "git:remote"
+      ],
+      "effect": "ホスティングサービスで公開しているものを変えます",
+      "instead": "heroku local か、読むだけのもの（heroku logs など）を使ってください",
+      "sources": [
+        {
+          "url": "https://devcenter.heroku.com/articles/heroku-cli-commands",
+          "title": "Heroku: Heroku CLI Commands",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "flyctl",
+      "kind": "hosting",
+      "commands": ["fly", "flyctl"],
+      "unknown": "stop",
+      "valueOptions": ["-t", "--access-token", "-a", "--app", "-c", "--config", "-o", "--org"],
+      "pass": [
+        "help",
+        "version",
+        "status",
+        "logs",
+        "docs",
+        "doctor",
+        "completion",
+        "platform",
+        "ping",
+        "dig",
+        "releases",
+        "settings",
+        "auth login",
+        "auth logout",
+        "auth whoami",
+        "auth docs",
+        "apps list",
+        "config validate",
+        "config show",
+        "config save",
+        "image show",
+        "machine list",
+        "machine status",
+        "machines list",
+        "machines status",
+        "volumes list",
+        "volumes show",
+        "ips list",
+        "secrets list",
+        "certs list",
+        "certs show",
+        "certs check",
+        "orgs list",
+        "orgs show",
+        "scale show",
+        "tokens list",
+        "services list",
+        "checks list"
+      ],
+      "effect": "ホスティングサービスで公開しているものを変えます",
+      "instead": "イメージのビルドは手元の docker build で確かめ、読むだけのもの（fly status など）を使ってください",
+      "sources": [
+        {
+          "url": "https://fly.io/docs/flyctl/",
+          "title": "Fly.io: The Fly CLI",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "railway",
+      "kind": "hosting",
+      "commands": ["railway"],
+      "unknown": "stop",
+      "valueOptions": ["-s", "--service", "-e", "--environment", "-p", "--project"],
+      "pass": [
+        "help",
+        "version",
+        "status",
+        "logs",
+        "list",
+        "whoami",
+        "login",
+        "logout",
+        "link",
+        "unlink",
+        "open",
+        "docs",
+        "completion",
+        "metrics",
+        "usage",
+        "upgrade",
+        "deployment list",
+        "variable list"
+      ],
+      "effect": "ホスティングサービスで公開しているものを変えます",
+      "instead": "読むだけのもの（railway status・railway logs など）を使ってください",
+      "sources": [
+        {
+          "url": "https://docs.railway.com/cli",
+          "title": "Railway: CLI",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "doctl",
+      "kind": "hosting",
+      "commands": ["doctl"],
+      "unknown": "stop",
+      "valueOptions": [
+        "-t",
+        "--access-token",
+        "-u",
+        "--api-url",
+        "-c",
+        "--config",
+        "--context",
+        "-o",
+        "--output",
+        "--http-retry-max",
+        "--http-retry-wait-max",
+        "--http-retry-wait-min"
+      ],
+      "pass": [
+        "help",
+        "version",
+        "completion",
+        "auth",
+        "account",
+        "balance get",
+        "registry login",
+        "registry logout",
+        "* list",
+        "* * list",
+        "* * * list",
+        "* get",
+        "* * get",
+        "* * * get"
+      ],
+      "effect": "ホスティングサービスで公開しているものを変えます",
+      "instead": "読むだけのもの（list・get など）を使ってください",
+      "sources": [
+        {
+          "url": "https://docs.digitalocean.com/reference/doctl/reference/",
+          "title": "DigitalOcean: doctl Command Line Reference",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "supabase",
+      "kind": "hosting",
+      "commands": ["supabase"],
+      "unknown": "pass",
+      "valueOptions": [
+        "--workdir",
+        "--network-id",
+        "--profile",
+        "--dns-resolver",
+        "-o",
+        "--output"
+      ],
+      "stop": [
+        "bootstrap",
+        "functions deploy",
+        "functions delete",
+        "secrets set",
+        "secrets unset",
+        "config push",
+        "branches create",
+        "branches delete",
+        "branches update",
+        "branches pause",
+        "branches unpause",
+        "projects create",
+        "projects delete",
+        "domains create",
+        "domains activate",
+        "domains delete",
+        "domains reverify",
+        "vanity-subdomains activate",
+        "vanity-subdomains delete",
+        "network-bans remove",
+        "network-restrictions update",
+        "ssl-enforcement update",
+        "postgres-config update",
+        "postgres-config delete",
+        "encryption update",
+        "backups restore",
+        "sso add",
+        "sso update",
+        "sso remove"
+      ],
+      "stopUnless": [
+        {
+          "words": ["db push"],
+          "unless": [
+            {
+              "options": ["--dry-run"],
+              "off": ["false", "none"]
+            },
+            {
+              "options": ["--local"]
+            }
+          ]
+        },
+        {
+          "words": ["migration repair", "storage cp", "storage mv", "storage rm"],
+          "unless": [
+            {
+              "options": ["--local"]
+            }
+          ]
+        }
+      ],
+      "stopWhen": [
+        {
+          "words": [
+            "db reset",
+            "db query",
+            "migration up",
+            "migration down",
+            "migration squash",
+            "seed buckets"
+          ],
+          "when": [
+            {
+              "options": ["--linked", "--db-url", "--project-ref"]
+            }
+          ]
+        }
+      ],
+      "effect": "ホスティングサービスで公開しているものを変えます",
+      "instead": "手元のもの（supabase start・supabase db reset など、--linked と --db-url を付けない形）を使ってください",
+      "sources": [
+        {
+          "url": "https://supabase.com/docs/reference/cli/introduction",
+          "title": "Supabase: CLI Reference",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "gh-pages",
+      "kind": "hosting",
+      "commands": ["gh-pages"],
+      "unknown": "stop",
+      "bare": "stop",
+      "unless": [
+        {
+          "options": ["-h", "--help", "-v", "--version"]
+        },
+        {
+          "options": ["-n", "--no-push"]
+        }
+      ],
+      "effect": "サイトを公開するブランチを push します",
+      "instead": "--no-push を付けるか、ビルドまでにしてください",
+      "sources": [
+        {
+          "url": "https://raw.githubusercontent.com/tschaub/gh-pages/main/readme.md",
+          "title": "gh-pages: README",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "ansible",
+      "kind": "config",
+      "commands": ["ansible-playbook", "ansible", "ansible-pull", "ansible-console"],
+      "unknown": "stop",
+      "bare": "stop",
+      "unless": [
+        {
+          "options": [
+            "--syntax-check",
+            "--list-hosts",
+            "--list-tasks",
+            "--list-tags",
+            "--version",
+            "-h",
+            "--help"
+          ]
+        }
+      ],
+      "valueOptions": [
+        "-i",
+        "--inventory",
+        "-l",
+        "--limit",
+        "-e",
+        "--extra-vars",
+        "-u",
+        "--user",
+        "-c",
+        "--connection",
+        "-f",
+        "--forks",
+        "-t",
+        "--tags",
+        "-m",
+        "--module-name",
+        "-a",
+        "--args",
+        "-M",
+        "--module-path",
+        "-T",
+        "--timeout",
+        "-B",
+        "--background",
+        "-P",
+        "--poll"
+      ],
+      "effect": "構成管理の対象の機械や資源を変えます（--check でも、check_mode: false のタスクは動きます）",
+      "instead": "ansible-playbook --syntax-check・--list-tasks か ansible-lint を使ってください",
+      "sources": [
+        {
+          "url": "https://docs.ansible.com/ansible/latest/cli/ansible-playbook.html",
+          "title": "Ansible: ansible-playbook",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.ansible.com/ansible/latest/cli/ansible.html",
+          "title": "Ansible: ansible",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.ansible.com/ansible/latest/playbook_guide/playbooks_checkmode.html",
+          "title": "Ansible: Validating tasks: check mode and diff mode（check_mode: false）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "ansible-galaxy",
+      "kind": "config",
+      "commands": ["ansible-galaxy"],
+      "unknown": "pass",
+      "valueOptions": ["-s", "--server", "--token", "--api-key"],
+      "stop": [
+        "collection publish",
+        "role import",
+        "role delete",
+        "role setup",
+        "import",
+        "delete",
+        "setup"
+      ],
+      "effect": "コレクションかロールを Ansible Galaxy に公開します",
+      "instead": "ansible-galaxy collection build を使ってください",
+      "sources": [
+        {
+          "url": "https://docs.ansible.com/ansible/latest/cli/ansible-galaxy.html",
+          "title": "Ansible: ansible-galaxy",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "terragrunt",
+      "kind": "config",
+      "commands": ["terragrunt"],
+      "unknown": "pass",
+      "stop": [
+        "run-all apply",
+        "run-all destroy",
+        "run-all import",
+        "run-all taint",
+        "run-all untaint",
+        "run-all force-unlock",
+        "run-all refresh",
+        "run-all state rm",
+        "run-all state mv",
+        "run-all state push",
+        "run apply",
+        "run destroy",
+        "run import",
+        "run taint",
+        "run untaint",
+        "run force-unlock",
+        "run refresh",
+        "run state rm",
+        "run state mv",
+        "run state push",
+        "stack run apply",
+        "stack run destroy",
+        "stack run import",
+        "stack run taint",
+        "stack run untaint",
+        "stack run force-unlock",
+        "stack run refresh",
+        "stack run state rm",
+        "stack run state mv",
+        "stack run state push",
+        "exec * apply",
+        "exec * destroy",
+        "exec * import",
+        "exec * taint",
+        "exec * untaint",
+        "exec * force-unlock",
+        "exec * refresh",
+        "exec * state rm",
+        "exec * state mv",
+        "exec * state push",
+        "apply-all",
+        "destroy-all"
+      ],
+      "effect": "構成管理の対象の機械や資源を変えます",
+      "instead": "terragrunt plan・validate までにしてください",
+      "sources": [
+        {
+          "url": "https://terragrunt.gruntwork.io/docs/reference/cli/commands/run/",
+          "title": "Terragrunt: run",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "puppet",
+      "kind": "config",
+      "commands": ["puppet"],
+      "unknown": "pass",
+      "stop": [
+        "agent",
+        "apply",
+        "device",
+        "resource",
+        "node clean",
+        "node deactivate",
+        "node purge"
+      ],
+      "effect": "構成管理の対象の機械や資源を変えます",
+      "instead": "puppet parser validate を使ってください",
+      "sources": [
+        {
+          "url": "https://raw.githubusercontent.com/puppetlabs/puppet/main/man/man8/puppet-agent.8",
+          "title": "Puppet: puppet agent",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/puppetlabs/puppet/main/man/man8/puppet-apply.8",
+          "title": "Puppet: puppet apply",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/puppetlabs/puppet/main/man/man8/puppet-device.8",
+          "title": "Puppet: puppet device",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/puppetlabs/puppet/main/man/man8/puppet-resource.8",
+          "title": "Puppet: puppet resource",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/puppetlabs/puppet/main/man/man8/puppet-node.8",
+          "title": "Puppet: puppet node",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "chef-client",
+      "kind": "config",
+      "commands": ["chef-client", "chef-solo", "cinc-client", "cinc-solo"],
+      "unknown": "stop",
+      "bare": "stop",
+      "unless": [
+        {
+          "options": ["-h", "--help", "-v", "--version"]
+        }
+      ],
+      "effect": "構成管理の対象の機械や資源を変えます",
+      "instead": "cookstyle か chef exec rspec を使ってください",
+      "sources": [
+        {
+          "url": "https://docs.chef.io/client/latest/reference/ctl_chef_client/",
+          "title": "Chef: chef-client",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "chef",
+      "kind": "config",
+      "commands": ["chef"],
+      "unknown": "pass",
+      "stop": [
+        "push",
+        "push-archive",
+        "delete-policy",
+        "delete-policy-group",
+        "clean-policy-cookbooks",
+        "clean-policy-revisions",
+        "undelete"
+      ],
+      "effect": "構成管理の対象の機械や資源を変えます",
+      "instead": "cookstyle か chef exec rspec を使ってください",
+      "sources": [
+        {
+          "url": "https://docs.chef.io/workstation/latest/tools/ctl_chef/",
+          "title": "Chef: chef（Policyfile のコマンド）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "knife",
+      "kind": "config",
+      "commands": ["knife"],
+      "unknown": "stop",
+      "valueOptions": [
+        "-c",
+        "--config",
+        "-E",
+        "--environment",
+        "-k",
+        "--key",
+        "-s",
+        "--server-url",
+        "-u",
+        "--user",
+        "-F",
+        "--format",
+        "-z"
+      ],
+      "pass": [
+        "help",
+        "status",
+        "search",
+        "list",
+        "show",
+        "diff",
+        "deps",
+        "* list",
+        "* show",
+        "* * list",
+        "* * show"
+      ],
+      "effect": "構成管理の対象の機械や資源を変えます",
+      "instead": "読むだけのもの（knife node list・show など）を使ってください",
+      "sources": [
+        {
+          "url": "https://docs.chef.io/workstation/latest/tools/knife/",
+          "title": "Chef: About knife",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "salt",
+      "kind": "config",
+      "commands": ["salt", "salt-call", "salt-ssh", "salt-run", "salt-cloud", "salt-cp"],
+      "unknown": "stop",
+      "bare": "stop",
+      "unless": [
+        {
+          "options": ["-h", "--help", "--version"]
+        }
+      ],
+      "effect": "構成管理の対象の機械や資源を変えます",
+      "instead": "salt-lint などの、対象につながない確かめを使ってください",
+      "sources": [
+        {
+          "url": "https://docs.saltproject.io/en/latest/ref/cli/index.html",
+          "title": "Salt: Command Line Reference",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.saltproject.io/en/latest/ref/cli/salt.html",
+          "title": "Salt: salt",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "salt-key",
+      "kind": "config",
+      "commands": ["salt-key"],
+      "unknown": "stop",
+      "stopWhen": [
+        {
+          "words": ["*"],
+          "when": [
+            {
+              "options": [
+                "-a",
+                "--accept",
+                "-A",
+                "--accept-all",
+                "-r",
+                "--reject",
+                "-R",
+                "--reject-all",
+                "-d",
+                "--delete",
+                "-D",
+                "--delete-all"
+              ]
+            }
+          ]
+        }
+      ],
+      "unless": [
+        {
+          "options": [
+            "-h",
+            "--help",
+            "--version",
+            "-l",
+            "--list",
+            "-L",
+            "--list-all",
+            "-p",
+            "--print",
+            "-P",
+            "--print-all",
+            "-f",
+            "--finger",
+            "-F",
+            "--finger-all"
+          ]
+        }
+      ],
+      "effect": "構成管理の対象の機械や資源を変えます",
+      "instead": "salt-key -L を使ってください",
+      "sources": [
+        {
+          "url": "https://docs.saltproject.io/en/latest/ref/cli/salt-key.html",
+          "title": "Salt: salt-key",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "cdktf",
+      "kind": "config",
+      "commands": ["cdktf"],
+      "unknown": "pass",
+      "valueOptions": ["-a", "--app", "-o", "--output"],
+      "stop": ["deploy", "apply", "destroy", "watch"],
+      "effect": "構成管理の対象の機械や資源を変えます",
+      "instead": "cdktf synth・cdktf diff までにしてください",
+      "sources": [
+        {
+          "url": "https://developer.hashicorp.com/terraform/cdktf/cli-reference/commands",
+          "title": "HashiCorp: CDKTF CLI commands",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    }
+  ]
+}

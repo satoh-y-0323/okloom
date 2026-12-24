@@ -170,7 +170,7 @@ export async function runBaseCheck(options: {
         commands: [],
         skippedBy: null,
         // 検証ゲートの production_command と同じ文（gate.ts）
-        reason: `設定の check のコマンドに、本番に触れるコマンドがあるので動かしません。手元のエミュレーターで動くコマンドにしてください: ${production.join("、")}`,
+        reason: `設定の check のコマンドに、本番に触れるコマンドがあるので動かしません。手元で閉じたコマンド（手元のエミュレーター・ビルド・--dry-run など）にしてください: ${production.join("、")}`,
       },
       stop: true,
     };

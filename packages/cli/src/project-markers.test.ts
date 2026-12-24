@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  DEPENDENCY_TOOLS,
   groupMarkerLanguageOf,
   hasUnknownLanguage,
   MARKER_LANGUAGES,
@@ -25,14 +26,21 @@ test("印のデータは、どの言語にも https の出典と取得日があ�
   assert.equal(new Set(ids).size, ids.length);
   const names = MARKER_LANGUAGES.flatMap((l) => [...l.markers, ...l.groupMarkers]);
   assert.equal(new Set(names).size, names.length);
-  for (const language of MARKER_LANGUAGES) {
-    assert.ok(language.markers.length + language.groupMarkers.length > 0, language.id);
+  const files = [...MARKER_LANGUAGES, ...DEPENDENCY_TOOLS].flatMap((l) => l.dependencyFiles);
+  assert.equal(new Set(files).size, files.length);
+  for (const language of [...MARKER_LANGUAGES, ...DEPENDENCY_TOOLS]) {
+    assert.ok(language.dependencyFiles.length > 0, language.id);
     assert.ok(language.sources.length > 0, language.id);
     for (const source of language.sources) {
       assert.match(source.url, /^https:\/\//);
       assert.match(source.retrievedAt, /^\d{4}-\d{2}-\d{2}$/);
     }
   }
+});
+
+test("どの言語にも、プロジェクトの印かまとめの印がある", () => {
+  for (const language of MARKER_LANGUAGES)
+    assert.ok(language.markers.length + language.groupMarkers.length > 0, language.id);
 });
 
 test("印の名前は、ワイルドカードも含めてファイルの名前の全体に当てる", () => {

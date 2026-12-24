@@ -247,6 +247,31 @@ test("本番に触れる script（呼ぶ script が触れるものも）は候�
   assert.deepEqual(classify("npx wrangler deploy", "deploy"), []);
 });
 
+test("配置と公開の道具を呼ぶターゲットは、当たったコマンドと代わりの案を理由に書いて候補から外す（#418）", () => {
+  const view = viewOf({
+    Makefile: [
+      "test:",
+      "\thelm template app chart",
+      "check: push",
+      "\tkubectl get pods",
+      "push:",
+      "\tdocker push example.invalid/app:1",
+      "e2e:",
+      "\tkubectl apply -f k8s/",
+    ].join("\n"),
+  });
+  const result = discoverProject(view, project(".", [stack("node", "npm")]), []);
+  assert.deepEqual(
+    result.candidates.map((c) => c.command),
+    ["npm install", "make test"],
+  );
+  const reasons = new Map(result.excluded.map((e) => [e.command, e.reason]));
+  assert.match(reasons.get("make e2e") ?? "", /本番に触れる.*kubectl apply: .*使い方ガイド/);
+  assert.match(reasons.get("make check") ?? "", /docker push: /);
+  assert.deepEqual(classify("npm publish", "test"), []);
+  assert.deepEqual(classify("npm publish --dry-run && node --test", "test"), ["test"]);
+});
+
 test("性能のテストは、E2E の置き場所にあっても setup・check・e2e の候補にしない（#306）", () => {
   assert.deepEqual(classify("node e2e/notes.perf.ts", "perf"), []);
   assert.deepEqual(classify("node e2e/notes.perf.ts"), []);
