@@ -422,7 +422,7 @@
         "pattern": "sysconf\\(['\"]SC_SEM_NSEMS_MAX['\"]\\)[^\\n]*\\n(?:[ \\t|]*[~^]+[ \\t]*\\n)?[ \\t|]*(?:E[ \\t]+)?PermissionError: \\[Errno 1\\]|concurrent/futures/process\\.py:\\d+: PermissionError: \\[Errno 1\\]",
         "platform": "darwin",
         "effect": "unsupported",
-        "message": "コードのせいではなく、macOS のサンドボックスの中では Python の ProcessPoolExecutor（concurrent.futures）を作れないためです（作るときに読む OS の値 SC_SEM_NSEMS_MAX を sandbox-runtime が許しておらず、許す設定もありません）。人が設定の sandbox.outside に、落ちた段（setup・check なら `setup`・`check`、E2E なら `e2e`、ミューテーションの道具なら `mutation`）を足すとサンドボックスの外で動きます。その実行は、守りが外れたまま自動マージしないよう人に回ります。無人で回すなら、サンドボックスの中でも動く Linux（WSL2 を含む）で動かしてください。プロジェクトのコードを変えてよければ、ThreadPoolExecutor と multiprocessing.Pool は macOS のサンドボックスの中でも動きます",
+        "message": "コードのせいではなく、macOS のサンドボックスの中では Python の ProcessPoolExecutor（concurrent.futures）を作れないためです（作るときに読む OS の値 SC_SEM_NSEMS_MAX を sandbox-runtime が許しておらず、許す設定もありません）。人が設定の sandbox.outside に、落ちた段（setup・check なら `setup`・`check`、E2E なら `e2e`、ミューテーションの道具なら `mutation`）を足すとサンドボックスの外で動きます。その実行は、守りが外れたまま自動マージしないよう人に回ります。無人で回すなら、Linux（WSL2 を含む）で動かしてください。Linux のサンドボックスの中では、プロセスの始め方が fork か spawn なら動きます（Python 3.14 からの Linux の既定の forkserver は動きません）。プロジェクトのコードを変えてよければ、ThreadPoolExecutor と multiprocessing.Pool は macOS のサンドボックスの中でも動きます",
         "workerNote": "あなたのコマンドは macOS のサンドボックスの中で動き、Python の ProcessPoolExecutor（concurrent.futures）は作れません。`os.sysconf(\"SC_SEM_NSEMS_MAX\")` の `PermissionError: [Errno 1]` で落ちたら、コードのせいではありません。この失敗を避けるためだけに、いまあるコード・テスト・設定を変えず、確かめられなかったことを summary に書いて先に進んでください",
         "srtVersion": "0.0.83",
         "sources": [
