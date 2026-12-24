@@ -17,7 +17,8 @@
  *
  * 実行記録は git の共通ディレクトリの下の `okloom/scaffold/<実行 ID>/` に置き、`okloom metrics` などには数えない。
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -31,6 +32,7 @@ import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
 import { commandsCommand } from "./init-commands.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { openForge } from "./open-forge.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { renderConfig } from "./project-layer.ts";
 import {
   DEFAULT_RUNS,
@@ -494,7 +496,7 @@ export async function scaffoldCommand(options: ScaffoldOptions, output: Output):
   const runId = newRunId(now);
   const branch = `okloom/scaffold-${runId}`;
   const worktree = join(repoStateDir(env, info.top), "worktrees", runId);
-  mkdirSync(dirname(worktree), { recursive: true });
+  mkdirPrivate(dirname(worktree));
   const added = git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], info.top);
   if (!added.ok) {
     output.stderr(`okloom init: worktree を作れません: ${added.err}\n`);
@@ -582,7 +584,7 @@ async function build(input: {
   const projectDir = target.project.path;
   const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
   const runDir = join(scaffoldRunsDirOf(top), runId);
-  mkdirSync(runDir, { recursive: true });
+  mkdirPrivate(runDir);
   const config = scaffoldConfigOf();
   const sections = scaffoldSections(target, adr);
   const strategy = chooseStrategy({
@@ -771,6 +773,7 @@ async function build(input: {
       config,
       projectDir,
       baseCommit: base.commit,
+      baseIn: "origin",
       branch,
       worktree,
       runDir,

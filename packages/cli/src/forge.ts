@@ -335,6 +335,49 @@ export type ForgeVulnerabilityAlerts = {
   ): { readonly number: number; readonly state: string; readonly body: string }[];
 };
 
+declare const passed: unique symbol;
+/**
+ * 置き場所に書いてよい文。`outgoing.ts` で、秘密と手元のパスを伏せ、メンションなどを文字に直したもの。置き場所の実装は
+ * この型の文だけを受け取るので、通していない文を書くと型の検査で落ちる（docs/decisions.md「#440」）
+ */
+export type OutgoingText = string & { readonly [passed]: true };
+
+export type NewIssue<Text extends string = string> = {
+  readonly title: Text;
+  readonly body: Text;
+  readonly labels?: readonly string[];
+};
+
+export type NewPullRequest<Text extends string = string> = {
+  readonly base: string;
+  readonly head: string;
+  readonly title: Text;
+  readonly body: Text;
+  readonly labels?: readonly string[];
+  /** この PR のマージで閉じる Issue。本文の `Closes #<番号>` の行は、この番号のものだけが効く */
+  readonly closes?: number | undefined;
+};
+
+export type MergeRequest<Text extends string = string> = {
+  readonly headCommit: string;
+  readonly body: Text;
+};
+
+/**
+ * 置き場所の実装（github.ts・gitlab.ts・local-forge.ts）の形。文を書く操作は OutgoingText だけを受け取る。呼ぶ側が使うのは
+ * `open-forge.ts` が返す Forge で、`outgoing.ts` の `passOutgoing` がこの形から作る
+ */
+export type RawForge = Omit<
+  Forge,
+  "comment" | "createIssue" | "createPullRequest" | "commentPullRequest" | "mergePullRequest"
+> & {
+  readonly comment: (issue: number, body: OutgoingText) => void;
+  readonly createIssue: (issue: NewIssue<OutgoingText>) => string;
+  readonly createPullRequest: (pr: NewPullRequest<OutgoingText>) => string;
+  readonly commentPullRequest: (pr: string, body: OutgoingText) => void;
+  readonly mergePullRequest: (pr: string, merge: MergeRequest<OutgoingText>) => void;
+};
+
 /** Issue と PR の置き場所の口。失敗はどれも ForgeError を投げる */
 export type Forge = {
   /** 置き場所の種類（監査ログの書き手の種類に使う。なければ GitHub として扱う） */
@@ -385,27 +428,17 @@ export type Forge = {
     issue: number,
     change: { readonly add?: readonly string[]; readonly remove?: readonly string[] },
   ): void;
-  comment(issue: number, body: string): void;
+  readonly comment: (issue: number, body: string) => void;
   /** Issue を「完了」として閉じる */
   closeIssue(issue: number): void;
   /** Issue を作り、URL を返す。ラベルは先に作っておく */
-  createIssue(issue: {
-    readonly title: string;
-    readonly body: string;
-    readonly labels?: readonly string[];
-  }): string;
+  readonly createIssue: (issue: NewIssue) => string;
 
   // ---- PR ----
   /** 開いている PR の head のブランチ名 */
   listOpenPullRequestHeads(): string[];
   /** PR を作り、URL を返す。ブランチ（head）は先に push しておく。ラベルは先に作っておく */
-  createPullRequest(pr: {
-    readonly base: string;
-    readonly head: string;
-    readonly title: string;
-    readonly body: string;
-    readonly labels?: readonly string[];
-  }): string;
+  readonly createPullRequest: (pr: NewPullRequest) => string;
   /** PR のいまの状態（自動マージの前に読み直す） */
   viewPullRequest(pr: string): PullRequestView;
   /** PR を作った時刻とマージ・閉じた時刻 */
@@ -417,12 +450,12 @@ export type Forge = {
    */
   pullRequestActivities(prUrls: readonly string[]): Map<string, PullRequestActivity[] | ForgeError>;
   addPullRequestLabels(pr: string, labels: readonly string[]): void;
-  commentPullRequest(pr: string, body: string): void;
+  readonly commentPullRequest: (pr: string, body: string) => void;
   /**
    * PR を squash でマージする。PR の head が headCommit でなければ置き場所が断る（判定していないコミットを
    * マージしない）
    */
-  mergePullRequest(pr: string, merge: { readonly headCommit: string; readonly body: string }): void;
+  readonly mergePullRequest: (pr: string, merge: MergeRequest) => void;
 
   // ---- 任意の機能 ----
   /**

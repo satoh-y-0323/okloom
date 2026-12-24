@@ -31,7 +31,7 @@ import { type CommandExit, executeCommand } from "./gate.ts";
 import { HAR_EXTENSION, type HttpSummary, summarizeHar } from "./http-evidence.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { deniedCommandsIn } from "./production-commands.ts";
-import { createRedactor } from "./trace.ts";
+import { createRedactor } from "./redact.ts";
 
 /** 段の結末 */
 export const STAGING_OUTCOMES = [

@@ -16,7 +16,8 @@
  * - `--fix` は非公開フォークの中で作業役に直させる（security-fix.ts。M6 #218）。`--preserve` は情報源から証拠を
  *   手元に写し、`--verify-evidence` は写しが変わっていないかを確かめる（evidence.ts。M6 #219）
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+
+import { writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { runClaude } from "./claude.ts";
@@ -26,6 +27,7 @@ import { evaluatorEnv } from "./evaluator.ts";
 import { securityPreserveCommand, securityVerifyEvidenceCommand } from "./evidence.ts";
 import { GitHub, GitHubError } from "./github.ts";
 import { withoutCredentials } from "./investigation.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { inspectRepository } from "./readiness.ts";
 import { newRunId } from "./run.ts";
 import { securityFixCommand } from "./security-fix.ts";
@@ -548,7 +550,7 @@ export async function securityCommand(options: SecurityOptions, output: Output):
   }
   const runId = newRunId();
   const outDir = join(baseDir, runId);
-  mkdirSync(outDir, { recursive: true });
+  mkdirPrivate(outDir);
   writeFileSync(join(outDir, ADVISORY_FILE), `${JSON.stringify(advisory, null, 2)}\n`);
   const projectAbs = resolve(info.top, info.rootInRepo);
   const run = await runClaude({

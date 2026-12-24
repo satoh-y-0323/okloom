@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { GitHub, GitHubError, isNotLaunchable, isReadOnlyGhCall } from "./github.ts";
+import { passedText } from "./testing/passed-text.ts";
 
 function errorWith(code: string): Error {
   return Object.assign(new Error(`spawnSync gh ${code}`), { code });
@@ -55,7 +56,7 @@ test("readOnly の GitHub は、書き換えうる gh を起動せずに止め�
     env: { ...process.env, OKLOOM_GH: "this-command-does-not-exist-okloom" },
   });
   assert.throws(
-    () => github.comment(1, "secret"),
+    () => github.comment(1, passedText("secret")),
     (error: unknown) => error instanceof GitHubError && error.message.includes("書き換えうる gh"),
   );
 });

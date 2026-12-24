@@ -13,8 +13,10 @@
  * 作業役の起動の前に Okloom が worktree で動かす設定の setup のコマンドが落ちた実行（`SETUP_FAILURE_KIND`）も、
  * 作業役を起動せず、試行も使わずに同じく戻し、隔離の回数に数える（docs/decisions.md「M4 #152」）。
  */
+
 import { LABEL_QUARANTINED } from "./forge.ts";
 import type { RunRecord } from "./records.ts";
+import { redactBeforeCut } from "./redact.ts";
 
 /** Issue を人に回さずに戻す、claude の失敗の種類（claude.ts の ClaudeFailureKind） */
 export const ENVIRONMENT_FAILURE_KINDS: readonly string[] = [
@@ -83,7 +85,10 @@ export function formatQuarantineComment(runs: readonly RunRecord[]): string {
   for (const run of runs) {
     const failure = run.environmentFailure;
     if (failure === null) continue;
-    const reason = failure.reason.replaceAll("|", "\\|").replace(/\r?\n/g, " ").slice(0, 300);
+    const reason = redactBeforeCut(failure.reason)
+      .replaceAll("|", "\\|")
+      .replace(/\r?\n/g, " ")
+      .slice(0, 300);
     lines.push(
       `| \`${run.runId}\` | ${run.startedAt} | ${ROLE_LABELS[failure.role]} | \`${failure.kind}\` | ${reason} |`,
     );

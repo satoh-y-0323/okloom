@@ -14,6 +14,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -195,6 +196,11 @@ test("お試しモード：inbox の Issue を取り込み、合格したら手�
   assert.match(report, /^# Issue #1 の報告（Okloom のお試しモード）/);
   assert.match(report, new RegExp(`git merge ${branch}`));
   assert.match(report, /Okloom-Verified-By/, "PR の本文（検証の記録）を書く");
+
+  // 実行記録の置き場所は、動かした利用者だけが読める（Linux と macOS。#440）
+  if (process.platform !== "win32") {
+    assert.equal(statSync(join(repo, ".git", "okloom")).mode & 0o777, 0o700);
+  }
 
   // ブランチが残っている間は取り込み直さない
   const again = local([], "run", "--local");

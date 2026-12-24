@@ -19,7 +19,12 @@ import {
   type TreeEntry,
   treeOfCommit,
 } from "./git.ts";
-import { assertRefsExpected, assertWorktreeUnchanged } from "./worktree-guard.ts";
+import {
+  assertRefsExpected,
+  assertWorktreeUnchanged,
+  mustRunGit,
+  shallowCommits,
+} from "./worktree-guard.ts";
 
 /** 1 回にまとめて読むファイルの数 */
 const BLOBS_AT_ONCE = 500;
@@ -176,6 +181,47 @@ function attributeFiles(
     }
   }
   return found;
+}
+
+/**
+ * head までのコミットのうち、known のどれからも届かないものの ID とメッセージ。古い順。push されるものと同じ中身を見るよう、
+ * コミットごとにハッシュを ID と照らし、親をたどって抜けがないことも確かめる。合わなければ GitObjectError
+ */
+export function commitMessages(
+  worktree: string,
+  head: string,
+  known: readonly string[],
+): { readonly id: string; readonly message: string }[] {
+  const listed = mustRunGit(["rev-list", "--reverse", "--boundary", head, "--not", ...known], {
+    cwd: worktree,
+  })
+    .split(/\r?\n/)
+    .filter((line) => line !== "");
+  const ids = listed.filter((line) => !line.startsWith("-"));
+  const reached = new Set([...ids, ...listed.map((line) => line.replace(/^-/, ""))]);
+  const cut = new Set(shallowCommits(worktree));
+  return readObjects(ids, { cwd: worktree }).map((commit, i) => {
+    const id = ids[i] as string;
+    if (commit?.type !== "commit") throw new GitObjectError(`コミットを読めません: ${id}`);
+    const raw = commit.data;
+    const end = raw.indexOf("\n\n");
+    const header = raw.subarray(0, end === -1 ? raw.length : end).toString("latin1");
+    const parents = [...header.matchAll(/^parent ([0-9a-f]+)$/gm)].map((match) => match[1] ?? "");
+    if (!cut.has(id) && parents.some((parent) => !reached.has(parent))) {
+      throw new GitObjectError(`コミット ${id} の履歴を確かめられません`);
+    }
+    const body = end === -1 ? Buffer.alloc(0) : raw.subarray(end + 2);
+    return { id, message: decoded(body, /^encoding (\S+)$/m.exec(header)?.[1]) };
+  });
+}
+
+/** コミットに書いてある文字コードで読む。知らない名前なら UTF-8 */
+function decoded(data: Buffer, encoding = "utf-8"): string {
+  try {
+    return new TextDecoder(encoding).decode(data);
+  } catch {
+    return data.toString("utf8");
+  }
 }
 
 /** 実行の終わりに push するコミットを、push の直前にもう一度確かめる。中身と、利用者の clone の設定・参照の両方 */

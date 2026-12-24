@@ -16,7 +16,6 @@ import type { SpawnSyncReturns } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   lstatSync,
-  mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -36,6 +35,7 @@ import {
   spawnGitRaw,
   subcommandIndex,
 } from "./git.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { isLink, withRealPath } from "./real-path.ts";
 
 /** worktree の git の設定が、作ったときから変わっている */
@@ -210,6 +210,12 @@ function shallowLines(commonDir: string): string[] {
   } catch {
     return [];
   }
+}
+
+/** 浅い clone の、履歴の切れ目のコミットの ID */
+export function shallowCommits(cwd: string): string[] {
+  const commonDir = commonDirOf(cwd);
+  return commonDir === null ? [] : shallowLines(commonDir);
 }
 
 function digestOf(path: string): string | null {
@@ -436,7 +442,7 @@ function recordChanges(entry: GuardedConfig, changed: readonly string[]): void {
     settings.push({ name: shownSetting(name), key, before });
   }
   const file = join(entry.commonDir, CLONE_CHANGED_FILE);
-  mkdirSync(dirname(file), { recursive: true });
+  mkdirPrivate(dirname(file));
   const record: ChangeRecord = { at: known?.at ?? new Date().toISOString(), salt, settings };
   writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`);
 }

@@ -21,12 +21,12 @@
  * 書くときはロックのファイル（`audit.lock`）で 1 つずつにする。同じ機械の中の複数のランナーで壊れないための
  * もので、ほかの機械から共有のディレクトリに書くことは想定しない（外に出すときは `okloom audit show --json`）。
  */
+
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
   closeSync,
   existsSync,
-  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -48,6 +48,7 @@ import {
 } from "./liveness.ts";
 import { isLocalPullRequestUrl } from "./local-forge.ts";
 import { openForge } from "./open-forge.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { withRealPath } from "./real-path.ts";
 import {
   type AttemptRecord,
@@ -351,7 +352,7 @@ export function appendAuditEvents(
   options: { readonly lockWaitMs?: number } = {},
 ): AuditLine[] {
   if (events.length === 0) return [];
-  mkdirSync(dirname(file), { recursive: true });
+  mkdirPrivate(dirname(file));
   return withLock(
     join(dirname(file), AUDIT_LOCK_FILE),
     () => {

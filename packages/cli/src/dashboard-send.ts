@@ -17,8 +17,9 @@
  * 参照の行と手元の行を実行 ID で合わせ、読んだときの値のままのときだけ置き換える（`--force-with-lease`）。断られたら
  * 読み直す。手元で消えた実行の行も残る。
  */
+
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
@@ -33,6 +34,7 @@ import { ForgeError } from "./forge.ts";
 import { GitHub } from "./github.ts";
 import { GitLab } from "./gitlab.ts";
 import { gitConfig, parseRemoteUrl } from "./open-forge.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { inspectRepository } from "./readiness.ts";
 import { evalsDirOf, readRunRecords, runsDirOf } from "./records.ts";
 import { originRemote } from "./repo-remote.ts";
@@ -128,7 +130,7 @@ export async function withStore<T>(
   options: { readonly env: NodeJS.ProcessEnv; readonly gitTimeoutMs?: number | undefined },
   use: (store: Store) => Promise<T>,
 ): Promise<T> {
-  mkdirSync(dashboardDir, { recursive: true });
+  mkdirPrivate(dashboardDir);
   const dir = mkdtempSync(join(dashboardDir, "send-"));
   try {
     const git = unattendedGit(dir, {

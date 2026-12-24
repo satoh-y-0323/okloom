@@ -9,7 +9,8 @@
  * ログは実行記録の置き場所の `staging-<n>/cleanup-retry-<k>/` に伏せて書く。一時的な worktree は成否にかかわらず消す。
  * PR・Issue・監査ログには触れない。
  */
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Output } from "./cli.ts";
 import { withheldTokensNote } from "./cloud-env.ts";
@@ -17,6 +18,7 @@ import { type OkloomConfig, readConfigAtRef } from "./config.ts";
 import { executeCommand } from "./gate.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { parseRunRecord, RUN_RECORD_FILE, type RunRecord } from "./records.ts";
 import {
   retryStagingCleanup,
@@ -111,7 +113,7 @@ export async function retryRunStagingCleanup(options: {
   const k = (staging.cleanup.retries?.length ?? 0) + 1;
   const dir = `cleanup-retry-${k}`;
   const outDir = join(runDir, staging.dir, dir);
-  mkdirSync(outDir, { recursive: true });
+  mkdirPrivate(outDir);
   const tmp = `${run.worktree}${STAGING_CLEANUP_WORKTREE_SUFFIX}`;
   discardWorktree(repoDir, tmp);
   const added = git(["worktree", "add", "--detach", tmp, staging.headCommit], repoDir);

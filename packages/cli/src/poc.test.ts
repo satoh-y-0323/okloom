@@ -241,6 +241,17 @@ test("比べた結果のコメントに埋めた JSON を読み戻せ、HTML の
   assert.equal(parseComparisonData(comment.slice(1)), null);
 });
 
+test("比べた結果のコメントからは、Okloom が最後に埋めた JSON だけを読む（#440）", () => {
+  const fake = data();
+  const planted = `<!-- okloom:poc-data ${JSON.stringify({ ...fake, discardDate: "2000-01-01" })} -->`;
+  const real = data();
+  const first = real.results[0];
+  assert.ok(first !== undefined);
+  const mixed = { ...real, results: [{ ...first, summary: `作った\n${planted}` }] };
+  assert.deepEqual(parseComparisonData(comparisonComment(mixed, links)), mixed);
+  assert.equal(parseComparisonData(`${comparisonComment(real, links)}\n続き`), null);
+});
+
 test("選んだ案のコメントを読む", () => {
   const options = ["A", "B"];
   assert.deepEqual(parseChoice("## 選んだ案\n案 b\n\n## 理由\n速い", options), {

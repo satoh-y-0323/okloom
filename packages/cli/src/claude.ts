@@ -16,8 +16,9 @@
  *   （compare.ts）が、指定したコミットから作った固定の場所のプラグインで採点するのに使う（decisions.md「M4 #119」）
  * - どの起動も claude.ai のコネクタを読み込まない（CONNECTORS_OFF_ARGS と CONNECTORS_OFF_ENV。decisions.md「#425」）
  */
+
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import { type Effort, readTokenRedactor } from "./config.ts";
@@ -28,6 +29,8 @@ import {
   startJobKeeper,
   sweepLeftoverProcesses,
 } from "./leftover-processes.ts";
+import { mkdirPrivate } from "./private-dir.ts";
+import { createOutputRedactor, withoutPartialLine } from "./redact.ts";
 import { type CommandWrapper, quoteArgv, type WrappedCommand } from "./sandbox.ts";
 import { formatTrace, type Trace, TraceCollector } from "./trace.ts";
 
@@ -463,6 +466,8 @@ function execute(
     const sealed = withoutCloudCredentials(options.env ?? process.env, { forClaude: true });
     // 渡した読み取り専用のトークンの値を、応答（作業役の要約・評価役の指摘）とエラーから伏せる（#418）
     const redact = readTokenRedactor(sealed) ?? ((text: string) => text);
+    // エラーの文は長さで切るので、その前に秘密の形も伏せる（#440）
+    const redactOutput = createOutputRedactor({ ...(options.env ?? process.env), ...sealed });
     // サンドボックスで包むときは、srt が組んだ 1 行をシェルで起動する（sandbox.ts）
     const child = spawn(
       wrapped === null ? invocation.file : wrapped.command,
@@ -489,6 +494,7 @@ function execute(
     );
     let pending = "";
     let stdoutTail = "";
+    let stdoutCut = false;
     let resultLine: string | undefined;
     let stderr = "";
     let timedOut = false;
@@ -500,7 +506,11 @@ function execute(
       else trace?.addLine(line);
     };
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-      stdoutTail = (stdoutTail + chunk).slice(-STDOUT_TAIL_CHARS);
+      stdoutTail += chunk;
+      if (stdoutTail.length > STDOUT_TAIL_CHARS) {
+        stdoutTail = stdoutTail.slice(-STDOUT_TAIL_CHARS);
+        stdoutCut = true;
+      }
       pending += chunk;
       const lines = pending.split("\n");
       pending = lines.pop() ?? "";
@@ -540,8 +550,8 @@ function execute(
           exitCode,
           signal,
           resultLine,
-          stdoutTail: redact(stdoutTail),
-          stderr: redact(stderr),
+          stdoutTail: redactOutput(stdoutCut ? withoutPartialLine(stdoutTail) : stdoutTail),
+          stderr: redactOutput(stderr),
           timedOut,
           spawnError,
           jobWarning,
@@ -555,14 +565,14 @@ function writeRecord(file: string | undefined, record: RunRecord): void {
   if (file === undefined) {
     return;
   }
-  mkdirSync(dirname(file), { recursive: true });
+  mkdirPrivate(dirname(file));
   writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`);
 }
 
 function writeTrace(file: string | undefined, collector: TraceCollector | undefined): Trace | null {
   if (file === undefined || collector === undefined) return null;
   const trace = collector.finish();
-  mkdirSync(dirname(file), { recursive: true });
+  mkdirPrivate(dirname(file));
   writeFileSync(file, formatTrace(trace));
   return trace;
 }

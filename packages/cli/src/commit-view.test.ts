@@ -7,6 +7,7 @@ import { after, test } from "node:test";
 import { deflateSync } from "node:zlib";
 import {
   commitIdOf,
+  commitMessages,
   judgedNameStatus,
   judgedNumstat,
   judgedPatch,
@@ -182,6 +183,32 @@ test("ディレクトリと変わったファイルの中身が、ID と合う�
     const data = type === "blob" ? "3\n" : "";
     writeFileSync(file, deflateSync(`${type} ${data.length}\0${data}`));
     assert.throws(() => verifyCommits(at.repo, at.base, at.head), GitObjectError, name);
+  }
+});
+
+test("コミットのメッセージは、中身を ID と照らし、履歴の抜けがないことも確かめて読む", () => {
+  const { repo, base } = setup({ "a.txt": "1\n" }, { "a.txt": "2\n" });
+  git(repo, "commit", "--quiet", "--allow-empty", "-m", "2 つ目\n\n本文");
+  git(repo, "commit", "--quiet", "--allow-empty", "-m", "3 つ目");
+  const head = commitIdOf(repo, "HEAD");
+  const middle = commitIdOf(repo, "HEAD~1");
+  const messages = commitMessages(repo, head, [base]);
+  assert.equal(messages.length, 3);
+  assert.deepEqual(messages.at(1), { id: middle, message: "2 つ目\n\n本文\n" });
+  assert.deepEqual(commitMessages(repo, head, [head]), []);
+  const file = join(repo, ".git", "objects", middle.slice(0, 2), middle.slice(2));
+  const [body = ""] = [git(repo, "cat-file", "commit", middle)];
+  for (const changed of [
+    body.replace("本文", "別の文"),
+    // 親をなくすと、それより前のコミットが一覧から抜ける
+    body.replace(/^parent .*\n/m, ""),
+    body.replace(/^parent .*$/m, `parent ${base}`),
+  ]) {
+    assert.notEqual(changed, body);
+    const data = Buffer.from(`${changed}\n`);
+    rmSync(file, { force: true });
+    writeFileSync(file, deflateSync(Buffer.concat([Buffer.from(`commit ${data.length}\0`), data])));
+    assert.throws(() => commitMessages(repo, head, [base]));
   }
 });
 

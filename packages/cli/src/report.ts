@@ -34,6 +34,7 @@ import {
   type MergeRoundRecord,
   totalCostUsd,
 } from "./records.ts";
+import { redactBeforeCut } from "./redact.ts";
 import { formatSandboxSection, type SandboxRecord } from "./sandbox.ts";
 import { formatStagingSection, type StagingRecord } from "./staging.ts";
 import { formatTestQualitySection, type TestQualityResult } from "./test-quality.ts";
@@ -53,8 +54,10 @@ export function fence(text: string, info = "text"): string {
   return `${mark}${info}\n${text.replace(/\n$/, "")}\n${mark}`;
 }
 
+/** 長い文を切る。切ると秘密の途中で切れて見分けられなくなるので、先に伏せる */
 export function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max)}\n…（以下省略）` : text;
+  const redacted = redactBeforeCut(text);
+  return redacted.length > max ? `${redacted.slice(0, max)}\n…（以下省略）` : redacted;
 }
 
 export function cell(text: string): string {
@@ -73,6 +76,7 @@ const OUTCOME_LABELS: Readonly<Record<AttemptOutcome, string>> = {
   staging_failed: "不合格（ステージング）",
   test_quality_failed: "不合格（テストの品質）",
   first_e2e_failed: "不合格（最初の E2E の確かめ）",
+  commit_message_failed: "不合格（コミットのメッセージ）",
 };
 
 /**
@@ -320,7 +324,7 @@ export function formatPullRequestBody(input: PullRequestInput): string {
       : formatEvaluationReport(evaluation);
   const fixed = [...head, ...tail].join("\n").length + evaluationText.length + 4;
   const gateText = formatGateReport(gate, Math.max(2_000, PR_BODY_MAX_CHARS - fixed - 200));
-  const body = [...head, gateText, "", evaluationText, ...tail].join("\n");
+  const body = redactBeforeCut([...head, gateText, "", evaluationText, ...tail].join("\n"));
   return body.length > PR_BODY_MAX_CHARS
     ? `${body.slice(0, PR_BODY_MAX_CHARS - 40)}\n\n…（上限を超えたので以下省略）`
     : body;

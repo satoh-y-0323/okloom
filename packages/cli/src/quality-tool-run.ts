@@ -23,6 +23,7 @@ import {
   startJobKeeper,
   sweepLeftoverProcesses,
 } from "./leftover-processes.ts";
+import { createOutputRedactor } from "./redact.ts";
 import { type CommandWrapper, quoteArgv, type SandboxSession } from "./sandbox.ts";
 
 export type ToolRun =
@@ -141,7 +142,9 @@ function spawnTool(
       return;
     }
     const env = projectCommandEnv(withoutCloudCredentials(options.env), argv.join(" "));
+    // 結果として読む標準出力は、渡したトークンの値だけを伏せる（形が崩れないように）。ログと理由の文は、秘密の形も伏せる
     const redact = readTokenRedactor(env) ?? ((text: string) => text);
+    const redactLog = createOutputRedactor({ ...options.env, ...env });
     let stdout = "";
     let stderr = "";
     let timedOut = false;
@@ -188,8 +191,9 @@ function spawnTool(
     child.on("close", (exitCode) => {
       clearTimeout(timer);
       stdout = redact(stdout);
-      stderr = redact(stderr);
-      writeFileSync(options.logPath, `$ ${argv.join(" ")}\n${stdout}\n--- stderr ---\n${stderr}`);
+      stderr = redactLog(stderr);
+      const shown = redactLog(stdout);
+      writeFileSync(options.logPath, `$ ${argv.join(" ")}\n${shown}\n--- stderr ---\n${stderr}`);
       const tailOf = (text: string): string => text.trim().slice(-1000);
       if (spawnError !== null) {
         resolvePromise({
@@ -209,7 +213,7 @@ function spawnTool(
       } else if (exitCode !== 0) {
         resolvePromise({
           kind: "failed",
-          reason: `${argv.join(" ")} が終了コード ${exitCode} で終わりました: ${tailOf(stderr || stdout)}`,
+          reason: `${argv.join(" ")} が終了コード ${exitCode} で終わりました: ${tailOf(stderr || shown)}`,
         });
       } else resolvePromise({ kind: "ok", stdout });
     });

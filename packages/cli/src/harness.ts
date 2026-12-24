@@ -15,6 +15,7 @@
  * - 比べられるのは、観察モードに対応したコミット（このファイルがあるもの）だけ。それより前の採点は、手元の
  *   プラグインを読み、記録するハーネスのコミットも違うので、新旧の物差しをそろえられない
  */
+
 import { randomBytes } from "node:crypto";
 import {
   existsSync,
@@ -29,6 +30,7 @@ import {
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PLUGIN_DIR_ENV } from "./claude.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { runsDirOf } from "./records.ts";
 import { runGit, runGitRaw } from "./worktree-guard.ts";
 
@@ -274,7 +276,7 @@ export function prepareHarness(repo: string, ref: string): PreparedHarness {
     }
     rmSync(dir, { recursive: true, force: true });
   }
-  mkdirSync(root, { recursive: true });
+  mkdirPrivate(root);
   const temp = join(root, `.tmp-${commit}-${randomBytes(4).toString("hex")}`);
   try {
     writeBlobs(repo, blobs, temp);

@@ -10,10 +10,10 @@
  *   いま動いている Node.js で起動する（テスト用の偽の gh）
  * - 本文は標準入力で渡す（コマンドラインの長さの上限とクォートの違いを避ける）
  */
+
 import { spawnSync } from "node:child_process";
 import { type CiDefinitions, GITHUB_ACTIONS, type WorkflowRun } from "./ci-expectation.ts";
 import {
-  type Forge,
   type ForgeCi,
   ForgeError,
   type ForgeVulnerabilityAlerts,
@@ -21,15 +21,21 @@ import {
   type IssueFilter,
   type LabelEvent,
   labelsUnreadNotice,
+  type MergeRequest,
+  type NewIssue,
+  type NewPullRequest,
   OKLOOM_LABELS,
+  type OutgoingText,
   PULL_REQUEST_ACTIVITY_KINDS,
   type PullRequestActivity,
   type PullRequestCheck,
   type PullRequestReviewed,
   type PullRequestTimeline,
   type PullRequestView,
+  type RawForge,
   sameLabelLook,
 } from "./forge.ts";
+import { redactBeforeCut } from "./redact.ts";
 import type { IssueComment, IssueComments, IssueContent, Permission, Writer } from "./trust.ts";
 
 /** gh の失敗。口の失敗（ForgeError）を継ぐので、呼ぶ側は ForgeError で受ける */
@@ -127,7 +133,7 @@ export function isNotLaunchable(error: Error): boolean {
   return code === "ENOENT" || code === "EACCES" || code === "EPERM" || code === "ENOTDIR";
 }
 
-export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
+export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
   readonly kind = "github";
   readonly #options: GitHubOptions;
   /** CI を待つ材料（必須チェックと GitHub Actions のワークフローの実行）は、いつも持つ */
@@ -596,7 +602,7 @@ export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
         : null;
     // 答えがなければ（認証・通信・問い合わせの誤り）、組の PR をすべて読めなかったことにする
     if (data === null) {
-      const reason = (result.stderr.trim() || result.stdout.trim()).slice(0, 500);
+      const reason = redactBeforeCut(result.stderr.trim() || result.stdout.trim()).slice(0, 500);
       const error = new GitHubError(
         `PR の操作の問い合わせ（gh api graphql、${refs.length} 件）が失敗しました（終了コード ${result.status}）: ${reason}`,
       );
@@ -763,7 +769,7 @@ export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
     this.#gh(args);
   }
 
-  comment(issue: number, body: string): void {
+  comment(issue: number, body: OutgoingText): void {
     this.#gh(["issue", "comment", String(issue), "--body-file", "-"], body);
   }
 
@@ -966,7 +972,7 @@ export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
     this.#gh(["pr", "edit", pr, "--add-label", labels.join(",")]);
   }
 
-  commentPullRequest(pr: string, body: string): void {
+  commentPullRequest(pr: string, body: OutgoingText): void {
     this.#gh(["pr", "comment", pr, "--body-file", "-"], body);
   }
 
@@ -974,10 +980,7 @@ export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
    * PR を squash でマージする。PR の head が headCommit でなければ GitHub が断る（判定していない
    * コミットをマージしない）。`--delete-branch` は手元のブランチまで切り替えるので使わない
    */
-  mergePullRequest(
-    pr: string,
-    merge: { readonly headCommit: string; readonly body: string },
-  ): void {
+  mergePullRequest(pr: string, merge: MergeRequest<OutgoingText>): void {
     this.#gh(
       ["pr", "merge", pr, "--squash", "--match-head-commit", merge.headCommit, "--body-file", "-"],
       merge.body,
@@ -985,11 +988,7 @@ export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
   }
 
   /** Issue を作り、URL を返す。ラベルは先に作っておく */
-  createIssue(issue: {
-    readonly title: string;
-    readonly body: string;
-    readonly labels?: readonly string[];
-  }): string {
+  createIssue(issue: NewIssue<OutgoingText>): string {
     const labelArgs = (issue.labels ?? []).flatMap((label) => ["--label", label]);
     const stdout = this.#gh(
       ["issue", "create", "--title", issue.title, ...labelArgs, "--body-file", "-"],
@@ -1015,13 +1014,7 @@ export class GitHub implements Forge, ForgeCi, ForgeVulnerabilityAlerts {
   }
 
   /** PR を作り、URL を返す。ブランチ（head）は先に push しておく。ラベルは先に作っておく */
-  createPullRequest(pr: {
-    readonly base: string;
-    readonly head: string;
-    readonly title: string;
-    readonly body: string;
-    readonly labels?: readonly string[];
-  }): string {
+  createPullRequest(pr: NewPullRequest<OutgoingText>): string {
     const labelArgs = (pr.labels ?? []).flatMap((label) => ["--label", label]);
     const stdout = this.#gh(
       [

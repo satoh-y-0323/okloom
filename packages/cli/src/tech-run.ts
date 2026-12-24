@@ -17,7 +17,8 @@
  * 状態は Issue・コメント・ラベルに置き、claude の記録だけを `<git の共通ディレクトリ>/okloom/tech/<番号>/<実行 ID>/`
  * に置く。
  */
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+
+import { existsSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { type ClaudeRun, runClaude } from "./claude.ts";
@@ -58,6 +59,7 @@ import {
   parsePocIssue,
 } from "./poc.ts";
 import { readPocConfig } from "./poc-run.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { runsDirOf } from "./records.ts";
 import { LockError } from "./remote-lock.ts";
 import { originRemote } from "./repo-remote.ts";
@@ -441,7 +443,7 @@ async function propose(shared: Shared, issue: Issue, fields: TechFields): Promis
   const packs = loadPacks();
   const runId = newRunId(shared.now);
   const dir = join(techRunsDirOf(shared.repoRoot, issue.number), runId);
-  mkdirSync(dir, { recursive: true });
+  mkdirPrivate(dir);
   output.stdout(
     `Issue #${issue.number} の技術の候補を claude に出させています（Web の読み取りだけ。組織の推奨スタック ${orgStacks.length} 件・同梱のスタックパック ${packs.length} 件）…\n`,
   );
@@ -653,7 +655,7 @@ function createStackPullRequest(
   const runId = newRunId();
   const branch = techBranchOf(issue.number, runId);
   const worktree = join(repoStateDir(env, repoRoot), "worktrees", runId);
-  mkdirSync(dirname(worktree), { recursive: true });
+  mkdirPrivate(dirname(worktree));
   git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
   try {
     const stackPath = projectDir === "." ? STACK_FILE : `${projectDir}/${STACK_FILE}`;
@@ -685,6 +687,7 @@ function createStackPullRequest(
       base: shared.baseBranch,
       head: branch,
       title: `技術選定: ${issue.title}`,
+      closes: issue.number,
       body: techPullRequestBody({
         techIssue: issue,
         pocIssue,

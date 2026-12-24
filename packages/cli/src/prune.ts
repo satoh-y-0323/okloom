@@ -15,8 +15,9 @@
  *   リポジトリのときだけ）は、外したハーネスのコミットを作って取り出し（harness.ts）、そのハーネスで採点する
  * - 記録は `<git の共通ディレクトリ>/okloom/prunes/<ID>/`（prune.json と prune.md、外す候補のファイル、回ごとの採点の結果）
  */
+
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -40,6 +41,7 @@ import { evalSetProblems, readEvalSet } from "./eval-set.ts";
 import { ForgeError, LABEL_NEEDS_REVIEW } from "./forge.ts";
 import { HARNESS_REQUIRED_FILE, type PreparedHarness, prepareHarness } from "./harness.ts";
 import { openForge } from "./open-forge.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import {
   applyRemovals,
   describeCandidate,
@@ -839,7 +841,7 @@ async function execute(input: {
   const { top, projectDir, baseCommit, settings, output, env } = input;
   const pruneId = newRunId(input.options.now());
   const pruneDir = join(prunesDirOf(top), pruneId);
-  mkdirSync(pruneDir, { recursive: true });
+  mkdirPrivate(pruneDir);
   const startedAt = input.options.now().toISOString();
   output.stdout(`採点 ${pruneId} を始めます（記録: ${pruneDir}）\n`);
   const refs: string[] = [];
@@ -901,7 +903,7 @@ async function execute(input: {
     ];
     if (side.projectRemovals.length > 0) {
       const file = join(pruneDir, "removals", `${side.key}.json`);
-      mkdirSync(join(pruneDir, "removals"), { recursive: true });
+      mkdirPrivate(join(pruneDir, "removals"));
       writeFileSync(file, `${JSON.stringify({ candidates: side.projectRemovals }, null, 2)}\n`);
       args.push("--remove", file);
     }

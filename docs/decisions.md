@@ -3160,6 +3160,37 @@ Okloom は E2E を省かないので、E2E のない既存のアプリは準備�
 
 確かめ方：`worktree-removal.test.ts`・`worktree-links.test.ts`・`clean-worktree.e2e.test.ts` と、呼ぶ所のテストで、worktree の外のファイルが変わらないことを確かめる。リンクは、権限なしで作れる種類（Windows はジャンクション、ほかはシンボリックリンク）を使う。Windows でシンボリックリンクを作る権限のない機械では、git が管理しているリンクのテストだけを、理由を出して飛ばす。
 
+## 2026-12-25（#440 Issue と PR に書く文を 1 か所で通す）
+
+Okloom が置き場所（GitHub・GitLab・お試しモードの手元）に書く題名・本文・コメント・マージのメッセージを、どれも同じ伏せる処理に通す。次の表は、原則に沿って親の Claude が 2026-12-25 に推奨のとおり決め、satoh-y-0323 に報告しました。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 通す場所 | `openForge` が返す口を `outgoing.ts` の `passOutgoing` が包み、文を書く 5 つの操作（`comment`・`createIssue`・`createPullRequest`・`commentPullRequest`・`mergePullRequest`）を通す。置き場所の実装は、通した文の型 `OutgoingText` だけを受け取る。口に操作を足すと、`FORGE_OPERATIONS` に書くか文を通すかを決めるまで型の検査で落ちる | 呼ぶ所ごとに通すと、後から足した書き込みで忘れる |
+| 秘密の伏せた印 | `[REDACTED]`、環境変数の値なら `[REDACTED:<環境変数の名前>]`。名前・方式・キーは残し、値だけを置き換える | どの設定の値だったかを人が追える |
+| 手元のパス | リポジトリと Okloom の worktree の中は相対パス、家のディレクトリは `~`、ほかの手元の絶対パスは `<手元のパス>/<最後の名前>`。区切りと大文字・小文字の違い、`file:///`、`/c/…`、WSL の `/mnt/c/…` と `\\wsl.localhost\…`、Windows の管理用の共有、macOS の `/private`・`/System/Volumes/Data`、`/var/home`・`/export/home`、Vite の `/@fs/…`・`webpack-internal:///…`、URL の符号化をした形も同じ場所として扱う。リポジトリが `/app` のように浅い所にあるときは、API の経路などと見分けられない形を直さない。行番号・相対パス・コミットの ID・URL と、`/usr`・`/etc`・`/tmp`・`C:\Windows` などどの機械にもある場所は残す | 読む人に要るのはどのファイルかで、どの機械のどこかではない |
+| 秘密の形 | 出典付きのデータ `packs/common/secret-patterns.json` に置き、`redact.ts` が読む。サービスのトークンの頭・ヘッダー・Cookie・HAR の名前と値の組・構造化ログ（文字列の中に入れた JSON も）・コマンドの引数。環境変数の値は、URL・JSON・base64 に符号化した形と、複数行の値の行ごとにも照らす。名前は `PASS`・`PWD`・`_KEY` で終わるものと、調査キットの設定の `credentials` に書いたものも数える（`PWD`・`OLDPWD`・公開の鍵と、`SORT_KEY`・`CACHE_KEY`・`ALL_PASS` など秘密ではない名前は除く。除く語はデータの `notSecretKeys`・`notSecretPasses` に置き、文の中の形と環境変数の名前の両方に使う）。引用符で囲まれていないヘッダーは行の終わりまで伏せる。ファイルの名前の後の行番号・型の名前・関数の呼び出し・日本語の文章は、名前に `token` などが入っていても残す | 仕組みはサービスに依らず、知識はデータに置く |
+| 置き場所で働く書き方 | メンション・Issue を閉じる語・HTML のコメント・文字の参照・GitLab のクイックアクションの途中に、幅のない空白（U+200B）を 1 つ入れる。コードの中は、囲みの形がはっきり読めるときだけそのまま残し、終わりのない囲みと、長さで切れた囲みの中は直す（閉じる語と Okloom の印の形は、コードの中でも直す）。Okloom が作った Issue を取り込むときは、入れた空白を除く | 見た目を変えずに、文字として表示されるだけにする。コードの中のコマンドやパッケージの名前は、写して使える |
+| Okloom 自身の書き方 | `Closes #<番号>` は、口に `closes` で渡した番号の行だけを残す。隠し印は `hidden-marks.ts` の `hiddenMark`・`dataMark` で作ったものを、Okloom が書く所（文の頭と終わり）でだけ残し、埋めた JSON は中の文字列を 1 つずつ伏せる。検証の記録のトレーラーは変わらない | どの文が Okloom のものかを、文字の形ではなく作った所で決める |
+| 埋めた JSON の読み方 | PoC の比べた結果はコメントの最後の印、技術選定の候補は最初の印だけを読む | Okloom が書いた位置のものだけを読む |
+| 作業役のコミットのメッセージ | 書き換えない。確かに害があって作業役が直せるものだけを、検証ゲートの前に作業役に直させ（試行の結末 `commit_message_failed`。`maxFailures` に数える）、直らなければ push せずに人に回す。数えるのは、①強い形の秘密（サービスのトークンの頭・秘密鍵・URL の中の認証情報。データの `certain`）と、ふつうの語に見えない環境変数の値、②リポジトリ・worktree・家のディレクトリに当たる絶対パス、③対象でない番号の Issue を閉じる語。`token: …` のような名前と値の形・`/home/settings` のような経路は数えない。ベースのブランチを取り込んで入ったコミットは、もう置き場所にあるので除く。どこまでがベースかは、手元の追跡ブランチではなく置き場所に聞いた先頭（お試しモードでは手元のベースのブランチ）で決め、置き場所に届かなければ実行のベースのコミットだけを除く。作業役に戻らせる所は、実行のベースのコミットより前にしない。作業役には、どのコミットの何行目の何を直すかを、秘密の値を出さずに渡す。メンションは数えない（`@Component` などの書き方と見分けられない）ので、作業役が書けば push で残る。失敗した PoC の試作も、同じ確かめを通ったときだけ push する | メッセージを書き換えるとコミットの ID が変わり、検証したコミットと違うものになる。人がマージするときは、squash でもコミットのメッセージが既定の本文に入ることがある |
+| 前の版の印 | 0.4.1 が書いた隠し印は、そのまま読む（`hidden-marks.test.ts` に、0.4.1 が書いた文を残した） | 版を上げた後も、途中の Issue を続けられる |
+| 切る前に伏せる | コマンドの出力は、行の区切りで伏せながらログに書き、伏せた後で末尾を切り出す（`StreamRedactor`）。待つのは、終わっていない行・秘密鍵の途中・値が次の行に来るヘッダーの名前で終わる行（後の空行も）だけ。改行の形（LF・CRLF）と、行の前の部分は問わない。1 MiB を超える 1 行は、分けて伏せても結果の変わらない所で分ける。PR の本文・エラーの文・報告も、切る前に伏せる。調査キットの出力は、上限で切れたら欠けた最初の行を捨てる | 切れた値は形で見分けられない |
+| GitLab のログイン | `GITLAB_ACCESS_TOKEN`・`OAUTH_TOKEN`・`GLAB_ENABLE_CI_AUTOLOGIN` も除き、`GLAB_CONFIG_DIR` をない場所に向け、hook は `glab` を `gh` と同じく止める。`CI_JOB_TOKEN` は、読み取りの別名 `OKLOOM_READ_CI_JOB_TOKEN` に置いたときだけ渡す | GitHub とそろえる。CI のジョブのトークンは、非公開のパッケージを読むのにも使う |
+| 置き場所の権限 | Linux と macOS で、git の共通ディレクトリの下の `okloom/` と `~/.okloom/repos/<リポジトリ>/` を 0700 にし、前の版が作ったものも直す。証拠の写しは 0400。Windows では変えない。1 つの clone を複数の OS の利用者で共有する使い方は、できなくなる（2026-12-25、satoh-y-0323 が、clone は 1 人ずつ分けるので問題ないと確かめた）。グループに読ませる設定は足さない | 記録と証拠は、動かした利用者だけのもの。チームで使うときは clone を分ける（#334） |
+| セキュリティ事案の記録 | hook は、`okloom/security/` のすべてを、作業役・評価役・下書きの claude に読ませない。事案の修正と下書きの実行だけ、自分の実行の置き場所を読める（アドバイザリーの写しと証拠は読めない） | 公開していない事案の中身を、ふつうの実行に混ぜない |
+
+出典（2026-12-25 に取得）：
+
+- Issue を閉じる語：[GitHub Docs: Linking a pull request to an issue](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue)、[GitLab Docs: Manage issues](https://docs.gitlab.com/user/project/issues/managing_issues/#default-closing-pattern)
+- マージのコミットの既定の本文：[GitHub Docs: Configuring commit squashing for pull requests](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/configuring-commit-squashing-for-pull-requests)（コミットが 1 件ならそのメッセージ、2 件以上ならコミットの一覧）、[GitLab Docs: Commit message templates](https://docs.gitlab.com/user/project/merge_requests/commit_templates/)（テンプレートの `%{all_commits}` と `%{first_multiline_commit}`）
+- メンション：[GitHub Docs: Basic writing and formatting syntax](https://docs.github.com/en/get-started/writing-on-github/getting-started-with-writing-and-formatting-on-github/basic-writing-and-formatting-syntax#mentioning-people-and-teams)
+- クイックアクション：[GitLab Docs: Quick actions](https://docs.gitlab.com/user/project/quick_actions/)
+- glab の認証と設定の場所：[GitLab CLI: Authentication](https://docs.gitlab.com/cli/authentication/)、[GitLab CLI: Configuration](https://docs.gitlab.com/cli/configuration/)
+- 秘密の形は、`secret-patterns.json` の項目ごとに書いた
+
+確かめ方：`outgoing.test.ts`（3 つの置き場所の 5 つの操作・残すもの・働かなくするもの）、`redact.test.ts`（形・符号化・切る前の伏せ）、`private-dir.test.ts`（Linux と macOS の権限）、`hidden-marks.test.ts`（前の版の印）、`run-commit-message.e2e.test.ts`（コミットのメッセージ）、`poc.test.ts`・`cloud-env.test.ts`・`config.test.ts`・`pre-tool-use-hook.test.ts`。本物の GitHub と GitLab には、試しの Issue や PR を作っていない。
+
 ## 2026-12-25（#438 ランナーの git の起動を 1 つの処理にそろえる）
 
 設定・組織パック・差分・承認判定・push が同じコミットの本物の中身を見るように、ランナーと hook の git の起動を 1 つの処理にまとめ、判定するコミットと、作業役の後の clone の様子を確かめる。
@@ -3170,7 +3201,7 @@ Okloom は E2E を省かないので、E2E のない既存のアプリは準備�
 | 起動の形 | git は PATH の絶対パスのディレクトリからだけ探す。リポジトリの hook・fsmonitor・外の差分の道具・textconv を動かさず、オブジェクトの置き換え・grafts・commit-graph を使わない。hook の置き場所は、ファイルを置けない所（Windows は Node.js のプログラム、ほかは `/dev/null`）に向ける。`worktree add` も同じ引数で動かす。受け継いだ `GIT_DIR` などは除く | どの OS でも、リポジトリの中に置かれたプログラムを動かさず、コミットの ID が指す中身だけを見る |
 | Windows のプログラム探し | CLI と hook の入り口で、環境変数 `NoDefaultCurrentDirectoryInExePath` を自分のプロセスに入れる。プロジェクトのコマンドに渡す環境からは除く | Windows では起動する側の環境で決まり、子に渡す環境では変わらない（Node.js 22・24・26 で確かめた）。プロジェクトのコマンドの中の探し方は変えない |
 | コミットを作る場所と読む場所（この Issue で決めること） | 作業役はいままでどおり clone の worktree でコミットし、ランナーの側で、コミットの ID から中身までのハッシュを Node.js で計算し直して確かめる。設定・組織パック・lock ファイルを読むとき、検証ゲートで判定するとき、差分を出すとき、承認判定の前（自動マージで新しいベースを取り込んだ後も）と、すべての push の直前に確かめる。判定の処理はコミットの ID だけを受け取り、`HEAD` などの名前は断る | 比べた案：①作業役のオブジェクトの書き込み先を環境変数で分ける。作業役が一時的に作るほかのリポジトリまで壊れることを確かめたので採らない。②worktree の代わりに clone を作る（`clone --shared`）。参照と設定も分かれるので、後の候補にする。③設定を 1 回だけ読んで持ち回る。ハッシュの確かめで hook とランナーの両方を守れるので、要らなくなった |
-| 確かめの繰り返し | 同じ 2 つのコミットを確かめ直すときは、前に読んだオブジェクトの ID の一覧（プロセスのメモリーだけに置く）を 1 回の起動でまとめて読み直し、ハッシュを照らす。git の共通ディレクトリの場所と、控えた設定で分かることは、git を起動し直さない | 中身は ID で決まるので、階層をたどり直さなくても同じことを確かめられる。1 回の `okloom run`（PR まで。Windows）の git の起動は、まとめる前の 107 回から 71 回（この Issue の前は 50 回）。約 6,000 ファイル・650 ディレクトリの確かめと差分は約 0.2 秒、3,000 ディレクトリで約 0.4 秒 |
+| 確かめの繰り返し | 同じ 2 つのコミットを確かめ直すときは、前に読んだオブジェクトの ID の一覧（プロセスのメモリーだけに置く）を 1 回の起動でまとめて読み直し、ハッシュを照らす。git の共通ディレクトリの場所と、控えた設定で分かることは、git を起動し直さない | 中身は ID で決まるので、階層をたどり直さなくても同じことを確かめられる。1 回の `okloom run`（PR まで。Windows）の git の起動は、74 回（この Issue の前は同じ条件で 52 回。まとめる前は 110 回ほど）。約 6,000 ファイル・650 ディレクトリの確かめと差分は約 0.2 秒、3,000 ディレクトリで約 0.4 秒 |
 | 作業ツリーとの違い | 検証ゲート・評価役の前後の比べ・Stop hook で、使っている index の印や時刻に頼らず、新しい index で全部のファイルを比べる。違えば `uncommitted_changes`。sparse checkout の決まりで取り出さないファイルは、コミットの後に増えたものも数えない。改行の形がそろっていないなど、取り出し直すと作業ツリーと同じ中身になるファイルも数えない | 検証した中身とコミットした中身を同じにする。3 万ファイルで約 0.2 秒 |
 | 差分と行の数 | ハッシュを確かめたオブジェクトのうち、2 つのコミットで違うところ（中身・実行権・種類）だけを写した一時的なリポジトリで、ベースのコミットの `.gitattributes`（変わっていないディレクトリのものも）で出す。この git の失敗も、人に回す。属性の指定がないのに git がバイナリと見た変更は、読めない文字が 4 割以下なら文字として扱う | 確かめた中身と、差分に出す中身を同じにする。判定の決まりを、判定される変更に決めさせない。生成物の `-diff` などの、もともとの指定には従う |
 | clone の設定の確かめ | 有効な git の設定（条件付きで読むファイルの中と、`include.path` の指すまだないファイルも）と、共通ディレクトリの `hooks/`・`info/attributes`・`info/exclude`・`info/grafts`・`shallow`・`objects/info/alternates` を控え、git を動かす前に比べる。ベースのコミットの `setup` が書いた違いは控え直して進み（下の「setup の順番」）、作業役を起動する直前からの違いを認めない。違えば、名前だけを示して、確かめ方と再開のしかたを書いて人に回す。PR を作った後なら、マージせずに PR を人に回す。`branch.*` と、gh・git-lfs が自分で書く覚え書きは比べず、`shallow` は行が増えたときだけ違いとする | 作業役の前に動くのはベースのコードなので、hook を入れる道具・サブモジュール・Git LFS の `setup` で止めない。値は認証情報を含みうるので出さない。hook と属性は、実行の後の利用者の git にも効く。利用者のふだんの push・fetch・履歴の取り足しと、並列に動くほかの実行では止めない（並列の E2E で確かめた） |
@@ -3179,6 +3210,7 @@ Okloom は E2E を省かないので、E2E のない既存のアプリは準備�
 | 参照の確かめ | 作業役の後と push の直前に、置き換え（`refs/replace/`）が増えた・`refs` と `logs` の中にリンクがある・作業役のコミットが Okloom のブランチのほかの参照に入っている、のどれかなら人に回す。見るのは作業役を起動した後に動いたか増えた参照だけで、当たれば、リモートのブランチとタグにあるコミットを除いて見直す | ほかの参照が動いただけでは、利用者の操作と見分けられない。実行の間に進んだベースを取り込んでも止めない。10 万コミット・約 3,000 個のタグの clone で約 0.2 秒、500 個の参照が動いたときで約 1 秒 |
 | git に渡す環境 | 接続の要らない git には、クラウドと置き場所の認証情報・ステージングの別名（`OKLOOM_STAGING_*`）を渡さない。中身の変換（filter）が Git LFS だけの clone では、ファイルを取り出す git にも環境を残す | 変換の道具は、作業役の書いたファイルを読み込むことがある。Git LFS は、取り出すときに本体を取りに行く |
 | リポジトリの中のプログラムを指す git の設定 | 中身の変換（filter）は変換なし、マージの道具は衝突の扱い、署名は署名なしにして進む。接続の道具（`core.sshCommand` など）なら人に回す。中かどうかは、書いてあるパスと実体のパス（リンクをたどった先・Windows の短い名前）の両方で決め、大文字小文字の違い・引用符・Windows の `/c/…` の書き方も読む。接続の道具に渡す鍵などのファイル（`.git` の中か、オプションの後の、git で管理していないもの）は、プログラムと見なさない。設定に書いた hook（`hook.<名前>.command`）は無効にする。外の差分の道具と textconv は、どこにあっても使わない。リポジトリの外の道具と Git LFS は使えるまま | 代わりの動きがあるものは止めない。取り出し・マージ・差分・記録の表示で、中の道具が動かず外の道具が動くことを、実際の git で確かめた |
+| コミットのメッセージの確かめ（#440）との合わせ方 | push するものと同じ ID のコミットを、ハッシュを照らして読み、親をたどって一覧に抜けがないことも確かめる。置き場所のベースを聞く `ls-remote` と `fetch` は利用者の環境で、ほかの git は認証情報を除いた環境で動かす | 確かめた文と push する文を同じにする |
 | 中身を省いた clone（`--filter=blob:none` など） | ファイルを取り出す git の前に、要るオブジェクトのうち足りないものを調べ、利用者の環境の `git fetch` で取っておく。取れなければ、git の失敗として理由を示す | 取り出す git には認証情報を渡さないので、途中で取りに行くと失敗する |
 | プロジェクトの git の hook（この Issue で決めること） | ランナーの git では動かさない。作業役のコミットでは動く。`pre-push`・`post-checkout`・`post-merge`・`pre-merge-commit` があれば、`okloom ready` と `okloom run` の始めに、確かめを設定の `check` に入れるよう知らせる。止めない | 検証は検証ゲートに 1 か所でまとめる。push の前の確かめが二重にならず、ランナーの環境でプロジェクトのコードを動かさない |
 | Git LFS | LFS を使うコミットの push の前に、利用者のチェックアウト（なければ git の共通ディレクトリ）で `git lfs pre-push` を直接呼ぶ。送れなければ push しない | 本体は hook で送られるので、hook を動かさないだけだと PR から本体が抜ける。git-lfs は送り先の設定（`.lfsconfig`）を動かした場所から読むので、作業役の worktree では動かさない（git-lfs 3.7.1 で確かめた） |

@@ -30,7 +30,7 @@ import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { type Forge, ForgeError, type PullRequestTimeline } from "./forge.ts";
 import { mergeRequestRefOf } from "./gitlab.ts";
-import { isLocalPullRequestUrl, LocalForge } from "./local-forge.ts";
+import { isLocalPullRequestUrl } from "./local-forge.ts";
 import { openForge } from "./open-forge.ts";
 import {
   RUN_STATUSES,
@@ -965,7 +965,7 @@ export function readPullRequests(
   const pullRequests = new Map<string, PullRequestTimeline>();
   const failed = new Set<string>();
   let remote: Forge | null = null;
-  const locals = new Map<string, LocalForge>();
+  const locals = new Map<string, Forge>();
   const forgeOf = (run: Pick<RunRecord, "projectDir">, url: string): Forge => {
     if (!isLocalPullRequestUrl(url)) {
       remote ??= openForge({ cwd, repo });
@@ -974,7 +974,12 @@ export function readPullRequests(
     let local = locals.get(run.projectDir);
     if (local === undefined) {
       // 状態は git の共通ディレクトリの下にあるので、どの worktree からでも同じものを読む
-      local = new LocalForge({ repoRoot: cwd, projectDir: run.projectDir, issueLabels: [] });
+      local = openForge({
+        kind: "local",
+        repoRoot: cwd,
+        projectDir: run.projectDir,
+        issueLabels: [],
+      });
       locals.set(run.projectDir, local);
     }
     return local;

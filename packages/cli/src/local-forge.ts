@@ -18,6 +18,7 @@
  *   取り込まれていればマージ済み、ブランチが残っていれば開いている、消えていれば閉じた、として読む。
  *   自動マージはしない（mergePullRequest は断る）。CI を待つ機能（ci）は持たない
  */
+
 import {
   appendFileSync,
   existsSync,
@@ -30,7 +31,6 @@ import {
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
-  type Forge,
   ForgeError,
   type Issue,
   type IssueFilter,
@@ -38,11 +38,17 @@ import {
   LABEL_QUARANTINED,
   LABEL_WAITING_INFO,
   type LabelEvent,
+  type MergeRequest,
+  type NewIssue,
+  type NewPullRequest,
+  type OutgoingText,
   type PullRequestActivity,
   type PullRequestReviewed,
   type PullRequestTimeline,
   type PullRequestView,
+  type RawForge,
 } from "./forge.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import {
   type IssueComments,
   type IssueContent,
@@ -178,7 +184,7 @@ function gitOf(
 }
 
 /** 手元のファイルの置き場所。ひとつの okloom の実行の中で使う（ほかの実行と同時に書くことは考えない） */
-export class LocalForge implements Forge {
+export class LocalForge implements RawForge {
   readonly kind = "local";
   readonly #repoRoot: string;
   readonly #projectDir: string;
@@ -254,7 +260,7 @@ export class LocalForge implements Forge {
   }
 
   #write(state: LocalState): void {
-    mkdirSync(join(this.#stateFile, ".."), { recursive: true });
+    mkdirPrivate(join(this.#stateFile, ".."));
     const temp = `${this.#stateFile}.${process.pid}.tmp`;
     writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`);
     renameSync(temp, this.#stateFile);
@@ -468,7 +474,7 @@ export class LocalForge implements Forge {
     });
   }
 
-  comment(number: number, body: string): void {
+  comment(number: number, body: OutgoingText): void {
     this.#update((state) => {
       const stored = this.#storedIssue(state, null, number);
       stored.comments.push({
@@ -486,11 +492,7 @@ export class LocalForge implements Forge {
     });
   }
 
-  createIssue(_issue: {
-    readonly title: string;
-    readonly body: string;
-    readonly labels?: readonly string[];
-  }): string {
+  createIssue(_issue: NewIssue<OutgoingText>): string {
     throw new ForgeError("お試しモード（手元のファイルの置き場所）では Issue を作りません");
   }
 
@@ -530,13 +532,7 @@ export class LocalForge implements Forge {
     );
   }
 
-  createPullRequest(pr: {
-    readonly base: string;
-    readonly head: string;
-    readonly title: string;
-    readonly body: string;
-    readonly labels?: readonly string[];
-  }): string {
+  createPullRequest(pr: NewPullRequest<OutgoingText>): string {
     const head = gitOf(["rev-parse", "--verify", `refs/heads/${pr.head}^{commit}`], this.#repoRoot);
     if (!head.ok) throw new ForgeError(`お試しモード: 手元のブランチ ${pr.head} がありません`);
     const issueMatch = /^okloom\/issue-(\d+)-/.exec(pr.head);
@@ -630,15 +626,12 @@ export class LocalForge implements Forge {
     );
   }
 
-  commentPullRequest(url: string, body: string): void {
+  commentPullRequest(url: string, body: OutgoingText): void {
     const pull = this.#pull(url, (found) => found);
     this.#report(pull.issue ?? 0, `手元の PR ${pull.number} へのコメント`, body);
   }
 
-  mergePullRequest(
-    _url: string,
-    _merge: { readonly headCommit: string; readonly body: string },
-  ): void {
+  mergePullRequest(_url: string, _merge: MergeRequest<OutgoingText>): void {
     throw new ForgeError(
       "お試しモード（手元のファイルの置き場所）では PR をマージしません。ブランチを見て、人が git merge で取り込んでください",
     );

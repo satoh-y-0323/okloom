@@ -31,6 +31,7 @@
  * - 本番の `okloom run` の判定・PR・マージには触れない。採点は GitHub を使わず（eval.ts）、記録は `okloom run` と
  *   別の場所（`okloom/evals/`・`okloom/compares/`）に書き、プラグインの差し替えはその起動の間だけ
  */
+
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -58,6 +59,7 @@ import {
   withoutCredentials,
   writePack,
 } from "./pack.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import {
   REASON_CHECK_NOTE,
   type ReasonTally,
@@ -1045,7 +1047,7 @@ function startCompare(
   let pack: PackComparison | null = null;
   if (options.pack !== undefined) {
     const repo = packRepoOf(options.pack.name, options.pack.repo, repoRoot, cwd);
-    mkdirSync(compareDir, { recursive: true });
+    mkdirPrivate(compareDir);
     const side = (s: Side, ref: string): PackSide | null =>
       ref === "none" && s === "old"
         ? null
@@ -1058,7 +1060,7 @@ function startCompare(
     };
     reportPack(pack, progress);
   }
-  mkdirSync(compareDir, { recursive: true });
+  mkdirPrivate(compareDir);
   const plan: ComparePlan = {
     version: COMPARE_PLAN_VERSION,
     pack,

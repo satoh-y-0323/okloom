@@ -9,6 +9,7 @@
  *   Grep・Glob だけ）に案を作らせる。触るファイルと根拠を確かめ、本文に秘密や手元のパスが残らない案だけを Issue に
  *   する。記録は `<git の共通ディレクトリ>/okloom/perf/<実行 ID>/`
  */
+
 import {
   existsSync,
   mkdirSync,
@@ -60,6 +61,7 @@ import {
   screenPerfProposal,
   summarizeCpuProfile,
 } from "./perf-profile.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import { inspectRepository } from "./readiness.ts";
 import { newRunId } from "./run.ts";
@@ -473,8 +475,8 @@ export async function perfProposeCommand(
   const outDir = join(perfDir, runId);
   const profileDir = join(outDir, PROFILE_DIR);
   const logsDir = join(outDir, LOGS_DIR);
-  mkdirSync(profileDir, { recursive: true });
-  mkdirSync(logsDir, { recursive: true });
+  mkdirPrivate(profileDir);
+  mkdirPrivate(logsDir);
   output.stdout(`記録の置き場所: ${outDir}\n`);
 
   const scratch = mkdtempSync(join(tmpdir(), "okloom-perf-"));

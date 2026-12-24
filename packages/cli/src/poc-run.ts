@@ -21,6 +21,7 @@
  * `okloom poc smoke` は、検証ゲートが試作のプロジェクトのディレクトリで動かす内部のコマンドで、作業役が書いた
  * poc/smoke.json のコマンドを動かす。
  */
+
 import { spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -54,6 +55,7 @@ import {
 import { createE2eTurn, type E2eTurn } from "./gate.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { openForge } from "./open-forge.ts";
+import { unsafeReasons } from "./outgoing.ts";
 import {
   adrDocument,
   adrPathOf,
@@ -85,6 +87,7 @@ import {
   type SmokeSource,
   smokeSourceOf,
 } from "./poc.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import { knownCostsUsd, RUN_RECORD_VERSION, runsDirOf } from "./records.ts";
 import { claimLockName, LockError, originLocks } from "./remote-lock.ts";
@@ -98,6 +101,7 @@ import {
   RunError,
   RunLog,
   repoStateDir,
+  unsafeCommitMessagesAt,
 } from "./run.ts";
 import { withoutStagingAliases } from "./staging.ts";
 import { createStopGuard, STOP_EXIT_CODE, stopFileOf } from "./stop.ts";
@@ -596,8 +600,8 @@ async function buildPrototype(
   const runDir = join(pocRunsDirOf(repoRoot, issue.number), runId);
   const worktree = join(repoStateDir(env, repoRoot), "worktrees", runId);
   const branch = pocBranchOf(issue.number, option.id, runId);
-  mkdirSync(runDir, { recursive: true });
-  mkdirSync(dirname(worktree), { recursive: true });
+  mkdirPrivate(runDir);
+  mkdirPrivate(dirname(worktree));
   git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
   guardWorktree(worktree);
   const sections = pocSections(issue, poc, option, source);
@@ -663,6 +667,19 @@ async function buildPrototype(
   const pushIfCommitted = (): string | null => {
     const head = headOf();
     if (head === baseCommit) return null;
+    const { messages: unsafe } = unsafeCommitMessagesAt({
+      worktree,
+      base: { commit: baseCommit, branch: shared.baseBranch },
+      baseIn: "origin",
+      head,
+      env,
+      issue: issue.number,
+    });
+    if (unsafe.length > 0) {
+      throw new Error(
+        `コミットのメッセージに push してはいけないものがあります（${unsafe.map((m) => `${m.id}: ${unsafeReasons([m]).join("・")}`).join("、")}）`,
+      );
+    }
     assertReadyToPush(worktree, baseCommit, head);
     git(["push", "--quiet", "origin", `${head}:refs/heads/${branch}`], worktree);
     return branch;
@@ -751,6 +768,7 @@ async function buildPrototype(
       config,
       projectDir,
       baseCommit,
+      baseIn: "origin",
       branch,
       worktree,
       runDir,
@@ -932,7 +950,7 @@ function createAdrPullRequest(
   const runId = newRunId();
   const branch = adrBranchOf(issue.number, runId);
   const worktree = join(repoStateDir(env, repoRoot), "worktrees", runId);
-  mkdirSync(dirname(worktree), { recursive: true });
+  mkdirPrivate(dirname(worktree));
   git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
   try {
     const adrDir = shared.config?.poc.adrDir ?? DEFAULT_POC_ADR_DIR;
@@ -977,6 +995,7 @@ function createAdrPullRequest(
       base: shared.baseBranch,
       head: branch,
       title: `ADR: ${issue.title}`,
+      closes: issue.number,
       body: adrPullRequestBody({
         issue,
         adrPath: repoPath,

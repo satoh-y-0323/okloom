@@ -3,8 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { createRedactor } from "./redact.ts";
 import {
-  createRedactor,
   formatTrace,
   MAX_TRACE_CALLS,
   omitHeredocBodies,

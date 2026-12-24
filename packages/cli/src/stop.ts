@@ -11,7 +11,8 @@
  * マージの直前）の前に合図を読む。動いている claude は途中で止めない。置き場所の合図を読めなければ（gh・glab の失敗など）、
  * 止まっているものとして扱う（安全側）。合図の中身（Issue の題名など）は記録と表示にだけ使い、LLM には渡さない。
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
@@ -19,6 +20,7 @@ import { recordAuditEvent } from "./audit.ts";
 import type { Output } from "./cli.ts";
 import { type Forge, ForgeError, LABEL_STOP } from "./forge.ts";
 import { openForge } from "./open-forge.ts";
+import { mkdirPrivate } from "./private-dir.ts";
 import { TRUSTED_PERMISSIONS, userNameCheck } from "./trust.ts";
 import { gitCommonDir, runGit } from "./worktree-guard.ts";
 
@@ -172,7 +174,7 @@ export function localStopper(cwd: string): string {
 
 /** 手元の合図を書く。すでにあれば上書きする（最後に止めた人と理由を残す） */
 export function writeLocalStop(file: string, content: LocalStopFile): void {
-  mkdirSync(dirname(file), { recursive: true });
+  mkdirPrivate(dirname(file));
   writeFileSync(file, `${JSON.stringify(content, null, 2)}\n`);
 }
 

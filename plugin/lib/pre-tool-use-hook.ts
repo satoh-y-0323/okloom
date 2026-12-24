@@ -15,8 +15,9 @@
 // 設定の e2e.tests（E2E のテストの置き場所）の中は、評価役が enforce なら protectedPaths に当たっても止めない。
 // 足す・書き換える・消すのどれも通し、変わったファイルごとに評価役が判定する（decisions.md「M4 #88」）。
 // 秘密らしいファイル（設定の secrets。config.ts の matchSecretPath）を Read・Grep・Bash・PowerShell で読もうとしたら
-// 止める（decisions.md「M5 #179」）。調査キットのファイルの情報源（M6 #202）と、セキュリティ事案の証拠の写し
-// （git の共通ディレクトリの下の okloom/security/<GHSA ID>/evidence/。M6 #219）も同じく止める。
+// 止める（decisions.md「M5 #179」）。調査キットのファイルの情報源（M6 #202）と、セキュリティ事案の記録
+// （git の共通ディレクトリの下の okloom/security/。M6 #219・#440）も同じく止める。事案の修正と下書きの実行には、自分の
+// 実行の置き場所だけを読ませる。
 // 評価役（環境変数 OKLOOM_EVALUATOR_RUN_ID）には、この判定だけをする。
 // 接続先と認証に関わる git の設定（okloom.*・url.*・credential.*・リモートの URL など）の、利用者全体とこの clone への
 // 書き換えも止める（repositoryChanges。#349・#438）。
@@ -34,16 +35,16 @@ import {
   configPathInRepo,
   DEFAULT_SECRET_ALLOW,
   DEFAULT_SECRET_PATHS,
-  EVIDENCE_PATTERN,
   e2eTestsJudged,
   type Mode,
-  matchEvidencePath,
   matchInvestigationFile,
   matchSecretPath,
+  matchSecurityRecords,
   type OkloomConfig,
   outerStackFiles,
   REPO_PROTECTED_PATHS,
   readConfigAtRef,
+  SECURITY_RECORDS_PATTERN,
   type SecretSettings,
 } from "./config.ts";
 import {
@@ -491,8 +492,11 @@ function findSecretReads(
   reads: readonly ReadPlace[],
   loaded: LoadedConfig,
   projectRoot: string,
+  guard: Pick<GuardEnv, "securityId" | "runId">,
 ): SecretRead[] {
   const secrets = secretsOf(loaded);
+  const own =
+    guard.securityId === null ? null : { securityId: guard.securityId, runId: guard.runId };
   const found: SecretRead[] = [];
   let commonDir: string | undefined;
   for (const read of reads) {
@@ -509,11 +513,11 @@ function findSecretReads(
       }
     }
     if (pattern === null) {
-      // セキュリティ事案の証拠の写し（M6 #219）。共通ディレクトリは読む場所があるときだけ git に聞く
+      // セキュリティ事案の記録（M6 #219・#440）。共通ディレクトリは読む場所があるときだけ git に聞く
       commonDir ??= commonDirOf(projectRoot);
       if (commonDir !== "") {
         for (const form of new Set([lexical, realAbsolute(lexical)])) {
-          pattern = matchEvidencePath(form, commonDir, read.scope);
+          pattern = matchSecurityRecords(form, commonDir, read.scope, own);
           if (pattern !== null) break;
         }
       }
@@ -570,7 +574,7 @@ function runsCode(name: string): boolean {
 /**
  * 作業役に許さないコマンドを選ぶ。字句だけで判定するので、別々の呼び出しに分けた取得と実行や、
  * スクリプトのファイルの中のコマンドは見えない（decisions.md M2 #58）。
- * - gh：Issue・PR・コメントの読み書きは Okloom が行う。作業役に渡すのは、権限を確かめた Issue の内容だけ
+ * - gh・glab：Issue・PR・コメントの読み書きは Okloom が行う。作業役に渡すのは、権限を確かめた Issue の内容だけ
  * - git push：push は Okloom が行う。ほかのリポジトリやブランチへ送らせない
  * - Invoke-Expression（iex）：文字列をコードとして動かす。中身を読めない
  * - ネットワークから取ってくるコマンドと、コードを動かすコマンドが 1 つの呼び出しにある（`curl … | sh`、
@@ -583,10 +587,10 @@ export function blockedCommands(commands: readonly CommandUse[]): BlockedCommand
       blocked.push({ command, rule });
   };
   for (const use of commands) {
-    if (use.name === "gh") {
+    if (use.name === "gh" || use.name === "glab") {
       push(
-        `gh ${use.args.find((arg) => !arg.startsWith("-")) ?? ""}`.trim(),
-        "GitHub の操作（Issue・PR・コメント・リポジトリ）は Okloom が行います。Issue の内容はプロンプトのデータだけを使ってください",
+        `${use.name} ${use.args.find((arg) => !arg.startsWith("-")) ?? ""}`.trim(),
+        "Issue と PR の置き場所の操作（Issue・PR・コメント・リポジトリ）は Okloom が行います。Issue の内容はプロンプトのデータだけを使ってください",
       );
     } else if (use.name === "git" && use.args[gitSubcommandIndex(use.args)] === "push") {
       push("git push", "push は Okloom が行います");
@@ -791,29 +795,29 @@ const INVESTIGATION_GUIDANCE =
 const isInvestigationHit = (secret: SecretRead): boolean =>
   secret.pattern.startsWith("investigation.sources");
 
-const EVIDENCE_GUIDANCE =
-  "セキュリティ事案の証拠の写し（git の共通ディレクトリの下の okloom/security/<GHSA ID>/evidence/）は、攻撃の痕跡を伏せずに残した記録なので、作業役も評価役も手順の下書きの claude も読めません。写しは人だけが調べます。";
+const SECURITY_GUIDANCE =
+  "セキュリティ事案の記録（git の共通ディレクトリの下の okloom/security/）は、公開していない事案の中身なので、作業役も評価役も手順の下書きの claude も読めません。人だけが読みます。";
 
-/** セキュリティ事案の証拠の写しに当たったか（matchEvidencePath の返す形） */
-const isEvidenceHit = (secret: SecretRead): boolean => secret.pattern === EVIDENCE_PATTERN;
+/** セキュリティ事案の記録に当たったか（matchSecurityRecords の返す形） */
+const isSecurityHit = (secret: SecretRead): boolean => secret.pattern === SECURITY_RECORDS_PATTERN;
 
 function secretReason(secrets: readonly SecretRead[]): string[] {
   if (secrets.length === 0) return [];
   const investigation = secrets.some(isInvestigationHit);
-  const evidence = secrets.some(isEvidenceHit);
-  const plain = secrets.some((s) => !isInvestigationHit(s) && !isEvidenceHit(s));
+  const security = secrets.some(isSecurityHit);
+  const plain = secrets.some((s) => !isInvestigationHit(s) && !isSecurityHit(s));
   return [
     "Okloom：秘密らしいファイルを読もうとしたので止めました。",
     ...secrets.map((s) =>
       isInvestigationHit(s)
         ? `- \`${s.path}\`（${s.source}）→ 調査キットの情報源の元のファイル（${s.pattern}）`
-        : isEvidenceHit(s)
-          ? `- \`${s.path}\`（${s.source}）→ セキュリティ事案の証拠の写し（${s.pattern}）`
+        : isSecurityHit(s)
+          ? `- \`${s.path}\`（${s.source}）→ セキュリティ事案の記録（${s.pattern}）`
           : `- \`${s.path}\`（${s.source}）→ 秘密らしいファイルのパターン \`${s.pattern}\``,
     ),
     "",
     ...(investigation ? [INVESTIGATION_GUIDANCE] : []),
-    ...(evidence ? [EVIDENCE_GUIDANCE] : []),
+    ...(security ? [SECURITY_GUIDANCE] : []),
     ...(plain ? [SECRET_GUIDANCE] : []),
   ];
 }
@@ -1031,7 +1035,7 @@ export function runPreToolUseHook(
 
   if (analysisError !== null) return stop(analysisError, [], [], [], [analysisError]);
 
-  const secrets = findSecretReads(reads, loaded, projectRootOf(repoRoot, guard));
+  const secrets = findSecretReads(reads, loaded, projectRootOf(repoRoot, guard), guard);
   if (evaluator) {
     if (secrets.length === 0) return {};
     const problems =

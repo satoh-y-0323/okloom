@@ -306,7 +306,7 @@ test("perf propose --run：プロファイラーの出力をまとめて伏せ�
   const log = readFileSync(join(dir, LOGS_DIR, "profile-1.log"), "utf8");
   assert.match(log, /notes\.mjs:42\(scanAll\)/);
   assert.match(log, /cwd: \.\n/);
-  assert.match(log, /token: \[REDACTED:secret\]/);
+  assert.match(log, /token: \[REDACTED\]/);
   assert.ok(existsSync(join(dir, CLAUDE_RECORD_FILE)));
 
   // Issue：確かめた 2 件だけ。ラベルは okloom:perf と設定の issueLabels。完了条件は設定から決まる
