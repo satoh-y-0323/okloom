@@ -207,10 +207,10 @@ claude の記録（`claude.json`・トレース・確かめた候補の `proposa
 
 - 動かし方の知識（道具・OS ごとの違い・画面のない環境・データの置き場所・確かめた版と OS と日付・確かめていないこと）は、出典付きのデータ `packages/cli/packs/common/e2e-methods.json` に置く。いまは Tauri・Electron・ブラウザで動く Web のデータがあり、対応範囲を決めるものではない。データのない枠組みも断らず、「未確認」として人に回す
 - 作業役は、E2E をベースにない新しいディレクトリ 1 つに作り、宣言（プロジェクトの直下の `okloom-first-e2e.json`）に、コマンド・証拠・結果の JUnit XML・起動の確かめと振る舞いごとのテストの名前・利用者のデータの置き場所などを書く。宣言は合格の後に消す
-- 検証ゲート：いまある setup と check（ベースで落ちるものは外して PR に示す）と、`okloom init --first-e2e-verify` で動かす確かめ（宣言の形・いまある依存の定義ファイルを変えていないか・本番に触れるコマンドがないか・E2E が通り証拠を作るか・利用者のデータの置き場所が変わらないか）
+- 検証ゲート：いまある setup と check（ベースで落ちるものは外して PR に示す）と、`okloom init --first-e2e-verify` で動かす確かめ（宣言の形・いまある依存の定義ファイルといまあるテストを変えていないか・新しいディレクトリの外の変更がすべて宣言にあるか・本番に触れるコマンドがないか・E2E が通り証拠を作るか・利用者のデータの置き場所が変わらないか）
 - ①② の後・評価役の前の確かめ（`packages/cli/src/first-e2e-check.ts`）：使い捨ての worktree で、(1) アプリ本体を変えていれば、E2E のディレクトリを除いた状態で setup と check が通る、(2) そのままで 2 回続けて通り、プロセスを残さない、(3) 振る舞いごとにアプリのコードを 1 か所だけ壊すと、起動のテストは通り、狙ったテストが落ちる、(4) 戻すともう 1 回通る、を見る。壊し方の案は、作業役とは別の読むだけの claude が出し、当てる・動かす・判定する・戻すのはランナーがする。壊し方は 1 回の実行で 12 個まで。費用と時間は予算に数え、守り（封じた環境・本番に触れるコマンドの判定・サンドボックス・時間の上限・残ったプロセスの片付け）は作業役のコマンドと同じ
 - 起動しなくなる壊し方は「落ちた」に数えない。壊しても通ったままの振る舞いがあれば作業役に差し戻し、上限（3 回）で人に回す
-- PR は必ず人に回す（`okloom:needs-review`。未確認か外した check があれば `okloom:needs-human` も）。E2E のコマンドは `.okloom/stack.json` の `commands` に書き、`.okloom/config.json` は書き換えない
+- PR は必ず人に回す（`okloom:needs-review`。未確認・外した check・check の設定（`packs/common/check-configs.json` の名前で見分ける）の変更のどれかがあれば `okloom:needs-human` も）。E2E のコマンドは `.okloom/stack.json` の `commands` に書き、`.okloom/config.json` は書き換えない
 - 作業役と hook は環境変数 `OKLOOM_FIRST_E2E` で見分け、Stop hook は check を動かさず未コミットの変更だけを確かめる。実行記録は git の共通ディレクトリの下の `okloom/first-e2e/<実行 ID>/`（`run.json` の `firstE2e`）で、`okloom metrics` などの集計には入れない
 
 **新規アプリの骨組み**：`okloom init --scaffold` が、origin のベースのブランチの確定した `.okloom/stack.json`（プロジェクト 1 つ。アプリのファイルがまだないこと。言語は問わず、検出しない言語は ecosystem を `other` にして `language.name` に書く）と、あれば `--adr` の ADR（`okloom poc` が作るもの）から、骨組みを作る計画を示す。`--run` で、git の共通ディレクトリの下の worktree に作業ブランチ `okloom/scaffold-<実行 ID>` を作り、`okloom run` と同じ試行のループ（`attemptLoop`）で作業役に骨組みを作らせる（生成のコマンドを使うかも作業役に任せる）。

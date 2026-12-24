@@ -53,12 +53,13 @@ test("宣言：振る舞いがない・起動の確かめしかない・外に�
 });
 
 test("変えたファイル：いまある依存の定義ファイルは変えさせず、新しいものは E2E のディレクトリの中だけ", () => {
-  const check = (changed: string[], appChanges: unknown[] = []) =>
+  const check = (changed: string[], appChanges: unknown[] = [], tests: string[] = []) =>
     firstE2eChangeProblems({
       declaration: parsed({ appChanges }),
       projectPath: "app",
       changed,
-      baseFiles: ["app/package.json", "app/src/main.js"],
+      baseFiles: ["app/package.json", "app/src/main.js", "app/src/main.test.js", "app/checks/a.js"],
+      tests,
     });
   assert.deepEqual(
     check(["app/first-e2e/package.json", "app/first-e2e/a.js", "app/okloom-first-e2e.json"]),
@@ -71,6 +72,15 @@ test("変えたファイル：いまある依存の定義ファイルは変え�
   assert.match(check(["app/tools/package.json"]).join(), /の外に作っています/);
   assert.match(check(["app/src/main.js"]).join(), /宣言の appChanges にありません/);
   assert.deepEqual(check(["app/src/main.js"], [{ path: "src/main.js", reason: "要る" }]), []);
+  // 新しいディレクトリの外に置いたファイルも、宣言がなければ止める（追加・書き換え・削除は同じ一覧に入る）
+  assert.match(check(["app/conftest.py"]).join(), /宣言の appChanges にありません/);
+  // いまあるテストは、宣言があっても変えさせない。新しく足すのは宣言があれば通す
+  const test = (path: string, tests: string[] = []) =>
+    check([`app/${path}`], [{ path, reason: "要る" }], tests).join();
+  assert.match(test("src/main.test.js"), /いまあるテスト app\/src\/main\.test\.js/);
+  assert.match(test("checks/a.js", ["checks/"]), /いまあるテスト app\/checks\/a\.js/);
+  assert.equal(test("checks/a.js"), "");
+  assert.equal(test("src/new.test.js"), "");
   assert.match(check([], [{ path: "src/main.js", reason: "要る" }]).join(), /変わっていません/);
   assert.match(
     firstE2eChangeProblems({
@@ -78,6 +88,7 @@ test("変えたファイル：いまある依存の定義ファイルは変え�
       projectPath: ".",
       changed: [],
       baseFiles: ["first-e2e/old.js"],
+      tests: [],
     }).join(),
     /ベースにもうあります/,
   );

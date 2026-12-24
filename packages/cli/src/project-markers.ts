@@ -58,7 +58,8 @@ export const LANGUAGE_BUILD_OUTPUTS: ReadonlySet<string> = new Set(
   MARKER_LANGUAGES.flatMap((l) => l.buildOutputs ?? []),
 );
 
-function patternOf(name: string): RegExp {
+/** `*` を区切りをまたがない 0 文字以上とする名前の照合 */
+export function patternOf(name: string): RegExp {
   return new RegExp(`^${name.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*")}$`);
 }
 

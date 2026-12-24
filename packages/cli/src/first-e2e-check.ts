@@ -1,8 +1,7 @@
 /**
  * 最初の E2E の確かめ（docs/decisions.md「#432」）。作業役の申告に頼らず、使い捨ての worktree で次を順に見る。
  *
- * 1. アプリ本体を変えていれば、E2E のディレクトリを除いた状態で、いまある setup と check が通る（新しく置いたファイルが
- *    check の結果を変えて、壊れたアプリを通していないか）
+ * 1. アプリ本体を変えていれば、E2E のディレクトリを除いた状態で、いまある setup と check が通る
  * 2. そのままで 2 回続けて通り、プロセスを残さない
  * 3. 振る舞いごとに、アプリのコードを 1 か所だけ壊すと、起動のテストは通り、狙ったテストが落ちる。壊し方の案は、作業役とは
  *    別の読むだけの claude が出す。当てる・動かす・判定する・戻すのは、ここが決定論でする
@@ -14,6 +13,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isCheckConfigFile } from "./check-configs.ts";
 import type { OkloomConfig } from "./config.ts";
 import {
   appFilesOf,
@@ -40,8 +40,7 @@ export const MAX_BREAKS = 12;
 /** 振る舞い 1 つについて、1 巡で出させる案の数 */
 const PROPOSALS_PER_BEHAVIOR = 2;
 const MAX_SNIPPET = 2000;
-const LEFTOVER_UNVERIFIED =
-  "E2E がプロセスを残さないか：コマンドラインに worktree のパスを含むものだけを探しました";
+const LEFTOVER_UNVERIFIED = "E2E がプロセスを残さないか：残ったプロセスを調べ切れませんでした";
 
 export type Breakage = {
   /** 狙う振る舞いのテストの名前 */
@@ -124,7 +123,8 @@ export function breakageProblem(input: {
   const path = insidePath(breakage.path);
   if (path === null || !input.tracked.has(path)) return "git が管理するアプリのファイルではない";
   if (path.startsWith(declaration.directory)) return "E2E のファイルは壊さない";
-  if (path.startsWith(".") || input.isTest(path)) return "設定かテストのファイルは壊さない";
+  if (path.startsWith(".") || isCheckConfigFile(path) || input.isTest(path))
+    return "設定かテストのファイルは壊さない";
   if (isDependencyFile(path.slice(path.lastIndexOf("/") + 1)))
     return "依存の定義ファイルは壊さない";
   if (breakage.original === "" || breakage.original === breakage.replacement)
@@ -270,8 +270,8 @@ export async function checkFirstE2e(
     jobWarning: string | null = null,
   ): Promise<number> => {
     const swept = await sweepLeftoverProcesses({ dir, job, jobWarning, env: input.env });
-    if (jobWarning !== null && !unverified.some((text) => text.startsWith(LEFTOVER_UNVERIFIED)))
-      unverified.push(`${LEFTOVER_UNVERIFIED}（${jobWarning}）`);
+    if (swept.warning !== null && !unverified.some((text) => text.startsWith(LEFTOVER_UNVERIFIED)))
+      unverified.push(`${LEFTOVER_UNVERIFIED}（${swept.warning}）`);
     return swept.processes.length;
   };
   const all = async (stage: SandboxStage, commands: readonly string[]): Promise<string | null> => {

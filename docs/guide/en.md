@@ -235,14 +235,15 @@ The worker creates, inside one new directory, an E2E that starts the real app an
 
 - With the app as it is, the E2E passes twice in a row, leaves no process behind, and does not change the place where the user's data lives
 - When one place in the app's code is broken, the startup test still passes and the targeted test fails. The app is broken only inside a throwaway worktree, which is deleted afterwards. If the E2E still passes on the broken app, the worker has to fix it
-- The existing check passes and the existing dependency files (`package.json` and so on) are unchanged. Dependencies of the E2E tool go in a definition file inside the new directory
+- The existing check passes and the existing dependency files (`package.json` and so on) and the existing tests are unchanged. Changes outside the new directory are accepted only when the worker wrote a reason for them. Dependencies of the E2E tool go in a definition file inside the new directory
 
-The PR has a table of what was broken and which test failed, the changes to the app itself with reasons, the added dependencies, and a list of what is 「未確認」 (unverified). It is never merged automatically and always goes to a person with `okloom:needs-review`. In the following cases the PR says so under 「未確認」 and also gets `okloom:needs-human`.
+The PR has a table of what was broken and which test failed, the changes to the app itself with reasons, the added dependencies, and a list of what is 「未確認」 (unverified). It is never merged automatically and always goes to a person with `okloom:needs-review`. In the following cases the PR says so and also gets `okloom:needs-human`.
 
 - Okloom has no data on how to drive the framework (it does not refuse; the worker looks it up on the official pages), or the way to drive it on this OS was not verified while developing Okloom
 - There is an OS this machine cannot run, or the tool cannot write its results as JUnit XML
 - The app's data cannot be moved to a temporary directory. The E2E is then not run even once, so that the user's data is not touched
 - A check already fails on the base commit and was left out
+- Settings for types, lint or tests (`tsconfig.json`, for example) were changed. The top of the PR says so too
 
 After merging, run `okloom init --commands --run` again. An existing `.okloom/config.json` is not rewritten, so add the `setup` and `e2e` values shown in the PR. Not available in trial mode (`--local`).
 

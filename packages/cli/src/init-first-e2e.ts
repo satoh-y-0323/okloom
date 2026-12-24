@@ -19,16 +19,19 @@ import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { Budget } from "./budget.ts";
+import { isCheckConfigFile } from "./check-configs.ts";
 import type { Output } from "./cli.ts";
 import { discoverCommands, type ProjectCommands } from "./command-discovery.ts";
-import { CONFIG_FILE, isTestPath, type OkloomConfig, validateConfig } from "./config.ts";
+import { CONFIG_FILE, type OkloomConfig, validateConfig } from "./config.ts";
 import { e2eMethodsOf, e2ePlatformOf } from "./e2e-methods.ts";
 import {
+  appFilesOf,
   FIRST_E2E_EVIDENCE_DIR,
   FIRST_E2E_FILE,
   type FirstE2eDeclaration,
   firstE2eSections,
   firstE2eWorkerSection,
+  isTestFile,
   readFirstE2eDeclaration,
   verifyFirstE2e,
 } from "./first-e2e.ts";
@@ -73,6 +76,7 @@ import {
 import { repoViewOf } from "./stack-detect.ts";
 import { withoutStagingAliases } from "./staging.ts";
 import { chooseStrategy } from "./strategy.ts";
+import { discoverTestPaths } from "./test-paths.ts";
 import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
 
 const REMOTE = "origin";
@@ -191,6 +195,26 @@ function baseCommandsOf(target: Target): { setup: readonly string[]; check: read
   return { setup: of("setup"), check: of("check") };
 }
 
+/** いまあるテストの置き場所。設定の tests（なければ test-paths.ts の見つけ方）と、設定の e2e.tests */
+function testsOf(target: Target, root: string): readonly string[] {
+  const { own, project, discovered } = target;
+  const found =
+    own !== null && own.tests.length > 0
+      ? own.tests
+      : discoverTestPaths(
+          repoViewOf(root),
+          project.path,
+          baseCommandsOf(target).check.map((command) => ({
+            command,
+            file:
+              discovered.candidates.find((c) => c.command === command)?.sources[0]?.file ?? null,
+          })),
+          own?.e2e.tests ?? [],
+          project.workspaces,
+        ).found.map((f) => f.path);
+  return [...found, ...(own?.e2e.tests ?? [])];
+}
+
 /** この枠組みと OS について、始める前から分かっている未確認のこと */
 function knownUnverified(project: Project, platform: NodeJS.Platform): string[] {
   const methods = e2eMethodsOf(project);
@@ -275,6 +299,8 @@ type VerifyInput = {
   readonly base: string;
   readonly projectPath: string;
   readonly project: Project;
+  /** いまあるテストの置き場所 */
+  readonly tests: readonly string[];
   readonly deny: readonly string[];
   readonly timeoutMs: number;
 };
@@ -295,6 +321,8 @@ export function formatFirstE2ePullRequestBody(input: {
   readonly result: FirstE2eCheckResult;
   readonly checks: readonly string[];
   readonly dropped: readonly Dropped[];
+  /** 変えたファイルのうち、check の設定と見分けたもの（リポジトリのルートから） */
+  readonly checkConfigs: readonly string[];
   readonly unverified: readonly string[];
   readonly hasConfig: boolean;
   readonly platform: string;
@@ -313,6 +341,12 @@ export function formatFirstE2ePullRequestBody(input: {
     lines.push(
       ">",
       `> **次の check は、ベースのコミットで落ちるので外しました。** この PR では確かめていません: ${input.dropped.map((c) => `\`${c.command}\`（${c.outcome}）`).join("・")}`,
+    );
+  }
+  if (input.checkConfigs.length > 0) {
+    lines.push(
+      ">",
+      `> **check（型・lint・テスト）の設定を変えています。** いまある check を弱めていないか、差分を見てください: ${input.checkConfigs.map((p) => `\`${p}\``).join("・")}`,
     );
   }
   if (input.unverified.length > 0) {
@@ -568,10 +602,11 @@ async function build(input: {
     return 1;
   }
   const deny = own?.production.deny ?? [];
+  const tests = testsOf(target, stackRoot);
   const verifyFile = join(runDir, "verify.json");
   writeFileSync(
     verifyFile,
-    `${JSON.stringify({ base: base.commit, projectPath: projectDir, project, deny, timeoutMs } satisfies VerifyInput)}\n`,
+    `${JSON.stringify({ base: base.commit, projectPath: projectDir, project, tests, deny, timeoutMs } satisfies VerifyInput)}\n`,
   );
   const config = firstE2eConfigOf(
     own,
@@ -638,6 +673,11 @@ async function build(input: {
         `合格した E2E の宣言を読めません: ${read.ok ? "" : read.problems.join("、")}`,
       );
     const declaration = read.value;
+    const checkConfigs = appFilesOf({
+      declaration,
+      projectPath: projectDir,
+      changed: filesSince(worktree, base.commit).changed,
+    }).filter(isCheckConfigFile);
     const unverified = [
       ...checked.unverified,
       ...knownUnverified(project, process.platform),
@@ -733,6 +773,7 @@ async function build(input: {
         result: checked,
         checks: probed.check,
         dropped: probed.dropped,
+        checkConfigs,
         unverified,
         hasConfig: own !== null,
         platform: e2ePlatformOf(process.platform) ?? process.platform,
@@ -741,7 +782,7 @@ async function build(input: {
         costUsd: costs.length === 0 ? null : costs.reduce((sum, c) => sum + c, 0),
       }),
       labels:
-        unverified.length === 0 && probed.dropped.length === 0
+        unverified.length === 0 && probed.dropped.length === 0 && checkConfigs.length === 0
           ? [LABEL_NEEDS_REVIEW]
           : [LABEL_NEEDS_REVIEW, LABEL_NEEDS_HUMAN],
     });
@@ -786,11 +827,7 @@ async function build(input: {
             changed: filesSince(worktree, base.commit).changed,
             logDir,
             env: childEnv,
-            isTest: (path) =>
-              isTestPath(config, path) ||
-              /(^|\/)(tests?|__tests__|specs?)\/|[._-](test|spec)\.[^/]+$|(^|\/)test_[^/]+$/i.test(
-                path,
-              ),
+            isTest: (path) => isTestFile(path, tests),
             breaksLeft,
             say: output.stdout,
           });
@@ -853,6 +890,7 @@ export async function firstE2eVerifyCommand(
     project: input.project,
     projectPath: input.projectPath,
     ...filesSince(cwd, input.base),
+    tests: input.tests,
     deny: input.deny,
     execute: shellExecutor(scratch),
     timeoutMs: input.timeoutMs,

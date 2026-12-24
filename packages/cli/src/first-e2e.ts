@@ -18,6 +18,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix, resolve } from "node:path";
+import { matchesTestPattern, normalizeRelativePath } from "./config.ts";
 import {
   E2E_PLATFORMS,
   type E2eMethod,
@@ -238,15 +239,17 @@ export function readFirstE2eDeclaration(projectAbs: string): Parsed<FirstE2eDecl
 /**
  * 変えたファイルの確かめ（パスはリポジトリのルートから）。
  * - E2E はベースにない新しいディレクトリに置く
- * - ベースにある依存の定義ファイルは変えない。中に check のコマンドの定義が入ることがあり、変えられると、いまの check を
- *   空にして合格を装える。新しく作るのも、E2E のディレクトリの中だけ
- * - ほかのファイルの変更は、宣言の appChanges と一致する
+ * - ベースにある依存の定義ファイルは変えない。新しく作るのも、E2E のディレクトリの中だけ
+ * - いまあるテストは、宣言があっても書き換えない・消さない
+ * - ほかのファイルの変更（追加・書き換え・削除）は、宣言の appChanges と一致する
  */
 export function firstE2eChangeProblems(input: {
   readonly declaration: FirstE2eDeclaration;
   readonly projectPath: string;
   readonly changed: readonly string[];
   readonly baseFiles: readonly string[];
+  /** いまあるテストの置き場所（プロジェクトからのパターン。設定の tests と e2e.tests の形） */
+  readonly tests: readonly string[];
 }): string[] {
   const { declaration } = input;
   const prefix = input.projectPath === "." ? "" : `${input.projectPath}/`;
@@ -266,6 +269,14 @@ export function firstE2eChangeProblems(input: {
           ? `依存の定義ファイル ${path} を変えています。元に戻し、E2E の依存は ${declaration.directory} の中に作る定義ファイルに書いてください。アプリ本体に依存が要るなら、足さずに unverified に書いてください`
           : `依存の定義ファイル ${path} を ${declaration.directory} の外に作っています。中に移してください`,
       );
+    } else if (
+      base.has(path) &&
+      path.startsWith(prefix) &&
+      isTestFile(path.slice(prefix.length), input.tests)
+    ) {
+      problems.push(
+        `いまあるテスト ${path} を書き換えるか消しています。元に戻してください（理由があっても、この作業では変えられません）`,
+      );
     } else if (!declared.has(path)) {
       problems.push(
         `${path} を変えていますが、宣言の appChanges にありません。元に戻すか、E2E に要る理由を書いてください`,
@@ -276,6 +287,15 @@ export function firstE2eChangeProblems(input: {
     if (!outside.includes(path))
       problems.push(`appChanges の ${path} は、ベースから変わっていません`);
   return problems;
+}
+
+/** テストのファイルか。置き場所のパターンのほかに、よくある名前（ソースの隣に置くもの）も見る */
+export function isTestFile(path: string, tests: readonly string[]): boolean {
+  const normalized = normalizeRelativePath(path);
+  return (
+    (normalized !== null && tests.some((pattern) => matchesTestPattern(pattern, normalized))) ||
+    /(^|\/)(tests?|__tests__|specs?)\/|[._-](test|spec)\.[^/]+$|(^|\/)test_[^/]+$/i.test(path)
+  );
 }
 
 /** 変えたファイルのうち、E2E のディレクトリと宣言を除いたもの（アプリ本体の変更） */
@@ -447,6 +467,7 @@ export async function verifyFirstE2e(input: {
   readonly projectPath: string;
   readonly changed: readonly string[];
   readonly baseFiles: readonly string[];
+  readonly tests: readonly string[];
   readonly deny: readonly string[];
   readonly execute: Executor;
   readonly timeoutMs: number;
@@ -608,7 +629,8 @@ export function firstE2eWorkerSection(
     "- **アプリを初めて起動する前に**、アプリのデータの置き場所をコードと公式の文書で調べ、テストごとの一時ディレクトリに向ける方法を決める。環境変数を変えても、OS の決まった場所（利用者の本物のフォルダー）に書くアプリがある。向き先を変えられない、または変わったと確かめられないなら、アプリを起動せず、E2E を書いたうえで `notRunnable` に理由を書く",
     "- E2E は、ベースにない新しいディレクトリ 1 つの中に作る。E2E の道具の依存は、その中に新しく作る依存の定義ファイルに書いて版を固定する。いまある依存の定義ファイル（lock ファイルも）は変えない（検証ゲートが止める）。アプリ本体に依存が要るなら、足さずに `unverified` に何が要るかを書く",
     "- 依存の版は公式のレジストリで調べ、公開から 7 日以上たったものを選ぶ",
-    "- アプリ本体のコードは原則変えない。どうしても要るなら最小にし、`appChanges` にすべて書く",
+    "- アプリ本体のコードは原則変えない。どうしても要るなら最小にし、足した・変えた・消したファイルを `appChanges` にすべて書く（宣言のない変更は検証ゲートが止める）",
+    "- いまあるテストは書き換えず、消さない（宣言しても検証ゲートが止める）。型・lint・テストの設定を変えると、PR で分けて示して人に回す",
     "- コマンドはアプリのビルドを含める。Okloom はアプリのソースを変えてからこのコマンドだけを動かすので、古いビルドを使うと、壊しても落ちない E2E と判定する",
     "- 起動だけを確かめるテスト（`startup`）と、振る舞いごとのテスト（`behaviors`。1〜5 件）を分ける。起動のテストは、振る舞いのコードが壊れても通るようにする。1 つのテストが落ちても、残りのテストを動かす",
     "- 結果を JUnit XML に書く（`junit`）。testcase の name を、宣言のテストの名前と同じにする。道具が書けなければ null にする（未確認として人に回る）",

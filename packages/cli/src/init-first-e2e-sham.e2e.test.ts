@@ -1,6 +1,6 @@
 /**
  * 最初の E2E（`okloom init --first-e2e`。docs/decisions.md「#432」）の E2E のうち、合格を装う場合。いまある依存の
- * 定義ファイルの書き換え（中の check を空にできる）は検証ゲートが、アプリを壊しても落ちない E2E はランナーが見つけ、
+ * 定義ファイルの書き換えは検証ゲートが、アプリを壊しても落ちない E2E はランナーが見つけ、
  * どちらも作業役に直させる。
  */
 import assert from "node:assert/strict";

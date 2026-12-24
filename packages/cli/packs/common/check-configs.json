@@ -1,0 +1,258 @@
+{
+  "version": 1,
+  "description": "check（型・lint・テスト）の動きを決める設定ファイルの名前（最初の E2E を作る作業で変わっていれば、PR の目立つ所に分けて示し、人に回す。docs/decisions.md「#432」）。依存の定義ファイルは project-markers.json の dependencyFiles に書く。`*` は区切りをまたがない 0 文字以上。`/` を含む名前は、パスの終わりに合わせる。この一覧にない道具の設定は見分けられない",
+  "tools": [
+    {
+      "id": "typescript",
+      "name": "TypeScript",
+      "files": ["tsconfig.json", "tsconfig.*.json"],
+      "sources": [
+        {
+          "url": "https://www.typescriptlang.org/docs/handbook/tsconfig-json.html",
+          "title": "TypeScript: What is a tsconfig.json",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "biome",
+      "name": "Biome",
+      "files": ["biome.json", "biome.jsonc", ".biome.json", ".biome.jsonc"],
+      "sources": [
+        {
+          "url": "https://biomejs.dev/guides/configure-biome/",
+          "title": "Biome: Configure Biome",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "eslint",
+      "name": "ESLint",
+      "files": ["eslint.config.*"],
+      "sources": [
+        {
+          "url": "https://eslint.org/docs/latest/use/configure/configuration-files",
+          "title": "ESLint: Configuration Files",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "prettier",
+      "name": "Prettier",
+      "files": [".prettierrc", ".prettierrc.*", "prettier.config.*"],
+      "sources": [
+        {
+          "url": "https://prettier.io/docs/configuration",
+          "title": "Prettier: Configuration File",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "jest",
+      "name": "Jest",
+      "files": ["jest.config.*"],
+      "sources": [
+        {
+          "url": "https://jestjs.io/docs/configuration",
+          "title": "Jest: Configuring Jest",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "vitest",
+      "name": "Vitest",
+      "files": ["vitest.config.*"],
+      "sources": [
+        {
+          "url": "https://vitest.dev/config/",
+          "title": "Vitest: Config",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "pytest",
+      "name": "pytest",
+      "files": [
+        "pytest.ini",
+        ".pytest.ini",
+        "pytest.toml",
+        ".pytest.toml",
+        "tox.ini",
+        "conftest.py"
+      ],
+      "sources": [
+        {
+          "url": "https://docs.pytest.org/en/stable/reference/customize.html",
+          "title": "pytest: Configuration",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.pytest.org/en/stable/how-to/writing_plugins.html",
+          "title": "pytest: Writing plugins（conftest.py）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "ruff",
+      "name": "Ruff",
+      "files": ["ruff.toml", ".ruff.toml"],
+      "sources": [
+        {
+          "url": "https://docs.astral.sh/ruff/configuration/",
+          "title": "Ruff: Configuring Ruff",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "mypy",
+      "name": "mypy",
+      "files": ["mypy.ini", ".mypy.ini"],
+      "sources": [
+        {
+          "url": "https://mypy.readthedocs.io/en/stable/config_file.html",
+          "title": "mypy: The mypy configuration file",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "golangci-lint",
+      "name": "golangci-lint",
+      "files": [".golangci.*"],
+      "sources": [
+        {
+          "url": "https://golangci-lint.run/docs/configuration/file/",
+          "title": "golangci-lint: Configuration File",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "clippy",
+      "name": "Clippy",
+      "files": ["clippy.toml", ".clippy.toml"],
+      "sources": [
+        {
+          "url": "https://doc.rust-lang.org/clippy/configuration.html",
+          "title": "Clippy: Configuration",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "rustfmt",
+      "name": "rustfmt",
+      "files": ["rustfmt.toml", ".rustfmt.toml"],
+      "sources": [
+        {
+          "url": "https://github.com/rust-lang/rustfmt",
+          "title": "rustfmt: README（Configuring Rustfmt）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "dotnet-analyzers",
+      "name": ".NET のコード分析",
+      "files": [".editorconfig", ".globalconfig"],
+      "sources": [
+        {
+          "url": "https://learn.microsoft.com/en-us/dotnet/fundamentals/code-analysis/configuration-files",
+          "title": "Microsoft Learn: Configuration files for code analysis rules",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "dart-analyzer",
+      "name": "Dart の分析",
+      "files": ["analysis_options.yaml"],
+      "sources": [
+        {
+          "url": "https://dart.dev/tools/analysis",
+          "title": "Dart: Customizing static analysis",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "rubocop",
+      "name": "RuboCop",
+      "files": [".rubocop.yml"],
+      "sources": [
+        {
+          "url": "https://docs.rubocop.org/rubocop/1.80/configuration.html",
+          "title": "RuboCop: Configuration",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "phpunit",
+      "name": "PHPUnit",
+      "files": ["phpunit.xml", "phpunit.dist.xml", "phpunit.xml.dist"],
+      "sources": [
+        {
+          "url": "https://docs.phpunit.de/en/12.0/textui.html",
+          "title": "PHPUnit: The Command-Line Test Runner",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "phpstan",
+      "name": "PHPStan",
+      "files": ["phpstan.neon", "phpstan.neon.dist", "phpstan.dist.neon"],
+      "sources": [
+        {
+          "url": "https://phpstan.org/config-reference",
+          "title": "PHPStan: Config Reference",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "make",
+      "name": "make",
+      "files": ["Makefile", "makefile"],
+      "sources": [
+        {
+          "url": "https://pubs.opengroup.org/onlinepubs/9799919799/utilities/make.html",
+          "title": "POSIX: make",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "github-actions",
+      "name": "GitHub Actions",
+      "files": [".github/workflows/*"],
+      "sources": [
+        {
+          "url": "https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax",
+          "title": "GitHub Docs: Workflow syntax",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "gitlab-ci",
+      "name": "GitLab CI/CD",
+      "files": [".gitlab-ci.yml"],
+      "sources": [
+        {
+          "url": "https://docs.gitlab.com/ci/yaml/",
+          "title": "GitLab Docs: CI/CD YAML syntax reference",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    }
+  ]
+}
