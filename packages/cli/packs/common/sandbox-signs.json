@@ -1,0 +1,93 @@
+{
+  "version": 1,
+  "description": "サンドボックスの中で落ちたコマンドの出力から、原因の手がかりを読むための文（正規表現。大文字と小文字は区別しない）。手がかりは、直し方の案内と、作業役に直させずに人に回すかをベースのコミットと比べるときだけに使い、これだけでは合否を変えない。unwritable は書けなかったときの文、refusedSocket は UNIX ソケットへの接続を止められたときの文、noRoute は名前を引けないか外への経路がないときの文、loopback は同じマシンを指す宛先とポート（port の名前で取り出す）。どの言語の道具にも出る OS と C ライブラリの文を先に置き、道具が自分で書く文は、実物で確かめたものだけを足す（docs/decisions.md「#420」）",
+  "signs": [
+    {
+      "id": "unwritable",
+      "patterns": [
+        "\\bEPERM\\b",
+        "\\bEROFS\\b",
+        "operation not permitted",
+        "read-only file ?system",
+        "\\bnot writable\\b",
+        "\\bnot write-able\\b"
+      ],
+      "sources": [
+        {
+          "url": "https://man7.org/linux/man-pages/man3/errno.3.html",
+          "title": "errno(3): EPERM・EROFS",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/pypa/pip/main/src/pip/_internal/cli/base_command.py",
+          "title": "pip: キャッシュの置き場所が not writable のときの文",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/pypa/virtualenv/main/src/virtualenv/create/creator.py",
+          "title": "virtualenv（Poetry が使う）: 置き場所が not write-able のときの文",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "refusedSocket",
+      "patterns": ["\\bEPERM\\b", "operation not permitted"],
+      "sources": [
+        {
+          "url": "https://man7.org/linux/man-pages/man3/errno.3.html",
+          "title": "errno(3): EPERM",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "noRoute",
+      "patterns": [
+        "\\bEAI_AGAIN\\b",
+        "\\bENETUNREACH\\b",
+        "\\bEHOSTUNREACH\\b",
+        "temporary failure in name resolution",
+        "name or service not known",
+        "network is unreachable",
+        "no route to host",
+        "could not resolve host"
+      ],
+      "sources": [
+        {
+          "url": "https://raw.githubusercontent.com/bminor/glibc/master/sysdeps/posix/gai_strerror-strs.h",
+          "title": "glibc: 名前を引けないときの文",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://raw.githubusercontent.com/bminor/glibc/master/sysdeps/gnu/errlist.h",
+          "title": "glibc: ENETUNREACH・EHOSTUNREACH の文",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://docs.libuv.org/en/v1.x/errors.html",
+          "title": "libuv: エラーの名前（Node.js などが出力に書く）",
+          "retrievedAt": "2026-12-24"
+        },
+        {
+          "url": "https://curl.se/libcurl/c/libcurl-errors.html",
+          "title": "libcurl: CURLE_COULDNT_RESOLVE_HOST",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "loopback",
+      "patterns": [
+        "(?<![\\w.])(?:127(?:\\.\\d{1,3}){3}|localhost|\\[?::1\\]?)[\"')\\]]*(?:\\s*[:/,]\\s*|\\s+)(?:port\\s*[:=]?\\s*)?(?<port>\\d{1,5})(?![\\w.])"
+      ],
+      "sources": [
+        {
+          "url": "https://www.rfc-editor.org/rfc/rfc3986.txt",
+          "title": "RFC 3986 3.2: 宛先とポートの書き方（host \":\" port）",
+          "retrievedAt": "2026-12-24"
+        }
+      ]
+    }
+  ]
+}

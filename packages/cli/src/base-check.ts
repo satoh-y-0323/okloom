@@ -218,7 +218,7 @@ export async function runBaseCheck(options: {
           durationMs: Date.now() - startedAt,
           commands: ran,
           skippedBy: null,
-          reason: `ベースのコミットで check の ${command} が${what}（ログ: ${logFile}）${sandbox === null ? "" : `。${formatSandboxedFailure(sandbox)}`}${note === null ? "" : `。${note.text}`}`,
+          reason: `ベースのコミットで check の ${command} が${what}（ログ: ${logFile}）${sandbox === null ? "" : `。${formatSandboxedFailure(sandbox)}`}${note?.known === true ? `。${note.text}` : ""}`,
           ...(sandbox === null ? {} : { sandbox }),
         },
         stop: mode === "enforce",

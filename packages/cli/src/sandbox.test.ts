@@ -32,6 +32,7 @@ import {
   quoteArgv,
   registryHosts,
   SANDBOX_CWD_WRITABLE,
+  SANDBOX_UNKNOWN_FAILURE,
   SANDBOX_UNVERIFIED_LINUX,
   SANDBOX_UNVERIFIED_MACOS,
   type SandboxRecord,
@@ -617,6 +618,9 @@ test("止めた書き込みの記録がなければ、出力に出た OS のエ�
     `open ${home}/.local/share/demo/x.db: read-only file system`,
     `\u001b[31mtouch: ${home}/.colored\u001b[0m: Operation not permitted`,
     `Read-only file system (os error 30) at path "${home}/.cargo/.package-cache".`,
+    // 道具が自分で書く文（virtualenv・pip）。置き場所の記録が残らない（#420）
+    `create: error: argument dest: the destination . is not write-able at ${home}/.cache/pypoetry`,
+    `The directory '${home}/.cache/pip' or its parent directory is not owned or is not writable by the current user.`,
     // 書けないエラーではない・家の外・別のパスの途中・家そのもの・家の外に出るパス
     `ENOENT: no such file or directory, open '${home}/.missing'`,
     `cp: /etc/x: Operation not permitted`,
@@ -630,6 +634,8 @@ test("止めた書き込みの記録がなければ、出力に出た OS のエ�
     `${home}/.local/share/demo/x.db`,
     `${home}/.colored`,
     `${home}/.cargo/.package-cache`,
+    `${home}/.cache/pypoetry`,
+    `${home}/.cache/pip`,
   ]);
 
   const place = mkdtempSync(join(dir, "output-note-"));
@@ -1415,7 +1421,13 @@ test("取得先のうち誰でも中身を置けるものは、作業役の前�
   assert.ok(!lists.at(-1)?.includes("storage.googleapis.com"), JSON.stringify(lists));
   assert.ok(lists.at(-1)?.includes("cdn.playwright.dev"), JSON.stringify(lists));
   const log = join(project, "setup.log");
-  assert.equal(await session.failureNote(log), null);
+  // 心当たりがなくても、中で動いたことと確かめ方を書く（#420）
+  assert.deepEqual(await session.failureNote(log), {
+    text: SANDBOX_UNKNOWN_FAILURE,
+    unsupported: false,
+    known: false,
+    clues: [],
+  });
   fake.add(
     fake.ids.at(-1) ?? "",
     "deny network-outbound storage.googleapis.com:443 (許していない)",
@@ -1528,7 +1540,12 @@ test("中で落ちると分かっているものを、出力の印と OS で見�
     const other = await open(mode, platform, srt);
     (await other.wrapper("e2e", dir)?.wrap("e2e"))?.finish();
     const label = `${mode} ${platform} ${other.status}`;
-    assert.equal(await other.failureNote(log), null, label);
+    // enforce で中で動いたコマンドには、心当たりがなくても確かめ方を添える（#420）
+    const unknown = await other.failureNote(log);
+    if (mode === "enforce" && platform === "linux") {
+      assert.equal(unknown?.text, SANDBOX_UNKNOWN_FAILURE, label);
+      assert.deepEqual([unknown?.known, unknown?.unsupported], [false, false], label);
+    } else assert.equal(unknown, null, label);
     assert.deepEqual(other.workerNotes(), [], label);
     await other.close();
   }

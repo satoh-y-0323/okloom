@@ -99,7 +99,8 @@ import {
 } from "./mobile-platforms.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { productionCommandsIn } from "./production-commands.ts";
-import type { CommandWrapper, SandboxSession } from "./sandbox.ts";
+import type { CommandWrapper, SandboxFailureNote, SandboxSession } from "./sandbox.ts";
+import { type SandboxClue, sharedClues } from "./sandbox-signs.ts";
 import {
   assertWorktreeUnchanged,
   checkedCwd,
@@ -212,6 +213,45 @@ export type GateOptions = {
    * 渡し忘れを型で見つけるため、省略できない（docs/decisions.md「#372」）
    */
   readonly sandbox: SandboxSession | null;
+  /**
+   * E2E がやり直しでも落ち、サンドボックスの中で動かないためかもしれない手がかり（sandbox-signs.ts）があるとき、ベースの
+   * コミットの E2E を同じサンドボックスの中で動かして比べる（docs/decisions.md「#420」）。省略時は比べず、手がかりだけを
+   * 理由に添える
+   */
+  readonly sandboxProbe?: SandboxProbe | undefined;
+};
+
+/** ベースのコミットの E2E を、サンドボックスの中で動かした結果。1 回の実行で 1 度だけ動かして覚える */
+export type SandboxProbeRecord = {
+  readonly baseCommit: string;
+  /**
+   * same：作業役のコミットと同じ手がかりで落ちた。different：落ちたが手がかりが違う。passed：通った。
+   * not_run：動かせなかった（reason に理由）
+   */
+  readonly outcome: "same" | "different" | "passed" | "not_run";
+  /** 作業役のコミットの E2E の手がかり */
+  readonly clues: readonly SandboxClue[];
+  /** ベースのコミットの E2E の手がかり */
+  readonly baseClues: readonly SandboxClue[];
+  /** かかった時間。Issue の時間の上限に入る */
+  readonly durationMs: number;
+  /** 動かしたコマンド。ログは検証ゲートの出力先からの相対パス */
+  readonly commands: readonly {
+    readonly stage: "setup" | "e2e";
+    readonly command: string;
+    readonly exitCode: number | null;
+    readonly timedOut: boolean;
+    readonly logFile: string;
+  }[];
+  readonly reason: string | null;
+};
+
+/** 1 回の実行の、ベースとの比べの置き場所 */
+export type SandboxProbe = {
+  /** 動かした結果。まだなら null */
+  record: SandboxProbeRecord | null;
+  /** Issue の時間の上限の残り（ミリ秒） */
+  remainingMs(): number;
 };
 
 /** 再現テスト 1 つ（作業役の差分で、テストの置き場所の中で足した・書き換えたファイル） */
@@ -747,13 +787,14 @@ function removeEvidence(projectAbs: string, config: OkloomConfig): void {
 export async function runGate(options: GateOptions): Promise<GateResult> {
   const scope = options.sandbox?.scope("group") ?? null;
   try {
-    return await gateIn({ ...options, sandbox: scope });
+    return await gateIn({ ...options, sandbox: scope }, options.sandbox);
   } finally {
     scope?.release();
   }
 }
 
-async function gateIn(options: GateOptions): Promise<GateResult> {
+/** outer は、作業役のコミットのコマンドと依存のキャッシュを分けて、ベースのコミットの E2E を動かすためのもの */
+async function gateIn(options: GateOptions, outer: SandboxSession | null): Promise<GateResult> {
   const startedAt = new Date();
   const worktreeDir = resolve(options.worktreeDir);
   const outDir = resolve(options.outDir);
@@ -875,19 +916,24 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
   const mobileCommands = platformCommands(config, platforms.available);
   const e2eCommands = [...config.e2e.commands, ...mobileCommands];
   /** コマンドを包む口。スマホの OS ごとの E2E は、エミュレーターとシミュレーターが中で動かないのでサンドボックスの外で動かす（#348） */
-  const sandboxFor = (stage: CommandStage, command: string, cwd: string) => {
-    if (options.sandbox === undefined || options.sandbox === null) return null;
+  const sandboxFor = (
+    stage: CommandStage,
+    command: string,
+    cwd: string,
+    session: SandboxSession | null,
+  ) => {
+    if (session === null) return null;
     if (stage === "e2e" && mobileCommands.includes(command)) {
-      options.sandbox.outside(
+      session.outside(
         stage,
         command,
         "スマホの OS ごとの E2E は、エミュレーターとシミュレーターが中で動かないのでサンドボックスの外で動かしました",
       );
       return null;
     }
-    if (!isBaselineCommand(command)) return options.sandbox.wrapper(stage, cwd);
+    if (!isBaselineCommand(command)) return session.wrapper(stage, cwd);
     // 差分テストの報告だけは実行記録の置き場所に書く
-    return options.sandbox.wrapper(stage, cwd, { writable: [join(outDir, REPORTS_DIR)] });
+    return session.wrapper(stage, cwd, { writable: [join(outDir, REPORTS_DIR)] });
   };
 
   // 2. コミットされていない変更（ignore されたファイルと、証拠の置き場所の中の管理外のファイルは数えない）
@@ -980,6 +1026,8 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
     ["e2e", e2eCommands],
   ];
   for (const dir of ["logs", REPORTS_DIR]) mkdirSync(join(outDir, dir), { recursive: true });
+  /** 最後に落ちたコマンドの、サンドボックスの案内 */
+  let lastNote: SandboxFailureNote | null = null;
   /**
    * 1 つの段のコマンドを順に動かす。最初に落ちたものを返し、すべて通れば null。logSuffix はログの名前に足す。
    * at を渡すと、そのディレクトリで動かし、記録を at.sink に入れる（再現テストのベースのコミット。差分テストの
@@ -990,8 +1038,14 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
     list: readonly string[],
     timeoutMs: number,
     logSuffix: string,
-    at?: { readonly cwd: string; readonly sink: CommandRun[]; readonly logPrefix: string },
+    at?: {
+      readonly cwd: string;
+      readonly sink: CommandRun[];
+      readonly logPrefix: string;
+      readonly sandbox?: SandboxSession | null;
+    },
   ): Promise<GateFailure | null> => {
+    const session = at?.sandbox === undefined ? options.sandbox : at.sandbox;
     const sink = at?.sink ?? commands;
     const prefix = at?.logPrefix ?? "";
     for (const [index, command] of list.entries()) {
@@ -1008,7 +1062,7 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
         outputEncoding,
         {
           baselineReport: join(outDir, reportFile),
-          sandbox: sandboxFor(stage, command, at?.cwd ?? projectAbs),
+          sandbox: sandboxFor(stage, command, at?.cwd ?? projectAbs, session),
         },
       );
       sink.push({
@@ -1060,7 +1114,8 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
         };
       }
       if (failure !== null) {
-        const note = (await options.sandbox?.failureNote(join(outDir, logFile))) ?? null;
+        const note = (await session?.failureNote(join(outDir, logFile))) ?? null;
+        lastNote = note;
         if (note !== null) {
           failure = {
             ...failure,
@@ -1074,6 +1129,102 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
       if (failure !== null) return failure;
     }
     return null;
+  };
+  /** ベースのコミットの E2E を、同じサンドボックスの中で 1 回だけ動かす */
+  const probeBase = async (
+    probe: SandboxProbe,
+    clues: readonly SandboxClue[],
+  ): Promise<SandboxProbeRecord> => {
+    const begin = Date.now();
+    const ran: CommandRun[] = [];
+    const record = (
+      outcome: SandboxProbeRecord["outcome"],
+      baseClues: readonly SandboxClue[],
+      reason: string | null,
+    ): SandboxProbeRecord => ({
+      baseCommit: options.baseRef,
+      outcome,
+      clues,
+      baseClues,
+      durationMs: Date.now() - begin,
+      commands: ran.map((run) => ({
+        stage: run.stage === "setup" ? "setup" : "e2e",
+        command: run.command,
+        exitCode: run.exitCode,
+        timedOut: run.timedOut,
+        logFile: run.logFile,
+      })),
+      reason,
+    });
+    if (probe.remainingMs() <= 0) return record("not_run", [], "Issue の時間の上限に達しました");
+    const made = addBaseWorktree(worktreeDir, options.baseRef);
+    if (!made.ok) return record("not_run", [], made.error);
+    const scope = outer?.scope("group") ?? null;
+    try {
+      const at = {
+        cwd: resolve(made.baseDir, options.projectDir),
+        sink: ran,
+        logPrefix: "sandbox-base-",
+        sandbox: scope,
+      };
+      for (const [stage, list] of stages) {
+        if (stage === "check") continue;
+        const release =
+          stage === "e2e" && options.e2eTurn !== undefined ? await options.e2eTurn() : null;
+        let failure: GateFailure | null;
+        try {
+          const limit = options.timeoutMs?.[stage] ?? config.commandTimeoutSeconds * 1000;
+          failure = await runCommands(
+            stage,
+            list,
+            Math.max(1, Math.min(limit, probe.remainingMs())),
+            "",
+            at,
+          );
+        } finally {
+          release?.();
+        }
+        if (failure === null) continue;
+        if (stage === "setup") {
+          return record("not_run", [], `ベースのコミットで setup が落ちました: ${failure.reason}`);
+        }
+        const baseClues = lastNote?.clues ?? [];
+        const same = sharedClues(clues, baseClues).length > 0;
+        return record(same ? "same" : "different", baseClues, failure.reason);
+      }
+      return record("passed", [], null);
+    } finally {
+      scope?.release();
+      removeTempWorktree(worktreeDir, made.baseDir, made.scratch);
+    }
+  };
+  /**
+   * E2E が、サンドボックスの中で動かないためかもしれない手がかりで落ちたとき、ベースのコミットと比べる。同じ手がかりで
+   * 落ちれば、作業役の変更のせいではないので人に回す。ほかは今までどおり作業役にやり直させる（docs/decisions.md「#420」）
+   */
+  const compareWithBase = async (failure: GateFailure): Promise<GateFailure> => {
+    const probe = options.sandboxProbe;
+    const clues = lastNote?.clues ?? [];
+    if (probe === undefined || clues.length === 0) return failure;
+    probe.record ??= await probeBase(probe, clues);
+    const { outcome, baseClues, reason } = probe.record;
+    if (sharedClues(clues, baseClues).length > 0) {
+      return {
+        ...failure,
+        kind: "sandbox_unsupported",
+        reason: `${failure.reason}。作業役が変える前のベースのコミットの E2E も、同じサンドボックスの中で同じ手がかりで落ちました。作業役の変更のためではないので、やり直させずに人に回します`,
+      };
+    }
+    const found =
+      outcome === "passed"
+        ? "ベースのコミットの E2E は、同じサンドボックスの中で通りました"
+        : outcome === "not_run"
+          ? `ベースのコミットの E2E と比べられませんでした（${reason ?? "理由の記録なし"}）`
+          : "ベースのコミットの E2E も同じサンドボックスの中で落ちましたが、手がかりが違います";
+    return {
+      ...failure,
+      reason: `${failure.reason}。${found}。変更のために落ちたのかもしれないので、作業役にやり直させます`,
+    };
   };
   for (const [stage, list] of stages) {
     const mode = modeOf(stage);
@@ -1110,6 +1261,9 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
       if (stage === "e2e") evidence = collectEvidence(projectAbs, outDir, config.e2e.evidence);
     } finally {
       release?.();
+    }
+    if (failure !== null && stage === "e2e" && e2eRetry !== null) {
+      failure = await compareWithBase(failure);
     }
     if (failure !== null) {
       if (mode !== "observe") return finish(failure);
@@ -1186,20 +1340,9 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
   }
   const head = git(["rev-parse", "HEAD"], worktreeDir);
   if (!head.ok) return reproduceFail("git_error", head.error);
-  const scratch = mkdtempSync(join(tmpdir(), "okloom-repro-"));
-  const baseDir = join(scratch, "worktree");
-  const added = git(
-    ["worktree", "add", "--detach", "--quiet", baseDir, options.baseRef],
-    worktreeDir,
-  );
-  if (!added.ok) {
-    rmSync(scratch, { recursive: true, force: true });
-    return reproduceFail(
-      "git_error",
-      `ベースのコミットの一時的な worktree を作れません: ${added.error}`,
-    );
-  }
-  guardWorktree(baseDir);
+  const made = addBaseWorktree(worktreeDir, options.baseRef);
+  if (!made.ok) return reproduceFail("git_error", made.error);
+  const { baseDir, scratch } = made;
   const baseCommands: CommandRun[] = [];
   let baseFailure: GateFailure | null = null;
   try {
@@ -1274,7 +1417,28 @@ async function gateIn(options: GateOptions): Promise<GateResult> {
   return finish(null);
 }
 
-/** 再現テストに使った一時的な worktree を消す。消せなくても（Windows でファイルが使われているなど）ゲートは止めない */
+/** ベースのコミットの一時的な worktree を作る。終わったら removeTempWorktree で消す */
+function addBaseWorktree(
+  repoDir: string,
+  baseRef: string,
+):
+  | { readonly ok: true; readonly baseDir: string; readonly scratch: string }
+  | { readonly ok: false; readonly error: string } {
+  const scratch = mkdtempSync(join(tmpdir(), "okloom-base-"));
+  const baseDir = join(scratch, "worktree");
+  const added = git(["worktree", "add", "--detach", "--quiet", baseDir, baseRef], repoDir);
+  if (!added.ok) {
+    rmSync(scratch, { recursive: true, force: true });
+    return {
+      ok: false,
+      error: `ベースのコミットの一時的な worktree を作れません: ${added.error}`,
+    };
+  }
+  guardWorktree(baseDir);
+  return { ok: true, baseDir, scratch };
+}
+
+/** ベースのコミットの一時的な worktree を消す。消せなくても（Windows でファイルが使われているなど）ゲートは止めない */
 function removeTempWorktree(repoDir: string, dir: string, scratch: string): void {
   git(["worktree", "remove", "--force", dir], repoDir);
   try {

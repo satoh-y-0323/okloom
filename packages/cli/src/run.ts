@@ -119,6 +119,7 @@ import {
   type JudgedE2eTest,
   type RecordedBaseline,
   runGate,
+  type SandboxProbe,
   STAGE_LABELS,
 } from "./gate.ts";
 import { describeRunningHarness } from "./harness.ts";
@@ -2146,6 +2147,11 @@ async function runAttempts(
   const saveSandbox = (): void => {
     if (sandbox.status !== "off") log.update({ sandbox: sandbox.record() });
   };
+  /** サンドボックスの中で動かないためかもしれない E2E の失敗を、ベースのコミットと比べた結果。試行の間で使い回す（#420） */
+  const sandboxProbe: SandboxProbe = {
+    record: null,
+    remainingMs: () => budget.status().remainingMs,
+  };
   const beforeSetup = stopIfSignaled("setup");
   if (beforeSetup !== undefined) return beforeSetup;
   // 作業役を起動する前に、設定の setup で依存を入れる。落ちたら作業役を起動せず、試行も使わずに環境の失敗として
@@ -2462,10 +2468,14 @@ async function runAttempts(
       e2eTurn: context.e2eTurn,
       reproduction,
       sandbox,
+      sandboxProbe,
       // PoC の試作と新規アプリの骨組みは、ランナーが組んだ設定で動かす（decisions.md「#344」「#346」）
       ...(poc === null && scaffold === null ? {} : { config }),
     });
     const gateSummary = summarizeGate(gateDir, gate);
+    if (sandboxProbe.record !== null && log.record.sandboxProbe === undefined) {
+      log.update({ sandboxProbe: sandboxProbe.record });
+    }
     // サンドボックスの記録を、PR の本文と人に回すときに読めるよう、ゲートのたびに書き直す（#348）
     saveSandbox();
     if (gate.e2eRetry !== null) {

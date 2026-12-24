@@ -159,7 +159,7 @@ function gate(
   repo: string,
   base: string,
   extra: Partial<
-    Pick<Gate.GateOptions, "timeoutMs" | "outDir" | "outputEncoding" | "sandbox">
+    Pick<Gate.GateOptions, "timeoutMs" | "outDir" | "outputEncoding" | "sandbox" | "sandboxProbe">
   > = {},
 ) {
   return runGate({
@@ -401,19 +401,19 @@ test("E2E がその場限りで落ちたら、同じコミットで 1 回やり�
   assert.match(formatGateReport(result), /\*\*E2E のやり直し\*\*[\s\S]*Protocol error/);
 });
 
-test("サンドボックスの中では動かないと分かっているもので落ちたら、E2E をやり直さず、作業役に直させない種類で止める（#407）", async () => {
-  const { repo, base } = worked("e2e-unsupported", "flaky");
-  const logs: string[] = [];
-  const session: Sandbox.SandboxSession = {
+/** コマンドを包まずに、落ちたときの案内だけを差し替えるサンドボックス */
+function fakeSession(
+  failureNote: Sandbox.SandboxSession["failureNote"],
+  onScope: () => void = () => {},
+): Sandbox.SandboxSession {
+  return {
     status: "active",
     wrapper: () => null,
     scope() {
+      onScope();
       return { ...this, release: () => {} };
     },
-    failureNote: async (logPath) => {
-      logs.push(readFileSync(logPath, "utf8"));
-      return { text: "中では動かない", unsupported: true };
-    },
+    failureNote,
     workerNotes: () => [],
     outside: () => {},
     unrouted: () => {},
@@ -421,6 +421,15 @@ test("サンドボックスの中では動かないと分かっているもの�
     settle: async () => {},
     close: async () => {},
   };
+}
+
+test("サンドボックスの中では動かないと分かっているもので落ちたら、E2E をやり直さず、作業役に直させない種類で止める（#407）", async () => {
+  const { repo, base } = worked("e2e-unsupported", "flaky");
+  const logs: string[] = [];
+  const session = fakeSession(async (logPath) => {
+    logs.push(readFileSync(logPath, "utf8"));
+    return { text: "中では動かない", unsupported: true, known: true, clues: [] };
+  });
   const result = await gate(repo, base, { sandbox: session });
 
   assert.equal(result.ok, false);
@@ -430,6 +439,93 @@ test("サンドボックスの中では動かないと分かっているもの�
   assert.equal(result.e2eRetry, null);
   assert.equal(logs.length, 1);
   assert.match(logs[0] ?? "", /Protocol error/);
+});
+
+test("手がかりのある E2E の失敗は、ベースも同じ手がかりで落ちるときだけ人に回す。ベースは 1 回だけ動かす（#420）", async () => {
+  const clue = { kind: "localhost", target: "5432" } as const;
+  const clued = (scopes: string[] = []) =>
+    fakeSession(
+      async () => ({ text: "手がかり", unsupported: false, known: true, clues: [clue] }),
+      () => scopes.push("scope"),
+    );
+  const probeOf = (remainingMs = 60_000): Gate.SandboxProbe => ({
+    record: null,
+    remainingMs: () => remainingMs,
+  });
+
+  // ベースでは通る：作業役の変更のためかもしれないので、今までどおりやり直させる
+  const { repo, base } = worked("probe-passed", "bad-e2e");
+  const scopes: string[] = [];
+  const probe = probeOf();
+  const passed = await gate(repo, base, { sandbox: clued(scopes), sandboxProbe: probe });
+  assert.equal(passed.failure?.kind, "command_failed");
+  assert.match(
+    passed.failure?.reason ?? "",
+    /手がかり.*ベースのコミットの E2E は.*通りました.*やり直させます/,
+  );
+  assert.equal(probe.record?.outcome, "passed");
+  assert.deepEqual(
+    probe.record?.commands.map((c) => [c.stage, c.exitCode, c.logFile]),
+    [
+      ["setup", 0, "logs/sandbox-base-setup-1.log"],
+      ["e2e", 0, "logs/sandbox-base-e2e-1.log"],
+    ],
+  );
+  // ゲートの範囲とは別の範囲で動かし、依存のキャッシュを分け合わない
+  assert.equal(scopes.length, 2);
+  assert.equal(git(["worktree", "list"], repo).split("\n").filter(Boolean).length, 1);
+
+  // 2 回目の試行では、覚えた結果を使う
+  const first = probe.record;
+  await gate(repo, base, { sandbox: clued(scopes), sandboxProbe: probe });
+  assert.equal(probe.record, first);
+  assert.equal(scopes.length, 3);
+
+  // ベースも同じ手がかりで落ちる
+  write(repo, { "app/src/extra.txt": "x\n" });
+  const broken = commit(repo, "E2E が落ちるベースの上の変更");
+  const bad = git(["rev-parse", `${broken}~1`], repo).trim();
+  const same = await gate(repo, bad, { sandbox: clued(), sandboxProbe: probeOf() });
+  assert.equal(same.failure?.kind, "sandbox_unsupported");
+  assert.match(
+    same.failure?.reason ?? "",
+    /ベースのコミットの E2E も.*同じ手がかりで落ちました.*人に回します/,
+  );
+  assert.equal(same.e2eRetry?.passed, false);
+
+  // 落ちたが手がかりが違う
+  let calls = 0;
+  const changing = fakeSession(async () => {
+    calls += 1;
+    const target = calls <= 2 ? "5432" : "6379";
+    return {
+      text: "手がかり",
+      unsupported: false,
+      known: true,
+      clues: [{ kind: "localhost", target }],
+    };
+  });
+  const other = await gate(repo, bad, { sandbox: changing, sandboxProbe: probeOf() });
+  assert.equal(other.failure?.kind, "command_failed");
+  assert.match(other.failure?.reason ?? "", /手がかりが違います/);
+
+  // Issue の時間の上限に達していれば動かさない。手がかりがなければ比べない
+  const late = probeOf(0);
+  const skipped = await gate(repo, bad, { sandbox: clued(), sandboxProbe: late });
+  assert.equal(skipped.failure?.kind, "command_failed");
+  assert.match(skipped.failure?.reason ?? "", /比べられませんでした（Issue の時間の上限/);
+  assert.deepEqual(late.record?.commands, []);
+  const unclued = probeOf();
+  const plain = fakeSession(async () => ({
+    text: "中で動かしました",
+    unsupported: false,
+    known: false,
+    clues: [],
+  }));
+  const unknown = await gate(repo, bad, { sandbox: plain, sandboxProbe: unclued });
+  assert.equal(unknown.failure?.kind, "command_failed");
+  assert.match(unknown.failure?.reason ?? "", /中で動かしました/);
+  assert.equal(unclued.record, null);
 });
 
 test("E2E が observe なら、落ちてもやり直さない", async () => {
