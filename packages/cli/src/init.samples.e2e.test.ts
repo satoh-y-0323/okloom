@@ -235,6 +235,8 @@ for (const name of ["web-ts", "cli-py", "api-ts", "cloud-py", "desktop-ts", "mob
     const evalGap = project.gaps.find((g) => g.kind.startsWith("eval-set-"));
     assert.equal(evalGap?.kind, "eval-set-invalid");
     assert.match(evalGap?.message ?? "", /base: コミット [0-9a-f]{40} がリポジトリにありません/);
+    // modes は比べない。本物の道具がサンドボックスの中で通るかは機械による（CI のサンプルのジョブには srt がなく、
+    // 案に入らない）。案に入る条件は init-commands.e2e.test.ts と init-sandbox.e2e.test.ts が確かめる（#420）
     const hand = JSON.parse(readFileSync(join(repoRoot, handConfig), "utf8"));
     assert.deepEqual(project.config.setup, hand.setup);
     assert.deepEqual(project.config.check, hand.check);

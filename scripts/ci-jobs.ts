@@ -75,6 +75,7 @@ export const SAMPLES_E2E_PATHS: readonly string[] = [
   "packages/cli/src/any-language.samples.e2e.test.ts",
   "packages/cli/src/testing/any-language-e2e-fixture.ts",
   "packages/cli/src/testing/cli-run.ts",
+  "packages/cli/src/testing/enforce-draft.ts",
   "packages/cli/src/testing/fake-claude.ts",
   "packages/cli/src/testing/fake-gh.ts",
   // 検証ゲート

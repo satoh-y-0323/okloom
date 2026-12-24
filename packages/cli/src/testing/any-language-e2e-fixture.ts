@@ -14,6 +14,7 @@ import type { DraftConfig, ReadinessFile } from "../readiness.ts";
 import { readRunRecords, runsDirOf } from "../records.ts";
 import type { ManualCommand, StackFile } from "../stack.ts";
 import { type CliRun, fakeLogs, runCli } from "./cli-run.ts";
+import { expectedDraftModes } from "./enforce-draft.ts";
 import type { FakeRun } from "./fake-claude.ts";
 
 const { NODE_TEST_CONTEXT: _, ...baseEnv } = process.env;
@@ -72,6 +73,7 @@ export type AnyLanguageCase = {
   readonly protects: readonly string[];
   /** 作業役が直すファイルと中身 */
   readonly change: readonly [string, string];
+  /** 本物の道具で動かすときの 1 回の起動の上限 */
   readonly timeoutMs?: number;
 };
 
@@ -143,6 +145,14 @@ export function flow(c: AnyLanguageCase): void {
   assert.deepEqual(project.configProblems, [], ran.detail);
   const { setup, check, e2e } = project.config;
   assert.deepEqual({ setup, check, e2e }, c.draft, ran.detail);
+  // 案に enforce が入るかは環境で決まり、後の okloom run --local のサンドボックスのモードも変わる（#420）。
+  // 本物の道具が中で通るかは、道具とその機械のキャッシュによるので決めない
+  if (c.timeoutMs === undefined)
+    assert.deepEqual(
+      project.config.modes,
+      expectedDraftModes(project, repo, ran.detail),
+      ran.detail,
+    );
   for (const path of c.protects)
     assert.ok(project.config.protectedPaths.includes(path), `${path}\n${ran.detail}`);
 

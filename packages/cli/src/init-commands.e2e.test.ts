@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import type { ReadinessFile } from "./readiness.ts";
 import { runCli } from "./testing/cli-run.ts";
+import { expectedDraftModes } from "./testing/enforce-draft.ts";
 
 const workDir = mkdtempSync(join(tmpdir(), "okloom-init-commands-e2e-"));
 after(() => rmSync(workDir, { recursive: true, force: true }));
@@ -176,6 +177,8 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
     project.gaps.map((g) => g.kind),
     ["check-not-passing", "flaky", "eval-set-missing", "tests-missing"],
   );
+  // enforce の確かめは srt の効く環境でだけ通る。環境ごとの期待値は expectedDraftModes（#420）
+  const modes = expectedDraftModes(project, workDir, run.detail);
   assert.deepEqual(project.config, {
     version: 1,
     setup: ["npm ci"],
@@ -186,6 +189,7 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
     maxFailures: 3,
     approval: { maxChangedFiles: 10, maxChangedLines: 300 },
     profile: "agile",
+    ...(modes === undefined ? {} : { modes }),
   });
   assert.deepEqual(project.configProblems, []);
 
