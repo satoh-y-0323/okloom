@@ -18,6 +18,7 @@ import type { ProjectPacks } from "./init-packs.ts";
 import type { DraftConfig, Outcome, ProjectReport, ReadinessFile } from "./readiness.ts";
 import { DEFAULT_APPROVAL, verdictLabel } from "./readiness.ts";
 import { cell, clip, fence, PR_BODY_MAX_CHARS } from "./report.ts";
+import { enforceLines } from "./sandbox-enforce.ts";
 import { observationLines } from "./sandbox-observe.ts";
 import {
   type Evidence,
@@ -1128,6 +1129,18 @@ function sandboxSection(input: LayerPullRequestInput): string[] {
   return lines.length === 0 ? [] : ["### サンドボックスの接続先（`sandbox.allow`）", "", ...lines];
 }
 
+/** 設定の案を enforce のサンドボックスで動かした結果の節（docs/decisions.md「#420」）。確かめたプロジェクトがなければ空 */
+function enforceSection(input: LayerPullRequestInput): string[] {
+  const lines = input.materials.projects.flatMap(({ project, report }) =>
+    report?.sandboxEnforce === undefined
+      ? []
+      : [`プロジェクト \`${project.path}\`：`, "", ...enforceLines(report.sandboxEnforce), ""],
+  );
+  return lines.length === 0
+    ? []
+    : ["### サンドボックスの enforce（`modes.sandbox`）", "", ...lines];
+}
+
 /** プロジェクト層の PR の本文 */
 export function formatLayerPullRequestBody(input: LayerPullRequestInput): string {
   const proposals = input.files.filter((f) => f.placement === "proposal");
@@ -1208,6 +1221,7 @@ export function formatLayerPullRequestBody(input: LayerPullRequestInput): string
     ...incidentSection(input),
     "",
     ...sandboxSection(input),
+    ...enforceSection(input),
     "### 人が確かめるべき点",
     "",
     "- [ ] この PR の中身で、プロジェクトの check が通る（上の「この PR の中身で動かした check」）",
@@ -1215,7 +1229,12 @@ export function formatLayerPullRequestBody(input: LayerPullRequestInput): string
     "- [ ] `.okloom/config.json` の setup・check・E2E と証拠の置き場所が、無人運転で動かしてよいコマンドである",
     "- [ ] `.okloom/config.json` の `protectedPaths` に、作業役に変えさせたくない場所（E2E のテスト・依存・道具の設定）が入っている。`issueLabels` が運用に合っている",
     "- [ ] `.okloom/config.json` の `approval`（上の「承認判定の規則」）の範囲で、人を待たずに自動マージしてよい",
-    ...(input.materials.projects.some((p) => p.report?.config.sandbox !== undefined)
+    ...(input.materials.projects.some((p) => p.report?.config.modes?.sandbox === "enforce")
+      ? [
+          "- [ ] `.okloom/config.json` の `modes.sandbox` を `enforce` にしてよい（上の「サンドボックスの enforce」。確かめた機械と違う OS で動かすなら、その機械でも確かめる）",
+        ]
+      : []),
+    ...(input.materials.projects.some((p) => p.report?.config.sandbox?.allow !== undefined)
       ? [
           "- [ ] `.okloom/config.json` の `sandbox.allow` の接続先を、作業役を含むすべての段に許してよい",
         ]

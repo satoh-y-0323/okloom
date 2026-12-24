@@ -187,7 +187,7 @@ import {
   shouldQuarantine,
 } from "./quarantine.ts";
 import { shellExecutor } from "./readiness.ts";
-import { judgeRunReadiness } from "./ready.ts";
+import { judgeRunReadiness, runEnforceNotice } from "./ready.ts";
 import {
   type AttemptRecord,
   type EnvironmentFailureRecord,
@@ -1097,6 +1097,8 @@ async function executeRun(
       `okloom run: 警告: プロジェクト ${projectDir} は準備完了ではありません（止めずに進みます。okloom ready で詳しく確かめられます）\n${readiness.reasons.map((r) => `  - ${r}\n`).join("")}`,
     );
   }
+  const enforceNotice = runEnforceNotice(repoRoot, projectDir, config);
+  if (enforceNotice !== null) output.stderr(`okloom run: 警告: ${enforceNotice}\n`);
   // スタックの版ごとの注意点（確定した .okloom/stack.json に合うスタックパック。decisions.md M3 #93）
   const stackNotes = stackNotesAtRef({
     repoDir: repoRoot,

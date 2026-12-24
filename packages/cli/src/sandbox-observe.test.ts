@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
+import { DEFAULT_MODES, validateConfig } from "./config.ts";
+import { withBaselineCommand } from "./init-baseline.ts";
 import { commandsCommand } from "./init-commands.ts";
 import type { Executor, ReadinessFile } from "./readiness.ts";
+import { runEnforceNotice } from "./ready.ts";
 import {
   installedSrtVersion,
   openSandbox,
@@ -14,6 +17,7 @@ import {
   type Srt,
   srtGuide,
 } from "./sandbox.ts";
+import { ENFORCE_LIMITS, enforceMachineNotice } from "./sandbox-enforce.ts";
 import { classifyHosts, coveredBy, notAddedReason, OBSERVE_LIMITS } from "./sandbox-observe.ts";
 import { type StackFile, writeStackFile } from "./stack.ts";
 import { detectStacks, repoViewOf } from "./stack-detect.ts";
@@ -95,8 +99,11 @@ test("installedSrtVersion と srtGuide：入っているか・版・入れ方・
   assert.match(brief, /入っていない.*okloom init --commands/);
 });
 
-/** 偽の srt。コマンドを包むときに、決まった接続先へつないだことにする */
-function fakeSrt(connections: Readonly<Record<string, readonly [string, number][]>>): Srt {
+/** 偽の srt。コマンドを包むときに、決まった接続先へつないだことにする。strict（enforce）でなければ、止めないことを確かめる */
+function fakeSrt(
+  connections: Readonly<Record<string, readonly [string, number][]>>,
+  strict: boolean,
+): Srt {
   let ask: ((params: { host: string; port?: number }) => Promise<unknown>) | undefined;
   return {
     SandboxManager: {
@@ -109,7 +116,8 @@ function fakeSrt(connections: Readonly<Record<string, readonly [string, number][
         // 効くかの確かめ（true）は、どの OS のシェルでも通るコマンドにする
         if (options === undefined) return "node --version";
         for (const [host, port] of connections[command] ?? []) {
-          assert.equal(await ask?.({ host, port }), true, "observe は止めない");
+          const allowed = await ask?.({ host, port });
+          if (!strict) assert.equal(allowed, true, "observe は止めない");
         }
         return command;
       },
@@ -139,14 +147,20 @@ function git(args: readonly string[], cwd: string): void {
   assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
 }
 
-/** 偽のプロジェクトで `--commands --run` を動かす。failInside・failOutside は、中と外で落ちるコマンド */
+/**
+ * 偽のプロジェクトで `--commands --run` を動かす。failInside・failOutside は、中（observe と enforce）と外で落ちるコマンド。
+ * failEnforce は、設定の案を enforce で確かめるときだけ落ちるコマンドと、その出力
+ */
 async function runInit(
   name: string,
   options: {
     readonly connections?: Readonly<Record<string, readonly [string, number][]>>;
     readonly failInside?: readonly string[];
     readonly failOutside?: readonly string[];
+    readonly failEnforce?: Readonly<Record<string, string>>;
     readonly sandbox?: Record<string, unknown>;
+    readonly modes?: Record<string, unknown>;
+    readonly scripts?: Record<string, string>;
     readonly observeSandbox?: boolean;
     readonly platform?: NodeJS.Platform;
     readonly srtVersion?: string;
@@ -157,11 +171,11 @@ async function runInit(
     "package.json": JSON.stringify({
       name: "app",
       private: true,
-      scripts: { lint: "lint", test: "test", e2e: "e2e" },
+      scripts: options.scripts ?? { lint: "lint", test: "test", e2e: "e2e" },
     }),
     "package-lock.json": JSON.stringify({ name: "app", lockfileVersion: 3, packages: {} }),
     ".gitignore": "reports/\n",
-    ...(options.sandbox === undefined
+    ...(options.sandbox === undefined && options.modes === undefined
       ? {}
       : {
           ".okloom/config.json": JSON.stringify({
@@ -170,7 +184,8 @@ async function runInit(
             e2e: { commands: ["npm run e2e"], evidence: ["reports/"] },
             protectedPaths: [],
             issueLabels: ["okloom"],
-            sandbox: options.sandbox,
+            ...(options.sandbox === undefined ? {} : { sandbox: options.sandbox }),
+            ...(options.modes === undefined ? {} : { modes: options.modes }),
           }),
         }),
   });
@@ -189,14 +204,22 @@ async function runInit(
   };
   writeStackFile(repo, stack);
   const calls: string[] = [];
-  const execute: Executor = async (command, cwd, _timeout, sandbox) => {
+  const enforcedIn = new Set<string>();
+  const execute: Executor = async (command, cwd, _timeout, sandbox, log) => {
     const wrapped = await sandbox?.wrap(command);
     wrapped?.finish();
-    calls.push(`${sandbox === undefined ? "外" : "中"} ${command}`);
+    // enforce で確かめるときだけ、ログの置き場所を渡す
+    calls.push(`${log !== undefined ? "enforce" : sandbox === undefined ? "外" : "中"} ${command}`);
+    if (log !== undefined) enforcedIn.add(cwd);
     if (command === "npm run e2e") write(cwd, { "reports/result.txt": String(calls.length) });
     const failing = sandbox === undefined ? options.failOutside : options.failInside;
+    const enforceOutput = log === undefined ? undefined : options.failEnforce?.[command];
+    if (log !== undefined && enforceOutput !== undefined) {
+      mkdirSync(dirname(log), { recursive: true });
+      writeFileSync(log, enforceOutput);
+    }
     return {
-      exitCode: failing?.includes(command) === true ? 1 : 0,
+      exitCode: failing?.includes(command) === true || enforceOutput !== undefined ? 1 : 0,
       signal: null,
       timedOut: false,
       spawnError: null,
@@ -223,7 +246,7 @@ async function runInit(
           ...o,
           srtVersion: () => options.srtVersion ?? SRT_VERSION,
           platform: options.platform ?? "linux",
-          loadSrt: async () => fakeSrt(options.connections ?? {}),
+          loadSrt: async () => fakeSrt(options.connections ?? {}, o.mode === "enforce"),
         }),
     },
     { stdout: say, stderr: say },
@@ -234,7 +257,7 @@ async function runInit(
   ) as ReadinessFile;
   const project = file.projects[0];
   assert.ok(project !== undefined, text);
-  return { text, calls, project };
+  return { repo, file, text, calls, project, enforcedIn: [...enforcedIn] };
 }
 
 test("--commands --run：observe で止めるはずだった接続先を、根拠付きで設定の案の sandbox.allow に足す（#374）", async () => {
@@ -268,6 +291,12 @@ test("--commands --run：observe で止めるはずだった接続先を、根�
     "中 npm run lint",
     "中 npm run test",
     "中 npm run e2e",
+    // 続けて、設定の案を enforce で確かめる（#420）
+    "enforce npm ci",
+    "enforce npm ci",
+    "enforce npm run lint",
+    "enforce npm run test",
+    "enforce npm run e2e",
   ]);
   assert.deepEqual(project.config.sandbox, {
     allow: [
@@ -319,7 +348,7 @@ test("--commands --run：setup が中で落ちたら外で動かし直し、sand
   assert.ok(!calls.includes("中 npm run e2e"));
   assert.deepEqual(project.sandbox?.outside, ["e2e"]);
   // 案が 0 件でも、見えない接続先があることを示す
-  assert.equal(project.config.sandbox, undefined);
+  assert.deepEqual(project.config.sandbox, { outside: ["e2e"] });
   assert.match(text, /足す接続先は見つからなかった/);
   assert.ok(text.includes(OBSERVE_LIMITS), text);
 });
@@ -334,6 +363,10 @@ test("--commands --run：効かない環境では理由を 1 回示し、いま�
     calls.join("\n"),
   );
   assert.equal(project.sandbox, undefined);
+  assert.equal(project.sandboxEnforce?.status, "unverified");
+  assert.match(project.sandboxEnforce.reasons[0] ?? "", /Windows のネイティブでは効きません/);
+  assert.equal(project.config.modes, undefined);
+  assert.match(text, /enforce で動くかは未確認/);
   assert.deepEqual(project.config.sandbox, { allow: ["worker-only.example.com"] });
   assert.equal(text.split("サンドボックスが効かないので").length, 2, text);
   assert.match(text, /Windows のネイティブでは効きません/);
@@ -341,15 +374,139 @@ test("--commands --run：効かない環境では理由を 1 回示し、いま�
 
 test("srt の版が確かめた版と違えば、observe で動かすときに 1 回知らせる（#382）", async () => {
   const other = await runInit("srt-version", { srtVersion: "0.0.99" });
-  assert.equal(other.text.split("sandbox-runtime は 0.0.99 で").length, 2, other.text);
+  assert.equal(other.text.split("サンドボックスの警告: ").length, 2, other.text);
+  assert.match(other.text, /サンドボックスの警告: .*sandbox-runtime は 0\.0\.99 で/);
   assert.ok(other.text.includes(`npm install ${SRT_PACKAGE}@${SRT_VERSION}`), other.text);
   assert.notEqual(other.project.sandbox, undefined);
+  // 確かめていない版で通っても、enforce を案に入れない（#420）
+  assert.equal(other.project.sandboxEnforce?.status, "unverified");
+  assert.equal(other.project.config.modes, undefined);
   const same = await runInit("srt-same", {});
   assert.doesNotMatch(same.text, /サンドボックスの警告/);
 });
 
 test("observeSandbox でなければ（骨組み）、案内も observe もしない", async () => {
-  const { text, calls } = await runInit("scaffold", { observeSandbox: false });
+  const { text, calls, project } = await runInit("scaffold", { observeSandbox: false });
+  assert.equal(project.sandboxEnforce, undefined);
   assert.ok(calls.every((c) => c.startsWith("外 ")));
   assert.doesNotMatch(text, /サンドボックス/);
+});
+
+test("設定の案が enforce で全部通れば、案に modes.sandbox: enforce を入れ、段ごとの合否・OS・srt の版を残す（#420）", async () => {
+  const { text, project, enforcedIn } = await runInit("enforce-pass", {
+    connections: { "npm run lint": [["api.example.com", 443]] },
+  });
+  assert.deepEqual(project.config.modes, { sandbox: "enforce" });
+  assert.deepEqual(project.configProblems, []);
+  const check = project.sandboxEnforce;
+  assert.deepEqual(
+    [check?.status, check?.platform, check?.srt, check?.reasons, check?.written],
+    ["passed", process.platform, SRT_VERSION, [], null],
+  );
+  assert.deepEqual(
+    check?.commands.map((c) => [c.stage, c.command, c.outcome, c.note]),
+    [
+      ["base-setup", "npm ci", "pass", null],
+      ["setup", "npm ci", "pass", null],
+      ["check", "npm run lint", "pass", null],
+      ["check", "npm run test", "pass", null],
+      ["e2e", "npm run e2e", "pass", null],
+    ],
+  );
+  assert.ok(text.includes(ENFORCE_LIMITS), text);
+  // okloom run と同じ、Okloom のホームの下の worktree で動かし、終わったら消す
+  assert.equal(enforcedIn.length, 1);
+  const home = process.env.OKLOOM_HOME ?? "";
+  assert.ok(home !== "" && enforcedIn[0]?.startsWith(home), enforcedIn[0]);
+  assert.equal(existsSync(enforcedIn[0] ?? ""), false);
+});
+
+test("enforce で通らないコマンドがあれば案に入れず、ほかも続けて動かし、分かった原因か分からないことを示す（#420）", async () => {
+  const { text, calls, project } = await runInit("enforce-fail", {
+    failEnforce: {
+      "npm run lint": `EROFS: read-only file system, open '${join(homedir(), ".tool-420", "x")}'\n`,
+      "npm run test": "assertion failed\n",
+    },
+  });
+  assert.equal(project.config.modes, undefined);
+  assert.equal(project.sandboxEnforce?.status, "failed");
+  assert.ok(calls.includes("enforce npm run e2e"));
+  const noteOf = (command: string) =>
+    project.sandboxEnforce?.commands.find((c) => c.command === command)?.note ?? "";
+  // 報告に、この機械の家のディレクトリのパスを残さない
+  // （書けなかった場所の読み取りは POSIX のパスだけ。Windows ではサンドボックスが効かない）
+  if (process.platform !== "win32") {
+    assert.match(noteOf("npm run lint"), /~\/\.tool-420.*sandbox\.cacheEnv/);
+  }
+  assert.equal(JSON.stringify(project.sandboxEnforce).includes(homedir()), false);
+  assert.match(noteOf("npm run test"), /サンドボックスのために落ちたのかは分かりません/);
+  assert.match(text, /通らないコマンドがある（npm run lint、npm run test）/);
+  // 外の結果での判定は変えない
+  assert.equal(project.criteria.checkPasses, true);
+});
+
+test("enforce で setup が落ちたら、続きを動かさない（#420）", async () => {
+  const { calls, project } = await runInit("enforce-setup", {
+    failEnforce: { "npm ci": "boom\n" },
+  });
+  assert.deepEqual(
+    calls.filter((c) => c.startsWith("enforce ")),
+    ["enforce npm ci"],
+  );
+  assert.equal(project.sandboxEnforce?.status, "failed");
+  assert.equal(project.config.modes, undefined);
+});
+
+test("人が書いた modes.sandbox と sandbox の項目は、確かめた結果にかかわらず案に残す（#420）", async () => {
+  const sandbox = {
+    allow: ["llm.corp.example"],
+    deny: ["bad.example.com"],
+    allowWrite: ["~/.tool-420"],
+    cacheEnv: ["TOOL_420_CACHE"],
+    outside: ["e2e"],
+  };
+  const { text, project } = await runInit("written", { sandbox, modes: { sandbox: "observe" } });
+  assert.deepEqual(project.config.sandbox, sandbox);
+  assert.deepEqual(project.config.modes, { sandbox: "observe" });
+  assert.equal(project.sandboxEnforce?.written, "observe");
+  // 外で動く段があれば、確かめたことにしない
+  assert.equal(project.sandboxEnforce.status, "unverified");
+  assert.match(project.sandboxEnforce.reasons.join("\n"), /sandbox\.outside の段（e2e）/);
+  assert.match(text, /人が書いた `modes\.sandbox`（`observe`）は、案でも変えていない/);
+  const off = await runInit("written-off", { modes: { sandbox: "off" } });
+  assert.equal(off.project.sandboxEnforce?.status, "passed");
+  assert.deepEqual(off.project.config.modes, { sandbox: "off" });
+});
+
+test("E2E が見つからなければ、enforce で動かさずに未確認とする（#420）", async () => {
+  const { calls, project } = await runInit("no-e2e", { scripts: { lint: "lint", test: "test" } });
+  assert.ok(calls.every((c) => !c.startsWith("enforce ")));
+  assert.equal(project.sandboxEnforce?.status, "unverified");
+  assert.deepEqual(project.sandboxEnforce.reasons, ["確かめる E2E のコマンドが案にない"]);
+  assert.equal(project.config.modes, undefined);
+});
+
+test("確かめた後に案へ足したコマンドがあれば、Okloom が入れた enforce を外す。OS が違えば注意を出す（#420）", async () => {
+  const { repo, file, project } = await runInit("after", {});
+  const added = withBaselineCommand(project);
+  assert.ok(added.config.check.commands.includes("okloom baseline"));
+  assert.equal(added.config.modes, undefined);
+  assert.equal(added.sandboxEnforce?.status, "unverified");
+  assert.match(added.sandboxEnforce.reasons.join(), /okloom baseline を、enforce で確かめていない/);
+  const enforce = { modes: { ...DEFAULT_MODES, sandbox: "enforce" as const } };
+  const other = process.platform === "linux" ? "darwin" : "linux";
+  assert.match(enforceMachineNotice(project, enforce, other) ?? "", /では確かめていない/);
+  assert.equal(enforceMachineNotice(project, enforce, process.platform), null);
+  assert.equal(enforceMachineNotice(project, { modes: DEFAULT_MODES }, other), null);
+  assert.equal(enforceMachineNotice(undefined, enforce, other), null);
+  // okloom run は、リポジトリの報告から同じ注意を出す
+  const checked = validateConfig({ ...project.config });
+  assert.ok(checked.ok);
+  assert.equal(runEnforceNotice(repo, ".", checked.config), null);
+  const elsewhere = { ...project, sandboxEnforce: { ...project.sandboxEnforce, platform: other } };
+  writeFileSync(
+    join(repo, ".okloom", "readiness.json"),
+    JSON.stringify({ ...file, projects: [elsewhere] }),
+  );
+  assert.match(runEnforceNotice(repo, ".", checked.config) ?? "", new RegExp(`OS は ${other} で`));
 });

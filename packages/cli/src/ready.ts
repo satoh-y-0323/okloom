@@ -43,6 +43,7 @@ import {
 } from "./readiness.ts";
 import type { ReadinessCriterion, ReadinessRecord } from "./records.ts";
 import { installedSrtVersion, SRT_VERSION, srtGuide } from "./sandbox.ts";
+import { enforceMachineNotice } from "./sandbox-enforce.ts";
 import { worktreeGit } from "./worktree-guard.ts";
 
 export const READY_HELP = `使い方: okloom ready [オプション]
@@ -261,6 +262,8 @@ export function judgeProject(
   }
   const timeoutNotice = config?.ok === true ? commandTimeoutBudgetNotice(config.config) : null;
   if (timeoutNotice !== null) notes.push(timeoutNotice);
+  const enforceNotice = config?.ok === true ? enforceMachineNotice(project, config.config) : null;
+  if (enforceNotice !== null) notes.push(enforceNotice);
   return {
     path: project.path,
     ready: check.ok && e2e.ok && evals.ok,
@@ -339,6 +342,34 @@ export function judgeReadiness(
   };
 }
 
+/** プロジェクトからリポジトリのルートまでさかのぼって、最初に報告のあるディレクトリ。なければ null */
+function reportRootOf(repoRoot: string, projectAbs: string): string | null {
+  let root = projectAbs;
+  while (!existsSync(join(root, ...READINESS_FILE.split("/")))) {
+    const parent = dirname(root);
+    if (relative(repoRoot, root) === "" || parent === root) return null;
+    root = parent;
+  }
+  return root;
+}
+
+/** `okloom run` が出す、報告で enforce を確かめた OS がこの機械と違うという注意（#420）。モードは変えない。なければ null */
+export function runEnforceNotice(
+  repoRoot: string,
+  projectDir: string,
+  config: OkloomConfig,
+): string | null {
+  const projectAbs = projectDir === "." ? repoRoot : join(repoRoot, projectDir);
+  const root = reportRootOf(repoRoot, projectAbs);
+  const read = root === null ? null : readReadinessFile(root);
+  if (root === null || read?.ok !== true) return null;
+  const path = relative(root, projectAbs).replaceAll("\\", "/") || ".";
+  return enforceMachineNotice(
+    read.value.projects.find((p) => p.path === path),
+    config,
+  );
+}
+
 /**
  * `okloom run` が Issue を取り込む前に使う判定（M3 #95）。プロジェクトのディレクトリからリポジトリのルートまで
  * さかのぼって、最初に見つかった `.okloom/readiness.json` の、そのプロジェクトの結果で判定する。
@@ -346,20 +377,16 @@ export function judgeReadiness(
  */
 export function judgeRunReadiness(repoRoot: string, projectDir: string): ReadinessRecord {
   const projectAbs = projectDir === "." ? repoRoot : join(repoRoot, projectDir);
-  let root = projectAbs;
-  while (!existsSync(join(root, ...READINESS_FILE.split("/")))) {
-    const parent = dirname(root);
-    if (relative(repoRoot, root) === "" || parent === root) {
-      return {
-        ready: false,
-        report: null,
-        unmet: ["check", "e2e", "evalSet"],
-        reasons: [
-          `${READINESS_FILE} が見つからない（okloom init --commands --run で作る）。チェックと E2E が通るかを確かめていない`,
-        ],
-      };
-    }
-    root = parent;
+  const root = reportRootOf(repoRoot, projectAbs);
+  if (root === null) {
+    return {
+      ready: false,
+      report: null,
+      unmet: ["check", "e2e", "evalSet"],
+      reasons: [
+        `${READINESS_FILE} が見つからない（okloom init --commands --run で作る）。チェックと E2E が通るかを確かめていない`,
+      ],
+    };
   }
   const reportPath = relative(repoRoot, join(root, READINESS_FILE)).replaceAll("\\", "/");
   const read = readReadinessFile(root);
