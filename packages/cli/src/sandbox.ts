@@ -190,7 +190,7 @@ export type SandboxSession = {
   scope(kind: "base-setup" | "group"): SandboxScope;
   /**
    * 最後に包んだコマンドが落ちたとき、サンドボックスが止めたものと、出力のログ（logPath）に出た既知の印から、直し方を書いた文を
-   * 作る。心当たりがなければ null
+   * 作る。止めた書き込みの記録がなければ、出力から書けなかった場所を推測する。心当たりがなければ null
    */
   failureNote(logPath: string): Promise<SandboxFailureNote | null>;
   /** 作業役に前もって伝える、サンドボックスの中では動かないもの（enforce で効いていて、当てはまる OS のときだけ） */
@@ -201,8 +201,9 @@ export type SandboxSession = {
   unrouted(count: number | null): void;
   record(): SandboxRecord;
   /**
-   * ここまでに終わったコマンドの違反の記録が届ききるのを待つ。macOS の記録は OS のログから遅れて届くので、止まると
-   * 分かっている書き込みを印として起こし、印が届くのを待つ。届いたかを確かめられなければ、防げていないことに残す。
+   * ここまでに終わったコマンドの違反の記録が、遅れて届くのを待つ。macOS の記録は OS のログから届くので、止まると
+   * 分かっている書き込みを印として起こし、印が届くのを待つ。印が届いても、OS のログにはじめから残らなかった違反は
+   * 分からない。印を起動できないか届かなければ、防げていないことに残す。
    * ほかの OS と observe（macOS では書き込みの記録が出ない）では何もしない
    */
   settle(): Promise<void>;
@@ -252,7 +253,7 @@ export const SANDBOX_UNVERIFIED = [
 
 /** macOS だけの、防げていないこと。サーバーを起動する check・E2E を中で動かすために許す（docs/decisions.md「#372」「#383」） */
 export const SANDBOX_UNVERIFIED_MACOS =
-  "macOS では、中のコマンドが、このマシンの localhost で動いているほかのサービス（開発用のデータベースなど）に接続できる。中で待ち受けたポートには外からも接続できる（Linux は段ごとに別の localhost なので届かない）。プロキシを使わない外への接続は、止めても見分けられないことがある。現在の動作の記録し直しで見分けられなければ、その失敗の動きが正解として残る（サンドボックスの外の CI や手元で okloom baseline を動かしていれば、食い違いで落ちる）";
+  "macOS では、中のコマンドが、このマシンの localhost で動いているほかのサービス（開発用のデータベースなど）に接続できる。中で待ち受けたポートには外からも接続できる（Linux は段ごとに別の localhost なので届かない）。止めた操作が OS のログに残らず、記録が実際より少ないことがある。プロキシを使わない外への接続は、止めても見分けられないことがある。現在の動作の記録し直しで見分けられなければ、その失敗の動きが正解として残る（サンドボックスの外の CI や手元で okloom baseline を動かしていれば、食い違いで落ちる）";
 
 /** Linux だけの、防げていないこと。段ごとに別の localhost があるため */
 export const SANDBOX_UNVERIFIED_LINUX =
@@ -262,9 +263,9 @@ export const SANDBOX_UNVERIFIED_LINUX =
 export const SANDBOX_CWD_WRITABLE =
   "okloom を動かしたディレクトリが、サンドボックスで書き込みを許した場所（一時ディレクトリか設定の sandbox.allowWrite）の中にあるので、守りが効いているかを確かめられません。プロジェクトを一時ディレクトリの外に置くか、sandbox.allowWrite からプロジェクトの場所を外してください";
 
-/** settle が印を待ちきれなかったとき */
+/** settle の印を起動できなかったか、印が届かなかったとき */
 const SANDBOX_UNSETTLED =
-  "止めた操作の記録が届ききったかを確かめられなかった（macOS のログが届かない）。止めた操作は、記録より多いかもしれない";
+  "止めた操作の記録（macOS のログ）を読めているかを確かめられなかった。止めた操作は、記録より多いかもしれない";
 
 /**
  * 誰でも中身を置ける（作業役が中身を外へ持ち出せる）ホスト。設定の sandbox.allow がこれを許すと、防げていないことに
@@ -859,15 +860,21 @@ function plainSession(
 }
 
 /** 包んだコマンドを 1 回動かし、終わるまで待つ。終了コードと標準エラーを返す（効くかの確かめ） */
-function runProbe(command: string, cwd: string): Promise<{ code: number | null; stderr: string }> {
+/** 起動できなければ started が false（作業ディレクトリがないなど） */
+function runProbe(
+  command: string,
+  cwd: string,
+): Promise<{ started: boolean; code: number | null; stderr: string }> {
   return new Promise((resolvePromise) => {
     const child = spawn(command, { cwd, shell: true, stdio: ["ignore", "ignore", "pipe"] });
     let stderr = "";
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       stderr = (stderr + chunk).slice(-2_000);
     });
-    child.on("error", (error) => resolvePromise({ code: null, stderr: error.message }));
-    child.on("close", (code) => resolvePromise({ code, stderr }));
+    child.on("error", (error) =>
+      resolvePromise({ started: false, code: null, stderr: error.message }),
+    );
+    child.on("close", (code) => resolvePromise({ started: true, code, stderr }));
   });
 }
 
@@ -1047,6 +1054,9 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     // 開いたディレクトリからの相対の操作は、Linux の見張りがパスを決められない（許した一時ディレクトリの中などで、
     // 実際には止めていない）ので数えない
     if (path.startsWith("/proc/self/fd/")) return false;
+    return isBlocked(entry, path);
+  };
+  const isBlocked = (entry: Entry, path: string): boolean => {
     // Linux の見張りは、起動ごとに許した範囲の中の書き込みも報告する。範囲の外か、書き換えさせない場所だけを残す
     const inDeny = entry.denies.some((root) => isInsidePath(path, root));
     return inDeny || !entry.roots.some((root) => isInsidePath(path, root));
@@ -1123,10 +1133,12 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
         undefined,
         { commandId: id, commandText: "okloom-sandbox-mark" },
       );
-      await runProbe(command, options.worktreeDir);
+      // 落ちた実行は close の前に worktree を消すので、印は消えない場所で動かす
+      const { started } = await runProbe(command, common);
       srt.manager.cleanupAfterCommand();
       rmSync(path, { force: true });
-      if (arrived) break;
+      // 起動できなければ印は起きないので、待たずに、確かめられなかったことにする
+      if (arrived || !started) break;
       await new Promise<void>((resolvePromise) => {
         const timer = setTimeout(
           resolvePromise,
@@ -1298,13 +1310,18 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
       await settle();
       const entry = entries.at(-1);
       if (entry === undefined || entry.status === "outside") return null;
-      const known = knownFailuresIn(readLog(logPath), options.packs, platform);
+      const log = readLog(logPath);
+      const known = knownFailuresIn(log, options.packs, platform);
       const unsupported = known.filter((item) => item.effect === "unsupported");
       // 中では動かないと分かっていれば、止めた操作からの推測は添えない
       if (unsupported.length > 0) {
         return { text: unsupported.map((item) => item.message).join("。"), unsupported: true };
       }
-      const denied = deniedNote(deniedOf(entry), baseOnlyHosts);
+      const denied = deniedNote(
+        deniedOf(entry),
+        baseOnlyHosts,
+        unwritableIn(log).filter((path) => isBlocked(entry, realOrSelf(path))),
+      );
       const notes = [...known.map((item) => item.message), ...(denied === null ? [] : [denied])];
       return notes.length === 0 ? null : { text: notes.join("。"), unsupported: false };
     },
@@ -1414,10 +1431,50 @@ const PLACES_LIMIT = 5;
  * 公開されるコメントにも書くので、利用者の名前の入る絶対パスと、家の外のパスは書かない
  */
 export function deniedPlaces(denied: readonly string[], home: string = homedir()): string[] {
+  return homePlaces(
+    denied.flatMap((line) => {
+      const { kind, path } = readDenied(line);
+      return kind === "write" && path !== null ? [path] : [];
+    }),
+    home,
+  );
+}
+
+/** 書けないときの OS のエラー（EPERM・EROFS）の、番号の名前か文。道具や言語に依らない */
+const UNWRITABLE = /\b(?:EPERM|EROFS)\b|operation not permitted|read-only file system/i;
+/** 色などの端末の制御 */
+// biome-ignore lint/suspicious/noControlCharactersInRegex: 端末の制御の始まりは制御文字
+const TERMINAL_CONTROL = /\u001b\[[0-9;?]*[A-Za-z]/g;
+
+/**
+ * 落ちたコマンドの出力で、書けないときの OS のエラーと同じ行に出た、家の中の絶対パス。止めた操作の記録は欠けることが
+ * あるので、案内の文を作るときだけに使う。出力は作業役のコードが自由に書けるので、合否・承認判定・記録には使わない
+ */
+export function unwritableIn(output: string, home: string = homedir()): string[] {
+  const homes = [...new Set([home, realOrSelf(home)])];
+  const found = new Set<string>();
+  for (const raw of output.split(/\r?\n/)) {
+    if (!UNWRITABLE.test(raw)) continue;
+    const line = raw.replace(TERMINAL_CONTROL, "");
+    for (const root of homes) {
+      const prefix = `${root}/`;
+      for (let at = line.indexOf(prefix); at >= 0; at = line.indexOf(prefix, at + 1)) {
+        // 別のパスの途中（/mnt/home/… など）は数えない
+        if (/[\p{L}\p{N}_./~-]/u.test(line[at - 1] ?? " ")) continue;
+        const rest = /^[\p{L}\p{N}_.@+/-]+/u.exec(line.slice(at + prefix.length))?.[0] ?? "";
+        // 文の終わりの点と、ディレクトリの終わりの区切りは、パスに含めない
+        const path = posix.normalize(`${home}/${rest}`).replace(/[./]+$/, "");
+        if (isInsidePath(path, home) && path !== home) found.add(path);
+      }
+    }
+  }
+  return [...found];
+}
+
+function homePlaces(paths: readonly string[], home: string): string[] {
   const places = new Set<string>();
-  for (const line of denied) {
-    const { kind, path } = readDenied(line);
-    if (kind !== "write" || path === null || !isInsidePath(path, home) || path === home) continue;
+  for (const path of paths) {
+    if (!isInsidePath(path, home) || path === home) continue;
     const parts = path.slice(home.length + 1).split("/");
     const depth =
       parts[0] === ".cache" || parts[0] === ".config"
@@ -1431,16 +1488,21 @@ export function deniedPlaces(denied: readonly string[], home: string = homedir()
   return [...places].slice(0, PLACES_LIMIT);
 }
 
-/** 落ちたコマンドで止めた操作から、作業役と人の両方に分かる直し方の文を作る。心当たりがなければ null */
+/**
+ * 落ちたコマンドで止めた操作から、作業役と人の両方に分かる直し方の文を作る。家の中の止めた書き込みが記録になければ、
+ * 出力から読んだ、書けなかったパス（unwritable）で補う。心当たりがなければ null
+ */
 export function deniedNote(
   denied: readonly string[],
   baseOnlyHosts: readonly string[],
+  unwritable: readonly string[] = [],
 ): string | null {
   const { hosts } = deniedCounts(denied);
   const isBaseOnly = (host: string): boolean => baseOnlyHosts.includes(host.replace(/:\d+$/, ""));
   const baseOnly = hosts.filter(isBaseOnly);
   const others = hosts.filter((host) => !isBaseOnly(host));
-  const places = deniedPlaces(denied);
+  const recorded = deniedPlaces(denied);
+  const places = recorded.length > 0 ? recorded : homePlaces(unwritable, homedir());
   const list = (items: readonly string[]): string => items.map((i) => `\`${i}\``).join("、");
   const notes = [
     ...(baseOnly.length === 0
@@ -1456,7 +1518,7 @@ export function deniedNote(
     ...(places.length === 0
       ? []
       : [
-          `サンドボックスが、家のディレクトリへの書き込みを止めました（${list(places)}。落ちた原因とは限りません）。依存のキャッシュなら、その道具の置き場所を決める環境変数の名前を、人が設定の sandbox.cacheEnv に足すと、実行ごとの場所に移ります。利用者の場所に書かせてよいなら sandbox.allowWrite に足してください`,
+          `${recorded.length > 0 ? "サンドボックスが、家のディレクトリへの書き込みを止めました" : "出力によると、家のディレクトリに書けませんでした。サンドボックスが止めたのかもしれません"}（${list(places)}。落ちた原因とは限りません）。依存のキャッシュなら、その道具の置き場所を決める環境変数の名前を、人が設定の sandbox.cacheEnv に足すと、実行ごとの場所に移ります。利用者の場所に書かせてよいなら sandbox.allowWrite に足してください`,
         ]),
     ...(denied.some((line) => line.includes("com.apple.trustd"))
       ? [
