@@ -718,6 +718,33 @@ test("道具の知識のない言語では、オプションとその値の語�
   );
 });
 
+test("道具の知識のない言語でも、xvfb-run の中のコマンドで種類を決める（#431）", () => {
+  const wraps = [
+    "xvfb-run",
+    "xvfb-run -a",
+    'xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset"',
+    "xvfb-run -as '-screen 0 1280x1024x24 -noreset' -e /dev/stderr --",
+    'xvfb-run --auto-servernum --server-args "-noreset"',
+  ];
+  const inner = ["zz test --locked", "zz inspect --part a-test-kit", "zz run --part a e2e"];
+  const ci = wraps.flatMap((w) => inner.map((c) => `${w} ${c}`));
+  const found = only(
+    viewOf({ "Cargo.toml": "", ".github/workflows/ci.yml": ciOf(ci.join("\n")) }),
+    stackOf(rust()),
+  );
+  assert.deepEqual(
+    found.candidates.map((c) => [c.command, c.stage]),
+    [
+      ...wraps.map((w) => [`${w} zz test --locked`, "check"]),
+      ...wraps.map((w) => [`${w} zz run --part a e2e`, "e2e"]),
+    ],
+  );
+  assert.deepEqual(
+    found.undecided.map((u) => u.command),
+    wraps.map((w) => `${w} zz inspect --part a-test-kit`),
+  );
+});
+
 test("候補になったコマンドも、表示された形のまま stage を skip にすれば外せる（#409）", () => {
   const view = viewOf({
     "uv.lock": "",
