@@ -903,6 +903,7 @@ async function build(input: {
       config,
       projectDir,
       baseCommit: base.commit,
+      baseIn: "origin",
       branch,
       worktree,
       runDir,

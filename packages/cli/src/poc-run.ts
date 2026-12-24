@@ -669,6 +669,7 @@ async function buildPrototype(
     const { messages: unsafe } = unsafeCommitMessagesAt({
       worktree,
       base: { commit: baseCommit, branch: shared.baseBranch },
+      baseIn: "origin",
       head,
       env,
       issue: issue.number,
@@ -765,6 +766,7 @@ async function buildPrototype(
       config,
       projectDir,
       baseCommit,
+      baseIn: "origin",
       branch,
       worktree,
       runDir,

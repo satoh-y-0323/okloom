@@ -209,6 +209,8 @@ test("値が次の行に来る名前は、改行の形・行の前の部分・�
       const value = start.includes('"value"') ? "" : '  "value": ';
       return `${start}${value}"a=${VALUE}" }\nlast\n`;
     }),
+    `[{ "name": "Cookie",\n  "value": "a=${VALUE}" }, { "name": "X-Token",\n  "value": "${VALUE}" }]\n`,
+    `[{ "name": "Cookie",\n${`  "value": "a=${VALUE}" }, { "name": "X-Token",\n`.repeat(5)}  "value": "${VALUE}" }]\n`,
     `rawHeaders: [\n  'Cookie',\n  'a=${VALUE}',\n  'Host'\n]\n`,
     `'set-cookie': [\n  'a=${VALUE}',\n  'b=${"c".repeat(700)}',\n  'd=${VALUE}'\n],\nlast\n`,
   ];

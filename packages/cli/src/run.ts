@@ -1572,6 +1572,7 @@ async function runIssue(
       config,
       projectDir,
       baseCommit,
+      baseIn: shared.remote.kind,
       branch,
       worktree,
       runDir,
@@ -1829,6 +1830,8 @@ export type LoopContext = {
   readonly config: OkloomConfig;
   readonly projectDir: string;
   readonly baseCommit: string;
+  /** ベースのブランチのある所。作業役がベースを取り込んで入ったコミットの見分けに使う。push しない採点などでは省く */
+  readonly baseIn?: BaseLocation;
   readonly branch: string;
   readonly worktree: string;
   readonly runDir: string;
@@ -2548,6 +2551,7 @@ async function runAttempts(
     const { messages, resetTo } = unsafeCommitMessagesAt({
       worktree,
       base: { commit: baseCommit, branch: log.record.base.branch },
+      baseIn: context.baseIn ?? null,
       head: headCommit,
       env,
       issue: log.record.issue.number,
@@ -3242,33 +3246,65 @@ async function runAttempts(
 export function unsafeCommitMessagesAt(input: {
   readonly worktree: string;
   readonly base: { readonly commit: string; readonly branch: string };
+  /** ベースのブランチのある所。null なら、実行のベースのコミットだけを除く */
+  readonly baseIn: BaseLocation | null;
   readonly head: string;
   readonly env: NodeJS.ProcessEnv;
   readonly issue: number;
 }): { readonly messages: UnsafeCommitMessage[]; readonly resetTo: string } {
   const { worktree, base, head, env, issue } = input;
-  // origin のないお試しモードでは、手元のブランチがベースになる
-  const refs = [`refs/remotes/origin/${base.branch}`, `refs/heads/${base.branch}`];
-  const existing = git(["for-each-ref", "--format=%(refname)", ...refs], worktree).split("\n");
-  const baseRef = refs.find((ref) => existing.includes(ref));
-  const known = baseRef === undefined ? [base.commit] : [base.commit, baseRef];
-  const commits = git(
-    ["log", "--reverse", "--format=%h%x00%B%x1e", head, "--not", ...known],
-    worktree,
-  )
-    .split("\x1e")
-    .map((entry) => entry.trim().split("\0"))
-    .flatMap(([id, message]) => (id && message !== undefined ? [{ id, message }] : []));
   const origin = git(["config", "--default", "", "--get", "remote.origin.url"], worktree);
   const repository = parseRemoteUrl(origin)?.path ?? null;
-  const messages = unsafeCommitMessages(commits, { cwd: worktree, env, issue, repository });
-  return {
-    messages,
-    resetTo:
-      messages.length === 0 || baseRef === undefined
-        ? base.commit
-        : git(["merge-base", head, baseRef], worktree),
+  const unsafeWithout = (known: readonly string[]): UnsafeCommitMessage[] => {
+    const commits = git(
+      ["log", "--reverse", "--format=%h%x00%B%x1e", head, "--not", ...known],
+      worktree,
+    )
+      .split("\x1e")
+      .map((entry) => entry.trim().split("\0"))
+      .flatMap(([id, message]) => (id && message !== undefined ? [{ id, message }] : []));
+    return unsafeCommitMessages(commits, { cwd: worktree, env, issue, repository });
   };
+  const messages = unsafeWithout([base.commit]);
+  // 見つかったときだけ、置き場所のベースを確かめる
+  const latest = messages.length === 0 ? null : latestBase(worktree, base.branch, input.baseIn);
+  if (latest === null) return { messages, resetTo: base.commit };
+  const shared = git(["merge-base", head, latest], worktree);
+  // 実行のベースのコミットより前には戻さない
+  const covers = git(["rev-list", "--count", base.commit, "--not", shared], worktree) === "0";
+  return {
+    messages: unsafeWithout([base.commit, latest]),
+    resetTo: covers ? shared : base.commit,
+  };
+}
+
+/** ベースのブランチのある所：置き場所（origin）か、お試しモードの手元のブランチ */
+export type BaseLocation = RepoRemote["kind"];
+
+/**
+ * ベースのブランチの、いまの先頭。origin では、作業役が動かせる手元の追跡ブランチではなく、置き場所に聞く。届かないとき・
+ * 手元に取ってこられないときは null
+ */
+function latestBase(worktree: string, branch: string, where: BaseLocation | null): string | null {
+  if (where === null) return null;
+  const ref = `refs/heads/${branch}`;
+  try {
+    if (where === "local") return git(["rev-parse", "--verify", `${ref}^{commit}`], worktree);
+    const id = git(["ls-remote", "origin", ref], worktree).split(/\s/)[0] ?? "";
+    if (id === "") return null;
+    try {
+      git(["cat-file", "-e", `${id}^{commit}`], worktree);
+    } catch (error) {
+      if (!(error instanceof RunError)) throw error;
+      // 作業役が取り込んだ後に、ベースがさらに進んだ
+      git(["fetch", "--quiet", "--refmap=", "origin", ref], worktree);
+      git(["cat-file", "-e", `${id}^{commit}`], worktree);
+    }
+    return id;
+  } catch (error) {
+    if (error instanceof RunError) return null;
+    throw error;
+  }
 }
 
 function formatCommitMessageFeedback(

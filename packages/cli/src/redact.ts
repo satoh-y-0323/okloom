@@ -263,6 +263,8 @@ const NAME_AT_END =
   /(?:["']name["']\s*:\s*["'][\w.-]{0,40}(?:authorization|cookie|session|pass|secret|token|key|credential)[\w.-]{0,40}["']\s*(?:,\s*(?:["']value["']\s*(?::\s*)?)?)?|(["'])(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-api-key|x-auth-token|x-csrf-token)\1\s*,?\s*|(?:set-)?cookie2?["']?[ \t]*:[ \t]*\[[^\]]*)$/i;
 /** 名前を探す、終わりからの長さ（文字）。空行や値がこれより続けば、待たずに出す */
 const NAME_LIMIT = 4096;
+/** 前の行の名前を探す長さ（文字）。1 行ごとに調べるので短くする */
+const PREVIOUS_NAME_LIMIT = 512;
 
 /**
  * 流れてくる出力を、行の区切りで伏せながら返す。秘密が受け取った区切りをまたいでも伏せられるよう、終わっていない行・
@@ -310,14 +312,19 @@ export class StreamRedactor {
     ) {
       cut = begin;
     }
-    const from = Math.max(0, cut - NAME_LIMIT);
-    const name = NAME_AT_END.exec(text.slice(from, cut));
-    if (name !== null) {
+    const limit = Math.max(0, cut - NAME_LIMIT);
+    let from = limit;
+    for (;;) {
+      const name = NAME_AT_END.exec(text.slice(from, cut));
+      if (name === null) return cut;
       // 名前のある行の頭から待つ。行が長ければ、名前から待つ
-      const start = lineEnd(text, from + name.index);
-      cut = start > from || from === 0 ? start : from + name.index;
+      const at = from + name.index;
+      const start = lineEnd(text, at);
+      cut = start > limit || limit === 0 ? start : at;
+      // 名前の前に、その前の行の名前の値があるかもしれないときだけ、前の行も見る
+      if (!/["']/.test(text.slice(cut, at))) return cut;
+      from = Math.max(limit, cut - PREVIOUS_NAME_LIMIT);
     }
-    return cut;
   }
 
   /** 長い 1 行を分ける所。分けて伏せても、つなげて伏せたのと同じになる所を、終わりの少し手前から探す */
