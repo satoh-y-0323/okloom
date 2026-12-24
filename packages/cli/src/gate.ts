@@ -62,7 +62,7 @@ import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path
 import type { BaselineFormatting } from "./baseline-format.ts";
 import { killTree } from "./claude.ts";
 import { withheldTokensNote, withoutCloudCredentials } from "./cloud-env.ts";
-import { judgedNumstat, verifyCommits } from "./commit-view.ts";
+import { commitIdOf, judgedNameStatus, judgedNumstat, verifyCommits } from "./commit-view.ts";
 import {
   type BaselineChange,
   baselineReportChanges,
@@ -967,8 +967,11 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir);
   if (!status.ok) return fail("worktree", "git_error", status.error);
   // 判定するコミットの中身を ID と照らし、作業ツリーのすべてのファイルを、index の控えに頼らずにコミットと比べる（#438）
-  verifyCommits(worktreeDir, options.baseRef, "HEAD");
-  const visible = nulList(status.stdout);
+  const judgedCommits = [
+    commitIdOf(worktreeDir, options.baseRef),
+    commitIdOf(worktreeDir, "HEAD"),
+  ] as const;
+  verifyCommits(worktreeDir, ...judgedCommits);
   let compared: string[];
   try {
     compared = worktreeContentStatus(worktreeDir, "HEAD");
@@ -976,6 +979,11 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     if (error instanceof WorktreeChangedError) throw error;
     return fail("worktree", "git_error", error instanceof Error ? error.message : String(error));
   }
+  // 中身がコミットと同じなら、git status が時刻だけを見て違いと出したもの
+  const differing = new Set(compared.map((line) => line.slice(3)));
+  const visible = nulList(status.stdout).filter(
+    (line) => !line.startsWith(" M ") || differing.has(line.slice(3)),
+  );
   const shown = new Set(visible.map((line) => line.slice(3)));
   const hidden = compared.filter((line) => !shown.has(line.slice(3)));
   const dirty = [...visible, ...hidden]
@@ -1005,11 +1013,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
 
   // 3. 保護されたパス（ベースのコミットと HEAD を比べる）。大文字小文字の違いも同じパスとみなすので、
   //    pathspec で絞らずに全体の差分を見る。リポジトリのルートの既定の保護パス（CI の定義など）も見る。
-  const diff = git(
-    ["diff", "--name-status", "-z", "--no-renames", options.baseRef, "HEAD"],
-    worktreeDir,
-  );
-  if (!diff.ok) return fail("protected", "git_error", diff.error);
+  const changes = nameStatusList(judgedNameStatus(worktreeDir, ...judgedCommits));
   const projectPrefix = configPathInRepo(options.projectDir).slice(0, -CONFIG_FILE.length);
   const recorded = options.recordedBaseline ?? null;
   const recordedBlob =
@@ -1025,10 +1029,10 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   const judged = options.judgedE2eTests ?? [];
   let lineCounts: ReturnType<typeof numstatMap> | null = null;
   if (options.e2eTestChanges === "allow") {
-    lineCounts = numstatMap(judgedNumstat(worktreeDir, options.baseRef, "HEAD"));
+    lineCounts = numstatMap(judgedNumstat(worktreeDir, ...judgedCommits));
   }
   const outerStacks = outerStackFiles(projectPrefix);
-  const changed = nameStatusList(diff.stdout).flatMap(({ status, path }) => {
+  const changed = changes.flatMap(({ status, path }) => {
     if (recordedUnchanged && path === recorded.path) return [];
     if (matchesAnyProtectedPattern([...REPO_PROTECTED_PATHS, ...outerStacks], path)) return [path];
     if (!path.toLowerCase().startsWith(projectPrefix.toLowerCase())) return [];
@@ -1357,7 +1361,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       "check と e2e がどちらも off なので、障害の Issue の再現テストを動かせません。設定の modes の check か e2e を off 以外にしてください",
     );
   }
-  const tests: ReproductionTest[] = nameStatusList(diff.stdout).flatMap(({ status, path }) => {
+  const tests: ReproductionTest[] = changes.flatMap(({ status, path }) => {
     if (status === "deleted") return [];
     if (!path.toLowerCase().startsWith(projectPrefix.toLowerCase())) return [];
     return isTestPath(config, path.slice(projectPrefix.length)) ? [{ path, status }] : [];
@@ -1392,6 +1396,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   let baseFailure: GateFailure | null = null;
   try {
     // 再現テストだけを、作業役のコミットの中身でベースに載せる（足したものは足す）
+    verifyCommits(worktreeDir, ...judgedCommits);
     const overlay = git(["checkout", head.stdout.trim(), "--", ...testPaths.map(literal)], baseDir);
     if (!overlay.ok) return reproduceFail("git_error", overlay.error);
     const baseProject = resolve(baseDir, options.projectDir);

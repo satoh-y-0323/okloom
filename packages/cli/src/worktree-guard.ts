@@ -5,13 +5,28 @@
  *
  * worktree を作った直後に guardWorktree で控える。変わっていれば WorktreeChangedError を投げ、git を動かさない（呼ぶ側は
  * 人に回す）。サンドボックスが off でも、効かない OS でも効く。確かめは、変わっていなければファイルを読むだけで、git を
- * 起動しない。参照の確かめ（assertRefsExpected）は git を起動するので、作業役の後に 1 回だけ呼ぶ
+ * 起動しない。
+ *
+ * ベースのコードと利用者だけが動く間（作業役の前の setup など）に設定が変わるのは、想定のとおり（hook を入れる道具・
+ * サブモジュール・Git LFS）なので、控え直して進む。作業役を起動する直前に watchWorker を呼ぶと、endWatch までは違いを
+ * 認めない。見つけた違いは共通ディレクトリに残し、元に戻るか人が認めるまで、次の実行を始めさせない（assertCloneSettled）。
+ * 参照の確かめ（assertRefsExpected）は git を起動するので、作業役の後と push の前にだけ呼ぶ
  */
 import type { SpawnSyncReturns } from "node:child_process";
-import { createHash } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { withoutCloudCredentials } from "./cloud-env.ts";
 import {
   contentStatus,
   execGit,
@@ -37,9 +52,12 @@ export type GuardedWorktree = {
   /** git の共通ディレクトリ */
   readonly commonDir: string;
   readonly files: Readonly<Record<GuardedFile, string>>;
-  /** 作ったときから作業ツリーに取り出していないファイル（sparse checkout） */
-  readonly skipped: ReadonlySet<string>;
+  /** 作業ツリーに取り出すファイルの決まり（sparse checkout）の中身のハッシュ。使っていなければ null */
+  readonly sparse: string | null;
 };
+
+/** worktree ごとの git のディレクトリの中の、sparse checkout の決まり */
+const SPARSE_FILE = "info/sparse-checkout";
 
 /** 中身を控えるファイル。worktree の .git と、worktree ごとの git のディレクトリの中の 3 つ */
 type GuardedFile = ".git" | (typeof GIT_DIR_FILES)[number];
@@ -106,7 +124,7 @@ function readWorktree(worktree: string): GuardedWorktree | null {
     gitDir,
     commonDir,
     files: { ".git": pointer, commondir, gitdir, "config.worktree": config },
-    skipped: new Set(),
+    sparse: digestOf(join(gitDir, SPARSE_FILE)),
   };
 }
 
@@ -118,7 +136,9 @@ type GuardedConfig = {
   /** 設定を読むファイルと、その中身のハッシュ（なければ null） */
   files: ReadonlyMap<string, string | null>;
   /** 有効な設定。キーから値の並び。共通ディレクトリの中の COMMON_FILES と hook は、名前から中身のハッシュ */
-  readonly settings: Map<string, readonly string[]>;
+  settings: Map<string, readonly string[]>;
+  /** 作業役が動き始めたか。動く前の違いは控え直し、動いた後の違いは認めない */
+  strict: boolean;
 };
 
 const guardedConfigs = new Map<string, GuardedConfig>();
@@ -128,11 +148,12 @@ const guardedConfigs = new Map<string, GuardedConfig>();
  * 同じ clone での利用者のふだんの操作（push -u など）で、人に回さないため
  */
 const UNRELATED_SETTINGS =
-  /^(?:branch\.|remote\..*\.gh-resolved$|lfs\..*\.(?:access|locksverify)$)/i;
+  /^(?:branch\.|remote\..*\.gh-resolved$|lfs\.(?:repositoryformatversion$|.*\.(?:access|locksverify)$))/i;
 
 /** git の共通ディレクトリの中の、設定のほかに git の動きと履歴の見え方を決めるファイル */
 const COMMON_FILES = [
   "info/attributes",
+  "info/exclude",
   "info/grafts",
   "objects/info/alternates",
   "objects/info/http-alternates",
@@ -228,8 +249,9 @@ function readSettings(commonDir: string): GuardedConfig {
     const { file, key, value } = next;
     files.add(file);
     if (!UNRELATED_SETTINGS.test(key)) settings.set(key, [...(settings.get(key) ?? []), value]);
-    // 場所やブランチの条件付きで読むファイル（includeIf）は、worktree の中でだけ効くことがあるので、条件に関係なく見る
-    if (!/^includeif\..*\.path$/i.test(key)) continue;
+    // 場所やブランチの条件付きで読むファイル（includeIf）は、worktree の中でだけ効くことがあるので、条件に関係なく見る。
+    // まだないファイルも、できれば効くので控える
+    if (!/^include(?:if\..*)?\.path$/i.test(key)) continue;
     const target = value.startsWith("~/")
       ? join(homedir(), value.slice(2))
       : resolve(dirname(file), value);
@@ -244,7 +266,12 @@ function readSettings(commonDir: string): GuardedConfig {
   for (const name of COMMON_FILES) settings.set(name, [digestOf(join(commonDir, name)) ?? ""]);
   settings.set(SHALLOW, shallowLines(commonDir));
   for (const [name, state] of hookState(commonDir)) settings.set(name, [state]);
-  return { commonDir, files: new Map([...files].map((f) => [f, digestOf(f)])), settings };
+  return {
+    commonDir,
+    files: new Map([...files].map((f) => [f, digestOf(f)])),
+    settings,
+    strict: false,
+  };
 }
 
 /** 人に見せる設定の名前。間に URL やパスが入る名前（`url.<URL>.insteadOf` など）は、その部分を出さない */
@@ -281,7 +308,7 @@ function changedSettings(entry: GuardedConfig): string[] {
 /** パスが、控えた clone のチェックアウトか git の共通ディレクトリか、控えた worktree の中なら、その clone の設定 */
 function configOf(cwd: string): GuardedConfig | null {
   if (guardedConfigs.size === 0) return null;
-  const inWorktree = guardedWorktreeOf(cwd);
+  const inWorktree = worktreeOf(cwd);
   if (inWorktree !== null) return guardedConfigs.get(keyOf(inWorktree.commonDir)) ?? null;
   const real = realOrNull(cwd);
   if (real === null) return null;
@@ -293,47 +320,201 @@ function configOf(cwd: string): GuardedConfig | null {
   return null;
 }
 
-/** 控えた clone の中なら、git の設定が変わっていないかを確かめる。変わっていれば投げる */
-function assertConfigUnchanged(cwd: string): GuardedConfig | null {
+/** clone の設定を控える。控えてあればそれを返す。前の実行が見つけた違いが残っていれば投げる */
+function guardClone(commonDir: string): GuardedConfig {
+  const known = guardedConfigs.get(keyOf(commonDir));
+  if (known !== undefined) return known;
+  assertCloneSettled(commonDir);
+  const entry = readSettings(commonDir);
+  guardedConfigs.set(keyOf(commonDir), entry);
+  return entry;
+}
+
+/** 控えた clone の中なら、git の設定が変わっていないかを確かめる。作業役が動き始めた後に変わっていれば投げる */
+function assertConfigUnchanged(cwd: string): void {
   const entry = configOf(cwd);
   // 片付けられた clone（まとめて動かすテストなど）は、git 自身の失敗に任せる
-  if (entry === null || realOrNull(entry.commonDir) === null) return null;
+  if (entry === null || realOrNull(entry.commonDir) === null) return;
   const changed = changedSettings(entry);
-  if (changed.length > 0) {
-    throw new WorktreeChangedError(
-      `利用者の clone の git の設定が、作業役を起動する前から変わっていました（${[...new Set(changed.map(shownSetting))].slice(0, 5).join("、")}）。git を動かさずに止めました。設定は \`git config --list --show-origin\` で、\`hooks/\` などのファイルは git の共通ディレクトリ（ふつうは \`.git/\`）で確かめ、心当たりがなければ元に戻してください。自分で変えたもの（hook を入れる道具を動かしたときも）なら、そのままで構いません。動かし直すと、いまの中身から始めます`,
-    );
+  if (changed.length === 0) return;
+  if (!entry.strict) {
+    const { files, settings } = readSettings(entry.commonDir);
+    Object.assign(entry, { files, settings });
+    return;
   }
-  return entry;
+  recordChanges(entry, changed);
+  throw new WorktreeChangedError(
+    `利用者の clone の git の設定が、作業役を起動する前から変わっていました（${namesOf(changed.map(shownSetting))}）。git を動かさずに止めました。${HOW_TO_SETTLE}`,
+  );
+}
+
+// ---- 見つけた違いを、次の実行に伝える ----
+
+/** 見つけた設定の違いの記録。git の共通ディレクトリの中に置く */
+export const CLONE_CHANGED_FILE = "okloom/clone-changed.json";
+
+const namesOf = (names: readonly string[]): string => [...new Set(names)].slice(0, 5).join("、");
+
+const HOW_TO_SETTLE = `設定は \`git config --list --show-origin\` で、\`hooks/\` と \`info/\` などのファイルは git の共通ディレクトリ（ふつうは \`.git/\`）で確かめ、心当たりがなければ元に戻してください。自分で変えたもの（hook を入れる道具を動かしたときも）なら、共通ディレクトリの \`${CLONE_CHANGED_FILE}\` を消してください。元に戻すか消すまで、次の実行は Issue を取り込む前に止まります`;
+
+/** 値は認証情報を含みうるので、名前（人に見せる形）と、記録ごとの乱数を足したハッシュだけを残す */
+type ChangeRecord = {
+  readonly at: string;
+  readonly salt: string;
+  readonly settings: readonly {
+    readonly name: string;
+    readonly key: string;
+    /** 作業役を起動する前の値のハッシュ。なかったなら null */
+    readonly before: string | null;
+  }[];
+};
+
+const saltedHash = (salt: string, value: unknown): string =>
+  createHash("sha256")
+    .update(`${salt}\0${JSON.stringify(value)}`)
+    .digest("hex");
+
+function readChangeRecord(commonDir: string): ChangeRecord | "unreadable" | null {
+  const text = textOf(join(commonDir, CLONE_CHANGED_FILE));
+  if (text === "") return null;
+  try {
+    const value = JSON.parse(text ?? "") as ChangeRecord;
+    const ok =
+      typeof value.salt === "string" &&
+      value.settings.every((s) => typeof s.name === "string" && typeof s.key === "string");
+    return ok ? value : "unreadable";
+  } catch {
+    return "unreadable";
+  }
+}
+
+function recordChanges(entry: GuardedConfig, changed: readonly string[]): void {
+  const known = readChangeRecord(entry.commonDir);
+  if (known === "unreadable") return;
+  const salt = known?.salt ?? randomUUID();
+  const settings = [...(known?.settings ?? [])];
+  for (const name of changed) {
+    const key = saltedHash(salt, name);
+    if (settings.some((s) => s.key === key)) continue;
+    const was = entry.settings.get(name);
+    settings.push({
+      name: shownSetting(name),
+      key,
+      before: was === undefined ? null : saltedHash(salt, was),
+    });
+  }
+  const file = join(entry.commonDir, CLONE_CHANGED_FILE);
+  mkdirSync(dirname(file), { recursive: true });
+  const record: ChangeRecord = { at: known?.at ?? new Date().toISOString(), salt, settings };
+  writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`);
+}
+
+/**
+ * 前の実行が見つけた clone の設定の違いが、元に戻っているかを確かめる。戻っていれば記録を消し、残っていれば投げる。
+ * Issue を取り込む前に呼ぶ。cwd は clone の中か、git の共通ディレクトリ
+ */
+export function assertCloneSettled(cwd: string): void {
+  const commonDir = commonDirOf(cwd);
+  if (commonDir === null) return;
+  const record = readChangeRecord(commonDir);
+  if (record === null) return;
+  let left = ["読めない記録"];
+  if (record !== "unreadable") {
+    const now = new Map(
+      [...readSettings(commonDir).settings].map(([key, values]) => [
+        saltedHash(record.salt, key),
+        saltedHash(record.salt, values),
+      ]),
+    );
+    left = record.settings.filter((s) => (now.get(s.key) ?? null) !== s.before).map((s) => s.name);
+  }
+  if (left.length === 0) {
+    rmSync(join(commonDir, CLONE_CHANGED_FILE), { force: true });
+    return;
+  }
+  throw new WorktreeChangedError(
+    `前の実行の作業役が動いている間に変わった、この clone の git の設定が、そのまま残っています（${namesOf(left)}）。${HOW_TO_SETTLE}`,
+  );
+}
+
+/** パスのある clone の、git の共通ディレクトリ（実体のパス）。リポジトリの中でなければ null */
+function commonDirOf(cwd: string): string | null {
+  const known = worktreeOf(cwd)?.commonDir;
+  if (known !== undefined) return known;
+  const found = spawnGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd });
+  return found.status === 0 ? realOrNull(found.stdout.replace(/\r?\n$/, "")) : null;
 }
 
 // ---- 設定がリポジトリの中のプログラムを指すとき ----
 
+const LFS_PROGRAM = /^(?:git-lfs|git lfs)(?:\s|$)/;
+
 /**
  * コマンドの文が、dirs のどれかの中のファイルを名指ししているか。パスの形でない先頭の語（プログラムの名前）は PATH から
- * 探されるので、同じ名前のファイルがあっても数えない。Git LFS は、続く語をファイルとして動かさない
+ * 探されるので、同じ名前のファイルがあっても数えない。相対パスのプログラムは、いつもリポジトリの中を指す。Git LFS は、続く語を
+ * ファイルとして動かさない。
+ *
+ * 接続の道具（connection）では、リポジトリの外にあるプログラムに渡す鍵などのファイルを、プログラムと見なさない：git の
+ * ディレクトリ（.git）の中のファイルと、オプションの後の、リポジトリで管理していないファイル
  */
-function namesFileIn(command: string, dirs: readonly string[]): boolean {
-  const words = command
-    .replace(/^!/, "")
-    .split(/[\s"']+/)
-    .filter((word) => word !== "");
-  if (
-    /^(?:git-lfs|git lfs)$/.test(
-      words[0] === "git" ? words.slice(0, 2).join(" ") : (words[0] ?? ""),
-    )
-  )
-    return false;
+function namesFileIn(command: string, dirs: readonly string[], connection = false): boolean {
+  const text = command.replace(/^!/, "").trim();
+  if (LFS_PROGRAM.test(text)) return false;
+  const words = text.split(/[\s"']+/).filter((word) => word !== "");
   return words.some((word, i) => {
     if (word.startsWith("-") || (i === 0 && !/[\\/]/.test(word))) return false;
+    if (i === 0 && !isAbsolute(word) && !/^[~$%]/.test(word)) return true;
+    const afterOption = words.slice(0, i).some((before) => before.startsWith("-"));
     return dirs.some((dir) => {
       const path = resolve(dir, word);
-      return isWithin(dir, path) && statSync(path, { throwIfNoEntry: false })?.isFile() === true;
+      if (!isWithin(dir, path) || statSync(path, { throwIfNoEntry: false })?.isFile() !== true) {
+        return false;
+      }
+      if (!connection) return true;
+      const inside = relative(dir, path).split(sep).join("/");
+      if (/^\.git\//i.test(inside)) return false;
+      return !afterOption || isTracked(dir, inside);
     });
   });
 }
 
+const isTracked = (dir: string, path: string): boolean =>
+  spawnGit(["ls-files", "--error-unmatch", "--", `:(top,literal)${path}`], { cwd: dir }).status ===
+  0;
+
 const NETWORK_COMMANDS = new Set(["fetch", "push", "ls-remote", "clone", "pull"]);
+/** 作業ツリーにファイルを取り出すコマンド。Git LFS なら、本体を取りに行く */
+const CHECKOUT_COMMANDS = new Set([
+  "worktree",
+  "checkout",
+  "checkout-index",
+  "reset",
+  "merge",
+  "cherry-pick",
+  "rebase",
+]);
+
+/**
+ * git に渡す環境。変換の道具（filter）などは、作業役の書いたファイルを読み込むことがあるので、接続の要らない git には
+ * 認証情報を渡さない。Git LFS だけを使う clone では、ファイルを取り出すコマンドにも、本体を取りに行くための環境を残す
+ */
+function envFor(
+  command: string | undefined,
+  config: GuardedConfig | null,
+  env: NodeJS.ProcessEnv,
+): NodeJS.ProcessEnv {
+  if (command !== undefined) {
+    if (NETWORK_COMMANDS.has(command)) return env;
+    if (CHECKOUT_COMMANDS.has(command) && config !== null) {
+      const programs = [...config.settings]
+        .filter(([key]) => /^filter\..+\.(?:clean|smudge|process)$/i.test(key))
+        .flatMap(([, values]) => values);
+      if (programs.length > 0 && programs.every((value) => LFS_PROGRAM.test(value))) return env;
+    }
+  }
+  return withoutCloudCredentials(env, { readTokens: false });
+}
+
 const CONNECTION_PROGRAMS =
   /^(?:core\.(?:sshcommand|gitproxy|askpass)|credential\.(?:.*\.)?helper)$/i;
 
@@ -365,7 +546,7 @@ function withoutRepositoryPrograms(
     const connection =
       command !== undefined && NETWORK_COMMANDS.has(command) && CONNECTION_PROGRAMS.test(key);
     if (filter === undefined && !merge && !gpg && !connection) continue;
-    if (!values.some((value) => namesFileIn(value, dirs))) continue;
+    if (!values.some((value) => namesFileIn(value, dirs, connection))) continue;
     if (connection) {
       throw new WorktreeChangedError(
         `git の設定 ${key} が、リポジトリの中のプログラムを指しています。Okloom はリポジトリの中のプログラムを動かさないので、リポジトリの外に置いてください`,
@@ -389,18 +570,55 @@ export function guardWorktree(worktree: string): void {
   if (found === null) {
     throw new WorktreeChangedError(`worktree の git の設定を読めません: ${worktree}`);
   }
-  remember(worktree, withSkipped(found));
-  if (assertConfigUnchanged(found.root) === null) {
-    guardedConfigs.set(keyOf(found.commonDir), readSettings(found.commonDir));
-  }
+  remember(worktree, found);
+  guardClone(found.commonDir);
+  assertConfigUnchanged(found.root);
 }
 
-/** sparse checkout の worktree なら、取り出していないファイルを控える */
-function withSkipped(found: GuardedWorktree): GuardedWorktree {
-  if (kindOf(join(found.gitDir, "info", "sparse-checkout")) !== "file") return found;
-  const listed = execGit(["ls-files", "-v", "-z"], { cwd: found.root });
-  const skipped = listed.split("\0").filter((line) => /^S /i.test(line));
-  return { ...found, skipped: new Set(skipped.map((line) => line.slice(2))) };
+/** 作業役を起動する前の setup が動いている worktree。worktree ごとの設定が変わっても控え直す */
+const settingUp = new Set<string>();
+/** 作業役の動いている worktree。ベースのコミットと、起動する前の参照（名前から ID） */
+const watched = new Map<
+  string,
+  {
+    readonly commonDir: string;
+    readonly base: string;
+    readonly refs: ReadonlyMap<string, string>;
+  }
+>();
+
+/** 作業役の前の setup を動かす前に呼ぶ */
+export function beginSetup(worktree: string): void {
+  const found = guardedWorktreeOf(worktree);
+  if (found !== null) settingUp.add(keyOf(found.root));
+}
+
+/**
+ * 作業役（か、作業役のコミットのコード）を動かす直前に呼ぶ。ここまでの設定と参照を控え、この後の違いを認めない。base は
+ * ベースのコミット
+ */
+export function watchWorker(worktree: string, base: string): void {
+  assertWorktreeUnchanged(worktree);
+  const found = guardedWorktreeOf(worktree);
+  if (found === null) return;
+  settingUp.delete(keyOf(found.root));
+  const { commonDir } = found;
+  guardClone(commonDir).strict = true;
+  watched.set(keyOf(found.root), { commonDir, base, refs: allRefs(commonDir) });
+}
+
+/** 実行の終わりに呼ぶ。設定が控えたままなら、次の実行の setup のために、違いを認める状態に戻す */
+export function endWatch(worktree: string): void {
+  const found = lookUp(worktree);
+  if (found === null) return;
+  settingUp.delete(keyOf(found.root));
+  if (!watched.delete(keyOf(found.root))) return;
+  const entry = guardedConfigs.get(keyOf(found.commonDir));
+  if (entry === undefined || realOrNull(entry.commonDir) === null) return;
+  if ([...watched.values()].some(({ commonDir }) => commonDir === found.commonDir)) return;
+  const changed = changedSettings(entry);
+  if (changed.length === 0) entry.strict = false;
+  else recordChanges(entry, changed);
 }
 
 /** パスを含む、控えた worktree。控えた後に別の場所を指すようになったパスでも、控えたものを返す */
@@ -432,6 +650,9 @@ function changeOf(entry: GuardedWorktree, cwd: string): string | null {
   if (realOrNull(entry.gitDir) !== entry.gitDir) return "worktree ごとの git のディレクトリ";
   for (const name of [".git", ...GIT_DIR_FILES] as const) {
     if (textOf(where(name)) !== entry.files[name]) return name;
+  }
+  if (entry.sparse !== null && digestOf(join(entry.gitDir, SPARSE_FILE)) !== entry.sparse) {
+    return SPARSE_FILE;
   }
   // git はここにふつうのファイルとディレクトリだけを作る
   for (const name of readdirSync(entry.gitDir)) {
@@ -471,12 +692,26 @@ const changedMessage = (what: string): string =>
 
 /** 控えた worktree か clone の中なら、git の設定が変わっていないかを確かめる。変わっていれば投げる */
 export function assertWorktreeUnchanged(cwd: string): void {
-  const entry = guardedWorktreeOf(cwd);
+  let entry = guardedWorktreeOf(cwd);
   if (entry !== null) {
-    const change = changeOf(entry, cwd);
+    let change = changeOf(entry, cwd);
+    if (change === "config.worktree" || change === SPARSE_FILE) {
+      entry = acceptWorktreeConfig(entry);
+      change = changeOf(entry, cwd);
+    }
     if (change !== null) throw new WorktreeChangedError(changedMessage(change));
   }
   assertConfigUnchanged(cwd);
+}
+
+/** 作業役が動く前なら、worktree ごとの設定を控え直す。動いた後なら、そのまま返す */
+function acceptWorktreeConfig(entry: GuardedWorktree): GuardedWorktree {
+  const strict = guardedConfigs.get(keyOf(entry.commonDir))?.strict === true;
+  if (strict && !settingUp.has(keyOf(entry.root))) return entry;
+  const now = readWorktree(entry.root);
+  if (now === null) return entry;
+  for (const [path, known] of guarded) if (known === entry) guarded.set(path, now);
+  return now;
 }
 
 /**
@@ -504,10 +739,15 @@ const NO_SUBMODULES = [
  */
 export function guardedArgs(args: readonly string[], cwd: string): string[] {
   const inWorktree = guardedWorktreeOf(cwd) !== null;
-  assertWorktreeUnchanged(cwd);
-  const config = configOf(cwd);
   const at = subcommandIndex(args);
   const command = args[at];
+  // worktree を作るときも、その後と同じ引数でファイルを取り出す
+  if (command === "worktree" && args[at + 1] === "add") {
+    const commonDir = commonDirOf(cwd);
+    if (commonDir !== null) guardClone(commonDir);
+  }
+  assertWorktreeUnchanged(cwd);
+  const config = configOf(cwd);
   const flags =
     inWorktree && (command === "status" || command === "diff") ? ["--ignore-submodules=dirty"] : [];
   return [
@@ -527,7 +767,7 @@ export function runGit(
   const checked = guardedArgs(args, options.cwd);
   const lfs = pushLfsObjects(args, options);
   if (lfs !== null) return lfs;
-  const result = spawnGit(checked, options);
+  const result = spawnGit(checked, withEnvFor(args, options));
   // 自分の fetch で履歴の切れ目が変わるのは、想定のとおり
   if (args[subcommandIndex(args)] === "fetch") {
     const entry = configOf(options.cwd);
@@ -541,8 +781,16 @@ export function runGitRaw(
   args: readonly string[],
   options: GitOptions & { readonly cwd: string },
 ): SpawnSyncReturns<Buffer> {
-  return spawnGitRaw(guardedArgs(args, options.cwd), options);
+  return spawnGitRaw(guardedArgs(args, options.cwd), withEnvFor(args, options));
 }
+
+const withEnvFor = (
+  args: readonly string[],
+  options: GitOptions & { readonly cwd: string },
+): GitOptions => ({
+  ...options,
+  env: envFor(args[subcommandIndex(args)], configOf(options.cwd), options.env ?? process.env),
+});
 
 /** 標準出力を返し、失敗は例外にする（文はエラー出力） */
 export function mustRunGit(
@@ -603,14 +851,20 @@ function pushLfsObjects(
 }
 
 /**
- * コミットの中身と作業ツリーの違い（git.ts の contentStatus）。作ったときから取り出していないファイル（sparse checkout）は
- * 違いに数えない
+ * コミットの中身と作業ツリーの違い（git.ts の contentStatus）。sparse checkout の決まりで取り出さないファイルは、違いに
+ * 数えない（決まりが控えたときのままかは、git を動かす前に確かめる）
  */
 export function worktreeContentStatus(worktree: string, commit: string): string[] {
-  const skipped = guardedWorktreeOf(worktree)?.skipped ?? new Set<string>();
-  return contentStatus(worktree, commit, (args, options) =>
-    runGit(args, { ...options, cwd: worktree }),
-  ).filter((line) => !(line.startsWith(" D ") && skipped.has(line.slice(3))));
+  return contentStatus(
+    worktree,
+    commit,
+    (args, options) =>
+      runGit(args, {
+        ...options,
+        cwd: typeof options.cwd === "string" ? options.cwd : worktree,
+      }),
+    worktreeOf(worktree)?.sparse !== null,
+  );
 }
 
 /** コミットの中のファイルの中身。ハッシュを照らして読む（git.ts）。なければ null */
@@ -622,19 +876,20 @@ export function readCommitFile(cwd: string, commit: string, path: string): strin
 /** Okloom のブランチと、その記録・送った先・印。作業役のコミットを含んでよい参照 */
 const OWN_REFS = /^refs\/(?:heads\/okloom\/|remotes\/[^/]+\/okloom\/|okloom\/)/;
 
-/** 控えた clone に、いま置き換えの参照があるか */
-const replaceRefs = (commonDir: string): string[] =>
-  execGit(["for-each-ref", "--format=%(refname)", "refs/replace/"], { cwd: commonDir })
-    .split("\n")
-    .filter((line) => line !== "");
+const REPLACE = "refs/replace/";
 
-/** 作業役を起動する前の参照の様子。assertRefsExpected に渡す */
-export type RefsBefore = { readonly commonDir: string; readonly replace: ReadonlySet<string> };
-
-export function refsBefore(worktree: string): RefsBefore | null {
-  const commonDir = worktreeOf(worktree)?.commonDir;
-  return commonDir === undefined ? null : { commonDir, replace: new Set(replaceRefs(commonDir)) };
+/** clone のすべての参照。名前から ID */
+function allRefs(commonDir: string): Map<string, string> {
+  const listed = execGit(["for-each-ref", "--format=%(objectname) %(refname)"], { cwd: commonDir });
+  return new Map(
+    linesOf(listed).map((line) => {
+      const at = line.indexOf(" ");
+      return [line.slice(at + 1), line.slice(0, at)];
+    }),
+  );
 }
+
+const linesOf = (text: string): string[] => text.split("\n").filter((line) => line !== "");
 
 /** 参照と記録の置き場所の中のリンク。git はここにふつうのファイルとディレクトリだけを作る */
 function linkedRef(commonDir: string): string | null {
@@ -650,12 +905,53 @@ function linkedRef(commonDir: string): string | null {
   return null;
 }
 
+/** 1 回の git に渡す参照の数（Windows の引数の長さの上限に収める） */
+const REFS_AT_ONCE = 200;
+
+/** 名前を挙げた参照のうち、base から後の commits の範囲のどれかを含むもの */
+function refsHolding(commonDir: string, refs: readonly string[], range: readonly string[]) {
+  const own = new Set(range.map((line) => line.split(" ")[0]));
+  // いちばん古いコミット（親が範囲の外のもの）を含む参照は、範囲のどれかを含む参照のすべて
+  const roots = range
+    .map((line) => line.split(" "))
+    .filter(([, ...parents]) => !parents.some((parent) => own.has(parent)))
+    .map(([commit]) => `--contains=${commit}`);
+  if (roots.length === 0) return [];
+  const found: string[] = [];
+  for (let i = 0; i < refs.length; i += REFS_AT_ONCE) {
+    const names = refs.slice(i, i + REFS_AT_ONCE);
+    found.push(
+      ...linesOf(
+        execGit(["for-each-ref", "--format=%(refname)", ...roots, ...names], { cwd: commonDir }),
+      ),
+    );
+  }
+  return found;
+}
+
+/** リモートのいまのブランチとタグの指す ID（Okloom のブランチを除く）。読めなければ空 */
+function remoteTips(worktree: string, holding: readonly string[]): string[] {
+  const remotes = linesOf(runGit(["remote"], { cwd: worktree }).stdout).filter(
+    (name) => name === "origin" || holding.some((ref) => ref.startsWith(`refs/remotes/${name}/`)),
+  );
+  return remotes.flatMap((name) =>
+    linesOf(runGit(["ls-remote", "--heads", "--tags", name], { cwd: worktree }).stdout)
+      .map((line) => line.split("\t"))
+      .filter(([, ref]) => ref !== undefined && !ref.startsWith("refs/heads/okloom/"))
+      .map(([id]) => id as string),
+  );
+}
+
 /**
- * 作業役の後に、利用者の clone の参照が想定のとおりかを確かめる。違えば投げる（呼ぶ側は人に回す）。
- * ほかの参照が動いただけでは、利用者のふだんの操作と見分けられないので、作業役のコミットを含むものだけを違いとする
+ * 作業役の後に、利用者の clone の参照が想定のとおりかを確かめる。違えば投げる（呼ぶ側は人に回す）。見るのは、watchWorker の
+ * 後に動いたか増えた参照だけ。動いただけでは、利用者のふだんの操作と見分けられないので、作業役のコミットを含むものだけを
+ * 違いとする。実行の間に進んだベースを作業役かランナーが取り込んだときは、リモートにあるコミットを除いて見る
  */
-export function assertRefsExpected(before: RefsBefore, worktree: string, base: string): void {
-  const { commonDir } = before;
+export function assertRefsExpected(worktree: string, commit = "HEAD"): void {
+  const found = guardedWorktreeOf(worktree);
+  const before = found === null ? undefined : watched.get(keyOf(found.root));
+  if (before === undefined) return;
+  const { commonDir, base, refs } = before;
   const stop = (what: string): never => {
     throw new WorktreeChangedError(
       `利用者の clone の git の参照が、想定と違います（${what}）。心当たりがなければ消すか、元の場所に戻してください。自分で変えたものなら、そのままで構いません`,
@@ -663,22 +959,24 @@ export function assertRefsExpected(before: RefsBefore, worktree: string, base: s
   };
   const link = linkedRef(commonDir);
   if (link !== null) stop(`${relative(commonDir, link).split(sep).join("/")} がリンク`);
-  const added = replaceRefs(commonDir).filter((ref) => !before.replace.has(ref));
-  if (added.length > 0) stop(`オブジェクトの置き換え ${added.slice(0, 3).join("、")}`);
-  const commits = mustRunGit(["rev-list", `${base}..HEAD`], { cwd: worktree })
-    .split("\n")
-    .filter((line) => line !== "");
-  if (commits.length === 0) return;
-  // いちばん古いコミット（親が範囲の外のもの）を含む参照は、範囲のどれかを含む参照のすべて
-  const own = new Set(commits);
-  const roots = mustRunGit(["rev-list", "--parents", `${base}..HEAD`], { cwd: worktree })
-    .split("\n")
-    .map((line) => line.split(" "))
-    .filter(([commit, ...parents]) => commit !== "" && !parents.some((parent) => own.has(parent)))
-    .map(([commit]) => `--contains=${commit}`);
-  const holding = execGit(["for-each-ref", "--format=%(refname)", ...roots], { cwd: commonDir })
-    .split("\n")
-    .filter((ref) => ref !== "" && !OWN_REFS.test(ref));
+  const moved = [...allRefs(commonDir)]
+    .filter(([name, id]) => refs.get(name) !== id && !OWN_REFS.test(name))
+    .map(([name]) => name);
+  const replaced = moved.filter((name) => name.startsWith(REPLACE));
+  if (replaced.length > 0) stop(`オブジェクトの置き換え ${replaced.slice(0, 3).join("、")}`);
+  if (moved.length === 0) return;
+  const range = (without: readonly string[]): string[] =>
+    linesOf(
+      mustRunGit(["rev-list", "--parents", "--ignore-missing", "--stdin"], {
+        cwd: worktree,
+        input: [commit, `^${base}`, ...without.map((id) => `^${id}`), ""].join("\n"),
+        stdio: "pipe",
+      }),
+    );
+  let holding = refsHolding(commonDir, moved, range([]));
+  if (holding.length === 0) return;
+  const tips = remoteTips(worktree, holding);
+  if (tips.length > 0) holding = refsHolding(commonDir, holding, range(tips));
   if (holding.length > 0) stop(`作業役のコミットを含む ${holding.slice(0, 3).join("、")}`);
 }
 
@@ -695,6 +993,6 @@ export function guardLeftWorktree(worktree: string, repoCommonDir: string): bool
   const config = found.files["config.worktree"];
   if (config !== "" && config !== textOf(join(common, "config.worktree"))) return false;
   if (changeOf(found, found.root) !== null) return false;
-  remember(worktree, withSkipped(found));
+  remember(worktree, found);
   return true;
 }

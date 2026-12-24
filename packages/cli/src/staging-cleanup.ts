@@ -24,7 +24,7 @@ import {
   stagingCredentials,
   withoutStagingAliases,
 } from "./staging.ts";
-import { guardWorktree, runGit } from "./worktree-guard.ts";
+import { endWatch, guardWorktree, runGit, watchWorker } from "./worktree-guard.ts";
 import { discardWorktree } from "./worktree-removal.ts";
 
 /** 片付けのやり直しに使う一時的な worktree の、実行の worktree からの名前の後ろ */
@@ -114,6 +114,8 @@ export async function retryRunStagingCleanup(options: {
     };
   }
   guardWorktree(tmp);
+  // 作業役のコミットの setup を動かすので、始めから違いを認めない
+  watchWorker(tmp, staging.headCommit);
   try {
     const workDir = join(tmp, run.projectDir);
     const childEnv = withoutStagingAliases(runnerEnv);
@@ -160,6 +162,7 @@ export async function retryRunStagingCleanup(options: {
           message: `一時環境 ${staging.name} を片付けられませんでした: ${retry.reason ?? retry.status}（ログ: ${staging.dir}/${dir}/）`,
         };
   } finally {
+    endWatch(tmp);
     discardWorktree(repoDir, tmp);
   }
 }

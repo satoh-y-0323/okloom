@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -25,6 +26,7 @@ import {
   deniedNote,
   deniedPlaces,
   formatSandboxSection,
+  gitWritable,
   insideEnvOf,
   isDeniedWrite,
   knownFailuresIn,
@@ -113,6 +115,28 @@ test("stageHosts：claude の接続先は作業役と評価役だけ、レジス
   assert.deepEqual(stageHosts("perf", parts), ["api.example.com"]);
   assert.deepEqual(stageHosts("complexity", parts), ["api.example.com"]);
   assert.deepEqual(stageHosts("mutation", parts), ["api.example.com", "registry.npmjs.org"]);
+});
+
+test("git の共通ディレクトリで書ける場所：参照の持ち方（ファイル・reftable）に合わせ、ない場所は作る", (t) => {
+  for (const format of ["files", "reftable"]) {
+    const repo = mkdtempSync(join(tmpdir(), "okloom-writable-"));
+    t.after(() => rmSync(repo, { recursive: true, force: true }));
+    const made = spawnSync("git", ["init", "--quiet", `--ref-format=${format}`, repo]);
+    // --ref-format は git 2.45 から
+    if (made.status !== 0) continue;
+    const common = join(repo, ".git");
+    const names = gitWritable(common).map((path) =>
+      path.slice(common.length + 1).replaceAll("\\", "/"),
+    );
+    assert.deepEqual(
+      names,
+      format === "files"
+        ? ["objects", "refs/heads/okloom", "logs/refs/heads/okloom"]
+        : ["objects", "reftable"],
+    );
+    for (const name of names) assert.ok(statSync(join(common, name)).isDirectory(), name);
+    assert.equal(spawnSync("git", ["-C", repo, "status"]).status, 0);
+  }
 });
 
 test("効かない OS では、理由を持った unavailable のセッションになり、コマンドを包まない", async () => {

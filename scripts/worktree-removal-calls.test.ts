@@ -92,7 +92,10 @@ const REWRITES: Listed = {
   "eval.ts": [2, "dropLinks の後の reset と clean"],
   "first-e2e-check.ts": [2, "dropLinks の後"],
   "gate.ts": [1, "作ったばかりの、まだ何も動かしていないベースの worktree"],
-  "git.ts": [1, INDEX_ONLY],
+  "git.ts": [
+    2,
+    "一時的な index と、作ったばかりの一時的な場所への取り出し。worktree のファイルは書かない",
+  ],
   "init-first-e2e.ts": [1, "dropLinks の後"],
   "init-project-layer.ts": [1, "dropLinks の後"],
   "merge.ts": [2, "assertNoLinkedDirs の後"],

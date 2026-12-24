@@ -553,16 +553,19 @@ function claudeHome(env: NodeJS.ProcessEnv): string {
 }
 
 /**
- * git の共通ディレクトリの中の、書き込みを許す場所。参照を reftable で持つリポジトリならその場所も。まだない場所は作る
- * （srt は、ない場所への許可を飛ばす）
+ * git の共通ディレクトリの中の、書き込みを許す場所。まだない場所は作る（srt は、ない場所への許可を飛ばす）。参照を reftable で
+ * 持つリポジトリでは、参照の場所は reftable/ だけで、refs/heads は git が置いた目印のファイルなので、触らない
  */
-function gitWritable(common: string): string[] {
-  const dirs = GIT_WRITABLE.map((name) => join(common, name));
+export function gitWritable(common: string): string[] {
+  const reftable = join(common, "reftable");
+  const names = existsSync(reftable)
+    ? GIT_WRITABLE.filter((name) => !/^(?:refs|logs)\//.test(name))
+    : GIT_WRITABLE;
+  const dirs = names.map((name) => join(common, name));
   for (const dir of [...dirs, ...GIT_OBJECTS_PROTECTED.map((name) => join(common, name))]) {
     mkdirSync(dir, { recursive: true });
   }
   for (const dir of dirs.slice(1)) mkdirSync(join(dir, KEEP_DIR), { recursive: true });
-  const reftable = join(common, "reftable");
   return existsSync(reftable) ? [...dirs, reftable] : dirs;
 }
 

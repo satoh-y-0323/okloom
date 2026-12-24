@@ -13,7 +13,7 @@
  */
 import { type SpawnSyncOptions, type SpawnSyncReturns, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 
@@ -24,24 +24,23 @@ type Env = Readonly<Record<string, string | undefined>>;
  * プロセスの環境で見る
  */
 const SEARCH_ENV = "NoDefaultCurrentDirectoryInExePath";
-let searchAdded = false;
+/** SEARCH_ENV を Okloom が足したことの印。okloom が起動した okloom と hook でも、利用者のものと見分ける */
+const SEARCH_MARK_ENV = "OKLOOM_SEARCH_PATH_ONLY";
 
 /** このプロセスが起動するプログラムを、動かすディレクトリからは探さない。CLI と hook の入り口で最初に呼ぶ */
 export function searchProgramsInPathOnly(): void {
   if (process.platform !== "win32" || process.env[SEARCH_ENV] !== undefined) return;
   process.env[SEARCH_ENV] = "1";
-  searchAdded = true;
+  process.env[SEARCH_MARK_ENV] = "1";
 }
 
 /** searchProgramsInPathOnly が足した印を除く。プロジェクトのコマンドの中の、プログラムの探し方は変えない */
 export function withoutSearchMark(env: Env): Record<string, string | undefined> {
-  const copy = { ...env };
-  if (searchAdded) {
-    for (const name of Object.keys(copy)) {
-      if (name.toLowerCase() === SEARCH_ENV.toLowerCase()) delete copy[name];
-    }
-  }
-  return copy;
+  if (env[SEARCH_MARK_ENV] === undefined) return { ...env };
+  const added = [SEARCH_ENV, SEARCH_MARK_ENV].map((name) => name.toLowerCase());
+  return Object.fromEntries(
+    Object.entries(env).filter(([name]) => !added.includes(name.toLowerCase())),
+  );
 }
 
 /** ほかのリポジトリ・index・差分の道具を指す環境変数。受け継がない */
@@ -60,12 +59,20 @@ const REPOSITORY_ENV = [
   "GIT_EXTERNAL_DIFF",
 ];
 
+/**
+ * hook の置き場所。中に何も置けない所にする（ふつうのファイルの下には、ファイルを作れない）。Windows の git は、/dev/null を
+ * いまのドライブのディレクトリとして探すので、いま動いている Node.js のプログラムを指す
+ */
+const NO_HOOKS = process.platform === "win32" ? process.execPath : "/dev/null";
+
 /** どの git にも付ける設定 */
 const SETTINGS = [
-  "core.hooksPath=/dev/null",
+  `core.hooksPath=${NO_HOOKS}`,
   "core.fsmonitor=false",
   "core.untrackedCache=false",
   "core.commitGraph=false",
+  // GIT_GRAFT_FILE を使うと出る、grafts の古さの案内
+  "advice.graftFileDeprecated=false",
 ];
 
 /** 差分を出すコマンド。利用者の設定の、外の差分の道具と textconv を使わない */
@@ -248,7 +255,11 @@ export function readObjects(
   });
 }
 
+/** name は、コミットの中の名前のバイト列をそのまま 1 バイト 1 文字（latin1）で持つ。UTF-8 でない名前も別々に見分ける */
 export type TreeEntry = { readonly mode: string; readonly name: string; readonly oid: string };
+
+/** 文字列の名前を、TreeEntry の name と同じ形にする */
+const rawName = (name: string): string => Buffer.from(name, "utf8").toString("latin1");
 
 /** ディレクトリ（tree）の中身。oidBytes は ID の長さ（バイト） */
 export function parseTree(data: Buffer, oidBytes: number): TreeEntry[] {
@@ -258,7 +269,7 @@ export function parseTree(data: Buffer, oidBytes: number): TreeEntry[] {
     const end = data.indexOf(0, space);
     entries.push({
       mode: data.subarray(at, space).toString("latin1"),
-      name: data.subarray(space + 1, end).toString("utf8"),
+      name: data.subarray(space + 1, end).toString("latin1"),
       oid: data.subarray(end + 1, end + 1 + oidBytes).toString("hex"),
     });
     at = end + 1 + oidBytes;
@@ -303,7 +314,7 @@ export function readAtCommit(
   return paths.map((path) => {
     let parent = root;
     for (const step of steps(path)) {
-      const name = step.slice(step.lastIndexOf("/") + 1);
+      const name = rawName(step.slice(step.lastIndexOf("/") + 1));
       const entry =
         parent.type === "tree"
           ? parseTree(parent.data, parent.oid.length / 2).find((e) => e.name === name)
@@ -335,31 +346,74 @@ export function listDirsAtCommit(ref: string, dir: string, options: GitOptions =
   if (object?.type !== "tree") return [];
   return parseTree(object.data, object.oid.length / 2)
     .filter(isTreeEntry)
-    .map((entry) => entry.name);
+    .map((entry) => Buffer.from(entry.name, "latin1").toString("utf8"));
+}
+
+/** 中身と実行権が同じ、ふつうのファイルか。実行権は、git が見る設定のときだけ比べる（呼ぶ側が決める） */
+function sameFile(a: string, b: string, compareMode: boolean): boolean {
+  const [x, y] = [a, b].map((path) => lstatSync(path, { throwIfNoEntry: false }));
+  if (x?.isFile() !== true || y?.isFile() !== true || x.size !== y.size) return false;
+  if (compareMode && (x.mode & 0o100) !== (y.mode & 0o100)) return false;
+  return readFileSync(a).equals(readFileSync(b));
 }
 
 /**
  * コミットの中身と、作業ツリーのファイルの違い（`git status --porcelain=v1 -z` の行）。使っている index の印や控えた時刻に
- * 頼らず、新しい index ですべてのファイルの中身を比べる。管理外のファイルも含む
+ * 頼らず、新しい index ですべてのファイルの中身を比べる。管理外のファイルも含む。
+ *
+ * 改行の形などがコミットの中でそろっていないファイル（`.gitattributes` に text とあるのに CRLF のままコミットしたもの）は、
+ * 取り出したままでも git には違って見える。コミットからもう一度取り出したものと同じなら、違いに数えない。
+ *
+ * sparse なら、いまの sparse checkout の決まりで取り出さないファイルがないことも、違いに数えない
  */
 export function contentStatus(
   worktree: string,
   commit: string,
   run: (args: readonly string[], options: GitOptions) => SpawnSyncReturns<string> = spawnGit,
+  sparse = false,
 ): string[] {
   const dir = mkdtempSync(join(tmpdir(), "okloom-index-"));
   try {
-    const options = { cwd: worktree, indexFile: join(dir, "index") };
-    const go = (args: readonly string[]): string => {
-      const result = run(args, options);
+    const go = (args: readonly string[], options: GitOptions = {}): string => {
+      const result = run(args, { cwd: worktree, indexFile: join(dir, "index"), ...options });
       if (result.error !== undefined) throw result.error;
       if (result.status !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.trim()}`);
       return result.stdout;
     };
+    const list = (out: string): string[] => out.split("\0").filter((line) => line !== "");
     go(["read-tree", commit]);
-    return go(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"])
-      .split("\0")
-      .filter((line) => line !== "");
+    let lines = list(
+      go(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"]),
+    );
+    if (sparse && lines.some((line) => line.startsWith(" D "))) {
+      // 決まりは、取り出すときにだけ当たる。空の場所に取り出してみて、git が飛ばしたファイルを読む
+      const indexFile = join(dir, "sparse");
+      mkdirSync(join(dir, "tree"));
+      go(["--work-tree", join(dir, "tree"), "read-tree", "-m", "-u", commit], { indexFile });
+      const skipped = new Set(
+        list(go(["ls-files", "-v", "-z"], { indexFile }))
+          .filter((line) => /^S /i.test(line))
+          .map((line) => line.slice(2)),
+      );
+      lines = lines.filter((line) => !(line.startsWith(" D ") && skipped.has(line.slice(3))));
+    }
+    const modified = lines.filter((line) => line.startsWith(" M ")).map((line) => line.slice(3));
+    if (modified.length === 0) return lines;
+    const root = go(["rev-parse", "--show-toplevel"]).replace(/\r?\n$/, "");
+    const fileMode = go(["config", "--type=bool", "--default=true", "core.fileMode"]).trim();
+    const out = join(dir, "out");
+    const again = run(["checkout-index", `--prefix=${out}/`, "--stdin", "-z"], {
+      cwd: root,
+      indexFile: join(dir, "index"),
+      input: modified.map((path) => `${path}\0`).join(""),
+      stdio: "pipe",
+    });
+    // 取り出せなければ（変換のプログラムの失敗など）、違うものとして扱う
+    if (again.error !== undefined || again.status !== 0) return lines;
+    const same = new Set(
+      modified.filter((path) => sameFile(join(root, path), join(out, path), fileMode === "true")),
+    );
+    return lines.filter((line) => !(line.startsWith(" M ") && same.has(line.slice(3))));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

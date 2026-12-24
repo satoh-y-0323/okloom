@@ -1430,6 +1430,14 @@ test("コミットの見え方を変える git の操作を止め、読むだけ
   git(other, "init", "-q");
   for (const command of [
     "git replace HEAD HEAD~1",
+    "git update-ref refs/replace/1111111111111111111111111111111111111111 HEAD",
+    "git update-index --assume a.txt",
+    "git update-index --skip a.txt",
+    "git sparse-checkout set app",
+    "git submodule init",
+    "git submodule update --init --recursive",
+    "git submodule add https://git.example.test/a.git lib",
+    "git lfs install --local",
     "git replace --graft HEAD",
     "git update-index --assume-unchanged a.txt",
     "git update-index --skip-worktree a.txt",
@@ -1439,6 +1447,14 @@ test("コミットの見え方を変える git の操作を止め、読むだけ
   }
   for (const command of [
     "git replace -l",
+    "git update-ref -d refs/replace/1111111111111111111111111111111111111111",
+    "git update-ref refs/heads/okloom/x HEAD",
+    "git update-index --add a.txt",
+    "git update-index --split-index",
+    "git sparse-checkout list",
+    "git submodule status",
+    "git submodule update",
+    "git lfs ls-files",
     "git replace",
     "git update-index --refresh",
     "git update-index --no-assume-unchanged a.txt",

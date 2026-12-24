@@ -28,6 +28,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Budget } from "./budget.ts";
 import type { Output } from "./cli.ts";
+import { assertReadyToPush } from "./commit-view.ts";
 import {
   ConfigError,
   configPathInRepo,
@@ -109,7 +110,12 @@ import {
   readPermissions,
   untrustedIssueComment,
 } from "./trust.ts";
-import { guardWorktree, runGit } from "./worktree-guard.ts";
+import {
+  assertCloneSettled,
+  guardWorktree,
+  runGit,
+  WorktreeChangedError,
+} from "./worktree-guard.ts";
 import { removeWorktree } from "./worktree-removal.ts";
 
 export const POC_HELP = `使い方: okloom poc [オプション]
@@ -211,6 +217,7 @@ export async function pocEntry(
       error instanceof RunError ||
       error instanceof ForgeError ||
       error instanceof ConfigError ||
+      error instanceof WorktreeChangedError ||
       error instanceof LockError
     ) {
       output.stderr(`okloom poc: ${error.message}\n`);
@@ -404,6 +411,7 @@ async function executePoc(
     output.stdout(`進める PoC の Issue はありません（ラベル: ${LABEL_POC}）\n`);
     return 0;
   }
+  assertCloneSettled(repoRoot);
   forge.ensureLabels();
   const shared: Shared = {
     env,
@@ -655,6 +663,7 @@ async function buildPrototype(
   const pushIfCommitted = (): string | null => {
     const head = headOf();
     if (head === baseCommit) return null;
+    assertReadyToPush(worktree, baseCommit, head);
     git(["push", "--quiet", "origin", `${head}:refs/heads/${branch}`], worktree);
     return branch;
   };

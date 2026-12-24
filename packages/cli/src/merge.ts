@@ -34,7 +34,7 @@ import {
 } from "./ci-expectation.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
-import { judgedNumstat, verifyCommits } from "./commit-view.ts";
+import { assertReadyToPush, judgedNumstat, verifyCommits } from "./commit-view.ts";
 import { ConfigError, type Mode, readConfigAtRef, type SandboxSettings } from "./config.ts";
 import {
   type Forge,
@@ -828,6 +828,7 @@ async function mergeRounds(
 
       // 4. push して GitHub の CI を待つ
       if (commit !== prCommit) {
+        assertReadyToPush(worktree, base, commit);
         git(["push", "--quiet", REMOTE, `${commit}:refs/heads/${options.branch}`], worktree);
         prCommit = commit;
       }

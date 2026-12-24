@@ -624,9 +624,8 @@ function repositoryChanges(
     const at = gitSubcommandIndex(use.args);
     const sub = use.args[at];
     const rest = use.args.slice(at + 1);
-    const hides = rest.find((arg) =>
-      /^--(?:assume-unchanged|skip-worktree|fsmonitor-valid)$/.test(arg),
-    );
+    // git は、ほかと区別の付くところまで短くした名前も受け取る（--assume など）
+    const hides = rest.find((arg) => /^--(?:as|sk|fsmonitor-v)[a-z-]*$/.test(arg));
     if (sub === "update-index" && hides !== undefined) {
       if (!sameRepository(use, repoRoot, options)) continue;
       push(
@@ -635,14 +634,22 @@ function repositoryChanges(
       );
       continue;
     }
-    if (sub === "replace") {
+    const replaces =
+      sub === "update-ref" && rest.some((arg) => arg.toLowerCase().startsWith("refs/replace/"));
+    if (sub === "replace" || replaces) {
       const reads =
         rest.length === 0 || rest.some((arg) => /^(?:-l|--list|-d|--delete)$/.test(arg));
       if (reads || !sameRepository(use, repoRoot, options)) continue;
       push(
-        "git replace",
+        `git ${sub}${replaces ? " refs/replace/" : ""}`,
         "オブジェクトの置き換えは使えません。clone の中身の見え方が、ほかの実行と利用者の git でも変わります。直すなら新しいコミットを作ってください",
       );
+      continue;
+    }
+    const setup = cloneSetupOf(sub, rest);
+    if (setup !== null) {
+      if (!sameRepository(use, repoRoot, options)) continue;
+      push(setup.command, setup.rule);
       continue;
     }
     const write = gitConfigWriteOf(use.args);
@@ -656,6 +663,35 @@ function repositoryChanges(
     );
   }
   return blocked;
+}
+
+/** clone の設定か hook を書き換える、git config のほかの git のコマンド */
+function cloneSetupOf(
+  sub: string | undefined,
+  rest: readonly string[],
+): { readonly command: string; readonly rule: string } | null {
+  const action = rest.find((arg) => !arg.startsWith("-")) ?? "";
+  const shared = "clone の設定か hook を書き換えるので、ほかの実行と利用者の git にも効きます";
+  if (sub === "sparse-checkout" && /^(?:init|set|add|reapply|disable)$/.test(action)) {
+    return {
+      command: `git sparse-checkout ${action}`,
+      rule: "作業ツリーに取り出すファイルの決まりは変えられません。取り出していないファイルは、git show HEAD:<パス> で読めます",
+    };
+  }
+  if (sub === "lfs" && /^(?:install|uninstall|update)$/.test(action)) {
+    return {
+      command: `git lfs ${action}`,
+      rule: `${shared}。Git LFS は、Okloom を動かす人が先に設定するものです。足りなければ、最後の応答に書いてください`,
+    };
+  }
+  if (sub !== "submodule") return null;
+  // git は --init も短くした名前で受け取る
+  const inits = action === "update" && rest.some((arg) => /^--i[a-z]*$/.test(arg));
+  if (!inits && !/^(?:add|init|deinit|sync|set-url|absorbgitdirs)$/.test(action)) return null;
+  return {
+    command: `git submodule ${action}${inits ? " --init" : ""}`,
+    rule: `${shared}。サブモジュールは、設定の setup で用意するものです。足りなければ、最後の応答に書いてください`,
+  };
 }
 
 /** git を動かす場所が、この clone（worktree を含む）か。場所を決められなければ、この clone とみなす */

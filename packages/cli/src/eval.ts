@@ -130,7 +130,7 @@ import {
   type InspectionTally,
   tallyInspections,
 } from "./trace-inspection.ts";
-import { checkedCwd, guardWorktree, runGit } from "./worktree-guard.ts";
+import { checkedCwd, endWatch, guardWorktree, runGit, watchWorker } from "./worktree-guard.ts";
 import { dropLinks } from "./worktree-links.ts";
 import { removeWorktree } from "./worktree-removal.ts";
 
@@ -1764,6 +1764,8 @@ async function runCase(
   // 採点でも、調査キットの認証情報を setup・command・評価役に渡さない（#383）
   const gradingEnv = withoutCredentials(context.env, config.investigation);
   try {
+    // 採点も、作業役のコミットのコードを動かす
+    watchWorker(worktree, base);
     headCommit = git(["rev-parse", "HEAD"], worktree);
     writeFileSync(
       join(runDir, EVAL_DIFF_FILE),
@@ -1815,6 +1817,7 @@ async function runCase(
       log: null,
     }));
   }
+  endWatch(worktree);
   try {
     // 採点を始める前に止まったときの残り。ふつうは採点のサンドボックスが閉じるときに消えている
     removeTree(cacheRootOf(worktree));

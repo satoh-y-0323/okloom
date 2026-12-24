@@ -25,6 +25,7 @@ import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { Budget } from "./budget.ts";
 import type { Output } from "./cli.ts";
 import { discoverCommands } from "./command-discovery.ts";
+import { assertReadyToPush, commitIdOf } from "./commit-view.ts";
 import { CONFIG_FILE, type OkloomConfig, validateConfig } from "./config.ts";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
 import { commandsCommand } from "./init-commands.ts";
@@ -716,7 +717,9 @@ async function build(input: {
     const dependencies =
       knowledge === null ? null : lockedDependencies(workDir, knowledge.scaffold.lockReader);
     // 5. push して PR
-    const pushed = git(["push", "--quiet", REMOTE, `HEAD:refs/heads/${branch}`], worktree);
+    const head = commitIdOf(worktree, "HEAD");
+    assertReadyToPush(worktree, base.commit, head);
+    const pushed = git(["push", "--quiet", REMOTE, `${head}:refs/heads/${branch}`], worktree);
     if (!pushed.ok) {
       finish("failed", `${REMOTE} に push できません: ${pushed.err}`);
       output.stderr(`okloom init: ${REMOTE} に push できません: ${pushed.err}\n`);

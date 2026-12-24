@@ -10,18 +10,22 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import { after, test } from "node:test";
 import { LINK_KINDS, linkTarget } from "./testing/outside-link.ts";
 import {
+  assertCloneSettled,
   assertRefsExpected,
   assertWorktreeUnchanged,
+  beginSetup,
+  CLONE_CHANGED_FILE,
+  endWatch,
   guardedArgs,
   guardLeftWorktree,
   guardWorktree,
-  refsBefore,
   runGit,
   WorktreeChangedError,
+  watchWorker,
   worktreeContentStatus,
 } from "./worktree-guard.ts";
 
@@ -54,6 +58,14 @@ function setup(): { repo: string; common: string; worktree: string; gitDir: stri
   return { repo, common, worktree, gitDir: join(common, "worktrees", "wt") };
 }
 
+/** 控えて、作業役が動き始めたことにする */
+function watch(worktree: string): string {
+  const base = git(worktree, "rev-parse", "HEAD");
+  guardWorktree(worktree);
+  watchWorker(worktree, base);
+  return base;
+}
+
 test("控えていない場所では、git の引数を変えない", () => {
   const { worktree } = setup();
   assert.deepEqual(guardedArgs(["status"], worktree), ["status"]);
@@ -61,7 +73,7 @@ test("控えていない場所では、git の引数を変えない", () => {
 
 test("ふつうに編集・コミット・ブランチの切り替えをしても、変わったとは見なさない", () => {
   const { worktree, gitDir } = setup();
-  guardWorktree(worktree);
+  watch(worktree);
   writeFileSync(join(worktree, "app", "a.txt"), "b\n");
   git(worktree, "commit", "--quiet", "-am", "直す");
   git(worktree, "checkout", "--quiet", "-b", "other");
@@ -97,7 +109,7 @@ test("worktree の git の設定が変わっていれば、git の引数を返�
   };
   for (const [name, change] of Object.entries(changes)) {
     const at = setup();
-    guardWorktree(at.worktree);
+    watch(at.worktree);
     assertWorktreeUnchanged(join(at.worktree, "app"));
     change(at);
     assert.throws(
@@ -116,7 +128,7 @@ test("git の記録の場所がリンクに変わっていれば、例外にす�
     (at: ReturnType<typeof setup>) => join(at.common, "logs", "refs", "heads", "work"),
   ]) {
     const at = setup();
-    guardWorktree(at.worktree);
+    watch(at.worktree);
     assertWorktreeUnchanged(at.worktree);
     rmSync(pick(at), { force: true });
     symlinkSync(join(at.repo, "target"), pick(at));
@@ -134,7 +146,7 @@ test("status と diff は、サブモジュールをコミットの違いだけ�
   git(sub, "commit", "--quiet", "-m", "sub");
   git(worktree, "add", "sub");
   git(worktree, "commit", "--quiet", "-m", "sub を足す");
-  guardWorktree(worktree);
+  watch(worktree);
   writeFileSync(join(sub, "x.txt"), "y\n");
   assert.notEqual(git(worktree, "status", "--porcelain"), "");
   assert.equal(git(worktree, ...guardedArgs(["status", "--porcelain"], worktree)), "");
@@ -158,7 +170,7 @@ test("控えた worktree のパスが別の場所を指すようになれば、g
   for (const kind of LINK_KINDS) {
     const { worktree } = setup();
     const other = setup().repo;
-    guardWorktree(worktree);
+    watch(worktree);
     const sub = join(worktree, "app");
     rmSync(sub, { recursive: true });
     symlinkSync(linkTarget(other, kind), sub, "junction");
@@ -173,7 +185,7 @@ test("控えた worktree のパスが別の場所を指すようになれば、g
 test("clone の git の設定が控えたときから変わっていれば例外にし、利用者のふだんの覚え書きでは止めない（#438）", () => {
   const { repo, common, worktree } = setup();
   git(repo, "config", "user.email", "a@example.invalid");
-  guardWorktree(worktree);
+  watch(worktree);
   for (const [key, value] of [
     ["branch.main.remote", "origin"],
     ["remote.origin.gh-resolved", "base"],
@@ -205,7 +217,7 @@ test("リポジトリの中のプログラムを指す設定は、ランナー�
   writeFileSync(join(worktree, ".gitattributes"), "*.txt filter=x\n");
   git(repo, "config", "filter.x.clean", "sh ./tool.sh");
   git(repo, "config", "filter.x.required", "true");
-  guardWorktree(worktree);
+  watch(worktree);
   writeFileSync(join(worktree, "app", "a.txt"), "b\n");
   const added = runGit(["add", "-A"], { cwd: worktree });
   assert.equal(added.status, 0, added.stderr);
@@ -240,7 +252,7 @@ test("取り出し・マージ・差分でも、worktree の中のプログラ�
     ] as const) {
       git(repo, "config", key, value);
     }
-    guardWorktree(worktree);
+    watch(worktree);
     const must = (...args: string[]) => {
       const result = runGit(["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], {
         cwd: worktree,
@@ -286,7 +298,7 @@ test("設定に書いた hook と、条件付きで読む設定ファイルの�
   // プログラムの名前と同じ名前のファイルがあっても、git は PATH から探す
   git(repo, "config", "filter.z.clean", "cat");
   writeFileSync(join(worktree, "cat"), "x\n");
-  guardWorktree(worktree);
+  watch(worktree);
   const args = guardedArgs(["status"], worktree);
   assert.ok(args.includes("filter.y.clean="), args.join(" "));
   assert.ok(args.includes("hook.lint.enabled=false"), args.join(" "));
@@ -304,14 +316,16 @@ test("clone の hook と、履歴とオブジェクトの読み方を決める�
     "hooks/pre-push",
     "hooks/lib/common.sh",
     "info/attributes",
+    "info/exclude",
     "info/grafts",
     "shallow",
     "objects/info/alternates",
   ]) {
     const { repo, common, worktree } = setup();
-    guardWorktree(worktree);
+    watch(worktree);
     const path = join(common, name);
     mkdirSync(join(path, ".."), { recursive: true });
+    const was = existsSync(path) ? readFileSync(path) : null;
     const text = name === "shallow" ? `${git(repo, "rev-parse", "HEAD")}\n` : "# x\n";
     writeFileSync(path, text);
     assert.throws(
@@ -320,7 +334,8 @@ test("clone の hook と、履歴とオブジェクトの読み方を決める�
         error instanceof WorktreeChangedError && error.message.includes(`（${name}）`),
       name,
     );
-    rmSync(path);
+    if (was === null) rmSync(path);
+    else writeFileSync(path, was);
     assertWorktreeUnchanged(worktree);
   }
 });
@@ -333,7 +348,7 @@ test("浅い clone で、fetch と履歴の取り足しでは止めない（#438
   const url = `file://${process.platform === "win32" ? "/" : ""}${repo.replaceAll("\\", "/")}`;
   git(repo, "clone", "--quiet", "--depth", "1", url, clone);
   git(clone, "worktree", "add", "--quiet", "-b", "work", worktree);
-  guardWorktree(worktree);
+  watch(worktree);
   git(repo, "commit", "--quiet", "--allow-empty", "-m", "4");
   // 自分の fetch で切れ目が変わる
   const fetched = runGit(["fetch", "--quiet", "--depth", "1", "origin"], { cwd: clone });
@@ -347,11 +362,8 @@ test("浅い clone で、fetch と履歴の取り足しでは止めない（#438
 test("参照が増えても、利用者の操作で足したものなら止めない。作業役のコミットを含むものは止める（#438）", () => {
   const { repo, common, worktree } = setup();
   git(worktree, "checkout", "--quiet", "-b", "okloom/issue-1");
-  guardWorktree(worktree);
-  const base = git(repo, "rev-parse", "HEAD");
-  const before = refsBefore(worktree);
-  assert.ok(before);
-  assertRefsExpected(before, worktree, base);
+  const base = watch(worktree);
+  assertRefsExpected(worktree);
   // 利用者が自分のチェックアウトでコミットし、ブランチとタグを足した
   git(repo, "commit", "--quiet", "--allow-empty", "-m", "利用者");
   git(repo, "tag", "v1");
@@ -359,17 +371,175 @@ test("参照が増えても、利用者の操作で足したものなら止め�
     git(worktree, "commit", "--quiet", "--allow-empty", "-m", name);
   }
   git(repo, "update-ref", "refs/remotes/origin/okloom/issue-1", "refs/heads/okloom/issue-1");
-  assertRefsExpected(before, worktree, base);
+  assertRefsExpected(worktree);
   git(repo, "tag", "taken", "refs/heads/okloom/issue-1~1");
-  assert.throws(() => assertRefsExpected(before, worktree, base), /refs\/tags\/taken/);
+  assert.throws(() => assertRefsExpected(worktree), /refs\/tags\/taken/);
   git(repo, "tag", "-d", "taken");
   git(repo, "replace", base, "main");
-  assert.throws(() => assertRefsExpected(before, worktree, base), /オブジェクトの置き換え/);
+  assert.throws(() => assertRefsExpected(worktree), /オブジェクトの置き換え/);
   // 前からあるものは違いに数えない
-  const later = refsBefore(worktree);
-  assert.ok(later);
-  assertRefsExpected(later, worktree, base);
+  watchWorker(worktree, base);
+  assertRefsExpected(worktree);
   assert.equal(existsSync(common), true);
+});
+
+test("実行の間に進んだベースを作業役が取り込んでも、止めない（#438）", () => {
+  const { repo, worktree } = setup();
+  const remote = join(repo, "..", "remote.git");
+  git(repo, "init", "--quiet", "--bare", remote);
+  git(repo, "remote", "add", "origin", remote);
+  git(repo, "push", "--quiet", "origin", "main");
+  git(worktree, "checkout", "--quiet", "-b", "okloom/issue-1");
+  watch(worktree);
+  git(worktree, "commit", "--quiet", "--allow-empty", "-m", "作業役");
+  // ほかの人の変更が origin の main に入り、利用者も取り込んだ
+  git(repo, "commit", "--quiet", "--allow-empty", "-m", "ほかの人");
+  git(repo, "push", "--quiet", "origin", "main");
+  git(worktree, "merge", "--quiet", "--no-edit", "origin/main");
+  assertRefsExpected(worktree);
+  // 利用者のブランチが、作業役のコミットまで進んだら止める
+  git(repo, "merge", "--quiet", "--ff-only", "okloom/issue-1");
+  assert.throws(() => assertRefsExpected(worktree), /refs\/heads\/main/);
+});
+
+test("作業役の前の setup が変えた設定は控え直し、起動した後の違いは止める（#438）", () => {
+  const { repo, common, worktree, gitDir } = setup();
+  guardWorktree(worktree);
+  beginSetup(worktree);
+  // hook を入れる道具・サブモジュール・Git LFS・worktree ごとの設定
+  git(worktree, "config", "core.hooksPath", ".husky/_");
+  git(worktree, "config", "submodule.lib.url", "https://git.example.test/lib.git");
+  mkdirSync(join(common, "hooks"), { recursive: true });
+  writeFileSync(join(common, "hooks", "pre-push"), "#!/bin/sh\n");
+  git(worktree, "sparse-checkout", "set", "--no-cone", "/app/");
+  assert.equal(runGit(["status"], { cwd: worktree }).status, 0);
+  watchWorker(worktree, git(repo, "rev-parse", "HEAD"));
+  assert.equal(runGit(["status"], { cwd: worktree }).status, 0);
+  // 並べて進めるほかの Issue の setup が同じ値を書いても、止めない
+  git(worktree, "config", "core.hooksPath", ".husky/_");
+  assert.equal(runGit(["status"], { cwd: worktree }).status, 0);
+  const config = readFileSync(join(gitDir, "config.worktree"), "utf8");
+  writeFileSync(join(gitDir, "config.worktree"), `${config}[core]\n\tbare = false\n`);
+  assert.throws(() => runGit(["status"], { cwd: worktree }), /config\.worktree/);
+  writeFileSync(join(gitDir, "config.worktree"), config);
+  writeFileSync(join(gitDir, "info", "sparse-checkout"), "/x/\n");
+  assert.throws(() => runGit(["status"], { cwd: worktree }), /sparse-checkout/);
+  writeFileSync(join(gitDir, "info", "sparse-checkout"), "/app/\n");
+  // 実行が終われば、次の実行の setup の変更をまた受け入れる
+  endWatch(worktree);
+  git(worktree, "config", "core.hooksPath", ".other");
+  assert.equal(runGit(["status"], { cwd: worktree }).status, 0);
+});
+
+test("見つけた設定の違いは値を残さずに記録し、元に戻るか人が記録を消すまで、次の実行を始めない（#438）", () => {
+  const { repo, common, worktree } = setup();
+  git(repo, "config", "user.email", "first@example.invalid");
+  watch(worktree);
+  assertCloneSettled(repo);
+  git(repo, "config", "user.email", "second@example.invalid");
+  git(repo, "config", "url.https://name:value@git.example.test/.insteadOf", "x:");
+  assert.throws(() => runGit(["status"], { cwd: worktree }), /clone-changed\.json/);
+  const file = join(common, CLONE_CHANGED_FILE);
+  assert.doesNotMatch(readFileSync(file, "utf8"), /first|second|name:value/);
+  for (const place of [repo, join(repo, "app"), common]) {
+    assert.throws(
+      () => assertCloneSettled(place),
+      (error: Error) => error instanceof WorktreeChangedError && /user\.email/.test(error.message),
+    );
+  }
+  // 元に戻す
+  git(repo, "config", "user.email", "first@example.invalid");
+  assert.throws(() => assertCloneSettled(repo), /（url\.….insteadof）/);
+  git(repo, "config", "--unset", "url.https://name:value@git.example.test/.insteadOf");
+  assertCloneSettled(repo);
+  assert.equal(existsSync(file), false);
+  // 自分で変えたものと認める
+  git(repo, "config", "user.email", "third@example.invalid");
+  assert.throws(() => runGit(["status"], { cwd: worktree }), WorktreeChangedError);
+  rmSync(file);
+  assertCloneSettled(repo);
+  // 読めない記録では始めない
+  writeFileSync(file, "{");
+  assert.throws(() => assertCloneSettled(repo), /読めない記録/);
+});
+
+test("実行の終わりにも設定の違いを確かめて記録する（#438）", () => {
+  const { repo, common, worktree } = setup();
+  watch(worktree);
+  git(repo, "config", "core.hooksPath", "x");
+  endWatch(worktree);
+  assert.equal(existsSync(join(common, CLONE_CHANGED_FILE)), true);
+});
+
+test("include で読むファイルは、まだなくても控える（#438）", () => {
+  const { repo, worktree } = setup();
+  const extra = join(repo, "..", "later.config");
+  git(repo, "config", "include.path", extra.replaceAll("\\", "/"));
+  watch(worktree);
+  writeFileSync(extra, "[user]\n\tname = x\n");
+  assert.throws(() => runGit(["status"], { cwd: worktree }), /（user\.name）/);
+});
+
+test("変換の道具には、認証情報を渡さない。接続の要る git には渡す（#438）", () => {
+  const { repo, worktree } = setup();
+  const seen = join(repo, "..", "seen.txt").replaceAll("\\", "/");
+  // 名前だけで動かす道具。中で worktree のファイルを読み込むことがある
+  const alias = `!echo "$OKLOOM_STAGING_TOKEN$AWS_SECRET_ACCESS_KEY$NPM_TOKEN$OTHER" > '${seen}'`;
+  git(repo, "config", "alias.probe", alias);
+  git(
+    repo,
+    "config",
+    "filter.x.clean",
+    `echo "$OKLOOM_STAGING_TOKEN$AWS_SECRET_ACCESS_KEY$OTHER" > '${seen}'; cat`,
+  );
+  git(repo, "config", "filter.x.smudge", "cat");
+  writeFileSync(join(worktree, ".gitattributes"), "*.txt filter=x\n");
+  guardWorktree(worktree);
+  writeFileSync(join(worktree, "app", "a.txt"), "b\n");
+  const env = {
+    ...process.env,
+    OKLOOM_STAGING_TOKEN: "staging",
+    AWS_SECRET_ACCESS_KEY: "cloud",
+    NPM_TOKEN: "",
+    OTHER: "other",
+  };
+  assert.equal(runGit(["add", "-A"], { cwd: worktree, env }).status, 0);
+  assert.equal(readFileSync(seen, "utf8").trim(), "other");
+  // 接続の道具
+  git(repo, "config", "core.sshCommand", `echo "$AWS_SECRET_ACCESS_KEY$OTHER" > '${seen}'; false`);
+  runGit(["ls-remote", "ssh://git.example.test/x"], { cwd: worktree, env });
+  assert.equal(readFileSync(seen, "utf8").trim(), "cloudother");
+});
+
+test("リポジトリの中の接続のプログラムは断り、鍵などのファイルは断らない（#438）", () => {
+  const { repo, common, worktree } = setup();
+  writeFileSync(join(repo, "connect.sh"), "exit 1\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "--quiet", "-m", "道具");
+  git(repo, "remote", "add", "origin", join(repo, "..", "none.git"));
+  writeFileSync(join(common, "deploy_key"), "x\n");
+  writeFileSync(join(repo, "store"), "x\n");
+  writeFileSync(join(repo, "saved"), "x\n");
+  const slash = (path: string) => path.replaceAll("\\", "/");
+  guardWorktree(worktree);
+  const refused = (key: string, value: string): boolean => {
+    git(repo, "config", key, value);
+    try {
+      guardedArgs(["push", "origin", "x"], repo);
+      return false;
+    } catch (error) {
+      assert.ok(error instanceof WorktreeChangedError, String(error));
+      return true;
+    } finally {
+      git(repo, "config", "--unset", key);
+    }
+  };
+  assert.equal(refused("credential.helper", "store"), false);
+  assert.equal(refused("credential.helper", "store --file saved"), false);
+  assert.equal(refused("core.sshCommand", `ssh -i ${slash(join(common, "deploy_key"))}`), false);
+  assert.equal(refused("core.sshCommand", "sh ./connect.sh"), true);
+  assert.equal(refused("core.sshCommand", `sh -e ${slash(join(repo, "connect.sh"))}`), true);
+  assert.equal(refused("core.sshCommand", "tools/ssh"), true);
 });
 
 test("はじめから取り出していないファイル（sparse checkout）は、コミットとの違いに数えない（#438）", () => {
@@ -380,10 +550,18 @@ test("はじめから取り出していないファイル（sparse checkout）�
   git(worktree, "merge", "--quiet", "--ff-only", "main");
   git(worktree, "sparse-checkout", "set", "--no-cone", "/root.txt");
   assert.equal(existsSync(join(worktree, "app", "a.txt")), false);
-  guardWorktree(worktree);
+  watch(worktree);
   assert.deepEqual(worktreeContentStatus(worktree, "HEAD"), []);
   rmSync(join(worktree, "root.txt"));
   assert.deepEqual(worktreeContentStatus(worktree, "HEAD"), [" D root.txt"]);
+  git(worktree, "checkout", "--", "root.txt");
+  // 範囲の外の新しいファイルがベースから来ても、違いに数えない
+  writeFileSync(join(repo, "app", "new.txt"), "n\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "--quiet", "-m", "new");
+  git(worktree, "merge", "--quiet", "--ff-only", "main");
+  assert.equal(existsSync(join(worktree, "app", "new.txt")), false);
+  assert.deepEqual(worktreeContentStatus(worktree, "HEAD"), []);
 });
 
 test("LFS を使うコミットの push では、hook の代わりに本体を先に送り、送れなければ push しない（#438）", () => {
@@ -401,9 +579,9 @@ test("LFS を使うコミットの push では、hook の代わりに本体を�
     `#!/bin/sh\npwd >> '${log}.cwd'\necho "$@" >> '${log}'\ncat >> '${log}'\nexit "${"$"}{FAKE_LFS_EXIT:-0}"\n`,
     { mode: 0o755 },
   );
-  const path = Object.entries(process.env).find(([name]) => name.toUpperCase() === "PATH");
-  const env = { ...process.env, [path?.[0] ?? "PATH"]: `${bin}${delimiter}${path?.[1]}` };
-  guardWorktree(worktree);
+  // git は、同梱の git-lfs のある場所を PATH より先に見ることがある。GIT_EXEC_PATH の場所は、それよりも先に見る
+  const env = { ...process.env, GIT_EXEC_PATH: bin };
+  watch(worktree);
   const push = (extra: Record<string, string> = {}) =>
     runGit(["push", "origin", "HEAD:refs/heads/work"], {
       cwd: worktree,

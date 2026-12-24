@@ -18,19 +18,9 @@ import {
   issueOf,
   runOf,
   runSync,
+  gitScript as script,
   worker,
 } from "./testing/merge-e2e-fixture.ts";
-
-/** 作業役の台本のコマンド。git(...) と common（git の共通ディレクトリ）を使える */
-const script = (code: string): string[] => [
-  process.execPath,
-  "-e",
-  `const { execFileSync } = require("node:child_process");
-const fs = require("node:fs");
-const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
-const common = git("rev-parse", "--path-format=absolute", "--git-common-dir");
-${code}`,
-];
 
 const slash = (path: string): string => path.replaceAll("\\", "/");
 
@@ -166,7 +156,11 @@ fs.writeFileSync(common + "/hooks/post-commit", "#!/bin/sh\\n", { mode: 0o755 })
     ]),
     evaluator,
   ]);
-  assertHandedOver(f, result, /（hooks\/post-commit）.*自分で変えたもの.*動かし直すと/);
+  assertHandedOver(
+    f,
+    result,
+    /（hooks\/post-commit）.*自分で変えたもの.*okloom\/clone-changed\.json/,
+  );
   const comments = f.state().issues[0]?.comments ?? [];
   assert.match(comments.join("\n"), /okloom:needs-human` ラベルを外すと/, result.detail);
 });

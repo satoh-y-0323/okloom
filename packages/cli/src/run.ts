@@ -65,7 +65,7 @@ import { cleanRun } from "./clean.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
 import { readTokensNotice, readTokensOf, withheldTokensNote } from "./cloud-env.ts";
-import { judgedNumstat, verifyCommits } from "./commit-view.ts";
+import { assertReadyToPush, judgedNumstat, verifyCommits } from "./commit-view.ts";
 import {
   type BaselineChange,
   CONFIG_FILE,
@@ -321,14 +321,16 @@ import {
   vulnerabilitySections,
 } from "./vulnerability.ts";
 import {
+  assertCloneSettled,
   assertRefsExpected,
+  beginSetup,
   checkedCwd,
+  endWatch,
   guardWorktree,
-  type RefsBefore,
   readCommitFile,
-  refsBefore,
   runGit,
   WorktreeChangedError,
+  watchWorker,
 } from "./worktree-guard.ts";
 import { removeWorktree } from "./worktree-removal.ts";
 
@@ -1123,6 +1125,13 @@ async function executeRun(
     projectDir,
     now: new Date(),
   });
+
+  // 前の実行の作業役が動いている間に変わった clone の設定が残っていれば、Issue を取り込まずに終わる（decisions.md「#438」）
+  try {
+    assertCloneSettled(repoRoot);
+  } catch (error) {
+    throw new RunError(error instanceof Error ? error.message : String(error));
+  }
 
   const forge = options.local
     ? openForge({
@@ -1985,7 +1994,8 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
   // 作業役・評価役・検証ゲートのコマンドを包むサンドボックス（docs/decisions.md「#348」）。効かなければ理由を記録して外で動かす
   const sandbox = await openLoopSandbox(context);
   try {
-    return await runAttempts({ ...context, refs: refsBefore(context.worktree) }, cleanups, sandbox);
+    beginSetup(context.worktree);
+    return await runAttempts(context, cleanups, sandbox);
   } catch (error) {
     // 作業役の動いた worktree の設定が変わっていたら、git を動かさずに人に回す
     if (error instanceof WorktreeChangedError || error instanceof GitObjectError) {
@@ -2009,6 +2019,7 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     for (const cleanup of cleanups) cleanup();
     await sandbox.close();
     if (sandbox.status !== "off") context.log.update({ sandbox: sandbox.record() });
+    endWatch(context.worktree);
   }
 }
 
@@ -2098,8 +2109,7 @@ async function openLoopSandbox(context: LoopContext): Promise<SandboxSession> {
 export const PERF_BASE_DIR = "perf-base";
 
 async function runAttempts(
-  /** refs は、作業役を起動する前の利用者の clone の参照の様子 */
-  context: LoopContext & { readonly refs: RefsBefore | null },
+  context: LoopContext,
   cleanups: (() => void)[],
   sandbox: SandboxSession,
 ): Promise<number> {
@@ -2299,6 +2309,8 @@ async function runAttempts(
   if (baseCheck.record.status === "failed") {
     output.stdout("modes.check が observe なので、ベースで check が落ちても作業役を起動します\n");
   }
+  // ここまでに動いたのはベースのコードだけ。setup が変えた設定も含めて控え、この後の違いを認めない
+  watchWorker(worktree, baseCommit);
   for (let attempt = 1; ; attempt++) {
     const stopBeforeWorker = stopIfSignaled("worker");
     if (stopBeforeWorker !== undefined) return stopBeforeWorker;
@@ -2550,7 +2562,7 @@ async function runAttempts(
     if (beforeGate !== undefined) return beforeGate;
 
     // 利用者の clone の参照が、作業役の後に想定と違えば人に回す（docs/decisions.md「#438」）
-    if (context.refs !== null) assertRefsExpected(context.refs, worktree, baseCommit);
+    assertRefsExpected(worktree);
 
     // ①② 検証ゲート
     const gateDir = `gate-${attempt}`;
@@ -3522,6 +3534,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     return context.stopRun(beforePullRequest);
   }
 
+  assertReadyToPush(worktree, summary.base.commit, headCommit);
   let pushed = false;
   let pullRequest: string;
   try {

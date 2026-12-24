@@ -5,7 +5,15 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { deflateSync } from "node:zlib";
-import { judgedNumstat, judgedPatch, looksLikeText, verifyCommits } from "./commit-view.ts";
+import {
+  commitIdOf,
+  judgedNameStatus,
+  judgedNumstat,
+  judgedPatch,
+  looksLikeText,
+  openJudgedRepo,
+  verifyCommits,
+} from "./commit-view.ts";
 import { GitObjectError } from "./git.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "okloom-view-"));
@@ -24,10 +32,14 @@ function git(cwd: string, ...args: string[]): string {
 type Files = Readonly<Record<string, string | Buffer>>;
 let count = 0;
 /** before と after の 2 つのコミットのあるリポジトリ */
-function setup(before: Files, after: Files): { repo: string; base: string; head: string } {
+function setup(
+  before: Files,
+  after: Files,
+  format = "sha1",
+): { repo: string; base: string; head: string } {
   const repo = join(dir, String(++count));
   mkdirSync(repo);
-  git(repo, "init", "--quiet", "--initial-branch=main");
+  git(repo, "init", "--quiet", "--initial-branch=main", `--object-format=${format}`);
   git(repo, "config", "core.autocrlf", "false");
   const commit = (files: Files): string => {
     for (const [path, data] of Object.entries(files)) {
@@ -40,6 +52,13 @@ function setup(before: Files, after: Files): { repo: string; base: string; head:
   };
   return { repo, base: commit(before), head: commit(after) };
 }
+
+const noSha256 = (): string | false => {
+  const probe = spawnSync("git", ["init", "--quiet", "--bare", "--object-format=sha256", "p"], {
+    cwd: dir,
+  });
+  return probe.status === 0 ? false : "この git は SHA-256 に対応していない";
+};
 
 const numstat = (at: ReturnType<typeof setup>): string[] =>
   judgedNumstat(at.repo, at.base, at.head).split("\0").filter(Boolean);
@@ -65,8 +84,14 @@ test("HEAD などの名前は、利用者のチェックアウトではなく、
   writeFileSync(join(worktree, "b.txt"), "b\n");
   git(worktree, "add", "-A");
   git(worktree, "commit", "--quiet", "-m", "b");
-  assert.equal(judgedNumstat(worktree, at.base, "HEAD"), "1\t0\tb.txt\0");
-  assert.match(judgedPatch(worktree, at.base, "HEAD").patch, /\+b/);
+  const head = commitIdOf(worktree, "HEAD");
+  assert.equal(judgedNumstat(worktree, at.base, head), "1\t0\tb.txt\0");
+  assert.match(judgedPatch(worktree, at.base, head).patch, /\+b/);
+  for (const name of ["HEAD", "main", head.slice(0, 12), "--all"]) {
+    for (const judge of [verifyCommits, judgedNumstat, judgedPatch, judgedNameStatus]) {
+      assert.throws(() => judge(worktree, at.base, name), GitObjectError, name);
+    }
+  }
 });
 
 test("行の数は、利用者の設定の属性のファイルに左右されない", () => {
@@ -93,6 +118,51 @@ test("文字かどうかを、読めない文字の割合で決める", () => {
   assert.equal(looksLikeText(Buffer.from("日本語の文\n")), true);
   assert.equal(looksLikeText(BINARY), false);
   assert.equal(looksLikeText(Buffer.alloc(100)), false);
+});
+
+test("文字として扱うファイルが多くても、名前に特別な文字があっても、1 回の git で差分を出す", () => {
+  const text = (n: number) => Buffer.from(`\ufeffline of text ${n}\n`, "utf16le");
+  const names = [
+    ...Array.from({ length: 600 }, (_, i) => `${"長い名前".repeat(8)}/${i}.txt`),
+    "a[1]b.txt",
+    "#x.txt",
+    "!y.txt",
+    " z .txt",
+    ...(process.platform === "win32" ? [] : ['q"\\*?.txt', "tab\there.txt"]),
+  ];
+  const at = setup({ "x.txt": "1\n" }, Object.fromEntries(names.map((name, i) => [name, text(i)])));
+  const lines = numstat(at);
+  assert.equal(lines.length, names.length);
+  assert.deepEqual(
+    lines.filter((line) => line.startsWith("-")),
+    [],
+  );
+});
+
+test("SHA-256 のリポジトリでも同じに見る", { skip: noSha256() }, () => {
+  const at = setup({ "a.txt": "1\n" }, { "a.txt": "1\n2\n" }, "sha256");
+  assert.equal(at.head.length, 64);
+  assert.deepEqual(numstat(at), ["1\t0\ta.txt"]);
+});
+
+test("差分を出す間に clone のオブジェクトが変わっても、確かめた中身で出す", () => {
+  const at = setup({ "a.txt": "1\n" }, { "a.txt": "1\n2\n", "b.txt": "b\n" });
+  const repo = openJudgedRepo(at.repo, at.base, at.head);
+  try {
+    rmSync(join(at.repo, ".git", "objects"), { recursive: true, force: true });
+    assert.equal(
+      repo.git(["diff", "--numstat", "-z", at.base, at.head]),
+      "1\t0\ta.txt\x001\t0\tb.txt\0",
+    );
+    assert.equal(repo.git(["show", `${at.head}:a.txt`]), "1\n2\n");
+  } finally {
+    repo.close();
+  }
+});
+
+test("差分の要約は、変わったパスと種類を挙げる", () => {
+  const at = setup({ "a.txt": "1\n" }, { "a.txt": "2\n", "b.txt": "b\n" });
+  assert.equal(judgedNameStatus(at.repo, at.base, at.head), "M\0a.txt\0A\0b.txt\0");
 });
 
 test("ディレクトリと変わったファイルの中身が、ID と合うことを確かめる", () => {

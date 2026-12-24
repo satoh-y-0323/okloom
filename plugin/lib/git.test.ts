@@ -8,6 +8,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,10 +22,12 @@ import {
   GitObjectError,
   gitInvocation,
   listDirsAtCommit,
+  parseTree,
   readAtCommit,
   readFileAtCommit,
   readObjects,
   spawnGit,
+  withoutSearchMark,
 } from "./git.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "okloom-git-"));
@@ -171,6 +174,55 @@ test("コミットの中身と作業ツリーの違いを、index の印に関�
   }
 });
 
+test("コミットの中で改行の形がそろっていないファイルは、取り出したままなら違いに数えない", () => {
+  const cwd = setup();
+  git(cwd, "config", "core.autocrlf", "false");
+  writeFileSync(join(cwd, "crlf.txt"), "1\r\n2\r\n");
+  git(cwd, "add", "-A");
+  git(cwd, "commit", "--quiet", "-m", "CRLF のまま");
+  writeFileSync(join(cwd, ".gitattributes"), "*.txt text\n");
+  git(cwd, "add", ".gitattributes");
+  git(cwd, "commit", "--quiet", "-m", "属性");
+  assert.deepEqual(contentStatus(cwd, "HEAD"), []);
+  // 利用者のチェックアウトの下のディレクトリからでも同じ
+  assert.deepEqual(contentStatus(join(cwd, "app"), "HEAD"), []);
+  writeFileSync(join(cwd, "crlf.txt"), "1\r\n3\r\n");
+  assert.deepEqual(contentStatus(cwd, "HEAD"), [" M crlf.txt"]);
+});
+
+test("grafts の案内を出さず、hook の置き場所はどの OS でもファイルを置けない所にする", () => {
+  const cwd = setup();
+  const result = spawnGit(["log", "-1", "--format=%s"], { cwd });
+  assert.equal(result.stderr, "");
+  const setting = gitInvocation(["status"]).args.find((arg) => arg.startsWith("core.hooksPath="));
+  const place = setting?.slice("core.hooksPath=".length) ?? "";
+  assert.equal(statSync(place).isDirectory(), false);
+  assert.throws(() => writeFileSync(join(place, "post-checkout"), "x"));
+});
+
+test("UTF-8 でない名前も、別々の名前として見分ける", () => {
+  const oid = Buffer.alloc(20, 1);
+  const entry = (name: number[]) =>
+    Buffer.concat([Buffer.from("100644 "), Buffer.from(name), Buffer.from([0]), oid]);
+  const names = parseTree(Buffer.concat([entry([0xe9]), entry([0xe8])]), 20).map((e) => e.name);
+  assert.equal(new Set(names).size, 2);
+  const cwd = setup();
+  mkdirSync(join(cwd, "app", "日本語"));
+  writeFileSync(join(cwd, "app", "日本語", "名前.txt"), "x\n");
+  git(cwd, "add", "-A");
+  git(cwd, "commit", "--quiet", "-m", "x");
+  assert.equal(readFileAtCommit("HEAD", "app/日本語/名前.txt", { cwd }), "x\n");
+  assert.ok(listDirsAtCommit("HEAD", "app", { cwd }).includes("日本語"));
+});
+
+test("Okloom が足したプログラムの探し方の印は、Okloom の中から動かした Okloom でも除く", () => {
+  const added = { NoDefaultCurrentDirectoryInExePath: "1", OKLOOM_SEARCH_PATH_ONLY: "1", A: "a" };
+  assert.deepEqual(withoutSearchMark(added), { A: "a" });
+  // 利用者が自分で付けた印は残す
+  const own = { NoDefaultCurrentDirectoryInExePath: "1", A: "a" };
+  assert.deepEqual(withoutSearchMark(own), own);
+});
+
 test("動かすディレクトリに置いた git ではなく、PATH の git を動かす", {
   skip: process.platform === "win32" ? false : "動かすディレクトリから探すのは Windows だけ",
 }, () => {
@@ -198,7 +250,7 @@ const inherited = Object.keys(withoutSearchMark(process.env)).some((k) => /NoDef
 console.log(before, run(), inherited);`;
   const env = Object.fromEntries(
     Object.entries(process.env).filter(
-      ([name]) => !/^NoDefaultCurrentDirectoryInExePath$/i.test(name),
+      ([name]) => !/^(?:NoDefaultCurrentDirectoryInExePath|OKLOOM_SEARCH_PATH_ONLY)$/i.test(name),
     ),
   );
   const result = spawnSync(process.execPath, ["--input-type=module", "-e", code], {

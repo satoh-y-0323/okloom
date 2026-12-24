@@ -3,7 +3,7 @@
  * 「#349」の 2a）。送り先は手元の bare リポジトリで、本物の GitHub・GitLab・claude には触れない。
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -124,6 +124,9 @@ test("okloom run の終わりに、承認した送り先へ要約の行だけを
   const off = s.cli("dashboard", "send");
   assert.equal(off.status, 0, off.detail);
   assert.match(off.stdout, /off なので送りません/);
+
+  // 変わった設定の記録を人が消すまで、次の実行は始まらない。後のテストのために消す
+  rmSync(join(user, ".git", "okloom", "clone-changed.json"));
 });
 
 test("緊急停止の間は okloom run の終わりに送らず、再開した後の実行の終わりにまとめて送る", () => {

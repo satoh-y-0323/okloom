@@ -21,6 +21,7 @@ import { Budget } from "./budget.ts";
 import { isCheckConfigFile } from "./check-configs.ts";
 import type { Output } from "./cli.ts";
 import { discoverCommands, type ProjectCommands } from "./command-discovery.ts";
+import { assertReadyToPush, commitIdOf } from "./commit-view.ts";
 import {
   CONFIG_FILE,
   MISSING_E2E_COMMAND,
@@ -852,7 +853,9 @@ async function build(input: {
     unverified.push(
       ...sandboxUnverified("作業役の起動から PR を作るまで", result.sandbox.record()),
     );
-    const pushed = git(["push", "--quiet", REMOTE, `HEAD:refs/heads/${branch}`], worktree);
+    const head = commitIdOf(worktree, "HEAD");
+    assertReadyToPush(worktree, base.commit, head);
+    const pushed = git(["push", "--quiet", REMOTE, `${head}:refs/heads/${branch}`], worktree);
     if (!pushed.ok) {
       const reason = `${REMOTE} に push できません: ${pushed.err}`;
       finish("failed", reason);

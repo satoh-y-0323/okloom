@@ -23,6 +23,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { Budget } from "./budget.ts";
 import type { Output } from "./cli.ts";
+import { assertReadyToPush } from "./commit-view.ts";
 import { ConfigError, type OkloomConfig, readConfigAtRef } from "./config.ts";
 import { GitHub, GitHubError, type RepositoryInfo } from "./github.ts";
 import { withoutCredentials } from "./investigation.ts";
@@ -530,6 +531,7 @@ export async function securityFixCommand(
       worktree,
     );
     git(["update-ref", `refs/heads/${branch}`, squashed], worktree);
+    assertReadyToPush(worktree, base, squashed);
     git(["push", "--quiet", fork.cloneUrl, `${squashed}:refs/heads/${branch}`], worktree, env);
     const forkGitHub = new GitHub({
       cwd: info.top,
