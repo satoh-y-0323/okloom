@@ -244,6 +244,9 @@ The PR has a table of what was broken and which test failed, the changes to the 
 - The app's data cannot be moved to a temporary directory. The E2E is then not run even once, so that the user's data is not touched
 - A check already fails on the base commit and was left out
 - Settings for types, lint or tests (`tsconfig.json`, for example) were changed. The top of the PR says so too
+- `modes.sandbox` is `enforce` in the config, but the sandbox does not work here or some command ran outside it
+
+To decide the protections or the sandbox first, commit a `.okloom/config.json` without `e2e`; it then applies to creating the E2E as well (`okloom run` does need `e2e`).
 
 After merging, run `okloom init --commands --run` again. An existing `.okloom/config.json` is not rewritten, so add the `setup` and `e2e` values shown in the PR. Not available in trial mode (`--local`).
 

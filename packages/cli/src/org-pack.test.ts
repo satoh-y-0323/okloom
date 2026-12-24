@@ -15,6 +15,7 @@ import {
   DEFAULT_LAYER,
   DEFAULT_SECRET_PATHS,
   isProtectedPath,
+  MISSING_E2E_COMMAND,
   matchSecretPath,
   mergePackLayers,
   PACK_MERGE_RULES,
@@ -620,4 +621,20 @@ test("withoutCredentials：URL の利用者名とパスワードを落とす", (
     "git@example.com:acme/pack.git",
   );
   assert.equal(withoutCredentials("/tmp/pack"), "/tmp/pack");
+});
+
+test("E2E のコマンドがまだない設定は、頼んだときだけ仮の値で読み、パックに E2E があればそれを使う（#432）", () => {
+  const { e2e: _, ...rest } = project;
+  const { read: file, list } = layout({ acme: pack("acme", { e2e: project.e2e }) });
+  const read = (config: unknown, allow: boolean) =>
+    resolveConfigText(JSON.stringify(config), "config.json", file, list, allow).config;
+  assert.throws(() => read(rest, false), ConfigError);
+  assert.deepEqual(read(rest, true).e2e.commands, [MISSING_E2E_COMMAND]);
+  assert.deepEqual(read({ ...rest, e2e: { commands: [], evidence: [] } }, true).e2e.commands, [
+    MISSING_E2E_COMMAND,
+  ]);
+  assert.deepEqual(read(project, true).e2e.commands, project.e2e.commands);
+  assert.deepEqual(read({ ...rest, packs: ["acme"] }, true).e2e.commands, project.e2e.commands);
+  // ほかの誤りは、いままでどおり示す
+  assert.throws(() => read({ ...rest, version: 2 }, true), ConfigError);
 });

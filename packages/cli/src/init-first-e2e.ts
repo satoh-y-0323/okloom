@@ -15,14 +15,20 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, posix } from "node:path";
+import { dirname, join, posix, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { Budget } from "./budget.ts";
 import { isCheckConfigFile } from "./check-configs.ts";
 import type { Output } from "./cli.ts";
 import { discoverCommands, type ProjectCommands } from "./command-discovery.ts";
-import { CONFIG_FILE, type OkloomConfig, validateConfig } from "./config.ts";
+import {
+  CONFIG_FILE,
+  MISSING_E2E_COMMAND,
+  type OkloomConfig,
+  readResolvedConfigFromFiles,
+  validateConfig,
+} from "./config.ts";
 import { e2eMethodsOf, e2ePlatformOf } from "./e2e-methods.ts";
 import {
   appFilesOf,
@@ -32,12 +38,14 @@ import {
   firstE2eSections,
   firstE2eWorkerSection,
   isTestFile,
+  linkProblem,
   readFirstE2eDeclaration,
   verifyFirstE2e,
 } from "./first-e2e.ts";
 import {
   type BreakRecord,
   checkFirstE2e,
+  discardWorktree,
   type FirstE2eCheckResult,
   MAX_BREAKS,
 } from "./first-e2e-check.ts";
@@ -48,12 +56,13 @@ import { allPlatformCommands } from "./mobile-platforms.ts";
 import { openForge } from "./open-forge.ts";
 import {
   DEFAULT_TIMEOUT_SECONDS,
+  type Executor,
   inspectRepository,
   outcomeOf,
   shellExecutor,
   verdictLabel,
 } from "./readiness.ts";
-import { readProjectConfig } from "./ready.ts";
+import { staysInside } from "./real-path.ts";
 import { knownCostsUsd, RUN_RECORD_VERSION, runsDirOf } from "./records.ts";
 import { cell } from "./report.ts";
 import {
@@ -61,10 +70,19 @@ import {
   environmentFailureReason,
   finishOf,
   newRunId,
+  openWorktreeSandbox,
   type PassedResult,
   RunLog,
   repoStateDir,
 } from "./run.ts";
+import {
+  type SandboxRecord,
+  type SandboxScope,
+  type SandboxSession,
+  type SandboxStage,
+  sandboxOutsideItems,
+  sandboxUnverifiedItems,
+} from "./sandbox.ts";
 import {
   conflictsOf,
   type Project,
@@ -145,11 +163,13 @@ type Target = {
 
 /** 対象のプロジェクトを決め、E2E がまだないことを確かめる */
 function targetOf(
-  root: string,
+  /** リポジトリ（か worktree）のルートと、そこから見た init の場所 */
+  repo: { readonly top: string; readonly rootInRepo: string },
   stack: StackFile,
   wanted: string | undefined,
 ): { ok: true; value: Target } | { ok: false; reason: string } {
   const fail = (reason: string) => ({ ok: false as const, reason });
+  const root = join(repo.top, repo.rootInRepo);
   if (stack.confirmedAt === null)
     return fail(`${STACK_FILE} が確定していません。okloom init --confirm で確定してください`);
   const conflicts = conflictsOf(stack);
@@ -166,13 +186,27 @@ function targetOf(
     return fail(`プロジェクト ${wanted} は ${STACK_FILE} にありません（${paths.join("・")}）`);
   const discovered = discoverCommands(repoViewOf(root), stack)[index];
   if (discovered === undefined) return fail(`${project.path} のコマンドを調べられません`);
-  const config = readProjectConfig(join(root, project.path));
-  if (config !== null && !config.ok) return fail(config.reason);
-  const own = config?.config ?? null;
+  let own: OkloomConfig | null = null;
+  if (existsSync(join(root, project.path, CONFIG_FILE))) {
+    try {
+      own = readResolvedConfigFromFiles({
+        repoDir: repo.top,
+        projectDir: posix.join(repo.rootInRepo.replaceAll("\\", "/"), project.path),
+        allowMissingE2e: true,
+      }).config;
+    } catch (error) {
+      return fail(`${CONFIG_FILE} を読めません: ${messageOf(error)}`);
+    }
+  }
   const existing = [
     ...new Set([
       ...discovered.candidates.filter((c) => c.stage === "e2e").map((c) => c.command),
-      ...(own === null ? [] : [...own.e2e.commands, ...allPlatformCommands(own)]),
+      ...(own === null
+        ? []
+        : [
+            ...own.e2e.commands.filter((command) => command !== MISSING_E2E_COMMAND),
+            ...allPlatformCommands(own),
+          ]),
     ]),
   ];
   if (existing.length > 0)
@@ -439,7 +473,7 @@ export async function firstE2eCommand(options: FirstE2eOptions, output: Output):
   const local = readStackFile(options.root);
   if (!options.run) {
     if (!local.ok) return fail(local.reason);
-    const target = targetOf(options.root, local.value, options.project);
+    const target = targetOf(info, local.value, options.project);
     if (!target.ok) return fail(target.reason);
     output.stdout(
       formatPlan(
@@ -479,7 +513,7 @@ export async function firstE2eCommand(options: FirstE2eOptions, output: Output):
     // 確定した構成をまだ取り込んでいないリポジトリでは、手元のものを使う（PR に入る）
     const committed = existsSync(join(stackRoot, STACK_FILE)) ? readStackFile(stackRoot) : local;
     const target = committed.ok
-      ? targetOf(stackRoot, committed.value, options.project)
+      ? targetOf({ top: worktree, rootInRepo: info.rootInRepo }, committed.value, options.project)
       : { ok: false as const, reason: committed.reason };
     if (!target.ok) {
       keep = false;
@@ -508,11 +542,25 @@ export async function firstE2eCommand(options: FirstE2eOptions, output: Output):
         `worktree ${worktree}（ブランチ ${branch}）は調べられるよう残しました。要らなければ git worktree remove --force で消してください\n`,
       );
     } else {
-      git(["worktree", "remove", "--force", worktree], info.top);
-      git(["worktree", "prune"], info.top);
+      discardWorktree(info.top, worktree);
       git(["branch", "-D", branch], info.top);
     }
   }
+}
+
+/** enforce のプロジェクトで、サンドボックスの外で動かしたことと、確かめられなかったこと */
+function sandboxUnverified(what: string, record: SandboxRecord): string[] {
+  if (record.mode !== "enforce") return [];
+  if (record.status !== "active")
+    return [
+      `${what}：設定の modes.sandbox は enforce ですが、サンドボックスが効かないので外で動かしました（${record.reason ?? "理由の記録なし"}）`,
+    ];
+  return [
+    ...sandboxOutsideItems(record).map(
+      (item) => `${what}：サンドボックスの外で動かしました: ${item}`,
+    ),
+    ...sandboxUnverifiedItems(record).map((item) => `${what}：${item}`),
+  ];
 }
 
 /** ベースのコミットで setup と check を 1 回ずつ動かし、落ちる check を分ける。setup が落ちたら理由を返す */
@@ -521,44 +569,77 @@ async function probeBase(input: {
   readonly dir: string;
   readonly commit: string;
   readonly projectPath: string;
-  readonly commands: { readonly setup: readonly string[]; readonly check: readonly string[] };
+  /** ベースで動かす setup と check・サンドボックスの設定 */
+  readonly config: OkloomConfig;
   readonly logDir: string;
   readonly env: NodeJS.ProcessEnv;
   readonly timeoutMs: number;
   readonly say: (text: string) => void;
 }): Promise<
-  | { ok: true; check: readonly string[]; dropped: readonly Dropped[] }
+  | { ok: true; check: readonly string[]; dropped: readonly Dropped[]; unverified: string[] }
   | { ok: false; reason: string }
 > {
-  if (input.commands.check.length === 0) return { ok: true, check: [], dropped: [] };
+  const { config } = input;
+  if (config.check.commands.length === 0)
+    return { ok: true, check: [], dropped: [], unverified: [] };
   mustGit(["worktree", "add", "--quiet", "--detach", input.dir, input.commit], input.top);
   guardWorktree(input.dir);
+  let sandbox: SandboxSession | null = null;
   try {
-    const execute = shellExecutor(input.logDir, input.env);
+    // 作業役・ゲートと同じく、プロジェクトの設定のサンドボックスで包む
+    sandbox = await openWorktreeSandbox({
+      config,
+      worktree: input.dir,
+      projectDir: input.projectPath,
+      baseCommit: input.commit,
+      env: input.env,
+      runDir: input.logDir,
+    });
+    const shell = shellExecutor(input.logDir, input.env);
     const cwd = join(input.dir, input.projectPath);
-    for (const command of input.commands.setup) {
+    const execute = (scope: SandboxScope, stage: SandboxStage, command: string) =>
+      shell(command, cwd, input.timeoutMs, scope.wrapper(stage, cwd) ?? undefined);
+    const setup = sandbox.scope("base-setup");
+    for (const command of config.setup) {
       input.say(`ベースの setup: ${command}\n`);
-      const attempt = await execute(command, cwd, input.timeoutMs);
+      const attempt = await execute(setup, "setup", command);
       if (outcomeOf(attempt) !== "pass")
         return {
           ok: false,
           reason: `ベースのコミットで setup の ${command} が通りません（${verdictLabel(outcomeOf(attempt))}）。直してからかけ直してください\n${attempt.outputTail}`,
         };
     }
+    setup.release();
+    const group = sandbox.scope("group");
     const check: string[] = [];
     const dropped: Dropped[] = [];
-    for (const command of input.commands.check) {
+    for (const command of config.check.commands) {
       input.say(`ベースの check: ${command}\n`);
-      const outcome = outcomeOf(await execute(command, cwd, input.timeoutMs));
+      const outcome = outcomeOf(await execute(group, "check", command));
       if (outcome === "pass") check.push(command);
       else {
         dropped.push({ command, outcome: verdictLabel(outcome) });
         input.say(`  → ${verdictLabel(outcome)}。この作業では外します\n`);
       }
     }
-    return { ok: true, check, dropped };
+    group.release();
+    await sandbox.settle();
+    return {
+      ok: true,
+      check,
+      dropped,
+      unverified: sandboxUnverified("ベースの setup と check", sandbox.record()),
+    };
   } finally {
-    git(["worktree", "remove", "--force", input.dir], input.top);
+    if (sandbox !== null) {
+      await sandbox.close();
+      if (sandbox.status !== "off")
+        writeFileSync(
+          join(input.logDir, "sandbox.json"),
+          `${JSON.stringify(sandbox.record(), null, 2)}\n`,
+        );
+    }
+    discardWorktree(input.top, input.dir);
   }
 }
 
@@ -586,12 +667,19 @@ async function build(input: {
   const childEnv: NodeJS.ProcessEnv = withoutStagingAliases(withoutCredentials(env, null));
   const timeoutMs = (own?.commandTimeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS) * 1000;
   const found = baseCommandsOf(target);
+  const verifyFile = join(runDir, "verify.json");
+  const loopConfig = firstE2eConfigOf(
+    own,
+    found.setup,
+    found.check,
+    `"${process.execPath}" "${runnerScript()}" init --first-e2e-verify "${verifyFile}"`,
+  );
   const probed = await probeBase({
     top,
     dir: `${worktree}-base`,
     commit: base.commit,
     projectPath: projectDir,
-    commands: found,
+    config: loopConfig,
     logDir: join(runDir, "base"),
     env: childEnv,
     timeoutMs,
@@ -603,17 +691,11 @@ async function build(input: {
   }
   const deny = own?.production.deny ?? [];
   const tests = testsOf(target, stackRoot);
-  const verifyFile = join(runDir, "verify.json");
   writeFileSync(
     verifyFile,
     `${JSON.stringify({ base: base.commit, projectPath: projectDir, project, tests, deny, timeoutMs } satisfies VerifyInput)}\n`,
   );
-  const config = firstE2eConfigOf(
-    own,
-    found.setup,
-    probed.check,
-    `"${process.execPath}" "${runnerScript()}" init --first-e2e-verify "${verifyFile}"`,
-  );
+  const config = { ...loopConfig, check: { ...loopConfig.check, commands: probed.check } };
   const sections = firstE2eSections({
     projectPath: projectDir,
     droppedChecks: probed.dropped.map((d) => d.command),
@@ -679,6 +761,7 @@ async function build(input: {
       changed: filesSince(worktree, base.commit).changed,
     }).filter(isCheckConfigFile);
     const unverified = [
+      ...probed.unverified,
       ...checked.unverified,
       ...knownUnverified(project, process.platform),
       ...declaration.platforms
@@ -701,7 +784,16 @@ async function build(input: {
       ...target.stack,
       projects: target.stack.projects.map((p) => (p === project ? { ...p, commands } : p)),
     };
-    const execute = shellExecutor(join(runDir, "final"), childEnv);
+    // 作業役の書いたコードがあるので、ゲートと同じサンドボックスで包む
+    const shell = shellExecutor(join(runDir, "final"), childEnv);
+    const scope = result.sandbox.scope("group");
+    const execute: Executor = (command, cwd, limit) =>
+      shell(command, cwd, limit, scope.wrapper("check", cwd) ?? undefined);
+    const stackPath = join(stackRoot, STACK_FILE);
+    const inside = (path: string): void => {
+      if (!staysInside(worktree, path)) throw new Error(linkProblem(relative(worktree, path)));
+    };
+    for (const path of [workDir, stackPath]) inside(path);
     const scratch = join(runDir, "format");
     writeStackFile(scratch, stackFile);
     const formatted = await formatInitFiles({
@@ -726,8 +818,9 @@ async function build(input: {
       ],
       worktree,
     );
-    mkdirSync(dirname(join(stackRoot, STACK_FILE)), { recursive: true });
-    writeFileSync(join(stackRoot, STACK_FILE), readFileSync(join(scratch, STACK_FILE)));
+    inside(stackPath);
+    mkdirSync(dirname(stackPath), { recursive: true });
+    writeFileSync(stackPath, readFileSync(join(scratch, STACK_FILE)));
     mustGit(["add", "--", STACK_FILE], stackRoot);
     mustGit(
       [
@@ -743,6 +836,7 @@ async function build(input: {
       ],
       worktree,
     );
+    inside(workDir);
     rmSync(join(workDir, FIRST_E2E_EVIDENCE_DIR), { recursive: true, force: true });
     // Okloom が足したコミットの後も、check が通ったままか
     for (const command of probed.check) {
@@ -752,6 +846,12 @@ async function build(input: {
           `Okloom が ${STACK_FILE} に E2E のコマンドを書いた後、check の \`${command}\` が通りません（${verdictLabel(outcome)}）。整形などを直してください`,
         );
     }
+    scope.release();
+    await result.sandbox.settle();
+    if (result.sandbox.status !== "off") log.update({ sandbox: result.sandbox.record() });
+    unverified.push(
+      ...sandboxUnverified("作業役の起動から PR を作るまで", result.sandbox.record()),
+    );
     const pushed = git(["push", "--quiet", REMOTE, `HEAD:refs/heads/${branch}`], worktree);
     if (!pushed.ok) {
       const reason = `${REMOTE} に push できません: ${pushed.err}`;

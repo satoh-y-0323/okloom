@@ -305,6 +305,8 @@ function loadConfig(repoRoot: string, worker: WorkerEnv): LoadedConfig {
       repoDir: repoRoot,
       ref: worker.baseCommit,
       projectDir: worker.projectDir,
+      // 最初の E2E を作る作業役でも、設定に書いた守りを効かせる（docs/decisions.md「#432」）
+      allowMissingE2e: true,
     });
     return { config, problem: null };
   } catch (error) {

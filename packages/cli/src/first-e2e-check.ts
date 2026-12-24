@@ -22,6 +22,7 @@ import {
   type E2eRun,
   type FirstE2eDeclaration,
   insidePath,
+  linkProblem,
   runE2eOnce,
 } from "./first-e2e.ts";
 import { executeCommand } from "./gate.ts";
@@ -31,6 +32,7 @@ import { systemFallbackEncoding } from "./output-encoding.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import { isDependencyFile } from "./project-markers.ts";
 import { type Executor, outcomeOf, verdictLabel } from "./readiness.ts";
+import { isPlainFileInside, staysInside } from "./real-path.ts";
 import type { FirstE2eCheckInput } from "./run.ts";
 import type { SandboxStage } from "./sandbox.ts";
 import { guardWorktree, worktreeGit } from "./worktree-guard.ts";
@@ -117,6 +119,8 @@ export function breakageProblem(input: {
   readonly tracked: ReadonlySet<string>;
   readonly isTest: (path: string) => boolean;
   readonly deny: readonly string[];
+  /** worktree の中の通常のファイルか（リンクは、当てると外のファイルを書き換えるので使わない） */
+  readonly plain: (path: string) => boolean;
   readonly read: (path: string) => string;
 }): string | null {
   const { breakage, declaration } = input;
@@ -127,6 +131,7 @@ export function breakageProblem(input: {
     return "設定かテストのファイルは壊さない";
   if (isDependencyFile(path.slice(path.lastIndexOf("/") + 1)))
     return "依存の定義ファイルは壊さない";
+  if (!input.plain(path)) return "通常のファイルではない（リンクなど）";
   if (breakage.original === "" || breakage.original === breakage.replacement)
     return "元の文字列が空か、置き換えても変わらない";
   if (breakage.original.length > MAX_SNIPPET || breakage.replacement.length > MAX_SNIPPET)
@@ -206,6 +211,19 @@ function git(args: readonly string[], cwd: string): string {
 
 function lineOf(text: string, part: string): number {
   return text.slice(0, text.indexOf(part)).split("\n").length;
+}
+
+/**
+ * 作業役の書いたコードが動いた worktree を消す。中にリンクがあれば、リンクだけを消して先には触れない。
+ * 消せなくても結果は変えない（git worktree prune と okloom clean で片付く）
+ */
+export function discardWorktree(repoTop: string, dir: string): void {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    git(["worktree", "prune"], repoTop);
+  } catch {
+    // 使い捨ての場所なので、残っても動きは変わらない
+  }
 }
 
 /**
@@ -324,9 +342,12 @@ export async function checkFirstE2e(
     return problems.map((p) => `${label}: ${p}`);
   };
   try {
+    if (!staysInside(dir, workDir)) return done([linkProblem(input.projectPath)]);
     // 1. アプリ本体を変えたときだけ、E2E のディレクトリを除いて、いまある check を動かす
     if (appFilesOf(input).length > 0 && config.check.commands.length > 0) {
       say("  アプリ本体の変更だけの状態で、いまある check を動かします\n");
+      if (!staysInside(dir, join(workDir, declaration.directory)))
+        return done([linkProblem(declaration.directory)]);
       rmSync(join(workDir, declaration.directory), { recursive: true, force: true });
       const failed =
         (await all("setup", config.setup)) ?? (await all("check", config.check.commands));
@@ -390,6 +411,7 @@ export async function checkFirstE2e(
             tracked,
             isTest: input.isTest,
             deny: config.production.deny,
+            plain: (path) => isPlainFileInside(dir, join(workDir, path)),
             read: (path) => readFileSync(join(workDir, path), "utf8"),
           });
           const key = JSON.stringify([breakage.path, breakage.original, breakage.replacement]);
@@ -465,10 +487,6 @@ export async function checkFirstE2e(
   } finally {
     await sweep();
     scope.release();
-    try {
-      git(["worktree", "remove", "--force", dir], input.repoTop);
-    } catch {
-      // 片付けられなくても結果は変えない（git worktree prune と okloom clean で片付く）
-    }
+    discardWorktree(input.repoTop, dir);
   }
 }

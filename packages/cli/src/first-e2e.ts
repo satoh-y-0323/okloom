@@ -38,6 +38,7 @@ import {
   trackedFiles,
   verdictLabel,
 } from "./readiness.ts";
+import { isPlainFileInside, staysInside } from "./real-path.ts";
 import { filesUnder, hasScreen, IMAGE } from "./scaffold.ts";
 import type { Project } from "./stack.ts";
 
@@ -230,6 +231,11 @@ export function parseFirstE2eDeclaration(text: string): Parsed<FirstE2eDeclarati
 export function readFirstE2eDeclaration(projectAbs: string): Parsed<FirstE2eDeclaration> {
   const path = join(projectAbs, FIRST_E2E_FILE);
   if (!existsSync(path)) return { ok: false, problems: [`${FIRST_E2E_FILE} がありません`] };
+  if (!isPlainFileInside(projectAbs, path))
+    return {
+      ok: false,
+      problems: [`${FIRST_E2E_FILE} は、リンクではない通常のファイルにしてください`],
+    };
   const parsed = parseFirstE2eDeclaration(readFileSync(path, "utf8"));
   return parsed.ok
     ? parsed
@@ -430,6 +436,10 @@ export type E2eRun = {
   readonly userData: readonly string[];
 };
 
+/** ランナーが触れる場所が、リンクでプロジェクトの外に出ている */
+export const linkProblem = (path: string): string =>
+  `${path} が、リンクでプロジェクトの外を指しています。プロジェクトの中の通常の場所にしてください`;
+
 /** 前の回の JUnit XML を消してから E2E のコマンドを 1 回動かす */
 export async function runE2eOnce(input: {
   readonly declaration: FirstE2eDeclaration;
@@ -440,21 +450,33 @@ export async function runE2eOnce(input: {
 }): Promise<E2eRun> {
   const { declaration, projectAbs } = input;
   const junit = declaration.junit === null ? null : join(projectAbs, declaration.junit);
+  const escaped = (): boolean => junit !== null && !staysInside(projectAbs, junit);
+  const refused = (userData: readonly string[]): E2eRun => ({
+    passed: false,
+    label: "結果の場所を使えない",
+    cases: null,
+    outputTail: linkProblem(declaration.junit ?? ""),
+    userData,
+  });
+  if (escaped()) return refused([]);
   // 前の回の結果を、この回の結果と読み違えない
   if (junit !== null) rmSync(junit, { force: true });
   const before = snapshotUserData(declaration.data.userPaths, input.env);
   const attempt = await input.execute(declaration.command, projectAbs, input.timeoutMs);
   const after = snapshotUserData(declaration.data.userPaths, input.env);
   const outcome = outcomeOf(attempt);
+  const userData = [
+    ...before.problems,
+    ...(userDataChanges(before.state, after.state) > 0 ? [USER_DATA_PROBLEM] : []),
+  ];
+  // E2E が動く間に、結果の場所をリンクに変えたかもしれない
+  if (escaped()) return refused(userData);
   return {
     passed: outcome === "pass",
     label: verdictLabel(outcome),
     cases: junit !== null && existsSync(junit) ? parseJunit(readFileSync(junit, "utf8")) : null,
     outputTail: attempt.outputTail,
-    userData: [
-      ...before.problems,
-      ...(userDataChanges(before.state, after.state) > 0 ? [USER_DATA_PROBLEM] : []),
-    ],
+    userData,
   };
 }
 
@@ -541,6 +563,10 @@ export async function verifyFirstE2e(input: {
     problems.push("画面のあるアプリなのに、証拠にスクリーンショットの画像がありません");
   for (const file of files) {
     const to = join(evidenceAbs, file);
+    if (!staysInside(projectAbs, join(projectAbs, file)) || !staysInside(projectAbs, to)) {
+      problems.push(linkProblem(file));
+      continue;
+    }
     mkdirSync(dirname(to), { recursive: true });
     copyFileSync(join(projectAbs, file), to);
   }

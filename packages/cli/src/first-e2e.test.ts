@@ -147,18 +147,20 @@ test("壊し方の案：アプリのファイルの、ちょうど 1 か所だ�
     replacement: "a",
     reason: "足さない",
   };
-  const problem = (overrides: Partial<Breakage>, text = "return a + b;") =>
+  const problem = (overrides: Partial<Breakage>, text = "return a + b;", plain = true) =>
     breakageProblem({
       breakage: { ...good, ...overrides },
       declaration: parsed(),
       tracked: new Set(["src/app.js", "first-e2e/run.mjs", "package.json", ".okloom/config.json"]),
       isTest: () => false,
       deny: [],
+      plain: () => plain,
       read: () => text,
     });
   assert.equal(problem({}), null);
   assert.match(problem({}, "a + b; a + b") ?? "", /2 か所/);
   assert.match(problem({ path: "../x.js" }) ?? "", /git が管理する/);
+  assert.match(problem({}, undefined, false) ?? "", /通常のファイルではない/);
   assert.match(problem({ path: "first-e2e/run.mjs" }) ?? "", /E2E のファイル/);
   assert.match(problem({ path: "package.json" }) ?? "", /依存の定義/);
   assert.match(problem({ path: ".okloom/config.json" }) ?? "", /設定かテスト/);
