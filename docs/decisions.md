@@ -3035,6 +3035,20 @@ lock ファイルのどの項目を取得先として読むかを、スタック
 
 案に enforce が入るかは、テストを動かす環境でも変わる。一時ディレクトリの中のプロジェクトで動かすテストでは、Linux は書ける場所の中なので未確認になり、macOS は通って案に入る。テストは、OS・srt・動かした場所から決まる期待値（`src/testing/enforce-draft.ts`）と比べ、どちらでも通る確かめにはしない。本物のサンプルの E2E は、CI のジョブに srt がなく、中で通るかが機械によるので、`modes` を比べない。
 
+## 2026-12-24（#425 作業役が使える MCP サーバーの範囲）
+
+claude.ai のコネクタは人が対話で使うもので、無人の作業役には要らない。次の 2 件は、原則に沿って親の Claude が 2026-12-24 に推奨のとおり決め、satoh-y-0323 に報告しました。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| コネクタを読み込ませない方法 | `--settings` の `disableClaudeAiConnectors: true` と、環境変数 `ENABLE_CLAUDEAI_MCP_SERVERS=false` の両方を渡す。利用者の環境の値より優先する | 設定ファイルの `env` は起動のときの環境変数を上書きするので、環境変数だけでは反対の値に負けることがある。`disableClaudeAiConnectors` は、どの範囲の設定の `true` も効き、ほかの設定と環境変数では戻せない。環境変数は、claude が中で起動する claude にも届く |
+| 渡す場所 | `packages/cli/src/claude.ts` の 1 か所で、`claude -p` の起動すべて | 役や流れ（run・retry・eval・poc・骨組み・セキュリティ事案の修正）が増えても漏れない。`--settings` を渡すのもここだけにする |
+| 利用者の範囲の MCP サーバー | 作業役に渡したままにし、範囲と、使わせたくないツールを許可に入れないことをガイドに書く | 自分で入れて `permissions.allow` で許した社内の文書の検索などを、作業役に使わせる人がいる。`.mcp.json` を残して利用者の範囲だけを外す専用の方法は、公式の説明に見つからなかった。`--setting-sources` で外すと利用者の設定ごと、`--strict-mcp-config` で外すと local の範囲とプラグインのサーバーも読まなくなる |
+
+確かめ方：偽の claude は、2 つのどちらかが欠けた起動を失敗にするので、偽の claude を使うすべての E2E で確かめる。本物の claude では、デバッグの記録のコネクタの件数だけを見た。
+
+出典：https://code.claude.com/docs/en/mcp 、https://code.claude.com/docs/en/env-vars 、https://code.claude.com/docs/en/settings-reference （取得日 2026-12-24）
+
 ## 未決（次に決めること）
 
 - 準備完了でないプロジェクトを `okloom run` で止めるか（M3 #95 で、#96 の通し試験の後に見直すとした。#96 では準備完了にしてから `okloom run` を動かしたので、判断の材料は出なかった）

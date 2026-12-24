@@ -171,6 +171,8 @@ export type FakeCall = {
    * セキュリティ事案の修正の封じた環境（security-fix.ts の sealedEnv。M6 #218）を確かめる
    */
   readonly gitEnv: Readonly<Record<string, string>>;
+  /** claude.ai のコネクタの環境変数 ENABLE_CLAUDEAI_MCP_SERVERS の値（#425）。なければ null */
+  readonly connectorsEnv: string | null;
 };
 
 function fail(message: string): never {
@@ -526,6 +528,29 @@ function respond(run: FakeRun, stream: boolean, args: readonly string[]): void {
   process.exitCode = run.exitCode ?? (isError ? 1 : 0);
 }
 
+/**
+ * どの起動も、claude.ai のコネクタを読み込まない設定と環境変数の両方を渡していること（#425）。偽の claude を使う
+ * すべての E2E で確かめるため、欠ければ失敗で終わる
+ */
+function checkConnectorsOff(args: readonly string[]): void {
+  const raw = optionValue(args, "--settings");
+  let settings: unknown;
+  try {
+    settings = JSON.parse(raw ?? "null");
+  } catch {
+    fail(`--settings を JSON として読めません: ${raw}`);
+  }
+  if (
+    args.filter((arg) => arg === "--settings").length !== 1 ||
+    (settings as { disableClaudeAiConnectors?: unknown } | null)?.disableClaudeAiConnectors !== true
+  ) {
+    fail(`--settings で disableClaudeAiConnectors: true を 1 回だけ渡してください: ${raw}`);
+  }
+  if (process.env.ENABLE_CLAUDEAI_MCP_SERVERS !== "false") {
+    fail("環境変数 ENABLE_CLAUDEAI_MCP_SERVERS に false を渡してください");
+  }
+}
+
 function main(): void {
   const args = process.argv.slice(2);
   const { script, path } = loadScript();
@@ -549,6 +574,7 @@ function main(): void {
       `-p --output-format json か -p --output-format stream-json --verbose で呼んでください: ${args.join(" ")}`,
     );
   }
+  checkConnectorsOff(args);
   const prompt = readStdin();
   const callsFile = `${path}.calls.jsonl`;
   const keys = Object.keys(script.byPrompt ?? {});
@@ -582,7 +608,8 @@ function main(): void {
         entry[1] !== undefined,
     ),
   );
-  const call: FakeCall = { args, cwd: process.cwd(), prompt, env, gitEnv };
+  const connectorsEnv = process.env.ENABLE_CLAUDEAI_MCP_SERVERS ?? null;
+  const call: FakeCall = { args, cwd: process.cwd(), prompt, env, gitEnv, connectorsEnv };
   appendFileSync(callsFile, `${JSON.stringify(call)}\n`);
 
   const runs = key === undefined ? script.runs : (script.byPrompt?.[key] ?? []);

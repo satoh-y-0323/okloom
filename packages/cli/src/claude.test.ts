@@ -62,6 +62,8 @@ test("引数を組み立てる。プロンプトは引数に入れない", () =>
       "stream-json",
       "--verbose",
       "--include-hook-events",
+      "--settings",
+      '{"disableClaudeAiConnectors":true}',
       "--agent",
       "okloom:worker",
       "--allowedTools",
@@ -92,6 +94,8 @@ test("引数を組み立てる。プロンプトは引数に入れない", () =>
       "stream-json",
       "--verbose",
       "--include-hook-events",
+      "--settings",
+      '{"disableClaudeAiConnectors":true}',
       "--tools",
       "Read,Bash",
       "--add-dir",
@@ -113,6 +117,8 @@ test("引数を組み立てる。プロンプトは引数に入れない", () =>
     "stream-json",
     "--verbose",
     "--include-hook-events",
+    "--settings",
+    '{"disableClaudeAiConnectors":true}',
   ]);
 });
 
@@ -190,6 +196,8 @@ test("成功：作業ディレクトリでファイルを書き換え、結果�
     "stream-json",
     "--verbose",
     "--include-hook-events",
+    "--settings",
+    '{"disableClaudeAiConnectors":true}',
     "--agent",
     "okloom:worker",
     "--allowedTools",
@@ -293,6 +301,29 @@ test("環境変数 OKLOOM_CLAUDE で偽の claude に差し替えられる", asy
   assert.ok(result.ok);
   assert.equal(result.output.result, "差し替え");
   assert.equal(result.record.command, fakeClaude);
+});
+
+test("どの起動にも claude.ai のコネクタを読み込まない設定と環境変数が渡り、利用者の環境の反対の値より優先する", async () => {
+  const shapes: Partial<ClaudeOptions>[] = [
+    {},
+    { strictMcpConfig: true, settingSources: ["user"] },
+    { sealed: { systemPrompt: "決まった文" } },
+  ];
+  for (const shape of shapes) {
+    const { run, calls } = setup({ runs: [{ result: "ok" }] }, shape);
+    const result = await runClaude({
+      ...run,
+      env: { ...run.env, ENABLE_CLAUDEAI_MCP_SERVERS: "true" },
+    });
+    assert.ok(result.ok, result.ok ? "" : result.reason);
+    const [call] = calls() as [FakeCall];
+    // JSON の引用符が、起動の途中で崩れずに届く
+    assert.equal(
+      call.args[call.args.indexOf("--settings") + 1],
+      '{"disableClaudeAiConnectors":true}',
+    );
+    assert.equal(call.connectorsEnv, "false");
+  }
 });
 
 test("traceFile を指定すると、stream-json の行からトレースを組み立てて書く。秘密は伏せる", async () => {
