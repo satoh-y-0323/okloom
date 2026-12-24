@@ -262,7 +262,10 @@ export const KNOWN_FAILURE_EFFECTS = ["unsupported", "transient"] as const;
 
 /** サンドボックスの中で落ちたコマンドの出力の印と、人と作業役に示す案内（docs/decisions.md「#407」） */
 export type PackKnownFailure = {
-  /** 出力の 1 行に当てる正規表現 */
+  /**
+   * 端末の色などの制御を除いた出力に当てる正規表現（`^`・`$` は行の始めと終わり）。1 行で見分けられなければ、
+   * `\n` で続く行までを書く
+   */
   readonly pattern: string;
   readonly platform: "linux" | "darwin";
   readonly effect: (typeof KNOWN_FAILURE_EFFECTS)[number];

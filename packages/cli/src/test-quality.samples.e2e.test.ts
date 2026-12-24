@@ -354,6 +354,13 @@ for (const sample of ["api-ts", "cli-py"] as const) {
             "\n\ndef test_triple() -> None:\n    from csvsum.aggregate import triple\n\n    assert triple(2) == 6\n",
         });
         const m = result.mutation;
+        if (process.env.OKLOOM_TEST_QUALITY_SANDBOX === "1" && process.platform === "darwin") {
+          // mutmut は ProcessPoolExecutor を使うので、macOS のサンドボックスの中では動かない（#426）
+          assert.equal(m.status, "failed", JSON.stringify(m, null, 2));
+          assert.match(m.reason ?? "", /ProcessPoolExecutor.*sandbox\.outside/);
+          assert.doesNotMatch(m.reason ?? "", /足りないかもしれないもの/);
+          return;
+        }
         assert.equal(m.status, "measured", JSON.stringify(m, null, 2));
         assert.equal(m.tools[0]?.id, "mutmut-mutation");
         assert.ok(m.counts.detected > 0, JSON.stringify(m.counts));
