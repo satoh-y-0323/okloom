@@ -13,6 +13,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Output } from "./cli.ts";
+import { withheldTokensNote } from "./cloud-env.ts";
 import { type OkloomConfig, readConfigAtRef } from "./config.ts";
 import { executeCommand } from "./gate.ts";
 import { withoutCredentials } from "./investigation.ts";
@@ -132,11 +133,12 @@ export async function retryRunStagingCleanup(options: {
         encoding,
       );
       if (exit.exitCode !== 0 || exit.timedOut || exit.spawnError !== null) {
+        const withheld = withheldTokensNote(childEnv);
         const retry: StagingCleanupRetry = {
           at: new Date((options.now ?? Date.now)()).toISOString(),
           status: "skipped",
           failedCommands: [],
-          reason: `setup の ${command} が落ちたので、片付けませんでした（ログ: ${staging.dir}/${dir}/${log}）`,
+          reason: `setup の ${command} が落ちたので、片付けませんでした（ログ: ${staging.dir}/${dir}/${log}）${withheld === null ? "" : `。${withheld}`}`,
           dir,
         };
         recordRetry(runDir, retry);

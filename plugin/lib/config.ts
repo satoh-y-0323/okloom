@@ -3727,6 +3727,31 @@ export const RUNNER_ENV_NAMES: readonly string[] = [
   "OKLOOM_MUTATION_COMMAND",
 ];
 
+/**
+ * 読み取り専用のトークンの別名（OKLOOM_READ_。cloud-env.ts）から写して渡した環境変数の名前（`,` 区切り）。値は入れない。
+ * 封じた環境に一緒に入れ、中で動く Okloom（`okloom baseline` など）がもう一度封じても残すことと、出力から値を伏せることに
+ * 使う（docs/decisions.md「#418」）
+ */
+export const READ_TOKENS_ENV = "OKLOOM_PASSED_READ_TOKENS";
+
+/** 別名から写して渡した環境変数の名前 */
+export function passedReadTokens(env: Readonly<Record<string, string | undefined>>): string[] {
+  return (env[READ_TOKENS_ENV] ?? "").split(",").filter((name) => name !== "");
+}
+
+/** 別名から写して渡した値を伏せる。渡していなければ null。コマンドの出力をログや記録に書く前に当てる */
+export function readTokenRedactor(
+  env: Readonly<Record<string, string | undefined>>,
+): ((text: string) => string) | null {
+  const values = passedReadTokens(env)
+    .map((name) => [name, env[name] ?? ""] as const)
+    .filter(([, value]) => value.length >= 4)
+    .sort((a, b) => b[1].length - a[1].length);
+  if (values.length === 0) return null;
+  return (text) =>
+    values.reduce((out, [name, value]) => out.split(value).join(`[REDACTED:${name}]`), text);
+}
+
 /** env から RUNNER_ENV_NAMES の変数を除いた写し */
 export function withoutRunnerEnv(
   env: Readonly<Record<string, string | undefined>>,

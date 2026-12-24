@@ -20,6 +20,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
+import { withoutReadAliases } from "./cloud-env.ts";
 import {
   type InvestigationSettings,
   type InvestigationSource,
@@ -340,7 +341,7 @@ export async function runSourceCommand(
     };
     const child = spawn(program as string, args, {
       cwd,
-      env,
+      env: withoutReadAliases(env),
       stdio: ["ignore", "pipe", "pipe"],
       shell: false,
       windowsHide: true,

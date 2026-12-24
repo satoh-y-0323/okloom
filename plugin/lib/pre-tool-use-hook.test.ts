@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { BLOCKED_BY_TOOLS } from "../../packages/cli/src/testing/production-cases.ts";
 import { guardEnvOf, stateDirOf } from "./hook-common.ts";
 import { type PreToolUseEvent, RECORD_FILE, runPreToolUseHook } from "./pre-tool-use-hook.ts";
 
@@ -904,12 +905,33 @@ test("デスクトップの配布物の公開を止め、手元に作るだけ�
   }
 });
 
+test("配置・公開・構成管理の道具を止め、読むだけと手元で閉じたコマンドは止めない（#418）", () => {
+  // 語ごとの判定は production-tools.test.ts で確かめる。ここでは、道具ごとに 1 つずつ hook まで通す
+  const byTool = new Map(BLOCKED_BY_TOOLS.map((command) => [command.split(" ")[0], command]));
+  for (const command of byTool.values()) {
+    assert.ok(denied(decide(fixture, "Bash", { command })), `止めるべき: ${command}`);
+  }
+  for (const command of [
+    "kubectl get pods",
+    "helm template app chart",
+    "docker build -t app .",
+    "npm publish --dry-run",
+    "cargo publish --dry-run",
+    "ansible-playbook site.yml --syntax-check",
+    "npm test",
+  ]) {
+    assert.deepEqual(decide(fixture, "Bash", { command }), {}, command);
+  }
+  const reason = denied(decide(fixture, "PowerShell", { command: "helm.exe upgrade app chart" }));
+  assert.match(reason ?? "", /`helm upgrade[^`]*` → .*helm template/);
+});
+
 test("設定の production.deny で足したコマンドも止める（M7 #233）", () => {
-  const repo = makeRepo(".", { production: { deny: ["kubectl apply"] } });
-  const reason = denied(decide(repo, "Bash", { command: "kubectl apply -f prod.yaml" }));
+  const repo = makeRepo(".", { production: { deny: ["acme-ship push"] } });
+  const reason = denied(decide(repo, "Bash", { command: "acme-ship push --all" }));
   assert.ok(reason);
   assert.match(reason, /production\.deny/);
-  assert.deepEqual(decide(repo, "Bash", { command: "kubectl get pods" }), {});
+  assert.deepEqual(decide(repo, "Bash", { command: "acme-ship status" }), {});
 });
 
 test("止めたコマンドを記録に残す", () => {

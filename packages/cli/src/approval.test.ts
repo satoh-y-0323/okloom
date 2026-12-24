@@ -117,6 +117,46 @@ test("依存の定義ファイルを変えたら、規則に書かなくても�
   );
 });
 
+test("依存の定義ファイルは、どの言語のものも人に回し、似た名前のファイルには当てない（#418）", () => {
+  const files = [
+    // 減らさない
+    ...["package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml"],
+    ...["bun.lock", "bun.lockb", "pyproject.toml", "uv.lock", "poetry.lock", "Pipfile"],
+    ...["Pipfile.lock", "requirements.txt", "requirements-dev.txt", "go.mod", "go.sum"],
+    ...["Cargo.toml", "Cargo.lock", "Gemfile", "Gemfile.lock", "composer.json", "composer.lock"],
+    ...["pom.xml", "build.gradle", "build.gradle.kts"],
+    ...["App.csproj", "Lib.fsproj", "Old.vbproj", "Directory.Packages.props"],
+    ...["packages.lock.json", "packages.config", "go.work", "go.work.sum", "settings.gradle"],
+    ...[
+      "settings.gradle.kts",
+      "gradle.lockfile",
+      "libs.versions.toml",
+      "verification-metadata.xml",
+    ],
+    ...["mix.exs", "mix.lock", "Package.swift", "Package.resolved", "pubspec.yaml", "pubspec.lock"],
+    ...["Podfile", "Podfile.lock", "app.gemspec", "pdm.lock", "pylock.toml", "setup.py"],
+    ...["setup.cfg", "pnpm-workspace.yaml", "build.sbt"],
+  ];
+  for (const file of files) {
+    for (const path of [file, `apps/web/${file}`]) {
+      const hits = judgeApproval({ ...clean, changes: [change(path)] }).hits;
+      assert.deepEqual(
+        hits.map((hit) => [hit.rule, hit.items]),
+        [["dependency_files", [path]]],
+      );
+    }
+  }
+  assert.deepEqual(
+    dependencyFiles([
+      ...["my-package.json", "package.json.md", "docs/package.json/index.md", "tsconfig.json"],
+      ...["App.csproj.user", "App.cs", "packages.ts", "versions.toml", "src/setup.ts"],
+      ...["mix.ex", "Package.swift.orig", "PackageResolved.swift", "Podfile.md", "gemspec.rb"],
+      ...["my_setup.py", "requirements.md", "build.sbt.bak", "gradle.properties", "go.works"],
+    ]),
+    [],
+  );
+});
+
 test("変わったファイルの数が上限を超えたら人に回す（上限ちょうどは通す）", () => {
   const changes = Array.from({ length: 5 }, (_, i) => change(`src/f${i}.ts`));
   assert.deepEqual(rulesOf({ ...clean, changes }), []);
@@ -456,6 +496,12 @@ test("依存の脆弱性を直す更新は、approval.vulnerabilityUpdates の�
     ["dependency_files", "vulnerability_update"],
   );
   assert.ok(remaining.hits[1]?.items.includes("残っています"));
+  // ほかの言語の依存の定義ファイルも変えていれば、対象のマニフェストの外なので人に回す（#418）
+  const outside = {
+    ...input,
+    changes: [change("app/package-lock.json", 3, 3), change("app/pubspec.lock")],
+  };
+  assert.deepEqual(rulesOf(outside), ["dependency_files", "vulnerability_update"]);
   // 依存の脆弱性の対応でなければ、いままでどおり依存の規則に当たる
   assert.deepEqual(rulesOf({ ...input, vulnerability: null }), ["dependency_files"]);
 });

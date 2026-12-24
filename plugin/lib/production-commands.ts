@@ -8,6 +8,9 @@
 // シミュレーターの操作は通す。
 // デスクトップアプリの配布物の公開（GitHub のリリース・Snap Store・Microsoft Store・winget などへの公開。自動更新で
 // 利用者の端末に届く）も同じ扱いにする（docs/decisions.md「#309」）。配布物を手元に作るだけのコマンドは通す。
+// コンテナのクラスターへの配置・イメージとパッケージの公開・ホスティングサービスへの配置・構成管理の道具は、出典付きの
+// 一覧（production-tools.json）で判定する（docs/decisions.md「#418」。読み方は production-tools.ts）。このファイルの RULES は
+// それより前からの規則で、両方に当てる。
 // 使う場所：PreToolUse hook（作業役の Bash・PowerShell。plugin/lib/pre-tool-use-hook.ts）、検証ゲート（設定の
 // setup・check・e2e のコマンド。packages/cli/src/gate.ts）、コマンドの発見（候補から外す。command-discovery.ts）。
 // 字句だけで判定するので、スクリプトのファイルや npm の scripts の中のコマンドは見えない。その分は、コマンドに
@@ -15,6 +18,8 @@
 //
 // プラグインと CLI はコードを共有できないので、packages/cli/src/production-commands.ts に同じ内容の写しを置く
 // （食い違いは scripts/shared-files.test.ts が検出する。正本はこのファイル）。
+
+import { judgeByTools, productionTools } from "./production-tools.ts";
 
 /** 1 つのコマンド（名前と引数。シェルの読み解きの後のもの） */
 export type CommandWords = {
@@ -82,6 +87,113 @@ function unwrap(words: readonly string[]): string[] | null {
     break;
   }
   return index < words.length ? words.slice(index) : null;
+}
+
+/** npm などの scripts を動かすコマンド */
+const SCRIPT_RUNNERS = new Set(["npm", "pnpm", "yarn", "bun"]);
+
+/** パッケージの指定（`名前@版`）から、起動するコマンドの名前を決める */
+function packageCommand(word: string): string {
+  const spec = /^(@[^/@]+\/[^@]+|[^@]+)(@.*)?$/.exec(word)?.[1] ?? word;
+  const tools = productionTools();
+  const known = tools.ok ? tools.list.packages[spec.toLowerCase()] : undefined;
+  return known ?? commandName(spec);
+}
+
+type Candidate = {
+  readonly name: string;
+  readonly args: readonly string[];
+  /** npm などの scripts の名前かもしれない（一覧の道具の名前とはみなさない） */
+  readonly script: boolean;
+};
+
+/**
+ * 動かされうるコマンド。起動するだけのコマンドを順に外し、それぞれの位置から見たものを返す（起動するだけのコマンド自身の
+ * 公開のサブコマンドも見るため）。オプションの次の語は、値とみた読み方と、コマンドとみた読み方の両方にする
+ */
+function candidatesOf(words: readonly string[]): Candidate[] {
+  const tools = productionTools();
+  const launchers = new Set([...LAUNCHERS, ...(tools.ok ? tools.list.launchers : [])]);
+  const found: Candidate[] = [];
+  const seen = new Set<string>();
+  const visit = (start: number, launcher: string | null, runsScript: boolean): void => {
+    const key = `${start} ${launcher} ${runsScript}`;
+    if (start >= words.length || seen.has(key)) return;
+    seen.add(key);
+    const word = words[start] ?? "";
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word)) {
+      visit(start + 1, launcher, runsScript);
+      return;
+    }
+    if (word.startsWith("-")) {
+      visit(start + 1, launcher, runsScript);
+      // `python -m <モジュール>` と同じく、値がコマンドのこともある。値を飛ばした読み方も見る
+      if (!word.includes("=") && word !== "--" && !(words[start + 1] ?? "-").startsWith("-"))
+        visit(start + 2, launcher, runsScript);
+      return;
+    }
+    const args = words.slice(start + 1);
+    const lower = word.toLowerCase();
+    const name = launcher === null ? commandName(word) : packageCommand(word);
+    found.push({ name, args, script: runsScript });
+    if (launchers.has(name)) {
+      visit(start + 1, name, false);
+      return;
+    }
+    if (LAUNCHER_WORDS.has(lower) || (launcher !== null && lower === "run-script")) {
+      // `npm run <名前>` の名前は scripts のもの。yarn と bun は、引数があれば入れたコマンドのこともある
+      const script =
+        lower.startsWith("run") &&
+        launcher !== null &&
+        SCRIPT_RUNNERS.has(launcher) &&
+        !(["yarn", "bun"].includes(launcher) && args.length > 1);
+      visit(start + 1, launcher, script);
+      return;
+    }
+    if (/^python[\d.]*$|^py$/.test(name)) {
+      const module = args.indexOf("-m");
+      if (module !== -1) visit(start + 2 + module, name, false);
+      return;
+    }
+    // `dotnet tool run <名前>` のような形と、時間やディレクトリだけの語（`timeout 60 …`・`direnv exec . …`）
+    if (lower === "tool" || (launcher !== null && /^([\d.]+[smhd]?|\.{1,2}\/?)$/.test(lower)))
+      visit(start + 1, launcher, runsScript);
+    else if (args[0]?.toLowerCase() === "tool") visit(start + 2, name, false);
+  };
+  visit(0, null, false);
+  return found;
+}
+
+/** オプションの値を語とみない読み方を足さない規則（語がないか分からないときに止めるもの） */
+const FIXED_READING = new Set(["aws", "gcloud", "firebase", "az", "gh", "electron-builder"]);
+/** サブコマンドの前のオプションだけを見る規則（2 つ目の語がないときに止めるもの） */
+const LEADING_ONLY = new Set(["serverless", "sls", "xtool"]);
+
+/** 規則に渡す引数の読み方。値を取るオプションの次の語を、サブコマンドと間違えないようにする */
+function argumentReadings(name: string, args: readonly string[]): (readonly string[])[] {
+  const readings: (readonly string[])[] = [args];
+  if (FIXED_READING.has(name)) return readings;
+  const takesValue = (index: number): boolean => {
+    const arg = args[index] ?? "";
+    return arg.startsWith("-") && !arg.includes("=") && arg !== "--";
+  };
+  // サブコマンドの前：オプションの次の語を値とみた読み方
+  const reached = new Set([0]);
+  for (let index = 0; index < args.length; index++) {
+    if (!reached.has(index)) continue;
+    if (!(args[index] ?? "").startsWith("-")) {
+      readings.push([
+        ...args.slice(0, index).filter((a) => a.startsWith("-")),
+        ...args.slice(index),
+      ]);
+      continue;
+    }
+    reached.add(index + 1);
+    if (takesValue(index)) reached.add(index + 2);
+  }
+  if (!LEADING_ONLY.has(name))
+    readings.push(args.filter((a, i) => a.startsWith("-") || !(i > 0 && takesValue(i - 1))));
+  return readings;
 }
 
 /** オプションでない引数（小文字） */
@@ -519,6 +631,27 @@ function matchesDeny(words: readonly string[], deny: string): boolean {
   return pattern.every((p, i) => lowered[i] === (i === 0 ? commandName(p) : p.toLowerCase()));
 }
 
+/** 組み込みの規則（RULES）で判定する */
+function ruleHit(name: string, args: readonly string[]): ProductionHit | null {
+  const rule = Object.hasOwn(RULES, name) ? RULES[name] : undefined;
+  if (rule === undefined) return null;
+  for (const reading of argumentReadings(name, args)) {
+    const reason = rule(reading);
+    if (reason !== null)
+      return { command: [name, ...positionals(reading).slice(0, 2)].join(" "), rule: reason };
+  }
+  return null;
+}
+
+/** 起動するだけのコマンドの奥まで、組み込みの規則と一覧で判定する */
+function builtinHit(words: readonly string[]): ProductionHit | null {
+  for (const { name, args, script } of candidatesOf(words)) {
+    const hit = ruleHit(name, args) ?? (script ? null : judgeByTools(name, args));
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+
 /**
  * 1 つのコマンドが本番に触れるなら、止める理由を返す。deny は設定の `production.deny`（足すコマンドの頭）
  */
@@ -529,11 +662,8 @@ export function productionCommand(
   const words = unwrap([use.name, ...use.args]);
   if (words === null) return null;
   const [head = "", ...args] = words;
-  const name = commandName(head);
-  const shown = [name, ...positionals(args).slice(0, 2)].join(" ");
-  const rule = RULES[name];
-  const reason = rule === undefined ? null : rule(args);
-  if (reason !== null) return { command: shown, rule: reason };
+  const built = ruleHit(commandName(head), args) ?? builtinHit([use.name, ...use.args]);
+  if (built !== null) return built;
   const extra = deny.find((d) => matchesDeny(words, d));
   if (extra !== undefined)
     return {
@@ -601,9 +731,44 @@ export function splitCommandLine(text: string): CommandWords[] {
   return commands;
 }
 
+const SCRIPT_SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+const POWERSHELLS = new Set(["pwsh", "powershell"]);
+
+/** シェルに文字列で渡したコマンド（`sh -c "…"`・`cmd /c …`・`eval …`）。なければ null */
+function nestedScript({ name, args }: Candidate): string | null {
+  if (name === "eval") return args.join(" ");
+  if (SCRIPT_SHELLS.has(name)) {
+    const index = args.findIndex((a) => /^-[A-Za-z]*c[A-Za-z]*$/.test(a));
+    return index === -1 ? null : (args[index + 1] ?? null);
+  }
+  const index = POWERSHELLS.has(name)
+    ? args.findIndex((a) => /^-(c|command)$/i.test(a))
+    : name === "cmd"
+      ? args.findIndex((a) => /^\/[ck]$/i.test(a))
+      : -1;
+  return index === -1 ? null : args.slice(index + 1).join(" ");
+}
+
+/** 行の継続をつなぎ、シェルに文字列で渡したコマンドの中まで開いたコマンド */
+function expandedCommands(text: string, depth = 0): CommandWords[] {
+  const uses = splitCommandLine(text.replace(/[\\`]\r?\n/g, " "));
+  if (depth >= 5) return uses;
+  return uses.flatMap((use) => [
+    use,
+    ...candidatesOf([use.name, ...use.args]).flatMap((candidate) => {
+      const script = nestedScript(candidate);
+      return script === null ? [] : expandedCommands(script, depth + 1);
+    }),
+  ]);
+}
+
 /** コマンドの文字列のうち、本番に触れるもの */
 export function productionCommandsIn(text: string, deny: readonly string[] = []): ProductionHit[] {
-  return productionCommands(splitCommandLine(text), deny);
+  const hits = productionCommands(splitCommandLine(text), deny);
+  // 設定の production.deny は、書いたとおりのコマンドの頭にだけ当てる
+  for (const hit of productionCommands(expandedCommands(text)))
+    if (!hits.some((h) => h.command === hit.command && h.rule === hit.rule)) hits.push(hit);
+  return hits;
 }
 
 /**

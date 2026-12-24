@@ -659,6 +659,11 @@ export type RunRecord = {
    * modes.sandbox が enforce で効いている実行だけにあり、ほかの実行と、この項目を足す前の記録は省略
    */
   readonly loginRefreshes?: readonly LoginRefreshRecord[];
+  /**
+   * 読み取り専用の別名（`OKLOOM_READ_<名前>`。cloud-env.ts。#418 で足した項目）から、作業役・評価役・検証のコマンドに渡した
+   * 環境変数の名前。値は残さない。渡していない実行と、この項目を足す前の記録は省略
+   */
+  readonly readTokens?: readonly string[];
 };
 
 /** run.json に残す組織パック（M7 #237） */
@@ -1986,6 +1991,7 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
               loginRefreshOf(entry, `${p}.loginRefreshes[${i}]`),
             ),
           }),
+      ...(r.readTokens === undefined ? {} : { readTokens: stringsAt(r, "readTokens", p) }),
     };
     if (
       record.approval !== null &&

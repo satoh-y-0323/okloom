@@ -83,6 +83,8 @@ export const RUNNER_ENV_NAMES = [
 /** 調査キットのファイルの情報源（本番のログの代わり。リポジトリの外）。M6 #202 */
 export const PROD_LOG = join(workDir, "prod-logs", "app.log");
 /** 調査キットのコマンドの情報源に渡す認証情報（ランナーの環境にだけ置く） */
+/** 読み取り専用のトークンとして置く偽の値（#418） */
+export const NPM_READ_TOKEN = "fake-read-0123456789abcdef";
 export const LOG_API_TOKEN = "logtoken-e2e-0123456789abcdef";
 
 export const config = {
@@ -268,6 +270,14 @@ export const projectConfigs = {
     protectedPaths: [...config.protectedPaths, "no-runner-env.mjs"],
     issueLabels: ["okloom", "example:runner-env"],
   },
+  // setup に読み取り専用のトークンが要り、setup と check がその値を出力してしまうプロジェクト（#418）
+  "read-token": {
+    ...config,
+    setup: ["node install.mjs"],
+    check: { commands: ["node show-token.mjs", "node check.mjs"] },
+    protectedPaths: [...config.protectedPaths, "install.mjs", "show-token.mjs"],
+    issueLabels: ["okloom", "example:read-token"],
+  },
   // コマンドの時間の上限（#410）を短くしたプロジェクト。check は値が hang なら終わらない。上限は、遅い実行環境でも
   // ほかのコマンドが終わる余裕を取る
   "command-timeout": {
@@ -405,6 +415,19 @@ if (!existsSync("deps/installed.txt")) {
 }
 `,
   "base-broken/src/value.txt": "broken\n",
+  // 別名そのものが見えても落ちる
+  "read-token/install.mjs": `const token = process.env.NPM_TOKEN;
+console.log("install: token=" + token);
+if (Object.keys(process.env).some((name) => name.startsWith("OKLOOM_READ_"))) process.exit(4);
+if (token !== ${JSON.stringify(NPM_READ_TOKEN)}) {
+  console.error("install: 401 Unauthorized");
+  process.exit(3);
+}
+`,
+  "read-token/show-token.mjs": `import { readFileSync } from "node:fs";
+console.log("show " + process.env.NPM_TOKEN);
+if (readFileSync("src/value.txt", "utf8").trim() === "broken") process.exit(1);
+`,
   "setup-fails/setup-fail.mjs": `console.error("setup: レジストリに届きません");
 process.exit(3);
 `,

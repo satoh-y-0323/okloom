@@ -23,18 +23,19 @@ import {
   type VerificationModes,
 } from "./config.ts";
 import { LABEL_NEEDS_REVIEW, LABEL_NO_AUTO_MERGE } from "./forge.ts";
+import { isDependencyFile } from "./project-markers.ts";
 import {
   type VulnerabilityRecord,
   type VulnerabilityUpdate,
   vulnerabilityUpdateProblems,
 } from "./vulnerability.ts";
 
-/** 依存の定義ファイル。変わっていれば人に回し、PR の「追加した依存」に挙げる */
-const DEPENDENCY_FILES =
-  /(^|\/)(package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|pyproject\.toml|uv\.lock|poetry\.lock|Pipfile(\.lock)?|requirements[^/]*\.txt|go\.mod|go\.sum|Cargo\.toml|Cargo\.lock|Gemfile(\.lock)?|composer\.(json|lock)|pom\.xml|build\.gradle(\.kts)?)$/;
-
+/**
+ * 依存の定義ファイル。変わっていれば人に回し、PR の「追加した依存」に挙げる。名前は言語ごとの出典付きのデータ
+ * （project-markers.json の dependencyFiles）にある（#418）
+ */
 export function dependencyFiles(paths: readonly string[]): string[] {
-  return paths.filter((path) => DEPENDENCY_FILES.test(path));
+  return paths.filter((path) => isDependencyFile(path.slice(path.lastIndexOf("/") + 1)));
 }
 
 /** 当たった規則の種類。並びは PR に載せる順 */

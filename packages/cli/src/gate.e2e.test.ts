@@ -498,6 +498,20 @@ test("設定のコマンドにデスクトップの配布物の公開があれ�
   assert.equal(result.commands.length, 0);
 });
 
+test("設定のコマンドに配置や公開の道具があれば、どのコマンドも動かさずに、当たったコマンドと代わりの案を示す（#418）", async () => {
+  const { repo, base } = worked("deploy-tools", "ok", {
+    check: { commands: ["sh -c 'cargo publish'"] },
+    e2e: { commands: ["node e2e.mjs && kubectl apply -f k8s/"], evidence: ["evidence/"] },
+  });
+  const result = await gate(repo, base);
+
+  assert.equal(result.failure?.stage, "config");
+  assert.equal(result.failure?.kind, "production_command");
+  assert.match(result.failure?.reason ?? "", /cargo publish: .*--dry-run/);
+  assert.match(result.failure?.reason ?? "", /kubectl apply: .*使い方ガイド/);
+  assert.equal(result.commands.length, 0);
+});
+
 test("コマンドに渡す環境から、クラウドの認証情報を除き、設定ファイルの置き場所をない場所に向ける（M7 #233）", async () => {
   const { repo, base } = worked("cloud-env", "cloud-env");
   const result = await runGate({

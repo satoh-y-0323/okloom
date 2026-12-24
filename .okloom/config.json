@@ -121,7 +121,13 @@
       "packages/cli/src/sandbox-cache.ts",
       "packages/cli/src/baseline-rounds.ts",
       "packages/cli/src/unrouted.ts",
-      "packages/cli/src/worktree-guard.ts"
+      "packages/cli/src/worktree-guard.ts",
+      "packages/cli/src/cloud-env.ts",
+      "packages/cli/src/production-commands.ts",
+      "packages/cli/src/production-tools.ts",
+      "packages/cli/src/production-tools.json",
+      "packages/cli/src/project-markers.ts",
+      "packages/cli/packs/common/project-markers.json"
     ]
   },
   "incident": {

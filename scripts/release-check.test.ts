@@ -102,7 +102,7 @@ test("tarball に足りないファイルと余計なファイルを挙げる", 
   assert.match(problems[3] ?? "", /余計なファイル dist\/cli\.test\.js/);
 });
 
-test("dist に入るべきファイルは、テストと src/testing を除いた src の .ts", async (t) => {
+test("dist に入るべきファイルは、テストと src/testing を除いた src の .ts と .json", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "okloom-release-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await mkdir(join(dir, "testing"));
@@ -114,10 +114,11 @@ test("dist に入るべきファイルは、テストと src/testing を除い�
     "testing/fake.ts",
     "sub/b.ts",
     "c.json",
+    "testing/d.json",
   ]) {
     await writeFile(join(dir, path), "");
   }
-  assert.deepEqual(await expectedDistFiles(dir), ["dist/a.js", "dist/sub/b.js"]);
+  assert.deepEqual(await expectedDistFiles(dir), ["dist/a.js", "dist/c.json", "dist/sub/b.js"]);
 });
 
 test("npm pack --json の出力からファイルの一覧を取り出す", () => {

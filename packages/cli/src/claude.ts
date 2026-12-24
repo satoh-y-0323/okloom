@@ -19,7 +19,7 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { withoutCloudCredentials } from "./cloud-env.ts";
-import type { Effort } from "./config.ts";
+import { type Effort, readTokenRedactor } from "./config.ts";
 import {
   type JobKeeper,
   KILL_GRACE_MS,
@@ -443,6 +443,9 @@ function execute(
 ): Promise<Exit & { readonly jobWarning: string | null }> {
   return new Promise((resolve) => {
     const argv = [...invocation.prefix, ...args];
+    const sealed = withoutCloudCredentials(options.env ?? process.env, { forClaude: true });
+    // 渡した読み取り専用のトークンの値を、応答（作業役の要約・評価役の指摘）とエラーから伏せる（#418）
+    const redact = readTokenRedactor(sealed) ?? ((text: string) => text);
     // サンドボックスで包むときは、srt が組んだ 1 行をシェルで起動する（sandbox.ts）
     const child = spawn(
       wrapped === null ? invocation.file : wrapped.command,
@@ -458,7 +461,7 @@ function execute(
             OKLOOM_COMPLEXITY_COMMAND: _complexity,
             OKLOOM_MUTATION_COMMAND: _mutation,
             ...rest
-          } = withoutCloudCredentials(options.env ?? process.env, { forClaude: true });
+          } = sealed;
           return rest;
         })(),
         stdio: ["pipe", "pipe", "pipe"],
@@ -474,7 +477,8 @@ function execute(
     let timedOut = false;
     let spawnError: Error | undefined;
     let jobWarning: string | null = null;
-    const takeLine = (line: string): void => {
+    const takeLine = (raw: string): void => {
+      const line = redact(raw);
       if (isResultLine(line)) resultLine = line;
       else trace?.addLine(line);
     };
@@ -519,8 +523,8 @@ function execute(
           exitCode,
           signal,
           resultLine,
-          stdoutTail,
-          stderr,
+          stdoutTail: redact(stdoutTail),
+          stderr: redact(stderr),
           timedOut,
           spawnError,
           jobWarning,

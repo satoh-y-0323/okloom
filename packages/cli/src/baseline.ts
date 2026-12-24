@@ -864,7 +864,8 @@ function spawnShell(command: string, cwd: string, env: NodeJS.ProcessEnv): Spawn
   const child = spawn(command, {
     cwd,
     // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）
-    env: withoutCloudCredentials(env),
+    // 依存を取らないので、読み取り専用のトークンも渡さない（出力は記録としてコミットされる。#418）
+    env: withoutCloudCredentials(env, { readTokens: false }),
     shell: true,
     stdio: ["ignore", "pipe", "pipe"],
     detached: process.platform !== "win32",

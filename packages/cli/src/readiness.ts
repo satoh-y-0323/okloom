@@ -748,8 +748,6 @@ export async function runProject(
 
 /** 作業役に書き換えさせないほうがよいファイル（プロジェクトの直下にあれば保護の案に入れる） */
 const PROTECTED_FILES: readonly RegExp[] = [
-  // 依存の定義と lock
-  /^(package\.json|package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|yarn\.lock|bun\.lockb?|pyproject\.toml|uv\.lock|poetry\.lock|pdm\.lock|Pipfile(\.lock)?|requirements[\w.-]*\.txt|setup\.py|setup\.cfg|pubspec\.yaml|pubspec\.lock)$/,
   // 実行環境の版
   /^(\.nvmrc|\.node-version|\.python-version|\.tool-versions)$/,
   // チェックと E2E の道具の設定

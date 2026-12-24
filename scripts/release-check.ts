@@ -151,12 +151,12 @@ export function checkTarball(files: readonly string[], expected: TarballExpectat
   return problems;
 }
 
-/** dist に入るべきファイル。tsconfig.build.json と同じく、テストと src/testing を除く */
+/** dist に入るべきファイル。tsconfig.build.json と同じく、テストと src/testing を除き、JSON のデータを含む */
 export async function expectedDistFiles(srcDir: string): Promise<string[]> {
   const entries = await readdir(srcDir, { recursive: true, withFileTypes: true });
   const files: string[] = [];
   for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith(".ts") || entry.name.endsWith(".test.ts")) {
+    if (!entry.isFile() || !/\.(ts|json)$/.test(entry.name) || entry.name.endsWith(".test.ts")) {
       continue;
     }
     const path = relative(srcDir, join(entry.parentPath, entry.name)).split(sep).join("/");

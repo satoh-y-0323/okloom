@@ -21,6 +21,7 @@ import {
   writeBaselineFile,
 } from "./baseline.ts";
 import type { Output } from "./cli.ts";
+import { withheldTokensNote } from "./cloud-env.ts";
 import { formatInitFiles } from "./init-format.ts";
 import {
   createTempWorktree,
@@ -306,7 +307,8 @@ export async function baselineInitCommand(
         const outcome = outcomeOf(attempt);
         say(` ${verdictLabel(outcome)}\n`);
         if (outcome !== "pass") {
-          setupFailed = `setup の ${command} が通らない（${verdictLabel(outcome)}）:\n${attempt.outputTail.slice(-2000)}`;
+          const withheld = withheldTokensNote(options.env ?? process.env);
+          setupFailed = `setup の ${command} が通らない（${verdictLabel(outcome)}）:\n${attempt.outputTail.slice(-2000)}${withheld === null ? "" : `\n${withheld}`}`;
           break;
         }
       }
