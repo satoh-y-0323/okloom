@@ -9,6 +9,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { CliRun } from "./testing/cli-run.ts";
 import {
+  CHECK,
+  describeMerge,
   evaluator,
   type Fixture,
   fixture,
@@ -148,12 +150,69 @@ git("config", "core.fsmonitor", common.replaceAll("\\\\", "/") + "/tool.sh");`),
   assertHandedOver(
     f,
     result,
-    /git の設定が、作業役を起動する前から変わっていました（core\.fsmonitor）/,
+    /clone の git の設定が、作業役を起動する前から変わっていました（core\.fsmonitor）/,
   );
   assert.equal(existsSync(mark), false, result.detail);
   // 設定を直すまでは origin にも触れないので、残った印の外し方を示す
   assert.match(result.stderr, /印を外せませんでした。.*okloom clean --claim 1 で/, result.detail);
 });
+
+test("作業役の後に clone の hook が増えていれば、名前と再開のしかたを示して人に回す", () => {
+  const f = fixture("clone-hooks");
+  const result = run(f, [
+    worker("ok", [
+      script(`fs.mkdirSync(common + "/hooks", { recursive: true });
+fs.writeFileSync(common + "/hooks/post-commit", "#!/bin/sh\\n", { mode: 0o755 });`),
+    ]),
+    evaluator,
+  ]);
+  assertHandedOver(f, result, /（hooks\/post-commit）.*自分で変えたもの.*動かし直すと/);
+  const comments = f.state().issues[0]?.comments ?? [];
+  assert.match(comments.join("\n"), /okloom:needs-human` ラベルを外すと/, result.detail);
+});
+
+for (const [name, label, code, reason] of [
+  [
+    "config",
+    "clone の git の設定",
+    `git("config", "core.fsmonitor", "x");`,
+    /git の設定が.*（core\.fsmonitor）/,
+  ],
+  [
+    "object",
+    "判定するオブジェクトの中身",
+    `const id = git("rev-parse", "HEAD:./src/value.txt");
+const file = common + "/objects/" + id.slice(0, 2) + "/" + id.slice(2);
+fs.rmSync(file, { force: true });
+fs.writeFileSync(file, require("node:zlib").deflateSync("blob 3\\0no\\n"));`,
+    /オブジェクトの中身が ID と合いません/,
+  ],
+] as const) {
+  test(`PR を作った後に${label}が変われば、マージせずに PR を人に回す`, () => {
+    // ベースの変更（src/other.txt）を取り込んだ後の check の間に、同じ clone のほかの処理が変えたことにする
+    const [bin = "", ...args] = script(code);
+    const f = fixture(`merge-${name}`, {
+      "app/check.mjs": `${CHECK}
+if (existsSync("src/other.txt")) {
+  const done = spawnSync(${JSON.stringify(bin)}, ${JSON.stringify(args)}, { stdio: "inherit" });
+  if (done.status !== 0) process.exit(1);
+}
+`,
+    });
+    f.sideCommit({ "app/src/other.txt": "other\n" });
+    f.gh([issueOf(1)]);
+    const result = runSync(f, "app", [worker("ok", [f.pushSide()]), evaluator]);
+    const merge = runOf(f, 1).merge;
+    assert.ok(merge, result.detail);
+    const detail = describeMerge(f, merge, [result]);
+    assert.equal(merge.status, "needs_review", detail);
+    assert.match(merge.rounds.at(-1)?.error ?? "", reason, detail);
+    const [pr] = f.state().pullRequests ?? [];
+    assert.ok(pr?.labels?.includes("okloom:needs-review"), detail);
+    assert.equal(pr?.state ?? "OPEN", "OPEN", detail);
+    assert.doesNotMatch(result.stderr, /^\s+at /m, detail);
+  });
+}
 
 test("作業役のコミットが、Okloom のブランチのほかの参照に入っていれば、人に回す", () => {
   const f = fixture("other-ref");

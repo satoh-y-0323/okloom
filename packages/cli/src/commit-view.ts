@@ -212,8 +212,17 @@ function numstatOf(
   };
 }
 
+/** worktree の中での名前（HEAD など）を、コミットの ID にする。差分の git は共通ディレクトリで動き、HEAD が別のものを指す */
+function commitIds(worktree: string, base: string, head: string): [string, string] {
+  assertWorktreeUnchanged(worktree);
+  const [from, to] = readObjects([`${base}^{commit}`, `${head}^{commit}`], { cwd: worktree });
+  if (!from || !to) throw new GitObjectError(`コミットを読めません: ${from ? head : base}`);
+  return [from.oid, to.oid];
+}
+
 /** `git diff --numstat -z --no-renames` と同じ形の、判定に使う行の数 */
-export function judgedNumstat(worktree: string, base: string, head: string): string {
+export function judgedNumstat(worktree: string, from: string, to: string): string {
+  const [base, head] = commitIds(worktree, from, to);
   return withBaseAttributes(worktree, base, (git) =>
     numstatOf(git, worktree, base, head)
       .lines.map((line) => `${line}\0`)
@@ -224,9 +233,10 @@ export function judgedNumstat(worktree: string, base: string, head: string): str
 /** 評価役に見せる差分と、その要約（`--stat`） */
 export function judgedPatch(
   worktree: string,
-  base: string,
-  head: string,
+  from: string,
+  to: string,
 ): { readonly patch: string; readonly stat: string } {
+  const [base, head] = commitIds(worktree, from, to);
   return withBaseAttributes(worktree, base, (git) => {
     const { textual } = numstatOf(git, worktree, base, head);
     const both = (flags: readonly string[]): string => {

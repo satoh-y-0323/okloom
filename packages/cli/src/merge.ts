@@ -34,7 +34,7 @@ import {
 } from "./ci-expectation.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
-import { judgedNumstat } from "./commit-view.ts";
+import { judgedNumstat, verifyCommits } from "./commit-view.ts";
 import { ConfigError, type Mode, readConfigAtRef, type SandboxSettings } from "./config.ts";
 import {
   type Forge,
@@ -51,6 +51,7 @@ import {
   type RecordedBaseline,
   runGate,
 } from "./gate.ts";
+import { GitObjectError } from "./git.ts";
 import { incidentApprovalInput } from "./incident.ts";
 import type {
   GateSummary,
@@ -72,7 +73,7 @@ import { type SandboxSession, sandboxOutsideItems, sandboxUnverifiedItems } from
 import { CacheUnusableError } from "./sandbox-cache.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
 import { checkVulnerabilityUpdateAt, type VulnerabilityRecord } from "./vulnerability.ts";
-import { checkedCwd, runGit } from "./worktree-guard.ts";
+import { checkedCwd, runGit, WorktreeChangedError } from "./worktree-guard.ts";
 import { assertNoLinkedDirs, WorktreeLinksError } from "./worktree-links.ts";
 
 const REMOTE = "origin";
@@ -778,6 +779,8 @@ async function mergeRounds(
       }
 
       // 3. 承認判定をやり直す（いまの Issue のラベル、取り込んだ後の差分、最新のベースの設定）
+      // 前の検証の後に、同じ clone で動くほかの作業役がオブジェクトを変えていないことも確かめる（#438）
+      verifyCommits(worktree, base, commit);
       const config = readConfigAtRef({ repoDir: checkedCwd(worktree), ref: base, projectDir });
       const labels = forge.issueLabels(options.issueNumber);
       approval = judgeApproval({
@@ -924,6 +927,8 @@ async function mergeRounds(
         !(
           error instanceof MergeError ||
           error instanceof WorktreeLinksError ||
+          error instanceof WorktreeChangedError ||
+          error instanceof GitObjectError ||
           error instanceof ForgeError ||
           error instanceof ConfigError ||
           error instanceof CacheUnusableError
@@ -995,6 +1000,8 @@ async function checkAfterMerge(
       !(
         error instanceof MergeError ||
         error instanceof WorktreeLinksError ||
+        error instanceof WorktreeChangedError ||
+        error instanceof GitObjectError ||
         error instanceof CacheUnusableError
       )
     ) {

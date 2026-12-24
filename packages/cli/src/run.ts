@@ -65,7 +65,7 @@ import { cleanRun } from "./clean.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
 import { readTokensNotice, readTokensOf, withheldTokensNote } from "./cloud-env.ts";
-import { judgedNumstat } from "./commit-view.ts";
+import { judgedNumstat, verifyCommits } from "./commit-view.ts";
 import {
   type BaselineChange,
   CONFIG_FILE,
@@ -3358,6 +3358,8 @@ export function judgePassed(input: {
   const { worktree } = summary;
   const range = `${summary.base.commit}..${input.headCommit}`;
   const commits = git(["log", "--reverse", "--format=%H %s", range], worktree);
+  // 検証の後に、同じ clone で動くほかの作業役がオブジェクトを変えていないことも確かめる（#438）
+  verifyCommits(worktree, summary.base.commit, input.headCommit);
   const changes = parseNumstat(judgedNumstat(worktree, summary.base.commit, input.headCommit));
   const { gate } = input;
   const e2e = {

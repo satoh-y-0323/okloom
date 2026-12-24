@@ -147,6 +147,15 @@ export function spawnGitRaw(
   options: GitOptions = {},
 ): SpawnSyncReturns<Buffer> {
   const { indexFile, env, ...rest } = options;
+  // 受け継いだものは黙って除くが、呼ぶ側が自分で足したものは、捨てると別のリポジトリや index を変えるので断る
+  const added = REPOSITORY_ENV.find(
+    (name) => env?.[name] !== undefined && env[name] !== process.env[name],
+  );
+  if (added !== undefined) {
+    throw new Error(
+      `git に ${added} を環境変数で渡せません。index は indexFile、場所は引数で渡してください`,
+    );
+  }
   const call = gitInvocation(args, env ?? process.env, indexFile);
   return spawnSync(call.file, call.args, {
     windowsHide: true,

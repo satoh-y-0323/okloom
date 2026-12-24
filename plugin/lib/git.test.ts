@@ -139,7 +139,19 @@ test("受け継いだ環境変数が、ほかのリポジトリや index を指�
     GIT_INDEX_FILE: join(other, ".git", "index"),
     GIT_OBJECT_DIRECTORY: join(other, ".git", "objects"),
   };
-  assert.equal(readFileAtCommit("HEAD", "app/a.txt", { cwd, env }), "本物\n");
+  // 呼ぶ側が自分で足したものは、黙って捨てずに断る
+  assert.throws(() => readFileAtCommit("HEAD", "app/a.txt", { cwd, env }), /GIT_DIR を環境変数/);
+  const before = { ...process.env };
+  try {
+    Object.assign(process.env, env);
+    assert.equal(readFileAtCommit("HEAD", "app/a.txt", { cwd }), "本物\n");
+    assert.equal(readFileAtCommit("HEAD", "app/a.txt", { cwd, env: { ...env } }), "本物\n");
+  } finally {
+    for (const name of ["GIT_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"]) {
+      if (before[name] === undefined) delete process.env[name];
+      else process.env[name] = before[name];
+    }
+  }
   const call = gitInvocation(["status"], env);
   assert.equal(call.env.GIT_DIR, undefined);
   assert.equal(call.env.GIT_NO_REPLACE_OBJECTS, "1");

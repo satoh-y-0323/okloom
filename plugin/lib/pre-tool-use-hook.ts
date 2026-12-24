@@ -652,7 +652,7 @@ function repositoryChanges(
     const name = write.names === null ? "（エディター）" : (write.names[0] ?? "");
     push(
       `git ${sub} ${name.replaceAll(ANY, "…")}`,
-      "利用者の git の設定は変えられません。clone の設定は、ほかの実行と利用者の git にも効きます。そのコマンドだけに効かせるなら git -c <名前>=<値> を使い、テストで要るなら、一時的なディレクトリに作ったリポジトリの設定を変えてください（場所は変数でなく、そのままのパスか mktemp で書く）",
+      "利用者の git の設定は変えられません。clone の設定は、ほかの実行と利用者の git にも効きます。そのコマンドだけに効かせるなら git -c <名前>=<値> を使い（名前とメールがなくてコミットできないなら git -c user.name=okloom -c user.email=okloom@localhost commit …）、テストで要るなら、一時的なディレクトリに作ったリポジトリの設定を変えてください（場所は変数でなく、そのままのパスか mktemp で書く）",
     );
   }
   return blocked;

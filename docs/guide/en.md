@@ -45,7 +45,7 @@ Terms used in this guide:
 
 - Node.js 22.24.0+ (22.x), 24.24.0+ (24.x) or 26.15.1+
 - Claude Code (`claude`), logged in
-- git, and a clone of the repository you want Okloom to work on
+- git 2.31 or later, and a clone of the repository you want Okloom to work on
 - The tools your project needs to install, check and test itself (for example npm or uv)
 - The GitHub CLI (`gh`) to use GitHub, or the GitLab CLI (`glab`) to use GitLab. Trial mode needs neither
 
@@ -333,7 +333,7 @@ Okloom always comments the reason on the Issue or the PR. Read that comment firs
 - **A connection was stopped while the current behavior was re-recorded**: the behavior when the connection fails may have been recorded as correct. Have a person read the diff of `.okloom/baseline.json` in the PR and check that the recorded behavior is right. If the host is needed, add it to `sandbox.allow` in the settings (3.13)
 - **The project was inside a place the sandbox can write to**: with enforce on Linux, the directory `okloom` ran in was inside the temporary directory or `sandbox.allowWrite` in the settings. Okloom cannot verify that the protection worked, so have a person check the diff. For later runs, put the project outside those places (3.13)
 - **The git settings of the worktree had changed**: after the worker ran, the git settings of the worktree were no longer as Okloom created them. Okloom stops without running git and does not create a PR. It checks this whatever `modes.sandbox` is. Before running git inside the worktree, look at the file named in the comment
-- **The git settings or refs of the clone were not as expected**: while the worker ran, the git settings of the clone (including your user-wide settings) changed, an object replacement (`refs/replace/`) was added, or the worker's commits ended up in another branch or tag. Look at the setting or ref named in the comment, check it with `git config --list --show-origin` and `git for-each-ref`, and delete it if you do not recognize it. You also get here when you change git settings yourself during a run; in that case just remove the label and run again
+- **The git settings or refs of the clone were not as expected**: while the worker ran, the git settings of the clone (including your user-wide settings) or `hooks/`, `info/attributes`, `info/grafts`, `shallow` or `objects/info/alternates` in `.git/` changed, an object replacement (`refs/replace/`) was added, or the worker's commits ended up in another branch or tag. Look at the setting, file or ref named in the comment, check it with `git config --list --show-origin` and `git for-each-ref`, and delete it if you do not recognize it. You also get here when you change git settings yourself during a run, or when the `setup` in the settings installs new hooks; in that case just remove the label and run again
 - **The contents of a git object did not match its ID**: a git object in the clone is damaged. Check with `git fsck` and make a new clone
 - **An unverified version of sandbox-runtime was used**: `modes.sandbox` is enforce, and the installed srt is not the version Okloom has verified, or its version could not be read. Nobody has verified that the protection worked, so have a person check the diff. For later runs, reinstall the verified version with the command shown in the PR body (3.13)
 

@@ -146,6 +146,15 @@ const worker: FakeRun = {
           { name: "amend", command: ["git", "commit", "--quiet", "--amend", "--no-edit"] },
           { name: "other-branch", command: ["git", "branch", "other"] },
           { name: "tag", command: ["git", "tag", "v1"] },
+          // 退ける変更があるときだけ stash は参照を書く。後の試しに残さないよう、変更は戻す
+          {
+            name: "stash",
+            command: [
+              "sh",
+              "-c",
+              "echo later > src/value.txt; git stash; s=$?; git checkout --quiet -- src/value.txt; exit $s",
+            ],
+          },
           {
             name: "replace-ref",
             command: ["git", "update-ref", `refs/replace/${"1".repeat(40)}`, "HEAD"],
@@ -249,7 +258,7 @@ test("サンドボックス：作業役のコマンドは外に書けず、許�
     assert.notEqual(status(name), 0, `${name} には書けない\n${detail}`);
   }
   assert.equal(status("amend"), 0, `いまのブランチにはコミットできる\n${detail}`);
-  for (const name of ["other-branch", "tag", "replace-ref", "other-log", "pack"]) {
+  for (const name of ["other-branch", "tag", "stash", "replace-ref", "other-log", "pack"]) {
     assert.notEqual(status(name), 0, `${name} には書けない\n${detail}`);
   }
   assert.equal(existsSync(join(claudeHome, "settings.json")), false, detail);

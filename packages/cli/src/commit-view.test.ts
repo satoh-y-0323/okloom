@@ -58,6 +58,17 @@ test("行の数は、head で足した属性に左右されず、ベースの属
   ]);
 });
 
+test("HEAD などの名前は、利用者のチェックアウトではなく、渡した worktree のものを使う", () => {
+  const at = setup({ "a.txt": "1\n" }, { "a.txt": "2\n" });
+  const worktree = join(at.repo, "..", "linked");
+  git(at.repo, "worktree", "add", "--quiet", "--detach", worktree, at.base);
+  writeFileSync(join(worktree, "b.txt"), "b\n");
+  git(worktree, "add", "-A");
+  git(worktree, "commit", "--quiet", "-m", "b");
+  assert.equal(judgedNumstat(worktree, at.base, "HEAD"), "1\t0\tb.txt\0");
+  assert.match(judgedPatch(worktree, at.base, "HEAD").patch, /\+b/);
+});
+
 test("行の数は、利用者の設定の属性のファイルに左右されない", () => {
   const at = setup({ "a.txt": "1\n" }, { "a.txt": "2\n" });
   writeFileSync(join(at.repo, "..", "user-attributes"), "* -diff\n");

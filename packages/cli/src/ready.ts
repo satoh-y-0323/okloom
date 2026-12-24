@@ -29,6 +29,7 @@ import {
   parseConfig,
 } from "./config.ts";
 import { type EvalSet, evalSetProblems, evalSetSummary, readEvalSet } from "./eval-set.ts";
+import { installedGitProblem } from "./git-version.ts";
 import { allPlatformCommands } from "./mobile-platforms.ts";
 import { projectHooksNotice, skippedHooks } from "./project-hooks.ts";
 import { CORE_VERIFY_SKILL, legacyGenericHeadings, VERIFY_SKILL_FILE } from "./project-layer.ts";
@@ -498,14 +499,14 @@ export function readyCommand(args: readonly string[], output: Output): number {
   if (values.json === true) {
     const sandbox = { srt: { installed, required: SRT_VERSION } };
     output.stdout(
-      `${JSON.stringify({ ...judged.result, sandbox, skippedGitHooks: skippedHooks(root) }, null, 2)}\n`,
+      `${JSON.stringify({ ...judged.result, sandbox, gitProblem: installedGitProblem(), skippedGitHooks: skippedHooks(root) }, null, 2)}\n`,
     );
   } else {
     const used = judged.result.projects.some((project) => {
       const config = readProjectConfig(join(root, project.path));
       return config?.ok === true && config.config.modes.sandbox !== "off";
     });
-    const hooks = projectHooksNotice(root);
+    const hooks = installedGitProblem() ?? projectHooksNotice(root);
     output.stdout(
       `${formatReady(judged.result)}${hooks === null ? "" : `\nメモ: ${hooks}\n`}\n${srtGuide({ installed, platform: process.platform, brief: !used })}`,
     );

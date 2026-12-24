@@ -117,8 +117,8 @@ type GuardedConfig = {
   readonly commonDir: string;
   /** 設定を読むファイルと、その中身のハッシュ（なければ null） */
   files: ReadonlyMap<string, string | null>;
-  /** 有効な設定。キーから値の並び */
-  readonly settings: ReadonlyMap<string, readonly string[]>;
+  /** 有効な設定。キーから値の並び。共通ディレクトリの中の COMMON_FILES と hook は、名前から中身のハッシュ */
+  readonly settings: Map<string, readonly string[]>;
 };
 
 const guardedConfigs = new Map<string, GuardedConfig>();
@@ -130,6 +130,55 @@ const guardedConfigs = new Map<string, GuardedConfig>();
 const UNRELATED_SETTINGS =
   /^(?:branch\.|remote\..*\.gh-resolved$|lfs\..*\.(?:access|locksverify)$)/i;
 
+/** git の共通ディレクトリの中の、設定のほかに git の動きと履歴の見え方を決めるファイル */
+const COMMON_FILES = [
+  "info/attributes",
+  "info/grafts",
+  "objects/info/alternates",
+  "objects/info/http-alternates",
+] as const;
+/** 履歴の切れ目（浅い clone）。行が増えたときだけ、変わったと見なす（利用者が履歴を取り足せば減る） */
+const SHALLOW = "shallow";
+
+/** hook の置き場所の中のファイル（git が置く見本を除く） */
+function hookFiles(commonDir: string): string[] {
+  const found: string[] = [];
+  const walk = (dir: string): void => {
+    for (const name of namesIn(join(commonDir, dir))) {
+      const path = `${dir}/${name}`;
+      if (name.endsWith(".sample")) continue;
+      if (kindOf(join(commonDir, path)) === "directory") walk(path);
+      else found.push(path);
+    }
+  };
+  walk("hooks");
+  return found.sort();
+}
+
+function namesIn(dir: string): string[] {
+  try {
+    return readdirSync(dir);
+  } catch {
+    return [];
+  }
+}
+
+/** hook の名前・中身・実行できるか */
+const hookState = (commonDir: string): [string, string][] =>
+  hookFiles(commonDir).map((name) => {
+    const path = join(commonDir, name);
+    const mode = statSync(path, { throwIfNoEntry: false })?.mode ?? 0;
+    return [name, `${kindOf(path)} ${(mode & 0o111) !== 0} ${digestOf(path)}`];
+  });
+
+function shallowLines(commonDir: string): string[] {
+  try {
+    return readFileSync(join(commonDir, SHALLOW), "utf8").split("\n").filter(Boolean).sort();
+  } catch {
+    return [];
+  }
+}
+
 function digestOf(path: string): string | null {
   try {
     return createHash("sha256").update(readFileSync(path)).digest("hex");
@@ -138,30 +187,63 @@ function digestOf(path: string): string | null {
   }
 }
 
-function readSettings(commonDir: string): GuardedConfig {
+/** `git config --list --show-origin -z` の出力を、書いてあるファイル・キー・値の並びにする */
+function listSettings(
+  commonDir: string,
+  from: readonly string[] = [],
+): { readonly file: string; readonly key: string; readonly value: string }[] {
   const listed = execGit(
-    ["--git-dir", commonDir, "config", "--list", "--includes", "--show-origin", "-z"],
+    ["--git-dir", commonDir, "config", ...from, "--list", "--includes", "--show-origin", "-z"],
     { cwd: commonDir, stdio: ["ignore", "pipe", "pipe"] },
   ).split("\0");
-  const files = new Set([
-    join(commonDir, "config"),
-    join(commonDir, "info", "attributes"),
-    process.env.GIT_CONFIG_GLOBAL || join(homedir(), ".gitconfig"),
-    join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "git", "config"),
-  ]);
-  const settings = new Map<string, string[]>();
+  const found: { file: string; key: string; value: string }[] = [];
   for (let i = 0; i + 1 < listed.length; i += 2) {
     const origin = listed[i] as string;
     // 環境変数と引数の設定は、実行の間に変わらない
     if (!origin.startsWith("file:")) continue;
-    files.add(resolve(commonDir, origin.slice("file:".length)));
     const item = listed[i + 1] as string;
     const at = item.indexOf("\n");
-    const key = at === -1 ? item : item.slice(0, at);
-    if (UNRELATED_SETTINGS.test(key)) continue;
-    settings.set(key, [...(settings.get(key) ?? []), at === -1 ? "" : item.slice(at + 1)]);
+    found.push({
+      file: resolve(commonDir, origin.slice("file:".length)),
+      key: at === -1 ? item : item.slice(0, at),
+      value: at === -1 ? "" : item.slice(at + 1),
+    });
   }
-  settings.set("info/attributes", [digestOf(join(commonDir, "info", "attributes")) ?? ""]);
+  return found;
+}
+
+function readSettings(commonDir: string): GuardedConfig {
+  const files = new Set([
+    join(commonDir, "config"),
+    ...COMMON_FILES.map((name) => join(commonDir, name)),
+    join(commonDir, SHALLOW),
+    process.env.GIT_CONFIG_GLOBAL || join(homedir(), ".gitconfig"),
+    join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "git", "config"),
+  ]);
+  const settings = new Map<string, string[]>();
+  const read = new Set<string>();
+  const queue = listSettings(commonDir);
+  for (const { file } of queue) read.add(file);
+  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+    const { file, key, value } = next;
+    files.add(file);
+    if (!UNRELATED_SETTINGS.test(key)) settings.set(key, [...(settings.get(key) ?? []), value]);
+    // 場所やブランチの条件付きで読むファイル（includeIf）は、worktree の中でだけ効くことがあるので、条件に関係なく見る
+    if (!/^includeif\..*\.path$/i.test(key)) continue;
+    const target = value.startsWith("~/")
+      ? join(homedir(), value.slice(2))
+      : resolve(dirname(file), value);
+    if (read.has(target)) continue;
+    read.add(target);
+    files.add(target);
+    if (kindOf(target) === null) continue;
+    const more = listSettings(commonDir, ["--file", target]);
+    for (const { file: other } of more) read.add(other);
+    queue.push(...more);
+  }
+  for (const name of COMMON_FILES) settings.set(name, [digestOf(join(commonDir, name)) ?? ""]);
+  settings.set(SHALLOW, shallowLines(commonDir));
+  for (const [name, state] of hookState(commonDir)) settings.set(name, [state]);
   return { commonDir, files: new Map([...files].map((f) => [f, digestOf(f)])), settings };
 }
 
@@ -171,17 +253,26 @@ const shownSetting = (key: string): string =>
 
 /** 控えたときから変わった設定の名前。値は認証情報を含みうるので出さない */
 function changedSettings(entry: GuardedConfig): string[] {
-  if ([...entry.files].every(([file, digest]) => digestOf(file) === digest)) return [];
+  const { commonDir, settings } = entry;
+  const hooks = [...settings].filter(([key]) => key.startsWith("hooks/"));
+  if (
+    [...entry.files].every(([file, digest]) => digestOf(file) === digest) &&
+    JSON.stringify(hooks) === JSON.stringify(hookState(commonDir).map(([k, v]) => [k, [v]]))
+  ) {
+    return [];
+  }
   let now: GuardedConfig;
   try {
     now = readSettings(entry.commonDir);
   } catch {
     return ["読めない設定"];
   }
-  const keys = new Set([...entry.settings.keys(), ...now.settings.keys()]);
-  const changed = [...keys].filter(
-    (key) => JSON.stringify(entry.settings.get(key)) !== JSON.stringify(now.settings.get(key)),
-  );
+  const keys = new Set([...settings.keys(), ...now.settings.keys()]);
+  const changed = [...keys].filter((key) => {
+    const [was, is] = [settings.get(key), now.settings.get(key)];
+    if (key === SHALLOW) return is?.some((line) => was?.includes(line) !== true) === true;
+    return JSON.stringify(was) !== JSON.stringify(is);
+  });
   // 効かない所だけが変わったなら、次からはいまの中身と比べる
   if (changed.length === 0) entry.files = now.files;
   return changed;
@@ -210,7 +301,7 @@ function assertConfigUnchanged(cwd: string): GuardedConfig | null {
   const changed = changedSettings(entry);
   if (changed.length > 0) {
     throw new WorktreeChangedError(
-      `git の設定が、作業役を起動する前から変わっていました（${[...new Set(changed.map(shownSetting))].slice(0, 5).join("、")}）。git を動かさずに止めました。\`git config --list --show-origin\` で確かめ、心当たりのない設定なら消してください`,
+      `利用者の clone の git の設定が、作業役を起動する前から変わっていました（${[...new Set(changed.map(shownSetting))].slice(0, 5).join("、")}）。git を動かさずに止めました。設定は \`git config --list --show-origin\` で、\`hooks/\` などのファイルは git の共通ディレクトリ（ふつうは \`.git/\`）で確かめ、心当たりがなければ元に戻してください。自分で変えたもの（hook を入れる道具を動かしたときも）なら、そのままで構いません。動かし直すと、いまの中身から始めます`,
     );
   }
   return entry;
@@ -218,18 +309,28 @@ function assertConfigUnchanged(cwd: string): GuardedConfig | null {
 
 // ---- 設定がリポジトリの中のプログラムを指すとき ----
 
-/** コマンドの文が、dirs のどれかの中のファイルを名指ししているか */
+/**
+ * コマンドの文が、dirs のどれかの中のファイルを名指ししているか。パスの形でない先頭の語（プログラムの名前）は PATH から
+ * 探されるので、同じ名前のファイルがあっても数えない。Git LFS は、続く語をファイルとして動かさない
+ */
 function namesFileIn(command: string, dirs: readonly string[]): boolean {
-  return command
+  const words = command
     .replace(/^!/, "")
     .split(/[\s"']+/)
-    .some((word) => {
-      if (word === "" || word.startsWith("-")) return false;
-      return dirs.some((dir) => {
-        const path = resolve(dir, word);
-        return isWithin(dir, path) && statSync(path, { throwIfNoEntry: false })?.isFile() === true;
-      });
+    .filter((word) => word !== "");
+  if (
+    /^(?:git-lfs|git lfs)$/.test(
+      words[0] === "git" ? words.slice(0, 2).join(" ") : (words[0] ?? ""),
+    )
+  )
+    return false;
+  return words.some((word, i) => {
+    if (word.startsWith("-") || (i === 0 && !/[\\/]/.test(word))) return false;
+    return dirs.some((dir) => {
+      const path = resolve(dir, word);
+      return isWithin(dir, path) && statSync(path, { throwIfNoEntry: false })?.isFile() === true;
     });
+  });
 }
 
 const NETWORK_COMMANDS = new Set(["fetch", "push", "ls-remote", "clone", "pull"]);
@@ -254,6 +355,12 @@ function withoutRepositoryPrograms(
   for (const [key, values] of entry.settings) {
     const filter = /^(filter\..+)\.(?:clean|smudge|process)$/i.exec(key)?.[1];
     const merge = /^merge\..+\.driver$/i.test(key);
+    const hook = /^(hook\..+)\.command$/i.exec(key)?.[1];
+    if (hook !== undefined) {
+      // 設定に書いた hook（core.hooksPath では止まらない）
+      args.add(`${hook}.enabled=false`);
+      continue;
+    }
     const gpg = /^gpg\.(?:.*\.)?program$/i.test(key);
     const connection =
       command !== undefined && NETWORK_COMMANDS.has(command) && CONNECTION_PROGRAMS.test(key);
@@ -419,7 +526,14 @@ export function runGit(
 ): SpawnSyncReturns<string> {
   const checked = guardedArgs(args, options.cwd);
   const lfs = pushLfsObjects(args, options);
-  return lfs ?? spawnGit(checked, options);
+  if (lfs !== null) return lfs;
+  const result = spawnGit(checked, options);
+  // 自分の fetch で履歴の切れ目が変わるのは、想定のとおり
+  if (args[subcommandIndex(args)] === "fetch") {
+    const entry = configOf(options.cwd);
+    entry?.settings.set(SHALLOW, shallowLines(entry.commonDir));
+  }
+  return result;
 }
 
 /** runGit と同じ。出力をバイト列で返す */
@@ -445,7 +559,8 @@ export function mustRunGit(
 
 /**
  * Git LFS は、大きなファイルの本体を pre-push の hook で送る。ランナーの git は hook を動かさないので、LFS を使うコミットの
- * push の前に、利用者のチェックアウトで同じ処理（git lfs pre-push）を直接呼ぶ。送れなければその結果、送れたか要らなければ null
+ * push の前に、同じ処理（git lfs pre-push）を直接呼ぶ。送り先の設定（.lfsconfig）を作業役の変更から読まないよう、利用者の
+ * チェックアウト（なければ git の共通ディレクトリ）で動かす。送れなければその結果、送れたか要らなければ null
  */
 function pushLfsObjects(
   args: readonly string[],
@@ -472,7 +587,8 @@ function pushLfsObjects(
   const configured = go(["config", "--get-regexp", "^filter\\.lfs\\.(clean|process)$"]);
   if (used.status !== 0 || configured.status !== 0) return null;
   const common = worktreeOf(options.cwd)?.commonDir;
-  const top = common !== undefined && basename(common) === ".git" ? dirname(common) : options.cwd;
+  const top =
+    common === undefined ? options.cwd : basename(common) === ".git" ? dirname(common) : common;
   const url = go(["remote", "get-url", "--push", remote]);
   const sent = spawnGit(
     guardedArgs(["lfs", "pre-push", remote, url.status === 0 ? url.stdout.trim() : remote], top),
@@ -542,7 +658,7 @@ export function assertRefsExpected(before: RefsBefore, worktree: string, base: s
   const { commonDir } = before;
   const stop = (what: string): never => {
     throw new WorktreeChangedError(
-      `利用者の clone の git の参照が、想定と違います（${what}）。心当たりがなければ消すか、元の場所に戻してください`,
+      `利用者の clone の git の参照が、想定と違います（${what}）。心当たりがなければ消すか、元の場所に戻してください。自分で変えたものなら、そのままで構いません`,
     );
   };
   const link = linkedRef(commonDir);

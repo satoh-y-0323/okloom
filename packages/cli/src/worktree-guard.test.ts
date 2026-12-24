@@ -213,6 +213,137 @@ test("リポジトリの中のプログラムを指す設定は、ランナー�
   assert.equal(git(worktree, "show", ":app/a.txt"), "b");
 });
 
+test("取り出し・マージ・差分でも、worktree の中のプログラムを動かさない。外のプログラムは使う（#438）", () => {
+  for (const place of ["worktree", "外"] as const) {
+    const { repo, worktree } = setup();
+    const inside = place === "worktree";
+    const dirOf = inside ? worktree : join(repo, "..", "tools");
+    mkdirSync(dirOf, { recursive: true });
+    const mark = join(repo, "..", "ran.txt").replaceAll("\\", "/");
+    const tool = join(dirOf, "tool.sh");
+    // filter は標準入力をそのまま返し、マージの道具は %A をそのまま採る
+    const text = `#!/bin/sh\necho "$1" >> '${mark}'\n[ "$1" = filter ] && cat\nexit 0\n`;
+    const command = (kind: string) =>
+      `sh ${inside ? "./tool.sh" : tool.replaceAll("\\", "/")} ${kind}`;
+    writeFileSync(join(worktree, ".gitattributes"), "*.txt -text filter=x merge=x diff=x\n");
+    if (inside) writeFileSync(tool, text, { mode: 0o755 });
+    git(worktree, "add", "-A");
+    git(worktree, "commit", "--quiet", "-m", "道具");
+    if (!inside) writeFileSync(tool, text, { mode: 0o755 });
+    for (const [key, value] of [
+      ["filter.x.clean", command("filter")],
+      ["filter.x.smudge", command("filter")],
+      ["merge.x.driver", command("merge")],
+      ["diff.x.textconv", command("textconv")],
+      ["diff.x.command", command("command")],
+      ["diff.external", command("external")],
+    ] as const) {
+      git(repo, "config", key, value);
+    }
+    guardWorktree(worktree);
+    const must = (...args: string[]) => {
+      const result = runGit(["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], {
+        cwd: worktree,
+      });
+      assert.equal(result.status, 0, `${place}: git ${args.join(" ")}: ${result.stderr}`);
+      return result.stdout;
+    };
+    const start = must("rev-parse", "HEAD").trim();
+    const file = join(worktree, "app", "a.txt");
+    writeFileSync(file, "ours\n");
+    must("commit", "--quiet", "-am", "ours");
+    must("checkout", "--quiet", "--detach", start);
+    writeFileSync(file, "theirs\n");
+    must("commit", "--quiet", "-am", "theirs");
+    const theirs = must("rev-parse", "HEAD").trim();
+    must("checkout", "--quiet", "work");
+    assert.equal(readFileSync(file, "utf8"), "ours\n", place);
+    must("status", "--porcelain");
+    assert.match(must("diff", start, "HEAD"), /\+ours/, place);
+    assert.match(must("log", "-p", "-1"), /\+ours/, place);
+    assert.match(must("show", "HEAD"), /\+ours/, place);
+    const merged = runGit(
+      ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "merge", "--no-edit", theirs],
+      { cwd: worktree },
+    );
+    // 中の道具は使わず、衝突として扱う（人に回る）
+    assert.equal(merged.status === 0, !inside, `${place}: ${merged.stdout}${merged.stderr}`);
+    const ran = existsSync(mark) ? readFileSync(mark, "utf8").trim().split("\n") : [];
+    assert.deepEqual([...new Set(ran)].sort(), inside ? [] : ["filter", "merge"], place);
+  }
+});
+
+test("設定に書いた hook と、条件付きで読む設定ファイルの中のプログラムも、同じに扱う（#438）", () => {
+  const { repo, worktree } = setup();
+  const extra = join(repo, "..", "extra.config");
+  writeFileSync(join(worktree, "tool.sh"), "#!/bin/sh\ncat\n", { mode: 0o755 });
+  writeFileSync(extra, '[filter "y"]\n\tclean = ./tool.sh\n');
+  git(repo, "config", "includeIf.onbranch:work.path", extra.replaceAll("\\", "/"));
+  git(repo, "config", "hook.lint.command", "node lint.js");
+  // Git LFS の引数と同じ名前のファイルがあっても、LFS は使えるまま
+  git(repo, "config", "filter.lfs.clean", "git-lfs clean -- %f");
+  writeFileSync(join(worktree, "clean"), "x\n");
+  // プログラムの名前と同じ名前のファイルがあっても、git は PATH から探す
+  git(repo, "config", "filter.z.clean", "cat");
+  writeFileSync(join(worktree, "cat"), "x\n");
+  guardWorktree(worktree);
+  const args = guardedArgs(["status"], worktree);
+  assert.ok(args.includes("filter.y.clean="), args.join(" "));
+  assert.ok(args.includes("hook.lint.enabled=false"), args.join(" "));
+  assert.equal(
+    args.some((arg) => /^filter\.(?:lfs|z)\./.test(arg)),
+    false,
+    args.join(" "),
+  );
+  writeFileSync(extra, '[filter "y"]\n\tclean = cat\n');
+  assert.throws(() => runGit(["status"], { cwd: worktree }), /（filter\.y\.clean）/);
+});
+
+test("clone の hook と、履歴とオブジェクトの読み方を決めるファイルが変われば例外にし、元に戻れば続ける（#438）", () => {
+  for (const name of [
+    "hooks/pre-push",
+    "hooks/lib/common.sh",
+    "info/attributes",
+    "info/grafts",
+    "shallow",
+    "objects/info/alternates",
+  ]) {
+    const { repo, common, worktree } = setup();
+    guardWorktree(worktree);
+    const path = join(common, name);
+    mkdirSync(join(path, ".."), { recursive: true });
+    const text = name === "shallow" ? `${git(repo, "rev-parse", "HEAD")}\n` : "# x\n";
+    writeFileSync(path, text);
+    assert.throws(
+      () => runGit(["status"], { cwd: worktree }),
+      (error: Error) =>
+        error instanceof WorktreeChangedError && error.message.includes(`（${name}）`),
+      name,
+    );
+    rmSync(path);
+    assertWorktreeUnchanged(worktree);
+  }
+});
+
+test("浅い clone で、fetch と履歴の取り足しでは止めない（#438）", () => {
+  const { repo } = setup();
+  for (const name of ["2", "3"]) git(repo, "commit", "--quiet", "--allow-empty", "-m", name);
+  const clone = join(repo, "..", "shallow");
+  const worktree = join(repo, "..", "shallow-wt");
+  const url = `file://${process.platform === "win32" ? "/" : ""}${repo.replaceAll("\\", "/")}`;
+  git(repo, "clone", "--quiet", "--depth", "1", url, clone);
+  git(clone, "worktree", "add", "--quiet", "-b", "work", worktree);
+  guardWorktree(worktree);
+  git(repo, "commit", "--quiet", "--allow-empty", "-m", "4");
+  // 自分の fetch で切れ目が変わる
+  const fetched = runGit(["fetch", "--quiet", "--depth", "1", "origin"], { cwd: clone });
+  assert.equal(fetched.status, 0, fetched.stderr);
+  assertWorktreeUnchanged(worktree);
+  git(clone, "fetch", "--quiet", "--unshallow");
+  assert.equal(existsSync(join(clone, ".git", "shallow")), false);
+  assertWorktreeUnchanged(worktree);
+});
+
 test("参照が増えても、利用者の操作で足したものなら止めない。作業役のコミットを含むものは止める（#438）", () => {
   const { repo, common, worktree } = setup();
   git(worktree, "checkout", "--quiet", "-b", "okloom/issue-1");
@@ -267,7 +398,7 @@ test("LFS を使うコミットの push では、hook の代わりに本体を�
   const log = join(bin, "log.txt").replaceAll("\\", "/");
   writeFileSync(
     join(bin, "git-lfs"),
-    `#!/bin/sh\necho "$@" >> '${log}'\ncat >> '${log}'\nexit "${"$"}{FAKE_LFS_EXIT:-0}"\n`,
+    `#!/bin/sh\npwd >> '${log}.cwd'\necho "$@" >> '${log}'\ncat >> '${log}'\nexit "${"$"}{FAKE_LFS_EXIT:-0}"\n`,
     { mode: 0o755 },
   );
   const path = Object.entries(process.env).find(([name]) => name.toUpperCase() === "PATH");
@@ -293,5 +424,12 @@ test("LFS を使うコミットの push では、hook の代わりに本体を�
   assert.match(
     readFileSync(log, "utf8"),
     new RegExp(`^pre-push origin .*remote\\.git\\nrefs/heads/work ${head} refs/heads/work 0+\\n`),
+  );
+  // 送り先の設定（.lfsconfig）を作業役の変更から読まないよう、利用者のチェックアウトで動かす
+  assert.deepEqual(
+    [...new Set(readFileSync(`${log}.cwd`, "utf8").trim().split("\n"))].map((line) =>
+      line.endsWith("/repo"),
+    ),
+    [true],
   );
 });

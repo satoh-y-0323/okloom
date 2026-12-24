@@ -502,12 +502,13 @@ type GitResult = { ok: boolean; out: string; err: string };
 function git(
   args: readonly string[],
   cwd: string,
-  options: { input?: string; env?: NodeJS.ProcessEnv } = {},
+  options: { input?: string; env?: NodeJS.ProcessEnv; indexFile?: string } = {},
 ): GitResult {
   const result = runGit(args, {
     cwd,
     input: options.input,
     env: options.env,
+    ...(options.indexFile === undefined ? {} : { indexFile: options.indexFile }),
     maxBuffer: 256 * 1024 * 1024,
   });
   if (result.error !== undefined) {
@@ -519,7 +520,7 @@ function git(
 function mustGit(
   args: readonly string[],
   cwd: string,
-  options: { input?: string; env?: NodeJS.ProcessEnv } = {},
+  options: { input?: string; env?: NodeJS.ProcessEnv; indexFile?: string } = {},
 ): string {
   const result = git(args, cwd, options);
   if (!result.ok) throw new PruneError(`git ${args.join(" ")} が失敗しました: ${result.err}`);
@@ -568,12 +569,11 @@ export function commitWithChanges(input: {
   readonly identity: boolean;
 }): string {
   const indexFile = join(tmpdir(), `okloom-prune-index-${randomBytes(6).toString("hex")}`);
-  const env = { ...process.env, GIT_INDEX_FILE: indexFile };
   try {
-    mustGit(["read-tree", input.base], input.top, { env });
+    mustGit(["read-tree", input.base], input.top, { indexFile });
     for (const [path, content] of input.changes) {
       if (content === null) {
-        mustGit(["update-index", "--force-remove", "--", path], input.top, { env });
+        mustGit(["update-index", "--force-remove", "--", path], input.top, { indexFile });
         continue;
       }
       const blob = mustGit(["hash-object", "-w", "--no-filters", "--stdin"], input.top, {
@@ -582,10 +582,10 @@ export function commitWithChanges(input: {
       const entry = mustGit(["ls-tree", input.base, "--", path], input.top).trim();
       const mode = entry === "" ? "100644" : (entry.split(" ")[0] as string);
       mustGit(["update-index", "--add", "--cacheinfo", `${mode},${blob},${path}`], input.top, {
-        env,
+        indexFile,
       });
     }
-    const tree = mustGit(["write-tree"], input.top, { env }).trim();
+    const tree = mustGit(["write-tree"], input.top, { indexFile }).trim();
     const who = input.identity
       ? [
           "-c",
