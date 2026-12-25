@@ -3822,11 +3822,25 @@ export function passedReadTokens(env: Readonly<Record<string, string | undefined
   return (env[READ_TOKENS_ENV] ?? "").split(",").filter((name) => name !== "");
 }
 
-/** 別名から写して渡した値を伏せる。渡していなければ null。コマンドの出力をログや記録に書く前に当てる */
+/**
+ * LLM の鍵の別名（OKLOOM_TEST_。llm-keys.ts）から値を渡した環境変数の名前（`,` 区切り）。値は入れない。使い方は
+ * READ_TOKENS_ENV と同じ（docs/decisions.md「#460」）
+ */
+export const TEST_KEYS_ENV = "OKLOOM_PASSED_TEST_KEYS";
+
+/** LLM の鍵の別名から値を渡した環境変数の名前 */
+export function passedTestKeys(env: Readonly<Record<string, string | undefined>>): string[] {
+  return (env[TEST_KEYS_ENV] ?? "").split(",").filter((name) => name !== "");
+}
+
+/**
+ * 別名（読み取り専用のトークンと LLM の鍵）から渡した値を伏せる。渡していなければ null。コマンドの出力をログや記録に
+ * 書く前に当てる
+ */
 export function readTokenRedactor(
   env: Readonly<Record<string, string | undefined>>,
 ): ((text: string) => string) | null {
-  const values = passedReadTokens(env)
+  const values = [...passedReadTokens(env), ...passedTestKeys(env)]
     .map((name) => [name, env[name] ?? ""] as const)
     .filter(([, value]) => value.length >= 4)
     .sort((a, b) => b[1].length - a[1].length);

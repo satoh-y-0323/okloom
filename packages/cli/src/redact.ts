@@ -5,8 +5,9 @@
  *   （`packages/cli/packs/common/secret-patterns.json`。出典付き）を `[REDACTED]` に置き換える
  * - 長さで切ると、秘密の途中で切れて形で見分けられなくなる。切る前に伏せる（`redactBeforeCut`・`StreamRedactor`）
  */
-import { READ_TOKENS_ENV, readTokenRedactor } from "./config.ts";
+import { READ_TOKENS_ENV, readTokenRedactor, TEST_KEYS_ENV } from "./config.ts";
 import { gitCredentialValues } from "./git-env.ts";
+import { isLlmKeyName, TEST_ALIAS_PREFIX } from "./llm-keys.ts";
 import {
   certainShapesIn,
   looksOrdinary,
@@ -33,7 +34,11 @@ const NOT_SECRET_NAME_END = new RegExp(
 /** 値を伏せる環境変数の名前か（コミットの作者の名前などの AUTHOR は伏せない） */
 export function isSecretEnvName(name: string): boolean {
   // 渡したトークンの名前の一覧で、値は入っていない。伏せると、名前だけのログまで読めなくなる
-  if (name === READ_TOKENS_ENV) return false;
+  if (name === READ_TOKENS_ENV || name === TEST_KEYS_ENV) return false;
+  const target = name.toUpperCase().startsWith(TEST_ALIAS_PREFIX)
+    ? name.slice(TEST_ALIAS_PREFIX.length)
+    : name;
+  if (isLlmKeyName(target)) return true;
   if (NOT_SECRET_NAME.test(name)) return false;
   return SECRET_NAME.test(name) || (SECRET_NAME_END.test(name) && !NOT_SECRET_NAME_END.test(name));
 }

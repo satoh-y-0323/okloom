@@ -66,6 +66,7 @@ import {
   workerEnvOf,
 } from "./hook-common.ts";
 import { type LimitedResult, runLimited } from "./limited-command.ts";
+import { withoutLlmKeys } from "./llm-keys.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 
 export { stateDirOf };
@@ -268,7 +269,7 @@ async function findProblems(
       const result = await runLimited(command, {
         cwd: projectRoot,
         // ランナーの内部の変数（作業役を見分ける OKLOOM_ の変数など）を見せない。差分テストにだけ報告の置き場所を渡す（#337）
-        env: projectCommandEnv(process.env, command, report),
+        env: checkEnv(command, report),
         timeoutMs: Math.min(limitMs, remainingMs),
       });
       if (result.timedOut && remainingMs < limitMs) {
@@ -315,6 +316,10 @@ function onlyBaselineChanges(report: string): boolean {
   }
 }
 
+/** check に渡す環境。LLM の鍵は、検証ゲートと同じく、人が別名で置いたものだけを渡す（llm-keys.ts。#460） */
+const checkEnv = (command: string, report: string | null = null) =>
+  projectCommandEnv(withoutLlmKeys(process.env), command, report);
+
 /** 落ちたチェックを、作業役に渡す文にする。 */
 function checkProblem(
   command: string,
@@ -331,8 +336,8 @@ function checkProblem(
         : result.signal !== null
           ? `シグナル ${result.signal} で止まりました`
           : `終了コード ${result.exitCode}`;
-  // 読み取り専用のトークンの値は、作業役に返す文と hook の記録に残さない（#418）
-  const redact = readTokenRedactor(process.env) ?? ((text: string) => text);
+  // 渡した読み取り専用のトークンと LLM の鍵の値は、作業役に返す文と hook の記録に残さない（#418・#460）
+  const redact = readTokenRedactor(checkEnv(command)) ?? ((text: string) => text);
   const output = tail(
     redact(
       `${decodeOutput(result.stdout, outputEncoding)}${decodeOutput(result.stderr, outputEncoding)}`,

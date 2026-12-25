@@ -86,6 +86,11 @@ export const PROD_LOG = join(workDir, "prod-logs", "app.log");
 /** 調査キットのコマンドの情報源に渡す認証情報（ランナーの環境にだけ置く） */
 /** 読み取り専用のトークンとして置く偽の値（#418） */
 export const NPM_READ_TOKEN = "fake-read-0123456789abcdef";
+/** テスト用として置く偽の LLM の鍵（#460） */
+export const LLM_TEST_KEYS = {
+  OPENAI_API_KEY: "fake-test-openai-0123456789",
+  ANTHROPIC_API_KEY: "fake-test-anthropic-0123456789",
+};
 export const LOG_API_TOKEN = "logtoken-e2e-0123456789abcdef";
 
 export const config = {
@@ -247,6 +252,13 @@ export const projectConfigs = {
     protectedPaths: [...config.protectedPaths, "install.mjs", "show-token.mjs"],
     issueLabels: ["okloom", "example:read-token"],
   },
+  // check に LLM の鍵が要り、その値を出力してしまうプロジェクト（#460）
+  "test-key": {
+    ...config,
+    check: { commands: ["node show-key.mjs"] },
+    protectedPaths: [...config.protectedPaths, "show-key.mjs"],
+    issueLabels: ["okloom", "example:test-key"],
+  },
   // コマンドの時間の上限（#410）を短くしたプロジェクト。check は値が hang なら終わらない。上限は、遅い実行環境でも
   // ほかのコマンドが終わる余裕を取る
   "command-timeout": {
@@ -395,6 +407,16 @@ if (token !== ${JSON.stringify(NPM_READ_TOKEN)}) {
 `,
   "read-token/show-token.mjs": `import { readFileSync } from "node:fs";
 console.log("show " + process.env.NPM_TOKEN);
+if (readFileSync("src/value.txt", "utf8").trim() === "broken") process.exit(1);
+`,
+  // 渡した値と違う鍵・渡していない鍵・別名そのものが見えても落ちる
+  "test-key/show-key.mjs": `import { readFileSync } from "node:fs";
+const expected = ${JSON.stringify(LLM_TEST_KEYS)};
+for (const [name, value] of Object.entries(expected)) {
+  console.log("show " + process.env[name]);
+  if (process.env[name] !== value) process.exit(3);
+}
+if (Object.keys(process.env).some((n) => n === "GEMINI_API_KEY" || n.startsWith("OKLOOM_TEST_"))) process.exit(4);
 if (readFileSync("src/value.txt", "utf8").trim() === "broken") process.exit(1);
 `,
   "setup-fails/setup-fail.mjs": `console.error("setup: レジストリに届きません");

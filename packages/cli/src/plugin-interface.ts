@@ -3,7 +3,8 @@
  * （docs/decisions.md「#439」）。
  *
  * サンドボックスで書ける場所を絞ると、hook は記録を実行記録の hooks/ にだけ書ける。それを知らない前の版のプラグインの
- * hook は、記録を書けずに働かないので、起動の直後に見分けて止める。取り決めの版は
+ * hook は、記録を書けずに働かないので、起動の直後に見分けて止める。取り決めの版 2 からは、Stop hook の check に渡す
+ * LLM の鍵を検証ゲートとそろえる（llm-keys.ts。docs/decisions.md「#460」）。取り決めの版は
  * プラグインの `hook-interface.json` に書いてある（ファイルがなければ前の版）
  */
 import { readFileSync } from "node:fs";
@@ -11,7 +12,7 @@ import { join } from "node:path";
 import { PLUGIN_UPDATE_COMMANDS } from "./deprecation.ts";
 
 /** ランナーが要る、hook との取り決めの版。hook の側に要ることを足したら、plugin/hook-interface.json と一緒に上げる */
-export const HOOK_INTERFACE_VERSION = 1;
+export const HOOK_INTERFACE_VERSION = 2;
 export const HOOK_INTERFACE_FILE = "hook-interface.json";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -45,7 +46,7 @@ export function outdatedPluginReason(line: string): string | null | undefined {
   for (const plugin of value.plugins) {
     if (!isRecord(plugin) || plugin.name !== "okloom" || typeof plugin.path !== "string") continue;
     if (interfaceVersionOf(plugin.path) < HOOK_INTERFACE_VERSION) {
-      return `Claude Code に入っている okloom のプラグインが、この okloom より古い版です。サンドボックスの中で hook が記録を書けず、作業役を正しく止められないので、起動の直後に止めました。${PLUGIN_UPDATE_COMMANDS.join(" と ")} をこの順に動かして上げてから、もう一度動かしてください`;
+      return `Claude Code に入っている okloom のプラグインが、この okloom より古い版です。hook の記録の置き場所か、check に渡す環境変数の決まりが合わず、作業役を正しく止められないので、起動の直後に止めました。${PLUGIN_UPDATE_COMMANDS.join(" と ")} をこの順に動かして上げてから、もう一度動かしてください`;
     }
   }
   return null;

@@ -404,6 +404,7 @@ Okloom が Issue・PR・ラベル・コメント・権限・マージ・ベー�
 |---|---|---|
 | GitHub・GitLab のトークン（`GH_TOKEN`・`GITHUB_TOKEN`・`GITLAB_TOKEN`・`GITLAB_ACCESS_TOKEN`・`OAUTH_TOKEN` など）と gh・glab の設定の場所 | 使う（PR・ラベル・マージ） | 渡さない。環境から除き、設定の場所をない場所に向け（`cloud-env.ts`。12 章①）、hook が `gh` と `glab` を止める |
 | レジストリのトークン（`NPM_TOKEN`・`CI_JOB_TOKEN` など） | 使わない | 渡さない。人が読み取り専用のトークンを別名 `OKLOOM_READ_*` で置いたときだけ渡す（`cloud-env.ts`。12 章①） |
+| LLM の API の鍵（`OPENAI_API_KEY` など。一覧は `plugin/lib/llm-keys.json`） | 使わない | claude には、Claude Code の認証に要るものだけを渡す。プロジェクトのコマンドと Stop hook の check には渡さず、人がテスト用の鍵を別名 `OKLOOM_TEST_*` で置いたときだけ、元の名前で渡す。別名の値は作業役にも渡し、評価役には渡さない（`llm-keys.ts`。#460） |
 | 環境変数で渡された git の認証情報（`GIT_CONFIG_COUNT` の組・`GIT_CONFIG_PARAMETERS` の `http.*.extraheader`・`credential.*` など、`GIT_ASKPASS`） | fetch・push など、接続の要る git に渡す | 渡さない。認証情報に当たる項目だけを除き、`safe.directory` などのふつうの設定は渡す（`git-env.ts`。#447） |
 | クラウド・ストア・公開先の認証情報 | 使わない（ステージングの段だけ、別名 `OKLOOM_STAGING_*` から写して段のコマンドに渡す） | 渡さない（`cloud-env.ts`。16 章） |
 | 調査キットの情報源の認証情報 | 情報源のコマンドにだけ渡す | 渡さない（`withoutCredentials`。11 章②） |

@@ -707,6 +707,13 @@ export type RunRecord = {
    * 環境変数の名前。値は残さない。渡していない実行と、この項目を足す前の記録は省略
    */
   readonly readTokens?: readonly string[];
+  /**
+   * 別名（`OKLOOM_TEST_<名前>`。llm-keys.ts。#460 で足した項目）から、作業役と検証のコマンドに渡した LLM の鍵の環境変数の
+   * 名前。値は残さない。渡していない実行と、この項目を足す前の記録は省略
+   */
+  readonly testKeys?: readonly string[];
+  /** 環境にあったが、別名がないのでプロジェクトのコマンドに渡さなかった LLM の鍵の名前（#460）。なければ省略 */
+  readonly withheldKeys?: readonly string[];
 };
 
 /** run.json に残す組織パック（M7 #237） */
@@ -2154,6 +2161,8 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         ? {}
         : { sandboxProbe: sandboxProbeOf(r.sandboxProbe, `${p}.sandboxProbe`) }),
       ...(r.readTokens === undefined ? {} : { readTokens: stringsAt(r, "readTokens", p) }),
+      ...(r.testKeys === undefined ? {} : { testKeys: stringsAt(r, "testKeys", p) }),
+      ...(r.withheldKeys === undefined ? {} : { withheldKeys: stringsAt(r, "withheldKeys", p) }),
     };
     if (
       record.approval !== null &&

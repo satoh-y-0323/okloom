@@ -22,7 +22,7 @@ import { mustRunGit } from "./worktree-guard.ts";
 
 /** オブジェクトを読むだけの git に渡す環境。認証情報を渡さず、足りないものをほかから取りに行かせない */
 export const closedEnv = (): NodeJS.ProcessEnv => ({
-  ...withoutCloudCredentials(process.env, { readTokens: false }),
+  ...withoutCloudCredentials(process.env, { readTokens: false, testKeys: false }),
   GIT_NO_LAZY_FETCH: "1",
   // 許す接続の方法の一覧。ない名前だけを書いて、どれも許さない
   GIT_ALLOW_PROTOCOL: "none",

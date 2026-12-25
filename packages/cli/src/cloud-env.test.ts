@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  readTokensNotice,
+  aliasNotice,
   readTokensOf,
+  sourceCommandEnv,
   withheldTokensNote,
   withoutCloudCredentials,
-  withoutReadAliases,
 } from "./cloud-env.ts";
 import { READ_TOKENS_ENV, readTokenRedactor } from "./config.ts";
 
@@ -258,7 +258,7 @@ test("読み取り専用の別名は、レジストリの名前にだけ写し�
   assert.ok(!Object.values(none).some((value) => value?.startsWith("read-")));
   assert.equal(none[READ_TOKENS_ENV], undefined);
   // 封じをかけないコマンドにも別名は見せない
-  assert.deepEqual(withoutReadAliases({ PATH: "/bin", OKLOOM_READ_NPM_TOKEN: "x" }, "linux"), {
+  assert.deepEqual(sourceCommandEnv({ PATH: "/bin", OKLOOM_READ_NPM_TOKEN: "x" }, [], "linux"), {
     PATH: "/bin",
   });
   // Windows では大文字小文字を問わず、同じ名前を 2 つにしない
@@ -311,14 +311,14 @@ test("別名の使われ方は名前だけで示し、値は伏せる（#418）"
     withheld: ["NPM_TOKEN"],
     ignored: ["OKLOOM_READ_GITHUB_TOKEN"],
   });
-  const notice = readTokensNotice(source);
+  const notice = aliasNotice(source);
   assert.match(notice, /渡します: CARGO_REGISTRY_TOKEN（/);
   assert.match(notice, /使いません: OKLOOM_READ_GITHUB_TOKEN/);
   const note = withheldTokensNote(source) ?? "";
   assert.match(note, /NPM_TOKEN .*OKLOOM_READ_NPM_TOKEN に置いて/);
   assert.doesNotMatch(notice + note, /secret-/);
   // 環境になければ、何も言わない
-  assert.equal(readTokensNotice({ PATH: "/bin" }), "");
+  assert.equal(aliasNotice({ PATH: "/bin" }), "");
   assert.equal(withheldTokensNote({ PATH: "/bin", GITHUB_TOKEN: "g" }), null);
 
   const redact = readTokenRedactor(withoutCloudCredentials(source, { platform: "linux" }));

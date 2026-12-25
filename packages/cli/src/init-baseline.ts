@@ -21,7 +21,7 @@ import {
   writeBaselineFile,
 } from "./baseline.ts";
 import type { Output } from "./cli.ts";
-import { withheldTokensNote } from "./cloud-env.ts";
+import { baselineKeysNote, withheldTokensNote } from "./cloud-env.ts";
 import { formatInitFiles } from "./init-format.ts";
 import {
   createTempWorktree,
@@ -392,6 +392,9 @@ export async function baselineInitCommand(
       lines.push(`  外した ${e.case.id}: ${inputText(e.case)}（${e.reason}）`);
   }
   for (const failure of failures) lines.push(`記録できなかった: ${failure}`);
+  const incomplete = failures.length > 0 || recorded.some(({ file }) => file.excluded.length > 0);
+  const keysNote = incomplete ? baselineKeysNote(options.env ?? process.env) : null;
+  if (keysNote !== null) lines.push(keysNote);
   if (recorded.length > 0) {
     lines.push(
       `${READINESS_FILE} の設定の案の check に ${BASELINE_COMMAND} を足しました。記録は .okloom/ の下なので、設定の検証が常に保護します（作業役は書き換えられない）。`,

@@ -34,6 +34,7 @@ import {
 } from "./ci-expectation.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
+import { withheldKeysNote } from "./cloud-env.ts";
 import {
   assertReadyToPush,
   judgedNumstat,
@@ -472,6 +473,15 @@ export function summarizeGate(dir: string, gate: GateResult): GateSummary {
   };
 }
 
+/** 検証ゲートのコマンドを動かして落ちたとき、渡さなかった LLM の鍵があれば端末にだけ知らせる（docs/decisions.md「#460」） */
+function noteWithheldKeys(
+  gate: GateResult,
+  { env, output }: Pick<AutoMergeOptions, "env" | "output">,
+): void {
+  const note = gate.commands.length > 0 ? withheldKeysNote(env) : null;
+  if (note !== null) output.stderr(`okloom: ${note}\n`);
+}
+
 export type AutoMergeOptions = {
   readonly runId: string;
   /**
@@ -816,6 +826,7 @@ async function mergeRounds(
           output.stdout(`自動マージ ${round} 巡目：${line}\n`);
         }
         if (!gate.ok) {
+          noteWithheldKeys(gate, options);
           record({ base, commit, gate: gateSummary, approval: null, outcome: "gate_failed" });
           return handOff(
             gate.failure.kind === "base_setup_failed"
@@ -1066,6 +1077,7 @@ async function checkAfterMerge(
         afterMerge: { commit, gate: summarizeGate(AFTER_MERGE_GATE_DIR, gate), issue: null },
       });
     }
+    noteWithheldKeys(gate, options);
     judged = isJudged(gate.failure);
     failure = formatGateFeedback(gate);
   } catch (error) {

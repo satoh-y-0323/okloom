@@ -82,6 +82,11 @@ export type ClaudeOptions = {
   readonly command?: string;
   /** claude に渡す環境変数。省略時は process.env */
   readonly env?: NodeJS.ProcessEnv;
+  /**
+   * true なら、人が別名で置いた LLM の鍵（llm-keys.ts。#460）も渡す。テストを書いて動かす作業役だけに使う。評価役と、
+   * 決まった仕事だけをする起動には渡さない
+   */
+  readonly testKeys?: boolean;
   /** 実行記録を書くファイル。省略時は書かない */
   readonly recordFile?: string;
   /** トレース（trace.ts）を書くファイル。省略時はトレースを組み立てない */
@@ -390,7 +395,7 @@ function readVersion(
 ): { version: string } | { error: string } {
   const result = spawnSync(invocation.file, [...invocation.prefix, "--version"], {
     cwd: options.cwd,
-    env: options.env ?? process.env,
+    env: withoutCloudCredentials(options.env ?? process.env, { forClaude: true }),
     encoding: "utf8",
     timeout: VERSION_TIMEOUT_MS,
     windowsHide: true,
@@ -478,8 +483,11 @@ function execute(
 ): Promise<Exit & { readonly jobWarning: string | null }> {
   return new Promise((resolve) => {
     const argv = [...invocation.prefix, ...args];
-    const sealed = withoutCloudCredentials(options.env ?? process.env, { forClaude: true });
-    // 渡した読み取り専用のトークンの値を、応答（作業役の要約・評価役の指摘）とエラーから伏せる（#418）
+    const sealed = withoutCloudCredentials(options.env ?? process.env, {
+      forClaude: true,
+      testKeys: options.testKeys === true,
+    });
+    // 別名から渡した値（読み取り専用のトークンと LLM の鍵）を、応答（作業役の要約・評価役の指摘）とエラーから伏せる（#418・#460）
     const redact = readTokenRedactor(sealed) ?? ((text: string) => text);
     // エラーの文は長さで切るので、その前に秘密の形も伏せる（#440）
     const redactOutput = createOutputRedactor(options.env ?? process.env, sealed);

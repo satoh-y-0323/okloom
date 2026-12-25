@@ -33,6 +33,9 @@
  * （git-env.ts）。パスワードを答えるプログラム（`GIT_ASKPASS`・`core.askPass`・`SSH_ASKPASS`）は git に使わせず、端末でも
  * 聞かせない。SSH のエージェントと鍵は、依存を取るのに使うプロジェクトがあるので残す。
  *
+ * LLM の API の鍵（#460）は、claude には認証に要るものだけを渡し、プロジェクトのコマンドには渡さない。人が
+ * `OKLOOM_TEST_<名前>` に置いた値だけを、元の名前でプロジェクトのコマンドと作業役に渡す（llm-keys.ts。Stop hook も使う）。
+ *
  * 限り：docker のログインと、`~/.npmrc`・`~/.cargo`・`~/.m2`・`~/.nuget`・`~/.pypirc`・`~/.gem`・`~/.netrc` は、依存の
  * 取得や道具の動きを変えずには動かせないので、ここでは守れない（1 層目で止める。docs/decisions.md「#418」）。
  * Cloudflare の wrangler がログインで手元に保存する認証情報は、置き場所を OS をまたいで環境変数で動かせない
@@ -42,6 +45,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { passedReadTokens, READ_TOKENS_ENV } from "./config.ts";
 import { dropsGitSettings, withoutGitCredentials } from "./git-env.ts";
+import { isLlmKeyName, TEST_ALIAS_PREFIX, testKeysOf, withoutLlmKeys } from "./llm-keys.ts";
 import { isSecretEnvName } from "./redact.ts";
 
 /** クラウドの種類（claude の認証のために残す単位） */
@@ -349,19 +353,67 @@ function readAliases(
   return aliases;
 }
 
-/** 読み取りの別名を除いた環境。封じをかけずに起動するコマンド（調査キットの情報源）に使う */
-export function withoutReadAliases(
+/**
+ * 調査キットの情報源のコマンドに渡す環境。クラウドの封じをかけずに起動するので、読み取りの別名と LLM の鍵だけを除く。
+ * 設定の credentials に書かれた名前（credentials）は、利用者が渡すと決めたものなので残す
+ */
+export function sourceCommandEnv(
   env: NodeJS.ProcessEnv,
+  credentials: readonly string[],
   platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
+  const declared = new Set(credentials.map((name) => keyOf(name, platform)));
+  const rest = withoutLlmKeys(env, { testKeys: false, platform });
   return Object.fromEntries(
-    Object.entries(env).filter(([name]) => !keyOf(name, platform).startsWith(READ_ALIAS_PREFIX)),
+    Object.entries(env).filter(
+      ([name]) =>
+        !keyOf(name, platform).startsWith(READ_ALIAS_PREFIX) &&
+        (name in rest || declared.has(keyOf(name, platform))),
+    ),
   );
 }
 
+/** LLM の鍵ではないものに付いた、鍵らしい名前の別名（使わず、どこにも渡さない） */
+const isUnusedTestAlias = (name: string, platform: NodeJS.Platform): boolean => {
+  if (!keyOf(name, platform).startsWith(TEST_ALIAS_PREFIX)) return false;
+  const target = name.slice(TEST_ALIAS_PREFIX.length);
+  return !isLlmKeyName(target, platform) && isSecretEnvName(target);
+};
+
+/** 案内に並べる名前の数。残りは件数だけにする */
+const SHOWN_KEYS = 5;
+
+const shownNames = (names: readonly string[]): string =>
+  `${names.slice(0, SHOWN_KEYS).join("・")}${names.length > SHOWN_KEYS ? ` ほか ${names.length - SHOWN_KEYS} 件` : ""}`;
+
+/**
+ * プロジェクトのコマンドが落ちたときの案内。環境にあったのに渡さなかった LLM の鍵があるときだけ返す（名前だけ）。
+ * 利用者の環境の様子なので端末にだけ出し、Issue・PR と作業役への差し戻しには入れない（docs/decisions.md「#460」）
+ */
+export function withheldKeysNote(env: NodeJS.ProcessEnv): string | null {
+  const { withheld } = testKeysOf(env);
+  const [first] = withheld;
+  if (first === undefined) return null;
+  return `環境変数 ${shownNames(withheld)} は、LLM の API の鍵なのでプロジェクトのコマンドに渡していません。テストが LLM の API を呼ぶなら、上限額の低い専用の鍵を ${TEST_ALIAS_PREFIX}<元の名前>（例: ${TEST_ALIAS_PREFIX}${first}）に置いてください（使い方ガイド 3.15）`;
+}
+
+/**
+ * 現在の動作の記録が落ちたときの案内。記録のコマンドには、別名で置いた LLM の鍵も渡さない（端末にだけ出す）
+ */
+export function baselineKeysNote(env: NodeJS.ProcessEnv): string | null {
+  const { passed, withheld } = testKeysOf(env);
+  const names = [...passed, ...withheld].sort();
+  if (names.length === 0) return null;
+  return `現在の動作の記録と差分テストのコマンドには、LLM の API の鍵（${shownNames(names)}）を、${TEST_ALIAS_PREFIX} の別名で置いても渡しません。LLM の API を呼ばない入力だけを記録してください（使い方ガイド 3.15）`;
+}
+
 /** 別名を使う実行の始めに知らせる文（名前だけ）。使わなければ空 */
-export function readTokensNotice(env: NodeJS.ProcessEnv): string {
+export function aliasNotice(env: NodeJS.ProcessEnv): string {
   const { passed, ignored } = readTokensOf(env);
+  const testKeys = testKeysOf(env).passed;
+  const unused = Object.keys(env)
+    .filter((name) => isUnusedTestAlias(name, process.platform))
+    .sort();
   return [
     ...(passed.length === 0
       ? []
@@ -373,6 +425,14 @@ export function readTokensNotice(env: NodeJS.ProcessEnv): string {
       : [
           `次の別名は、パッケージのレジストリのトークンではないので使いません: ${ignored.join("・")}\n`,
         ]),
+    ...(testKeys.length === 0
+      ? []
+      : [
+          `テスト用として置かれた LLM の API の鍵を、作業役と検証のコマンドに渡します: ${testKeys.join("・")}（使った分の料金がかかります）\n`,
+        ]),
+    ...(unused.length === 0
+      ? []
+      : [`次の別名は、LLM の API の鍵ではないので使いません: ${unused.join("・")}\n`]),
   ].join("");
 }
 
@@ -398,6 +458,11 @@ export type CloudEnvOptions = {
   readonly sealedDir?: string;
   /** false なら、読み取り専用の別名の値も渡さない（アプリの動作の記録など、依存を取らないコマンド） */
   readonly readTokens?: boolean;
+  /**
+   * LLM の鍵の別名の値を渡すか（#460）。省略時は、プロジェクトのコマンドなら渡し、claude なら渡さない。claude では
+   * 作業役だけが true にする
+   */
+  readonly testKeys?: boolean;
 };
 
 /** claude に残すクラウド（claude をクラウドの Claude で動かすときだけ） */
@@ -437,10 +502,15 @@ export function withoutCloudCredentials(
   );
   const passed: string[] = [];
 
+  const allowed = withoutLlmKeys(withoutGitCredentials(env, platform), {
+    forClaude: options.forClaude === true,
+    platform,
+    ...(options.testKeys === undefined ? {} : { testKeys: options.testKeys }),
+  });
   const result: NodeJS.ProcessEnv = {};
-  for (const [name, value] of Object.entries(withoutGitCredentials(env, platform))) {
+  for (const [name, value] of Object.entries(allowed)) {
     const key = keyOf(name, platform);
-    if (key === READ_TOKENS_ENV || aliases.has(key)) continue;
+    if (key === READ_TOKENS_ENV || aliases.has(key) || isUnusedTestAlias(name, platform)) continue;
     if (isRegistryName(name, platform)) {
       if (already.has(key)) {
         result[name] = value;

@@ -22,7 +22,7 @@ import { createHash } from "node:crypto";
 import { closeSync, openSync, readSync, rmSync, statSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import { boundChild, boundNote } from "./bounded-child.ts";
-import { withoutReadAliases } from "./cloud-env.ts";
+import { sourceCommandEnv } from "./cloud-env.ts";
 import {
   type InvestigationSettings,
   type InvestigationSource,
@@ -345,7 +345,7 @@ export async function runSourceCommand(
   const guard = await guardCommand(cwd);
   const child = spawn(program as string, args, {
     cwd,
-    env: withoutReadAliases(env),
+    env: sourceCommandEnv(env, source.credentials),
     stdio: ["ignore", "pipe", "pipe"],
     shell: false,
     // 子孫ごと止めるため

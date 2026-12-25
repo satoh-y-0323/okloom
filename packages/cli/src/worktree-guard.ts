@@ -690,7 +690,7 @@ function envFor(
       if (programs.length > 0 && programs.every((value) => LFS_PROGRAM.test(value))) return env;
     }
   }
-  return withoutCloudCredentials(env, { readTokens: false });
+  return withoutCloudCredentials(env, { readTokens: false, testKeys: false });
 }
 
 const CONNECTION_PROGRAMS =

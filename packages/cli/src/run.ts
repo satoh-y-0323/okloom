@@ -60,7 +60,7 @@ import { pluginDirsWith, runClaude } from "./claude.ts";
 import { cleanRun } from "./clean.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
-import { readTokensNotice, readTokensOf, withheldTokensNote } from "./cloud-env.ts";
+import { aliasNotice, readTokensOf, withheldKeysNote, withheldTokensNote } from "./cloud-env.ts";
 import { CommitFilesError, commitFilesOn } from "./commit-files.ts";
 import {
   assertReadyToPush,
@@ -166,6 +166,7 @@ import {
   parseIssueBody,
 } from "./issue.ts";
 import { formatSweep, type LeftoverSweep } from "./leftover-processes.ts";
+import { testKeysOf } from "./llm-keys.ts";
 import { LOCAL_INBOX_DIR, LOCAL_OUTBOX_DIR, type LocalForge } from "./local-forge.ts";
 import { type LockReader, lockNotes } from "./lock-hosts.ts";
 import {
@@ -1205,7 +1206,7 @@ async function executeRun(
     });
   };
   const { retry } = options;
-  const notice = readTokensNotice(env);
+  const notice = aliasNotice(env);
   if (notice !== "") output.stdout(notice);
   // チームで使う（decisions.md「#334」）：取り込みの印は origin の参照（お試しモードは手元のファイル）に置く
   const launchedBy = readLaunchedBy(forge, output);
@@ -2030,6 +2031,10 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
   // 読み取り専用の別名から渡すトークンを、名前だけ残す（docs/decisions.md「#418」）
   const readTokens = readTokensOf(context.env).passed;
   if (readTokens.length > 0) context.log.update({ readTokens });
+  // LLM の鍵も、渡した名前と渡さなかった名前だけを残す（docs/decisions.md「#460」）
+  const { passed: testKeys, withheld: withheldKeys } = testKeysOf(context.env);
+  if (testKeys.length > 0) context.log.update({ testKeys });
+  if (withheldKeys.length > 0) context.log.update({ withheldKeys });
   // 作業役・評価役・検証ゲートのコマンドを包むサンドボックス（docs/decisions.md「#348」）。効かなければ理由を記録して外で動かす
   const sandbox = await openLoopSandbox(context);
   try {
@@ -2299,6 +2304,13 @@ async function runAttempts(
     record: null,
     remainingMs: () => budget.status().remainingMs,
   };
+  let keysNoted = false;
+  /** プロジェクトのコマンドが落ちたとき、渡さなかった LLM の鍵があれば 1 回だけ端末に知らせる（#460） */
+  const noteWithheldKeys = (): void => {
+    const note = keysNoted ? null : withheldKeysNote(env);
+    keysNoted = true;
+    if (note !== null) output.stderr(`okloom: ${note}\n`);
+  };
   const beforeSetup = stopIfSignaled("setup");
   if (beforeSetup !== undefined) return beforeSetup;
   // 作業役を起動する前に、設定の setup で依存を入れる。落ちたら作業役を起動せず、試行も使わずに環境の失敗として
@@ -2318,6 +2330,7 @@ async function runAttempts(
     explain: (logPath) => baseSetup.failureNote(logPath),
   });
   if (setupFailure === null) baseSetup.release();
+  if (setupFailure !== null) noteWithheldKeys();
   if (setupFailure !== null) return returnIssue(setupFailure, baseCommit);
   const baseState = captureSetupState(worktree, baseCommit);
   // 作業役を起動する前に、ベースのコミットで check を動かす。落ちたら作業役を起動せず、環境の失敗ではなく人に回す
@@ -2351,6 +2364,7 @@ async function runAttempts(
     output.stdout(`ベースのコミットの check を飛ばしました: ${baseCheck.record.reason ?? ""}\n`);
   } else if (baseCheck.record.status === "failed") {
     output.stderr(`okloom: ${baseCheck.record.reason ?? ""}\n`);
+    noteWithheldKeys();
   }
   if (baseCheck.stop) return handOff(baseCheckHeadline(baseCheck.record));
   if (baseCheck.record.status === "failed") {
@@ -2472,6 +2486,7 @@ async function runAttempts(
         ...(scaffold === null ? {} : { [SCAFFOLD_ENV]: "1" }),
         ...(firstE2e === null ? {} : { [FIRST_E2E_ENV]: "1" }),
       },
+      testKeys: true,
       recordFile: join(runDir, recordName),
       traceFile: join(runDir, traceName),
       // 作業役がバックグラウンドに残したサーバーなどを止める（decisions.md「M5 #185」）
@@ -2784,6 +2799,7 @@ async function runAttempts(
       output.stdout(
         `${attempt} 回目：検証ゲートの「${STAGE_LABELS[gate.failure.stage]}」で不合格（${gate.failure.kind}）\n`,
       );
+      if (gate.commands.length > 0) noteWithheldKeys();
       if (!fixable) {
         return handOff(
           `検証ゲートが、作業役には直せない理由（${gate.failure.kind}）で止まりました。`,
@@ -3083,6 +3099,7 @@ async function runAttempts(
           const base = await preparePerfBase();
           if (!base.ok) {
             const reason = `性能の比較で、ベースのコミットを測る worktree の setup が落ちました: ${base.reason}`;
+            noteWithheldKeys();
             perfBlocked(reason, { dir: perfDir, outcome: "failed", reasons: [reason] });
             return handOff(reason);
           }
@@ -3107,6 +3124,7 @@ async function runAttempts(
           await settleAfter("perf", gateSummary, evaluatorSummary);
           if (!measured.ok) {
             const { failure } = measured;
+            noteWithheldKeys();
             const reason = `${failure.side === "old" ? "ベース" : "候補"}のコミットの性能のテスト（${failure.command}）が止まりました: ${failure.reason}`;
             const summary: PerfAttemptSummary = {
               dir: perfDir,
@@ -3263,6 +3281,7 @@ async function runAttempts(
             return handOff(`ステージングへのデプロイの段で止めました: ${reason}`);
           }
           if (stagingRecord.outcome !== "passed") {
+            noteWithheldKeys();
             const feedback = `${formatStagingFeedback(stagingRecord, staged.failureOutput)}${cleanupNote === "" ? "" : `\n\n${cleanupNote}`}`;
             addAttempt({
               attempt,

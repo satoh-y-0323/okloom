@@ -834,6 +834,30 @@ okloom run
 - 読み取りだけに使う設定（`UV_INDEX_…`・`BUNDLE_…`・`COMPOSER_AUTH`・`NuGetPackageSourceCredentials_…`）は、そのまま渡します。これにも読み取り専用のトークンを使ってください
 - `docker login` と、`~/.npmrc`・`~/.cargo`・`~/.m2`・`~/.nuget`・`~/.pypirc`・`~/.gem`・`~/.netrc` に保存したログインは除けません。Okloom を動かすアカウントには、公開の権限のあるログインを置かないでください
 
+#### LLM の API を呼ぶテストの鍵
+
+`OPENAI_API_KEY`・`ANTHROPIC_API_KEY`・`GEMINI_API_KEY` のような LLM の API の鍵は、claude の起動に要るものを claude に渡すだけで、プロジェクトのコマンド（setup・check・E2E・性能のテスト・ステージング、作業役が終わるときの check、`okloom init --commands --run`）には渡しません。テストが LLM の API を呼ぶときは、テスト専用の鍵を作り、`OKLOOM_TEST_` を頭に付けた名前で、`okloom` を動かす環境に置きます。Okloom は、その値だけを元の名前に写して渡します。
+
+```sh
+export OKLOOM_TEST_OPENAI_API_KEY="$MY_LOW_LIMIT_KEY"
+okloom run
+```
+
+- 上限額の低い専用の鍵を使います。作業役が自分で動かすコマンドからも読めます
+- テストを動かすたびに料金がかかります。検証は 1 つの Issue で何度も動き、ミューテーションテスト（設定の `testQuality`）はテストを変異の数だけ動かします。ふだんのテストでは応答を差し替え、本物の API を呼ぶテストは少なくすることを勧めます
+- 使える名前は、Claude Code が認証に読む変数と、主な提供元の鍵の変数です（一覧と出典は [llm-keys.json](../../plugin/lib/llm-keys.json)）。一覧にない鍵らしい名前の別名は、使わないことを `okloom run` の始めに表示します。クラウドの認証情報と `GITHUB_TOKEN` には効きません
+- `ANTHROPIC_API_KEY` のように Claude Code が認証に読む名前は、作業役の環境では `OKLOOM_TEST_ANTHROPIC_API_KEY` のままです。元の名前で渡すと、作業役の claude がその鍵で動いてしまうためです。検証のコマンドには元の名前で渡ります
+- 評価役には渡しません。評価役が動かし直したテストは、鍵がないために落ちるか飛ばされます。そのときは検証ゲートの記録で判定するよう、評価役に伝えます
+- 現在の動作の記録（`okloom init --baseline --run`）と差分テスト（`okloom baseline`）にも渡しません。LLM の応答は毎回変わるので、LLM の API を呼ばない入力だけを記録します
+- 渡した名前は `run.json` の `testKeys`、環境にあったのに渡さなかった名前は `withheldKeys` に残します。値は残さず、コマンドの出力と claude の応答からも伏せます。コマンドが落ちたときは、渡さなかった名前と別名の置き方を端末にだけ表示します（Issue と PR には書きません）
+- 接続先の URL（`ANTHROPIC_BASE_URL`・`OPENAI_BASE_URL` など）は渡しますが、プロジェクトのコマンドには、URL の中の利用者名とパスワードを除いて渡します
+
+更新するとき：
+
+- テストが LLM の API を呼ぶプロジェクトでは、更新の前に別名を置いてください。鍵がないとテストを飛ばす作りのプロジェクトは、check が緑のまま、確かめていないことが増えます。飛ばしたテストの数を見てください
+- CLI とプラグインを一緒に上げてください（`claude plugin marketplace update okloom` と `claude plugin update okloom@okloom`）。プラグインが古いと、作業役が終わるときの check にだけ、検証ゲートと違う環境が渡ります。サンドボックスの enforce では、古いプラグインを見つけて起動の直後に止めます。ほかのモードでは止めません
+- 自分で `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` を設定していると、Claude Code が、作業役のコマンドと hook の環境から名前が鍵らしい変数を除きます。別名で置いた鍵も届かなくなり、作業役が終わるときの check は検証ゲートと違う結果になります。Okloom はこの変数を設定しません
+
 #### 環境変数で渡した git の認証情報
 
 git の設定は、環境変数（`GIT_CONFIG_COUNT`・`GIT_CONFIG_KEY_<番号>`・`GIT_CONFIG_VALUE_<番号>`）でも渡せます。Okloom は、このうち認証情報に当たるもの（`http.….extraheader`・`credential.helper`・`include.path`・認証情報の入った URL や proxy など）を、作業役・評価役・検証のコマンドに渡しません。`safe.directory` のようなふつうの設定は、そのまま渡します。パスワードを聞くプログラム（`GIT_ASKPASS` など）も使わせず、端末でも聞きません。Okloom 自身の fetch と push では、どれもこれまでどおり使えます。`~/.gitconfig` などの設定ファイルに書いた認証情報は除かないので、書き込みの権限のあるものを置かないでください。
