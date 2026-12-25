@@ -1,7 +1,7 @@
 /**
  * スタックパックのない言語の E2E（`any-language*.e2e.test.ts`。docs/decisions.md「#409」）の共通の準備。1 つのプロジェクトで、
- * `okloom init` → `--confirm` → `--commands` → 人が commands を書く → `--commands --run` → `okloom ready` → 設定の案を直さずに
- * `okloom run --local` までを、ビルドした CLI で通す。claude は偽のもので、gh は呼べない場所に向ける。
+ * `okloom init` → `--confirm` → `--commands` → 人が commands を書く → `--commands --run` → `okloom ready`（`flowToReady`）と、
+ * 続けて設定の案を直さずに `okloom run --local` まで（`flow`）を、ビルドした CLI で通す。claude は偽のもので、gh は呼べない場所に向ける。
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -60,7 +60,7 @@ if (verb === "e2e") {
 }
 `;
 
-export type AnyLanguageCase = {
+export type ReadyCase = {
   readonly name: string;
   readonly files: Record<string, string>;
   /** 人が stack.json に書く commands */
@@ -71,14 +71,21 @@ export type AnyLanguageCase = {
   readonly projects: readonly string[];
   readonly draft: Pick<DraftConfig, "setup" | "check" | "e2e">;
   readonly protects: readonly string[];
-  /** 作業役が直すファイルと中身 */
-  readonly change: readonly [string, string];
   /** 本物の道具で動かすときの 1 回の起動の上限 */
   readonly timeoutMs?: number;
 };
 
-/** init から okloom run --local までを通す */
-export function flow(c: AnyLanguageCase): void {
+export type AnyLanguageCase = ReadyCase & {
+  /** 作業役が直すファイルと中身 */
+  readonly change: readonly [string, string];
+};
+
+/** init から okloom ready までを通す。設定の案ができて準備完了になるところまでは、場面ごとに違う経路を通る */
+export function flowToReady(c: ReadyCase): {
+  readonly repo: string;
+  readonly script: string;
+  readonly okloom: (...args: string[]) => CliRun;
+} {
   const repo = join(workDir, c.name);
   mkdirSync(repo);
   git(["init", "--quiet", "--initial-branch=main"], repo);
@@ -173,8 +180,12 @@ export function flow(c: AnyLanguageCase): void {
   commit("okloom の準備");
   const ready = okloom("ready");
   assert.equal(ready.status, 0, ready.detail);
+  return { repo, script, okloom };
+}
 
-  // okloom run --local が、直していない設定の案で最後まで動く
+/** init から okloom ready まで進め、okloom run --local が、直していない設定の案で最後まで動くことを確かめる */
+export function flow(c: AnyLanguageCase): void {
+  const { repo, script, okloom } = flowToReady(c);
   write(repo, {
     ".okloom/inbox/1-greeting.md":
       "# あいさつを変える\n\n## ゴール\n\nあいさつを変える\n\n## 理由\n\n使う人がいるため\n\n## 完了条件\n\n- あいさつが変わっている\n",

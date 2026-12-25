@@ -3,7 +3,8 @@
  * 検出・確定・コマンドを動かした報告・現在の動作の記録を作り、`--project-layer` は計画だけで何も書かないこと、
  * `--run` で一時的な worktree に作業ブランチを作って生成物と材料をコミットし、push して `okloom:needs-review` の
  * PR を作ること、手元の作業ツリーとブランチを変えないこと、既存の CLAUDE.md は書き換えずに案と差分を出すこと、
- * claude の下書きの形が違えば何も push しないことを確かめる。
+ * claude の下書きの形が違えば何も push しないことを確かめる。材料を作る準備（setUp）は CLI を 3 回起動して重いので、
+ * 独立した条件は 1 つのリポジトリに持たせる。
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -178,7 +179,7 @@ function snapshotLocal(repo: string) {
   };
 }
 
-test("init から PR まで：計画だけでは何も書かず、--run で作業ブランチと okloom:needs-review の PR を作る", () => {
+test("init から PR まで：計画だけでは何も書かず、claude の下書きの形が違えば何も push せず、--run で作業ブランチと okloom:needs-review の PR を作る", () => {
   const { origin, repo, readiness, state } = setUp("plain");
   const before = snapshotLocal(repo);
 
@@ -197,6 +198,22 @@ test("init から PR まで：計画だけでは何も書かず、--run で作�
   assert.match(plan.stdout, /origin\/main/, plan.detail);
   assert.match(plan.stdout, /何も書いていません/, plan.detail);
   assert.deepEqual(snapshotLocal(repo), before);
+
+  // claude の下書きの形が違えば、何も push せず PR も作らない
+  const broken = structuredClone(draft);
+  broken.projects[0]?.map.push({ path: "src/missing.ts", description: "ないファイル" });
+  const invalid = okloom(["--project-layer", "--run"], repo, {
+    OKLOOM_CLAUDE: fakeClaude,
+    OKLOOM_FAKE_CLAUDE_SCRIPT: script("invalid-claude", { runs: [{ structuredOutput: broken }] }),
+    OKLOOM_GH: fakeGh,
+    OKLOOM_FAKE_GH_STATE: state,
+  });
+  assert.equal(invalid.code, 1, invalid.detail);
+  assert.match(invalid.stderr, /src\/missing\.ts はありません/, invalid.detail);
+  assert.match(invalid.stderr, /何も push していません/, invalid.detail);
+  assert.deepEqual(ghState(state).pullRequests ?? [], [], invalid.detail);
+  assert.equal(git(["branch", "--list", "okloom/*"], origin), "", invalid.detail);
+  assert.deepEqual(snapshotLocal(repo), before, invalid.detail);
 
   const claudeScript = script("plain-claude", {
     runs: [
@@ -317,6 +334,8 @@ if (process.argv.includes("--write")) {
   for (const p of files) fs.writeFileSync(p, want(p));
   // 管理しているディレクトリも、外へのリンクに替える
   ${outside.linkCode("docs")}
+  // init の場所の外にあるものも替える
+  if (fs.existsSync("../shared")) { ${outside.linkCode("../shared")} }
   fs.appendFileSync("notes.txt", "formatted\\n");
   fs.writeFileSync("fmt-cache.txt", "cache");
 } else {
@@ -325,13 +344,22 @@ if (process.argv.includes("--write")) {
     console.error("not formatted: " + bad.join(", "));
     process.exit(1);
   }
+  // 整形の後も、init の場所の中と外の管理しているファイルが元のままか
+  if (fs.readFileSync("docs/a.txt", "utf8").trim() !== "a") process.exit(1);
+  if (fs.existsSync("../shared") && fs.readFileSync("../shared/a.txt", "utf8").trim() !== "a") process.exit(1);
 }
 `;
 
-test("PR の中身で setup・整形・check を動かし、整形は Okloom のファイルにだけ効かせてコミットする", () => {
+test("init の場所がサブディレクトリでも、PR の中身で setup・整形・check を動かし、整形の後は worktree の全体を戻して Okloom のファイルだけをコミットする", () => {
   const { origin, repo, state } = setUp("formatted", {
+    sub: "app",
     scripts: { check: "node scripts/fmt.cjs", format: "node scripts/fmt.cjs --write" },
-    files: { "scripts/fmt.cjs": formatter, "notes.txt": "notes\n", "docs/a.txt": "a\n" },
+    files: {
+      "scripts/fmt.cjs": formatter,
+      "notes.txt": "notes\n",
+      "docs/a.txt": "a\n",
+      "../shared/a.txt": "a\n",
+    },
   });
   const readiness = JSON.parse(
     readFileSync(join(repo, ".okloom/readiness.json"), "utf8"),
@@ -369,7 +397,7 @@ test("PR の中身で setup・整形・check を動かし、整形は Okloom の
   assert.match(pr.body, /\| check \| `npm run check` \| 通る \|/);
 
   // コミットした .okloom/ の JSON はプロジェクトの整形に合い、ほかのファイルは変えず、作ったものも入れない
-  const show = (path: string) => git(["show", `${pr.head}:${path}`], origin);
+  const show = (path: string) => git(["show", `${pr.head}:app/${path}`], origin);
   for (const file of [".okloom/stack.json", ".okloom/readiness.json", ".okloom/config.json"]) {
     const text = show(file);
     assert.match(text, /^\{\n\t"/, `${file} がタブで字下げされていない`);
@@ -377,15 +405,16 @@ test("PR の中身で setup・整形・check を動かし、整形は Okloom の
   }
   assert.equal(show("notes.txt"), "notes");
   assert.equal(show("docs/a.txt"), "a");
+  assert.equal(git(["show", `${pr.head}:shared/a.txt`], origin), "a");
   outside.assertKept(result.detail);
   const changed = git(["diff", "--name-only", "main", pr.head], origin).split("\n").sort();
   assert.deepEqual(changed, [
-    ".claude/skills/verify/SKILL.md",
     ".github/ISSUE_TEMPLATE/incident.yml",
-    ".okloom/config.json",
-    ".okloom/readiness.json",
-    ".okloom/stack.json",
-    "CLAUDE.md",
+    "app/.claude/skills/verify/SKILL.md",
+    "app/.okloom/config.json",
+    "app/.okloom/readiness.json",
+    "app/.okloom/stack.json",
+    "app/CLAUDE.md",
   ]);
   assert.deepEqual(snapshotLocal(repo), before);
 
@@ -419,54 +448,39 @@ test("PR の中身で setup・整形・check を動かし、整形は Okloom の
   assert.equal(existsSync(join(repo, "fmt-cache.txt")), false);
 });
 
-test("整形のコマンドがなく check が通らなければ、PR の本文の頭で知らせて出力を載せる", () => {
-  const { repo, state } = setUp("unformatted", {
+test("既存の CLAUDE.md は書き換えずに案と差分を PR に載せ、check が通らなければ本文の頭で知らせる。origin/HEAD がなくても既定のブランチを見つけて、見つけた方法を示す（#194）", () => {
+  const { origin, repo, state } = setUp("existing", {
+    setHead: false,
+    // 整形のコマンドがなく、Okloom の書いた JSON が check に通らない
     scripts: { check: "node scripts/fmt.cjs" },
-    files: { "scripts/fmt.cjs": formatter, "notes.txt": "notes\n", "docs/a.txt": "a\n" },
+    files: { "scripts/fmt.cjs": formatter, "docs/a.txt": "a\n" },
   });
-  const claudeScript = script("unformatted-claude", { runs: [{ structuredOutput: draft }] });
-  const result = okloom(["--project-layer", "--run"], repo, {
-    OKLOOM_CLAUDE: fakeClaude,
-    OKLOOM_FAKE_CLAUDE_SCRIPT: claudeScript,
-    OKLOOM_GH: fakeGh,
-    OKLOOM_FAKE_GH_STATE: state,
-  });
-  assert.equal(result.code, 0, result.detail);
-  assert.match(
-    result.stdout,
-    /プロジェクト \.: この PR の中身では check が通りません（check の `npm run check` が通らない）/,
-    result.detail,
-  );
-  const [pr] = ghState(state).pullRequests ?? [];
-  assert.ok(pr);
-  assert.match(pr.body, /> \*\*この PR の中身では、プロジェクトの check が通りません\*\*/);
-  assert.match(pr.body, /#### プロジェクト `\.`：\*\*通らない\*\*/);
-  assert.match(pr.body, /整形のコマンドが見つからなかったので、整形していない/);
-  assert.match(pr.body, /not formatted: /);
-  assert.deepEqual(pr.labels, ["okloom:needs-review"]);
-});
-
-test("既存の CLAUDE.md は書き換えず、案を .okloom/proposals/ に置いて差分を PR に載せる", () => {
-  const { origin, repo, state } = setUp("existing");
   write(repo, { "CLAUDE.md": "# 手で書いた地図\n\n既存の説明。\n" });
   git(["add", "CLAUDE.md"], repo);
   git(["commit", "--quiet", "-m", "CLAUDE.md"], repo);
   git(["push", "--quiet", "origin", "main"], repo);
 
-  const plan = okloom(["--project-layer"], repo);
+  assert.equal(
+    spawnSync("git", ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], { cwd: repo }).status,
+    1,
+  );
+  const ghEnv = { OKLOOM_GH: fakeGh, OKLOOM_FAKE_GH_STATE: state };
+
+  const plan = okloom(["--project-layer"], repo, ghEnv);
   assert.equal(plan.code, 0, plan.detail);
   assert.match(
     plan.stdout,
     /既存があるので書き換えず、案を \.okloom\/proposals\/CLAUDE\.md に置く/,
     plan.detail,
   );
+  // origin/HEAD がなければ、まず git ls-remote で origin の HEAD を読む
+  assert.match(plan.stdout, /origin\/main（origin の HEAD から（git ls-remote））/, plan.detail);
 
   const claudeScript = script("existing-claude", { runs: [{ structuredOutput: draft }] });
   const result = okloom(["--project-layer", "--run"], repo, {
+    ...ghEnv,
     OKLOOM_CLAUDE: fakeClaude,
     OKLOOM_FAKE_CLAUDE_SCRIPT: claudeScript,
-    OKLOOM_GH: fakeGh,
-    OKLOOM_FAKE_GH_STATE: state,
   });
   assert.equal(result.code, 0, result.detail);
   assert.match(
@@ -476,33 +490,52 @@ test("既存の CLAUDE.md は書き換えず、案を .okloom/proposals/ に置�
   );
   const [pr] = ghState(state).pullRequests ?? [];
   assert.ok(pr);
+  assert.match(
+    result.stdout,
+    /ベースのブランチ: origin\/main（origin の HEAD から（git ls-remote））/,
+    result.detail,
+  );
+  assert.equal(pr.base, "main");
   assert.equal(git(["show", `${pr.head}:CLAUDE.md`], origin), "# 手で書いた地図\n\n既存の説明。");
   assert.match(git(["show", `${pr.head}:.okloom/proposals/CLAUDE.md`], origin), /リポジトリの地図/);
   assert.match(pr.body, /既存のファイルとの差分/);
   assert.match(pr.body, /-# 手で書いた地図/);
   assert.match(pr.body, /\+# このリポジトリ：リポジトリの地図/);
-});
 
-test("claude の下書きの形が違えば、何も push せず PR も作らない", () => {
-  const { origin, repo, state } = setUp("invalid");
-  const before = snapshotLocal(repo);
-  const broken = structuredClone(draft);
-  const project = broken.projects[0];
-  assert.ok(project);
-  project.map.push({ path: "src/missing.ts", description: "ないファイル" });
-  const claudeScript = script("invalid-claude", { runs: [{ structuredOutput: broken }] });
-  const result = okloom(["--project-layer", "--run"], repo, {
-    OKLOOM_CLAUDE: fakeClaude,
-    OKLOOM_FAKE_CLAUDE_SCRIPT: claudeScript,
-    OKLOOM_GH: fakeGh,
-    OKLOOM_FAKE_GH_STATE: state,
-  });
-  assert.equal(result.code, 1, result.detail);
-  assert.match(result.stderr, /src\/missing\.ts はありません/, result.detail);
-  assert.match(result.stderr, /何も push していません/, result.detail);
-  assert.deepEqual(ghState(state).pullRequests ?? [], []);
-  assert.equal(git(["branch", "--list", "okloom/*"], origin), "");
-  assert.deepEqual(snapshotLocal(repo), before);
+  // PR の中身で check が通らなければ、PR は作り、本文の頭で知らせて出力を載せる
+  assert.match(
+    result.stdout,
+    /プロジェクト \.: この PR の中身では check が通りません（check の `npm run check` が通らない）/,
+    result.detail,
+  );
+  assert.match(pr.body, /> \*\*この PR の中身では、プロジェクトの check が通りません\*\*/);
+  assert.match(pr.body, /#### プロジェクト `\.`：\*\*通らない\*\*/);
+  assert.match(pr.body, /整形のコマンドが見つからなかったので、整形していない/);
+  assert.match(pr.body, /not formatted: /);
+  assert.deepEqual(pr.labels, ["okloom:needs-review"]);
+
+  // origin の HEAD が読めなければ、gh でリポジトリの既定のブランチを読む
+  git(["symbolic-ref", "HEAD", "refs/heads/nothing"], origin);
+  const viaGh = okloom(["--project-layer"], repo, ghEnv);
+  assert.equal(viaGh.code, 0, viaGh.detail);
+  assert.match(
+    viaGh.stdout,
+    /origin\/main（GitHub のリポジトリの設定から（gh repo view））/,
+    viaGh.detail,
+  );
+
+  // どれでもわからなければ、いまと同じく --base を求める
+  const noGh = { OKLOOM_GH: join(workDir, "no-such-gh.js") };
+  const unknownPlan = okloom(["--project-layer"], repo, noGh);
+  assert.equal(unknownPlan.code, 0, unknownPlan.detail);
+  assert.match(unknownPlan.stdout, /わからないので --base で指定する/, unknownPlan.detail);
+  const unknown = okloom(["--project-layer", "--run"], repo, noGh);
+  assert.equal(unknown.code, 1, unknown.detail);
+  assert.match(
+    unknown.stderr,
+    /origin の既定のブランチがわかりません: [^\n]*置き場所（gh・glab）でもわかりませんでした[\s\S]*--base でベースのブランチを指定する/,
+    unknown.detail,
+  );
 });
 
 test("確定と報告の前は断り、一緒に使えないオプションも断る", () => {
@@ -525,57 +558,6 @@ test("確定と報告の前は断り、一緒に使えないオプションも�
   refused(["--project-layer"], /--commands --run/);
   refused(["--project-layer", "--commands"], /一緒に使えません/);
   refused(["--base", "main"], /--project-layer・--scaffold・--first-e2e のどれかと一緒に/);
-});
-
-test("origin/HEAD がなくても、origin の既定のブランチを見つけて、見つけた方法を示す（#194）", () => {
-  const { origin, repo, state } = setUp("nohead", { setHead: false });
-  assert.equal(
-    spawnSync("git", ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], { cwd: repo }).status,
-    1,
-  );
-  const ghEnv = { OKLOOM_GH: fakeGh, OKLOOM_FAKE_GH_STATE: state };
-
-  // 1. git ls-remote で origin の HEAD を読む
-  const plan = okloom(["--project-layer"], repo, ghEnv);
-  assert.equal(plan.code, 0, plan.detail);
-  assert.match(plan.stdout, /origin\/main（origin の HEAD から（git ls-remote））/, plan.detail);
-  const claudeScript = script("nohead-claude", { runs: [{ structuredOutput: draft }] });
-  const result = okloom(["--project-layer", "--run"], repo, {
-    ...ghEnv,
-    OKLOOM_CLAUDE: fakeClaude,
-    OKLOOM_FAKE_CLAUDE_SCRIPT: claudeScript,
-  });
-  assert.equal(result.code, 0, result.detail);
-  assert.match(
-    result.stdout,
-    /ベースのブランチ: origin\/main（origin の HEAD から（git ls-remote））/,
-    result.detail,
-  );
-  const [pr] = ghState(state).pullRequests ?? [];
-  assert.equal(pr?.base, "main");
-
-  // 2. origin の HEAD が読めなければ、gh でリポジトリの既定のブランチを読む
-  git(["symbolic-ref", "HEAD", "refs/heads/nothing"], origin);
-  const viaGh = okloom(["--project-layer"], repo, ghEnv);
-  assert.equal(viaGh.code, 0, viaGh.detail);
-  assert.match(
-    viaGh.stdout,
-    /origin\/main（GitHub のリポジトリの設定から（gh repo view））/,
-    viaGh.detail,
-  );
-
-  // 3. どれでもわからなければ、いまと同じく --base を求める
-  const noGh = { OKLOOM_GH: join(workDir, "no-such-gh.js") };
-  const unknownPlan = okloom(["--project-layer"], repo, noGh);
-  assert.equal(unknownPlan.code, 0, unknownPlan.detail);
-  assert.match(unknownPlan.stdout, /わからないので --base で指定する/, unknownPlan.detail);
-  const unknown = okloom(["--project-layer", "--run"], repo, noGh);
-  assert.equal(unknown.code, 1, unknown.detail);
-  assert.match(
-    unknown.stderr,
-    /origin の既定のブランチがわかりません: [^\n]*置き場所（gh・glab）でもわかりませんでした[\s\S]*--base でベースのブランチを指定する/,
-    unknown.detail,
-  );
 });
 
 test("設定を作れないときは、PR を作らずに足りないものと次にすることを示して失敗で終わる（#194）", () => {
@@ -617,40 +599,4 @@ test("設定を作れないときは、PR を作らずに足りないものと�
   assert.deepEqual(ghState(state).pullRequests ?? [], []);
   assert.equal(git(["branch", "--list", "okloom/*"], origin), "");
   assert.deepEqual(snapshotLocal(repo), before);
-});
-
-test("init の場所がサブディレクトリでも、整形の後は worktree の全体を戻し、Okloom のファイルだけをコミットする", () => {
-  const shared = makeOutside(join(workDir, "outside-sub"), { "a.txt": "外\n" });
-  const { origin, repo, state } = setUp("sub", {
-    sub: "app",
-    scripts: { check: "node scripts/check.cjs", format: "node scripts/fmt.cjs --write" },
-    files: {
-      // 整形の後も、init の場所の中と外の管理しているファイルが元のままか
-      "scripts/check.cjs":
-        'const fs = require("node:fs");\nif (fs.readFileSync("../shared/a.txt", "utf8").trim() !== "a" || fs.readFileSync("docs/a.txt", "utf8").trim() !== "a") process.exit(1);\n',
-      "scripts/fmt.cjs": `${shared.linkCode("../shared")}\n${shared.linkCode("docs")}\n`,
-      "docs/a.txt": "a\n",
-      "../shared/a.txt": "a\n",
-    },
-  });
-  const result = okloom(["--project-layer", "--run"], repo, {
-    OKLOOM_CLAUDE: fakeClaude,
-    OKLOOM_FAKE_CLAUDE_SCRIPT: script("sub-claude", { runs: [{ structuredOutput: draft }] }),
-    OKLOOM_GH: fakeGh,
-    OKLOOM_FAKE_GH_STATE: state,
-  });
-  assert.equal(result.code, 0, result.detail);
-  assert.match(result.stdout, /npm run format: 通る/, result.detail);
-  assert.doesNotMatch(result.stdout, /check が通りません/, result.detail);
-  shared.assertKept(result.detail);
-  const [pr] = ghState(state).pullRequests ?? [];
-  assert.ok(pr, result.detail);
-  assert.deepEqual(git(["diff", "--name-only", "main", pr.head], origin).split("\n").sort(), [
-    ".github/ISSUE_TEMPLATE/incident.yml",
-    "app/.claude/skills/verify/SKILL.md",
-    "app/.okloom/config.json",
-    "app/.okloom/readiness.json",
-    "app/.okloom/stack.json",
-    "app/CLAUDE.md",
-  ]);
 });
