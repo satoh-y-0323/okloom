@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { validateConfig } from "./config.ts";
 import { parseFirstE2eDeclaration } from "./first-e2e.ts";
-import { checkFirstE2e, type FirstE2eCheckResult } from "./first-e2e-check.ts";
+import { checkFirstE2e, type FirstE2eCheckResult, leftoverProblems } from "./first-e2e-check.ts";
 import { openSandbox } from "./sandbox.ts";
 import { APP, BREAK_ADD, declaration, e2eScript } from "./testing/first-e2e-fixture.ts";
 import { makeOutside } from "./testing/outside-link.ts";
@@ -125,12 +125,35 @@ test("プロセスを残す E2E は不合格にし、残ったものを止める
       "first-e2e/run.mjs": `import { spawn } from "node:child_process";
 ${e2eScript(false).replace(
   "process.exit(failed",
-  `spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" }).unref();
+  `spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "x", "--token=abcd1234efgh5678"], { detached: true, stdio: "ignore" }).unref();
 process.exit(failed`,
 )}`,
     },
   });
-  assert.match(result.problems.join(), /プロセスが \d+ 個残っていました/);
+  // どれが残ったかが、PID とコマンド（秘密は伏せる）で分かる
+  assert.match(
+    result.problems.join(),
+    /プロセスが \d+ 個残っていました。Okloom が止めたもの \d+ 個: .*PID \d+（.*setInterval.*--token=\[REDACTED\]/,
+  );
+  // 実行記録（result.json）には、残ったもののすべてを残す
+  assert.deepEqual(
+    result.leftovers.map((item) => item.run),
+    ["そのままで 1 回目"],
+  );
+  assert.match(result.leftovers[0]?.processes.map((p) => p.command).join() ?? "", /setInterval/);
+  assert.doesNotMatch(JSON.stringify(result), /abcd1234efgh5678/);
+});
+
+test("残ったプロセスの文は、止めたものと止められなかったものを分け、多ければ最初の数件と残りの数にする（#450）", () => {
+  const item = (pid: number, stopped: boolean) =>
+    ({ pid, command: `node ${pid}.js`, foundBy: "job", stopped }) as const;
+  assert.deepEqual(leftoverProblems([]), []);
+  assert.deepEqual(
+    leftoverProblems([...[1, 2, 3, 4, 5, 6, 7].map((n) => item(n, true)), item(8, false)]),
+    [
+      "E2E の後に、プロセスが 8 個残っていました。Okloom が止めたもの 7 個: PID 1（node 1.js）、PID 2（node 2.js）、PID 3（node 3.js）、PID 4（node 4.js）、PID 5（node 5.js）、ほか 2 件。止められなかったもの 1 個: PID 8（node 8.js）",
+    ],
+  );
 });
 
 test("利用者のデータの置き場所が変われば不合格にする", async () => {
