@@ -15,7 +15,12 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PACKAGE_NAME, parseSecurityDeprecation, SECURITY_PREFIX } from "./deprecation.ts";
+import {
+  PACKAGE_NAME,
+  PLUGIN_UPDATE_COMMANDS,
+  parseSecurityDeprecation,
+  SECURITY_PREFIX,
+} from "./deprecation.ts";
 
 export const DEFAULT_REGISTRY = "https://registry.npmjs.org/";
 /** 問い合わせの時間の上限。届かないときに起動を大きく遅らせない */
@@ -233,7 +238,7 @@ export type VersionCheck = {
   readonly queried: boolean;
 };
 
-const UPGRADE = `npm install -g ${PACKAGE_NAME}@latest、プラグインは claude plugin update ${PACKAGE_NAME}@${PACKAGE_NAME}`;
+const UPGRADE = `npm install -g ${PACKAGE_NAME}@latest、プラグインは ${PLUGIN_UPDATE_COMMANDS.join(" と ")}`;
 
 function decide(
   status: VersionStatus,
@@ -343,9 +348,9 @@ export function commandAccess(args: readonly string[]): Access {
       return rest[0] === "send" && !has("--dry-run") ? "write" : "read";
     case "rules":
       return rest[0] === "check" || !has("--run") ? "read" : "write";
-    // 組織パックは、写す（add・update）ときだけ作業ツリーを書き換える（M7 #236）
+    // 組織パックは、見るだけの show・validate のほかは、写しか設定を書き換える（M7 #236・#447）
     case "pack":
-      return rest[0] === "add" || rest[0] === "update" ? "write" : "read";
+      return ["add", "update", "rollback", "prune"].includes(rest[0] ?? "") ? "write" : "read";
     // 性能の改善案は、--run で Issue を作るときだけ書き換える（#306）
     case "perf":
       return rest[0] === "propose" && has("--run") ? "write" : "read";

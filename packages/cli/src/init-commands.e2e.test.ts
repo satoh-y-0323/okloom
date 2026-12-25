@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import type { ReadinessFile } from "./readiness.ts";
@@ -79,7 +79,8 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
       packages: { "": { name: "app" } },
     }),
     "scripts/ok.cjs": "process.exit(0);\n",
-    "scripts/fail.cjs": "console.error('lint の誤り'); process.exit(1);\n",
+    "scripts/fail.cjs":
+      "console.error('lint の誤り: ' + __filename + ' ' + require('node:os').homedir()); process.exit(1);\n",
     // 2 回目だけ落ちる（数えるファイルは worktree の中に作る）
     "scripts/flaky.cjs":
       "const fs = require('node:fs');\nconst n = fs.existsSync('.flaky-count') ? Number(fs.readFileSync('.flaky-count', 'utf8')) : 0;\nfs.writeFileSync('.flaky-count', String(n + 1));\nprocess.exit(n === 1 ? 1 : 0);\n",
@@ -192,6 +193,12 @@ test("--commands は計画だけを示し、--run で一時的な worktree の�
     ...(modes === undefined ? {} : { modes }),
   });
   assert.deepEqual(project.configProblems, []);
+  // コミットするファイルなので、出力の中の手元のパスは直す（#447）
+  const lint = project.commands.find((c) => c.command === "npm run lint");
+  assert.match(lint?.attempts[0]?.outputTail ?? "", /lint の誤り: scripts[\\/]fail\.cjs ~/);
+  for (const path of [homedir(), worktree]) {
+    assert.ok(!JSON.stringify(report).includes(JSON.stringify(path).slice(1, -1)), run.detail);
+  }
 
   // 手元に書いたのは .okloom/ の下だけで、動かしたコマンドの跡は残らない
   assert.equal(

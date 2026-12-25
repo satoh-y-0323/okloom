@@ -29,6 +29,10 @@
  * 要るときは、人が読み取り専用のトークンを `OKLOOM_READ_<名前>` でランナーの環境に置く。その値だけを元の名前に写して渡し、
  * 別名そのものはどこにも渡さない。別名が効くのは REGISTRY_READ_ENV の名前だけ。トークンの権限は Okloom には確かめられない。
  *
+ * git の設定用の環境変数（`GIT_CONFIG_COUNT` の組・`GIT_CONFIG_PARAMETERS`。#447）は、認証情報に当たる項目だけを除く
+ * （git-env.ts）。パスワードを答えるプログラム（`GIT_ASKPASS`・`core.askPass`・`SSH_ASKPASS`）は git に使わせず、端末でも
+ * 聞かせない。SSH のエージェントと鍵は、依存を取るのに使うプロジェクトがあるので残す。
+ *
  * 限り：docker のログインと、`~/.npmrc`・`~/.cargo`・`~/.m2`・`~/.nuget`・`~/.pypirc`・`~/.gem`・`~/.netrc` は、依存の
  * 取得や道具の動きを変えずには動かせないので、ここでは守れない（1 層目で止める。docs/decisions.md「#418」）。
  * Cloudflare の wrangler がログインで手元に保存する認証情報は、置き場所を OS をまたいで環境変数で動かせない
@@ -37,6 +41,7 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { passedReadTokens, READ_TOKENS_ENV } from "./config.ts";
+import { dropsGitSettings, withoutGitCredentials } from "./git-env.ts";
 
 /** クラウドの種類（claude の認証のために残す単位） */
 export type Cloud = "aws" | "google" | "azure" | "cloudflare" | "other";
@@ -192,6 +197,8 @@ const CLOUD_CREDENTIAL_PREFIXES: readonly (readonly [string, Cloud])[] = [
   ["TWINE_", "other"],
   ["UV_PUBLISH_", "other"],
   ["PDM_PUBLISH_", "other"],
+  // エディターが GIT_ASKPASS のプログラムに渡す、ログインの窓口（#447）
+  ["VSCODE_GIT_", "other"],
   ["POETRY_PYPI_TOKEN_", "other"],
 ];
 
@@ -216,6 +223,9 @@ export const CLOUD_CONFIG_ENV: Readonly<Record<string, readonly [Cloud, string]>
 const CLOUD_FIXED_ENV: Readonly<Record<string, readonly [Cloud, string]>> = {
   AWS_EC2_METADATA_DISABLED: ["aws", "true"],
   NO_GCE_CHECK: ["google", "True"],
+  // 空なら、git は core.askPass と SSH_ASKPASS も使わない（https://git-scm.com/docs/gitcredentials）。#447
+  GIT_ASKPASS: ["other", ""],
+  GIT_TERMINAL_PROMPT: ["other", "0"],
 };
 
 /** 設定ファイルの置き場所を向ける、ない場所 */
@@ -338,9 +348,13 @@ export function readTokensNotice(env: NodeJS.ProcessEnv): string {
  */
 export function withheldTokensNote(env: NodeJS.ProcessEnv): string | null {
   const { withheld } = readTokensOf(env);
-  if (withheld.length === 0) return null;
+  const git = dropsGitSettings(env)
+    ? `環境変数（GIT_CONFIG_COUNT など）で渡された git の設定のうち、認証情報に当たるものと読めない形のものは、コマンドに渡していません。非公開の git の依存を読むのに要るなら、読むだけの SSH の鍵（SSH のエージェントも使えます）を使うか、レジストリから取れるものは読み取り専用のトークンを ${READ_ALIAS_PREFIX}<元の名前> に置いてください（使い方ガイド 3.15）`
+    : null;
+  if (withheld.length === 0) return git;
   const aliases = withheld.map((name) => `${READ_ALIAS_PREFIX}${name}`).join("・");
-  return `環境変数 ${withheld.join("・")} は、公開にも使えるトークンなのでコマンドに渡していません。非公開の依存を読むのに要るなら、読み取り専用のトークンを ${aliases} に置いてください（使い方ガイド 3.15）`;
+  const tokens = `環境変数 ${withheld.join("・")} は、公開にも使えるトークンなのでコマンドに渡していません。非公開の依存を読むのに要るなら、読み取り専用のトークンを ${aliases} に置いてください（使い方ガイド 3.15）`;
+  return git === null ? tokens : `${tokens}\n${git}`;
 }
 
 export type CloudEnvOptions = {
@@ -391,7 +405,7 @@ export function withoutCloudCredentials(
   const passed: string[] = [];
 
   const result: NodeJS.ProcessEnv = {};
-  for (const [name, value] of Object.entries(env)) {
+  for (const [name, value] of Object.entries(withoutGitCredentials(env, platform))) {
     const key = keyOf(name, platform);
     if (key === READ_TOKENS_ENV || aliases.has(key)) continue;
     if (matchesName(REGISTRY_READ_ENV, name, platform)) {

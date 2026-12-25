@@ -68,6 +68,26 @@ function pathSource(path: string): string | null {
   return `${FILE_URL}${head}${SEP}${parts.join(SEP)}`;
 }
 
+/** 全体か、ドライブのコロンだけを URL の符号化で書いたパスを照らす形。名前が 1 つだけなら null */
+function encodedPathSource(path: string): string | null {
+  const drive = /^([A-Za-z]):(?=[\\/])/.exec(path)?.[1]?.toLowerCase();
+  const names = path
+    .slice(drive === undefined ? 0 : 2)
+    .split(/[\\/]+/)
+    .filter((name) => name !== "");
+  if (names.length < 2) return null;
+  const sep = "(?:%(?:5[Cc]|2[Ff]))+";
+  const parts = names.map((name) => escapeRegExp(encodeURIComponent(name)));
+  const end = "(?![A-Za-z0-9_-])";
+  if (drive === undefined) return `${sep}${parts.join(sep)}${end}`;
+  const either = `[${drive}${drive.toUpperCase()}]`;
+  const plain = names.map(
+    (name) =>
+      `(?:${[name, encodeURI(name), encodeURIComponent(name)].map(escapeRegExp).join("|")})`,
+  );
+  return `(?:${either}(?::|%3[Aa])${sep}${parts.join(sep)}|${either}%3[Aa]${SEP}${plain.join(SEP)})${end}`;
+}
+
 /** ディレクトリの入っているリポジトリの、作業ツリーと元の作業ツリー（worktree のとき） */
 function repositoryRoots(cwd: string): string[] {
   let top = resolve(cwd);
@@ -94,7 +114,7 @@ function repositoryRoots(cwd: string): string[] {
 
 /**
  * 手元のパスを直す関数を作る。cwd は対象のリポジトリの中のディレクトリ。knownOnly なら、この機械に実際にある場所
- * （リポジトリ・worktree・家のディレクトリ）だけを直し、`/home/…` のような形だけでは直さない
+ * （リポジトリ・worktree・家のディレクトリ。URL の符号化で書いたものも）だけを直し、`/home/…` のような形だけでは直さない
  */
 export function createPathHider(input: {
   readonly cwd: string;
@@ -153,6 +173,13 @@ export function createPathHider(input: {
           pattern: new RegExp(`${START}${source}${END}(${SEP})?`, flags),
           replace: (_match, sep) => (sep === undefined ? whole : inside),
         });
+      }
+      const encoded =
+        input.knownOnly === true && (kind === "relative" || kind === "home")
+          ? encodedPathSource(path)
+          : null;
+      if (encoded !== null) {
+        rules.push({ pattern: new RegExp(encoded, flags), replace: () => HIDDEN_PATH });
       }
       if (kind === "relative" || kind === "home") {
         // claude の記録の置き場所の名前（パスの記号を `-` にしたもの）

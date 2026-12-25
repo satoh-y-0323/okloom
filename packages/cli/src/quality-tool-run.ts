@@ -146,7 +146,7 @@ function spawnTool(
     const env = projectCommandEnv(withoutCloudCredentials(options.env), argv.join(" "));
     // 結果として読む標準出力は、渡したトークンの値だけを伏せる（形が崩れないように）。ログと理由の文は、秘密の形も伏せる
     const redact = readTokenRedactor(env) ?? ((text: string) => text);
-    const redactLog = createOutputRedactor({ ...options.env, ...env });
+    const redactLog = createOutputRedactor(options.env, env);
     let stdout = "";
     let stderr = "";
     let child: ChildProcess;

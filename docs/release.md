@@ -133,7 +133,7 @@ Okloom の npm の CLI（パッケージ `okloom`）と Claude Code プラグイ
    表示される文の例：
 
    ```text
-   Security vulnerability GHSA-xxxx-xxxx-xxxx. Upgrade to okloom 0.1.3 or later (npm install -g okloom@latest) and update the Claude Code plugin (claude plugin update okloom@okloom). Details: https://github.com/satoh-y-0323/okloom/security/advisories/GHSA-xxxx-xxxx-xxxx
+   Security vulnerability GHSA-xxxx-xxxx-xxxx. Upgrade to okloom 0.1.3 or later (npm install -g okloom@latest) and the plugin (claude plugin marketplace update okloom, then claude plugin update okloom@okloom). Details: https://github.com/satoh-y-0323/okloom/security/advisories/GHSA-xxxx-xxxx-xxxx
    ```
 
 2. npm にログインする。前のログインは切れていることがある。PowerShell が `npm`（`npm.ps1`）を「スクリプトの実行が無効」と断るときは、この節の `npm` を `npm.cmd` にする

@@ -104,6 +104,9 @@ if (!render().includes("<li>")) process.exit(1);
 mkdirSync("poc/evidence", { recursive: true });
 writeFileSync("poc/evidence/screen.png", Buffer.from("89504e470d0a1a0a", "hex"));
 writeFileSync("poc/evidence/metrics.json", JSON.stringify({ startup_ms: ${startupMs} }));
+writeFileSync("poc/evidence/run.log", "GET / 200\\n");
+writeFileSync("poc/evidence/report.json", JSON.stringify({ rootDir: process.cwd() }));
+writeFileSync("poc/evidence/trace.zip", Buffer.from("504b030414000000", "hex"));
 `;
   return {
     expect: {
@@ -153,6 +156,29 @@ if (!render().includes("<li>")) process.exit(1);
     costUsd: 0.5,
   };
 }
+
+const HIDDEN = `glpat-${"aB3x".repeat(6)}`;
+/** 載せられない証拠だけを作る試作 */
+const allWithheld = (name: string): FakeRun => {
+  const run = issuePrototype(name, true);
+  const smoke = (run.writeFiles?.["smoke.mjs"] ?? "")
+    .replace("screen.png", `${HIDDEN}.txt`)
+    .replace(/Buffer\.from\([^)]*\)/, '"ok"');
+  return { ...run, writeFiles: { ...run.writeFiles, "smoke.mjs": smoke } };
+};
+/** 証拠を自分でコミットしてから消す試作 */
+const committedThenRemoved = (name: string): FakeRun => {
+  const run = issuePrototype(name, true);
+  return {
+    ...run,
+    writeFiles: { ...run.writeFiles, "poc/evidence/note.log": `${HIDDEN}\n` },
+    commands: [
+      ...(run.commands ?? []),
+      ["git", "rm", "--quiet", "poc/evidence/note.log"],
+      ["git", "commit", "--quiet", "-m", "消す"],
+    ],
+  };
+};
 
 /** やり直しの作業役：何も変えずに終わる */
 function retry(): FakeRun {
@@ -254,6 +280,8 @@ writeFileSync(
       // Issue にスモークテストを書いた PoC：B の試作はスモークテストに落ち続け、やり直しの上限で作れなかったとなる
       "案 A「表で出す」": [issuePrototype("表で出す", true), evaluator("表で出した", 5)],
       "案 B「壊れた試作」": [issuePrototype("壊れた試作", false), retry(), retry()],
+      "案 A「載らない証拠」": [allWithheld("載らない証拠"), evaluator("動いた", 5)],
+      "案 B「自分でコミット」": [committedThenRemoved("自分でコミット"), evaluator("動いた", 5)],
       // どの案もスモークテストに落ち続ける PoC
       "案 A「動かない一」": [issuePrototype("動かない一", false), retry(), retry()],
       "案 B「動かない二」": [issuePrototype("動かない二", false), retry(), retry()],
@@ -318,6 +346,7 @@ test("PoC の Issue から、案ごとの試作を別々のブランチで作り
   // 証拠のコミットに入るのは、検証ゲートで集めた証拠だけ。外のファイルは変わらない
   assert.deepEqual(git(["diff", "--name-only", `${a}~1`, a], remote).split("\n"), [
     "poc/evidence/metrics.json",
+    "poc/evidence/run.log",
     "poc/evidence/screen.png",
   ]);
   assert.equal(git(["cat-file", "-s", `${a}:poc/evidence/screen.png`], remote), "8");
@@ -335,6 +364,17 @@ test("PoC の Issue から、案ごとの試作を別々のブランチで作り
     ),
     comment,
   );
+  // 手元のパスの入った報告と、中を確かめられない zip は載せずに、コメントと端末で知らせる（#447）
+  assert.match(
+    comment,
+    /- ブランチに載せなかった証拠: `poc\/evidence\/report\.json`（手元の絶対パス。/,
+  );
+  assert.match(
+    comment,
+    /- ブランチに載せなかった証拠: `poc\/evidence\/trace\.zip`（中を確かめられない形。/,
+  );
+  assert.ok(!comment.includes(home), comment);
+  assert.match(result.stderr, /証拠 poc\/evidence\/report\.json は、ブランチに載せませんでした/);
   assert.match(comment, /素の HTML は速く表示した/);
   assert.match(comment, /## 選んだ案/);
   const data = parseComparisonData(comment);
@@ -371,6 +411,33 @@ test("PoC の Issue から、案ごとの試作を別々のブランチで作り
   const workers = calls.filter((c) => c.prompt.includes("あなたは Okloom の作業役です"));
   assert.equal(workers.length, 2);
   for (const call of workers) assert.equal(call.env.OKLOOM_POC, "7");
+});
+
+test("案を選ぶコメントを読めなければ、書き直しの案内を 1 回だけ書く。案内を書いたかは、書き込み権限のある人のコメントで見る（#447）", () => {
+  setState((value) => {
+    const issue = value.issues.find((i) => i.number === 7);
+    assert.ok(issue);
+    issue.replies = [
+      {
+        id: "IC_choice",
+        body: "## 選んだ案\nZ\n\n## 理由\nよい",
+        createdAt: "2099-01-01T00:00:00Z",
+      },
+      {
+        body: "<!-- okloom:poc-invalid IC_choice -->\n読めませんでした",
+        author: "stranger",
+        createdAt: "2099-01-01T01:00:00Z",
+      },
+    ];
+  });
+  const notices = (): number =>
+    (issueOf(7).comments ?? []).filter((c) => c.includes("okloom:poc-invalid IC_choice")).length;
+  for (const _ of [1, 2]) {
+    const result = poc("--issue", "7");
+    assert.equal(result.status, 0, result.detail);
+    assert.match(result.stdout, /案を選ぶコメントを読めませんでした/, result.detail);
+    assert.equal(notices(), 1, result.detail);
+  }
 });
 
 test("書き込み権限のある人が選んだ案から ADR の PR を作り、選ばれなかった試作を片付ける", () => {
@@ -665,3 +732,48 @@ test("見出しの足りない PoC の Issue は、作業役を起動せずに�
 function readdirNames(path: string): string[] {
   return existsSync(path) ? readdirSync(path) : [];
 }
+
+test("証拠を 1 つも載せなかった案は表と節にそう書き、作業役が載せられない証拠をコミットした試作は push しない（#447）", () => {
+  setState((s) => {
+    s.issues.push({
+      number: 47,
+      title: "載せられない証拠の PoC",
+      body: `${POC_BODY.replace("素の HTML", "載らない証拠").replace("クライアントで描く", "自分でコミット")}
+## スモークテスト
+\`\`\`shell
+node smoke.mjs
+\`\`\`
+`,
+      labels: [LABEL_POC],
+    });
+  });
+  const result = poc("--issue", "47");
+  assert.equal(result.status, 0, result.detail);
+  const branches = remoteBranches().filter((name) => name.startsWith("okloom/poc-47-"));
+  assert.equal(branches.length, 1, branches.join(", "));
+  assert.match(branches[0] ?? "", /^okloom\/poc-47-a-/);
+  const comment = (issueOf(47).comments ?? []).find((c) => c.startsWith(COMPARISON_MARKER));
+  assert.ok(comment, result.detail);
+  assert.match(comment, /\| A：載らない証拠 \| 動いた（証拠は載せていません） \|/);
+  assert.match(comment, /この案の証拠は、ブランチに 1 つも載せていません/);
+  assert.match(comment, /\| B：自分でコミット \| 作れなかった \|.*（push なし）/);
+  assert.match(
+    comment,
+    /ブランチに載せなかった証拠: `poc\/evidence\/note\.log`（秘密の値。作業役がコミットしていた/,
+  );
+  // 名前に入った値は、コメントにも端末にも出さない
+  assert.ok(!comment.includes(HIDDEN), comment);
+  assert.ok(!result.stderr.includes(HIDDEN), result.stderr);
+  // すべての一覧は実行記録に残す
+  const runs = join(runsDirOf(user), "..", "poc", "47");
+  const lists = readdirNames(runs).map((id) =>
+    readFileSync(join(runs, id, "withheld-evidence.json"), "utf8"),
+  );
+  assert.equal(lists.length, 2);
+  assert.ok(
+    lists.some((text) => text.includes("poc/evidence/note.log")),
+    lists.join(),
+  );
+  assert.ok(!lists.join().includes(HIDDEN), lists.join());
+  assert.match(result.stderr, /証拠 poc\/evidence\/\S*REDACTED\S* は、ブランチに載せませんでした/);
+});

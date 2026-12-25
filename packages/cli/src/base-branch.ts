@@ -1,3 +1,15 @@
+/**
+ * `okloom init --project-layer`・`okloom rules`・`okloom misses`・`okloom incident-cases`・`okloom run` などが
+ * ベースにするブランチを決める（docs/decisions.md「#194」「#212」）。
+ *
+ * `--base` がなければ、origin の既定のブランチを次の順に探し、最初に見つかったものを使う。
+ *
+ * 1. 手元の `refs/remotes/origin/HEAD`（clone したリポジトリにはある。ネットワークを使わない）
+ * 2. `git ls-remote --symref origin HEAD`（`git init` から push したリポジトリには 1 がない。git だけで origin に聞く）
+ * 3. 置き場所の既定のブランチ（2 で origin の HEAD が読めないとき。GitHub は `gh repo view`、GitLab は `glab api` で聞く）
+ *
+ * origin がなければ探さない。見つけた方法を表示に使い、見つからないときだけ `--base` を求める。
+ */
 import { openForge } from "./open-forge.ts";
 import { runGit } from "./worktree-guard.ts";
 

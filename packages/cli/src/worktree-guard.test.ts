@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { LINK_KINDS, linkTarget } from "./testing/outside-link.ts";
+import { waitUntil } from "./testing/wait.ts";
 import {
   assertCloneSettled,
   assertRefsExpected,
@@ -513,6 +514,78 @@ test("変換の道具には、認証情報を渡さない。接続の要る git 
   git(repo, "config", "core.sshCommand", `echo "$AWS_SECRET_ACCESS_KEY$OTHER" > '${seen}'; false`);
   runGit(["ls-remote", "ssh://git.example.test/x"], { cwd: worktree, env });
   assert.equal(readFileSync(seen, "utf8").trim(), "cloudother");
+});
+
+/** 届いたリクエストの行と Authorization のヘッダーを log に書き、いつも 401 を返すサーバー */
+const AUTH_SERVER = `
+const [port, log] = process.argv.slice(1);
+const fs = require("node:fs");
+require("node:http")
+  .createServer((request, response) => {
+    fs.appendFileSync(log, request.url + " " + (request.headers.authorization ?? "なし") + "\\n");
+    response.writeHead(401, { "www-authenticate": "Basic realm=x" }).end();
+  })
+  .listen(0, "127.0.0.1", function () {
+    fs.writeFileSync(port + ".tmp", String(this.address().port));
+    fs.renameSync(port + ".tmp", port);
+  });
+`;
+
+test("環境変数で渡された git の認証情報も、変換の道具には渡さず、ランナーの fetch と push では働く（#447）", async (t) => {
+  const { repo, worktree } = setup();
+  const seen = join(repo, "..", "seen-config.txt").replaceAll("\\", "/");
+  git(
+    repo,
+    "config",
+    "filter.x.clean",
+    `git config --get-regexp '(extraheader|^okloom[.])' > '${seen}'; cat`,
+  );
+  git(repo, "config", "filter.x.smudge", "cat");
+  writeFileSync(join(worktree, ".gitattributes"), "*.txt filter=x\n");
+  const [portFile, log] = [join(repo, "..", "port"), join(repo, "..", "requests.txt")];
+  const server = spawn(process.execPath, ["-e", AUTH_SERVER, portFile, log], { stdio: "ignore" });
+  t.after(() => server.kill());
+  await waitUntil("サーバーが待ち受けるの", () => existsSync(portFile));
+  const url = `http://127.0.0.1:${readFileSync(portFile, "utf8")}/`;
+  guardWorktree(worktree);
+  writeFileSync(join(worktree, "app", "a.txt"), "b\n");
+  const env = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_CONFIG_COUNT: "3",
+    GIT_CONFIG_KEY_0: `http.${url}.extraheader`,
+    GIT_CONFIG_VALUE_0: "Authorization: Bearer sample",
+    GIT_CONFIG_KEY_1: "okloom.probe",
+    GIT_CONFIG_VALUE_1: "1",
+    GIT_CONFIG_KEY_2: "credential.helper",
+    GIT_CONFIG_VALUE_2: "",
+  };
+  assert.equal(runGit(["add", "-A"], { cwd: worktree, env }).status, 0);
+  assert.equal(readFileSync(seen, "utf8").trim(), "okloom.probe 1");
+  for (const command of ["fetch", "push"]) {
+    writeFileSync(log, "");
+    const result = runGit([command, `${url}x.git`, "HEAD:refs/heads/x"], { cwd: worktree, env });
+    assert.match(readFileSync(log, "utf8"), /^\S+ Bearer sample\n/, result.stderr);
+  }
+  // パスワードを答えるプログラムも、ランナーの接続では、利用者が渡したものをそのまま使う
+  const ask = join(repo, "..", "ask.sh");
+  writeFileSync(ask, "#!/bin/sh\necho sample\n", { mode: 0o755 });
+  const { GIT_TERMINAL_PROMPT: _, ...asking } = env;
+  for (const command of ["fetch", "push"]) {
+    writeFileSync(log, "");
+    const result = runGit([command, `${url}x.git`, "HEAD:refs/heads/x"], {
+      cwd: worktree,
+      env: {
+        ...asking,
+        GIT_ASKPASS: ask,
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "credential.helper",
+        GIT_CONFIG_VALUE_0: "",
+      },
+    });
+    const basic = Buffer.from("sample:sample").toString("base64");
+    assert.ok(readFileSync(log, "utf8").includes(` Basic ${basic}\n`), result.stderr);
+  }
 });
 
 test("リポジトリの中の接続のプログラムは断り、鍵などのファイルは断らない（#438）", () => {

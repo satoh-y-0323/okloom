@@ -5,53 +5,17 @@
  *   （`packages/cli/packs/common/secret-patterns.json`。出典付き）を `[REDACTED]` に置き換える
  * - 長さで切ると、秘密の途中で切れて形で見分けられなくなる。切る前に伏せる（`redactBeforeCut`・`StreamRedactor`）
  */
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { READ_TOKENS_ENV, readTokenRedactor } from "./config.ts";
+import { gitCredentialValues } from "./git-env.ts";
+import {
+  certainShapesIn,
+  looksOrdinary,
+  SECRET_DATA,
+  SECRET_PATTERN_DATA,
+  SECRET_PATTERNS,
+} from "./secret-shapes.ts";
 
-const DATA_FILE = join(
-  dirname(fileURLToPath(import.meta.url)),
-  "..",
-  "packs",
-  "common",
-  "secret-patterns.json",
-);
-
-const DATA = JSON.parse(readFileSync(DATA_FILE, "utf8")) as {
-  /** `_KEY` で終わっても秘密ではない名前の、`_KEY` の前の語 */
-  readonly notSecretKeys: readonly string[];
-  /** `_PASS` で終わっても秘密ではない名前の、`_PASS` の前の語 */
-  readonly notSecretPasses: readonly string[];
-  readonly patterns: readonly {
-    readonly id: string;
-    readonly description: string;
-    readonly pattern: string;
-    readonly flags: string;
-    /** 名前や文脈がなくても秘密とみなせる強い形。`random` は、ふつうの語だけでできた見本を除く */
-    readonly certain?: "always" | "random";
-    readonly sources: readonly {
-      readonly url: string;
-      readonly title: string;
-      readonly retrievedAt: string;
-    }[];
-  }[];
-};
-
-export const SECRET_PATTERN_DATA = DATA.patterns.map((item) => ({
-  ...item,
-  pattern: item.pattern
-    .replaceAll("{{notSecretKeys}}", DATA.notSecretKeys.join("|"))
-    .replaceAll("{{notSecretPasses}}", DATA.notSecretPasses.join("|")),
-}));
-
-/** 形で見分ける秘密。置き換えの `$1` は残す部分（1 つめの括弧がなければ空） */
-export const SECRET_PATTERNS: readonly (readonly [RegExp, string])[] = SECRET_PATTERN_DATA.map(
-  ({ pattern, flags }) => {
-    const keeps = /^\((?!\?)/.test(pattern);
-    return [new RegExp(pattern, flags), keeps ? "$1[REDACTED]" : "[REDACTED]"];
-  },
-);
+export { SECRET_PATTERN_DATA, SECRET_PATTERNS };
 
 const SECRET_NAME =
   /(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|AUTH(?!OR(?!I[ZT]))|COOKIE|SESSION)/i;
@@ -62,7 +26,7 @@ const NOT_SECRET_NAME =
   /^(?:XDG_|DESKTOP_SESSION$|(?:OLD)?PWD$)|BYPASS$|PUBLIC_KEY$|PUBLISHABLE_KEY$/i;
 /** 終わりの語だけが似ている名前（SORT_KEY・ALL_PASS など） */
 const NOT_SECRET_NAME_END = new RegExp(
-  `(?:^|_)(?:(?:${DATA.notSecretKeys.join("|")})_KEY|(?:${DATA.notSecretPasses.join("|")})_PASS)$`,
+  `(?:^|_)(?:(?:${SECRET_DATA.notSecretKeys.join("|")})_KEY|(?:${SECRET_DATA.notSecretPasses.join("|")})_PASS)$`,
   "i",
 );
 
@@ -87,14 +51,18 @@ export function declareSecretEnvNames(names: readonly string[]): void {
 /** 加えた名前の数。伏せる関数を作り直すかを決めるのに使う */
 export const declaredSecretEnvCount = (): number => declaredNames.size;
 
-/** env の、値を伏せる環境変数 */
+/** env の、値を伏せる環境変数と、環境変数で渡された git の設定の中の認証情報 */
 export function secretEnvEntries(env: NodeJS.ProcessEnv): [string, string][] {
-  return Object.entries(env).filter(
+  const named = Object.entries(env).filter(
     (entry): entry is [string, string] =>
       typeof entry[1] === "string" &&
       ((declaredNames.has(entry[0].toUpperCase()) && entry[1].length >= MIN_DECLARED_LENGTH) ||
         (isSecretEnvName(entry[0]) && entry[1].length >= MIN_SECRET_LENGTH)),
   );
+  return [
+    ...named,
+    ...gitCredentialValues(env).filter(([, value]) => value.length >= MIN_SECRET_LENGTH),
+  ];
 }
 
 /** これより短い値は伏せない（短い値は普通の文字列と見分けられず、ほかの文字列まで消してしまう） */
@@ -155,10 +123,11 @@ export function secretValuePattern(
 
 /**
  * 文字列から秘密を伏せる関数を作る。名前が秘密らしい環境変数（`isSecretEnvName`）の値は `[REDACTED:<名前>]`、
- * 形で見分けられる秘密は `[REDACTED]` に置き換える。一度伏せた文字列にもう一度当てても変わらない
+ * 形で見分けられる秘密は `[REDACTED]` に置き換える。一度伏せた文字列にもう一度当てても変わらない。
+ * 環境が 2 つ以上あれば、どれの値も伏せる。git の設定の番号は環境ごとに違うので、1 つに重ねてから渡さない
  */
-export function createRedactor(env: NodeJS.ProcessEnv): (text: string) => string {
-  const found = secretValuePattern(secretEnvEntries(env));
+export function createRedactor(...envs: readonly NodeJS.ProcessEnv[]): (text: string) => string {
+  const found = secretValuePattern(envs.flatMap((env) => secretEnvEntries(env)));
   return (text: string): string => {
     let out = text;
     if (found !== null) {
@@ -169,65 +138,57 @@ export function createRedactor(env: NodeJS.ProcessEnv): (text: string) => string
   };
 }
 
-/** ふつうの語（短い英単語・略語・末尾の短い番号・日付やポートの数字・同じ文字の繰り返し） */
-const WORD = /^(?:[A-Z]?[a-z]{0,12}\d{0,4}|[A-Z]{1,12}\d{0,4}|\d{1,8}|(.)\1*)$/;
-
-/** 英数字の部分が、すべてふつうの語か（`postgres`・`your-token-here` など） */
-const onlyWords = (parts: readonly string[]): boolean => parts.every((part) => WORD.test(part));
-
-/** 環境変数の値が、ふつうの語・日付・パスや URL と見分けられないか。文の中に同じ語があっても、秘密とは言えない */
-function looksOrdinary(value: string): boolean {
-  const parts = value.split(/[^A-Za-z0-9]+/).filter((part) => part !== "");
-  return onlyWords(parts) && (parts.length <= 3 || value.includes("/"));
-}
-
 export type CertainSecret = {
   /** 何の値か。値そのものは入れない */
   readonly what: string;
   readonly index: number;
 };
 
-/**
- * 文の中の、確かに秘密と言えるものだけを見つける関数を作る：強い形（データの `certain`）と、ふつうの語に見えない環境変数の
- * 値。伏せすぎても困らない所では createRedactor を使う
- */
-export function createSecretFinder(env: NodeJS.ProcessEnv): (text: string) => CertainSecret[] {
+/** 文の中の、確かに秘密と言えるもの：強い形と、ふつうの語に見えない環境変数の値。順に見つける */
+function certainSecretScanner(
+  envs: readonly NodeJS.ProcessEnv[],
+): (text: string) => Generator<CertainSecret> {
   const values = secretValuePattern(
-    secretEnvEntries(env).filter(([, value]) => !looksOrdinary(value)),
+    envs.flatMap((env) => secretEnvEntries(env)).filter(([, value]) => !looksOrdinary(value)),
   );
-  return (text) => {
-    const found: CertainSecret[] = [];
+  return function* (text) {
     for (const match of values === null ? [] : text.matchAll(values.pattern)) {
       // 改行のある値の 1 行が、ふつうの語だけのことがある
       if (looksOrdinary(match[0])) continue;
-      found.push({
-        what: `環境変数 ${values?.names.get(match[0]) ?? ""} の値`,
-        index: match.index,
-      });
+      yield { what: `環境変数 ${values?.names.get(match[0]) ?? ""} の値`, index: match.index };
     }
-    for (const { certain, pattern, flags, description } of SECRET_PATTERN_DATA) {
-      if (certain === undefined) continue;
-      const keeps = /^\((?!\?)/.test(pattern);
-      for (const match of text.matchAll(new RegExp(pattern, flags))) {
-        const value = match[0].slice(keeps ? (match[1]?.length ?? 0) : 0);
-        const sample =
-          certain === "random"
-            ? onlyWords(value.split(/[^A-Za-z0-9]+/))
-            : /^(?:[$<{*%]|x+$)/i.test(value);
-        if (!sample) found.push({ what: description.split("。")[0] ?? "", index: match.index });
-      }
-    }
-    return found;
+    yield* certainShapesIn(text);
   };
 }
 
 /**
- * コマンドの出力をログや記録に書く前に伏せる関数を作る。env はコマンドに渡した環境、ほかにランナーの環境の秘密も伏せる。
+ * 文の中の、確かに秘密と言えるものだけを見つける関数を作る。伏せすぎても困らない所では createRedactor を使う
+ */
+export function createSecretFinder(
+  ...envs: readonly NodeJS.ProcessEnv[]
+): (text: string) => CertainSecret[] {
+  const scan = certainSecretScanner(envs);
+  return (text) => [...scan(text)];
+}
+
+/** 確かに秘密と言えるものが 1 つでもあるかを見る関数を作る。大きいファイルのため、1 つ見つけたら終える */
+export function createSecretDetector(
+  ...envs: readonly NodeJS.ProcessEnv[]
+): (text: string) => boolean {
+  const scan = certainSecretScanner(envs);
+  return (text) => scan(text).next().done !== true;
+}
+
+/**
+ * コマンドの出力をログや記録に書く前に伏せる関数を作る。envs は、封じる前の環境とコマンドに渡した環境（後のものが優先）。
+ * ほかにランナーの環境の秘密も伏せる。
  * 読み取り専用のトークン（docs/decisions.md「#418」）は、渡した名前で伏せる
  */
-export function createOutputRedactor(env: NodeJS.ProcessEnv): (text: string) => string {
-  const tokens = readTokenRedactor(env) ?? ((text: string) => text);
-  const redact = createRedactor({ ...process.env, ...env });
+export function createOutputRedactor(
+  ...envs: readonly NodeJS.ProcessEnv[]
+): (text: string) => string {
+  const tokens = readTokenRedactor(Object.assign({}, ...envs)) ?? ((text: string) => text);
+  const redact = createRedactor(process.env, ...envs);
   return (text) => redact(tokens(text));
 }
 

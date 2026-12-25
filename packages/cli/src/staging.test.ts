@@ -199,6 +199,22 @@ test("デプロイが落ちても片付けを動かし、作業役に返す出�
   assert.match(feedback, /デプロイのコマンド（node deploy\.mjs）が落ちました（終了コード 2）/);
 });
 
+test("段のコマンドの出力からも、環境から除いた git の認証情報の値を伏せる", async () => {
+  const hidden = ["Zq7x", "K2mP", "9vLd", "R4tW", "b8Nc"].join("");
+  const s = setup({
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.extraheader",
+    GIT_CONFIG_VALUE_0: `Authorization: Bearer ${hidden}`,
+  });
+  writeFileSync(join(s.work, "leak.txt"), `leaked ${hidden}\n`);
+  writeFileSync(
+    join(s.work, "leak.mjs"),
+    'import { readFileSync } from "node:fs";\nconsole.error(readFileSync("leak.txt", "utf8"));\nprocess.exit(1);\n',
+  );
+  const { failureOutput } = await s.run({ deploy: ["node leak.mjs"] });
+  assert.match(failureOutput ?? "", /leaked \[REDACTED:GIT_CONFIG\]/);
+});
+
 test("起動の確かめが落ちても片付ける", async () => {
   const s = setup({ FAKE_VERIFY_FAIL: "1" });
   const { record } = await s.run();

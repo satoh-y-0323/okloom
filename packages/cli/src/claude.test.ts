@@ -448,7 +448,10 @@ process.exit(spawnSync(process.execPath, ${JSON.stringify([fakeClaude, ...buildA
   assert.equal(refused.ok, false);
   assert.ok(!refused.ok);
   assert.equal(refused.kind, "plugin_outdated");
-  assert.match(refused.reason, /claude plugin update okloom@okloom/);
+  assert.match(
+    refused.reason,
+    /claude plugin marketplace update okloom と claude plugin update okloom@okloom/,
+  );
   // 見るのは最初の init の行だけ
   const init = (dir: string): string =>
     JSON.stringify({ type: "system", subtype: "init", plugins: [{ name: "okloom", path: dir }] });
