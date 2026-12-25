@@ -749,14 +749,39 @@ export function splitCommandLine(text: string): CommandWords[] {
   return commands;
 }
 
-const SCRIPT_SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+const SCRIPT_SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish"]);
 const POWERSHELLS = new Set(["pwsh", "powershell"]);
+
+/**
+ * `npx -c "<文字列>"`・`npm exec --call="<文字列>"` がシェルで動かす文字列。なければ null。
+ * 出典：https://docs.npmjs.com/cli/v11/commands/npm-exec （2026-12-25 に確かめた）
+ */
+export function npxCall(name: string, args: readonly string[]): string | null {
+  if (name !== "npx" && !(name === "npm" && args.some((arg) => arg === "exec" || arg === "x")))
+    return null;
+  const end = args.indexOf("--");
+  const options = end === -1 ? args : args.slice(0, end);
+  for (const [index, arg] of options.entries()) {
+    if (arg === "-c" || arg === "--call") return options[index + 1] ?? null;
+    const joined = /^(?:-c|--call)=(.*)$/s.exec(arg);
+    if (joined !== null) return joined[1] ?? "";
+  }
+  return null;
+}
 
 /** シェルに文字列で渡したコマンド（`sh -c "…"`・`cmd /c …`・`eval …`）。なければ null */
 function nestedScript({ name, args }: Candidate): string | null {
   if (name === "eval") return args.join(" ");
+  const called = npxCall(name, args);
+  if (called !== null) return called;
   if (SCRIPT_SHELLS.has(name)) {
-    const index = args.findIndex((a) => /^-[A-Za-z]*c[A-Za-z]*$/.test(a));
+    if (name === "fish") {
+      const joined = args.find((a) => /^--(?:init-)?command=/.test(a));
+      if (joined !== undefined) return joined.slice(joined.indexOf("=") + 1);
+    }
+    const inline =
+      name === "fish" ? /^(?:-[A-Za-z]*[cC]|--(?:init-)?command)$/ : /^-[A-Za-z]*c[A-Za-z]*$/;
+    const index = args.findIndex((a) => inline.test(a));
     return index === -1 ? null : (args[index + 1] ?? null);
   }
   const index = POWERSHELLS.has(name)

@@ -367,6 +367,7 @@ setup・check・E2E のコマンドは、1 回ごとの時間の上限でも止�
 - `budget.maxMinutes` は自動では延びません。check は 1 回の試行で 2 回（作業役の終わりと検証ゲート）動くので、足りなければ合わせて延ばします。短すぎるときは `okloom ready` と `okloom run` が知らせます
 - 作業役は上限を変えられません。設定を書き換えたコミットは不合格になります
 - コマンドが終わった後に、出力の口を持ったままのプロセスが残っていれば、10 秒待って止め、終了コードで合否を決めます。サーバーなどを裏で動かし続けるときは、出力をファイルに向けてください
+  - Windows の `start`・`start /b` は、出力をファイルに向けても口が残ります。`powershell -Command "Start-Process -WindowStyle Hidden cmd '/c <コマンド> > <ファイル> 2>&1'"` の形で起動してください（`Start-Process` に `-RedirectStandardOutput` は付けません）
 - 出力が 1 回で 100 MiB を超えたコマンドは、止めて失敗にします。出力を減らすか、ファイルに向けてください
 - 作業役の終わりの確かめが時間に間に合わなかったときは、そのことを実行記録に残して進み、検証ゲートが check を動かします
 
@@ -403,7 +404,7 @@ setup・check・E2E のコマンドは、1 回ごとの時間の上限でも止�
 
 | 項目 | 意味 | 既定 |
 |---|---|---|
-| `maxBump` | 上げてよい幅（`patch`・`minor`・`major`）。0.x のマイナー版と 0.0.x のパッチ版の変更は `major` に数える | `minor` |
+| `maxBump` | 上げてよい幅（`patch`・`minor`・`major`）。0.x のマイナー版と 0.0.x のパッチ版の変更は `major` に数える。複数の場所に入っていれば、いちばん大きい幅で決め、版が下がりうる更新は人に回す | `minor` |
 | `severities` | 自動マージしてよい重大度（`low`・`medium`・`high`・`critical`） | すべて |
 | `relationships` | 直接の依存（`direct`）か推移的な依存（`transitive`）か | 両方 |
 | `scopes` | 本番用（`runtime`）か開発用（`development`）か | 両方 |

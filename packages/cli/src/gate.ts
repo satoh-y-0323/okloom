@@ -152,7 +152,9 @@ export type GateFailureKind =
   /** 作業役のコミットで、check か e2e が落ちた（observe で止めなかったもの。修正後も落ちる） */
   | "reproduction_failing_after_fix"
   /** ベースのコミットの setup が落ちた（再現テストを動かす前の環境の失敗） */
-  | "reproduction_setup_failed";
+  | "reproduction_setup_failed"
+  /** 再現テストを載せたベースのコミットで、コマンドが最後まで動いたか分からない（見張りが途中で終わった。#441） */
+  | "reproduction_unverified";
 
 export type GateOptions = {
   /** 作業役の worktree（git の作業ディレクトリ）のパス */
@@ -226,6 +228,8 @@ export type GateOptions = {
    * 理由に添える
    */
   readonly sandboxProbe?: SandboxProbe | undefined;
+  /** 上限の値と確かめ方の差し替え（テスト用。bounded-child.ts） */
+  readonly limits?: ExecuteOptions["limits"];
 };
 
 /** ベースのコミットの E2E を、サンドボックスの中で動かした結果。1 回の実行で 1 度だけ動かして覚える */
@@ -354,6 +358,10 @@ export type CommandRun = {
   readonly exitCode: number | null;
   readonly signal: string | null;
   readonly timedOut: boolean;
+  /** 出力が量の上限を超えたので止めた（bounded-child.ts） */
+  readonly overflowed?: true;
+  /** 見張りが途中で終わり、最後まで動いたか分からない（bounded-child.ts） */
+  readonly lost?: true;
   readonly timeoutMs: number;
   readonly durationMs: number;
   /** 標準出力と標準エラーをまとめたログ。出力先からの相対パス（`/` 区切り） */
@@ -566,6 +574,12 @@ export type CommandExit = {
   readonly exitCode: number | null;
   readonly signal: string | null;
   readonly timedOut: boolean;
+  /** 出力が量の上限を超えたので止めた */
+  readonly overflowed?: boolean;
+  /** 見張りが途中で終わり、最後まで動いたか分からない */
+  readonly lost?: boolean;
+  /** コマンドが動き始めてから終わるまでの時間（ミリ秒）。見張りの用意と後始末を除くため、Windows でだけ入れる */
+  readonly elapsedMs?: number;
   readonly spawnError: string | null;
   readonly outputTail: string;
 };
@@ -592,7 +606,7 @@ export type ExecuteOptions = {
    */
   readonly onSpawn?: (pid: number) => void;
   /** 上限の値の差し替え（テスト用。bounded-child.ts） */
-  readonly limits?: Pick<Bounds, "maxOutputBytes" | "drainMs" | "graceMs">;
+  readonly limits?: Pick<Bounds, "maxOutputBytes" | "drainMs" | "graceMs" | "confirmEnd">;
 };
 
 /**
@@ -672,8 +686,8 @@ async function spawnCommand(
   if (child.pid !== undefined) options.onSpawn?.(child.pid);
   const end = await boundChild(child, {
     timeoutMs,
-    ...options.limits,
     ...guard?.bounds,
+    ...options.limits,
     leaveHolders: guard === null,
     log,
     onStdout: stdout.push,
@@ -689,6 +703,9 @@ async function spawnCommand(
     exitCode: end.exitCode,
     signal: end.signal,
     timedOut: end.timedOut,
+    overflowed: end.overflowed,
+    lost: end.lost,
+    ...(process.platform === "win32" ? { elapsedMs: end.elapsedMs } : {}),
     spawnError: end.spawnError,
     outputTail: output,
   };
@@ -1073,6 +1090,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
         {
           baselineReport: join(outDir, reportFile),
           sandbox: sandboxFor(stage, command, at?.cwd ?? projectAbs, session),
+          ...(options.limits === undefined ? {} : { limits: options.limits }),
         },
       );
       sink.push({
@@ -1081,6 +1099,8 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
         exitCode: exit.exitCode,
         signal: exit.signal,
         timedOut: exit.timedOut,
+        ...(exit.overflowed === true ? { overflowed: true as const } : {}),
+        ...(exit.lost === true ? { lost: true as const } : {}),
         timeoutMs,
         durationMs: Date.now() - begin,
         logFile,
@@ -1116,8 +1136,13 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
           baselineChanges.push(...changes);
           continue;
         }
-        const status =
-          exit.exitCode === null ? `シグナル ${exit.signal}` : `終了コード ${exit.exitCode}`;
+        const status = exit.overflowed
+          ? OVERFLOWED
+          : exit.lost
+            ? LOST
+            : exit.exitCode === null
+              ? `シグナル ${exit.signal}`
+              : `終了コード ${exit.exitCode}`;
         failure = {
           stage,
           kind: "command_failed",
@@ -1421,6 +1446,20 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
           },
         );
       }
+      if (baseCommands.at(-1)?.lost === true) {
+        // 落ちたのではなく、確かめられていない。時間切れと出力の上限は、報告の現象そのもののことがあるので落ちたと数える
+        reproduction = { tests, baseCommands, baseFailure: null, afterFix: null, confirmed: false };
+        return reproduceFail(
+          "reproduction_unverified",
+          `再現テストを載せたベースのコミットで、テストが落ちるかを確かめられませんでした（${baseFailure.reason}）。もう一度動かしてください`,
+          {
+            command: baseFailure.command,
+            paths: testPaths,
+            outputTail: baseFailure.outputTail,
+            logFile: baseFailure.logFile,
+          },
+        );
+      }
       break;
     }
   } finally {
@@ -1559,8 +1598,13 @@ function fence(text: string): string {
   return `${mark}text\n${text.replace(/\n$/, "")}\n${mark}`;
 }
 
+const OVERFLOWED = "出力が量の上限を超えたので止めた";
+const LOST = "見張りが途中で終わり、最後まで動いたか分からない";
+
 function commandOutcome(run: CommandRun): string {
   if (run.timedOut) return "時間切れ";
+  if (run.overflowed === true) return OVERFLOWED;
+  if (run.lost === true) return LOST;
   return run.exitCode === 0 ? "成功" : `失敗（${run.exitCode ?? run.signal}）`;
 }
 

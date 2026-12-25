@@ -52,6 +52,13 @@ export type Bounds = {
   readonly confirmEnd?: () => Promise<boolean>;
   /** プロセスグループと親子をたどっても口が閉じないときに、残ったものを探して止める */
   readonly stopRest?: () => Promise<void>;
+  /**
+   * 起動した子が、開けるまでコマンドを始めないとき（Windows の見張り。leftover-processes.ts）。用意ができたら、開始の時刻を
+   * 取って時間の上限を数え始めてから、開ける。用意の時間は、コマンドの時間にも上限にも入れない
+   */
+  readonly gate?: { readonly prepare: () => Promise<void>; readonly open: () => void };
+  /** 時計（ミリ秒）。テストで差し替える */
+  readonly now?: () => number;
   /** killAll・stopRest・confirmEnd のそれぞれを待つ上限。省略時は STOP_TIMEOUT_MS */
   readonly stopTimeoutMs?: number;
   /** 呼ぶ側から止める（起動したままにするサーバーを止めるとき） */
@@ -78,9 +85,15 @@ export type BoundedEnd = {
   readonly unstopped: boolean;
   /** 見張りが途中で落ち、コマンドが最後まで動いたか分からない */
   readonly lost: boolean;
+  /** コマンドが動き始めてから、終わって口が閉じる（held なら、終わる）までの時間（ミリ秒） */
+  readonly elapsedMs: number;
   /** 起動できなかったときのエラー */
   readonly spawnError: string | null;
 };
+
+/** start・start /b と、-RedirectStandardOutput を付けた Start-Process は、出力を向けても、起動したものが元の口を受け継ぐ */
+const WINDOWS_START =
+  "（Windows の start では、向けても口が残ります。`powershell -Command \"Start-Process -WindowStyle Hidden cmd '/c <コマンド> > <ファイル> 2>&1'\"` の形で起動してください）";
 
 /** 上限で止めたことと直し方の説明。ログに書き、失敗の理由として見せる。書くことがなければ null */
 export function boundNote(
@@ -98,7 +111,7 @@ export function boundNote(
   } else if (end.held) {
     const seconds = Math.round((bounds.drainMs ?? DRAIN_MS) / 1000);
     notes.push(
-      `コマンドは終わりましたが、出力の口を持ったままのプロセスが残っていたので、${seconds} 秒待って打ち切りました。コマンドの後も動かし続けるものは、その出力をファイルに向けて起動してください`,
+      `コマンドは終わりましたが、出力の口を持ったままのプロセスが残っていたので、${seconds} 秒待って打ち切りました。コマンドの後も動かし続けるものは、その出力をファイルに向けて起動してください${process.platform === "win32" ? WINDOWS_START : ""}`,
     );
   }
   if (end.lost) {
@@ -231,6 +244,10 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
       onClosed = done;
     });
     let drain: NodeJS.Timeout | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const now = bounds.now ?? (() => performance.now());
+    let startedAt: number | null = null;
+    let endedAt: number | null = null;
 
     const settle = (): void => {
       if (settled) return;
@@ -252,6 +269,7 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
         held,
         unstopped: stopping && (survived || !closed),
         lost,
+        elapsedMs: startedAt === null ? 0 : (endedAt ?? now()) - startedAt,
         spawnError,
       });
     };
@@ -342,13 +360,20 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
       await finish();
     };
 
-    const timer =
-      bounds.timeoutMs === null
-        ? undefined
-        : setTimeout(() => {
-            timedOut = true;
-            void stop();
-          }, bounds.timeoutMs);
+    /** コマンドを始める。用意の間に終わったか止めたものは、始めない */
+    const begin = (): void => {
+      if (exited || closed || stopping || settled) return;
+      startedAt = now();
+      if (bounds.timeoutMs !== null) {
+        timer = setTimeout(() => {
+          timedOut = true;
+          void stop();
+        }, bounds.timeoutMs);
+      }
+      bounds.gate?.open();
+    };
+    if (bounds.gate === undefined) begin();
+    else void bounds.gate.prepare().then(begin, begin);
 
     let waitingLog = false;
     const waitLog = (): void => {
@@ -389,6 +414,7 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
     });
     child.on("exit", () => {
       exited = true;
+      endedAt = now();
       if (stopping || closed) return;
       clearTimeout(timer);
       drain = setTimeout(() => {
@@ -399,6 +425,7 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
     });
     child.on("close", () => {
       closed = true;
+      if (!held) endedAt = now();
       onClosed();
       if (!stopping) void finish();
     });

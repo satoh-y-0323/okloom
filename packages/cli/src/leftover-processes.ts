@@ -20,6 +20,7 @@ import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readlinkSync } from "node:fs";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
+import { setTimeout as sleep } from "node:timers/promises";
 import { type Bounds, KILL_GRACE_MS } from "./bounded-child.ts";
 import { GATED_COMMAND_ENV } from "./config.ts";
 
@@ -389,11 +390,13 @@ export function formatSweep(sweep: LeftoverSweep, who: string): string | null {
 /**
  * ジョブを持つ見張り役（PowerShell）の台本。標準入力の 1 行ごとに 1 つ答える。
  * - 起動したら `ready`、ジョブを作れなければ `unavailable <理由>`
- * - `assign <pid>` → プロセスをジョブに入れて `ok`、できなければ `error <理由>`
+ * - `assign <pid> [<作成時刻>]` → プロセスをジョブに入れて `ok`、できなければ `error <理由>`。作成時刻を渡せば、同じ
+ *   プロセスのときだけ入れる
  * - `list` → ジョブにいるプロセスの PID と、全プロセス（PID・親・コマンドライン）を `list <JSON>`。全プロセスは
  *   コマンドラインでの探索に使う（PowerShell をもう 1 つ起動しないため）
  * - `kill` → ジョブのプロセスをすべて止めて `ok`
- * - `assign-child <pid>` → その子（`conhost.exe` を除く）ができるのを待ってジョブに入れ、`ok` か `error <理由>`
+ * - `children <pid>` → そのプロセスと、親がその PID のプロセスを `children <PID>|<親>|<作成時刻>|<名前>/…`。
+ *   コマンドの時間を延ばさないよう、WMI より速い Toolhelp で読む
  * - `ping` → `ok`（見張り役が生きているかの確かめ）
  * - `reset <制限の値>` → いまのジョブの中のものを止めずに手放し、新しいジョブに替えて `ok`（見張り役を使い回すため）
  * 標準入力が閉じたら終わる。ジョブは KILL_ON_JOB_CLOSE なので、見張り役が終われば（Okloom が落ちても）、
@@ -429,13 +432,39 @@ public static class OkloomJob {
     if (!Limit(job, flags)) throw new Exception("SetInformationJobObject " + Marshal.GetLastWin32Error());
     return job;
   }
-  public static string Assign(IntPtr job, int pid) {
-    IntPtr process = OpenProcess(0x0101, false, pid);
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Entry { public uint Size; public uint a; public uint Pid; public IntPtr b; public uint c; public uint d; public uint Parent; public int e; public uint f; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name; }
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+  [DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool Process32First(IntPtr snapshot, ref Entry entry);
+  [DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool Process32Next(IntPtr snapshot, ref Entry entry);
+  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
+  static string Created(IntPtr process) {
+    long created, exited, kernel, user;
+    return GetProcessTimes(process, out created, out exited, out kernel, out user) ? created.ToString() : "";
+  }
+  public static string Assign(IntPtr job, int pid, string born) {
+    IntPtr process = OpenProcess(0x1101, false, pid);
     if (process == IntPtr.Zero) return "OpenProcess " + Marshal.GetLastWin32Error();
-    bool ok = AssignProcessToJobObject(job, process);
-    int error = Marshal.GetLastWin32Error();
-    CloseHandle(process);
-    return ok ? "" : "AssignProcessToJobObject " + error;
+    try {
+      if (born != "" && Created(process) != born) return "another process";
+      return AssignProcessToJobObject(job, process) ? "" : "AssignProcessToJobObject " + Marshal.GetLastWin32Error();
+    } finally { CloseHandle(process); }
+  }
+  public static string Children(uint parent) {
+    IntPtr snapshot = CreateToolhelp32Snapshot(2, 0);
+    if (snapshot == new IntPtr(-1)) throw new Exception("CreateToolhelp32Snapshot " + Marshal.GetLastWin32Error());
+    System.Text.StringBuilder rows = new System.Text.StringBuilder();
+    try {
+      Entry entry = new Entry();
+      entry.Size = (uint)Marshal.SizeOf(typeof(Entry));
+      for (bool more = Process32First(snapshot, ref entry); more; more = Process32Next(snapshot, ref entry)) {
+        if (entry.Pid != parent && entry.Parent != parent) continue;
+        IntPtr process = OpenProcess(0x1000, false, (int)entry.Pid);
+        string created = "";
+        if (process != IntPtr.Zero) { created = Created(process); CloseHandle(process); }
+        rows.Append(entry.Pid).Append('|').Append(entry.Parent).Append('|').Append(created).Append('|').Append(entry.Name).Append('/');
+      }
+    } finally { CloseHandle(snapshot); }
+    return rows.ToString();
   }
   public static long[] Pids(IntPtr job) {
     int size = 8 + IntPtr.Size * 4096;
@@ -461,23 +490,11 @@ while ($true) {
   if ($null -eq $line) { break }
   try {
     if ($line -like 'assign *') {
-      $error1 = [OkloomJob]::Assign($job, [int]$line.Substring(7))
+      $words = $line.Split(' ')
+      $error1 = [OkloomJob]::Assign($job, [int]$words[1], [string]$words[2])
       if ($error1 -eq '') { Say 'ok' } else { Say ('error ' + $error1) }
-    } elseif ($line -like 'assign-child *') {
-      $parent = [int]$line.Substring(13)
-      $child = $null
-      $watch = [Diagnostics.Stopwatch]::StartNew()
-      while ($null -eq $child -and $watch.Elapsed.TotalSeconds -lt 20) {
-        $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$parent" | Where-Object { $_.Name -ne 'conhost.exe' } | Select-Object -First 1
-        if ($null -eq $child) {
-          if ($null -eq (Get-Process -Id $parent -ErrorAction SilentlyContinue)) { break }
-          Start-Sleep -Milliseconds 10
-        }
-      }
-      if ($null -eq $child) { Say 'error no child' } else {
-        $error1 = [OkloomJob]::Assign($job, [int]$child.ProcessId)
-        if ($error1 -eq '') { Say 'ok' } else { Say ('error ' + $error1) }
-      }
+    } elseif ($line -like 'children *') {
+      Say ('children ' + [OkloomJob]::Children([uint32]$line.Substring(9)))
     } elseif ($line -eq 'list') {
       $pids = @([OkloomJob]::Pids($job) | ForEach-Object { [int]$_ })
       $all = @(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ p = [int]$_.ProcessId; q = [int]$_.ParentProcessId; c = [string]$_.CommandLine } })
@@ -560,6 +577,49 @@ export function readJobList(answer: string, selfPid: number): JobList | string {
       return command === undefined ? [] : [{ pid, command }];
     });
   return { processes, rows };
+}
+
+/** 子のプロセスができるのを待つ上限と、見る間隔 */
+const CHILD_WAIT_MS = 20_000;
+const CHILD_POLL_MS = 10;
+
+/**
+ * 見張り役の `children` の答えから、parent が起動した子を 1 つに決める。まだいなければ null、決められなければ理由。
+ *
+ * Windows は、親が終わった後も子に親の PID を残し、PID を使い回す。親がその PID でも、親より先に作られたものは、前に同じ
+ * PID だった別のプロセスの子なので選ばない。時刻を読めないときと、候補が 2 つ以上あるときも、どれも選ばない
+ */
+export function chooseChild(
+  answer: string,
+  parent: number,
+): { readonly pid: number; readonly born: string } | string | null {
+  if (!answer.startsWith("children ")) return `子のプロセスを読めません（${answer.slice(0, 200)}）`;
+  const read = answer
+    .slice(9)
+    .split("/")
+    .filter((row) => row !== "")
+    .map((row) => {
+      const [pid, ppid, time, ...name] = row.split("|");
+      return {
+        p: Number(pid),
+        q: Number(ppid),
+        time: /^\d+$/.test(time ?? "") ? BigInt(time as string) : null,
+        n: name.join("|").toLowerCase(),
+      };
+    });
+  const self = read.find((row) => row.p === parent);
+  if (self === undefined) return "親のプロセスが終わっています";
+  const { time: born } = self;
+  // conhost.exe は、画面のために Windows が足すもの
+  const children = read.filter(
+    (row) => row.q === parent && row.p !== parent && row.n !== "conhost.exe",
+  );
+  if (born === null || children.some((row) => row.time === null))
+    return "プロセスの作成時刻を読めません";
+  const mine = children.filter((row) => row.time !== null && row.time >= born);
+  if (mine.length > 1) return `子のプロセスを 1 つに決められません（${mine.length} 件）`;
+  const [child] = mine;
+  return child === undefined ? null : { pid: child.p, born: String(child.time) };
 }
 
 /** 見張り役の答えを待つ上限。超えたら見張り役が固まったとみなして止める（ジョブに残ったものは OS が止める） */
@@ -725,8 +785,19 @@ export async function startJobKeeper(
       return answer === "ok" ? null : (answer ?? "見張り役が終わりました");
     },
     async assignChild(pid) {
-      const answer = await keeper.ask(`assign-child ${pid}`);
-      return answer === "ok" ? null : (answer ?? "見張り役が終わりました");
+      const giveUpAt = Date.now() + CHILD_WAIT_MS;
+      for (;;) {
+        const listed = await keeper.ask(`children ${pid}`);
+        if (listed === null) return "見張り役が終わりました";
+        const child = chooseChild(listed, pid);
+        if (typeof child === "string") return child;
+        if (child !== null) {
+          const answer = await keeper.ask(`assign ${child.pid} ${child.born}`);
+          return answer === "ok" ? null : (answer ?? "見張り役が終わりました");
+        }
+        if (Date.now() >= giveUpAt) return "子のプロセスができません";
+        await sleep(CHILD_POLL_MS);
+      }
     },
     async kill() {
       return (await keeper.ask("kill")) === "ok";
@@ -839,6 +910,21 @@ function gatedShellLine(shell: string): string {
   return `"${shell}" /d /v:on /s /c "set /p OKLOOM_SHELL_GATE=&<nul "${shell}" /d /v:off /s /c "!${GATED_COMMAND_ENV}!""`;
 }
 
+/** 見張りのジョブに入れるのを待つ上限。超えたら、入れられなかったものとしてコマンドを動かす */
+const ASSIGN_LIMIT_MS = 30_000;
+
+async function withLimit(work: Promise<string | null>): Promise<string | null> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<string>((done) => {
+    timer = setTimeout(() => done("時間内にジョブに入れられません"), ASSIGN_LIMIT_MS);
+  });
+  try {
+    return await Promise.race([work, late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 type ShellOptions = { readonly cwd: string; readonly env: NodeJS.ProcessEnv };
 
 /** コマンド 1 つを子孫ごと止めるための用意（bounded-child.ts に渡す） */
@@ -847,7 +933,7 @@ export type CommandGuard = {
   readonly spawnShell: (command: string, options: ShellOptions) => ChildProcess;
   /** シェルを通さずに起動した直後に、起動したプロセスの PID を渡す */
   readonly started: (pid: number | undefined) => void;
-  readonly bounds: Pick<Bounds, "killAll" | "stopRest" | "confirmEnd">;
+  readonly bounds: Pick<Bounds, "killAll" | "stopRest" | "confirmEnd" | "gate">;
   /** 見張り役のプロセス（Windows でジョブを使うときだけ） */
   readonly keeperPid: number | undefined;
   /** 結果が出た後に呼ぶ。出力の口を持たずに残ったものは止めない */
@@ -865,6 +951,8 @@ export async function guardCommand(cwd: string): Promise<CommandGuard> {
   const keeper = process.platform === "win32" ? await startJobKeeper({ command: true }) : null;
   const job = keeper === null || "unavailable" in keeper ? null : keeper;
   let assigned: Promise<string | null> = Promise.resolve("起動していません");
+  let open: () => void = () => {};
+  let gated = false;
   const startedAt = Date.now();
   const shell = process.env.comspec ?? "";
   return {
@@ -881,9 +969,9 @@ export async function guardCommand(cwd: string): Promise<CommandGuard> {
       const env = { ...options.env, [GATED_COMMAND_ENV]: command };
       const child = spawnShell(gatedShellLine(shell), { ...options, env }, true);
       child.stdin?.on("error", () => {});
-      if (child.pid !== undefined) assigned = job.assignChild(child.pid);
-      // 入れられなくても、コマンドは動かす（止めるときは taskkill /T を使う）
-      void assigned.then(() => child.stdin?.end("\r\n"));
+      if (child.pid !== undefined) assigned = withLimit(job.assignChild(child.pid));
+      gated = true;
+      open = () => void child.stdin?.end("\r\n");
       return child;
     },
     started: (pid) => {
@@ -894,7 +982,15 @@ export async function guardCommand(cwd: string): Promise<CommandGuard> {
         ? {}
         : {
             killAll: async () => (await assigned) === null && (await job.kill()),
-            confirmEnd: () => job.alive(),
+            // ジョブに入っていないコマンドは、見張り役が落ちても止められない
+            confirmEnd: async () => (await assigned) !== null || (await job.alive()),
+            // 入れられなくても、コマンドは動かす（止めるときは taskkill /T を使う）
+            gate: {
+              prepare: async () => {
+                if (gated) await assigned;
+              },
+              open: () => open(),
+            },
           }),
       ...(root === null
         ? {}

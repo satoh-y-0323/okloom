@@ -10,6 +10,7 @@ import { runCliCase } from "./baseline.ts";
 import { boundChild, boundNote } from "./bounded-child.ts";
 import { executeCommand } from "./gate.ts";
 import {
+  chooseChild,
   etimeSeconds,
   GATED_COMMAND_MAX,
   guardCommand,
@@ -491,6 +492,147 @@ test("利用者のチェックアウトでは、worktree の中のものを探�
   const guard = await guardCommand(repo);
   guard.release();
   assert.equal(guard.bounds.stopRest, undefined);
+});
+
+test("子のプロセスは、親より後に作られたものが 1 つだけのときに選ぶ", () => {
+  const row = (p: number, q: number, t: string, n = "cmd.exe") => ({ p, q, n, t });
+  const self = row(10, 1, "638000000000000100");
+  const child = row(11, 10, "638000000000000200");
+  const old = row(12, 10, "638000000000000099", "explorer.exe");
+  type Row = ReturnType<typeof row>;
+  const choose = (...rows: Row[]) =>
+    chooseChild(`children ${rows.map((r) => `${r.p}|${r.q}|${r.t}|${r.n}/`).join("")}`, 10);
+  const chosen = { pid: 11, born: child.t };
+  assert.deepEqual(choose(self, child), chosen);
+  assert.deepEqual(choose(self, row(11, 10, self.t)), { pid: 11, born: self.t });
+  const screen = row(13, 10, "638000000000000150", "conhost.exe");
+  assert.deepEqual(choose(self, old, child, screen), chosen);
+  // まだいないので待つ
+  assert.equal(choose(self), null);
+  assert.equal(choose(self, old), null);
+  // どれも選ばない
+  assert.match(
+    String(choose(self, child, row(13, 10, "638000000000000300"))),
+    /1 つに決められません/,
+  );
+  assert.match(String(choose(old)), /親のプロセスが終わっています/);
+  assert.match(String(choose({ ...self, t: "" }, child)), /作成時刻を読めません/);
+  assert.match(String(choose(self, { ...child, t: "" })), /作成時刻を読めません/);
+  assert.match(String(chooseChild("error x", 10)), /子のプロセスを読めません/);
+});
+
+test("Windows：見張りのジョブに入れられなかったコマンドは、見張りが落ちても失敗にしない", {
+  skip: process.platform !== "win32" ? "ジョブオブジェクトは Windows だけ" : false,
+}, async () => {
+  const cwd = worktree("unassigned");
+  const guard = await guardCommand(cwd);
+  assert.ok(guard.keeperPid !== undefined);
+  process.kill(guard.keeperPid);
+  assert.deepEqual(await waitForExit([guard.keeperPid], 60_000), []);
+  const child = guard.spawnShell("exit 0", { cwd, env: process.env });
+  const end = await returns(boundChild(child, { timeoutMs: 80_000, ...guard.bounds }));
+  guard.release();
+  assert.deepEqual([end.exitCode, end.lost], [0, false]);
+});
+
+test("Windows：案内した起動のしかたなら、裏で動かし続けるものは出力の口を持たない", {
+  skip: process.platform !== "win32" ? "start と Start-Process は Windows だけ" : false,
+}, async () => {
+  const cwd = worktree("start-process");
+  const file = join(root, "start-process.pid");
+  pidFiles.push(file);
+  const server = join(root, "start-process-server.mjs");
+  writeFileSync(
+    server,
+    `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(file)}, String(process.pid));
+setInterval(() => {}, 1000);
+`,
+  );
+  const wait = join(root, "start-process-wait.mjs");
+  writeFileSync(
+    wait,
+    `import { existsSync } from "node:fs";
+const timer = setInterval(() => { if (existsSync(${JSON.stringify(file)})) clearInterval(timer); }, 50);
+`,
+  );
+  const out = join(root, "start-process.log");
+  const start = `powershell -NoProfile -Command "Start-Process -WindowStyle Hidden cmd '/c node ${server} ${leftMarker(file)} > ${out} 2>&1'"`;
+  const guard = await guardCommand(cwd);
+  const child = guard.spawnShell(`${start} && node "${wait}"`, { cwd, env: process.env });
+  const end = await returns(boundChild(child, { timeoutMs: 80_000, ...guard.bounds }));
+  guard.release();
+  assert.deepEqual([end.exitCode, end.held], [0, false]);
+  const pid = readPidFile(file);
+  assert.ok(pid !== null);
+  process.kill(pid, 0);
+});
+
+test("用意ができてから、開始の時刻を取り、時間の上限を数え始めて、コマンドを始める", async () => {
+  const events: string[] = [];
+  let clock = 1_000;
+  const child = spawn(
+    process.execPath,
+    ["-e", 'console.log("ready"); process.stdin.on("data", () => process.exit(3))'],
+    { detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] },
+  );
+  let ready: () => void = () => {};
+  const up = new Promise<void>((done) => {
+    ready = done;
+  });
+  const end = await returns(
+    boundChild(child, {
+      timeoutMs: 80_000,
+      now: () => {
+        events.push("時刻");
+        clock += 7;
+        return clock;
+      },
+      gate: {
+        prepare: async () => {
+          await up;
+          events.push("用意");
+        },
+        open: () => {
+          events.push("開始");
+          child.stdin?.end("go");
+        },
+      },
+      onStdout: () => ready(),
+    }),
+  );
+  assert.equal(end.exitCode, 3);
+  assert.deepEqual(events.slice(0, 3), ["用意", "時刻", "開始"]);
+  // 開始の後に時計を読むのは、終わりと、口が閉じたとき
+  assert.deepEqual(events.slice(3), ["時刻", "時刻"]);
+  assert.equal(end.elapsedMs, 14);
+});
+
+test("用意の間は、時間の上限を数えない", async () => {
+  const events: string[] = [];
+  const child = spawn(
+    process.execPath,
+    ["-e", 'console.log("ready"); setInterval(() => {}, 1000)'],
+    { detached: process.platform !== "win32", stdio: ["pipe", "pipe", "pipe"] },
+  );
+  let ready: () => void = () => {};
+  const up = new Promise<void>((done) => {
+    ready = done;
+  });
+  const end = await returns(
+    boundChild(child, {
+      // 子が起動して出力するより短い。用意の間に数えれば、開始の前に止まる
+      timeoutMs: 1,
+      gate: { prepare: () => up, open: () => void events.push("開始") },
+      onStdout: () => ready(),
+      killAll: async () => {
+        events.push("止める");
+        return false;
+      },
+    }),
+  );
+  assert.equal(end.timedOut, true);
+  assert.equal(events[0], "開始");
 });
 
 test("Windows：見張りが途中で落ちたら、コマンドを成功と読まない", {

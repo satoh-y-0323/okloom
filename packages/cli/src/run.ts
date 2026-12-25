@@ -366,6 +366,7 @@ const GATE_UNFIXABLE: ReadonlySet<GateFailureKind> = new Set([
   "production_command",
   "git_error",
   "reproduction_setup_failed",
+  "reproduction_unverified",
   "sandbox_unsupported",
 ]);
 

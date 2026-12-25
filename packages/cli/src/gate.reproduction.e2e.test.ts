@@ -107,10 +107,16 @@ function makeRepo(name: string, override: Record<string, unknown> = {}) {
 }
 
 let outCount = 0;
-function gate(repo: string, base: string, reproduction = true) {
+function gate(
+  repo: string,
+  base: string,
+  reproduction = true,
+  limits?: NonNullable<Parameters<typeof runGate>[0]["limits"]>,
+) {
   outCount += 1;
   return runGate({
     sandbox: null,
+    ...(limits === undefined ? {} : { limits }),
     worktreeDir: repo,
     baseRef: base,
     projectDir: "app",
@@ -188,6 +194,45 @@ export default () => {
   assert.deepEqual(result.reproduction?.tests, [
     { path: "app/tests/empty.test.mjs", status: "modified" },
   ]);
+});
+
+test("ベースで最後まで動いたか分からなければ、落ちたと数えずに、確かめられなかったとする（#441）", async () => {
+  const { repo, base } = makeRepo("lost");
+  write(repo, { "app/src/sum.mjs": FIXED, "app/tests/sum.test.mjs": REPRO_TEST });
+  commit(repo, "合計の障害を直す");
+  // ベースの check を動かしたときだけ、見張りが途中で終わったことにする
+  const baseLog = join(workDir, "runs", `attempt-${outCount + 1}`, "logs", "reproduce-check-1.log");
+
+  const result = await gate(repo, base, true, { confirmEnd: async () => !existsSync(baseLog) });
+
+  assert.equal(result.ok, false);
+  assert.equal(result.failure?.kind, "reproduction_unverified");
+  assert.equal(result.reproduction?.confirmed, false);
+  assert.equal(result.reproduction?.baseCommands.at(-1)?.lost, true);
+  assert.equal(worktrees(repo), 1);
+});
+
+test("ベースで出力の上限を超えたら、落ちたと数え、理由を評価役に渡す文と記録に残す（#441）", async () => {
+  const { repo, base } = makeRepo("flood");
+  write(repo, {
+    "app/src/sum.mjs": FIXED,
+    "app/tests/sum.test.mjs": `import { sum } from "../src/sum.mjs";
+export default () => {
+  if (sum([1, 2, 3]) !== 6) throw new Error("x".repeat(200_000));
+};
+`,
+  });
+  commit(repo, "合計の障害を直す");
+
+  const result = await gate(repo, base, true, { maxOutputBytes: 100_000 });
+
+  assert.ok(result.ok, formatGateFeedback(result));
+  assert.equal(result.reproduction?.confirmed, true);
+  assert.equal(result.reproduction?.baseFailure?.overflowed, true);
+  assert.match(
+    formatGateReport(result),
+    /ベースで落ちたコマンド: .*（出力が量の上限を超えたので止めた。ログ/,
+  );
 });
 
 test("修正だけで再現テストがない：不合格にして、テストの置き場所を作業役に返す", async () => {

@@ -367,6 +367,7 @@ Each setup, check and E2E command also has its own time limit. The default is 60
 - `budget.maxMinutes` does not grow by itself. Check runs twice per attempt (when the worker finishes and in the verification gate), so raise it as well if needed. `okloom ready` and `okloom run` tell you when it is too short
 - The worker cannot change the limit. A commit that edits the settings fails verification
 - If a process still holds the output open after the command has ended, Okloom waits 10 seconds, stops it, and judges by the exit code. To keep a server or similar running in the background, redirect its output to a file
+  - On Windows, `start` and `start /b` keep the output open even when you redirect it. Start the process with `powershell -Command "Start-Process -WindowStyle Hidden cmd '/c <command> > <file> 2>&1'"` instead (do not add `-RedirectStandardOutput` to `Start-Process`)
 - A command that prints more than 100 MiB in one run is stopped and counts as failed. Reduce the output or redirect it to a file
 - If the check at the end of the worker cannot finish in time, Okloom notes it in the run record and moves on, and the verification gate runs check
 
@@ -403,7 +404,7 @@ A PR that changes dependency definition files (files that list dependency names 
 
 | Key | Meaning | Default |
 |---|---|---|
-| `maxBump` | How far the version may move (`patch`, `minor`, `major`). A minor change in 0.x and a patch change in 0.0.x count as `major` | `minor` |
+| `maxBump` | How far the version may move (`patch`, `minor`, `major`). A minor change in 0.x and a patch change in 0.0.x count as `major`. If the package is installed in several places, the largest move decides, and an update that may lower a version goes to a person | `minor` |
 | `severities` | Severities that may be auto-merged (`low`, `medium`, `high`, `critical`) | all |
 | `relationships` | A direct dependency (`direct`) or a transitive one (`transitive`) | both |
 | `scopes` | For production (`runtime`) or for development (`development`) | both |

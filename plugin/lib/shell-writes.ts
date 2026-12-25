@@ -15,6 +15,7 @@
 
 import { isAbsolute } from "node:path";
 import { isSecretSafeCommand, secretPathCandidates } from "./config.ts";
+import { npxCall } from "./production-commands.ts";
 
 /** 展開できない部分。`/` を含むどんな文字列にもなりうる。 */
 export const ANY = "\u0000";
@@ -663,6 +664,7 @@ export const SHELLS: ReadonlySet<string> = new Set([
   "dash",
   "ash",
   "ksh",
+  "fish",
   "busybox",
 ]);
 export const POWERSHELLS: ReadonlySet<string> = new Set(["pwsh", "powershell"]);
@@ -925,7 +927,9 @@ function printedText(command: SimpleCommand | undefined): string | undefined {
 
 /**
  * シェルの引数から、`-c` の文字列と、標準入力をスクリプトとして読むかを決める。
- * 出典：https://www.gnu.org/software/bash/manual/html_node/Invoking-Bash.html （2026-12-25 に確かめた）
+ * 出典：https://www.gnu.org/software/bash/manual/html_node/Invoking-Bash.html ・
+ * https://zsh.sourceforge.io/Doc/Release/Invocation.html （--emulate）・
+ * https://fishshell.com/docs/current/cmds/fish.html （2026-12-25 に確かめた）
  */
 function shellInput(
   name: string,
@@ -935,6 +939,22 @@ function shellInput(
   const args = name === "busybox" ? given.slice(1) : given;
   if (name === "busybox" && !/^(?:a|ba|hu)?sh$/.test(given[0] ?? ""))
     return { script: undefined, stdin: false };
+  if (name === "fish") {
+    const scripts: string[] = [];
+    let inline = false;
+    let at = 0;
+    while (at < args.length && /^-./.test(args[at] as string) && args[at] !== "--") {
+      const option = readOption(args, at, FISH_OPTIONS);
+      if (option.name === "c" || option.name === "command") inline = true;
+      if (/^(?:c|command|C|init-command)$/.test(option.name ?? "")) scripts.push(option.value);
+      at += option.used;
+    }
+    const file = args[args[at] === "--" ? at + 1 : at];
+    return {
+      script: scripts.length === 0 ? undefined : scripts.join("\n"),
+      stdin: !inline && (file === undefined || STDIN_FILES.test(file)),
+    };
+  }
   let inline = false;
   let fromStdin = false;
   let k = 0;
@@ -944,7 +964,7 @@ function shellInput(
       k++;
       break;
     }
-    if (/^--(?:rcfile|init-file)$/.test(arg)) k++;
+    if (/^--(?:rcfile|init-file|emulate)$/.test(arg)) k++;
     else if (/^[-+][A-Za-z]/.test(arg)) {
       if (arg.startsWith("-") && arg.includes("c")) inline = true;
       if (arg.startsWith("-") && arg.includes("s")) fromStdin = true;
@@ -954,11 +974,29 @@ function shellInput(
   }
   const operand = args[k];
   if (inline) return { script: operand, stdin: false };
+  // 変数などは、空かオプションに展開されることがある。後ろの -c も読む
+  if (operand === "" || operand?.includes(ANY)) {
+    const at = args.findIndex((arg, index) => index > k && /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
+    if (at !== -1) return { script: args[at + 1], stdin: false };
+  }
   return {
     script: undefined,
     stdin: fromStdin || operand === undefined || STDIN_FILES.test(operand),
   };
 }
+/** fish の、値を取るオプション */
+const FISH_OPTIONS: OptionSpec = {
+  short: "cCdDfop",
+  long: [
+    "command",
+    "init-command",
+    "debug",
+    "debug-output",
+    "features",
+    "profile",
+    "profile-startup",
+  ],
+};
 const STDIN_FILES = /^\/(?:dev\/stdin|dev\/fd\/0|proc\/self\/fd\/0)$/;
 
 function analyzeCommand(
@@ -1031,6 +1069,8 @@ function analyzeCommand(
       for (const candidate of secretPathCandidates(arg)) addRead(context, candidate, name);
     }
   }
+  const called = npxCall(name, args);
+  if (called !== null) nested(called, context, false, `${name} の中`);
   const isPowerShellCmd = powershell || name.includes("-");
   const operands = () => operandsOf(args, isPowerShellCmd);
 
