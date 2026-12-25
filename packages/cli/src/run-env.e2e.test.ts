@@ -3,7 +3,7 @@
  * Okloom 自身を `okloom run --project .` で処理したとき、作業役の環境の OKLOOM_RUN_ID などと検証ゲートの
  * OKLOOM_BASELINE_REPORT がテストに漏れ、変更と関係のないテストが落ちた。本物の Claude Code が作業役に渡す
  * CLAUDE_PROJECT_DIR もテストまで受け継がれ、テストが動かした PreToolUse hook が本物のリポジトリに記録を書いた。
- * 作業役と評価役が読み込む MCP サーバーの範囲も、渡る引数と環境変数で確かめる（#425）。
+ * 作業役の起動の前に動かす setup で入れた依存が、同じ check に見えることも確かめる（M4 #152）。
  * 共通の準備は testing/run-e2e-fixture.ts にある。
  */
 import assert from "node:assert/strict";
@@ -12,7 +12,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { readRunRecords, runsDirOf } from "./records.ts";
 import {
-  argOf,
   evaluator,
   git,
   identity,
@@ -31,7 +30,7 @@ const readLines = (file: string): Record<string, unknown>[] =>
     .filter(Boolean)
     .map((line) => JSON.parse(line) as Record<string, unknown>);
 
-test("ランナーの環境変数：Stop hook とゲートの check・E2E に見せず、hook は作業役の worktree のリポジトリに記録を書く", () => {
+test("ランナーの環境変数と setup：環境変数を Stop hook とゲートの check・E2E に見せず、hook は作業役の worktree のリポジトリに記録を書く（#337）。作業役の前に動かした setup の依存が check に見える（M4 #152）", () => {
   // ランナーを動かした Claude Code のプロジェクト（Okloom 自身を処理した作業役の worktree の代わり）
   const outer = join(workDir, "outer-project");
   mkdirSync(outer, { recursive: true });
@@ -50,7 +49,7 @@ test("ランナーの環境変数：Stop hook とゲートの check・E2E に見
     [issueOf(90, "value を ok にする", ["okloom", "example:runner-env"])],
     [
       {
-        ...worker("ok"),
+        ...worker("ok", ["`node setup.mjs`", "`npx` などを前に付けないでください"]),
         // 本物の claude と同じく、--plugin-dir のプラグインの Stop hook と PreToolUse hook を動かす
         stopHook: true,
         preToolUseHook: true,
@@ -75,7 +74,26 @@ test("ランナーの環境変数：Stop hook とゲートの check・E2E に見
   );
   const runDir = join(runsDirOf(user), run.runId);
 
-  // Stop hook の check は、作業役の環境の OKLOOM_ の変数を見ずに通した
+  // 作業役を起動する前に setup を動かし、続けてベースのコミットの check が通ってから起動した（#152・#321）
+  assert.match(
+    result.stdout,
+    /作業役の起動の前に setup を動かします: node setup\.mjs\n[\s\S]*ベースのコミットで check を動かします: node deps-check\.mjs[\s\S]*1 回目：作業役を起動します/,
+    result.detail,
+  );
+  assert.match(readFileSync(join(runDir, "setup", "setup-1.log"), "utf8"), /setup: installed/);
+  assert.equal(run.environmentFailure, null);
+  assert.equal(run.baseCheck?.status, "passed", result.detail);
+  assert.deepEqual(
+    run.baseCheck?.commands.map((c) => [c.command, c.exitCode]),
+    [
+      ["node deps-check.mjs", 0],
+      ["node check.mjs", 0],
+      ["node no-runner-env.mjs", 0],
+    ],
+    result.detail,
+  );
+
+  // Stop hook の check は、作業役の環境の OKLOOM_ の変数を見ず、setup の依存があるので通した
   assert.deepEqual(
     readLines(join(runDir, "hooks", "stop-hook.jsonl")).map((r) => [r.decision, r.problems]),
     [["pass", []]],
@@ -102,33 +120,4 @@ test("ランナーの環境変数：Stop hook とゲートの check・E2E に見
   );
   // ランナーを動かした Claude Code のプロジェクトには何も書かない
   assert.equal(existsSync(join(outerCommon, "okloom")), false, result.detail);
-});
-
-test("MCP サーバー：作業役と評価役は claude.ai のコネクタを読み込まず、作業役はプロジェクトの .mcp.json を読む", () => {
-  const s = scenario(
-    "connectors",
-    [issueOf(91, "value を ok にする")],
-    [worker("ok"), evaluator(true)],
-    {},
-    "app",
-    { ENABLE_CLAUDEAI_MCP_SERVERS: "true" },
-  );
-  const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.detail);
-  const calls = s.calls();
-  assert.deepEqual(
-    calls.map((c) => [
-      argOf(c, "--agent"),
-      argOf(c, "--settings"),
-      c.connectorsEnv,
-      // これを渡すと、プロジェクトの .mcp.json を読まない
-      c.args.includes("--strict-mcp-config"),
-      argOf(c, "--setting-sources") ?? null,
-    ]),
-    [
-      ["okloom:worker", '{"disableClaudeAiConnectors":true}', "false", false, null],
-      ["okloom:evaluator", '{"disableClaudeAiConnectors":true}', "false", true, "user"],
-    ],
-    result.detail,
-  );
 });

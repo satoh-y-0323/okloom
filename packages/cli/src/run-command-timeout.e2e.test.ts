@@ -1,19 +1,18 @@
 /**
  * コマンド 1 回の時間の上限（設定の commandTimeoutSeconds。#410）を `okloom run` の通しで確かめる。上限を超えた check は
- * Stop hook でも検証ゲートでも止まり、作業役は上限を変えられず、延ばした上限は作業役の締め切りと Bash の上限にも効き、
- * Stop hook が確かめられないまま通したことが実行記録に残る。共通の準備は testing/run-e2e-fixture.ts にある。
+ * Stop hook でも検証ゲートでも止まり、延ばした上限は作業役の締め切りと Bash の上限にも効く。作業役が上限を変えられない
+ * ことは gate.e2e と plugin/lib/stop-hook.test.ts で、Stop hook が確かめられないまま通したときの記録は run-limits.e2e で
+ * 確かめる。共通の準備は testing/run-e2e-fixture.ts にある。
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { test } from "node:test";
 import {
+  argOf,
   baseCommit,
   evaluator,
   goodBody,
   issueOf,
   pluginDir,
-  projectConfigs,
   runsOf,
   scenario,
   user,
@@ -23,28 +22,15 @@ import {
 
 const plugin = { OKLOOM_PLUGIN_DIR: pluginDir };
 
-test("上限を超えた check は Stop hook でも検証ゲートでも止まり、上限の値と変え方が作業役に伝わる。作業役は上限を変えられない", () => {
+test("上限を超えた check は Stop hook でも検証ゲートでも止まり、上限の値と変え方が作業役に伝わる（#410）", () => {
   const project = "command-timeout";
-  const file = ".okloom/config.json";
-  const base = projectConfigs[project];
-  const raised = { ...base, commandTimeoutSeconds: 86_400 };
-  const hang = worker("hang", ["保護されたパス"]);
   const s = scenario(
     project,
     [issueOf(410, "value を ok にする", ["okloom", `example:${project}`])],
     [
-      // 1 回目：上限を延ばしてコミットする
-      {
-        ...worker("ok"),
-        writeFiles: { "src/value.txt": "ok\n", [file]: `${JSON.stringify(raised, null, 2)}\n` },
-      },
-      // 2 回目：設定を戻し、check が終わらない変更をする
-      {
-        ...hang,
-        writeFiles: { ...hang.writeFiles, [file]: `${JSON.stringify(base, null, 2)}\n` },
-        stopHook: true,
-      },
-      // 3 回目：直す
+      // 1 回目：check が終わらない変更をする
+      { ...worker("hang"), stopHook: true },
+      // 2 回目：直す
       {
         ...worker("ok", ["時間の上限（15 秒）を超えたので止めました", "commandTimeoutSeconds"]),
         stopHook: true,
@@ -62,19 +48,18 @@ test("上限を超えた check は Stop hook でも検証ゲートでも止ま�
   assert.deepEqual(
     run.attempts.map((a) => [a.gate?.ok, a.gate?.kind, a.stopHook?.outcome ?? null]),
     [
-      [false, "protected_path_changed", null],
       [false, "timeout", "block"],
       [true, null, "pass"],
     ],
     result.detail,
   );
   // Stop hook も検証ゲートも、同じ上限と、設定での変え方を示す
-  for (const reason of [run.attempts[1]?.gate?.reason, run.attempts[1]?.stopHook?.reason]) {
+  for (const reason of [run.attempts[0]?.gate?.reason, run.attempts[0]?.stopHook?.reason]) {
     assert.match(reason ?? "", /時間の上限（15 秒）.*commandTimeoutSeconds/s, result.detail);
   }
 });
 
-test("上限を延ばすと、作業役の締め切りと Bash の上限も延び、Issue 1 件の時間の上限の見直しを知らせる", () => {
+test("上限を延ばすと、作業役の締め切りと Bash の上限も延び、Issue 1 件の時間の上限の見直しを知らせる（#410）。設定で固定した effort を作業役と評価役の --effort に渡し、理由と一緒に記録に残す（M5 #165）", () => {
   const project = "command-timeout-long";
   const bash = `if (process.env.BASH_MAX_TIMEOUT_MS !== "1200000") process.exit(1)`;
   const run1 = worker("ok", ["1200 秒"]);
@@ -99,34 +84,25 @@ test("上限を延ばすと、作業役の締め切りと Bash の上限も延�
   assert.ok(deadline > Date.parse(run.startedAt), String(deadline));
   assert.ok(deadline <= Date.parse(run.startedAt) + 60 * 60_000 + 1000, String(deadline));
   assert.equal(run.attempts[0]?.stopHook?.outcome, "pass", result.detail);
-});
 
-test("Stop hook が Claude Code に打ち切られて作業役が終わったら、黙って通ったと分かるように残し、検証ゲートが確かめる", () => {
-  const s = scenario(
-    "stop-hook-cancelled",
-    [issueOf(412, "value を ok にする")],
+  // effort：設定の値が、起動の引数・出力・実行記録に出る
+  assert.deepEqual(
+    s.calls().map((call) => [argOf(call, "--agent"), argOf(call, "--effort")]),
     [
-      { ...worker("ok"), trace: [{ hook: "Stop", output: {}, outcome: "cancelled" }] },
-      evaluator(true),
+      ["okloom:worker", "high"],
+      ["okloom:evaluator", "low"],
     ],
-  );
-  const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.detail);
-  assert.match(result.stdout, /Stop hook は check を確かめられないまま通しました/, result.detail);
-  const loaded = runsOf(412)[0];
-  assert.ok(loaded, result.detail);
-  const attempt = loaded.run.attempts[0];
-  assert.equal(attempt?.stopHook?.outcome, "cancelled");
-  assert.equal(attempt?.gate?.ok, true);
-  assert.equal(
-    attempt?.inspections.find((i) => i.id === "stop_hook_completed")?.status,
-    "fail",
     result.detail,
   );
   assert.match(
-    readFileSync(join(loaded.dir, "worker-1.trace.jsonl"), "utf8"),
-    /"decision":"cancelled"/,
+    result.stdout,
+    /構成と effort: single・作業役 high（設定）・評価役 low（設定）/,
+    result.detail,
   );
+  assert.equal(run.strategy?.structure, "single");
+  assert.deepEqual(run.strategy?.worker, { effort: "high", source: "config" });
+  assert.deepEqual(run.strategy?.evaluator, { effort: "low", source: "config" });
+  assert.match(run.strategy?.reason ?? "", /作業役は設定（effort\.worker）で high に固定/);
 });
 
 test("作業役の前の setup とベースのコミットの check も、同じ上限で止まり、作業役を起動しない", () => {

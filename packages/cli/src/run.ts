@@ -3976,7 +3976,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
  * Issue の状態で待つ（GitLab は後で閉じる）。閉じたら何もしない。待つ上限を過ぎても開いていれば、事実に合わせた
  * 理由で閉じる（decisions.md「M7 #266」）。失敗してもマージは済んでいるので、理由を出して進む
  */
-async function closeMergedIssue(
+export async function closeMergedIssue(
   forge: Forge,
   output: Output,
   merged: {

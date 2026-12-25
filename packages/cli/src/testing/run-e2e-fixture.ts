@@ -218,14 +218,6 @@ export const projectConfigs = {
     check: { commands: ["okloom-missing-tool-135 --noEmit"] },
     issueLabels: ["okloom", "example:no-deps"],
   },
-  // setup で依存（deps/installed.txt）を入れ、check はそれがないと落ちるプロジェクト（M4 #152）
-  "with-setup": {
-    ...config,
-    setup: ["node setup.mjs"],
-    check: { commands: ["node deps-check.mjs", "node check.mjs"] },
-    protectedPaths: [...config.protectedPaths, "setup.mjs", "deps-check.mjs"],
-    issueLabels: ["okloom", "example:with-setup"],
-  },
   // setup が落ちるプロジェクト（M4 #152）
   "setup-fails": {
     ...config,
@@ -236,12 +228,6 @@ export const projectConfigs = {
   "base-broken": {
     ...config,
     issueLabels: ["okloom", "example:base-broken"],
-  },
-  // 作業役と評価役の effort を設定で固定するプロジェクト（M5 #165）
-  effort: {
-    ...config,
-    issueLabels: ["okloom", "example:effort"],
-    effort: { worker: "high", evaluator: "low" },
   },
   // effort を固定せず、戦略セレクタに選ばせるプロジェクト（M5 #167）。ほかの試験の実行記録が混ざらない
   selector: {
@@ -263,12 +249,14 @@ export const projectConfigs = {
     },
   },
   // check と E2E が、ランナーの内部の環境変数（hook の見分けの OKLOOM_ の変数・差分テストの報告の置き場所・
-  // Claude Code の CLAUDE_PROJECT_DIR）を見たら落ちるプロジェクト（#337）
+  // Claude Code の CLAUDE_PROJECT_DIR）を見たら落ちるプロジェクト（#337）。setup で依存（deps/installed.txt）を入れ、
+  // check はそれがなくても落ちる（M4 #152）
   "runner-env": {
     ...config,
-    check: { commands: ["node check.mjs", "node no-runner-env.mjs"] },
+    setup: ["node setup.mjs"],
+    check: { commands: ["node deps-check.mjs", "node check.mjs", "node no-runner-env.mjs"] },
     e2e: { ...config.e2e, commands: ["node e2e.mjs", "node no-runner-env.mjs"] },
-    protectedPaths: [...config.protectedPaths, "no-runner-env.mjs"],
+    protectedPaths: [...config.protectedPaths, "setup.mjs", "deps-check.mjs", "no-runner-env.mjs"],
     issueLabels: ["okloom", "example:runner-env"],
   },
   // setup に読み取り専用のトークンが要り、setup と check がその値を出力してしまうプロジェクト（#418）
@@ -302,10 +290,12 @@ export const projectConfigs = {
     check: { commands: ["node endless.mjs"] },
     issueLabels: ["okloom", "example:command-timeout-base"],
   },
-  // 上限を既定の 10 分より延ばし、Issue 1 件の時間の上限はそのままのプロジェクト
+  // 上限を既定の 10 分より延ばし、Issue 1 件の時間の上限はそのままのプロジェクト。作業役と評価役の effort も設定で
+  // 固定する（M5 #165）
   "command-timeout-long": {
     ...config,
     commandTimeoutSeconds: 1200,
+    effort: { worker: "high", evaluator: "low" },
     issueLabels: ["okloom", "example:command-timeout-long"],
   },
   // 調査キット（M6 #202）。本番のログのファイルと、認証情報で問い合わせるコマンドの 2 つの情報源。check は
@@ -403,13 +393,13 @@ for (const [project, projectConfig] of Object.entries(projectConfigs)) {
 }
 // setup が入れる依存（git の管理外）と、それを確かめる check（M4 #152）
 write(seed, {
-  "with-setup/.gitignore": "evidence/\ndeps/\n",
-  "with-setup/setup.mjs": `import { mkdirSync, writeFileSync } from "node:fs";
+  "runner-env/.gitignore": "evidence/\ndeps/\n",
+  "runner-env/setup.mjs": `import { mkdirSync, writeFileSync } from "node:fs";
 mkdirSync("deps", { recursive: true });
 writeFileSync("deps/installed.txt", "installed\\n");
 console.log("setup: installed");
 `,
-  "with-setup/deps-check.mjs": `import { existsSync } from "node:fs";
+  "runner-env/deps-check.mjs": `import { existsSync } from "node:fs";
 if (!existsSync("deps/installed.txt")) {
   console.error("deps-check: deps/installed.txt がありません（setup が動いていない）");
   process.exit(1);
