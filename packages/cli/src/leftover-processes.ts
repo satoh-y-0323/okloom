@@ -22,10 +22,11 @@ import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { type Bounds, KILL_GRACE_MS } from "./bounded-child.ts";
+import { withoutCloudCredentials } from "./cloud-env.ts";
 import { GATED_COMMAND_ENV } from "./config.ts";
 
 import { isLink, withRealPath } from "./real-path.ts";
-import { createRedactor } from "./redact.ts";
+import { createOutputRedactor } from "./redact.ts";
 import { cacheRootOf } from "./sandbox-cache.ts";
 import { guardedWorktreeOf } from "./worktree-guard.ts";
 
@@ -296,8 +297,12 @@ export function findProcessesIn(
 
 // ---- 止める ----
 
-function summarize(command: string, redact: (text: string) => string): string {
-  const text = redact(command.replace(/\s+/g, " ").trim());
+/**
+ * 記録に残すコマンド。伏せてから切る。空白は、まとめる前と後の両方で伏せる（先にまとめると、続いた空白を含む値に当たらず、
+ * まとめないと、名前と値の間に改行があるものに当たらない）
+ */
+export function summarizeCommand(command: string, redact: (text: string) => string): string {
+  const text = redact(redact(command).replace(/\s+/g, " ").trim());
   return text.length > COMMAND_MAX_CHARS ? `${text.slice(0, COMMAND_MAX_CHARS)}…` : text;
 }
 
@@ -335,19 +340,22 @@ export type SweepOptions = {
 /** claude が終わった後に、worktree に残ったプロセスを見つけて止める。失敗しても例外は投げない */
 export async function sweepLeftoverProcesses(options: SweepOptions): Promise<LeftoverSweep> {
   const graceMs = options.graceMs ?? KILL_GRACE_MS;
-  const redact = createRedactor(options.env);
+  // 隣に出す E2E の出力（gate.ts）と同じ決まりで伏せる
+  const redact = createOutputRedactor(options.env, withoutCloudCredentials(options.env));
   const warnings: string[] = options.jobWarning ? [options.jobWarning] : [];
   const results: LeftoverProcess[] = [];
   let rows: readonly ProcessRow[] | null = null;
+  let handled: readonly number[] = [];
   if (options.job !== null) {
     const fromJob = await options.job.stopAll(graceMs);
     if (fromJob.error !== null) warnings.push(fromJob.error);
     rows = fromJob.rows;
+    handled = fromJob.handled;
     for (const item of fromJob.processes) {
-      results.push({ ...item, command: summarize(item.command, redact), foundBy: "job" });
+      results.push({ ...item, command: summarizeCommand(item.command, redact), foundBy: "job" });
     }
   }
-  const already = new Set(results.map((item) => item.pid));
+  const already = new Set([...results.map((item) => item.pid), ...handled]);
   const { found, warning } = findProcessesIn(options.dir, already, rows);
   if (warning !== null) warnings.push(warning);
   const left = await stopFound(
@@ -357,7 +365,7 @@ export async function sweepLeftoverProcesses(options: SweepOptions): Promise<Lef
   for (const item of found) {
     results.push({
       ...item,
-      command: summarize(item.command, redact),
+      command: summarizeCommand(item.command, redact),
       stopped: !left.has(item.pid),
     });
   }
@@ -368,19 +376,28 @@ export async function sweepLeftoverProcesses(options: SweepOptions): Promise<Lef
   };
 }
 
+/** プロセスの PID とコマンドを並べた文。max を渡せば最初の max 件だけを並べ、残りは数にする */
+export function listProcesses(items: readonly LeftoverProcess[], max = items.length): string {
+  const listed = items
+    .slice(0, max)
+    .map((item) => `PID ${item.pid}（${item.command === "" ? "名前を読めない" : item.command}）`)
+    .join("、");
+  return items.length > max ? `${listed}、ほか ${items.length - max} 件` : listed;
+}
+
 /** 後始末の結果を、経過の 1 行にする。何もなければ null */
 export function formatSweep(sweep: LeftoverSweep, who: string): string | null {
   const stopped = sweep.processes.filter((item) => item.stopped);
   const left = sweep.processes.filter((item) => !item.stopped);
   const parts: string[] = [];
-  const list = (items: readonly LeftoverProcess[]): string =>
-    items
-      .map((item) => `PID ${item.pid}${item.command === "" ? "" : `（${item.command}）`}`)
-      .join("、");
   if (stopped.length > 0)
-    parts.push(`${who}が残したプロセス ${stopped.length} 件を止めました: ${list(stopped)}`);
+    parts.push(
+      `${who}が残したプロセス ${stopped.length} 件を止めました: ${listProcesses(stopped)}`,
+    );
   if (left.length > 0)
-    parts.push(`${who}が残したプロセス ${left.length} 件を止められませんでした: ${list(left)}`);
+    parts.push(
+      `${who}が残したプロセス ${left.length} 件を止められませんでした: ${listProcesses(left)}`,
+    );
   if (sweep.warning !== null) parts.push(`残ったプロセスの探し方が欠けました: ${sweep.warning}`);
   return parts.length === 0 ? null : parts.join("\n");
 }
@@ -392,9 +409,20 @@ export function formatSweep(sweep: LeftoverSweep, who: string): string | null {
  * - 起動したら `ready`、ジョブを作れなければ `unavailable <理由>`
  * - `assign <pid> [<作成時刻>]` → プロセスをジョブに入れて `ok`、できなければ `error <理由>`。作成時刻を渡せば、同じ
  *   プロセスのときだけ入れる
- * - `list` → ジョブにいるプロセスの PID と、全プロセス（PID・親・コマンドライン）を `list <JSON>`。全プロセスは
- *   コマンドラインでの探索に使う（PowerShell をもう 1 つ起動しないため）
+ * - `list <ミリ秒>` → ジョブにいるもの（`job`）・そのうち残ったものに数えないもの（`skip`）・調べる間に終わったもの
+ *   （`ended`）・全プロセス（PID・親・コマンドライン。読めなければ名前かパス）を `list <JSON>`。全プロセスはコマンドラインでの探索に
+ *   使う（PowerShell をもう 1 つ起動しないため）。分け方は docs/decisions.md「#450」
+ *   - 数えないのは、Windows がコマンドの画面のために足す conhost.exe。名前ではなく、OS が答える実行ファイルのパスが
+ *     システムのディレクトリのものかで決める
+ *   - 終了コードが決まっていても、まだ動いていることがある。プロセスが本当に終わるのを待ち、終われば数えず、渡された上限まで
+ *     終わらなければ数える。確かめられないもの（開けない・状態を読めない）と、終了コードが 259（動作中の印と同じ値）のものも数える
+ *   - 全プロセスを読んだ後に、ジョブの中身を、調べていないものがなくなるまで読み直す。調べる間に起動されたものも見つける
+ *   - 上限までに調べ終わらなければ `settled` を、全プロセスを読めなければ `listed` を false にし、数えた分は必ず返す
+ *   - 全プロセスの問い合わせは多くても 2 回で、件数では増やさない。遅い機械でも答えの上限（KEEPER_ANSWER_TIMEOUT_MS）に
+ *     収まるよう、1 回ずつに上限を付ける
  * - `kill` → ジョブのプロセスをすべて止めて `ok`
+ * - `stop <ミリ秒> <PID>…` → ジョブのプロセスをすべて止め、挙げたものが本当に終わるのを上限まで待ち、残ったものを
+ *   `left <PID>…`
  * - `children <pid>` → そのプロセスと、親がその PID のプロセスを `children <PID>|<親>|<作成時刻>|<名前>/…`。
  *   コマンドの時間を延ばさないよう、WMI より速い Toolhelp で読む
  * - `ping` → `ok`（見張り役が生きているかの確かめ）
@@ -402,25 +430,30 @@ export function formatSweep(sweep: LeftoverSweep, who: string): string | null {
  * 標準入力が閉じたら終わる。ジョブは KILL_ON_JOB_CLOSE なので、見張り役が終われば（Okloom が落ちても）、
  * ジョブに残ったものは OS が止める。ジョブは途中の親が終わっても子孫を持ち続け、子孫が抜けることも許さない
  */
-const KEEPER_SCRIPT = String.raw`
+export const KEEPER_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 function Say([string]$line) { [Console]::Out.WriteLine($line); [Console]::Out.Flush() }
 try {
   Add-Type -TypeDefinition @"
 using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 public static class OkloomJob {
+  const string K = "kernel32.dll";
   [StructLayout(LayoutKind.Sequential)] public struct Basic { public long a; public long b; public uint LimitFlags; public UIntPtr c; public UIntPtr d; public uint e; public UIntPtr f; public uint g; public uint h; }
   [StructLayout(LayoutKind.Sequential)] public struct Io { public ulong a; public ulong b; public ulong c; public ulong d; public ulong e; public ulong f; }
   [StructLayout(LayoutKind.Sequential)] public struct Extended { public Basic Basic; public Io Io; public UIntPtr a; public UIntPtr b; public UIntPtr c; public UIntPtr d; }
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr CreateJobObject(IntPtr attributes, string name);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref Extended info, int length);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool TerminateJobObject(IntPtr job, uint exitCode);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returned);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr handle);
+  [DllImport(K, SetLastError = true)] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+  [DllImport(K, SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref Extended info, int length);
+  [DllImport(K, SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport(K, SetLastError = true)] public static extern bool TerminateJobObject(IntPtr job, uint exitCode);
+  [DllImport(K, SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returned);
+  [DllImport(K, SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport(K, SetLastError = true)] public static extern bool CloseHandle(IntPtr handle);
   public static bool Limit(IntPtr job, uint flags) {
     Extended info = new Extended();
     info.Basic.LimitFlags = flags;
@@ -433,10 +466,10 @@ public static class OkloomJob {
     return job;
   }
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Entry { public uint Size; public uint a; public uint Pid; public IntPtr b; public uint c; public uint d; public uint Parent; public int e; public uint f; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name; }
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
-  [DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool Process32First(IntPtr snapshot, ref Entry entry);
-  [DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool Process32Next(IntPtr snapshot, ref Entry entry);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
+  [DllImport(K, SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+  [DllImport(K, EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool Process32First(IntPtr snapshot, ref Entry entry);
+  [DllImport(K, EntryPoint = "Process32NextW", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool Process32Next(IntPtr snapshot, ref Entry entry);
+  [DllImport(K, SetLastError = true)] static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
   static string Created(IntPtr process) {
     long created, exited, kernel, user;
     return GetProcessTimes(process, out created, out exited, out kernel, out user) ? created.ToString() : "";
@@ -452,7 +485,7 @@ public static class OkloomJob {
   public static string Children(uint parent) {
     IntPtr snapshot = CreateToolhelp32Snapshot(2, 0);
     if (snapshot == new IntPtr(-1)) throw new Exception("CreateToolhelp32Snapshot " + Marshal.GetLastWin32Error());
-    System.Text.StringBuilder rows = new System.Text.StringBuilder();
+    StringBuilder rows = new StringBuilder();
     try {
       Entry entry = new Entry();
       entry.Size = (uint)Marshal.SizeOf(typeof(Entry));
@@ -465,6 +498,73 @@ public static class OkloomJob {
       }
     } finally { CloseHandle(snapshot); }
     return rows.ToString();
+  }
+  [DllImport(K, CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder path, ref int length);
+  [DllImport(K, SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+  [DllImport(K, SetLastError = true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool inside);
+  [DllImport(K, SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+  public static Dictionary<int, string> Paths = new Dictionary<int, string>();
+  const int Gone = 0, Counted = 1, Skipped = 2;
+  static bool Outside(IntPtr job, IntPtr process) {
+    bool inside;
+    return IsProcessInJob(process, job, out inside) && !inside;
+  }
+  static uint Rest(Stopwatch clock, int limit) { return (uint)Math.Max(0, limit - clock.ElapsedMilliseconds); }
+  static int Kind(IntPtr job, int pid, Stopwatch clock, int limit) {
+    Paths[pid] = "";
+    IntPtr process = OpenProcess(0x101000, false, pid);
+    if (process == IntPtr.Zero) return Marshal.GetLastWin32Error() == 87 ? Gone : Counted;
+    try {
+      if (Outside(job, process)) return Gone;
+      int length = 32768;
+      StringBuilder path = new StringBuilder(length);
+      bool named = QueryFullProcessImageName(process, 0, path, ref length);
+      if (named) Paths[pid] = path.ToString();
+      if (named && String.Equals(path.ToString(), Environment.SystemDirectory + "\\conhost.exe", StringComparison.OrdinalIgnoreCase)) return Skipped;
+      uint code;
+      if (!GetExitCodeProcess(process, out code) || code == 259) return Counted;
+      return WaitForSingleObject(process, Rest(clock, limit)) == 0 ? Gone : Counted;
+    } finally { CloseHandle(process); }
+  }
+  public static bool Ended(int pid) {
+    IntPtr process = OpenProcess(0x100000, false, pid);
+    if (process == IntPtr.Zero) return Marshal.GetLastWin32Error() == 87;
+    try { return WaitForSingleObject(process, 0) == 0; } finally { CloseHandle(process); }
+  }
+  static bool Remains(IntPtr job, int pid, uint wait) {
+    IntPtr process = OpenProcess(0x101000, false, pid);
+    if (process == IntPtr.Zero) return Marshal.GetLastWin32Error() != 87;
+    try { return !Outside(job, process) && WaitForSingleObject(process, wait) != 0; } finally { CloseHandle(process); }
+  }
+  public static int[] Stop(IntPtr job, int limit, int[] pids) {
+    Stopwatch clock = Stopwatch.StartNew();
+    TerminateJobObject(job, 1);
+    while (true) {
+      pids = Array.FindAll(pids, delegate(int pid) { return Remains(job, pid, Rest(clock, limit)); });
+      if (pids.Length == 0 || clock.ElapsedMilliseconds >= limit) return pids;
+      Thread.Sleep(1);
+    }
+  }
+  public static int[][] Scan(IntPtr job, int limit) {
+    Stopwatch clock = Stopwatch.StartNew();
+    Paths.Clear();
+    List<int> counted = new List<int>();
+    List<int> skipped = new List<int>();
+    for (bool late = false; ; ) {
+      bool settled = true;
+      foreach (long id in Pids(job)) {
+        int pid = (int)id;
+        if (counted.Contains(pid) || skipped.Contains(pid)) continue;
+        settled = false;
+        if (late) break;
+        int kind = Kind(job, pid, clock, limit);
+        if (kind == Counted) counted.Add(pid);
+        if (kind == Skipped) skipped.Add(pid);
+      }
+      if (settled || late) return new int[][] { counted.ToArray(), skipped.ToArray(), new int[] { settled ? 1 : 0 } };
+      late = clock.ElapsedMilliseconds >= limit;
+      Thread.Sleep(1);
+    }
   }
   public static long[] Pids(IntPtr job) {
     int size = 8 + IntPtr.Size * 4096;
@@ -495,15 +595,31 @@ while ($true) {
       if ($error1 -eq '') { Say 'ok' } else { Say ('error ' + $error1) }
     } elseif ($line -like 'children *') {
       Say ('children ' + [OkloomJob]::Children([uint32]$line.Substring(9)))
-    } elseif ($line -eq 'list') {
-      $pids = @([OkloomJob]::Pids($job) | ForEach-Object { [int]$_ })
-      $all = @(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ p = [int]$_.ProcessId; q = [int]$_.ParentProcessId; c = [string]$_.CommandLine } })
-      Say ('list ' + (ConvertTo-Json -Compress -Depth 3 -InputObject ([pscustomobject]@{ job = $pids; all = $all })))
+    } elseif ($line -like 'list *') {
+      $before = @([OkloomJob]::Pids($job) | ForEach-Object { [int]$_ })
+      $row = { [pscustomobject]@{ p = [int]$_.ProcessId; q = [int]$_.ParentProcessId; c = [string]$(if ($_.CommandLine) { $_.CommandLine } else { $_.Name }) } }
+      $listed = $true
+      $all = @(try { Get-CimInstance Win32_Process -OperationTimeoutSec 20 | ForEach-Object $row } catch { $listed = $false })
+      $scan = [OkloomJob]::Scan($job, [int]$line.Substring(5))
+      $skip = @($scan[1])
+      $inside = @($scan[0]) + $skip
+      $ended = @($before | Where-Object { $inside -notcontains $_ -and [OkloomJob]::Ended($_) })
+      $known = @($all | ForEach-Object { $_.p })
+      $missing = @($scan[0] | Where-Object { $known -notcontains $_ })
+      $again = @(if ($listed -and $missing.Count -gt 0) { try { Get-CimInstance Win32_Process -OperationTimeoutSec 10 | ForEach-Object $row } catch { } })
+      foreach ($id in $missing) {
+        $late = @($again | Where-Object { $_.p -eq $id })
+        $all += $(if ($late.Count -gt 0) { $late[0] } else { [pscustomobject]@{ p = $id; q = 0; c = [string][OkloomJob]::Paths[$id] } })
+      }
+      Say ('list ' + (ConvertTo-Json -Compress -Depth 3 -InputObject ([pscustomobject]@{ job = $inside; skip = $skip; ended = $ended; settled = ($scan[2][0] -eq 1); listed = $listed; all = $all })))
     } elseif ($line -eq 'ping') {
       Say 'ok'
     } elseif ($line -eq 'kill') {
       [void][OkloomJob]::TerminateJobObject($job, 1)
       Say 'ok'
+    } elseif ($line -like 'stop *') {
+      $words = @($line.Split(' ') | Select-Object -Skip 1 | ForEach-Object { [int]$_ })
+      Say (@('left') + [OkloomJob]::Stop($job, $words[0], [int[]]@($words | Select-Object -Skip 1)) -join ' ')
     } elseif ($line -like 'reset *') {
       $next = [OkloomJob]::Create([uint32]$line.Substring(6))
       [void][OkloomJob]::Limit($job, 0)
@@ -532,6 +648,8 @@ export type JobKeeper = {
   /** ジョブに残ったものを読み、すべて止め、終わるのを待ってから見張り役を終える */
   stopAll(graceMs: number): Promise<{
     processes: { pid: number; command: string; stopped: boolean }[];
+    /** コマンドラインでの探索から外すもの。数えずに一緒に止めたものと、調べる間に自分で終わったもの */
+    handled: readonly number[];
     /** 止める前に読んだ全プロセス（コマンドラインでの探索に使う）。読めなければ null */
     rows: ProcessRow[] | null;
     error: string | null;
@@ -548,35 +666,72 @@ export type JobKeeper = {
 export type JobList = {
   /** ジョブに残っていて、全プロセスの一覧にもあるもの（止めて数える） */
   readonly processes: { pid: number; command: string }[];
-  /** 全プロセス（コマンドラインでの探索に使う） */
-  readonly rows: ProcessRow[];
+  /** ジョブにいるが、残ったものに数えないもの（画面のための conhost.exe）。これも止める */
+  readonly uncounted: number[];
+  /** 調べる間に自分で終わったもの。全プロセスの一覧には、終わる前の行が残っていることがある */
+  readonly ended: number[];
+  /** 上限までに、ジョブの中身を調べ終わったか */
+  readonly settled: boolean;
+  /** 全プロセス（コマンドラインでの探索に使う）。見張り役が読めなければ null */
+  readonly rows: ProcessRow[] | null;
 };
 
 /**
  * 見張り役の `list` の答え（`list <JSON>`）を読み、ジョブに残っていて止める相手を選ぶ。読めなければ理由を返す。
- * 見張り役はジョブの PID を読んでから全プロセスの一覧を読むので、その間に自分で終わったプロセスは、ジョブの
- * PID にはあっても一覧にない。それは止めたものに数えない（#319）。自分（`selfPid`）も除く
+ * 全プロセスの一覧にないものは、止めたものに数えない（#319）。見張り役が `skip` に入れたもの（#450）と、自分（`selfPid`）も除く
  */
 export function readJobList(answer: string, selfPid: number): JobList | string {
   if (!answer.startsWith("list ")) return `ジョブを読めません（${answer}）`;
-  let value: { job?: unknown; all?: unknown };
+  let value: {
+    job?: unknown;
+    skip?: unknown;
+    ended?: unknown;
+    settled?: unknown;
+    listed?: unknown;
+    all?: unknown;
+  };
   try {
-    value = JSON.parse(answer.slice(5)) as { job?: unknown; all?: unknown };
+    value = JSON.parse(answer.slice(5)) as typeof value;
   } catch {
     return `ジョブの答えを読めません（${answer.slice(0, 200)}）`;
   }
   if (typeof value !== "object" || value === null)
     return `ジョブの答えを読めません（${answer.slice(0, 200)}）`;
-  const job = Array.isArray(value.job) ? value.job : value.job === undefined ? [] : [value.job];
+  const pidsOf = (pids: unknown): number[] =>
+    (Array.isArray(pids) ? pids : [pids]).filter(
+      (pid): pid is number => typeof pid === "number" && pid !== selfPid,
+    );
+  const job = pidsOf(value.job);
+  const skip = new Set(pidsOf(value.skip));
   const rows = windowsRows(value.all);
   const commands = new Map(rows.map((row) => [row.pid, row.command]));
-  const processes = job
-    .filter((pid): pid is number => typeof pid === "number" && pid !== selfPid)
-    .flatMap((pid) => {
-      const command = commands.get(pid);
-      return command === undefined ? [] : [{ pid, command }];
-    });
-  return { processes, rows };
+  const processes = job.flatMap((pid) => {
+    const command = commands.get(pid);
+    return command === undefined || skip.has(pid) ? [] : [{ pid, command }];
+  });
+  const uncounted = job.filter((pid) => skip.has(pid));
+  return {
+    processes,
+    uncounted,
+    ended: pidsOf(value.ended),
+    settled: value.settled !== false,
+    rows: value.listed === false ? null : rows,
+  };
+}
+
+/** ジョブの調べ方と止め方の、警告に残すこと。kept は、数えなかったもののうち止められなかったもの。なければ null */
+export function jobWarning(settled: boolean, kept: readonly number[]): string | null {
+  const warnings = [
+    ...(settled
+      ? []
+      : [
+          "プロセスの起動が続き、ジョブの中身を上限までに調べ切れませんでした（見つけたものは止めました）",
+        ]),
+    ...(kept.length === 0
+      ? []
+      : [`数えなかったプロセスを止められませんでした（PID ${kept.join("・")}）`]),
+  ];
+  return warnings.length === 0 ? null : warnings.join("。");
 }
 
 /** 子のプロセスができるのを待つ上限と、見る間隔 */
@@ -691,20 +846,43 @@ const IDLE_KEEPERS_MAX = 4;
 /** この機械ではジョブを使えないと分かったときの理由。コマンドごとに見張り役を起動し直さない */
 let unavailableReason: string | null = null;
 
-async function spawnKeeper(): Promise<Keeper | { readonly unavailable: string }> {
+const noJob = (reason: string): string =>
+  `ジョブオブジェクトを使えないので（${reason}）、コマンドラインに worktree のパスを含むものだけを探しました`;
+
+/**
+ * 見張り役の PowerShell に渡す引数。Windows のコマンドラインには長さの上限（32,767 文字）があるので、台本の字下げを削る
+ * （https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw 、取得日 2026-12-25）
+ */
+export function keeperArgs(): string[] {
+  const script = KEEPER_SCRIPT.replace(/^ +/gm, "");
+  return [
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-EncodedCommand",
+    Buffer.from(script, "utf16le").toString("base64"),
+  ];
+}
+
+/** 見張り役を起動する。args はテストで差し替える */
+export async function spawnKeeper(
+  args: readonly string[] = keeperArgs(),
+): Promise<Keeper | { readonly unavailable: string }> {
   if (unavailableReason !== null) return { unavailable: unavailableReason };
-  const child = spawn(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-EncodedCommand",
-      Buffer.from(KEEPER_SCRIPT, "utf16le").toString("base64"),
-    ],
-    { cwd: tmpdir(), stdio: ["pipe", "pipe", "ignore"], windowsHide: true },
-  );
+  let child: ChildProcess;
+  try {
+    child = spawn("powershell.exe", args, {
+      cwd: tmpdir(),
+      stdio: ["pipe", "pipe", "ignore"],
+      windowsHide: true,
+    });
+  } catch (error) {
+    // 引数が長すぎるときなど、起動の前に投げるもの
+    return {
+      unavailable: noJob(`PowerShell の見張り役を起動できません: ${(error as Error).message}`),
+    };
+  }
   child.stdin?.on("error", () => {});
   // 待っている見張り役のせいで Okloom が終わらなくならないようにする。答えを待つ間は、待つ側の時計が残る
   child.unref();
@@ -720,7 +898,7 @@ async function spawnKeeper(): Promise<Keeper | { readonly unavailable: string }>
       first === null
         ? "PowerShell の見張り役を起動できません"
         : first.replace(/^unavailable\s*/, "");
-    const unavailable = `ジョブオブジェクトを使えないので（${reason}）、コマンドラインに worktree のパスを含むものだけを探しました`;
+    const unavailable = noJob(reason);
     if (first !== null) unavailableReason = unavailable;
     return { unavailable };
   }
@@ -770,8 +948,8 @@ export async function startJobKeeper(
     else keeper.end();
   };
   const close = (): void => void giveBack(true);
-  const list = async (): Promise<JobList | string> => {
-    const answer = await keeper.ask("list");
+  const list = async (limitMs: number): Promise<JobList | string> => {
+    const answer = await keeper.ask(`list ${limitMs}`);
     if (answer === null) return "ジョブを読めません（見張り役が終わりました）";
     return readJobList(answer, process.pid);
   };
@@ -803,24 +981,29 @@ export async function startJobKeeper(
       return (await keeper.ask("kill")) === "ok";
     },
     async stopAll(graceMs) {
-      const found = await list();
+      const found = await list(graceMs);
       if (typeof found === "string") {
         close();
-        return { processes: [], rows: null, error: found };
+        return { processes: [], handled: [], rows: null, error: found };
       }
-      const mine = found.processes;
-      if (mine.length > 0) await keeper.ask("kill");
+      const { processes, uncounted, ended, settled, rows } = found;
+      const all = [...processes.map((item) => item.pid), ...uncounted];
+      const answer = await keeper.ask(["stop", graceMs, ...all].join(" "));
+      // 見張り役が答えなければ、OS がジョブごと止める。残ったかは PID で見る
       const left = new Set(
-        await waitForExit(
-          mine.map((item) => item.pid),
-          graceMs,
-        ),
+        answer?.startsWith("left") === true
+          ? answer.split(" ").slice(1).map(Number)
+          : await waitForExit(all, graceMs),
       );
       close();
       return {
-        processes: mine.map((item) => ({ ...item, stopped: !left.has(item.pid) })),
-        rows: found.rows,
-        error: null,
+        processes: processes.map((item) => ({ ...item, stopped: !left.has(item.pid) })),
+        handled: [...uncounted, ...ended],
+        rows,
+        error: jobWarning(
+          settled,
+          uncounted.filter((pid) => left.has(pid)),
+        ),
       };
     },
     close,
