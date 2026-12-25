@@ -28,7 +28,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Budget } from "./budget.ts";
-import { inOkloomHome } from "./clean.ts";
+import { assertUnchanged, inOkloomHome } from "./clean.ts";
 import type { Output } from "./cli.ts";
 import { commitFilesOn } from "./commit-files.ts";
 import { assertReadyToPush } from "./commit-view.ts";
@@ -123,7 +123,7 @@ import {
   runGit,
   WorktreeChangedError,
 } from "./worktree-guard.ts";
-import { canonical, removeWorktree } from "./worktree-removal.ts";
+import { assertRemovable, canonical, isEmptyDir, removeWorktree } from "./worktree-removal.ts";
 
 export const POC_HELP = `使い方: okloom poc [オプション]
 
@@ -301,6 +301,13 @@ function emptyConfig(): OkloomConfig {
   });
   if (!result.ok) throw new RunError(`PoC の設定を組めません: ${result.problems.join("、")}`);
   return result.config;
+}
+
+/** 残した試作の worktree で、証拠の出力と見なす置き場所を決める設定 */
+function withPocEvidence(project: OkloomConfig | null): OkloomConfig {
+  const base = project ?? emptyConfig();
+  const evidence = [...new Set([...base.e2e.evidence, POC_EVIDENCE_DIR])];
+  return { ...base, e2e: { ...base.e2e, evidence } };
 }
 
 /**
@@ -1039,7 +1046,7 @@ const shownBranch = (branch: string): string => branch.replace(/[^\p{L}\p{N}._/-
 function keptLine(kept: readonly string[]): string {
   return kept.length === 0
     ? ""
-    : `Okloom が作った後に進んだか、手元で取り出されているので、残したブランチ: ${kept.map((b) => `\`${shownBranch(b)}\``).join("、")}。要らなければ、中身を確かめてから消してください。`;
+    : `手元で変更されたか取り出されている、または Okloom が作ったままと確かめられないので、残したブランチ: ${kept.map((b) => `\`${shownBranch(b)}\``).join("、")}。要らなければ、中身を確かめてから消してください。`;
 }
 
 /**
@@ -1093,13 +1100,17 @@ export function removePrototypes(
   };
   const deleteOrigin = (branch: string): string[] => [`git push origin --delete ${branch}`];
   const deleteLocal = (branch: string): string => `git branch -D ${branch}`;
-  const MOVED = "Okloom が作った後に進んでいます";
+  /** isOurs が false の理由。終わりまで進まなかった実行は、作ったコミットを記録していないことがある */
+  const moved = (branch: string): string =>
+    records.some((record) => record.branch === branch && record.status === "running")
+      ? "途中で止まったか、まだ動いている実行のもので、Okloom が作ったままかを確かめられません"
+      : "Okloom が作った後に進んでいます";
   for (const line of git(["ls-remote", "--heads", "origin"], repoRoot).split("\n")) {
     const [tip = "", ref = ""] = line.split("\t");
     const branch = ref.slice("refs/heads/".length);
     if (!ref.startsWith(prefix) || !matches(branch)) continue;
     if (!isOurs(branch, tip)) {
-      keep(branch, "origin のブランチ", MOVED, deleteOrigin(branch));
+      keep(branch, "origin のブランチ", moved(branch), deleteOrigin(branch));
       continue;
     }
     // 確かめた後に進んでいれば、消さずに失敗させる
@@ -1134,12 +1145,12 @@ export function removePrototypes(
     const tip = localTips.get(branch ?? "");
     if (path === undefined || branch === undefined || tip === undefined) continue;
     const ours = recorded.has(canonical(path)) || inOkloomHome(path, shared.env);
-    if (!ours || !isOurs(branch, tip)) {
+    const keepWorktree = (why: string): void => {
       localTips.delete(branch);
       keep(
         branch,
         `worktree（${path.replace(/\p{C}/gu, "?")}）と、手元のブランチ`,
-        ours ? MOVED : "Okloom の worktree ではない所で取り出されています",
+        why,
         // 利用者の worktree は、使っている人が片付ける
         [
           ours && PLAIN_PATH.test(path)
@@ -1148,17 +1159,33 @@ export function removePrototypes(
           deleteLocal(branch),
         ],
       );
+    };
+    if (!ours || !isOurs(branch, tip)) {
+      keepWorktree(ours ? moved(branch) : "Okloom の worktree ではない所で取り出されています");
       continue;
     }
     try {
+      if (existsSync(path) && !isEmptyDir(path)) {
+        assertRemovable(repoRoot, path, { force: true });
+        const record = records.find((item) => canonical(item.worktree) === canonical(path)) ?? null;
+        assertUnchanged(repoRoot, path, record, () =>
+          withPocEvidence(
+            readPocConfig(
+              repoRoot,
+              record?.base.commit ?? shared.baseCommit,
+              record?.projectDir ?? ".",
+            ),
+          ),
+        );
+      }
       removeWorktree(repoRoot, path, { force: true });
     } catch (error) {
-      output.stderr(`worktree を片付けられませんでした（${path}）: ${messageOf(error)}\n`);
+      keepWorktree(messageOf(error));
     }
   }
   for (const [branch, tip] of localTips) {
     if (!isOurs(branch, tip)) {
-      keep(branch, "手元のブランチ", MOVED, [deleteLocal(branch)]);
+      keep(branch, "手元のブランチ", moved(branch), [deleteLocal(branch)]);
       continue;
     }
     try {

@@ -10,6 +10,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -150,6 +151,45 @@ test("okloom pack：名前や版の形が違えば、何も変えずに断る（
     assert.equal(to.status, 1);
     assert.match(to.err, /版/);
     assert.ok(kept());
+  } finally {
+    rmSync(top, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test("okloom pack update：写してある版と大文字と小文字だけが違う版は、写さずに断る（#439）", () => {
+  const top = mkdtempSync(join(tmpdir(), "okloom-pack-case-"));
+  try {
+    const repo = repoWithPacks(top);
+    const from = join(top, "source");
+    git(["init", "--quiet", "--initial-branch=main", from], top);
+    for (const release of ["3.0.0-rc", "3.0.0-RC"]) {
+      writeFileSync(
+        join(from, "okloom-pack.json"),
+        JSON.stringify({ version: 1, name: "acme", release, layer: "company", settings: {} }),
+      );
+      git(["add", "."], from);
+      git(
+        ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", release],
+        from,
+      );
+      git(["branch", release === "3.0.0-rc" ? "lower" : "upper"], from);
+    }
+    const recorded = join(repo, ".okloom", "packs", "acme", "2.0.0", "source.json");
+    writeFileSync(
+      recorded,
+      JSON.stringify({ ...JSON.parse(source("2026-01-02T00:00:00Z")), url: from }),
+    );
+    const lower = pack(repo, "update", "acme", "--ref", "lower");
+    assert.equal(lower.status, 0, lower.err);
+    const config = readFileSync(join(repo, ".okloom", "config.json"), "utf8");
+    const upper = pack(repo, "update", "acme", "--ref", "upper");
+    assert.equal(upper.status, 1, upper.out);
+    assert.match(upper.err, /3\.0\.0-rc と大文字と小文字だけが違います/);
+    assert.equal(readFileSync(join(repo, ".okloom", "config.json"), "utf8"), config);
+    assert.deepEqual(
+      readdirSync(join(repo, ".okloom", "packs", "acme")).filter((name) => /rc/i.test(name)),
+      ["3.0.0-rc"],
+    );
   } finally {
     rmSync(top, { recursive: true, force: true, maxRetries: 3 });
   }

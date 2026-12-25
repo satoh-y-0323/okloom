@@ -29,7 +29,7 @@ import {
 } from "./git.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { isLink, staysInside, withRealPath } from "./real-path.ts";
-import { writeJsonInside } from "./safe-write.ts";
+import { realRoot, writeJsonInside } from "./safe-write.ts";
 
 /** worktree の git の設定が、作ったときから変わっている */
 export class WorktreeChangedError extends Error {
@@ -444,7 +444,8 @@ function recordChanges(entry: GuardedConfig, changed: readonly string[]): void {
   const file = join(entry.commonDir, CLONE_CHANGED_FILE);
   mkdirPrivate(dirname(file));
   const record: ChangeRecord = { at: known?.at ?? new Date().toISOString(), salt, settings };
-  writeJsonInside(dirname(file), file, record);
+  // okloom を利用者が別の場所へのリンクにしていれば、それに従う
+  writeJsonInside(realRoot(dirname(file)), basename(file), record);
 }
 
 /**

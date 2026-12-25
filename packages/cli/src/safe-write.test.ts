@@ -24,8 +24,10 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { isLink } from "./real-path.ts";
 import {
+  appendInside,
   copyInside,
   freshDirInside,
+  linkInside,
   makeDirInside,
   openLog,
   realRoot,
@@ -226,6 +228,41 @@ test("書いている間に途中のディレクトリが別のものに替わ�
     });
     assert.deepEqual(readdirSync(join(outside, "moved")), [], name);
   }
+});
+
+test("ログの置き場所を一時ディレクトリの中に作れば、一時ディレクトリがリンクでも開ける", async () => {
+  const { root, outside } = place();
+  symlinkSync(outside, join(root, "tmp"), "junction");
+  mkdirSync(join(root, "tmp", "scratch"));
+  const log = openLog(join(root, "tmp", "scratch", "logs", "1.log"));
+  log.end("log");
+  await once(log, "close");
+  assert.equal(readFileSync(join(outside, "scratch", "logs", "1.log"), "utf8"), "log");
+});
+
+test("書き足すのは、前からあるふつうのファイルだけ", () => {
+  const { root, outside, keep } = place();
+  assert.equal(appendInside(root, "a.txt", "1"), false);
+  assert.equal(existsSync(join(root, "a.txt")), false);
+  writeInside(root, "a.txt", "1");
+  assert.equal(appendInside(root, "a.txt", "2"), true);
+  assert.equal(readFileSync(join(root, "a.txt"), "utf8"), "12");
+  linkSync(keep, join(root, "hard"));
+  symlinkSync(outside, join(root, "out"), "junction");
+  assert.equal(appendInside(root, "hard", "x"), false);
+  assert.equal(appendInside(root, "out", "x"), false);
+  assert.throws(() => appendInside(root, "out/keep.txt", "x"), UnsafePathError);
+  assert.equal(readFileSync(keep, "utf8"), "keep");
+});
+
+test("リンクを戻すとき、いまあるものだけを置き換える", () => {
+  const { root, outside } = place();
+  writeInside(root, "link", "file");
+  for (let round = 0; round < 2; round += 1) {
+    linkInside(root, "link", outside, "junction");
+    assert.equal(isLink(join(root, "link")), true);
+  }
+  assert.deepEqual(readdirSync(outside), ["keep.txt"]);
 });
 
 test("消すのは、途中にリンクのない中のファイルだけ。リンクは、リンクだけを消す", () => {

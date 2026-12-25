@@ -719,6 +719,17 @@ function copyPack(
   }
   const dest = join(top, ...packVersionDirInRepo(name, version).split("/"));
   const same = existing.find((copied) => copied.version === version);
+  // 大文字と小文字を区別しない OS では、同じディレクトリになる
+  const similar = existing.find(
+    (copied) =>
+      copied.version !== version && copied.version.toLowerCase() === version.toLowerCase(),
+  );
+  if (similar !== undefined) {
+    output.stderr(
+      `okloom pack update: 版 ${version} は、もう写してある版 ${similar.version} と大文字と小文字だけが違います。OS によっては同じ場所になるので、パックの release を別の番号にしてから写してください\n`,
+    );
+    return 1;
+  }
   if (same !== undefined && same.source?.commit !== fetched.commit) {
     output.stderr(
       `okloom pack update: 版 ${version} はもう写してあり、中身のコミットが違います（写してあるのは ${same.source?.commit.slice(0, 12) ?? "出どころの記録なし"}、取得したのは ${fetched.commit.slice(0, 12)}）。パックの release を上げてから写してください\n`,

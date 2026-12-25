@@ -531,6 +531,36 @@ test("Issue に書いたスモークテストをすべての案で動かし、�
   assert.ok(issue.labels.includes(LABEL_POC_READY), issue.labels.join(", "));
 });
 
+test("残した試作に、コミットしていない変更があれば残し、証拠の出力だけなら片付ける", () => {
+  const branch = git(["for-each-ref", "--format=%(refname:short)", "refs/heads/okloom/"], user)
+    .split("\n")
+    .find((name) => name.startsWith("okloom/poc-10-b-"));
+  assert.ok(branch);
+  const entry = git(["worktree", "list", "--porcelain"], user)
+    .split("\n\n")
+    .find((text) => text.endsWith(`branch refs/heads/${branch}`));
+  const worktree = /^worktree (.+)$/m.exec(entry ?? "")?.[1];
+  assert.ok(worktree, entry);
+  const discard = (): CliRun => {
+    setState((value) => {
+      const issue = value.issues.find((item) => item.number === 10);
+      assert.ok(issue);
+      issue.body = issue.body.replace("2099-12-31", "2000-01-01");
+      issue.labels = [LABEL_POC, LABEL_POC_READY];
+    });
+    return poc("--issue", "10");
+  };
+  mkdirSync(join(worktree, "poc", "evidence"), { recursive: true });
+  writeFileSync(join(worktree, "poc", "evidence", "extra.txt"), "証拠\n");
+  writeFileSync(join(worktree, "memo.txt"), "調べたメモ\n");
+  const first = discard();
+  assert.equal(readFileSync(join(worktree, "memo.txt"), "utf8"), "調べたメモ\n", first.detail);
+  assert.match(first.stdout, /残しました: worktree.*コミットされていない変更/, first.detail);
+  rmSync(join(worktree, "memo.txt"));
+  const second = discard();
+  assert.equal(existsSync(worktree), false, second.detail);
+});
+
 test("すべての案が作れなかったら、比べるものがないので理由をコメントして人に回す", () => {
   const result = poc("--issue", "11");
   assert.equal(result.status, 1, result.detail);

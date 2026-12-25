@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -12,6 +12,7 @@ import {
   evalSetProblems,
   evalSetSummary,
   fixtureProblems,
+  fixtureSource,
   gitCommitExists,
   isIncidentCase,
   parseEvalCase,
@@ -374,6 +375,40 @@ test("前準備のファイル（files.json）：形を確かめ、事例のデ�
   const withFile = set.cases.find((c) => c.id === "with-file")?.case;
   assert.deepEqual(withFile?.files, [{ from: "fixtures/env.fake", to: ".env" }]);
   assert.equal(withFile?.dir, join(project, ...EVAL_DIR.split("/"), "with-file"));
+});
+
+test("fixtureSource：共有のためのリンクは、実体が同じリポジトリの中のふつうのファイルのときだけ使う（#439）", () => {
+  const project = join(workDir, "linked-fixtures");
+  const outside = join(workDir, "linked-outside");
+  write(outside, { "a.txt": "外" });
+  write(project, {
+    "shared/a.txt": "共有",
+    [`${EVAL_DIR}/x/case.json`]: JSON.stringify(valid()),
+    [`${EVAL_DIR}/x/issue.md`]: "本文",
+  });
+  spawnSync("git", ["init", "--quiet"], { cwd: project });
+  const caseDir = join(project, ...EVAL_DIR.split("/"), "x");
+  symlinkSync(join(project, "shared"), join(caseDir, "in"), "junction");
+  symlinkSync(outside, join(caseDir, "out"), "junction");
+  symlinkSync(join(project, ".git"), join(caseDir, "git"), "junction");
+  symlinkSync(join(workDir, "nowhere"), join(caseDir, "broken"), "junction");
+  assert.deepEqual(fixtureSource(caseDir, "in/a.txt"), {
+    path: realpathSync.native(join(project, "shared", "a.txt")),
+  });
+  const files = ["in/a.txt", "in", "out/a.txt", "git/HEAD", "broken", "none"].map((from) => ({
+    from,
+    to: "x.txt",
+  }));
+  writeFileSync(join(caseDir, "files.json"), JSON.stringify(files));
+  const outsideReason =
+    "の実体がリポジトリの外（か .git の中）にあります。ファイルをリポジトリの中に置いてください";
+  assert.deepEqual(readEvalSet(project, always).cases[0]?.problems, [
+    "files.json: in はふつうのファイルではありません。ファイルを 1 つずつ書いてください",
+    `files.json: out/a.txt ${outsideReason}`,
+    `files.json: git/HEAD ${outsideReason}`,
+    "files.json: broken のリンクの先がありません。ファイルをリポジトリの中に置いてください",
+    "files.json: none がありません",
+  ]);
 });
 
 test("command の check の files：採点のときだけ置くファイルの形を確かめ、事例のディレクトリにあるかも確かめる（M6 #203）", () => {

@@ -11,7 +11,7 @@
  * 落ちた・値が変わったときは、Okloom の書き方のまま残す。worktree の中のほかのファイルの変更は、worktree ごと消える。
  */
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { REWRITES_REASON } from "./command-discovery.ts";
 import { type Executor, outcomeOf, type ProjectReport, verdictLabel } from "./readiness.ts";
@@ -80,7 +80,13 @@ export async function formatInitFiles(options: FormatInitFilesOptions): Promise<
     const a = readJson(ours);
     const b = readJson(theirs);
     if (a.ok && b.ok && isDeepStrictEqual(a.value, b.value)) {
-      writeInside(realRoot(localDir), file, theirs);
+      // プロジェクトのディレクトリは、利用者の決めた置き方（リンクも）に従う
+      const local = join(localDir, file);
+      writeInside(
+        realRoot(dirname(dirname(local))),
+        join(basename(dirname(local)), basename(local)),
+        theirs,
+      );
       formatted.push(file);
     } else {
       kept.push(file);

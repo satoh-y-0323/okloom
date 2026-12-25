@@ -17,12 +17,14 @@ import {
   constants,
   copyFileSync,
   createWriteStream,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   type WriteStream,
   writeFileSync,
 } from "node:fs";
@@ -151,6 +153,47 @@ export function freshDirInside(root: string, path: string): string {
   return dir;
 }
 
+/**
+ * root の中の、前からあるふつうのファイルに書き足す。利用者が開いて見ていてもよく、途中で止まっても前の中身は残る。まだないか、
+ * リンクか、別の名前でも見えるファイルなら、何もせずに false を返す
+ */
+export function appendInside(root: string, path: string, data: string): boolean {
+  const base = resolve(root);
+  const parts = partsInside(base, path);
+  const place = placeInside(base, parts.slice(0, -1));
+  const target = join(place.dir, parts.at(-1) as string);
+  const before = identityOf(target);
+  if (before?.isFile() !== true || before.nlink !== 1n) return false;
+  const { O_WRONLY, O_APPEND, O_NOFOLLOW = 0 } = constants;
+  const fd = openSync(target, O_WRONLY | O_APPEND | O_NOFOLLOW);
+  try {
+    place.check();
+    if (!isSame(before, fstatSync(fd, { bigint: true }))) {
+      throw new UnsafePathError(`${target} が、書いている間に別のものに替わったので止めました`);
+    }
+    writeFileSync(fd, data);
+  } finally {
+    closeSync(fd);
+  }
+  return true;
+}
+
+/** root の中の path を、先が target のリンクに置き換える。元からあったリンクを戻すときに使う */
+export function linkInside(
+  root: string,
+  path: string,
+  target: string,
+  type: "file" | "dir" | "junction",
+): void {
+  const base = resolve(root);
+  const parts = partsInside(base, path);
+  const place = placeInside(base, parts.slice(0, -1));
+  const link = join(place.dir, parts.at(-1) as string);
+  rmSync(link, { recursive: isLink(link), force: true });
+  symlinkSync(target, link, type);
+  place.check();
+}
+
 /** root の中のファイルを消す（リンクなら、リンクだけ）。なければ何もしない。途中にリンクがあれば、消さずに投げる */
 export function removeInside(root: string, path: string): void {
   const base = resolve(root);
@@ -163,7 +206,9 @@ export function removeInside(root: string, path: string): void {
     }
     if (identityOf(current) === undefined) return;
   }
-  rmSync(join(current, parts.at(-1) as string), { force: true });
+  const target = join(current, parts.at(-1) as string);
+  // Windows では、ディレクトリへのリンクは recursive でないと消せない（先の中身は消さない）
+  rmSync(target, { recursive: isLink(target), force: true });
 }
 
 /**
@@ -193,7 +238,7 @@ function replaceInside(
     // Windows の rename は、ディレクトリへのリンクを置き換えられない
     if (process.platform === "win32" && isLink(target))
       rmSync(target, { recursive: true, force: true });
-    if (!renameOver(temporary, target)) {
+    if (!renameOver(temporary, target, record ? RECORD_RENAME_ATTEMPTS : RENAME_ATTEMPTS)) {
       if (!record || !isPlainFileInside(base, target)) {
         throw new UnsafePathError(
           `${target} をほかのプログラムが開いているので、書かずに止めました。閉じてからもう一度動かしてください`,
@@ -231,13 +276,15 @@ function discardMisplaced(
 }
 
 const RENAME_ATTEMPTS = 200;
+/** 直接書いてよい実行記録では、並んで動くほかの処理を待たせないよう、すぐに切り替える */
+const RECORD_RENAME_ATTEMPTS = 5;
 const RENAME_WAIT_MS = 10;
 
 /**
  * from を to に置き換える。Windows では、ほかのプログラムが to を開いている間は断られるので、回数を決めてやり直す。
  * それでも開いたままなら false を返す
  */
-function renameOver(from: string, to: string): boolean {
+function renameOver(from: string, to: string, attempts: number): boolean {
   for (let attempt = 1; ; attempt += 1) {
     try {
       renameSync(from, to);
@@ -247,7 +294,7 @@ function renameOver(from: string, to: string): boolean {
       if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(code)) throw error;
       const stat = lstatSync(to, { throwIfNoEntry: false });
       if (stat !== undefined && !stat.isFile()) throw error;
-      if (attempt === RENAME_ATTEMPTS) return false;
+      if (attempt === attempts) return false;
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RENAME_WAIT_MS);
     }
   }

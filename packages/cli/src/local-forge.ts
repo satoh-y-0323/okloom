@@ -20,7 +20,7 @@
  */
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   ForgeError,
@@ -41,8 +41,8 @@ import {
   type RawForge,
 } from "./forge.ts";
 import { mkdirPrivate } from "./private-dir.ts";
-import { isPlainFileInside } from "./real-path.ts";
-import { writeInside, writeJsonInside } from "./safe-write.ts";
+import { isLink } from "./real-path.ts";
+import { appendInside, realRoot, writeInside, writeJsonInside } from "./safe-write.ts";
 import {
   type IssueComments,
   type IssueContent,
@@ -184,6 +184,10 @@ export class LocalForge implements RawForge {
   readonly #projectDir: string;
   readonly #issueLabels: readonly string[];
   readonly #warn: (message: string) => void;
+  /** git の共通ディレクトリの下の okloom */
+  readonly #okloomDir: string;
+  /** 状態のファイル（#okloomDir から） */
+  readonly #statePath: string;
   readonly #stateFile: string;
   /** 同じ知らせを 2 度出さない */
   readonly #warned = new Set<string>();
@@ -203,13 +207,9 @@ export class LocalForge implements RawForge {
         `git の共通ディレクトリがわかりません（${options.repoRoot}）: ${common.err}`,
       );
     }
-    this.#stateFile = join(
-      common.out,
-      "okloom",
-      "local",
-      projectKey(options.projectDir),
-      "state.json",
-    );
+    this.#okloomDir = join(common.out, "okloom");
+    this.#statePath = join("local", projectKey(options.projectDir), "state.json");
+    this.#stateFile = join(this.#okloomDir, this.#statePath);
   }
 
   /** Issue を置くディレクトリ */
@@ -255,7 +255,8 @@ export class LocalForge implements RawForge {
 
   #write(state: LocalState): void {
     mkdirPrivate(join(this.#stateFile, ".."));
-    writeJsonInside(dirname(this.#stateFile), this.#stateFile, state);
+    // okloom を利用者が別の場所へのリンクにしていれば、それに従う
+    writeJsonInside(realRoot(this.#okloomDir), this.#statePath, state);
   }
 
   #update<T>(change: (state: LocalState) => T): T {
@@ -340,17 +341,22 @@ export class LocalForge implements RawForge {
   }
 
   // ---- 報告 ----
+  // 状態を書く前（#update の中）に書く。報告を書けなければ状態も進めず、食い違わせない
 
   #report(issue: number, heading: string, body: string): void {
     const file = this.reportFileOf(issue);
-    const before = isPlainFileInside(this.#repoRoot, file)
-      ? readFileSync(file, "utf8")
-      : reportHeader(issue);
-    writeInside(
-      this.#repoRoot,
-      file,
-      `${before}\n---\n\n## ${new Date().toISOString()} ${heading}\n\n${body.trim()}\n`,
-    );
+    const entry = `\n---\n\n## ${new Date().toISOString()} ${heading}\n\n${body.trim()}\n`;
+    // 利用者が開いて見ていてもよいように、書き足す
+    if (appendInside(this.#repoRoot, file, entry)) return;
+    let before = reportHeader(issue);
+    if (isLink(file)) {
+      before +=
+        "\nこのファイルはリンクだったので、ふつうのファイルに替えました。前の報告は、リンクの先に残っています。\n";
+    } else if (existsSync(file)) {
+      // 別の名前でも見えるファイルは、中身を引き継いで置き換える
+      before = readFileSync(file, "utf8");
+    }
+    writeInside(this.#repoRoot, file, `${before}${entry}`);
   }
 
   // ---- リポジトリ ----
@@ -477,8 +483,8 @@ export class LocalForge implements RawForge {
         body,
         createdAt: new Date().toISOString(),
       });
+      this.#report(number, "Okloom のコメント", body);
     });
-    this.#report(number, "Okloom のコメント", body);
   }
 
   closeIssue(number: number): void {
@@ -550,14 +556,14 @@ export class LocalForge implements RawForge {
         closedAt: null,
       };
       state.pulls.push(created);
+      const labels = created.labels.length === 0 ? "" : `\nラベル: ${created.labels.join(", ")}\n`;
+      this.#report(
+        issue ?? 0,
+        `手元の PR ${number}（ブランチ ${pr.head}）`,
+        `題名: ${pr.title}\nベース: ${pr.base}\nブランチ: ${pr.head}（${head.out}）${labels}\n取り込むには、中身を確かめてから \`git merge ${pr.head}\` を実行してください。取り込まないなら \`git branch -D ${pr.head}\` で閉じます。\n\n${pr.body}`,
+      );
       return created;
     });
-    const labels = pull.labels.length === 0 ? "" : `\nラベル: ${pull.labels.join(", ")}\n`;
-    this.#report(
-      issue ?? 0,
-      `手元の PR ${pull.number}（ブランチ ${pr.head}）`,
-      `題名: ${pr.title}\nベース: ${pr.base}\nブランチ: ${pr.head}（${head.out}）${labels}\n取り込むには、中身を確かめてから \`git merge ${pr.head}\` を実行してください。取り込まないなら \`git branch -D ${pr.head}\` で閉じます。\n\n${pr.body}`,
-    );
     return pull.url;
   }
 
@@ -610,15 +616,14 @@ export class LocalForge implements RawForge {
   }
 
   addPullRequestLabels(url: string, labels: readonly string[]): void {
-    const pull = this.#pull(url, (found) => {
+    this.#pull(url, (found) => {
       found.labels = [...new Set([...found.labels, ...labels])];
-      return found;
+      this.#report(
+        found.issue ?? 0,
+        `手元の PR ${found.number} のラベル`,
+        `付けたラベル: ${labels.join(", ")}`,
+      );
     });
-    this.#report(
-      pull.issue ?? 0,
-      `手元の PR ${pull.number} のラベル`,
-      `付けたラベル: ${labels.join(", ")}`,
-    );
   }
 
   commentPullRequest(url: string, body: OutgoingText): void {

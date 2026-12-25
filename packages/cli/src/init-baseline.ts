@@ -351,7 +351,7 @@ export async function baselineInitCommand(
       });
     }
     for (const { path, file } of recorded)
-      writeBaselineFile(projectDir(realRoot(options.root), path), file);
+      writeBaselineFile(realRoot(projectDir(options.root, path)), file);
     if (recorded.length > 0) {
       writeReadinessFile(
         realRoot(options.root),

@@ -14,14 +14,14 @@
 
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { recordAuditEvent } from "./audit.ts";
 import type { Output } from "./cli.ts";
 import { type Forge, ForgeError, LABEL_STOP } from "./forge.ts";
 import { openForge } from "./open-forge.ts";
 import { mkdirPrivate } from "./private-dir.ts";
-import { writeJsonInside } from "./safe-write.ts";
+import { realRoot, writeJsonInside } from "./safe-write.ts";
 import { TRUSTED_PERMISSIONS, userNameCheck } from "./trust.ts";
 import { gitCommonDir, runGit } from "./worktree-guard.ts";
 
@@ -176,7 +176,8 @@ export function localStopper(cwd: string): string {
 /** 手元の合図を書く。すでにあれば上書きする（最後に止めた人と理由を残す） */
 export function writeLocalStop(file: string, content: LocalStopFile): void {
   mkdirPrivate(dirname(file));
-  writeJsonInside(dirname(file), file, content);
+  // 置き場所（git の共通ディレクトリの下の okloom）を利用者が別の場所へのリンクにしていれば、それに従う
+  writeJsonInside(realRoot(dirname(file)), basename(file), content);
 }
 
 /** 置き場所から読むもの（テストで差し替えられるように、口の一部だけ） */

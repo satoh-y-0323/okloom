@@ -708,7 +708,7 @@ async function build(input: {
     try {
       if (knowledge !== null) {
         audit = await runAudit(
-          shellExecutor(scratch),
+          shellExecutor(join(scratch, "logs")),
           knowledge.scaffold.audit.command,
           workDir,
           timeoutSeconds * 1000,
@@ -836,7 +836,7 @@ export async function scaffoldVerifyCommand(
       stage,
       stack: stack.value,
       repoTop,
-      execute: shellExecutor(scratch),
+      execute: shellExecutor(join(scratch, "logs")),
       timeoutMs: DEFAULT_TIMEOUT_SECONDS * 1000,
       say: output.stdout,
     });

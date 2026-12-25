@@ -4,6 +4,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -421,6 +422,38 @@ test("採点のときだけ置くファイル：作業役のファイルを上�
     ),
   );
   assert.equal(readFileSync(join(project, "tests", "a.mjs"), "utf8"), "worker a\n");
+});
+
+test("採点のときだけ置くファイル：置く先が中を指すリンクなら、終わったらリンクに戻す。写す元の共有のリンクにも従う（#439）", (t) => {
+  const project = join(root, "place-restore");
+  const caseDir = join(project, ".okloom", "evals", "x");
+  mkdirSync(caseDir, { recursive: true });
+  writeFileSync(join(project, "shared.txt"), "共有\n");
+  writeFileSync(join(project, "real.txt"), "本体\n");
+  try {
+    symlinkSync("real.txt", join(project, "link.txt"), "file");
+    symlinkSync(join("..", "..", "..", "shared.txt"), join(caseDir, "a.txt"), "file");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    return t.skip("ファイルのシンボリックリンクを作る権限がない");
+  }
+  const evalCase = { dir: caseDir } as EvalCase;
+  const files = [{ from: "a.txt", to: "link.txt" }];
+  const kept = (): void => {
+    assert.equal(readlinkSync(join(project, "link.txt")), "real.txt");
+    assert.equal(readFileSync(join(project, "real.txt"), "utf8"), "本体\n");
+  };
+  const placed = placeCheckFiles(evalCase, files, project, project);
+  assert.equal(readFileSync(join(project, "link.txt"), "utf8"), "共有\n");
+  assert.equal(readFileSync(join(project, "real.txt"), "utf8"), "本体\n");
+  placed.restore();
+  kept();
+  // 途中で失敗したときも戻す
+  assert.throws(
+    () => placeCheckFiles(evalCase, [...files, { from: "none", to: "none.txt" }], project, project),
+    /none がありません/,
+  );
+  kept();
 });
 
 test("採点のときだけ置くファイル：置く所・戻す所がリンクで worktree の外を指せば、外を変えずに投げる（#435）", (t) => {

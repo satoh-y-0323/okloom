@@ -20,7 +20,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import {
@@ -39,7 +39,7 @@ import { inspectRepository } from "./readiness.ts";
 import { evalsDirOf, readRunRecords, runsDirOf } from "./records.ts";
 import { originRemote } from "./repo-remote.ts";
 import { decodeRows, encodeRows, mergeRows, type RunRow, rowOf } from "./run-rows.ts";
-import { writeJsonInside } from "./safe-write.ts";
+import { realRoot, writeJsonInside } from "./safe-write.ts";
 import { formatStopSignal, type StopSignal } from "./stop.ts";
 import {
   GIT_TIMEOUT_MS,
@@ -370,7 +370,8 @@ export async function sendRows(input: SendInput): Promise<SendResult> {
         confirmedPrivate: input.approve.confirmPrivate,
         approvedAt: new Date().toISOString(),
       };
-      writeJsonInside(dirname(approvalFile), approvalFile, record);
+      // okloom を利用者が別の場所へのリンクにしていれば、それに従う
+      writeJsonInside(realRoot(join(runsDir, "..")), join("dashboard", APPROVAL_FILE), record);
     }
 
     const skipped: string[] = [];

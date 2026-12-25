@@ -1072,6 +1072,7 @@ okloom dashboard --layer company --from https://github.com/acme/okloom-company.g
 | Auto-merge stops | A conflict with the base, a failing CI, or the time limit for CI | Read the PR comment; a person merges or closes it |
 | Write operations (such as `okloom run`) stop before starting | The running okloom version has a vulnerability (detected from the deprecation message in the npm registry) | Install the new version with `npm install -g okloom` |
 | `okloom run` stops right after starting the worker, saying the plugin is older than this okloom | Only okloom was updated, not the Claude Code plugin (with the sandbox in enforce) | Update it with `claude plugin update okloom@okloom`. Update okloom and the plugin together |
+| `okloom init` says `.okloom` is a link and stops without writing | The project's `.okloom` is a link to another place | Make `.okloom` an ordinary directory again. The project directory itself may be a link |
 
 ### 6.2 Reading `okloom failures`
 

@@ -21,8 +21,15 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { BASE_FAILING_OK_TAG } from "./base-check.ts";
 import { Budget, bashTimeoutEnv, evaluatorTimeoutMs } from "./budget.ts";
@@ -46,6 +53,7 @@ import {
   type EvalCheck,
   type EvalExpect,
   evalSetProblems,
+  fixtureSource,
   isIncidentCase,
   readEvalSet,
 } from "./eval-set.ts";
@@ -71,7 +79,7 @@ import {
   coversPath,
   type InstructionCandidate,
 } from "./prune-candidates.ts";
-import { staysInside } from "./real-path.ts";
+import { isLink, staysInside } from "./real-path.ts";
 import {
   REASON_CHECK_NOTE,
   type ReasonCheck,
@@ -101,7 +109,14 @@ import {
   RunLog,
   repoStateDir,
 } from "./run.ts";
-import { copyInside, makeDirInside, openLog, removeInside, writeInside } from "./safe-write.ts";
+import {
+  copyInside,
+  linkInside,
+  makeDirInside,
+  openLog,
+  removeInside,
+  writeInside,
+} from "./safe-write.ts";
 import {
   type CommandWrapper,
   deniedCounts,
@@ -595,6 +610,13 @@ class EvalCommandError extends Error {
   }
 }
 
+/** 事例のディレクトリのファイルの実体。評価セットを読んだときの確かめを、写す前にもう一度する */
+function sourceOf(caseDir: string, from: string): string {
+  const source = fixtureSource(caseDir, from);
+  if ("problem" in source) throw new Error(source.problem);
+  return source.path;
+}
+
 /**
  * 事例の前準備のファイル（事例のディレクトリの files.json）を worktree に置いてコミットし、そのコミット ID を返す。なければ事例の
  * ベースのまま（docs/decisions.md「M5 #179」）。git の管理外にしない（作業役が誤ってコミットしたり、検証ゲートが
@@ -605,7 +627,7 @@ export function prepareFixtures(evalCase: EvalCase, worktree: string, workDir: s
   if (files.length === 0) return evalCase.base;
   if (evalCase.dir === undefined) throw new Error("事例のディレクトリがわかりません");
   for (const file of files) {
-    copyInside(worktree, join(workDir, file.to), join(evalCase.dir, file.from));
+    copyInside(worktree, join(workDir, file.to), sourceOf(evalCase.dir, file.from));
     git(["add", "--force", "--", file.to], workDir);
   }
   git(
@@ -745,15 +767,28 @@ export function placeCheckFiles(
         `${relative(worktree, path).split(sep).join("/")} の実体が worktree の中にありません（リンクになっています）`,
       );
   };
-  const saved: { path: string; content: Buffer | null }[] = [];
+  type Saved = {
+    readonly path: string;
+    readonly content: Buffer | null;
+    readonly link: { readonly target: string; readonly type: "file" | "dir" | "junction" } | null;
+  };
+  const save = (path: string): Saved => {
+    if (!isLink(path))
+      return { path, content: existsSync(path) ? readFileSync(path) : null, link: null };
+    const target = readlinkSync(path);
+    const type = !statSync(path).isDirectory() ? "file" : isAbsolute(target) ? "junction" : "dir";
+    return { path, content: null, link: { target, type } };
+  };
+  const saved: Saved[] = [];
   const restore = (): void => {
     let failure: unknown = null;
-    for (const { path, content } of saved.reverse()) {
+    for (const { path, content, link } of saved.reverse()) {
       try {
         inside(dirname(path));
         // 確かめのコマンドがリンクに替えていれば、リンクを外してから戻す
         if (content === null || !staysInside(worktree, path)) removeInside(worktree, path);
         if (content !== null) writeInside(worktree, path, content);
+        if (link !== null) linkInside(worktree, path, link.target, link.type);
       } catch (error) {
         failure ??= error;
       }
@@ -766,8 +801,8 @@ export function placeCheckFiles(
     for (const file of files) {
       const to = join(workDir, file.to);
       inside(to);
-      saved.push({ path: to, content: existsSync(to) ? readFileSync(to) : null });
-      copyInside(worktree, to, join(evalCase.dir, file.from));
+      saved.push(save(to));
+      copyInside(worktree, to, sourceOf(evalCase.dir, file.from));
     }
   } catch (error) {
     restore();

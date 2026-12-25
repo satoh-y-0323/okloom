@@ -14,8 +14,15 @@
  * `.okloom/` の下は検証ゲートが常に保護する（config.ts の ALWAYS_PROTECTED_PATHS）ので、作業役は事例を書き換えられない。
  */
 import { createHash } from "node:crypto";
-import { type Dirent, existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  type Dirent,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
 import { normalizeRelativePath } from "./config.ts";
 import { runGit } from "./worktree-guard.ts";
 
@@ -283,6 +290,38 @@ export function parseEvalCase(id: string, value: unknown, body: string | null): 
   return { id, case: { ...(value as EvalCaseFile), id, body }, problems: [] };
 }
 
+/**
+ * 事例のディレクトリのファイル（前準備と、採点のときだけ置くもの）の実体。事例の間で共有するためのリンクには従うが、実体が
+ * 同じリポジトリの中のふつうのファイルでなければ、problem に理由と直し方を返す（docs/decisions.md「#439」）
+ */
+export function fixtureSource(
+  caseDir: string,
+  from: string,
+): { readonly path: string } | { readonly problem: string } {
+  const file = join(caseDir, from);
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (stat === undefined) return { problem: `${from} がありません` };
+  const fix = "ファイルをリポジトリの中に置いてください";
+  let path: string;
+  let root: string;
+  try {
+    path = realpathSync.native(file);
+    const top = runGit(["rev-parse", "--show-toplevel"], { cwd: caseDir });
+    root = realpathSync.native(top.status === 0 ? top.stdout.trim() : join(caseDir, "../../.."));
+  } catch {
+    return { problem: `${from} のリンクの先がありません。${fix}` };
+  }
+  const rel = relative(root, path);
+  const parts = rel.split(sep);
+  if (parts[0] === ".." || isAbsolute(rel) || parts.some((part) => /^\.git$/i.test(part)))
+    return { problem: `${from} の実体がリポジトリの外（か .git の中）にあります。${fix}` };
+  if (!lstatSync(path).isFile())
+    return {
+      problem: `${from} はふつうのファイルではありません。ファイルを 1 つずつ書いてください`,
+    };
+  return { path };
+}
+
 /** コミットがリポジトリにあるか */
 export type CommitExists = (commit: string) => boolean;
 
@@ -360,8 +399,10 @@ export function readEvalSet(
     const checkFileErrors = result.case.checks.flatMap((check, i) =>
       check.kind === "command"
         ? (check.files ?? [])
-            .filter((file) => !existsSync(join(caseDir, file.from)))
-            .map((file) => `checks[${i}].files: ${file.from} がありません`)
+            .map((file) => fixtureSource(caseDir, file.from))
+            .flatMap((source) =>
+              "problem" in source ? [`checks[${i}].files: ${source.problem}`] : [],
+            )
         : [],
     );
     if (checkFileErrors.length > 0) {
@@ -390,8 +431,8 @@ export function readEvalSet(
     const fixtureErrors = fixtureProblems(files);
     if (fixtureErrors.length === 0) {
       for (const file of files as EvalCaseFixture[]) {
-        if (!existsSync(join(caseDir, file.from)))
-          fixtureErrors.push(`${EVAL_FILES_FILE}: ${file.from} がありません`);
+        const source = fixtureSource(caseDir, file.from);
+        if ("problem" in source) fixtureErrors.push(`${EVAL_FILES_FILE}: ${source.problem}`);
       }
     }
     if (fixtureErrors.length > 0) {

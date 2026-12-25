@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
  * ランナーと hook がファイルを書く・写す所は、packages/cli/src/safe-write.ts を通す（docs/decisions.md「#439」）。
  * 通さない所を足すと、ここの一覧と合わなくなって落ちる。作業役やプロジェクトのコマンドが動いた場所と実行記録に書くなら、
  * safe-write.ts の writeInside・writeJsonInside・copyInside・makeDirInside・freshDirInside・openLog を使う。そうでなければ、
+ * ディレクトリを作るだけの mkdir と、時刻・権限を変える所は数えない（中身を書かないため）。
  * 直接書いてよい理由（作業役やプロジェクトのコードが、なぜそこに書けないか）を添えて一覧を直す。
  */
 type Listed = Readonly<
@@ -61,7 +62,14 @@ const LISTED: Listed = {
   "packages/cli/src/mutation.ts": [{ writeFileSync: 1 }, SCRATCH],
   "packages/cli/src/remote-lock.ts": [{ openSync: 1 }, NEW_LOCK],
   "packages/cli/src/safe-write.ts": [
-    { createWriteStream: 1, openSync: 1, copyFileSync: 2, renameSync: 1, writeFileSync: 2 },
+    {
+      createWriteStream: 1,
+      openSync: 2,
+      copyFileSync: 2,
+      renameSync: 1,
+      symlinkSync: 1,
+      writeFileSync: 3,
+    },
     "共通の処理そのもの",
   ],
   "packages/cli/src/sandbox-cache.ts": [
@@ -99,7 +107,7 @@ const REMOVES: Readonly<Record<string, readonly [count: number, reason: string]>
   "packages/cli/src/merge.ts": [2, NEW_LOCK],
   "packages/cli/src/prune.ts": [1, "自分が作った、名前が乱数の一時的な index"],
   "packages/cli/src/remote-lock.ts": [2, NEW_LOCK],
-  "packages/cli/src/safe-write.ts": [5, "共通の処理そのもの"],
+  "packages/cli/src/safe-write.ts": [6, "共通の処理そのもの"],
   "packages/cli/src/sandbox.ts": [
     1,
     "ランナーが名前を乱数で決めた印。git の共通ディレクトリの下で、サンドボックスの中から書けない",
@@ -137,6 +145,12 @@ test("ファイルを消す所は safe-write.ts の removeInside を通し、通
 const CALLS =
   /\b(writeFile|appendFile|copyFile|cp|rename|open|link|symlink|truncate|writev|createWriteStream)(Sync)?\(/g;
 
+/** node:fs か node:fs/promises から読み込んだ名前。同期でない open などのありふれた名前を、ほかの関数と見分ける */
+function fsNamesOf(text: string): Set<string> {
+  const lists = [...text.matchAll(/import\s*\{([^}]*)\}\s*from "node:fs(?:\/promises)?"/g)];
+  return new Set(lists.flatMap(([, names = ""]) => names.split(",").map((name) => name.trim())));
+}
+
 test("ファイルを書く・写す所は safe-write.ts を通し、通さない所は理由を一覧に書く", () => {
   const found: Record<string, Record<string, number>> = {};
   for (const dir of ["packages/cli/src/", "plugin/lib/", "plugin/hooks/"]) {
@@ -145,14 +159,10 @@ test("ファイルを書く・写す所は safe-write.ts を通し、通さな�
       if (!name.endsWith(".ts") || name.endsWith(".test.ts")) continue;
       const text = readFileSync(join(abs, name), "utf8");
       if (!/from "node:fs(\/promises)?"/.test(text)) continue;
+      const imported = fsNamesOf(text);
       const calls: Record<string, number> = {};
       for (const [, call, sync = ""] of text.matchAll(CALLS)) {
-        // open などのありふれた名前は、同期の呼び出しか、名前だけで node:fs と分かるものを数える
-        if (
-          sync === "" &&
-          ["cp", "rename", "open", "link", "symlink", "truncate"].includes(call ?? "")
-        )
-          continue;
+        if (sync === "" && !imported.has(call ?? "")) continue;
         const key = `${call}${sync}`;
         calls[key] = (calls[key] ?? 0) + 1;
       }
@@ -165,7 +175,7 @@ test("ファイルを書く・写す所は safe-write.ts を通し、通さな�
   assert.deepEqual(found, expected);
 });
 
-test("node:fs をまとめて読み込む書き方と、名前を変えて読み込む書き方を使わない（上の数え方で見落とすため）", () => {
+test("node:fs をまとめて・動的に読み込む書き方と、名前を変えて読み込む書き方を使わない（上の数え方で見落とすため）", () => {
   const found: string[] = [];
   for (const dir of ["packages/cli/src/", "plugin/lib/", "plugin/hooks/"]) {
     const abs = fileURLToPath(new URL(`../${dir}`, import.meta.url));
@@ -173,8 +183,11 @@ test("node:fs をまとめて読み込む書き方と、名前を変えて読み
       if (!name.endsWith(".ts") || name.endsWith(".test.ts")) continue;
       const text = readFileSync(join(abs, name), "utf8");
       if (
-        /import (\* as )?\w+ from "node:fs(\/promises)?"|\b(\w+Sync|writeFile|copyFile|appendFile) as \w+/.test(
+        /import (\* as )?\w+[^;{]* from "node:fs(\/promises)?"|\b(import|require)\(\s*"(node:)?fs(\/promises)?"|from "fs(\/promises)?"/.test(
           text,
+        ) ||
+        [...fsNamesOf(text)].some(
+          (name) => / as |^promises$/.test(name) && !name.startsWith("type "),
         )
       )
         found.push(`${dir}${name}`);

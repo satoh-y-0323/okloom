@@ -995,7 +995,7 @@ export async function firstE2eVerifyCommand(
     ...filesSince(cwd, input.base),
     tests: input.tests,
     deny: input.deny,
-    execute: shellExecutor(scratch),
+    execute: shellExecutor(join(scratch, "logs")),
     timeoutMs: input.timeoutMs,
     env: process.env,
     say: output.stdout,
