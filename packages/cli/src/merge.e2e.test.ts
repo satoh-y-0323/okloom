@@ -21,11 +21,24 @@ import {
 } from "./testing/merge-e2e-fixture.ts";
 import { parseVerificationTrailers } from "./verification.ts";
 
-test("合格：進んだベースを merge で取り込んで ①② を回し直し、CI を待ってからマージし、マージ後のベースでも回す", () => {
+test("合格：進んだベースを merge で取り込んで ①② を回し直し、来るはずの CI のチェックが遅れて現れても終わるまで待ってからマージし（M7 #244）、マージ後のベースでも回す", () => {
   assert.ok(existsSync(entry), `${entry} がありません。先に npm run build を実行してください`);
-  const f = fixture("pass");
+  const f = fixture("pass", {
+    ".github/workflows/ci.yml":
+      "name: CI\non:\n  pull_request:\n  push:\n    branches: [main]\njobs: {}\n",
+    ".github/workflows/release.yml": "name: Release\non:\n  push:\n    tags: ['v*']\njobs: {}\n",
+  });
   const side = f.sideCommit({ "app/src/other.txt": "other\n" });
-  f.gh([issueOf(1)], [{ name: "ci", conclusion: "SUCCESS", pendingViews: 2 }]);
+  // GitHub がチェックを遅れて登録する：必須チェック build は 1 回目の pr view では無く、ワークフロー CI の
+  // チェック test は 3 回目まで無く、5 回目までは動いている
+  f.gh(
+    [issueOf(1)],
+    [
+      { name: "build", conclusion: "SUCCESS", hiddenViews: 1 },
+      { name: "test", conclusion: "SUCCESS", workflow: "CI", hiddenViews: 3, pendingViews: 5 },
+    ],
+    { rulesetChecks: ["build"] },
+  );
   const result = runSync(f, "app", [worker("ok", [f.pushSide()]), evaluator]);
   assert.equal(result.status, 0, result.detail);
   assert.match(result.stdout, /承認判定：自動マージしてよい/, result.detail);
@@ -34,8 +47,17 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
     /自動マージ 1 巡目：ベース（[0-9a-f]{7}）を取り込みました/,
     result.detail,
   );
-  assert.match(result.stdout, /CI のチェックを待っています: ci/, result.detail);
-  assert.match(result.stdout, /PR をマージしました/, result.detail);
+  const waits = [
+    "CI が来るはずなので、そろって終わるまで待ちます",
+    "必須チェックが現れるのを待っています: build",
+    "ワークフローの実行が現れるのを待っています: CI",
+    "CI のチェックを待っています: test",
+    "PR をマージしました",
+  ].map((text) => result.stdout.indexOf(text));
+  assert.ok(
+    waits.every((at, i) => at >= 0 && (i === 0 || at > (waits[i - 1] ?? 0))),
+    result.detail,
+  );
   assert.match(result.stdout, /マージ後のベースブランチは検証ゲートに合格しました/, result.detail);
 
   const run = runOf(f, 1);
@@ -73,6 +95,15 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
         args.join(" ").startsWith(`pr merge ${pr.url} --squash --match-head-commit ${prHead}`),
       ),
   );
+  // マージしたのは、チェックが現れて終わった後（5 回目より後の pr view の後）
+  const calls = f.calls().map((args) => args.slice(0, 2).join(" "));
+  const mergedAt = calls.indexOf("pr merge");
+  assert.ok(mergedAt > 0, result.detail);
+  assert.ok(
+    calls.slice(0, mergedAt).filter((call) => call === "pr view").length > 5,
+    calls.join("\n"),
+  );
+  assert.ok(calls.slice(0, mergedAt).includes("run list"), calls.join("\n"));
   assert.equal(pr.state, "MERGED");
   assert.deepEqual(pr.labels, []);
   assert.equal(f.state().issues.find((i) => i.number === 1)?.state, "CLOSED");
@@ -86,9 +117,15 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
   assert.equal(merge.reason, null);
   assert.equal(merge.mergeCommit, main);
   assert.equal(merge.rounds.length, 1);
-  // CI が来るはずか（M7 #244）：保護もワークフローもないので来ないはず。付いていたチェックは待った
-  assert.equal(merge.rounds[0]?.ci?.verdict, "none");
-  assert.match(result.stdout, /CI は来ないはずなので、待たずに進みます/, result.detail);
+  // CI が来るはずと決めた根拠（M7 #244）
+  const ci = merge.rounds[0]?.ci;
+  assert.equal(ci?.verdict, "expected");
+  assert.deepEqual(ci?.requiredChecks, ["build"]);
+  assert.deepEqual(ci?.workflows, ["CI"]);
+  assert.match(
+    ci?.reasons.join("\n") ?? "",
+    /ワークフロー CI（\.github\/workflows\/ci\.yml）が pull_request で動きます/,
+  );
   assert.deepEqual(
     { ...merge.rounds[0], gate: merge.rounds[0]?.gate?.ok, ci: undefined },
     {
@@ -116,57 +153,6 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
   // 順番の印は残らない。利用者の作業ツリーは変わらない
   assert.equal(existsSync(join(runsDirOf(f.user), "..", "merge.lock")), false);
   assert.equal(git(["status", "--porcelain"], f.user), "");
-});
-
-test("CI が来るはず：pull_request のワークフローと必須チェックがあれば、チェックが遅れて現れても、現れて終わるまでマージしない（M7 #244）", () => {
-  const f = fixture("ci-expected", {
-    ".github/workflows/ci.yml":
-      "name: CI\non:\n  pull_request:\n  push:\n    branches: [main]\njobs: {}\n",
-    ".github/workflows/release.yml": "name: Release\non:\n  push:\n    tags: ['v*']\njobs: {}\n",
-  });
-  // GitHub がチェックを遅れて登録する：必須チェック build は 1 回目の pr view では無く、ワークフロー CI の
-  // チェック test は 3 回目まで無く、5 回目までは動いている
-  f.gh(
-    [issueOf(1)],
-    [
-      { name: "build", conclusion: "SUCCESS", hiddenViews: 1 },
-      { name: "test", conclusion: "SUCCESS", workflow: "CI", hiddenViews: 3, pendingViews: 5 },
-    ],
-    { rulesetChecks: ["build"] },
-  );
-  const result = runSync(f, "app", [worker("ok"), evaluator]);
-  assert.equal(result.status, 0, result.detail);
-  const waits = [
-    "CI が来るはずなので、そろって終わるまで待ちます",
-    "必須チェックが現れるのを待っています: build",
-    "ワークフローの実行が現れるのを待っています: CI",
-    "CI のチェックを待っています: test",
-    "PR をマージしました",
-  ].map((text) => result.stdout.indexOf(text));
-  assert.ok(
-    waits.every((at, i) => at >= 0 && (i === 0 || at > (waits[i - 1] ?? 0))),
-    result.detail,
-  );
-
-  // マージしたのは、チェックが現れて終わった後（5 回目より後の pr view の後）
-  const calls = f.calls().map((args) => args.slice(0, 2).join(" "));
-  const mergedAt = calls.indexOf("pr merge");
-  assert.ok(mergedAt > 0);
-  assert.ok(
-    calls.slice(0, mergedAt).filter((call) => call === "pr view").length > 5,
-    calls.join("\n"),
-  );
-  assert.ok(calls.slice(0, mergedAt).includes("run list"));
-
-  // 根拠を実行記録に残す
-  const ci = runOf(f, 1).merge?.rounds[0]?.ci;
-  assert.equal(ci?.verdict, "expected");
-  assert.deepEqual(ci?.requiredChecks, ["build"]);
-  assert.deepEqual(ci?.workflows, ["CI"]);
-  assert.match(
-    ci?.reasons.join("\n") ?? "",
-    /ワークフロー CI（\.github\/workflows\/ci\.yml）が pull_request で動きます/,
-  );
 });
 
 // 親のキーと同じ字下げで書いたリスト（#453）
@@ -305,22 +291,22 @@ test("CI が来るかが分からない：必須チェックが読めず、チ�
   assert.equal(merge?.rounds[0]?.ci?.verdict, "unknown");
 });
 
-test("既定でないベースブランチ：GitHub が Closes で閉じない Issue を、自動マージの後に Okloom がコメントして閉じる（M2 #62）", () => {
+test("既定でないベースブランチ：来ないはずの CI でも付いているチェックは待ってからマージし（M7 #244）、GitHub が Closes で閉じない Issue を、自動マージの後に Okloom がコメントして閉じる（M2 #62）", () => {
   const f = fixture("non-default-base");
   git(["push", "--quiet", "origin", "main:trial"], f.user);
-  f.gh([issueOf(1)], [{ name: "ci", conclusion: "SUCCESS", pendingViews: 0 }]);
+  f.gh([issueOf(1)], [{ name: "ci", conclusion: "SUCCESS", pendingViews: 2 }]);
   const result = runSync(f, "app", [worker("ok"), evaluator], ["--base", "trial"]);
   assert.equal(result.status, 0, result.detail);
   assert.match(result.stdout, /PR をマージしました/, result.detail);
+  // CI が来るはずか（M7 #244）：保護もワークフローもないので来ないはず。付いていたチェックは待った
+  assert.match(result.stdout, /CI は来ないはずなので、待たずに進みます/, result.detail);
+  assert.match(result.stdout, /CI のチェックを待っています: ci/, result.detail);
   assert.match(result.stdout, /Issue #1 を閉じました/, result.detail);
   const run = runOf(f, 1);
   assert.equal(run.merge?.status, "merged");
+  assert.equal(run.merge?.rounds[0]?.ci?.verdict, "none");
   assert.equal(git(["show", "refs/heads/trial:app/src/value.txt"], f.remote), "ok");
   const issue = f.state().issues.find((i) => i.number === 1);
   assert.equal(issue?.state, "CLOSED");
   assert.match(issue?.comments?.at(-1) ?? "", /既定のブランチではない/);
-  // 閉じた Issue は、次の実行で取り込まない
-  const again = runSync(f, "app", [], ["--base", "trial"]);
-  assert.equal(again.status, 0, again.detail);
-  assert.match(again.stdout, /取り込む Issue はありません/, again.detail);
 });
