@@ -17,7 +17,7 @@
  * 記録して警告するだけで、実行は失敗にしない。
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { existsSync, readdirSync, readlinkSync } from "node:fs";
+import { existsSync, readdirSync, readlinkSync, statSync } from "node:fs";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -34,6 +34,12 @@ import { guardedWorktreeOf } from "./worktree-guard.ts";
 const COMMAND_MAX_CHARS = 300;
 const PROBE_TIMEOUT_MS = 30_000;
 
+/**
+ * プロセスが worktree と結び付くか（docs/decisions.md「#454」）。inside：実行ファイル・コマンドライン・作業ディレクトリの
+ * どれかが中。outside：3 つとも読めて、どれも外（自分の置き場所で常駐するビルドの道具など）。unknown：決められない
+ */
+export type ProcessPlace = "inside" | "outside" | "unknown";
+
 /** 見つけて止めようとした、残っていたプロセス 1 つ */
 export type LeftoverProcess = {
   readonly pid: number;
@@ -41,6 +47,8 @@ export type LeftoverProcess = {
   readonly command: string;
   /** 見つけた手がかり。ジョブに残っていた・作業ディレクトリが worktree の中・コマンドラインに worktree のパス */
   readonly foundBy: "job" | "cwd" | "command_line";
+  /** worktree と結び付くか。places を渡して調べたときだけ書く */
+  readonly place?: ProcessPlace;
   /** 止まったか。false なら、止めようとしたが残った */
   readonly stopped: boolean;
 };
@@ -150,6 +158,42 @@ export function mentionsDir(commandLine: string, forms: readonly string[]): bool
     return false;
   });
 }
+
+/** 止める前に OS から読んだ、プロセスの場所。読めなかったものは空 */
+export type ProcessWhere = { readonly exe: string; readonly cwd: string; readonly command: string };
+
+/**
+ * プロセスが worktree と結び付くか（Windows）。where は、読めなければ undefined。command は記録に残すコマンドで、読めずに
+ * 名前になっていることがあるので、中と決めるときにだけ使う
+ */
+export function placeOf(
+  where: ProcessWhere | undefined,
+  command: string,
+  forms: readonly string[],
+): ProcessPlace {
+  // 長いパスの書き方（`\\?\`）を外す。ドライブから始まらないもの（ネットワークなど）は、開かずに読めなかったものとする
+  const local = (path = ""): string => {
+    const plain = path.replace(/^\\\\\?\\/, "");
+    return /^[A-Za-z]:[\\/]/.test(plain) ? plain : "";
+  };
+  // 短い名前とリンクは、実体のパスでも比べる
+  const inside = (path: string): boolean =>
+    path !== "" && withRealPath(path).some((form) => isUnder(form, forms));
+  const exe = local(where?.exe);
+  const read = local(where?.cwd);
+  // 読んだものが本当にディレクトリのときだけ使う。OS の中の配置が違えば、別の文字列を読むことがある
+  const cwd = statSync(read || "?", { throwIfNoEntry: false })?.isDirectory() ? read : "";
+  const lines = [command, where?.command ?? ""];
+  const shortPaths = lines.flatMap(
+    (line) => line.match(/[A-Za-z]:[\\/][^\s"']*~\d[^\s"']*/g) ?? [],
+  );
+  if ([exe, cwd, ...shortPaths].some(inside) || lines.some((line) => mentionsDir(line, forms)))
+    return "inside";
+  return exe === "" || cwd === "" || !where?.command ? "unknown" : "outside";
+}
+
+/** 探す worktree と、その隣の依存のキャッシュの置き場所（sandbox-cache.ts）。同じく探す（docs/decisions.md「#420」） */
+const searchedForms = (dir: string): string[] => [...dirForms(dir), ...dirForms(cacheRootOf(dir))];
 
 /** POSIX の全プロセス（PID・親・コマンド）。ps を動かせなければ null */
 function listPosixProcesses(): ProcessRow[] | null {
@@ -263,8 +307,7 @@ export function findProcessesIn(
   /** 読んでおいた全プロセス（Windows の見張り役が返したもの）。省略時はここで読む */
   given: readonly ProcessRow[] | null = null,
 ): { found: Found[]; warning: string | null } {
-  // worktree の隣の依存のキャッシュの置き場所（sandbox-cache.ts）も、worktree と同じく探す（docs/decisions.md「#420」）
-  const forms = [...dirForms(dir), ...dirForms(cacheRootOf(dir))];
+  const forms = searchedForms(dir);
   const windows = process.platform === "win32";
   const rows = given ?? (windows ? listWindowsProcesses() : listPosixProcesses());
   if (rows === null) {
@@ -333,6 +376,8 @@ export type SweepOptions = {
   readonly jobWarning?: string | null;
   /** 秘密を伏せるのに使う環境変数 */
   readonly env: NodeJS.ProcessEnv;
+  /** 残ったものが worktree と結び付くか（place）も調べる。止める相手は変わらない */
+  readonly places?: boolean;
   /** 猶予（テスト用） */
   readonly graceMs?: number;
 };
@@ -347,12 +392,18 @@ export async function sweepLeftoverProcesses(options: SweepOptions): Promise<Lef
   let rows: readonly ProcessRow[] | null = null;
   let handled: readonly number[] = [];
   if (options.job !== null) {
-    const fromJob = await options.job.stopAll(graceMs);
+    const fromJob = await options.job.stopAll(graceMs, options.places);
     if (fromJob.error !== null) warnings.push(fromJob.error);
     rows = fromJob.rows;
     handled = fromJob.handled;
-    for (const item of fromJob.processes) {
-      results.push({ ...item, command: summarizeCommand(item.command, redact), foundBy: "job" });
+    const forms = searchedForms(options.dir);
+    for (const { where, ...item } of fromJob.processes) {
+      results.push({
+        ...item,
+        command: summarizeCommand(item.command, redact),
+        foundBy: "job",
+        ...(options.places === true ? { place: placeOf(where, item.command, forms) } : {}),
+      });
     }
   }
   const already = new Set([...results.map((item) => item.pid), ...handled]);
@@ -366,6 +417,7 @@ export async function sweepLeftoverProcesses(options: SweepOptions): Promise<Lef
     results.push({
       ...item,
       command: summarizeCommand(item.command, redact),
+      ...(options.places === true ? { place: "inside" as const } : {}),
       stopped: !left.has(item.pid),
     });
   }
@@ -425,6 +477,8 @@ export function formatSweep(sweep: LeftoverSweep, who: string): string | null {
  *   `left <PID>…`
  * - `children <pid>` → そのプロセスと、親がその PID のプロセスを `children <PID>|<親>|<作成時刻>|<名前>/…`。
  *   コマンドの時間を延ばさないよう、WMI より速い Toolhelp で読む
+ * - `where <C# の base64> <PID>…` → 渡された PLACE_READER を読み込み、ジョブの中のものの場所を `where <答え>`。
+ *   読み込めなくても `error` を返すだけで、ほかの命令は変わらず働く
  * - `ping` → `ok`（見張り役が生きているかの確かめ）
  * - `reset <制限の値>` → いまのジョブの中のものを止めずに手放し、新しいジョブに替えて `ok`（見張り役を使い回すため）
  * 標準入力が閉じたら終わる。ジョブは KILL_ON_JOB_CLOSE なので、見張り役が終われば（Okloom が落ちても）、
@@ -612,6 +666,10 @@ while ($true) {
         $all += $(if ($late.Count -gt 0) { $late[0] } else { [pscustomobject]@{ p = $id; q = 0; c = [string][OkloomJob]::Paths[$id] } })
       }
       Say ('list ' + (ConvertTo-Json -Compress -Depth 3 -InputObject ([pscustomobject]@{ job = $inside; skip = $skip; ended = $ended; settled = ($scan[2][0] -eq 1); listed = $listed; all = $all })))
+    } elseif ($line -like 'where *') {
+      $words = $line.Split(' ')
+      Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($words[1])))
+      Say ('where ' + [OkloomPlace]::Read($job, [int[]]@($words | Select-Object -Skip 2)))
     } elseif ($line -eq 'ping') {
       Say 'ok'
     } elseif ($line -eq 'kill') {
@@ -635,6 +693,90 @@ while ($true) {
 }
 `;
 
+/**
+ * ジョブの中のプロセスの、実行ファイル・作業ディレクトリ・コマンドラインを読む C#（docs/decisions.md「#454」）。見張り役の
+ * 台本とは分け、要るときだけ `where` で渡す。この PC で使えなくても、止める働きは変わらない。
+ *
+ * ほかのプロセスの作業ディレクトリを答える API はないので、プロセスの中の構造（PEB）から読む。構造は Windows の版で変わりうる。
+ * 配置を確かめた x64 の機械の 64 ビットのプロセスだけを読み、ほかと、終わりかけのものと、読めないものは空にする。
+ * 権限は、名前と状態を聞くもの（0x1000）と、メモリを読むもの（0x10）だけ。
+ * 答えは `<PID>|<実行ファイル>|<作業ディレクトリ>|<コマンドライン>/…`（文字列は UTF-8 の 16 進）
+ */
+export const PLACE_READER = `
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class OkloomPlace {
+  const string K = "kernel32.dll";
+  [DllImport(K)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport(K)] static extern bool CloseHandle(IntPtr handle);
+  [DllImport(K)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool inside);
+  [DllImport(K)] static extern bool IsWow64Process2(IntPtr process, out ushort machine, out ushort native);
+  [DllImport(K)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+  [DllImport(K)] static extern bool ReadProcessMemory(IntPtr process, IntPtr from, byte[] into, IntPtr length, out IntPtr read);
+  [DllImport(K, CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder path, ref int length);
+  [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr process, int kind, IntPtr[] info, int length, IntPtr returned);
+  static byte[] Bytes(IntPtr process, long from, int length) {
+    byte[] into = new byte[length];
+    IntPtr read;
+    if (!ReadProcessMemory(process, new IntPtr(from), into, new IntPtr(length), out read) || read.ToInt64() != length) throw new Exception("read");
+    return into;
+  }
+  static string Text(IntPtr process, long at) {
+    int length = BitConverter.ToUInt16(Bytes(process, at, 2), 0);
+    return Encoding.Unicode.GetString(Bytes(process, BitConverter.ToInt64(Bytes(process, at + 8, 8), 0), length));
+  }
+  static string[] Inner(int pid) {
+    string[] none = new string[] { "", "" };
+    IntPtr process = OpenProcess(0x1010, false, pid);
+    if (process == IntPtr.Zero) return none;
+    try {
+      ushort machine, native;
+      if (IntPtr.Size != 8 || !IsWow64Process2(process, out machine, out native) || machine != 0 || native != 0x8664) return none;
+      IntPtr[] info = new IntPtr[6];
+      if (NtQueryInformationProcess(process, 0, info, 48, IntPtr.Zero) != 0) return none;
+      long parameters = BitConverter.ToInt64(Bytes(process, info[1].ToInt64() + 0x20, 8), 0);
+      string[] found = new string[] { Text(process, parameters + 0x38), Text(process, parameters + 0x70) };
+      uint code;
+      return GetExitCodeProcess(process, out code) && code == 259 ? found : none;
+    } catch (Exception) { return none; } finally { CloseHandle(process); }
+  }
+  static string Hex(string text) { return BitConverter.ToString(Encoding.UTF8.GetBytes(text)).Replace("-", ""); }
+  public static string Read(IntPtr job, int[] pids) {
+    StringBuilder rows = new StringBuilder();
+    foreach (int pid in pids) {
+      IntPtr process = OpenProcess(0x1000, false, pid);
+      if (process == IntPtr.Zero) continue;
+      try {
+        bool inside;
+        if (!IsProcessInJob(process, job, out inside) || !inside) continue;
+        int length = 32768;
+        StringBuilder path = new StringBuilder(length);
+        string exe = QueryFullProcessImageName(process, 0, path, ref length) ? path.ToString() : "";
+        string[] inner = Inner(pid);
+        rows.Append(pid).Append('|').Append(Hex(exe)).Append('|').Append(Hex(inner[0])).Append('|').Append(Hex(inner[1])).Append('/');
+      } finally { CloseHandle(process); }
+    }
+    return rows.ToString();
+  }
+}
+`;
+
+/** 見張り役の `where` の答えを読む。読めなければ空（どれも「決められない」になる） */
+export function readPlaces(answer: string | null): ReadonlyMap<number, ProcessWhere> {
+  const rows = answer?.startsWith("where ") === true ? answer.slice(6).split("/") : [];
+  return new Map(
+    rows.flatMap((row): [number, ProcessWhere][] => {
+      const [pid, ...parts] = row.split("|");
+      if (parts.length !== 3) return [];
+      const [exe = "", cwd = "", command = ""] = parts.map((part) =>
+        Buffer.from(part, "hex").toString("utf8"),
+      );
+      return [[Number(pid), { exe, cwd, command }]];
+    }),
+  );
+}
+
 /** Windows で claude と子孫を入れるジョブ（見張り役の PowerShell） */
 export type JobKeeper = {
   /** 見張り役のプロセス */
@@ -645,9 +787,17 @@ export type JobKeeper = {
   assign(pid: number): Promise<string | null>;
   /** プロセスの子（できるのを待つ）をジョブに入れる。できなければ理由、できれば null */
   assignChild(pid: number): Promise<string | null>;
-  /** ジョブに残ったものを読み、すべて止め、終わるのを待ってから見張り役を終える */
-  stopAll(graceMs: number): Promise<{
-    processes: { pid: number; command: string; stopped: boolean }[];
+  /** ジョブに残ったものを読み、すべて止め、終わるのを待ってから見張り役を終える。places なら、止める前に場所も読む */
+  stopAll(
+    graceMs: number,
+    places?: boolean,
+  ): Promise<{
+    processes: {
+      pid: number;
+      command: string;
+      stopped: boolean;
+      where?: ProcessWhere | undefined;
+    }[];
     /** コマンドラインでの探索から外すもの。数えずに一緒に止めたものと、調べる間に自分で終わったもの */
     handled: readonly number[];
     /** 止める前に読んだ全プロセス（コマンドラインでの探索に使う）。読めなければ null */
@@ -980,7 +1130,7 @@ export async function startJobKeeper(
     async kill() {
       return (await keeper.ask("kill")) === "ok";
     },
-    async stopAll(graceMs) {
+    async stopAll(graceMs, places = false) {
       const found = await list(graceMs);
       if (typeof found === "string") {
         close();
@@ -988,6 +1138,15 @@ export async function startJobKeeper(
       }
       const { processes, uncounted, ended, settled, rows } = found;
       const all = [...processes.map((item) => item.pid), ...uncounted];
+      const pids = processes.map((item) => item.pid);
+      const where =
+        places && pids.length > 0
+          ? readPlaces(
+              await keeper.ask(
+                `where ${Buffer.from(PLACE_READER).toString("base64")} ${pids.join(" ")}`,
+              ),
+            )
+          : null;
       const answer = await keeper.ask(["stop", graceMs, ...all].join(" "));
       // 見張り役が答えなければ、OS がジョブごと止める。残ったかは PID で見る
       const left = new Set(
@@ -997,7 +1156,11 @@ export async function startJobKeeper(
       );
       close();
       return {
-        processes: processes.map((item) => ({ ...item, stopped: !left.has(item.pid) })),
+        processes: processes.map((item) => ({
+          ...item,
+          stopped: !left.has(item.pid),
+          ...(where === null ? {} : { where: where.get(item.pid) }),
+        })),
         handled: [...uncounted, ...ended],
         rows,
         error: jobWarning(

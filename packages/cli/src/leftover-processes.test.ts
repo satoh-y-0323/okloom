@@ -9,6 +9,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,7 +26,11 @@ import {
   KEEPER_SCRIPT,
   keeperArgs,
   mentionsDir,
+  PLACE_READER,
+  type ProcessWhere,
+  placeOf,
   readJobList,
+  readPlaces,
   spawnKeeper,
   startJobKeeper,
   summarizeCommand,
@@ -653,6 +658,115 @@ test(
     writeFileSync(resume, "");
     assert.ok(jobList(await answer).processes.some((item) => item.pid === late));
     assert.equal(await ask(`stop 50000 ${late}`), "left");
+  },
+);
+
+test(
+  "Windows：プロセスが worktree と結び付くかを、実行ファイル・コマンドライン・作業ディレクトリから決める（#454）",
+  windowsOnly,
+  () => {
+    const forms = [worktree.replaceAll("\\", "/").toLowerCase()];
+    const tool = join(sibling, "tool.exe");
+    const place = (where: ProcessWhere | undefined, command = "") => placeOf(where, command, forms);
+    const all = { exe: tool, cwd: sibling, command: "tool -pipe:x" };
+    // 自分の置き場所で常駐する道具。wt-other は、名前が wt で始まるだけの別のディレクトリ
+    assert.equal(place(all), "outside");
+    assert.equal(place({ ...all, exe: join(worktree, "target", "app.exe") }), "inside");
+    assert.equal(place({ ...all, command: `node ${join(worktree, "server.js")}` }), "inside");
+    assert.equal(place({ ...all, cwd: worktree }), "inside");
+    assert.equal(place({ ...all, cwd: `${worktree.toUpperCase()}\\` }), "inside");
+    assert.equal(place({ ...all, cwd: `\\\\?\\${worktree}` }), "inside");
+    // 読めないもの・パスの形でないもの・ディレクトリでないものがあれば、外とは決めない
+    for (const cwd of ["", "x", "\\\\server\\share", join(sibling, "none"), "?".repeat(9)])
+      assert.equal(place({ ...all, cwd }), "unknown", cwd);
+    assert.equal(place({ ...all, exe: "" }), "unknown");
+    assert.equal(place({ ...all, command: "" }, "tool.exe"), "unknown");
+    assert.equal(place(undefined, "tool.exe"), "unknown");
+    // ほかが読めなくても、中と分かれば中
+    assert.equal(place({ exe: "", cwd: worktree, command: "" }), "inside");
+    assert.equal(place(undefined, `node ${worktree}`), "inside");
+    // リンクと、短い名前（この機械で作られていれば）
+    const link = join(root, "link-to-wt");
+    symlinkSync(worktree, link, "junction");
+    assert.equal(place({ ...all, cwd: link }), "inside");
+    const long = join(worktree, "a long directory name");
+    mkdirSync(long);
+    const short = execFileSync("cmd.exe", ["/d", "/c", "for %I in (.) do @echo %~sI"], {
+      cwd: long,
+      encoding: "utf8",
+    }).trim();
+    if (short.includes("~")) {
+      assert.equal(place({ ...all, cwd: short }), "inside");
+      const inShort = [realpathSync.native(long).replaceAll("\\", "/").toLowerCase()];
+      assert.equal(placeOf({ ...all, command: `node ${short}` }, "", inShort), "inside");
+    }
+  },
+);
+
+test(
+  "Windows：ジョブに残ったものの場所を止める前に読み、相対パスのサーバーと、外で常駐するものを分ける（#454）",
+  windowsOnly,
+  async () => {
+    const start = async (file: string, args: string[], cwd: string): Promise<number> => {
+      const child = spawn(file, args, {
+        cwd,
+        stdio: ["pipe", "pipe", "ignore"],
+        windowsHide: true,
+      });
+      children.push(child);
+      const pid = await waitStarted(child);
+      started.push(pid);
+      await once(child.stdout as NodeJS.ReadableStream, "data");
+      return pid;
+    };
+    const loop = ["-e", `console.log("ready");${LOOP}`];
+    const move = `process.chdir(${JSON.stringify(worktree)});console.log("ready");${LOOP}`;
+    const keeper = await openJob();
+    try {
+      const expected = new Map<number, string>([
+        [await start(process.execPath, loop, worktree), "inside"],
+        [await start(process.execPath, loop, sibling), "outside"],
+        // 起動した後に移ったもの（コマンドラインの区切りは二重なので、作業ディレクトリでだけ分かる）
+        [await start(process.execPath, ["-e", move], sibling), "inside"],
+      ]);
+      // 32 ビットのプログラムは配置が違うので、読まずに「決められない」とする
+      const cmd32 = join(process.env.SystemRoot ?? "", "SysWOW64", "cmd.exe");
+      if (existsSync(cmd32))
+        expected.set(await start(cmd32, ["/d", "/k", "echo ready"], worktree), "unknown");
+      for (const pid of expected.keys()) assert.equal(await keeper.assign(pid), null);
+      const sweep = await sweepLeftoverProcesses({
+        dir: worktree,
+        job: keeper,
+        env: {},
+        places: true,
+      });
+      assert.deepEqual(new Map(sweep.processes.map((p) => [p.pid, p.place])), expected);
+      assert.ok(sweep.processes.every((p) => p.stopped));
+    } finally {
+      keeper.close();
+    }
+  },
+);
+
+test(
+  "Windows：場所を読む処理が使えなくても、見張り役は止める働きを続け、ジョブの外のものは読まない（#454）",
+  windowsOnly,
+  async () => {
+    const ask = await keeperWith("");
+    const pid = await waitStarted(startLoop(sibling));
+    const outside = await waitStarted(startLoop(sibling));
+    assert.equal(await ask(`assign ${pid}`), "ok");
+    const code = (text: string): string => Buffer.from(text).toString("base64");
+    const broken = await ask(`where ${code("public class {")} ${pid}`);
+    assert.match(broken, /^error /);
+    assert.equal(readPlaces(broken).size, 0);
+    assert.equal(readPlaces(null).size, 0);
+    const read = readPlaces(await ask(`where ${code(PLACE_READER)} ${pid} ${outside}`));
+    assert.deepEqual([...read.keys()], [pid]);
+    assert.equal(read.get(pid)?.exe.toLowerCase(), process.execPath.toLowerCase());
+    assert.match(read.get(pid)?.command ?? "", /setInterval/);
+    assert.equal(await ask(`stop 5000 ${pid}`), "left");
+    assert.equal(isAlive(outside), true);
   },
 );
 

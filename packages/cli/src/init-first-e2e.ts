@@ -48,6 +48,7 @@ import {
   checkFirstE2e,
   type FirstE2eCheckResult,
   MAX_BREAKS,
+  outsideProcesses,
 } from "./first-e2e-check.ts";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
 import { formatInitFiles } from "./init-format.ts";
@@ -290,6 +291,8 @@ function formatPlan(target: Target, base: string): string {
     "変えないもの: いまある依存の定義ファイル（E2E の依存は新しいディレクトリの中に閉じる）。アプリ本体は原則変えない",
     "確かめ: そのままで 2 回続けて通るか・プロセスを残さないか・利用者のデータの置き場所が変わらないか",
     `  続けて、アプリのコードを一時的に 1 か所ずつ壊し、狙ったテストが落ちるかを見る（使い捨ての worktree で。多くて ${MAX_BREAKS} 回）`,
+    `コマンド 1 回の上限: ${target.own?.commandTimeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS} 秒${target.own === null ? "（既定）" : ""}。検証ゲートの確かめは、E2E の準備・アプリのビルド・E2E を合わせて 1 回と数える`,
+    `  ビルドに時間がかかって足りなければ、${CONFIG_FILE} の commandTimeoutSeconds に秒で書き、${base.split("（")[0]} に取り込んでから --run を付ける（e2e はまだ書かなくてよい。budget.maxMinutes も合わせて延ばす）`,
     "評価役: 本物のアプリの主な操作を確かめているか・アプリの変更が最小かなどを判定する",
     `PR: ${LABEL_NEEDS_REVIEW} を付けて人に回す（自動マージしない。確かめられなかったことがあれば ${LABEL_NEEDS_HUMAN} も）`,
     "",
@@ -349,7 +352,11 @@ const BREAK_LABELS: Readonly<Record<BreakRecord["outcome"], string>> = {
   caught: "落ちた",
   survived: "**通ったまま**",
   invalid: "判定に使えない",
+  swallowed: "**落ちたのに成功で終わった**",
 };
+
+/** PR に並べる、worktree の外のプロセスの数の上限。全件は実行記録に残る */
+const MAX_OUTSIDE_LISTED = 20;
 
 export type Dropped = { readonly command: string; readonly outcome: string };
 
@@ -422,6 +429,20 @@ export function formatFirstE2ePullRequestBody(input: {
       lines.push(
         `| ${cell(b.behavior)} | ${cell(b.test)} | ${cell(r.path)}${r.line === null ? "" : `:${r.line}`} | ${cell(r.reason)} | ${BREAK_LABELS[r.outcome]}（${cell(r.detail)}） |`,
       );
+  }
+  const outside = outsideProcesses(result.leftovers.flatMap((run) => run.processes));
+  if (outside.length > 0) {
+    lines.push(
+      "",
+      "## E2E の後に止めた、worktree の外のプロセス",
+      "",
+      "実行ファイル・コマンドライン・作業ディレクトリのどれも worktree の外だったので、不合格にはしていません。コンパイラーなどのビルドの道具が常駐させたものなら、直すことはありません。",
+      "",
+    );
+    for (const p of outside.slice(0, MAX_OUTSIDE_LISTED))
+      lines.push(`- PID ${p.pid}: \`${p.command.replaceAll("`", "'")}\``);
+    if (outside.length > MAX_OUTSIDE_LISTED)
+      lines.push(`- ほか ${outside.length - MAX_OUTSIDE_LISTED} 件`);
   }
   lines.push("", "## アプリ本体の変更", "");
   if (d.appChanges.length === 0) lines.push("ありません。");
