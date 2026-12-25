@@ -3225,6 +3225,47 @@ Okloom が置き場所（GitHub・GitLab・お試しモードの手元）に書�
 
 限界：同じ clone で別に起動した `okloom` の `setup` が、作業役の動いている間に設定か hook を違う中身に変えると、人に回る（同じ値の書き直しでは回らない）。1 回の `okloom run` の中の並列でも、`setup` が hook とその置き場所のほかの設定を Issue ごとに違う値で書くプロジェクトは人に回る。`maxParallelIssues` を 1 にすれば進む。Git LFS だけの clone の、ファイルを取り出す git には、認証情報の環境変数が残る。`hook.<名前>.command` を無効にする引数は、渡すことだけを確かめ、この設定に対応した git では動かしていない。コミットの中身を確かめるのは、判定するコミットとベースだけ。それより前の履歴は確かめない（壊れたオブジェクトは、push の先の git が断る）。文字かどうかの判定は割合で決めるので、文字を多く含むバイナリは、行の数に数えることがある。
 
+## 2026-12-25（#441 claude の場所を起動ごとに分け、コマンドを必ず終える）
+
+作業役と評価役の claude が書ける場所を起動ごとに分け、プロジェクトのコマンドを決めた上限の中で必ず終えるようにした。あわせて、hook とゲートの見分けを足した。次の 2 つの表のうち、claude の場所の分け方と、待つ時間・量の上限は、確認待ち。
+
+### claude の場所
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 分け方 | 利用者の Claude Code の場所は動かさず、enforce の claude の段で書けるのを `projects/<worktree の名前>` と `session-env/<起動の ID>` だけにする。起動の ID は、ランナーが `--session-id` で決める | ログイン・設定・プラグインはいままでどおり読める。worktree は実行ごとに違うので、書ける所も実行ごとに分かれる |
+| 会話の記録 | この起動の分だけ残る。ほかの実行・ほかのプロジェクトの記録と、`sessions`・`shell-snapshots` は読むだけ。作業ディレクトリの名前が 200 文字を超えるときは、記録を残さない | 長い名前の作り方は公式の文書にない。記録がなくても claude は動く |
+| 一時ファイル | 起動ごとに空の場所を worktree の隣に作り、`CLAUDE_CODE_TMPDIR` で向けて、終わったら消す。ふだんの claude の一時ファイルの場所（`/tmp/claude-<ユーザー ID>`）は、どの段からも書かせない。worktree などがその中にあるときは外す | 長い出力と、裏で動かしたコマンドの出力の置き場所なので、起動ごとに要る |
+| 状態とキャッシュ | `~/.local/state/claude`・`~/.cache/claude-cli-nodejs`（macOS は `~/Library/Caches/claude-cli-nodejs` も）は読むだけ | 書けなくても、MCP のサーバーを含めて動いた |
+| 採らなかった案 | 実行ごとの `CLAUDE_CONFIG_DIR`。会話の記録を残さない `--no-session-persistence` | 前者は、macOS でログインの置き場所（Keychain）が変わり、ほかの OS では認証情報を写すことになる。更新用のトークンを 2 か所で使うと、ふだんのログインを無効にしうる。後者は、調べるときに要る記録がなくなる |
+
+確かめ：Linux（WSL、claude 2.1.356、srt 0.0.83）で、本物の claude を enforce で動かした。ログインしたまま、Bash・Write・Edit・長い出力・裏で動かしたコマンド・サブエージェント・MCP のツールが動き、この起動の記録と一時ファイルのほかには書けなかった。
+
+### コマンドの終わらせ方
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| 通す所 | 起動したコマンドの見張りを `bounded-child.ts` に 1 つだけ置く（正本は `plugin/lib/`。hook も使う）。setup・check・E2E・性能・ステージングの段、身元の確かめ、評価セットの採点、現在の動作の記録とそのサーバー、テストの品質の道具、情報源のコマンド、Stop hook の check、claude、人のいない git、srt の確かめが通る | 起動する所ごとに書くと、足した所で忘れる |
+| 終わった後の待ち | コマンドが終わって 10 秒たっても、出力の口を持ったプロセスが残っていれば、止めて結果を返す。合否は終了コードで決め、打ち切ったことをログに書く | [GitHub Actions の @actions/exec](https://github.com/actions/toolkit/blob/main/packages/exec/src/toolrunner.ts) と同じ長さ |
+| 時間切れ | 止める合図 → 5 秒 → 強制 → 5 秒で、口が閉じなくても返す | 猶予はいままでと同じ |
+| 量の上限 | コマンド 1 回の標準出力と標準エラー出力を合わせて 100 MiB。超えたら止めて失敗にする。設定の項目は足さない | [GitLab のジョブのログの上限](https://docs.gitlab.com/administration/instance_limits/)（既定 100 MB、超えたジョブは失敗）に合わせた |
+| 量で止めないもの | 調査キットと証拠の保全の情報源、claude、`okloom compare` が起動する採点。持つのは末尾か行ごとだけ | 本番のログは多くて当たり前で、末尾だけを使う |
+| 残ったものの見つけ方 | Linux・macOS は、親子とプロセスグループ。それでも口が閉じなければ、Okloom が作った worktree の中のもの（コマンドを始めた後に起動したものだけ）。Windows はジョブオブジェクト。見張り役の PowerShell は使い回し、自分からジョブを抜ける道具は許す | 利用者のチェックアウトでは、利用者のプロセスと見分けられないので探さない |
+| 口を持たずに残ったもの | 止めない（作業役・評価役の claude とテストの品質の道具の後始末は、いままでどおり） | ビルドの道具の常駐のプロセスは、ふつうに残る |
+
+### 見分けを足したもの
+
+- **hook の読み取り**：既定の秘密らしいファイルに、`gh`・`glab`・PostgreSQL・Google Cloud・Azure・Cargo・GnuPG・Claude Code の認証情報の場所を足した（出典は `plugin/lib/config.ts`）。`@ファイル`・`名前=@ファイル`・`<コミット>:<パス>`・`$(<ファイル)` の形も照らす
+- **hook のコマンド**：`flock`・`script`・`env -S`・`setsid` などに渡したコマンドと、`echo … | sh`・ヒアドキュメントでシェルに渡した中身も読む。`npx`・`mise exec` などを通した `gh` と、`git push` と同じことをする `git send-pack`・`git subtree push`・`git lfs push` も止める。公開の道具に Lerna・Changesets・semantic-release・GoReleaser・Elastic Beanstalk の CLI を足した
+- **止めないと決めたもの**：`prisma migrate deploy`。手元のデータベースに向けた E2E の準備にもふつうに使い、どこに効くかは接続先しだいで、字句では決まらない。止めたいプロジェクトは設定の `production.deny` に書く
+- **開いている PR**：取り込み済みかの判定で数えるのは、同じリポジトリ（プロジェクト）から出した PR だけ
+- **依存の脆弱性の更新**：`package-lock.json` と `package.json` に、対象のパッケージの版のほかに変わったものがあれば人に回す（ほかの項目の追加・削除・変更、取得先のホスト、`scripts` など）
+- **複雑さの検査**：作業役が足した行に、道具の抑制のコメントがあれば「確かめられない」とし、enforce なら `test_quality_unverified` で人に回す。コメントの字句は、出典付きでスタックパックの道具の `suppressions` に置く
+
+確かめ：`bounded-commands.test.ts`・`limited-command.test.ts`・`sandbox.test.ts`・`run-sandbox.e2e.test.ts`・`pre-tool-use-hook.test.ts`・`vulnerability.test.ts`・`test-quality.test.ts`・`stack-pack.test.ts`・`github.test.ts`・`gitlab.test.ts`。
+
+限界：Windows では、起動した直後の一瞬に孫まで起動して終わるコマンドの孫が、ジョブに入らないことがある（そのときも結果は返す）。別のセッションに移り、worktree の外で動くプロセスは、Linux・macOS では見つけられないことがある（同じく結果は返す）。複雑さの検査は、前からある抑制のコメントは数えない。
+
 ## 未決（次に決めること）
 
 - 準備完了でないプロジェクトを `okloom run` で止めるか（M3 #95 で、#96 の通し試験の後に見直すとした。#96 では準備完了にしてから `okloom run` を動かしたので、判断の材料は出なかった）

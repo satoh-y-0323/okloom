@@ -94,11 +94,41 @@ const CLAUDE_PROTECTED = [
 ];
 
 /**
- * claude の段で書き込みを許す、利用者の Claude Code の場所の中のディレクトリ（会話の記録・起動ごとの状態・シェルの状態）。
- * 直下は読むだけにする。本物の claude（2.1.345）が書いた場所を確かめて決めた（docs/decisions.md「サンドボックスで
- * 書ける場所の絞り込み」）。ログインの更新・設定のバックアップ・使った回数の記録は書けないが、claude は動く
+ * claude の段で書き込みを許す、利用者の Claude Code の場所の中のディレクトリ。起動ごとに、その起動が使うものだけにする
+ * （docs/decisions.md「#441」）。
+ * - 会話の記録：`projects/<作業ディレクトリの名前>`。worktree は実行ごとに違うので、ほかの実行とほかのプロジェクトの記録は
+ *   読むだけになる。名前は、作業ディレクトリのパスの英数字以外を `-` に置き換えたもの
+ *   （https://code.claude.com/docs/en/sessions 、取得日 2026-12-25）。長いパスの名前は、作り方が文書にないので書かせない。
+ *   記録は残らないが、claude は動く
+ * - 起動ごとの状態：`session-env/<起動の ID>`。ID はランナーが `--session-id` で決める
+ * ほか（直下・`sessions`・`shell-snapshots` など）は読むだけにする。ログインの更新・設定のバックアップ・使った回数の記録は
+ * 書けないが、claude は動く
  */
-const CLAUDE_WRITABLE = ["projects", "session-env", "sessions", "shell-snapshots"] as const;
+function claudeLaunchDirs(claudeDir: string, cwd: string, sessionId: string | undefined): string[] {
+  const slug = realOrSelf(cwd).replace(/[^A-Za-z0-9]/g, "-");
+  return [
+    ...(slug.length <= PROJECT_NAME_MAX ? [join(claudeDir, "projects", slug)] : []),
+    ...(sessionId === undefined ? [] : [join(claudeDir, "session-env", sessionId)]),
+  ];
+}
+/** これを超えると、claude は会話の記録の名前を切ってハッシュを足す */
+const PROJECT_NAME_MAX = 200;
+
+/**
+ * claude の一時ファイルの置き場所を決める環境変数（https://code.claude.com/docs/en/env-vars 、取得日 2026-12-25）。
+ * Unix では、その下の `claude-<ユーザー ID>/` を使う。起動ごとに空の場所に向け、終わったら消す
+ */
+const CLAUDE_TMPDIR_ENV = "CLAUDE_CODE_TMPDIR";
+
+/** 利用者のふだんの claude の一時ファイルの場所。許した一時ディレクトリの中にあっても、どの段からも書かせない */
+function claudeTempDirs(env: NodeJS.ProcessEnv): string[] {
+  const uid = process.getuid?.();
+  if (uid === undefined) return [];
+  const own = env[CLAUDE_TMPDIR_ENV] ?? "";
+  return [...new Set(["/tmp", ...(own === "" ? [] : [resolve(own)])])].map((dir) =>
+    realOrSelf(join(dir, `claude-${uid}`)),
+  );
+}
 
 /**
  * claude が、`--plugin-dir` のプラグイン（okloom）の hook を起動する前に作るディレクトリ。直下を読むだけにするので先に作る。
@@ -200,7 +230,8 @@ export type WrappedCommand = {
 export type CommandWrapper = {
   /** サンドボックスの中で動かすか。設定の sandbox.outside の段なら false（包まずに、サンドボックスの外で動かしたことだけを記録する） */
   readonly inside: boolean;
-  wrap(command: string): Promise<WrappedCommand>;
+  /** sessionId は、claude の起動の ID（`--session-id` に渡したもの）。claude の段だけ */
+  wrap(command: string, launch?: { readonly sessionId?: string }): Promise<WrappedCommand>;
 };
 
 /** 段の許可に、起動ごとに足すもの */
@@ -1035,7 +1066,6 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     }
   }
 
-  const home = homedir();
   const common = realOrSelf(options.gitCommonDir);
   const temps = [...new Set([tmpdir(), "/tmp", ...(platform === "darwin" ? ["/private/tmp"] : [])])]
     .filter((dir) => existsSync(dir))
@@ -1071,6 +1101,17 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     fixedEnv: plan.fixedEnv,
     reuse: options.reuseCache === true,
   });
+  // worktree などがその中にあるとき（claude の中から Okloom を動かしたときなど）は、止めると何も書けないので外す
+  const claudeTemps = claudeTempDirs(options.env).filter(
+    (dir) =>
+      ![realOrSelf(options.worktreeDir), common, ...allowedByUser].some((path) =>
+        isInsidePath(path, dir),
+      ),
+  );
+  if (mode === "enforce") {
+    // 先に作っておき、中から作らせない
+    for (const dir of claudeTemps) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  }
   const denyWrite = [
     join(common, "hooks"),
     join(common, "config"),
@@ -1078,19 +1119,14 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     ...packageDirs(),
     // 許した一時ディレクトリの中に worktree があっても、キャッシュの元は書かせない
     caches.base,
+    ...claudeTemps,
   ];
   const cwdWritable =
     platform === "linux" &&
     mode === "enforce" &&
     writable.some((root) => isInsidePath(realOrSelf(options.cwd ?? process.cwd()), root));
   const claudeDir = claudeHome(options.env);
-  const claudeWritable = [
-    ...CLAUDE_WRITABLE.map((name) => join(claudeDir, name)),
-    ...(options.runDir === undefined ? [] : [realOrSelf(options.runDir)]),
-    join(home, ".local", "state", "claude"),
-    join(home, ".cache", "claude-cli-nodejs"),
-    ...(platform === "darwin" ? [join(home, "Library", "Caches", "claude-cli-nodejs")] : []),
-  ];
+  const claudeWritable = options.runDir === undefined ? [] : [realOrSelf(options.runDir)];
   const claudeDenyWrite = CLAUDE_PROTECTED.map((name) => join(claudeDir, name));
 
   const parts = {
@@ -1304,7 +1340,10 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
         if (cache === null) own.push(use);
         uses.push(use);
       }
-      const names = extra.toolCacheEnv ?? [];
+      const names = [
+        ...(extra.toolCacheEnv ?? []),
+        ...(inside && (stage === "worker" || stage === "evaluator") ? [CLAUDE_TMPDIR_ENV] : []),
+      ];
       if (names.length > 0) {
         const use = caches.empty(names);
         own.push(use);
@@ -1346,13 +1385,15 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     ];
     return {
       inside: true,
-      wrap: async (command) => {
+      wrap: async (command, launch = {}) => {
         const id = randomBytes(16).toString("base64url");
         if (mode === "enforce") ensureSrtTmpdir();
-        if (mode === "enforce" && (stage === "worker" || stage === "evaluator")) {
+        const claude = stage === "worker" || stage === "evaluator";
+        const launchDirs = claude ? claudeLaunchDirs(claudeDir, cwd, launch.sessionId) : [];
+        if (mode === "enforce" && claude) {
           // srt は、ない場所への許可を飛ばすので、先に作る
-          for (const name of [...CLAUDE_WRITABLE, PLUGIN_DATA_DIR])
-            mkdirSync(join(claudeDir, name), { recursive: true });
+          for (const dir of [...launchDirs, join(claudeDir, PLUGIN_DATA_DIR)])
+            mkdirSync(dir, { recursive: true });
         }
         const opened = openCaches(true);
         const counters =
@@ -1363,6 +1404,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
         try {
           const scope = scopeOf(stage, cwd, [
             ...(extra.writable ?? []),
+            ...launchDirs,
             ...opened.uses.map((use) => use.dir),
             ...(counters === null ? [] : [counters.dir]),
           ]);

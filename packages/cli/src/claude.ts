@@ -18,6 +18,7 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -593,7 +594,12 @@ function writeTrace(file: string | undefined, collector: TraceCollector | undefi
 export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   const startedAt = new Date();
   const invocation = resolveCommand(options);
-  const args = buildArgs(withPluginDirFromEnv(options));
+  // サンドボックスで包むときは、起動の ID を先に決めて、その起動の状態の場所だけに書かせる（decisions.md「#441」）
+  const sessionId = options.sandbox?.inside === true ? randomUUID() : undefined;
+  const args = [
+    ...buildArgs(withPluginDirFromEnv(options)),
+    ...(sessionId === undefined ? [] : ["--session-id", sessionId]),
+  ];
   const collector =
     options.traceFile === undefined ? undefined : new TraceCollector(options.env ?? process.env);
 
@@ -666,7 +672,10 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   const wrapped =
     options.sandbox === undefined || options.sandbox === null
       ? null
-      : await options.sandbox.wrap(quoteArgv([invocation.file, ...invocation.prefix, ...args]));
+      : await options.sandbox.wrap(
+          quoteArgv([invocation.file, ...invocation.prefix, ...args]),
+          sessionId === undefined ? {} : { sessionId },
+        );
   const launched =
     wrapped === null
       ? options

@@ -1078,6 +1078,7 @@ async function filesystemOf(options: {
   readonly env?: NodeJS.ProcessEnv;
   /** 同じ場所の、別の書き方のパスにして渡す */
   readonly spell?: (path: string) => string;
+  readonly sessionId?: string;
 }) {
   const spell = options.spell ?? ((path) => path);
   const { common, worktree } = repoWithWorktree(options.name);
@@ -1097,14 +1098,28 @@ async function filesystemOf(options: {
     loadSrt: async () => fake.srt,
     srtVersion: () => SRT_VERSION,
   });
-  (await session.wrapper(options.stage, spell(worktree))?.wrap("true"))?.finish();
+  const wrapped = await session
+    .wrapper(options.stage, spell(worktree))
+    ?.wrap("true", options.sessionId === undefined ? {} : { sessionId: options.sessionId });
+  const claudeTmpdir = wrapped?.env?.CLAUDE_CODE_TMPDIR ?? null;
+  const claudeTmpdirMade = claudeTmpdir !== null && existsSync(claudeTmpdir);
+  wrapped?.finish();
+  const claudeTmpdirLeft = claudeTmpdir !== null && existsSync(claudeTmpdir);
   await session.close();
   const filesystem = fake.filesystems.at(-1);
   assert.ok(filesystem !== undefined);
-  return { filesystem, common, worktree, runDir };
+  return {
+    filesystem,
+    common,
+    worktree,
+    runDir,
+    claudeTmpdir,
+    claudeTmpdirMade,
+    claudeTmpdirLeft,
+  };
 }
 
-test("claude の段で書ける場所は、claude が要る所だけ。直下と設定の場所は許さず、要る場所は先に作る", async () => {
+test("claude の段で書ける場所は、その起動が使う所だけ。ほかの実行の記録・直下・設定の場所は許さず、要る場所は先に作る（#441）", async () => {
   for (const [name, env, claudeDir] of [
     ["claude-config", claudeEnv, join(realpathSync.native(dir), "claude-config")],
     [
@@ -1115,13 +1130,35 @@ test("claude の段で書ける場所は、claude が要る所だけ。直下と
   ] as const) {
     for (const stage of ["worker", "evaluator"] as const) {
       mkdirSync(claudeDir, { recursive: true });
-      const { filesystem } = await filesystemOf({ name: `${name}-${stage}`, stage, env });
+      const sessionId = "0b0e7c1e-0000-4000-8000-000000000001";
+      const { filesystem, worktree, ...claude } = await filesystemOf({
+        name: `${name}-${stage}`,
+        stage,
+        env,
+        sessionId,
+      });
       const inside = filesystem.allowWrite.filter((path) => path.startsWith(claudeDir + sep));
-      const names = ["projects", "session-env", "sessions", "shell-snapshots"];
+      const slug = realpathSync.native(worktree).replace(/[^A-Za-z0-9]/g, "-");
       assert.deepEqual(
         inside,
-        names.map((n) => join(claudeDir, n)),
+        [
+          ...(slug.length <= 200 ? [join("projects", slug)] : []),
+          join("session-env", sessionId),
+        ].map((n) => join(claudeDir, n)),
       );
+      // claude の一時ファイルは起動ごとの場所に向け、終わったら消す
+      assert.ok(
+        claude.claudeTmpdir !== null &&
+          filesystem.allowWrite.some((path) => claude.claudeTmpdir?.startsWith(path + sep)),
+        String(claude.claudeTmpdir),
+      );
+      assert.equal(claude.claudeTmpdirMade, true);
+      assert.equal(claude.claudeTmpdirLeft, false);
+      // ふだんの claude の一時ファイルの場所は、許した一時ディレクトリの中でも書かせない
+      if (process.getuid !== undefined) {
+        const usual = join(realpathSync.native("/tmp"), `claude-${process.getuid()}`);
+        assert.ok(filesystem.denyWrite.includes(usual), JSON.stringify(filesystem.denyWrite));
+      }
       for (const path of inside) assert.ok(existsSync(path), path);
       // 家の直下のファイルも許さない
       assert.equal(
@@ -1130,7 +1167,8 @@ test("claude の段で書ける場所は、claude が要る所だけ。直下と
       );
     }
   }
-  const { filesystem } = await filesystemOf({ name: "claude-check", stage: "check" });
+  const { filesystem, claudeTmpdir } = await filesystemOf({ name: "claude-check", stage: "check" });
+  assert.equal(claudeTmpdir, null);
   assert.equal(
     filesystem.allowWrite.some((path) => path.includes("claude-config")),
     false,

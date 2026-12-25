@@ -22,8 +22,6 @@ import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { type Bounds, KILL_GRACE_MS } from "./bounded-child.ts";
 
-export { KILL_GRACE_MS };
-
 import { isLink, withRealPath } from "./real-path.ts";
 import { createRedactor } from "./redact.ts";
 import { cacheRootOf } from "./sandbox-cache.ts";
