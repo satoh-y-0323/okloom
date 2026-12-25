@@ -1900,6 +1900,9 @@ function ciExpectationOf(value: unknown, path: string): CiExpectation {
     verdict: oneOf(c, "verdict", path, CI_VERDICTS),
     requiredChecks: stringsAt(c, "requiredChecks", path),
     workflows: stringsAt(c, "workflows", path),
+    // push の扱い（#453）を足す前の記録にはない
+    pushWorkflows: c.pushWorkflows === undefined ? [] : stringsAt(c, "pushWorkflows", path),
+    countsPush: c.countsPush === undefined ? false : booleanAt(c, "countsPush", path),
     reasons: stringsAt(c, "reasons", path),
   };
 }

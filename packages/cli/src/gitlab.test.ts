@@ -199,18 +199,20 @@ test("GitLab CI の定義：条件がなければ push のたびに動き、rule
   const read = () => "test:\n  script: [npm test]\n";
   const none = judgeCiExpectation({
     required: { ok: true, names: [] },
-    workflows: definitions.triggers([], read, "main"),
+    workflows: definitions.triggers([], read, "main", "okloom/issue-1"),
     externalCi: [],
     skipCi: null,
+    removed: [],
     definitions,
   });
   assert.equal(none.verdict, "none");
   assert.match(none.reasons.join(), /GitLab CI の定義（\.gitlab-ci\.yml）はありません/);
   const expected = judgeCiExpectation({
     required: { ok: true, names: [] },
-    workflows: definitions.triggers([".gitlab-ci.yml"], read, "main"),
+    workflows: definitions.triggers([".gitlab-ci.yml"], read, "main", "okloom/issue-1"),
     externalCi: [],
     skipCi: null,
+    removed: [],
     definitions,
   });
   assert.deepEqual(expected.workflows, [GITLAB_PIPELINE]);
@@ -222,14 +224,19 @@ test("GitLab CI の定義：条件がなければ push のたびに動き、rule
       workflows: [],
       externalCi: [],
       skipCi: null,
+      removed: [],
       definitions,
     }).verdict,
     "expected",
   );
+  assert.deepEqual(
+    definitions.definitionFiles([".circleci/config.yml", ".gitlab-ci.yml", "a.yml"]),
+    [".circleci/config.yml", ".gitlab-ci.yml"],
+  );
   // 別のプロジェクトの定義は head のコミットから読めないので分からない
   const remote = gitLabCiDefinitions(() => "ci.yml@group/ci-templates");
   assert.deepEqual(remote.paths().includes("ci.yml@group/ci-templates"), false);
-  assert.equal(remote.triggers([], read, "main")[0]?.pullRequest, "conditional");
+  assert.equal(remote.triggers([], read, "main", "okloom/issue-1")[0]?.pullRequest, "conditional");
 });
 
 test("GitLab CI の定義：読み取れない書き方でも「来ない」にしない（#453）", () => {
@@ -252,6 +259,7 @@ test("GitLab CI の定義：読み取れない書き方でも「来ない」に�
       workflows: [t],
       externalCi: [],
       skipCi: null,
+      removed: [],
       definitions: gitLabCiDefinitions(() => ".gitlab-ci.yml"),
     });
     assert.notEqual(judged.verdict, "none", source);

@@ -33,6 +33,7 @@ import {
   type CiDefinitions,
   EXTERNAL_CI_FILES,
   externalCiFiles,
+  isExternalCiFile,
   type WorkflowRun,
   type WorkflowTrigger,
 } from "./ci-expectation.ts";
@@ -287,6 +288,10 @@ export function gitLabCiDefinitions(ciConfigPath: () => string): CiDefinitions {
         ];
       }
       return files.includes(path) ? [readGitLabCiTrigger(path, read(path))] : [];
+    },
+    definitionFiles: (files) => {
+      const path = ciConfigPath();
+      return files.filter((file) => file === path || isExternalCiFile(file));
     },
     externalCi: externalCiFiles,
     skipCi: gitLabSkipCiMarker,

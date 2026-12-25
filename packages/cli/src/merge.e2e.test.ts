@@ -14,6 +14,7 @@ import {
   fixture,
   git,
   issueOf,
+  projectFiles,
   runOf,
   runSync,
   worker,
@@ -211,6 +212,63 @@ test("CI の定義の書き方：リストを親と同じ字下げで書いた�
   assert.equal(f.remoteMain(), before);
   assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));
   assert.deepEqual(f.state().pullRequests?.[0]?.labels, ["okloom:needs-review"]);
+});
+
+test("作業ブランチへの push で動く CI：遅れて現れても、合格すれば待ってからマージし、不合格ならマージせずに人に回す（#453）", () => {
+  for (const conclusion of ["SUCCESS", "FAILURE"] as const) {
+    const f = fixture(`ci-push-${conclusion.toLowerCase()}`, {
+      ".github/workflows/ci.yml": "name: CI\non: push\njobs: {}\n",
+    });
+    f.gh(
+      [issueOf(1)],
+      [
+        {
+          name: "test",
+          conclusion,
+          workflow: "CI",
+          event: "push",
+          hiddenViews: 3,
+          pendingViews: 5,
+        },
+      ],
+    );
+    const before = f.remoteMain();
+    const result = runSync(f, "app", [worker("ok"), evaluator]);
+    assert.equal(result.status, 0, result.detail);
+    const merge = runOf(f, 1).merge;
+    assert.equal(merge?.rounds[0]?.ci?.verdict, "expected", result.detail);
+    assert.deepEqual(merge?.rounds[0]?.ci?.pushWorkflows, ["CI"]);
+    assert.match(result.stdout, /ワークフローの実行が現れるのを待っています: CI/, result.detail);
+    if (conclusion === "SUCCESS") {
+      assert.equal(merge?.status, "merged", result.detail);
+      continue;
+    }
+    assert.equal(merge?.status, "needs_review", result.detail);
+    assert.equal(merge?.rounds[0]?.outcome, "checks_failed", result.detail);
+    assert.equal(f.remoteMain(), before);
+    assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));
+  }
+});
+
+test("ベースにある CI の定義が PR のコミットにない：遅れて現れるチェックを待ち、不合格ならマージせずに人に回す（#453）", () => {
+  const f = fixture("ci-removed", {
+    ...projectFiles(".", "example:app"),
+    Jenkinsfile: "pipeline {}\n",
+  });
+  f.gh([issueOf(1)], [{ name: "jenkins", conclusion: "FAILURE", hiddenViews: 3 }]);
+  const before = f.remoteMain();
+  const base = worker("ok");
+  const removing = {
+    ...base,
+    commands: [["git", "rm", "--quiet", "Jenkinsfile"], ...(base.commands ?? [])],
+  };
+  const result = runSync(f, ".", [removing, evaluator]);
+  assert.equal(result.status, 0, result.detail);
+  const merge = runOf(f, 1).merge;
+  assert.equal(merge?.rounds[0]?.ci?.verdict, "unknown", result.detail);
+  assert.match(merge?.rounds[0]?.ci?.reasons.join("\n") ?? "", /Jenkinsfile/);
+  assert.equal(merge?.rounds[0]?.outcome, "checks_failed", result.detail);
+  assert.equal(f.remoteMain(), before);
 });
 
 test("CI が来るかが分からない：必須チェックが読めず、チェックが現れないまま上限を過ぎたら、マージせずに人に回す（M7 #244）", () => {

@@ -146,6 +146,8 @@ function mergedRecord(runId: string): RunRecord {
             verdict: "expected",
             requiredChecks: ["build"],
             workflows: ["CI"],
+            pushWorkflows: ["CI"],
+            countsPush: true,
             reasons: ["ベースブランチの必須チェック：build"],
           },
           error: null,

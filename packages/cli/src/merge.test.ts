@@ -161,6 +161,7 @@ test("チェックが 1 つもないとき：来るはずなら待ち、来な�
     workflows: [],
     externalCi: [],
     skipCi: null,
+    removed: [],
   } as const;
   const workflow = {
     file: ".github/workflows/ci.yml",
