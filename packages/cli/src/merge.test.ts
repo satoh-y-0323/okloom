@@ -149,6 +149,20 @@ test("CI がそろうのを待つ間は待ち、ワークフローが落ちた�
   );
 });
 
+test("CI の定義がなくなっていれば、待たずに人に回す。閉じた PR では何もしない（#453）", () => {
+  const ci = { kind: "hand_off", reason: "CI の定義がありません：Jenkinsfile" } as const;
+  const expected = { kind: "hand_off", outcome: "escalated", reason: ci.reason };
+  for (const overrides of [
+    {},
+    { headRefOid: "b".repeat(40) },
+    { checks: [{ name: "e2e", bucket: "pending" as const }] },
+    { mergeStateStatus: "BLOCKED" },
+  ]) {
+    assert.deepEqual(nextMergeStep(view(overrides), { headCommit: head, ci }), expected);
+  }
+  assert.equal(nextMergeStep(view({ state: "CLOSED" }), { headCommit: head, ci }).kind, "stop");
+});
+
 test("チェックが 1 つもないとき：来るはずなら待ち、来ないはずならマージし、分からなければ待つ（M7 #244）", () => {
   const noChecks = view({ checks: [] });
   const stepOf = (input: Parameters<typeof judgeCiExpectation>[0]) =>
@@ -161,6 +175,7 @@ test("チェックが 1 つもないとき：来るはずなら待ち、来な�
     workflows: [],
     externalCi: [],
     skipCi: null,
+    removed: [],
   } as const;
   const workflow = {
     file: ".github/workflows/ci.yml",
