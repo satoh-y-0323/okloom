@@ -224,7 +224,8 @@ export default () => {
   });
   commit(repo, "合計の障害を直す");
 
-  const result = await gate(repo, base, true, { maxOutputBytes: 100_000 });
+  // macOS のパイプへの書き込みは非同期で、process.exit() の前に届くのは 64 KiB だけのことがある。上限はそれより小さくする
+  const result = await gate(repo, base, true, { maxOutputBytes: 10_000 });
 
   assert.ok(result.ok, formatGateFeedback(result));
   assert.equal(result.reproduction?.confirmed, true);
