@@ -12,7 +12,8 @@
  * - expected（来るはず）：必須チェックがある、または条件なしで pull_request で動くワークフローがある。必須チェックは
  *   名前ごとに現れて終わるまで、ワークフローはワークフローごとに head のコミットの実行（`gh run list`）が現れて
  *   完了するまで待つ
- * - none（来ないはず）：必須チェックが読めて空で、pull_request で動くワークフローも、外部の CI の定義もない。待たない
+ * - none（来ないはず）：必須チェックが読めて空で、pull_request で動くワークフローも、外部の CI の定義もない。待たない。
+ *   ワークフローは、動かないと読み取れたときだけ「動かない」に数える（読み取れなければ unknown。#453）
  * - unknown（分からない）：必須チェックが読めない・ワークフローに条件がある・読めない・head のコミットのメッセージに
  *   `[skip ci]` などがある・外部の CI の定義がある（そのうえで expected の材料がない）。チェックか実行が現れるまで
  *   待ち、現れたら expected と同じに終わるまで待つ。現れないまま時間の上限を過ぎたら、merge.ts が人に回す
@@ -103,14 +104,17 @@ export function skipCiMarker(message: string): string | null {
   return trailer === null ? null : "skip-checks: true";
 }
 
-// ---- ワークフローの読み取り（YAML の読み取り器は持たず、字下げで読む。読めないものは conditional） ----
+// ---- ワークフローの読み取り（YAML の読み取り器は持たず、字下げで読む） ----
+//
+// never にするのは、来ないと読み取れたときだけ。並びの中身・キーの名前を 1 つでも読めなければ（空の並び・アンカーと
+// 別名・タグ・複数の行に分けた書き方など）conditional にする（docs/decisions.md「#453」）
 
 type Line = { readonly indent: number; readonly text: string };
 
 function linesOf(source: string): Line[] {
   const lines: Line[] = [];
   for (const raw of source.split(/\r?\n/)) {
-    // 行の頭か空白の後の # からはコメント（引用符の中の # は扱わない。読み違えたら conditional になるだけ）
+    // 行の頭か空白の後の # からはコメント（引用符の中の # は扱わない。引用符が閉じなくなり、読めない値になる）
     const text = raw.replace(/(^|\s)#.*$/, "").trimEnd();
     if (text.trim() === "") continue;
     lines.push({ indent: text.length - text.trimStart().length, text: text.trim() });
@@ -133,34 +137,71 @@ function keyOf(text: string): { readonly key: string; readonly value: string } |
   return { key: unquote(match[1] ?? ""), value: (match[2] ?? "").trim() };
 }
 
-/** インデントが parent より深い、続く行（ブロック） */
+const isItem = (line: Line): boolean => line.text === "-" || line.text.startsWith("- ");
+
+/**
+ * index のキーの子の行（ブロック）。キーより深い行と、キーのすぐ次からキーと同じ字下げで続く `- ` の並び（YAML では
+ * どちらも同じ意味）
+ */
 function blockAfter(lines: readonly Line[], index: number): Line[] {
   const parent = lines[index]?.indent ?? 0;
+  const next = lines[index + 1];
+  const sameIndent = next !== undefined && next.indent === parent && isItem(next);
   const block: Line[] = [];
-  for (let i = index + 1; i < lines.length; i++) {
-    const line = lines[i];
-    if (line === undefined || line.indent <= parent) break;
+  for (const line of lines.slice(index + 1)) {
+    if (line.indent < parent) break;
+    if (line.indent === parent && !(sameIndent && isItem(line))) break;
     block.push(line);
   }
   return block;
 }
 
-/** `[a, b]` の形か、ブロックの `- a` の並び。読めなければ null */
+/** 1 つの値。中に引用符も \ もない引用符付きの値か、記号で始まらない 1 語だけを読む。ほかは null */
+function scalarOf(text: string): string | null {
+  const quoted = /^"([^"\\]*)"$|^'([^']*)'$/.exec(text);
+  if (quoted !== null) return quoted[1] ?? quoted[2] ?? "";
+  return /^[^\s'"\\,:[\]{}&*!|>%@`#?~-][^\s'"\\,:[\]{}]*$/.test(text) ? text : null;
+}
+
+/** `[a, b]` の形か、1 つの値か、ブロックの `- a` の並び。空か、1 つでも読めなければ null */
 function listOf(value: string, block: readonly Line[]): string[] | null {
+  let texts: string[];
   if (value !== "") {
-    if (value.startsWith("[") && value.endsWith("]")) {
-      const inner = value.slice(1, -1).trim();
-      return inner === "" ? [] : inner.split(",").map(unquote);
-    }
-    if (/^[[{|>&*!]/.test(value)) return null;
-    return [unquote(value)];
+    // 値の続きが次の行にある書き方は読まない
+    if (block.length > 0) return null;
+    const flow = /^\[(.*?),?\s*\]$/.exec(value);
+    texts = flow === null ? [value] : (flow[1] ?? "").split(",").map((text) => text.trim());
+  } else {
+    if (block.some((line) => line.indent !== block[0]?.indent || !isItem(line))) return null;
+    texts = block.map((line) => line.text.slice(1).trim());
   }
   const items: string[] = [];
-  for (const line of block) {
-    if (!line.text.startsWith("- ")) return null;
-    items.push(unquote(line.text.slice(2)));
+  for (const text of texts) {
+    const item = scalarOf(text);
+    if (item === null || item === "") return null;
+    items.push(item);
   }
-  return items;
+  return items.length === 0 ? null : items;
+}
+
+type Entry = { readonly key: string; readonly value: string; readonly block: readonly Line[] };
+
+/** イベントと絞り込みの名前（pull_request・branches-ignore など。どれも小文字） */
+const PLAIN_NAME = /^[a-z][a-z_-]*$/;
+
+/** ブロックを `key: value` の並びとして読む。名前として読めないキー（`<<`・アンカーなど）が 1 つでもあれば null */
+function entriesOf(block: readonly Line[]): Entry[] | null {
+  const indent = block[0]?.indent ?? 0;
+  const entries: Entry[] = [];
+  for (let i = 0; i < block.length; ) {
+    const line = block[i];
+    const entry = line === undefined || line.indent !== indent ? null : keyOf(line.text);
+    if (entry === null || !PLAIN_NAME.test(entry.key)) return null;
+    const children = blockAfter(block, i);
+    entries.push({ ...entry, block: children });
+    i += 1 + children.length;
+  }
+  return entries;
 }
 
 const GLOB = /[*?[\]!+]/;
@@ -171,14 +212,12 @@ function judgeFilters(
   baseBranch: string,
 ): Pick<WorkflowTrigger, "pullRequest" | "detail"> {
   if (block.length === 0) return { pullRequest: "always", detail: "" };
-  const childIndent = block[0]?.indent ?? 0;
-  for (let i = 0; i < block.length; i++) {
-    const line = block[i];
-    if (line === undefined || line.indent !== childIndent) continue;
-    const entry = keyOf(line.text);
-    if (entry === null)
-      return { pullRequest: "conditional", detail: "pull_request の下を読めません" };
-    const list = listOf(entry.value, blockAfter(block, i));
+  const entries = entriesOf(block);
+  if (entries === null) {
+    return { pullRequest: "conditional", detail: "pull_request の下を読めません" };
+  }
+  for (const entry of entries) {
+    const list = listOf(entry.value, entry.block);
     switch (entry.key) {
       case "types": {
         if (list === null) return { pullRequest: "conditional", detail: "types を読めません" };
@@ -233,63 +272,55 @@ export function readWorkflowTrigger(
 ): WorkflowTrigger {
   const lines = linesOf(source);
   let name = file;
-  let onIndex = -1;
+  const onIndexes: number[] = [];
   for (const [index, line] of lines.entries()) {
     if (line.indent !== 0) continue;
     const entry = keyOf(line.text);
     if (entry === null) continue;
     if (entry.key === "name" && entry.value !== "") name = unquote(entry.value);
-    if (entry.key === "on" || entry.key === "true") onIndex = index;
+    if (entry.key === "on" || entry.key === "true") onIndexes.push(index);
   }
   const result = (
     pullRequest: WorkflowTrigger["pullRequest"],
     detail: string,
   ): WorkflowTrigger => ({ file, name, pullRequest, detail });
-  if (onIndex < 0) return result("conditional", "on: を読めません");
+  const [onIndex] = onIndexes;
+  if (onIndex === undefined || onIndexes.length > 1) {
+    return result("conditional", "on: を読めません");
+  }
   const onLine = lines[onIndex];
   const onValue = onLine === undefined ? "" : (keyOf(onLine.text)?.value ?? "");
   const block = blockAfter(lines, onIndex);
 
+  const targetOnly = "pull_request_target は head のコミットに実行が付くとは限りません";
+
   // on: pull_request・on: [push, pull_request]・on: のブロックの - pull_request
-  const events = listOf(onValue, block);
-  if (events !== null && (onValue !== "" || block.every((line) => line.text.startsWith("- ")))) {
-    if (events.includes("pull_request")) return result("always", "");
-    if (events.includes("pull_request_target")) {
-      return result(
-        "conditional",
-        "pull_request_target は head のコミットに実行が付くとは限りません",
-      );
+  if (onValue !== "" || block.every(isItem)) {
+    const events = listOf(onValue, block);
+    if (events === null || !events.every((event) => PLAIN_NAME.test(event))) {
+      return result("conditional", "on: を読めません");
     }
+    if (events.includes("pull_request")) return result("always", "");
+    if (events.includes("pull_request_target")) return result("conditional", targetOnly);
     return result("never", "pull_request で動きません");
   }
-  if (onValue !== "") return result("conditional", "on: を読めません");
 
-  const childIndent = block[0]?.indent ?? 0;
-  let target = false;
-  for (let i = 0; i < block.length; i++) {
-    const line = block[i];
-    if (line === undefined || line.indent !== childIndent) continue;
-    const entry = keyOf(line.text);
-    if (entry === null) return result("conditional", "on: の下を読めません");
-    if (entry.key === "pull_request_target") target = true;
-    if (entry.key !== "pull_request") continue;
-    if (
-      entry.value !== "" &&
-      entry.value !== "{}" &&
-      entry.value !== "null" &&
-      entry.value !== "~"
-    ) {
+  const entries = entriesOf(block);
+  if (entries === null) return result("conditional", "on: の下を読めません");
+  const target = entries.some((entry) => entry.key === "pull_request_target");
+  const pullRequest = entries.find((entry) => entry.key === "pull_request");
+  if (pullRequest !== undefined) {
+    const { value } = pullRequest;
+    const empty = value === "" || value === "{}" || value === "null" || value === "~";
+    if (!empty || (value !== "" && pullRequest.block.length > 0)) {
       return result("conditional", "pull_request の下を読めません");
     }
-    const judged = judgeFilters(blockAfter(block, i), baseBranch);
-    return result(judged.pullRequest, judged.detail);
+    const judged = judgeFilters(pullRequest.block, baseBranch);
+    if (judged.pullRequest !== "never" || !target) {
+      return result(judged.pullRequest, judged.detail);
+    }
   }
-  if (target) {
-    return result(
-      "conditional",
-      "pull_request_target は head のコミットに実行が付くとは限りません",
-    );
-  }
+  if (target) return result("conditional", targetOnly);
   return result("never", "pull_request で動きません");
 }
 

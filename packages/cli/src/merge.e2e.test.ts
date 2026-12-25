@@ -168,6 +168,51 @@ test("CI が来るはず：pull_request のワークフローと必須チェッ�
   );
 });
 
+// 親のキーと同じ字下げで書いたリスト（#453）
+const SAME_INDENT_CI =
+  "name: CI\non:\n  push:\n    branches:\n    - main\n  pull_request:\n    branches:\n    - main\njobs: {}\n";
+
+test("CI の定義の書き方：リストを親と同じ字下げで書いたワークフローでも、遅れて現れるチェックが合格するまで待ってからマージする（#453）", () => {
+  const f = fixture("ci-same-indent", { ".github/workflows/ci.yml": SAME_INDENT_CI });
+  f.gh(
+    [issueOf(1)],
+    [{ name: "test", conclusion: "SUCCESS", workflow: "CI", hiddenViews: 3, pendingViews: 5 }],
+  );
+  const result = runSync(f, "app", [worker("ok"), evaluator]);
+  assert.equal(result.status, 0, result.detail);
+  const merge = runOf(f, 1).merge;
+  assert.equal(merge?.rounds[0]?.ci?.verdict, "expected", result.detail);
+  assert.deepEqual(merge?.rounds[0]?.ci?.workflows, ["CI"]);
+  assert.match(result.stdout, /ワークフローの実行が現れるのを待っています: CI/, result.detail);
+  assert.equal(merge?.status, "merged", result.detail);
+  // マージしたのは、チェックが現れて終わった後（5 回目より後の pr view の後）
+  const calls = f.calls().map((args) => args.slice(0, 2).join(" "));
+  const mergedAt = calls.indexOf("pr merge");
+  assert.ok(mergedAt > 0, result.detail);
+  assert.ok(
+    calls.slice(0, mergedAt).filter((call) => call === "pr view").length > 5,
+    calls.join("\n"),
+  );
+});
+
+test("CI の定義の書き方：リストを親と同じ字下げで書いたワークフローで、遅れて現れたチェックが不合格なら、マージせずに人に回す（#453）", () => {
+  const f = fixture("ci-same-indent-failed", { ".github/workflows/ci.yml": SAME_INDENT_CI });
+  f.gh(
+    [issueOf(1)],
+    [{ name: "test", conclusion: "FAILURE", workflow: "CI", hiddenViews: 3, pendingViews: 5 }],
+  );
+  const before = f.remoteMain();
+  const result = runSync(f, "app", [worker("ok"), evaluator]);
+  assert.equal(result.status, 0, result.detail);
+  const merge = runOf(f, 1).merge;
+  assert.equal(merge?.status, "needs_review", result.detail);
+  assert.equal(merge?.rounds[0]?.outcome, "checks_failed", result.detail);
+  assert.equal(merge?.rounds[0]?.ci?.verdict, "expected");
+  assert.equal(f.remoteMain(), before);
+  assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));
+  assert.deepEqual(f.state().pullRequests?.[0]?.labels, ["okloom:needs-review"]);
+});
+
 test("CI が来るかが分からない：必須チェックが読めず、チェックが現れないまま上限を過ぎたら、マージせずに人に回す（M7 #244）", () => {
   const f = fixture("ci-unknown");
   // GitHub がチェックを登録しないまま（待つものが起きない）。待ちは状態では終わらず、上限に届くことそのものを確かめる

@@ -90,6 +90,137 @@ const none = {
   skipCi: null,
 } as const;
 
+/** リストの 3 つの書き方（親より深い字下げ・親と同じ字下げ・1 行）。before は親のキーまでの行 */
+function listStyles(before: string, key: string, items: readonly string[]): string[] {
+  const indent = " ".repeat(key.length - key.trimStart().length);
+  const block = (extra: string) => items.map((item) => `${indent}${extra}- ${item}\n`).join("");
+  return [
+    `${before}${key}:\n${block("  ")}`,
+    `${before}${key}:\n${block("")}`,
+    `${before}${key}: [${items.join(", ")}]\n`,
+  ];
+}
+
+/** 意味を変えずに、コメント・空行・引用符・CRLF を混ぜた形にする */
+function decorated(source: string): string[] {
+  const commented = source
+    .split("\n")
+    .map((line) => (line === "" ? line : `${line} # メモ: [a]\n\n# - 頭のコメント`))
+    .join("\n");
+  const quoted = (q: string) =>
+    source
+      .replace(/^(\s*- )(\S+)$/gm, `$1${q}$2${q}`)
+      .replace(/\[(.+)\]/g, (_, inner: string) => `[${inner.replace(/[^,\s]+/g, `${q}$&${q}`)}]`);
+  const forms = [source, commented, quoted('"'), quoted("'")];
+  return [...forms, ...forms.map((form) => form.replaceAll("\n", "\r\n"))];
+}
+
+test("ワークフロー：リストは、深い字下げ・親と同じ字下げ・1 行のどれでも同じに読む（#453）", () => {
+  const pr = "name: CI\non:\n  push:\n    branches:\n    - main\n  pull_request:\n";
+  const cases: Array<[string, string, string[], WorkflowTrigger["pullRequest"]]> = [
+    ["name: CI\n", "on", ["push", "pull_request"], "always"],
+    ["name: CI\n", "on", ["push", "workflow_dispatch"], "never"],
+    ["name: CI\n", "on", ["push", "pull_request_target"], "conditional"],
+    [pr, "    branches", ["release", "main"], "always"],
+    [pr, "    branches", ["release", "develop"], "never"],
+    [pr, "    branches", ["release", "'v*'"], "conditional"],
+    [pr, "    branches-ignore", ["gh-pages", "develop"], "always"],
+    [pr, "    branches-ignore", ["gh-pages", "main"], "never"],
+    [pr, "    types", ["opened", "synchronize"], "always"],
+    [pr, "    types", ["labeled", "opened"], "conditional"],
+    [pr, "    paths", ["src/a.ts", "docs"], "conditional"],
+    [`${pr}    types:\n    - opened\n    - synchronize\n`, "    branches", ["main"], "always"],
+    [`${pr}    types:\n    - opened\n    - synchronize\n`, "    branches", ["dev"], "never"],
+  ];
+  for (const [before, key, items, expected] of cases) {
+    for (const style of listStyles(before, key, items)) {
+      const source = `${style}jobs:\n  test:\n    steps:\n    - run: x\n`;
+      // 引用符の中の引用符は、引用符を足す形の対象にしない
+      const forms = source.includes("'") ? [source] : decorated(source);
+      for (const form of forms) {
+        const t = trigger(form);
+        assert.equal(t.pullRequest, expected, form);
+        assert.equal(t.name, "CI", form);
+      }
+    }
+  }
+});
+
+test("ワークフロー：中身を読み取れなければ「来ない」にせず conditional にし、CI が来るかは unknown になる（#453）", () => {
+  const pr = "on:\n  pull_request:\n";
+  const unreadable = [
+    // 中身がない
+    "on:\n",
+    "on: []\n",
+    "on:\njobs: {}\n",
+    `${pr}    branches:\n`,
+    `${pr}    branches: []\n`,
+    `${pr}    branches-ignore:\n`,
+    `${pr}    types:\n`,
+    // アンカー・別名・タグ・まとめ
+    "on: *events\n",
+    "on: &events [push]\n",
+    "on: !!seq [push]\n",
+    "on: [push, *event]\n",
+    "on:\n- push\n- *event\n",
+    "on:\n  - push\n  - *event\n",
+    "on:\n  <<: *events\n  push:\n",
+    "on:\n  push:\n  <<: *events\n",
+    "on:\n  push:\n  *event :\n",
+    "on:\n  push:\n  &event pull_request:\n",
+    `${pr}    branches: *branches\n`,
+    `${pr}    branches: [*base]\n`,
+    `${pr}    branches:\n    - *base\n`,
+    `${pr}    branches:\n    - &base main\n`,
+    `${pr}    <<: *filters\n`,
+    // 複数の行に分けた書き方・複合のキー・引用符の中のエスケープや区切り
+    "on: [push,\n  pull_request]\n",
+    "on:\n  [push, pull_request]\n",
+    "on:\n  {push: {}, pull_request: {}}\n",
+    "on: push\n  pull_request\n",
+    "on: >\n  pull_request\n",
+    "on:\n  pull_request\n",
+    "on:\n  push:\n  ? pull_request\n",
+    "on:\n-\n  pull_request\n",
+    "on:\n- push\n-\n  pull_request\n",
+    'on: ["push", "pull\\u005frequest"]\n',
+    'on:\n  push:\n  "pull\\u005frequest":\n',
+    `${pr}    branches:\n    - release\n    -\n      main\n`,
+    `${pr}    branches: ['a,b']\n`,
+    `${pr}    branches: ["a #b", main]\n`,
+    `${pr}    branches:\n    - "ma\\x69n"\n`,
+    // 大文字の名前・同じキーが 2 つ・pull_request_target もある
+    "on: Pull_Request\n",
+    "on:\n  push:\n  Pull_Request:\n",
+    "on: pull_request\non: push\n",
+    `${pr}    branches: [release]\n  pull_request_target:\n`,
+  ];
+  for (const source of unreadable) {
+    const t = trigger(source);
+    assert.equal(t.pullRequest, "conditional", source);
+    assert.notEqual(t.detail, "", source);
+    const judged = judgeCiExpectation({ ...none, workflows: [t] });
+    assert.equal(judged.verdict, "unknown", source);
+    assert.equal(ciProgress(judged, [], []).kind, "wait", source);
+  }
+  // 1 行のリストの最後の , は YAML で認められている
+  assert.equal(trigger("on: [push, pull_request,]\n").pullRequest, "always");
+  assert.equal(trigger("on: [push,]\n").pullRequest, "never");
+});
+
+test("PR で動かないと読み取れたワークフローだけなら、待たない（#453）", () => {
+  for (const source of [
+    "on:\n- push\n- workflow_dispatch\n",
+    "on:\n  push:\n    branches:\n    - main\n  workflow_dispatch:\n",
+    "on:\n  pull_request:\n    branches:\n    - release\n",
+    "on: push\n",
+  ]) {
+    const judged = judgeCiExpectation({ ...none, workflows: [trigger(source)] });
+    assert.equal(judged.verdict, "none", source);
+    assert.equal(ciProgress(judged, [], []).kind, "done", source);
+  }
+});
+
 test("判定：必須チェックか、条件なしの pull_request のワークフローがあれば来るはず。根拠を残す", () => {
   const byRequired = judgeCiExpectation({ ...none, required: { ok: true, names: ["build"] } });
   assert.equal(byRequired.verdict, "expected");
