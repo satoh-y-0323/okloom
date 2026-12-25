@@ -231,6 +231,9 @@ function replaceInside(
     create(temporary);
     created = identityOf(temporary);
     place.check();
+    if (created?.isFile() !== true) {
+      throw new UnsafePathError(`${place.dir} が、書いている間に別のものに替わったので止めました`);
+    }
     // 前からあるふつうのファイルの、実行できる印などを引き継ぐ
     const before = lstatSync(target, { throwIfNoEntry: false });
     if (process.platform !== "win32" && before?.isFile() === true)

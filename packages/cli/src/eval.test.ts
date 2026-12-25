@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -437,6 +438,11 @@ test("採点のときだけ置くファイル：置く先が中を指すリン�
     if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
     return t.skip("ファイルのシンボリックリンクを作る権限がない");
   }
+  for (const args of [
+    ["init", "--quiet"],
+    ["add", "shared.txt"],
+  ])
+    assert.equal(spawnSync("git", args, { cwd: project }).status, 0);
   const evalCase = { dir: caseDir } as EvalCase;
   const files = [{ from: "a.txt", to: "link.txt" }];
   const kept = (): void => {

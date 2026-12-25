@@ -19,7 +19,7 @@
  *   自動マージはしない（mergePullRequest は断る）。CI を待つ機能（ci）は持たない
  */
 
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -352,7 +352,7 @@ export class LocalForge implements RawForge {
     if (isLink(file)) {
       before +=
         "\nこのファイルはリンクだったので、ふつうのファイルに替えました。前の報告は、リンクの先に残っています。\n";
-    } else if (existsSync(file)) {
+    } else if (lstatSync(file, { throwIfNoEntry: false })?.isFile() === true) {
       // 別の名前でも見えるファイルは、中身を引き継いで置き換える
       before = readFileSync(file, "utf8");
     }

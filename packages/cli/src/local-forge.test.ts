@@ -148,6 +148,19 @@ test("報告は、開いて見ている間も書き足し、リンクなら先�
   assert.equal(forge.issueComments(1).comments.length, 4);
 });
 
+test("報告の場所にふつうのファイルでないものがあれば、読まずに置き換える（#439）", {
+  skip: process.platform === "win32",
+}, () => {
+  const repo = repoWithCommit("report-fifo");
+  const forge = new LocalForge({ repoRoot: repo, projectDir: ".", issueLabels: [] });
+  forge.comment(1, passedText("1 つめ"));
+  const file = forge.reportFileOf(1);
+  rmSync(file);
+  assert.equal(spawnSync("mkfifo", [file]).status, 0);
+  forge.comment(1, passedText("2 つめ"));
+  assert.match(readFileSync(file, "utf8"), /2 つめ/);
+});
+
 test("手元の PR は、ブランチが残れば開いている・ベースに取り込めばマージ済み・消せば閉じた", () => {
   const repo = repoWithCommit("pulls");
   const forge = new LocalForge({ repoRoot: repo, projectDir: ".", issueLabels: [] });

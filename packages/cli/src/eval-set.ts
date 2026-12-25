@@ -23,7 +23,17 @@ import {
   realpathSync,
 } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { normalizeRelativePath } from "./config.ts";
+import {
+  CONFIG_FILE,
+  ConfigError,
+  DEFAULT_SECRET_ALLOW,
+  DEFAULT_SECRET_PATHS,
+  matchSecretPath,
+  normalizeRelativePath,
+  readResolvedConfigFromFiles,
+  type SecretSettings,
+} from "./config.ts";
+import { isLink } from "./real-path.ts";
 import { runGit } from "./worktree-guard.ts";
 
 /**
@@ -291,8 +301,9 @@ export function parseEvalCase(id: string, value: unknown, body: string | null): 
 }
 
 /**
- * 事例のディレクトリのファイル（前準備と、採点のときだけ置くもの）の実体。事例の間で共有するためのリンクには従うが、実体が
- * 同じリポジトリの中のふつうのファイルでなければ、problem に理由と直し方を返す（docs/decisions.md「#439」）
+ * 事例のディレクトリのファイル（前準備と、採点のときだけ置くもの）の実体。事例の間で共有するためのリンクには、実体が、
+ * プロジェクトのリポジトリで git が管理しているふつうのファイルで、秘密らしいファイル（設定の secrets）でないときだけ従う。
+ * 使えなければ、problem に理由と直し方を返す（docs/decisions.md「#439」）
  */
 export function fixtureSource(
   caseDir: string,
@@ -301,25 +312,69 @@ export function fixtureSource(
   const file = join(caseDir, from);
   const stat = lstatSync(file, { throwIfNoEntry: false });
   if (stat === undefined) return { problem: `${from} がありません` };
-  const fix = "ファイルをリポジトリの中に置いてください";
+  // どのリポジトリのファイルかは、リンクでありうる事例のディレクトリからではなく、プロジェクトから決める
+  const projectDir = join(caseDir, "../../..");
+  const parts = relative(projectDir, file).split(sep);
+  const linked = parts.some((_, i) => isLink(join(projectDir, ...parts.slice(0, i + 1))));
+  const notFile = {
+    problem: `${from} はふつうのファイルではありません。ファイルを 1 つずつ書いてください`,
+  };
+  if (!linked) {
+    if (parts.some((part) => /^\.git$/i.test(part)))
+      return { problem: `${from} は .git の中にあります。${FIXTURE_FIX}` };
+    return stat.isFile() ? { path: file } : notFile;
+  }
   let path: string;
-  let root: string;
   try {
     path = realpathSync.native(file);
-    const top = runGit(["rev-parse", "--show-toplevel"], { cwd: caseDir });
-    root = realpathSync.native(top.status === 0 ? top.stdout.trim() : join(caseDir, "../../.."));
   } catch {
-    return { problem: `${from} のリンクの先がありません。${fix}` };
+    return { problem: `${from} のリンクの先がありません。${FIXTURE_FIX}` };
   }
-  const rel = relative(root, path);
-  const parts = rel.split(sep);
-  if (parts[0] === ".." || isAbsolute(rel) || parts.some((part) => /^\.git$/i.test(part)))
-    return { problem: `${from} の実体がリポジトリの外（か .git の中）にあります。${fix}` };
-  if (!lstatSync(path).isFile())
+  const top = runGit(["rev-parse", "--show-toplevel"], { cwd: projectDir });
+  if (top.status !== 0)
     return {
-      problem: `${from} はふつうのファイルではありません。ファイルを 1 つずつ書いてください`,
+      problem: `${from} はリンクですが、プロジェクトが git のリポジトリではないので使えません。${FIXTURE_FIX}`,
+    };
+  const root = realpathSync.native(top.stdout.trim());
+  const rel = relative(root, path);
+  if (rel.split(sep)[0] === ".." || isAbsolute(rel))
+    return { problem: `${from} の実体がリポジトリの外にあります。${FIXTURE_FIX}` };
+  if (!lstatSync(path).isFile()) return notFile;
+  const shown = rel.split(sep).join("/");
+  const tracked = runGit(["ls-files", "--error-unmatch", "--", `:(literal)${shown}`], {
+    cwd: root,
+  });
+  if (tracked.status !== 0)
+    return {
+      problem: `${from} の実体を、このリポジトリの git が管理していません。共有するファイルを git add してください`,
+    };
+  let secret: string | null;
+  try {
+    secret = matchSecretPath(secretSettingsOf(root, projectDir), shown);
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    return {
+      problem: `${from} はリンクですが、設定を読めず、秘密らしいファイルかを確かめられません。設定を直してください: ${error.message}`,
+    };
+  }
+  if (secret !== null)
+    return {
+      problem: `${from} の実体が、秘密らしいファイル（${secret}）です。秘密を含まない別の名前のファイルにしてください`,
     };
   return { path };
+}
+
+const FIXTURE_FIX = "ファイルをリポジトリの中に置いてください";
+
+/** 作業ツリーの設定（組織パックも重ねる）の secrets。設定がまだなければ既定値。読めなければ ConfigError */
+function secretSettingsOf(root: string, projectDir: string): SecretSettings {
+  if (lstatSync(join(projectDir, CONFIG_FILE), { throwIfNoEntry: false }) === undefined)
+    return { paths: DEFAULT_SECRET_PATHS, allow: DEFAULT_SECRET_ALLOW };
+  return readResolvedConfigFromFiles({
+    repoDir: root,
+    projectDir: relative(root, realpathSync.native(projectDir)).split(sep).join("/") || ".",
+    allowMissingE2e: true,
+  }).config.secrets;
 }
 
 /** コミットがリポジトリにあるか */

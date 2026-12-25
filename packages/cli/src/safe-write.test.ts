@@ -230,6 +230,30 @@ test("書いている間に途中のディレクトリが別のものに替わ�
   }
 });
 
+test("書いた一時ファイルが、決めた場所にふつうのファイルとしてなければ、置き換えずに止まる", () => {
+  const { root } = place();
+  const file = writeInside(root, "x.txt", "前");
+  const temporary = (): string => {
+    const name = readdirSync(root).find((entry) => entry.endsWith(".tmp"));
+    assert.ok(name);
+    return join(root, name);
+  };
+  const changes = [
+    (): void => rmSync(temporary()),
+    (): void => {
+      const path = temporary();
+      rmSync(path);
+      symlinkSync(base, path, "junction");
+    },
+  ];
+  for (const change of changes) {
+    patched("writeFileSync", change, () => {
+      assert.throws(() => writeInside(root, "x.txt", "後"), UnsafePathError);
+    });
+    assert.equal(readFileSync(file, "utf8"), "前");
+  }
+});
+
 test("ログの置き場所を一時ディレクトリの中に作れば、一時ディレクトリがリンクでも開ける", async () => {
   const { root, outside } = place();
   symlinkSync(outside, join(root, "tmp"), "junction");
