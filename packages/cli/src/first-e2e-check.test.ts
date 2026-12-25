@@ -15,15 +15,24 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { validateConfig } from "./config.ts";
 import { parseFirstE2eDeclaration } from "./first-e2e.ts";
-import { checkFirstE2e, type FirstE2eCheckResult, leftoverProblems } from "./first-e2e-check.ts";
+import {
+  checkFirstE2e,
+  type FirstE2eCheckResult,
+  leftoverProblems,
+  outsideProcesses,
+  unsettledProcesses,
+} from "./first-e2e-check.ts";
+import { isAlive } from "./leftover-processes.ts";
 import { openSandbox } from "./sandbox.ts";
 import { APP, BREAK_ADD, declaration, e2eScript } from "./testing/first-e2e-fixture.ts";
 import { makeOutside } from "./testing/outside-link.ts";
+import { killForTest, processLog } from "./testing/process-log.ts";
 import { git, identity } from "./testing/scaffold-e2e-fixture.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-first-e2e-check-")));
 after(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }));
 
+const log = processLog(import.meta.url);
 let count = 0;
 async function check(options: {
   readonly files?: Readonly<Record<string, string>>;
@@ -144,6 +153,84 @@ process.exit(failed`,
   assert.doesNotMatch(JSON.stringify(result), /abcd1234efgh5678/);
 });
 
+test("自分の置き場所で常駐する、ビルドの道具が残したものは不合格にせず、止めて分けて返す（#454）", async () => {
+  // ビルドの道具の代わり。worktree の外にあり、自分の置き場所を作業ディレクトリにして常駐する
+  const tool = join(root, "build-tool");
+  mkdirSync(tool);
+  const pids = join(tool, "pids");
+  writeFileSync(join(tool, "daemon.cjs"), "setInterval(() => {}, 1000);\n");
+  const { result } = await check({
+    files: {
+      "first-e2e/run.mjs": `import { spawn } from "node:child_process";
+import { appendFileSync } from "node:fs";
+const daemon = spawn(process.execPath, ["daemon.cjs", "--token=abcd1234efgh5678"], { cwd: ${JSON.stringify(tool)}, detached: true, stdio: "ignore" });
+daemon.unref();
+appendFileSync(${JSON.stringify(pids)}, daemon.pid + "\\n");
+${e2eScript(false)}`,
+    },
+  });
+  const started = readFileSync(pids, "utf8").trim().split("\n").map(Number);
+  try {
+    assert.deepEqual(result.problems, []);
+    assert.equal(result.intactPasses, 3);
+    assert.equal(result.breaks[0]?.outcome, "caught");
+    assert.deepEqual(result.unverified, []);
+    const noted = outsideProcesses(result.leftovers.flatMap((run) => run.processes));
+    if (process.platform !== "win32") {
+      // Linux と macOS では、worktree の外で動くものは、これまでどおり探さない
+      assert.deepEqual(noted, []);
+      return;
+    }
+    assert.equal(noted.length, 1, "同じものは 1 つにまとめる");
+    assert.match(noted[0]?.command ?? "", /daemon\.cjs.*--token=\[REDACTED\]/);
+    assert.equal(result.leftovers.length, 4, "どの回に残ったかは記録に残す");
+    assert.deepEqual(started.filter(isAlive), []);
+  } finally {
+    for (const pid of started)
+      killForTest(pid, "後片付け：常駐の道具の代わり", log, { marker: "daemon.cjs" });
+  }
+});
+
+test("相対パスで起動したサーバーが残れば、不合格にする（#454）", async () => {
+  const { result } = await check({
+    files: {
+      "server.cjs": "setInterval(() => {}, 1000);\n",
+      "first-e2e/run.mjs": `import { spawn } from "node:child_process";
+spawn(process.execPath, ["server.cjs"], { detached: true, stdio: "ignore" }).unref();
+${e2eScript(false)}`,
+    },
+  });
+  assert.match(result.problems.join(), /プロセスが 1 個残っていました.*server\.cjs/);
+  assert.deepEqual(result.unverified, []);
+});
+
+test("中と決められないものと、止められなかった外のものは未確認にし、止めた外のものは分けて返す（#454）", () => {
+  const item = (pid: number, place: "inside" | "outside" | "unknown", stopped = true) =>
+    ({ pid, command: `tool-${place}`, foundBy: "job", place, stopped }) as const;
+  const settled = [item(1, "outside"), item(4, "outside"), item(3, "inside")];
+  assert.deepEqual(
+    outsideProcesses(settled).map((p) => p.pid),
+    [1],
+    "同じコマンドは 1 つにまとめる",
+  );
+  assert.deepEqual(unsettledProcesses(settled), []);
+  assert.match(leftoverProblems(settled)[0] ?? "", /1 個残って.*PID 3/);
+  // PR の本文に載るので、コマンドはコードの囲みに入れる
+  const quoted = { ...item(9, "unknown"), command: "tool `a` <b>\n\n# c" };
+  assert.match(unsettledProcesses([quoted])[0] ?? "", /PID 9（`tool 'a' <b> # c`）$/);
+  assert.match(unsettledProcesses([{ ...quoted, command: "" }])[0] ?? "", /名前を読めない/);
+  const unsettled = [item(2, "unknown"), item(5, "unknown", false), item(6, "outside", false)];
+  assert.deepEqual(leftoverProblems(unsettled), []);
+  assert.deepEqual(outsideProcesses(unsettled), []);
+  const [unknown, running, outside] = unsettledProcesses(unsettled);
+  assert.match(
+    unknown ?? "",
+    /決められませんでした（Okloom が止めました）.*PID 2（`tool-unknown`）/,
+  );
+  assert.match(running ?? "", /決められず、止められませんでした.*PID 5/);
+  assert.match(outside ?? "", /worktree の外のプロセスを、止められませんでした.*PID 6/);
+});
+
 test("残ったプロセスの文は、止めたものと止められなかったものを分け、多ければ最初の数件と残りの数にする（#450）", () => {
   const item = (pid: number, stopped: boolean) =>
     ({ pid, command: `node ${pid}.js`, foundBy: "job", stopped }) as const;
@@ -153,6 +240,59 @@ test("残ったプロセスの文は、止めたものと止められなかっ�
     [
       "E2E の後に、プロセスが 8 個残っていました。Okloom が止めたもの 7 個: PID 1（node 1.js）、PID 2（node 2.js）、PID 3（node 3.js）、PID 4（node 4.js）、PID 5（node 5.js）、ほか 2 件。止められなかったもの 1 個: PID 8（node 8.js）",
     ],
+  );
+});
+
+test("テストが落ちてもコマンドが成功で終わる E2E は、壊したときに見つけて不合格にする（#454）", async () => {
+  const { result, launches } = await check({
+    files: { "first-e2e/run.mjs": e2eScript(false).replace("failed === 0 ? 0 : 1", "0") },
+  });
+  assert.match(
+    result.problems.join(),
+    /テスト「adds a memo」が落ちたのに、E2E のコマンド `node first-e2e\/run\.mjs` が成功（終了コード 0）で終わりました/,
+  );
+  assert.deepEqual(
+    result.breaks.map((b) => b.outcome),
+    ["swallowed"],
+  );
+  assert.equal(launches, 1);
+  // 結果を書く前に終わり、成功で返す E2E も同じ
+  const silent = await check({
+    files: {
+      "first-e2e/run.mjs": e2eScript(false).replace("failed++;", "process.exit(0);"),
+    },
+  });
+  assert.match(
+    silent.result.problems.join(),
+    /junit\.xml）が書かれないか読めないのに.*0 以外で終わる/,
+  );
+});
+
+test("改行が CRLF のアプリにも、2 行以上の壊し方を当てる（#454）", async () => {
+  const { result } = await check({
+    files: {
+      ".gitattributes": "* -text\n",
+      "app.mjs": APP.replaceAll("\n", "\r\n"),
+      // 当てた後の改行が混ざっていれば、起動のテストを落とす
+      "first-e2e/run.mjs": e2eScript(false)
+        .replace(
+          'if (memo("version") !== "memo 1")',
+          'if (memo("version") !== "memo 1" || /[^\\r]\\n/.test(readFileSync("app.mjs", "utf8")))',
+        )
+        .replace("mkdtempSync, rmSync", "mkdtempSync, readFileSync, rmSync"),
+    },
+    breakages: [
+      {
+        ...BREAK_ADD,
+        original: `  writeFileSync(file, JSON.stringify([...load(), text]));\n  console.log("added");`,
+        replacement: `  load();\n  console.log("added");`,
+      },
+    ],
+  });
+  assert.deepEqual(result.problems, []);
+  assert.deepEqual(
+    result.breaks.map((b) => [b.outcome, b.line]),
+    [["caught", 11]],
   );
 });
 

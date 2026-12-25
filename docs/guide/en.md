@@ -235,20 +235,34 @@ okloom init --first-e2e --project apps/web --run # choose one when there are two
 
 The worker creates, inside one new directory, an E2E that starts the real app and goes through its main operations. Okloom does not rely on what the worker claims; it checks the following itself.
 
-- With the app as it is, the E2E passes twice in a row, leaves no process behind, and does not change the place where the user's data lives
-- When one place in the app's code is broken, the startup test still passes and the targeted test fails. The app is broken only inside a throwaway worktree, which is deleted afterwards. If the E2E still passes on the broken app, the worker has to fix it
+- With the app as it is, the E2E passes twice in a row, leaves no app or server process behind, and does not change the place where the user's data lives. Processes that compilers and the like keep resident outside the worktree do not fail it (on Windows, Okloom stops them and lists them in the PR)
+- When one place in the app's code is broken, the startup test still passes, the targeted test fails, and the E2E command also ends with a non-zero exit code. The app is broken only inside a throwaway worktree, which is deleted afterwards. If the E2E still passes on the broken app, the worker has to fix it
 - The existing check passes and the existing dependency files (`package.json` and so on) and the existing tests are unchanged. Changes outside the new directory are accepted only when the worker wrote a reason for them. Dependencies of the E2E tool go in a definition file inside the new directory
 
 The PR has a table of what was broken and which test failed, the changes to the app itself with reasons, the added dependencies, and a list of what is 「未確認」 (unverified). It is never merged automatically and always goes to a person with `okloom:needs-review`. In the following cases the PR says so and also gets `okloom:needs-human`.
 
 - Okloom has no data on how to drive the framework (it does not refuse; the worker looks it up on the official pages), or the way to drive it on this OS was not verified while developing Okloom
 - There is an OS this machine cannot run, or the tool cannot write its results as JUnit XML
+- On Windows, Okloom could not tell whether a process left after the E2E belongs to the app, or could not stop it
 - The app's data cannot be moved to a temporary directory. The E2E is then not run even once, so that the user's data is not touched
 - A check already fails on the base commit and was left out
 - Settings for types, lint or tests (`tsconfig.json`, for example) were changed. The top of the PR says so too
 - `modes.sandbox` is `enforce` in the config, but the sandbox does not work here or some command ran outside it
 
 To decide the protections or the sandbox first, commit a `.okloom/config.json` without `e2e`; it then applies to creating the E2E as well (`okloom run` does need `e2e`).
+
+**Apps that take long to build**: a command is stopped after 600 seconds (10 minutes). The E2E also runs in a freshly checked-out place, so a build from scratch has to fit within the limit. The verification gate counts the E2E preparation, the app's build and the E2E together as one command. If that may not be enough, first merge a `.okloom/config.json` with `commandTimeoutSeconds` (in seconds) into the base branch, then add `--run`. The plan (`okloom init --first-e2e`) shows the current value. The build runs many times, so raise `budget.maxMinutes` (3.5) as well. When this file exists, its setup and check are the ones used.
+
+```json
+{
+  "version": 1,
+  "setup": ["preparation command"],
+  "check": { "commands": ["types, lint and test command"] },
+  "issueLabels": ["okloom"],
+  "commandTimeoutSeconds": 3600,
+  "budget": { "maxCostUsd": 5, "maxMinutes": 480 }
+}
+```
 
 After merging, run `okloom init --commands --run` again. An existing `.okloom/config.json` is not rewritten, so add the `setup` and `e2e` values shown in the PR. Not available in trial mode (`--local`).
 

@@ -54,6 +54,8 @@ test("計画は何も書かず、--run で作った E2E を、壊すと落ちる
   const plan = cli.run(user, "init", "--first-e2e");
   assert.equal(plan.status, 0, plan.detail);
   assert.match(plan.stdout, /枠組みごとの動かし方: Electron/);
+  assert.match(plan.stdout, /コマンド 1 回の上限: 600 秒/);
+  assert.match(plan.stdout, /commandTimeoutSeconds/);
   assert.match(plan.stdout, /何も書いていません/);
   assert.equal(git(["status", "--porcelain"], user), "");
   assert.equal(git(["branch", "--list", "okloom/*"], user), "");
