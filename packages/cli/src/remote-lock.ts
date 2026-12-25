@@ -18,7 +18,12 @@ import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:f
 import { dirname, join } from "node:path";
 import { type Clock, systemClock } from "./clock.ts";
 import { mkdirPrivate } from "./private-dir.ts";
-import { runGit, WorktreeChangedError } from "./worktree-guard.ts";
+import {
+  captureConnection,
+  pushWithConnection,
+  runGit,
+  WorktreeChangedError,
+} from "./worktree-guard.ts";
 
 const REMOTE = "origin";
 /** origin の参照の名前空間 */
@@ -114,8 +119,8 @@ const LOCK_AUTHOR: NodeJS.ProcessEnv = {
 };
 
 /**
- * origin の参照を印にする（repoRoot は利用者の clone）。clone の git の設定が変わっていて git を動かせず、印を外せなかった
- * ときは、warn に人が外すコマンドを渡す
+ * origin の参照を印にする（repoRoot は利用者の clone）。放すときに clone の git の設定が変わっていて git を動かせなければ、
+ * 取ったときに控えた接続の設定だけで外す（docs/decisions.md「#446」）。それでも外せなければ、warn に人が外すコマンドを渡す
  */
 export function originLocks(
   repoRoot: string,
@@ -172,6 +177,7 @@ export function originLocks(
         LOCK_AUTHOR,
       );
       const ref = refOf(name);
+      const connection = captureConnection(repoRoot);
       // 参照が消えた直後に読むと「断られたのに無い」になるので、そのときは取り直す。
       // 2 回続けて「無いのに作れない」なら、origin が参照の作成を断っている
       let refused = "";
@@ -189,21 +195,18 @@ export function originLocks(
             kind: "taken",
             release: () => {
               // 自分のコミットを指しているときだけ消す。消せなくても実行は止めない（残った印は人が消す）
+              const target = [`--force-with-lease=${ref}:${commit}`, REMOTE, `:${ref}`];
               try {
-                git([
-                  "push",
-                  "--quiet",
-                  "--no-verify",
-                  `--force-with-lease=${ref}:${commit}`,
-                  REMOTE,
-                  `:${ref}`,
-                ]);
+                git(["push", "--quiet", "--no-verify", ...target]);
               } catch (error) {
                 if (!(error instanceof WorktreeChangedError)) throw error;
-                const target =
+                if (connection !== null && pushWithConnection(connection, target, env, commit)) {
+                  return;
+                }
+                const option =
                   name === MERGE_LOCK_NAME ? "--merge-lock" : `--claim ${name.split("-").at(-1)}`;
                 warn(
-                  `${REMOTE} の ${ref} の印を外せませんでした。git の設定を確かめてから、okloom clean ${target} で外してください`,
+                  `${REMOTE} の ${ref} の印を外せませんでした。git の設定を確かめてから、okloom clean ${option} で外してください`,
                 );
               }
             },

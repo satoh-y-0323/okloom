@@ -143,8 +143,8 @@ git("config", "core.fsmonitor", common.replaceAll("\\\\", "/") + "/tool.sh");`),
     /clone の git の設定が、作業役を起動する前から変わっていました（core\.fsmonitor）/,
   );
   assert.equal(existsSync(mark), false, result.detail);
-  // 設定を直すまでは origin にも触れないので、残った印の外し方を示す
-  assert.match(result.stderr, /印を外せませんでした。.*okloom clean --claim 1 で/, result.detail);
+  // 変わった設定は読まず、取り込んだときに控えた接続で、自分の印だけを外す（#446）
+  assert.equal(git(["for-each-ref", "refs/okloom/"], f.remote), "", result.detail);
 });
 
 test("作業役の後に clone の hook が増えていれば、名前と再開のしかたを示して人に回す", () => {
@@ -205,6 +205,8 @@ if (existsSync("src/other.txt")) {
     assert.ok(pr?.labels?.includes("okloom:needs-review"), detail);
     assert.equal(pr?.state ?? "OPEN", "OPEN", detail);
     assert.doesNotMatch(result.stderr, /^\s+at /m, detail);
+    // 途中で止まっても、自分が取った順番の印と取り込みの印を外し、ほかの clone を待たせない（#446）
+    assert.equal(git(["for-each-ref", "refs/okloom/"], f.remote), "", detail);
   });
 }
 

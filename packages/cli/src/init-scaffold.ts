@@ -26,7 +26,7 @@ import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { Budget } from "./budget.ts";
 import type { Output } from "./cli.ts";
 import { discoverCommands } from "./command-discovery.ts";
-import { assertReadyToPush, commitIdOf } from "./commit-view.ts";
+import { assertReadyToPush, ownCommit } from "./commit-view.ts";
 import { CONFIG_FILE, type OkloomConfig, validateConfig } from "./config.ts";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
 import { commandsCommand } from "./init-commands.ts";
@@ -653,6 +653,10 @@ async function build(input: {
     const evals = installCommonEvals(workDir, skeletonCommit);
     mustGit(["add", "--", ...evals], workDir);
     commitAsOkloom("初期の評価セット（Okloom に同梱した共通の評価セット）", workDir);
+    // push するのは、作った直後に確かめたコミット。この後のコマンドが HEAD を動かしても載せない（#446）
+    const inRepo = (paths: readonly string[]): string[] =>
+      paths.map((path) => posix.join(projectDir, path));
+    let head = ownCommit(worktree, skeletonCommit, inRepo(evals));
     // 2. コマンドを動かして報告と設定を作る（okloom init --commands --run と同じ処理）
     // 作業役が書いたコマンドの宣言（パックのない言語）を、消す前に読んでおく。未確認の項目と PR の本文に出典を残す
     const discovered =
@@ -692,6 +696,8 @@ async function build(input: {
     if (present.length > 0 || removeDeclared) {
       if (present.length > 0) mustGit(["add", "--", ...present], workDir);
       commitAsOkloom("Okloom の設定と準備の報告（okloom init --commands --run）", workDir);
+      const written = removeDeclared ? [...present, SCAFFOLD_COMMANDS_FILE] : present;
+      head = ownCommit(worktree, head, inRepo(written));
     }
     // 3. 準備完了の判定（okloom ready と同じ）
     const judged = judgeReadiness(workDir);
@@ -720,7 +726,6 @@ async function build(input: {
     const dependencies =
       knowledge === null ? null : lockedDependencies(workDir, knowledge.scaffold.lockReader);
     // 5. push して PR
-    const head = commitIdOf(worktree, "HEAD");
     assertReadyToPush(worktree, base.commit, head);
     const pushed = git(["push", "--quiet", REMOTE, `${head}:refs/heads/${branch}`], worktree);
     if (!pushed.ok) {

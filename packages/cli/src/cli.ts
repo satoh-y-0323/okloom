@@ -34,6 +34,7 @@ import {
   registryFor,
   type VersionCheckOptions,
 } from "./version-check.ts";
+import { WorktreeChangedError } from "./worktree-guard.ts";
 
 export type Output = {
   readonly stdout: (text: string) => void;
@@ -239,7 +240,8 @@ export async function main(
     return await run(args, nodeVersion, output);
   } catch (error) {
     // 書く場所を直せば動くので、失敗した位置ではなく理由を示す（docs/decisions.md「#439」）
-    if (!(error instanceof UnsafePathError)) throw error;
+    // git の設定の変化で止めたときも、理由と直し方だけを示す（同「#446」）
+    if (!(error instanceof UnsafePathError || error instanceof WorktreeChangedError)) throw error;
     output.stderr(`okloom: ${error.message}\n`);
     return 1;
   }

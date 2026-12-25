@@ -63,6 +63,7 @@ import {
   UNWRITABLE,
   withNetCounts,
 } from "./sandbox-signs.ts";
+import { scratchRoot } from "./scratch-dir.ts";
 import type {
   CacheShare,
   PackCachedEnv,
@@ -1233,6 +1234,8 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     join(common, "hooks"),
     join(common, "config"),
     ...GIT_OBJECTS_PROTECTED.map((name) => join(common, name)),
+    // ランナーの git の一時ファイル（#446）。clone が一時ディレクトリの中にあっても書かせない
+    scratchRoot(common),
     ...packageDirs(),
     // 許した一時ディレクトリの中に worktree があっても、キャッシュの元は書かせない
     caches.base,

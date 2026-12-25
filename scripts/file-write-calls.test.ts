@@ -84,6 +84,7 @@ const LISTED: Listed = {
     { writeFileSync: 1, renameSync: 1 },
     "使う人の設定の場所の、1 日だけ覚える確かめの結果。自分で一時ファイルから置き換える。サンドボックスの中から書けない",
   ],
+  "packages/cli/src/worktree-guard.ts": [{ writeFileSync: 3 }, SCRATCH],
   "plugin/lib/hook-common.ts": [
     { appendFileSync: 1 },
     "hook の記録の追記。作業役と同じサンドボックスの中で動くので、作業役の書ける所より外には書けない。packages/cli のコードも使えない",

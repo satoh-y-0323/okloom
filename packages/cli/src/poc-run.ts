@@ -706,7 +706,8 @@ async function buildPrototype(
     let pushed: string | null = null;
     let head: string | null = null;
     try {
-      head = headOf();
+      // 判定した（最後の回の）コミット。検証のコマンドが動かした HEAD ではない（#446）
+      head = log.record.attempts.at(-1)?.headCommit ?? headOf();
       pushed = pushIfCommitted(head);
     } catch (error) {
       output.stderr(`作れなかった試作を push できませんでした: ${messageOf(error)}\n`);

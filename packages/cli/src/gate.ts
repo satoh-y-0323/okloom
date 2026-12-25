@@ -50,7 +50,14 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 import type { BaselineFormatting } from "./baseline-format.ts";
 import { type Bounds, boundChild, boundNote } from "./bounded-child.ts";
 import { withheldTokensNote, withoutCloudCredentials } from "./cloud-env.ts";
-import { commitIdsOf, judgedNameStatus, judgedNumstat, verifyCommits } from "./commit-view.ts";
+import {
+  assertHeadAt,
+  commitIdsOf,
+  judgedNameStatus,
+  judgedNumstat,
+  returnToJudged,
+  verifyCommits,
+} from "./commit-view.ts";
 import {
   type BaselineChange,
   baselineReportChanges,
@@ -151,6 +158,16 @@ export type GateOptions = {
   readonly worktreeDir: string;
   /** 作業を始めたときに確定した、ベースのコミット ID。設定はここから読む */
   readonly baseRef: string;
+  /**
+   * 判定するコミットの ID。worktree の HEAD がこのコミットでなければ WorktreeChangedError。省略時は、始めの HEAD のコミットに
+   * 決める。段が終わるごとに、worktree がこのコミットのままかを確かめる（docs/decisions.md「#446」）
+   */
+  readonly headCommit?: string;
+  /**
+   * 実行の間に進んだベースを取り込んだ後の判定か。setup が clone の git の設定と hook を書く道具のため、ベースのコミットだけの
+   * 一時的な worktree で先に setup を動かし、設定を控え直す（同「#446」）
+   */
+  readonly baseMoved?: boolean;
   /** リポジトリのルートから見たプロジェクトのディレクトリ（`/` 区切り）。ルートなら `.` */
   readonly projectDir: string;
   /**
@@ -929,11 +946,17 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir);
   if (!status.ok) return fail("worktree", "git_error", status.error);
   // 判定するコミットの中身を ID と照らし、作業ツリーのすべてのファイルを、index の控えに頼らずにコミットと比べる（#438）
-  const judgedCommits = commitIdsOf(worktreeDir, [options.baseRef, "HEAD"]) as [string, string];
+  // 名前（HEAD）はコマンドが動かせるので、ここで決めた ID だけを使う（#446）
+  const judgedCommits = commitIdsOf(worktreeDir, [
+    options.baseRef,
+    options.headCommit ?? "HEAD",
+  ]) as [string, string];
+  const headCommit = judgedCommits[1];
+  if (options.headCommit !== undefined) assertHeadAt(worktreeDir, headCommit);
   verifyCommits(worktreeDir, ...judgedCommits);
   let compared: string[];
   try {
-    compared = worktreeContentStatus(worktreeDir, "HEAD");
+    compared = worktreeContentStatus(worktreeDir, headCommit);
   } catch (error) {
     if (error instanceof WorktreeChangedError) throw error;
     return fail("worktree", "git_error", error instanceof Error ? error.message : String(error));
@@ -970,7 +993,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     return fail("worktree", "uncommitted_changes", linked.reason, { paths: linked.paths });
   }
 
-  // 3. 保護されたパス（ベースのコミットと HEAD を比べる）。大文字小文字の違いも同じパスとみなすので、
+  // 3. 保護されたパス（ベースと判定するコミットを比べる）。大文字小文字の違いも同じパスとみなすので、
   //    pathspec で絞らずに全体の差分を見る。リポジトリのルートの既定の保護パス（CI の定義など）も見る。
   const changes = nameStatusList(judgedNameStatus(worktreeDir, ...judgedCommits));
   const projectPrefix = configPathInRepo(options.projectDir).slice(0, -CONFIG_FILE.length);
@@ -978,11 +1001,11 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   const recordedBlob =
     recorded === null
       ? null
-      : git(["rev-parse", "--verify", "--quiet", `HEAD:${recorded.path}`], worktreeDir);
+      : git(["rev-parse", "--verify", "--quiet", `${headCommit}:${recorded.path}`], worktreeDir);
   const recordedUnchanged =
     recorded !== null && recordedBlob?.ok === true && recordedBlob.stdout.trim() === recorded.blob;
   const blobAtHead = (path: string): string | null => {
-    const blob = git(["rev-parse", "--verify", "--quiet", `HEAD:${path}`], worktreeDir);
+    const blob = git(["rev-parse", "--verify", "--quiet", `${headCommit}:${path}`], worktreeDir);
     return blob.ok ? blob.stdout.trim() : null;
   };
   const judged = options.judgedE2eTests ?? [];
@@ -1054,7 +1077,11 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   ): Promise<GateFailure | null> => {
     const run = () => runInOrder(stage, list, timeoutMs, logSuffix, at);
     if (stage !== "setup" || list.length === 0) return run();
-    return withSetupTurn(at?.cwd ?? projectAbs, at?.base === true ? "base" : "candidate", run);
+    const cwd = at?.cwd ?? projectAbs;
+    // ベースの setup の間、この実行の作業役と、作業役のコミットのコマンドは終わっている
+    return at?.base === true
+      ? withSetupTurn(cwd, "base", run, worktreeDir)
+      : withSetupTurn(cwd, "candidate", run);
   };
   const runInOrder = async (
     stage: CommandStage,
@@ -1261,6 +1288,30 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     const none = { command: null, outputTail: null, logFile: null };
     return { stage: "e2e", kind: "evidence_missing", ...problem, ...none };
   };
+  if (options.baseMoved === true && config.setup.length > 0 && modeOf("setup") !== "off") {
+    const made = addBaseWorktree(worktreeDir, options.baseRef);
+    if (!made.ok) return fail("setup", "git_error", made.error);
+    const scope = outer?.scope("group") ?? null;
+    try {
+      // 落ちても止めない。取り込んだ後のコミットの setup が、この後で判定する
+      await runCommands(
+        "setup",
+        config.setup,
+        options.timeoutMs?.setup ?? config.commandTimeoutSeconds * 1000,
+        "",
+        {
+          cwd: resolve(made.baseDir, options.projectDir),
+          sink: [],
+          logPrefix: "base-",
+          sandbox: scope,
+          base: true,
+        },
+      );
+    } finally {
+      scope?.release();
+      removeTempWorktree(worktreeDir, made.baseDir, made.scratch);
+    }
+  }
   for (const [stage, list] of stages) {
     const mode = modeOf(stage);
     // OS ごとの E2E しかなく、この機械で動かせる OS がないときは、E2E を動かさない（未確認として人に回す）
@@ -1287,6 +1338,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       ) {
         // 同じコミットで E2E だけを 1 回やり直す。落ちた回の出力はログと e2eRetry に残す（decisions.md「M4 #149」）
         const firstCommands = commands.splice(firstIndex);
+        returnToJudged(worktreeDir, headCommit);
         const retried = evidenceUnclear() ?? (await runCommands(stage, list, timeoutMs, "-retry"));
         e2eRetry = { firstFailure: failure, firstCommands, passed: retried === null };
         failure = retried;
@@ -1301,9 +1353,11 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     if (failure !== null) {
       if (mode !== "observe") return finish(failure);
       observed.push(failure);
-      continue;
+    } else {
+      passedStages.push(stage);
     }
-    passedStages.push(stage);
+    // 次の段も、判定するコミットの中身で動かす（#446）
+    returnToJudged(worktreeDir, headCommit);
   }
 
   // 7. 証拠（e2e のモードに従う）
@@ -1371,8 +1425,6 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       },
     );
   }
-  const head = git(["rev-parse", "HEAD"], worktreeDir);
-  if (!head.ok) return reproduceFail("git_error", head.error);
   const made = addBaseWorktree(worktreeDir, options.baseRef);
   if (!made.ok) return reproduceFail("git_error", made.error);
   const { baseDir, scratch } = made;
@@ -1405,7 +1457,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     }
     // 再現テストだけを、作業役のコミットの中身でベースに載せる（足したものは足す）
     verifyCommits(worktreeDir, ...judgedCommits);
-    const overlay = git(["checkout", head.stdout.trim(), "--", ...testPaths.map(literal)], baseDir);
+    const overlay = git(["checkout", headCommit, "--", ...testPaths.map(literal)], baseDir);
     if (!overlay.ok) return reproduceFail("git_error", overlay.error);
     for (const [stage, list] of stages) {
       if (modeOf(stage) === "off") continue;

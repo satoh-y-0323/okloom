@@ -32,7 +32,7 @@ import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DEFAULT_EVALUATOR_TIMEOUT_MS } from "./budget.ts";
 import { type ClaudeFailureKind, runClaude } from "./claude.ts";
-import { judgedPatch } from "./commit-view.ts";
+import { judgedPatch, returnToJudged } from "./commit-view.ts";
 import type { Effort } from "./config.ts";
 import {
   describeE2eTestChange,
@@ -370,6 +370,8 @@ export type EvaluationResult = {
 };
 
 export type EvaluateOptions = {
+  /** 判定するコミットの ID（検証ゲートに渡したもの）。worktree の HEAD が動いていれば WorktreeChangedError（docs/decisions.md「#446」） */
+  readonly headCommit: string;
   /** 評価役の起動を包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。包まないなら null（渡し忘れを型で見つけるため省略できない。#383） */
   readonly sandbox: CommandWrapper | null;
   readonly issue: { readonly number: number; readonly title: string; readonly url: string };
@@ -1071,7 +1073,7 @@ function listTree(root: string, dir = root, out = new Map<string, string>()): Ma
   return out;
 }
 
-function snapshot(worktreeDir: string, gateOutDir: string): Snapshot {
+function snapshot(worktreeDir: string, gateOutDir: string, headCommit: string): Snapshot {
   return {
     head: git(["rev-parse", "HEAD"], worktreeDir).trim(),
     status: [
@@ -1079,7 +1081,7 @@ function snapshot(worktreeDir: string, gateOutDir: string): Snapshot {
         ...git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir)
           .split("\0")
           .filter((line) => line !== ""),
-        ...worktreeContentStatus(worktreeDir, "HEAD"),
+        ...worktreeContentStatus(worktreeDir, headCommit),
       ]),
     ],
     gateFiles: listTree(gateOutDir),
@@ -1154,8 +1156,9 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
         .map((run) => run.command),
     ),
   ];
-  const before = snapshot(worktreeDir, gateOutDir);
-  const headCommit = before.head;
+  const { headCommit } = options;
+  returnToJudged(worktreeDir, headCommit);
+  const before = snapshot(worktreeDir, gateOutDir, headCommit);
   const judged = judgedPatch(worktreeDir, options.baseRef, headCommit);
   const fullDiff = judged.patch;
   const diff =
@@ -1221,7 +1224,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
   let after: Snapshot | undefined;
   let snapshotError: string | undefined;
   try {
-    after = snapshot(worktreeDir, gateOutDir);
+    after = snapshot(worktreeDir, gateOutDir, headCommit);
   } catch (error) {
     snapshotError = error instanceof Error ? error.message : String(error);
   }

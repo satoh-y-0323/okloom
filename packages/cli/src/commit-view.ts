@@ -4,15 +4,17 @@
  * - verifyCommits：ベースと判定するコミットの、ディレクトリと変わったファイルの中身を、ハッシュを ID と照らして確かめる
  * - judgedNumstat・judgedPatch：差分を、ベースのコミットの .gitattributes で出す。属性の指定がないのに git がバイナリと
  *   見た変更でも、中身のほとんどが文字なら、文字の差分として扱う
+ * - returnToJudged：コマンドを動かした後の worktree を、判定するコミットの中身に戻す（docs/decisions.md「#446」）
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { deflateSync } from "node:zlib";
+import { withoutCloudCredentials } from "./cloud-env.ts";
 import {
   type GitObject,
   GitObjectError,
   isTreeEntry,
+  LONG_PATHS,
   parseTree,
   readObjects,
   spawnGit,
@@ -23,8 +25,12 @@ import {
   assertRefsExpected,
   assertWorktreeUnchanged,
   mustRunGit,
+  openScratchFor,
   shallowCommits,
+  WorktreeChangedError,
+  worktreeContentStatus,
 } from "./worktree-guard.ts";
+import { dropLinks } from "./worktree-links.ts";
 
 /** 1 回にまとめて読むファイルの数 */
 const BLOBS_AT_ONCE = 500;
@@ -230,6 +236,63 @@ export function assertReadyToPush(worktree: string, base: string, commit: string
   assertRefsExpected(worktree, commit);
 }
 
+/** コミットと中身の違う、管理しているファイル。管理外のファイル（ビルドの出力など）は数えない */
+const trackedChanges = (worktree: string, commit: string): string[] =>
+  worktreeContentStatus(worktree, commit).filter((line) => !line.startsWith("?? "));
+
+/** worktree の HEAD が判定するコミットのままかを確かめる。動いていれば WorktreeChangedError */
+export function assertHeadAt(worktree: string, commit: string): void {
+  const head = commitIdOf(worktree, "HEAD");
+  if (head !== commit) {
+    throw new WorktreeChangedError(
+      `検証の間に、worktree の HEAD が判定するコミット（${commit.slice(0, 12)}）から別のコミット（${head.slice(0, 12)}）に動いていました。検証のコマンドとテストの中で、コミットやブランチの切り替えをしていないかを確かめてください`,
+    );
+  }
+}
+
+/**
+ * 検証のコマンドを動かした後に呼ぶ。次の段も評価役も push も同じ中身を見るよう、管理しているファイルが書き換わっていれば
+ * （整形するコマンドなど）判定するコミットの中身に戻し、戻したパスを返す。管理外のファイルは残す。HEAD がほかのコミットに
+ * 動いているか、戻せなければ WorktreeChangedError（呼ぶ側は人に回す）
+ */
+export function returnToJudged(worktree: string, commit: string): string[] {
+  assertHeadAt(worktree, commit);
+  const changed = trackedChanges(worktree, commit);
+  if (changed.length === 0) return [];
+  dropLinks(worktree);
+  mustRunGit(["reset", "--quiet", "--hard", commit], { cwd: worktree });
+  const left = trackedChanges(worktree, commit);
+  if (left.length > 0) {
+    throw new WorktreeChangedError(
+      `検証のコマンドが書き換えたファイルを、判定するコミットの中身に戻せませんでした（${left
+        .slice(0, 5)
+        .map((line) => line.slice(3))
+        .join("、")}）`,
+    );
+  }
+  return changed.map((line) => line.slice(3));
+}
+
+/**
+ * 合格した後に Okloom が worktree で作ったコミットの ID を返す。parent の上に、paths（リポジトリのルートから。ディレクトリなら
+ * その下のすべて）だけを変えた 1 つのコミットであることを確かめる。違えば WorktreeChangedError。作った直後に呼び、後で push する
+ * のはこの ID にする（docs/decisions.md「#446」）
+ */
+export function ownCommit(worktree: string, parent: string, paths: readonly string[]): string {
+  const commit = commitIdOf(worktree, "HEAD");
+  const parents = mustRunGit(["rev-list", "--parents", "--max-count=1", commit], { cwd: worktree });
+  const changed = nulList(judgedNameStatus(worktree, parent, commit)).filter((_, i) => i % 2 === 1);
+  const others = changed.filter(
+    (path) => !paths.some((own) => path === own || path.startsWith(`${own}/`)),
+  );
+  if (parents.trim() !== `${commit} ${parent}` || others.length > 0) {
+    throw new WorktreeChangedError(
+      `合格したコミット（${parent.slice(0, 12)}）の上に、Okloom の書いたファイルだけのコミットを作れませんでした${others.length === 0 ? "" : `（ほかの変更: ${others.slice(0, 5).join("、")}）`}`,
+    );
+  }
+  return commit;
+}
+
 /** NUL を除いた中身のほとんどが、文字として読めるか */
 export function looksLikeText(data: Buffer): boolean {
   const text = data.toString("utf8").replaceAll("\0", "");
@@ -264,6 +327,14 @@ export type JudgedRepo = {
   readonly close: () => void;
 };
 
+/** 差分を出す git に渡す環境。要るものはすべて写してあるので、認証情報を渡さず、ほかから取りに行かせない */
+const closedEnv = (): NodeJS.ProcessEnv => ({
+  ...withoutCloudCredentials(process.env, { readTokens: false }),
+  GIT_NO_LAZY_FETCH: "1",
+  // 許す接続の方法の一覧。ない名前だけを書いて、どれも許さない
+  GIT_ALLOW_PROTOCOL: "none",
+});
+
 /**
  * 2 つのコミットの違うところの、ハッシュを確かめたもの（verifyCommits）だけを写した一時的なリポジトリを作る。利用者の clone の
  * オブジェクトと設定が、確かめた後に変わっても、ここで出す差分は変わらない。作業ツリーには、ベースのコミットの
@@ -271,8 +342,7 @@ export type JudgedRepo = {
  */
 export function openJudgedRepo(worktree: string, base: string, head: string): JudgedRepo {
   const { changed, trees, baseTree } = verifyCommits(worktree, base, head);
-  const dir = mkdtempSync(join(tmpdir(), "okloom-diff-"));
-  const close = (): void => rmSync(dir, { recursive: true, force: true });
+  const { dir, close } = openScratchFor(worktree);
   try {
     const place = join(dir, "git");
     const tree = join(dir, "tree");
@@ -294,6 +364,7 @@ export function openJudgedRepo(worktree: string, base: string, head: string): Ju
     };
     for (const object of changed.values()) write(object);
     const attributes = join(dir, "attributes");
+    const env = closedEnv();
     const git: DiffGit = (args, { input, asText = [] } = {}) => {
       writeFileSync(attributes, asText.map((path) => `${attributePattern(path)} diff\n`).join(""));
       const result = spawnGit(
@@ -302,6 +373,7 @@ export function openJudgedRepo(worktree: string, base: string, head: string): Ju
           place,
           "--work-tree",
           tree,
+          ...LONG_PATHS,
           "-c",
           "core.quotepath=false",
           // 利用者全体の属性にも左右されない
@@ -311,6 +383,7 @@ export function openJudgedRepo(worktree: string, base: string, head: string): Ju
         ],
         {
           cwd: tree,
+          env,
           indexFile: join(dir, "index"),
           ...(input === undefined ? {} : { input, stdio: "pipe" as const }),
         },

@@ -61,7 +61,7 @@ import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
 import { readTokensNotice, readTokensOf, withheldTokensNote } from "./cloud-env.ts";
 import { CommitFilesError, commitFilesOn } from "./commit-files.ts";
-import { assertReadyToPush, commitMessages, judgedNumstat } from "./commit-view.ts";
+import { assertReadyToPush, commitMessages, judgedNumstat, returnToJudged } from "./commit-view.ts";
 import {
   type BaselineChange,
   CONFIG_FILE,
@@ -1704,17 +1704,23 @@ export type Finish = (
   extra?: Partial<RunRecord>,
 ) => void;
 
+/** ベースから head までのコミットの ID。古い順 */
+function commitsBetween(worktree: string, base: string, head: string): string[] {
+  const list = git(["rev-list", "--reverse", `${base}..${head}`], worktree);
+  return list === "" ? [] : list.split("\n");
+}
+
 /**
  * 結末を run.json に書く関数を作る。commits は判定した（最後の回の）コミットまでで、自動マージで worktree の
  * HEAD が動いても変わらない
  */
 export function finishOf(log: RunLog, baseCommit: string, worktree: string): Finish {
   return (status, reason, extra = {}) => {
-    let commits: string[] = [];
+    // git を動かせずに止まったときは、判定するコミットを決めたときに控えた一覧を残す（docs/decisions.md「#446」）
+    let { commits } = log.record;
     try {
       const head = log.record.attempts.at(-1)?.headCommit ?? "HEAD";
-      const list = git(["rev-list", "--reverse", `${baseCommit}..${head}`], worktree);
-      commits = list === "" ? [] : list.split("\n");
+      commits = commitsBetween(worktree, baseCommit, head);
     } catch {
       // worktree が読めなくても、結末は残す
     }
@@ -2429,7 +2435,18 @@ async function runAttempts(
     });
     reportSweep(output, attempt, "作業役", result.record.leftoverProcesses);
     budget.add(result.output?.costUsd ?? null);
+    // この回に判定するコミット。ここで 1 回だけ決め、検証ゲート・評価役・push まで同じ ID を使う（decisions.md「#446」）
     const headCommit = git(["rev-parse", "HEAD"], worktree);
+    log.update({ commits: commitsBetween(worktree, baseCommit, headCommit) });
+    /** 検証のコマンドを動かした後に、worktree を判定するコミットの中身に戻す */
+    const settle = (): void => {
+      const restored = returnToJudged(worktree, headCommit);
+      if (restored.length > 0) {
+        output.stdout(
+          `${attempt} 回目：検証のコマンドが書き換えたファイルを、判定するコミットの中身に戻しました（${restored.slice(0, 5).join("、")}${restored.length > 5 ? ` ほか ${restored.length - 5} 件` : ""}）\n`,
+        );
+      }
+    };
     const workerOutput = parseWorkerOutput(
       result.output?.structuredOutput,
       result.output?.result ?? "",
@@ -2542,7 +2559,7 @@ async function runAttempts(
 
     // 作業役がベースからコミットを 1 件も作らなかったら、ゲートと評価役を起動せずに人に回す。やり直させても
     // 同じ判断になりやすく、片付いているかを決めるのは人（decisions.md「M4 #86」）
-    if (git(["rev-list", "--count", `${baseCommit}..HEAD`], worktree) === "0") {
+    if (log.record.commits.length === 0) {
       addAttempt({
         attempt,
         ...timing(),
@@ -2578,13 +2595,30 @@ async function runAttempts(
           feedback,
         });
     };
-    /** claude を起動しなかったら、作業役の費用が残るよう、試行を記録してから投げ直す */
-    const notLaunched =
-      (gate: AttemptRecord["gate"]) =>
+    /** claude を起動しないか、検証を続けられずに止まったら、作業役の費用が残るよう、試行を記録してから投げ直す */
+    const notFinished =
+      (gate: AttemptRecord["gate"], evaluator: AttemptRecord["evaluator"] = null) =>
       (error: unknown): never => {
-        if (error instanceof ClaudePlaceError) blocked(gate, null, error.message)();
+        if (
+          error instanceof ClaudePlaceError ||
+          error instanceof WorktreeChangedError ||
+          error instanceof GitObjectError
+        ) {
+          blocked(gate, evaluator, error.message)();
+        }
         throw error;
       };
+    /** settle を動かし、止まるなら試行を記録する */
+    const settleAfter = (
+      gate: AttemptRecord["gate"],
+      evaluator: AttemptRecord["evaluator"] = null,
+    ): void => {
+      try {
+        settle();
+      } catch (error) {
+        notFinished(gate, evaluator)(error);
+      }
+    };
     const stopBeforeGate = stopIfSignaled(
       "gate",
       blocked(null, null, "緊急停止の合図があったので、検証ゲートを動かしませんでした。"),
@@ -2596,7 +2630,7 @@ async function runAttempts(
     if (beforeGate !== undefined) return beforeGate;
 
     // 利用者の clone の参照が、作業役の後に想定と違えば人に回す（docs/decisions.md「#438」）
-    assertRefsExpected(worktree);
+    assertRefsExpected(worktree, headCommit);
 
     // コミットのメッセージはそのまま push されるので、置いてはいけないものがあれば作業役に直させる（decisions.md「#440」）
     const { messages, resetTo } = unsafeCommitMessagesAt({
@@ -2636,6 +2670,7 @@ async function runAttempts(
     const gate = await runGate({
       worktreeDir: worktree,
       baseRef: baseCommit,
+      headCommit,
       projectDir,
       outDir: join(runDir, gateDir),
       env,
@@ -2647,7 +2682,7 @@ async function runAttempts(
       sandboxProbe,
       // PoC の試作・新規アプリの骨組み・最初の E2E は、ランナーが組んだ設定で動かす（decisions.md「#344」「#346」「#432」）
       ...(poc === null && scaffold === null && firstE2e === null ? {} : { config }),
-    });
+    }).catch(notFinished(null));
     const gateSummary = summarizeGate(gateDir, gate);
     if (sandboxProbe.record !== null && log.record.sandboxProbe === undefined) {
       log.update({ sandboxProbe: sandboxProbe.record });
@@ -2707,6 +2742,7 @@ async function runAttempts(
           sandbox,
         });
         saveSandbox();
+        settleAfter(gateSummary);
         qualitySummary = testQualityAttemptSummary(qualityDir, quality);
         output.stdout(
           `${attempt} 回目：テストの品質（${qualityMode}）：${summarizeTestQuality(quality)}\n`,
@@ -2790,8 +2826,9 @@ async function runAttempts(
                 : { ok: false, reason: run.reason };
             },
           })
-          .catch(notLaunched(gateSummary));
+          .catch(notFinished(gateSummary));
         saveSandbox();
+        settleAfter(gateSummary);
         output.stdout(`${attempt} 回目：${checked.summary}\n`);
         const { feedback } = checked;
         if (feedback !== null) {
@@ -2872,6 +2909,7 @@ async function runAttempts(
               }),
           worktreeDir: worktree,
           baseRef: baseCommit,
+          headCommit,
           projectDir,
           gate,
           ...(quality === null ? {} : { testQuality: formatTestQualitySection(quality) }),
@@ -2891,7 +2929,7 @@ async function runAttempts(
             config.commandTimeoutSeconds,
           ),
           ...(pluginDirs === undefined ? {} : { pluginDirs }),
-        }).catch(notLaunched(gateSummary));
+        }).catch(notFinished(gateSummary));
         saveSandbox();
         reportSweep(output, attempt, "評価役", evaluation.leftoverProcesses);
         budget.add(evaluation.costUsd);
@@ -2936,6 +2974,7 @@ async function runAttempts(
       }
       const observed = [...observationsOf(gate, evaluation, evaluatorMode), ...qualityObserved];
       if (evaluation === null || evaluation.passed || evaluatorMode === "observe") {
+        settleAfter(gateSummary, evaluatorSummary);
         // ④ 性能の改善の Issue なら、新旧の性能を比べる（decisions.md「#306」）
         let perfSummary: PerfAttemptSummary | null = null;
         if (perfSettings !== null) {
@@ -2985,6 +3024,7 @@ async function runAttempts(
             scopes.new.release();
           });
           saveSandbox();
+          settleAfter(gateSummary, evaluatorSummary);
           if (!measured.ok) {
             const { failure } = measured;
             const reason = `${failure.side === "old" ? "ベース" : "候補"}のコミットの性能のテスト（${failure.command}）が止まりました: ${failure.reason}`;
@@ -3115,6 +3155,7 @@ async function runAttempts(
           });
           const { record: stagingRecord } = staged;
           log.update({ staging: stagingRecord });
+          settleAfter(gateSummary, evaluatorSummary);
           stagingSummary = {
             dir: stagingDir,
             outcome: stagingRecord.outcome,
@@ -3499,6 +3540,7 @@ async function recordIntendedChanges(
   const gate = await runGate({
     worktreeDir: worktree,
     baseRef: options.baseCommit,
+    headCommit: commit,
     projectDir,
     outDir: options.outDir,
     env: options.env,

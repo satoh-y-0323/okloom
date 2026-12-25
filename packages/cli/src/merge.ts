@@ -540,6 +540,22 @@ function sandboxSettingsChanged(options: AutoMergeOptions, base: string): boolea
   }
 }
 
+/** 順番の印を取れない失敗。待っている間に clone の git の設定が変わったときも、PR を人に回す（docs/decisions.md「#446」） */
+const isLockFailure = (error: unknown): error is Error =>
+  error instanceof LockError ||
+  error instanceof WorktreeChangedError ||
+  error instanceof GitObjectError;
+
+/** 持ち主の表示。読めなければ、読めないことを示す */
+function shownHolder(locks: LockStore): string {
+  try {
+    return formatOwner(locks.holder(MERGE_LOCK_NAME) ?? null);
+  } catch (error) {
+    if (!isLockFailure(error)) throw error;
+    return formatOwner(null);
+  }
+}
+
 /** 自動マージを行い、結末を返す。人に回す・Issue を作るところまでここで行う */
 export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord> {
   const { forge, output, pullRequest, timing } = options;
@@ -605,7 +621,7 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
             ),
         );
       } catch (error) {
-        if (!(error instanceof LockError)) throw error;
+        if (!isLockFailure(error)) throw error;
         return handOff(
           "自動マージの順番の印を取れませんでした",
           clipError(error.message),
@@ -615,7 +631,7 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
       if (shared === null) {
         return handOff(
           "ほかの実行のマージが時間の上限までに終わりませんでした",
-          `順番の印：\`${locks.where(MERGE_LOCK_NAME)}\`（${formatOwner(locks.holder(MERGE_LOCK_NAME) ?? null)}）。残っている実行が止まっていれば、\`okloom clean --merge-lock\` で印を消してください。`,
+          `順番の印：\`${locks.where(MERGE_LOCK_NAME)}\`（${shownHolder(locks)}）。残っている実行が止まっていれば、\`okloom clean --merge-lock\` で印を消してください。`,
           Date.now() - startedAt.getTime(),
         );
       }
@@ -752,6 +768,8 @@ async function mergeRounds(
         const gate = await runGate({
           worktreeDir: worktree,
           baseRef: base,
+          headCommit: commit,
+          baseMoved: true,
           projectDir,
           outDir: join(options.runDir, gateDir),
           env: options.env,
@@ -976,6 +994,8 @@ async function checkAfterMerge(
     gate = await runGate({
       worktreeDir: worktree,
       baseRef: commit,
+      headCommit: commit,
+      baseMoved: true,
       projectDir: options.projectDir,
       outDir: join(options.runDir, AFTER_MERGE_GATE_DIR),
       env: options.env,

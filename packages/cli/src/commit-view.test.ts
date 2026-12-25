@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -13,9 +13,12 @@ import {
   judgedPatch,
   looksLikeText,
   openJudgedRepo,
+  ownCommit,
+  returnToJudged,
   verifyCommits,
 } from "./commit-view.ts";
 import { GitObjectError } from "./git.ts";
+import { WorktreeChangedError } from "./worktree-guard.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "okloom-view-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -159,6 +162,55 @@ test("差分を出す間に clone のオブジェクトが変わっても、確�
   } finally {
     repo.close();
   }
+});
+
+test("差分を出す git は共通ディレクトリの下の一時的な場所で動かし、認証情報を渡さず、通信させない", () => {
+  const at = setup({ "a.txt": "1\n" }, { "a.txt": "2\n" });
+  const before = process.env.AWS_SECRET_ACCESS_KEY;
+  process.env.AWS_SECRET_ACCESS_KEY = "okloom-test-value";
+  const repo = openJudgedRepo(at.repo, at.base, at.head);
+  try {
+    assert.equal(readdirSync(join(at.repo, ".git", "okloom", "tmp")).length, 1);
+    const env = repo.git(["-c", "alias.show-env=!env", "show-env"]);
+    assert.doesNotMatch(env, /okloom-test-value/);
+    assert.match(env, /^GIT_NO_LAZY_FETCH=1$/m);
+    assert.throws(() => repo.git(["ls-remote", at.repo]), /not allowed/);
+  } finally {
+    repo.close();
+    if (before === undefined) delete process.env.AWS_SECRET_ACCESS_KEY;
+    else process.env.AWS_SECRET_ACCESS_KEY = before;
+  }
+  assert.deepEqual(readdirSync(join(at.repo, ".git", "okloom", "tmp")), []);
+});
+
+test("判定するコミットの中身に戻す：管理しているファイルだけを戻し、HEAD が動いていれば止まる", () => {
+  const { repo, head } = setup({ "a.txt": "1\n" }, { "a.txt": "2\n", "b.txt": "b\n" });
+  assert.deepEqual(returnToJudged(repo, head), []);
+  writeFileSync(join(repo, "a.txt"), "formatted\n");
+  rmSync(join(repo, "b.txt"));
+  writeFileSync(join(repo, "out.log"), "log\n");
+  assert.deepEqual(returnToJudged(repo, head).sort(), ["a.txt", "b.txt"]);
+  assert.equal(readFileSync(join(repo, "a.txt"), "utf8"), "2\n");
+  assert.equal(readFileSync(join(repo, "b.txt"), "utf8"), "b\n");
+  assert.equal(readFileSync(join(repo, "out.log"), "utf8"), "log\n");
+  git(repo, "commit", "--quiet", "--allow-empty", "-m", "y");
+  assert.throws(() => returnToJudged(repo, head), WorktreeChangedError);
+});
+
+test("Okloom のコミットは、判定したコミットの上に決めたファイルだけを変えたものだけを認める", () => {
+  const { repo, head } = setup({ "a.txt": "1\n" }, { "a.txt": "2\n" });
+  const add = (path: string): string => {
+    mkdirSync(dirname(join(repo, path)), { recursive: true });
+    writeFileSync(join(repo, path), "x\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "--quiet", "-m", path);
+    return git(repo, "rev-parse", "HEAD");
+  };
+  const own = add("evals/one/case.json");
+  assert.equal(ownCommit(repo, head, ["evals"]), own);
+  assert.throws(() => ownCommit(repo, head, ["eval"]), /ほかの変更: evals\/one\/case\.json/);
+  add("evals/two/case.json");
+  assert.throws(() => ownCommit(repo, head, ["evals"]), WorktreeChangedError);
 });
 
 test("差分の要約は、変わったパスと種類を挙げる", () => {

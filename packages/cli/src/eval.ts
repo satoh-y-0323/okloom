@@ -140,6 +140,7 @@ import {
   tallyInspections,
 } from "./trace-inspection.ts";
 import {
+  assertCloneSettled,
   checkedCwd,
   endWatch,
   guardWorktree,
@@ -1336,6 +1337,7 @@ async function runChecks(context: CheckContext): Promise<{
         sections: { ...context.sections, done: criteria.map((c) => `- ${c.text}`).join("\n") },
         worktreeDir: context.worktree,
         baseRef: context.base,
+        headCommit: context.passed.headCommit,
         projectDir: context.projectDir,
         gate: context.passed.gate,
         outDir: join(runDir, EVAL_GRADING_DIR),
@@ -1826,11 +1828,16 @@ async function runCase(
   try {
     // 採点も、作業役のコミットのコードを動かす
     watchWorker(worktree, base);
-    headCommit = git(["rev-parse", "HEAD"], worktree);
-    writeInside(runDir, EVAL_DIFF_FILE, gitRaw(["diff", "--binary", base, "HEAD"], worktree));
+    // 採点するのは、判定したコミット。合格しなかった実行では、最後の回に作業役が作ったもの
+    const judged = passed as PassedResult | null;
+    headCommit =
+      judged?.headCommit ??
+      record.attempts.at(-1)?.headCommit ??
+      git(["rev-parse", "HEAD"], worktree);
+    writeInside(runDir, EVAL_DIFF_FILE, gitRaw(["diff", "--binary", base, headCommit], worktree));
     // コミットしていない残りは確かめる前に捨てる（検証と同じく、コミットだけを見る）
     dropLinks(worktree);
-    git(["reset", "--hard", "--quiet", "HEAD"], worktree);
+    git(["reset", "--hard", "--quiet", headCommit], worktree);
     git(["clean", "-fdq"], worktree);
     // 試行のループのサンドボックスはもう閉じているので、同じ設定で開き直す
     const sandbox = await openWorktreeSandbox({
@@ -1962,6 +1969,8 @@ async function execute(
   cwd: string,
 ): Promise<number> {
   const repoRoot = git(["rev-parse", "--show-toplevel"], cwd);
+  // 設定の変化の記録が残っていれば、どの事例も動かせない。点数にせずに止める（docs/decisions.md「#446」）
+  assertCloneSettled(repoRoot);
   const prefix = git(["rev-parse", "--show-prefix"], cwd).replace(/\/$/, "");
   const projectDir =
     (options.project ?? prefix)

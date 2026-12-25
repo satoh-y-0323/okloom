@@ -14,7 +14,16 @@
  */
 import type { SpawnSyncReturns } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { withoutCloudCredentials } from "./cloud-env.ts";
@@ -30,6 +39,7 @@ import {
 import { mkdirPrivate } from "./private-dir.ts";
 import { isLink, staysInside, withRealPath } from "./real-path.ts";
 import { realRoot, writeJsonInside } from "./safe-write.ts";
+import { openScratch, type Scratch } from "./scratch-dir.ts";
 
 /** worktree の git の設定が、作ったときから変わっている */
 export class WorktreeChangedError extends Error {
@@ -64,8 +74,42 @@ const guarded = new Map<string, GuardedWorktree>();
 const keyOf = (path: string): string =>
   process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
 
+/** clone（git の共通ディレクトリ）ごとの、この起動で控えた worktree のルート。片付けた後も残す */
+const knownRoots = new Map<string, Set<string>>();
+
 function remember(worktree: string, found: GuardedWorktree): void {
-  for (const path of [worktree, found.root]) guarded.set(keyOf(path), found);
+  const roots = knownRoots.get(keyOf(found.commonDir)) ?? new Set();
+  knownRoots.set(keyOf(found.commonDir), roots);
+  for (const path of [resolve(worktree), found.root]) {
+    guarded.set(keyOf(path), found);
+    roots.add(path);
+  }
+}
+
+/**
+ * 文の中の、控えた worktree のルートのパスを、どれも同じ印に置き換える。setup が hook や設定に worktree のパスを書く道具では、
+ * worktree ごとに違うのはそこだけなので、同じ中身と見なすため（docs/decisions.md「#446」）
+ */
+function withoutRoots(commonDir: string, text: string): string {
+  const roots = [...(knownRoots.get(keyOf(commonDir)) ?? [])].flatMap((root) => {
+    if (process.platform !== "win32") return [root];
+    const slashed = root.replaceAll("\\", "/");
+    return [
+      root,
+      root.replaceAll("\\", "\\\\"),
+      slashed,
+      slashed.replace(/^([a-z]):/i, (_, drive: string) => `/${drive.toLowerCase()}`),
+    ];
+  });
+  if (roots.length === 0) return text;
+  const names = roots
+    .sort((a, b) => b.length - a.length)
+    .map((root) => root.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&"));
+  const flags = process.platform === "win32" ? "gi" : "g";
+  return text.replace(
+    new RegExp(`(?:${names.join("|")})(?=[/\\\\"'\\s:;]|$)`, flags),
+    "<worktree>",
+  );
 }
 
 /** path か、その上のディレクトリで控えたもの */
@@ -195,12 +239,24 @@ function namesIn(dir: string): string[] {
   }
 }
 
+/** hook の中身のハッシュ。控えた worktree のパスの違いは数えない */
+function hookDigest(commonDir: string, path: string): string | null {
+  try {
+    const text = withoutRoots(commonDir, readFileSync(path, "utf8"));
+    // 文字として読めない中身は、バイト列のまま比べる
+    if (text.includes("\ufffd")) return digestOf(path);
+    return createHash("sha256").update(text).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
 /** hook の名前・中身・実行できるか */
 const hookState = (commonDir: string): [string, string][] =>
   hookFiles(commonDir).map((name) => {
     const path = join(commonDir, name);
     const mode = statSync(path, { throwIfNoEntry: false })?.mode ?? 0;
-    return [name, `${kindOf(path)} ${(mode & 0o111) !== 0} ${digestOf(path)}`];
+    return [name, `${kindOf(path)} ${(mode & 0o111) !== 0} ${hookDigest(commonDir, path)}`];
   });
 
 function shallowLines(commonDir: string): string[] {
@@ -225,16 +281,21 @@ function digestOf(path: string): string | null {
   }
 }
 
+/** 設定の 1 行。bare は、値を書かずに名前だけを書いたもの（true の意味） */
+type Setting = {
+  readonly file: string;
+  readonly key: string;
+  readonly value: string;
+  readonly bare: boolean;
+};
+
 /** `git config --list --show-origin -z` の出力を、書いてあるファイル・キー・値の並びにする */
-function listSettings(
-  commonDir: string,
-  from: readonly string[] = [],
-): { readonly file: string; readonly key: string; readonly value: string }[] {
+function listSettings(commonDir: string, from: readonly string[] = []): Setting[] {
   const listed = execGit(
     ["--git-dir", commonDir, "config", ...from, "--list", "--includes", "--show-origin", "-z"],
     { cwd: commonDir, stdio: ["ignore", "pipe", "pipe"] },
   ).split("\0");
-  const found: { file: string; key: string; value: string }[] = [];
+  const found: Setting[] = [];
   for (let i = 0; i + 1 < listed.length; i += 2) {
     const origin = listed[i] as string;
     // 環境変数と引数の設定は、実行の間に変わらない
@@ -245,6 +306,7 @@ function listSettings(
       file: resolve(commonDir, origin.slice("file:".length)),
       key: at === -1 ? item : item.slice(0, at),
       value: at === -1 ? "" : item.slice(at + 1),
+      bare: at === -1,
     });
   }
   return found;
@@ -315,11 +377,13 @@ function changedSettings(entry: GuardedConfig): string[] {
   } catch {
     return ["読めない設定"];
   }
+  const shape = (values: readonly string[] | undefined): string | undefined =>
+    values && JSON.stringify(values.map((value) => withoutRoots(commonDir, value)));
   const keys = new Set([...settings.keys(), ...now.settings.keys()]);
   const changed = [...keys].filter((key) => {
     const [was, is] = [settings.get(key), now.settings.get(key)];
     if (key === SHALLOW) return is?.some((line) => was?.includes(line) !== true) === true;
-    if (JSON.stringify(was) === JSON.stringify(is)) return false;
+    if (shape(was) === shape(is)) return false;
     // ランナーの git は hook を動かさないので、setup の途中の様子は、終わってから控え直す
     if (entry.settingBase && HOOK_SETTINGS.test(key)) return false;
     return is === undefined || entry.baseHooks.get(key)?.has(JSON.stringify(is)) !== true;
@@ -610,8 +674,12 @@ function withoutRepositoryPrograms(
   command: string | undefined,
 ): string[] {
   const root = guardedWorktreeOf(cwd)?.root;
+  // ほかの Issue の worktree の中のものも、作業役が書ける
+  const roots = [...guarded.values()]
+    .filter(({ commonDir }) => commonDir === entry.commonDir)
+    .map((found) => found.root);
   const dirs = [
-    ...(root === undefined ? [] : [root]),
+    ...new Set([...(root === undefined ? [] : [root]), ...roots]),
     ...(basename(entry.commonDir) === ".git" ? [dirname(entry.commonDir)] : []),
   ];
   const args = new Set<string>();
@@ -715,13 +783,17 @@ const setupTurns = new Map<string, Promise<void>>();
  * 使う。同じ clone のほかの worktree で作業役を見ている間は、控え直すのを hook とその置き場所だけにする（ほかの設定は、同じ値の
  * 書き直しなら違いにならない）。candidate（作業役のコミットを含む）なら控え直さない。base の setup が書いたのと同じ hook を書いたときだけ、違いに
  * 数えない（worktree ごとに違う中身の hook を入れる道具があるため）
+ *
+ * idle は、作業役がもう終わっていて、この setup の間に何も動かさない worktree。作業役を見ている worktree に数えない
  */
 export async function withSetupTurn<T>(
   worktree: string,
   code: "base" | "candidate",
   use: () => Promise<T>,
+  idle?: string,
 ): Promise<T> {
   const found = guardedWorktreeOf(worktree);
+  const idleRoot = idle === undefined ? undefined : guardedWorktreeOf(idle)?.root;
   if (found === null) return use();
   const turn = keyOf(found.commonDir);
   const previous = setupTurns.get(turn) ?? Promise.resolve();
@@ -747,7 +819,10 @@ export async function withSetupTurn<T>(
     settingUp.add(root);
     entry.settingBase = true;
     entry.workerDuringSetup = [...watched].some(
-      ([other, { commonDir }]) => commonDir === found.commonDir && other !== root,
+      ([other, { commonDir }]) =>
+        commonDir === found.commonDir &&
+        other !== root &&
+        (idleRoot === undefined || other !== keyOf(idleRoot)),
     );
     try {
       return await use();
@@ -1115,16 +1190,112 @@ function fetchMissingObjects(
  * 数えない（決まりが控えたときのままかは、git を動かす前に確かめる）
  */
 export function worktreeContentStatus(worktree: string, commit: string): string[] {
-  return contentStatus(
-    worktree,
-    commit,
-    (args, options) =>
-      runGit(args, {
-        ...options,
-        cwd: typeof options.cwd === "string" ? options.cwd : worktree,
-      }),
-    worktreeOf(worktree)?.sparse !== null,
-  );
+  assertWorktreeUnchanged(worktree);
+  const scratch = openScratchFor(worktree);
+  try {
+    return contentStatus(
+      worktree,
+      commit,
+      (args, options) =>
+        runGit(args, {
+          ...options,
+          cwd: typeof options.cwd === "string" ? options.cwd : worktree,
+        }),
+      worktreeOf(worktree)?.sparse !== null,
+      scratch.dir,
+    );
+  } finally {
+    scratch.close();
+  }
+}
+
+/** ランナーの git の一時ファイルの置き場所を、cwd のある clone に作る（scratch-dir.ts） */
+export function openScratchFor(cwd: string): Scratch {
+  const commonDir = commonDirOf(cwd);
+  if (commonDir === null) throw new Error(`git のリポジトリではありません: ${cwd}`);
+  return openScratch(commonDir);
+}
+
+// ---- 設定を控えておいて、後で使う接続 ----
+
+/** origin への接続のしかたを決める設定 */
+const CONNECTION_SETTINGS =
+  /^(?:credential\.|https?\.|url\.|ssh\.|protocol\.|core\.(?:sshcommand|askpass|gitproxy)$|remote\.origin\.(?:url|pushurl|proxy|proxyauthmethod|receivepack|vcs)$)/i;
+
+/** 控えた接続の設定。値は認証情報を含みうるので、記録や出力に書かない */
+export type Connection = {
+  readonly commonDir: string;
+  readonly settings: readonly (readonly [key: string, value: string])[];
+};
+
+/** いまの origin への接続の設定を控える。clone の設定が変わっていれば投げる */
+export function captureConnection(cwd: string): Connection | null {
+  assertWorktreeUnchanged(cwd);
+  const commonDir = commonDirOf(cwd);
+  if (commonDir === null) return null;
+  return {
+    commonDir,
+    settings: listSettings(commonDir)
+      .filter(({ key }) => CONNECTION_SETTINGS.test(key))
+      .map(({ key, value, bare }) => [key, bare ? "true" : value]),
+  };
+}
+
+/** 利用者全体の設定を読ませない環境変数（GIT_CONFIG_GLOBAL）は git 2.32 から */
+function canCloseSettings(): boolean {
+  const [, major, minor] = /^git version (\d+)\.(\d+)/.exec(spawnGit(["--version"]).stdout) ?? [];
+  return Number(major) * 1000 + Number(minor) >= 2032;
+}
+
+/**
+ * 控えた接続の設定だけを渡した空のリポジトリで、origin に push する。clone の設定が後で変わっていても、その設定を読まずに
+ * 動かせる（自分の印を放すとき。docs/decisions.md「#446」）。oid は args の中のコミットの ID（形式を合わせる）。push できたら true
+ */
+export function pushWithConnection(
+  connection: Connection,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  oid: string,
+): boolean {
+  if (!canCloseSettings()) return false;
+  const scratch = openScratch(connection.commonDir);
+  try {
+    const place = join(scratch.dir, "git");
+    for (const name of ["refs", "objects"]) mkdirSync(join(place, name), { recursive: true });
+    writeFileSync(join(place, "HEAD"), "ref: refs/heads/none\n");
+    writeFileSync(
+      join(place, "config"),
+      oid.length === 64
+        ? "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n"
+        : "[core]\n\trepositoryformatversion = 0\n",
+    );
+    // 元の環境変数の設定は、ファイルの設定より優先されるので後に置く
+    const inherited = Array.from({ length: Number(env.GIT_CONFIG_COUNT) || 0 }, (_, i) => [
+      env[`GIT_CONFIG_KEY_${i}`] ?? "",
+      env[`GIT_CONFIG_VALUE_${i}`] ?? "",
+    ]);
+    const settings = [...connection.settings, ...inherited];
+    const none = join(scratch.dir, "none");
+    writeFileSync(none, "");
+    const result = spawnGit(["--git-dir", place, "push", "--quiet", "--no-verify", ...args], {
+      cwd: scratch.dir,
+      env: {
+        ...env,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: none,
+        GIT_CONFIG_COUNT: String(settings.length),
+        ...Object.fromEntries(
+          settings.flatMap(([key, value], i) => [
+            [`GIT_CONFIG_KEY_${i}`, key],
+            [`GIT_CONFIG_VALUE_${i}`, value],
+          ]),
+        ),
+      },
+    });
+    return result.status === 0;
+  } finally {
+    scratch.close();
+  }
 }
 
 /** コミットの中のファイルの中身。ハッシュを照らして読む（git.ts）。なければ null */
