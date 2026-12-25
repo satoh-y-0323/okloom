@@ -1,11 +1,19 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { shardArgs, TEST_SHARD_ENV } from "./with-shard.ts";
+import { shardArgs, TEST_SHARD_ENV } from "./shard-args.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "okloom-shard-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -28,10 +36,15 @@ test("x", (t) => {
   );
 }
 
-function run(marks: string, shard: string | undefined, extra: NodeJS.ProcessEnv = {}) {
+function run(
+  marks: string,
+  shard: string | undefined,
+  extra: NodeJS.ProcessEnv = {},
+  entry = script,
+) {
   mkdirSync(join(dir, marks), { recursive: true });
   const { NODE_TEST_CONTEXT: _, [TEST_SHARD_ENV]: _s, ...env } = process.env;
-  const result = spawnSync(process.execPath, [script, "--test", "**/*.test.mjs"], {
+  const result = spawnSync(process.execPath, [entry, "--test", "**/*.test.mjs"], {
     cwd: suite,
     encoding: "utf8",
     env: {
@@ -80,6 +93,23 @@ test("テストが落ちれば失敗の終了コードで終わる。TEST_SHARD 
   const wrong = run("wrong", "3/2");
   assert.notEqual(wrong.status, 0, wrong.output);
   assert.deepEqual(ran("wrong"), {});
+});
+
+test("リンク越しのディレクトリから起動しても、テストを動かし、落ちれば失敗の終了コードで終わる（#457）", () => {
+  const link = join(dir, "linked-scripts");
+  // Windows ではジャンクション（権限が要らない）、ほかではシンボリックリンクになる
+  symlinkSync(fileURLToPath(new URL(".", import.meta.url)), link, "junction");
+  const entry = join(link, "with-shard.ts");
+  const all = run("linked", undefined, {}, entry);
+  assert.equal(all.status, 0, all.output);
+  assert.deepEqual(ran("linked"), once, all.output);
+  for (const index of [1, 2]) {
+    const result = run("linked-of-2", `${index}/2`, {}, entry);
+    assert.equal(result.status, 0, result.output);
+  }
+  assert.deepEqual(ran("linked-of-2"), once, "2 つに分けたとき");
+  const failed = run("linked-failed", undefined, { SHARD_FAIL: "a" }, entry);
+  assert.equal(failed.status, 1, failed.output);
 });
 
 test("npm test は、分け方を受け取る形でテストを起動する（#457）", () => {

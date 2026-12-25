@@ -269,6 +269,22 @@ test("不合格：満たされていない完了条件と、テストを避け�
   assert.match(result.reason, /テストを避ける迂回の指摘: 1 件/);
 });
 
+test("形の崩れ：項目や番号が合わなければ不合格にし、崩れをすべて残す", async () => {
+  const { result } = await run(
+    { structuredOutput: { verdict: "pass", criteria: [passVerdict.criteria[0]], summary: "" } },
+    {},
+    sharedGate,
+  );
+  assert.equal(result.status, "invalid_verdict");
+  assert.equal(result.passed, false);
+  assert.deepEqual(result.problems, [
+    "判定: 知らない項目 verdict",
+    "完了条件 2 の判定がありません",
+    "concerns が配列ではありません",
+    "summary が空です",
+  ]);
+});
+
 test("形の崩れ：構造化された判定がなければ不合格", async () => {
   const { result } = await run({ result: '{"verdict":"pass"}' }, {}, sharedGate);
   assert.equal(result.status, "invalid_verdict");

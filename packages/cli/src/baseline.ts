@@ -861,10 +861,10 @@ export function caseEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEn
 /** 動かしたコマンドの終わり。上限で止めた・起動できなかったときの code は null */
 type Ended = BoundedEnd & { readonly out: Buffer; readonly err: Buffer };
 
-/** コマンドを shell で起動する。done は、終わるか、上限か stop で子孫ごと止めた後に返る */
 /** コマンドの終わらせ方の上限。渡さなければ bounded-child.ts の既定の値（テストが短い値を渡す） */
 type CaseLimits = Pick<Bounds, "drainMs">;
 
+/** コマンドを shell で起動する。done は、終わるか、上限か stop で子孫ごと止めた後に返る */
 async function spawnShell(
   command: string,
   cwd: string,

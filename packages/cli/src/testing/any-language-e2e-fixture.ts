@@ -152,6 +152,8 @@ export function flowToReady(c: ReadyCase): {
   assert.deepEqual(project.configProblems, [], ran.detail);
   const { setup, check, e2e } = project.config;
   assert.deepEqual({ setup, check, e2e }, c.draft, ran.detail);
+  // --timeout を渡していないので、時間の上限は案に書かない（#410）
+  assert.equal("commandTimeoutSeconds" in project.config, false, ran.detail);
   // 案に enforce が入るかは環境で決まり、後の okloom run --local のサンドボックスのモードも変わる（#420）。
   // 本物の道具が中で通るかは、道具とその機械のキャッシュによるので決めない
   if (c.timeoutMs === undefined)
