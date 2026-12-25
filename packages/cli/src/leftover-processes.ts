@@ -417,7 +417,9 @@ export function formatSweep(sweep: LeftoverSweep, who: string): string | null {
  *   - 終了コードが決まっていても、まだ動いていることがある。プロセスが本当に終わるのを待ち、終われば数えず、渡された上限まで
  *     終わらなければ数える。確かめられないもの（開けない・状態を読めない）と、終了コードが 259（動作中の印と同じ値）のものも数える
  *   - 全プロセスを読んだ後に、ジョブの中身を、調べていないものがなくなるまで読み直す。調べる間に起動されたものも見つける
- *   - 上限までに調べ終わらなければ `settled` を false にする
+ *   - 上限までに調べ終わらなければ `settled` を、全プロセスを読めなければ `listed` を false にし、数えた分は必ず返す
+ *   - 全プロセスの問い合わせは多くても 2 回で、件数では増やさない。遅い機械でも答えの上限（KEEPER_ANSWER_TIMEOUT_MS）に
+ *     収まるよう、1 回ずつに上限を付ける
  * - `kill` → ジョブのプロセスをすべて止めて `ok`
  * - `stop <ミリ秒> <PID>…` → ジョブのプロセスをすべて止め、挙げたものが本当に終わるのを上限まで待ち、残ったものを
  *   `left <PID>…`
@@ -441,16 +443,17 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 public static class OkloomJob {
+  const string K = "kernel32.dll";
   [StructLayout(LayoutKind.Sequential)] public struct Basic { public long a; public long b; public uint LimitFlags; public UIntPtr c; public UIntPtr d; public uint e; public UIntPtr f; public uint g; public uint h; }
   [StructLayout(LayoutKind.Sequential)] public struct Io { public ulong a; public ulong b; public ulong c; public ulong d; public ulong e; public ulong f; }
   [StructLayout(LayoutKind.Sequential)] public struct Extended { public Basic Basic; public Io Io; public UIntPtr a; public UIntPtr b; public UIntPtr c; public UIntPtr d; }
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr CreateJobObject(IntPtr attributes, string name);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref Extended info, int length);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool TerminateJobObject(IntPtr job, uint exitCode);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returned);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr handle);
+  [DllImport(K, SetLastError = true)] static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+  [DllImport(K, SetLastError = true)] static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref Extended info, int length);
+  [DllImport(K, SetLastError = true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+  [DllImport(K, SetLastError = true)] public static extern bool TerminateJobObject(IntPtr job, uint exitCode);
+  [DllImport(K, SetLastError = true)] static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returned);
+  [DllImport(K, SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport(K, SetLastError = true)] public static extern bool CloseHandle(IntPtr handle);
   public static bool Limit(IntPtr job, uint flags) {
     Extended info = new Extended();
     info.Basic.LimitFlags = flags;
@@ -463,10 +466,10 @@ public static class OkloomJob {
     return job;
   }
   [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] public struct Entry { public uint Size; public uint a; public uint Pid; public IntPtr b; public uint c; public uint d; public uint Parent; public int e; public uint f; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name; }
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
-  [DllImport("kernel32.dll", EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool Process32First(IntPtr snapshot, ref Entry entry);
-  [DllImport("kernel32.dll", EntryPoint = "Process32NextW", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool Process32Next(IntPtr snapshot, ref Entry entry);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
+  [DllImport(K, SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+  [DllImport(K, EntryPoint = "Process32FirstW", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool Process32First(IntPtr snapshot, ref Entry entry);
+  [DllImport(K, EntryPoint = "Process32NextW", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool Process32Next(IntPtr snapshot, ref Entry entry);
+  [DllImport(K, SetLastError = true)] static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
   static string Created(IntPtr process) {
     long created, exited, kernel, user;
     return GetProcessTimes(process, out created, out exited, out kernel, out user) ? created.ToString() : "";
@@ -496,10 +499,10 @@ public static class OkloomJob {
     } finally { CloseHandle(snapshot); }
     return rows.ToString();
   }
-  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder path, ref int length);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetExitCodeProcess(IntPtr process, out uint code);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool inside);
-  [DllImport("kernel32.dll", SetLastError = true)] public static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+  [DllImport(K, CharSet = CharSet.Unicode, SetLastError = true)] static extern bool QueryFullProcessImageName(IntPtr process, uint flags, StringBuilder path, ref int length);
+  [DllImport(K, SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+  [DllImport(K, SetLastError = true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool inside);
+  [DllImport(K, SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
   public static Dictionary<int, string> Paths = new Dictionary<int, string>();
   const int Gone = 0, Counted = 1, Skipped = 2;
   static bool Outside(IntPtr job, IntPtr process) {
@@ -595,19 +598,20 @@ while ($true) {
     } elseif ($line -like 'list *') {
       $before = @([OkloomJob]::Pids($job) | ForEach-Object { [int]$_ })
       $row = { [pscustomobject]@{ p = [int]$_.ProcessId; q = [int]$_.ParentProcessId; c = [string]$(if ($_.CommandLine) { $_.CommandLine } else { $_.Name }) } }
-      $all = @(Get-CimInstance Win32_Process | ForEach-Object $row)
+      $listed = $true
+      $all = @(try { Get-CimInstance Win32_Process -OperationTimeoutSec 20 | ForEach-Object $row } catch { $listed = $false })
       $scan = [OkloomJob]::Scan($job, [int]$line.Substring(5))
       $skip = @($scan[1])
       $inside = @($scan[0]) + $skip
       $ended = @($before | Where-Object { $inside -notcontains $_ -and [OkloomJob]::Ended($_) })
       $known = @($all | ForEach-Object { $_.p })
       $missing = @($scan[0] | Where-Object { $known -notcontains $_ })
-      $again = @(if ($missing.Count -gt 0) { Get-CimInstance Win32_Process | ForEach-Object $row })
+      $again = @(if ($listed -and $missing.Count -gt 0) { try { Get-CimInstance Win32_Process -OperationTimeoutSec 10 | ForEach-Object $row } catch { } })
       foreach ($id in $missing) {
         $late = @($again | Where-Object { $_.p -eq $id })
         $all += $(if ($late.Count -gt 0) { $late[0] } else { [pscustomobject]@{ p = $id; q = 0; c = [string][OkloomJob]::Paths[$id] } })
       }
-      Say ('list ' + (ConvertTo-Json -Compress -Depth 3 -InputObject ([pscustomobject]@{ job = $inside; skip = $skip; ended = $ended; settled = ($scan[2][0] -eq 1); all = $all })))
+      Say ('list ' + (ConvertTo-Json -Compress -Depth 3 -InputObject ([pscustomobject]@{ job = $inside; skip = $skip; ended = $ended; settled = ($scan[2][0] -eq 1); listed = $listed; all = $all })))
     } elseif ($line -eq 'ping') {
       Say 'ok'
     } elseif ($line -eq 'kill') {
@@ -668,8 +672,8 @@ export type JobList = {
   readonly ended: number[];
   /** 上限までに、ジョブの中身を調べ終わったか */
   readonly settled: boolean;
-  /** 全プロセス（コマンドラインでの探索に使う） */
-  readonly rows: ProcessRow[];
+  /** 全プロセス（コマンドラインでの探索に使う）。見張り役が読めなければ null */
+  readonly rows: ProcessRow[] | null;
 };
 
 /**
@@ -678,7 +682,14 @@ export type JobList = {
  */
 export function readJobList(answer: string, selfPid: number): JobList | string {
   if (!answer.startsWith("list ")) return `ジョブを読めません（${answer}）`;
-  let value: { job?: unknown; skip?: unknown; ended?: unknown; settled?: unknown; all?: unknown };
+  let value: {
+    job?: unknown;
+    skip?: unknown;
+    ended?: unknown;
+    settled?: unknown;
+    listed?: unknown;
+    all?: unknown;
+  };
   try {
     value = JSON.parse(answer.slice(5)) as typeof value;
   } catch {
@@ -704,7 +715,7 @@ export function readJobList(answer: string, selfPid: number): JobList | string {
     uncounted,
     ended: pidsOf(value.ended),
     settled: value.settled !== false,
-    rows,
+    rows: value.listed === false ? null : rows,
   };
 }
 

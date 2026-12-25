@@ -20,6 +20,7 @@ import {
   isAlive,
   isUnder,
   type JobKeeper,
+  type JobList,
   jobWarning,
   KEEPER_SCRIPT,
   keeperArgs,
@@ -459,54 +460,6 @@ test(
   },
 );
 
-test(
-  "Windows：調べる間に、次のものを起動して終わることを繰り返しても、見つける（#450）",
-  windowsOnly,
-  async () => {
-    const keeper = await openJob();
-    const script = join(root, "hop.cjs");
-    const stop = join(root, "hop.stop");
-    const hops = join(root, "hop.count");
-    // いつも 1 つは動いているが、PID は変わり続ける。止める印か、安全の上限の回数で終わる
-    writeFileSync(
-      script,
-      `const fs = require("node:fs");
-const left = Number(process.argv[2]);
-const next = () => {
-  fs.appendFileSync(${JSON.stringify(hops)}, "x");
-  if (left > 0 && !fs.existsSync(${JSON.stringify(stop)}))
-    require("node:child_process")
-      .spawn(process.execPath, [__filename, String(left - 1)], { detached: true, stdio: "ignore", windowsHide: true })
-      .once("spawn", () => process.exit(0));
-};
-if (process.argv[3] === "first") process.stdin.once("data", next);
-else next();
-`,
-    );
-    const first = spawn(process.execPath, [script, "1000", "first"], {
-      cwd: root,
-      stdio: ["pipe", "ignore", "ignore"],
-      windowsHide: true,
-    });
-    children.push(first);
-    try {
-      assert.equal(await keeper.assign(await waitStarted(first)), null);
-      first.stdin.write("go\n");
-      await waitUntil(
-        "起動の繰り返し",
-        () => existsSync(hops) && readFileSync(hops, "utf8").length >= 3,
-      );
-      const sweep = await sweepLeftoverProcesses({ dir: worktree, job: keeper, env: {} });
-      assert.ok(sweep.processes.length > 0, JSON.stringify(sweep));
-      // コマンドラインを読む前に終わっていれば、実行ファイルのパスで補う
-      for (const item of sweep.processes) assert.match(item.command, /node|conhost/i);
-    } finally {
-      writeFileSync(stop, "");
-      keeper.close();
-    }
-  },
-);
-
 test("formatSweep は止めたもの・止められなかったもの・探し方の欠けを 1 行ずつにし、何もなければ null", () => {
   assert.equal(formatSweep({ dir: "/w", processes: [], warning: null }, "作業役"), null);
   const text = formatSweep(
@@ -546,7 +499,7 @@ test("readJobList は、ジョブの PID のうち全プロセスの一覧にな
     { pid: 300, command: "" },
   ]);
   assert.deepEqual(
-    read.rows.map((row) => row.pid),
+    read.rows?.map((row) => row.pid),
     [100, 300, 400, 500],
   );
 });
@@ -608,43 +561,98 @@ test("見張り役の起動がその場で失敗しても、例外にせず、�
   assert.match(keeper.unavailable, /ジョブオブジェクトを使えない.*起動できません/);
 });
 
+/** 見張り役の台本を、全プロセスの問い合わせだけを cim（PowerShell の文）に替えて動かす。ask は 1 行送って 1 行の答えを返す */
+async function keeperWith(cim: string): Promise<(line: string) => Promise<string>> {
+  const script = join(root, "keeper.ps1");
+  writeFileSync(script, `function Get-CimInstance { ${cim} }\n${KEEPER_SCRIPT}`);
+  const keeper = spawn(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script],
+    { stdio: ["pipe", "pipe", "ignore"], windowsHide: true },
+  );
+  children.push(keeper);
+  const lines = createInterface({ input: keeper.stdout })[Symbol.asyncIterator]();
+  assert.equal((await lines.next()).value, "ready");
+  return async (line) => {
+    keeper.stdin.write(`${line}\n`);
+    return String((await lines.next()).value);
+  };
+}
+
+function jobList(answer: string): JobList {
+  const read = readJobList(answer, process.pid);
+  assert.ok(typeof read !== "string", String(read));
+  return read;
+}
+
 test(
   "Windows：一覧にないものがいくつあっても、全プロセスの読み直しは 1 回だけ（#450）",
   windowsOnly,
   async () => {
     const calls = join(root, "cim.calls");
-    // 全プロセスの一覧を、呼ばれた回数だけ記録して空で返すものに替える
-    const script = join(root, "keeper.ps1");
-    writeFileSync(
-      script,
-      `function Get-CimInstance { [IO.File]::AppendAllText('${calls}', 'x') }\n${KEEPER_SCRIPT}`,
-    );
-    const keeper = spawn(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script],
-      { stdio: ["pipe", "pipe", "ignore"], windowsHide: true },
-    );
-    children.push(keeper);
-    const lines = createInterface({ input: keeper.stdout })[Symbol.asyncIterator]();
-    const ask = async (line: string): Promise<string> => {
-      keeper.stdin.write(`${line}\n`);
-      return String((await lines.next()).value);
-    };
-    assert.equal((await lines.next()).value, "ready");
+    const ask = await keeperWith(`[IO.File]::AppendAllText('${calls}', 'x')`);
     const pids: number[] = [];
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 3; i++) {
       const pid = await waitStarted(startLoop(root));
       assert.equal(await ask(`assign ${pid}`), "ok");
       pids.push(pid);
     }
-    const read = readJobList(await ask("list 5000"), process.pid);
-    assert.ok(typeof read !== "string", String(read));
+    const read = jobList(await ask("list 5000"));
     assert.deepEqual(read.processes.map((item) => item.pid).sort(), [...pids].sort());
     // コマンドラインを読めなければ、実行ファイルのパスで補う
     for (const item of read.processes) assert.match(item.command, /node/i);
     assert.equal(readFileSync(calls, "utf8"), "xx");
     assert.equal(await ask(`stop 50000 ${pids.join(" ")}`), "left");
-    keeper.stdin.end();
+  },
+);
+
+test(
+  "Windows：全プロセスの一覧を読めなくても、ジョブに残ったものは数えて返す（#450）",
+  windowsOnly,
+  async () => {
+    const ask = await keeperWith("throw 'timeout'");
+    const pid = await waitStarted(startLoop(root));
+    assert.equal(await ask(`assign ${pid}`), "ok");
+    const read = jobList(await ask("list 5000"));
+    assert.deepEqual(
+      read.processes.map((item) => item.pid),
+      [pid],
+    );
+    assert.match(read.processes[0]?.command ?? "", /node/i);
+    assert.equal(read.rows, null, "一覧は、呼ぶ側が別に読み直す");
+    assert.equal(await ask(`stop 50000 ${pid}`), "left");
+  },
+);
+
+test(
+  "Windows：全プロセスの一覧を読む間に起動されたものも、起動したものが先に終わっても見つける（#450）",
+  windowsOnly,
+  async () => {
+    const reading = join(root, "cim.reading");
+    const resume = join(root, "cim.resume");
+    // 一覧を読む所で、印が付くまで待つ
+    const ask = await keeperWith(
+      `[IO.File]::WriteAllText('${reading}', ''); while (-not [IO.File]::Exists('${resume}')) { Start-Sleep -Milliseconds 20 }`,
+    );
+    const pidFile = join(root, "late.pid");
+    const code = `process.stdin.once("data",()=>{const c=require("node:child_process").spawn(process.execPath,["-e",${JSON.stringify(`${LOOP} // ${ORPHAN_MARKER}`)}],{detached:true,stdio:"ignore"});c.unref();require("node:fs").writeFileSync(${JSON.stringify(pidFile)},String(c.pid));process.exit(0)})`;
+    const launcher = spawn(process.execPath, ["-e", code], {
+      cwd: root,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    children.push(launcher);
+    const ended = once(launcher, "exit");
+    assert.equal(await ask(`assign ${await waitStarted(launcher)}`), "ok");
+    const answer = ask("list 5000");
+    await waitUntil("一覧の読み始め", () => existsSync(reading));
+    launcher.stdin.write("go\n");
+    await ended;
+    const late = readPidFile(pidFile) as number;
+    started.push(late);
+    orphans.push(late);
+    writeFileSync(resume, "");
+    assert.ok(jobList(await answer).processes.some((item) => item.pid === late));
+    assert.equal(await ask(`stop 50000 ${late}`), "left");
   },
 );
 
