@@ -157,6 +157,29 @@ if (!render().includes("<li>")) process.exit(1);
   };
 }
 
+const HIDDEN = `glpat-${"aB3x".repeat(6)}`;
+/** 載せられない証拠だけを作る試作 */
+const allWithheld = (name: string): FakeRun => {
+  const run = issuePrototype(name, true);
+  const smoke = (run.writeFiles?.["smoke.mjs"] ?? "")
+    .replace("screen.png", `${HIDDEN}.txt`)
+    .replace(/Buffer\.from\([^)]*\)/, '"ok"');
+  return { ...run, writeFiles: { ...run.writeFiles, "smoke.mjs": smoke } };
+};
+/** 証拠を自分でコミットしてから消す試作 */
+const committedThenRemoved = (name: string): FakeRun => {
+  const run = issuePrototype(name, true);
+  return {
+    ...run,
+    writeFiles: { ...run.writeFiles, "poc/evidence/note.log": `${HIDDEN}\n` },
+    commands: [
+      ...(run.commands ?? []),
+      ["git", "rm", "--quiet", "poc/evidence/note.log"],
+      ["git", "commit", "--quiet", "-m", "消す"],
+    ],
+  };
+};
+
 /** やり直しの作業役：何も変えずに終わる */
 function retry(): FakeRun {
   return {
@@ -257,6 +280,8 @@ writeFileSync(
       // Issue にスモークテストを書いた PoC：B の試作はスモークテストに落ち続け、やり直しの上限で作れなかったとなる
       "案 A「表で出す」": [issuePrototype("表で出す", true), evaluator("表で出した", 5)],
       "案 B「壊れた試作」": [issuePrototype("壊れた試作", false), retry(), retry()],
+      "案 A「載らない証拠」": [allWithheld("載らない証拠"), evaluator("動いた", 5)],
+      "案 B「自分でコミット」": [committedThenRemoved("自分でコミット"), evaluator("動いた", 5)],
       // どの案もスモークテストに落ち続ける PoC
       "案 A「動かない一」": [issuePrototype("動かない一", false), retry(), retry()],
       "案 B「動かない二」": [issuePrototype("動かない二", false), retry(), retry()],
@@ -707,3 +732,37 @@ test("見出しの足りない PoC の Issue は、作業役を起動せずに�
 function readdirNames(path: string): string[] {
   return existsSync(path) ? readdirSync(path) : [];
 }
+
+test("証拠を 1 つも載せなかった案は表と節にそう書き、作業役が載せられない証拠をコミットした試作は push しない（#447）", () => {
+  setState((s) => {
+    s.issues.push({
+      number: 47,
+      title: "載せられない証拠の PoC",
+      body: `${POC_BODY.replace("素の HTML", "載らない証拠").replace("クライアントで描く", "自分でコミット")}
+## スモークテスト
+\`\`\`shell
+node smoke.mjs
+\`\`\`
+`,
+      labels: [LABEL_POC],
+    });
+  });
+  const result = poc("--issue", "47");
+  assert.equal(result.status, 0, result.detail);
+  const branches = remoteBranches().filter((name) => name.startsWith("okloom/poc-47-"));
+  assert.equal(branches.length, 1, branches.join(", "));
+  assert.match(branches[0] ?? "", /^okloom\/poc-47-a-/);
+  const comment = (issueOf(47).comments ?? []).find((c) => c.startsWith(COMPARISON_MARKER));
+  assert.ok(comment, result.detail);
+  assert.match(comment, /\| A：載らない証拠 \| 動いた（証拠は載せていません） \|/);
+  assert.match(comment, /この案の証拠は、ブランチに 1 つも載せていません/);
+  assert.match(comment, /\| B：自分でコミット \| 作れなかった \|.*（push なし）/);
+  assert.match(
+    comment,
+    /ブランチに載せなかった証拠: `poc\/evidence\/note\.log`（秘密の値。作業役がコミットしていた/,
+  );
+  // 名前に入った値は、コメントにも端末にも出さない
+  assert.ok(!comment.includes(HIDDEN), comment);
+  assert.ok(!result.stderr.includes(HIDDEN), result.stderr);
+  assert.match(result.stderr, /証拠 poc\/evidence\/\S*REDACTED\S* は、ブランチに載せませんでした/);
+});

@@ -349,7 +349,7 @@ export function readTokensNotice(env: NodeJS.ProcessEnv): string {
 export function withheldTokensNote(env: NodeJS.ProcessEnv): string | null {
   const { withheld } = readTokensOf(env);
   const git = hasGitCredentials(env)
-    ? "環境変数（GIT_CONFIG_COUNT など）で渡された git の認証情報は、コマンドに渡していません。非公開の git の依存を読むのに要るなら、SSH の鍵を使ってください（使い方ガイド 3.15）"
+    ? `環境変数（GIT_CONFIG_COUNT など）で渡された git の認証情報は、コマンドに渡していません。非公開の git の依存を読むのに要るなら、読むだけの SSH の鍵（SSH のエージェントも使えます）を使うか、レジストリから取れるものは読み取り専用のトークンを ${READ_ALIAS_PREFIX}<元の名前> に置いてください（使い方ガイド 3.15）`
     : null;
   if (withheld.length === 0) return git;
   const aliases = withheld.map((name) => `${READ_ALIAS_PREFIX}${name}`).join("・");

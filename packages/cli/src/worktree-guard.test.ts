@@ -523,7 +523,7 @@ const fs = require("node:fs");
 require("node:http")
   .createServer((request, response) => {
     fs.appendFileSync(log, request.url + " " + (request.headers.authorization ?? "なし") + "\\n");
-    response.writeHead(401).end();
+    response.writeHead(401, { "www-authenticate": "Basic realm=x" }).end();
   })
   .listen(0, "127.0.0.1", function () {
     fs.writeFileSync(port + ".tmp", String(this.address().port));
@@ -566,6 +566,25 @@ test("環境変数で渡された git の認証情報も、変換の道具には
     writeFileSync(log, "");
     const result = runGit([command, `${url}x.git`, "HEAD:refs/heads/x"], { cwd: worktree, env });
     assert.match(readFileSync(log, "utf8"), /^\S+ Bearer sample\n/, result.stderr);
+  }
+  // パスワードを答えるプログラムも、ランナーの接続では、利用者が渡したものをそのまま使う
+  const ask = join(repo, "..", "ask.sh");
+  writeFileSync(ask, "#!/bin/sh\necho sample\n", { mode: 0o755 });
+  const { GIT_TERMINAL_PROMPT: _, ...asking } = env;
+  for (const command of ["fetch", "push"]) {
+    writeFileSync(log, "");
+    const result = runGit([command, `${url}x.git`, "HEAD:refs/heads/x"], {
+      cwd: worktree,
+      env: {
+        ...asking,
+        GIT_ASKPASS: ask,
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "credential.helper",
+        GIT_CONFIG_VALUE_0: "",
+      },
+    });
+    const basic = Buffer.from("sample:sample").toString("base64");
+    assert.ok(readFileSync(log, "utf8").includes(` Basic ${basic}\n`), result.stderr);
   }
 });
 

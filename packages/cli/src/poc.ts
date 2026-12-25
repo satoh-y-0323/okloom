@@ -412,6 +412,8 @@ export type PrototypeResult = {
   readonly screenshots: readonly string[];
   /** ブランチに載せなかった証拠（#447。なければ書かない。パスは screenshots と同じ形） */
   readonly withheld?: readonly WithheldEvidence[];
+  /** 指標のほかに、ブランチに載せた証拠が 1 つもない（#447） */
+  readonly evidenceMissing?: true;
   readonly costUsd: number | null;
   readonly durationMs: number | null;
   /** 作業役の要約か評価役の要約（Okloom が受け取った文。表には載せず、案ごとの節に引用する） */
@@ -484,7 +486,11 @@ export function comparisonTable(data: ComparisonData, link: LinkOf): string {
   const best = new Map(data.metrics.map((m) => [m.name, bestOf(data, m)]));
   const rows = data.results.map((r) => [
     cell(`${r.option}：${r.name}`),
-    r.status === "passed" ? "動いた" : "作れなかった",
+    r.status !== "passed"
+      ? "作れなかった"
+      : r.evidenceMissing === true
+        ? "動いた（証拠は載せていません）"
+        : "動いた",
     ...data.metrics.map((m) => {
       const value = r.metrics[m.name] ?? null;
       if (value === null) return "—";
@@ -533,11 +539,15 @@ export function comparisonComment(data: ComparisonData, link: LinkOf): string {
       const url = r.branch === null ? null : link.file(r.branch, path);
       lines.push(url === null ? `- スクリーンショット: \`${path}\`` : `![${cell(path)}](${url})`);
     }
-    if (r.screenshots.length === 0 && r.status === "passed")
+    if (r.evidenceMissing === true) {
+      lines.push(
+        "- **この案の証拠は、ブランチに 1 つも載せていません**。ブランチとこのコメントだけでは、動いた様子を確かめられません。選ぶ前に、試作を動かした機械の実行記録で確かめてください",
+      );
+    } else if (r.screenshots.length === 0 && r.status === "passed")
       lines.push("- スクリーンショットはありません");
     for (const { path, reasons } of r.withheld ?? []) {
       lines.push(
-        `- ブランチに載せなかった証拠: \`${path}\`（${reasons.join("・")}。元のファイルは、試作を動かした機械の実行記録にあります）`,
+        `- ブランチに載せなかった証拠: \`${path}\`（${reasons.join("・")}。${r.status === "passed" ? "元のファイルは、試作を動かした機械の実行記録にあります" : "作業役がコミットしていたので、試作を push していません"}）`,
       );
     }
     return lines.join("\n").trimEnd();

@@ -83,6 +83,7 @@ test("git の読めない組は渡さず、読める組は残す", () => {
   const { GIT_CONFIG_VALUE_0: _, ...broken } = config([HEADER, "x"], ["gc.auto", "0"]);
   assert.deepEqual(gitConfigOf(seal(broken)), config(["gc.auto", "0"]));
   assert.deepEqual(gitConfigOf(seal({ ...config(["gc.auto", "0"]), GIT_CONFIG_COUNT: "x" })), {});
+  assert.deepEqual(gitConfigOf(seal({ ...config(["gc.auto", "0"]), GIT_CONFIG_COUNT: "" })), {});
   // 数の外にある組は、git が読まない
   assert.deepEqual(gitConfigOf(seal({ ...config([HEADER, TOKEN]), GIT_CONFIG_COUNT: "0" })), {});
 });
@@ -158,18 +159,20 @@ test("git の認証情報の値は、どの渡し方でも伏せ、助けの名�
       ["credential.helper", `!f() { echo password=${TOKEN}; }; f`],
       ["credential.helper", "osxkeychain"],
       ["http.extraheader", "X-Trace: on"],
+      ["http.extraheader", "X-Env: production"],
     ),
     { GIT_CONFIG_PARAMETERS: `'url.https://bot:${TOKEN}b%21@h.test/.insteadof'='https://h.test/'` },
   );
   assert.equal(redact(`<${TOKEN}>`), "<[REDACTED:GIT_CONFIG]>");
   assert.equal(redact(`<${TOKEN}b!>`), "<[REDACTED:GIT_CONFIG]>");
-  assert.equal(redact("osxkeychain on X-Trace"), "osxkeychain on X-Trace");
+  assert.equal(redact("osxkeychain on production"), "osxkeychain on production");
 });
 
 test("setup が落ちたときの案内に、git の認証情報を渡していないことを値なしで足す", () => {
   const env = config([HEADER, `AUTHORIZATION: basic ${BASIC}`]);
   assert.match(withheldTokensNote(env) ?? "", /git の認証情報は、コマンドに渡していません/);
   const both = withheldTokensNote({ ...env, NPM_TOKEN: "secret" }) ?? "";
+  assert.match(both, /SSH のエージェント/);
   assert.match(both, /OKLOOM_READ_NPM_TOKEN[\s\S]*git の認証情報/);
   assert.ok(!both.includes(BASIC));
   assert.equal(withheldTokensNote(config(["safe.directory", "*"])), null);

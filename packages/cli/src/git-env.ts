@@ -168,7 +168,11 @@ function secretsOf({ key, value }: Entry): string[] {
       .trim()
       .split(/\s+/);
     const token = rest.at(-1) ?? scheme;
-    found.push(token);
+    // 認証に見えない名前のヘッダーの、英単語だけの値（`X-Env: production` など）は伏せない。伏せると出力が読めなくなる
+    const name = value.slice(0, Math.max(value.indexOf(":"), 0));
+    if (/auth|token|key|secret|cookie|pass/i.test(name) || !/^[A-Za-z]+$/.test(token)) {
+      found.push(token);
+    }
     if (scheme.toLowerCase() === "basic") {
       found.push(...secretsOfUserinfo(Buffer.from(token, "base64").toString("utf8")));
     }

@@ -57,7 +57,7 @@ import {
 import { createE2eTurn, type E2eTurn } from "./gate.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { openForge } from "./open-forge.ts";
-import { unsafeReasons } from "./outgoing.ts";
+import { createOutgoing, unsafeReasons } from "./outgoing.ts";
 import {
   adrDocument,
   adrPathOf,
@@ -91,7 +91,12 @@ import {
 } from "./poc.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { productionCommandsIn } from "./production-commands.ts";
-import { splitEvidence } from "./publishable-evidence.ts";
+import {
+  committedEvidence,
+  MAX_CHECKED_BYTES,
+  splitEvidence,
+  type WithheldEvidence,
+} from "./publishable-evidence.ts";
 import { knownCostsUsd, RUN_RECORD_VERSION, readRunRecords, runsDirOf } from "./records.ts";
 import { claimLockName, LockError, originLocks } from "./remote-lock.ts";
 import { originRemote } from "./repo-remote.ts";
@@ -680,6 +685,29 @@ async function buildPrototype(
     return known.length === 0 ? null : known.reduce((sum, c) => sum + c, 0);
   };
   const headOf = (): string => git(["rev-parse", "HEAD"], worktree);
+  // 作業役が自分でコミットした証拠も、載せてよいかを確かめる（#447）。検証ゲートは管理下の証拠を断るが、作れなかった試作と、
+  // 後のコミットで消した証拠は、ここで見つける
+  const evidenceIn = (head: string): readonly WithheldEvidence[] =>
+    splitEvidence(
+      committedEvidence({
+        worktree,
+        base: baseCommit,
+        head,
+        paths: config.e2e.evidence.map((path) =>
+          projectDir === "." ? path : `${projectDir}/${path}`,
+        ),
+      }),
+      { cwd: worktree, env },
+    ).withheld;
+  /** 載せなかった証拠を、名前も伏せて端末に出す */
+  const tellWithheld = (withheld: readonly WithheldEvidence[], place: string): void => {
+    const outgoing = createOutgoing({ cwd: worktree, env });
+    for (const { path, reasons } of withheld) {
+      output.stderr(
+        `証拠 ${outgoing(path, { markdown: false })} は、ブランチに載せませんでした（${reasons.join("・")}）。${place}に残っています\n`,
+      );
+    }
+  };
   /** head がベースから進んでいれば push する。push したブランチを返す */
   const pushIfCommitted = (head: string): string | null => {
     if (head === baseCommit) return null;
@@ -706,9 +734,12 @@ async function buildPrototype(
   const failed = (reason: string): number => {
     let pushed: string | null = null;
     let head: string | null = null;
+    let withheld: readonly WithheldEvidence[] = [];
     try {
       head = headOf();
-      pushed = pushIfCommitted(head);
+      withheld = evidenceIn(head);
+      if (withheld.length === 0) pushed = pushIfCommitted(head);
+      else tellWithheld(withheld, `試作は push せず、worktree（${worktree}）のブランチ`);
     } catch (error) {
       output.stderr(`作れなかった試作を push できませんでした: ${messageOf(error)}\n`);
     }
@@ -721,6 +752,7 @@ async function buildPrototype(
       commit: pushed === null ? null : head,
       metrics: readMetrics(null, poc.metrics),
       screenshots: [],
+      ...(withheld.length === 0 ? {} : { withheld }),
       costUsd: cost(),
       durationMs: log.record.durationMs,
       summary: "",
@@ -729,11 +761,21 @@ async function buildPrototype(
   };
   const passed = async (passedResult: PassedResult): Promise<number> => {
     const { gate } = passedResult;
+    if (evidenceIn(passedResult.headCommit).length > 0) {
+      const reason =
+        "作業役のコミットの履歴に、公開しないほうがよい証拠があるので、push しませんでした";
+      finish("needs_human", reason);
+      return failed(reason);
+    }
     // 合格した証拠を試作のブランチにコミットする（スクリーンショットを Issue から見られるように）
     const evidence = gate.evidence.filter((file) => file.path.startsWith(POC_EVIDENCE_DIR));
     // 公開しないほうがよいものが見つかったファイルは載せない（#447）
     const { publishable, withheld } = splitEvidence(
-      evidence.map((file) => ({ ...file, content: readFileSync(join(gate.outDir, file.stored)) })),
+      evidence.map((file) => ({
+        ...file,
+        content:
+          file.bytes > MAX_CHECKED_BYTES ? null : readFileSync(join(gate.outDir, file.stored)),
+      })),
       { cwd: worktree, env },
     );
     // 作業ツリーには写し戻さず、判定したコミットの上に証拠だけを載せる（#439）
@@ -775,16 +817,17 @@ async function buildPrototype(
         .map((file) => `${prefixPath}${file.path}`),
       ...(withheld.length === 0
         ? {}
-        : { withheld: withheld.map((w) => ({ ...w, path: `${prefixPath}${w.path}` })) }),
+        : {
+            withheld: withheld.map((w) => ({ ...w, path: `${prefixPath}${w.path}` })),
+            ...(publishable.some((file) => file.path !== POC_METRICS_FILE)
+              ? {}
+              : { evidenceMissing: true as const }),
+          }),
       costUsd: cost(),
       durationMs: log.record.durationMs,
       summary: passedResult.evaluation?.verdict?.summary ?? passedResult.workerSummary,
     };
-    for (const { path, reasons } of withheld) {
-      output.stderr(
-        `証拠 ${path} は、ブランチに載せませんでした（${reasons.join("・")}）。実行記録（${gate.outDir}）に残っています\n`,
-      );
-    }
+    tellWithheld(withheld, `実行記録（${gate.outDir}）`);
     output.stdout(`試作を push しました: ${branch}\n`);
     return 0;
   };
