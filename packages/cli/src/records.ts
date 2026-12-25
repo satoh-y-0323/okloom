@@ -1896,10 +1896,24 @@ function approvalOf(value: unknown, path: string): ApprovalRecord {
 
 function ciExpectationOf(value: unknown, path: string): CiExpectation {
   const c = objectAt(value, path);
+  const unnamedPath = `${path}.unnamed`;
+  const unnamed = c.unnamed === undefined ? null : objectAt(c.unnamed, unnamedPath);
   return {
     verdict: oneOf(c, "verdict", path, CI_VERDICTS),
     requiredChecks: stringsAt(c, "requiredChecks", path),
     workflows: stringsAt(c, "workflows", path),
+    // ここから removed までは、足す前の記録にはない（#453）
+    pushWorkflows: c.pushWorkflows === undefined ? [] : stringsAt(c, "pushWorkflows", path),
+    countsPush: c.countsPush === undefined ? false : booleanAt(c, "countsPush", path),
+    unnamed:
+      unnamed === null
+        ? { pullRequest: 0, push: 0, knownNames: [] }
+        : {
+            pullRequest: integerAt(unnamed, "pullRequest", unnamedPath, 0),
+            push: integerAt(unnamed, "push", unnamedPath, 0),
+            knownNames: stringsAt(unnamed, "knownNames", unnamedPath),
+          },
+    removed: c.removed === undefined ? [] : stringsAt(c, "removed", path),
     reasons: stringsAt(c, "reasons", path),
   };
 }

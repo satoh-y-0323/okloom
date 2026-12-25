@@ -290,6 +290,9 @@ export function nextMergeStep(
     return { kind: "stop", reason: `PR に \`${LABEL_NEEDS_REVIEW}\` が付いていました` };
   }
   if (view.isDraft) return { kind: "stop", reason: "PR が下書きに戻されていました" };
+  if (expected.ci.kind === "hand_off") {
+    return { kind: "hand_off", outcome: "escalated", reason: expected.ci.reason };
+  }
   if (view.headRefOid !== expected.headCommit) {
     return { kind: "wait", reason: "置き場所が PR の head の更新を反映するのを待っています" };
   }
@@ -392,14 +395,19 @@ const NO_FORGE_CI: CiExpectation = {
   verdict: "none",
   requiredChecks: [],
   workflows: [],
+  pushWorkflows: [],
+  countsPush: false,
+  unnamed: { pullRequest: 0, push: 0, knownNames: [] },
+  removed: [],
   reasons: ["Issue と PR の置き場所が CI を待つ機能を持ちません"],
 };
 
 /**
  * push したコミットに CI が来るはずかを決める材料を読む（ci-expectation.ts）。必須チェックは置き場所の口の ci で、ワークフローと
- * 外部の CI の定義とコミットのメッセージは git で、そのコミットから読む
+ * 外部の CI の定義とコミットのメッセージは git で、そのコミットから読む。base は、取り込んだベースのコミット（PR で
+ * なくなった CI の定義を見分ける）
  */
-function readCiExpectation(options: AutoMergeOptions, commit: string): CiExpectation {
+function readCiExpectation(options: AutoMergeOptions, base: string, commit: string): CiExpectation {
   const ci = options.forge.ci;
   // CI を待つ材料を持たない置き場所（口の任意の機能。forge.ts）では、CI は来ないものとして待たない
   if (ci === undefined) return NO_FORGE_CI;
@@ -412,21 +420,22 @@ function readCiExpectation(options: AutoMergeOptions, commit: string): CiExpecta
   }
   // CI の定義の読み方は置き場所ごと（GitHub Actions・GitLab CI。ci-expectation.ts の CiDefinitions）
   const definitions = ci.definitions;
-  const files = git(
-    ["ls-tree", "-r", "-z", "--name-only", commit, "--", ...definitions.paths()],
-    options.worktree,
-  )
-    .split("\0")
-    .filter((file) => file !== "");
+  const filesAt = (ref: string): string[] =>
+    git(["ls-tree", "-r", "-z", "--name-only", ref, "--", ...definitions.paths()], options.worktree)
+      .split("\0")
+      .filter((file) => file !== "");
+  const files = filesAt(commit);
   const workflows = definitions.triggers(
     files,
     (file) => git(["show", `${commit}:${file}`], options.worktree),
     options.baseBranch,
+    options.branch,
   );
   return judgeCiExpectation({
     required,
     workflows,
     externalCi: definitions.externalCi(files),
+    removed: definitions.definitionFiles(filesAt(base)).filter((file) => !files.includes(file)),
     skipCi: definitions.skipCi(git(["log", "-1", "--format=%B", commit], options.worktree)),
     definitions,
   });
@@ -893,8 +902,8 @@ async function mergeRounds(
         git(["push", "--quiet", REMOTE, `${commit}:refs/heads/${options.branch}`], worktree);
         prCommit = commit;
       }
-      // CI が来るはずかを、時間ではなく状態（必須チェックと pull_request で動くワークフロー）で決める（M7 #244）
-      const expectation = readCiExpectation(options, commit);
+      // CI が来るはずかを、時間ではなく状態（必須チェックと、pull_request か作業ブランチへの push で動くワークフロー）で決める（M7 #244）
+      const expectation = readCiExpectation(options, base, commit);
       ci = expectation;
       output.stdout(`自動マージ ${round} 巡目：${formatCiExpectation(expectation)}\n`);
       let lastWait = "";

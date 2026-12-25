@@ -143,9 +143,11 @@ export type FakeGhCheck = {
   readonly hiddenViews?: number;
   /**
    * このチェックを動かすワークフローの名前。gh run list --commit が、同じ名前のチェックをまとめて
-   * pull_request の実行 1 つとして返す（チェックがすべて終われば completed、1 つでも FAILURE なら failure）
+   * event の実行 1 つとして返す（チェックがすべて終われば completed、1 つでも FAILURE なら failure）
    */
   readonly workflow?: string;
+  /** ワークフローを動かした出来事（既定 "pull_request"） */
+  readonly event?: "pull_request" | "push";
 };
 
 export type FakeGhPullRequest = {
@@ -763,13 +765,15 @@ function handle(statePath: string): void {
     const groups = new Map<string, FakeGhCheck[]>();
     for (const check of pr === undefined ? [] : visibleChecks(state, pr)) {
       if (check.workflow === undefined) continue;
-      groups.set(check.workflow, [...(groups.get(check.workflow) ?? []), check]);
+      const key = JSON.stringify([check.workflow, check.event ?? "pull_request"]);
+      groups.set(key, [...(groups.get(key) ?? []), check]);
     }
-    const runs = [...groups].map(([workflowName, checks]) => {
+    const runs = [...groups].map(([key, checks]) => {
+      const [workflowName, event] = JSON.parse(key) as [string, string];
       const pending = checks.some((check) => (pr?.views ?? 0) <= (check.pendingViews ?? 0));
       const full: Record<string, unknown> = {
         workflowName,
-        event: "pull_request",
+        event,
         headSha: commit,
         status: pending ? "in_progress" : "completed",
         conclusion: pending
