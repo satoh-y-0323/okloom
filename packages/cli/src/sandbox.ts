@@ -32,6 +32,7 @@ import { fileURLToPath } from "node:url";
 import { boundChild } from "./bounded-child.ts";
 import type { Mode, SandboxOutsideStage, SandboxSettings } from "./config.ts";
 import { HOOK_RECORDS_DIR } from "./config.ts";
+import { markLeftOpen } from "./left-open.ts";
 import {
   type LockFiles,
   type LockReader,
@@ -261,6 +262,8 @@ const DENIED_LIMIT = 50;
 /** settle が、届かない印を起こし直すまでの間と、あきらめる安全の上限（ミリ秒） */
 const MARK_RETRY_MS = 1_000;
 const SETTLE_LIMIT_MS = 15_000;
+/** srt の片付けを待つ安全の上限。終わらない片付けで、閉じる Issue と次に開く Issue を止めない（docs/decisions.md「#461」） */
+const RELEASE_LIMIT_MS = 60_000;
 
 /** run.json の sandbox の、1 つのコマンドの記録 */
 export type SandboxCommandRecord = {
@@ -393,8 +396,16 @@ export type SandboxSession = {
    * ほかの OS と observe（macOS では書き込みの記録が出ない）では何もしない
    */
   settle(): Promise<void>;
-  /** 終わりに 1 回。違反の記録を写してから、最後のセッションなら srt を片付ける */
-  close(): Promise<void>;
+  /**
+   * 使えていた srt を使えなかったか（record の lost）を、ここで決める。承認判定の前に呼び、判定と run.json の値を同じに
+   * する。呼ぶまでは、後からほかの Issue で使えたと分かれば変わる（docs/decisions.md「#461」）
+   */
+  decideLost(): void;
+  /**
+   * 終わりに 1 回。違反の記録を写してから、最後のセッションなら srt を片付ける。srt を片付けられなくても例外にせず、理由を
+   * 返す。片付けたか、ほかのセッションが使っていれば null
+   */
+  close(): Promise<string | null>;
 };
 
 /** 中で落ちたコマンドの直し方。unsupported なら、サンドボックスの中では動かないと分かっている（作業役には直せない） */
@@ -444,6 +455,8 @@ export type OpenSandboxOptions = {
   readonly outside?: OutsideProbe;
   /** テスト用。settle が印を待つ安全の上限（ミリ秒） */
   readonly settleLimitMs?: number;
+  /** テスト用。srt の片付けを待つ安全の上限（ミリ秒） */
+  readonly releaseLimitMs?: number;
 };
 
 /** 作業役のコマンドから防げていないこと。enforce・observe の記録と docs/architecture.md 7 章に同じことを書く */
@@ -834,6 +847,8 @@ type StartFailure = {
   readonly reason: string;
   readonly srt: SrtUse | null;
   readonly manager?: Manager;
+  /** 前の片付けが上限までに終わらず、始めなかった */
+  readonly stuck?: true;
 };
 
 /**
@@ -845,26 +860,68 @@ type SharedUse = {
   readonly started: Promise<Shared | StartFailure>;
 };
 let current: SharedUse | null = null;
-/** 前の srt の片付けの終わり。失敗しても、次に開くものは始め直す（使えるかは開くときに確かめる） */
+/** 前の srt の片付けの終わり。失敗しても、次に開くものは始め直す（使えるかは開くときに確かめる）。終わらない間は始めない */
 let released: Promise<void> = Promise.resolve();
 /** このプロセスで一度は包めた srt。ここにあるのに包めなければ、環境のせいではない */
 const workedManagers = new WeakSet<Manager>();
 
+/** 終わりを、上限まで待つ。上限を過ぎたら false。失敗は投げる */
+async function endsWithin(work: Promise<void>, limitMs: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<false>((done) => {
+    timer = setTimeout(() => done(false), limitMs);
+  });
+  try {
+    return await Promise.race([work.then(() => true as const), limit]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** 前の片付けが終わってから始める。上限までに終わらなければ、重ねて始めずに、使えないことにする */
+async function startAfter(
+  before: Promise<void>,
+  limitMs: number,
+  srt: () => SrtUse,
+  start: () => Promise<Shared | StartFailure>,
+): Promise<Shared | StartFailure> {
+  if (await endsWithin(before, limitMs)) return start();
+  return {
+    reason: `前の Issue のサンドボックスの片付けが ${limitMs / 1000} 秒を過ぎても終わらないので、srt を始められません`,
+    srt: srt(),
+    stuck: true,
+  };
+}
+
 /** 利用者として加わる。待たずに数えるので、この後にほかの利用者が外れても片付かない */
-function joinShared(user: object, start: () => Promise<Shared | StartFailure>): SharedUse {
-  current ??= { users: new Set(), started: released.then(start) };
+function joinShared(
+  user: object,
+  start: (before: Promise<void>) => Promise<Shared | StartFailure>,
+): SharedUse {
+  current ??= { users: new Set(), started: start(released) };
   current.users.add(user);
   return current;
 }
 
-/** 利用者から外れ、最後の 1 件なら片付けを終わりまで待つ。同じ利用者が 2 回外れても、1 回と数える */
-async function leaveShared(use: SharedUse, user: object): Promise<void> {
-  if (!use.users.delete(user) || use.users.size > 0) return;
+/**
+ * 利用者から外れ、最後の 1 件なら片付けの終わりを上限まで待つ。同じ利用者が 2 回外れても、1 回と数える。片付けられなくても
+ * 例外にせず、その理由を返す（この Issue の結末は決まっている）
+ */
+async function leaveShared(use: SharedUse, user: object, limitMs: number): Promise<string | null> {
+  if (!use.users.delete(user) || use.users.size > 0) return null;
   // 片付けの終わりを控えてから待つ。ここまでの間に、ほかの利用者は加われない
   current = null;
   const done = use.started.then((srt) => ("reason" in srt ? undefined : srt.manager.reset()));
-  released = done.catch(() => {});
-  await done;
+  // 前の片付けが終わらずに始められなかったときは、その片付けの終わりを引き続き待たせる
+  const before = released;
+  released = done.catch(() => {}).then(() => before);
+  try {
+    if (await endsWithin(done, limitMs)) return null;
+  } catch (error) {
+    return `サンドボックスの片付けに失敗しました: ${messageOf(error)}`;
+  }
+  markLeftOpen();
+  return `サンドボックスの片付けが ${limitMs / 1000} 秒を過ぎても終わらないので、待つのをやめました`;
 }
 
 /** openSandbox が使う SandboxManager の関数。1 つでもなければ、形の違う版として使わない */
@@ -1080,6 +1137,7 @@ function plainSession(
     observedHosts: [],
     unverified: status === "off" ? [] : unverifiedOf(settings, platform, srt),
   };
+  let lost: boolean | null = null;
   return {
     status,
     wrapper: () => null,
@@ -1091,11 +1149,14 @@ function plainSession(
     outside: () => {},
     unrouted: () => {},
     record: () =>
-      worked()
+      (lost ?? worked())
         ? { ...record, lost: true, unverified: [SANDBOX_LOST, ...record.unverified] }
         : record,
     settle: async () => {},
-    close: async () => {},
+    decideLost: () => {
+      lost ??= worked();
+    },
+    close: async () => null,
   };
 }
 
@@ -1161,17 +1222,18 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     return plainSession(mode, "unavailable", platform, unsupported, settings);
 
   const user = {};
-  const use = joinShared(user, () =>
-    startShared(
-      mode,
-      settings.deny,
-      platform,
-      options.loadSrt ?? loadSrt,
-      options.srtVersion ?? installedSrtVersion,
+  const limitMs = options.releaseLimitMs ?? RELEASE_LIMIT_MS;
+  const readVersion = options.srtVersion ?? installedSrtVersion;
+  const use = joinShared(user, (before) =>
+    startAfter(
+      before,
+      limitMs,
+      () => ({ version: readVersion(), required: SRT_VERSION }),
+      () => startShared(mode, settings.deny, platform, options.loadSrt ?? loadSrt, readVersion),
     ),
   );
-  /** srt を使わないことにして、利用者から外れる。使えない srt の片付けの失敗は、使えなかった理由を隠さないように捨てる */
-  const leave = (): Promise<void> => leaveShared(use, user).catch(() => {});
+  /** srt を使わないことにして、利用者から外れる。片付けられなかった理由は、使えなかった理由を隠さないように捨てる */
+  const leave = (): Promise<string | null> => leaveShared(use, user, limitMs);
   try {
     const srt = await use.started;
     const unusable = async (
@@ -1181,14 +1243,18 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
       await leave();
       return plainSession(mode, "unavailable", platform, reason, settings, srt.srt, worked);
     };
-    if ("reason" in srt) return await unusable(srt.reason);
+    if ("reason" in srt) {
+      return srt.stuck === true
+        ? await unusable(srt.reason, () => true)
+        : await unusable(srt.reason);
+    }
     if (srt.mode !== mode) {
       return await unusable(
         `同じ実行の中で、ほかの Issue がサンドボックスを ${srt.mode} で動かしています`,
         () => true,
       );
     }
-    return await openShared(options, srt, unusable, () => leaveShared(use, user));
+    return await openShared(options, srt, unusable, leave);
   } catch (error) {
     await leave();
     throw error;
@@ -1200,7 +1266,7 @@ async function openShared(
   options: OpenSandboxOptions,
   srt: Shared,
   unusable: (reason: string) => Promise<SandboxSession>,
-  release: () => Promise<void>,
+  release: () => Promise<string | null>,
 ): Promise<SandboxSession> {
   const platform = options.platform ?? process.platform;
   const { mode, settings } = options;
@@ -1767,8 +1833,10 @@ async function openShared(
       };
     },
     settle,
+    // 包めているので、決めることはない
+    decideLost: () => {},
     async close() {
-      if (closed) return;
+      if (closed) return null;
       await settle();
       closed = true;
       unsubscribe();
@@ -1780,7 +1848,7 @@ async function openShared(
           // 片付けられなくても結末は変えない（okloom clean が消す）
         }
       }
-      await release();
+      return release();
     },
   };
   return session;

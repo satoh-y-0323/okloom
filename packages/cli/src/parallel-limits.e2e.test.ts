@@ -1,6 +1,6 @@
 /**
  * ビルドした CLI（dist/okloom.js）の `okloom run` で、Issue 単位の並列（decisions.md「M5 #168」）のうち、同時に進める数を
- * 絞る場面を通す：1 件が人に回っても、1 件がログを書けずに戻っても（#461）、ほかの Issue は統合まで進むこと・上限を設定の maxParallelIssues で変えられること。
+ * 絞る場面を通す：1 件が人に回っても、1 件がログを、1 件が実行記録を書けずに戻っても（#461）、ほかの Issue は統合まで進むこと・上限を設定の maxParallelIssues で変えられること。
  * 同時に進めて統合する本筋は parallel.e2e.test.ts、プロファイルが waterfall なら 1 件だけを進めることは
  * run-modes.e2e.test.ts。共通の準備は testing/parallel-e2e-fixture.ts（#360）
  */
@@ -18,18 +18,19 @@ import {
   worker,
 } from "./testing/parallel-e2e-fixture.ts";
 
-test("並列：1 件が人に回り、1 件がコマンドのログを書けずに戻っても、ほかの Issue は統合まで進む。上限は設定の maxParallelIssues で変えられる", async (t) => {
-  const f = fixture("one-fails", { maxParallelIssues: 4 }, () => ({
+test("並列：1 件が人に回り、1 件がコマンドのログを、1 件が実行記録を書けずに戻っても、ほかの Issue は統合まで進む。上限は設定の maxParallelIssues で変えられる", async (t) => {
+  const f = fixture("one-fails", { maxParallelIssues: 5 }, () => ({
     // check が中身を出力し、#3 の作業役の書いた行でログの書き込みが失敗する
     "app/check.mjs":
       'import { readFileSync } from "node:fs";\nconsole.log(readFileSync("src/list.txt", "utf8"));\n',
   }));
-  f.gh([issueOf(1), issueOf(2), issueOf(3), issueOf(4), issueOf(5)]);
+  f.gh([issueOf(1), issueOf(2), issueOf(3), issueOf(4), issueOf(5), issueOf(6)]);
   const result = await f.run(
     {
-      // #1 と #4 の作業役はコミットを作らずに終える（人に回る）
+      // #1 の作業役はコミットを作らずに終える（人に回る）
       [keyOf(1)]: [{ ...worker(1, "one"), writeFiles: {}, commands: [] }],
-      [keyOf(4)]: [{ ...worker(4, "four"), writeFiles: {}, commands: [] }],
+      [keyOf(4)]: [worker(4, "four"), evaluator],
+      [keyOf(5)]: [worker(4, "five"), evaluator],
       [keyOf(2)]: [worker(2, "two"), evaluator],
       [keyOf(3)]: [worker(3, "no-space")],
     },
@@ -37,12 +38,14 @@ test("並列：1 件が人に回り、1 件がコマンドのログを書けず�
     {
       NODE_OPTIONS: `--import=${new URL("./testing/fail-log-writes.ts", import.meta.url).href}`,
       TEST_FAIL_LOG_WRITES: "no-space",
+      // #4 の run.json は、最初の試行を残すときから書けない。#5 は、PR を作った後から書けない
+      TEST_FAIL_RECORD_WRITES: '"number": 4,[^]*"attempt": 1|"number": 5,[^]*"pullRequest": "',
     },
   );
   assert.equal(result.status, 1, result.detail);
   assert.match(
     result.stdout,
-    /4 件の Issue（#1・#2・#3・#4）を同時に進めます（上限 4 件）/,
+    /5 件の Issue（#1・#2・#3・#4・#5）を同時に進めます（上限 5 件）/,
     result.detail,
   );
   assert.match(
@@ -62,11 +65,35 @@ test("並列：1 件が人に回り、1 件がコマンドのログを書けず�
   assert.equal(unwritable.status, "returned", result.detail);
   assert.equal(unwritable.environmentFailure?.kind, "log_unwritable", result.detail);
   assert.match(unwritable.reason ?? "", /check-1\.log.*ENOSPC/, result.detail);
-  assert.equal(runsOf(f).length, 4);
+  assert.match(
+    result.stdout,
+    /^ {2}Issue #4: 取り込む前に戻しました.*終了コード 1$/m,
+    result.detail,
+  );
+  assert.match(
+    result.stderr,
+    /^\[#4\] okloom: 実行記録（run\.json）を書けませんでした（ENOSPC）/m,
+    result.detail,
+  );
+  // PR を作った後なら、Issue は戻さず、自動マージしないで PR を人に回す
+  assert.match(
+    result.stderr,
+    /^\[#5\] okloom: 実行記録（run\.json）.*自動マージせずに/m,
+    result.detail,
+  );
+  const handedOff = (f.state().pullRequests ?? []).filter((pr) =>
+    pr.labels?.includes("okloom:needs-review"),
+  );
+  assert.deepEqual(
+    handedOff.map((pr) => pr.state ?? "OPEN"),
+    ["OPEN"],
+    result.detail,
+  );
+  assert.equal(runsOf(f).length, 5);
   const issues = f.state().issues;
   assert.ok(issues.find((i) => i.number === 1)?.labels.includes("okloom:needs-human"));
-  // 戻した #3 と、上限を超えて取り込まなかった #5
-  for (const number of [3, 5]) {
+  // 戻した #3・#4 と、PR を作った #5、上限を超えて取り込まなかった #6
+  for (const number of [3, 4, 5, 6]) {
     assert.deepEqual(issues.find((i) => i.number === number)?.labels, ["okloom", "example:app"]);
   }
   assert.equal(

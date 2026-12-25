@@ -217,6 +217,7 @@ import {
   type LaunchedBy,
   type PerfAttemptSummary,
   packRecordsOf,
+  RUN_RECORD_FILE,
   RUN_RECORD_VERSION,
   type RunRecord,
   type RunStatus,
@@ -256,7 +257,14 @@ import {
   type StageRewrites,
   stageRewrites,
 } from "./rewrites.ts";
-import { LogWriteError, makeDirInside, writeJsonRecord, writeRecord } from "./safe-write.ts";
+import {
+  LogWriteError,
+  logWriteErrorOf,
+  makeDirInside,
+  UnsafePathError,
+  writeJsonRecord,
+  writeRecord,
+} from "./safe-write.ts";
 import {
   ClaudePlaceError,
   type CommandWrapper,
@@ -557,15 +565,30 @@ type RetryTarget = {
   readonly force: boolean;
 };
 
-/** 書きかけの run.json。変えるたびに書き直す */
+/**
+ * 書きかけの run.json。変えるたびに書き直す。書けなければ、update は LogWriteError を投げて実行を止め、keep は投げずに
+ * 進む。どちらも変えた中身は覚えていて、次に書けたときに残る（docs/decisions.md「#461」）
+ */
 export class RunLog {
   #record: RunRecord;
   readonly #dir: string;
+  readonly #warn: (text: string) => void;
+  #problem: LogWriteError | null = null;
 
-  constructor(dir: string, record: RunRecord) {
+  constructor(
+    dir: string,
+    record: RunRecord,
+    warn: (text: string) => void = (text) => void process.stderr.write(text),
+  ) {
     this.#dir = dir;
     this.#record = record;
-    writeRunRecord(dir, record);
+    this.#warn = warn;
+    this.update({});
+  }
+
+  /** 最後に書けなかった理由。書けていれば null */
+  get problem(): LogWriteError | null {
+    return this.#problem;
   }
 
   get record(): RunRecord {
@@ -574,7 +597,30 @@ export class RunLog {
 
   update(change: Partial<RunRecord>): void {
     this.#record = { ...this.#record, ...change };
-    writeRunRecord(this.#dir, this.#record);
+    try {
+      writeRunRecord(this.#dir, this.#record);
+      this.#problem = null;
+    } catch (error) {
+      // 形の崩れはランナーの不具合なので、そのまま投げる
+      const { code } = error as NodeJS.ErrnoException;
+      if (code === undefined && !(error instanceof UnsafePathError)) throw error;
+      this.#problem = new LogWriteError(RUN_RECORD_FILE, error, null, "実行記録");
+      throw error instanceof UnsafePathError ? error : this.#problem;
+    }
+  }
+
+  /**
+   * 結末を決めた後の記録。書けなくても、ラベルを戻すなどの続きを止めない。書けなかったことは標準エラーに出す。書けたら true
+   */
+  keep(change: Partial<RunRecord>): boolean {
+    try {
+      this.update(change);
+      return true;
+    } catch (error) {
+      if (this.#problem === null) throw error;
+      this.#warn(`okloom: ${this.#problem.message}\n`);
+      return false;
+    }
   }
 
   /** observed・reports・traces・inspections を省けば空（observe で止めなかったもの・報告・トレースがない） */
@@ -1378,7 +1424,8 @@ function isRunnerError(error: unknown): error is Error {
     error instanceof ConfigError ||
     error instanceof LockError ||
     error instanceof WorktreeChangedError ||
-    error instanceof GitObjectError
+    error instanceof GitObjectError ||
+    logWriteErrorOf(error) !== null
   );
 }
 
@@ -1471,7 +1518,11 @@ async function runIssue(
     `worktree: ${worktree}\nブランチ: ${branch}\nスタックの注意点: ${stackNotes.reason}\n`,
   );
   output.stdout(`構成と effort: ${formatStrategy(strategy)}（${strategy.reason}）\n`);
-  const log = new RunLog(runDir, {
+  const removeOwnWorktree = (): void => {
+    removeWorktree(repoRoot, worktree, { force: true });
+    git(["branch", "-D", branch], repoRoot);
+  };
+  const first: RunRecord = {
     version: RUN_RECORD_VERSION,
     runId,
     repoRoot,
@@ -1513,7 +1564,16 @@ async function runIssue(
     vulnerability: picked.vulnerability,
     perf: null,
     staging: null,
-  });
+  };
+  let log: RunLog;
+  try {
+    log = new RunLog(runDir, first, output.stderr);
+  } catch (error) {
+    // 何も始めていないので、取り込む前に戻す
+    forge.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
+    removeOwnWorktree();
+    throw error;
+  }
   // 時間は実行を始めたとき（run.json の startedAt）から数える（decisions.md M2 #55）
   const budget = new Budget(config.budget, Date.parse(log.record.startedAt));
   // 調査キットの認証情報は、ランナーの側（情報源のコマンド）にだけ渡す。作業役・検証ゲート・評価役・hook・
@@ -1549,8 +1609,17 @@ async function runIssue(
   const returnIssue = (failure: EnvironmentFailureRecord, headCommit: string): number => {
     finish("returned", environmentFailureReason(failure), { environmentFailure: failure });
     if (headCommit === baseCommit) {
-      removeWorktree(repoRoot, worktree, { force: true });
-      git(["branch", "-D", branch], repoRoot);
+      try {
+        removeOwnWorktree();
+      } catch (error) {
+        // ディスクがいっぱいだと、git も書けずに落ちることがある。ラベルは戻す
+        if (failure.kind !== LOG_FAILURE_KIND) throw error;
+        output.stderr(
+          `okloom: worktree とブランチ ${branch} を片付けられませんでした。okloom clean で片付けてください: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+      }
+      // 片付けて空きができたら書ける
+      if (log.problem !== null && log.keep({})) output.stderr("okloom: 実行記録を書き直しました\n");
     } else {
       output.stderr(
         `作業役のコミットは手元のブランチ ${branch} に残しました（worktree は okloom clean で片付けられます）\n`,
@@ -1558,7 +1627,7 @@ async function runIssue(
     }
     const runs = readRunRecords(dirname(runDir)).runs.map((loaded) => loaded.run);
     if (shouldQuarantine(runs, issue.number)) {
-      log.update({ quarantined: true });
+      log.keep({ quarantined: true });
       forge.comment(
         issue.number,
         formatQuarantineComment(consecutiveEnvironmentFailures(runs, issue.number)),
@@ -1665,6 +1734,16 @@ async function runIssue(
     });
     return { exitCode, record: log.record };
   } catch (error) {
+    // 試行を始める前（調査キット・サンドボックスの用意）に記録を書けなければ、試行の途中と同じに戻す（decisions.md「#461」）
+    const unwritable = logWriteErrorOf(error);
+    if (unwritable !== null && log.record.status === "running") {
+      output.stderr(`okloom: ${unwritable.message}\n`);
+      const exitCode = returnIssue(
+        { role: "setup", kind: LOG_FAILURE_KIND, reason: unwritable.message },
+        git(["rev-parse", "HEAD"], worktree),
+      );
+      return { exitCode, record: log.record };
+    }
     // ランナー自身の失敗（git・gh など）。結末を記録に残してから、呼ぶ側に返す
     if (log.record.status === "running") {
       finish("failed", error instanceof Error ? error.message : String(error));
@@ -1741,7 +1820,7 @@ export function finishOf(log: RunLog, baseCommit: string, worktree: string): Fin
       // worktree が読めなくても、結末は残す
     }
     const finishedAt = new Date();
-    log.update({
+    log.keep({
       ...extra,
       status,
       reason,
@@ -2050,8 +2129,17 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     }
     // 前の段が残したキャッシュを使って検証しないよう、環境の失敗として止める（docs/decisions.md「#420」）。ログを
     // 書けないときも、作業役には直せないので同じにする（「#461」）
-    if (!(error instanceof CacheUnusableError || error instanceof LogWriteError)) throw error;
-    context.output.stderr(`okloom: ${error.message}\n`);
+    const unwritable = logWriteErrorOf(error);
+    if (!(error instanceof CacheUnusableError) && unwritable === null) throw error;
+    const reason = unwritable?.message ?? (error as CacheUnusableError).message;
+    context.output.stderr(`okloom: ${reason}\n`);
+    // クラウドに資源が残っていれば、戻さずに人に知らせる
+    const staging = context.log.record.staging ?? null;
+    if (staging?.cleanup.status === "failed") {
+      return context.outlet.handOff(
+        `途中で止めました: ${reason}。ステージングの一時環境（${staging.name}）の片付けも落ちました（${staging.cleanup.failedCommands.join("、")}）。残った資源を片付けてください。`,
+      );
+    }
     let head: string;
     try {
       head = git(["rev-parse", "HEAD"], context.worktree);
@@ -2062,15 +2150,16 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     return context.outlet.returnIssue(
       {
         role: "setup",
-        kind: error instanceof LogWriteError ? LOG_FAILURE_KIND : CACHE_FAILURE_KIND,
-        reason: error.message,
+        kind: unwritable === null ? CACHE_FAILURE_KIND : LOG_FAILURE_KIND,
+        reason,
       },
       head,
     );
   } finally {
     for (const cleanup of cleanups) cleanup();
-    await sandbox.close();
-    if (sandbox.status !== "off") context.log.update({ sandbox: sandbox.record() });
+    const problem = await sandbox.close();
+    if (problem !== null) context.output.stderr(`okloom: ${problem}\n`);
+    if (sandbox.status !== "off") context.log.keep({ sandbox: sandbox.record() });
     endWatch(context.worktree);
   }
 }
@@ -3242,21 +3331,20 @@ async function runAttempts(
             remainingMs: () => budget.status().remainingMs,
           });
           const { record: stagingRecord } = staged;
-          log.update({ staging: stagingRecord });
-          if (staged.logError !== null) {
+          log.keep({ staging: stagingRecord });
+          const unwritable = staged.logError ?? log.problem;
+          if (unwritable !== null) {
             // 片付けの結果を残してから、環境の失敗として戻す（decisions.md「#461」）
-            const { logError } = staged;
-            const left = stagingRecord.cleanup.status === "failed";
-            const summary = {
-              dir: stagingDir,
-              outcome: stagingRecord.outcome,
-              cleanup: stagingRecord.cleanup.status,
-            };
-            stagingBlocked(logError.message, summary);
-            if (!left) throw logError;
-            return handOff(
-              `ステージングの段で止めました: ${logError.message}。一時環境（${stagingRecord.name}）の片付けも落ちました（${stagingRecord.cleanup.failedCommands.join("、")}）。残った資源を片付けてください。`,
-            );
+            try {
+              stagingBlocked(unwritable.message, {
+                dir: stagingDir,
+                outcome: stagingRecord.outcome,
+                cleanup: stagingRecord.cleanup.status,
+              });
+            } catch (error) {
+              if (logWriteErrorOf(error) === null) throw error;
+            }
+            throw unwritable;
           }
           await settleAfter("staging", gateSummary, evaluatorSummary);
           stagingSummary = {
@@ -3369,6 +3457,8 @@ async function runAttempts(
         }
         // PR の本文に載せる前に、遅れて届く記録を待つ
         await sandbox.settle();
+        // 承認判定は、ここで書いた記録で決める。最後に書き直す run.json も同じ値にする（docs/decisions.md「#461」）
+        sandbox.decideLost();
         saveSandbox();
         const passedCommit = baselineUpdate?.commit ?? headCommit;
         await returnToJudged(worktree, passedCommit, setupChangesOf(setupState));
@@ -3909,7 +3999,8 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       pushed,
     );
   }
-  log.update({ pullRequest });
+  // ここからは PR があるので、記録を書けなくても、Issue を取り込む前には戻さない
+  log.keep({ pullRequest });
   forge.editLabels(summary.issue.number, { remove: [LABEL_IN_PROGRESS] });
   output.stdout(
     context.local
@@ -3921,7 +4012,24 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   let exitCode = 0;
   /** 自動マージの途中で見つけた緊急停止 */
   const found: { stop: StopRecord | null } = { stop: null };
-  if (approval.autoMerge && context.merge && !context.local) {
+  /** 記録を書けないまま、無人でマージしない */
+  const leaveToHuman = (problem: LogWriteError): void => {
+    exitCode = 1;
+    output.stderr(`okloom: ${problem.message}。自動マージせずに、PR を人に回します\n`);
+    try {
+      forge.addPullRequestLabels(pullRequest, [LABEL_NEEDS_REVIEW]);
+      forge.commentPullRequest(
+        pullRequest,
+        `Okloom は実行記録を書けなくなったので、この PR を自動マージしません（実行 ID \`${summary.runId}\`）。中身を確かめて、人がマージするか閉じてください。`,
+      );
+    } catch (error) {
+      if (!(error instanceof ForgeError)) throw error;
+      output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${error.message}\n`);
+    }
+  };
+  if (approval.autoMerge && context.merge && !context.local && log.problem !== null) {
+    leaveToHuman(log.problem);
+  } else if (approval.autoMerge && context.merge && !context.local) {
     const merge = await autoMerge({
       runId: summary.runId,
       repoRoot: context.repoRoot,
@@ -3958,7 +4066,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
         return found.stop === null ? null : formatStopReason(found.stop);
       },
     });
-    log.update({ merge });
+    log.keep({ merge });
     if (merge.status === "base_failed") exitCode = 1;
     if (merge.status === "stopped" && found.stop !== null) {
       // PR は人に回した（merge.ts）。実行は PR を作ったまま、止めたことを結末と一緒に残す
@@ -3988,6 +4096,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     );
   }
   context.finish("pr_created", null, found.stop === null ? {} : { stop: found.stop });
+  if (log.problem !== null && exitCode === 0) exitCode = 1;
   output.stdout(`実行記録: ${runDir}\n`);
   return exitCode;
 }

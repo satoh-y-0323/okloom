@@ -216,7 +216,8 @@ test("enforce のサンドボックスの中で落ちたら、ベースが壊れ
       unverified: [],
     }),
     settle: async () => {},
-    close: async () => {},
+    decideLost: () => {},
+    close: async () => null,
   });
   const runWith = (name: string, mode: "enforce" | "observe") =>
     runBaseCheck({

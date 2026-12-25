@@ -39,13 +39,33 @@ export class UnsafePathError extends Error {
 /** コマンドの出力のログを書けなかった（ディスクがいっぱいなど）。文は公開されることがあるので、手元のパスを書かない */
 export class LogWriteError extends Error {
   override name = "LogWriteError";
-  constructor(path: string, cause: unknown, note: string | null = null) {
+  constructor(
+    path: string,
+    cause: unknown,
+    note: string | null = null,
+    what = "コマンドの出力のログ",
+  ) {
     const { code, message } = cause as NodeJS.ErrnoException;
     super(
-      `コマンドの出力のログ（${basename(path)}）を書けませんでした（${code ?? message}）${note === null ? "" : `。${note}`}。ディスクの空きと、実行記録の置き場所に書けるかを確かめてください`,
+      `${what}（${basename(path)}）を書けませんでした（${code ?? message}）${note === null ? "" : `。${note}`}。ディスクの空きと、実行記録の置き場所に書けるかを確かめてください`,
       { cause },
     );
   }
+}
+
+/** ディスクの側の理由で書けないときのエラー。権限などほかの理由は、書く側の不具合かもしれないので含めない */
+const DISK_ERRORS: readonly string[] = ["ENOSPC", "EDQUOT", "EROFS", "EIO"];
+
+/**
+ * 記録を書けない環境の失敗なら、手元のパスを含まない文のエラーにして返す。ほかの失敗なら null。ディスクがいっぱいだと、
+ * ログのほか、どの記録の書き込みも失敗しうる（docs/decisions.md「#461」）
+ */
+export function logWriteErrorOf(error: unknown): LogWriteError | null {
+  if (error instanceof LogWriteError) return error;
+  if (!(error instanceof Error)) return null;
+  const { code, path } = error as NodeJS.ErrnoException;
+  if (code === undefined || !DISK_ERRORS.includes(code)) return null;
+  return new LogWriteError(path ?? "実行記録の置き場所", error, null, "記録");
 }
 
 /** 利用者が指した場所の実体。そこへ行くまでの置き方（リンク）は、利用者の決めたものに従う。まだなければそのまま返す */

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { ciProgress, judgeCiExpectation } from "./ci-expectation.ts";
 import type { PullRequestView } from "./forge.ts";
@@ -14,6 +14,7 @@ import {
   nextMergeStep,
 } from "./merge.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
+import { failRecordWrites } from "./testing/fail-log-writes.ts";
 import { fakeClock } from "./testing/fake-clock.ts";
 
 const root = mkdtempSync(join(tmpdir(), "okloom-merge-"));
@@ -263,6 +264,20 @@ test("マージの順番：取れるのは 1 つだけで、放すと次が取�
   assert.equal(got.waitedMs, 5);
   got.release();
   assert.equal(existsSync(lockPath), false);
+});
+
+test("マージの順番：印を書けなければ、持ち主を読めない印を残さずに投げる（#461）", async () => {
+  const lockPath = join(mkdtempSync(join(tmpdir(), "okloom-merge-full-")), "merge.lock");
+  const restore = failRecordWrites(/"nonce"/);
+  try {
+    await assert.rejects(acquireMergeLock(lockPath, "run-a", { pollMs: 1, timeoutMs: 1 }), {
+      code: "ENOSPC",
+    });
+  } finally {
+    restore();
+  }
+  assert.equal(existsSync(lockPath), false);
+  rmSync(dirname(lockPath), { recursive: true });
 });
 
 test("マージの順番：止まった実行（もういないプロセス）の印は消して取り直す", async () => {

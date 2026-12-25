@@ -661,6 +661,8 @@ export type CommandExit = {
   readonly overflowed?: boolean;
   /** 見張りが途中で終わり、最後まで動いたか分からない */
   readonly lost?: boolean;
+  /** ログを書けず、途中までか、まったく残っていない（ExecuteOptions の logOptional のときだけ） */
+  readonly logIncomplete?: true;
   /** コマンドが動き始めてから終わるまでの時間（ミリ秒）。見張りの用意と後始末を除くため、Windows でだけ入れる */
   readonly elapsedMs?: number;
   readonly spawnError: string | null;
@@ -797,10 +799,12 @@ async function spawnCommand(
   stderr.end();
   const note = boundNote(end, options.limits);
   if (note !== null) append(`${output === "" || output.endsWith("\n") ? "" : "\n"}(${note})\n`);
+  let logIncomplete = log === null;
   try {
     if (log !== null) await closeLog(log, logPath, note);
   } catch (error) {
     if (!optional) throw error;
+    logIncomplete = true;
   }
   return {
     exitCode: end.exitCode,
@@ -808,6 +812,7 @@ async function spawnCommand(
     timedOut: end.timedOut,
     overflowed: end.overflowed,
     lost: end.lost,
+    ...(logIncomplete ? { logIncomplete } : {}),
     ...(process.platform === "win32" ? { elapsedMs: end.elapsedMs } : {}),
     spawnError: end.spawnError,
     outputTail: output,

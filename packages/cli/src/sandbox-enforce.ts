@@ -264,7 +264,8 @@ export async function checkEnforce(options: {
     reasons.push(error instanceof Error ? error.message : String(error));
     return result("unverified", srt);
   } finally {
-    await session.close();
+    const problem = await session.close();
+    if (problem !== null) process.stderr.write(`okloom: ${problem}\n`);
   }
 }
 

@@ -1886,7 +1886,8 @@ async function runCase(
       }));
     } finally {
       scope.release();
-      await sandbox.close();
+      const problem = await sandbox.close();
+      if (problem !== null) output.stderr(`okloom: ${problem}\n`);
       if (sandbox.status !== "off" && outcome !== "aborted") gradingSandbox = sandbox.record();
     }
   } catch (error) {

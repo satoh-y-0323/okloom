@@ -1099,7 +1099,7 @@ okloom dashboard --layer company --from https://github.com/acme/okloom-company.g
 |---|---|---|
 | `okloom run` が「準備完了ではありません」と警告する | check か E2E が通らない、評価セットがない | `okloom ready` で足りない条件を確かめて直す |
 | Issue を取り込まない | ラベルが足りない、書いた人に書き込み権限がない、`okloom:needs-human` か `okloom:quarantined` が付いている、緊急停止中 | ラベルと Okloom のコメントを確かめる。`okloom stop --status` で停止を確かめる |
-| Issue が `okloom:quarantined` になった | claude が無い・未ログイン・異常終了・壊れた出力か、コマンドの出力のログを書けずに、続けて戻った | `claude` が動くか、ログインできているか、ディスクに空きがあるかを確かめ、ラベルを外す |
+| Issue が `okloom:quarantined` になった | claude が無い・未ログイン・異常終了・壊れた出力か、コマンドの出力のログや実行記録を書けずに、続けて戻った | `claude` が動くか、ログインできているか、ディスクに空きがあるかを確かめ、ラベルを外す |
 | setup で止まる | 依存のインストールが落ちる（ネットワーク・lock ファイルの食い違い） | 設定の `setup` のコマンドを手元の新しいクローンで動かして直す |
 | 画面のない Linux で、デスクトップアプリの E2E がたまに画面につながらずに落ちる（Electron では `Missing X server or $DISPLAY`） | 仮想の画面の Xvfb は、つながっているアプリがなくなるたびにリセットされ、起動の途中だった次のアプリの接続を切る | `xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset" npm run e2e` のように `-noreset` を付けて動かす。`--server-args` は既定の引数を置き換えるので、画面の大きさも書く |
 | ① の check で落ち続ける | 手元の変更が無くても落ちる check、不安定なテスト | ベースのブランチで check が通るかを確かめる |

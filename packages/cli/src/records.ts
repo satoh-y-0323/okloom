@@ -1352,6 +1352,9 @@ function stagingOf(value: unknown, path: string): StagingRecord {
         timedOut: booleanAt(st, "timedOut", stp),
         durationMs: numberAt(st, "durationMs", stp),
         log: stringAt(st, "log", stp),
+        ...(st.logIncomplete === undefined || !booleanAt(st, "logIncomplete", stp)
+          ? {}
+          : { logIncomplete: true }),
       };
     }),
     cleanup: {

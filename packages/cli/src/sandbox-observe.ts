@@ -158,7 +158,10 @@ export async function openObserver(options: {
         ...classifyHosts(seen, settings.allow),
         outside: [...outside],
       }),
-      close: () => session.close(),
+      close: async () => {
+        const problem = await session.close();
+        if (problem !== null) process.stderr.write(`okloom: ${problem}\n`);
+      },
     },
   };
 }

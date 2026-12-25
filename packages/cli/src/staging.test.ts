@@ -28,7 +28,7 @@ import {
   stagingName,
   withoutStagingAliases,
 } from "./staging.ts";
-import { failLogWrites } from "./testing/fail-log-writes.ts";
+import { failLogWrites, failRecordWrites } from "./testing/fail-log-writes.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-staging-")));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -481,7 +481,20 @@ test("デプロイのログを書けなければ、段を止めて片付けを�
     assert.match(logError?.message ?? "", /deploy-1\.log.*ENOSPC/);
     assert.equal(record.outcome, "deploy_failed");
     assert.equal(record.cleanup.status, "done");
+    assert.deepEqual(
+      record.steps.filter((step) => step.phase === "cleanup").map((step) => step.logIncomplete),
+      [true],
+    );
     assert.equal(existsSync(join(s.cloud, "okloom-test-1")), false);
+    // 段の記録を書けなくても、片付けの結果を返す
+    const restoreRecords = failRecordWrites(/"identity"/);
+    try {
+      const unsaved = await s.run({});
+      assert.equal(unsaved.record.cleanup.status, "done");
+      assert.match(unsaved.logError?.message ?? "", /ENOSPC/);
+    } finally {
+      restoreRecords();
+    }
   } finally {
     restore();
   }

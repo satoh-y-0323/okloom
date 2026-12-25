@@ -32,7 +32,13 @@ import { guardCommand } from "./leftover-processes.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { deniedCommandsIn } from "./production-commands.ts";
 import { createRedactor } from "./redact.ts";
-import { LogWriteError, makeDirInside, writeInside, writeJsonRecord } from "./safe-write.ts";
+import {
+  type LogWriteError,
+  logWriteErrorOf,
+  makeDirInside,
+  writeInside,
+  writeJsonRecord,
+} from "./safe-write.ts";
 
 /** 段の結末 */
 export const STAGING_OUTCOMES = [
@@ -78,6 +84,8 @@ export type StagingStep = {
   readonly durationMs: number;
   /** 伏せた出力のログ。段の出力先からの相対パス */
   readonly log: string;
+  /** ログを書けず、途中までか、まったく残っていない片付け（全部残っているときは省略。#461） */
+  readonly logIncomplete?: true;
 };
 
 /** 確かめのコマンドが残した証拠のファイル */
@@ -160,7 +168,7 @@ export type StagingResult = {
   readonly record: StagingRecord;
   /** 落ちたコマンドの伏せた出力の末尾（作業役に返す材料）。なければ null */
   readonly failureOutput: string | null;
-  /** デプロイか確かめの途中で、ログを書けずに止めた（片付けは動かした）。環境の失敗で、作業役には直せない */
+  /** デプロイか確かめのログか、段の記録を書けなかった（片付けは動かした）。環境の失敗で、作業役には直せない */
   readonly logError: LogWriteError | null;
 };
 
@@ -277,7 +285,14 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
       startedAt,
       durationMs: Math.max(0, now() - startedAtMs),
     };
-    writeJsonRecord(outDir, STAGING_RESULT_FILE, record);
+    try {
+      writeJsonRecord(outDir, STAGING_RESULT_FILE, record);
+    } catch (error) {
+      // 投げると、片付けの結果が呼ぶ側に伝わらない
+      const problem = logWriteErrorOf(error);
+      if (problem === null) throw error;
+      logError ??= problem;
+    }
     return { record, failureOutput, logError };
   };
 
@@ -393,10 +408,10 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
         });
       } catch (error) {
         // 投げたままにせず、デプロイしたものを片付ける
-        if (!(error instanceof LogWriteError)) throw error;
-        logError = error;
+        logError = logWriteErrorOf(error);
+        if (logError === null) throw error;
         outcome = failedOutcome(phase);
-        reason = error.message;
+        reason = logError.message;
         break run;
       }
       steps.push(stepOf(phase, command, exit, Math.max(0, now() - begun), log));
@@ -479,6 +494,7 @@ function stepOf(
     timedOut: exit.timedOut,
     durationMs,
     log,
+    ...(exit.logIncomplete === true ? { logIncomplete: true } : {}),
   };
 }
 
