@@ -288,29 +288,27 @@ test("道具を起動できない・失敗した・時間切れなら unverified
 test("道具の抑制のコメントを足した変更は unverified。前からあるものは数えず、閾値を超えていれば failed のまま（#441）", async () => {
   const withComment = (code: string, comment: string): string =>
     code.replace("{\n", `{\n  // ${comment}\n`);
-  for (const [name, comment] of [
-    ["suppress-function", "#lizard forgives"],
-    ["suppress-file", "#lizard forgive global"],
-    ["suppress-metric", "#lizard forgives(cyclomatic_complexity)"],
-    ["suppress-generated", "GENERATED CODE"],
-  ] as const) {
-    const result = await measure(
-      name,
-      { "src/a.js": SIMPLE },
-      { "src/a.js": withComment(SIMPLE, comment) },
-    );
-    assert.equal(result.status, "unverified", name);
-    assert.match(result.reason ?? "", /抑制.*src\/a\.js:2/s, name);
-    assert.deepEqual(result.complexity.suppressed, ["src/a.js:2"], name);
-  }
-
-  // ふつうのコメントは、道具と同じく抑制とみなさない
-  const plain = await measure(
-    "suppress-plain",
-    { "src/a.js": SIMPLE },
-    { "src/a.js": withComment(SIMPLE, "generated code goes to dist/") },
+  const comments = {
+    "src/file.js": "#lizard forgive global",
+    "src/function.js": "#lizard forgives",
+    "src/generated.js": "GENERATED CODE",
+    "src/metric.js": "#lizard forgives(cyclomatic_complexity)",
+    // ふつうのコメントは、道具と同じく抑制とみなさない
+    "src/plain.js": "generated code goes to dist/",
+  };
+  const files = Object.keys(comments);
+  const result = await measure(
+    "suppress",
+    Object.fromEntries(files.map((file) => [file, SIMPLE])),
+    Object.fromEntries(
+      Object.entries(comments).map(([file, comment]) => [file, withComment(SIMPLE, comment)]),
+    ),
   );
-  assert.deepEqual(plain.complexity.suppressed, []);
+  const suppressed = files.filter((file) => file !== "src/plain.js").map((file) => `${file}:2`);
+  assert.equal(result.status, "unverified");
+  assert.deepEqual([...(result.complexity.suppressed ?? [])].sort(), suppressed);
+  assert.match(result.reason ?? "", /抑制/);
+  for (const at of suppressed) assert.ok(result.reason?.includes(at), `${at}: ${result.reason}`);
 
   const kept = withComment(SIMPLE, "#lizard forgives");
   const old = await measure(

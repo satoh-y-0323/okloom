@@ -580,9 +580,13 @@ async function assertStopped(pidFile: string): Promise<void> {
   }
 }
 
-test("check が設定の上限（commandTimeoutSeconds）を超えたら、子孫ごと止めて、上限の値と変え方を示して止める（#410）", async () => {
+test("check が上限（commandTimeoutSeconds）を超えたら、子孫ごと止めて、上限の値と変え方を示して止める。上限は作業役の書き換えた設定ではなく、ベースのコミットの値を使う（#410）", async () => {
   // 上限は、コマンドが孫の PID を書き終わるより長くする
   const { repo, base, pidFile } = makeEndlessRepo({ commandTimeoutSeconds: 5 });
+  const file = join(repo, ".okloom", "config.json");
+  const config = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+  writeFileSync(file, JSON.stringify({ ...config, commandTimeoutSeconds: 86_400 }));
+  git(repo, "commit", "-q", "-am", "raise the limit");
   const output = await runStopHook(input(repo), { env: envOf(base) });
   assert.ok("decision" in output);
   assert.match(output.reason, /時間の上限（5 秒）を超えたので止めました/);
@@ -593,17 +597,6 @@ test("check が設定の上限（commandTimeoutSeconds）を超えたら、子�
     ["block"],
   );
   await assertStopped(pidFile);
-});
-
-test("上限は作業役の書き換えた設定ではなく、ベースのコミットの値を使う（#410）", async () => {
-  const { repo, base } = makeEndlessRepo({ commandTimeoutSeconds: 5 });
-  const file = join(repo, ".okloom", "config.json");
-  const config = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-  writeFileSync(file, JSON.stringify({ ...config, commandTimeoutSeconds: 86_400 }));
-  git(repo, "commit", "-q", "-am", "raise the limit");
-  const output = await runStopHook(input(repo), { env: envOf(base) });
-  assert.ok("decision" in output);
-  assert.match(output.reason, /時間の上限（5 秒）/);
 });
 
 test("作業役の締め切りが近ければ、check を動かさずに、確かめられなかったと記録して通す（#410）", async () => {
