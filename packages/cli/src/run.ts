@@ -3009,7 +3009,7 @@ async function runAttempts(
       const observed = [...observationsOf(gate, evaluation, evaluatorMode), ...qualityObserved];
       if (evaluation === null || evaluation.passed || evaluatorMode === "observe") {
         // 評価役が見たのはコミットの中身。この後にコマンドを動かすなら、setup の後の状態に戻す
-        if (perfSettings !== null || context.staging != null || gate.baselineChanges.length > 0) {
+        if (perfSettings !== null || config.staging !== null || gate.baselineChanges.length > 0) {
           settleAfter(gateSummary, evaluatorSummary, false);
         }
         // ④ 性能の改善の Issue なら、新旧の性能を比べる（decisions.md「#306」）
