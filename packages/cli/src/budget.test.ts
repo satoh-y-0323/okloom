@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   Budget,
+  baseCompareMs,
   bashTimeoutEnv,
   commandTimeoutBudgetNotice,
   evaluatorTimeoutMs,
@@ -146,7 +147,16 @@ test("自動マージの上限に足すのは、延ばした分 × コマンド�
     },
   };
   assert.equal(mergeExtraMs({ ...config, commandTimeoutSeconds: 600 }), 0);
-  assert.equal(mergeExtraMs({ ...config, commandTimeoutSeconds: 660 }), 2 * 6 * MINUTE);
+  assert.equal(mergeExtraMs({ ...config, commandTimeoutSeconds: 660 }), 3 * 6 * MINUTE);
+});
+
+test("ベースのコミットと比べる時間は、残りから評価役の分を除いたもの。残りが少なければ半分まで（#446）", () => {
+  const compare = (minutes: number, commandTimeoutSeconds = 600) =>
+    baseCompareMs({ remainingMs: minutes * MINUTE }, { commandTimeoutSeconds });
+  assert.equal(compare(100), 70 * MINUTE);
+  assert.equal(compare(100, 1200), 60 * MINUTE);
+  assert.equal(compare(40), 20 * MINUTE);
+  assert.equal(compare(0), 0);
 });
 
 test("作業役と評価役の Bash の上限は、延ばしたときだけ渡し、利用者のもっと長い値はそのままにする（#410）", () => {

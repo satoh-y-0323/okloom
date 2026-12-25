@@ -45,6 +45,7 @@ import { formatRecordedBaseline, formatterCommands } from "./baseline-format.ts"
 import { sandboxedRounds } from "./baseline-rounds.ts";
 import {
   Budget,
+  baseCompareMs,
   bashTimeoutEnv,
   commandTimeoutBudgetNotice,
   evaluatorTimeoutMs,
@@ -2370,7 +2371,7 @@ async function runAttempts(
   watchWorker(worktree, baseCommit);
   /** ゲートがベースのコミットの E2E も動かして比べたら、その結果を残し、後の回と段で使い回す（#446） */
   const noteBaseRewrites = (gate: GateResult): void => {
-    if (gate.baseRewrites?.e2e === undefined || baseRewrites.e2e !== undefined) return;
+    if (gate.baseRewrites?.e2e === undefined || gate.baseRewrites === baseRewrites) return;
     baseRewrites = gate.baseRewrites;
     log.update({ baseRewrites });
     output.stdout(
@@ -2715,7 +2716,12 @@ async function runAttempts(
       continue;
     }
 
-    // ①② 検証ゲート
+    // ①② 検証ゲート。ベースの E2E で確かめられなかった結果は、前の回から持ち越さない（#446）
+    if (baseRewrites.e2e?.paths === null) {
+      const { setup, check } = baseRewrites;
+      baseRewrites = { setup, check };
+      log.update({ baseRewrites });
+    }
     const gateDir = `gate-${attempt}`;
     const gate = await runGate({
       worktreeDir: worktree,
@@ -2735,7 +2741,12 @@ async function runAttempts(
       sandboxProbe,
       // ベースにまだ動かす E2E がないものは、比べずに人に回す（#446）
       ...(poc === null && scaffold === null && firstE2e === null
-        ? { baseRewrites: { known: baseRewrites, remainingMs: sandboxProbe.remainingMs } }
+        ? {
+            baseRewrites: {
+              known: baseRewrites,
+              remainingMs: () => baseCompareMs(budget.status(), config),
+            },
+          }
         : {}),
       // PoC の試作・新規アプリの骨組み・最初の E2E は、ランナーが組んだ設定で動かす（decisions.md「#344」「#346」「#432」）
       ...(poc === null && scaffold === null && firstE2e === null ? {} : { config }),

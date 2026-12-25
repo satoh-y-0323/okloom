@@ -799,7 +799,7 @@ async function mergeRounds(
           sandbox: options.sandbox?.session ?? null,
           baseRewrites: {
             known: options.baseRewrites,
-            remainingMs: () => Number.POSITIVE_INFINITY,
+            remainingMs: () => deadline - Date.now(),
           },
         });
         gateSummary = summarizeGate(gateDir, gate);

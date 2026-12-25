@@ -184,7 +184,10 @@ type GuardedConfig = {
   settings: Map<string, readonly string[]>;
   /** hook の状態の、worktree のパスも置き換えないままのもの。次の実行に伝える記録に使う */
   rawHooks: ReadonlyMap<string, readonly string[]>;
-  /** 作業役が動き始めたか。動く前の違いは控え直し、動いた後の違いは認めない */
+  /**
+   * この実行で、作業役（か、作業役のコミットのコード）が動き始めたか。動く前の違いは控え直し、動いた後の違いは認めない。
+   * 実行の間は戻さない（後から始まるほかの Issue にも効く）
+   */
   strict: boolean;
   /** ベースのコミットの setup が、この実行で書いた hook と hook の置き場所（HOOK_SETTINGS）。名前から、値の並び（JSON）の集まり */
   readonly baseHooks: Map<string, Set<string>>;
@@ -192,8 +195,6 @@ type GuardedConfig = {
   setupWrites: boolean | null;
   /** ベースのコミットの setup が動いている間か */
   settingBase: boolean;
-  /** いま動いているベースのコミットの setup の間に、同じ clone のほかの worktree で作業役を見ていたか */
-  workerDuringSetup: boolean;
 };
 
 /** setup が worktree ごとに違う値を書くことのある、hook とその置き場所 */
@@ -378,7 +379,6 @@ function readSettings(commonDir: string): GuardedConfig {
     baseHooks: new Map(),
     setupWrites: null,
     settingBase: false,
-    workerDuringSetup: false,
   };
 }
 
@@ -478,7 +478,7 @@ const namesOf = (names: readonly string[]): string =>
     .slice(0, 5)
     .join("、");
 
-const HOW_TO_SETTLE = `設定は \`git config --list --show-origin\` で、\`hooks/\` と \`info/\` などのファイルは git の共通ディレクトリ（ふつうは \`.git/\`）で確かめ、心当たりがなければ元に戻してください。自分で変えたもの（hook を入れる道具を動かしたときも）なら、共通ディレクトリの \`${CLONE_CHANGED_FILE}\` を消してください。元に戻すか消すまで、次の実行は Issue を取り込む前に止まります`;
+const HOW_TO_SETTLE = `設定は \`git config --list --show-origin\` で、\`hooks/\` と \`info/\` などのファイルは git の共通ディレクトリ（ふつうは \`.git/\`）で確かめ、心当たりがなければ元に戻してください。自分で変えたもの（hook を入れる道具を動かしたときや、更新された \`setup\` が書いたものも）なら、共通ディレクトリの \`${CLONE_CHANGED_FILE}\` を消してください。元に戻すか消すまで、次の実行は Issue を取り込む前に止まります`;
 
 /** 値は認証情報を含みうるので、名前（人に見せる形）と、記録ごとの乱数を足したハッシュだけを残す */
 type ChangeRecord = {
@@ -787,22 +787,20 @@ export function watchWorker(worktree: string, base: string): void {
   const { commonDir } = found;
   const entry = guardClone(commonDir);
   entry.strict = true;
-  if (entry.settingBase) entry.workerDuringSetup = true;
   watched.set(keyOf(found.root), { commonDir, base, refs: allRefs(commonDir) });
 }
 
-/** 実行の終わりに呼ぶ。設定が控えたままなら、次の実行の setup のために、違いを認める状態に戻す */
+/** Issue ごとの実行の終わりに呼ぶ。設定が控えたときから変わっていれば、次の実行に伝える記録に残す */
 export function endWatch(worktree: string): void {
   const found = lookUp(worktree);
   if (found === null) return;
   settingUp.delete(keyOf(found.root));
-  if (!watched.delete(keyOf(found.root))) return;
+  watched.delete(keyOf(found.root));
   const entry = guardedConfigs.get(keyOf(found.commonDir));
-  if (entry === undefined || realOrNull(entry.commonDir) === null) return;
+  if (entry?.strict !== true || realOrNull(entry.commonDir) === null) return;
   if ([...watched.values()].some(({ commonDir }) => commonDir === found.commonDir)) return;
   const changed = changedSettings(entry);
-  if (changed.length === 0) entry.strict = false;
-  else recordChanges(entry, changed);
+  if (changed.length > 0) recordChanges(entry, changed);
 }
 
 /** setup の順番。clone（git の共通ディレクトリ）ごとに、最後に並んだものの終わり */
@@ -812,20 +810,16 @@ const setupTurns = new Map<string, Promise<void>>();
  * ランナーが設定の setup を動かすときは、いつもここを通す。同じ clone の setup は、並べて進める Issue の間でも 1 つずつ動かす。
  *
  * code が base（worktree の中身がベースのコミットだけ）なら、直前に控えと比べ、終わったら控え直す。ほかの Issue も新しい控えを
- * 使う。同じ clone のほかの worktree で作業役を見ている間は、控え直すのを hook とその置き場所だけにする（ほかの設定は、同じ値の
- * 書き直しなら違いにならない）。candidate（作業役のコミットを含む）なら控え直さない。base の setup が書いたのと同じ hook を書いたときだけ、違いに
- * 数えない（worktree ごとに違う中身の hook を入れる道具があるため）
- *
- * idle は、作業役がもう終わっていて、この setup の間に何も動かさない worktree。作業役を見ている worktree に数えない
+ * 使う。この clone で作業役が一度でも動いた後は、控え直すのを hook とその置き場所だけにする（ほかの設定は、同じ値の
+ * 書き直しなら違いにならない）。candidate（作業役のコミットを含む）なら控え直さない。base の setup が書いたのと同じ hook を書いた
+ * ときだけ、違いに数えない（worktree ごとに違う中身の hook を入れる道具があるため）
  */
 export async function withSetupTurn<T>(
   worktree: string,
   code: "base" | "candidate",
   use: () => Promise<T>,
-  idle?: string,
 ): Promise<T> {
   const found = guardedWorktreeOf(worktree);
-  const idleRoot = idle === undefined ? undefined : guardedWorktreeOf(idle)?.root;
   if (found === null) return use();
   const turn = keyOf(found.commonDir);
   const previous = setupTurns.get(turn) ?? Promise.resolve();
@@ -847,19 +841,13 @@ export async function withSetupTurn<T>(
     const before = writeStamps(entry);
     settingUp.add(root);
     entry.settingBase = true;
-    entry.workerDuringSetup = [...watched].some(
-      ([other, { commonDir }]) =>
-        commonDir === found.commonDir &&
-        other !== root &&
-        (idleRoot === undefined || other !== keyOf(idleRoot)),
-    );
     try {
       return await use();
     } finally {
       entry.settingBase = false;
       entry.setupWrites ||= writeStamps(entry) !== before;
       const now = readSettings(entry.commonDir);
-      if (!entry.workerDuringSetup) adopt(entry, now);
+      if (!entry.strict) adopt(entry, now);
       else {
         entry.settings = withHooksOf(entry, now.settings, found.root);
         entry.rawHooks = now.rawHooks;

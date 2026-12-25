@@ -280,7 +280,9 @@ export type GateOptions = {
   /**
    * 段の書き換えと比べる、ベースのコミットの結果（rewrites.ts。docs/decisions.md「#446」）。渡せば、E2E が差分に含まれない
    * ファイルを書き換えたときに、ベースのコミットの E2E も動かして確かめる。baseMoved なら known は取り込む前のベースの結果で、
-   * それで説明できない書き換えがあるときに、いまのベースの setup・check・E2E を動かす。省略時は確かめない
+   * それで説明できない書き換えがあるときに、いまのベースの setup・check・E2E を動かす。remainingMs は、確かめ始めるときに
+   * 1 回だけ呼び、使ってよい時間を返す（後の評価役などの分を除いたもの）。使い切ったら、確かめられなかったとする。
+   * 省略時は確かめない
    */
   readonly baseRewrites?:
     | { readonly known: BaseRewrites | null; readonly remainingMs: () => number }
@@ -360,6 +362,19 @@ export function createE2eTurn(): E2eTurn {
     await previous;
     return open;
   };
+}
+
+/** 順番を limitMs まで待つ。来なければ null を返し、後で来た順番はすぐ次に渡す */
+async function turnWithin(turn: E2eTurn, limitMs: number): Promise<(() => void) | null> {
+  const taken = turn();
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), Math.min(Math.max(0, limitMs), 2 ** 31 - 1));
+  });
+  const release = await Promise.race([taken, late]);
+  clearTimeout(timer);
+  if (release === null) void taken.then((open) => open());
+  return release;
 }
 
 /** E2E のテストのファイル 1 つの、ベースからの変更 */
@@ -1118,6 +1133,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   let lastNote: SandboxFailureNote | null = null;
   /**
    * 1 つの段のコマンドを順に動かす。最初に落ちたものを返し、すべて通れば null。logSuffix はログの名前に足す。
+   * timeoutMs を関数で渡すと、コマンドごとに動かす直前に決める。
    * at を渡すと、そのディレクトリで動かし、記録を at.sink に入れる（再現テストのベースのコミット。差分テストの
    * 記録との違いも失敗に数える）。ログの名前の前に at.logPrefix を付ける
    */
@@ -1132,22 +1148,19 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   const runCommands = async (
     stage: CommandStage,
     list: readonly string[],
-    timeoutMs: number,
+    timeoutMs: number | (() => number),
     logSuffix: string,
     at?: RunAt,
   ): Promise<GateFailure | null> => {
     const run = () => runInOrder(stage, list, timeoutMs, logSuffix, at);
     if (stage !== "setup" || list.length === 0) return run();
     const cwd = at?.cwd ?? projectAbs;
-    // ベースの setup の間、この実行の作業役と、作業役のコミットのコマンドは終わっている
-    return at?.base === true
-      ? withSetupTurn(cwd, "base", run, worktreeDir)
-      : withSetupTurn(cwd, "candidate", run);
+    return withSetupTurn(cwd, at?.base === true ? "base" : "candidate", run);
   };
   const runInOrder = async (
     stage: CommandStage,
     list: readonly string[],
-    timeoutMs: number,
+    limit: number | (() => number),
     logSuffix: string,
     at: RunAt | undefined,
   ): Promise<GateFailure | null> => {
@@ -1156,6 +1169,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     const prefix = at?.logPrefix ?? "";
     for (const [index, command] of list.entries()) {
       let failure: GateFailure | null = null;
+      const timeoutMs = typeof limit === "number" ? limit : limit();
       const logFile = `logs/${prefix}${stage}${logSuffix}-${index + 1}.log`;
       const reportFile = `${REPORTS_DIR}/${prefix}${stage}-${index + 1}-baseline.json`;
       const begin = Date.now();
@@ -1391,7 +1405,10 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     const inside = insideSubmodules(worktreeDir, headCommit, counted);
     rewrites = combineRewrites([...rewrites, stageRewrites(stage, counted, own, inside)]);
   };
-  /** ベースのコミットの setup・check・E2E を、作業役のコミットと同じ順に 1 回ずつ動かし、書き換えたファイルを返す */
+  /**
+   * ベースのコミットの setup・check・E2E を、作業役のコミットと同じ順に動かし、書き換えたファイルを返す。E2E が落ちたら、
+   * 作業役のコミットと同じく 1 回だけやり直す
+   */
   const rewritesAtBase = async (remainingMs: () => number): Promise<BaseRewrites> => {
     const begin = Date.now();
     let setup: string[] | null = null;
@@ -1401,7 +1418,10 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       check,
       e2e: { paths, reason, durationMs: Date.now() - begin },
     });
-    if (remainingMs() <= 0) return done(null, "Issue の時間の上限に達しました");
+    const deadline = begin + remainingMs();
+    const left = (): number => deadline - Date.now();
+    const timeUp = "後の評価役かマージの分を除くと、比べる時間が足りませんでした";
+    if (left() <= 0) return done(null, timeUp);
     const made = addBaseWorktree(worktreeDir, options.baseRef);
     if (!made.ok) return done(null, made.error);
     const { baseDir, scratch } = made;
@@ -1422,16 +1442,28 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
           if (stage === "check") check = [];
           continue;
         }
+        const limit = options.timeoutMs?.[stage] ?? config.commandTimeoutSeconds * 1000;
+        const run = (logSuffix: string) =>
+          runCommands(stage, list, () => Math.max(1, Math.min(limit, left())), logSuffix, at);
         const release =
-          stage === "e2e" && options.e2eTurn !== undefined ? await options.e2eTurn() : null;
+          stage === "e2e" && options.e2eTurn !== undefined
+            ? await turnWithin(options.e2eTurn, left())
+            : () => {};
         let failure: GateFailure | null;
+        const first: string[] = [];
+        if (release === null) return done(null, timeUp);
         try {
-          const limit = options.timeoutMs?.[stage] ?? config.commandTimeoutSeconds * 1000;
-          const timeoutMs = Math.max(1, Math.min(limit, remainingMs()));
-          failure = await runCommands(stage, list, timeoutMs, "", at);
+          if (left() <= 0) return done(null, timeUp);
+          failure = await run("");
+          if (stage === "e2e" && failure !== null && left() > 0) {
+            first.push(...(await returnToSetup(baseDir, state)));
+            removeEvidence(baseDir, at.cwd, config);
+            failure = await run("-retry");
+          }
         } finally {
-          release?.();
+          release();
         }
+        if (failure !== null && left() <= 0) return done(null, timeUp);
         if (stage === "setup") {
           if (failure !== null) {
             return done(null, `ベースのコミットで setup が落ちました: ${failure.reason}`);
@@ -1440,14 +1472,15 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
           setup = counted(setupChangesOf(state));
           continue;
         }
-        const paths = counted(await returnToSetup(baseDir, state));
+        const again = await returnToSetup(baseDir, state);
+        const paths = counted([...new Set([...first, ...again])].sort());
         // check が落ちても、E2E は続けて動かす。作業役のコミットの check が落ちるかは、上の段で見ている
         if (stage === "check") {
           if (failure === null) check = paths;
         } else {
           return failure === null
             ? done(paths, null)
-            : done(null, `ベースのコミットで E2E が落ちました: ${failure.reason}`);
+            : done(null, `ベースのコミットで E2E がやり直しても落ちました: ${failure.reason}`);
         }
       }
       return done([], null);
@@ -1541,7 +1574,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       const left = unexplainedRewrites(rewrites, known).some(({ others }) => others.length > 0);
       baseRewrites = left ? await rewritesAtBase(remainingMs) : null;
     } else if (
-      known?.e2e === undefined &&
+      (known?.e2e?.paths ?? null) === null &&
       rewrites.some(({ stage, others }) => stage === "e2e" && others.length > 0)
     ) {
       const { e2e } = await rewritesAtBase(remainingMs);

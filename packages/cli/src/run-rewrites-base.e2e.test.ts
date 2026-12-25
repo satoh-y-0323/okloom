@@ -74,7 +74,7 @@ writeFileSync("gen.txt", "e2e\\n");`;
   ]);
   const { baseRewrites } = runOf(f, 1);
   assert.equal(baseRewrites?.e2e?.paths, null, result.detail);
-  assert.match(baseRewrites?.e2e?.reason ?? "", /E2E が落ちました/, result.detail);
+  assert.match(baseRewrites?.e2e?.reason ?? "", /E2E がやり直しても落ちました/, result.detail);
 });
 
 test("取り込んだ最新のベースで増えた書き換えは、そのベースのコミットと比べ、同じなら自動マージまで進み、違えば人に回す", () => {
@@ -107,7 +107,9 @@ test("ident の属性のあるファイルの $Id$ の中を check が書き換�
   const files = { "app/.gitattributes": "*.c ident\n", "app/id.c": "// $Id$\n" };
   const quiet = fixture("ident-quiet", files);
   quiet.gh([issueOf(1)]);
-  const change = { "id.c": "// $Id$ 2\n" };
+  // $Id$ のままのものと、中身のあるもの。直すファイルと、新しく足すファイル
+  const old = "// $Id: x.c,v 1.2 2001/02/03 someone Exp $";
+  const change = { "id.c": `${old} 2\n`, "new.c": `${old}\n`, "plain.c": "// $Id$ 2\n" };
   const passed = runSync(quiet, "app", [workerWith("ok", change), evaluator], ["--no-merge"]);
   assert.equal(passed.status, 0, passed.detail);
   assert.equal(runOf(quiet, 1).approval?.autoMerge, true, passed.detail);

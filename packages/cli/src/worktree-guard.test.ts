@@ -433,10 +433,11 @@ test("作業役の前の setup が変えた設定は控え直し、起動した�
   writeFileSync(join(gitDir, "info", "sparse-checkout"), "/x/\n");
   assert.throws(() => runGit(["status"], { cwd: worktree }), /sparse-checkout/);
   writeFileSync(join(gitDir, "info", "sparse-checkout"), "/app/\n");
-  // 実行が終われば、次の実行の setup の変更をまた受け入れる
+  // Issue の処理が終わっても、同じ実行の中では、変わった設定で git を動かさない
   endWatch(worktree);
+  assertCloneSettled(repo);
   git(worktree, "config", "core.hooksPath", ".other");
-  assert.equal(runGit(["status"], { cwd: worktree }).status, 0);
+  assert.throws(() => runGit(["status"], { cwd: worktree }), /core\.hookspath/i);
 });
 
 test("見つけた設定の違いは値を残さずに記録し、元に戻るか人が記録を消すまで、次の実行を始めない（#438）", () => {
@@ -901,7 +902,7 @@ setTimeout(() => {}, 120_000);`,
   await waitUntil("控えた接続の ssh が止まるの", () => !pidAlive(pid));
 });
 
-test("ほかの作業役が動いている間のベースの setup では、hook のほかの設定を控え直さない（#438）", async () => {
+test("作業役が一度でも動いた後のベースの setup では、hook のほかの設定を控え直さない（#438・#446）", async () => {
   const twoOf = () => {
     const at = setup();
     const other = join(at.repo, "..", "other");
@@ -916,21 +917,23 @@ test("ほかの作業役が動いている間のベースの setup では、hook
     属性: (_, common) => writeFileSync(join(common, "info", "attributes"), "* -diff\n"),
   };
   for (const [name, change] of Object.entries(changes)) {
-    // 作業役が、setup の前から動いているときと、setup の間に動き始めたとき
-    for (const early of [true, false]) {
+    // 作業役が、setup の前から動いているとき・setup の間に動き始めたとき・setup の前に終わっているとき
+    for (const when of ["前から", "間に", "終わった"]) {
       const { repo, common, worktree, other } = twoOf();
       mkdirSync(join(common, "info"), { recursive: true });
+      const early = when !== "間に";
       if (early) watchWorker(worktree, git(repo, "rev-parse", "HEAD"));
+      if (when === "終わった") endWatch(worktree);
       await assert.rejects(
         withSetupTurn(other, "base", async () => {
           if (!early) watchWorker(worktree, git(repo, "rev-parse", "HEAD"));
           change(repo, common);
         }),
         WorktreeChangedError,
-        name,
+        `${name}：${when}`,
       );
       assert.throws(() => runGit(["push", "origin", "x"], { cwd: worktree }), WorktreeChangedError);
-      endWatch(worktree);
+      endWatch(when === "終わった" ? other : worktree);
       assert.throws(() => assertCloneSettled(repo), WorktreeChangedError, name);
     }
   }

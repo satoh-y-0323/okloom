@@ -206,10 +206,30 @@ test("ident の属性のあるファイルは、$Id$ の中も比べる", () => 
   assert.match(readFileSync(file, "utf8"), /\$Id: [0-9a-f]{40} \$/);
   assert.deepEqual(strict(), []);
   writeFileSync(file, "// $Id: 書き換え $\n");
-  for (const found of [contentStatus(cwd, "HEAD"), strict()]) {
-    assert.deepEqual(found, [" M app/id.c"]);
-  }
+  assert.deepEqual(strict(), [" M app/id.c"]);
+  // 未コミットの確かめでは、git の status と同じく $Id: … $ の中を数えない。外の違いは数える
+  assert.deepEqual(contentStatus(cwd, "HEAD"), []);
+  writeFileSync(file, "// $Id: 書き換え $ 2\n");
   assert.deepEqual(contentStatus(join(cwd, "app"), "HEAD"), [" M app/id.c"]);
+});
+
+test("中身のある $Id: … $ のあるファイルを直しても足しても、コミットした後は未コミットに数えない（#446）", () => {
+  const cwd = setup();
+  const file = (name: string) => join(cwd, "app", name);
+  // ほかの版管理の形の $Id: … $ を、ident の属性より前にコミットしたファイル
+  writeFileSync(file("old.c"), "// $Id: old.c,v 1.2 2001/02/03 someone Exp $\nint a;\n");
+  git(cwd, "add", "-A");
+  git(cwd, "commit", "--quiet", "-m", "前");
+  writeFileSync(join(cwd, ".gitattributes"), "app/*.c ident\n");
+  git(cwd, "add", ".gitattributes");
+  git(cwd, "commit", "--quiet", "-m", "ident");
+  writeFileSync(file("old.c"), readFileSync(file("old.c"), "utf8").replace("int a", "int b"));
+  writeFileSync(file("new.c"), "// $Id: new.c,v 1.1 2001/02/03 someone Exp $\n");
+  assert.deepEqual(contentStatus(cwd, "HEAD").sort(), [" M app/old.c", "?? app/new.c"]);
+  git(cwd, "add", "-A");
+  git(cwd, "commit", "--quiet", "-m", "変更");
+  assert.equal(git(cwd, "status", "--porcelain"), "");
+  assert.deepEqual(contentStatus(cwd, "HEAD"), []);
 });
 
 test("grafts の案内を出さず、hook の置き場所はどの OS でもファイルを置けない所にする", () => {

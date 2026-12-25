@@ -371,7 +371,7 @@ function hasIdent(path: string): boolean {
   return data.includes("$Id:") || data.includes("$Id$");
 }
 
-/** 中身が同じか。exact でなければ、`$Id: <ID> $` の ID の違いは同じと見なす */
+/** 中身が同じか。exact でなければ、`$Id: … $` の中の違いは同じと見なす */
 function sameIdents(path: string, original: string, exact: boolean): boolean {
   const [a, b] = [readFileSync(path), readFileSync(original)];
   if (exact || a.equals(b)) return a.equals(b);
@@ -379,7 +379,7 @@ function sameIdents(path: string, original: string, exact: boolean): boolean {
     data
       .toString("latin1")
       .replaceAll("\r\n", "\n")
-      .replace(IDENT, (id) => (/^\$Id: [0-9a-f]{40}(?:[0-9a-f]{24})? \$$/.test(id) ? "$Id$" : id));
+      .replace(IDENT, () => "$Id$");
   return plain(a) === plain(b);
 }
 
@@ -393,8 +393,8 @@ function sameIdents(path: string, original: string, exact: boolean): boolean {
  * sparse なら、いまの sparse checkout の決まりで取り出さないファイルがないことも、違いに数えない。place は、一時的な index と
  * 取り出したファイルを置くディレクトリ
  *
- * git は `ident` の属性のあるファイルの `$Id: … $` の中を比べないので、そこも比べる。取り出し直したものと、バイト列で違えば違いに
- * 数える。exactIdent でなければ、git が書く形（ID だけ。前のコミットのものを含む）の違いは許す
+ * git は `ident` の属性のあるファイルの `$Id: … $` の中を比べない（コミットするときに空にするので、作業ツリーに古い中身が残って
+ * いても、正しくコミットしてある）。ほかの所は、取り出し直したものと比べる。exactIdent なら `$Id: … $` の中も、バイト列で比べる
  */
 export function contentStatus(
   worktree: string,
