@@ -125,12 +125,17 @@ test("プロセスを残す E2E は不合格にし、残ったものを止める
       "first-e2e/run.mjs": `import { spawn } from "node:child_process";
 ${e2eScript(false).replace(
   "process.exit(failed",
-  `spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: "ignore" }).unref();
+  `spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "x", "--token=abcd1234efgh5678"], { detached: true, stdio: "ignore" }).unref();
 process.exit(failed`,
 )}`,
     },
   });
-  assert.match(result.problems.join(), /プロセスが \d+ 個残っていました/);
+  // どれが残ったかが、PID とコマンド（秘密は伏せる）で分かる
+  assert.match(
+    result.problems.join(),
+    /プロセスが \d+ 個残っていました（Okloom が止めました）: .*PID \d+（.*setInterval.*--token=\[REDACTED\]/,
+  );
+  assert.doesNotMatch(result.problems.join(), /abcd1234efgh5678/);
 });
 
 test("利用者のデータの置き場所が変われば不合格にする", async () => {

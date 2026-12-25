@@ -3343,6 +3343,26 @@ Windows の check が 40 分ほどかかるようになり、上限に近い。�
 
 確かめ方：`git-env.test.ts`、`cloud-env.test.ts`、`worktree-guard.test.ts`（ランナーの fetch・push が、手元のサーバーに認証情報を送ること）、`publishable-evidence.test.ts`、`poc.e2e.test.ts`、`init-commands.e2e.test.ts`、`version-check.test.ts`、`scripts/deprecate.test.ts`。
 
+## 2026-12-25（#450 Windows の conhost.exe と終わりかけのプロセスを、残ったものに数えない）
+
+main の CI の Windows で、何も残さない E2E が「プロセスが 1 個残っていました」で不合格になった。記録には数しかなく、残っていたものの名前は分からない。手元の Windows で、コマンドをジョブに入れてから動かし、終わった直後からジョブの中身を続けて読むと、80 回とも、Windows が画面のために足す `conhost.exe` だけが数ミリ秒から十数ミリ秒残った。状態も記録した 40 回では、最初に見えた時点で、すでに終わりかけ（終了コードは決まったが、ジョブの一覧からまだ消えていない）だった。CI の回も同じ原因と考えられるが、断定はできない。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| `conhost.exe` の見分け方 | OS が答える実行ファイルのパス（`QueryFullProcessImageName`）が、OS に聞いたシステムのディレクトリの `conhost.exe` と、大文字小文字を区別せずに同じなら、残ったものに数えない。名前・コマンドライン・環境変数では決めない | 名前とコマンドラインは、起動する側が自由に決められる。システムのディレクトリのファイルを置き換えるには、管理者の権限が要る |
+| 終わりかけのもの | プログラムを問わず数えない（`GetExitCodeProcess` が「動作中」以外を返すもの） | 終わりかけの `conhost.exe` は実行ファイルのパスを読めないことがあり、上の見分け方だけでは足りない。自分で終わったものを止めたものに数えない #319 と同じ考えで、待つ時間を足さずに状態で決められる |
+| 確かめられないもの | 数える。動いているのにパスを読めないもの、状態を読めないもの、終了コードがちょうど 259（「動作中」の印と同じ値）のもの | 本当に残ったものを見逃さない |
+| 止め方 | 数えないものも、これまでどおりジョブごと止め、終わるのを待つ。`conhost.exe` を止めきれなければ警告に残す | 数え方だけを変える |
+| 本物の `conhost.exe` を、コマンドが自分で起動したとき | `conhost.exe` は数えず、中で動くものを数える | 中で動くものも同じジョブにいる |
+| 不合格にしたときの文 | 残ったものの PID とコマンドを添える。コマンドは秘密を伏せてから 300 文字で切り、読めなければプログラムの名前にする | 実行記録と作業役に返す文の両方から、何が残ったかが分かる |
+| 効く所 | 最初の E2E の確かめ・作業役と評価役の後始末・テストの品質の道具の後始末 | どれも `leftover-processes.ts` の同じ処理を通る |
+
+どれも、原則に沿って親の Claude が 2026-12-25 に推奨のとおり決め、satoh-y-0323 に報告しました。
+
+出典（2026-12-25 に取得）：[QueryFullProcessImageNameW](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamew)、[GetExitCodeProcess](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getexitcodeprocess)。
+
+確かめ方：`leftover-processes.test.ts`（本物の `conhost.exe` だけがジョブに残る場面・名前だけ同じ別のプログラム・コマンドが自分で起動した `conhost.exe` の中のもの・終わりかけのまま止めたプロセス。最後のものは、デバッガーでつないで終わる通知を保留して作り、時間に頼らない）と `first-e2e-check.test.ts`（残ったものの PID と、秘密を伏せたコマンドが文に出ること）。
+
 ## 未決（次に決めること）
 
 - 準備完了でないプロジェクトを `okloom run` で止めるか（M3 #95 で、#96 の通し試験の後に見直すとした。#96 では準備完了にしてから `okloom run` を動かしたので、判断の材料は出なかった）

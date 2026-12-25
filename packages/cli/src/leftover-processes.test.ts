@@ -1,20 +1,32 @@
 import assert from "node:assert/strict";
-import { type ChildProcess, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createInterface } from "node:readline";
 import { after, test } from "node:test";
 import {
   formatSweep,
   isAlive,
   isUnder,
+  type JobKeeper,
   mentionsDir,
   readJobList,
   startJobKeeper,
   sweepLeftoverProcesses,
   waitForExit,
 } from "./leftover-processes.ts";
-import { killForTest, processLog } from "./testing/process-log.ts";
+import { killForTest, processLog, readPidFile } from "./testing/process-log.ts";
+import { waitUntil } from "./testing/wait.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-leftover-")));
 const worktree = join(root, "wt");
@@ -118,6 +130,22 @@ test("記録するコマンドは秘密を伏せる", async () => {
   assert.match(found.command, /\[REDACTED\]/);
 });
 
+test("秘密は、長いコマンドを切る前に伏せる（#450）", async () => {
+  // 切る長さをまたぐ値。先に切ると、値の一部が残って見分けられない
+  const secret = "q7Zx".repeat(120);
+  const pid = await waitStarted(startLoop(root, [join(worktree, "y.js"), secret]));
+  const sweep = await sweepLeftoverProcesses({
+    dir: worktree,
+    job: null,
+    env: { DEMO_TOKEN: secret },
+    graceMs: 5_000,
+  });
+  const found = sweep.processes.find((item) => item.pid === pid);
+  assert.ok(found, JSON.stringify(sweep));
+  assert.doesNotMatch(found.command, /q7Zx/);
+  assert.match(found.command, /\[REDACTED:DEMO_TOKEN\]/);
+});
+
 test("Windows：ジョブに入れたプロセスの子孫は、途中の親が先に終わってもジョブから見つけて止める", {
   skip: process.platform !== "win32" ? "ジョブオブジェクトは Windows だけ" : false,
 }, async () => {
@@ -155,6 +183,177 @@ test("Windows：ジョブに入れたプロセスの子孫は、途中の親が�
   } finally {
     keeper.close();
     parent.kill();
+  }
+});
+
+const windowsOnly = {
+  skip: process.platform !== "win32" ? "ジョブオブジェクトは Windows だけ" : false,
+};
+
+async function openJob(): Promise<JobKeeper> {
+  const keeper = await startJobKeeper();
+  if ("unavailable" in keeper) assert.fail(keeper.unavailable);
+  return keeper;
+}
+
+/** 自分の画面（窓は出さない）を持つプログラム。画面ができて動き始めてから返す */
+async function startWithConsole(file: string): Promise<number> {
+  const child = spawn(file, ["-e", `console.log("ready");${LOOP}`], {
+    cwd: root,
+    stdio: ["ignore", "pipe", "ignore"],
+    windowsHide: true,
+  });
+  children.push(child);
+  const pid = await waitStarted(child);
+  started.push(pid);
+  await once(child.stdout as NodeJS.ReadableStream, "data");
+  return pid;
+}
+
+test(
+  "Windows：OS が画面のために足した conhost.exe だけがジョブに残っていれば、数えずに止める（#450）",
+  windowsOnly,
+  async () => {
+    const keeper = await openJob();
+    try {
+      // 画面を使うプログラムはジョブの外で動き続けるので、conhost.exe は自分では終わらない
+      const owner = await startWithConsole(process.execPath);
+      const conhost = Number(
+        execFileSync(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-Command",
+            `(Get-CimInstance Win32_Process -Filter "ParentProcessId=${owner} and Name='conhost.exe'").ProcessId`,
+          ],
+          { encoding: "utf8", windowsHide: true },
+        ),
+      );
+      assert.ok(conhost > 0, "conhost.exe がありません");
+      started.push(conhost);
+      assert.equal(await keeper.assign(conhost), null);
+      assert.equal(isAlive(conhost), true);
+      const sweep = await sweepLeftoverProcesses({ dir: worktree, job: keeper, env: {} });
+      assert.deepEqual(sweep.processes, []);
+      assert.equal(sweep.warning, null);
+      assert.equal(isAlive(conhost), false, "数えなくても止める");
+    } finally {
+      keeper.close();
+    }
+  },
+);
+
+test(
+  "Windows：名前を conhost.exe にしただけの別のプログラムは、見つけて止める（#450）",
+  windowsOnly,
+  async () => {
+    const keeper = await openJob();
+    try {
+      const fake = join(root, "conhost.exe");
+      copyFileSync(process.execPath, fake);
+      const pid = await startWithConsole(fake);
+      assert.equal(await keeper.assign(pid), null);
+      const sweep = await sweepLeftoverProcesses({ dir: worktree, job: keeper, env: {} });
+      assert.deepEqual(
+        sweep.processes.map((item) => [item.pid, item.foundBy, item.stopped]),
+        [[pid, "job", true]],
+      );
+      assert.match(sweep.processes[0]?.command ?? "", /conhost\.exe.*setInterval/);
+      assert.equal(isAlive(pid), false);
+    } finally {
+      keeper.close();
+    }
+  },
+);
+
+test(
+  "Windows：コマンドが本物の conhost.exe を自分で起動しても、中で動くものは数えて止める（#450）",
+  windowsOnly,
+  async () => {
+    const keeper = await openJob();
+    const marker = "okloom-inside-conhost";
+    const pidFile = join(root, "inside.pid");
+    // 中で動くもの：自分の PID を書いて動き続ける
+    const inner = `require("node:fs").writeFileSync(process.argv[1], process.pid + "\\n"); ${LOOP}`;
+    // ジョブに入った後に、合図を受けて conhost.exe（窓は出さない）を起動する
+    const code = `process.stdin.once("data", () => {
+  const conhost = process.env.SystemRoot + "\\\\System32\\\\conhost.exe";
+  const args = ["--headless", process.execPath, "-e", ${JSON.stringify(inner)}, ${JSON.stringify(pidFile)}, ${JSON.stringify(marker)}];
+  require("node:child_process").spawn(conhost, args, { stdio: "pipe", windowsHide: true });
+})`;
+    const parent = spawn(process.execPath, ["-e", code], {
+      cwd: root,
+      stdio: ["pipe", "ignore", "ignore"],
+      windowsHide: true,
+    });
+    children.push(parent);
+    try {
+      assert.equal(await keeper.assign(await waitStarted(parent)), null);
+      parent.stdin.write("go\n");
+      await waitUntil("中で動くものの PID", () => readPidFile(pidFile) !== null);
+      const inside = readPidFile(pidFile) as number;
+      started.push(inside);
+      const sweep = await sweepLeftoverProcesses({ dir: worktree, job: keeper, env: {} });
+      const found = sweep.processes.find((item) => item.pid === inside);
+      assert.ok(found, JSON.stringify(sweep));
+      assert.match(found.command, new RegExp(marker));
+      assert.equal(found.stopped, true);
+      assert.equal(isAlive(inside), false);
+    } finally {
+      keeper.close();
+    }
+  },
+);
+
+/** デバッガーとしてつなぎ、終わる通知を受けたら、標準入力に 1 行届くまで、終わりかけのまま止めておく */
+const HOLD_EXIT = `param([int]$Target)
+Add-Type -TypeDefinition @"
+using System; using System.Runtime.InteropServices;
+public static class Hold {
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool DebugActiveProcess(int pid);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool WaitForDebugEvent(byte[] e, uint ms);
+  [DllImport("kernel32.dll", SetLastError = true)] static extern bool ContinueDebugEvent(uint pid, uint tid, uint status);
+  static void Say(string line) { Console.WriteLine(line); Console.Out.Flush(); }
+  public static void Run(int pid) {
+    if (!DebugActiveProcess(pid)) { Say("error " + Marshal.GetLastWin32Error()); return; }
+    byte[] e = new byte[256];
+    bool attached = false;
+    while (WaitForDebugEvent(e, 0xffffffff)) {
+      uint code = BitConverter.ToUInt32(e, 0);
+      if (code == 5) { Say("exiting"); Console.In.ReadLine(); return; }
+      ContinueDebugEvent(BitConverter.ToUInt32(e, 4), BitConverter.ToUInt32(e, 8), code == 1 && attached ? 0x80010001 : 0x00010002);
+      if (code == 1 && !attached) { attached = true; Say("attached"); }
+    }
+  }
+}
+"@
+[Hold]::Run($Target)
+`;
+
+test("Windows：ジョブの一覧にいても、終わりかけのものは数えない（#450）", windowsOnly, async () => {
+  const keeper = await openJob();
+  const script = join(root, "hold.ps1");
+  writeFileSync(script, HOLD_EXIT);
+  const child = startLoop(root);
+  const pid = await waitStarted(child);
+  assert.equal(await keeper.assign(pid), null);
+  const holder = spawn(
+    "powershell.exe",
+    ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-Target", String(pid)],
+    { stdio: ["pipe", "pipe", "ignore"], windowsHide: true },
+  );
+  children.push(holder);
+  try {
+    const lines = createInterface({ input: holder.stdout })[Symbol.asyncIterator]();
+    assert.equal((await lines.next()).value, "attached");
+    child.kill();
+    assert.equal((await lines.next()).value, "exiting");
+    const sweep = await sweepLeftoverProcesses({ dir: worktree, job: keeper, env: {} });
+    assert.deepEqual(sweep.processes, []);
+    assert.equal(sweep.warning, null);
+  } finally {
+    holder.stdin.end("\n");
+    keeper.close();
   }
 });
 
@@ -200,6 +399,22 @@ test("readJobList は、ジョブの PID のうち全プロセスの一覧にな
     read.rows.map((row) => row.pid),
     [100, 300, 400, 500],
   );
+});
+
+test("readJobList は、見張り役が数えないと決めたものを、止める相手には残して、数えない（#450）", () => {
+  const answer = `list ${JSON.stringify({
+    job: [100, 200, 400],
+    skip: [200],
+    all: [
+      { p: 100, q: 1, c: "conhost.exe --mine" },
+      { p: 200, q: 100, c: "conhost.exe" },
+      { p: 400, q: 1, c: "node okloom" },
+    ],
+  })}`;
+  const read = readJobList(answer, 400);
+  assert.ok(typeof read !== "string", String(read));
+  assert.deepEqual(read.processes, [{ pid: 100, command: "conhost.exe --mine" }]);
+  assert.deepEqual(read.uncounted, [200]);
 });
 
 test("readJobList は、ジョブの PID と一覧が 1 つだけで配列でない答えも読み、読めない答えは理由を返す", () => {

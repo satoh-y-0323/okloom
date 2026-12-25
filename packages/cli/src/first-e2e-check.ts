@@ -26,7 +26,13 @@ import {
 } from "./first-e2e.ts";
 import { executeCommand } from "./gate.ts";
 import { outcomeOfCase } from "./junit.ts";
-import { type JobKeeper, startJobKeeper, sweepLeftoverProcesses } from "./leftover-processes.ts";
+import {
+  type JobKeeper,
+  type LeftoverProcess,
+  listProcesses,
+  startJobKeeper,
+  sweepLeftoverProcesses,
+} from "./leftover-processes.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import { isDependencyFile } from "./project-markers.ts";
@@ -209,6 +215,15 @@ function git(args: readonly string[], cwd: string): string {
   return result.stdout;
 }
 
+/** E2E の後に残っていたプロセスを、実行記録と作業役に返す文にする。どれが残ったかが分かるよう、PID とコマンドを添える */
+function leftoverProblems(left: readonly LeftoverProcess[]): string[] {
+  if (left.length === 0) return [];
+  const end = left.every((item) => item.stopped) ? "止めました" : "止めきれませんでした";
+  return [
+    `E2E の後に、プロセスが ${left.length} 個残っていました（Okloom が${end}）: ${listProcesses(left)}`,
+  ];
+}
+
 function lineOf(text: string, part: string): number {
   return text.slice(0, text.indexOf(part)).split("\n").length;
 }
@@ -274,11 +289,11 @@ export async function checkFirstE2e(
   const sweep = async (
     job: JobKeeper | null = null,
     jobWarning: string | null = null,
-  ): Promise<number> => {
+  ): Promise<readonly LeftoverProcess[]> => {
     const swept = await sweepLeftoverProcesses({ dir, job, jobWarning, env: input.env });
     if (swept.warning !== null && !unverified.some((text) => text.startsWith(LEFTOVER_UNVERIFIED)))
       unverified.push(`${LEFTOVER_UNVERIFIED}（${swept.warning}）`);
-    return swept.processes.length;
+    return swept.processes;
   };
   const all = async (
     stage: SandboxStage,
@@ -295,7 +310,7 @@ export async function checkFirstE2e(
     };
     return stage === "setup" ? withSetupTurn(dir, code, run) : run();
   };
-  const e2e = async (): Promise<E2eRun & { readonly left: number }> => {
+  const e2e = async (): Promise<E2eRun & { readonly left: readonly LeftoverProcess[] }> => {
     // Windows はほかのプロセスの作業ディレクトリを読めないので、作業役の claude と同じく、ジョブに入れて見つける
     const started = process.platform === "win32" ? await startJobKeeper() : null;
     let warning = started !== null && "unavailable" in started ? started.unavailable : null;
@@ -329,9 +344,7 @@ export async function checkFirstE2e(
             ? [`JUnit XML（${declaration.junit}）を書いていないか、読めません`]
             : caseProblems(declaration, run.cases)
         : [`E2E が通りません（${run.label}）\n${run.outputTail}`]),
-      ...(run.left > 0
-        ? [`E2E の後に、プロセスが ${run.left} 個残っていました（Okloom が止めました）`]
-        : []),
+      ...leftoverProblems(run.left),
     ];
     if (problems.length === 0) intactPasses++;
     return problems.map((p) => `${label}: ${p}`);
