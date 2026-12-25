@@ -6,7 +6,8 @@
  * - enforce では中で動き、外に書けない。off で記録したときと同じ記録ができる
  * - 記録し直しの間に許していない接続を止めたら、新しい記録が正しいとは限らないので人に回す
  * - 設定の sandbox.outside に check があれば外で動かし、記録して人に回す
- * 効かない OS（Windows のネイティブ）では、理由を残していまの守りで動く
+ * 効かない OS（Windows のネイティブ）では、理由を残していまの守りで動くことを Web のサーバーで確かめる。CLI の
+ * 記録し直しそのものは、off の場面で確かめる
  */
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
@@ -37,6 +38,7 @@ import {
   SECRET_ENV,
   sandboxed,
   skipUnlessActive,
+  skipWhereUnsupported,
 } from "./testing/sandbox-stages-e2e-fixture.ts";
 
 // 検証ゲートの check（`okloom baseline`）から呼べるよう、ビルドした CLI を呼ぶスクリプトを PATH の先頭に置く
@@ -218,8 +220,12 @@ async function rerecord(
 }
 
 test("記録し直しと整形のコマンドに、調査キット・クラウド・GitHub の認証情報を渡さない（off でも）", async () => {
-  const { result, probes, detail } = await rerecord("env", "cli");
+  const { result, run, probes, detail, cases } = await rerecord("env", "cli");
   assert.equal(result.status, 0, detail);
+  // 値を変えた後の動きが、新しい記録になっている
+  const recorded = JSON.stringify(cases());
+  assert.ok(recorded.includes("value ok") && !recorded.includes("value base"), recorded);
+  assert.deepEqual(run.approval?.hits, [], detail);
   assert.ok(
     probes.some((p) => p.stage === "format"),
     detail,
@@ -236,7 +242,9 @@ const rerecordsOf = (run: Awaited<ReturnType<typeof rerecord>>["run"]) =>
   (run.sandbox?.commands ?? []).filter((c) => c.rerecord === true);
 
 for (const kind of ["cli", "web"] as const) {
-  test(`${kind}：記録し直しと整形を enforce の中で動かし、外に書けず、off と同じ記録になる`, async (t) => {
+  test(`${kind}：記録し直しと整形を enforce の中で動かし、外に書けず、off と同じ記録になる`, {
+    skip: kind === "cli" && skipWhereUnsupported,
+  }, async (t) => {
     const off = await rerecord(`${kind}-off`, kind);
     const on = await rerecord(`${kind}-on`, kind, { mode: "enforce" });
     assert.equal(on.result.status, 0, on.detail);
@@ -296,7 +304,7 @@ for (const connect of ["proxy", "direct"]) {
 }
 
 test("設定の sandbox.outside に check があれば、記録し直しと整形を外で動かし、記録して人に回す", {
-  skip: sandboxed ? false : "この OS ではサンドボックスが効かない",
+  skip: skipWhereUnsupported,
 }, async (t) => {
   const r = await rerecord("outside", "cli", {
     mode: "enforce",

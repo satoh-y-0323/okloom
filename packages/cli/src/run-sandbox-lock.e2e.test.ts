@@ -1,7 +1,7 @@
 /**
  * サンドボックスで自動で許す接続先を、ベースのコミットの lock ファイルの取得先から決める（docs/decisions.md「#421」）ことの
  * E2E。偽の claude と本物の srt で動かし、`okloom run` と `okloom eval` の採点の両方で、許す接続先が作業役の変更に
- * よらないことを確かめる。効かない OS（Windows のネイティブ）では、理由を残していまの守りで進む
+ * よらないことを確かめる。効かない OS（Windows のネイティブ）では飛ばす
  */
 import assert from "node:assert/strict";
 import { join } from "node:path";
@@ -24,7 +24,11 @@ import {
   worker,
   write,
 } from "./testing/merge-e2e-fixture.ts";
-import { probeFile, readProbes, sandboxed } from "./testing/sandbox-stages-e2e-fixture.ts";
+import {
+  probeFile,
+  readProbes,
+  skipWhereUnsupported,
+} from "./testing/sandbox-stages-e2e-fixture.ts";
 
 const lockWith = (...urls: string[]): string =>
   `${JSON.stringify({ lockfileVersion: 3, packages: Object.fromEntries(urls.map((url, i) => [`node_modules/p${i}`, { resolved: url }])) }, null, 2)}\n`;
@@ -56,12 +60,8 @@ function projectOf(name: string) {
   return { f, env, probes: () => readProbes(log) };
 }
 
-/** 効かない OS では理由を確かめて false。手元の機械で効かなければ飛ばして false。CI では飛ばさない */
+/** 手元の機械で効かなければ飛ばして false。CI では飛ばさない */
 function isActive(t: TestContext, record: SandboxRecord | null | undefined, detail: string) {
-  if (!sandboxed) {
-    assert.equal(record?.status, "unavailable", detail);
-    return false;
-  }
   if (record?.status === "unavailable" && process.env.CI === undefined) {
     t.skip(`この機械ではサンドボックスが効きません: ${record.reason}`);
     return false;
@@ -87,7 +87,9 @@ function assertBaseLock(record: SandboxRecord, detail: string): void {
   );
 }
 
-test("okloom run：許す接続先はベースのコミットの lock ファイルから決まり、作業役が lock ファイルを変えても同じ（#421）", (t) => {
+test("okloom run：許す接続先はベースのコミットの lock ファイルから決まり、作業役が lock ファイルを変えても同じ（#421）", {
+  skip: skipWhereUnsupported,
+}, (t) => {
   const { f, env, probes } = projectOf("lock-run");
   f.gh([issueOf(1)]);
   const result = runSync(f, "app", [lockWorker, evaluator], [], env);
@@ -107,7 +109,9 @@ test("okloom run：許す接続先はベースのコミットの lock ファイ�
   assert.match(result.stderr, /`github\.com`.*setup にだけ許します/, detail);
 });
 
-test("okloom eval：採点で許す接続先も、ベースのコミットの lock ファイルから決まる（#421）", (t) => {
+test("okloom eval：採点で許す接続先も、ベースのコミットの lock ファイルから決まる（#421）", {
+  skip: skipWhereUnsupported,
+}, (t) => {
   const { f, env, probes } = projectOf("lock-eval");
   write(f.user, {
     "app/.okloom/evals/ok/case.json": `${JSON.stringify({

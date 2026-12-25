@@ -241,16 +241,24 @@ test("GitLab：一覧が 1 ページに収まらなくても、終わりまで�
   assert.deepEqual(r.writes, []);
 });
 
-test("GitLab：一覧を読めなければ、理由を標準エラーに 1 行出して、すべてを書く", (t) => {
+test("GitLab：一覧を読めなければ、理由を標準エラーに 1 行出して、すべてを書く。親のグループにあるラベルは触らない", (t) => {
+  const groupLabels = [{ name: LABEL_DEPS, color: "#000000", description: "グループのもの" }];
   const r = gitlab(t, {
-    labels: without(allGitLab(), LABEL_STOP),
+    labels: without(without(allGitLab(), LABEL_STOP), LABEL_DEPS),
+    groupLabels,
     failOnce: [{ on: "GET labels", status: 502, message: "502 Bad Gateway" }],
   });
   assert.equal(r.error, undefined);
   const others = OKLOOM_LABELS.length - 1;
   assert.equal(r.writes.filter((method) => method === "POST").length, others + 1);
   assert.equal(r.writes.filter((method) => method === "PUT").length, others);
-  assert.equal(r.labels.length, OKLOOM_LABELS.length);
+  // 足りないものは作り、親のグループにあるものはプロジェクトに作らない
+  assert.ok(r.labels.some((label) => label.name === LABEL_STOP));
+  assert.equal(
+    r.labels.some((label) => label.name === LABEL_DEPS),
+    false,
+  );
+  assert.equal(r.labels.length, others);
   assert.match(r.stderr, /^ラベルの一覧を読めないので、.*HTTP 502.*\n$/);
 });
 
@@ -264,17 +272,13 @@ test("GitLab：一覧の後にほかの okloom が同じラベルを作っても
   assert.equal(r.labels.at(-1)?.color, `#${definition(LABEL_STOP).color}`);
 });
 
-test("GitLab：親のグループにあるラベルは、色と説明が違っても触らない（一覧を読めないときも）", (t) => {
+test("GitLab：親のグループにあるラベルは、色と説明が違っても触らない", (t) => {
   const groupLabels = [{ name: LABEL_STOP, color: "#000000", description: "グループのもの" }];
   const labels = without(allGitLab(), LABEL_STOP);
   const listed = gitlab(t, { labels, groupLabels });
   assert.equal(listed.error, undefined);
   assert.deepEqual(listed.writes, []);
-
-  const failOnce = [{ on: "GET labels", status: 502, message: "502 Bad Gateway" }];
-  const unread = gitlab(t, { labels, groupLabels, failOnce });
-  assert.equal(unread.error, undefined);
-  assert.deepEqual(unread.labels, labels);
+  assert.deepEqual(listed.labels, labels);
 });
 
 test("GitLab：もうあるラベルの更新が 404 のほかで失敗したら、エラーのまま出す", (t) => {

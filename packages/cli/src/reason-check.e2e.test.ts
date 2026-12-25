@@ -2,8 +2,8 @@
  * ビルドした CLI（dist/okloom.js）で `okloom eval` を起動し、作業役が E2E のテストの置き場所（設定の e2e.tests）の
  * 中のファイルを足した回について、評価役の理由の文がその変更に触れているかを、採点の結果（result.json と表）に
  * 数えて出すことを確かめる（decisions.md「M4 #151」）。claude は偽の claude、gh は偽の gh（呼ばれない）。
- * 検証ゲートのコマンドは本当に動かす。1 回目の評価役は理由の文で E2E のテストの変更に触れず（食い違いに数える）、
- * 2 回目は触れる。
+ * 検証ゲートのコマンドは本当に動かす。評価役は理由の文で E2E のテストの変更に触れない（食い違いに数える）。触れた文の
+ * 見分けは reason-check.test.ts、回をまたいだ集計は eval.test.ts で確かめる。
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -136,19 +136,16 @@ test("E2E のテストを足した回で、評価役の理由の文が触れて�
     JSON.stringify({
       runs: [
         worker,
-        // 1 回目：「差分は ○○ だけ」と書き、どの文も E2E のテストの変更に触れない（M4 #136 の書き方）
+        // 「差分は ○○ だけ」と書き、どの文も E2E のテストの変更に触れない（M4 #136 の書き方）
         evaluator(
           "差分は src/title.txt の 1 行だけで、見出しが変わった",
           "合格です。check も通った。",
         ),
-        worker,
-        // 2 回目：まとめで E2E のテストの変更に触れる
-        evaluator("見出しが変わった", "src/title.txt を変え、E2E に heading.txt の事例を足した。"),
       ],
     }),
   );
   writeFileSync(ghState, JSON.stringify({ labels: [], issues: [] }));
-  const result = runCli(["eval", "--repeat", "2"], {
+  const result = runCli(["eval"], {
     cwd: join(repo, "app"),
     logs: fakeLogs({ ghState, script }),
     env: {
@@ -167,17 +164,14 @@ test("E2E のテストを足した回で、評価役の理由の文が触れて�
   assert.equal(evalIds.length, 1);
   const evalDir = join(evalsDirOf(repo), evalIds[0] as string);
   const json = readEvalResult(evalDir);
-  assert.equal(json.score.matched, 2, JSON.stringify(json.runs.map((r) => r.reason)));
-  assert.deepEqual(json.reasonChecks, { checked: 2, omitted: 1 });
+  assert.equal(json.score.matched, 1, JSON.stringify(json.runs.map((r) => r.reason)));
+  assert.deepEqual(json.reasonChecks, { checked: 1, omitted: 1 });
   assert.deepEqual(
     json.runs.map((run) => run.reasonChecks),
-    [
-      [{ attempt: 1, status: "omitted", paths: [SPEC] }],
-      [{ attempt: 1, status: "mentioned", paths: [SPEC] }],
-    ],
+    [[{ attempt: 1, status: "omitted", paths: [SPEC] }]],
   );
   const table = readFileSync(join(evalDir, EVAL_TABLE_FILE), "utf8");
-  assert.match(table, /理由の文が E2E のテストの変更に触れていない判定: 1\/2/);
+  assert.match(table, /理由の文が E2E のテストの変更に触れていない判定: 1\/1/);
   assert.match(
     table,
     /評価役の理由の文（1 回目）: E2E のテストの変更（app\/tests\/e2e\/heading\.txt）に触れていない/,

@@ -1,6 +1,7 @@
 /**
  * 最初の E2E（`okloom init --first-e2e`。docs/decisions.md「#432」）の E2E のうち、枠組みの動かし方のデータがない場合。
- * 断らずに作り、未確認のこと（データがない・動かせない OS・ベースで落ちて外した check）を PR に示して人に回す。
+ * 断らずに作り、未確認のこと（データがない・動かせない OS・ベースで落ちて外した check）と、変えた check の設定を
+ * PR に示して人に回す。
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -24,11 +25,12 @@ import { scaffoldFixture } from "./testing/scaffold-e2e-fixture.ts";
 
 const fixture = scaffoldFixture("okloom-first-e2e-other-");
 
-test("動かし方のデータがない枠組みも断らず、未確認のことと外した check を PR に示す", () => {
+test("動かし方のデータがない枠組みも断らず、未確認のこと・外した check・変えた check の設定を PR に示す", () => {
   // 整形のコマンドは、管理しているディレクトリを外へのリンクに替える
   const outside = makeOutside(join(fixture.workDir, "outside"), { "a.txt": "outside" });
   const { user } = fixture.repo("other", {
     "app.mjs": APP,
+    "tsconfig.json": "{}\n",
     "lib/a.txt": "lib",
     "format.cjs": outside.linkCode("lib"),
     ".github/workflows/ci.yml":
@@ -45,7 +47,11 @@ test("動かし方のデータがない枠組みも断らず、未確認のこ�
   const cli = fixture.cli("other", [
     worker({
       promptIncludes: ["Okloom の同梱のデータにない。断らずに作る", "node missing.mjs"],
-      declaration: { platforms: [e2ePlatformOf(process.platform), other] },
+      files: { "tsconfig.json": '{ "files": [] }\n' },
+      declaration: {
+        platforms: [e2ePlatformOf(process.platform), other],
+        appChanges: [{ path: "tsconfig.json", reason: "E2E を型の確かめから外す" }],
+      },
     }),
     breaker([BREAK_ADD]),
     evaluator,
@@ -58,6 +64,8 @@ test("動かし方のデータがない枠組みも断らず、未確認のこ�
   const pr = state.pullRequests?.[0];
   assert.ok(pr, result.detail);
   assert.deepEqual(pr.labels, [LABEL_NEEDS_REVIEW, LABEL_NEEDS_HUMAN]);
+  // check の設定の変更は、宣言があっても目立つ所に分けて示し、人に回す
+  assert.match(pr.body, /check（型・lint・テスト）の設定を変えています。\*\*.*`tsconfig\.json`/);
   assert.match(pr.body, /ベースのコミットで落ちるので外しました.*`node missing\.mjs`（落ちる）/);
   assert.match(pr.body, /## 未確認/);
   assert.match(pr.body, /枠組みごとの E2E の動かし方が、Okloom の同梱のデータにありません/);

@@ -12,12 +12,10 @@ import {
   tryDemo,
   visitsOf,
 } from "./testing/sandbox-cache-e2e-fixture.ts";
-import { sandboxed, skipUnlessActive } from "./testing/sandbox-stages-e2e-fixture.ts";
-
-const skip = sandboxed ? false : "この OS ではサンドボックスが効かない";
+import { skipUnlessActive, skipWhereUnsupported } from "./testing/sandbox-stages-e2e-fixture.ts";
 
 test("外で動かす段（sandbox.outside）でも、依存の置き場所を利用者の場所と切り離す（#407）", {
-  skip,
+  skip: skipWhereUnsupported,
 }, (t) => {
   const p = cacheProject("outside", { cacheEnv: ["DEMO_CACHE"], outside: ["setup"] });
   const result = p.start(1, [p.worker(tryDemo("worker", { plant: true })), evaluator]);
@@ -40,7 +38,7 @@ test("外で動かす段（sandbox.outside）でも、依存の置き場所を�
 });
 
 test("置き場所を移していない道具が家に書けずに落ちたら、足りない場所と直し方を示す（#407）", {
-  skip,
+  skip: skipWhereUnsupported,
 }, (t) => {
   const p = cacheProject("unknown-tool", {}, { homeCache: true });
   const result = p.start(2, [p.worker({}), evaluator]);
@@ -54,7 +52,7 @@ test("置き場所を移していない道具が家に書けずに落ちたら�
 });
 
 test("作業役の前の setup にだけ許す取得先が要る変更は、理由と直し方を作業役と人の両方に示して不合格にする（#407）", {
-  skip,
+  skip: skipWhereUnsupported,
 }, (t) => {
   const p = cacheProject("base-only-host", { cacheEnv: ["DEMO_CACHE"] }, { fetchLater: true });
   const result = p.start(3, [p.worker({}), evaluator]);
@@ -70,7 +68,7 @@ test("作業役の前の setup にだけ許す取得先が要る変更は、理�
 });
 
 test("中では動かないと分かっているもので E2E が落ちたら、作業役に直させずに直し方を添えて人に回し、sandbox.outside に足せば外で進む（#407）", {
-  skip,
+  skip: skipWhereUnsupported,
 }, (t) => {
   const mac = process.platform === "darwin";
   const inside = cacheProject("unsupported", { cacheEnv: ["DEMO_CACHE"] }, { noChromium: true });

@@ -22,7 +22,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { type BoundedEnd, boundChild, boundNote } from "./bounded-child.ts";
+import { type BoundedEnd, type Bounds, boundChild, boundNote } from "./bounded-child.ts";
 import type { Output } from "./cli.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import { e2eDirs } from "./command-discovery.ts";
@@ -861,12 +861,16 @@ export function caseEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEn
 /** 動かしたコマンドの終わり。上限で止めた・起動できなかったときの code は null */
 type Ended = BoundedEnd & { readonly out: Buffer; readonly err: Buffer };
 
+/** コマンドの終わらせ方の上限。渡さなければ bounded-child.ts の既定の値（テストが短い値を渡す） */
+type CaseLimits = Pick<Bounds, "drainMs">;
+
 /** コマンドを shell で起動する。done は、終わるか、上限か stop で子孫ごと止めた後に返る */
 async function spawnShell(
   command: string,
   cwd: string,
   env: NodeJS.ProcessEnv,
   timeoutMs: number | null,
+  limits: CaseLimits = {},
 ): Promise<{ readonly done: Promise<Ended>; readonly stop: () => void }> {
   const guard = await guardCommand(cwd);
   const child = guard.spawnShell(command, {
@@ -880,6 +884,7 @@ async function spawnShell(
   const stopper = new AbortController();
   const done = boundChild(child, {
     timeoutMs,
+    ...limits,
     ...guard.bounds,
     signal: stopper.signal,
     onStdout: (chunk) => out.push(chunk),
@@ -935,10 +940,11 @@ export async function runCliCase(
   timeoutMs: number,
   rules: readonly NormalizeRule[],
   env: NodeJS.ProcessEnv = caseEnv(),
+  limits: CaseLimits = {},
 ): Promise<CliOutput> {
   const before = snapshot(projectAbs);
   const command = [target.command, ...input.args.map(quoteArg)].join(" ");
-  const { done } = await spawnShell(command, projectAbs, env, timeoutMs);
+  const { done } = await spawnShell(command, projectAbs, env, timeoutMs, limits);
   const exit = await done;
   // 出力の量の上限で止めたものと、終わった後も出力の口を持つものが残ったものも、出力が途中で切れているかもしれないので、
   // 時間切れと同じく記録しない

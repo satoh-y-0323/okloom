@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   check:
-    name: check (${{ matrix.os }}, Node ${{ matrix.node }})
+    name: check (${{ matrix.os }}, Node ${{ matrix.node }}${{ matrix.shard && format(', {0}', matrix.shard) || '' }})
     runs-on: ${{ matrix.os }}
     # .github/workflows/ci.yml の check と同じ上限。止まったかはテストの進みで見分け、ジョブの上限は安全の上限としてだけ使う（docs/decisions.md「#317」「#439」）
     timeout-minutes: 90
@@ -31,6 +31,10 @@ jobs:
         include:
           - os: windows-latest
             node: "26.x"
+            shard: "1/2"
+          - os: windows-latest
+            node: "26.x"
+            shard: "2/2"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -56,7 +60,10 @@ jobs:
       - name: install the sandbox runtime (Linux, macOS)
         if: runner.os != 'Windows'
         run: npm install --no-save --no-audit --no-fund @anthropic-ai/sandbox-runtime@0.0.83
+      # shard のあるジョブは、テストのファイルをその分だけ動かす（scripts/with-shard.ts）。空ならすべて動かす
       - run: npm run check
+        env:
+          TEST_SHARD: ${{ matrix.shard }}
 
   publish:
     name: publish to npm

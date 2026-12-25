@@ -1,13 +1,13 @@
 /**
- * スタックパックのない言語のプロジェクトで、`okloom init` から `okloom run --local` までが通ることの E2E（docs/decisions.md
+ * スタックパックのない言語のプロジェクトで、`okloom init` から設定の案を使って `okloom ready` までが通ることの E2E（docs/decisions.md
  * 「#409」）。言語は架空のもので、道具は Node で書いた `tools/zz.mjs`。CI の定義があるものと、CI がなく人が書くもの。
- * いくつもの部品をまとめるものは any-language-parts.e2e.test.ts、本物の道具は any-language.samples.e2e.test.ts
+ * できた設定での `okloom run --local` は、いくつもの部品をまとめる any-language-parts.e2e.test.ts、本物の道具は any-language.samples.e2e.test.ts
  */
 import { test } from "node:test";
-import { ci, flow, ZZ } from "./testing/any-language-e2e-fixture.ts";
+import { ci, flowToReady, ZZ } from "./testing/any-language-e2e-fixture.ts";
 
-test("パックのない言語：CI の定義があれば、決められないコマンドの種類を人が決めるだけで okloom run まで進める", () => {
-  flow({
+test("パックのない言語：CI の定義があれば、決められないコマンドの種類を人が決めるだけで準備完了まで進める", () => {
+  flowToReady({
     name: "with-ci",
     files: {
       ".gitignore": "out-zz/\nzz-wrapper\nzz-native/\nresults/\n.okloom/inbox/\n.okloom/outbox/\n",
@@ -44,12 +44,11 @@ test("パックのない言語：CI の定義があれば、決められない�
       e2e: { commands: ["node tools/zz.mjs e2e"], evidence: ["results/"] },
     },
     protects: [],
-    change: ["greeting.zz", "hi\n"],
   });
 });
 
-test("パックのない言語：CI がなくても、人がコマンドを書けば okloom run まで進める", () => {
-  flow({
+test("パックのない言語：CI がなくても、人がコマンドを書けば準備完了まで進める", () => {
+  flowToReady({
     name: "without-ci",
     files: {
       ".gitignore": "out-zz/\nzz-wrapper\nzz-native/\nresults/\n.okloom/inbox/\n.okloom/outbox/\n",
@@ -75,6 +74,5 @@ test("パックのない言語：CI がなくても、人がコマンドを書�
       e2e: { commands: ["node tools/zz.mjs e2e"], evidence: ["results/"], tests: ["e2e.zz"] },
     },
     protects: ["e2e.zz"],
-    change: ["greeting.zz", "hi\n"],
   });
 });

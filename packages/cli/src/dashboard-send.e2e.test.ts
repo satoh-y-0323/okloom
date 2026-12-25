@@ -3,18 +3,20 @@
  * 「#349」の 2a）。送り先は手元の bare リポジトリで、本物の GitHub・GitLab・claude には触れない。
  */
 import assert from "node:assert/strict";
-import { readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { STOP_EXIT_CODE } from "./stop.ts";
 import { cliEntry } from "./testing/cli-run.ts";
 import {
+  config,
   evaluator,
   git,
   issueOf,
   runDirOf,
   scenario,
+  seed,
   user,
   workDir,
   worker,
@@ -129,7 +131,7 @@ test("okloom run の終わりに、承認した送り先へ要約の行だけを
   rmSync(join(user, ".git", "okloom", "clone-changed.json"));
 });
 
-test("緊急停止の間は okloom run の終わりに送らず、再開した後の実行の終わりにまとめて送る", () => {
+test("ベースの設定の dashboard の送り先には、非公開と書いてあれば手元の承認なしで okloom run の終わりに送る。緊急停止の間は送らず、再開した後の実行の終わりにまとめて送る", () => {
   const to = bare("stop-records.git");
   const s = scenario(
     "dashboard-send-stop",
@@ -147,10 +149,18 @@ test("緊急停止の間は okloom run の終わりに送らず、再開した�
     ],
     { viewer: "alice", permissions: { alice: "write" } },
   );
-  git(["config", KEY, to.url], user);
-  // 前のテストの行があってもなくても同じになるように、先に承認して参照を作っておく
-  const approved = s.cli("dashboard", "send", "--approve", "--confirm-private");
-  assert.equal(approved.status, 0, approved.detail);
+  // 送り先は、保護された設定に書いて origin のベースに入れる。優先される手元の git の設定は消す
+  writeFileSync(
+    join(seed, "app", ".okloom", "config.json"),
+    JSON.stringify({ ...config, dashboard: { repository: to.url, confirmedPrivate: to.url } }),
+  );
+  git(["commit", "--quiet", "-am", "dashboard"], seed);
+  git(["push", "--quiet", "origin", "main"], seed);
+  git(["config", KEY, "off"], user);
+  git(["config", "--unset", KEY], user);
+  // 前のテストの行があってもなくても同じになるように、先に手で送っておく
+  const early = s.cli("dashboard", "send");
+  assert.equal(early.status, 0, early.detail);
   const sent = (): string[] =>
     refs(to.dir).flatMap((ref) =>
       git(["cat-file", "blob", `${ref}:runs.jsonl`], to.dir).split("\n"),

@@ -315,6 +315,12 @@ test("IMPOSSIBLE.md：項目をすべて書き、本文の囲みを崩さず、�
     solvedPart,
     /\| `e2` \| 2026-12-12T02:00:00\.000Z \| okloom 0\.2\.0[^|]*\| 1\/2 \| 2 \|/,
   );
+  // 解けていない事例がなくなったら、そう書く
+  const allSolved = resolved.entries.filter((e) => e.status === "solved");
+  assert.match(
+    formatImpossibleMarkdown({ ...resolved, entries: allSolved }),
+    /## 解けていない事例\n\nなし\n/,
+  );
   // 書き直しても同じ（決定論）
   assert.equal(formatImpossibleMarkdown(resolved), after);
 });

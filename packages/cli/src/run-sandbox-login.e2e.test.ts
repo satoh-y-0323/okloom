@@ -1,7 +1,7 @@
 /**
  * enforce のサンドボックスの中で作業役と評価役を起動する直前に、外でログインを更新する段（login-refresh.ts）の E2E。
  * 呼び出しの順・費用と予算・途中で認証が切れた場面と、observe・off で呼び出しが増えないことを確かめる。
- * 渡す引数と環境は login-refresh.test.ts
+ * 渡す引数と環境は login-refresh.test.ts、効かない OS で更新しないことは run-sandbox.e2e.test.ts
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -18,7 +18,7 @@ import {
   runSync,
   worker,
 } from "./testing/merge-e2e-fixture.ts";
-import { sandboxed, skipUnlessActive } from "./testing/sandbox-stages-e2e-fixture.ts";
+import { skipUnlessActive, skipWhereUnsupported } from "./testing/sandbox-stages-e2e-fixture.ts";
 
 const refresh: FakeRun = { result: "ok", costUsd: 0.01 };
 const expired: FakeRun = {
@@ -53,8 +53,9 @@ function start(
   return { run, result, roles, asked, detail: `${JSON.stringify(run, null, 2)}\n${result.detail}` };
 }
 
-test("enforce：作業役と評価役の起動の直前に 1 回ずつ外で更新し、費用を数えて記録する", (t) => {
-  if (!sandboxed) return t.skip("この OS ではサンドボックスが効かない");
+test("enforce：作業役と評価役の起動の直前に 1 回ずつ外で更新し、費用を数えて記録する", {
+  skip: skipWhereUnsupported,
+}, (t) => {
   const { run, roles, detail } = start("enforce", 1, "enforce", [
     refresh,
     worker("ok"),
@@ -75,8 +76,9 @@ test("enforce：作業役と評価役の起動の直前に 1 回ずつ外で更�
   assert.ok(Math.abs(totalCostUsd(run) - 0.77) < 1e-9, detail);
 });
 
-test("enforce：実行の途中で認証が切れたら、環境の失敗として Issue を戻し、もう一度動かすよう案内する", (t) => {
-  if (!sandboxed) return t.skip("この OS ではサンドボックスが効かない");
+test("enforce：実行の途中で認証が切れたら、環境の失敗として Issue を戻し、もう一度動かすよう案内する", {
+  skip: skipWhereUnsupported,
+}, (t) => {
   const { run, roles, detail } = start("expired", 2, "enforce", [refresh, expired]);
   if (skipUnlessActive(t, run, detail)) return;
   assert.deepEqual(roles, ["refresh", "okloom:worker"], detail);
@@ -86,8 +88,9 @@ test("enforce：実行の途中で認証が切れたら、環境の失敗とし�
   assert.equal(run.quarantined, false, detail);
 });
 
-test("enforce：更新してもログインしていなければ、起動せずに Issue を戻す", (t) => {
-  if (!sandboxed) return t.skip("この OS ではサンドボックスが効かない");
+test("enforce：更新してもログインしていなければ、起動せずに Issue を戻す", {
+  skip: skipWhereUnsupported,
+}, (t) => {
   const before = start("none-worker", 3, "enforce", [expired]);
   if (skipUnlessActive(t, before.run, before.detail)) return;
   assert.deepEqual(before.roles, ["refresh"], before.detail);
@@ -101,8 +104,9 @@ test("enforce：更新してもログインしていなければ、起動せず�
   assert.equal(later.run.environmentFailure?.role, "evaluator", later.detail);
 });
 
-test("enforce：更新の費用で上限に達したら、作業役を起動せずに人に回す", (t) => {
-  if (!sandboxed) return t.skip("この OS ではサンドボックスが効かない");
+test("enforce：更新の費用で上限に達したら、作業役を起動せずに人に回す", {
+  skip: skipWhereUnsupported,
+}, (t) => {
   const { run, roles, detail } = start("budget", 5, "enforce", [{ ...refresh, costUsd: 1 }], {
     budget: { maxCostUsd: 0.5 },
   });
@@ -112,7 +116,9 @@ test("enforce：更新の費用で上限に達したら、作業役を起動せ�
   assert.equal(run.budget?.exceeded, "cost", detail);
 });
 
-test("observe と off では更新せず、claude の呼び出しは増えない", () => {
+test("observe と off では更新せず、claude の呼び出しは増えない", {
+  skip: skipWhereUnsupported,
+}, () => {
   for (const [index, mode] of ["observe", "off"].entries()) {
     const { run, roles, asked, detail } = start(mode, 6 + index, mode, [worker("ok"), evaluator]);
     assert.equal(run.status, "pr_created", detail);

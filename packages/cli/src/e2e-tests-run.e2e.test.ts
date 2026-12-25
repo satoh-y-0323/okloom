@@ -83,7 +83,7 @@ const BASE_CASES = casesOf([
   ["zero", ["0"]],
 ]);
 
-const configOf = (modes: Record<string, string> = {}) => ({
+const configOf = (modes: Record<string, string> = {}, maxFailures = 3) => ({
   version: 1,
   check: { commands: ['node -e "console.log(1)"'] },
   e2e: {
@@ -93,7 +93,7 @@ const configOf = (modes: Record<string, string> = {}) => ({
   },
   protectedPaths: ["tests/e2e/"],
   issueLabels: ["okloom"],
-  maxFailures: 3,
+  maxFailures,
   approval: { maxChangedFiles: 10, maxChangedLines: 200 },
   ...(Object.keys(modes).length === 0 ? {} : { modes }),
 });
@@ -106,6 +106,7 @@ function fixture(
   name: string,
   issue: { title: string; done: string },
   modes: Record<string, string> = {},
+  maxFailures = 3,
 ) {
   const dir = join(workDir, name);
   const seed = join(dir, "seed");
@@ -116,7 +117,7 @@ function fixture(
   git(["init", "--quiet", "--initial-branch=main"], seed);
   identity(seed);
   write(seed, {
-    "app/.okloom/config.json": `${JSON.stringify(configOf(modes), null, 2)}\n`,
+    "app/.okloom/config.json": `${JSON.stringify(configOf(modes, maxFailures), null, 2)}\n`,
     "app/.gitignore": "evidence/\n",
     "app/README.md": "# app\n",
     "app/app.mjs": appOf("sum"),
@@ -392,39 +393,37 @@ test("Issue が求めていない E2E の変更：事例を消して緩めると
 });
 
 test("評価役が enforce でなければ、E2E のテストの変更はこれまでどおり保護されたパスの変更で落ちる", () => {
+  // 落ちることだけを見るので、1 回の不合格で人に回す（3 回で人に回ることは run.e2e.test.ts）
   const f = fixture(
     "observe",
     { title: "見出しを total にする", done: "出力の見出しが sum から total になる" },
     { evaluator: "observe" },
+    1,
   );
-  const change = (attempt: number) =>
-    worker(
-      {
-        writeFiles: {
-          "app.mjs": appOf("total"),
-          "tests/e2e/golden/sum.txt": "total: 3\n",
-          "tests/e2e/golden/zero.txt": "total: 0\n",
-          "README.md": `# app（${attempt} 回目）\n`,
-        },
+  const change = worker(
+    {
+      writeFiles: {
+        "app.mjs": appOf("total"),
+        "tests/e2e/golden/sum.txt": "total: 3\n",
+        "tests/e2e/golden/zero.txt": "total: 0\n",
       },
-      `見出しを total にする（${attempt} 回目）`,
-      [],
-    );
-  const result = f.run([change(1), change(2), change(3)], ["--no-merge"]);
+    },
+    "見出しを total にする",
+    [],
+  );
+  const result = f.run([change], ["--no-merge"]);
   assert.equal(result.status, 1, result.detail);
   assert.match(
     result.stdout,
     /1 回目：検証ゲートの「保護されたパス」で不合格（protected_path_changed）/,
     result.detail,
   );
-  assert.match(
-    result.stdout,
-    /3 回目：検証ゲートの「保護されたパス」で不合格（protected_path_changed）/,
-    result.detail,
-  );
   // 作業役には、E2E のテストを変えてよいと伝えない
-  for (const call of f.calls()) assert.doesNotMatch(call.prompt, /## E2E のテスト\n/);
-  const { dir } = onlyRun(f.user);
+  const calls = f.calls();
+  assert.equal(calls.length, 1, result.detail);
+  assert.doesNotMatch(calls[0]?.prompt ?? "", /## E2E のテスト\n/);
+  const { run, dir } = onlyRun(f.user);
+  assert.equal(run.status, "needs_human", result.detail);
   const gate = JSON.parse(readFileSync(join(dir, "gate-1", "gate.json"), "utf8"));
   assert.deepEqual(gate.failure.paths, ["tests/e2e/golden/sum.txt", "tests/e2e/golden/zero.txt"]);
   assert.deepEqual(gate.e2eTestChanges, []);

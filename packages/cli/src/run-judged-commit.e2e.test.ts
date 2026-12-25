@@ -27,6 +27,7 @@ import {
   write,
 } from "./testing/merge-e2e-fixture.ts";
 import { MOVE_HEAD } from "./testing/move-head.ts";
+import { callsOf, rewrittenItems } from "./testing/rewrites-e2e-fixture.ts";
 
 const MOVED =
   /コマンドの後に、worktree の HEAD が、Okloom の決めたコミット（[0-9a-f]{12}）から別のコミット/;
@@ -106,7 +107,7 @@ ${MOVE_HEAD}`,
   assert.match(issue?.comments?.join("\n") ?? "", MOVED, result.detail);
 });
 
-test("check が管理しているファイルを整形しても止めず、評価役と push は判定したコミットの中身を見る", () => {
+test("check が、この変更に含まれるファイルを整形しても止めず、元に戻して知らせ、評価役と push は判定したコミットの中身を見る。合格しても人に回す", () => {
   const f = fixture("formatter", {
     // 末尾の改行を足すフォーマッターと、管理外の出力
     "app/check.mjs": `${CHECK}
@@ -121,25 +122,27 @@ writeFileSync("evidence.log", "log\\n");
   const seen = `const fs = require("node:fs");
 if (fs.readFileSync("src/value.txt", "utf8") !== "ok") throw new Error("整形した中身のまま");
 if (!fs.existsSync("evidence.log")) throw new Error("管理外の出力がない");`;
-  const result = runSync(
-    f,
-    "app",
-    [unformatted, { ...evaluator, commands: [[process.execPath, "-e", seen]] }],
-    ["--no-merge"],
-  );
+  const result = runSync(f, "app", [
+    unformatted,
+    { ...evaluator, commands: [[process.execPath, "-e", seen]] },
+  ]);
   assert.equal(result.status, 0, result.detail);
-  const record = runOf(f, 1);
-  assert.equal(record.status, "pr_created", result.detail);
+  // 整形したのは変更に含まれるファイルなので、人に回す
+  assert.deepEqual(rewrittenItems(f, result), [
+    "check: app/src/value.txt（この変更に含まれるファイル）",
+  ]);
   assert.match(
     result.stdout,
     /1 回目：check が書き換えたファイルを、元に戻しました（app\/src\/value\.txt）/,
   );
-  // 整形したのは変更に含まれるファイルなので、人に回す
-  assert.deepEqual(
-    record.approval?.hits.map((hit) => [hit.rule, hit.items]),
-    [["files_rewritten", ["check: app/src/value.txt（この変更に含まれるファイル）"]]],
-    result.detail,
-  );
+  const [, judged] = callsOf(f);
+  assert.match(judged?.prompt ?? "", /コミットの中身では満たされていない完了条件がないか/);
+  assert.ok(judged?.prompt?.includes(JSON.stringify(["app/src/value.txt"])), result.detail);
+  assert.doesNotMatch(judged?.prompt ?? "", /変更のせいにせず/);
+  // 評価役の git にも、ランナーと同じコミットを見せる
+  assert.equal(judged?.gitEnv?.GIT_NO_REPLACE_OBJECTS, "1", result.detail);
+  assert.equal(judged?.gitEnv?.GIT_GRAFT_FILE, "/dev/null", result.detail);
+  const record = runOf(f, 1);
   const branch = `refs/heads/${record.branch}`;
   assert.equal(git(["rev-parse", branch], f.remote), record.attempts[0]?.headCommit);
   assert.equal(git(["cat-file", "-s", `${branch}:app/src/value.txt`], f.remote), "2");
@@ -207,28 +210,13 @@ if (text !== "コミット") throw new Error("コミットの中身ではない:
   assert.ok(!existsSync(join(logs, "base-setup-1.log")), result.detail);
 });
 
-test("setup の間に HEAD が動いても、人に回す。作業役の前の setup なら、作業役を起動しない", () => {
-  const f = fixture("setup-moves", withSetup);
-  const moving = worker("ok");
+test("作業役の前の setup の間に HEAD が動いたら、作業役を起動せずに人に回す", () => {
+  const f = fixture("base-setup-moves", { ...withSetup, "app/move.cjs": MOVE_HEAD });
   f.gh([issueOf(1)]);
-  const result = runSync(
-    f,
-    "app",
-    [{ ...moving, writeFiles: { ...moving.writeFiles, "move.cjs": MOVE_HEAD } }, evaluator],
-    ["--no-merge"],
-  );
+  const result = runSync(f, "app", [worker("ok"), evaluator], ["--no-merge"]);
   assert.equal(result.status, 1, result.detail);
   const record = runOf(f, 1);
   assert.equal(record.status, "needs_human", result.detail);
   assert.match(record.reason ?? "", MOVED, result.detail);
-  assert.equal(record.attempts.length, 1, result.detail);
-
-  const base = fixture("base-setup-moves", { ...withSetup, "app/move.cjs": MOVE_HEAD });
-  base.gh([issueOf(1)]);
-  const early = runSync(base, "app", [worker("ok"), evaluator], ["--no-merge"]);
-  assert.equal(early.status, 1, early.detail);
-  const stopped = runOf(base, 1);
-  assert.equal(stopped.status, "needs_human", early.detail);
-  assert.match(stopped.reason ?? "", MOVED, early.detail);
-  assert.equal(stopped.attempts.length, 0, early.detail);
+  assert.equal(record.attempts.length, 0, result.detail);
 });

@@ -73,6 +73,64 @@ test("公開の workflow の check は、CI の check から macOS だけを外�
   assert.deepEqual(matrix(release), all.toSpliced(at, macos.length));
 });
 
+/** 分けたジョブの番号が、1 から合計の数まで 1 つずつそろっているか（合計の数はジョブの数と同じ） */
+function shardsComplete(given: readonly string[]): boolean {
+  const all = given.map((_, i) => `${i + 1}/${given.length}`);
+  return given.length > 0 && given.toSorted().join() === all.toSorted().join();
+}
+
+test("分け方の番号が抜ける・重なる・合計の数が食い違うと、そろっていないとみなす（#457）", () => {
+  for (const given of [["1/1"], ["1/2", "2/2"], ["3/3", "1/3", "2/3"]]) {
+    assert.equal(shardsComplete(given), true, given.join());
+  }
+  for (const given of [
+    [],
+    ["1/2"],
+    ["2/2"],
+    ["1/2", "1/2"],
+    ["1/2", "2/3"],
+    ["1/3", "2/3"],
+    ["1/1", "1/1"],
+  ]) {
+    assert.equal(shardsComplete(given), false, given.join());
+  }
+});
+
+test("分けたジョブを合わせると、どの OS と Node の組み合わせでも、すべてのテストが 1 回ずつ動く（#457）", () => {
+  for (const [name, job] of Object.entries({ ci, release })) {
+    const rows = section(job, "strategy")
+      .join("\n")
+      .split(/^ {10}- /m)
+      .slice(1)
+      .map((row) =>
+        Object.fromEntries(
+          row.split("\n").map((line) => {
+            const [key = "", value = ""] = line.trim().split(": ");
+            return [key, value.replaceAll('"', "")];
+          }),
+        ),
+      );
+    assert.ok(rows.length > 0, `${name}: 組み合わせを読めない`);
+    const shards = new Map<string, string[]>();
+    for (const row of rows) {
+      const key = `${row.os} ${row.node}`;
+      shards.set(key, [...(shards.get(key) ?? []), row.shard ?? "1/1"]);
+    }
+    for (const [key, given] of shards) {
+      assert.ok(shardsComplete(given), `${name}: ${key}：${given.join()}`);
+    }
+    assert.deepEqual(shards.get("windows-latest 26.x"), ["1/2", "2/2"], name);
+    // 分け方を、テストを動かす段に渡す（scripts/with-shard.ts が読む）
+    const steps = section(job, "steps");
+    const at = steps.indexOf("      - run: npm run check");
+    assert.deepEqual(
+      steps.slice(at + 1, at + 3),
+      ["        env:", "          TEST_SHARD: $" + "{{ matrix.shard }}"],
+      name,
+    );
+  }
+});
+
 test("公開の workflow の check は、CI の check と同じ上限で動く", () => {
   assert.equal(scalar(release, "timeout-minutes"), scalar(ci, "timeout-minutes"));
   assert.equal(scalar(release, "runs-on"), scalar(ci, "runs-on"));

@@ -40,6 +40,8 @@ test("okloom dashboard は、集めた行で全員の実行を合わせたペー
   assert.equal(approved.status, 0, approved.detail);
   const done = s.run("--no-merge");
   assert.equal(done.status, 0, done.detail);
+  // 手元の git の設定の送り先に、実行の終わりに送った
+  assert.equal(refs(to.dir).length, 1, done.detail);
 
   // bob が別の clone から送った行を置く。1 行は、この版では読めない
   const [ref = ""] = refs(to.dir);
@@ -106,6 +108,12 @@ test("okloom dashboard は、集めた行で全員の実行を合わせたペー
     unreadableRefs: 0,
     otherRepositoryRows: 1,
   });
+  // --no-merge で止めた PR は、印が付かなくても、人がマージするまで動かないので待っているものに入る
+  assert.deepEqual(
+    d.waiting.items.filter((w) => w.kind === "pull_request").map((w) => w.labels),
+    [[]],
+    made.detail,
+  );
   const byNumber = new Map(d.outcomes.perIssue.map((i) => [i.number, i.outcome]));
   assert.equal(byNumber.get(911), "escalated", made.detail);
   assert.equal(byNumber.get(912), "escalated");

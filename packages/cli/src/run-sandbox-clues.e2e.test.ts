@@ -19,7 +19,7 @@ import {
   runSync,
   worker,
 } from "./testing/merge-e2e-fixture.ts";
-import { sandboxed, skipUnlessActive } from "./testing/sandbox-stages-e2e-fixture.ts";
+import { skipUnlessActive, skipWhereUnsupported } from "./testing/sandbox-stages-e2e-fixture.ts";
 
 // UNIX ソケットのパスは短くないと作れない（macOS は 104 文字まで）
 const place = mkdtempSync(join(tmpdir(), "okl-"));
@@ -63,7 +63,7 @@ if (${always} || !values.includes("value.txt=base")) {
 }
 
 test("ベースの E2E も、外の UNIX ソケットに届かずに同じように落ちるなら、作業役にやり直させず、直し方を添えて人に回す（#420）", {
-  skip: sandboxed ? false : "この OS ではサンドボックスが効かない",
+  skip: skipWhereUnsupported,
 }, async (t) => {
   const socket = join(place, "engine.sock");
   await listen(socket);

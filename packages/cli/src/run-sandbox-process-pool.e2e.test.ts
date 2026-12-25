@@ -23,10 +23,14 @@ import {
   workDir,
 } from "./testing/merge-e2e-fixture.ts";
 import { missingPython3, POOL_PY } from "./testing/process-pool.ts";
-import { codeWorker, sandboxed, skipUnlessActive } from "./testing/sandbox-stages-e2e-fixture.ts";
+import {
+  codeWorker,
+  skipUnlessActive,
+  skipWhereUnsupported,
+} from "./testing/sandbox-stages-e2e-fixture.ts";
 
 const mac = process.platform === "darwin";
-const skip = sandboxed ? missingPython3() : "この OS ではサンドボックスが効かない";
+const skip = skipWhereUnsupported || missingPython3();
 const CAUSE = /ProcessPoolExecutor.*sandbox\.outside/;
 
 /** python3 で ProcessPoolExecutor を使い、落ちたら同じく落ちる */

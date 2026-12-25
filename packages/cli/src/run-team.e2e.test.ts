@@ -226,78 +226,72 @@ const evaluator: FakeRun = {
 /** 台本のキー。作業役と評価役のプロンプトのどちらにも「Issue #<番号> 」が入る */
 const keyOf = (number: number): string => `Issue #${number} `;
 
-test("チーム：--assignee で、自分の担当の Issue だけを取り込む。担当者のいない Issue とほかの人の担当の Issue は取り込まない", () => {
+test("チーム：--assignee で、自分の担当の Issue だけを取り込む。ほかの実行が取り込みの印を持つ Issue は理由を出して飛ばして次に進み、印を消すと取り込む", () => {
   assert.ok(existsSync(entry), `${entry} がありません。先に npm run build を実行してください`);
   const t = team("assignee");
-  t.gh([issueOf(1, ["bob"]), issueOf(2), issueOf(3, ["alice"])], "alice");
-  const result = t.alice.run({ [keyOf(3)]: [worker(3, "alice"), evaluator] }, [
+  // alice の担当は #1 と #4。#2 は担当者がいない
+  t.gh([issueOf(1, ["alice"]), issueOf(2), issueOf(3, ["bob"]), issueOf(4, ["alice"])], "alice");
+  // ほかのマシンの実行が #1 と #4 の印を取った直後（ラベルを付ける前）
+  const locks = originLocks(t.bob.clone);
+  for (const n of [1, 4]) {
+    const held = locks.tryTake(claimLockName(n), {
+      runId: "20261220T000000Z-b0b000",
+      takenAt: "2026-12-20T00:00:00.000Z",
+      by: "carol",
+    });
+    assert.equal(held.kind, "taken");
+  }
+  const skipped = (n: number): string =>
+    `Issue #${n} はほかの実行が取り込んでいるので、取り込みません（実行 ID 20261220T000000Z-b0b000・carol・2026-12-20T00:00:00.000Z に取った。印: origin の refs/okloom/claims/issue-${n}）`;
+  const untouched = (numbers: readonly number[], detail: string): void => {
+    for (const n of numbers) {
+      assert.deepEqual(
+        t.state().issues.find((i) => i.number === n)?.labels,
+        ["okloom", "example:app"],
+        `#${n}\n${detail}`,
+      );
+    }
+  };
+
+  // ログイン名で絞る。alice の担当はどちらも印があるので、取り込めるものがない（#2 と #3 には進まない）
+  const named = t.bob.run({}, ["--assignee", "alice"]);
+  assert.equal(named.status, 0, named.detail);
+  for (const n of [1, 4]) assert.ok(named.stdout.includes(skipped(n)), named.detail);
+  assert.deepEqual(t.bob.runs(), [], named.detail);
+  untouched([1, 2, 3, 4], named.detail);
+
+  // 止まった実行の印は okloom clean --claim で消せる（持ち主を表示する）
+  const cleaned = t.alice.cli(["clean", "--claim", "4"]);
+  assert.equal(cleaned.status, 0, cleaned.detail);
+  assert.match(
+    cleaned.stdout,
+    /印を消しました: origin の refs\/okloom\/claims\/issue-4（実行 ID 20261220T000000Z-b0b000・carol/,
+    cleaned.detail,
+  );
+  assert.equal(t.remoteLocks(), "refs/okloom/claims/issue-1", cleaned.detail);
+
+  // 自分（@me）で絞る。印の残る #1 は飛ばし、印を消した #4 を取り込む
+  const result = t.alice.run({ [keyOf(4)]: [worker(3, "alice"), evaluator] }, [
     "--assignee",
     "@me",
+    "--no-merge",
   ]);
   assert.equal(result.status, 0, result.detail);
-  assert.match(result.stdout, /Issue #3「行を変える（3）」を取り込みました/, result.detail);
+  assert.ok(result.stdout.includes(skipped(1)), result.detail);
+  assert.match(result.stdout, /Issue #4「行を変える（4）」を取り込みました/, result.detail);
   assert.deepEqual(
     t.alice.runs().map((r) => r.issue.number),
-    [3],
+    [4],
+    result.detail,
   );
-  const issues = t.state().issues;
-  for (const n of [1, 2]) {
-    assert.deepEqual(issues.find((i) => i.number === n)?.labels, ["okloom", "example:app"]);
-  }
-  // ログイン名でも絞れる。bob の担当だけを取り込む
-  const bob = t.bob.run({ [keyOf(1)]: [worker(1, "bob"), evaluator] }, ["--assignee", "bob"]);
-  assert.equal(bob.status, 0, bob.detail);
-  assert.deepEqual(
-    t.bob.runs().map((r) => r.issue.number),
-    [1],
-  );
-  assert.deepEqual(t.state().issues.find((i) => i.number === 2)?.labels, ["okloom", "example:app"]);
-  // 取り込みの印は終われば放す
-  assert.equal(t.remoteLocks(), "", bob.detail);
+  untouched([1, 2, 3], result.detail);
+  // 自分の印は終われば放し、ほかの実行の印は残す
+  assert.equal(t.remoteLocks(), "refs/okloom/claims/issue-1", result.detail);
+
   // お試しモードでは担当者で絞れない
   const local = t.alice.cli(["run", "--local", "--assignee", "@me"]);
   assert.equal(local.status, 1, local.detail);
   assert.match(local.stderr, /--assignee はお試しモード（--local）では使えません/, local.detail);
-});
-
-test("チーム：ほかの実行が取り込みの印を持つ Issue は取り込まず、理由を出して次の Issue に進む。印を消すと取り込む", () => {
-  const t = team("claimed");
-  t.gh([issueOf(1), issueOf(2)]);
-  // bob のマシンの実行が #1 の印を取った直後（ラベルを付ける前）
-  const held = originLocks(t.bob.clone).tryTake(claimLockName(1), {
-    runId: "20261220T000000Z-b0b000",
-    takenAt: "2026-12-20T00:00:00.000Z",
-    by: "bob",
-  });
-  assert.equal(held.kind, "taken");
-  const result = t.alice.run({ [keyOf(2)]: [worker(2, "two"), evaluator] });
-  assert.equal(result.status, 0, result.detail);
-  assert.match(
-    result.stdout,
-    /Issue #1 はほかの実行が取り込んでいるので、取り込みません（実行 ID 20261220T000000Z-b0b000・bob・2026-12-20T00:00:00.000Z に取った。印: origin の refs\/okloom\/claims\/issue-1）/,
-    result.detail,
-  );
-  assert.match(result.stdout, /Issue #2「行を変える（2）」を取り込みました/, result.detail);
-  assert.deepEqual(
-    t.alice.runs().map((r) => r.issue.number),
-    [2],
-  );
-  assert.deepEqual(t.state().issues.find((i) => i.number === 1)?.labels, ["okloom", "example:app"]);
-  // 印は持ち主のものだけが残る
-  assert.equal(t.remoteLocks(), "refs/okloom/claims/issue-1");
-
-  // 止まった実行の印は okloom clean --claim で消せる（持ち主を表示する）
-  const cleaned = t.alice.cli(["clean", "--claim", "1"]);
-  assert.equal(cleaned.status, 0, cleaned.detail);
-  assert.match(
-    cleaned.stdout,
-    /印を消しました: origin の refs\/okloom\/claims\/issue-1（実行 ID 20261220T000000Z-b0b000・bob/,
-    cleaned.detail,
-  );
-  assert.equal(t.remoteLocks(), "");
-  const again = t.alice.run({ [keyOf(1)]: [worker(1, "one"), evaluator] });
-  assert.equal(again.status, 0, again.detail);
-  assert.match(again.stdout, /Issue #1「行を変える（1）」を取り込みました/, again.detail);
 });
 
 test("チーム：2 つの clone を同時に動かしても、同じ Issue を二重に取り込まず、マージは重ならず、後の PR は先のマージを取り込んで ①② をやり直す", async () => {

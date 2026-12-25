@@ -1,8 +1,8 @@
 /**
  * ビルドした CLI の `okloom init --baseline`（計画・`--run` で記録）と `okloom baseline`（照らし合わせ）を、
  * CLI と Web の 2 つのプロジェクトを持つ git のリポジトリにかける（docs/decisions.md「M3 #92」）。
- * 記録を check のコマンドに入れた設定で検証ゲート（runGate）を動かし、同じコードでは通り、振る舞いを変えると
- * ① で落ち、記録を書き換えると保護されたパスで落ちることも確かめる。
+ * 記録をコミットした後の `okloom init --commands --run` が `okloom baseline` を check として動かし、`okloom ready` が
+ * それを「チェックが通る」の根拠に示すことも確かめる。検証ゲートでの差分テストと、記録の書き換えの扱いは baseline-run.e2e.test.ts。
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -21,7 +21,6 @@ import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import type { BaselineFile } from "./baseline.ts";
-import { runGate } from "./gate.ts";
 import type { ReadinessFile } from "./readiness.ts";
 import { cliEntry as entry, runCli } from "./testing/cli-run.ts";
 
@@ -136,7 +135,7 @@ function readBaseline(repo: string, project: string): BaselineFile {
   return JSON.parse(readFileSync(join(repo, project, ".okloom", "baseline.json"), "utf8"));
 }
 
-test("okloom init --baseline：計画を示し、--run で記録し、okloom baseline と検証ゲートで照らし合わせる", {
+test("okloom init --baseline：計画を示し、--run で記録し、okloom baseline で照らし合わせ、コマンドの報告にも残す", {
   timeout: 5 * 60_000,
 }, async () => {
   const repo = makeRepo();
@@ -301,7 +300,7 @@ test("okloom init --baseline：計画を示し、--run で記録し、okloom bas
   const readme = rerecorded.cases.find((c) => c.id === "readme-1")?.expected;
   assert.equal(readme?.kind === "cli" ? readme.stdout : "", "<greeting> (at <datetime>)\n");
 
-  // 検証ゲート：check に okloom baseline を入れた設定で、同じコードは通り、振る舞いを変えると ① で落ちる
+  // check に okloom baseline を入れた設定と記録をコミットする
   write(repo, {
     "cli/.okloom/config.json": `${JSON.stringify(
       {
@@ -318,7 +317,6 @@ test("okloom init --baseline：計画を示し、--run で記録し、okloom bas
   });
   git(["add", "-A"], repo);
   git(["commit", "--quiet", "-m", "記録と設定"], repo);
-  const base = git(["rev-parse", "HEAD"], repo);
 
   // 記録をコミットした後の --commands --run は、okloom baseline も check として動かし、報告に残す。
   // --baseline --run が案の check に足したものを報告でも動かしていないと、okloom ready が通らない（M3 #96）
@@ -343,41 +341,4 @@ test("okloom init --baseline：計画を示し、--run で記録し、okloom bas
   const ready = okloom(["ready", "--root", repo], workDir);
   assert.match(ready.stdout, /プロジェクト cli: [^\n]*\n {2}○ チェックが通る/, ready.detail);
   assert.match(ready.stdout, /okloom baseline: 通る（1 回）/, ready.detail);
-  git(["checkout", "--", ".okloom/readiness.json"], repo);
-
-  let attempt = 0;
-  const gate = () =>
-    runGate({
-      sandbox: null,
-      worktreeDir: repo,
-      baseRef: base,
-      projectDir: "cli",
-      outDir: join(workDir, "gate", String(++attempt)),
-      env,
-    });
-  const pass = await gate();
-  assert.ok(pass.ok, pass.ok ? "" : pass.failure.reason);
-
-  writeFileSync(
-    join(repo, "cli", "cli.mjs"),
-    CLI.replace("toLowerCase()", "toLowerCase().trim() + '.'"),
-  );
-  git(["commit", "--quiet", "-am", "lower の後ろに . を付ける"], repo);
-  const fail = await gate();
-  assert.equal(fail.ok, false);
-  assert.equal(fail.failure?.stage, "check");
-  assert.equal(fail.failure?.command, "okloom baseline");
-  assert.match(fail.failure?.outputTail ?? "", /違う {2}style-lower/);
-
-  // 作業役が記録を書き直して通そうとしても、保護されたパス（.okloom/）で落ちる
-  const tampered = readBaseline(repo, "cli");
-  writeFileSync(
-    join(repo, "cli", ".okloom", "baseline.json"),
-    `${JSON.stringify({ ...tampered, cases: tampered.cases.filter((c) => c.id !== "style-lower") }, null, 2)}\n`,
-  );
-  git(["commit", "--quiet", "-am", "記録を書き換える"], repo);
-  const protectedFail = await gate();
-  assert.equal(protectedFail.ok, false);
-  assert.equal(protectedFail.failure?.stage, "protected");
-  assert.deepEqual(protectedFail.failure?.paths, [".okloom/baseline.json"]);
 });

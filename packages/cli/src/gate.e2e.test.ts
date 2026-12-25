@@ -72,16 +72,15 @@ const E2E = `import { appendFileSync, existsSync, mkdirSync, readFileSync, write
 import { spawn } from "node:child_process";
 const value = readFileSync("src/value.txt", "utf8").trim();
 console.log("e2e: " + value);
-if (value === "slow-detached") {
-  // Playwright の webServer のように、別のプロセスグループ（セッション）に移る孫を作る
-  // 孫は止められるまで動き続ける。PID を残し、テストは孫が終わったことを確かめる
-  const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000) // ${GRANDCHILD_MARKER}"], { stdio: "ignore", detached: true });
-  appendFileSync("grandchild.pids", grandchild.pid + "\\n");
-  setInterval(() => {}, 1000);
-} else if (value === "slow") {
-  // 孫プロセスも作る。時間切れのとき、孫まで止まることを確かめる
-  const grandchild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000) // ${GRANDCHILD_MARKER}"], { stdio: "inherit" });
-  appendFileSync("grandchild.pids", grandchild.pid + "\\n");
+if (value === "slow") {
+  // 孫プロセスを 2 つ作る。時間切れのとき、孫まで止まることを確かめる。1 つは同じプロセスグループで出力の口を
+  // 受け継ぎ（same）、もう 1 つは Playwright の webServer のように別のプロセスグループ（セッション）に移る（detached）。
+  // どちらも止められるまで動き続けるので、種類と PID を残し、テストが 1 つずつ終わったことを確かめる
+  const code = "setInterval(() => {}, 1000) // ${GRANDCHILD_MARKER}";
+  for (const [kind, options] of [["same", { stdio: "inherit" }], ["detached", { stdio: "ignore", detached: true }]]) {
+    const grandchild = spawn(process.execPath, ["-e", code], options);
+    appendFileSync("grandchild.pids", kind + " " + grandchild.pid + "\\n");
+  }
   setInterval(() => {}, 1000);
 } else {
   if (value !== "no-evidence") {
@@ -182,7 +181,7 @@ function gate(
   });
 }
 
-test("通る場合：段をすべて通り、出力と証拠を出力先に集める", async () => {
+test("通る場合：段をすべて通り、出力と証拠を出力先に集める。障害の Issue でなければ再現テストの段は動かさない", async () => {
   const { repo, base } = worked("pass", "api");
   const result = await gate(repo, base);
 
@@ -204,6 +203,9 @@ test("通る場合：段をすべて通り、出力と証拠を出力先に集�
       ["e2e", "node e2e.mjs", 0],
     ],
   );
+  // 障害の Issue と渡していないので、再現テストの段（reproduce）は動かない
+  assert.equal(result.reproduction, null);
+  assert.equal(existsSync(join(result.outDir, "logs", "reproduce-check-1.log")), false);
   assert.match(readFileSync(join(result.outDir, "logs", "check-1.log"), "utf8"), /check: api/);
   assert.deepEqual(
     result.evidence.map((file) => [file.path, file.kind, file.http]),
@@ -274,7 +276,7 @@ test("check が observe なら、落ちても E2E に進んで合格にし、止
   );
 });
 
-test("e2e が observe なら、E2E のコマンドが落ちても証拠がなくても合格にし、記録は 1 つにまとめる", async () => {
+test("e2e が observe なら、E2E のコマンドが落ちてもやり直さず、証拠がなくても合格にし、記録は 1 つにまとめる", async () => {
   const e2eFail = worked("e2e-observe", "bad-e2e", { modes: { e2e: "observe" } });
   const failed = await gate(e2eFail.repo, e2eFail.base);
   assert.ok(failed.ok);
@@ -282,6 +284,7 @@ test("e2e が observe なら、E2E のコマンドが落ちても証拠がなく
     failed.observed.map((o) => [o.stage, o.kind]),
     [["e2e", "command_failed"]],
   );
+  assert.equal(failed.e2eRetry, null, "observe では E2E をやり直さない");
   assert.equal(failed.passedStages.includes("evidence"), false);
 
   const { repo, base } = worked("evidence-observe", "no-evidence", { modes: { e2e: "observe" } });
@@ -537,31 +540,16 @@ test("手がかりのある E2E の失敗は、ベースも同じ手がかりで
   assert.equal(unclued.record, null);
 });
 
-test("E2E が observe なら、落ちてもやり直さない", async () => {
-  const { repo, base } = worked("e2e-flaky-observe", "flaky", { modes: { e2e: "observe" } });
-  const result = await gate(repo, base);
-
-  assert.equal(result.ok, true);
-  assert.equal(result.e2eRetry, null);
-  assert.equal(result.observed[0]?.stage, "e2e");
-});
-
-test("E2E は通っても、証拠が 1 つもなければ不合格", async () => {
-  const { repo, base } = worked("no-evidence", "no-evidence");
+test("E2E は通っても、証拠が 1 つもなければ不合格。作業役が前もって置いたファイルは消して、証拠に数えない", async () => {
+  const { repo, base } = worked("stale-evidence", "no-evidence");
+  write(repo, { "app/evidence/old.png": "planted" });
   const result = await gate(repo, base);
 
   assert.equal(result.ok, false);
   assert.equal(result.failure?.stage, "evidence");
   assert.equal(result.failure?.kind, "evidence_missing");
-  assert.deepEqual(result.passedStages.at(-1), "e2e");
-});
-
-test("作業役が前もって置いたファイルは証拠に数えない", async () => {
-  const { repo, base } = worked("stale-evidence", "no-evidence");
-  write(repo, { "app/evidence/old.png": "planted" });
-  const result = await gate(repo, base);
-
-  assert.equal(result.failure?.kind, "evidence_missing");
+  assert.deepEqual(result.passedStages.at(-1), "e2e", "E2E のコマンドは通っている");
+  assert.deepEqual(result.evidence, []);
   assert.equal(existsSync(join(repo, "app", "evidence", "old.png")), false);
 });
 
@@ -577,43 +565,40 @@ test("E2E のコマンドがない設定は、設定の段で不合格", async (
   assert.equal(result.commands.length, 0);
 });
 
-test("設定のコマンドに本番に触れるコマンドがあれば、どのコマンドも動かさずに設定の段で不合格（M7 #233）", async () => {
+test("設定のコマンドに、クラウドへのデプロイ（M7 #233）・配布物の公開（#309）・配置や公開の道具（#418）があれば、どのコマンドも動かさずに設定の段で不合格にし、当たったコマンドを 1 つずつ示す", async () => {
   const { repo, base } = worked("production-command", "ok", {
-    e2e: { commands: ["node e2e.mjs && npx wrangler deploy"], evidence: ["evidence/"] },
-  });
-  const result = await gate(repo, base);
-
-  assert.equal(result.failure?.stage, "config");
-  assert.equal(result.failure?.kind, "production_command");
-  assert.match(result.failure?.reason ?? "", /wrangler deploy/);
-  assert.equal(result.commands.length, 0);
-});
-
-test("設定のコマンドにデスクトップの配布物の公開があれば、どのコマンドも動かさずに設定の段で不合格（#309）", async () => {
-  const { repo, base } = worked("desktop-publish", "ok", {
+    check: { commands: ["node check.mjs", "sh -c 'cargo publish'"] },
     e2e: {
-      commands: ["node e2e.mjs && npx electron-builder --publish always"],
+      commands: [
+        "node e2e.mjs && npx wrangler deploy",
+        "node e2e.mjs && npx electron-builder --publish always",
+        "node e2e.mjs && kubectl apply -f k8s/",
+      ],
       evidence: ["evidence/"],
     },
   });
   const result = await gate(repo, base);
 
-  assert.equal(result.failure?.kind, "production_command");
-  assert.match(result.failure?.reason ?? "", /electron-builder/);
-  assert.equal(result.commands.length, 0);
-});
-
-test("設定のコマンドに配置や公開の道具があれば、どのコマンドも動かさずに、当たったコマンドと代わりの案を示す（#418）", async () => {
-  const { repo, base } = worked("deploy-tools", "ok", {
-    check: { commands: ["sh -c 'cargo publish'"] },
-    e2e: { commands: ["node e2e.mjs && kubectl apply -f k8s/"], evidence: ["evidence/"] },
-  });
-  const result = await gate(repo, base);
-
   assert.equal(result.failure?.stage, "config");
   assert.equal(result.failure?.kind, "production_command");
-  assert.match(result.failure?.reason ?? "", /cargo publish: .*--dry-run/);
-  assert.match(result.failure?.reason ?? "", /kubectl apply: .*使い方ガイド/);
+  // 4 つのコマンドのそれぞれに当たったこと（ほかのコマンドに当たっただけで通らないよう、理由で 1 つずつ確かめる）
+  const reason = result.failure?.reason ?? "";
+  assert.match(
+    reason,
+    /（wrangler deploy: 本番のクラウドへのデプロイ/,
+    "クラウドへのデプロイに当たる",
+  );
+  assert.match(
+    reason,
+    /（electron-builder always: .*配布物を公開します/,
+    "デスクトップの配布物の公開に当たる",
+  );
+  assert.match(
+    reason,
+    /（cargo publish: .*--dry-run/,
+    "パッケージの公開に当たり、代わりの案を示す",
+  );
+  assert.match(reason, /（kubectl apply: .*使い方ガイド/, "クラスターへの配置に当たり、案内を示す");
   assert.equal(result.commands.length, 0);
 });
 
@@ -669,18 +654,24 @@ test("証拠の置き場所に git で管理されたファイルがある設定
   assert.deepEqual(result.failure?.paths, ["src/value.txt"]);
 });
 
-test("保護されたパスと設定を変えたコミットは、コマンドを動かす前に不合格", async () => {
+test("保護されたパス・設定・プロジェクトの外側の .okloom/stack.json（人が決めたコマンド。#409）を変えたコミットは、変えたものをすべて示して、コマンドを動かす前に不合格", async () => {
   const { repo, base } = worked("protected", "ok");
   write(repo, {
     "app/e2e.mjs": "console.log('E2E を消した')\n",
     "app/.okloom/config.json": "{}\n",
+    ".okloom/stack.json": "{}\n",
   });
-  commit(repo, "E2E と設定を書き換える");
+  commit(repo, "E2E・設定・コマンドの種類を書き換える");
   const result = await gate(repo, base);
 
   assert.equal(result.failure?.stage, "protected");
   assert.equal(result.failure?.kind, "protected_path_changed");
-  assert.deepEqual([...(result.failure?.paths ?? [])].sort(), [".okloom/config.json", "e2e.mjs"]);
+  // 3 つのそれぞれが保護されたパスに数えられる
+  assert.deepEqual([...(result.failure?.paths ?? [])].sort(), [
+    ".okloom/config.json",
+    ".okloom/stack.json",
+    "e2e.mjs",
+  ]);
   assert.equal(result.commands.length, 0);
 });
 
@@ -821,24 +812,38 @@ after(() => {
 });
 
 /**
- * E2E が作った孫（1 回目とやり直しの 2 つ）が、ゲートが終わった後に止まっていることを確かめる。孫は止められるまで
- * 動き続けるので、止まったのはゲートが止めたから。止まったプロセスが OS に回収されるまでの間だけ待つ
+ * E2E が作った孫（同じグループの孫と別のグループに移った孫を、1 回目とやり直しで 1 つずつ）が、ゲートが終わった後に
+ * どれも止まっていることを確かめる。孫は止められるまで動き続けるので、止まったのはゲートが止めたから。止まった
+ * プロセスが OS に回収されるまでの間だけ待つ
  */
 async function assertGrandchildrenStopped(repo: string): Promise<void> {
   const file = join(repo, "app", "grandchild.pids");
   assert.ok(existsSync(file), "E2E が孫を作る前に時間切れになりました");
-  const pids = readFileSync(file, "utf8").split("\n").filter(Boolean).map(Number);
-  grandchildPids.push(...pids);
-  assert.equal(pids.length, 2, String(pids));
+  const grandchildren = readFileSync(file, "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => {
+      const [kind, pid] = line.split(" ");
+      return { kind, pid: Number(pid) };
+    });
+  grandchildPids.push(...grandchildren.map((g) => g.pid));
+  assert.deepEqual(
+    grandchildren.map((g) => g.kind),
+    ["same", "detached", "same", "detached"],
+  );
   await waitUntil(
     "孫プロセスが止まるの",
-    () => pids.every((pid) => !pidAlive(pid)),
+    () => grandchildren.every((g) => !pidAlive(g.pid)),
     30_000,
-    () => `動いている PID: ${pids.filter(pidAlive).join(", ")}`,
+    () =>
+      `動いている孫: ${grandchildren
+        .filter((g) => pidAlive(g.pid))
+        .map((g) => `${g.kind}（PID ${g.pid}）`)
+        .join(", ")}`,
   );
 }
 
-test("時間の上限を超えたら、孫プロセスまで止めて不合格", async () => {
+test("時間の上限を超えたら、孫プロセスまで止めて不合格。別のプロセスグループに移った孫も止める（M4 #149。残るとやり直した E2E がポートを取れない）", async () => {
   const { repo, base } = worked("timeout", "slow");
   const result = await gate(repo, base, { timeoutMs: { e2e: SLOW_E2E_LIMIT_MS } });
 
@@ -850,15 +855,6 @@ test("時間の上限を超えたら、孫プロセスまで止めて不合格",
   assert.equal(result.e2eRetry?.passed, false);
   const e2eRun = result.commands.find((run) => run.stage === "e2e");
   assert.equal(e2eRun?.timedOut, true);
-  await assertGrandchildrenStopped(repo);
-});
-
-test("時間切れでは、別のプロセスグループに移った孫も止める（M4 #149。残るとやり直した E2E がポートを取れない）", async () => {
-  const { repo, base } = worked("timeout-detached", "slow-detached");
-  const result = await gate(repo, base, { timeoutMs: { e2e: SLOW_E2E_LIMIT_MS } });
-
-  assert.equal(result.failure?.kind, "timeout");
-  assert.equal(result.e2eRetry?.firstFailure.kind, "timeout");
   await assertGrandchildrenStopped(repo);
 });
 
@@ -1030,16 +1026,6 @@ test("スマホの E2E の OS ごとのコマンドも、本番に触れるも�
   });
   assert.equal(result.failure?.kind, "production_command");
   assert.match(result.failure?.reason ?? "", /fastlane supply/);
-});
-
-test("プロジェクトの外側の .okloom/stack.json（人が決めたコマンド）を変えたコミットも不合格（#409）", async () => {
-  const { repo, base } = worked("protected-stack", "ok");
-  write(repo, { ".okloom/stack.json": "{}\n" });
-  commit(repo, "コマンドの種類を書き換える");
-  const result = await gate(repo, base);
-  assert.equal(result.failure?.kind, "protected_path_changed");
-  assert.deepEqual(result.failure?.paths, [".okloom/stack.json"]);
-  assert.equal(result.commands.length, 0);
 });
 
 test("設定の commandTimeoutSeconds を超えたコマンドは止まり、同じコマンドが延ばした上限の中では通る（#410）", async () => {

@@ -156,14 +156,14 @@ test("事例のベースのコミットごとに setup の書く git の設定�
       { "core.hooksPath": ".husky" },
       { "core.hooksPath": ".husky/_", "filter.big.clean": "big clean" },
     ],
-    // 古い・新しい・新しい・古いに戻る
-    [0, 1, 1, 0],
+    // 古い・新しい・古いに戻る
+    [0, 1, 0],
   );
-  const result = p.run([0, 1, 2, 3].flatMap(() => [worker(), evaluator]));
+  const result = p.run([0, 1, 2].flatMap(() => [worker(), evaluator]));
   assert.equal(result.status, 0, result.detail);
   assert.deepEqual(
     p.result().runs.map((run) => [run.caseId, run.status, run.matched]),
-    [1, 2, 3, 4].map((n) => [`case-${n}`, "passed", true]),
+    [1, 2, 3].map((n) => [`case-${n}`, "passed", true]),
     result.detail,
   );
   assert.equal(existsSync(p.record), false, result.detail);

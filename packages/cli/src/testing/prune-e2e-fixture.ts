@@ -4,7 +4,7 @@
  * ビルドした CLI の `okloom prune` を動かす道具を返す。
  *
  * 偽の作業役（`worker`）は、作業ディレクトリの CLAUDE.md に効く項目（EFFECTIVE）があればコミットせずに終え
- * （人に回る。事例の期待どおり）、なければ値を書き換えてコミットする（検証に合格して solved になり、期待と合わない）。
+ * （人に回る。事例の期待どおり）、なければ値を書き換えてコミットする（solved になり、期待と合わない）。
  * もう 1 つの項目（INEFFECTIVE）は振る舞いを変えない。
  */
 import assert from "node:assert/strict";
@@ -80,22 +80,11 @@ export const worker: FakeRun = {
     },
   },
 };
-/** 評価役のプロンプトにだけある文（偽の claude の byPrompt のキー） */
-export const EVALUATOR_KEY = "Okloom の評価役です";
-export const evaluator: FakeRun = {
-  expect: { agent: "okloom:evaluator" },
-  structuredOutput: {
-    criteria: [{ index: 1, result: "pass", reason: "満たしている", evidence: ["src/value.txt"] }],
-    concerns: [],
-    summary: "満たしている",
-  },
-  costUsd: 0.25,
-};
 
 /** プロジェクトを作り、`okloom prune` を動かす道具を返す。prune は設定の prune に足す値 */
 export function pruneScenario(
   name: string,
-  script: { runs: FakeRun[]; byPrompt?: Record<string, FakeRun[]> },
+  script: { runs: FakeRun[] },
   prune?: Record<string, unknown>,
 ) {
   assert.ok(existsSync(entry), `${entry} がありません。先に npm run build を実行してください`);
@@ -113,6 +102,9 @@ export function pruneScenario(
     protectedPaths: ["check.mjs", "e2e.mjs"],
     issueLabels: ["okloom"],
     maxFailures: 1,
+    // 確かめるのは採点の結果の比べ方と PR で、①②（check・E2E）・品質の段・評価役は関係がない。採点 1 回の仕事を
+    // 減らすために動かさない（検証ゲートと評価役を通す採点は eval.e2e.test.ts）
+    modes: { check: "off", e2e: "off", testQuality: "off", evaluator: "off" },
     ...(prune === undefined ? {} : { prune }),
   };
   write(seed, {
@@ -121,10 +113,7 @@ export function pruneScenario(
     "app/.gitignore": "evidence/\n",
     "app/CLAUDE.md": CLAUDE_MD,
     "app/check.mjs": "\n",
-    "app/e2e.mjs": `import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-mkdirSync("evidence", { recursive: true });
-writeFileSync("evidence/result.txt", "value=" + readFileSync("src/value.txt", "utf8"));
-`,
+    "app/e2e.mjs": "\n",
     "app/src/value.txt": "base\n",
   });
   git(["add", "-A"], seed);

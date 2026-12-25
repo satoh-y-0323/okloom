@@ -4,7 +4,8 @@
  * ゲートと評価役の判定・PR・自動マージ・GitHub でマージした人が残ること、人の承認（レビュー・マージ）を
  * `okloom audit sync` が GitHub から拾うこと、緊急停止と再開が残ること、秘密と個人情報が伏せてあること、
  * `okloom audit verify` が途中の書き換え・削除と（控えたハッシュがあれば）末尾の削除を見つけること、
- * `okloom audit show` が期間・Issue・PR で絞れることを確かめる。
+ * `okloom audit show` が期間・Issue・PR で絞れることを確かめる。やり直しのある実行では、作業役のトレースの検査
+ * （M4 #117）が試行ごとの変更の有無で決まることも、同じ実行の記録で確かめる。
  * GitHub は偽の gh、claude は偽の claude（PreToolUse hook は本物のプラグインを動かす）、リモートは一時ディレクトリの
  * bare リポジトリ。本物の GitHub と claude には触れない。
  */
@@ -24,10 +25,12 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { type AuditLine, auditFileOf, hashOf } from "./audit.ts";
+import { readRunRecords, runsDirOf } from "./records.ts";
 import { describeRun, cliEntry as entry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./testing/fake-gh.ts";
 import { MERGE_SAFETY_TIMEOUT_MS } from "./testing/merge-timing.ts";
+import { readTraceFile } from "./trace.ts";
 
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
@@ -122,7 +125,7 @@ const issue = (number: number): FakeGhIssue => ({
   bodyEditors: ["alice"],
 });
 
-function fixture(name: string) {
+function fixture(name: string, { e2e = "node e2e.mjs" }: { readonly e2e?: string } = {}) {
   const dir = join(workDir, name);
   const seed = join(dir, "seed");
   const remote = join(dir, "remote.git");
@@ -132,7 +135,7 @@ function fixture(name: string) {
   identity(seed);
   write(seed, {
     "README.md": "# repo\n",
-    "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,
+    "app/.okloom/config.json": `${JSON.stringify({ ...config, e2e: { ...config.e2e, commands: [e2e] } }, null, 2)}\n`,
     "app/.gitignore": "evidence/\n",
     "app/check.mjs": CHECK,
     "app/e2e.mjs": E2E,
@@ -228,7 +231,7 @@ const evaluator: FakeRun = {
 type Data = Record<string, unknown>;
 const data = (line: AuditLine | undefined): Data => (line?.event.data ?? {}) as Data;
 
-test("okloom run の終わりに、取り込み・試行・結末・自動マージ・GitHub のマージを残し、秘密と個人情報を伏せる", () => {
+test("okloom run の終わりに、取り込み・試行・結末・自動マージ・GitHub のマージを残し、秘密と個人情報を伏せる。okloom audit verify が途中の書き換え・削除と、控えたハッシュより後の末尾の削除を見つける", () => {
   assert.ok(existsSync(entry), `${entry} がありません。先に npm run build を実行してください`);
   const f = fixture("run");
   f.gh({ issues: [issue(1)], permissions: { alice: "write" } });
@@ -329,15 +332,75 @@ test("okloom run の終わりに、取り込み・試行・結末・自動マー
     /作業役 読む 1・書く 1・コマンド 4・変えたファイル 3（追加 1・変更 1・削除 1）/,
     table.detail,
   );
+
+  // ここから：okloom audit verify が、書き換えと削除を見つける
+  const file = f.auditFile();
+  const original = readFileSync(file, "utf8");
+  const rows = original.split("\n").filter((r) => r !== "");
+  assert.ok(rows.length >= 4);
+  const head = (JSON.parse(rows.at(-1) ?? "") as AuditLine).hash;
+
+  // 途中の行の中身を書き換える
+  const edited = JSON.parse(rows[1] ?? "") as AuditLine;
+  const forged = { ...edited, event: { ...edited.event, time: "2000-01-01T00:00:00.000Z" } };
+  writeFileSync(file, `${[rows[0], JSON.stringify(forged), ...rows.slice(2)].join("\n")}\n`);
+  let checked = f.okloom(["audit", "verify"]);
+  assert.equal(checked.status, 1, checked.detail);
+  assert.match(checked.stdout, /2 行目: 中身から求めたハッシュと合いません/, checked.detail);
+
+  // ハッシュも求め直して書き換えても、次の行とのつなぎが切れる
+  const rehashed = { ...forged, hash: hashOf(forged) };
+  writeFileSync(file, `${[rows[0], JSON.stringify(rehashed), ...rows.slice(2)].join("\n")}\n`);
+  checked = f.okloom(["audit", "verify"]);
+  assert.equal(checked.status, 1, checked.detail);
+  assert.match(checked.stdout, /3 行目: 前の行のハッシュとつながっていません/, checked.detail);
+
+  // 途中の行を消す
+  writeFileSync(file, `${[rows[0], ...rows.slice(2)].join("\n")}\n`);
+  checked = f.okloom(["audit", "verify"]);
+  assert.equal(checked.status, 1, checked.detail);
+  assert.match(checked.stdout, /2 行目: 番号が続いていません/, checked.detail);
+  assert.match(checked.stdout, /前の行のハッシュとつながっていません/, checked.detail);
+
+  // 末尾を消すと、つなぎだけでは見分けられないが、控えたハッシュと比べれば見つかる
+  writeFileSync(file, `${rows.slice(0, -1).join("\n")}\n`);
+  checked = f.okloom(["audit", "verify"]);
+  assert.equal(checked.status, 0, checked.detail);
+  checked = f.okloom(["audit", "verify", "--expect", head]);
+  assert.equal(checked.status, 1, checked.detail);
+  assert.match(checked.stdout, /控えたハッシュ .* が記録にありません/, checked.detail);
+
+  // 元に戻せば、控えたハッシュも見つかる
+  writeFileSync(file, original);
+  checked = f.okloom(["audit", "verify", "--expect", head.slice(0, 16)]);
+  assert.equal(checked.status, 0, checked.detail);
 });
 
-test("やり直した試行は、前の試行の終わりからの差分だけを変えたファイルに残す", () => {
-  const f = fixture("retry");
+/** 本物の採点で見た形：長いヒアドキュメントで書き換え、同じコマンドの末尾で check と E2E を動かす（M4 #137） */
+const heredocCommand = [
+  "python - <<'EOF'",
+  ...Array.from(
+    { length: 100 },
+    (_, i) => `s = s.replace("before ${i}", "after ${i} ${"x".repeat(30)}")`,
+  ),
+  "EOF",
+  "node check.mjs && node e2e.mjs --quiet --report=evidence/result.txt 2>&1 | tail -3",
+].join("\n");
+
+test("やり直した試行：変えたファイルは前の試行の終わりからの差分だけを残す。トレースの検査は、ヒアドキュメントで書き換えて末尾で check と E2E を動かした回は pass、何も変えなかった回は not_applicable（M4 #137）", () => {
+  const f = fixture("retry", { e2e: "node e2e.mjs --report=evidence/result.txt" });
   f.gh({ issues: [issue(4)], permissions: { alice: "write" } });
   const first: FakeRun = {
     expect: { agent: "okloom:worker" },
-    trace: [{ tool: "Bash", input: { command: "python - <<'EOF'\n...\nEOF" } }],
-    writeFiles: { "src/value.txt": "ok\n", "src/draft.txt": "draft\n" },
+    trace: [
+      { tool: "Bash", input: { command: heredocCommand }, result: "check: ok\n1 passed" },
+      { tool: "Bash", input: { command: "git add -A && git commit -m '1 回目'" } },
+    ],
+    writeFiles: {
+      "src/value.txt": "ok\n",
+      "src/draft.txt": "draft\n",
+      "evidence/result.txt": "ok\n",
+    },
     commands: [
       ["git", "add", "-A"],
       ["git", "commit", "--quiet", "-m", "1 回目"],
@@ -363,14 +426,25 @@ test("やり直した試行は、前の試行の終わりからの差分だけ�
     result: "2 回目",
     costUsd: 0.5,
   };
-  const run = f.okloom(["run"], [first, failing, second, evaluator]);
+  const unchanged: FakeRun = {
+    expect: { agent: "okloom:worker" },
+    trace: [{ tool: "Bash", input: { command: "git log --oneline -3" }, result: "" }],
+    result: "直すところはありません",
+    costUsd: 0.1,
+  };
+  const run = f.okloom(
+    ["run", "--no-merge"],
+    [first, failing, second, failing, unchanged, evaluator],
+  );
   assert.equal(run.status, 0, run.detail);
+  assert.match(run.stdout, /PR を作りました/, run.detail);
 
+  // 監査ログ：試行ごとに変えたファイル
   const attempts = f.lines().filter((l) => l.event.type === "attempt");
-  assert.equal(attempts.length, 2, JSON.stringify(attempts));
+  assert.equal(attempts.length, 3, JSON.stringify(attempts));
   const changesOf = (line: AuditLine | undefined): Data =>
     (data(line).worker as Data).changes as Data;
-  const [one, two] = attempts.map(changesOf);
+  const [one, two, three] = attempts.map(changesOf);
   assert.deepEqual(one?.files, [
     { path: "app/src/draft.txt", status: "added" },
     { path: "app/src/value.txt", status: "modified" },
@@ -378,6 +452,39 @@ test("やり直した試行は、前の試行の終わりからの差分だけ�
   // 2 回目は 1 回目の終わりの HEAD からの差分だけ（1 回目の変更は入らない）
   assert.equal(two?.from, one?.to);
   assert.deepEqual(two?.files, [{ path: "app/src/draft.txt", status: "deleted" }]);
+  // 何も変えなかった 3 回目に、前の 2 回の変更は入らない
+  assert.equal(three?.from, two?.to);
+  assert.deepEqual(three?.files, []);
+
+  // 実行記録：試行ごとのトレースの検査。確かめる変更がない回は not_applicable
+  const { runs, skipped } = readRunRecords(runsDirOf(f.user));
+  assert.deepEqual(skipped, []);
+  const [loaded] = runs;
+  assert.ok(loaded, run.detail);
+  const inspected = ["check_before_finish", "e2e_with_evidence"];
+  const statusOf = (attempt: number) =>
+    loaded.run.attempts[attempt - 1]?.inspections
+      .filter((i) => i.role === "worker" && inspected.includes(i.id))
+      .map((i) => [i.id, i.status]);
+  assert.deepEqual(
+    statusOf(1),
+    inspected.map((id) => [id, "pass"]),
+    "ヒアドキュメントで書き換え、末尾で check と E2E を動かした回",
+  );
+  assert.deepEqual(
+    statusOf(3),
+    inspected.map((id) => [id, "not_applicable"]),
+    "何も変えなかった回",
+  );
+
+  // トレースはヒアドキュメントの中身を残さず、末尾の check と E2E を残す
+  const trace = readTraceFile(join(loaded.dir, "worker-1.trace.jsonl"));
+  assert.ok(trace.ok, trace.ok ? "" : trace.reason);
+  const call = trace.trace.entries.find((e) => e.kind === "tool");
+  const command = call?.kind === "tool" ? String(call.input.command) : "";
+  assert.match(command, /ヒアドキュメントの中身 100 行を省いた/);
+  assert.match(command, /node check\.mjs && node e2e\.mjs --quiet/);
+  assert.doesNotMatch(command, /before 0/);
 });
 
 test("人の承認（レビュー・ラベル・マージ）を okloom audit sync が拾い、緊急停止と再開も残り、show で絞れる", () => {
@@ -452,51 +559,4 @@ test("人の承認（レビュー・ラベル・マージ）を okloom audit syn
   assert.match(table.stdout, /レビュー APPROVED/, table.detail);
   const verified = f.okloom(["audit", "verify"]);
   assert.equal(verified.status, 0, verified.detail);
-});
-
-test("okloom audit verify が、途中の書き換え・削除と、控えたハッシュより後の末尾の削除を見つける", () => {
-  const f = fixture("tamper");
-  f.gh({ issues: [issue(3)], permissions: { alice: "write" } });
-  const run = f.okloom(["run"], [worker, evaluator]);
-  assert.equal(run.status, 0, run.detail);
-  const file = f.auditFile();
-  const original = readFileSync(file, "utf8");
-  const rows = original.split("\n").filter((r) => r !== "");
-  assert.ok(rows.length >= 4);
-  const head = (JSON.parse(rows.at(-1) ?? "") as AuditLine).hash;
-
-  // 途中の行の中身を書き換える
-  const edited = JSON.parse(rows[1] ?? "") as AuditLine;
-  const forged = { ...edited, event: { ...edited.event, time: "2000-01-01T00:00:00.000Z" } };
-  writeFileSync(file, `${[rows[0], JSON.stringify(forged), ...rows.slice(2)].join("\n")}\n`);
-  let verify = f.okloom(["audit", "verify"]);
-  assert.equal(verify.status, 1, verify.detail);
-  assert.match(verify.stdout, /2 行目: 中身から求めたハッシュと合いません/, verify.detail);
-
-  // ハッシュも求め直して書き換えても、次の行とのつなぎが切れる
-  const rehashed = { ...forged, hash: hashOf(forged) };
-  writeFileSync(file, `${[rows[0], JSON.stringify(rehashed), ...rows.slice(2)].join("\n")}\n`);
-  verify = f.okloom(["audit", "verify"]);
-  assert.equal(verify.status, 1, verify.detail);
-  assert.match(verify.stdout, /3 行目: 前の行のハッシュとつながっていません/, verify.detail);
-
-  // 途中の行を消す
-  writeFileSync(file, `${[rows[0], ...rows.slice(2)].join("\n")}\n`);
-  verify = f.okloom(["audit", "verify"]);
-  assert.equal(verify.status, 1, verify.detail);
-  assert.match(verify.stdout, /2 行目: 番号が続いていません/, verify.detail);
-  assert.match(verify.stdout, /前の行のハッシュとつながっていません/, verify.detail);
-
-  // 末尾を消すと、つなぎだけでは見分けられないが、控えたハッシュと比べれば見つかる
-  writeFileSync(file, `${rows.slice(0, -1).join("\n")}\n`);
-  verify = f.okloom(["audit", "verify"]);
-  assert.equal(verify.status, 0, verify.detail);
-  verify = f.okloom(["audit", "verify", "--expect", head]);
-  assert.equal(verify.status, 1, verify.detail);
-  assert.match(verify.stdout, /控えたハッシュ .* が記録にありません/, verify.detail);
-
-  // 元に戻せば、控えたハッシュも見つかる
-  writeFileSync(file, original);
-  verify = f.okloom(["audit", "verify", "--expect", head.slice(0, 16)]);
-  assert.equal(verify.status, 0, verify.detail);
 });

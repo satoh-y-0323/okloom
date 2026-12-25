@@ -1,12 +1,13 @@
 /**
  * ビルドした CLI（dist/okloom.js）の `okloom run` で、Issue 単位の並列（decisions.md「M5 #168」）の本筋を通す。
  * 1 回の実行が、同時に進めてよい Issue を上限まで取り込み、Issue ごとの worktree で作業役を同時に動かし、
- * 検証ゲートの E2E を 1 つずつ動かし、自動マージの順番で 1 件ずつ統合することを確かめる。
- * 同時に進める数を絞る場面（人に回る・上限・waterfall）は parallel-limits.e2e.test.ts。共通の準備は
+ * 検証ゲートの E2E を 1 つずつ動かし、自動マージの順番で 1 件ずつ統合することを確かめる。同じ実行で、setup が
+ * git の設定と hook を書くプロジェクトでも止まらないこと（#438）も確かめる。
+ * 同時に進める数を絞る場面（人に回る・上限）は parallel-limits.e2e.test.ts。共通の準備は
  * testing/parallel-e2e-fixture.ts（#360）
  */
 import assert from "node:assert/strict";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
@@ -22,9 +23,57 @@ import {
   worker,
 } from "./testing/parallel-e2e-fixture.ts";
 
-test("並列：同時に進めてよい 3 件を同時に進め、E2E は 1 つずつ動かし、同じファイルの変更を 1 件ずつ取り込み直して統合する", async (t) => {
+/**
+ * clone で共有する git の設定と、worktree のパスの入った hook を書く setup（#438）。1 つ目より後の setup は、
+ * 作業役が動き始めるのを待ってから書く。書いた後に、その worktree の git から見えるものを log に残す
+ */
+const setupScript = (
+  dir: string,
+): string => `const { execFileSync } = require("node:child_process");
+const { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } = require("node:fs");
+const [first, working, log] = ${JSON.stringify([join(dir, "first-setup"), join(dir, "barrier"), join(dir, "setup.jsonl")])};
+if (existsSync(first)) {
+  while (!existsSync(working)) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+}
+writeFileSync(first, "");
+const git = (...args) => execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] }).trim();
+git("config", "core.hooksPath", ".husky/_");
+// 同じ値がもうあれば書かない（clone の設定は、どの worktree からも見える）
+const others = {
+  "filter.lfs.clean": "git-lfs clean -- %f",
+  "filter.lfs.smudge": "git-lfs smudge -- %f",
+  "submodule.lib.url": "https://example.invalid/lib.git",
+};
+const read = () => {
+  const names = "^(filter\\\\.lfs|submodule\\\\.lib)\\\\.";
+  return git("config", "--local", "--get-regexp", names).split(/\\r?\\n/);
+};
+let config = [];
+try { config = read(); } catch {}
+if (config.length < Object.keys(others).length) {
+  for (const [key, value] of Object.entries(others)) git("config", key, value);
+  config = read();
+}
+const [common, hooksPath, branch] = git(
+  "rev-parse", "--path-format=absolute", "--git-common-dir",
+  "--path-format=relative", "--git-path", "hooks", "--abbrev-ref", "HEAD",
+).split(/\\r?\\n/);
+const hooks = common + "/hooks";
+mkdirSync(hooks, { recursive: true });
+writeFileSync(hooks + "/pre-commit", "#!/bin/sh\\n# " + process.cwd() + "\\n", { mode: 0o755 });
+appendFileSync(log, JSON.stringify({
+  branch,
+  hooksPath,
+  config,
+  hookHasCwd: readFileSync(hooks + "/pre-commit", "utf8").includes(process.cwd()),
+}) + "\\n");
+`;
+
+test("並列：同時に進めてよい 3 件を同時に進め、E2E は 1 つずつ動かし、同じファイルの変更を 1 件ずつ取り込み直して統合する。setup が git の設定と、worktree のパスの入った hook を書いても進む（#438）", async (t) => {
   assert.ok(existsSync(entry), `${entry} がありません。先に npm run build を実行してください`);
-  const f = fixture("three");
+  const f = fixture("three", { setup: ["node setup.cjs"] }, (dir) => ({
+    "app/setup.cjs": setupScript(dir),
+  }));
   // #2 はリスクのラベルがあるので同時に進めない（飛ばす）。#5 は上限（3 件）を超えるので取り込まない
   f.gh([issueOf(1), issueOf(2, ["security"]), issueOf(3), issueOf(4), issueOf(5)]);
   const barrier = { dir: join(f.dir, "barrier"), count: 3 };
@@ -82,6 +131,36 @@ test("並列：同時に進めてよい 3 件を同時に進め、E2E は 1 つ�
   }
   // 作業役は同時に動いた（3 つの作業役が待ち合わせをそろえて終えた）
   assert.equal(readdirSync(barrier.dir).length, 3);
+
+  // どの Issue の worktree でも、setup が書いた git の設定が効き、worktree のパスの入った hook が書かれていた（#438）
+  const setups = readFileSync(join(f.dir, "setup.jsonl"), "utf8")
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  for (const run of runs) {
+    const mine = setups.filter((s) => s.branch === run.branch);
+    // 作業役の前と、検証ゲートで動く
+    assert.ok(mine.length >= 2, `Issue #${run.issue.number} の setup\n${result.detail}`);
+  }
+  for (const { branch, ...seen } of setups) {
+    assert.deepEqual(
+      seen,
+      {
+        // リポジトリの直下の .husky/_ を、app/ から見たパス
+        hooksPath: "../.husky/_",
+        config: [
+          "filter.lfs.clean git-lfs clean -- %f",
+          "filter.lfs.smudge git-lfs smudge -- %f",
+          "submodule.lib.url https://example.invalid/lib.git",
+        ],
+        hookHasCwd: true,
+      },
+      `setup の書いたものが「${branch}」の worktree で効いていない\n${result.detail}`,
+    );
+  }
+  // clone には、統合の後も設定と hook が残っている
+  assert.equal(git(["config", "core.hooksPath"], f.user), ".husky/_", result.detail);
+  assert.ok(existsSync(join(f.user, ".git", "hooks", "pre-commit")), result.detail);
 
   // E2E は 1 つずつ動いた：ポートの取り合いが起きず、やり直しもない
   assert.equal(existsSync(`${f.port}.collisions`), false, "E2E が重なりました");

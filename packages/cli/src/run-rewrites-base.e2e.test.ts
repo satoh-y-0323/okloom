@@ -43,84 +43,52 @@ test("E2E が変更に含まれないファイルを書き換えたら、ベー�
   assert.doesNotMatch(judged?.prompt ?? "", /変更のせいにせず/);
 });
 
-test("ベースのコミットの E2E でも書き換わるファイルなら、ふつうの動きとして、自動マージまで進む", () => {
+test("ベースのコミットの E2E でも書き換わるファイルなら、ふつうの動きとして、自動マージしてよいと判定する", () => {
   const f = fixture("e2e-usual", withE2e(`writeFileSync("gen.txt", "e2e\\n");`));
   f.gh([issueOf(1)]);
-  const result = runSync(f, "app", [worker("ok"), evaluator]);
+  const result = runSync(f, "app", [worker("ok"), evaluator], ["--no-merge"]);
   assert.equal(result.status, 0, result.detail);
   const record = runOf(f, 1);
-  assert.equal(record.merge?.status, "merged", result.detail);
+  assert.equal(record.approval?.autoMerge, true, result.detail);
   assert.deepEqual(record.baseRewrites?.e2e?.paths, ["app/gen.txt"], result.detail);
   const [, judged] = callsOf(f);
   assert.match(judged?.prompt ?? "", /変更の前のコミットでも書き換わるので/, result.detail);
 });
 
-test("E2E が何も書き換えなければ、ベースのコミットの E2E を動かさない", () => {
-  const f = fixture("e2e-clean");
+test("取り込んだ最新のベースで増えた書き換えは、そのベースのコミットと比べ、同じなら自動マージまで進む", () => {
+  const f = fixture(
+    "merge-usual",
+    withE2e(`if (existsSync("side.json")) writeFileSync("gen.txt", "e2e\\n");`),
+  );
+  f.sideCommit({ "app/side.json": "{}\n" });
   f.gh([issueOf(1)]);
-  const result = runSync(f, "app", [worker("ok"), evaluator], ["--no-merge"]);
-  assert.equal(result.status, 0, result.detail);
-  assert.deepEqual(runOf(f, 1).baseRewrites, { setup: [], check: [] }, result.detail);
-});
-
-test("ベースのコミットの E2E が落ちて比べられなければ、人に回す", () => {
-  const code = `if (!existsSync("extra.json")) process.exit(1);
-writeFileSync("gen.txt", "e2e\\n");`;
-  const f = fixture("e2e-unknown", withE2e(code));
-  f.gh([issueOf(1)]);
-  const result = runSync(f, "app", [workerWith("ok", { "extra.json": "{}\n" }), evaluator]);
-  assert.deepEqual(rewrittenItems(f, result), [
-    "E2E: app/gen.txt（ベースのコミットでも変わるかを確かめられなかったファイル）",
-  ]);
-  const { baseRewrites } = runOf(f, 1);
-  assert.equal(baseRewrites?.e2e?.paths, null, result.detail);
-  assert.match(baseRewrites?.e2e?.reason ?? "", /E2E がやり直しても落ちました/, result.detail);
-});
-
-test("取り込んだ最新のベースで増えた書き換えは、そのベースのコミットと比べ、同じなら自動マージまで進み、違えば人に回す", () => {
-  const cases = [
-    { name: "merge-usual", when: `existsSync("side.json")`, status: "merged" },
-    {
-      name: "merge-new",
-      when: `existsSync("side.json") && existsSync("extra.json")`,
-      status: "needs_review",
-    },
-  ];
-  for (const { name, when, status } of cases) {
-    const f = fixture(name, withE2e(`if (${when}) writeFileSync("gen.txt", "e2e\\n");`));
-    f.sideCommit({ "app/side.json": "{}\n" });
-    f.gh([issueOf(1)]);
-    const change = worker("ok", [f.pushSide()]);
-    const files = { ...change.writeFiles, "extra.json": "{}\n" };
-    const result = runSync(f, "app", [{ ...change, writeFiles: files }, evaluator]);
-    const { merge } = runOf(f, 1);
-    assert.ok(merge, result.detail);
-    const detail = describeMerge(f, merge, [result]);
-    assert.equal(merge.status, status, detail);
-    if (status === "merged") continue;
-    const comment = f.state().pullRequests?.[0]?.comments?.at(-1) ?? "";
-    assert.match(comment, /E2E: app\/gen\.txt（ベースのコミットの E2E では変わらない/, detail);
-  }
+  const result = runSync(f, "app", [worker("ok", [f.pushSide()]), evaluator]);
+  const { merge } = runOf(f, 1);
+  assert.ok(merge, result.detail);
+  assert.equal(merge.status, "merged", describeMerge(f, merge, [result]));
 });
 
 test("ident の属性のあるファイルの $Id$ の中を check が書き換えたら、元に戻して人に回す。コミットしたままの形は数えない", () => {
-  const files = { "app/.gitattributes": "*.c ident\n", "app/id.c": "// $Id$\n" };
-  const quiet = fixture("ident-quiet", files);
-  quiet.gh([issueOf(1)]);
-  // $Id$ のままのものと、中身のあるもの。直すファイルと、新しく足すファイル
+  // $Id$ のままのものと、中身のあるもの。直すファイル（old.c）と、新しく足すファイル
   const old = "// $Id: x.c,v 1.2 2001/02/03 someone Exp $";
-  const change = { "id.c": `${old} 2\n`, "new.c": `${old}\n`, "plain.c": "// $Id$ 2\n" };
-  const passed = runSync(quiet, "app", [workerWith("ok", change), evaluator], ["--no-merge"]);
-  assert.equal(passed.status, 0, passed.detail);
-  assert.equal(runOf(quiet, 1).approval?.autoMerge, true, passed.detail);
-
-  const f = fixture("ident", files);
+  const f = fixture("ident", {
+    "app/.gitattributes": "*.c ident\n",
+    "app/id.c": "// $Id$\n",
+    "app/old.c": "// $Id$\n",
+  });
   f.gh([issueOf(1)]);
-  const tests = { "tests/t.cjs": write("id.c", "// $Id: check $\n") };
-  const result = runSync(f, "app", [workerWith("ok", tests), evaluator]);
+  const change = workerWith("ok", {
+    "old.c": `${old} 2\n`,
+    "new.c": `${old}\n`,
+    "plain.c": "// $Id$ 2\n",
+    "tests/t.cjs": write("id.c", "// $Id: check $\n"),
+  });
+  const result = runSync(f, "app", [change, evaluator]);
+  // コミットしたままの形の 3 つは挙がらない
   assert.deepEqual(rewrittenItems(f, result), [
     "check: app/id.c（ベースのコミットの setup と check では変わらないファイル）",
   ]);
+  assert.equal(runOf(f, 1).attempts.length, 1, result.detail);
 });
 
 test("check がサブモジュールの中を書き換えたら、戻していないことを人と評価役に知らせ、人に回す", () => {

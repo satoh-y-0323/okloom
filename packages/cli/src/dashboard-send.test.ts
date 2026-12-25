@@ -425,8 +425,6 @@ test("API の答えで決める：private だけを送ってよいとし、inter
   assert.equal(await kindOf("https://github.com/acme/public.git"), "open");
 });
 
-const HANG_MS = 15_000;
-
 test("返事のないサーバーでは、上限で止めて理由を示す", async () => {
   const repo = clone();
   addRun(repo, "r1");
@@ -434,9 +432,9 @@ test("返事のないサーバーでは、上限で止めて理由を示す", as
     send(repo, {
       settings: settingsOf(`${origin}/hang/a.git`),
       httpTimeoutMs: 500,
-      gitTimeoutMs: HANG_MS,
+      gitTimeoutMs: 2_000,
     }),
-    /ls-remote が 15 秒で終わらないので止めました/,
+    /ls-remote が 2 秒で終わらないので止めました/,
   );
   assert.deepEqual(
     readdirSync(join(repo, ".git", "okloom", "dashboard")).filter((f) => f.startsWith("send-")),
@@ -459,7 +457,7 @@ test("終わらない資格情報の補助は、上限で子孫ごと止める",
   try {
     git(repo, "config", "--global", "credential.helper", command);
     await assert.rejects(
-      send(repo, { settings: settingsOf(`${origin}/auth/a.git`), gitTimeoutMs: HANG_MS }),
+      send(repo, { settings: settingsOf(`${origin}/auth/a.git`), gitTimeoutMs: 15_000 }),
       /終わらないので止めました/,
     );
   } finally {

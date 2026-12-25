@@ -22,84 +22,6 @@ import {
   workDir,
 } from "./testing/run-e2e-fixture.ts";
 
-test("障害の Issue：必須項目が足りなければ作業役を起動せずにコメントして人に回し、そろっていれば障害として直させて記録に残す（M6 #199）", () => {
-  const labels = ["okloom", "example:incident", "incident"];
-  const filled = {
-    起きたこと: "value が base のまま表示される",
-    期待した動き: "value が ok と表示される",
-    再現手順: "1. src/value.txt を読む",
-    発生日時: "不明",
-    影響範囲: "すべての利用者",
-    環境: "本番 v1.0.0",
-  };
-  const steps = INCIDENT_FIELDS.find((f) => f.id === "steps")?.placeholder ?? "";
-  const s = scenario(
-    "incident",
-    [
-      {
-        number: 61,
-        title: "障害（情報が足りない）",
-        body: incidentBody({ 起きたこと: "落ちる", 再現手順: steps, 環境: "本番" }),
-        labels,
-      },
-      { number: 62, title: "value が base のまま", body: incidentBody(filled), labels },
-    ],
-    [
-      incidentWorker("ok", [
-        "Issue #62",
-        "報告された障害を直し",
-        "value が ok と表示される",
-        "value が base のまま表示される",
-      ]),
-      // 報告の項目は、Issue のデータの incident に項目ごとに入る（M6 評価役への報告の項目）
-      incidentEvaluator([
-        "報告の再現手順のとおりに操作すると",
-        "自動テスト",
-        "Issue のデータの incident に報告の項目",
-        '"label": "再現手順",\n      "text": "1. src/value.txt を読む"',
-        '"label": "環境",\n      "text": "本番 v1.0.0"',
-        '"label": "発生日時",\n      "text": "不明"',
-      ]),
-    ],
-    {},
-    "incident",
-  );
-  const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.detail);
-  // #61：足りない項目と理由だけを質問し、返事待ちにする。作業役は起動しない（M6 #201）
-  assert.match(
-    result.stdout,
-    /Issue #61 は障害の Issue で、必須項目が足りないので取り込まず、足りない項目だけを質問して返事を待ちます（質問 1 回目: 期待した動き（中身が空）、再現手順（テンプレートの記入例のまま）、発生日時（中身が空）、影響範囲（中身が空））/,
-    result.detail,
-  );
-  assert.deepEqual(s.issue(61)?.labels, [...labels, "okloom:waiting-info"]);
-  const comment = s.issue(61)?.comments?.[0] ?? "";
-  assert.match(comment, /- 再現手順（テンプレートの記入例のまま）/);
-  assert.doesNotMatch(comment, /起きたこと|環境（/);
-  // #62：障害として作業役と評価役を起動し、PR を作る
-  assert.equal(s.calls().length, 2);
-  assert.match(result.stdout, /Issue #62「value が base のまま」を取り込みました/, result.detail);
-  const summary = JSON.parse(readFileSync(join(runDirOf(result.stdout), "run.json"), "utf8"));
-  assert.equal(summary.status, "pr_created");
-  // 重大度のラベルがないので、設定の既定値（medium）。medium は重大度では人に回さない
-  // 取り込んだ時点の報告の項目も残す（M6 #203）
-  const { fields, ...incident } = summary.incident;
-  assert.equal(typeof fields?.what, "string");
-  assert.notEqual(fields.what, "");
-  assert.deepEqual(incident, {
-    labels: ["incident"],
-    severity: "medium",
-    severityLabels: [],
-    answers: [],
-  });
-  assert.equal(summary.approval.autoMerge, true);
-  const [pr] = s.state().pullRequests ?? [];
-  assert.match(
-    pr?.body ?? "",
-    /## 障害\n\nこの PR は障害の Issue（ラベル `incident`）の修正です。重大度：\*\*medium（重大度のラベルがないので/,
-  );
-});
-
 test("障害の Issue：重大度が high なら合格しても人に回し、セキュリティの事案は中身を使わずに決まった文で人に回す（M6 #199）", () => {
   const filled = {
     起きたこと: "value が base のまま表示される",
@@ -178,7 +100,7 @@ test("障害の Issue：重大度が high なら合格しても人に回し、�
   assert.match(pr?.body ?? "", /`incident_high_severity`：重大度が high の障害/);
 });
 
-test("障害の Issue：再現テストを先に作らせ、ないと作業役に返し、ベースで落ちて修正の後に通ることを確かめて PR に残す（M6 #200）", () => {
+test("障害の Issue：必須項目がそろっていれば障害として直させて記録に残す（M6 #199）。再現テストを先に作らせ、ないと作業役に返し、ベースで落ちて修正の後に通ることを確かめて PR に残す（M6 #200）", () => {
   const labels = ["okloom", "example:incident", "incident"];
   const filled = {
     起きたこと: "value が base のまま表示される",
@@ -193,7 +115,19 @@ test("障害の Issue：再現テストを先に作らせ、ないと作業役�
     [{ number: 65, title: "value が base のまま（再現）", body: incidentBody(filled), labels }],
     [
       // 1 回目：直しただけで再現テストがない → 検証ゲートが不合格にして作業役に返す
-      incidentWorker("ok", ["## 障害の再現テスト", "- `tests/`", "修正の前のコード"], false),
+      incidentWorker(
+        "ok",
+        [
+          "Issue #65",
+          "報告された障害を直し",
+          "value が ok と表示される",
+          "value が base のまま表示される",
+          "## 障害の再現テスト",
+          "- `tests/`",
+          "修正の前のコード",
+        ],
+        false,
+      ),
       // 2 回目：前の回の理由を読み、再現テストを足す
       incidentWorker("ok", ["障害を再現するテストがありません"]),
       incidentEvaluator([
@@ -202,6 +136,13 @@ test("障害の Issue：再現テストを先に作らせ、ないと作業役�
         "logs/reproduce-check-2.log",
         "Issue の「起きたこと」と同じ現象のために落ちているか",
         "再現テストは、報告の「起きたこと」と同じ現象のために落ちる",
+        // 報告の項目は、Issue のデータの incident に項目ごとに入る（M6 評価役への報告の項目）
+        "報告の再現手順のとおりに操作すると",
+        "自動テスト",
+        "Issue のデータの incident に報告の項目",
+        '"label": "再現手順",\n      "text": "1. src/value.txt を読む"',
+        '"label": "環境",\n      "text": "本番 v1.0.0"',
+        '"label": "発生日時",\n      "text": "不明"',
       ]),
     ],
     {},
@@ -218,6 +159,17 @@ test("障害の Issue：再現テストを先に作らせ、ないと作業役�
   const runDir = runDirOf(result.stdout);
   const summary = JSON.parse(readFileSync(join(runDir, "run.json"), "utf8"));
   assert.equal(summary.status, "pr_created");
+  // 重大度のラベルがないので、設定の既定値（medium）。medium は重大度では人に回さない
+  // 取り込んだ時点の報告の項目も残す（M6 #203）
+  const { fields, ...incident } = summary.incident;
+  assert.equal(fields?.what, filled.起きたこと);
+  assert.deepEqual(incident, {
+    labels: ["incident"],
+    severity: "medium",
+    severityLabels: [],
+    answers: [],
+  });
+  assert.equal(summary.approval.autoMerge, true, result.detail);
   assert.equal(summary.attempts[0].gate.kind, "reproduction_missing");
   assert.equal(summary.attempts[0].outcome, "gate_failed");
   assert.deepEqual(summary.attempts[1].gate.reproduction, {
@@ -238,6 +190,10 @@ test("障害の Issue：再現テストを先に作らせ、ないと作業役�
   const [pr] = s.state().pullRequests ?? [];
   assert.match(
     pr?.body ?? "",
+    /## 障害\n\nこの PR は障害の Issue（ラベル `incident`）の修正です。重大度：\*\*medium（重大度のラベルがないので/,
+  );
+  assert.match(
+    pr?.body ?? "",
     /\*\*障害の再現テスト\*\*：修正の前のコード（ベースのコミット）で落ち/,
   );
   assert.match(
@@ -250,9 +206,11 @@ test("障害の Issue：再現テストを先に作らせ、ないと作業役�
   );
 });
 
-test("障害の Issue：足りない項目だけを聞いて待ち、権限のある人の見出し付きの答えだけを取り込んで再開する（M6 #201）", () => {
+test("障害の Issue：必須項目が足りなければ作業役を起動せずに（M6 #199）足りない項目だけを聞いて待ち、権限のある人の見出し付きの答えだけを取り込んで再開する（M6 #201）", () => {
   const labels = ["okloom", "example:incident", "incident"];
   const marker = "INJECTION-MARKER-201";
+  // 再現手順はテンプレートの記入例のまま、環境は空。どちらも足りない項目として、理由ごとに聞く
+  const steps = INCIDENT_FIELDS.find((f) => f.id === "steps")?.placeholder ?? "";
   const s = scenario(
     "incident-answers",
     [
@@ -262,6 +220,7 @@ test("障害の Issue：足りない項目だけを聞いて待ち、権限の�
         body: incidentBody({
           起きたこと: "value が base のまま表示される",
           期待した動き: "value が ok と表示される",
+          再現手順: steps,
           発生日時: "不明",
           影響範囲: "すべての利用者",
         }),
@@ -283,11 +242,17 @@ test("障害の Issue：足りない項目だけを聞いて待ち、権限の�
   // 1 回目の実行：足りない 2 項目だけを聞き、返事待ちの印を付ける
   const first = s.run("--no-merge");
   assert.equal(first.status, 0, first.detail);
-  assert.match(first.stdout, /質問 1 回目: 再現手順（中身が空）、環境（中身が空）/, first.detail);
+  assert.match(
+    first.stdout,
+    /Issue #66 は障害の Issue で、必須項目が足りないので取り込まず、足りない項目だけを質問して返事を待ちます（質問 1 回目: 再現手順（テンプレートの記入例のまま）、環境（中身が空））/,
+    first.detail,
+  );
   assert.deepEqual(s.issue(66)?.labels, [...labels, "okloom:waiting-info"]);
   const question = s.issue(66)?.comments?.[0] ?? "";
   assert.match(question, /<!-- okloom:incident-question fields=steps,environment -->/);
+  assert.match(question, /- 再現手順（テンプレートの記入例のまま）/);
   assert.match(question, /### 再現手順\n<!-- ここに書く -->/);
+  assert.doesNotMatch(question, /起きたこと|影響範囲/, "足りている項目は聞かない");
   assert.doesNotMatch(question, /value が base/);
   assert.equal(s.calls().length, 0);
 

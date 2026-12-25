@@ -148,13 +148,6 @@ export const projectConfigs = {
     modes: { testQuality: "enforce" },
     testQuality: { complexityCommand: [process.execPath, fakeLizard] },
   },
-  // observe は閾値を超えても止めずに記録する
-  "test-quality-observe": {
-    ...config,
-    issueLabels: ["okloom", "example:test-quality-observe"],
-    modes: { testQuality: "observe" },
-    testQuality: { complexityCommand: [process.execPath, fakeLizard] },
-  },
   // enforce で道具がなく確かめられない。合格しても人に回す
   "test-quality-unavailable": {
     ...config,
@@ -179,14 +172,6 @@ export const projectConfigs = {
     modes: { testQuality: "enforce" },
     testQuality: { complexityCommand: [process.execPath, fakeLizard] },
   },
-  // ミューテーションの道具が worktree を書き換えたまま止まる（段の時間の上限で止める）
-  "test-quality-mutation-dirty": {
-    ...config,
-    tests: ["tests/"],
-    issueLabels: ["okloom", "example:test-quality-mutation-dirty"],
-    modes: { testQuality: "observe" },
-    testQuality: { timeoutMs: 15_000, complexityCommand: [process.execPath, fakeLizard] },
-  },
   // テストの紐づけ（#347 の 4 つ目）。enforce なら紐づかないテストで作業役にやり直させる。ミューテーションは動かさない
   "test-quality-links": {
     ...config,
@@ -207,24 +192,11 @@ export const projectConfigs = {
     issueLabels: ["okloom", "example:waterfall"],
     profile: "waterfall",
   },
-  // 証拠の置き場所を .gitignore に入れていないプロジェクト（M3 #105）
-  "evidence-unignored": {
-    ...config,
-    issueLabels: ["okloom", "example:evidence-unignored"],
-  },
   // 依存が入っていない worktree の tsc のように、check のコマンドが見つからないプロジェクト（M4 #135）
   "no-deps": {
     ...config,
     check: { commands: ["okloom-missing-tool-135 --noEmit"] },
     issueLabels: ["okloom", "example:no-deps"],
-  },
-  // setup で依存（deps/installed.txt）を入れ、check はそれがないと落ちるプロジェクト（M4 #152）
-  "with-setup": {
-    ...config,
-    setup: ["node setup.mjs"],
-    check: { commands: ["node deps-check.mjs", "node check.mjs"] },
-    protectedPaths: [...config.protectedPaths, "setup.mjs", "deps-check.mjs"],
-    issueLabels: ["okloom", "example:with-setup"],
   },
   // setup が落ちるプロジェクト（M4 #152）
   "setup-fails": {
@@ -236,12 +208,6 @@ export const projectConfigs = {
   "base-broken": {
     ...config,
     issueLabels: ["okloom", "example:base-broken"],
-  },
-  // 作業役と評価役の effort を設定で固定するプロジェクト（M5 #165）
-  effort: {
-    ...config,
-    issueLabels: ["okloom", "example:effort"],
-    effort: { worker: "high", evaluator: "low" },
   },
   // effort を固定せず、戦略セレクタに選ばせるプロジェクト（M5 #167）。ほかの試験の実行記録が混ざらない
   selector: {
@@ -263,12 +229,14 @@ export const projectConfigs = {
     },
   },
   // check と E2E が、ランナーの内部の環境変数（hook の見分けの OKLOOM_ の変数・差分テストの報告の置き場所・
-  // Claude Code の CLAUDE_PROJECT_DIR）を見たら落ちるプロジェクト（#337）
+  // Claude Code の CLAUDE_PROJECT_DIR）を見たら落ちるプロジェクト（#337）。setup で依存（deps/installed.txt）を入れ、
+  // check はそれがなくても落ちる（M4 #152）
   "runner-env": {
     ...config,
-    check: { commands: ["node check.mjs", "node no-runner-env.mjs"] },
+    setup: ["node setup.mjs"],
+    check: { commands: ["node deps-check.mjs", "node check.mjs", "node no-runner-env.mjs"] },
     e2e: { ...config.e2e, commands: ["node e2e.mjs", "node no-runner-env.mjs"] },
-    protectedPaths: [...config.protectedPaths, "no-runner-env.mjs"],
+    protectedPaths: [...config.protectedPaths, "setup.mjs", "deps-check.mjs", "no-runner-env.mjs"],
     issueLabels: ["okloom", "example:runner-env"],
   },
   // setup に読み取り専用のトークンが要り、setup と check がその値を出力してしまうプロジェクト（#418）
@@ -302,10 +270,12 @@ export const projectConfigs = {
     check: { commands: ["node endless.mjs"] },
     issueLabels: ["okloom", "example:command-timeout-base"],
   },
-  // 上限を既定の 10 分より延ばし、Issue 1 件の時間の上限はそのままのプロジェクト
+  // 上限を既定の 10 分より延ばし、Issue 1 件の時間の上限はそのままのプロジェクト。作業役と評価役の effort も設定で
+  // 固定する（M5 #165）
   "command-timeout-long": {
     ...config,
     commandTimeoutSeconds: 1200,
+    effort: { worker: "high", evaluator: "low" },
     issueLabels: ["okloom", "example:command-timeout-long"],
   },
   // 調査キット（M6 #202）。本番のログのファイルと、認証情報で問い合わせるコマンドの 2 つの情報源。check は
@@ -336,8 +306,6 @@ export const projectConfigs = {
     },
   },
 };
-/** .gitignore に証拠の置き場所を入れないプロジェクト */
-export const unignoredProjects = new Set(["evidence-unignored"]);
 
 // 確定したスタック（TypeScript 7.0.2）。作業役にスタックパックの注意点を渡す（M3 #93）
 export const stackFile = {
@@ -395,7 +363,7 @@ write(seed, {
 for (const [project, projectConfig] of Object.entries(projectConfigs)) {
   write(seed, {
     [`${project}/.okloom/config.json`]: `${JSON.stringify(projectConfig, null, 2)}\n`,
-    [`${project}/.gitignore`]: unignoredProjects.has(project) ? "node_modules/\n" : "evidence/\n",
+    [`${project}/.gitignore`]: "evidence/\n",
     [`${project}/check.mjs`]: CHECK,
     [`${project}/e2e.mjs`]: E2E,
     [`${project}/src/value.txt`]: "base\n",
@@ -403,13 +371,13 @@ for (const [project, projectConfig] of Object.entries(projectConfigs)) {
 }
 // setup が入れる依存（git の管理外）と、それを確かめる check（M4 #152）
 write(seed, {
-  "with-setup/.gitignore": "evidence/\ndeps/\n",
-  "with-setup/setup.mjs": `import { mkdirSync, writeFileSync } from "node:fs";
+  "runner-env/.gitignore": "evidence/\ndeps/\n",
+  "runner-env/setup.mjs": `import { mkdirSync, writeFileSync } from "node:fs";
 mkdirSync("deps", { recursive: true });
 writeFileSync("deps/installed.txt", "installed\\n");
 console.log("setup: installed");
 `,
-  "with-setup/deps-check.mjs": `import { existsSync } from "node:fs";
+  "runner-env/deps-check.mjs": `import { existsSync } from "node:fs";
 if (!existsSync("deps/installed.txt")) {
   console.error("deps-check: deps/installed.txt がありません（setup が動いていない）");
   process.exit(1);

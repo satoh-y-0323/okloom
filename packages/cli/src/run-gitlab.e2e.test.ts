@@ -102,7 +102,6 @@ function scenario(
   issues: FakeGlabIssue[],
   runs: FakeRun[],
   extra: Partial<FakeGlabState> = {},
-  env: Record<string, string> = {},
 ) {
   const sdir = join(dir, name);
   mkdirSync(sdir, { recursive: true });
@@ -170,7 +169,6 @@ function scenario(
         OKLOOM_CLAUDE: fakeClaude,
         OKLOOM_FAKE_CLAUDE_SCRIPT: script,
         OKLOOM_MERGE_POLL_MS: "10",
-        ...env,
       },
     });
   }
@@ -183,51 +181,17 @@ const issueOf = (
   labels = ["okloom", "example:app"],
 ): FakeGlabIssue => ({ iid, title, description: goodBody(title), labels, author });
 
-test("GitLab：--assignee @me なら、glab でログインしている人が担当の Issue だけを取り込む（decisions.md「#334」）", () => {
-  const s = scenario(
-    "assignee",
-    [
-      { ...issueOf(21, "ほかの人の担当", "dev.user"), assignees: ["dev.user"] },
-      issueOf(22, "担当者がいない", "dev.user"),
-      { ...issueOf(23, "自分の担当", "dev.user"), assignees: ["maintainer"] },
-    ],
-    [worker("ok", ["Issue #23"]), evaluator(true)],
-  );
-  const result = s.run("--assignee", "@me", "--no-merge");
-  assert.equal(result.status, 0, result.detail);
-  assert.match(result.stdout, /Issue #23「自分の担当」を取り込みました/, result.detail);
-  assert.doesNotMatch(result.stdout, /Issue #2[12]「/, result.detail);
-  assert.ok(
-    s.glabCalls().some((args) => args.some((arg) => arg.includes("scope=assigned_to_me"))),
-    result.detail,
-  );
-  for (const iid of [21, 22]) assert.deepEqual(s.issue(iid)?.labels, ["okloom", "example:app"]);
-  // 取り込みの印は origin の参照に置き、終われば放す
-  assert.equal(git(["for-each-ref", "refs/okloom/"], remote), "", result.detail);
-});
-
-test("GitLab：承認判定の規則に当たれば、合格しても MR に印を付けて人に回し、マージしない", () => {
-  const s = scenario(
-    "escalate",
-    [issueOf(11, "value を ok にする（危ない）", "dev.user", ["okloom", "example:app", "risky"])],
-    [worker("ok", ["Issue #11"]), evaluator(true)],
-  );
-  const before = remoteMain();
-  const result = s.run();
-  assert.equal(result.status, 0, result.detail);
-  assert.match(result.stdout, /承認判定：人に回す/, result.detail);
-  const [mr] = s.state().mergeRequests ?? [];
-  assert.equal(mr?.state, "opened");
-  assert.deepEqual(mr?.labels, ["okloom:needs-review"]);
-  assert.equal(s.issue(11)?.state ?? "opened", "opened");
-  assert.equal(remoteMain(), before);
-  assert.equal(s.ghCalled(), false);
-});
-
-test("GitLab：取り込んだ後に Reporter が Issue を書き換えたら、変わった内容は使わず、MR を人に回す", () => {
+test("GitLab：--assignee @me なら、glab でログインしている人が担当の Issue だけを取り込む（decisions.md「#334」）。人に回すラベルの付いた Issue や、取り込んだ後に Reporter が書き換えた Issue は、変わった内容を使わず、MR に印を付けて人に回し、マージしない", () => {
   const s = scenario(
     "edited",
-    [issueOf(21, "value を ok にする", "dev.user")],
+    [
+      {
+        ...issueOf(21, "value を ok にする", "dev.user", ["okloom", "example:app", "risky"]),
+        assignees: ["maintainer"],
+      },
+      { ...issueOf(22, "ほかの人の担当", "dev.user"), assignees: ["dev.user"] },
+      issueOf(23, "担当者がいない", "dev.user"),
+    ],
     [worker("ok", ['"goal": "value を ok にする"']), evaluator(true)],
     {
       // 取り込み中の印を付けた直後（作業役が動く前）に書き換える
@@ -243,9 +207,23 @@ test("GitLab：取り込んだ後に Reporter が Issue を書き換えたら、
     },
   );
   const before = remoteMain();
-  const result = s.run();
+  // --no-merge を付けない。規則に当たらなければ自動マージに進む変更でも、マージしない
+  const result = s.run("--assignee", "@me");
   assert.equal(result.status, 0, result.detail);
-  assert.match(result.stdout, /承認判定：人に回す（issue_edited）/, result.detail);
+  // 担当者で絞る。ほかの Issue には触らない
+  assert.match(result.stdout, /Issue #21「value を ok にする」を取り込みました/, result.detail);
+  assert.doesNotMatch(result.stdout, /Issue #2[23]「/, result.detail);
+  assert.ok(
+    s.glabCalls().some((args) => args.some((arg) => arg.includes("scope=assigned_to_me"))),
+    result.detail,
+  );
+  for (const iid of [22, 23]) {
+    assert.deepEqual(s.issue(iid)?.labels, ["okloom", "example:app"], `#${iid}`);
+  }
+  // 取り込みの印は origin の参照に置き、終われば放す
+  assert.equal(git(["for-each-ref", "refs/okloom/"], remote), "", result.detail);
+
+  assert.match(result.stdout, /承認判定：人に回す（issue_label、issue_edited）/, result.detail);
   for (const call of s.calls()) assert.ok(!call.prompt.includes(MARKER));
   const [mr] = s.state().mergeRequests ?? [];
   assert.equal(mr?.state, "opened");
@@ -253,7 +231,9 @@ test("GitLab：取り込んだ後に Reporter が Issue を書き換えたら、
   assert.equal(mr?.title, "value を ok にする (#21)");
   assert.match(mr?.description ?? "", /本文を書き換えた人 rep\.user/);
   assert.match(mr?.description ?? "", /題名を変えた人 rep\.user/);
+  assert.equal(s.issue(21)?.state ?? "opened", "opened");
   assert.equal(remoteMain(), before);
+  assert.equal(s.ghCalled(), false);
 });
 
 test("GitLab：障害の Issue は足りない項目だけを聞いて待ち、Developer 以上の見出し付きの答えだけを取り込んで再開する", () => {
@@ -325,7 +305,7 @@ test("GitLab：障害の Issue は足りない項目だけを聞いて待ち、D
 });
 
 // 自動マージでベースブランチが ok に進むので、ベースが base のままであることに頼るほかの試験の後に置く
-test("GitLab：Developer 以上が書いた Issue だけを取り込み、合格したらパイプラインを待って自動マージする", () => {
+test("GitLab：Developer 以上が書いた Issue だけを取り込み、合格したらパイプラインを待って自動マージする。GitLab が Closes で後で閉じるのを状態で待ち、Okloom はコメントも閉じもしない（#266）", () => {
   const s = scenario(
     "merge",
     [
@@ -338,7 +318,13 @@ test("GitLab：Developer 以上が書いた Issue だけを取り込み、合格
       },
     ],
     [worker("ok", ["Issue #1", '"goal": "value を ok にする"']), evaluator(true)],
-    { onlyAllowMergeIfPipelineSucceeds: true, pipeline: { status: "success", pendingViews: 1 } },
+    {
+      onlyAllowMergeIfPipelineSucceeds: true,
+      pipeline: { status: "success", pendingViews: 1 },
+      // GitLab は MR の Closes で Issue を閉じる処理を後でする（#266）。マージの直後の GET では開いたまま、3 回目の
+      // GET で閉じる
+      issueCloseAfterViews: 2,
+    },
   );
   const before = remoteMain();
   const result = s.run();
@@ -372,7 +358,19 @@ test("GitLab：Developer 以上が書いた Issue だけを取り込み、合格
   assert.equal(mr.state, "merged");
   assert.match(mr.description, /Closes #1/);
   assert.match(mr.web_url, /^https:\/\/gitlab\.example\.test\/group\/app\/-\/merge_requests\/1$/);
-  assert.equal(s.issue(1)?.state, "closed");
+  // Issue は GitLab が後で閉じる（#266）。閉じたのを見届けるまで読み直し、Okloom はコメントも閉じもしない
+  assert.match(
+    result.stdout,
+    /Issue #1 が PR の Closes で閉じられるのを待ちます（上限 300 秒）/,
+    result.detail,
+  );
+  assert.doesNotMatch(result.stdout, /Issue #1 を閉じました/, result.detail);
+  assert.equal(s.issue(1)?.state, "closed", result.detail);
+  assert.deepEqual(s.issue(1)?.notes ?? [], [], "Okloom はコメントを書かない");
+  const reads = s
+    .glabCalls()
+    .filter((args) => args.includes("GET") && args.some((a) => /\/issues\/1$/.test(a)));
+  assert.ok(reads.length >= 3, `Issue を読み直して待つ（${reads.length} 回）`);
   assert.ok(!(s.issue(1)?.labels ?? []).includes("okloom:in-progress"));
   // squash のコミットがベースブランチを進め、検証の記録のトレーラーを持つ
   const after = remoteMain();
@@ -408,61 +406,7 @@ test("GitLab：Developer 以上が書いた Issue だけを取り込み、合格
   assert.doesNotMatch(help.stdout, /gh がいまのリポジトリから決める/, help.detail);
 });
 
-// #266：GitLab は MR の Closes で Issue を閉じる処理を後でする。上の試験の後に置き、ベースブランチを順に進める
-test("GitLab：既定のブランチに自動マージした Issue は、GitLab が Closes で後で閉じるのを状態で待ち、Okloom はコメントも閉じもしない", () => {
-  const s = scenario(
-    "close-later",
-    [issueOf(5, "value を ok2 にする", "dev.user")],
-    [worker("ok2", ["Issue #5"]), evaluator(true)],
-    // マージの直後の GET では開いたまま、3 回目の GET で閉じる
-    { issueCloseAfterViews: 2 },
-  );
-  const result = s.run();
-  assert.equal(result.status, 0, result.detail);
-  assert.equal(s.state().mergeRequests?.[0]?.state, "merged", result.detail);
-  assert.match(
-    result.stdout,
-    /Issue #5 が PR の Closes で閉じられるのを待ちます（上限 300 秒）/,
-    result.detail,
-  );
-  assert.doesNotMatch(result.stdout, /Issue #5 を閉じました/, result.detail);
-  const issue = s.issue(5);
-  assert.equal(issue?.state, "closed");
-  assert.deepEqual(issue?.notes ?? [], [], "Okloom はコメントを書かない");
-  // マージの後も Issue を読み直して、閉じたのを見届けた
-  const reads = s
-    .glabCalls()
-    .filter((args) => args.includes("GET") && args.some((a) => /\/issues\/5$/.test(a)));
-  assert.ok(reads.length >= 3, `Issue を読み直して待つ（${reads.length} 回）`);
-});
-
-test("GitLab：既定のブランチへのマージで、待つ上限を過ぎても Closes で閉じられなければ、事実に合わせた理由で Okloom が閉じる", () => {
-  const s = scenario(
-    "close-never",
-    [issueOf(6, "value を ok3 にする", "dev.user")],
-    [worker("ok3", ["Issue #6"]), evaluator(true)],
-    { issueCloseAfterViews: null },
-    // 待つ上限は安全のためだけのもの。閉じない状態で、上限を過ぎた後の道を確かめる
-    { OKLOOM_ISSUE_CLOSE_TIMEOUT_MS: "0" },
-  );
-  const result = s.run();
-  assert.equal(result.status, 0, result.detail);
-  assert.match(
-    result.stdout,
-    /Issue #6 を閉じました（既定のブランチへのマージだが、待つ上限を過ぎても Closes で閉じられなかったため）/,
-    result.detail,
-  );
-  assert.doesNotMatch(result.stdout, /既定のブランチ以外へのマージのため/, result.detail);
-  const issue = s.issue(6);
-  assert.equal(issue?.state, "closed");
-  const body = issue?.notes?.at(-1)?.body ?? "";
-  assert.match(
-    body,
-    /`main` はリポジトリの既定のブランチなので PR の `Closes` でこの Issue が閉じられるはずですが/,
-  );
-  assert.doesNotMatch(body, /既定のブランチではない/);
-});
-
+// 上の試験の後に置く。待つ上限を過ぎても閉じられない場面は、偽の時計で run.test.ts が確かめる（#266）
 test("GitLab：既定のブランチ以外へのマージでは、待たずにこれまでどおりの理由で Okloom が閉じる", () => {
   git(["push", "--quiet", "origin", "main:trial"], user);
   const s = scenario(

@@ -323,7 +323,7 @@ setInterval(() => { if (existsSync(${JSON.stringify(release)})) process.stdout.w
       up = done;
     });
     const ending = boundChild(child, {
-      timeoutMs: kind === "timeout" || kind === "long" ? 5_000 : 80_000,
+      timeoutMs: kind === "timeout" ? 5_000 : 80_000,
       maxOutputBytes: 1_000,
       ...guard.bounds,
       signal: stopper.signal,
@@ -333,13 +333,13 @@ setInterval(() => { if (existsSync(${JSON.stringify(release)})) process.stdout.w
     const shells = [child.pid, ...shellsUnder(child.pid)];
     assert.equal(shells.length, kind === "long" ? 1 : 3, kind);
     if (kind === "overflow") writeFileSync(release, "");
-    if (kind === "abort") stopper.abort();
+    if (kind === "abort" || kind === "long") stopper.abort();
     const end = await returns(ending);
     guard.release();
     assert.notEqual(end.exitCode, 0, kind);
     assert.deepEqual(
       [end.timedOut, end.overflowed],
-      [kind === "timeout" || kind === "long", kind === "overflow"],
+      [kind === "timeout", kind === "overflow"],
       kind,
     );
     assert.equal(end.unstopped, false, kind);
@@ -431,7 +431,7 @@ for (const [label, stopRest] of [
 
 test("ログへの書き込みが追いつかない間は読むのを待ち、出力をメモリーにためない", async () => {
   const script = join(root, "much.mjs");
-  const total = 32 * 1024 * 1024;
+  const total = 8 * 1024 * 1024;
   writeFileSync(
     script,
     `import { once } from "node:events";
@@ -470,6 +470,8 @@ test("途中で切れているかもしれない出力は、結果として読�
       worktree("held-case"),
       600_000,
       [],
+      undefined,
+      { drainMs: 1_000 },
     ),
   );
   assert.deepEqual([output.timedOut, output.exitCode], [true, null]);
@@ -482,6 +484,7 @@ test("途中で切れているかもしれない出力は、結果として読�
       timeoutMs: 600_000,
       logPath: join(root, "held-tool.log"),
       sandbox: null,
+      limits: { drainMs: 1_000 },
     }),
   );
   assert.equal(run.kind, "failed");

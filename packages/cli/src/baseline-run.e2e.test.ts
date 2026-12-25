@@ -5,8 +5,8 @@
  * - 検証ゲート：記録と違う入力があるだけなら、allow のときは落とさずに違いを残す。fail（既定）なら落とす。
  *   差分テストでないコマンドが報告を書いても数えない。Okloom が記録し直した記録は、中身が同じなら保護されたパスの
  *   変更に数えない
- * - Issue が求める違い：評価役が入力ごとに intended と判定すると、Okloom が違った入力だけを記録し直してコミットし、
- *   検証ゲートを回し直して PR を作る
+ * - Issue が求める違い：記録し直しの前に index に入った変更は、記録のコミットに混ざらず、人に回る。記録し直して PR を
+ *   作る本筋は baseline-format.e2e.test.ts
  * - Issue が求めていない違い：評価役が intended でないと判定すると不合格で、作業役にやり直させる
  */
 import assert from "node:assert/strict";
@@ -181,6 +181,7 @@ test("検証ゲート：記録と違う入力があるだけなら、allow の�
   assert.equal(failed.ok, false);
   assert.equal(failed.failure?.stage, "check");
   assert.equal(failed.failure?.command, "okloom baseline");
+  assert.match(failed.failure?.outputTail ?? "", /違う {2}help/, "違った入力を示す");
   assert.deepEqual(failed.baselineChanges, []);
 
   // allow：落とさずに、違った入力（help だけ）を残して ② まで進む
@@ -290,6 +291,7 @@ test("検証ゲート：Okloom が記録し直した記録は、中身が同じ�
       recordedBaseline,
     });
   const none = await gate("none", null);
+  assert.equal(none.failure?.stage, "protected");
   assert.equal(none.failure?.kind, "protected_path_changed");
   assert.deepEqual(none.failure?.paths, [".okloom/baseline.json"]);
   const same = await gate("same", { path, blob });
@@ -408,74 +410,6 @@ function runDirOf(stdout: string): string {
   return dir;
 }
 
-test("okloom run：Issue が求める違いは、評価役の判定の後に Okloom が記録し直して PR にする", () => {
-  const s = scenario(
-    "intended",
-    { number: 1, title: "--loud を足す", done: "--loud で大文字になり、ヘルプに出る" },
-    [
-      worker({ "app.mjs": APP_LOUD }, "--loud を足す", [
-        "## 現在の動作の記録（okloom baseline）",
-        "違いを隠したり",
-      ]),
-      evaluator(
-        [{ id: "help", intended: true, reason: "--loud を足すとヘルプが変わる" }],
-        ["「現在の動作の記録と違う入力」（`help`）", "+ usage: app [--loud] NAME"],
-      ),
-    ],
-  );
-  const result = s.run();
-  assert.equal(result.status, 0, result.detail);
-  assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/, result.detail);
-  assert.match(
-    result.stdout,
-    /現在の動作の記録を、違った 1 件の入力について記録し直します/,
-    result.detail,
-  );
-  assert.match(
-    result.stdout,
-    /記録し直したコミットで、検証ゲートをもう一度回します/,
-    result.detail,
-  );
-
-  // PR の head は、記録し直したコミット。記録の help だけが変わり、greet はそのまま
-  const pr = s.state().pullRequests?.[0];
-  assert.ok(pr);
-  assert.equal(pr.headCommit, git(["rev-parse", `refs/heads/${pr.head}`], remote));
-  assert.match(
-    git(["log", "-1", "--format=%s", pr.headCommit], remote),
-    /^現在の動作の記録を更新（Issue #1）$/,
-  );
-  assert.deepEqual(
-    git(["diff", "--name-only", `${pr.headCommit}~1`, pr.headCommit], remote).split("\n"),
-    ["cli/.okloom/baseline.json"],
-  );
-  const after = JSON.parse(
-    git(["show", `${pr.headCommit}:cli/.okloom/baseline.json`], remote),
-  ) as BaselineFile;
-  const expected = (file: BaselineFile, id: string) =>
-    file.cases.find((c) => c.id === id)?.expected;
-  assert.deepEqual(expected(after, "greet"), expected(baselineFile, "greet"));
-  assert.match(JSON.stringify(expected(after, "help")), /usage: app \[--loud\] NAME/);
-  assert.equal(after.commit, git(["rev-parse", `${pr.headCommit}~1`], remote));
-  assert.match(pr.body, /### 現在の動作の記録の更新/);
-  assert.match(pr.body, /- `help`（記録した理由：--help の出力）/);
-  assert.match(pr.body, /\| `help` \| Issue が求める変化 \| --loud を足すとヘルプが変わる \|/);
-  // readiness.json がないので、整形せずに Okloom の書き方のまま記録する（M3 #111）
-  assert.match(pr.body, /整形：整形のコマンドがないので、Okloom の書き方のまま記録しました/);
-
-  // 1 回目のゲートは違いを残し、記録し直した後のゲートは違いなしで合格
-  const runDir = runDirOf(result.stdout);
-  const first = JSON.parse(readFileSync(join(runDir, "gate-1", "gate.json"), "utf8"));
-  assert.deepEqual(
-    first.baselineChanges.map((c: { id: string }) => c.id),
-    ["help"],
-  );
-  const again = JSON.parse(readFileSync(join(runDir, "gate-1-baseline", "gate.json"), "utf8"));
-  assert.equal(again.ok, true);
-  assert.deepEqual(again.baselineChanges, []);
-  assert.equal(s.calls().length, 2);
-});
-
 test("okloom run：判定の後にプロジェクトのコマンドが index に入れた変更は、記録のコミットに混ざらず、人に回る（#439）", () => {
   const s = scenario(
     "staged",
@@ -506,7 +440,11 @@ test("okloom run：判定の後にプロジェクトのコマンドが index に
     ["現在の動作の記録し直し: cli/app.mjs（この変更に含まれるファイル）"],
     result.detail,
   );
-  assert.ok(s.state().pullRequests?.[0]?.labels?.includes("okloom:needs-review"), result.detail);
+  const pr = s.state().pullRequests?.[0];
+  assert.ok(pr, result.detail);
+  assert.ok(pr.labels?.includes("okloom:needs-review"), result.detail);
+  // readiness.json がないので、整形せずに Okloom の書き方のまま記録する（M3 #111）
+  assert.match(pr.body, /整形：整形のコマンドがないので、Okloom の書き方のまま記録しました/);
   assert.deepEqual(
     git(["diff", "--name-only", `${run.branch}~1`, run.branch], user).split("\n"),
     ["cli/.okloom/baseline.json"],

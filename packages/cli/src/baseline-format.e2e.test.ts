@@ -1,7 +1,8 @@
 /**
  * `.okloom/` の JSON もプロジェクトのフォーマッターの対象にするプロジェクトで、`okloom run` が現在の動作の
- * 記録を記録し直す流れ（docs/decisions.md「M3 #111」）を、ビルドした CLI と偽の claude・偽の gh で確かめる。
+ * 記録を記録し直す流れ（docs/decisions.md「M3 #103」「M3 #111」）を、ビルドした CLI と偽の claude・偽の gh で確かめる。
  *
+ * - Issue が求める違いは、評価役が intended と判定した入力だけを記録し直してコミットし、検証ゲートを回し直して PR を作る
  * - `.okloom/readiness.json` に整形のコマンドがあれば、記録し直したファイルだけを整形してコミットし、回し直す ① が
  *   整形のせいで落ちずに PR まで進む。整形のコマンドがほかのファイルを書き換えても、その変更はコミットしない
  * - 整形のコマンドがなければ、Okloom の書き方のまま進み、回し直す ① が落ちて人に回る（これまでどおり）
@@ -237,7 +238,7 @@ function repository(name: string, excluded: ProjectReport["excluded"]) {
     {
       expect: {
         agent: "okloom:worker",
-        promptIncludes: ["## 現在の動作の記録（okloom baseline）"],
+        promptIncludes: ["## 現在の動作の記録（okloom baseline）", "違いを隠したり"],
       },
       writeFiles: { "app.mjs": APP_LOUD },
       commands: [
@@ -248,7 +249,10 @@ function repository(name: string, excluded: ProjectReport["excluded"]) {
       costUsd: 0.5,
     },
     {
-      expect: { agent: "okloom:evaluator", promptIncludes: ["`help`"] },
+      expect: {
+        agent: "okloom:evaluator",
+        promptIncludes: ["「現在の動作の記録と違う入力」（`help`）", "+ usage: app [--loud] NAME"],
+      },
       structuredOutput: {
         criteria: [{ index: 1, result: "pass", reason: "満たしている", evidence: ["cli/app.mjs"] }],
         concerns: [],
@@ -285,12 +289,23 @@ function repository(name: string, excluded: ProjectReport["excluded"]) {
   };
 }
 
-test("okloom run：記録し直したファイルだけをプロジェクトの整形のコマンドで整え、PR まで進む", () => {
+test("okloom run：Issue が求める違いは、評価役の判定の後に記録し直し、そのファイルだけをプロジェクトの整形のコマンドで整えて PR にする", () => {
   const repo = repository("formatted", [
     { command: "node fmt.mjs --write", reason: REWRITES_REASON, sources: [] },
   ]);
   const result = repo.run();
   assert.equal(result.status, 0, result.detail);
+  assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/, result.detail);
+  assert.match(
+    result.stdout,
+    /現在の動作の記録を、違った 1 件の入力について記録し直します/,
+    result.detail,
+  );
+  assert.match(
+    result.stdout,
+    /記録し直したコミットで、検証ゲートをもう一度回します/,
+    result.detail,
+  );
   assert.match(
     result.stdout,
     /記録し直したファイルを整形します: node fmt\.mjs --write/,
@@ -301,6 +316,10 @@ test("okloom run：記録し直したファイルだけをプロジェクトの�
   const pr = repo.state().pullRequests?.[0];
   assert.ok(pr, result.detail);
   assert.equal(pr.headCommit, git(["rev-parse", `refs/heads/${pr.head}`], repo.remote));
+  assert.equal(
+    git(["log", "-1", "--format=%s", pr.headCommit], repo.remote),
+    "現在の動作の記録を更新（Issue #1）",
+  );
   // 記録し直したコミットは、記録のファイルだけを変える（整形のコマンドが書き換えた notes.txt は入らない）
   assert.deepEqual(
     git(["diff", "--name-only", `${pr.headCommit}~1`, pr.headCommit], repo.remote).split("\n"),
@@ -314,12 +333,31 @@ test("okloom run：記録し直したファイルだけをプロジェクトの�
   assert.deepEqual(expected(after, "greet"), expected(baselineFile, "greet"));
   assert.match(JSON.stringify(expected(after, "help")), /usage: app \[--loud\] NAME/);
   assert.equal(
+    after.commit,
+    git(["rev-parse", `${pr.headCommit}~1`], repo.remote),
+    "記録には、記録した作業役のコミットを残す",
+  );
+  assert.equal(
     git(["show", `${pr.headCommit}:cli/notes.txt`], repo.remote),
     "notes",
     "整形のコマンドがほかのファイルに書いた変更はコミットしない",
   );
+  assert.match(pr.body, /### 現在の動作の記録の更新/);
+  assert.match(pr.body, /- `help`（記録した理由：--help の出力）/);
+  assert.match(pr.body, /\| `help` \| Issue が求める変化 \| --loud を足すとヘルプが変わる \|/);
   assert.match(pr.body, /整形：プロジェクトの整形のコマンドで記録を整えました/);
   assert.match(pr.body, /`node fmt\.mjs --write`：通る/);
+
+  // 1 回目のゲートは違いを残し、記録し直した後のゲートは違いなしで合格
+  const runDir = /実行記録: (.+)/.exec(result.stdout)?.[1]?.trim();
+  assert.ok(runDir, result.detail);
+  const gate = (name: string) => JSON.parse(readFileSync(join(runDir, name, "gate.json"), "utf8"));
+  assert.deepEqual(
+    gate("gate-1").baselineChanges.map((c: { id: string }) => c.id),
+    ["help"],
+  );
+  assert.equal(gate("gate-1-baseline").ok, true);
+  assert.deepEqual(gate("gate-1-baseline").baselineChanges, []);
   assert.equal(repo.calls().length, 2);
 });
 

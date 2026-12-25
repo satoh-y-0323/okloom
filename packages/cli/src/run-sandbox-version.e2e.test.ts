@@ -3,8 +3,8 @@
  *
  * ビルドした CLI の写しの隣に偽の srt のパッケージを置いて起動し、版の読み取り・警告・run.json・承認判定・PR の本文までを通す。
  * 偽の srt はコマンドを包まずに返すので、道具（bubblewrap など）がない Linux でも動く。守りそのものは確かめない
- * （本物の srt での確かめは run-sandbox*.e2e.test.ts）。Windows のネイティブでは srt を使おうとしないので、版が違っても
- * いままでどおり自動マージまで進むことを確かめる
+ * （本物の srt での確かめは run-sandbox*.e2e.test.ts）。Windows のネイティブでは srt を使おうとしない。そこで版が違っても
+ * 警告せずに進むことは run-sandbox.e2e.test.ts で確かめる
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -21,8 +21,8 @@ import {
   runOf,
   worker,
 } from "./testing/merge-e2e-fixture.ts";
+import { skipWhereUnsupported } from "./testing/sandbox-stages-e2e-fixture.ts";
 
-const sandboxed = process.platform === "linux" || process.platform === "darwin";
 const INSTALL = `npm install ${SRT_PACKAGE}@${SRT_VERSION}`;
 
 /** CLI の写しと偽の srt を置き、1 件の Issue を動かす */
@@ -39,15 +39,10 @@ function start(name: string, version: string, broken: boolean) {
   return { run, result, detail, pr: f.state().pullRequests?.[0] };
 }
 
-test("確かめた版と違う srt では、入れ直すコマンドを知らせ、合格しても人に回す（#382）", () => {
+test("確かめた版と違う srt では、入れ直すコマンドを知らせ、合格しても人に回す（#382）", {
+  skip: skipWhereUnsupported,
+}, () => {
   const { run, result, detail, pr } = start("different", "0.0.99", false);
-  if (!sandboxed) {
-    assert.equal(run.sandbox?.status, "unavailable", detail);
-    assert.equal(run.sandbox?.srt, undefined, detail);
-    assert.ok(!result.stderr.includes("0.0.99"), detail);
-    assert.equal(run.merge?.status, "merged", detail);
-    return;
-  }
   assert.equal(run.sandbox?.status, "active", detail);
   assert.deepEqual(run.sandbox?.srt, { version: "0.0.99", required: SRT_VERSION }, detail);
   assert.ok(result.stderr.includes("0.0.99") && result.stderr.includes(INSTALL), detail);
@@ -61,8 +56,9 @@ test("確かめた版と違う srt では、入れ直すコマンドを知らせ
   assert.ok(pr?.body.includes(INSTALL), detail);
 });
 
-test("違う版の srt が例外になったら、いまの守りで進み、合格しても人に回す（#382）", (t) => {
-  if (!sandboxed) return t.skip("この OS では srt を使おうとしません");
+test("違う版の srt が例外になったら、いまの守りで進み、合格しても人に回す（#382）", {
+  skip: skipWhereUnsupported,
+}, () => {
   const { run, result, detail, pr } = start("broken", "0.0.99", true);
   assert.equal(run.sandbox?.status, "unavailable", detail);
   assert.match(run.sandbox?.reason ?? "", /偽の srt は形が違う/, detail);
@@ -75,8 +71,9 @@ test("違う版の srt が例外になったら、いまの守りで進み、合
   assert.deepEqual(pr?.labels, [LABEL_NEEDS_REVIEW], detail);
 });
 
-test("確かめた版の srt なら、版を残すだけで、自動マージまで進む（#382）", (t) => {
-  if (!sandboxed) return t.skip("この OS では srt を使おうとしません");
+test("確かめた版の srt なら、版を残すだけで、自動マージまで進む（#382）", {
+  skip: skipWhereUnsupported,
+}, () => {
   const { run, result, detail } = start("same", SRT_VERSION, false);
   assert.equal(run.sandbox?.status, "active", detail);
   assert.deepEqual(run.sandbox?.srt, { version: SRT_VERSION, required: SRT_VERSION }, detail);

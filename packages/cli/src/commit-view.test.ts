@@ -146,10 +146,11 @@ test("文字かどうかを、読めない文字の割合で決める", () => {
   assert.equal(looksLikeText(Buffer.alloc(100)), false);
 });
 
+// 名前を合わせた長さを、Windows のコマンドライン 1 つに近い大きさにする
 test("文字として扱うファイルが多くても、名前に特別な文字があっても、1 回の git で差分を出す", () => {
   const text = (n: number) => Buffer.from(`\ufeffline of text ${n}\n`, "utf16le");
   const names = [
-    ...Array.from({ length: 600 }, (_, i) => `${"長い名前".repeat(8)}/${i}.txt`),
+    ...Array.from({ length: 300 }, (_, i) => `${"長い名前".repeat(18)}/${i}.txt`),
     "a[1]b.txt",
     "#x.txt",
     "!y.txt",

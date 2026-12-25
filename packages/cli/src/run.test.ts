@@ -2,16 +2,19 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import { run } from "./cli.ts";
+import { type Forge, ForgeError } from "./forge.ts";
 import { GitHub, GitHubError } from "./github.ts";
 import type { RunRecord } from "./records.ts";
 import {
   branchNameOf,
+  closeMergedIssue,
   formatIssueOutcome,
   isPickable,
   newRunId,
   prefixedOutput,
   repoStateDir,
 } from "./run.ts";
+import { fakeClock } from "./testing/fake-clock.ts";
 
 test("実行 ID は UTC の時刻と 6 桁の 16 進で、同じ時刻でも重ならない", () => {
   const now = new Date("2026-12-10T01:02:03.456Z");
@@ -151,4 +154,80 @@ test("並べた Issue の結末を、実行記録から 1 行で示す（M5 #168
     formatIssueOutcome(3, null, 1),
     "Issue #3: 実行記録を作る前に止まりました → 終了コード 1",
   );
+});
+
+/** 自動マージした後の Issue の置き場所の代わり。closesAfter 回読んだら Issue が閉じている（null なら閉じない） */
+async function closeAfterMerge(closesAfter: number | null, defaultBranch: () => string) {
+  const calls = { reads: 0, comments: [] as [number, string][], closed: [] as number[] };
+  const forge: Pick<Forge, "defaultBranch" | "issueState" | "comment" | "closeIssue"> = {
+    defaultBranch,
+    issueState: () => {
+      calls.reads += 1;
+      return closesAfter !== null && calls.reads > closesAfter ? "CLOSED" : "OPEN";
+    },
+    comment: (issue, body) => {
+      calls.comments.push([issue, String(body)]);
+    },
+    closeIssue: (issue) => {
+      calls.closed.push(issue);
+    },
+  };
+  const clock = fakeClock();
+  let stdout = "";
+  let stderr = "";
+  await closeMergedIssue(
+    forge as Forge,
+    {
+      stdout: (text) => {
+        stdout += text;
+      },
+      stderr: (text) => {
+        stderr += text;
+      },
+    },
+    {
+      issue: 6,
+      runId: "20261217T000000Z-abcdef",
+      pullRequest: "https://gitlab.example.test/group/app/-/merge_requests/2",
+      baseBranch: "main",
+      mergeCommit: "0123456789abcdef0123456789abcdef01234567",
+    },
+    { pollMs: 10_000, issueCloseTimeoutMs: 30_000 },
+    clock,
+  );
+  return { ...calls, stdout, stderr, waitedMs: clock.now() };
+}
+
+test("既定のブランチへの自動マージで、待つ上限を過ぎても Closes で Issue が閉じられなければ、事実に合わせた理由で Okloom が閉じる（#266）", async () => {
+  const never = await closeAfterMerge(null, () => "main");
+  assert.equal(never.waitedMs, 30_000, "上限まで状態を読み直して待つ");
+  assert.equal(never.reads, 4);
+  assert.match(never.stdout, /Issue #6 が PR の Closes で閉じられるのを待ちます（上限 30 秒）/);
+  assert.match(
+    never.stdout,
+    /Issue #6 を閉じました（既定のブランチへのマージだが、待つ上限を過ぎても Closes で閉じられなかったため）/,
+  );
+  assert.doesNotMatch(never.stdout, /既定のブランチ以外へのマージのため/);
+  assert.deepEqual(never.closed, [6]);
+  assert.equal(never.comments.length, 1);
+  assert.equal(never.comments[0]?.[0], 6);
+  const body = never.comments[0]?.[1] ?? "";
+  assert.match(
+    body,
+    /`main` はリポジトリの既定のブランチなので PR の `Closes` でこの Issue が閉じられるはずですが、マージの後 30 秒待っても/,
+  );
+  assert.doesNotMatch(body, /既定のブランチではない/);
+  assert.equal(never.stderr, "");
+
+  // 上限の前に閉じられたら、コメントも閉じもしない
+  const later = await closeAfterMerge(2, () => "main");
+  assert.deepEqual([later.reads, later.comments, later.closed], [3, [], []]);
+  assert.doesNotMatch(later.stdout, /閉じました/);
+
+  // 既定のブランチを読めなければ、待たずにその理由で閉じる
+  const unknown = await closeAfterMerge(null, () => {
+    throw new ForgeError("読めない");
+  });
+  assert.deepEqual([unknown.waitedMs, unknown.closed], [0, [6]]);
+  assert.match(unknown.stdout, /既定のブランチを読めず/);
 });

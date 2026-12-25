@@ -297,6 +297,14 @@ test("比べた表は、合格した試作の中でいちばんよい値を太�
     /!\[poc\/evidence\/a\.png\]\(https:\/\/example\.test\/blob\/okloom\/poc-7-a-x\/poc\/evidence\/a\.png\?raw=true\)/,
   );
   assert.match(comment, /> 作った <script>/);
+
+  // 合格した試作が 1 つだけなら、比べるものがないので太字にしない
+  const all = data();
+  const single = comparisonComment(
+    { ...all, results: all.results.filter((r) => r.option !== "B") },
+    links,
+  );
+  assert.match(single, /\| A：素の HTML \| 動いた \| 120 \| 3 \|/);
 });
 
 test("比べた結果のコメントに埋めた JSON を読み戻せ、HTML のコメントから抜け出さない", () => {

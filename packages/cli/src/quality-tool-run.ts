@@ -15,7 +15,7 @@ import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { boundChild, boundNote } from "./bounded-child.ts";
+import { type Bounds, boundChild, boundNote } from "./bounded-child.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import { projectCommandEnv, readTokenRedactor } from "./config.ts";
 import {
@@ -49,6 +49,8 @@ export type ToolRunOptions = {
   readonly sandbox: CommandWrapper | null;
   /** 中で落ちた出力（logPath）から、原因と直し方を探す（sandbox.ts の failureNote）。渡さなければ探さない */
   readonly explain?: SandboxSession["failureNote"] | undefined;
+  /** 道具の終わらせ方の上限。渡さなければ bounded-child.ts の既定の値（テストが短い値を渡す） */
+  readonly limits?: Pick<Bounds, "drainMs">;
 };
 
 export type ToolRunResult = ToolRun & {
@@ -182,6 +184,7 @@ function spawnTool(
     const stderrText = new StringDecoder("utf8");
     void boundChild(child, {
       timeoutMs,
+      ...options.limits,
       ...(job === null
         ? {}
         : {

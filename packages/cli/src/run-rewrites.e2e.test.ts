@@ -19,23 +19,6 @@ import {
 } from "./testing/merge-e2e-fixture.ts";
 import { callsOf, rewrittenItems, workerWith, write } from "./testing/rewrites-e2e-fixture.ts";
 
-test("check が、この変更に含まれるファイルを書き換えたら、元に戻して知らせ、評価役に確かめさせ、合格しても人に回す", () => {
-  const f = fixture("own-file");
-  f.gh([issueOf(1)]);
-  const change = workerWith("wrong", { "tests/t.cjs": write("src/value.txt", "ok\n") });
-  const result = runSync(f, "app", [change, evaluator]);
-  assert.deepEqual(rewrittenItems(f, result), [
-    "check: app/src/value.txt（この変更に含まれるファイル）",
-  ]);
-  assert.match(result.stdout, /書き換えたファイルを、元に戻しました（app\/src\/value\.txt）/);
-  const [, judged] = callsOf(f);
-  assert.match(judged?.prompt ?? "", /コミットの中身では満たされていない完了条件がないか/);
-  assert.doesNotMatch(judged?.prompt ?? "", /変更のせいにせず/);
-  // 評価役の git にも、ランナーと同じコミットを見せる
-  assert.equal(judged?.gitEnv?.GIT_NO_REPLACE_OBJECTS, "1", result.detail);
-  assert.equal(judged?.gitEnv?.GIT_GRAFT_FILE, "/dev/null", result.detail);
-});
-
 const withSetup = (code: string, files: Record<string, string> = {}) => ({
   "app/.okloom/config.json": JSON.stringify({
     ...configOf("example:app"),
@@ -61,29 +44,6 @@ if (fs.existsSync("extra.json")) fs.writeFileSync("gen.txt", "extra\\n");
     "setup: app/gen.txt（ベースのコミットの setup と check では変わらないファイル）",
   ]);
   assert.deepEqual(runOf(f, 1).baseRewrites, { setup: [], check: [] }, result.detail);
-});
-
-test("setup が多くのファイルを書き換えても、この変更に含まれるファイルを先に出し、人に回す", () => {
-  const names = Array.from({ length: 60 }, (_, i) => `a/${String(i).padStart(2, "0")}.txt`);
-  const f = fixture(
-    "many-files",
-    withSetup(
-      `const fs = require("node:fs");
-for (const name of fs.readdirSync("a")) fs.writeFileSync("a/" + name, "setup\\n");
-fs.writeFileSync("src/value.txt", "ok\\n");
-`,
-      Object.fromEntries(names.map((name) => [`app/${name}`, "コミット\n"])),
-    ),
-  );
-  f.gh([issueOf(1)]);
-  const result = runSync(f, "app", [worker("wrong"), evaluator]);
-  assert.deepEqual(rewrittenItems(f, result), [
-    "setup: app/src/value.txt（この変更に含まれるファイル）",
-  ]);
-  const own = /setup（61 件。はじめの 1 件は、この変更に含まれるファイル）：app\/src\/value\.txt、/;
-  assert.match(f.state().pullRequests?.[0]?.body ?? "", own, result.detail);
-  const [, judged] = callsOf(f);
-  assert.ok(judged?.prompt?.includes(JSON.stringify(["app/src/value.txt"])), result.detail);
 });
 
 test("落ちた段の書き換えも元に戻し、要るならコミットするよう作業役に返す", () => {
@@ -180,6 +140,6 @@ if (git("replace", "--list") === "") git("replace", "HEAD", "HEAD~1");
   assert.equal(result.status, 1, result.detail);
   const record = runOf(f, 1);
   assert.equal(record.status, "needs_human", result.detail);
-  assert.match(record.reason ?? "", /オブジェクトの置き換え/, result.detail);
+  assert.match(record.reason ?? "", /オブジェクトの置き換え refs\/replace\//, result.detail);
   assert.equal(callsOf(f).length, 1, result.detail);
 });

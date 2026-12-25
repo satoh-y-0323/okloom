@@ -8,9 +8,9 @@
  * 1 件ずつ取得し、なめた件数（scanned）と持っているオブジェクトの数（storedObjects）を書く。どちらも決定論で
  * 数える指標なので、合否は経った時間に頼らない（decisions.md「M7 #242」）。
  *
- * 採用される場面（二分探索）、目標が足りない場面（書き換えたがなめる件数が同じ → やり直して採用）、ほかの指標が
- * 悪くなる場面（索引を足してオブジェクトが倍になる）、振る舞いが変わる場面（単体テストが落ちる）、設定に perf が
- * ない場面、緊急停止と費用の上限を確かめる
+ * 振る舞いが変わる場面（単体テストが落ちる）・目標が足りない場面（書き換えたがなめる件数が同じ）・採用される場面
+ * （二分探索）を 1 回の実行のやり直しで通す。ほかの指標が悪くなる場面（索引を足してオブジェクトが倍になる）、設定に
+ * perf がない場面、緊急停止と費用の上限も確かめる
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -191,8 +191,8 @@ const perf = {
 const configs = {
   // 1 回で採用か却下を決める
   once: { ...base, issueLabels: ["okloom", "example:once"], maxFailures: 1, perf },
-  // 却下されたら 1 回やり直させる
-  retry: { ...base, issueLabels: ["okloom", "example:retry"], maxFailures: 2, perf },
+  // 不合格か却下なら、2 回までやり直させる
+  retry: { ...base, issueLabels: ["okloom", "example:retry"], maxFailures: 3, perf },
   // 費用の上限が評価役の後に尽きる
   budget: {
     ...base,
@@ -324,25 +324,41 @@ function scenario(name: string, project: keyof typeof configs, runs: FakeRun[]) 
   return { state, run: () => cli("run", "--no-merge"), cli, record };
 }
 
-test("目標に届き、ほかの指標が許す幅の中なら採用して PR にし、測った値と採否を実行記録と PR の本文に残す", () => {
-  const s = scenario("adopt", "once", [worker(BINARY, "取得を二分探索にする"), evaluator()]);
+test("検証ゲートで落ちたら測らず、目標に届かなければ測った値を返して作業役にやり直させ、届いたら採用して、測った値と採否を実行記録と PR の本文に残す", () => {
+  const s = scenario("retry", "retry", [
+    // 振る舞いが変わる（単体テストが落ちる）ので、性能を測らない
+    worker(WRONG, "見つからなくても近いメモを返す"),
+    worker(SAME, "取得の書き方を変える"),
+    evaluator(),
+    worker(BINARY, "取得を二分探索にする", ["性能の比較", "求める 50% 以上の改善に届きません"]),
+    evaluator(),
+  ]);
   const result = s.run();
   assert.equal(result.status, 0, result.detail);
+  assert.doesNotMatch(result.stdout, /1 回目：新旧の性能を測ります/, result.detail);
   assert.match(
     result.stdout,
-    /1 回目：新旧の性能を測ります（新旧それぞれ暖機 1 回と 4 回を交互に）/,
+    /2 回目：新旧の性能を測ります（新旧それぞれ暖機 1 回と 4 回を交互に）/,
+    result.detail,
   );
-  assert.match(result.stdout, /1 回目：性能の比較で採用/);
-  const pr = s.state().pullRequests?.[0];
-  assert.ok(pr, result.detail);
-  assert.match(pr.body, /## 性能/);
-  assert.match(pr.body, /採用：目標の指標 scanned が \+9\d\.\d+%（求める 50% 以上、p = 0\.014）/);
-  assert.match(pr.body, /\| scanned \| 小さいほど良い \| 20100 \|/);
-  assert.match(pr.body, /\| storedObjects \| 小さいほど良い \| 200 \| 200 \| \+0% \|/);
-  assert.match(pr.body, /新旧それぞれ 4 回（暖機の 1 回を除く）/);
+  assert.match(
+    result.stdout,
+    /2 回目：性能の比較で却下（目標の指標 scanned の中央値が 20100 → 20100（\+0%）/,
+    result.detail,
+  );
+  assert.match(result.stdout, /3 回目：性能の比較で採用/, result.detail);
 
   const { run, dir } = s.record();
   assert.equal(run.status, "pr_created", result.detail);
+  assert.deepEqual(
+    run.attempts.map((a) => [a.outcome, a.gate?.stage ?? null, a.perf?.outcome ?? null]),
+    [
+      ["gate_failed", "check", null],
+      ["perf_failed", null, "rejected"],
+      ["passed", null, "adopted"],
+    ],
+    result.detail,
+  );
   const p = run.perf;
   assert.ok(p, result.detail);
   assert.equal(p.outcome, "adopted");
@@ -363,36 +379,19 @@ test("目標に届き、ほかの指標が許す幅の中なら採用して PR �
   assert.deepEqual(scanned?.old.values, [20100, 20100, 20100, 20100]);
   assert.equal(p.target.pValue, 1 / 70);
   assert.equal(p.machine.nodeVersion, process.version);
-  assert.deepEqual(run.attempts[0]?.perf, { dir: "perf-1", outcome: "adopted", reasons: [] });
+  assert.deepEqual(run.attempts[2]?.perf, { dir: "perf-3", outcome: "adopted", reasons: [] });
   // 回ごとの値と、ベースの worktree の setup の記録が残り、ベースの worktree は片付いている
-  const detail = JSON.parse(readFileSync(join(dir, "perf-1", "perf.json"), "utf8"));
+  const detail = JSON.parse(readFileSync(join(dir, "perf-3", "perf.json"), "utf8"));
   assert.equal(detail.runs.length, 10);
-  assert.ok(!git(["worktree", "list"], user).includes("perf-base"));
-});
+  assert.ok(!git(["worktree", "list"], user).includes("perf-base"), result.detail);
 
-test("目標に届かなければ、測った値を返して作業役にやり直させ、届いたら採用する", () => {
-  const s = scenario("retry", "retry", [
-    worker(SAME, "取得の書き方を変える"),
-    evaluator(),
-    worker(BINARY, "取得を二分探索にする", ["性能の比較", "求める 50% 以上の改善に届きません"]),
-    evaluator(),
-  ]);
-  const result = s.run();
-  assert.equal(result.status, 0, result.detail);
-  assert.match(
-    result.stdout,
-    /1 回目：性能の比較で却下（目標の指標 scanned の中央値が 20100 → 20100（\+0%）/,
-  );
-  assert.match(result.stdout, /2 回目：性能の比較で採用/);
-  const { run } = s.record();
-  assert.deepEqual(
-    run.attempts.map((a) => [a.outcome, a.perf?.outcome]),
-    [
-      ["perf_failed", "rejected"],
-      ["passed", "adopted"],
-    ],
-  );
-  assert.ok(s.state().pullRequests?.[0], result.detail);
+  const pr = s.state().pullRequests?.[0];
+  assert.ok(pr, result.detail);
+  assert.match(pr.body, /## 性能/);
+  assert.match(pr.body, /採用：目標の指標 scanned が \+9\d\.\d+%（求める 50% 以上、p = 0\.014）/);
+  assert.match(pr.body, /\| scanned \| 小さいほど良い \| 20100 \|/);
+  assert.match(pr.body, /\| storedObjects \| 小さいほど良い \| 200 \| 200 \| \+0% \|/);
+  assert.match(pr.body, /新旧それぞれ 4 回（暖機の 1 回を除く）/);
 });
 
 test("ほかの指標が許す幅を超えて悪くなれば却下し、理由と測った値を残して人に回す（PR は作らない）", () => {
@@ -415,18 +414,6 @@ test("ほかの指標が許す幅を超えて悪くなれば却下し、理由�
     { metric: "storedObjects", maxRegressionPercent: 5, regressionPercent: 100, ok: false },
   ]);
   assert.equal(run.attempts[0]?.outcome, "perf_failed");
-});
-
-test("振る舞いが変わる変更は、検証ゲートで落ち、性能を測らない", () => {
-  const s = scenario("behavior", "once", [worker(WRONG, "見つからなくても近いメモを返す")]);
-  const result = s.run();
-  assert.equal(result.status, 1, result.detail);
-  assert.doesNotMatch(result.stdout, /新旧の性能を測ります/);
-  const { run } = s.record();
-  assert.equal(run.attempts[0]?.outcome, "gate_failed");
-  assert.equal(run.attempts[0]?.gate?.stage, "check");
-  assert.equal(run.perf ?? null, null);
-  assert.equal(s.state().pullRequests?.length ?? 0, 0);
 });
 
 test("設定に perf がなければ、性能の改善の Issue を取り込まずに人に回す", () => {

@@ -1,5 +1,5 @@
 /**
- * `okloom run` の上限と環境（effort と戦略セレクタ、コミットがないとき、残ったプロセス、Stop hook、setup、
+ * `okloom run` の上限と環境（戦略セレクタ、コミットがないとき、残ったプロセス、Stop hook、落ちる setup とベースの check、
  * 費用と時間の上限（budget.ts））を確かめる。費用と時間は上限を小さくした別のプロジェクト（tight-cost・tight-time）で見る。
  * 共通の準備は testing/run-e2e-fixture.ts にある。
  */
@@ -32,59 +32,17 @@ import {
 const runDirIn = (run: { stdout: string; stderr: string }): string | undefined =>
   /実行記録: (.+)/.exec(`${run.stdout}\n${run.stderr}`)?.[1]?.trim();
 
-// M5 #165 構成と effort
-test("effort：設定で固定した effort を作業役と評価役の --effort に渡し、構成と理由と一緒に run.json に残す", () => {
-  const s = scenario(
-    "effort",
-    [issueOf(60, "value を ok にする", ["okloom", "example:effort"])],
-    [worker("ok"), evaluator(true)],
-    {},
-    "effort",
-  );
-  const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.detail);
-  assert.match(
-    result.stdout,
-    /構成と effort: single・作業役 high（設定）・評価役 low（設定）/,
-    result.detail,
-  );
-  const [workerCall, evaluatorCall] = s.calls();
-  assert.equal(argOf(workerCall, "--agent"), "okloom:worker");
-  assert.equal(argOf(workerCall, "--effort"), "high");
-  assert.equal(argOf(evaluatorCall, "--agent"), "okloom:evaluator");
-  assert.equal(argOf(evaluatorCall, "--effort"), "low");
-
-  const runId = workerCall?.env.OKLOOM_RUN_ID;
-  assert.ok(runId);
-  const read = readRunRecords(runsDirOf(user), [runId]);
-  assert.deepEqual(read.skipped, []);
-  const strategy = read.runs[0]?.run.strategy;
-  assert.ok(strategy);
-  assert.equal(strategy.structure, "single");
-  assert.deepEqual(strategy.worker, { effort: "high", source: "config" });
-  assert.deepEqual(strategy.evaluator, { effort: "low", source: "config" });
-  assert.match(strategy.reason, /作業役は設定（effort\.worker）で high に固定/);
-});
-
 // M5 #167 戦略セレクタ
 test("selector：大きい Issue は作業役と評価役を high にして並列しないと記録し、次の実行は過去の実行記録を数える", () => {
   const criteria = [
     "- src/value.txt が ok になっている",
     ...Array.from({ length: 8 }, (_, i) => `- 条件 ${i + 2}`),
   ].join("\n");
-  const pass = evaluator(true);
-  const evaluateAll: FakeRun = {
-    ...pass,
-    structuredOutput: {
-      criteria: Array.from({ length: 9 }, (_, i) => ({
-        index: i + 1,
-        result: "pass",
-        reason: "満たしている",
-        evidence: ["app/src/value.txt"],
-      })),
-      concerns: [],
-      summary: "完了条件を満たしている",
-    },
+  // 選んだ effort と過去の実行記録の数え方だけを見るので、作業役はコミットせずに終える
+  const idle: FakeRun = {
+    expect: { agent: "okloom:worker" },
+    result: "何も変えませんでした",
+    costUsd: 0.3,
   };
   const s = scenario(
     "selector",
@@ -94,30 +52,31 @@ test("selector：大きい Issue は作業役と評価役を high にして並�
         body: `### ゴール\n\n大きい\n\n### 理由\n\n使う\n\n### 完了条件\n\n${criteria}\n`,
       },
     ],
-    [worker("ok"), evaluateAll, worker("ok"), evaluator(true)],
+    [idle, idle],
     {},
     "selector",
   );
   const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.detail);
+  assert.equal(result.status, 1, result.detail);
   assert.match(
     result.stdout,
     /構成と effort: single・作業役 high（セレクタ）・評価役 high（セレクタ）（.*ほかの Issue と同時に進めない（大きい）。大きい（完了条件 9 個/,
     result.detail,
   );
-  const [workerCall, evaluatorCall] = s.calls();
+  // 評価役の --effort に渡ることは、リスクのラベルで上げる run.e2e で確かめる
+  const [workerCall] = s.calls();
   assert.equal(argOf(workerCall, "--effort"), "high");
-  assert.equal(argOf(evaluatorCall, "--effort"), "high");
   const runId = workerCall?.env.OKLOOM_RUN_ID;
   assert.ok(runId);
   const first = readRunRecords(runsDirOf(user), [runId]).runs[0]?.run.strategy;
   assert.equal(first?.parallelAllowed, false);
   assert.deepEqual(first?.worker, { effort: "high", source: "selector" });
+  assert.deepEqual(first?.evaluator, { effort: "high", source: "selector" });
   assert.equal(first?.signals?.criteria, 9);
   assert.equal(first?.signals?.large, true);
   assert.equal(first?.signals?.history?.runs, 0);
 
-  // 小さい Issue は既定のまま。前の実行（1 回目で合格）を過去の実行記録として数える
+  // 小さい Issue は既定のまま。前の実行（人に回った）を過去の実行記録として数える
   const state = s.state();
   writeFileSync(
     join(workDir, "selector", "gh-state.json"),
@@ -127,8 +86,8 @@ test("selector：大きい Issue は作業役と評価役を high にして並�
     }),
   );
   const second = s.run("--no-merge");
-  assert.equal(second.status, 0, second.detail);
-  const secondCall = s.calls()[2];
+  assert.equal(second.status, 1, second.detail);
+  const secondCall = s.calls()[1];
   assert.equal(secondCall?.args.includes("--effort"), false);
   const secondId = secondCall?.env.OKLOOM_RUN_ID;
   assert.ok(secondId);
@@ -140,70 +99,6 @@ test("selector：大きい Issue は作業役と評価役を high にして並�
   assert.match(strategy?.reason ?? "", /過去の実行記録は 30 日以内の 1 件/);
 });
 
-// M4 #86 作業役が何も変えなかった実行
-test("作業役がコミットを作らなければ、検証ゲートと評価役を起動せずに人に回し、記録とコメントに残す", () => {
-  const s = scenario(
-    "no-changes",
-    [issueOf(50, "もう片付いた Issue")],
-    [
-      {
-        expect: { agent: "okloom:worker" },
-        structuredOutput: {
-          summary: "Issue の変更はもうベースに入っているので、何も変えませんでした",
-          okloomReports: [],
-        },
-        result: "何も変えませんでした",
-        costUsd: 0.3,
-      },
-      // 起動されないはずの評価役。呼ばれたら呼び出しの数で気づく
-      evaluator(true),
-    ],
-  );
-  const result = s.run("--no-merge");
-  assert.equal(result.status, 1, result.detail);
-  assert.match(
-    result.stdout,
-    /作業役がコミットを作らなかったので、検証ゲートと評価役を起動しません/,
-    result.detail,
-  );
-  assert.match(result.stderr, /Issue #50 を人に回しました/, result.detail);
-  // 作業役だけが起動され、評価役は起動されない
-  assert.deepEqual(
-    s.calls().map((call) => argOf(call, "--agent")),
-    ["okloom:worker"],
-  );
-  // 検証ゲートも動いていない（出力先がない）
-  const runDir = /実行記録: (.+)/.exec(result.stderr)?.[1]?.trim();
-  assert.ok(runDir, result.detail);
-  assert.equal(existsSync(join(runDir, "gate-1")), false);
-  assert.equal(existsSync(join(runDir, "evaluator-1")), false);
-
-  // run.json：人に回した結末と、試行の結末 no_changes
-  const run = readRunRecords(runsDirOf(user)).runs.find((r) => r.run.issue.number === 50)?.run;
-  assert.ok(run);
-  assert.equal(run.status, "needs_human");
-  assert.match(run.reason ?? "", /コミットを 1 件も作らずに終えました/);
-  assert.deepEqual(run.commits, []);
-  assert.equal(run.pullRequest, null);
-  assert.equal(run.attempts.length, 1);
-  const attempt = run.attempts[0];
-  assert.equal(attempt?.outcome, "no_changes");
-  assert.equal(attempt?.gate, null);
-  assert.equal(attempt?.evaluator, null);
-  assert.equal(attempt?.headCommit, baseCommit);
-  assert.match(attempt?.feedback ?? "", /もうベースに入っているので/);
-
-  // Issue：人に回す印とコメント。PR は作らず、ブランチも push しない
-  assert.deepEqual(s.issue(50)?.labels, ["okloom", "example:app", "okloom:needs-human"]);
-  const comment = s.issue(50)?.comments?.[0] ?? "";
-  assert.match(comment, /コミットを 1 件も作らずに終えました/);
-  assert.match(comment, /中断（作業役がコミットを作らなかった）/);
-  assert.match(comment, /もうベースに入っているので/);
-  assert.match(comment, /すでに片付いているなら、閉じてください/);
-  assert.equal(s.state().pullRequests, undefined);
-  assert.doesNotMatch(remoteBranches(), /okloom\/issue-50-/);
-});
-
 // M5 #185 作業役と評価役が残したプロセス（親が先に終わった孤児を含む）を、claude が終わったら止める
 /** このファイルのテストが残したかもしれないプロセス。テストが落ちても必ず止める */
 const leftPidFiles: string[] = [];
@@ -212,7 +107,7 @@ after(() => {
   for (const file of leftPidFiles) stopLeftProcess(file);
 });
 
-test("作業役と評価役が worktree に残したプロセスを、claude が終わったら止めて実行記録に残す（M5 #185）", () => {
+test("作業役と評価役が worktree に残したプロセスを、claude が終わったら止めて実行記録に残す（M5 #185）。Stop hook が打ち切られて終わったことも、確かめられないまま通ったと分かるように残す（#410）", () => {
   const dir = join(workDir, "leftover-pids");
   mkdirSync(dir, { recursive: true });
   const pidFile = (name: string): string => {
@@ -236,6 +131,8 @@ test("作業役と評価役が worktree に残したプロセスを、claude が
         {
           ...worker("ok"),
           leaveProcesses: [{ pidFile: workerDirect }, { pidFile: workerOrphan, orphan: true }],
+          // Claude Code が Stop hook を打ち切った
+          trace: [{ hook: "Stop", output: {}, outcome: "cancelled" }],
         },
         { ...evaluator(true), leaveProcesses: [{ pidFile: evaluatorOrphan, orphan: true }] },
       ],
@@ -279,13 +176,29 @@ test("作業役と評価役が worktree に残したプロセスを、claude が
       evaluation.leftoverProcesses.processes.map((p: { pid: number }) => p.pid),
       [pids[2]],
     );
+
+    // Stop hook が打ち切られたこと（#410）：黙って通ったと分かるように残し、検証ゲートが確かめる
+    assert.match(result.stdout, /Stop hook は check を確かめられないまま通しました/, result.detail);
+    const attempt = readRunRecords(runsDirOf(user)).runs.find((r) => r.run.issue.number === 85)?.run
+      .attempts[0];
+    assert.equal(attempt?.stopHook?.outcome, "cancelled", result.detail);
+    assert.equal(attempt?.gate?.ok, true, result.detail);
+    assert.equal(
+      attempt?.inspections.find((i) => i.id === "stop_hook_completed")?.status,
+      "fail",
+      result.detail,
+    );
+    assert.match(
+      readFileSync(join(runDir, "worker-1.trace.jsonl"), "utf8"),
+      /"decision":"cancelled"/,
+    );
   } finally {
     outside.kill("SIGKILL");
   }
 });
 
-// M4 #135 何も変えなかった作業役を、依存のない worktree の check で Stop hook が止めない
-test("作業役が何も変えなければ、check が落ちる（依存がない）worktree でも Stop hook は止めない", () => {
+// M4 #86 作業役が何も変えなかった実行。M4 #135 依存のない worktree の check で、Stop hook がその作業役を止めない
+test("作業役がコミットを作らなければ、検証ゲートと評価役を起動せずに人に回し、記録とコメントに残す（M4 #86）。check が落ちる（依存がない）worktree でも Stop hook は止めない（M4 #135）", () => {
   const s = scenario(
     "no-changes-no-deps",
     [
@@ -310,10 +223,15 @@ test("作業役が何も変えなければ、check が落ちる（依存がな�
         expect: { agent: "okloom:worker" },
         // 本物の claude と同じく、--plugin-dir のプラグインの Stop hook を動かす
         stopHook: true,
-        structuredOutput: { summary: "調べただけで、何も変えませんでした", okloomReports: [] },
+        structuredOutput: {
+          summary: "Issue の変更はもうベースに入っているので、何も変えませんでした",
+          okloomReports: [],
+        },
         result: "何も変えませんでした",
         costUsd: 0.3,
       },
+      // 起動されないはずの評価役。呼ばれたら呼び出しの数で気づく
+      evaluator(true),
     ],
     {},
     "no-deps",
@@ -321,9 +239,22 @@ test("作業役が何も変えなければ、check が落ちる（依存がな�
   );
   const result = s.run("--no-merge");
   assert.equal(result.status, 1, result.detail);
+  assert.match(
+    result.stdout,
+    /作業役がコミットを作らなかったので、検証ゲートと評価役を起動しません/,
+    result.detail,
+  );
   assert.match(result.stderr, /Issue #51 を人に回しました/, result.detail);
-  const runDir = /実行記録: (.+)/.exec(result.stderr)?.[1]?.trim();
-  assert.ok(runDir, result.detail);
+  // 作業役だけが起動され、評価役は起動されない
+  assert.deepEqual(
+    s.calls().map((call) => argOf(call, "--agent")),
+    ["okloom:worker"],
+    result.detail,
+  );
+  // 検証ゲートも動いていない（出力先がない）
+  const runDir = runDirOf(result.stderr);
+  assert.equal(existsSync(join(runDir, "gate-1")), false, "検証ゲートの出力がある");
+  assert.equal(existsSync(join(runDir, "evaluator-1")), false, "評価役の出力がある");
 
   // Stop hook は動いたが、check を動かさずに通した
   const stopRecords = readFileSync(join(runDir, "hooks", "stop-hook.jsonl"), "utf8")
@@ -344,68 +275,40 @@ test("作業役が何も変えなければ、check が落ちる（依存がな�
     [],
   );
   const run = readRunRecords(runsDirOf(user)).runs.find((r) => r.run.issue.number === 51)?.run;
-  assert.equal(run?.attempts[0]?.outcome, "no_changes");
-  assert.equal(run?.baseCheck?.status, "skipped");
-  assert.equal(run?.baseCheck?.skippedBy, "maintainer");
-});
+  assert.ok(run, result.detail);
+  assert.equal(run.baseCheck?.status, "skipped");
+  assert.equal(run.baseCheck?.skippedBy, "maintainer");
 
-// M4 #152 作業役の起動の前に setup を動かし、作業役と Stop hook の check が依存の入った worktree で動く
-test("setup：作業役を起動する前に worktree で setup を動かし、Stop hook の check が依存の入った状態で通る", () => {
-  const s = scenario(
-    "with-setup",
-    [issueOf(52, "依存が要る Issue", ["okloom", "example:with-setup"])],
-    [
-      {
-        ...worker("ok", ["`node setup.mjs`", "`npx` などを前に付けないでください"]),
-        // 本物の claude と同じく、--plugin-dir のプラグインの Stop hook を動かす
-        stopHook: true,
-      },
-      evaluator(true),
-    ],
-    {},
-    "with-setup",
-    { OKLOOM_PLUGIN_DIR: fileURLToPath(new URL("../../../plugin", import.meta.url)) },
-  );
-  const result = s.run("--no-merge");
-  assert.equal(result.status, 0, `${`${result.stdout}\n${result.stderr}`}\n${result.detail}`);
-  assert.match(
-    result.stdout,
-    /作業役の起動の前に setup を動かします: node setup\.mjs\n[\s\S]*1 回目：作業役を起動します/,
-    result.detail,
-  );
-  const run = readRunRecords(runsDirOf(user)).runs.find((r) => r.run.issue.number === 52)?.run;
-  assert.ok(run);
-  assert.equal(run.status, "pr_created");
-  const runDir = join(runsDirOf(user), run.runId);
-  assert.match(readFileSync(join(runDir, "setup", "setup-1.log"), "utf8"), /setup: installed/);
-  // Stop hook は check（deps-check を含む）を動かし、依存があるので通した
-  const stopRecords = readFileSync(join(runDir, "hooks", "stop-hook.jsonl"), "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line) as { decision: string; problems: string[] });
-  assert.deepEqual(
-    stopRecords.map((r) => [r.decision, r.problems]),
-    [["pass", []]],
-  );
+  // run.json：人に回した結末と、試行の結末 no_changes
+  assert.equal(run.status, "needs_human");
+  assert.match(run.reason ?? "", /コミットを 1 件も作らずに終えました/);
+  assert.deepEqual(run.commits, []);
+  assert.equal(run.pullRequest, null);
   assert.equal(run.attempts.length, 1);
-  assert.equal(run.attempts[0]?.outcome, "passed");
-  assert.equal(run.environmentFailure, null);
-  // ベースのコミットの check は、setup の後に通ってから作業役を起動した（#321）
-  assert.equal(run.baseCheck?.status, "passed");
-  assert.deepEqual(
-    run.baseCheck?.commands.map((c) => [c.command, c.exitCode]),
-    [
-      ["node deps-check.mjs", 0],
-      ["node check.mjs", 0],
-    ],
-  );
-  assert.match(
-    result.stdout,
-    /作業役の起動の前に setup を動かします: node setup\.mjs\n[\s\S]*ベースのコミットで check を動かします: node deps-check\.mjs[\s\S]*1 回目：作業役を起動します/,
-    result.detail,
-  );
+  const attempt = run.attempts[0];
+  assert.equal(attempt?.outcome, "no_changes");
+  assert.equal(attempt?.gate, null);
+  assert.equal(attempt?.evaluator, null);
+  assert.equal(attempt?.headCommit, baseCommit);
+  assert.match(attempt?.feedback ?? "", /もうベースに入っているので/);
+
+  // Issue：人に回す印とコメント。PR は作らず、ブランチも push しない
+  assert.deepEqual(s.issue(51)?.labels, [
+    "okloom",
+    "example:no-deps",
+    "okloom:base-failing-ok",
+    "okloom:needs-human",
+  ]);
+  const comment = s.issue(51)?.comments?.[0] ?? "";
+  assert.match(comment, /コミットを 1 件も作らずに終えました/);
+  assert.match(comment, /中断（作業役がコミットを作らなかった）/);
+  assert.match(comment, /もうベースに入っているので/);
+  assert.match(comment, /すでに片付いているなら、閉じてください/);
+  assert.equal(s.state().pullRequests, undefined);
+  assert.doesNotMatch(remoteBranches(), /okloom\/issue-51-/);
 });
 
+// M4 #152 作業役の起動の前の setup が落ちる場面。通る場面は run-env.e2e で確かめる
 test("setup が落ちたら、作業役を起動せず試行も使わずに Issue を戻し、続けば隔離する", () => {
   const s = scenario(
     "setup-fails",
@@ -471,58 +374,7 @@ test("setup が落ちたら、作業役を起動せず試行も使わずに Issu
 });
 
 // #321 作業役の起動の前に、ベースのコミットで check を動かし、落ちたら作業役を起動せずに人に回す
-test("ベースで check が落ちたら、作業役を起動せずに needs_human で人に回し、落ちたコマンドとログを残す", () => {
-  const s = scenario(
-    "base-broken",
-    [issueOf(54, "ベースで check が落ちる", ["okloom", "example:base-broken"])],
-    // 起動されないはずの作業役。呼ばれたら呼び出しの数で気づく
-    [worker("ok"), evaluator(true)],
-    {},
-    "base-broken",
-  );
-  const result = s.run("--no-merge");
-  assert.equal(result.status, 1, result.detail);
-  assert.match(
-    result.stdout,
-    /作業役の起動の前に、ベースのコミットで check を動かします: node check\.mjs/,
-    result.detail,
-  );
-  assert.match(
-    result.stderr,
-    /ベースのコミットで check の node check\.mjs が終了コード 1 で終わりました（ログ: base-check\/check-1\.log）/,
-    result.detail,
-  );
-  assert.doesNotMatch(result.stdout, /作業役を起動します/, result.detail);
-  assert.equal(s.calls().length, 0);
-  assert.deepEqual(s.issue(54)?.labels, ["okloom", "example:base-broken", "okloom:needs-human"]);
-  const comment = s.issue(54)?.comments?.[0] ?? "";
-  assert.match(
-    comment,
-    /ベースのコミットで check が通らなかったので、作業役を起動せずに人に回しました/,
-  );
-  assert.match(comment, /\| `node check\.mjs` \| 1 \| `base-check\/check-1\.log` \|/);
-  assert.match(comment, /okloom:base-failing-ok/);
-
-  const run = readRunRecords(runsDirOf(user)).runs.find((r) => r.run.issue.number === 54)?.run;
-  assert.ok(run, describeRecords(runsDirOf(user)));
-  assert.equal(run.status, "needs_human");
-  assert.equal(run.environmentFailure, null);
-  assert.equal(run.quarantined, false);
-  assert.deepEqual(run.attempts, []);
-  assert.equal(run.baseCheck?.status, "failed");
-  assert.equal(run.baseCheck?.skippedBy, null);
-  assert.deepEqual(
-    run.baseCheck?.commands.map((c) => [c.command, c.exitCode, c.log]),
-    [["node check.mjs", 1, "base-check/check-1.log"]],
-  );
-  const runDir = join(runsDirOf(user), run.runId);
-  assert.match(
-    readFileSync(join(runDir, "base-check", "check-1.log"), "utf8"),
-    /check: value is broken/,
-  );
-});
-
-test("ベースで check が落ちていても、書き込み権限のある人が okloom:base-failing-ok を付けたら作業役を起動する", () => {
+test("ベースで check が落ちたら、作業役を起動せずに needs_human で人に回し、落ちたコマンドとログを残す。書き込み権限のある人が okloom:base-failing-ok を付けたら起動する（#321）", () => {
   const label = "okloom:base-failing-ok";
   const s = scenario(
     "base-broken-ok",
@@ -568,11 +420,53 @@ test("ベースで check が落ちていても、書き込み権限のある人�
     pr.body,
     /maintainer が `okloom:base-failing-ok` で、ベースで check が落ちていてよいと明示したので/,
   );
+
+  // #56：作業役を起動せずに人に回し、落ちたコマンドとログを出力・コメント・実行記録に残す
+  assert.deepEqual(
+    s.calls().map((c) => [argOf(c, "--agent"), c.prompt.includes("Issue #56")]),
+    [
+      ["okloom:worker", false],
+      ["okloom:evaluator", false],
+    ],
+    result.detail,
+  );
+  assert.match(
+    result.stdout,
+    /作業役の起動の前に、ベースのコミットで check を動かします: node check\.mjs/,
+    result.detail,
+  );
+  assert.match(
+    result.stderr,
+    /ベースのコミットで check の node check\.mjs が終了コード 1 で終わりました（ログ: base-check\/check-1\.log）/,
+    result.detail,
+  );
+  assert.deepEqual(s.issue(56)?.labels, [
+    "okloom",
+    "example:base-broken",
+    label,
+    "okloom:needs-human",
+  ]);
+  const comment = s.issue(56)?.comments?.[0] ?? "";
+  assert.match(
+    comment,
+    /ベースのコミットで check が通らなかったので、作業役を起動せずに人に回しました/,
+  );
+  assert.match(comment, /\| `node check\.mjs` \| 1 \| `base-check\/check-1\.log` \|/);
+  assert.match(comment, /okloom:base-failing-ok/);
   assert.equal(ignored.status, "needs_human");
-  assert.equal(ignored.baseCheck?.status, "failed");
+  assert.equal(ignored.environmentFailure, null);
+  assert.equal(ignored.quarantined, false);
   assert.deepEqual(ignored.attempts, []);
-  // 作業役を起動したのは #55 だけ
-  assert.equal(s.calls().filter((c) => argOf(c, "--agent") === "okloom:worker").length, 1);
+  assert.equal(ignored.baseCheck?.status, "failed");
+  assert.equal(ignored.baseCheck?.skippedBy, null);
+  assert.deepEqual(
+    ignored.baseCheck?.commands.map((c) => [c.command, c.exitCode, c.log]),
+    [["node check.mjs", 1, "base-check/check-1.log"]],
+  );
+  assert.match(
+    readFileSync(join(runsDirOf(user), ignored.runId, "base-check", "check-1.log"), "utf8"),
+    /check: value is broken/,
+  );
 });
 
 // M2 #55 費用と時間の上限

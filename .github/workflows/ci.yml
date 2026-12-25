@@ -61,11 +61,11 @@ jobs:
           node scripts/ci-jobs.ts "$EVENT" < "$RUNNER_TEMP/changed-files.txt"
 
   check:
-    name: check (${{ matrix.os }}, Node ${{ matrix.node }})
+    name: check (${{ matrix.os }}, Node ${{ matrix.node }}${{ matrix.shard && format(', {0}', matrix.shard) || '' }})
     runs-on: ${{ matrix.os }}
     # 止まったかは、テストの進みで見分けて落とす（テスト 1 件の上限 180 秒・同期の起動の上限 120 秒・
     # 結果を出さずに終わったファイルの記録）。ジョブの上限は、それでも抜けられないときの安全の上限としてだけ使い、
-    # 通るのにかかる時間（Windows は 40 分ほど）で合否が決まらないよう大きくとる（docs/decisions.md「M7 #242」「#317」「#439」）
+    # 通るのにかかる時間（Windows は、2 つに分けても 1 つで 30 分近くになることがある）で合否が決まらないよう大きくとる（docs/decisions.md「M7 #242」「#317」「#439」）
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -74,9 +74,14 @@ jobs:
         # 最低版の各系列と、開発で使う v26 系の最新（docs/decisions.md「Node.js のバージョン」）
         node: ["22.24.0", "24.24.0", "26.x"]
         include:
-          # Windows は開発で使う版だけで回す（理由は docs/decisions.md「M0 #6 CI」）
+          # Windows は開発で使う版だけで回す（理由は docs/decisions.md「M0 #6 CI」）。
+          # テストの時間が長いので、テストのファイルを 2 つのジョブに分けて同時に動かす（docs/decisions.md「#457」）
           - os: windows-latest
             node: "26.x"
+            shard: "1/2"
+          - os: windows-latest
+            node: "26.x"
+            shard: "2/2"
           # macOS も開発で使う版だけで回す（理由は docs/decisions.md「2026-12-12 CI に macOS」）
           - os: macos-latest
             node: "26.x"
@@ -105,7 +110,10 @@ jobs:
       - name: install the sandbox runtime (Linux, macOS)
         if: runner.os != 'Windows'
         run: npm install --no-save --no-audit --no-fund @anthropic-ai/sandbox-runtime@0.0.83
+      # shard のあるジョブは、テストのファイルをその分だけ動かす（scripts/with-shard.ts）。空ならすべて動かす
       - run: npm run check
+        env:
+          TEST_SHARD: ${{ matrix.shard }}
 
   # サンプルアプリは独立したプロジェクトなので、ルートとは別のジョブにする。
   # 組み合わせは Ubuntu と開発で使う版の 1 つずつ（理由は docs/decisions.md「M0 #6 CI」）
