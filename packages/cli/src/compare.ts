@@ -69,6 +69,7 @@ import {
 } from "./reason-check.ts";
 import { parseRunRecord, runsDirOf } from "./records.ts";
 import { newRunId } from "./run.ts";
+import { writeInside, writeJsonInside } from "./safe-write.ts";
 import { countStrategies, type StrategyCount, type StrategyRecord } from "./strategy.ts";
 import { runGit } from "./worktree-guard.ts";
 
@@ -1084,7 +1085,7 @@ function startCompare(
     order: orderOf(options.repeat),
     startedAt: new Date().toISOString(),
   };
-  writeFileSync(join(compareDir, COMPARE_PLAN_FILE), `${JSON.stringify(plan, null, 2)}\n`);
+  writeJsonInside(compareDir, COMPARE_PLAN_FILE, plan);
   progress.stdout(
     `比較 ${compareId} を始めます。止まったら okloom compare --resume ${compareId} で続けられます\n`,
   );
@@ -1179,7 +1180,7 @@ function fetchPackSide(
       `${SIDE_LABELS[side]}のパック（${ref}）の名前が ${fetched.pack.name} で、--pack の ${name} と違います`,
     );
   }
-  writePack(packSideDirOf(compareDir, side), fetched.files, {
+  writePack(compareDir, packSideDirOf(compareDir, side), fetched.files, {
     version: 1,
     url: withoutCredentials(repo),
     ref,
@@ -1253,8 +1254,8 @@ function writeOutputs(
   write: boolean,
 ): void {
   if (write) {
-    writeFileSync(join(compareDir, COMPARE_RESULT_FILE), json);
-    writeFileSync(join(compareDir, COMPARE_TABLE_FILE), table);
+    writeInside(compareDir, COMPARE_RESULT_FILE, json);
+    writeInside(compareDir, COMPARE_TABLE_FILE, table);
   }
   if (options.out !== undefined) {
     const out = resolve(cwd, options.out);

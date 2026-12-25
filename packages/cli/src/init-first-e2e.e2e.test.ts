@@ -23,7 +23,7 @@ import {
 } from "./testing/first-e2e-fixture.ts";
 import { git, scaffoldFixture } from "./testing/scaffold-e2e-fixture.ts";
 
-const fixture = scaffoldFixture("okloom-first-e2e-");
+const fixture = scaffoldFixture("okloom-first-e2e-", undefined, true);
 const check = { command: "node --check app.mjs", stage: "check" };
 
 test("すでに E2E があるプロジェクトは断り、動かし方を案内する", () => {

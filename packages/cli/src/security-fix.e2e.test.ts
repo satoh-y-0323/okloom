@@ -389,7 +389,7 @@ test("okloom security --fix：作業役に非公開フォークの中で直さ�
   assert.ok(readdirSync(runDir).includes("evaluator-1"));
   assert.equal(existsSync(join(commonDir, "okloom", "runs")), false);
   // 作業役の .env の読み取りは hook が止め、同じ置き場所に記録した
-  const hook = readFileSync(join(runDir, "pre-tool-use-hook.jsonl"), "utf8")
+  const hook = readFileSync(join(runDir, "hooks", "pre-tool-use-hook.jsonl"), "utf8")
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line) as { role: string; decision: string });
@@ -398,7 +398,8 @@ test("okloom security --fix：作業役に非公開フォークの中で直さ�
     [["worker", "deny"]],
   );
   assert.ok(
-    existsSync(join(runDir, "stop-hook.jsonl")) || existsSync(join(runDir, "stop-hook.json")),
+    existsSync(join(runDir, "hooks", "stop-hook.jsonl")) ||
+      existsSync(join(runDir, "hooks", "stop-hook.json")),
   );
 
   // 終わったら worktree と手元のブランチを片付ける。手元の作業ツリーも変えない

@@ -12,7 +12,9 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -167,7 +169,13 @@ test("okloom init --baseline：計画を示し、--run で記録し、okloom bas
   assert.equal(existsSync(join(repo, "cli", ".okloom")), false);
 
   // 記録する
+  // 利用者がプロジェクトのディレクトリを別の場所へのリンクにしていても、その先に書く（#439）
+  const elsewhere = join(workDir, "cli-elsewhere");
+  renameSync(join(repo, "cli"), elsewhere);
+  symlinkSync(elsewhere, join(repo, "cli"), "junction");
   const run = okloom(["init", "--root", repo, "--baseline", "--run", "--runs", "2"], workDir);
+  rmSync(join(repo, "cli"), { recursive: true });
+  renameSync(elsewhere, join(repo, "cli"));
   assert.equal(run.code, 0, run.detail);
   assert.match(run.stdout, /worktree は消しました/, run.detail);
   const cli = readBaseline(repo, "cli");

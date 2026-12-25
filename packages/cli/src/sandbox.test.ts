@@ -1121,7 +1121,7 @@ async function filesystemOf(options: {
     filesystem,
     common,
     worktree,
-    runDir,
+    hookRecords: join(runDir, "hooks"),
     claudeTmpdir,
     claudeTmpdirMade,
     claudeTmpdirLeft,
@@ -1378,7 +1378,7 @@ test("claude が hook の前に作るディレクトリを先に作る。書き�
 });
 
 test("git の共通ディレクトリで書ける場所は、コミットに要る所と、自分の worktree の分だけ", async () => {
-  const { filesystem, common, worktree, runDir } = await filesystemOf({
+  const { filesystem, common, worktree, hookRecords } = await filesystemOf({
     name: "git-writable",
     stage: "worker",
   });
@@ -1388,7 +1388,8 @@ test("git の共通ディレクトリで書ける場所は、コミットに要�
     [
       join(common, "logs", "refs", "heads", "okloom"),
       join(common, "objects"),
-      runDir,
+      // 実行記録のうち、hook の記録だけ（#439）
+      hookRecords,
       join(common, "refs", "heads", "okloom"),
       join(common, "worktrees", "wt"),
     ].sort(),
@@ -1405,7 +1406,10 @@ test("git の共通ディレクトリで書ける場所は、コミットに要�
   }
   // 検証ゲートのコマンドには、実行記録の場所を許さない
   const check = await filesystemOf({ name: "git-writable-check", stage: "check" });
-  assert.equal(check.filesystem.allowWrite.includes(check.runDir), false);
+  assert.deepEqual(
+    check.filesystem.allowWrite.filter((path) => path.startsWith(join(check.common, "okloom"))),
+    [],
+  );
 });
 
 test("observe は書き込みを制限せず、記録だけを残す", async () => {

@@ -28,7 +28,7 @@
  * 完了条件の判定の手順にも書く（decisions.md「M4 #136」）。
  */
 
-import { existsSync, lstatSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DEFAULT_EVALUATOR_TIMEOUT_MS } from "./budget.ts";
 import { type ClaudeFailureKind, runClaude } from "./claude.ts";
@@ -53,6 +53,7 @@ import {
   REPORT_INSTRUCTIONS,
   REPORTS_SCHEMA,
 } from "./problem-report.ts";
+import { writeJsonRecord } from "./safe-write.ts";
 import type { CommandWrapper } from "./sandbox.ts";
 import type { LinkTest } from "./test-links.ts";
 import type { Trace } from "./trace.ts";
@@ -1327,7 +1328,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     projectDir: options.projectDir,
     outDir,
   };
-  writeFileSync(join(outDir, EVALUATION_RESULT_FILE), `${JSON.stringify(result, null, 2)}\n`);
+  writeJsonRecord(outDir, EVALUATION_RESULT_FILE, result);
   return result;
 }
 

@@ -39,6 +39,7 @@ import { inspectRepository } from "./readiness.ts";
 import { evalsDirOf, readRunRecords, runsDirOf } from "./records.ts";
 import { originRemote } from "./repo-remote.ts";
 import { decodeRows, encodeRows, mergeRows, type RunRow, rowOf } from "./run-rows.ts";
+import { realRoot, writeJsonInside } from "./safe-write.ts";
 import { formatStopSignal, type StopSignal } from "./stop.ts";
 import {
   GIT_TIMEOUT_MS,
@@ -369,7 +370,8 @@ export async function sendRows(input: SendInput): Promise<SendResult> {
         confirmedPrivate: input.approve.confirmPrivate,
         approvedAt: new Date().toISOString(),
       };
-      writeFileSync(approvalFile, `${JSON.stringify(record, null, 2)}\n`);
+      // okloom を利用者が別の場所へのリンクにしていれば、それに従う
+      writeJsonInside(realRoot(join(runsDir, "..")), join("dashboard", APPROVAL_FILE), record);
     }
 
     const skipped: string[] = [];

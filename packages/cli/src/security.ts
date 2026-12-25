@@ -17,7 +17,6 @@
  *   手元に写し、`--verify-evidence` は写しが変わっていないかを確かめる（evidence.ts。M6 #219）
  */
 
-import { writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { runClaude } from "./claude.ts";
@@ -30,6 +29,7 @@ import { withoutCredentials } from "./investigation.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { inspectRepository } from "./readiness.ts";
 import { newRunId } from "./run.ts";
+import { writeInside, writeJsonInside } from "./safe-write.ts";
 import { securityFixCommand } from "./security-fix.ts";
 import { securityForgeRefusal } from "./security-forge.ts";
 import { runGit } from "./worktree-guard.ts";
@@ -551,7 +551,7 @@ export async function securityCommand(options: SecurityOptions, output: Output):
   const runId = newRunId();
   const outDir = join(baseDir, runId);
   mkdirPrivate(outDir);
-  writeFileSync(join(outDir, ADVISORY_FILE), `${JSON.stringify(advisory, null, 2)}\n`);
+  writeJsonInside(outDir, ADVISORY_FILE, advisory);
   const projectAbs = resolve(info.top, info.rootInRepo);
   const run = await runClaude({
     cwd: projectAbs,
@@ -582,9 +582,10 @@ export async function securityCommand(options: SecurityOptions, output: Output):
     say(`claude の応答の形が違います: ${plan.reason}`);
     return 1;
   }
-  writeFileSync(join(outDir, PLAN_JSON_FILE), `${JSON.stringify(plan.value, null, 2)}\n`);
-  writeFileSync(
-    join(outDir, PLAN_MD_FILE),
+  writeJsonInside(outDir, PLAN_JSON_FILE, plan.value);
+  writeInside(
+    outDir,
+    PLAN_MD_FILE,
     renderPlan({
       advisory,
       plan: plan.value,

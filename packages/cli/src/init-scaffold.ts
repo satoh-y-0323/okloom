@@ -18,7 +18,7 @@
  * 実行記録は git の共通ディレクトリの下の `okloom/scaffold/<実行 ID>/` に置き、`okloom metrics` などには数えない。
  */
 
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -56,6 +56,7 @@ import {
   RunLog,
   repoStateDir,
 } from "./run.ts";
+import { writeInside } from "./safe-write.ts";
 import {
   COMMON_EVAL_PREFIX,
   commonEvalTemplates,
@@ -680,7 +681,7 @@ async function build(input: {
       : [`${READINESS_FILE} を作れませんでした（終了コード ${commandsExit}）: ${readiness.reason}`];
     const added = [READINESS_FILE];
     if (rendered.text !== null) {
-      writeFileSync(join(workDir, CONFIG_FILE), rendered.text);
+      writeInside(workDir, CONFIG_FILE, rendered.text);
       added.push(CONFIG_FILE);
     }
     const present = added.filter((file) => existsSync(join(workDir, file)));
@@ -707,7 +708,7 @@ async function build(input: {
     try {
       if (knowledge !== null) {
         audit = await runAudit(
-          shellExecutor(scratch),
+          shellExecutor(join(scratch, "logs")),
           knowledge.scaffold.audit.command,
           workDir,
           timeoutSeconds * 1000,
@@ -835,7 +836,7 @@ export async function scaffoldVerifyCommand(
       stage,
       stack: stack.value,
       repoTop,
-      execute: shellExecutor(scratch),
+      execute: shellExecutor(join(scratch, "logs")),
       timeoutMs: DEFAULT_TIMEOUT_SECONDS * 1000,
       say: output.stdout,
     });

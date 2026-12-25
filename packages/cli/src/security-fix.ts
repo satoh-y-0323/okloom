@@ -20,7 +20,7 @@
  * - 終わったら worktree と手元のブランチを片付ける。人に回したとき・失敗したときは、調べられるように残す
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { Budget } from "./budget.ts";
 import type { Output } from "./cli.ts";
@@ -44,6 +44,7 @@ import {
   RunLog,
   repoStateDir,
 } from "./run.ts";
+import { writeInside } from "./safe-write.ts";
 import {
   ACCEPTED_STATES,
   type Advisory,
@@ -391,7 +392,7 @@ export async function securityFixCommand(
   const runId = newRunId();
   const runDir = join(baseDir, runId);
   mkdirPrivate(runDir);
-  writeFileSync(join(runDir, FIX_TASK_FILE), taskBody);
+  writeInside(runDir, FIX_TASK_FILE, taskBody);
   const branch = fixBranchName(runId);
   const fragments = leakFragments(advisory, taskBody.split(/\r?\n/));
   const remotes = git(["remote"], info.top)
@@ -546,7 +547,7 @@ export async function securityFixCommand(
       }),
       { cwd: info.top, env },
     );
-    writeFileSync(join(runDir, "pr-body.md"), body);
+    writeInside(runDir, "pr-body.md", body);
     const url = forkGitHub.createPullRequest({
       base: fork.defaultBranch,
       head: branch,

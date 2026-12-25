@@ -42,7 +42,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { leftProcessCode } from "./left-process.ts";
 
 /**
@@ -417,15 +417,33 @@ function expandTrace(trace: readonly FakeTraceEvent[], args: readonly string[]):
   );
 }
 
+function loadedPlugin(path: string): { readonly name: string; readonly path: string } {
+  const file = join(path, ".claude-plugin", "plugin.json");
+  const value = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  return { name: String(value.name ?? basename(path)), path };
+}
+
+/** 最初の行。本物の claude（2.1.345 で確かめた）と同じく、読み込んだプラグインの名前と場所を、hook より先に返す */
+function initLine(sessionId: string, args: readonly string[]): string {
+  return JSON.stringify({
+    type: "system",
+    subtype: "init",
+    cwd: process.cwd(),
+    session_id: sessionId,
+    tools: [],
+    plugins: args.flatMap((arg, i) =>
+      arg === "--plugin-dir" ? [loadedPlugin(resolve(args[i + 1] ?? ""))] : [],
+    ),
+  });
+}
+
 function traceLines(
   run: FakeRun,
   sessionId: string,
   hookResponses: readonly FakeHookResponse[],
   args: readonly string[],
 ): string[] {
-  const lines: unknown[] = [
-    { type: "system", subtype: "init", cwd: process.cwd(), session_id: sessionId, tools: [] },
-  ];
+  const lines: unknown[] = [];
   for (const [index, event] of [
     ...expandTrace(run.trace ?? [], args),
     ...hookResponses,
@@ -494,6 +512,7 @@ function respond(run: FakeRun, stream: boolean, args: readonly string[]): void {
     process.stdout.write(run.rawStdout);
   } else {
     const sessionId = run.sessionId ?? randomUUID();
+    if (stream) process.stdout.write(`${initLine(sessionId, args)}\n`);
     const hookResponses = run.stopHook === true ? runStopHooks(args, sessionId) : [];
     const common = {
       type: "result",

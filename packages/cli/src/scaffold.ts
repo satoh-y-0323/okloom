@@ -16,16 +16,8 @@
  * - lock ファイルから直接の依存と版を読み、PR の本文に出典（レジストリの URL）と取得日を付けて載せる
  */
 
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { detectTarget } from "./baseline.ts";
 import { type Candidate, discoverCommands, type ProjectCommands } from "./command-discovery.ts";
@@ -40,6 +32,7 @@ import {
   trackedFiles,
   verdictLabel,
 } from "./readiness.ts";
+import { copyInside, writeInside } from "./safe-write.ts";
 import { SCAFFOLD_COMMANDS_FILE } from "./scaffold-commands.ts";
 import {
   conflictsOf,
@@ -594,9 +587,7 @@ export async function verifyScaffold(options: {
   }
   const copied: string[] = [];
   for (const file of files) {
-    const to = join(projectAbs, SCAFFOLD_EVIDENCE_DIR, file);
-    mkdirSync(dirname(to), { recursive: true });
-    copyFileSync(join(projectAbs, file), to);
+    copyInside(projectAbs, join(projectAbs, SCAFFOLD_EVIDENCE_DIR, file), join(projectAbs, file));
     copied.push(`${SCAFFOLD_EVIDENCE_DIR}${file}`);
   }
   if (copied.length > 0) say(`証拠: ${copied.join("、")}\n`);
@@ -654,12 +645,10 @@ export function installCommonEvals(
     for (const file of filesUnder(template.dir, ".")) {
       const relativePath = file.replace(/^\.\//, "");
       if (relativePath === EVAL_CASE_FILE) continue;
-      const to = join(projectAbs, caseDir, relativePath);
-      mkdirSync(dirname(to), { recursive: true });
-      copyFileSync(join(template.dir, relativePath), to);
+      copyInside(projectAbs, `${caseDir}/${relativePath}`, join(template.dir, relativePath));
       written.push(`${caseDir}/${relativePath}`);
     }
-    writeFileSync(join(projectAbs, caseDir, EVAL_CASE_FILE), text);
+    writeInside(projectAbs, `${caseDir}/${EVAL_CASE_FILE}`, text);
     written.push(`${caseDir}/${EVAL_CASE_FILE}`);
   }
   return written.sort();

@@ -14,9 +14,26 @@
  * `.okloom/` の下は検証ゲートが常に保護する（config.ts の ALWAYS_PROTECTED_PATHS）ので、作業役は事例を書き換えられない。
  */
 import { createHash } from "node:crypto";
-import { type Dirent, existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { normalizeRelativePath } from "./config.ts";
+import {
+  type Dirent,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
+import {
+  CONFIG_FILE,
+  ConfigError,
+  DEFAULT_SECRET_ALLOW,
+  DEFAULT_SECRET_PATHS,
+  matchSecretPath,
+  normalizeRelativePath,
+  readResolvedConfigFromFiles,
+  type SecretSettings,
+} from "./config.ts";
+import { isLink } from "./real-path.ts";
 import { runGit } from "./worktree-guard.ts";
 
 /**
@@ -283,6 +300,83 @@ export function parseEvalCase(id: string, value: unknown, body: string | null): 
   return { id, case: { ...(value as EvalCaseFile), id, body }, problems: [] };
 }
 
+/**
+ * 事例のディレクトリのファイル（前準備と、採点のときだけ置くもの）の実体。事例の間で共有するためのリンクには、実体が、
+ * プロジェクトのリポジトリで git が管理しているふつうのファイルで、秘密らしいファイル（設定の secrets）でないときだけ従う。
+ * 使えなければ、problem に理由と直し方を返す（docs/decisions.md「#439」）
+ */
+export function fixtureSource(
+  caseDir: string,
+  from: string,
+): { readonly path: string } | { readonly problem: string } {
+  const file = join(caseDir, from);
+  const stat = lstatSync(file, { throwIfNoEntry: false });
+  if (stat === undefined) return { problem: `${from} がありません` };
+  // どのリポジトリのファイルかは、リンクでありうる事例のディレクトリからではなく、プロジェクトから決める
+  const projectDir = join(caseDir, "../../..");
+  const parts = relative(projectDir, file).split(sep);
+  const linked = parts.some((_, i) => isLink(join(projectDir, ...parts.slice(0, i + 1))));
+  const notFile = {
+    problem: `${from} はふつうのファイルではありません。ファイルを 1 つずつ書いてください`,
+  };
+  if (!linked) {
+    if (parts.some((part) => /^\.git$/i.test(part)))
+      return { problem: `${from} は .git の中にあります。${FIXTURE_FIX}` };
+    return stat.isFile() ? { path: file } : notFile;
+  }
+  let path: string;
+  try {
+    path = realpathSync.native(file);
+  } catch {
+    return { problem: `${from} のリンクの先がありません。${FIXTURE_FIX}` };
+  }
+  const top = runGit(["rev-parse", "--show-toplevel"], { cwd: projectDir });
+  if (top.status !== 0)
+    return {
+      problem: `${from} はリンクですが、プロジェクトが git のリポジトリではないので使えません。${FIXTURE_FIX}`,
+    };
+  const root = realpathSync.native(top.stdout.trim());
+  const rel = relative(root, path);
+  if (rel.split(sep)[0] === ".." || isAbsolute(rel))
+    return { problem: `${from} の実体がリポジトリの外にあります。${FIXTURE_FIX}` };
+  if (!lstatSync(path).isFile()) return notFile;
+  const shown = rel.split(sep).join("/");
+  const tracked = runGit(["ls-files", "--error-unmatch", "--", `:(literal)${shown}`], {
+    cwd: root,
+  });
+  if (tracked.status !== 0)
+    return {
+      problem: `${from} の実体を、このリポジトリの git が管理していません。共有するファイルを git add してください（サブモジュールの中のファイルは使えません。名前の大文字と小文字が git の記録と違うなら、git mv でそろえてください）`,
+    };
+  let secret: string | null;
+  try {
+    secret = matchSecretPath(secretSettingsOf(root, projectDir), shown);
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    return {
+      problem: `${from} はリンクですが、設定を読めず、秘密らしいファイルかを確かめられません。設定を直してください: ${error.message}`,
+    };
+  }
+  if (secret !== null)
+    return {
+      problem: `${from} の実体が、秘密らしいファイル（${secret}）です。秘密を含まない別の名前のファイルにしてください`,
+    };
+  return { path };
+}
+
+const FIXTURE_FIX = "ファイルをリポジトリの中に置いてください";
+
+/** 作業ツリーの設定（組織パックも重ねる）の secrets。設定がまだなければ既定値。読めなければ ConfigError */
+function secretSettingsOf(root: string, projectDir: string): SecretSettings {
+  if (lstatSync(join(projectDir, CONFIG_FILE), { throwIfNoEntry: false }) === undefined)
+    return { paths: DEFAULT_SECRET_PATHS, allow: DEFAULT_SECRET_ALLOW };
+  return readResolvedConfigFromFiles({
+    repoDir: root,
+    projectDir: relative(root, realpathSync.native(projectDir)).split(sep).join("/") || ".",
+    allowMissingE2e: true,
+  }).config.secrets;
+}
+
 /** コミットがリポジトリにあるか */
 export type CommitExists = (commit: string) => boolean;
 
@@ -295,11 +389,22 @@ export function gitCommitExists(dir: string): CommitExists {
     }).status === 0;
 }
 
-function readText(path: string): string | null {
+/**
+ * 事例の定義のファイル（case.json・issue.md・files.json）の文。なければ text が null。リンクなら、事例のファイルと同じ条件
+ * （fixtureSource）のときだけ読む
+ */
+export function readCaseText(
+  caseDir: string,
+  name: string,
+): { readonly text: string | null } | { readonly problem: string } {
+  if (lstatSync(join(caseDir, name), { throwIfNoEntry: false }) === undefined)
+    return { text: null };
+  const source = fixtureSource(caseDir, name);
+  if ("problem" in source) return source;
   try {
-    return readFileSync(path, "utf8").replace(/^\uFEFF/, "");
+    return { text: readFileSync(source.path, "utf8").replace(/^\uFEFF/, "") };
   } catch {
-    return null;
+    return { text: null };
   }
 }
 
@@ -323,7 +428,17 @@ export function readEvalSet(
   for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
     if (!entry.isDirectory()) continue;
     const caseDir = join(dir, entry.name);
-    const text = readText(join(caseDir, EVAL_CASE_FILE));
+    const definitions = [EVAL_CASE_FILE, EVAL_ISSUE_FILE, EVAL_FILES_FILE].map((name) =>
+      readCaseText(caseDir, name),
+    );
+    const unusable = definitions.flatMap((read) => ("problem" in read ? [read.problem] : []));
+    if (unusable.length > 0) {
+      cases.push({ id: entry.name, case: null, problems: unusable });
+      continue;
+    }
+    const [text = null, issueText = null, filesText = null] = definitions.map((read) =>
+      "text" in read ? read.text : null,
+    );
     let json: unknown;
     if (text === null) {
       cases.push({ id: entry.name, case: null, problems: [`${EVAL_CASE_FILE}: ありません`] });
@@ -341,7 +456,7 @@ export function readEvalSet(
       });
       continue;
     }
-    const result = parseEvalCase(entry.name, json, readText(join(caseDir, EVAL_ISSUE_FILE)));
+    const result = parseEvalCase(entry.name, json, issueText);
     if (result.case !== null && !commitExists(result.case.base)) {
       cases.push({
         id: entry.name,
@@ -360,8 +475,10 @@ export function readEvalSet(
     const checkFileErrors = result.case.checks.flatMap((check, i) =>
       check.kind === "command"
         ? (check.files ?? [])
-            .filter((file) => !existsSync(join(caseDir, file.from)))
-            .map((file) => `checks[${i}].files: ${file.from} がありません`)
+            .map((file) => fixtureSource(caseDir, file.from))
+            .flatMap((source) =>
+              "problem" in source ? [`checks[${i}].files: ${source.problem}`] : [],
+            )
         : [],
     );
     if (checkFileErrors.length > 0) {
@@ -369,7 +486,6 @@ export function readEvalSet(
       continue;
     }
     // 前準備のファイル（M5 #179）
-    const filesText = readText(join(caseDir, EVAL_FILES_FILE));
     if (filesText === null) {
       cases.push({ ...result, case: { ...result.case, dir: caseDir } });
       continue;
@@ -390,8 +506,8 @@ export function readEvalSet(
     const fixtureErrors = fixtureProblems(files);
     if (fixtureErrors.length === 0) {
       for (const file of files as EvalCaseFixture[]) {
-        if (!existsSync(join(caseDir, file.from)))
-          fixtureErrors.push(`${EVAL_FILES_FILE}: ${file.from} がありません`);
+        const source = fixtureSource(caseDir, file.from);
+        if ("problem" in source) fixtureErrors.push(`${EVAL_FILES_FILE}: ${source.problem}`);
       }
     }
     if (fixtureErrors.length > 0) {

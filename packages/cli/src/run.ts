@@ -28,10 +28,10 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join, posix, resolve } from "node:path";
-import { parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import { type ApprovalDecision, type FileChange, judgeApproval, parseNumstat } from "./approval.ts";
 import { syncAuditAfterRun } from "./audit.ts";
 import {
@@ -40,13 +40,7 @@ import {
   judgeBaseCheckLabel,
   runBaseCheck,
 } from "./base-check.ts";
-import {
-  BASELINE_FILE,
-  baselineFilePath,
-  readBaselineFile,
-  rerecordCases,
-  writeBaselineFile,
-} from "./baseline.ts";
+import { BASELINE_FILE, readBaselineFile, rerecordCases, writeBaselineFile } from "./baseline.ts";
 import { formatRecordedBaseline, formatterCommands } from "./baseline-format.ts";
 import { sandboxedRounds } from "./baseline-rounds.ts";
 import {
@@ -66,6 +60,7 @@ import { cleanRun } from "./clean.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
 import { readTokensNotice, readTokensOf, withheldTokensNote } from "./cloud-env.ts";
+import { CommitFilesError, commitFilesOn } from "./commit-files.ts";
 import { assertReadyToPush, commitMessages, judgedNumstat } from "./commit-view.ts";
 import {
   type BaselineChange,
@@ -196,6 +191,7 @@ import {
 } from "./quarantine.ts";
 import { shellExecutor } from "./readiness.ts";
 import { judgeRunReadiness, runEnforceNotice } from "./ready.ts";
+import { isPlainFileInside } from "./real-path.ts";
 import {
   type AttemptRecord,
   type EnvironmentFailureRecord,
@@ -211,6 +207,7 @@ import {
   readRunRecords,
   readStopHookLines,
   runsDirOf,
+  type SkippedRecord,
   type TestQualityAttemptSummary,
   type TraceRecord,
   writeRunRecord,
@@ -234,6 +231,7 @@ import {
   type MergedIssueCloseReason,
   pullRequestTitle,
 } from "./report.ts";
+import { makeDirInside, writeJsonRecord, writeRecord } from "./safe-write.ts";
 import {
   ClaudePlaceError,
   type CommandWrapper,
@@ -1772,7 +1770,7 @@ async function runSetupCommands(
   options: Parameters<typeof runSetupBeforeWorker>[0],
 ): Promise<EnvironmentFailureRecord | null> {
   const { commands, workDir, runDir, env, output, timeoutMs } = options;
-  mkdirSync(join(runDir, SETUP_LOG_DIR), { recursive: true });
+  makeDirInside(runDir, SETUP_LOG_DIR);
   const encoding = systemFallbackEncoding();
   for (const [index, command] of commands.entries()) {
     output.stdout(`作業役の起動の前に setup を動かします: ${command}\n`);
@@ -2439,10 +2437,14 @@ async function runAttempts(
     /** この回の Okloom への報告。評価役を起動したら、評価役の分を足す */
     let reports: readonly ProblemReport[] = workerOutput.reports;
     /** 作業役の終わりの Stop hook の結末。前の回の記録は除く */
+    const unreadHookRecords: SkippedRecord[] = [];
     const stopHook = stopHookSummaryOf(
       result.trace,
-      readStopHookLines(runDir).slice(stopHookBefore),
+      readStopHookLines(runDir, unreadHookRecords).slice(stopHookBefore),
     );
+    for (const skipped of unreadHookRecords)
+      if (skipped.line === null)
+        output.stderr(`okloom: hook の記録 ${skipped.file}: ${skipped.reason}\n`);
     if (stopHook?.outcome === "unverified" || stopHook?.outcome === "cancelled") {
       output.stdout(
         `${attempt} 回目：Stop hook は check を確かめられないまま通しました（検証ゲートで確かめます）: ${stopHook.reason ?? stopHook.outcome}\n`,
@@ -3033,10 +3035,10 @@ async function runAttempts(
             machine: machineOf(),
             sandbox: wrappers.new === null ? "off" : wrappers.new.inside ? "inside" : "outside",
           };
-          writeFileSync(
-            join(runDir, perfDir, PERF_RESULT_FILE),
-            `${JSON.stringify({ record, runs: measured.runs }, null, 2)}\n`,
-          );
+          writeJsonRecord(runDir, `${perfDir}/${PERF_RESULT_FILE}`, {
+            record,
+            runs: measured.runs,
+          });
           log.update({ perf: record });
           perfSummary = { dir: perfDir, outcome: judgment.outcome, reasons: judgment.reasons };
           output.stdout(
@@ -3194,6 +3196,7 @@ async function runAttempts(
           // 評価役が、記録との違いをすべて Issue の求める変化と判定した。違った入力だけを記録し直す
           const updated = await recordIntendedChanges({
             worktree,
+            branch: context.branch,
             projectDir,
             baseCommit,
             headCommit,
@@ -3384,8 +3387,18 @@ function judgedE2eTestsAt(
   });
 }
 
+/** text が JSON で、JSON にした value と同じ値か */
+function isSameJson(text: string, value: unknown): boolean {
+  try {
+    return isDeepStrictEqual(JSON.parse(text), JSON.parse(JSON.stringify(value)));
+  } catch {
+    return false;
+  }
+}
+
 type RecordIntendedOptions = {
   readonly worktree: string;
+  readonly branch: string;
   readonly projectDir: string;
   readonly baseCommit: string;
   /** 評価役が判定したコミット */
@@ -3453,19 +3466,35 @@ async function recordIntendedChanges(
       execute(command, cwd, timeoutMs, options.sandbox.wrapper("check", cwd) ?? undefined),
   });
   output.stdout(`${formatting.note}\n`);
-  git(["add", "--", baselineFilePath(projectAbs)], worktree);
-  git(
-    [
-      "commit",
-      "--quiet",
-      "--no-verify",
-      "-m",
-      `現在の動作の記録を更新${options.issueNumber > 0 ? `（Issue #${options.issueNumber}）` : ""}\n\n評価役が Issue の求める変化と判定した入力を、Okloom が記録し直しました: ${ids.join(", ")}`,
-    ],
-    worktree,
-  );
-  const commit = git(["rev-parse", "HEAD"], worktree);
-  const recorded: RecordedBaseline = { path, blob: git(["rev-parse", `HEAD:${path}`], worktree) };
+  // 判定したコミットの上に、記録し直した値のファイルだけを載せる（#439）
+  const recordFile = join(worktree, path);
+  const content = isPlainFileInside(worktree, recordFile) ? readFileSync(recordFile) : null;
+  if (content === null || !isSameJson(content.toString("utf8"), rerecorded.value)) {
+    return {
+      ok: false,
+      reason: `記録し直した現在の動作の記録（${path}）が、書いた後に変わったので、コミットしませんでした`,
+    };
+  }
+  let commit: string;
+  try {
+    commit = commitFilesOn({
+      worktree,
+      branch: options.branch,
+      parent: options.headCommit,
+      files: [{ path, content }],
+      message: `現在の動作の記録を更新${options.issueNumber > 0 ? `（Issue #${options.issueNumber}）` : ""}\n\n評価役が Issue の求める変化と判定した入力を、Okloom が記録し直しました: ${ids.join(", ")}\n`,
+    });
+  } catch (error) {
+    if (!(error instanceof CommitFilesError)) throw error;
+    return {
+      ok: false,
+      reason: `現在の動作の記録をコミットできませんでした: ${error.message}`,
+    };
+  }
+  const recorded: RecordedBaseline = {
+    path,
+    blob: git(["rev-parse", `${commit}:${path}`], worktree),
+  };
   output.stdout("記録し直したコミットで、検証ゲートをもう一度回します\n");
   const gate = await runGate({
     worktreeDir: worktree,
@@ -3673,7 +3702,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     testQuality: context.testQuality,
     sandbox: log.record.sandbox ?? null,
   });
-  writeFileSync(join(runDir, PR_BODY_FILE), body);
+  writeRecord(runDir, PR_BODY_FILE, body);
 
   // 緊急停止：push して PR を作る前（decisions.md「M7 #227」）
   const beforePullRequest = context.stopGuard("pull_request");

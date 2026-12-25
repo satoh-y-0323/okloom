@@ -163,9 +163,23 @@ function retry(): FakeRun {
   };
 }
 
+/** worktree の外のファイル。試作の証拠の名前でも見えるようにする（#439） */
+const outsideFile = join(workDir, "outside.txt");
+writeFileSync(outsideFile, "keep\n");
+/** 検証ゲートの後に、証拠を外のファイルへのハードリンクに替える */
+const AFTER_GATE = [
+  process.execPath,
+  "-e",
+  `const fs = require("node:fs");
+fs.rmSync("poc/evidence/screen.png");
+fs.linkSync(${JSON.stringify(outsideFile)}, "poc/evidence/screen.png");
+`,
+];
+
 /** 評価役の 1 回分：PoC の完了条件（作業役がスモークテストを書くときは 6 つ、ほかは 5 つ）をすべて pass にする */
-function evaluator(summary: string, count = 6): FakeRun {
+function evaluator(summary: string, count = 6, commands: string[][] = []): FakeRun {
   return {
+    commands,
     expect: { agent: "okloom:evaluator", promptIncludes: ["poc/evidence/metrics.json"] },
     structuredOutput: {
       criteria: Array.from({ length: count }, (_, i) => i + 1).map((index) => ({
@@ -233,7 +247,10 @@ writeFileSync(
   JSON.stringify({
     runs: [],
     byPrompt: {
-      "案 A「素の HTML」": [prototype("素の HTML", 120), evaluator("素の HTML は速く表示した")],
+      "案 A「素の HTML」": [
+        prototype("素の HTML", 120),
+        evaluator("素の HTML は速く表示した", 6, [AFTER_GATE]),
+      ],
       // Issue にスモークテストを書いた PoC：B の試作はスモークテストに落ち続け、やり直しの上限で作れなかったとなる
       "案 A「表で出す」": [issuePrototype("表で出す", true), evaluator("表で出した", 5)],
       "案 B「壊れた試作」": [issuePrototype("壊れた試作", false), retry(), retry()],
@@ -297,6 +314,14 @@ test("PoC の Issue から、案ごとの試作を別々のブランチで作り
   ]) {
     assert.ok(files.includes(path), `${path} が ${a} にありません: ${files.join(", ")}`);
   }
+
+  // 証拠のコミットに入るのは、検証ゲートで集めた証拠だけ。外のファイルは変わらない
+  assert.deepEqual(git(["diff", "--name-only", `${a}~1`, a], remote).split("\n"), [
+    "poc/evidence/metrics.json",
+    "poc/evidence/screen.png",
+  ]);
+  assert.equal(git(["cat-file", "-s", `${a}:poc/evidence/screen.png`], remote), "8");
+  assert.equal(readFileSync(outsideFile, "utf8"), "keep\n");
 
   // 比べた結果のコメント
   const issue = issueOf(7);
@@ -414,6 +439,68 @@ test("捨てる日を過ぎた試作は、ブランチを片付けて、選ば�
   assert.match((issue.comments ?? []).at(-1) ?? "", /okloom\/poc-8-a-old/);
 });
 
+test("捨てる日を過ぎても、利用者が取り出した試作と、手元で進めたブランチは残して知らせる", () => {
+  setState((value) => {
+    for (const number of [12, 13])
+      value.issues.push({
+        number,
+        title: "手元で見ている PoC",
+        body: POC_BODY.replace("2099-12-31", "2000-01-01"),
+        labels: [LABEL_POC, LABEL_POC_READY],
+      });
+  });
+  const taken = join(workDir, "taken");
+  git(["worktree", "add", "--quiet", "-b", "okloom/poc-12-a-x", taken, mainCommit], user);
+  writeFileSync(join(taken, "memo.txt"), "未コミットのメモ\n");
+  const first = poc("--issue", "12");
+  assert.equal(readFileSync(join(taken, "memo.txt"), "utf8"), "未コミットのメモ\n", first.detail);
+  assert.match(first.stdout, /残しました.*okloom\/poc-12-a-x/, first.detail);
+  // 消し方も、手元のパスのまま端末にだけ出す
+  assert.match(
+    first.stdout,
+    /取り出した worktree を片付ける\n\s+git branch -D okloom\/poc-12-a-x/,
+    first.detail,
+  );
+  assert.equal(git(["rev-parse", "okloom/poc-12-a-x"], user), mainCommit);
+  const comment = (issueOf(12).comments ?? []).at(-1) ?? "";
+  assert.match(comment, /okloom\/poc-12-a-x/);
+  assert.ok(!comment.includes("taken"), comment);
+  git(["worktree", "remove", "--force", taken], user);
+
+  // 手元で進め、push していないブランチ
+  const id = git(
+    ["commit-tree", `${mainCommit}^{tree}`, "-p", mainCommit, "-m", "手元の続き"],
+    user,
+  );
+  git(["branch", "okloom/poc-13-a-x", id], user);
+  git(["branch", "okloom/poc-13-b-x", mainCommit], user);
+  git(["push", "--quiet", "origin", `${mainCommit}:refs/heads/okloom/poc-13-a-x`], user);
+  git(["push", "--quiet", "origin", `${id}:refs/heads/okloom/poc-13-b-x`], user);
+  // シェルやコメントの表示でほかの意味になる文字のある名前
+  const odd = "okloom/poc-13-c-x;$y`z";
+  git(["branch", odd, id], user);
+  const second = poc("--issue", "13");
+  assert.equal(git(["rev-parse", "okloom/poc-13-a-x"], user), id, second.detail);
+  assert.deepEqual(
+    git(["for-each-ref", "--format=%(refname:short)", "refs/heads/okloom/poc-13-*"], user),
+    `okloom/poc-13-a-x\nokloom/poc-13-b-x\n${odd}`,
+  );
+  assert.deepEqual(
+    remoteBranches().filter((name) => name.includes("poc-13-")),
+    ["okloom/poc-13-a-x", "okloom/poc-13-b-x"],
+    "origin と手元のどちらかで進んだ試作は、両方を残す",
+  );
+  assert.match(second.stdout, /残しました.*okloom\/poc-13-a-x/, second.detail);
+  assert.match(second.stdout, /git branch -D okloom\/poc-13-a-x/, second.detail);
+  assert.match(second.stdout, /git push origin --delete okloom\/poc-13-b-x/, second.detail);
+  assert.match(
+    second.stdout,
+    /残しました.*okloom\/poc-13-c-x\?\?y\?z.*\n.*\n.*コマンドは出しません/,
+  );
+  assert.ok(!second.stdout.includes(odd), second.detail);
+  assert.match((issueOf(13).comments ?? []).at(-1) ?? "", /`okloom\/poc-13-c-x\?\?y\?z`/);
+});
+
 test("Issue に書いたスモークテストをすべての案で動かし、作れなかった試作もコミットがあれば push して表に載せる", () => {
   // 作れなかった試作があっても、比べた結果を人が読めるので、人に回したとはしない
   const result = poc("--issue", "10");
@@ -445,6 +532,50 @@ test("Issue に書いたスモークテストをすべての案で動かし、�
     ],
   );
   assert.ok(issue.labels.includes(LABEL_POC_READY), issue.labels.join(", "));
+});
+
+test("残した試作に、コミットしていない変更があれば残し、証拠の出力だけなら片付ける", () => {
+  const branch = git(["for-each-ref", "--format=%(refname:short)", "refs/heads/okloom/"], user)
+    .split("\n")
+    .find((name) => name.startsWith("okloom/poc-10-b-"));
+  assert.ok(branch);
+  const entry = git(["worktree", "list", "--porcelain"], user)
+    .split("\n\n")
+    .find((text) => text.endsWith(`branch refs/heads/${branch}`));
+  const worktree = /^worktree (.+)$/m.exec(entry ?? "")?.[1];
+  assert.ok(worktree, entry);
+  const discard = (): CliRun => {
+    setState((value) => {
+      const issue = value.issues.find((item) => item.number === 10);
+      assert.ok(issue);
+      issue.body = issue.body.replace("2099-12-31", "2000-01-01");
+      issue.labels = [LABEL_POC, LABEL_POC_READY];
+    });
+    return poc("--issue", "10");
+  };
+  mkdirSync(join(worktree, "poc", "evidence"), { recursive: true });
+  writeFileSync(join(worktree, "poc", "evidence", "extra.txt"), "証拠\n");
+  writeFileSync(join(worktree, "memo.txt"), "調べたメモ\n");
+  const first = discard();
+  assert.equal(readFileSync(join(worktree, "memo.txt"), "utf8"), "調べたメモ\n", first.detail);
+  assert.match(first.stdout, /残しました: .*worktree/, first.detail);
+  assert.match(first.stdout, /理由: worktree.*コミットされていない変更/, first.detail);
+  assert.match(first.stdout, /--force は、コミットしていない変更も消します/, first.detail);
+  assert.ok(remoteBranches().includes(branch), "手元を残す試作は、origin のブランチも残す");
+  const comment = (issueOf(10).comments ?? []).at(-1) ?? "";
+  assert.equal(comment.split(`\`${branch}\``).length, 2, comment);
+  // 案内のコマンドは、そのままで通る
+  const shown = /okloom clean (--worktree) "(.+)" (--force)\n/.exec(first.stdout);
+  assert.ok(shown, first.detail);
+  const clean = runCli(["clean", ...shown.slice(1), "--dry-run"], {
+    cwd: user,
+    env: { ...baseEnv, OKLOOM_HOME: home },
+  });
+  assert.equal(clean.status, 0, clean.detail);
+  rmSync(join(worktree, "memo.txt"));
+  const second = discard();
+  assert.equal(existsSync(worktree), false, second.detail);
+  assert.ok(!remoteBranches().includes(branch), second.detail);
 });
 
 test("すべての案が作れなかったら、比べるものがないので理由をコメントして人に回す", () => {

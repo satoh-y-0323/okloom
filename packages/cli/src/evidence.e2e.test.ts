@@ -343,7 +343,7 @@ test("okloom security --preserve：認証情報と秘密の形だけを伏せて
   const runId = call.env.OKLOOM_EVALUATOR_RUN_ID;
   assert.ok(runId);
   const hook = readFileSync(
-    join(commonDir, "okloom", "security", GHSA, runId, "pre-tool-use-hook.jsonl"),
+    join(commonDir, "okloom", "security", GHSA, runId, "hooks", "pre-tool-use-hook.jsonl"),
     "utf8",
   )
     .trim()

@@ -590,6 +590,7 @@ test("packContentProblems：パックのリポジトリの中身を確かめる"
       "skills/rules/SKILL.md": skill("rules", "x"),
       "stacks.json": JSON.stringify(stacks("標準")),
     }),
+    true,
   );
   assert.deepEqual(ok.problems, []);
   assert.equal(ok.pack?.name, "acme");
@@ -601,6 +602,7 @@ test("packContentProblems：パックのリポジトリの中身を確かめる"
       "skills/empty/notes.md": "x",
       "stacks.json": JSON.stringify({ version: 1, stacks: [] }),
     }),
+    true,
   );
   assert.match(bad.problems.join("\n"), /stacks\.json: stacks: /);
   assert.equal(bad.pack, null);

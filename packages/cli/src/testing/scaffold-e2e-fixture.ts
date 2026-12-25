@@ -8,7 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after } from "node:test";
@@ -117,16 +117,29 @@ export type ScaffoldCli = {
   readonly run: (cwd: string, ...args: string[]) => CliRun;
 };
 
-/** projectsDir（リポジトリと worktree の置き場所）は、サンドボックスを使う E2E だけが渡す（e2e-projects-dir.ts） */
-export function scaffoldFixture(prefix: string, projectsDir?: string): ScaffoldFixture {
+/**
+ * projectsDir（リポジトリと worktree の置き場所）は、サンドボックスを使う E2E だけが渡す（e2e-projects-dir.ts）。
+ * linkedTmp なら、CLI の一時ディレクトリを、別の場所へのリンクにする（macOS の /tmp と同じ形）
+ */
+export function scaffoldFixture(
+  prefix: string,
+  projectsDir?: string,
+  linkedTmp = false,
+): ScaffoldFixture {
   const workDir = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)));
   const projects = projectsDir ?? workDir;
   after(() => {
     for (const dir of new Set([workDir, projects])) rmSync(dir, { recursive: true, force: true });
   });
   const { NODE_TEST_CONTEXT: _, ...rest } = process.env;
+  const tmp = join(workDir, "tmp-link");
+  if (linkedTmp) {
+    mkdirSync(join(workDir, "tmp-real"));
+    symlinkSync(join(workDir, "tmp-real"), tmp, "junction");
+  }
   const baseEnv = {
     ...rest,
+    ...(linkedTmp ? { TMPDIR: tmp, TEMP: tmp, TMP: tmp } : {}),
     OKLOOM_HOME: join(projects, "home"),
     // 骨組みは依存を持たないので、npm ci・npm audit・npm の更新の確かめにネットワークを使わせない
     npm_config_offline: "true",

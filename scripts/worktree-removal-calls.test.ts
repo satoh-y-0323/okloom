@@ -47,11 +47,11 @@ const OWN = "Okloom の置き場所の中の、自分が作ったディレクト
 const RECURSIVE: Listed = {
   "baseline.ts": [1, "コマンドが作って空になったディレクトリ。リンクはたどらずに見つけている"],
   "clean.ts": [1, "証拠の置き場所。worktree の中にあることを確かめてから消す"],
+  "commit-files.ts": [1, SCRATCH],
   "commit-view.ts": [1, SCRATCH],
   "compare.ts": [1, OWN],
   "dashboard-send.ts": [1, SCRATCH],
   "first-e2e-check.ts": [1, "E2E のディレクトリ。worktree の中にあることを確かめてから消す"],
-  "first-e2e.ts": [1, "証拠の写しの置き場所。プロジェクトの中にあることを確かめてから消す"],
   "gate.ts": [2, "証拠の置き場所（worktree の中にあることを確かめてから消す）と、一時ディレクトリ"],
   "git.ts": [1, SCRATCH],
   "harness.ts": [2, OWN],
@@ -66,10 +66,14 @@ const RECURSIVE: Listed = {
   "login-refresh.ts": [1, SCRATCH],
   "misses.ts": [1, SCRATCH],
   "mutation.ts": [3, "空になったディレクトリ・確かめた道具の出力の置き場所・一時ディレクトリ"],
-  "pack.ts": [6, "パックの写しと一時ディレクトリ。作業役の動く前か、使う人のチェックアウト"],
+  "pack.ts": [
+    4,
+    "パックの写し（途中にリンクがないことを確かめてから消す）と、空になったディレクトリ・一時ディレクトリ",
+  ],
   "perf-propose.ts": [1, SCRATCH],
   "readiness.ts": [1, SCRATCH],
   "rules.ts": [1, SCRATCH],
+  "safe-write.ts": [3, "決めた場所の中と確かめた、書く先のリンクと、作り直すログ・ディレクトリ"],
   "sandbox-cache.ts": [2, "removeTree"],
   "stop-hook.ts": [1, SCRATCH],
   "summary-send.ts": [1, SCRATCH],
@@ -89,6 +93,7 @@ test("ディレクトリごと消す所は、理由を一覧に書く", () => {
 const INDEX_ONLY = "一時的な index だけを使う read-tree。worktree のファイルは書かない";
 const REWRITES: Listed = {
   "baseline-format.ts": [1, "dropLinks の後"],
+  "commit-files.ts": [1, INDEX_ONLY],
   "eval.ts": [2, "dropLinks の後の reset と clean"],
   "first-e2e-check.ts": [5, "dropLinks の後と、作ったばかりのまだ何も動かしていない worktree"],
   "gate.ts": [1, "作ったばかりの、まだ何も動かしていないベースの worktree"],

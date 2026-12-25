@@ -13,15 +13,16 @@
  * - 記録した事例が次の採点で 1 回でも合えば「解けるようになった」に移す。また解けなければ「解けていない」に戻す
  * - 同じ採点を 2 回反映しても変わらない。記録より古い採点は、その事例には反映しない
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { type EvalResult, readEvalResult } from "./eval.ts";
-import { EVAL_DIR, EVAL_ISSUE_FILE } from "./eval-set.ts";
+import { EVAL_DIR, EVAL_ISSUE_FILE, readCaseText } from "./eval-set.ts";
 import { causeLabel, type FailureItem } from "./failure-causes.ts";
 import { analyzeEval } from "./failures.ts";
 import { evalRunsDirOf, evalsDirOf, type LoadedRun, readRunRecords } from "./records.ts";
+import { realRoot, writeInside, writeJsonInside } from "./safe-write.ts";
 import { runGit } from "./worktree-guard.ts";
 
 /** impossible.json の版。形を変えたら上げ、decisions.md に書く */
@@ -481,10 +482,9 @@ export function readImpossibleFile(projectAbs: string, projectDir: string): Impo
 }
 
 function writeImpossibleFiles(projectAbs: string, file: ImpossibleFile): void {
-  const json = join(projectAbs, IMPOSSIBLE_JSON);
-  mkdirSync(dirname(json), { recursive: true });
-  writeFileSync(json, `${JSON.stringify(file, null, 2)}\n`);
-  writeFileSync(join(projectAbs, IMPOSSIBLE_MD), formatImpossibleMarkdown(file));
+  const root = realRoot(projectAbs);
+  writeJsonInside(root, IMPOSSIBLE_JSON, file);
+  writeInside(root, IMPOSSIBLE_MD, formatImpossibleMarkdown(file));
 }
 
 // ---- 採点の記録から材料を集める ----
@@ -505,10 +505,10 @@ function readWorkerPrompt(runDir: string): string | null {
   }
 }
 
-/** 事例の issue.md（いまの評価セット）。なければ null */
+/** 事例の issue.md（いまの評価セット）。ないか、使えないリンクなら null */
 function readCaseBody(projectAbs: string, caseId: string): string | null {
-  const file = join(projectAbs, EVAL_DIR, caseId, EVAL_ISSUE_FILE);
-  return existsSync(file) ? readFileSync(file, "utf8") : null;
+  const read = readCaseText(join(projectAbs, EVAL_DIR, caseId), EVAL_ISSUE_FILE);
+  return "text" in read ? read.text : null;
 }
 
 /** 事例の case.json の base（run.json がないときの代わり）。読めなければ null */

@@ -16,7 +16,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -32,6 +32,7 @@ import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.t
 import { snapshot } from "./readiness.ts";
 import { withRealPath } from "./real-path.ts";
 import { redactBeforeCut } from "./redact.ts";
+import { realRoot, removeInside, writeJsonInside } from "./safe-write.ts";
 import type { Evidence, Project, Value } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
 import { parseToml, type TomlTable } from "./toml.ts";
@@ -904,7 +905,7 @@ function removeCreated(
   keptDirs: ReadonlySet<string>,
 ): void {
   for (const path of created) {
-    rmSync(join(projectAbs, path), { force: true });
+    removeInside(projectAbs, path);
     let dir = dirname(path);
     while (dir !== "." && dir !== "" && !keptDirs.has(dir)) {
       try {
@@ -1503,9 +1504,7 @@ export function existsBaseline(projectAbs: string): boolean {
 }
 
 export function writeBaselineFile(projectAbs: string, file: BaselineFile): void {
-  const path = baselineFilePath(projectAbs);
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${JSON.stringify(file, null, 2)}\n`);
+  writeJsonInside(projectAbs, BASELINE_FILE, file);
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -1709,7 +1708,7 @@ export async function baselineCommand(
     output.stderr("okloom baseline: --timeout は 1 以上の整数にしてください\n");
     return 1;
   }
-  const projectAbs = resolve(values.project ?? ".");
+  const projectAbs = realRoot(resolve(values.project ?? "."));
   const file = readBaselineFile(projectAbs);
   if (!file.ok) {
     output.stderr(`okloom baseline: ${file.reason}\n`);

@@ -579,7 +579,7 @@ okloom poc --issue 12     # advance only this Issue
 
 A PoC relaxes verification to the E2E smoke test only; type checks, lint and unit tests are not run. The smoke test is the command written under 「スモークテスト」 in the Issue (run the same way for every option; the worker cannot change it), then the E2E in the config, and only if neither exists, the `poc/smoke.json` the worker writes in the prototype. In that last case the evaluator judges whether the smoke test really checks what is being compared. The smoke test writes screenshots to `poc/evidence/` and the metric values to `poc/evidence/metrics.json`. If no option could be built, there is nothing to compare, so Okloom comments the reason for each option and hands the Issue to a person with `okloom:needs-human`. Fix the Issue or the environment and remove the label; the next `okloom poc` builds the prototypes again.
 
-After the discard date, the next `okloom poc` deletes every prototype branch. The chosen prototype is also kept only until the discard date. The production implementation is rebuilt rather than merging the prototype. Production credentials are never given to prototypes. Not available in trial mode (`--local`).
+After the discard date, the next `okloom poc` deletes the prototype branches and worktrees. Prototypes you checked out yourself, and branches that gained commits after Okloom made them, are kept, and their names are reported on the Issue and in the terminal. The chosen prototype is also kept only until the discard date. The production implementation is rebuilt rather than merging the prototype. Production credentials are never given to prototypes. Not available in trial mode (`--local`).
 
 ### 3.11 Technology selection (proposing technology options for a new app)
 
@@ -1074,6 +1074,9 @@ okloom dashboard --layer company --from https://github.com/acme/okloom-company.g
 | The worker makes no commit | The Issue is vague or already done | Check and fix the Issue |
 | Auto-merge stops | A conflict with the base, a failing CI, or the time limit for CI | Read the PR comment; a person merges or closes it |
 | Write operations (such as `okloom run`) stop before starting | The running okloom version has a vulnerability (detected from the deprecation message in the npm registry) | Install the new version with `npm install -g okloom` |
+| `okloom run` stops right after starting the worker, saying the plugin is older than this okloom | Only okloom was updated, not the Claude Code plugin (with the sandbox in enforce) | Update it with `claude plugin update okloom@okloom`. Update okloom and the plugin together |
+| `okloom init` says `.okloom` is a link and stops without writing | The project's `.okloom` is a link to another place | Make `.okloom` an ordinary directory again. The project directory itself may be a link |
+| An eval case cannot be used, with a message such as 「実体がリポジトリの外にあります」 (it is outside the repository) or 「git が管理していません」 (git does not track it) | A file of the case (`case.json`, `issue.md`, `files.json` or a file listed in `files`), or a directory on the way such as `.okloom/evals`, is a link to a file that this repository's git does not track, or to a file that looks like a secret | Put the shared file in the repository and `git add` it. Do not make `.okloom/evals` a link to a place outside the repository |
 
 ### 6.2 Reading `okloom failures`
 

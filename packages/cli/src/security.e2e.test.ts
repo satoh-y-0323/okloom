@@ -259,15 +259,15 @@ test("okloom security：アドバイザリーを読んで下書きを手元に�
   assert.deepEqual(readdirSync(securityDir).sort(), [
     "advisory.json",
     "claude.json",
+    "hooks",
     "plan.json",
     "plan.md",
-    "pre-tool-use-hook.jsonl",
     "trace.jsonl",
   ]);
   assert.equal(existsSync(join(commonDir, "okloom", "runs")), false);
 
   // .env の読み取りは hook が止め、同じ置き場所に記録する
-  const hook = readFileSync(join(securityDir, "pre-tool-use-hook.jsonl"), "utf8")
+  const hook = readFileSync(join(securityDir, "hooks", "pre-tool-use-hook.jsonl"), "utf8")
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line) as { role: string; decision: string; toolName: string });
@@ -275,7 +275,8 @@ test("okloom security：アドバイザリーを読んで下書きを手元に�
     hook.map((line) => [line.role, line.decision, line.toolName]),
     [["evaluator", "deny", "Read"]],
   );
-  for (const file of readdirSync(securityDir)) {
+  for (const file of readdirSync(securityDir, { recursive: true, encoding: "utf8" })) {
+    if (file === "hooks") continue;
     assert.ok(!readFileSync(join(securityDir, file), "utf8").includes(FAKE_TOKEN), file);
   }
 });

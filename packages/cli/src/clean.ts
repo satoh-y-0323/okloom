@@ -31,7 +31,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
-import { isEvidencePath, readConfigAtRef } from "./config.ts";
+import { isEvidencePath, type OkloomConfig, readConfigAtRef } from "./config.ts";
 import { findProcessesIn, formatSweep, sweepLeftoverProcesses } from "./leftover-processes.ts";
 import { type Liveness, livenessOf } from "./liveness.ts";
 import { staysInside } from "./real-path.ts";
@@ -154,16 +154,20 @@ export type CleanResult = {
  * worktree に残っているのが証拠の置き場所の中の管理外のファイルだけなら、消してよい置き場所を返す。
  * 何も残っていない・ほかの変更がある・設定を読めないなら空（変更があれば assertRemovable が断る）
  */
-function leftoverEvidence(run: RunRecord): string[] {
-  const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], run.worktree);
-  if (!status.ok || status.out === "") return [];
-  let config: ReturnType<typeof readConfigAtRef>;
-  try {
-    config = readConfigAtRef({
+function leftoverEvidence(
+  run: RunRecord,
+  configOf: () => OkloomConfig = () =>
+    readConfigAtRef({
       repoDir: checkedCwd(run.worktree),
       ref: run.base.commit,
       projectDir: run.projectDir,
-    });
+    }),
+): string[] {
+  const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], run.worktree);
+  if (!status.ok || status.out === "") return [];
+  let config: OkloomConfig;
+  try {
+    config = configOf();
   } catch {
     return [];
   }
@@ -178,6 +182,28 @@ function leftoverEvidence(run: RunRecord): string[] {
   if (!config.e2e.evidence.every(inside)) return [];
   // 末尾の / を外し、置き場所がリンクならリンクだけを外す
   return config.e2e.evidence.map((path) => resolve(run.worktree, run.projectDir, path));
+}
+
+/**
+ * 終わった実行の worktree に、コミットしていない変更がないかを確かめる。あれば WorktreeRemovalError を投げる。証拠の置き場所の
+ * 出力だけなら、その置き場所を返す。configOf は、置き場所を決める設定（省略時はベースのコミットのもの）
+ */
+export function assertUnchanged(
+  repoDir: string,
+  worktree: string,
+  record: RunRecord | null,
+  configOf?: () => OkloomConfig,
+): string[] {
+  // 作業役の動いた worktree の中では、git の設定が作ったときのままのときだけ git を動かす
+  const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoDir);
+  if (!common.ok || !guardLeftWorktree(worktree, common.out)) {
+    throw new WorktreeRemovalError("worktree の git の設定が、作ったときから変わっています", {
+      next: "force",
+    });
+  }
+  const evidence = record === null ? [] : leftoverEvidence(record, configOf);
+  assertRemovable(repoDir, worktree, { force: false, ignoreChanges: evidence.length > 0 });
+  return evidence;
 }
 
 /** 片付ける worktree とブランチ。record は、証拠の置き場所を決めるのに使う実行記録 */
@@ -223,19 +249,9 @@ async function cleanTarget(
       assertRemovable(repoDir, run.worktree, { force: true });
       let evidence: string[] = [];
       if (present && !options.force && !isEmptyDir(run.worktree)) {
-        // 作業役の動いた worktree の中では、git の設定が作ったときのままのときだけ git を動かす（--force は中を見ない）
-        const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoDir);
-        if (!common.ok || !guardLeftWorktree(run.worktree, common.out)) {
-          throw new WorktreeRemovalError("worktree の git の設定が、作ったときから変わっています", {
-            next: "force",
-          });
-        }
-        if (run.record !== null) evidence = leftoverEvidence(run.record);
-      }
-      assertRemovable(repoDir, run.worktree, {
-        force: options.force,
-        ignoreChanges: evidence.length > 0,
-      });
+        // --force は中を見ない
+        evidence = assertUnchanged(repoDir, run.worktree, run.record);
+      } else assertRemovable(repoDir, run.worktree, { force: options.force });
       return evidence;
     };
     try {
@@ -510,8 +526,8 @@ function registeredWorktree(
 }
 
 /** Okloom のホームの、worktree の置き場所（<ホーム>/repos/<リポジトリ>/worktrees/）の中か。run.ts の repoStateDir と同じ */
-function inOkloomHome(path: string): boolean {
-  const home = canonical(resolve(process.env.OKLOOM_HOME || join(homedir(), ".okloom")));
+export function inOkloomHome(path: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const home = canonical(resolve(env.OKLOOM_HOME || join(homedir(), ".okloom")));
   const real = canonical(path);
   if (home === null || real === null || !isInside(join(home, "repos"), real)) return false;
   const parts = relative(join(home, "repos"), real).split(sep);

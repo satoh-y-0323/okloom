@@ -6,8 +6,9 @@
  * `readStackFile` で読む。値はどれも、根拠のある検出（detected）・人が書いた値（manual）・見つからない（unknown）・
  * 根拠どうしが食い違う（conflict）のどれかで、推測で埋めない。
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { writeJsonInside } from "./safe-write.ts";
 
 /** ファイルの形の版。形を変えたら上げる */
 export const STACK_FILE_VERSION = 1;
@@ -392,9 +393,7 @@ export function readStackFile(root: string): Result<StackFile> {
 }
 
 export function writeStackFile(root: string, file: StackFile): void {
-  const path = stackFilePath(root);
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${JSON.stringify(file, null, 2)}\n`);
+  writeJsonInside(root, STACK_FILE, file);
 }
 
 /** 食い違いが残っている値の場所（`examples/web-ts の node の実行環境の版` のような文） */

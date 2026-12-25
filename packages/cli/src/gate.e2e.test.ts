@@ -763,6 +763,29 @@ test("証拠の置き場所そのものがリンクなら、リンクだけを�
   outside.assertKept();
 });
 
+test("E2E が証拠の置き場所をリンクに替えたら、先のファイルを証拠として集めない（#439）", async () => {
+  const outside = makeOutside(join(workDir, "evidence-swapped-outside"), { "keep.txt": "外\n" });
+  // 末尾の / の有無で、リンクの先を見るかが変わらないこと
+  for (const [index, evidence] of ["evidence", "evidence/"].entries()) {
+    const { repo, base } = makeRepo(`evidence-swapped-${index}`, {
+      e2e: { commands: ["node swap.mjs"], evidence: [evidence] },
+    });
+    write(repo, {
+      "app/src/value.txt": "ok\n",
+      "app/swap.mjs": `import { rmSync, symlinkSync } from "node:fs";
+rmSync("evidence", { recursive: true, force: true });
+symlinkSync(${JSON.stringify(outside.dir)}, "evidence", "junction");
+`,
+      "app/.gitignore": "evidence\n",
+    });
+    commit(repo, "E2E が証拠の置き場所を替える");
+    const result = await gate(repo, base);
+    assert.equal(result.failure?.kind, "evidence_missing", result.failure?.reason);
+    assert.deepEqual(result.evidence, []);
+    outside.assertKept();
+  }
+});
+
 test("証拠の置き場所の外に残ったファイルは、これまでどおり未コミットで不合格", async () => {
   const { repo, base } = worked("evidence-dirty", "ok");
   write(repo, { "app/.gitignore": "late.txt\n" });

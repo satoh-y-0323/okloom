@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  truncateSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -9,10 +19,13 @@ import {
   type AttemptRecord,
   evalRunsDirOf,
   evalsDirOf,
+  HOOK_RECORDS_MAX_BYTES,
   parseRunRecord,
   type RunRecord,
   readRunRecords,
+  readStopHookLines,
   runsDirOf,
+  type SkippedRecord,
   totalCostUsd,
   writeRunRecord,
 } from "./records.ts";
@@ -964,4 +977,51 @@ test("試行の Stop hook の結末を読む。足す前の記録は省略のま
   const summary = { outcome: "unverified", reason: "時間が足りない" };
   assert.deepEqual(of(summary)?.stopHook, summary);
   assert.equal(parse({ outcome: "skipped", reason: null }).ok, false);
+});
+
+test("writeRunRecord：書く先と同じ中身を別の名前でも持つファイルを変えずに、置き換える（#439）", () => {
+  const top = mkdtempSync(join(tmpdir(), "okloom-run-record-"));
+  try {
+    const dir = join(top, "run");
+    mkdirSync(dir);
+    const other = join(top, "other.txt");
+    writeFileSync(other, "keep\n");
+    linkSync(other, join(dir, "run.json"));
+    writeRunRecord(dir, runRecord("20261225T000000Z-000000"));
+    assert.equal(readFileSync(other, "utf8"), "keep\n");
+    assert.match(readFileSync(join(dir, "run.json"), "utf8"), /20261225T000000Z-000000/);
+    assert.deepEqual(readdirSync(dir), ["run.json"]);
+  } finally {
+    rmSync(top, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+test("hook の記録は hooks/ を先に読み、ふつうのファイルでないものと大きすぎるものは、理由を付けて読まない（#439）", () => {
+  const runs = join(root, "hook-records");
+  const lines = (dir: string): string[] => {
+    const skipped: SkippedRecord[] = [];
+    const read = readStopHookLines(dir, skipped);
+    return [...read.map((line) => line.decision), ...skipped.map((s) => s.reason)];
+  };
+  const line = (decision: string): string =>
+    `${JSON.stringify({ time: "2026-01-01T00:00:00Z", runId: "r", sessionId: "s", maxBlocks: 3, decision, blocks: 0, problems: [] })}\n`;
+  // 前の版の hook は、すぐ下に書いた
+  const old = join(runs, "old");
+  mkdirSync(join(old, "hooks"), { recursive: true });
+  writeFileSync(join(old, "stop-hook.jsonl"), line("pass"));
+  assert.deepEqual(lines(old), ["pass"]);
+  writeFileSync(join(old, "hooks", "stop-hook.jsonl"), line("block"));
+  assert.deepEqual(lines(old), ["block"]);
+
+  const linked = join(runs, "linked");
+  mkdirSync(join(linked, "hooks"), { recursive: true });
+  linkSync(join(old, "stop-hook.jsonl"), join(linked, "hooks", "stop-hook.jsonl"));
+  assert.match(lines(linked).join(), /ふつうのファイルではない/);
+
+  const large = join(runs, "large");
+  mkdirSync(join(large, "hooks"), { recursive: true });
+  const file = join(large, "hooks", "stop-hook.jsonl");
+  writeFileSync(file, line("pass"));
+  truncateSync(file, HOOK_RECORDS_MAX_BYTES + 1);
+  assert.match(lines(large).join(), /MiB を超えている/);
 });

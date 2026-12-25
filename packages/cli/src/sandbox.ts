@@ -31,6 +31,7 @@ import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:p
 import { fileURLToPath } from "node:url";
 import { boundChild } from "./bounded-child.ts";
 import type { Mode, SandboxOutsideStage, SandboxSettings } from "./config.ts";
+import { HOOK_RECORDS_DIR } from "./config.ts";
 import {
   type LockFiles,
   type LockReader,
@@ -41,6 +42,7 @@ import {
   readLockFiles,
 } from "./lock-hosts.ts";
 import { isLink } from "./real-path.ts";
+import { makeDirInside } from "./safe-write.ts";
 import {
   type CacheStore,
   type CacheUse,
@@ -299,7 +301,7 @@ export type SandboxRecord = {
   readonly srt?: SrtUse;
   /** 段ごとに許した接続先 */
   readonly network: readonly { readonly stage: SandboxStage; readonly hosts: readonly string[] }[];
-  /** 書き込みを許した場所（コマンドの作業ディレクトリと、claude の段の claude と実行記録の場所のほか） */
+  /** 書き込みを許した場所（コマンドの作業ディレクトリと、claude の段の claude と hook の記録の場所のほか） */
   readonly writable: readonly string[];
   /**
    * 依存のキャッシュの置き場所を決める環境変数（#407）。moved：実行ごとの場所に移した。user：設定の sandbox.allowWrite が
@@ -329,6 +331,8 @@ export type WrappedCommand = {
 export type CommandWrapper = {
   /** サンドボックスの中で動かすか。設定の sandbox.outside の段なら false（包まずに、サンドボックスの外で動かしたことだけを記録する） */
   readonly inside: boolean;
+  /** 書ける場所を絞るか（enforce）。省略時は絞らない */
+  readonly limitsWrites?: boolean;
   /** sessionId は、claude の起動の ID（`--session-id` に渡したもの）。claude の段だけ */
   wrap(command: string, launch?: { readonly sessionId?: string }): Promise<WrappedCommand>;
 };
@@ -414,7 +418,7 @@ export type OpenSandboxOptions = {
   /** パックの lock ファイルを読む口（#421）。省略時は projectAbs のディスクの上のもの */
   readonly readLock?: LockReader;
   readonly env: NodeJS.ProcessEnv;
-  /** 実行記録の置き場所。作業役と評価役の hook が記録を書く */
+  /** 実行記録の置き場所。作業役と評価役の hook の記録（中の hooks/）だけを、中から書けるようにする */
   readonly runDir?: string;
   /** 前のセッションが残した依存のキャッシュの元を使う（`okloom eval` の採点。#407） */
   readonly reuseCache?: boolean;
@@ -1239,7 +1243,12 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     mode === "enforce" &&
     writable.some((root) => isInsidePath(realOrSelf(options.cwd ?? process.cwd()), root));
   const claudeDir = claudeHome(options.env);
-  const claudeWritable = options.runDir === undefined ? [] : [realOrSelf(options.runDir)];
+  // 実行記録のうち、中から書けるのは hook の記録だけ（#439）。srt はまだない場所への許可を飛ばすので、先に作る。
+  // claude の場所は、起動ごとに足す（claudeLaunchDirs。#441）
+  const claudeWritable =
+    options.runDir === undefined
+      ? []
+      : [realOrSelf(makeDirInside(options.runDir, HOOK_RECORDS_DIR))];
   const claudeDenyWrite = CLAUDE_PROTECTED.map((name) => join(claudeDir, name));
 
   const parts = {
@@ -1498,6 +1507,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     ];
     return {
       inside: true,
+      limitsWrites: mode === "enforce",
       wrap: async (command, launch = {}) => {
         const id = randomBytes(16).toString("base64url");
         if (mode === "enforce") ensureSrtTmpdir();

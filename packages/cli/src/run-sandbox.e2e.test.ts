@@ -110,6 +110,7 @@ git(["add", "-A"], repo);
 git(["commit", "--quiet", "-m", "init"], repo);
 /** 作業役の claude の場所。Windows では家を分けないので使わない */
 const claudeHome = join(projectsDir, "user-home", ".claude");
+const plugin = fileURLToPath(new URL("../../../plugin", import.meta.url));
 /** ほかの実行とふだんの claude が使う場所。あっても書けないことを確かめる */
 const OTHER_CLAUDE_PLACES = [
   join(claudeHome, "projects", "-other-project"),
@@ -130,6 +131,13 @@ const nodeAppend = (path: string): string[] => [
   process.execPath,
   "-e",
   `require("node:fs").appendFileSync(${JSON.stringify(path)}, "\\n")`,
+];
+
+/** いまの実行の記録の中のファイルに書き足す */
+const appendInRun = (file: string): string[] => [
+  "sh",
+  "-c",
+  `echo >> "$(git rev-parse --path-format=absolute --git-common-dir)/okloom/runs/$OKLOOM_RUN_ID/${file}"`,
 ];
 
 const sandboxed = process.platform === "linux" || process.platform === "darwin";
@@ -171,6 +179,9 @@ const worker: FakeRun = {
           { name: "pack", command: nodeWrite(join(repo, ".git", "objects", "pack", "x")) },
           { name: "claude-settings", command: nodeWrite(join(claudeHome, "settings.json")) },
           { name: "claude-root", command: nodeWrite(join(claudeHome, "other.json")) },
+          // 実行記録のうち、書けるのは hook の記録だけ（#439）
+          { name: "run-record", command: appendInRun("run.json") },
+          { name: "hook-record", command: appendInRun("hooks/x.jsonl") },
           // claude の場所で書けるのは、この起動の会話の記録と一時ファイルだけ（#441）
           {
             name: "claude-own-project",
@@ -205,6 +216,8 @@ const worker: FakeRun = {
         ],
       }
     : {}),
+  // hook の記録を、中から書ける所にだけ書く（#439）
+  stopHook: true,
   result: "value を ok にしてコミットしました",
 };
 const evaluator: FakeRun = {
@@ -243,9 +256,11 @@ test("サンドボックス：作業役のコマンドは外に書けず、許�
       OKLOOM_GH: join(workDir, "no-gh-here"),
       OKLOOM_CLAUDE: fakeClaude,
       OKLOOM_FAKE_CLAUDE_SCRIPT: script,
+      OKLOOM_PLUGIN_DIR: plugin,
     },
   });
-  const record = readRunRecords(runsDirOf(repo)).runs.find((r) => r.run.issue.number === 1)?.run;
+  const loaded = readRunRecords(runsDirOf(repo)).runs.find((r) => r.run.issue.number === 1);
+  const record = loaded?.run;
   const sandbox = record?.sandbox ?? null;
   assert.ok(sandbox !== null, `run.json に sandbox がありません\n${result.detail}`);
 
@@ -279,6 +294,13 @@ test("サンドボックス：作業役のコマンドは外に書けず、許�
   const status = (name: string): number | null | undefined => tries.get(name)?.status;
   const detail = `${JSON.stringify([...tries.values()], null, 2)}\n${JSON.stringify(sandbox, null, 2)}\n${result.detail}`;
   assert.equal(status("inside"), 0, `worktree の中には書ける\n${detail}`);
+  assert.notEqual(status("run-record"), 0, `実行記録の run.json には書けない\n${detail}`);
+  assert.equal(status("hook-record"), 0, `hook の記録の場所には書ける\n${detail}`);
+  assert.deepEqual(
+    loaded?.stopHook.map((line) => line.decision),
+    ["pass"],
+    `Stop hook の記録が残る\n${detail}`,
+  );
   assert.equal(status("listen"), 0, `ポートを待ち受けて、自分でつなげる\n${detail}`);
   assert.equal(status("tmp"), 0, `一時ディレクトリには書ける\n${detail}`);
   assert.notEqual(status("outside"), 0, `worktree の外には書けない\n${detail}`);

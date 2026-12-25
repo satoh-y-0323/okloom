@@ -39,6 +39,7 @@ import { projectLayerCommand } from "./init-project-layer.ts";
 import { scaffoldCommand, scaffoldVerifyCommand } from "./init-scaffold.ts";
 import { hasUnknownLanguage } from "./project-markers.ts";
 import { DEFAULT_RUNS, DEFAULT_TIMEOUT_SECONDS, READINESS_FILE } from "./readiness.ts";
+import { realRoot } from "./safe-write.ts";
 import {
   conflictsOf,
   diffStacks,
@@ -314,7 +315,7 @@ function confirm(root: string, output: Output, now: Date): number {
     );
     return 1;
   }
-  writeStackFile(root, { ...read.value, confirmedAt: now.toISOString() });
+  writeStackFile(realRoot(root), { ...read.value, confirmedAt: now.toISOString() });
   output.stdout(
     `${formatProjects(read.value.projects, [])}${STACK_FILE} を確定しました（${now.toISOString()}）。\n${nextSteps(read.value.projects, true)}`,
   );
@@ -636,7 +637,7 @@ export function initCommand(
     say(`--dry-run なので ${STACK_FILE} は書きません。\n`);
     return 0;
   }
-  writeStackFile(root, file);
+  writeStackFile(realRoot(root), file);
   const conflicts = conflictsOf(file);
   say(
     `${STACK_FILE} に書きました（未確認）。違う値を直し、okloom init --confirm で確定してください。${

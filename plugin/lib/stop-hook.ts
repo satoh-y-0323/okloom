@@ -393,6 +393,7 @@ export async function runStopHook(
       worker?.pocId ?? null,
       worker?.scaffold ?? false,
       worker?.firstE2e ?? false,
+      worker?.hookRecords ?? false,
     );
     mkdirSync(stateDir, { recursive: true });
   } catch (error) {

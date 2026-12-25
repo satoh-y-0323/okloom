@@ -10,7 +10,7 @@
  * アプリが起動しなくなる壊し方は「落ちた」に数えない。壊しても通ったままなら、別の案をもう 1 巡だけ試す。確かめられなかった
  * ことは「未確認」として返し、合格とは書かない。
  */
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isCheckConfigFile } from "./check-configs.ts";
 import type { OkloomConfig } from "./config.ts";
@@ -33,6 +33,7 @@ import { isDependencyFile } from "./project-markers.ts";
 import { type Executor, outcomeOf, verdictLabel } from "./readiness.ts";
 import { isPlainFileInside, staysInside } from "./real-path.ts";
 import type { FirstE2eCheckInput } from "./run.ts";
+import { writeInside } from "./safe-write.ts";
 import type { SandboxStage } from "./sandbox.ts";
 import { guardWorktree, needsBaseSetup, runGit, withSetupTurn } from "./worktree-guard.ts";
 import { dropLinks } from "./worktree-links.ts";
@@ -443,7 +444,8 @@ export async function checkFirstE2e(
           let run: Awaited<ReturnType<typeof e2e>>;
           try {
             // 置き換えの文字列の `$` を特別に扱わせない
-            writeFileSync(
+            writeInside(
+              dir,
               full,
               text.replace(breakage.original, () => breakage.replacement),
             );

@@ -41,7 +41,7 @@ function runHook(input: unknown, env: Record<string, string>) {
   const result = spawnSync(expand(hook.command), (hook.args ?? []).map(expand), {
     input: JSON.stringify(input),
     encoding: "utf8",
-    env: { ...cleanEnv(), CLAUDE_PLUGIN_ROOT: pluginRoot, ...env },
+    env: { ...cleanEnv(), CLAUDE_PLUGIN_ROOT: pluginRoot, OKLOOM_HOOK_RECORDS: "hooks", ...env },
     timeout: 60_000,
   });
   assert.equal(result.status, 0, `hook が失敗した: ${result.stderr}`);
@@ -130,7 +130,7 @@ test("作業役として起動されたら、未コミットで止め、上限�
   assert.match(third.systemMessage, /通しました/);
 
   const log = join(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "okloom");
-  const lines = readFileSync(join(log, "runs", "e2e-run", "stop-hook.jsonl"), "utf8")
+  const lines = readFileSync(join(log, "runs", "e2e-run", "hooks", "stop-hook.jsonl"), "utf8")
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line).decision);
@@ -140,7 +140,7 @@ test("作業役として起動されたら、未コミットで止め、上限�
 /** 記録（stop-hook.jsonl）の行 */
 function records(repo: string, runId: string): { decision: string; problems: string[] }[] {
   const log = join(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "okloom");
-  return readFileSync(join(log, "runs", runId, "stop-hook.jsonl"), "utf8")
+  return readFileSync(join(log, "runs", runId, "hooks", "stop-hook.jsonl"), "utf8")
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line));

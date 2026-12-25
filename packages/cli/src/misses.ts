@@ -11,9 +11,9 @@
  *   を付け、自動マージしない）。手元の作業ツリーとブランチは変えない。承認（マージ）するまで案は効かない
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { runClaude } from "./claude.ts";
@@ -52,6 +52,7 @@ import { type RunRecord, readRunRecords, runsDirOf } from "./records.ts";
 import { listFiles, readTextFile } from "./rule-checks.ts";
 import { RULES_FILE } from "./rule-sorting.ts";
 import { stamp } from "./rules.ts";
+import { writeInside } from "./safe-write.ts";
 import { type Permission, TRUSTED_PERMISSIONS, userNameCheck } from "./trust.ts";
 import { runGit } from "./worktree-guard.ts";
 import { discardScratchWorktree } from "./worktree-removal.ts";
@@ -580,8 +581,8 @@ export async function missesCommand(options: MissesOptions, output: Output): Pro
       );
       return 0;
     }
-    mkdirSync(dirname(rulesPath), { recursive: true });
-    writeFileSync(
+    writeInside(
+      worktree,
       rulesPath,
       appendMissRules(rulesText, survivors, candidates, now.toISOString().slice(0, 10)),
     );

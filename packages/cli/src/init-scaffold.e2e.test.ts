@@ -20,7 +20,7 @@ import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
 import { git, scaffoldFixture, stackFile } from "./testing/scaffold-e2e-fixture.ts";
 
-const fixture = scaffoldFixture("okloom-scaffold-e2e-");
+const fixture = scaffoldFixture("okloom-scaffold-e2e-", undefined, true);
 const { remote, user, main } = fixture.repo("node", {
   "README.md": "# memo app\n",
   ".okloom/stack.json": stackFile({

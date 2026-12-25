@@ -12,8 +12,8 @@
  * 理由に添える（docs/decisions.md「#426」）
  */
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
-import { extname, join } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, extname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { boundChild, boundNote } from "./bounded-child.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
@@ -25,6 +25,7 @@ import {
   sweepLeftoverProcesses,
 } from "./leftover-processes.ts";
 import { createOutputRedactor } from "./redact.ts";
+import { writeInside } from "./safe-write.ts";
 import { type CommandWrapper, quoteArgv, type SandboxSession } from "./sandbox.ts";
 
 export type ToolRun =
@@ -204,7 +205,11 @@ function spawnTool(
       stdout = redact(stdout);
       stderr = redactLog(stderr);
       const shown = redactLog(stdout);
-      writeFileSync(options.logPath, `$ ${argv.join(" ")}\n${shown}\n--- stderr ---\n${stderr}`);
+      writeInside(
+        dirname(options.logPath),
+        options.logPath,
+        `$ ${argv.join(" ")}\n${shown}\n--- stderr ---\n${stderr}`,
+      );
       const tailOf = (text: string): string => text.trim().slice(-1000);
       if (spawnError !== null) {
         resolvePromise({

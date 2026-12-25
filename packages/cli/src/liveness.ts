@@ -8,9 +8,10 @@
  * 分からない。PID が別のプロセスに使い回されていると「動いている」になるが、それは消さない側の誤りなので許す。
  * OS の起動時刻は `os.uptime()`、PID の確かめは `process.kill(pid, 0)` で、どちらも Windows・Linux・macOS で動く。
  */
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { hostname, uptime } from "node:os";
 import { join } from "node:path";
+import { writeJsonInside } from "./safe-write.ts";
 
 export const PROCESS_FILE = "process.json";
 export const PROCESS_MARK_VERSION = 1;
@@ -45,10 +46,7 @@ export function currentProcessMark(startedAt: Date = new Date()): ProcessMark {
 
 /** dir に、いまのプロセスの印を書く */
 export function writeProcessMark(dir: string, startedAt: Date = new Date()): void {
-  writeFileSync(
-    join(dir, PROCESS_FILE),
-    `${JSON.stringify(currentProcessMark(startedAt), null, 2)}\n`,
-  );
+  writeJsonInside(dir, PROCESS_FILE, currentProcessMark(startedAt));
 }
 
 /** dir の印を読む。ない・読めない・形が違えば null */

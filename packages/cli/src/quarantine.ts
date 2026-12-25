@@ -7,7 +7,7 @@
  * （`QUARANTINE_KINDS`）で戻ったら、隔離のラベル（github.ts の LABEL_QUARANTINED）を付けて取り込まなくする。
  * 人がラベルを外すと、次の `okloom run` でまた取り込む。
  *
- * claude が無い・未ログインは、Issue ではなく機械の問題で、どの Issue でも同じく失敗する。隔離しても
+ * claude が無い・未ログイン・入っている okloom のプラグインが古いのは、Issue ではなく機械の問題で、どの Issue でも同じく失敗する。隔離しても
  * 直らず、Issue を 1 件ずつ隔離していくだけなので、戻すが数えない。
  *
  * 作業役の起動の前に Okloom が worktree で動かす設定の setup のコマンドが落ちた実行（`SETUP_FAILURE_KIND`）も、
@@ -22,6 +22,7 @@ import { redactBeforeCut } from "./redact.ts";
 export const ENVIRONMENT_FAILURE_KINDS: readonly string[] = [
   "not_found",
   "not_logged_in",
+  "plugin_outdated",
   "crashed",
   "invalid_output",
 ];

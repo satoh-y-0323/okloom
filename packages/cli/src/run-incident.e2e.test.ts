@@ -526,7 +526,7 @@ test("障害の Issue：調査キットの情報源から集めて個人情報�
   }
 
   // 元のファイルの読み取りは、作業役（Read と cat）も評価役（Grep）も hook が止め、記録と検査に数える。伏せた写しは読める
-  const hookLines = readFileSync(join(runDir, "pre-tool-use-hook.jsonl"), "utf8")
+  const hookLines = readFileSync(join(runDir, "hooks", "pre-tool-use-hook.jsonl"), "utf8")
     .trim()
     .split("\n")
     .map(

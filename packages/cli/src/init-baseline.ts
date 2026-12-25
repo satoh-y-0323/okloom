@@ -35,6 +35,7 @@ import {
   verdictLabel,
   writeReadinessFile,
 } from "./readiness.ts";
+import { realRoot } from "./safe-write.ts";
 import { withUncheckedCommand } from "./sandbox-enforce.ts";
 import type { Evidence, Project } from "./stack.ts";
 import { readStackFile, STACK_FILE } from "./stack.ts";
@@ -349,13 +350,18 @@ export async function baselineInitCommand(
         },
       });
     }
-    for (const { path, file } of recorded) writeBaselineFile(projectDir(options.root, path), file);
+    for (const { path, file } of recorded)
+      writeBaselineFile(realRoot(projectDir(options.root, path)), file);
     if (recorded.length > 0) {
-      writeReadinessFile(options.root, addBaselineCommands(options.root, readiness.value));
+      writeReadinessFile(
+        realRoot(options.root),
+        addBaselineCommands(options.root, readiness.value),
+      );
       // 書いた記録と報告をそのままコミットしても、プロジェクトの整形の確かめが落ちないように整える（#194）
       formatted = await formatInitFiles({
         localDir: options.root,
         worktreeDir: join(worktree.dir, worktree.rootInRepo),
+        worktreeRoot: worktree.dir,
         files: [
           READINESS_FILE,
           ...recorded.map(({ path }) =>

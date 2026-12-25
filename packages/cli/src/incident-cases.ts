@@ -21,15 +21,7 @@
  *   case.json だけをプロジェクトの整形のコマンドで整えてコミットし、push して `okloom:needs-review` の PR を作る。
  *   自動マージしない。手元の作業ツリーとブランチは変えない
  */
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -56,6 +48,7 @@ import { isLocalPullRequestUrl } from "./local-forge.ts";
 import { openForge } from "./open-forge.ts";
 import { inspectRepository, shellExecutor } from "./readiness.ts";
 import { type LoadedRun, readRunRecords, runsDirOf } from "./records.ts";
+import { writeInside, writeJsonInside } from "./safe-write.ts";
 import { runGit } from "./worktree-guard.ts";
 import { discardScratchWorktree } from "./worktree-removal.ts";
 
@@ -610,10 +603,9 @@ async function createCasePullRequest(input: {
     const caseInProject = `${EVAL_DIR}/${draft.id}`;
     const caseInRepo = projectDir === "." ? caseInProject : `${projectDir}/${caseInProject}`;
     const caseAbs = join(projectAbs, ...caseInProject.split("/"));
-    mkdirSync(join(caseAbs, REPRO_DIR), { recursive: true });
-    writeFileSync(join(caseAbs, EVAL_CASE_FILE), `${JSON.stringify(draft.caseFile, null, 2)}\n`);
-    writeFileSync(join(caseAbs, EVAL_ISSUE_FILE), draft.issueText);
-    for (const r of draft.repro) writeFileSync(join(caseAbs, ...r.from.split("/")), r.content);
+    writeJsonInside(worktree, join(caseAbs, EVAL_CASE_FILE), draft.caseFile);
+    writeInside(worktree, join(caseAbs, EVAL_ISSUE_FILE), draft.issueText);
+    for (const r of draft.repro) writeInside(worktree, join(caseAbs, r.from), r.content);
     const formatting = await formatCaseFile({
       worktree,
       projectAbs,

@@ -209,7 +209,7 @@ test("合格：テストを動かし直しても書き換えにならず、判�
     Object.keys(call.env)
       .filter((key) => !testEnv.has(key))
       .sort(),
-    ["OKLOOM_CLAUDE"],
+    ["OKLOOM_CLAUDE", "OKLOOM_HOOK_RECORDS"],
   );
 
   // プロンプト：完了条件・Issue・差分・ゲートの結果だけ

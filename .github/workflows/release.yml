@@ -19,8 +19,8 @@ jobs:
   check:
     name: check (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
-    # .github/workflows/ci.yml の check と同じ上限。止まったかはテストの進みで見分け、ジョブの上限は安全の上限としてだけ使う（docs/decisions.md「#317」）
-    timeout-minutes: 45
+    # .github/workflows/ci.yml の check と同じ上限。止まったかはテストの進みで見分け、ジョブの上限は安全の上限としてだけ使う（docs/decisions.md「#317」「#439」）
+    timeout-minutes: 90
     strategy:
       fail-fast: true
       # .github/workflows/ci.yml の check から macOS だけを外した組み合わせ。手順（steps）は同じにする（scripts/workflows.test.ts が確かめる）。

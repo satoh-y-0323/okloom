@@ -326,7 +326,7 @@ test("作業役が何も変えなければ、check が落ちる（依存がな�
   assert.ok(runDir, result.detail);
 
   // Stop hook は動いたが、check を動かさずに通した
-  const stopRecords = readFileSync(join(runDir, "stop-hook.jsonl"), "utf8")
+  const stopRecords = readFileSync(join(runDir, "hooks", "stop-hook.jsonl"), "utf8")
     .split("\n")
     .filter(Boolean)
     .map((line) => JSON.parse(line) as { decision: string; problems: string[] });
@@ -379,7 +379,7 @@ test("setup：作業役を起動する前に worktree で setup を動かし、S
   const runDir = join(runsDirOf(user), run.runId);
   assert.match(readFileSync(join(runDir, "setup", "setup-1.log"), "utf8"), /setup: installed/);
   // Stop hook は check（deps-check を含む）を動かし、依存があるので通した
-  const stopRecords = readFileSync(join(runDir, "stop-hook.jsonl"), "utf8")
+  const stopRecords = readFileSync(join(runDir, "hooks", "stop-hook.jsonl"), "utf8")
     .split("\n")
     .filter(Boolean)
     .map((line) => JSON.parse(line) as { decision: string; problems: string[] });

@@ -10,7 +10,7 @@
  * ファイルは中から書けるので、ランナーは形を確かめ、頼んだ入力の出力だけを使う。どの入力をどう記録に書くかは
  * ランナーの側で決める
  */
-import { lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -23,6 +23,7 @@ import {
 } from "./baseline.ts";
 import { executeCommand } from "./gate.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
+import { makeDirInside, writeInside } from "./safe-write.ts";
 import { quoteArgv, type SandboxSession } from "./sandbox.ts";
 
 /** 依頼と結果のファイルの名前（出力先のディレクトリの中） */
@@ -156,11 +157,11 @@ export function sandboxedRounds(options: {
       writable: [resultDir],
     });
     if (wrapper === null) return runRounds(request);
-    mkdirSync(resultDir, { recursive: true });
+    makeDirInside(outDir, ROUNDS_RESULT_DIR);
     const requestFile = join(outDir, ROUNDS_REQUEST_FILE);
     const resultFile = join(resultDir, ROUNDS_RESULT_FILE);
     const { env, ...body } = request;
-    writeFileSync(requestFile, JSON.stringify(body));
+    writeInside(outDir, ROUNDS_REQUEST_FILE, JSON.stringify(body));
     const exit = await executeCommand(
       quoteArgv([process.execPath, childEntry(), requestFile, resultFile]),
       request.projectAbs,

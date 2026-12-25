@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -101,6 +113,52 @@ test("コメントは報告のファイルに追記し、Okloom のコメント�
       ["2 つめ", LOCAL_LOGIN],
     ],
   );
+});
+
+test("報告は、開いて見ている間も書き足し、リンクなら先を変えずに、前の報告を失わない（#439）", () => {
+  const repo = repoWithCommit("reports");
+  const forge = new LocalForge({ repoRoot: repo, projectDir: ".", issueLabels: [] });
+  forge.comment(1, passedText("1 つめ"));
+  const file = forge.reportFileOf(1);
+  const fd = openSync(file, "r");
+  try {
+    forge.comment(1, passedText("2 つめ"));
+  } finally {
+    closeSync(fd);
+  }
+  assert.match(readFileSync(file, "utf8"), /1 つめ[\s\S]*2 つめ/);
+  // 別の名前でも見えるファイル：中身を引き継いで置き換える
+  const other = join(workDir, "other.md");
+  linkSync(file, other);
+  forge.comment(1, passedText("3 つめ"));
+  assert.match(readFileSync(file, "utf8"), /1 つめ[\s\S]*2 つめ[\s\S]*3 つめ/);
+  assert.doesNotMatch(readFileSync(other, "utf8"), /3 つめ/);
+  // リンク：先を変えずに、ふつうのファイルに替えたことを書く
+  rmSync(file);
+  const elsewhere = join(workDir, "elsewhere");
+  mkdirSync(elsewhere);
+  symlinkSync(elsewhere, file, "junction");
+  forge.comment(1, passedText("4 つめ"));
+  assert.match(readFileSync(file, "utf8"), /このファイルはリンクだった[\s\S]*4 つめ/);
+  assert.deepEqual(readdirSync(elsewhere), []);
+  // 報告を書けなければ、状態も進めない
+  rmSync(file);
+  mkdirSync(file);
+  assert.throws(() => forge.comment(1, passedText("5 つめ")));
+  assert.equal(forge.issueComments(1).comments.length, 4);
+});
+
+test("報告の場所にふつうのファイルでないものがあれば、読まずに置き換える（#439）", {
+  skip: process.platform === "win32",
+}, () => {
+  const repo = repoWithCommit("report-fifo");
+  const forge = new LocalForge({ repoRoot: repo, projectDir: ".", issueLabels: [] });
+  forge.comment(1, passedText("1 つめ"));
+  const file = forge.reportFileOf(1);
+  rmSync(file);
+  assert.equal(spawnSync("mkfifo", [file]).status, 0);
+  forge.comment(1, passedText("2 つめ"));
+  assert.match(readFileSync(file, "utf8"), /2 つめ/);
 });
 
 test("手元の PR は、ブランチが残れば開いている・ベースに取り込めばマージ済み・消せば閉じた", () => {

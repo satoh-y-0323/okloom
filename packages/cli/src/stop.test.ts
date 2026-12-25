@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -15,6 +15,7 @@ import {
   readStop,
   type StopReader,
   type StopRecord,
+  writeLocalStop,
 } from "./stop.ts";
 import type { Permission } from "./trust.ts";
 
@@ -177,6 +178,20 @@ test("手元の合図：ファイルの止めた人・時刻・理由を読み�
   );
   // GitHub を読まない（--status --local）
   assert.equal(readStop(ok, null).signals.length, 1);
+});
+
+test("手元の合図は、git の共通ディレクトリの下の okloom を別の場所へのリンクにしていても書ける（#439）", () => {
+  const common = join(dir, "linked-git");
+  const elsewhere = join(dir, "linked-okloom");
+  mkdirSync(common);
+  mkdirSync(elsewhere);
+  symlinkSync(elsewhere, join(common, "okloom"), "junction");
+  writeLocalStop(join(common, "okloom", "STOP"), {
+    by: "a",
+    at: "2026-12-14T00:00:00Z",
+    reason: "見直す",
+  });
+  assert.equal(readLocalStop(join(elsewhere, "STOP"))?.reason, "見直す");
 });
 
 test("区切りの guard：合図がなければ null、あれば区切りと見つけた時刻を付ける。無視した合図の警告は 1 回だけ", () => {
