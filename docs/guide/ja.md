@@ -1073,7 +1073,7 @@ okloom dashboard --layer company --from https://github.com/acme/okloom-company.g
 | 書き換える操作（`okloom run` など）が始まらずに止まる | 動いている okloom の版に脆弱性がある（npm のレジストリの deprecate の文で見分ける） | `npm install -g okloom` で新しい版を入れる |
 | `okloom run` が「プラグインが、この okloom より古い版」と言って、作業役の起動の直後に止まる | okloom だけを上げて、Claude Code のプラグインを上げていない（サンドボックスの enforce のとき） | `claude plugin update okloom@okloom` で上げる。okloom とプラグインは一緒に上げる |
 | `okloom init` が「`.okloom` がリンクなので、先に書かずに止めました」と言う | プロジェクトの `.okloom` を、別の場所へのリンクにしている | `.okloom` をふつうのディレクトリに戻す。プロジェクトのディレクトリそのものは、リンクでもよい |
-| 評価セットの事例が「実体がリポジトリの外にあります」「git が管理していません」などで使えない | 事例のファイル（`files.json` と `checks` の `files`）か、`.okloom/evals` などの途中のディレクトリがリンクで、このリポジトリの git が管理していないファイルか、秘密らしいファイルを指している | 共有するファイルをリポジトリの中に置いて `git add` する。`.okloom/evals` は、リポジトリの外へのリンクにしない |
+| 評価セットの事例が「実体がリポジトリの外にあります」「git が管理していません」などで使えない | 事例のファイル（`case.json`・`issue.md`・`files.json` と、`files` に書いたもの）か、`.okloom/evals` などの途中のディレクトリがリンクで、このリポジトリの git が管理していないファイルか、秘密らしいファイルを指している | 共有するファイルをリポジトリの中に置いて `git add` する。`.okloom/evals` は、リポジトリの外へのリンクにしない |
 
 ### 6.2 `okloom failures` の読み方
 

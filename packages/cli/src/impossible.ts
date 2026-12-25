@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { type EvalResult, readEvalResult } from "./eval.ts";
-import { EVAL_DIR, EVAL_ISSUE_FILE } from "./eval-set.ts";
+import { EVAL_DIR, EVAL_ISSUE_FILE, readCaseText } from "./eval-set.ts";
 import { causeLabel, type FailureItem } from "./failure-causes.ts";
 import { analyzeEval } from "./failures.ts";
 import { evalRunsDirOf, evalsDirOf, type LoadedRun, readRunRecords } from "./records.ts";
@@ -505,10 +505,10 @@ function readWorkerPrompt(runDir: string): string | null {
   }
 }
 
-/** 事例の issue.md（いまの評価セット）。なければ null */
+/** 事例の issue.md（いまの評価セット）。ないか、使えないリンクなら null */
 function readCaseBody(projectAbs: string, caseId: string): string | null {
-  const file = join(projectAbs, EVAL_DIR, caseId, EVAL_ISSUE_FILE);
-  return existsSync(file) ? readFileSync(file, "utf8") : null;
+  const read = readCaseText(join(projectAbs, EVAL_DIR, caseId), EVAL_ISSUE_FILE);
+  return "text" in read ? read.text : null;
 }
 
 /** 事例の case.json の base（run.json がないときの代わり）。読めなければ null */

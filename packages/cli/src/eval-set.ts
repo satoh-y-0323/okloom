@@ -389,11 +389,22 @@ export function gitCommitExists(dir: string): CommitExists {
     }).status === 0;
 }
 
-function readText(path: string): string | null {
+/**
+ * 事例の定義のファイル（case.json・issue.md・files.json）の文。なければ text が null。リンクなら、事例のファイルと同じ条件
+ * （fixtureSource）のときだけ読む
+ */
+export function readCaseText(
+  caseDir: string,
+  name: string,
+): { readonly text: string | null } | { readonly problem: string } {
+  if (lstatSync(join(caseDir, name), { throwIfNoEntry: false }) === undefined)
+    return { text: null };
+  const source = fixtureSource(caseDir, name);
+  if ("problem" in source) return source;
   try {
-    return readFileSync(path, "utf8").replace(/^\uFEFF/, "");
+    return { text: readFileSync(source.path, "utf8").replace(/^\uFEFF/, "") };
   } catch {
-    return null;
+    return { text: null };
   }
 }
 
@@ -417,7 +428,17 @@ export function readEvalSet(
   for (const entry of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
     if (!entry.isDirectory()) continue;
     const caseDir = join(dir, entry.name);
-    const text = readText(join(caseDir, EVAL_CASE_FILE));
+    const definitions = [EVAL_CASE_FILE, EVAL_ISSUE_FILE, EVAL_FILES_FILE].map((name) =>
+      readCaseText(caseDir, name),
+    );
+    const unusable = definitions.flatMap((read) => ("problem" in read ? [read.problem] : []));
+    if (unusable.length > 0) {
+      cases.push({ id: entry.name, case: null, problems: unusable });
+      continue;
+    }
+    const [text = null, issueText = null, filesText = null] = definitions.map((read) =>
+      "text" in read ? read.text : null,
+    );
     let json: unknown;
     if (text === null) {
       cases.push({ id: entry.name, case: null, problems: [`${EVAL_CASE_FILE}: ありません`] });
@@ -435,7 +456,7 @@ export function readEvalSet(
       });
       continue;
     }
-    const result = parseEvalCase(entry.name, json, readText(join(caseDir, EVAL_ISSUE_FILE)));
+    const result = parseEvalCase(entry.name, json, issueText);
     if (result.case !== null && !commitExists(result.case.base)) {
       cases.push({
         id: entry.name,
@@ -465,7 +486,6 @@ export function readEvalSet(
       continue;
     }
     // 前準備のファイル（M5 #179）
-    const filesText = readText(join(caseDir, EVAL_FILES_FILE));
     if (filesText === null) {
       cases.push({ ...result, case: { ...result.case, dir: caseDir } });
       continue;

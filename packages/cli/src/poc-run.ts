@@ -1104,24 +1104,6 @@ export function removePrototypes(
   const add = (branch: string, part: PrototypePart): void => {
     parts.set(branch, [...(parts.get(branch) ?? []), part]);
   };
-  for (const line of git(["ls-remote", "--heads", "origin"], repoRoot).split("\n")) {
-    const [tip = "", ref = ""] = line.split("\t");
-    const branch = ref.slice("refs/heads/".length);
-    if (!ref.startsWith(prefix) || !matches(branch)) continue;
-    add(branch, {
-      where: "origin のブランチ",
-      hold: isOurs(branch, tip) ? null : moved(branch),
-      how: () => ({ text: `git push origin --delete ${branch}`, force: false }),
-      remove: () => {
-        // 確かめた後に進んでいれば、消さずに失敗させる
-        const pushed = runGit(
-          ["push", "--quiet", `--force-with-lease=${ref}:${tip}`, "origin", `:${ref}`],
-          { cwd: repoRoot },
-        );
-        if (pushed.status !== 0) throw new Error(pushed.stderr.trim());
-      },
-    });
-  }
   // 手元の worktree とブランチ（作れなかった試作は、調べられるよう worktree を残していた）
   const localTips = new Map(
     git(["for-each-ref", "--format=%(objectname) %(refname)", prefix.replace(/-$/, "-*")], repoRoot)
@@ -1133,6 +1115,10 @@ export function removePrototypes(
       ])
       .filter(([branch]) => matches(branch)),
   );
+  const localTipOf = (branch: string): string =>
+    runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], {
+      cwd: repoRoot,
+    }).stdout.trim();
   for (const entry of git(["worktree", "list", "--porcelain"], repoRoot).split("\n\n")) {
     const path = /^worktree (.+)$/m.exec(entry)?.[1];
     const branch = /^branch refs\/heads\/(.+)$/m.exec(entry)?.[1];
@@ -1146,7 +1132,7 @@ export function removePrototypes(
     };
     const problemOf = (): string | null => {
       if (!ours) return "Okloom の worktree ではない所で取り出されています";
-      if (!isOurs(branch, tip)) return moved(branch);
+      if (!isOurs(branch, tip) || localTipOf(branch) !== tip) return moved(branch);
       try {
         check(() =>
           withPocEvidence(
@@ -1180,7 +1166,12 @@ export function removePrototypes(
         }
         return { text: `${command} --force`, force: true };
       },
-      remove: () => removeWorktree(repoRoot, path, { force: true }),
+      remove: () => {
+        // 確かめてからここまでの間に、利用者が何か書いたかもしれない
+        const problem = problemOf();
+        if (problem !== null) throw new Error(problem);
+        removeWorktree(repoRoot, path, { force: true });
+      },
     });
   }
   for (const [branch, tip] of localTips) {
@@ -1189,7 +1180,26 @@ export function removePrototypes(
       hold: isOurs(branch, tip) ? null : moved(branch),
       how: () => ({ text: `git branch -D ${branch}`, force: false }),
       remove: () => {
+        if (localTipOf(branch) !== tip) throw new Error(moved(branch));
         git(["branch", "-D", branch], repoRoot);
+      },
+    });
+  }
+  for (const line of git(["ls-remote", "--heads", "origin"], repoRoot).split("\n")) {
+    const [tip = "", ref = ""] = line.split("\t");
+    const branch = ref.slice("refs/heads/".length);
+    if (!ref.startsWith(prefix) || !matches(branch)) continue;
+    add(branch, {
+      where: "origin のブランチ",
+      hold: isOurs(branch, tip) ? null : moved(branch),
+      how: () => ({ text: `git push origin --delete ${branch}`, force: false }),
+      remove: () => {
+        // 確かめた後に進んでいれば、消さずに失敗させる
+        const pushed = runGit(
+          ["push", "--quiet", `--force-with-lease=${ref}:${tip}`, "origin", `:${ref}`],
+          { cwd: repoRoot },
+        );
+        if (pushed.status !== 0) throw new Error(pushed.stderr.trim());
       },
     });
   }
@@ -1229,7 +1239,7 @@ export function removePrototypes(
   return { removed: removed.sort(), kept: kept.sort() };
 }
 
-/** 試作 1 つの、消すものの 1 つ（origin のブランチ・worktree・手元のブランチ。この順に消す） */
+/** 試作 1 つの、消すものの 1 つ（worktree・手元のブランチ・origin のブランチ。この順に消し、消せなければ後ろも残す） */
 type PrototypePart = {
   readonly where: string;
   /** 残す理由。消してよければ null */

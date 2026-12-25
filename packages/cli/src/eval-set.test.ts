@@ -442,6 +442,60 @@ test("fixtureSource：共有のためのリンクは、実体がリポジトリ�
   assert.match(JSON.stringify(fixtureSource(caseDir, "in/a.txt")), /設定を読めず/);
 });
 
+test("readEvalSet：issue.md・case.json・files.json のリンクにも、事例のファイルと同じ条件を当てる（#439）", (t) => {
+  const project = join(workDir, "linked-definitions");
+  const dirOf = (id: string): string => join(project, ...EVAL_DIR.split("/"), id);
+  const names = ["issue.md", "case.json", "files.json"];
+  write(project, {
+    "shared/issue.md": "共有の本文",
+    "shared/case.json": JSON.stringify(valid()),
+    "shared/files.json": JSON.stringify([{ from: "a.txt", to: "a.txt" }]),
+    "shared/.env": "A=fake",
+    "shared/new.md": "管理外",
+  });
+  for (const id of ["ok", "secret", "untracked"]) write(dirOf(id), { "a.txt": "a" });
+  spawnSync("git", ["init", "--quiet"], { cwd: project });
+  spawnSync("git", ["add", "--force", ...names.map((n) => `shared/${n}`), "shared/.env"], {
+    cwd: project,
+  });
+  const link = (id: string, name: string, to: string): void =>
+    symlinkSync(join(project, "shared", to), join(dirOf(id), name), "file");
+  try {
+    for (const name of names) {
+      link("ok", name, name);
+      link("secret", name, ".env");
+      link("untracked", name, "new.md");
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+    return t.skip("ファイルのシンボリックリンクを作る権限がない");
+  }
+  const { cases } = readEvalSet(project, always);
+  const [ok, secret, untracked] = cases;
+  assert.deepEqual(ok?.problems, []);
+  assert.equal(ok?.case?.body, "共有の本文");
+  for (const [read, reason] of [
+    [secret, /秘密らしいファイル（\.env）/],
+    [untracked, /git が管理していません/],
+  ] as const) {
+    assert.equal(read?.case, null);
+    assert.equal(read?.problems.length, 3);
+    for (const problem of read?.problems ?? []) assert.match(problem, reason);
+  }
+});
+
+test("readEvalSet：評価セットの置き場所がリポジトリの外へのリンクなら、理由を示して使わない（#439）", () => {
+  const project = join(workDir, "outside-evals");
+  const outside = join(workDir, "outside-evals-target");
+  write(outside, { "x/case.json": JSON.stringify(valid()), "x/issue.md": "外の本文" });
+  mkdirSync(join(project, ".okloom"), { recursive: true });
+  spawnSync("git", ["init", "--quiet"], { cwd: project });
+  symlinkSync(outside, join(project, ...EVAL_DIR.split("/")), "junction");
+  const [read] = readEvalSet(project, always).cases;
+  assert.equal(read?.case, null);
+  assert.match(read?.problems.join("\n") ?? "", /issue\.md の実体がリポジトリの外にあります/);
+});
+
 test("fixtureSource：評価セットの置き場所が別のリポジトリへのリンクなら、中のファイルは使わない（#439）", () => {
   const project = join(workDir, "linked-evals");
   const other = join(workDir, "linked-evals-other");
