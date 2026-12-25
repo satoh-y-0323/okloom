@@ -42,6 +42,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { passedReadTokens, READ_TOKENS_ENV } from "./config.ts";
 import { dropsGitSettings, withoutGitCredentials } from "./git-env.ts";
+import { isSecretEnvName } from "./redact.ts";
 
 /** クラウドの種類（claude の認証のために残す単位） */
 export type Cloud = "aws" | "google" | "azure" | "cloudflare" | "other";
@@ -128,6 +129,11 @@ export const CLOUD_CREDENTIAL_ENV: Readonly<Record<string, Cloud>> = {
   APPLE_API_ISSUER: "other",
   // パッケージの公開だけに使うもの（#418）。読み取りの別名は効かない
   GEM_HOST_API_KEY: "other",
+  GEM_HOST_OTP_CODE: "other",
+  GRADLE_PUBLISH_KEY: "other",
+  GRADLE_PUBLISH_SECRET: "other",
+  HEX_OTP: "other",
+  NPM_CONFIG_OTP: "other",
   HATCH_INDEX_AUTH: "other",
   FLIT_PASSWORD: "other",
   COCOAPODS_TRUNK_TOKEN: "other",
@@ -165,8 +171,21 @@ export const READ_ALIAS_PREFIX = "OKLOOM_READ_";
 const REGISTRY_READ_ENV: readonly string[] = [
   "NPM_TOKEN",
   "NODE_AUTH_TOKEN",
+  // npm・pnpm・Yarn（v1）の設定を環境変数で上書きする形。`_auth`・`_authToken`・`_password` と、レジストリごとの形
   "NPM_CONFIG_TOKEN",
   "npm_config_//*",
+  "npm_config__auth",
+  "npm_config__auth*",
+  "npm_config__password",
+  "pnpm_config_//*",
+  "pnpm_config__auth",
+  "pnpm_config__auth*",
+  "pnpm_config__password",
+  "yarn_//*",
+  "yarn__auth",
+  "yarn__auth*",
+  "yarn__password",
+  "BUN_CONFIG_TOKEN",
   "YARN_NPM_AUTH_TOKEN",
   "YARN_NPM_AUTH_IDENT",
   "CARGO_REGISTRY_TOKEN",
@@ -241,9 +260,12 @@ const CLAUDE_PROVIDERS: readonly (readonly [string, Cloud])[] = [
 const truthy = (value: string | undefined): boolean =>
   value !== undefined && value !== "" && value !== "0" && value.toLowerCase() !== "false";
 
+/** どの OS でも、読む道具が大文字小文字を区別しない環境変数の頭（npm・pnpm・Yarn の設定。docs/decisions.md「#460」） */
+const CASELESS_PREFIX = /^(?:p?npm_config_|yarn_)/i;
+
 /** 環境変数の名前を比べる形。Windows の環境変数の名前は大文字小文字を区別しない */
 function keyOf(name: string, platform: NodeJS.Platform): string {
-  return platform === "win32" ? name.toUpperCase() : name;
+  return platform === "win32" || CASELESS_PREFIX.test(name) ? name.toUpperCase() : name;
 }
 
 function matchesName(
@@ -258,6 +280,18 @@ function matchesName(
       ? key === head
       : key.length > head.length + tail.length && key.startsWith(head) && key.endsWith(tail);
   });
+}
+
+/** 名前の頭の後ろが利用者の決めた名前のもの（Gradle のプロジェクトのプロパティ）。秘密らしい名前だけを除く */
+const NAMED_REGISTRY_PREFIX = "ORG_GRADLE_PROJECT_";
+
+/** パッケージのレジストリの、依存を読むのにも公開にも使う環境変数か */
+function isRegistryName(name: string, platform: NodeJS.Platform): boolean {
+  return (
+    matchesName(REGISTRY_READ_ENV, name, platform) ||
+    (keyOf(name, platform).startsWith(NAMED_REGISTRY_PREFIX) &&
+      isSecretEnvName(name.slice(NAMED_REGISTRY_PREFIX.length)))
+  );
 }
 
 export type ReadTokens = {
@@ -284,7 +318,7 @@ export function readTokensOf(
       .map(([name]) => name)
       .filter(
         (name) =>
-          matchesName(REGISTRY_READ_ENV, name, platform) &&
+          isRegistryName(name, platform) &&
           !aliases.has(keyOf(name, platform)) &&
           !already.has(keyOf(name, platform)),
       )
@@ -294,7 +328,7 @@ export function readTokensOf(
       .filter(
         (name) =>
           keyOf(name, platform).startsWith(READ_ALIAS_PREFIX) &&
-          !matchesName(REGISTRY_READ_ENV, name.slice(READ_ALIAS_PREFIX.length), platform),
+          !isRegistryName(name.slice(READ_ALIAS_PREFIX.length), platform),
       )
       .sort(),
   };
@@ -310,8 +344,7 @@ function readAliases(
     if (value === undefined || value === "") continue;
     if (!keyOf(alias, platform).startsWith(READ_ALIAS_PREFIX)) continue;
     const name = alias.slice(READ_ALIAS_PREFIX.length);
-    if (matchesName(REGISTRY_READ_ENV, name, platform))
-      aliases.set(keyOf(name, platform), { name, value });
+    if (isRegistryName(name, platform)) aliases.set(keyOf(name, platform), { name, value });
   }
   return aliases;
 }
@@ -399,7 +432,7 @@ export function withoutCloudCredentials(
   const aliases = passing ? readAliases(env, platform) : new Map<string, never>();
   const already = new Set(
     (passing ? passedReadTokens(env) : [])
-      .filter((name) => matchesName(REGISTRY_READ_ENV, name, platform))
+      .filter((name) => isRegistryName(name, platform))
       .map((name) => keyOf(name, platform)),
   );
   const passed: string[] = [];
@@ -408,7 +441,7 @@ export function withoutCloudCredentials(
   for (const [name, value] of Object.entries(withoutGitCredentials(env, platform))) {
     const key = keyOf(name, platform);
     if (key === READ_TOKENS_ENV || aliases.has(key)) continue;
-    if (matchesName(REGISTRY_READ_ENV, name, platform)) {
+    if (isRegistryName(name, platform)) {
       if (already.has(key)) {
         result[name] = value;
         passed.push(name);

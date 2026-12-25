@@ -157,6 +157,11 @@ const NEVER_PASSED = [
   "PDM_PUBLISH_PASSWORD",
   "POETRY_PYPI_TOKEN_PYPI",
   "GEM_HOST_API_KEY",
+  "GEM_HOST_OTP_CODE",
+  "GRADLE_PUBLISH_KEY",
+  "GRADLE_PUBLISH_SECRET",
+  "HEX_OTP",
+  "NPM_CONFIG_OTP",
   "HATCH_INDEX_AUTH",
   "FLIT_PASSWORD",
   "COCOAPODS_TRUNK_TOKEN",
@@ -188,6 +193,14 @@ const READABLE = [
   "NODE_AUTH_TOKEN",
   "NPM_CONFIG_TOKEN",
   "npm_config_//registry.example.com/:_authToken",
+  "NPM_CONFIG__AUTH",
+  "npm_config__authToken",
+  "npm_config__password",
+  "pnpm_config__auth",
+  "PNPM_CONFIG_//registry.example.com/:_authToken",
+  "YARN__AUTHTOKEN",
+  "BUN_CONFIG_TOKEN",
+  "ORG_GRADLE_PROJECT_mavenPassword",
   "YARN_NPM_AUTH_TOKEN",
   "YARN_NPM_AUTH_IDENT",
   "CARGO_REGISTRY_TOKEN",
@@ -255,6 +268,32 @@ test("読み取り専用の別名は、レジストリの名前にだけ写し�
   );
   assert.equal(windows.NPM_TOKEN, "read");
   assert.equal(windows.npm_token, undefined);
+});
+
+test("レジストリの認証の環境変数は、大文字小文字の書き方に関係なく、どの OS でも除く（#460）", () => {
+  const names = [
+    ...["npm_config__auth", "npm_config__authToken", "npm_config__password", "npm_config_otp"],
+    ...["npm_config_//r.example.com/:_authToken", "pnpm_config__auth", "yarn__authtoken"],
+  ];
+  const source: NodeJS.ProcessEnv = {
+    npm_config_registry: "https://r.example.com/",
+    ORG_GRADLE_PROJECT_version: "1.0",
+  };
+  for (const name of names)
+    for (const written of [name, name.toLowerCase(), name.toUpperCase()]) source[written] = "x";
+  for (const platform of ["linux", "darwin", "win32"] as const) {
+    const env = withoutCloudCredentials(source, { platform, sealedDir });
+    assert.ok(!Object.values(env).includes("x"), platform);
+    assert.equal(env.npm_config_registry, "https://r.example.com/");
+    assert.equal(env.ORG_GRADLE_PROJECT_version, "1.0");
+  }
+  // 別名と元の名前の書き方が違っても、読み取り専用の値だけが届く
+  const read = withoutCloudCredentials(
+    { NPM_CONFIG__AUTH: "publish", OKLOOM_READ_npm_config__auth: "read" },
+    { platform: "linux", sealedDir },
+  );
+  assert.equal(read.npm_config__auth, "read");
+  assert.equal(read.NPM_CONFIG__AUTH, undefined);
 });
 
 test("別名の使われ方は名前だけで示し、値は伏せる（#418）", () => {

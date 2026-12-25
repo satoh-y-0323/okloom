@@ -34,9 +34,13 @@ export const SECRET_DATA = JSON.parse(readFileSync(DATA_FILE, "utf8")) as {
   }[];
 };
 
+/** 前に伏せた跡（`[REDACTED]`・`[REDACTED:<名前か種類>]`）の形。`secret-patterns.json` の `{{redacted}}` */
+const REDACTED_MARK = "\\[REDACTED(?::[^\\]\\r\\n]{0,120})?\\]";
+
 export const SECRET_PATTERN_DATA = SECRET_DATA.patterns.map((item) => ({
   ...item,
   pattern: item.pattern
+    .replaceAll("{{redacted}}", REDACTED_MARK)
     .replaceAll("{{notSecretKeys}}", SECRET_DATA.notSecretKeys.join("|"))
     .replaceAll("{{notSecretPasses}}", SECRET_DATA.notSecretPasses.join("|")),
 }));

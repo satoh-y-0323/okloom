@@ -146,7 +146,9 @@ function looksLikeIpv6(text: string): boolean {
 const PII_RULES: readonly Rule[] = [
   {
     kind: "email",
-    pattern: /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g,
+    // 先頭の条件で、名前の途中からは試さない。区切りのない長い文字の並びでも、長さに比例した時間で終わる
+    pattern:
+      /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g,
     replace: () => mark("email"),
   },
   {
@@ -174,20 +176,24 @@ const PII_RULES: readonly Rule[] = [
   {
     kind: "ipv4",
     pattern:
-      /(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?![\w.])/g,
+      /(?<![\w.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\w|\.\d)/g,
     replace: () => mark("ipv4"),
   },
 ];
+
+/** 前に伏せた跡だけでできている値 */
+const ONLY_MARKS = /^(?:\[REDACTED(?::[^\]\r\n]*)?\]\s*)+$/;
 
 /** redact.ts の秘密の形。置き換えの `$1` は残す部分 */
 const SECRET_RULES: readonly Rule[] = SECRET_PATTERNS.map(([pattern, replacement]) => ({
   kind: "secret",
   pattern,
-  // 認証情報の値として先に伏せた跡（Bearer [REDACTED:credential] など）は、もう一度は伏せない
-  replace: (match, groups) =>
-    match.includes("[REDACTED:")
-      ? null
-      : replacement.replace("[REDACTED]", mark("secret")).replace("$1", groups[0] ?? ""),
+  replace: (match, groups) => {
+    const kept = replacement.startsWith("$1") ? (groups[0] ?? "") : "";
+    // 値の全体が先に伏せた跡（Bearer [REDACTED:credential] など）なら、種類の名前を残す。跡のほかにも文字があれば、
+    // 1 行に並んだ別の値かもしれないので、redact.ts と同じく範囲ごと伏せる（docs/decisions.md「#460」）
+    return ONLY_MARKS.test(match.slice(kept.length)) ? null : `${kept}${mark("secret")}`;
+  },
 }));
 
 export type Redactor = (text: string) => {
