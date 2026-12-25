@@ -86,6 +86,7 @@ import {
   type StageRewrites,
   unexplainedRewrites,
 } from "./rewrites.ts";
+import { LogWriteError } from "./safe-write.ts";
 import { type SandboxSession, sandboxOutsideItems, sandboxUnverifiedItems } from "./sandbox.ts";
 import { CacheUnusableError } from "./sandbox-cache.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
@@ -1002,7 +1003,8 @@ async function mergeRounds(
           error instanceof GitObjectError ||
           error instanceof ForgeError ||
           error instanceof ConfigError ||
-          error instanceof CacheUnusableError
+          error instanceof CacheUnusableError ||
+          error instanceof LogWriteError
         )
       ) {
         throw error;
@@ -1075,7 +1077,8 @@ async function checkAfterMerge(
         error instanceof WorktreeLinksError ||
         error instanceof WorktreeChangedError ||
         error instanceof GitObjectError ||
-        error instanceof CacheUnusableError
+        error instanceof CacheUnusableError ||
+        error instanceof LogWriteError
       )
     ) {
       throw error;

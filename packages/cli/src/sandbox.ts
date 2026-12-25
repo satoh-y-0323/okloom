@@ -311,6 +311,11 @@ export type SandboxRecord = {
   readonly caches?: readonly { readonly env: string; readonly place: "moved" | "user" }[];
   /** lock ファイルの取得先から決めたこと（#421）。3 つとも空のときと、この項目を足す前の記録では省略 */
   readonly lock?: LockRecord;
+  /**
+   * 同じ okloom の実行の中で使えていた srt を、この実行では使えなかった（status は unavailable。違うときと、この項目を
+   * 足す前の記録では省略。#461）
+   */
+  readonly lost?: true;
   /** okloom を動かしたディレクトリが、書き込みを許した場所の中にある（Linux。違うときと、この項目を足す前の記録では省略） */
   readonly cwdWritable?: true;
   readonly commands: readonly SandboxCommandRecord[];
@@ -490,6 +495,10 @@ export function broadAllowed(allow: readonly string[]): string[] {
     );
   });
 }
+
+/** 使えていた srt を使えなくなったときの説明（#461） */
+export const SANDBOX_LOST =
+  "同じ okloom の実行の中では使えていたサンドボックスを、この Issue では使えず、包まずに動かしました";
 
 /** 防げていないこと（確かめていない版の srt・共通のもの・広すぎる許可） */
 function unverifiedOf(
@@ -820,11 +829,43 @@ type SessionState = {
   onObservedHost?: ((host: string) => void) | undefined;
 };
 
-let shared: Shared | null = null;
-let opening: Promise<Shared | StartFailure> | null = null;
+/** srt を始められなかった理由。srt は、この OS と道具で使おうとしたときだけ。manager は、読み込めたときだけ */
+type StartFailure = {
+  readonly reason: string;
+  readonly srt: SrtUse | null;
+  readonly manager?: Manager;
+};
 
-/** srt を始められなかった理由。srt は、この OS と道具で使おうとしたときだけ */
-type StartFailure = { readonly reason: string; readonly srt: SrtUse | null };
+/**
+ * いま使っている srt と、その利用者（開いている途中のものも数える）。最後の利用者が外れたら片付ける。片付けと次の開始が
+ * どの順番で重なっても、利用者のいる srt は片付けず、片付けの途中の srt は使わない（docs/decisions.md「#461」）
+ */
+type SharedUse = {
+  readonly users: Set<object>;
+  readonly started: Promise<Shared | StartFailure>;
+};
+let current: SharedUse | null = null;
+/** 前の srt の片付けの終わり。失敗しても、次に開くものは始め直す（使えるかは開くときに確かめる） */
+let released: Promise<void> = Promise.resolve();
+/** このプロセスで一度は包めた srt。ここにあるのに包めなければ、環境のせいではない */
+const workedManagers = new WeakSet<Manager>();
+
+/** 利用者として加わる。待たずに数えるので、この後にほかの利用者が外れても片付かない */
+function joinShared(user: object, start: () => Promise<Shared | StartFailure>): SharedUse {
+  current ??= { users: new Set(), started: released.then(start) };
+  current.users.add(user);
+  return current;
+}
+
+/** 利用者から外れ、最後の 1 件なら片付けを終わりまで待つ。同じ利用者が 2 回外れても、1 回と数える */
+async function leaveShared(use: SharedUse, user: object): Promise<void> {
+  if (!use.users.delete(user) || use.users.size > 0) return;
+  // 片付けの終わりを控えてから待つ。ここまでの間に、ほかの利用者は加われない
+  current = null;
+  const done = use.started.then((srt) => ("reason" in srt ? undefined : srt.manager.reset()));
+  released = done.catch(() => {});
+  await done;
+}
 
 /** openSandbox が使う SandboxManager の関数。1 つでもなければ、形の違う版として使わない */
 const MANAGER_METHODS = [
@@ -965,21 +1006,22 @@ async function startShared(
     const missing = isModuleNotFound(error) && use.version === null;
     return { reason: srtLoadProblem(error, use.version), srt: missing ? null : use };
   }
+  const failed = (reason: string, srt: SrtUse | null): StartFailure => ({ reason, srt, manager });
   try {
     const lacking = MANAGER_METHODS.filter((name) => typeof manager?.[name] !== "function");
     if (lacking.length > 0) throw new Error(`${lacking.join("・")} がありません`);
     if (!manager.isSupportedPlatform()) {
-      return { reason: "srt がこの環境に対応していません", srt: null };
+      return failed("srt がこの環境に対応していません", null);
     }
     const deps = manager.checkDependencies();
     if (deps.errors.length > 0) {
-      return {
-        reason: `srt に要る道具が足りません（${deps.errors.join("、")}）。Linux は bubblewrap・socat・ripgrep を入れてください`,
-        srt: null,
-      };
+      return failed(
+        `srt に要る道具が足りません（${deps.errors.join("、")}）。Linux は bubblewrap・socat・ripgrep を入れてください`,
+        null,
+      );
     }
   } catch (error) {
-    return { reason: srtUseProblem(error), srt: use };
+    return failed(srtUseProblem(error), use);
   }
   const state: Shared = { manager, mode, srt: use, sessions: new Set(), denied: new Set(deny) };
   try {
@@ -1007,21 +1049,13 @@ async function startShared(
       true,
     );
   } catch (error) {
-    return { reason: `srt を始められません: ${messageOf(error)}`, srt: use };
+    return failed(`srt を始められません: ${messageOf(error)}`, use);
   }
   return state;
 }
 
 /** srt の呼び出しが例外になったときの理由 */
 const srtUseProblem = (error: unknown): string => `srt を使えません: ${messageOf(error)}`;
-
-/** 使っているセッションがなければ、共有の srt を片付けて、次に開くものが始め直せるようにする */
-async function releaseShared(srt: Shared): Promise<void> {
-  if (srt.sessions.size > 0 || shared !== srt) return;
-  shared = null;
-  opening = null;
-  await srt.manager.reset();
-}
 
 /** 何もしない、包まない記録を返すセッション */
 function plainSession(
@@ -1031,6 +1065,8 @@ function plainSession(
   reason: string | null,
   settings: SandboxSettings,
   srt: SrtUse | null = null,
+  /** 同じプロセスで一度は包めた srt か。後から包めたと分かることもあるので、記録するときに見る */
+  worked: () => boolean = () => false,
 ): SandboxSession {
   const record: SandboxRecord = {
     mode,
@@ -1054,7 +1090,10 @@ function plainSession(
     workerNotes: () => [],
     outside: () => {},
     unrouted: () => {},
-    record: () => record,
+    record: () =>
+      worked()
+        ? { ...record, lost: true, unverified: [SANDBOX_LOST, ...record.unverified] }
+        : record,
     settle: async () => {},
     close: async () => {},
   };
@@ -1111,7 +1150,7 @@ function runProbe(
 
 /**
  * 1 回の実行（Issue 1 件）のサンドボックスを開く。モードが off なら何もしない。効かなければ理由を持った
- * unavailable のセッションを返す（例外は投げない）
+ * unavailable のセッションを返す（srt の失敗では例外を投げない）
  */
 export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxSession> {
   const platform = options.platform ?? process.platform;
@@ -1121,41 +1160,50 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
   if (unsupported !== null)
     return plainSession(mode, "unavailable", platform, unsupported, settings);
 
-  if (shared === null) {
-    opening ??= startShared(
+  const user = {};
+  const use = joinShared(user, () =>
+    startShared(
       mode,
       settings.deny,
       platform,
       options.loadSrt ?? loadSrt,
       options.srtVersion ?? installedSrtVersion,
-    );
-    const started = await opening;
-    if ("reason" in started) {
-      opening = null;
-      return plainSession(mode, "unavailable", platform, started.reason, settings, started.srt);
+    ),
+  );
+  /** srt を使わないことにして、利用者から外れる。使えない srt の片付けの失敗は、使えなかった理由を隠さないように捨てる */
+  const leave = (): Promise<void> => leaveShared(use, user).catch(() => {});
+  try {
+    const srt = await use.started;
+    const unusable = async (
+      reason: string,
+      worked = (): boolean => srt.manager !== undefined && workedManagers.has(srt.manager),
+    ): Promise<SandboxSession> => {
+      await leave();
+      return plainSession(mode, "unavailable", platform, reason, settings, srt.srt, worked);
+    };
+    if ("reason" in srt) return await unusable(srt.reason);
+    if (srt.mode !== mode) {
+      return await unusable(
+        `同じ実行の中で、ほかの Issue がサンドボックスを ${srt.mode} で動かしています`,
+        () => true,
+      );
     }
-    shared = started;
+    return await openShared(options, srt, unusable, () => leaveShared(use, user));
+  } catch (error) {
+    await leave();
+    throw error;
   }
-  const srt = shared;
-  if (srt.mode !== mode) {
-    return plainSession(
-      mode,
-      "unavailable",
-      platform,
-      `同じ実行の中で、ほかの Issue がサンドボックスを ${srt.mode} で動かしています`,
-      settings,
-      srt.srt,
-    );
-  }
-  /** srt が使えなかったときの、共有の srt を片付けた unavailable のセッション */
-  const unusable = async (reason: string): Promise<SandboxSession> => {
-    try {
-      await releaseShared(srt);
-    } catch {
-      // 使えない srt の片付けの失敗は、使えなかった理由を隠さないように捨てる。共有の状態はもう外してある
-    }
-    return plainSession(mode, "unavailable", platform, reason, settings, srt.srt);
-  };
+}
+
+/** 動いている srt で、セッションを開く。unusable は srt を使えなかったとき、release はセッションを閉じるときに呼ぶ */
+async function openShared(
+  options: OpenSandboxOptions,
+  srt: Shared,
+  unusable: (reason: string) => Promise<SandboxSession>,
+  release: () => Promise<void>,
+): Promise<SandboxSession> {
+  const platform = options.platform ?? process.platform;
+  const { mode, settings } = options;
   const newDeny = settings.deny.filter((host) => !srt.denied.has(host));
   if (newDeny.length > 0) {
     for (const host of newDeny) srt.denied.add(host);
@@ -1439,6 +1487,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     return unusable(probeFailureReason(probed.code, probed.stderr));
   }
   srt.sessions.add(state);
+  workedManagers.add(srt.manager);
 
   /** cache は、範囲の置き場所。なければ起動ごとに作って消す */
   const wrapperIn = (
@@ -1731,7 +1780,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           // 片付けられなくても結末は変えない（okloom clean が消す）
         }
       }
-      await releaseShared(srt);
+      await release();
     },
   };
   return session;
@@ -1890,6 +1939,7 @@ export function sandboxOutsideItems(record: SandboxRecord | null | undefined): s
  * 承認判定の規則 sandbox_unverified に渡す、確かめられなかったこと。
  * - enforce で使おうとした srt の版の問題（#382）。効いたかどうかではなく版だけで決める：違う版で壊れて使えなかったときを
  *   通すと、違う版で動いたときより守りが弱いのに自動マージへ進む
+ * - enforce で、同じ実行の中で使えていた srt を使えなかった（#461）
  * - Linux の enforce で、okloom を動かしたディレクトリが書き込みを許した場所の中にある
  * - 現在の動作の記録し直しの間に止めた接続（#383）。つながらないときの動きが正解として残り、同じように止まる
  *   検証ゲートの差分テストでは見つからない。経路のない送信は observe でも届かないので、observe でも数える
@@ -1900,6 +1950,7 @@ export function sandboxUnverifiedItems(record: SandboxRecord | null | undefined)
   const version = record.mode === "enforce" ? srtVersionProblem(record.srt) : null;
   return [
     ...(version === null ? [] : [version]),
+    ...(record.mode === "enforce" && record.lost === true ? [SANDBOX_LOST] : []),
     ...(record.cwdWritable === true ? [SANDBOX_CWD_WRITABLE] : []),
     ...blockedRerecordItems(record),
   ];

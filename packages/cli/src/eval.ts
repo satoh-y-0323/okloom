@@ -111,7 +111,9 @@ import {
   repoStateDir,
 } from "./run.ts";
 import {
+  closeLog,
   copyInside,
+  LogWriteError,
   linkInside,
   makeDirInside,
   openLog,
@@ -1247,7 +1249,7 @@ async function spawnCheckCommand(
   const note = boundNote(end);
   if (note !== null) log.write(`\n(${note})\n`);
   log.write(`\n(終了コード ${end.exitCode})\n`);
-  await new Promise<void>((done) => log.end(() => done()));
+  await closeLog(log, logPath, note);
   return {
     exitCode: end.exitCode,
     stdout,
@@ -1439,8 +1441,9 @@ async function runChecks(context: CheckContext): Promise<{
       });
       continue;
     }
-    let out: Awaited<ReturnType<typeof runCheckCommand>>;
+    let out: Awaited<ReturnType<typeof runCheckCommand>> | null = null;
     let restoreProblem: string | null = null;
+    let logProblem: string | null = null;
     try {
       out = await runCheckCommand(
         check.command,
@@ -1450,6 +1453,9 @@ async function runChecks(context: CheckContext): Promise<{
         context.config.commandTimeoutSeconds * 1000,
         sandbox.wrapper("check", workDir),
       );
+    } catch (error) {
+      if (!(error instanceof LogWriteError)) throw error;
+      logProblem = error.message;
     } finally {
       try {
         placed.restore();
@@ -1465,6 +1471,11 @@ async function runChecks(context: CheckContext): Promise<{
         detail: `採点のときだけ置いたファイルを戻せません: ${restoreProblem}`,
         log,
       });
+      continue;
+    }
+    if (out === null) {
+      // ログを書けないのは環境の失敗で、合否は決まっていない（decisions.md「#461」）
+      set({ index, kind: "command", status: "error", detail: logProblem ?? "", log: null });
       continue;
     }
     if (out.spawnError !== null || out.timedOut) {

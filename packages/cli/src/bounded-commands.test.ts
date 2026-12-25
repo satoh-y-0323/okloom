@@ -18,6 +18,8 @@ import {
   waitForExit,
 } from "./leftover-processes.ts";
 import { runQualityTool } from "./quality-tool-run.ts";
+import { LogWriteError } from "./safe-write.ts";
+import { failLogWrites } from "./testing/fail-log-writes.ts";
 import { leftMarker, leftProcessCode } from "./testing/left-process.ts";
 import { killForTest, processLog, readPidFile } from "./testing/process-log.ts";
 import { guardWorktree } from "./worktree-guard.ts";
@@ -742,4 +744,84 @@ test("etime の読み取り", () => {
   assert.equal(etimeSeconds("  01:02:03"), 3723);
   assert.equal(etimeSeconds("2-00:00:01"), 172_801);
   assert.equal(etimeSeconds("?"), null);
+});
+
+test("ログに書けなくなったら、読むのを待ち続けずに、子孫ごと止めて返す（#461）", async () => {
+  for (const kind of ["待っている間", "終わらないコマンド", "始める前"] as const) {
+    let fail: () => void = () => {};
+    const log = new Writable({
+      // 小さくして、最初の出力で drain 待ちにする
+      highWaterMark: kind === "待っている間" ? 1 : 1024 * 1024,
+      write(_chunk, _encoding, done) {
+        fail = () => done(new Error("ENOSPC"));
+        if (kind === "終わらないコマンド") fail();
+      },
+    });
+    log.on("error", () => {});
+    if (kind === "始める前") {
+      log.destroy(new Error("ENOSPC"));
+    }
+    const child = spawn(
+      process.execPath,
+      ["-e", 'process.stdout.write("x".repeat(4 * 1024 * 1024)); setInterval(() => {}, 1000)'],
+      { detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const { pid } = child;
+    assert.ok(pid !== undefined);
+    const end = await returns(
+      boundChild(child, {
+        timeoutMs: null,
+        log,
+        onStdout: (chunk) => {
+          log.write(chunk);
+          // 読むのを止めた後に失敗させる。drain は来ない
+          if (kind === "待っている間") {
+            setImmediate(() => {
+              assert.equal(child.stdout?.isPaused(), true);
+              fail();
+            });
+          }
+        },
+      }),
+    );
+    assert.deepEqual(
+      [end.logFailed, end.exitCode, end.timedOut, end.unstopped],
+      [true, null, false, false],
+      kind,
+    );
+    assert.deepEqual(await waitForExit([pid], 10_000), [], kind);
+  }
+});
+
+test("ログに書けなければ、残ったものごと止め、合否を返さずに LogWriteError を投げる。開けないときも同じ（#461）", async () => {
+  const cwd = worktree("log-failed");
+  // 出力の口を持つものを残してすぐ終わる。書けないと分かれば、残ったものを待たずに止める
+  const { command, pidFile } = leavingCommand("log-failed", "inherit", true);
+  const logPath = join(root, "log-failed.log");
+  const run = (path: string, logOptional?: true) =>
+    returns(
+      executeCommand(command, cwd, process.env, 600_000, path, null, {
+        limits: { drainMs: 1_000 },
+        ...(logOptional === undefined ? {} : { logOptional }),
+      }),
+    );
+  const restore = failLogWrites("done");
+  try {
+    await assert.rejects(run(logPath), (error) => {
+      assert.ok(error instanceof LogWriteError);
+      assert.match(error.message, /log-failed\.log.*ENOSPC/);
+      // 公開されることがあるので、手元のパスを書かない
+      assert.ok(!error.message.includes(root));
+      return true;
+    });
+    assert.deepEqual(await waitForExit([pidOf(pidFile)], 10_000), []);
+    // 途中で止めないと決めたコマンドは、最後まで動かして終了コードを返す
+    const optional = await run(logPath, true);
+    assert.equal(optional.exitCode, 0);
+    assert.match(optional.outputTail, /done/);
+  } finally {
+    restore();
+  }
+  // 名前が長すぎて開けない
+  await assert.rejects(run(join(root, `${"a".repeat(300)}.log`)), LogWriteError);
 });

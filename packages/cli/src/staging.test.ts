@@ -28,6 +28,7 @@ import {
   stagingName,
   withoutStagingAliases,
 } from "./staging.ts";
+import { failLogWrites } from "./testing/fail-log-writes.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-staging-")));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -458,5 +459,30 @@ test("読み直さない（null）なら、UTF-8 の行はそのまま、読め�
     assert.match(log, /ユーティーエフ\r?\n/);
     assert.equal(log.includes("スタック"), false, log);
     assert.equal(log.includes("\uFFFD"), true, log);
+  }
+});
+
+test("デプロイのログを書けなければ、段を止めて片付けを動かす。片付けは、ログを書けなくても最後まで動かす（#461）", async () => {
+  const s = setup();
+  writeFileSync(
+    join(s.work, "said-cleanup.mjs"),
+    `console.log("no-space");\n${SCRIPTS["cleanup.mjs"]}`,
+  );
+  writeFileSync(
+    join(s.work, "said-deploy.mjs"),
+    `${SCRIPTS["deploy.mjs"]}\nconsole.log("no-space");\nsetInterval(() => {}, 1000);`,
+  );
+  const restore = failLogWrites("no-space");
+  try {
+    const { record, logError } = await s.run({
+      deploy: ["node said-deploy.mjs"],
+      cleanup: ["node said-cleanup.mjs"],
+    });
+    assert.match(logError?.message ?? "", /deploy-1\.log.*ENOSPC/);
+    assert.equal(record.outcome, "deploy_failed");
+    assert.equal(record.cleanup.status, "done");
+    assert.equal(existsSync(join(s.cloud, "okloom-test-1")), false);
+  } finally {
+    restore();
   }
 });

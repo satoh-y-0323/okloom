@@ -201,6 +201,7 @@ import {
   consecutiveEnvironmentFailures,
   formatQuarantineComment,
   isEnvironmentFailureKind,
+  LOG_FAILURE_KIND,
   SETUP_FAILURE_KIND,
   shouldQuarantine,
 } from "./quarantine.ts";
@@ -255,7 +256,7 @@ import {
   type StageRewrites,
   stageRewrites,
 } from "./rewrites.ts";
-import { makeDirInside, writeJsonRecord, writeRecord } from "./safe-write.ts";
+import { LogWriteError, makeDirInside, writeJsonRecord, writeRecord } from "./safe-write.ts";
 import {
   ClaudePlaceError,
   type CommandWrapper,
@@ -1753,7 +1754,9 @@ export function finishOf(log: RunLog, baseCommit: string, worktree: string): Fin
 
 /** claude か setup が環境のせいで動けなかったときの、結末の理由 */
 export function environmentFailureReason(failure: EnvironmentFailureRecord): string {
-  if (failure.kind === CACHE_FAILURE_KIND) return failure.reason;
+  if (failure.kind === CACHE_FAILURE_KIND || failure.kind === LOG_FAILURE_KIND) {
+    return failure.reason;
+  }
   if (failure.role === "setup") {
     return `作業役の起動の前の setup が落ちたので、作業役を起動しませんでした（${failure.kind}）: ${failure.reason}`;
   }
@@ -2045,8 +2048,9 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     ) {
       return context.outlet.handOff(error.message);
     }
-    // 前の段が残したキャッシュを使って検証しないよう、環境の失敗として止める（docs/decisions.md「#420」）
-    if (!(error instanceof CacheUnusableError)) throw error;
+    // 前の段が残したキャッシュを使って検証しないよう、環境の失敗として止める（docs/decisions.md「#420」）。ログを
+    // 書けないときも、作業役には直せないので同じにする（「#461」）
+    if (!(error instanceof CacheUnusableError || error instanceof LogWriteError)) throw error;
     context.output.stderr(`okloom: ${error.message}\n`);
     let head: string;
     try {
@@ -2056,7 +2060,11 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
       return context.outlet.handOff(changed.message);
     }
     return context.outlet.returnIssue(
-      { role: "setup", kind: CACHE_FAILURE_KIND, reason: error.message },
+      {
+        role: "setup",
+        kind: error instanceof LogWriteError ? LOG_FAILURE_KIND : CACHE_FAILURE_KIND,
+        reason: error.message,
+      },
       head,
     );
   } finally {
@@ -3235,6 +3243,21 @@ async function runAttempts(
           });
           const { record: stagingRecord } = staged;
           log.update({ staging: stagingRecord });
+          if (staged.logError !== null) {
+            // 片付けの結果を残してから、環境の失敗として戻す（decisions.md「#461」）
+            const { logError } = staged;
+            const left = stagingRecord.cleanup.status === "failed";
+            const summary = {
+              dir: stagingDir,
+              outcome: stagingRecord.outcome,
+              cleanup: stagingRecord.cleanup.status,
+            };
+            stagingBlocked(logError.message, summary);
+            if (!left) throw logError;
+            return handOff(
+              `ステージングの段で止めました: ${logError.message}。一時環境（${stagingRecord.name}）の片付けも落ちました（${stagingRecord.cleanup.failedCommands.join("、")}）。残った資源を片付けてください。`,
+            );
+          }
           await settleAfter("staging", gateSummary, evaluatorSummary);
           stagingSummary = {
             dir: stagingDir,

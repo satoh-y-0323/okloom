@@ -143,7 +143,11 @@ export function fixture(
      * で CLI を止める。同期で起動するとイベントループが止まり、Node 24 以上のテスト 1 件の上限が効かないので、
      * 非同期で起動する。150 秒の上限を渡していた間は、混んだ機械でその上限に先に届き、時間で合否が決まっていた（#360）
      */
-    run(byPrompt: Record<string, FakeRun[]>, signal: AbortSignal): Promise<CliRun> {
+    run(
+      byPrompt: Record<string, FakeRun[]>,
+      signal: AbortSignal,
+      env: Record<string, string> = {},
+    ): Promise<CliRun> {
       const scriptPath = join(dir, "claude-script.json");
       writeFileSync(scriptPath, JSON.stringify({ runs: [], byPrompt }));
       return startCli(["run"], {
@@ -161,6 +165,7 @@ export function fixture(
           // 安全の上限。待ちが終わるかは偽の gh の状態と順番の印で決まる（testing/merge-timing.ts。#361・#360）
           OKLOOM_MERGE_TIMEOUT_MS: MERGE_SAFETY_TIMEOUT_MS,
           OKLOOM_TEST_PORT: port,
+          ...env,
         },
       }).done;
     },

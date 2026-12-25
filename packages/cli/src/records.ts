@@ -1304,6 +1304,7 @@ function sandboxOf(value: unknown, path: string): SandboxRecord {
           }),
         }),
     ...(o.lock === undefined ? {} : { lock: lockOf(o.lock, `${path}.lock`) }),
+    ...(o.lost === true ? { lost: true as const } : {}),
     commands: arrayAt(o, "commands", path).map((item, i) => {
       const cp = `${path}.commands[${i}]`;
       const c = objectAt(item, cp);

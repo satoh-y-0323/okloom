@@ -36,6 +36,18 @@ export class UnsafePathError extends Error {
   override name = "UnsafePathError";
 }
 
+/** コマンドの出力のログを書けなかった（ディスクがいっぱいなど）。文は公開されることがあるので、手元のパスを書かない */
+export class LogWriteError extends Error {
+  override name = "LogWriteError";
+  constructor(path: string, cause: unknown, note: string | null = null) {
+    const { code, message } = cause as NodeJS.ErrnoException;
+    super(
+      `コマンドの出力のログ（${basename(path)}）を書けませんでした（${code ?? message}）${note === null ? "" : `。${note}`}。ディスクの空きと、実行記録の置き場所に書けるかを確かめてください`,
+      { cause },
+    );
+  }
+}
+
 /** 利用者が指した場所の実体。そこへ行くまでの置き方（リンク）は、利用者の決めたものに従う。まだなければそのまま返す */
 export function realRoot(path: string): string {
   return lstatSync(path, { throwIfNoEntry: false }) === undefined
@@ -119,20 +131,44 @@ function placeInside(root: string, parts: readonly string[]): Place {
 
 /**
  * コマンドの出力を書き足していくログを、新しいファイルとして開く。前からあるもの（リンクなら、リンクだけ）は消す。
- * ログの置き場所は、先に作ってあること
+ * ログの置き場所は、先に作ってあること。開けなければ LogWriteError を投げる。書けなくなっても例外にはせず、ストリームの
+ * errored に残す。終わりに必ず closeLog で確かめる（docs/decisions.md「#461」）
  */
 export function openLog(path: string): WriteStream {
   const place = placeInside(resolve(dirname(dirname(path))), [basename(dirname(path))]);
   const target = join(place.dir, basename(path));
-  rmSync(target, { recursive: true, force: true, maxRetries: 3 });
-  const fd = openSync(target, "wx");
+  let fd: number;
+  try {
+    rmSync(target, { recursive: true, force: true, maxRetries: 3 });
+    fd = openSync(target, "wx");
+  } catch (error) {
+    throw new LogWriteError(path, error);
+  }
   try {
     place.check();
   } catch (error) {
     closeSync(fd);
     throw error;
   }
-  return createWriteStream(target, { fd });
+  const log = createWriteStream(target, { fd });
+  // 受けないと、書き込みの失敗 1 回で okloom ごと終わる
+  log.on("error", () => {});
+  return log;
+}
+
+/** openLog(path) のログを書き終えて閉じる。途中か、ここで書けなければ LogWriteError を投げる。note は、その文に添えること */
+export async function closeLog(
+  log: WriteStream,
+  path: string,
+  note: string | null = null,
+): Promise<void> {
+  if (!log.closed) {
+    await new Promise<void>((done) => {
+      log.once("close", () => done());
+      log.end();
+    });
+  }
+  if (log.errored !== null) throw new LogWriteError(path, log.errored, note);
 }
 
 /** root の中のディレクトリを、途中も含めて作る。もうあればそのまま使う。path は root からの相対パスか絶対パス。絶対パスを返す */
