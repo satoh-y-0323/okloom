@@ -21,7 +21,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { BASE_FAILING_OK_TAG } from "./base-check.ts";
@@ -101,7 +101,7 @@ import {
   RunLog,
   repoStateDir,
 } from "./run.ts";
-import { copyInside, makeDirInside, openLog, writeInside } from "./safe-write.ts";
+import { copyInside, makeDirInside, openLog, removeInside, writeInside } from "./safe-write.ts";
 import {
   type CommandWrapper,
   deniedCounts,
@@ -687,7 +687,7 @@ function applyInstructionRemovals(
   const { changes, applied } = applyRemovals(instructionFilesIn(worktree, candidates), candidates);
   for (const [path, content] of changes) {
     const file = join(worktree, ...path.split("/"));
-    if (content === null) rmSync(file, { force: true });
+    if (content === null) removeInside(worktree, file);
     else writeInside(worktree, file, content);
   }
   if (changes.size > 0) git(["add", "--all", "--force", "--", ...changes.keys()], worktree);
@@ -752,7 +752,7 @@ export function placeCheckFiles(
       try {
         inside(dirname(path));
         // 確かめのコマンドがリンクに替えていれば、リンクを外してから戻す
-        if (content === null || !staysInside(worktree, path)) rmSync(path, { force: true });
+        if (content === null || !staysInside(worktree, path)) removeInside(worktree, path);
         if (content !== null) writeInside(worktree, path, content);
       } catch (error) {
         failure ??= error;

@@ -133,6 +133,8 @@ function launchProblems(name: string, text: string): string[] {
 
 /** git.ts の口を、worktree-guard.ts を通さずに使ってよいファイルと、その理由 */
 const DIRECT_ENTRY: Readonly<Record<string, string>> = {
+  "commit-files.ts":
+    "書いたオブジェクトを、ハッシュを照らして読む。worktree は checkedCwd で確かめてから渡す",
   "commit-view.ts":
     "worktree-guard で確かめた後に、ハッシュを確かめたコミットだけを写した一時的なリポジトリで動かす",
   "config.ts":

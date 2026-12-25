@@ -507,6 +507,7 @@ function execute(
     let spawnError: Error | undefined;
     let jobWarning: string | null = null;
     let refused: string | null = null;
+    let started = false;
     let killTimer: NodeJS.Timeout | undefined;
     const stop = (): void => {
       killTree(child, "SIGTERM");
@@ -514,8 +515,11 @@ function execute(
     };
     const takeLine = (raw: string): void => {
       const line = redact(raw);
-      if (options.sandbox?.limitsWrites === true && refused === null) {
-        refused = outdatedPluginReason(raw);
+      if (options.sandbox?.limitsWrites === true && !started) {
+        // 見るのは、最初の init の行だけ
+        const reason = outdatedPluginReason(raw);
+        started = reason !== undefined;
+        refused = reason ?? null;
         if (refused !== null) stop();
       }
       if (isResultLine(line)) resultLine = line;

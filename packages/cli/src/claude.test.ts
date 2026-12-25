@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { buildArgs, type ClaudeOptions, parseOutput, runClaude } from "./claude.ts";
+import { outdatedPluginReason } from "./plugin-interface.ts";
 import type { CommandWrapper } from "./sandbox.ts";
 import type { FakeCall, FakeScript } from "./testing/fake-claude.ts";
 
@@ -413,6 +414,22 @@ process.exit(spawnSync(process.execPath, ${JSON.stringify([fakeClaude, ...buildA
   assert.ok(!refused.ok);
   assert.equal(refused.kind, "plugin_outdated");
   assert.match(refused.reason, /claude plugin update okloom@okloom/);
+  // 見るのは最初の init の行だけ
+  const init = (dir: string): string =>
+    JSON.stringify({ type: "system", subtype: "init", plugins: [{ name: "okloom", path: dir }] });
+  assert.equal(outdatedPluginReason('{"type":"assistant","message":"init"}'), undefined);
+  assert.equal(outdatedPluginReason(init(plugin)), null);
+  assert.match(outdatedPluginReason(init(old)) ?? "", /plugin update/);
+  const { run } = setup({ runs: [{ result: "できた" }] });
+  writeFileSync(
+    launcher,
+    `process.stdin.resume().on("end", () => process.stdout.write(${JSON.stringify(
+      `${init(plugin)}\n${init(old)}\n`,
+    )}));\n`,
+  );
+  const later = await runClaude({ ...run, sandbox: passthrough(true) });
+  assert.ok(!later.ok);
+  assert.notEqual(later.kind, "plugin_outdated");
   // 書ける場所を絞らないなら、前の版の hook も記録を書けるので止めない
   for (const [dir, limits] of [
     [old, false],

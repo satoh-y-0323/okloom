@@ -86,6 +86,53 @@ const LISTED: Listed = {
   ],
 };
 
+/**
+ * ファイルを 1 つ消す所。作業役やプロジェクトのコマンドが動いた場所と実行記録では、safe-write.ts の removeInside を使う。
+ * ディレクトリごと消す所（recursive）は、worktree-removal-calls.test.ts の一覧で見る
+ */
+const REMOVES: Readonly<Record<string, readonly [count: number, reason: string]>> = {
+  "packages/cli/src/audit.ts": [2, NEW_LOCK],
+  "packages/cli/src/baseline-rounds-child.ts": [
+    1,
+    "記録し直しの子が、前の結果を消す。ランナーではなく、サンドボックスの中で動く",
+  ],
+  "packages/cli/src/merge.ts": [2, NEW_LOCK],
+  "packages/cli/src/prune.ts": [1, "自分が作った、名前が乱数の一時的な index"],
+  "packages/cli/src/remote-lock.ts": [2, NEW_LOCK],
+  "packages/cli/src/safe-write.ts": [5, "共通の処理そのもの"],
+  "packages/cli/src/sandbox.ts": [
+    1,
+    "ランナーが名前を乱数で決めた印。git の共通ディレクトリの下で、サンドボックスの中から書けない",
+  ],
+  "packages/cli/src/stop.ts": [
+    1,
+    "緊急停止のファイル。git の共通ディレクトリの下で、サンドボックスの中から書けない",
+  ],
+  "packages/cli/src/worktree-guard.ts": [
+    1,
+    "ランナーの覚え書き。git の共通ディレクトリの下で、サンドボックスの中から書けない",
+  ],
+};
+
+test("ファイルを消す所は safe-write.ts の removeInside を通し、通さない所は理由を一覧に書く", () => {
+  const found: Record<string, number> = {};
+  for (const dir of ["packages/cli/src/", "plugin/lib/", "plugin/hooks/"]) {
+    const abs = fileURLToPath(new URL(`../${dir}`, import.meta.url));
+    for (const name of readdirSync(abs)) {
+      if (!name.endsWith(".ts") || name.endsWith(".test.ts")) continue;
+      const text = readFileSync(join(abs, name), "utf8");
+      const count = [...text.matchAll(/\b(rmSync|unlinkSync|unlink|rm)\([\s\S]*?\);/g)].filter(
+        ([call]) => !/recursive: true/.test(call),
+      ).length;
+      if (count > 0) found[`${dir}${name}`] = count;
+    }
+  }
+  assert.deepEqual(
+    found,
+    Object.fromEntries(Object.entries(REMOVES).map(([name, [count]]) => [name, count])),
+  );
+});
+
 /** node:fs の、ファイルを書く・作る・写す・移す呼び出し（同期・コールバック・promises のどれも） */
 const CALLS =
   /\b(writeFile|appendFile|copyFile|cp|rename|open|link|symlink|truncate|writev|createWriteStream)(Sync)?\(/g;

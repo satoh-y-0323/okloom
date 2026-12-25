@@ -476,11 +476,14 @@ test("捨てる日を過ぎても、利用者が取り出した試作と、手�
   git(["branch", "okloom/poc-13-b-x", mainCommit], user);
   git(["push", "--quiet", "origin", `${mainCommit}:refs/heads/okloom/poc-13-a-x`], user);
   git(["push", "--quiet", "origin", `${id}:refs/heads/okloom/poc-13-b-x`], user);
+  // シェルやコメントの表示でほかの意味になる文字のある名前
+  const odd = "okloom/poc-13-c-x;$y`z";
+  git(["branch", odd, id], user);
   const second = poc("--issue", "13");
   assert.equal(git(["rev-parse", "okloom/poc-13-a-x"], user), id, second.detail);
   assert.deepEqual(
     git(["for-each-ref", "--format=%(refname:short)", "refs/heads/okloom/poc-13-*"], user),
-    "okloom/poc-13-a-x",
+    `okloom/poc-13-a-x\n${odd}`,
   );
   assert.deepEqual(
     remoteBranches().filter((name) => name.includes("poc-13-")),
@@ -490,6 +493,9 @@ test("捨てる日を過ぎても、利用者が取り出した試作と、手�
   assert.match(second.stdout, /残しました.*okloom\/poc-13-a-x/, second.detail);
   assert.match(second.stdout, /git branch -D okloom\/poc-13-a-x/, second.detail);
   assert.match(second.stdout, /git push origin --delete okloom\/poc-13-b-x/, second.detail);
+  assert.match(second.stdout, /残しました.*okloom\/poc-13-c-x\?\?y\?z.*\n.*コマンドは出しません/);
+  assert.ok(!second.stdout.includes(odd), second.detail);
+  assert.match((issueOf(13).comments ?? []).at(-1) ?? "", /`okloom\/poc-13-c-x\?\?y\?z`/);
 });
 
 test("Issue に書いたスモークテストをすべての案で動かし、作れなかった試作もコミットがあれば push して表に載せる", () => {

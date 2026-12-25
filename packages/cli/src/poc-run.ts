@@ -666,9 +666,8 @@ async function buildPrototype(
     return known.length === 0 ? null : known.reduce((sum, c) => sum + c, 0);
   };
   const headOf = (): string => git(["rev-parse", "HEAD"], worktree);
-  /** コミットがあれば push する。push したブランチを返す */
-  const pushIfCommitted = (): string | null => {
-    const head = headOf();
+  /** head がベースから進んでいれば push する。push したブランチを返す */
+  const pushIfCommitted = (head: string): string | null => {
     if (head === baseCommit) return null;
     const { messages: unsafe } = unsafeCommitMessagesAt({
       worktree,
@@ -688,10 +687,14 @@ async function buildPrototype(
     return branch;
   };
   let result: PrototypeResult | null = null;
+  /** 合格して push したコミット */
+  let judged: string | null = null;
   const failed = (reason: string): number => {
     let pushed: string | null = null;
+    let head: string | null = null;
     try {
-      pushed = pushIfCommitted();
+      head = headOf();
+      pushed = pushIfCommitted(head);
     } catch (error) {
       output.stderr(`作れなかった試作を push できませんでした: ${messageOf(error)}\n`);
     }
@@ -701,7 +704,7 @@ async function buildPrototype(
       status: "failed",
       reason,
       branch: pushed,
-      commit: pushed === null ? null : headOf(),
+      commit: pushed === null ? null : head,
       metrics: readMetrics(null, poc.metrics),
       screenshots: [],
       costUsd: cost(),
@@ -716,9 +719,11 @@ async function buildPrototype(
     const evidence = gate.evidence.filter((file) => file.path.startsWith(POC_EVIDENCE_DIR));
     // 作業ツリーには写し戻さず、判定したコミットの上に証拠だけを載せる（#439）
     const prefixPath = projectDir === "." ? "" : `${projectDir}/`;
+    let head = passedResult.headCommit;
     if (evidence.length > 0) {
-      commitFilesOn({
+      head = commitFilesOn({
         worktree,
+        branch,
         parent: passedResult.headCommit,
         files: evidence.map((file) => ({
           path: `${prefixPath}${file.path}`,
@@ -736,14 +741,15 @@ async function buildPrototype(
       poc.metrics,
     );
     finish("passed", null);
-    const pushed = pushIfCommitted();
+    const pushed = pushIfCommitted(head);
+    judged = head;
     result = {
       option: option.id,
       name: option.name,
       status: "passed",
       reason: null,
       branch: pushed,
-      commit: pushed === null ? null : headOf(),
+      commit: pushed === null ? null : head,
       metrics,
       screenshots: evidence
         .filter((file) => file.kind === "image" || IMAGE.test(file.path))
@@ -804,7 +810,7 @@ async function buildPrototype(
   if (log.record.status === "running") finish("failed", "結末を書かずに止まりました");
   // 片付けるときに、手元で進めたブランチと見分ける
   try {
-    log.update({ poc: { issue: issue.number, option: option.id, commit: headOf() } });
+    log.update({ poc: { issue: issue.number, option: option.id, commit: judged ?? headOf() } });
   } catch (error) {
     output.stderr(`試作のブランチの先頭を記録できませんでした: ${messageOf(error)}\n`);
   }
@@ -917,7 +923,7 @@ function decide(
       "",
       removed.length === 0
         ? "片付けた試作はありません。"
-        : `選ばれなかった試作を片付けました: ${removed.map((b) => `\`${b}\``).join("、")}`,
+        : `選ばれなかった試作を片付けました: ${removed.map((b) => `\`${shownBranch(b)}\``).join("、")}`,
       keptLine(kept),
       chosen?.branch == null
         ? ""
@@ -1022,11 +1028,18 @@ function comparisonsIn(
   });
 }
 
+/** そのままシェルに渡しても、ほかの意味にならない名前 */
+const PLAIN_NAME = /^[A-Za-z0-9._/-]+$/;
+/** コマンドの " " の中に書いても、ほかの意味にならないパス */
+const PLAIN_PATH = /^[^\p{C}"'`$%!]+$/u;
+/** 人に見せる名前。表示が崩れる文字は ? にする */
+const shownBranch = (branch: string): string => branch.replace(/[^\p{L}\p{N}._/-]/gu, "?");
+
 /** 残したブランチを知らせる文。手元のパスは入れない（Issue に書く） */
 function keptLine(kept: readonly string[]): string {
   return kept.length === 0
     ? ""
-    : `Okloom が作った後に進んだか、手元で取り出されているので、残したブランチ: ${kept.map((b) => `\`${b}\``).join("、")}。要らなければ、中身を確かめてから消してください。`;
+    : `Okloom が作った後に進んだか、手元で取り出されているので、残したブランチ: ${kept.map((b) => `\`${shownBranch(b)}\``).join("、")}。要らなければ、中身を確かめてから消してください。`;
 }
 
 /**
@@ -1071,8 +1084,11 @@ export function removePrototypes(
   const kept = new Set<string>();
   const keep = (branch: string, where: string, why: string, commands: string[]): void => {
     kept.add(branch);
+    const how = PLAIN_NAME.test(branch)
+      ? `: ${commands.join(" のあと ")}`
+      : "（名前にふつうでない文字があるので、コマンドは出しません）";
     output.stdout(
-      `残しました: ${where} ${branch}（${why}）\n  要らなければ、中身を確かめてから消してください: ${commands.join(" のあと ")}\n`,
+      `残しました: ${where} ${shownBranch(branch)}（${why}）\n  要らなければ、中身を確かめてから消してください${how}\n`,
     );
   };
   const deleteOrigin = (branch: string): string[] => [`git push origin --delete ${branch}`];
@@ -1122,11 +1138,13 @@ export function removePrototypes(
       localTips.delete(branch);
       keep(
         branch,
-        `worktree（${path}）と、手元のブランチ`,
+        `worktree（${path.replace(/\p{C}/gu, "?")}）と、手元のブランチ`,
         ours ? MOVED : "Okloom の worktree ではない所で取り出されています",
         // 利用者の worktree は、使っている人が片付ける
         [
-          ours ? `okloom clean --worktree "${path}"` : "取り出した worktree を片付ける",
+          ours && PLAIN_PATH.test(path)
+            ? `okloom clean --worktree "${path}"`
+            : "取り出した worktree を片付ける",
           deleteLocal(branch),
         ],
       );
@@ -1179,7 +1197,7 @@ function discard(
     "",
     removed.length === 0
       ? "消した試作はありません。"
-      : `消したブランチ: ${removed.map((b) => `\`${b}\``).join("、")}`,
+      : `消したブランチ: ${removed.map((b) => `\`${shownBranch(b)}\``).join("、")}`,
     ...(kept.length === 0 ? [] : ["", keptLine(kept)]),
   ];
   if (!decided) {

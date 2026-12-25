@@ -28,17 +28,18 @@ function interfaceVersionOf(pluginDir: string): number {
 
 /**
  * stream-json の最初の行（system の init。読み込んだプラグインの名前と場所が入る）から、前の版の okloom のプラグインを
- * 見つける。ほかの行・新しいプラグインなら null、前の版なら利用者に見せる理由
+ * 見つける。ほかの行なら undefined、新しいプラグインなら null、
+ * 前の版なら利用者に見せる理由
  */
-export function outdatedPluginReason(line: string): string | null {
-  if (!line.includes('"init"')) return null;
+export function outdatedPluginReason(line: string): string | null | undefined {
+  if (!line.includes('"init"')) return undefined;
   let value: unknown;
   try {
     value = JSON.parse(line);
   } catch {
-    return null;
+    return undefined;
   }
-  if (!isRecord(value) || value.type !== "system" || value.subtype !== "init") return null;
+  if (!isRecord(value) || value.type !== "system" || value.subtype !== "init") return undefined;
   if (!Array.isArray(value.plugins)) return null;
   for (const plugin of value.plugins) {
     if (!isRecord(plugin) || plugin.name !== "okloom" || typeof plugin.path !== "string") continue;

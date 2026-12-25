@@ -35,6 +35,7 @@ test("決めたファイルだけを、決めたコミットの上に載せる",
   git("add", "app.txt");
   const commit = commitFilesOn({
     worktree: dir,
+    branch: "main",
     parent: head,
     files: [
       { path: "record.json", content: Buffer.from('{"a":1}\n') },
@@ -62,7 +63,10 @@ test("決めたファイルだけを、決めたコミットの上に載せる",
 test("中身が親と同じなら、コミットを作らない", () => {
   const { dir, git, head } = repo("same");
   const files = [{ path: "record.json", content: Buffer.from("{}\n") }];
-  assert.equal(commitFilesOn({ worktree: dir, parent: head, files, message: "x" }), head);
+  assert.equal(
+    commitFilesOn({ worktree: dir, branch: "main", parent: head, files, message: "x" }),
+    head,
+  );
   assert.equal(git("rev-parse", "HEAD"), head);
 });
 
@@ -72,7 +76,7 @@ test("ブランチが決めたコミットを指していなければ、進め�
   const moved = git("rev-parse", "HEAD");
   const files = [{ path: "record.json", content: Buffer.from("[]\n") }];
   assert.throws(
-    () => commitFilesOn({ worktree: dir, parent: head, files, message: "x" }),
+    () => commitFilesOn({ worktree: dir, branch: "main", parent: head, files, message: "x" }),
     CommitFilesError,
   );
   assert.equal(git("rev-parse", "HEAD"), moved);
@@ -93,6 +97,7 @@ test("署名の設定（commit.gpgSign）と、前からの実行できる印は
   const next = (parentId: string, n: number): string =>
     commitFilesOn({
       worktree: dir,
+      branch: "main",
       parent: parentId,
       files: [{ path: "record.json", content: Buffer.from(`{"a":${n}}\n`) }],
       message: "記録\n",
@@ -106,4 +111,36 @@ test("署名の設定（commit.gpgSign）と、前からの実行できる印は
   assert.match(git("ls-tree", signed, "record.json"), /^100755 /);
   assert.equal(git("rev-parse", "main"), signed);
   assert.notEqual(head, signed);
+});
+
+test("進めるのは決めたブランチだけで、ほかのブランチを取り出していれば何も進めない", () => {
+  const { dir, git, head } = repo("other");
+  git("branch", "mine");
+  git("symbolic-ref", "HEAD", "refs/heads/mine");
+  for (const content of ["[]\n", "{}\n"]) {
+    const files = [{ path: "record.json", content: Buffer.from(content) }];
+    assert.throws(
+      () => commitFilesOn({ worktree: dir, branch: "main", parent: head, files, message: "x" }),
+      CommitFilesError,
+    );
+  }
+  assert.equal(git("rev-parse", "mine"), head);
+  assert.equal(git("rev-parse", "main"), head);
+});
+
+test("git の設定で中身が変わるなら、改行と Git LFS のポインターのほかは、コミットしない", () => {
+  const { dir, git, head } = repo("filters");
+  const commit = (path: string, content: string, parent = head): string =>
+    commitFilesOn({
+      worktree: dir,
+      branch: "main",
+      parent,
+      files: [{ path, content: Buffer.from(content) }],
+      message: "x",
+    });
+  writeFileSync(join(dir, ".gitattributes"), "*.json working-tree-encoding=UTF-16LE\n*.txt text\n");
+  assert.throws(() => commit("record.json", '{"a":1}\n'), CommitFilesError);
+  assert.equal(git("rev-parse", "main"), head);
+  const id = commit("lines.txt", "a\r\nb\r\n");
+  assert.equal(git("cat-file", "-s", `${id}:lines.txt`), "4");
 });

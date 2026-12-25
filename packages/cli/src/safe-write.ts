@@ -3,6 +3,7 @@
  * 用意する入り口（docs/decisions.md「#439」）。
  *
  * - 決めた場所と、そこから書く先までの途中にリンク（Windows のジャンクションも）があれば、何も書かずに UnsafePathError を投げる
+ * - 書いた後にも、途中のディレクトリが確かめたときのものかを見て、違えば書いたものを消して投げる
  * - 同じディレクトリに一時ファイルを新しく作り、rename で置き換える。書く先がリンクや、別の名前でも見えるファイルなら、
  *   先の中身に触れずに置き換わる。途中で止まっても、前の中身か新しい中身のどちらかが残る
  *
@@ -10,7 +11,9 @@
  */
 import { randomBytes } from "node:crypto";
 import {
+  type BigIntStats,
   chmodSync,
+  closeSync,
   constants,
   copyFileSync,
   createWriteStream,
@@ -80,17 +83,54 @@ function ensureDirs(root: string, parts: readonly string[]): string {
   return current;
 }
 
+/** 書く先のディレクトリ。check は、途中のどれかが確かめたときのものでなくなっていれば投げる */
+type Place = { readonly dir: string; readonly real: string; check(): void };
+
+const identityOf = (path: string): BigIntStats | undefined =>
+  lstatSync(path, { bigint: true, throwIfNoEntry: false });
+const isSame = (a: BigIntStats | undefined, b: BigIntStats | undefined): boolean =>
+  a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
+
+/** root から parts までのディレクトリを用意し、どのディレクトリだったかを控える */
+function placeInside(root: string, parts: readonly string[]): Place {
+  const dir = ensureDirs(root, parts);
+  const steps = [root, ...parts.map((_, i) => join(root, ...parts.slice(0, i + 1)))].map(
+    (path) => ({ path, before: identityOf(path) }),
+  );
+  const check = (): void => {
+    for (const { path, before } of steps) {
+      const now = identityOf(path);
+      if (now?.isDirectory() !== true || !isSame(before, now)) {
+        throw new UnsafePathError(`${path} が、書いている間に別のものに替わったので止めました`);
+      }
+    }
+  };
+  let real = dir;
+  try {
+    real = realpathSync.native(dir);
+  } catch {
+    // なくなっていれば、次の check が止める
+  }
+  check();
+  return { dir, real, check };
+}
+
 /**
  * コマンドの出力を書き足していくログを、新しいファイルとして開く。前からあるもの（リンクなら、リンクだけ）は消す。
  * ログの置き場所は、先に作ってあること
  */
 export function openLog(path: string): WriteStream {
-  const target = join(
-    makeDirInside(dirname(dirname(path)), basename(dirname(path))),
-    basename(path),
-  );
+  const place = placeInside(resolve(dirname(dirname(path))), [basename(dirname(path))]);
+  const target = join(place.dir, basename(path));
   rmSync(target, { recursive: true, force: true, maxRetries: 3 });
-  return createWriteStream(target, { fd: openSync(target, "wx") });
+  const fd = openSync(target, "wx");
+  try {
+    place.check();
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+  return createWriteStream(target, { fd });
 }
 
 /** root の中のディレクトリを、途中も含めて作る。もうあればそのまま使う。path は root からの相対パスか絶対パス。絶対パスを返す */
@@ -103,10 +143,27 @@ export function makeDirInside(root: string, path: string): string {
 export function freshDirInside(root: string, path: string): string {
   const base = resolve(root);
   const parts = partsInside(base, path);
-  const dir = join(ensureDirs(base, parts.slice(0, -1)), parts.at(-1) as string);
+  const place = placeInside(base, parts.slice(0, -1));
+  const dir = join(place.dir, parts.at(-1) as string);
   rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
   mkdirSync(dir);
+  place.check();
   return dir;
+}
+
+/** root の中のファイルを消す（リンクなら、リンクだけ）。なければ何もしない。途中にリンクがあれば、消さずに投げる */
+export function removeInside(root: string, path: string): void {
+  const base = resolve(root);
+  const parts = partsInside(base, path);
+  let current = base;
+  for (const part of ["", ...parts.slice(0, -1)]) {
+    current = join(current, part);
+    if (isLink(current)) {
+      throw new UnsafePathError(`${current} がリンクなので、先のファイルを消さずに止めました`);
+    }
+    if (identityOf(current) === undefined) return;
+  }
+  rmSync(join(current, parts.at(-1) as string), { force: true });
 }
 
 /**
@@ -121,11 +178,14 @@ function replaceInside(
 ): string {
   const base = resolve(root);
   const parts = partsInside(base, path);
-  const dir = ensureDirs(base, parts.slice(0, -1));
-  const target = join(dir, parts.at(-1) as string);
-  const temporary = join(dir, `.okloom-${randomBytes(8).toString("hex")}.tmp`);
+  const place = placeInside(base, parts.slice(0, -1));
+  const target = join(place.dir, parts.at(-1) as string);
+  const temporary = join(place.dir, `.okloom-${randomBytes(8).toString("hex")}.tmp`);
+  let created: BigIntStats | undefined;
   try {
     create(temporary);
+    created = identityOf(temporary);
+    place.check();
     // 前からあるふつうのファイルの、実行できる印などを引き継ぐ
     const before = lstatSync(target, { throwIfNoEntry: false });
     if (process.platform !== "win32" && before?.isFile() === true)
@@ -141,10 +201,33 @@ function replaceInside(
       }
       copyFileSync(temporary, target);
     }
+    place.check();
+  } catch (error) {
+    discardMisplaced(place, basename(temporary), basename(target), created);
+    throw error;
   } finally {
     rmSync(temporary, { force: true });
   }
   return target;
+}
+
+/** 書いている間に場所が替わって、別の場所にできた一時ファイルと、置き換えたファイルを消す。決めた場所のものは残す */
+function discardMisplaced(
+  place: Place,
+  temporary: string,
+  target: string,
+  created: BigIntStats | undefined,
+): void {
+  rmSync(join(place.real, temporary), { force: true });
+  let now: string;
+  try {
+    now = realpathSync.native(place.dir);
+  } catch {
+    return;
+  }
+  rmSync(join(now, temporary), { force: true });
+  if (now !== place.real && isSame(created, identityOf(join(now, target))))
+    rmSync(join(now, target), { force: true });
 }
 
 const RENAME_ATTEMPTS = 200;

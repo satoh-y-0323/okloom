@@ -49,7 +49,7 @@ import {
   renderRulesSkill,
   updateConfigText,
 } from "./rule-sorting.ts";
-import { writeInside } from "./safe-write.ts";
+import { removeInside, writeInside } from "./safe-write.ts";
 import { runGit } from "./worktree-guard.ts";
 import { dropLinks, removeCreatedPath } from "./worktree-links.ts";
 import { discardScratchWorktree } from "./worktree-removal.ts";
@@ -144,7 +144,7 @@ function put(worktree: string, dir: string, path: string, text: string | null): 
   const before = readText(target);
   if (text === null) {
     if (before === null) return null;
-    rmSync(target, { force: true });
+    removeInside(worktree, target);
     return { path, placement: "removed" };
   }
   if (before !== null && before.replaceAll("\r\n", "\n") === text)

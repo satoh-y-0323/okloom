@@ -6,7 +6,7 @@
  *
  * 枠組みや言語の名前はここに書かない。動かし方は出典付きのデータ（e2e-methods.ts）から渡す。
  */
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { matchesTestPattern, normalizeRelativePath } from "./config.ts";
@@ -30,7 +30,7 @@ import {
   verdictLabel,
 } from "./readiness.ts";
 import { isPlainFileInside, staysInside } from "./real-path.ts";
-import { copyInside, freshDirInside, writeInside } from "./safe-write.ts";
+import { copyInside, freshDirInside, removeInside, writeInside } from "./safe-write.ts";
 import { filesUnder, hasScreen, IMAGE } from "./scaffold.ts";
 import type { Project } from "./stack.ts";
 
@@ -452,7 +452,7 @@ export async function runE2eOnce(input: {
   });
   if (escaped()) return refused([]);
   // 前の回の結果を、この回の結果と読み違えない
-  if (junit !== null) rmSync(junit, { force: true });
+  if (junit !== null) removeInside(projectAbs, junit);
   const before = snapshotUserData(declaration.data.userPaths, input.env);
   const attempt = await input.execute(declaration.command, projectAbs, input.timeoutMs);
   const after = snapshotUserData(declaration.data.userPaths, input.env);

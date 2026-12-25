@@ -32,7 +32,7 @@ import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.t
 import { snapshot } from "./readiness.ts";
 import { withRealPath } from "./real-path.ts";
 import { redactBeforeCut } from "./redact.ts";
-import { writeJsonInside } from "./safe-write.ts";
+import { removeInside, writeJsonInside } from "./safe-write.ts";
 import type { Evidence, Project, Value } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
 import { parseToml, type TomlTable } from "./toml.ts";
@@ -901,7 +901,7 @@ function removeCreated(
   keptDirs: ReadonlySet<string>,
 ): void {
   for (const path of created) {
-    rmSync(join(projectAbs, path), { force: true });
+    removeInside(projectAbs, path);
     let dir = dirname(path);
     while (dir !== "." && dir !== "" && !keptDirs.has(dir)) {
       try {

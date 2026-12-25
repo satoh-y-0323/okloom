@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import {
+import fs, {
   chmodSync,
   closeSync,
   existsSync,
@@ -12,11 +12,13 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -27,6 +29,7 @@ import {
   makeDirInside,
   openLog,
   realRoot,
+  removeInside,
   UnsafePathError,
   writeInside,
   writeRecord,
@@ -186,6 +189,55 @@ test("ほかのプログラムが開いたままでも、実行記録は書き�
   }
   assert.equal(readFileSync(file, "utf8"), "new");
   assert.deepEqual(readdirSync(root), ["run.json"]);
+});
+
+/** node:fs の関数を 1 つ、body の間だけ差し替える */
+function patched(name: "writeFileSync" | "renameSync", by: () => void, body: () => void): void {
+  const original = fs[name];
+  Object.assign(fs, {
+    [name]: (...args: never[]) => {
+      (original as (...a: never[]) => void)(...args);
+      Object.assign(fs, { [name]: original });
+      syncBuiltinESMExports();
+      by();
+    },
+  });
+  syncBuiltinESMExports();
+  try {
+    body();
+  } finally {
+    Object.assign(fs, { [name]: original });
+    syncBuiltinESMExports();
+  }
+}
+
+test("書いている間に途中のディレクトリが別のものに替わったら、書いたものを残さずに止まる", () => {
+  for (const name of ["writeFileSync", "renameSync"] as const) {
+    const { root, outside } = place();
+    const dir = join(root, "a");
+    mkdirSync(dir);
+    // 書いたものごと、ディレクトリの先が別の場所になる
+    const swap = (): void => {
+      renameSync(dir, join(outside, "moved"));
+      symlinkSync(join(outside, "moved"), dir, "junction");
+    };
+    patched(name, swap, () => {
+      assert.throws(() => writeInside(root, "a/x.txt", "x"), /別のものに替わった/, name);
+    });
+    assert.deepEqual(readdirSync(join(outside, "moved")), [], name);
+  }
+});
+
+test("消すのは、途中にリンクのない中のファイルだけ。リンクは、リンクだけを消す", () => {
+  const { root, outside, keep } = place();
+  symlinkSync(outside, join(root, "out"), "junction");
+  assert.throws(() => removeInside(root, "out/keep.txt"), UnsafePathError);
+  assert.throws(() => removeInside(root, keep), UnsafePathError);
+  linkSync(keep, join(root, "hard"));
+  removeInside(root, "hard");
+  removeInside(root, "none/x.txt");
+  assert.deepEqual(readdirSync(root), ["out"]);
+  assert.equal(readFileSync(keep, "utf8"), "keep");
 });
 
 test("書いている途中で止められても、前の中身か新しい中身のどちらかが読める", async () => {

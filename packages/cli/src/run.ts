@@ -3180,6 +3180,7 @@ async function runAttempts(
           // 評価役が、記録との違いをすべて Issue の求める変化と判定した。違った入力だけを記録し直す
           const updated = await recordIntendedChanges({
             worktree,
+            branch: context.branch,
             projectDir,
             baseCommit,
             headCommit,
@@ -3381,6 +3382,7 @@ function isSameJson(text: string, value: unknown): boolean {
 
 type RecordIntendedOptions = {
   readonly worktree: string;
+  readonly branch: string;
   readonly projectDir: string;
   readonly baseCommit: string;
   /** 評価役が判定したコミット */
@@ -3461,6 +3463,7 @@ async function recordIntendedChanges(
   try {
     commit = commitFilesOn({
       worktree,
+      branch: options.branch,
       parent: options.headCommit,
       files: [{ path, content }],
       message: `現在の動作の記録を更新${options.issueNumber > 0 ? `（Issue #${options.issueNumber}）` : ""}\n\n評価役が Issue の求める変化と判定した入力を、Okloom が記録し直しました: ${ids.join(", ")}\n`,
