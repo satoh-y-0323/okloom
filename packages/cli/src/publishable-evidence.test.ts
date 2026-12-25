@@ -51,6 +51,13 @@ test("PoC の証拠のうち、読めて何も見つからないものと画像�
     { ...file("lost.log", ""), content: null },
     file("huge.log", Buffer.alloc(MAX_CHECKED_BYTES + 1, "a")),
     file(`${TOKEN}.log`, "ok"),
+    file(
+      "lfs.log",
+      `version https://git-lfs.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize 12\n`,
+    ),
+    file("url.har", har(`http://127.0.0.1/open?file=${encodeURIComponent(LOCAL)}`)),
+    // 同じパスは 1 つにまとめる
+    file("both.log", TOKEN),
     file("both.log", `${LOCAL}\n${LOCAL}\n${TOKEN}\n`),
   ];
   const { publishable, withheld } = splitEvidence(files, { cwd: process.cwd() });
@@ -67,6 +74,8 @@ test("PoC の証拠のうち、読めて何も見つからないものと画像�
     ["lost.log", [UNREADABLE_EVIDENCE]],
     ["huge.log", [UNREADABLE_EVIDENCE]],
     [`${TOKEN}.log`, ["秘密の値"]],
+    ["lfs.log", [UNREADABLE_EVIDENCE]],
+    ["url.har", ["手元の絶対パス"]],
     ["both.log", ["秘密の値", "手元の絶対パス"]],
   ]);
   assert.ok(!JSON.stringify(withheld.map((w) => w.reasons)).includes(TOKEN));
@@ -111,4 +120,23 @@ test("証拠の置き場所にコミットしたファイルを、後のコミ�
     ["poc/evidence/a.log", "two\n"],
   ]);
   assert.deepEqual(read(head), []);
+});
+
+test("秘密が何度も出る大きなファイルは、1 つ見つけたところで終える", () => {
+  // 正規表現を進めた回数を数える（秘密の数だけ進めるなら 2 万回を超える）
+  let steps = 0;
+  const original = RegExp.prototype.exec;
+  RegExp.prototype.exec = function (text: string) {
+    steps++;
+    return original.call(this, text);
+  };
+  try {
+    const { withheld } = splitEvidence([file("access.log", `GET /?t=${TOKEN}\n`.repeat(20_000))], {
+      cwd: process.cwd(),
+    });
+    assert.deepEqual(withheld[0]?.reasons, ["秘密の値"]);
+  } finally {
+    RegExp.prototype.exec = original;
+  }
+  assert.ok(steps < 10_000, `${steps} 回`);
 });

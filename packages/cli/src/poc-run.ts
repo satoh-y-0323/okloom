@@ -88,6 +88,7 @@ import {
   readMetrics,
   type SmokeSource,
   smokeSourceOf,
+  WITHHELD_FILE,
 } from "./poc.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { productionCommandsIn } from "./production-commands.ts";
@@ -111,7 +112,7 @@ import {
   repoStateDir,
   unsafeCommitMessagesAt,
 } from "./run.ts";
-import { writeInside } from "./safe-write.ts";
+import { writeInside, writeJsonRecord } from "./safe-write.ts";
 import { withoutStagingAliases } from "./staging.ts";
 import { createStopGuard, STOP_EXIT_CODE, stopFileOf } from "./stop.ts";
 import { chooseStrategy, withStructure } from "./strategy.ts";
@@ -699,12 +700,15 @@ async function buildPrototype(
       }),
       { cwd: worktree, env },
     ).withheld;
-  /** 載せなかった証拠を、名前も伏せて端末に出す */
+  /** 載せなかった証拠を、名前も伏せて端末に出し、すべてを実行記録に残す */
   const tellWithheld = (withheld: readonly WithheldEvidence[], place: string): void => {
+    if (withheld.length === 0) return;
     const outgoing = createOutgoing({ cwd: worktree, env });
-    for (const { path, reasons } of withheld) {
+    const listed = withheld.map((w) => ({ ...w, path: outgoing(w.path, { markdown: false }) }));
+    writeJsonRecord(runDir, WITHHELD_FILE, listed);
+    for (const { path, reasons } of listed) {
       output.stderr(
-        `証拠 ${outgoing(path, { markdown: false })} は、ブランチに載せませんでした（${reasons.join("・")}）。${place}に残っています\n`,
+        `証拠 ${path.replace(/\p{Cc}/gu, "?")} は、ブランチに載せませんでした（${reasons.join("・")}）。${place}に残っています\n`,
       );
     }
   };

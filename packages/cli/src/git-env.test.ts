@@ -11,7 +11,7 @@ import { createOutputRedactor } from "./redact.ts";
 const dir = mkdtempSync(join(tmpdir(), "okloom-git-env-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
 
-const TOKEN = ["Zq7x", "K2mP", "9vLd", "R4tW"].join("");
+const TOKEN = ["Zq7x", "K2mP", "9vLd", "R4tW", "b8Nc", "T3yH"].join("");
 const BASIC = Buffer.from(`x-access-token:${TOKEN}`).toString("base64");
 const HEADER = "http.https://git.example.test/.extraheader";
 
@@ -40,6 +40,12 @@ test("環境変数で渡された git の設定から、認証情報に当たる
     ["remote.origin.pushurl", "okloom-no-push://"],
     ["http.proxy", "http://proxy.example.test:8080"],
     ["http.sslCertPasswordProtected", "true"],
+    // 利用者の名前だけのものと、前の設定を消すもの
+    ["url.https://git@github.com/.insteadOf", "git@github.com:"],
+    ["credential.https://bot@git.example.test.helper", ""],
+    ["remote.origin.url", "https://sample-user-0323@github.com/o/r.git"],
+    ["http.proxy", "bot@proxy.example.test:8080"],
+    ["user.signingkey", `key::ssh-ed25519 ${TOKEN}`],
     ["user.email", "a@example.test"],
     ["gc.auto", "0"],
   ];
@@ -54,8 +60,19 @@ test("環境変数で渡された git の設定から、認証情報に当たる
     ["remote.origin.url", `https://${TOKEN}@git.example.test/a.git`],
     ["http.proxy", `bot:${TOKEN}@proxy.example.test:8080`],
     ["github.token", TOKEN],
+    ["include.path", "/run/secrets/git"],
+    ["includeIf.gitdir:/work/.path", "/run/secrets/git"],
+    ["service.apikey", TOKEN],
+    ["service.accessKey", TOKEN],
+    ["service.pat", TOKEN],
+    [`credential.https://bot:${TOKEN}@git.example.test.helper`, ""],
+    ["url.https://git.example.test/?private_token=short.insteadOf", "https://a.test/"],
+    ["alias.up", `!curl -H 'PRIVATE-TOKEN: glpat-${TOKEN}' https://a.test`],
   ];
-  const mixed = plain.flatMap((entry, i) => [credentials[i], entry].filter((e) => e !== undefined));
+  const longest = Math.max(plain.length, credentials.length);
+  const mixed = Array.from({ length: longest }, (_, i) => [credentials[i], plain[i]])
+    .flat()
+    .filter((entry) => entry !== undefined);
   assert.equal(mixed.length, plain.length + credentials.length);
   const sealed = seal({ PATH: "/bin", ...config(...mixed) });
   assert.deepEqual(gitConfigOf(sealed), config(...plain));
@@ -170,10 +187,48 @@ test("git の認証情報の値は、どの渡し方でも伏せ、助けの名�
 
 test("setup が落ちたときの案内に、git の認証情報を渡していないことを値なしで足す", () => {
   const env = config([HEADER, `AUTHORIZATION: basic ${BASIC}`]);
-  assert.match(withheldTokensNote(env) ?? "", /git の認証情報は、コマンドに渡していません/);
+  assert.match(withheldTokensNote(env) ?? "", /git の設定のうち、認証情報に当たるもの/);
+  // git が使わない組では案内せず、読めずに全部除いたときは案内する
+  assert.equal(withheldTokensNote({ ...env, GIT_CONFIG_COUNT: "0" }), null);
+  assert.ok(withheldTokensNote({ ...config(["gc.auto", "0"]), GIT_CONFIG_COUNT: "x" }));
+  assert.ok(withheldTokensNote({ GIT_CONFIG_PARAMETERS: "'gc.auto=0' x" }));
   const both = withheldTokensNote({ ...env, NPM_TOKEN: "secret" }) ?? "";
   assert.match(both, /SSH のエージェント/);
-  assert.match(both, /OKLOOM_READ_NPM_TOKEN[\s\S]*git の認証情報/);
+  assert.match(both, /OKLOOM_READ_NPM_TOKEN[\s\S]*git の設定のうち/);
   assert.ok(!both.includes(BASIC));
   assert.equal(withheldTokensNote(config(["safe.directory", "*"])), null);
+});
+
+test("値の置き方が違っても、git の認証情報の値を伏せる", () => {
+  const cases: readonly (readonly [string, string])[] = [
+    [`url.https://${TOKEN}:x-oauth-basic@h.test/.insteadOf`, "https://h.test/"],
+    [`url.https://${TOKEN}:@h.test/.insteadOf`, "https://h.test/"],
+    [HEADER, `Authorization: Basic ${Buffer.from(`${TOKEN}:`).toString("base64")}`],
+    [HEADER, `Cookie: session=${TOKEN}; theme=dark-mode`],
+    ["credential.helper", `!f() { echo password="${TOKEN}"; }; f`],
+    ["credential.helper", `!printf 'username=x\\npassword=${TOKEN}\\n'`],
+    ["credential.helper", `!printf 'password=%s' ${TOKEN}`],
+    ["credential.https://h.test.username", TOKEN],
+    ["remote.origin.url", `https://h.test/a?access_token=${TOKEN}`],
+  ];
+  for (const [key, value] of cases) {
+    const redact = createOutputRedactor(config([key, value]));
+    assert.ok(!redact(`x ${TOKEN} x`).includes(TOKEN), `${key}=${value}`);
+    assert.equal(redact("theme=dark-mode username=x"), "theme=dark-mode username=x");
+  }
+  // 読めない形で丸ごと除いた値
+  const broken = `'gc.auto=0' x '${HEADER}'='Authorization: Bearer ${TOKEN}'`;
+  assert.ok(!createOutputRedactor({ GIT_CONFIG_PARAMETERS: broken })(TOKEN).includes(TOKEN));
+});
+
+test("URL の利用者の名前は伏せず、リンクを読めるままにする", () => {
+  const link = "https://github.com/sample-user-0323/app/pull/1 production staging-1";
+  const redact = createOutputRedactor(
+    config(
+      ["url.https://sample-user-0323@github.com/.insteadOf", "https://github.com/"],
+      ["remote.origin.url", "https://sample-user-0323@github.com/sample-user-0323/app"],
+      ["http.extraheader", "X-Env: staging-1"],
+    ),
+  );
+  assert.equal(redact(link), link);
 });

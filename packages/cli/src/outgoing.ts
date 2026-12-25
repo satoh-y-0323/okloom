@@ -14,7 +14,12 @@
 import type { Forge, OutgoingText, RawForge } from "./forge.ts";
 import { marksIn } from "./hidden-marks.ts";
 import { createPathHider } from "./local-paths.ts";
-import { createRedactor, createSecretFinder, declaredSecretEnvCount } from "./redact.ts";
+import {
+  createRedactor,
+  createSecretDetector,
+  createSecretFinder,
+  declaredSecretEnvCount,
+} from "./redact.ts";
 
 /** 幅のない空白。書き方の途中に入れて、働かなくする */
 const BREAK = "\u200b";
@@ -95,18 +100,48 @@ function keepMarks(text: string, keep: (mark: Mark) => string): string {
   return head + body.slice(0, -last.text.length) + keep(last) + rest.slice(body.length);
 }
 
+/** 位置から行の番号（1 から）を引く関数を作る。見つけるたびに頭から数え直さない */
+function lineCounter(text: string): (index: number) => number {
+  const starts = [0];
+  for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) starts.push(at + 1);
+  return (index) => {
+    let [low, high] = [0, starts.length];
+    while (high - low > 1) {
+      const middle = (low + high) >> 1;
+      if ((starts[middle] ?? 0) <= index) low = middle;
+      else high = middle;
+    }
+    return low + 1;
+  };
+}
+
 /**
  * 文の中の、確かに公開しないほうがよいもの（強い形の秘密・ふつうの語に見えない環境変数の値・この機械に実際にある場所の絶対
- * パス）を見つける関数を作る。書き換えずに確かめるだけの所（コミットのメッセージと PoC の証拠）で使う
+ * パス）の種類を返す関数を作る。書き換えずに確かめるだけの所（PoC の証拠）で使う。種類ごとに 1 つ見つかれば終える
  */
-export function createPrivateFinder(options: OutgoingOptions): (text: string) => PrivateItem[] {
+export function createPrivateDetector(
+  options: OutgoingOptions,
+): (text: string) => PrivateItem["reason"][] {
+  const env = options.env ?? process.env;
+  const hasSecret = createSecretDetector(process.env, env);
+  const hideKnown = createPathHider({ cwd: options.cwd, env, knownOnly: true });
+  return (text) => [
+    ...(hasSecret(text) ? (["秘密の値"] as const) : []),
+    ...(hideKnown(text) === text ? [] : (["手元の絶対パス"] as const)),
+  ];
+}
+
+/** createPrivateDetector と同じ見分けで、行の番号と種類も返す関数を作る（コミットのメッセージ） */
+function createPrivateFinder(
+  options: OutgoingOptions,
+): (text: string, lineAt: (index: number) => number) => PrivateItem[] {
   const env = options.env ?? process.env;
   const secretsIn = createSecretFinder(process.env, env);
   const hideKnown = createPathHider({ cwd: options.cwd, env, knownOnly: true });
-  return (text) => [
+  return (text, lineAt) => [
     ...secretsIn(text).map(({ what, index }) => ({
       reason: "秘密の値" as const,
-      line: text.slice(0, index).split("\n").length,
+      line: lineAt(index),
       detail: what,
     })),
     ...text
@@ -140,9 +175,9 @@ export function unsafeCommitMessages(
   const redact = createRedactor(process.env, options.env ?? {});
   const hidePaths = createPathHider({ cwd: options.cwd, env: options.env ?? process.env });
   return commits.flatMap(({ id, message }) => {
-    const lineAt = (index: number): number => message.slice(0, index).split("\n").length;
+    const lineAt = lineCounter(message);
     const problems: CommitMessageProblem[] = [
-      ...privateIn(message),
+      ...privateIn(message, lineAt),
       ...closedIssuesIn(message)
         .filter(
           ({ number, repository }) =>

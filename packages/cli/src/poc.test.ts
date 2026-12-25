@@ -4,6 +4,7 @@ import type { ComparisonData, LinkOf, PocIssue } from "./poc.ts";
 import {
   adrDocument,
   adrPullRequestBody,
+  allFailedComment,
   answeredInvalidIds,
   COMPARISON_MARKER,
   comparisonComment,
@@ -217,6 +218,71 @@ function data(): ComparisonData {
     ],
   };
 }
+
+test("証拠が多くても、選び方と埋めた JSON を残し、案ごとに 20 件までと残りの数を書く（#447）", () => {
+  const names = (count: number, long = 0) =>
+    Array.from({ length: count }, (_, i) => `poc/evidence/${"x".repeat(long)}${i}.json`);
+  const many = (count: number, long: number, summary: string): ComparisonData => {
+    const base = data();
+    return {
+      ...base,
+      results: base.results.map((r) => ({
+        ...r,
+        summary,
+        screenshots: names(count, long),
+        withheld: names(count, long).map((path) => ({ path, reasons: ["手元の絶対パス"] })),
+      })),
+    };
+  };
+  const comment = comparisonComment(many(1200, 0, ""), links);
+  assert.match(comment, /ブランチに載せなかった証拠は、ほか 1180 件/);
+  assert.match(comment, /スクリーンショットは、ほか 1180 件/);
+  assert.equal(comment.match(/- ブランチに載せなかった証拠: /g)?.length, 60);
+  for (const text of [comment, comparisonComment(many(1200, 3000, "あ".repeat(50_000)), links)]) {
+    assert.ok(text.length <= 60_000, String(text.length));
+    assert.match(text, /## 選び方/);
+    assert.equal(parseComparisonData(text)?.results.length, 3);
+  }
+});
+
+test("コメントに並べる証拠の名前は、囲みを抜ける文字を置き換える（#447）", () => {
+  const base = data();
+  const path = "poc/evidence/a`\n\n# x\n![y](https://example.test/z.png)";
+  const comment = comparisonComment(
+    {
+      ...base,
+      results: base.results.map((r) => ({
+        ...r,
+        screenshots: [path],
+        withheld: [{ path, reasons: ["秘密の値"] }],
+      })),
+    },
+    { branch: () => null, file: () => null },
+  );
+  // 埋めた JSON より前には、名前の中の見出しや画像を行として出さない
+  const shown = comment.slice(0, comment.indexOf("## 選び方"));
+  assert.ok(!/^# x|^!\[y\]/m.test(shown), shown);
+  assert.match(shown, /載せなかった証拠: `poc\/evidence\/a\?\?\?# x/);
+});
+
+test("すべての案が作れなかったときも、載せなかった証拠を案ごとに書く（#447）", () => {
+  const base = data();
+  const comment = allFailedComment(
+    {
+      ...base,
+      results: base.results.map((r) => ({
+        ...r,
+        status: "failed" as const,
+        branch: null,
+        reason: "push しませんでした",
+        withheld: [{ path: "poc/evidence/note.log", reasons: ["秘密の値"] }],
+      })),
+    },
+    links,
+  );
+  assert.equal(comment.match(/ブランチに載せなかった証拠: `poc\/evidence\/note\.log`/g)?.length, 3);
+  assert.doesNotMatch(comment, /合格しなかったので/);
+});
 
 test("比べた表は、合格した試作の中でいちばんよい値を太字にする", () => {
   const comment = comparisonComment(data(), links);

@@ -1335,8 +1335,9 @@ export function shareableReadiness(file: ReadinessFile, cwd: string): ReadinessF
   return walk(file, false) as ReadinessFile;
 }
 
+/** 前の版で書いた報告を読んで書き直すときも、文を直してから書く */
 export function writeReadinessFile(root: string, file: ReadinessFile): void {
-  writeJsonInside(root, READINESS_FILE, file);
+  writeJsonInside(root, READINESS_FILE, shareableReadiness(file, root));
 }
 
 type Result<T> =

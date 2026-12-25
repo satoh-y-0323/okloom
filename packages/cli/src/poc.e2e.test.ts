@@ -764,5 +764,16 @@ node smoke.mjs
   // 名前に入った値は、コメントにも端末にも出さない
   assert.ok(!comment.includes(HIDDEN), comment);
   assert.ok(!result.stderr.includes(HIDDEN), result.stderr);
+  // すべての一覧は実行記録に残す
+  const runs = join(runsDirOf(user), "..", "poc", "47");
+  const lists = readdirNames(runs).map((id) =>
+    readFileSync(join(runs, id, "withheld-evidence.json"), "utf8"),
+  );
+  assert.equal(lists.length, 2);
+  assert.ok(
+    lists.some((text) => text.includes("poc/evidence/note.log")),
+    lists.join(),
+  );
+  assert.ok(!lists.join().includes(HIDDEN), lists.join());
   assert.match(result.stderr, /証拠 poc\/evidence\/\S*REDACTED\S* は、ブランチに載せませんでした/);
 });

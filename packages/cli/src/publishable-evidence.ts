@@ -2,14 +2,14 @@
  * PoC の証拠のうち、コミットして push してよいものを分ける（docs/decisions.md「#447」）。
  *
  * 証拠は書き換えない。載せるのは、文字として読めて、確かに公開しないほうがよいもの（秘密の値・手元の絶対パス。
- * outgoing.ts の createPrivateFinder）が見つからないファイルと、画像と動画だけにする。画像と動画は、名前ではなく中身で
- * 見分ける。中を確かめられないもの（zip・大きすぎるもの・読めないもの）は載せない。載せなかったファイルは、手元の実行記録に
+ * outgoing.ts の createPrivateDetector）が見つからないファイルと、画像と動画だけにする。画像と動画は、名前ではなく中身で
+ * 見分ける。中を確かめられないもの（zip・Git LFS のポインター・大きすぎるもの・読めないもの）は載せない。載せなかったファイルは、手元の実行記録に
  * 残る。作業役が自分でコミットした証拠（committedEvidence）も、同じ見分けにかける
  *
  * 限り：画面に写った文字と、ファイルの中に符号化や圧縮をして埋めたデータの中身は見分けられない
  */
 import { readObjects } from "./git.ts";
-import { createPrivateFinder, type OutgoingOptions } from "./outgoing.ts";
+import { createPrivateDetector, type OutgoingOptions } from "./outgoing.ts";
 import { checkedCwd, mustRunGit } from "./worktree-guard.ts";
 
 export const UNREADABLE_EVIDENCE = "中を確かめられない形";
@@ -27,19 +27,26 @@ const MEDIA =
   /^(?:89504e470d0a1a0a|ffd8ff|47494638(?:37|39)61|52494646.{8}57454250|424d.{8}0{8}|1a45dfa3|.{8}66747970)/;
 const isMedia = (content: Buffer): boolean => MEDIA.test(content.subarray(0, 16).toString("hex"));
 
+/**
+ * Git LFS のポインター（本体は別に送られる）。古い版の書き方も含む
+ * （https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md）
+ */
+const LFS_POINTER = /^\s*version \S*(?:git-lfs|hawser|git-media)/;
+
 /** UTF-8 の文字として読む。画像と動画は、中に入っている文字を照らすために読む。どちらでもなければ null */
 function readText(content: Buffer): string | null {
   if (content.length > MAX_CHECKED_BYTES) return null;
   if (isMedia(content)) return content.toString("utf8");
   if (content.includes(0)) return null;
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(content);
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(content);
+    return LFS_POINTER.test(text) ? null : text;
   } catch {
     return null;
   }
 }
 
-/** content が null のファイルは、読めなかったもの */
+/** content が null のファイルは、読めなかったもの。withheld は、同じパスを 1 つにまとめる */
 export function splitEvidence<T extends { readonly path: string; readonly content: Buffer | null }>(
   files: readonly T[],
   options: OutgoingOptions,
@@ -47,21 +54,27 @@ export function splitEvidence<T extends { readonly path: string; readonly conten
   readonly publishable: (T & { readonly content: Buffer })[];
   readonly withheld: WithheldEvidence[];
 } {
-  const privateIn = createPrivateFinder(options);
+  const privateIn = createPrivateDetector(options);
   const publishable: (T & { readonly content: Buffer })[] = [];
-  const withheld: WithheldEvidence[] = [];
+  const withheld = new Map<string, Set<string>>();
+  const withhold = (path: string, reasons: readonly string[]): void => {
+    withheld.set(path, new Set([...(withheld.get(path) ?? []), ...reasons]));
+  };
   for (const file of files) {
     const { path, content } = file;
     const text = content === null ? null : readText(content);
     if (content === null || text === null) {
-      withheld.push({ path, reasons: [UNREADABLE_EVIDENCE] });
+      withhold(path, [UNREADABLE_EVIDENCE]);
       continue;
     }
-    const reasons = [...new Set(privateIn(`${path}\n${text}`).map((item) => item.reason))];
+    const reasons = privateIn(`${path}\n${text}`);
     if (reasons.length === 0) publishable.push({ ...file, content });
-    else withheld.push({ path, reasons });
+    else withhold(path, reasons);
   }
-  return { publishable, withheld };
+  return {
+    publishable,
+    withheld: [...withheld].map(([path, reasons]) => ({ path, reasons: [...reasons] })),
+  };
 }
 
 /**

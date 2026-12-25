@@ -10,6 +10,8 @@
  * 子のプロセスに渡す git の内部の形で、文書にはない。読めなければ丸ごと除く
  */
 
+import { certainShapesIn, looksLikeToken, looksOrdinary } from "./secret-shapes.ts";
+
 type Env = Readonly<Record<string, string | undefined>>;
 type Entry = { readonly key: string; readonly value: string };
 
@@ -17,9 +19,11 @@ type Entry = { readonly key: string; readonly value: string };
 const REDACTED_NAME = "GIT_CONFIG";
 const PAIR = /^GIT_CONFIG_(KEY|VALUE)_(\d+)$/;
 
-/** `https://<認証情報>@…`。ssh の `git@` のような利用者の名前だけのものは数えない */
-const USERINFO =
-  /(?:https?:\/\/([^/\s@?#]+(?:@[^/\s@?#]+)*)|[a-z][a-z0-9+.-]*:\/\/([^/\s@:?#]*:[^/\s?#]*))@/gi;
+/** URL の `<利用者>:<パスワード>@` の部分 */
+const USERINFO = /[a-z][a-z0-9+.-]*:\/\/([^/\s?#]+)@/gi;
+/** URL の問い合わせの文字列に入った認証情報 */
+const QUERY = /[?&;]([\w.-]+)=([^&\s#'"]+)/g;
+const SECRET_QUERY = /token|passw|secret|api[_-]?key|access[_-]?key|signature|^(?:pat|sig|auth)$/i;
 /** 認証情報そのものではない credential の設定（対話を止める・照らし方を決める） */
 const PLAIN_CREDENTIAL_VARIABLES = new Set([
   "interactive",
@@ -28,7 +32,8 @@ const PLAIN_CREDENTIAL_VARIABLES = new Set([
   "sanitizeprompt",
   "protectprotocol",
 ]);
-const SECRET_VARIABLE = /(?:token|password|passwd|passphrase|secret|pass|cookiefile)$/;
+const SECRET_VARIABLE =
+  /(?:token|password|passwd|passphrase|secret|pass|cookiefile|api-?key|access-?key)$|(?:^|-)pat$/;
 
 /** 設定の名前（`section.<任意の文字列>.variable`）の、最初と最後の部分 */
 function partsOf(key: string): { readonly section: string; readonly variable: string } {
@@ -39,20 +44,42 @@ function partsOf(key: string): { readonly section: string; readonly variable: st
   };
 }
 
-const userinfosIn = (text: string): string[] =>
-  [...text.matchAll(USERINFO)].map((match) => match[1] ?? match[2] ?? "");
+const userinfosIn = ({ key, value }: Entry): string[] => [
+  ...[key, value].flatMap((text) => [...text.matchAll(USERINFO)].map((match) => match[1] ?? "")),
+  // scheme のない `user:password@host` の形
+  ...(partsOf(key).variable === "proxy" && !value.includes("://") && value.includes("@")
+    ? [value.slice(0, value.lastIndexOf("@"))]
+    : []),
+];
+
+const queriesIn = ({ key, value }: Entry): string[] =>
+  [key, value]
+    .filter((text) => text.includes("://"))
+    .flatMap((text) => [...text.matchAll(QUERY)])
+    .flatMap(([, name = "", secret = ""]) => (SECRET_QUERY.test(name) ? [secret] : []));
+
+/** パスワードがあるか、利用者の所にトークンを置いたもの。`git@` や `bot@` のような名前だけのものは数えない */
+const isSecretUserinfo = (userinfo: string): boolean =>
+  userinfo.includes(":") || looksLikeToken(userinfo);
 
 /** 認証情報に当たる項目か */
-function isCredential({ key, value }: Entry): boolean {
-  if (userinfosIn(key).length > 0) return true;
+function isCredential(entry: Entry): boolean {
+  const { key, value } = entry;
+  if (userinfosIn({ key, value: "" }).some(isSecretUserinfo)) return true;
   if (value === "") return false;
-  if (userinfosIn(value).length > 0) return true;
   const { section, variable } = partsOf(key);
+  // 署名に使う鍵の名前か公開鍵
+  if (section === "user" && variable === "signingkey") return false;
+  if (userinfosIn(entry).some(isSecretUserinfo) || queriesIn(entry).length > 0) return true;
+  // 読み込む先のファイルに認証情報を書いて渡す形がある
+  if ((section === "include" || section === "includeif") && variable === "path") return true;
   if (section === "credential") return !PLAIN_CREDENTIAL_VARIABLES.has(variable);
   if (section === "http" && variable === "extraheader") return true;
-  // scheme のない `user:password@host` の形
-  if (variable === "proxy") return value.includes("@");
-  return (section === "core" && variable === "askpass") || SECRET_VARIABLE.test(variable);
+  return (
+    (section === "core" && variable === "askpass") ||
+    SECRET_VARIABLE.test(variable) ||
+    !certainShapesIn(`${key} ${value}`).next().done
+  );
 }
 
 const nameOf = (name: string, platform: NodeJS.Platform): string =>
@@ -97,6 +124,14 @@ function parametersIn(text: string): (Entry & { readonly source: string })[] | n
 const variableIn = (env: Env, wanted: string, platform: NodeJS.Platform): string | undefined =>
   Object.entries(env).find(([name]) => nameOf(name, platform) === wanted)?.[1];
 
+/** `GIT_CONFIG_COUNT` の数。なければ 0、読めなければ null */
+function countIn(env: Env, platform: NodeJS.Platform): number | null {
+  const text = variableIn(env, "GIT_CONFIG_COUNT", platform) ?? "";
+  if (text === "") return 0;
+  const count = /^\s*\+?(\d+)$/.exec(text)?.[1];
+  return count === undefined ? null : Number(count);
+}
+
 /**
  * 認証情報に当たる git の設定を除いた環境。残す項目は順番を変えずに番号を詰め直す。名前か値の欠けた組と、数の読めない
  * `GIT_CONFIG_COUNT` の組は、git も読めないので渡さない
@@ -111,9 +146,9 @@ export function withoutGitCredentials(
     if (key === "GIT_CONFIG_COUNT" || key === "GIT_CONFIG_PARAMETERS" || PAIR.test(key)) continue;
     result[name] = value;
   }
-  const count = /^\s*\+?(\d+)$/.exec(variableIn(env, "GIT_CONFIG_COUNT", platform) ?? "")?.[1];
+  const count = countIn(env, platform) ?? 0;
   const kept = [...pairsIn(env, platform)]
-    .filter(([at]) => at < Number(count ?? 0))
+    .filter(([at]) => at < count)
     .sort(([a], [b]) => a - b)
     .flatMap(([, { key, value }]) =>
       key === undefined || value === undefined ? [] : [{ key, value }],
@@ -132,66 +167,106 @@ export function withoutGitCredentials(
   return result;
 }
 
-/** 環境変数で渡された、認証情報に当たる git の設定 */
-function credentialsIn(env: Env, platform: NodeJS.Platform): Entry[] {
-  const pairs = [...pairsIn(env, platform).values()].map(({ key = "", value = "" }) => ({
-    key,
-    value,
-  }));
-  const parameters = parametersIn(variableIn(env, "GIT_CONFIG_PARAMETERS", platform) ?? "") ?? [];
-  return [...pairs, ...parameters].filter(isCredential);
-}
+/** 読めない `GIT_CONFIG_PARAMETERS` から、値を伏せるために集められるだけの項目 */
+const looseParametersIn = (text: string): Entry[] =>
+  text.split(/'\s+|\s+'/).map((part) => {
+    const plain = part.replace(/['\\]/g, "");
+    const equal = plain.indexOf("=");
+    return { key: plain.slice(0, Math.max(equal, 0)), value: plain.slice(equal + 1) };
+  });
 
-/** 認証情報に当たる git の設定が、環境変数で渡されているか */
-export const hasGitCredentials = (
+/** コマンドに渡さなかった git の設定（認証情報に当たるものと、数や形が読めないもの）があるか */
+export function dropsGitSettings(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform,
-): boolean => credentialsIn(env, platform).length > 0;
-
-/** `利用者:パスワード` の、秘密の部分。パスワードがなければ、利用者の所にトークンを置いたもの */
-function secretsOfUserinfo(userinfo: string): string[] {
-  const colon = userinfo.indexOf(":");
-  const secret = colon === -1 ? userinfo : userinfo.slice(colon + 1);
-  try {
-    return [secret, decodeURIComponent(secret)];
-  } catch {
-    return [secret];
-  }
+): boolean {
+  const pairs = [...pairsIn(env, platform)];
+  const count = countIn(env, platform);
+  const parameters = parametersIn(variableIn(env, "GIT_CONFIG_PARAMETERS", platform) ?? "");
+  if ((count === null && pairs.length > 0) || parameters === null) return true;
+  // 数の外の組は、git も読まない
+  const used = pairs
+    .filter(([at]) => at < (count ?? 0))
+    .map(([, { key = "", value = "" }]) => ({ key, value }));
+  return [...used, ...parameters].some(isCredential);
 }
 
-function secretsOf({ key, value }: Entry): string[] {
-  const { section, variable } = partsOf(key);
-  const found = [...userinfosIn(key), ...userinfosIn(value)].flatMap(secretsOfUserinfo);
-  if (variable === "extraheader") {
-    const [scheme = "", ...rest] = value
-      .slice(value.indexOf(":") + 1)
-      .trim()
-      .split(/\s+/);
-    const token = rest.at(-1) ?? scheme;
-    // 認証に見えない名前のヘッダーの、英単語だけの値（`X-Env: production` など）は伏せない。伏せると出力が読めなくなる
-    const name = value.slice(0, Math.max(value.indexOf(":"), 0));
-    if (/auth|token|key|secret|cookie|pass/i.test(name) || !/^[A-Za-z]+$/.test(token)) {
-      found.push(token);
+/** `利用者:パスワード` の、秘密の部分。パスワードが空か `x-oauth-basic` なら、利用者の所にトークンを置いたもの */
+function secretsOfUserinfo(userinfo: string): string[] {
+  const colon = userinfo.indexOf(":");
+  const user = colon === -1 ? userinfo : userinfo.slice(0, colon);
+  const password = colon === -1 ? "" : userinfo.slice(colon + 1);
+  const inUser =
+    password === "" || password === "x-oauth-basic"
+      ? colon === -1
+        ? looksLikeToken(user)
+        : !looksOrdinary(user)
+      : looksLikeToken(user);
+  const found = [...(inUser ? [user] : []), ...(password === "x-oauth-basic" ? [] : [password])];
+  return found.flatMap((secret) => {
+    try {
+      return [secret, decodeURIComponent(secret)];
+    } catch {
+      return [secret];
     }
-    if (scheme.toLowerCase() === "basic") {
-      found.push(...secretsOfUserinfo(Buffer.from(token, "base64").toString("utf8")));
-    }
-  } else if (variable === "proxy") {
-    found.push(...secretsOfUserinfo(value.slice(0, Math.max(value.lastIndexOf("@"), 0))));
-  } else if (section === "credential") {
-    // 助けのコマンドの中に直接書いたもの。助けの名前（`store` など）は伏せない
-    for (const match of value.matchAll(/password=([^\s;"'}]+)/gi)) found.push(match[1] ?? "");
-  } else if (SECRET_VARIABLE.test(variable) && variable !== "cookiefile") {
-    found.push(value);
+  });
+}
+
+/** ヘッダー（`名前: 値`）の値の、秘密の部分 */
+function secretsOfHeader(header: string): string[] {
+  const colon = header.indexOf(":");
+  const name = header.slice(0, Math.max(colon, 0));
+  const value = header.slice(colon + 1).trim();
+  if (/cookie/i.test(name)) {
+    return value.split(";").flatMap((pair) => {
+      const cookie = pair.slice(pair.indexOf("=") + 1).trim();
+      const named = /sess|token|auth|sid|secret/i.test(
+        pair.slice(0, Math.max(pair.indexOf("="), 0)),
+      );
+      return named || !looksOrdinary(cookie) ? [cookie] : [];
+    });
   }
+  // 認証に見えない名前のヘッダーの、ふつうの語の値（`X-Env: production` など）は伏せない。伏せると出力が読めなくなる
+  if (!/auth|token|key|secret|pass/i.test(name) && looksOrdinary(value)) return [];
+  const [scheme = "", ...rest] = value.split(/\s+/);
+  const token = rest.at(-1) ?? scheme;
+  return scheme.toLowerCase() === "basic"
+    ? [token, ...secretsOfUserinfo(Buffer.from(token, "base64").toString("utf8"))]
+    : [token];
+}
+
+/** 助けのコマンドの中に直接書いたもの。助けの名前（`store` など）は伏せない */
+function secretsOfHelper(helper: string): string[] {
+  const found = [...helper.matchAll(/password=["'\\]*([^\s;"'}\\]+)/gi)].map((m) => m[1] ?? "");
+  if (!found.some((value) => value.includes("%"))) return found;
+  // `printf 'password=%s' <値>`
+  return helper
+    .split(/[\s;"'{}()\\]+/)
+    .filter((word) => !/[%=$]/.test(word) && !looksOrdinary(word));
+}
+
+function secretsOf(entry: Entry): string[] {
+  const { key, value } = entry;
+  const { section, variable } = partsOf(key);
+  const found = [...userinfosIn(entry).flatMap(secretsOfUserinfo), ...queriesIn(entry)];
+  if (variable === "extraheader") found.push(...secretsOfHeader(value));
+  else if (section === "credential") {
+    if (variable === "helper") found.push(...secretsOfHelper(value));
+    else if (looksLikeToken(value)) found.push(value);
+  } else if (SECRET_VARIABLE.test(variable) && variable !== "cookiefile") found.push(value);
   return found;
 }
 
-/** 環境変数で渡された git の設定の中の、伏せる値。名前と値の組 */
+/** 環境変数で渡された git の設定の中の、伏せる値。名前と値の組。git の読まない組と、読めない形のものからも集める */
 export function gitCredentialValues(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform = process.platform,
 ): [string, string][] {
-  const values = credentialsIn(env, platform).flatMap(secretsOf);
+  const text = variableIn(env, "GIT_CONFIG_PARAMETERS", platform) ?? "";
+  const entries = [
+    ...[...pairsIn(env, platform).values()].map(({ key = "", value = "" }) => ({ key, value })),
+    ...(parametersIn(text) ?? looseParametersIn(text)),
+  ];
+  const values = entries.filter(isCredential).flatMap(secretsOf);
   return [...new Set(values)].map((value) => [REDACTED_NAME, value]);
 }

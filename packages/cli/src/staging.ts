@@ -214,12 +214,12 @@ export function withoutStagingAliases(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv
   );
 }
 
-/** 伏せる関数。認証情報の値は名前によらず伏せ（4 文字以上）、秘密らしい名前の値と秘密の形も伏せる */
+/** 伏せる関数。envs は、コマンドに渡す環境と、git の認証情報などを除く前のランナーの環境。認証情報の値は名前によらず伏せ（4 文字以上）、秘密らしい名前の値と秘密の形も伏せる */
 function stagingRedactor(
   credentials: Readonly<Record<string, string>>,
-  env: NodeJS.ProcessEnv,
+  ...envs: readonly NodeJS.ProcessEnv[]
 ): (text: string) => string {
-  const base = createRedactor(env);
+  const base = createRedactor(...envs);
   const values = [...new Set(Object.values(credentials).filter((v) => v.length >= 4))].sort(
     (a, b) => b.length - a.length,
   );
@@ -304,7 +304,7 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
     );
   }
   const env = stagingEnv(values, runnerEnv, name, evidenceDir);
-  const redact = stagingRedactor(values, env);
+  const redact = stagingRedactor(values, env, runnerEnv);
   const stageLimitMs = settings.timeoutMinutes * 60_000;
   /** デプロイと確かめのコマンドに渡す上限と、それが Issue の残りで決まったか */
   const stageTimeout = (): { readonly ms: number; readonly byBudget: boolean } => {
@@ -695,7 +695,7 @@ export async function retryStagingCleanup(
   }
   const evidenceDir = makeDirInside(outDir, STAGING_EVIDENCE_DIR);
   const env = stagingEnv(values, runnerEnv, name, evidenceDir);
-  const redact = stagingRedactor(values, env);
+  const redact = stagingRedactor(values, env, runnerEnv);
   const encoding = outputEncodingOf(options);
   const exit = await captureStdout(
     settings.identity.command,
