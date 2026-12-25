@@ -15,6 +15,7 @@
 
 import { isAbsolute } from "node:path";
 import { isSecretSafeCommand, secretPathCandidates } from "./config.ts";
+import { npxCall } from "./production-commands.ts";
 
 /** 展開できない部分。`/` を含むどんな文字列にもなりうる。 */
 export const ANY = "\u0000";
@@ -98,7 +99,7 @@ export type AnalyzeOptions = {
 
 type Token =
   | { readonly kind: "word"; readonly text: string }
-  | { readonly kind: "sep" }
+  | { readonly kind: "sep"; readonly pipe?: true }
   | { readonly kind: "redirect"; readonly target: string; readonly op: string }
   | { readonly kind: "heredoc"; readonly doc: { body: string } };
 
@@ -108,6 +109,8 @@ type SimpleCommand = {
   /** 入力のリダイレクト（`<`）のファイル */
   readonly inputs: string[];
   readonly heredocs: { body: string }[];
+  /** 前のコマンドの出力を受け取るか（`|` の後ろ） */
+  readonly piped: boolean;
 };
 
 /** 何回まで入れ子（bash -c の中の bash -c など）を読むか。超えたら中身を ANY として扱う。 */
@@ -184,10 +187,10 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
   const append = (text: string) => {
     word = (word ?? "") + text;
   };
-  const separator = () => {
+  const separator = (pipe = false) => {
     endWord();
     pendingRedirect = null;
-    tokens.push({ kind: "sep" });
+    tokens.push(pipe ? { kind: "sep", pipe } : { kind: "sep" });
     atCommandStart = true;
   };
 
@@ -356,6 +359,9 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
       } else {
         pendingRedirect = op;
       }
+    } else if (c === "|" && src[i + 1] !== "|" && src[i - 1] !== "|") {
+      separator(true);
+      i += src[i + 1] === "&" ? 2 : 1;
     } else if (c === ";" || c === "|" || c === "&" || c === "(" || c === ")") {
       separator();
       i++;
@@ -367,17 +373,27 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
   separator();
 
   const commands: SimpleCommand[] = [];
-  let current: SimpleCommand = { words: [], redirects: [], inputs: [], heredocs: [] };
+  const empty = (piped: boolean): SimpleCommand => ({
+    words: [],
+    redirects: [],
+    inputs: [],
+    heredocs: [],
+    piped,
+  });
+  let current = empty(false);
   for (const token of tokens) {
     if (token.kind === "sep") {
-      if (current.words.length + current.redirects.length + current.heredocs.length > 0) {
+      const { words, redirects, inputs, heredocs } = current;
+      if (words.length + redirects.length + inputs.length + heredocs.length > 0) {
         commands.push(current);
-      }
-      current = { words: [], redirects: [], inputs: [], heredocs: [] };
+        current = empty(token.pipe === true);
+      } else current = empty(token.pipe === true || current.piped);
     } else if (token.kind === "word") current.words.push(token.text);
     else if (token.kind === "redirect") {
       if (token.op === "<") current.inputs.push(token.target);
-      else if (token.op !== "<<<") current.redirects.push({ target: token.target, op: token.op });
+      // `<<<` の文字列は、heredoc の本文と同じく標準入力になる
+      else if (token.op === "<<<") current.heredocs.push({ body: token.target });
+      else current.redirects.push({ target: token.target, op: token.op });
     } else current.heredocs.push(token.doc);
   }
   return { commands, substitutions };
@@ -389,7 +405,7 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
 function lexPowerShell(src: string, lookup: (name: string) => string | undefined): BashLexed {
   const commands: SimpleCommand[] = [];
   const substitutions: string[] = [];
-  let current: SimpleCommand = { words: [], redirects: [], inputs: [], heredocs: [] };
+  let current: SimpleCommand = { words: [], redirects: [], inputs: [], heredocs: [], piped: false };
   let word: string | null = null;
   let pendingRedirect: string | null = null;
   let i = 0;
@@ -407,7 +423,7 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
     endWord();
     pendingRedirect = null;
     if (current.words.length + current.redirects.length > 0) commands.push(current);
-    current = { words: [], redirects: [], inputs: [], heredocs: [] };
+    current = { words: [], redirects: [], inputs: [], heredocs: [], piped: false };
   };
   const append = (text: string) => {
     word = (word ?? "") + text;
@@ -607,6 +623,8 @@ const WRAPPERS = new Set([
   "stdbuf",
   "xargs",
   "xvfb-run",
+  "setsid",
+  "unbuffer",
   "then",
   "do",
   "else",
@@ -639,7 +657,16 @@ export const INTERPRETERS: ReadonlySet<string> = new Set([
   "osascript",
 ]);
 
-export const SHELLS: ReadonlySet<string> = new Set(["bash", "sh", "zsh", "dash", "ksh", "busybox"]);
+export const SHELLS: ReadonlySet<string> = new Set([
+  "bash",
+  "sh",
+  "zsh",
+  "dash",
+  "ash",
+  "ksh",
+  "fish",
+  "busybox",
+]);
 export const POWERSHELLS: ReadonlySet<string> = new Set(["pwsh", "powershell"]);
 
 function commandName(word: string): string {
@@ -723,7 +750,261 @@ function addCodeStrings(context: Context, code: string, source: string): void {
   }
 }
 
-function analyzeCommand(command: SimpleCommand, context: Context, powershell: boolean): void {
+/** 文字列かファイルの名前の後ろに、動かすコマンドを受け取るコマンド */
+type GivenCommand = {
+  /** そのまま続くコマンド */
+  readonly words: readonly string[];
+  /** シェルに渡す文字列 */
+  readonly script?: string;
+  /** 書き込むファイル */
+  readonly file?: string;
+};
+
+/** コマンドのオプションのうち、次の語か、くっつけた残りを値に取るもの */
+export type OptionSpec = {
+  /** 1 文字のオプション */
+  readonly short: string;
+  /** 長いオプション。短くした名前（区別の付く頭）でも受け取る */
+  readonly long: readonly string[];
+};
+
+/**
+ * getopt と同じ決まりで、オプションを 1 つ読む：`-c 値`・`-c値`・`-qc値`・`--command 値`・`--command=値`・`--comm=値`。
+ * 値を取るオプションがなければ name は null。used は使った語の数
+ */
+function readOption(
+  args: readonly string[],
+  at: number,
+  spec: OptionSpec,
+): { readonly name: string | null; readonly value: string; readonly used: number } {
+  const arg = args[at] as string;
+  const next = args[at + 1] ?? "";
+  if (arg.startsWith("--")) {
+    const eq = arg.indexOf("=");
+    const given = arg.slice(2, eq === -1 ? undefined : eq);
+    const name =
+      spec.long.find((long) => long === given) ??
+      (given === "" ? undefined : spec.long.find((long) => long.startsWith(given)));
+    if (name === undefined) return { name: null, value: "", used: 1 };
+    return eq === -1 ? { name, value: next, used: 2 } : { name, value: arg.slice(eq + 1), used: 1 };
+  }
+  for (let k = 1; k < arg.length; k++) {
+    if (!spec.short.includes(arg[k] as string)) continue;
+    const name = arg[k] as string;
+    return k + 1 < arg.length
+      ? { name, value: arg.slice(k + 1), used: 1 }
+      : { name, value: next, used: 2 };
+  }
+  return { name: null, value: "", used: 1 };
+}
+
+/** オプションとその値を除いた語 */
+export function withoutOptions(args: readonly string[], spec: OptionSpec): string[] {
+  const operands: string[] = [];
+  for (let k = 0; k < args.length; ) {
+    const arg = args[k] as string;
+    if (arg === "--") return [...operands, ...args.slice(k + 1)];
+    if (arg.startsWith("-") && arg !== "-") k += readOption(args, k, spec).used;
+    else {
+      operands.push(arg);
+      k++;
+    }
+  }
+  return operands;
+}
+
+/** 出典：https://www.gnu.org/software/coreutils/manual/html_node/env-invocation.html （-P は BSD）。2026-12-25 に確かめた */
+const ENV_OPTIONS: OptionSpec = {
+  short: "uCSaP",
+  long: ["unset", "chdir", "split-string", "argv0"],
+};
+const FLOCK_OPTIONS: OptionSpec = {
+  short: "wEc",
+  long: ["wait", "timeout", "conflict-exit-code", "command"],
+};
+const SCRIPT_OPTIONS: OptionSpec = {
+  short: "BEIOTmotc",
+  long: [
+    "command",
+    "echo",
+    "log-in",
+    "log-out",
+    "log-io",
+    "log-timing",
+    "logging-format",
+    "output-limit",
+  ],
+};
+
+/**
+ * `flock <ロック> <コマンド>`・`flock <ロック> -c "<文字列>"`・`script -c "<文字列>" <記録>`・`script <記録> <コマンド>`
+ * （BSD の形）・`env <代入> <コマンド>`・`env -S "<文字列>"` が動かすコマンド。どれでもなければ null（#441）。
+ * 出典：https://man7.org/linux/man-pages/man1/flock.1.html ・
+ * https://man7.org/linux/man-pages/man1/script.1.html ・
+ * https://man.freebsd.org/cgi/man.cgi?query=script&sektion=1 ・
+ * https://man7.org/linux/man-pages/man1/env.1.html （2026-12-25 に確かめた）
+ */
+function commandGivenTo(name: string, args: readonly string[]): GivenCommand | null {
+  let k = 0;
+  if (name === "env") {
+    while (k < args.length) {
+      const arg = args[k] as string;
+      if (arg === "--") k++;
+      else if (arg.startsWith("-")) {
+        const option = readOption(args, k, ENV_OPTIONS);
+        k += option.used;
+        // 文字列は、env の引数の続きとして読まれる（中にオプションや代入も書ける）
+        if (option.name === "S" || option.name === "split-string")
+          return { words: [], script: ["env", option.value, ...args.slice(k)].join(" ") };
+      } else if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) k++;
+      else break;
+    }
+    return { words: args.slice(k) };
+  }
+  if (name !== "flock" && name !== "script") return null;
+  const spec = name === "flock" ? FLOCK_OPTIONS : SCRIPT_OPTIONS;
+  let file: string | undefined;
+  let script: string | undefined;
+  while (k < args.length) {
+    const arg = args[k] as string;
+    if (arg.startsWith("-") && arg !== "-") {
+      const option = readOption(args, k, spec);
+      if (option.name === "c" || option.name === "command") script = option.value;
+      k += option.used;
+    } else if (file === undefined) {
+      file = arg;
+      k++;
+    } else break;
+  }
+  return {
+    words: args.slice(k),
+    ...(script === undefined ? {} : { script }),
+    // script は記録をファイルに書く
+    ...(name === "script" ? { file: file ?? "typescript" } : {}),
+  };
+}
+
+/** echo -e と printf の書き方の文字（`\n`・`\x67`・`\147` など） */
+function unescapeText(text: string): string {
+  const named: Record<string, string> = { n: "\n", t: "\t", r: "\r", "\\": "\\" };
+  return text.replace(
+    /\\(?:x([0-9A-Fa-f]{1,2})|0?([0-7]{1,3})|(.))/gs,
+    (whole, hex: string | undefined, octal: string | undefined, other: string | undefined) => {
+      if (hex !== undefined) return String.fromCharCode(Number.parseInt(hex, 16));
+      if (octal !== undefined) return String.fromCharCode(Number.parseInt(octal, 8) & 0xff);
+      return named[other ?? ""] ?? whole;
+    },
+  );
+}
+
+/** printf の出力。書式の `%s` などを引数で埋め、引数が残れば書式を繰り返す */
+function printfText(args: readonly string[]): string {
+  const [format = "", ...values] = args[0] === "--" ? args.slice(1) : args;
+  let used = 0;
+  let out = "";
+  do {
+    const before = used;
+    out += unescapeText(format).replace(/%(?:%|[-+ #0]*[\d*]*(?:\.[\d*]+)?[a-zA-Z])/g, (spec) =>
+      spec === "%%" ? "%" : unescapeText(values[used++] ?? ""),
+    );
+    if (used === before) break;
+  } while (used < values.length);
+  return out;
+}
+
+/** `echo …`・`printf …`・`cat <<EOF` の出力になる文字列。ほかのコマンドなら undefined */
+function printedText(command: SimpleCommand | undefined): string | undefined {
+  const name = commandName(command?.words[0] ?? "");
+  const args = command?.words.slice(1) ?? [];
+  if (name === "echo") {
+    const from = args.findIndex((arg) => !/^-[neE]+$/.test(arg));
+    return from === -1 ? "" : unescapeText(args.slice(from).join(" "));
+  }
+  if (name === "printf") return printfText(args);
+  if (name === "cat") return command?.heredocs.map((doc) => doc.body).join("\n");
+  return undefined;
+}
+
+/**
+ * シェルの引数から、`-c` の文字列と、標準入力をスクリプトとして読むかを決める。
+ * 出典：https://www.gnu.org/software/bash/manual/html_node/Invoking-Bash.html ・
+ * https://zsh.sourceforge.io/Doc/Release/Invocation.html （--emulate）・
+ * https://fishshell.com/docs/current/cmds/fish.html （2026-12-25 に確かめた）
+ */
+function shellInput(
+  name: string,
+  given: readonly string[],
+): { readonly script: string | undefined; readonly stdin: boolean } {
+  // busybox は、最初の語が動かす道具の名前
+  const args = name === "busybox" ? given.slice(1) : given;
+  if (name === "busybox" && !/^(?:a|ba|hu)?sh$/.test(given[0] ?? ""))
+    return { script: undefined, stdin: false };
+  if (name === "fish") {
+    const scripts: string[] = [];
+    let inline = false;
+    let at = 0;
+    while (at < args.length && /^-./.test(args[at] as string) && args[at] !== "--") {
+      const option = readOption(args, at, FISH_OPTIONS);
+      if (option.name === "c" || option.name === "command") inline = true;
+      if (/^(?:c|command|C|init-command)$/.test(option.name ?? "")) scripts.push(option.value);
+      at += option.used;
+    }
+    const file = args[args[at] === "--" ? at + 1 : at];
+    return {
+      script: scripts.length === 0 ? undefined : scripts.join("\n"),
+      stdin: !inline && (file === undefined || STDIN_FILES.test(file)),
+    };
+  }
+  let inline = false;
+  let fromStdin = false;
+  let k = 0;
+  for (; k < args.length; k++) {
+    const arg = args[k] as string;
+    if (arg === "--" || arg === "-") {
+      k++;
+      break;
+    }
+    if (/^--(?:rcfile|init-file|emulate)$/.test(arg)) k++;
+    else if (/^[-+][A-Za-z]/.test(arg)) {
+      if (arg.startsWith("-") && arg.includes("c")) inline = true;
+      if (arg.startsWith("-") && arg.includes("s")) fromStdin = true;
+      // -o と -O の値は、いつも次の語
+      k += arg.replace(/[^oO]/g, "").length;
+    } else if (!arg.startsWith("--")) break;
+  }
+  const operand = args[k];
+  if (inline) return { script: operand, stdin: false };
+  // 変数などは、空かオプションに展開されることがある。後ろの -c も読む
+  if (operand === "" || operand?.includes(ANY)) {
+    const at = args.findIndex((arg, index) => index > k && /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
+    if (at !== -1) return { script: args[at + 1], stdin: false };
+  }
+  return {
+    script: undefined,
+    stdin: fromStdin || operand === undefined || STDIN_FILES.test(operand),
+  };
+}
+/** fish の、値を取るオプション */
+const FISH_OPTIONS: OptionSpec = {
+  short: "cCdDfop",
+  long: [
+    "command",
+    "init-command",
+    "debug",
+    "debug-output",
+    "features",
+    "profile",
+    "profile-startup",
+  ],
+};
+const STDIN_FILES = /^\/(?:dev\/stdin|dev\/fd\/0|proc\/self\/fd\/0)$/;
+
+function analyzeCommand(
+  command: SimpleCommand,
+  context: Context,
+  powershell: boolean,
+  before?: SimpleCommand,
+): void {
   for (const redirect of command.redirects) {
     add(context, redirect.target, `リダイレクト（${redirect.op}）`);
   }
@@ -731,7 +1012,7 @@ function analyzeCommand(command: SimpleCommand, context: Context, powershell: bo
 
   // 先頭の代入とラッパーを飛ばす
   let k = 0;
-  const words = command.words;
+  let words: readonly string[] = command.words;
   while (k < words.length) {
     const word = words[k] as string;
     if (/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(word)) {
@@ -739,6 +1020,17 @@ function analyzeCommand(command: SimpleCommand, context: Context, powershell: bo
       continue;
     }
     const name = commandName(word);
+    const given = commandGivenTo(name, words.slice(k + 1));
+    if (given !== null) {
+      if (given.file !== undefined) add(context, given.file, name);
+      if (given.script !== undefined) {
+        nested(given.script, context, powershell, `${name} の中`);
+        return;
+      }
+      words = given.words;
+      k = 0;
+      continue;
+    }
     if (!WRAPPERS.has(name)) break;
     k++;
     // ラッパーのオプションと、その値らしいもの（timeout 10、nice -n 5 など）
@@ -777,6 +1069,8 @@ function analyzeCommand(command: SimpleCommand, context: Context, powershell: bo
       for (const candidate of secretPathCandidates(arg)) addRead(context, candidate, name);
     }
   }
+  const called = npxCall(name, args);
+  if (called !== null) nested(called, context, false, `${name} の中`);
   const isPowerShellCmd = powershell || name.includes("-");
   const operands = () => operandsOf(args, isPowerShellCmd);
 
@@ -825,12 +1119,18 @@ function analyzeCommand(command: SimpleCommand, context: Context, powershell: bo
     analyzeFind(args, context);
     return;
   }
-  if (SHELLS.has(name) || name === "eval" || name === "source") {
-    const index = args.findIndex((arg) => /^-[A-Za-z]*c[A-Za-z]*$/.test(arg));
-    const script = name === "eval" ? args.join(" ") : index === -1 ? undefined : args[index + 1];
+  if (SHELLS.has(name) || name === "eval" || name === "source" || name === ".") {
+    const input = SHELLS.has(name)
+      ? shellInput(name, args)
+      : { script: undefined, stdin: STDIN_FILES.test(args[0] ?? "") };
+    const script = name === "eval" ? args.join(" ") : input.script;
     if (script !== undefined) nested(script, context, false, `${name} の中`);
     for (const heredoc of command.heredocs)
       nested(heredoc.body, context, false, `${name} の heredoc`);
+    if (command.piped && input.stdin) {
+      const printed = printedText(before);
+      if (printed !== undefined) nested(printed, context, false, `${name} の標準入力`);
+    }
     return;
   }
   if (POWERSHELLS.has(name)) {
@@ -1084,7 +1384,8 @@ function analyzeScript(script: string, context: Context, powershell: boolean): v
     addCodeStrings(context, script, ".NET の呼び出し");
   }
   const lexed = powershell ? lexPowerShell(script, lookup) : lexBash(script, lookup);
-  for (const command of lexed.commands) analyzeCommand(command, context, powershell);
+  for (const [index, command] of lexed.commands.entries())
+    analyzeCommand(command, context, powershell, lexed.commands[index - 1]);
   for (const substitution of lexed.substitutions) {
     nested(substitution, context, powershell, "コマンドの置き換えの中");
   }

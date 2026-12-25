@@ -9,7 +9,7 @@
  */
 import { spawn } from "node:child_process";
 import { basename } from "node:path";
-import { killTree } from "./claude.ts";
+import { boundChild } from "./bounded-child.ts";
 import { gitInvocation } from "./git.ts";
 
 /** git 1 回の安全の上限（ミリ秒） */
@@ -93,38 +93,26 @@ export function unattendedGit(
         cwd: gitDir,
         env: call.env,
         windowsHide: true,
-        // killTree が子孫ごと止められるように、POSIX では別のプロセスグループにする。端末からも離れる
+        // 子孫ごと止められるように、POSIX では別のプロセスグループにする。端末からも離れる
         detached: process.platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
       });
       const out: Buffer[] = [];
       const err: Buffer[] = [];
-      let timedOut = false;
-      let drain: NodeJS.Timeout | undefined;
-      const timer = setTimeout(() => {
-        timedOut = true;
-        killTree(child, "SIGKILL");
-      }, timeoutMs);
-      child.stdout.on("data", (chunk: Buffer) => out.push(chunk));
-      child.stderr.on("data", (chunk: Buffer) => err.push(chunk));
       // 読み終える前に git が終わると EPIPE になる。結果は終了コードで見る
       child.stdin.on("error", () => {});
       child.stdin.end(input);
-      child.on("error", (error) => {
-        clearTimeout(timer);
-        reject(new UnattendedGitError(`${shown} を起動できません: ${error.message}`));
-      });
-      child.on("exit", () => {
-        clearTimeout(timer);
-        drain = setTimeout(() => {
-          child.stdout.destroy();
-          child.stderr.destroy();
-        }, DRAIN_MS);
-      });
-      child.on("close", (status) => {
-        clearTimeout(timer);
-        clearTimeout(drain);
-        if (timedOut) {
+      void boundChild(child, {
+        timeoutMs,
+        drainMs: DRAIN_MS,
+        onStdout: (chunk) => out.push(chunk),
+        onStderr: (chunk) => err.push(chunk),
+      }).then((end) => {
+        if (end.spawnError !== null) {
+          reject(new UnattendedGitError(`${shown} を起動できません: ${end.spawnError}`));
+          return;
+        }
+        if (end.timedOut) {
           reject(
             new UnattendedGitError(
               `${shown} が ${Math.round(timeoutMs / 1000)} 秒で終わらないので止めました（返事のないサーバーか、入力を待つ資格情報の補助）`,
@@ -132,8 +120,12 @@ export function unattendedGit(
           );
           return;
         }
+        if (end.overflowed) {
+          reject(new UnattendedGitError(`${shown} の出力が多すぎるので止めました`));
+          return;
+        }
         resolve({
-          status,
+          status: end.exitCode,
           stdout: Buffer.concat(out).toString("utf8"),
           stderr: withoutUserinfo(Buffer.concat(err).toString("utf8").trim()),
         });

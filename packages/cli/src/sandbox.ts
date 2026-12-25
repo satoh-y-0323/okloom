@@ -15,11 +15,21 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { boundChild } from "./bounded-child.ts";
 import type { Mode, SandboxOutsideStage, SandboxSettings } from "./config.ts";
 import {
   type LockFiles,
@@ -30,6 +40,7 @@ import {
   lockReaderOf,
   readLockFiles,
 } from "./lock-hosts.ts";
+import { isLink } from "./real-path.ts";
 import {
   type CacheStore,
   type CacheUse,
@@ -93,11 +104,130 @@ const CLAUDE_PROTECTED = [
 ];
 
 /**
- * claude の段で書き込みを許す、利用者の Claude Code の場所の中のディレクトリ（会話の記録・起動ごとの状態・シェルの状態）。
- * 直下は読むだけにする。本物の claude（2.1.345）が書いた場所を確かめて決めた（docs/decisions.md「サンドボックスで
- * 書ける場所の絞り込み」）。ログインの更新・設定のバックアップ・使った回数の記録は書けないが、claude は動く
+ * claude の段で書き込みを許す、利用者の Claude Code の場所の中のディレクトリ。起動ごとに、その起動が使うものだけにする
+ * （docs/decisions.md「#441」）。
+ * - 会話の記録：`projects/<作業ディレクトリの名前>`。worktree は実行ごとに違うので、ほかの実行とほかのプロジェクトの記録は
+ *   読むだけになる。名前は、作業ディレクトリのパスの英数字以外を `-` に置き換えたもの
+ *   （https://code.claude.com/docs/en/sessions 、取得日 2026-12-25）。長いパスの名前は、作り方が文書にないので書かせない。
+ *   名前が claude の決めたものとずれたときも、記録が残らないだけで、claude は動く（残ったかは transcriptSaved で確かめる）。
+ *   前からあって、中に何かある場所は、この実行が作ったものでなければ書かせない（利用者のメモリなどかもしれない）
+ * - 起動ごとの状態：`session-env/<起動の ID>`。ID はランナーが `--session-id` で決める
+ * 作業役は、自分に許した場所そのものを別のものに置き換えうるので、起動のたびに確かめる。どちらかがリンクか、ディレクトリでなければ
+ * ClaudePlaceError を投げ、claude を起動しない（人に回す）。リンクの行き先は許可に入れない。利用者が `projects` などの親をリンクに
+ * しているときは、その中を使わない。
+ * ほか（直下・`sessions`・`shell-snapshots` など）は読むだけにする。ログインの更新・設定のバックアップ・使った回数の記録は
+ * 書けないが、claude は動く。
+ * observe は止めないので確かめず、記録で「止めるはずだった」に数えない範囲としてだけ使う。
+ * 作業役と評価役は同じディレクトリで動き、名前は claude が決めるので、`projects` の下は分けられない
  */
-const CLAUDE_WRITABLE = ["projects", "session-env", "sessions", "shell-snapshots"] as const;
+function claudeLaunchDirs(
+  claudeDir: string,
+  cwd: string,
+  sessionId: string | undefined,
+  enforce: boolean,
+): string[] {
+  const slug = realOrSelf(cwd).replace(/[^A-Za-z0-9]/g, "-");
+  return [
+    ...(slug.length <= PROJECT_NAME_MAX ? [["projects", slug] as const] : []),
+    ...(sessionId === undefined ? [] : [["session-env", sessionId] as const]),
+  ]
+    .filter(([parent]) => !isLink(join(claudeDir, parent)))
+    .map(([parent, name]) => join(claudeDir, parent, name))
+    .filter((dir) => {
+      if (enforce) assertRealDir(dir);
+      return !enforce || ownLaunchDirs.has(dir) || !existsSync(dir) || isEmptyDir(dir);
+    });
+}
+/** このプロセスが claude の起動のために作った場所。次の起動（やり直しの作業役・評価役）でも使う */
+const ownLaunchDirs = new Set<string>();
+
+/** claude が記録を書く場所が、別のものに置き換わっているか作れない。claude を起動せずに人に回す */
+export class ClaudePlaceError extends Error {
+  override name = "ClaudePlaceError";
+}
+
+/** あるなら、リンクではない本物のディレクトリか */
+function assertRealDir(dir: string): void {
+  if (!isLink(dir)) {
+    const found = lstatSync(dir, { throwIfNoEntry: false });
+    if (found === undefined || found.isDirectory()) return;
+  }
+  throw new ClaudePlaceError(
+    `claude が記録を書く場所が、ふつうのディレクトリではありません（リンクか、別のものに置き換わっています）: ${dir} 。claude を起動せずに止めました。中身と行き先を確かめ、要らなければこの場所を消してから、もう一度動かしてください`,
+  );
+}
+
+/** 起動の場所を作る。srt は、ない場所への許可を飛ばすので、先に作る */
+function makeLaunchDirs(dirs: readonly string[]): void {
+  for (const dir of dirs) {
+    try {
+      mkdirSync(dir, { recursive: true });
+    } catch (error) {
+      assertRealDir(dir);
+      throw new ClaudePlaceError(
+        `claude が記録を書く場所を作れません: ${dir}（${error instanceof Error ? error.message : String(error)}）`,
+      );
+    }
+    assertRealDir(dir);
+    ownLaunchDirs.add(dir);
+  }
+}
+
+function isEmptyDir(dir: string): boolean {
+  try {
+    return readdirSync(dir).length === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * claude がこの起動の会話の記録を残したか。記録の場所の名前は claude が決めるので、起動の ID のファイルを、名前に頼らずに
+ * 探す（中身は読まない）
+ */
+export function transcriptSaved(env: NodeJS.ProcessEnv, sessionId: string): boolean {
+  const projects = join(claudeHome(env), "projects");
+  try {
+    return readdirSync(projects).some((name) =>
+      existsSync(join(projects, name, `${sessionId}.jsonl`)),
+    );
+  } catch {
+    return false;
+  }
+}
+/** これを超えると、claude は会話の記録の名前を切ってハッシュを足す */
+const PROJECT_NAME_MAX = 200;
+
+/**
+ * claude の一時ファイルの置き場所を決める環境変数（https://code.claude.com/docs/en/env-vars 、取得日 2026-12-25）。
+ * Unix では、その下の `claude-<ユーザー ID>/` を使う。起動ごとに空の場所に向け、終わったら消す
+ */
+const CLAUDE_TMPDIR_ENV = "CLAUDE_CODE_TMPDIR";
+
+/**
+ * 書かせない、利用者のふだんの claude の一時ファイルの場所（許した一時ディレクトリの中にあっても、どの段からも書かせない）。
+ * 中から作らせないよう、create のときは、なければ作る。リンクの行き先には作らず、自分のリンクなら行き先だけを書かせない。
+ * ほかの人のもの・ディレクトリでないもの・作れない場所は使わない
+ */
+export function claudeTempDirs(bases: readonly string[], uid: number, create: boolean): string[] {
+  const found = bases.flatMap((base) => {
+    try {
+      if (create) mkdirSync(base, { recursive: true });
+      const dir = join(realOrSelf(base), `claude-${uid}`);
+      if (create && lstatSync(dir, { throwIfNoEntry: false }) === undefined) {
+        mkdirSync(dir, { mode: 0o700 });
+      }
+      const own = lstatSync(dir, { throwIfNoEntry: false });
+      if (own === undefined) return [dir];
+      if (own.uid !== uid) return [];
+      const target = isLink(dir) ? statSync(dir, { throwIfNoEntry: false }) : own;
+      return target?.isDirectory() === true && target.uid === uid ? [realOrSelf(dir)] : [];
+    } catch {
+      return [];
+    }
+  });
+  return [...new Set(found)];
+}
 
 /**
  * claude が、`--plugin-dir` のプラグイン（okloom）の hook を起動する前に作るディレクトリ。直下を読むだけにするので先に作る。
@@ -199,7 +329,8 @@ export type WrappedCommand = {
 export type CommandWrapper = {
   /** サンドボックスの中で動かすか。設定の sandbox.outside の段なら false（包まずに、サンドボックスの外で動かしたことだけを記録する） */
   readonly inside: boolean;
-  wrap(command: string): Promise<WrappedCommand>;
+  /** sessionId は、claude の起動の ID（`--session-id` に渡したもの）。claude の段だけ */
+  wrap(command: string, launch?: { readonly sessionId?: string }): Promise<WrappedCommand>;
 };
 
 /** 段の許可に、起動ごとに足すもの */
@@ -928,16 +1059,21 @@ function plainSession(
  * srt は、中のコマンドの TMPDIR をこの場所に向けるが、なければ作らない。一時ディレクトリを使うコマンド（E2E など）が
  * 落ちないように、包む前に作る。作れなければ、いままでどおり中のコマンドの失敗として出る（docs/decisions.md「#432」）
  */
+function srtTmpdir(): string {
+  return process.env.CLAUDE_CODE_TMPDIR || process.env.CLAUDE_TMPDIR || "/tmp/claude";
+}
+
 function ensureSrtTmpdir(): void {
   if (process.platform === "win32") return;
   try {
-    mkdirSync(process.env.CLAUDE_CODE_TMPDIR || process.env.CLAUDE_TMPDIR || "/tmp/claude", {
-      recursive: true,
-    });
+    mkdirSync(srtTmpdir(), { recursive: true });
   } catch {
     // 中のコマンドが使わなければ困らない
   }
 }
+
+/** 確かめのコマンドの安全の上限 */
+const PROBE_TIMEOUT_MS = 60_000;
 
 /** 包んだコマンドを 1 回動かし、終わるまで待つ。終了コードと標準エラーを返す（効くかの確かめ） */
 /** 起動できなければ started が false（作業ディレクトリがないなど） */
@@ -946,15 +1082,25 @@ function runProbe(
   cwd: string,
 ): Promise<{ started: boolean; code: number | null; stderr: string }> {
   return new Promise((resolvePromise) => {
-    const child = spawn(command, { cwd, shell: true, stdio: ["ignore", "ignore", "pipe"] });
-    let stderr = "";
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr = (stderr + chunk).slice(-2_000);
+    const child = spawn(command, {
+      cwd,
+      shell: true,
+      stdio: ["ignore", "ignore", "pipe"],
+      detached: process.platform !== "win32",
     });
-    child.on("error", (error) =>
-      resolvePromise({ started: false, code: null, stderr: error.message }),
+    let stderr = "";
+    void boundChild(child, {
+      timeoutMs: PROBE_TIMEOUT_MS,
+      onStderr: (chunk) => {
+        stderr = (stderr + chunk.toString("utf8")).slice(-2_000);
+      },
+    }).then((end) =>
+      resolvePromise({
+        started: end.spawnError === null,
+        code: end.exitCode,
+        stderr: end.spawnError ?? stderr,
+      }),
     );
-    child.on("close", (code) => resolvePromise({ started: true, code, stderr }));
   });
 }
 
@@ -1021,7 +1167,6 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     }
   }
 
-  const home = homedir();
   const common = realOrSelf(options.gitCommonDir);
   const temps = [...new Set([tmpdir(), "/tmp", ...(platform === "darwin" ? ["/private/tmp"] : [])])]
     .filter((dir) => existsSync(dir))
@@ -1057,6 +1202,29 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     fixedEnv: plan.fixedEnv,
     reuse: options.reuseCache === true,
   });
+  const uid = process.getuid?.();
+  const ownTmp = options.env[CLAUDE_TMPDIR_ENV] ?? "";
+  // worktree や、中のコマンドの一時ディレクトリなどがその中にあるとき（claude の中から Okloom を動かしたときなど）は、
+  // 止めると何も書けないので外す
+  const claudeTemps = (
+    uid === undefined
+      ? []
+      : claudeTempDirs(
+          ["/tmp", ...(ownTmp === "" ? [] : [resolve(ownTmp)])],
+          uid,
+          mode === "enforce",
+        )
+  ).filter(
+    (dir) =>
+      ![
+        options.worktreeDir,
+        common,
+        ...allowedByUser,
+        tmpdir(),
+        srtTmpdir(),
+        ...(options.runDir === undefined ? [] : [options.runDir]),
+      ].some((path) => isInsidePath(realOrSelf(path), dir)),
+  );
   const denyWrite = [
     join(common, "hooks"),
     join(common, "config"),
@@ -1064,19 +1232,14 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     ...packageDirs(),
     // 許した一時ディレクトリの中に worktree があっても、キャッシュの元は書かせない
     caches.base,
+    ...claudeTemps,
   ];
   const cwdWritable =
     platform === "linux" &&
     mode === "enforce" &&
     writable.some((root) => isInsidePath(realOrSelf(options.cwd ?? process.cwd()), root));
   const claudeDir = claudeHome(options.env);
-  const claudeWritable = [
-    ...CLAUDE_WRITABLE.map((name) => join(claudeDir, name)),
-    ...(options.runDir === undefined ? [] : [realOrSelf(options.runDir)]),
-    join(home, ".local", "state", "claude"),
-    join(home, ".cache", "claude-cli-nodejs"),
-    ...(platform === "darwin" ? [join(home, "Library", "Caches", "claude-cli-nodejs")] : []),
-  ];
+  const claudeWritable = options.runDir === undefined ? [] : [realOrSelf(options.runDir)];
   const claudeDenyWrite = CLAUDE_PROTECTED.map((name) => join(claudeDir, name));
 
   const parts = {
@@ -1290,7 +1453,10 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
         if (cache === null) own.push(use);
         uses.push(use);
       }
-      const names = extra.toolCacheEnv ?? [];
+      const names = [
+        ...(extra.toolCacheEnv ?? []),
+        ...(inside && (stage === "worker" || stage === "evaluator") ? [CLAUDE_TMPDIR_ENV] : []),
+      ];
       if (names.length > 0) {
         const use = caches.empty(names);
         own.push(use);
@@ -1332,13 +1498,16 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     ];
     return {
       inside: true,
-      wrap: async (command) => {
+      wrap: async (command, launch = {}) => {
         const id = randomBytes(16).toString("base64url");
         if (mode === "enforce") ensureSrtTmpdir();
-        if (mode === "enforce" && (stage === "worker" || stage === "evaluator")) {
-          // srt は、ない場所への許可を飛ばすので、先に作る
-          for (const name of [...CLAUDE_WRITABLE, PLUGIN_DATA_DIR])
-            mkdirSync(join(claudeDir, name), { recursive: true });
+        const claude = stage === "worker" || stage === "evaluator";
+        const launchDirs = claude
+          ? claudeLaunchDirs(claudeDir, cwd, launch.sessionId, mode === "enforce")
+          : [];
+        if (claude && mode === "enforce") {
+          makeLaunchDirs(launchDirs);
+          mkdirSync(join(claudeDir, PLUGIN_DATA_DIR), { recursive: true });
         }
         const opened = openCaches(true);
         const counters =
@@ -1352,6 +1521,8 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
             ...opened.uses.map((use) => use.dir),
             ...(counters === null ? [] : [counters.dir]),
           ]);
+          // リンクを解かずに、確かめたパスのまま許す
+          scope.roots.push(...launchDirs);
           const wrapped = await srt.manager.wrapWithSandbox(
             countsFile === null ? command : withNetCounts(command, shellQuote(countsFile)),
             undefined,
@@ -1365,6 +1536,8 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
             undefined,
             { commandId: id, commandText: command.slice(0, COMMAND_CHARS) },
           );
+          // srt が許可を組み立てた後も、同じ場所のままか
+          if (mode === "enforce") for (const dir of launchDirs) assertRealDir(dir);
           if (hosts.length > 0)
             srt.manager.registerCommandNetworkLists(id, { allowedDomains: hosts });
           const entry: Entry = {

@@ -158,6 +158,11 @@ export type ComplexityResult = {
   /** 変わった関数 */
   readonly functions: readonly ComplexityFunction[];
   readonly violations: readonly ComplexityViolation[];
+  /**
+   * 作業役が足した行のうち、道具の抑制のコメント（スタックパックの suppressions）を含むもの（`<パス>:<行>`）。この観点を
+   * 足す前の記録にはない（#441）
+   */
+  readonly suppressed?: readonly string[];
 };
 
 export const TEST_QUALITY_STATUSES = ["passed", "failed", "unverified"] as const;
@@ -500,6 +505,9 @@ async function measure(
     } else if (complexity.status !== "measured" && complexity.status !== "no_files") {
       status = "unverified";
       reason = complexity.reason;
+    } else if ((complexity.suppressed ?? []).length > 0) {
+      status = "unverified";
+      reason = `複雑さの道具に測らせない抑制のコメントを足しています（${complexity.suppressed?.join("、")}）`;
     } else if (complexity.unmeasured.length > 0) {
       status = "unverified";
       reason = `合う道具がなく複雑さを測っていないファイルがあります（${complexity.unmeasured.join("、")}）`;
@@ -568,6 +576,7 @@ async function measure(
     delta: 0,
     functions: [],
     violations: [],
+    suppressed: [],
   });
 
   const nameStatus = git([
@@ -751,6 +760,17 @@ async function measure(
         addedLines,
         settings,
       );
+      // 道具を差し替えても出力の形は同じなので、パックのどの道具の抑制のコメントも見る。道具と同じく大文字と小文字を区別する
+      const texts = packs
+        .flatMap((pack) => pack.tools)
+        .filter((tool) => tool.kind === "complexity")
+        .flatMap((tool) => tool.suppressions?.texts ?? []);
+      const suppressed = files.flatMap((path) => {
+        const lines = (show(headCommit, path) ?? "").split("\n");
+        return [...(addedLines.get(path) ?? [])]
+          .filter((n) => texts.some((text) => lines[n - 1]?.includes(text) === true))
+          .map((n) => `${path}:${n}`);
+      });
       const sum = (list: readonly LizardFunction[]): number =>
         list.reduce((total, fn) => total + fn.ccn, 0);
       return done({
@@ -764,6 +784,7 @@ async function measure(
         delta: sum(allAfter) - sum(allBefore),
         functions,
         violations,
+        suppressed,
       });
     } finally {
       rmSync(scratch, { recursive: true, force: true });

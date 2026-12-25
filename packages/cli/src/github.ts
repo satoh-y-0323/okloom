@@ -676,7 +676,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
     return raw;
   }
 
-  /** 開いている PR の head のブランチ名 */
+  /** 開いている PR の head のブランチ名。同じ名前のブランチを持つフォークから出した PR は数えない（#441） */
   listOpenPullRequestHeads(): string[] {
     const stdout = this.#gh([
       "pr",
@@ -686,7 +686,7 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       "--limit",
       String(PR_LIST_LIMIT),
       "--json",
-      "headRefName",
+      "headRefName,isCrossRepository",
     ]);
     let raw: unknown;
     try {
@@ -701,7 +701,9 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       typeof pr === "object" &&
       pr !== null &&
       "headRefName" in pr &&
-      typeof pr.headRefName === "string"
+      typeof pr.headRefName === "string" &&
+      "isCrossRepository" in pr &&
+      pr.isCrossRepository === false
         ? [pr.headRefName]
         : [],
     );

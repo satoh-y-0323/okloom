@@ -237,6 +237,41 @@ process.exit(1);
   assert.deepEqual(result.baselineChanges, []);
 });
 
+test("検証ゲート：出力の量の上限で止めた差分テストは、「違いだけ」の報告があっても落とし、直し方を示す（#441）", async () => {
+  // 報告を書いてから、止められるまで出力を続ける okloom。止めなければ 128 MiB で終わる
+  const bin = join(workDir, "flood-bin");
+  write(bin, {
+    "okloom.mjs": `import { writeFileSync } from "node:fs";
+import { once } from "node:events";
+writeFileSync(process.env.OKLOOM_BASELINE_REPORT, JSON.stringify({ version: 1, ok: false, cases: [{ id: "x", reason: "r", status: "changed", diffs: ["d"] }] }));
+const chunk = ("x".repeat(1023) + "\\n").repeat(1024);
+for (let i = 0; i < 128; i++) if (!process.stdout.write(chunk)) await once(process.stdout, "drain");
+process.exitCode = 1;
+`,
+    okloom: `#!/bin/sh\nexec node "${join(bin, "okloom.mjs")}" "$@"\n`,
+    "okloom.cmd": `@node "${join(bin, "okloom.mjs")}" %*\r\n`,
+  });
+  chmodSync(join(bin, "okloom"), 0o755);
+  const outDir = join(workDir, "gates", "flood");
+  const result = await runGate({
+    sandbox: null,
+    worktreeDir: worktreeWith({}),
+    baseRef: baseCommit,
+    projectDir: "cli",
+    outDir,
+    env: { ...env, [pathKey]: `${bin}${delimiter}${env[pathKey]}` },
+    baselineChanges: "allow",
+  });
+  assert.equal(result.ok, false, JSON.stringify(result.commands));
+  assert.equal(result.failure?.command, "okloom baseline");
+  assert.deepEqual(result.baselineChanges, []);
+  assert.match(
+    result.failure?.outputTail ?? "",
+    /出力が上限（100 MiB）を超えたので止めました。コマンドの出力を減らすか、出力をファイルに向けて/,
+  );
+  rmSync(outDir, { recursive: true, force: true });
+});
+
 test("検証ゲート：Okloom が記録し直した記録は、中身が同じときだけ保護されたパスの変更に数えない", async () => {
   const changed = { ...baselineFile, commit: "1".repeat(40) };
   const dir = worktreeWith({

@@ -14,7 +14,8 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync, writeFileSync } from "node:fs";
 import { extname, join } from "node:path";
-import { killTree } from "./claude.ts";
+import { StringDecoder } from "node:string_decoder";
+import { boundChild, boundNote } from "./bounded-child.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import { projectCommandEnv, readTokenRedactor } from "./config.ts";
 import {
@@ -147,8 +148,6 @@ function spawnTool(
     const redactLog = createOutputRedactor({ ...options.env, ...env });
     let stdout = "";
     let stderr = "";
-    let timedOut = false;
-    let spawnError: string | null = null;
     let child: ChildProcess;
     // Windows の npx・npm などは .cmd で、シェルを通さないと起動できない。そのときだけ引数を引用してシェルで起動する
     const viaShell = process.platform === "win32" && isBatchOnPath(program, options.env);
@@ -174,22 +173,34 @@ function spawnTool(
       });
       return;
     }
-    if (job !== null && child.pid !== undefined) void job.assign(child.pid);
-    child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killTree(child, "SIGKILL");
-    }, timeoutMs);
-    child.on("error", (error) => {
-      spawnError = error.message;
-    });
-    child.on("close", (exitCode) => {
-      clearTimeout(timer);
+    const assigned =
+      job === null || child.pid === undefined
+        ? Promise.resolve("ジョブに入れていません")
+        : job.assign(child.pid);
+    const stdoutText = new StringDecoder("utf8");
+    const stderrText = new StringDecoder("utf8");
+    void boundChild(child, {
+      timeoutMs,
+      ...(job === null
+        ? {}
+        : {
+            killAll: async () => (await assigned) === null && (await job.kill()),
+            confirmEnd: () => job.alive(),
+          }),
+      // 道具が終わった後に残ったものは、呼ぶ側が探して止め、記録に残す
+      leaveHolders: (options.cleanupDirs ?? []).length > 0,
+      onStdout: (chunk) => {
+        stdout += stdoutText.write(chunk);
+      },
+      onStderr: (chunk) => {
+        stderr += stderrText.write(chunk);
+      },
+    }).then((end) => {
+      const { exitCode, timedOut, spawnError } = end;
+      stdout += stdoutText.end();
+      stderr += stderrText.end();
+      const note = boundNote(end);
+      if (note !== null) stderr += `\n(${note})\n`;
       stdout = redact(stdout);
       stderr = redactLog(stderr);
       const shown = redactLog(stdout);
@@ -205,6 +216,9 @@ function spawnTool(
           kind: "timeout",
           reason: `時間の上限（${timeoutMs} ミリ秒）を超えました`,
         });
+      } else if (end.overflowed || end.held || end.lost) {
+        // 途中で切れているかもしれない出力を、結果として読まない
+        resolvePromise({ kind: "failed", reason: `${argv.join(" ")}: ${note}` });
       } else if (launched !== null && exitCode === COMMAND_NOT_FOUND) {
         resolvePromise({
           kind: "unavailable",

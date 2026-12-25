@@ -61,6 +61,11 @@ const LAUNCHERS = new Set([
   "command",
   "bundle",
 ]);
+/**
+ * 起動するだけのコマンドの、値を取らないオプション。次の語を値とみない
+ * （https://docs.npmjs.com/cli/v11/commands/npx 、取得日 2026-12-25）
+ */
+const LAUNCHER_FLAGS: Readonly<Record<string, readonly string[]>> = { npx: ["-y", "--yes"] };
 const LAUNCHER_WORDS = new Set(["exec", "x", "dlx", "run", "--"]);
 
 /** 名前を比べる形にする（パスと Windows の拡張子を外し、小文字にする） */
@@ -128,7 +133,13 @@ function candidatesOf(words: readonly string[]): Candidate[] {
     if (word.startsWith("-")) {
       visit(start + 1, launcher, runsScript);
       // `python -m <モジュール>` と同じく、値がコマンドのこともある。値を飛ばした読み方も見る
-      if (!word.includes("=") && word !== "--" && !(words[start + 1] ?? "-").startsWith("-"))
+      const flag = launcher !== null && LAUNCHER_FLAGS[launcher]?.includes(word) === true;
+      if (
+        !flag &&
+        !word.includes("=") &&
+        word !== "--" &&
+        !(words[start + 1] ?? "-").startsWith("-")
+      )
         visit(start + 2, launcher, runsScript);
       return;
     }
@@ -162,6 +173,13 @@ function candidatesOf(words: readonly string[]): Candidate[] {
   };
   visit(0, null, false);
   return found;
+}
+
+/** ほかのコマンド（`npx`・`mise exec` など）を通して動かされうるコマンド。scripts の名前は含まない */
+export function launchedCommands(use: CommandWords): CommandWords[] {
+  return candidatesOf([use.name, ...use.args])
+    .filter((candidate) => !candidate.script)
+    .map(({ name, args }) => ({ name, args }));
 }
 
 /** オプションの値を語とみない読み方を足さない規則（語がないか分からないときに止めるもの） */
@@ -731,14 +749,39 @@ export function splitCommandLine(text: string): CommandWords[] {
   return commands;
 }
 
-const SCRIPT_SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh"]);
+const SCRIPT_SHELLS = new Set(["bash", "sh", "zsh", "dash", "ksh", "fish"]);
 const POWERSHELLS = new Set(["pwsh", "powershell"]);
+
+/**
+ * `npx -c "<文字列>"`・`npm exec --call="<文字列>"` がシェルで動かす文字列。なければ null。
+ * 出典：https://docs.npmjs.com/cli/v11/commands/npm-exec （2026-12-25 に確かめた）
+ */
+export function npxCall(name: string, args: readonly string[]): string | null {
+  if (name !== "npx" && !(name === "npm" && args.some((arg) => arg === "exec" || arg === "x")))
+    return null;
+  const end = args.indexOf("--");
+  const options = end === -1 ? args : args.slice(0, end);
+  for (const [index, arg] of options.entries()) {
+    if (arg === "-c" || arg === "--call") return options[index + 1] ?? null;
+    const joined = /^(?:-c|--call)=(.*)$/s.exec(arg);
+    if (joined !== null) return joined[1] ?? "";
+  }
+  return null;
+}
 
 /** シェルに文字列で渡したコマンド（`sh -c "…"`・`cmd /c …`・`eval …`）。なければ null */
 function nestedScript({ name, args }: Candidate): string | null {
   if (name === "eval") return args.join(" ");
+  const called = npxCall(name, args);
+  if (called !== null) return called;
   if (SCRIPT_SHELLS.has(name)) {
-    const index = args.findIndex((a) => /^-[A-Za-z]*c[A-Za-z]*$/.test(a));
+    if (name === "fish") {
+      const joined = args.find((a) => /^--(?:init-)?command=/.test(a));
+      if (joined !== undefined) return joined.slice(joined.indexOf("=") + 1);
+    }
+    const inline =
+      name === "fish" ? /^(?:-[A-Za-z]*[cC]|--(?:init-)?command)$/ : /^-[A-Za-z]*c[A-Za-z]*$/;
+    const index = args.findIndex((a) => inline.test(a));
     return index === -1 ? null : (args[index + 1] ?? null);
   }
   const index = POWERSHELLS.has(name)

@@ -3244,6 +3244,31 @@ export const DEFAULT_SECRET_PATHS: readonly string[] = [
   ".docker/config.json",
   ".kube/config",
   ".ssh/",
+  // 道具が認証情報を置く場所（docs/decisions.md「#441」。どれも 2026-12-25 に確かめた）
+  // https://cli.github.com/manual/gh_help_environment （Windows は %AppData%/GitHub CLI）
+  ".config/gh/",
+  "GitHub CLI/hosts.yml",
+  // https://gitlab.com/gitlab-org/cli/-/blob/main/internal/config/config_file.go
+  "glab-cli/config.yml",
+  // https://www.postgresql.org/docs/current/libpq-pgpass.html
+  ".pgpass",
+  "pgpass.conf",
+  // https://cloud.google.com/docs/authentication/application-default-credentials
+  "application_default_credentials.json",
+  // https://cloud.google.com/sdk/docs/configurations （gcloud の設定の場所。CLOUDSDK_CONFIG で変わる）
+  ".config/gcloud/",
+  "gcloud/credentials.db",
+  "gcloud/access_tokens.db",
+  "gcloud/legacy_credentials/",
+  // https://github.com/Azure/azure-cli/blob/dev/src/azure-cli-core/azure/cli/core/auth/identity.py
+  ".azure/msal_token_cache.*",
+  // https://doc.rust-lang.org/cargo/reference/config.html
+  ".cargo/credentials",
+  ".cargo/credentials.toml",
+  // https://www.gnupg.org/documentation/manuals/gnupg/GPG-Configuration.html
+  ".gnupg/",
+  // https://code.claude.com/docs/en/iam （場所は CLAUDE_CONFIG_DIR で変わる）
+  ".credentials.json",
 ];
 
 /** 秘密らしいファイルのパターンに当たっても読んでよいもの（見本と公開鍵）。こちらが優先する */
@@ -3679,14 +3704,27 @@ export function matchSecurityRecords(
 
 /**
  * シェルのコマンドの 1 つの引数から、パスとして読みうる部分を取り出す。引数そのもの、`--opt=値` の値、
- * `-Path:値` や `HEAD:path`（git show）の `:` の後
+ * `-Path:値` や `HEAD:path`・`:path`（git show）の `:` の後、`@<ファイル>`・`=@<ファイル>`・`=<<ファイル>`（curl の -d・-F など。
+ * https://curl.se/docs/manpage.html ）の後。pathspec の除く指定（`:!path`・`:(exclude)path`）は読むものではないので取らない
  */
 export function secretPathCandidates(arg: string): string[] {
   const candidates = [arg];
   const eq = arg.indexOf("=");
   if (eq !== -1) candidates.push(arg.slice(eq + 1));
   const colon = arg.lastIndexOf(":");
-  if (colon > 1) candidates.push(arg.slice(colon + 1));
+  const afterColon = arg.slice(colon + 1);
+  // 2 文字目の `:` は、後ろが区切りならドライブ
+  if (
+    colon > 1 ||
+    (colon === 0 ? !/^[!^(]/.test(afterColon) : colon === 1 && !/^[\\/]/.test(afterColon))
+  )
+    candidates.push(afterColon);
+  // 1 文字のオプションにくっつけた値（`-T<ファイル>`・`-sT<ファイル>`）
+  if (/^-[A-Za-z]./.test(arg)) candidates.push(arg.slice(2), arg.replace(/^-[A-Za-z]+/, ""));
+  // 1 つのオプションに、ファイルを `,` で並べられる
+  const sent = /^(?:-[A-Za-z]|(?:-{0,2}[\w.[\]-]+)?=|[\w.[\]-]+(?=@))?[@<](.+)/s.exec(arg)?.[1];
+  if (sent !== undefined)
+    candidates.push(...sent.split(/[;,]/).map((part) => part.replace(/^[@<]?"?|"$/g, "")));
   return candidates.filter((candidate) => candidate !== "");
 }
 
@@ -3733,6 +3771,12 @@ export function isBaselineCommand(command: string): boolean {
 export const WORKER_DEADLINE_ENV = "OKLOOM_WORKER_DEADLINE";
 
 /**
+ * Windows で、コマンドを 2 つ目のシェルに渡す環境変数（leftover-processes.ts。docs/decisions.md「#441」）。コマンドの中で
+ * 起動した Okloom や hook は読まず、次のコマンドにも渡さない
+ */
+export const GATED_COMMAND_ENV = "OKLOOM_SHELL_COMMAND";
+
+/**
  * プロジェクトのコマンド（setup・check・E2E など）に見せない、ランナーの内部の環境変数（docs/decisions.md「#337」）。
  * hook が作業役・評価役を見分ける OKLOOM_ の変数、差分テストの報告の置き場所、Claude Code が作業役と hook に渡す
  * プロジェクトのディレクトリ、テストの品質の段の道具の差し替え（OKLOOM_COMPLEXITY_COMMAND・OKLOOM_MUTATION_COMMAND。#347）。プロジェクトのテストが
@@ -3750,6 +3794,7 @@ export const RUNNER_ENV_NAMES: readonly string[] = [
   FIRST_E2E_ENV,
   WORKER_DEADLINE_ENV,
   BASELINE_REPORT_ENV,
+  GATED_COMMAND_ENV,
   "CLAUDE_PROJECT_DIR",
   "OKLOOM_COMPLEXITY_COMMAND",
   "OKLOOM_MUTATION_COMMAND",

@@ -16,10 +16,9 @@
  * 時間の上限は、デプロイと確かめが `timeoutMinutes` と Issue の時間の残りの短いほう、片付けが
  * `cleanupTimeoutMinutes`（Issue の上限の外）。出力は認証情報の値と秘密の形を伏せてから実行記録に書く。
  */
-import { spawn } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
-import { killTree } from "./claude.ts";
+import { boundChild, boundNote } from "./bounded-child.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import {
   STAGING_CREDENTIAL_PREFIX,
@@ -29,6 +28,7 @@ import {
 } from "./config.ts";
 import { type CommandExit, executeCommand } from "./gate.ts";
 import { HAR_EXTENSION, type HttpSummary, summarizeHar } from "./http-evidence.ts";
+import { guardCommand } from "./leftover-processes.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { deniedCommandsIn } from "./production-commands.ts";
 import { createRedactor } from "./redact.ts";
@@ -496,48 +496,35 @@ type CapturedExit = {
 };
 
 /** 標準出力と標準エラーを分けて受け取って、コマンドを 1 つ動かす（身元の確かめ） */
-function captureStdout(
+async function captureStdout(
   command: string,
   cwd: string,
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
   encoding: string | null,
 ): Promise<CapturedExit> {
-  return new Promise((resolvePromise) => {
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let spawnError: string | null = null;
-    const child = spawn(command, {
-      cwd,
-      env,
-      shell: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: process.platform !== "win32",
-      windowsHide: true,
-    });
-    const out = createOutputDecoder(encoding);
-    const err = createOutputDecoder(encoding);
-    child.stdout.on("data", (chunk: Buffer) => {
+  const guard = await guardCommand(cwd);
+  let stdout = "";
+  let stderr = "";
+  const child = guard.spawnShell(command, { cwd, env });
+  const out = createOutputDecoder(encoding);
+  const err = createOutputDecoder(encoding);
+  const end = await boundChild(child, {
+    timeoutMs,
+    ...guard.bounds,
+    onStdout: (chunk) => {
       stdout += out.write(chunk);
-    });
-    child.stderr.on("data", (chunk: Buffer) => {
+    },
+    onStderr: (chunk) => {
       stderr += err.write(chunk);
-    });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killTree(child, "SIGKILL");
-    }, timeoutMs);
-    child.on("error", (error) => {
-      spawnError = error.message;
-    });
-    child.on("close", (exitCode, signal) => {
-      clearTimeout(timer);
-      stdout += out.end();
-      stderr += err.end();
-      resolvePromise({ exitCode, signal, timedOut, spawnError, stdout, stderr });
-    });
+    },
   });
+  guard.release();
+  stdout += out.end();
+  stderr += err.end();
+  const note = boundNote(end);
+  if (note !== null) stderr += `\n(${note})\n`;
+  return { ...end, stdout, stderr };
 }
 
 /** 証拠のディレクトリの中のファイル */

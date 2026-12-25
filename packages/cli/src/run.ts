@@ -235,6 +235,7 @@ import {
   pullRequestTitle,
 } from "./report.ts";
 import {
+  ClaudePlaceError,
   type CommandWrapper,
   openSandbox,
   SANDBOX_UNVERIFIED,
@@ -365,6 +366,7 @@ const GATE_UNFIXABLE: ReadonlySet<GateFailureKind> = new Set([
   "production_command",
   "git_error",
   "reproduction_setup_failed",
+  "reproduction_unverified",
   "sandbox_unsupported",
 ]);
 
@@ -2013,8 +2015,13 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     beginSetup(context.worktree);
     return await runAttempts(context, cleanups, sandbox);
   } catch (error) {
-    // 作業役の動いた worktree の設定が変わっていたら、git を動かさずに人に回す
-    if (error instanceof WorktreeChangedError || error instanceof GitObjectError) {
+    // 作業役の動いた worktree の設定が変わっていたら、git を動かさずに人に回す。claude が記録を書く場所が
+    // 置き換わっていたら、claude を起動せずに人に回す（docs/decisions.md「#441」）
+    if (
+      error instanceof WorktreeChangedError ||
+      error instanceof GitObjectError ||
+      error instanceof ClaudePlaceError
+    ) {
       return context.outlet.handOff(error.message);
     }
     // 前の段が残したキャッシュを使って検証しないよう、環境の失敗として止める（docs/decisions.md「#420」）
@@ -2569,6 +2576,13 @@ async function runAttempts(
           feedback,
         });
     };
+    /** claude を起動しなかったら、作業役の費用が残るよう、試行を記録してから投げ直す */
+    const notLaunched =
+      (gate: AttemptRecord["gate"]) =>
+      (error: unknown): never => {
+        if (error instanceof ClaudePlaceError) blocked(gate, null, error.message)();
+        throw error;
+      };
     const stopBeforeGate = stopIfSignaled(
       "gate",
       blocked(null, null, "緊急停止の合図があったので、検証ゲートを動かしませんでした。"),
@@ -2735,44 +2749,46 @@ async function runAttempts(
         output.stdout(
           `${attempt} 回目：E2E を繰り返し動かし、アプリを一時的に壊して落ちるかを確かめます\n`,
         );
-        const checked = await firstE2e.check({
-          attempt,
-          headCommit,
-          sandbox,
-          timeoutMs: () => launchLimits(budget.status(), commandTimeoutMs).timeoutMs,
-          launch: async ({ name, prompt, schema }) => {
-            const wrapper = sandbox.wrapper("evaluator", workDir);
-            const login = await refreshBefore("evaluator", attempt, wrapper);
-            if (login?.notLoggedIn === true)
-              return { ok: false, reason: notLoggedIn("evaluator", login).reason };
-            const status = budget.status();
-            if (exceededBy(status) !== null)
-              return { ok: false, reason: "費用か時間の上限に達しました" };
-            const limits = launchLimits(status, evaluatorTimeoutMs(config));
-            const run = await runClaude({
-              cwd: workDir,
-              prompt,
-              ...limits,
-              ...effortOption(context.strategy.evaluator),
-              tools: READ_ONLY_TOOLS,
-              allowedTools: READ_ONLY_TOOLS,
-              permissionMode: "dontAsk",
-              jsonSchema: schema,
-              settingSources: ["user"],
-              strictMcpConfig: true,
-              env: evaluatorEnv(env, { runId, baseRef: baseCommit, projectDir }),
-              recordFile: join(runDir, `${name}.json`),
-              traceFile: join(runDir, `${name}.trace.jsonl`),
-              cleanupDir: worktree,
-              sandbox: wrapper,
-              loginRefreshed: login !== null && login.record.status !== "skipped",
-            });
-            budget.add(run.output?.costUsd ?? null);
-            return run.ok
-              ? { ok: true, output: run.output.structuredOutput }
-              : { ok: false, reason: run.reason };
-          },
-        });
+        const checked = await firstE2e
+          .check({
+            attempt,
+            headCommit,
+            sandbox,
+            timeoutMs: () => launchLimits(budget.status(), commandTimeoutMs).timeoutMs,
+            launch: async ({ name, prompt, schema }) => {
+              const wrapper = sandbox.wrapper("evaluator", workDir);
+              const login = await refreshBefore("evaluator", attempt, wrapper);
+              if (login?.notLoggedIn === true)
+                return { ok: false, reason: notLoggedIn("evaluator", login).reason };
+              const status = budget.status();
+              if (exceededBy(status) !== null)
+                return { ok: false, reason: "費用か時間の上限に達しました" };
+              const limits = launchLimits(status, evaluatorTimeoutMs(config));
+              const run = await runClaude({
+                cwd: workDir,
+                prompt,
+                ...limits,
+                ...effortOption(context.strategy.evaluator),
+                tools: READ_ONLY_TOOLS,
+                allowedTools: READ_ONLY_TOOLS,
+                permissionMode: "dontAsk",
+                jsonSchema: schema,
+                settingSources: ["user"],
+                strictMcpConfig: true,
+                env: evaluatorEnv(env, { runId, baseRef: baseCommit, projectDir }),
+                recordFile: join(runDir, `${name}.json`),
+                traceFile: join(runDir, `${name}.trace.jsonl`),
+                cleanupDir: worktree,
+                sandbox: wrapper,
+                loginRefreshed: login !== null && login.record.status !== "skipped",
+              });
+              budget.add(run.output?.costUsd ?? null);
+              return run.ok
+                ? { ok: true, output: run.output.structuredOutput }
+                : { ok: false, reason: run.reason };
+            },
+          })
+          .catch(notLaunched(gateSummary));
         saveSandbox();
         output.stdout(`${attempt} 回目：${checked.summary}\n`);
         const { feedback } = checked;
@@ -2873,7 +2889,7 @@ async function runAttempts(
             config.commandTimeoutSeconds,
           ),
           ...(pluginDirs === undefined ? {} : { pluginDirs }),
-        });
+        }).catch(notLaunched(gateSummary));
         saveSandbox();
         reportSweep(output, attempt, "評価役", evaluation.leftoverProcesses);
         budget.add(evaluation.costUsd);

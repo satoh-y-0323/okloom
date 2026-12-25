@@ -18,6 +18,7 @@ const NAMES =
   /\b(cargo|clippy|rustfmt|rustup|rustc|gofmt|golangci|goreleaser|gradlew?|mvnw?|maven|dotnet|nuget|msbuild|csproj|composer|phpunit|phpstan|rubocop|rspec|bundler|rubygems|xcodebuild|swiftlint|swiftpm|ktlint|detekt|sbt|scalafmt|elixir|hexpm|zig|cabal|ghcup|clang-format|cmake)\b/gi;
 
 const PRODUCTION = "本番に触れる操作の守り。一覧を減らすと守りが弱くなる";
+const SECRET = "作業役と評価役に読ませない、認証情報の置き場所の既定値（#441）";
 
 /** コードに残してよいファイルと、その名前・理由 */
 const ALLOWED: Readonly<Record<string, { names: readonly string[]; reason: string }>> = {
@@ -29,6 +30,8 @@ const ALLOWED: Readonly<Record<string, { names: readonly string[]; reason: strin
     names: ["csproj", "gradle"],
     reason: "スマホとデスクトップのアプリの印（M7 #234・#235）",
   },
+  "plugin/lib/config.ts": { names: ["cargo"], reason: SECRET },
+  "packages/cli/src/config.ts": { names: ["cargo"], reason: SECRET },
   "plugin/lib/production-commands.ts": { names: ["gradle", "gradlew"], reason: PRODUCTION },
   "packages/cli/src/production-commands.ts": { names: ["gradle", "gradlew"], reason: PRODUCTION },
 };
