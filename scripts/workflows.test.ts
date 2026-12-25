@@ -73,6 +73,29 @@ test("公開の workflow の check は、CI の check から macOS だけを外�
   assert.deepEqual(matrix(release), all.toSpliced(at, macos.length));
 });
 
+/** 分けたジョブの番号が、1 から合計の数まで 1 つずつそろっているか（合計の数はジョブの数と同じ） */
+function shardsComplete(given: readonly string[]): boolean {
+  const all = given.map((_, i) => `${i + 1}/${given.length}`);
+  return given.length > 0 && given.toSorted().join() === all.toSorted().join();
+}
+
+test("分け方の番号が抜ける・重なる・合計の数が食い違うと、そろっていないとみなす（#457）", () => {
+  for (const given of [["1/1"], ["1/2", "2/2"], ["3/3", "1/3", "2/3"]]) {
+    assert.equal(shardsComplete(given), true, given.join());
+  }
+  for (const given of [
+    [],
+    ["1/2"],
+    ["2/2"],
+    ["1/2", "1/2"],
+    ["1/2", "2/3"],
+    ["1/3", "2/3"],
+    ["1/1", "1/1"],
+  ]) {
+    assert.equal(shardsComplete(given), false, given.join());
+  }
+});
+
 test("分けたジョブを合わせると、どの OS と Node の組み合わせでも、すべてのテストが 1 回ずつ動く（#457）", () => {
   for (const [name, job] of Object.entries({ ci, release })) {
     const rows = section(job, "strategy")
@@ -94,8 +117,7 @@ test("分けたジョブを合わせると、どの OS と Node の組み合わ�
       shards.set(key, [...(shards.get(key) ?? []), row.shard ?? "1/1"]);
     }
     for (const [key, given] of shards) {
-      const all = given.map((_, i) => `${i + 1}/${given.length}`);
-      assert.deepEqual(given.toSorted(), all, `${name}: ${key}`);
+      assert.ok(shardsComplete(given), `${name}: ${key}：${given.join()}`);
     }
     assert.deepEqual(shards.get("windows-latest 26.x"), ["1/2", "2/2"], name);
     // 分け方を、テストを動かす段に渡す（scripts/with-shard.ts が読む）
