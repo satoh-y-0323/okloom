@@ -215,13 +215,20 @@ function git(args: readonly string[], cwd: string): string {
   return result.stdout;
 }
 
+/** 残ったプロセスのうち、文に並べる数。残りは数だけを書く */
+const LEFTOVERS_LISTED = 5;
+
 /** E2E の後に残っていたプロセスを、実行記録と作業役に返す文にする。どれが残ったかが分かるよう、PID とコマンドを添える */
-function leftoverProblems(left: readonly LeftoverProcess[]): string[] {
+export function leftoverProblems(left: readonly LeftoverProcess[]): string[] {
   if (left.length === 0) return [];
-  const end = left.every((item) => item.stopped) ? "止めました" : "止めきれませんでした";
-  return [
-    `E2E の後に、プロセスが ${left.length} 個残っていました（Okloom が${end}）: ${listProcesses(left)}`,
-  ];
+  const part = (stopped: boolean, what: string): string[] => {
+    const items = left.filter((item) => item.stopped === stopped);
+    return items.length === 0
+      ? []
+      : [`${what} ${items.length} 個: ${listProcesses(items, LEFTOVERS_LISTED)}`];
+  };
+  const parts = [...part(true, "Okloom が止めたもの"), ...part(false, "止められなかったもの")];
+  return [`E2E の後に、プロセスが ${left.length} 個残っていました。${parts.join("。")}`];
 }
 
 function lineOf(text: string, part: string): number {

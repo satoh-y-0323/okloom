@@ -3,6 +3,7 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -130,19 +131,21 @@ test("記録するコマンドは秘密を伏せる", async () => {
   assert.match(found.command, /\[REDACTED\]/);
 });
 
-test("秘密は、長いコマンドを切る前に伏せる（#450）", async () => {
+test("秘密は、空白をまとめる前と長いコマンドを切る前に伏せる（#450）", async () => {
   // 切る長さをまたぐ値。先に切ると、値の一部が残って見分けられない
   const secret = "q7Zx".repeat(120);
-  const pid = await waitStarted(startLoop(root, [join(worktree, "y.js"), secret]));
+  const pid = await waitStarted(startLoop(root, [join(worktree, "y.js"), "short=ab  1", secret]));
   const sweep = await sweepLeftoverProcesses({
     dir: worktree,
     job: null,
-    env: { DEMO_TOKEN: secret },
+    env: { DEMO_TOKEN: secret, OKLOOM_READ_NPM_TOKEN: "ab  1" },
     graceMs: 5_000,
   });
   const found = sweep.processes.find((item) => item.pid === pid);
   assert.ok(found, JSON.stringify(sweep));
   assert.doesNotMatch(found.command, /q7Zx/);
+  // 読み取り専用のトークンの値は、短くても、続いた空白を含んでも伏せる
+  assert.doesNotMatch(found.command, /ab +1/);
   assert.match(found.command, /\[REDACTED:DEMO_TOKEN\]/);
 });
 
@@ -330,9 +333,12 @@ public static class Hold {
 [Hold]::Run($Target)
 `;
 
-test("Windows：ジョブの一覧にいても、終わりかけのものは数えない（#450）", windowsOnly, async () => {
+/** ジョブの中で、終わりかけのまま止めておいたプロセス。release で、続きを進めて終わらせる */
+async function heldExit(
+  name: string,
+): Promise<{ keeper: JobKeeper; pid: number; release: () => void }> {
   const keeper = await openJob();
-  const script = join(root, "hold.ps1");
+  const script = join(root, `${name}.ps1`);
   writeFileSync(script, HOLD_EXIT);
   const child = startLoop(root);
   const pid = await waitStarted(child);
@@ -343,19 +349,155 @@ test("Windows：ジョブの一覧にいても、終わりかけのものは数�
     { stdio: ["pipe", "pipe", "ignore"], windowsHide: true },
   );
   children.push(holder);
+  const lines = createInterface({ input: holder.stdout })[Symbol.asyncIterator]();
+  assert.equal((await lines.next()).value, "attached");
+  child.kill();
+  assert.equal((await lines.next()).value, "exiting");
+  return { keeper, pid, release: () => void holder.stdin.end("\n") };
+}
+
+test("Windows：終わりかけのものは、終わるのを待って数えない（#450）", windowsOnly, async () => {
+  const { keeper, release } = await heldExit("ends");
   try {
-    const lines = createInterface({ input: holder.stdout })[Symbol.asyncIterator]();
-    assert.equal((await lines.next()).value, "attached");
-    child.kill();
-    assert.equal((await lines.next()).value, "exiting");
-    const sweep = await sweepLeftoverProcesses({ dir: worktree, job: keeper, env: {} });
+    // 上限は、終わらないときに抜け出すためだけ
+    const sweeping = sweepLeftoverProcesses({
+      dir: worktree,
+      job: keeper,
+      env: {},
+      graceMs: 50_000,
+    });
+    release();
+    const sweep = await sweeping;
     assert.deepEqual(sweep.processes, []);
     assert.equal(sweep.warning, null);
   } finally {
-    holder.stdin.end("\n");
+    release();
     keeper.close();
   }
 });
+
+test("Windows：終わりかけのまま終わらないものは、数える（#450）", windowsOnly, async () => {
+  const { keeper, pid, release } = await heldExit("stuck");
+  try {
+    const sweep = await sweepLeftoverProcesses({
+      dir: worktree,
+      job: keeper,
+      env: {},
+      graceMs: 300,
+    });
+    assert.deepEqual(
+      sweep.processes.map((item) => item.pid),
+      [pid],
+    );
+  } finally {
+    release();
+    keeper.close();
+  }
+});
+
+/** 終了コードを決めた後も、呼んだスレッドだけで動き続けるプログラム。動き続けていることを、ファイルに書いて示す */
+const RUN_AFTER_EXIT_CODE = `param([string]$File)
+Add-Type -TypeDefinition @"
+using System; using System.IO; using System.Threading; using System.Runtime.InteropServices;
+public static class After {
+  [DllImport("ntdll.dll")] static extern int NtTerminateProcess(IntPtr process, int status);
+  public static void Run(string file) {
+    Console.In.ReadLine();
+    File.WriteAllText(file, "before");
+    NtTerminateProcess(IntPtr.Zero, 5);
+    File.WriteAllText(file, "after");
+    while (true) Thread.Sleep(50);
+  }
+}
+"@
+[After]::Run($File)
+`;
+
+test(
+  "Windows：終了コードが決まっていても動き続けるものは、数えて止める（#450）",
+  windowsOnly,
+  async () => {
+    const keeper = await openJob();
+    const script = join(root, "after.ps1");
+    const file = join(root, "after.txt");
+    writeFileSync(script, RUN_AFTER_EXIT_CODE);
+    const child = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-File", file],
+      { stdio: ["pipe", "ignore", "ignore"], windowsHide: true },
+    );
+    children.push(child);
+    const ended = once(child, "exit");
+    try {
+      const pid = await waitStarted(child);
+      assert.equal(await keeper.assign(pid), null);
+      child.stdin.write("go\n");
+      await waitUntil(
+        "終了コードを決めた後の動き",
+        () => existsSync(file) && readFileSync(file, "utf8") === "after",
+      );
+      const sweep = await sweepLeftoverProcesses({
+        dir: worktree,
+        job: keeper,
+        env: {},
+        graceMs: 300,
+      });
+      const found = sweep.processes.find((item) => item.pid === pid);
+      assert.ok(found, JSON.stringify(sweep));
+      await ended;
+    } finally {
+      keeper.close();
+    }
+  },
+);
+
+test(
+  "Windows：調べる間に、次のものを起動して終わることを繰り返しても、見つける（#450）",
+  windowsOnly,
+  async () => {
+    const keeper = await openJob();
+    const script = join(root, "hop.cjs");
+    const stop = join(root, "hop.stop");
+    const hops = join(root, "hop.count");
+    // いつも 1 つは動いているが、PID は変わり続ける。止める印か、安全の上限の回数で終わる
+    writeFileSync(
+      script,
+      `const fs = require("node:fs");
+const left = Number(process.argv[2]);
+const next = () => {
+  fs.appendFileSync(${JSON.stringify(hops)}, "x");
+  if (left > 0 && !fs.existsSync(${JSON.stringify(stop)}))
+    require("node:child_process")
+      .spawn(process.execPath, [__filename, String(left - 1)], { detached: true, stdio: "ignore", windowsHide: true })
+      .once("spawn", () => process.exit(0));
+};
+if (process.argv[3] === "first") process.stdin.once("data", next);
+else next();
+`,
+    );
+    const first = spawn(process.execPath, [script, "1000", "first"], {
+      cwd: root,
+      stdio: ["pipe", "ignore", "ignore"],
+      windowsHide: true,
+    });
+    children.push(first);
+    try {
+      assert.equal(await keeper.assign(await waitStarted(first)), null);
+      first.stdin.write("go\n");
+      await waitUntil(
+        "起動の繰り返し",
+        () => existsSync(hops) && readFileSync(hops, "utf8").length >= 3,
+      );
+      const sweep = await sweepLeftoverProcesses({ dir: worktree, job: keeper, env: {} });
+      assert.ok(sweep.processes.length > 0, JSON.stringify(sweep));
+      // コマンドラインを読む前に終わっていれば、実行ファイルのパスで補う
+      for (const item of sweep.processes) assert.match(item.command, /node|conhost/i);
+    } finally {
+      writeFileSync(stop, "");
+      keeper.close();
+    }
+  },
+);
 
 test("formatSweep は止めたもの・止められなかったもの・探し方の欠けを 1 行ずつにし、何もなければ null", () => {
   assert.equal(formatSweep({ dir: "/w", processes: [], warning: null }, "作業役"), null);
@@ -405,6 +547,7 @@ test("readJobList は、見張り役が数えないと決めたものを、止�
   const answer = `list ${JSON.stringify({
     job: [100, 200, 400],
     skip: [200],
+    ended: [250],
     all: [
       { p: 100, q: 1, c: "conhost.exe --mine" },
       { p: 200, q: 100, c: "conhost.exe" },
@@ -415,6 +558,7 @@ test("readJobList は、見張り役が数えないと決めたものを、止�
   assert.ok(typeof read !== "string", String(read));
   assert.deepEqual(read.processes, [{ pid: 100, command: "conhost.exe --mine" }]);
   assert.deepEqual(read.uncounted, [200]);
+  assert.deepEqual(read.ended, [250]);
 });
 
 test("readJobList は、ジョブの PID と一覧が 1 つだけで配列でない答えも読み、読めない答えは理由を返す", () => {

@@ -3350,18 +3350,21 @@ main の CI の Windows で、何も残さない E2E が「プロセスが 1 個
 | 項目 | 決定 | 理由 |
 |---|---|---|
 | `conhost.exe` の見分け方 | OS が答える実行ファイルのパス（`QueryFullProcessImageName`）が、OS に聞いたシステムのディレクトリの `conhost.exe` と、大文字小文字を区別せずに同じなら、残ったものに数えない。名前・コマンドライン・環境変数では決めない | 名前とコマンドラインは、起動する側が自由に決められる。システムのディレクトリのファイルを置き換えるには、管理者の権限が要る |
-| 終わりかけのもの | プログラムを問わず数えない（`GetExitCodeProcess` が「動作中」以外を返すもの） | 終わりかけの `conhost.exe` は実行ファイルのパスを読めないことがあり、上の見分け方だけでは足りない。自分で終わったものを止めたものに数えない #319 と同じ考えで、待つ時間を足さずに状態で決められる |
+| 終わりかけのもの | プログラムを問わず、終了コードが決まっているもの（`GetExitCodeProcess`）は、本当に終わるのを待ち（`WaitForSingleObject`）、終われば数えない。猶予（`KILL_GRACE_MS`）まで終わらなければ数える | 終わりかけの `conhost.exe` は実行ファイルのパスを読めないことがあり、上の見分け方だけでは足りない。自分で終わったものを止めたものに数えない #319 と同じ考え。決めるのは「終わった」という状態で、猶予は抜け出すためだけに使う |
+| 調べる間に起動されたもの | 全プロセスの一覧を読んだ後に、ジョブの中身を、調べていないものがなくなるまで読み直して、同じ判定にかける。猶予まで落ち着かなければ、探し方が欠けたことを警告に残す | 起動したものが先に終わっても、残ったものを見つける |
+| 調べる間に自分で終わったもの | 止める相手にも、コマンドラインでの探索にも入れない。終わったことを確かめたものだけをそうする | 全プロセスの一覧には、終わる前の行が残っている |
 | 確かめられないもの | 数える。動いているのにパスを読めないもの、状態を読めないもの、終了コードがちょうど 259（「動作中」の印と同じ値）のもの | 本当に残ったものを見逃さない |
-| 止め方 | 数えないものも、これまでどおりジョブごと止め、終わるのを待つ。`conhost.exe` を止めきれなければ警告に残す | 数え方だけを変える |
+| 止め方 | 数えないものも、これまでどおりジョブごと止め、終わるのを待つ。止めきれなければ警告に残す | 数え方だけを変える |
 | 本物の `conhost.exe` を、コマンドが自分で起動したとき | `conhost.exe` は数えず、中で動くものを数える | 中で動くものも同じジョブにいる |
-| 不合格にしたときの文 | 残ったものの PID とコマンドを添える。コマンドは秘密を伏せてから 300 文字で切り、読めなければプログラムの名前にする | 実行記録と作業役に返す文の両方から、何が残ったかが分かる |
+| 不合格にしたときの文 | 止めたものと止められなかったものを分け、最初の 5 件の PID とコマンドと、残りの数を書く。コマンドは E2E の出力と同じ決まりで秘密を伏せ、空白をまとめてから 300 文字で切る。読めなければプログラムの名前にする | 実行記録と作業役に返す文の両方から、何が残ったかが分かる |
+| 限界 | 本物の `conhost.exe` を起動し、その中身を差し替えて動かすものは見分けられない。ジョブごと止まる | OS が答えるパスは、起動したときの実行ファイルのもの |
 | 効く所 | 最初の E2E の確かめ・作業役と評価役の後始末・テストの品質の道具の後始末 | どれも `leftover-processes.ts` の同じ処理を通る |
 
 どれも、原則に沿って親の Claude が 2026-12-25 に推奨のとおり決め、satoh-y-0323 に報告しました。
 
-出典（2026-12-25 に取得）：[QueryFullProcessImageNameW](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamew)、[GetExitCodeProcess](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getexitcodeprocess)。
+出典（2026-12-25 に取得）：[QueryFullProcessImageNameW](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamew)、[GetExitCodeProcess](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getexitcodeprocess)、[WaitForSingleObject](https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject)。
 
-確かめ方：`leftover-processes.test.ts`（本物の `conhost.exe` だけがジョブに残る場面・名前だけ同じ別のプログラム・コマンドが自分で起動した `conhost.exe` の中のもの・終わりかけのまま止めたプロセス。最後のものは、デバッガーでつないで終わる通知を保留して作り、時間に頼らない）と `first-e2e-check.test.ts`（残ったものの PID と、秘密を伏せたコマンドが文に出ること）。
+確かめ方：`leftover-processes.test.ts`（本物の `conhost.exe` だけがジョブに残る場面・名前だけ同じ別のプログラム・コマンドが自分で起動した `conhost.exe` の中のもの・終わりかけのもの（終わるものと、終わらないもの）・終了コードが決まった後も動き続けるもの・次のものを起動して終わることを繰り返すもの。終わりかけの状態は、デバッガーでつないで終わる通知を保留して作る）と `first-e2e-check.test.ts`（残ったものの PID と、秘密を伏せたコマンドが文に出ること）。
 
 ## 未決（次に決めること）
 
