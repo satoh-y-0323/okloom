@@ -45,6 +45,14 @@ test("環境変数で渡された git の設定から、認証情報に当たる
     ["credential.https://bot@git.example.test.helper", ""],
     ["remote.origin.url", "https://sample-user-0323@github.com/o/r.git"],
     ["http.proxy", "bot@proxy.example.test:8080"],
+    ...[
+      "my-company-release-bot-2",
+      "svc-terraform-prod-eu-west-1",
+      "contosoengineering2024",
+      "renovate-acme-corp-2024-bot",
+      "41898282+github-actions[bot]",
+      "a-very-long-organization-name",
+    ].map((name) => ["remote.up.url", `https://${name}@git.example.test/a.git`] as const),
     ["user.signingkey", `key::ssh-ed25519 ${TOKEN}`],
     ["user.email", "a@example.test"],
     ["gc.auto", "0"],
@@ -60,6 +68,8 @@ test("環境変数で渡された git の設定から、認証情報に当たる
     ["remote.origin.url", `https://${TOKEN}@git.example.test/a.git`],
     ["http.proxy", `bot:${TOKEN}@proxy.example.test:8080`],
     ["github.token", TOKEN],
+    ["remote.up.url", `https://${TOKEN.slice(0, 16)}@git.example.test/a.git`],
+    ["remote.up.url", `https://ghp_${"aB3x".repeat(9)}@git.example.test/a.git`],
     ["include.path", "/run/secrets/git"],
     ["includeIf.gitdir:/work/.path", "/run/secrets/git"],
     ["service.apikey", TOKEN],
@@ -209,11 +219,12 @@ test("値の置き方が違っても、git の認証情報の値を伏せる", (
     ["credential.helper", `!printf 'username=x\\npassword=${TOKEN}\\n'`],
     ["credential.helper", `!printf 'password=%s' ${TOKEN}`],
     ["credential.https://h.test.username", TOKEN],
+    ["remote.up.url", `https://${TOKEN.slice(0, 16)}@h.test/a.git`],
     ["remote.origin.url", `https://h.test/a?access_token=${TOKEN}`],
   ];
   for (const [key, value] of cases) {
     const redact = createOutputRedactor(config([key, value]));
-    assert.ok(!redact(`x ${TOKEN} x`).includes(TOKEN), `${key}=${value}`);
+    assert.ok(!redact(`x ${TOKEN} x`).includes(TOKEN.slice(0, 16)), `${key}=${value}`);
     assert.equal(redact("theme=dark-mode username=x"), "theme=dark-mode username=x");
   }
   // 読めない形で丸ごと除いた値
@@ -222,12 +233,16 @@ test("値の置き方が違っても、git の認証情報の値を伏せる", (
 });
 
 test("URL の利用者の名前は伏せず、リンクを読めるままにする", () => {
-  const link = "https://github.com/sample-user-0323/app/pull/1 production staging-1";
+  const link =
+    "https://github.com/sample-user-0323/app/pull/1 production staging-1 my-company-release-bot-2 $GITHUB_TOKEN";
   const redact = createOutputRedactor(
     config(
       ["url.https://sample-user-0323@github.com/.insteadOf", "https://github.com/"],
       ["remote.origin.url", "https://sample-user-0323@github.com/sample-user-0323/app"],
       ["http.extraheader", "X-Env: staging-1"],
+      ["remote.up.url", "https://my-company-release-bot-2@git.example.test/a.git"],
+      ["credential.helper", '!f() { echo "password=$GITHUB_TOKEN"; }; f'],
+      ["credential.helper", '!f() { echo "password=${GITHUB_TOKEN}"; }; f'],
     ),
   );
   assert.equal(redact(link), link);

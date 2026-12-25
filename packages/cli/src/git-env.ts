@@ -10,7 +10,7 @@
  * 子のプロセスに渡す git の内部の形で、文書にはない。読めなければ丸ごと除く
  */
 
-import { certainShapesIn, looksLikeToken, looksOrdinary } from "./secret-shapes.ts";
+import { certainShapesIn, isTokenAsUser, looksOrdinary } from "./secret-shapes.ts";
 
 type Env = Readonly<Record<string, string | undefined>>;
 type Entry = { readonly key: string; readonly value: string };
@@ -21,6 +21,7 @@ const PAIR = /^GIT_CONFIG_(KEY|VALUE)_(\d+)$/;
 
 /** URL の `<利用者>:<パスワード>@` の部分 */
 const USERINFO = /[a-z][a-z0-9+.-]*:\/\/([^/\s?#]+)@/gi;
+const USERINFO_AT = /\/\/[^/\s?#]+@/g;
 /** URL の問い合わせの文字列に入った認証情報 */
 const QUERY = /[?&;]([\w.-]+)=([^&\s#'"]+)/g;
 const SECRET_QUERY = /token|passw|secret|api[_-]?key|access[_-]?key|signature|^(?:pat|sig|auth)$/i;
@@ -60,7 +61,7 @@ const queriesIn = ({ key, value }: Entry): string[] =>
 
 /** パスワードがあるか、利用者の所にトークンを置いたもの。`git@` や `bot@` のような名前だけのものは数えない */
 const isSecretUserinfo = (userinfo: string): boolean =>
-  userinfo.includes(":") || looksLikeToken(userinfo);
+  userinfo.includes(":") || isTokenAsUser(userinfo);
 
 /** 認証情報に当たる項目か */
 function isCredential(entry: Entry): boolean {
@@ -78,7 +79,8 @@ function isCredential(entry: Entry): boolean {
   return (
     (section === "core" && variable === "askpass") ||
     SECRET_VARIABLE.test(variable) ||
-    !certainShapesIn(`${key} ${value}`).next().done
+    // 利用者の名前だけの URL は、上で名前と決めたもの
+    !certainShapesIn(`${key} ${value}`.replace(USERINFO_AT, "//")).next().done
   );
 }
 
@@ -199,9 +201,9 @@ function secretsOfUserinfo(userinfo: string): string[] {
   const inUser =
     password === "" || password === "x-oauth-basic"
       ? colon === -1
-        ? looksLikeToken(user)
+        ? isTokenAsUser(user)
         : !looksOrdinary(user)
-      : looksLikeToken(user);
+      : isTokenAsUser(user);
   const found = [...(inUser ? [user] : []), ...(password === "x-oauth-basic" ? [] : [password])];
   return found.flatMap((secret) => {
     try {
@@ -235,9 +237,11 @@ function secretsOfHeader(header: string): string[] {
     : [token];
 }
 
-/** 助けのコマンドの中に直接書いたもの。助けの名前（`store` など）は伏せない */
+/** 助けのコマンドの中に直接書いたもの。助けの名前（`store` など）と、変数の名前（`password=$NAME`）は伏せない */
 function secretsOfHelper(helper: string): string[] {
-  const found = [...helper.matchAll(/password=["'\\]*([^\s;"'}\\]+)/gi)].map((m) => m[1] ?? "");
+  const found = [...helper.matchAll(/password=["'\\]*([^\s;"'}\\]+)/gi)]
+    .map((m) => m[1] ?? "")
+    .filter((value) => !value.startsWith("$"));
   if (!found.some((value) => value.includes("%"))) return found;
   // `printf 'password=%s' <値>`
   return helper
@@ -252,7 +256,7 @@ function secretsOf(entry: Entry): string[] {
   if (variable === "extraheader") found.push(...secretsOfHeader(value));
   else if (section === "credential") {
     if (variable === "helper") found.push(...secretsOfHelper(value));
-    else if (looksLikeToken(value)) found.push(value);
+    else if (isTokenAsUser(value)) found.push(value);
   } else if (SECRET_VARIABLE.test(variable) && variable !== "cookiefile") found.push(value);
   return found;
 }

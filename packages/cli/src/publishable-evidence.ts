@@ -31,7 +31,10 @@ const isMedia = (content: Buffer): boolean => MEDIA.test(content.subarray(0, 16)
  * Git LFS のポインター（本体は別に送られる）。古い版の書き方も含む
  * （https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md）
  */
-const LFS_POINTER = /^\s*version \S*(?:git-lfs|hawser|git-media)/;
+const LFS_MARK = /git-lfs|hawser|git-media/;
+const isLfsPointer = (text: string): boolean =>
+  /^\s*version \S*(?:git-lfs|hawser|git-media)/.test(text) ||
+  (text.length <= 1024 && LFS_MARK.test(text) && text.includes("oid sha256:"));
 
 /** UTF-8 の文字として読む。画像と動画は、中に入っている文字を照らすために読む。どちらでもなければ null */
 function readText(content: Buffer): string | null {
@@ -40,7 +43,7 @@ function readText(content: Buffer): string | null {
   if (content.includes(0)) return null;
   try {
     const text = new TextDecoder("utf-8", { fatal: true }).decode(content);
-    return LFS_POINTER.test(text) ? null : text;
+    return isLfsPointer(text) ? null : text;
   } catch {
     return null;
   }
@@ -88,7 +91,7 @@ export function committedEvidence(input: {
   readonly paths: readonly string[];
 }): { readonly path: string; readonly content: Buffer | null }[] {
   const { worktree, base, head, paths } = input;
-  const commits = mustRunGit(["rev-list", `${base}..${head}`], { cwd: worktree });
+  const commits = mustRunGit(["rev-list", `${base}..${head}`, "--"], { cwd: worktree });
   if (commits.trim() === "" || paths.length === 0) return [];
   const changes = mustRunGit(
     [

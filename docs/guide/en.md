@@ -589,6 +589,8 @@ Okloom only finds well-known token formats, the secret values in the environment
 - Text shown in images, and data embedded in a file in encoded or compressed form
 - Machine names in test reports
 
+On the other hand, a password written in a URL, such as `postgres://<name>:<password>@localhost/…`, is found even when it is only for tests, and that file is left out.
+
 After the discard date, the next `okloom poc` deletes the prototype branches and worktrees. Prototypes you checked out yourself, and branches that gained commits after Okloom made them, are kept, and their names are reported on the Issue and in the terminal. The chosen prototype is also kept only until the discard date. The production implementation is rebuilt rather than merging the prototype. Production credentials are never given to prototypes. Not available in trial mode (`--local`).
 
 ### 3.11 Technology selection (proposing technology options for a new app)

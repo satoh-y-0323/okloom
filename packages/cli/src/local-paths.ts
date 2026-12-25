@@ -68,7 +68,7 @@ function pathSource(path: string): string | null {
   return `${FILE_URL}${head}${SEP}${parts.join(SEP)}`;
 }
 
-/** 全体を URL の符号化（encodeURIComponent）で書いたパスを照らす形。名前が 1 つだけなら null */
+/** 全体か、ドライブのコロンだけを URL の符号化で書いたパスを照らす形。名前が 1 つだけなら null */
 function encodedPathSource(path: string): string | null {
   const drive = /^([A-Za-z]):(?=[\\/])/.exec(path)?.[1]?.toLowerCase();
   const names = path
@@ -77,9 +77,15 @@ function encodedPathSource(path: string): string | null {
     .filter((name) => name !== "");
   if (names.length < 2) return null;
   const sep = "(?:%(?:5[Cc]|2[Ff]))+";
-  const head = drive === undefined ? "" : `[${drive}${drive.toUpperCase()}](?::|%3[Aa])`;
   const parts = names.map((name) => escapeRegExp(encodeURIComponent(name)));
-  return `${head}${sep}${parts.join(sep)}(?![A-Za-z0-9_-])`;
+  const end = "(?![A-Za-z0-9_-])";
+  if (drive === undefined) return `${sep}${parts.join(sep)}${end}`;
+  const either = `[${drive}${drive.toUpperCase()}]`;
+  const plain = names.map(
+    (name) =>
+      `(?:${[name, encodeURI(name), encodeURIComponent(name)].map(escapeRegExp).join("|")})`,
+  );
+  return `(?:${either}(?::|%3[Aa])${sep}${parts.join(sep)}|${either}%3[Aa]${SEP}${plain.join(SEP)})${end}`;
 }
 
 /** ディレクトリの入っているリポジトリの、作業ツリーと元の作業ツリー（worktree のとき） */

@@ -55,7 +55,18 @@ test("PoC の証拠のうち、読めて何も見つからないものと画像�
       "lfs.log",
       `version https://git-lfs.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize 12\n`,
     ),
+    // git-lfs は、別の行や見えない文字が前にあってもポインターとして読む
+    file(
+      "ext.log",
+      `ext-0-foo sha256:${"b".repeat(64)}\nversion https://git-lfs.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize 12\n`,
+    ),
+    file(
+      "nel.log",
+      `\u0085version https://git-lfs.github.com/spec/v1\noid sha256:${"a".repeat(64)}\nsize 12\n`,
+    ),
     file("url.har", har(`http://127.0.0.1/open?file=${encodeURIComponent(LOCAL)}`)),
+    // ドライブのコロンだけを符号化したもの
+    file("colon.log", `open ${LOCAL.replace(/^([A-Za-z]):/, "$1%3A").replaceAll("\\", "/")}\n`),
     // 同じパスは 1 つにまとめる
     file("both.log", TOKEN),
     file("both.log", `${LOCAL}\n${LOCAL}\n${TOKEN}\n`),
@@ -75,7 +86,10 @@ test("PoC の証拠のうち、読めて何も見つからないものと画像�
     ["huge.log", [UNREADABLE_EVIDENCE]],
     [`${TOKEN}.log`, ["秘密の値"]],
     ["lfs.log", [UNREADABLE_EVIDENCE]],
+    ["ext.log", [UNREADABLE_EVIDENCE]],
+    ["nel.log", [UNREADABLE_EVIDENCE]],
     ["url.har", ["手元の絶対パス"]],
+    ["colon.log", ["手元の絶対パス"]],
     ["both.log", ["秘密の値", "手元の絶対パス"]],
   ]);
   assert.ok(!JSON.stringify(withheld.map((w) => w.reasons)).includes(TOKEN));

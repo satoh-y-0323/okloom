@@ -79,7 +79,19 @@ export function* certainShapesIn(
   }
 }
 
-/** 値そのものが、トークンの形か：強い形か、数字と英字の混ざった 20 文字以上の、ふつうの語ではないもの */
-export const looksLikeToken = (value: string): boolean =>
-  !certainShapesIn(value).next().done ||
-  (/^(?=.*\d)(?=.*[A-Za-z])[\w.~+/=-]{20,}$/.test(value) && !looksOrdinary(value));
+/** 利用者や bot の名前（`my-company-bot-2`・`41898282+github-actions[bot]`）。区切りの間が、英字と短い番号か、数字だけ */
+const isName = (value: string): boolean =>
+  value
+    .replace(/\[bot\]$/, "")
+    .split(/[-_.+]+/)
+    .every((part) => /^(?:[A-Za-z]*\d{0,4}|\d+)$/.test(part));
+
+/**
+ * URL などの利用者の名前の場所にあるものが、トークンか。決まった形のトークンはいつも当てる。ほかは、名前に見えるものを除き、
+ * 大文字・小文字・数字の混ざった 12 文字以上か、英字と数字の混ざった 20 文字以上のもの
+ */
+export const isTokenAsUser = (user: string): boolean =>
+  !certainShapesIn(user).next().done ||
+  (!isName(user) &&
+    (/^(?=.*\d)(?=.*[a-z])(?=.*[A-Z]).{12,}$/.test(user) ||
+      /^(?=.*\d)(?=.*[A-Za-z])[\w.~+/=-]{20,}$/.test(user)));
