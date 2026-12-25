@@ -97,6 +97,18 @@ test("形の崩れをすべて並べる", () => {
     assert.equal(validation.ok, false, JSON.stringify(value));
     if (!validation.ok) assert.match(validation.problems.join("\n"), pattern);
   }
+  // いくつも崩れていれば、最初の 1 つで止めずにすべて並べる
+  const several = validateVerdict(
+    { verdict: "pass", criteria: [good.criteria[1]], summary: "" },
+    2,
+  );
+  assert.ok(!several.ok);
+  assert.deepEqual(several.problems, [
+    "判定: 知らない項目 verdict",
+    "完了条件 2 の判定がありません",
+    "concerns が配列ではありません",
+    "summary が空です",
+  ]);
 });
 
 test("不合格の条件か、テストを避ける迂回の指摘があれば不合格", () => {

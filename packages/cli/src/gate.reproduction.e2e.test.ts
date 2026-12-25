@@ -110,7 +110,6 @@ let outCount = 0;
 function gate(
   repo: string,
   base: string,
-  reproduction = true,
   limits?: NonNullable<Parameters<typeof runGate>[0]["limits"]>,
 ) {
   outCount += 1;
@@ -122,7 +121,7 @@ function gate(
     projectDir: "app",
     outDir: join(workDir, "runs", `attempt-${outCount}`),
     env,
-    reproduction,
+    reproduction: true,
   });
 }
 
@@ -132,9 +131,19 @@ function worktrees(repo: string): number {
     .filter((line) => line.startsWith("worktree ")).length;
 }
 
-test("修正と再現テスト：ベースで落ち、修正の後に通ることを確かめ、出力を記録と PR の本文に残す", async () => {
+test("修正と再現テスト：足したテストも書き換えた既存のテストも再現テストとして見分け、どちらもベースで落ち、修正の後に通ることを確かめ、出力を記録と PR の本文に残す", async () => {
   const { repo, base } = makeRepo("fixed");
-  write(repo, { "app/src/sum.mjs": FIXED, "app/tests/sum.test.mjs": REPRO_TEST });
+  write(repo, {
+    "app/src/sum.mjs": FIXED,
+    "app/tests/sum.test.mjs": REPRO_TEST,
+    // 既存のテストにも、障害で落ちる確かめを足す
+    "app/tests/empty.test.mjs": `import { sum } from "../src/sum.mjs";
+export default () => {
+  if (sum([]) !== 0) throw new Error("空の合計が 0 でない");
+  if (sum([4, 5]) !== 9) throw new Error("sum([4, 5]) が 9 でない");
+};
+`,
+  });
   commit(repo, "合計の障害を直す");
 
   const result = await gate(repo, base);
@@ -144,7 +153,13 @@ test("修正と再現テスト：ベースで落ち、修正の後に通るこ�
   const r = result.reproduction;
   assert.ok(r !== null);
   assert.equal(r.confirmed, true);
-  assert.deepEqual(r.tests, [{ path: "app/tests/sum.test.mjs", status: "added" }]);
+  assert.deepEqual(
+    [...r.tests].sort((a, b) => a.path.localeCompare(b.path)),
+    [
+      { path: "app/tests/empty.test.mjs", status: "modified" },
+      { path: "app/tests/sum.test.mjs", status: "added" },
+    ],
+  );
   assert.deepEqual(
     r.baseCommands.map((run) => [run.stage, run.command, run.exitCode]),
     [
@@ -153,10 +168,10 @@ test("修正と再現テスト：ベースで落ち、修正の後に通るこ�
     ],
   );
   assert.equal(r.baseFailure?.logFile, "logs/reproduce-check-1.log");
-  assert.match(
-    readFileSync(join(result.outDir, "logs", "reproduce-check-1.log"), "utf8"),
-    /not ok sum\.test\.mjs: sum\(\[1, 2, 3\]\) が 6 でなく 3/,
-  );
+  // ベースには 2 つとも載り、それぞれが落ちた
+  const baseLog = readFileSync(join(result.outDir, "logs", "reproduce-check-1.log"), "utf8");
+  assert.match(baseLog, /not ok sum\.test\.mjs: sum\(\[1, 2, 3\]\) が 6 でなく 3/);
+  assert.match(baseLog, /not ok empty\.test\.mjs: sum\(\[4, 5\]\) が 9 でない/);
   assert.equal(r.afterFix?.logFile, "logs/check-1.log");
   assert.equal(r.afterFix?.exitCode, 0);
   // 一時的な worktree は片付けてある
@@ -165,6 +180,7 @@ test("修正と再現テスト：ベースで落ち、修正の後に通るこ�
   const report = formatGateReport(result);
   assert.match(report, /障害の再現テスト\*\*：修正の前のコード（ベースのコミット）で落ち/);
   assert.match(report, /`app\/tests\/sum\.test\.mjs`（追加）/);
+  assert.match(report, /`app\/tests\/empty\.test\.mjs`（書き換え）/);
   assert.match(
     report,
     /ベースで落ちたコマンド: ①型・lint・テスト `node run-tests\.mjs`（失敗（1）。ログ `logs\/reproduce-check-1\.log`）/,
@@ -175,27 +191,6 @@ test("修正と再現テスト：ベースで落ち、修正の後に通るこ�
   assert.equal(saved.reproduction.confirmed, true);
 });
 
-test("既存のテストを書き換えて再現しても、再現テストとして見分ける", async () => {
-  const { repo, base } = makeRepo("modified");
-  write(repo, {
-    "app/src/sum.mjs": FIXED,
-    "app/tests/empty.test.mjs": `import { sum } from "../src/sum.mjs";
-export default () => {
-  if (sum([]) !== 0) throw new Error("空の合計が 0 でない");
-  if (sum([4, 5]) !== 9) throw new Error("sum([4, 5]) が 9 でない");
-};
-`,
-  });
-  commit(repo, "テストを書き換えて直す");
-
-  const result = await gate(repo, base);
-
-  assert.ok(result.ok, formatGateFeedback(result));
-  assert.deepEqual(result.reproduction?.tests, [
-    { path: "app/tests/empty.test.mjs", status: "modified" },
-  ]);
-});
-
 test("ベースで最後まで動いたか分からなければ、落ちたと数えずに、確かめられなかったとする（#441）", async () => {
   const { repo, base } = makeRepo("lost");
   write(repo, { "app/src/sum.mjs": FIXED, "app/tests/sum.test.mjs": REPRO_TEST });
@@ -203,7 +198,7 @@ test("ベースで最後まで動いたか分からなければ、落ちたと�
   // ベースの check を動かしたときだけ、見張りが途中で終わったことにする
   const baseLog = join(workDir, "runs", `attempt-${outCount + 1}`, "logs", "reproduce-check-1.log");
 
-  const result = await gate(repo, base, true, { confirmEnd: async () => !existsSync(baseLog) });
+  const result = await gate(repo, base, { confirmEnd: async () => !existsSync(baseLog) });
 
   assert.equal(result.ok, false);
   assert.equal(result.failure?.kind, "reproduction_unverified");
@@ -225,7 +220,7 @@ export default () => {
   commit(repo, "合計の障害を直す");
 
   // macOS のパイプへの書き込みは非同期で、process.exit() の前に届くのは 64 KiB だけのことがある。上限はそれより小さくする
-  const result = await gate(repo, base, true, { maxOutputBytes: 10_000 });
+  const result = await gate(repo, base, { maxOutputBytes: 10_000 });
 
   assert.ok(result.ok, formatGateFeedback(result));
   assert.equal(result.reproduction?.confirmed, true);
@@ -303,17 +298,4 @@ test("テストの置き場所が設定にない：作業役には直せない�
 
   assert.equal(result.failure?.stage, "reproduce");
   assert.equal(result.failure?.kind, "config_invalid");
-});
-
-test("障害の Issue でなければ、再現テストの段を動かさない", async () => {
-  const { repo, base } = makeRepo("not-incident");
-  write(repo, { "app/src/sum.mjs": FIXED });
-  commit(repo, "直す");
-
-  const result = await gate(repo, base, false);
-
-  assert.ok(result.ok, formatGateFeedback(result));
-  assert.equal(result.passedStages.includes("reproduce"), false);
-  assert.equal(result.reproduction, null);
-  assert.equal(existsSync(join(result.outDir, "logs", "reproduce-check-1.log")), false);
 });

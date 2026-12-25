@@ -3,13 +3,13 @@
  * 項目）を外した版を、外したハーネスのコミットから取り出して採点し、外しても点数が下がらなければ削る PR を作ることを
  * 確かめる（docs/decisions.md「#350」）。claude は偽の claude、gh は偽の gh。
  *
- * リポジトリは、いまの `packages/cli`（ビルドしない `src/`）と `plugin/` を写したものにアプリと評価セットを足した
- * 一時的なもの。採点は取り出したハーネスの CLI が動かし、claude には版ごとのプラグインを `--plugin-dir` で渡す。
+ * リポジトリは、いまの `packages/cli`（ビルドしない `src/`）と `plugin/` のうち動かすのに要るものを写し
+ * （`testing/harness-copy.ts`）、アプリと評価セットを足した一時的なもの。採点は取り出したハーネスの CLI が動かし、claude には版ごとのプラグインを `--plugin-dir` で渡す。
  * 採点 6 回とも作業役だけで終わる形にして、時間を 180 秒の上限から離す（decisions.md「M7 #274」）。
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -19,9 +19,8 @@ import type { PruneResult } from "./prune.ts";
 import { fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
 import type { FakeGhState } from "./testing/fake-gh.ts";
+import { copyHarness } from "./testing/harness-copy.ts";
 
-const packageDir = fileURLToPath(new URL("..", import.meta.url));
-const repoRootOfThis = join(packageDir, "..", "..");
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./testing/fake-gh.ts", import.meta.url));
 const workDir = mkdtempSync(join(tmpdir(), "okloom-prune-harness-e2e-"));
@@ -58,6 +57,8 @@ const config = {
   protectedPaths: ["check.mjs", "e2e.mjs"],
   issueLabels: ["okloom"],
   maxFailures: 1,
+  // 採点の結果の比べ方と PR に関係のない段は動かさない（testing/prune-e2e-fixture.ts と同じ）
+  modes: { check: "off", e2e: "off", testQuality: "off", evaluator: "off" },
 };
 
 test("okloom prune：Okloom 自身のリポジトリでは、作業役の定義の項目を外したハーネスで採点し、削る PR を作る", () => {
@@ -67,10 +68,7 @@ test("okloom prune：Okloom 自身のリポジトリでは、作業役の定義�
   mkdirSync(seed, { recursive: true });
   git(["init", "--quiet", "--initial-branch=main"], seed);
   identity(seed);
-  for (const path of ["packages/cli/src", "packages/cli/packs", "plugin"]) {
-    cpSync(join(repoRootOfThis, path), join(seed, path), { recursive: true });
-  }
-  cpSync(join(packageDir, "package.json"), join(seed, "packages", "cli", "package.json"));
+  copyHarness(seed);
   write(seed, {
     ".gitattributes": "* text=auto eol=lf\n",
     "app/.okloom/config.json": `${JSON.stringify(config, null, 2)}\n`,

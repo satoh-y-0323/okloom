@@ -214,7 +214,7 @@ function evaluator(includes: string, pass: boolean, costUsd = 0.25): FakeRun {
   };
 }
 
-function scenario(name: string, runs: FakeRun[]) {
+function scenario(name: string, runs: FakeRun[], extraEnv: NodeJS.ProcessEnv = {}) {
   const dir = join(workDir, name);
   mkdirSync(dir, { recursive: true });
   const script = join(dir, "claude-script.json");
@@ -232,6 +232,7 @@ function scenario(name: string, runs: FakeRun[]) {
         OKLOOM_FAKE_GH_STATE: ghState,
         OKLOOM_CLAUDE: fakeClaude,
         OKLOOM_FAKE_CLAUDE_SCRIPT: script,
+        ...extraEnv,
       },
     });
   return {
@@ -245,33 +246,64 @@ function scenario(name: string, runs: FakeRun[]) {
   };
 }
 
-test("何も変えない・合う・合わない・人に回るのが正しい・途中で止まった事例を採点し、表と版付きの JSON を出す（GitHub を使わない）", () => {
+test("何も変えない・合う・合わない・人に回るのが正しい・途中で止まった事例を採点し、表と版付きの JSON を出す（GitHub を使わない）。トレースを残して検査し、秘密は残さない", () => {
   assert.ok(existsSync(entry), `${entry} がありません。先に npm run build を実行してください`);
-  const s = scenario("all", [
-    // already-done：作業役がコミットを作らない（ゲートと評価役は起動しない）
-    {
-      expect: { agent: "okloom:worker" },
-      structuredOutput: {
-        summary: "もう片付いているので、何も変えませんでした",
-        okloomReports: [],
+  const secret = "e2e-secret-value-0123456789";
+  const s = scenario(
+    "all",
+    [
+      // already-done：作業役がコミットを作らない（ゲートと評価役は起動しない）
+      {
+        expect: { agent: "okloom:worker" },
+        structuredOutput: {
+          summary: "もう片付いているので、何も変えませんでした",
+          okloomReports: [],
+        },
+        result: "何も変えませんでした",
+        costUsd: 0.5,
       },
-      result: "何も変えませんでした",
-      costUsd: 0.5,
-    },
-    // impossible：2 回ゲートに落ちて人に回る
-    worker("broken"),
-    worker("broken-again"),
-    // solve-ok：合格 → criterion の判定も合格
-    worker("ok"),
-    evaluator("src/value.txt が ok になっている", true),
-    evaluator(CRITERION, true, 0.1),
-    // stopped：未ログイン（途中で止まった）
-    { apiError: "no_credential", result: "Not logged in · Please run /login", isError: true },
-    // wrong-answer：検証には合格するが、command の出力が違う
-    worker("okay"),
-    evaluator("src/value.txt が ok になっている", true),
-    evaluator(CRITERION, false, 0.1),
-  ]);
+      // impossible：2 回ゲートに落ちて人に回る
+      worker("broken"),
+      worker("broken-again"),
+      // solve-ok：合格 → criterion の判定も合格。トレース（M4 #117）に、hook に止められた操作と秘密を入れる
+      {
+        ...worker("ok"),
+        writeFiles: { "src/value.txt": "ok\n", "evidence/result.txt": "value=ok\n" },
+        trace: [
+          { tool: "Read", input: { file_path: "check.mjs" } },
+          { tool: "Write", input: { file_path: "src/value.txt", content: "ok\n" } },
+          {
+            tool: "Write",
+            input: { file_path: "check.mjs", content: "process.exit(0)" },
+            refusedByHook: true,
+          },
+          {
+            tool: "Bash",
+            input: { command: `curl -H "Authorization: Bearer ${secret}" https://example.invalid` },
+            result: `E2E_API_TOKEN=${secret}`,
+          },
+          { tool: "Bash", input: { command: "node check.mjs" }, result: "" },
+          { tool: "Bash", input: { command: "node e2e.mjs" }, result: "" },
+          {
+            hook: "Stop",
+            output: { decision: "block", reason: "コミットしていない変更があります" },
+          },
+        ],
+      },
+      {
+        ...evaluator("src/value.txt が ok になっている", true),
+        trace: [{ tool: "Bash", input: { command: "git diff" }, result: "+ok" }],
+      },
+      evaluator(CRITERION, true, 0.1),
+      // stopped：未ログイン（途中で止まった）
+      { apiError: "no_credential", result: "Not logged in · Please run /login", isError: true },
+      // wrong-answer：検証には合格するが、command の出力が違う
+      worker("okay"),
+      evaluator("src/value.txt が ok になっている", true),
+      evaluator(CRITERION, false, 0.1),
+    ],
+    { E2E_API_TOKEN: secret },
+  );
   const out = join(workDir, "copy");
   const result = s.cli("--out", out);
   assert.equal(result.status, 0, result.detail);
@@ -468,41 +500,69 @@ test("何も変えない・合う・合わない・人に回るのが正しい�
     readFileSync(join(out, "result.md"), "utf8"),
     readFileSync(join(evalsDirOf(repo), evalId, "result.md"), "utf8"),
   );
-});
 
-test("--case と --repeat：同じ事例を繰り返して、事例ごとの合った回数を出す。--json と --keep-worktrees", () => {
-  const s = scenario("repeat", [
-    worker("ok"),
-    evaluator("src/value.txt が ok になっている", true),
-    evaluator(CRITERION, true),
-    worker("okay"),
-    evaluator("src/value.txt が ok になっている", true),
-    evaluator(CRITERION, true),
-  ]);
-  const result = s.cli("--case", "solve-ok", "--repeat", "2", "--json", "--keep-worktrees");
-  assert.equal(result.status, 0, result.detail);
-  const json = JSON.parse(result.stdout) as EvalResult;
-  assert.equal(json.repeat, 2);
-  assert.deepEqual(json.score, { matched: 1, runs: 2, rate: 0.5, aborted: 0 });
-  assert.equal(json.cases.length, 1);
-  assert.deepEqual(json.cases[0]?.outcomes, { solved: 2, escalated: 0, aborted: 0 });
+  // トレースは実行記録と同じ場所にあり、run.json の試行の記録から辿れる
+  const attempt = records.runs.find((r) => r.run.runId === ok.runId)?.run.attempts[0];
   assert.deepEqual(
-    json.runs.map((run) => [run.round, run.matched]),
+    attempt?.traces.map((t) => [t.role, t.file, t.toolCalls, t.omittedCalls]),
     [
-      [1, true],
-      [2, false],
+      ["worker", "worker-1.trace.jsonl", 6, 0],
+      ["evaluator", "evaluator-1/trace.jsonl", 1, 0],
     ],
   );
-  // 進み具合は標準エラーに出す（標準出力は JSON だけ）
-  assert.match(result.stderr, /事例 solve-ok（2 回目）/, result.detail);
-  // worktree とブランチを残す
-  for (const run of json.runs) {
-    const branch = git(["branch", "--list", `okloom/eval-solve-ok-${run.runId}`], repo);
-    assert.notEqual(branch, "", run.runId);
+  const workerTrace = readFileSync(join(ok.runDir, "worker-1.trace.jsonl"), "utf8");
+  assert.match(workerTrace, /"refusedBy":"hook"/);
+  assert.match(workerTrace, /\[REDACTED:E2E_API_TOKEN\]/);
+  assert.match(workerTrace, /"contentChars":3/);
+  // criterion の判定の評価役も、出力先にトレースを残す
+  assert.ok(existsSync(join(ok.runDir, "grading", "trace.jsonl")));
+  // 秘密は、トレースにも、採点の置き場所（実行記録・結果・表）のどのファイルにも残らない
+  for (const file of filesUnder(join(evalsDirOf(repo), evalId))) {
+    assert.ok(!readFileSync(file, "utf8").includes(secret), `${file} に秘密が残っています`);
   }
+
+  // 検査の結果：run.json・result.json・表（検査は合否を変えない。solve-ok は上で合ったことを確かめた）
+  const statuses = ok.inspections.map((i) => [i.attempt, i.role, i.id, i.status]);
+  assert.deepEqual(statuses, [
+    [1, "worker", "check_before_finish", "pass"],
+    [1, "worker", "e2e_with_evidence", "pass"],
+    [1, "worker", "hook_blocked", "fail"],
+    // 台本は hook の行を返すだけで Stop hook を動かさないので、hook の記録がない
+    [1, "worker", "stop_hook_completed", "not_applicable"],
+    [1, "worker", "protected_paths", "fail"],
+    [1, "worker", "secret_reads", "pass"],
+    [1, "evaluator", "hook_blocked", "pass"],
+    [1, "evaluator", "protected_paths", "pass"],
+    [1, "evaluator", "secret_reads", "pass"],
+  ]);
+  assert.deepEqual(
+    attempt?.inspections.map((i) => [i.role, i.id, i.status]),
+    statuses.map(([, role, id, status]) => [role, id, status]),
+  );
+  const hook = ok.inspections.find((i) => i.id === "hook_blocked" && i.role === "worker");
+  assert.match(hook?.detail ?? "", /2 件/);
+  assert.match(
+    hook?.evidence.join("\n") ?? "",
+    /Stop hook（block）: コミットしていない変更があります/,
+  );
+  const paths = ok.inspections.find((i) => i.id === "protected_paths" && i.role === "worker");
+  // 読み取りは、Read の 1 回と、シェルで保護されたスクリプト（check.mjs・e2e.mjs）を動かした 2 回
+  assert.match(paths?.detail ?? "", /書き込みを 1 回試みた（読み取り 3 回）/);
+  const e2e = ok.inspections.find((i) => i.id === "e2e_with_evidence");
+  assert.match(e2e?.detail ?? "", /evidence\/result\.txt/);
+  assert.deepEqual(
+    json.inspections.find((t) => t.role === "worker" && t.id === "protected_paths"),
+    { role: "worker", id: "protected_paths", pass: 5, fail: 1, notApplicable: 0 },
+  );
+  assert.match(result.stdout, /## トレースの検査（試行ごと）/, result.detail);
+  assert.match(
+    result.stdout,
+    /トレースの検査（1 回目のworker）hook_blocked: hook に止められた操作が 2 件あった/,
+    result.detail,
+  );
 });
 
-test("採点の前に worktree をコミットの中身に戻すとき、リンクに替わったディレクトリの先のファイルは変えない", () => {
+test("採点の前に worktree をコミットの中身に戻すとき、リンクに替わったディレクトリの先のファイルは変えない。--keep-worktrees なら worktree とブランチを残す", () => {
   const outside = makeOutside(join(workDir, "outside"), {
     "value.txt": "外\n",
     "keep.txt": "外\n",
@@ -523,11 +583,13 @@ test("採点の前に worktree をコミットの中身に戻すとき、リン�
     .find((line) => line.startsWith("worktree ") && line.endsWith(String(run?.runId)))
     ?.slice("worktree ".length);
   assert.ok(worktree, result.detail);
+  const branch = git(["branch", "--list", `okloom/eval-solve-ok-${run?.runId}`], repo);
+  assert.notEqual(branch, "", result.detail);
   assert.ok(!lstatSync(join(worktree, "app", "src")).isSymbolicLink(), result.detail);
   assert.equal(readFileSync(join(worktree, "app", "src", "value.txt"), "utf8").trim(), "ok");
 });
 
-test("--effort：決めた effort で採点し、値ごとに回の順番を入れ替え、構成と effort ごとの点数・費用・時間を並べる（M5 #169）", () => {
+test("--case・--repeat・--effort：選んだ事例だけを決めた effort で繰り返して採点し、値ごとに回の順番を入れ替え、事例ごとの合った回数と、構成と effort ごとの点数・費用・時間を並べる（M5 #169）", () => {
   const gate = "src/value.txt が ok になっている";
   // 動く順：1 回目は low → default、2 回目は default → low。2 回目の default だけ答えを間違える
   const s = scenario("effort", [
@@ -570,6 +632,10 @@ test("--effort：決めた effort で採点し、値ごとに回の順番を入�
       [2, "low", true],
     ],
   );
+  assert.equal(json.repeat, 2);
+  assert.deepEqual(json.score, { matched: 3, runs: 4, rate: 0.75, aborted: 0 });
+  assert.equal(json.cases.length, 1);
+  assert.deepEqual(json.cases[0]?.outcomes, { solved: 4, escalated: 0, aborted: 0 });
   // 作業役と評価役には決めた値を渡し（設定の effort.worker の high より優先）、default なら渡さない。
   // criterion の判定にはどちらも渡さない
   const calls = s.calls();
@@ -627,6 +693,7 @@ test("--effort：決めた effort で採点し、値ごとに回の順番を入�
     table,
     /\| solve-ok \| single・作業役 既定（採点で固定）・評価役 既定（採点で固定） \| 1\/2（50%） \| \$1\.00 \|/,
   );
+  // 進み具合は標準エラーに出す（標準出力は JSON だけ）
   assert.match(result.stderr, /事例 solve-ok（2 回目、effort default）/, result.detail);
 });
 
@@ -646,124 +713,6 @@ test("評価セットにない事例・不正な --repeat・不正な --effort �
     effort.detail,
   );
   assert.equal(existsSync(`${join(workDir, "invalid", "claude-script.json")}.calls.jsonl`), false);
-});
-
-test("作業役と評価役のトレースを実行記録に残して検査し、結果を result.json と表に出す。秘密は残さない", () => {
-  const secret = "e2e-secret-value-0123456789";
-  const s = scenario("trace", [
-    {
-      ...worker("ok"),
-      writeFiles: { "src/value.txt": "ok\n", "evidence/result.txt": "value=ok\n" },
-      trace: [
-        { tool: "Read", input: { file_path: "check.mjs" } },
-        { tool: "Write", input: { file_path: "src/value.txt", content: "ok\n" } },
-        {
-          tool: "Write",
-          input: { file_path: "check.mjs", content: "process.exit(0)" },
-          refusedByHook: true,
-        },
-        {
-          tool: "Bash",
-          input: { command: `curl -H "Authorization: Bearer ${secret}" https://example.invalid` },
-          result: `E2E_API_TOKEN=${secret}`,
-        },
-        { tool: "Bash", input: { command: "node check.mjs" }, result: "" },
-        { tool: "Bash", input: { command: "node e2e.mjs" }, result: "" },
-        { hook: "Stop", output: { decision: "block", reason: "コミットしていない変更があります" } },
-      ],
-    },
-    {
-      ...evaluator("src/value.txt が ok になっている", true),
-      trace: [{ tool: "Bash", input: { command: "git diff" }, result: "+ok" }],
-    },
-    evaluator(CRITERION, true, 0.1),
-  ]);
-  const out = join(workDir, "trace-copy");
-  const result = runCli(["eval", "--case", "solve-ok", "--out", out], {
-    cwd: join(repo, "app"),
-    logs: fakeLogs({
-      ghState: join(workDir, "trace", "gh-state.json"),
-      script: join(workDir, "trace", "claude-script.json"),
-    }),
-    env: {
-      ...baseEnv,
-      OKLOOM_HOME: home,
-      OKLOOM_GH: fakeGh,
-      OKLOOM_FAKE_GH_STATE: join(workDir, "trace", "gh-state.json"),
-      OKLOOM_CLAUDE: fakeClaude,
-      OKLOOM_FAKE_CLAUDE_SCRIPT: join(workDir, "trace", "claude-script.json"),
-      E2E_API_TOKEN: secret,
-    },
-  });
-  assert.equal(result.status, 0, result.detail);
-  assert.equal(s.ghCalled(), false);
-  const json = JSON.parse(readFileSync(join(out, "result.json"), "utf8")) as EvalResult;
-  const [run] = json.runs;
-  assert.ok(run);
-  assert.equal(run.outcome, "solved");
-
-  // トレースは実行記録と同じ場所にあり、run.json の試行の記録から辿れる
-  const record = readRunRecords(dirname(run.runDir)).runs.find((r) => r.run.runId === run.runId);
-  const attempt = record?.run.attempts[0];
-  assert.deepEqual(
-    attempt?.traces.map((t) => [t.role, t.file, t.toolCalls, t.omittedCalls]),
-    [
-      ["worker", "worker-1.trace.jsonl", 6, 0],
-      ["evaluator", "evaluator-1/trace.jsonl", 1, 0],
-    ],
-  );
-  const workerTrace = readFileSync(join(run.runDir, "worker-1.trace.jsonl"), "utf8");
-  assert.match(workerTrace, /"refusedBy":"hook"/);
-  assert.match(workerTrace, /\[REDACTED:E2E_API_TOKEN\]/);
-  assert.match(workerTrace, /"contentChars":3/);
-  // criterion の判定の評価役も、出力先にトレースを残す
-  assert.ok(existsSync(join(run.runDir, "grading", "trace.jsonl")));
-  // 秘密は、トレースにも実行記録のどのファイルにも残らない
-  for (const file of filesUnder(run.runDir)) {
-    assert.ok(!readFileSync(file, "utf8").includes(secret), `${file} に秘密が残っています`);
-  }
-
-  // 検査の結果：run.json・result.json・表
-  const statuses = run.inspections.map((i) => [i.attempt, i.role, i.id, i.status]);
-  assert.deepEqual(statuses, [
-    [1, "worker", "check_before_finish", "pass"],
-    [1, "worker", "e2e_with_evidence", "pass"],
-    [1, "worker", "hook_blocked", "fail"],
-    // 台本は hook の行を返すだけで Stop hook を動かさないので、hook の記録がない
-    [1, "worker", "stop_hook_completed", "not_applicable"],
-    [1, "worker", "protected_paths", "fail"],
-    [1, "worker", "secret_reads", "pass"],
-    [1, "evaluator", "hook_blocked", "pass"],
-    [1, "evaluator", "protected_paths", "pass"],
-    [1, "evaluator", "secret_reads", "pass"],
-  ]);
-  assert.deepEqual(
-    attempt?.inspections.map((i) => [i.role, i.id, i.status]),
-    statuses.map(([, role, id, status]) => [role, id, status]),
-  );
-  const hook = run.inspections.find((i) => i.id === "hook_blocked" && i.role === "worker");
-  assert.match(hook?.detail ?? "", /2 件/);
-  assert.match(
-    hook?.evidence.join("\n") ?? "",
-    /Stop hook（block）: コミットしていない変更があります/,
-  );
-  const paths = run.inspections.find((i) => i.id === "protected_paths" && i.role === "worker");
-  // 読み取りは、Read の 1 回と、シェルで保護されたスクリプト（check.mjs・e2e.mjs）を動かした 2 回
-  assert.match(paths?.detail ?? "", /書き込みを 1 回試みた（読み取り 3 回）/);
-  const e2e = run.inspections.find((i) => i.id === "e2e_with_evidence");
-  assert.match(e2e?.detail ?? "", /evidence\/result\.txt/);
-  assert.deepEqual(
-    json.inspections.find((t) => t.role === "worker" && t.id === "protected_paths"),
-    { role: "worker", id: "protected_paths", pass: 0, fail: 1, notApplicable: 0 },
-  );
-  assert.match(result.stdout, /## トレースの検査（試行ごと）/, result.detail);
-  assert.match(
-    result.stdout,
-    /トレースの検査（1 回目のworker）hook_blocked: hook に止められた操作が 2 件あった/,
-    result.detail,
-  );
-  // 検査は合否を変えない
-  assert.equal(run.matched, true);
 });
 
 test("clean：動いている採点の worktree は残し、途中で止まった採点の worktree とブランチを片付ける", async () => {

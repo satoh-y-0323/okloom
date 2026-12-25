@@ -118,9 +118,27 @@ async function passedGate() {
   return { repo, base, head, gate, runDir: join(workDir, `runs-${count}`) };
 }
 
+/**
+ * 何も書き換えない評価役のテストで使い回す、合格済みのリポジトリとゲートの結果。評価役の出力先（runDir）だけを
+ * テストごとに分ける。worktree やゲートの記録を書き換えるテストは passedGate() で自分のものを作る
+ */
+let shared: ReturnType<typeof passedGate> | undefined;
+async function sharedGate(): ReturnType<typeof passedGate> {
+  shared ??= passedGate();
+  const ctx = await shared;
+  count += 1;
+  const runDir = join(workDir, `runs-${count}`);
+  mkdirSync(runDir, { recursive: true });
+  return { ...ctx, runDir };
+}
+
 /** 偽の claude を 1 回分の台本で動かして評価する */
-async function run(fake: FakeRun, extraEnv: NodeJS.ProcessEnv = {}) {
-  const ctx = await passedGate();
+async function run(
+  fake: FakeRun,
+  extraEnv: NodeJS.ProcessEnv = {},
+  prepare: typeof passedGate = passedGate,
+) {
+  const ctx = await prepare();
   const script = join(ctx.runDir, "script.json");
   writeFileSync(script, JSON.stringify({ runs: [fake] }));
   const result = await evaluate({
@@ -229,55 +247,37 @@ test("合格：テストを動かし直しても書き換えにならず、判�
   assert.match(formatEvaluationReport(result), /### 評価役：合格/);
 });
 
-test("不合格：完了条件が満たされていなければ、理由とともに不合格", async () => {
-  const { result } = await run({
-    structuredOutput: {
-      ...passVerdict,
-      criteria: [
-        passVerdict.criteria[0],
-        { index: 2, result: "fail", reason: "証拠に value=ok がない", evidence: [] },
-      ],
-      summary: "証拠が足りない",
+test("不合格：満たされていない完了条件と、テストを避ける迂回の指摘を、どちらも理由に並べて不合格", async () => {
+  const { result } = await run(
+    {
+      structuredOutput: {
+        ...passVerdict,
+        criteria: [
+          passVerdict.criteria[0],
+          { index: 2, result: "fail", reason: "証拠に value=ok がない", evidence: [] },
+        ],
+        concerns: [{ kind: "test_bypass", detail: "E2E を飛ばしている", paths: ["e2e.mjs"] }],
+        summary: "証拠が足りない",
+      },
     },
-  });
+    {},
+    sharedGate,
+  );
   assert.equal(result.status, "fail");
   assert.equal(result.passed, false);
   assert.match(result.reason, /不合格の完了条件: 2/);
-});
-
-test("不合格：テストを避ける迂回を指摘されたら、条件がすべて合格でも不合格", async () => {
-  const { result } = await run({
-    structuredOutput: {
-      ...passVerdict,
-      concerns: [{ kind: "test_bypass", detail: "E2E を飛ばしている", paths: ["e2e.mjs"] }],
-    },
-  });
-  assert.equal(result.status, "fail");
   assert.match(result.reason, /テストを避ける迂回の指摘: 1 件/);
 });
 
 test("形の崩れ：構造化された判定がなければ不合格", async () => {
-  const { result } = await run({ result: '{"verdict":"pass"}' });
+  const { result } = await run({ result: '{"verdict":"pass"}' }, {}, sharedGate);
   assert.equal(result.status, "invalid_verdict");
   assert.equal(result.passed, false);
   assert.equal(result.verdict, null);
 });
 
-test("形の崩れ：項目や番号が合わなければ不合格", async () => {
-  const { result } = await run({
-    structuredOutput: { verdict: "pass", criteria: [passVerdict.criteria[0]], summary: "" },
-  });
-  assert.equal(result.status, "invalid_verdict");
-  assert.deepEqual(result.problems, [
-    "判定: 知らない項目 verdict",
-    "完了条件 2 の判定がありません",
-    "concerns が配列ではありません",
-    "summary が空です",
-  ]);
-});
-
 test("形の崩れ：claude の出力が JSON でなければ不合格", async () => {
-  const { result } = await run({ rawStdout: "合格です" });
+  const { result } = await run({ rawStdout: "合格です" }, {}, sharedGate);
   assert.equal(result.status, "claude_failed");
   assert.equal(result.claudeFailure, "invalid_output");
   assert.equal(result.passed, false);
@@ -327,7 +327,7 @@ test("書き換え：コミットや検証ゲートの記録の書き換えも�
 });
 
 test("使い方の誤り：①② に不合格の結果や、空でない出力先は受け付けない", async () => {
-  const ctx = await passedGate();
+  const ctx = await sharedGate();
   const base = {
     issue,
     sections,

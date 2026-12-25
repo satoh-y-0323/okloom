@@ -6,18 +6,11 @@
  * 比較 1 回は採点の数だけ CLI を起動し、採点ごとに git とジョブの見張り役（Windows の PowerShell）を何十回も起動する。
  * Windows でほかのテストと並べると起動 1 回ずつが数倍遅くなるので、E2E は回ごとの順番の入れ替えを確かめられる
  * 最小の形（事例 fix だけを 2 回）で動かし、途中で止めて続ける比較は別のファイルにする（decisions.md「M7 #274」）。
+ * ハーネスは、動かすのに要るものだけを写す（harness-copy.ts）。
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after } from "node:test";
@@ -26,9 +19,9 @@ import type { CompareResult } from "../compare.ts";
 import { harnessesDirOf } from "../harness.ts";
 import { type CliRun, fakeLogs, runCli, type StartedCli, startCli } from "./cli-run.ts";
 import type { FakeCall, FakeRun } from "./fake-claude.ts";
+import { copyHarness } from "./harness-copy.ts";
 
 export const packageDir = fileURLToPath(new URL("../..", import.meta.url));
-const repoRootOfThis = join(packageDir, "..", "..");
 const fakeClaude = fileURLToPath(new URL("./fake-claude.ts", import.meta.url));
 const fakeGh = fileURLToPath(new URL("./fake-gh.ts", import.meta.url));
 export const workDir = mkdtempSync(join(tmpdir(), "okloom-compare-e2e-"));
@@ -65,10 +58,7 @@ write(harnessRepo, { "README.md": "観察モードに対応する前\n" });
 git(["add", "-A"], harnessRepo);
 git(["commit", "--quiet", "-m", "対応する前"], harnessRepo);
 export const unsupported = git(["rev-parse", "HEAD"], harnessRepo);
-for (const path of ["packages/cli/src", "packages/cli/packs", "plugin"]) {
-  cpSync(join(repoRootOfThis, path), join(harnessRepo, path), { recursive: true });
-}
-cpSync(join(packageDir, "package.json"), join(harnessRepo, "packages", "cli", "package.json"));
+copyHarness(harnessRepo);
 write(harnessRepo, { ".gitattributes": "* text=auto eol=lf\n" });
 git(["add", "-A"], harnessRepo);
 git(["commit", "--quiet", "-m", "旧"], harnessRepo);
@@ -88,6 +78,8 @@ const config = {
   protectedPaths: ["check.mjs", "e2e.mjs"],
   issueLabels: ["okloom"],
   maxFailures: 2,
+  // 新旧の比べ方に関係のない品質の段は動かさず、採点 1 回の仕事を減らす
+  modes: { testQuality: "off" },
 };
 const body =
   "### ゴール\n\n値を ok にする\n\n### 理由\n\n使う人がいるため\n\n### 完了条件\n\n- src/value.txt が ok になっている\n";

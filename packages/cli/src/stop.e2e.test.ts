@@ -160,7 +160,7 @@ const evaluator: FakeRun = {
   costUsd: 0.25,
 };
 
-test("手元の合図：止めている間は Issue を取り込まず（終了コード 3）、resume --local で再開すると取り込む", () => {
+test("手元の合図：止めている間は Issue を取り込まず（終了コード 3）、resume --local で合図が消えて動ける状態に戻る", () => {
   assert.ok(existsSync(entry), `${entry} がありません。先に npm run build を実行してください`);
   const f = fixture("local");
   f.gh({ issues: [issue(1)] });
@@ -192,10 +192,8 @@ test("手元の合図：止めている間は Issue を取り込まず（終了�
   assert.equal(existsSync(file), false);
   const status2 = f.okloom(["stop", "--status"]);
   assert.equal(status2.status, 0, status2.detail);
-
-  const run = f.okloom(["run"], [worker(), evaluator]);
-  assert.equal(run.status, 0, run.detail);
-  assert.match(run.stdout, /PR をマージしました/, run.detail);
+  // okloom run が読むのと同じ合図を読む。再開した後に取り込み直すところは「途中で止まる」のテストで通す
+  assert.match(status2.stdout, /緊急停止の合図はありません（Okloom は動けます）/, status2.detail);
 });
 
 test("ラベルの一覧を読めなくても okloom stop は止める。知らせは標準エラーにだけ出す（#399）", () => {
