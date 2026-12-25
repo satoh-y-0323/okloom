@@ -186,7 +186,7 @@ type GuardedConfig = {
   rawHooks: ReadonlyMap<string, readonly string[]>;
   /**
    * この実行で、作業役（か、作業役のコミットのコード）が動き始めたか。動く前の違いは控え直し、動いた後の違いは認めない。
-   * 実行の間は戻さない（後から始まるほかの Issue にも効く）
+   * 実行の間は戻さない（後から始まるほかの Issue にも効く）。採点は事例ごとに控えを捨てる（releaseClone）
    */
   strict: boolean;
   /** ベースのコミットの setup が、この実行で書いた hook と hook の置き場所（HOOK_SETTINGS）。名前から、値の並び（JSON）の集まり */
@@ -801,6 +801,21 @@ export function endWatch(worktree: string): void {
   if ([...watched.values()].some(({ commonDir }) => commonDir === found.commonDir)) return;
   const changed = changedSettings(entry);
   if (changed.length > 0) recordChanges(entry, changed);
+}
+
+/**
+ * 採点の 1 つの事例の終わりに、作業役のコミットのコードを動かし終え、worktree を片付けた後に呼ぶ。設定が控えたときのままなら
+ * clone の控えを捨て、次の事例を、新しい実行と同じに控え直して始める。変わっていれば記録に残し、控えを残して次の事例を止める。
+ * cwd は clone の中。ほかの worktree で作業役を見ている間は捨てない。`okloom run` では使わない
+ */
+export function releaseClone(cwd: string): void {
+  const entry = configOf(cwd);
+  if (entry === null || realOrNull(entry.commonDir) === null) return;
+  const key = keyOf(entry.commonDir);
+  if ([...watched.values()].some(({ commonDir }) => keyOf(commonDir) === key)) return;
+  const changed = entry.strict ? changedSettings(entry) : [];
+  if (changed.length > 0) recordChanges(entry, changed);
+  else guardedConfigs.delete(key);
 }
 
 /** setup の順番。clone（git の共通ディレクトリ）ごとに、最後に並んだものの終わり */

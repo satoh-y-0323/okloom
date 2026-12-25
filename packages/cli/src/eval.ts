@@ -145,6 +145,7 @@ import {
   checkedCwd,
   endWatch,
   guardWorktree,
+  releaseClone,
   runGit,
   watchWorker,
   withSetupTurn,
@@ -1903,6 +1904,8 @@ async function runCase(
       );
     }
   }
+  // 事例ごとにベースのコミットが違い、setup の書く設定も違うことがある。ここより後に、この事例のコードは動かさない
+  releaseClone(repoRoot);
   const result: EvalRunResult = {
     caseId: evalCase.id,
     round,

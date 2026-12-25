@@ -30,6 +30,7 @@ import {
   guardWorktree,
   needsBaseSetup,
   pushWithConnection,
+  releaseClone,
   runGit,
   WorktreeChangedError,
   watchWorker,
@@ -438,6 +439,32 @@ test("作業役の前の setup が変えた設定は控え直し、起動した�
   assertCloneSettled(repo);
   git(worktree, "config", "core.hooksPath", ".other");
   assert.throws(() => runGit(["status"], { cwd: worktree }), /core\.hookspath/i);
+});
+
+test("採点の事例の終わりには、設定が変わっていなければ控え直し、変わったか、ほかの作業役を見ている間は控えを残す（#446）", () => {
+  const { repo, worktree } = setup();
+  const other = join(repo, "..", "other");
+  git(repo, "worktree", "add", "--quiet", "-b", "other", other);
+  watch(worktree);
+  watch(other);
+  endWatch(worktree);
+  releaseClone(repo);
+  const status = () => runGit(["status"], { cwd: repo });
+  git(repo, "config", "core.hooksPath", ".other");
+  assert.throws(status, WorktreeChangedError);
+  git(repo, "config", "--unset", "core.hooksPath");
+  assertCloneSettled(repo);
+  endWatch(other);
+  releaseClone(repo);
+  // 次の事例。前の事例と違う設定から控え直す
+  git(repo, "config", "core.hooksPath", ".other");
+  watch(worktree);
+  assert.equal(status().status, 0);
+  git(repo, "config", "alias.st", "status");
+  endWatch(worktree);
+  releaseClone(repo);
+  assert.throws(status, /alias\.st/);
+  assert.throws(() => assertCloneSettled(repo), /alias\.st/);
 });
 
 test("見つけた設定の違いは値を残さずに記録し、元に戻るか人が記録を消すまで、次の実行を始めない（#438）", () => {
