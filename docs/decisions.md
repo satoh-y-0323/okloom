@@ -3398,6 +3398,15 @@ main の CI の Windows で、何も残さない E2E が「プロセスが 1 個
 
 確かめ方：`leftover-processes.test.ts`（本物の `conhost.exe` だけがジョブに残る場面・名前だけ同じ別のプログラム・コマンドが自分で起動した `conhost.exe` の中のもの・終わりかけのもの（終わるものと、終わらないもの）・終了コードが決まった後も動き続けるもの・一覧を読む間に起動されたもの。終わりかけの状態は、デバッガーでつないで終わる通知を保留して作る）と `first-e2e-check.test.ts`（残ったものの PID と、秘密を伏せたコマンドが文に出ること）。
 
+## 2026-12-25（0.4.2 Okloom 自身の守る一覧）
+
+0.4.1 の後に増えた守りの部品を、`.okloom/config.json` の一覧に足した。satoh-y-0323 が選んだ。
+
+| 決めたこと | 内容 | 理由 |
+|---|---|---|
+| 作業役に変えさせない（`protectedPaths`） | 判定するコミットと書き換えの確かめ（`commit-view.ts`・`rewrites.ts`・`submodules.ts`）とそのテスト、`plugin/lib/` の写し（`git.ts`・`bounded-child.ts`）、判定するコミット・書き換え・clone の設定の E2E とその部品、`scripts/file-write-calls.test.ts` の 20 ファイル | 検証ゲートの判定そのものと、通し忘れを見つけるテストだから |
+| 変えたら人に回す（`approval.escalatePaths`） | 書き込みと一時ファイル（`safe-write.ts`・`commit-files.ts`・`scratch-dir.ts`・`private-dir.ts`）、秘密と外に書く文（`redact.ts`・`secret-shapes.ts`・`secret-patterns.json`・`outgoing.ts`・`local-paths.ts`・`hidden-marks.ts`・`publishable-evidence.ts`）、git の環境と版（`git-env.ts`・`git-version.ts`）、`leftover-processes.ts`・`plugin-interface.ts` の 15 ファイル | 直すことはあるが、弱めたことに気付けるよう人が見る |
+
 ## 未決（次に決めること）
 
 - 準備完了でないプロジェクトを `okloom run` で止めるか（M3 #95 で、#96 の通し試験の後に見直すとした。#96 では準備完了にしてから `okloom run` を動かしたので、判断の材料は出なかった）
