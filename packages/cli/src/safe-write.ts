@@ -241,13 +241,14 @@ function replaceInside(
     // Windows の rename は、ディレクトリへのリンクを置き換えられない
     if (process.platform === "win32" && isLink(target))
       rmSync(target, { recursive: true, force: true });
-    if (!renameOver(temporary, target, record ? RECORD_RENAME_ATTEMPTS : RENAME_ATTEMPTS)) {
-      if (!record || !isPlainFileInside(base, target)) {
-        throw new UnsafePathError(
-          `${target} をほかのプログラムが開いているので、書かずに止めました。閉じてからもう一度動かしてください`,
-        );
-      }
-      copyFileSync(temporary, target);
+    const placed = record
+      ? renameOver(temporary, target, RECORD_RENAME_ATTEMPTS) ||
+        overwriteRecord(base, temporary, target)
+      : renameOver(temporary, target, RENAME_ATTEMPTS);
+    if (!placed) {
+      throw new UnsafePathError(
+        `${target} をほかのプログラムが開いているので、書かずに止めました。閉じてからもう一度動かしてください`,
+      );
     }
     place.check();
   } catch (error) {
@@ -279,7 +280,7 @@ function discardMisplaced(
 }
 
 const RENAME_ATTEMPTS = 200;
-/** 直接書いてよい実行記録では、並んで動くほかの処理を待たせないよう、すぐに切り替える */
+/** 直接書いてよい実行記録では、並んで動くほかの処理を待たせないよう、この回数で直接書くほうに切り替える */
 const RECORD_RENAME_ATTEMPTS = 5;
 const RENAME_WAIT_MS = 10;
 
@@ -293,14 +294,42 @@ function renameOver(from: string, to: string, attempts: number): boolean {
       renameSync(from, to);
       return true;
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code ?? "";
-      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(code)) throw error;
+      if (!isHeldOpen(error)) throw error;
       const stat = lstatSync(to, { throwIfNoEntry: false });
       if (stat !== undefined && !stat.isFile()) throw error;
       if (attempt === attempts) return false;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RENAME_WAIT_MS);
+      waitForRename();
     }
   }
+}
+
+/** Windows で、ほかのプログラムが開いているので断られたか */
+function isHeldOpen(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code ?? "";
+  return process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(code);
+}
+
+function waitForRename(): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RENAME_WAIT_MS);
+}
+
+/**
+ * 置き換えられなかった実行記録に、中身を直接書く。相手が書き込みも許していなければ、間を空けて、置き換えと直接の書き込みを
+ * くり返す。別の名前でも見えるファイルか、上限まで開いたままなら false を返す
+ */
+function overwriteRecord(base: string, temporary: string, target: string): boolean {
+  for (let attempt = RECORD_RENAME_ATTEMPTS; isPlainFileInside(base, target); attempt += 1) {
+    try {
+      copyFileSync(temporary, target);
+      return true;
+    } catch (error) {
+      if (!isHeldOpen(error)) throw error;
+    }
+    if (attempt >= RENAME_ATTEMPTS) return false;
+    waitForRename();
+    if (renameOver(temporary, target, 1)) return true;
+  }
+  return false;
 }
 
 /** root の中の path に data を書く。path は root からの相対パスか絶対パス。書いた場所の絶対パスを返す */

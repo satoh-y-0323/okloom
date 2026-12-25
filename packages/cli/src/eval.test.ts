@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   rmSync,
@@ -489,6 +490,14 @@ test("採点のときだけ置くファイル：置く所・戻す所がリン�
   assert.throws(place, /tests\/a\.mjs の実体が worktree の中にありません/);
   assert.equal(existsSync(join(project, "first.mjs")), false, "先に置いた分は戻す");
   outside.assertKept("置く前");
+
+  // 途中のディレクトリが worktree の中へのリンクでも、置く前に理由を示して断り、先に置いた分は戻す
+  rmSync(tests, { recursive: true, force: true });
+  mkdirSync(join(project, "real"));
+  symlinkSync(join(project, "real"), tests, "junction");
+  assert.throws(place, /tests\/a\.mjs の途中の tests がリンクなので置きません/);
+  assert.equal(existsSync(join(project, "first.mjs")), false);
+  assert.deepEqual(readdirSync(join(project, "real")), []);
 
   // 確かめのコマンドがリンクに替えたとき。ほかのファイルは戻す
   rmSync(tests, { recursive: true, force: true });

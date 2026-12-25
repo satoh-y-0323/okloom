@@ -32,7 +32,7 @@ import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.t
 import { snapshot } from "./readiness.ts";
 import { withRealPath } from "./real-path.ts";
 import { redactBeforeCut } from "./redact.ts";
-import { removeInside, writeJsonInside } from "./safe-write.ts";
+import { realRoot, removeInside, writeJsonInside } from "./safe-write.ts";
 import type { Evidence, Project, Value } from "./stack.ts";
 import type { RepoView } from "./stack-detect.ts";
 import { parseToml, type TomlTable } from "./toml.ts";
@@ -1703,7 +1703,7 @@ export async function baselineCommand(
     output.stderr("okloom baseline: --timeout は 1 以上の整数にしてください\n");
     return 1;
   }
-  const projectAbs = resolve(values.project ?? ".");
+  const projectAbs = realRoot(resolve(values.project ?? "."));
   const file = readBaselineFile(projectAbs);
   if (!file.ok) {
     output.stderr(`okloom baseline: ${file.reason}\n`);

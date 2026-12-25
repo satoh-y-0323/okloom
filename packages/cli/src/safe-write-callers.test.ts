@@ -57,6 +57,7 @@ test("init の整形：一時的な worktree の .okloom がリンクなら、�
     formatInitFiles({
       localDir: local,
       worktreeDir: tree,
+      worktreeRoot: tree,
       files: [".okloom/readiness.json"],
       projects: [{ path: ".", excluded: [{ command: "x", reason: REWRITES_REASON }] as never }],
       execute: () => assert.fail("整形を動かさない"),
@@ -66,6 +67,53 @@ test("init の整形：一時的な worktree の .okloom がリンクなら、�
     /リンク/,
   );
   assertUntouched(outside);
+});
+
+test("init の整形：プロジェクトのディレクトリが中へのリンクなら従い、外へのリンクなら整形せずに理由を示す", async () => {
+  const [local, tree] = ["local", "tree"].map((name) => join(root, "format-link", name)) as [
+    string,
+    string,
+  ];
+  const outside = join(root, "format-link", "outside");
+  mkdirSync(outside, { recursive: true });
+  for (const dir of [local, tree]) {
+    mkdirSync(join(dir, "real", ".okloom"), { recursive: true });
+    symlinkSync(join(dir, "real"), join(dir, "in"), "junction");
+    symlinkSync(outside, join(dir, "out"), "junction");
+  }
+  const run = (path: string, seen: string[]): Promise<string> =>
+    formatInitFiles({
+      localDir: local,
+      worktreeDir: tree,
+      worktreeRoot: tree,
+      files: [`${path}/.okloom/baseline.json`],
+      projects: [{ path, excluded: [{ command: "x", reason: REWRITES_REASON }] as never }],
+      execute: async (command) => {
+        seen.push(command);
+        writeFileSync(join(tree, path, ".okloom", "baseline.json"), '{ "a": 1 }\n');
+        return {
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          spawnError: null,
+          durationMs: 1,
+          outputTail: "",
+        } as never;
+      },
+      timeoutMs: 1_000,
+      say: () => {},
+    });
+  const recorded = join(local, "real", ".okloom", "baseline.json");
+  writeFileSync(recorded, '{"a":1}\n');
+  assert.match(await run("in", []), /整えました/);
+  assert.equal(readFileSync(recorded, "utf8"), '{ "a": 1 }\n');
+
+  mkdirSync(join(outside, ".okloom"));
+  writeFileSync(join(outside, ".okloom", "baseline.json"), '{"a":1}\n');
+  const seen: string[] = [];
+  assert.match(await run("out", seen), /リポジトリの外へのリンクなので整形せず/);
+  assert.deepEqual(seen, []);
+  assert.equal(readFileSync(join(outside, ".okloom", "baseline.json"), "utf8"), '{"a":1}\n');
 });
 
 test("共通の評価セット：.okloom がリンクなら、理由を示して写さない", () => {

@@ -123,7 +123,13 @@ import {
   runGit,
   WorktreeChangedError,
 } from "./worktree-guard.ts";
-import { assertRemovable, canonical, isEmptyDir, removeWorktree } from "./worktree-removal.ts";
+import {
+  assertRemovable,
+  canonical,
+  isEmptyDir,
+  removeWorktree,
+  WorktreeRemovalError,
+} from "./worktree-removal.ts";
 
 export const POC_HELP = `使い方: okloom poc [オプション]
 
@@ -1046,7 +1052,7 @@ const shownBranch = (branch: string): string => branch.replace(/[^\p{L}\p{N}._/-
 function keptLine(kept: readonly string[]): string {
   return kept.length === 0
     ? ""
-    : `手元で変更されたか取り出されている、または Okloom が作ったままと確かめられないので、残したブランチ: ${kept.map((b) => `\`${shownBranch(b)}\``).join("、")}。要らなければ、中身を確かめてから消してください。`;
+    : `origin か手元で変更されたか、手元で取り出されている、または Okloom が作ったままと確かめられないので、残したブランチ: ${kept.map((b) => `\`${shownBranch(b)}\``).join("、")}。要らなければ、中身を確かめてから消してください。`;
 }
 
 /**
@@ -1087,45 +1093,34 @@ export function removePrototypes(
       )
     );
   };
-  const removed = new Set<string>();
-  const kept = new Set<string>();
-  const keep = (branch: string, where: string, why: string, commands: string[]): void => {
-    kept.add(branch);
-    const how = PLAIN_NAME.test(branch)
-      ? `: ${commands.join(" のあと ")}`
-      : "（名前にふつうでない文字があるので、コマンドは出しません）";
-    output.stdout(
-      `残しました: ${where} ${shownBranch(branch)}（${why}）\n  要らなければ、中身を確かめてから消してください${how}\n`,
-    );
-  };
-  const deleteOrigin = (branch: string): string[] => [`git push origin --delete ${branch}`];
-  const deleteLocal = (branch: string): string => `git branch -D ${branch}`;
   /** isOurs が false の理由。終わりまで進まなかった実行は、作ったコミットを記録していないことがある */
   const moved = (branch: string): string =>
     records.some((record) => record.branch === branch && record.status === "running")
       ? "途中で止まったか、まだ動いている実行のもので、Okloom が作ったままかを確かめられません"
       : "Okloom が作った後に進んでいます";
+
+  // どちらかを消す前に、origin・worktree・手元のブランチをすべて確かめる
+  const parts = new Map<string, PrototypePart[]>();
+  const add = (branch: string, part: PrototypePart): void => {
+    parts.set(branch, [...(parts.get(branch) ?? []), part]);
+  };
   for (const line of git(["ls-remote", "--heads", "origin"], repoRoot).split("\n")) {
     const [tip = "", ref = ""] = line.split("\t");
     const branch = ref.slice("refs/heads/".length);
     if (!ref.startsWith(prefix) || !matches(branch)) continue;
-    if (!isOurs(branch, tip)) {
-      keep(branch, "origin のブランチ", moved(branch), deleteOrigin(branch));
-      continue;
-    }
-    // 確かめた後に進んでいれば、消さずに失敗させる
-    const pushed = runGit(
-      ["push", "--quiet", `--force-with-lease=${ref}:${tip}`, "origin", `:${ref}`],
-      { cwd: repoRoot },
-    );
-    if (pushed.status === 0) removed.add(branch);
-    else
-      keep(
-        branch,
-        "origin のブランチ",
-        `消せませんでした: ${pushed.stderr.trim()}`,
-        deleteOrigin(branch),
-      );
+    add(branch, {
+      where: "origin のブランチ",
+      hold: isOurs(branch, tip) ? null : moved(branch),
+      how: () => ({ text: `git push origin --delete ${branch}`, force: false }),
+      remove: () => {
+        // 確かめた後に進んでいれば、消さずに失敗させる
+        const pushed = runGit(
+          ["push", "--quiet", `--force-with-lease=${ref}:${tip}`, "origin", `:${ref}`],
+          { cwd: repoRoot },
+        );
+        if (pushed.status !== 0) throw new Error(pushed.stderr.trim());
+      },
+    });
   }
   // 手元の worktree とブランチ（作れなかった試作は、調べられるよう worktree を残していた）
   const localTips = new Map(
@@ -1138,37 +1133,22 @@ export function removePrototypes(
       ])
       .filter(([branch]) => matches(branch)),
   );
-  const recorded = new Set(records.map((record) => canonical(record.worktree)));
   for (const entry of git(["worktree", "list", "--porcelain"], repoRoot).split("\n\n")) {
     const path = /^worktree (.+)$/m.exec(entry)?.[1];
     const branch = /^branch refs\/heads\/(.+)$/m.exec(entry)?.[1];
     const tip = localTips.get(branch ?? "");
     if (path === undefined || branch === undefined || tip === undefined) continue;
-    const ours = recorded.has(canonical(path)) || inOkloomHome(path, shared.env);
-    const keepWorktree = (why: string): void => {
-      localTips.delete(branch);
-      keep(
-        branch,
-        `worktree（${path.replace(/\p{C}/gu, "?")}）と、手元のブランチ`,
-        why,
-        // 利用者の worktree は、使っている人が片付ける
-        [
-          ours && PLAIN_PATH.test(path)
-            ? `okloom clean --worktree "${path}"`
-            : "取り出した worktree を片付ける",
-          deleteLocal(branch),
-        ],
-      );
+    const record = records.find((item) => canonical(item.worktree) === canonical(path)) ?? null;
+    const ours = record !== null || inOkloomHome(path, shared.env);
+    const check = (configOf?: () => OkloomConfig): void => {
+      assertRemovable(repoRoot, path, { force: true });
+      if (existsSync(path) && !isEmptyDir(path)) assertUnchanged(repoRoot, path, record, configOf);
     };
-    if (!ours || !isOurs(branch, tip)) {
-      keepWorktree(ours ? moved(branch) : "Okloom の worktree ではない所で取り出されています");
-      continue;
-    }
-    try {
-      if (existsSync(path) && !isEmptyDir(path)) {
-        assertRemovable(repoRoot, path, { force: true });
-        const record = records.find((item) => canonical(item.worktree) === canonical(path)) ?? null;
-        assertUnchanged(repoRoot, path, record, () =>
+    const problemOf = (): string | null => {
+      if (!ours) return "Okloom の worktree ではない所で取り出されています";
+      if (!isOurs(branch, tip)) return moved(branch);
+      try {
+        check(() =>
           withPocEvidence(
             readPocConfig(
               repoRoot,
@@ -1177,26 +1157,88 @@ export function removePrototypes(
             ),
           ),
         );
+        return null;
+      } catch (error) {
+        return messageOf(error);
       }
-      removeWorktree(repoRoot, path, { force: true });
-    } catch (error) {
-      keepWorktree(messageOf(error));
-    }
+    };
+    add(branch, {
+      where: `worktree（${path.replace(/\p{C}/gu, "?")}）`,
+      hold: problemOf(),
+      how: () => {
+        // 利用者の worktree は、使っている人が片付ける
+        if (!ours || !PLAIN_PATH.test(path))
+          return { text: "取り出した worktree を片付ける", force: false };
+        const command = `okloom clean --worktree "${path}"`;
+        try {
+          check();
+          if (record !== null && record.status !== "running")
+            return { text: command, force: false };
+        } catch (error) {
+          if (!(error instanceof WorktreeRemovalError) || error.next !== "force")
+            return { text: "上の理由を解いてから worktree を片付ける", force: false };
+        }
+        return { text: `${command} --force`, force: true };
+      },
+      remove: () => removeWorktree(repoRoot, path, { force: true }),
+    });
   }
   for (const [branch, tip] of localTips) {
-    if (!isOurs(branch, tip)) {
-      keep(branch, "手元のブランチ", moved(branch), [deleteLocal(branch)]);
+    add(branch, {
+      where: "手元のブランチ",
+      hold: isOurs(branch, tip) ? null : moved(branch),
+      how: () => ({ text: `git branch -D ${branch}`, force: false }),
+      remove: () => {
+        git(["branch", "-D", branch], repoRoot);
+      },
+    });
+  }
+
+  const removed: string[] = [];
+  const kept: string[] = [];
+  for (const [branch, all] of parts) {
+    let left = all;
+    let reasons = all.flatMap(({ where, hold }) => (hold === null ? [] : [`${where}: ${hold}`]));
+    // 1 つでも残すものがあれば、その試作はすべて残す
+    for (const part of reasons.length === 0 ? all : []) {
+      try {
+        part.remove();
+        left = left.slice(1);
+      } catch (error) {
+        reasons = [`${part.where}: 消せませんでした: ${messageOf(error)}`];
+        break;
+      }
+    }
+    if (left.length === 0) {
+      removed.push(branch);
       continue;
     }
-    try {
-      git(["branch", "-D", branch], repoRoot);
-      removed.add(branch);
-    } catch (error) {
-      output.stderr(`手元のブランチ ${branch} を消せませんでした: ${messageOf(error)}\n`);
-    }
+    kept.push(branch);
+    const how = left.map((part) => part.how());
+    const caution = how.some(({ force }) => force)
+      ? "（--force は、コミットしていない変更も消します）"
+      : "";
+    output.stdout(
+      `残しました: ${shownBranch(branch)}（${left.map(({ where }) => where).join("・")}）\n${[...new Set(reasons)].map((reason) => `  理由: ${reason}\n`).join("")}  要らなければ、中身を確かめてから消してください${
+        PLAIN_NAME.test(branch)
+          ? `${caution}:\n${how.map(({ text }) => `    ${text}\n`).join("")}`
+          : "（名前にふつうでない文字があるので、コマンドは出しません）\n"
+      }`,
+    );
   }
-  return { removed: [...removed].sort(), kept: [...kept].sort() };
+  return { removed: removed.sort(), kept: kept.sort() };
 }
+
+/** 試作 1 つの、消すものの 1 つ（origin のブランチ・worktree・手元のブランチ。この順に消す） */
+type PrototypePart = {
+  readonly where: string;
+  /** 残す理由。消してよければ null */
+  readonly hold: string | null;
+  /** 人が消すときのコマンドか、すること。force は、コミットしていない変更も消すコマンドか */
+  readonly how: () => { readonly text: string; readonly force: boolean };
+  /** 消す。消せなければ投げる */
+  readonly remove: () => void;
+};
 
 /** 3. 捨てる日を過ぎた試作をすべて片付ける */
 function discard(

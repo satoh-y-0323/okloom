@@ -230,6 +230,49 @@ test("書いている間に途中のディレクトリが別のものに替わ�
   }
 });
 
+test("書き込みも許さないプログラムが開いている間は、実行記録の置き換えと直接の書き込みをくり返す", {
+  skip: process.platform !== "win32",
+}, () => {
+  const { root } = place();
+  const file = join(root, "run.json");
+  writeFileSync(file, "old");
+  const originals = { renameSync: fs.renameSync, copyFileSync: fs.copyFileSync };
+  /** opens 回目の直接の書き込みの後に、相手がファイルを閉じる。閉じないなら null */
+  const held = (opens: number | null, body: () => void): number => {
+    let copies = 0;
+    const refuse = (code: string): never => {
+      throw Object.assign(new Error(code), { code });
+    };
+    fs.renameSync = (...args) =>
+      opens === null || copies < opens ? refuse("EPERM") : originals.renameSync(...args);
+    fs.copyFileSync = () => {
+      copies += 1;
+      refuse("EBUSY");
+    };
+    syncBuiltinESMExports();
+    try {
+      body();
+    } finally {
+      Object.assign(fs, originals);
+      syncBuiltinESMExports();
+    }
+    return copies;
+  };
+  assert.equal(
+    held(3, () => writeRecord(root, "run.json", "new")),
+    3,
+  );
+  assert.equal(readFileSync(file, "utf8"), "new");
+  held(null, () =>
+    assert.throws(
+      () => writeRecord(root, "run.json", "newer"),
+      /開いているので、書かずに止めました/,
+    ),
+  );
+  assert.equal(readFileSync(file, "utf8"), "new");
+  assert.deepEqual(readdirSync(root), ["run.json"]);
+});
+
 test("書いた一時ファイルが、決めた場所にふつうのファイルとしてなければ、置き換えずに止まる", () => {
   const { root } = place();
   const file = writeInside(root, "x.txt", "前");

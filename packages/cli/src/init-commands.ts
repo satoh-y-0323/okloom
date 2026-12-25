@@ -493,6 +493,7 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
     const formatted = await formatInitFiles({
       localDir: options.root,
       worktreeDir: join(worktree.dir, worktree.rootInRepo),
+      worktreeRoot: worktree.dir,
       files: [READINESS_FILE],
       projects,
       execute,

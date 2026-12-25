@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -190,6 +191,14 @@ test("okloom pack update：写してある版と大文字と小文字だけが�
       readdirSync(join(repo, ".okloom", "packs", "acme")).filter((name) => /rc/i.test(name)),
       ["3.0.0-rc"],
     );
+    // 前の版が並べて写したものがあっても、写し直さない更新は断らない
+    const packs = join(repo, ".okloom", "packs", "acme");
+    if (!existsSync(join(packs, "3.0.0-RC"))) {
+      cpSync(join(packs, "3.0.0-rc"), join(packs, "3.0.0-RC"), { recursive: true });
+      const again = pack(repo, "update", "acme", "--ref", "lower");
+      assert.equal(again.status, 0, again.err);
+      assert.match(again.out, /3\.0\.0-rc に同じコミットの/);
+    }
   } finally {
     rmSync(top, { recursive: true, force: true, maxRetries: 3 });
   }

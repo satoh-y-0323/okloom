@@ -767,6 +767,17 @@ export function placeCheckFiles(
         `${relative(worktree, path).split(sep).join("/")} の実体が worktree の中にありません（リンクになっています）`,
       );
   };
+  /** 置き先の途中のディレクトリがリンクなら、置く前に断る（置き先そのもののリンクは、終わったら戻す） */
+  const noLinkedDirs = (path: string): void => {
+    const dirs = relative(worktree, dirname(path)).split(sep);
+    const linked = dirs
+      .map((_, i) => dirs.slice(0, i + 1))
+      .find((d) => isLink(join(worktree, ...d)));
+    if (linked !== undefined)
+      throw new Error(
+        `${relative(worktree, path).split(sep).join("/")} の途中の ${linked.join("/")} がリンクなので置きません。to を、リンクを通らないパスにしてください`,
+      );
+  };
   type Saved = {
     readonly path: string;
     readonly content: Buffer | null;
@@ -801,11 +812,19 @@ export function placeCheckFiles(
     for (const file of files) {
       const to = join(workDir, file.to);
       inside(to);
+      noLinkedDirs(to);
       saved.push(save(to));
       copyInside(worktree, to, sourceOf(evalCase.dir, file.from));
     }
   } catch (error) {
-    restore();
+    try {
+      restore();
+    } catch (failure) {
+      throw new Error(
+        `${messageOf(error)}（先に置いたファイルも、元に戻せませんでした: ${messageOf(failure)}）`,
+        { cause: error },
+      );
+    }
     throw error;
   }
   return { restore };

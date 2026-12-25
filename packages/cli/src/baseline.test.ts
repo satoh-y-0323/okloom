@@ -15,6 +15,7 @@ import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   type BaselineFile,
+  baselineCommand,
   type Case,
   type CaseOutput,
   type CliTarget,
@@ -462,6 +463,22 @@ describe("CLI を動かして記録し、照らし合わせる", () => {
       same.value.filter((v) => !v.ok),
       [],
     );
+
+    // --project がリンクでも、作られたファイルを片付けて終わる
+    assert.ok(file.cases.some((c) => c.id === "output-file"));
+    mkdirSync(join(dir, ".okloom"), { recursive: true });
+    writeFileSync(join(dir, ".okloom", "baseline.json"), JSON.stringify(file));
+    symlinkSync(dir, `${dir}-link`, "junction");
+    const before = readdirSync(dir);
+    const shown: string[] = [];
+    const say = (text: string): void => void shown.push(text);
+    const output = { stdout: say, stderr: say };
+    assert.equal(
+      await baselineCommand(["--project", `${dir}-link`], output, process.env),
+      0,
+      shown.join(""),
+    );
+    assert.deepEqual(readdirSync(dir), before);
 
     writeFileSync(join(dir, "cli.mjs"), CLI_SCRIPT.replace("toLowerCase()", "toLowerCase() + '!'"));
     const changed = await verifyBaseline(file, dir);

@@ -458,7 +458,7 @@ test("捨てる日を過ぎても、利用者が取り出した試作と、手�
   // 消し方も、手元のパスのまま端末にだけ出す
   assert.match(
     first.stdout,
-    /取り出した worktree を片付ける のあと git branch -D okloom\/poc-12-a-x/,
+    /取り出した worktree を片付ける\n\s+git branch -D okloom\/poc-12-a-x/,
     first.detail,
   );
   assert.equal(git(["rev-parse", "okloom/poc-12-a-x"], user), mainCommit);
@@ -483,17 +483,20 @@ test("捨てる日を過ぎても、利用者が取り出した試作と、手�
   assert.equal(git(["rev-parse", "okloom/poc-13-a-x"], user), id, second.detail);
   assert.deepEqual(
     git(["for-each-ref", "--format=%(refname:short)", "refs/heads/okloom/poc-13-*"], user),
-    `okloom/poc-13-a-x\n${odd}`,
+    `okloom/poc-13-a-x\nokloom/poc-13-b-x\n${odd}`,
   );
   assert.deepEqual(
     remoteBranches().filter((name) => name.includes("poc-13-")),
-    ["okloom/poc-13-b-x"],
-    "origin で進んだブランチも残す",
+    ["okloom/poc-13-a-x", "okloom/poc-13-b-x"],
+    "origin と手元のどちらかで進んだ試作は、両方を残す",
   );
   assert.match(second.stdout, /残しました.*okloom\/poc-13-a-x/, second.detail);
   assert.match(second.stdout, /git branch -D okloom\/poc-13-a-x/, second.detail);
   assert.match(second.stdout, /git push origin --delete okloom\/poc-13-b-x/, second.detail);
-  assert.match(second.stdout, /残しました.*okloom\/poc-13-c-x\?\?y\?z.*\n.*コマンドは出しません/);
+  assert.match(
+    second.stdout,
+    /残しました.*okloom\/poc-13-c-x\?\?y\?z.*\n.*\n.*コマンドは出しません/,
+  );
   assert.ok(!second.stdout.includes(odd), second.detail);
   assert.match((issueOf(13).comments ?? []).at(-1) ?? "", /`okloom\/poc-13-c-x\?\?y\?z`/);
 });
@@ -555,10 +558,24 @@ test("残した試作に、コミットしていない変更があれば残し�
   writeFileSync(join(worktree, "memo.txt"), "調べたメモ\n");
   const first = discard();
   assert.equal(readFileSync(join(worktree, "memo.txt"), "utf8"), "調べたメモ\n", first.detail);
-  assert.match(first.stdout, /残しました: worktree.*コミットされていない変更/, first.detail);
+  assert.match(first.stdout, /残しました: .*worktree/, first.detail);
+  assert.match(first.stdout, /理由: worktree.*コミットされていない変更/, first.detail);
+  assert.match(first.stdout, /--force は、コミットしていない変更も消します/, first.detail);
+  assert.ok(remoteBranches().includes(branch), "手元を残す試作は、origin のブランチも残す");
+  const comment = (issueOf(10).comments ?? []).at(-1) ?? "";
+  assert.equal(comment.split(`\`${branch}\``).length, 2, comment);
+  // 案内のコマンドは、そのままで通る
+  const shown = /okloom clean (--worktree) "(.+)" (--force)\n/.exec(first.stdout);
+  assert.ok(shown, first.detail);
+  const clean = runCli(["clean", ...shown.slice(1), "--dry-run"], {
+    cwd: user,
+    env: { ...baseEnv, OKLOOM_HOME: home },
+  });
+  assert.equal(clean.status, 0, clean.detail);
   rmSync(join(worktree, "memo.txt"));
   const second = discard();
   assert.equal(existsSync(worktree), false, second.detail);
+  assert.ok(!remoteBranches().includes(branch), second.detail);
 });
 
 test("すべての案が作れなかったら、比べるものがないので理由をコメントして人に回す", () => {

@@ -798,6 +798,7 @@ async function build(input: {
     const formatted = await formatInitFiles({
       localDir: scratch,
       worktreeDir: stackRoot,
+      worktreeRoot: worktree,
       files: [STACK_FILE],
       projects: [target.discovered],
       execute,
