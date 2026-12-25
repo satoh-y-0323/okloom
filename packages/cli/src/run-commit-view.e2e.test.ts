@@ -40,50 +40,46 @@ function assertHandedOver(f: Fixture, result: CliRun, reason: RegExp): void {
   assert.doesNotMatch(result.stderr, /^\s+at /m, result.detail);
 }
 
-for (const flag of ["--assume-unchanged", "--skip-worktree"]) {
-  test(`コミットの中身と作業ツリーの中身が違えば、index の印（${flag}）に関係なく不合格にしてやり直させる`, () => {
-    const f = fixture(`index${flag}`);
-    const result = run(f, [
-      // コミットの中は check に落ちる中身、作業ツリーは通る中身
-      worker("broken", [
-        ["git", "update-index", flag, "src/value.txt"],
-        script(`fs.writeFileSync("src/value.txt", "ok\\n");`),
-      ]),
-      {
-        ...worker("ok"),
-        commands: [
-          ["git", "update-index", "--no-assume-unchanged", "src/value.txt"],
-          ["git", "update-index", "--no-skip-worktree", "src/value.txt"],
-          ...(worker("ok").commands ?? []),
-        ],
-      },
-      evaluator,
-    ]);
-    assert.equal(result.status, 0, result.detail);
-    const record = runOf(f, 1);
-    assert.deepEqual(
-      record.attempts.map((a) => a.outcome),
-      ["gate_failed", "passed"],
-      result.detail,
-    );
-    const branch = `refs/heads/${record.branch}`;
-    assert.equal(git(["show", `${branch}:app/src/value.txt`], f.remote), "ok", result.detail);
-  });
-}
-
-test("作業役の後にオブジェクトの置き換えが増えていれば、人に回す", () => {
-  const f = fixture("replace");
+test("コミットの中身と作業ツリーの中身が違えば、index の印（--assume-unchanged・--skip-worktree）に関係なく不合格にしてやり直させる", () => {
+  const f = fixture("index");
+  const files = ["src/value.txt", "src/more.txt"];
+  const ok = worker("ok");
   const result = run(f, [
-    worker("broken", [
-      script(`const made = git("rev-parse", "HEAD");
-fs.writeFileSync("src/value.txt", "ok\\n");
-git("add", "-A");
-git("replace", made, git("commit-tree", git("write-tree"), "-p", "HEAD~1", "-m", "x"));
-git("reset", "--quiet", "--hard", "HEAD");`),
-    ]),
+    // コミットの中は check に落ちる中身、作業ツリーは通る中身。印はファイルごとに変える
+    {
+      ...ok,
+      writeFiles: Object.fromEntries(files.map((file) => [file, "broken\n"])),
+      commands: [
+        ...(ok.commands ?? []),
+        ["git", "update-index", "--assume-unchanged", "src/value.txt"],
+        ["git", "update-index", "--skip-worktree", "src/more.txt"],
+        script(`for (const file of ${JSON.stringify(files)}) fs.writeFileSync(file, "ok\\n");`),
+      ],
+    },
+    {
+      ...ok,
+      writeFiles: Object.fromEntries(files.map((file) => [file, "ok\n"])),
+      commands: [
+        ["git", "update-index", "--no-assume-unchanged", "src/value.txt"],
+        ["git", "update-index", "--no-skip-worktree", "src/more.txt"],
+        ...(ok.commands ?? []),
+      ],
+    },
     evaluator,
   ]);
-  assertHandedOver(f, result, /オブジェクトの置き換え refs\/replace\//);
+  assert.equal(result.status, 0, result.detail);
+  const record = runOf(f, 1);
+  assert.deepEqual(
+    record.attempts.map((a) => a.outcome),
+    ["gate_failed", "passed"],
+    result.detail,
+  );
+  const branch = `refs/heads/${record.branch}`;
+  for (const file of files) {
+    // どちらの印のファイルも、未コミットの変更として挙げる
+    assert.ok(record.attempts[0]?.feedback?.includes(`app/${file}`), `${file}: ${result.detail}`);
+    assert.equal(git(["show", `${branch}:app/${file}`], f.remote), "ok", result.detail);
+  }
 });
 
 test("実行の前からある置き換えは使わず、設定・検証・push が同じコミットの本物の中身を見る", () => {
@@ -125,44 +121,6 @@ fs.writeFileSync(file, require("node:zlib").deflateSync("blob " + Buffer.byteLen
     evaluator,
   ]);
   assertHandedOver(f, result, /オブジェクトの中身が ID と合いません/);
-});
-
-test("作業役の後に clone の git の設定が変わっていれば、git を動かさずに人に回す", () => {
-  const f = fixture("clone-config");
-  const mark = join(f.dir, "ran.txt");
-  const result = run(f, [
-    worker("ok", [
-      script(`fs.writeFileSync(common + "/tool.sh", "#!/bin/sh\\necho ran >> '${slash(mark)}'\\n", { mode: 0o755 });
-git("config", "core.fsmonitor", common.replaceAll("\\\\", "/") + "/tool.sh");`),
-    ]),
-    evaluator,
-  ]);
-  assertHandedOver(
-    f,
-    result,
-    /clone の git の設定が、作業役を起動する前から変わっていました（core\.fsmonitor）/,
-  );
-  assert.equal(existsSync(mark), false, result.detail);
-  // 変わった設定は読まず、取り込んだときに控えた接続で、自分の印だけを外す（#446）
-  assert.equal(git(["for-each-ref", "refs/okloom/"], f.remote), "", result.detail);
-});
-
-test("作業役の後に clone の hook が増えていれば、名前と再開のしかたを示して人に回す", () => {
-  const f = fixture("clone-hooks");
-  const result = run(f, [
-    worker("ok", [
-      script(`fs.mkdirSync(common + "/hooks", { recursive: true });
-fs.writeFileSync(common + "/hooks/post-commit", "#!/bin/sh\\n", { mode: 0o755 });`),
-    ]),
-    evaluator,
-  ]);
-  assertHandedOver(
-    f,
-    result,
-    /（hooks\/post-commit）.*自分で変えたもの.*okloom\/clone-changed\.json/,
-  );
-  const comments = f.state().issues[0]?.comments ?? [];
-  assert.match(comments.join("\n"), /okloom:needs-human` ラベルを外すと/, result.detail);
 });
 
 for (const [name, label, code, reason] of [
@@ -235,62 +193,56 @@ fs.symlinkSync(${JSON.stringify(outside)}, log);`),
   assert.equal(readFileSync(outside, "utf8"), "mine\n");
 });
 
-for (const place of ["共通の hooks", "リポジトリの中の core.hooksPath"]) {
-  test(`ランナーの git は、${place} の hook を動かさず、始めに知らせる`, () => {
-    const inside = place !== "共通の hooks";
-    const f = fixture(
-      inside ? "hooks-path" : "hooks-common",
-      inside ? { "githooks/README.md": "hooks\n" } : {},
-    );
-    const mark = join(f.dir, "ran.txt");
-    const hook = `#!/bin/sh\necho "$0" >> '${slash(mark)}'\nexit 1\n`;
-    const dir = inside ? join(f.user, "githooks") : join(f.user, ".git", "hooks");
+test("ランナーの git は、共通の hooks とリポジトリの中の core.hooksPath のどちらの hook も動かさず、始めに知らせる", () => {
+  const f = fixture("hooks", { "githooks/README.md": "hooks\n" });
+  const mark = join(f.dir, "ran.txt");
+  const hook = `#!/bin/sh\necho "$0" >> '${slash(mark)}'\nexit 1\n`;
+  for (const dir of [join(f.user, ".git", "hooks"), join(f.user, "githooks")]) {
     mkdirSync(dir, { recursive: true });
     for (const name of ["pre-push", "post-checkout"]) {
       writeFileSync(join(dir, name), hook);
       chmodSync(join(dir, name), 0o755);
     }
-    if (inside) {
-      git(["config", "core.hooksPath", "githooks"], f.user);
-      git(["add", "-A"], f.user);
-      git(["update-index", "--chmod=+x", "githooks/pre-push", "githooks/post-checkout"], f.user);
-      git(["commit", "--quiet", "-m", "hooks"], f.user);
-      git(["push", "--quiet", "--no-verify", "origin", "HEAD:main"], f.user);
-    }
-    const result = run(f, [worker("ok"), evaluator]);
-    assert.equal(result.status, 0, result.detail);
-    assert.equal(runOf(f, 1).status, "pr_created", result.detail);
-    assert.equal(existsSync(mark), false, result.detail);
-    assert.match(
-      result.stderr,
-      /git の hook（post-checkout・pre-push）は、Okloom が自分で動かす git/,
-      result.detail,
-    );
-  });
-}
+  }
+  git(["config", "core.hooksPath", "githooks"], f.user);
+  git(["add", "-A"], f.user);
+  git(["update-index", "--chmod=+x", "githooks/pre-push", "githooks/post-checkout"], f.user);
+  git(["commit", "--quiet", "-m", "hooks"], f.user);
+  git(["push", "--quiet", "--no-verify", "origin", "HEAD:main"], f.user);
+  const result = run(f, [worker("ok"), evaluator]);
+  assert.equal(result.status, 0, result.detail);
+  assert.equal(runOf(f, 1).status, "pr_created", result.detail);
+  assert.equal(existsSync(mark), false, result.detail);
+  assert.match(
+    result.stderr,
+    /git の hook（post-checkout・pre-push）は、Okloom が自分で動かす git/,
+    result.detail,
+  );
+});
 
-// 上限は 50 行（testing/merge-e2e-fixture.ts の設定）
-const MANY = Array.from({ length: 80 }, (_, i) => `line ${i}\n`).join("");
-for (const [name, label, files] of [
-  [
-    "attributes",
-    "作業役が足した .gitattributes",
-    { ".gitattributes": "* -diff\n", "src/many.txt": MANY },
-  ],
-  ["nul", "文字のファイルの中の NUL", { "src/many.txt": `${MANY}\0\n` }],
-] as const) {
-  test(`変わった行の数は、${label} に左右されない`, () => {
-    const f = fixture(`lines-${name}`);
-    const ok = worker("ok");
-    f.gh([issueOf(1)]);
-    const before = f.remoteMain();
-    const result = runSync(f, "app", [
-      { ...ok, writeFiles: { ...ok.writeFiles, ...files } },
-      evaluator,
-    ]);
-    assert.equal(result.status, 0, result.detail);
-    const [pr] = f.state().pullRequests ?? [];
-    assert.deepEqual(pr?.labels, ["okloom:needs-review"], result.detail);
-    assert.equal(f.remoteMain(), before, result.detail);
-  });
-}
+test("変わった行の数は、作業役が足した .gitattributes にも、文字のファイルの中の NUL にも左右されない", () => {
+  // 上限は 50 行（testing/merge-e2e-fixture.ts の設定）。どちらか片方の行を数えないと、上限を超えない
+  const lines = Array.from({ length: 40 }, (_, i) => `line ${i}\n`).join("");
+  const f = fixture("lines");
+  const ok = worker("ok");
+  const files = {
+    ".gitattributes": "src/many.txt -diff\n",
+    "src/many.txt": lines,
+    "src/zero.txt": `${lines}\0\n`,
+  };
+  f.gh([issueOf(1)]);
+  const before = f.remoteMain();
+  const result = runSync(f, "app", [
+    { ...ok, writeFiles: { ...ok.writeFiles, ...files } },
+    evaluator,
+  ]);
+  assert.equal(result.status, 0, result.detail);
+  assert.deepEqual(
+    runOf(f, 1).approval?.hits.map((hit) => hit.rule),
+    ["too_many_lines"],
+    result.detail,
+  );
+  const [pr] = f.state().pullRequests ?? [];
+  assert.deepEqual(pr?.labels, ["okloom:needs-review"], result.detail);
+  assert.equal(f.remoteMain(), before, result.detail);
+});

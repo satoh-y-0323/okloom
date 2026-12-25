@@ -1,13 +1,10 @@
 /**
- * `okloom run` の自動マージ（merge.ts）の E2E のうち、マージの順番と、マージの途中と後の失敗：マージ後の不合格・順番待ち・同時に動く 2 つの okloom run・自動マージの途中の失敗。
- * 共通の準備は testing/merge-e2e-fixture.ts にある。
+ * `okloom run` の自動マージ（merge.ts）の E2E のうち、マージの順番と、マージの途中と後の失敗：マージ後の不合格・同時に動く 2 つの okloom run・自動マージの途中の失敗。
+ * 順番を待つことは merge-clone-change.e2e.test.ts にもある。共通の準備は testing/merge-e2e-fixture.ts にある。
  */
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { hostname } from "node:os";
-import { dirname, join } from "node:path";
+import { writeFileSync } from "node:fs";
 import { test } from "node:test";
-import { runsDirOf } from "./records.ts";
 import {
   describeMerge,
   evaluator,
@@ -67,31 +64,6 @@ test("マージ後の不合格：マージの直前に入ったほかの変更�
   assert.equal(merge.afterMerge?.gate?.ok, false);
   assert.equal(merge.afterMerge?.gate?.kind, "command_failed");
   assert.match(merge.afterMerge?.issue ?? "", /\/issues\/\d+$/);
-});
-
-test("順番待ち：ほかの実行がマージの順番を持っていれば、放すまで待ってからマージする", async () => {
-  const f = fixture("lock-wait");
-  f.gh([issueOf(7)]);
-  const lockPath = join(runsDirOf(f.user), "..", "merge.lock");
-  mkdirSync(dirname(lockPath), { recursive: true });
-  // このテストのプロセス（生きている）が持っている印
-  writeFileSync(lockPath, JSON.stringify({ pid: process.pid, host: hostname(), runId: "other" }));
-  const pending = runAsync(f, "app", [worker("ok"), evaluator], "claude-script.json");
-  // 順番待ちに入った（待っていると表示した）のを見てから、まだマージしていないことを確かめて印を消す
-  await waitUntil(
-    "順番待ちに入るの",
-    () => /のマージが終わるのを待っています/.test(pending.stdout()),
-    60_000,
-    () => pending.stdout(),
-  );
-  assert.notEqual(f.state().pullRequests?.[0]?.state, "MERGED");
-  rmSync(lockPath);
-  const result = await pending;
-  assert.equal(result.status, 0, result.detail);
-  assert.match(result.stdout, /ほかの実行（other）のマージが終わるのを待っています/, result.detail);
-  const run = runOf(f, 7);
-  assert.equal(run.merge?.status, "merged");
-  assert.equal(typeof run.merge?.lockWaitMs, "number");
 });
 
 test("同時に動く 2 つの okloom run（別のプロジェクト）は、マージが重ならず、後のものは先のマージを取り込む", async () => {

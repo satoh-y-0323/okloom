@@ -9,7 +9,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after } from "node:test";
@@ -105,7 +105,7 @@ export const goodBody = (goal: string): string =>
   `### ゴール\n\n${goal}\n\n### 理由\n\n使う人がいるため\n\n### 完了条件\n\n- src/value.txt が ok になっている\n`;
 
 /**
- * 1 つのテスト用の、リモート（bare）・利用者の clone・「ほかの PR」を push する clone。
+ * 1 つのテスト用の、リモート（bare）・利用者の clone・「ほかの PR」を push する clone（side）。
  * プロジェクトは app（ラベル example:app）と app2（ラベル example:app2）
  */
 export function fixture(name: string, seedFiles: Record<string, string> = {}) {
@@ -114,7 +114,7 @@ export function fixture(name: string, seedFiles: Record<string, string> = {}) {
   const remote = join(dir, "remote.git");
   const place = join(projectsDir, name);
   const user = join(place, "user");
-  const side = join(dir, "side");
+  const sideDir = join(dir, "side");
   mkdirSync(seed, { recursive: true });
   git(["init", "--quiet", "--initial-branch=main"], seed);
   identity(seed);
@@ -129,8 +129,14 @@ export function fixture(name: string, seedFiles: Record<string, string> = {}) {
   git(["clone", "--quiet", "--bare", seed, remote], dir);
   git(["clone", "--quiet", remote, user], dir);
   identity(user);
-  git(["clone", "--quiet", remote, side], dir);
-  identity(side);
+  // 使わないテストが多いので、初めて使うときに作る。中身は、いつ作っても始めのコミット
+  const sideOf = (): string => {
+    if (existsSync(sideDir)) return sideDir;
+    git(["clone", "--quiet", seed, sideDir], dir);
+    git(["remote", "set-url", "origin", remote], sideDir);
+    identity(sideDir);
+    return sideDir;
+  };
   const ghState = join(dir, "gh-state.json");
   const remoteMain = () => git(["rev-parse", "refs/heads/main"], remote);
   return {
@@ -141,18 +147,21 @@ export function fixture(name: string, seedFiles: Record<string, string> = {}) {
     place,
     remote,
     user,
-    side,
+    get side(): string {
+      return sideOf();
+    },
     ghState,
     remoteMain,
     /** 作業役の台本の中で push する「ほかの PR」のコミットを、side に作っておく */
     sideCommit(files: Record<string, string>): string {
+      const side = sideOf();
       write(side, files);
       git(["add", "-A"], side);
       git(["commit", "--quiet", "-m", "ほかの PR"], side);
       return git(["rev-parse", "HEAD"], side);
     },
     /** side のコミットをリモートの main に push する、作業役の台本のコマンド */
-    pushSide: (): string[] => ["git", "-C", side, "push", "--quiet", "origin", "HEAD:main"],
+    pushSide: (): string[] => ["git", "-C", sideOf(), "push", "--quiet", "origin", "HEAD:main"],
     gh(issues: FakeGhIssue[], ci?: FakeGhCheck[], extra: Partial<FakeGhState> = {}): void {
       const labels = [
         "okloom",

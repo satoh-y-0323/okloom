@@ -1,12 +1,12 @@
 /**
  * `okloom run` の自動マージの間に clone の git の設定と hook が変わる場面の E2E（docs/decisions.md「#446」）。順番を待つ間に
- * 設定が変われば PR を人に回す。取り込んだベースの setup が hook を書き直すプロジェクトは、マージまで進み、次の実行も
- * 止まらない。ほかの設定に新しい値を書けば、人に回す。そのベースの setup が通らないときと、マージの後に設定が変わったときは、事実に合う文で人に知らせる。共通の準備は testing/merge-e2e-fixture.ts
+ * 設定が変われば PR を人に回す。取り込んだベースの setup が hook を書き直すプロジェクトは、マージまで進み、次の実行を
+ * 止める記録も残さない。ほかの設定に新しい値を書けば、人に回す。そのベースの setup が通らないときと、マージの後に設定が変わったときは、事実に合う文で人に知らせる。共通の準備は testing/merge-e2e-fixture.ts
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { runsDirOf } from "./records.ts";
 import { MERGE_LOCK_NAME, originLocks } from "./remote-lock.ts";
@@ -26,7 +26,7 @@ import {
 } from "./testing/merge-e2e-fixture.ts";
 import { waitUntil } from "./testing/wait.ts";
 
-test("マージの順番を待つ間に clone の git の設定が変わったら、PR に印とコメントを付けて人に回す", async () => {
+test("マージの順番は、同じ clone の実行と、ほかの clone の実行のどちらが持っていても待つ。待つ間に clone の git の設定が変わったら、PR に印とコメントを付けて人に回す", async () => {
   const f = fixture("lock-config");
   f.gh([issueOf(1)]);
   // ほかの clone の実行が、順番を持っている
@@ -36,13 +36,25 @@ test("マージの順番を待つ間に clone の git の設定が変わった�
     by: null,
   });
   assert.equal(held.kind, "taken");
+  // 同じ clone の実行も、順番を持っている（このテストのプロセスは生きている）
+  const lockPath = join(runsDirOf(f.user), "..", "merge.lock");
+  mkdirSync(dirname(lockPath), { recursive: true });
+  writeFileSync(lockPath, JSON.stringify({ pid: process.pid, host: hostname(), runId: "same" }));
   const pending = runAsync(f, "app", [worker("ok"), evaluator], "claude-script.json");
-  await waitUntil(
-    "順番待ちに入るの",
-    () => /のマージが終わるのを待っています/.test(pending.stdout()),
-    60_000,
-    () => pending.stdout(),
-  );
+  const waiting = (holder: string) => pending.stdout().includes(`ほかの実行（${holder}`);
+  const untilWaiting = (holder: string) =>
+    waitUntil(
+      `「${holder}」の順番待ちに入るの`,
+      () => waiting(holder),
+      60_000,
+      () => pending.stdout(),
+    );
+  await untilWaiting("same）のマージが終わるのを待っています");
+  assert.notEqual(f.state().pullRequests?.[0]?.state, "MERGED");
+  assert.equal(waiting("実行 ID other"), false, pending.stdout());
+  // 同じ clone の順番が空けば、次はほかの clone の順番を待つ
+  rmSync(lockPath);
+  await untilWaiting("実行 ID other");
   git(["config", "alias.st", "status"], f.user);
   const result = await pending;
   const record = runOf(f, 1);
@@ -64,7 +76,7 @@ test("マージの順番を待つ間に clone の git の設定が変わった�
   assert.equal(refs, "refs/okloom/merge-lock", detail);
 });
 
-/** hook を tool.txt から、hook ではない設定を setting.txt から、clone に書く setup */
+/** hook（動けば失敗する）を tool.txt から、hook ではない設定を setting.txt から、clone に書く setup */
 const SETUP = `import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
@@ -72,7 +84,7 @@ const read = (name) => readFileSync(name, "utf8").trim();
 const version = read("tool.txt");
 const hooks = git("rev-parse", "--path-format=absolute", "--git-common-dir") + "/hooks";
 mkdirSync(hooks, { recursive: true });
-writeFileSync(hooks + "/pre-push", "#!/bin/sh\\n# " + version + " " + process.cwd() + "\\n", { mode: 0o755 });
+writeFileSync(hooks + "/pre-push", "#!/bin/sh\\n# " + version + " " + process.cwd() + "\\nexit 1\\n", { mode: 0o755 });
 git("config", "tool.setting", read("setting.txt"));
 `;
 
@@ -86,37 +98,29 @@ const withSetup = {
   "app/setting.txt": "first\n",
 };
 
-test("実行の間にベースの hook が更新されても、取り込んでマージまで進み、次の実行も止まらない", () => {
+test("実行の間にベースの hook が更新されても、前の実行の hook と設定が残っている clone で、取り込んでマージまで進み、次の実行を止める記録も残さない", () => {
   const f = fixture("setup-updated", withSetup);
+  // 前の実行の setup が書いたもの
+  const hookPath = join(f.user, ".git", "hooks", "pre-push");
+  mkdirSync(dirname(hookPath), { recursive: true });
+  writeFileSync(hookPath, "#!/bin/sh\n# 0 前の実行の worktree\nexit 1\n", { mode: 0o755 });
+  git(["config", "tool.setting", "first"], f.user);
   f.sideCommit({ "app/tool.txt": "2\n" });
   f.gh([issueOf(1)]);
-  const first = runSync(f, "app", [worker("ok", [f.pushSide()]), evaluator]);
-  assert.equal(first.status, 0, first.detail);
-  const { merge } = runOf(f, 1);
-  assert.ok(merge, first.detail);
-  assert.equal(merge.status, "merged", describeMerge(f, merge, [first]));
-  const hook = () => readFileSync(join(f.user, ".git", "hooks", "pre-push"), "utf8");
-  assert.match(hook(), /# 2 /);
-
-  // 前の実行の hook が残っている clone で、もう一度ベースが更新される
-  git(["pull", "--quiet", "--rebase"], f.side);
-  f.sideCommit({ "app/tool.txt": "3\n" });
-  f.gh([issueOf(2)]);
-  const next = worker("ok", [f.pushSide()]);
-  const second = runSync(f, "app", [
-    { ...next, writeFiles: { "src/next.txt": "next\n" } },
-    evaluator,
-  ]);
-  assert.equal(second.status, 0, second.detail);
-  const after = runOf(f, 2);
-  assert.equal(after.merge?.status, "merged", second.detail);
-  assert.match(hook(), /# 3 /);
-  const logs = join(runsDirOf(f.user), after.runId, "merge-1", "logs");
-  assert.ok(existsSync(join(logs, "base-setup-1.log")), second.detail);
-  assert.equal(git(["for-each-ref", "refs/okloom/"], f.remote), "", second.detail);
+  const result = runSync(f, "app", [worker("ok", [f.pushSide()]), evaluator]);
+  assert.equal(result.status, 0, result.detail);
+  const { merge, runId } = runOf(f, 1);
+  assert.ok(merge, result.detail);
+  assert.equal(merge.status, "merged", describeMerge(f, merge, [result]));
+  assert.match(readFileSync(hookPath, "utf8"), /# 2 /);
+  const logs = join(runsDirOf(f.user), runId, "merge-1", "logs");
+  assert.ok(existsSync(join(logs, "base-setup-1.log")), result.detail);
+  assert.equal(git(["for-each-ref", "refs/okloom/"], f.remote), "", result.detail);
+  // 次の実行を止めるのは、この記録だけ（run-clone-settings.e2e.test.ts）
+  assert.equal(existsSync(join(f.user, ".git", "okloom", "clone-changed.json")), false);
 });
 
-test("実行の間に更新されたベースの setup が、hook ではない設定に新しい値を書いたら、git を動かさずに PR を人に回し、記録を消せば次の実行から進む", () => {
+test("実行の間に更新されたベースの setup が、hook ではない設定に新しい値を書いたら、git を動かさずに PR を人に回し、次の実行を止める記録を残す", () => {
   const f = fixture("setting-updated", withSetup);
   f.sideCommit({ "app/setting.txt": "second\n" });
   f.gh([issueOf(1)]);
@@ -135,15 +139,10 @@ test("実行の間に更新されたベースの setup が、hook ではない�
   assert.match(comment, /clone-changed\.json/, detail);
   assert.doesNotMatch(`${comment}${first.stdout}${first.stderr}`, /second/, detail);
 
-  f.gh([issueOf(2)]);
-  const next = { ...worker("ok"), writeFiles: { "src/next.txt": "next\n" } };
-  const stopped = runSync(f, "app", [next, evaluator], ["--no-merge"]);
-  assert.notEqual(stopped.status, 0, stopped.detail);
-  assert.match(stopped.stderr, /tool\.setting/, stopped.detail);
-  rmSync(join(f.user, ".git", "okloom", "clone-changed.json"));
-  const second = runSync(f, "app", [next, evaluator], ["--no-merge"]);
-  assert.equal(second.status, 0, second.detail);
-  assert.equal(runOf(f, 2).status, "pr_created", second.detail);
+  // 記録があれば次の実行が止まり、消せば進むことは run-clone-settings.e2e.test.ts
+  const left = readFileSync(join(f.user, ".git", "okloom", "clone-changed.json"), "utf8");
+  assert.match(left, /tool\.setting/, detail);
+  assert.doesNotMatch(left, /second/, detail);
 });
 
 test("取り込んだベースの setup が通らなければ、作業役のせいにせず、環境の失敗として PR を人に回す", () => {

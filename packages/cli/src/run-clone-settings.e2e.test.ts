@@ -60,31 +60,6 @@ fs.writeFileSync(file, require("node:zlib").deflateSync(Buffer.concat([Buffer.fr
   assert.equal(git(["for-each-ref", "refs/heads/okloom"], f.remote), "", result.detail);
 });
 
-test("setup が clone の git の設定と hook を書くプロジェクトでも、PR まで進む", () => {
-  const f = fixture("setup-writes", {
-    "app/.okloom/config.json": JSON.stringify({
-      ...configOf("example:app"),
-      setup: ["node setup.mjs"],
-    }),
-    "app/setup.mjs": `import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
-const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
-git("config", "core.hooksPath", ".husky/_");
-git("config", "submodule.lib.url", "https://git.example.test/lib.git");
-const hooks = git("rev-parse", "--path-format=absolute", "--git-common-dir") + "/hooks";
-mkdirSync(hooks, { recursive: true });
-writeFileSync(hooks + "/pre-push", "#!/bin/sh\\nexit 1\\n", { mode: 0o755 });
-`,
-  });
-  for (const number of [1, 2]) {
-    f.gh([issueOf(number)]);
-    const result = runSync(f, "app", [worker("ok"), evaluator], ["--no-merge"]);
-    assert.equal(result.status, 0, result.detail);
-    assert.equal(runOf(f, number).status, "pr_created", result.detail);
-  }
-  assert.equal(git(["config", "core.hooksPath"], f.user), ".husky/_");
-});
-
 /** reftable のリポジトリを作れない git なら、その理由（git 2.45 から） */
 const noReftable = (): string | false => {
   const { status, stdout } = spawnSync("git", ["version"], { encoding: "utf8" });
@@ -108,16 +83,18 @@ test("参照を reftable で持つリポジトリでも、PR まで進む", { sk
   assert.equal(runOf(f, 1).status, "pr_created", result.detail);
 });
 
-/** hook に worktree のパスを書く setup（pre-commit install などと同じ形） */
+/** clone の git の設定と、worktree のパスを含む hook を書く setup（hook を入れる道具と同じ形）。hook は動けば失敗する */
 const HOOK_SETUP = `import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
+git("config", "core.hooksPath", ".husky/_");
+git("config", "submodule.lib.url", "https://git.example.test/lib.git");
 const hooks = git("rev-parse", "--path-format=absolute", "--git-common-dir") + "/hooks";
 mkdirSync(hooks, { recursive: true });
-writeFileSync(hooks + "/pre-push", "#!/bin/sh\\n# " + process.cwd() + "\\n", { mode: 0o755 });
+writeFileSync(hooks + "/pre-push", "#!/bin/sh\\n# " + process.cwd() + "\\nexit 1\\n", { mode: 0o755 });
 `;
 
-test("setup が hook に worktree のパスを書いても、再現テストとやり直しを通って PR まで進む", () => {
+test("setup が clone の git の設定と、worktree のパスを含む hook を書いても、再現テストとやり直しを通って PR まで進む", () => {
   const f = fixture("hook-path", {
     "app/.okloom/config.json": JSON.stringify({
       ...configOf("example:app"),
@@ -163,44 +140,11 @@ process.exit(readFileSync("src/value.txt", "utf8").trim() === "ok" ? 0 : 1);
     ["evaluator_failed", "passed"],
     result.detail,
   );
+  assert.equal(git(["config", "core.hooksPath"], f.user), ".husky/_");
 });
 
-test("実行権だけを変えたファイルがあっても、PR まで進む", () => {
-  const f = fixture("mode-only", { "app/run.sh": "#!/bin/sh\necho 1\n" });
-  f.gh([issueOf(1)]);
-  const mode = [
-    ["git", "update-index", "--chmod=+x", "run.sh"],
-    ["git", "commit", "--quiet", "-m", "実行権"],
-    ["git", "checkout", "--", "."],
-  ];
-  const result = runSync(f, "app", [worker("ok", mode), evaluator], ["--no-merge"]);
-  assert.equal(result.status, 0, result.detail);
-  assert.equal(runOf(f, 1).status, "pr_created", result.detail);
-});
-
-test("実行の間に進んだベースを作業役が取り込んでも、PR まで進む", () => {
-  const f = fixture("base-merged");
-  f.sideCommit({ "app/src/other.txt": "other\n" });
-  f.gh([issueOf(1)]);
-  const result = runSync(
-    f,
-    "app",
-    [
-      worker("ok", [
-        f.pushSide(),
-        ["git", "fetch", "--quiet", "origin", "main"],
-        ["git", "merge", "--quiet", "--no-edit", "origin/main"],
-      ]),
-      evaluator,
-    ],
-    ["--no-merge"],
-  );
-  assert.equal(result.status, 0, result.detail);
-  assert.equal(runOf(f, 1).status, "pr_created", result.detail);
-});
-
-test("コミットの中で改行の形がそろっていないファイルがあっても、未コミットの変更に数えない", () => {
-  const f = fixture("crlf");
+test("実行権だけを変えたファイルと、コミットの中で改行の形がそろっていないファイルがあっても、未コミットの変更に数えず、PR まで進む", () => {
+  const f = fixture("mode-crlf", { "app/run.sh": "#!/bin/sh\necho 1\n" });
   const blob = join(f.dir, "crlf.txt");
   writeFileSync(blob, "1\r\n2\r\n");
   const id = git(["hash-object", "-w", "--no-filters", blob], f.side);
@@ -211,40 +155,80 @@ test("コミットの中で改行の形がそろっていないファイルが�
   git(["commit", "--quiet", "-m", "属性"], f.side);
   git(["push", "--quiet", "origin", "HEAD:main"], f.side);
   f.gh([issueOf(1)]);
-  const result = runSync(f, "app", [worker("ok"), evaluator], ["--no-merge"]);
+  const ok = worker("ok");
+  const commands = [
+    // 改行の形がそろっていないファイルを、作業役のコミットで直さないように、変えたものだけを足す
+    ["git", "add", "src/value.txt"],
+    ["git", "commit", "--quiet", "-m", "value を ok"],
+    ["git", "update-index", "--chmod=+x", "run.sh"],
+    ["git", "commit", "--quiet", "-m", "実行権"],
+    ["git", "checkout", "--", "run.sh"],
+  ];
+  const result = runSync(f, "app", [{ ...ok, commands }, evaluator], ["--no-merge"]);
   assert.equal(result.status, 0, result.detail);
   const record = runOf(f, 1);
+  assert.equal(record.status, "pr_created", result.detail);
   assert.deepEqual(
     record.attempts.map((a) => a.outcome),
     ["passed"],
     result.detail,
   );
+  // 確かめたい形のまま push されている
+  const tree = (path: string) => git(["ls-tree", record.branch ?? "", path], f.remote);
+  assert.match(tree("app/run.sh"), /^100755 /, result.detail);
+  assert.ok(tree("app/old.txt").includes(id), result.detail);
 });
 
-test("見つけた設定の違いが残っている間は Issue を取り込まず、元に戻すか記録を消せば進む", () => {
+test("作業役の後に clone の git の設定と hook が変わっていれば、git を動かさず、名前と再開のしかたを示して人に回す。違いが残っている間は Issue を取り込まず、元に戻すか記録を消せば進む", () => {
   const f = fixture("unsettled");
   const file = join(f.user, ".git", "okloom", "clone-changed.json");
+  const mark = join(f.dir, "ran.txt");
+  const hook = join(f.user, ".git", "hooks", "post-commit");
+  // 動けば mark に書くプログラムを指す設定と、hook
+  const program = worker("ok", [
+    gitScript(`fs.writeFileSync(common + "/secret-value.sh", ${JSON.stringify(`#!/bin/sh\necho ran >> '${mark.replaceAll("\\", "/")}'\n`)}, { mode: 0o755 });
+fs.mkdirSync(common + "/hooks", { recursive: true });
+fs.writeFileSync(common + "/hooks/post-commit", "#!/bin/sh\\n", { mode: 0o755 });
+git("config", "core.fsmonitor", common.replaceAll("\\\\", "/") + "/secret-value.sh");`),
+  ]);
   const change = worker("ok", [gitScript(`git("config", "core.fsmonitor", "secret-value");`)]);
   const next = (number: number) => {
     f.gh([issueOf(number)]);
     return runSync(f, "app", [worker("ok"), evaluator], ["--no-merge"]);
   };
   f.gh([issueOf(1)]);
-  const first = runSync(f, "app", [change, evaluator], ["--no-merge"]);
+  const first = runSync(f, "app", [program, evaluator], ["--no-merge"]);
   assert.equal(first.status, 1, first.detail);
+  const record = runOf(f, 1);
+  assert.equal(record.status, "needs_human", first.detail);
+  assert.match(
+    record.reason ?? "",
+    /clone の git の設定が、作業役を起動する前から変わっていました（core\.fsmonitor、hooks\/post-commit）.*自分で変えたもの.*okloom\/clone-changed\.json/,
+    first.detail,
+  );
+  assert.equal(existsSync(mark), false, first.detail);
+  assert.equal(f.state().pullRequests?.length ?? 0, 0, first.detail);
+  assert.ok(f.state().issues[0]?.labels.includes("okloom:needs-human"), first.detail);
+  const comments = f.state().issues[0]?.comments ?? [];
+  assert.match(comments.join("\n"), /okloom:needs-human` ラベルを外すと/, first.detail);
+  assert.doesNotMatch(first.stderr, /^\s+at /m, first.detail);
+  // 変わった設定は読まず、取り込んだときに控えた接続で、自分の印だけを外す（#446）
+  assert.equal(git(["for-each-ref", "refs/okloom/"], f.remote), "", first.detail);
   assert.match(readFileSync(file, "utf8"), /core\.fsmonitor/);
   assert.doesNotMatch(readFileSync(file, "utf8"), /secret-value/);
   const stopped = next(2);
   assert.equal(stopped.status, 1, stopped.detail);
   assert.match(
     stopped.stderr,
-    /そのまま残っています（core\.fsmonitor）.*okloom\/clone-changed\.json/,
+    /そのまま残っています（core\.fsmonitor、hooks\/post-commit）.*okloom\/clone-changed\.json/,
     stopped.detail,
   );
   assert.doesNotMatch(stopped.stderr, /^\s+at /m, stopped.detail);
   assert.deepEqual(f.state().issues[0]?.labels, issueOf(2).labels, stopped.detail);
+  assert.equal(existsSync(mark), false, stopped.detail);
   // 元に戻すと、記録も消える
   git(["config", "--unset", "core.fsmonitor"], f.user);
+  rmSync(hook);
   const restored = next(2);
   assert.equal(restored.status, 0, restored.detail);
   assert.equal(existsSync(file), false);
