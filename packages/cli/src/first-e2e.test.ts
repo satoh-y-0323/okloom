@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -20,9 +20,12 @@ import {
   type Breakage,
   breakageProblem,
   checkFirstE2e,
+  type FirstE2eCheckResult,
+  fitBreakage,
   judgeBreak,
   parseBreakages,
 } from "./first-e2e-check.ts";
+import { formatFirstE2ePullRequestBody } from "./init-first-e2e.ts";
 import type { openSandbox } from "./sandbox.ts";
 import type { Project } from "./stack.ts";
 import { declaration as declarationText } from "./testing/first-e2e-fixture.ts";
@@ -115,9 +118,18 @@ test("利用者のデータ：環境変数と ~ を開き、変わったこと�
   assert.match(snapshotUserData(["~"], env).problems.join(), /使えません/);
 });
 
-const run = (cases: E2eRun["cases"]): E2eRun => ({
-  passed: false,
-  label: "落ちる",
+test("利用者のデータ：Windows では、環境変数の名前を大文字小文字を区別せずに読む（#454）", () => {
+  // 起動の前に写した環境は、process.env と違ってふつうのオブジェクトになる
+  const env = { APPDATA: "/data", ProgramData: "/shared" };
+  assert.equal(expandUserPath("%AppData%/x", env, "win32"), "/data/x");
+  assert.equal(expandUserPath("%PROGRAMDATA%/x", env, "win32"), "/shared/x");
+  assert.equal(expandUserPath("$appdata/x", env, "win32"), "/data/x");
+  assert.equal(expandUserPath("%AppData%/x", env, "linux"), null);
+});
+
+const run = (cases: E2eRun["cases"], passed = false): E2eRun => ({
+  passed,
+  label: passed ? "通る" : "落ちる",
   cases,
   outputTail: "",
   userData: [],
@@ -141,6 +153,75 @@ test("壊した結果：起動のテストが通り、狙ったテストが落�
   assert.equal(judgeBreak(d, "adds a memo", run(null)).outcome, "invalid");
 });
 
+test("壊した結果：宣言したテストが落ちたのにコマンドが成功で終われば、「落ちた」とも「判定に使えない」ともしない（#454）", () => {
+  const judge = (start: "pass" | "fail", target: "pass" | "fail") =>
+    judgeBreak(
+      parsed(),
+      "adds a memo",
+      run(
+        [
+          { name: "starts", outcome: start },
+          { name: "adds a memo", outcome: target },
+        ],
+        true,
+      ),
+    ).outcome;
+  assert.equal(judge("pass", "fail"), "swallowed");
+  assert.equal(judge("fail", "fail"), "swallowed");
+  assert.equal(judge("pass", "pass"), "survived");
+  // 結果が書かれないまま成功で終わったときも同じ
+  const missing = judgeBreak(parsed(), "adds a memo", run(null, true));
+  assert.equal(missing.outcome, "swallowed");
+  assert.match(missing.detail, /結果（first-e2e\/results\/junit\.xml）が書かれないか読めないのに/);
+});
+
+test("壊し方の案：ファイルの改行に合わせて当て、当てた後も改行をそろえる（#454）", () => {
+  const multi = { original: "a = 1;\n  save(a);", replacement: "a = 1;\n  skip(a);\n  skip(b);" };
+  const crlf = "{\r\n  a = 1;\r\n  save(a);\r\n}\r\n";
+  assert.deepEqual(fitBreakage(crlf, multi), {
+    count: 1,
+    at: 5,
+    original: "a = 1;\r\n  save(a);",
+    replacement: "a = 1;\r\n  skip(a);\r\n  skip(b);",
+  });
+  // 1 行の案でも、置き換えの改行はファイルに合わせる
+  assert.equal(
+    fitBreakage(crlf, { original: "save(a);", replacement: "x;\ny;" }).replacement,
+    "x;\r\ny;",
+  );
+  // LF のファイルに、CRLF の案
+  const lf = crlf.replaceAll("\r\n", "\n");
+  assert.equal(
+    fitBreakage(lf, { original: "a = 1;\r\n", replacement: "b;\r\n" }).replacement,
+    "b;\n",
+  );
+  // 混ざったファイルは、見つけた所の改行に合わせる。両方の形で見つかれば 1 か所ではない
+  assert.equal(
+    fitBreakage(`x\n${crlf}`, { original: "save(a);", replacement: "x;\ny;" }).replacement,
+    "x;\r\ny;",
+  );
+  assert.equal(fitBreakage(`${lf}${crlf}`, multi).count, 2);
+  // 改行で始まる案を、CRLF の途中に当てない
+  assert.deepEqual(
+    (({ count, at }) => [count, at])(
+      fitBreakage(crlf, { original: "\n  a = 1;", replacement: "" }),
+    ),
+    [1, 1],
+  );
+  // 改行だけの違いは、変えたことにならない
+  const same = fitBreakage(crlf, { original: "a = 1;\n", replacement: "a = 1;\r\n" });
+  assert.equal(same.original, same.replacement);
+  // 改行の混ざった所をまたぐ案は、そのままの文字列で当て、置き換えもそのままにする
+  const mixed = "a;\r\nb;\nc;";
+  assert.deepEqual(fitBreakage(`x\n${mixed}\n`, { original: mixed, replacement: "a;\r\nc;" }), {
+    count: 1,
+    at: 2,
+    original: mixed,
+    replacement: "a;\r\nc;",
+  });
+  assert.equal(fitBreakage(`${mixed}${mixed}`, { original: mixed, replacement: "" }).count, 2);
+});
+
 test("壊し方の案：アプリのファイルの、ちょうど 1 か所だけに当てる", () => {
   const good: Breakage = {
     test: "adds a memo",
@@ -149,7 +230,11 @@ test("壊し方の案：アプリのファイルの、ちょうど 1 か所だ�
     replacement: "a",
     reason: "足さない",
   };
-  const problem = (overrides: Partial<Breakage>, text = "return a + b;", plain = true) =>
+  const problem = (
+    overrides: Partial<Breakage>,
+    text: string | Buffer = "return a + b;",
+    plain = true,
+  ) =>
     breakageProblem({
       breakage: { ...good, ...overrides },
       declaration: parsed(),
@@ -157,7 +242,7 @@ test("壊し方の案：アプリのファイルの、ちょうど 1 か所だ�
       isTest: () => false,
       deny: [],
       plain: () => plain,
-      read: () => text,
+      read: () => (typeof text === "string" ? Buffer.from(text) : text),
     });
   assert.equal(problem({}), null);
   assert.match(problem({}, "a + b; a + b") ?? "", /2 か所/);
@@ -167,6 +252,17 @@ test("壊し方の案：アプリのファイルの、ちょうど 1 か所だ�
   assert.match(problem({ path: "package.json" }) ?? "", /依存の定義/);
   assert.match(problem({ path: ".okloom/config.json" }) ?? "", /設定かテスト/);
   assert.match(problem({ replacement: "a + b" }) ?? "", /変わらない/);
+  assert.equal(problem({ original: "a;\nb;", replacement: "a;" }, "a;\r\nb;\r\n"), null);
+  assert.match(
+    problem({ original: "a;\n", replacement: "a;\r\n" }, "a;\r\nb;\r\n") ?? "",
+    /変わらない/,
+  );
+  const mixed = "a;\r\nb;\nc;";
+  assert.match(problem({ original: mixed, replacement: "a;\nb;\nc;" }, mixed) ?? "", /変わらない/);
+  // UTF-8 として書き戻すとほかの所まで変わるファイル（別の文字コードなど）には当てない。BOM は残るので当てる
+  const latin1 = Buffer.from("return a + b; // caf\u00e9", "latin1");
+  assert.match(problem({}, latin1) ?? "", /UTF-8 として読めない/);
+  assert.equal(problem({}, "\ufeffreturn a + b;"), null);
   assert.deepEqual(parseBreakages({ breakages: [good, { path: 1 }] }), [good]);
   assert.deepEqual(parseBreakages(null), []);
 });
@@ -245,4 +341,91 @@ test("証拠の写しの置き場所がリンクで外を指せば、外のフ�
   assert.equal(result.ok, false);
   assert.match(result.problems.join(), /リンクでプロジェクトの外を指しています/);
   outside.assertKept();
+});
+
+test("PR の本文：E2E の後に止めた worktree の外のプロセスを、未確認とは分けて示す（#454）", () => {
+  const body = (leftovers: FirstE2eCheckResult["leftovers"]) =>
+    formatFirstE2ePullRequestBody({
+      projectPath: ".",
+      base: { branch: "main", commit: "x" },
+      declaration: parsed(),
+      result: { problems: [], unverified: [], breaks: [], intactPasses: 3, leftovers },
+      checks: [],
+      dropped: [],
+      checkConfigs: [],
+      unverified: [],
+      hasConfig: false,
+      platform: "windows",
+      summary: "",
+      evaluation: null,
+      costUsd: null,
+    });
+  const heading = /## E2E の後に止めた、worktree の外のプロセス/;
+  assert.doesNotMatch(body([]), heading);
+  const process = {
+    command: "tool `x` -pipe",
+    foundBy: "job",
+    place: "outside",
+    stopped: true,
+  } as const;
+  const text = body([
+    { run: "1", processes: [{ ...process, pid: 11 }] },
+    { run: "2", processes: [{ ...process, pid: 12 }] },
+  ]);
+  assert.match(text, heading);
+  assert.match(text, /- PID 11: `tool 'x' -pipe`\n/);
+  assert.match(text, /ビルドの道具.*直さなくて.*ブラウザーやアプリなら、E2E の後片付け/);
+  assert.doesNotMatch(text, /PID 12|## 未確認/);
+});
+
+test("証拠は、この回の E2E が作ったか変えたファイルだけを数えて写す（#454）", async () => {
+  const projectAbs = join(dir, "evidence-stale");
+  const results = join(projectAbs, "first-e2e", "results");
+  mkdirSync(results, { recursive: true });
+  writeFileSync(join(projectAbs, "okloom-first-e2e.json"), declarationText());
+  writeFileSync(join(results, "old.png"), "前の回の画像");
+  const verify = (write: () => void) =>
+    verifyFirstE2e({
+      projectAbs,
+      project: {
+        path: ".",
+        desktop: [{ name: "x" }],
+        mobile: [],
+        stacks: [],
+      } as unknown as Project,
+      projectPath: ".",
+      changed: ["okloom-first-e2e.json"],
+      baseFiles: [],
+      tests: [],
+      deny: [],
+      execute: async () => {
+        writeFileSync(
+          join(results, "junit.xml"),
+          '<testsuites><testsuite><testcase name="starts"/><testcase name="adds a memo"/></testsuite></testsuites>',
+        );
+        write();
+        return {
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          spawnError: null,
+          durationMs: 1,
+          outputTail: "",
+        } as never;
+      },
+      timeoutMs: 1000,
+      env: {},
+      say: () => {},
+    });
+  const copied = (name: string) =>
+    existsSync(join(projectAbs, "okloom-first-e2e-evidence", "first-e2e", "results", name));
+  const stale = await verify(() => {});
+  assert.match(stale.problems.join(), /テストの結果のほかの証拠/);
+  assert.equal(copied("old.png"), false);
+  const made = await verify(() => writeFileSync(join(results, "new.png"), "x"));
+  assert.deepEqual(made.problems, []);
+  assert.deepEqual([copied("new.png"), copied("old.png")], [true, false]);
+  const changed = await verify(() => writeFileSync(join(results, "old.png"), "撮り直した画像"));
+  assert.deepEqual(changed.problems, []);
+  assert.deepEqual([copied("new.png"), copied("old.png")], [false, true]);
 });

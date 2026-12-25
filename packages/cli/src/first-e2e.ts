@@ -6,7 +6,7 @@
  *
  * 枠組みや言語の名前はここに書かない。動かし方は出典付きのデータ（e2e-methods.ts）から渡す。
  */
-import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { matchesTestPattern, normalizeRelativePath } from "./config.ts";
@@ -21,14 +21,7 @@ import type { IssueSections } from "./issue.ts";
 import { type JunitCase, outcomeOfCase, parseJunit } from "./junit.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import { isDependencyFile } from "./project-markers.ts";
-import {
-  type Executor,
-  evidenceOf,
-  outcomeOf,
-  snapshot,
-  trackedFiles,
-  verdictLabel,
-} from "./readiness.ts";
+import { type Executor, outcomeOf, verdictLabel } from "./readiness.ts";
 import { isPlainFileInside, staysInside } from "./real-path.ts";
 import { copyInside, freshDirInside, removeInside, writeInside } from "./safe-write.ts";
 import { filesUnder, hasScreen, IMAGE } from "./scaffold.ts";
@@ -323,10 +316,19 @@ export function productionProblems(
 }
 
 /** 利用者のデータの置き場所の環境変数と `~` を開く。開けない名前があれば null */
-export function expandUserPath(path: string, env: NodeJS.ProcessEnv): string | null {
+export function expandUserPath(
+  path: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
   let missing = false;
+  // Windows の環境変数の名前は大文字小文字を区別しない。写した環境（ふつうのオブジェクト）でも同じに読む（#454）
+  const keyOf = (name: string): string =>
+    platform === "win32" && env[name] === undefined
+      ? (Object.keys(env).find((key) => key.toUpperCase() === name.toUpperCase()) ?? name)
+      : name;
   const lookup = (name: string): string => {
-    const value = env[name];
+    const value = env[keyOf(name)];
     if (value === undefined || value === "") missing = true;
     return value ?? "";
   };
@@ -472,6 +474,19 @@ export async function runE2eOnce(input: {
   };
 }
 
+/** 証拠の置き場所のファイルと、その状態（大きさ・更新時刻・ファイルの番号）。前後で比べて、作ったか変えたものを見分ける */
+function evidenceStates(
+  projectAbs: string,
+  evidence: readonly string[],
+): ReadonlyMap<string, string> {
+  const states = new Map<string, string>();
+  for (const file of evidence.flatMap((e) => filesUnder(projectAbs, e.replace(/\/$/, "")))) {
+    const stat = statSync(join(projectAbs, file), { bigint: true, throwIfNoEntry: false });
+    if (stat !== undefined) states.set(file, `${stat.size}:${stat.mtimeNs}:${stat.ino}`);
+  }
+  return states;
+}
+
 export type FirstE2eVerifyResult = { readonly ok: boolean; readonly problems: readonly string[] };
 
 /** 検証ゲートの中の確かめ：宣言・変えたファイル・E2E が 1 回通ること・証拠 */
@@ -522,8 +537,7 @@ export async function verifyFirstE2e(input: {
         ],
       };
   }
-  const tracked = trackedFiles(projectAbs);
-  const before = snapshot(projectAbs);
+  const before = evidenceStates(projectAbs, declaration.evidence);
   say(`E2E: ${declaration.command}\n`);
   const run = await runE2eOnce({ ...input, declaration });
   say(`  → ${run.label}\n`);
@@ -537,21 +551,14 @@ export async function verifyFirstE2e(input: {
       problems.push(`E2E が JUnit XML（${declaration.junit}）を書いていないか、読めません`);
     else problems.push(...caseProblems(declaration, run.cases));
   }
-  const made = evidenceOf(before, snapshot(projectAbs), tracked).flatMap((entry) =>
-    filesUnder(projectAbs, entry.replace(/\/$/, "")),
-  );
-  const files = [
-    ...new Set([
-      ...declaration.evidence.flatMap((entry) => filesUnder(projectAbs, entry.replace(/\/$/, ""))),
-      ...made,
-    ]),
-  ].filter((file) =>
-    declaration.evidence.some((e) => file === e || file.startsWith(e.replace(/\/?$/, "/"))),
-  );
+  // 前の回に残ったファイルは、この回の証拠に数えない（#454）
+  const files = [...evidenceStates(projectAbs, declaration.evidence)]
+    .filter(([file, state]) => before.get(file) !== state)
+    .map(([file]) => file);
   const besides = files.filter((file) => file !== declaration.junit);
   if (besides.length === 0)
     problems.push(
-      `E2E が、テストの結果のほかの証拠（スクリーンショット・応答や出力の記録）を evidence（${declaration.evidence.join("・")}）に書いていません`,
+      `この回の E2E が、テストの結果のほかの証拠（スクリーンショット・応答や出力の記録）を evidence（${declaration.evidence.join("・")}）に書いていません`,
     );
   else if (hasScreen(projectAbs, input.project) && !besides.some((file) => IMAGE.test(file)))
     problems.push("画面のあるアプリなのに、証拠にスクリーンショットの画像がありません");
@@ -651,6 +658,7 @@ export function firstE2eWorkerSection(
     "- アプリ本体のコードは原則変えない。どうしても要るなら最小にし、足した・変えた・消したファイルを `appChanges` にすべて書く（宣言のない変更は検証ゲートが止める）",
     "- いまあるテストは書き換えず、消さない（宣言しても検証ゲートが止める）。型・lint・テストの設定を変えると、PR で分けて示して人に回す",
     "- コマンドはアプリのビルドを含める。Okloom はアプリのソースを変えてからこのコマンドだけを動かすので、古いビルドを使うと、壊しても落ちない E2E と判定する",
+    "- テストが 1 つでも落ちたら、コマンドは 0 以外で終わる。後始末や結果の変換を続けて動かすときも、テストの終了コードを最後に返す（検証ゲートは終了コードで合否を決める。Okloom もアプリを壊して確かめる）",
     "- 起動だけを確かめるテスト（`startup`）と、振る舞いごとのテスト（`behaviors`。1〜5 件）を分ける。起動のテストは、振る舞いのコードが壊れても通るようにする。1 つのテストが落ちても、残りのテストを動かす",
     "- 結果を JUnit XML に書く（`junit`）。testcase の name を、宣言のテストの名前と同じにする。道具が書けなければ null にする（未確認として人に回る）",
     "- 証拠（画面のあるアプリはスクリーンショット、ほかは応答や出力の記録）を `evidence` に書き、新しいディレクトリの中の .gitignore で git の管理から外す",
