@@ -197,7 +197,7 @@ if (text !== "コミット") throw new Error("コミットの中身ではない:
   const calls = readFileSync(join(f.dir, "claude-script.json.calls.jsonl"), "utf8");
   assert.match(
     calls,
-    /setup・check が書き換えました。変更の一部として判定しないでください/,
+    /setup・check が書き換えました。[^"]*変更の一部として判定しないでください/,
     result.detail,
   );
   assert.match(calls, /setup のコマンドを動かし直してください。.*app\/gen\.txt/, result.detail);

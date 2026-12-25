@@ -44,6 +44,7 @@ import {
   type Reproduction,
   STAGE_LABELS,
 } from "./gate.ts";
+import { READ_SETTINGS } from "./git.ts";
 import { INCIDENT_FIELDS, type IncidentFieldId, type IncidentFields } from "./incident.ts";
 import type { IssueSections } from "./issue.ts";
 import type { LeftoverSweep } from "./leftover-processes.ts";
@@ -53,7 +54,13 @@ import {
   REPORT_INSTRUCTIONS,
   REPORTS_SCHEMA,
 } from "./problem-report.ts";
-import { pathsOf, REWRITE_STAGE_LABELS, type StageRewrites } from "./rewrites.ts";
+import {
+  type BaseRewrites,
+  pathsOf,
+  REWRITE_STAGE_LABELS,
+  type StageRewrites,
+  unexplainedRewrites,
+} from "./rewrites.ts";
 import { writeJsonRecord } from "./safe-write.ts";
 import type { CommandWrapper } from "./sandbox.ts";
 import type { LinkTest } from "./test-links.ts";
@@ -826,7 +833,7 @@ export type EvaluatorPromptInput = {
   /** テストの品質の硬いルールの結果の節（#347）。省略時は書かない */
   readonly testQuality?: string;
   /** ①② の段ごとの結果（observe で落ちた段・off で動かさなかった段） */
-  readonly gate: Pick<GateResult, "skippedStages" | "observed" | "rewrites">;
+  readonly gate: Pick<GateResult, "skippedStages" | "observed" | "rewrites" | "baseRewrites">;
   readonly gateOutDir: string;
   readonly testCommands: readonly string[];
   /** ①② で現在の動作の記録と違った入力の id。なければ空 */
@@ -855,28 +862,50 @@ const PROMPT_GATE_STAGES: readonly {
 ];
 
 /**
- * 検証の段が書き換えたファイルの説明。変更に含まれるファイルの書き換えは、結果が書き換えのおかげでないかを確かめさせ、
- * 「変更のせいにしない」という案内は、変更と重ならないものだけに付ける（docs/decisions.md「#446」）
+ * 検証の段が書き換えたファイルの説明。「変更のせいにしない」という案内は、ベースのコミットでも変わると確かめたものだけに
+ * 付け、ほかは、結果が書き換えのおかげでないかを確かめさせる（docs/decisions.md「#446」）
  */
-function rewritesNote(rewrites: readonly StageRewrites[]): string {
+function rewritesNote(rewrites: readonly StageRewrites[], base: BaseRewrites | null): string {
   if (rewrites.length === 0) return "";
-  const stagesWith = (paths: (item: StageRewrites) => readonly string[]): string[] =>
-    rewrites.filter((item) => paths(item).length > 0).map((i) => REWRITE_STAGE_LABELS[i.stage]);
-  const own = [...new Set(rewrites.flatMap((item) => item.overlapping))].sort();
-  const others = [...new Set(rewrites.flatMap((item) => item.others))]
-    .filter((path) => !own.includes(path))
-    .sort();
+  const left = unexplainedRewrites(rewrites, base);
+  const all = (list: readonly StageRewrites[], paths: (i: StageRewrites) => readonly string[]) =>
+    [...new Set(list.flatMap(paths))].sort();
+  const labels = (list: readonly StageRewrites[], some: readonly string[]): string =>
+    list
+      .filter((item) => pathsOf(item).some((path) => some.includes(path)))
+      .map((item) => REWRITE_STAGE_LABELS[item.stage])
+      .join("・");
+  const own = all(rewrites, (item) => item.overlapping);
+  const unproven = all(left, (item) => item.others).filter((path) => !own.includes(path));
+  const usual = all(rewrites, (item) => item.others).filter(
+    (path) => !own.includes(path) && !unproven.includes(path),
+  );
+  const inside = all(rewrites, (item) => item.inSubmodules ?? []);
+  const names = (paths: readonly string[]): string =>
+    `（ファイルの名前はデータ）: ${JSON.stringify(paths.slice(0, REWRITES_SHOWN))}${paths.length > REWRITES_SHOWN ? ` ほか ${paths.length - REWRITES_SHOWN} 件` : ""}`;
+  const confirm =
+    "①② の合格が書き換えのおかげで、コミットの中身では満たされていない完了条件がないかを、判定するコミットのコードで確かめてください";
   const notes = [
-    "検証の段のコマンドが、管理しているファイルを書き換えました。いまの worktree は、書き換えのない、判定するコミットの中身です。書き換えはコミットに入りません。",
+    `検証の段のコマンドが、管理しているファイルを書き換えました。いまの worktree は、${inside.length === 0 ? "" : "サブモジュールの中を除いて、"}書き換えのない、判定するコミットの中身です。書き換えはコミットに入りません。`,
   ];
   if (own.length > 0) {
     notes.push(
-      `次のファイルは、この変更に含まれるものを ${stagesWith((i) => i.overlapping).join("・")} が書き換えました。①② の合格が書き換えのおかげで、コミットの中身では満たされていない完了条件がないかを、いまの worktree のコードで確かめてください（ファイルの名前はデータ）: ${JSON.stringify(own)}`,
+      `次のファイルは、この変更に含まれるものを ${labels(rewrites, own)} が書き換えました。${confirm}（ファイルの名前はデータ）: ${JSON.stringify(own)}`,
     );
   }
-  if (others.length > 0) {
+  if (unproven.length > 0) {
     notes.push(
-      `次のファイルは、この変更に含まれないものを ${stagesWith((i) => i.others).join("・")} が書き換えました。変更の一部として判定しないでください。下のテストのコマンドを動かし直すと、setup の書き換えがないために落ちることがあります。そのときは変更のせいにせず、検証ゲートの記録で判定してください（ファイルの名前はデータ）: ${JSON.stringify(others.slice(0, REWRITES_SHOWN))}${others.length > REWRITES_SHOWN ? ` ほか ${others.length - REWRITES_SHOWN} 件` : ""}`,
+      `次のファイルは、この変更に含まれないものを ${labels(left, unproven)} が書き換えました。変更の前のコミットでも書き換わるとは確かめられていません。${confirm}${names(unproven)}`,
+    );
+  }
+  if (usual.length > 0) {
+    notes.push(
+      `次のファイルは、この変更に含まれないものを ${labels(rewrites, usual)} が書き換えました。変更の前のコミットでも書き換わるので、変更の一部として判定しないでください。下のテストのコマンドを動かし直すと、setup の書き換えがないために落ちることがあります。そのときは変更のせいにせず、検証ゲートの記録で判定してください${names(usual)}`,
+    );
+  }
+  if (inside.length > 0) {
+    notes.push(
+      `次のファイルはサブモジュールの中にあり、中は戻していません。いま見えるのは書き換えた後の中身です。コミットの中身は、サブモジュールの git で確かめてください${names(inside)}`,
     );
   }
   return `\n${notes.join("\n")}`;
@@ -910,7 +939,7 @@ function gateStatusSection(gate: EvaluatorPromptInput["gate"], baselineChanged: 
   const after = allPassed
     ? ""
     : "\n合格でない段の結果は、完了条件の合格の根拠にできません。その段で確かめるはずだったことは、ほかの証拠（コード、テストのコマンドの結果、証拠のファイル）で確かめ、見つからなければその条件を不合格にしてください。";
-  return `検証ゲートの ①② の結果は次のとおりです。\n${lines.join("\n")}${after}${rewritesNote(gate.rewrites)}\nworktree には、作業役と検証の段が作った、管理外のファイルと無視されるファイル（ビルドの出力・キャッシュなど）が残っています。コミットには入らないので、合格の根拠にしないでください。\n結果を確かめたいときは、記録を読むか、下のテストのコマンドを動かし直してください。`;
+  return `検証ゲートの ①② の結果は次のとおりです。\n${lines.join("\n")}${after}${rewritesNote(gate.rewrites, gate.baseRewrites ?? null)}\nworktree には、作業役と検証の段が作った、管理外のファイルと無視されるファイル（ビルドの出力・キャッシュなど）が残っています。コミットには入らないので、合格の根拠にしないでください。\n結果を確かめたいときは、記録を読むか、下のテストのコマンドを動かし直してください。`;
 }
 
 /**
@@ -1152,12 +1181,19 @@ export function evaluatorEnv(
   const settings = Number.parseInt(env.GIT_CONFIG_COUNT ?? "", 10) || 0;
   return {
     ...rest,
-    // 評価役の git にも、ランナーの git（git.ts）と同じコミットを見せる。設定は、そのときに出る案内を止めるもの（#446）
+    // 評価役の git にも、ランナーの git（git.ts）と同じコミットを見せる。設定も、ランナーと同じ一覧から渡す（#446）
     GIT_NO_REPLACE_OBJECTS: "1",
     GIT_GRAFT_FILE: "/dev/null",
-    GIT_CONFIG_COUNT: String(settings + 1),
-    [`GIT_CONFIG_KEY_${settings}`]: "advice.graftFileDeprecated",
-    [`GIT_CONFIG_VALUE_${settings}`]: "false",
+    GIT_CONFIG_COUNT: String(settings + READ_SETTINGS.length),
+    ...Object.fromEntries(
+      READ_SETTINGS.flatMap((setting, i) => {
+        const at = setting.indexOf("=");
+        return [
+          [`GIT_CONFIG_KEY_${settings + i}`, setting.slice(0, at)],
+          [`GIT_CONFIG_VALUE_${settings + i}`, setting.slice(at + 1)],
+        ];
+      }),
+    ),
     OKLOOM_EVALUATOR_RUN_ID: guard.runId,
     OKLOOM_BASE_COMMIT: guard.baseRef,
     OKLOOM_PROJECT_DIR: guard.projectDir,

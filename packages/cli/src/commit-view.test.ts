@@ -9,6 +9,8 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
+  rmdirSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -30,12 +32,14 @@ import {
   openJudgedRepo,
   ownCommit,
   ownMerge,
+  refreshIdents,
   returnToJudged,
   returnToSetup,
   setupChangesOf,
   verifyCommits,
 } from "./commit-view.ts";
 import { GitObjectError } from "./git.ts";
+import { insideSubmodules } from "./submodules.ts";
 import { guardWorktree, WorktreeChangedError } from "./worktree-guard.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "okloom-view-"));
@@ -295,6 +299,16 @@ process.stdin.on("data", (chunk) => (text += chunk)).on("end", () =>
   assert.deepEqual(setupChangesOf(inside), ["lib/l.txt"]);
   assert.deepEqual(await returnToSetup(worktree, inside), []);
   assert.deepEqual(await returnToJudged(worktree, head), []);
+  // 中身のあったサブモジュールが空になれば、違いに数える
+  assert.deepEqual(insideSubmodules(worktree, head, ["a.txt", "lib", "lib/l.txt", "libs"]), [
+    "lib",
+    "lib/l.txt",
+  ]);
+  const away = join(repo, "..", "lib-away");
+  renameSync(join(worktree, "lib"), away);
+  assert.deepEqual(await returnToSetup(worktree, state), ["lib"]);
+  rmdirSync(join(worktree, "lib"));
+  renameSync(away, join(worktree, "lib"));
   // サブモジュールのコミットは git では戻らない。setup が変えたと分かっているときだけ、残して進む
   git(join(worktree, "lib"), "checkout", "--quiet", "--force", "HEAD~1");
   await assert.rejects(returnToSetup(worktree, state), WorktreeChangedError);
@@ -516,6 +530,39 @@ test("中身が同じで、実行権か種類だけが変わったファイル�
   assert.equal(judgedNumstat(at.repo, at.base, head).split("\0").length, 5);
   // submodule からファイルへ
   assert.match(judgedNameStatus(at.repo, head, at.base), /^D\0b\.txt\0T\0link\.txt\0D\0module/);
+});
+
+test("ident の属性のあるファイルの $Id$ の中の書き換えも、書き換えに数えて戻す", async () => {
+  const at = setup({ ".gitattributes": "*.c ident\n" }, { "id.c": "// $Id$\n", "b.txt": "1\n" });
+  const worktree = join(at.repo, "..", "ident");
+  git(at.repo, "worktree", "add", "--quiet", "--detach", worktree, at.head);
+  const file = join(worktree, "id.c");
+  guardWorktree(worktree);
+  // 作業役がコミットしたままの形は、始める前にそろえる
+  writeFileSync(file, "// $Id$\n");
+  refreshIdents(worktree, at.head);
+  const original = readFileSync(file, "utf8");
+  assert.match(original, /\$Id: [0-9a-f]{40} \$/);
+  const state = captureSetupState(worktree, at.head);
+  assert.deepEqual(setupChangesOf(state), []);
+  const id = /[0-9a-f]{40}/.exec(original)?.[0] ?? "";
+  // 同じ大きさの書き換えも見つける
+  for (const text of ["書き換え", "0".repeat(40)]) {
+    writeFileSync(file, original.replace(id, text));
+    assert.deepEqual(await returnToSetup(worktree, state), ["id.c"]);
+    assert.equal(readFileSync(file, "utf8"), original);
+    writeFileSync(file, original.replace(id, text));
+    assert.deepEqual(await returnToJudged(worktree, at.head), ["id.c"]);
+    assert.equal(readFileSync(file, "utf8"), original);
+  }
+  // setup が書き換えたものは、後の段のために残す
+  const setupText = original.replace(id, "setup");
+  writeFileSync(file, setupText);
+  const kept = captureSetupState(worktree, at.head);
+  assert.deepEqual(setupChangesOf(kept), ["id.c"]);
+  writeFileSync(file, original);
+  assert.deepEqual(await returnToSetup(worktree, kept), ["id.c"]);
+  assert.equal(readFileSync(file, "utf8"), setupText);
 });
 
 test("ベースと同じコミットと、中身の同じコミットは、差分なしとして見る", () => {

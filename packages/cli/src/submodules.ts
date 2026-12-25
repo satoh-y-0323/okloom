@@ -9,7 +9,14 @@ import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { join } from "node:path";
 import { withoutCloudCredentials } from "./cloud-env.ts";
-import { GitObjectError, isTreeEntry, parseTree, readObjects, treeOfCommit } from "./git.ts";
+import {
+  type GitObject,
+  GitObjectError,
+  isTreeEntry,
+  parseTree,
+  readObjects,
+  treeOfCommit,
+} from "./git.ts";
 import { isLink, staysInside } from "./real-path.ts";
 import { mustRunGit } from "./worktree-guard.ts";
 
@@ -61,82 +68,160 @@ const blobId = (data: Buffer, oid: string): string =>
     .update(data)
     .digest("hex");
 
-/** 中身がコミットと同じと分かっているファイルの、書き直しを見分ける印と ID */
-const same = new Map<string, string>();
+/** 前に比べた結果。mark は、書き直しを見分ける印と ID */
+const compared = new Map<string, { readonly mark: string; readonly same: boolean }>();
 
-/** コミットの中身のままか */
-function isUnchanged(dir: string, entry: Entry): boolean {
-  const file = join(dir, entry.path);
-  const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
-  if (stat === undefined || !staysInside(dir, file)) return false;
-  if (isLink(file)) {
-    return (
-      entry.mode === "120000" && blobId(Buffer.from(readlinkSync(file)), entry.oid) === entry.oid
-    );
+/** 1 回にまとめて読むファイルの数 */
+const BLOBS_AT_ONCE = 500;
+
+/** コミットの中身のままでないファイル */
+function changedEntries(dir: string, entries: readonly Entry[]): string[] {
+  const changed: string[] = [];
+  /** 中身の ID が合わず、Git LFS の本体かもしれないもの */
+  const rest: { readonly entry: Entry; readonly mark: string }[] = [];
+  const settle = (entry: Entry, mark: string, same: boolean): void => {
+    compared.set(join(dir, entry.path), { mark, same });
+    if (!same) changed.push(entry.path);
+  };
+  for (const entry of entries) {
+    const file = join(dir, entry.path);
+    const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (stat === undefined || !staysInside(dir, file)) {
+      changed.push(entry.path);
+    } else if (isLink(file)) {
+      const id = blobId(Buffer.from(readlinkSync(file)), entry.oid);
+      if (entry.mode !== "120000" || id !== entry.oid) changed.push(entry.path);
+    } else if (!stat.isFile()) {
+      changed.push(entry.path);
+    } else {
+      const mark = [entry.oid, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(" ");
+      const before = compared.get(file);
+      if (before?.mark === mark) {
+        if (!before.same) changed.push(entry.path);
+        continue;
+      }
+      const data = readFileSync(file);
+      const lf = Buffer.from(data.toString("latin1").replaceAll("\r\n", "\n"), "latin1");
+      if (blobId(data, entry.oid) === entry.oid || blobId(lf, entry.oid) === entry.oid) {
+        settle(entry, mark, true);
+      } else {
+        rest.push({ entry, mark });
+      }
+    }
   }
-  if (!stat.isFile()) return false;
-  const mark = [entry.oid, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(" ");
-  if (same.get(file) === mark) return true;
-  const data = readFileSync(file);
-  const matches =
-    blobId(data, entry.oid) === entry.oid ||
-    blobId(Buffer.from(data.toString("latin1").replaceAll("\r\n", "\n"), "latin1"), entry.oid) ===
-      entry.oid ||
-    isLfsContent(dir, entry.oid, data);
-  if (matches) same.set(file, mark);
-  return matches;
+  for (let i = 0; i < rest.length; i += BLOBS_AT_ONCE) {
+    const part = rest.slice(i, i + BLOBS_AT_ONCE);
+    const blobs = readObjects(
+      part.map(({ entry }) => entry.oid),
+      { cwd: dir, env: closedEnv() },
+    );
+    for (const [at, { entry, mark }] of part.entries()) {
+      settle(entry, mark, isLfsContent(blobs[at] ?? null, join(dir, entry.path)));
+    }
+  }
+  return changed;
 }
 
-/** コミットにあるのが Git LFS の参照で、data がその本体か */
-function isLfsContent(dir: string, oid: string, data: Buffer): boolean {
-  const [blob] = readObjects([oid], { cwd: dir, env: closedEnv() });
-  if (blob == null || blob.data.length > 1024) return false;
+/** コミットにあるのが Git LFS の参照で、file がその本体か */
+function isLfsContent(blob: GitObject | null, file: string): boolean {
+  if (blob === null || blob.data.length > 1024) return false;
   const body = /^version https:\/\/git-lfs[\s\S]*^oid sha256:([0-9a-f]{64})$/m.exec(
     blob.data.toString("utf8"),
   )?.[1];
-  return body !== undefined && createHash("sha256").update(data).digest("hex") === body;
+  return (
+    body !== undefined && createHash("sha256").update(readFileSync(file)).digest("hex") === body
+  );
 }
 
-function changedIn(root: string, path: string, commit: string): string[] {
+/** コミットの中のサブモジュールの、場所と指すコミット。コミットの ID で決まるので、このプロセスの間は覚えておく */
+const links = new Map<string, readonly (readonly [path: string, oid: string])[]>();
+
+function gitlinks(worktree: string, commit: string) {
+  const known = links.get(commit);
+  if (known !== undefined) return known;
+  const found = mustRunGit(["ls-tree", "-r", "-z", "--full-tree", commit, "--"], { cwd: worktree })
+    .split("\0")
+    .flatMap((line) => {
+      const [, oid, path] = /^160000 commit ([0-9a-f]+)\t(.+)$/s.exec(line) ?? [];
+      return oid === undefined || path === undefined ? [] : [[path, oid] as const];
+    });
+  links.set(commit, found);
+  return found;
+}
+
+/** paths のうち、サブモジュールそのものか、その中のもの。git では元に戻せない */
+export function insideSubmodules(
+  worktree: string,
+  commit: string,
+  paths: readonly string[],
+): string[] {
+  const found = gitlinks(worktree, commit);
+  return paths.filter((path) =>
+    found.some(([link]) => path === link || path.startsWith(`${link}/`)),
+  );
+}
+
+export type SubmoduleState = {
+  /** 中身の変わっている、追跡しているファイル（worktree のルートから） */
+  readonly changed: readonly string[];
+  /** 中身のあるサブモジュール */
+  readonly filled: readonly string[];
+};
+
+/** path は dir の中のサブモジュール、name はその worktree のルートからの名前 */
+function look(
+  root: string,
+  path: string,
+  commit: string,
+  name: string,
+  filledBefore: ReadonlySet<string>,
+): SubmoduleState {
   const dir = join(root, path);
+  const alone = { changed: [name], filled: [] };
   const stat = lstatSync(dir, { throwIfNoEntry: false });
-  if (stat === undefined) return [];
+  // まだ取り出していない。前に中身があったなら、消された
+  const none = filledBefore.has(name) ? alone : { changed: [], filled: [] };
+  if (stat === undefined) return none;
   // 中身を確かめられないものは、サブモジュールそのものを違いとして挙げる
-  if (isLink(dir) || !stat.isDirectory() || !staysInside(root, dir)) return [path];
+  if (isLink(dir) || !stat.isDirectory() || !staysInside(root, dir)) return alone;
   const names = readdirSync(dir);
-  // まだ取り出していない
-  if (names.length === 0) return [];
-  if (!names.includes(".git")) return [path];
+  if (names.length === 0) return none;
+  if (!names.includes(".git")) return alone;
   try {
-    return entriesOf(dir, commit).flatMap((entry) =>
-      entry.mode === "160000"
-        ? changedIn(dir, entry.path, entry.oid).map((inner) => `${path}/${inner}`)
-        : isUnchanged(dir, entry)
-          ? []
-          : [`${path}/${entry.path}`],
-    );
+    const entries = entriesOf(dir, commit);
+    const files = entries.filter(({ mode }) => mode !== "160000");
+    const inner = entries
+      .filter(({ mode }) => mode === "160000")
+      .map((entry) => look(dir, entry.path, entry.oid, `${name}/${entry.path}`, filledBefore));
+    return {
+      changed: [
+        ...changedEntries(dir, files).map((file) => `${name}/${file}`),
+        ...inner.flatMap(({ changed }) => changed),
+      ],
+      filled: [name, ...inner.flatMap(({ filled }) => filled)],
+    };
   } catch (error) {
-    if (error instanceof GitObjectError) return [path];
+    if (error instanceof GitObjectError) return { ...alone, filled: [name] };
     throw error;
   }
 }
 
 /**
- * コミットの指すサブモジュールの中で、中身の変わっている追跡しているファイル（worktree のルートから）。skip は、指すコミットが
- * もう違うと分かっているサブモジュール
+ * コミットの指すサブモジュールの中の状態。skip は、指すコミットがもう違うと分かっているサブモジュール、filledBefore は、前に
+ * 中身があったサブモジュール（空になっていれば違いに数える）
  */
-export function submoduleChanges(
+export function submoduleState(
   worktree: string,
   commit: string,
   skip: ReadonlySet<string>,
-): string[] {
-  return mustRunGit(["ls-tree", "-r", "-z", "--full-tree", commit, "--"], { cwd: worktree })
-    .split("\0")
-    .flatMap((line) => {
-      const [, oid, path] = /^160000 commit ([0-9a-f]+)\t(.+)$/s.exec(line) ?? [];
-      return oid === undefined || path === undefined || skip.has(path)
-        ? []
-        : changedIn(worktree, path, oid);
-    })
-    .sort();
+  filledBefore: readonly string[],
+): SubmoduleState {
+  const before = new Set(filledBefore);
+  const found = gitlinks(worktree, commit)
+    .filter(([path]) => !skip.has(path))
+    .map(([path, oid]) => look(worktree, path, oid, path, before));
+  return {
+    changed: found.flatMap(({ changed }) => changed).sort(),
+    filled: found.flatMap(({ filled }) => filled),
+  };
 }

@@ -228,7 +228,7 @@ test("E2E の順番は来た順に 1 つずつ渡し、放すまで次に渡さ�
   assert.deepEqual(events, ["a:start", "a:end", "b:start", "b:end", "c:start", "c:end"]);
 });
 
-test("段が書き換えたファイルは、変更に含まれるものを省かずに本文へ載せ、要るならコミットするよう作業役に返す（#446）", () => {
+test("段が書き換えたファイルは、変更に含まれるものを先に本文へ載せ、要るならコミットするよう作業役に返す（#446）", () => {
   const others = Array.from({ length: 30 }, (_, i) => `gen/${i}.txt`);
   const rewrites = [
     { stage: "setup" as const, overlapping: ["src/a.txt"], others },
@@ -237,7 +237,7 @@ test("段が書き換えたファイルは、変更に含まれるものを省�
   const report = formatGateReport({ ...failed, rewrites });
   assert.match(
     report,
-    /- setup（31 件。はじめの 1 件は、この変更に含まれるファイル）：src\/a\.txt、gen\/0\.txt.* ほか 10 件\n- check（1 件）：src\/b\.txt\n/,
+    /- setup（31 件。はじめの 1 件は、この変更に含まれるファイル）：src\/a\.txt、gen\/0\.txt.* ほか 11 件\n- check（1 件）：src\/b\.txt\n/,
   );
   const feedback = formatGateFeedback({ ...failed, rewrites });
   assert.match(feedback, /check が.*要るなら、コミットしてください: src\/b\.txt$/m);

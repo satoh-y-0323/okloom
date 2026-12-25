@@ -3,7 +3,7 @@
  *
  * setup の書き換えは後の段のために残し、ほかの段の書き換えは元に戻す。どちらも判定するコミットには入らないので、実行記録・
  * 標準出力・PR の本文・評価役・作業役への返事に、段ごとに残す。作業役の差分と重なるものは、分けて先に、省かずに出す。
- * 重なるものか、ベースのコミットの setup と check では変わらなかったものがあれば、承認判定の規則 files_rewritten で人に回す
+ * 重なるものか、ベースのコミットの同じ段でも変わると確かめていないものがあれば、承認判定の規則 files_rewritten で人に回す
  */
 
 /** ファイルを書き換えうる段。並びは動かす順 */
@@ -36,12 +36,24 @@ export type StageRewrites = {
   /** 作業役の差分と重なるもの */
   readonly overlapping: readonly string[];
   readonly others: readonly string[];
+  /** 上の 2 つのうち、サブモジュールの中のもの。git では元に戻せない。なければ省略 */
+  readonly inSubmodules?: readonly string[];
 };
 
-/** ベースのコミットの setup と check が書き換えたファイル。動かしていないか、最後まで動かなかった段は null */
+/** ベースのコミットの E2E が書き換えたファイル */
+export type BaseE2eRewrites = {
+  /** 確かめられなければ null（reason に理由） */
+  readonly paths: readonly string[] | null;
+  readonly reason: string | null;
+  readonly durationMs: number;
+};
+
+/** ベースのコミットの段が書き換えたファイル。動かしていないか、最後まで動かなかった段は null */
 export type BaseRewrites = {
   readonly setup: readonly string[] | null;
   readonly check: readonly string[] | null;
+  /** 作業役のコミットの E2E が、差分に含まれないファイルを書き換えたときだけ動かす（gate.ts）。動かしていなければ省略 */
+  readonly e2e?: BaseE2eRewrites;
 };
 
 const unique = (paths: readonly string[]): string[] => [...new Set(paths)].sort();
@@ -51,6 +63,7 @@ export function stageRewrites(
   stage: RewriteStage,
   paths: readonly string[],
   changed: readonly string[],
+  inSubmodules: readonly string[] = [],
 ): StageRewrites {
   const own = new Set(changed);
   const overlaps = (path: string): boolean => {
@@ -64,6 +77,7 @@ export function stageRewrites(
     stage,
     overlapping: all.filter(overlaps),
     others: all.filter((path) => !overlaps(path)),
+    ...(inSubmodules.length === 0 ? {} : { inSubmodules: unique(inSubmodules) }),
   };
 }
 
@@ -80,44 +94,132 @@ export function combineRewrites(list: readonly StageRewrites[]): StageRewrites[]
     const others = unique(same.flatMap((item) => item.others)).filter(
       (path) => !overlapping.includes(path),
     );
-    return overlapping.length + others.length === 0 ? [] : [{ stage, overlapping, others }];
+    const inSubmodules = unique(same.flatMap((item) => item.inSubmodules ?? []));
+    return overlapping.length + others.length === 0
+      ? []
+      : [
+          {
+            stage,
+            overlapping,
+            others,
+            ...(inSubmodules.length === 0 ? {} : { inSubmodules }),
+          },
+        ];
   });
 }
 
+/** 端末と Markdown に出すパス。改行・制御文字・向きを変える文字は、`\u001b` の形の文字にする */
+export function visiblePath(path: string): string {
+  return path.replace(
+    /[\p{Cc}\p{Cf}\u2028\u2029]/gu,
+    (char) => `\\u${(char.codePointAt(0) ?? 0).toString(16).padStart(4, "0")}`,
+  );
+}
+
+/** 段の書き換えと比べる、ベースのコミットの段 */
+const BASE_STAGES = { setup: "setup", check: "check", e2e: "E2E" } as const;
+
+/** 段の書き換えを比べるベースの段と、そこで変わるパス。確かめられていない段があれば confirmed が false */
+function atBase(stage: RewriteStage, base: BaseRewrites | null) {
+  const e2e = base?.e2e;
+  const compared: (keyof typeof BASE_STAGES)[] =
+    stage === "e2e"
+      ? ["e2e"]
+      : stage === "setup" || stage === "check" || e2e === undefined
+        ? ["setup", "check"]
+        : ["setup", "check", "e2e"];
+  const found = compared.map((at) => (at === "e2e" ? e2e?.paths : base?.[at]) ?? null);
+  return {
+    usual: new Set(found.flatMap((paths) => paths ?? [])),
+    confirmed: found.every((paths) => paths !== null),
+    label:
+      compared.length === 1
+        ? BASE_STAGES.e2e
+        : compared.length === 2
+          ? "setup と check"
+          : "setup・check・E2E",
+  };
+}
+
+/** 差分に含まれない書き換えのうち、ベースのコミットでも変わると確かめたものを除いた残り。重なるものはそのまま */
+export function unexplainedRewrites(
+  rewrites: readonly StageRewrites[],
+  base: BaseRewrites | null,
+): StageRewrites[] {
+  return combineRewrites(
+    rewrites.map((item) => {
+      const { usual } = atBase(item.stage, base);
+      return { ...item, others: item.others.filter((path) => !usual.has(path)) };
+    }),
+  );
+}
+
 /**
- * 承認判定で人に回す書き換え（段とパスの 1 行ずつ）。base はベースのコミットで動かした結果で、比べられなければ null
+ * 承認判定で人に回す書き換え（段とパスの 1 行ずつ）。base はベースのコミットで動かした結果で、動かしていなければ null。
+ * 比べられない書き換えは、人に回す
  */
 export function rewritesToReview(
   rewrites: readonly StageRewrites[],
   base: BaseRewrites | null,
 ): string[] {
-  return combineRewrites(rewrites).flatMap(({ stage, overlapping, others }) => {
+  return unexplainedRewrites(rewrites, base).flatMap(({ stage, overlapping, others }) => {
     const label = REWRITE_STAGE_LABELS[stage];
-    const compared = (stage === "setup" || stage === "check") && base?.[stage] != null;
-    const usual = new Set([...(base?.setup ?? []), ...(base?.check ?? [])]);
+    const at = atBase(stage, base);
+    const why = at.confirmed
+      ? `ベースのコミットの ${at.label} では変わらないファイル`
+      : "ベースのコミットでも変わるかを確かめられなかったファイル";
     return [
-      ...overlapping.map((path) => `${label}: ${path}（この変更に含まれるファイル）`),
-      ...others
-        .filter((path) => compared && !usual.has(path))
-        .map(
-          (path) => `${label}: ${path}（ベースのコミットの setup と check では変わらないファイル）`,
-        ),
+      ...overlapping.map((path) => `${label}: ${visiblePath(path)}（この変更に含まれるファイル）`),
+      ...others.map((path) => `${label}: ${visiblePath(path)}（${why}）`),
     ];
   });
 }
 
-/** 人と作業役に見せる一覧。重なるものはすべて、ほかは limit 件まで */
+/** 人と作業役に見せる一覧。重なるものを先に、limit 件まで */
 export function listRewrites(rewrites: StageRewrites, limit: number): string {
-  const { overlapping, others } = rewrites;
-  const shown = [...overlapping, ...others.slice(0, limit)];
-  return `${shown.join("、")}${others.length > limit ? ` ほか ${others.length - limit} 件` : ""}`;
+  const all = pathsOf(rewrites);
+  const shown = all.slice(0, limit).map(visiblePath);
+  return `${shown.join("、")}${all.length > limit ? ` ほか ${all.length - limit} 件` : ""}`;
+}
+
+/** サブモジュールの中のものと、ほかのものに分ける。どちらも、なければ null */
+export function splitSubmodules(item: StageRewrites): {
+  readonly restored: StageRewrites | null;
+  readonly inSubmodules: StageRewrites | null;
+} {
+  const inside = new Set(item.inSubmodules ?? []);
+  const only = (keep: (path: string) => boolean): StageRewrites | null =>
+    combineRewrites([
+      {
+        stage: item.stage,
+        overlapping: item.overlapping.filter(keep),
+        others: item.others.filter(keep),
+      },
+    ])[0] ?? null;
+  return {
+    restored: only((path) => !inside.has(path)),
+    inSubmodules: only((path) => inside.has(path)),
+  };
 }
 
 /** 標準出力に出す 1 行ずつ */
 export function announceRewrites(rewrites: readonly StageRewrites[]): string[] {
-  return rewrites.map((item) =>
-    item.stage === "setup"
-      ? `setup が書き換えたファイルは、判定するコミットに入りません（${listRewrites(item, 5)}）`
-      : `${REWRITE_STAGE_LABELS[item.stage]} が書き換えたファイルを、元に戻しました（${listRewrites(item, 5)}）`,
-  );
+  return rewrites.flatMap((item) => {
+    const label = REWRITE_STAGE_LABELS[item.stage];
+    const { restored, inSubmodules } = splitSubmodules(item);
+    return [
+      ...(restored === null
+        ? []
+        : [
+            item.stage === "setup"
+              ? `setup が書き換えたファイルは、判定するコミットに入りません（${listRewrites(restored, 5)}）`
+              : `${label} が書き換えたファイルを、元に戻しました（${listRewrites(restored, 5)}）`,
+          ]),
+      ...(inSubmodules === null
+        ? []
+        : [
+            `${label} がサブモジュールの中を書き換えました。サブモジュールの中は戻していません（${listRewrites(inSubmodules, 5)}）`,
+          ]),
+    ];
+  });
 }

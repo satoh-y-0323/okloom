@@ -33,7 +33,7 @@ import {
 import { sweepLeftoverProcesses } from "./leftover-processes.ts";
 import { isLink, staysInside } from "./real-path.ts";
 import { linkInside, removeInside, writeInside } from "./safe-write.ts";
-import { closedEnv, submoduleChanges } from "./submodules.ts";
+import { closedEnv, submoduleState } from "./submodules.ts";
 import {
   assertRefsExpected,
   assertWorktreeUnchanged,
@@ -255,7 +255,7 @@ export function assertReadyToPush(worktree: string, base: string, commit: string
 
 /** コミットと中身の違う、管理しているファイル。管理外のファイル（ビルドの出力など）は数えない */
 const trackedChanges = (worktree: string, commit: string): string[] =>
-  worktreeContentStatus(worktree, commit).filter((line) => !line.startsWith("?? "));
+  worktreeContentStatus(worktree, commit, true).filter((line) => !line.startsWith("?? "));
 
 /** worktree を戻せなかった。呼ぶ側は、ほかの WorktreeChangedError と同じに人に回す */
 class RestoreError extends WorktreeChangedError {}
@@ -315,6 +315,8 @@ export type SetupState = {
   readonly files: ReadonlyMap<string, SavedFile>;
   /** サブモジュールの中の、コミットと中身の違うファイル。git では戻せないので、名前だけを控える */
   readonly submoduleFiles: readonly string[];
+  /** 中身のあるサブモジュール。後の段の後に空なら、違いに数える */
+  readonly filledSubmodules: readonly string[];
 };
 
 /** setup が何も変えていない状態（コミットの中身そのもの） */
@@ -322,6 +324,7 @@ export const cleanState = (commit: string): SetupState => ({
   commit,
   files: new Map(),
   submoduleFiles: [],
+  filledSubmodules: [],
 });
 
 /** setup が変えたファイルのパス */
@@ -367,8 +370,8 @@ function changedFiles(worktree: string, commit: string): SetupState["files"] {
 export function captureSetupState(worktree: string, commit: string): SetupState {
   return guarded(() => {
     const files = changedFiles(worktree, commit);
-    const submoduleFiles = submoduleChanges(worktree, commit, new Set(files.keys()));
-    return { commit, files, submoduleFiles };
+    const inside = submoduleState(worktree, commit, new Set(files.keys()), []);
+    return { commit, files, submoduleFiles: inside.changed, filledSubmodules: inside.filled };
   });
 }
 
@@ -393,6 +396,7 @@ export function writeSetupState(worktree: string, state: SetupState): void {
     assertHeadAt(worktree, state.commit);
     dropLinks(worktree);
     clearIndex(worktree, state.commit);
+    for (const path of identChanges(worktree, state.commit)) removeInside(worktree, path);
     mustRunGit(["reset", "--quiet", "--hard", state.commit, "--"], { cwd: worktree });
     for (const [path, saved] of state.files) {
       if (saved.kind === "missing") removeInside(worktree, path);
@@ -404,6 +408,26 @@ export function writeSetupState(worktree: string, state: SetupState): void {
       // 実行できる印は、読める人に付ける
       chmodSync(file, saved.executable ? mode | ((mode & 0o444) >> 2) : mode & ~0o111);
     }
+  });
+}
+
+/** `$Id: … $` の中だけが違うファイル。git は違いと見ないので、reset --hard では書き直されない */
+function identChanges(worktree: string, commit: string): string[] {
+  const idents = ["ls-files", "-z", "--", ":(top,attr:ident)"];
+  if (mustRunGit(idents, { cwd: worktree }) === "") return [];
+  const plain = new Set(worktreeContentStatus(worktree, commit));
+  return trackedChanges(worktree, commit)
+    .filter((line) => !plain.has(line))
+    .map((line) => line.slice(3));
+}
+
+/**
+ * 検証を始める前に呼ぶ。作業役がコミットしたファイルに残った、前のコミットの `$Id: <ID> $` を、判定するコミットから取り出した形に
+ * そろえる。後の段の書き換えと見分けるため
+ */
+export function refreshIdents(worktree: string, commit: string): void {
+  guarded(() => {
+    if (identChanges(worktree, commit).length > 0) writeSetupState(worktree, cleanState(commit));
   });
 }
 
@@ -433,9 +457,14 @@ export async function returnToSetup(worktree: string, state: SetupState): Promis
     }
   });
   const inside = guarded(() =>
-    submoduleChanges(worktree, state.commit, new Set(state.files.keys())),
-  ).filter((path) => !state.submoduleFiles.includes(path));
-  return [...changed, ...inside].sort();
+    submoduleState(
+      worktree,
+      state.commit,
+      new Set(state.files.keys()),
+      state.filledSubmodules,
+    ).changed.filter((path) => !state.submoduleFiles.includes(path)),
+  );
+  return [...new Set([...changed, ...inside])].sort();
 }
 
 /**

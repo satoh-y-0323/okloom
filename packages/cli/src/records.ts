@@ -55,7 +55,12 @@ import {
   type ReportTarget,
 } from "./problem-report.ts";
 import { isPlainFileInside } from "./real-path.ts";
-import { type BaseRewrites, REWRITE_STAGES, type StageRewrites } from "./rewrites.ts";
+import {
+  type BaseE2eRewrites,
+  type BaseRewrites,
+  REWRITE_STAGES,
+  type StageRewrites,
+} from "./rewrites.ts";
 import { writeJsonRecord } from "./safe-write.ts";
 import { SANDBOX_STAGES, type SandboxRecord } from "./sandbox.ts";
 import {
@@ -682,7 +687,8 @@ export type RunRecord = {
    */
   readonly baseCheck?: BaseCheckRecord | null;
   /**
-   * 作業役の前に、ベースのコミットの setup と check が書き換えたファイル（rewrites.ts。#446 で足した項目）。承認判定が、作業役の
+   * 作業役の前にベースのコミットの setup と check が書き換えたファイルと、E2E の書き換えを確かめるために動かしたベースの
+   * コミットの E2E の結果（rewrites.ts。#446 で足した項目）。承認判定が、作業役の
    * コミットでの書き換えと比べる。動かしていない実行と、この項目を足す前の記録は省略
    */
   readonly baseRewrites?: BaseRewrites;
@@ -1008,6 +1014,7 @@ function rewritesAt(object: Json, path: string): StageRewrites[] {
       stage: oneOf(o, "stage", rp, REWRITE_STAGES),
       overlapping: stringsAt(o, "overlapping", rp),
       others: stringsAt(o, "others", rp),
+      ...(o.inSubmodules === undefined ? {} : { inSubmodules: stringsAt(o, "inSubmodules", rp) }),
     };
   });
 }
@@ -1532,11 +1539,21 @@ function stopOf(value: unknown, path: string): StopRecord {
   };
 }
 
+function baseE2eRewritesOf(value: unknown, path: string): BaseE2eRewrites {
+  const o = objectAt(value, path);
+  return {
+    paths: o.paths === null ? null : stringsAt(o, "paths", path),
+    reason: nullableStringAt(o, "reason", path),
+    durationMs: numberAt(o, "durationMs", path),
+  };
+}
+
 function baseRewritesOf(value: unknown, path: string): BaseRewrites {
   const o = objectAt(value, path);
   return {
     setup: o.setup === null ? null : stringsAt(o, "setup", path),
     check: o.check === null ? null : stringsAt(o, "check", path),
+    ...(o.e2e === undefined ? {} : { e2e: baseE2eRewritesOf(o.e2e, `${path}.e2e`) }),
   };
 }
 

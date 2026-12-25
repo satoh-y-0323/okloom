@@ -125,6 +125,7 @@ import {
   executeCommand,
   formatGateFeedback,
   GATE_UNFIXABLE,
+  type GateOptions,
   type GateResult,
   isJudged,
   type JudgedE2eTest,
@@ -297,6 +298,8 @@ import {
   summarizeHistory,
   withStructure,
 } from "./strategy.ts";
+import { insideSubmodules } from "./submodules.ts";
+
 import {
   formatTestQualityFeedback,
   formatTestQualitySection,
@@ -2357,7 +2360,7 @@ async function runAttempts(
   const counted = (paths: readonly string[]): string[] =>
     paths.filter((path) => !isEvidencePath(config, projectDir, path));
   const checkRewrites = counted(await returnToSetup(worktree, baseState));
-  const baseRewrites: BaseRewrites = {
+  let baseRewrites: BaseRewrites = {
     setup: counted(setupChangesOf(baseState)),
     check: baseCheck.record.status === "passed" ? checkRewrites : null,
   };
@@ -2365,6 +2368,15 @@ async function runAttempts(
   await returnToJudged(worktree, baseCommit, setupChangesOf(baseState));
   // ここまでに動いたのはベースのコードだけ。setup が変えた設定も含めて控え、この後の違いを認めない
   watchWorker(worktree, baseCommit);
+  /** ゲートがベースのコミットの E2E も動かして比べたら、その結果を残し、後の回と段で使い回す（#446） */
+  const noteBaseRewrites = (gate: GateResult): void => {
+    if (gate.baseRewrites?.e2e === undefined || baseRewrites.e2e !== undefined) return;
+    baseRewrites = gate.baseRewrites;
+    log.update({ baseRewrites });
+    output.stdout(
+      `E2E が変更に含まれないファイルを書き換えたので、ベースのコミットの E2E でも書き換わるかを確かめました${gate.baseRewrites.e2e.reason === null ? "" : `（確かめられませんでした：${gate.baseRewrites.e2e.reason}）`}\n`,
+    );
+  };
   /** 前の回の検証のコマンドを動かした worktree の状態。動かしていなければ null */
   let judgedBefore: SetupState | null = null;
   for (let attempt = 1; ; attempt++) {
@@ -2483,7 +2495,8 @@ async function runAttempts(
       const restored = counted([...own, ...(await returnToSetup(worktree, setupState))]);
       if (stage === null || restored.length === 0) return;
       const changed = changedPaths(worktree, baseCommit, headCommit);
-      const rewrites = combineRewrites([stageRewrites(stage, restored, changed)]);
+      const inside = insideSubmodules(worktree, headCommit, restored);
+      const rewrites = combineRewrites([stageRewrites(stage, restored, changed, inside)]);
       laterRewrites = combineRewrites([...laterRewrites, ...rewrites]);
       announce(rewrites);
     };
@@ -2720,6 +2733,10 @@ async function runAttempts(
       reproduction,
       sandbox,
       sandboxProbe,
+      // ベースにまだ動かす E2E がないものは、比べずに人に回す（#446）
+      ...(poc === null && scaffold === null && firstE2e === null
+        ? { baseRewrites: { known: baseRewrites, remainingMs: sandboxProbe.remainingMs } }
+        : {}),
       // PoC の試作・新規アプリの骨組み・最初の E2E は、ランナーが組んだ設定で動かす（decisions.md「#344」「#346」「#432」）
       ...(poc === null && scaffold === null && firstE2e === null ? {} : { config }),
     }).catch(notFinished(null));
@@ -2729,6 +2746,7 @@ async function runAttempts(
     if (sandboxProbe.record !== null && log.record.sandboxProbe === undefined) {
       log.update({ sandboxProbe: sandboxProbe.record });
     }
+    noteBaseRewrites(gate);
     // サンドボックスの記録を、PR の本文と人に回すときに読めるよう、ゲートのたびに書き直す（#348）
     saveSandbox();
     announce(gate.rewrites);
@@ -2955,7 +2973,11 @@ async function runAttempts(
           baseRef: baseCommit,
           headCommit,
           projectDir,
-          gate: { ...gate, rewrites: combineRewrites([...gate.rewrites, ...laterRewrites]) },
+          gate: {
+            ...gate,
+            rewrites: combineRewrites([...gate.rewrites, ...laterRewrites]),
+            baseRewrites: scaffold === null ? baseRewrites : null,
+          },
           ...(quality === null ? {} : { testQuality: formatTestQualitySection(quality) }),
           // 作業役のテストの紐づけ（#347 の 4 つ目）。enforce なら紐づかないテストを不合格に数える
           ...(quality?.links?.status === "listed" && quality.links.tests.length > 0
@@ -3298,8 +3320,10 @@ async function runAttempts(
             output,
             e2eTurn: context.e2eTurn,
             sandbox,
+            baseRewrites: { known: baseRewrites, remainingMs: sandboxProbe.remainingMs },
           });
           if (!updated.ok) return handOff(updated.reason);
+          noteBaseRewrites(updated.gate);
           // 記録し直した後の ①② は再現テストを動かさないので、確かめた結果を PR の本文に残すため引き継ぐ
           finalGate = {
             ...updated.gate,
@@ -3513,6 +3537,7 @@ type RecordIntendedOptions = {
   readonly output: Output;
   readonly e2eTurn: E2eTurn | undefined;
   readonly sandbox: SandboxSession;
+  readonly baseRewrites: GateOptions["baseRewrites"];
 };
 
 /**
@@ -3611,6 +3636,7 @@ async function recordIntendedChanges(
     judgedE2eTests: options.judgedE2eTests,
     e2eTurn: options.e2eTurn,
     sandbox: options.sandbox,
+    baseRewrites: options.baseRewrites,
   });
   if (!gate.ok) {
     return {
@@ -3618,7 +3644,11 @@ async function recordIntendedChanges(
       reason: `現在の動作の記録を記録し直した後の検証ゲートで落ちました（${STAGE_LABELS[gate.failure.stage]}、${gate.failure.kind}）: ${gate.failure.reason}`,
     };
   }
-  const rewrites = combineRewrites([...gate.rewrites, stageRewrites("baseline", rewritten, own)]);
+  const inside = insideSubmodules(worktree, commit, rewritten);
+  const rewrites = combineRewrites([
+    ...gate.rewrites,
+    stageRewrites("baseline", rewritten, own, inside),
+  ]);
   return {
     ok: true,
     gate: { ...gate, rewrites },
@@ -3873,6 +3903,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
       runDir,
       e2e,
       recordedBaseline: context.baselineUpdate?.recorded ?? null,
+      baseRewrites: log.record.baseRewrites ?? null,
       judgedE2eTests: context.judgedE2eTests,
       vulnerability: summary.vulnerability ?? null,
       trailers: formatVerificationTrailers(verification),

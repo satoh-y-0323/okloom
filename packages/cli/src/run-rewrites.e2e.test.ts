@@ -1,57 +1,23 @@
 /**
- * 検証の段（setup・check）が管理しているファイルを書き換えたときの、記録・作業役と評価役への伝え方・承認判定と、元に戻せない
+ * 検証の段（setup・check・E2E）が管理しているファイルを書き換えたときの、記録・作業役と評価役への伝え方・承認判定と、元に戻せない
  * ときの人への回し方の E2E（docs/decisions.md「#446」）。共通の準備は testing/merge-e2e-fixture.ts
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { test } from "node:test";
 import { LABEL_NEEDS_HUMAN, LABEL_NEEDS_REVIEW } from "./forge.ts";
-import type { CliRun } from "./testing/cli-run.ts";
-import type { FakeCall, FakeRun } from "./testing/fake-claude.ts";
+import type { FakeRun } from "./testing/fake-claude.ts";
 import {
   CHECK,
   configOf,
   describeMerge,
   evaluator,
-  type Fixture,
   fixture,
   issueOf,
   runOf,
   runSync,
   worker,
 } from "./testing/merge-e2e-fixture.ts";
-
-/** value のほかに、ファイルを足す作業役 */
-const workerWith = (value: string, files: Record<string, string>): FakeRun => {
-  const base = worker(value);
-  return { ...base, writeFiles: { ...base.writeFiles, ...files } };
-};
-const callsOf = (f: Fixture): FakeCall[] =>
-  readFileSync(join(f.dir, "claude-script.json.calls.jsonl"), "utf8")
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line) as FakeCall);
-
-/** 合格したが、規則 files_rewritten で人に回り、マージしていない。当たった項目を返す */
-function rewrittenItems(f: Fixture, result: CliRun): readonly string[] {
-  const record = runOf(f, 1);
-  assert.equal(record.status, "pr_created", result.detail);
-  assert.equal(record.merge, null, result.detail);
-  const [pr] = f.state().pullRequests ?? [];
-  assert.deepEqual(pr?.labels, [LABEL_NEEDS_REVIEW], result.detail);
-  assert.deepEqual(
-    record.approval?.hits.map((hit) => hit.rule),
-    ["files_rewritten"],
-    result.detail,
-  );
-  const items = record.approval?.hits[0]?.items ?? [];
-  for (const item of items) assert.ok(pr?.body.includes(item), result.detail);
-  return items;
-}
-
-const write = (path: string, text: string) =>
-  `require("node:fs").writeFileSync(${JSON.stringify(path)}, ${JSON.stringify(text)});\n`;
+import { callsOf, rewrittenItems, workerWith, write } from "./testing/rewrites-e2e-fixture.ts";
 
 test("check が、この変更に含まれるファイルを書き換えたら、元に戻して知らせ、評価役に確かめさせ、合格しても人に回す", () => {
   const f = fixture("own-file");
@@ -97,7 +63,7 @@ if (fs.existsSync("extra.json")) fs.writeFileSync("gen.txt", "extra\\n");
   assert.deepEqual(runOf(f, 1).baseRewrites, { setup: [], check: [] }, result.detail);
 });
 
-test("setup が多くのファイルを書き換えても、この変更に含まれるファイルは省かずに出し、人に回す", () => {
+test("setup が多くのファイルを書き換えても、この変更に含まれるファイルを先に出し、人に回す", () => {
   const names = Array.from({ length: 60 }, (_, i) => `a/${String(i).padStart(2, "0")}.txt`);
   const f = fixture(
     "many-files",

@@ -78,7 +78,14 @@ import {
 } from "./remote-lock.ts";
 import { fetchBranch } from "./repo-remote.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
-import { announceRewrites, pathsOf, rewritesToReview, type StageRewrites } from "./rewrites.ts";
+import {
+  announceRewrites,
+  type BaseRewrites,
+  pathsOf,
+  rewritesToReview,
+  type StageRewrites,
+  unexplainedRewrites,
+} from "./rewrites.ts";
 import { type SandboxSession, sandboxOutsideItems, sandboxUnverifiedItems } from "./sandbox.ts";
 import { CacheUnusableError } from "./sandbox-cache.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
@@ -488,6 +495,8 @@ export type AutoMergeOptions = {
    * 保護されたパスの変更に数えない。記録し直していなければ null
    */
   readonly recordedBaseline: RecordedBaseline | null;
+  /** 実行を始めたときのベースのコミットで、検証の段が書き換えたファイル（rewrites.ts） */
+  readonly baseRewrites: BaseRewrites | null;
   /**
    * 評価役が Issue の求める変化と判定した E2E のテストの変更（decisions.md「M4 #88」）。①② を回し直すとき、
    * 中身が同じなら保護されたパスの変更に数えない。最新のベースと混ざって中身が変われば、保護されたパスで落ちて人に回る
@@ -726,6 +735,7 @@ async function mergeRounds(
       let e2e = options.e2e;
       // スマホの E2E で動かせなかった OS（M7 #235）。run の承認判定で人に回るので、ここに来るのは ①② をやり直したときだけ
       let rewrites: readonly StageRewrites[] = [];
+      let latestBase: BaseRewrites | null = null;
       let unverifiedPlatforms: readonly { platform: string; reason: string }[] = [];
       if (isAncestor(base, prCommit, worktree)) {
         // PR はベースの先端を含んでいる。このコミットはもう ①② に合格している
@@ -787,6 +797,10 @@ async function mergeRounds(
           judgedE2eTests: options.judgedE2eTests,
           e2eTurn: options.e2eTurn,
           sandbox: options.sandbox?.session ?? null,
+          baseRewrites: {
+            known: options.baseRewrites,
+            remainingMs: () => Number.POSITIVE_INFINITY,
+          },
         });
         gateSummary = summarizeGate(gateDir, gate);
         for (const line of announceRewrites(gate.rewrites)) {
@@ -804,6 +818,7 @@ async function mergeRounds(
         }
         // この後の判定・push・次の取り込みは、setup の書き換えのないコミットの中身で進める
         rewrites = gate.rewrites;
+        latestBase = gate.baseRewrites ?? null;
         const fromSetup = rewrites.filter(({ stage }) => stage === "setup").flatMap(pathsOf);
         await returnToJudged(worktree, commit, fromSetup);
         e2e = {
@@ -835,8 +850,11 @@ async function mergeRounds(
         // 回し直した ①② でサンドボックスの外で動かしたコマンドがあれば人に回す（#372）
         sandboxOutside: sandboxOutsideItems(options.sandbox?.session.record()),
         sandboxUnverified: sandboxUnverifiedItems(options.sandbox?.session.record()),
-        // 回し直した ①② の書き換え。最新のベースだけで動かした結果はないので、差分と重なるものだけを見る（#446）
-        filesRewritten: rewritesToReview(rewrites, null),
+        // 回し直した ①② の書き換え。実行を始めたときのベースで説明できないものは、最新のベースと比べる（#446）
+        filesRewritten: rewritesToReview(
+          unexplainedRewrites(rewrites, options.baseRewrites),
+          latestBase,
+        ),
         modes: config.modes,
         profile: config.profile,
         // 障害の重大度とセキュリティの事案は、いまのラベルで決め直す（M6 #199）

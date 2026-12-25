@@ -57,6 +57,7 @@ import {
   commitIdsOf,
   judgedNameStatus,
   judgedNumstat,
+  refreshIdents,
   returnToSetup,
   type SetupState,
   setupChangesOf,
@@ -102,16 +103,20 @@ import { productionCommandsIn } from "./production-commands.ts";
 import { isLink, staysInside } from "./real-path.ts";
 import { createOutputRedactor, StreamRedactor } from "./redact.ts";
 import {
+  type BaseRewrites,
   combineRewrites,
   listRewrites,
   pathsOf,
   REWRITE_STAGE_LABELS,
   type StageRewrites,
+  splitSubmodules,
   stageRewrites,
+  unexplainedRewrites,
 } from "./rewrites.ts";
 import { copyInside, makeDirInside, openLog, writeJsonRecord } from "./safe-write.ts";
 import type { CommandWrapper, SandboxFailureNote, SandboxSession } from "./sandbox.ts";
 import { type SandboxClue, sharedClues } from "./sandbox-signs.ts";
+import { insideSubmodules } from "./submodules.ts";
 import {
   assertWorktreeUnchanged,
   checkedCwd,
@@ -272,6 +277,14 @@ export type GateOptions = {
    * 理由に添える
    */
   readonly sandboxProbe?: SandboxProbe | undefined;
+  /**
+   * 段の書き換えと比べる、ベースのコミットの結果（rewrites.ts。docs/decisions.md「#446」）。渡せば、E2E が差分に含まれない
+   * ファイルを書き換えたときに、ベースのコミットの E2E も動かして確かめる。baseMoved なら known は取り込む前のベースの結果で、
+   * それで説明できない書き換えがあるときに、いまのベースの setup・check・E2E を動かす。省略時は確かめない
+   */
+  readonly baseRewrites?:
+    | { readonly known: BaseRewrites | null; readonly remainingMs: () => number }
+    | undefined;
   /** 上限の値と確かめ方の差し替え（テスト用。bounded-child.ts） */
   readonly limits?: ExecuteOptions["limits"];
 };
@@ -480,6 +493,8 @@ type GateResultBase = {
   readonly commands: readonly CommandRun[];
   /** setup・check・E2E が書き換えた、管理しているファイル（rewrites.ts。#446）。setup の分は、後の段を動かす間も残した */
   readonly rewrites: readonly StageRewrites[];
+  /** 書き換えと比べる、ベースのコミットの結果。GateOptions の baseRewrites を渡したときだけある */
+  readonly baseRewrites?: BaseRewrites | null;
   /** 集めた証拠。E2E が落ちたときも、作業役が原因を読めるよう集める */
   readonly evidence: readonly EvidenceFile[];
   /**
@@ -863,6 +878,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   let mobilePlatforms: GateResultBase["mobilePlatforms"] = null;
   let setupState: SetupState = cleanState(options.headCommit ?? "");
   let rewrites: readonly StageRewrites[] = [];
+  let baseRewrites: BaseRewrites | null = options.baseRewrites?.known ?? null;
 
   const finish = (failure: GateFailure | null): GateResult => {
     const finishedAt = new Date();
@@ -880,6 +896,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       observed,
       commands,
       rewrites,
+      ...(options.baseRewrites === undefined ? {} : { baseRewrites }),
       evidence,
       baselineChanges,
       e2eTestChanges,
@@ -1030,6 +1047,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     );
   }
   passedStages.push("worktree");
+  refreshIdents(worktreeDir, headCommit);
   // 残っていた証拠（作業役が手元で動かした E2E や前の実行の出力）を、どのコマンドにも見せない
   const linked = removeEvidence(worktreeDir, projectAbs, config);
   if (linked !== null) {
@@ -1370,7 +1388,76 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   const noteRewrites = (stage: CommandStage, paths: readonly string[]): void => {
     const counted = paths.filter((path) => !isEvidencePath(config, options.projectDir, path));
     const own = changes.map(({ path }) => path);
-    rewrites = combineRewrites([...rewrites, stageRewrites(stage, counted, own)]);
+    const inside = insideSubmodules(worktreeDir, headCommit, counted);
+    rewrites = combineRewrites([...rewrites, stageRewrites(stage, counted, own, inside)]);
+  };
+  /** ベースのコミットの setup・check・E2E を、作業役のコミットと同じ順に 1 回ずつ動かし、書き換えたファイルを返す */
+  const rewritesAtBase = async (remainingMs: () => number): Promise<BaseRewrites> => {
+    const begin = Date.now();
+    let setup: string[] | null = null;
+    let check: string[] | null = null;
+    const done = (paths: string[] | null, reason: string | null): BaseRewrites => ({
+      setup,
+      check,
+      e2e: { paths, reason, durationMs: Date.now() - begin },
+    });
+    if (remainingMs() <= 0) return done(null, "Issue の時間の上限に達しました");
+    const made = addBaseWorktree(worktreeDir, options.baseRef);
+    if (!made.ok) return done(null, made.error);
+    const { baseDir, scratch } = made;
+    const scope = outer?.scope("group") ?? null;
+    const counted = (paths: readonly string[]): string[] =>
+      paths.filter((path) => !isEvidencePath(config, options.projectDir, path));
+    try {
+      const at = {
+        cwd: resolve(baseDir, options.projectDir),
+        sink: [],
+        logPrefix: "rewrites-base-",
+        sandbox: scope,
+        base: true,
+      };
+      let state = cleanState(options.baseRef);
+      for (const [stage, list] of stages) {
+        if (modeOf(stage) === "off") {
+          if (stage === "check") check = [];
+          continue;
+        }
+        const release =
+          stage === "e2e" && options.e2eTurn !== undefined ? await options.e2eTurn() : null;
+        let failure: GateFailure | null;
+        try {
+          const limit = options.timeoutMs?.[stage] ?? config.commandTimeoutSeconds * 1000;
+          const timeoutMs = Math.max(1, Math.min(limit, remainingMs()));
+          failure = await runCommands(stage, list, timeoutMs, "", at);
+        } finally {
+          release?.();
+        }
+        if (stage === "setup") {
+          if (failure !== null) {
+            return done(null, `ベースのコミットで setup が落ちました: ${failure.reason}`);
+          }
+          state = captureSetupState(baseDir, options.baseRef);
+          setup = counted(setupChangesOf(state));
+          continue;
+        }
+        const paths = counted(await returnToSetup(baseDir, state));
+        // check が落ちても、E2E は続けて動かす。作業役のコミットの check が落ちるかは、上の段で見ている
+        if (stage === "check") {
+          if (failure === null) check = paths;
+        } else {
+          return failure === null
+            ? done(paths, null)
+            : done(null, `ベースのコミットで E2E が落ちました: ${failure.reason}`);
+        }
+      }
+      return done([], null);
+    } catch (error) {
+      if (!(error instanceof WorktreeChangedError)) throw error;
+      return done(null, error.message);
+    } finally {
+      scope?.release();
+      removeTempWorktree(worktreeDir, baseDir, scratch);
+    }
   };
   for (const [stage, list] of stages) {
     const mode = modeOf(stage);
@@ -1445,6 +1532,25 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     if (!observed.some((o) => o.stage === "e2e")) observed.push(missing);
   } else if (!observed.some((o) => o.stage === "e2e")) {
     passedStages.push("evidence");
+  }
+
+  // 差分に含まれない書き換えが、変更に関係なくいつも起きるものかを、ベースのコミットで確かめる（#446）
+  if (options.baseRewrites !== undefined) {
+    const { known, remainingMs } = options.baseRewrites;
+    if (options.baseMoved === true) {
+      const left = unexplainedRewrites(rewrites, known).some(({ others }) => others.length > 0);
+      baseRewrites = left ? await rewritesAtBase(remainingMs) : null;
+    } else if (
+      known?.e2e === undefined &&
+      rewrites.some(({ stage, others }) => stage === "e2e" && others.length > 0)
+    ) {
+      const { e2e } = await rewritesAtBase(remainingMs);
+      baseRewrites = {
+        setup: known?.setup ?? null,
+        check: known?.check ?? null,
+        ...(e2e === undefined ? {} : { e2e }),
+      };
+    }
   }
 
   // 8. 再現テスト（障害の Issue だけ。modes によらず enforce。decisions.md「M6 #200」）
@@ -1659,10 +1765,22 @@ function collectEvidence(
 
 /** 作業役への返事に書く、段が書き換えて元に戻したファイル */
 export function rewriteFeedback(rewrites: readonly StageRewrites[]): string[] {
-  return rewrites.map(
-    (item) =>
-      `${REWRITE_STAGE_LABELS[item.stage]} が次の管理しているファイルを書き換えたので、コミットの中身に戻しました。書き換えた中身が要るなら、コミットしてください${item.stage === "setup" ? "（起動のときに知らせた、いつも書き換わるファイルは、コミットに入れません）" : ""}: ${listRewrites(item, REWRITES_SHOWN)}`,
-  );
+  return rewrites.flatMap((item) => {
+    const label = REWRITE_STAGE_LABELS[item.stage];
+    const { restored, inSubmodules } = splitSubmodules(item);
+    return [
+      ...(restored === null
+        ? []
+        : [
+            `${label} が次の管理しているファイルを書き換えたので、コミットの中身に戻しました。書き換えた中身が要るなら、コミットしてください${item.stage === "setup" ? "（起動のときに知らせた、いつも書き換わるファイルは、コミットに入れません）" : ""}: ${listRewrites(restored, REWRITES_SHOWN)}`,
+          ]),
+      ...(inSubmodules === null
+        ? []
+        : [
+            `${label} がサブモジュールの中の次のファイルを書き換えました。サブモジュールの中は戻していないので、書き換えた後の中身のままです: ${listRewrites(inSubmodules, REWRITES_SHOWN)}`,
+          ]),
+    ];
+  });
 }
 
 /** 不合格の理由を、作業役に渡す文章にする（やり直しのプロンプトに入れる） */
@@ -1738,7 +1856,7 @@ function cell(text: string): string {
 /** PR の本文に載せる再現テストの出力の末尾の長さ */
 const REPRO_TAIL_CHARS = 2_000;
 
-/** 並べる、検証の段が書き換えたファイルの数。この変更と重なるものは、数えずにすべて並べる */
+/** 並べる、検証の段が書き換えたファイルの数。全体は gate.json の rewrites にある */
 const REWRITES_SHOWN = 20;
 
 /** PR の本文の既定の上限。GitHub の本文の上限（65,536 文字）から、ほかの記述の分を残す */
@@ -1775,7 +1893,8 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
       ...result.rewrites.map((item) => {
         const list = cell(listRewrites(item, REWRITES_SHOWN));
         const own = item.overlapping.length;
-        return `- ${REWRITE_STAGE_LABELS[item.stage]}（${pathsOf(item).length} 件${own === 0 ? "" : `。はじめの ${own} 件は、この変更に含まれるファイル`}）：${list}`;
+        const inside = item.inSubmodules?.length ?? 0;
+        return `- ${REWRITE_STAGE_LABELS[item.stage]}（${pathsOf(item).length} 件${own === 0 ? "" : `。はじめの ${own} 件は、この変更に含まれるファイル`}${inside === 0 ? "" : `。サブモジュールの中の ${inside} 件は、戻していない`}）：${list}`;
       }),
       "",
     );

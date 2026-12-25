@@ -1220,7 +1220,11 @@ function fetchMissingObjects(
  * コミットの中身と作業ツリーの違い（git.ts の contentStatus）。sparse checkout の決まりで取り出さないファイルは、違いに
  * 数えない（決まりが控えたときのままかは、git を動かす前に確かめる）
  */
-export function worktreeContentStatus(worktree: string, commit: string): string[] {
+export function worktreeContentStatus(
+  worktree: string,
+  commit: string,
+  exactIdent = false,
+): string[] {
   assertWorktreeUnchanged(worktree);
   const scratch = openScratchFor(worktree);
   try {
@@ -1234,6 +1238,7 @@ export function worktreeContentStatus(worktree: string, commit: string): string[
         }),
       worktreeOf(worktree)?.sparse !== null,
       scratch.dir,
+      exactIdent,
     );
   } finally {
     scratch.close();
