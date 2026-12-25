@@ -30,24 +30,22 @@ const LAUNCHERS = new Set([
 
 /** プログラムを変数で渡して起動する所と、そのプログラム。git を起動するなら、ここに足さずに runGit を使う */
 const VARIABLE_PROGRAMS: Readonly<Record<string, string>> = {
-  "baseline.ts: command": "記録の対象のコマンド（設定）",
   "claude.ts: invocation.file": "claude",
   "claude.ts: wrapped === null ? invocation.file : wrapped.command":
     "claude（サンドボックスで包んだもの）",
   "compare.ts: process.execPath": "比べるハーネスの okloom",
-  "eval.ts: launched": "事例の check のコマンド",
-  "gate.ts: launched": "設定のコマンド",
   "git.ts: call.file": "git の起動の入り口",
   "github.ts: file": "gh",
   "gitlab.ts: file": "glab",
   "investigation.ts: program as string": "調査キットの情報源のコマンド（設定）",
+  "leftover-processes.ts: command":
+    "設定のコマンド・記録の対象・事例の check・ステージングのコマンド",
   "limited-command.ts: command": "設定の check",
   "mobile-platforms.ts: command": "simctl・adb・emulator",
   "poc-run.ts: command": "片付けのコマンド（設定）",
   'quality-tool-run.ts: launched ?? (viaShell ? [program, ...args].map(quoteForCmd).join(" ") : program)':
     "テストの品質の道具",
   "sandbox.ts: command": "srt で包んだ確かめのコマンド",
-  "staging.ts: command": "ステージングのコマンド（設定）",
   "unattended-git.ts: call.file": "git.ts の gitInvocation で決めた git",
 };
 

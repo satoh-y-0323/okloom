@@ -471,7 +471,8 @@ export async function measurePerf(input: {
                 }),
               },
         );
-        wallMs += now() - started;
+        // Windows は、コマンドを見張りに入れる時間を除いた、コマンドの側の時間を使う（decisions.md「#441」）
+        wallMs += exit.elapsedMs ?? now() - started;
       } finally {
         wrapped?.finish();
       }

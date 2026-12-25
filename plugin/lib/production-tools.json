@@ -52,7 +52,9 @@
     "cdktf-cli": "cdktf",
     "@railway/cli": "railway",
     "code-push-cli": "code-push",
-    "appcenter-cli": "appcenter"
+    "appcenter-cli": "appcenter",
+    "@changesets/cli": "changeset",
+    "awsebcli": "eb"
   },
   "tools": [
     {
@@ -2595,6 +2597,144 @@
           "url": "https://developer.hashicorp.com/terraform/cdktf/cli-reference/commands",
           "title": "HashiCorp: CDKTF CLI commands",
           "retrievedAt": "2026-12-24"
+        }
+      ]
+    },
+    {
+      "id": "lerna",
+      "kind": "package",
+      "commands": ["lerna"],
+      "unknown": "pass",
+      "stop": ["publish"],
+      "stopUnless": [
+        {
+          "words": ["version"],
+          "unless": [
+            {
+              "options": ["--no-push"]
+            }
+          ]
+        }
+      ],
+      "effect": "パッケージを公開するか、コミットとタグを送ります",
+      "instead": "lerna run・lerna changed・lerna version --no-push を使ってください",
+      "sources": [
+        {
+          "url": "https://github.com/lerna/lerna/blob/main/libs/commands/publish/README.md",
+          "title": "Lerna: lerna publish",
+          "retrievedAt": "2026-12-25"
+        },
+        {
+          "url": "https://github.com/lerna/lerna/blob/main/libs/commands/version/README.md",
+          "title": "Lerna: lerna version（--no-push）",
+          "retrievedAt": "2026-12-25"
+        }
+      ]
+    },
+    {
+      "id": "changesets",
+      "kind": "package",
+      "commands": ["changeset"],
+      "unknown": "pass",
+      "stop": ["publish"],
+      "effect": "パッケージを公開します",
+      "instead": "changeset add・changeset status・changeset version を使ってください",
+      "sources": [
+        {
+          "url": "https://github.com/changesets/changesets/blob/main/docs/guide/cli.md",
+          "title": "Changesets: CLI",
+          "retrievedAt": "2026-12-25"
+        }
+      ]
+    },
+    {
+      "id": "semantic-release",
+      "kind": "package",
+      "commands": ["semantic-release"],
+      "unknown": "stop",
+      "bare": "stop",
+      "unless": [
+        {
+          "options": ["-d", "--dry-run", "-v", "--version", "-h", "--help"]
+        }
+      ],
+      "effect": "版のタグを送り、パッケージとリリースを公開します",
+      "instead": "semantic-release --dry-run を使ってください",
+      "sources": [
+        {
+          "url": "https://semantic-release.gitbook.io/semantic-release/usage/configuration",
+          "title": "semantic-release: Configuration（--dry-run）",
+          "retrievedAt": "2026-12-25"
+        }
+      ]
+    },
+    {
+      "id": "goreleaser",
+      "kind": "package",
+      "commands": ["goreleaser"],
+      "unknown": "pass",
+      "stop": ["publish", "announce", "continue"],
+      "stopUnless": [
+        {
+          "words": ["release", "r"],
+          "unless": [
+            {
+              "options": ["--snapshot"]
+            },
+            {
+              "options": ["--skip"],
+              "values": ["publish", "*,publish", "publish,*", "*,publish,*"]
+            }
+          ]
+        }
+      ],
+      "effect": "ビルドしたものとリリースを公開します",
+      "instead": "goreleaser check・goreleaser build・goreleaser release --snapshot を使ってください",
+      "sources": [
+        {
+          "url": "https://github.com/goreleaser/goreleaser/blob/main/cmd/release.go",
+          "title": "GoReleaser: goreleaser release（--snapshot・--skip）",
+          "retrievedAt": "2026-12-25"
+        }
+      ]
+    },
+    {
+      "id": "eb",
+      "kind": "hosting",
+      "commands": ["eb"],
+      "unknown": "stop",
+      "valueOptions": ["--profile", "-r", "--region"],
+      "pass": [
+        "init",
+        "list",
+        "status",
+        "logs",
+        "health",
+        "events",
+        "printenv",
+        "open",
+        "console",
+        "local",
+        "use"
+      ],
+      "stopWhen": [
+        {
+          "words": ["logs"],
+          "when": [{ "options": ["--cloudwatch-logs", "-cw"] }]
+        }
+      ],
+      "effect": "AWS Elastic Beanstalk の環境を変えます",
+      "instead": "eb status・eb logs・eb local を使ってください",
+      "sources": [
+        {
+          "url": "https://docs.aws.amazon.com/elasticbeanstalk/latest/dg/eb3-cmd-commands.html",
+          "title": "AWS Elastic Beanstalk: EB CLI command reference",
+          "retrievedAt": "2026-12-25"
+        },
+        {
+          "url": "https://docs.aws.amazon.com/elasticbeanstalk/latest/dg/eb3-logs.html",
+          "title": "AWS Elastic Beanstalk: eb logs（--cloudwatch-logs は環境の設定を変える）",
+          "retrievedAt": "2026-12-25"
         }
       ]
     }

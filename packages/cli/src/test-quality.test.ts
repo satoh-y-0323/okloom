@@ -285,6 +285,50 @@ test("道具を起動できない・失敗した・時間切れなら unverified
   assert.equal(timeout.complexity.status, "timeout");
 });
 
+test("道具の抑制のコメントを足した変更は unverified。前からあるものは数えず、閾値を超えていれば failed のまま（#441）", async () => {
+  const withComment = (code: string, comment: string): string =>
+    code.replace("{\n", `{\n  // ${comment}\n`);
+  for (const [name, comment] of [
+    ["suppress-function", "#lizard forgives"],
+    ["suppress-file", "#lizard forgive global"],
+    ["suppress-metric", "#lizard forgives(cyclomatic_complexity)"],
+    ["suppress-generated", "GENERATED CODE"],
+  ] as const) {
+    const result = await measure(
+      name,
+      { "src/a.js": SIMPLE },
+      { "src/a.js": withComment(SIMPLE, comment) },
+    );
+    assert.equal(result.status, "unverified", name);
+    assert.match(result.reason ?? "", /抑制.*src\/a\.js:2/s, name);
+    assert.deepEqual(result.complexity.suppressed, ["src/a.js:2"], name);
+  }
+
+  // ふつうのコメントは、道具と同じく抑制とみなさない
+  const plain = await measure(
+    "suppress-plain",
+    { "src/a.js": SIMPLE },
+    { "src/a.js": withComment(SIMPLE, "generated code goes to dist/") },
+  );
+  assert.deepEqual(plain.complexity.suppressed, []);
+
+  const kept = withComment(SIMPLE, "#lizard forgives");
+  const old = await measure(
+    "suppress-old",
+    { "src/a.js": kept },
+    { "src/a.js": `${kept}export const x = 1;\n` },
+  );
+  assert.equal(old.status, "passed");
+  assert.deepEqual(old.complexity.suppressed, []);
+
+  const exceeded = await measure(
+    "suppress-exceeded",
+    { "src/a.js": SIMPLE },
+    { "src/a.js": withComment(BRANCHY(20), "#lizard forgives") },
+  );
+  assert.equal(exceeded.status, "failed");
+});
+
 test("コードを変えていなければ測らずに passed。合う道具のないコードのファイルがあれば unverified", async () => {
   const docs = await measure(
     "docs",

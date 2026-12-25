@@ -43,13 +43,12 @@
  * 結果・コマンドの出力・証拠は、呼ぶ側が渡した出力先のディレクトリ（実行記録の置き場所）に書く。
  * 使い方の誤り（出力先が空でないなど）は例外を投げ、それ以外の失敗は例外ではなく結果で返す。
  */
-import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import type { BaselineFormatting } from "./baseline-format.ts";
-import { killTree } from "./claude.ts";
+import { type Bounds, boundChild, boundNote } from "./bounded-child.ts";
 import { withheldTokensNote, withoutCloudCredentials } from "./cloud-env.ts";
 import { commitIdsOf, judgedNameStatus, judgedNumstat, verifyCommits } from "./commit-view.ts";
 import {
@@ -79,7 +78,7 @@ import {
   type HttpSummary,
   summarizeHar,
 } from "./http-evidence.ts";
-import { KILL_GRACE_MS, signalPids, waitForExit } from "./leftover-processes.ts";
+import { guardCommand, spawnShell } from "./leftover-processes.ts";
 import {
   allPlatformCommands,
   PLATFORM_LABELS,
@@ -143,7 +142,9 @@ export type GateFailureKind =
   /** 作業役のコミットで、check か e2e が落ちた（observe で止めなかったもの。修正後も落ちる） */
   | "reproduction_failing_after_fix"
   /** ベースのコミットの setup が落ちた（再現テストを動かす前の環境の失敗） */
-  | "reproduction_setup_failed";
+  | "reproduction_setup_failed"
+  /** 再現テストを載せたベースのコミットで、コマンドが最後まで動いたか分からない（見張りが途中で終わった。#441） */
+  | "reproduction_unverified";
 
 export type GateOptions = {
   /** 作業役の worktree（git の作業ディレクトリ）のパス */
@@ -217,6 +218,8 @@ export type GateOptions = {
    * 理由に添える
    */
   readonly sandboxProbe?: SandboxProbe | undefined;
+  /** 上限の値と確かめ方の差し替え（テスト用。bounded-child.ts） */
+  readonly limits?: ExecuteOptions["limits"];
 };
 
 /** ベースのコミットの E2E を、サンドボックスの中で動かした結果。1 回の実行で 1 度だけ動かして覚える */
@@ -345,6 +348,10 @@ export type CommandRun = {
   readonly exitCode: number | null;
   readonly signal: string | null;
   readonly timedOut: boolean;
+  /** 出力が量の上限を超えたので止めた（bounded-child.ts） */
+  readonly overflowed?: true;
+  /** 見張りが途中で終わり、最後まで動いたか分からない（bounded-child.ts） */
+  readonly lost?: true;
   readonly timeoutMs: number;
   readonly durationMs: number;
   /** 標準出力と標準エラーをまとめたログ。出力先からの相対パス（`/` 区切り） */
@@ -557,42 +564,15 @@ export type CommandExit = {
   readonly exitCode: number | null;
   readonly signal: string | null;
   readonly timedOut: boolean;
+  /** 出力が量の上限を超えたので止めた */
+  readonly overflowed?: boolean;
+  /** 見張りが途中で終わり、最後まで動いたか分からない */
+  readonly lost?: boolean;
+  /** コマンドが動き始めてから終わるまでの時間（ミリ秒）。見張りの用意と後始末を除くため、Windows でだけ入れる */
+  readonly elapsedMs?: number;
   readonly spawnError: string | null;
   readonly outputTail: string;
 };
-
-/**
- * 子孫のプロセス ID（Windows 以外）。`ps` で親子をたどるので、別のプロセスグループやセッションに移った子孫
- * （Playwright が detached で起動する webServer など）も含む。プロセスグループに送るだけでは、それが残り、
- * 次に動かす E2E がポートを取れずに落ちる（decisions.md「M4 #149」）。ps を動かせなければ空
- */
-export function descendantPids(root: number): number[] {
-  if (process.platform === "win32") return [];
-  const ps = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid="], { encoding: "utf8" });
-  if (ps.status !== 0 || typeof ps.stdout !== "string") return [];
-  const children = new Map<number, number[]>();
-  for (const line of ps.stdout.split("\n")) {
-    const [pid, ppid] = line.trim().split(/\s+/).map(Number);
-    if (
-      pid === undefined ||
-      ppid === undefined ||
-      !Number.isInteger(pid) ||
-      !Number.isInteger(ppid)
-    )
-      continue;
-    children.set(ppid, [...(children.get(ppid) ?? []), pid]);
-  }
-  const result: number[] = [];
-  const queue = [root];
-  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
-    for (const child of children.get(next) ?? []) {
-      if (result.includes(child) || child === root) continue;
-      result.push(child);
-      queue.push(child);
-    }
-  }
-  return result;
-}
 
 /** executeCommand の任意の指定 */
 export type ExecuteOptions = {
@@ -610,13 +590,19 @@ export type ExecuteOptions = {
   readonly baselineReport?: string;
   /** コマンドを包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。省略時は包まない */
   readonly sandbox?: CommandWrapper | null;
-  /** 起動した直後に、起動したシェルの PID を渡して呼ぶ（残ったプロセスを見つける見張り役に入れる。decisions.md「#432」） */
+  /**
+   * 起動した直後に、起動したシェルの PID を渡して呼ぶ。呼ぶ側が、残ったプロセスを自分で
+   * 見つけて止める（decisions.md「#432」）。コマンドが終わった後に出力の口を持って残ったものも、ここでは止めない
+   */
   readonly onSpawn?: (pid: number) => void;
+  /** 上限の値の差し替え（テスト用。bounded-child.ts） */
+  readonly limits?: Pick<Bounds, "maxOutputBytes" | "drainMs" | "graceMs" | "confirmEnd">;
 };
 
 /**
- * コマンドを shell を通して 1 つ動かし、出力をログに書く。時間の上限を超えたら子孫ごと止め、別のプロセス
- * グループに移った子孫も終わるのを待ってから返す（同じコマンドを続けて動かしてもポートなどがぶつからないように）
+ * コマンドを shell を通して 1 つ動かし、出力をログに書く。時間か出力の量の上限を超えたら子孫ごと止め、別のプロセス
+ * グループに移った子孫も終わるのを待ってから返す（同じコマンドを続けて動かしてもポートなどがぶつからないように）。
+ * コマンドが終わった後に出力の口を持ったプロセスが残っていても、必ず返す（bounded-child.ts。decisions.md「#441」）
  */
 export async function executeCommand(
   command: string,
@@ -648,7 +634,7 @@ export async function executeCommand(
 }
 
 /** executeCommand の本体。launched はシェルで起動する 1 行（包んだもの）、command は利用者のコマンド（環境の判定に使う） */
-function spawnCommand(
+async function spawnCommand(
   launched: string,
   command: string,
   cwd: string,
@@ -658,70 +644,61 @@ function spawnCommand(
   outputEncoding: string | null,
   options: ExecuteOptions,
 ): Promise<CommandExit> {
-  return new Promise((resolvePromise) => {
-    // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）。ステージングへのデプロイの段は、封じた
-    // 環境に認証情報を足して渡す（staging.ts。decisions.md「#311」）
-    const sealed = options.sealedEnv === true ? env : withoutCloudCredentials(env);
-    // 秘密をログと出力の末尾から伏せる（#418・#440）。末尾を切り出すのは、伏せた後
-    const redact = options.redact ?? createOutputRedactor({ ...env, ...sealed });
-    const log = openLog(logPath);
-    let output = "";
-    let timedOut = false;
-    let spawnError: string | null = null;
-    const child = spawn(launched, {
-      cwd,
-      // ランナーの内部の変数（hook が作業役を見分ける OKLOOM_ の変数・CLAUDE_PROJECT_DIR など）も渡さない（#337）
-      env: projectCommandEnv(sealed, command, options.baselineReport ?? null),
-      shell: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      // プロセスグループごと止めるため。Windows は taskkill /T で子孫を止める
-      detached: process.platform !== "win32",
-      windowsHide: true,
-    });
-    if (child.pid !== undefined) options.onSpawn?.(child.pid);
-    const append = (text: string): void => {
-      if (text === "") return;
-      log.write(text);
-      output = tail(output + text);
+  // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）。ステージングへのデプロイの段は、封じた
+  // 環境に認証情報を足して渡す（staging.ts。decisions.md「#311」）
+  const sealed = options.sealedEnv === true ? env : withoutCloudCredentials(env);
+  // 秘密をログと出力の末尾から伏せる（#418・#440）。末尾を切り出すのは、伏せた後
+  const redact = options.redact ?? createOutputRedactor({ ...env, ...sealed });
+  const log = openLog(logPath);
+  const guard = options.onSpawn === undefined ? await guardCommand(cwd) : null;
+  let output = "";
+  const append = (text: string): void => {
+    if (text === "") return;
+    log.write(text);
+    output = tail(output + text);
+  };
+  // 標準出力と標準エラーは、それぞれ別に文字列にする（文字の途中で混ざらないように）
+  const reader = () => {
+    const decoder = createOutputDecoder(outputEncoding);
+    const redactor = new StreamRedactor(redact);
+    return {
+      push: (chunk: Buffer) => append(redactor.push(decoder.write(chunk))),
+      end: () => append(redactor.push(decoder.end()) + redactor.end()),
     };
-    // 標準出力と標準エラーは、それぞれ別に文字列にする（文字の途中で混ざらないように）
-    const decoders = [child.stdout, child.stderr].map((stream) => {
-      const decoder = createOutputDecoder(outputEncoding);
-      const redactor = new StreamRedactor(redact);
-      stream.on("data", (chunk: Buffer) => append(redactor.push(decoder.write(chunk))));
-      return { end: () => redactor.push(decoder.end()) + redactor.end() };
-    });
-
-    let killTimer: NodeJS.Timeout | undefined;
-    // 時間切れのときに止めた子孫。プロセスグループの外に移ったものも、ここから直接止める
-    let descendants: number[] = [];
-    const timer = setTimeout(() => {
-      timedOut = true;
-      descendants = child.pid === undefined ? [] : descendantPids(child.pid);
-      killTree(child, "SIGTERM");
-      signalPids(descendants, "SIGTERM");
-      killTimer = setTimeout(() => {
-        killTree(child, "SIGKILL");
-        signalPids(descendants, "SIGKILL");
-      }, KILL_GRACE_MS);
-    }, timeoutMs);
-
-    child.on("error", (error) => {
-      spawnError = error.message;
-    });
-    child.on("close", async (exitCode, signal) => {
-      clearTimeout(timer);
-      if (descendants.length > 0) {
-        // シェルが終わっても、止めた子孫がまだ終わっていないことがある。終わるまで待ち、残れば SIGKILL で止める
-        const left = await waitForExit(descendants, KILL_GRACE_MS);
-        signalPids(left, "SIGKILL");
-        await waitForExit(left, KILL_GRACE_MS);
-      }
-      clearTimeout(killTimer);
-      for (const decoder of decoders) append(decoder.end());
-      log.end(() => resolvePromise({ exitCode, signal, timedOut, spawnError, outputTail: output }));
-    });
+  };
+  const stdout = reader();
+  const stderr = reader();
+  const child = (guard?.spawnShell ?? spawnShell)(launched, {
+    cwd,
+    // ランナーの内部の変数（hook が作業役を見分ける OKLOOM_ の変数・CLAUDE_PROJECT_DIR など）も渡さない（#337）
+    env: projectCommandEnv(sealed, command, options.baselineReport ?? null),
   });
+  if (child.pid !== undefined) options.onSpawn?.(child.pid);
+  const end = await boundChild(child, {
+    timeoutMs,
+    ...guard?.bounds,
+    ...options.limits,
+    leaveHolders: guard === null,
+    log,
+    onStdout: stdout.push,
+    onStderr: stderr.push,
+  });
+  guard?.release();
+  stdout.end();
+  stderr.end();
+  const note = boundNote(end, options.limits);
+  if (note !== null) append(`${output === "" || output.endsWith("\n") ? "" : "\n"}(${note})\n`);
+  await new Promise<void>((done) => log.end(() => done()));
+  return {
+    exitCode: end.exitCode,
+    signal: end.signal,
+    timedOut: end.timedOut,
+    overflowed: end.overflowed,
+    lost: end.lost,
+    ...(process.platform === "win32" ? { elapsedMs: end.elapsedMs } : {}),
+    spawnError: end.spawnError,
+    outputTail: output,
+  };
 }
 
 /** 証拠の種類。HAR は中身を読み、応答の記録の形のときだけ http にする */
@@ -1104,6 +1081,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
         {
           baselineReport: join(outDir, reportFile),
           sandbox: sandboxFor(stage, command, at?.cwd ?? projectAbs, session),
+          ...(options.limits === undefined ? {} : { limits: options.limits }),
         },
       );
       sink.push({
@@ -1112,6 +1090,8 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
         exitCode: exit.exitCode,
         signal: exit.signal,
         timedOut: exit.timedOut,
+        ...(exit.overflowed === true ? { overflowed: true as const } : {}),
+        ...(exit.lost === true ? { lost: true as const } : {}),
         timeoutMs,
         durationMs: Date.now() - begin,
         logFile,
@@ -1135,6 +1115,8 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       } else if (exit.exitCode !== 0) {
         const changes =
           at === undefined &&
+          // 途中で止めたものの報告は使わない（decisions.md「#441」）
+          exit.exitCode !== null &&
           stage === "check" &&
           options.baselineChanges === "allow" &&
           isBaselineCommand(command)
@@ -1145,8 +1127,13 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
           baselineChanges.push(...changes);
           continue;
         }
-        const status =
-          exit.exitCode === null ? `シグナル ${exit.signal}` : `終了コード ${exit.exitCode}`;
+        const status = exit.overflowed
+          ? OVERFLOWED
+          : exit.lost
+            ? LOST
+            : exit.exitCode === null
+              ? `シグナル ${exit.signal}`
+              : `終了コード ${exit.exitCode}`;
         failure = {
           stage,
           kind: "command_failed",
@@ -1450,6 +1437,20 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
           },
         );
       }
+      if (baseCommands.at(-1)?.lost === true) {
+        // 落ちたのではなく、確かめられていない。時間切れと出力の上限は、報告の現象そのもののことがあるので落ちたと数える
+        reproduction = { tests, baseCommands, baseFailure: null, afterFix: null, confirmed: false };
+        return reproduceFail(
+          "reproduction_unverified",
+          `再現テストを載せたベースのコミットで、テストが落ちるかを確かめられませんでした（${baseFailure.reason}）。もう一度動かしてください`,
+          {
+            command: baseFailure.command,
+            paths: testPaths,
+            outputTail: baseFailure.outputTail,
+            logFile: baseFailure.logFile,
+          },
+        );
+      }
       break;
     }
   } finally {
@@ -1586,8 +1587,13 @@ function fence(text: string): string {
   return `${mark}text\n${text.replace(/\n$/, "")}\n${mark}`;
 }
 
+const OVERFLOWED = "出力が量の上限を超えたので止めた";
+const LOST = "見張りが途中で終わり、最後まで動いたか分からない";
+
 function commandOutcome(run: CommandRun): string {
   if (run.timedOut) return "時間切れ";
+  if (run.overflowed === true) return OVERFLOWED;
+  if (run.lost === true) return LOST;
   return run.exitCode === 0 ? "成功" : `失敗（${run.exitCode ?? run.signal}）`;
 }
 

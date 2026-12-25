@@ -43,7 +43,7 @@
  *   gh label list --limit <n> --json name,color,description
  *   gh label create <名前> [--color <c>] [--description <d>] [--force]
  *     （本物と同じく、大文字と小文字だけ違う名前は同じラベルとみなす。--force は名前を変えずに色と説明を直す）
- *   gh pr list --state open --limit <n> --json headRefName
+ *   gh pr list --state open --limit <n> --json headRefName,isCrossRepository
  *   gh pr create --base <b> --head <h> --title <t> [--label <l>]... --body-file -
  *     （ラベルが状態に無ければ、本物と同じく失敗する）
  *     （作業ディレクトリの git の origin に head のブランチが無ければ、本物と同じく失敗する）
@@ -154,6 +154,8 @@ export type FakeGhPullRequest = {
   readonly number: number;
   readonly base: string;
   readonly head: string;
+  /** フォークから出した PR か */
+  readonly fromFork?: boolean;
   readonly title: string;
   readonly body: string;
   /** PR を作ったときの、リモートの head のコミット */
@@ -977,13 +979,13 @@ function handle(statePath: string): void {
     issue.comments = [...(issue.comments ?? []), readFileSync(0, "utf8")];
     issue.commentedAt = [...at, new Date().toISOString()];
   } else if (group === "pr" && command === "list") {
-    if (one("--state") !== "open" || one("--json") !== "headRefName") {
-      fail("gh pr list は --state open --json headRefName だけに対応しています");
+    if (one("--state") !== "open" || one("--json") !== "headRefName,isCrossRepository") {
+      fail("gh pr list は --state open --json headRefName,isCrossRepository だけに対応しています");
     }
     const found = (state.pullRequests ?? [])
       .filter((pr) => (pr.state ?? "OPEN") === "OPEN")
       .slice(0, Number(one("--limit") ?? "30"))
-      .map((pr) => ({ headRefName: pr.head }));
+      .map((pr) => ({ headRefName: pr.head, isCrossRepository: pr.fromFork === true }));
     process.stdout.write(`${JSON.stringify(found)}\n`);
     return;
   } else if (group === "pr" && command === "create") {

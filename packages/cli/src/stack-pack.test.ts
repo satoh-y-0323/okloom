@@ -666,6 +666,28 @@ test("道具の sandbox：レジストリと置き場所の環境変数を出典
   }
 });
 
+test("道具の suppressions：抑制のコメントの字句を出典付きで読み、同梱の複雑さの道具にある（#441）", () => {
+  for (const loaded of loadPacks()) {
+    for (const tool of loaded.tools.filter((t) => t.kind === "complexity")) {
+      assert.ok(tool.suppressions, `${loaded.id} の ${tool.id} に suppressions がありません`);
+      assert.ok(tool.suppressions.texts.length > 0 && tool.suppressions.sources.length > 0);
+    }
+  }
+  const tool = {
+    id: "c1",
+    kind: "complexity",
+    name: "道具",
+    version: "1.2.3",
+    command: ["tool@1.2.3"],
+    extensions: [".ts"],
+    description: "説明",
+    sources: [source()],
+  };
+  const bad = parseStackPack(pack({ tools: [{ ...tool, suppressions: { texts: ["x"] } }] }));
+  assert.equal(bad.ok, false);
+  if (!bad.ok) assert.match(bad.reason, /suppressions\.sources/);
+});
+
 test("パックの sandbox：依存のキャッシュ・決まった値の環境変数・レジストリのほかの取得先を読み、形の違いを示す（#407）", () => {
   const sources = [source()];
   const cache = {

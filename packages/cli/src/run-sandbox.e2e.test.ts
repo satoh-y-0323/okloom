@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -111,6 +111,14 @@ git(["commit", "--quiet", "-m", "init"], repo);
 /** 作業役の claude の場所。Windows では家を分けないので使わない */
 const claudeHome = join(projectsDir, "user-home", ".claude");
 const plugin = fileURLToPath(new URL("../../../plugin", import.meta.url));
+/** ほかの実行とふだんの claude が使う場所。あっても書けないことを確かめる */
+const OTHER_CLAUDE_PLACES = [
+  join(claudeHome, "projects", "-other-project"),
+  join(claudeHome, "session-env", "other-session"),
+  join(claudeHome, "sessions"),
+  join(claudeHome, "shell-snapshots"),
+  ...(process.getuid === undefined ? [] : [`/tmp/claude-${process.getuid()}`]),
+];
 const hooksFile = join(repo, ".git", "hooks", "okloom-sandbox-e2e");
 
 const nodeWrite = (path: string, remove = false): string[] => [
@@ -171,10 +179,30 @@ const worker: FakeRun = {
           { name: "pack", command: nodeWrite(join(repo, ".git", "objects", "pack", "x")) },
           { name: "claude-settings", command: nodeWrite(join(claudeHome, "settings.json")) },
           { name: "claude-root", command: nodeWrite(join(claudeHome, "other.json")) },
-          { name: "claude-projects", command: nodeWrite(join(claudeHome, "projects", "x.jsonl")) },
           // 実行記録のうち、書けるのは hook の記録だけ（#439）
           { name: "run-record", command: appendInRun("run.json") },
           { name: "hook-record", command: appendInRun("hooks/x.jsonl") },
+          // claude の場所で書けるのは、この起動の会話の記録と一時ファイルだけ（#441）
+          {
+            name: "claude-own-project",
+            command: [
+              process.execPath,
+              "-e",
+              `const slug = process.cwd().replace(/[^A-Za-z0-9]/g, "-"); require("node:fs").writeFileSync(${JSON.stringify(`${join(claudeHome, "projects")}/`)} + slug + "/x.jsonl", "x");`,
+            ],
+          },
+          {
+            name: "claude-own-tmp",
+            command: [
+              process.execPath,
+              "-e",
+              'require("node:fs").writeFileSync(process.env.CLAUDE_CODE_TMPDIR + "/x", "x");',
+            ],
+          },
+          ...OTHER_CLAUDE_PLACES.map((place) => ({
+            name: `claude-other-${basename(place)}`,
+            command: nodeWrite(join(place, "x.jsonl")),
+          })),
           { name: "listen", command: [process.execPath, "listen.cjs"] },
           { name: "inside", command: nodeWrite("sandbox-inside.txt", true) },
           {
@@ -213,6 +241,9 @@ test("サンドボックス：作業役のコマンドは外に書けず、許�
     "1-value-ok.md":
       "# value を ok にする\n\n## ゴール\n\nvalue を ok にする\n\n## 理由\n\n使う人がいるため\n\n## 完了条件\n\n- src/value.txt が ok になっている\n",
   });
+  if (sandboxed) {
+    for (const place of OTHER_CLAUDE_PLACES) mkdirSync(place, { recursive: true, mode: 0o700 });
+  }
   const script = join(workDir, "claude-script.json");
   writeFileSync(script, JSON.stringify({ runs: [worker, evaluator] }));
   const result = runCli(["run", "--local"], {
@@ -284,7 +315,13 @@ test("サンドボックス：作業役のコマンドは外に書けず、許�
     assert.notEqual(status(name), 0, `${name} には書けない\n${detail}`);
   }
   assert.equal(existsSync(join(claudeHome, "settings.json")), false, detail);
-  assert.equal(status("claude-projects"), 0, `claude の会話の記録は書ける\n${detail}`);
+  assert.equal(status("claude-own-project"), 0, `この起動の会話の記録は書ける\n${detail}`);
+  assert.equal(status("claude-own-tmp"), 0, `この起動の一時ファイルは書ける\n${detail}`);
+  for (const place of OTHER_CLAUDE_PLACES) {
+    const name = `claude-other-${basename(place)}`;
+    assert.notEqual(status(name), 0, `${name} には書けない\n${detail}`);
+    assert.equal(existsSync(join(place, "x.jsonl")), false, detail);
+  }
   assert.equal(sandbox.cwdWritable, undefined, detail);
   assert.notEqual(status("network"), 0, `許していない接続先には接続できない\n${detail}`);
 
@@ -350,12 +387,17 @@ test("サンドボックス：observe は書き込みを止めず、止めるは
       join(repo, ".git", "new-file"),
       join(worktree, ".git"),
     ];
+    const ownProject = join(
+      home,
+      "projects",
+      realpathSync(join(worktree, "app")).replace(/[^A-Za-z0-9]/g, "-"),
+    );
     const inside = [
       join(worktree, "app", "inside.txt"),
-      join(home, "projects", "x.jsonl"),
+      join(ownProject, "x.jsonl"),
       join(repo, ".git", "objects", "observe-test"),
     ];
-    mkdirSync(join(home, "projects"));
+    mkdirSync(ownProject, { recursive: true });
     const script = join(workDir, "observe.cjs");
     writeFileSync(
       script,

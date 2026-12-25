@@ -182,6 +182,35 @@ function fakeExecute(
   return { execute, calls };
 }
 
+test("measurePerf：コマンドの側で測った時間があれば、見張りの用意を含む時計の差ではなくそれを使う（#441）", async () => {
+  const outDir = mkdtempSync(join(tmpdir(), "okloom-perf-"));
+  try {
+    const { execute } = fakeExecute(
+      () => ({ comparisons: 1, indexEntries: 1 }),
+      (cwd) => ({ elapsedMs: cwd === "OLD" ? 1000 : 700 }),
+    );
+    let clock = 0;
+    const measured = await measurePerf({
+      sandbox: null,
+      settings: { ...settings, runs: 4 },
+      dirs: { old: "OLD", new: "NEW" },
+      outDir,
+      env: {},
+      timeoutMs: () => 1000,
+      execute,
+      now: () => {
+        clock += 5000;
+        return clock;
+      },
+    });
+    assert.ok(measured.ok);
+    for (const run of measured.runs)
+      assert.equal(run.values.wallMs, run.side === "old" ? 1000 : 700);
+  } finally {
+    rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
 test("measurePerf：新旧の worktree で交互に動かし、結果のファイルと時計の差（wallMs）を読む（#306）", async () => {
   const outDir = mkdtempSync(join(tmpdir(), "okloom-perf-"));
   try {

@@ -18,12 +18,14 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { boundChild } from "./bounded-child.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import { type Effort, HOOK_RECORDS_DIR, HOOK_RECORDS_ENV, readTokenRedactor } from "./config.ts";
 import {
   type JobKeeper,
-  KILL_GRACE_MS,
   type LeftoverSweep,
   startJobKeeper,
   sweepLeftoverProcesses,
@@ -32,7 +34,7 @@ import { outdatedPluginReason } from "./plugin-interface.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { createOutputRedactor, withoutPartialLine } from "./redact.ts";
 import { writeJsonRecord, writeRecord } from "./safe-write.ts";
-import { type CommandWrapper, quoteArgv, type WrappedCommand } from "./sandbox.ts";
+import { type CommandWrapper, quoteArgv, transcriptSaved, type WrappedCommand } from "./sandbox.ts";
 import { formatTrace, type Trace, TraceCollector } from "./trace.ts";
 
 export type ClaudeOptions = {
@@ -179,12 +181,20 @@ export type RunRecord = {
   readonly stderrTail: string;
   /** claude が終わった後に止めた、残ったプロセス（`cleanupDir` を渡したときだけ。渡さなければ null） */
   readonly leftoverProcesses: LeftoverSweep | null;
+  /**
+   * claude の会話の記録が残ったか。サンドボックスの中で起動したときだけ確かめ、ほかは null。残らなくても作業には関わらない
+   */
+  readonly transcriptSaved: boolean | null;
 };
 
 const VERSION_TIMEOUT_MS = 30_000;
 const STDERR_TAIL_CHARS = 4_000;
 /** 結果を読めなかったときの理由に使う、標準出力の末尾 */
 const STDOUT_TAIL_CHARS = 4_000;
+/** 秘密を伏せる前に持っておく標準エラー出力の末尾 */
+const STDERR_KEEP_CHARS = 1024 * 1024;
+/** 標準出力の 1 行の長さの上限。超えた行は読まずに捨てる */
+const LINE_MAX_CHARS = 100 * 1024 * 1024;
 const SCRIPT_EXTENSIONS = /\.(?:[cm]?js|[cm]?ts)$/i;
 /** この起動だけで読み込むプラグインのディレクトリを渡す環境変数（観察モード。decisions.md「M4 #119」） */
 export const PLUGIN_DIR_ENV = "OKLOOM_PLUGIN_DIR";
@@ -444,7 +454,7 @@ type Exit = {
   readonly timedOut: boolean;
   /** 起動の直後に止めた理由（plugin-interface.ts）。止めていなければ null */
   readonly refused: string | null;
-  readonly spawnError: Error | undefined;
+  readonly spawnError: string | undefined;
 };
 
 /** 行が結果の行か。JSON として読み、type が "result" なら true */
@@ -499,20 +509,17 @@ function execute(
       },
     );
     let pending = "";
+    /** 長すぎる行の残りを捨てている間 */
+    let skipping = false;
     let stdoutTail = "";
     let stdoutCut = false;
     let resultLine: string | undefined;
     let stderr = "";
-    let timedOut = false;
-    let spawnError: Error | undefined;
     let jobWarning: string | null = null;
     let refused: string | null = null;
     let started = false;
-    let killTimer: NodeJS.Timeout | undefined;
-    const stop = (): void => {
-      killTree(child, "SIGTERM");
-      killTimer ??= setTimeout(() => killTree(child, "SIGKILL"), KILL_GRACE_MS);
-    };
+    /** 起動の直後に止める合図。止め方は boundChild に任せる */
+    const refusal = new AbortController();
     const takeLine = (raw: string): void => {
       const line = redact(raw);
       if (options.sandbox?.limitsWrites === true && !started) {
@@ -520,12 +527,12 @@ function execute(
         const reason = outdatedPluginReason(raw);
         started = reason !== undefined;
         refused = reason ?? null;
-        if (refused !== null) stop();
+        if (refused !== null) refusal.abort();
       }
       if (isResultLine(line)) resultLine = line;
       else trace?.addLine(line);
     };
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    const takeText = (chunk: string): void => {
       stdoutTail += chunk;
       if (stdoutTail.length > STDOUT_TAIL_CHARS) {
         stdoutTail = stdoutTail.slice(-STDOUT_TAIL_CHARS);
@@ -534,12 +541,18 @@ function execute(
       pending += chunk;
       const lines = pending.split("\n");
       pending = lines.pop() ?? "";
-      for (const line of lines) takeLine(line);
-    });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    // claude が標準入力を読む前に終わると EPIPE になる。終了の扱いは close で行う
+      for (const line of lines) {
+        if (skipping) skipping = false;
+        else takeLine(line);
+      }
+      if (skipping || pending.length > LINE_MAX_CHARS) {
+        skipping = true;
+        pending = "";
+      }
+    };
+    const stdoutText = new StringDecoder("utf8");
+    const stderrText = new StringDecoder("utf8");
+    // claude が標準入力を読む前に終わると EPIPE になる。終了の扱いは boundChild で行う
     child.stdin.on("error", () => {});
     // ジョブに入れてからプロンプトを渡す。claude はプロンプトを読むまでツールを動かさないので、子孫はすべてジョブに入る
     const assigned =
@@ -551,31 +564,35 @@ function execute(
       child.stdin.end(options.prompt);
     });
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      stop();
-    }, options.timeoutMs);
-
-    child.on("error", (error) => {
-      spawnError = error;
-    });
-    child.on("close", (exitCode, signal) => {
-      clearTimeout(timer);
-      clearTimeout(killTimer);
+    void boundChild(child, {
+      timeoutMs: options.timeoutMs,
+      signal: refusal.signal,
+      // 長く動く claude の出力は量で止めない。行ごとに読み、持つのは末尾と結果の行だけ
+      maxOutputBytes: null,
+      // claude が終わった後に残ったものは、呼ぶ側が探して止め、実行記録に残す
+      leaveHolders: options.cleanupDir !== undefined,
+      onStdout: (chunk) => takeText(stdoutText.write(chunk)),
+      onStderr: (chunk) => {
+        stderr += stderrText.write(chunk);
+        if (stderr.length > STDERR_KEEP_CHARS * 2) {
+          stderr = withoutPartialLine(stderr.slice(-STDERR_KEEP_CHARS));
+        }
+      },
+    }).then(async (end) => {
+      takeText(stdoutText.end());
       if (pending !== "") takeLine(pending);
-      void assigned.then(() =>
-        resolve({
-          exitCode,
-          signal,
-          resultLine,
-          stdoutTail: redactOutput(stdoutCut ? withoutPartialLine(stdoutTail) : stdoutTail),
-          stderr: redactOutput(stderr),
-          timedOut,
-          refused,
-          spawnError,
-          jobWarning,
-        }),
-      );
+      await assigned;
+      resolve({
+        exitCode: end.exitCode,
+        signal: end.signal,
+        resultLine,
+        stdoutTail: redactOutput(stdoutCut ? withoutPartialLine(stdoutTail) : stdoutTail),
+        stderr: redactOutput(stderr),
+        timedOut: end.timedOut,
+        refused,
+        spawnError: end.spawnError ?? undefined,
+        jobWarning,
+      });
     });
   });
 }
@@ -596,11 +613,19 @@ function writeTrace(file: string | undefined, collector: TraceCollector | undefi
   return trace;
 }
 
-/** claude -p を 1 回起動し、終わるまで待つ。失敗しても例外は投げず、理由を返す */
+/**
+ * claude -p を 1 回起動し、終わるまで待つ。失敗しても例外は投げず、理由を返す。サンドボックスで包めなかったときだけ、起動
+ * せずに投げる（ClaudePlaceError など）
+ */
 export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   const startedAt = new Date();
   const invocation = resolveCommand(options);
-  const args = buildArgs(withPluginDirFromEnv(options));
+  // サンドボックスで包むときは、起動の ID を先に決めて、その起動の状態の場所だけに書かせる（decisions.md「#441」）
+  const sessionId = options.sandbox?.inside === true ? randomUUID() : undefined;
+  const args = [
+    ...buildArgs(withPluginDirFromEnv(options)),
+    ...(sessionId === undefined ? [] : ["--session-id", sessionId]),
+  ];
   const collector =
     options.traceFile === undefined ? undefined : new TraceCollector(options.env ?? process.env);
 
@@ -624,6 +649,8 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
       prompt: options.prompt,
       outcome,
       reason,
+      transcriptSaved:
+        sessionId === undefined ? null : transcriptSaved(options.env ?? process.env, sessionId),
       ...fields,
     };
     saveRecord(options.recordFile, record);
@@ -673,7 +700,15 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   const wrapped =
     options.sandbox === undefined || options.sandbox === null
       ? null
-      : await options.sandbox.wrap(quoteArgv([invocation.file, ...invocation.prefix, ...args]));
+      : await options.sandbox
+          .wrap(
+            quoteArgv([invocation.file, ...invocation.prefix, ...args]),
+            sessionId === undefined ? {} : { sessionId },
+          )
+          .catch((error: unknown) => {
+            job?.close();
+            throw error;
+          });
   const launched =
     wrapped === null
       ? options
@@ -712,7 +747,7 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   });
 
   if (exit.spawnError !== undefined) {
-    return fail("crashed", `claude を起動できませんでした: ${exit.spawnError.message}`);
+    return fail("crashed", `claude を起動できませんでした: ${exit.spawnError}`);
   }
   if (exit.refused !== null) return fail("plugin_outdated", exit.refused);
   if (exit.timedOut) {

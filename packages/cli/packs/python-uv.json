@@ -183,6 +183,16 @@
           "retrievedAt": "2026-12-20"
         }
       ],
+      "suppressions": {
+        "texts": ["#lizard forgive", "GENERATED CODE"],
+        "sources": [
+          {
+            "url": "https://github.com/terryyin/lizard/blob/master/docs/extensions-and-warnings.rst",
+            "title": "lizard: 測らせないコメント（#lizard forgives・#lizard forgive global・GENERATED CODE）",
+            "retrievedAt": "2026-12-25"
+          }
+        ]
+      },
       "sandbox": {
         "registries": ["pypi.org", "files.pythonhosted.org"],
         "cacheEnv": ["UV_CACHE_DIR", "UV_TOOL_DIR"],

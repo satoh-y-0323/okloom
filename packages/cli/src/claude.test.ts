@@ -210,6 +210,41 @@ test("成功：作業ディレクトリでファイルを書き換え、結果�
   assert.match(readFileSync(recordFile, "utf8"), /"session_id": "11111111-2222/);
 });
 
+test("サンドボックスの中で起動したら、起動の ID を決めて渡し、会話の記録が残ったかを記録する（#441）", async () => {
+  for (const saved of [true, false]) {
+    const { run } = setup({ runs: [{ result: "できた" }] });
+    const home = join(run.cwd, "claude-home");
+    let given: string | undefined;
+    const result = await runClaude({
+      ...run,
+      env: { ...run.env, CLAUDE_CONFIG_DIR: home },
+      sandbox: {
+        inside: true,
+        wrap: async (command, launch) => {
+          given = launch?.sessionId;
+          if (saved) {
+            mkdirSync(join(home, "projects", "p"), { recursive: true });
+            writeFileSync(join(home, "projects", "p", `${given}.jsonl`), "{}\n");
+          }
+          // srt の 1 行は sh の書き方。Windows の cmd.exe でも同じ流れを確かめるので、引用だけを直す
+          const shown =
+            process.platform === "win32"
+              ? command.replaceAll('"', '\\"').replaceAll("'", '"')
+              : command;
+          return { command: shown, env: {}, finish: () => {} };
+        },
+      },
+    });
+    assert.ok(result.ok, result.ok ? "" : result.reason);
+    assert.ok(given !== undefined);
+    assert.deepEqual(result.record.args.slice(-2), ["--session-id", given]);
+    assert.equal(result.record.transcriptSaved, saved);
+  }
+  // サンドボックスで包まない起動では確かめない
+  const { run } = setup({ runs: [{ result: "できた" }] });
+  assert.equal((await runClaude(run)).record.transcriptSaved, null);
+});
+
 test("台本の runs を起動ごとに順に使う", async () => {
   const { run } = setup({ runs: [{ result: "1 回目" }, { result: "2 回目" }] });
   const first = await runClaude(run);

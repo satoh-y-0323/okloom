@@ -141,6 +141,17 @@ export type QualityTool = {
   readonly mutation: MutationToolSpec | null;
   /** サンドボックスの中で動かすときの知識。書かなければ null（設定の sandbox の許可だけで動かす） */
   readonly sandbox: PackToolSandbox | null;
+  /** 道具に測らせないコメントの字句。書かなければ null */
+  readonly suppressions: ToolSuppressions | null;
+};
+
+/**
+ * 道具の抑制のコメント（docs/decisions.md「#441」）。作業役が足した行に texts のどれかがあれば、その変更は道具では
+ * 確かめられないものとする。大文字小文字は区別しない
+ */
+export type ToolSuppressions = {
+  readonly texts: readonly string[];
+  readonly sources: readonly Source[];
 };
 
 /**
@@ -579,6 +590,14 @@ function readRegistries(value: unknown, path: string): string[] {
   return registries;
 }
 
+function readSuppressions(value: unknown, path: string): ToolSuppressions | null {
+  if (value === undefined || value === null) return null;
+  if (!isObject(value)) fail(path, "オブジェクトではありません");
+  const texts = textList(value.texts, `${path}.texts`);
+  if (texts.length === 0) fail(`${path}.texts`, "1 つ以上書いてください");
+  return { texts, sources: readSources(value.sources, `${path}.sources`) };
+}
+
 function readToolSandbox(value: unknown, path: string): PackToolSandbox | null {
   if (value === undefined || value === null) return null;
   if (!isObject(value)) fail(path, "オブジェクトではありません");
@@ -794,6 +813,7 @@ function readTool(value: unknown, path: string): QualityTool {
     sources: readSources(value.sources, `${path}.sources`),
     mutation: kind === "mutation" ? readMutationSpec(value.mutation, `${path}.mutation`) : null,
     sandbox: readToolSandbox(value.sandbox, `${path}.sandbox`),
+    suppressions: readSuppressions(value.suppressions, `${path}.suppressions`),
   };
 }
 
