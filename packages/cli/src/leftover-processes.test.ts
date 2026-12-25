@@ -39,7 +39,13 @@ import {
   waitForExit,
 } from "./leftover-processes.ts";
 import { createOutputRedactor } from "./redact.ts";
-import { killForTest, processLog, readPidFile } from "./testing/process-log.ts";
+import {
+  killForTest,
+  processLog,
+  readPidFile,
+  remaining,
+  waitStopped,
+} from "./testing/process-log.ts";
 import { waitUntil } from "./testing/wait.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-leftover-")));
@@ -85,6 +91,10 @@ async function waitStarted(child: ChildProcess): Promise<number> {
   return child.pid;
 }
 
+/** このファイルの子が終わったこと。PID ではなく、親に届く終わった知らせで決める */
+const childEnded = (child: ChildProcess): Promise<void> =>
+  waitUntil("子のプロセスの終わり", () => child.exitCode !== null || child.signalCode !== null);
+
 test("isUnder と mentionsDir は、worktree そのものとその下だけに当て、名前の続く別のディレクトリには当てない", () => {
   const forms = ["/w/run-1"];
   assert.equal(isUnder("/w/run-1", forms), true);
@@ -103,7 +113,8 @@ test("isUnder と mentionsDir は、worktree そのものとその下だけに�
 });
 
 test("worktree のパスをコマンドラインに含むプロセスを止め、外のものと名前の続く別のディレクトリのものは残す", async () => {
-  const inside = await waitStarted(startLoop(root, [join(worktree, "server.js")]));
+  const child = startLoop(root, [join(worktree, "server.js")]);
+  const inside = await waitStarted(child);
   const other = await waitStarted(startLoop(root, [join(sibling, "server.js")]));
   const outside = await waitStarted(startLoop(root));
   const sweep = await sweepLeftoverProcesses({ dir: worktree, job: null, env: {}, graceMs: 5_000 });
@@ -111,7 +122,7 @@ test("worktree のパスをコマンドラインに含むプロセスを止め�
   assert.ok(found, JSON.stringify(sweep));
   assert.equal(found.stopped, true);
   assert.match(found.command, /setInterval/);
-  assert.deepEqual(await waitForExit([inside], 5_000), []);
+  await childEnded(child);
   assert.equal(isAlive(other), true);
   assert.equal(isAlive(outside), true);
   assert.ok(!sweep.processes.some((item) => item.pid === other || item.pid === outside));
@@ -122,7 +133,8 @@ test("作業ディレクトリが worktree の中のプロセスを、コマン�
   skip:
     process.platform === "win32" ? "Windows はほかのプロセスの作業ディレクトリを読めない" : false,
 }, async () => {
-  const inside = await waitStarted(startLoop(join(worktree)));
+  const child = startLoop(join(worktree));
+  const inside = await waitStarted(child);
   const outside = await waitStarted(startLoop(sibling));
   const sweep = await sweepLeftoverProcesses({ dir: worktree, job: null, env: {}, graceMs: 5_000 });
   const found = sweep.processes.find((item) => item.pid === inside);
@@ -130,7 +142,7 @@ test("作業ディレクトリが worktree の中のプロセスを、コマン�
   assert.equal(found.foundBy, "cwd");
   assert.equal(found.stopped, true);
   assert.equal(sweep.warning, null);
-  assert.deepEqual(await waitForExit([inside], 5_000), []);
+  await childEnded(child);
   assert.equal(isAlive(outside), true);
 });
 
@@ -195,7 +207,7 @@ test("Windows：ジョブに入れたプロセスの子孫は、途中の親が�
     assert.ok(found, JSON.stringify(sweep));
     assert.equal(found.foundBy, "job");
     assert.equal(found.stopped, true);
-    assert.deepEqual(await waitForExit([orphan], 5_000), []);
+    await waitStopped("孤児", [{ pid: orphan, expected: { marker: ORPHAN_MARKER } }]);
   } finally {
     keeper.close();
     parent.kill();
@@ -234,25 +246,27 @@ test(
     try {
       // 画面を使うプログラムはジョブの外で動き続けるので、conhost.exe は自分では終わらない
       const owner = await startWithConsole(process.execPath);
-      const conhost = Number(
-        execFileSync(
-          "powershell.exe",
-          [
-            "-NoProfile",
-            "-Command",
-            `(Get-CimInstance Win32_Process -Filter "ParentProcessId=${owner} and Name='conhost.exe'").ProcessId`,
-          ],
-          { encoding: "utf8", windowsHide: true },
-        ),
-      );
-      assert.ok(conhost > 0, "conhost.exe がありません");
+      const [id, born = ""] = execFileSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-Command",
+          `Get-CimInstance Win32_Process -Filter "ParentProcessId=${owner} and Name='conhost.exe'" | ForEach-Object { "$($_.ProcessId) $($_.CreationDate.ToString('o'))" }`,
+        ],
+        { encoding: "utf8", windowsHide: true },
+      )
+        .trim()
+        .split(" ");
+      const conhost = Number(id);
+      assert.ok(conhost > 0 && born !== "", "conhost.exe がありません");
       started.push(conhost);
       assert.equal(await keeper.assign(conhost), null);
       assert.equal(isAlive(conhost), true);
       const sweep = await sweepLeftoverProcesses({ dir: worktree, job: keeper, env: {} });
       assert.deepEqual(sweep.processes, []);
       assert.equal(sweep.warning, null);
-      assert.equal(isAlive(conhost), false, "数えなくても止める");
+      const left = remaining({ pid: conhost, expected: { started: born } });
+      assert.equal(left, null, "数えなくても止める");
     } finally {
       keeper.close();
     }
@@ -275,7 +289,7 @@ test(
         [[pid, "job", true]],
       );
       assert.match(sweep.processes[0]?.command ?? "", /conhost\.exe.*setInterval/);
-      assert.equal(isAlive(pid), false);
+      assert.equal(remaining({ pid, expected: { marker: fake } }), null);
     } finally {
       keeper.close();
     }
@@ -314,7 +328,7 @@ test(
       assert.ok(found, JSON.stringify(sweep));
       assert.match(found.command, new RegExp(marker));
       assert.equal(found.stopped, true);
-      assert.equal(isAlive(inside), false);
+      assert.equal(remaining({ pid: inside, expected: { marker } }), null);
     } finally {
       keeper.close();
     }
@@ -838,7 +852,7 @@ test(
   async () => {
     const ask = await keeperWith("");
     const code = `process.stdin.once("data", () => {
-      const child = require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(LOOP)}], { detached: true, stdio: "ignore", windowsHide: true });
+      const child = require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(`${LOOP} // ${ORPHAN_MARKER}`)}], { detached: true, stdio: "ignore", windowsHide: true });
       child.once("spawn", () => { console.log(child.pid); child.unref(); process.stdin.destroy(); });
     });`;
     const parent = spawn(process.execPath, ["-e", code], {
@@ -871,7 +885,7 @@ test(
       [[second, true, true, undefined]],
     );
     assert.deepEqual(handled, [first]);
-    assert.equal(isAlive(second), false);
+    assert.equal(remaining({ pid: second, expected: { marker: ORPHAN_MARKER } }), null);
   },
 );
 

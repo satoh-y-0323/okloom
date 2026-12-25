@@ -38,11 +38,11 @@ export type ProcessInfo = {
 
 const PROBE_TIMEOUT_MS = 30_000;
 
-/** PID のプロセスを OS から読む。いなければ（POSIX は終わって回収待ちのものも）null */
+/** PID のプロセスを OS から読む。いなければ（POSIX は終わって回収待ちのものも）null、読めなければ例外 */
 export function processInfo(pid: number): ProcessInfo | null {
   if (process.platform === "win32") {
     const script =
-      "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" +
+      "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.Encoding]::UTF8;" +
       `Get-CimInstance Win32_Process -Filter "ProcessId=${Math.trunc(pid)}" | ForEach-Object { [pscustomobject]@{p=[int]$_.ProcessId;q=[int]$_.ParentProcessId;t=[string]$_.CreationDate.ToString('o');c=[string]$_.CommandLine} } | ConvertTo-Json -Compress`;
     const result = spawnSync(
       "powershell.exe",
@@ -81,11 +81,16 @@ export function processInfo(pid: number): ProcessInfo | null {
       env: { ...process.env, LC_ALL: "C" },
     },
   );
-  // ps は、見つからないと 1 を返す
+  const text = result.stdout?.trim() ?? "";
+  // ps は、見つからないと何も書かずに 1 を返す
+  if (result.status === 1 && text === "" && result.stderr.trim() === "") return null;
   const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s?(.*)$/.exec(
-    result.stdout?.trim() ?? "",
+    text,
   );
-  if (match === null || match[3]?.startsWith("Z")) return null;
+  if (match === null) {
+    throw new Error(`プロセスの一覧を読めません: ${result.error ?? (result.stderr || text)}`);
+  }
+  if (match[3]?.startsWith("Z")) return null;
   return {
     pid: Number(match[1]),
     ppid: Number(match[2]),

@@ -79,3 +79,15 @@ test("PID のファイルがなければ、残っていないとし、読めな�
   assert.equal(state.pid, null);
   assert.match(state.detail, /PID を読めない/);
 });
+
+test("プロセスの一覧を読めなければ、「いない」とせずに例外にする（Issue #459）", {
+  skip: process.platform === "win32" ? "ps を使うのは Linux と macOS だけ" : false,
+}, () => {
+  const path = process.env.PATH;
+  process.env.PATH = join(dir, "nowhere");
+  try {
+    assert.throws(() => processInfo(process.pid), /プロセスの一覧を読めません/);
+  } finally {
+    process.env.PATH = path;
+  }
+});
