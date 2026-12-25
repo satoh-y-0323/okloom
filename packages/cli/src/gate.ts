@@ -682,6 +682,7 @@ async function spawnCommand(
     ...options.limits,
     ...guard?.bounds,
     leaveHolders: guard === null,
+    log,
     onStdout: stdout.push,
     onStderr: stderr.push,
   });
@@ -1110,6 +1111,8 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       } else if (exit.exitCode !== 0) {
         const changes =
           at === undefined &&
+          // 途中で止めたものの報告は使わない（decisions.md「#441」）
+          exit.exitCode !== null &&
           stage === "check" &&
           options.baselineChanges === "allow" &&
           isBaselineCommand(command)

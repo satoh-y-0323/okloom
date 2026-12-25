@@ -945,8 +945,9 @@ export async function runCliCase(
   const command = [target.command, ...input.args.map(quoteArg)].join(" ");
   const { done } = await spawnShell(command, projectAbs, env, timeoutMs);
   const exit = await done;
-  // 出力の量の上限で止めたものも、最後まで動いていないので、時間切れと同じく記録しない
-  const timedOut = exit.timedOut || exit.overflowed;
+  // 出力の量の上限で止めたものと、終わった後も出力の口を持つものが残ったものも、出力が途中で切れているかもしれないので、
+  // 時間切れと同じく記録しない
+  const timedOut = exit.timedOut || exit.overflowed || exit.held;
   const after = snapshot(projectAbs);
   const context = { projectAbs, port: null, rules };
   const files: Record<string, Content> = {};
@@ -1258,7 +1259,10 @@ function stableOutput(
     return { ok: false, reason: "動かせなかった" };
   }
   if (output.kind === "cli" && output.timedOut) {
-    return { ok: false, reason: `${timeoutMs / 1000} 秒で終わらない（時間切れ）` };
+    return {
+      ok: false,
+      reason: `${timeoutMs / 1000} 秒で終わらない（時間切れ）か、出力を最後まで読めない`,
+    };
   }
   if (output.kind === "web" && output.responses.some((r) => r.error !== null)) {
     return {

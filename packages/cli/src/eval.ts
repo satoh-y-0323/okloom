@@ -1135,6 +1135,8 @@ type CommandOutput = {
   readonly stdout: string;
   readonly timedOut: boolean;
   readonly spawnError: string | null;
+  /** 標準出力が途中で切れているかもしれない理由。最後まで読めていれば null */
+  readonly cut: string | null;
 };
 
 /** command の確かめ方を shell で動かし、標準出力を文字列にする。標準出力と標準エラーはログに書く */
@@ -1192,6 +1194,7 @@ async function spawnCheckCommand(
   const end = await boundChild(child, {
     timeoutMs,
     ...guard.bounds,
+    log,
     onStdout: (chunk) => {
       const text = out.write(chunk);
       stdout += text;
@@ -1207,7 +1210,13 @@ async function spawnCheckCommand(
   if (note !== null) log.write(`\n(${note})\n`);
   log.write(`\n(終了コード ${end.exitCode})\n`);
   await new Promise<void>((done) => log.end(() => done()));
-  return { exitCode: end.exitCode, stdout, timedOut: end.timedOut, spawnError: end.spawnError };
+  return {
+    exitCode: end.exitCode,
+    stdout,
+    timedOut: end.timedOut,
+    spawnError: end.spawnError,
+    cut: end.overflowed || end.held ? note : null,
+  };
 }
 
 /** 確かめ方を動かすコマンドに渡す環境変数（hook を見分ける OKLOOM_ の変数を除く） */
@@ -1429,6 +1438,18 @@ async function runChecks(context: CheckContext): Promise<{
         detail: out.timedOut
           ? `${check.command} が${commandTimeoutText(context.config.commandTimeoutSeconds)}`
           : `${check.command} を動かせません: ${out.spawnError}`,
+        log,
+      });
+      continue;
+    }
+    // 途中で切れた標準出力は、期待と比べない（decisions.md「#441」）
+    if (out.cut !== null && (out.exitCode === null || check.stdout !== undefined)) {
+      noteDenials(index);
+      set({
+        index,
+        kind: "command",
+        status: "error",
+        detail: `${check.command}: ${out.cut}`,
         log,
       });
       continue;

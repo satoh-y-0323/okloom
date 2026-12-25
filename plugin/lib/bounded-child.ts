@@ -14,7 +14,7 @@
 
 import { type ChildProcess, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
-import type { Readable } from "node:stream";
+import type { Readable, Writable } from "node:stream";
 
 /** 止める合図の後、強制的に止めるまでの猶予。強制的に止めた後、口が閉じるのを待つ時間も同じ */
 export const KILL_GRACE_MS = 5_000;
@@ -29,6 +29,8 @@ export const DRAIN_MS = 10_000;
  */
 export const OUTPUT_LIMIT_BYTES = 100 * 1024 * 1024;
 const PROBE_TIMEOUT_MS = 10_000;
+/** 呼ぶ側が渡した止める処理（killAll・stopRest）を待つ上限 */
+const STOP_TIMEOUT_MS = 60_000;
 
 export type Bounds = {
   /** 時間の上限。null なら、コマンドが終わるまで待つ */
@@ -45,14 +47,18 @@ export type Bounds = {
   readonly killAll?: () => Promise<boolean>;
   /** プロセスグループと親子をたどっても口が閉じないときに、残ったものを探して止める */
   readonly stopRest?: () => Promise<void>;
+  /** killAll と stopRest のそれぞれを待つ上限。省略時は STOP_TIMEOUT_MS */
+  readonly stopTimeoutMs?: number;
   /** 呼ぶ側から止める（起動したままにするサーバーを止めるとき） */
   readonly signal?: AbortSignal;
+  /** 受け取った出力を書いているファイル。書き込みが追いつかない間は読むのを待ち、出力をメモリーにためない */
+  readonly log?: Writable;
   readonly onStdout?: (chunk: Buffer) => void;
   readonly onStderr?: (chunk: Buffer) => void;
 };
 
 export type BoundedEnd = {
-  /** 終了コード。上限で止めたものは、0 で終わっても null にする */
+  /** 終了コード。時間か量の上限で止めたものは、止め方で変わる値（Windows では 1）を見せず、必ず null にする */
   readonly exitCode: number | null;
   readonly signal: string | null;
   readonly timedOut: boolean;
@@ -60,26 +66,35 @@ export type BoundedEnd = {
   readonly overflowed: boolean;
   /** コマンドが終わった後も、出力の口を持ったプロセスが残っていた */
   readonly held: boolean;
+  /** 止めきれなかったプロセスが残っている。口を閉じて、待たずに返した */
+  readonly unstopped: boolean;
   /** 起動できなかったときのエラー */
   readonly spawnError: string | null;
 };
 
-/** 上限で止めたことの説明。ログに書き、失敗の理由として見せる。止めていなければ null */
+/** 上限で止めたことと直し方の説明。ログに書き、失敗の理由として見せる。書くことがなければ null */
 export function boundNote(
-  end: Pick<BoundedEnd, "overflowed" | "held">,
+  end: Pick<BoundedEnd, "overflowed" | "held" | "unstopped">,
   bounds: Pick<Bounds, "maxOutputBytes" | "drainMs"> = {},
 ): string | null {
+  const notes: string[] = [];
   if (end.overflowed) {
     const limit = bounds.maxOutputBytes ?? OUTPUT_LIMIT_BYTES;
     const shown =
       limit >= 1024 * 1024 ? `${Math.round(limit / 1024 / 1024)} MiB` : `${limit} バイト`;
-    return `出力が上限（${shown}）を超えたので止めました`;
-  }
-  if (end.held) {
+    notes.push(
+      `出力が上限（${shown}）を超えたので止めました。コマンドの出力を減らすか、出力をファイルに向けてください`,
+    );
+  } else if (end.held) {
     const seconds = Math.round((bounds.drainMs ?? DRAIN_MS) / 1000);
-    return `コマンドは終わりましたが、出力の口を持ったままのプロセスが残っていたので、${seconds} 秒待って打ち切りました`;
+    notes.push(
+      `コマンドは終わりましたが、出力の口を持ったままのプロセスが残っていたので、${seconds} 秒待って打ち切りました。コマンドの後も動かし続けるものは、その出力をファイルに向けて起動してください`,
+    );
   }
-  return null;
+  if (end.unstopped) {
+    notes.push("止めきれなかったプロセスが残っています");
+  }
+  return notes.length === 0 ? null : notes.join("。");
 }
 
 type Row = {
@@ -156,6 +171,25 @@ function signalAll(pids: readonly number[], signal: "SIGTERM" | "SIGKILL"): void
   }
 }
 
+/** 止める処理が返らないときも、待ち続けない。返らなければ undefined */
+async function withinLimit<T>(
+  work: Promise<T> | undefined,
+  limitMs = STOP_TIMEOUT_MS,
+): Promise<T | undefined> {
+  if (work === undefined) return undefined;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<undefined>((done) => {
+        timer = setTimeout(() => done(undefined), limitMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * 起動した子を見張り、終わるか、上限で止めるまで待つ。必ず返す。POSIX では、子を detached（別のプロセスグループ）で
  * 起動しておく。標準出力と標準エラー出力は、ここで読んで onStdout・onStderr に渡す
@@ -169,6 +203,7 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
     let timedOut = false;
     let overflowed = false;
     let held = false;
+    let survived = false;
     let spawnError: string | null = null;
     let exited = false;
     let closed = false;
@@ -194,11 +229,12 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
       }
       const cut = timedOut || overflowed;
       resolve({
-        exitCode: child.pid === undefined || (cut && child.exitCode === 0) ? null : child.exitCode,
-        signal: child.signalCode ?? (cut && child.exitCode === 0 ? "SIGKILL" : null),
+        exitCode: child.pid === undefined || cut ? null : child.exitCode,
+        signal: child.signalCode ?? (cut ? "SIGKILL" : null),
         timedOut,
         overflowed,
         held,
+        unstopped: stopping && (survived || !closed),
         spawnError,
       });
     };
@@ -238,11 +274,11 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
       const left = await waitGone(pids);
       if (left.length === 0) return;
       signalAll([-child.pid, ...left], "SIGKILL");
-      await waitGone(left);
+      survived = (await waitGone(left)).length > 0;
     };
 
     const stopWindows = async (): Promise<void> => {
-      const done = (await bounds.killAll?.()) ?? false;
+      const done = (await withinLimit(bounds.killAll?.(), bounds.stopTimeoutMs)) ?? false;
       if (!done && child.pid !== undefined && !exited) {
         spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
           windowsHide: true,
@@ -261,9 +297,11 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
         if (posix) await stopPosix();
         else await stopWindows();
         if (!closed && bounds.stopRest !== undefined) {
-          await bounds.stopRest();
+          await withinLimit(bounds.stopRest(), bounds.stopTimeoutMs);
           await waitClosed(graceMs);
         }
+      } catch {
+        // 止められなくても、口を閉じて結果を返す（unstopped で伝える）
       } finally {
         settle();
       }
@@ -277,6 +315,19 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
             void stop();
           }, bounds.timeoutMs);
 
+    let waitingLog = false;
+    const waitLog = (): void => {
+      const { log } = bounds;
+      if (waitingLog || log === undefined || !log.writableNeedDrain) return;
+      waitingLog = true;
+      child.stdout?.pause();
+      child.stderr?.pause();
+      log.once("drain", () => {
+        waitingLog = false;
+        child.stdout?.resume();
+        child.stderr?.resume();
+      });
+    };
     const read = (stream: Readable | null, give: ((chunk: Buffer) => void) | undefined): void => {
       stream?.on("data", (chunk: Buffer) => {
         // 上限を超えた後も読み続ける（読むのをやめると、書く側が止まって終わらない）が、渡さない
@@ -284,6 +335,7 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
         bytes += chunk.length;
         if (maxOutputBytes === null || bytes <= maxOutputBytes) {
           give?.(chunk);
+          waitLog();
           return;
         }
         give?.(chunk.subarray(0, Math.max(0, chunk.length - (bytes - maxOutputBytes))));

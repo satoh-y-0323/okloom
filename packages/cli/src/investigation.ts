@@ -372,7 +372,7 @@ export async function runSourceCommand(
       : end.timedOut
         ? ["timeout", `${source.timeoutSeconds} 秒で止めました`]
         : end.exitCode === 0
-          ? ["ok", null]
+          ? ["ok", note]
           : [
               "failed",
               end.exitCode === null

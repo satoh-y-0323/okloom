@@ -47,6 +47,7 @@ import {
   srtLoadProblem,
   srtVersionProblem,
   stageHosts,
+  transcriptSaved,
   unsupportedReason,
   unwritableIn,
   urlHostsIn,
@@ -1173,6 +1174,60 @@ test("claude の段で書ける場所は、その起動が使う所だけ。ほ�
     filesystem.allowWrite.some((path) => path.includes("claude-config")),
     false,
   );
+});
+
+test("claude の起動の場所が、もともとリンクか、利用者のものの入った場所なら書かせない。親がリンクなら、その行き先を使う（#441）", async () => {
+  const real = realpathSync.native(dir);
+  const sessionId = "0b0e7c1e-0000-4000-8000-000000000002";
+  const slugOf = (name: string): string => join(real, name, "wt").replace(/[^A-Za-z0-9]/g, "-");
+  const allowed = async (name: string, claudeDir: string) => {
+    const { filesystem, worktree } = await filesystemOf({
+      name,
+      stage: "worker",
+      env: { CLAUDE_CONFIG_DIR: claudeDir },
+      sessionId,
+    });
+    assert.equal(realpathSync.native(worktree).replace(/[^A-Za-z0-9]/g, "-"), slugOf(name));
+    return filesystem.allowWrite;
+  };
+
+  const linked = join(real, "claude-linked");
+  const target = join(real, "elsewhere");
+  mkdirSync(join(linked, "projects"), { recursive: true });
+  mkdirSync(join(linked, "session-env"), { recursive: true });
+  mkdirSync(target);
+  symlinkSync(target, join(linked, "projects", slugOf("linked")), "junction");
+  symlinkSync(target, join(linked, "session-env", sessionId), "junction");
+  const withLinks = await allowed("linked", linked);
+  assert.deepEqual(
+    withLinks.filter((path) => path.startsWith(linked + sep) || path.startsWith(target)),
+    [],
+  );
+
+  const used = join(real, "claude-used");
+  const memory = join(used, "projects", slugOf("used"), "memory");
+  mkdirSync(memory, { recursive: true });
+  const withMemory = await allowed("used", used);
+  assert.deepEqual(
+    withMemory.filter((path) => path.startsWith(used + sep)),
+    [join(used, "session-env", sessionId)],
+  );
+
+  const moved = join(real, "claude-moved");
+  mkdirSync(moved);
+  mkdirSync(join(real, "my-projects"));
+  symlinkSync(join(real, "my-projects"), join(moved, "projects"), "junction");
+  assert.ok((await allowed("moved", moved)).includes(join(real, "my-projects", slugOf("moved"))));
+});
+
+test("claude の会話の記録が残ったかを、場所の名前に頼らずに起動の ID で確かめる（#441）", () => {
+  const home = join(dir, "claude-transcripts");
+  const env = { CLAUDE_CONFIG_DIR: home };
+  assert.equal(transcriptSaved(env, "a"), false);
+  mkdirSync(join(home, "projects", "some-other-name"), { recursive: true });
+  writeFileSync(join(home, "projects", "some-other-name", "a.jsonl"), "{}\n");
+  assert.equal(transcriptSaved(env, "a"), true);
+  assert.equal(transcriptSaved(env, "b"), false);
 });
 
 /** root の、同じ場所を指す別の書き方。この OS とファイルシステムで使えるものだけ */

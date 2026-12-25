@@ -1,12 +1,16 @@
 /** プロジェクトのコマンドを、決めた上限の中で必ず終える（docs/decisions.md「#441」） */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Writable } from "node:stream";
 import { after, test } from "node:test";
+import { runCliCase } from "./baseline.ts";
+import { boundChild, boundNote } from "./bounded-child.ts";
 import { executeCommand } from "./gate.ts";
 import { etimeSeconds, guardCommand, waitForExit } from "./leftover-processes.ts";
+import { runQualityTool } from "./quality-tool-run.ts";
 import { leftMarker, leftProcessCode } from "./testing/left-process.ts";
 import { killForTest, processLog, readPidFile } from "./testing/process-log.ts";
 import { guardWorktree } from "./worktree-guard.ts";
@@ -170,6 +174,99 @@ for (let i = 0; i < 32 * 1024; i++) if (!process.stdout.write(chunk)) await once
   const written = readFileSync(logPath, "utf8");
   assert.match(written, /出力が上限（1 MiB）を超えた/);
   assert.ok(written.length < 2 * 1024 * 1024, `${written.length} 文字`);
+});
+
+/** 起動したものを、止める処理を差し替えて見張る */
+const launch = (command: string, cwd: string) =>
+  spawn(command, {
+    cwd,
+    shell: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: process.platform !== "win32",
+    windowsHide: true,
+  });
+
+for (const [label, stopRest] of [
+  ["見つけられない", async () => {}],
+  ["失敗する", async () => Promise.reject(new Error("プロセスの一覧を読めません"))],
+  ["返らない", () => new Promise<void>(() => {})],
+] as const) {
+  test(`残ったプロセスを止める処理が${label}ときも、結果を返し、止めきれなかったことを伝える`, async () => {
+    const { command, pidFile } = leavingCommand(`unstopped-${label}`, "inherit", true);
+    const end = await returns(
+      boundChild(launch(command, root), {
+        timeoutMs: 600_000,
+        drainMs: 500,
+        graceMs: 500,
+        stopTimeoutMs: 500,
+        // Windows で、止めたと答えて止めない
+        killAll: async () => true,
+        stopRest,
+      }),
+    );
+    assert.deepEqual([end.exitCode, end.held, end.unstopped], [0, true, true]);
+    assert.match(String(boundNote(end)), /ファイルに向けて起動[\s\S]*止めきれなかったプロセス/);
+    assert.deepEqual(await waitForExit([pidOf(pidFile)], 0), [pidOf(pidFile)]);
+  });
+}
+
+test("ログへの書き込みが追いつかない間は読むのを待ち、出力をメモリーにためない", async () => {
+  const script = join(root, "much.mjs");
+  const total = 32 * 1024 * 1024;
+  writeFileSync(
+    script,
+    `import { once } from "node:events";
+const chunk = "x".repeat(1023) + "\\n";
+for (let i = 0; i < ${total / 1024}; i++) if (!process.stdout.write(chunk)) await once(process.stdout, "drain");
+`,
+  );
+  let written = 0;
+  let most = 0;
+  const slow = new Writable({
+    write(chunk: Buffer, _encoding, done) {
+      written += chunk.length;
+      most = Math.max(most, slow.writableLength);
+      setTimeout(done, 1);
+    },
+  });
+  const end = await returns(
+    boundChild(launch(`node "${script}"`, root), {
+      timeoutMs: 600_000,
+      log: slow,
+      onStdout: (chunk) => slow.write(chunk),
+    }),
+  );
+  await new Promise<void>((done) => slow.end(() => done()));
+  assert.equal(end.exitCode, 0);
+  assert.equal(written, total);
+  assert.ok(most <= 1024 * 1024, `${most} バイトたまった`);
+});
+
+test("途中で切れているかもしれない出力は、結果として読まない（現在の動作の記録・テストの品質の道具）", async () => {
+  const recorded = leavingCommand("held-case", "inherit", false);
+  const output = await returns(
+    runCliCase(
+      { kind: "cli", command: recorded.command, evidence: [] },
+      { kind: "cli", args: [] },
+      worktree("held-case"),
+      600_000,
+      [],
+    ),
+  );
+  assert.deepEqual([output.timedOut, output.exitCode], [true, null]);
+
+  leavingCommand("held-tool", "inherit", false);
+  const run = await returns(
+    runQualityTool(["node", join(root, "held-tool.mjs")], {
+      cwd: root,
+      env: process.env,
+      timeoutMs: 600_000,
+      logPath: join(root, "held-tool.log"),
+      sandbox: null,
+    }),
+  );
+  assert.equal(run.kind, "failed");
+  assert.match(run.kind === "failed" ? run.reason : "", /出力の口を持ったままのプロセス/);
 });
 
 test("利用者のチェックアウトでは、worktree の中のものを探して止めない", async () => {

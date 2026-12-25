@@ -15,7 +15,7 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
@@ -31,6 +31,7 @@ import {
   lockReaderOf,
   readLockFiles,
 } from "./lock-hosts.ts";
+import { isLink } from "./real-path.ts";
 import {
   type CacheStore,
   type CacheUse,
@@ -99,17 +100,48 @@ const CLAUDE_PROTECTED = [
  * - 会話の記録：`projects/<作業ディレクトリの名前>`。worktree は実行ごとに違うので、ほかの実行とほかのプロジェクトの記録は
  *   読むだけになる。名前は、作業ディレクトリのパスの英数字以外を `-` に置き換えたもの
  *   （https://code.claude.com/docs/en/sessions 、取得日 2026-12-25）。長いパスの名前は、作り方が文書にないので書かせない。
- *   記録は残らないが、claude は動く
+ *   名前が claude の決めたものとずれたときも、記録が残らないだけで、claude は動く（残ったかは transcriptSaved で確かめる）。
+ *   前からあって、中に何かある場所は、この実行が作ったものでなければ書かせない（利用者のメモリなどかもしれない）
  * - 起動ごとの状態：`session-env/<起動の ID>`。ID はランナーが `--session-id` で決める
- * ほか（直下・`sessions`・`shell-snapshots` など）は読むだけにする。ログインの更新・設定のバックアップ・使った回数の記録は
+ * どちらも、もともとリンクなら書かせない。ほか（直下・`sessions`・`shell-snapshots` など）は読むだけにする。ログインの更新・設定のバックアップ・使った回数の記録は
  * 書けないが、claude は動く
  */
 function claudeLaunchDirs(claudeDir: string, cwd: string, sessionId: string | undefined): string[] {
   const slug = realOrSelf(cwd).replace(/[^A-Za-z0-9]/g, "-");
   return [
-    ...(slug.length <= PROJECT_NAME_MAX ? [join(claudeDir, "projects", slug)] : []),
-    ...(sessionId === undefined ? [] : [join(claudeDir, "session-env", sessionId)]),
-  ];
+    ...(slug.length <= PROJECT_NAME_MAX ? [["projects", slug] as const] : []),
+    ...(sessionId === undefined ? [] : [["session-env", sessionId] as const]),
+  ]
+    .map(([parent, name]) => join(realOrSelf(join(claudeDir, parent)), name))
+    .filter((dir) => {
+      if (ownLaunchDirs.has(dir)) return !isLink(dir);
+      return !isLink(dir) && (!existsSync(dir) || isEmptyDir(dir));
+    });
+}
+/** このプロセスが claude の起動のために作った場所。次の起動（やり直しの作業役・評価役）でも使う */
+const ownLaunchDirs = new Set<string>();
+
+function isEmptyDir(dir: string): boolean {
+  try {
+    return readdirSync(dir).length === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * claude がこの起動の会話の記録を残したか。記録の場所の名前は claude が決めるので、起動の ID のファイルを、名前に頼らずに
+ * 探す（中身は読まない）
+ */
+export function transcriptSaved(env: NodeJS.ProcessEnv, sessionId: string): boolean {
+  const projects = join(claudeHome(env), "projects");
+  try {
+    return readdirSync(projects).some((name) =>
+      existsSync(join(projects, name, `${sessionId}.jsonl`)),
+    );
+  } catch {
+    return false;
+  }
 }
 /** これを超えると、claude は会話の記録の名前を切ってハッシュを足す */
 const PROJECT_NAME_MAX = 200;
@@ -1394,6 +1426,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
           // srt は、ない場所への許可を飛ばすので、先に作る
           for (const dir of [...launchDirs, join(claudeDir, PLUGIN_DATA_DIR)])
             mkdirSync(dir, { recursive: true });
+          for (const dir of launchDirs) ownLaunchDirs.add(dir);
         }
         const opened = openCaches(true);
         const counters =

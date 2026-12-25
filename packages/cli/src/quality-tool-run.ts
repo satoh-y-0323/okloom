@@ -213,7 +213,8 @@ function spawnTool(
           kind: "timeout",
           reason: `時間の上限（${timeoutMs} ミリ秒）を超えました`,
         });
-      } else if (end.overflowed) {
+      } else if (end.overflowed || end.held) {
+        // 途中で切れているかもしれない出力を、結果として読まない
         resolvePromise({ kind: "failed", reason: `${argv.join(" ")}: ${note}` });
       } else if (launched !== null && exitCode === COMMAND_NOT_FOUND) {
         resolvePromise({

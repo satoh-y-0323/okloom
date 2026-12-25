@@ -33,7 +33,7 @@ import {
 } from "./leftover-processes.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { createOutputRedactor, withoutPartialLine } from "./redact.ts";
-import { type CommandWrapper, quoteArgv, type WrappedCommand } from "./sandbox.ts";
+import { type CommandWrapper, quoteArgv, transcriptSaved, type WrappedCommand } from "./sandbox.ts";
 import { formatTrace, type Trace, TraceCollector } from "./trace.ts";
 
 export type ClaudeOptions = {
@@ -178,6 +178,10 @@ export type RunRecord = {
   readonly stderrTail: string;
   /** claude が終わった後に止めた、残ったプロセス（`cleanupDir` を渡したときだけ。渡さなければ null） */
   readonly leftoverProcesses: LeftoverSweep | null;
+  /**
+   * claude の会話の記録が残ったか。サンドボックスの中で起動したときだけ確かめ、ほかは null。残らなくても作業には関わらない
+   */
+  readonly transcriptSaved: boolean | null;
 };
 
 const VERSION_TIMEOUT_MS = 30_000;
@@ -623,6 +627,8 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
       prompt: options.prompt,
       outcome,
       reason,
+      transcriptSaved:
+        sessionId === undefined ? null : transcriptSaved(options.env ?? process.env, sessionId),
       ...fields,
     };
     writeRecord(options.recordFile, record);

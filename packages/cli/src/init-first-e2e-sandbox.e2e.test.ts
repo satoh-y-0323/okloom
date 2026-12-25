@@ -59,6 +59,8 @@ test("enforce のプロジェクトでは、ベースの check と、合格し�
   const cli = fixture.cli("enforce", [worker({}), breaker([BREAK_ADD]), evaluator]);
   // srt が中のコマンドの TMPDIR にする場所。まだなくても、一時ディレクトリを使う E2E が動く
   cli.env.CLAUDE_CODE_TMPDIR = join(fixture.workDir, "srt-tmp");
+  // 利用者の Claude Code の場所に、試験の会話の記録の場所を作らない
+  cli.env.CLAUDE_CONFIG_DIR = join(fixture.workDir, "claude-config");
   const result = cli.run(user, "init", "--first-e2e", "--run");
   const runs = firstE2eRunsDirOf(user);
   const detail = `${result.detail}\n${describeRecords(runs)}`;
