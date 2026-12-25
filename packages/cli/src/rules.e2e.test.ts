@@ -233,10 +233,18 @@ test("rules から PR まで：計画だけでは何も書かず、--run で振�
   assert.match(fail.stderr, /src\/plain\.ts: \[R2\]/, fail.detail);
 });
 
-test("例のとおりにならないルールは採用せず、いまのコードの違反は PR に警告として書く", () => {
+test("例のとおりにならないルールは採用せず、いまのコードの違反は PR に警告として書く。origin/HEAD がなくても、git ls-remote で origin の既定のブランチを見つけて PR のベースにする（#194）", () => {
   const { origin, repo, state } = setUp("rejected", {
     files: { "src/legacy.ts": "// SPDX-License-Identifier: MIT\n// TODO 古い\n" },
   });
+  git(["remote", "set-head", "origin", "--delete"], repo);
+  const plan = okloom(["rules"], repo);
+  assert.equal(plan.code, 0, plan.detail);
+  assert.match(
+    plan.stdout,
+    /origin\/main（origin の HEAD から（git ls-remote）） から、一時的な git worktree/,
+    plan.detail,
+  );
   const answer = {
     rules: ruleCase.answer.rules.map((r) =>
       r.id === "R1"
@@ -256,9 +264,15 @@ test("例のとおりにならないルールは採用せず、いまのコー�
     result.detail,
   );
   assert.match(result.stdout, /採用しなかったルール: R1/, result.detail);
+  assert.match(
+    result.stdout,
+    /ベースのブランチ: origin\/main（origin の HEAD から（git ls-remote））/,
+    result.detail,
+  );
   assert.match(result.stdout, /src\/legacy\.ts:2: \[R3\]/, result.detail);
   const [pr] = ghState(state).pullRequests ?? [];
   assert.ok(pr);
+  assert.equal(pr.base, "main");
   assert.match(pr.body, /例のとおりにならない（\*\*採用しない\*\*）/);
   assert.match(pr.body, /落ちる例 `src\/a\.ts` ❌ 違反なし/);
   assert.match(
@@ -395,24 +409,4 @@ test("Okloom が書いた JSON は、コマンドの報告の整形のコマン�
       ".okloom/rules.md",
     ],
   );
-});
-
-test("origin/HEAD がなくても、git ls-remote で origin の既定のブランチを見つけて PR のベースにする（#194）", () => {
-  const { repo, state } = setUp("nohead");
-  git(["remote", "set-head", "origin", "--delete"], repo);
-  const plan = okloom(["rules"], repo);
-  assert.equal(plan.code, 0, plan.detail);
-  assert.match(
-    plan.stdout,
-    /origin\/main（origin の HEAD から（git ls-remote）） から、一時的な git worktree/,
-    plan.detail,
-  );
-  const { result } = runRules("nohead-claude", repo, state, ruleCase.answer);
-  assert.equal(result.code, 0, result.detail);
-  assert.match(
-    result.stdout,
-    /ベースのブランチ: origin\/main（origin の HEAD から（git ls-remote））/,
-    result.detail,
-  );
-  assert.equal(ghState(state).pullRequests?.[0]?.base, "main");
 });

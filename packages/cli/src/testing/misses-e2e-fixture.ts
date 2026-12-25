@@ -1,9 +1,8 @@
 /**
- * `okloom misses` の E2E（misses.e2e.test.ts・misses-collect.e2e.test.ts・misses-few.e2e.test.ts）の共通の準備。プロジェクト（`app/`）の
- * リポジトリと、その bare の origin と、利用者の clone と、人の clone を作り、偽の gh と偽の claude でビルドした CLI を
- * 動かす道具を返す。見落としの元になる PR は、`okloom run` を本当に動かして作る。Issue は 1 回の `okloom run` に
- * まとめて渡し、同時に進めさせる（1 件ずつ動かすと、起動の数と待つ時間が増える。#393）。
- * 読み込んだテストのファイルごとに別の一時ディレクトリを作る
+ * `okloom misses` と `okloom metrics` の E2E（misses.e2e.test.ts）の準備。プロジェクト（`app/`）のリポジトリと、その
+ * bare の origin と、利用者の clone と、人の clone を作り、偽の gh と偽の claude でビルドした CLI を動かす道具を返す。
+ * 見落としの元になる PR は、`okloom run` を本当に動かして作る。Issue は 1 回の `okloom run` にまとめて渡し、同時に
+ * 進めさせる（1 件ずつ動かすと、起動の数と待つ時間が増える。#393）
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -255,7 +254,6 @@ export function missesScenario(issues: FakeGhIssue[], escalatePaths: readonly st
     configText,
     readState,
     okloom,
-    humanMerge,
     humanFixAndMerge,
     humanRevert,
     review,

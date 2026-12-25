@@ -1,24 +1,19 @@
 /**
  * ビルドした CLI で、チーム → 部署 → 会社と集計を送り、それぞれのページを作る（docs/decisions.md「#349」の 3/3）。記録専用の
  * リポジトリは手元の bare リポジトリで、本物の GitHub・GitLab・claude には触れない。
+ * 実行記録は通し試験の写し（testing/failure-cases.ts）を置く。`okloom run` の終わりにチームのリポジトリへ行を送ることは
+ * dashboard-send.e2e.test.ts で確かめる
  */
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { UpperDashboard } from "./dashboard-upper.ts";
+import { runsDirOf } from "./records.ts";
 import type { DepartmentSummary, RepositorySummary } from "./summary.ts";
-import {
-  config,
-  evaluator,
-  git,
-  issueOf,
-  scenario,
-  seed,
-  workDir,
-  worker,
-} from "./testing/run-e2e-fixture.ts";
+import { TRIAL_FAILURE_CASES } from "./testing/failure-cases.ts";
+import { config, git, scenario, seed, user, workDir } from "./testing/run-e2e-fixture.ts";
 
 const NAMESPACE = "refs/okloom/summaries/";
 type Bare = { readonly dir: string; readonly url: string };
@@ -52,12 +47,7 @@ test("部署の送り先が設定になければ、送らずに理由を出す",
 
 test("チームの行から部署へ、部署から会社へ数だけを送り、ページを作る", () => {
   const [team, department, company] = [bare("up-team"), bare("up-dept"), bare("up-company")];
-  const s = scenario(
-    "dashboard-upper",
-    [issueOf(921, "秘密の題名")],
-    [worker("ok"), evaluator(true)],
-    { viewer: "alice" },
-  );
+  const s = scenario("dashboard-upper", [], [], { viewer: "alice" });
   // 送り先は、保護された設定に書いて origin のベースに入れる
   const file = join(seed, "app", ".okloom", "config.json");
   const dashboard = {
@@ -69,7 +59,27 @@ test("チームの行から部署へ、部署から会社へ数だけを送り�
   git(["commit", "--quiet", "-am", "dashboard"], seed);
   git(["push", "--quiet", "origin", "main"], seed);
 
-  const done = s.run("--no-merge");
+  // PR を作って終わった実行の記録。題名・番号・起動した人の名前を入れておき、上の層に出ないことを確かめる
+  const copied = TRIAL_FAILURE_CASES.find((c) => c.expected === null)?.run;
+  assert.ok(copied?.status === "pr_created" && copied.pullRequest !== null);
+  const now = new Date().toISOString();
+  const record = {
+    ...copied,
+    projectDir: "app",
+    issue: {
+      ...copied.issue,
+      number: 921,
+      title: "秘密の題名",
+      url: "https://github.com/example/repo/issues/921",
+    },
+    startedAt: now,
+    finishedAt: now,
+    launchedBy: { login: "alice", host: "host" },
+  };
+  const runDir = join(runsDirOf(user), copied.runId);
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(join(runDir, "run.json"), JSON.stringify(record));
+  const done = s.cli("dashboard", "send");
   assert.equal(done.status, 0, done.detail);
 
   // 見るだけなら、何も送らない

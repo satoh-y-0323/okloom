@@ -2,8 +2,8 @@
  * ビルドした CLI の `okloom dashboard` を、`okloom run` が本当に書いた実行記録と、偽の gh の Issue・PR で動かす
  * （docs/decisions.md「#349」）。alice と bob が 1 つの clone で Issue を進め、チームのページと JSON に、待っているもの・
  * 結末・詰まっている Issue・費用・人ごとの手がかりが出ること、ホスト名・手元のパスが出ないこと、記録と置き場所を
- * 書き換えないことを確かめる。`--out`・期間・失敗の場面は dashboard-out.e2e.test.ts で確かめる（分けた理由は
- * docs/decisions.md「#393」）。本物の GitHub と claude には触れない
+ * 書き換えないことを確かめる。続けて同じ実行記録で、`--out`・期間（`--since`）・置き場所を読めないときを確かめる。
+ * 失敗の場面は dashboard-out.e2e.test.ts で確かめる。本物の GitHub と claude には触れない
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -32,7 +32,7 @@ const idle: FakeRun = {
   costUsd: 0.5,
 };
 
-test("okloom dashboard：実行記録と置き場所から、チームのページと同じ数の JSON を書く", () => {
+test("okloom dashboard：実行記録と置き場所から、チームのページと同じ数の JSON を書く。--out の場所に書き、期間と、置き場所を読めないことに従う", () => {
   const s = scenario(
     "dashboard",
     [issueOf(1, TITLE, ["okloom", "example:app", "security"])],
@@ -141,15 +141,29 @@ test("okloom dashboard：実行記録と置き場所から、チームのペー�
   assert.deepEqual(forgeState(), stateBefore);
   assert.equal(git(["status", "--porcelain"], user), userStatusBefore);
 
-  // 置き場所を読めなくても、PR のない（人に回った）実行も含めて、手元の記録の費用をすべて足す
-  const out = join(workDir, "offline");
+  // --out と期間：これから先の期間に実行はないが、待っているものは出る
+  const out = join(workDir, "ページ 置き場");
+  const future = s.cli("dashboard", "--since", "2999-01-01", "--out", out);
+  assert.equal(future.status, 0, future.detail);
+  const later = JSON.parse(readFileSync(join(out, "team.json"), "utf8")) as TeamDashboard;
+  assert.equal(later.outcomes.issues, 0, future.detail);
+  assert.equal(later.waiting.items.length, 2, future.detail);
+
+  // 置き場所を読めなくても、PR のない（人に回った）実行も含めて、手元の記録の費用をすべて足す。
+  // 足りないことを、標準エラーとページに示す
   const offline = scenario("dashboard-offline", [], [], {}, "app", {
     OKLOOM_GH: join(workDir, "no-such-gh"),
   }).cli("dashboard", "--out", out);
   assert.equal(offline.status, 0, offline.detail);
+  assert.match(offline.stderr, /を読めません/, offline.detail);
   const partial = JSON.parse(readFileSync(join(out, "team.json"), "utf8")) as TeamDashboard;
   assert.equal(partial.waiting.complete, false);
   assert.equal(partial.outcomes.costUsd.total, 2.25);
   assert.equal(partial.outcomes.byOutcome.unknown, 1);
   assert.equal(partial.outcomes.byOutcome.escalated, 1);
+  assert.match(
+    readFileSync(join(out, "team.html"), "utf8"),
+    /読めなかったものがあり/,
+    offline.detail,
+  );
 });
