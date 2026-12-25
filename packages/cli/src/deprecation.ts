@@ -6,6 +6,15 @@
 
 export const PACKAGE_NAME = "okloom";
 
+/**
+ * Claude Code のプラグインを上げるコマンド（この順）。1 つめで手元のマーケットプレイスの写しを新しくしないと、2 つめは
+ * 「最新」と答えて何もしない（docs/decisions.md「#447」）
+ */
+export const PLUGIN_UPDATE_COMMANDS = [
+  `claude plugin marketplace update ${PACKAGE_NAME}`,
+  `claude plugin update ${PACKAGE_NAME}@${PACKAGE_NAME}`,
+] as const;
+
 /** 脆弱性の文の書き出し。これで始まる deprecate の文を、脆弱性のある版の印とみなす */
 export const SECURITY_PREFIX = "Security vulnerability";
 
@@ -26,7 +35,7 @@ export function formatSecurityDeprecation(input: SecurityDeprecation): string {
   return (
     `${SECURITY_PREFIX} ${input.id}. ` +
     `Upgrade to ${PACKAGE_NAME} ${input.fixed} or later (npm install -g ${PACKAGE_NAME}@latest) ` +
-    `and update the Claude Code plugin (claude plugin update ${PACKAGE_NAME}@${PACKAGE_NAME}). ` +
+    `and the plugin (${PLUGIN_UPDATE_COMMANDS.join(", then ")}). ` +
     `Details: ${input.advisory}`
   );
 }

@@ -39,6 +39,7 @@ import {
   READINESS_FILE_VERSION,
   type ReadinessFile,
   runProject,
+  shareableReadiness,
   shellExecutor,
   verdictLabel,
   writeReadinessFile,
@@ -475,7 +476,7 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
       projects.push(withEnforceCheck(assessed, check));
     }
     // 差分テストの記録（M3 #92）があるプロジェクトは、案の check に okloom baseline を足す
-    report = addBaselineCommands(options.root, {
+    const made = addBaselineCommands(options.root, {
       version: READINESS_FILE_VERSION,
       generatedAt: options.now().toISOString(),
       stackConfirmedAt: stack.value.confirmedAt,
@@ -488,6 +489,8 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
       timeoutSeconds: options.timeoutSeconds,
       projects,
     });
+    // 利用者か Okloom がコミットするファイルなので、書く前に文を直す（#447）
+    report = shareableReadiness(made, worktree.dir);
     writeReadinessFile(realRoot(options.root), report);
     // 書き直した報告をそのままコミットしても、プロジェクトの整形の確かめが落ちないように整える（#194）
     const formatted = await formatInitFiles({

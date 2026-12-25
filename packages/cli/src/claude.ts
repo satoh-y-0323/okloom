@@ -482,7 +482,7 @@ function execute(
     // 渡した読み取り専用のトークンの値を、応答（作業役の要約・評価役の指摘）とエラーから伏せる（#418）
     const redact = readTokenRedactor(sealed) ?? ((text: string) => text);
     // エラーの文は長さで切るので、その前に秘密の形も伏せる（#440）
-    const redactOutput = createOutputRedactor({ ...(options.env ?? process.env), ...sealed });
+    const redactOutput = createOutputRedactor(options.env ?? process.env, sealed);
     // サンドボックスで包むときは、srt が組んだ 1 行をシェルで起動する（sandbox.ts）
     const child = spawn(
       wrapped === null ? invocation.file : wrapped.command,

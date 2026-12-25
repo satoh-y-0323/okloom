@@ -17,7 +17,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { after, test } from "node:test";
 import type { BaselineFile } from "./baseline.ts";
@@ -275,8 +275,21 @@ test("okloom init --baseline：計画を示し、--run で記録し、okloom bas
     join(repo, "cli", ".okloom", "baseline.json"),
     `${JSON.stringify(edited, null, 2)}\n`,
   );
+  // 前の版で書いた報告の文も、書き直すときに直す（#447）
+  const reportFile = join(repo, ".okloom", "readiness.json");
+  const old: ReadinessFile = JSON.parse(readFileSync(reportFile, "utf8"));
+  const local = join(homedir(), "work", "app.log");
+  const noted = {
+    ...old,
+    projects: old.projects.map((p) => ({ ...p, notes: [...p.notes, `ログ: ${local}`] })),
+  };
+  writeFileSync(reportFile, `${JSON.stringify(noted, null, 2)}\n`);
   const again = okloom(["init", "--root", repo, "--baseline", "--run", "--runs", "2"], workDir);
   assert.equal(again.code, 0, again.detail);
+  const rewritten: ReadinessFile = JSON.parse(readFileSync(reportFile, "utf8"));
+  for (const project of rewritten.projects) {
+    assert.match(project.notes.at(-1) ?? "", /^ログ: ~[\\/]work[\\/]app\.log$/);
+  }
   const rerecorded = readBaseline(repo, "cli");
   assert.deepEqual(rerecorded.normalize, edited.normalize);
   assert.deepEqual(

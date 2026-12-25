@@ -128,7 +128,7 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "base.check_failed": "作業役の起動の前に、ベースのコミットで check が落ちた",
   "worker.no_changes": "作業役がコミットを作らなかった",
   "worker.commit_message":
-    "作業役のコミットのメッセージに、push してはいけないもの（秘密の値・手元のパス・メンション・ほかの Issue を閉じる語）があった",
+    "作業役のコミットのメッセージに、push してはいけないもの（秘密の値・手元の絶対パス・ほかの Issue を閉じる語）があった",
   "gate.config": "検証ゲート：設定を読めない",
   "gate.worktree": "検証ゲート：コミットしていない変更がある",
   "gate.protected": "検証ゲート：保護されたパスを変えた",

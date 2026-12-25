@@ -15,9 +15,13 @@ import { POC_EVIDENCE_DIR } from "./config.ts";
 import { dataMark, hiddenMark, readDataMark } from "./hidden-marks.ts";
 import type { IssueSections } from "./issue.ts";
 import { NO_RESPONSE, splitSections } from "./issue.ts";
+import type { WithheldEvidence } from "./publishable-evidence.ts";
+import { redactBeforeCut } from "./redact.ts";
 
 /** 試作がスモークテストのコマンドを書くファイル（プロジェクトのディレクトリからの相対） */
 export const POC_SMOKE_FILE = "poc/smoke.json";
+/** 載せなかった証拠のすべての一覧（実行記録の置き場所の中） */
+export const WITHHELD_FILE = "withheld-evidence.json";
 /** スモークテストが指標の値を書くファイル（プロジェクトのディレクトリからの相対） */
 export const POC_METRICS_FILE = `${POC_EVIDENCE_DIR}metrics.json`;
 /** 案の数の下限と上限 */
@@ -409,6 +413,12 @@ export type PrototypeResult = {
   readonly metrics: Readonly<Record<string, number | null>>;
   /** スクリーンショット（ブランチの中のパス。リポジトリのルートから） */
   readonly screenshots: readonly string[];
+  /** ブランチに載せなかった証拠（#447。なければ書かない。パスは screenshots と同じ形） */
+  readonly withheld?: readonly WithheldEvidence[];
+  /** screenshots と withheld に書ききれなかった数（コメントの JSON だけ） */
+  readonly omitted?: { readonly screenshots: number; readonly withheld: number };
+  /** 指標のほかに、ブランチに載せた証拠が 1 つもない（#447） */
+  readonly evidenceMissing?: true;
   readonly costUsd: number | null;
   readonly durationMs: number | null;
   /** 作業役の要約か評価役の要約（Okloom が受け取った文。表には載せず、案ごとの節に引用する） */
@@ -481,7 +491,11 @@ export function comparisonTable(data: ComparisonData, link: LinkOf): string {
   const best = new Map(data.metrics.map((m) => [m.name, bestOf(data, m)]));
   const rows = data.results.map((r) => [
     cell(`${r.option}：${r.name}`),
-    r.status === "passed" ? "動いた" : "作れなかった",
+    r.status !== "passed"
+      ? "作れなかった"
+      : r.evidenceMissing === true
+        ? "動いた（証拠は載せていません）"
+        : "動いた",
     ...data.metrics.map((m) => {
       const value = r.metrics[m.name] ?? null;
       if (value === null) return "—";
@@ -519,8 +533,83 @@ function quote(text: string): string {
     .join("\n");
 }
 
+/** コメントに並べる名前の、囲みを抜ける文字（制御文字と `` ` ``）を置き換える */
+const inline = (text: string): string => text.replace(/[\p{Cc}`]/gu, "?");
+
+/** 案ごとに並べる証拠の数の上限と、長い文の上限（文字）。1 つめで収まらなければ、次に進む */
+const COMMENT_LIMITS = [
+  { items: 20, chars: 8000 },
+  { items: 5, chars: 1000 },
+  { items: 0, chars: 200 },
+] as const;
+/** 置き場所の上限（65,000 文字）に、伏せる処理で延びる分の余裕を持たせる */
+const COMMENT_BUDGET = 60_000;
+
+/** コメントと、埋める JSON に載せる分だけにする。切る前に秘密を伏せる */
+function trimmed(data: ComparisonData, limit: (typeof COMMENT_LIMITS)[number]): ComparisonData {
+  const short = (text: string, max: number): string => {
+    if (text.length <= max) return text;
+    const safe = redactBeforeCut(text);
+    return safe.length <= max ? safe : `${safe.slice(0, max)}…`;
+  };
+  return {
+    ...data,
+    results: data.results.map((result) => {
+      const withheld = (result.withheld ?? []).slice(0, limit.items);
+      const screenshots = result.screenshots.slice(0, limit.items);
+      const omitted = {
+        screenshots: result.screenshots.length - screenshots.length,
+        withheld: (result.withheld?.length ?? 0) - withheld.length,
+      };
+      return {
+        ...result,
+        reason: result.reason === null ? null : short(result.reason, limit.chars),
+        summary: short(result.summary, limit.chars),
+        screenshots,
+        ...(result.withheld === undefined
+          ? {}
+          : { withheld: withheld.map((w) => ({ ...w, path: short(w.path, 300) })) }),
+        ...(omitted.screenshots + omitted.withheld === 0 ? {} : { omitted }),
+      };
+    }),
+  };
+}
+
+/** 選び方と、終わりに埋める JSON が切り落とされない長さにする */
+function fitted(data: ComparisonData, render: (data: ComparisonData) => string): string {
+  let comment = "";
+  for (const limit of COMMENT_LIMITS) {
+    comment = render(trimmed(data, limit));
+    if (comment.length <= COMMENT_BUDGET) break;
+  }
+  return comment;
+}
+
+/** ブランチに載せなかった証拠の行 */
+function withheldLines(result: PrototypeResult): string[] {
+  const more = result.omitted?.withheld ?? 0;
+  const place =
+    result.status === "passed"
+      ? "元のファイルは、試作を動かした機械の実行記録にあります"
+      : "作業役がコミットしていたので、試作を push していません";
+  return [
+    ...(result.withheld ?? []).map(
+      ({ path, reasons }) =>
+        `- ブランチに載せなかった証拠: \`${inline(path)}\`（${reasons.join("・")}。${place}）`,
+    ),
+    ...(more === 0
+      ? []
+      : [
+          `- ブランチに載せなかった証拠は、ほか ${more} 件（すべての一覧は実行記録の \`${WITHHELD_FILE}\`）`,
+        ]),
+  ];
+}
+
 /** 比べた結果のコメント */
-export function comparisonComment(data: ComparisonData, link: LinkOf): string {
+export const comparisonComment = (data: ComparisonData, link: LinkOf): string =>
+  fitted(data, (shown) => renderComparison(shown, link));
+
+function renderComparison(data: ComparisonData, link: LinkOf): string {
   const sections = data.results.map((r) => {
     const lines = [`### 案 ${r.option}：${r.name}`, ""];
     if (r.status === "failed")
@@ -528,10 +617,22 @@ export function comparisonComment(data: ComparisonData, link: LinkOf): string {
     if (r.summary.trim() !== "") lines.push(quote(r.summary), "");
     for (const path of r.screenshots) {
       const url = r.branch === null ? null : link.file(r.branch, path);
-      lines.push(url === null ? `- スクリーンショット: \`${path}\`` : `![${cell(path)}](${url})`);
+      const name = inline(path);
+      lines.push(
+        url === null
+          ? `- スクリーンショット: \`${name}\``
+          : `![${cell(name).replace(/[[\]]/g, "\\$&")}](${url})`,
+      );
     }
-    if (r.screenshots.length === 0 && r.status === "passed")
+    const more = r.omitted?.screenshots ?? 0;
+    if (more > 0) lines.push(`- スクリーンショットは、ほか ${more} 件（試作のブランチにあります）`);
+    if (r.evidenceMissing === true) {
+      lines.push(
+        "- **この案の証拠は、ブランチに 1 つも載せていません**。ブランチとこのコメントだけでは、動いた様子を確かめられません。選ぶ前に、試作を動かした機械の実行記録で確かめてください",
+      );
+    } else if (r.screenshots.length + more === 0 && r.status === "passed")
       lines.push("- スクリーンショットはありません");
+    lines.push(...withheldLines(r));
     return lines.join("\n").trimEnd();
   });
   return `${COMPARISON_MARKER}
@@ -564,14 +665,17 @@ ${dataMark(DATA_PREFIX, data)}`;
  * すべての案が作れなかったときのコメント（人に回す）。比べるものがないので、選び方は載せず、案ごとの理由と表だけを
  * 載せる。比べた結果の印（COMPARISON_MARKER）を付けないので、選び方のコメントを待たない
  */
-export function allFailedComment(data: ComparisonData, link: LinkOf): string {
-  const reasons = data.results.map(
-    (r) =>
-      `- 案 ${r.option}：${r.name}：${r.reason ?? "理由は実行記録にあります"}${r.branch === null ? "" : `（ブランチ \`${r.branch}\`）`}`,
-  );
+export const allFailedComment = (data: ComparisonData, link: LinkOf): string =>
+  fitted(data, (shown) => renderAllFailed(shown, link));
+
+function renderAllFailed(data: ComparisonData, link: LinkOf): string {
+  const reasons = data.results.flatMap((r) => [
+    `- 案 ${r.option}：${r.name}：${r.reason ?? "理由は実行記録にあります"}${r.branch === null ? "" : `（ブランチ \`${r.branch}\`）`}`,
+    ...withheldLines(r).map((line) => `  ${line}`),
+  ]);
   return `## PoC の試作をすべて作れませんでした
 
-どの案の試作も、スモークテストか評価役に合格しなかったので、比べられるものがありません。人に回します。
+どの案の試作も、次の理由で使えるものにならなかったので、比べられるものがありません。人に回します。
 
 ${reasons.join("\n")}
 

@@ -581,6 +581,18 @@ okloom poc --issue 12     # advance only this Issue
 
 A PoC relaxes verification to the E2E smoke test only; type checks, lint and unit tests are not run. The smoke test is the command written under 「スモークテスト」 in the Issue (run the same way for every option; the worker cannot change it), then the E2E in the config, and only if neither exists, the `poc/smoke.json` the worker writes in the prototype. In that last case the evaluator judges whether the smoke test really checks what is being compared. The smoke test writes screenshots to `poc/evidence/` and the metric values to `poc/evidence/metrics.json`. If no option could be built, there is nothing to compare, so Okloom comments the reason for each option and hands the Issue to a person with `okloom:needs-human`. Fix the Issue or the environment and remove the label; the next `okloom poc` builds the prototypes again.
 
+The evidence in `poc/evidence/` is committed to the prototype branch and pushed. Each file is checked first: files in which a secret value or a local absolute path is found, and files whose contents cannot be checked, such as zip files, are left out. The contents of the evidence are never rewritten. The prototype and the other evidence are pushed as usual, and the comparison comment lists, per option, the files left out and the reasons. If no evidence of an option could be included, the table and the section of that option say so; check the run records before you choose it. The original files stay in the run records on the machine that ran the prototype, and the terminal shows where. If the worker committed evidence itself and any of it must be left out, that prototype is not pushed. The comment lists up to 20 names per option; the full list is in `withheld-evidence.json` in the run records.
+
+Okloom only finds well-known token formats, the secret values in the environment variables Okloom runs with, and paths to places that really exist on the machine (the repository, the worktrees and the home directory). It does not find the following, so in a public repository make sure the smoke test does not write them into the evidence.
+
+- Tokens and passwords without a known format in HAR headers (`Authorization`, `Cookie`) and bodies
+- Test passwords, and secret values that are not in the environment variables
+- Paths on other machines or of other users
+- Text shown in images, and data embedded in a file in encoded or compressed form
+- Machine names in test reports
+
+On the other hand, a password written in a URL, such as `postgres://<name>:<password>@localhost/…`, is found even when it is only for tests, and that file is left out.
+
 After the discard date, the next `okloom poc` deletes the prototype branches and worktrees. Prototypes you checked out yourself, and branches that gained commits after Okloom made them, are kept, and their names are reported on the Issue and in the terminal. The chosen prototype is also kept only until the discard date. The production implementation is rebuilt rather than merging the prototype. Production credentials are never given to prototypes. Not available in trial mode (`--local`).
 
 ### 3.11 Technology selection (proposing technology options for a new app)
@@ -807,6 +819,12 @@ okloom run
 - If setup fails and you have not set the alias, Okloom shows the names it withheld and how to set them
 - Settings used only for reading (`UV_INDEX_…`, `BUNDLE_…`, `COMPOSER_AUTH`, `NuGetPackageSourceCredentials_…`) are passed as they are. Use read-only tokens for these too
 - `docker login` and logins saved in `~/.npmrc`, `~/.cargo`, `~/.m2`, `~/.nuget`, `~/.pypirc`, `~/.gem` and `~/.netrc` cannot be removed. Do not keep logins that can publish on the account that runs Okloom
+
+#### Git credentials passed in environment variables
+
+Git settings can also be passed in environment variables (`GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`). Okloom does not give the ones that are credentials (`http.….extraheader`, `credential.helper`, `include.path`, URLs and proxies that contain credentials, and so on) to the worker, the evaluator or the verification commands. Ordinary settings such as `safe.directory` are passed as they are. Programs that ask for a password (`GIT_ASKPASS` and so on) are not used either, and git does not ask in the terminal. Okloom's own fetch and push keep using all of them as before. Credentials written in config files such as `~/.gitconfig` are not removed, so do not keep ones with write access there.
+
+If your dependencies include a private git repository and setup fails, use an SSH key that can only read that repository (a deploy key, for example) and write the dependency URL in the SSH form. If the dependency is also available from a package registry, the read-only token alias above works too. SSH agents and keys are not removed, so a key with write access can also be used by the worker's commands.
 
 ## 4. Stopping and rolling back
 
@@ -1076,7 +1094,7 @@ okloom dashboard --layer company --from https://github.com/acme/okloom-company.g
 | The worker makes no commit | The Issue is vague or already done | Check and fix the Issue |
 | Auto-merge stops | A conflict with the base, a failing CI, or the time limit for CI | Read the PR comment; a person merges or closes it |
 | Write operations (such as `okloom run`) stop before starting | The running okloom version has a vulnerability (detected from the deprecation message in the npm registry) | Install the new version with `npm install -g okloom` |
-| `okloom run` stops right after starting the worker, saying the plugin is older than this okloom | Only okloom was updated, not the Claude Code plugin (with the sandbox in enforce) | Update it with `claude plugin update okloom@okloom`. Update okloom and the plugin together |
+| `okloom run` stops right after starting the worker, saying the plugin is older than this okloom | Only okloom was updated, not the Claude Code plugin (with the sandbox in enforce) | Run `claude plugin marketplace update okloom`, then `claude plugin update okloom@okloom` (if you skip the first, the new version is not found: it says it is already the latest and the old one stays). Update okloom and the plugin together |
 | `okloom init` says `.okloom` is a link and stops without writing | The project's `.okloom` is a link to another place | Make `.okloom` an ordinary directory again. The project directory itself may be a link |
 | An eval case cannot be used, with a message such as 「実体がリポジトリの外にあります」 (it is outside the repository) or 「git が管理していません」 (git does not track it) | A file of the case (`case.json`, `issue.md`, `files.json` or a file listed in `files`), or a directory on the way such as `.okloom/evals`, is a link to a file that this repository's git does not track, or to a file that looks like a secret | Put the shared file in the repository and `git add` it. Do not make `.okloom/evals` a link to a place outside the repository |
 

@@ -57,7 +57,7 @@ import {
 import { createE2eTurn, type E2eTurn } from "./gate.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { openForge } from "./open-forge.ts";
-import { unsafeReasons } from "./outgoing.ts";
+import { createOutgoing, unsafeReasons } from "./outgoing.ts";
 import {
   adrDocument,
   adrPathOf,
@@ -88,9 +88,16 @@ import {
   readMetrics,
   type SmokeSource,
   smokeSourceOf,
+  WITHHELD_FILE,
 } from "./poc.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { productionCommandsIn } from "./production-commands.ts";
+import {
+  committedEvidence,
+  MAX_CHECKED_BYTES,
+  splitEvidence,
+  type WithheldEvidence,
+} from "./publishable-evidence.ts";
 import { knownCostsUsd, RUN_RECORD_VERSION, readRunRecords, runsDirOf } from "./records.ts";
 import { claimLockName, LockError, originLocks } from "./remote-lock.ts";
 import { originRemote } from "./repo-remote.ts";
@@ -105,7 +112,7 @@ import {
   repoStateDir,
   unsafeCommitMessagesAt,
 } from "./run.ts";
-import { writeInside } from "./safe-write.ts";
+import { writeInside, writeJsonRecord } from "./safe-write.ts";
 import { withoutStagingAliases } from "./staging.ts";
 import { createStopGuard, STOP_EXIT_CODE, stopFileOf } from "./stop.ts";
 import { chooseStrategy, withStructure } from "./strategy.ts";
@@ -679,6 +686,32 @@ async function buildPrototype(
     return known.length === 0 ? null : known.reduce((sum, c) => sum + c, 0);
   };
   const headOf = (): string => git(["rev-parse", "HEAD"], worktree);
+  // 作業役が自分でコミットした証拠も、載せてよいかを確かめる（#447）。検証ゲートは管理下の証拠を断るが、作れなかった試作と、
+  // 後のコミットで消した証拠は、ここで見つける
+  const evidenceIn = (head: string): readonly WithheldEvidence[] =>
+    splitEvidence(
+      committedEvidence({
+        worktree,
+        base: baseCommit,
+        head,
+        paths: config.e2e.evidence.map((path) =>
+          projectDir === "." ? path : `${projectDir}/${path}`,
+        ),
+      }),
+      { cwd: worktree, env },
+    ).withheld;
+  /** 載せなかった証拠を、名前も伏せて端末に出し、すべてを実行記録に残す */
+  const tellWithheld = (withheld: readonly WithheldEvidence[], place: string): void => {
+    if (withheld.length === 0) return;
+    const outgoing = createOutgoing({ cwd: worktree, env });
+    const listed = withheld.map((w) => ({ ...w, path: outgoing(w.path, { markdown: false }) }));
+    writeJsonRecord(runDir, WITHHELD_FILE, listed);
+    for (const { path, reasons } of listed) {
+      output.stderr(
+        `証拠 ${path.replace(/\p{Cc}/gu, "?")} は、ブランチに載せませんでした（${reasons.join("・")}）。${place}に残っています\n`,
+      );
+    }
+  };
   /** head がベースから進んでいれば push する。push したブランチを返す */
   const pushIfCommitted = (head: string): string | null => {
     if (head === baseCommit) return null;
@@ -705,10 +738,13 @@ async function buildPrototype(
   const failed = (reason: string): number => {
     let pushed: string | null = null;
     let head: string | null = null;
+    let withheld: readonly WithheldEvidence[] = [];
     try {
       // 判定した（最後の回の）コミット。検証のコマンドが動かした HEAD ではない（#446）
       head = log.record.attempts.at(-1)?.headCommit ?? headOf();
-      pushed = pushIfCommitted(head);
+      withheld = evidenceIn(head);
+      if (withheld.length === 0) pushed = pushIfCommitted(head);
+      else tellWithheld(withheld, `試作は push せず、worktree（${worktree}）のブランチ`);
     } catch (error) {
       output.stderr(`作れなかった試作を push できませんでした: ${messageOf(error)}\n`);
     }
@@ -721,6 +757,7 @@ async function buildPrototype(
       commit: pushed === null ? null : head,
       metrics: readMetrics(null, poc.metrics),
       screenshots: [],
+      ...(withheld.length === 0 ? {} : { withheld }),
       costUsd: cost(),
       durationMs: log.record.durationMs,
       summary: "",
@@ -729,19 +766,34 @@ async function buildPrototype(
   };
   const passed = async (passedResult: PassedResult): Promise<number> => {
     const { gate } = passedResult;
+    if (evidenceIn(passedResult.headCommit).length > 0) {
+      const reason =
+        "作業役のコミットの履歴に、公開しないほうがよい証拠があるので、push しませんでした";
+      finish("needs_human", reason);
+      return failed(reason);
+    }
     // 合格した証拠を試作のブランチにコミットする（スクリーンショットを Issue から見られるように）
     const evidence = gate.evidence.filter((file) => file.path.startsWith(POC_EVIDENCE_DIR));
+    // 公開しないほうがよいものが見つかったファイルは載せない（#447）
+    const { publishable, withheld } = splitEvidence(
+      evidence.map((file) => ({
+        ...file,
+        content:
+          file.bytes > MAX_CHECKED_BYTES ? null : readFileSync(join(gate.outDir, file.stored)),
+      })),
+      { cwd: worktree, env },
+    );
     // 作業ツリーには写し戻さず、判定したコミットの上に証拠だけを載せる（#439）
     const prefixPath = projectDir === "." ? "" : `${projectDir}/`;
     let head = passedResult.headCommit;
-    if (evidence.length > 0) {
+    if (publishable.length > 0) {
       head = commitFilesOn({
         worktree,
         branch,
         parent: passedResult.headCommit,
-        files: evidence.map((file) => ({
+        files: publishable.map((file) => ({
           path: `${prefixPath}${file.path}`,
-          content: readFileSync(join(gate.outDir, file.stored)),
+          content: file.content,
         })),
         message: `PoC の証拠（案 ${option.id}。Okloom が検証ゲートで集めたもの）\n`,
         identity: { name: "okloom", email: "okloom@users.noreply.github.com" },
@@ -765,13 +817,22 @@ async function buildPrototype(
       branch: pushed,
       commit: pushed === null ? null : head,
       metrics,
-      screenshots: evidence
+      screenshots: publishable
         .filter((file) => file.kind === "image" || IMAGE.test(file.path))
         .map((file) => `${prefixPath}${file.path}`),
+      ...(withheld.length === 0
+        ? {}
+        : {
+            withheld: withheld.map((w) => ({ ...w, path: `${prefixPath}${w.path}` })),
+            ...(publishable.some((file) => file.path !== POC_METRICS_FILE)
+              ? {}
+              : { evidenceMissing: true as const }),
+          }),
       costUsd: cost(),
       durationMs: log.record.durationMs,
       summary: passedResult.evaluation?.verdict?.summary ?? passedResult.workerSummary,
     };
+    tellWithheld(withheld, `実行記録（${gate.outDir}）`);
     output.stdout(`試作を push しました: ${branch}\n`);
     return 0;
   };
@@ -888,7 +949,7 @@ function decide(
     );
   }
   const { index: comparisonIndex, data: comparison } = last;
-  const answered = answeredInvalidIds(comments.map((c) => c.body));
+  const answered = answeredInvalidIds(comments.filter((_, i) => trusted(i)).map((c) => c.body));
   let choice: { choice: PocChoice; chooser: string } | null = null;
   for (let index = comparisonIndex + 1; index < comments.length; index++) {
     const comment = comments[index];

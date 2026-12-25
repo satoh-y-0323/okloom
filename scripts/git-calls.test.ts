@@ -140,6 +140,7 @@ const DIRECT_ENTRY: Readonly<Record<string, string>> = {
   "hook-common.ts": "hook は CLI の部品を使えない",
   "incident-cases.ts": "readAtCommit。作業役を動かさない自分の worktree",
   "pack.ts": "readAtCommit。パックの clone と、使う人のチェックアウト",
+  "publishable-evidence.ts": "checkedCwd を通した worktree で、コミットのファイルを ID で読む",
   "stop-hook.ts": "hook は CLI の部品を使えない",
   "submodules.ts":
     "サブモジュールの git の設定にあるプログラムを動かさないよう、cat-file でオブジェクトだけを読む",
