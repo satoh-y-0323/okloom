@@ -215,11 +215,18 @@ test("中と決められないものと、止められなかった外のもの�
   );
   assert.deepEqual(unsettledProcesses(settled), []);
   assert.match(leftoverProblems(settled)[0] ?? "", /1 個残って.*PID 3/);
+  // PR の本文に載るので、コマンドはコードの囲みに入れる
+  const quoted = { ...item(9, "unknown"), command: "tool `a` <b>\n\n# c" };
+  assert.match(unsettledProcesses([quoted])[0] ?? "", /PID 9（`tool 'a' <b> # c`）$/);
+  assert.match(unsettledProcesses([{ ...quoted, command: "" }])[0] ?? "", /名前を読めない/);
   const unsettled = [item(2, "unknown"), item(5, "unknown", false), item(6, "outside", false)];
   assert.deepEqual(leftoverProblems(unsettled), []);
   assert.deepEqual(outsideProcesses(unsettled), []);
   const [unknown, running, outside] = unsettledProcesses(unsettled);
-  assert.match(unknown ?? "", /決められませんでした（Okloom が止めました）.*PID 2（tool-unknown）/);
+  assert.match(
+    unknown ?? "",
+    /決められませんでした（Okloom が止めました）.*PID 2（`tool-unknown`）/,
+  );
   assert.match(running ?? "", /決められず、止められませんでした.*PID 5/);
   assert.match(outside ?? "", /worktree の外のプロセスを、止められませんでした.*PID 6/);
 });
@@ -249,6 +256,16 @@ test("テストが落ちてもコマンドが成功で終わる E2E は、壊し
     ["swallowed"],
   );
   assert.equal(launches, 1);
+  // 結果を書く前に終わり、成功で返す E2E も同じ
+  const silent = await check({
+    files: {
+      "first-e2e/run.mjs": e2eScript(false).replace("failed++;", "process.exit(0);"),
+    },
+  });
+  assert.match(
+    silent.result.problems.join(),
+    /junit\.xml）が書かれないか読めないのに.*0 以外で終わる/,
+  );
 });
 
 test("改行が CRLF のアプリにも、2 行以上の壊し方を当てる（#454）", async () => {

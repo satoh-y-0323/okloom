@@ -169,6 +169,10 @@ test("壊した結果：宣言したテストが落ちたのにコマンドが�
   assert.equal(judge("pass", "fail"), "swallowed");
   assert.equal(judge("fail", "fail"), "swallowed");
   assert.equal(judge("pass", "pass"), "survived");
+  // 結果が書かれないまま成功で終わったときも同じ
+  const missing = judgeBreak(parsed(), "adds a memo", run(null, true));
+  assert.equal(missing.outcome, "swallowed");
+  assert.match(missing.detail, /結果（first-e2e\/results\/junit\.xml）が書かれないか読めないのに/);
 });
 
 test("壊し方の案：ファイルの改行に合わせて当て、当てた後も改行をそろえる（#454）", () => {
@@ -207,6 +211,15 @@ test("壊し方の案：ファイルの改行に合わせて当て、当てた�
   // 改行だけの違いは、変えたことにならない
   const same = fitBreakage(crlf, { original: "a = 1;\n", replacement: "a = 1;\r\n" });
   assert.equal(same.original, same.replacement);
+  // 改行の混ざった所をまたぐ案は、そのままの文字列で当て、置き換えもそのままにする
+  const mixed = "a;\r\nb;\nc;";
+  assert.deepEqual(fitBreakage(`x\n${mixed}\n`, { original: mixed, replacement: "a;\r\nc;" }), {
+    count: 1,
+    at: 2,
+    original: mixed,
+    replacement: "a;\r\nc;",
+  });
+  assert.equal(fitBreakage(`${mixed}${mixed}`, { original: mixed, replacement: "" }).count, 2);
 });
 
 test("壊し方の案：アプリのファイルの、ちょうど 1 か所だけに当てる", () => {
@@ -217,7 +230,11 @@ test("壊し方の案：アプリのファイルの、ちょうど 1 か所だ�
     replacement: "a",
     reason: "足さない",
   };
-  const problem = (overrides: Partial<Breakage>, text = "return a + b;", plain = true) =>
+  const problem = (
+    overrides: Partial<Breakage>,
+    text: string | Buffer = "return a + b;",
+    plain = true,
+  ) =>
     breakageProblem({
       breakage: { ...good, ...overrides },
       declaration: parsed(),
@@ -225,7 +242,7 @@ test("壊し方の案：アプリのファイルの、ちょうど 1 か所だ�
       isTest: () => false,
       deny: [],
       plain: () => plain,
-      read: () => text,
+      read: () => (typeof text === "string" ? Buffer.from(text) : text),
     });
   assert.equal(problem({}), null);
   assert.match(problem({}, "a + b; a + b") ?? "", /2 か所/);
@@ -240,6 +257,12 @@ test("壊し方の案：アプリのファイルの、ちょうど 1 か所だ�
     problem({ original: "a;\n", replacement: "a;\r\n" }, "a;\r\nb;\r\n") ?? "",
     /変わらない/,
   );
+  const mixed = "a;\r\nb;\nc;";
+  assert.match(problem({ original: mixed, replacement: "a;\nb;\nc;" }, mixed) ?? "", /変わらない/);
+  // UTF-8 として書き戻すとほかの所まで変わるファイル（別の文字コードなど）には当てない。BOM は残るので当てる
+  const latin1 = Buffer.from("return a + b; // caf\u00e9", "latin1");
+  assert.match(problem({}, latin1) ?? "", /UTF-8 として読めない/);
+  assert.equal(problem({}, "\ufeffreturn a + b;"), null);
   assert.deepEqual(parseBreakages({ breakages: [good, { path: 1 }] }), [good]);
   assert.deepEqual(parseBreakages(null), []);
 });
@@ -351,6 +374,7 @@ test("PR の本文：E2E の後に止めた worktree の外のプロセスを、
   ]);
   assert.match(text, heading);
   assert.match(text, /- PID 11: `tool 'x' -pipe`\n/);
+  assert.match(text, /ビルドの道具.*直さなくて.*ブラウザーやアプリなら、E2E の後片付け/);
   assert.doesNotMatch(text, /PID 12|## 未確認/);
 });
 

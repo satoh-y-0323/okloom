@@ -162,6 +162,15 @@ export function mentionsDir(commandLine: string, forms: readonly string[]): bool
 /** 止める前に OS から読んだ、プロセスの場所。読めなかったものは空 */
 export type ProcessWhere = { readonly exe: string; readonly cwd: string; readonly command: string };
 
+/** 実在するディレクトリか。NUL の入ったものや長すぎるものは投げるので、違うとする */
+function isDirectory(path: string): boolean {
+  try {
+    return path !== "" && statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * プロセスが worktree と結び付くか（Windows）。where は、読めなければ undefined。command は記録に残すコマンドで、読めずに
  * 名前になっていることがあるので、中と決めるときにだけ使う
@@ -182,8 +191,11 @@ export function placeOf(
   const exe = local(where?.exe);
   const read = local(where?.cwd);
   // 読んだものが本当にディレクトリのときだけ使う。OS の中の配置が違えば、別の文字列を読むことがある
-  const cwd = statSync(read || "?", { throwIfNoEntry: false })?.isDirectory() ? read : "";
-  const lines = [command, where?.command ?? ""];
+  const cwd = isDirectory(read) ? read : "";
+  // 二重の区切り（文字列の中の `C:\\\\…`）と、ドライブを `/c/…` と書く形も、同じ形にして比べる
+  const lines = [command, where?.command ?? ""].map((line) =>
+    line.replace(/[\\/]{2,}/g, "/").replace(/(^|[\s"'`=:;,(])\/([A-Za-z])(?=\/)/g, "$1$2:"),
+  );
   const shortPaths = lines.flatMap(
     (line) => line.match(/[A-Za-z]:[\\/][^\s"']*~\d[^\s"']*/g) ?? [],
   );
@@ -698,9 +710,10 @@ while ($true) {
  * 台本とは分け、要るときだけ `where` で渡す。この PC で使えなくても、止める働きは変わらない。
  *
  * ほかのプロセスの作業ディレクトリを答える API はないので、プロセスの中の構造（PEB）から読む。構造は Windows の版で変わりうる。
- * 配置を確かめた x64 の機械の 64 ビットのプロセスだけを読み、ほかと、終わりかけのものと、読めないものは空にする。
+ * 配置を確かめた x64 の機械の 64 ビットのプロセスだけを読み、ほかと、読めないものは空にする。
  * 権限は、名前と状態を聞くもの（0x1000）と、メモリを読むもの（0x10）だけ。
- * 答えは `<PID>|<実行ファイル>|<作業ディレクトリ>|<コマンドライン>/…`（文字列は UTF-8 の 16 進）
+ * 答えは `<PID>|<実行ファイル>|<作業ディレクトリ>|<コマンドライン>/…`（文字列は UTF-8 の 16 進）。PID がもうない
+ * （ERROR_INVALID_PARAMETER の 87）か、終了コードが決まっていれば `<PID>|ended/`
  */
 export const PLACE_READER = `
 using System;
@@ -708,7 +721,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 public static class OkloomPlace {
   const string K = "kernel32.dll";
-  [DllImport(K)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport(K, SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
   [DllImport(K)] static extern bool CloseHandle(IntPtr handle);
   [DllImport(K)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool inside);
   [DllImport(K)] static extern bool IsWow64Process2(IntPtr process, out ushort machine, out ushort native);
@@ -736,9 +749,7 @@ public static class OkloomPlace {
       IntPtr[] info = new IntPtr[6];
       if (NtQueryInformationProcess(process, 0, info, 48, IntPtr.Zero) != 0) return none;
       long parameters = BitConverter.ToInt64(Bytes(process, info[1].ToInt64() + 0x20, 8), 0);
-      string[] found = new string[] { Text(process, parameters + 0x38), Text(process, parameters + 0x70) };
-      uint code;
-      return GetExitCodeProcess(process, out code) && code == 259 ? found : none;
+      return new string[] { Text(process, parameters + 0x38), Text(process, parameters + 0x70) };
     } catch (Exception) { return none; } finally { CloseHandle(process); }
   }
   static string Hex(string text) { return BitConverter.ToString(Encoding.UTF8.GetBytes(text)).Replace("-", ""); }
@@ -746,15 +757,24 @@ public static class OkloomPlace {
     StringBuilder rows = new StringBuilder();
     foreach (int pid in pids) {
       IntPtr process = OpenProcess(0x1000, false, pid);
-      if (process == IntPtr.Zero) continue;
+      if (process == IntPtr.Zero) {
+        if (Marshal.GetLastWin32Error() == 87) rows.Append(pid).Append("|ended/");
+        continue;
+      }
       try {
         bool inside;
-        if (!IsProcessInJob(process, job, out inside) || !inside) continue;
-        int length = 32768;
-        StringBuilder path = new StringBuilder(length);
-        string exe = QueryFullProcessImageName(process, 0, path, ref length) ? path.ToString() : "";
-        string[] inner = Inner(pid);
-        rows.Append(pid).Append('|').Append(Hex(exe)).Append('|').Append(Hex(inner[0])).Append('|').Append(Hex(inner[1])).Append('/');
+        if (!IsProcessInJob(process, job, out inside)) inside = false;
+        string exe = "";
+        string[] inner = new string[] { "", "" };
+        if (inside) {
+          int length = 32768;
+          StringBuilder path = new StringBuilder(length);
+          if (QueryFullProcessImageName(process, 0, path, ref length)) exe = path.ToString();
+          inner = Inner(pid);
+        }
+        uint code;
+        if (GetExitCodeProcess(process, out code) && code != 259) rows.Append(pid).Append("|ended/");
+        else if (inside) rows.Append(pid).Append('|').Append(Hex(exe)).Append('|').Append(Hex(inner[0])).Append('|').Append(Hex(inner[1])).Append('/');
       } finally { CloseHandle(process); }
     }
     return rows.ToString();
@@ -762,12 +782,13 @@ public static class OkloomPlace {
 }
 `;
 
-/** 見張り役の `where` の答えを読む。読めなければ空（どれも「決められない」になる） */
-export function readPlaces(answer: string | null): ReadonlyMap<number, ProcessWhere> {
+/** 見張り役の `where` の答えを読む。読めなければ空（どれも「決められない」になる）。ended は、自分で終わっていたもの */
+export function readPlaces(answer: string | null): ReadonlyMap<number, ProcessWhere | "ended"> {
   const rows = answer?.startsWith("where ") === true ? answer.slice(6).split("/") : [];
   return new Map(
-    rows.flatMap((row): [number, ProcessWhere][] => {
+    rows.flatMap((row): [number, ProcessWhere | "ended"][] => {
       const [pid, ...parts] = row.split("|");
+      if (parts.length === 1 && parts[0] === "ended") return [[Number(pid), "ended"]];
       if (parts.length !== 3) return [];
       const [exe = "", cwd = "", command = ""] = parts.map((part) =>
         Buffer.from(part, "hex").toString("utf8"),
@@ -1098,11 +1119,6 @@ export async function startJobKeeper(
     else keeper.end();
   };
   const close = (): void => void giveBack(true);
-  const list = async (limitMs: number): Promise<JobList | string> => {
-    const answer = await keeper.ask(`list ${limitMs}`);
-    if (answer === null) return "ジョブを読めません（見張り役が終わりました）";
-    return readJobList(answer, process.pid);
-  };
   return {
     pid: keeper.pid,
     async alive() {
@@ -1131,46 +1147,63 @@ export async function startJobKeeper(
       return (await keeper.ask("kill")) === "ok";
     },
     async stopAll(graceMs, places = false) {
-      const found = await list(graceMs);
-      if (typeof found === "string") {
-        close();
-        return { processes: [], handled: [], rows: null, error: found };
-      }
-      const { processes, uncounted, ended, settled, rows } = found;
-      const all = [...processes.map((item) => item.pid), ...uncounted];
-      const pids = processes.map((item) => item.pid);
-      const where =
-        places && pids.length > 0
-          ? readPlaces(
-              await keeper.ask(
-                `where ${Buffer.from(PLACE_READER).toString("base64")} ${pids.join(" ")}`,
-              ),
-            )
-          : null;
-      const answer = await keeper.ask(["stop", graceMs, ...all].join(" "));
-      // 見張り役が答えなければ、OS がジョブごと止める。残ったかは PID で見る
-      const left = new Set(
-        answer?.startsWith("left") === true
-          ? answer.split(" ").slice(1).map(Number)
-          : await waitForExit(all, graceMs),
-      );
+      const stopped = await stopJob(keeper.ask, graceMs, places);
       close();
-      return {
-        processes: processes.map((item) => ({
-          ...item,
-          stopped: !left.has(item.pid),
-          ...(where === null ? {} : { where: where.get(item.pid) }),
-        })),
-        handled: [...uncounted, ...ended],
-        rows,
-        error: jobWarning(
-          settled,
-          uncounted.filter((pid) => left.has(pid)),
-        ),
-      };
+      return stopped;
     },
     close,
     release: () => void giveBack(false),
+  };
+}
+
+/** ジョブに残ったものを読み、すべて止める（JobKeeper の stopAll）。ask は見張り役への問い合わせ */
+export async function stopJob(
+  ask: Keeper["ask"],
+  graceMs: number,
+  places: boolean,
+): ReturnType<JobKeeper["stopAll"]> {
+  const listed = await ask(`list ${graceMs}`);
+  const found =
+    listed === null
+      ? "ジョブを読めません（見張り役が終わりました）"
+      : readJobList(listed, process.pid);
+  if (typeof found === "string") return { processes: [], handled: [], rows: null, error: found };
+  const { processes, uncounted, ended, settled, rows } = found;
+  const all = [...processes.map((item) => item.pid), ...uncounted];
+  const pids = processes.map((item) => item.pid);
+  const where =
+    places && pids.length > 0
+      ? readPlaces(
+          await ask(`where ${Buffer.from(PLACE_READER).toString("base64")} ${pids.join(" ")}`),
+        )
+      : null;
+  const answer = await ask(["stop", graceMs, ...all].join(" "));
+  // 見張り役が答えなければ、OS がジョブごと止める。残ったかは PID で見る
+  const left = new Set(
+    answer?.startsWith("left") === true
+      ? answer.split(" ").slice(1).map(Number)
+      : await waitForExit(all, graceMs),
+  );
+  // 場所を読むまでに自分で終わったものは、残ったものに数えない。終了コードが決まっても残っているものは数える
+  const gone = (pid: number): boolean => where?.get(pid) === "ended" && !left.has(pid);
+  const whereOf = (pid: number): ProcessWhere | undefined => {
+    const read = where?.get(pid);
+    return read === "ended" ? undefined : read;
+  };
+  return {
+    processes: processes
+      .filter((item) => !gone(item.pid))
+      .map((item) => ({
+        ...item,
+        stopped: !left.has(item.pid),
+        ...(where === null ? {} : { where: whereOf(item.pid) }),
+      })),
+    handled: [...uncounted, ...ended, ...pids.filter(gone)],
+    rows,
+    error: jobWarning(
+      settled,
+      uncounted.filter((pid) => left.has(pid)),
+    ),
   };
 }
 

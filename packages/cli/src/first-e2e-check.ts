@@ -66,7 +66,7 @@ export type Breakage = {
 
 /**
  * caught：起動のテストは通り、狙ったテストが落ちた。survived：壊しても通ったまま。invalid：当てられない・アプリが
- * 起動しなくなったなどで、判定に使えない。swallowed：テストが落ちたのに、E2E のコマンドが成功で終わった
+ * 起動しなくなったなどで、判定に使えない。swallowed：テストが落ちたか結果が書かれないのに、E2E のコマンドが成功で終わった
  */
 export type BreakOutcome = "caught" | "survived" | "invalid" | "swallowed";
 export type BreakRecord = Breakage & {
@@ -129,7 +129,8 @@ export function parseBreakages(value: unknown): Breakage[] {
 
 /**
  * 壊し方の改行を、ファイルに合わせる（#454）。案は LF で返ることが多いので、そのままでは CRLF のファイルに当たらない。
- * 改行の混ざったファイルでは、見つけた所の改行に合わせる。count は元の文字列がある数、at は最初の場所（なければ -1）
+ * 改行の混ざったファイルでは、見つけた所の改行に合わせる。案そのものの改行が混ざっていれば、そのままでも探して、そのまま
+ * 置き換える。count は元の文字列がある数、at は最初の場所（なければ -1）
  */
 export function fitBreakage(
   text: string,
@@ -141,22 +142,23 @@ export function fitBreakage(
   readonly replacement: string;
 } {
   const withEol = (part: string, eol: string): string => part.replace(/\r?\n/g, eol);
-  const found = [...new Set(["\n", "\r\n"].map((eol) => withEol(breakage.original, eol)))].flatMap(
-    (original) => {
-      const places: { at: number; original: string }[] = [];
-      if (original === "") return places;
-      for (let at = text.indexOf(original); at !== -1; at = text.indexOf(original, at + 1))
-        // LF で始まる形を、CRLF の途中に当てない
-        if (original[0] !== "\n" || text[at - 1] !== "\r") places.push({ at, original });
-      return places;
-    },
-  );
+  const shapes = [breakage.original, ...["\n", "\r\n"].map((e) => withEol(breakage.original, e))];
+  const found = [...new Set(shapes)].flatMap((original) => {
+    const places: { at: number; original: string }[] = [];
+    if (original === "") return places;
+    for (let at = text.indexOf(original); at !== -1; at = text.indexOf(original, at + 1))
+      // LF で始まる形を、CRLF の途中に当てない
+      if (original[0] !== "\n" || text[at - 1] !== "\r") places.push({ at, original });
+    return places;
+  });
   const { at, original } = found[0] ?? { at: -1, original: breakage.original };
   // 見つけた所から後の最初の改行。なければ、ファイルの最後の改行
   const next = text.indexOf("\n", Math.max(0, at));
   const newline = next === -1 ? text.lastIndexOf("\n") : next;
   const eol = newline > 0 && text[newline - 1] === "\r" ? "\r\n" : "\n";
-  return { count: found.length, at, original, replacement: withEol(breakage.replacement, eol) };
+  const mixed = original.includes("\r\n") && /(^|[^\r])\n/.test(original);
+  const replacement = mixed ? breakage.replacement : withEol(breakage.replacement, eol);
+  return { count: found.length, at, original, replacement };
 }
 
 /** 当ててよい壊し方か。だめなら理由。tracked は git が管理するファイル（プロジェクトからの相対パス） */
@@ -168,7 +170,7 @@ export function breakageProblem(input: {
   readonly deny: readonly string[];
   /** worktree の中の通常のファイルか（リンクは、当てると外のファイルを書き換えるので使わない） */
   readonly plain: (path: string) => boolean;
-  readonly read: (path: string) => string;
+  readonly read: (path: string) => Buffer;
 }): string | null {
   const { breakage, declaration } = input;
   const path = insidePath(breakage.path);
@@ -185,20 +187,32 @@ export function breakageProblem(input: {
     return "置き換えが大きすぎる";
   const production = productionCommandsIn(breakage.replacement, input.deny);
   if (production.length > 0) return "置き換えに本番に触れるコマンドがある";
-  const { count, original, replacement } = fitBreakage(input.read(path), breakage);
+  const bytes = input.read(path);
+  const text = bytes.toString("utf8");
+  // 書き戻すと、壊す所のほかまで変わってしまう
+  if (!Buffer.from(text).equals(bytes)) return "UTF-8 として読めないファイルには当てない";
+  const { count, original, replacement } = fitBreakage(text, breakage);
   if (count !== 1) return `元の文字列が ${count} か所にある（ちょうど 1 か所のときだけ当てる）`;
-  return original === replacement ? "改行のほかは、置き換えても変わらない" : null;
+  const plainEol = (part: string): string => part.replaceAll("\r\n", "\n");
+  return plainEol(original) === plainEol(replacement)
+    ? "改行のほかは、置き換えても変わらない"
+    : null;
 }
 
 /**
  * 壊した状態で動かした結果から決める。「落ちた」は、起動のテストが通り、狙ったテストが落ち、コマンドも失敗で終わったときだけ。
- * 起動のテストが落ちたときも、コマンドが成功で終われば swallowed とする
+ * 起動のテストが落ちたときも、テストの結果が書かれないときも、コマンドが成功で終われば swallowed とする
  */
 export function judgeBreak(
   declaration: FirstE2eDeclaration,
   test: string,
   run: E2eRun,
 ): { readonly outcome: BreakOutcome; readonly detail: string } {
+  if (run.cases === null && run.passed)
+    return {
+      outcome: "swallowed",
+      detail: `テストの結果（${declaration.junit}）が書かれないか読めないのに、E2E のコマンド \`${declaration.command}\` が成功（終了コード 0）で終わりました`,
+    };
   if (run.cases === null)
     return { outcome: "invalid", detail: `テストの結果が書かれなかった（${run.label}）` };
   const failed = [test, declaration.startup].find(
@@ -282,13 +296,20 @@ export function outsideProcesses(all: readonly LeftoverProcess[]): LeftoverProce
   return oncePerCommand(all.filter((item) => item.place === "outside" && item.stopped));
 }
 
+/** PR の本文に書くコマンド。中身が Markdown として読まれないよう、1 行のコードの囲みに入れる */
+export const commandCode = (command: string): string =>
+  command === "" ? "" : `\`${command.replaceAll("`", "'").replace(/\s+/g, " ")}\``;
+
 /** 不合格にはしないが、確かめ切れなかった残ったプロセスの文。中と外を決められないものと、止められなかった外のもの */
 export function unsettledProcesses(all: readonly LeftoverProcess[]): string[] {
   const note = (what: string, items: readonly LeftoverProcess[]): string[] =>
     items.length === 0
       ? []
       : [
-          `E2E の後に残った${what}。アプリや E2E が起動したものでないかを見てください: ${listProcesses(oncePerCommand(items), LEFTOVERS_LISTED)}`,
+          `E2E の後に残った${what}。アプリや E2E が起動したものでないかを見てください: ${listProcesses(
+            oncePerCommand(items).map((item) => ({ ...item, command: commandCode(item.command) })),
+            LEFTOVERS_LISTED,
+          )}`,
         ];
   const unknown = all.filter((item) => item.place === "unknown");
   return [
@@ -539,7 +560,7 @@ export async function checkFirstE2e(
             isTest: input.isTest,
             deny: config.production.deny,
             plain: (path) => isPlainFileInside(dir, join(workDir, path)),
-            read: (path) => readFileSync(join(workDir, path), "utf8"),
+            read: (path) => readFileSync(join(workDir, path)),
           });
           const key = JSON.stringify([breakage.path, breakage.original, breakage.replacement]);
           if (problem !== null || attempted.has(key)) {
@@ -594,7 +615,7 @@ export async function checkFirstE2e(
           say(`    → ${judged.detail}\n`);
           if (judged.outcome === "swallowed")
             return done([
-              `アプリを壊して確かめると、${judged.detail}（${path}:${line}）。取り込んだ後の検証ゲートは終了コードで合否を決めるので、テストが 1 つでも落ちたら 0 以外で終わるようにしてください。後始末や結果の変換を続けて動かすなら、テストの終了コードを最後に返してください`,
+              `アプリを壊して確かめると、${judged.detail}（${path}:${line}）。取り込んだ後の検証ゲートは終了コードで合否を決めるので、テストが 1 つでも落ちるか、結果を書けなければ、0 以外で終わるようにしてください。後始末や結果の変換を続けて動かすなら、テストの終了コードを最後に返してください`,
             ]);
           if (judged.outcome === "caught") {
             caught.add(behavior.test);

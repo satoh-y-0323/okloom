@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { after, test } from "node:test";
 import {
@@ -33,6 +33,7 @@ import {
   readPlaces,
   spawnKeeper,
   startJobKeeper,
+  stopJob,
   summarizeCommand,
   sweepLeftoverProcesses,
   waitForExit,
@@ -685,6 +686,20 @@ test(
     // ほかが読めなくても、中と分かれば中
     assert.equal(place({ exe: "", cwd: worktree, command: "" }), "inside");
     assert.equal(place(undefined, `node ${worktree}`), "inside");
+    // 区切りが二重のものと、`/c/…` の形。wt-other は、どの形でも別のディレクトリ
+    const doubled = (path: string) => path.replaceAll("\\", "\\\\");
+    const drive = (path: string) =>
+      path.replaceAll("\\", "/").replace(/^([A-Za-z]):/, (_, d: string) => `/${d.toLowerCase()}`);
+    for (const form of [doubled, drive]) {
+      const run = (dir: string) => place({ ...all, command: `node -e "x('${form(dir)}')"` });
+      assert.equal(run(worktree), "inside", form(worktree));
+      assert.equal(run(sibling), "outside", form(sibling));
+    }
+    // 壊れた文字列を読んでも、投げずに「決められない」とする
+    for (const cwd of [`${sibling}\0`, `C:\\${"x".repeat(40_000)}`]) {
+      assert.equal(place({ ...all, cwd }), "unknown");
+      assert.doesNotThrow(() => place({ ...all, exe: cwd }));
+    }
     // リンクと、短い名前（この機械で作られていれば）
     const link = join(root, "link-to-wt");
     symlinkSync(worktree, link, "junction");
@@ -720,13 +735,14 @@ test(
       return pid;
     };
     const loop = ["-e", `console.log("ready");${LOOP}`];
-    const move = `process.chdir(${JSON.stringify(worktree)});console.log("ready");${LOOP}`;
+    const to = JSON.stringify(relative(sibling, worktree));
+    const move = `process.chdir(${to});console.log("ready");${LOOP}`;
     const keeper = await openJob();
     try {
       const expected = new Map<number, string>([
         [await start(process.execPath, loop, worktree), "inside"],
         [await start(process.execPath, loop, sibling), "outside"],
-        // 起動した後に移ったもの（コマンドラインの区切りは二重なので、作業ディレクトリでだけ分かる）
+        // 起動した後に移ったもの（コマンドラインは相対パスなので、作業ディレクトリでだけ分かる）
         [await start(process.execPath, ["-e", move], sibling), "inside"],
       ]);
       // 32 ビットのプログラムは配置が違うので、読まずに「決められない」とする
@@ -763,12 +779,62 @@ test(
     assert.equal(readPlaces(null).size, 0);
     const read = readPlaces(await ask(`where ${code(PLACE_READER)} ${pid} ${outside}`));
     assert.deepEqual([...read.keys()], [pid]);
-    assert.equal(read.get(pid)?.exe.toLowerCase(), process.execPath.toLowerCase());
-    assert.match(read.get(pid)?.command ?? "", /setInterval/);
+    const where = read.get(pid);
+    assert.ok(where !== undefined && where !== "ended");
+    assert.equal(where.exe.toLowerCase(), process.execPath.toLowerCase());
+    assert.match(where.command, /setInterval/);
     assert.equal(await ask(`stop 5000 ${pid}`), "left");
     assert.equal(isAlive(outside), true);
   },
 );
+
+test(
+  "Windows：場所を読むまでに自分で終わったものは、残ったものに数えない。読めないだけのものは数える（#454）",
+  windowsOnly,
+  async () => {
+    const ask = await keeperWith("");
+    const first = startLoop(sibling);
+    const ending = await waitStarted(first);
+    const staying = await waitStarted(startLoop(sibling));
+    for (const pid of [ending, staying]) assert.equal(await ask(`assign ${pid}`), "ok");
+    const { processes, handled } = await stopJob(
+      async (line) => {
+        if (!line.startsWith("where ")) return ask(line);
+        // 一覧の後、場所を読む前に終わる。もう 1 つは動いているのに、答えに載らない
+        const exited = once(first, "exit");
+        first.kill();
+        await exited;
+        return ask(line.replace(new RegExp(` ${staying}$`), "").replace(` ${staying} `, " "));
+      },
+      5000,
+      true,
+    );
+    assert.deepEqual(
+      processes.map((p) => [p.pid, p.stopped, p.where]),
+      [[staying, true, undefined]],
+    );
+    assert.deepEqual(handled, [ending], "コマンドラインでの探索でも数えない");
+  },
+);
+
+test("自分で終わったと答えたものも、止めた後に残っていれば数える（#454）", async () => {
+  const item = (p: number) => ({ p, q: 1, c: "tool" });
+  const answers: Record<string, string> = {
+    list: `list ${JSON.stringify({ job: [7, 8], all: [item(7), item(8)] })}`,
+    where: "where 7|ended/8|ended/",
+    stop: "left 8",
+  };
+  const { processes, handled } = await stopJob(
+    async (line) => answers[line.split(" ")[0] ?? ""] ?? null,
+    1,
+    true,
+  );
+  assert.deepEqual(
+    processes.map((p) => [p.pid, p.stopped]),
+    [[8, false]],
+  );
+  assert.deepEqual(handled, [7]);
+});
 
 test("readJobList は、ジョブの PID と一覧が 1 つだけで配列でない答えも読み、読めない答えは理由を返す", () => {
   const single = readJobList(

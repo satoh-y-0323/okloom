@@ -251,7 +251,7 @@ The PR has a table of what was broken and which test failed, the changes to the 
 
 To decide the protections or the sandbox first, commit a `.okloom/config.json` without `e2e`; it then applies to creating the E2E as well (`okloom run` does need `e2e`).
 
-**Apps that take long to build**: a command is stopped after 600 seconds (10 minutes). The checks run in a freshly checked-out place, so every build starts from scratch, and the verification gate counts the E2E preparation, the app's build and the E2E together as one command. If that may not be enough, first merge a `.okloom/config.json` with `commandTimeoutSeconds` (in seconds) into the base branch, then add `--run`. The plan (`okloom init --first-e2e`) shows the current value. The build runs many times, so raise `budget.maxMinutes` (3.5) as well. When this file exists, its setup and check are the ones used.
+**Apps that take long to build**: a command is stopped after 600 seconds (10 minutes). The E2E also runs in a freshly checked-out place, so a build from scratch has to fit within the limit. The verification gate counts the E2E preparation, the app's build and the E2E together as one command. If that may not be enough, first merge a `.okloom/config.json` with `commandTimeoutSeconds` (in seconds) into the base branch, then add `--run`. The plan (`okloom init --first-e2e`) shows the current value. The build runs many times, so raise `budget.maxMinutes` (3.5) as well. When this file exists, its setup and check are the ones used.
 
 ```json
 {

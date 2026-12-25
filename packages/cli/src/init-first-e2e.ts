@@ -46,6 +46,7 @@ import {
 import {
   type BreakRecord,
   checkFirstE2e,
+  commandCode,
   type FirstE2eCheckResult,
   MAX_BREAKS,
   outsideProcesses,
@@ -352,7 +353,7 @@ const BREAK_LABELS: Readonly<Record<BreakRecord["outcome"], string>> = {
   caught: "落ちた",
   survived: "**通ったまま**",
   invalid: "判定に使えない",
-  swallowed: "**落ちたのに成功で終わった**",
+  swallowed: "**テストが落ちたか結果がないのに、成功で終わった**",
 };
 
 /** PR に並べる、worktree の外のプロセスの数の上限。全件は実行記録に残る */
@@ -436,11 +437,11 @@ export function formatFirstE2ePullRequestBody(input: {
       "",
       "## E2E の後に止めた、worktree の外のプロセス",
       "",
-      "実行ファイル・コマンドライン・作業ディレクトリのどれも worktree の外だったので、不合格にはしていません。コンパイラーなどのビルドの道具が常駐させたものなら、直すことはありません。",
+      "実行ファイル・コマンドライン・作業ディレクトリのどれも worktree の外だったので、不合格にはしていません。ビルドの道具が常駐させたものなら、直さなくてかまいません。E2E が起動したブラウザーやアプリなら、E2E の後片付けで終わらせるように直してください（起動した後に作業ディレクトリを自分で移すものは、ここに出ます）。",
       "",
     );
     for (const p of outside.slice(0, MAX_OUTSIDE_LISTED))
-      lines.push(`- PID ${p.pid}: \`${p.command.replaceAll("`", "'")}\``);
+      lines.push(`- PID ${p.pid}: ${commandCode(p.command) || "名前を読めない"}`);
     if (outside.length > MAX_OUTSIDE_LISTED)
       lines.push(`- ほか ${outside.length - MAX_OUTSIDE_LISTED} 件`);
   }
