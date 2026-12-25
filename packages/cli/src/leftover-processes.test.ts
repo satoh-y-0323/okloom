@@ -695,6 +695,21 @@ test(
       assert.equal(run(worktree), "inside", form(worktree));
       assert.equal(run(sibling), "outside", form(sibling));
     }
+    // 1 文字のディレクトリ（`D:/a/`）を、ドライブと読み違えない
+    for (const [form, command, expected] of [
+      ["d:/a/x/wt", "node D:/a/x/wt/server.js", "inside"],
+      ["d:/a/x/wt", "node D:\\a\\x\\wt\\server.js", "inside"],
+      ["d:/a/x/wt", `node -e "x('D:\\\\a\\\\x\\\\wt')"`, "inside"],
+      ["d:/a/x/wt", "node /d/a/x/wt/server.js", "inside"],
+      ["d:/a/x/wt", "tool -v P=/usr:/d/a/x/wt:/app", "inside"],
+      ["d:/a/x/wt", "app file:///D:/a/x/wt/index.html", "inside"],
+      ["d:/a/x/wt", "node D:/a/x/wt-other/server.js", "outside"],
+      ["d:/a/x/wt", "node D:/b/a/x/wt/server.js", "outside"],
+      ["//server/share/wt", "node //server/share/wt/server.js", "inside"],
+      ["//server/share/wt", "node \\\\server\\share\\wt\\server.js", "inside"],
+      ["//server/share/wt", "node //server/share/wt-other/server.js", "outside"],
+    ] as const)
+      assert.equal(placeOf({ ...all, command }, "", [form]), expected, `${form} ${command}`);
     // 壊れた文字列を読んでも、投げずに「決められない」とする
     for (const cwd of [`${sibling}\0`, `C:\\${"x".repeat(40_000)}`]) {
       assert.equal(place({ ...all, cwd }), "unknown");
@@ -817,15 +832,98 @@ test(
   },
 );
 
+test(
+  "Windows：一覧の後に子を起動して自分は終わったものは、子を「決められないもの」として数えて止める（#454）",
+  windowsOnly,
+  async () => {
+    const ask = await keeperWith("");
+    const code = `process.stdin.once("data", () => {
+      const child = require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(LOOP)}], { detached: true, stdio: "ignore", windowsHide: true });
+      child.once("spawn", () => { console.log(child.pid); child.unref(); process.stdin.destroy(); });
+    });`;
+    const parent = spawn(process.execPath, ["-e", code], {
+      cwd: sibling,
+      stdio: ["pipe", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    children.push(parent);
+    const first = await waitStarted(parent);
+    started.push(first);
+    assert.equal(await ask(`assign ${first}`), "ok");
+    let second = 0;
+    const { processes, handled } = await stopJob(
+      async (line) => {
+        if (line.startsWith("where ")) {
+          const exited = once(parent, "exit");
+          const said = once(parent.stdout, "data");
+          parent.stdin.write("x");
+          second = Number(String((await said)[0]));
+          started.push(second);
+          await exited;
+        }
+        return ask(line);
+      },
+      5000,
+      true,
+    );
+    assert.deepEqual(
+      processes.map((p) => [p.pid, p.stopped, "where" in p, p.where]),
+      [[second, true, true, undefined]],
+    );
+    assert.deepEqual(handled, [first]);
+    assert.equal(isAlive(second), false);
+  },
+);
+
+test("自分で終わったと答えたものがあれば、ジョブをもう一度だけ読む。読めなければ、外さずに数える（#454）", async () => {
+  const item = (p: number) => ({ p, q: 1, c: `tool-${p}` });
+  const list = (job: number[], skip: number[] = []) =>
+    `list ${JSON.stringify({ job, skip, all: job.map(item) })}`;
+  const run = async (where: string, again: string | null) => {
+    const asked: string[] = [];
+    const { processes, handled } = await stopJob(
+      async (line) => {
+        const name = line.split(" ")[0] ?? "";
+        asked.push(name === "stop" ? line : name);
+        if (name === "list") return asked.length === 1 ? list([7, 8]) : again;
+        return name === "where" ? where : "left";
+      },
+      1,
+      true,
+    );
+    return { asked, handled, processes: processes.map((p) => [p.pid, p.where]) };
+  };
+  // 新しい PID だけを加え、数えない決まりのもの（10）は数えずに一緒に止める
+  assert.deepEqual(await run("where 7|ended/8|||/", list([8, 9, 10], [10])), {
+    asked: ["list", "where", "list", "stop 1 7 8 9 10"],
+    handled: [10, 7],
+    processes: [
+      [8, { exe: "", cwd: "", command: "" }],
+      [9, undefined],
+    ],
+  });
+  // 同じ PID がまだジョブにいれば（使い回し）、終わったことにしない
+  assert.deepEqual((await run("where 7|ended/8|||/", list([7, 8]))).processes[0], [7, undefined]);
+  for (const failed of [null, "error x"])
+    assert.deepEqual((await run("where 7|ended/8|ended/", failed)).processes, [
+      [7, undefined],
+      [8, undefined],
+    ]);
+  assert.deepEqual((await run("where 7|||/8|||/", null)).asked, ["list", "where", "stop 1 7 8"]);
+});
+
 test("自分で終わったと答えたものも、止めた後に残っていれば数える（#454）", async () => {
   const item = (p: number) => ({ p, q: 1, c: "tool" });
+  let listed = 0;
   const answers: Record<string, string> = {
-    list: `list ${JSON.stringify({ job: [7, 8], all: [item(7), item(8)] })}`,
     where: "where 7|ended/8|ended/",
     stop: "left 8",
   };
   const { processes, handled } = await stopJob(
-    async (line) => answers[line.split(" ")[0] ?? ""] ?? null,
+    async (line) =>
+      line.startsWith("list ")
+        ? `list ${JSON.stringify({ job: listed++ === 0 ? [7, 8] : [], all: [item(7), item(8)] })}`
+        : (answers[line.split(" ")[0] ?? ""] ?? null),
     1,
     true,
   );

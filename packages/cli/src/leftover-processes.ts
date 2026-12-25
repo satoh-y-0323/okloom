@@ -192,10 +192,14 @@ export function placeOf(
   const read = local(where?.cwd);
   // 読んだものが本当にディレクトリのときだけ使う。OS の中の配置が違えば、別の文字列を読むことがある
   const cwd = isDirectory(read) ? read : "";
-  // 二重の区切り（文字列の中の `C:\\\\…`）と、ドライブを `/c/…` と書く形も、同じ形にして比べる
-  const lines = [command, where?.command ?? ""].map((line) =>
-    line.replace(/[\\/]{2,}/g, "/").replace(/(^|[\s"'`=:;,(])\/([A-Za-z])(?=\/)/g, "$1$2:"),
-  );
+  // 元の行に加えて、二重の区切り（文字列の中の `C:\\\\…`）と、ドライブを `/c/…` と書く形を同じ形にした行でも比べる。
+  // `D:/a/…` の `/a/` は、ドライブの後のディレクトリなので置き換えない
+  const lines = [command, where?.command ?? ""].flatMap((line) => [
+    line,
+    line
+      .replace(/[\\/]{2,}/g, "/")
+      .replace(/(^|[\s"'`=;,(]|(?<!(?:^|[^A-Za-z])[A-Za-z]):)\/([A-Za-z])(?=\/)/g, "$1$2:"),
+  ]);
   const shortPaths = lines.flatMap(
     (line) => line.match(/[A-Za-z]:[\\/][^\s"']*~\d[^\s"']*/g) ?? [],
   );
@@ -1162,21 +1166,34 @@ export async function stopJob(
   graceMs: number,
   places: boolean,
 ): ReturnType<JobKeeper["stopAll"]> {
-  const listed = await ask(`list ${graceMs}`);
-  const found =
-    listed === null
+  const list = async (): Promise<JobList | string> => {
+    const listed = await ask(`list ${graceMs}`);
+    return listed === null
       ? "ジョブを読めません（見張り役が終わりました）"
       : readJobList(listed, process.pid);
+  };
+  const found = await list();
   if (typeof found === "string") return { processes: [], handled: [], rows: null, error: found };
-  const { processes, uncounted, ended, settled, rows } = found;
-  const all = [...processes.map((item) => item.pid), ...uncounted];
-  const pids = processes.map((item) => item.pid);
+  const pids = found.processes.map((item) => item.pid);
   const where =
     places && pids.length > 0
       ? readPlaces(
           await ask(`where ${Buffer.from(PLACE_READER).toString("base64")} ${pids.join(" ")}`),
         )
       : null;
+  // 場所を読むまでに自分で終わったものは、終わる前に子を起動していることがある。ジョブをもう一度だけ読み、新しいものを加える
+  const again = pids.some((pid) => where?.get(pid) === "ended") ? await list() : null;
+  const later = again === null || typeof again === "string" ? null : again;
+  const known = new Set([...pids, ...found.uncounted]);
+  const processes = [
+    ...found.processes,
+    ...(later?.processes ?? []).filter((item) => !known.has(item.pid)),
+  ];
+  const uncounted = [
+    ...found.uncounted,
+    ...(later?.uncounted ?? []).filter((pid) => !known.has(pid)),
+  ];
+  const all = [...processes.map((item) => item.pid), ...uncounted];
   const answer = await ask(["stop", graceMs, ...all].join(" "));
   // 見張り役が答えなければ、OS がジョブごと止める。残ったかは PID で見る
   const left = new Set(
@@ -1184,8 +1201,12 @@ export async function stopJob(
       ? answer.split(" ").slice(1).map(Number)
       : await waitForExit(all, graceMs),
   );
-  // 場所を読むまでに自分で終わったものは、残ったものに数えない。終了コードが決まっても残っているものは数える
-  const gone = (pid: number): boolean => where?.get(pid) === "ended" && !left.has(pid);
+  // 自分で終わったものは数えない。もう一度読めなかったときと、まだジョブにいるか止めた後も残っているものは数える
+  const gone = (pid: number): boolean =>
+    where?.get(pid) === "ended" &&
+    later !== null &&
+    !later.processes.some((item) => item.pid === pid) &&
+    !left.has(pid);
   const whereOf = (pid: number): ProcessWhere | undefined => {
     const read = where?.get(pid);
     return read === "ended" ? undefined : read;
@@ -1198,10 +1219,10 @@ export async function stopJob(
         stopped: !left.has(item.pid),
         ...(where === null ? {} : { where: whereOf(item.pid) }),
       })),
-    handled: [...uncounted, ...ended, ...pids.filter(gone)],
-    rows,
+    handled: [...uncounted, ...found.ended, ...(later?.ended ?? []), ...pids.filter(gone)],
+    rows: found.rows,
     error: jobWarning(
-      settled,
+      found.settled && (later?.settled ?? true),
       uncounted.filter((pid) => left.has(pid)),
     ),
   };
