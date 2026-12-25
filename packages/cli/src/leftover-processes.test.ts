@@ -20,12 +20,18 @@ import {
   isAlive,
   isUnder,
   type JobKeeper,
+  jobWarning,
+  KEEPER_SCRIPT,
+  keeperArgs,
   mentionsDir,
   readJobList,
+  spawnKeeper,
   startJobKeeper,
+  summarizeCommand,
   sweepLeftoverProcesses,
   waitForExit,
 } from "./leftover-processes.ts";
+import { createOutputRedactor } from "./redact.ts";
 import { killForTest, processLog, readPidFile } from "./testing/process-log.ts";
 import { waitUntil } from "./testing/wait.ts";
 
@@ -386,9 +392,11 @@ test("Windows：終わりかけのまま終わらないものは、数える（#
       graceMs: 300,
     });
     assert.deepEqual(
-      sweep.processes.map((item) => item.pid),
-      [pid],
+      // 止めた後も終わっていないので、止められなかったものとして返す
+      sweep.processes.map((item) => [item.pid, item.stopped]),
+      [[pid, false]],
     );
+    assert.equal(sweep.warning, null);
   } finally {
     release();
     keeper.close();
@@ -515,7 +523,7 @@ test("formatSweep は止めたもの・止められなかったもの・探し�
   assert.equal(
     text,
     "作業役が残したプロセス 1 件を止めました: PID 1（node server.js）\n" +
-      "作業役が残したプロセス 1 件を止められませんでした: PID 2\n" +
+      "作業役が残したプロセス 1 件を止められませんでした: PID 2（名前を読めない）\n" +
       "残ったプロセスの探し方が欠けました: lsof がない",
   );
 });
@@ -548,6 +556,7 @@ test("readJobList は、見張り役が数えないと決めたものを、止�
     job: [100, 200, 400],
     skip: [200],
     ended: [250],
+    settled: false,
     all: [
       { p: 100, q: 1, c: "conhost.exe --mine" },
       { p: 200, q: 100, c: "conhost.exe" },
@@ -559,7 +568,85 @@ test("readJobList は、見張り役が数えないと決めたものを、止�
   assert.deepEqual(read.processes, [{ pid: 100, command: "conhost.exe --mine" }]);
   assert.deepEqual(read.uncounted, [200]);
   assert.deepEqual(read.ended, [250]);
+  assert.equal(read.settled, false);
 });
+
+test("ジョブの中身を調べ切れなかったことと、数えなかったものを止められなかったことを、警告に残す（#450）", () => {
+  assert.equal(jobWarning(true, []), null);
+  assert.match(jobWarning(false, []) ?? "", /上限までに調べ切れません/);
+  assert.match(jobWarning(false, [12, 34]) ?? "", /調べ切れません.*PID 12・34/);
+});
+
+test("記録するコマンドは、改行を挟んだ秘密も、続いた空白を含む秘密も伏せる（#450）", () => {
+  const redact = createOutputRedactor({ DEMO_TOKEN: "ab  12  cd  34" });
+  const hidden = "abcd1234efgh5678";
+  for (const command of [
+    `node a.js --token\n${hidden}`,
+    `node a.js {"password":\n  "${hidden}"}`,
+    `node a.js --token=\r\n${hidden}`,
+  ]) {
+    const text = summarizeCommand(command, redact);
+    assert.doesNotMatch(text, new RegExp(hidden), text);
+    assert.match(text, /REDACTED/);
+  }
+  assert.equal(
+    summarizeCommand("node  ab  12  cd  34\n x", redact),
+    "node [REDACTED:DEMO_TOKEN] x",
+  );
+});
+
+test("見張り役の起動の引数は、Windows のコマンドラインの上限に余裕がある（#450）", () => {
+  // 上限は 32,767 文字。引用と、PowerShell のパスの分を残す
+  const length = keeperArgs().join(" ").length;
+  assert.ok(length < 29_500, String(length));
+});
+
+test("見張り役の起動がその場で失敗しても、例外にせず、ジョブを使えない理由にする（#450）", async () => {
+  // Node.js は、NUL を含む引数の起動をその場で断る
+  const keeper = await spawnKeeper(["\0"]);
+  assert.ok("unavailable" in keeper);
+  assert.match(keeper.unavailable, /ジョブオブジェクトを使えない.*起動できません/);
+});
+
+test(
+  "Windows：一覧にないものがいくつあっても、全プロセスの読み直しは 1 回だけ（#450）",
+  windowsOnly,
+  async () => {
+    const calls = join(root, "cim.calls");
+    // 全プロセスの一覧を、呼ばれた回数だけ記録して空で返すものに替える
+    const script = join(root, "keeper.ps1");
+    writeFileSync(
+      script,
+      `function Get-CimInstance { [IO.File]::AppendAllText('${calls}', 'x') }\n${KEEPER_SCRIPT}`,
+    );
+    const keeper = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script],
+      { stdio: ["pipe", "pipe", "ignore"], windowsHide: true },
+    );
+    children.push(keeper);
+    const lines = createInterface({ input: keeper.stdout })[Symbol.asyncIterator]();
+    const ask = async (line: string): Promise<string> => {
+      keeper.stdin.write(`${line}\n`);
+      return String((await lines.next()).value);
+    };
+    assert.equal((await lines.next()).value, "ready");
+    const pids: number[] = [];
+    for (let i = 0; i < 5; i++) {
+      const pid = await waitStarted(startLoop(root));
+      assert.equal(await ask(`assign ${pid}`), "ok");
+      pids.push(pid);
+    }
+    const read = readJobList(await ask("list 5000"), process.pid);
+    assert.ok(typeof read !== "string", String(read));
+    assert.deepEqual(read.processes.map((item) => item.pid).sort(), [...pids].sort());
+    // コマンドラインを読めなければ、実行ファイルのパスで補う
+    for (const item of read.processes) assert.match(item.command, /node/i);
+    assert.equal(readFileSync(calls, "utf8"), "xx");
+    assert.equal(await ask(`stop 50000 ${pids.join(" ")}`), "left");
+    keeper.stdin.end();
+  },
+);
 
 test("readJobList は、ジョブの PID と一覧が 1 つだけで配列でない答えも読み、読めない答えは理由を返す", () => {
   const single = readJobList(

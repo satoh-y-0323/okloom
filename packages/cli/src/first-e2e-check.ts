@@ -81,6 +81,11 @@ export type FirstE2eCheckResult = {
   readonly breaks: readonly BreakRecord[];
   /** そのままで通った回数 */
   readonly intactPasses: number;
+  /** E2E の後に残っていたプロセスのすべて（コマンドは秘密を伏せたもの）。残さなかった回は入れない */
+  readonly leftovers: readonly {
+    readonly run: string;
+    readonly processes: readonly LeftoverProcess[];
+  }[];
 };
 
 export const BREAKAGE_SCHEMA = {
@@ -259,11 +264,13 @@ export async function checkFirstE2e(
   const unverified: string[] = [];
   const breaks: BreakRecord[] = [];
   let intactPasses = 0;
+  const leftovers: { run: string; processes: readonly LeftoverProcess[] }[] = [];
   const done = (problems: readonly string[]): FirstE2eCheckResult => ({
     problems,
     unverified,
     breaks,
     intactPasses,
+    leftovers,
   });
   if (declaration.notRunnable !== null) {
     unverified.push(`E2E を 1 回も動かしていません: ${declaration.notRunnable}`);
@@ -317,7 +324,9 @@ export async function checkFirstE2e(
     };
     return stage === "setup" ? withSetupTurn(dir, code, run) : run();
   };
-  const e2e = async (): Promise<E2eRun & { readonly left: readonly LeftoverProcess[] }> => {
+  const e2e = async (
+    label: string,
+  ): Promise<E2eRun & { readonly left: readonly LeftoverProcess[] }> => {
     // Windows はほかのプロセスの作業ディレクトリを読めないので、作業役の claude と同じく、ジョブに入れて見つける
     const started = process.platform === "win32" ? await startJobKeeper() : null;
     let warning = started !== null && "unavailable" in started ? started.unavailable : null;
@@ -336,12 +345,14 @@ export async function checkFirstE2e(
       env: input.env,
     });
     await assigned;
-    return { ...run, left: await sweep(job, warning) };
+    const left = await sweep(job, warning);
+    if (left.length > 0) leftovers.push({ run: label, processes: left });
+    return { ...run, left };
   };
   /** そのままの状態で 1 回動かし、だめなら理由 */
   const intact = async (label: string): Promise<string[]> => {
     say(`  ${label}: E2E を動かします\n`);
-    const run = await e2e();
+    const run = await e2e(label);
     const problems = [
       ...run.userData,
       ...(run.passed
@@ -469,7 +480,7 @@ export async function checkFirstE2e(
               full,
               text.replace(breakage.original, () => breakage.replacement),
             );
-            run = await e2e();
+            run = await e2e(`壊して確かめる: ${path}:${line}`);
           } finally {
             dropLinks(dir);
             git(["checkout", "--quiet", input.headCommit, "--", "."], dir);

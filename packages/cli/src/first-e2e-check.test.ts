@@ -135,7 +135,13 @@ process.exit(failed`,
     result.problems.join(),
     /プロセスが \d+ 個残っていました。Okloom が止めたもの \d+ 個: .*PID \d+（.*setInterval.*--token=\[REDACTED\]/,
   );
-  assert.doesNotMatch(result.problems.join(), /abcd1234efgh5678/);
+  // 実行記録（result.json）には、残ったもののすべてを残す
+  assert.deepEqual(
+    result.leftovers.map((item) => item.run),
+    ["そのままで 1 回目"],
+  );
+  assert.match(result.leftovers[0]?.processes.map((p) => p.command).join() ?? "", /setInterval/);
+  assert.doesNotMatch(JSON.stringify(result), /abcd1234efgh5678/);
 });
 
 test("残ったプロセスの文は、止めたものと止められなかったものを分け、多ければ最初の数件と残りの数にする（#450）", () => {
