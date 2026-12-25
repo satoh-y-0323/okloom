@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -19,9 +21,11 @@ import { perfBaseWrapper, perfWrappers } from "./perf.ts";
 import {
   baseSetupHosts,
   broadAllowed,
+  ClaudePlaceError,
   type CommandWrapper,
   cachePlan,
   claudeHosts,
+  claudeTempDirs,
   deniedHost,
   deniedNote,
   deniedPlaces,
@@ -1101,7 +1105,11 @@ async function filesystemOf(options: {
   });
   const wrapped = await session
     .wrapper(options.stage, spell(worktree))
-    ?.wrap("true", options.sessionId === undefined ? {} : { sessionId: options.sessionId });
+    ?.wrap("true", options.sessionId === undefined ? {} : { sessionId: options.sessionId })
+    .catch(async (error: unknown) => {
+      await session.close();
+      throw error;
+    });
   const claudeTmpdir = wrapped?.env?.CLAUDE_CODE_TMPDIR ?? null;
   const claudeTmpdirMade = claudeTmpdir !== null && existsSync(claudeTmpdir);
   wrapped?.finish();
@@ -1176,38 +1184,47 @@ test("claude の段で書ける場所は、その起動が使う所だけ。ほ�
   );
 });
 
-test("claude の起動の場所が、もともとリンクか、利用者のものの入った場所なら書かせない。親がリンクなら、その行き先を使う（#441）", async () => {
+test("claude の起動の場所がリンクかディレクトリでなければ、許さずに ClaudePlaceError で止める。利用者のものの入った場所と、親がリンクの場所は使わない（#441）", async () => {
   const real = realpathSync.native(dir);
   const sessionId = "0b0e7c1e-0000-4000-8000-000000000002";
   const slugOf = (name: string): string => join(real, name, "wt").replace(/[^A-Za-z0-9]/g, "-");
-  const allowed = async (name: string, claudeDir: string) => {
+  const allowed = async (name: string, claudeDir: string, mode: "enforce" | "observe") => {
     const { filesystem, worktree } = await filesystemOf({
       name,
       stage: "worker",
       env: { CLAUDE_CONFIG_DIR: claudeDir },
       sessionId,
+      mode,
     });
     assert.equal(realpathSync.native(worktree).replace(/[^A-Za-z0-9]/g, "-"), slugOf(name));
     return filesystem.allowWrite;
   };
 
-  const linked = join(real, "claude-linked");
   const target = join(real, "elsewhere");
-  mkdirSync(join(linked, "projects"), { recursive: true });
-  mkdirSync(join(linked, "session-env"), { recursive: true });
   mkdirSync(target);
-  symlinkSync(target, join(linked, "projects", slugOf("linked")), "junction");
-  symlinkSync(target, join(linked, "session-env", sessionId), "junction");
-  const withLinks = await allowed("linked", linked);
-  assert.deepEqual(
-    withLinks.filter((path) => path.startsWith(linked + sep) || path.startsWith(target)),
-    [],
-  );
+  for (const [name, place, replace] of [
+    ["pl-a", (n: string) => join("projects", slugOf(n)), "link"],
+    ["pl-b", () => join("session-env", sessionId), "link"],
+    ["pl-c", (n: string) => join("projects", slugOf(n)), "dangling"],
+    ["pl-d", (n: string) => join("projects", slugOf(n)), "file"],
+    // observe は止めないので、起動もやめない
+    ["pl-e", (n: string) => join("projects", slugOf(n)), "observe"],
+  ] as const) {
+    const home = join(real, `claude-${name}`);
+    const path = join(home, place(name));
+    mkdirSync(dirname(path), { recursive: true });
+    if (replace === "file") writeFileSync(path, "");
+    else symlinkSync(replace === "dangling" ? join(real, "nowhere") : target, path, "junction");
+    if (replace === "observe") await allowed(name, home, "observe");
+    else await assert.rejects(allowed(name, home, "enforce"), ClaudePlaceError, name);
+  }
+  assert.deepEqual(readdirSync(target), []);
+  assert.equal(existsSync(join(real, "nowhere")), false);
 
   const used = join(real, "claude-used");
   const memory = join(used, "projects", slugOf("used"), "memory");
   mkdirSync(memory, { recursive: true });
-  const withMemory = await allowed("used", used);
+  const withMemory = await allowed("used", used, "enforce");
   assert.deepEqual(
     withMemory.filter((path) => path.startsWith(used + sep)),
     [join(used, "session-env", sessionId)],
@@ -1217,7 +1234,82 @@ test("claude の起動の場所が、もともとリンクか、利用者のも�
   mkdirSync(moved);
   mkdirSync(join(real, "my-projects"));
   symlinkSync(join(real, "my-projects"), join(moved, "projects"), "junction");
-  assert.ok((await allowed("moved", moved)).includes(join(real, "my-projects", slugOf("moved"))));
+  const withMoved = await allowed("moved", moved, "enforce");
+  assert.deepEqual(
+    withMoved.filter(
+      (path) => path.startsWith(join(real, "my-projects")) || path.includes("projects"),
+    ),
+    [],
+  );
+  assert.deepEqual(readdirSync(join(real, "my-projects")), []);
+});
+
+test("前の起動で作った場所が、次の起動の前にリンクに置き換わっていたら、起動せずに止める（#441）", async () => {
+  const real = realpathSync.native(dir);
+  const home = join(real, "claude-swapped");
+  const worktree = join(real, "swapped", "wt");
+  mkdirSync(join(real, "swapped", "git"), { recursive: true });
+  mkdirSync(worktree);
+  const place = join(home, "projects", worktree.replace(/[^A-Za-z0-9]/g, "-"));
+  const target = join(real, "swapped-target");
+  mkdirSync(target);
+  const fake = fakeSrt(() => {});
+  const session = await openSandbox({
+    mode: "enforce",
+    settings: { allow: [], deny: [], allowWrite: [], cacheEnv: [], outside: [] },
+    worktreeDir: worktree,
+    projectAbs: worktree,
+    gitCommonDir: join(real, "swapped", "git"),
+    packs: [],
+    env: { CLAUDE_CONFIG_DIR: home },
+    platform: "linux",
+    loadSrt: async () => fake.srt,
+    srtVersion: () => SRT_VERSION,
+  });
+  try {
+    const launch = (stage: "worker" | "evaluator", sessionId: string) =>
+      session.wrapper(stage, worktree)?.wrap("true", { sessionId });
+    (await launch("worker", "s-1"))?.finish();
+    // 中身が増えていても、自分が作った場所なら次の起動でも使う
+    writeFileSync(join(place, "s-1.jsonl"), "{}\n");
+    (await launch("evaluator", "s-2"))?.finish();
+    assert.ok(fake.filesystems.at(-1)?.allowWrite.includes(place));
+    const before = fake.filesystems.length;
+    rmSync(place, { recursive: true });
+    symlinkSync(target, place, "junction");
+    await assert.rejects(async () => launch("evaluator", "s-3"), ClaudePlaceError);
+    assert.equal(fake.filesystems.length, before);
+  } finally {
+    await session.close();
+  }
+});
+
+test("ふだんの claude の一時ファイルの場所は、なければ作り、ほかの人のもの・行き先のないリンク・ファイルなら使わない（#441）", () => {
+  const real = realpathSync.native(dir);
+  const uid = lstatSync(real).uid;
+  const base = (name: string): string => join(real, `temps-${name}`);
+  const of = (name: string, id = uid) => claudeTempDirs([base(name)], id, true);
+  const place = (name: string, id = uid): string => join(base(name), `claude-${id}`);
+
+  assert.deepEqual(claudeTempDirs([base("none")], uid, false), [place("none")]);
+  assert.equal(existsSync(base("none")), false);
+  assert.deepEqual(of("new"), [place("new")]);
+  assert.ok(existsSync(place("new")));
+
+  for (const name of ["link", "dangling", "file", "other"]) mkdirSync(base(name));
+  mkdirSync(join(real, "temps-target"));
+  symlinkSync(join(real, "temps-target"), place("link"), "junction");
+  assert.deepEqual(of("link"), [join(real, "temps-target")]);
+  symlinkSync(join(real, "temps-nowhere"), place("dangling"), "junction");
+  assert.deepEqual(of("dangling"), []);
+  assert.equal(existsSync(join(real, "temps-nowhere")), false);
+  writeFileSync(place("file"), "");
+  assert.deepEqual(of("file"), []);
+  // 持ち主が、渡した利用者と違う
+  mkdirSync(place("other", uid + 1));
+  assert.deepEqual(of("other", uid + 1), []);
+  // 作れない場所でも投げない
+  assert.deepEqual(claudeTempDirs([join(place("file"), "sub")], uid, true), []);
 });
 
 test("claude の会話の記録が残ったかを、場所の名前に頼らずに起動の ID で確かめる（#441）", () => {

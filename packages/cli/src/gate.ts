@@ -43,7 +43,6 @@
  * 結果・コマンドの出力・証拠は、呼ぶ側が渡した出力先のディレクトリ（実行記録の置き場所）に書く。
  * 使い方の誤り（出力先が空でないなど）は例外を投げ、それ以外の失敗は例外ではなく結果で返す。
  */
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
@@ -90,7 +89,7 @@ import {
   type HttpSummary,
   summarizeHar,
 } from "./http-evidence.ts";
-import { guardCommand } from "./leftover-processes.ts";
+import { guardCommand, spawnShell } from "./leftover-processes.ts";
 import {
   allPlatformCommands,
   PLATFORM_LABELS,
@@ -665,17 +664,11 @@ async function spawnCommand(
   };
   const stdout = reader();
   const stderr = reader();
-  const child = spawn(launched, {
+  const child = (guard?.spawnShell ?? spawnShell)(launched, {
     cwd,
     // ランナーの内部の変数（hook が作業役を見分ける OKLOOM_ の変数・CLAUDE_PROJECT_DIR など）も渡さない（#337）
     env: projectCommandEnv(sealed, command, options.baselineReport ?? null),
-    shell: true,
-    stdio: ["ignore", "pipe", "pipe"],
-    // プロセスグループごと止めるため。Windows はジョブか taskkill /T で子孫を止める
-    detached: process.platform !== "win32",
-    windowsHide: true,
   });
-  guard?.started(child.pid);
   if (child.pid !== undefined) options.onSpawn?.(child.pid);
   const end = await boundChild(child, {
     timeoutMs,

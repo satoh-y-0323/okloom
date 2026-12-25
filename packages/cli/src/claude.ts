@@ -594,7 +594,10 @@ function writeTrace(file: string | undefined, collector: TraceCollector | undefi
   return trace;
 }
 
-/** claude -p を 1 回起動し、終わるまで待つ。失敗しても例外は投げず、理由を返す */
+/**
+ * claude -p を 1 回起動し、終わるまで待つ。失敗しても例外は投げず、理由を返す。サンドボックスで包めなかったときだけ、起動
+ * せずに投げる（ClaudePlaceError など）
+ */
 export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   const startedAt = new Date();
   const invocation = resolveCommand(options);
@@ -678,10 +681,15 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   const wrapped =
     options.sandbox === undefined || options.sandbox === null
       ? null
-      : await options.sandbox.wrap(
-          quoteArgv([invocation.file, ...invocation.prefix, ...args]),
-          sessionId === undefined ? {} : { sessionId },
-        );
+      : await options.sandbox
+          .wrap(
+            quoteArgv([invocation.file, ...invocation.prefix, ...args]),
+            sessionId === undefined ? {} : { sessionId },
+          )
+          .catch((error: unknown) => {
+            job?.close();
+            throw error;
+          });
   const launched =
     wrapped === null
       ? options

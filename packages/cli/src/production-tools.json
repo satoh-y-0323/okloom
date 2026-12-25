@@ -2715,8 +2715,13 @@
         "open",
         "console",
         "local",
-        "labs",
         "use"
+      ],
+      "stopWhen": [
+        {
+          "words": ["logs"],
+          "when": [{ "options": ["--cloudwatch-logs", "-cw"] }]
+        }
       ],
       "effect": "AWS Elastic Beanstalk の環境を変えます",
       "instead": "eb status・eb logs・eb local を使ってください",
@@ -2724,6 +2729,11 @@
         {
           "url": "https://docs.aws.amazon.com/elasticbeanstalk/latest/dg/eb3-cmd-commands.html",
           "title": "AWS Elastic Beanstalk: EB CLI command reference",
+          "retrievedAt": "2026-12-25"
+        },
+        {
+          "url": "https://docs.aws.amazon.com/elasticbeanstalk/latest/dg/eb3-logs.html",
+          "title": "AWS Elastic Beanstalk: eb logs（--cloudwatch-logs は環境の設定を変える）",
           "retrievedAt": "2026-12-25"
         }
       ]

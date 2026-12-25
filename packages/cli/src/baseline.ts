@@ -15,7 +15,6 @@
  * `okloom baseline`（このファイルの baselineCommand）。後者をプロジェクトの check のコマンドに入れて使う。
  */
 
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
@@ -869,17 +868,12 @@ async function spawnShell(
   timeoutMs: number | null,
 ): Promise<{ readonly done: Promise<Ended>; readonly stop: () => void }> {
   const guard = await guardCommand(cwd);
-  const child = spawn(command, {
+  const child = guard.spawnShell(command, {
     cwd,
     // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）
     // 依存を取らないので、読み取り専用のトークンも渡さない（出力は記録としてコミットされる。#418）
     env: withoutCloudCredentials(env, { readTokens: false }),
-    shell: true,
-    stdio: ["ignore", "pipe", "pipe"],
-    detached: process.platform !== "win32",
-    windowsHide: true,
   });
-  guard.started(child.pid);
   const out: Buffer[] = [];
   const err: Buffer[] = [];
   const stopper = new AbortController();
@@ -892,7 +886,7 @@ async function spawnShell(
   }).then((end) => {
     guard.release();
     const note = boundNote(end);
-    if (note !== null && end.overflowed) err.push(Buffer.from(`\n(${note})\n`));
+    if (note !== null && (end.overflowed || end.lost)) err.push(Buffer.from(`\n(${note})\n`));
     return { ...end, out: Buffer.concat(out), err: Buffer.concat(err) };
   });
   return { done, stop: () => stopper.abort() };
@@ -947,7 +941,7 @@ export async function runCliCase(
   const exit = await done;
   // 出力の量の上限で止めたものと、終わった後も出力の口を持つものが残ったものも、出力が途中で切れているかもしれないので、
   // 時間切れと同じく記録しない
-  const timedOut = exit.timedOut || exit.overflowed || exit.held;
+  const timedOut = exit.timedOut || exit.overflowed || exit.held || exit.lost;
   const after = snapshot(projectAbs);
   const context = { projectAbs, port: null, rules };
   const files: Record<string, Content> = {};

@@ -16,7 +16,6 @@
  * 時間の上限は、デプロイと確かめが `timeoutMinutes` と Issue の時間の残りの短いほう、片付けが
  * `cleanupTimeoutMinutes`（Issue の上限の外）。出力は認証情報の値と秘密の形を伏せてから実行記録に書く。
  */
-import { spawn } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { boundChild, boundNote } from "./bounded-child.ts";
@@ -507,15 +506,7 @@ async function captureStdout(
   const guard = await guardCommand(cwd);
   let stdout = "";
   let stderr = "";
-  const child = spawn(command, {
-    cwd,
-    env,
-    shell: true,
-    stdio: ["ignore", "pipe", "pipe"],
-    detached: process.platform !== "win32",
-    windowsHide: true,
-  });
-  guard.started(child.pid);
+  const child = guard.spawnShell(command, { cwd, env });
   const out = createOutputDecoder(encoding);
   const err = createOutputDecoder(encoding);
   const end = await boundChild(child, {

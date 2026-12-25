@@ -61,6 +61,11 @@ const LAUNCHERS = new Set([
   "command",
   "bundle",
 ]);
+/**
+ * 起動するだけのコマンドの、値を取らないオプション。次の語を値とみない
+ * （https://docs.npmjs.com/cli/v11/commands/npx 、取得日 2026-12-25）
+ */
+const LAUNCHER_FLAGS: Readonly<Record<string, readonly string[]>> = { npx: ["-y", "--yes"] };
 const LAUNCHER_WORDS = new Set(["exec", "x", "dlx", "run", "--"]);
 
 /** 名前を比べる形にする（パスと Windows の拡張子を外し、小文字にする） */
@@ -128,7 +133,13 @@ function candidatesOf(words: readonly string[]): Candidate[] {
     if (word.startsWith("-")) {
       visit(start + 1, launcher, runsScript);
       // `python -m <モジュール>` と同じく、値がコマンドのこともある。値を飛ばした読み方も見る
-      if (!word.includes("=") && word !== "--" && !(words[start + 1] ?? "-").startsWith("-"))
+      const flag = launcher !== null && LAUNCHER_FLAGS[launcher]?.includes(word) === true;
+      if (
+        !flag &&
+        !word.includes("=") &&
+        word !== "--" &&
+        !(words[start + 1] ?? "-").startsWith("-")
+      )
         visit(start + 2, launcher, runsScript);
       return;
     }

@@ -70,10 +70,12 @@ import {
   gitSubcommandIndex,
   hasWildcard,
   INTERPRETERS,
+  type OptionSpec,
   POWERSHELLS,
   type ReadTarget,
   SHELLS,
   type WriteTarget,
+  withoutOptions,
 } from "./shell-writes.ts";
 
 export type PreToolUseOutput =
@@ -571,6 +573,12 @@ function runsCode(name: string): boolean {
   );
 }
 
+/** git subtree の、値を取るオプション（サブコマンドの前にも書ける） */
+const SUBTREE_OPTIONS: OptionSpec = {
+  short: "Pmb",
+  long: ["prefix", "message", "branch", "onto", "annotate"],
+};
+
 /**
  * ほかのリポジトリに送る git のコマンド（見せる形）。送らなければ null。
  * 出典：https://git-scm.com/docs/git-send-pack ・https://git-scm.com/docs/git-http-push ・
@@ -582,7 +590,7 @@ function gitPushOf(args: readonly string[]): string | null {
   const sub = args[at] ?? "";
   if (["push", "send-pack", "http-push"].includes(sub)) return `git ${sub}`;
   if (sub !== "subtree" && sub !== "lfs") return null;
-  const action = args.slice(at + 1).find((arg) => !arg.startsWith("-"));
+  const action = withoutOptions(args.slice(at + 1), SUBTREE_OPTIONS)[0];
   return action === "push" ? `git ${sub} push` : null;
 }
 

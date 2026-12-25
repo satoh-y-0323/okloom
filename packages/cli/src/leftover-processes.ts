@@ -21,6 +21,7 @@ import { existsSync, readdirSync, readlinkSync } from "node:fs";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { type Bounds, KILL_GRACE_MS } from "./bounded-child.ts";
+import { GATED_COMMAND_ENV } from "./config.ts";
 
 import { isLink, withRealPath } from "./real-path.ts";
 import { createRedactor } from "./redact.ts";
@@ -392,6 +393,8 @@ export function formatSweep(sweep: LeftoverSweep, who: string): string | null {
  * - `list` → ジョブにいるプロセスの PID と、全プロセス（PID・親・コマンドライン）を `list <JSON>`。全プロセスは
  *   コマンドラインでの探索に使う（PowerShell をもう 1 つ起動しないため）
  * - `kill` → ジョブのプロセスをすべて止めて `ok`
+ * - `assign-child <pid>` → その子（`conhost.exe` を除く）ができるのを待ってジョブに入れ、`ok` か `error <理由>`
+ * - `ping` → `ok`（見張り役が生きているかの確かめ）
  * - `reset <制限の値>` → いまのジョブの中のものを止めずに手放し、新しいジョブに替えて `ok`（見張り役を使い回すため）
  * 標準入力が閉じたら終わる。ジョブは KILL_ON_JOB_CLOSE なので、見張り役が終われば（Okloom が落ちても）、
  * ジョブに残ったものは OS が止める。ジョブは途中の親が終わっても子孫を持ち続け、子孫が抜けることも許さない
@@ -460,10 +463,27 @@ while ($true) {
     if ($line -like 'assign *') {
       $error1 = [OkloomJob]::Assign($job, [int]$line.Substring(7))
       if ($error1 -eq '') { Say 'ok' } else { Say ('error ' + $error1) }
+    } elseif ($line -like 'assign-child *') {
+      $parent = [int]$line.Substring(13)
+      $child = $null
+      $watch = [Diagnostics.Stopwatch]::StartNew()
+      while ($null -eq $child -and $watch.Elapsed.TotalSeconds -lt 20) {
+        $child = Get-CimInstance Win32_Process -Filter "ParentProcessId=$parent" | Where-Object { $_.Name -ne 'conhost.exe' } | Select-Object -First 1
+        if ($null -eq $child) {
+          if ($null -eq (Get-Process -Id $parent -ErrorAction SilentlyContinue)) { break }
+          Start-Sleep -Milliseconds 10
+        }
+      }
+      if ($null -eq $child) { Say 'error no child' } else {
+        $error1 = [OkloomJob]::Assign($job, [int]$child.ProcessId)
+        if ($error1 -eq '') { Say 'ok' } else { Say ('error ' + $error1) }
+      }
     } elseif ($line -eq 'list') {
       $pids = @([OkloomJob]::Pids($job) | ForEach-Object { [int]$_ })
       $all = @(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ p = [int]$_.ProcessId; q = [int]$_.ParentProcessId; c = [string]$_.CommandLine } })
       Say ('list ' + (ConvertTo-Json -Compress -Depth 3 -InputObject ([pscustomobject]@{ job = $pids; all = $all })))
+    } elseif ($line -eq 'ping') {
+      Say 'ok'
     } elseif ($line -eq 'kill') {
       [void][OkloomJob]::TerminateJobObject($job, 1)
       Say 'ok'
@@ -484,8 +504,14 @@ while ($true) {
 
 /** Windows で claude と子孫を入れるジョブ（見張り役の PowerShell） */
 export type JobKeeper = {
+  /** 見張り役のプロセス */
+  readonly pid: number | undefined;
+  /** 見張り役が生きているか。落ちると、OS がジョブの中のものを終了コード 0 で止める */
+  alive(): Promise<boolean>;
   /** プロセスをジョブに入れる。できなければ理由、できれば null */
   assign(pid: number): Promise<string | null>;
+  /** プロセスの子（できるのを待つ）をジョブに入れる。できなければ理由、できれば null */
+  assignChild(pid: number): Promise<string | null>;
   /** ジョブに残ったものを読み、すべて止め、終わるのを待ってから見張り役を終える */
   stopAll(graceMs: number): Promise<{
     processes: { pid: number; command: string; stopped: boolean }[];
@@ -585,7 +611,11 @@ function lineReader(child: ChildProcess): () => Promise<string | null> {
 }
 
 /** 見張り役のプロセス 1 つ。1 度に 1 つのジョブを持つ */
-type Keeper = { ask(command: string): Promise<string | null>; end(): void };
+type Keeper = {
+  readonly pid: number | undefined;
+  ask(command: string): Promise<string | null>;
+  end(): void;
+};
 
 /** JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE。見張り役が終われば、ジョブに残ったものを OS が止める */
 const KILL_ON_JOB_CLOSE = 0x2000;
@@ -635,6 +665,7 @@ async function spawnKeeper(): Promise<Keeper | { readonly unavailable: string }>
     return { unavailable };
   }
   return {
+    pid: child.pid,
     ask: async (command) => {
       if (child.stdin === null || child.stdin.destroyed || child.exitCode !== null) return null;
       child.stdin.write(`${command}\n`);
@@ -660,14 +691,13 @@ async function takeKeeper(flags: number): Promise<Keeper | { readonly unavailabl
 
 /**
  * Windows で、ジョブを持つ見張り役を用意する。ジョブを使えなければ理由を返す（言語制限モード・PowerShell が
- * ないなど）。Windows 以外では呼ばない。breakaway なら、自分からジョブを抜ける道具を許す
+ * ないなど）。Windows 以外では呼ばない。command（プロジェクトのコマンド）なら、自分からジョブを抜ける道具を許し、見張り役が
+ * 終わっても中のものを止めない
  */
 export async function startJobKeeper(
-  options: { readonly breakaway?: boolean } = {},
+  options: { readonly command?: boolean } = {},
 ): Promise<JobKeeper | { readonly unavailable: string }> {
-  const keeper = await takeKeeper(
-    options.breakaway === true ? KILL_ON_JOB_CLOSE | BREAKAWAY_OK : KILL_ON_JOB_CLOSE,
-  );
+  const keeper = await takeKeeper(options.command === true ? BREAKAWAY_OK : KILL_ON_JOB_CLOSE);
   if ("unavailable" in keeper) return keeper;
   let returned = false;
   const giveBack = async (kill: boolean): Promise<void> => {
@@ -686,8 +716,16 @@ export async function startJobKeeper(
     return readJobList(answer, process.pid);
   };
   return {
+    pid: keeper.pid,
+    async alive() {
+      return (await keeper.ask("ping")) === "ok";
+    },
     async assign(pid) {
       const answer = await keeper.ask(`assign ${pid}`);
+      return answer === "ok" ? null : (answer ?? "見張り役が終わりました");
+    },
+    async assignChild(pid) {
+      const answer = await keeper.ask(`assign-child ${pid}`);
       return answer === "ok" ? null : (answer ?? "見張り役が終わりました");
     },
     async kill() {
@@ -729,9 +767,36 @@ export function etimeSeconds(text: string): number | null {
   return ((days ?? 0) * 24 + (hours ?? 0)) * 3600 + (minutes ?? 0) * 60 + (seconds ?? 0);
 }
 
-/** pids のうち、startedAt（ミリ秒）より前から動いているものを除く（POSIX だけ） */
-function startedSince(pids: readonly number[], startedAt: number): number[] {
-  if (pids.length === 0 || process.platform === "win32") return [...pids];
+/** Windows のプロセスの開始時刻（ミリ秒）。読めないものは入らない */
+function windowsStartTimes(pids: readonly number[]): Map<number, number> {
+  const filter = pids.map((pid) => `ProcessId=${pid}`).join(" or ");
+  const result = spawnSync(
+    "powershell.exe",
+    [
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-Command",
+      `Get-CimInstance Win32_Process -Filter '${filter}' | ForEach-Object { "$([int]$_.ProcessId) $(([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds())" }`,
+    ],
+    { cwd: tmpdir(), encoding: "utf8", timeout: PROBE_TIMEOUT_MS, windowsHide: true },
+  );
+  return new Map(
+    [...(result.stdout ?? "").matchAll(/^(\d+) (\d+)\s*$/gm)].map((m) => [
+      Number(m[1]),
+      Number(m[2]),
+    ]),
+  );
+}
+
+/** pids のうち、startedAt（ミリ秒）より前から動いているものと、開始時刻を読めないものを除く */
+export function startedSince(pids: readonly number[], startedAt: number): number[] {
+  if (pids.length === 0) return [];
+  if (process.platform === "win32") {
+    const times = windowsStartTimes(pids);
+    return pids.filter((pid) => (times.get(pid) ?? 0) >= startedAt);
+  }
   const ps = spawnSync("ps", ["-o", "pid=", "-o", "etime=", "-p", pids.join(",")], {
     cwd: tmpdir(),
     encoding: "utf8",
@@ -747,11 +812,44 @@ function startedSince(pids: readonly number[], startedAt: number): number[] {
   });
 }
 
+/** コマンドをシェルで起動する。標準入力は空 */
+export function spawnShell(command: string, options: ShellOptions, gate = false): ChildProcess {
+  return spawn(command, {
+    ...options,
+    shell: true,
+    stdio: [gate ? "pipe" : "ignore", "pipe", "pipe"],
+    // プロセスグループごと止めるため。Windows はジョブか taskkill /T で子孫を止める
+    detached: process.platform !== "win32",
+    windowsHide: true,
+  });
+}
+
+/** cmd.exe の 1 行の上限（8191 文字）に、門の分の余りを見たもの */
+export const GATED_COMMAND_MAX = 7_500;
+
+/**
+ * 標準入力に 1 行届くまで待ってから、環境変数のコマンドを動かすシェルの行（Windows）。
+ *
+ * Node.js は起動した子を、Node.js が終わると中のものを止めるジョブに入れる（その子の子孫は入らない）。子をそのまま見張りの
+ * ジョブに入れると、2 つのジョブが入れ子になり、子孫も Node.js と一緒に止まる。そこで、子のシェルにもう 1 つシェルを起動
+ * させ、見張りのジョブにはそちらだけを、コマンドを動かす前に入れる。
+ * コマンドは、読み解いた後に置き換わる `!名前!` で渡すので、記号は 1 度しか読まれない
+ */
+function gatedShellLine(shell: string): string {
+  return `"${shell}" /d /v:on /s /c "set /p OKLOOM_SHELL_GATE=&<nul "${shell}" /d /v:off /s /c "!${GATED_COMMAND_ENV}!""`;
+}
+
+type ShellOptions = { readonly cwd: string; readonly env: NodeJS.ProcessEnv };
+
 /** コマンド 1 つを子孫ごと止めるための用意（bounded-child.ts に渡す） */
 export type CommandGuard = {
-  /** 起動した直後に、起動したプロセスの PID を渡す */
+  /** コマンドをシェルで起動する。started は呼ばなくてよい */
+  readonly spawnShell: (command: string, options: ShellOptions) => ChildProcess;
+  /** シェルを通さずに起動した直後に、起動したプロセスの PID を渡す */
   readonly started: (pid: number | undefined) => void;
-  readonly bounds: Pick<Bounds, "killAll" | "stopRest">;
+  readonly bounds: Pick<Bounds, "killAll" | "stopRest" | "confirmEnd">;
+  /** 見張り役のプロセス（Windows でジョブを使うときだけ） */
+  readonly keeperPid: number | undefined;
   /** 結果が出た後に呼ぶ。出力の口を持たずに残ったものは止めない */
   readonly release: () => void;
 };
@@ -764,18 +862,40 @@ export type CommandGuard = {
  */
 export async function guardCommand(cwd: string): Promise<CommandGuard> {
   const root = guardedWorktreeOf(cwd)?.root ?? null;
-  const keeper = process.platform === "win32" ? await startJobKeeper({ breakaway: true }) : null;
+  const keeper = process.platform === "win32" ? await startJobKeeper({ command: true }) : null;
   const job = keeper === null || "unavailable" in keeper ? null : keeper;
   let assigned: Promise<string | null> = Promise.resolve("起動していません");
   const startedAt = Date.now();
+  const shell = process.env.comspec ?? "";
   return {
+    spawnShell: (command, options) => {
+      if (
+        job === null ||
+        !/^[^"%!&<>|^]+\\cmd\.exe$/i.test(shell) ||
+        command.length > GATED_COMMAND_MAX
+      ) {
+        const child = spawnShell(command, options);
+        if (job !== null && child.pid !== undefined) assigned = job.assign(child.pid);
+        return child;
+      }
+      const env = { ...options.env, [GATED_COMMAND_ENV]: command };
+      const child = spawnShell(gatedShellLine(shell), { ...options, env }, true);
+      child.stdin?.on("error", () => {});
+      if (child.pid !== undefined) assigned = job.assignChild(child.pid);
+      // 入れられなくても、コマンドは動かす（止めるときは taskkill /T を使う）
+      void assigned.then(() => child.stdin?.end("\r\n"));
+      return child;
+    },
     started: (pid) => {
       if (job !== null && pid !== undefined) assigned = job.assign(pid);
     },
     bounds: {
       ...(job === null
         ? {}
-        : { killAll: async () => (await assigned) === null && (await job.kill()) }),
+        : {
+            killAll: async () => (await assigned) === null && (await job.kill()),
+            confirmEnd: () => job.alive(),
+          }),
       ...(root === null
         ? {}
         : {
@@ -791,6 +911,7 @@ export async function guardCommand(cwd: string): Promise<CommandGuard> {
             },
           }),
     },
+    keeperPid: job?.pid,
     release: () => job?.release(),
   };
 }

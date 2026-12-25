@@ -183,7 +183,10 @@ function spawnTool(
       timeoutMs,
       ...(job === null
         ? {}
-        : { killAll: async () => (await assigned) === null && (await job.kill()) }),
+        : {
+            killAll: async () => (await assigned) === null && (await job.kill()),
+            confirmEnd: () => job.alive(),
+          }),
       // 道具が終わった後に残ったものは、呼ぶ側が探して止め、記録に残す
       leaveHolders: (options.cleanupDirs ?? []).length > 0,
       onStdout: (chunk) => {
@@ -213,7 +216,7 @@ function spawnTool(
           kind: "timeout",
           reason: `時間の上限（${timeoutMs} ミリ秒）を超えました`,
         });
-      } else if (end.overflowed || end.held) {
+      } else if (end.overflowed || end.held || end.lost) {
         // 途中で切れているかもしれない出力を、結果として読まない
         resolvePromise({ kind: "failed", reason: `${argv.join(" ")}: ${note}` });
       } else if (launched !== null && exitCode === COMMAND_NOT_FOUND) {

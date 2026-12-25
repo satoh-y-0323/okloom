@@ -304,6 +304,14 @@ test("道具の抑制のコメントを足した変更は unverified。前から
     assert.deepEqual(result.complexity.suppressed, ["src/a.js:2"], name);
   }
 
+  // ふつうのコメントは、道具と同じく抑制とみなさない
+  const plain = await measure(
+    "suppress-plain",
+    { "src/a.js": SIMPLE },
+    { "src/a.js": withComment(SIMPLE, "generated code goes to dist/") },
+  );
+  assert.deepEqual(plain.complexity.suppressed, []);
+
   const kept = withComment(SIMPLE, "#lizard forgives");
   const old = await measure(
     "suppress-old",

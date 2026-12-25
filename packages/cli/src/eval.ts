@@ -20,7 +20,6 @@
  *   組み合わせごとに点数・費用・時間・試行を並べる（docs/decisions.md「M5 #169」）
  */
 
-import { spawn } from "node:child_process";
 import {
   copyFileSync,
   createWriteStream,
@@ -1179,15 +1178,7 @@ async function spawnCheckCommand(
   // 取らないので、読み取り専用のトークンも渡さない（#418）
   const childEnv = projectCommandEnv(withoutCloudCredentials(env, { readTokens: false }), command);
   let stdout = "";
-  const child = spawn(launched, {
-    cwd,
-    env: childEnv,
-    shell: true,
-    stdio: ["ignore", "pipe", "pipe"],
-    detached: process.platform !== "win32",
-    windowsHide: true,
-  });
-  guard.started(child.pid);
+  const child = guard.spawnShell(launched, { cwd, env: childEnv });
   const fallback = systemFallbackEncoding();
   const out = createOutputDecoder(fallback);
   const err = createOutputDecoder(fallback);
@@ -1215,7 +1206,7 @@ async function spawnCheckCommand(
     stdout,
     timedOut: end.timedOut,
     spawnError: end.spawnError,
-    cut: end.overflowed || end.held ? note : null,
+    cut: end.overflowed || end.held || end.lost ? note : null,
   };
 }
 

@@ -184,7 +184,7 @@
         }
       ],
       "suppressions": {
-        "texts": ["lizard forgive", "GENERATED CODE"],
+        "texts": ["#lizard forgive", "GENERATED CODE"],
         "sources": [
           {
             "url": "https://github.com/terryyin/lizard/blob/master/docs/extensions-and-warnings.rst",

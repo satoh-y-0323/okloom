@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
+import { killForTest, processLog } from "../../packages/cli/src/testing/process-log.ts";
 import { runLimited } from "./limited-command.ts";
 
 const run = (command: string, timeoutMs = 120_000) =>
@@ -61,4 +63,20 @@ test("出力が量の上限を超えたら止めて、失敗にする", async ()
   assert.equal(result.overflowed, true);
   assert.notEqual(result.exitCode, 0);
   assert.match(result.stderr.toString(), /出力が上限（65536 バイト）を超えた/);
+});
+
+test("出力の口を持たずに残ったもの（ビルドの道具の常駐のプロセス）は、check が終わっても止めない", async () => {
+  const marker = `okloom-daemon-${randomUUID()}`;
+  const code = `const c=require('node:child_process').spawn(process.execPath,['-e','setInterval(() => {}, 1000)','${marker}'],{detached:true,windowsHide:true,stdio:'ignore'});c.unref();console.log(c.pid)`;
+  const result = await run(`node -e "${code}"`);
+  const pid = Number(result.stdout.toString().trim());
+  assert.ok(Number.isInteger(pid) && pid > 0, result.stderr.toString());
+  try {
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.held, false);
+    // いなければ投げる
+    process.kill(pid, 0);
+  } finally {
+    killForTest(pid, "check が残したプロセス", processLog(import.meta.url), { marker });
+  }
 });

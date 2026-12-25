@@ -29,7 +29,7 @@ export const DRAIN_MS = 10_000;
  */
 export const OUTPUT_LIMIT_BYTES = 100 * 1024 * 1024;
 const PROBE_TIMEOUT_MS = 10_000;
-/** 呼ぶ側が渡した止める処理（killAll・stopRest）を待つ上限 */
+/** 呼ぶ側が渡した処理（killAll・stopRest・confirmEnd）を待つ上限 */
 const STOP_TIMEOUT_MS = 60_000;
 
 export type Bounds = {
@@ -45,9 +45,14 @@ export type Bounds = {
   readonly leaveHolders?: boolean;
   /** 子孫ごと止める方法（Windows のジョブ）。止められたら true。渡さなければ taskkill /T */
   readonly killAll?: () => Promise<boolean>;
+  /**
+   * コマンドが自分で終わったと言えるかを、結果を返す前に確かめる。見張りが先に落ちると、止められたコマンドの終了コードが
+   * 0 に見えることがある。true でなければ、終了コードを見せない
+   */
+  readonly confirmEnd?: () => Promise<boolean>;
   /** プロセスグループと親子をたどっても口が閉じないときに、残ったものを探して止める */
   readonly stopRest?: () => Promise<void>;
-  /** killAll と stopRest のそれぞれを待つ上限。省略時は STOP_TIMEOUT_MS */
+  /** killAll・stopRest・confirmEnd のそれぞれを待つ上限。省略時は STOP_TIMEOUT_MS */
   readonly stopTimeoutMs?: number;
   /** 呼ぶ側から止める（起動したままにするサーバーを止めるとき） */
   readonly signal?: AbortSignal;
@@ -58,7 +63,10 @@ export type Bounds = {
 };
 
 export type BoundedEnd = {
-  /** 終了コード。時間か量の上限で止めたものは、止め方で変わる値（Windows では 1）を見せず、必ず null にする */
+  /**
+   * 終了コード。時間か量の上限で止めたものと、自分で終わったか分からないもの（lost）は、止め方で変わる値を見せず、必ず
+   * null にする
+   */
   readonly exitCode: number | null;
   readonly signal: string | null;
   readonly timedOut: boolean;
@@ -68,13 +76,15 @@ export type BoundedEnd = {
   readonly held: boolean;
   /** 止めきれなかったプロセスが残っている。口を閉じて、待たずに返した */
   readonly unstopped: boolean;
+  /** 見張りが途中で落ち、コマンドが最後まで動いたか分からない */
+  readonly lost: boolean;
   /** 起動できなかったときのエラー */
   readonly spawnError: string | null;
 };
 
 /** 上限で止めたことと直し方の説明。ログに書き、失敗の理由として見せる。書くことがなければ null */
 export function boundNote(
-  end: Pick<BoundedEnd, "overflowed" | "held" | "unstopped">,
+  end: Pick<BoundedEnd, "overflowed" | "held" | "unstopped" | "lost">,
   bounds: Pick<Bounds, "maxOutputBytes" | "drainMs"> = {},
 ): string | null {
   const notes: string[] = [];
@@ -91,6 +101,11 @@ export function boundNote(
       `コマンドは終わりましたが、出力の口を持ったままのプロセスが残っていたので、${seconds} 秒待って打ち切りました。コマンドの後も動かし続けるものは、その出力をファイルに向けて起動してください`,
     );
   }
+  if (end.lost) {
+    notes.push(
+      "コマンドの見張りが途中で終わり、最後まで動いたか分からないので、失敗として扱います。もう一度動かしてください",
+    );
+  }
   if (end.unstopped) {
     notes.push("止めきれなかったプロセスが残っています");
   }
@@ -104,7 +119,7 @@ type Row = {
   readonly stat: string;
 };
 
-/** プロセスの一覧（POSIX だけ）。読めなければ空 */
+/** プロセスの一覧（POSIX だけ）。ps がないなどで読めなければ空 */
 function processRows(): Row[] {
   const ps = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat="], {
     cwd: tmpdir(),
@@ -125,8 +140,7 @@ function processRows(): Row[] {
  * たどれない）。別のグループやセッションに移った子孫（Playwright が detached で起動する webServer など）も、親が
  * 残っていれば親子で見つかる
  */
-function descendantsOf(root: number): number[] {
-  const rows = processRows();
+function descendantsOf(root: number, rows: readonly Row[]): number[] {
   const found = new Set<number>();
   const queue = [root];
   for (const row of rows) {
@@ -209,6 +223,8 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
     let closed = false;
     let stopping = false;
     let settled = false;
+    let finishing = false;
+    let lost = false;
     let bytes = 0;
     let onClosed: () => void = () => {};
     const closing = new Promise<void>((done) => {
@@ -229,14 +245,31 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
       }
       const cut = timedOut || overflowed;
       resolve({
-        exitCode: child.pid === undefined || cut ? null : child.exitCode,
+        exitCode: child.pid === undefined || cut || lost ? null : child.exitCode,
         signal: child.signalCode ?? (cut ? "SIGKILL" : null),
         timedOut,
         overflowed,
         held,
         unstopped: stopping && (survived || !closed),
+        lost,
         spawnError,
       });
+    };
+
+    /** 自分で終わったと言えるかを確かめてから、結果を返す */
+    const finish = async (): Promise<void> => {
+      if (finishing || settled) return;
+      finishing = true;
+      clearTimeout(timer);
+      clearTimeout(drain);
+      if (!timedOut && !overflowed && bounds.confirmEnd !== undefined) {
+        try {
+          lost = (await withinLimit(bounds.confirmEnd(), bounds.stopTimeoutMs)) !== true;
+        } catch {
+          lost = true;
+        }
+      }
+      settle();
     };
 
     /** 口が閉じるのを、上限まで待つ */
@@ -266,13 +299,16 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
 
     const stopPosix = async (): Promise<void> => {
       if (child.pid === undefined) return;
-      const pids = descendantsOf(child.pid);
+      const rows = processRows();
+      const pids = descendantsOf(child.pid, rows);
       if (!exited) pids.push(child.pid);
-      if (pids.length === 0) return;
+      // 一覧を読めなければ、残ったものを数えられないので、口が閉じたかだけで決めて、グループに送る
+      const blind = rows.length === 0;
+      if (pids.length === 0 && !blind) return;
       // プロセスグループにも送る（一覧を読んだ後に増えたもの）。グループに誰かいる間、その番号は使い回されない
       signalAll([-child.pid, ...pids], "SIGTERM");
       const left = await waitGone(pids);
-      if (left.length === 0) return;
+      if (left.length === 0 && (closed || !blind)) return;
       signalAll([-child.pid, ...left], "SIGKILL");
       survived = (await waitGone(left)).length > 0;
     };
@@ -289,7 +325,7 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
     };
 
     const stop = async (): Promise<void> => {
-      if (stopping || settled) return;
+      if (stopping || finishing || settled) return;
       stopping = true;
       clearTimeout(timer);
       clearTimeout(drain);
@@ -302,9 +338,8 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
         }
       } catch {
         // 止められなくても、口を閉じて結果を返す（unstopped で伝える）
-      } finally {
-        settle();
       }
+      await finish();
     };
 
     const timer =
@@ -358,14 +393,14 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
       clearTimeout(timer);
       drain = setTimeout(() => {
         held = true;
-        if (bounds.leaveHolders === true) settle();
+        if (bounds.leaveHolders === true) void finish();
         else void stop();
       }, bounds.drainMs ?? DRAIN_MS);
     });
     child.on("close", () => {
       closed = true;
       onClosed();
-      if (!stopping) settle();
+      if (!stopping) void finish();
     });
   });
 }

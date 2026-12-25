@@ -8,6 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -83,7 +84,7 @@ function bumpedLock(name: string, version: string): string {
   assert.ok(entry, name);
   entry.version = version;
   entry.resolved = `https://registry.npmjs.org/${name}/-/${name}-${version}.tgz`;
-  entry.integrity = "sha512-okloomtestonly";
+  entry.integrity = `sha512-${createHash("sha512").update(`${name}@${version}`).digest("base64")}`;
   if (name === "fastify") {
     const root = copy.packages[""] as { dependencies?: Record<string, string> };
     if (root.dependencies !== undefined) root.dependencies.fastify = version;

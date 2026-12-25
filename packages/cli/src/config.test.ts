@@ -818,6 +818,8 @@ test("projectCommandEnv：ランナーの内部の変数を除き、差分テス
     OKLOOM_EVALUATOR_RUN_ID: "run-1",
     OKLOOM_SECURITY_ID: "GHSA-1",
     OKLOOM_BASELINE_REPORT: "inherited.json",
+    // Windows でコマンドを渡す変数（#441）
+    OKLOOM_SHELL_COMMAND: "npm test",
     CLAUDE_PROJECT_DIR: "/outer",
     // プログラムの探し方を変える変数と、Okloom が足した印（#438）
     NoDefaultCurrentDirectoryInExePath: "1",

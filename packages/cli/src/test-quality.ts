@@ -760,16 +760,15 @@ async function measure(
         addedLines,
         settings,
       );
-      // 道具を差し替えても出力の形は同じなので、パックのどの道具の抑制のコメントも見る
+      // 道具を差し替えても出力の形は同じなので、パックのどの道具の抑制のコメントも見る。道具と同じく大文字と小文字を区別する
       const texts = packs
         .flatMap((pack) => pack.tools)
         .filter((tool) => tool.kind === "complexity")
-        .flatMap((tool) => tool.suppressions?.texts ?? [])
-        .map((text) => text.toLowerCase());
+        .flatMap((tool) => tool.suppressions?.texts ?? []);
       const suppressed = files.flatMap((path) => {
         const lines = (show(headCommit, path) ?? "").split("\n");
         return [...(addedLines.get(path) ?? [])]
-          .filter((n) => texts.some((text) => lines[n - 1]?.toLowerCase().includes(text) === true))
+          .filter((n) => texts.some((text) => lines[n - 1]?.includes(text) === true))
           .map((n) => `${path}:${n}`);
       });
       const sum = (list: readonly LizardFunction[]): number =>
