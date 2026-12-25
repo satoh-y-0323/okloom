@@ -428,7 +428,7 @@ test("okloom run：パックの保護されたパスと秘密らしいファイ�
   );
 
   // プロジェクトの設定は preToolUseHook を off にし、db.secret を許しているが、パックの層が止める
-  const lines = readFileSync(join(record.dir, "pre-tool-use-hook.jsonl"), "utf8")
+  const lines = readFileSync(join(record.dir, "hooks", "pre-tool-use-hook.jsonl"), "utf8")
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line) as { role: string; decision: string; toolName: string });

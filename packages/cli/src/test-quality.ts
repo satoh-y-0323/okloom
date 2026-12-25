@@ -53,6 +53,7 @@ import {
   summarizeParameterize,
 } from "./parameterize.ts";
 import { runQualityTool } from "./quality-tool-run.ts";
+import { makeDirInside, writeJsonRecord } from "./safe-write.ts";
 import type { SandboxSession } from "./sandbox.ts";
 import {
   loadPacks,
@@ -472,7 +473,7 @@ async function measure(
   const settings = config.testQuality;
   const env = options.env ?? process.env;
   const deadline = started + settings.timeoutMs;
-  mkdirSync(join(outDir, "logs"), { recursive: true });
+  makeDirInside(outDir, "logs");
   const project = options.projectDir === "." ? "" : options.projectDir.replace(/\/+$/, "");
   const inProject = (path: string): string =>
     project === "" ? path : path.slice(project.length + 1);
@@ -550,7 +551,7 @@ async function measure(
       parameterize,
       links,
     };
-    writeFileSync(join(outDir, TEST_QUALITY_RESULT_FILE), `${JSON.stringify(result, null, 2)}\n`);
+    writeJsonRecord(outDir, TEST_QUALITY_RESULT_FILE, result);
     return result;
   };
   const emptyComplexity = (

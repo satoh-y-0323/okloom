@@ -86,7 +86,7 @@ test("読み取り専用の別名：元の名前で setup・作業役・hook・�
   assert.equal(JSON.parse(tried ?? "").status, 0, result.detail);
   // Stop hook の check も同じ値を受け取り、出力は伏せて残す
   assert.match(
-    readFileSync(join(dir, "stop-hook.jsonl"), "utf8"),
+    readFileSync(join(dir, "hooks", "stop-hook.jsonl"), "utf8"),
     /show \[REDACTED:NPM_TOKEN\]/,
     result.detail,
   );

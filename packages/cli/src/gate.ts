@@ -45,20 +45,9 @@
  */
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import {
-  copyFileSync,
-  createWriteStream,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import type { BaselineFormatting } from "./baseline-format.ts";
 import { killTree } from "./claude.ts";
 import { withheldTokensNote, withoutCloudCredentials } from "./cloud-env.ts";
@@ -100,8 +89,9 @@ import {
 } from "./mobile-platforms.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { productionCommandsIn } from "./production-commands.ts";
-import { staysInside } from "./real-path.ts";
+import { isLink, staysInside } from "./real-path.ts";
 import { createOutputRedactor, StreamRedactor } from "./redact.ts";
+import { copyInside, makeDirInside, openLog, writeJsonRecord } from "./safe-write.ts";
 import type { CommandWrapper, SandboxFailureNote, SandboxSession } from "./sandbox.ts";
 import { type SandboxClue, sharedClues } from "./sandbox-signs.ts";
 import {
@@ -674,7 +664,7 @@ function spawnCommand(
     const sealed = options.sealedEnv === true ? env : withoutCloudCredentials(env);
     // 秘密をログと出力の末尾から伏せる（#418・#440）。末尾を切り出すのは、伏せた後
     const redact = options.redact ?? createOutputRedactor({ ...env, ...sealed });
-    const log = createWriteStream(logPath);
+    const log = openLog(logPath);
     let output = "";
     let timedOut = false;
     let spawnError: string | null = null;
@@ -751,9 +741,10 @@ function evidenceKind(
 
 /** 証拠の置き場所の下のファイルを集める（シンボリックリンクはたどらない）。プロジェクトからの相対パス */
 function listFiles(projectAbs: string, path: string): string[] {
-  const abs = join(projectAbs, path);
-  if (!existsSync(abs)) return [];
-  const stat = lstatSync(abs);
+  // 末尾の / を外し、リンクの先ではなくリンクそのものを見る
+  const abs = resolve(projectAbs, path);
+  const stat = lstatSync(abs, { throwIfNoEntry: false });
+  if (stat === undefined || isLink(abs) || !staysInside(projectAbs, abs)) return [];
   if (stat.isFile()) return [toSlash(path)];
   if (!stat.isDirectory()) return [];
   return readdirSync(abs, { withFileTypes: true })
@@ -771,7 +762,7 @@ export function prepareOutDir(outDir: string, worktreeDir: string): void {
       `出力先（${outDir}）が空ではありません。試行ごとに新しいディレクトリを渡してください`,
     );
   }
-  mkdirSync(outDir, { recursive: true });
+  makeDirInside(dirname(outDir), basename(outDir));
 }
 
 /**
@@ -862,7 +853,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     };
     const result: GateResult =
       failure === null ? { ...base, ok: true, failure: null } : { ...base, ok: false, failure };
-    writeFileSync(join(outDir, GATE_RESULT_FILE), `${JSON.stringify(result, null, 2)}\n`);
+    writeJsonRecord(outDir, GATE_RESULT_FILE, result);
     return result;
   };
   const fail = (
@@ -1061,7 +1052,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     ["check", config.check.commands],
     ["e2e", e2eCommands],
   ];
-  for (const dir of ["logs", REPORTS_DIR]) mkdirSync(join(outDir, dir), { recursive: true });
+  for (const dir of ["logs", REPORTS_DIR]) makeDirInside(outDir, dir);
   /** 最後に落ちたコマンドの、サンドボックスの案内 */
   let lastNote: SandboxFailureNote | null = null;
   /**
@@ -1534,9 +1525,7 @@ function collectEvidence(
   const files = [...new Set(paths.flatMap((path) => listFiles(projectAbs, path)))];
   return files.map((path) => {
     const stored = `evidence/${path}`;
-    const target = join(outDir, stored);
-    mkdirSync(dirname(target), { recursive: true });
-    copyFileSync(join(projectAbs, path), target);
+    const target = copyInside(outDir, stored, join(projectAbs, path));
     const content = readFileSync(target);
     return {
       path,

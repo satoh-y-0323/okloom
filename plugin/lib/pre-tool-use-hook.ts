@@ -1008,6 +1008,7 @@ export function runPreToolUseHook(
           guard.pocId,
           guard.scaffold,
           guard.firstE2e,
+          guard.hookRecords,
         ),
         RECORD_FILE,
         line,

@@ -1,0 +1,214 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { isLink } from "./real-path.ts";
+import {
+  copyInside,
+  freshDirInside,
+  makeDirInside,
+  openLog,
+  realRoot,
+  UnsafePathError,
+  writeInside,
+  writeRecord,
+} from "./safe-write.ts";
+
+const base = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-safe-write-")));
+after(() => rmSync(base, { recursive: true, force: true, maxRetries: 3 }));
+
+let count = 0;
+/** 書く場所と、その外（keep.txt がある） */
+function place(): { readonly root: string; readonly outside: string; readonly keep: string } {
+  const dir = join(base, String(++count));
+  const root = join(dir, "root");
+  const outside = join(dir, "outside");
+  mkdirSync(root, { recursive: true });
+  mkdirSync(outside);
+  const keep = join(outside, "keep.txt");
+  writeFileSync(keep, "keep");
+  return { root, outside, keep };
+}
+
+test("途中のディレクトリを作って書き、置き換えても一時ファイルを残さない", () => {
+  const { root } = place();
+  assert.equal(writeInside(root, "a/b/c.txt", "1"), join(root, "a", "b", "c.txt"));
+  writeInside(root, join(root, "a", "b", "c.txt"), "2");
+  assert.equal(readFileSync(join(root, "a", "b", "c.txt"), "utf8"), "2");
+  assert.deepEqual(readdirSync(join(root, "a", "b")), ["c.txt"]);
+  // 決めた場所がまだなければ作る
+  writeInside(join(root, "new", "deep"), "x.txt", "3");
+  assert.equal(readFileSync(join(root, "new", "deep", "x.txt"), "utf8"), "3");
+});
+
+test("途中か決めた場所そのものがリンクなら、中を指していても書かない", () => {
+  const { root, outside } = place();
+  symlinkSync(outside, join(root, "out"), "junction");
+  mkdirSync(join(root, "real"));
+  symlinkSync(join(root, "real"), join(root, "in"), "junction");
+  for (const path of ["out/x.txt", "out/new/x.txt", "in/x.txt"]) {
+    assert.throws(() => writeInside(root, path, "x"), UnsafePathError, path);
+    assert.throws(() => makeDirInside(root, path), /リンク/, path);
+    assert.throws(() => freshDirInside(root, path), /リンク/, path);
+  }
+  assert.throws(() => writeInside(join(root, "out"), "x.txt", "x"), /リンク/);
+  assert.deepEqual(readdirSync(outside), ["keep.txt"]);
+  assert.deepEqual(readdirSync(join(root, "real")), []);
+  // 決めた場所より上のリンクと、利用者が指した場所のリンクには従う
+  writeInside(join(root, "in", "sub"), "x.txt", "x");
+  assert.equal(readFileSync(join(root, "real", "sub", "x.txt"), "utf8"), "x");
+  assert.equal(realRoot(join(root, "in")), join(root, "real"));
+});
+
+test("途中がファイルなら書かず、決めた場所の外と、場所そのものも断る", () => {
+  const { root } = place();
+  writeFileSync(join(root, "file"), "f");
+  assert.throws(() => writeInside(root, "file/x.txt", "x"), UnsafePathError);
+  for (const path of ["../x.txt", "a/../../x.txt", ".", "", join(base, "x.txt")]) {
+    assert.throws(() => writeInside(root, path, "x"), UnsafePathError, path);
+  }
+  assert.equal(readFileSync(join(root, "file"), "utf8"), "f");
+  // 名前が .. で始まるだけのファイルは、中にある
+  writeInside(root, "..x", "x");
+  assert.ok(existsSync(join(root, "..x")));
+});
+
+test("書く先がリンクか、外からも見えるファイルなら、外の中身を変えずに置き換える", () => {
+  const { root, outside, keep } = place();
+  linkSync(keep, join(root, "hard"));
+  symlinkSync(outside, join(root, "dir"), "junction");
+  const names = ["hard", "dir"];
+  try {
+    symlinkSync(keep, join(root, "soft"), "file");
+    symlinkSync(join(outside, "none.txt"), join(root, "dangling"), "file");
+    names.push("soft", "dangling");
+  } catch (error) {
+    // Windows でファイルのシンボリックリンクを作る権限がない
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+  }
+  for (const name of names) {
+    writeInside(root, name, "new");
+    assert.equal(isLink(join(root, name)), false, name);
+    assert.equal(readFileSync(join(root, name), "utf8"), "new", name);
+  }
+  assert.deepEqual(readdirSync(outside), ["keep.txt"]);
+  assert.equal(readFileSync(keep, "utf8"), "keep");
+});
+
+test("書く先がディレクトリなら、何も変えずに失敗し、一時ファイルを残さない", () => {
+  const { root } = place();
+  mkdirSync(join(root, "dir"));
+  assert.throws(() => writeInside(root, "dir", "x"));
+  assert.deepEqual(readdirSync(root), ["dir"]);
+});
+
+test("前からあるファイルの権限を引き継ぐ", { skip: process.platform === "win32" }, () => {
+  const { root } = place();
+  writeFileSync(join(root, "run.sh"), "1");
+  chmodSync(join(root, "run.sh"), 0o755);
+  writeInside(root, "run.sh", "2");
+  assert.equal(statSync(join(root, "run.sh")).mode & 0o777, 0o755);
+});
+
+test("写すのは、ふつうのファイルだけ", () => {
+  const { root, outside, keep } = place();
+  copyInside(root, "a/copy.txt", keep);
+  assert.equal(readFileSync(join(root, "a", "copy.txt"), "utf8"), "keep");
+  const link = join(root, "link");
+  symlinkSync(outside, link, "junction");
+  assert.throws(() => copyInside(root, "b", link), UnsafePathError);
+  assert.throws(() => copyInside(root, "b", join(outside, "none")), UnsafePathError);
+  assert.equal(existsSync(join(root, "b")), false);
+});
+
+test("空のディレクトリとログを用意するとき、前にあったリンクは、リンクだけを外す", async () => {
+  const { root, outside, keep } = place();
+  symlinkSync(outside, join(root, "evidence"), "junction");
+  freshDirInside(root, "evidence");
+  assert.deepEqual(readdirSync(join(root, "evidence")), []);
+  writeInside(root, "evidence/old.txt", "old");
+  freshDirInside(root, "evidence");
+  assert.deepEqual(readdirSync(join(root, "evidence")), []);
+
+  mkdirSync(join(root, "logs"));
+  linkSync(keep, join(root, "logs", "check.log"));
+  const log = openLog(join(root, "logs", "check.log"));
+  log.end("log");
+  await once(log, "close");
+  assert.equal(readFileSync(join(root, "logs", "check.log"), "utf8"), "log");
+  assert.deepEqual(readdirSync(outside), ["keep.txt"]);
+  assert.equal(readFileSync(keep, "utf8"), "keep");
+});
+
+test("ほかのプログラムが開いたままでも、実行記録は書き終える。ほかの所では、書かずに理由を示して止まる", () => {
+  const { root } = place();
+  const file = join(root, "run.json");
+  writeFileSync(file, "old");
+  const fd = openSync(file, "r");
+  try {
+    if (process.platform === "win32") {
+      assert.throws(
+        () => writeInside(root, "run.json", "new"),
+        /開いているので、書かずに止めました/,
+      );
+      assert.equal(readFileSync(file, "utf8"), "old");
+      assert.deepEqual(readdirSync(root), ["run.json"]);
+    }
+    writeRecord(root, "run.json", "new");
+    assert.equal(readFileSync(file, "utf8"), "new");
+    if (process.platform === "win32") {
+      // 別の名前でも見えるファイルには、記録でも直接は書かない
+      linkSync(file, join(root, "other"));
+      assert.throws(() => writeRecord(root, "run.json", "newer"), UnsafePathError);
+      assert.equal(readFileSync(join(root, "other"), "utf8"), "new");
+      rmSync(join(root, "other"));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  assert.equal(readFileSync(file, "utf8"), "new");
+  assert.deepEqual(readdirSync(root), ["run.json"]);
+});
+
+test("書いている途中で止められても、前の中身か新しい中身のどちらかが読める", async () => {
+  const { root } = place();
+  const file = join(root, "run.json");
+  const text = (n: number): string => JSON.stringify({ n, fill: String(n % 10).repeat(200_000) });
+  writeFileSync(file, text(0));
+  const script = `
+    const { writeInside } = await import(${JSON.stringify(new URL("./safe-write.ts", import.meta.url).href)});
+    for (let n = 1; ; n += 1) {
+      writeInside(${JSON.stringify(root)}, "run.json",
+        JSON.stringify({ n, fill: String(n % 10).repeat(200_000) }));
+      if (n === 3) process.stdout.write("writing");
+    }`;
+  for (let round = 0; round < 5; round += 1) {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const closed = once(child, "close");
+    await once(child.stdout, "data");
+    child.kill("SIGKILL");
+    await closed;
+    const read = JSON.parse(readFileSync(file, "utf8")) as { n: number; fill: string };
+    assert.equal(read.fill, String(read.n % 10).repeat(200_000));
+  }
+});

@@ -57,7 +57,7 @@ function runHook(input: { tool_name: string }, env: Record<string, string>) {
   const result = spawnSync(expand(hook.command), (hook.args ?? []).map(expand), {
     input: JSON.stringify(input),
     encoding: "utf8",
-    env: { ...cleanEnv(), CLAUDE_PLUGIN_ROOT: pluginRoot, ...env },
+    env: { ...cleanEnv(), CLAUDE_PLUGIN_ROOT: pluginRoot, OKLOOM_HOOK_RECORDS: "hooks", ...env },
     timeout: 60_000,
   });
   assert.equal(result.status, 0, `hook が失敗した: ${result.stderr}`);
@@ -168,7 +168,7 @@ test("作業役として起動されたら、保護されたパスへの書き�
   });
   deniedReason("Bash", { command: "cd e2e && sed -i 's/x/y/' a.spec.ts" });
   deniedReason("PowerShell", { command: "Remove-Item -Recurse .\\e2e" });
-  deniedReason("Bash", { command: "echo x > .git/okloom/runs/e2e-run/stop-hook.json" });
+  deniedReason("Bash", { command: "echo x > .git/okloom/runs/e2e-run/hooks/stop-hook.json" });
   // 作業役に許さないコマンド（M2 #58）：GitHub の操作・push・ネットワークから取ってきたものの実行
   assert.match(
     deniedReason("Bash", { command: "gh issue close 1" }),
@@ -195,7 +195,10 @@ test("作業役として起動されたら、保護されたパスへの書き�
   });
 
   const log = join(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "okloom");
-  const lines = readFileSync(join(log, "runs", "e2e-run", "pre-tool-use-hook.jsonl"), "utf8")
+  const lines = readFileSync(
+    join(log, "runs", "e2e-run", "hooks", "pre-tool-use-hook.jsonl"),
+    "utf8",
+  )
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line));
@@ -243,7 +246,10 @@ test("秘密らしいファイルの読み取りを、作業役でも評価役�
   assert.deepEqual(runHook(input(repo, "Bash", { command: "gh issue list" }), evaluator), {});
 
   const log = join(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"), "okloom");
-  const lines = readFileSync(join(log, "runs", "e2e-secret", "pre-tool-use-hook.jsonl"), "utf8")
+  const lines = readFileSync(
+    join(log, "runs", "e2e-secret", "hooks", "pre-tool-use-hook.jsonl"),
+    "utf8",
+  )
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line));

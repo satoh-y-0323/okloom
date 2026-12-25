@@ -18,10 +18,9 @@
  */
 
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { withoutCloudCredentials } from "./cloud-env.ts";
-import { type Effort, readTokenRedactor } from "./config.ts";
+import { type Effort, HOOK_RECORDS_DIR, HOOK_RECORDS_ENV, readTokenRedactor } from "./config.ts";
 import {
   type JobKeeper,
   KILL_GRACE_MS,
@@ -29,8 +28,10 @@ import {
   startJobKeeper,
   sweepLeftoverProcesses,
 } from "./leftover-processes.ts";
+import { outdatedPluginReason } from "./plugin-interface.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { createOutputRedactor, withoutPartialLine } from "./redact.ts";
+import { writeJsonRecord, writeRecord } from "./safe-write.ts";
 import { type CommandWrapper, quoteArgv, type WrappedCommand } from "./sandbox.ts";
 import { formatTrace, type Trace, TraceCollector } from "./trace.ts";
 
@@ -121,6 +122,8 @@ export type ClaudeFailureKind =
   | "not_found"
   /** ログインしていない、または認証に失敗した */
   | "not_logged_in"
+  /** 入っている okloom のプラグインが古く、サンドボックスの中で hook が働かない（plugin-interface.ts。#439） */
+  | "plugin_outdated"
   /** 時間の上限を超えた */
   | "timeout"
   /** 結果の JSON を返さずに異常終了した */
@@ -439,6 +442,8 @@ type Exit = {
   readonly stdoutTail: string;
   readonly stderr: string;
   readonly timedOut: boolean;
+  /** 起動の直後に止めた理由（plugin-interface.ts）。止めていなければ null */
+  readonly refused: string | null;
   readonly spawnError: Error | undefined;
 };
 
@@ -484,7 +489,8 @@ function execute(
             OKLOOM_MUTATION_COMMAND: _mutation,
             ...rest
           } = sealed;
-          return { ...rest, ...CONNECTORS_OFF_ENV };
+          // hook は、これがあるときだけ記録を hooks/ に書く（#439）
+          return { ...rest, ...CONNECTORS_OFF_ENV, [HOOK_RECORDS_ENV]: HOOK_RECORDS_DIR };
         })(),
         stdio: ["pipe", "pipe", "pipe"],
         // プロセスグループごと止めるため。Windows は taskkill /T で子孫を止める
@@ -500,8 +506,18 @@ function execute(
     let timedOut = false;
     let spawnError: Error | undefined;
     let jobWarning: string | null = null;
+    let refused: string | null = null;
+    let killTimer: NodeJS.Timeout | undefined;
+    const stop = (): void => {
+      killTree(child, "SIGTERM");
+      killTimer ??= setTimeout(() => killTree(child, "SIGKILL"), KILL_GRACE_MS);
+    };
     const takeLine = (raw: string): void => {
       const line = redact(raw);
+      if (options.sandbox?.limitsWrites === true && refused === null) {
+        refused = outdatedPluginReason(raw);
+        if (refused !== null) stop();
+      }
       if (isResultLine(line)) resultLine = line;
       else trace?.addLine(line);
     };
@@ -531,11 +547,9 @@ function execute(
       child.stdin.end(options.prompt);
     });
 
-    let killTimer: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
       timedOut = true;
-      killTree(child, "SIGTERM");
-      killTimer = setTimeout(() => killTree(child, "SIGKILL"), KILL_GRACE_MS);
+      stop();
     }, options.timeoutMs);
 
     child.on("error", (error) => {
@@ -553,6 +567,7 @@ function execute(
           stdoutTail: redactOutput(stdoutCut ? withoutPartialLine(stdoutTail) : stdoutTail),
           stderr: redactOutput(stderr),
           timedOut,
+          refused,
           spawnError,
           jobWarning,
         }),
@@ -561,19 +576,19 @@ function execute(
   });
 }
 
-function writeRecord(file: string | undefined, record: RunRecord): void {
+function saveRecord(file: string | undefined, record: RunRecord): void {
   if (file === undefined) {
     return;
   }
   mkdirPrivate(dirname(file));
-  writeFileSync(file, `${JSON.stringify(record, null, 2)}\n`);
+  writeJsonRecord(dirname(file), file, record);
 }
 
 function writeTrace(file: string | undefined, collector: TraceCollector | undefined): Trace | null {
   if (file === undefined || collector === undefined) return null;
   const trace = collector.finish();
   mkdirPrivate(dirname(file));
-  writeFileSync(file, formatTrace(trace));
+  writeRecord(dirname(file), file, formatTrace(trace));
   return trace;
 }
 
@@ -607,7 +622,7 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
       reason,
       ...fields,
     };
-    writeRecord(options.recordFile, record);
+    saveRecord(options.recordFile, record);
     return record;
   };
 
@@ -695,6 +710,7 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   if (exit.spawnError !== undefined) {
     return fail("crashed", `claude を起動できませんでした: ${exit.spawnError.message}`);
   }
+  if (exit.refused !== null) return fail("plugin_outdated", exit.refused);
   if (exit.timedOut) {
     return fail(
       "timeout",

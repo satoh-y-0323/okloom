@@ -19,8 +19,8 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, openSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { closeSync, openSync, readSync, rmSync, statSync } from "node:fs";
+import { isAbsolute, resolve } from "node:path";
 import { withoutReadAliases } from "./cloud-env.ts";
 import {
   type InvestigationSettings,
@@ -37,6 +37,7 @@ import {
   secretValuePattern,
   withoutPartialLine,
 } from "./redact.ts";
+import { writeInside } from "./safe-write.ts";
 
 /** 実行記録の置き場所の下の、集めた内容を置くディレクトリの名前 */
 export const INVESTIGATION_DIR = "investigation";
@@ -558,7 +559,7 @@ function header(source: InvestigationSource, record: InvestigationSourceRecord, 
 export function writeInvestigationFiles(dir: string, collected: CollectedInvestigation): void {
   rmSync(dir, { recursive: true, force: true });
   mkdirPrivate(dir);
-  for (const file of collected.files) writeFileSync(join(dir, file.name), file.content);
+  for (const file of collected.files) writeInside(dir, file.name, file.content);
 }
 
 /**

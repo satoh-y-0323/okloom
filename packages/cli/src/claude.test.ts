@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { buildArgs, type ClaudeOptions, parseOutput, runClaude } from "./claude.ts";
+import type { CommandWrapper } from "./sandbox.ts";
 import type { FakeCall, FakeScript } from "./testing/fake-claude.ts";
 
 const fakeClaude = fileURLToPath(new URL("./testing/fake-claude.ts", import.meta.url));
@@ -372,4 +373,52 @@ test("traceFile を指定しなければトレースを組み立てない。起�
   assert.equal(missing.ok, false);
   assert.equal(missing.trace?.header.toolCalls, 0);
   assert.match(readFileSync(traceFile, "utf8"), /"kind":"header"/);
+});
+
+const launcher = join(root, "launcher.mjs");
+/** サンドボックスの代わりに、偽の claude を同じ引数で起動する口 */
+const passthrough = (limitsWrites: boolean): CommandWrapper => ({
+  inside: true,
+  limitsWrites,
+  wrap: async () => ({
+    // 渡される 1 行は POSIX のシェルの書き方なので、どの OS でも同じ形になるよう、引数をファイルで渡して起動する
+    command: `"${process.execPath}" "${launcher}"`,
+    env: {},
+    finish: () => {},
+  }),
+});
+
+test("書ける場所を絞るサンドボックスでは、hook の取り決めを知らない前の版のプラグインを、起動の直後に見分けて止める（#439）", async () => {
+  const plugin = fileURLToPath(new URL("../../../plugin", import.meta.url));
+  const old = join(root, "old-plugin");
+  mkdirSync(join(old, ".claude-plugin"), { recursive: true });
+  writeFileSync(
+    join(old, ".claude-plugin", "plugin.json"),
+    JSON.stringify({ name: "okloom", version: "0.4.1" }),
+  );
+  const launch = async (dir: string, limitsWrites: boolean) => {
+    const { run, calls } = setup({ runs: [{ result: "できた" }] }, { pluginDirs: [dir] });
+    writeFileSync(
+      launcher,
+      `import { spawnSync } from "node:child_process";
+process.exit(spawnSync(process.execPath, ${JSON.stringify([fakeClaude, ...buildArgs(run)])}, { stdio: "inherit" }).status);
+`,
+    );
+    const result = await runClaude({ ...run, sandbox: passthrough(limitsWrites) });
+    if (result.ok) assert.equal(calls()[0]?.env.OKLOOM_HOOK_RECORDS, "hooks");
+    return result;
+  };
+  const refused = await launch(old, true);
+  assert.equal(refused.ok, false);
+  assert.ok(!refused.ok);
+  assert.equal(refused.kind, "plugin_outdated");
+  assert.match(refused.reason, /claude plugin update okloom@okloom/);
+  // 書ける場所を絞らないなら、前の版の hook も記録を書けるので止めない
+  for (const [dir, limits] of [
+    [old, false],
+    [plugin, true],
+  ] as const) {
+    const result = await launch(dir, limits);
+    assert.ok(result.ok, JSON.stringify(result));
+  }
 });

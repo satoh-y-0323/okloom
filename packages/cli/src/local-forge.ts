@@ -19,16 +19,8 @@
  *   自動マージはしない（mergePullRequest は断る）。CI を待つ機能（ci）は持たない
  */
 
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  writeFileSync,
-} from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   ForgeError,
@@ -49,6 +41,8 @@ import {
   type RawForge,
 } from "./forge.ts";
 import { mkdirPrivate } from "./private-dir.ts";
+import { isPlainFileInside } from "./real-path.ts";
+import { writeInside, writeJsonInside } from "./safe-write.ts";
 import {
   type IssueComments,
   type IssueContent,
@@ -261,9 +255,7 @@ export class LocalForge implements RawForge {
 
   #write(state: LocalState): void {
     mkdirPrivate(join(this.#stateFile, ".."));
-    const temp = `${this.#stateFile}.${process.pid}.tmp`;
-    writeFileSync(temp, `${JSON.stringify(state, null, 2)}\n`);
-    renameSync(temp, this.#stateFile);
+    writeJsonInside(dirname(this.#stateFile), this.#stateFile, state);
   }
 
   #update<T>(change: (state: LocalState) => T): T {
@@ -351,11 +343,14 @@ export class LocalForge implements RawForge {
 
   #report(issue: number, heading: string, body: string): void {
     const file = this.reportFileOf(issue);
-    mkdirSync(this.outboxDir, { recursive: true });
-    if (!existsSync(file)) {
-      writeFileSync(file, reportHeader(issue));
-    }
-    appendFileSync(file, `\n---\n\n## ${new Date().toISOString()} ${heading}\n\n${body.trim()}\n`);
+    const before = isPlainFileInside(this.#repoRoot, file)
+      ? readFileSync(file, "utf8")
+      : reportHeader(issue);
+    writeInside(
+      this.#repoRoot,
+      file,
+      `${before}\n---\n\n## ${new Date().toISOString()} ${heading}\n\n${body.trim()}\n`,
+    );
   }
 
   // ---- リポジトリ ----

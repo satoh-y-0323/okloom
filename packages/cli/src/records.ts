@@ -7,15 +7,15 @@
  *   `setup/setup-<n>.log`（作業役の起動の前に動かした setup の出力。run.ts）、
  *   `worker-<n>.json`（作業役の起動の記録）、`worker-<n>.trace.jsonl`（作業役のトレース。trace.ts）、
  *   `gate-<n>/`（検証ゲート ①②）、`evaluator-<n>/`（③ 評価役。トレースは `trace.jsonl`）、`pr-body.md`（PR の本文）
- * - hook が書くもの：`stop-hook.json`・`stop-hook.jsonl`（Stop hook）、`pre-tool-use-hook.jsonl`
- *   （PreToolUse hook）。hook は cwd から `git rev-parse --git-common-dir` で同じ場所を決める
+ * - hook が書くもの：`hooks/` の `stop-hook.json`・`stop-hook.jsonl`（Stop hook）、`pre-tool-use-hook.jsonl`
+ *   （PreToolUse hook）。前の版は `hooks/` ではなくすぐ下に書いた。読む側はどちらも読む（#439）。hook は cwd から `git rev-parse --git-common-dir` で同じ場所を決める
  *   （plugin/lib/hook-common.ts の stateDirOf）ので、ランナーの設定を知らなくてよい
  *
  * `run.json` の形は版（`version`）で区別する。読む側（予算・指標・再実行・隔離・片付け・承認判定・集計）は
  * `readRunRecords` を通し、形を推測しない。壊れた記録・古い版の記録は、理由を添えて読み飛ばす。
  */
 
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { BASE_CHECK_STATUSES, type BaseCheckCommand, type BaseCheckRecord } from "./base-check.ts";
 import { CI_VERDICTS, type CiExpectation } from "./ci-expectation.ts";
@@ -23,6 +23,7 @@ import {
   DEPENDENCY_RELATIONSHIPS,
   DEPENDENCY_SCOPES,
   EFFORTS,
+  HOOK_RECORDS_DIR,
   INCIDENT_SEVERITIES,
   type IncidentSeverity,
   type LoadedPack,
@@ -53,6 +54,8 @@ import {
   type ReportRole,
   type ReportTarget,
 } from "./problem-report.ts";
+import { isPlainFileInside } from "./real-path.ts";
+import { writeJsonRecord } from "./safe-write.ts";
 import { SANDBOX_STAGES, type SandboxRecord } from "./sandbox.ts";
 import {
   STAGING_CLEANUP_RETRY_STATUSES,
@@ -776,6 +779,8 @@ export type PocRunRef = {
   readonly issue: number;
   /** 案の文字（A・B・C…） */
   readonly option: string;
+  /** Okloom が作り終えたときの、試作のブランチの先頭（#439 で足した項目） */
+  readonly commit?: string;
 };
 
 export type EvalRunRef = {
@@ -897,7 +902,7 @@ export function writeRunRecord(dir: string, record: RunRecord): void {
   if (!checked.ok) {
     throw new Error(`run.json の形が崩れています: ${checked.reason}`);
   }
-  writeFileSync(join(dir, RUN_RECORD_FILE), `${JSON.stringify(record, null, 2)}\n`);
+  writeJsonRecord(dir, RUN_RECORD_FILE, record);
 }
 
 // ---- 検証 ----
@@ -1996,6 +2001,9 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
             poc: {
               issue: integerAt(objectAt(r.poc, `${p}.poc`), "issue", `${p}.poc`, 1),
               option: stringAt(objectAt(r.poc, `${p}.poc`), "option", `${p}.poc`),
+              ...(objectAt(r.poc, `${p}.poc`).commit === undefined
+                ? {}
+                : { commit: stringAt(objectAt(r.poc, `${p}.poc`), "commit", `${p}.poc`) }),
             },
           }),
       // 無ければ省く（新規アプリの骨組みの記録だけが持つ）
@@ -2225,10 +2233,13 @@ function parsePreToolUseHookLine(value: unknown): PreToolUseHookLine {
   };
 }
 
-/** 実行記録のディレクトリの stop-hook.jsonl の、読める行 */
-export function readStopHookLines(runDir: string): StopHookLine[] {
-  return readLines(runDir, "", STOP_HOOK_RECORD_FILE, parseStopHookLine, []);
+/** 実行記録のディレクトリの stop-hook.jsonl の、読める行。読まなかった理由は skipped に足す */
+export function readStopHookLines(runDir: string, skipped: SkippedRecord[] = []): StopHookLine[] {
+  return readLines(runDir, "", STOP_HOOK_RECORD_FILE, parseStopHookLine, skipped);
 }
+
+/** 読む hook の記録の上限。hook の記録は、作業役のサンドボックスの中から書ける（docs/decisions.md「#439」） */
+export const HOOK_RECORDS_MAX_BYTES = 64 * 1024 * 1024;
 
 function readLines<T>(
   dir: string,
@@ -2237,8 +2248,24 @@ function readLines<T>(
   parse: (value: unknown) => T,
   skipped: SkippedRecord[],
 ): T[] {
-  const path = join(dir, file);
-  if (!existsSync(path)) return [];
+  // 前の版の hook は、実行記録のディレクトリのすぐ下に書いた
+  const path = [join(dir, HOOK_RECORDS_DIR, file), join(dir, file)].find(
+    (candidate) => lstatSync(candidate, { throwIfNoEntry: false }) !== undefined,
+  );
+  if (path === undefined) return [];
+  if (!isPlainFileInside(dir, path)) {
+    skipped.push({ runId, file, line: null, reason: "ふつうのファイルではないので読みません" });
+    return [];
+  }
+  if (lstatSync(path).size > HOOK_RECORDS_MAX_BYTES) {
+    skipped.push({
+      runId,
+      file,
+      line: null,
+      reason: `${HOOK_RECORDS_MAX_BYTES / 1024 / 1024} MiB を超えているので読みません`,
+    });
+    return [];
+  }
   const lines: T[] = [];
   readFileSync(path, "utf8")
     .split("\n")

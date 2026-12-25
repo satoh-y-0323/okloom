@@ -77,7 +77,7 @@ test("ランナーの環境変数：Stop hook とゲートの check・E2E に見
 
   // Stop hook の check は、作業役の環境の OKLOOM_ の変数を見ずに通した
   assert.deepEqual(
-    readLines(join(runDir, "stop-hook.jsonl")).map((r) => [r.decision, r.problems]),
+    readLines(join(runDir, "hooks", "stop-hook.jsonl")).map((r) => [r.decision, r.problems]),
     [["pass", []]],
     result.detail,
   );
@@ -94,7 +94,7 @@ test("ランナーの環境変数：Stop hook とゲートの check・E2E に見
   );
 
   // PreToolUse hook は作業役の worktree のリポジトリ（user）の実行記録の置き場所に書き、設定を読めた（problems がない）
-  const preToolUse = readLines(join(runDir, "pre-tool-use-hook.jsonl"));
+  const preToolUse = readLines(join(runDir, "hooks", "pre-tool-use-hook.jsonl"));
   assert.deepEqual(
     preToolUse.map((r) => [r.toolName, r.decision, r.problems]),
     [["Bash", "deny", []]],

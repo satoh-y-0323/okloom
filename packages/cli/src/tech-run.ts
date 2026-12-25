@@ -18,7 +18,7 @@
  * に置く。
  */
 
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { parseArgs } from "node:util";
 import { type ClaudeRun, runClaude } from "./claude.ts";
@@ -64,6 +64,7 @@ import { runsDirOf } from "./records.ts";
 import { LockError } from "./remote-lock.ts";
 import { originRemote } from "./repo-remote.ts";
 import { newRunId, RunError, repoStateDir } from "./run.ts";
+import { writeJsonInside } from "./safe-write.ts";
 import { STACK_FILE, writeStackFile } from "./stack.ts";
 import { loadPacks, type StackPack } from "./stack-pack.ts";
 import { withoutStagingAliases } from "./staging.ts";
@@ -483,7 +484,7 @@ async function propose(shared: Shared, issue: Issue, fields: TechFields): Promis
     );
   }
   const proposal = draft.value;
-  writeFileSync(join(dir, "proposal.json"), `${JSON.stringify(proposal, null, 2)}\n`);
+  writeJsonInside(dir, "proposal.json", proposal);
   const body = pocIssueBody({ techIssue: issue.number, fields, proposal, now: shared.now });
   const check = parsePocIssue(body);
   if (!check.ok) {

@@ -10,7 +10,7 @@
  * 読み直し、Okloom が書いた値と同じときだけ整形したものを使う。コマンドがない・落ちた・値が変わったときは、
  * Okloom が書いた中身に戻して進む（回し直す ①② が判断する）。
  */
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeDir } from "./ci-commands.ts";
@@ -23,6 +23,8 @@ import {
   READINESS_FILE,
   readReadinessFile,
 } from "./readiness.ts";
+import { isPlainFileInside } from "./real-path.ts";
+import { writeInside } from "./safe-write.ts";
 import { runGit } from "./worktree-guard.ts";
 import { dropLinks, removeCreatedPath } from "./worktree-links.ts";
 
@@ -155,7 +157,8 @@ export async function formatRecordedBaseline(
     removeCreatedPath(worktree, created, before);
   }
 
-  const formatted = readFileSync(file, "utf8");
+  // 整形のコマンドがリンクなどに替えていれば、読まずに書き直す
+  const formatted = isPlainFileInside(worktree, file) ? readFileSync(file, "utf8") : "";
   const failed = commands.filter((run) => run.outcome !== "pass");
   const failure =
     failed.length === 0
@@ -164,7 +167,7 @@ export async function formatRecordedBaseline(
   const ours = readJson(written);
   const theirs = readJson(formatted);
   if (!ours.ok || !theirs.ok || !isDeepStrictEqual(ours.value, theirs.value)) {
-    writeFileSync(file, written);
+    writeInside(worktree, path, written);
     return {
       commands,
       applied: false,

@@ -45,6 +45,7 @@ import {
 } from "./readiness.ts";
 import { readProjectConfig } from "./ready.ts";
 import { commitLockReader, repoStateDir } from "./run.ts";
+import { realRoot } from "./safe-write.ts";
 import { installedSrtVersion, openSandbox, srtGuide } from "./sandbox.ts";
 import {
   checkEnforce,
@@ -487,7 +488,7 @@ export async function commandsCommand(options: CommandsOptions, output: Output):
       timeoutSeconds: options.timeoutSeconds,
       projects,
     });
-    writeReadinessFile(options.root, report);
+    writeReadinessFile(realRoot(options.root), report);
     // 書き直した報告をそのままコミットしても、プロジェクトの整形の確かめが落ちないように整える（#194）
     const formatted = await formatInitFiles({
       localDir: options.root,

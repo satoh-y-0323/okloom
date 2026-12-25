@@ -1,0 +1,50 @@
+/**
+ * claude が読み込んだ okloom のプラグインの hook が、この版のランナーと同じ取り決めで動くかを確かめる
+ * （docs/decisions.md「#439」）。
+ *
+ * サンドボックスで書ける場所を絞ると、hook は記録を実行記録の hooks/ にだけ書ける。それを知らない前の版のプラグインの
+ * hook は、記録を書けずに働かないので、起動の直後に見分けて止める。取り決めの版は
+ * プラグインの `hook-interface.json` に書いてある（ファイルがなければ前の版）
+ */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+/** ランナーが要る、hook との取り決めの版。hook の側に要ることを足したら、plugin/hook-interface.json と一緒に上げる */
+export const HOOK_INTERFACE_VERSION = 1;
+export const HOOK_INTERFACE_FILE = "hook-interface.json";
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function interfaceVersionOf(pluginDir: string): number {
+  try {
+    const value: unknown = JSON.parse(readFileSync(join(pluginDir, HOOK_INTERFACE_FILE), "utf8"));
+    return isRecord(value) && typeof value.version === "number" ? value.version : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * stream-json の最初の行（system の init。読み込んだプラグインの名前と場所が入る）から、前の版の okloom のプラグインを
+ * 見つける。ほかの行・新しいプラグインなら null、前の版なら利用者に見せる理由
+ */
+export function outdatedPluginReason(line: string): string | null {
+  if (!line.includes('"init"')) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!isRecord(value) || value.type !== "system" || value.subtype !== "init") return null;
+  if (!Array.isArray(value.plugins)) return null;
+  for (const plugin of value.plugins) {
+    if (!isRecord(plugin) || plugin.name !== "okloom" || typeof plugin.path !== "string") continue;
+    if (interfaceVersionOf(plugin.path) < HOOK_INTERFACE_VERSION) {
+      return "Claude Code に入っている okloom のプラグインが、この okloom より古い版です。サンドボックスの中で hook が記録を書けず、作業役を正しく止められないので、起動の直後に止めました。claude plugin update okloom@okloom で上げてから、もう一度動かしてください";
+    }
+  }
+  return null;
+}

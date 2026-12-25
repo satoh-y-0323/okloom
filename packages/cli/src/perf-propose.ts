@@ -12,17 +12,15 @@
 
 import {
   existsSync,
-  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, relative, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { runClaude } from "./claude.ts";
@@ -65,6 +63,7 @@ import { mkdirPrivate } from "./private-dir.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import { inspectRepository } from "./readiness.ts";
 import { newRunId } from "./run.ts";
+import { writeInside } from "./safe-write.ts";
 import { startedInsideRunner } from "./security.ts";
 import { runGit } from "./worktree-guard.ts";
 import { discardScratchWorktree } from "./worktree-removal.ts";
@@ -265,8 +264,7 @@ function collectOutputs(input: {
         }
         const table = input.clean(formatProfileSummary(path, summary.summary));
         const target = `${path}.summary.md`;
-        mkdirSync(join(input.profileDir, ...target.split("/").slice(0, -1)), { recursive: true });
-        writeFileSync(join(input.profileDir, ...target.split("/")), table);
+        writeInside(input.profileDir, target, table);
         collected.files.push(target);
         collected.summaries.push({ file: target, table });
         collected.corpus.push(table);
@@ -281,8 +279,7 @@ function collectOutputs(input: {
         continue;
       }
       const text = input.clean(bytes.toString("utf8"));
-      mkdirSync(join(input.profileDir, ...path.split("/").slice(0, -1)), { recursive: true });
-      writeFileSync(join(input.profileDir, ...path.split("/")), text);
+      writeInside(input.profileDir, path, text);
       collected.files.push(path);
       collected.corpus.push(text);
     }
@@ -538,7 +535,7 @@ export async function perfProposeCommand(
         });
         // ログは伏せてから残す（claude に渡すのはプロファイラーのログだけ）
         const text = existsSync(logPath) ? clean(readFileSync(logPath, "utf8")) : "";
-        writeFileSync(logPath, text);
+        writeInside(dirname(logPath), logPath, text);
         if (kind === "profile") {
           logs.push(name);
           corpus.push(text);
@@ -658,8 +655,9 @@ export async function perfProposeCommand(
         failure = `Issue を作れません: ${error.message}`;
       }
     }
-    writeFileSync(
-      join(outDir, PROPOSALS_FILE),
+    writeInside(
+      outDir,
+      PROPOSALS_FILE,
       `${JSON.stringify(
         {
           runId,

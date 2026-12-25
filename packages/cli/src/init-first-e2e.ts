@@ -13,7 +13,7 @@
  * 実行記録は git の共通ディレクトリの下の `okloom/first-e2e/<実行 ID>/` に置き、`okloom metrics` などには数えない。
  */
 
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -76,6 +76,7 @@ import {
   RunLog,
   repoStateDir,
 } from "./run.ts";
+import { makeDirInside, writeInside, writeJsonInside } from "./safe-write.ts";
 import {
   type SandboxRecord,
   type SandboxScope,
@@ -634,11 +635,7 @@ async function probeBase(input: {
   } finally {
     if (sandbox !== null) {
       await sandbox.close();
-      if (sandbox.status !== "off")
-        writeFileSync(
-          join(input.logDir, "sandbox.json"),
-          `${JSON.stringify(sandbox.record(), null, 2)}\n`,
-        );
+      if (sandbox.status !== "off") writeJsonInside(input.logDir, "sandbox.json", sandbox.record());
     }
     discardWorktree(input.top, input.dir);
   }
@@ -692,7 +689,8 @@ async function build(input: {
   }
   const deny = own?.production.deny ?? [];
   const tests = testsOf(target, stackRoot);
-  writeFileSync(
+  writeInside(
+    runDir,
     verifyFile,
     `${JSON.stringify({ base: base.commit, projectPath: projectDir, project, tests, deny, timeoutMs } satisfies VerifyInput)}\n`,
   );
@@ -821,8 +819,7 @@ async function build(input: {
       worktree,
     );
     inside(stackPath);
-    mkdirSync(dirname(stackPath), { recursive: true });
-    writeFileSync(stackPath, readFileSync(join(scratch, STACK_FILE)));
+    writeInside(worktree, stackPath, readFileSync(join(scratch, STACK_FILE)));
     mustGit(["add", "--", STACK_FILE], stackRoot);
     mustGit(
       [
@@ -921,8 +918,7 @@ async function build(input: {
           if (!read.ok)
             return { feedback: read.problems.join("\n"), summary: "E2E の宣言を読めません" };
           const name = `first-e2e-${request.attempt}`;
-          const logDir = join(runDir, name);
-          mkdirSync(logDir, { recursive: true });
+          const logDir = makeDirInside(runDir, name);
           const result = await checkFirstE2e({
             ...request,
             declaration: read.value,
@@ -940,7 +936,7 @@ async function build(input: {
           });
           checked = result;
           breaksLeft -= result.breaks.filter((b) => b.line !== null).length;
-          writeFileSync(join(logDir, "result.json"), `${JSON.stringify(result, null, 2)}\n`);
+          writeJsonInside(logDir, "result.json", result);
           log.update({ firstE2e: { result: `${name}/result.json` } });
           const caught = result.breaks.filter((b) => b.outcome === "caught").length;
           return {

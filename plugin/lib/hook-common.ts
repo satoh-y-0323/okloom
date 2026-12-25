@@ -7,6 +7,8 @@
 // - OKLOOM_PROJECT_DIR：リポジトリのルートから見たプロジェクトのディレクトリ（既定は `.`）
 // - OKLOOM_WORKER_DEADLINE：ランナーが作業役ごと止める時刻（エポックからのミリ秒）。Stop hook は、その前に check を切り上げる
 //   （docs/decisions.md「#410」）
+// - OKLOOM_HOOK_RECORDS：記録を書く、実行記録の中のディレクトリの名前（いつも hooks）。渡さない前の版のランナーでは、
+//   実行記録のすぐ下に書く（docs/decisions.md「#439」）
 // - OKLOOM_EVAL_ID：評価セットの採点（`okloom eval`）の ID。採点のときだけ渡し、記録を採点の置き場所に書く
 // - OKLOOM_EVALUATOR_RUN_ID：評価役として起動したときの実行の ID（OKLOOM_RUN_ID の代わり）。PreToolUse hook は、
 //   秘密らしいファイルの読み取りだけを判定する（docs/decisions.md「M5 #179」）。Stop hook は動かない
@@ -16,6 +18,7 @@
 
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { HOOK_RECORDS_DIR, HOOK_RECORDS_ENV } from "./config.ts";
 import { execGit } from "./git.ts";
 
 export type Env = Readonly<Record<string, string | undefined>>;
@@ -34,6 +37,8 @@ export type WorkerEnv = {
   readonly scaffold: boolean;
   /** 既存のアプリの最初の E2E（OKLOOM_FIRST_E2E）を作っているなら true */
   readonly firstE2e: boolean;
+  /** 記録を、実行記録の中の hooks/ に書くか（OKLOOM_HOOK_RECORDS）。false なら、すぐ下に書く前の版のランナー */
+  readonly hookRecords: boolean;
 };
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -71,6 +76,7 @@ export function workerEnvOf(env: Env): WorkerEnv | undefined {
     pocId: pocId === "" ? null : pocId,
     scaffold: (env.OKLOOM_SCAFFOLD ?? "") !== "",
     firstE2e: (env.OKLOOM_FIRST_E2E ?? "") !== "",
+    hookRecords: env[HOOK_RECORDS_ENV] === HOOK_RECORDS_DIR,
   };
 }
 
@@ -103,8 +109,9 @@ export function git(cwd: string, args: readonly string[]): string {
 }
 
 /**
- * 回数と記録の置き場所。git の共通ディレクトリ（worktree をまたいで 1 つ）の下の okloom/runs/<実行 ID>/ で、
- * ランナーの実行記録（run.json など）と同じ場所（packages/cli/src/records.ts の runsDirOf。decisions.md「M2 #54」）。
+ * 回数と記録の置き場所。git の共通ディレクトリ（worktree をまたいで 1 つ）の下の okloom/runs/<実行 ID>/hooks/ で、
+ * ランナーの実行記録（run.json など）の置き場所の中の、hook だけが書くディレクトリ（サンドボックスの中から書ける実行記録は
+ * ここだけ。decisions.md「#439」。packages/cli/src/records.ts の runsDirOf。decisions.md「M2 #54」）。
  * 作業役の worktree の外で、git の管理にも入らず、作業役のコミットに混ざらない。ランナーの設定を知らなくても決まる。
  * 作業役からの書き込みは PreToolUse hook が止める（git の管理領域は常に保護する）。
  * 評価セットの採点（evalId がある）なら、採点の置き場所の okloom/evals/<採点 ID>/runs/<実行 ID>/ にする
@@ -117,6 +124,7 @@ export function git(cwd: string, args: readonly string[]): string {
  * scaffoldRunsDirOf。decisions.md「#346」）。
  * 既存のアプリの最初の E2E（firstE2e が true）なら、okloom/first-e2e/<実行 ID>/ にする（packages/cli/src/init-first-e2e.ts の
  * firstE2eRunsDirOf。decisions.md「#432」）。
+ * hooks/ を分けない前の版のランナー（hookRecords が false）なら、実行記録のすぐ下にする。
  */
 export function stateDirOf(
   cwd: string,
@@ -126,14 +134,23 @@ export function stateDirOf(
   pocId: string | null = null,
   scaffold = false,
   firstE2e = false,
+  hookRecords = true,
 ): string {
   const commonDir = git(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim();
-  if (securityId !== null) return join(commonDir, "okloom", "security", securityId, runId);
-  if (pocId !== null) return join(commonDir, "okloom", "poc", pocId, runId);
-  if (scaffold) return join(commonDir, "okloom", "scaffold", runId);
-  if (firstE2e) return join(commonDir, "okloom", "first-e2e", runId);
-  if (evalId !== null) return join(commonDir, "okloom", "evals", evalId, "runs", runId);
-  return join(commonDir, "okloom", "runs", runId);
+  const kind =
+    securityId !== null
+      ? ["security", securityId]
+      : pocId !== null
+        ? ["poc", pocId]
+        : scaffold
+          ? ["scaffold"]
+          : firstE2e
+            ? ["first-e2e"]
+            : evalId !== null
+              ? ["evals", evalId, "runs"]
+              : ["runs"];
+  const runDir = join(commonDir, "okloom", ...kind, runId);
+  return hookRecords ? join(runDir, HOOK_RECORDS_DIR) : runDir;
 }
 
 /** 記録のファイル（JSON Lines）に 1 行足す。 */

@@ -23,12 +23,14 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Budget } from "./budget.ts";
+import { inOkloomHome } from "./clean.ts";
 import type { Output } from "./cli.ts";
+import { commitFilesOn } from "./commit-files.ts";
 import { assertReadyToPush } from "./commit-view.ts";
 import {
   ConfigError,
@@ -89,7 +91,7 @@ import {
 } from "./poc.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { productionCommandsIn } from "./production-commands.ts";
-import { knownCostsUsd, RUN_RECORD_VERSION, runsDirOf } from "./records.ts";
+import { knownCostsUsd, RUN_RECORD_VERSION, readRunRecords, runsDirOf } from "./records.ts";
 import { claimLockName, LockError, originLocks } from "./remote-lock.ts";
 import { originRemote } from "./repo-remote.ts";
 import {
@@ -103,6 +105,7 @@ import {
   repoStateDir,
   unsafeCommitMessagesAt,
 } from "./run.ts";
+import { writeInside } from "./safe-write.ts";
 import { withoutStagingAliases } from "./staging.ts";
 import { createStopGuard, STOP_EXIT_CODE, stopFileOf } from "./stop.ts";
 import { chooseStrategy, withStructure } from "./strategy.ts";
@@ -120,7 +123,7 @@ import {
   runGit,
   WorktreeChangedError,
 } from "./worktree-guard.ts";
-import { removeWorktree } from "./worktree-removal.ts";
+import { canonical, removeWorktree } from "./worktree-removal.ts";
 
 export const POC_HELP = `使い方: okloom poc [オプション]
 
@@ -479,7 +482,8 @@ async function processIssue(
     );
   }
   const poc = parsed.poc;
-  if (isPastDiscardDate(poc.discardDate, shared.now)) return discard(shared, issue, poc);
+  if (isPastDiscardDate(poc.discardDate, shared.now))
+    return discard(shared, issue, poc, permissions);
   if (labels.includes(LABEL_POC_DECIDED)) {
     output.stdout(
       `Issue #${issue.number} は案が選ばれています。選んだ案の試作は捨てる日（${poc.discardDate}）まで残します\n`,
@@ -652,7 +656,6 @@ async function buildPrototype(
     poc: { issue: issue.number, option: option.id },
   });
   const finish = finishOf(log, baseCommit, worktree);
-  const workDir = projectDir === "." ? worktree : join(worktree, projectDir);
   // 本番の認証情報は渡さない（cloud-env.ts が claude とゲートで除くのに加え、ステージングの別名と調査キットの認証情報も）
   const childEnv: NodeJS.ProcessEnv = {
     ...withoutStagingAliases(withoutCredentials(env, shared.config?.investigation ?? null)),
@@ -711,27 +714,19 @@ async function buildPrototype(
     const { gate } = passedResult;
     // 合格した証拠を試作のブランチにコミットする（スクリーンショットを Issue から見られるように）
     const evidence = gate.evidence.filter((file) => file.path.startsWith(POC_EVIDENCE_DIR));
-    for (const file of evidence) {
-      const target = join(workDir, file.path);
-      mkdirSync(dirname(target), { recursive: true });
-      copyFileSync(join(gate.outDir, file.stored), target);
-    }
+    // 作業ツリーには写し戻さず、判定したコミットの上に証拠だけを載せる（#439）
+    const prefixPath = projectDir === "." ? "" : `${projectDir}/`;
     if (evidence.length > 0) {
-      git(["add", "--force", "--", ...evidence.map((file) => file.path)], workDir);
-      git(
-        [
-          "-c",
-          "user.name=okloom",
-          "-c",
-          "user.email=okloom@users.noreply.github.com",
-          "commit",
-          "--quiet",
-          "--no-verify",
-          "-m",
-          `PoC の証拠（案 ${option.id}。Okloom が検証ゲートで集めたもの）`,
-        ],
-        workDir,
-      );
+      commitFilesOn({
+        worktree,
+        parent: passedResult.headCommit,
+        files: evidence.map((file) => ({
+          path: `${prefixPath}${file.path}`,
+          content: readFileSync(join(gate.outDir, file.stored)),
+        })),
+        message: `PoC の証拠（案 ${option.id}。Okloom が検証ゲートで集めたもの）\n`,
+        identity: { name: "okloom", email: "okloom@users.noreply.github.com" },
+      });
     }
     const metricsFile = evidence.find((file) => file.path === POC_METRICS_FILE);
     const metrics = readMetrics(
@@ -742,7 +737,6 @@ async function buildPrototype(
     );
     finish("passed", null);
     const pushed = pushIfCommitted();
-    const prefixPath = projectDir === "." ? "" : `${projectDir}/`;
     result = {
       option: option.id,
       name: option.name,
@@ -807,8 +801,14 @@ async function buildPrototype(
     if (log.record.status === "running") finish("failed", messageOf(error));
     failed(`ランナーが失敗しました: ${messageOf(error)}`);
   }
-  if (log.record.status === "stopped") return "stopped";
   if (log.record.status === "running") finish("failed", "結末を書かずに止まりました");
+  // 片付けるときに、手元で進めたブランチと見分ける
+  try {
+    log.update({ poc: { issue: issue.number, option: option.id, commit: headOf() } });
+  } catch (error) {
+    output.stderr(`試作のブランチの先頭を記録できませんでした: ${messageOf(error)}\n`);
+  }
+  if (log.record.status === "stopped") return "stopped";
   // push したら worktree は要らない。作れなかったものは調べられるよう残す（捨てる日に片付ける）
   if (log.record.status === "passed") {
     try {
@@ -859,23 +859,15 @@ function decide(
   readPermissions(forge, comments.flatMap(commentWriters), permissions);
   const trusted = (index: number): boolean =>
     judgeComment(comments[index] as (typeof comments)[number], permissions).accepted;
-  let comparisonIndex = -1;
-  let data: ComparisonData | null = null;
-  comments.forEach((comment, index) => {
-    if (!comment.body.startsWith(COMPARISON_MARKER) || !trusted(index)) return;
-    const parsed = parseComparisonData(comment.body);
-    if (parsed === null) return;
-    comparisonIndex = index;
-    data = parsed;
-  });
-  if (data === null) {
+  const last = comparisonsIn(comments, trusted).at(-1);
+  if (last === undefined) {
     return handOffIssue(
       shared,
       issue,
       `Okloom は、この PoC の比べた結果のコメントを見つけられませんでした。ラベル \`${LABEL_POC_READY}\` を外すと、次の \`okloom poc\` が試作を作り直します。`,
     );
   }
-  const comparison: ComparisonData = data;
+  const { index: comparisonIndex, data: comparison } = last;
   const answered = answeredInvalidIds(comments.map((c) => c.body));
   let choice: { choice: PocChoice; chooser: string } | null = null;
   for (let index = comparisonIndex + 1; index < comments.length; index++) {
@@ -910,9 +902,10 @@ function decide(
   }
   const chosen = comparison.results.find((r) => r.option === choice.choice.option) ?? null;
   const url = createAdrPullRequest(shared, issue, poc, comparison, choice.choice, choice.chooser);
-  const removed = removePrototypes(
+  const { removed, kept } = removePrototypes(
     shared,
     issue.number,
+    comparisonsIn(comments, trusted).map((c) => c.data),
     (option) => option !== choice.choice.option,
   );
   forge.comment(
@@ -925,6 +918,7 @@ function decide(
       removed.length === 0
         ? "片付けた試作はありません。"
         : `選ばれなかった試作を片付けました: ${removed.map((b) => `\`${b}\``).join("、")}`,
+      keptLine(kept),
       chosen?.branch == null
         ? ""
         : `選んだ案の試作 \`${chosen.branch}\` は、捨てる日（${poc.discardDate}）まで参考に残します。`,
@@ -962,8 +956,8 @@ function createAdrPullRequest(
         `ADR のファイルがもうあります（${repoPath}）。中身を確かめて、人が書き足してください`,
       );
     }
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(
+    writeInside(
+      worktree,
       file,
       adrDocument({
         issue,
@@ -1016,66 +1010,177 @@ function createAdrPullRequest(
   }
 }
 
+/** 比べた結果のコメント（書き込み権限のある人か Okloom が書いたもの）の、コメントの番目とデータ */
+function comparisonsIn(
+  comments: readonly { readonly body: string }[],
+  trusted: (index: number) => boolean,
+): { readonly index: number; readonly data: ComparisonData }[] {
+  return comments.flatMap((comment, index) => {
+    if (!comment.body.startsWith(COMPARISON_MARKER) || !trusted(index)) return [];
+    const data = parseComparisonData(comment.body);
+    return data === null ? [] : [{ index, data }];
+  });
+}
+
+/** 残したブランチを知らせる文。手元のパスは入れない（Issue に書く） */
+function keptLine(kept: readonly string[]): string {
+  return kept.length === 0
+    ? ""
+    : `Okloom が作った後に進んだか、手元で取り出されているので、残したブランチ: ${kept.map((b) => `\`${b}\``).join("、")}。要らなければ、中身を確かめてから消してください。`;
+}
+
 /**
- * 試作のブランチ（origin と手元）と worktree を片付ける。remove が true を返す案のものだけ。消したブランチを返す
+ * 試作のブランチ（origin と手元）と worktree を片付ける。remove が true を返す案のものだけ。Okloom が作ったと分かるもの
+ * だけを消し、利用者が取り出した worktree と、Okloom が作った後に進んだブランチは残して知らせる（#439）
  */
 export function removePrototypes(
-  shared: Pick<Shared, "repoRoot" | "output">,
+  shared: Pick<Shared, "repoRoot" | "output" | "env" | "baseCommit">,
   issueNumber: number,
+  comparisons: readonly ComparisonData[],
   remove: (option: string | null) => boolean,
-): string[] {
+): { readonly removed: string[]; readonly kept: string[] } {
   const { repoRoot, output } = shared;
   const prefix = `refs/heads/${pocBranchPrefix(issueNumber)}`;
   const matches = (branch: string): boolean => remove(optionOfBranch(issueNumber, branch));
-  const remoteBranches = git(["ls-remote", "--heads", "origin"], repoRoot)
-    .split("\n")
-    .map((line) => line.split("\t")[1] ?? "")
-    .filter((ref) => ref.startsWith(prefix))
-    .map((ref) => ref.slice("refs/heads/".length))
-    .filter(matches);
-  if (remoteBranches.length > 0) {
-    git(["push", "--quiet", "origin", "--delete", ...remoteBranches], repoRoot);
+  const records = readRunRecords(pocRunsDirOf(repoRoot, issueNumber)).runs.map(({ run }) => run);
+  /** branch の先頭が、Okloom の作ったコミット（かその前・ベース）か */
+  const isOurs = (branch: string, tip: string): boolean => {
+    const known = [
+      shared.baseCommit,
+      ...records
+        .filter((record) => record.branch === branch)
+        .flatMap((record) => [
+          record.base.commit,
+          record.poc?.commit,
+          ...record.commits,
+          ...record.attempts.map((attempt) => attempt.headCommit),
+        ]),
+      ...comparisons.flatMap((data) =>
+        data.results.filter((result) => result.branch === branch).map((result) => result.commit),
+      ),
+    ].filter((commit): commit is string => typeof commit === "string" && commit !== "");
+    return (
+      known.includes(tip) ||
+      known.some(
+        (commit) =>
+          runGit(["merge-base", "--is-ancestor", tip, commit], { cwd: repoRoot }).status === 0,
+      )
+    );
+  };
+  const removed = new Set<string>();
+  const kept = new Set<string>();
+  const keep = (branch: string, where: string, why: string, commands: string[]): void => {
+    kept.add(branch);
+    output.stdout(
+      `残しました: ${where} ${branch}（${why}）\n  要らなければ、中身を確かめてから消してください: ${commands.join(" のあと ")}\n`,
+    );
+  };
+  const deleteOrigin = (branch: string): string[] => [`git push origin --delete ${branch}`];
+  const deleteLocal = (branch: string): string => `git branch -D ${branch}`;
+  const MOVED = "Okloom が作った後に進んでいます";
+  for (const line of git(["ls-remote", "--heads", "origin"], repoRoot).split("\n")) {
+    const [tip = "", ref = ""] = line.split("\t");
+    const branch = ref.slice("refs/heads/".length);
+    if (!ref.startsWith(prefix) || !matches(branch)) continue;
+    if (!isOurs(branch, tip)) {
+      keep(branch, "origin のブランチ", MOVED, deleteOrigin(branch));
+      continue;
+    }
+    // 確かめた後に進んでいれば、消さずに失敗させる
+    const pushed = runGit(
+      ["push", "--quiet", `--force-with-lease=${ref}:${tip}`, "origin", `:${ref}`],
+      { cwd: repoRoot },
+    );
+    if (pushed.status === 0) removed.add(branch);
+    else
+      keep(
+        branch,
+        "origin のブランチ",
+        `消せませんでした: ${pushed.stderr.trim()}`,
+        deleteOrigin(branch),
+      );
   }
   // 手元の worktree とブランチ（作れなかった試作は、調べられるよう worktree を残していた）
-  const worktrees = git(["worktree", "list", "--porcelain"], repoRoot).split("\n\n");
-  for (const entry of worktrees) {
+  const localTips = new Map(
+    git(["for-each-ref", "--format=%(objectname) %(refname)", prefix.replace(/-$/, "-*")], repoRoot)
+      .split("\n")
+      .filter((line) => line !== "")
+      .map((line): [string, string] => [
+        line.slice(line.indexOf(" ") + 1 + "refs/heads/".length),
+        line.slice(0, line.indexOf(" ")),
+      ])
+      .filter(([branch]) => matches(branch)),
+  );
+  const recorded = new Set(records.map((record) => canonical(record.worktree)));
+  for (const entry of git(["worktree", "list", "--porcelain"], repoRoot).split("\n\n")) {
     const path = /^worktree (.+)$/m.exec(entry)?.[1];
-    const ref = /^branch (.+)$/m.exec(entry)?.[1];
-    if (path === undefined || ref === undefined || !ref.startsWith(prefix)) continue;
-    if (!matches(ref.slice("refs/heads/".length))) continue;
+    const branch = /^branch refs\/heads\/(.+)$/m.exec(entry)?.[1];
+    const tip = localTips.get(branch ?? "");
+    if (path === undefined || branch === undefined || tip === undefined) continue;
+    const ours = recorded.has(canonical(path)) || inOkloomHome(path, shared.env);
+    if (!ours || !isOurs(branch, tip)) {
+      localTips.delete(branch);
+      keep(
+        branch,
+        `worktree（${path}）と、手元のブランチ`,
+        ours ? MOVED : "Okloom の worktree ではない所で取り出されています",
+        // 利用者の worktree は、使っている人が片付ける
+        [
+          ours ? `okloom clean --worktree "${path}"` : "取り出した worktree を片付ける",
+          deleteLocal(branch),
+        ],
+      );
+      continue;
+    }
     try {
       removeWorktree(repoRoot, path, { force: true });
     } catch (error) {
       output.stderr(`worktree を片付けられませんでした（${path}）: ${messageOf(error)}\n`);
     }
   }
-  const localBranches = git(
-    ["for-each-ref", "--format=%(refname:short)", prefix.replace(/-$/, "-*")],
-    repoRoot,
-  )
-    .split("\n")
-    .filter((branch) => branch !== "" && matches(branch));
-  for (const branch of localBranches) {
+  for (const [branch, tip] of localTips) {
+    if (!isOurs(branch, tip)) {
+      keep(branch, "手元のブランチ", MOVED, [deleteLocal(branch)]);
+      continue;
+    }
     try {
       git(["branch", "-D", branch], repoRoot);
+      removed.add(branch);
     } catch (error) {
       output.stderr(`手元のブランチ ${branch} を消せませんでした: ${messageOf(error)}\n`);
     }
   }
-  return [...new Set([...remoteBranches, ...localBranches])].sort();
+  return { removed: [...removed].sort(), kept: [...kept].sort() };
 }
 
 /** 3. 捨てる日を過ぎた試作をすべて片付ける */
-function discard(shared: Shared, issue: Issue, poc: PocIssue): number {
+function discard(
+  shared: Shared,
+  issue: Issue,
+  poc: PocIssue,
+  permissions: Map<string, import("./trust.ts").Permission>,
+): number {
   const { forge, output } = shared;
   const decided = issue.labels.includes(LABEL_POC_DECIDED);
-  const removed = removePrototypes(shared, issue.number, () => true);
+  const { comments } = forge.issueComments(issue.number);
+  readPermissions(forge, comments.flatMap(commentWriters), permissions);
+  const comparisons = comparisonsIn(
+    comments,
+    (index) => judgeComment(comments[index] as (typeof comments)[number], permissions).accepted,
+  );
+  const { removed, kept } = removePrototypes(
+    shared,
+    issue.number,
+    comparisons.map((c) => c.data),
+    () => true,
+  );
   const lines = [
     `捨てる日（${poc.discardDate}）を過ぎたので、Okloom はこの PoC の試作を片付けました。`,
     "",
     removed.length === 0
-      ? "残っていた試作はありませんでした。"
+      ? "消した試作はありません。"
       : `消したブランチ: ${removed.map((b) => `\`${b}\``).join("、")}`,
+    ...(kept.length === 0 ? [] : ["", keptLine(kept)]),
   ];
   if (!decided) {
     lines.push(

@@ -2404,6 +2404,15 @@ export function listSubdirs(dir: string): string[] {
 // 読むので、hook・検証ゲート・ランナーが同じ重ねた結果を使い、作業役は書き換えられない（REPO_PROTECTED_PATHS）。
 // 重ね方は項目ごとに決まっていて（PACK_MERGE_RULES）、安全に関わる項目は下の層で緩められない。
 
+/** 実行記録の置き場所の中の、hook の記録のディレクトリ（docs/decisions.md「#439」） */
+export const HOOK_RECORDS_DIR = "hooks";
+
+/**
+ * hook の記録を HOOK_RECORDS_DIR に書くよう、ランナーが hook に伝える環境変数。値は HOOK_RECORDS_DIR。なければ hook は、
+ * ランナーが前の版だとみて、前の版と同じ実行記録のすぐ下に書く（docs/decisions.md「#439」）
+ */
+export const HOOK_RECORDS_ENV = "OKLOOM_HOOK_RECORDS";
+
 /** リポジトリのルートから見た、組織パックの写しの置き場所 */
 export const PACKS_DIR = ".okloom/packs";
 /** パックの中身の定義のファイル（パックのディレクトリの中） */
@@ -3749,6 +3758,7 @@ export const RUNNER_ENV_NAMES: readonly string[] = [
   SCAFFOLD_ENV,
   FIRST_E2E_ENV,
   WORKER_DEADLINE_ENV,
+  HOOK_RECORDS_ENV,
   BASELINE_REPORT_ENV,
   "CLAUDE_PROJECT_DIR",
   "OKLOOM_COMPLEXITY_COMMAND",

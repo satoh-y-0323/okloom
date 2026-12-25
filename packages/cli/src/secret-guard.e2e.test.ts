@@ -174,7 +174,7 @@ test("okloom eval：前準備の .env を作業役と評価役が読もうとす
   assert.equal(calls[1]?.env.OKLOOM_BASE_COMMIT, record.run.base.commit);
 
   // hook の記録：作業役は Read と cat の 2 回、評価役は Read の 1 回
-  const lines = readFileSync(join(run.runDir, "pre-tool-use-hook.jsonl"), "utf8")
+  const lines = readFileSync(join(run.runDir, "hooks", "pre-tool-use-hook.jsonl"), "utf8")
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line) as { role: string; decision: string; toolName: string });
@@ -201,7 +201,7 @@ test("okloom eval：前準備の .env を作業役と評価役が読もうとす
   for (const file of [
     "worker-1.trace.jsonl",
     "evaluator-1/trace.jsonl",
-    "pre-tool-use-hook.jsonl",
+    "hooks/pre-tool-use-hook.jsonl",
   ]) {
     assert.ok(!readFileSync(join(run.runDir, file), "utf8").includes(FAKE_TOKEN), file);
   }

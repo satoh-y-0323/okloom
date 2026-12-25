@@ -17,7 +17,7 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { existsSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -54,6 +54,7 @@ import { inspectRepository } from "./readiness.ts";
 import { evalsDirOf, runsDirOf } from "./records.ts";
 import { stamp } from "./rules.ts";
 import { newRunId } from "./run.ts";
+import { writeInside, writeJsonInside } from "./safe-write.ts";
 import { runGit } from "./worktree-guard.ts";
 
 const REMOTE = "origin";
@@ -904,7 +905,7 @@ async function execute(input: {
     if (side.projectRemovals.length > 0) {
       const file = join(pruneDir, "removals", `${side.key}.json`);
       mkdirPrivate(join(pruneDir, "removals"));
-      writeFileSync(file, `${JSON.stringify({ candidates: side.projectRemovals }, null, 2)}\n`);
+      writeJsonInside(pruneDir, file, { candidates: side.projectRemovals });
       args.push("--remove", file);
     }
     output.stdout(`${round} 回目の ${side.key} を採点します\n`);
@@ -998,8 +999,8 @@ async function execute(input: {
       result = { ...result, pullRequest: url };
     }
     const table = formatPruneTable(result);
-    writeFileSync(join(pruneDir, PRUNE_RESULT_FILE), `${JSON.stringify(result, null, 2)}\n`);
-    writeFileSync(join(pruneDir, PRUNE_TABLE_FILE), table);
+    writeJsonInside(pruneDir, PRUNE_RESULT_FILE, result);
+    writeInside(pruneDir, PRUNE_TABLE_FILE, table);
     output.stdout(`\n${table}\n結果: ${join(pruneDir, PRUNE_RESULT_FILE)}\n`);
     output.stdout(
       result.pullRequest === null

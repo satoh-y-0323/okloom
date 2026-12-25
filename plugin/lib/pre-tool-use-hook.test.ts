@@ -79,7 +79,12 @@ function makeRepo(projectDir = ".", extra: Record<string, unknown> = {}): Fixtur
     project,
     base,
     home,
-    env: { OKLOOM_RUN_ID: "run-1", OKLOOM_BASE_COMMIT: base, OKLOOM_PROJECT_DIR: projectDir },
+    env: {
+      OKLOOM_RUN_ID: "run-1",
+      OKLOOM_BASE_COMMIT: base,
+      OKLOOM_PROJECT_DIR: projectDir,
+      OKLOOM_HOOK_RECORDS: "hooks",
+    },
   };
 }
 
@@ -1242,7 +1247,7 @@ test("セキュリティ事案の下書き（OKLOOM_SECURITY_ID）では、秘�
   };
   assert.ok(denied(decide(secrets, "Read", { file_path: join(secrets.project, ".env") }, { env })));
   const dir = stateDirOf(secrets.repo, "sec-1", null, "GHSA-2222-3333-4444");
-  assert.ok(dir.replace(/\\/g, "/").endsWith("/okloom/security/GHSA-2222-3333-4444/sec-1"));
+  assert.ok(dir.replace(/\\/g, "/").endsWith("/okloom/security/GHSA-2222-3333-4444/sec-1/hooks"));
   const lines = readFileSync(join(dir, RECORD_FILE), "utf8").trim().split("\n");
   assert.equal(lines.length, 1);
   assert.equal(existsSync(join(stateDirOf(secrets.repo, "sec-1"), RECORD_FILE)), false);

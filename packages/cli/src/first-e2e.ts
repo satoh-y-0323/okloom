@@ -6,16 +6,7 @@
  *
  * 枠組みや言語の名前はここに書かない。動かし方は出典付きのデータ（e2e-methods.ts）から渡す。
  */
-import {
-  copyFileSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, posix, resolve } from "node:path";
 import { matchesTestPattern, normalizeRelativePath } from "./config.ts";
@@ -39,6 +30,7 @@ import {
   verdictLabel,
 } from "./readiness.ts";
 import { isPlainFileInside, staysInside } from "./real-path.ts";
+import { copyInside, freshDirInside, writeInside } from "./safe-write.ts";
 import { filesUnder, hasScreen, IMAGE } from "./scaffold.ts";
 import type { Project } from "./stack.ts";
 
@@ -509,13 +501,12 @@ export async function verifyFirstE2e(input: {
   const evidenceAbs = resolve(projectAbs, FIRST_E2E_EVIDENCE_DIR);
   if (!staysInside(projectAbs, evidenceAbs))
     return { ok: false, problems: [linkProblem(FIRST_E2E_EVIDENCE_DIR)] };
-  rmSync(evidenceAbs, { recursive: true, force: true });
-  mkdirSync(evidenceAbs, { recursive: true });
+  freshDirInside(projectAbs, evidenceAbs);
   // やり直しの回の check（リンターなど）が、写した証拠を読まないように
-  writeFileSync(join(evidenceAbs, ".gitignore"), "*\n");
+  writeInside(projectAbs, join(evidenceAbs, ".gitignore"), "*\n");
   if (declaration.notRunnable !== null) {
     // 動かしていないことを、証拠の代わりに残す。PR は必ず「未確認」で人に回る
-    copyFileSync(join(projectAbs, FIRST_E2E_FILE), join(evidenceAbs, "not-run.json"));
+    copyInside(projectAbs, join(evidenceAbs, "not-run.json"), join(projectAbs, FIRST_E2E_FILE));
     say(`E2E を動かしません（未確認として人に回す）: ${declaration.notRunnable}\n`);
     return { ok: true, problems: [] };
   }
@@ -570,8 +561,7 @@ export async function verifyFirstE2e(input: {
       problems.push(linkProblem(file));
       continue;
     }
-    mkdirSync(dirname(to), { recursive: true });
-    copyFileSync(join(projectAbs, file), to);
+    copyInside(projectAbs, to, join(projectAbs, file));
   }
   return { ok: problems.length === 0, problems };
 }

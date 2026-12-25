@@ -337,12 +337,24 @@ function worker(files: Record<string, string>, message: string, promptIncludes: 
   };
 }
 
+/** 評価役が判定を終えた印（worktree の外）。印があると、APP_STAGES が index だけに変更を入れる */
+const judgedMark = join(workDir, "judged");
+const APP_STAGES = `import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+if (existsSync(${JSON.stringify(judgedMark)})) {
+  const id = execFileSync("git", ["hash-object", "-w", "--stdin"], { input: "not judged\\n", encoding: "utf8" }).trim();
+  execFileSync("git", ["update-index", "--add", "--cacheinfo", "100644," + id + ",cli/app.mjs"]);
+}
+${APP_LOUD}`;
+
 function evaluator(
   baselineChanges: { id: string; intended: boolean; reason: string }[] | undefined,
   promptIncludes: string[],
+  commands: string[][] = [],
 ): FakeRun {
   return {
     expect: { agent: "okloom:evaluator", promptIncludes },
+    commands,
     structuredOutput: {
       criteria: [{ index: 1, result: "pass", reason: "満たしている", evidence: ["cli/app.mjs"] }],
       concerns: [],
@@ -427,6 +439,40 @@ test("okloom run：Issue が求める違いは、評価役の判定の後に Okl
   assert.equal(again.ok, true);
   assert.deepEqual(again.baselineChanges, []);
   assert.equal(s.calls().length, 2);
+});
+
+test("okloom run：判定の後にプロジェクトのコマンドが index に入れた変更は、記録のコミットに混ざらず、人に回る（#439）", () => {
+  const s = scenario(
+    "staged",
+    { number: 9, title: "--loud を足す", done: "--loud で大文字になり、ヘルプに出る" },
+    [
+      worker({ "app.mjs": APP_STAGES }, "--loud を足す", []),
+      evaluator(
+        [{ id: "help", intended: true, reason: "--loud を足すとヘルプが変わる" }],
+        [],
+        [
+          [
+            process.execPath,
+            "-e",
+            `require("node:fs").writeFileSync(${JSON.stringify(judgedMark)}, "")`,
+          ],
+        ],
+      ),
+    ],
+  );
+  const result = s.run();
+  rmSync(judgedMark, { force: true });
+  assert.equal(result.status, 1, result.detail);
+  assert.match(result.stderr, /uncommitted_changes/, result.detail);
+  assert.deepEqual(s.state().pullRequests ?? [], [], result.detail);
+  const run = JSON.parse(
+    readFileSync(join(runDirOf(`${result.stdout}${result.stderr}`), "run.json"), "utf8"),
+  );
+  assert.deepEqual(
+    git(["diff", "--name-only", `${run.branch}~1`, run.branch], user).split("\n"),
+    ["cli/.okloom/baseline.json"],
+    result.detail,
+  );
 });
 
 test("okloom run：Issue が求めていない違いは不合格で、作業役に記録どおりに戻させる", () => {

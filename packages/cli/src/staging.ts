@@ -17,8 +17,8 @@
  * `cleanupTimeoutMinutes`（Issue の上限の外）。出力は認証情報の値と秘密の形を伏せてから実行記録に書く。
  */
 import { spawn } from "node:child_process";
-import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { killTree } from "./claude.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import {
@@ -32,6 +32,7 @@ import { HAR_EXTENSION, type HttpSummary, summarizeHar } from "./http-evidence.t
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { deniedCommandsIn } from "./production-commands.ts";
 import { createRedactor } from "./redact.ts";
+import { makeDirInside, writeInside, writeJsonRecord } from "./safe-write.ts";
 
 /** 段の結末 */
 export const STAGING_OUTCOMES = [
@@ -253,8 +254,7 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
   const encoding = outputEncodingOf(options);
   const startedAtMs = now();
   const startedAt = new Date(startedAtMs).toISOString();
-  const evidenceDir = join(outDir, STAGING_EVIDENCE_DIR);
-  mkdirSync(evidenceDir, { recursive: true });
+  const evidenceDir = makeDirInside(outDir, STAGING_EVIDENCE_DIR);
   const steps: StagingStep[] = [];
   let identity: StagingIdentityStatus = "not_run";
   let cleanup: StagingRecord["cleanup"] = { status: "not_needed", failedCommands: [] };
@@ -274,7 +274,7 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
       startedAt,
       durationMs: Math.max(0, now() - startedAtMs),
     };
-    writeFileSync(join(outDir, STAGING_RESULT_FILE), `${JSON.stringify(record, null, 2)}\n`);
+    writeJsonRecord(outDir, STAGING_RESULT_FILE, record);
     return { record, failureOutput };
   };
 
@@ -327,8 +327,9 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
     const begun = now();
     const log = "identity.log";
     const exit = await captureStdout(settings.identity.command, workDir, env, limit.ms, encoding);
-    writeFileSync(
-      join(outDir, log),
+    writeInside(
+      outDir,
+      log,
       `${redact(exit.stderr)}\n（標準出力は照合にだけ使い、記録しません）\n`,
     );
     steps.push({
@@ -683,7 +684,7 @@ export async function retryStagingCleanup(
   const { settings, workDir, outDir, runnerEnv, name } = options;
   const now = options.now ?? Date.now;
   const at = new Date(now()).toISOString();
-  mkdirSync(outDir, { recursive: true });
+  makeDirInside(dirname(outDir), outDir);
   const skipped = (reason: string): StagingCleanupRetry => ({
     at,
     status: "skipped",
@@ -705,8 +706,7 @@ export async function retryStagingCleanup(
       `ステージングの認証情報の別名がランナーの環境にありません: ${missing.join("、")}`,
     );
   }
-  const evidenceDir = join(outDir, STAGING_EVIDENCE_DIR);
-  mkdirSync(evidenceDir, { recursive: true });
+  const evidenceDir = makeDirInside(outDir, STAGING_EVIDENCE_DIR);
   const env = stagingEnv(values, runnerEnv, name, evidenceDir);
   const redact = stagingRedactor(values, env);
   const encoding = outputEncodingOf(options);
@@ -717,8 +717,9 @@ export async function retryStagingCleanup(
     settings.cleanupTimeoutMinutes * 60_000,
     encoding,
   );
-  writeFileSync(
-    join(outDir, "identity.log"),
+  writeInside(
+    outDir,
+    "identity.log",
     `${redact(exit.stderr)}\n（標準出力は照合にだけ使い、記録しません）\n`,
   );
   if (exit.exitCode !== 0 || exit.spawnError !== null || exit.timedOut) {

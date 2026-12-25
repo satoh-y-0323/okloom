@@ -10,7 +10,7 @@
  * PR・Issue・監査ログには触れない。
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Output } from "./cli.ts";
 import { withheldTokensNote } from "./cloud-env.ts";
@@ -20,6 +20,7 @@ import { withoutCredentials } from "./investigation.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { parseRunRecord, RUN_RECORD_FILE, type RunRecord } from "./records.ts";
+import { writeJsonRecord } from "./safe-write.ts";
 import {
   retryStagingCleanup,
   type StagingCleanupRetry,
@@ -221,5 +222,5 @@ function recordRetry(runDir: string, retry: StagingCleanupRetry): void {
   }
   const parsed = parseRunRecord(raw);
   if (!parsed.ok) throw new Error(`書き換えた run.json の形が崩れました: ${parsed.reason}`);
-  writeFileSync(file, `${JSON.stringify(raw, null, 2)}\n`);
+  writeJsonRecord(runDir, RUN_RECORD_FILE, raw);
 }

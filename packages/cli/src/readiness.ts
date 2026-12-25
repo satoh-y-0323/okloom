@@ -19,10 +19,9 @@ import {
   rmSync,
   statSync,
   utimesSync,
-  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { join, relative } from "node:path";
 import { dependencyFiles } from "./approval.ts";
 import type {
   Candidate,
@@ -58,6 +57,7 @@ import {
   LANGUAGE_BUILD_OUTPUTS,
   nestedProjectDirs,
 } from "./project-markers.ts";
+import { writeJsonInside } from "./safe-write.ts";
 import type { CommandWrapper } from "./sandbox.ts";
 import type { SandboxEnforceCheck } from "./sandbox-enforce.ts";
 import type { Observer, SandboxObservation } from "./sandbox-observe.ts";
@@ -1300,9 +1300,7 @@ export function readinessFilePath(root: string): string {
 }
 
 export function writeReadinessFile(root: string, file: ReadinessFile): void {
-  const path = readinessFilePath(root);
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, `${JSON.stringify(file, null, 2)}\n`);
+  writeJsonInside(root, READINESS_FILE, file);
 }
 
 type Result<T> =

@@ -53,7 +53,12 @@ function makeRepo(
 }
 
 function envOf(base: string, extra: Record<string, string> = {}) {
-  return { OKLOOM_RUN_ID: "run-1", OKLOOM_BASE_COMMIT: base, ...extra };
+  return {
+    OKLOOM_RUN_ID: "run-1",
+    OKLOOM_BASE_COMMIT: base,
+    OKLOOM_HOOK_RECORDS: "hooks",
+    ...extra,
+  };
 }
 
 function input(cwd: string, sessionId = "session-1") {
@@ -283,12 +288,22 @@ test("worktree から動かしても、回数は共通の場所に置く", async
   // 評価セットの採点（OKLOOM_EVAL_ID）なら、採点の置き場所に書く（M4 #116）
   assert.equal(
     stateDirOf(worktree, "run-1", "e-1"),
-    join(stateDirOf(repo, "run-1"), "..", "..", "evals", "e-1", "runs", "run-1"),
+    join(stateDirOf(repo, "run-1"), "..", "..", "..", "evals", "e-1", "runs", "run-1", "hooks"),
   );
   writeFileSync(join(worktree, "new.txt"), "x");
   const output = await runStopHook(input(worktree), { env: envOf(base) });
   assert.ok("decision" in output);
   assert.equal(events(repo).length, 1);
+});
+
+test("記録の置き場所を伝えない前の版のランナーでは、前の版と同じ、実行記録のすぐ下に書く（#439）", async () => {
+  const { repo, base } = makeRepo();
+  writeFileSync(join(repo, "new.txt"), "x");
+  const { OKLOOM_HOOK_RECORDS: _, ...env } = envOf(base);
+  assert.ok("decision" in (await runStopHook(input(repo), { env })));
+  const runDir = join(stateDirOf(repo, "run-1"), "..");
+  assert.equal(existsSync(join(runDir, "stop-hook.jsonl")), true);
+  assert.equal(existsSync(join(runDir, "hooks")), false);
 });
 
 test("設定を読めないときは、止めずに理由を見せて記録する", async () => {
@@ -454,7 +469,7 @@ test("新規アプリの骨組み（OKLOOM_SCAFFOLD）では、設定がなく�
   const env = envOf(git(repo, "rev-parse", "HEAD"), { OKLOOM_SCAFFOLD: "1" });
   assert.deepEqual(await runStopHook(input(repo), { env }), {});
   const file = join(stateDirOf(repo, "run-1", null, null, null, true), "stop-hook.jsonl");
-  assert.match(file.split("\\").join("/"), /okloom\/scaffold\/run-1\/stop-hook\.jsonl$/);
+  assert.match(file.split("\\").join("/"), /okloom\/scaffold\/run-1\/hooks\/stop-hook\.jsonl$/);
   assert.equal(readFileSync(file, "utf8").split("\n").filter(Boolean).length, 1);
   assert.equal(existsSync(stateDirOf(repo, "run-1")), false);
   writeFileSync(join(repo, "package.json"), "{}");
@@ -488,7 +503,7 @@ test("最初の E2E（OKLOOM_FIRST_E2E）では、設定の check を動かさ�
   const env = envOf(base, { OKLOOM_FIRST_E2E: "1" });
   assert.deepEqual(await runStopHook(input(repo), { env }), {});
   const file = join(stateDirOf(repo, "run-1", null, null, null, false, true), "stop-hook.jsonl");
-  assert.match(file.split("\\").join("/"), /okloom\/first-e2e\/run-1\/stop-hook\.jsonl$/);
+  assert.match(file.split("\\").join("/"), /okloom\/first-e2e\/run-1\/hooks\/stop-hook\.jsonl$/);
   assert.ok(existsSync(file));
   writeFileSync(join(repo, "left.mjs"), "x");
   const output = await runStopHook(input(repo), { env });

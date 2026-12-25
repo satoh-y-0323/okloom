@@ -21,6 +21,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Mode, SandboxOutsideStage, SandboxSettings } from "./config.ts";
+import { HOOK_RECORDS_DIR } from "./config.ts";
 import {
   type LockFiles,
   type LockReader,
@@ -30,6 +31,7 @@ import {
   lockReaderOf,
   readLockFiles,
 } from "./lock-hosts.ts";
+import { makeDirInside } from "./safe-write.ts";
 import {
   type CacheStore,
   type CacheUse,
@@ -199,6 +201,8 @@ export type WrappedCommand = {
 export type CommandWrapper = {
   /** サンドボックスの中で動かすか。設定の sandbox.outside の段なら false（包まずに、サンドボックスの外で動かしたことだけを記録する） */
   readonly inside: boolean;
+  /** 書ける場所を絞るか（enforce）。省略時は絞らない */
+  readonly limitsWrites?: boolean;
   wrap(command: string): Promise<WrappedCommand>;
 };
 
@@ -283,7 +287,7 @@ export type OpenSandboxOptions = {
   /** パックの lock ファイルを読む口（#421）。省略時は projectAbs のディスクの上のもの */
   readonly readLock?: LockReader;
   readonly env: NodeJS.ProcessEnv;
-  /** 実行記録の置き場所。作業役と評価役の hook が記録を書く */
+  /** 実行記録の置き場所。作業役と評価役の hook の記録（中の hooks/）だけを、中から書けるようにする */
   readonly runDir?: string;
   /** 前のセッションが残した依存のキャッシュの元を使う（`okloom eval` の採点。#407） */
   readonly reuseCache?: boolean;
@@ -1070,9 +1074,12 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     mode === "enforce" &&
     writable.some((root) => isInsidePath(realOrSelf(options.cwd ?? process.cwd()), root));
   const claudeDir = claudeHome(options.env);
+  // 実行記録のうち、中から書けるのは hook の記録だけ（#439）。srt はまだない場所への許可を飛ばすので、先に作る
+  const hookRecords =
+    options.runDir === undefined ? null : makeDirInside(options.runDir, HOOK_RECORDS_DIR);
   const claudeWritable = [
     ...CLAUDE_WRITABLE.map((name) => join(claudeDir, name)),
-    ...(options.runDir === undefined ? [] : [realOrSelf(options.runDir)]),
+    ...(hookRecords === null ? [] : [realOrSelf(hookRecords)]),
     join(home, ".local", "state", "claude"),
     join(home, ".cache", "claude-cli-nodejs"),
     ...(platform === "darwin" ? [join(home, "Library", "Caches", "claude-cli-nodejs")] : []),
@@ -1332,6 +1339,7 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
     ];
     return {
       inside: true,
+      limitsWrites: mode === "enforce",
       wrap: async (command) => {
         const id = randomBytes(16).toString("base64url");
         if (mode === "enforce") ensureSrtTmpdir();

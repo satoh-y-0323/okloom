@@ -510,8 +510,8 @@ function registeredWorktree(
 }
 
 /** Okloom のホームの、worktree の置き場所（<ホーム>/repos/<リポジトリ>/worktrees/）の中か。run.ts の repoStateDir と同じ */
-function inOkloomHome(path: string): boolean {
-  const home = canonical(resolve(process.env.OKLOOM_HOME || join(homedir(), ".okloom")));
+export function inOkloomHome(path: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const home = canonical(resolve(env.OKLOOM_HOME || join(homedir(), ".okloom")));
   const real = canonical(path);
   if (home === null || real === null || !isInside(join(home, "repos"), real)) return false;
   const parts = relative(join(home, "repos"), real).split(sep);

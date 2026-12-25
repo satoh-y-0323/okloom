@@ -22,6 +22,7 @@ import { pruneEntry } from "./prune.ts";
 import { readyCommand } from "./ready.ts";
 import { rulesEntry } from "./rules.ts";
 import { retryCommand, runCommand } from "./run.ts";
+import { UnsafePathError } from "./safe-write.ts";
 import { securityEntry } from "./security.ts";
 import { resumeCommand, stopCommand } from "./stop.ts";
 import { upperSendCommand } from "./summary-send.ts";
@@ -234,5 +235,12 @@ export async function main(
       return 1;
     }
   }
-  return run(args, nodeVersion, output);
+  try {
+    return await run(args, nodeVersion, output);
+  } catch (error) {
+    // 書く場所を直せば動くので、失敗した位置ではなく理由を示す（docs/decisions.md「#439」）
+    if (!(error instanceof UnsafePathError)) throw error;
+    output.stderr(`okloom: ${error.message}\n`);
+    return 1;
+  }
 }

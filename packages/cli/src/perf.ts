@@ -9,12 +9,13 @@
  * p < 0.05、かつ悪化させてはいけない指標の中央値が許す幅を超えて悪くならないときだけ。合否は測った値で決め、
  * 経った時間には頼らない（wallMs を目標にするのは利用者の選び方で、テストでは数える指標と偽の測定値を使う）。
  */
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { arch, cpus, platform, totalmem } from "node:os";
 import { join } from "node:path";
 import { PERF_BUILTIN_METRIC, type PerfDirection, type PerfSettings } from "./config.ts";
 import { type CommandExit, executeCommand } from "./gate.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
+import { makeDirInside } from "./safe-write.ts";
 import type { CommandWrapper, SandboxSession } from "./sandbox.ts";
 
 /** 比較ごとの出力先（`perf-<n>/`）に書く、判定と回ごとの値 */
@@ -436,7 +437,7 @@ export async function measurePerf(input: {
       input.outputEncoding === undefined ? systemFallbackEncoding() : input.outputEncoding,
     );
   const now = input.now ?? (() => performance.now());
-  mkdirSync(join(outDir, PERF_RESULTS_DIR), { recursive: true });
+  makeDirInside(outDir, PERF_RESULTS_DIR);
   const required = reportedMetrics(settings);
   const runs: PerfRun[] = [];
   const order: string[] = [];

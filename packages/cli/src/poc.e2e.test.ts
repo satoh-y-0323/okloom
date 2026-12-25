@@ -163,9 +163,23 @@ function retry(): FakeRun {
   };
 }
 
+/** worktree の外のファイル。試作の証拠の名前でも見えるようにする（#439） */
+const outsideFile = join(workDir, "outside.txt");
+writeFileSync(outsideFile, "keep\n");
+/** 検証ゲートの後に、証拠を外のファイルへのハードリンクに替える */
+const AFTER_GATE = [
+  process.execPath,
+  "-e",
+  `const fs = require("node:fs");
+fs.rmSync("poc/evidence/screen.png");
+fs.linkSync(${JSON.stringify(outsideFile)}, "poc/evidence/screen.png");
+`,
+];
+
 /** 評価役の 1 回分：PoC の完了条件（作業役がスモークテストを書くときは 6 つ、ほかは 5 つ）をすべて pass にする */
-function evaluator(summary: string, count = 6): FakeRun {
+function evaluator(summary: string, count = 6, commands: string[][] = []): FakeRun {
   return {
+    commands,
     expect: { agent: "okloom:evaluator", promptIncludes: ["poc/evidence/metrics.json"] },
     structuredOutput: {
       criteria: Array.from({ length: count }, (_, i) => i + 1).map((index) => ({
@@ -233,7 +247,10 @@ writeFileSync(
   JSON.stringify({
     runs: [],
     byPrompt: {
-      "案 A「素の HTML」": [prototype("素の HTML", 120), evaluator("素の HTML は速く表示した")],
+      "案 A「素の HTML」": [
+        prototype("素の HTML", 120),
+        evaluator("素の HTML は速く表示した", 6, [AFTER_GATE]),
+      ],
       // Issue にスモークテストを書いた PoC：B の試作はスモークテストに落ち続け、やり直しの上限で作れなかったとなる
       "案 A「表で出す」": [issuePrototype("表で出す", true), evaluator("表で出した", 5)],
       "案 B「壊れた試作」": [issuePrototype("壊れた試作", false), retry(), retry()],
@@ -297,6 +314,14 @@ test("PoC の Issue から、案ごとの試作を別々のブランチで作り
   ]) {
     assert.ok(files.includes(path), `${path} が ${a} にありません: ${files.join(", ")}`);
   }
+
+  // 証拠のコミットに入るのは、検証ゲートで集めた証拠だけ。外のファイルは変わらない
+  assert.deepEqual(git(["diff", "--name-only", `${a}~1`, a], remote).split("\n"), [
+    "poc/evidence/metrics.json",
+    "poc/evidence/screen.png",
+  ]);
+  assert.equal(git(["cat-file", "-s", `${a}:poc/evidence/screen.png`], remote), "8");
+  assert.equal(readFileSync(outsideFile, "utf8"), "keep\n");
 
   // 比べた結果のコメント
   const issue = issueOf(7);
@@ -412,6 +437,59 @@ test("捨てる日を過ぎた試作は、ブランチを片付けて、選ば�
   assert.ok(issue.labels.includes(LABEL_POC_DISCARDED), issue.labels.join(", "));
   assert.ok(issue.labels.includes(LABEL_NEEDS_HUMAN), issue.labels.join(", "));
   assert.match((issue.comments ?? []).at(-1) ?? "", /okloom\/poc-8-a-old/);
+});
+
+test("捨てる日を過ぎても、利用者が取り出した試作と、手元で進めたブランチは残して知らせる", () => {
+  setState((value) => {
+    for (const number of [12, 13])
+      value.issues.push({
+        number,
+        title: "手元で見ている PoC",
+        body: POC_BODY.replace("2099-12-31", "2000-01-01"),
+        labels: [LABEL_POC, LABEL_POC_READY],
+      });
+  });
+  const taken = join(workDir, "taken");
+  git(["worktree", "add", "--quiet", "-b", "okloom/poc-12-a-x", taken, mainCommit], user);
+  writeFileSync(join(taken, "memo.txt"), "未コミットのメモ\n");
+  const first = poc("--issue", "12");
+  assert.equal(readFileSync(join(taken, "memo.txt"), "utf8"), "未コミットのメモ\n", first.detail);
+  assert.match(first.stdout, /残しました.*okloom\/poc-12-a-x/, first.detail);
+  // 消し方も、手元のパスのまま端末にだけ出す
+  assert.match(
+    first.stdout,
+    /取り出した worktree を片付ける のあと git branch -D okloom\/poc-12-a-x/,
+    first.detail,
+  );
+  assert.equal(git(["rev-parse", "okloom/poc-12-a-x"], user), mainCommit);
+  const comment = (issueOf(12).comments ?? []).at(-1) ?? "";
+  assert.match(comment, /okloom\/poc-12-a-x/);
+  assert.ok(!comment.includes("taken"), comment);
+  git(["worktree", "remove", "--force", taken], user);
+
+  // 手元で進め、push していないブランチ
+  const id = git(
+    ["commit-tree", `${mainCommit}^{tree}`, "-p", mainCommit, "-m", "手元の続き"],
+    user,
+  );
+  git(["branch", "okloom/poc-13-a-x", id], user);
+  git(["branch", "okloom/poc-13-b-x", mainCommit], user);
+  git(["push", "--quiet", "origin", `${mainCommit}:refs/heads/okloom/poc-13-a-x`], user);
+  git(["push", "--quiet", "origin", `${id}:refs/heads/okloom/poc-13-b-x`], user);
+  const second = poc("--issue", "13");
+  assert.equal(git(["rev-parse", "okloom/poc-13-a-x"], user), id, second.detail);
+  assert.deepEqual(
+    git(["for-each-ref", "--format=%(refname:short)", "refs/heads/okloom/poc-13-*"], user),
+    "okloom/poc-13-a-x",
+  );
+  assert.deepEqual(
+    remoteBranches().filter((name) => name.includes("poc-13-")),
+    ["okloom/poc-13-b-x"],
+    "origin で進んだブランチも残す",
+  );
+  assert.match(second.stdout, /残しました.*okloom\/poc-13-a-x/, second.detail);
+  assert.match(second.stdout, /git branch -D okloom\/poc-13-a-x/, second.detail);
+  assert.match(second.stdout, /git push origin --delete okloom\/poc-13-b-x/, second.detail);
 });
 
 test("Issue に書いたスモークテストをすべての案で動かし、作れなかった試作もコミットがあれば push して表に載せる", () => {

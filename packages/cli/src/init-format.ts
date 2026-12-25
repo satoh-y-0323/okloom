@@ -10,11 +10,13 @@
  * 写して整形し、整形した後の値が Okloom の書いた値と同じときだけ、整形した中身を手元に書く。コマンドがない・
  * 落ちた・値が変わったときは、Okloom の書き方のまま残す。worktree の中のほかのファイルの変更は、worktree ごと消える。
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { REWRITES_REASON } from "./command-discovery.ts";
 import { type Executor, outcomeOf, type ProjectReport, verdictLabel } from "./readiness.ts";
+import { isPlainFileInside } from "./real-path.ts";
+import { realRoot, writeInside } from "./safe-write.ts";
 
 export type FormatInitFilesOptions = {
   /** init をかけたディレクトリ（手元） */
@@ -56,9 +58,7 @@ export async function formatInitFiles(options: FormatInitFilesOptions): Promise<
   for (const file of targets) {
     const text = readFileSync(join(localDir, file), "utf8");
     written.set(file, text);
-    const target = join(worktreeDir, file);
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, text);
+    writeInside(worktreeDir, file, text);
   }
   const failed: string[] = [];
   for (const project of projects) {
@@ -73,12 +73,14 @@ export async function formatInitFiles(options: FormatInitFilesOptions): Promise<
   const kept: string[] = [];
   for (const file of targets) {
     const ours = written.get(file) as string;
-    const theirs = readFileSync(join(worktreeDir, file), "utf8");
+    // 整形のコマンドがリンクなどに替えたものは読まない
+    const made = join(worktreeDir, file);
+    const theirs = isPlainFileInside(worktreeDir, made) ? readFileSync(made, "utf8") : "";
     if (theirs === ours) continue;
     const a = readJson(ours);
     const b = readJson(theirs);
     if (a.ok && b.ok && isDeepStrictEqual(a.value, b.value)) {
-      writeFileSync(join(localDir, file), theirs);
+      writeInside(realRoot(localDir), file, theirs);
       formatted.push(file);
     } else {
       kept.push(file);

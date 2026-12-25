@@ -16,16 +16,7 @@
  * 作業役に渡すスキルのプラグインの組み立て（buildPackSkillsPlugin）と、`okloom tech` に渡す推奨スタック（任意の
  * `stacks.json`。形は tech.ts の parsePackStacks）を層の順に読む readPackStacksAtRef を持つ。
  */
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -48,8 +39,10 @@ import {
   type PackMergeRule,
   PROJECT_LAYER,
   packDirInRepo,
+  packNameProblem,
   packVersionDirInRepo,
   packVersionOf,
+  packVersionProblem,
   parsePackEntry,
   type ResolvedConfig,
   readResolvedConfigAtRef,
@@ -58,7 +51,9 @@ import {
 } from "./config.ts";
 import { readAtCommit } from "./git.ts";
 import { checkSkillFile } from "./project-layer.ts";
+import { isLink } from "./real-path.ts";
 import { PACK_RULE_CHECKS_FILE, parseRuleChecks } from "./rule-checks.ts";
+import { freshDirInside, UnsafePathError, writeInside, writeJsonInside } from "./safe-write.ts";
 import { type OrgStack, PACK_STACKS_FILE, parsePackStacks } from "./tech.ts";
 import { mustRunGit } from "./worktree-guard.ts";
 
@@ -162,12 +157,67 @@ export function withoutCredentials(url: string): string {
   return url.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/]*@/i, "$1");
 }
 
-/** パックのリポジトリの中身（パスと中身）の誤り。add・update・validate が使う */
-export function packContentProblems(files: ReadonlyMap<string, Buffer>): {
+/**
+ * Windows が装置の名前として扱い、拡張子を付けてもファイルにできない名前
+ * （https://learn.microsoft.com/windows/win32/fileio/naming-a-file 2026-12-25）と、コンソールの名前（CONIN$・CONOUT$）
+ */
+const RESERVED_FILE_NAME = /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])[ ]*(?:\.|$)/i;
+
+/**
+ * ファイルかディレクトリの 1 つの名前を、Windows・macOS・Linux のどこでも同じ名前で作れない理由。作れれば undefined。
+ * 1 つの OS で確かめたパックが、ほかの OS で別の場所や別の名前に写されないように使う（docs/decisions.md「#439」）
+ */
+function fileNameProblem(name: string): string | undefined {
+  if (name === "" || name === "." || name === "..") return "空の名前・.・.. は使えません";
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: 制御文字を断るため
+  const bad = /[\u0000-\u001f<>:"/\\|?*]/.exec(name);
+  if (bad !== null) return `Windows で使えない文字があります（${JSON.stringify(bad[0])}）`;
+  if (/[. ]$/.test(name)) return "末尾の . と空白は、Windows では落ちます";
+  if (RESERVED_FILE_NAME.test(name)) return "Windows では装置の名前なので、ファイルにできません";
+  return undefined;
+}
+
+/** パックのファイルのパスのうち、どの OS でも同じ場所に写せないもの */
+function packPathProblems(paths: Iterable<string>): string[] {
+  const problems: string[] = [];
+  /** 大文字小文字と文字の組み立て方の違いをそろえたパス → 先に見たパス */
+  const seen = new Map<string, string>([[PACK_SOURCE_FILE, PACK_SOURCE_FILE]]);
+  for (const path of paths) {
+    const parts = path.split("/");
+    for (const [index, part] of parts.entries()) {
+      const problem = part.toLowerCase() === ".git" ? ".git は使えません" : fileNameProblem(part);
+      if (problem !== undefined) {
+        problems.push(`${JSON.stringify(path)}: ファイルの名前を写せません（${problem}）`);
+        break;
+      }
+      const until = parts.slice(0, index + 1).join("/");
+      const key = until.normalize("NFC").toLowerCase();
+      const same = seen.get(key) ?? until;
+      seen.set(key, same);
+      if (same !== until) {
+        problems.push(
+          `${path}: ${same} と、大文字小文字か文字の組み立て方だけが違います（同じファイルになる OS があります）`,
+        );
+        break;
+      }
+    }
+  }
+  return problems;
+}
+
+/**
+ * パックのリポジトリの中身（パスと中身）の誤り。取り込む前（add・update・validate）は、名前・版・ファイルの名前を
+ * どの OS でも同じ場所に写せるかも確かめる（portable）。すでに取り込んだ写しを読むときは確かめず、いままで使えていた
+ * パックで止まらないようにする（docs/decisions.md「#439」）
+ */
+export function packContentProblems(
+  files: ReadonlyMap<string, Buffer>,
+  portable: boolean,
+): {
   readonly pack: OrgPack | null;
   readonly problems: readonly string[];
 } {
-  const problems: string[] = [];
+  const problems: string[] = portable ? packPathProblems(files.keys()) : [];
   const text = (path: string) =>
     files
       .get(path)
@@ -186,8 +236,21 @@ export function packContentProblems(files: ReadonlyMap<string, Buffer>): {
     }
     if (value !== undefined) {
       const validated = validatePack(value);
-      if (validated.ok) pack = validated.pack;
-      else problems.push(...validated.problems.map((p) => `${PACK_FILE}: ${p}`));
+      if (validated.ok) {
+        pack = validated.pack;
+        for (const [key, name] of portable
+          ? ([
+              ["name", pack.name],
+              ["release", pack.release],
+            ] as const)
+          : []) {
+          const problem = name === null ? undefined : fileNameProblem(name);
+          if (problem !== undefined)
+            problems.push(
+              `${PACK_FILE}: ${key}: ${name}: ディレクトリの名前にできません（${problem}）`,
+            );
+        }
+      } else problems.push(...validated.problems.map((p) => `${PACK_FILE}: ${p}`));
     }
   }
   const checks = text(PACK_RULE_CHECKS_FILE);
@@ -294,7 +357,7 @@ export function fetchPack(source: string, ref: string, git: GitRun = gitText): F
       .filter((path) => path !== "" && path !== PACK_SOURCE_FILE);
     const files = new Map<string, Buffer>();
     for (const path of listed) files.set(path, fileBytes(commit, path, clone));
-    const checked = packContentProblems(files);
+    const checked = packContentProblems(files, true);
     if (checked.pack === null || checked.problems.length > 0) {
       return {
         ok: false,
@@ -307,19 +370,16 @@ export function fetchPack(source: string, ref: string, git: GitRun = gitText): F
   }
 }
 
-/** 写した先を作り直す */
+/** root の中の写した先（dest）を作り直す */
 export function writePack(
+  root: string,
   dest: string,
   files: ReadonlyMap<string, Buffer>,
   source: PackSource,
 ): void {
-  rmSync(dest, { recursive: true, force: true, maxRetries: 3 });
-  for (const [path, content] of files) {
-    const target = join(dest, ...path.split("/"));
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, content);
-  }
-  writeFileSync(join(dest, PACK_SOURCE_FILE), `${JSON.stringify(source, null, 2)}\n`);
+  freshDirInside(root, dest);
+  for (const [path, content] of files) writeInside(root, join(dest, path), content);
+  writeJsonInside(root, join(dest, PACK_SOURCE_FILE), source);
 }
 
 function repoTop(cwd: string, git: GitRun): string {
@@ -410,7 +470,11 @@ export function packCommand(
         break;
     }
   } catch (error) {
-    if (error instanceof ConfigError || error instanceof PackError) {
+    if (
+      error instanceof ConfigError ||
+      error instanceof PackError ||
+      error instanceof UnsafePathError
+    ) {
       output.stderr(`okloom pack: ${error.message}\n`);
       return 1;
     }
@@ -422,6 +486,26 @@ export function packCommand(
 
 /** 利用者に理由を示して止まる失敗 */
 export class PackError extends Error {}
+
+/** portable は、新しく写す（update）ときの確かめ（packContentProblems） */
+function checkPackName(name: string, portable = false): void {
+  const problem = packNameProblem(name) ?? (portable ? fileNameProblem(name) : undefined);
+  if (problem !== undefined)
+    throw new PackError(`パックの名前 ${JSON.stringify(name)}: ${problem}`);
+}
+
+/** root から path までの途中と path がリンクなら、消さずに止まる。消す前に使う */
+function assertNoLinkedPath(root: string, path: string): void {
+  let current = root;
+  for (const part of path.split("/")) {
+    current = join(current, part);
+    if (isLink(current)) {
+      throw new PackError(
+        `${relative(root, current).replaceAll("\\", "/")} がリンクなので、何も消さずに止めました。ふつうのディレクトリに戻してください`,
+      );
+    }
+  }
+}
 
 /** 写してある版と、その出どころ（写した時刻の古い順） */
 export type CopiedVersion = { readonly version: string; readonly source: PackSource | null };
@@ -554,7 +638,7 @@ function repin(
     const from = packEntryIn(project.text, name) as string;
     const to = formatPackEntry({ name, version: versionOf(project) });
     if (from === to) continue;
-    writeFileSync(join(top, ...project.path.split("/")), rewritePackEntry(project.text, name, to));
+    writeInside(top, project.path, rewritePackEntry(project.text, name, to));
     changes.push({ projectDir: project.projectDir, from, to });
   }
   return changes;
@@ -585,6 +669,7 @@ function copyPack(
   let ref = values.ref ?? "HEAD";
   let expectedName: string | undefined;
   if (sub === "update") {
+    checkPackName(target, true);
     expectedName = target;
     const recorded = copiedVersions(top, target)
       .map((copied) => copied.source)
@@ -642,7 +727,7 @@ function copyPack(
   }
   const release = fetched.pack.release === null ? "" : `（版 ${fetched.pack.release}）`;
   if (same === undefined) {
-    writePack(dest, fetched.files, {
+    writePack(top, dest, fetched.files, {
       version: SOURCE_VERSION,
       url: withoutCredentials(source),
       ref,
@@ -697,6 +782,12 @@ function reportChanges(
 }
 
 function rollbackPack(name: string, values: PackOptions, cwd: string, output: Output): number {
+  checkPackName(name);
+  if (values.to !== undefined) {
+    const problem = packVersionProblem(values.to);
+    if (problem !== undefined)
+      throw new PackError(`--to の ${JSON.stringify(values.to)}: ${problem}`);
+  }
   const top = repoTop(cwd, gitText);
   const { targets } = targetProjects(top, name, values.projects);
   if (targets.length === 0) {
@@ -733,12 +824,21 @@ function rollbackPack(name: string, values: PackOptions, cwd: string, output: Ou
 }
 
 function prunePacks(only: string | undefined, cwd: string, output: Output): number {
+  if (only !== undefined) checkPackName(only);
   const top = repoTop(cwd, gitText);
+  assertNoLinkedPath(top, only === undefined ? PACKS_DIR : packDirInRepo(only));
   const names = only === undefined ? listSubdirs(join(top, ...PACKS_DIR.split("/"))) : [only];
   const configs = projectConfigs(top);
   let removed = 0;
+  const keep = (dir: string, why: string): void =>
+    output.stderr(`okloom pack prune: ${dir}/ は${why}ので、残しました\n`);
   for (const name of names.sort()) {
-    const versions = copiedVersions(top, name).map((c) => c.version);
+    if (packNameProblem(name) !== undefined) {
+      keep(packDirInRepo(name), "パックの名前の形ではない");
+      continue;
+    }
+    const copies = copiedVersions(top, name);
+    const versions = copies.map((c) => c.version);
     const used = new Set<string>();
     for (const config of configs) {
       const entry = packEntryIn(config.text, name);
@@ -753,7 +853,15 @@ function prunePacks(only: string | undefined, cwd: string, output: Output): numb
         });
       }
     }
-    for (const version of versions.filter((v) => !used.has(v))) {
+    for (const { version, source } of copies) {
+      if (used.has(version)) continue;
+      if (source === null || packVersionProblem(version) !== undefined) {
+        keep(
+          packVersionDirInRepo(name, version),
+          `okloom pack add で写したものと確かめられない（${PACK_SOURCE_FILE} がないか読めないか、版の形ではない）`,
+        );
+        continue;
+      }
       rmSync(join(top, ...packVersionDirInRepo(name, version).split("/")), {
         recursive: true,
         force: true,
@@ -905,7 +1013,7 @@ function validatePackDir(dir: string, output: Output): number {
     output.stderr(`okloom pack validate: ディレクトリがありません: ${dir}\n`);
     return 1;
   }
-  const checked = packContentProblems(readDirFiles(dir));
+  const checked = packContentProblems(readDirFiles(dir), true);
   if (checked.pack === null || checked.problems.length > 0) {
     output.stderr(
       `okloom pack validate: パックの中身が正しくありません:\n${checked.problems.map((p) => `  - ${p}\n`).join("")}`,
@@ -973,31 +1081,20 @@ export function buildPackSkillsPlugin(options: {
     ([name]) => !projectSkillDirs.some((dir) => exists(`${dir}/${name}/SKILL.md`)),
   );
   if (skills.length === 0) return null;
-  rmSync(options.outDir, { recursive: true, force: true, maxRetries: 3 });
-  mkdirSync(join(options.outDir, ".claude-plugin"), { recursive: true });
-  writeFileSync(
-    join(options.outDir, ".claude-plugin", "plugin.json"),
-    `${JSON.stringify(
-      {
-        name: PACK_SKILLS_PLUGIN,
-        version: "0.0.0",
-        description: "Okloom が組織パックのスキルを重ねて組んだもの（実行ごとに作る）",
-      },
-      null,
-      2,
-    )}\n`,
-  );
+  freshDirInside(dirname(options.outDir), options.outDir);
+  writeJsonInside(options.outDir, ".claude-plugin/plugin.json", {
+    name: PACK_SKILLS_PLUGIN,
+    version: "0.0.0",
+    description: "Okloom が組織パックのスキルを重ねて組んだもの（実行ごとに作る）",
+  });
   for (const [name, { packDir, files }] of skills) {
     const base = `${packDir}/${PACK_SKILLS_DIR}/${name}/`;
     for (const path of files) {
-      const target = join(
+      writeInside(
         options.outDir,
-        PACK_SKILLS_DIR,
-        name,
-        ...path.slice(base.length).split("/"),
+        `${PACK_SKILLS_DIR}/${name}/${path.slice(base.length)}`,
+        fileBytes(ref, path, repoDir),
       );
-      mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, fileBytes(ref, path, repoDir));
     }
   }
   return { dir: options.outDir, skills: skills.map(([name]) => name).sort() };
@@ -1075,6 +1172,7 @@ export function overlayPack(options: {
   readonly dir: string | null;
 }): { readonly entry: string | null; readonly paths: readonly string[] } {
   const { worktree, name } = options;
+  assertNoLinkedPath(worktree, packDirInRepo(name));
   rmSync(join(worktree, ...packDirInRepo(name).split("/")), {
     recursive: true,
     force: true,
@@ -1085,6 +1183,7 @@ export function overlayPack(options: {
     const files = readDirFiles(options.dir);
     const checked = packContentProblems(
       new Map([...files].filter(([path]) => path !== PACK_SOURCE_FILE)),
+      false,
     );
     if (checked.pack === null || checked.problems.length > 0 || checked.pack.name !== name) {
       throw new PackError(
@@ -1100,12 +1199,8 @@ export function overlayPack(options: {
         `${options.dir} に release も出どころの記録（${PACK_SOURCE_FILE}）もありません`,
       );
     }
-    const dest = join(worktree, ...packVersionDirInRepo(name, version).split("/"));
-    for (const [path, content] of files) {
-      const target = join(dest, ...path.split("/"));
-      mkdirSync(dirname(target), { recursive: true });
-      writeFileSync(target, content);
-    }
+    for (const [path, content] of files)
+      writeInside(worktree, `${packVersionDirInRepo(name, version)}/${path}`, content);
     entry = formatPackEntry({ name, version });
   }
   const configPath = configPathInRepo(options.projectDir);
@@ -1123,6 +1218,6 @@ export function overlayPack(options: {
   if (entry !== null) packs.splice(at < 0 ? packs.length : at, 0, entry);
   const next: Record<string, unknown> = { ...value };
   if (packs.length > 0 || value.packs !== undefined) next.packs = packs;
-  writeFileSync(configFile, `${JSON.stringify(next, null, 2)}\n`);
+  writeJsonInside(worktree, configPath, next);
   return { entry, paths: [packDirInRepo(name), configPath] };
 }

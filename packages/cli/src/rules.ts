@@ -12,9 +12,9 @@
  * - `okloom rules check`：承認された自作のチェックを動かす（rule-checks.ts）
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, posix, resolve } from "node:path";
+import { join, posix, resolve } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { formatterCommands } from "./baseline-format.ts";
@@ -24,6 +24,7 @@ import { CONFIG_FILE, ConfigError, e2eTestsJudged, parseConfig } from "./config.
 import { LABEL_NEEDS_REVIEW } from "./forge.ts";
 import { openForge } from "./open-forge.ts";
 import { type Executor, inspectRepository, outcomeOf, shellExecutor } from "./readiness.ts";
+import { isPlainFileInside } from "./real-path.ts";
 import {
   formatViolations,
   listFiles,
@@ -48,6 +49,7 @@ import {
   renderRulesSkill,
   updateConfigText,
 } from "./rule-sorting.ts";
+import { writeInside } from "./safe-write.ts";
 import { runGit } from "./worktree-guard.ts";
 import { dropLinks, removeCreatedPath } from "./worktree-links.ts";
 import { discardScratchWorktree } from "./worktree-removal.ts";
@@ -136,13 +138,8 @@ function readText(path: string): string | null {
   return existsSync(path) ? readFileSync(path, "utf8") : null;
 }
 
-function writeText(path: string, text: string): void {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, text);
-}
-
 /** Okloom のファイルを書く（消す）。前の中身と比べて置き方を返す */
-function put(dir: string, path: string, text: string | null): RulesFile | null {
+function put(worktree: string, dir: string, path: string, text: string | null): RulesFile | null {
   const target = join(dir, path);
   const before = readText(target);
   if (text === null) {
@@ -152,7 +149,7 @@ function put(dir: string, path: string, text: string | null): RulesFile | null {
   }
   if (before !== null && before.replaceAll("\r\n", "\n") === text)
     return { path, placement: "unchanged" };
-  writeText(target, text);
+  writeInside(worktree, target, text);
   return { path, placement: before === null ? "create" : "updated" };
 }
 
@@ -195,7 +192,9 @@ async function formatOurs(
   const restored: string[] = [];
   for (const [file, text] of written) {
     if (!file.endsWith(".json")) continue;
-    const now = readFileSync(join(worktree, file), "utf8");
+    // 整形のコマンドがリンクなどに替えたものは読まない
+    const made = join(worktree, file);
+    const now = isPlainFileInside(worktree, made) ? readFileSync(made, "utf8") : "";
     let same = false;
     try {
       same = isDeepStrictEqual(JSON.parse(now), JSON.parse(text));
@@ -203,7 +202,7 @@ async function formatOurs(
       same = false;
     }
     if (!same) {
-      writeFileSync(join(worktree, file), text);
+      writeInside(worktree, file, text);
       restored.push(file);
     }
   }
@@ -315,7 +314,7 @@ export async function rulesCommand(options: RulesOptions, output: Output): Promi
       `作業ブランチ ${branch} を ${REMOTE}/${base}（${baseCommit.slice(0, 12)}）から作りました\n`,
     );
     const files: RulesFile[] = [];
-    const rulesFile = put(dir, RULES_FILE, rulesText.replaceAll("\r\n", "\n"));
+    const rulesFile = put(worktree, dir, RULES_FILE, rulesText.replaceAll("\r\n", "\n"));
     if (rulesFile !== null) files.push(rulesFile);
 
     output.stdout(`claude に ${rules.length} 件のルールを振り分けさせています（読み取りだけ）…\n`);
@@ -366,9 +365,10 @@ export async function rulesCommand(options: RulesOptions, output: Output): Promi
       proposal.checks.length > 0 || hadChecksFile
         ? renderRuleChecks(renderRuleChecksFile(proposal))
         : null;
-    const checksFile = put(dir, RULE_CHECKS_FILE, checksText);
+    const checksFile = put(worktree, dir, RULE_CHECKS_FILE, checksText);
     if (checksFile !== null) files.push(checksFile);
     const skillFile = put(
+      worktree,
       dir,
       RULES_SKILL_FILE,
       renderRulesSkill(proposal, now.toISOString().slice(0, 10)),
@@ -380,7 +380,7 @@ export async function rulesCommand(options: RulesOptions, output: Output): Promi
       return 1;
     }
     if (config.text !== null) {
-      writeText(join(dir, CONFIG_FILE), config.text);
+      writeInside(worktree, join(dir, CONFIG_FILE), config.text);
       files.push({ path: CONFIG_FILE, placement: "updated" });
     }
     const ours = files.map((f) => inRepo(info.rootInRepo, f.path));

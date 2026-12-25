@@ -21,15 +21,7 @@
  */
 
 import { spawn } from "node:child_process";
-import {
-  copyFileSync,
-  createWriteStream,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { BASE_FAILING_OK_TAG } from "./base-check.ts";
@@ -109,6 +101,7 @@ import {
   RunLog,
   repoStateDir,
 } from "./run.ts";
+import { copyInside, makeDirInside, openLog, writeInside } from "./safe-write.ts";
 import {
   type CommandWrapper,
   deniedCounts,
@@ -612,9 +605,7 @@ export function prepareFixtures(evalCase: EvalCase, worktree: string, workDir: s
   if (files.length === 0) return evalCase.base;
   if (evalCase.dir === undefined) throw new Error("事例のディレクトリがわかりません");
   for (const file of files) {
-    const to = join(workDir, file.to);
-    mkdirSync(dirname(to), { recursive: true });
-    copyFileSync(join(evalCase.dir, file.from), to);
+    copyInside(worktree, join(workDir, file.to), join(evalCase.dir, file.from));
     git(["add", "--force", "--", file.to], workDir);
   }
   git(
@@ -697,7 +688,7 @@ function applyInstructionRemovals(
   for (const [path, content] of changes) {
     const file = join(worktree, ...path.split("/"));
     if (content === null) rmSync(file, { force: true });
-    else writeFileSync(file, content);
+    else writeInside(worktree, file, content);
   }
   if (changes.size > 0) git(["add", "--all", "--force", "--", ...changes.keys()], worktree);
   git(
@@ -762,7 +753,7 @@ export function placeCheckFiles(
         inside(dirname(path));
         // 確かめのコマンドがリンクに替えていれば、リンクを外してから戻す
         if (content === null || !staysInside(worktree, path)) rmSync(path, { force: true });
-        if (content !== null) writeFileSync(path, content);
+        if (content !== null) writeInside(worktree, path, content);
       } catch (error) {
         failure ??= error;
       }
@@ -776,8 +767,7 @@ export function placeCheckFiles(
       const to = join(workDir, file.to);
       inside(to);
       saved.push({ path: to, content: existsSync(to) ? readFileSync(to) : null });
-      mkdirSync(dirname(to), { recursive: true });
-      copyFileSync(join(evalCase.dir, file.from), to);
+      copyInside(worktree, to, join(evalCase.dir, file.from));
     }
   } catch (error) {
     restore();
@@ -1170,7 +1160,7 @@ function spawnCheckCommand(
   timeoutMs: number,
 ): Promise<CommandOutput> {
   return new Promise((resolvePromise) => {
-    const log = createWriteStream(logPath);
+    const log = openLog(logPath);
     log.write(`$ ${command}\n`);
     // 検証ゲートのコマンドと同じく、クラウドと GitHub の認証情報とランナーの内部の変数を渡さない（#383）。採点は依存を
     // 取らないので、読み取り専用のトークンも渡さない（#418）
@@ -1255,8 +1245,7 @@ async function runChecks(context: CheckContext): Promise<{
     }
     return { checks: checks as CheckResult[], gradingCostUsd: null };
   }
-  const checksDir = join(runDir, EVAL_CHECKS_DIR);
-  mkdirSync(checksDir, { recursive: true });
+  const checksDir = makeDirInside(runDir, EVAL_CHECKS_DIR);
   const env = checkEnv(context.env);
   const { sandbox } = context;
   /** 通らなかった確かめ方と、そのコマンドのサンドボックスの記録の位置。止めた操作の数を理由に添える */
@@ -1778,10 +1767,7 @@ async function runCase(
     // 採点も、作業役のコミットのコードを動かす
     watchWorker(worktree, base);
     headCommit = git(["rev-parse", "HEAD"], worktree);
-    writeFileSync(
-      join(runDir, EVAL_DIFF_FILE),
-      gitRaw(["diff", "--binary", base, "HEAD"], worktree),
-    );
+    writeInside(runDir, EVAL_DIFF_FILE, gitRaw(["diff", "--binary", base, "HEAD"], worktree));
     // コミットしていない残りは確かめる前に捨てる（検証と同じく、コミットだけを見る）
     dropLinks(worktree);
     git(["reset", "--hard", "--quiet", "HEAD"], worktree);
@@ -1988,8 +1974,8 @@ async function execute(
   });
   const json = `${JSON.stringify(result, null, 2)}\n`;
   const table = formatEvalTable(result);
-  writeFileSync(join(evalDir, EVAL_RESULT_FILE), json);
-  writeFileSync(join(evalDir, EVAL_TABLE_FILE), table);
+  writeInside(evalDir, EVAL_RESULT_FILE, json);
+  writeInside(evalDir, EVAL_TABLE_FILE, table);
   if (options.out !== undefined) {
     const out = resolve(cwd, options.out);
     mkdirSync(out, { recursive: true });

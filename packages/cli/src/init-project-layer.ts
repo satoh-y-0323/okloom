@@ -12,17 +12,9 @@
  *   PR の本文に載せる
  */
 import { randomBytes } from "node:crypto";
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, posix } from "node:path";
+import { join, posix } from "node:path";
 import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { BASELINE_FILE, detectTarget, readBaselineFile } from "./baseline.ts";
 import { type ClaudeRun, runClaude } from "./claude.ts";
@@ -70,6 +62,7 @@ import {
   shellExecutor,
   verdictLabel,
 } from "./readiness.ts";
+import { makeDirInside, writeInside } from "./safe-write.ts";
 import { readStackFile, STACK_FILE, type StackFile } from "./stack.ts";
 import { repoViewOf } from "./stack-detect.ts";
 import { loadPacks, type StackPack } from "./stack-pack.ts";
@@ -290,13 +283,9 @@ function diffFiles(dir: string, oldPath: string, newPath: string): string {
   return (result.stdout ?? "").trim();
 }
 
-function writeText(path: string, text: string): void {
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, text);
-}
-
 /** 生成したものを置く。既存があれば書き換えずに案を置く */
 function place(
+  worktree: string,
   root: string,
   path: string,
   text: string,
@@ -304,7 +293,7 @@ function place(
 ): GeneratedFile {
   const target = join(root, path);
   if (!existsSync(target)) {
-    writeText(target, text);
+    writeInside(worktree, target, text);
     return { path, origin, placement: "create", proposalPath: null, diff: null };
   }
   if (readFileSync(target, "utf8").replaceAll("\r\n", "\n") === text) {
@@ -312,7 +301,7 @@ function place(
   }
   // リポジトリのルートに置くもの（障害用の Issue テンプレート）は、init をかけたディレクトリの外のことがある
   const proposalPath = posix.join(PROPOSALS_DIR, path.replace(/^(\.\.\/)+/, ""));
-  writeText(join(root, proposalPath), text);
+  writeInside(worktree, join(root, proposalPath), text);
   return {
     path,
     origin,
@@ -501,7 +490,7 @@ export async function projectLayerCommand(
   let pushed = false;
   try {
     const dir = info.rootInRepo === "." ? worktree : join(worktree, info.rootInRepo);
-    mkdirSync(dir, { recursive: true });
+    if (dir !== worktree) makeDirInside(worktree, dir);
     output.stdout(
       `作業ブランチ ${branch} を ${REMOTE}/${base}（${baseCommit.slice(0, 12)}）から作りました\n`,
     );
@@ -515,8 +504,7 @@ export async function projectLayerCommand(
       const same =
         existed && readFileSync(target, "utf8") === readFileSync(join(options.root, file), "utf8");
       if (!same) {
-        mkdirSync(dirname(target), { recursive: true });
-        copyFileSync(join(options.root, file), target);
+        writeInside(worktree, target, readFileSync(join(options.root, file)));
       }
       files.push({
         path: file,
@@ -599,7 +587,7 @@ export async function projectLayerCommand(
       text: renderIncidentTemplate(incidentLabelsOfProjects(materials.projects)),
       origin: "deterministic",
     });
-    for (const g of generated) files.push(place(dir, g.path, g.text, g.origin));
+    for (const g of generated) files.push(place(worktree, dir, g.path, g.text, g.origin));
     const ours = files.flatMap((f) =>
       f.proposalPath === null ? [f.path] : [f.path, f.proposalPath],
     );
