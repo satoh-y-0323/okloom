@@ -93,8 +93,8 @@ const INDEX_ONLY = "一時的な index だけを使う read-tree。worktree の�
 const REWRITES: Listed = {
   "baseline-format.ts": [1, "dropLinks の後"],
   "commit-files.ts": [1, INDEX_ONLY],
-  "commit-view.ts": [1, "dropLinks の後"],
-  "eval.ts": [2, "dropLinks の後の reset と clean"],
+  "commit-view.ts": [2, "dropLinks の後と、index だけを戻す reset"],
+  "eval.ts": [3, "dropLinks の後の checkout・reset・clean"],
   "first-e2e-check.ts": [5, "dropLinks の後と、作ったばかりのまだ何も動かしていない worktree"],
   "gate.ts": [1, "作ったばかりの、まだ何も動かしていないベースの worktree"],
   "git.ts": [

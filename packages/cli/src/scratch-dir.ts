@@ -5,7 +5,7 @@
  * 書けない。名前の前半は持ち主の PID と機械の印で、途中で止まって残ったものは、次に使う okloom と `okloom clean` が消す
  */
 import { createHash } from "node:crypto";
-import { chmodSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { isProcessAlive } from "./liveness.ts";
@@ -16,9 +16,27 @@ const SCRATCH_DIR = "tmp";
 
 export type Scratch = { readonly dir: string; readonly close: () => void };
 
-/** この機械の印。同じ機械でも、PID の分かれる OS（Windows とその中の Linux）は別にする */
+/** Linux の、起動ごとの ID と PID の名前空間。コンテナーなど、名前の同じ機械でも PID の指すものが違う所を見分ける */
+function linuxMarks(): string[] {
+  if (process.platform !== "linux") return [];
+  return [
+    () => readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(),
+    () => readlinkSync("/proc/self/ns/pid"),
+  ].map((read) => {
+    try {
+      return read();
+    } catch {
+      return "";
+    }
+  });
+}
+
+/** この機械の印。同じ機械でも、PID の分かれる所（Windows とその中の Linux・コンテナー）は別にする */
 const hostMark = (): string =>
-  createHash("sha256").update(`${process.platform} ${hostname()}`).digest("hex").slice(0, 8);
+  createHash("sha256")
+    .update([process.platform, hostname(), ...linuxMarks()].join(" "))
+    .digest("hex")
+    .slice(0, 8);
 
 /** 片付けを済ませた置き場所。1 つの起動で 1 回だけ片付ける */
 const swept = new Set<string>();

@@ -35,6 +35,7 @@ import { boundChild, boundNote } from "./bounded-child.ts";
 import { Budget, bashTimeoutEnv, evaluatorTimeoutMs } from "./budget.ts";
 import type { Output } from "./cli.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
+import { commitIdOf } from "./commit-view.ts";
 import {
   ConfigError,
   commandTimeoutText,
@@ -1837,7 +1838,11 @@ async function runCase(
     writeInside(runDir, EVAL_DIFF_FILE, gitRaw(["diff", "--binary", base, headCommit], worktree));
     // コミットしていない残りは確かめる前に捨てる（検証と同じく、コミットだけを見る）
     dropLinks(worktree);
-    git(["reset", "--hard", "--quiet", headCommit], worktree);
+    // HEAD がほかのコミットに動いていれば、そのブランチを動かさないよう、切り離してから戻す（#446）
+    if (commitIdOf(worktree, "HEAD") !== headCommit) {
+      git(["checkout", "--quiet", "--force", "--detach", headCommit], worktree);
+    }
+    git(["reset", "--hard", "--quiet", headCommit, "--"], worktree);
     git(["clean", "-fdq"], worktree);
     // 試行のループのサンドボックスはもう閉じているので、同じ設定で開き直す
     const sandbox = await openWorktreeSandbox({

@@ -592,7 +592,7 @@ async function build(
     }
     throw error;
   } finally {
-    taken.release();
+    await taken.release();
   }
 }
 

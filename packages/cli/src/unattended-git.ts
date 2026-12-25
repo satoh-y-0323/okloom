@@ -18,7 +18,7 @@ export const GIT_TIMEOUT_MS = 60_000;
 const DRAIN_MS = 2_000;
 
 /** 入力を求めず、途切れた通信で止まらない設定 */
-export const UNATTENDED_SETTINGS = [
+const UNATTENDED_SETTINGS = [
   "credential.interactive=false",
   "http.lowSpeedLimit=1",
   "http.lowSpeedTime=30",
@@ -31,7 +31,7 @@ export const UNATTENDED_SETTINGS = [
 ];
 
 /** 端末・askpass・資格情報の補助の画面で、入力を求めさせない環境変数 */
-export const UNATTENDED_ENV = {
+const UNATTENDED_ENV = {
   GIT_TERMINAL_PROMPT: "0",
   GCM_INTERACTIVE: "never",
   GIT_ASKPASS: "",
@@ -79,7 +79,7 @@ export type UnattendedGit = {
 /** gitDir（bare リポジトリ）で動かす git */
 export function unattendedGit(
   gitDir: string,
-  options: { readonly env: NodeJS.ProcessEnv; readonly timeoutMs?: number },
+  options: { readonly env: NodeJS.ProcessEnv; readonly timeoutMs?: number | undefined },
 ): UnattendedGit {
   const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
   const env: NodeJS.ProcessEnv = {

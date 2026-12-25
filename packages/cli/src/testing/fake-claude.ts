@@ -36,12 +36,15 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  openSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { leftProcessCode } from "./left-process.ts";
 
@@ -278,9 +281,23 @@ function act(run: FakeRun, cwd: string): void {
     if (command === undefined) {
       continue;
     }
-    const result = spawnSync(command, rest, { cwd, stdio: ["ignore", "ignore", "inherit"] });
+    // ランナーが見せるのは、エラー出力の最後の 1 行だけ。落ちたコマンドのエラー出力を、その行に入れる。パイプで受けると、
+    // 残ったプロセスが口を持つ間は終わらないので、ファイルに受ける
+    const log = join(tmpdir(), `okloom-fake-claude-${process.pid}.stderr`);
+    const fd = openSync(log, "w");
+    const result = spawnSync(command, rest, { cwd, stdio: ["ignore", "ignore", fd] });
+    closeSync(fd);
+    const stderr = readFileSync(log, "utf8");
+    rmSync(log, { force: true });
+    process.stderr.write(stderr);
     if (result.status !== 0) {
-      fail(`コマンドが失敗しました（${[command, ...rest].join(" ")}）: ${result.status}`);
+      const line = (text: string, max: number): string => {
+        const flat = text.replace(/\s+/g, " ").trim();
+        return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+      };
+      fail(
+        `コマンドが失敗しました（${line([command, ...rest].join(" "), 200)}）: ${result.status ?? result.signal ?? result.error?.message}: ${line(stderr, 1_000)}`,
+      );
     }
   }
 }

@@ -130,7 +130,16 @@ if (!fs.existsSync("evidence.log")) throw new Error("管理外の出力がない
   assert.equal(result.status, 0, result.detail);
   const record = runOf(f, 1);
   assert.equal(record.status, "pr_created", result.detail);
-  assert.match(result.stdout, /1 回目：検証ゲート/, result.detail);
+  assert.match(
+    result.stdout,
+    /1 回目：check が書き換えたファイルを、元に戻しました（app\/src\/value\.txt）/,
+  );
+  // 整形したのは変更に含まれるファイルなので、人に回す
+  assert.deepEqual(
+    record.approval?.hits.map((hit) => [hit.rule, hit.items]),
+    [["files_rewritten", ["check: app/src/value.txt（この変更に含まれるファイル）"]]],
+    result.detail,
+  );
   const branch = `refs/heads/${record.branch}`;
   assert.equal(git(["rev-parse", branch], f.remote), record.attempts[0]?.headCommit);
   assert.equal(git(["cat-file", "-s", `${branch}:app/src/value.txt`], f.remote), "2");
@@ -150,12 +159,6 @@ const withSetup = {
   "app/setup.mjs": REWRITES,
   "app/gen.txt": "コミット\n",
 };
-/** gen.txt をコミットの中身に戻してからコミットする作業役 */
-const tidyWorker = (files: Record<string, string> = {}, extra: string[][] = []): FakeRun => {
-  const ok = worker("ok", extra);
-  return { ...ok, writeFiles: { ...ok.writeFiles, "gen.txt": "コミット\n", ...files } };
-};
-
 test("setup が管理しているファイルを書き換えるプロジェクトも、マージまで進む。check と E2E は書き換えのある状態で動かし、評価役と push はコミットの中身を見る", () => {
   const needsSetup = `
 if (readFileSync("gen.txt", "utf8") !== "setup\\n") {
@@ -174,16 +177,30 @@ if (readFileSync("gen.txt", "utf8") !== "setup\\n") {
   const seen = `const text = require("node:fs").readFileSync("gen.txt", "utf8").trim();
 if (text !== "コミット") throw new Error("コミットの中身ではない: " + text);`;
   const result = runSync(f, "app", [
-    tidyWorker({}, [f.pushSide()]),
+    // 作業役は、書き換えを戻さなくても、変更だけをコミットできる
+    worker("ok", [[process.execPath, "-e", seen], f.pushSide()]),
     { ...evaluator, commands: [[process.execPath, "-e", seen]] },
   ]);
   assert.equal(result.status, 0, result.detail);
   const record = runOf(f, 1);
   assert.equal(record.merge?.status, "merged", result.detail);
-  assert.deepEqual(record.attempts[0]?.gate?.setupChanges, ["app/gen.txt"], result.detail);
+  assert.deepEqual(
+    record.attempts[0]?.gate?.rewrites?.map((r) => [r.stage, r.overlapping, r.others]),
+    [
+      ["setup", [], ["app/gen.txt"]],
+      ["check", [], ["app/gen.txt"]],
+    ],
+    result.detail,
+  );
+  assert.deepEqual(record.baseRewrites, { setup: ["app/gen.txt"], check: ["app/gen.txt"] });
   assert.equal(git(["show", "main:app/gen.txt"], f.remote), "コミット", result.detail);
   const calls = readFileSync(join(f.dir, "claude-script.json.calls.jsonl"), "utf8");
-  assert.match(calls, /設定の setup は、管理しているファイルを書き換えます/, result.detail);
+  assert.match(
+    calls,
+    /setup・check が書き換えました。変更の一部として判定しないでください/,
+    result.detail,
+  );
+  assert.match(calls, /setup のコマンドを動かし直してください。.*app\/gen\.txt/, result.detail);
   // clone の設定を書かない setup は、ベースのコミットだけの worktree では動かさない
   const logs = join(runsDirOf(f.user), record.runId, "merge-1", "logs");
   assert.ok(existsSync(join(logs, "setup-1.log")), result.detail);
@@ -192,11 +209,12 @@ if (text !== "コミット") throw new Error("コミットの中身ではない:
 
 test("setup の間に HEAD が動いても、人に回す。作業役の前の setup なら、作業役を起動しない", () => {
   const f = fixture("setup-moves", withSetup);
+  const moving = worker("ok");
   f.gh([issueOf(1)]);
   const result = runSync(
     f,
     "app",
-    [tidyWorker({ "move.cjs": MOVE_HEAD }), evaluator],
+    [{ ...moving, writeFiles: { ...moving.writeFiles, "move.cjs": MOVE_HEAD } }, evaluator],
     ["--no-merge"],
   );
   assert.equal(result.status, 1, result.detail);
@@ -207,7 +225,7 @@ test("setup の間に HEAD が動いても、人に回す。作業役の前の s
 
   const base = fixture("base-setup-moves", { ...withSetup, "app/move.cjs": MOVE_HEAD });
   base.gh([issueOf(1)]);
-  const early = runSync(base, "app", [tidyWorker(), evaluator], ["--no-merge"]);
+  const early = runSync(base, "app", [worker("ok"), evaluator], ["--no-merge"]);
   assert.equal(early.status, 1, early.detail);
   const stopped = runOf(base, 1);
   assert.equal(stopped.status, "needs_human", early.detail);

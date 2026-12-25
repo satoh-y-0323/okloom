@@ -123,11 +123,16 @@ test("並列：作業役が動いている間に、ほかの Issue の実行が�
   const waitForMerge = `const { spawnSync } = require("node:child_process");
 const git = (...args) => {
   const r = spawnSync("git", args, { encoding: "utf8" });
-  if (r.status !== 0) { console.error(r.stderr); process.exit(1); }
+  if (r.status !== 0) { console.error("git " + args.join(" ") + " → " + (r.status ?? r.signal) + "\\n" + r.stderr); process.exit(1); }
   return r.stdout.trim();
 };
 const until = Date.now() + 600000;
-while (git("ls-remote", "origin", "refs/heads/main").startsWith(process.argv[1])) {
+const merged = () => {
+  const main = git("ls-remote", "origin", "refs/heads/main").split(/\\s/)[0];
+  // 同じ参照を同時に取ると、後になった側の git fetch は失敗で終わる。Okloom がマージの後に取り終えてから動かす
+  return main !== process.argv[1] && git("rev-parse", "refs/remotes/origin/main") === main;
+};
+while (!merged()) {
   if (Date.now() > until) { console.error("merge: timed out"); process.exit(1); }
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
 }

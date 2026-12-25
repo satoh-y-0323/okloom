@@ -384,6 +384,17 @@ test("サンドボックス（#348）は off・observe・enforce のどれでも
   );
 });
 
+test("検証の段が書き換えたファイルに見るべきものがあれば、設定に関係なく人に回す（#446）", () => {
+  const item = "check: src/a.ts（この変更に含まれるファイル）";
+  const found = judgeApproval({ ...clean, filesRewritten: [item] });
+  assert.equal(found.autoMerge, false);
+  assert.deepEqual(
+    found.hits.map((h) => [h.rule, h.items]),
+    [["files_rewritten", [item]]],
+  );
+  assert.equal(judgeApproval({ ...clean, filesRewritten: [] }).autoMerge, true);
+});
+
 test("プロファイルが waterfall なら、ほかの規則に当たらなくても人に回し、理由にウォーターフォールと出す", () => {
   const decision = judgeApproval({ ...clean, profile: "waterfall" });
   assert.equal(decision.autoMerge, false);

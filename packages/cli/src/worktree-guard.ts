@@ -40,12 +40,7 @@ import { mkdirPrivate } from "./private-dir.ts";
 import { isLink, staysInside, withRealPath } from "./real-path.ts";
 import { realRoot, writeJsonInside } from "./safe-write.ts";
 import { openScratch, type Scratch } from "./scratch-dir.ts";
-import {
-  batchSshCommand,
-  GIT_TIMEOUT_MS,
-  UNATTENDED_ENV,
-  UNATTENDED_SETTINGS,
-} from "./unattended-git.ts";
+import { UnattendedGitError, unattendedGit } from "./unattended-git.ts";
 
 /** worktree の git の設定が、作ったときから変わっている */
 export class WorktreeChangedError extends Error {
@@ -187,6 +182,8 @@ type GuardedConfig = {
   files: ReadonlyMap<string, string | null>;
   /** 有効な設定。キーから値の並び。共通ディレクトリの中の COMMON_FILES と hook は、名前から中身のハッシュ */
   settings: Map<string, readonly string[]>;
+  /** hook の状態の、worktree のパスも置き換えないままのもの。次の実行に伝える記録に使う */
+  rawHooks: ReadonlyMap<string, readonly string[]>;
   /** 作業役が動き始めたか。動く前の違いは控え直し、動いた後の違いは認めない */
   strict: boolean;
   /** ベースのコミットの setup が、この実行で書いた hook と hook の置き場所（HOOK_SETTINGS）。名前から、値の並び（JSON）の集まり */
@@ -259,11 +256,14 @@ function hookDigest(commonDir: string, path: string): string | null {
 }
 
 /** hook の名前・中身・実行できるか */
-const hookState = (commonDir: string): [string, string][] =>
+const hookState = (
+  commonDir: string,
+  digest: (path: string) => string | null = (path) => hookDigest(commonDir, path),
+): [string, string][] =>
   hookFiles(commonDir).map((name) => {
     const path = join(commonDir, name);
     const mode = statSync(path, { throwIfNoEntry: false })?.mode ?? 0;
-    return [name, `${kindOf(path)} ${(mode & 0o111) !== 0} ${hookDigest(commonDir, path)}`];
+    return [name, `${kindOf(path)} ${(mode & 0o111) !== 0} ${digest(path)}`];
   });
 
 function shallowLines(commonDir: string): string[] {
@@ -373,12 +373,19 @@ function readSettings(commonDir: string): GuardedConfig {
     commonDir,
     files: new Map([...files].map((f) => [f, digestOf(f)])),
     settings,
+    rawHooks: new Map(hookState(commonDir, digestOf).map(([name, state]) => [name, [state]])),
     strict: false,
     baseHooks: new Map(),
     setupWrites: null,
     settingBase: false,
     workerDuringSetup: false,
   };
+}
+
+/** 控えを、いまのものにする */
+function adopt(entry: GuardedConfig, now: GuardedConfig): void {
+  const { files, settings, rawHooks } = now;
+  Object.assign(entry, { files, settings, rawHooks });
 }
 
 /** 人に見せる設定の名前。間に URL やパスが入る名前（`url.<URL>.insteadOf` など）は、その部分を出さない */
@@ -414,7 +421,7 @@ function changedSettings(entry: GuardedConfig): string[] {
   });
   // 効かない所だけが変わったなら、次からはいまの中身と比べる
   if (changed.length === 0 && !entry.settingBase) {
-    Object.assign(entry, { files: now.files, settings: now.settings });
+    adopt(entry, now);
   }
   return changed;
 }
@@ -452,8 +459,7 @@ function assertConfigUnchanged(cwd: string): void {
   const changed = changedSettings(entry);
   if (changed.length === 0) return;
   if (!entry.strict) {
-    const { files, settings } = readSettings(entry.commonDir);
-    Object.assign(entry, { files, settings });
+    adopt(entry, readSettings(entry.commonDir));
     return;
   }
   recordChanges(entry, changed);
@@ -523,7 +529,8 @@ function recordChanges(entry: GuardedConfig, changed: readonly string[]): void {
   const settings = [...(known?.settings ?? [])];
   for (const name of changed) {
     const key = saltedHash(salt, name);
-    const was = entry.settings.get(name);
+    // 次の実行は、この実行の worktree の場所を知らない。hook は、パスを置き換えない中身で比べる
+    const was = entry.rawHooks.get(name) ?? entry.settings.get(name);
     const before = was === undefined ? null : saltedHash(salt, was);
     // 前からある項目は、控えと同じ値のものだけを、同じ違いと見なす
     if (settings.some((s) => s.key === key && s.before === before)) continue;
@@ -550,8 +557,9 @@ function assertSettled(commonDir: string): void {
   if (record === null) return;
   let left = ["読めない記録"];
   if (record !== "unreadable") {
+    const { settings, rawHooks } = readSettings(commonDir);
     const now = new Map(
-      [...readSettings(commonDir).settings].map(([key, values]) => [
+      [...settings, ...rawHooks].map(([key, values]) => [
         saltedHash(record.salt, key),
         saltedHash(record.salt, values),
       ]),
@@ -850,9 +858,12 @@ export async function withSetupTurn<T>(
     } finally {
       entry.settingBase = false;
       entry.setupWrites ||= writeStamps(entry) !== before;
-      const { files, settings } = readSettings(entry.commonDir);
-      if (!entry.workerDuringSetup) Object.assign(entry, { files, settings });
-      else entry.settings = withHooksOf(entry, settings, found.root);
+      const now = readSettings(entry.commonDir);
+      if (!entry.workerDuringSetup) adopt(entry, now);
+      else {
+        entry.settings = withHooksOf(entry, now.settings, found.root);
+        entry.rawHooks = now.rawHooks;
+      }
       for (const [name, values] of entry.settings) {
         if (!HOOK_SETTINGS.test(name)) continue;
         const seen = entry.baseHooks.get(name) ?? new Set();
@@ -1248,6 +1259,16 @@ export type Connection = {
   readonly settings: readonly (readonly [key: string, value: string])[];
 };
 
+/** origin が相対のパスなら、控えを使う所（空のリポジトリ）でも同じ場所を指すよう、絶対のパスにする */
+function absoluteUrl(cwd: string, key: string, value: string): string {
+  if (!/^remote\.origin\.(?:url|pushurl)$/i.test(key)) return value;
+  // `C:` と `host:path` も、最初の / か \ の前に : がある
+  if (isAbsolute(value) || /^[^/\\]*:/.test(value)) return value;
+  const top = runGit(["rev-parse", "--show-toplevel"], { cwd });
+  const path = resolve(top.status === 0 ? top.stdout.replace(/\r?\n$/, "") : cwd, value);
+  return kindOf(path) === null ? value : path;
+}
+
 /** いまの origin への接続の設定を控える。clone の設定が、読む前か読んだ後に変わっていれば投げる */
 export function captureConnection(cwd: string): Connection | null {
   assertWorktreeUnchanged(cwd);
@@ -1255,7 +1276,7 @@ export function captureConnection(cwd: string): Connection | null {
   if (commonDir === null) return null;
   const settings = listSettings(commonDir)
     .filter(({ key }) => CONNECTION_SETTINGS.test(key))
-    .map(({ key, value, bare }) => [key, bare ? "true" : value] as const);
+    .map(({ key, value, bare }) => [key, bare ? "true" : absoluteUrl(cwd, key, value)] as const);
   assertWorktreeUnchanged(cwd);
   return { commonDir, settings };
 }
@@ -1268,16 +1289,16 @@ function canCloseSettings(): boolean {
 
 /**
  * 控えた接続の設定だけを渡した空のリポジトリで、origin に push する。clone の設定が後で変わっていても、その設定を読まずに
- * 動かせる（自分の印を放すとき。docs/decisions.md「#446」）。入力を求めず、timeoutMs で止める（unattended-git.ts と同じ決まり）。
+ * 動かせる（自分の印を放すとき。docs/decisions.md「#446」）。入力を求めず、timeoutMs で子孫ごと止める（unattended-git.ts）。
  * oid は args の中のコミットの ID（形式を合わせる）。push できたら true
  */
-export function pushWithConnection(
+export async function pushWithConnection(
   connection: Connection,
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   oid: string,
-  timeoutMs: number = GIT_TIMEOUT_MS,
-): boolean {
+  timeoutMs?: number,
+): Promise<boolean> {
   if (!canCloseSettings()) return false;
   const scratch = openScratch(connection.commonDir);
   try {
@@ -1298,21 +1319,10 @@ export function pushWithConnection(
     const settings = [...connection.settings, ...inherited];
     const none = join(scratch.dir, "none");
     writeFileSync(none, "");
-    const ssh =
-      env.GIT_SSH_COMMAND ||
-      settings.findLast(([key]) => /^core\.sshcommand$/i.test(key ?? ""))?.[1] ||
-      (env.GIT_SSH ? "" : "ssh");
-    const unattended = UNATTENDED_SETTINGS.flatMap((setting) => ["-c", setting]);
-    const push = ["--git-dir", place, ...unattended, "push", "--quiet", "--no-verify", ...args];
-    const result = spawnGit(push, {
-      cwd: scratch.dir,
-      input: "",
-      timeout: timeoutMs,
-      killSignal: "SIGKILL",
+    const git = unattendedGit(place, {
+      timeoutMs,
       env: {
         ...env,
-        ...UNATTENDED_ENV,
-        ...(ssh === "" ? {} : { GIT_SSH_COMMAND: batchSshCommand(ssh) }),
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_CONFIG_GLOBAL: none,
         GIT_CONFIG_COUNT: String(settings.length),
@@ -1324,7 +1334,11 @@ export function pushWithConnection(
         ),
       },
     });
-    return result.status === 0;
+    const pushed = await git.run(["push", "--quiet", "--no-verify", ...args]);
+    return pushed.status === 0;
+  } catch (error) {
+    if (error instanceof UnattendedGitError) return false;
+    throw error;
   } finally {
     scratch.close();
   }

@@ -55,7 +55,7 @@ export class LockError extends Error {
 }
 
 export type TakeResult =
-  | { readonly kind: "taken"; release(): void }
+  | { readonly kind: "taken"; release(): Promise<void> }
   /** ほかの実行が持っている。持ち主を読めなければ null */
   | { readonly kind: "held"; readonly owner: LockOwner | null };
 
@@ -193,14 +193,17 @@ export function originLocks(
         if (pushed.status === 0) {
           return {
             kind: "taken",
-            release: () => {
+            release: async () => {
               // 自分のコミットを指しているときだけ消す。消せなくても実行は止めない（残った印は人が消す）
               const target = [`--force-with-lease=${ref}:${commit}`, REMOTE, `:${ref}`];
               try {
                 git(["push", "--quiet", "--no-verify", ...target]);
               } catch (error) {
                 if (!(error instanceof WorktreeChangedError)) throw error;
-                if (connection !== null && pushWithConnection(connection, target, env, commit)) {
+                if (
+                  connection !== null &&
+                  (await pushWithConnection(connection, target, env, commit))
+                ) {
                   return;
                 }
                 const option =
@@ -277,7 +280,7 @@ export function localLocks(repoRoot: string): LockStore {
       }
       return {
         kind: "taken",
-        release: () => {
+        release: async () => {
           if (read(name) !== content) return;
           try {
             unlinkSync(path);
@@ -300,7 +303,7 @@ export function localLocks(repoRoot: string): LockStore {
 }
 
 /** 待って取った印 */
-export type WaitedLock = { readonly waitedMs: number; release(): void };
+export type WaitedLock = { readonly waitedMs: number; release(): Promise<void> };
 
 /**
  * 印を取れるまで待つ（自動マージの順番）。印が消えたかを状態（origin の参照）で見直し、timeoutMs は止まったときに

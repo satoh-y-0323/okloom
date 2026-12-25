@@ -127,6 +127,8 @@ export type MutationToolUse = {
 export type MutationRestore = {
   /** 動かす前と違っていたパス（道具が書き換えた・残したもの） */
   readonly changed: readonly string[];
+  /** changed のうち、管理しているファイル */
+  readonly tracked: readonly string[];
   /** HEAD に戻した後、動かす前と同じになったか */
   readonly restored: boolean;
   /** 戻せなかった理由 */
@@ -505,14 +507,15 @@ export function restoreWorktree(
   setupState?: SetupState,
 ): MutationRestore {
   const now = worktreeState(worktreeDir);
-  if (!now.ok) return { changed: [], restored: false, error: now.error };
+  if (!now.ok) return { changed: [], tracked: [], restored: false, error: now.error };
   const old = entriesOf(before);
   const current = entriesOf(now.out);
   const changed = [...current]
     .filter(([path, code]) => old.get(path) !== code)
     .map(([path]) => path);
   for (const path of old.keys()) if (!current.has(path)) changed.push(path);
-  if (changed.length === 0) return { changed, restored: true, error: null };
+  const tracked = changed.filter((path) => (current.get(path) ?? old.get(path)) !== "??");
+  if (changed.length === 0) return { changed, tracked, restored: true, error: null };
   try {
     dropLinks(worktreeDir);
     // setup の書き換えは、道具を動かす前からあったもの（#446）
@@ -520,17 +523,18 @@ export function restoreWorktree(
   } catch (error) {
     return {
       changed,
+      tracked,
       restored: false,
       error: error instanceof Error ? error.message : String(error),
     };
   }
   if (setupState === undefined) {
     const reset = git(["reset", "--quiet", "--hard", "HEAD"], worktreeDir);
-    if (!reset.ok) return { changed, restored: false, error: reset.error };
+    if (!reset.ok) return { changed, tracked, restored: false, error: reset.error };
   }
   // 消すものは、戻した後の状態から選ぶ（リンクに替わっていたディレクトリは、もう元に戻っている）
   const rest = worktreeState(worktreeDir);
-  if (!rest.ok) return { changed, restored: false, error: rest.error };
+  if (!rest.ok) return { changed, tracked, restored: false, error: rest.error };
   for (const [path, code] of entriesOf(rest.out)) {
     if (code !== "??" || old.has(path)) continue;
     const parts = path.split("/");
@@ -547,12 +551,13 @@ export function restoreWorktree(
     }
   }
   const after = worktreeState(worktreeDir);
-  if (!after.ok) return { changed, restored: false, error: after.error };
+  if (!after.ok) return { changed, tracked, restored: false, error: after.error };
   const left = [...entriesOf(after.out)].filter(([path, code]) => old.get(path) !== code);
   return left.length === 0
-    ? { changed, restored: true, error: null }
+    ? { changed, tracked, restored: true, error: null }
     : {
         changed,
+        tracked,
         restored: false,
         error: `HEAD に戻しても動かす前と違うパスが残りました（${left.map(([path]) => path).join("、")}）`,
       };

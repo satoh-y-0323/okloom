@@ -31,7 +31,7 @@ function gate(change: Partial<GateResult> = {}): GateResult {
     evidence: [],
     baselineChanges: [],
     e2eTestChanges: [],
-    setupChanges: [],
+    rewrites: [],
     ...change,
   } as GateResult;
 }

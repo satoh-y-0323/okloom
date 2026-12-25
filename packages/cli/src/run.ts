@@ -62,8 +62,9 @@ import { type Clock, systemClock } from "./clock.ts";
 import { readTokensNotice, readTokensOf, withheldTokensNote } from "./cloud-env.ts";
 import { CommitFilesError, commitFilesOn } from "./commit-files.ts";
 import {
-  assertHeadAt,
   assertReadyToPush,
+  captureSetupState,
+  changedPaths,
   cleanState,
   commitMessages,
   judgedNumstat,
@@ -83,6 +84,7 @@ import {
   FIRST_E2E_ENV,
   type IncidentSettings,
   isBaselineCommand,
+  isEvidencePath,
   isProtectedPath,
   type ModeTarget,
   type OkloomConfig,
@@ -122,8 +124,9 @@ import {
   type E2eTurn,
   executeCommand,
   formatGateFeedback,
-  type GateFailureKind,
+  GATE_UNFIXABLE,
   type GateResult,
+  isJudged,
   type JudgedE2eTest,
   type RecordedBaseline,
   runGate,
@@ -241,6 +244,15 @@ import {
   type MergedIssueCloseReason,
   pullRequestTitle,
 } from "./report.ts";
+import {
+  announceRewrites,
+  type BaseRewrites,
+  combineRewrites,
+  type RewriteStage,
+  rewritesToReview,
+  type StageRewrites,
+  stageRewrites,
+} from "./rewrites.ts";
 import { makeDirInside, writeJsonRecord, writeRecord } from "./safe-write.ts";
 import {
   ClaudePlaceError,
@@ -365,20 +377,6 @@ const READ_ONLY_TOOLS: readonly string[] = ["Read", "Grep", "Glob"];
 const REMOTE = "origin";
 /** 実行記録に残す PR の本文 */
 export const PR_BODY_FILE = "pr-body.md";
-/**
- * 作業役には直せない検証ゲートの不合格。設定はベースのコミットから読むので作業役には直せず、
- * git の失敗は環境のせい。どちらも直させずに人に回す
- */
-const GATE_UNFIXABLE: ReadonlySet<GateFailureKind> = new Set([
-  "config_invalid",
-  "production_command",
-  "git_error",
-  "base_setup_failed",
-  "reproduction_setup_failed",
-  "reproduction_unverified",
-  "sandbox_unsupported",
-]);
-
 export const RUN_HELP = `使い方: okloom run [オプション]
 
 設定（.okloom/config.json）のラベルがすべて付いた Issue を取り込み、worktree で作業役に
@@ -617,14 +615,14 @@ type Picked = {
  * 同時に進めない Issue はそのあいだ飛ばし、取り込み中の印を付けない（次の実行で取り込む）。書き込み権限のない人が
  * 書いた Issue と、見出しの足りない Issue は人に回す。返す Issue の題名と本文は、権限を確かめたときに読んだもの
  */
-function pickIssues(
+async function pickIssues(
   forge: Forge,
   config: OkloomConfig,
   projectDir: string,
   output: Output,
   choose: (picked: Picked) => StrategyRecord,
   team: TeamPick,
-): Chosen[] {
+): Promise<Chosen[]> {
   const issues = forge.listOpenIssues(
     config.issueLabels,
     team.assignee === undefined ? {} : { assignee: team.assignee },
@@ -671,7 +669,7 @@ function pickIssues(
       keep = true;
       if (strategy.parallelAllowed !== true || chosen.length >= config.maxParallelIssues) break;
     } finally {
-      if (!keep) claim();
+      if (!keep) await claim();
     }
   }
   return chosen;
@@ -720,7 +718,7 @@ function takeClaim(
   issueNumber: number,
   runId: string,
   output: Output,
-): (() => void) | undefined {
+): (() => Promise<void>) | undefined {
   const name = claimLockName(issueNumber);
   const taken = team.locks.tryTake(name, {
     runId,
@@ -962,7 +960,7 @@ function readIncidentAnswers(
  * 取り込み中の印は、--force のときだけ外して進む。人に回した印と隔離の印は外す（人がやり直すと決めたので）。
  * そのうえで、`okloom run` と同じく書き手の権限と見出しを確かめる
  */
-function pickRetryIssue(
+async function pickRetryIssue(
   forge: Forge,
   config: OkloomConfig,
   projectDir: string,
@@ -970,7 +968,7 @@ function pickRetryIssue(
   output: Output,
   team: TeamPick,
   runId: string,
-): { readonly picked: Picked; readonly release: () => void } | undefined {
+): Promise<{ readonly picked: Picked; readonly release: () => Promise<void> } | undefined> {
   const number = target.issueNumber;
   const labels = forge.issueLabels(number);
   const missing = config.issueLabels.filter((label) => !labels.includes(label));
@@ -1011,7 +1009,7 @@ function pickRetryIssue(
     keep = picked !== undefined;
     return picked === undefined ? undefined : { picked, release: () => taken.release() };
   } finally {
-    if (!keep) taken.release();
+    if (!keep) await taken.release();
   }
 }
 
@@ -1216,10 +1214,10 @@ async function executeRun(
   if (retry === undefined) {
     // 依存の脆弱性の知らせ（#298）：取り込みの前に、Dependabot alert ごとの Issue を作る
     syncVulnerabilityAlerts({ forge, config, projectDir, output });
-    chosen = pickIssues(forge, config, projectDir, output, choose, team);
+    chosen = await pickIssues(forge, config, projectDir, output, choose, team);
   } else {
     const runId = newRunId();
-    const taken = pickRetryIssue(forge, config, projectDir, retry, output, team, runId);
+    const taken = await pickRetryIssue(forge, config, projectDir, retry, output, team, runId);
     chosen =
       taken === undefined
         ? []
@@ -1260,7 +1258,7 @@ async function executeRun(
     );
   } finally {
     // 取り込みの印は、Issue ごとの実行が終わったら（人に回した・失敗したときも）放す
-    for (const c of chosen) c.releaseClaim();
+    for (const c of chosen) await c.releaseClaim();
   }
 }
 
@@ -1330,7 +1328,7 @@ type Chosen = {
   readonly picked: Picked;
   readonly strategy: StrategyRecord;
   readonly runId: string;
-  readonly releaseClaim: () => void;
+  readonly releaseClaim: () => Promise<void>;
 };
 
 /** 1 回の okloom run の中で、Issue ごとの実行が共有するもの */
@@ -1411,8 +1409,7 @@ export function formatIssueOutcome(
           : merge.status === "merged"
             ? "PR をマージしました"
             : merge.status === "base_failed"
-              ? merge.afterMerge?.gate === null ||
-                merge.afterMerge?.gate?.kind === "base_setup_failed"
+              ? merge.afterMerge == null || !isJudged(merge.afterMerge.gate)
                 ? "PR をマージしましたが、マージ後のベースブランチを検証できませんでした"
                 : "PR をマージしましたが、マージ後のベースブランチの検証で落ちました"
               : merge.status === "needs_review"
@@ -1720,7 +1717,7 @@ export type Finish = (
 
 /** ベースから head までのコミットの ID。古い順 */
 function commitsBetween(worktree: string, base: string, head: string): string[] {
-  const list = git(["rev-list", "--reverse", `${base}..${head}`], worktree);
+  const list = git(["rev-list", "--reverse", `${base}..${head}`, "--"], worktree);
   return list === "" ? [] : list.split("\n");
 }
 
@@ -2318,6 +2315,7 @@ async function runAttempts(
   });
   if (setupFailure === null) baseSetup.release();
   if (setupFailure !== null) return returnIssue(setupFailure, baseCommit);
+  const baseState = captureSetupState(worktree, baseCommit);
   // 作業役を起動する前に、ベースのコミットで check を動かす。落ちたら作業役を起動せず、環境の失敗ではなく人に回す
   // （docs/decisions.md「#321」）。作業役が直せないベースの手落ちに、作業役の費用を使わないため
   // 新規アプリの骨組み（decisions.md「#346」）は、ベースにまだアプリがなく、check は骨組みのコマンドを探して動かすので飛ばす
@@ -2354,8 +2352,17 @@ async function runAttempts(
   if (baseCheck.record.status === "failed") {
     output.stdout("modes.check が observe なので、ベースで check が落ちても作業役を起動します\n");
   }
-  // setup か check がコミットを作っていれば、作業役の変更と見分けられない（#446）
-  assertHeadAt(worktree, baseCommit);
+  // ベースのコードが書き換えたファイルを控えてから、作業役の変更に混ざらないよう、コミットの中身に戻す。setup か check が
+  // コミットを作っていれば、作業役の変更と見分けられないので人に回す（#446）
+  const counted = (paths: readonly string[]): string[] =>
+    paths.filter((path) => !isEvidencePath(config, projectDir, path));
+  const checkRewrites = counted(await returnToSetup(worktree, baseState));
+  const baseRewrites: BaseRewrites = {
+    setup: counted(setupChangesOf(baseState)),
+    check: baseCheck.record.status === "passed" ? checkRewrites : null,
+  };
+  if (scaffold === null) log.update({ baseRewrites });
+  await returnToJudged(worktree, baseCommit, setupChangesOf(baseState));
   // ここまでに動いたのはベースのコードだけ。setup が変えた設定も含めて控え、この後の違いを認めない
   watchWorker(worktree, baseCommit);
   /** 前の回の検証のコマンドを動かした worktree の状態。動かしていなければ null */
@@ -2363,7 +2370,7 @@ async function runAttempts(
   for (let attempt = 1; ; attempt++) {
     if (judgedBefore !== null) {
       // 検証のコマンドと setup の書き換えを、作業役の変更に混ぜない（#446）
-      returnToJudged(worktree, judgedBefore.commit, setupChangesOf(judgedBefore));
+      await returnToJudged(worktree, judgedBefore.commit, setupChangesOf(judgedBefore));
       judgedBefore = null;
     }
     const stopBeforeWorker = stopIfSignaled("worker");
@@ -2412,6 +2419,7 @@ async function runAttempts(
         baseCommit,
         branch,
         setupCommands: config.setup,
+        rewrittenPaths: [...new Set([...(baseRewrites.setup ?? []), ...checkRewrites])].sort(),
         sandboxNotes: sandbox.workerNotes(),
         checkCommands: config.check.commands,
         e2eCommands: describedE2eCommands(config),
@@ -2465,14 +2473,19 @@ async function runAttempts(
     log.update({ commits: commitsBetween(worktree, baseCommit, headCommit) });
     /** 検証ゲートの setup が終わった時点の worktree の状態。評価役を除く段のコマンドは、この状態で動かす（#446） */
     let setupState = cleanState(headCommit);
-    /** 検証のコマンドを動かした後に、worktree を setup の後の状態に戻す */
-    const settle = (announce: boolean): void => {
-      const restored = returnToSetup(worktree, setupState);
-      if (announce && restored.length > 0) {
-        output.stdout(
-          `${attempt} 回目：検証のコマンドが書き換えたファイルを、元の中身に戻しました（${restored.slice(0, 5).join("、")}${restored.length > 5 ? ` ほか ${restored.length - 5} 件` : ""}）\n`,
-        );
-      }
+    /** 検証ゲートの後の段が書き換えて、元に戻したファイル */
+    let laterRewrites: readonly StageRewrites[] = [];
+    const announce = (rewrites: readonly StageRewrites[]): void => {
+      for (const line of announceRewrites(rewrites)) output.stdout(`${attempt} 回目：${line}\n`);
+    };
+    /** 段のコマンドを動かした後に、worktree を setup の後の状態に戻し、書き換えを記録する。null は評価役の後。own は、段が自分で戻した分 */
+    const settle = async (stage: RewriteStage | null, own: readonly string[]): Promise<void> => {
+      const restored = counted([...own, ...(await returnToSetup(worktree, setupState))]);
+      if (stage === null || restored.length === 0) return;
+      const changed = changedPaths(worktree, baseCommit, headCommit);
+      const rewrites = combineRewrites([stageRewrites(stage, restored, changed)]);
+      laterRewrites = combineRewrites([...laterRewrites, ...rewrites]);
+      announce(rewrites);
     };
     const workerOutput = parseWorkerOutput(
       result.output?.structuredOutput,
@@ -2546,6 +2559,7 @@ async function runAttempts(
         inspections,
         stopHook,
         ...(qualitySummary === null ? {} : { testQuality: qualitySummary }),
+        ...(laterRewrites.length === 0 ? {} : { rewrites: laterRewrites }),
         ...record,
       });
     const worker: AttemptRecord["worker"] = {
@@ -2637,16 +2651,11 @@ async function runAttempts(
       };
     /** settle を動かし、止まるなら試行を記録する */
     const settleAfter = (
+      stage: RewriteStage | null,
       gate: AttemptRecord["gate"],
       evaluator: AttemptRecord["evaluator"] = null,
-      announce = true,
-    ): void => {
-      try {
-        settle(announce);
-      } catch (error) {
-        notFinished(gate, evaluator)(error);
-      }
-    };
+      own: readonly string[] = [],
+    ): Promise<void> => settle(stage, own).catch(notFinished(gate, evaluator));
     const stopBeforeGate = stopIfSignaled(
       "gate",
       blocked(null, null, "緊急停止の合図があったので、検証ゲートを動かしませんでした。"),
@@ -2722,6 +2731,7 @@ async function runAttempts(
     }
     // サンドボックスの記録を、PR の本文と人に回すときに読めるよう、ゲートのたびに書き直す（#348）
     saveSandbox();
+    announce(gate.rewrites);
     if (gate.e2eRetry !== null) {
       // 同じコミットで E2E だけをやり直した（decisions.md「M4 #149」）
       output.stdout(
@@ -2776,7 +2786,7 @@ async function runAttempts(
           sandbox,
         });
         saveSandbox();
-        settleAfter(gateSummary);
+        await settleAfter("testQuality", gateSummary, null, quality.mutation?.restore?.tracked);
         qualitySummary = testQualityAttemptSummary(qualityDir, quality);
         output.stdout(
           `${attempt} 回目：テストの品質（${qualityMode}）：${summarizeTestQuality(quality)}\n`,
@@ -2862,7 +2872,7 @@ async function runAttempts(
           })
           .catch(notFinished(gateSummary));
         saveSandbox();
-        settleAfter(gateSummary);
+        await settleAfter("firstE2e", gateSummary);
         output.stdout(`${attempt} 回目：${checked.summary}\n`);
         const { feedback } = checked;
         if (feedback !== null) {
@@ -2945,7 +2955,7 @@ async function runAttempts(
           baseRef: baseCommit,
           headCommit,
           projectDir,
-          gate,
+          gate: { ...gate, rewrites: combineRewrites([...gate.rewrites, ...laterRewrites]) },
           ...(quality === null ? {} : { testQuality: formatTestQualitySection(quality) }),
           // 作業役のテストの紐づけ（#347 の 4 つ目）。enforce なら紐づかないテストを不合格に数える
           ...(quality?.links?.status === "listed" && quality.links.tests.length > 0
@@ -3010,7 +3020,7 @@ async function runAttempts(
       if (evaluation === null || evaluation.passed || evaluatorMode === "observe") {
         // 評価役が見たのはコミットの中身。この後にコマンドを動かすなら、setup の後の状態に戻す
         if (perfSettings !== null || config.staging !== null || gate.baselineChanges.length > 0) {
-          settleAfter(gateSummary, evaluatorSummary, false);
+          await settleAfter(null, gateSummary, evaluatorSummary);
         }
         // ④ 性能の改善の Issue なら、新旧の性能を比べる（decisions.md「#306」）
         let perfSummary: PerfAttemptSummary | null = null;
@@ -3061,7 +3071,7 @@ async function runAttempts(
             scopes.new.release();
           });
           saveSandbox();
-          settleAfter(gateSummary, evaluatorSummary);
+          await settleAfter("perf", gateSummary, evaluatorSummary);
           if (!measured.ok) {
             const { failure } = measured;
             const reason = `${failure.side === "old" ? "ベース" : "候補"}のコミットの性能のテスト（${failure.command}）が止まりました: ${failure.reason}`;
@@ -3192,7 +3202,7 @@ async function runAttempts(
           });
           const { record: stagingRecord } = staged;
           log.update({ staging: stagingRecord });
-          settleAfter(gateSummary, evaluatorSummary);
+          await settleAfter("staging", gateSummary, evaluatorSummary);
           stagingSummary = {
             dir: stagingDir,
             outcome: stagingRecord.outcome,
@@ -3265,7 +3275,8 @@ async function runAttempts(
         output.stdout(
           `${attempt} 回目：${evaluation === null ? "検証ゲートに合格しました（評価役は off）" : "検証ゲートと評価役に合格しました"}${observed.length === 0 ? "" : `。observe で止めなかったもの：${observed.map((o) => `${o.target}（${o.kind}）`).join("、")}`}\n`,
         );
-        let finalGate: GateResult = gate;
+        const rewrites = combineRewrites([...gate.rewrites, ...laterRewrites]);
+        let finalGate: GateResult = { ...gate, rewrites };
         let baselineUpdate: BaselineUpdate | null = null;
         // 評価役が、E2E のテストの変更をすべて Issue の求める変化と判定した。判定した中身を覚えておき、
         // 後の ①②（記録し直した後・自動マージ）で同じ中身なら保護されたパスの変更に数えない
@@ -3279,7 +3290,7 @@ async function runAttempts(
             baseCommit,
             headCommit,
             changes: gate.baselineChanges,
-            setupChanges: gate.setupChanges,
+            setupChanges: setupChangesOf(setupState),
             judgedE2eTests,
             issueNumber: issue.number,
             outDir: join(runDir, `${gateDir}-baseline`),
@@ -3290,14 +3301,19 @@ async function runAttempts(
           });
           if (!updated.ok) return handOff(updated.reason);
           // 記録し直した後の ①② は再現テストを動かさないので、確かめた結果を PR の本文に残すため引き継ぐ
-          finalGate = { ...updated.gate, reproduction: gate.reproduction };
+          finalGate = {
+            ...updated.gate,
+            reproduction: gate.reproduction,
+            rewrites: combineRewrites([...rewrites, ...updated.gate.rewrites]),
+          };
+          announce(updated.gate.rewrites);
           baselineUpdate = updated.update;
         }
         // PR の本文に載せる前に、遅れて届く記録を待つ
         await sandbox.settle();
         saveSandbox();
         const passedCommit = baselineUpdate?.commit ?? headCommit;
-        returnToJudged(worktree, passedCommit, setupChangesOf(setupState));
+        await returnToJudged(worktree, passedCommit, setupChangesOf(setupState));
         return await context.outlet.passed({
           headCommit: passedCommit,
           setupState: { ...setupState, commit: passedCommit },
@@ -3404,7 +3420,7 @@ export function unsafeCommitMessagesAt(input: {
   if (latest === null) return { messages, resetTo: base.commit };
   const shared = git(["merge-base", head, latest], worktree);
   // 実行のベースのコミットより前には戻さない
-  const covers = git(["rev-list", "--count", base.commit, "--not", shared], worktree) === "0";
+  const covers = git(["rev-list", "--count", base.commit, "--not", shared, "--"], worktree) === "0";
   return {
     messages: unsafeWithout([base.commit, latest]),
     resetTo: covers ? shared : base.commit,
@@ -3486,7 +3502,7 @@ type RecordIntendedOptions = {
   /** 評価役が判定したコミット */
   readonly headCommit: string;
   readonly changes: readonly BaselineChange[];
-  /** setup が書き換えたファイル（gate.ts の setupChanges） */
+  /** setup が書き換えたファイル */
   readonly setupChanges: readonly string[];
   /** 評価役が判定した E2E のテストの変更。回し直す ①② に渡す */
   readonly judgedE2eTests: readonly JudgedE2eTest[];
@@ -3580,7 +3596,10 @@ async function recordIntendedChanges(
     blob: git(["rev-parse", `${commit}:${path}`], worktree),
   };
   output.stdout("記録し直したコミットで、検証ゲートをもう一度回します\n");
-  returnToJudged(worktree, commit, options.setupChanges);
+  const rewritten = (await returnToJudged(worktree, commit, options.setupChanges)).filter(
+    (at) => !options.setupChanges.includes(at),
+  );
+  const own = changedPaths(worktree, options.baseCommit, commit);
   const gate = await runGate({
     worktreeDir: worktree,
     baseRef: options.baseCommit,
@@ -3599,7 +3618,12 @@ async function recordIntendedChanges(
       reason: `現在の動作の記録を記録し直した後の検証ゲートで落ちました（${STAGE_LABELS[gate.failure.stage]}、${gate.failure.kind}）: ${gate.failure.reason}`,
     };
   }
-  return { ok: true, gate, update: { commit, recorded, changes: options.changes, formatting } };
+  const rewrites = combineRewrites([...gate.rewrites, stageRewrites("baseline", rewritten, own)]);
+  return {
+    ok: true,
+    gate: { ...gate, rewrites },
+    update: { commit, recorded, changes: options.changes, formatting },
+  };
 }
 
 export type PassedJudgment = {
@@ -3633,7 +3657,7 @@ export function judgePassed(input: {
   const summary = input.log.record;
   const { worktree } = summary;
   const range = `${summary.base.commit}..${input.headCommit}`;
-  const commits = git(["log", "--reverse", "--format=%H %s", range], worktree);
+  const commits = git(["log", "--reverse", "--format=%H %s", range, "--"], worktree);
   // 検証の後に、同じ clone で動くほかの作業役がオブジェクトを変えていないことも、judgedNumstat が確かめる（#438）
   const changes = parseNumstat(judgedNumstat(worktree, summary.base.commit, input.headCommit));
   const { gate } = input;
@@ -3674,6 +3698,8 @@ export function judgePassed(input: {
     sandboxOutside: sandboxOutsideItems(summary.sandbox),
     // enforce で使おうとした srt の版を確かめていなければ人に回す（#382）
     sandboxUnverified: sandboxUnverifiedItems(summary.sandbox),
+    // 検証の段が、判定したファイルか、ベースでは変わらないファイルを書き換えたら人に回す（#446）
+    filesRewritten: rewritesToReview(gate.rewrites, summary.baseRewrites ?? null),
     modes: input.config.modes,
     profile: input.config.profile,
     // 障害の重大度とセキュリティの事案（M6 #199）。取り込んだときのラベルで決める

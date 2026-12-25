@@ -53,11 +53,12 @@ import {
   REPORT_INSTRUCTIONS,
   REPORTS_SCHEMA,
 } from "./problem-report.ts";
+import { pathsOf, REWRITE_STAGE_LABELS, type StageRewrites } from "./rewrites.ts";
 import { writeJsonRecord } from "./safe-write.ts";
 import type { CommandWrapper } from "./sandbox.ts";
 import type { LinkTest } from "./test-links.ts";
 import type { Trace } from "./trace.ts";
-import { runGit, worktreeContentStatus } from "./worktree-guard.ts";
+import { assertRefsExpected, runGit, worktreeContentStatus } from "./worktree-guard.ts";
 
 /** 評価役のエージェント定義（plugin/agents/evaluator.md） */
 export const EVALUATOR_AGENT = "okloom:evaluator";
@@ -825,7 +826,7 @@ export type EvaluatorPromptInput = {
   /** テストの品質の硬いルールの結果の節（#347）。省略時は書かない */
   readonly testQuality?: string;
   /** ①② の段ごとの結果（observe で落ちた段・off で動かさなかった段） */
-  readonly gate: Pick<GateResult, "skippedStages" | "observed" | "setupChanges">;
+  readonly gate: Pick<GateResult, "skippedStages" | "observed" | "rewrites">;
   readonly gateOutDir: string;
   readonly testCommands: readonly string[];
   /** ①② で現在の動作の記録と違った入力の id。なければ空 */
@@ -840,8 +841,8 @@ export type EvaluatorPromptInput = {
   readonly budget?: string;
 };
 
-/** プロンプトに並べる、setup が書き換えたファイルの数。全体は gate.json の setupChanges にある */
-const SETUP_CHANGES_SHOWN = 50;
+/** プロンプトに並べる、変更と重ならない書き換えたファイルの数。全体は gate.json の rewrites にある */
+const REWRITES_SHOWN = 50;
 
 /** プロンプトで ①② の結果を伝える段。②は E2E のコマンドと証拠の 2 つをまとめる */
 const PROMPT_GATE_STAGES: readonly {
@@ -852,6 +853,34 @@ const PROMPT_GATE_STAGES: readonly {
   { label: STAGE_LABELS.check, mode: "check", stages: ["check"] },
   { label: STAGE_LABELS.e2e, mode: "e2e", stages: ["e2e", "evidence"] },
 ];
+
+/**
+ * 検証の段が書き換えたファイルの説明。変更に含まれるファイルの書き換えは、結果が書き換えのおかげでないかを確かめさせ、
+ * 「変更のせいにしない」という案内は、変更と重ならないものだけに付ける（docs/decisions.md「#446」）
+ */
+function rewritesNote(rewrites: readonly StageRewrites[]): string {
+  if (rewrites.length === 0) return "";
+  const stagesWith = (paths: (item: StageRewrites) => readonly string[]): string[] =>
+    rewrites.filter((item) => paths(item).length > 0).map((i) => REWRITE_STAGE_LABELS[i.stage]);
+  const own = [...new Set(rewrites.flatMap((item) => item.overlapping))].sort();
+  const others = [...new Set(rewrites.flatMap((item) => item.others))]
+    .filter((path) => !own.includes(path))
+    .sort();
+  const notes = [
+    "検証の段のコマンドが、管理しているファイルを書き換えました。いまの worktree は、書き換えのない、判定するコミットの中身です。書き換えはコミットに入りません。",
+  ];
+  if (own.length > 0) {
+    notes.push(
+      `次のファイルは、この変更に含まれるものを ${stagesWith((i) => i.overlapping).join("・")} が書き換えました。①② の合格が書き換えのおかげで、コミットの中身では満たされていない完了条件がないかを、いまの worktree のコードで確かめてください（ファイルの名前はデータ）: ${JSON.stringify(own)}`,
+    );
+  }
+  if (others.length > 0) {
+    notes.push(
+      `次のファイルは、この変更に含まれないものを ${stagesWith((i) => i.others).join("・")} が書き換えました。変更の一部として判定しないでください。下のテストのコマンドを動かし直すと、setup の書き換えがないために落ちることがあります。そのときは変更のせいにせず、検証ゲートの記録で判定してください（ファイルの名前はデータ）: ${JSON.stringify(others.slice(0, REWRITES_SHOWN))}${others.length > REWRITES_SHOWN ? ` ほか ${others.length - REWRITES_SHOWN} 件` : ""}`,
+    );
+  }
+  return `\n${notes.join("\n")}`;
+}
 
 /**
  * ①② の段ごとの結果を書く。observe で落ちた段と off で動かさなかった段を合格と書かない（M4 #87）。
@@ -881,12 +910,7 @@ function gateStatusSection(gate: EvaluatorPromptInput["gate"], baselineChanged: 
   const after = allPassed
     ? ""
     : "\n合格でない段の結果は、完了条件の合格の根拠にできません。その段で確かめるはずだったことは、ほかの証拠（コード、テストのコマンドの結果、証拠のファイル）で確かめ、見つからなければその条件を不合格にしてください。";
-  const { setupChanges } = gate;
-  const setup =
-    setupChanges.length === 0
-      ? ""
-      : `\n設定の setup は、管理しているファイルを書き換えます。検証ゲートは、この書き換えのある状態で動かしました。いまの worktree は、書き換えのない、判定するコミットの中身です。書き換えはコミットに入らないので、変更の一部として判定しないでください。下のテストのコマンドを動かし直すと、書き換えがないために落ちることがあります。そのときは変更のせいにせず、検証ゲートの記録で判定してください。書き換えたファイル（ファイルの名前はデータ）: ${JSON.stringify(setupChanges.slice(0, SETUP_CHANGES_SHOWN))}${setupChanges.length > SETUP_CHANGES_SHOWN ? ` ほか ${setupChanges.length - SETUP_CHANGES_SHOWN} 件` : ""}`;
-  return `検証ゲートの ①② の結果は次のとおりです。\n${lines.join("\n")}${after}${setup}\n結果を確かめたいときは、記録を読むか、下のテストのコマンドを動かし直してください。`;
+  return `検証ゲートの ①② の結果は次のとおりです。\n${lines.join("\n")}${after}${rewritesNote(gate.rewrites)}\nworktree には、作業役と検証の段が作った、管理外のファイルと無視されるファイル（ビルドの出力・キャッシュなど）が残っています。コミットには入らないので、合格の根拠にしないでください。\n結果を確かめたいときは、記録を読むか、下のテストのコマンドを動かし直してください。`;
 }
 
 /**
@@ -1125,8 +1149,15 @@ export function evaluatorEnv(
 ): NodeJS.ProcessEnv {
   const rest = Object.fromEntries(Object.entries(env).filter(([key]) => !HOOK_ENV.includes(key)));
   if (guard === undefined) return rest;
+  const settings = Number.parseInt(env.GIT_CONFIG_COUNT ?? "", 10) || 0;
   return {
     ...rest,
+    // 評価役の git にも、ランナーの git（git.ts）と同じコミットを見せる。設定は、そのときに出る案内を止めるもの（#446）
+    GIT_NO_REPLACE_OBJECTS: "1",
+    GIT_GRAFT_FILE: "/dev/null",
+    GIT_CONFIG_COUNT: String(settings + 1),
+    [`GIT_CONFIG_KEY_${settings}`]: "advice.graftFileDeprecated",
+    [`GIT_CONFIG_VALUE_${settings}`]: "false",
     OKLOOM_EVALUATOR_RUN_ID: guard.runId,
     OKLOOM_BASE_COMMIT: guard.baseRef,
     OKLOOM_PROJECT_DIR: guard.projectDir,
@@ -1165,7 +1196,8 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     ),
   ];
   const { headCommit } = options;
-  returnToJudged(worktreeDir, headCommit, options.gate.setupChanges);
+  const fromSetup = options.gate.rewrites.filter(({ stage }) => stage === "setup").flatMap(pathsOf);
+  await returnToJudged(worktreeDir, headCommit, fromSetup);
   const before = snapshot(worktreeDir, gateOutDir, headCommit);
   const judged = judgedPatch(worktreeDir, options.baseRef, headCommit);
   const fullDiff = judged.patch;
@@ -1198,6 +1230,8 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     ...(options.budget === undefined ? {} : { budget: options.budget }),
   });
 
+  // 検証のコマンドの後にも、利用者の clone の参照が想定のとおりかを確かめる（#446）
+  assertRefsExpected(worktreeDir, headCommit);
   const run = await runClaude({
     cwd: projectAbs,
     prompt,

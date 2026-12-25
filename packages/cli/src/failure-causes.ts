@@ -20,6 +20,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isBaselineCommand } from "./config.ts";
+import { isJudged } from "./gate.ts";
 import { isEnvironmentFailureKind } from "./quarantine.ts";
 import type { AttemptRecord, LoadedRun, RunRecord } from "./records.ts";
 
@@ -212,7 +213,7 @@ function mergeFailure(run: RunRecord): Cause | null {
     const detail = merge.reason ?? "マージ後のベースブランチの検証で落ちた";
     const gate = merge.afterMerge?.gate;
     // 動かせなかったものは、変更が落ちたとは数えない（#446）。前の版の記録も同じ形
-    return gate === null || gate?.kind === "base_setup_failed"
+    return gate !== undefined && !isJudged(gate)
       ? cause("environment.base_unverified", detail)
       : cause("merge.base_failed", detail);
   }

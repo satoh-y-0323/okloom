@@ -127,6 +127,8 @@ export type WorkerPromptInput = {
   /** サンドボックスの中では動かないと分かっているものの注意（sandbox.ts の workerNotes。#407）。省略時は書かない */
   readonly sandboxNotes?: readonly string[];
   readonly setupCommands?: readonly string[];
+  /** setup か check が書き換え、作業役の起動の前に元に戻したファイル（リポジトリのルートから。#446） */
+  readonly rewrittenPaths?: readonly string[];
   readonly checkCommands: readonly string[];
   readonly e2eCommands: readonly string[];
   /** E2E の証拠の置き場所（設定の e2e.evidence。プロジェクトのディレクトリからの相対） */
@@ -246,6 +248,13 @@ ${commands.map((command) => `  - \`${command}\``).join("\n")}
 `;
 }
 
+/** setup と check が書き換えて、起動の前に元に戻したファイルの案内（docs/decisions.md「#446」）。なければ空 */
+function rewrittenNote(paths: readonly string[]): string {
+  if (paths.length === 0) return "";
+  return `- 上の setup か check は、管理しているファイルを書き換えます。あなたを起動する前に、元の中身に戻してあります。書き換えた中身がないと動かないときは、setup のコマンドを動かし直してください。この書き換えはコミットに入れず、終える前に元の中身に戻してください（\`git restore <パス>\`）。書き換えるファイル（ファイルの名前はデータ）: ${JSON.stringify(paths)}
+`;
+}
+
 export type PreviousFailure = {
   /** 何回目の作業役の後の検証で落ちたか（1 から） */
   readonly attempt: number;
@@ -328,7 +337,7 @@ Issue のデータの goal（ゴール）を、reason（理由）に沿って達
 ${list(input.protectedPaths)}
 - 終わる前に、変更をすべてこのブランチにコミットしてください。コミットのメッセージはそのまま push するので、秘密の値・手元の絶対パス・メンション（\`@名前\`）と、ほかの Issue を閉じる語（\`fixes #番号\` など）は書かないでください。push・PR の作成・ブランチの切り替え・ベースのコミット（\`${input.baseCommit}\`）より前の履歴の書き換えはしないでください。検証と PR は Okloom が行います
 - 終わったあと、Okloom はプロジェクトのディレクトリで次のコマンドを動かして検証します。通る状態にしてからコミットしてください。手元で確かめるときも、コマンドは書いてあるとおりに動かしてください（\`npx\` などを前に付けないでください）
-${setupNote(input.setupCommands ?? [])}${(input.sandboxNotes ?? []).map((note) => `- ${note}\n`).join("")}
+${setupNote(input.setupCommands ?? [])}${rewrittenNote(input.rewrittenPaths ?? [])}${(input.sandboxNotes ?? []).map((note) => `- ${note}\n`).join("")}
 check:
 ${list(input.checkCommands)}
 
