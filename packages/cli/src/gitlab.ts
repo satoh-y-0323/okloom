@@ -841,10 +841,16 @@ export class GitLab implements RawForge, ForgeCi {
 
   // ---- MR（PR） ----
 
+  /** 開いている MR のブランチ名。フォークのプロジェクトから出した MR は数えない（#441） */
   listOpenPullRequestHeads(): string[] {
     const { items } = this.#pages(`${this.#projectApi()}/merge_requests?state=opened`, MR_PAGES);
     return items.flatMap((mr) =>
-      isObject(mr) && typeof mr.source_branch === "string" ? [mr.source_branch] : [],
+      isObject(mr) &&
+      typeof mr.source_branch === "string" &&
+      typeof mr.source_project_id === "number" &&
+      mr.source_project_id === mr.target_project_id
+        ? [mr.source_branch]
+        : [],
     );
   }
 

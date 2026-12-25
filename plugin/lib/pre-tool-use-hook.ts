@@ -59,7 +59,7 @@ import {
   stateDirOf,
   type WorkerEnv,
 } from "./hook-common.ts";
-import { productionCommands } from "./production-commands.ts";
+import { launchedCommands, productionCommands } from "./production-commands.ts";
 import {
   ANY,
   type AnalyzeOptions,
@@ -572,6 +572,21 @@ function runsCode(name: string): boolean {
 }
 
 /**
+ * ほかのリポジトリに送る git のコマンド（見せる形）。送らなければ null。
+ * 出典：https://git-scm.com/docs/git-send-pack ・https://git-scm.com/docs/git-http-push ・
+ * https://github.com/git/git/blob/master/contrib/subtree/git-subtree.adoc ・
+ * https://github.com/git-lfs/git-lfs/blob/main/docs/man/git-lfs-push.adoc （2026-12-25 に確かめた）
+ */
+function gitPushOf(args: readonly string[]): string | null {
+  const at = gitSubcommandIndex(args);
+  const sub = args[at] ?? "";
+  if (["push", "send-pack", "http-push"].includes(sub)) return `git ${sub}`;
+  if (sub !== "subtree" && sub !== "lfs") return null;
+  const action = args.slice(at + 1).find((arg) => !arg.startsWith("-"));
+  return action === "push" ? `git ${sub} push` : null;
+}
+
+/**
  * 作業役に許さないコマンドを選ぶ。字句だけで判定するので、別々の呼び出しに分けた取得と実行や、
  * スクリプトのファイルの中のコマンドは見えない（decisions.md M2 #58）。
  * - gh・glab：Issue・PR・コメントの読み書きは Okloom が行う。作業役に渡すのは、権限を確かめた Issue の内容だけ
@@ -586,14 +601,15 @@ export function blockedCommands(commands: readonly CommandUse[]): BlockedCommand
     if (!blocked.some((b) => b.command === command && b.rule === rule))
       blocked.push({ command, rule });
   };
-  for (const use of commands) {
+  for (const use of commands.flatMap(launchedCommands)) {
+    const sent = use.name === "git" ? gitPushOf(use.args) : null;
     if (use.name === "gh" || use.name === "glab") {
       push(
         `${use.name} ${use.args.find((arg) => !arg.startsWith("-")) ?? ""}`.trim(),
         "Issue と PR の置き場所の操作（Issue・PR・コメント・リポジトリ）は Okloom が行います。Issue の内容はプロンプトのデータだけを使ってください",
       );
-    } else if (use.name === "git" && use.args[gitSubcommandIndex(use.args)] === "push") {
-      push("git push", "push は Okloom が行います");
+    } else if (sent !== null) {
+      push(sent, "push は Okloom が行います");
     } else if (EXPRESSION_RUNNERS.has(use.name)) {
       push(use.name, "文字列をコードとして動かすコマンドは、中身を確かめられないので使えません");
     }

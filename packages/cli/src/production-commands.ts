@@ -164,6 +164,13 @@ function candidatesOf(words: readonly string[]): Candidate[] {
   return found;
 }
 
+/** ほかのコマンド（`npx`・`mise exec` など）を通して動かされうるコマンド。scripts の名前は含まない */
+export function launchedCommands(use: CommandWords): CommandWords[] {
+  return candidatesOf([use.name, ...use.args])
+    .filter((candidate) => !candidate.script)
+    .map(({ name, args }) => ({ name, args }));
+}
+
 /** オプションの値を語とみない読み方を足さない規則（語がないか分からないときに止めるもの） */
 const FIXED_READING = new Set(["aws", "gcloud", "firebase", "az", "gh", "electron-builder"]);
 /** サブコマンドの前のオプションだけを見る規則（2 つ目の語がないときに止めるもの） */

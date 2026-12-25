@@ -99,6 +99,8 @@ export type FakeGlabIssue = {
 export type FakeGlabMergeRequest = {
   readonly iid: number;
   readonly source_branch: string;
+  /** フォークから出した MR なら、フォークのプロジェクトの番号（既定はこのプロジェクト） */
+  readonly source_project_id?: number;
   readonly target_branch: string;
   readonly title: string;
   readonly description: string;
@@ -294,6 +296,8 @@ function mrJson(state: FakeGlabState, mr: FakeGlabMergeRequest): Json {
     labels: mr.labels,
     source_branch: mr.source_branch,
     target_branch: mr.target_branch,
+    source_project_id: mr.source_project_id ?? 1,
+    target_project_id: 1,
     sha,
     detailed_merge_status: detailed,
     head_pipeline: status === null ? null : { id: mr.iid, sha, status },
@@ -606,6 +610,8 @@ function handle(statePath: string): void {
         .map((mr) => ({
           iid: mr.iid,
           source_branch: mr.source_branch,
+          source_project_id: mr.source_project_id ?? 1,
+          target_project_id: 1,
           web_url: mr.web_url,
           merge_commit_sha: null,
           squash_commit_sha: mr.squash_commit_sha ?? null,

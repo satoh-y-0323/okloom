@@ -20,11 +20,12 @@
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { dirname } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { boundChild } from "./bounded-child.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import { type Effort, readTokenRedactor } from "./config.ts";
 import {
   type JobKeeper,
-  KILL_GRACE_MS,
   type LeftoverSweep,
   startJobKeeper,
   sweepLeftoverProcesses,
@@ -182,6 +183,10 @@ const VERSION_TIMEOUT_MS = 30_000;
 const STDERR_TAIL_CHARS = 4_000;
 /** 結果を読めなかったときの理由に使う、標準出力の末尾 */
 const STDOUT_TAIL_CHARS = 4_000;
+/** 秘密を伏せる前に持っておく標準エラー出力の末尾 */
+const STDERR_KEEP_CHARS = 1024 * 1024;
+/** 標準出力の 1 行の長さの上限。超えた行は読まずに捨てる */
+const LINE_MAX_CHARS = 100 * 1024 * 1024;
 const SCRIPT_EXTENSIONS = /\.(?:[cm]?js|[cm]?ts)$/i;
 /** この起動だけで読み込むプラグインのディレクトリを渡す環境変数（観察モード。decisions.md「M4 #119」） */
 export const PLUGIN_DIR_ENV = "OKLOOM_PLUGIN_DIR";
@@ -439,7 +444,7 @@ type Exit = {
   readonly stdoutTail: string;
   readonly stderr: string;
   readonly timedOut: boolean;
-  readonly spawnError: Error | undefined;
+  readonly spawnError: string | undefined;
 };
 
 /** 行が結果の行か。JSON として読み、type が "result" なら true */
@@ -493,19 +498,19 @@ function execute(
       },
     );
     let pending = "";
+    /** 長すぎる行の残りを捨てている間 */
+    let skipping = false;
     let stdoutTail = "";
     let stdoutCut = false;
     let resultLine: string | undefined;
     let stderr = "";
-    let timedOut = false;
-    let spawnError: Error | undefined;
     let jobWarning: string | null = null;
     const takeLine = (raw: string): void => {
       const line = redact(raw);
       if (isResultLine(line)) resultLine = line;
       else trace?.addLine(line);
     };
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    const takeText = (chunk: string): void => {
       stdoutTail += chunk;
       if (stdoutTail.length > STDOUT_TAIL_CHARS) {
         stdoutTail = stdoutTail.slice(-STDOUT_TAIL_CHARS);
@@ -514,12 +519,18 @@ function execute(
       pending += chunk;
       const lines = pending.split("\n");
       pending = lines.pop() ?? "";
-      for (const line of lines) takeLine(line);
-    });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    // claude が標準入力を読む前に終わると EPIPE になる。終了の扱いは close で行う
+      for (const line of lines) {
+        if (skipping) skipping = false;
+        else takeLine(line);
+      }
+      if (skipping || pending.length > LINE_MAX_CHARS) {
+        skipping = true;
+        pending = "";
+      }
+    };
+    const stdoutText = new StringDecoder("utf8");
+    const stderrText = new StringDecoder("utf8");
+    // claude が標準入力を読む前に終わると EPIPE になる。終了の扱いは boundChild で行う
     child.stdin.on("error", () => {});
     // ジョブに入れてからプロンプトを渡す。claude はプロンプトを読むまでツールを動かさないので、子孫はすべてジョブに入る
     const assigned =
@@ -531,32 +542,33 @@ function execute(
       child.stdin.end(options.prompt);
     });
 
-    let killTimer: NodeJS.Timeout | undefined;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killTree(child, "SIGTERM");
-      killTimer = setTimeout(() => killTree(child, "SIGKILL"), KILL_GRACE_MS);
-    }, options.timeoutMs);
-
-    child.on("error", (error) => {
-      spawnError = error;
-    });
-    child.on("close", (exitCode, signal) => {
-      clearTimeout(timer);
-      clearTimeout(killTimer);
+    void boundChild(child, {
+      timeoutMs: options.timeoutMs,
+      // 長く動く claude の出力は量で止めない。行ごとに読み、持つのは末尾と結果の行だけ
+      maxOutputBytes: null,
+      // claude が終わった後に残ったものは、呼ぶ側が探して止め、実行記録に残す
+      leaveHolders: options.cleanupDir !== undefined,
+      onStdout: (chunk) => takeText(stdoutText.write(chunk)),
+      onStderr: (chunk) => {
+        stderr += stderrText.write(chunk);
+        if (stderr.length > STDERR_KEEP_CHARS * 2) {
+          stderr = withoutPartialLine(stderr.slice(-STDERR_KEEP_CHARS));
+        }
+      },
+    }).then(async (end) => {
+      takeText(stdoutText.end());
       if (pending !== "") takeLine(pending);
-      void assigned.then(() =>
-        resolve({
-          exitCode,
-          signal,
-          resultLine,
-          stdoutTail: redactOutput(stdoutCut ? withoutPartialLine(stdoutTail) : stdoutTail),
-          stderr: redactOutput(stderr),
-          timedOut,
-          spawnError,
-          jobWarning,
-        }),
-      );
+      await assigned;
+      resolve({
+        exitCode: end.exitCode,
+        signal: end.signal,
+        resultLine,
+        stdoutTail: redactOutput(stdoutCut ? withoutPartialLine(stdoutTail) : stdoutTail),
+        stderr: redactOutput(stderr),
+        timedOut: end.timedOut,
+        spawnError: end.spawnError ?? undefined,
+        jobWarning,
+      });
     });
   });
 }
@@ -693,7 +705,7 @@ export async function runClaude(options: ClaudeOptions): Promise<ClaudeRun> {
   });
 
   if (exit.spawnError !== undefined) {
-    return fail("crashed", `claude を起動できませんでした: ${exit.spawnError.message}`);
+    return fail("crashed", `claude を起動できませんでした: ${exit.spawnError}`);
   }
   if (exit.timedOut) {
     return fail(

@@ -112,3 +112,29 @@ test("PR の操作は、PR の数だけ gh を起動せずに 1 つの問い合�
   assert.ok(missing instanceof GitHubError);
   assert.match(missing.message, /Could not resolve to a PullRequest with the number of 9/);
 });
+
+test("開いている PR の head のブランチ名は、このリポジトリから出した PR のものだけ（#441）", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "okloom-github-heads-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const state = join(dir, "state.json");
+  const pr = (n: number, extra: Record<string, unknown> = {}) => ({
+    number: n,
+    base: "main",
+    head: `okloom/issue-${n}-run`,
+    title: "t",
+    body: "",
+    headCommit: "0",
+    url: `https://github.com/example/repo/pull/${n}`,
+    ...extra,
+  });
+  writeFileSync(state, JSON.stringify({ pullRequests: [pr(1), pr(2, { fromFork: true })] }));
+  const github = new GitHub({
+    cwd: dir,
+    env: {
+      ...process.env,
+      OKLOOM_GH: join(import.meta.dirname, "testing", "fake-gh.ts"),
+      OKLOOM_FAKE_GH_STATE: state,
+    },
+  });
+  assert.deepEqual(github.listOpenPullRequestHeads(), ["okloom/issue-1-run"]);
+});

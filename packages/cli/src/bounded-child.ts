@@ -1,0 +1,319 @@
+// 起動したコマンドを、決めた上限の中で必ず終える（docs/decisions.md「#441」）。プロジェクトのコマンドを起動する所は、
+// ランナー（packages/cli/src）も hook も、ここを通して結果を待つ。
+//
+// コマンドの出力の口が閉じるのは、口を受け継いだ子孫がすべて終わったとき。シェルが先に終わって子孫が残ると、`close` は
+// 来ない。そこで次のどれかになったら子孫ごと止め、止まらなくても口を閉じて結果を返す。
+// - 時間の上限を過ぎた
+// - 出力が量の上限を超えた
+// - コマンドは終わったのに、出力の口を持ったプロセスが DRAIN_MS の後も残っている（コマンドの合否は、終了コードのまま）
+//
+// 止め方は、止める合図 → KILL_GRACE_MS の猶予 → 強制 → KILL_GRACE_MS の猶予。Windows は猶予なしで止める。
+// 出力の口を持たずに残ったもの（ビルドの道具の常駐のプロセスなど）には触れない。
+//
+// プラグインは npm の依存もビルドも持てないので、Node.js だけで書く。正本は plugin/lib/ で、packages/cli/src/ は写し。
+
+import { type ChildProcess, spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import type { Readable } from "node:stream";
+
+/** 止める合図の後、強制的に止めるまでの猶予。強制的に止めた後、口が閉じるのを待つ時間も同じ */
+export const KILL_GRACE_MS = 5_000;
+/**
+ * コマンドが終わった後、出力の口が閉じるのを待つ時間。GitHub Actions の @actions/exec の待ち（10 秒）に合わせた
+ * （https://github.com/actions/toolkit/blob/main/packages/exec/src/toolrunner.ts 、取得日 2026-12-25）
+ */
+export const DRAIN_MS = 10_000;
+/**
+ * 標準出力と標準エラー出力を合わせた量の上限。GitLab のジョブのログの上限の既定（100 MB。超えたジョブは失敗）に合わせた
+ * （https://docs.gitlab.com/administration/instance_limits/ 、取得日 2026-12-25）
+ */
+export const OUTPUT_LIMIT_BYTES = 100 * 1024 * 1024;
+const PROBE_TIMEOUT_MS = 10_000;
+
+export type Bounds = {
+  /** 時間の上限。null なら、コマンドが終わるまで待つ */
+  readonly timeoutMs: number | null;
+  /** 量の上限。null なら量では止めない（呼ぶ側が末尾だけを持つとき）。省略時は OUTPUT_LIMIT_BYTES */
+  readonly maxOutputBytes?: number | null;
+  readonly graceMs?: number;
+  readonly drainMs?: number;
+  /**
+   * コマンドが終わった後も口を持って残るものを止めずに、口だけを閉じる。呼ぶ側が続けて自分で探して止め、記録するときに使う
+   */
+  readonly leaveHolders?: boolean;
+  /** 子孫ごと止める方法（Windows のジョブ）。止められたら true。渡さなければ taskkill /T */
+  readonly killAll?: () => Promise<boolean>;
+  /** プロセスグループと親子をたどっても口が閉じないときに、残ったものを探して止める */
+  readonly stopRest?: () => Promise<void>;
+  /** 呼ぶ側から止める（起動したままにするサーバーを止めるとき） */
+  readonly signal?: AbortSignal;
+  readonly onStdout?: (chunk: Buffer) => void;
+  readonly onStderr?: (chunk: Buffer) => void;
+};
+
+export type BoundedEnd = {
+  /** 終了コード。上限で止めたものは、0 で終わっても null にする */
+  readonly exitCode: number | null;
+  readonly signal: string | null;
+  readonly timedOut: boolean;
+  /** 出力が量の上限を超えたので止めた */
+  readonly overflowed: boolean;
+  /** コマンドが終わった後も、出力の口を持ったプロセスが残っていた */
+  readonly held: boolean;
+  /** 起動できなかったときのエラー */
+  readonly spawnError: string | null;
+};
+
+/** 上限で止めたことの説明。ログに書き、失敗の理由として見せる。止めていなければ null */
+export function boundNote(
+  end: Pick<BoundedEnd, "overflowed" | "held">,
+  bounds: Pick<Bounds, "maxOutputBytes" | "drainMs"> = {},
+): string | null {
+  if (end.overflowed) {
+    const limit = bounds.maxOutputBytes ?? OUTPUT_LIMIT_BYTES;
+    const shown =
+      limit >= 1024 * 1024 ? `${Math.round(limit / 1024 / 1024)} MiB` : `${limit} バイト`;
+    return `出力が上限（${shown}）を超えたので止めました`;
+  }
+  if (end.held) {
+    const seconds = Math.round((bounds.drainMs ?? DRAIN_MS) / 1000);
+    return `コマンドは終わりましたが、出力の口を持ったままのプロセスが残っていたので、${seconds} 秒待って打ち切りました`;
+  }
+  return null;
+}
+
+type Row = {
+  readonly pid: number;
+  readonly ppid: number;
+  readonly pgid: number;
+  readonly stat: string;
+};
+
+/** プロセスの一覧（POSIX だけ）。読めなければ空 */
+function processRows(): Row[] {
+  const ps = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "stat="], {
+    cwd: tmpdir(),
+    encoding: "utf8",
+    timeout: PROBE_TIMEOUT_MS,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (typeof ps.stdout !== "string") return [];
+  return ps.stdout.split("\n").flatMap((line) => {
+    const [pid, ppid, pgid, stat] = line.trim().split(/\s+/);
+    const row = { pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), stat: stat ?? "" };
+    return Number.isInteger(row.pid) && row.pid > 0 && Number.isInteger(row.ppid) ? [row] : [];
+  });
+}
+
+/**
+ * root から起動されたもの。親子をたどれるものと、root のプロセスグループに残ったもの（root が先に終わると、親子では
+ * たどれない）。別のグループやセッションに移った子孫（Playwright が detached で起動する webServer など）も、親が
+ * 残っていれば親子で見つかる
+ */
+function descendantsOf(root: number): number[] {
+  const rows = processRows();
+  const found = new Set<number>();
+  const queue = [root];
+  for (const row of rows) {
+    if (row.pgid === root && row.pid !== root) queue.push(row.pid);
+  }
+  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+    if (found.has(next)) continue;
+    found.add(next);
+    for (const row of rows) if (row.ppid === next) queue.push(row.pid);
+  }
+  found.delete(root);
+  found.delete(process.pid);
+  return [...found];
+}
+
+/** まだ動いているもの（POSIX だけ）。終わったが親に回収されていないもの（ゾンビ）は、もう何も持たないので除く */
+function stillRunning(pids: readonly number[]): number[] {
+  const alive = pids.filter((pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === "EPERM";
+    }
+  });
+  if (alive.length === 0) return alive;
+  const zombies = new Set(
+    processRows()
+      .filter((row) => row.stat.startsWith("Z"))
+      .map((row) => row.pid),
+  );
+  return alive.filter((pid) => !zombies.has(pid));
+}
+
+function signalAll(pids: readonly number[], signal: "SIGTERM" | "SIGKILL"): void {
+  for (const pid of pids) {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // すでに終わっている
+    }
+  }
+}
+
+/**
+ * 起動した子を見張り、終わるか、上限で止めるまで待つ。必ず返す。POSIX では、子を detached（別のプロセスグループ）で
+ * 起動しておく。標準出力と標準エラー出力は、ここで読んで onStdout・onStderr に渡す
+ */
+export function boundChild(child: ChildProcess, bounds: Bounds): Promise<BoundedEnd> {
+  const graceMs = bounds.graceMs ?? KILL_GRACE_MS;
+  const maxOutputBytes =
+    bounds.maxOutputBytes === undefined ? OUTPUT_LIMIT_BYTES : bounds.maxOutputBytes;
+  const posix = process.platform !== "win32";
+  return new Promise((resolve) => {
+    let timedOut = false;
+    let overflowed = false;
+    let held = false;
+    let spawnError: string | null = null;
+    let exited = false;
+    let closed = false;
+    let stopping = false;
+    let settled = false;
+    let bytes = 0;
+    let onClosed: () => void = () => {};
+    const closing = new Promise<void>((done) => {
+      onClosed = done;
+    });
+    let drain: NodeJS.Timeout | undefined;
+
+    const settle = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(drain);
+      if (!closed) {
+        child.stdin?.destroy();
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        child.unref();
+      }
+      const cut = timedOut || overflowed;
+      resolve({
+        exitCode: child.pid === undefined || (cut && child.exitCode === 0) ? null : child.exitCode,
+        signal: child.signalCode ?? (cut && child.exitCode === 0 ? "SIGKILL" : null),
+        timedOut,
+        overflowed,
+        held,
+        spawnError,
+      });
+    };
+
+    /** 口が閉じるのを、上限まで待つ */
+    const waitClosed = async (ms: number): Promise<void> => {
+      if (closed) return;
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        closing,
+        new Promise<void>((done) => {
+          timer = setTimeout(done, ms);
+        }),
+      ]);
+      clearTimeout(timer);
+    };
+
+    /** 止めたものがすべて終わり、口が閉じるのを、上限まで待つ */
+    const waitGone = async (pids: readonly number[]): Promise<number[]> => {
+      const deadline = Date.now() + graceMs;
+      await waitClosed(graceMs);
+      let left = stillRunning(pids);
+      while (left.length > 0 && Date.now() < deadline) {
+        await new Promise((done) => setTimeout(done, 100));
+        left = stillRunning(left);
+      }
+      return left;
+    };
+
+    const stopPosix = async (): Promise<void> => {
+      if (child.pid === undefined) return;
+      const pids = descendantsOf(child.pid);
+      if (!exited) pids.push(child.pid);
+      if (pids.length === 0) return;
+      // プロセスグループにも送る（一覧を読んだ後に増えたもの）。グループに誰かいる間、その番号は使い回されない
+      signalAll([-child.pid, ...pids], "SIGTERM");
+      const left = await waitGone(pids);
+      if (left.length === 0) return;
+      signalAll([-child.pid, ...left], "SIGKILL");
+      await waitGone(left);
+    };
+
+    const stopWindows = async (): Promise<void> => {
+      const done = (await bounds.killAll?.()) ?? false;
+      if (!done && child.pid !== undefined && !exited) {
+        spawnSync("taskkill", ["/pid", String(child.pid), "/T", "/F"], {
+          windowsHide: true,
+          timeout: PROBE_TIMEOUT_MS,
+        });
+      }
+      await waitClosed(graceMs);
+    };
+
+    const stop = async (): Promise<void> => {
+      if (stopping || settled) return;
+      stopping = true;
+      clearTimeout(timer);
+      clearTimeout(drain);
+      try {
+        if (posix) await stopPosix();
+        else await stopWindows();
+        if (!closed && bounds.stopRest !== undefined) {
+          await bounds.stopRest();
+          await waitClosed(graceMs);
+        }
+      } finally {
+        settle();
+      }
+    };
+
+    const timer =
+      bounds.timeoutMs === null
+        ? undefined
+        : setTimeout(() => {
+            timedOut = true;
+            void stop();
+          }, bounds.timeoutMs);
+
+    const read = (stream: Readable | null, give: ((chunk: Buffer) => void) | undefined): void => {
+      stream?.on("data", (chunk: Buffer) => {
+        // 上限を超えた後も読み続ける（読むのをやめると、書く側が止まって終わらない）が、渡さない
+        if (overflowed || settled) return;
+        bytes += chunk.length;
+        if (maxOutputBytes === null || bytes <= maxOutputBytes) {
+          give?.(chunk);
+          return;
+        }
+        give?.(chunk.subarray(0, Math.max(0, chunk.length - (bytes - maxOutputBytes))));
+        overflowed = true;
+        void stop();
+      });
+      stream?.on("error", () => {});
+    };
+    bounds.signal?.addEventListener("abort", () => void stop(), { once: true });
+    read(child.stdout, bounds.onStdout);
+    read(child.stderr, bounds.onStderr);
+
+    child.on("error", (error) => {
+      spawnError = error.message;
+      if (child.pid === undefined) settle();
+    });
+    child.on("exit", () => {
+      exited = true;
+      if (stopping || closed) return;
+      clearTimeout(timer);
+      drain = setTimeout(() => {
+        held = true;
+        if (bounds.leaveHolders === true) settle();
+        else void stop();
+      }, bounds.drainMs ?? DRAIN_MS);
+    });
+    child.on("close", () => {
+      closed = true;
+      onClosed();
+      if (!stopping) settle();
+    });
+  });
+}

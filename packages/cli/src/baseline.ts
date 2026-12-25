@@ -23,11 +23,12 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { killTree } from "./claude.ts";
+import { type BoundedEnd, boundChild, boundNote } from "./bounded-child.ts";
 import type { Output } from "./cli.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import { e2eDirs } from "./command-discovery.ts";
 import { BASELINE_REPORT_ENV, type BaselineCaseStatus, withoutRunnerEnv } from "./config.ts";
+import { guardCommand } from "./leftover-processes.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { snapshot } from "./readiness.ts";
 import { withRealPath } from "./real-path.ts";
@@ -857,12 +858,17 @@ export function caseEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEn
   };
 }
 
-type Spawned = {
-  child: ChildProcess;
-  done: Promise<{ code: number | null; out: Buffer; err: Buffer }>;
-};
+/** 動かしたコマンドの終わり。上限で止めた・起動できなかったときの code は null */
+type Ended = BoundedEnd & { readonly out: Buffer; readonly err: Buffer };
 
-function spawnShell(command: string, cwd: string, env: NodeJS.ProcessEnv): Spawned {
+/** コマンドを shell で起動する。done は、終わるか、上限か stop で子孫ごと止めた後に返る */
+async function spawnShell(
+  command: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number | null,
+): Promise<{ readonly done: Promise<Ended>; readonly stop: () => void }> {
+  const guard = await guardCommand(cwd);
   const child = spawn(command, {
     cwd,
     // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）
@@ -873,19 +879,23 @@ function spawnShell(command: string, cwd: string, env: NodeJS.ProcessEnv): Spawn
     detached: process.platform !== "win32",
     windowsHide: true,
   });
+  guard.started(child.pid);
   const out: Buffer[] = [];
   const err: Buffer[] = [];
-  child.stdout?.on("data", (chunk: Buffer) => out.push(chunk));
-  child.stderr?.on("data", (chunk: Buffer) => err.push(chunk));
-  const done = new Promise<{ code: number | null; out: Buffer; err: Buffer }>((resolveDone) => {
-    child.on("error", () =>
-      resolveDone({ code: null, out: Buffer.concat(out), err: Buffer.concat(err) }),
-    );
-    child.on("close", (code) =>
-      resolveDone({ code, out: Buffer.concat(out), err: Buffer.concat(err) }),
-    );
+  const stopper = new AbortController();
+  const done = boundChild(child, {
+    timeoutMs,
+    ...guard.bounds,
+    signal: stopper.signal,
+    onStdout: (chunk) => out.push(chunk),
+    onStderr: (chunk) => err.push(chunk),
+  }).then((end) => {
+    guard.release();
+    const note = boundNote(end);
+    if (note !== null && end.overflowed) err.push(Buffer.from(`\n(${note})\n`));
+    return { ...end, out: Buffer.concat(out), err: Buffer.concat(err) };
   });
-  return { child, done };
+  return { done, stop: () => stopper.abort() };
 }
 
 function decode(bytes: Buffer): string {
@@ -933,14 +943,10 @@ export async function runCliCase(
 ): Promise<CliOutput> {
   const before = snapshot(projectAbs);
   const command = [target.command, ...input.args.map(quoteArg)].join(" ");
-  const { child, done } = spawnShell(command, projectAbs, env);
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    killTree(child, "SIGKILL");
-  }, timeoutMs);
+  const { done } = await spawnShell(command, projectAbs, env, timeoutMs);
   const exit = await done;
-  clearTimeout(timer);
+  // 出力の量の上限で止めたものも、最後まで動いていないので、時間切れと同じく記録しない
+  const timedOut = exit.timedOut || exit.overflowed;
   const after = snapshot(projectAbs);
   const context = { projectAbs, port: null, rules };
   const files: Record<string, Content> = {};
@@ -958,7 +964,7 @@ export async function runCliCase(
   removeCreated(projectAbs, created, dirsOf(before.keys()));
   return {
     kind: "cli",
-    exitCode: timedOut ? null : exit.code,
+    exitCode: timedOut ? null : exit.exitCode,
     timedOut,
     stdout: normalizeText(decode(exit.out), context),
     stderr: normalizeText(decode(exit.err), context),
@@ -1076,30 +1082,31 @@ async function startServerOnce(
   env: NodeJS.ProcessEnv,
   port: number,
 ): Promise<StartOnce> {
-  const { child, done } = spawnShell(target.start, projectAbs, {
-    ...env,
-    [target.portEnv]: String(port),
-  });
-  let exited: { code: number | null; out: Buffer; err: Buffer } | null = null;
+  const shell = await spawnShell(
+    target.start,
+    projectAbs,
+    { ...env, [target.portEnv]: String(port) },
+    null,
+  );
+  const { done } = shell;
+  let exited: Ended | null = null;
   void done.then((e) => {
     exited = e;
   });
   const stop = async (): Promise<void> => {
     if (exited !== null) return;
-    killTree(child, "SIGTERM");
-    const timer = setTimeout(() => killTree(child, "SIGKILL"), 5_000);
+    shell.stop();
     await done;
-    clearTimeout(timer);
   };
   const deadline = Date.now() + SERVER_START_TIMEOUT_MS;
   while (Date.now() < deadline) {
     if (exited !== null) {
-      const e = exited as { code: number | null; out: Buffer; err: Buffer };
+      const e = exited as Ended;
       const tail = redactBeforeCut(decode(Buffer.concat([e.out, e.err]))).slice(-2000);
       if (ADDRESS_IN_USE.test(tail)) return { kind: "port_taken", port, tail };
       return {
         kind: "failed",
-        reason: `サーバー（${target.start}）が応答する前に終わった（終了コード ${e.code}）:\n${tail}`,
+        reason: `サーバー（${target.start}）が応答する前に終わった（終了コード ${e.exitCode}）:\n${tail}`,
       };
     }
     try {

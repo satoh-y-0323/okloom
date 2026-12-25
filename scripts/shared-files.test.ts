@@ -12,6 +12,7 @@ const repoRoot = fileURLToPath(new URL("..", import.meta.url));
  * 左が正本、右が写し。食い違ったら、正本を直して写す。
  */
 const SHARED_FILES: readonly (readonly [string, string])[] = [
+  ["plugin/lib/bounded-child.ts", "packages/cli/src/bounded-child.ts"],
   ["plugin/lib/config.ts", "packages/cli/src/config.ts"],
   ["plugin/lib/git.ts", "packages/cli/src/git.ts"],
   ["plugin/lib/output-encoding.ts", "packages/cli/src/output-encoding.ts"],

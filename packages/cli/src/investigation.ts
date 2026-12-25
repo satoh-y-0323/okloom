@@ -21,12 +21,14 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, openSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
+import { boundChild, boundNote } from "./bounded-child.ts";
 import { withoutReadAliases } from "./cloud-env.ts";
 import {
   type InvestigationSettings,
   type InvestigationSource,
   investigationCredentialNames,
 } from "./config.ts";
+import { guardCommand } from "./leftover-processes.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import {
@@ -333,58 +335,61 @@ export async function runSourceCommand(
   const stdout = new TailBuffer(range.limit);
   const stderr = new TailBuffer(16 * 1024);
   const hash = createHash("sha256");
-  return await new Promise<Raw>((done) => {
-    let settled = false;
-    let timedOut = false;
-    const finish = (raw: Omit<Raw, "text" | "originalBytes" | "cut" | "originalSha256">): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      const out = keptText(stdout);
-      const err = keptText(stderr).trim();
-      done({
-        ...raw,
-        text:
-          err === ""
-            ? out
-            : `${out}${out.endsWith("\n") || out === "" ? "" : "\n"}--- stderr ---\n${err}\n`,
-        originalBytes: stdout.total + stderr.total,
-        cut: stdout.total > stdout.bytes().length || stderr.total > stderr.bytes().length,
-        originalSha256: hash.digest("hex"),
-      });
-    };
-    const child = spawn(program as string, args, {
-      cwd,
-      env: withoutReadAliases(env),
-      stdio: ["ignore", "pipe", "pipe"],
-      shell: false,
-      windowsHide: true,
-    });
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGKILL");
-    }, source.timeoutSeconds * 1000);
-    child.stdout.on("data", (chunk: Buffer) => {
+  const guard = await guardCommand(cwd);
+  const child = spawn(program as string, args, {
+    cwd,
+    env: withoutReadAliases(env),
+    stdio: ["ignore", "pipe", "pipe"],
+    shell: false,
+    // 子孫ごと止めるため
+    detached: process.platform !== "win32",
+    windowsHide: true,
+  });
+  guard.started(child.pid);
+  let errorCode: string | null = null;
+  child.on("error", (error: NodeJS.ErrnoException) => {
+    errorCode = error.code ?? null;
+  });
+  const end = await boundChild(child, {
+    timeoutMs: source.timeoutSeconds * 1000,
+    // ログは多くて当たり前で、末尾だけを使うので、量では止めない
+    maxOutputBytes: null,
+    ...guard.bounds,
+    onStdout: (chunk) => {
       hash.update(chunk);
       stdout.push(chunk);
-    });
-    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-    child.on("error", (error: NodeJS.ErrnoException) =>
-      finish({ status: "error", detail: `起動できません（${error.code ?? error.message}）` }),
-    );
-    child.on("close", (code, signal) => {
-      if (timedOut) {
-        finish({ status: "timeout", detail: `${source.timeoutSeconds} 秒で止めました` });
-      } else if (code === 0) {
-        finish({ status: "ok", detail: null });
-      } else {
-        finish({
-          status: "failed",
-          detail: code === null ? `シグナル ${signal ?? "?"} で終わりました` : `終了コード ${code}`,
-        });
-      }
-    });
+    },
+    onStderr: (chunk) => stderr.push(chunk),
   });
+  guard.release();
+  const note = boundNote(end);
+  if (note !== null) stderr.push(Buffer.from(`\n(${note})\n`));
+  const out = keptText(stdout);
+  const err = keptText(stderr).trim();
+  const [status, detail]: [InvestigationStatus, string | null] =
+    end.spawnError !== null
+      ? ["error", `起動できません（${errorCode ?? end.spawnError}）`]
+      : end.timedOut
+        ? ["timeout", `${source.timeoutSeconds} 秒で止めました`]
+        : end.exitCode === 0
+          ? ["ok", null]
+          : [
+              "failed",
+              end.exitCode === null
+                ? `シグナル ${end.signal ?? "?"} で終わりました`
+                : `終了コード ${end.exitCode}`,
+            ];
+  return {
+    status,
+    detail,
+    text:
+      err === ""
+        ? out
+        : `${out}${out.endsWith("\n") || out === "" ? "" : "\n"}--- stderr ---\n${err}\n`,
+    originalBytes: stdout.total + stderr.total,
+    cut: stdout.total > stdout.bytes().length || stderr.total > stderr.bytes().length,
+    originalSha256: hash.digest("hex"),
+  };
 }
 
 function readFileTail(source: Extract<InvestigationSource, { kind: "file" }>, cwd: string): Raw {

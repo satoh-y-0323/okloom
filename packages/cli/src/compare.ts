@@ -36,6 +36,7 @@ import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { boundChild } from "./bounded-child.ts";
 import { PLUGIN_DIR_ENV } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { PACK_SOURCE_FILE, packNameProblem, packVersionOf } from "./config.ts";
@@ -848,13 +849,21 @@ export function runEval(
     };
     const out = forward(output.stdout);
     const err = forward(output.stderr);
-    child.stdout.on("data", out.data);
-    child.stderr.on("data", err.data);
-    child.on("error", reject);
-    child.on("close", (code) => {
+    // 時間と費用の上限は、起動した okloom eval が自分で守る。ここでは、終わった後に口を持って残るものを待たない
+    void boundChild(child, {
+      timeoutMs: null,
+      maxOutputBytes: null,
+      leaveHolders: true,
+      onStdout: out.data,
+      onStderr: err.data,
+    }).then((end) => {
+      if (end.spawnError !== null) {
+        reject(new Error(end.spawnError));
+        return;
+      }
       out.end();
       err.end();
-      resolvePromise(code);
+      resolvePromise(end.exitCode);
     });
   });
 }

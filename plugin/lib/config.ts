@@ -3244,6 +3244,26 @@ export const DEFAULT_SECRET_PATHS: readonly string[] = [
   ".docker/config.json",
   ".kube/config",
   ".ssh/",
+  // 道具が認証情報を置く場所（docs/decisions.md「#441」。どれも 2026-12-25 に確かめた）
+  // https://cli.github.com/manual/gh_help_environment （Windows は %AppData%/GitHub CLI）
+  ".config/gh/hosts.yml",
+  "GitHub CLI/hosts.yml",
+  // https://gitlab.com/gitlab-org/cli/-/blob/main/internal/config/config_file.go
+  "glab-cli/config.yml",
+  // https://www.postgresql.org/docs/current/libpq-pgpass.html
+  ".pgpass",
+  "pgpass.conf",
+  // https://cloud.google.com/docs/authentication/application-default-credentials
+  "application_default_credentials.json",
+  // https://github.com/Azure/azure-cli/blob/dev/src/azure-cli-core/azure/cli/core/auth/identity.py
+  ".azure/msal_token_cache.*",
+  // https://doc.rust-lang.org/cargo/reference/config.html
+  ".cargo/credentials",
+  ".cargo/credentials.toml",
+  // https://www.gnupg.org/documentation/manuals/gnupg/GPG-Configuration.html
+  ".gnupg/",
+  // https://code.claude.com/docs/en/iam
+  ".claude/.credentials.json",
 ];
 
 /** 秘密らしいファイルのパターンに当たっても読んでよいもの（見本と公開鍵）。こちらが優先する */
@@ -3679,14 +3699,23 @@ export function matchSecurityRecords(
 
 /**
  * シェルのコマンドの 1 つの引数から、パスとして読みうる部分を取り出す。引数そのもの、`--opt=値` の値、
- * `-Path:値` や `HEAD:path`（git show）の `:` の後
+ * `-Path:値` や `HEAD:path`・`:path`（git show）の `:` の後、`@<ファイル>`・`=@<ファイル>`・`=<<ファイル>`（curl の -d・-F など。
+ * https://curl.se/docs/manpage.html ）の後。pathspec の除く指定（`:!path`・`:(exclude)path`）は読むものではないので取らない
  */
 export function secretPathCandidates(arg: string): string[] {
   const candidates = [arg];
   const eq = arg.indexOf("=");
   if (eq !== -1) candidates.push(arg.slice(eq + 1));
   const colon = arg.lastIndexOf(":");
-  if (colon > 1) candidates.push(arg.slice(colon + 1));
+  const afterColon = arg.slice(colon + 1);
+  // 2 文字目の `:` は、後ろが区切りならドライブ
+  if (
+    colon > 1 ||
+    (colon === 0 ? !/^[!^(]/.test(afterColon) : colon === 1 && !/^[\\/]/.test(afterColon))
+  )
+    candidates.push(afterColon);
+  const sent = /^(?:-[A-Za-z]|(?:-{0,2}[\w.[\]-]+)?=|[\w.[\]-]+(?=@))?[@<]([^;,]+)/.exec(arg)?.[1];
+  if (sent !== undefined) candidates.push(sent);
   return candidates.filter((candidate) => candidate !== "");
 }
 

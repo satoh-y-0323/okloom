@@ -20,6 +20,7 @@ import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { boundChild } from "./bounded-child.ts";
 import type { Mode, SandboxOutsideStage, SandboxSettings } from "./config.ts";
 import {
   type LockFiles,
@@ -939,6 +940,9 @@ function ensureSrtTmpdir(): void {
   }
 }
 
+/** 確かめのコマンドの安全の上限 */
+const PROBE_TIMEOUT_MS = 60_000;
+
 /** 包んだコマンドを 1 回動かし、終わるまで待つ。終了コードと標準エラーを返す（効くかの確かめ） */
 /** 起動できなければ started が false（作業ディレクトリがないなど） */
 function runProbe(
@@ -946,15 +950,25 @@ function runProbe(
   cwd: string,
 ): Promise<{ started: boolean; code: number | null; stderr: string }> {
   return new Promise((resolvePromise) => {
-    const child = spawn(command, { cwd, shell: true, stdio: ["ignore", "ignore", "pipe"] });
-    let stderr = "";
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr = (stderr + chunk).slice(-2_000);
+    const child = spawn(command, {
+      cwd,
+      shell: true,
+      stdio: ["ignore", "ignore", "pipe"],
+      detached: process.platform !== "win32",
     });
-    child.on("error", (error) =>
-      resolvePromise({ started: false, code: null, stderr: error.message }),
+    let stderr = "";
+    void boundChild(child, {
+      timeoutMs: PROBE_TIMEOUT_MS,
+      onStderr: (chunk) => {
+        stderr = (stderr + chunk.toString("utf8")).slice(-2_000);
+      },
+    }).then((end) =>
+      resolvePromise({
+        started: end.spawnError === null,
+        code: end.exitCode,
+        stderr: end.spawnError ?? stderr,
+      }),
     );
-    child.on("close", (code) => resolvePromise({ started: true, code, stderr }));
   });
 }
 

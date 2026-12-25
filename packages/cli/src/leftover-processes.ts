@@ -18,13 +18,17 @@
  */
 import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readlinkSync } from "node:fs";
+import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
+import { type Bounds, KILL_GRACE_MS } from "./bounded-child.ts";
+
+export { KILL_GRACE_MS };
+
 import { isLink, withRealPath } from "./real-path.ts";
 import { createRedactor } from "./redact.ts";
 import { cacheRootOf } from "./sandbox-cache.ts";
+import { guardedWorktreeOf } from "./worktree-guard.ts";
 
-/** SIGTERM のあと、SIGKILL を送るまで待つ時間。claude の時間切れ・ゲートのコマンドの時間切れでも使う */
-export const KILL_GRACE_MS = 5_000;
 /** 記録に残すコマンドの長さの上限 */
 const COMMAND_MAX_CHARS = 300;
 const PROBE_TIMEOUT_MS = 30_000;
@@ -390,6 +394,7 @@ export function formatSweep(sweep: LeftoverSweep, who: string): string | null {
  * - `list` → ジョブにいるプロセスの PID と、全プロセス（PID・親・コマンドライン）を `list <JSON>`。全プロセスは
  *   コマンドラインでの探索に使う（PowerShell をもう 1 つ起動しないため）
  * - `kill` → ジョブのプロセスをすべて止めて `ok`
+ * - `reset <制限の値>` → いまのジョブの中のものを止めずに手放し、新しいジョブに替えて `ok`（見張り役を使い回すため）
  * 標準入力が閉じたら終わる。ジョブは KILL_ON_JOB_CLOSE なので、見張り役が終われば（Okloom が落ちても）、
  * ジョブに残ったものは OS が止める。ジョブは途中の親が終わっても子孫を持ち続け、子孫が抜けることも許さない
  */
@@ -412,12 +417,15 @@ public static class OkloomJob {
   [DllImport("kernel32.dll", SetLastError = true)] public static extern bool QueryInformationJobObject(IntPtr job, int infoClass, IntPtr info, int length, IntPtr returned);
   [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
   [DllImport("kernel32.dll", SetLastError = true)] public static extern bool CloseHandle(IntPtr handle);
-  public static IntPtr Create() {
+  public static bool Limit(IntPtr job, uint flags) {
+    Extended info = new Extended();
+    info.Basic.LimitFlags = flags;
+    return SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(typeof(Extended)));
+  }
+  public static IntPtr Create(uint flags) {
     IntPtr job = CreateJobObject(IntPtr.Zero, null);
     if (job == IntPtr.Zero) throw new Exception("CreateJobObject " + Marshal.GetLastWin32Error());
-    Extended info = new Extended();
-    info.Basic.LimitFlags = 0x2000;
-    if (!SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(typeof(Extended)))) throw new Exception("SetInformationJobObject " + Marshal.GetLastWin32Error());
+    if (!Limit(job, flags)) throw new Exception("SetInformationJobObject " + Marshal.GetLastWin32Error());
     return job;
   }
   public static string Assign(IntPtr job, int pid) {
@@ -441,7 +449,7 @@ public static class OkloomJob {
   }
 }
 "@
-  $job = [OkloomJob]::Create()
+  $job = [OkloomJob]::Create(0x2000)
 } catch {
   Say ("unavailable " + ($_.Exception.Message -replace '\s+', ' '))
   exit 0
@@ -460,6 +468,12 @@ while ($true) {
       Say ('list ' + (ConvertTo-Json -Compress -Depth 3 -InputObject ([pscustomobject]@{ job = $pids; all = $all })))
     } elseif ($line -eq 'kill') {
       [void][OkloomJob]::TerminateJobObject($job, 1)
+      Say 'ok'
+    } elseif ($line -like 'reset *') {
+      $next = [OkloomJob]::Create([uint32]$line.Substring(6))
+      [void][OkloomJob]::Limit($job, 0)
+      [void][OkloomJob]::CloseHandle($job)
+      $job = $next
       Say 'ok'
     } else {
       Say ('error unknown ' + $line)
@@ -481,8 +495,12 @@ export type JobKeeper = {
     rows: ProcessRow[] | null;
     error: string | null;
   }>;
-  /** 見張り役を終える（ジョブに残ったものは OS が止める） */
+  /** ジョブに残ったものをすべて止める。止める命令が通れば true。ジョブはそのまま使える */
+  kill(): Promise<boolean>;
+  /** ジョブに残ったものを止めて、見張り役を返す */
   close(): void;
+  /** ジョブに残ったものを止めずに手放して、見張り役を返す */
+  release(): void;
 };
 
 /** 見張り役の `list` の答えを読んだもの */
@@ -568,11 +586,25 @@ function lineReader(child: ChildProcess): () => Promise<string | null> {
     });
 }
 
+/** 見張り役のプロセス 1 つ。1 度に 1 つのジョブを持つ */
+type Keeper = { ask(command: string): Promise<string | null>; end(): void };
+
+/** JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE。見張り役が終われば、ジョブに残ったものを OS が止める */
+const KILL_ON_JOB_CLOSE = 0x2000;
 /**
- * Windows で、ジョブを持つ見張り役を起動する。ジョブを使えなければ理由を返す（言語制限モード・PowerShell が
- * ないなど）。Windows 以外では呼ばない
+ * JOB_OBJECT_LIMIT_BREAKAWAY_OK。自分からジョブを抜けて常駐する道具の起動を、失敗させない
+ * （https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information 、取得日 2026-12-25）
  */
-export async function startJobKeeper(): Promise<JobKeeper | { readonly unavailable: string }> {
+const BREAKAWAY_OK = 0x0800;
+
+/** 使い終わって、次を待っている見張り役。PowerShell の起動に 1〜2 秒かかるので、同じプロセスの中で使い回す */
+const idleKeepers: Keeper[] = [];
+const IDLE_KEEPERS_MAX = 4;
+/** この機械ではジョブを使えないと分かったときの理由。コマンドごとに見張り役を起動し直さない */
+let unavailableReason: string | null = null;
+
+async function spawnKeeper(): Promise<Keeper | { readonly unavailable: string }> {
+  if (unavailableReason !== null) return { unavailable: unavailableReason };
   const child = spawn(
     "powershell.exe",
     [
@@ -586,35 +618,82 @@ export async function startJobKeeper(): Promise<JobKeeper | { readonly unavailab
     { cwd: tmpdir(), stdio: ["pipe", "pipe", "ignore"], windowsHide: true },
   );
   child.stdin?.on("error", () => {});
+  // 待っている見張り役のせいで Okloom が終わらなくならないようにする。答えを待つ間は、待つ側の時計が残る
+  child.unref();
+  for (const stream of [child.stdin, child.stdout]) (stream as Partial<Socket> | null)?.unref?.();
   const next = lineReader(child);
-  const close = (): void => {
+  const end = (): void => {
     child.stdin?.end();
-  };
-  const ask = async (command: string): Promise<string | null> => {
-    if (child.stdin === null || child.stdin.destroyed || child.exitCode !== null) return null;
-    child.stdin.write(`${command}\n`);
-    return next();
   };
   const first = await next();
   if (first !== "ready") {
-    close();
+    end();
     const reason =
       first === null
         ? "PowerShell の見張り役を起動できません"
         : first.replace(/^unavailable\s*/, "");
-    return {
-      unavailable: `ジョブオブジェクトを使えないので（${reason}）、コマンドラインに worktree のパスを含むものだけを探しました`,
-    };
+    const unavailable = `ジョブオブジェクトを使えないので（${reason}）、コマンドラインに worktree のパスを含むものだけを探しました`;
+    if (first !== null) unavailableReason = unavailable;
+    return { unavailable };
   }
+  return {
+    ask: async (command) => {
+      if (child.stdin === null || child.stdin.destroyed || child.exitCode !== null) return null;
+      child.stdin.write(`${command}\n`);
+      return next();
+    },
+    end,
+  };
+}
+
+/** 新しいジョブを持つ見張り役。待っているものがあれば使う */
+async function takeKeeper(flags: number): Promise<Keeper | { readonly unavailable: string }> {
+  for (let idle = idleKeepers.pop(); idle !== undefined; idle = idleKeepers.pop()) {
+    if ((await idle.ask(`reset ${flags}`)) === "ok") return idle;
+    idle.end();
+  }
+  const keeper = await spawnKeeper();
+  if ("unavailable" in keeper || flags === KILL_ON_JOB_CLOSE) return keeper;
+  const answer = await keeper.ask(`reset ${flags}`);
+  if (answer === "ok") return keeper;
+  keeper.end();
+  return { unavailable: `ジョブを作れません（${answer ?? "見張り役が終わりました"}）` };
+}
+
+/**
+ * Windows で、ジョブを持つ見張り役を用意する。ジョブを使えなければ理由を返す（言語制限モード・PowerShell が
+ * ないなど）。Windows 以外では呼ばない。breakaway なら、自分からジョブを抜ける道具を許す
+ */
+export async function startJobKeeper(
+  options: { readonly breakaway?: boolean } = {},
+): Promise<JobKeeper | { readonly unavailable: string }> {
+  const keeper = await takeKeeper(
+    options.breakaway === true ? KILL_ON_JOB_CLOSE | BREAKAWAY_OK : KILL_ON_JOB_CLOSE,
+  );
+  if ("unavailable" in keeper) return keeper;
+  let returned = false;
+  const giveBack = async (kill: boolean): Promise<void> => {
+    if (returned) return;
+    returned = true;
+    const ready =
+      (!kill || (await keeper.ask("kill")) === "ok") &&
+      (await keeper.ask(`reset ${KILL_ON_JOB_CLOSE}`)) === "ok";
+    if (ready && idleKeepers.length < IDLE_KEEPERS_MAX) idleKeepers.push(keeper);
+    else keeper.end();
+  };
+  const close = (): void => void giveBack(true);
   const list = async (): Promise<JobList | string> => {
-    const answer = await ask("list");
+    const answer = await keeper.ask("list");
     if (answer === null) return "ジョブを読めません（見張り役が終わりました）";
     return readJobList(answer, process.pid);
   };
   return {
     async assign(pid) {
-      const answer = await ask(`assign ${pid}`);
+      const answer = await keeper.ask(`assign ${pid}`);
       return answer === "ok" ? null : (answer ?? "見張り役が終わりました");
+    },
+    async kill() {
+      return (await keeper.ask("kill")) === "ok";
     },
     async stopAll(graceMs) {
       const found = await list();
@@ -623,7 +702,7 @@ export async function startJobKeeper(): Promise<JobKeeper | { readonly unavailab
         return { processes: [], rows: null, error: found };
       }
       const mine = found.processes;
-      if (mine.length > 0) await ask("kill");
+      if (mine.length > 0) await keeper.ask("kill");
       const left = new Set(
         await waitForExit(
           mine.map((item) => item.pid),
@@ -638,5 +717,82 @@ export async function startJobKeeper(): Promise<JobKeeper | { readonly unavailab
       };
     },
     close,
+    release: () => void giveBack(false),
+  };
+}
+
+// ---- コマンド 1 つの見張り ----
+
+/** `ps` の etime（`[[日-]時:]分:秒`）を秒にする。読めなければ null */
+export function etimeSeconds(text: string): number | null {
+  const match = /^(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)$/.exec(text.trim());
+  if (match === null) return null;
+  const [, days, hours, minutes, seconds] = match.map((part) => Number(part ?? 0));
+  return ((days ?? 0) * 24 + (hours ?? 0)) * 3600 + (minutes ?? 0) * 60 + (seconds ?? 0);
+}
+
+/** pids のうち、startedAt（ミリ秒）より前から動いているものを除く（POSIX だけ） */
+function startedSince(pids: readonly number[], startedAt: number): number[] {
+  if (pids.length === 0 || process.platform === "win32") return [...pids];
+  const ps = spawnSync("ps", ["-o", "pid=", "-o", "etime=", "-p", pids.join(",")], {
+    cwd: tmpdir(),
+    encoding: "utf8",
+    timeout: PROBE_TIMEOUT_MS,
+  });
+  if (typeof ps.stdout !== "string") return [];
+  // etime は秒の単位なので、1 秒の余りを見る
+  const limit = (Date.now() - startedAt) / 1000 + 1;
+  return ps.stdout.split("\n").flatMap((line) => {
+    const [pid, etime] = line.trim().split(/\s+/);
+    const seconds = etimeSeconds(etime ?? "");
+    return seconds !== null && seconds <= limit ? [Number(pid)] : [];
+  });
+}
+
+/** コマンド 1 つを子孫ごと止めるための用意（bounded-child.ts に渡す） */
+export type CommandGuard = {
+  /** 起動した直後に、起動したプロセスの PID を渡す */
+  readonly started: (pid: number | undefined) => void;
+  readonly bounds: Pick<Bounds, "killAll" | "stopRest">;
+  /** 結果が出た後に呼ぶ。出力の口を持たずに残ったものは止めない */
+  readonly release: () => void;
+};
+
+/**
+ * プロジェクトのコマンドを子孫ごと止める用意をする。起動の前に呼ぶ（decisions.md「#441」）。
+ * - Windows：ジョブに入れる。途中の親が先に終わった子孫も止められる
+ * - どの OS でも：Okloom が作った worktree の中で動かすなら、それでも口が閉じないときに、worktree の中のものを探して止める。
+ *   利用者のチェックアウトでは、利用者のプロセスと見分けられないので探さない
+ */
+export async function guardCommand(cwd: string): Promise<CommandGuard> {
+  const root = guardedWorktreeOf(cwd)?.root ?? null;
+  const keeper = process.platform === "win32" ? await startJobKeeper({ breakaway: true }) : null;
+  const job = keeper === null || "unavailable" in keeper ? null : keeper;
+  let assigned: Promise<string | null> = Promise.resolve("起動していません");
+  const startedAt = Date.now();
+  return {
+    started: (pid) => {
+      if (job !== null && pid !== undefined) assigned = job.assign(pid);
+    },
+    bounds: {
+      ...(job === null
+        ? {}
+        : { killAll: async () => (await assigned) === null && (await job.kill()) }),
+      ...(root === null
+        ? {}
+        : {
+            stopRest: async () => {
+              const { found } = findProcessesIn(root, new Set());
+              await stopFound(
+                startedSince(
+                  found.map((item) => item.pid),
+                  startedAt,
+                ),
+                KILL_GRACE_MS,
+              );
+            },
+          }),
+    },
+    release: () => job?.release(),
   };
 }

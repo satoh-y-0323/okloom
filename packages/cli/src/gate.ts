@@ -43,7 +43,7 @@
  * 結果・コマンドの出力・証拠は、呼ぶ側が渡した出力先のディレクトリ（実行記録の置き場所）に書く。
  * 使い方の誤り（出力先が空でないなど）は例外を投げ、それ以外の失敗は例外ではなく結果で返す。
  */
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
@@ -60,7 +60,7 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import type { BaselineFormatting } from "./baseline-format.ts";
-import { killTree } from "./claude.ts";
+import { type Bounds, boundChild, boundNote } from "./bounded-child.ts";
 import { withheldTokensNote, withoutCloudCredentials } from "./cloud-env.ts";
 import { commitIdsOf, judgedNameStatus, judgedNumstat, verifyCommits } from "./commit-view.ts";
 import {
@@ -90,7 +90,7 @@ import {
   type HttpSummary,
   summarizeHar,
 } from "./http-evidence.ts";
-import { KILL_GRACE_MS, signalPids, waitForExit } from "./leftover-processes.ts";
+import { guardCommand } from "./leftover-processes.ts";
 import {
   allPlatformCommands,
   PLATFORM_LABELS,
@@ -571,39 +571,6 @@ export type CommandExit = {
   readonly outputTail: string;
 };
 
-/**
- * 子孫のプロセス ID（Windows 以外）。`ps` で親子をたどるので、別のプロセスグループやセッションに移った子孫
- * （Playwright が detached で起動する webServer など）も含む。プロセスグループに送るだけでは、それが残り、
- * 次に動かす E2E がポートを取れずに落ちる（decisions.md「M4 #149」）。ps を動かせなければ空
- */
-export function descendantPids(root: number): number[] {
-  if (process.platform === "win32") return [];
-  const ps = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid="], { encoding: "utf8" });
-  if (ps.status !== 0 || typeof ps.stdout !== "string") return [];
-  const children = new Map<number, number[]>();
-  for (const line of ps.stdout.split("\n")) {
-    const [pid, ppid] = line.trim().split(/\s+/).map(Number);
-    if (
-      pid === undefined ||
-      ppid === undefined ||
-      !Number.isInteger(pid) ||
-      !Number.isInteger(ppid)
-    )
-      continue;
-    children.set(ppid, [...(children.get(ppid) ?? []), pid]);
-  }
-  const result: number[] = [];
-  const queue = [root];
-  for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
-    for (const child of children.get(next) ?? []) {
-      if (result.includes(child) || child === root) continue;
-      result.push(child);
-      queue.push(child);
-    }
-  }
-  return result;
-}
-
 /** executeCommand の任意の指定 */
 export type ExecuteOptions = {
   /**
@@ -620,13 +587,19 @@ export type ExecuteOptions = {
   readonly baselineReport?: string;
   /** コマンドを包むサンドボックス（sandbox.ts。docs/decisions.md「#348」）。省略時は包まない */
   readonly sandbox?: CommandWrapper | null;
-  /** 起動した直後に、起動したシェルの PID を渡して呼ぶ（残ったプロセスを見つける見張り役に入れる。decisions.md「#432」） */
+  /**
+   * 起動した直後に、起動したシェルの PID を渡して呼ぶ。呼ぶ側が、残ったプロセスを自分で
+   * 見つけて止める（decisions.md「#432」）。コマンドが終わった後に出力の口を持って残ったものも、ここでは止めない
+   */
   readonly onSpawn?: (pid: number) => void;
+  /** 上限の値の差し替え（テスト用。bounded-child.ts） */
+  readonly limits?: Pick<Bounds, "maxOutputBytes" | "drainMs" | "graceMs">;
 };
 
 /**
- * コマンドを shell を通して 1 つ動かし、出力をログに書く。時間の上限を超えたら子孫ごと止め、別のプロセス
- * グループに移った子孫も終わるのを待ってから返す（同じコマンドを続けて動かしてもポートなどがぶつからないように）
+ * コマンドを shell を通して 1 つ動かし、出力をログに書く。時間か出力の量の上限を超えたら子孫ごと止め、別のプロセス
+ * グループに移った子孫も終わるのを待ってから返す（同じコマンドを続けて動かしてもポートなどがぶつからないように）。
+ * コマンドが終わった後に出力の口を持ったプロセスが残っていても、必ず返す（bounded-child.ts。decisions.md「#441」）
  */
 export async function executeCommand(
   command: string,
@@ -658,7 +631,7 @@ export async function executeCommand(
 }
 
 /** executeCommand の本体。launched はシェルで起動する 1 行（包んだもの）、command は利用者のコマンド（環境の判定に使う） */
-function spawnCommand(
+async function spawnCommand(
   launched: string,
   command: string,
   cwd: string,
@@ -668,70 +641,63 @@ function spawnCommand(
   outputEncoding: string | null,
   options: ExecuteOptions,
 ): Promise<CommandExit> {
-  return new Promise((resolvePromise) => {
-    // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）。ステージングへのデプロイの段は、封じた
-    // 環境に認証情報を足して渡す（staging.ts。decisions.md「#311」）
-    const sealed = options.sealedEnv === true ? env : withoutCloudCredentials(env);
-    // 秘密をログと出力の末尾から伏せる（#418・#440）。末尾を切り出すのは、伏せた後
-    const redact = options.redact ?? createOutputRedactor({ ...env, ...sealed });
-    const log = createWriteStream(logPath);
-    let output = "";
-    let timedOut = false;
-    let spawnError: string | null = null;
-    const child = spawn(launched, {
-      cwd,
-      // ランナーの内部の変数（hook が作業役を見分ける OKLOOM_ の変数・CLAUDE_PROJECT_DIR など）も渡さない（#337）
-      env: projectCommandEnv(sealed, command, options.baselineReport ?? null),
-      shell: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      // プロセスグループごと止めるため。Windows は taskkill /T で子孫を止める
-      detached: process.platform !== "win32",
-      windowsHide: true,
-    });
-    if (child.pid !== undefined) options.onSpawn?.(child.pid);
-    const append = (text: string): void => {
-      if (text === "") return;
-      log.write(text);
-      output = tail(output + text);
+  // クラウドの認証情報を渡さない（本番に触れる操作の守り。M7 #233）。ステージングへのデプロイの段は、封じた
+  // 環境に認証情報を足して渡す（staging.ts。decisions.md「#311」）
+  const sealed = options.sealedEnv === true ? env : withoutCloudCredentials(env);
+  // 秘密をログと出力の末尾から伏せる（#418・#440）。末尾を切り出すのは、伏せた後
+  const redact = options.redact ?? createOutputRedactor({ ...env, ...sealed });
+  const guard = options.onSpawn === undefined ? await guardCommand(cwd) : null;
+  const log = createWriteStream(logPath);
+  let output = "";
+  const append = (text: string): void => {
+    if (text === "") return;
+    log.write(text);
+    output = tail(output + text);
+  };
+  // 標準出力と標準エラーは、それぞれ別に文字列にする（文字の途中で混ざらないように）
+  const reader = () => {
+    const decoder = createOutputDecoder(outputEncoding);
+    const redactor = new StreamRedactor(redact);
+    return {
+      push: (chunk: Buffer) => append(redactor.push(decoder.write(chunk))),
+      end: () => append(redactor.push(decoder.end()) + redactor.end()),
     };
-    // 標準出力と標準エラーは、それぞれ別に文字列にする（文字の途中で混ざらないように）
-    const decoders = [child.stdout, child.stderr].map((stream) => {
-      const decoder = createOutputDecoder(outputEncoding);
-      const redactor = new StreamRedactor(redact);
-      stream.on("data", (chunk: Buffer) => append(redactor.push(decoder.write(chunk))));
-      return { end: () => redactor.push(decoder.end()) + redactor.end() };
-    });
-
-    let killTimer: NodeJS.Timeout | undefined;
-    // 時間切れのときに止めた子孫。プロセスグループの外に移ったものも、ここから直接止める
-    let descendants: number[] = [];
-    const timer = setTimeout(() => {
-      timedOut = true;
-      descendants = child.pid === undefined ? [] : descendantPids(child.pid);
-      killTree(child, "SIGTERM");
-      signalPids(descendants, "SIGTERM");
-      killTimer = setTimeout(() => {
-        killTree(child, "SIGKILL");
-        signalPids(descendants, "SIGKILL");
-      }, KILL_GRACE_MS);
-    }, timeoutMs);
-
-    child.on("error", (error) => {
-      spawnError = error.message;
-    });
-    child.on("close", async (exitCode, signal) => {
-      clearTimeout(timer);
-      if (descendants.length > 0) {
-        // シェルが終わっても、止めた子孫がまだ終わっていないことがある。終わるまで待ち、残れば SIGKILL で止める
-        const left = await waitForExit(descendants, KILL_GRACE_MS);
-        signalPids(left, "SIGKILL");
-        await waitForExit(left, KILL_GRACE_MS);
-      }
-      clearTimeout(killTimer);
-      for (const decoder of decoders) append(decoder.end());
-      log.end(() => resolvePromise({ exitCode, signal, timedOut, spawnError, outputTail: output }));
-    });
+  };
+  const stdout = reader();
+  const stderr = reader();
+  const child = spawn(launched, {
+    cwd,
+    // ランナーの内部の変数（hook が作業役を見分ける OKLOOM_ の変数・CLAUDE_PROJECT_DIR など）も渡さない（#337）
+    env: projectCommandEnv(sealed, command, options.baselineReport ?? null),
+    shell: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    // プロセスグループごと止めるため。Windows はジョブか taskkill /T で子孫を止める
+    detached: process.platform !== "win32",
+    windowsHide: true,
   });
+  guard?.started(child.pid);
+  if (child.pid !== undefined) options.onSpawn?.(child.pid);
+  const end = await boundChild(child, {
+    timeoutMs,
+    ...options.limits,
+    ...guard?.bounds,
+    leaveHolders: guard === null,
+    onStdout: stdout.push,
+    onStderr: stderr.push,
+  });
+  guard?.release();
+  stdout.end();
+  stderr.end();
+  const note = boundNote(end, options.limits);
+  if (note !== null) append(`${output === "" || output.endsWith("\n") ? "" : "\n"}(${note})\n`);
+  await new Promise<void>((done) => log.end(() => done()));
+  return {
+    exitCode: end.exitCode,
+    signal: end.signal,
+    timedOut: end.timedOut,
+    spawnError: end.spawnError,
+    outputTail: output,
+  };
 }
 
 /** 証拠の種類。HAR は中身を読み、応答の記録の形のときだけ http にする */

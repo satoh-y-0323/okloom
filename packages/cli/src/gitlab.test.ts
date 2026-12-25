@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { judgeCiExpectation } from "./ci-expectation.ts";
 import {
   GITLAB_PIPELINE,
+  GitLab,
   gitLabCiDefinitions,
   gitLabSkipCiMarker,
   isGitLabUsername,
@@ -229,4 +230,35 @@ test("GitLab CI の定義：条件がなければ push のたびに動き、rule
   const remote = gitLabCiDefinitions(() => "ci.yml@group/ci-templates");
   assert.deepEqual(remote.paths().includes("ci.yml@group/ci-templates"), false);
   assert.equal(remote.triggers([], read, "main")[0]?.pullRequest, "conditional");
+});
+
+test("開いている MR のブランチ名は、このプロジェクトから出した MR のものだけ（#441）", () => {
+  const state = join(work, "heads-state.json");
+  const mr = (iid: number, extra: Record<string, unknown> = {}) => ({
+    iid,
+    source_branch: `okloom/issue-${iid}-run`,
+    target_branch: "main",
+    title: "t",
+    description: "",
+    labels: [],
+    state: "opened",
+    web_url: `https://gitlab.example.test/group/app/-/merge_requests/${iid}`,
+    created_at: "2026-12-14T00:00:00Z",
+    ...extra,
+  });
+  writeFileSync(
+    state,
+    JSON.stringify({ issues: [], mergeRequests: [mr(1), mr(2, { source_project_id: 9 })] }),
+  );
+  const gitlab = new GitLab({
+    cwd: work,
+    host: "gitlab.example.test",
+    project: "group/app",
+    env: {
+      ...process.env,
+      OKLOOM_GLAB: join(import.meta.dirname, "testing", "fake-glab.ts"),
+      OKLOOM_FAKE_GLAB_STATE: state,
+    },
+  });
+  assert.deepEqual(gitlab.listOpenPullRequestHeads(), ["okloom/issue-1-run"]);
 });

@@ -33,8 +33,8 @@ import {
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { BASE_FAILING_OK_TAG } from "./base-check.ts";
+import { boundChild, boundNote } from "./bounded-child.ts";
 import { Budget, bashTimeoutEnv, evaluatorTimeoutMs } from "./budget.ts";
-import { killTree } from "./claude.ts";
 import type { Output } from "./cli.ts";
 import { withoutCloudCredentials } from "./cloud-env.ts";
 import {
@@ -68,6 +68,7 @@ import {
 } from "./incident.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { type IssueSections, parseIssueBody } from "./issue.ts";
+import { guardCommand } from "./leftover-processes.ts";
 import { writeProcessMark } from "./liveness.ts";
 import { type LoginRefresh, type LoginRefreshRecord, refreshLogin } from "./login-refresh.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
@@ -1161,7 +1162,7 @@ async function runCheckCommand(
 }
 
 /** runCheckCommand の本体。launched はシェルで起動する 1 行（包んだもの） */
-function spawnCheckCommand(
+async function spawnCheckCommand(
   launched: string,
   command: string,
   cwd: string,
@@ -1169,51 +1170,44 @@ function spawnCheckCommand(
   logPath: string,
   timeoutMs: number,
 ): Promise<CommandOutput> {
-  return new Promise((resolvePromise) => {
-    const log = createWriteStream(logPath);
-    log.write(`$ ${command}\n`);
-    // 検証ゲートのコマンドと同じく、クラウドと GitHub の認証情報とランナーの内部の変数を渡さない（#383）。採点は依存を
-    // 取らないので、読み取り専用のトークンも渡さない（#418）
-    const childEnv = projectCommandEnv(
-      withoutCloudCredentials(env, { readTokens: false }),
-      command,
-    );
-    let stdout = "";
-    let timedOut = false;
-    let spawnError: string | null = null;
-    const child = spawn(launched, {
-      cwd,
-      env: childEnv,
-      shell: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      detached: process.platform !== "win32",
-      windowsHide: true,
-    });
-    const fallback = systemFallbackEncoding();
-    const out = createOutputDecoder(fallback);
-    const err = createOutputDecoder(fallback);
-    child.stdout.on("data", (chunk: Buffer) => {
+  const guard = await guardCommand(cwd);
+  const log = createWriteStream(logPath);
+  log.write(`$ ${command}\n`);
+  // 検証ゲートのコマンドと同じく、クラウドと GitHub の認証情報とランナーの内部の変数を渡さない（#383）。採点は依存を
+  // 取らないので、読み取り専用のトークンも渡さない（#418）
+  const childEnv = projectCommandEnv(withoutCloudCredentials(env, { readTokens: false }), command);
+  let stdout = "";
+  const child = spawn(launched, {
+    cwd,
+    env: childEnv,
+    shell: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: process.platform !== "win32",
+    windowsHide: true,
+  });
+  guard.started(child.pid);
+  const fallback = systemFallbackEncoding();
+  const out = createOutputDecoder(fallback);
+  const err = createOutputDecoder(fallback);
+  const end = await boundChild(child, {
+    timeoutMs,
+    ...guard.bounds,
+    onStdout: (chunk) => {
       const text = out.write(chunk);
       stdout += text;
       log.write(text);
-    });
-    child.stderr.on("data", (chunk: Buffer) => log.write(err.write(chunk)));
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killTree(child, "SIGKILL");
-    }, timeoutMs);
-    child.on("error", (error) => {
-      spawnError = error.message;
-    });
-    child.on("close", (exitCode) => {
-      clearTimeout(timer);
-      const rest = out.end();
-      stdout += rest;
-      log.write(rest + err.end());
-      log.write(`\n(終了コード ${exitCode})\n`);
-      log.end(() => resolvePromise({ exitCode, stdout, timedOut, spawnError }));
-    });
+    },
+    onStderr: (chunk) => log.write(err.write(chunk)),
   });
+  guard.release();
+  const rest = out.end();
+  stdout += rest;
+  log.write(rest + err.end());
+  const note = boundNote(end);
+  if (note !== null) log.write(`\n(${note})\n`);
+  log.write(`\n(終了コード ${end.exitCode})\n`);
+  await new Promise<void>((done) => log.end(() => done()));
+  return { exitCode: end.exitCode, stdout, timedOut: end.timedOut, spawnError: end.spawnError };
 }
 
 /** 確かめ方を動かすコマンドに渡す環境変数（hook を見分ける OKLOOM_ の変数を除く） */
