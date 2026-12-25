@@ -15,7 +15,7 @@
  * `okloom baseline`（このファイルの baselineCommand）。後者をプロジェクトの check のコマンドに入れて使う。
  */
 
-import { type ChildProcess, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
