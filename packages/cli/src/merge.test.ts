@@ -332,7 +332,7 @@ test("自動マージをやめるときの PR のコメントと、マージ後�
     /`okloom:needs-review` を付けたので、Okloom はこの PR をもうマージしません/,
   );
 
-  const issue = formatBaseFailedIssue({
+  const failed = {
     runId: "r1",
     baseBranch: "main",
     commit: "e".repeat(40),
@@ -340,7 +340,8 @@ test("自動マージをやめるときの PR のコメントと、マージ後�
     pullRequest: "https://github.com/o/r/pull/9",
     issueNumber: 8,
     failure: "検証ゲートの「①型・lint・テスト」で不合格になりました（command_failed）。",
-  });
+  };
+  const issue = formatBaseFailedIssue({ ...failed, judged: true });
   assert.equal(issue.title, "main が、Okloom の自動マージの後の検証で落ちました（eeeeeee）");
   for (const heading of ["## ゴール", "## 理由", "## 完了条件", "## 参考"]) {
     assert.ok(issue.body.includes(`\n${heading}\n`) || issue.body.startsWith(heading), heading);
@@ -349,6 +350,12 @@ test("自動マージをやめるときの PR のコメントと、マージ後�
   assert.match(issue.body, /自動ではリバートしません/);
   assert.match(issue.body, /```text\n検証ゲートの「①型・lint・テスト」で不合格/);
   assert.match(issue.body, /`okloom\/runs\/r1\/`/);
+
+  // 動かせなかったときは、落ちたとは書かない（#446）
+  const unverified = formatBaseFailedIssue({ ...failed, failure: "設定が変わった", judged: false });
+  assert.match(unverified.title, /検証できませんでした（eeeeeee）/);
+  assert.match(unverified.body, /変更が検証で落ちたのではありません/);
+  assert.doesNotMatch(unverified.body, /リバート/);
 });
 
 test("コマンドの上限を延ばした分は既定の上限に足し、環境変数があればそちらを使う（#410）", () => {

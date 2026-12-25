@@ -35,6 +35,7 @@ function gate(evidenceCount = 1): GateResult {
     observed: [],
     baselineChanges: [],
     e2eTestChanges: [],
+    setupChanges: [],
     e2eRetry: null,
     reproduction: null,
     mobilePlatforms: null,

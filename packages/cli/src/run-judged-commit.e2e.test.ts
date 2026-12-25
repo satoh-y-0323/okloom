@@ -1,17 +1,20 @@
 /**
  * 検証から push までが、作業役の後に決めた 1 つのコミットだけを扱うことの E2E（docs/decisions.md「#446」）。`okloom run`・
  * お試しモード・PoC で、検証の間に HEAD が動けば人に回し、管理しているファイルの書き換えだけなら判定するコミットの中身に
- * 戻して進む。骨組みと最初の E2E は init-judged-commit.e2e.test.ts。共通の準備は testing/merge-e2e-fixture.ts
+ * 戻して進む。setup の書き換えは、後の段のために残す。骨組みと最初の E2E は init-judged-commit.e2e.test.ts。共通の準備は testing/merge-e2e-fixture.ts
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { LABEL_NEEDS_HUMAN, LABEL_POC } from "./forge.ts";
+import { runsDirOf } from "./records.ts";
 import { runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 import {
   CHECK,
+  configOf,
+  E2E,
   evaluator,
   fixture,
   git,
@@ -25,7 +28,8 @@ import {
 } from "./testing/merge-e2e-fixture.ts";
 import { MOVE_HEAD } from "./testing/move-head.ts";
 
-const MOVED = /検証の間に、worktree の HEAD が判定するコミット（[0-9a-f]{12}）から別のコミット/;
+const MOVED =
+  /コマンドの後に、worktree の HEAD が、Okloom の決めたコミット（[0-9a-f]{12}）から別のコミット/;
 
 /** check の中で HEAD を動かすテストを足す作業役 */
 const mover = (): FakeRun => {
@@ -130,4 +134,83 @@ if (!fs.existsSync("evidence.log")) throw new Error("管理外の出力がない
   const branch = `refs/heads/${record.branch}`;
   assert.equal(git(["rev-parse", branch], f.remote), record.attempts[0]?.headCommit);
   assert.equal(git(["cat-file", "-s", `${branch}:app/src/value.txt`], f.remote), "2");
+});
+
+/** 管理しているファイルを書き換える setup。move.cjs があれば動かす */
+const REWRITES = `import { execFileSync } from "node:child_process";
+import { existsSync, writeFileSync } from "node:fs";
+writeFileSync("gen.txt", "setup\\n");
+if (existsSync("move.cjs")) execFileSync(process.execPath, ["move.cjs"]);
+`;
+const withSetup = {
+  "app/.okloom/config.json": JSON.stringify({
+    ...configOf("example:app"),
+    setup: ["node setup.mjs"],
+  }),
+  "app/setup.mjs": REWRITES,
+  "app/gen.txt": "コミット\n",
+};
+/** gen.txt をコミットの中身に戻してからコミットする作業役 */
+const tidyWorker = (files: Record<string, string> = {}, extra: string[][] = []): FakeRun => {
+  const ok = worker("ok", extra);
+  return { ...ok, writeFiles: { ...ok.writeFiles, "gen.txt": "コミット\n", ...files } };
+};
+
+test("setup が管理しているファイルを書き換えるプロジェクトも、マージまで進む。check と E2E は書き換えのある状態で動かし、評価役と push はコミットの中身を見る", () => {
+  const needsSetup = `
+if (readFileSync("gen.txt", "utf8") !== "setup\\n") {
+  console.error("setup の書き換えがない");
+  process.exit(1);
+}
+`;
+  const f = fixture("setup-rewrites", {
+    ...withSetup,
+    // 後の段の書き換えは戻る
+    "app/check.mjs": `import { writeFileSync } from "node:fs";\n${CHECK}${needsSetup}writeFileSync("gen.txt", "check\\n");\n`,
+    "app/e2e.mjs": `${E2E}${needsSetup}`,
+  });
+  f.sideCommit({ "app/src/other.txt": "other\n" });
+  f.gh([issueOf(1)]);
+  const seen = `const text = require("node:fs").readFileSync("gen.txt", "utf8").trim();
+if (text !== "コミット") throw new Error("コミットの中身ではない: " + text);`;
+  const result = runSync(f, "app", [
+    tidyWorker({}, [f.pushSide()]),
+    { ...evaluator, commands: [[process.execPath, "-e", seen]] },
+  ]);
+  assert.equal(result.status, 0, result.detail);
+  const record = runOf(f, 1);
+  assert.equal(record.merge?.status, "merged", result.detail);
+  assert.deepEqual(record.attempts[0]?.gate?.setupChanges, ["app/gen.txt"], result.detail);
+  assert.equal(git(["show", "main:app/gen.txt"], f.remote), "コミット", result.detail);
+  const calls = readFileSync(join(f.dir, "claude-script.json.calls.jsonl"), "utf8");
+  assert.match(calls, /設定の setup は、管理しているファイルを書き換えます/, result.detail);
+  // clone の設定を書かない setup は、ベースのコミットだけの worktree では動かさない
+  const logs = join(runsDirOf(f.user), record.runId, "merge-1", "logs");
+  assert.ok(existsSync(join(logs, "setup-1.log")), result.detail);
+  assert.ok(!existsSync(join(logs, "base-setup-1.log")), result.detail);
+});
+
+test("setup の間に HEAD が動いても、人に回す。作業役の前の setup なら、作業役を起動しない", () => {
+  const f = fixture("setup-moves", withSetup);
+  f.gh([issueOf(1)]);
+  const result = runSync(
+    f,
+    "app",
+    [tidyWorker({ "move.cjs": MOVE_HEAD }), evaluator],
+    ["--no-merge"],
+  );
+  assert.equal(result.status, 1, result.detail);
+  const record = runOf(f, 1);
+  assert.equal(record.status, "needs_human", result.detail);
+  assert.match(record.reason ?? "", MOVED, result.detail);
+  assert.equal(record.attempts.length, 1, result.detail);
+
+  const base = fixture("base-setup-moves", { ...withSetup, "app/move.cjs": MOVE_HEAD });
+  base.gh([issueOf(1)]);
+  const early = runSync(base, "app", [tidyWorker(), evaluator], ["--no-merge"]);
+  assert.equal(early.status, 1, early.detail);
+  const stopped = runOf(base, 1);
+  assert.equal(stopped.status, "needs_human", early.detail);
+  assert.match(stopped.reason ?? "", MOVED, early.detail);
+  assert.equal(stopped.attempts.length, 0, early.detail);
 });

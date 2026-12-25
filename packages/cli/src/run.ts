@@ -61,7 +61,17 @@ import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
 import { readTokensNotice, readTokensOf, withheldTokensNote } from "./cloud-env.ts";
 import { CommitFilesError, commitFilesOn } from "./commit-files.ts";
-import { assertReadyToPush, commitMessages, judgedNumstat, returnToJudged } from "./commit-view.ts";
+import {
+  assertHeadAt,
+  assertReadyToPush,
+  cleanState,
+  commitMessages,
+  judgedNumstat,
+  returnToJudged,
+  returnToSetup,
+  type SetupState,
+  setupChangesOf,
+} from "./commit-view.ts";
 import {
   type BaselineChange,
   CONFIG_FILE,
@@ -363,6 +373,7 @@ const GATE_UNFIXABLE: ReadonlySet<GateFailureKind> = new Set([
   "config_invalid",
   "production_command",
   "git_error",
+  "base_setup_failed",
   "reproduction_setup_failed",
   "reproduction_unverified",
   "sandbox_unsupported",
@@ -1400,7 +1411,10 @@ export function formatIssueOutcome(
           : merge.status === "merged"
             ? "PR をマージしました"
             : merge.status === "base_failed"
-              ? "PR をマージしましたが、マージ後のベースブランチの検証で落ちました"
+              ? merge.afterMerge?.gate === null ||
+                merge.afterMerge?.gate?.kind === "base_setup_failed"
+                ? "PR をマージしましたが、マージ後のベースブランチを検証できませんでした"
+                : "PR をマージしましたが、マージ後のベースブランチの検証で落ちました"
               : merge.status === "needs_review"
                 ? "PR を作り、自動マージせずに人に回しました"
                 : record.stop !== null
@@ -1815,8 +1829,10 @@ async function runSetupCommands(
 
 /** 検証に合格したときに、出口に渡すもの */
 export type PassedResult = {
-  /** 判定したコミット（記録し直したなら、そのコミット） */
+  /** 判定したコミット（記録し直したなら、そのコミット）。worktree はこのコミットの中身に戻してある */
   readonly headCommit: string;
+  /** setup の後の状態。この後にプロジェクトのコマンドを動かすなら、writeSetupState で書き直す（#446） */
+  readonly setupState: SetupState;
   readonly gate: GateResult;
   /** Okloom が記録し直した現在の動作の記録。記録し直していなければ null */
   readonly baselineUpdate: BaselineUpdate | null;
@@ -2338,9 +2354,18 @@ async function runAttempts(
   if (baseCheck.record.status === "failed") {
     output.stdout("modes.check が observe なので、ベースで check が落ちても作業役を起動します\n");
   }
+  // setup か check がコミットを作っていれば、作業役の変更と見分けられない（#446）
+  assertHeadAt(worktree, baseCommit);
   // ここまでに動いたのはベースのコードだけ。setup が変えた設定も含めて控え、この後の違いを認めない
   watchWorker(worktree, baseCommit);
+  /** 前の回の検証のコマンドを動かした worktree の状態。動かしていなければ null */
+  let judgedBefore: SetupState | null = null;
   for (let attempt = 1; ; attempt++) {
+    if (judgedBefore !== null) {
+      // 検証のコマンドと setup の書き換えを、作業役の変更に混ぜない（#446）
+      returnToJudged(worktree, judgedBefore.commit, setupChangesOf(judgedBefore));
+      judgedBefore = null;
+    }
     const stopBeforeWorker = stopIfSignaled("worker");
     if (stopBeforeWorker !== undefined) return stopBeforeWorker;
     const beforeWorker = stopIfExceeded();
@@ -2438,12 +2463,14 @@ async function runAttempts(
     // この回に判定するコミット。ここで 1 回だけ決め、検証ゲート・評価役・push まで同じ ID を使う（decisions.md「#446」）
     const headCommit = git(["rev-parse", "HEAD"], worktree);
     log.update({ commits: commitsBetween(worktree, baseCommit, headCommit) });
-    /** 検証のコマンドを動かした後に、worktree を判定するコミットの中身に戻す */
-    const settle = (): void => {
-      const restored = returnToJudged(worktree, headCommit);
-      if (restored.length > 0) {
+    /** 検証ゲートの setup が終わった時点の worktree の状態。評価役を除く段のコマンドは、この状態で動かす（#446） */
+    let setupState = cleanState(headCommit);
+    /** 検証のコマンドを動かした後に、worktree を setup の後の状態に戻す */
+    const settle = (announce: boolean): void => {
+      const restored = returnToSetup(worktree, setupState);
+      if (announce && restored.length > 0) {
         output.stdout(
-          `${attempt} 回目：検証のコマンドが書き換えたファイルを、判定するコミットの中身に戻しました（${restored.slice(0, 5).join("、")}${restored.length > 5 ? ` ほか ${restored.length - 5} 件` : ""}）\n`,
+          `${attempt} 回目：検証のコマンドが書き換えたファイルを、元の中身に戻しました（${restored.slice(0, 5).join("、")}${restored.length > 5 ? ` ほか ${restored.length - 5} 件` : ""}）\n`,
         );
       }
     };
@@ -2612,9 +2639,10 @@ async function runAttempts(
     const settleAfter = (
       gate: AttemptRecord["gate"],
       evaluator: AttemptRecord["evaluator"] = null,
+      announce = true,
     ): void => {
       try {
-        settle();
+        settle(announce);
       } catch (error) {
         notFinished(gate, evaluator)(error);
       }
@@ -2671,6 +2699,9 @@ async function runAttempts(
       worktreeDir: worktree,
       baseRef: baseCommit,
       headCommit,
+      onSetupState: (state) => {
+        setupState = state;
+      },
       projectDir,
       outDir: join(runDir, gateDir),
       env,
@@ -2684,6 +2715,8 @@ async function runAttempts(
       ...(poc === null && scaffold === null && firstE2e === null ? {} : { config }),
     }).catch(notFinished(null));
     const gateSummary = summarizeGate(gateDir, gate);
+    // ゲートが未コミットの変更で止めたときは、作業役の書きかけを消さない
+    if (gate.ok || gate.commands.length > 0) judgedBefore = setupState;
     if (sandboxProbe.record !== null && log.record.sandboxProbe === undefined) {
       log.update({ sandboxProbe: sandboxProbe.record });
     }
@@ -2729,6 +2762,7 @@ async function runAttempts(
           worktreeDir: worktree,
           baseRef: baseCommit,
           headCommit,
+          setupState,
           projectDir,
           config:
             remaining >= config.testQuality.timeoutMs
@@ -2974,7 +3008,10 @@ async function runAttempts(
       }
       const observed = [...observationsOf(gate, evaluation, evaluatorMode), ...qualityObserved];
       if (evaluation === null || evaluation.passed || evaluatorMode === "observe") {
-        settleAfter(gateSummary, evaluatorSummary);
+        // 評価役が見たのはコミットの中身。この後にコマンドを動かすなら、setup の後の状態に戻す
+        if (perfSettings !== null || context.staging != null || gate.baselineChanges.length > 0) {
+          settleAfter(gateSummary, evaluatorSummary, false);
+        }
         // ④ 性能の改善の Issue なら、新旧の性能を比べる（decisions.md「#306」）
         let perfSummary: PerfAttemptSummary | null = null;
         if (perfSettings !== null) {
@@ -3242,6 +3279,7 @@ async function runAttempts(
             baseCommit,
             headCommit,
             changes: gate.baselineChanges,
+            setupChanges: gate.setupChanges,
             judgedE2eTests,
             issueNumber: issue.number,
             outDir: join(runDir, `${gateDir}-baseline`),
@@ -3258,8 +3296,11 @@ async function runAttempts(
         // PR の本文に載せる前に、遅れて届く記録を待つ
         await sandbox.settle();
         saveSandbox();
+        const passedCommit = baselineUpdate?.commit ?? headCommit;
+        returnToJudged(worktree, passedCommit, setupChangesOf(setupState));
         return await context.outlet.passed({
-          headCommit: baselineUpdate?.commit ?? headCommit,
+          headCommit: passedCommit,
+          setupState: { ...setupState, commit: passedCommit },
           gate: finalGate,
           baselineUpdate,
           judgedE2eTests,
@@ -3445,6 +3486,8 @@ type RecordIntendedOptions = {
   /** 評価役が判定したコミット */
   readonly headCommit: string;
   readonly changes: readonly BaselineChange[];
+  /** setup が書き換えたファイル（gate.ts の setupChanges） */
+  readonly setupChanges: readonly string[];
   /** 評価役が判定した E2E のテストの変更。回し直す ①② に渡す */
   readonly judgedE2eTests: readonly JudgedE2eTest[];
   readonly issueNumber: number;
@@ -3537,6 +3580,7 @@ async function recordIntendedChanges(
     blob: git(["rev-parse", `${commit}:${path}`], worktree),
   };
   output.stdout("記録し直したコミットで、検証ゲートをもう一度回します\n");
+  returnToJudged(worktree, commit, options.setupChanges);
   const gate = await runGate({
     worktreeDir: worktree,
     baseRef: options.baseCommit,

@@ -34,7 +34,7 @@ import {
 } from "./ci-expectation.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
-import { assertReadyToPush, judgedNumstat, verifyCommits } from "./commit-view.ts";
+import { assertReadyToPush, judgedNumstat, returnToJudged, verifyCommits } from "./commit-view.ts";
 import { ConfigError, type Mode, readConfigAtRef, type SandboxSettings } from "./config.ts";
 import {
   type Forge,
@@ -426,6 +426,7 @@ export function summarizeGate(dir: string, gate: GateResult): GateSummary {
     kind: gate.failure?.kind ?? null,
     reason: gate.failure?.reason ?? null,
     durationMs: gate.durationMs,
+    ...(gate.setupChanges.length === 0 ? {} : { setupChanges: gate.setupChanges }),
     e2eRetry:
       gate.e2eRetry === null
         ? null
@@ -782,11 +783,15 @@ async function mergeRounds(
         if (!gate.ok) {
           record({ base, commit, gate: gateSummary, approval: null, outcome: "gate_failed" });
           return handOff(
-            "最新のベースブランチを取り込んだ後の検証ゲートで落ちました",
+            gate.failure.kind === "base_setup_failed"
+              ? "最新のベースブランチの setup が通らないので、取り込んだ後の検証ゲートを動かせませんでした（環境かベースブランチの失敗）"
+              : "最新のベースブランチを取り込んだ後の検証ゲートで落ちました",
             formatGateFeedback(gate),
             lockWaitMs,
           );
         }
+        // この後の判定・push・次の取り込みは、setup の書き換えのないコミットの中身で進める
+        returnToJudged(worktree, commit, gate.setupChanges);
         e2e = {
           passedCommands: gate.commands.filter((run) => run.stage === "e2e" && run.exitCode === 0)
             .length,
@@ -970,7 +975,7 @@ async function mergeRounds(
   );
 }
 
-/** 6. マージの後、ベースブランチの先端でもう一度 ①② を回す。落ちたら Issue を作る */
+/** 6. マージの後、ベースブランチの先端でもう一度 ①② を回す。落ちたか、確かめられなければ Issue を作る */
 async function checkAfterMerge(
   options: AutoMergeOptions,
   mergedAs: string | null,
@@ -983,6 +988,8 @@ async function checkAfterMerge(
   let commit = mergeCommit;
   let gate: GateResult | null = null;
   let failure: string;
+  /** 検証ゲートの判定が出たか。環境の失敗や git の設定の変化で動かせなかったものを、「落ちた」と書かないため（#446） */
+  let judged = false;
   try {
     commit = fetchBranch(git, options.baseBranch, options.repoRoot);
     if (mergeCommit === "") mergeCommit = commit;
@@ -1003,6 +1010,7 @@ async function checkAfterMerge(
       sandbox: options.sandbox?.session ?? null,
     });
     if (gate.ok) {
+      returnToJudged(worktree, commit, gate.setupChanges);
       output.stdout("マージ後のベースブランチは検証ゲートに合格しました\n");
       return done("merged", null, {
         lockWaitMs,
@@ -1010,6 +1018,7 @@ async function checkAfterMerge(
         afterMerge: { commit, gate: summarizeGate(AFTER_MERGE_GATE_DIR, gate), issue: null },
       });
     }
+    judged = gate.failure.kind !== "base_setup_failed";
     failure = formatGateFeedback(gate);
   } catch (error) {
     if (
@@ -1025,7 +1034,10 @@ async function checkAfterMerge(
     }
     failure = `検証ゲートを動かせませんでした: ${error.message}`;
   }
-  const reason = `マージ後のベースブランチ（${options.baseBranch}、${commit.slice(0, 7)}）の検証ゲートで落ちました`;
+  const place = `マージ後のベースブランチ（${options.baseBranch}、${commit.slice(0, 7)}）`;
+  const reason = judged
+    ? `${place}の検証ゲートで落ちました`
+    : `${place}の検証ゲートを動かせず、確かめられませんでした`;
   let issue: string | null = null;
   try {
     issue = forge.createIssue({
@@ -1037,6 +1049,7 @@ async function checkAfterMerge(
         pullRequest: options.pullRequest,
         issueNumber: options.issueNumber,
         failure,
+        judged,
       }),
       labels: [LABEL_NEEDS_HUMAN],
     });

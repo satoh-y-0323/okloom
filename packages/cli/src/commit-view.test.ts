@@ -1,11 +1,24 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { deflateSync } from "node:zlib";
 import {
+  captureSetupState,
+  cleanState,
   commitIdOf,
   commitMessages,
   judgedNameStatus,
@@ -15,10 +28,12 @@ import {
   openJudgedRepo,
   ownCommit,
   returnToJudged,
+  returnToSetup,
+  setupChangesOf,
   verifyCommits,
 } from "./commit-view.ts";
 import { GitObjectError } from "./git.ts";
-import { WorktreeChangedError } from "./worktree-guard.ts";
+import { guardWorktree, WorktreeChangedError } from "./worktree-guard.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "okloom-view-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -195,6 +210,109 @@ test("判定するコミットの中身に戻す：管理しているファイ�
   assert.equal(readFileSync(join(repo, "out.log"), "utf8"), "log\n");
   git(repo, "commit", "--quiet", "--allow-empty", "-m", "y");
   assert.throws(() => returnToJudged(repo, head), WorktreeChangedError);
+});
+
+test("setup が変えた分は段の間で残し、後の段の書き換えだけを戻す。評価役の前はコミットの中身に戻す（#446）", () => {
+  const files = { "a.txt": "a\n", "b.txt": "b\n", "gone.txt": "x\n", "sub/tool.sh": "#!/bin/sh\n" };
+  const { repo, head } = setup({ "z.txt": "1\n" }, files);
+  const at = (path: string) => join(repo, path);
+  const read = (path: string) => readFileSync(at(path), "utf8");
+  // setup：書き換え・削除・実行できる印・管理外の出力
+  writeFileSync(at("a.txt"), "setup\r\n");
+  rmSync(at("gone.txt"));
+  chmodSync(at("sub/tool.sh"), 0o755);
+  writeFileSync(at("made.txt"), "管理外\n");
+  const state = captureSetupState(repo, head);
+  const modes = process.platform === "win32" ? [] : ["sub/tool.sh"];
+  assert.deepEqual(setupChangesOf(state), ["a.txt", "gone.txt", ...modes]);
+  // 変わっていなければ、何も書かない
+  const { mtimeNs } = statSync(at("a.txt"), { bigint: true });
+  assert.deepEqual(returnToSetup(repo, state), []);
+  assert.equal(statSync(at("a.txt"), { bigint: true }).mtimeNs, mtimeNs);
+  // 後の段：setup の書き換えの上書きと、別のファイルの書き換え
+  writeFileSync(at("a.txt"), "check\n");
+  writeFileSync(at("b.txt"), "check\n");
+  writeFileSync(at("gone.txt"), "check\n");
+  assert.deepEqual(returnToSetup(repo, state), ["a.txt", "b.txt", "gone.txt"]);
+  assert.deepEqual(
+    [read("a.txt"), read("b.txt"), read("made.txt")],
+    ["setup\r\n", "b\n", "管理外\n"],
+  );
+  assert.equal(existsSync(at("gone.txt")), false);
+  if (process.platform !== "win32") assert.equal(statSync(at("sub/tool.sh")).mode & 0o100, 0o100);
+  assert.deepEqual(returnToJudged(repo, head).sort(), setupChangesOf(state));
+  assert.deepEqual([read("a.txt"), read("gone.txt"), read("made.txt")], ["a\n", "x\n", "管理外\n"]);
+  // HEAD が動いていれば、setup の後でも、ほかの段の後でも止まる
+  git(repo, "commit", "--quiet", "--allow-empty", "-m", "動かした");
+  assert.throws(() => captureSetupState(repo, head), WorktreeChangedError);
+  assert.throws(() => returnToSetup(repo, state), WorktreeChangedError);
+});
+
+test("改行・変換の道具（LFS など）・サブモジュールの中の出力では、変わったとは見なさない（#446）", () => {
+  const { repo } = setup({ "z.txt": "1\n" }, { "crlf.txt": "1\n2\n" });
+  const lib = setup({ "l.txt": "1\n" }, { "l.txt": "2\n" });
+  git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet", lib.repo, "lib");
+  // 本体の代わりに短い文をコミットに置く道具
+  const tool = join(dir, "filter.cjs");
+  writeFileSync(
+    tool,
+    `let text = "";
+process.stdin.on("data", (chunk) => (text += chunk)).on("end", () =>
+  process.stdout.write(process.argv[2] === "clean" ? text.replace(/^body:/, "pointer:") : text.replace(/^pointer:/, "body:")));`,
+  );
+  const node = process.execPath.replaceAll("\\", "/");
+  for (const name of ["clean", "smudge"]) {
+    git(repo, "config", `filter.fake.${name}`, `"${node}" "${tool.replaceAll("\\", "/")}" ${name}`);
+  }
+  writeFileSync(join(repo, ".gitattributes"), "*.bin filter=fake\n");
+  writeFileSync(join(repo, "big.bin"), "body:1\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "--quiet", "-m", "y");
+  const head = git(repo, "rev-parse", "HEAD");
+  assert.equal(git(repo, "show", `${head}:big.bin`), "pointer:1");
+  git(repo, "config", "core.autocrlf", "true");
+  const worktree = join(repo, "..", "same");
+  git(repo, "worktree", "add", "--quiet", "--detach", worktree, head);
+  guardWorktree(worktree);
+  git(worktree, "-c", "protocol.file.allow=always", "submodule", "update", "--quiet", "--init");
+  // 同じ中身の書き直し・もう一方の改行・サブモジュールの中のビルド
+  writeFileSync(join(worktree, "big.bin"), "body:1\n");
+  writeFileSync(join(worktree, "crlf.txt"), "1\n2\n");
+  writeFileSync(join(worktree, "lib", "build.txt"), "x\n");
+  writeFileSync(join(worktree, "lib", "l.txt"), "書き換え\n");
+  const state = captureSetupState(worktree, head);
+  assert.deepEqual(setupChangesOf(state), []);
+  assert.deepEqual(returnToSetup(worktree, state), []);
+  // 中身が変われば、道具を通して戻す
+  writeFileSync(join(worktree, "big.bin"), "body:2\n");
+  assert.deepEqual(returnToSetup(worktree, state), ["big.bin"]);
+  assert.equal(readFileSync(join(worktree, "big.bin"), "utf8").trim(), "body:1");
+  // サブモジュールのコミットは git では戻らない。setup が変えたと分かっているときだけ、残して進む
+  git(join(worktree, "lib"), "checkout", "--quiet", "--force", "HEAD~1");
+  assert.throws(() => returnToSetup(worktree, state), WorktreeChangedError);
+  assert.throws(() => returnToJudged(worktree, head), WorktreeChangedError);
+  const moved = captureSetupState(worktree, head);
+  assert.deepEqual(setupChangesOf(moved), ["lib"]);
+  assert.deepEqual(returnToSetup(worktree, moved), []);
+  returnToJudged(worktree, head, setupChangesOf(moved));
+});
+
+test("setup が管理しているディレクトリをリンクに替えていれば、先のものを読まず、書き換えず、戻せないときは止まる（#446）", () => {
+  const { repo, head } = setup({ "z.txt": "1\n" }, { "gen/a.txt": "a\n", "b.txt": "b\n" });
+  const outside = join(dir, "outside-setup");
+  mkdirSync(outside);
+  writeFileSync(join(outside, "a.txt"), "外\n");
+  rmSync(join(repo, "gen"), { recursive: true });
+  symlinkSync(outside, join(repo, "gen"), "junction");
+  const state = captureSetupState(repo, head);
+  assert.deepEqual(setupChangesOf(state), ["gen/a.txt"]);
+  assert.equal(state.files.get("gen/a.txt")?.kind, "other");
+  assert.deepEqual(returnToSetup(repo, state), []);
+  writeFileSync(join(repo, "b.txt"), "check\n");
+  assert.throws(() => returnToSetup(repo, state), WorktreeChangedError);
+  returnToJudged(repo, head);
+  assert.deepEqual(returnToSetup(repo, cleanState(head)), []);
+  assert.equal(readFileSync(join(outside, "a.txt"), "utf8"), "外\n");
 });
 
 test("Okloom のコミットは、判定したコミットの上に決めたファイルだけを変えたものだけを認める", () => {

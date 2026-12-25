@@ -4,9 +4,19 @@
  * - verifyCommits：ベースと判定するコミットの、ディレクトリと変わったファイルの中身を、ハッシュを ID と照らして確かめる
  * - judgedNumstat・judgedPatch：差分を、ベースのコミットの .gitattributes で出す。属性の指定がないのに git がバイナリと
  *   見た変更でも、中身のほとんどが文字なら、文字の差分として扱う
- * - returnToJudged：コマンドを動かした後の worktree を、判定するコミットの中身に戻す（docs/decisions.md「#446」）
+ * - captureSetupState・returnToSetup：setup が管理しているファイルを書き換えるプロジェクトのため、setup の後の状態を控え、
+ *   check・E2E などの後にそこへ戻す（docs/decisions.md「#446」）
+ * - returnToJudged：評価役の前などに、worktree を判定するコミットの中身に戻す（同）
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { withoutCloudCredentials } from "./cloud-env.ts";
@@ -21,6 +31,8 @@ import {
   type TreeEntry,
   treeOfCommit,
 } from "./git.ts";
+import { isLink, isPlainFileInside } from "./real-path.ts";
+import { removeInside, writeInside } from "./safe-write.ts";
 import {
   assertRefsExpected,
   assertWorktreeUnchanged,
@@ -245,32 +257,136 @@ export function assertHeadAt(worktree: string, commit: string): void {
   const head = commitIdOf(worktree, "HEAD");
   if (head !== commit) {
     throw new WorktreeChangedError(
-      `検証の間に、worktree の HEAD が判定するコミット（${commit.slice(0, 12)}）から別のコミット（${head.slice(0, 12)}）に動いていました。検証のコマンドとテストの中で、コミットやブランチの切り替えをしていないかを確かめてください`,
+      `プロジェクトのコマンドの後に、worktree の HEAD が、Okloom の決めたコミット（${commit.slice(0, 12)}）から別のコミット（${head.slice(0, 12)}）に動いていました。setup・check・E2E などのコマンドとテストの中で、コミットやブランチの切り替えをしていないかを確かめてください`,
     );
   }
 }
 
+/** 管理しているファイル 1 つの、控えた状態 */
+type SavedFile =
+  | { readonly kind: "file"; readonly data: Buffer; readonly executable: boolean }
+  | { readonly kind: "missing" }
+  /** 中身を控えないもの（リンク・サブモジュールなど）。what は、変わったかを比べるための印 */
+  | { readonly kind: "other"; readonly what: string };
+
 /**
- * 検証のコマンドを動かした後に呼ぶ。次の段も評価役も push も同じ中身を見るよう、管理しているファイルが書き換わっていれば
- * （整形するコマンドなど）判定するコミットの中身に戻し、戻したパスを返す。管理外のファイルは残す。HEAD がほかのコミットに
- * 動いているか、戻せなければ WorktreeChangedError（呼ぶ側は人に回す）
+ * 設定の setup が終わった時点の、worktree の管理しているファイルの状態（docs/decisions.md「#446」）。中身はメモリーだけに持ち、
+ * 記録にはパスだけを残す
  */
-export function returnToJudged(worktree: string, commit: string): string[] {
+export type SetupState = {
+  /** 判定するコミットの ID */
+  readonly commit: string;
+  /** コミットと中身の違うファイル。リポジトリのルートからのパスから */
+  readonly files: ReadonlyMap<string, SavedFile>;
+};
+
+/** setup が何も変えていない状態（コミットの中身そのもの） */
+export const cleanState = (commit: string): SetupState => ({ commit, files: new Map() });
+
+/** setup が変えたファイルのパス */
+export const setupChangesOf = (state: SetupState): string[] => [...state.files.keys()].sort();
+
+function saveFile(worktree: string, line: string): SavedFile {
+  const path = join(worktree, line.slice(3));
+  if (isPlainFileInside(worktree, path)) {
+    const executable = (statSync(path).mode & 0o111) !== 0;
+    return { kind: "file", data: readFileSync(path), executable };
+  }
+  // 途中のディレクトリがリンクに替わっていれば、先のものを読まない
+  for (let dir = dirname(path); dir.length > worktree.length; dir = dirname(dir)) {
+    if (isLink(dir)) return { kind: "other", what: `link ${readlinkSync(dir)}` };
+  }
+  if (lstatSync(path, { throwIfNoEntry: false }) === undefined) return { kind: "missing" };
+  return { kind: "other", what: isLink(path) ? `link ${readlinkSync(path)}` : line.slice(0, 2) };
+}
+
+const sameFile = (a: SavedFile, b: SavedFile): boolean =>
+  a.kind === "file" && b.kind === "file"
+    ? a.executable === b.executable && a.data.equals(b.data)
+    : a.kind === "other" && b.kind === "other"
+      ? a.what === b.what
+      : a.kind === b.kind;
+
+/** setup が終わった直後に呼び、管理しているファイルの違いを控える。HEAD が動いていれば WorktreeChangedError */
+export function captureSetupState(worktree: string, commit: string): SetupState {
   assertHeadAt(worktree, commit);
-  const changed = trackedChanges(worktree, commit);
-  if (changed.length === 0) return [];
+  return {
+    commit,
+    files: new Map(
+      trackedChanges(worktree, commit).map((line) => [line.slice(3), saveFile(worktree, line)]),
+    ),
+  };
+}
+
+/** 控えた状態と違うパス */
+function differencesFrom(worktree: string, state: SetupState): string[] {
+  const now = captureSetupState(worktree, state.commit).files;
+  return [...new Set([...state.files.keys(), ...now.keys()])]
+    .filter((path) => {
+      const [was, is] = [state.files.get(path), now.get(path)];
+      return was === undefined || is === undefined || !sameFile(was, is);
+    })
+    .sort();
+}
+
+/**
+ * worktree の管理しているファイルを、控えた状態にする。違いを確かめずに、コミットの中身に戻してから setup の書き換えを書き直す。
+ * リンクとサブモジュールは書き直さない
+ */
+export function writeSetupState(worktree: string, state: SetupState): void {
   dropLinks(worktree);
-  mustRunGit(["reset", "--quiet", "--hard", commit], { cwd: worktree });
-  const left = trackedChanges(worktree, commit);
+  mustRunGit(["reset", "--quiet", "--hard", state.commit], { cwd: worktree });
+  for (const [path, saved] of state.files) {
+    if (saved.kind === "missing") removeInside(worktree, path);
+    if (saved.kind !== "file") continue;
+    const file = writeInside(worktree, path, saved.data);
+    if (process.platform === "win32") continue;
+    const mode = statSync(file).mode & 0o777;
+    // 実行できる印は、読める人に付ける
+    chmodSync(file, saved.executable ? mode | ((mode & 0o444) >> 2) : mode & ~0o111);
+  }
+}
+
+/**
+ * 検証のコマンドを動かした後に呼ぶ。次の段も同じ中身で動くよう、管理しているファイルが書き換わっていれば（整形するコマンドなど）
+ * 控えた状態に戻し、戻したパスを返す。管理外のファイルは残す。HEAD がほかのコミットに動いているか、戻せなければ
+ * WorktreeChangedError（呼ぶ側は人に回す）
+ */
+export function returnToSetup(worktree: string, state: SetupState): string[] {
+  assertHeadAt(worktree, state.commit);
+  const changed = differencesFrom(worktree, state);
+  if (changed.length === 0) return [];
+  writeSetupState(worktree, state);
+  const left = differencesFrom(worktree, state);
   if (left.length > 0) {
     throw new WorktreeChangedError(
-      `検証のコマンドが書き換えたファイルを、判定するコミットの中身に戻せませんでした（${left
-        .slice(0, 5)
-        .map((line) => line.slice(3))
-        .join("、")}）`,
+      `検証のコマンドが書き換えたファイルを、元の中身に戻せませんでした（${left.slice(0, 5).join("、")}）`,
     );
   }
-  return changed.map((line) => line.slice(3));
+  return changed;
+}
+
+/**
+ * 評価役の前と push の前に呼ぶ。setup の書き換えも含めて、判定するコミットの中身に戻し、戻したパスを返す。setup が変えた
+ * サブモジュールは git では戻らないので、そのまま残す（setupChanges は、setup が変えたと分かっているパス）
+ */
+export function returnToJudged(
+  worktree: string,
+  commit: string,
+  setupChanges: readonly string[] = [],
+): string[] {
+  const { files } = captureSetupState(worktree, commit);
+  if (files.size === 0) return [];
+  writeSetupState(worktree, cleanState(commit));
+  const left = [...captureSetupState(worktree, commit).files.keys()].filter(
+    (path) => !setupChanges.includes(path),
+  );
+  if (left.length > 0) {
+    throw new WorktreeChangedError(
+      `検証のコマンドが書き換えたファイルを、判定するコミットの中身に戻せませんでした（${left.slice(0, 5).join("、")}）`,
+    );
+  }
+  return [...files.keys()];
 }
 
 /**

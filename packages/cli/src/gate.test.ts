@@ -25,6 +25,7 @@ const base = {
   evidence: [],
   baselineChanges: [],
   e2eTestChanges: [],
+  setupChanges: [],
   e2eRetry: null,
   reproduction: null,
   mobilePlatforms: null,

@@ -22,10 +22,13 @@ import {
   assertWorktreeUnchanged,
   beginSetup,
   CLONE_CHANGED_FILE,
+  captureConnection,
   endWatch,
   guardedArgs,
   guardLeftWorktree,
   guardWorktree,
+  needsBaseSetup,
+  pushWithConnection,
   runGit,
   WorktreeChangedError,
   watchWorker,
@@ -696,6 +699,79 @@ test("作業役が動いている間の setup は、ベースのコードなら�
     git(repo, "config", "core.hooksPath", "x");
   });
   assert.throws(() => runGit(["status"], { cwd: worktree }), WorktreeChangedError);
+});
+
+test("ベースの setup が clone の設定か hook を書くかを、同じ中身の書き直しでも見分ける（#446）", async () => {
+  const { repo, common, worktree } = setup();
+  const hook = () => writeFileSync(join(common, "hooks", "pre-commit"), "A");
+  mkdirSync(join(common, "hooks"), { recursive: true });
+  // 前の実行が入れた hook と設定が、もうある
+  hook();
+  git(repo, "config", "tool.version", "1");
+  guardWorktree(worktree);
+  await withSetupTurn(worktree, "base", async () => {
+    writeFileSync(join(worktree, "built.txt"), "x");
+  });
+  assert.equal(needsBaseSetup(worktree), false);
+  await withSetupTurn(worktree, "base", async () => hook());
+  assert.equal(needsBaseSetup(worktree), true);
+
+  const second = setup();
+  git(second.repo, "config", "tool.version", "1");
+  guardWorktree(second.worktree);
+  await withSetupTurn(second.worktree, "base", async () => {
+    git(second.repo, "config", "tool.version", "1");
+  });
+  assert.equal(needsBaseSetup(second.worktree), true);
+});
+
+test("hook の中のパスは、Okloom の作った worktree のパスと完全に合うものだけを、同じと見なす（#446）", async () => {
+  const { repo, common, worktree } = setup();
+  const other = join(repo, "..", "other");
+  git(repo, "worktree", "add", "--quiet", "-b", "other", other);
+  guardWorktree(other);
+  watch(worktree);
+  mkdirSync(join(common, "hooks"), { recursive: true });
+  const hook = (at: string) =>
+    writeFileSync(join(common, "hooks", "pre-commit"), `#!/bin/sh\ncd "${at}" && ./x\n`);
+  await withSetupTurn(worktree, "base", async () => hook(worktree));
+  hook(other);
+  runGit(["status"], { cwd: worktree });
+  for (const at of [`${other}2`, `/mnt${other}`, join(other, "..", "somewhere")]) {
+    hook(at);
+    assert.throws(() => runGit(["status"], { cwd: worktree }), WorktreeChangedError, at);
+  }
+  hook(worktree);
+  runGit(["status"], { cwd: worktree });
+});
+
+test("控えた接続での push は、入力を求めず、返事のない接続では上限で止まる（#446）", () => {
+  const { repo } = setup();
+  const commit = git(repo, "rev-parse", "HEAD");
+  // 返事をしない ssh。git が止まれば、入力が閉じて終わる
+  const seen = join(repo, "..", "ssh.json");
+  const hang = join(repo, "..", "hang.cjs");
+  writeFileSync(
+    hang,
+    `require("node:fs").writeFileSync(${JSON.stringify(seen)}, JSON.stringify({ args: process.argv.slice(2), prompt: process.env.GIT_TERMINAL_PROMPT, askpass: process.env.SSH_ASKPASS_REQUIRE }));
+process.stdin.resume().on("end", () => process.exit(1));`,
+  );
+  const slash = (path: string) => path.replaceAll("\\", "/");
+  git(repo, "config", "core.sshCommand", `"${slash(process.execPath)}" "${slash(hang)}"`);
+  git(repo, "config", "ssh.variant", "simple");
+  git(repo, "remote", "add", "far", "ssh://example.invalid/x.git");
+  git(repo, "config", "remote.origin.url", "ssh://example.invalid/x.git");
+  const connection = captureConnection(repo);
+  assert.ok(connection);
+  // 後から変えた値は使わない
+  git(repo, "config", "core.sshCommand", "false");
+  const target = ["origin", `${commit}:refs/okloom/x`];
+  assert.equal(pushWithConnection(connection, target, process.env, commit, 5_000), false);
+  // git 2.31 では、控えた接続での push をしない（決定の表）
+  if (/^git version 2\.31\./.test(git(repo, "--version"))) return;
+  const { args, prompt, askpass } = JSON.parse(readFileSync(seen, "utf8"));
+  assert.equal(args[0], "example.invalid");
+  assert.deepEqual([prompt, askpass], ["0", "never"]);
 });
 
 test("ほかの作業役が動いている間のベースの setup では、hook のほかの設定を控え直さない（#438）", async () => {

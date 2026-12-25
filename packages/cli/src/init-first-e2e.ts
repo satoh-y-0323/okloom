@@ -22,7 +22,7 @@ import { Budget } from "./budget.ts";
 import { isCheckConfigFile } from "./check-configs.ts";
 import type { Output } from "./cli.ts";
 import { discoverCommands, type ProjectCommands } from "./command-discovery.ts";
-import { assertReadyToPush, ownCommit } from "./commit-view.ts";
+import { assertReadyToPush, ownCommit, writeSetupState } from "./commit-view.ts";
 import {
   CONFIG_FILE,
   MISSING_E2E_COMMAND,
@@ -850,7 +850,8 @@ async function build(input: {
     const evidenceDir = resolve(workDir, FIRST_E2E_EVIDENCE_DIR);
     inside(evidenceDir);
     rmSync(evidenceDir, { recursive: true, force: true });
-    // Okloom が足したコミットの後も、check が通ったままか
+    // Okloom が足したコミットの後も、check が通ったままか。ゲートと同じく、setup の書き換えのある状態で動かす（#446）
+    writeSetupState(worktree, { ...result.setupState, commit: head });
     for (const command of probed.check) {
       const outcome = outcomeOf(await execute(command, workDir, timeoutMs));
       if (outcome !== "pass")

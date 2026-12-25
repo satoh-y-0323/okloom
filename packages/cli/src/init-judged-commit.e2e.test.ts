@@ -21,7 +21,8 @@ import { MOVE_HEAD } from "./testing/move-head.ts";
 import { git, scaffoldFixture, stackFile } from "./testing/scaffold-e2e-fixture.ts";
 
 const fixture = scaffoldFixture("okloom-init-judged-e2e-");
-const MOVED = /検証の間に、worktree の HEAD が判定するコミット（[0-9a-f]{12}）から別のコミット/;
+const MOVED =
+  /コマンドの後に、worktree の HEAD が、Okloom の決めたコミット（[0-9a-f]{12}）から別のコミット/;
 /** ES モジュールの中で動かす形 */
 const MOVE = `import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);

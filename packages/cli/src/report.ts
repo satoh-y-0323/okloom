@@ -511,14 +511,47 @@ export type BaseFailedInput = {
   readonly issueNumber: number;
   /** 落ちた理由（formatGateFeedback の文章など） */
   readonly failure: string;
+  /** 検証ゲートの判定が出たか。false なら、環境の失敗や git の設定の変化で動かせなかった（#446） */
+  readonly judged: boolean;
 };
 
+/** マージ後のベースブランチの検証ゲートを動かせなかったときの Issue。変更が落ちたとは書かない（docs/decisions.md「#446」） */
+function formatBaseUnverifiedIssue(
+  input: BaseFailedInput,
+  short: string,
+): { title: string; body: string } {
+  return {
+    title: `${input.baseBranch} を、Okloom の自動マージの後に検証できませんでした（${short}）`,
+    body: [
+      "## ゴール",
+      "",
+      `検証ゲート（①型・lint・テスト、②E2E と証拠）を動かせなかった原因をなくし、ベースブランチ \`${input.baseBranch}\` が合格することを確かめる。`,
+      "",
+      "## 理由",
+      "",
+      `Okloom が ${input.pullRequest}（Issue #${input.issueNumber}）を自動マージした後、\`${input.baseBranch}\` の先端 \`${input.commit}\` で検証ゲートをもう一度回そうとしましたが、動かせませんでした（実行 ID \`${input.runId}\`）。変更が検証で落ちたのではありません。マージの前には、最新のベースを取り込んだ状態で合格していました。`,
+      "",
+      fence(clip(input.failure, FEEDBACK_MAX_CHARS)),
+      "",
+      "## 完了条件",
+      "",
+      "- 上の原因がなくなっている",
+      `- \`${input.baseBranch}\` の先端で、検証ゲートの ①② が通ることを確かめた`,
+      "",
+      "## 参考",
+      "",
+      `- 実行記録：git の共通ディレクトリの下の \`okloom/runs/${input.runId}/\``,
+    ].join("\n"),
+  };
+}
+
 /**
- * マージ後のベースブランチの検証で落ちたときに作る Issue。「タスク」テンプレートの見出しで書く。
+ * マージ後のベースブランチの検証で落ちたか、検証できなかったときに作る Issue。「タスク」テンプレートの見出しで書く。
  * Okloom が取り込むラベルは付けない（直し方を人が決める）
  */
 export function formatBaseFailedIssue(input: BaseFailedInput): { title: string; body: string } {
   const short = input.commit.slice(0, 7);
+  if (!input.judged) return formatBaseUnverifiedIssue(input, short);
   return {
     title: `${input.baseBranch} が、Okloom の自動マージの後の検証で落ちました（${short}）`,
     body: [

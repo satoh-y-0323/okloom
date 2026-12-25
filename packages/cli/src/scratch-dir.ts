@@ -5,7 +5,7 @@
  * 書けない。名前の前半は持ち主の PID と機械の印で、途中で止まって残ったものは、次に使う okloom と `okloom clean` が消す
  */
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { isProcessAlive } from "./liveness.ts";
@@ -16,7 +16,9 @@ const SCRATCH_DIR = "tmp";
 
 export type Scratch = { readonly dir: string; readonly close: () => void };
 
-const hostMark = (): string => createHash("sha256").update(hostname()).digest("hex").slice(0, 8);
+/** この機械の印。同じ機械でも、PID の分かれる OS（Windows とその中の Linux）は別にする */
+const hostMark = (): string =>
+  createHash("sha256").update(`${process.platform} ${hostname()}`).digest("hex").slice(0, 8);
 
 /** 片付けを済ませた置き場所。1 つの起動で 1 回だけ片付ける */
 const swept = new Set<string>();
@@ -27,6 +29,7 @@ export function scratchRoot(commonDir: string): string {
   mkdirPrivate(okloom);
   // okloom を利用者が別の場所へのリンクにしていれば、それに従う
   const root = makeDirInside(realRoot(okloom), SCRATCH_DIR);
+  if (process.platform !== "win32") chmodSync(root, 0o700);
   if (!swept.has(root)) {
     swept.add(root);
     sweep(root);

@@ -29,7 +29,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { type JudgedRepo, openJudgedRepo } from "./commit-view.ts";
+import { type JudgedRepo, openJudgedRepo, type SetupState } from "./commit-view.ts";
 import {
   isE2eTestPath,
   isTestPath,
@@ -428,6 +428,8 @@ export type TestQualityOptions = {
   readonly baseRef: string;
   /** 測るコミット（作業役の HEAD） */
   readonly headCommit: string;
+  /** setup が終わった時点の worktree の状態（commit-view.ts）。省略時は HEAD の中身 */
+  readonly setupState?: SetupState;
   /** リポジトリのルートから見たプロジェクトのディレクトリ（`/` 区切り）。ルートなら `.` */
   readonly projectDir: string;
   readonly config: OkloomConfig;
@@ -891,6 +893,7 @@ async function measure(
   }
   const mutation = await runMutation({
     worktreeDir,
+    ...(options.setupState === undefined ? {} : { setupState: options.setupState }),
     project,
     codeFiles: mutationFiles,
     addedLines,

@@ -191,6 +191,8 @@ export type GateSummary = {
    * 動かしていなければ null。#200 より前の記録にはない
    */
   readonly reproduction?: GateReproductionSummary | null;
+  /** setup が書き換えた、管理しているファイル（リポジトリのルートから）。なければ省略。#446 より前の記録にはない */
+  readonly setupChanges?: readonly string[];
 };
 
 /** 再現テストの要約。出力の全体はゲートの出力先の gate.json とログにある */
@@ -430,7 +432,7 @@ export type ApprovalRecord = {
 /**
  * 自動マージの結末（merge.ts）。
  * merged：マージし、マージ後のベースブランチの検証にも合格した。base_failed：マージしたが、マージ後の
- * ベースブランチの検証で落ちた（Issue を作って人に知らせた）。needs_review：マージせずに PR を人に回した
+ * ベースブランチの検証で落ちたか、検証できなかった（どちらかは reason に書く。Issue を作って人に知らせた）。needs_review：マージせずに PR を人に回した
  * （衝突・取り込み後の不合格・承認判定・CI・時間切れ・gh や git の失敗）。stopped：人が止めた
  * （PR に okloom:needs-review を付けた・PR を閉じた・人がマージした）
  */
@@ -492,7 +494,7 @@ export type MergeRecord = {
   readonly afterMerge: {
     /** 検証したベースブランチのコミット */
     readonly commit: string;
-    /** ①② の結果。fetch などに失敗して動かせなければ null（落ちたものとして Issue を作る） */
+    /** ①② の結果。fetch などに失敗して動かせなければ null（検証できなかったとして Issue を作る） */
     readonly gate: GateSummary | null;
     /** 落ちたときに作った Issue の URL */
     readonly issue: string | null;
@@ -996,6 +998,7 @@ function gateSummaryOf(value: unknown, path: string): GateSummary {
     kind: nullableStringAt(g, "kind", path),
     reason: nullableStringAt(g, "reason", path),
     durationMs: numberAt(g, "durationMs", path),
+    ...(g.setupChanges === undefined ? {} : { setupChanges: stringsAt(g, "setupChanges", path) }),
     ...(g.e2eRetry === undefined
       ? {}
       : {

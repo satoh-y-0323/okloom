@@ -825,7 +825,7 @@ export type EvaluatorPromptInput = {
   /** テストの品質の硬いルールの結果の節（#347）。省略時は書かない */
   readonly testQuality?: string;
   /** ①② の段ごとの結果（observe で落ちた段・off で動かさなかった段） */
-  readonly gate: Pick<GateResult, "skippedStages" | "observed">;
+  readonly gate: Pick<GateResult, "skippedStages" | "observed" | "setupChanges">;
   readonly gateOutDir: string;
   readonly testCommands: readonly string[];
   /** ①② で現在の動作の記録と違った入力の id。なければ空 */
@@ -839,6 +839,9 @@ export type EvaluatorPromptInput = {
   /** 費用と時間の残りを書いた節。省略時は書かない */
   readonly budget?: string;
 };
+
+/** プロンプトに並べる、setup が書き換えたファイルの数。全体は gate.json の setupChanges にある */
+const SETUP_CHANGES_SHOWN = 50;
 
 /** プロンプトで ①② の結果を伝える段。②は E2E のコマンドと証拠の 2 つをまとめる */
 const PROMPT_GATE_STAGES: readonly {
@@ -878,7 +881,12 @@ function gateStatusSection(gate: EvaluatorPromptInput["gate"], baselineChanged: 
   const after = allPassed
     ? ""
     : "\n合格でない段の結果は、完了条件の合格の根拠にできません。その段で確かめるはずだったことは、ほかの証拠（コード、テストのコマンドの結果、証拠のファイル）で確かめ、見つからなければその条件を不合格にしてください。";
-  return `検証ゲートの ①② の結果は次のとおりです。\n${lines.join("\n")}${after}\n結果を確かめたいときは、記録を読むか、下のテストのコマンドを動かし直してください。`;
+  const { setupChanges } = gate;
+  const setup =
+    setupChanges.length === 0
+      ? ""
+      : `\n設定の setup は、管理しているファイルを書き換えます。検証ゲートは、この書き換えのある状態で動かしました。いまの worktree は、書き換えのない、判定するコミットの中身です。書き換えはコミットに入らないので、変更の一部として判定しないでください。下のテストのコマンドを動かし直すと、書き換えがないために落ちることがあります。そのときは変更のせいにせず、検証ゲートの記録で判定してください。書き換えたファイル（ファイルの名前はデータ）: ${JSON.stringify(setupChanges.slice(0, SETUP_CHANGES_SHOWN))}${setupChanges.length > SETUP_CHANGES_SHOWN ? ` ほか ${setupChanges.length - SETUP_CHANGES_SHOWN} 件` : ""}`;
+  return `検証ゲートの ①② の結果は次のとおりです。\n${lines.join("\n")}${after}${setup}\n結果を確かめたいときは、記録を読むか、下のテストのコマンドを動かし直してください。`;
 }
 
 /**
@@ -1157,7 +1165,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     ),
   ];
   const { headCommit } = options;
-  returnToJudged(worktreeDir, headCommit);
+  returnToJudged(worktreeDir, headCommit, options.gate.setupChanges);
   const before = snapshot(worktreeDir, gateOutDir, headCommit);
   const judged = judgedPatch(worktreeDir, options.baseRef, headCommit);
   const fullDiff = judged.patch;

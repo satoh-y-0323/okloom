@@ -52,10 +52,14 @@ import { type Bounds, boundChild, boundNote } from "./bounded-child.ts";
 import { withheldTokensNote, withoutCloudCredentials } from "./cloud-env.ts";
 import {
   assertHeadAt,
+  captureSetupState,
+  cleanState,
   commitIdsOf,
   judgedNameStatus,
   judgedNumstat,
-  returnToJudged,
+  returnToSetup,
+  type SetupState,
+  setupChangesOf,
   verifyCommits,
 } from "./commit-view.ts";
 import {
@@ -132,6 +136,8 @@ export type GateFailureKind =
   | "protected_path_changed"
   /** コマンドが 0 以外で終わった、または起動できなかった */
   | "command_failed"
+  /** 実行の間に進んだベースの、ベースのコミットだけの worktree での setup が通らなかった（環境の失敗。#446） */
+  | "base_setup_failed"
   /** コマンドが時間の上限を超えた */
   | "timeout"
   /** E2E は通ったが、証拠が 1 つもない */
@@ -164,8 +170,13 @@ export type GateOptions = {
    */
   readonly headCommit?: string;
   /**
-   * 実行の間に進んだベースを取り込んだ後の判定か。setup が clone の git の設定と hook を書く道具のため、ベースのコミットだけの
-   * 一時的な worktree で先に setup を動かし、設定を控え直す（同「#446」）
+   * setup の段の後に、setup が変えたファイルの状態を受け取る。合格した後の worktree はこの状態なので、呼ぶ側は、後の段の
+   * コマンドの後は returnToSetup で、評価役と push の前は returnToJudged で戻す（同「#446」）
+   */
+  readonly onSetupState?: (state: SetupState) => void;
+  /**
+   * 実行の間に進んだベースを取り込んだ後の判定か。setup が clone の git の設定か hook を書くプロジェクトでは、ベースの
+   * コミットだけの一時的な worktree で先に setup を動かし、設定を控え直す（同「#446」）
    */
   readonly baseMoved?: boolean;
   /** リポジトリのルートから見たプロジェクトのディレクトリ（`/` 区切り）。ルートなら `.` */
@@ -441,6 +452,8 @@ type GateResultBase = {
   /** observe の段で落ちたもの。止めずに次の段に進んだ */
   readonly observed: readonly GateObservation[];
   readonly commands: readonly CommandRun[];
+  /** setup が書き換えた、管理しているファイル（リポジトリのルートから）。後の段はこの書き換えのある状態で動かした（#446） */
+  readonly setupChanges: readonly string[];
   /** 集めた証拠。E2E が落ちたときも、作業役が原因を読めるよう集める */
   readonly evidence: readonly EvidenceFile[];
   /**
@@ -822,6 +835,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   let e2eRetry: E2eRetry | null = null;
   let reproduction: Reproduction | null = null;
   let mobilePlatforms: GateResultBase["mobilePlatforms"] = null;
+  let setupState: SetupState = cleanState(options.headCommit ?? "");
 
   const finish = (failure: GateFailure | null): GateResult => {
     const finishedAt = new Date();
@@ -838,6 +852,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       skippedStages,
       observed,
       commands,
+      setupChanges: setupChangesOf(setupState),
       evidence,
       baselineChanges,
       e2eTestChanges,
@@ -953,6 +968,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   ]) as [string, string];
   const headCommit = judgedCommits[1];
   if (options.headCommit !== undefined) assertHeadAt(worktreeDir, headCommit);
+  setupState = cleanState(headCommit);
   verifyCommits(worktreeDir, ...judgedCommits);
   let compared: string[];
   try {
@@ -1288,13 +1304,17 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     const none = { command: null, outputTail: null, logFile: null };
     return { stage: "e2e", kind: "evidence_missing", ...problem, ...none };
   };
-  if (options.baseMoved === true && config.setup.length > 0 && modeOf("setup") !== "off") {
+  if (
+    options.baseMoved === true &&
+    config.setup.length > 0 &&
+    modeOf("setup") !== "off" &&
+    needsBaseSetup(worktreeDir)
+  ) {
     const made = addBaseWorktree(worktreeDir, options.baseRef);
     if (!made.ok) return fail("setup", "git_error", made.error);
     const scope = outer?.scope("group") ?? null;
     try {
-      // 落ちても止めない。取り込んだ後のコミットの setup が、この後で判定する
-      await runCommands(
+      const failed = await runCommands(
         "setup",
         config.setup,
         options.timeoutMs?.setup ?? config.commandTimeoutSeconds * 1000,
@@ -1307,6 +1327,13 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
           base: true,
         },
       );
+      if (failed !== null) {
+        return finish({
+          ...failed,
+          kind: "base_setup_failed",
+          reason: `最新のベースのコミットだけの worktree で setup が通らないので、検証ゲートを動かせませんでした。環境かベースブランチの失敗で、作業役の変更のためではありません（${failed.reason}）`,
+        });
+      }
     } finally {
       scope?.release();
       removeTempWorktree(worktreeDir, made.baseDir, made.scratch);
@@ -1338,7 +1365,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       ) {
         // 同じコミットで E2E だけを 1 回やり直す。落ちた回の出力はログと e2eRetry に残す（decisions.md「M4 #149」）
         const firstCommands = commands.splice(firstIndex);
-        returnToJudged(worktreeDir, headCommit);
+        returnToSetup(worktreeDir, setupState);
         const retried = evidenceUnclear() ?? (await runCommands(stage, list, timeoutMs, "-retry"));
         e2eRetry = { firstFailure: failure, firstCommands, passed: retried === null };
         failure = retried;
@@ -1356,8 +1383,13 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     } else {
       passedStages.push(stage);
     }
-    // 次の段も、判定するコミットの中身で動かす（#446）
-    returnToJudged(worktreeDir, headCommit);
+    // 次の段も、同じ中身で動かす。setup の書き換えは、後の段に要るものとして残す（#446）
+    if (stage === "setup") {
+      setupState = captureSetupState(worktreeDir, headCommit);
+      options.onSetupState?.(setupState);
+    } else {
+      returnToSetup(worktreeDir, setupState);
+    }
   }
 
   // 7. 証拠（e2e のモードに従う）
@@ -1662,6 +1694,9 @@ function cell(text: string): string {
 /** PR の本文に載せる再現テストの出力の末尾の長さ */
 const REPRO_TAIL_CHARS = 2_000;
 
+/** 本文に並べる、setup が書き換えたファイルの数 */
+const SETUP_CHANGES_SHOWN = 20;
+
 /** PR の本文の既定の上限。GitHub の本文の上限（65,536 文字）から、ほかの記述の分を残す */
 export const DEFAULT_REPORT_MAX_CHARS = 20_000;
 
@@ -1688,6 +1723,17 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
       lines.push(`- ${STAGE_LABELS[o.stage]}（${o.kind}）：${cell(o.reason)}`);
     }
     lines.push("");
+  }
+  if (result.setupChanges.length > 0) {
+    lines.push(
+      `**setup が書き換えたファイル**（${result.setupChanges.length} 件。setup の後の段は、この書き換えのある状態で動かした。書き換えはコミットに入らない）:`,
+      "",
+      ...result.setupChanges.slice(0, SETUP_CHANGES_SHOWN).map((path) => `- \`${cell(path)}\``),
+      ...(result.setupChanges.length > SETUP_CHANGES_SHOWN
+        ? [`- ほか ${result.setupChanges.length - SETUP_CHANGES_SHOWN} 件`]
+        : []),
+      "",
+    );
   }
   if (result.mobilePlatforms !== null) {
     const { verified, unverified } = result.mobilePlatforms;
