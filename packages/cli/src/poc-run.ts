@@ -91,6 +91,7 @@ import {
 } from "./poc.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { productionCommandsIn } from "./production-commands.ts";
+import { splitEvidence } from "./publishable-evidence.ts";
 import { knownCostsUsd, RUN_RECORD_VERSION, readRunRecords, runsDirOf } from "./records.ts";
 import { claimLockName, LockError, originLocks } from "./remote-lock.ts";
 import { originRemote } from "./repo-remote.ts";
@@ -730,17 +731,22 @@ async function buildPrototype(
     const { gate } = passedResult;
     // 合格した証拠を試作のブランチにコミットする（スクリーンショットを Issue から見られるように）
     const evidence = gate.evidence.filter((file) => file.path.startsWith(POC_EVIDENCE_DIR));
+    // 公開しないほうがよいものが見つかったファイルは載せない（#447）
+    const { publishable, withheld } = splitEvidence(
+      evidence.map((file) => ({ ...file, content: readFileSync(join(gate.outDir, file.stored)) })),
+      { cwd: worktree, env },
+    );
     // 作業ツリーには写し戻さず、判定したコミットの上に証拠だけを載せる（#439）
     const prefixPath = projectDir === "." ? "" : `${projectDir}/`;
     let head = passedResult.headCommit;
-    if (evidence.length > 0) {
+    if (publishable.length > 0) {
       head = commitFilesOn({
         worktree,
         branch,
         parent: passedResult.headCommit,
-        files: evidence.map((file) => ({
+        files: publishable.map((file) => ({
           path: `${prefixPath}${file.path}`,
-          content: readFileSync(join(gate.outDir, file.stored)),
+          content: file.content,
         })),
         message: `PoC の証拠（案 ${option.id}。Okloom が検証ゲートで集めたもの）\n`,
         identity: { name: "okloom", email: "okloom@users.noreply.github.com" },
@@ -764,13 +770,21 @@ async function buildPrototype(
       branch: pushed,
       commit: pushed === null ? null : head,
       metrics,
-      screenshots: evidence
+      screenshots: publishable
         .filter((file) => file.kind === "image" || IMAGE.test(file.path))
         .map((file) => `${prefixPath}${file.path}`),
+      ...(withheld.length === 0
+        ? {}
+        : { withheld: withheld.map((w) => ({ ...w, path: `${prefixPath}${w.path}` })) }),
       costUsd: cost(),
       durationMs: log.record.durationMs,
       summary: passedResult.evaluation?.verdict?.summary ?? passedResult.workerSummary,
     };
+    for (const { path, reasons } of withheld) {
+      output.stderr(
+        `証拠 ${path} は、ブランチに載せませんでした（${reasons.join("・")}）。実行記録（${gate.outDir}）に残っています\n`,
+      );
+    }
     output.stdout(`試作を push しました: ${branch}\n`);
     return 0;
   };
@@ -887,7 +901,7 @@ function decide(
     );
   }
   const { index: comparisonIndex, data: comparison } = last;
-  const answered = answeredInvalidIds(comments.map((c) => c.body));
+  const answered = answeredInvalidIds(comments.filter((_, i) => trusted(i)).map((c) => c.body));
   let choice: { choice: PocChoice; chooser: string } | null = null;
   for (let index = comparisonIndex + 1; index < comments.length; index++) {
     const comment = comments[index];

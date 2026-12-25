@@ -48,6 +48,7 @@ import {
 } from "./config.ts";
 import { type EvalSet, evalSetProblems } from "./eval-set.ts";
 import { executeCommand } from "./gate.ts";
+import { createPathHider } from "./local-paths.ts";
 import { platformAvailability } from "./mobile-platforms.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import {
@@ -57,6 +58,7 @@ import {
   LANGUAGE_BUILD_OUTPUTS,
   nestedProjectDirs,
 } from "./project-markers.ts";
+import { createRedactor } from "./redact.ts";
 import { writeJsonInside } from "./safe-write.ts";
 import type { CommandWrapper } from "./sandbox.ts";
 import type { SandboxEnforceCheck } from "./sandbox-enforce.ts";
@@ -1297,6 +1299,40 @@ export function shellExecutor(logDir: string, base: NodeJS.ProcessEnv = process.
 
 export function readinessFilePath(root: string): string {
   return join(root, READINESS_FILE);
+}
+
+/** 報告の中の、コマンドの出力や OS のエラーから来た文の項目 */
+const FREE_TEXT_KEYS = new Set([
+  "outputTail",
+  "spawnError",
+  "reason",
+  "reasons",
+  "unverifiedPlatform",
+  "note",
+  "notes",
+  "message",
+  "configProblems",
+]);
+
+/**
+ * コミットする前提の報告の文から、秘密を伏せ、手元のパスを直す（docs/decisions.md「#447」）。コマンドと設定の案は、動かすものなので
+ * 変えない。cwd はコマンドを動かした worktree
+ */
+export function shareableReadiness(file: ReadinessFile, cwd: string): ReadinessFile {
+  const redact = createRedactor(process.env);
+  const hidePaths = createPathHider({ cwd, env: process.env });
+  const walk = (value: unknown, free: boolean): unknown => {
+    if (typeof value === "string") return free ? hidePaths(redact(value)) : value;
+    if (Array.isArray(value)) return value.map((item) => walk(item, free));
+    if (typeof value !== "object" || value === null) return value;
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [
+        key,
+        key === "config" ? item : walk(item, FREE_TEXT_KEYS.has(key)),
+      ]),
+    );
+  };
+  return walk(file, false) as ReadinessFile;
 }
 
 export function writeReadinessFile(root: string, file: ReadinessFile): void {

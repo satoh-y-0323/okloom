@@ -8,6 +8,7 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { PLUGIN_UPDATE_COMMANDS } from "./deprecation.ts";
 
 /** ランナーが要る、hook との取り決めの版。hook の側に要ることを足したら、plugin/hook-interface.json と一緒に上げる */
 export const HOOK_INTERFACE_VERSION = 1;
@@ -44,7 +45,7 @@ export function outdatedPluginReason(line: string): string | null | undefined {
   for (const plugin of value.plugins) {
     if (!isRecord(plugin) || plugin.name !== "okloom" || typeof plugin.path !== "string") continue;
     if (interfaceVersionOf(plugin.path) < HOOK_INTERFACE_VERSION) {
-      return "Claude Code に入っている okloom のプラグインが、この okloom より古い版です。サンドボックスの中で hook が記録を書けず、作業役を正しく止められないので、起動の直後に止めました。claude plugin update okloom@okloom で上げてから、もう一度動かしてください";
+      return `Claude Code に入っている okloom のプラグインが、この okloom より古い版です。サンドボックスの中で hook が記録を書けず、作業役を正しく止められないので、起動の直後に止めました。${PLUGIN_UPDATE_COMMANDS.join(" と ")} をこの順に動かして上げてから、もう一度動かしてください`;
     }
   }
   return null;

@@ -24,7 +24,7 @@ test("範囲・直した版・アドバイザリーから deprecate の引数と
   assert.equal(
     plan.message,
     "Security vulnerability GHSA-2c8m-9qx4-wh3f. Upgrade to okloom 0.1.3 or later (npm install -g okloom@latest) " +
-      "and update the Claude Code plugin (claude plugin update okloom@okloom). " +
+      "and the plugin (claude plugin marketplace update okloom, then claude plugin update okloom@okloom). " +
       `Details: ${advisory}`,
   );
   assert.ok(plan.message.length <= 300);

@@ -38,7 +38,7 @@ export type Outgoing = (text: string, kind: TextKind) => OutgoingText;
 
 /** 置き場所に書く文を通す関数を作る。通した文をもう一度通しても変わらない */
 export function createOutgoing(options: OutgoingOptions): Outgoing {
-  const redact = createRedactor({ ...process.env, ...options.env });
+  const redact = createRedactor(process.env, options.env ?? {});
   const hidePaths = createPathHider({ cwd: options.cwd, env: options.env ?? process.env });
   const hide = (text: string): string => hidePaths(redact(text));
   return (text, kind) => {
@@ -96,6 +96,34 @@ function keepMarks(text: string, keep: (mark: Mark) => string): string {
 }
 
 /**
+ * 文の中の、確かに公開しないほうがよいもの（強い形の秘密・ふつうの語に見えない環境変数の値・この機械に実際にある場所の絶対
+ * パス）を見つける関数を作る。書き換えずに確かめるだけの所（コミットのメッセージと PoC の証拠）で使う
+ */
+export function createPrivateFinder(options: OutgoingOptions): (text: string) => PrivateItem[] {
+  const env = options.env ?? process.env;
+  const secretsIn = createSecretFinder(process.env, env);
+  const hideKnown = createPathHider({ cwd: options.cwd, env, knownOnly: true });
+  return (text) => [
+    ...secretsIn(text).map(({ what, index }) => ({
+      reason: "秘密の値" as const,
+      line: text.slice(0, index).split("\n").length,
+      detail: what,
+    })),
+    ...text
+      .split("\n")
+      .flatMap((line, index) =>
+        hideKnown(line) === line
+          ? []
+          : [{ reason: "手元の絶対パス" as const, line: index + 1, detail: null }],
+      ),
+  ];
+}
+
+export type PrivateItem = CommitMessageProblem & {
+  readonly reason: "秘密の値" | "手元の絶対パス";
+};
+
+/**
  * push するコミットのメッセージのうち、確かに害があって作業役が直せるもの：強い形の秘密とふつうの語に見えない環境変数の値・
  * この機械に実際にある場所の絶対パス・対象の Issue（issue）でない番号を閉じる語。squash でマージするときも、置き場所の
  * 既定の本文にコミットのメッセージが並ぶことがある。メッセージは書き換えず、呼ぶ側が作業役に直させるか人に回す
@@ -108,27 +136,13 @@ export function unsafeCommitMessages(
     readonly repository: string | null;
   },
 ): UnsafeCommitMessage[] {
-  const env = { ...process.env, ...options.env };
-  const paths = { cwd: options.cwd, env: options.env ?? process.env };
-  const secretsIn = createSecretFinder(env);
-  const hideKnown = createPathHider({ ...paths, knownOnly: true });
-  const redact = createRedactor(env);
-  const hidePaths = createPathHider(paths);
+  const privateIn = createPrivateFinder(options);
+  const redact = createRedactor(process.env, options.env ?? {});
+  const hidePaths = createPathHider({ cwd: options.cwd, env: options.env ?? process.env });
   return commits.flatMap(({ id, message }) => {
     const lineAt = (index: number): number => message.slice(0, index).split("\n").length;
     const problems: CommitMessageProblem[] = [
-      ...secretsIn(message).map(({ what, index }) => ({
-        reason: "秘密の値" as const,
-        line: lineAt(index),
-        detail: what,
-      })),
-      ...message
-        .split("\n")
-        .flatMap((line, index) =>
-          hideKnown(line) === line
-            ? []
-            : [{ reason: "手元の絶対パス" as const, line: index + 1, detail: null }],
-        ),
+      ...privateIn(message),
       ...closedIssuesIn(message)
         .filter(
           ({ number, repository }) =>

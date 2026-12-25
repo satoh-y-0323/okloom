@@ -104,6 +104,9 @@ if (!render().includes("<li>")) process.exit(1);
 mkdirSync("poc/evidence", { recursive: true });
 writeFileSync("poc/evidence/screen.png", Buffer.from("89504e470d0a1a0a", "hex"));
 writeFileSync("poc/evidence/metrics.json", JSON.stringify({ startup_ms: ${startupMs} }));
+writeFileSync("poc/evidence/run.log", "GET / 200\\n");
+writeFileSync("poc/evidence/report.json", JSON.stringify({ rootDir: process.cwd() }));
+writeFileSync("poc/evidence/trace.zip", Buffer.from("504b030414000000", "hex"));
 `;
   return {
     expect: {
@@ -318,6 +321,7 @@ test("PoC の Issue から、案ごとの試作を別々のブランチで作り
   // 証拠のコミットに入るのは、検証ゲートで集めた証拠だけ。外のファイルは変わらない
   assert.deepEqual(git(["diff", "--name-only", `${a}~1`, a], remote).split("\n"), [
     "poc/evidence/metrics.json",
+    "poc/evidence/run.log",
     "poc/evidence/screen.png",
   ]);
   assert.equal(git(["cat-file", "-s", `${a}:poc/evidence/screen.png`], remote), "8");
@@ -335,6 +339,17 @@ test("PoC の Issue から、案ごとの試作を別々のブランチで作り
     ),
     comment,
   );
+  // 手元のパスの入った報告と、中を確かめられない zip は載せずに、コメントと端末で知らせる（#447）
+  assert.match(
+    comment,
+    /- ブランチに載せなかった証拠: `poc\/evidence\/report\.json`（手元の絶対パス。/,
+  );
+  assert.match(
+    comment,
+    /- ブランチに載せなかった証拠: `poc\/evidence\/trace\.zip`（中を確かめられない形。/,
+  );
+  assert.ok(!comment.includes(home), comment);
+  assert.match(result.stderr, /証拠 poc\/evidence\/report\.json は、ブランチに載せませんでした/);
   assert.match(comment, /素の HTML は速く表示した/);
   assert.match(comment, /## 選んだ案/);
   const data = parseComparisonData(comment);
@@ -371,6 +386,33 @@ test("PoC の Issue から、案ごとの試作を別々のブランチで作り
   const workers = calls.filter((c) => c.prompt.includes("あなたは Okloom の作業役です"));
   assert.equal(workers.length, 2);
   for (const call of workers) assert.equal(call.env.OKLOOM_POC, "7");
+});
+
+test("案を選ぶコメントを読めなければ、書き直しの案内を 1 回だけ書く。案内を書いたかは、書き込み権限のある人のコメントで見る（#447）", () => {
+  setState((value) => {
+    const issue = value.issues.find((i) => i.number === 7);
+    assert.ok(issue);
+    issue.replies = [
+      {
+        id: "IC_choice",
+        body: "## 選んだ案\nZ\n\n## 理由\nよい",
+        createdAt: "2099-01-01T00:00:00Z",
+      },
+      {
+        body: "<!-- okloom:poc-invalid IC_choice -->\n読めませんでした",
+        author: "stranger",
+        createdAt: "2099-01-01T01:00:00Z",
+      },
+    ];
+  });
+  const notices = (): number =>
+    (issueOf(7).comments ?? []).filter((c) => c.includes("okloom:poc-invalid IC_choice")).length;
+  for (const _ of [1, 2]) {
+    const result = poc("--issue", "7");
+    assert.equal(result.status, 0, result.detail);
+    assert.match(result.stdout, /案を選ぶコメントを読めませんでした/, result.detail);
+    assert.equal(notices(), 1, result.detail);
+  }
 });
 
 test("書き込み権限のある人が選んだ案から ADR の PR を作り、選ばれなかった試作を片付ける", () => {

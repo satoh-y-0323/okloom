@@ -648,7 +648,7 @@ async function spawnCommand(
   // 環境に認証情報を足して渡す（staging.ts。decisions.md「#311」）
   const sealed = options.sealedEnv === true ? env : withoutCloudCredentials(env);
   // 秘密をログと出力の末尾から伏せる（#418・#440）。末尾を切り出すのは、伏せた後
-  const redact = options.redact ?? createOutputRedactor({ ...env, ...sealed });
+  const redact = options.redact ?? createOutputRedactor(env, sealed);
   const log = openLog(logPath);
   const guard = options.onSpawn === undefined ? await guardCommand(cwd) : null;
   let output = "";

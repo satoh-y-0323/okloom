@@ -46,6 +46,8 @@ test("クラウドの認証情報を除き、設定ファイルの置き場所�
     FLY_CONFIG_DIR: join(sealedDir, "fly"),
     AWS_EC2_METADATA_DISABLED: "true",
     NO_GCE_CHECK: "True",
+    GIT_ASKPASS: "",
+    GIT_TERMINAL_PROMPT: "0",
   });
 });
 

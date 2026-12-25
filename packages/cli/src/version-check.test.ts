@@ -367,6 +367,10 @@ test("操作を、書き換える操作と読むだけの操作に分ける", ()
     ["resume"],
     ["dashboard", "send"],
     ["dashboard", "send", "--approve"],
+    ["pack", "add", "../pack"],
+    ["pack", "update", "team"],
+    ["pack", "rollback", "team"],
+    ["pack", "prune"],
     ["something-new"],
   ];
   const read = [
@@ -394,6 +398,10 @@ test("操作を、書き換える操作と読むだけの操作に分ける", ()
     ["perf", "propose"],
     ["incident-cases"],
     ["security", "GHSA-2222-3333-4444"],
+    ["pack"],
+    ["pack", "show"],
+    ["pack", "validate", "../pack"],
+    ["pack", "prune", "--help"],
     ["stop"],
     ["stop", "--local", "--reason", "x"],
   ];

@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { READ_TOKENS_ENV, readTokenRedactor } from "./config.ts";
+import { gitCredentialValues } from "./git-env.ts";
 
 const DATA_FILE = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -87,14 +88,18 @@ export function declareSecretEnvNames(names: readonly string[]): void {
 /** 加えた名前の数。伏せる関数を作り直すかを決めるのに使う */
 export const declaredSecretEnvCount = (): number => declaredNames.size;
 
-/** env の、値を伏せる環境変数 */
+/** env の、値を伏せる環境変数と、環境変数で渡された git の設定の中の認証情報 */
 export function secretEnvEntries(env: NodeJS.ProcessEnv): [string, string][] {
-  return Object.entries(env).filter(
+  const named = Object.entries(env).filter(
     (entry): entry is [string, string] =>
       typeof entry[1] === "string" &&
       ((declaredNames.has(entry[0].toUpperCase()) && entry[1].length >= MIN_DECLARED_LENGTH) ||
         (isSecretEnvName(entry[0]) && entry[1].length >= MIN_SECRET_LENGTH)),
   );
+  return [
+    ...named,
+    ...gitCredentialValues(env).filter(([, value]) => value.length >= MIN_SECRET_LENGTH),
+  ];
 }
 
 /** これより短い値は伏せない（短い値は普通の文字列と見分けられず、ほかの文字列まで消してしまう） */
@@ -155,10 +160,11 @@ export function secretValuePattern(
 
 /**
  * 文字列から秘密を伏せる関数を作る。名前が秘密らしい環境変数（`isSecretEnvName`）の値は `[REDACTED:<名前>]`、
- * 形で見分けられる秘密は `[REDACTED]` に置き換える。一度伏せた文字列にもう一度当てても変わらない
+ * 形で見分けられる秘密は `[REDACTED]` に置き換える。一度伏せた文字列にもう一度当てても変わらない。
+ * 環境が 2 つ以上あれば、どれの値も伏せる。git の設定の番号は環境ごとに違うので、1 つに重ねてから渡さない
  */
-export function createRedactor(env: NodeJS.ProcessEnv): (text: string) => string {
-  const found = secretValuePattern(secretEnvEntries(env));
+export function createRedactor(...envs: readonly NodeJS.ProcessEnv[]): (text: string) => string {
+  const found = secretValuePattern(envs.flatMap((env) => secretEnvEntries(env)));
   return (text: string): string => {
     let out = text;
     if (found !== null) {
@@ -191,9 +197,11 @@ export type CertainSecret = {
  * 文の中の、確かに秘密と言えるものだけを見つける関数を作る：強い形（データの `certain`）と、ふつうの語に見えない環境変数の
  * 値。伏せすぎても困らない所では createRedactor を使う
  */
-export function createSecretFinder(env: NodeJS.ProcessEnv): (text: string) => CertainSecret[] {
+export function createSecretFinder(
+  ...envs: readonly NodeJS.ProcessEnv[]
+): (text: string) => CertainSecret[] {
   const values = secretValuePattern(
-    secretEnvEntries(env).filter(([, value]) => !looksOrdinary(value)),
+    envs.flatMap((env) => secretEnvEntries(env)).filter(([, value]) => !looksOrdinary(value)),
   );
   return (text) => {
     const found: CertainSecret[] = [];
@@ -222,12 +230,15 @@ export function createSecretFinder(env: NodeJS.ProcessEnv): (text: string) => Ce
 }
 
 /**
- * コマンドの出力をログや記録に書く前に伏せる関数を作る。env はコマンドに渡した環境、ほかにランナーの環境の秘密も伏せる。
+ * コマンドの出力をログや記録に書く前に伏せる関数を作る。envs は、封じる前の環境とコマンドに渡した環境（後のものが優先）。
+ * ほかにランナーの環境の秘密も伏せる。
  * 読み取り専用のトークン（docs/decisions.md「#418」）は、渡した名前で伏せる
  */
-export function createOutputRedactor(env: NodeJS.ProcessEnv): (text: string) => string {
-  const tokens = readTokenRedactor(env) ?? ((text: string) => text);
-  const redact = createRedactor({ ...process.env, ...env });
+export function createOutputRedactor(
+  ...envs: readonly NodeJS.ProcessEnv[]
+): (text: string) => string {
+  const tokens = readTokenRedactor(Object.assign({}, ...envs)) ?? ((text: string) => text);
+  const redact = createRedactor(process.env, ...envs);
   return (text) => redact(tokens(text));
 }
 

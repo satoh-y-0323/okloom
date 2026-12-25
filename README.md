@@ -16,7 +16,7 @@ Okloom works on your own repository: it reads labeled GitHub Issues, has Claude 
 - Node.js 22.24.0+ (22.x), 24.24.0+ (24.x) or 26.15.1+. The supported versions are defined in [`packages/cli/src/node-version.ts`](packages/cli/src/node-version.ts)
 - [Claude Code](https://docs.claude.com/en/docs/claude-code) (`claude`), logged in
 - [GitHub CLI](https://cli.github.com/) (`gh`), logged in (`gh auth login`) with write access to the repository
-- git, and a clone of your repository whose `origin` is on GitHub
+- git 2.31 or later, and a clone of your repository whose `origin` is on GitHub
 - The tools your project needs to install, check and test itself (for example npm or uv)
 
 ### 2. Install the CLI and the plugin
@@ -200,7 +200,7 @@ Okloom は、利用者のリポジトリで動きます。ラベルの付いた 
 - Node.js 22.24.0 以上（22 系）・24.24.0 以上（24 系）・26.15.1 以上。対象の版の正本は [`packages/cli/src/node-version.ts`](packages/cli/src/node-version.ts)
 - [Claude Code](https://docs.claude.com/ja/docs/claude-code)（`claude`）にログインしていること
 - [GitHub CLI](https://cli.github.com/)（`gh`）に、リポジトリへの書き込み権限のあるアカウントでログインしていること（`gh auth login`）
-- git と、`origin` が GitHub にあるリポジトリのクローン
+- git 2.31 以上と、`origin` が GitHub にあるリポジトリのクローン
 - プロジェクトのインストール・チェック・テストに要る道具（npm や uv など）
 
 #### 2. CLI とプラグインを入れる

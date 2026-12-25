@@ -15,6 +15,7 @@ import { POC_EVIDENCE_DIR } from "./config.ts";
 import { dataMark, hiddenMark, readDataMark } from "./hidden-marks.ts";
 import type { IssueSections } from "./issue.ts";
 import { NO_RESPONSE, splitSections } from "./issue.ts";
+import type { WithheldEvidence } from "./publishable-evidence.ts";
 
 /** 試作がスモークテストのコマンドを書くファイル（プロジェクトのディレクトリからの相対） */
 export const POC_SMOKE_FILE = "poc/smoke.json";
@@ -409,6 +410,8 @@ export type PrototypeResult = {
   readonly metrics: Readonly<Record<string, number | null>>;
   /** スクリーンショット（ブランチの中のパス。リポジトリのルートから） */
   readonly screenshots: readonly string[];
+  /** ブランチに載せなかった証拠（#447。なければ書かない。パスは screenshots と同じ形） */
+  readonly withheld?: readonly WithheldEvidence[];
   readonly costUsd: number | null;
   readonly durationMs: number | null;
   /** 作業役の要約か評価役の要約（Okloom が受け取った文。表には載せず、案ごとの節に引用する） */
@@ -532,6 +535,11 @@ export function comparisonComment(data: ComparisonData, link: LinkOf): string {
     }
     if (r.screenshots.length === 0 && r.status === "passed")
       lines.push("- スクリーンショットはありません");
+    for (const { path, reasons } of r.withheld ?? []) {
+      lines.push(
+        `- ブランチに載せなかった証拠: \`${path}\`（${reasons.join("・")}。元のファイルは、試作を動かした機械の実行記録にあります）`,
+      );
+    }
     return lines.join("\n").trimEnd();
   });
   return `${COMPARISON_MARKER}
