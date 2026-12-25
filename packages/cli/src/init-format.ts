@@ -80,6 +80,8 @@ export async function formatInitFiles(options: FormatInitFilesOptions): Promise<
   if (written.size === 0) return unformatted;
   const failed: string[] = [];
   for (const project of projects) {
+    // 外へのリンクのプロジェクトでは、コマンドも動かさない
+    if (!staysInside(realRoot(options.worktreeRoot), join(worktreeDir, project.path))) continue;
     for (const command of project.commands) {
       say(`整形 ${command}（${project.path}）…`);
       const outcome = outcomeOf(await execute(command, join(worktreeDir, project.path), timeoutMs));

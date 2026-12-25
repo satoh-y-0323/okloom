@@ -411,7 +411,7 @@ test("fixtureSource：共有のためのリンクは、実体がリポジトリ�
   ].map((from) => ({ from, to: "x.txt" }));
   writeFileSync(join(caseDir, "files.json"), JSON.stringify(files));
   const untracked =
-    "の実体を、このリポジトリの git が管理していません。共有するファイルを git add してください";
+    "の実体を、このリポジトリの git が管理していません。共有するファイルを git add してください（サブモジュールの中のファイルは使えません。名前の大文字と小文字が git の記録と違うなら、git mv でそろえてください）";
   assert.deepEqual(readEvalSet(project, always).cases[0]?.problems, [
     "files.json: in はふつうのファイルではありません。ファイルを 1 つずつ書いてください",
     `files.json: in/new.txt ${untracked}`,

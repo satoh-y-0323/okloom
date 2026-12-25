@@ -23,7 +23,7 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -1170,18 +1170,35 @@ export function removePrototypes(
         // 確かめてからここまでの間に、利用者が何か書いたかもしれない
         const problem = problemOf();
         if (problem !== null) throw new Error(problem);
-        removeWorktree(repoRoot, path, { force: true });
+        // 消し切れなければ、案内のコマンドでやり直せるように登録を残す
+        removeWorktree(repoRoot, path, { force: true, keepForRetry: true });
       },
     });
   }
+  const busy = (path: string): string =>
+    `worktree（${path.replace(/\p{C}/gu, "?")}）で、rebase か bisect の途中です`;
   for (const [branch, tip] of localTips) {
+    const working = workingIn(repoRoot, branch);
     add(branch, {
       where: "手元のブランチ",
-      hold: isOurs(branch, tip) ? null : moved(branch),
-      how: () => ({ text: `git branch -D ${branch}`, force: false }),
+      hold: !isOurs(branch, tip) ? moved(branch) : working === null ? null : busy(working),
+      how: () => ({
+        text: `${working === null ? "" : "rebase か bisect を終えてから "}git branch -D ${branch}`,
+        force: false,
+      }),
       remove: () => {
-        if (localTipOf(branch) !== tip) throw new Error(moved(branch));
-        git(["branch", "-D", branch], repoRoot);
+        const now = workingIn(repoRoot, branch);
+        if (now !== null) throw new Error(busy(now));
+        const ref = `refs/heads/${branch}`;
+        if (
+          git(["worktree", "list", "--porcelain"], repoRoot).split("\n").includes(`branch ${ref}`)
+        ) {
+          throw new Error("ほかの worktree で取り出されています");
+        }
+        // 確かめた先頭から進んでいれば、消さずに失敗させる
+        git(["update-ref", "--no-deref", "-d", ref, tip], repoRoot);
+        // git branch -D と同じく、ブランチの設定も消す（なければ失敗するだけ）
+        runGit(["config", "--local", "--remove-section", `branch.${branch}`], { cwd: repoRoot });
       },
     });
   }
@@ -1215,7 +1232,10 @@ export function removePrototypes(
         part.remove();
         left = left.slice(1);
       } catch (error) {
-        reasons = [`${part.where}: 消せませんでした: ${messageOf(error)}`];
+        const retry = error instanceof WorktreeRemovalError && error.next === "retry";
+        reasons = [
+          `${part.where}: 消せませんでした: ${messageOf(error)}${retry ? "（使っているプログラムや端末を閉じてから、もう一度片付けてください）" : ""}`,
+        ];
         break;
       }
     }
@@ -1237,6 +1257,36 @@ export function removePrototypes(
     );
   }
   return { removed: removed.sort(), kept: kept.sort() };
+}
+
+/**
+ * branch の rebase か bisect の途中の worktree。なければ null。途中の worktree は、git worktree list にも for-each-ref の
+ * worktreepath にもブランチの名前が出ないので、git branch -D が断るときと同じ記録を読む
+ */
+function workingIn(repoRoot: string, branch: string): string | null {
+  const common = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoRoot);
+  const read = (path: string): string => {
+    try {
+      return readFileSync(path, "utf8").trim();
+    } catch {
+      return "";
+    }
+  };
+  const linked = join(common, "worktrees");
+  const dirs = existsSync(linked) ? readdirSync(linked).map((name) => join(linked, name)) : [];
+  const ref = `refs/heads/${branch}`;
+  for (const dir of [common, ...dirs]) {
+    const names = [
+      read(join(dir, "rebase-merge", "head-name")),
+      read(join(dir, "rebase-apply", "head-name")),
+      read(join(dir, "BISECT_START")),
+      // git rebase --update-refs で一緒に進めるブランチ
+      ...read(join(dir, "rebase-merge", "update-refs")).split(/\r?\n/),
+    ];
+    if (names.some((name) => name === ref || name === branch))
+      return dirname(dir === common ? common : read(join(dir, "gitdir")) || dir);
+  }
+  return null;
 }
 
 /** 試作 1 つの、消すものの 1 つ（worktree・手元のブランチ・origin のブランチ。この順に消し、消せなければ後ろも残す） */

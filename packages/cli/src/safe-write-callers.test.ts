@@ -81,13 +81,16 @@ test("init の整形：プロジェクトのディレクトリが中へのリン
     symlinkSync(join(dir, "real"), join(dir, "in"), "junction");
     symlinkSync(outside, join(dir, "out"), "junction");
   }
-  const run = (path: string, seen: string[]): Promise<string> =>
+  const run = (path: string, seen: string[], more: string[] = []): Promise<string> =>
     formatInitFiles({
       localDir: local,
       worktreeDir: tree,
       worktreeRoot: tree,
-      files: [`${path}/.okloom/baseline.json`],
-      projects: [{ path, excluded: [{ command: "x", reason: REWRITES_REASON }] as never }],
+      files: [path, ...more].map((name) => `${name}/.okloom/baseline.json`),
+      projects: [path, ...more].map((name) => ({
+        path: name,
+        excluded: [{ command: `fmt ${name}`, reason: REWRITES_REASON }] as never,
+      })),
       execute: async (command) => {
         seen.push(command);
         writeFileSync(join(tree, path, ".okloom", "baseline.json"), '{ "a": 1 }\n');
@@ -113,6 +116,9 @@ test("init の整形：プロジェクトのディレクトリが中へのリン
   const seen: string[] = [];
   assert.match(await run("out", seen), /リポジトリの外へのリンクなので整形せず/);
   assert.deepEqual(seen, []);
+  // 中のプロジェクトと一緒でも、外では整形のコマンドを動かさない
+  assert.match(await run("in", seen, ["out"]), /リポジトリの外へのリンクなので整形せず/);
+  assert.deepEqual(seen, ["fmt in"]);
   assert.equal(readFileSync(join(outside, ".okloom", "baseline.json"), "utf8"), '{"a":1}\n');
 });
 

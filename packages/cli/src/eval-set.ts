@@ -346,7 +346,7 @@ export function fixtureSource(
   });
   if (tracked.status !== 0)
     return {
-      problem: `${from} の実体を、このリポジトリの git が管理していません。共有するファイルを git add してください`,
+      problem: `${from} の実体を、このリポジトリの git が管理していません。共有するファイルを git add してください（サブモジュールの中のファイルは使えません。名前の大文字と小文字が git の記録と違うなら、git mv でそろえてください）`,
     };
   let secret: string | null;
   try {
