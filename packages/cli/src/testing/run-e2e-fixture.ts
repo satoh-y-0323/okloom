@@ -148,13 +148,6 @@ export const projectConfigs = {
     modes: { testQuality: "enforce" },
     testQuality: { complexityCommand: [process.execPath, fakeLizard] },
   },
-  // observe は閾値を超えても止めずに記録する
-  "test-quality-observe": {
-    ...config,
-    issueLabels: ["okloom", "example:test-quality-observe"],
-    modes: { testQuality: "observe" },
-    testQuality: { complexityCommand: [process.execPath, fakeLizard] },
-  },
   // enforce で道具がなく確かめられない。合格しても人に回す
   "test-quality-unavailable": {
     ...config,
@@ -179,14 +172,6 @@ export const projectConfigs = {
     modes: { testQuality: "enforce" },
     testQuality: { complexityCommand: [process.execPath, fakeLizard] },
   },
-  // ミューテーションの道具が worktree を書き換えたまま止まる（段の時間の上限で止める）
-  "test-quality-mutation-dirty": {
-    ...config,
-    tests: ["tests/"],
-    issueLabels: ["okloom", "example:test-quality-mutation-dirty"],
-    modes: { testQuality: "observe" },
-    testQuality: { timeoutMs: 15_000, complexityCommand: [process.execPath, fakeLizard] },
-  },
   // テストの紐づけ（#347 の 4 つ目）。enforce なら紐づかないテストで作業役にやり直させる。ミューテーションは動かさない
   "test-quality-links": {
     ...config,
@@ -206,11 +191,6 @@ export const projectConfigs = {
     ...config,
     issueLabels: ["okloom", "example:waterfall"],
     profile: "waterfall",
-  },
-  // 証拠の置き場所を .gitignore に入れていないプロジェクト（M3 #105）
-  "evidence-unignored": {
-    ...config,
-    issueLabels: ["okloom", "example:evidence-unignored"],
   },
   // 依存が入っていない worktree の tsc のように、check のコマンドが見つからないプロジェクト（M4 #135）
   "no-deps": {
@@ -326,8 +306,6 @@ export const projectConfigs = {
     },
   },
 };
-/** .gitignore に証拠の置き場所を入れないプロジェクト */
-export const unignoredProjects = new Set(["evidence-unignored"]);
 
 // 確定したスタック（TypeScript 7.0.2）。作業役にスタックパックの注意点を渡す（M3 #93）
 export const stackFile = {
@@ -385,7 +363,7 @@ write(seed, {
 for (const [project, projectConfig] of Object.entries(projectConfigs)) {
   write(seed, {
     [`${project}/.okloom/config.json`]: `${JSON.stringify(projectConfig, null, 2)}\n`,
-    [`${project}/.gitignore`]: unignoredProjects.has(project) ? "node_modules/\n" : "evidence/\n",
+    [`${project}/.gitignore`]: "evidence/\n",
     [`${project}/check.mjs`]: CHECK,
     [`${project}/e2e.mjs`]: E2E,
     [`${project}/src/value.txt`]: "base\n",

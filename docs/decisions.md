@@ -3439,6 +3439,29 @@ main の CI の Windows で、何も残さない E2E が「プロセスが 1 個
 
 出典（2026-12-25 に取得）：[NtQueryInformationProcess](https://learn.microsoft.com/windows/win32/api/winternl/nf-winternl-ntqueryinformationprocess)、[PEB](https://learn.microsoft.com/windows/win32/api/winternl/ns-winternl-peb)、[RTL_USER_PROCESS_PARAMETERS](https://learn.microsoft.com/windows/win32/api/winternl/ns-winternl-rtl_user_process_parameters)（どれも、形が変わりうるとある）、[ReadProcessMemory](https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-readprocessmemory)。
 
+## 2026-12-26（#457 同じことを確かめているテストを減らし、Windows の CI を 2 つに分ける）
+
+テストが増え、Windows の check のジョブが 45〜58 分かかるようになった。起動の多い E2E が時間のほとんどを占めるので、同じことを確かめている E2E を減らし、残りを 2 つのジョブで同時に動かす。守りの確かめは弱くせず、製品のコードの振る舞いも変えない。
+
+| 項目 | 決定 | 理由 |
+|---|---|---|
+| テストの置き方 | 細かい場面は単体テストで確かめ、最初から最後まで動かす E2E は代表の流れだけにする。同じことを `CLAUDE.md` の「作業のルール」に書く | 場面ごとに E2E を足すと、同じ準備・setup・ゲート・評価役を場面の数だけ動かすことになる |
+| 減らし方 | 下の層かほかの E2E が確かめる判定は、相手を決めてから削る。同じ流れを通る場面は 1 回の実行にまとめ、確かめを移す。上限まで待つ場面は、短い上限を渡すか、出来事で止める | 互いを相手にして両方を減らさないよう、削ったものごとの相手を PR に表で残す |
+| まとめた E2E | 確かめごとに失敗の文を渡す | 1 つのテストに確かめが増えても、どれが落ちたかが分かる |
+| 守りの確かめ | 保護されたパス・git の設定・リンク・停止の合図・権限・秘密の確かめは残す。まとめるときは、守りごとに当たったことを 1 つずつ確かめる | ほかの守りに当たっただけで通る確かめにしない |
+| Windows のサンドボックス | サンドボックスは Windows のネイティブでは効かない。効かないときの動き（理由を残す・版を見ない・ログインを更新しない・外で動かしたことに数えない・いまの守りで進む）は、`run-sandbox` と `run-sandbox-stages` の E2E を代表にして確かめ、ほかは飛ばす。Linux と macOS では減らさない | どの場面でも同じ「包まずに進む」を繰り返し確かめていた |
+| 分け方 | Windows の check を 2 つのジョブに分け、環境変数 `TEST_SHARD`（`1/2`・`2/2`）で `npm test` に渡す。`scripts/with-shard.ts` が Node の `--test-shard` に直す。CI と公開の workflow の両方で同じにする | 減らすだけでは 25 分に届かない。ファイルの一覧を人が持たないので、テストを足しても漏れない。`npm run check` の引数は glob の後ろに付いて効かないので、環境変数で渡す |
+| すべてのテストが動く確かめ | 分けたものを合わせると、どのファイルもちょうど 1 回動くことを `scripts/with-shard.test.ts` が本当に動かして確かめる。workflow の番号の抜け・重なり・合計の食い違いは `scripts/workflows.test.ts` が落とす。知らない形の値なら、何も動かさずに失敗する | 分けたせいで動かないテストができても、CI は緑のままになる |
+| 前の決定から変わる所 | #360 の `parallel-limits` の waterfall の場面は `run-modes` に移した。#393 で分けた `misses-collect`・`misses-few` は `misses` にまとめた。#432 の `init-first-e2e-after` は `init-first-e2e` にまとめた。M4 で足した `metrics`・`impossible`・`trace-inspection` の E2E は、ほかの E2E の実行記録を使って確かめる | 実行の数が減り、1 つのファイルにまとめても上限から離れている |
+
+通しの E2E で見なくなったもの（かっこの中は、代わりに確かめている所）：
+
+- 隔離のラベルを外した後に、もう一度取り込むこと（ラベルがあれば取り込まないことを単体テストで）
+- 自動マージに進まない理由が `okloom:no-auto-merge` だけの場合（承認判定の単体テストで）
+- `okloom misses` の計画に、人がマージした PR のリバートと、3 件の候補が並ぶ場合（自動マージした PR のリバートと、2 件の候補で。リバートは、誰がマージしたかによらずコミットで見分ける）
+- リポジトリのルートで `okloom init` したときに、整形の後で元に戻すこと（サブディレクトリで init する場合で）
+- `okloom init --baseline` の記録を、続けてそのまま検証ゲートにかけること（ゲートは作った記録で、`okloom baseline` は `init --commands --run` で）
+
 ## 未決（次に決めること）
 
 - 準備完了でないプロジェクトを `okloom run` で止めるか（M3 #95 で、#96 の通し試験の後に見直すとした。#96 では準備完了にしてから `okloom run` を動かしたので、判断の材料は出なかった）
