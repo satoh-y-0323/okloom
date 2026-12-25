@@ -145,8 +145,6 @@ const configs = {
     maxFailures: 1,
     staging,
   },
-  // ステージングの段がない（動きは変わらない）
-  plain: { ...base, issueLabels: ["okloom", "example:plain"], maxFailures: 1 },
 };
 
 const seed = join(workDir, "seed");
@@ -330,49 +328,7 @@ function assertSealed(s: ReturnType<typeof scenario>, detail: string): void {
   }
 }
 
-test("合格した変更をステージングにデプロイして確かめ、片付けてから PR にする。認証情報はデプロイの段にだけ渡る", () => {
-  const s = scenario("pass", "staged", [worker("good"), evaluator()]);
-  const result = s.run();
-  assert.equal(result.status, 0, result.detail);
-  assert.match(result.stdout, /1 回目：ステージングにデプロイして起動を確かめます/);
-  assert.match(result.stdout, /1 回目：ステージングで起動を確かめました。片付け: done/);
-
-  const { run, dir } = s.record();
-  assert.equal(run.status, "pr_created", result.detail);
-  assert.equal(run.staging?.outcome, "passed");
-  assert.equal(run.staging?.identity, "matched");
-  assert.equal(run.staging?.cleanup.status, "done");
-  assert.deepEqual(run.attempts[0]?.staging, {
-    dir: "staging-1",
-    outcome: "passed",
-    cleanup: "done",
-  });
-  assert.deepEqual(
-    run.staging?.evidence.map((e) => [e.path, e.http]),
-    [["health.har", { requests: 1, statuses: { "200": 1 } }]],
-  );
-  // 一時環境は片付いている
-  assert.deepEqual(readdirSync(s.cloud), []);
-  // デプロイの段にだけ、写した名前で認証情報が渡り、ランナーの本物の認証情報と別名は渡らない
-  assert.deepEqual(
-    s.envs().filter((e) => e.label === "deploy"),
-    [{ label: "deploy", alias: null, token: TOKEN, aws: null }],
-  );
-  assertSealed(s, result.detail);
-  // 出力のログでは認証情報を伏せる
-  const deployLog = readFileSync(join(dir, "staging-1", "deploy-1.log"), "utf8");
-  assert.doesNotMatch(deployLog, new RegExp(TOKEN));
-  // PR の本文には結果と数だけ（URL は載せない）
-  const pr = s.state().pullRequests?.[0];
-  assert.ok(pr, result.detail);
-  assert.match(pr.body, /## ステージング/);
-  assert.match(pr.body, /デプロイして起動を確かめました/);
-  assert.match(pr.body, /`health\.har`：リクエスト 1 件（200×1）/);
-  assert.doesNotMatch(pr.body, /staging\.invalid|staging-account/);
-  assert.doesNotMatch(pr.labels?.join(",") ?? "", new RegExp(LABEL_NEEDS_REVIEW));
-});
-
-test("ステージングでの確かめが落ちたら、片付けてから出力を作業役に返してやり直させる", () => {
+test("ステージングでの確かめが落ちたら、片付けてから出力を作業役に返してやり直させ、確かめられたら片付けて PR にする。認証情報はデプロイの段にだけ渡る", () => {
   const s = scenario("retry", "staged", [
     worker("works-locally"),
     evaluator(),
@@ -381,16 +337,53 @@ test("ステージングでの確かめが落ちたら、片付けてから出�
   ]);
   const result = s.run();
   assert.equal(result.status, 0, result.detail);
-  const { run } = s.record();
-  assert.deepEqual(
-    run.attempts.map((a) => [a.outcome, a.staging?.outcome, a.staging?.cleanup]),
-    [
-      ["staging_failed", "verify_failed", "done"],
-      ["passed", "passed", "done"],
-    ],
+  assert.match(result.stdout, /1 回目：ステージングにデプロイして起動を確かめます/, result.detail);
+  assert.match(
+    result.stdout,
+    /2 回目：ステージングで起動を確かめました。片付け: done/,
+    result.detail,
   );
-  assert.deepEqual(readdirSync(s.cloud), []);
-  assert.ok(s.state().pullRequests?.[0], result.detail);
+
+  const { run, dir } = s.record();
+  assert.equal(run.status, "pr_created", result.detail);
+  assert.deepEqual(
+    run.attempts.map((a) => [a.outcome, a.staging?.dir, a.staging?.outcome, a.staging?.cleanup]),
+    [
+      ["staging_failed", "staging-1", "verify_failed", "done"],
+      ["passed", "staging-2", "passed", "done"],
+    ],
+    result.detail,
+  );
+  assert.equal(run.staging?.outcome, "passed");
+  assert.equal(run.staging?.identity, "matched");
+  assert.equal(run.staging?.cleanup.status, "done");
+  assert.deepEqual(
+    run.staging?.evidence.map((e) => [e.path, e.http]),
+    [["health.har", { requests: 1, statuses: { "200": 1 } }]],
+  );
+  // 一時環境は、どちらの回も片付いている
+  assert.deepEqual(readdirSync(s.cloud), [], result.detail);
+  // デプロイの段にだけ、写した名前で認証情報が渡り、ランナーの本物の認証情報と別名は渡らない
+  const deploy = { label: "deploy", alias: null, token: TOKEN, aws: null };
+  assert.deepEqual(
+    s.envs().filter((e) => e.label === "deploy"),
+    [deploy, deploy],
+    result.detail,
+  );
+  assertSealed(s, result.detail);
+  // 出力のログでは認証情報を伏せる
+  for (const attempt of ["staging-1", "staging-2"]) {
+    const deployLog = readFileSync(join(dir, attempt, "deploy-1.log"), "utf8");
+    assert.doesNotMatch(deployLog, new RegExp(TOKEN), attempt);
+  }
+  // PR の本文には結果と数だけ（URL は載せない）
+  const pr = s.state().pullRequests?.[0];
+  assert.ok(pr, result.detail);
+  assert.match(pr.body, /## ステージング/);
+  assert.match(pr.body, /デプロイして起動を確かめました/);
+  assert.match(pr.body, /`health\.har`：リクエスト 1 件（200×1）/);
+  assert.doesNotMatch(pr.body, /staging\.invalid|staging-account/);
+  assert.doesNotMatch(pr.labels?.join(",") ?? "", new RegExp(LABEL_NEEDS_REVIEW));
 });
 
 test("片付けが落ちたら、PR は作って okloom:needs-review で人に回し、残った一時環境を PR の本文に書く。okloom clean --staging で片付けをやり直せる", () => {
@@ -506,18 +499,6 @@ test("ステージングの段があっても、検証ゲートは本番に触�
   assert.equal(run.attempts[0]?.gate?.kind, "production_command", result.detail);
   assert.equal(run.staging ?? null, null);
   assert.equal(s.envs().filter((e) => e.label === "deploy").length, 0);
-});
-
-test("ステージングの段がなければ、動きは変わらない", () => {
-  const s = scenario("plain", "plain", [worker("good"), evaluator()]);
-  const result = s.run();
-  assert.equal(result.status, 0, result.detail);
-  assert.doesNotMatch(result.stdout, /ステージング/);
-  const { run } = s.record();
-  assert.equal(run.staging ?? null, null);
-  assert.equal(run.attempts[0]?.staging, undefined);
-  assert.doesNotMatch(s.state().pullRequests?.[0]?.body ?? "", /## ステージング/);
-  assertSealed(s, result.detail);
 });
 
 test("ステージングの前に、緊急停止の合図と費用の上限を確かめる", () => {

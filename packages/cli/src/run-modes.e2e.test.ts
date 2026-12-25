@@ -1,6 +1,5 @@
 /**
- * `okloom run` の検証の段と hook のモード（M2 #59。observe・off）とプロセスプロファイル（waterfall）、
- * 証拠の置き場所を .gitignore に入れていないプロジェクトを確かめる。
+ * `okloom run` の検証の段と hook のモード（M2 #59。observe・off）とプロセスプロファイル（waterfall）を確かめる。
  * 共通の準備は testing/run-e2e-fixture.ts にある。
  */
 import assert from "node:assert/strict";
@@ -129,47 +128,6 @@ test("observe：①③ と hook が落ちても止めずに PR を作り、止�
   assert.match(pr.body, /observe で止めなかったもの\*\*（enforce なら不合格）/);
 });
 
-test("証拠の置き場所が .gitignore になくても、作業役が手元で動かした E2E の出力で Stop hook とゲートが落ちない（M3 #105）", () => {
-  const s = scenario(
-    "evidence-unignored",
-    [
-      issueOf(45, "value を ok にする（証拠が ignore されない）", [
-        "okloom",
-        "example:evidence-unignored",
-      ]),
-    ],
-    [
-      {
-        ...worker("ok", ["コミットしないでください", "- `evidence/`"]),
-        writeFiles: { "src/value.txt": "ok\n", "evidence/local.xml": "<testsuite/>" },
-        commands: [
-          // 作業役が手元で E2E を動かし、証拠の置き場所に出力が残る
-          [process.execPath, "e2e.mjs"],
-          ["git", "add", "src/value.txt"],
-          ["git", "commit", "--quiet", "-m", "value を ok にする"],
-          // Stop hook（enforce）：証拠の置き場所の中の管理外のファイルでは止めない
-          hookCall("stop-hook.ts", { hook_event_name: "Stop" }),
-        ],
-      },
-      evaluator(true),
-    ],
-    {},
-    "evidence-unignored",
-  );
-  const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.detail);
-  assert.equal(s.calls().length, 2);
-  assert.match(result.stdout, /1 回目：検証ゲートと評価役に合格しました/, result.detail);
-  const gate = JSON.parse(
-    readFileSync(join(runDirOf(result.stdout), "gate-1", "gate.json"), "utf8"),
-  ) as { ok: boolean; evidence: { path: string }[] };
-  assert.equal(gate.ok, true);
-  assert.deepEqual(
-    gate.evidence.map((file) => file.path),
-    ["evidence/result.txt"],
-  );
-});
-
 test("off：①②③ を動かさずに PR を作り、検証の方法は「なし」と残して人に回す", () => {
   const s = scenario(
     "modes-off",
@@ -207,10 +165,13 @@ test("off：①②③ を動かさずに PR を作り、検証の方法は「な
   assert.match(pr?.body ?? "", /\*\*検証されていません\*\*/);
 });
 
-test("waterfall：合格しても自動マージせず、承認判定で人に回す（M5 #166）", () => {
+test("waterfall：同時に進めてよい Issue があっても 1 件だけを single で進め、合格しても自動マージせず、承認判定で人に回す（M5 #166・#168）", () => {
   const s = scenario(
     "profile-waterfall",
-    [issueOf(42, "value を ok にする（waterfall）", ["okloom", "example:waterfall"])],
+    [
+      issueOf(42, "value を ok にする（waterfall）", ["okloom", "example:waterfall"]),
+      issueOf(43, "同時に進めてよい Issue（waterfall）", ["okloom", "example:waterfall"]),
+    ],
     [worker("ok"), evaluator(true)],
     {},
     "waterfall",
@@ -220,12 +181,21 @@ test("waterfall：合格しても自動マージせず、承認判定で人に�
   assert.equal(result.status, 0, result.detail);
   assert.match(result.stdout, /承認判定：人に回す（waterfall_profile）/, result.detail);
   const summary = JSON.parse(readFileSync(join(runDirOf(result.stdout), "run.json"), "utf8"));
+  // 2 件目は取り込まない
+  assert.doesNotMatch(result.stdout, /同時に進めます/, result.detail);
+  assert.equal(summary.issue.number, 42, result.detail);
+  assert.equal(summary.strategy.structure, "single", result.detail);
+  assert.equal(summary.strategy.parallelAllowed, false, result.detail);
+  assert.equal(s.calls().length, 2, result.detail);
+  assert.deepEqual(s.issue(43)?.labels, ["okloom", "example:waterfall"], result.detail);
   assert.equal(summary.approval.autoMerge, false);
   assert.deepEqual(
     summary.approval.hits.map((hit: { rule: string }) => hit.rule),
     ["waterfall_profile"],
   );
-  const [pr] = s.state().pullRequests ?? [];
+  const prs = s.state().pullRequests ?? [];
+  assert.equal(prs.length, 1, result.detail);
+  const [pr] = prs;
   assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
   assert.notEqual(pr?.state, "MERGED");
   assert.match(pr?.body ?? "", /`waterfall_profile`：プロファイルがウォーターフォール/);

@@ -21,22 +21,18 @@ import {
 import {
   codeWorker,
   project,
-  sandboxed,
   skipUnlessActive,
+  skipWhereUnsupported,
 } from "./testing/sandbox-stages-e2e-fixture.ts";
 
-test("sandbox.outside の段は外で動かし、記録して人に回す（#372）", (t) => {
+test("sandbox.outside の段は外で動かし、記録して人に回す（#372）", {
+  skip: skipWhereUnsupported,
+}, (t) => {
   const { f, run: start, probes } = project("outside", { outside: ["perf", "complexity"] });
   const result = start(2, [codeWorker(f, false), evaluator]);
   const run = runOf(f, 2);
   const list = probes();
   const detail = `${list.map((p) => JSON.stringify(p)).join("\n")}\n${result.detail}`;
-  if (!sandboxed) {
-    // 効かない OS では外で動かしたことに数えない（効かない理由だけを残す）
-    assert.equal(run.sandbox?.status, "unavailable", detail);
-    assert.deepEqual(run.sandbox?.commands, [], detail);
-    return;
-  }
   if (skipUnlessActive(t, run, detail)) return;
   assert.equal(result.status, 0, detail);
   const insideOf = (stage: string) =>
@@ -54,11 +50,9 @@ test("sandbox.outside の段は外で動かし、記録して人に回す（#372
   assert.deepEqual(f.state().pullRequests?.[0]?.labels, [LABEL_NEEDS_REVIEW], detail);
 });
 
-test("ベースの check がサンドボックスの中で動かなければ、作業役を起動せずに、ベースが壊れているとは限らないことを添えて人に回す（#372）", (t) => {
-  if (!sandboxed) {
-    t.skip("この OS ではサンドボックスが効かないので、中で落ちる場面を作れません");
-    return;
-  }
+test("ベースの check がサンドボックスの中で動かなければ、作業役を起動せずに、ベースが壊れているとは限らないことを添えて人に回す（#372）", {
+  skip: skipWhereUnsupported,
+}, (t) => {
   const { f, run: start } = project(
     "base-check",
     {},

@@ -82,7 +82,12 @@ export const BASE_LIST = ["line-1", "keep", "line-2", "keep", "line-3", "keep", 
   "\n",
 );
 
-export function fixture(name: string, config: Record<string, unknown> = {}) {
+/** files は、シナリオのディレクトリを受け取り、最初のコミットに足すファイルを返す */
+export function fixture(
+  name: string,
+  config: Record<string, unknown> = {},
+  files: (dir: string) => Record<string, string> = () => ({}),
+) {
   const dir = join(workDir, name);
   const seed = join(dir, "seed");
   const remote = join(dir, "remote.git");
@@ -109,6 +114,7 @@ export function fixture(name: string, config: Record<string, unknown> = {}) {
     "app/check.mjs": CHECK,
     "app/e2e.mjs": E2E,
     "app/src/list.txt": BASE_LIST,
+    ...files(dir),
   });
   git(["add", "-A"], seed);
   git(["commit", "--quiet", "-m", "init"], seed);

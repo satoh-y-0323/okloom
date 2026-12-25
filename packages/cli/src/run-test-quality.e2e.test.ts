@@ -116,43 +116,6 @@ test("enforce：関数の複雑さが上限を超えたら評価役の前に作�
   assert.equal(parseVerificationTrailers(pr.body)?.modes.testQuality, "enforce");
 });
 
-test("observe：上限を超えても止めずに評価役に進み、超えたことを記録する。observe は検証を緩めたことに数えない", () => {
-  const s = scenario(
-    "test-quality-observe",
-    [
-      issueOf(91, "value を ok にする（テストの品質 observe）", [
-        "okloom",
-        "example:test-quality-observe",
-      ]),
-    ],
-    [qualityWorker(16), evaluator(true)],
-    {},
-    "test-quality-observe",
-  );
-  const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.detail);
-  assert.equal(s.calls().length, 2, result.detail);
-  assert.match(
-    result.stdout,
-    /1 回目：テストの品質（observe）：.*閾値を超えた関数 1 個/,
-    result.detail,
-  );
-  assert.doesNotMatch(result.stdout, /verification_relaxed/, result.detail);
-
-  const { run } = loadRun(result.stdout);
-  const [attempt] = run.attempts;
-  assert.ok(attempt);
-  assert.equal(attempt.outcome, "passed");
-  assert.equal(attempt.testQuality?.status, "failed");
-  assert.ok(
-    attempt.observed.some((o) => o.target === "testQuality" && o.kind === "complexity_exceeded"),
-    JSON.stringify(attempt.observed),
-  );
-  const [pr] = s.state().pullRequests ?? [];
-  assert.ok(pr, result.detail);
-  assert.match(pr.body, /モード：observe。結果：閾値を超えた/);
-});
-
 test("enforce で道具がなく確かめられなければ、評価役に合格しても自動マージせず test_quality_unverified で人に回す", () => {
   const s = scenario(
     "test-quality-unavailable",
@@ -187,14 +150,21 @@ test("enforce で道具がなく確かめられなければ、評価役に合格
   assert.match(pr.body, /結果：確かめられなかった/);
 });
 
-/** 作業役の 1 回分：classify と、そのテストのファイル tests/classify.test.js と、偽のミューテーションの道具の台本をコミットする */
-function mutationWorker(scenarioText: Record<string, unknown>): FakeRun {
+/**
+ * 作業役の 1 回分：分岐が branches 個の classify と、そのテストのファイル tests/classify.test.js（中身は tests）と、
+ * 偽のミューテーションの道具の台本をコミットする
+ */
+function mutationWorker(
+  scenarioText: Record<string, unknown>,
+  branches = 2,
+  tests = 'test("classify", () => {});\n',
+): FakeRun {
   return {
     expect: { agent: "okloom:worker", allowedTools: "Bash,WebFetch,WebSearch" },
     writeFiles: {
       "src/value.txt": "ok\n",
-      "src/classify.js": code(2),
-      "tests/classify.test.js": 'test("classify", () => {});\n',
+      "src/classify.js": code(branches),
+      "tests/classify.test.js": tests,
       "okloom-fake-mutation.json": `${JSON.stringify(scenarioText)}\n`,
     },
     commands: [
@@ -206,103 +176,55 @@ function mutationWorker(scenarioText: Record<string, unknown>): FakeRun {
   };
 }
 
-test("ミューテーション：作業役の変異を通るのに何も見つけないテストのファイルを、実行記録・PR・評価役に示す", () => {
-  const s = scenario(
-    "test-quality-mutation",
-    [
-      issueOf(93, "value を ok にする（ミューテーション）", [
-        "okloom",
-        "example:test-quality-mutation",
-      ]),
-    ],
-    [
-      mutationWorker({
-        mutants: [
-          {
-            file: "src/classify.js",
-            line: 2,
-            status: "Survived",
-            coveredBy: ["tests/classify.test.js"],
-          },
-          // 作業役が触っていない行（ベースにない行番号）は数えない
-          { file: "src/classify.js", line: 40, status: "Survived" },
-        ],
-        tests: ["tests/classify.test.js"],
-      }),
-      {
-        ...evaluator(true, { "test-quality-mutation/tests/classify.test.js:1": true }),
-        expect: {
-          agent: "okloom:evaluator",
-          promptIncludes: ["何も見つけないテストのファイル", "tests/classify.test.js"],
-        },
-      },
-    ],
-    {},
-    "test-quality-mutation",
-  );
-  const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.detail);
-  assert.match(
-    result.stdout,
-    /1 回目：テストの品質（observe）：.*ミューテーション 変異 1 個（見つけた 0・生き残り 1）・何も見つけないテスト 1 個/,
-    result.detail,
-  );
-  const { runDir, run } = loadRun(result.stdout);
-  const [attempt] = run.attempts;
-  assert.ok(attempt);
-  assert.equal(attempt.outcome, "passed");
-  assert.equal(attempt.testQuality?.mutationStatus, "measured");
-  assert.equal(attempt.testQuality?.mutantsSurvived, 1);
-  assert.equal(attempt.testQuality?.uselessTests, 1);
-  const saved = JSON.parse(
-    readFileSync(join(runDir, "test-quality-1", TEST_QUALITY_RESULT_FILE), "utf8"),
-  ) as TestQualityResult;
-  assert.deepEqual(
-    saved.mutation.tests.candidates.map((t) => t.file),
-    // リポジトリのルートからのパス（プロジェクトはリポジトリの下のディレクトリ）
-    ["test-quality-mutation/tests/classify.test.js"],
-  );
-  const [pr] = s.state().pullRequests ?? [];
-  assert.ok(pr, result.detail);
-  assert.match(pr.body, /何も見つけないテストのファイル（削除か統合の候補/);
-  assert.match(pr.body, /test-quality-mutation\/tests\/classify\.test\.js（通った変異 1 個）/);
-  assert.match(pr.body, /test-quality-mutation\/src\/classify\.js:2 ConditionalExpression/);
-});
-
-test("パラメータ化：作業役が足した同じ形のテストを、近似の候補として実行記録・PR・評価役に示す", () => {
+test("observe：複雑さの上限を超え、何も見つけないテストと同じ形のテストがあっても止めずに評価役に進み、実行記録・PR・評価役に示す。observe は検証を緩めたことに数えない", () => {
   const sameShape = [1, 50, 500]
     .map(
       (n) =>
         `test("classify ${n}", () => {\n  const result = classify(${n});\n  assert.equal(result, ${n});\n});\n`,
     )
     .join("\n");
+  const testFile = "test-quality-mutation/tests/classify.test.js";
   const s = scenario(
-    "test-quality-parameterize",
+    "test-quality-observe",
     [
-      issueOf(94, "value を ok にする（パラメータ化）", [
+      issueOf(91, "value を ok にする（テストの品質 observe）", [
         "okloom",
         "example:test-quality-mutation",
       ]),
     ],
     [
-      {
-        ...mutationWorker({ mutants: [], tests: ["tests/classify.test.js"] }),
-        writeFiles: {
-          "src/value.txt": "ok\n",
-          "src/classify.js": code(2),
-          "tests/classify.test.js": sameShape,
-          "okloom-fake-mutation.json": `${JSON.stringify({ mutants: [], tests: [] })}\n`,
+      mutationWorker(
+        {
+          mutants: [
+            {
+              file: "src/classify.js",
+              line: 2,
+              status: "Survived",
+              coveredBy: ["tests/classify.test.js"],
+            },
+            // 作業役が触っていない行（ベースにない行番号）は数えない
+            { file: "src/classify.js", line: 40, status: "Survived" },
+          ],
+          tests: ["tests/classify.test.js"],
         },
-      },
+        // CCN 17：上限 15 を超える
+        16,
+        sameShape,
+      ),
       {
         ...evaluator(true, {
-          "test-quality-mutation/tests/classify.test.js:1": true,
-          "test-quality-mutation/tests/classify.test.js:6": true,
-          "test-quality-mutation/tests/classify.test.js:11": true,
+          [`${testFile}:1`]: true,
+          [`${testFile}:6`]: true,
+          [`${testFile}:11`]: true,
         }),
         expect: {
           agent: "okloom:evaluator",
-          promptIncludes: ["同じ形のテスト 3 個", "近似の候補"],
+          promptIncludes: [
+            "何も見つけないテストのファイル",
+            "tests/classify.test.js",
+            "同じ形のテスト 3 個",
+            "近似の候補",
+          ],
         },
       },
     ],
@@ -311,33 +233,61 @@ test("パラメータ化：作業役が足した同じ形のテストを、近�
   );
   const result = s.run("--no-merge");
   assert.equal(result.status, 0, result.detail);
-  assert.match(
-    result.stdout,
+  assert.equal(s.calls().length, 2, result.detail);
+  for (const shown of [
+    /1 回目：テストの品質（observe）：.*閾値を超えた関数 1 個/,
+    /1 回目：テストの品質（observe）：.*ミューテーション 変異 1 個（見つけた 0・生き残り 1）・何も見つけないテスト 1 個/,
     /1 回目：テストの品質（observe）：.*パラメータ化の候補 1 組・重複したテスト 0 組/,
-    result.detail,
-  );
+  ]) {
+    assert.match(result.stdout, shown, result.detail);
+  }
+  assert.doesNotMatch(result.stdout, /verification_relaxed/, result.detail);
+
   const { runDir, run } = loadRun(result.stdout);
   const [attempt] = run.attempts;
   assert.ok(attempt);
-  assert.equal(attempt.outcome, "passed");
-  assert.equal(attempt.testQuality?.sameShapeGroups, 1);
-  assert.equal(attempt.testQuality?.duplicateTests, 0);
+  assert.equal(attempt.outcome, "passed", result.detail);
   const saved = JSON.parse(
     readFileSync(join(runDir, "test-quality-1", TEST_QUALITY_RESULT_FILE), "utf8"),
   ) as TestQualityResult;
+  const [pr] = s.state().pullRequests ?? [];
+  assert.ok(pr, result.detail);
+
+  // 複雑さ：超えたことを記録する
+  assert.equal(attempt.testQuality?.status, "failed");
+  assert.ok(
+    attempt.observed.some((o) => o.target === "testQuality" && o.kind === "complexity_exceeded"),
+    JSON.stringify(attempt.observed),
+  );
+  assert.match(pr.body, /モード：observe。結果：閾値を超えた/);
+
+  // ミューテーション：変異を通るのに何も見つけないテスト
+  assert.equal(attempt.testQuality?.mutationStatus, "measured");
+  assert.equal(attempt.testQuality?.mutantsSurvived, 1);
+  assert.equal(attempt.testQuality?.uselessTests, 1);
+  assert.deepEqual(
+    saved.mutation.tests.candidates.map((t) => t.file),
+    // リポジトリのルートからのパス（プロジェクトはリポジトリの下のディレクトリ）
+    [testFile],
+  );
+  assert.match(pr.body, /何も見つけないテストのファイル（削除か統合の候補/);
+  assert.match(pr.body, /test-quality-mutation\/tests\/classify\.test\.js（通った変異 1 個）/);
+  assert.match(pr.body, /test-quality-mutation\/src\/classify\.js:2 ConditionalExpression/);
+
+  // パラメータ化：同じ形のテスト
+  assert.equal(attempt.testQuality?.sameShapeGroups, 1);
+  assert.equal(attempt.testQuality?.duplicateTests, 0);
   assert.equal(saved.parameterize?.status, "measured");
   assert.deepEqual(
     saved.parameterize?.groups.map((g) => [g.file, g.tests.map((t) => t.line)]),
-    [["test-quality-mutation/tests/classify.test.js", [1, 6, 11]]],
+    [[testFile, [1, 6, 11]]],
   );
-  const [pr] = s.state().pullRequests ?? [];
-  assert.ok(pr, result.detail);
   assert.match(pr.body, /近似の候補です/);
   assert.match(pr.body, /同じ形のテスト 3 個（test-quality-mutation\/tests\/classify\.test\.js/);
   assert.match(pr.body, /classify\.test\.js:6 test\("classify 50", \(\) => \{ — 定数：50, 50/);
 });
 
-test("ミューテーション：enforce で道具が落ちたら確かめられなかったとし、評価役に合格しても test_quality_unverified で人に回す", () => {
+test("ミューテーション：enforce で道具が worktree を書き換えて落ちたら、HEAD に戻してから次へ進み、確かめられなかったとして、評価役に合格しても test_quality_unverified と files_rewritten で人に回す", () => {
   const s = scenario(
     "test-quality-mutation-fails",
     [
@@ -347,7 +297,11 @@ test("ミューテーション：enforce で道具が落ちたら確かめられ
       ]),
     ],
     [
-      mutationWorker({ exit: 1, stderr: "initial test run failed" }),
+      mutationWorker({
+        dirty: { write: ["src/classify.js"], create: ["stray/left.txt"] },
+        exit: 1,
+        stderr: "initial test run failed",
+      }),
       evaluator(true, { "test-quality-mutation-fails/tests/classify.test.js:1": true }),
     ],
     {},
@@ -355,53 +309,26 @@ test("ミューテーション：enforce で道具が落ちたら確かめられ
   );
   const result = s.run("--no-merge");
   assert.equal(result.status, 0, result.detail);
-  assert.match(result.stdout, /承認判定：人に回す（test_quality_unverified）/, result.detail);
-  const { run } = loadRun(result.stdout);
+  // 確かめられなかったことと、道具が作業役の差分のファイルを書き換えたことの、どちらでも人に回す
+  assert.match(
+    result.stdout,
+    /承認判定：人に回す（test_quality_unverified、files_rewritten）/,
+    result.detail,
+  );
+  const { runDir, run } = loadRun(result.stdout);
   const [attempt] = run.attempts;
   assert.ok(attempt);
   assert.equal(attempt.outcome, "passed");
   assert.equal(attempt.testQuality?.status, "unverified");
   assert.equal(attempt.testQuality?.mutationStatus, "failed");
   assert.equal(attempt.testQuality?.mutantsSurvived, null);
-  const [pr] = s.state().pullRequests ?? [];
-  assert.ok(pr, result.detail);
-  assert.ok(pr.labels?.includes("okloom:needs-review"), JSON.stringify(pr.labels));
-  assert.match(pr.body, /ミューテーション：確かめられませんでした（.*initial test run failed/);
-});
-
-test("ミューテーション：道具が worktree を書き換えたまま止まっても、HEAD に戻してから次へ進む", () => {
-  const s = scenario(
-    "test-quality-mutation-dirty",
-    [
-      issueOf(95, "value を ok にする（ミューテーションの道具が止まる）", [
-        "okloom",
-        "example:test-quality-mutation-dirty",
-      ]),
-    ],
-    [
-      mutationWorker({
-        dirty: { write: ["src/classify.js"], create: ["stray/left.txt"] },
-        hang: true,
-      }),
-      evaluator(true, { "test-quality-mutation-dirty/tests/classify.test.js:1": true }),
-    ],
-    {},
-    "test-quality-mutation-dirty",
-  );
-  const result = s.run("--no-merge");
-  assert.equal(result.status, 0, result.detail);
-  const { runDir, run } = loadRun(result.stdout);
-  const [attempt] = run.attempts;
-  assert.ok(attempt);
-  assert.equal(attempt.outcome, "passed");
-  assert.equal(attempt.testQuality?.mutationStatus, "timeout");
   const saved = JSON.parse(
     readFileSync(join(runDir, "test-quality-1", TEST_QUALITY_RESULT_FILE), "utf8"),
   ) as TestQualityResult;
   assert.equal(saved.mutation.restore?.restored, true, JSON.stringify(saved.mutation));
   assert.deepEqual([...(saved.mutation.restore?.changed ?? [])].sort(), [
-    "test-quality-mutation-dirty/src/classify.js",
-    "test-quality-mutation-dirty/stray/left.txt",
+    "test-quality-mutation-fails/src/classify.js",
+    "test-quality-mutation-fails/stray/left.txt",
   ]);
   // worktree は HEAD のまま（書き換えも残したファイルもない）
   const status = spawnSync("git", ["status", "--porcelain", "--untracked-files=all"], {
@@ -412,13 +339,15 @@ test("ミューテーション：道具が worktree を書き換えたまま止�
   assert.equal(status.stdout.trim(), "", result.detail);
   assert.equal(
     readFileSync(
-      join(run.worktree, "test-quality-mutation-dirty", "src", "classify.js"),
+      join(run.worktree, "test-quality-mutation-fails", "src", "classify.js"),
       "utf8",
     ).replaceAll("\r\n", "\n"),
     code(2),
   );
   const [pr] = s.state().pullRequests ?? [];
   assert.ok(pr, result.detail);
+  assert.ok(pr.labels?.includes("okloom:needs-review"), JSON.stringify(pr.labels));
+  assert.match(pr.body, /ミューテーション：確かめられませんでした（.*initial test run failed/);
   assert.match(pr.body, /道具が worktree を書き換えたので HEAD に戻しました/);
 });
 

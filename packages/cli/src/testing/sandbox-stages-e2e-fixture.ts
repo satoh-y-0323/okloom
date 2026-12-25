@@ -27,6 +27,15 @@ import {
 
 /** srt が効く OS か */
 export const sandboxed = process.platform === "linux" || process.platform === "darwin";
+/**
+ * 効かない OS（Windows のネイティブ）でテストを飛ばす、node:test の skip。どの場面でも包まずに同じ守りで進むので、
+ * 効かないときの動き（理由が残る・外で動かしたことに数えない・srt の版を見ない・ログインを更新しない・自動マージまで
+ * 進む）は、代表の run-sandbox.e2e.test.ts と run-sandbox-stages.e2e.test.ts だけで確かめる（#457）。
+ * Linux で srt が動かないときに飛ばすかは、ここではなく skipUnlessActive が決める
+ */
+export const skipWhereUnsupported: string | false = sandboxed
+  ? false
+  : "この OS ではサンドボックスが効かない（効かないときの動きは run-sandbox と run-sandbox-stages の E2E で確かめる）";
 /** サンドボックスの外の書き込み先。Okloom のリポジトリの直下 */
 export const outsideFile = join(
   fileURLToPath(new URL("../../../..", import.meta.url)),

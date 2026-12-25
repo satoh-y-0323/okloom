@@ -1,8 +1,9 @@
 /**
  * 作業役のサンドボックス（sandbox.ts。docs/decisions.md「#372」）の、作業役の後の段の E2E。性能の比較・テストの品質の道具
  * （複雑さとミューテーション）・自動マージの前と後の検証ゲートのやり直し・作業役の前のベースの check を、偽の道具で動かし、
- * どの段でも外への書き込みと許していない接続が止まることを確かめる。Windows では、効かない理由が残り、いまの守りでマージまで
- * 進むことを確かめる。人に回る場面は run-sandbox-stages-human.e2e.test.ts
+ * どの段でも外への書き込みと許していない接続が止まることを確かめる。Windows では、効かない理由が残り、設定の sandbox.outside
+ * の段も外で動かしたことに数えず、いまの守りでマージまで進むことを確かめる（Windows で飛ばすほかの
+ * run-sandbox*.e2e.test.ts の代表。#457）。人に回る場面は run-sandbox-stages-human.e2e.test.ts
  */
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
@@ -18,7 +19,15 @@ import {
 } from "./testing/sandbox-stages-e2e-fixture.ts";
 
 test("性能の比較・テストの品質の道具・自動マージの前と後のやり直し・ベースの check は、外に書けず、許していない接続先に接続できない（#372）", (t) => {
-  const { f, run: start, probes } = project("stages");
+  const {
+    f,
+    run: start,
+    probes,
+  } = project(
+    "stages",
+    // 効かない OS では、外で動かす段の設定があっても人に回さないことも確かめる
+    sandboxed ? {} : { outside: ["perf", "complexity"] },
+  );
   f.sideCommit({ "app/src/other.txt": "other\n" });
   const result = start(1, [codeWorker(f, true), evaluator]);
   const run = runOf(f, 1);
@@ -40,6 +49,8 @@ test("性能の比較・テストの品質の道具・自動マージの前と�
     assert.equal(run.sandbox?.status, "unavailable", detail);
     assert.match(run.sandbox?.reason ?? "", /Windows のネイティブでは効きません/, detail);
     assert.equal(run.perf?.sandbox, "off", detail);
+    assert.deepEqual(run.sandbox?.commands, [], detail);
+    assert.deepEqual(run.approval?.hits, [], detail);
     assert.ok(list.every((p) => !p.inside && p.caches.every((c) => !toolPlace(c))));
     return;
   }

@@ -3,7 +3,8 @@
  * modes.sandbox を enforce にし、偽の claude をランナーが srt で包んで起動する。macOS と Linux では、作業役のコマンドが
  * worktree の外（Okloom のリポジトリ）と git の hooks に書けず、許していない接続先（example.com）に接続できず、
  * worktree の中と一時ディレクトリには書けることと、検証ゲートのコマンドも包まれたことを run.json の sandbox で確かめる。
- * Windows では、効かない理由が記録され、いまの守りで合格まで進むことを確かめる。
+ * Windows では、効かない理由が記録され、いまの守りで合格まで進むこと・違う版の srt が入っていても警告せず人に回さない
+ * こと（#382）・ログインを更新しないことを確かめる。Windows で飛ばすほかの run-sandbox*.e2e.test.ts の代表（#457）。
  * Linux で srt に要る道具（bubblewrap・socat・ripgrep）がない手元の機械では飛ばす（CI は道具を入れて必ず動かす）
  */
 import assert from "node:assert/strict";
@@ -27,6 +28,7 @@ import { openSandbox } from "./sandbox.ts";
 import { cliEntry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import { e2eProjectsDir } from "./testing/e2e-projects-dir.ts";
 import type { FakeRun, FakeTry } from "./testing/fake-claude.ts";
+import { cliWithFakeSrt } from "./testing/fake-srt.ts";
 import { isolatedHome } from "./testing/isolated-home.ts";
 
 const baseEnv = (() => {
@@ -247,6 +249,8 @@ test("サンドボックス：作業役のコマンドは外に書けず、許�
   const script = join(workDir, "claude-script.json");
   writeFileSync(script, JSON.stringify({ runs: [worker, evaluator] }));
   const result = runCli(["run", "--local"], {
+    // 効かない OS では、確かめた版と違う srt を置いて、版を見ないことも確かめる（#382）
+    ...(sandboxed ? {} : { entry: cliWithFakeSrt("unsupported", "0.0.99") }),
     cwd: join(repo, "app"),
     logs: fakeLogs({ script }),
     env: {
@@ -257,6 +261,8 @@ test("サンドボックス：作業役のコマンドは外に書けず、許�
       OKLOOM_CLAUDE: fakeClaude,
       OKLOOM_FAKE_CLAUDE_SCRIPT: script,
       OKLOOM_PLUGIN_DIR: plugin,
+      // 効いていれば更新が要るログイン。効かない OS では、起動の前の更新をしない
+      ...(sandboxed ? {} : { OKLOOM_FAKE_CLAUDE_AUTH_METHOD: "claude.ai" }),
     },
   });
   const loaded = readRunRecords(runsDirOf(repo)).runs.find((r) => r.run.issue.number === 1);
@@ -274,6 +280,22 @@ test("サンドボックス：作業役のコマンドは外に書けず、許�
       result.detail,
     );
     assert.equal(record?.status, "pr_created", result.detail);
+    assert.deepEqual(sandbox.commands, [], result.detail);
+    // srt の版を見ない。違う版でも、警告せず、サンドボックスを理由に人に回さない
+    assert.equal(sandbox.srt, undefined, result.detail);
+    assert.ok(!result.stderr.includes("0.0.99"), result.detail);
+    assert.deepEqual(
+      record?.approval?.hits.filter((hit) => hit.rule.startsWith("sandbox_")),
+      [],
+      result.detail,
+    );
+    // ログインを更新せず、認証の種類も聞かない
+    assert.equal(record?.loginRefreshes, undefined, result.detail);
+    const launches = readFileSync(`${script}.launches.jsonl`, "utf8")
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => (JSON.parse(line) as { args: string[] }).args[0]);
+    assert.ok(launches.length > 0 && !launches.includes("auth"), launches.join(" "));
     return;
   }
   if (sandbox.status === "unavailable" && process.env.CI === undefined) {

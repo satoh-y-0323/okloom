@@ -19,12 +19,10 @@ import {
   runOf,
   worker,
 } from "./testing/merge-e2e-fixture.ts";
+import { skipWhereUnsupported } from "./testing/sandbox-stages-e2e-fixture.ts";
 
 test("止めた書き込みの記録が 1 件もなくても、setup の出力から、書けなかった場所と直し方を示す（#407）", {
-  skip:
-    process.platform !== "linux" && process.platform !== "darwin"
-      ? "この OS では srt を使おうとしません"
-      : false,
+  skip: skipWhereUnsupported,
 }, () => {
   const config = {
     ...configOf("example:app"),
