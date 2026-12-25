@@ -47,7 +47,7 @@ const owner = (runId: string, by: string | null = null): LockOwner => ({
   by,
 });
 
-test("origin の印：1 つの clone だけが取れ、ほかの clone は持ち主を読める。放すと取れる", () => {
+test("origin の印：1 つの clone だけが取れ、ほかの clone は持ち主を読める。放すと取れる", async () => {
   const { remote, a, b } = clones("basic");
   const name = claimLockName(7);
   const first = originLocks(a).tryTake(name, owner("run-a", "alice"));
@@ -62,12 +62,12 @@ test("origin の印：1 つの clone だけが取れ、ほかの clone は持ち
   );
   assert.equal(git(["branch", "--list"], remote), "");
 
-  if (first.kind === "taken") first.release();
+  if (first.kind === "taken") await first.release();
   assert.equal(originLocks(b).holder(name), undefined);
   const third = originLocks(b).tryTake(name, owner("run-b"));
   assert.equal(third.kind, "taken");
   // 自分の印でなければ放しても消えない（a の放す関数は、b の印を消さない）
-  if (first.kind === "taken") first.release();
+  if (first.kind === "taken") await first.release();
   assert.deepEqual(originLocks(a).holder(name), owner("run-b"));
 });
 
@@ -150,7 +150,7 @@ test("順番を待つ：印が消えたら取る。持ち主は 1 回だけ知�
     now: () => clock.now(),
     sleep: async (ms: number) => {
       polls++;
-      if (polls === 2 && held.kind === "taken") held.release();
+      if (polls === 2 && held.kind === "taken") await held.release();
       await clock.sleep(ms);
     },
   };
@@ -164,11 +164,11 @@ test("順番を待つ：印が消えたら取る。持ち主は 1 回だけ知�
   );
   assert.ok(got !== null);
   assert.deepEqual(originLocks(a).holder(MERGE_LOCK_NAME), owner("second"));
-  got.release();
+  await got.release();
   assert.equal(originLocks(a).holder(MERGE_LOCK_NAME), undefined);
 });
 
-test("お試しモードの印：git の共通ディレクトリの下のファイルを排他で作る", () => {
+test("お試しモードの印：git の共通ディレクトリの下のファイルを排他で作る", async () => {
   const dir = join(workDir, "local");
   git(["init", "--quiet", dir], workDir);
   const locks = localLocks(dir);
@@ -180,7 +180,7 @@ test("お試しモードの印：git の共通ディレクトリの下のファ�
     owner: owner("one", "local"),
   });
   assert.match(locks.where(name), /okloom[\\/]locks[\\/]claims[\\/]issue-3$/);
-  if (first.kind === "taken") first.release();
+  if (first.kind === "taken") await first.release();
   assert.equal(locks.holder(name), undefined);
   assert.equal(locks.tryTake(name, owner("two")).kind, "taken");
   assert.equal(locks.remove(name), true);

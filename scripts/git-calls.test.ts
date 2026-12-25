@@ -142,6 +142,8 @@ const DIRECT_ENTRY: Readonly<Record<string, string>> = {
   "pack.ts": "readAtCommit。パックの clone と、使う人のチェックアウト",
   "publishable-evidence.ts": "checkedCwd を通した worktree で、コミットのファイルを ID で読む",
   "stop-hook.ts": "hook は CLI の部品を使えない",
+  "submodules.ts":
+    "サブモジュールの git の設定にあるプログラムを動かさないよう、cat-file でオブジェクトだけを読む",
   "unattended-git.ts": "Okloom が作る専用の git のディレクトリだけを --git-dir で使う",
   "worktree-guard.ts": "確かめてから呼ぶ入り口そのもの",
 };

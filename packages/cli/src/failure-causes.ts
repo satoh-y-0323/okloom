@@ -20,6 +20,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isBaselineCommand } from "./config.ts";
+import { isJudged } from "./gate.ts";
 import { isEnvironmentFailureKind } from "./quarantine.ts";
 import type { AttemptRecord, LoadedRun, RunRecord } from "./records.ts";
 
@@ -117,6 +118,9 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "environment.plugin_outdated": "環境：Claude Code に入っている okloom のプラグインが古い",
   "environment.sandbox_cache_unusable":
     "環境：サンドボックスの依存のキャッシュの置き場所を用意できなかった",
+  "environment.base_setup_failed":
+    "環境：自動マージで、取り込んだ最新のベースの setup が通らなかった",
+  "environment.base_unverified": "環境：マージ後のベースブランチの検証を動かせなかった",
   "environment.sandbox_unsupported":
     "環境：サンドボックスの中では動かないと分かっているもので落ちた",
   "budget.cost": "費用の上限に達した",
@@ -206,12 +210,20 @@ function mergeFailure(run: RunRecord): Cause | null {
   const { merge } = run;
   if (merge === null) return null;
   if (merge.status === "base_failed") {
-    return cause("merge.base_failed", merge.reason ?? "マージ後のベースブランチの検証で落ちた");
+    const detail = merge.reason ?? "マージ後のベースブランチの検証で落ちた";
+    const gate = merge.afterMerge?.gate;
+    // 動かせなかったものは、変更が落ちたとは数えない（#446）。前の版の記録も同じ形
+    return gate !== undefined && !isJudged(gate)
+      ? cause("environment.base_unverified", detail)
+      : cause("merge.base_failed", detail);
   }
   if (merge.status !== "needs_review") return null;
   const last = merge.rounds[merge.rounds.length - 1];
   if (last === undefined || !MERGE_FAILURE_ROUNDS.has(last.outcome)) return null;
   const detail = merge.reason ?? `${last.round} 巡目: ${last.outcome}`;
+  if (last.gate?.kind === "base_setup_failed") {
+    return cause("environment.base_setup_failed", detail);
+  }
   // 失敗した操作と元のエラーの文があれば添える（M7 #286）
   return cause(`merge.${last.outcome}`, last.error === null ? detail : `${detail}: ${last.error}`);
 }

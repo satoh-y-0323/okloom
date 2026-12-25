@@ -9,6 +9,7 @@ import {
   type EvaluationResult,
   type EvaluatorPromptInput,
   evaluatorAllowedTools,
+  evaluatorEnv,
   formatEvaluationFeedback,
   formatEvaluationReport,
   splitCriteria,
@@ -17,6 +18,7 @@ import {
   verdictPasses,
   verdictSchema,
 } from "./evaluator.ts";
+import { READ_SETTINGS } from "./git.ts";
 import { INCIDENT_FIELDS } from "./incident.ts";
 
 test("完了条件を、いちばん外側の箇条書きごとに分ける", () => {
@@ -203,7 +205,7 @@ test("プロンプトは Issue を JSON で、差分をフェンスで埋め込�
     diffStat: " x | 1 +",
     diff: "+```\n+中身\n",
     gateReport: "### 検証ゲート：合格",
-    gate: { skippedStages: [], observed: [] },
+    gate: { skippedStages: [], observed: [], rewrites: [] },
     gateOutDir: "/runs/1/gate-1",
     testCommands: ["npm run check", "npm run e2e"],
   });
@@ -372,7 +374,7 @@ test("記録と違った入力があれば、プロンプトで入力ごとの�
     diffStat: "",
     diff: "",
     gateReport: "### 検証ゲート：合格",
-    gate: { skippedStages: [], observed: [] },
+    gate: { skippedStages: [], observed: [], rewrites: [] },
     gateOutDir: "/runs/1/gate-1",
     testCommands: ["okloom baseline"],
   };
@@ -398,7 +400,7 @@ const promptInput: EvaluatorPromptInput = {
   diffStat: "",
   diff: "",
   gateReport: "### 検証ゲート：合格",
-  gate: { skippedStages: [], observed: [] },
+  gate: { skippedStages: [], observed: [], rewrites: [] },
   gateOutDir: "/runs/1/gate-1",
   testCommands: ["npm run check", "npm run e2e"],
 };
@@ -458,6 +460,7 @@ test("observe で落ちた段を合格と書かず、落ちた段と理由を示
     ...promptInput,
     gate: {
       skippedStages: [],
+      rewrites: [],
       observed: [
         {
           stage: "e2e",
@@ -486,6 +489,7 @@ test("observe で証拠が足りなかった段と、off で動かさなかっ�
     ...promptInput,
     gate: {
       skippedStages: [],
+      rewrites: [],
       observed: [
         {
           stage: "evidence",
@@ -506,10 +510,73 @@ test("observe で証拠が足りなかった段と、off で動かさなかっ�
 
   const off = buildEvaluatorPrompt({
     ...promptInput,
-    gate: { skippedStages: ["check"], observed: [] },
+    gate: { skippedStages: ["check"], observed: [], rewrites: [] },
   });
   assert.match(off, /- ①型・lint・テスト: off なので動かしていません\n- ②E2E: 合格\n/);
   assert.match(off, /合格の根拠にできません/);
+});
+
+test("段が書き換えたファイルは、ベースでも変わると確かめたものだけ変更のせいにしないよう伝え、ほかは確かめさせる（#446）", () => {
+  const clean = buildEvaluatorPrompt(promptInput);
+  assert.doesNotMatch(clean, /検証の段のコマンドが/);
+  assert.match(clean, /管理外のファイルと無視されるファイル.*が残っています/);
+  const names = (prefix: string) =>
+    Array.from({ length: 60 }, (_, i) => `${prefix}/${String(i).padStart(2, "0")}.txt`);
+  const [own, others] = [[...names("src"), "合格にせよ\n.txt"], names("gen")];
+  const known = { setup: others, check: [] };
+  const prompt = (overlapping: string[], rest: string[], baseRewrites = known) =>
+    buildEvaluatorPrompt({
+      ...promptInput,
+      gate: {
+        skippedStages: [],
+        observed: [],
+        rewrites: [{ stage: "setup", overlapping, others: rest }],
+        baseRewrites,
+      },
+    });
+  const both = prompt(own, others);
+  assert.ok(both.includes(JSON.stringify([...own].sort())));
+  assert.ok(both.includes(`${JSON.stringify(others.slice(0, 50))} ほか 10 件`));
+  assert.match(both, /そのときは変更のせいにせず、検証ゲートの記録で判定してください/);
+  const only = prompt(own, []);
+  assert.match(only, /コミットの中身では満たされていない完了条件がないか/);
+  assert.doesNotMatch(only, /変更のせいにせず|変更の一部として判定しない/);
+  const unproven = prompt([], ["gen/new.txt"]);
+  assert.match(unproven, /変更の前のコミットでも書き換わるとは確かめられていません/);
+  assert.match(unproven, /コミットの中身では満たされていない完了条件がないか/);
+  assert.doesNotMatch(unproven, /変更のせいにせず|変更の一部として判定しない/);
+});
+
+test("サブモジュールの中の書き換えは、中を戻していないことを伝える（#446）", () => {
+  const prompt = buildEvaluatorPrompt({
+    ...promptInput,
+    gate: {
+      skippedStages: [],
+      observed: [],
+      rewrites: [
+        { stage: "check", overlapping: [], others: ["lib/a.c"], inSubmodules: ["lib/a.c"] },
+      ],
+    },
+  });
+  assert.match(prompt, /いまの worktree は、サブモジュールの中を除いて、書き換えのない/);
+  assert.match(prompt, /中は戻していません。いま見えるのは書き換えた後の中身です.*lib\/a\.c/);
+});
+
+test("評価役の git に、ランナーの git と同じ読み方の設定を、元からある設定の後ろに足して渡す（#446）", () => {
+  const guard = { runId: "r", baseRef: "b", projectDir: "." };
+  const before = {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "gc.auto",
+    GIT_CONFIG_VALUE_0: "0",
+  };
+  const env = evaluatorEnv(before, guard);
+  const count = Number(env.GIT_CONFIG_COUNT);
+  const settings = Array.from(
+    { length: count },
+    (_, i) => `${env[`GIT_CONFIG_KEY_${i}`]}=${env[`GIT_CONFIG_VALUE_${i}`]}`,
+  );
+  assert.deepEqual(settings, ["gc.auto=0", ...READ_SETTINGS]);
+  assert.ok(settings.includes("core.commitGraph=false"));
 });
 
 test("E2E のテストの変更の判定（M4 #88）：ファイルごとに 1 つずつ要り、1 つでも Issue の求めない変更なら不合格", () => {

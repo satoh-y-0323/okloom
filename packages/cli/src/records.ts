@@ -55,6 +55,12 @@ import {
   type ReportTarget,
 } from "./problem-report.ts";
 import { isPlainFileInside } from "./real-path.ts";
+import {
+  type BaseE2eRewrites,
+  type BaseRewrites,
+  REWRITE_STAGES,
+  type StageRewrites,
+} from "./rewrites.ts";
 import { writeJsonRecord } from "./safe-write.ts";
 import { SANDBOX_STAGES, type SandboxRecord } from "./sandbox.ts";
 import {
@@ -191,6 +197,8 @@ export type GateSummary = {
    * 動かしていなければ null。#200 より前の記録にはない
    */
   readonly reproduction?: GateReproductionSummary | null;
+  /** setup・check・E2E が書き換えた、管理しているファイル（rewrites.ts）。なければ省略。#446 より前の記録にはない */
+  readonly rewrites?: readonly StageRewrites[];
 };
 
 /** 再現テストの要約。出力の全体はゲートの出力先の gate.json とログにある */
@@ -295,6 +303,11 @@ export type AttemptRecord = {
    * （読むときは、無ければ null とみなす）
    */
   readonly stopHook?: StopHookSummary | null;
+  /**
+   * 検証ゲートの後の段（テストの品質の道具・性能の比較・ステージングなど）が書き換えて元に戻した、管理しているファイル
+   * （rewrites.ts。#446 で足した項目）。なければ省略
+   */
+  readonly rewrites?: readonly StageRewrites[];
 };
 
 /** 作業役の終わりの Stop hook の結末 */
@@ -430,7 +443,7 @@ export type ApprovalRecord = {
 /**
  * 自動マージの結末（merge.ts）。
  * merged：マージし、マージ後のベースブランチの検証にも合格した。base_failed：マージしたが、マージ後の
- * ベースブランチの検証で落ちた（Issue を作って人に知らせた）。needs_review：マージせずに PR を人に回した
+ * ベースブランチの検証で落ちたか、検証できなかった（どちらかは reason に書く。Issue を作って人に知らせた）。needs_review：マージせずに PR を人に回した
  * （衝突・取り込み後の不合格・承認判定・CI・時間切れ・gh や git の失敗）。stopped：人が止めた
  * （PR に okloom:needs-review を付けた・PR を閉じた・人がマージした）
  */
@@ -492,7 +505,7 @@ export type MergeRecord = {
   readonly afterMerge: {
     /** 検証したベースブランチのコミット */
     readonly commit: string;
-    /** ①② の結果。fetch などに失敗して動かせなければ null（落ちたものとして Issue を作る） */
+    /** ①② の結果。fetch などに失敗して動かせなければ null（検証できなかったとして Issue を作る） */
     readonly gate: GateSummary | null;
     /** 落ちたときに作った Issue の URL */
     readonly issue: string | null;
@@ -673,6 +686,12 @@ export type RunRecord = {
    * 足す前の記録は省略（読むときは、無ければ null とみなす）
    */
   readonly baseCheck?: BaseCheckRecord | null;
+  /**
+   * 作業役の前にベースのコミットの setup と check が書き換えたファイルと、E2E の書き換えを確かめるために動かしたベースの
+   * コミットの E2E の結果（rewrites.ts。#446 で足した項目）。承認判定が、作業役の
+   * コミットでの書き換えと比べる。動かしていない実行と、この項目を足す前の記録は省略
+   */
+  readonly baseRewrites?: BaseRewrites;
   /**
    * 作業役と評価役の起動の直前に、サンドボックスの外でログインを更新した記録（login-refresh.ts）。動かした順。
    * modes.sandbox が enforce で効いている実行だけにあり、ほかの実行と、この項目を足す前の記録は省略
@@ -987,6 +1006,19 @@ function stringsAt(object: Json, key: string, path: string): string[] {
   });
 }
 
+function rewritesAt(object: Json, path: string): StageRewrites[] {
+  return arrayAt(object, "rewrites", path).map((item, i) => {
+    const rp = `${path}.rewrites[${i}]`;
+    const o = objectAt(item, rp);
+    return {
+      stage: oneOf(o, "stage", rp, REWRITE_STAGES),
+      overlapping: stringsAt(o, "overlapping", rp),
+      others: stringsAt(o, "others", rp),
+      ...(o.inSubmodules === undefined ? {} : { inSubmodules: stringsAt(o, "inSubmodules", rp) }),
+    };
+  });
+}
+
 function gateSummaryOf(value: unknown, path: string): GateSummary {
   const g = objectAt(value, path);
   return {
@@ -996,6 +1028,7 @@ function gateSummaryOf(value: unknown, path: string): GateSummary {
     kind: nullableStringAt(g, "kind", path),
     reason: nullableStringAt(g, "reason", path),
     durationMs: numberAt(g, "durationMs", path),
+    ...(g.rewrites === undefined ? {} : { rewrites: rewritesAt(g, path) }),
     ...(g.e2eRetry === undefined
       ? {}
       : {
@@ -1127,6 +1160,7 @@ function attemptOf(value: unknown, path: string): AttemptRecord {
       : {
           stopHook: a.stopHook === null ? null : stopHookSummaryAt(a.stopHook, `${path}.stopHook`),
         }),
+    ...(a.rewrites === undefined ? {} : { rewrites: rewritesAt(a, path) }),
     ...(a.perf === undefined
       ? {}
       : {
@@ -1502,6 +1536,24 @@ function stopOf(value: unknown, path: string): StopRecord {
     checkpoint: oneOf(s, "checkpoint", path, STOP_CHECKPOINTS),
     detectedAt: timeAt(s, "detectedAt", path),
     signals,
+  };
+}
+
+function baseE2eRewritesOf(value: unknown, path: string): BaseE2eRewrites {
+  const o = objectAt(value, path);
+  return {
+    paths: o.paths === null ? null : stringsAt(o, "paths", path),
+    reason: nullableStringAt(o, "reason", path),
+    durationMs: numberAt(o, "durationMs", path),
+  };
+}
+
+function baseRewritesOf(value: unknown, path: string): BaseRewrites {
+  const o = objectAt(value, path);
+  return {
+    setup: o.setup === null ? null : stringsAt(o, "setup", path),
+    check: o.check === null ? null : stringsAt(o, "check", path),
+    ...(o.e2e === undefined ? {} : { e2e: baseE2eRewritesOf(o.e2e, `${path}.e2e`) }),
   };
 }
 
@@ -2074,6 +2126,9 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
         : {
             baseCheck: r.baseCheck === null ? null : baseCheckOf(r.baseCheck, `${p}.baseCheck`),
           }),
+      ...(r.baseRewrites === undefined
+        ? {}
+        : { baseRewrites: baseRewritesOf(r.baseRewrites, `${p}.baseRewrites`) }),
       ...(r.loginRefreshes === undefined
         ? {}
         : {

@@ -1401,6 +1401,8 @@ test("git の共通ディレクトリで書ける場所は、コミットに要�
     join(common, "worktrees", "wt", "commondir"),
     join(common, "worktrees", "wt", "gitdir"),
     join(common, "worktrees", "wt", "config.worktree"),
+    // ランナーの git の一時ファイル（#446）
+    join(common, "okloom", "tmp"),
   ]) {
     assert.ok(filesystem.denyWrite.includes(path), path);
   }

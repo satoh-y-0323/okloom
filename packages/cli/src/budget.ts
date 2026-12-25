@@ -39,7 +39,21 @@ export function evaluatorTimeoutMs(config: Pick<OkloomConfig, "commandTimeoutSec
   return DEFAULT_EVALUATOR_TIMEOUT_MS + extraCommandMs(config);
 }
 
-/** 自動マージの上限に足す分。最新のベースを取り込んだ後と、マージした後の検証ゲートの 2 回分 */
+/**
+ * 検証の段の書き換えを、ベースのコミットで動かして比べるのに使ってよい時間（docs/decisions.md「#446」）。残りから、評価役の
+ * 1 回の上限を除いた分。残りが少なければ、評価役と半分ずつにする
+ */
+export function baseCompareMs(
+  status: Pick<BudgetStatus, "remainingMs">,
+  config: Pick<OkloomConfig, "commandTimeoutSeconds">,
+): number {
+  return status.remainingMs - Math.min(evaluatorTimeoutMs(config), status.remainingMs / 2);
+}
+
+/**
+ * 自動マージの上限に足す分。最新のベースを取り込んだ後と、マージした後の検証ゲートの 2 回分と、取り込んだ後の書き換えを
+ * 最新のベースと比べる 1 回分
+ */
 export function mergeExtraMs(
   config: Pick<OkloomConfig, "commandTimeoutSeconds" | "setup" | "check" | "e2e">,
 ): number {
@@ -49,7 +63,7 @@ export function mergeExtraMs(
     config.check.commands.length +
     config.e2e.commands.length +
     platforms.length;
-  return 2 * commands * extraCommandMs(config);
+  return 3 * commands * extraCommandMs(config);
 }
 
 /** 作業役と評価役の Bash のコマンド 1 回の上限（Claude Code の既定は 10 分）を渡す環境変数 */

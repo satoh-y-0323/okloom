@@ -66,6 +66,11 @@ export const APPROVAL_RULES = [
    * 問わない。#382）か、サンドボックスの中で現在の動作を記録し直す間に接続を止めた（#383）。規則に関係なく人に回す
    */
   "sandbox_unverified",
+  /**
+   * 検証の段が、この変更に含まれるファイルか、ベースのコミットの setup と check では変わらないファイルを書き換えた。規則に関係なく
+   * 人に回す（#446）
+   */
+  "files_rewritten",
   /** 検証の段か hook のモード（設定の modes）が enforce でない。規則に関係なく人に回す（M2 #59） */
   "verification_relaxed",
   /** プロセスプロファイル（設定の profile）が waterfall。規則に関係なく人に回す（M5 #166） */
@@ -111,6 +116,7 @@ export const APPROVAL_RULE_LABELS: Readonly<Record<ApprovalRule, string>> = {
   test_quality_unverified: "テストの品質を確かめられなかった",
   sandbox_outside: "サンドボックスの外で動かしたコマンドがある",
   sandbox_unverified: "サンドボックスの版か働きを確かめられなかった",
+  files_rewritten: "検証のコマンドが、判定するファイルを書き換えた",
   verification_relaxed: "検証の段か hook のモードを緩めている",
   waterfall_profile: "プロファイルが waterfall",
   incident_high_severity: "重大度が high の障害",
@@ -183,6 +189,8 @@ export type ApprovalInput = {
    * サンドボックスが enforce で、使おうとした srt の版が確かめた版と同じだと言えないなら、その説明（#382）。省略時は空
    */
   readonly sandboxUnverified?: readonly string[];
+  /** 人が見るべき、検証の段の書き換え（rewrites.ts の rewritesToReview。段とパスの 1 行ずつ。#446）。省略時は空 */
+  readonly filesRewritten?: readonly string[];
   /** 検証の段と hook のモード（設定の modes） */
   readonly modes: VerificationModes;
   /** プロセスプロファイル（設定の profile） */
@@ -293,6 +301,15 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
       detail:
         "サンドボックスの版か、サンドボックスの中で記録し直した現在の動作が正しいかを確かめられなかったので、人に回します",
       items: [...sandboxUnverified],
+    });
+  }
+  const rewritten = input.filesRewritten ?? [];
+  if (rewritten.length > 0) {
+    hits.push({
+      rule: "files_rewritten",
+      detail:
+        "検証の段が、管理しているファイルを書き換えました。書き換えはこの変更に入らないので、検証で通ったのが書き換えのおかげでないかを人が確かめます。要る書き換えなら、コミットに入れてください",
+      items: [...rewritten],
     });
   }
   const relaxed = relaxedModeTargets(input.modes);

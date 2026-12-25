@@ -34,7 +34,13 @@ import {
 } from "./ci-expectation.ts";
 import type { Output } from "./cli.ts";
 import { type Clock, systemClock } from "./clock.ts";
-import { assertReadyToPush, judgedNumstat, verifyCommits } from "./commit-view.ts";
+import {
+  assertReadyToPush,
+  judgedNumstat,
+  ownMerge,
+  returnToJudged,
+  verifyCommits,
+} from "./commit-view.ts";
 import { ConfigError, type Mode, readConfigAtRef, type SandboxSettings } from "./config.ts";
 import {
   type Forge,
@@ -47,6 +53,7 @@ import {
   type E2eTurn,
   formatGateFeedback,
   type GateResult,
+  isJudged,
   type JudgedE2eTest,
   type RecordedBaseline,
   runGate,
@@ -71,6 +78,14 @@ import {
 } from "./remote-lock.ts";
 import { fetchBranch } from "./repo-remote.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
+import {
+  announceRewrites,
+  type BaseRewrites,
+  pathsOf,
+  rewritesToReview,
+  type StageRewrites,
+  unexplainedRewrites,
+} from "./rewrites.ts";
 import { type SandboxSession, sandboxOutsideItems, sandboxUnverifiedItems } from "./sandbox.ts";
 import { CacheUnusableError } from "./sandbox-cache.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
@@ -426,6 +441,7 @@ export function summarizeGate(dir: string, gate: GateResult): GateSummary {
     kind: gate.failure?.kind ?? null,
     reason: gate.failure?.reason ?? null,
     durationMs: gate.durationMs,
+    ...(gate.rewrites.length === 0 ? {} : { rewrites: gate.rewrites }),
     e2eRetry:
       gate.e2eRetry === null
         ? null
@@ -479,6 +495,8 @@ export type AutoMergeOptions = {
    * 保護されたパスの変更に数えない。記録し直していなければ null
    */
   readonly recordedBaseline: RecordedBaseline | null;
+  /** 実行を始めたときのベースのコミットで、検証の段が書き換えたファイル（rewrites.ts） */
+  readonly baseRewrites: BaseRewrites | null;
   /**
    * 評価役が Issue の求める変化と判定した E2E のテストの変更（decisions.md「M4 #88」）。①② を回し直すとき、
    * 中身が同じなら保護されたパスの変更に数えない。最新のベースと混ざって中身が変われば、保護されたパスで落ちて人に回る
@@ -537,6 +555,22 @@ function sandboxSettingsChanged(options: AutoMergeOptions, base: string): boolea
     // 設定が読めないことは、次の検証ゲートが config の段で落として理由を出す
     if (error instanceof ConfigError) return false;
     throw error;
+  }
+}
+
+/** 順番の印を取れない失敗。待っている間に clone の git の設定が変わったときも、PR を人に回す（docs/decisions.md「#446」） */
+const isLockFailure = (error: unknown): error is Error =>
+  error instanceof LockError ||
+  error instanceof WorktreeChangedError ||
+  error instanceof GitObjectError;
+
+/** 持ち主の表示。読めなければ、読めないことを示す */
+function shownHolder(locks: LockStore): string {
+  try {
+    return formatOwner(locks.holder(MERGE_LOCK_NAME) ?? null);
+  } catch (error) {
+    if (!isLockFailure(error)) throw error;
+    return formatOwner(null);
   }
 }
 
@@ -605,7 +639,7 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
             ),
         );
       } catch (error) {
-        if (!(error instanceof LockError)) throw error;
+        if (!isLockFailure(error)) throw error;
         return handOff(
           "自動マージの順番の印を取れませんでした",
           clipError(error.message),
@@ -615,7 +649,7 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
       if (shared === null) {
         return handOff(
           "ほかの実行のマージが時間の上限までに終わりませんでした",
-          `順番の印：\`${locks.where(MERGE_LOCK_NAME)}\`（${formatOwner(locks.holder(MERGE_LOCK_NAME) ?? null)}）。残っている実行が止まっていれば、\`okloom clean --merge-lock\` で印を消してください。`,
+          `順番の印：\`${locks.where(MERGE_LOCK_NAME)}\`（${shownHolder(locks)}）。残っている実行が止まっていれば、\`okloom clean --merge-lock\` で印を消してください。`,
           Date.now() - startedAt.getTime(),
         );
       }
@@ -626,7 +660,7 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
     try {
       return await mergeRounds(options, rounds, lockWaitMs, done, handOff);
     } finally {
-      shared?.release();
+      await shared?.release();
     }
   } finally {
     lock.release();
@@ -700,6 +734,8 @@ async function mergeRounds(
       base = fetchBranch(git, options.baseBranch, options.repoRoot);
       let e2e = options.e2e;
       // スマホの E2E で動かせなかった OS（M7 #235）。run の承認判定で人に回るので、ここに来るのは ①② をやり直したときだけ
+      let rewrites: readonly StageRewrites[] = [];
+      let latestBase: BaseRewrites | null = null;
       let unverifiedPlatforms: readonly { platform: string; reason: string }[] = [];
       if (isAncestor(base, prCommit, worktree)) {
         // PR はベースの先端を含んでいる。このコミットはもう ①② に合格している
@@ -736,7 +772,7 @@ async function mergeRounds(
             lockWaitMs,
           );
         }
-        commit = git(["rev-parse", "HEAD"], worktree);
+        commit = ownMerge(worktree, [prCommit, base]);
         output.stdout(
           `自動マージ ${round} 巡目：ベース（${base.slice(0, 7)}）を取り込みました。検証ゲートをもう一度回します\n`,
         );
@@ -752,6 +788,8 @@ async function mergeRounds(
         const gate = await runGate({
           worktreeDir: worktree,
           baseRef: base,
+          headCommit: commit,
+          baseMoved: true,
           projectDir,
           outDir: join(options.runDir, gateDir),
           env: options.env,
@@ -759,16 +797,30 @@ async function mergeRounds(
           judgedE2eTests: options.judgedE2eTests,
           e2eTurn: options.e2eTurn,
           sandbox: options.sandbox?.session ?? null,
+          baseRewrites: {
+            known: options.baseRewrites,
+            remainingMs: () => deadline - Date.now(),
+          },
         });
         gateSummary = summarizeGate(gateDir, gate);
+        for (const line of announceRewrites(gate.rewrites)) {
+          output.stdout(`自動マージ ${round} 巡目：${line}\n`);
+        }
         if (!gate.ok) {
           record({ base, commit, gate: gateSummary, approval: null, outcome: "gate_failed" });
           return handOff(
-            "最新のベースブランチを取り込んだ後の検証ゲートで落ちました",
+            gate.failure.kind === "base_setup_failed"
+              ? "最新のベースブランチの setup が通らないので、取り込んだ後の検証ゲートを動かせませんでした（環境かベースブランチの失敗）"
+              : `最新のベースブランチを取り込んだ後の検証ゲート${isJudged(gateSummary) ? "で落ちました" : "を動かせませんでした"}`,
             formatGateFeedback(gate),
             lockWaitMs,
           );
         }
+        // この後の判定・push・次の取り込みは、setup の書き換えのないコミットの中身で進める
+        rewrites = gate.rewrites;
+        latestBase = gate.baseRewrites ?? null;
+        const fromSetup = rewrites.filter(({ stage }) => stage === "setup").flatMap(pathsOf);
+        await returnToJudged(worktree, commit, fromSetup);
         e2e = {
           passedCommands: gate.commands.filter((run) => run.stage === "e2e" && run.exitCode === 0)
             .length,
@@ -798,6 +850,11 @@ async function mergeRounds(
         // 回し直した ①② でサンドボックスの外で動かしたコマンドがあれば人に回す（#372）
         sandboxOutside: sandboxOutsideItems(options.sandbox?.session.record()),
         sandboxUnverified: sandboxUnverifiedItems(options.sandbox?.session.record()),
+        // 回し直した ①② の書き換え。実行を始めたときのベースで説明できないものは、最新のベースと比べる（#446）
+        filesRewritten: rewritesToReview(
+          unexplainedRewrites(rewrites, options.baseRewrites),
+          latestBase,
+        ),
         modes: config.modes,
         profile: config.profile,
         // 障害の重大度とセキュリティの事案は、いまのラベルで決め直す（M6 #199）
@@ -820,7 +877,12 @@ async function mergeRounds(
         record({ base, commit, gate: gateSummary, approval, outcome: "escalated" });
         return handOff(
           `マージの直前の承認判定で、人に回す規則に当たりました（${approval.hits.map((hit) => hit.rule).join("、")}）`,
-          approval.hits.map((hit) => `- \`${hit.rule}\`：${hit.detail}`).join("\n"),
+          approval.hits
+            .flatMap((hit) => [
+              `- \`${hit.rule}\`：${hit.detail}`,
+              ...(hit.rule === "files_rewritten" ? hit.items : []).map((item) => `  - ${item}`),
+            ])
+            .join("\n"),
           lockWaitMs,
         );
       }
@@ -952,7 +1014,7 @@ async function mergeRounds(
   );
 }
 
-/** 6. マージの後、ベースブランチの先端でもう一度 ①② を回す。落ちたら Issue を作る */
+/** 6. マージの後、ベースブランチの先端でもう一度 ①② を回す。落ちたか、確かめられなければ Issue を作る */
 async function checkAfterMerge(
   options: AutoMergeOptions,
   mergedAs: string | null,
@@ -965,6 +1027,8 @@ async function checkAfterMerge(
   let commit = mergeCommit;
   let gate: GateResult | null = null;
   let failure: string;
+  /** 検証ゲートの判定が出たか。環境の失敗や git の設定の変化で動かせなかったものを、「落ちた」と書かないため（#446） */
+  let judged = false;
   try {
     commit = fetchBranch(git, options.baseBranch, options.repoRoot);
     if (mergeCommit === "") mergeCommit = commit;
@@ -976,12 +1040,15 @@ async function checkAfterMerge(
     gate = await runGate({
       worktreeDir: worktree,
       baseRef: commit,
+      headCommit: commit,
+      baseMoved: true,
       projectDir: options.projectDir,
       outDir: join(options.runDir, AFTER_MERGE_GATE_DIR),
       env: options.env,
       e2eTurn: options.e2eTurn,
       sandbox: options.sandbox?.session ?? null,
     });
+    for (const line of announceRewrites(gate.rewrites)) output.stdout(`マージ後：${line}\n`);
     if (gate.ok) {
       output.stdout("マージ後のベースブランチは検証ゲートに合格しました\n");
       return done("merged", null, {
@@ -990,6 +1057,7 @@ async function checkAfterMerge(
         afterMerge: { commit, gate: summarizeGate(AFTER_MERGE_GATE_DIR, gate), issue: null },
       });
     }
+    judged = isJudged(gate.failure);
     failure = formatGateFeedback(gate);
   } catch (error) {
     if (
@@ -1005,7 +1073,10 @@ async function checkAfterMerge(
     }
     failure = `検証ゲートを動かせませんでした: ${error.message}`;
   }
-  const reason = `マージ後のベースブランチ（${options.baseBranch}、${commit.slice(0, 7)}）の検証ゲートで落ちました`;
+  const place = `マージ後のベースブランチ（${options.baseBranch}、${commit.slice(0, 7)}）`;
+  const reason = judged
+    ? `${place}の検証ゲートで落ちました`
+    : `${place}の検証ゲートを動かせず、確かめられませんでした`;
   let issue: string | null = null;
   try {
     issue = forge.createIssue({
@@ -1017,6 +1088,7 @@ async function checkAfterMerge(
         pullRequest: options.pullRequest,
         issueNumber: options.issueNumber,
         failure,
+        judged,
       }),
       labels: [LABEL_NEEDS_HUMAN],
     });

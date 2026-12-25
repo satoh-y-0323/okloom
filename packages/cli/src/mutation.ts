@@ -20,9 +20,11 @@
  * （production-commands.ts と設定の production.deny）を当てる。動かした後は、道具が書いた出力（パックの outputs）を
  * 消し、worktree が動かす前と違えば HEAD に戻す（作業役のコミットは HEAD にあるので、戻して失うものはない）
  */
+
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import { type SetupState, writeSetupState } from "./commit-view.ts";
 import type { LeftoverProcess } from "./leftover-processes.ts";
 import { productionCommandsIn } from "./production-commands.ts";
 import { runQualityTool } from "./quality-tool-run.ts";
@@ -125,6 +127,8 @@ export type MutationToolUse = {
 export type MutationRestore = {
   /** 動かす前と違っていたパス（道具が書き換えた・残したもの） */
   readonly changed: readonly string[];
+  /** changed のうち、管理しているファイル */
+  readonly tracked: readonly string[];
   /** HEAD に戻した後、動かす前と同じになったか */
   readonly restored: boolean;
   /** 戻せなかった理由 */
@@ -493,33 +497,44 @@ function entriesOf(state: string): Map<string, string> {
 }
 
 /**
- * 道具を動かした後、worktree が動かす前と違えば HEAD に戻す。管理しているファイルは HEAD の中身に戻し、動かす前に
- * なかった管理外のファイルを消す。動かす前からあった管理外のファイル（証拠の置き場所の出力など）は残す
+ * 道具を動かした後、worktree が動かす前と違えば HEAD に戻す。管理しているファイルは HEAD の中身（setupState を渡せば、setup の
+ * 書き換えのある状態）に戻し、動かす前になかった管理外のファイルを消す。動かす前からあった管理外のファイル（証拠の置き場所の
+ * 出力など）は残す
  */
-export function restoreWorktree(worktreeDir: string, before: string): MutationRestore {
+export function restoreWorktree(
+  worktreeDir: string,
+  before: string,
+  setupState?: SetupState,
+): MutationRestore {
   const now = worktreeState(worktreeDir);
-  if (!now.ok) return { changed: [], restored: false, error: now.error };
+  if (!now.ok) return { changed: [], tracked: [], restored: false, error: now.error };
   const old = entriesOf(before);
   const current = entriesOf(now.out);
   const changed = [...current]
     .filter(([path, code]) => old.get(path) !== code)
     .map(([path]) => path);
   for (const path of old.keys()) if (!current.has(path)) changed.push(path);
-  if (changed.length === 0) return { changed, restored: true, error: null };
+  const tracked = changed.filter((path) => (current.get(path) ?? old.get(path)) !== "??");
+  if (changed.length === 0) return { changed, tracked, restored: true, error: null };
   try {
     dropLinks(worktreeDir);
+    // setup の書き換えは、道具を動かす前からあったもの（#446）
+    if (setupState !== undefined) writeSetupState(worktreeDir, setupState);
   } catch (error) {
     return {
       changed,
+      tracked,
       restored: false,
       error: error instanceof Error ? error.message : String(error),
     };
   }
-  const reset = git(["reset", "--quiet", "--hard", "HEAD"], worktreeDir);
-  if (!reset.ok) return { changed, restored: false, error: reset.error };
+  if (setupState === undefined) {
+    const reset = git(["reset", "--quiet", "--hard", "HEAD"], worktreeDir);
+    if (!reset.ok) return { changed, tracked, restored: false, error: reset.error };
+  }
   // 消すものは、戻した後の状態から選ぶ（リンクに替わっていたディレクトリは、もう元に戻っている）
   const rest = worktreeState(worktreeDir);
-  if (!rest.ok) return { changed, restored: false, error: rest.error };
+  if (!rest.ok) return { changed, tracked, restored: false, error: rest.error };
   for (const [path, code] of entriesOf(rest.out)) {
     if (code !== "??" || old.has(path)) continue;
     const parts = path.split("/");
@@ -536,12 +551,13 @@ export function restoreWorktree(worktreeDir: string, before: string): MutationRe
     }
   }
   const after = worktreeState(worktreeDir);
-  if (!after.ok) return { changed, restored: false, error: after.error };
+  if (!after.ok) return { changed, tracked, restored: false, error: after.error };
   const left = [...entriesOf(after.out)].filter(([path, code]) => old.get(path) !== code);
   return left.length === 0
-    ? { changed, restored: true, error: null }
+    ? { changed, tracked, restored: true, error: null }
     : {
         changed,
+        tracked,
         restored: false,
         error: `HEAD に戻しても動かす前と違うパスが残りました（${left.map(([path]) => path).join("、")}）`,
       };
@@ -549,6 +565,8 @@ export function restoreWorktree(worktreeDir: string, before: string): MutationRe
 
 export type MutationOptions = {
   readonly worktreeDir: string;
+  /** setup が終わった時点の worktree の状態。道具を動かした後、この状態に戻す。省略時は HEAD の中身 */
+  readonly setupState?: SetupState;
   /** リポジトリのルートから見たプロジェクトのディレクトリ。ルートなら空文字 */
   readonly project: string;
   /** 作業役の差分で変わったコードのファイル（テストのファイルを除く。消したものを除く。リポジトリのルートから） */
@@ -704,7 +722,7 @@ export async function runMutation(options: MutationOptions): Promise<MutationRes
     }
   }
 
-  const restore = restoreWorktree(worktreeDir, before.out);
+  const restore = restoreWorktree(worktreeDir, before.out, options.setupState);
   if (stopped === null && !restore.restored) {
     stopped = {
       status: "failed",

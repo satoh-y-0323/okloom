@@ -47,8 +47,6 @@ const OWN = "Okloom の置き場所の中の、自分が作ったディレクト
 const RECURSIVE: Listed = {
   "baseline.ts": [1, "コマンドが作って空になったディレクトリ。リンクはたどらずに見つけている"],
   "clean.ts": [1, "証拠の置き場所。worktree の中にあることを確かめてから消す"],
-  "commit-files.ts": [1, SCRATCH],
-  "commit-view.ts": [1, SCRATCH],
   "compare.ts": [1, OWN],
   "dashboard-send.ts": [1, SCRATCH],
   "first-e2e-check.ts": [1, "E2E のディレクトリ。worktree の中にあることを確かめてから消す"],
@@ -75,6 +73,7 @@ const RECURSIVE: Listed = {
   "rules.ts": [1, SCRATCH],
   "safe-write.ts": [3, "決めた場所の中と確かめた、書く先のリンクと、作り直すログ・ディレクトリ"],
   "sandbox-cache.ts": [2, "removeTree"],
+  "scratch-dir.ts": [2, SCRATCH],
   "stop-hook.ts": [1, SCRATCH],
   "summary-send.ts": [1, SCRATCH],
   "test-quality.ts": [1, SCRATCH],
@@ -94,7 +93,8 @@ const INDEX_ONLY = "一時的な index だけを使う read-tree。worktree の�
 const REWRITES: Listed = {
   "baseline-format.ts": [1, "dropLinks の後"],
   "commit-files.ts": [1, INDEX_ONLY],
-  "eval.ts": [2, "dropLinks の後の reset と clean"],
+  "commit-view.ts": [2, "dropLinks の後と、index だけを戻す reset"],
+  "eval.ts": [3, "dropLinks の後の checkout・reset・clean"],
   "first-e2e-check.ts": [5, "dropLinks の後と、作ったばかりのまだ何も動かしていない worktree"],
   "gate.ts": [1, "作ったばかりの、まだ何も動かしていないベースの worktree"],
   "git.ts": [
@@ -112,7 +112,7 @@ const REWRITES: Listed = {
 
 test("worktree のファイルを git で戻す・書き換える所は、前にリンクを確かめる", () => {
   assertListed(
-    /\[\s*"(reset|checkout|clean|restore|switch|stash|read-tree|checkout-index)",/g,
+    /\[\s*(?:\.\.\.LONG_PATHS,\s*)?"(reset|checkout|clean|restore|switch|stash|read-tree|checkout-index)",/g,
     REWRITES,
     "作業役やプロジェクトのコマンドが動いた worktree なら、worktree-links.ts の dropLinks か assertNoLinkedDirs を先に通して一覧を直す",
   );

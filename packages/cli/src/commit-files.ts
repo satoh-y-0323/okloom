@@ -6,11 +6,9 @@
  * 親との違いがそのファイルだけであることを確かめてから、ブランチがまだ親を指しているときだけ進める。
  */
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readObjects } from "./git.ts";
-import { checkedCwd, mustRunGit, runGit } from "./worktree-guard.ts";
+import { checkedCwd, mustRunGit, openScratchFor, runGit } from "./worktree-guard.ts";
 
 /** 決めたファイルだけのコミットを作れなかった。文は利用者に見せる */
 export class CommitFilesError extends Error {
@@ -69,11 +67,11 @@ export function commitFilesOn(input: {
     }
   };
   assertOnBranch();
-  const scratch = mkdtempSync(join(tmpdir(), "okloom-commit-"));
+  const scratch = openScratchFor(worktree);
   let tree: string;
   const entries: string[] = [];
   try {
-    const indexFile = join(scratch, "index");
+    const indexFile = join(scratch.dir, "index");
     mustRunGit(["read-tree", parent], { cwd: worktree, indexFile });
     for (const file of files) {
       const { path, content } = file;
@@ -86,7 +84,7 @@ export function commitFilesOn(input: {
     mustRunGit(update, { cwd: worktree, indexFile, input: entries.join("") });
     tree = mustRunGit(["write-tree"], { cwd: worktree, indexFile }).trim();
   } finally {
-    rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+    scratch.close();
   }
   if (tree === git(["rev-parse", `${parent}^{tree}`]).trim()) return parent;
   const identity =

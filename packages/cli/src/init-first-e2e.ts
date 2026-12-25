@@ -15,14 +15,14 @@
 
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, posix, relative, resolve } from "node:path";
+import { dirname, join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { baseBranchHint, resolveBaseBranch } from "./base-branch.ts";
 import { Budget } from "./budget.ts";
 import { isCheckConfigFile } from "./check-configs.ts";
 import type { Output } from "./cli.ts";
 import { discoverCommands, type ProjectCommands } from "./command-discovery.ts";
-import { assertReadyToPush, commitIdOf } from "./commit-view.ts";
+import { assertReadyToPush, ownCommit, writeSetupState } from "./commit-view.ts";
 import {
   CONFIG_FILE,
   MISSING_E2E_COMMAND,
@@ -76,7 +76,7 @@ import {
   RunLog,
   repoStateDir,
 } from "./run.ts";
-import { makeDirInside, writeInside, writeJsonInside } from "./safe-write.ts";
+import { makeDirInside, realRoot, writeInside, writeJsonInside } from "./safe-write.ts";
 import {
   type SandboxRecord,
   type SandboxScope,
@@ -148,9 +148,13 @@ function names(text: string): string[] {
 }
 
 /** ベースから変わったファイルと、ベースのファイル（どちらもリポジトリのルートから） */
-function filesSince(top: string, base: string): { changed: string[]; baseFiles: string[] } {
+function filesSince(
+  top: string,
+  base: string,
+  head: string,
+): { changed: string[]; baseFiles: string[] } {
   return {
-    changed: names(mustGit(["diff", "--name-only", "--no-renames", "-z", base, "HEAD"], top)),
+    changed: names(mustGit(["diff", "--name-only", "--no-renames", "-z", base, head], top)),
     baseFiles: names(mustGit(["ls-tree", "-r", "--full-tree", "--name-only", "-z", base], top)),
   };
 }
@@ -757,7 +761,7 @@ async function build(input: {
     const checkConfigs = appFilesOf({
       declaration,
       projectPath: projectDir,
-      changed: filesSince(worktree, base.commit).changed,
+      changed: filesSince(worktree, base.commit, result.headCommit).changed,
     }).filter(isCheckConfigFile);
     const unverified = [
       ...probed.unverified,
@@ -812,7 +816,7 @@ async function build(input: {
       [
         "checkout",
         "--quiet",
-        "HEAD",
+        result.headCommit,
         "--",
         ":/",
         `:(exclude,top)${posix.join(projectDir, FIRST_E2E_FILE)}`,
@@ -836,10 +840,18 @@ async function build(input: {
       ],
       worktree,
     );
+    // push するのは、作った直後に確かめたコミット。この後の check が HEAD を動かしても載せない（#446）
+    const head = ownCommit(worktree, result.headCommit, [
+      posix.join(projectDir, FIRST_E2E_FILE),
+      relative(realRoot(worktree), join(realRoot(stackRoot), STACK_FILE))
+        .split(sep)
+        .join("/"),
+    ]);
     const evidenceDir = resolve(workDir, FIRST_E2E_EVIDENCE_DIR);
     inside(evidenceDir);
     rmSync(evidenceDir, { recursive: true, force: true });
-    // Okloom が足したコミットの後も、check が通ったままか
+    // Okloom が足したコミットの後も、check が通ったままか。ゲートと同じく、setup の書き換えのある状態で動かす（#446）
+    writeSetupState(worktree, { ...result.setupState, commit: head });
     for (const command of probed.check) {
       const outcome = outcomeOf(await execute(command, workDir, timeoutMs));
       if (outcome !== "pass")
@@ -853,7 +865,6 @@ async function build(input: {
     unverified.push(
       ...sandboxUnverified("作業役の起動から PR を作るまで", result.sandbox.record()),
     );
-    const head = commitIdOf(worktree, "HEAD");
     assertReadyToPush(worktree, base.commit, head);
     const pushed = git(["push", "--quiet", REMOTE, `${head}:refs/heads/${branch}`], worktree);
     if (!pushed.ok) {
@@ -928,7 +939,7 @@ async function build(input: {
             baseCommit: base.commit,
             dir: `${worktree}-first-e2e`,
             projectPath: projectDir,
-            changed: filesSince(worktree, base.commit).changed,
+            changed: filesSince(worktree, base.commit, request.headCommit).changed,
             logDir,
             env: childEnv,
             isTest: (path) => isTestFile(path, tests),
@@ -993,7 +1004,7 @@ export async function firstE2eVerifyCommand(
     projectAbs: cwd,
     project: input.project,
     projectPath: input.projectPath,
-    ...filesSince(cwd, input.base),
+    ...filesSince(cwd, input.base, "HEAD"),
     tests: input.tests,
     deny: input.deny,
     execute: shellExecutor(join(scratch, "logs")),

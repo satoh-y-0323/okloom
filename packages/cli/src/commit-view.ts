@@ -4,27 +4,47 @@
  * - verifyCommits：ベースと判定するコミットの、ディレクトリと変わったファイルの中身を、ハッシュを ID と照らして確かめる
  * - judgedNumstat・judgedPatch：差分を、ベースのコミットの .gitattributes で出す。属性の指定がないのに git がバイナリと
  *   見た変更でも、中身のほとんどが文字なら、文字の差分として扱う
+ * - captureSetupState・returnToSetup：setup が管理しているファイルを書き換えるプロジェクトのため、setup の後の状態を控え、
+ *   check・E2E などの後にそこへ戻す（docs/decisions.md「#446」）
+ * - returnToJudged：評価役の前などに、worktree を判定するコミットの中身に戻す（同）
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import {
+  chmodSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import { deflateSync } from "node:zlib";
 import {
   type GitObject,
   GitObjectError,
   isTreeEntry,
+  LONG_PATHS,
   parseTree,
   readObjects,
   spawnGit,
   type TreeEntry,
   treeOfCommit,
 } from "./git.ts";
+import { sweepLeftoverProcesses } from "./leftover-processes.ts";
+import { isLink, staysInside } from "./real-path.ts";
+import { linkInside, removeInside, writeInside } from "./safe-write.ts";
+import { closedEnv, submoduleState } from "./submodules.ts";
 import {
   assertRefsExpected,
   assertWorktreeUnchanged,
+  guardedWorktreeOf,
   mustRunGit,
+  openScratchFor,
   shallowCommits,
+  WorktreeChangedError,
+  worktreeContentStatus,
 } from "./worktree-guard.ts";
+import { dropLinks } from "./worktree-links.ts";
 
 /** 1 回にまとめて読むファイルの数 */
 const BLOBS_AT_ONCE = 500;
@@ -192,9 +212,12 @@ export function commitMessages(
   head: string,
   known: readonly string[],
 ): { readonly id: string; readonly message: string }[] {
-  const listed = mustRunGit(["rev-list", "--reverse", "--boundary", head, "--not", ...known], {
-    cwd: worktree,
-  })
+  const listed = mustRunGit(
+    ["rev-list", "--reverse", "--boundary", head, "--not", ...known, "--"],
+    {
+      cwd: worktree,
+    },
+  )
     .split(/\r?\n/)
     .filter((line) => line !== "");
   const ids = listed.filter((line) => !line.startsWith("-"));
@@ -229,6 +252,304 @@ export function assertReadyToPush(worktree: string, base: string, commit: string
   verifyCommits(worktree, base, commit);
   assertRefsExpected(worktree, commit);
 }
+
+/** コミットと中身の違う、管理しているファイル。管理外のファイル（ビルドの出力など）は数えない */
+const trackedChanges = (worktree: string, commit: string): string[] =>
+  worktreeContentStatus(worktree, commit, true).filter((line) => !line.startsWith("?? "));
+
+/** worktree を戻せなかった。呼ぶ側は、ほかの WorktreeChangedError と同じに人に回す */
+class RestoreError extends WorktreeChangedError {}
+
+/** 戻す処理の失敗（git・ファイルの操作・リンク）を、人に回す例外にそろえる */
+function guarded<T>(work: () => T): T {
+  try {
+    return work();
+  } catch (error) {
+    if (error instanceof WorktreeChangedError) throw error;
+    throw new RestoreError(
+      `検証のコマンドの後に、worktree を元の状態に戻せませんでした（${error instanceof Error ? error.message : String(error)}）`,
+    );
+  }
+}
+
+/**
+ * 戻す処理を動かす。失敗したら（Windows で、残ったプロセスがファイルを開いているなど）、worktree の中に残ったプロセスを止めて
+ * から 1 回だけやり直す
+ */
+async function restoring<T>(worktree: string, work: () => T): Promise<T> {
+  try {
+    return guarded(work);
+  } catch (error) {
+    if (!(error instanceof RestoreError) || guardedWorktreeOf(worktree) === null) throw error;
+    await sweepLeftoverProcesses({ dir: worktree, job: null, env: process.env });
+    return guarded(work);
+  }
+}
+
+/** worktree の HEAD が判定するコミットのままかを確かめる。動いていれば WorktreeChangedError */
+export function assertHeadAt(worktree: string, commit: string): void {
+  const head = commitIdOf(worktree, "HEAD");
+  if (head !== commit) {
+    throw new WorktreeChangedError(
+      `プロジェクトのコマンドの後に、worktree の HEAD が、Okloom の決めたコミット（${commit.slice(0, 12)}）から別のコミット（${head.slice(0, 12)}）に動いていました。setup・check・E2E などのコマンドとテストの中で、コミットやブランチの切り替えをしていないかを確かめてください`,
+    );
+  }
+}
+
+/** 管理しているファイル 1 つの、控えた状態 */
+type SavedFile =
+  | { readonly kind: "file"; readonly data: Buffer; readonly executable: boolean }
+  | { readonly kind: "link"; readonly target: string; readonly type: "file" | "dir" | "junction" }
+  | { readonly kind: "missing" }
+  /** 中身を控えないもの（途中のディレクトリがリンク・サブモジュールなど）。what は、変わったかを比べるための印 */
+  | { readonly kind: "other"; readonly what: string };
+
+/**
+ * 設定の setup が終わった時点の、worktree の管理しているファイルの状態（docs/decisions.md「#446」）。中身はメモリーだけに持ち、
+ * 記録にはパスだけを残す
+ */
+export type SetupState = {
+  /** 判定するコミットの ID */
+  readonly commit: string;
+  /** コミットと中身の違うファイル。リポジトリのルートからのパスから */
+  readonly files: ReadonlyMap<string, SavedFile>;
+  /** サブモジュールの中の、コミットと中身の違うファイル。git では戻せないので、名前だけを控える */
+  readonly submoduleFiles: readonly string[];
+  /** 中身のあるサブモジュール。後の段の後に空なら、違いに数える */
+  readonly filledSubmodules: readonly string[];
+};
+
+/** setup が何も変えていない状態（コミットの中身そのもの） */
+export const cleanState = (commit: string): SetupState => ({
+  commit,
+  files: new Map(),
+  submoduleFiles: [],
+  filledSubmodules: [],
+});
+
+/** setup が変えたファイルのパス */
+export const setupChangesOf = (state: SetupState): string[] =>
+  [...state.files.keys(), ...state.submoduleFiles].sort();
+
+function saveFile(worktree: string, line: string): SavedFile {
+  const path = join(worktree, line.slice(3));
+  // 途中のディレクトリがリンクに替わっていれば、先のものを読まない
+  for (let dir = dirname(path); dir.length > worktree.length; dir = dirname(dir)) {
+    if (isLink(dir)) return { kind: "other", what: `link ${readlinkSync(dir)}` };
+  }
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat === undefined) return { kind: "missing" };
+  if (isLink(path)) {
+    const directory = statSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+    const target = readlinkSync(path);
+    const type = !directory ? "file" : isAbsolute(target) ? "junction" : "dir";
+    return { kind: "link", target, type };
+  }
+  if (stat.isFile() && staysInside(worktree, path)) {
+    return { kind: "file", data: readFileSync(path), executable: (stat.mode & 0o111) !== 0 };
+  }
+  return { kind: "other", what: line.slice(0, 2) };
+}
+
+const sameFile = (a: SavedFile, b: SavedFile): boolean => {
+  if (a.kind === "file" && b.kind === "file")
+    return a.executable === b.executable && a.data.equals(b.data);
+  if (a.kind === "link" && b.kind === "link") return a.target === b.target;
+  if (a.kind === "other" && b.kind === "other") return a.what === b.what;
+  return a.kind === b.kind;
+};
+
+function changedFiles(worktree: string, commit: string): SetupState["files"] {
+  assertHeadAt(worktree, commit);
+  return new Map(
+    trackedChanges(worktree, commit).map((line) => [line.slice(3), saveFile(worktree, line)]),
+  );
+}
+
+/** setup が終わった直後に呼び、管理しているファイルの違いを控える。HEAD が動いていれば WorktreeChangedError */
+export function captureSetupState(worktree: string, commit: string): SetupState {
+  return guarded(() => {
+    const files = changedFiles(worktree, commit);
+    const inside = submoduleState(worktree, commit, new Set(files.keys()), []);
+    return { commit, files, submoduleFiles: inside.changed, filledSubmodules: inside.filled };
+  });
+}
+
+/** 控えた状態と違うパス */
+function differencesFrom(worktree: string, state: SetupState): string[] {
+  const now = changedFiles(worktree, state.commit);
+  return [...new Set([...state.files.keys(), ...now.keys()])]
+    .filter((path) => {
+      const [was, is] = [state.files.get(path), now.get(path)];
+      return was === undefined || is === undefined || !sameFile(was, is);
+    })
+    .sort();
+}
+
+/**
+ * worktree の管理しているファイルを、控えた状態にする。違いを確かめずに、コミットの中身に戻してから setup の書き換えを書き直す。
+ * 途中のディレクトリがリンクに替わったものと、サブモジュールは書き直さない。HEAD がほかのコミットに動いていれば、何も変えずに
+ * WorktreeChangedError
+ */
+export function writeSetupState(worktree: string, state: SetupState): void {
+  guarded(() => {
+    assertHeadAt(worktree, state.commit);
+    dropLinks(worktree);
+    clearIndex(worktree, state.commit);
+    for (const path of identChanges(worktree, state.commit)) removeInside(worktree, path);
+    mustRunGit(["reset", "--quiet", "--hard", state.commit, "--"], { cwd: worktree });
+    for (const [path, saved] of state.files) {
+      if (saved.kind === "missing") removeInside(worktree, path);
+      if (saved.kind === "link") linkInside(worktree, path, saved.target, saved.type);
+      if (saved.kind !== "file") continue;
+      const file = writeInside(worktree, path, saved.data);
+      if (process.platform === "win32") continue;
+      const mode = statSync(file).mode & 0o777;
+      // 実行できる印は、読める人に付ける
+      chmodSync(file, saved.executable ? mode | ((mode & 0o444) >> 2) : mode & ~0o111);
+    }
+  });
+}
+
+/** `$Id: … $` の中だけが違うファイル。git は違いと見ないので、reset --hard では書き直されない */
+function identChanges(worktree: string, commit: string): string[] {
+  const idents = ["ls-files", "-z", "--", ":(top,attr:ident)"];
+  if (mustRunGit(idents, { cwd: worktree }) === "") return [];
+  const plain = new Set(worktreeContentStatus(worktree, commit));
+  return trackedChanges(worktree, commit)
+    .filter((line) => !plain.has(line))
+    .map((line) => line.slice(3));
+}
+
+/**
+ * 検証を始める前に呼ぶ。作業役がコミットしたファイルに残った、前のコミットの `$Id: <ID> $` を、判定するコミットから取り出した形に
+ * そろえる。後の段の書き換えと見分けるため
+ */
+export function refreshIdents(worktree: string, commit: string): void {
+  guarded(() => {
+    if (identChanges(worktree, commit).length > 0) writeSetupState(worktree, cleanState(commit));
+  });
+}
+
+/** コマンドが index に足した新しいファイルを、消さずに管理外に戻す（reset --hard は、index にあるものを消す） */
+function clearIndex(worktree: string, commit: string): void {
+  mustRunGit(["reset", "--quiet", commit, "--"], { cwd: worktree });
+}
+
+/**
+ * 検証のコマンドを動かした後に呼ぶ。次の段も同じ中身で動くよう、管理しているファイルが書き換わっていれば（整形するコマンドなど）
+ * 控えた状態に戻し、書き換わっていたパスを返す。サブモジュールの中は戻せないので、名前だけを返す。管理外のファイルは残す。HEAD が
+ * ほかのコミットに動いているか、戻せなければ WorktreeChangedError（呼ぶ側は人に回す）
+ */
+export async function returnToSetup(worktree: string, state: SetupState): Promise<string[]> {
+  let changed: string[] = [];
+  await restoring(worktree, () => {
+    // やり直すときは、1 回目に一部だけ戻ったものも数える
+    const now = differencesFrom(worktree, state);
+    changed = [...new Set([...changed, ...now])];
+    if (now.length === 0) return;
+    writeSetupState(worktree, state);
+    const left = differencesFrom(worktree, state);
+    if (left.length > 0) {
+      throw new WorktreeChangedError(
+        `検証のコマンドが書き換えたファイルを、元の中身に戻せませんでした（${left.slice(0, 5).join("、")}）`,
+      );
+    }
+  });
+  const inside = guarded(() =>
+    submoduleState(
+      worktree,
+      state.commit,
+      new Set(state.files.keys()),
+      state.filledSubmodules,
+    ).changed.filter((path) => !state.submoduleFiles.includes(path)),
+  );
+  return [...new Set([...changed, ...inside])].sort();
+}
+
+/**
+ * 評価役の前と push の前などに呼ぶ。setup の書き換えも含めて、判定するコミットの中身に戻し、戻したパスを返す。setup が変えた
+ * サブモジュールは git では戻らないので、そのまま残す（setupChanges は、setup が変えたと分かっているパス）
+ */
+export async function returnToJudged(
+  worktree: string,
+  commit: string,
+  setupChanges: readonly string[] = [],
+): Promise<string[]> {
+  let changed: string[] = [];
+  await restoring(worktree, () => {
+    const now = [...changedFiles(worktree, commit).keys()];
+    // 中身は同じでも、index に入れたままの変更が、後のコミットに混ざらないようにする
+    const staged = (...filter: string[]): string[] =>
+      nulList(
+        mustRunGit(
+          ["diff", "--cached", "--name-only", "--no-renames", "-z", ...filter, commit, "--"],
+          {
+            cwd: worktree,
+          },
+        ),
+      );
+    const indexed = staged();
+    // 新しく足したファイルは、管理外に戻すだけなので数えない
+    changed = [
+      ...new Set([...changed, ...now, ...(indexed.length === 0 ? [] : staged("--diff-filter=a"))]),
+    ];
+    if (now.length === 0) {
+      if (indexed.length > 0) clearIndex(worktree, commit);
+      return;
+    }
+    writeSetupState(worktree, cleanState(commit));
+    const left = [...changedFiles(worktree, commit).keys()].filter(
+      (path) => !setupChanges.includes(path),
+    );
+    if (left.length > 0) {
+      throw new WorktreeChangedError(
+        `検証のコマンドが書き換えたファイルを、判定するコミットの中身に戻せませんでした（${left.slice(0, 5).join("、")}）`,
+      );
+    }
+  });
+  return changed;
+}
+
+/**
+ * 合格した後に Okloom が worktree で作ったコミットの ID を返す。parent の上に、paths（リポジトリのルートから。ディレクトリなら
+ * その下のすべて）だけを変えた 1 つのコミットであることを確かめる。違えば WorktreeChangedError。作った直後に呼び、後で push する
+ * のはこの ID にする（docs/decisions.md「#446」）
+ */
+export function ownCommit(worktree: string, parent: string, paths: readonly string[]): string {
+  const commit = commitIdOf(worktree, "HEAD");
+  const parents = mustRunGit(["rev-list", "--parents", "--max-count=1", commit, "--"], {
+    cwd: worktree,
+  });
+  const changed = changedPaths(worktree, parent, commit);
+  const others = changed.filter(
+    (path) => !paths.some((own) => path === own || path.startsWith(`${own}/`)),
+  );
+  if (parents.trim() !== `${commit} ${parent}` || others.length > 0) {
+    throw new WorktreeChangedError(
+      `合格したコミット（${parent.slice(0, 12)}）の上に、Okloom の書いたファイルだけのコミットを作れませんでした${others.length === 0 ? "" : `（ほかの変更: ${others.slice(0, 5).join("、")}）`}`,
+    );
+  }
+  return commit;
+}
+
+/** 取り込みのコミットの ID を返す。親が、決めた 2 つのコミットであることを確かめる。違えば WorktreeChangedError */
+export function ownMerge(worktree: string, parents: readonly [string, string]): string {
+  const commit = commitIdOf(worktree, "HEAD");
+  const found = mustRunGit(["rev-list", "--parents", "--max-count=1", commit, "--"], {
+    cwd: worktree,
+  });
+  if (found.trim() !== [commit, ...parents].join(" ")) {
+    throw new WorktreeChangedError(
+      `最新のベースを取り込んだ後の HEAD（${commit.slice(0, 12)}）が、Okloom の作った取り込みのコミットではありません`,
+    );
+  }
+  return commit;
+}
+
+/** base から head までに変わったパス（消したものも） */
+export const changedPaths = (worktree: string, base: string, head: string): string[] =>
+  nulList(judgedNameStatus(worktree, base, head)).filter((_, i) => i % 2 === 1);
 
 /** NUL を除いた中身のほとんどが、文字として読めるか */
 export function looksLikeText(data: Buffer): boolean {
@@ -271,8 +592,7 @@ export type JudgedRepo = {
  */
 export function openJudgedRepo(worktree: string, base: string, head: string): JudgedRepo {
   const { changed, trees, baseTree } = verifyCommits(worktree, base, head);
-  const dir = mkdtempSync(join(tmpdir(), "okloom-diff-"));
-  const close = (): void => rmSync(dir, { recursive: true, force: true });
+  const { dir, close } = openScratchFor(worktree);
   try {
     const place = join(dir, "git");
     const tree = join(dir, "tree");
@@ -294,6 +614,7 @@ export function openJudgedRepo(worktree: string, base: string, head: string): Ju
     };
     for (const object of changed.values()) write(object);
     const attributes = join(dir, "attributes");
+    const env = closedEnv();
     const git: DiffGit = (args, { input, asText = [] } = {}) => {
       writeFileSync(attributes, asText.map((path) => `${attributePattern(path)} diff\n`).join(""));
       const result = spawnGit(
@@ -302,6 +623,7 @@ export function openJudgedRepo(worktree: string, base: string, head: string): Ju
           place,
           "--work-tree",
           tree,
+          ...LONG_PATHS,
           "-c",
           "core.quotepath=false",
           // 利用者全体の属性にも左右されない
@@ -311,6 +633,7 @@ export function openJudgedRepo(worktree: string, base: string, head: string): Ju
         ],
         {
           cwd: tree,
+          env,
           indexFile: join(dir, "index"),
           ...(input === undefined ? {} : { input, stdio: "pipe" as const }),
         },
@@ -369,7 +692,7 @@ function numstatOf(
   base: string,
   head: string,
 ): { readonly lines: string[]; readonly textual: string[] } {
-  const lines = nulList(git([...NUMSTAT, base, head]));
+  const lines = nulList(git([...NUMSTAT, base, head, "--"]));
   const binary = lines
     .map((line) => /^-\t-\t(.*)$/s.exec(line)?.[1])
     .filter((path): path is string => path !== undefined);
@@ -393,7 +716,7 @@ function numstatOf(
   );
   const textual = undecided.filter((path) => !unreadable.includes(path));
   if (textual.length === 0) return { lines, textual };
-  return { lines: nulList(git([...NUMSTAT, base, head], { asText: textual })), textual };
+  return { lines: nulList(git([...NUMSTAT, base, head, "--"], { asText: textual })), textual };
 }
 
 /** `git diff --numstat -z --no-renames` と同じ形の、判定に使う行の数。base と head はコミットの ID */
@@ -408,7 +731,16 @@ export function judgedNumstat(worktree: string, base: string, head: string): str
 /** `git diff --name-status -z --no-renames` の出力。base と head はコミットの ID */
 export function judgedNameStatus(worktree: string, base: string, head: string): string {
   return withJudgedRepo(worktree, base, head, (git) =>
-    git(["diff", "--name-status", "-z", "--no-renames", "--ignore-submodules=dirty", base, head]),
+    git([
+      "diff",
+      "--name-status",
+      "-z",
+      "--no-renames",
+      "--ignore-submodules=dirty",
+      base,
+      head,
+      "--",
+    ]),
   );
 }
 
@@ -421,7 +753,7 @@ export function judgedPatch(
   return withJudgedRepo(worktree, base, head, (git) => {
     const { textual } = numstatOf(git, worktree, base, head);
     const diff = (flags: readonly string[]): string =>
-      git(["diff", "--no-color", "--ignore-submodules=dirty", ...flags, base, head], {
+      git(["diff", "--no-color", "--ignore-submodules=dirty", ...flags, base, head, "--"], {
         asText: textual,
       });
     return { patch: diff([]), stat: diff(["--stat"]) };

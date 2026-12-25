@@ -247,7 +247,12 @@ test("worktree が動かす前と違えば HEAD に戻し、動かす前から�
   assert.ok(!existsSync(join(repo, "stray", "left.txt")));
   assert.ok(existsSync(join(repo, "evidence", "keep.txt")));
   // 変わっていなければ何もしない
-  assert.deepEqual(restoreWorktree(repo, before), { changed: [], restored: true, error: null });
+  assert.deepEqual(restoreWorktree(repo, before), {
+    changed: [],
+    tracked: [],
+    restored: true,
+    error: null,
+  });
 });
 
 test("道具がディレクトリをリンクに替えても HEAD に戻し、外のファイルは変えない", () => {
@@ -329,7 +334,7 @@ test("偽の道具で動かし、何も見つけないテストのファイル�
     ["test/a.test.ts"],
   );
   assert.equal(result.tests.unverified, null);
-  assert.deepEqual(result.restore, { changed: [], restored: true, error: null });
+  assert.deepEqual(result.restore, { changed: [], tracked: [], restored: true, error: null });
 });
 
 test("道具が落ちたら failed で、足りないかもしれないプロジェクトの設定を理由に添える。本番に触れるコマンドなら動かさない", async () => {

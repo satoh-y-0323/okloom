@@ -32,16 +32,20 @@
  *
  * npm の依存を持たず、ビルドもしない（Node が型を取り除いてそのまま動かす）。公開する tarball には入れない。
  */
-import { spawn, spawnSync } from "node:child_process";
+import { type SpawnSyncReturns, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
+  closeSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
+  openSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { leftProcessCode } from "./left-process.ts";
 
@@ -265,6 +269,36 @@ function tryCommands(run: FakeRun, cwd: string, scriptPath: string): void {
   }
 }
 
+function oneLine(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+/**
+ * コマンドを動かし、エラー出力を返す。パイプで受けると、残ったプロセスが口を持つ間は終わらないので、ファイルに受ける。
+ * サンドボックスの中では、並んで動く起動の PID が同じになることがあるので、置き場所は動かすたびに作る
+ */
+function runCommand(command: string, args: readonly string[], cwd: string) {
+  const dir = mkdtempSync(join(tmpdir(), "okloom-fake-claude-"));
+  try {
+    const log = join(dir, "stderr");
+    const fd = openSync(log, "w");
+    let result: SpawnSyncReturns<Buffer>;
+    try {
+      result = spawnSync(command, args, { cwd, stdio: ["ignore", "ignore", fd] });
+    } finally {
+      closeSync(fd);
+    }
+    return { result, stderr: readFileSync(log, "utf8") };
+  } finally {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // 残ったプロセスがファイルを開いている間は、Windows では消せないことがある
+    }
+  }
+}
+
 function act(run: FakeRun, cwd: string): void {
   for (const [file, content] of Object.entries(run.writeFiles ?? {})) {
     const target = resolve(cwd, file);
@@ -278,9 +312,13 @@ function act(run: FakeRun, cwd: string): void {
     if (command === undefined) {
       continue;
     }
-    const result = spawnSync(command, rest, { cwd, stdio: ["ignore", "ignore", "inherit"] });
+    // ランナーが見せるのは、エラー出力の最後の 1 行だけ。落ちたコマンドのエラー出力を、その行に入れる
+    const { result, stderr } = runCommand(command, rest, cwd);
+    process.stderr.write(stderr);
     if (result.status !== 0) {
-      fail(`コマンドが失敗しました（${[command, ...rest].join(" ")}）: ${result.status}`);
+      fail(
+        `コマンドが失敗しました（${oneLine([command, ...rest].join(" "), 200)}）: ${result.status ?? result.signal ?? result.error?.message}: ${oneLine(stderr, 1_000)}`,
+      );
     }
   }
 }
@@ -656,4 +694,11 @@ function chooseRun(run: FakeRun, args: readonly string[]): FakeRun {
   return hit ? chooseRun(condition.use, args) : run;
 }
 
+// 例外で落ちたときも、ランナーが見せる最後の 1 行に原因を残す（Node.js は、最後に自分の版を出す）
+process.on("uncaughtException", (error) => {
+  process.stderr.write(
+    `${error.stack ?? ""}\nfake-claude: 例外で落ちました: ${oneLine(error.message, 1_000)}\n`,
+  );
+  process.exit(1);
+});
 main();

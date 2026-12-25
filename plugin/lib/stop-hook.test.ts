@@ -108,6 +108,15 @@ test("未コミットの変更があれば止め、ファイルを示す", async
   assert.match(output.reason, /1 回目/);
 });
 
+test("中身のある $Id: … $ のあるファイルを、ident の属性のある所にコミットしても止めない（#446）", async () => {
+  const { repo, base } = makeRepo();
+  writeFileSync(join(repo, ".gitattributes"), "*.c ident\n");
+  writeFileSync(join(repo, "id.c"), "// $Id: id.c,v 1.2 2001/02/03 someone Exp $\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "--quiet", "-m", "ident");
+  assert.deepEqual(await runStopHook(input(repo), { env: envOf(base) }), {});
+});
+
 test("コミットと違う中身のファイルがあれば、index の印で git status に出なくても止める（#438）", async () => {
   const { repo, base } = makeRepo();
   git(repo, "update-index", "--assume-unchanged", "ok.txt");

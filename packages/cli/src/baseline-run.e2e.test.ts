@@ -497,12 +497,16 @@ test("okloom run：判定の後にプロジェクトのコマンドが index に
   );
   const result = s.run();
   rmSync(judgedMark, { force: true });
-  assert.equal(result.status, 1, result.detail);
-  assert.match(result.stderr, /uncommitted_changes/, result.detail);
-  assert.deepEqual(s.state().pullRequests ?? [], [], result.detail);
+  assert.equal(result.status, 0, result.detail);
   const run = JSON.parse(
     readFileSync(join(runDirOf(`${result.stdout}${result.stderr}`), "run.json"), "utf8"),
   );
+  assert.deepEqual(
+    run.approval.hits.find((hit: { rule: string }) => hit.rule === "files_rewritten")?.items,
+    ["現在の動作の記録し直し: cli/app.mjs（この変更に含まれるファイル）"],
+    result.detail,
+  );
+  assert.ok(s.state().pullRequests?.[0]?.labels?.includes("okloom:needs-review"), result.detail);
   assert.deepEqual(
     git(["diff", "--name-only", `${run.branch}~1`, run.branch], user).split("\n"),
     ["cli/.okloom/baseline.json"],

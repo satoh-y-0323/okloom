@@ -113,7 +113,9 @@ test("並べた Issue の結末を、実行記録から 1 行で示す（M5 #168
       quarantined: false,
       ...change,
     }) as RunRecord;
-  const merge = (status: string) => ({ status }) as unknown as RunRecord["merge"];
+  const merge = (status: string, more = {}) =>
+    ({ status, ...more }) as unknown as RunRecord["merge"];
+  const gate = { ok: false, failures: [{ code: "command_failed", message: "" }] };
   assert.equal(
     formatIssueOutcome(1, record({ merge: merge("merged") }), 0),
     "Issue #1: PR をマージしました: https://github.com/o/r/pull/9（実行 ID r1） → 終了コード 0",
@@ -124,8 +126,13 @@ test("並べた Issue の結末を、実行記録から 1 行で示す（M5 #168
     /自動マージせずに人に回しました/,
   );
   assert.match(
-    formatIssueOutcome(1, record({ merge: merge("base_failed") }), 1),
+    formatIssueOutcome(1, record({ merge: merge("base_failed", { afterMerge: { gate } }) }), 1),
     /マージ後のベースブランチの検証で落ちました/,
+  );
+  // 検証を動かせなかったときは、落ちたと書かない
+  assert.match(
+    formatIssueOutcome(1, record({ merge: merge("base_failed", { afterMerge: null }) }), 1),
+    /マージ後のベースブランチを検証できませんでした/,
   );
   assert.match(
     formatIssueOutcome(2, record({ status: "needs_human" }), 1),

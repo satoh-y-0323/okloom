@@ -65,15 +65,17 @@ const REPOSITORY_ENV = [
  */
 const NO_HOOKS = process.platform === "win32" ? process.execPath : "/dev/null";
 
-/** どの git にも付ける設定 */
-const SETTINGS = [
-  `core.hooksPath=${NO_HOOKS}`,
+/** コミットの ID が指す中身だけを読ませる設定。評価役が自分で動かす git にも渡す（evaluator.ts） */
+export const READ_SETTINGS: readonly string[] = [
   "core.fsmonitor=false",
   "core.untrackedCache=false",
   "core.commitGraph=false",
   // GIT_GRAFT_FILE を使うと出る、grafts の古さの案内
   "advice.graftFileDeprecated=false",
 ];
+
+/** どの git にも付ける設定 */
+const SETTINGS = [`core.hooksPath=${NO_HOOKS}`, ...READ_SETTINGS];
 
 /** 差分を出すコマンド。利用者の設定の、外の差分の道具と textconv を使わない */
 const DIFF_COMMANDS = new Set(["diff", "show", "log"]);
@@ -349,12 +351,36 @@ export function listDirsAtCommit(ref: string, dir: string, options: GitOptions =
     .map((entry) => Buffer.from(entry.name, "latin1").toString("utf8"));
 }
 
+/** Windows で、置き場所のパスの長さのためにファイルを取り出せなくならないようにする引数。ほかの OS では効かない */
+export const LONG_PATHS = ["-c", "core.longpaths=true"] as const;
+
 /** 中身と実行権が同じ、ふつうのファイルか。実行権は、git が見る設定のときだけ比べる（呼ぶ側が決める） */
 function sameFile(a: string, b: string, compareMode: boolean): boolean {
   const [x, y] = [a, b].map((path) => lstatSync(path, { throwIfNoEntry: false }));
   if (x?.isFile() !== true || y?.isFile() !== true || x.size !== y.size) return false;
   if (compareMode && (x.mode & 0o100) !== (y.mode & 0o100)) return false;
   return readFileSync(a).equals(readFileSync(b));
+}
+
+const IDENT = /\$Id:[^$\r\n]*\$/g;
+
+/** `$Id$` か `$Id: … $` のある、ふつうのファイルか */
+function hasIdent(path: string): boolean {
+  if (lstatSync(path, { throwIfNoEntry: false })?.isFile() !== true) return false;
+  const data = readFileSync(path);
+  return data.includes("$Id:") || data.includes("$Id$");
+}
+
+/** 中身が同じか。exact でなければ、`$Id: … $` の中の違いは同じと見なす */
+function sameIdents(path: string, original: string, exact: boolean): boolean {
+  const [a, b] = [readFileSync(path), readFileSync(original)];
+  if (exact || a.equals(b)) return a.equals(b);
+  const plain = (data: Buffer): string =>
+    data
+      .toString("latin1")
+      .replaceAll("\r\n", "\n")
+      .replace(IDENT, () => "$Id$");
+  return plain(a) === plain(b);
 }
 
 /**
@@ -364,15 +390,21 @@ function sameFile(a: string, b: string, compareMode: boolean): boolean {
  * 改行の形などがコミットの中でそろっていないファイル（`.gitattributes` に text とあるのに CRLF のままコミットしたもの）は、
  * 取り出したままでも git には違って見える。コミットからもう一度取り出したものと同じなら、違いに数えない。
  *
- * sparse なら、いまの sparse checkout の決まりで取り出さないファイルがないことも、違いに数えない
+ * sparse なら、いまの sparse checkout の決まりで取り出さないファイルがないことも、違いに数えない。place は、一時的な index と
+ * 取り出したファイルを置くディレクトリ
+ *
+ * git は `ident` の属性のあるファイルの `$Id: … $` の中を比べない（コミットするときに空にするので、作業ツリーに古い中身が残って
+ * いても、正しくコミットしてある）。ほかの所は、取り出し直したものと比べる。exactIdent なら `$Id: … $` の中も、バイト列で比べる
  */
 export function contentStatus(
   worktree: string,
   commit: string,
   run: (args: readonly string[], options: GitOptions) => SpawnSyncReturns<string> = spawnGit,
   sparse = false,
+  place: string = tmpdir(),
+  exactIdent = false,
 ): string[] {
-  const dir = mkdtempSync(join(tmpdir(), "okloom-index-"));
+  const dir = mkdtempSync(join(place, "okloom-index-"));
   try {
     const go = (args: readonly string[], options: GitOptions = {}): string => {
       const result = run(args, { cwd: worktree, indexFile: join(dir, "index"), ...options });
@@ -389,7 +421,9 @@ export function contentStatus(
       // 決まりは、取り出すときにだけ当たる。空の場所に取り出してみて、git が飛ばしたファイルを読む
       const indexFile = join(dir, "sparse");
       mkdirSync(join(dir, "tree"));
-      go(["--work-tree", join(dir, "tree"), "read-tree", "-m", "-u", commit], { indexFile });
+      go([...LONG_PATHS, "--work-tree", join(dir, "tree"), "read-tree", "-m", "-u", commit], {
+        indexFile,
+      });
       const skipped = new Set(
         list(go(["ls-files", "-v", "-z"], { indexFile }))
           .filter((line) => /^S /i.test(line))
@@ -397,23 +431,35 @@ export function contentStatus(
       );
       lines = lines.filter((line) => !(line.startsWith(" D ") && skipped.has(line.slice(3))));
     }
+    const listed = new Set(lines.map((line) => line.slice(3)));
+    const idents = list(go(["ls-files", "-z", "--full-name", "--", ":(top,attr:ident)"])).filter(
+      (path) => !listed.has(path),
+    );
     const modified = lines.filter((line) => line.startsWith(" M ")).map((line) => line.slice(3));
-    if (modified.length === 0) return lines;
+    if (modified.length + idents.length === 0) return lines;
     const root = go(["rev-parse", "--show-toplevel"]).replace(/\r?\n$/, "");
     const fileMode = go(["config", "--type=bool", "--default=true", "core.fileMode"]).trim();
+    const suspects = idents.filter((path) => hasIdent(join(root, path)));
+    if (modified.length + suspects.length === 0) return lines;
     const out = join(dir, "out");
-    const again = run(["checkout-index", `--prefix=${out}/`, "--stdin", "-z"], {
+    const again = run([...LONG_PATHS, "checkout-index", `--prefix=${out}/`, "--stdin", "-z"], {
       cwd: root,
       indexFile: join(dir, "index"),
-      input: modified.map((path) => `${path}\0`).join(""),
+      input: [...modified, ...suspects].map((path) => `${path}\0`).join(""),
       stdio: "pipe",
     });
     // 取り出せなければ（変換のプログラムの失敗など）、違うものとして扱う
-    if (again.error !== undefined || again.status !== 0) return lines;
+    const hidden = (paths: readonly string[]) => paths.map((path) => ` M ${path}`);
+    if (again.error !== undefined || again.status !== 0) return [...lines, ...hidden(suspects)];
     const same = new Set(
       modified.filter((path) => sameFile(join(root, path), join(out, path), fileMode === "true")),
     );
-    return lines.filter((line) => !(line.startsWith(" M ") && same.has(line.slice(3))));
+    return [
+      ...lines.filter((line) => !(line.startsWith(" M ") && same.has(line.slice(3)))),
+      ...hidden(
+        suspects.filter((path) => !sameIdents(join(root, path), join(out, path), exactIdent)),
+      ),
+    ];
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

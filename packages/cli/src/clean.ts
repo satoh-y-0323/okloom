@@ -52,6 +52,7 @@ import {
   originLocks,
 } from "./remote-lock.ts";
 import { leftCacheOf, removeTree } from "./sandbox-cache.ts";
+import { scratchRoot } from "./scratch-dir.ts";
 import { hasPendingStagingCleanup, retryRunStagingCleanup } from "./staging-cleanup.ts";
 import { checkedCwd, guardLeftWorktree, runGit } from "./worktree-guard.ts";
 import {
@@ -390,6 +391,8 @@ export function cleanCommand(
     output.stderr(`okloom clean: ${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }
+  // 途中で止まった okloom が残した、git の一時ファイルも片付ける（docs/decisions.md「#446」）
+  if (!options.dryRun && existsSync(dirname(runsDir))) scratchRoot(dirname(dirname(runsDir)));
   return cleanAll(runsDir, options, output, cwd);
 }
 

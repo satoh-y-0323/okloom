@@ -50,7 +50,19 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 
 import type { BaselineFormatting } from "./baseline-format.ts";
 import { type Bounds, boundChild, boundNote } from "./bounded-child.ts";
 import { withheldTokensNote, withoutCloudCredentials } from "./cloud-env.ts";
-import { commitIdsOf, judgedNameStatus, judgedNumstat, verifyCommits } from "./commit-view.ts";
+import {
+  assertHeadAt,
+  captureSetupState,
+  cleanState,
+  commitIdsOf,
+  judgedNameStatus,
+  judgedNumstat,
+  refreshIdents,
+  returnToSetup,
+  type SetupState,
+  setupChangesOf,
+  verifyCommits,
+} from "./commit-view.ts";
 import {
   type BaselineChange,
   baselineReportChanges,
@@ -90,9 +102,21 @@ import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.t
 import { productionCommandsIn } from "./production-commands.ts";
 import { isLink, staysInside } from "./real-path.ts";
 import { createOutputRedactor, StreamRedactor } from "./redact.ts";
+import {
+  type BaseRewrites,
+  combineRewrites,
+  listRewrites,
+  pathsOf,
+  REWRITE_STAGE_LABELS,
+  type StageRewrites,
+  splitSubmodules,
+  stageRewrites,
+  unexplainedRewrites,
+} from "./rewrites.ts";
 import { copyInside, makeDirInside, openLog, writeJsonRecord } from "./safe-write.ts";
 import type { CommandWrapper, SandboxFailureNote, SandboxSession } from "./sandbox.ts";
 import { type SandboxClue, sharedClues } from "./sandbox-signs.ts";
+import { insideSubmodules } from "./submodules.ts";
 import {
   assertWorktreeUnchanged,
   checkedCwd,
@@ -125,6 +149,8 @@ export type GateFailureKind =
   | "protected_path_changed"
   /** コマンドが 0 以外で終わった、または起動できなかった */
   | "command_failed"
+  /** 実行の間に進んだベースの、ベースのコミットだけの worktree での setup が通らなかった（環境の失敗。#446） */
+  | "base_setup_failed"
   /** コマンドが時間の上限を超えた */
   | "timeout"
   /** E2E は通ったが、証拠が 1 つもない */
@@ -146,11 +172,44 @@ export type GateFailureKind =
   /** 再現テストを載せたベースのコミットで、コマンドが最後まで動いたか分からない（見張りが途中で終わった。#441） */
   | "reproduction_unverified";
 
+/**
+ * 作業役には直せない検証ゲートの不合格。設定はベースのコミットから読むので作業役には直せず、
+ * git の失敗は環境のせい。どちらも直させずに人に回す
+ */
+export const GATE_UNFIXABLE: ReadonlySet<GateFailureKind> = new Set([
+  "config_invalid",
+  "production_command",
+  "git_error",
+  "base_setup_failed",
+  "reproduction_setup_failed",
+  "reproduction_unverified",
+  "sandbox_unsupported",
+]);
+
+/** 検証ゲートの要約が、通ったか落ちたかの判定か。環境や設定のせいで動かせなかったものは、変更が落ちたとは書かない（#446） */
+export const isJudged = (gate: { readonly kind: string | null } | null): boolean =>
+  gate !== null && !(GATE_UNFIXABLE as ReadonlySet<string | null>).has(gate.kind);
+
 export type GateOptions = {
   /** 作業役の worktree（git の作業ディレクトリ）のパス */
   readonly worktreeDir: string;
   /** 作業を始めたときに確定した、ベースのコミット ID。設定はここから読む */
   readonly baseRef: string;
+  /**
+   * 判定するコミットの ID。worktree の HEAD がこのコミットでなければ WorktreeChangedError。省略時は、始めの HEAD のコミットに
+   * 決める。段が終わるごとに、worktree がこのコミットのままかを確かめる（docs/decisions.md「#446」）
+   */
+  readonly headCommit?: string;
+  /**
+   * setup の段の後に、setup が変えたファイルの状態を受け取る。合格した後の worktree はこの状態なので、呼ぶ側は、後の段の
+   * コマンドの後は returnToSetup で、評価役と push の前は returnToJudged で戻す（同「#446」）
+   */
+  readonly onSetupState?: (state: SetupState) => void;
+  /**
+   * 実行の間に進んだベースを取り込んだ後の判定か。setup が clone の git の設定か hook を書くプロジェクトでは、ベースの
+   * コミットだけの一時的な worktree で先に setup を動かし、設定を控え直す（同「#446」）
+   */
+  readonly baseMoved?: boolean;
   /** リポジトリのルートから見たプロジェクトのディレクトリ（`/` 区切り）。ルートなら `.` */
   readonly projectDir: string;
   /**
@@ -218,6 +277,16 @@ export type GateOptions = {
    * 理由に添える
    */
   readonly sandboxProbe?: SandboxProbe | undefined;
+  /**
+   * 段の書き換えと比べる、ベースのコミットの結果（rewrites.ts。docs/decisions.md「#446」）。渡せば、E2E が差分に含まれない
+   * ファイルを書き換えたときに、ベースのコミットの E2E も動かして確かめる。baseMoved なら known は取り込む前のベースの結果で、
+   * それで説明できない書き換えがあるときに、いまのベースの setup・check・E2E を動かす。remainingMs は、確かめ始めるときに
+   * 1 回だけ呼び、使ってよい時間を返す（後の評価役などの分を除いたもの）。使い切ったら、確かめられなかったとする。
+   * 省略時は確かめない
+   */
+  readonly baseRewrites?:
+    | { readonly known: BaseRewrites | null; readonly remainingMs: () => number }
+    | undefined;
   /** 上限の値と確かめ方の差し替え（テスト用。bounded-child.ts） */
   readonly limits?: ExecuteOptions["limits"];
 };
@@ -293,6 +362,19 @@ export function createE2eTurn(): E2eTurn {
     await previous;
     return open;
   };
+}
+
+/** 順番を limitMs まで待つ。来なければ null を返し、後で来た順番はすぐ次に渡す */
+async function turnWithin(turn: E2eTurn, limitMs: number): Promise<(() => void) | null> {
+  const taken = turn();
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), Math.min(Math.max(0, limitMs), 2 ** 31 - 1));
+  });
+  const release = await Promise.race([taken, late]);
+  clearTimeout(timer);
+  if (release === null) void taken.then((open) => open());
+  return release;
 }
 
 /** E2E のテストのファイル 1 つの、ベースからの変更 */
@@ -424,6 +506,10 @@ type GateResultBase = {
   /** observe の段で落ちたもの。止めずに次の段に進んだ */
   readonly observed: readonly GateObservation[];
   readonly commands: readonly CommandRun[];
+  /** setup・check・E2E が書き換えた、管理しているファイル（rewrites.ts。#446）。setup の分は、後の段を動かす間も残した */
+  readonly rewrites: readonly StageRewrites[];
+  /** 書き換えと比べる、ベースのコミットの結果。GateOptions の baseRewrites を渡したときだけある */
+  readonly baseRewrites?: BaseRewrites | null;
   /** 集めた証拠。E2E が落ちたときも、作業役が原因を読めるよう集める */
   readonly evidence: readonly EvidenceFile[];
   /**
@@ -805,6 +891,9 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   let e2eRetry: E2eRetry | null = null;
   let reproduction: Reproduction | null = null;
   let mobilePlatforms: GateResultBase["mobilePlatforms"] = null;
+  let setupState: SetupState = cleanState(options.headCommit ?? "");
+  let rewrites: readonly StageRewrites[] = [];
+  let baseRewrites: BaseRewrites | null = options.baseRewrites?.known ?? null;
 
   const finish = (failure: GateFailure | null): GateResult => {
     const finishedAt = new Date();
@@ -821,6 +910,8 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       skippedStages,
       observed,
       commands,
+      rewrites,
+      ...(options.baseRewrites === undefined ? {} : { baseRewrites }),
       evidence,
       baselineChanges,
       e2eTestChanges,
@@ -929,11 +1020,18 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   const status = git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], worktreeDir);
   if (!status.ok) return fail("worktree", "git_error", status.error);
   // 判定するコミットの中身を ID と照らし、作業ツリーのすべてのファイルを、index の控えに頼らずにコミットと比べる（#438）
-  const judgedCommits = commitIdsOf(worktreeDir, [options.baseRef, "HEAD"]) as [string, string];
+  // 名前（HEAD）はコマンドが動かせるので、ここで決めた ID だけを使う（#446）
+  const judgedCommits = commitIdsOf(worktreeDir, [
+    options.baseRef,
+    options.headCommit ?? "HEAD",
+  ]) as [string, string];
+  const headCommit = judgedCommits[1];
+  if (options.headCommit !== undefined) assertHeadAt(worktreeDir, headCommit);
+  setupState = cleanState(headCommit);
   verifyCommits(worktreeDir, ...judgedCommits);
   let compared: string[];
   try {
-    compared = worktreeContentStatus(worktreeDir, "HEAD");
+    compared = worktreeContentStatus(worktreeDir, headCommit);
   } catch (error) {
     if (error instanceof WorktreeChangedError) throw error;
     return fail("worktree", "git_error", error instanceof Error ? error.message : String(error));
@@ -964,13 +1062,14 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     );
   }
   passedStages.push("worktree");
+  refreshIdents(worktreeDir, headCommit);
   // 残っていた証拠（作業役が手元で動かした E2E や前の実行の出力）を、どのコマンドにも見せない
   const linked = removeEvidence(worktreeDir, projectAbs, config);
   if (linked !== null) {
     return fail("worktree", "uncommitted_changes", linked.reason, { paths: linked.paths });
   }
 
-  // 3. 保護されたパス（ベースのコミットと HEAD を比べる）。大文字小文字の違いも同じパスとみなすので、
+  // 3. 保護されたパス（ベースと判定するコミットを比べる）。大文字小文字の違いも同じパスとみなすので、
   //    pathspec で絞らずに全体の差分を見る。リポジトリのルートの既定の保護パス（CI の定義など）も見る。
   const changes = nameStatusList(judgedNameStatus(worktreeDir, ...judgedCommits));
   const projectPrefix = configPathInRepo(options.projectDir).slice(0, -CONFIG_FILE.length);
@@ -978,11 +1077,11 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   const recordedBlob =
     recorded === null
       ? null
-      : git(["rev-parse", "--verify", "--quiet", `HEAD:${recorded.path}`], worktreeDir);
+      : git(["rev-parse", "--verify", "--quiet", `${headCommit}:${recorded.path}`], worktreeDir);
   const recordedUnchanged =
     recorded !== null && recordedBlob?.ok === true && recordedBlob.stdout.trim() === recorded.blob;
   const blobAtHead = (path: string): string | null => {
-    const blob = git(["rev-parse", "--verify", "--quiet", `HEAD:${path}`], worktreeDir);
+    const blob = git(["rev-parse", "--verify", "--quiet", `${headCommit}:${path}`], worktreeDir);
     return blob.ok ? blob.stdout.trim() : null;
   };
   const judged = options.judgedE2eTests ?? [];
@@ -1034,6 +1133,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   let lastNote: SandboxFailureNote | null = null;
   /**
    * 1 つの段のコマンドを順に動かす。最初に落ちたものを返し、すべて通れば null。logSuffix はログの名前に足す。
+   * timeoutMs を関数で渡すと、コマンドごとに動かす直前に決める。
    * at を渡すと、そのディレクトリで動かし、記録を at.sink に入れる（再現テストのベースのコミット。差分テストの
    * 記録との違いも失敗に数える）。ログの名前の前に at.logPrefix を付ける
    */
@@ -1048,18 +1148,19 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   const runCommands = async (
     stage: CommandStage,
     list: readonly string[],
-    timeoutMs: number,
+    timeoutMs: number | (() => number),
     logSuffix: string,
     at?: RunAt,
   ): Promise<GateFailure | null> => {
     const run = () => runInOrder(stage, list, timeoutMs, logSuffix, at);
     if (stage !== "setup" || list.length === 0) return run();
-    return withSetupTurn(at?.cwd ?? projectAbs, at?.base === true ? "base" : "candidate", run);
+    const cwd = at?.cwd ?? projectAbs;
+    return withSetupTurn(cwd, at?.base === true ? "base" : "candidate", run);
   };
   const runInOrder = async (
     stage: CommandStage,
     list: readonly string[],
-    timeoutMs: number,
+    limit: number | (() => number),
     logSuffix: string,
     at: RunAt | undefined,
   ): Promise<GateFailure | null> => {
@@ -1068,6 +1169,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     const prefix = at?.logPrefix ?? "";
     for (const [index, command] of list.entries()) {
       let failure: GateFailure | null = null;
+      const timeoutMs = typeof limit === "number" ? limit : limit();
       const logFile = `logs/${prefix}${stage}${logSuffix}-${index + 1}.log`;
       const reportFile = `${REPORTS_DIR}/${prefix}${stage}-${index + 1}-baseline.json`;
       const begin = Date.now();
@@ -1261,6 +1363,135 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     const none = { command: null, outputTail: null, logFile: null };
     return { stage: "e2e", kind: "evidence_missing", ...problem, ...none };
   };
+  if (
+    options.baseMoved === true &&
+    config.setup.length > 0 &&
+    modeOf("setup") !== "off" &&
+    needsBaseSetup(worktreeDir)
+  ) {
+    const made = addBaseWorktree(worktreeDir, options.baseRef);
+    if (!made.ok) return fail("setup", "git_error", made.error);
+    const scope = outer?.scope("group") ?? null;
+    try {
+      const failed = await runCommands(
+        "setup",
+        config.setup,
+        options.timeoutMs?.setup ?? config.commandTimeoutSeconds * 1000,
+        "",
+        {
+          cwd: resolve(made.baseDir, options.projectDir),
+          sink: [],
+          logPrefix: "base-",
+          sandbox: scope,
+          base: true,
+        },
+      );
+      if (failed !== null) {
+        return finish({
+          ...failed,
+          kind: "base_setup_failed",
+          reason: `最新のベースのコミットだけの worktree で setup が通らないので、検証ゲートを動かせませんでした。環境かベースブランチの失敗で、作業役の変更のためではありません（${failed.reason}）`,
+        });
+      }
+    } finally {
+      scope?.release();
+      removeTempWorktree(worktreeDir, made.baseDir, made.scratch);
+    }
+  }
+  /** 段の書き換えを記録に足す。証拠の置き場所の中は数えない */
+  const noteRewrites = (stage: CommandStage, paths: readonly string[]): void => {
+    const counted = paths.filter((path) => !isEvidencePath(config, options.projectDir, path));
+    const own = changes.map(({ path }) => path);
+    const inside = insideSubmodules(worktreeDir, headCommit, counted);
+    rewrites = combineRewrites([...rewrites, stageRewrites(stage, counted, own, inside)]);
+  };
+  /**
+   * ベースのコミットの setup・check・E2E を、作業役のコミットと同じ順に動かし、書き換えたファイルを返す。E2E が落ちたら、
+   * 作業役のコミットと同じく 1 回だけやり直す
+   */
+  const rewritesAtBase = async (remainingMs: () => number): Promise<BaseRewrites> => {
+    const begin = Date.now();
+    let setup: string[] | null = null;
+    let check: string[] | null = null;
+    const done = (paths: string[] | null, reason: string | null): BaseRewrites => ({
+      setup,
+      check,
+      e2e: { paths, reason, durationMs: Date.now() - begin },
+    });
+    const deadline = begin + remainingMs();
+    const left = (): number => deadline - Date.now();
+    const timeUp = "後の評価役かマージの分を除くと、比べる時間が足りませんでした";
+    if (left() <= 0) return done(null, timeUp);
+    const made = addBaseWorktree(worktreeDir, options.baseRef);
+    if (!made.ok) return done(null, made.error);
+    const { baseDir, scratch } = made;
+    const scope = outer?.scope("group") ?? null;
+    const counted = (paths: readonly string[]): string[] =>
+      paths.filter((path) => !isEvidencePath(config, options.projectDir, path));
+    try {
+      const at = {
+        cwd: resolve(baseDir, options.projectDir),
+        sink: [],
+        logPrefix: "rewrites-base-",
+        sandbox: scope,
+        base: true,
+      };
+      let state = cleanState(options.baseRef);
+      for (const [stage, list] of stages) {
+        if (modeOf(stage) === "off") {
+          if (stage === "check") check = [];
+          continue;
+        }
+        const limit = options.timeoutMs?.[stage] ?? config.commandTimeoutSeconds * 1000;
+        const run = (logSuffix: string) =>
+          runCommands(stage, list, () => Math.max(1, Math.min(limit, left())), logSuffix, at);
+        const release =
+          stage === "e2e" && options.e2eTurn !== undefined
+            ? await turnWithin(options.e2eTurn, left())
+            : () => {};
+        let failure: GateFailure | null;
+        const first: string[] = [];
+        if (release === null) return done(null, timeUp);
+        try {
+          if (left() <= 0) return done(null, timeUp);
+          failure = await run("");
+          if (stage === "e2e" && failure !== null && left() > 0) {
+            first.push(...(await returnToSetup(baseDir, state)));
+            removeEvidence(baseDir, at.cwd, config);
+            failure = await run("-retry");
+          }
+        } finally {
+          release();
+        }
+        if (failure !== null && left() <= 0) return done(null, timeUp);
+        if (stage === "setup") {
+          if (failure !== null) {
+            return done(null, `ベースのコミットで setup が落ちました: ${failure.reason}`);
+          }
+          state = captureSetupState(baseDir, options.baseRef);
+          setup = counted(setupChangesOf(state));
+          continue;
+        }
+        const again = await returnToSetup(baseDir, state);
+        const paths = counted([...new Set([...first, ...again])].sort());
+        // check が落ちても、E2E は続けて動かす。作業役のコミットの check が落ちるかは、上の段で見ている
+        if (stage === "check") {
+          if (failure === null) check = paths;
+        } else {
+          return failure === null
+            ? done(paths, null)
+            : done(null, `ベースのコミットで E2E がやり直しても落ちました: ${failure.reason}`);
+        }
+      }
+      return done([], null);
+    } catch (error) {
+      if (!(error instanceof WorktreeChangedError)) throw error;
+      return done(null, error.message);
+    } finally {
+      scope?.release();
+      removeTempWorktree(worktreeDir, baseDir, scratch);
+    }
+  };
   for (const [stage, list] of stages) {
     const mode = modeOf(stage);
     // OS ごとの E2E しかなく、この機械で動かせる OS がないときは、E2E を動かさない（未確認として人に回す）
@@ -1287,6 +1518,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       ) {
         // 同じコミットで E2E だけを 1 回やり直す。落ちた回の出力はログと e2eRetry に残す（decisions.md「M4 #149」）
         const firstCommands = commands.splice(firstIndex);
+        noteRewrites(stage, await returnToSetup(worktreeDir, setupState));
         const retried = evidenceUnclear() ?? (await runCommands(stage, list, timeoutMs, "-retry"));
         e2eRetry = { firstFailure: failure, firstCommands, passed: retried === null };
         failure = retried;
@@ -1298,12 +1530,21 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     if (failure !== null && stage === "e2e" && e2eRetry !== null) {
       failure = await compareWithBase(failure);
     }
+    // 次の段も、同じ中身で動かす。setup の書き換えは、後の段に要るものとして残す。落ちた段の分も、作業役が原因を読めるよう
+    // 記録する（#446）
+    if (stage === "setup") {
+      setupState = captureSetupState(worktreeDir, headCommit);
+      options.onSetupState?.(setupState);
+      noteRewrites(stage, setupChangesOf(setupState));
+    } else {
+      noteRewrites(stage, await returnToSetup(worktreeDir, setupState));
+    }
     if (failure !== null) {
       if (mode !== "observe") return finish(failure);
       observed.push(failure);
-      continue;
+    } else {
+      passedStages.push(stage);
     }
-    passedStages.push(stage);
   }
 
   // 7. 証拠（e2e のモードに従う）
@@ -1324,6 +1565,25 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     if (!observed.some((o) => o.stage === "e2e")) observed.push(missing);
   } else if (!observed.some((o) => o.stage === "e2e")) {
     passedStages.push("evidence");
+  }
+
+  // 差分に含まれない書き換えが、変更に関係なくいつも起きるものかを、ベースのコミットで確かめる（#446）
+  if (options.baseRewrites !== undefined) {
+    const { known, remainingMs } = options.baseRewrites;
+    if (options.baseMoved === true) {
+      const left = unexplainedRewrites(rewrites, known).some(({ others }) => others.length > 0);
+      baseRewrites = left ? await rewritesAtBase(remainingMs) : null;
+    } else if (
+      (known?.e2e?.paths ?? null) === null &&
+      rewrites.some(({ stage, others }) => stage === "e2e" && others.length > 0)
+    ) {
+      const { e2e } = await rewritesAtBase(remainingMs);
+      baseRewrites = {
+        setup: known?.setup ?? null,
+        check: known?.check ?? null,
+        ...(e2e === undefined ? {} : { e2e }),
+      };
+    }
   }
 
   // 8. 再現テスト（障害の Issue だけ。modes によらず enforce。decisions.md「M6 #200」）
@@ -1371,8 +1631,6 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       },
     );
   }
-  const head = git(["rev-parse", "HEAD"], worktreeDir);
-  if (!head.ok) return reproduceFail("git_error", head.error);
   const made = addBaseWorktree(worktreeDir, options.baseRef);
   if (!made.ok) return reproduceFail("git_error", made.error);
   const { baseDir, scratch } = made;
@@ -1405,7 +1663,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     }
     // 再現テストだけを、作業役のコミットの中身でベースに載せる（足したものは足す）
     verifyCommits(worktreeDir, ...judgedCommits);
-    const overlay = git(["checkout", head.stdout.trim(), "--", ...testPaths.map(literal)], baseDir);
+    const overlay = git(["checkout", headCommit, "--", ...testPaths.map(literal)], baseDir);
     if (!overlay.ok) return reproduceFail("git_error", overlay.error);
     for (const [stage, list] of stages) {
       if (modeOf(stage) === "off") continue;
@@ -1538,6 +1796,26 @@ function collectEvidence(
   });
 }
 
+/** 作業役への返事に書く、段が書き換えて元に戻したファイル */
+export function rewriteFeedback(rewrites: readonly StageRewrites[]): string[] {
+  return rewrites.flatMap((item) => {
+    const label = REWRITE_STAGE_LABELS[item.stage];
+    const { restored, inSubmodules } = splitSubmodules(item);
+    return [
+      ...(restored === null
+        ? []
+        : [
+            `${label} が次の管理しているファイルを書き換えたので、コミットの中身に戻しました。書き換えた中身が要るなら、コミットしてください${item.stage === "setup" ? "（起動のときに知らせた、いつも書き換わるファイルは、コミットに入れません）" : ""}: ${listRewrites(restored, REWRITES_SHOWN)}`,
+          ]),
+      ...(inSubmodules === null
+        ? []
+        : [
+            `${label} がサブモジュールの中の次のファイルを書き換えました。サブモジュールの中は戻していないので、書き換えた後の中身のままです: ${listRewrites(inSubmodules, REWRITES_SHOWN)}`,
+          ]),
+    ];
+  });
+}
+
 /** 不合格の理由を、作業役に渡す文章にする（やり直しのプロンプトに入れる） */
 export function formatGateFeedback(result: GateResult): string {
   if (result.ok) return "検証ゲート（①型・lint・テスト、②E2E と証拠）に合格しました。";
@@ -1558,6 +1836,7 @@ export function formatGateFeedback(result: GateResult): string {
   if (failure.outputTail !== null && failure.outputTail.trim() !== "") {
     lines.push("出力の末尾:", fence(failure.outputTail));
   }
+  lines.push(...rewriteFeedback(result.rewrites));
   return lines.join("\n");
 }
 
@@ -1610,6 +1889,9 @@ function cell(text: string): string {
 /** PR の本文に載せる再現テストの出力の末尾の長さ */
 const REPRO_TAIL_CHARS = 2_000;
 
+/** 並べる、検証の段が書き換えたファイルの数。全体は gate.json の rewrites にある */
+const REWRITES_SHOWN = 20;
+
 /** PR の本文の既定の上限。GitHub の本文の上限（65,536 文字）から、ほかの記述の分を残す */
 export const DEFAULT_REPORT_MAX_CHARS = 20_000;
 
@@ -1636,6 +1918,19 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
       lines.push(`- ${STAGE_LABELS[o.stage]}（${o.kind}）：${cell(o.reason)}`);
     }
     lines.push("");
+  }
+  if (result.rewrites.length > 0) {
+    lines.push(
+      "**検証の間に書き換わったファイル**（書き換えはコミットに入らない。setup の分は、後の段を動かす間だけ残した）:",
+      "",
+      ...result.rewrites.map((item) => {
+        const list = cell(listRewrites(item, REWRITES_SHOWN));
+        const own = item.overlapping.length;
+        const inside = item.inSubmodules?.length ?? 0;
+        return `- ${REWRITE_STAGE_LABELS[item.stage]}（${pathsOf(item).length} 件${own === 0 ? "" : `。はじめの ${own} 件は、この変更に含まれるファイル`}${inside === 0 ? "" : `。サブモジュールの中の ${inside} 件は、戻していない`}）：${list}`;
+      }),
+      "",
+    );
   }
   if (result.mobilePlatforms !== null) {
     const { verified, unverified } = result.mobilePlatforms;

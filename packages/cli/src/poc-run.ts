@@ -599,7 +599,7 @@ async function build(
     }
     throw error;
   } finally {
-    taken.release();
+    await taken.release();
   }
 }
 
@@ -740,7 +740,8 @@ async function buildPrototype(
     let head: string | null = null;
     let withheld: readonly WithheldEvidence[] = [];
     try {
-      head = headOf();
+      // 判定した（最後の回の）コミット。検証のコマンドが動かした HEAD ではない（#446）
+      head = log.record.attempts.at(-1)?.headCommit ?? headOf();
       withheld = evidenceIn(head);
       if (withheld.length === 0) pushed = pushIfCommitted(head);
       else tellWithheld(withheld, `試作は push せず、worktree（${worktree}）のブランチ`);
