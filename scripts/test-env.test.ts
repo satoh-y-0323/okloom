@@ -20,6 +20,7 @@ test("test-env：作業役・評価役・ゲートから受け継いだランナ
     OKLOOM_BASE_COMMIT: "bf88c88",
     OKLOOM_PROJECT_DIR: ".",
     OKLOOM_EVAL_ID: "eval-1",
+    OKLOOM_HOOK_RECORDS: "hooks",
     OKLOOM_EVALUATOR_RUN_ID: "20261220T073238Z-2d9968",
     OKLOOM_SECURITY_ID: "GHSA-xxxx-xxxx-xxxx",
     OKLOOM_BASELINE_REPORT: "logs/check-1-baseline.json",

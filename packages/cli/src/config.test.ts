@@ -815,6 +815,7 @@ test("projectCommandEnv：ランナーの内部の変数を除き、差分テス
     OKLOOM_BASE_COMMIT: "abc",
     OKLOOM_PROJECT_DIR: "app",
     OKLOOM_EVAL_ID: "eval-1",
+    OKLOOM_HOOK_RECORDS: "hooks",
     OKLOOM_EVALUATOR_RUN_ID: "run-1",
     OKLOOM_SECURITY_ID: "GHSA-1",
     OKLOOM_BASELINE_REPORT: "inherited.json",
