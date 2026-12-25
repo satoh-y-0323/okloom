@@ -290,6 +290,9 @@ export function nextMergeStep(
     return { kind: "stop", reason: `PR に \`${LABEL_NEEDS_REVIEW}\` が付いていました` };
   }
   if (view.isDraft) return { kind: "stop", reason: "PR が下書きに戻されていました" };
+  if (expected.ci.kind === "hand_off") {
+    return { kind: "hand_off", outcome: "escalated", reason: expected.ci.reason };
+  }
   if (view.headRefOid !== expected.headCommit) {
     return { kind: "wait", reason: "置き場所が PR の head の更新を反映するのを待っています" };
   }
@@ -394,6 +397,8 @@ const NO_FORGE_CI: CiExpectation = {
   workflows: [],
   pushWorkflows: [],
   countsPush: false,
+  unnamed: { pullRequest: 0, push: 0, knownNames: [] },
+  removed: [],
   reasons: ["Issue と PR の置き場所が CI を待つ機能を持ちません"],
 };
 

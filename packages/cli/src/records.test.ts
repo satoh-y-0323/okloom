@@ -148,6 +148,8 @@ function mergedRecord(runId: string): RunRecord {
             workflows: ["CI"],
             pushWorkflows: ["CI"],
             countsPush: true,
+            unnamed: { pullRequest: 1, push: 0, knownNames: ["CI"] },
+            removed: ["Jenkinsfile"],
             reasons: ["ベースブランチの必須チェック：build"],
           },
           error: null,

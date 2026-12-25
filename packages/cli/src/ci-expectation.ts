@@ -16,8 +16,11 @@
  * - none（来ないはず）：必須チェックが読めて空で、pull_request か作業ブランチへの push で動くワークフローも、外部の CI の定義もない。待たない。
  *   ワークフローは、動かないと読み取れたときだけ「動かない」に数える（読み取れなければ unknown。#453）
  * - unknown（分からない）：必須チェックが読めない・ワークフローに条件がある・読めない・head のコミットのメッセージに
- *   `[skip ci]` などがある・外部の CI の定義がある・ベースのコミットにある CI の定義が head にない（そのうえで expected の材料がない）。チェックか実行が現れるまで
+ *   `[skip ci]` などがある・外部の CI の定義がある（そのうえで expected の材料がない）。チェックか実行が現れるまで
  *   待ち、現れたら expected と同じに終わるまで待つ。現れないまま時間の上限を過ぎたら、merge.ts が人に回す
+ *
+ * ベースのコミットにある CI の定義が head にないときは、判定によらず、待たずに人に回す（待っても、なくなった定義の CI は
+ * 動かない。#453）
  *
  * CI の定義の読み方は置き場所ごと（CiDefinitions。置き場所の口 forge.ts の ForgeCi.definitions）。GitHub は上のとおり
  * （GITHUB_ACTIONS）。GitLab は gitlab.ts（プロジェクトの「パイプラインが成功しないとマージできない」と .gitlab-ci.yml。
@@ -42,6 +45,17 @@ export type CiExpectation = {
    * ワークフローがあるとき
    */
   readonly countsPush: boolean;
+  /**
+   * 動くと読めたが `name:` を確かに読めないワークフローの数（出来事ごと）と、ほかのワークフローの読めた名前。読めた名前に
+   * 当たらない実行が、この数の名前だけ現れて完了するまで待つ（#453）
+   */
+  readonly unnamed: {
+    readonly pullRequest: number;
+    readonly push: number;
+    readonly knownNames: readonly string[];
+  };
+  /** ベースのコミットにあって、head のコミットにない CI の定義。あれば待たずに人に回す（#453） */
+  readonly removed: readonly string[];
   /** 判定の根拠（端末にも出す） */
   readonly reasons: readonly string[];
 };
@@ -58,6 +72,8 @@ export type WorkflowTrigger = {
   readonly file: string;
   /** `gh run list` の workflowName と同じ名前（`name:` がなければファイルのパス） */
   readonly name: string;
+  /** `name:` を確かに読めない（name はファイルのパスで、実行の名前とは限らない） */
+  readonly nameUnreadable?: boolean;
   /** always：条件なしで動く。never：動かない。conditional：条件があるか読めず、分からない */
   readonly pullRequest: "always" | "never" | "conditional";
   /** conditional・never の理由（always では GitHub Actions は空、GitLab CI は根拠の文） */
@@ -249,7 +265,8 @@ function entriesOf(block: readonly Line[]): Entry[] | null {
 /**
  * ブランチの名前が、絞り込みの項目（https://docs.github.com/actions/reference/workflows-and-actions/workflow-syntax の
  * filter pattern）のどれかに当たるか。ワイルドカードは、最初の特殊な文字の前までの決まった部分がブランチの先頭と
- * 違えば「当たらない」、`**` だけなら「当たる」と読む。ほかの決められない形は unknown
+ * 違えば「当たらない」、`**` だけなら「当たる」と読む。`*` は `/` に当たらないので、特殊な文字が 1 つずつの `*` だけなら、
+ * `/` の数がブランチの名前と違えば「当たらない」。ほかの決められない形は unknown
  */
 function matchesBranch(patterns: readonly string[], branch: string): "yes" | "no" | "unknown" {
   if (patterns.some((pattern) => pattern.includes("\\"))) return "unknown";
@@ -259,6 +276,8 @@ function matchesBranch(patterns: readonly string[], branch: string): "yes" | "no
     const special = pattern.search(/[*?[\]!+]/);
     if (special < 0) return pattern === branch ? "yes" : "no";
     if (pattern === "**") return "yes";
+    const slashes = (text: string): number => text.split("/").length;
+    if (!/\*\*|[?[\]!+]/.test(pattern) && slashes(pattern) !== slashes(branch)) return "no";
     // ? は直前の文字が 0 個でもよいので、直前の文字は決まった部分に入れない
     const fixed = pattern.slice(0, pattern[special] === "?" ? Math.max(special - 1, 0) : special);
     return branch.startsWith(fixed) ? "unknown" : "no";
@@ -408,18 +427,13 @@ export function readWorkflowTrigger(
           baseBranch,
           headBranch,
         );
-  // 名前を確かに読めなければ、その名前の実行を待てない
-  const named = (trigger: EventTrigger): EventTrigger =>
-    name === null && trigger.runs === "always"
-      ? conditional("name: を読めないので、実行を名前で見分けられません")
-      : trigger;
-  const pullRequest = named(events.pullRequest);
   return {
     file,
     name: name ?? file,
-    pullRequest: pullRequest.runs,
-    detail: pullRequest.detail,
-    push: named(events.push),
+    ...(name === null ? { nameUnreadable: true } : {}),
+    pullRequest: events.pullRequest.runs,
+    detail: events.pullRequest.detail,
+    push: events.push,
   };
 }
 
@@ -485,9 +499,19 @@ export function judgeCiExpectation(input: {
   const definitions = input.definitions ?? GITHUB_ACTIONS;
   const requiredChecks = input.required.ok ? [...new Set(input.required.names)] : [];
   const always = input.workflows.filter((w) => w.pullRequest === "always");
-  const workflows = [...new Set(always.map((w) => w.name))];
+  const named = (list: readonly WorkflowTrigger[]): string[] => [
+    ...new Set(list.filter((w) => w.nameUnreadable !== true).map((w) => w.name)),
+  ];
+  const unnamedOf = (list: readonly WorkflowTrigger[]): number =>
+    list.filter((w) => w.nameUnreadable === true).length;
+  const workflows = named(always);
   const pushed = input.workflows.filter((w) => w.push?.runs === "always");
-  const pushWorkflows = [...new Set(pushed.map((w) => w.name))];
+  const pushWorkflows = named(pushed);
+  const unnamed = {
+    pullRequest: unnamedOf(always),
+    push: unnamedOf(pushed),
+    knownNames: named(input.workflows),
+  };
   const neverPushed = (w: WorkflowTrigger) => (w.push?.runs ?? "never") === "never";
   const reasons: string[] = [];
   const uncertain: string[] = [];
@@ -509,6 +533,12 @@ export function judgeCiExpectation(input: {
   }
   for (const w of pushed) {
     reasons.push(`ワークフロー ${w.name}（${w.file}）が作業ブランチへの push で動きます`);
+  }
+  for (const w of new Set([...always, ...pushed])) {
+    if (w.nameUnreadable !== true) continue;
+    reasons.push(
+      `${w.file} の name: を読めないので、ほかのワークフローの名前ではない実行を待ちます`,
+    );
   }
   for (const w of input.workflows) {
     const details = new Set([
@@ -543,7 +573,7 @@ export function judgeCiExpectation(input: {
       `head のコミットのメッセージに ${input.skipCi} があり、ワークフローが動かないことがあります`,
     );
   }
-  const definite = requiredChecks.length + workflows.length + pushWorkflows.length > 0;
+  const definite = requiredChecks.length + always.length + pushed.length > 0;
   const verdict: CiVerdict = definite ? "expected" : uncertain.length > 0 ? "unknown" : "none";
   return {
     verdict,
@@ -551,6 +581,8 @@ export function judgeCiExpectation(input: {
     workflows,
     pushWorkflows,
     countsPush: !input.workflows.every(neverPushed),
+    unnamed,
+    removed: input.removed,
     reasons: [...reasons, ...uncertain],
   };
 }
@@ -558,18 +590,22 @@ export function judgeCiExpectation(input: {
 /** 判定を端末に出す 1 行 */
 export function formatCiExpectation(expectation: CiExpectation): string {
   const head =
-    expectation.verdict === "expected"
-      ? "CI が来るはずなので、そろって終わるまで待ちます"
-      : expectation.verdict === "none"
-        ? "CI は来ないはずなので、待たずに進みます"
-        : "CI が来るかが分からないので、チェックが現れるまで待ちます（現れないまま時間の上限を過ぎたら人に回します）";
+    expectation.removed.length > 0
+      ? "CI の定義がなくなっているので、待たずに PR を人に回します"
+      : expectation.verdict === "expected"
+        ? "CI が来るはずなので、そろって終わるまで待ちます"
+        : expectation.verdict === "none"
+          ? "CI は来ないはずなので、待たずに進みます"
+          : "CI が来るかが分からないので、チェックが現れるまで待ちます（現れないまま時間の上限を過ぎたら人に回します）";
   return `${head}（根拠：${expectation.reasons.join("。")}）`;
 }
 
 export type CiProgress =
   | { readonly kind: "done" }
   | { readonly kind: "wait"; readonly reason: string }
-  | { readonly kind: "fail"; readonly reason: string };
+  | { readonly kind: "fail"; readonly reason: string }
+  /** CI の結果によらず人に回す */
+  | { readonly kind: "hand_off"; readonly reason: string };
 
 /**
  * この PR の CI に数える実行の出来事。push は、作業ブランチへの push で動く（か、動くかが分からない）ワークフローが
@@ -587,6 +623,12 @@ export function ciProgress(
   checks: readonly PullRequestCheck[],
   runs: readonly WorkflowRun[],
 ): CiProgress {
+  if (expectation.removed.length > 0) {
+    return {
+      kind: "hand_off",
+      reason: `ベースブランチにある CI の定義が、PR のコミットにありません: ${expectation.removed.join("、")}`,
+    };
+  }
   const prRuns = runs.filter(
     (run) => PR_EVENTS.has(run.event) || (expectation.countsPush && run.event === "push"),
   );
@@ -617,6 +659,23 @@ export function ciProgress(
     return {
       kind: "wait",
       reason: `ワークフローの実行が現れるのを待っています: ${notStarted.join("、")}`,
+    };
+  }
+  // 名前を読めないワークフローの実行は、読めた名前に当たらないものとして数える（同じ名前の実行は 1 つに数える）
+  const known = new Set(expectation.unnamed.knownNames);
+  const others = (event: string): number =>
+    new Set(
+      prRuns
+        .filter((run) => run.event === event && !known.has(run.workflowName))
+        .map((run) => run.workflowName),
+    ).size;
+  if (
+    others("pull_request") < expectation.unnamed.pullRequest ||
+    others("push") < expectation.unnamed.push
+  ) {
+    return {
+      kind: "wait",
+      reason: "name: を読めないワークフローの実行が現れるのを待っています",
     };
   }
   const running = prRuns.filter((run) => run.status !== "completed");

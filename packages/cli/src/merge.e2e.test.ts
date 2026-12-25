@@ -250,12 +250,12 @@ test("作業ブランチへの push で動く CI：遅れて現れても、合�
   }
 });
 
-test("ベースにある CI の定義が PR のコミットにない：遅れて現れるチェックを待ち、不合格ならマージせずに人に回す（#453）", () => {
+test("ベースにある CI の定義が PR のコミットにない：ほかの CI が合格しても、マージせずに消えたファイルの名前を付けて人に回す（#453）", () => {
   const f = fixture("ci-removed", {
     ...projectFiles(".", "example:app"),
     Jenkinsfile: "pipeline {}\n",
   });
-  f.gh([issueOf(1)], [{ name: "jenkins", conclusion: "FAILURE", hiddenViews: 3 }]);
+  f.gh([issueOf(1)], [{ name: "lint", conclusion: "SUCCESS" }]);
   const before = f.remoteMain();
   const base = worker("ok");
   const removing = {
@@ -265,10 +265,15 @@ test("ベースにある CI の定義が PR のコミットにない：遅れて
   const result = runSync(f, ".", [removing, evaluator]);
   assert.equal(result.status, 0, result.detail);
   const merge = runOf(f, 1).merge;
-  assert.equal(merge?.rounds[0]?.ci?.verdict, "unknown", result.detail);
-  assert.match(merge?.rounds[0]?.ci?.reasons.join("\n") ?? "", /Jenkinsfile/);
-  assert.equal(merge?.rounds[0]?.outcome, "checks_failed", result.detail);
+  assert.equal(merge?.status, "needs_review", result.detail);
+  assert.equal(merge?.rounds[0]?.outcome, "escalated", result.detail);
+  assert.deepEqual(merge?.rounds[0]?.ci?.removed, ["Jenkinsfile"]);
+  assert.match(merge?.reason ?? "", /Jenkinsfile/);
+  const [pr] = f.state().pullRequests ?? [];
+  assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
+  assert.match(pr?.comments?.at(-1) ?? "", /Jenkinsfile/);
   assert.equal(f.remoteMain(), before);
+  assert.ok(!f.calls().some((args) => args[0] === "pr" && args[1] === "merge"));
 });
 
 test("CI が来るかが分からない：必須チェックが読めず、チェックが現れないまま上限を過ぎたら、マージせずに人に回す（M7 #244）", () => {

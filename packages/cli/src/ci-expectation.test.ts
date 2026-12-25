@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   ciProgress,
   externalCiFiles,
+  formatCiExpectation,
   GITHUB_ACTIONS,
   judgeCiExpectation,
   readWorkflowTrigger,
@@ -254,9 +255,18 @@ test("ワークフロー：作業ブランチへの push で動くかを読む�
     [push("    tags: ['v*']\n"), "never"],
     [push("    tags:\n    - v[0-9]+.[0-9]+.[0-9]+\n    tags-ignore: ['*-rc']\n"), "never"],
     [push("    branches-ignore: ['**']\n"), "never"],
+    // * は / に当たらないので、/ の数が違えば当たらない
+    [push("    branches: ['*']\n"), "never"],
+    [push("    branches: [main, '*.x']\n"), "never"],
+    [push("    branches: ['*.*.*']\n"), "never"],
+    [push("    branches: ['*/*/*']\n"), "never"],
+    [push("    branches-ignore: ['*']\n"), "always"],
     // 決められない
+    [push("    branches: ['*/*']\n"), "conditional"],
+    [push("    branches: ['*/**/x']\n"), "conditional"],
+    [push("    branches: ['*[/]*']\n"), "conditional"],
+    [push("    branches: ['*', '!main']\n"), "never"],
     [push("    branches: ['okloom/**']\n"), "conditional"],
-    [push("    branches: ['*']\n"), "conditional"],
     [push("    branches: ['*/**']\n"), "conditional"],
     [push("    branches: ['okloomx?/**']\n"), "conditional"],
     [push("    branches: ['**', '!okloom/**']\n"), "conditional"],
@@ -319,6 +329,9 @@ test("ワークフロー：branches とベースの比べ方と、キーの順�
     ["    branches: ['release/**', main]\n", "main", "always"],
     ["    branches: ['**']\n", "main", "always"],
     ["    branches: ['release/**']\n", "main", "never"],
+    ["    branches: ['*/*']\n", "main", "never"],
+    ["    branches: ['*']\n", "release/1.0", "never"],
+    ["    branches: ['*']\n", "main", "conditional"],
     ["    branches: ['release/**']\n", "release/1.0", "conditional"],
     ["    branches: [main, '!main']\n", "main", "conditional"],
     ["    branches: ['mainx?']\n", "main", "conditional"],
@@ -339,7 +352,7 @@ test("ワークフロー：branches とベースの比べ方と、キーの順�
   }
 });
 
-test("ワークフロー：name: を確かに読めなければ、その名前では待たずに分からないとする（#453）", () => {
+test("ワークフロー：name: を確かに読めなければ、ほかの読めた名前に当たらない実行が現れて終わるまで待つ（#453）", () => {
   const readable: Array<[string, string]> = [
     ["name: Build and test\n", "Build and test"],
     ["name: Build #1\n", "Build"],
@@ -370,27 +383,75 @@ test("ワークフロー：name: を確かに読めなければ、その名前�
     "name: CI\nname: Other\n",
   ]) {
     const t = trigger(`${name}on: [push, pull_request]\n`);
-    assert.equal(t.pullRequest, "conditional", name);
-    assert.equal(t.push?.runs, "conditional", name);
-    assert.match(t.detail, /name: を読めない/, name);
-    const judged = judgeCiExpectation({ ...none, workflows: [t] });
-    assert.equal(judged.verdict, "unknown", name);
-    const run = { event: "push", status: "completed", conclusion: "success" };
+    assert.equal(t.pullRequest, "always", name);
+    assert.equal(t.push?.runs, "always", name);
+    assert.equal(t.nameUnreadable, true, name);
+    const lint = trigger("name: Lint\non:\n  pull_request:\n    paths: [src]\n");
+    const judged = judgeCiExpectation({ ...none, workflows: [t, lint] });
+    assert.equal(judged.verdict, "expected", name);
+    assert.deepEqual([judged.workflows, judged.pushWorkflows], [[], []], name);
+    const run = (workflowName: string, event: string, status = "completed") => ({
+      workflowName,
+      event,
+      status,
+      conclusion: status === "completed" ? "success" : "",
+    });
+    const kind = (...runs: ReturnType<typeof run>[]) => ciProgress(judged, [], runs).kind;
+    assert.equal(kind(), "wait", name);
+    // ほかの読めた名前の実行と、片方の出来事の実行だけでは足りない
+    assert.equal(kind(run("Lint", "pull_request"), run("実際の名前", "push")), "wait", name);
+    assert.equal(kind(run("実際の名前", "pull_request")), "wait", name);
     assert.equal(
-      ciProgress(judged, [], [{ ...run, workflowName: "実際の名前" }]).kind,
-      "done",
+      kind(run("実際の名前", "pull_request"), run("実際の名前", "push", "queued")),
+      "wait",
       name,
     );
+    assert.equal(kind(run("実際の名前", "pull_request"), run("実際の名前", "push")), "done", name);
     // 動かないと読めたものは、名前を読めなくても動かない
     assert.equal(trigger(`${name}on: workflow_dispatch\n`).pullRequest, "never", name);
   }
 });
 
-test("判定：ベースにある CI の定義が head になければ分からない（#453）", () => {
+test("そろったか：name: を読めないワークフローが 2 つあれば、2 つの名前の実行を待つ（#453）", () => {
+  const judged = judgeCiExpectation({
+    ...none,
+    workflows: [
+      trigger("name: &a A\non: pull_request\n"),
+      trigger("name: &b B\non: pull_request\n"),
+    ],
+  });
+  const run = (workflowName: string) => ({
+    workflowName,
+    event: "pull_request",
+    status: "completed",
+    conclusion: "success",
+  });
+  assert.equal(ciProgress(judged, [], [run("A"), run("A")]).kind, "wait");
+  assert.equal(ciProgress(judged, [], [run("A"), run("B")]).kind, "done");
+});
+
+test("判定：ベースにある CI の定義が head になければ、ほかの CI があっても待たずに人に回す（#453）", () => {
   const judged = judgeCiExpectation({ ...none, removed: ["Jenkinsfile"] });
   assert.equal(judged.verdict, "unknown");
   assert.match(judged.reasons.join("\n"), /Jenkinsfile/);
-  assert.equal(ciProgress(judged, [], []).kind, "wait");
+  assert.deepEqual(judged.removed, ["Jenkinsfile"]);
+  assert.match(formatCiExpectation(judged), /人に回します.*Jenkinsfile/);
+  const others = judgeCiExpectation({
+    ...none,
+    required: { ok: true, names: ["build"] },
+    workflows: [always],
+    removed: ["Jenkinsfile"],
+  });
+  const passed = [{ name: "build", bucket: "pass" as const }];
+  const run = { event: "pull_request", status: "completed", conclusion: "success" };
+  for (const progress of [
+    ciProgress(judged, [], []),
+    ciProgress(others, [], []),
+    ciProgress(others, passed, [{ ...run, workflowName: "CI" }]),
+  ]) {
+    assert.equal(progress.kind, "hand_off");
+    assert.match((progress as { reason: string }).reason, /Jenkinsfile/);
+  }
   assert.deepEqual(
     GITHUB_ACTIONS.definitionFiles([
       ".circleci/config.yml",
