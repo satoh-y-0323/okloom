@@ -33,6 +33,7 @@ function gate(evidenceCount = 1): GateResult {
     modes: { check: "enforce", e2e: "enforce" },
     skippedStages: [],
     observed: [],
+    evidencePlaces: ["evidence/"],
     baselineChanges: [],
     e2eTestChanges: [],
     rewrites: [],

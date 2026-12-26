@@ -52,11 +52,13 @@ import { type Bounds, boundChild, boundNote } from "./bounded-child.ts";
 import { withheldTokensNote, withoutCloudCredentials } from "./cloud-env.ts";
 import {
   assertHeadAt,
+  type ContentMarks,
   captureSetupState,
   cleanState,
   commitIdsOf,
   judgedNameStatus,
   judgedNumstat,
+  type RewrittenContent,
   refreshIdents,
   returnToSetup,
   type SetupState,
@@ -83,6 +85,7 @@ import {
   REPO_PROTECTED_PATHS,
   readConfigAtRef,
 } from "./config.ts";
+import { listEvidenceFiles, type SkippedEvidence } from "./evidence-files.ts";
 import { GitObjectError } from "./git.ts";
 import {
   formatHttpSummary,
@@ -96,6 +99,7 @@ import {
   PLATFORM_LABELS,
   platformAvailability,
   platformCommands,
+  testsOnlyOnUnverified,
   type UnverifiedPlatform,
 } from "./mobile-platforms.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
@@ -104,6 +108,7 @@ import { isLink, staysInside } from "./real-path.ts";
 import { createOutputRedactor, StreamRedactor } from "./redact.ts";
 import {
   type BaseRewrites,
+  codePath,
   combineRewrites,
   listRewrites,
   pathsOf,
@@ -115,11 +120,11 @@ import {
 } from "./rewrites.ts";
 import {
   closeLog,
-  copyInside,
   LogWriteError,
   makeDirInside,
   openLog,
   UnsafePathError,
+  writeInside,
   writeJsonRecord,
 } from "./safe-write.ts";
 import type { CommandWrapper, SandboxFailureNote, SandboxSession } from "./sandbox.ts";
@@ -177,7 +182,10 @@ export type GateFailureKind =
   | "reproduction_failing_after_fix"
   /** ベースのコミットの setup が落ちた（再現テストを動かす前の環境の失敗） */
   | "reproduction_setup_failed"
-  /** 再現テストを載せたベースのコミットで、コマンドが最後まで動いたか分からない（見張りが途中で終わった。#441） */
+  /**
+   * 再現テストがベースのコミットで落ちるかを確かめられない（見張りが途中で終わった（#441）か、この機械で動かせない OS の E2E に
+   * だけある（#469））
+   */
   | "reproduction_unverified";
 
 /**
@@ -516,10 +524,16 @@ type GateResultBase = {
   readonly commands: readonly CommandRun[];
   /** setup・check・E2E が書き換えた、管理しているファイル（rewrites.ts。#446）。setup の分は、後の段を動かす間も残した */
   readonly rewrites: readonly StageRewrites[];
+  /** check と E2E が書き換えた後の中身の印。評価役が動かし直したテストの書き換えと比べる（#469）。なければ省略 */
+  readonly rewrittenContents?: readonly RewrittenContent[];
   /** 書き換えと比べる、ベースのコミットの結果。GateOptions の baseRewrites を渡したときだけある */
   readonly baseRewrites?: BaseRewrites | null;
   /** 集めた証拠。E2E が落ちたときも、作業役が原因を読めるよう集める */
   readonly evidence: readonly EvidenceFile[];
+  /** 証拠の置き場所の中の、証拠に数えなかったリンクと読めないもの（evidence-files.ts。#469）。なければ省略 */
+  readonly evidenceSkipped?: readonly SkippedEvidence[];
+  /** 設定の証拠の置き場所（e2e.evidence）。設定を読む前に終わったなら空 */
+  readonly evidencePlaces: readonly string[];
   /**
    * 差分テストで記録と違った入力（baselineChanges が allow のときだけ入る）。空でなければ、合格しても
    * 評価役が意図したものかを判定し、ランナーが記録し直すまで PR にしない
@@ -836,19 +850,6 @@ function evidenceKind(
   return { kind: "other" };
 }
 
-/** 証拠の置き場所の下のファイルを集める（シンボリックリンクはたどらない）。プロジェクトからの相対パス */
-function listFiles(projectAbs: string, path: string): string[] {
-  // 末尾の / を外し、リンクの先ではなくリンクそのものを見る
-  const abs = resolve(projectAbs, path);
-  const stat = lstatSync(abs, { throwIfNoEntry: false });
-  if (stat === undefined || isLink(abs) || !staysInside(projectAbs, abs)) return [];
-  if (stat.isFile()) return [toSlash(path)];
-  if (!stat.isDirectory()) return [];
-  return readdirSync(abs, { withFileTypes: true })
-    .sort((a, b) => (a.name < b.name ? -1 : 1))
-    .flatMap((entry) => listFiles(projectAbs, join(path, entry.name)));
-}
-
 /** 出力先を用意する。worktree の中や空でないディレクトリなら例外を投げる。評価役（evaluator.ts）も使う */
 export function prepareOutDir(outDir: string, worktreeDir: string): void {
   if (isInside(outDir, worktreeDir)) {
@@ -919,6 +920,8 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   const observed: GateObservation[] = [];
   const commands: CommandRun[] = [];
   let evidence: EvidenceFile[] = [];
+  let evidenceSkipped: SkippedEvidence[] = [];
+  let evidencePlaces: readonly string[] = [];
   const baselineChanges: BaselineChange[] = [];
   const e2eTestChanges: E2eTestChange[] = [];
   let modes: GateModes = { check: "enforce", e2e: "enforce" };
@@ -927,6 +930,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   let mobilePlatforms: GateResultBase["mobilePlatforms"] = null;
   let setupState: SetupState = cleanState(options.headCommit ?? "");
   let rewrites: readonly StageRewrites[] = [];
+  const rewrittenMarks: ContentMarks = new Map();
   let baseRewrites: BaseRewrites | null = options.baseRewrites?.known ?? null;
 
   const finish = (failure: GateFailure | null): GateResult => {
@@ -947,6 +951,16 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       rewrites,
       ...(options.baseRewrites === undefined ? {} : { baseRewrites }),
       evidence,
+      ...(evidenceSkipped.length === 0 ? {} : { evidenceSkipped }),
+      ...(rewrittenMarks.size === 0
+        ? {}
+        : {
+            rewrittenContents: [...rewrittenMarks].map(([path, marks]) => ({
+              path,
+              marks: [...marks],
+            })),
+          }),
+      evidencePlaces,
       baselineChanges,
       e2eTestChanges,
       e2eRetry,
@@ -991,6 +1005,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     return fail("config", "config_invalid", error instanceof Error ? error.message : String(error));
   }
   modes = { check: config.modes.check, e2e: config.modes.e2e };
+  evidencePlaces = config.e2e.evidence;
   const tracked = git(["ls-files", "-z", "--", ...config.e2e.evidence.map(literal)], projectAbs);
   if (!tracked.ok) return fail("config", "git_error", tracked.error);
   const trackedEvidence = nulList(tracked.stdout);
@@ -1552,12 +1567,16 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       ) {
         // 同じコミットで E2E だけを 1 回やり直す。落ちた回の出力はログと e2eRetry に残す（decisions.md「M4 #149」）
         const firstCommands = commands.splice(firstIndex);
-        noteRewrites(stage, await returnToSetup(worktreeDir, setupState));
+        noteRewrites(stage, await returnToSetup(worktreeDir, setupState, rewrittenMarks));
         const retried = evidenceUnclear() ?? (await runCommands(stage, list, timeoutMs, "-retry"));
         e2eRetry = { firstFailure: failure, firstCommands, passed: retried === null };
         failure = retried;
       }
-      if (stage === "e2e") evidence = collectEvidence(projectAbs, outDir, config.e2e.evidence);
+      if (stage === "e2e") {
+        const collected = collectEvidence(projectAbs, outDir, config.e2e.evidence);
+        evidence = collected.evidence;
+        evidenceSkipped = collected.skipped;
+      }
     } finally {
       release?.();
     }
@@ -1571,7 +1590,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       options.onSetupState?.(setupState);
       noteRewrites(stage, setupChangesOf(setupState));
     } else {
-      noteRewrites(stage, await returnToSetup(worktreeDir, setupState));
+      noteRewrites(stage, await returnToSetup(worktreeDir, setupState, rewrittenMarks));
     }
     if (failure !== null) {
       if (mode !== "observe") return finish(failure);
@@ -1588,7 +1607,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     const missing: GateFailure = {
       stage: "evidence",
       kind: "evidence_missing",
-      reason: `E2E は通りましたが、証拠が 1 つもありません（置き場所: ${config.e2e.evidence.join(", ")}）。E2E が証拠を書き出すようにしてください`,
+      reason: `E2E は通りましたが、証拠が 1 つもありません（置き場所: ${config.e2e.evidence.join(", ")}）。E2E が証拠を書き出すようにしてください${evidenceSkipped.length === 0 ? "" : `。次のものは、リンクか読めないものなので数えていません: ${listSkipped(evidenceSkipped, 5)}`}`,
       command: null,
       paths: [],
       outputTail: null,
@@ -1769,9 +1788,28 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     confirmed: failedRun !== null,
   };
   if (baseFailure === null) {
+    const { unverified } = platforms;
+    // 単体テストの置き場所にも入るものは、check で動くとみなす
+    const unitOnly = { ...config, e2e: { ...config.e2e, tests: [] } };
+    const e2eTests = testPaths
+      .map((path) => path.slice(projectPrefix.length))
+      .filter((path) => isE2eTestPath(config, path) && !isTestPath(unitOnly, path));
+    const notRun =
+      modes.e2e === "off" ? [] : testsOnlyOnUnverified(config, unverified, e2eCommands, e2eTests);
+    if (notRun.length > 0) {
+      return reproduceFail(
+        "reproduction_unverified",
+        `再現テストが、この機械で動かせない OS の E2E にあるので、障害を再現するかを確かめられませんでした（${unverified.map((u) => `${PLATFORM_LABELS[u.platform]}：${u.reason}`).join("、")}）。その OS を動かせる機械で確かめてください`,
+        { paths: notRun.map((path) => `${projectPrefix}${path}`) },
+      );
+    }
+    const missed =
+      modes.e2e === "off" || unverified.length === 0
+        ? ""
+        : `。この機械で動かせない ${unverified.map((u) => PLATFORM_LABELS[u.platform]).join("・")} の E2E は動かしていません`;
     return reproduceFail(
       "reproduction_passed_at_base",
-      "再現テストを載せたベースのコミット（修正の前のコード）でも、check と e2e がすべて通りました。再現テストが報告の障害を再現していません。修正の前のコードで、報告の現象のために落ちるテストにしてください",
+      `再現テストを載せたベースのコミット（修正の前のコード）でも、check と e2e がすべて通りました。再現テストが報告の障害を再現していません。修正の前のコードで、報告の現象のために落ちるテストにしてください${missed}`,
       { paths: testPaths },
     );
   }
@@ -1810,24 +1848,52 @@ function removeTempWorktree(repoDir: string, dir: string, scratch: string): void
   }
 }
 
+/** 証拠のファイルを読めないとき（権限・ほかのプログラムが開いている・一覧の後に消えた）のエラー */
+const UNREADABLE: readonly string[] = ["EACCES", "EPERM", "EBUSY", "ENOENT"];
+
 function collectEvidence(
   projectAbs: string,
   outDir: string,
-  paths: readonly string[],
-): EvidenceFile[] {
-  const files = [...new Set(paths.flatMap((path) => listFiles(projectAbs, path)))];
-  return files.map((path) => {
+  places: readonly string[],
+): { readonly evidence: EvidenceFile[]; readonly skipped: SkippedEvidence[] } {
+  const { files, skipped } = listEvidenceFiles(projectAbs, places);
+  const late: SkippedEvidence[] = [];
+  const evidence = files.flatMap((path): EvidenceFile[] => {
+    const source = join(projectAbs, path);
+    // 読めなかったのか、記録の置き場所に書けなかったのかを、段を分けて見分ける。書けないのは環境の失敗なので飛ばさない
+    let content: Buffer;
+    try {
+      if (isLink(source)) {
+        late.push({ path, reason: "link" });
+        return [];
+      }
+      content = readFileSync(source);
+    } catch (error) {
+      if (!UNREADABLE.includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      late.push({ path, reason: "unreadable" });
+      return [];
+    }
     const stored = `evidence/${path}`;
-    const target = copyInside(outDir, stored, join(projectAbs, path));
-    const content = readFileSync(target);
-    return {
-      path,
-      stored,
-      bytes: content.length,
-      sha256: createHash("sha256").update(content).digest("hex"),
-      ...evidenceKind(path, content),
-    };
+    writeInside(outDir, stored, content);
+    return [
+      {
+        path,
+        stored,
+        bytes: content.length,
+        sha256: createHash("sha256").update(content).digest("hex"),
+        ...evidenceKind(path, content),
+      },
+    ];
   });
+  return { evidence, skipped: [...skipped, ...late] };
+}
+
+/** 証拠に数えなかったものの一覧。limit 件まで */
+function listSkipped(skipped: readonly SkippedEvidence[], limit: number): string {
+  const shown = skipped
+    .slice(0, limit)
+    .map(({ path, reason }) => `${codePath(path)}（${reason === "link" ? "リンク" : "読めない"}）`);
+  return `${shown.join("、")}${skipped.length > limit ? ` ほか ${skipped.length - limit} 件` : ""}`;
 }
 
 /** 作業役への返事に書く、段が書き換えて元に戻したファイル */
@@ -2053,9 +2119,13 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
   }
   const total = result.evidence.reduce((sum, file) => sum + file.bytes, 0);
   lines.push(`**証拠**：${result.evidence.length} 件、計 ${formatBytes(total)}`, "");
+  const skipped = result.evidenceSkipped ?? [];
+  if (skipped.length > 0) {
+    lines.push(`証拠に数えなかったもの: ${listSkipped(skipped, REWRITES_SHOWN)}`, "");
+  }
   const evidenceRows = result.evidence.map(
     (file) =>
-      `| \`${cell(file.path)}\` | ${file.http === undefined ? file.kind : `${file.kind}：${formatHttpSummary(file.http)}`} | ${formatBytes(file.bytes)} | \`${file.sha256.slice(0, 12)}\` |`,
+      `| ${cell(codePath(file.path))} | ${file.http === undefined ? file.kind : `${file.kind}：${formatHttpSummary(file.http)}`} | ${formatBytes(file.bytes)} | \`${file.sha256.slice(0, 12)}\` |`,
   );
   const tailBlock =
     !result.ok && result.failure.outputTail !== null && result.failure.outputTail.trim() !== ""

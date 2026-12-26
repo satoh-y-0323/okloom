@@ -773,8 +773,46 @@ symlinkSync(${JSON.stringify(outside.dir)}, "evidence", "junction");
     const result = await gate(repo, base);
     assert.equal(result.failure?.kind, "evidence_missing", result.failure?.reason);
     assert.deepEqual(result.evidence, []);
+    assert.deepEqual(result.evidenceSkipped, [{ path: "evidence", reason: "link" }]);
+    assert.match(result.failure?.reason ?? "", /数えていません: `evidence`（リンク）/);
     outside.assertKept();
   }
+});
+
+test("読めない証拠のファイルは飛ばして示し、ファイルの名前は、中の ` より長い囲みのコードで出す（#469）", {
+  skip: process.getuid?.() === 0 ? "権限で読めないファイルを作れない" : false,
+}, async () => {
+  const { repo, base } = makeRepo("evidence-unreadable", {
+    e2e: { commands: ["node deny.mjs"], evidence: ["evidence/"] },
+  });
+  write(repo, {
+    "app/src/value.txt": "ok\n",
+    "app/deny.mjs": `import { execFileSync } from "node:child_process";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+mkdirSync("evidence", { recursive: true });
+writeFileSync("evidence/a\`b.txt", "ok");
+writeFileSync("evidence/no\`\`[x](y).txt", "ok");
+if (process.platform === "win32") {
+  execFileSync("icacls", ["evidence\\\\no\`\`[x](y).txt", "/deny", "*S-1-1-0:(RD)"]);
+} else {
+  chmodSync("evidence/no\`\`[x](y).txt", 0);
+}
+`,
+    "app/.gitignore": "evidence\n",
+  });
+  commit(repo, "読めない証拠を残す E2E");
+  const result = await gate(repo, base);
+  assert.equal(result.ok, true, result.failure?.reason);
+  assert.deepEqual(
+    result.evidence.map(({ path }) => path),
+    ["evidence/a`b.txt"],
+  );
+  assert.deepEqual(result.evidenceSkipped, [
+    { path: "evidence/no``[x](y).txt", reason: "unreadable" },
+  ]);
+  const report = formatGateReport(result);
+  assert.ok(report.includes("| ``evidence/a`b.txt`` |"), report);
+  assert.ok(report.includes("```evidence/no``[x](y).txt```（読めない）"), report);
 });
 
 test("証拠の置き場所の外に残ったファイルは、これまでどおり未コミットで不合格", async () => {

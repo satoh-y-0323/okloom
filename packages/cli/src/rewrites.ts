@@ -116,6 +116,15 @@ export function visiblePath(path: string): string {
   );
 }
 
+/** Markdown に出すファイルの名前。中の ` より長い囲みのコードにして、名前の中の書き方を働かせない */
+export function codePath(path: string): string {
+  const shown = visiblePath(path);
+  const longest = Math.max(0, ...[...shown.matchAll(/`+/g)].map((match) => match[0].length));
+  const mark = "`".repeat(longest + 1);
+  const pad = /^[ `]|[ `]$/.test(shown) ? " " : "";
+  return `${mark}${pad}${shown}${pad}${mark}`;
+}
+
 /** 段の書き換えと比べる、ベースのコミットの段 */
 const BASE_STAGES = { setup: "setup", check: "check", e2e: "E2E" } as const;
 

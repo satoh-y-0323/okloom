@@ -8,6 +8,7 @@
  *   check・E2E などの後にそこへ戻す（docs/decisions.md「#446」）
  * - returnToJudged：評価役の前などに、worktree を判定するコミットの中身に戻す（同）
  */
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   lstatSync,
@@ -327,6 +328,27 @@ export const cleanState = (commit: string): SetupState => ({
   filledSubmodules: [],
 });
 
+/** 書き換えた後の中身の印。パス（リポジトリのルートから）ごとに、段の後に見たものをすべて持つ */
+export type ContentMarks = Map<string, Set<string>>;
+
+export type RewrittenContent = { readonly path: string; readonly marks: readonly string[] };
+
+/** いまの中身の印（SHA-256 と実行できるか。消えていれば missing）。リンクなど、中身を比べられないものは null */
+export function contentMarkOf(worktree: string, path: string): string | null {
+  const now = saveFile(worktree, `   ${path}`);
+  if (now.kind === "missing") return "missing";
+  if (now.kind !== "file") return null;
+  const hash = createHash("sha256").update(now.data).digest("hex");
+  return `${hash}${now.executable ? " x" : ""}`;
+}
+
+function noteMarks(worktree: string, paths: readonly string[], marks: ContentMarks): void {
+  for (const path of paths) {
+    const mark = contentMarkOf(worktree, path);
+    if (mark !== null) marks.set(path, (marks.get(path) ?? new Set()).add(mark));
+  }
+}
+
 /** setup が変えたファイルのパス */
 export const setupChangesOf = (state: SetupState): string[] =>
   [...state.files.keys(), ...state.submoduleFiles].sort();
@@ -439,14 +461,19 @@ function clearIndex(worktree: string, commit: string): void {
 /**
  * 検証のコマンドを動かした後に呼ぶ。次の段も同じ中身で動くよう、管理しているファイルが書き換わっていれば（整形するコマンドなど）
  * 控えた状態に戻し、書き換わっていたパスを返す。サブモジュールの中は戻せないので、名前だけを返す。管理外のファイルは残す。HEAD が
- * ほかのコミットに動いているか、戻せなければ WorktreeChangedError（呼ぶ側は人に回す）
+ * ほかのコミットに動いているか、戻せなければ WorktreeChangedError（呼ぶ側は人に回す）。marks を渡すと、戻す前の中身の印を足す
  */
-export async function returnToSetup(worktree: string, state: SetupState): Promise<string[]> {
+export async function returnToSetup(
+  worktree: string,
+  state: SetupState,
+  marks?: ContentMarks,
+): Promise<string[]> {
   let changed: string[] = [];
   await restoring(worktree, () => {
     // やり直すときは、1 回目に一部だけ戻ったものも数える
     const now = differencesFrom(worktree, state);
     changed = [...new Set([...changed, ...now])];
+    if (marks !== undefined) noteMarks(worktree, now, marks);
     if (now.length === 0) return;
     writeSetupState(worktree, state);
     const left = differencesFrom(worktree, state);
