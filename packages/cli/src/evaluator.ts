@@ -339,6 +339,13 @@ export type EvaluationStatus =
   /** claude の起動に失敗した（見つからない、未ログイン、時間切れなど） */
   | "claude_failed";
 
+/** 評価役の後に戻したファイル。リポジトリのルートから */
+export type RestoredFiles = {
+  /** 作業役の差分に含まれるもの。承認判定の規則 files_rewritten で必ず人に回る */
+  readonly overlapping: readonly string[];
+  readonly others: readonly string[];
+};
+
 export type EvaluationResult = {
   /** status が "pass" のときだけ true */
   readonly passed: boolean;
@@ -352,7 +359,7 @@ export type EvaluationResult = {
   /** 形の崩れの内容、または変わったパス */
   readonly problems: readonly string[];
   /** 評価役が動かし直したテストが書き換え、判定するコミットの中身に戻したファイル（#469）。なければ省略 */
-  readonly restored?: readonly string[];
+  readonly restored?: RestoredFiles;
   /**
    * 紐づかないテストを不合格に数えたか（modes.testQuality が enforce で testQuality.links が true。#347 の 4 つ目）。
    * この項目を足す前の記録にはない
@@ -1206,16 +1213,14 @@ function withoutEvidence(state: Snapshot, gate: GateResult): Snapshot {
 
 /**
  * 評価役がテストを動かし直して書き換えても、中身を戻して判定を使ってよいパス（docs/decisions.md「#469」）。検証ゲートの
- * check か E2E が書き換えると記録したもののうち、作業役の差分と重ならないもの
+ * check か E2E が書き換えると記録したものだけなので、作業役の差分と重なるものは、同じ記録を見る承認判定の規則
+ * files_rewritten で必ず人に回る
  */
-function restorablePaths(rewrites: readonly StageRewrites[]): Set<string> {
-  return new Set(
-    rewrites
-      .filter(({ stage }) => stage === "check" || stage === "e2e")
-      .flatMap(({ others, inSubmodules = [] }) =>
-        others.filter((path) => !inSubmodules.includes(path)),
-      ),
-  );
+function restorablePaths(rewrites: readonly StageRewrites[]): RestoredFiles {
+  const tests = rewrites.filter(({ stage }) => stage === "check" || stage === "e2e");
+  const own = (kind: "overlapping" | "others"): string[] =>
+    tests.flatMap((item) => item[kind].filter((path) => !item.inSubmodules?.includes(path)));
+  return { overlapping: own("overlapping"), others: own("others") };
 }
 
 /** パスか、途中のディレクトリが、リンクに替わっているか */
@@ -1229,8 +1234,8 @@ function restorableChanges(
   worktree: string,
   before: Snapshot,
   after: Snapshot,
-  allowed: ReadonlySet<string>,
-): string[] | null {
+  allowed: RestoredFiles,
+): RestoredFiles | null {
   const same = compareSnapshots({ ...before, status: [] }, { ...after, status: [] });
   if (same.length > 0) return null;
   const lines = [
@@ -1238,7 +1243,12 @@ function restorableChanges(
     ...before.status.filter((line) => !after.status.includes(line)),
   ];
   const paths = [...new Set(lines.map((line) => line.slice(3)))].sort();
-  return paths.every((path) => allowed.has(path) && !throughLink(worktree, path)) ? paths : null;
+  if (paths.some((path) => throughLink(worktree, path))) return null;
+  const overlapping = paths.filter((path) => allowed.overlapping.includes(path));
+  const others = paths.filter(
+    (path) => !overlapping.includes(path) && allowed.others.includes(path),
+  );
+  return overlapping.length + others.length === paths.length ? { overlapping, others } : null;
 }
 
 /** 2 つの時点の違いを、人が読める行にする。違いがなければ空 */
@@ -1395,20 +1405,20 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
   });
 
   let changes: string[];
-  let restored: string[] = [];
+  let restored: RestoredFiles | null = null;
   try {
     const after = look();
     changes = compareSnapshots(before, after);
-    const paths =
+    const files =
       changes.length === 0
         ? null
         : restorableChanges(worktreeDir, before, after, restorablePaths(options.gate.rewrites));
-    if (paths !== null) {
+    if (files !== null) {
       // 評価役が動かし直したテストの書き換え。戻した後に、HEAD・参照・git の設定も含めて、前と同じになったことを確かめる
       await returnToJudged(worktreeDir, headCommit, fromSetup);
       assertRefsExpected(worktreeDir, headCommit);
       changes = compareSnapshots(before, look());
-      restored = paths;
+      restored = files;
     }
   } catch (error) {
     changes = [
@@ -1497,7 +1507,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
   const result: EvaluationResult = {
     passed: decision.status === "pass",
     ...decision,
-    ...(restored.length === 0 ? {} : { restored }),
+    ...(restored === null ? {} : { restored }),
     criteria,
     testLinksEnforced: requireTestLinks,
     claudeFailure: run.ok ? null : run.kind,
@@ -1547,10 +1557,19 @@ export function describeTestLink(link: TestLink): string {
 /** 判定を、PR の本文に載せる Markdown にする */
 export function formatEvaluationReport(result: EvaluationResult): string {
   const lines = [`### 評価役：${STATUS_LABELS[result.status]}`, ""];
-  const restored = result.restored ?? [];
-  if (restored.length > 0) {
+  const { restored } = result;
+  if (restored !== undefined) {
+    const names = (paths: readonly string[]): string =>
+      `${cell(paths.slice(0, REWRITES_SHOWN).map(visiblePath).join("、"))}${paths.length > REWRITES_SHOWN ? ` ほか ${paths.length - REWRITES_SHOWN} 件` : ""}`;
     lines.push(
-      `評価役が動かし直したテストが書き換えたファイルを、コミットの中身に戻しました: ${cell(restored.slice(0, REWRITES_SHOWN).map(visiblePath).join("、"))}${restored.length > REWRITES_SHOWN ? ` ほか ${restored.length - REWRITES_SHOWN} 件` : ""}`,
+      "評価役が動かし直したテストが次のファイルを書き換えたので、コミットの中身に戻しました。",
+      "",
+      ...(restored.overlapping.length === 0
+        ? []
+        : [
+            `- この変更に含まれるファイル: ${names(restored.overlapping)}（評価役は、書き換わった後の中身を読んで判定したかもしれません）`,
+          ]),
+      ...(restored.others.length === 0 ? [] : [`- ほかのファイル: ${names(restored.others)}`]),
       "",
     );
   }

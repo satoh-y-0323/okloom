@@ -338,14 +338,14 @@ test("書き換え：動かし直したテストが、証拠とゲートの同�
     () => passedGate(REWRITING),
   );
   assert.equal(result.status, "pass", result.problems.join("\n"));
-  assert.deepEqual(result.restored, ["app/gen.txt"]);
+  assert.deepEqual(result.restored, { overlapping: [], others: ["app/gen.txt"] });
   assert.equal(readFileSync(join(repo, "app/gen.txt"), "utf8"), "生成前\n");
   assert.equal(git(["status", "--porcelain", "--untracked-files=no"], repo), "");
   assert.equal(git(["rev-parse", "HEAD"], repo).trim(), head);
-  assert.match(formatEvaluationReport(result), /コミットの中身に戻しました: app\/gen\.txt/);
+  assert.match(formatEvaluationReport(result), /- ほかのファイル: app\/gen\.txt/);
 });
 
-test("書き換え：ほかの変化が混ざるか、作業役の差分に含まれるファイルなら、戻さずに止める（#469）", async () => {
+test("書き換え：ほかの変化が混ざれば、何も戻さずに止める（#469）", async () => {
   const mixed = await run(
     { commands: RERUN, writeFiles: { "new.txt": "x" }, structuredOutput: passVerdict },
     {},
@@ -355,12 +355,6 @@ test("書き換え：ほかの変化が混ざるか、作業役の差分に含�
   assert.deepEqual(mixed.result.problems, ["worktree:  M app/gen.txt", "worktree: ?? app/new.txt"]);
   assert.equal(mixed.result.restored, undefined);
   assert.equal(readFileSync(join(mixed.repo, "app/gen.txt"), "utf8"), "生成した中身\n");
-
-  const own = await run({ commands: RERUN, structuredOutput: passVerdict }, {}, () =>
-    passedGate(REWRITING, { "app/src/value.txt": "ok\n", "app/gen.txt": "作業役が変えた\n" }),
-  );
-  assert.equal(own.result.status, "worktree_modified");
-  assert.deepEqual(own.result.problems, ["worktree:  M app/gen.txt"]);
 });
 
 test("書き換え：コミットや検証ゲートの記録の書き換えも見つける", async () => {

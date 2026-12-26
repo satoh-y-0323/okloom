@@ -107,7 +107,7 @@ ${MOVE_HEAD}`,
   assert.match(issue?.comments?.join("\n") ?? "", MOVED, result.detail);
 });
 
-test("check が、この変更に含まれるファイルを整形しても止めず、元に戻して知らせ、評価役と push は判定したコミットの中身を見る。合格しても人に回す", () => {
+test("check が、この変更に含まれるファイルを整形しても止めず、元に戻して知らせ、評価役と push は判定したコミットの中身を見る。評価役が check を動かし直しても戻して判定を使い、合格しても人に回す", () => {
   const f = fixture("formatter", {
     // 末尾の改行を足すフォーマッターと、管理外の出力
     "app/check.mjs": `${CHECK}
@@ -124,7 +124,13 @@ if (fs.readFileSync("src/value.txt", "utf8") !== "ok") throw new Error("整形�
 if (!fs.existsSync("evidence.log")) throw new Error("管理外の出力がない");`;
   const result = runSync(f, "app", [
     unformatted,
-    { ...evaluator, commands: [[process.execPath, "-e", seen]] },
+    {
+      ...evaluator,
+      commands: [
+        [process.execPath, "-e", seen],
+        [process.execPath, "check.mjs"],
+      ],
+    },
   ]);
   assert.equal(result.status, 0, result.detail);
   // 整形したのは変更に含まれるファイルなので、人に回す
@@ -134,6 +140,12 @@ if (!fs.existsSync("evidence.log")) throw new Error("管理外の出力がない
   assert.match(
     result.stdout,
     /1 回目：check が書き換えたファイルを、元に戻しました（app\/src\/value\.txt）/,
+  );
+  // 評価役が動かし直した check の書き換え（#469）
+  assert.match(
+    f.state().pullRequests?.[0]?.body ?? "",
+    /動かし直したテストが次のファイルを書き換えた[\s\S]*- この変更に含まれるファイル: app\/src\/value\.txt/,
+    result.detail,
   );
   const [, judged] = callsOf(f);
   assert.match(judged?.prompt ?? "", /コミットの中身では満たされていない完了条件がないか/);
