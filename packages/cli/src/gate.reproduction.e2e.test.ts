@@ -111,6 +111,7 @@ function gate(
   repo: string,
   base: string,
   limits?: NonNullable<Parameters<typeof runGate>[0]["limits"]>,
+  extraEnv: NodeJS.ProcessEnv = {},
 ) {
   outCount += 1;
   return runGate({
@@ -120,7 +121,7 @@ function gate(
     baseRef: base,
     projectDir: "app",
     outDir: join(workDir, "runs", `attempt-${outCount}`),
-    env,
+    env: { ...env, ...extraEnv },
     reproduction: true,
   });
 }
@@ -269,6 +270,30 @@ test("ベースでも通るテスト：障害を再現していないので不�
     ],
   );
   assert.equal(worktrees(repo), 1);
+});
+
+test("動かせない OS の E2E だけに再現テストがあれば、OS を示して人に回す。単体テストの弱い再現テストは、今までどおり不合格（#469）", async () => {
+  const e2e = {
+    evidence: ["evidence/"],
+    tests: ["e2e/"],
+    platforms: { ios: { commands: ["maestro test e2e/"] } },
+  };
+  const none = { OKLOOM_MOBILE_PLATFORMS: "none" };
+  const mobile = makeRepo("mobile", { e2e });
+  write(mobile.repo, { "app/src/sum.mjs": FIXED, "app/e2e/sum.yaml": "- launchApp\n" });
+  commit(mobile.repo, "直す（iOS の E2E）");
+  const unverified = await gate(mobile.repo, mobile.base, undefined, none);
+  assert.equal(unverified.failure?.kind, "reproduction_unverified", unverified.failure?.reason);
+  assert.match(unverified.failure?.reason ?? "", /動かせない OS の E2E.*（iOS：/);
+  assert.deepEqual(unverified.failure?.paths, ["app/e2e/sum.yaml"]);
+  assert.equal(unverified.reproduction?.confirmed, false);
+
+  const weak = makeRepo("mobile-weak", { e2e });
+  write(weak.repo, { "app/src/sum.mjs": FIXED, "app/tests/sum.test.mjs": WEAK_TEST });
+  commit(weak.repo, "直す（弱い単体テスト）");
+  const passed = await gate(weak.repo, weak.base, undefined, none);
+  assert.equal(passed.failure?.kind, "reproduction_passed_at_base", passed.failure?.reason);
+  assert.match(passed.failure?.reason ?? "", /この機械で動かせない iOS の E2E は動かしていません/);
 });
 
 test("再現テストだけで直していない：enforce なら ① で落ち、check が observe なら「修正後も落ちる」で不合格", async () => {

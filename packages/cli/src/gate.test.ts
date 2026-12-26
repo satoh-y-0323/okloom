@@ -23,6 +23,7 @@ const base = {
   observed: [],
   commands: [],
   evidence: [],
+  evidencePlaces: ["evidence/"],
   baselineChanges: [],
   e2eTestChanges: [],
   rewrites: [],

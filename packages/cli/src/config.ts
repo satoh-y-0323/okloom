@@ -3229,7 +3229,7 @@ export function e2eTestsJudged(config: OkloomConfig): boolean {
  * ゲートが消すのは書いたとおりのパスなので、大文字小文字は区別する。
  */
 export function isEvidencePath(
-  config: OkloomConfig,
+  config: { readonly e2e: Pick<OkloomConfig["e2e"], "evidence"> },
   projectDir: string,
   repoPath: string,
 ): boolean {

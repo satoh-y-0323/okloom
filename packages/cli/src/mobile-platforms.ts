@@ -14,6 +14,7 @@
  * 確かめずにそれを動かせる OS とする。テストと、この機械で動かす OS を利用者が絞るときに使う。
  */
 import { spawnSync } from "node:child_process";
+import { posix } from "node:path";
 import { MOBILE_PLATFORMS, type MobilePlatform, type OkloomConfig } from "./config.ts";
 
 export const MOBILE_PLATFORMS_ENV = "OKLOOM_MOBILE_PLATFORMS";
@@ -156,4 +157,82 @@ export function describedE2eCommands(config: Pick<OkloomConfig, "e2e">): string[
       ),
     ),
   ];
+}
+
+const cleaned = (path: string): string =>
+  posix.normalize(path.replaceAll("\\", "/")).replace(/\/+$/, "");
+
+/** パスの、ワイルドカードを含む区切りより前の部分。`e2e/ios/*.yaml` なら `e2e/ios` */
+function fixedPart(path: string): string {
+  const parts = cleaned(path).split("/");
+  const wild = parts.findIndex((part) => /[*?[{]/.test(part));
+  return (wild === -1 ? parts : parts.slice(0, wild)).join("/");
+}
+
+const segments = (path: string): string[] => path.split("/").filter((part) => part !== "");
+const contains = (dir: string, path: string): boolean => path === dir || path.startsWith(`${dir}/`);
+
+/** コマンドの引数のうち、パスの形のもの。引用の中に空白があれば（`sh -c '…'` など）、中の語も見る */
+function pathsIn(command: string): string[] {
+  const words = (text: string): string[] => text.match(/[^\s"';&|()<>=]+/g) ?? [];
+  return (command.match(/"[^"]*"|'[^']*'|[^\s"';&|()<>=]+/g) ?? [])
+    .flatMap((word) => {
+      const inner = /^(["'])(.*)\1$/s.exec(word)?.[2];
+      return inner === undefined ? [word] : [inner, ...(/\s/.test(inner) ? words(inner) : [])];
+    })
+    .filter((word) => !word.includes("://"));
+}
+
+/**
+ * コマンドが path（プロジェクトからの相対、`/` 区切り）を、どれだけ具体的に指しているか。指した所の深さで、指していなければ 0。
+ * 指しているとみなすのは、ファイルそのものか、上のディレクトリを書いた引数。区切りのない語は、台本の名前などと見分けられないので、
+ * ファイルそのものの名前のときだけ数える
+ */
+export function namedDepth(command: string, path: string): number {
+  return Math.max(
+    0,
+    ...pathsIn(command).map((word) => {
+      // ワイルドカードの記号も、ファイルの名前に使える
+      const named = cleaned(word) === path ? path : fixedPart(word);
+      if (named === "" || (named !== path && !/[\\/]/.test(word))) return 0;
+      return contains(named, path) ? segments(named).length : 0;
+    }),
+  );
+}
+
+/**
+ * E2E の置き場所の中の再現テストのうち、動かせない OS の E2E だけのもの（docs/decisions.md「#469」）。E2E のコマンドを
+ * 1 つも動かしていなければ、すべて。動かしたものがあれば、動かせない OS のコマンドのほうが、動かしたコマンドより具体的に
+ * 指しているもの。E2E の置き場所のどこも書いていない動かしたコマンドは、置き場所の全体を指しているとみなす
+ */
+export function testsOnlyOnUnverified(
+  config: Pick<OkloomConfig, "e2e">,
+  unverified: readonly UnverifiedPlatform[],
+  ran: readonly string[],
+  tests: readonly string[],
+): string[] {
+  if (unverified.length === 0) return [];
+  if (ran.length === 0) return [...tests];
+  const missed = platformCommands(
+    config,
+    unverified.map(({ platform }) => platform),
+  );
+  const places = config.e2e.tests.map(fixedPart);
+  // 置き場所のすべてを含む、いちばん深いディレクトリの深さ
+  const [first = [], ...others] = places.map(segments);
+  const differs = first.findIndex((part, i) => others.some((other) => other[i] !== part));
+  const whole = differs === -1 ? first.length : differs;
+  const pointsInside = (command: string): boolean =>
+    pathsIn(command).some((word) => {
+      const named = fixedPart(word);
+      return (
+        /[\\/]/.test(word) &&
+        named !== "" &&
+        places.some((place) => contains(named, place) || contains(place, named))
+      );
+    });
+  const deepest = (commands: readonly string[], path: string): number =>
+    Math.max(0, ...commands.map((command) => namedDepth(command, path)));
+  const least = ran.every(pointsInside) ? 0 : whole;
+  return tests.filter((path) => deepest(missed, path) > Math.max(least, deepest(ran, path)));
 }
