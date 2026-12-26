@@ -18,6 +18,7 @@ import {
   originLocks,
   waitForLock,
 } from "./remote-lock.ts";
+import { failRecordWrites } from "./testing/fail-log-writes.ts";
 import { fakeClock } from "./testing/fake-clock.ts";
 
 const workDir = mkdtempSync(join(tmpdir(), "okloom-remote-lock-"));
@@ -185,6 +186,14 @@ test("お試しモードの印：git の共通ディレクトリの下のファ�
   assert.equal(locks.tryTake(name, owner("two")).kind, "taken");
   assert.equal(locks.remove(name), true);
   assert.equal(locks.remove(name), false);
+  // 書けなければ、持ち主を読めない印を残さない（#461）
+  const restore = failRecordWrites(/"three"/);
+  try {
+    assert.throws(() => locks.tryTake(name, owner("three")), /順番の印.*ENOSPC/);
+  } finally {
+    restore();
+  }
+  assert.equal(locks.tryTake(name, owner("four")).kind, "taken");
 });
 
 test("持ち主の表示", () => {

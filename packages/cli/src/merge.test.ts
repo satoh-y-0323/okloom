@@ -1,19 +1,24 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { ciProgress, judgeCiExpectation } from "./ci-expectation.ts";
 import type { PullRequestView } from "./forge.ts";
 import {
+  type AutoMergeOptions,
   acquireMergeLock,
+  autoMerge,
+  checkAfterMerge,
   DEFAULT_MERGE_TIMING,
   formatMergeTimeoutHeadline,
   mergeTimingFromEnv,
   nextMergeStep,
 } from "./merge.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
+import { UnsafePathError } from "./safe-write.ts";
+import { failRecordWrites } from "./testing/fail-log-writes.ts";
 import { fakeClock } from "./testing/fake-clock.ts";
 
 const root = mkdtempSync(join(tmpdir(), "okloom-merge-"));
@@ -263,6 +268,85 @@ test("マージの順番：取れるのは 1 つだけで、放すと次が取�
   assert.equal(got.waitedMs, 5);
   got.release();
   assert.equal(existsSync(lockPath), false);
+});
+
+test("マージの順番：印を書けなければ、持ち主を読めない印を残さずに投げる（#461）", async () => {
+  const lockPath = join(mkdtempSync(join(tmpdir(), "okloom-merge-full-")), "merge.lock");
+  const restore = failRecordWrites(/"nonce"/);
+  try {
+    await assert.rejects(
+      acquireMergeLock(lockPath, "run-a", { pollMs: 1, timeoutMs: 1 }),
+      /順番の印（merge\.lock）を書けませんでした（ENOSPC）/,
+    );
+  } finally {
+    restore();
+  }
+  assert.equal(existsSync(lockPath), false);
+  rmSync(dirname(lockPath), { recursive: true });
+});
+
+test("自動マージ：共有の順番の印を消せなくても、決まった結末を返す（#461）", async () => {
+  const place = mkdtempSync(join(tmpdir(), "okloom-merge-release-"));
+  const runDir = join(place, "runs", "run-a");
+  mkdirSync(runDir, { recursive: true });
+  const errors: string[] = [];
+  const locks = {
+    where: () => "共有の印",
+    holder: () => undefined,
+    tryTake: () => ({
+      kind: "taken",
+      release: async () => {
+        throw Object.assign(new Error("full"), { code: "ENOSPC" });
+      },
+    }),
+  };
+  const result = await autoMerge({
+    runId: "run-a",
+    runDir,
+    pullRequest: "pr",
+    stop: () => "止める合図",
+    locks,
+    timing: { pollMs: 1, timeoutMs: 1000, issueCloseTimeoutMs: 1 },
+    forge: { addPullRequestLabels: () => {}, commentPullRequest: () => {} },
+    output: { stdout: () => {}, stderr: (text: string) => errors.push(text) },
+  } as unknown as AutoMergeOptions);
+  assert.equal(result.status, "stopped");
+  assert.equal(result.reason, "止める合図");
+  assert.match(errors.join(""), /順番の印を消せませんでした.*ENOSPC/);
+  assert.equal(existsSync(join(place, "merge.lock")), false);
+  rmSync(place, { recursive: true });
+});
+
+test("マージの後は、どの例外でも、確かめられなかったこととマージのコミットを残す（#461）", async () => {
+  const errors: string[] = [];
+  const unexpected = (): never => {
+    throw new UnsafePathError("リンクに替わっていた");
+  };
+  const options = {
+    runId: "run-a",
+    baseBranch: "main",
+    pullRequest: "pr",
+    issueNumber: 1,
+    get repoRoot(): string {
+      return unexpected();
+    },
+    forge: { createIssue: unexpected },
+    output: { stdout: () => {}, stderr: (text: string) => errors.push(text) },
+  } as unknown as AutoMergeOptions;
+  const merged = "a".repeat(40);
+  const [status, , rest] = await checkAfterMerge(
+    options,
+    merged,
+    0,
+    ((...args: unknown[]) => args) as never,
+  ).then((result) => result as unknown as [string, string, object]);
+  assert.equal(status, "base_failed");
+  assert.deepEqual(rest, {
+    lockWaitMs: 0,
+    mergeCommit: merged,
+    afterMerge: { commit: merged, gate: null, issue: null },
+  });
+  assert.match(errors.join(""), /確かめられませんでした。Issue を作れませんでした: リンクに/);
 });
 
 test("マージの順番：止まった実行（もういないプロセス）の印は消して取り直す", async () => {

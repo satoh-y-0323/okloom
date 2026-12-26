@@ -22,7 +22,8 @@ import { pruneEntry } from "./prune.ts";
 import { readyCommand } from "./ready.ts";
 import { rulesEntry } from "./rules.ts";
 import { retryCommand, runCommand } from "./run.ts";
-import { UnsafePathError } from "./safe-write.ts";
+import { logWriteErrorOf, UnsafePathError } from "./safe-write.ts";
+import { SandboxLostError } from "./sandbox.ts";
 import { securityEntry } from "./security.ts";
 import { resumeCommand, stopCommand } from "./stop.ts";
 import { upperSendCommand } from "./summary-send.ts";
@@ -241,8 +242,15 @@ export async function main(
   } catch (error) {
     // 書く場所を直せば動くので、失敗した位置ではなく理由を示す（docs/decisions.md「#439」）
     // git の設定の変化で止めたときも、理由と直し方だけを示す（同「#446」）
-    if (!(error instanceof UnsafePathError || error instanceof WorktreeChangedError)) throw error;
-    output.stderr(`okloom: ${error.message}\n`);
+    // ディスクの側の理由で書けないときと、サンドボックスを使えなくなったときも同じ（同「#461」）
+    const shown =
+      error instanceof UnsafePathError ||
+      error instanceof WorktreeChangedError ||
+      error instanceof SandboxLostError
+        ? error
+        : logWriteErrorOf(error);
+    if (shown === null) throw error;
+    output.stderr(`okloom: ${shown.message}\n`);
     return 1;
   }
 }

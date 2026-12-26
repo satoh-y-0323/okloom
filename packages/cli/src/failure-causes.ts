@@ -118,6 +118,8 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "environment.plugin_outdated": "環境：Claude Code に入っている okloom のプラグインが古い",
   "environment.sandbox_cache_unusable":
     "環境：サンドボックスの依存のキャッシュの置き場所を用意できなかった",
+  "environment.log_unwritable": "環境：コマンドの出力のログを書けなかった",
+  "environment.sandbox_lost": "環境：使えていたサンドボックスを使えなくなった",
   "environment.base_setup_failed":
     "環境：自動マージで、取り込んだ最新のベースの setup が通らなかった",
   "environment.base_unverified": "環境：マージ後のベースブランチの検証を動かせなかった",

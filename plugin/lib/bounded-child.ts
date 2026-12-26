@@ -5,6 +5,7 @@
 // 来ない。そこで次のどれかになったら子孫ごと止め、止まらなくても口を閉じて結果を返す。
 // - 時間の上限を過ぎた
 // - 出力が量の上限を超えた
+// - 出力を書いているログ（log）に書けなくなった
 // - コマンドは終わったのに、出力の口を持ったプロセスが DRAIN_MS の後も残っている（コマンドの合否は、終了コードのまま）
 //
 // 止め方は、止める合図 → KILL_GRACE_MS の猶予 → 強制 → KILL_GRACE_MS の猶予。Windows は猶予なしで止める。
@@ -63,7 +64,10 @@ export type Bounds = {
   readonly stopTimeoutMs?: number;
   /** 呼ぶ側から止める（起動したままにするサーバーを止めるとき） */
   readonly signal?: AbortSignal;
-  /** 受け取った出力を書いているファイル。書き込みが追いつかない間は読むのを待ち、出力をメモリーにためない */
+  /**
+   * 受け取った出力を書いているファイル。書き込みが追いつかない間は読むのを待ち、出力をメモリーにためない。書けなくなったら
+   * コマンドを止める（docs/decisions.md「#461」）
+   */
   readonly log?: Writable;
   readonly onStdout?: (chunk: Buffer) => void;
   readonly onStderr?: (chunk: Buffer) => void;
@@ -71,7 +75,7 @@ export type Bounds = {
 
 export type BoundedEnd = {
   /**
-   * 終了コード。時間か量の上限で止めたものと、自分で終わったか分からないもの（lost）は、止め方で変わる値を見せず、必ず
+   * 終了コード。時間か量の上限で止めたものと、ログに書けずに止めたものと、自分で終わったか分からないもの（lost）は、止め方で変わる値を見せず、必ず
    * null にする
    */
   readonly exitCode: number | null;
@@ -79,6 +83,8 @@ export type BoundedEnd = {
   readonly timedOut: boolean;
   /** 出力が量の上限を超えたので止めた */
   readonly overflowed: boolean;
+  /** ログに書けなくなったので止めた */
+  readonly logFailed: boolean;
   /** コマンドが終わった後も、出力の口を持ったプロセスが残っていた */
   readonly held: boolean;
   /** 止めきれなかったプロセスが残っている。口を閉じて、待たずに返した */
@@ -229,6 +235,7 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
   return new Promise((resolve) => {
     let timedOut = false;
     let overflowed = false;
+    let logFailed = false;
     let held = false;
     let survived = false;
     let spawnError: string | null = null;
@@ -260,12 +267,13 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
         child.stderr?.destroy();
         child.unref();
       }
-      const cut = timedOut || overflowed;
+      const cut = timedOut || overflowed || logFailed;
       resolve({
         exitCode: child.pid === undefined || cut || lost ? null : child.exitCode,
         signal: child.signalCode ?? (cut ? "SIGKILL" : null),
         timedOut,
         overflowed,
+        logFailed,
         held,
         unstopped: stopping && (survived || !closed),
         lost,
@@ -280,7 +288,7 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
       finishing = true;
       clearTimeout(timer);
       clearTimeout(drain);
-      if (!timedOut && !overflowed && bounds.confirmEnd !== undefined) {
+      if (!timedOut && !overflowed && !logFailed && bounds.confirmEnd !== undefined) {
         try {
           lost = (await withinLimit(bounds.confirmEnd(), bounds.stopTimeoutMs)) !== true;
         } catch {
@@ -372,26 +380,35 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
       }
       bounds.gate?.open();
     };
-    if (bounds.gate === undefined) begin();
-    else void bounds.gate.prepare().then(begin, begin);
 
+    const { log } = bounds;
     let waitingLog = false;
     const waitLog = (): void => {
-      const { log } = bounds;
       if (waitingLog || log === undefined || !log.writableNeedDrain) return;
       waitingLog = true;
       child.stdout?.pause();
       child.stderr?.pause();
-      log.once("drain", () => {
-        waitingLog = false;
-        child.stdout?.resume();
-        child.stderr?.resume();
-      });
     };
+    const resumeReading = (): void => {
+      if (!waitingLog) return;
+      waitingLog = false;
+      child.stdout?.resume();
+      child.stderr?.resume();
+    };
+    /** 書けなくなったログの drain は来ない。読むのを再開して（書く側が止まって終わらないのを避ける）、止める */
+    const failLog = (): void => {
+      if (logFailed || settled) return;
+      logFailed = true;
+      resumeReading();
+      void stop();
+    };
+    log?.on("drain", resumeReading);
+    log?.once("error", failLog);
+    log?.once("close", failLog);
     const read = (stream: Readable | null, give: ((chunk: Buffer) => void) | undefined): void => {
       stream?.on("data", (chunk: Buffer) => {
-        // 上限を超えた後も読み続ける（読むのをやめると、書く側が止まって終わらない）が、渡さない
-        if (overflowed || settled) return;
+        // 止めると決めた後も読み続ける（読むのをやめると、書く側が止まって終わらない）が、渡さない
+        if (overflowed || logFailed || settled) return;
         bytes += chunk.length;
         if (maxOutputBytes === null || bytes <= maxOutputBytes) {
           give?.(chunk);
@@ -407,6 +424,11 @@ export function boundChild(child: ChildProcess, bounds: Bounds): Promise<Bounded
     bounds.signal?.addEventListener("abort", () => void stop(), { once: true });
     read(child.stdout, bounds.onStdout);
     read(child.stderr, bounds.onStderr);
+
+    // コマンドを始める前に書けなくなっていれば、始めない
+    if (log?.destroyed === true) failLog();
+    else if (bounds.gate === undefined) begin();
+    else void bounds.gate.prepare().then(begin, begin);
 
     child.on("error", (error) => {
       spawnError = error.message;

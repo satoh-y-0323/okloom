@@ -413,7 +413,8 @@ test("複雑さとミューテーションの道具のどちらにも、サン�
     unrouted: () => {},
     record: () => assert.fail("記録は使わない"),
     settle: async () => {},
-    close: async () => {},
+    decideLost: () => {},
+    close: async () => null,
   };
   // 複雑さもスタックパックの道具で動かす（偽の道具への差し替えは scripts/test-env.ts）
   const config = configOf({ testQuality: {} });

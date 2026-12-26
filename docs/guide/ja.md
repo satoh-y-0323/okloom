@@ -690,7 +690,7 @@ Okloom は、検証ゲートの型・lint・テストと E2E に合格した後�
 
 - **入れ方**：srt は okloom と一緒には入りません。サンドボックスを使うときは、okloom と同じ場所に `npm install @anthropic-ai/sandbox-runtime@0.0.83` で入れてください（グローバルに入れた okloom なら `npm install -g @anthropic-ai/sandbox-runtime@0.0.83`、npx なら `npx --package=okloom --package=@anthropic-ai/sandbox-runtime@0.0.83 okloom run`）。入っていなければ、observe・enforce でも入れ方を端末と実行記録に出して、いまの守りで動きます。入れると zod 3 も入り、`npm audit` に zod の脆弱性（GHSA-mrhx-c7xc-m3w5。大きすぎる配列の検証でメモリを使い切る）の high が 3 件出ます。srt 0.0.83 が使う zod 3 に直った版がないためです。srt の中で zod の検証を呼ぶのは srt の CLI の設定ファイルの読み込みと、proxy 専用のモードだけで、Okloom が使う部分は zod で何も検証しないので、Okloom の使い方では脆弱な検証に入力が届きません
 - **効く OS**：macOS は追加なしで効きます。Linux は bubblewrap・socat・ripgrep を入れてください（Ubuntu は `sudo apt-get install bubblewrap socat ripgrep`）。Ubuntu 24.04 以降は、AppArmor が bubblewrap と srt に要るユーザー名前空間を止め、効かない理由に出ます。使うには、管理者が制限を外します：`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` と、`/etc/apparmor.d/bwrap-userns-restrict` のプロファイルを読み込んでいる版（Ubuntu 26.04 など）では `sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict`（どちらも再起動まで。すべてのユーザーがユーザー名前空間を作れるようになるので、機械ごとに決めてください）。Okloom はこの設定を変えません。Windows のネイティブでは効きません。WSL2 の中で `okloom` を動かせば Linux として効きます
-- **効かないとき**：enforce でも止まらずに、理由を端末と実行記録に出して、いまの守り（hook・検証ゲート・認証情報を渡さない環境）だけで動きます
+- **効かないとき**：enforce でも止まらずに、理由を端末と実行記録に出して、いまの守り（hook・検証ゲート・認証情報を渡さない環境）だけで動きます。同じ `okloom run` の中でほかの Issue では使えていたのに、ある Issue で使えなければ、enforce ではその Issue のコマンドを何も動かさずに、取り込む前に戻します。動いた後に分かったときは、合格しても自動マージせず、人に回します（承認判定の規則 `sandbox_unverified`）
 - **版が違うとき**：Okloom が確かめた srt の版は 0.0.83 だけです。違う版が入っているか、版を読み取れなければ、入っている版・確かめた版・入れ直すコマンドを端末と実行記録（`run.json` の `sandbox.srt`）と PR に出し、サンドボックスは使い続けます。enforce では、合格しても自動マージせず、`okloom:needs-review` で人に回します（承認判定の規則 `sandbox_unverified`。違う版の srt が壊れて使えなかったときも）。observe では知らせるだけです
 - **許す接続先**：作業役と評価役は Anthropic の API。作業役と setup は、同梱のスタックパックのレジストリ（npm・PyPI）と、lock ファイル（`package-lock.json`・`uv.lock`）の依存の取得先。テストの品質の道具（複雑さ・ミューテーション）は、道具を取るレジストリ（ミューテーションは setup と同じホストも）。どの段も設定の `sandbox.allow`。check・E2E・性能の比較は、`sandbox.allow` に書かなければどこにも接続できません（同じコマンドの中で起動したサーバーとブラウザは通じます）
   - **私的なレジストリ**：lock ファイルの取得先に書かれたホストは、設定なしで許します。lock ファイルに出ないもの（npm の `.npmrc` の `registry` だけに書いたもの・レジストリの転送先）は、`sandbox.allow` に足してください。足すのは、setup が落ちた理由に「許していない接続先」として出たホストの名前です。`.npmrc` の `registry=` の URL のホストでも分かります
@@ -1099,7 +1099,7 @@ okloom dashboard --layer company --from https://github.com/acme/okloom-company.g
 |---|---|---|
 | `okloom run` が「準備完了ではありません」と警告する | check か E2E が通らない、評価セットがない | `okloom ready` で足りない条件を確かめて直す |
 | Issue を取り込まない | ラベルが足りない、書いた人に書き込み権限がない、`okloom:needs-human` か `okloom:quarantined` が付いている、緊急停止中 | ラベルと Okloom のコメントを確かめる。`okloom stop --status` で停止を確かめる |
-| Issue が `okloom:quarantined` になった | claude が無い・未ログイン・異常終了・壊れた出力で、続けて戻った | `claude` が動くか、ログインできているかを確かめ、ラベルを外す |
+| Issue が `okloom:quarantined` になった | claude が無い・未ログイン・異常終了・壊れた出力か、コマンドの出力のログや記録を書けないか、使えていたサンドボックスを使えなくなって、続けて戻った | `claude` が動くか、ログインできているか、ディスクに空きがあるかを確かめ、ラベルを外す |
 | setup で止まる | 依存のインストールが落ちる（ネットワーク・lock ファイルの食い違い） | 設定の `setup` のコマンドを手元の新しいクローンで動かして直す |
 | 画面のない Linux で、デスクトップアプリの E2E がたまに画面につながらずに落ちる（Electron では `Missing X server or $DISPLAY`） | 仮想の画面の Xvfb は、つながっているアプリがなくなるたびにリセットされ、起動の途中だった次のアプリの接続を切る | `xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset" npm run e2e` のように `-noreset` を付けて動かす。`--server-args` は既定の引数を置き換えるので、画面の大きさも書く |
 | ① の check で落ち続ける | 手元の変更が無くても落ちる check、不安定なテスト | ベースのブランチで check が通るかを確かめる |

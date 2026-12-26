@@ -430,7 +430,8 @@ function fakeSession(
     unrouted: () => {},
     record: () => assert.fail("記録は使わない"),
     settle: async () => {},
-    close: async () => {},
+    decideLost: () => {},
+    close: async () => null,
   };
 }
 
