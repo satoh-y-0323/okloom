@@ -197,10 +197,11 @@ const KEY_BEGIN = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----/g;
 const KEY_END = /-----END [A-Z ]{0,40}PRIVATE KEY-----/;
 /**
  * 値が次の行に来る、秘密らしいヘッダーの名前で終わる所：`"name": "Cookie",`・`'Cookie',`（名前と値を続けて並べた配列）・
- * `'set-cookie': [`。行の前の部分と、後の空行は問わない
+ * `'set-cookie': [`（引用符で囲んだ要素の中の ] は、一覧の終わりとみなさない）。行の前の部分と、後の空行は問わない。
+ * 先読みと後方参照で要素の並びを 1 回だけ読み、読み直して時間が伸びないようにする
  */
 const NAME_AT_END =
-  /(?:["']name["']\s*:\s*["'][\w.-]{0,40}(?:authorization|cookie|session|pass|secret|token|key|credential)[\w.-]{0,40}["']\s*(?:,\s*(?:["']value["']\s*(?::\s*)?)?)?|(["'])(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-api-key|x-auth-token|x-csrf-token)\1\s*,?\s*|(?:set-)?cookie2?["']?[ \t]*:[ \t]*\[[^\]]*)$/i;
+  /(?:["']name["']\s*:\s*["'][\w.-]{0,40}(?:authorization|cookie|session|pass|secret|token|key|credential)[\w.-]{0,40}["']\s*(?:,\s*(?:["']value["']\s*(?::\s*)?)?)?|(["'])(?:(?:proxy-)?authorization|(?:set-)?cookie2?|x-api-key|x-auth-token|x-csrf-token)\1\s*,?\s*|["']?(?:set-)?cookie2?["']?[ \t]*:[ \t]*\[(?=((?:\s*(["'])(?:(?!\3)[^\r\n\\]|\\[^\r\n])*\3\s*,)*))\2[^\]]*)$/i;
 /** 名前を探す、終わりからの長さ（文字）。空行や値がこれより続けば、待たずに出す */
 const NAME_LIMIT = 4096;
 /** 前の行の名前を探す長さ（文字）。1 行ごとに調べるので短くする */

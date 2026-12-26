@@ -215,6 +215,7 @@ test("値が次の行に来る名前は、改行の形・行の前の部分・�
     `[{ "name": "Cookie",\n${`  "value": "a=${VALUE}" }, { "name": "X-Token",\n`.repeat(5)}  "value": "${VALUE}" }]\n`,
     `rawHeaders: [\n  'Cookie',\n  'a=${VALUE}',\n  'Host'\n]\n`,
     `'set-cookie': [\n  'a=${VALUE}',\n  'b=${"c".repeat(700)}',\n  'd=${VALUE}'\n],\nlast\n`,
+    `'set-cookie': [\n  'cart=[]; Path=/',\n  'sid=${VALUE}; HttpOnly'\n]\nlast\n`,
   ];
   for (const text of [...texts, ...texts.map((t) => t.replaceAll("\n", "\r\n"))]) {
     const whole = redact(text);
