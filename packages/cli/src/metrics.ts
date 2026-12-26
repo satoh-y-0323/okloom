@@ -499,9 +499,14 @@ function perfMetricsOf(run: RunRecord): PerfMetrics | null {
   };
 }
 
-/** ステージングの段の途中の記録のまま、終わっていない実行か（動いているか、止まったか） */
+/**
+ * ステージングの段の途中の記録のまま、終わっていない実行か（動いているか、止まったか）。片付けをやり直した実行は、
+ * そのときに止まったと確かめてあるので除く
+ */
 const isMidStaging = (run: RunRecord): boolean =>
-  run.status === "running" && run.staging?.outcome === "interrupted";
+  run.status === "running" &&
+  run.staging?.outcome === "interrupted" &&
+  (run.staging.cleanup.retries ?? []).length === 0;
 
 /** Issue の実行記録からステージングの段の結果を数える。段を動かしていなければ null */
 function stagingMetricsOf(

@@ -246,6 +246,7 @@ import {
 } from "./records.ts";
 import {
   claimLockName,
+  cleanLockCommand,
   formatOwner,
   LockError,
   LockRefusedError,
@@ -759,7 +760,7 @@ async function pickIssues(
         for (const taken of chosen) {
           settleLabels(forge, taken.picked.issue.number, RELEASE_IN_PROGRESS, output.stderr);
         }
-        await releaseClaims(chosen, output);
+        await releaseClaims(chosen, output, team.locks.kind);
         throw error;
       }
       failed = true;
@@ -773,7 +774,8 @@ async function pickIssues(
         `okloom run: Issue #${candidate.number} を取り込めませんでした。取り込む前に戻して、ほかの Issue に進みます: ${messageOf(logWriteErrorOf(error) ?? error)}\n`,
       );
     } finally {
-      if (!keep && claim !== undefined) await releaseClaim(candidate.number, claim, output);
+      if (!keep && claim !== undefined)
+        await releaseClaim(candidate.number, claim, output, team.locks.kind);
     }
   }
   return { chosen, failed };
@@ -1143,7 +1145,7 @@ async function pickRetryIssue(
     restoreLabels(forge, { number, labels }, true, [...SKIP_LABELS, LABEL_WAITING_INFO], output);
     throw error;
   } finally {
-    if (!keep) await releaseClaim(number, releaseOwn, output);
+    if (!keep) await releaseClaim(number, releaseOwn, output, team.locks.kind);
   }
 }
 
@@ -1407,7 +1409,7 @@ async function executeRun(
     return pickFailed ? 1 : exitCode;
   } finally {
     // 取り込みの印は、Issue ごとの実行が終わったら（人に回した・失敗したときも）放す
-    await releaseClaims(chosen, output);
+    await releaseClaims(chosen, output, team.locks.kind);
   }
 }
 
@@ -1418,9 +1420,10 @@ export async function releaseClaims(
     readonly releaseClaim: () => Promise<void>;
   }[],
   output: Output,
+  kind: LockStore["kind"] = "origin",
 ): Promise<void> {
   for (const { picked, releaseClaim: release } of chosen) {
-    await releaseClaim(picked.issue.number, release, output);
+    await releaseClaim(picked.issue.number, release, output, kind);
   }
 }
 
@@ -1429,12 +1432,13 @@ async function releaseClaim(
   number: number,
   release: () => Promise<void>,
   output: Output,
+  kind: LockStore["kind"],
 ): Promise<void> {
   try {
     await release();
   } catch (error) {
     output.stderr(
-      `okloom: Issue #${number} の取り込みの印を消せませんでした。残っていれば okloom clean --claim ${number} で消してください: ${messageOf(error)}\n`,
+      `okloom: Issue #${number} の取り込みの印を消せませんでした。残っていれば ${cleanLockCommand(claimLockName(number), kind)} で消してください: ${messageOf(error)}\n`,
     );
   }
 }

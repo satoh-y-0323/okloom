@@ -269,4 +269,10 @@ test("取り込みの印を 1 件放せなくても、残りの印を放し、�
   });
   assert.deepEqual(released, [2, 3]);
   assert.match(errors.join(""), /Issue #1 の取り込みの印.*--claim 1 .*放せない/);
+  await releaseClaims(
+    [claim(1)],
+    { stdout: () => {}, stderr: (text) => errors.push(text) },
+    "local",
+  );
+  assert.match(errors.at(-1) ?? "", /okloom clean --claim 1 --local /);
 });

@@ -695,6 +695,25 @@ test("ステージングの段の最後の結末・身元・片付けのやり�
   // 止まったと確かめられた実行は、片付けの残りに数える（#468）
   const stopped = computeMetrics(input({ runs, stoppedStaging: new Set(["r5"]) }));
   assert.equal(stopped.staging.cleanupPending, m.staging.cleanupPending + 1);
+  // 片付けをやり直した後は、止まったかを調べなくても、やり直して片付けたほうに数える
+  const cleaned = computeMetrics(
+    input({
+      runs: runs.map((r) =>
+        r.runId === "r5"
+          ? {
+              ...r,
+              staging: staging("interrupted", {
+                status: "done",
+                failedCommands: [],
+                retries: runs[2]?.staging?.cleanup.retries ?? [],
+              }),
+            }
+          : r,
+      ),
+    }),
+  );
+  assert.equal(cleaned.staging.cleanupPending, m.staging.cleanupPending);
+  assert.equal(cleaned.staging.cleanedByRetry, m.staging.cleanedByRetry + 1);
   assert.deepEqual(m.staging, {
     total: 3,
     passed: 1,

@@ -1328,19 +1328,29 @@ export type CommandTie = {
 export function tieCommands(record: (mark: CommandsMark) => void): CommandTie {
   const keepers: TiedKeeper[] = [];
   const held: JobKeeper[] = [];
+  /** 起動したコマンドを、まだ見張りに入れていない */
+  let untied = false;
+  /** 見張りに入れられなかったコマンドが、この段の中にあった。後のコマンドを入れられても、残っていないとは言えない */
+  let missed = false;
   return {
-    starting: () => record({ state: "unconfirmed" }),
+    starting: () => {
+      missed ||= untied;
+      untied = true;
+      record({ state: "unconfirmed" });
+    },
     tied: (pid) => {
       if (pid === undefined) return;
+      untied = false;
       keepers.push({ pid, at: Date.now() });
-      record({ state: "tied", keepers: [...keepers] });
+      if (!missed) record({ state: "tied", keepers: [...keepers] });
     },
     hold: (job) => void held.push(job),
     end: async () => {
       if (held.length === 0) return;
       const empty = await Promise.all(held.map((job) => job.empty()));
       // 残せなければ手放さない（残ったものは、Okloom と一緒に終わる）
-      record({ state: empty.every(Boolean) ? "ended" : "unconfirmed" });
+      const ended = !missed && !untied && empty.every(Boolean);
+      record({ state: ended ? "ended" : "unconfirmed" });
       for (const job of held.splice(0)) job.release();
     },
   };

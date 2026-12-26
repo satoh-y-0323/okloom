@@ -60,7 +60,7 @@ const SCRIPTS: Record<string, string> = {
   "identity.mjs": `process.stdout.write(process.env.FAKE_CLOUD_TOKEN === ${JSON.stringify(TOKEN)} ? "staging-account\\n" : "prod-account\\n");`,
   // デプロイ：環境を記録し、クラウドに名前のディレクトリを作る。トークンを出力にも出す（伏せられることを確かめる）
   "deploy.mjs": `import { mkdirSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 const cloud = process.env.FAKE_CLOUD_DIR;
 writeFileSync(join(cloud, "deploy-env.json"), JSON.stringify({
   token: process.env.FAKE_CLOUD_TOKEN ?? null,
@@ -74,7 +74,7 @@ mkdirSync(join(cloud, process.env.OKLOOM_STAGING_NAME), { recursive: true });
 writeFileSync(join(cloud, process.env.OKLOOM_STAGING_NAME, "app.txt"), "up");`,
   // 確かめ：クラウドにあることを確かめ、HAR を証拠に書く
   "verify.mjs": `import { existsSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 const app = join(process.env.FAKE_CLOUD_DIR, process.env.OKLOOM_STAGING_NAME, "app.txt");
 const ok = existsSync(app) && process.env.FAKE_VERIFY_FAIL !== "1";
 writeFileSync(join(process.env.OKLOOM_STAGING_EVIDENCE, "health.har"), JSON.stringify({ log: { entries: [
@@ -83,7 +83,7 @@ writeFileSync(join(process.env.OKLOOM_STAGING_EVIDENCE, "health.har"), JSON.stri
 if (!ok) { console.error("health check returned 503"); process.exit(1); }`,
   // 片付け：クラウドから名前のディレクトリを消す
   "cleanup.mjs": `import { rmSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 if (process.env.FAKE_CLEANUP_FAIL === "1") { console.error("cleanup failed"); process.exit(3); }
 rmSync(join(process.env.FAKE_CLOUD_DIR, process.env.OKLOOM_STAGING_NAME), { recursive: true, force: true });`,
 };
@@ -704,7 +704,11 @@ test("片付けの前の確かめ：名前・コミットの形・ベースの�
   const other = git("rev-parse", "HEAD");
 
   const runId = "20261227T000000Z-abcdef";
+  git("update-ref", "refs/remotes/origin/main", "main");
+  git("update-ref", "refs/remotes/origin/okloom/issue-1-x", "other");
   const check = (change: {
+    local?: boolean;
+    branch?: string;
     id?: string;
     name?: string;
     dir?: string;
@@ -713,7 +717,8 @@ test("片付けの前の確かめ：名前・コミットの形・ベースの�
   }) =>
     recordMismatch(repo, join(repo, "runs", runId), {
       runId: change.id ?? runId,
-      base: { branch: "main", commit: change.base ?? base },
+      issue: { url: change.local === true ? "file:///inbox/1.md" : "https://example.invalid/1" },
+      base: { branch: change.branch ?? "main", commit: change.base ?? base },
       staging: {
         dir: change.dir ?? "staging-2",
         name: change.name ?? stagingName(`${runId}-2`),
@@ -728,4 +733,13 @@ test("片付けの前の確かめ：名前・コミットの形・ベースの�
   assert.match(check({ head: "main" }) ?? "", /ID の形/);
   assert.match(check({ base: "--help" }) ?? "", /ID の形/);
   assert.match(check({ base: other }) ?? "", /履歴にない/);
+  // origin から始めた実行は origin のブランチだけを、お試しモードは手元のブランチだけを見る
+  assert.equal(check({ local: true }), null);
+  assert.match(
+    check({ branch: "other", base: other }) ?? "",
+    /確かめられない.*git fetch origin \+refs\/heads\/other:refs\/remotes\/origin\/other /,
+  );
+  assert.equal(check({ local: true, branch: "other", base: other }), null);
+  assert.match(check({ base: "0".repeat(40) }) ?? "", /確かめられない/);
+  assert.match(check({ branch: "okloom/issue-1-x", base: other }) ?? "", /Okloom の作ったブランチ/);
 });

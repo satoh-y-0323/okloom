@@ -21,6 +21,7 @@ import { executeCommand } from "./gate.ts";
 import { withoutCredentials } from "./investigation.ts";
 import { findProcessesIn } from "./leftover-processes.ts";
 import { type Liveness, leftCommandsOf, processStateOf } from "./liveness.ts";
+import { isLocalPullRequestUrl } from "./local-forge.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { parseRunRecord, RUN_RECORD_FILE, type RunRecord } from "./records.ts";
@@ -117,11 +118,24 @@ export function recordMismatch(repoDir: string, runDir: string, run: RunRecord):
   if (!COMMIT_ID.test(commit) || !COMMIT_ID.test(staging.headCommit)) {
     return "記録のコミットの ID の形が違う";
   }
+  // okloom/ のブランチには、人がまだ取り込んでいない作業役のコミットがある
+  if (branch.startsWith("okloom/")) {
+    return `記録のベースのブランチ（${branch}）が、Okloom の作ったブランチの`;
+  }
   // お試しモードは手元のブランチ、ほかは origin のブランチから始める
-  const inHistory = [`refs/remotes/origin/${branch}`, `refs/heads/${branch}`].some(
-    (ref) => git(["merge-base", "--is-ancestor", commit, ref], repoDir).ok,
+  const local = isLocalPullRequestUrl(run.issue.url);
+  const ref = `${local ? "refs/heads" : "refs/remotes/origin"}/${branch}`;
+  const known = [ref, commit].every(
+    (name) => git(["rev-parse", "--verify", "--quiet", `${name}^{commit}`], repoDir).ok,
   );
-  return inHistory
+  if (!known) {
+    const fetch =
+      local || !/^[\w./-]+$/.test(branch)
+        ? ""
+        : `。git fetch origin +refs/heads/${branch}:${ref} で取ってから、もう一度動かしてください`;
+    return `ベースのブランチ ${branch} か、記録のベースのコミット（${commit}）が手元になく、この実行のものか確かめられない（${ref}${fetch}）`;
+  }
+  return git(["merge-base", "--is-ancestor", commit, ref], repoDir).ok
     ? null
     : `記録のベースのコミット（${commit}）が、ベースのブランチ ${branch} の履歴にない`;
 }
