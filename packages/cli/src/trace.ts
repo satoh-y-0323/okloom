@@ -137,6 +137,10 @@ const middle = (text: string, max: number): string => {
   return `${text.slice(0, half)}…（${text.length} 文字のうち中ほどの ${text.length - half * 2} 文字を省いた）…${text.slice(-half)}`;
 };
 
+/** コマンドの途中を省いて残したか */
+export const isShortened = (command: string): boolean =>
+  /…（\d+ 文字のうち中ほどの \d+ 文字を省いた）…/.test(command);
+
 /** シェルのコマンドを動かすツール。結果は末尾（テストの結果など）を残す */
 const SHELL_TOOLS = new Set(["Bash", "PowerShell", "Monitor"]);
 /** ファイルの中身を返す・書くツール。中身は残さない */

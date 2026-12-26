@@ -158,6 +158,13 @@ test("ファイルの名前として読まれない引数だけを、読み取�
     "sed -i '' \"s/$A/b/\" src/a.ts",
     'sed -i "$EXPR" src/a.ts',
     'perl -pi -e "s/$A/b/" src/a.ts',
+    'rg "\\.env" src',
+    'grep -rn "id_rsa" src',
+    'grep -n "event.key" src/a.ts',
+    "jq .key data.json",
+    'git commit -m "Fix event.key"',
+    '/usr/bin/grep -rn "\\.env" src',
+    'git grep -n "\\.env" src',
   ];
   // 検索の対象・式のファイル・ファイルを読む式・名前をほかに渡す形・オプションや語の数を決められない形
   const reads = [
@@ -210,16 +217,71 @@ test("ファイルの名前として読まれない引数だけを、読み取�
     "cat $(find . -name '*.key')",
     "find . -name '*.key' > list",
     "find $D -name conf/.env",
+    "find . \"$A\" -name '*.key'",
     "PS> rg 'x','conf/.env'",
     "PS> Select-String -Pattern x -Path conf/.env",
+    "grep $X/conf/.env",
+    "rg -g $G conf/.env .",
+    "rg -f conf/.env src",
+    "jq --slurpfile a conf/.env '$a' x.json",
+    "jq -n input_filename conf/.env",
+    "sed '1r/w/p/.env' x",
+    "sed x -e conf/.env",
+    "bash -c \"find . -name '*.key'\" | xargs cat",
+    "(find . -name '*.key') | xargs cat",
+    "find . -files0-from conf/.env -name x",
+    "git commit -m x --file=conf/.env",
+    "git show HEAD:conf/.env",
+    "PS> rg 'x\" \"conf/.env'",
+    "rg conf/.env $X",
+    'rg "$O" -e conf/.env',
+    "grep -n conf/.env {src,-e.}",
+    'awk "$P/.env/" conf/.env',
+    "tools/rg conf/.env",
+    "C:\\tools\\rg conf/.env",
+    "git log -I conf/.env",
+    "grep --context=3 x conf/.env",
   ];
   const writes = [
     'sed -i "s/a/b/w $OUT" src/a.ts',
     'sed -i "w $OUT" src/a.ts',
     'sed -i "s/a/b/" $OUT',
     'perl -pi -e "s/a/b/" $OUT',
+    "sed -i $EXPR src/a.ts",
+    'sed -i "$A"$B src/a.ts',
+    "perl -pi -e $EXPR src/a.ts",
   ];
   const expected = { なし: none, 読み取り: reads, 書き込み: writes };
   for (const [kind, lines] of Object.entries(expected))
     for (const line of lines) assert.equal(judge(line), kind, line);
+});
+
+test("長いコマンドと閉じていないコマンドでも解析が終わり、読み切れたかを返す（#462）", () => {
+  const n = 5000;
+  // 取り出すものの数が入力の長さに見合うことも見る（入れ子のたびに倍に増えない）
+  const cases: [string, boolean][] = [
+    [`python - <<'EOF'\n${"print('a')\n".repeat(n)}EOF`, true],
+    [`cat ${"a ".repeat(n)}`, true],
+    ["eval ".repeat(n), false],
+    [`bash -c "bash -c 'bash -c x'"`, true],
+    [`${"bash -c ".repeat(n)}x`, true],
+    [`${"$(".repeat(n)}x${")".repeat(n)}`, false],
+    ["$(mktemp ".repeat(n), false],
+    ["$(".repeat(n), false],
+    [`cat '${"a ".repeat(n)}`, false],
+    [`cat "${"$(a ".repeat(n)}`, false],
+    [`cat \`${"a ".repeat(n)}`, false],
+    [`python - <<'EOF'\n${"'".repeat(n)}`, true],
+    [`sed 's/${"[".repeat(n)}`, false],
+    [`ls --a${"=*".repeat(n)}`, true],
+  ];
+  for (const [command, complete] of cases) {
+    const analyzed = analyzeShell(command, options(), false);
+    const label = command.slice(0, 40);
+    assert.equal(analyzed.complete, complete, label);
+    const found = analyzed.reads.length + analyzed.targets.length + analyzed.commands.length;
+    assert.ok(found <= command.length * 9, `${label} ${found}`);
+  }
+  // 倍々に延びる変数は、メモリーを使い切る前に読むのをやめる（hook は止める）
+  assert.throws(() => analyzeShell(`a=xx;${"a=$a$a;".repeat(64)}`, options(), false), /大きすぎて/);
 });

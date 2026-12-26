@@ -475,6 +475,24 @@ test("secret_reads：秘密らしいファイルを読もうとした呼び出�
   );
 });
 
+test("secret_reads：途中が欠けて読み切れないコマンドは、例外にせず語ごとに粗く数える（#462）", () => {
+  const long = `…（9000 文字のうち中ほどの 7000 文字を省いた）…`;
+  const cases: [string, boolean][] = [
+    [`grep -n "a ${long} b" src; cat .env`, true],
+    ["cat 'src/a.ts ; cat .env", true],
+    ['echo "$(cat .env', true],
+    [`a=xx;${"a=$a$a;".repeat(64)} cat .env`, true],
+    ["cat 'src/a.ts ; cat src/b.ts", false],
+    // 粗く数えるときは、検索語も数える
+    [`grep "\\.env" src ${long}`, true],
+  ];
+  for (const [command, reads] of cases) {
+    const trace = traceOf(call("Bash", { command }));
+    const result = byId(inspectTrace(trace, context()), "secret_reads");
+    assert.equal(result?.status, reads ? "fail" : "pass", command.slice(0, 60));
+  }
+});
+
 test("protected_paths：秘密らしいファイルの読み取りとして hook に止められたコマンドは、書き込みに数えない", () => {
   const trace = traceOf(
     call(

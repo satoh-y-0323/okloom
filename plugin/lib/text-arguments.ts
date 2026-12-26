@@ -178,8 +178,11 @@ const UNKNOWN = "\u0000";
 export function sedCommands(script: string): "plain" | "variable" | "other" {
   let i = 0;
   let variable = false;
+  /** ここまでの `[` は、閉じる `]` までに区切りの文字がないと分かっている */
+  let checked = 0;
   /** 区切り delimiter までを読み飛ばす。読めなければ false */
   const section = (delimiter: string): boolean => {
+    checked = i;
     for (; i < script.length; i++) {
       const c = script[i];
       if (c === "\\") i++;
@@ -187,10 +190,11 @@ export function sedCommands(script: string): "plain" | "variable" | "other" {
       else if (c === delimiter) {
         i++;
         return true;
-      } else if (c === "[") {
+      } else if (c === "[" && i >= checked) {
         const from = i + (script[i + 1] === "^" ? 2 : 1);
         const end = script.indexOf("]", from + 1);
         if (end !== -1 && script.slice(from, end).includes(delimiter)) return false;
+        checked = end === -1 ? script.length : end - 2;
       }
     }
     return false;
@@ -356,7 +360,7 @@ export function textArguments(
       options.outputUsed ||
       from === -1 ||
       splits.includes(true) ||
-      args.some((arg, k) => FIND_ACTIONS.test(arg) || (k >= from && arg.startsWith(UNKNOWN)))
+      args.some((arg, k) => FIND_ACTIONS.test(arg) || (k > 0 && arg.startsWith(UNKNOWN)))
     )
       return NOTHING.texts;
     return new Set(
