@@ -34,6 +34,7 @@ const { runGate }: typeof Gate = await import(
 const {
   evaluate,
   formatEvaluationReport,
+  restoredToReview,
   EVALUATION_RESULT_FILE,
   EVALUATOR_RECORD_FILE,
 }: typeof Evaluator = await import(pathToFileURL(join(packageDir, "dist", "evaluator.js")).href);
@@ -338,11 +339,30 @@ test("書き換え：動かし直したテストが、証拠とゲートの同�
     () => passedGate(REWRITING),
   );
   assert.equal(result.status, "pass", result.problems.join("\n"));
-  assert.deepEqual(result.restored, { overlapping: [], others: ["app/gen.txt"] });
+  assert.deepEqual(result.restored, { overlapping: [], differed: [], others: ["app/gen.txt"] });
   assert.equal(readFileSync(join(repo, "app/gen.txt"), "utf8"), "生成前\n");
   assert.equal(git(["status", "--porcelain", "--untracked-files=no"], repo), "");
   assert.equal(git(["rev-parse", "HEAD"], repo).trim(), head);
-  assert.match(formatEvaluationReport(result), /- ほかのファイル: app\/gen\.txt/);
+  assert.match(formatEvaluationReport(result), /- ほかのファイル: `app\/gen\.txt`/);
+});
+
+test("書き換え：検証ゲートのときと違う中身に書き換えたファイルは、戻して判定を使い、人に回すものに数える（#469）", async () => {
+  const { repo, result } = await run(
+    {
+      commands: [
+        ...RERUN,
+        ["node", "-e", 'require("node:fs").writeFileSync("gen.txt", "違う中身")'],
+      ],
+      structuredOutput: passVerdict,
+    },
+    {},
+    () => passedGate(REWRITING),
+  );
+  assert.equal(result.status, "pass", result.problems.join("\n"));
+  assert.deepEqual(result.restored, { overlapping: [], differed: ["app/gen.txt"], others: [] });
+  assert.equal(readFileSync(join(repo, "app/gen.txt"), "utf8"), "生成前\n");
+  assert.match(restoredToReview(result).join("\n"), /^評価役: app\/gen\.txt（/);
+  assert.match(formatEvaluationReport(result), /違う中身になったファイル: `app\/gen\.txt`/);
 });
 
 test("書き換え：ほかの変化が混ざれば、何も戻さずに止める（#469）", async () => {

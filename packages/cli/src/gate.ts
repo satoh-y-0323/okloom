@@ -44,16 +44,7 @@
  * 使い方の誤り（出力先が空でないなど）は例外を投げ、それ以外の失敗は例外ではなく結果で返す。
  */
 import { createHash } from "node:crypto";
-import {
-  accessSync,
-  constants,
-  existsSync,
-  lstatSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-} from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import type { BaselineFormatting } from "./baseline-format.ts";
@@ -61,11 +52,13 @@ import { type Bounds, boundChild, boundNote } from "./bounded-child.ts";
 import { withheldTokensNote, withoutCloudCredentials } from "./cloud-env.ts";
 import {
   assertHeadAt,
+  type ContentMarks,
   captureSetupState,
   cleanState,
   commitIdsOf,
   judgedNameStatus,
   judgedNumstat,
+  type RewrittenContent,
   refreshIdents,
   returnToSetup,
   type SetupState,
@@ -115,6 +108,7 @@ import { isLink, staysInside } from "./real-path.ts";
 import { createOutputRedactor, StreamRedactor } from "./redact.ts";
 import {
   type BaseRewrites,
+  codePath,
   combineRewrites,
   listRewrites,
   pathsOf,
@@ -123,15 +117,14 @@ import {
   splitSubmodules,
   stageRewrites,
   unexplainedRewrites,
-  visiblePath,
 } from "./rewrites.ts";
 import {
   closeLog,
-  copyInside,
   LogWriteError,
   makeDirInside,
   openLog,
   UnsafePathError,
+  writeInside,
   writeJsonRecord,
 } from "./safe-write.ts";
 import type { CommandWrapper, SandboxFailureNote, SandboxSession } from "./sandbox.ts";
@@ -531,6 +524,8 @@ type GateResultBase = {
   readonly commands: readonly CommandRun[];
   /** setup・check・E2E が書き換えた、管理しているファイル（rewrites.ts。#446）。setup の分は、後の段を動かす間も残した */
   readonly rewrites: readonly StageRewrites[];
+  /** check と E2E が書き換えた後の中身の印。評価役が動かし直したテストの書き換えと比べる（#469）。なければ省略 */
+  readonly rewrittenContents?: readonly RewrittenContent[];
   /** 書き換えと比べる、ベースのコミットの結果。GateOptions の baseRewrites を渡したときだけある */
   readonly baseRewrites?: BaseRewrites | null;
   /** 集めた証拠。E2E が落ちたときも、作業役が原因を読めるよう集める */
@@ -935,6 +930,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   let mobilePlatforms: GateResultBase["mobilePlatforms"] = null;
   let setupState: SetupState = cleanState(options.headCommit ?? "");
   let rewrites: readonly StageRewrites[] = [];
+  const rewrittenMarks: ContentMarks = new Map();
   let baseRewrites: BaseRewrites | null = options.baseRewrites?.known ?? null;
 
   const finish = (failure: GateFailure | null): GateResult => {
@@ -956,6 +952,14 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       ...(options.baseRewrites === undefined ? {} : { baseRewrites }),
       evidence,
       ...(evidenceSkipped.length === 0 ? {} : { evidenceSkipped }),
+      ...(rewrittenMarks.size === 0
+        ? {}
+        : {
+            rewrittenContents: [...rewrittenMarks].map(([path, marks]) => ({
+              path,
+              marks: [...marks],
+            })),
+          }),
       evidencePlaces,
       baselineChanges,
       e2eTestChanges,
@@ -1563,7 +1567,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       ) {
         // 同じコミットで E2E だけを 1 回やり直す。落ちた回の出力はログと e2eRetry に残す（decisions.md「M4 #149」）
         const firstCommands = commands.splice(firstIndex);
-        noteRewrites(stage, await returnToSetup(worktreeDir, setupState));
+        noteRewrites(stage, await returnToSetup(worktreeDir, setupState, rewrittenMarks));
         const retried = evidenceUnclear() ?? (await runCommands(stage, list, timeoutMs, "-retry"));
         e2eRetry = { firstFailure: failure, firstCommands, passed: retried === null };
         failure = retried;
@@ -1586,7 +1590,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       options.onSetupState?.(setupState);
       noteRewrites(stage, setupChangesOf(setupState));
     } else {
-      noteRewrites(stage, await returnToSetup(worktreeDir, setupState));
+      noteRewrites(stage, await returnToSetup(worktreeDir, setupState, rewrittenMarks));
     }
     if (failure !== null) {
       if (mode !== "observe") return finish(failure);
@@ -1844,24 +1848,33 @@ function removeTempWorktree(repoDir: string, dir: string, scratch: string): void
   }
 }
 
+/** 証拠のファイルを読めないとき（権限・ほかのプログラムが開いている・一覧の後に消えた）のエラー */
+const UNREADABLE: readonly string[] = ["EACCES", "EPERM", "EBUSY", "ENOENT"];
+
 function collectEvidence(
   projectAbs: string,
   outDir: string,
   places: readonly string[],
 ): { readonly evidence: EvidenceFile[]; readonly skipped: SkippedEvidence[] } {
   const { files, skipped } = listEvidenceFiles(projectAbs, places);
-  const unreadable: SkippedEvidence[] = [];
+  const late: SkippedEvidence[] = [];
   const evidence = files.flatMap((path): EvidenceFile[] => {
     const source = join(projectAbs, path);
+    // 読めなかったのか、記録の置き場所に書けなかったのかを、段を分けて見分ける。書けないのは環境の失敗なので飛ばさない
+    let content: Buffer;
     try {
-      accessSync(source, constants.R_OK);
-    } catch {
-      unreadable.push({ path, reason: "unreadable" });
+      if (isLink(source)) {
+        late.push({ path, reason: "link" });
+        return [];
+      }
+      content = readFileSync(source);
+    } catch (error) {
+      if (!UNREADABLE.includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      late.push({ path, reason: "unreadable" });
       return [];
     }
     const stored = `evidence/${path}`;
-    const target = copyInside(outDir, stored, source);
-    const content = readFileSync(target);
+    writeInside(outDir, stored, content);
     return [
       {
         path,
@@ -1872,16 +1885,14 @@ function collectEvidence(
       },
     ];
   });
-  return { evidence, skipped: [...skipped, ...unreadable] };
+  return { evidence, skipped: [...skipped, ...late] };
 }
 
 /** 証拠に数えなかったものの一覧。limit 件まで */
 function listSkipped(skipped: readonly SkippedEvidence[], limit: number): string {
   const shown = skipped
     .slice(0, limit)
-    .map(
-      ({ path, reason }) => `${visiblePath(path)}（${reason === "link" ? "リンク" : "読めない"}）`,
-    );
+    .map(({ path, reason }) => `${codePath(path)}（${reason === "link" ? "リンク" : "読めない"}）`);
   return `${shown.join("、")}${skipped.length > limit ? ` ほか ${skipped.length - limit} 件` : ""}`;
 }
 
@@ -2110,11 +2121,11 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
   lines.push(`**証拠**：${result.evidence.length} 件、計 ${formatBytes(total)}`, "");
   const skipped = result.evidenceSkipped ?? [];
   if (skipped.length > 0) {
-    lines.push(`証拠に数えなかったもの: ${cell(listSkipped(skipped, REWRITES_SHOWN))}`, "");
+    lines.push(`証拠に数えなかったもの: ${listSkipped(skipped, REWRITES_SHOWN)}`, "");
   }
   const evidenceRows = result.evidence.map(
     (file) =>
-      `| \`${cell(file.path)}\` | ${file.http === undefined ? file.kind : `${file.kind}：${formatHttpSummary(file.http)}`} | ${formatBytes(file.bytes)} | \`${file.sha256.slice(0, 12)}\` |`,
+      `| ${cell(codePath(file.path))} | ${file.http === undefined ? file.kind : `${file.kind}：${formatHttpSummary(file.http)}`} | ${formatBytes(file.bytes)} | \`${file.sha256.slice(0, 12)}\` |`,
   );
   const tailBlock =
     !result.ok && result.failure.outputTail !== null && result.failure.outputTail.trim() !== ""

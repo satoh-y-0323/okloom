@@ -144,7 +144,7 @@ if (!fs.existsSync("evidence.log")) throw new Error("管理外の出力がない
   // 評価役が動かし直した check の書き換え（#469）
   assert.match(
     f.state().pullRequests?.[0]?.body ?? "",
-    /動かし直したテストが次のファイルを書き換えた[\s\S]*- この変更に含まれるファイル: app\/src\/value\.txt/,
+    /動かし直したテストが次のファイルを書き換えた[\s\S]*- この変更に含まれるファイル: `app\/src\/value\.txt`/,
     result.detail,
   );
   const [, judged] = callsOf(f);

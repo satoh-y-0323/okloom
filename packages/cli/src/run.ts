@@ -102,6 +102,7 @@ import {
   evaluate,
   evaluatorEnv,
   formatEvaluationFeedback,
+  restoredToReview,
   unlinkedTests,
 } from "./evaluator.ts";
 import {
@@ -4010,8 +4011,12 @@ export function judgePassed(input: {
     sandboxOutside: sandboxOutsideItems(summary.sandbox),
     // enforce で使おうとした srt の版を確かめていなければ人に回す（#382）
     sandboxUnverified: sandboxUnverifiedItems(summary.sandbox),
-    // 検証の段が、判定したファイルか、ベースでは変わらないファイルを書き換えたら人に回す（#446）
-    filesRewritten: rewritesToReview(gate.rewrites, summary.baseRewrites ?? null),
+    // 検証の段が、判定したファイルか、ベースでは変わらないファイルを書き換えたら人に回す（#446）。評価役が動かし直した
+    // テストが、検証ゲートのときと違う中身に書き換えたときも（#469）
+    filesRewritten: [
+      ...rewritesToReview(gate.rewrites, summary.baseRewrites ?? null),
+      ...restoredToReview(input.evaluation),
+    ],
     modes: input.config.modes,
     profile: input.config.profile,
     // 障害の重大度とセキュリティの事案（M6 #199）。取り込んだときのラベルで決める

@@ -52,3 +52,27 @@ test("証拠の一覧は、読めないディレクトリを飛ばし、数え�
     chmodSync(join(dir, "ev", "sub"), 0o755);
   }
 });
+
+test("証拠の一覧は、名前に \\ があっても本当の名前のままたどり、置き場所の外に出ない（#469）", {
+  skip: process.platform === "win32" ? "\\ は名前に使えない" : false,
+}, () => {
+  const dir = project("backslash");
+  mkdirSync(join(dir, "other"));
+  writeFileSync(join(dir, "other", "outside.txt"), "x");
+  writeFileSync(join(dir, "ev", "a\\b.txt"), "ab");
+  for (const name of ["..\\..\\other", "..\\other", "..\\ev", "..\\.\\ev"]) {
+    mkdirSync(join(dir, "ev", name));
+    writeFileSync(join(dir, "ev", name, "in.txt"), "in");
+  }
+  const files = [
+    "ev/..\\..\\other/in.txt",
+    "ev/..\\.\\ev/in.txt",
+    "ev/..\\ev/in.txt",
+    "ev/..\\other/in.txt",
+    "ev/a.txt",
+    "ev/a\\b.txt",
+    "ev/sub/b.txt",
+  ];
+  assert.deepEqual(listEvidenceFiles(dir, ["ev/"]), { files, skipped: [] });
+  assert.deepEqual([...snapshotEvidence(dir, ["ev/"]).keys()], files);
+});
