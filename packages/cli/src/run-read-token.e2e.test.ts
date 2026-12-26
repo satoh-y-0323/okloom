@@ -1,7 +1,7 @@
 /**
  * 公開にも使えるレジストリのトークンを作業役と検証のコマンドに渡さず、人が別名（`OKLOOM_READ_<名前>`）で置いた読み取り専用の
  * トークンだけを渡すことと、その値が記録・ログ・PR に残らないことを `okloom run` で確かめる（docs/decisions.md「#418」）。
- * 共通の準備は testing/run-e2e-fixture.ts にある。
+ * 共通の準備は testing/run-e2e-fixture.ts、確かめの部品は testing/secret-e2e.ts にある。
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -9,17 +9,15 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { runsDirOf } from "./records.ts";
 import {
-  assertNotLeaked,
   evaluator,
-  expectEnv,
   issueOf,
-  NPM_READ_TOKEN,
   pluginDir,
   runsOf,
   scenario,
   user,
   worker,
 } from "./testing/run-e2e-fixture.ts";
+import { assertNotLeaked, expectEnv, NPM_READ_TOKEN } from "./testing/secret-e2e.ts";
 
 const PUBLISH_TOKEN = "fake-publish-0123456789abcdef";
 

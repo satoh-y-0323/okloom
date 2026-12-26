@@ -1,7 +1,8 @@
 /**
  * LLM の API の鍵をプロジェクトのコマンドに渡さず、人が別名（`OKLOOM_TEST_<名前>`）で置いたものだけを作業役・Stop hook・
  * ベースの check・検証ゲートに渡すこと、評価役には渡さないこと、渡した値と渡さなかった名前が人目に触れる所に出ないことを
- * `okloom run` で確かめる（docs/decisions.md「#460」）。共通の準備は testing/run-e2e-fixture.ts にある。
+ * `okloom run` で確かめる（docs/decisions.md「#460」）。共通の準備は testing/run-e2e-fixture.ts、確かめの部品は
+ * testing/secret-e2e.ts にある。
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -9,17 +10,15 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { runsDirOf } from "./records.ts";
 import {
-  assertNotLeaked,
   evaluator,
-  expectEnv,
   issueOf,
-  LLM_TEST_KEYS,
   pluginDir,
   runsOf,
   scenario,
   user,
   worker,
 } from "./testing/run-e2e-fixture.ts";
+import { assertNotLeaked, expectEnv, LLM_TEST_KEYS } from "./testing/secret-e2e.ts";
 
 const OWN_KEY = "fake-own-0123456789abcdef";
 
