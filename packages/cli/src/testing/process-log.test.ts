@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { type ProcessInfo, processInfo } from "./left-process.ts";
+import { type ProcessInfo, parsePsRow, processInfo } from "./left-process.ts";
 import {
   killForTest,
   PROCESS_LOG_ENV,
@@ -201,6 +201,24 @@ test("waitStopped：PID が別のプロセスに使われていれば通り、�
       String(remaining(own, () => ({ ...info, command: "" }))),
       /（読めない）（本人か確かめられない）/,
     );
+
+    // コマンドラインを取れないとき、ps は空ではなくこの形を書く
+    for (const shown of ["-", "[node]", "(node)", ""]) {
+      const row = parsePsRow(`${pid} ${process.ppid} S Sat Dec 26 10:00:00 2026 ${shown}`.trim());
+      assert.match(String(remaining(own, () => row ?? null)), /本人か確かめられない/, shown);
+    }
+
+    // 上限を過ぎた後は、1 件だけを読む
+    let reads = 0;
+    const counted = (): ProcessInfo => {
+      reads += 1;
+      return info;
+    };
+    await assert.rejects(
+      waitStopped("孫たち", [own, { ...own, label: "次の孫" }], 0, counted),
+      /孫 PID \d+: 親 [\s\S]*次の孫 PID \d+: PID が残っている（上限を過ぎたので読んでいない）/,
+    );
+    assert.equal(reads, 1);
 
     child.kill("SIGKILL");
     await exited;

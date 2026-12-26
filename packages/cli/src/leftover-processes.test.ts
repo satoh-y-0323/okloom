@@ -39,6 +39,7 @@ import {
   waitForExit,
 } from "./leftover-processes.ts";
 import { createOutputRedactor } from "./redact.ts";
+import { describeProcess, processInfo } from "./testing/left-process.ts";
 import {
   killForTest,
   processLog,
@@ -93,7 +94,19 @@ async function waitStarted(child: ChildProcess): Promise<number> {
 
 /** このファイルの子が終わったこと。PID ではなく、親に届く終わった知らせで決める */
 const childEnded = (child: ChildProcess): Promise<void> =>
-  waitUntil("子のプロセスの終わり", () => child.exitCode !== null || child.signalCode !== null);
+  waitUntil(
+    "子のプロセスの終わり",
+    () => child.exitCode !== null || child.signalCode !== null,
+    60_000,
+    () => {
+      const pid = child.pid ?? 0;
+      try {
+        return describeProcess(pid, processInfo(pid));
+      } catch (error) {
+        return `PID ${pid}: ${String(error)}`;
+      }
+    },
+  );
 
 test("isUnder と mentionsDir は、worktree そのものとその下だけに当て、名前の続く別のディレクトリには当てない", () => {
   const forms = ["/w/run-1"];

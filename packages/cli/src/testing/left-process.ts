@@ -84,18 +84,29 @@ export function processInfo(pid: number): ProcessInfo | null {
   const text = result.stdout?.trim() ?? "";
   // ps は、見つからないと何も書かずに 1 を返す
   if (result.status === 1 && text === "" && result.stderr.trim() === "") return null;
+  const row = parsePsRow(text);
+  if (row === undefined) {
+    throw new Error(`プロセスの一覧を読めません: ${result.error ?? (result.stderr || text)}`);
+  }
+  return row;
+}
+
+/**
+ * ps の 1 行を読む。終わって回収待ちのものは null、読めない形なら undefined。コマンドラインを取れないとき、ps は空では
+ * なく `-` や `[名前]`・`(名前)` を書くので、空にそろえる
+ */
+export function parsePsRow(text: string): ProcessInfo | null | undefined {
   const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s?(.*)$/.exec(
     text,
   );
-  if (match === null) {
-    throw new Error(`プロセスの一覧を読めません: ${result.error ?? (result.stderr || text)}`);
-  }
+  if (match === null) return undefined;
   if (match[3]?.startsWith("Z")) return null;
+  const command = (match[5] ?? "").trim();
   return {
     pid: Number(match[1]),
     ppid: Number(match[2]),
     started: match[4] ?? "",
-    command: match[5] ?? "",
+    command: /^(?:-|\[.*\]|\(.*\))$/.test(command) ? "" : command,
   };
 }
 

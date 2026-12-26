@@ -195,13 +195,22 @@ export function remaining(
   return isExpectedProcess(info, expected) ? described : null;
 }
 
+/** 上限を過ぎたので一覧を読まないものの説明。PID がなければ null。last は前に読んだときの説明 */
+function unread(target: StopTarget, last: string | null): string | null {
+  if (!pidAlive(target.pid)) return null;
+  const name = target.label === undefined ? "" : `${target.label} `;
+  const before = last === null ? "" : `。前に読んだとき: ${last}`;
+  return `${name}PID ${target.pid}: PID が残っている（上限を過ぎたので読んでいない）${before}`;
+}
+
 const POLL_MS = 20;
 /** PID だけを見て待つ長さ。止まる途中のものを毎回 OS の一覧で読まないためのもので、合否には効かない */
 const LOOK_EVERY_MS = 1_000;
 
 /**
  * プロセスがどれも止まるまで待つ。limitMs（安全の上限）を過ぎたら、残ったものの説明を付けて落とす。
- * 一覧の読み取りは重い（Windows では 1 回に 1 秒近い）ので、しばらく PID が残っているときだけ読む
+ * 一覧の読み取りは重い（Windows では 1 回に 1 秒近い）ので、しばらく PID が残っているときだけ読む。読み取りが
+ * 答えないときに上限を何度も超えないよう、上限を過ぎた後に読むのは 1 件だけにする
  */
 export async function waitStopped(
   what: string,
@@ -210,14 +219,16 @@ export async function waitStopped(
   read?: (pid: number) => ProcessInfo | null,
 ): Promise<void> {
   const deadline = Date.now() + limitMs;
-  let left = targets;
+  let left: readonly { readonly target: StopTarget; readonly detail: string | null }[] =
+    targets.map((target) => ({ target, detail: null }));
   for (;;) {
     const lookAt = Math.min(deadline, Date.now() + LOOK_EVERY_MS);
-    while (Date.now() < lookAt && left.some((target) => pidAlive(target.pid))) {
+    while (Date.now() < lookAt && left.some(({ target }) => pidAlive(target.pid))) {
       await sleep(POLL_MS);
     }
-    const found = left.flatMap((target) => {
-      const detail = remaining(target, read);
+    const found = left.flatMap(({ target, detail: last }, index) => {
+      const late = index > 0 && Date.now() >= deadline;
+      const detail = late ? unread(target, last) : remaining(target, read);
       return detail === null ? [] : [{ target, detail }];
     });
     if (found.length === 0) return;
@@ -225,6 +236,6 @@ export async function waitStopped(
       Date.now() < deadline,
       `${what}が止まるのを待ちきれませんでした\n${found.map((item) => item.detail).join("\n")}`,
     );
-    left = found.map((item) => item.target);
+    left = found;
   }
 }
