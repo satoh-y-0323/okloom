@@ -37,7 +37,7 @@ const NOT_PLAIN = new Set(
   (
     "bash sh zsh dash ash ksh fish busybox pwsh powershell cmd eval source . exec command builtin env sudo doas xargs " +
     "parallel nohup nice ionice time timeout stdbuf xvfb-run setsid unbuffer flock script watch npx " +
-    "if then elif else fi for while until do done case esac in select function coproc repeat foreach end switch begin " +
+    "if then elif else fi for while until do done case esac in select function not and or coproc repeat foreach end switch begin " +
     "alias unalias hash rehash unhash enable disable functions declare typeset local export readonly unset read readarray " +
     "mapfile getopts let set shift printf wait trap bind bindkey complete compgen compopt caller fc r history shopt setopt " +
     "jobs unsetopt emulate autoload unfunction zmodload zle zcompile zformat zparseopts zregexparse zstyle zsocket ztie zuntie " +
@@ -52,104 +52,87 @@ const POWERSHELL_PLAIN =
 /** 代入しても、シェルとコマンドの読み方が変わらない変数の名前（環境変数の習慣の大文字の名前と、zsh の path を除く） */
 const PLAIN_VARIABLE = /^(?!(?:f|cd|module_)?path$|_$)(?:[A-Z]|[a-z_]\w*)$/;
 
+// 書いてよい形。bash・zsh のどの読み方でも、PowerShell のどの版が外のコマンドに渡しても、同じ引数になるものだけを並べる。
+// 語の後ろは、空白か文のつなぎに限る（`1>x` のように語に付いたリダイレクトは、番号か引数かが書き方で変わる）
+const WORD_END = "(?=[\\s;|&]|$)";
+const BASH_BARE = "[\\p{L}\\w./:=,@%+~^!*?\\[\\]\\-]";
+/** 引用符の中。`\` の後ろの字は、どの字でもよい */
+const BASH_FIXED = "'[^']*'|\"(?:[^\"\\\\$`]|\\\\[^])*\"";
+/** 二重引用符の中の `$名前`・`${名前}` も認める。`$_` は前のコマンドの引数で、`$名前[` は zsh では添え字になる */
+const BASH_QUOTED =
+  "'[^']*'|\"(?:[^\"\\\\$`]|\\\\[^]|\\$(?!_(?!\\w)|\\{_\\})(?:[A-Za-z_]\\w*(?![\\w[])|\\{[A-Za-z_]\\w*\\}))*\"";
+const BASH_FIXED_WORD = new RegExp(`^(?:${BASH_BARE}|${BASH_FIXED}|\\\\[()])+$`, "u");
+const SEPARATORS = "(?<blank>[ \\t]+)|(?<end>&&|\\|\\||[;|\\n])";
+const BASH_TOKEN = new RegExp(
+  [
+    SEPARATORS,
+    // 行の頭のコメント。引用符があると、コメントと読まない読み方と食い違う
+    "(?<comment>(?<=(?:^|\\n)[ \\t]*)#[^\\n'\"\\\\`]*(?=\\n|$))",
+    `(?<redirect>(?<=[ \\t])(?:(?:2>&1|>&2)${WORD_END}|(?:&>|2?>>?)[ \\t]*(?=[\\p{L}\\w./~'"])))`,
+    `(?<word>(?:(?:${BASH_BARE}|${BASH_QUOTED})+|(?<=[ \\t])\\\\[()])${WORD_END})`,
+  ].join("|"),
+  "uy",
+);
+const POWERSHELL_VALUE = "[\\w./\\\\:=\\-]";
+const POWERSHELL_TOKEN = new RegExp(
+  `${SEPARATORS}|(?<word>(?:'[^'"%]*'|"[^"%$\`]*"|-[A-Za-z0-9]+|--[A-Za-z0-9][A-Za-z0-9\\-]*(?:=${POWERSHELL_VALUE}+)?|` +
+    `(?!-)${POWERSHELL_VALUE}+)${WORD_END})`,
+  "uy",
+);
+
+/**
+ * PowerShell の引用符の語が、外のコマンドにそのまま 1 つの引数として渡るか。空の引数は落ち、`-` で始まるものと `\` で
+ * 終わるものは読み方が変わる。空白のない語は引用符なしで渡り、Windows の MSYS2 のコマンドが `*`・`{}`・`@`・`'` を展開する
+ */
+const passesWhole = (text: string): boolean =>
+  text !== "" && !/^-|\\$/.test(text) && (/\s/.test(text) || !/['{}*?[\]@~,]/.test(text));
+
 /**
  * 呼び出し全体の文字列の形。plain は、単純な文を `;`・改行・`&&`・`||`・`|` でつないだだけで、展開（変数・置き換え・波かっこ）も
  * 代入もないもの。scripts は、そのうち二重引用符の中の `$名前`・`${名前}` と、代入だけの文もあるもの。ほかは other。
- * 見るのは書いてある字だけで、読めない字が 1 つでもあれば other にする
+ * 書いてよい形（BASH_TOKEN・POWERSHELL_TOKEN）だけでできているかを見て、読めない所が 1 つでもあれば other にする
  */
 export function callShape(source: string, powershell: boolean): "plain" | "scripts" | "other" {
   // 制御文字と、PowerShell が引用符・`-` として読むほかの文字
-  if (/[^\P{Cc}\t\n]/u.test(source) || (powershell && /[\u2010-\u201f]|--%/.test(source)))
+  if (/[^\P{Cc}\t\n]/u.test(source) || (powershell && /[\u2010-\u201f]/.test(source)))
     return "other";
+  const token = powershell ? POWERSHELL_TOKEN : BASH_TOKEN;
   let shape: "plain" | "scripts" = "plain";
-  // いまの語（引用符も含む、書いてあるまま）と、いまの文の語の数
-  let word = "";
+  // いまの文の語の数と、代入だけの文か
   let count = 0;
   let assigns = false;
-  const endWord = (): boolean => {
-    if (word === "") return true;
+  token.lastIndex = 0;
+  while (token.lastIndex < source.length) {
+    const found = token.exec(source)?.groups;
+    if (found === undefined) return "other";
+    const { end, redirect, word } = found;
+    // 空の文（`;;`・`|&` など）と、コマンドのないリダイレクト
+    if (count === 0 && ((end !== undefined && end !== "\n") || redirect !== undefined))
+      return "other";
+    if (end !== undefined) count = 0;
+    if (word === undefined) continue;
     const variable = powershell ? undefined : /^(\w+)=/.exec(word)?.[1];
     if (count === 0) assigns = variable !== undefined;
     if (assigns) {
-      if (variable === undefined || !PLAIN_VARIABLE.test(variable)) return false;
+      if (variable === undefined || !PLAIN_VARIABLE.test(variable)) return "other";
       shape = "scripts";
-    } else if (count === 0) {
-      const name =
-        word
-          .split("/")
-          .at(-1)
-          ?.toLowerCase()
-          .replace(/\.(?:exe|cmd|bat)$/, "") ?? "";
-      if (!/^[\w./-]+$/.test(word) || NOT_PLAIN.has(name)) return false;
-      if (
-        powershell &&
-        !POWERSHELL_PLAIN.test(name) &&
-        !Object.hasOwn(COMMANDS, name) &&
-        name !== "find"
-      )
-        return false;
-    }
+    } else if (count === 0 && !isPlainName(word, powershell)) return "other";
+    if (powershell && /^['"]/.test(word) && !passesWhole(word.slice(1, -1))) return "other";
+    if (!powershell && !BASH_FIXED_WORD.test(word)) shape = "scripts";
     count++;
-    word = "";
-    return true;
-  };
-  for (let i = 0; i < source.length; ) {
-    const rest = source.slice(i, i + 4);
-    const c = source[i] as string;
-    if (c === "'" || c === '"') {
-      let end = i + 1;
-      while (end < source.length && source[end] !== c) {
-        if (c === '"' && (source[end] === "$" || source[end] === "`")) {
-          // 後ろの `[` は、zsh では添え字になる
-          const variable = /^\$(?:[A-Za-z_]\w*(?![\w[])|\{[A-Za-z_]\w*\})/.exec(
-            source.slice(end, end + 200),
-          );
-          if (powershell || variable === null || /^\$\{?_\}?$/.test(variable[0])) return "other";
-          shape = "scripts";
-          end += variable[0].length;
-        } else end += c === '"' && source[end] === "\\" && !powershell ? 2 : 1;
-      }
-      if (end >= source.length) return "other";
-      // PowerShell は、引用符の付いた `-名前`・つなげた引用符・終わりの `\` の読み方が、渡す先で変わる
-      const glued = word !== "" || /[^\s;|]/.test(source[end + 1] ?? " ");
-      if (powershell && (glued || source[i + 1] === "-" || source[end - 1] === "\\"))
-        return "other";
-      word += source.slice(i, end + 1);
-      i = end + 1;
-    } else if (/\s/.test(c) || c === ";" || c === "|" || rest.startsWith("&&")) {
-      if (!endWord()) return "other";
-      const ends = !/[ \t]/.test(c);
-      const used = rest.startsWith("&&") || rest.startsWith("||") ? 2 : 1;
-      // 空の文（`;;`・`|&` など）は、別の意味になる
-      if (ends && c !== "\n" && (count === 0 || /[&|;]/.test(source[i + used] ?? "")))
-        return "other";
-      if (ends) count = 0;
-      i += used;
-    } else if (
-      !powershell &&
-      count > 0 &&
-      /^(?:>|\d>|&>)/.test(rest) &&
-      (c === ">" || word === "")
-    ) {
-      const op = /^(?:\d?>(?:&\d|>)?|&>>?)(?![>&|(])/.exec(rest)?.[0];
-      if (op === undefined || !endWord()) return "other";
-      i += op.length;
-    } else if (c === "\\" && !powershell && i + 1 < source.length) {
-      word += source.slice(i, i + 2);
-      i += 2;
-    } else if (
-      /[$`{}()<>&]/.test(c) ||
-      (c === "\\" && !powershell) ||
-      (powershell && c === ",") ||
-      (word === "" && (c === "#" || (powershell && c === "@")))
-    ) {
-      return "other";
-    } else {
-      word += c;
-      i++;
-    }
   }
-  return endWord() ? shape : "other";
+  return shape;
+}
+
+/** 文の頭に書いてよいコマンドの名前か */
+function isPlainName(word: string, powershell: boolean): boolean {
+  if (!/^[\w./-]+$/.test(word)) return false;
+  const file = word.slice(word.lastIndexOf("/") + 1).toLowerCase();
+  const name = file.replace(/\.(?:exe|cmd|bat)$/, "");
+  if (NOT_PLAIN.has(name)) return false;
+  return (
+    !powershell || POWERSHELL_PLAIN.test(name) || Object.hasOwn(COMMANDS, name) || name === "find"
+  );
 }
 
 /** コマンドのオプション。文字の並びは 1 文字のオプション */
@@ -321,6 +304,8 @@ type Reading = {
   readonly first: number | null;
   /** オプションとその値でない引数の位置 */
   readonly operands: readonly number[];
+  /** 当たった所だけを出すオプション（`-o`）があるか */
+  readonly onlyMatching: boolean;
 };
 
 const NOTHING: ReadonlySet<number> = new Set();
@@ -351,7 +336,8 @@ function readArguments(
   const certain = (at: number): boolean => firstSplit === -1 || at < firstSplit;
   const take = (name: string, at: number): void => {
     used.add(name);
-    if (!words(spec.texts).includes(name) || !certain(at)) return;
+    // 値を書かずに終わったオプションもある
+    if (at >= args.length || !words(spec.texts).includes(name) || !certain(at)) return;
     if (operands.length === 0 || spec.permutes === true) texts.add(at);
   };
   for (let k = 0; k < args.length; k++) {
@@ -370,6 +356,7 @@ function readArguments(
       if (words(spec.longPairs).includes(name) && eq === -1) k += 2;
       else if (words(spec.longValues).includes(name)) take(name, eq === -1 ? ++k : k);
       else if (!words(spec.longFlags).includes(name)) return null;
+      used.add(name);
       continue;
     }
     for (let c = 1; c < arg.length; c++) {
@@ -380,6 +367,7 @@ function readArguments(
         break;
       }
       if (!spec.flags.includes(letter)) return null;
+      used.add(letter);
     }
   }
   const first = operands[0];
@@ -387,6 +375,7 @@ function readArguments(
   return {
     texts,
     operands,
+    onlyMatching: used.has("o") || used.has("only-matching"),
     first:
       spec.first === undefined || named || first === undefined || !certain(first) ? null : first,
   };
@@ -428,10 +417,8 @@ export function textArguments(
     );
   }
   if (name === "select-string" || name === "sls") {
-    // 名前付きの値は、前の引数にワイルドカードがあっても動かない
     const at = args.findIndex((arg) => /^-pattern$/i.test(arg));
-    const named = at !== -1 && !args.slice(0, at).some((arg) => /^--$|,$/.test(arg));
-    return named ? new Set([at + 1]) : NOTHING;
+    return at === -1 ? NOTHING : new Set([at + 1]);
   }
   let spec = Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : undefined;
   let skipped = 0;
@@ -445,7 +432,9 @@ export function textArguments(
   if (spec === undefined || splits.slice(0, skipped).includes(true)) return NOTHING;
   const rest = args.slice(skipped);
   const read = readArguments(spec, rest, splits.slice(skipped), true);
-  if (read === null) return NOTHING;
+  // 検索語に当たった所だけの出力は、ファイルの名前としてほかに渡せる
+  if (read === null || (spec.first === true && read.onlyMatching && options.outputUsed))
+    return NOTHING;
   // 式を 2 つ以上書いたときのつなぎ方は、コマンドによって違う
   if (typeof spec.first === "function" && read.texts.size > 1) return NOTHING;
   const harmless = (at: number): boolean =>

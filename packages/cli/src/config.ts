@@ -3520,6 +3520,18 @@ export function braceListOverflows(word: string): boolean {
   return tooManyBraces(word, count) && groups.some((group) => group.commas.length > 0);
 }
 
+/** 展開する波かっこを `*` にした語 */
+export function withoutBraces(word: string): string {
+  let wild = "";
+  let at = 0;
+  for (const { open, close } of braceGroups(word).groups) {
+    if (open < at) continue;
+    wild += `${word.slice(at, open)}*`;
+    at = close + 1;
+  }
+  return wild + word.slice(at);
+}
+
 /**
  * 語の波かっこを bash と同じに展開する（`a.{pem,txt}` → `a.pem`・`a.txt`、`id_rsa{,.pub}` → `id_rsa`・`id_rsa.pub`）。
  * 区切りのない波かっこ（`{title}`）は展開せず文字のまま残す。結果が上限（BRACE_EXPANSION_LIMIT・
@@ -3529,16 +3541,7 @@ export function braceListOverflows(word: string): boolean {
 export function expandBraces(word: string): string[] {
   if (!word.includes("{")) return [word];
   const { groups, count } = braceGroups(word);
-  if (tooManyBraces(word, count)) {
-    let wild = "";
-    let at = 0;
-    for (const { open, close } of groups) {
-      if (open < at) continue;
-      wild += `${word.slice(at, open)}*`;
-      at = close + 1;
-    }
-    return [wild + word.slice(at)];
-  }
+  if (tooManyBraces(word, count)) return [withoutBraces(word)];
   // 選択肢のある波かっこは入れ子 1 つごとに結果を増やすので、再帰は数の上限より深くならない
   let next = 0;
   const expand = (from: number, to: number): string[] => {

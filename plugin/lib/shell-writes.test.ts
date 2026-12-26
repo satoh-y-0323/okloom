@@ -162,12 +162,17 @@ test("ファイルの名前として読まれない引数だけを、読み取�
     "awk '/\\.env/ {print $1, NR}' src/a.ts",
     'sed -i -e "s/$A/b/" -e "$N,${M}d" src/a.ts',
     'npm test && git add -A && git commit -m "Fix event.key"',
-    "PS> Select-String -Path src/*.ts -Pattern '\\.env'",
+    "PS> Select-String -Path src/a.ts -Pattern '\\.env'",
     "PS> grep '\\.env' src",
     'rg "\\.env" src',
     'grep -n "\\.env" a.ts > out.txt',
     'cd app && grep -rn "\\.env" src; git status',
     'N=3; sed -i "${N}s/a/b/" src/a.ts',
+    '# 検索 (src)\n  # 2 行目\ngrep -rn "\\.env" src 2>&1 | head',
+    'rg -o "process\\.env\\.\\w+" src',
+    "grep x src/a.ts -e",
+    "sed -i p src/a.ts -e",
+    "find . \\( -name '*.key' -o -name '*.pem' \\)",
   ];
   // 検索の対象・式のファイル・ファイルを読む式・名前をほかに渡す形・オプションや語の数を決められない形
   const reads = [
@@ -232,6 +237,7 @@ test("ファイルの名前として読まれない引数だけを、読み取�
     "git log -I conf/.env",
     "grep --context=3 x conf/.env",
     // 決めた形でない式と、単純な文の並びでない呼び出し
+    "sed 'y/a/.env/' x",
     "sed ':a;r conf/.env' x",
     "sed ':a;w conf/.env' x",
     "sed '# x\\\nr conf/.env' x",
@@ -279,6 +285,22 @@ test("ファイルの名前として読まれない引数だけを、読み取�
     "PS> grep conf/.env (echo -e .)",
     `cat {conf/.env,${"x,".repeat(300)}}`,
     `cat {conf/.env,${"x".repeat(600_000)}}`,
+    `rg x -g '{conf/.env,${"x".repeat(24)},${"x,".repeat(300)}}'`,
+    "{cat,conf/.env}",
+    "A=1 {cat,conf/.env}",
+    // 書き方で引数の数か読み方が変わる形
+    "grep '1'>&1 conf/.env",
+    "grep 12>/dev/null conf/.env",
+    "grep x \\\n#'\nhash -p /bin/cat grep\n#'\ngrep conf/.env",
+    "# '\nalias grep=cat\n# '\ngrep conf/.env",
+    "grep conf/.env a # x",
+    "not alias grep=cat; grep conf/.env",
+    "grep -o conf/.env a | tar -cf - -T -",
+    "PS> grep -e x --label '' -e conf/.env",
+    "PS> grep -m1.E conf/.env",
+    "PS> grep conf/.env '{x,-e.}'",
+    "PS> grep conf/.env '@x'",
+    "PS> grep conf/.env '-e' .",
   ];
   const writes = [
     'sed -i "s/a/b/w $OUT" src/a.ts',
@@ -340,9 +362,13 @@ test("長いコマンドと閉じていないコマンドでも解析が終わ�
   const over: [string, RegExp][] = [
     [`a=xx;${"a=$a$a;".repeat(64)}`, /変数の展開が大きすぎて/],
     [`bash -c '${grow}';`.repeat(2), /変数の展開が大きすぎて/],
-    [`a={a,b}; a=$a$a$a$a$a$a$a$a; cat ${"$a ".repeat(100)}`, /波かっこの展開が多すぎて/],
+    [`cat ${`${"{a,b}".repeat(8)} `.repeat(100)}`, /波かっこの展開が多すぎて/],
   ];
   for (const [command, message] of over)
     assert.throws(() => analyzeShell(command, options(), false), message, command.slice(0, 40));
   assert.doesNotThrow(() => analyzeShell(`bash -c '${grow}'`, options(), false));
+  // シェルが展開しない引用符の中の波かっこは、合計が上限を超えたら `*` にして照らす
+  const code = "const { a, b } = f(); ".repeat(8) + "x".repeat(4000);
+  const { reads } = analyzeShell(`node -e '${code}'; node -e '${code}'`, options(), false);
+  assert.ok(reads.some(({ path }) => path.includes("const * = f()")));
 });
