@@ -45,14 +45,10 @@ const NOT_PLAIN = new Set(
   ).split(" "),
 );
 
-/** PowerShell の文の頭に書いてよいコマンド（COMMANDS のほか）。どれも、ほかのコマンドの意味も変数も変えない */
-const POWERSHELL_PLAIN =
-  /^(?:git|echo|cat|gc|type|ls|dir|gci|pwd|cd|sl|sls|(?:set|push|pop)-location|(?:get|select|sort|measure|format|write|test|join|split|convertto|convertfrom|compare|group)-[a-z]+)$/;
-
 /** 代入しても、シェルとコマンドの読み方が変わらない変数の名前（環境変数の習慣の大文字の名前と、zsh の path を除く） */
 const PLAIN_VARIABLE = /^(?!(?:f|cd|module_)?path$|_$)(?:[A-Z]|[a-z_]\w*)$/;
 
-// 書いてよい形。bash・zsh のどの読み方でも、PowerShell のどの版が外のコマンドに渡しても、同じ引数になるものだけを並べる。
+// 書いてよい形。bash・zsh のどの読み方でも、同じ引数になるものだけを並べる。
 // 語の後ろは、空白か文のつなぎに限る（`1>x` のように語に付いたリダイレクトは、番号か引数かが書き方で変わる）
 const WORD_END = "(?=[\\s;|&]|$)";
 const BASH_BARE = "[\\p{L}\\w./:=,@%+~^!*?\\[\\]\\-]";
@@ -62,10 +58,9 @@ const BASH_FIXED = "'[^']*'|\"(?:[^\"\\\\$`]|\\\\[^])*\"";
 const BASH_QUOTED =
   "'[^']*'|\"(?:[^\"\\\\$`]|\\\\[^]|\\$(?!_(?!\\w)|\\{_\\})(?:[A-Za-z_]\\w*(?![\\w[])|\\{[A-Za-z_]\\w*\\}))*\"";
 const BASH_FIXED_WORD = new RegExp(`^(?:${BASH_BARE}|${BASH_FIXED}|\\\\[()])+$`, "u");
-const SEPARATORS = "(?<blank>[ \\t]+)|(?<end>&&|\\|\\||[;|\\n])";
 const BASH_TOKEN = new RegExp(
   [
-    SEPARATORS,
+    "(?<blank>[ \\t]+)|(?<end>&&|\\|\\||[;|\\n])",
     // 行の頭のコメント。引用符があると、コメントと読まない読み方と食い違う
     "(?<comment>(?<=(?:^|\\n)[ \\t]*)#[^\\n'\"\\\\`]*(?=\\n|$))",
     `(?<redirect>(?<=[ \\t])(?:(?:2>&1|>&2)${WORD_END}|(?:&>|2?>>?)[ \\t]*(?=[\\p{L}\\w./~'"])))`,
@@ -73,37 +68,21 @@ const BASH_TOKEN = new RegExp(
   ].join("|"),
   "uy",
 );
-const POWERSHELL_VALUE = "[\\w./\\\\:=\\-]";
-const POWERSHELL_TOKEN = new RegExp(
-  `${SEPARATORS}|(?<word>(?:'[^'"%]*'|"[^"%$\`]*"|-[A-Za-z0-9]+|--[A-Za-z0-9][A-Za-z0-9\\-]*(?:=${POWERSHELL_VALUE}+)?|` +
-    `(?!-)${POWERSHELL_VALUE}+)${WORD_END})`,
-  "uy",
-);
-
 /**
- * PowerShell の引用符の語が、外のコマンドにそのまま 1 つの引数として渡るか。空の引数は落ち、`-` で始まるものと `\` で
- * 終わるものは読み方が変わる。空白のない語は引用符なしで渡り、Windows の MSYS2 のコマンドが `*`・`{}`・`@`・`'` を展開する
- */
-const passesWhole = (text: string): boolean =>
-  text !== "" && !/^-|\\$/.test(text) && (/\s/.test(text) || !/['{}*?[\]@~,]/.test(text));
-
-/**
- * 呼び出し全体の文字列の形。plain は、単純な文を `;`・改行・`&&`・`||`・`|` でつないだだけで、展開（変数・置き換え・波かっこ）も
+ * Bash の呼び出し全体の文字列の形。plain は、単純な文を `;`・改行・`&&`・`||`・`|` でつないだだけで、展開（変数・置き換え・波かっこ）も
  * 代入もないもの。scripts は、そのうち二重引用符の中の `$名前`・`${名前}` と、代入だけの文もあるもの。ほかは other。
- * 書いてよい形（BASH_TOKEN・POWERSHELL_TOKEN）だけでできているかを見て、読めない所が 1 つでもあれば other にする
+ * 書いてよい形（BASH_TOKEN）だけでできているかを見て、読めない所が 1 つでもあれば other にする
  */
-export function callShape(source: string, powershell: boolean): "plain" | "scripts" | "other" {
-  // 制御文字と、PowerShell が引用符・`-` として読むほかの文字
-  if (/[^\P{Cc}\t\n]/u.test(source) || (powershell && /[\u2010-\u201f]/.test(source)))
-    return "other";
-  const token = powershell ? POWERSHELL_TOKEN : BASH_TOKEN;
+export function callShape(source: string): "plain" | "scripts" | "other" {
+  // 制御文字
+  if (/[^\P{Cc}\t\n]/u.test(source)) return "other";
   let shape: "plain" | "scripts" = "plain";
   // いまの文の語の数と、代入だけの文か
   let count = 0;
   let assigns = false;
-  token.lastIndex = 0;
-  while (token.lastIndex < source.length) {
-    const found = token.exec(source)?.groups;
+  BASH_TOKEN.lastIndex = 0;
+  while (BASH_TOKEN.lastIndex < source.length) {
+    const found = BASH_TOKEN.exec(source)?.groups;
     if (found === undefined) return "other";
     const { end, redirect, word } = found;
     // 空の文（`;;`・`|&` など）と、コマンドのないリダイレクト
@@ -111,28 +90,23 @@ export function callShape(source: string, powershell: boolean): "plain" | "scrip
       return "other";
     if (end !== undefined) count = 0;
     if (word === undefined) continue;
-    const variable = powershell ? undefined : /^(\w+)=/.exec(word)?.[1];
+    const variable = /^(\w+)=/.exec(word)?.[1];
     if (count === 0) assigns = variable !== undefined;
     if (assigns) {
       if (variable === undefined || !PLAIN_VARIABLE.test(variable)) return "other";
       shape = "scripts";
-    } else if (count === 0 && !isPlainName(word, powershell)) return "other";
-    if (powershell && /^['"]/.test(word) && !passesWhole(word.slice(1, -1))) return "other";
-    if (!powershell && !BASH_FIXED_WORD.test(word)) shape = "scripts";
+    } else if (count === 0 && !isPlainName(word)) return "other";
+    if (!BASH_FIXED_WORD.test(word)) shape = "scripts";
     count++;
   }
   return shape;
 }
 
 /** 文の頭に書いてよいコマンドの名前か */
-function isPlainName(word: string, powershell: boolean): boolean {
+function isPlainName(word: string): boolean {
   if (!/^[\w./-]+$/.test(word)) return false;
   const file = word.slice(word.lastIndexOf("/") + 1).toLowerCase();
-  const name = file.replace(/\.(?:exe|cmd|bat)$/, "");
-  if (NOT_PLAIN.has(name)) return false;
-  return (
-    !powershell || POWERSHELL_PLAIN.test(name) || Object.hasOwn(COMMANDS, name) || name === "find"
-  );
+  return !NOT_PLAIN.has(file.replace(/\.(?:exe|cmd|bat)$/, ""));
 }
 
 /** コマンドのオプション。文字の並びは 1 文字のオプション */
@@ -415,10 +389,6 @@ export function textArguments(
         k >= from && FIND_NAMES.test(arg) && k + 1 < args.length ? [k + 1] : [],
       ),
     );
-  }
-  if (name === "select-string" || name === "sls") {
-    const at = args.findIndex((arg) => /^-pattern$/i.test(arg));
-    return at === -1 ? NOTHING : new Set([at + 1]);
   }
   let spec = Object.hasOwn(COMMANDS, name) ? COMMANDS[name] : undefined;
   let skipped = 0;

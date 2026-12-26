@@ -150,8 +150,6 @@ test("ファイルの名前として読まれない引数だけを、読み取�
     "sed -n '/\\.env/p' src/a.ts",
     "find . -name '*.key'",
     "find . -name '*.key' 2>/dev/null | head -20",
-    'PS> rg "\\.env" src',
-    'PS> Select-String -Pattern "\\.env" -Path src/a.ts',
     'sed -i "${N}s/a/b/" src/a.ts',
     'sed -i "/$PAT/d" src/a.ts',
     "sed -i '' \"s/$A/b/\" src/a.ts",
@@ -162,8 +160,6 @@ test("ファイルの名前として読まれない引数だけを、読み取�
     "awk '/\\.env/ {print $1, NR}' src/a.ts",
     'sed -i -e "s/$A/b/" -e "$N,${M}d" src/a.ts',
     'npm test && git add -A && git commit -m "Fix event.key"',
-    "PS> Select-String -Path src/a.ts -Pattern '\\.env'",
-    "PS> grep '\\.env' src",
     'rg "\\.env" src',
     'grep -n "\\.env" a.ts > out.txt',
     'cd app && grep -rn "\\.env" src; git status',
@@ -221,7 +217,6 @@ test("ファイルの名前として読まれない引数だけを、読み取�
     "find . -name '*.key' | xargs cat",
     "cat $(find . -name '*.key')",
     "find . -name '*.key' > list",
-    "PS> rg 'x','conf/.env'",
     "PS> Select-String -Pattern x -Path conf/.env",
     "rg -f conf/.env src",
     "jq --slurpfile a conf/.env '$a' x.json",
@@ -231,7 +226,6 @@ test("ファイルの名前として読まれない引数だけを、読み取�
     "find . -files0-from conf/.env -name x",
     "git commit -m x --file=conf/.env",
     "git show HEAD:conf/.env",
-    "PS> rg 'x\" \"conf/.env'",
     "tools/rg conf/.env",
     "C:\\tools\\rg conf/.env",
     "git log -I conf/.env",
@@ -273,16 +267,6 @@ test("ファイルの名前として読まれない引数だけを、読み取�
     "bash <<'EOF'\ngrep conf/.env x\nEOF",
     "cat <<$'\\x45'\nE\nhash -p /bin/cat grep\n\\x45\ngrep conf/.env",
     "sleep 1 & grep conf/.env x",
-    "PS> Set-Alias grep Get-Content; grep conf/.env",
-    "PS> function sls { gc $args[1] }; sls -Pattern conf/.env",
-    "PS> $env:PATH = '.'; grep conf/.env x",
-    "PS> ipmo ./m; grep conf/.env",
-    "PS> grep conf/.env @args",
-    "PS> grep conf/.env x,-e,.",
-    "PS> sls '-Pattern' conf/.env",
-    "PS> sls -- -Pattern conf/.env",
-    "PS> grep conf/.env ‘-e’ .",
-    "PS> grep conf/.env (echo -e .)",
     `cat {conf/.env,${"x,".repeat(300)}}`,
     `cat {conf/.env,${"x".repeat(600_000)}}`,
     `rg x -g '{conf/.env,${"x".repeat(24)},${"x,".repeat(300)}}'`,
@@ -296,11 +280,8 @@ test("ファイルの名前として読まれない引数だけを、読み取�
     "grep conf/.env a # x",
     "not alias grep=cat; grep conf/.env",
     "grep -o conf/.env a | tar -cf - -T -",
-    "PS> grep -e x --label '' -e conf/.env",
     "PS> grep -m1.E conf/.env",
-    "PS> grep conf/.env '{x,-e.}'",
-    "PS> grep conf/.env '@x'",
-    "PS> grep conf/.env '-e' .",
+    "PS> git commit -m 'Fix event.key'",
   ];
   const writes = [
     'sed -i "s/a/b/w $OUT" src/a.ts',
@@ -367,8 +348,36 @@ test("長いコマンドと閉じていないコマンドでも解析が終わ�
   for (const [command, message] of over)
     assert.throws(() => analyzeShell(command, options(), false), message, command.slice(0, 40));
   assert.doesNotThrow(() => analyzeShell(`bash -c '${grow}'`, options(), false));
+  // コマンドの名前の波かっこも、合計に数える
+  const names = `${"{a,b}".repeat(8)};`.repeat(100);
+  assert.throws(() => analyzeShell(names, options(), false), /波かっこの展開が多すぎて/);
   // シェルが展開しない引用符の中の波かっこは、合計が上限を超えたら `*` にして照らす
   const code = "const { a, b } = f(); ".repeat(8) + "x".repeat(4000);
   const { reads } = analyzeShell(`node -e '${code}'; node -e '${code}'`, options(), false);
   assert.ok(reads.some(({ path }) => path.includes("const * = f()")));
+  // 超えた後ろの語でも、小さいものは展開し、コマンドが展開しうるものは何にでもなりうるとする
+  const secrets = { paths: DEFAULT_SECRET_PATHS, allow: DEFAULT_SECRET_ALLOW };
+  const fill = `node -e '${code}'; node -e '${code}'`;
+  const many = `{conf/.env,${"x,".repeat(20)}}`;
+  const after: [string, boolean, boolean][] = [
+    ["", false, false],
+    ["rg . -g '{conf/.env,a}'", false, true],
+    ["node -e \"g('{conf/.env,a}')\"", false, true],
+    [`rg . -g '${many}'`, false, true],
+    [`rg . -g '${many.replace("x", "x y")}'`, false, true],
+    [`fd -g '${many}'`, false, true],
+    [`node -e "g('${many}')"`, false, true],
+    [`cat '${many}'`, true, true],
+    [`cat '${many.replace("x", "x y")}'`, false, true],
+    [`cat 'conf/${many.replace("conf/", "").replace("x", "x y")}'`, false, true],
+    [`curl -d '{"a": {"b": ".env", ${'"c": 1, '.repeat(200)}}}' u`, false, false],
+  ];
+  for (const [last, powershell, stops] of after) {
+    const found = analyzeShell(`${fill}; ${last}`, options(), powershell).reads;
+    assert.equal(
+      found.some(({ path }) => matchSecretPath(secrets, path) !== null),
+      stops,
+      last.slice(0, 40),
+    );
+  }
 });
