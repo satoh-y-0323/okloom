@@ -39,6 +39,7 @@ import {
   quoteArgv,
   registryHosts,
   SANDBOX_CWD_WRITABLE,
+  SANDBOX_LOST,
   SANDBOX_UNKNOWN_FAILURE,
   SANDBOX_UNVERIFIED_LINUX,
   SANDBOX_UNVERIFIED_MACOS,
@@ -569,6 +570,23 @@ test("macOS では、印の違反が届くまで待つ。届かなければ、�
   assert.ok(never.record().unverified.some((text) => text.includes("読めているか")));
 });
 
+test("macOS で印を起こせずに例外になっても、srt を片付け、確かめられなかったことを残す（#461）", async () => {
+  const fake = fakeSrt(() => {});
+  const manager = fake.srt.SandboxManager;
+  const { wrapWithSandbox } = manager;
+  let resets = 0;
+  manager.reset = async () => void resets++;
+  const session = await openFake(fake.srt, "darwin");
+  await session.wrapper("check", dir)?.wrap("check command");
+  manager.wrapWithSandbox = async (...args) => {
+    if (args[4]?.commandText === "okloom-sandbox-mark") throw new Error("起こせない");
+    return wrapWithSandbox(...args);
+  };
+  assert.equal(await session.close(), null);
+  assert.equal(resets, 1);
+  assert.ok(session.record().unverified.some((text) => text.includes("読めているか")));
+});
+
 /** 印のコマンドが本当に動いたときだけ、印の違反を届ける偽の srt */
 function markingSrt(place: string) {
   const fake = fakeSrt(() => {});
@@ -754,6 +772,7 @@ const openWith = (options: {
   readonly mode?: "observe" | "enforce" | "off";
   readonly platform?: NodeJS.Platform;
   readonly deny?: readonly string[];
+  readonly releaseLimitMs?: number;
 }) =>
   openSandbox({
     mode: options.mode ?? "enforce",
@@ -767,6 +786,7 @@ const openWith = (options: {
     loadSrt: options.load ?? (async () => fakeSrt(() => {}).srt),
     srtVersion: () => options.version,
     settleLimitMs: 50,
+    ...(options.releaseLimitMs === undefined ? {} : { releaseLimitMs: options.releaseLimitMs }),
   });
 /** 一部の関数を差し替えた偽の srt */
 const brokenSrt = (over: Record<string, unknown>) => async (): Promise<Srt> =>
@@ -1907,4 +1927,244 @@ test("中で動かすときだけ渡す環境変数：OS が合い、利用者�
     assert.deepEqual(wrapped?.env, env, stage);
   }
   await session.close();
+});
+
+/** 外から進める印 */
+function gate(): { readonly passed: Promise<void>; open(): void } {
+  let open = (): void => {};
+  const passed = new Promise<void>((done) => {
+    open = done;
+  });
+  return { passed, open: () => open() };
+}
+
+/**
+ * 始まりと片付けが重なってはいけない偽の srt。始まりから片付けの終わりまでの間に、もう一度始めるか、始まっていないのに
+ * 包むと例外にする。hold に入れた印で、その処理を途中で止める
+ */
+function lifecycleSrt() {
+  const events: string[] = [];
+  const hold: { initialize?: Promise<void>; probe?: Promise<void>; reset?: Promise<void> } = {};
+  let state: "stopped" | "running" | "busy" = "stopped";
+  const at: Record<string, () => void> = {};
+  /** 名前の処理が始まるのを待つ */
+  const reached = (name: string): Promise<void> =>
+    new Promise((done) => {
+      at[name] = done;
+    });
+  const enter = (name: string): void => {
+    events.push(name);
+    at[name]?.();
+  };
+  const fake = fakeSrt(() => {});
+  const manager = fake.srt.SandboxManager;
+  const { wrapWithSandbox } = manager;
+  Object.assign(manager, {
+    initialize: async () => {
+      assert.equal(state, "stopped", "片付いていない srt を始めた");
+      state = "busy";
+      enter("始める");
+      await hold.initialize;
+      state = "running";
+    },
+    wrapWithSandbox: async (...args: Parameters<typeof wrapWithSandbox>) => {
+      if (args[0] === "true") {
+        enter("確かめる");
+        await hold.probe;
+      }
+      if (state !== "running") throw new Error("srt が動いていない");
+      return wrapWithSandbox(...args);
+    },
+    reset: async () => {
+      state = "busy";
+      enter("片付ける");
+      await hold.reset;
+      events.push("片付いた");
+      state = "stopped";
+    },
+  });
+  const open = (options: { mode?: "observe" | "enforce" | "off"; releaseLimitMs?: number } = {}) =>
+    openWith({ version: SRT_VERSION, load: async () => fake.srt, ...options });
+  return { events, hold, reached, open, manager };
+}
+
+const wraps = async (session: Awaited<ReturnType<typeof openSandbox>>): Promise<void> => {
+  assert.equal(session.status, "active", session.record().reason ?? "");
+  const wrapper = session.wrapper("check", dir);
+  assert.ok(wrapper);
+  (await wrapper.wrap("npm test")).finish();
+};
+
+test("ほかの Issue が開いている途中で片付けても、開いた側は最後まで同じ srt を使う。最後に 1 回だけ片付ける（#461）", async () => {
+  for (const step of ["始める", "確かめる"] as const) {
+    const srt = lifecycleSrt();
+    const gated = gate();
+    if (step === "確かめる") {
+      const first = await srt.open();
+      srt.hold.probe = gated.passed;
+      const reached = srt.reached(step);
+      const opening = srt.open();
+      await reached;
+      // 二重に閉じても、後の利用者の分は減らない
+      await Promise.all([first.close(), first.close()]);
+      gated.open();
+      const second = await opening;
+      await wraps(second);
+      assert.deepEqual(srt.events, ["始める", "確かめる", "確かめる"], step);
+      await second.close();
+    } else {
+      // 始めている間に加わった方が残り、先の方が閉じる
+      srt.hold.initialize = gated.passed;
+      const reached = srt.reached(step);
+      const openings = [srt.open(), srt.open()] as const;
+      await reached;
+      gated.open();
+      const [first, second] = await Promise.all(openings);
+      await first.close();
+      await wraps(second);
+      assert.equal(srt.events.filter((e) => e === "始める").length, 1, step);
+      await second.close();
+    }
+    assert.deepEqual(srt.events.slice(-2), ["片付ける", "片付いた"], step);
+    assert.equal(srt.events.filter((e) => e === "片付ける").length, 1, step);
+  }
+});
+
+test("片付けが終わる前に開いたら、終わりを待ってから始める（#461）", async () => {
+  const srt = lifecycleSrt();
+  const first = await srt.open();
+  const gated = gate();
+  srt.hold.reset = gated.passed;
+  const reached = srt.reached("片付ける");
+  const closing = first.close();
+  await reached;
+  const openings = [srt.open(), srt.open()];
+  // 待たない作りなら、ここまでに始めている
+  for (let i = 0; i < 20; i++) await new Promise((done) => setImmediate(done));
+  assert.deepEqual(srt.events, ["始める", "確かめる", "片付ける"]);
+  gated.open();
+  await closing;
+  const sessions = await Promise.all(openings);
+  assert.deepEqual(srt.events.slice(2, 5), ["片付ける", "片付いた", "始める"]);
+  for (const session of sessions) {
+    await wraps(session);
+    await session.close();
+  }
+});
+
+test("片付けが終わらなければ、待つのをやめて、重ねて始めずに人に回す。後で終われば、また使える（#461）", async () => {
+  const srt = lifecycleSrt();
+  const first = await srt.open({ releaseLimitMs: 20 });
+  const gated = gate();
+  srt.hold.reset = gated.passed;
+  assert.match((await first.close()) ?? "", /片付けが .* 秒を過ぎても終わらない/);
+  // 使えなかった側が閉じた後も、終わっていない片付けを待つ
+  for (let i = 0; i < 2; i++) {
+    const session = await srt.open({ releaseLimitMs: 20 });
+    assert.equal(session.status, "unavailable");
+    assert.match(session.record().reason ?? "", /前の Issue のサンドボックスの片付け/);
+    assert.deepEqual(sandboxUnverifiedItems(session.record()), [SANDBOX_LOST]);
+    assert.equal(await session.close(), null);
+  }
+  assert.deepEqual(srt.events, ["始める", "確かめる", "片付ける"]);
+  gated.open();
+  const again = await srt.open();
+  await wraps(again);
+  assert.equal(await again.close(), null);
+});
+
+test("一度も包めていない srt なら、片付けが終わらなくても、モードが違っても、初めから使えない機械と同じに扱う（#461）", async () => {
+  const srt = lifecycleSrt();
+  srt.manager.wrapWithSandbox = async () => {
+    srt.events.push("確かめる");
+    await srt.hold.probe;
+    throw new Error("動かない");
+  };
+  const probing = gate();
+  srt.hold.probe = probing.passed;
+  const opening = srt.open({ releaseLimitMs: 20 });
+  const other = await srt.open({ mode: "observe" });
+  assert.match(other.record().reason ?? "", /ほかの Issue がサンドボックスを enforce で/);
+  const resetting = gate();
+  srt.hold.reset = resetting.passed;
+  probing.open();
+  const first = await opening;
+  const stuck = await srt.open({ releaseLimitMs: 20 });
+  assert.match(stuck.record().reason ?? "", /前の Issue のサンドボックスの片付け/);
+  for (const session of [other, first, stuck]) {
+    assert.equal(session.status, "unavailable");
+    assert.equal("lost" in session.record(), false, session.record().reason ?? "");
+  }
+  resetting.open();
+});
+
+test("片付けが例外で終わっても、閉じる側は理由を返し、次に開く側は始め直す（#461）", async () => {
+  const srt = lifecycleSrt();
+  const { reset } = srt.manager;
+  srt.manager.reset = async () => {
+    await reset();
+    throw new Error("片付けられない");
+  };
+  const first = await srt.open();
+  const reached = srt.reached("片付ける");
+  const closing = first.close();
+  await reached;
+  const [problem, second] = await Promise.all([closing, srt.open()]);
+  assert.match(problem ?? "", /片付けに失敗しました: 片付けられない/);
+  await wraps(second);
+  srt.manager.reset = reset;
+  assert.equal(await second.close(), null);
+});
+
+test("使えていた srt を使えなかったかは、承認判定の前に決めた値のまま変わらない。設定で off にした Issue は数えない（#461）", async () => {
+  const srt = lifecycleSrt();
+  const { wrapWithSandbox } = srt.manager;
+  srt.manager.wrapWithSandbox = async () => {
+    throw new Error("動かない");
+  };
+  const [decided, undecided] = [await srt.open(), await srt.open()];
+  srt.manager.wrapWithSandbox = wrapWithSandbox;
+  decided.decideLost();
+  const worked = await srt.open();
+  const off = await srt.open({ mode: "off" });
+  for (const session of [decided, off]) {
+    assert.equal("lost" in session.record(), false);
+    assert.deepEqual(sandboxUnverifiedItems(session.record()), []);
+  }
+  assert.equal(undecided.record().lost, true);
+  await worked.close();
+});
+
+test("同じ実行の中で使えていた srt を使えなければ、enforce では人に回す。後から使えたときと、モードが違うときも同じ（#461）", async () => {
+  const broken = async (srt: ReturnType<typeof lifecycleSrt>, mode?: "observe") => {
+    const { wrapWithSandbox } = srt.manager;
+    srt.manager.wrapWithSandbox = async () => {
+      throw new Error("動かない");
+    };
+    const session = await srt.open(mode === undefined ? {} : { mode });
+    srt.manager.wrapWithSandbox = wrapWithSandbox;
+    assert.equal(session.status, "unavailable");
+    return session;
+  };
+  const srt = lifecycleSrt();
+  const before = await broken(srt);
+  // 初めから使えないだけなら、いままでどおり
+  assert.deepEqual(sandboxUnverifiedItems(before.record()), []);
+  assert.equal("lost" in before.record(), false);
+  const worked = await srt.open();
+  assert.deepEqual(sandboxUnverifiedItems(worked.record()), []);
+  const other = await srt.open({ mode: "observe" });
+  assert.equal(other.record().lost, true);
+  await worked.close();
+  const after = await broken(srt);
+  for (const session of [before, after]) {
+    assert.deepEqual(sandboxUnverifiedItems(session.record()), [SANDBOX_LOST]);
+    assert.ok(session.record().unverified.includes(SANDBOX_LOST));
+  }
+  const observed = await broken(srt, "observe");
+  assert.equal(observed.record().lost, true);
+  assert.deepEqual(sandboxUnverifiedItems(observed.record()), []);
+  // 道具が見つからなくなったとき
+  srt.manager.checkDependencies = () => ({ warnings: [], errors: ["socat"] });
+  assert.deepEqual(sandboxUnverifiedItems((await srt.open()).record()), [SANDBOX_LOST]);
 });

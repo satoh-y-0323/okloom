@@ -18,8 +18,16 @@ import {
   waitForExit,
 } from "./leftover-processes.ts";
 import { runQualityTool } from "./quality-tool-run.ts";
-import { leftMarker, leftProcessCode } from "./testing/left-process.ts";
-import { killForTest, processLog, readPidFile } from "./testing/process-log.ts";
+import { LogWriteError } from "./safe-write.ts";
+import { failLogWrites } from "./testing/fail-log-writes.ts";
+import { leftMarker, leftProcessCode, processInfo } from "./testing/left-process.ts";
+import {
+  killForTest,
+  processLog,
+  readPidFile,
+  type StopTarget,
+  waitStopped,
+} from "./testing/process-log.ts";
 import { guardWorktree } from "./worktree-guard.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-bounded-")));
@@ -102,6 +110,18 @@ const pidOf = (file: string): number => {
   return pid;
 };
 
+/** 残したプロセスが止まったこと */
+const leftStopped = (file: string): Promise<void> =>
+  waitStopped("残したプロセス", [{ pid: pidOf(file), expected: { marker: leftMarker(file) } }]);
+
+/** 動いている見張りを止め、終わるまで待つ */
+async function killKeeper(pid: number): Promise<void> {
+  const info = processInfo(pid);
+  assert.ok(info !== null, "見張りが動いていません");
+  process.kill(pid);
+  await waitStopped("見張り", [{ pid, expected: { started: info.started } }]);
+}
+
 for (const { newSession, exitCode } of [
   { newSession: false, exitCode: 0 },
   { newSession: true, exitCode: 3 },
@@ -120,7 +140,7 @@ for (const { newSession, exitCode } of [
     assert.equal(exit.timedOut, false);
     assert.match(exit.outputTail, /done[\s\S]*出力の口を持ったままのプロセス/);
     assert.match(readFileSync(logPath, "utf8"), /出力の口を持ったままのプロセス/);
-    assert.deepEqual(await waitForExit([pidOf(pidFile)], 10_000), []);
+    await leftStopped(pidFile);
   });
 }
 
@@ -274,26 +294,28 @@ console.log(await answer.text());
   }
 });
 
-/** 自分が起動したシェルと、その中のシェルの PID（Windows） */
-function shellsUnder(parent: number): number[] {
+/** 自分が起動したシェルと、その中のシェル（Windows） */
+function shellsFrom(root: number): StopTarget[] {
   const text = execFileSync(
     "powershell.exe",
     [
       "-NoProfile",
       "-NonInteractive",
       "-Command",
-      'Get-CimInstance Win32_Process -Filter "Name=\'cmd.exe\'" | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }',
+      "Get-CimInstance Win32_Process -Filter \"Name='cmd.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate.ToString('o'))\" }",
     ],
     { encoding: "utf8", windowsHide: true },
   );
-  const rows = [...text.matchAll(/^(\d+) (\d+)\s*$/gm)].map((m) => [Number(m[1]), Number(m[2])]);
-  const found: number[] = [];
-  for (let queue = [parent]; queue.length > 0; ) {
-    const next = rows
-      .filter(([, ppid]) => queue.includes(ppid as number))
-      .map(([pid]) => pid as number);
+  const rows = [...text.matchAll(/^(\d+) (\d+) (\S+)\s*$/gm)].map((m) => ({
+    pid: Number(m[1]),
+    ppid: Number(m[2]),
+    expected: { started: String(m[3]) },
+  }));
+  const found: typeof rows = [];
+  for (let next = rows.filter((row) => row.pid === root); next.length > 0; ) {
     found.push(...next);
-    queue = next;
+    const parents = next.map((row) => row.pid);
+    next = rows.filter((row) => parents.includes(row.ppid));
   }
   return found;
 }
@@ -330,7 +352,7 @@ setInterval(() => { if (existsSync(${JSON.stringify(release)})) process.stdout.w
       onStdout: () => up(),
     });
     await returns(ready);
-    const shells = [child.pid, ...shellsUnder(child.pid)];
+    const shells = shellsFrom(child.pid);
     assert.equal(shells.length, kind === "long" ? 1 : 3, kind);
     if (kind === "overflow") writeFileSync(release, "");
     if (kind === "abort" || kind === "long") stopper.abort();
@@ -343,7 +365,7 @@ setInterval(() => { if (existsSync(${JSON.stringify(release)})) process.stdout.w
       kind,
     );
     assert.equal(end.unstopped, false, kind);
-    assert.deepEqual(await waitForExit(shells, 10_000), [], kind);
+    await waitStopped(`シェル（${kind}）`, shells);
   }
 });
 
@@ -367,7 +389,7 @@ test("時間の上限では、親が先に終わって口を持つものだけ�
   );
   assert.equal(exit.timedOut, true);
   assert.notEqual(exit.exitCode, 0);
-  assert.deepEqual(await waitForExit([pidOf(pidFile)], 10_000), []);
+  await leftStopped(pidFile);
 });
 
 test("出力が量の上限を超えたら、止めて失敗にする。ログは上限までで、理由を書く", async () => {
@@ -530,8 +552,7 @@ test("Windows：見張りのジョブに入れられなかったコマンドは�
   const cwd = worktree("unassigned");
   const guard = await guardCommand(cwd);
   assert.ok(guard.keeperPid !== undefined);
-  process.kill(guard.keeperPid);
-  assert.deepEqual(await waitForExit([guard.keeperPid], 60_000), []);
+  await killKeeper(guard.keeperPid);
   const child = guard.spawnShell("exit 0", { cwd, env: process.env });
   const end = await returns(boundChild(child, { timeoutMs: 80_000, ...guard.bounds }));
   guard.release();
@@ -664,8 +685,7 @@ setInterval(() => { if (existsSync(${JSON.stringify(lost)})) process.exit(0); },
   await returns(ready);
   // ジョブに入れ終わってから落とす（見張りは頼んだ順に答える）
   assert.equal(await guard.bounds.confirmEnd?.(), true);
-  process.kill(keeperPid);
-  assert.deepEqual(await waitForExit([keeperPid], 60_000), []);
+  await killKeeper(keeperPid);
   writeFileSync(lost, "");
   const end = await returns(ending);
   guard.release();
@@ -734,7 +754,7 @@ test("プロセスの一覧を読めなくても、グループに残ったも�
   } finally {
     process.env.PATH = path;
   }
-  assert.deepEqual(await waitForExit([pidOf(pidFile)], 10_000), []);
+  await leftStopped(pidFile);
 });
 
 test("etime の読み取り", () => {
@@ -742,4 +762,83 @@ test("etime の読み取り", () => {
   assert.equal(etimeSeconds("  01:02:03"), 3723);
   assert.equal(etimeSeconds("2-00:00:01"), 172_801);
   assert.equal(etimeSeconds("?"), null);
+});
+
+test("ログに書けなくなったら、読むのを待ち続けずに、子孫ごと止めて返す（#461）", async () => {
+  for (const kind of ["待っている間", "終わらないコマンド", "始める前"] as const) {
+    let fail: () => void = () => {};
+    const log = new Writable({
+      // 小さくして、最初の出力で drain 待ちにする
+      highWaterMark: kind === "待っている間" ? 1 : 1024 * 1024,
+      write(_chunk, _encoding, done) {
+        fail = () => done(new Error("ENOSPC"));
+        if (kind === "終わらないコマンド") fail();
+      },
+    });
+    log.on("error", () => {});
+    if (kind === "始める前") {
+      log.destroy(new Error("ENOSPC"));
+    }
+    const child = spawn(
+      process.execPath,
+      ["-e", 'process.stdout.write("x".repeat(4 * 1024 * 1024)); setInterval(() => {}, 1000)'],
+      { detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const exited = new Promise((done) => child.once("exit", done));
+    const end = await returns(
+      boundChild(child, {
+        timeoutMs: null,
+        log,
+        onStdout: (chunk) => {
+          log.write(chunk);
+          // 読むのを止めた後に失敗させる。drain は来ない
+          if (kind === "待っている間") {
+            setImmediate(() => {
+              assert.equal(child.stdout?.isPaused(), true);
+              fail();
+            });
+          }
+        },
+      }),
+    );
+    assert.deepEqual(
+      [end.logFailed, end.exitCode, end.timedOut, end.unstopped],
+      [true, null, false, false],
+      kind,
+    );
+    await returns(exited);
+  }
+});
+
+test("ログに書けなければ、残ったものごと止め、合否を返さずに LogWriteError を投げる。開けないときも同じ（#461）", async () => {
+  const cwd = worktree("log-failed");
+  // 出力の口を持つものを残してすぐ終わる。書けないと分かれば、残ったものを待たずに止める
+  const { command, pidFile } = leavingCommand("log-failed", "inherit", true);
+  const logPath = join(root, "log-failed.log");
+  const run = (path: string, logOptional?: true) =>
+    returns(
+      executeCommand(command, cwd, process.env, 600_000, path, null, {
+        limits: { drainMs: 1_000 },
+        ...(logOptional === undefined ? {} : { logOptional }),
+      }),
+    );
+  const restore = failLogWrites("done");
+  try {
+    await assert.rejects(run(logPath), (error) => {
+      assert.ok(error instanceof LogWriteError);
+      assert.match(error.message, /log-failed\.log.*ENOSPC/);
+      // 公開されることがあるので、手元のパスを書かない
+      assert.ok(!error.message.includes(root));
+      return true;
+    });
+    await leftStopped(pidFile);
+    // 途中で止めないと決めたコマンドは、最後まで動かして終了コードを返す
+    const optional = await run(logPath, true);
+    assert.equal(optional.exitCode, 0);
+    assert.match(optional.outputTail, /done/);
+  } finally {
+    restore();
+  }
+  // 名前が長すぎて開けない
+  await assert.rejects(run(join(root, `${"a".repeat(300)}.log`)), LogWriteError);
 });

@@ -660,7 +660,8 @@ async function probeBase(input: {
     };
   } finally {
     if (sandbox !== null) {
-      await sandbox.close();
+      const problem = await sandbox.close();
+      if (problem !== null) input.say(`okloom: ${problem}\n`);
       if (sandbox.status !== "off") writeJsonInside(input.logDir, "sandbox.json", sandbox.record());
     }
     discardWorktree(input.top, input.dir);

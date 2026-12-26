@@ -18,7 +18,7 @@
  * 人に回すときは、PR に `okloom:needs-review` を付けて理由をコメントする。人に回した PR は人がマージする。
  */
 import { randomBytes } from "node:crypto";
-import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -87,6 +87,7 @@ import {
   type StageRewrites,
   unexplainedRewrites,
 } from "./rewrites.ts";
+import { createLockFile, logWriteErrorOf } from "./safe-write.ts";
 import { type SandboxSession, sandboxOutsideItems, sandboxUnverifiedItems } from "./sandbox.ts";
 import { CacheUnusableError } from "./sandbox-cache.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
@@ -211,18 +212,16 @@ export async function acquireMergeLock(
       nonce: randomBytes(8).toString("hex"),
     })}\n`;
     try {
-      const fd = openSync(lockPath, "wx");
-      writeSync(fd, content);
-      closeSync(fd);
+      createLockFile(lockPath, content);
       return {
         waitedMs: clock.now() - started,
         release: () => {
           // 自分の印のときだけ消す
-          if (readLock(lockPath) !== content) return;
           try {
+            if (readLock(lockPath) !== content) return;
             unlinkSync(lockPath);
           } catch {
-            // 消えていても困らない
+            // 消えていても困らない。決まった結末も変えない
           }
         },
       };
@@ -581,7 +580,20 @@ function sandboxSettingsChanged(options: AutoMergeOptions, base: string): boolea
 const isLockFailure = (error: unknown): error is Error =>
   error instanceof LockError ||
   error instanceof WorktreeChangedError ||
-  error instanceof GitObjectError;
+  error instanceof GitObjectError ||
+  logWriteErrorOf(error) !== null;
+
+/** PR や Issue に書けなかったときの文。置き場所かディスクの側の理由でなければ、そのまま投げる */
+function unwrittenReason(error: unknown): string {
+  const unwritable = logWriteErrorOf(error);
+  if (unwritable !== null) return unwritable.message;
+  if (!(error instanceof ForgeError)) throw error;
+  return error.message;
+}
+
+/** マージした後に起きた例外の文。マージは済んでいるので、どの例外でも投げずに、確かめられなかったことにする */
+const afterMergeProblem = (error: unknown): string =>
+  (logWriteErrorOf(error) ?? (error instanceof Error ? error : new Error(String(error)))).message;
 
 /** 持ち主の表示。読めなければ、読めないことを示す */
 function shownHolder(locks: LockStore): string {
@@ -622,18 +634,29 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
         formatMergeHandOffComment({ runId: options.runId, reason, details, rounds }),
       );
     } catch (error) {
-      if (!(error instanceof ForgeError)) throw error;
-      output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${error.message}\n`);
+      output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${unwrittenReason(error)}\n`);
     }
     return done("needs_review", reason, { lockWaitMs });
   };
 
   const lockPath = join(dirname(options.runDir), "..", MERGE_LOCK_FILE);
-  const lock = await acquireMergeLock(lockPath, options.runId, timing, (holder) =>
-    output.stdout(
-      `ほかの実行（${holder || "不明"}）のマージが終わるのを待っています（${lockPath}）\n`,
-    ),
-  );
+  let lock: MergeLock | null;
+  try {
+    lock = await acquireMergeLock(lockPath, options.runId, timing, (holder) =>
+      output.stdout(
+        `ほかの実行（${holder || "不明"}）のマージが終わるのを待っています（${lockPath}）\n`,
+      ),
+    );
+  } catch (error) {
+    const unwritable = logWriteErrorOf(error);
+    if (unwritable === null) throw error;
+    output.stderr(`okloom: ${unwritable.message}\n`);
+    return handOff(
+      "自動マージの順番の印を取れませんでした",
+      unwritable.message,
+      Date.now() - startedAt.getTime(),
+    );
+  }
   if (lock === null) {
     return handOff(
       "ほかの実行のマージが時間の上限までに終わりませんでした",
@@ -661,7 +684,7 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
         if (!isLockFailure(error)) throw error;
         return handOff(
           "自動マージの順番の印を取れませんでした",
-          clipError(error.message),
+          clipError((logWriteErrorOf(error) ?? error).message),
           Date.now() - startedAt.getTime(),
         );
       }
@@ -679,7 +702,14 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
     try {
       return await mergeRounds(options, rounds, lockWaitMs, done, handOff);
     } finally {
-      await shared?.release();
+      try {
+        await shared?.release();
+      } catch (error) {
+        // 決まった結末は変えない
+        output.stderr(
+          `okloom: 自動マージの順番の印を消せませんでした。残っていれば okloom clean --merge-lock で消してください: ${clipError((logWriteErrorOf(error) ?? (error instanceof Error ? error : new Error(String(error)))).message)}\n`,
+        );
+      }
     }
   } finally {
     lock.release();
@@ -734,8 +764,7 @@ async function mergeRounds(
         ].join("\n"),
       );
     } catch (error) {
-      if (!(error instanceof ForgeError)) throw error;
-      output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${error.message}\n`);
+      output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${unwrittenReason(error)}\n`);
     }
     return done("stopped", reason, { lockWaitMs });
   };
@@ -745,6 +774,7 @@ async function mergeRounds(
     let commit: string | null = null;
     let gateSummary: GateSummary | null = null;
     let approval: ApprovalDecision | null = null;
+    let mergeCommit: string | null = null;
     ci = null;
     const beforeRound = stopIfSignaled("", null, null, null);
     if (beforeRound !== null) return beforeRound;
@@ -990,11 +1020,12 @@ async function mergeRounds(
             body: `Okloom が自動マージしました（Issue #${options.issueNumber}）。\n\n${options.trailers}\n`,
           });
           record({ base, commit, gate: gateSummary, approval, outcome: "merged" });
-          let mergeCommit: string | null = null;
           try {
             mergeCommit = forge.viewPullRequest(pullRequest).mergeCommit;
           } catch (error) {
-            if (!(error instanceof ForgeError)) throw error;
+            output.stderr(
+              `okloom: マージでできたコミットを読めませんでした: ${afterMergeProblem(error)}\n`,
+            );
           }
           output.stdout(`PR をマージしました（${mergeCommit?.slice(0, 7) ?? "コミットは不明"}）\n`);
           return await checkAfterMerge(options, mergeCommit, lockWaitMs, done);
@@ -1005,6 +1036,15 @@ async function mergeRounds(
         break;
       }
     } catch (error) {
+      // マージした後の失敗は、マージしなかったことにしない（checkAfterMerge が受けられなかったもの）
+      if (rounds.at(-1)?.outcome === "merged") {
+        const reason = `マージ後のベースブランチを確かめられませんでした: ${afterMergeProblem(error)}`;
+        return done("base_failed", reason, {
+          lockWaitMs,
+          mergeCommit: mergeCommit ?? "",
+          afterMerge: { commit: mergeCommit ?? "", gate: null, issue: null },
+        });
+      }
       if (
         !(
           error instanceof MergeError ||
@@ -1013,15 +1053,14 @@ async function mergeRounds(
           error instanceof GitObjectError ||
           error instanceof ForgeError ||
           error instanceof ConfigError ||
-          error instanceof CacheUnusableError
+          error instanceof CacheUnusableError ||
+          logWriteErrorOf(error) !== null
         )
       ) {
         throw error;
       }
-      // マージした後の失敗は、マージしなかったことにしない（checkAfterMerge は自分で扱う）
-      if (rounds.at(-1)?.outcome === "merged") throw error;
       // 失敗した操作と元のエラーの文を、PR のコメントだけでなく実行記録と標準エラーにも残す（M7 #286）
-      const detail = clipError(error.message);
+      const detail = clipError((logWriteErrorOf(error) ?? (error as Error)).message);
       record({ base, commit, gate: gateSummary, approval, outcome: "error", error: detail });
       output.stderr(`okloom: 自動マージの途中で失敗しました: ${detail}\n`);
       return handOff("自動マージの途中で失敗しました", detail, lockWaitMs);
@@ -1035,7 +1074,7 @@ async function mergeRounds(
 }
 
 /** 6. マージの後、ベースブランチの先端でもう一度 ①② を回す。落ちたか、確かめられなければ Issue を作る */
-async function checkAfterMerge(
+export async function checkAfterMerge(
   options: AutoMergeOptions,
   mergedAs: string | null,
   lockWaitMs: number,
@@ -1081,18 +1120,7 @@ async function checkAfterMerge(
     judged = isJudged(gate.failure);
     failure = formatGateFeedback(gate);
   } catch (error) {
-    if (
-      !(
-        error instanceof MergeError ||
-        error instanceof WorktreeLinksError ||
-        error instanceof WorktreeChangedError ||
-        error instanceof GitObjectError ||
-        error instanceof CacheUnusableError
-      )
-    ) {
-      throw error;
-    }
-    failure = `検証ゲートを動かせませんでした: ${error.message}`;
+    failure = `検証ゲートを動かせませんでした: ${afterMergeProblem(error)}`;
   }
   const place = `マージ後のベースブランチ（${options.baseBranch}、${commit.slice(0, 7)}）`;
   const reason = judged
@@ -1115,8 +1143,7 @@ async function checkAfterMerge(
     });
     output.stderr(`${reason}。Issue を作りました: ${issue}\n`);
   } catch (error) {
-    if (!(error instanceof ForgeError)) throw error;
-    output.stderr(`${reason}。Issue を作れませんでした: ${error.message}\n`);
+    output.stderr(`${reason}。Issue を作れませんでした: ${afterMergeProblem(error)}\n`);
   }
   return done("base_failed", reason, {
     lockWaitMs,

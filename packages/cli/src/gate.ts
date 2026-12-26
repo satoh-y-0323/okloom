@@ -113,7 +113,15 @@ import {
   stageRewrites,
   unexplainedRewrites,
 } from "./rewrites.ts";
-import { copyInside, makeDirInside, openLog, writeJsonRecord } from "./safe-write.ts";
+import {
+  closeLog,
+  copyInside,
+  LogWriteError,
+  makeDirInside,
+  openLog,
+  UnsafePathError,
+  writeJsonRecord,
+} from "./safe-write.ts";
 import type { CommandWrapper, SandboxFailureNote, SandboxSession } from "./sandbox.ts";
 import { type SandboxClue, sharedClues } from "./sandbox-signs.ts";
 import { insideSubmodules } from "./submodules.ts";
@@ -654,6 +662,8 @@ export type CommandExit = {
   readonly overflowed?: boolean;
   /** 見張りが途中で終わり、最後まで動いたか分からない */
   readonly lost?: boolean;
+  /** ログを書けず、途中までか、まったく残っていない（ExecuteOptions の logOptional のときだけ） */
+  readonly logIncomplete?: true;
   /** コマンドが動き始めてから終わるまでの時間（ミリ秒）。見張りの用意と後始末を除くため、Windows でだけ入れる */
   readonly elapsedMs?: number;
   readonly spawnError: string | null;
@@ -681,6 +691,10 @@ export type ExecuteOptions = {
    * 見つけて止める（decisions.md「#432」）。コマンドが終わった後に出力の口を持って残ったものも、ここでは止めない
    */
   readonly onSpawn?: (pid: number) => void;
+  /**
+   * ログを書けなくなっても、コマンドを止めずに最後まで動かす。途中で止めると外に資源が残るもの（ステージングの片付け）だけ
+   */
+  readonly logOptional?: true;
   /** 上限の値の差し替え（テスト用。bounded-child.ts） */
   readonly limits?: Pick<Bounds, "maxOutputBytes" | "drainMs" | "graceMs" | "confirmEnd">;
 };
@@ -688,7 +702,8 @@ export type ExecuteOptions = {
 /**
  * コマンドを shell を通して 1 つ動かし、出力をログに書く。時間か出力の量の上限を超えたら子孫ごと止め、別のプロセス
  * グループに移った子孫も終わるのを待ってから返す（同じコマンドを続けて動かしてもポートなどがぶつからないように）。
- * コマンドが終わった後に出力の口を持ったプロセスが残っていても、必ず返す（bounded-child.ts。decisions.md「#441」）
+ * コマンドが終わった後に出力の口を持ったプロセスが残っていても、必ず返す（bounded-child.ts。decisions.md「#441」）。
+ * ログを書けなければ、コマンドの合否を返さずに、子孫ごと止めて LogWriteError を投げる（decisions.md「#461」）
  */
 export async function executeCommand(
   command: string,
@@ -719,6 +734,17 @@ export async function executeCommand(
   }
 }
 
+/** 開けなければ null */
+function tryOpenLog(path: string): ReturnType<typeof openLog> | null {
+  try {
+    return openLog(path);
+  } catch (error) {
+    // 置き場所がリンクなどに替わっていれば、その先には書かない
+    if (!(error instanceof LogWriteError || error instanceof UnsafePathError)) throw error;
+    return null;
+  }
+}
+
 /** executeCommand の本体。launched はシェルで起動する 1 行（包んだもの）、command は利用者のコマンド（環境の判定に使う） */
 async function spawnCommand(
   launched: string,
@@ -735,12 +761,13 @@ async function spawnCommand(
   const sealed = options.sealedEnv === true ? env : withoutCloudCredentials(env);
   // 秘密をログと出力の末尾から伏せる（#418・#440）。末尾を切り出すのは、伏せた後
   const redact = options.redact ?? createOutputRedactor(env, sealed);
-  const log = openLog(logPath);
+  const optional = options.logOptional === true;
+  const log = optional ? tryOpenLog(logPath) : openLog(logPath);
   const guard = options.onSpawn === undefined ? await guardCommand(cwd) : null;
   let output = "";
   const append = (text: string): void => {
     if (text === "") return;
-    log.write(text);
+    log?.write(text);
     output = tail(output + text);
   };
   // 標準出力と標準エラーは、それぞれ別に文字列にする（文字の途中で混ざらないように）
@@ -765,7 +792,7 @@ async function spawnCommand(
     ...guard?.bounds,
     ...options.limits,
     leaveHolders: guard === null,
-    log,
+    ...(optional || log === null ? {} : { log }),
     onStdout: stdout.push,
     onStderr: stderr.push,
   });
@@ -774,13 +801,20 @@ async function spawnCommand(
   stderr.end();
   const note = boundNote(end, options.limits);
   if (note !== null) append(`${output === "" || output.endsWith("\n") ? "" : "\n"}(${note})\n`);
-  await new Promise<void>((done) => log.end(() => done()));
+  let logIncomplete = log === null;
+  try {
+    if (log !== null) await closeLog(log, logPath, note);
+  } catch (error) {
+    if (!optional) throw error;
+    logIncomplete = true;
+  }
   return {
     exitCode: end.exitCode,
     signal: end.signal,
     timedOut: end.timedOut,
     overflowed: end.overflowed,
     lost: end.lost,
+    ...(logIncomplete ? { logIncomplete } : {}),
     ...(process.platform === "win32" ? { elapsedMs: end.elapsedMs } : {}),
     spawnError: end.spawnError,
     outputTail: output,

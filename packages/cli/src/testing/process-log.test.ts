@@ -4,13 +4,15 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { processInfo } from "./left-process.ts";
+import { type ProcessInfo, parsePsRow, processInfo } from "./left-process.ts";
 import {
   killForTest,
   PROCESS_LOG_ENV,
   processLog,
   readPidFile,
+  remaining,
   unsafePidReason,
+  waitStopped,
 } from "./process-log.ts";
 import { waitUntil } from "./wait.ts";
 
@@ -157,4 +159,76 @@ test("killForTest：控えた開始時刻か印が合わないプロセス（PID
   );
   assert.match(String(written[0]?.process), /okloom-kill-other/);
   assert.deepEqual(written[1]?.expected, { started: "1970-01-01T00:00:00" });
+});
+
+test("waitStopped：PID が別のプロセスに使われていれば通り、本人が残っていれば説明を付けて落ちる。本人か確かめられなければ残っていると数える（Issue #459）", async () => {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000) // okloom-stop-test"], {
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  const exited = new Promise((resolveExit) => child.once("exit", resolveExit));
+  try {
+    await new Promise((resolveSpawn) => child.once("spawn", resolveSpawn));
+    const pid = child.pid as number;
+    const own = { pid, label: "孫", expected: { marker: "okloom-stop-test" } };
+    const info = processInfo(pid);
+    assert.ok(info !== null);
+
+    // 使い回しを模す：控えた PID を、印や開始時刻の合わない別のプロセスが使っている
+    await waitStopped("別のプロセス", [
+      { pid, expected: { marker: "okloom-stop-other" } },
+      { pid, expected: { started: "1970-01-01T00:00:00" } },
+    ]);
+
+    // 本人が残っている
+    await assert.rejects(waitStopped("残った孫", [own], 0), (error: Error) => {
+      assert.match(error.message, /残った孫が止まるのを待ちきれませんでした/);
+      assert.match(
+        error.message,
+        new RegExp(`孫 PID ${pid}: 親 ${process.pid}、開始 .+、コマンドライン .*okloom-stop-test`),
+      );
+      return true;
+    });
+    const byStart = { pid, expected: { started: info.started } };
+    assert.match(String(remaining(byStart, () => info)), /okloom-stop-test/);
+
+    // 本人か確かめられない：一覧を読めない・コマンドラインが空
+    const unreadable = (): ProcessInfo => {
+      throw new Error("権限がない");
+    };
+    assert.match(String(remaining(own, unreadable)), /本人か確かめられない（権限がない）/);
+    assert.match(
+      String(remaining(own, () => ({ ...info, command: "" }))),
+      /（読めない）（本人か確かめられない）/,
+    );
+
+    // コマンドラインを取れないとき、ps は空ではなくこの形を書く
+    for (const shown of ["-", "[node]", "(node)", ""]) {
+      const row = parsePsRow(`${pid} ${process.ppid} S Sat Dec 26 10:00:00 2026 ${shown}`.trim());
+      assert.match(String(remaining(own, () => row ?? null)), /本人か確かめられない/, shown);
+    }
+
+    // 上限を過ぎた後は、1 件だけを読む
+    let reads = 0;
+    const counted = (): ProcessInfo => {
+      reads += 1;
+      return info;
+    };
+    await assert.rejects(
+      waitStopped("孫たち", [own, { ...own, label: "次の孫" }], 0, counted),
+      /孫 PID \d+: 親 [\s\S]*次の孫 PID \d+: PID が残っている（上限を過ぎたので読んでいない）/,
+    );
+    assert.equal(reads, 1);
+
+    child.kill("SIGKILL");
+    await exited;
+    await waitStopped("止まった孫", [own]);
+  } finally {
+    child.kill("SIGKILL");
+  }
+  // 確かめられない PID を「止まった」にしない。2 件目でも、上限を過ぎていても同じ
+  const gone = { pid: Number(child.pid), expected: { marker: "okloom-stop-test" } };
+  const broken = { pid: Number.NaN, label: "次の孫", expected: { marker: "x" } };
+  await assert.rejects(waitStopped("孫", [gone, broken], 0), /次の孫 .*NaN は正の整数/);
+  await assert.rejects(waitStopped("孫", [{ pid: 0, expected: { marker: "x" } }]), /正の整数/);
 });

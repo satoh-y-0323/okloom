@@ -32,7 +32,7 @@ import { guardCommand } from "./leftover-processes.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { deniedCommandsIn } from "./production-commands.ts";
 import { createRedactor } from "./redact.ts";
-import { makeDirInside, writeInside, writeJsonRecord } from "./safe-write.ts";
+import { logWriteErrorOf, makeDirInside, writeInside, writeJsonRecord } from "./safe-write.ts";
 
 /** 段の結末 */
 export const STAGING_OUTCOMES = [
@@ -78,6 +78,8 @@ export type StagingStep = {
   readonly durationMs: number;
   /** 伏せた出力のログ。段の出力先からの相対パス */
   readonly log: string;
+  /** ログを書けず、途中までか、まったく残っていない片付け（全部残っているときは省略。#461） */
+  readonly logIncomplete?: true;
 };
 
 /** 確かめのコマンドが残した証拠のファイル */
@@ -160,6 +162,11 @@ export type StagingResult = {
   readonly record: StagingRecord;
   /** 落ちたコマンドの伏せた出力の末尾（作業役に返す材料）。なければ null */
   readonly failureOutput: string | null;
+  /**
+   * デプロイを始めてから段の記録を書くまでに起きた例外（片付けは動かした）。ログか記録を書けなかったときは LogWriteError。
+   * 投げると片付けの結果が呼ぶ側に伝わらないので、ここで返す。作業役には直せない
+   */
+  readonly error: Error | null;
 };
 
 /** 環境変数の名前を比べる形。Windows の環境変数の名前は大文字小文字を区別しない */
@@ -259,8 +266,15 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
   let identity: StagingIdentityStatus = "not_run";
   let cleanup: StagingRecord["cleanup"] = { status: "not_needed", failedCommands: [] };
   let failureOutput: string | null = null;
+  let problem: Error | null = null;
 
   const finish = (outcome: StagingOutcome, reason: string | null): StagingResult => {
+    let evidence: StagingEvidence[] = [];
+    try {
+      evidence = listEvidence(evidenceDir);
+    } catch (error) {
+      problem ??= problemOf(error);
+    }
     const record: StagingRecord = {
       dir: options.dir,
       name,
@@ -270,12 +284,16 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
       identity,
       steps,
       cleanup,
-      evidence: listEvidence(evidenceDir),
+      evidence,
       startedAt,
       durationMs: Math.max(0, now() - startedAtMs),
     };
-    writeJsonRecord(outDir, STAGING_RESULT_FILE, record);
-    return { record, failureOutput };
+    try {
+      writeJsonRecord(outDir, STAGING_RESULT_FILE, record);
+    } catch (error) {
+      problem ??= problemOf(error);
+    }
+    return { record, failureOutput, error: problem };
   };
 
   // 字句の判定（設定の production.deny だけ）。当たれば何も動かさない
@@ -382,18 +400,19 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
       if (phase === "deploy") deployed = true;
       const log = `${phase}-${index + 1}.log`;
       const begun = now();
-      const exit = await executeCommand(
-        command,
-        workDir,
-        env,
-        limit.ms,
-        join(outDir, log),
-        encoding,
-        {
+      let exit: CommandExit;
+      try {
+        exit = await executeCommand(command, workDir, env, limit.ms, join(outDir, log), encoding, {
           sealedEnv: true,
           redact,
-        },
-      );
+        });
+      } catch (error) {
+        // 投げたままにせず、デプロイしたものを片付ける
+        problem = problemOf(error);
+        outcome = failedOutcome(phase);
+        reason = problem.message;
+        break run;
+      }
       steps.push(stepOf(phase, command, exit, Math.max(0, now() - begun), log));
       if (exit.exitCode === 0 && !exit.timedOut && exit.spawnError === null) continue;
       if (exit.timedOut && limit.byBudget) {
@@ -424,7 +443,11 @@ function failedOutcome(phase: StagingPhase): StagingOutcome {
   return phase === "verify" ? "verify_failed" : "deploy_failed";
 }
 
-/** 片付けのコマンドを、1 つが落ちても残りも順に動かす。上限は Issue の上限の外で数える */
+/** 呼ぶ側に返すエラー。ディスクの側の理由なら LogWriteError */
+const problemOf = (error: unknown): Error =>
+  logWriteErrorOf(error) ?? (error instanceof Error ? error : new Error(String(error)));
+
+/** 片付けのコマンドを、1 つが落ちても（起動や記録の失敗で例外になっても）残りも順に動かす。上限は Issue の上限の外で数える */
 async function runCleanup(
   settings: StagingSettings,
   workDir: string,
@@ -446,10 +469,24 @@ async function runCleanup(
     }
     const log = `cleanup-${index + 1}.log`;
     const begun = now();
-    const exit = await executeCommand(command, workDir, env, left, join(outDir, log), encoding, {
-      sealedEnv: true,
-      redact,
-    });
+    let exit: CommandExit;
+    try {
+      exit = await executeCommand(command, workDir, env, left, join(outDir, log), encoding, {
+        sealedEnv: true,
+        redact,
+        // 途中で止めると、クラウドに資源が残る（decisions.md「#461」）
+        logOptional: true,
+      });
+    } catch (error) {
+      exit = {
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        logIncomplete: true,
+        spawnError: error instanceof Error ? error.message : String(error),
+        outputTail: "",
+      };
+    }
     steps.push(stepOf("cleanup", command, exit, Math.max(0, now() - begun), log));
     if (exit.exitCode !== 0 || exit.timedOut || exit.spawnError !== null)
       failedCommands.push(command);
@@ -472,6 +509,7 @@ function stepOf(
     timedOut: exit.timedOut,
     durationMs,
     log,
+    ...(exit.logIncomplete === true ? { logIncomplete: true } : {}),
   };
 }
 

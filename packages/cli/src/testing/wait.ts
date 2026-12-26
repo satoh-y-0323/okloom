@@ -18,7 +18,8 @@ export async function waitUntil(
 ): Promise<void> {
   const deadline = Date.now() + limitMs;
   while (!cond()) {
-    assert.ok(Date.now() < deadline, `${what}を待ちきれませんでした\n${detail()}`);
+    // 説明は、OS の一覧を読むなど重いことがあるので、落とすときだけ作る
+    if (Date.now() >= deadline) assert.fail(`${what}を待ちきれませんでした\n${detail()}`);
     await sleep(POLL_MS);
   }
 }

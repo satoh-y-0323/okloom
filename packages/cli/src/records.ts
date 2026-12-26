@@ -1311,6 +1311,7 @@ function sandboxOf(value: unknown, path: string): SandboxRecord {
           }),
         }),
     ...(o.lock === undefined ? {} : { lock: lockOf(o.lock, `${path}.lock`) }),
+    ...(o.lost === true ? { lost: true as const } : {}),
     commands: arrayAt(o, "commands", path).map((item, i) => {
       const cp = `${path}.commands[${i}]`;
       const c = objectAt(item, cp);
@@ -1358,6 +1359,9 @@ function stagingOf(value: unknown, path: string): StagingRecord {
         timedOut: booleanAt(st, "timedOut", stp),
         durationMs: numberAt(st, "durationMs", stp),
         log: stringAt(st, "log", stp),
+        ...(st.logIncomplete === undefined || !booleanAt(st, "logIncomplete", stp)
+          ? {}
+          : { logIncomplete: true }),
       };
     }),
     cleanup: {

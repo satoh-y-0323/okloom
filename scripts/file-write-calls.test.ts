@@ -58,13 +58,11 @@ const LISTED: Listed = {
     "採点を始める前に、git の共通ディレクトリの下に取り出し、できあがってから置き換える。作業役はまだ動いていない",
   ],
   "packages/cli/src/investigation.ts": [{ openSync: 1 }, "読むだけの open。何も書かない"],
-  "packages/cli/src/merge.ts": [{ openSync: 1 }, NEW_LOCK],
   "packages/cli/src/mutation.ts": [{ writeFileSync: 1 }, SCRATCH],
-  "packages/cli/src/remote-lock.ts": [{ openSync: 1 }, NEW_LOCK],
   "packages/cli/src/safe-write.ts": [
     {
       createWriteStream: 1,
-      openSync: 2,
+      openSync: 3,
       copyFileSync: 2,
       renameSync: 1,
       symlinkSync: 1,
@@ -108,7 +106,7 @@ const REMOVES: Readonly<Record<string, readonly [count: number, reason: string]>
   "packages/cli/src/merge.ts": [2, NEW_LOCK],
   "packages/cli/src/prune.ts": [1, "自分が作った、名前が乱数の一時的な index"],
   "packages/cli/src/remote-lock.ts": [2, NEW_LOCK],
-  "packages/cli/src/safe-write.ts": [6, "共通の処理そのもの"],
+  "packages/cli/src/safe-write.ts": [7, "共通の処理そのもの"],
   "packages/cli/src/sandbox.ts": [
     1,
     "ランナーが名前を乱数で決めた印。git の共通ディレクトリの下で、サンドボックスの中から書けない",

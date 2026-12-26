@@ -24,9 +24,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { after, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { EvalResult } from "./eval.ts";
 import { EVAL_DIFF_FILE, readEvalResult } from "./eval.ts";
 import { isProcessAlive, PROCESS_FILE } from "./liveness.ts";
@@ -40,6 +40,7 @@ import {
   killForTest,
   processLog,
   readPidFile,
+  waitStopped,
 } from "./testing/process-log.ts";
 import { waitUntil } from "./testing/wait.ts";
 
@@ -757,6 +758,10 @@ test("clean：動いている採点の worktree は残し、途中で止まっ�
       result: "終わりません",
     },
   ]);
+  // ほかの偽の claude と見分けるため、このテストだけの名前のファイルから起動する（コマンドラインの印になる）
+  const marker = `${basename(workDir)}-stopped-claude.mjs`;
+  const markedClaude = join(workDir, marker);
+  writeFileSync(markedClaude, `import ${JSON.stringify(pathToFileURL(fakeClaude).href)};\n`);
   const evalsDir = evalsDirOf(repo);
   const before = new Set(readdirNames(evalsDir));
   const child = spawn(process.execPath, [entry, "eval", "--case", "solve-ok"], {
@@ -767,7 +772,7 @@ test("clean：動いている採点の worktree は残し、途中で止まっ�
       OKLOOM_HOME: home,
       OKLOOM_GH: fakeGh,
       OKLOOM_FAKE_GH_STATE: join(workDir, "clean-stopped", "gh-state.json"),
-      OKLOOM_CLAUDE: fakeClaude,
+      OKLOOM_CLAUDE: markedClaude,
       OKLOOM_FAKE_CLAUDE_SCRIPT: join(workDir, "clean-stopped", "claude-script.json"),
     },
   });
@@ -776,7 +781,7 @@ test("clean：動いている採点の worktree は残し、途中で止まっ�
   log.write("test_start", { test: "clean", evalPid: child.pid });
   const exited = new Promise((resolve) => child.once("exit", resolve));
   let workerPid = 0;
-  // 作業役が動いているうちに控えた開始時刻。PID が使い回された別のプロセスを止めないため（Issue #301）
+  // 動いているうちに印を確かめた作業役。PID が使い回された別のプロセスと見分ける（Issue #301・#459）
   let worker: ExpectedProcess | null = null;
   try {
     // 作られた直後の空のファイルを読むと PID が 0 になり、0 を止めると自分（Windows）か
@@ -785,7 +790,8 @@ test("clean：動いている採点の worktree は残し、途中で止まっ�
     workerPid = readPidFile(pidFile) ?? 0;
     const workerInfo = processInfo(workerPid);
     assert.ok(workerInfo !== null, `作業役（PID ${workerPid}）が止める前に終わっています`);
-    worker = { started: workerInfo.started };
+    assert.ok(workerInfo.command.includes(marker), `印がありません: ${workerInfo.command}`);
+    worker = { marker };
     log.write("worker_pid", { pid: workerPid, started: workerInfo.started });
     const evalId = readdirNames(evalsDir).find((id) => !before.has(id));
     assert.ok(evalId !== undefined, "採点の置き場所ができていません");
@@ -829,7 +835,7 @@ test("clean：動いている採点の worktree は残し、途中で止まっ�
     log.write("kill_child", { pid: child.pid, why: "採点（okloom eval）" });
     child.kill("SIGKILL");
     await exited;
-    await waitUntil("作業役の終わり", () => !isProcessAlive(workerPid));
+    await waitStopped("作業役", [{ pid: workerPid, expected: worker }]);
     assert.ok(existsSync(worktree), "止まった採点が worktree を残していません");
     assert.equal(existsSync(join(evalDir, "result.json")), false);
 

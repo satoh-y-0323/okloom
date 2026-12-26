@@ -7,9 +7,12 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,6 +22,8 @@ import { withoutCloudCredentials } from "./cloud-env.ts";
 import { type StagingSettings, validateConfig } from "./config.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { deniedCommandsIn } from "./production-commands.ts";
+import { isLink } from "./real-path.ts";
+import { UnsafePathError } from "./safe-write.ts";
 import {
   formatStagingFeedback,
   formatStagingSection,
@@ -28,6 +33,7 @@ import {
   stagingName,
   withoutStagingAliases,
 } from "./staging.ts";
+import { failLogWrites, failRecordWrites } from "./testing/fail-log-writes.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-staging-")));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -95,7 +101,10 @@ function setup(extraEnv: Record<string, string> = {}) {
     FAKE_CLOUD_DIR: cloud,
     ...extraEnv,
   };
-  const run = (overrides: Partial<StagingSettings> = {}, remainingMs = 600_000) =>
+  const run = (
+    overrides: Partial<StagingSettings> = {},
+    remainingMs: number | (() => number) = 600_000,
+  ) =>
     runStaging({
       settings: { ...settings, ...overrides },
       deny: ["node danger.mjs"],
@@ -105,7 +114,7 @@ function setup(extraEnv: Record<string, string> = {}) {
       runnerEnv,
       name: "okloom-test-1",
       headCommit: "abc",
-      remainingMs: () => remainingMs,
+      remainingMs: typeof remainingMs === "number" ? () => remainingMs : remainingMs,
     });
   return { dir, work, cloud, out: join(dir, "out"), run };
 }
@@ -459,4 +468,66 @@ test("読み直さない（null）なら、UTF-8 の行はそのまま、読め�
     assert.equal(log.includes("スタック"), false, log);
     assert.equal(log.includes("\uFFFD"), true, log);
   }
+});
+
+test("デプロイのログを書けなければ、段を止めて片付けを動かす。片付けは、ログを書けなくても最後まで動かす（#461）", async () => {
+  const s = setup();
+  writeFileSync(
+    join(s.work, "said-cleanup.mjs"),
+    `console.log("no-space");\n${SCRIPTS["cleanup.mjs"]}`,
+  );
+  writeFileSync(
+    join(s.work, "said-deploy.mjs"),
+    `${SCRIPTS["deploy.mjs"]}\nconsole.log("no-space");\nsetInterval(() => {}, 1000);`,
+  );
+  const restore = failLogWrites("no-space");
+  try {
+    const { record, error } = await s.run({
+      deploy: ["node said-deploy.mjs"],
+      cleanup: ["node said-cleanup.mjs"],
+    });
+    assert.match(error?.message ?? "", /deploy-1\.log.*ENOSPC/);
+    assert.equal(record.outcome, "deploy_failed");
+    assert.equal(record.cleanup.status, "done");
+    assert.deepEqual(
+      record.steps.filter((step) => step.phase === "cleanup").map((step) => step.logIncomplete),
+      [true],
+    );
+    assert.equal(existsSync(join(s.cloud, "okloom-test-1")), false);
+    // 段の記録を書けなくても、片付けの結果を返す
+    const restoreRecords = failRecordWrites(/"identity"/);
+    try {
+      const unsaved = await s.run({});
+      assert.equal(unsaved.record.cleanup.status, "done");
+      assert.match(unsaved.error?.message ?? "", /ENOSPC/);
+    } finally {
+      restoreRecords();
+    }
+  } finally {
+    restore();
+  }
+});
+
+test("ログの置き場所がリンクに替わっていたら、リンクの先に書かずに止め、片付けはログなしで最後まで動かす（#461）", async () => {
+  const s = setup();
+  const outside = join(s.dir, "outside");
+  mkdirSync(outside);
+  /** デプロイの後、起動の確かめの前に替える */
+  const swapped = (): number => {
+    if (existsSync(join(s.cloud, "okloom-test-1")) && !isLink(s.out)) {
+      renameSync(s.out, `${s.out}-moved`);
+      symlinkSync(outside, s.out, "junction");
+    }
+    return 600_000;
+  };
+  const { record, error } = await s.run(
+    { cleanup: ["node missing.mjs", "node cleanup.mjs"] },
+    swapped,
+  );
+  // 投げると、残った資源のことが実行記録に残らず、okloom clean --staging の対象にならない
+  assert.ok(error instanceof UnsafePathError, String(error));
+  assert.equal(record.outcome, "verify_failed");
+  assert.deepEqual(record.cleanup, { status: "failed", failedCommands: ["node missing.mjs"] });
+  assert.equal(existsSync(join(s.cloud, "okloom-test-1")), false);
+  assert.deepEqual(readdirSync(outside), []);
 });

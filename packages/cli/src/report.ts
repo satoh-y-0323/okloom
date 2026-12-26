@@ -352,6 +352,8 @@ export type HandOffInput = {
   readonly headline: string;
   /** ブランチを push したか（PR の作成だけが失敗したとき true） */
   readonly pushed: boolean;
+  /** 作業役のコミットがなく、ブランチも片付けた。残っているとは書かない */
+  readonly noCommits?: boolean;
 };
 
 /** 人に回すときの Issue のコメント。各回の落ちた理由を並べる */
@@ -391,11 +393,15 @@ export function formatHandOffComment(input: HandOffInput): string {
       "",
     );
   }
+  if (input.noCommits !== true) {
+    lines.push(
+      input.pushed
+        ? `作業役のコミットは、ブランチ \`${input.branch}\` に push してあります。`
+        : `作業役のコミットは、手元のブランチ \`${input.branch}\` に残っています（push していません）。`,
+      "",
+    );
+  }
   lines.push(
-    input.pushed
-      ? `作業役のコミットは、ブランチ \`${input.branch}\` に push してあります。`
-      : `作業役のコミットは、手元のブランチ \`${input.branch}\` に残っています（push していません）。`,
-    "",
     `確かめてから \`${LABEL_NEEDS_HUMAN}\` ラベルを外すと、次の \`okloom run\` でベースの最新から取り込み直します。`,
   );
   return lines.join("\n");

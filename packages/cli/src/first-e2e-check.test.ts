@@ -22,11 +22,10 @@ import {
   outsideProcesses,
   unsettledProcesses,
 } from "./first-e2e-check.ts";
-import { isAlive } from "./leftover-processes.ts";
 import { openSandbox } from "./sandbox.ts";
 import { APP, BREAK_ADD, declaration, e2eScript } from "./testing/first-e2e-fixture.ts";
 import { makeOutside } from "./testing/outside-link.ts";
-import { killForTest, processLog } from "./testing/process-log.ts";
+import { killForTest, processLog, remaining } from "./testing/process-log.ts";
 import { git, identity } from "./testing/scaffold-e2e-fixture.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-first-e2e-check-")));
@@ -184,7 +183,11 @@ ${e2eScript(false)}`,
     assert.equal(noted.length, 1, "同じものは 1 つにまとめる");
     assert.match(noted[0]?.command ?? "", /daemon\.cjs.*--token=\[REDACTED\]/);
     assert.equal(result.leftovers.length, 4, "どの回に残ったかは記録に残す");
-    assert.deepEqual(started.filter(isAlive), []);
+    const left = started.map((pid) => remaining({ pid, expected: { marker: "daemon.cjs" } }));
+    assert.deepEqual(
+      left.filter((detail) => detail !== null),
+      [],
+    );
   } finally {
     for (const pid of started)
       killForTest(pid, "後片付け：常駐の道具の代わり", log, { marker: "daemon.cjs" });

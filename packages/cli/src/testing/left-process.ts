@@ -38,11 +38,11 @@ export type ProcessInfo = {
 
 const PROBE_TIMEOUT_MS = 30_000;
 
-/** PID のプロセスを OS から読む。いなければ（POSIX は終わって回収待ちのものも）null */
+/** PID のプロセスを OS から読む。いなければ（POSIX は終わって回収待ちのものも）null、読めなければ例外 */
 export function processInfo(pid: number): ProcessInfo | null {
   if (process.platform === "win32") {
     const script =
-      "[Console]::OutputEncoding=[Text.Encoding]::UTF8;" +
+      "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.Encoding]::UTF8;" +
       `Get-CimInstance Win32_Process -Filter "ProcessId=${Math.trunc(pid)}" | ForEach-Object { [pscustomobject]@{p=[int]$_.ProcessId;q=[int]$_.ParentProcessId;t=[string]$_.CreationDate.ToString('o');c=[string]$_.CommandLine} } | ConvertTo-Json -Compress`;
     const result = spawnSync(
       "powershell.exe",
@@ -81,16 +81,32 @@ export function processInfo(pid: number): ProcessInfo | null {
       env: { ...process.env, LC_ALL: "C" },
     },
   );
-  // ps は、見つからないと 1 を返す
+  const text = result.stdout?.trim() ?? "";
+  // ps は、見つからないと何も書かずに 1 を返す
+  if (result.status === 1 && text === "" && result.stderr.trim() === "") return null;
+  const row = parsePsRow(text);
+  if (row === undefined) {
+    throw new Error(`プロセスの一覧を読めません: ${result.error ?? (result.stderr || text)}`);
+  }
+  return row;
+}
+
+/**
+ * ps の 1 行を読む。終わって回収待ちのものは null、読めない形なら undefined。コマンドラインを取れないとき、ps は空では
+ * なく `-` や `[名前]`・`(名前)` を書くので、空にそろえる
+ */
+export function parsePsRow(text: string): ProcessInfo | null | undefined {
   const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d+\s+[\d:]+\s+\d{4})\s?(.*)$/.exec(
-    result.stdout?.trim() ?? "",
+    text,
   );
-  if (match === null || match[3]?.startsWith("Z")) return null;
+  if (match === null) return undefined;
+  if (match[3]?.startsWith("Z")) return null;
+  const command = (match[5] ?? "").trim();
   return {
     pid: Number(match[1]),
     ppid: Number(match[2]),
     started: match[4] ?? "",
-    command: match[5] ?? "",
+    command: /^(?:-|\[.*\]|\(.*\))$/.test(command) ? "" : command,
   };
 }
 
@@ -111,27 +127,42 @@ export type LeftState = {
   /** ファイルがないか読めなければ null */
   readonly pid: number | null;
   /** PID が生きていて、コマンドラインに印がある */
+  readonly own: boolean;
+  /** 残っている。本人か確かめられないもの（コマンドラインを取れない）も、止まったとはせずに数える */
   readonly alive: boolean;
   /** 失敗の文に載せる説明 */
   readonly detail: string;
 };
 
-export function leftProcessState(pidFile: string): LeftState {
+export function leftProcessState(
+  pidFile: string,
+  read: (pid: number) => ProcessInfo | null = processInfo,
+): LeftState {
   const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : Number.NaN;
   if (!Number.isInteger(pid) || pid <= 0) {
-    return { pidFile, pid: null, alive: false, detail: `${pidFile}: PID を読めない` };
+    return { pidFile, pid: null, own: false, alive: false, detail: `${pidFile}: PID を読めない` };
   }
-  const info = processInfo(pid);
-  const alive = isLeftProcess(info, leftMarker(pidFile));
-  const identity =
-    info === null || alive ? "" : `（印 ${leftMarker(pidFile)} がないので別のプロセス）`;
-  return { pidFile, pid, alive, detail: `${describeProcess(pid, info)}${identity}` };
+  const info = read(pid);
+  const own = isLeftProcess(info, leftMarker(pidFile));
+  const unknown = info?.command === "";
+  const identity = unknown
+    ? "（本人か確かめられない）"
+    : info === null || own
+      ? ""
+      : `（印 ${leftMarker(pidFile)} がないので別のプロセス）`;
+  return {
+    pidFile,
+    pid,
+    own,
+    alive: own || unknown,
+    detail: `${describeProcess(pid, info)}${identity}`,
+  };
 }
 
-/** 印の付いた残したプロセスがまだ動いていれば止める。使い回された別のプロセスは止めない */
+/** 印の付いた残したプロセスがまだ動いていれば止める。使い回された別のプロセスと、本人か確かめられないものは止めない */
 export function stopLeftProcess(pidFile: string): void {
   const state = leftProcessState(pidFile);
-  if (!state.alive || state.pid === null) return;
+  if (!state.own || state.pid === null) return;
   try {
     process.kill(state.pid, "SIGKILL");
   } catch {

@@ -25,6 +25,7 @@ import type { TeamDashboard } from "./dashboard.ts";
 import { LABEL_NEEDS_HUMAN } from "./forge.ts";
 import type { Metrics } from "./metrics.ts";
 import { readRunRecords, runsDirOf } from "./records.ts";
+import { STOP_EXIT_CODE } from "./stop.ts";
 import { type CliRun, cliEntry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 
@@ -126,6 +127,13 @@ const evaluator: FakeRun = {
 let scripts = 0;
 /** 偽の claude の台本で `okloom run --local`（か retry など）を動かす。gh は呼べない場所に向ける */
 function local(runs: FakeRun[], ...args: string[]): CliRun & { readonly script: string } {
+  return localWith({}, runs, ...args);
+}
+function localWith(
+  extraEnv: Record<string, string>,
+  runs: FakeRun[],
+  ...args: string[]
+): CliRun & { readonly script: string } {
   scripts += 1;
   const script = join(workDir, `claude-script-${scripts}.json`);
   writeFileSync(script, JSON.stringify({ runs }));
@@ -138,6 +146,7 @@ function local(runs: FakeRun[], ...args: string[]): CliRun & { readonly script: 
       OKLOOM_GH: join(workDir, "no-gh-here"),
       OKLOOM_CLAUDE: fakeClaude,
       OKLOOM_FAKE_CLAUDE_SCRIPT: script,
+      ...extraEnv,
     },
   });
   return Object.assign(result, { script });
@@ -338,4 +347,47 @@ test("お試しモード：okloom metrics が手元の PR を判断待ち・取�
     unreadable.run.detail,
   );
   assert.doesNotMatch(unreadable.run.stderr, /\n\s+at /, "スタックトレースを出さない");
+});
+
+test("お試しモード：手元の PR を作った後に状態を書けなくなっても、取り込む前には戻さず、くり返し取り込まない（#461）", () => {
+  // 前のテストが状態を消したので、済んだ Issue は inbox から外す
+  for (const name of ["1-value-ok.md", "2-value.md"]) rmSync(join(inbox, name));
+  write(inbox, { "3-full.md": issueText("value を満たす", "value を ok にする") });
+  const full = localWith(
+    {
+      NODE_OPTIONS: `--import=${new URL("./testing/fail-log-writes.ts", import.meta.url).href}`,
+      // 手元の PR のある状態から、取り込み中の印が外れたとき
+      TEST_FAIL_RECORD_WRITES: '^(?![^]*okloom:in-progress)[^]*"pulls": \\[\\s*\\{',
+    },
+    [worker("ok", ["Issue #3"]), evaluator],
+    "run",
+    "--local",
+  );
+  assert.equal(full.status, 1, full.detail);
+  assert.match(full.stdout, /手元の PR を作りました/, full.detail);
+  assert.match(full.stderr, /ENOSPC.*PR を人に回します/, full.detail);
+  assert.doesNotMatch(full.stderr, /取り込む前に戻しました|\n\s+at /, full.detail);
+  const [record] = runsOf(3);
+  assert.equal(record?.run.status, "pr_created", full.detail);
+  assert.equal(record?.run.environmentFailure, null, full.detail);
+  const again = local([], "run", "--local");
+  assert.match(again.stdout, /取り込む Issue はありません/, again.detail);
+  assert.equal(callsOf(again.script), 0, again.detail);
+
+  // 緊急停止で止めたことをコメントに書けなくても、止めた結末と終了コードは変えない
+  write(inbox, { "4-stop.md": issueText("止める", "src/value.txt を ok にする") });
+  const work = worker("ok", ["Issue #4"]);
+  const stopping = [process.execPath, cliEntry, "stop", "--local", "--reason", "試験"];
+  const stopped = localWith(
+    {
+      NODE_OPTIONS: `--import=${new URL("./testing/fail-log-writes.ts", import.meta.url).href}`,
+      TEST_FAIL_RECORD_WRITES: "Okloom は緊急停止の合図を見つけたので",
+    },
+    [{ ...work, commands: [...(work.commands ?? []), stopping] }],
+    "run",
+    "--local",
+  );
+  assert.equal(stopped.status, STOP_EXIT_CODE, stopped.detail);
+  assert.match(stopped.stderr, /Issue #4 に止めたことを書けませんでした.*ENOSPC/, stopped.detail);
+  assert.equal(runsOf(4)[0]?.run.status, "stopped", stopped.detail);
 });

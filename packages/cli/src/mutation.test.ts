@@ -428,7 +428,8 @@ test("サンドボックスの中で道具が落ちたとき、中では動か�
       unrouted: () => {},
       record: () => assert.fail("記録は使わない"),
       settle: async () => {},
-      close: async () => {},
+      decideLost: () => {},
+      close: async () => null,
     };
     const result = await mutationOf(repo, { sandbox });
     const reason = result.reason ?? "";
