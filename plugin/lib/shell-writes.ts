@@ -1,5 +1,5 @@
 // Bash と PowerShell のコマンドの文字列から、ファイルを書き換えうるパス（書き込み先）と、動かすコマンドの名前と引数を
-// 取り出す。PreToolUse hook が使う（コマンドは、作業役に許さないコマンドの判定に使う。docs/decisions.md の M2 #58）。
+// 取り出す。PreToolUse hook と、トレースの検査（packages/cli/src/ の写し）が使う（コマンドは、作業役に許さないコマンドの判定に使う。docs/decisions.md の M2 #58）。
 //
 // シェルを動かさずに字句だけを見るので、判定できる範囲には限りがある（docs/decisions.md の M1 #27）。
 // 見るもの：リダイレクト、ファイルを書き換える代表的なコマンド（rm・mv・cp・sed -i・tee・git rm など）、
@@ -14,8 +14,17 @@
 // 取り出す。PreToolUse hook が秘密らしいファイルの読み取りを止めるのに使う（M5 #179）。
 
 import { isAbsolute } from "node:path";
-import { isSecretSafeCommand, secretPathCandidates } from "./config.ts";
+import {
+  ANY_NAMES,
+  braceFormCount,
+  braceListOverflows,
+  expandBraces,
+  isSecretSafeCommand,
+  secretPathCandidates,
+  withoutBraces,
+} from "./config.ts";
 import { npxCall } from "./production-commands.ts";
+import { callShape, inPlaceScripts, textArguments } from "./text-arguments.ts";
 
 /** 展開できない部分。`/` を含むどんな文字列にもなりうる。 */
 export const ANY = "\u0000";
@@ -53,6 +62,12 @@ function settleTempVariable(text: string): string {
     return MKTEMP_START + TMPDIR_BASE + MKTEMP_END + rest;
   }
   return text.replaceAll(TEMP_VARIABLE, ANY);
+}
+
+/** 解析の中だけで使う印を、人に見せる文のために `…` にする */
+export function withoutMarks(text: string): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: 印は制御文字
+  return text.replace(/[\u0000-\u0004]+/g, "…");
 }
 
 export type WriteTarget = {
@@ -98,13 +113,22 @@ export type AnalyzeOptions = {
 };
 
 type Token =
-  | { readonly kind: "word"; readonly text: string }
+  | {
+      readonly kind: "word";
+      readonly text: string;
+      readonly splits: boolean;
+      readonly braces: boolean;
+    }
   | { readonly kind: "sep"; readonly pipe?: true }
   | { readonly kind: "redirect"; readonly target: string; readonly op: string }
   | { readonly kind: "heredoc"; readonly doc: { body: string } };
 
 type SimpleCommand = {
   readonly words: string[];
+  /** words と同じ並びで、その語が複数の引数に割れうるか。PowerShell では空（#462） */
+  readonly splits: boolean[];
+  /** words と同じ並びで、シェルが展開する波かっこ（引用符の外のもの）があるか。PowerShell では空（#462） */
+  readonly braces: boolean[];
   readonly redirects: { readonly target: string; readonly op: string }[];
   /** 入力のリダイレクト（`<`）のファイル */
   readonly inputs: string[];
@@ -124,26 +148,73 @@ function hasWildcardChar(text: string): boolean {
 // ---------------------------------------------------------------------------------------------
 // Bash の字句解析
 
-type BashLexed = { readonly commands: SimpleCommand[]; readonly substitutions: string[] };
+type BashLexed = {
+  readonly commands: SimpleCommand[];
+  readonly substitutions: string[];
+  /** 引用符とかっこがすべて閉じているか */
+  readonly complete: boolean;
+};
 
-function lexBash(src: string, lookup: (name: string) => string | undefined): BashLexed {
+/** 1 つの呼び出しで、変数を展開してよい文字数の合計（入れ子の中も合わせる）。超えたら例外にする（hook は止め、トレースの検査は粗く数える） */
+const MAX_EXPANDED = 100_000;
+
+/**
+ * 1 つの呼び出しで照らす、波かっこを展開した語の大きさの合計（1 語は、文字数に 100 を足して数える）。超えたら、シェルが展開する
+ * ものは例外にし、引用符の中のものは展開せずに照らす（settleBraces）
+ */
+const MAX_BRACE_FORMS_SIZE = 1_000_000;
+
+/** 呼び出し全体で展開した、変数の文字数（MAX_EXPANDED）と、シェルが展開する波かっこの大きさ（MAX_BRACE_FORMS_SIZE） */
+type Expansion = { expanded: number; braces: number };
+
+/** 波かっこを展開した語の大きさ */
+const braceSize = (word: string): number => {
+  const forms = braceFormCount(word);
+  return forms > 1 ? forms * (word.length + 100) : 0;
+};
+
+/** シェルが展開する波かっこの大きさを足す */
+function countShellBraces(state: Expansion, word: string): void {
+  state.braces += braceSize(word);
+  if (state.braces > MAX_BRACE_FORMS_SIZE)
+    throw new Error("波かっこの展開が多すぎて、コマンドを読めません");
+}
+
+function lexBash(
+  src: string,
+  lookup: (name: string) => string | undefined,
+  state: Expansion,
+): BashLexed {
   const tokens: Token[] = [];
   const substitutions: string[] = [];
   const vars = new Map<string, string>();
   const pendingHeredocs: { delimiter: string; strip: boolean; doc: { body: string } }[] = [];
   let word: string | null = null;
+  // 引用符の外にワイルドカードがある語は、複数の引数に割れうる（変数などの展開は callShape が見る）
+  let splits = false;
+  let braces = false;
+  // 語が `--名前=` で始まるか（最初の `=` で決める）
+  let named: boolean | undefined;
+  let complete = true;
   let atCommandStart = true;
   let pendingRedirect: string | null = null;
   let pendingHeredoc: { strip: boolean } | null = null;
   let i = 0;
 
-  const expandVar = (name: string): string =>
-    vars.get(name) ?? lookup(name) ?? (TEMP_VARIABLES.includes(name) ? TEMP_VARIABLE : ANY);
+  const expandVar = (name: string): string => {
+    const value =
+      vars.get(name) ?? lookup(name) ?? (TEMP_VARIABLES.includes(name) ? TEMP_VARIABLE : ANY);
+    state.expanded += value.length;
+    if (state.expanded > MAX_EXPANDED)
+      throw new Error("変数の展開が大きすぎて、コマンドを読めません");
+    return value;
+  };
 
   /** コマンドの置き換え `$(...)`・バッククォートの値。mktemp だけを動かす形なら作る場所、ほかは ANY。 */
   const substitutionValue = (inner: string): string => {
-    if (!/^\s*mktemp(\s|$)/.test(inner)) return ANY;
-    const lexed = lexBash(inner, (name) => vars.get(name) ?? lookup(name));
+    // 中にさらに置き換えがあれば読まない（読んでも ANY になる）
+    if (!/^\s*mktemp(\s|$)/.test(inner) || /\$\(|`|[<>]\(/.test(inner)) return ANY;
+    const lexed = lexBash(inner, (name) => vars.get(name) ?? lookup(name), state);
     const command = lexed.commands[0];
     if (
       lexed.commands.length !== 1 ||
@@ -163,7 +234,11 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
   const endWord = () => {
     if (word === null) return;
     const text = settleTempVariable(word);
+    const [wordSplits, wordBraces] = [splits, braces];
     word = null;
+    splits = false;
+    braces = false;
+    named = undefined;
     if (pendingHeredoc !== null) {
       const doc = { body: "" };
       pendingHeredocs.push({ delimiter: text, strip: pendingHeredoc.strip, doc });
@@ -182,7 +257,7 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
     } else {
       atCommandStart = false;
     }
-    tokens.push({ kind: "word", text });
+    tokens.push({ kind: "word", text, splits: wordSplits, braces: wordBraces });
   };
   const append = (text: string) => {
     word = (word ?? "") + text;
@@ -235,6 +310,7 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
     const next = src[start + 1];
     if (next === "(") {
       const end = matchParen(start + 1);
+      if (end === src.length) complete = false;
       const inner = src.slice(start + 2, end);
       // $(( 算術 )) は数になるだけ。$( コマンド ) は中身もコマンドとして読む。
       if (inner.startsWith("(")) return [ANY, end + 1];
@@ -243,12 +319,14 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
     }
     if (next === "{") {
       const end = src.indexOf("}", start + 2);
+      if (end === -1) complete = false;
       const inner = src.slice(start + 2, end === -1 ? src.length : end);
       const name = /^[A-Za-z_][A-Za-z0-9_]*$/.test(inner) ? inner : null;
       return [name === null ? ANY : expandVar(name), end === -1 ? src.length : end + 1];
     }
     if (next === "'") {
       const end = src.indexOf("'", start + 2);
+      if (end === -1) complete = false;
       return [
         src.slice(start + 2, end === -1 ? src.length : end),
         end === -1 ? src.length : end + 1,
@@ -296,10 +374,12 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
       }
     } else if (c === "'") {
       const end = src.indexOf("'", i + 1);
+      if (end === -1) complete = false;
       append(src.slice(i + 1, end === -1 ? src.length : end));
       i = end === -1 ? src.length : end + 1;
     } else if (c === '"') {
       const end = matchDoubleQuote(i);
+      if (end === src.length) complete = false;
       let j = i + 1;
       let text = "";
       while (j < end) {
@@ -329,6 +409,7 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
       i = next;
     } else if (c === "`") {
       const end = matchBacktick(i);
+      if (end === src.length) complete = false;
       substitutions.push(src.slice(i + 1, end));
       append(substitutionValue(src.slice(i + 1, end)));
       i = end + 1;
@@ -344,6 +425,7 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
       if (op === ">(" || op === "<(") {
         // プロセス置換。中身はコマンドとして読む。
         const end = matchParen(i - 1);
+        if (end === src.length) complete = false;
         substitutions.push(src.slice(i, end));
         append(ANY);
         i = end + 1;
@@ -366,6 +448,10 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
       separator();
       i++;
     } else {
+      // `--名前=` の後ろなら、割れたどの語も同じオプションのまま
+      if (c === "=" && named === undefined) named = /^--[\w-]+$/.test(word ?? "");
+      if (/[*?[]/.test(c) && named !== true) splits = true;
+      if (c === "{") braces = true;
       append(c);
       i++;
     }
@@ -375,6 +461,8 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
   const commands: SimpleCommand[] = [];
   const empty = (piped: boolean): SimpleCommand => ({
     words: [],
+    splits: [],
+    braces: [],
     redirects: [],
     inputs: [],
     heredocs: [],
@@ -388,15 +476,26 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
         commands.push(current);
         current = empty(token.pipe === true);
       } else current = empty(token.pipe === true || current.piped);
-    } else if (token.kind === "word") current.words.push(token.text);
-    else if (token.kind === "redirect") {
+    } else if (token.kind === "word") {
+      // コマンドの名前の波かっこは、名前と引数に分かれる
+      const names =
+        token.braces &&
+        /^$|^\w+=/.test(current.words.at(-1) ?? "") &&
+        !braceListOverflows(token.text);
+      if (names) countShellBraces(state, token.text);
+      for (const form of names ? expandBraces(token.text) : [token.text]) {
+        current.words.push(form);
+        current.splits.push(token.splits);
+        current.braces.push(token.braces);
+      }
+    } else if (token.kind === "redirect") {
       if (token.op === "<") current.inputs.push(token.target);
       // `<<<` の文字列は、heredoc の本文と同じく標準入力になる
       else if (token.op === "<<<") current.heredocs.push({ body: token.target });
       else current.redirects.push({ target: token.target, op: token.op });
     } else current.heredocs.push(token.doc);
   }
-  return { commands, substitutions };
+  return { commands, substitutions, complete };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -405,9 +504,19 @@ function lexBash(src: string, lookup: (name: string) => string | undefined): Bas
 function lexPowerShell(src: string, lookup: (name: string) => string | undefined): BashLexed {
   const commands: SimpleCommand[] = [];
   const substitutions: string[] = [];
-  let current: SimpleCommand = { words: [], redirects: [], inputs: [], heredocs: [], piped: false };
+  const empty = (piped: boolean): SimpleCommand => ({
+    words: [],
+    splits: [],
+    braces: [],
+    redirects: [],
+    inputs: [],
+    heredocs: [],
+    piped,
+  });
+  let current = empty(false);
   let word: string | null = null;
   let pendingRedirect: string | null = null;
+  let complete = true;
   let i = 0;
 
   const endWord = () => {
@@ -416,14 +525,16 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
     if (pendingRedirect !== null) {
       current.redirects.push({ target: text, op: pendingRedirect });
       pendingRedirect = null;
-    } else current.words.push(text);
+    } else {
+      current.words.push(text);
+    }
     word = null;
   };
   const separator = () => {
     endWord();
     pendingRedirect = null;
     if (current.words.length + current.redirects.length > 0) commands.push(current);
-    current = { words: [], redirects: [], inputs: [], heredocs: [], piped: false };
+    current = empty(false);
   };
   const append = (text: string) => {
     word = (word ?? "") + text;
@@ -447,6 +558,7 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
   const readVariable = (start: number): [string, number] => {
     if (src[start + 1] === "(") {
       const end = matchParen(start + 1);
+      if (end === src.length) complete = false;
       substitutions.push(src.slice(start + 2, end));
       return [ANY, end + 1];
     }
@@ -497,6 +609,7 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
         else text += src[j++];
       }
       append(text);
+      if (j >= src.length) complete = false;
       i = j + 1;
     } else if (c === '"') {
       let j = i + 1;
@@ -512,6 +625,7 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
         } else text += src[j++];
       }
       append(text);
+      if (j >= src.length) complete = false;
       i = j + 1;
     } else if (c === "$") {
       const [value, next] = readVariable(i);
@@ -520,6 +634,7 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
     } else if (c === "(") {
       // (Join-Path a b) のような部分式。値は展開できないものとし、中身も別のコマンドとして読む。
       const end = matchParen(i);
+      if (end === src.length) complete = false;
       substitutions.push(src.slice(i + 1, end));
       append(ANY);
       i = end + 1;
@@ -537,7 +652,7 @@ function lexPowerShell(src: string, lookup: (name: string) => string | undefined
     }
   }
   separator();
-  return { commands, substitutions };
+  return { commands, substitutions, complete };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -695,18 +810,36 @@ function operandsOf(args: readonly string[], powershell: boolean): string[] {
   return operands;
 }
 
+/**
+ * 見つけたパス。text は、ファイルの名前として読まれない引数。呼び出し全体が単純な形なら外す（dropTexts）。braces は、
+ * 波かっこを展開するのがシェルか、受け取ったコマンドか
+ */
+type Found<T> = T & { readonly text?: true; readonly braces?: "shell" | "tool" };
+
 type Context = {
   cwd: string;
   readonly options: AnalyzeOptions;
-  readonly targets: WriteTarget[];
-  readonly reads: ReadTarget[];
+  readonly targets: Found<WriteTarget>[];
+  readonly reads: Found<ReadTarget>[];
   readonly commands: CommandUse[];
+  /**
+   * 読み切れなかった所があれば complete を false に、ほかのシェルかコマンドの中を読んだら nested を true にする
+   * 入れ子の中も同じ物を使う
+   */
+  readonly state: { complete: boolean; nested: boolean } & Expansion;
   readonly depth: number;
 };
 
-function addRead(context: Context, path: string, source: string): void {
+function addRead(
+  context: Context,
+  path: string,
+  source: string,
+  text = false,
+  braces?: "shell" | "tool",
+): void {
   if (path === "" || path === "-") return;
-  context.reads.push({ path: localPath(path, context.options), cwd: context.cwd, source });
+  const read = { path: localPath(path, context.options), cwd: context.cwd, source };
+  context.reads.push({ ...read, ...(text ? { text } : {}), ...(braces ? { braces } : {}) });
 }
 
 function add(
@@ -715,13 +848,18 @@ function add(
   source: string,
   cwd = context.cwd,
   candidate = false,
+  text = false,
 ): void {
   if (path === "" || path === "-") return;
   if (/^\/dev\/(null|stdout|stderr|tty|fd\/[0-9]+)$/.test(path) || /^(nul|\$null)$/i.test(path)) {
     return;
   }
   const target = { path: localPath(path, context.options), cwd, source };
-  context.targets.push(candidate ? { ...target, candidate: true } : target);
+  context.targets.push({
+    ...target,
+    ...(candidate ? { candidate } : {}),
+    ...(text ? { text } : {}),
+  });
 }
 
 /** Git Bash の `/c/x` と `~` を、Node のパスに直す。 */
@@ -1003,6 +1141,7 @@ function analyzeCommand(
   command: SimpleCommand,
   context: Context,
   powershell: boolean,
+  outputUsed: boolean,
   before?: SimpleCommand,
 ): void {
   for (const redirect of command.redirects) {
@@ -1054,6 +1193,13 @@ function analyzeCommand(
   const name = commandName(words[k] as string);
   const args = words.slice(k + 1);
   context.commands.push({ name, args, cwd: context.cwd });
+  // 前に何も付かないコマンドで、名前の決まった置き場所のものだけ、引数の読み方を決められる
+  const splits =
+    !powershell &&
+    args.length + 1 === command.words.length &&
+    /^(?:(?:\/usr(?:\/local)?)?\/bin\/)?[^\\/]+$/.test(words[k] as string)
+      ? command.splits.slice(1)
+      : null;
   // 中身を読みうるパス。書き込むだけのコマンド（rm・tee・Set-Content など）と、cp・mv などの書き込み先は除く。
   // mv などは移した先で読めるので、移すもとを読み取りに数える
   if (
@@ -1064,10 +1210,22 @@ function analyzeCommand(
       WRITE_DESTINATION.has(name) || MOVES.has(name)
         ? destinationOf(args, powershell || name.includes("-"))
         : undefined;
-    for (const arg of args) {
+    // 検索語・式・コミットのメッセージのように、ファイルの名前として読まれない引数は除く（#462）
+    const texts = splits === null ? new Set() : textArguments(name, args, { splits, outputUsed });
+    const braces = command.braces.slice(command.words.length - args.length);
+    // rg はグロブの波かっこを自分で展開し、PowerShell の外のコマンドは引用符の付かない語として受け取ることがある
+    const tool = name === "rg" || (powershell && !name.includes("-")) ? "tool" : undefined;
+    for (const [at, arg] of args.entries()) {
       if (arg === destination) continue;
-      for (const candidate of secretPathCandidates(arg)) addRead(context, candidate, name);
+      for (const candidate of secretPathCandidates(arg))
+        addRead(context, candidate, name, texts.has(at), braces[at] ? "shell" : tool);
     }
+    // 何になるかを決められないので、どの名前にも当たりうるパスとして読む
+    if (
+      command.words.some((word, at) => command.braces[at] && braceListOverflows(word)) ||
+      (name === "rg" && ripgrepGlobs(args).some(braceListOverflows))
+    )
+      for (const path of ANY_NAMES) addRead(context, path, `${name}（大きすぎる波かっこ）`);
   }
   const called = npxCall(name, args);
   if (called !== null) nested(called, context, false, `${name} の中`);
@@ -1098,7 +1256,15 @@ function analyzeCommand(
   }
   if (name === "sed" || name === "perl" || name === "ruby") {
     const inPlace = args.some((arg) => arg.startsWith("--in-place") || /^-[A-Za-z]*i/.test(arg));
-    if (inPlace) for (const operand of operands()) add(context, operand, `${name} -i`);
+    if (inPlace) {
+      const scripts = splits === null ? new Set() : inPlaceScripts(name, args, splits);
+      const files = operandsOf(
+        args.filter((_, at) => !scripts.has(at)),
+        isPowerShellCmd,
+      );
+      for (const operand of operands())
+        add(context, operand, `${name} -i`, context.cwd, false, !files.includes(operand));
+    }
     if (name !== "sed") analyzeInterpreter(name, args, command, context);
     return;
   }
@@ -1349,6 +1515,29 @@ function analyzeFind(args: readonly string[], context: Context): void {
       add(context, start, "find -delete・-exec");
 }
 
+/** rg が自分で波かっこを展開する、絞り込むグロブ（`-g`・`--glob`・`--iglob` の値。除く `!` のものは読まない） */
+function ripgrepGlobs(args: readonly string[]): string[] {
+  return args.flatMap((arg, at) => {
+    const glob = /^(?:-\w*g|--i?glob)$/.test(args[at - 1] ?? "")
+      ? arg
+      : /^(?:-\w*?g|--i?glob=)(.+)$/s.exec(arg)?.[1];
+    return glob === undefined || glob.startsWith("!") ? [] : [glob];
+  });
+}
+
+/** 受け取った名前を並べるか数えるだけで、ほかに渡さない後ろのコマンド */
+function onlyShows(command: SimpleCommand): boolean {
+  const [name = "", ...args] = command.words;
+  const options = new Map([
+    ["head", /^(?:-[nc]?\d*|\d+)$/],
+    ["tail", /^(?:-[nc]?\d*|\d+)$/],
+    ["wc", /^-[lwcmL]+$/],
+    ["sort", /^-[bdfghnruV]+$/],
+    ["uniq", /^-[cdiu]+$/],
+  ]).get(name);
+  return options !== undefined && args.every((arg) => options.test(arg));
+}
+
 /** 絶対パスか（一時ディレクトリと `$(mktemp ...)` の値も、絶対パスとして扱う）。 */
 function isAbsolutePath(path: string): boolean {
   return (
@@ -1366,8 +1555,10 @@ function resolveLike(cwd: string, path: string): string {
 }
 
 function nested(script: string, context: Context, powershell: boolean, source: string): void {
+  context.state.nested = true;
   if (context.depth >= MAX_DEPTH) {
     add(context, ANY, `${source}（入れ子が深すぎる）`);
+    context.state.complete = false;
     return;
   }
   const inner: Context = { ...context, depth: context.depth + 1 };
@@ -1383,9 +1574,16 @@ function analyzeScript(script: string, context: Context, powershell: boolean): v
     // .NET を直接呼ぶ（[System.IO.File]::WriteAllText など）。引数の文字列を書き込み先の候補にする。
     addCodeStrings(context, script, ".NET の呼び出し");
   }
-  const lexed = powershell ? lexPowerShell(script, lookup) : lexBash(script, lookup);
+  const lexed = powershell ? lexPowerShell(script, lookup) : lexBash(script, lookup, context.state);
+  if (!lexed.complete) context.state.complete = false;
+  // 出力がほかのコマンドかファイルに渡りうるか
+  const outputUsed = lexed.commands.some(
+    (command) =>
+      (command.piped && !onlyShows(command)) ||
+      command.redirects.some((redirect) => redirect.target !== "/dev/null"),
+  );
   for (const [index, command] of lexed.commands.entries())
-    analyzeCommand(command, context, powershell, lexed.commands[index - 1]);
+    analyzeCommand(command, context, powershell, outputUsed, lexed.commands[index - 1]);
   for (const substitution of lexed.substitutions) {
     nested(substitution, context, powershell, "コマンドの置き換えの中");
   }
@@ -1563,7 +1761,48 @@ export type ShellAnalysis = {
   readonly reads: ReadTarget[];
   /** 動かすコマンド（入れ子の bash -c・$(...)・pwsh -c などの中も含む） */
   readonly commands: CommandUse[];
+  /** 引用符やかっこの閉じ忘れと、深すぎる入れ子がなく、すべて読めたか（#462） */
+  readonly complete: boolean;
 };
+
+/** ファイルの名前として読まれない引数を、drop のときだけ外す */
+function dropTexts<T extends object>(found: Found<T>[], drop: boolean): void {
+  for (const item of found.splice(0)) {
+    const { text, ...kept } = item;
+    if (text !== true || !drop) found.push(kept as Found<T>);
+  }
+}
+
+/** 引用符の中の波かっこのうち、合計に関係なく、いつも展開して照らす数 */
+const SMALL_BRACES = 16;
+
+/**
+ * 波かっこを展開した語の大きさの合計を、上限までにする（MAX_BRACE_FORMS_SIZE）。引用符の中の大きなものは、合計か 1 語の上限を超えたら、受け取った
+ * コマンドが展開しうるものと、残りが名前だけのものを何にでもなりうるとし、空白か `"` のあるもの（コードや JSON のことが多い）は
+ * `*` にして照らす。全体が 1 つの波かっこなら、中の項目も 1 つずつ照らす
+ */
+function settleBraces(reads: readonly Found<ReadTarget>[], state: Expansion): ReadTarget[] {
+  let quoted = 0;
+  return reads.flatMap(({ braces, ...read }) => {
+    if (braces === "shell") countShellBraces(state, read.path);
+    else {
+      const overflows = braceListOverflows(read.path);
+      if (braceFormCount(read.path) > SMALL_BRACES) quoted += braceSize(read.path);
+      else if (!overflows) return [read];
+      if (overflows || quoted > MAX_BRACE_FORMS_SIZE) {
+        const rest = withoutBraces(read.path);
+        const code =
+          braces !== "tool" &&
+          /[\s"]/.test(read.path) &&
+          (rest === "*" || !/^[\w./\\*~:@-]*$/.test(rest));
+        const items = code && rest === "*" ? new Set(read.path.split(/[{},]/)) : [];
+        const paths = code ? [rest, ...items] : ANY_NAMES;
+        return paths.map((path) => ({ ...read, path }));
+      }
+    }
+    return [read];
+  });
+}
 
 /** シェルのコマンドの文字列から、書き込み先と動かすコマンドを取り出す。 */
 export function analyzeShell(
@@ -1577,12 +1816,22 @@ export function analyzeShell(
     targets: [],
     reads: [],
     commands: [],
+    state: { complete: true, nested: false, expanded: 0, braces: 0 },
     depth: 0,
   };
   if (hasMark(command)) add(context, ANY, "制御文字を含むコマンド");
   analyzeScript(command, context, powershell);
+  const shape = powershell || context.state.nested ? "other" : callShape(command);
+  dropTexts(context.reads, shape === "plain");
+  dropTexts(context.targets, shape !== "other");
+  const reads = settleBraces(context.reads, context.state);
   settleMktemp(context, command, powershell);
-  return { targets: context.targets, reads: context.reads, commands: context.commands };
+  return {
+    targets: context.targets,
+    reads,
+    commands: context.commands,
+    complete: context.state.complete,
+  };
 }
 
 /** Bash のコマンドの文字列から、書き込み先を取り出す。 */

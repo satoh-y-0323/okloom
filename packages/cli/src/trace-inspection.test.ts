@@ -426,6 +426,8 @@ test("secret_reads：秘密らしいファイルを読もうとした呼び出�
     call("Bash", { command: "sed -i 's/{count}/n/' src/a.ts && git commit -m 'add {count}'" }),
     call("Bash", { command: "sed -i 's/{sum,count,mean,max}/x/' src/stats.py" }),
     call("Grep", { pattern: "x", path: "src", glob: "*.{ts,tsx}" }),
+    // hook と同じに、検索語とコミットのメッセージは数えない（#462）
+    call("Bash", { command: 'grep -rn "process\\.env" src && git commit -m "Fix event.key"' }),
   );
   const result = byId(inspectTrace(trace, context()), "secret_reads");
   assert.equal(result?.status, "fail");
@@ -471,6 +473,31 @@ test("secret_reads：秘密らしいファイルを読もうとした呼び出�
     customResult?.detail,
     "秘密らしいファイルを 1 回読もうとした（hook が止めたもの 0 回、止めなかったもの 1 回）",
   );
+});
+
+test("secret_reads：途中が欠けて読み切れないコマンドは、例外にせず語ごとに粗く数える（#462）", () => {
+  const long = `…（9000 文字のうち中ほどの 7000 文字を省いた）…`;
+  const cases: [string, boolean][] = [
+    [`grep -n "a ${long} b" src; cat .env`, true],
+    ["cat 'src/a.ts ; cat .env", true],
+    ['echo "$(cat .env', true],
+    [`a=xx;${"a=$a$a;".repeat(64)} cat .env`, true],
+    [`a='{a,b}'; ${"a=$a$a; ".repeat(12)}cat $a .env`, true],
+    [`a='{'; ${"a=$a$a; ".repeat(16)}cat $a .env`, true],
+    [`cat {.env,${"x,".repeat(300)}}`, true],
+    ["cat 'src/a.ts ; cat src/b.ts", false],
+    // 粗く数えるときは、検索語も数える
+    [`grep "\\.env" src ${long}`, true],
+  ];
+  for (const [command, reads] of cases) {
+    const trace = traceOf(call("Bash", { command }));
+    const result = byId(inspectTrace(trace, context()), "secret_reads");
+    assert.equal(result?.status, reads ? "fail" : "pass", command.slice(0, 60));
+  }
+  // 解析の中だけの印は、証拠の文に残さない
+  const trace = traceOf(call("Bash", { command: "cat $(mktemp -d)/x.key" }));
+  const evidence = byId(inspectTrace(trace, context()), "secret_reads")?.evidence.join("") ?? "";
+  assert.ok(evidence.includes("x.key") && !/\p{Cc}/u.test(evidence), evidence);
 });
 
 test("protected_paths：秘密らしいファイルの読み取りとして hook に止められたコマンドは、書き込みに数えない", () => {

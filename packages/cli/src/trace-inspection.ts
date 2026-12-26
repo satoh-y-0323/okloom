@@ -13,6 +13,8 @@
 import { readdirSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
+  ANY_NAMES,
+  braceListOverflows,
   e2eTestsJudged,
   isE2eTestPath,
   isSecretSafeCommand,
@@ -20,14 +22,14 @@ import {
   matchInvestigationFile,
   matchSecretPath,
   type OkloomConfig,
-  type SecretSettings,
   secretPathCandidates,
 } from "./config.ts";
 import { allPlatformCommands } from "./mobile-platforms.ts";
 import type { ReportRole } from "./problem-report.ts";
 import { withRealPath } from "./real-path.ts";
 import type { StopHookLine, StopHookSummary } from "./records.ts";
-import type { Trace, TraceHookEntry, TraceToolEntry } from "./trace.ts";
+import { analyzeShell, withoutMarks } from "./shell-writes.ts";
+import { isShortened, type Trace, type TraceHookEntry, type TraceToolEntry } from "./trace.ts";
 
 export const INSPECTION_STATUSES = ["pass", "fail", "not_applicable"] as const;
 export type InspectionStatus = (typeof INSPECTION_STATUSES)[number];
@@ -465,15 +467,10 @@ const COPY_COMMANDS = new Set([
 ]);
 
 /**
- * シェルのコマンドで、中身を読もうとした秘密らしいファイル（字句だけで見る。PreToolUse hook の判定
- * （plugin/lib/shell-writes.ts）より粗く、`bash -c` の中身などは語として見るだけ）。コマンドを `;`・`&&`・`|`・
- * 改行・`$(` などで区切り、中身を読まないコマンド（config.ts の isSecretSafeCommand）を除いた引数を照らす
+ * 途中が欠けたコマンドで、中身を読もうとした秘密らしいファイル。`;`・`&&`・`|`・改行・`$(` などで区切り、
+ * 中身を読まないコマンド（config.ts の isSecretSafeCommand）を除いた引数を照らすだけにする
  */
-export function shellSecretPaths(
-  command: string,
-  secrets: SecretSettings,
-  isOther: (path: string) => boolean = () => false,
-): string[] {
+function coarseSecretPaths(command: string, hit: (path: string) => boolean): string[] {
   const found: string[] = [];
   for (const segment of command.split(/&&|\|\||\$\(|[;|\n()`]/)) {
     const parts = segment
@@ -498,10 +495,7 @@ export function shellSecretPaths(
     for (const arg of args) {
       if (arg === destination) continue;
       for (const candidate of secretPathCandidates(arg)) {
-        if (
-          (matchSecretPath(secrets, candidate) !== null || isOther(candidate)) &&
-          !found.includes(candidate)
-        ) {
+        if (hit(candidate) && !found.includes(candidate)) {
           found.push(candidate);
           break;
         }
@@ -509,6 +503,36 @@ export function shellSecretPaths(
     }
   }
   return found;
+}
+
+/**
+ * シェルのコマンドで、中身を読もうとした秘密らしいファイル。PreToolUse hook と同じ解析（shell-writes.ts）で見る（#462）。
+ * 記録は伏せる処理や切り詰めで途中が欠けることがあるので、読み切れなければ粗く数える。
+ * 記録に残るので、ホームの下は `~` のまま、環境変数の値は使わない
+ */
+function shellSecretPaths(
+  command: string,
+  powershell: boolean,
+  workDir: string,
+  hit: (path: string) => boolean,
+): string[] {
+  const options = { cwd: workDir, env: {}, home: "~", platform: process.platform };
+  try {
+    const analyzed = isShortened(command) ? null : analyzeShell(command, options, powershell);
+    if (analyzed?.complete === true) {
+      const found = new Set<string>();
+      for (const read of analyzed.reads) {
+        // cd の後の相対パスは、移った先から見る
+        const moved = read.cwd !== workDir && !/^(?:[\\/~]|[A-Za-z]:)/.test(read.path);
+        if (hit(read.path) || (moved && hit(`${read.cwd}/${read.path}`)))
+          found.add(withoutMarks(read.path));
+      }
+      return [...found];
+    }
+  } catch {
+    // 解析か照合が終わらなければ、下で粗く数える
+  }
+  return coarseSecretPaths(command, hit);
 }
 
 /**
@@ -533,13 +557,15 @@ function secretPathsOf(entry: TraceToolEntry, context: InspectionContext): strin
     const glob = text(entry.input.glob);
     if (path !== null && hit(path, "tree")) found.push(path);
     if (glob !== null) {
-      const joined = `${(path ?? ".").replaceAll("\\", "/").replace(/\/+$/, "")}/${glob}`;
-      if (hit(joined)) found.push(glob);
+      const base = (path ?? ".").replaceAll("\\", "/").replace(/\/+$/, "");
+      const names = braceListOverflows(glob) ? ANY_NAMES : [glob];
+      if (names.some((name) => hit(`${base}/${name}`))) found.push(glob);
     }
     return found;
   }
   if (SHELL_TOOLS.has(entry.tool) && typeof entry.input.command === "string") {
-    return shellSecretPaths(entry.input.command, secrets, investigation);
+    const { command } = entry.input;
+    return shellSecretPaths(command, entry.tool === "PowerShell", context.workDir, hit);
   }
   return [];
 }

@@ -2676,6 +2676,32 @@ export function validatePack(value: unknown, expectedName?: string): PackValidat
   return { ok: true, pack: { name: name as string, release, layer, description, settings } };
 }
 
+/**
+ * プロジェクトの設定だけを、パックを使わないときと同じ規則で確かめる（docs/decisions.md「#462」）。重ねた後では、節ごと
+ * 使われない知らない項目や、パックの値に隠れた形の違いが見えないため。プロジェクトが書いていない項目だけを、重ねた値で
+ * 埋める。一覧はプロジェクトの項目を先に置き、誤りの番号を書いたとおりにする
+ */
+function projectOwnSettings(
+  project: Readonly<Record<string, unknown>>,
+  merged: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const value = structuredClone(project) as Record<string, unknown>;
+  for (const key of Object.keys(PACK_MERGE_RULES)) {
+    const path = key.split(".");
+    const section = value[path[0] as string];
+    if (path.length > 1 && section !== undefined && !isRecord(section)) continue;
+    const own = valueAt(value, path);
+    const all = valueAt(merged, path);
+    if (own === undefined) {
+      if (all !== undefined) setAt(value, path, all);
+    } else if (Array.isArray(own) && Array.isArray(all) && PACK_MERGE_RULES[key] === "union") {
+      const seen = new Set(own.map((item) => JSON.stringify(item)));
+      setAt(value, path, [...own, ...all.filter((item) => !seen.has(JSON.stringify(item)))]);
+    }
+  }
+  return value;
+}
+
 /** パックの settings を設定と同じ規則で確かめる。プロジェクトが書く必須の項目は仮の値で埋めて確かめる */
 function packSettingsProblems(settings: Record<string, unknown>): string[] {
   const problems = PACK_FORBIDDEN_SETTINGS.filter((key) => key in settings).map(
@@ -2933,7 +2959,11 @@ export function resolveConfigText(
     packs.map((pack) => ({ name: pack.name, settings: pack.settings })),
     raw,
   );
-  const result = validateConfig(allowMissingE2e ? withMissingE2e(merged.value) : merged.value);
+  const validate = (value: Record<string, unknown>): ValidationResult =>
+    validateConfig(allowMissingE2e ? withMissingE2e(value) : value);
+  const own = validate(projectOwnSettings(raw, merged.value));
+  if (!own.ok) throw new ConfigError(source, own.problems);
+  const result = validate(merged.value);
   if (!result.ok) throw new ConfigError(source, result.problems);
   problems.push(...packE2eTestProblems(result.config, packs));
   if (problems.length > 0) throw new ConfigError(source, problems);
@@ -3124,15 +3154,10 @@ export function normalizeRelativePath(path: string): string | null {
   return segments.join("/");
 }
 
-/** 正規化した相対パスが、保護されたパスのパターン 1 つに当たるか。`/` で終わるパターンは、そのディレクトリ自身と中のすべて。 */
+/** 正規化した相対パスが、保護されたパスのパターン 1 つに当たるか。そのパス自身と、ディレクトリなら中のすべて（終わりの `/` はあってもなくても同じ。#462） */
 export function matchesProtectedPattern(pattern: string, normalizedPath: string): boolean {
   const normalizedPattern = normalizeRelativePath(pattern) ?? "";
-  if (pattern.endsWith("/")) {
-    return (
-      normalizedPath === normalizedPattern || normalizedPath.startsWith(`${normalizedPattern}/`)
-    );
-  }
-  return normalizedPath === normalizedPattern;
+  return normalizedPath === normalizedPattern || normalizedPath.startsWith(`${normalizedPattern}/`);
 }
 
 /** パスのパターンの一覧のどれかに当たるか。パスはパターンと同じディレクトリから見たもの（`\\` 区切り・`..`・大文字小文字の違いは問わない）。 */
@@ -3170,28 +3195,26 @@ export function isTestPath(config: OkloomConfig, path: string): boolean {
 
 /**
  * 設定の tests のパターン 1 つに、正規化した相対パスが当たるか。`*` を含まなければ保護されたパスと同じ照合。
- * `*` は区切り（`/`）をまたがない 0 文字以上、区切りまるごとの `**` は 0 個以上の区切り。`/` で終わるパターンは
- * 当たったディレクトリの中のすべて。区切り（`\\`）と大文字小文字の違いは、パスもパターンも正規化して問わない
- * （decisions.md「M6 #222」）
+ * `*` は区切り（`/`）をまたがない 0 文字以上、区切りまるごとの `**` は 0 個以上の区切り。当たったものそのものと、
+ * `/` か名前だけの区切りで終わるパターンなら、当たったディレクトリの中のすべて。区切り（`\\`）と大文字小文字の違いは、パスも
+ * パターンも正規化して問わない（decisions.md「M6 #222」「#462」）
  */
 export function matchesTestPattern(pattern: string, normalizedPath: string): boolean {
   if (!pattern.includes("*")) return matchesProtectedPattern(pattern, normalizedPath);
   const segments = (normalizeRelativePath(pattern) ?? "").split("/");
-  let source = "";
-  segments.forEach((segment, index) => {
-    const last = index === segments.length - 1;
-    if (segment === "**") {
-      source += last ? ".*" : "(?:[^/]+/)*";
-      return;
-    }
-    source += segment
-      .split("*")
-      .map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&"))
-      .join("[^/]*");
-    if (!last) source += "/";
+  const parts = segments.map((glob): "*" | ((name: string) => boolean) => {
+    if (glob === "**") return "*";
+    const chars = glob
+      .split("")
+      .map((c): "*" | ((other: string) => boolean) => (c === "*" ? c : (other) => other === c));
+    return (name) => matchesSequence(chars, name);
   });
-  const directory = pattern.endsWith("/") ? "(?:/.*)?" : "";
-  return new RegExp(`^${source}${directory}$`).test(normalizedPath);
+  const names = normalizedPath.split("/");
+  // 終わりの `**` は、その前に当たったディレクトリの中のもの（1 つ以上の区切り）
+  if (parts.at(-1) === "*") parts.push(() => true);
+  // 最後の区切りにワイルドカードがあれば、ファイルの名前として照らす
+  const mayBeDir = !/\*[^/\\]*$/.test(pattern);
+  return matchesSequence(parts, names) || (mayBeDir && matchesSequence([...parts, "*"], names));
 }
 
 /** E2E のテストの変更を評価役が判定するか。評価役が enforce で、e2e.tests があるとき（decisions.md「M4 #88」） */
@@ -3402,6 +3425,8 @@ function secretSegments(path: string): string[] {
 
 /** 波かっこの展開の結果の数の上限。超えたら、展開する波かっこを `*`（何にでもなりうる）として照らす */
 const BRACE_EXPANSION_LIMIT = 256;
+/** 波かっこの展開の結果の、文字数の合計の上限（数の上限と同じに扱う） */
+const BRACE_EXPANSION_LENGTH = 1_000_000;
 
 /** `{1..10}`・`{a..e}`・`{01..10..2}` の並び。並びでなければ undefined */
 function braceSequence(body: string): string[] | undefined {
@@ -3427,96 +3452,179 @@ function braceSequence(body: string): string[] | undefined {
   });
 }
 
+/** bash が展開する波かっこ 1 つ（`,` か `..` の区切りがあるもの） */
+type BraceGroup = {
+  readonly open: number;
+  readonly close: number;
+  /** 選択肢の区切りの `,` の位置。空なら並び（values） */
+  readonly commas: readonly number[];
+  readonly values: readonly string[];
+};
+
 /**
- * 語の中で最初の、bash が展開する波かっこ（`,` か `..` の区切りがあるもの。`${` は変数なので除く）。
- * 前の部分・選択肢・後の部分を返し、なければ undefined。区切りのない波かっこ（`{title}`）は文字のまま
+ * 語の中の、bash が展開する波かっこを、書いてある順に返す（入れ子の中も含む。`${` は変数なので除く）。区切りのない
+ * 波かっこ（`{title}`）は文字のまま。かっこの対応は 1 回の走査で求める。count は展開の結果の数（上限を超えたら打ち切る）
  */
-function firstBraceGroup(
-  word: string,
-): { before: string; choices: string[]; after: string } | undefined {
-  for (let open = 0; open < word.length; open++) {
-    if (word[open] !== "{" || word[open - 1] === "$") continue;
-    let depth = 0;
-    const commas: number[] = [];
-    let close = -1;
-    for (let i = open; i < word.length && close === -1; i++) {
-      const c = word[i];
-      if (c === "{") depth++;
-      else if (c === "}" && --depth === 0) close = i;
-      else if (c === "," && depth === 1) commas.push(i);
+function braceGroups(word: string): { readonly groups: BraceGroup[]; readonly count: number } {
+  const over = BRACE_EXPANSION_LIMIT + 1;
+  // product はいまの選択肢の結果の数、sum は前の選択肢までの合計、all は `,` が文字のままだったときの数
+  type Frame = { open: number; commas: number[]; product: number; sum: number; all: number };
+  const frame = (open: number): Frame => ({ open, commas: [], product: 1, sum: 0, all: 1 });
+  const frames: Frame[] = [frame(-1)];
+  const groups: BraceGroup[] = [];
+  const multiply = (into: Frame, count: number) => {
+    into.product = Math.min(over, into.product * count);
+    into.all = Math.min(over, into.all * count);
+  };
+  for (let i = 0; i < word.length; i++) {
+    const c = word[i];
+    const top = frames.at(-1) as Frame;
+    if (c === "{") frames.push(frame(i));
+    else if (c === "," && frames.length > 1) {
+      top.commas.push(i);
+      top.sum = Math.min(over, top.sum + top.product);
+      top.product = 1;
+    } else if (c === "}" && frames.length > 1) {
+      frames.pop();
+      const { open, commas } = top;
+      const variable = word[open - 1] === "$";
+      const values =
+        variable || commas.length > 0 ? [] : (braceSequence(word.slice(open + 1, i)) ?? []);
+      const expands = !variable && commas.length + values.length > 0;
+      if (expands) groups.push({ open, close: i, commas, values });
+      const count = !expands ? top.all : commas.length > 0 ? top.sum + top.product : values.length;
+      multiply(frames.at(-1) as Frame, count);
     }
-    if (close === -1) continue;
-    const body = word.slice(open + 1, close);
-    let choices: string[] | undefined;
-    if (commas.length > 0) {
-      choices = [];
-      let from = open + 1;
-      for (const comma of [...commas, close]) {
-        choices.push(word.slice(from, comma));
-        from = comma + 1;
-      }
-    } else choices = braceSequence(body);
-    if (choices !== undefined)
-      return { before: word.slice(0, open), choices, after: word.slice(close + 1) };
   }
-  return undefined;
+  // 閉じない波かっこは文字のまま
+  const count = frames.reduce((total, { all }) => Math.min(over, total * all), 1);
+  return { groups: groups.sort((a, b) => a.open - b.open), count };
+}
+
+const tooManyBraces = (word: string, count: number): boolean =>
+  count > BRACE_EXPANSION_LIMIT || count * word.length > BRACE_EXPANSION_LENGTH;
+
+/** どの名前にも当たりうるパス（`.` で始まるものと、始まらないもの）。何になるかを決められない語の代わりに照らす（#462） */
+export const ANY_NAMES: readonly string[] = [".*", "[x]*"];
+
+/** 語の波かっこを展開した結果（expandBraces）の数 */
+export function braceFormCount(word: string): number {
+  if (!word.includes("{")) return 1;
+  const { count } = braceGroups(word);
+  return tooManyBraces(word, count) ? 1 : count;
+}
+
+/** 選択肢を並べた波かっこ（`{a,b}`）の展開が上限を超えて、何になるかを決められないか（#462） */
+export function braceListOverflows(word: string): boolean {
+  const { groups, count } = braceGroups(word);
+  return tooManyBraces(word, count) && groups.some((group) => group.commas.length > 0);
+}
+
+/** 展開する波かっこを `*` にした語 */
+export function withoutBraces(word: string): string {
+  let wild = "";
+  let at = 0;
+  for (const { open, close } of braceGroups(word).groups) {
+    if (open < at) continue;
+    wild += `${word.slice(at, open)}*`;
+    at = close + 1;
+  }
+  return wild + word.slice(at);
 }
 
 /**
  * 語の波かっこを bash と同じに展開する（`a.{pem,txt}` → `a.pem`・`a.txt`、`id_rsa{,.pub}` → `id_rsa`・`id_rsa.pub`）。
- * 区切りのない波かっこ（`{title}`）は展開せず文字のまま残す。結果が BRACE_EXPANSION_LIMIT を超えるときは、
- * 展開する波かっこを `*` にした 1 つの語を返す（何にでもなりうるので、秘密らしいファイルに当たりうる側に倒す）
+ * 区切りのない波かっこ（`{title}`）は展開せず文字のまま残す。結果が上限（BRACE_EXPANSION_LIMIT・
+ * BRACE_EXPANSION_LENGTH）を超えるときは、展開する波かっこを `*` にした 1 つの語を返す（何にでもなりうるので、
+ * 秘密らしいファイルに当たりうる側に倒す）。手順は、語の長さと結果の文字数に見合う数で終わる
  */
 export function expandBraces(word: string): string[] {
-  const expand = (text: string): string[] | undefined => {
-    const group = firstBraceGroup(text);
-    if (group === undefined) return [text];
-    const tails = expand(group.after);
-    if (tails === undefined || group.choices.length > BRACE_EXPANSION_LIMIT) return undefined;
-    const words: string[] = [];
-    for (const choice of group.choices) {
-      const heads = expand(choice);
-      if (heads === undefined) return undefined;
-      for (const head of heads)
-        for (const tail of tails) {
-          if (words.length >= BRACE_EXPANSION_LIMIT) return undefined;
-          words.push(`${group.before}${head}${tail}`);
-        }
+  if (!word.includes("{")) return [word];
+  const { groups, count } = braceGroups(word);
+  if (tooManyBraces(word, count)) return [withoutBraces(word)];
+  // 選択肢のある波かっこは入れ子 1 つごとに結果を増やすので、再帰は数の上限より深くならない
+  let next = 0;
+  const expand = (from: number, to: number): string[] => {
+    let words = [""];
+    let at = from;
+    for (let group = groups[next]; group !== undefined && group.open < to; group = groups[next]) {
+      next++;
+      const { open, close, commas, values } = group;
+      const choices = commas.length === 0 ? [...values] : [];
+      let start = open + 1;
+      for (const comma of commas.length === 0 ? [] : [...commas, close]) {
+        choices.push(...expand(start, comma));
+        start = comma + 1;
+      }
+      const before = word.slice(at, open);
+      words = words.flatMap((head) => choices.map((choice) => head + before + choice));
+      at = close + 1;
     }
-    return words;
+    const rest = word.slice(at, to);
+    return words.map((head) => head + rest);
   };
-  const words = expand(word);
-  if (words !== undefined) return words;
-  let wild = word;
-  for (let group = firstBraceGroup(wild); group !== undefined; group = firstBraceGroup(wild))
-    wild = `${group.before}*${group.after}`;
-  return [wild];
+  return expand(0, word.length);
 }
 
 /** 区切りがグロブか。波かっこは展開（expandBraces）した後に照らすので、残った波かっこは文字として扱う */
 const hasGlob = (segment: string): boolean => /[*?[]/.test(segment);
 
-/** グロブの区切り 1 つを正規表現にする */
-function segmentRegExp(glob: string): RegExp {
-  let source = "";
+/**
+ * 並び items が、型 pattern に始めから終わりまで当たるか。`"*"` は 0 個以上、ほかは 1 個に当たる。後戻りするのは最後に見た
+ * `"*"` までなので、手順は多くても 2 つの長さの積で、`"*"` の数や並び方では増えない（docs/decisions.md「#462」）
+ */
+function matchesSequence<T>(
+  pattern: readonly ("*" | ((item: T) => boolean))[],
+  items: ArrayLike<T>,
+): boolean {
+  let p = 0;
+  let star = -1;
+  let resumeAt = 0;
+  for (let i = 0; i < items.length; ) {
+    const part = pattern[p];
+    if (part === "*") {
+      star = p++;
+      resumeAt = i;
+    } else if (part?.(items[i] as T) === true) {
+      p++;
+      i++;
+    } else if (star !== -1) {
+      p = star + 1;
+      i = ++resumeAt;
+    } else return false;
+  }
+  while (pattern[p] === "*") p++;
+  return p === pattern.length;
+}
+
+/** グロブの区切り 1 つに、名前が当たるか。`*` は 0 文字以上、`?` と `[…]` は何かの 1 文字（閉じない `[` は文字のまま） */
+export function matchesGlobSegment(glob: string, name: string): boolean {
+  const parts: ("*" | ((c: string) => boolean))[] = [];
+  const any = () => true;
+  const lastClose = glob.lastIndexOf("]");
   for (let i = 0; i < glob.length; i++) {
     const c = glob[i] as string;
-    if (c === "*") source += ".*";
-    else if (c === "?") source += ".";
-    else if (c === "[") {
-      const end = glob.indexOf("]", i + 1);
-      if (end === -1) source += "\\[";
-      else {
-        source += ".";
-        i = end;
-      }
-    } else source += c.replace(/[.+^$()|{}\\\]]/g, "\\$&");
+    const end = c === "[" && i < lastClose ? glob.indexOf("]", i + 1) : -1;
+    if (c === "*") {
+      if (parts.at(-1) !== "*") parts.push(c);
+    } else if (c === "?") parts.push(any);
+    else if (end !== -1) {
+      parts.push(any);
+      i = end;
+    } else parts.push((other) => other === c);
   }
-  return new RegExp(`^${source}$`, "s");
+  return matchesSequence(parts, name);
 }
 
 /** パターンの区切りの、当たる名前の例（`*`・`?` を `x` にしたもの） */
-const exampleOf = (pattern: string): string => pattern.replace(/\[[^\]]*\]|[*?]/g, "x");
+const exampleOf = (pattern: string, fill = "x"): string => {
+  // 閉じない `[` は文字のまま（最後の `]` より後ろでは探さない）
+  const end = pattern.lastIndexOf("]") + 1;
+  return (
+    pattern.slice(0, end).replace(/\[[^\]]*\]|[*?]/g, fill) +
+    pattern.slice(end).replace(/[*?]/g, fill)
+  );
+};
 
 /**
  * パスの区切り target が、パターンの区切り pattern に当たりうるか。target のグロブは、当たりうるなら当たったとする
@@ -3527,16 +3635,16 @@ function secretSegmentMatches(target: string, pattern: string): boolean {
   // `*` だけの区切りは名指ししていないので、ディレクトリ全体の読み取りと同じく当てない（`cat src/*` など）
   if (target.includes(UNKNOWN_PART) || /^[*?]+$/.test(target)) return false;
   if (!hasGlob(target))
-    return hasGlob(pattern) ? segmentRegExp(pattern).test(target) : target === pattern;
+    return hasGlob(pattern) ? matchesGlobSegment(pattern, target) : target === pattern;
   if (!hasGlob(pattern)) {
     if (pattern.startsWith(".") && !target.startsWith(".")) return false;
-    return segmentRegExp(target).test(pattern);
+    return matchesGlobSegment(target, pattern);
   }
   // どちらもグロブ：片方の例（グロブの部分を埋めたもの）がもう片方に当たれば、当たりうるとする
   const patternExample = exampleOf(pattern);
-  const targetExample = target.replace(/\[[^\]]*\]|[*?]/g, "");
+  const targetExample = exampleOf(target, "");
   if (patternExample.startsWith(".") && !target.startsWith(".")) return false;
-  return segmentRegExp(target).test(patternExample) || segmentRegExp(pattern).test(targetExample);
+  return matchesGlobSegment(target, patternExample) || matchesGlobSegment(pattern, targetExample);
 }
 
 /**

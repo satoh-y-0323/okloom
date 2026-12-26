@@ -73,6 +73,9 @@ test("ファイルの形：誤りを並べる", () => {
     renderRuleChecks({ version: 1, source: ".okloom/rules.md", checks: [base] }),
   );
   assert.ok(ok.ok);
+  // BOM の付いたファイルも同じに読む（パックの確かめと同じ。#462）
+  const text = renderRuleChecks({ version: 1, source: ".okloom/rules.md", checks: [base] });
+  assert.deepEqual(parseRuleChecks(`\uFEFF${text}`), ok);
   const bad = parseRuleChecks(
     JSON.stringify({
       version: 2,

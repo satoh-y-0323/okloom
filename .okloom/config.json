@@ -21,6 +21,8 @@
     "packages/cli/src/gate.samples.e2e.test.ts",
     "packages/cli/src/output-encoding.ts",
     "packages/cli/src/output-encoding.test.ts",
+    "packages/cli/src/shell-writes.ts",
+    "packages/cli/src/text-arguments.ts",
     "packages/cli/src/evaluator.ts",
     "packages/cli/src/evaluator.test.ts",
     "packages/cli/src/evaluator.e2e.test.ts",
@@ -227,7 +229,11 @@
       "packages/cli/src/investigation.ts",
       "packages/cli/src/evidence.ts",
       "packages/cli/src/quality-tool-run.ts",
-      "packages/cli/src/baseline.ts"
+      "packages/cli/src/baseline.ts",
+      "packages/cli/src/testing/run-e2e-fixture.ts",
+      "packages/cli/src/testing/cli-run.ts",
+      "packages/cli/src/testing/fake-claude.ts",
+      "packages/cli/src/testing/fake-gh.ts"
     ]
   },
   "incident": {

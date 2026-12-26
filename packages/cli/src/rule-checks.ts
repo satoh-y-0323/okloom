@@ -205,7 +205,7 @@ export function parseRuleChecks(
 ): { ok: true; value: RuleChecksFile } | { ok: false; problems: string[] } {
   let value: unknown;
   try {
-    value = JSON.parse(text);
+    value = JSON.parse(text.replace(/^\uFEFF/, ""));
   } catch (error) {
     return {
       ok: false,

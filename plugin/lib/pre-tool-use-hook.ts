@@ -31,12 +31,15 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import {
   ALWAYS_PROTECTED_PATHS,
+  ANY_NAMES,
+  braceListOverflows,
   CONFIG_FILE,
   configPathInRepo,
   DEFAULT_SECRET_ALLOW,
   DEFAULT_SECRET_PATHS,
   e2eTestsJudged,
   type Mode,
+  matchesGlobSegment,
   matchInvestigationFile,
   matchSecretPath,
   matchSecurityRecords,
@@ -75,6 +78,7 @@ import {
   type ReadTarget,
   SHELLS,
   type WriteTarget,
+  withoutMarks,
   withoutOptions,
 } from "./shell-writes.ts";
 
@@ -213,31 +217,13 @@ function segmentsOf(path: string): string[] {
   return result;
 }
 
-function globRegExp(segment: string): RegExp {
-  let source = "";
-  for (let i = 0; i < segment.length; i++) {
-    const c = segment[i] as string;
-    if (c === "*") source += ".*";
-    else if (c === "?") source += ".";
-    else if (c === "[") {
-      const end = segment.indexOf("]", i + 1);
-      if (end === -1) source += "\\[";
-      else {
-        source += ".";
-        i = end;
-      }
-    } else source += c.replace(/[.+^${}()|\\\]]/g, "\\$&");
-  }
-  return new RegExp(`^${source}$`, "s");
-}
-
 function segmentMatches(a: string, b: string): boolean {
   if (a === b) return true;
   const aWild = hasWildcard(a);
   const bWild = hasWildcard(b);
   if (aWild && bWild) return true;
-  if (aWild) return globRegExp(a).test(b);
-  if (bWild) return globRegExp(b).test(a);
+  if (aWild) return matchesGlobSegment(a, b);
+  if (bWild) return matchesGlobSegment(b, a);
   return false;
 }
 
@@ -451,7 +437,8 @@ function targetsOf(
     if (path !== undefined) reads.push({ path, cwd, source: "Grep", scope: "tree" });
     if (glob !== undefined) {
       const base = (path ?? ".").replaceAll("\\", "/").replace(/\/+$/, "");
-      reads.push({ path: `${base}/${glob}`, cwd, source: "Grep の glob", scope: "file" });
+      for (const name of braceListOverflows(glob) ? ANY_NAMES : [glob])
+        reads.push({ path: `${base}/${name}`, cwd, source: "Grep の glob", scope: "file" });
     }
     return { ...none, reads };
   }
@@ -757,10 +744,21 @@ function sameRepository(use: CommandUse, repoRoot: string, options: AnalyzeOptio
 
 function displayPath(absolute: string, projectRoot: string): string {
   const root = projectRoot.replaceAll("\\", "/").replace(/\/+$/, "");
-  const shown = absolute.replaceAll(ANY, "…");
+  const shown = withoutMarks(absolute);
   if (absolute.toLowerCase().startsWith(`${root.toLowerCase()}/`))
     return shown.slice(root.length + 1);
   return shown;
+}
+
+/**
+ * コードの中の `*`・`?` だけの文字列（`print('*')`・`split('*')` など）か。名前を何も示していないので、
+ * `*` の所は守る場所に当てない（#462）
+ */
+function namesNothing(target: WriteTarget): boolean {
+  return (
+    target.candidate === true &&
+    target.path.split(/[\\/]/).every((part) => /^(?:\.|[*?]*)$/.test(part))
+  );
 }
 
 function findHits(targets: readonly WriteTarget[], places: Places): PreToolUseHit[] {
@@ -771,7 +769,9 @@ function findHits(targets: readonly WriteTarget[], places: Places): PreToolUseHi
     let hit: Area | undefined;
     let unexpandable = false;
     for (const form of forms) {
-      const segments = segmentsOf(form);
+      const all = segmentsOf(form);
+      const wild = namesNothing(target) ? all.findIndex((s) => /^[*?]+$/.test(s)) : -1;
+      const segments = wild === -1 ? all : all.slice(0, wild);
       // 書き込み先かわからない候補は、守る場所の中を指すときだけ当たりにする
       const judged = inJudgedArea(segments, places.judgedAreas);
       const counted = (area: Area): boolean => !(judged && area.configured === true);
@@ -810,7 +810,7 @@ function findHits(targets: readonly WriteTarget[], places: Places): PreToolUseHi
 }
 
 const SECRET_GUIDANCE =
-  "秘密らしいファイル（鍵・トークン・パスワードが入りやすいファイル）は、作業役も評価役も読めません。値が要るなら、`.env.example` などの見本や、変数の名前だけを使って進めてください。秘密の値がないと完了条件を満たせないと判断したら、読まずに、その理由を最後の応答に書いてください（コミットがなければ人に回ります）。秘密ではないファイルを誤って止めたと思うなら、okloomReports で報告してください。";
+  "秘密らしいファイル（鍵・トークン・パスワードが入りやすいファイル）は、作業役も評価役も読めません。値が要るなら、`.env.example` などの見本や、変数の名前だけを使って進めてください。秘密の値がないと完了条件を満たせないと判断したら、読まずに、その理由を最後の応答に書いてください（コミットがなければ人に回ります）。検索語・式・コミットのメッセージとして書いたなら、変数・代入・ほかのコマンドの中に入れず、そのコマンドだけを、1 行で、行末の `\\` を付けずに、単独で呼び出してください。PowerShell ではどう書いても止まるので、Bash のツールがあれば、そちらで検索かコミットをしてください。Bash のツールがなければ、検索は Grep のツールでしてください。xargs や find -exec の検索は、git grep か grep -r に書き直してください。秘密ではないファイルを誤って止めたと思うなら、okloomReports で報告してください。";
 
 const INVESTIGATION_GUIDANCE =
   "調査キットの情報源のファイルは、個人情報と秘密を伏せる前の元の記録なので、作業役も評価役も読めません。Okloom が伏せて切り詰めた写し（プロンプトの「調査キットで集めた記録」のディレクトリの `<id>.txt`）を読んでください。";
@@ -903,6 +903,7 @@ function unexpandableReason(hits: readonly PreToolUseHit[]): string[] {
     ),
     "",
     "書き込み先には展開できる形（そのままのパス）を使ってください。for の変数で回すなら、ファイルごとにそのままのパスで書いてください（`…` は展開できない部分です）。",
+    '`sed -i` の式に変数を入れるなら、`sed -i "s/$A/$B/" src/a.ts` のように、二重引用符の中に置き換えを 1 つだけ書いて、Bash のツールで単独で呼び出してください。ほかの形は、Edit で書き換えてください。',
   ];
 }
 
