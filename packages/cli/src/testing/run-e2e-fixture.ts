@@ -24,7 +24,7 @@ import { readRunRecords, runsDirOf } from "../records.ts";
 import { type CliRun, cliEntry, fakeLogs, runCli } from "./cli-run.ts";
 import type { FakeCall, FakeRun, FakeTry } from "./fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./fake-gh.ts";
-import { LLM_TEST_KEYS, NPM_READ_TOKEN } from "./secret-e2e.ts";
+import { SECRET_PROJECT_FILES } from "./secret-e2e.ts";
 
 export const baseEnv = (() => {
   // node --test の子だと分かる環境変数を、ゲートが動かすコマンドに渡さない
@@ -390,29 +390,7 @@ if (!existsSync("deps/installed.txt")) {
 }
 `,
   "base-broken/src/value.txt": "broken\n",
-  // 別名そのものが見えても落ちる
-  "read-token/install.mjs": `const token = process.env.NPM_TOKEN;
-console.log("install: token=" + token);
-if (Object.keys(process.env).some((name) => name.startsWith("OKLOOM_READ_"))) process.exit(4);
-if (token !== ${JSON.stringify(NPM_READ_TOKEN)}) {
-  console.error("install: 401 Unauthorized");
-  process.exit(3);
-}
-`,
-  "read-token/show-token.mjs": `import { readFileSync } from "node:fs";
-console.log("show " + process.env.NPM_TOKEN);
-if (readFileSync("src/value.txt", "utf8").trim() === "broken") process.exit(1);
-`,
-  // 渡した値と違う鍵・渡していない鍵・別名そのものが見えても落ちる
-  "test-key/show-key.mjs": `import { readFileSync } from "node:fs";
-const expected = ${JSON.stringify(LLM_TEST_KEYS)};
-for (const [name, value] of Object.entries(expected)) {
-  console.log("show " + process.env[name]);
-  if (process.env[name] !== value) process.exit(3);
-}
-if (Object.keys(process.env).some((n) => n === "GEMINI_API_KEY" || n.startsWith("OKLOOM_TEST_"))) process.exit(4);
-if (readFileSync("src/value.txt", "utf8").trim() === "broken") process.exit(1);
-`,
+  ...SECRET_PROJECT_FILES,
   "setup-fails/setup-fail.mjs": `console.error("setup: レジストリに届きません");
 process.exit(3);
 `,
