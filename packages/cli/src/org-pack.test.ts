@@ -376,6 +376,43 @@ test("パックがない・形が違う・名前が違うときは設定の誤�
   );
 });
 
+test("プロジェクトの設定の書き間違いは、パックがあってもなくても同じ文で知らせる（#462）", () => {
+  const problems = (config: Record<string, unknown>, packs: Record<string, unknown>) => {
+    try {
+      resolve(config, packs);
+      return [];
+    } catch (error) {
+      assert.ok(error instanceof ConfigError);
+      return error.problems;
+    }
+  };
+  const acme = {
+    acme: pack("acme", {
+      secrets: { add: ["*.secret"] },
+      production: { deny: ["deploy"] },
+      protectedPaths: ["contracts/"],
+    }),
+  };
+  const wrong: Record<string, unknown>[] = [
+    { protectedPath: ["x/"] },
+    { protectedPaths: "x/" },
+    { secrets: { paths: ["*.x"] } },
+    { production: { denny: ["x"] } },
+    { budget: { maxCost: 3 } },
+    { modes: { testquality: "observe" } },
+    { sandbox: { denny: [] } },
+    { approval: { ...DEFAULT_APPROVAL, maxFile: 3 } },
+    { poc: { dir: "docs" } },
+    { vulnerabilityAlerts: true },
+  ];
+  for (const extra of wrong) {
+    const alone = problems({ ...project, ...extra }, {});
+    assert.notEqual(alone.length, 0, JSON.stringify(extra));
+    assert.deepEqual(problems({ ...project, ...extra, packs: ["acme"] }, acme), alone);
+  }
+  assert.deepEqual(problems({ ...project, packs: ["acme"] }, acme), []);
+});
+
 test("版の固定：固定した版の写しを読み、固定がなければ 1 つの版だけ読んで警告する（M7 #237）", () => {
   const two = {
     "acme@1.0.0": pack("acme", { protectedPaths: ["old/"] }),

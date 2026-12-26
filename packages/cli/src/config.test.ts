@@ -22,6 +22,7 @@ import {
   isProtectedPath,
   isSecretSafeCommand,
   isTestPath,
+  matchesGlobSegment,
   matchInvestigationFile,
   matchSecretPath,
   matchSecurityRecords,
@@ -655,14 +656,20 @@ test("isEvidencePath はリポジトリのルートからのパスが、プロ�
   assert.equal(isEvidencePath(config, ".", "E2E-Results/junit.xml"), false);
 });
 
-test("isProtectedPath は / で終わるものをディレクトリ、ほかを 1 つのファイルとして扱う", () => {
-  const result = validateConfig({ ...minimal, protectedPaths: ["e2e/", "package.json"] });
+test("isProtectedPath はそのファイルと、ディレクトリの中のすべてに当たる。終わりの / はなくてもよい（#462）", () => {
+  const result = validateConfig({
+    ...minimal,
+    protectedPaths: ["e2e/", "contracts", "package.json"],
+  });
   assert.ok(result.ok);
   const { config } = result;
   assert.equal(isProtectedPath(config, ".okloom/config.json"), true);
   assert.equal(isProtectedPath(config, "e2e/tasks.spec.ts"), true);
   assert.equal(isProtectedPath(config, "e2e\\tasks.spec.ts"), true);
   assert.equal(isProtectedPath(config, "./package.json"), true);
+  assert.equal(isProtectedPath(config, "contracts/v1/api.yaml"), true);
+  assert.equal(isProtectedPath(config, "contracts"), true);
+  assert.equal(isProtectedPath(config, "contracts-old/api.yaml"), false);
   assert.equal(isProtectedPath(config, "src/package.json"), false);
   assert.equal(isProtectedPath(config, "e2e-old/x.ts"), false);
   assert.equal(isProtectedPath(config, "src/app.ts"), false);
@@ -913,7 +920,7 @@ test("tests：E2E 以外のテストの置き場所を読み、isTestPath は e2
 test("tests：ワイルドカードを区切りと大文字小文字によらず照らし、tests のほかには書かせない（M6 #222）", () => {
   const result = validateConfig({
     ...minimal,
-    tests: ["src/**/*.test.ts", "lib/*_test.py", "spec/**/"],
+    tests: ["src/**/*.test.ts", "lib/*_test.py", "spec/**/", "packages/*/checks"],
   });
   assert.ok(result.ok);
   const config = result.config;
@@ -924,6 +931,7 @@ test("tests：ワイルドカードを区切りと大文字小文字によらず
     "./src/x.test.ts",
     "lib/a_test.py",
     "spec/a/b.rb",
+    "packages/a/checks/x/y.ts",
   ]) {
     assert.equal(isTestPath(config, path), true, path);
   }
@@ -934,6 +942,8 @@ test("tests：ワイルドカードを区切りと大文字小文字によらず
     "lib/a/b_test.py",
     "lib/a_test.pyc",
     "spec",
+    "packages/a/b/checks/x.ts",
+    "lib/a_test.py/x.py",
   ]) {
     assert.equal(isTestPath(config, path), false, path);
   }
@@ -942,6 +952,12 @@ test("tests：ワイルドカードを区切りと大文字小文字によらず
   assert.ok(dotted.ok);
   assert.equal(isTestPath(dotted.config, "a+b/c.(x).ts"), true);
   assert.equal(isTestPath(dotted.config, "aab/c.(x).ts"), false);
+
+  // `*` と `**` がいくつ並んでも終わる（#462）
+  const many = validateConfig({ ...minimal, tests: [`${"**/*a*a*a/".repeat(30)}x.ts`] });
+  assert.ok(many.ok);
+  assert.equal(isTestPath(many.config, `${"aaaa/".repeat(60)}y.ts`), false);
+  assert.equal(isTestPath(many.config, `${"aaaa/".repeat(60)}x.ts`), true);
 
   const problems = problemsOf({
     ...minimal,
@@ -1159,6 +1175,22 @@ test("matchSecretPath：tree（ディレクトリとその下を読む）は、�
   assert.equal(matchSecretPath(defaultSecrets, ".", "tree"), null);
 });
 
+test("matchesGlobSegment：`*` が多くても終わり、記号は文字のまま照らす（#462）", () => {
+  const cases: [string, string, boolean][] = [
+    ["*", "", true],
+    ["a*c", "abbc", true],
+    ["a*c", "abcd", false],
+    ["?.ts", "a.ts", true],
+    ["[ab].ts", "b.ts", true],
+    ["a+(b)", "a+(b)", true],
+    ["*a".repeat(500), "a".repeat(500), true],
+    [`${"*a".repeat(500)}b`, "a".repeat(1000), false],
+    [`${"*".repeat(2000)}.pem`, `${"x".repeat(1000)}.key`, false],
+  ];
+  for (const [glob, name, expected] of cases)
+    assert.equal(matchesGlobSegment(glob, name), expected, `${glob.slice(0, 20)} ${name}`);
+});
+
 test("expandBraces：bash と同じに、区切りのある波かっこだけを展開する", () => {
   const cases: [string, string[]][] = [
     ["a.{pem,txt}", ["a.pem", "a.txt"]],
@@ -1182,6 +1214,12 @@ test("expandBraces：bash と同じに、区切りのある波かっこだけを
   // 上限を超える展開は、展開する波かっこを `*` にした 1 つの語にする
   assert.deepEqual(expandBraces("x{1..100000}.pem"), ["x*.pem"]);
   assert.deepEqual(expandBraces("{a,b}{1..20}{1..20}"), ["***"]);
+  // 閉じない波かっこ・深い入れ子・長い並びでも終わる（#462）
+  const n = 50_000;
+  assert.deepEqual(expandBraces("{".repeat(n)), ["{".repeat(n)]);
+  assert.deepEqual(expandBraces("{a,b}".repeat(n)), ["*".repeat(n)]);
+  assert.deepEqual(expandBraces("{a,".repeat(n) + "}".repeat(n)), ["*"]);
+  assert.deepEqual(expandBraces(`${"{".repeat(n)}a,b${"}".repeat(n)}`).length, 2);
 });
 
 test("matchSecretPath：区切りのない波かっこは文字として、区切りのある波かっこは展開して照らす", () => {

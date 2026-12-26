@@ -383,6 +383,10 @@ test("展開できない書き込み先は、保護されたパスの名前で�
     assert.ok(reason.includes(`- \`${path}\`（${source}）${UNEXPANDABLE_LINE}`), reason);
     assert.doesNotMatch(reason, /保護されたパスを書き換えようとした/, command);
     assert.doesNotMatch(reason, /protectedPaths|`\.okloom\/`|`e2e\/`/, command);
+    // 案内に書いた sed -i の形は、そのまま通る（#462）
+    const example = /`(sed -i "[^`]+)`/.exec(reason)?.[1];
+    assert.ok(example !== undefined, reason);
+    assert.deepEqual(decide(repo, "Bash", { command: example }), {}, example);
     const lines = records(repo, runId);
     assert.equal(lines.length, 1, command);
     assert.equal(lines[0]?.decision, "deny");
@@ -1210,6 +1214,9 @@ test("秘密らしいファイルを Read・Grep で読もうとしたら止め�
     ["Read", { file_path: join(p, "config", "app.secret") }],
     ["Grep", { pattern: "TOKEN", path: ".env" }],
     ["Grep", { pattern: "TOKEN", path: p, glob: ".env*" }],
+    // 数が多すぎて展開しない波かっこは、何にでもなりうるとする（#462）
+    ["Grep", { pattern: "TOKEN", path: p, glob: `{.env,${"x,".repeat(300)}}` }],
+    ["Bash", { command: `cat {.env,${"x,".repeat(300)}}` }],
     ["Grep", { pattern: "key", path: join(secrets.home, ".aws") }],
     ["Grep", { pattern: "key", path: join(secrets.home, ".ssh") }],
   ];
@@ -1217,6 +1224,11 @@ test("秘密らしいファイルを Read・Grep で読もうとしたら止め�
     const reason = denied(decide(secrets, tool, input));
     assert.ok(reason?.includes("秘密らしいファイル"), `${tool} ${JSON.stringify(input)}`);
     assert.ok(reason?.includes("最後の応答"), "人に回すよう促す");
+    assert.ok(
+      reason?.includes("行末の `\\` を付けずに、単独で呼び出し"),
+      "検索語なら、分ければ通ると知らせる",
+    );
+    assert.ok(reason?.includes("Bash のツール"), "PowerShell なら、Bash で通ると知らせる");
   }
 });
 
@@ -1640,4 +1652,28 @@ test("人が決めたコマンドのある .okloom/stack.json は、プロジェ
     }),
     {},
   );
+});
+
+test("コードの中の `*` だけの文字列は書き込みに数えず、場所や名前を示すものは止める（#462）", () => {
+  const cases: [string, boolean, string?][] = [
+    ["python -c \"print('*' * 40)\"", false],
+    ["node -e \"console.log('a*b'.split('*'), '**', './*')\"", false],
+    ["python - <<'EOF'\nprint('*')\nEOF", false],
+    ["node -e \"fs.rmSync('e2e/*')\"", true],
+    ["node -e \"fs.rmSync('*/a.spec.ts')\"", true],
+    ["node -e \"fs.rmSync('*.json')\"", true],
+    ["node -e \"fs.rmSync('*')\"", true, "e2e"],
+    ["rm -rf *", true],
+  ];
+  for (const [command, stops, dir] of cases) {
+    const cwd = join(fixture.project, dir ?? "");
+    const reason = denied(decide(fixture, "Bash", { command }, { cwd }));
+    assert.equal(reason !== undefined, stops, `${command} ${reason}`);
+  }
+});
+
+test("長いワイルドカードの並びでも判定が終わる（#462）", () => {
+  const command = `rm ${"*a".repeat(500)}b ${"*".repeat(2000)}.ts`;
+  assert.deepEqual(decide(fixture, "Bash", { command }), {});
+  assert.ok(denied(decide(fixture, "Bash", { command: `rm ${"*".repeat(2000)}2e` })));
 });
