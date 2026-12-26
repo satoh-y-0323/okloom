@@ -137,6 +137,14 @@ test("並べた Issue の結末を、実行記録から 1 行で示す（M5 #168
     formatIssueOutcome(1, record({ merge: merge("unknown") }), 1),
     /自動マージされたかを確かめられず、人に回しました/,
   );
+  assert.match(
+    formatIssueOutcome(
+      1,
+      record({ stop: null, merge: merge("stopped", { reason: "PR が閉じられていました" }) }),
+      0,
+    ),
+    /PR を作りました（自動マージをやめました：PR が閉じられていました）/,
+  );
   // 検証を動かせなかったときは、落ちたと書かない
   assert.match(
     formatIssueOutcome(1, record({ merge: merge("base_failed", { afterMerge: null }) }), 1),

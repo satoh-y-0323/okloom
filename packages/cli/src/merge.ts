@@ -624,6 +624,11 @@ export type AutoMergeOptions = {
    * ないので、結果の読み直しを待つかどうかだけに使う（#467）
    */
   readonly confirmedStop?: (() => string | null) | undefined;
+  /**
+   * 緊急停止を理由に自動マージを止めると決めたときに呼ぶ。合図を見つけても、人が閉じた・別の形でマージしたなど、ほかの
+   * 理由で終わるときは呼ばない（#467）
+   */
+  readonly halted?: (() => void) | undefined;
   /** マージの結果を読み直すときに待つ時計。省略時は本物 */
   readonly clock?: Clock;
   /**
@@ -857,6 +862,7 @@ async function mergeRounds(
       readonly error?: string;
     },
   ): MergeRecord => {
+    options.halted?.();
     record({ ...round, outcome: "stopped" });
     output.stdout(`緊急停止の合図があったので、自動マージを止めて PR を人に回します\n`);
     try {
@@ -892,7 +898,7 @@ async function mergeRounds(
     const { issueNumber } = options;
     const writes: [string, () => void][] = [
       [
-        `Issue #${issueNumber} に ${LABEL_NEEDS_HUMAN} を付けられませんでした。次の okloom run が取り込み直すことがあるので、PR の状態を見て、マージ済みなら Issue を閉じ、そうでなければこのラベルを付けてください`,
+        `Issue #${issueNumber} に ${LABEL_NEEDS_HUMAN} を付けられませんでした。次の okloom run が取り込み直すことがあるので、PR の状態と中身を確かめ、片付いていれば Issue を閉じ、そうでなければこのラベルを付けてください`,
         () => forge.editLabels(issueNumber, { add: [LABEL_NEEDS_HUMAN] }),
       ],
     ];

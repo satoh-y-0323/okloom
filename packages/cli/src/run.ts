@@ -1501,7 +1501,7 @@ export function formatIssueOutcome(
                   ? "PR を作りましたが、自動マージされたかを確かめられず、人に回しました"
                   : record.stop !== null
                     ? "PR を作りました（緊急停止で自動マージを止めました）"
-                    : "PR を作りました（人が自動マージを止めました）";
+                    : `PR を作りました（自動マージをやめました${merge.reason === null ? "" : `：${merge.reason}`}）`;
       return `Issue #${number}: ${what}: ${record.pullRequest ?? ""}${where}${tail}`;
     }
     case "needs_human":
@@ -4186,8 +4186,10 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
 
   // 自動マージ（decisions.md M2 #57）。PR が開いている間は Issue を取り込み直さないので、印は先に外してよい
   let exitCode = 0;
-  /** 自動マージの途中で見つけた緊急停止 */
+  /** 自動マージを止めた緊急停止 */
   const found: { stop: StopRecord | null } = { stop: null };
+  /** 最後に見つけた合図。止めた理由になったとき（halted）だけ found に移す */
+  let seen: StopRecord | null = null;
   /** 記録を書けないまま、無人でマージしない */
   const leaveToHuman = (problem: LogWriteError): void => {
     exitCode = 1;
@@ -4233,8 +4235,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
         timing: context.timing,
         keep: (merge) => {
           // 監査ログが途中で読んでも、止めた理由が欠けないようにする
-          const stop = merge.status === "stopped" ? found.stop : null;
-          log.keep(stop === null ? { merge } : { merge, stop });
+          log.keep(found.stop === null ? { merge } : { merge, stop: found.stop });
         },
         e2eTurn: context.e2eTurn,
         locks: context.locks,
@@ -4245,12 +4246,15 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
           settings: context.config.sandbox,
         },
         stop: () => {
-          found.stop = context.stopGuard("merge");
-          return found.stop === null ? null : formatStopReason(found.stop);
+          seen = context.stopGuard("merge");
+          return seen === null ? null : formatStopReason(seen);
         },
         confirmedStop: () => {
-          found.stop = confirmedStopOf(context.stopGuard("merge"));
-          return found.stop === null ? null : formatStopReason(found.stop);
+          seen = confirmedStopOf(context.stopGuard("merge"));
+          return seen === null ? null : formatStopReason(seen);
+        },
+        halted: () => {
+          found.stop = seen;
         },
       });
     } catch (error) {
@@ -4263,12 +4267,8 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   } else if (merge !== null) {
     log.keep({ merge });
     if (merge.status === "base_failed" || merge.status === "unknown") exitCode = 1;
-    if (merge.status === "stopped" && found.stop !== null) {
-      // PR は人に回した（merge.ts）。実行は PR を作ったまま、止めたことを結末と一緒に残す
-      exitCode = STOP_EXIT_CODE;
-    } else {
-      found.stop = null;
-    }
+    // PR は人に回した（merge.ts）。実行は PR を作ったまま、止めたことを結末と一緒に残す
+    if (found.stop !== null) exitCode = STOP_EXIT_CODE;
     if (merge.mergeCommit !== null) {
       await closeMergedIssue(
         forge,

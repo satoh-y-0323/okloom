@@ -28,6 +28,7 @@ import { UnsafePathError } from "./safe-write.ts";
 import { confirmedStopOf, createStopGuard, formatStopReason, type StopReader } from "./stop.ts";
 import { failRecordWrites } from "./testing/fail-log-writes.ts";
 import { fakeClock } from "./testing/fake-clock.ts";
+import { issueDigest } from "./trust.ts";
 
 const root = mkdtempSync(join(tmpdir(), "okloom-merge-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -500,6 +501,119 @@ test("自動マージ：共有の順番の印を消せなくても、決まっ�
   assert.match(errors.join(""), /順番の印を消せませんでした.*ENOSPC/);
   assert.equal(existsSync(join(place, "merge.lock")), false);
   rmSync(place, { recursive: true });
+});
+
+test("マージの操作を送った後の結末：緊急停止と記録するのは、それで止めたときだけ。成功で返っても開いたままなら unknown（#467）", async (t) => {
+  const place = mkdtempSync(join(tmpdir(), "okloom-merge-after-"));
+  t.after(() => rmSync(place, { recursive: true, force: true }));
+  const repo = join(place, "repo");
+  const remote = join(place, "remote.git");
+  const run = (args: string[], cwd = repo): string => {
+    const who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    const result = spawnSync("git", [...who, "-c", "commit.gpgsign=false", ...args], {
+      cwd,
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+    return result.stdout.trim();
+  };
+  run(["init", "--quiet", "--bare", remote], place);
+  run(["init", "--quiet", "-b", "main", repo], place);
+  mkdirSync(join(repo, ".okloom"));
+  const config = {
+    version: 1,
+    issueLabels: ["okloom"],
+    check: { commands: ["node --version"] },
+    e2e: { commands: ["node --version"], evidence: ["e2e-results/"] },
+    approval: { maxChangedFiles: 10, maxChangedLines: 300 },
+  };
+  writeFileSync(join(repo, ".okloom", "config.json"), JSON.stringify(config));
+  run(["add", "-A"]);
+  run(["commit", "--quiet", "-m", "base"]);
+  run(["remote", "add", "origin", remote]);
+  run(["push", "--quiet", "origin", "main"]);
+  run(["checkout", "--quiet", "-b", "okloom/issue-1-run"]);
+  writeFileSync(join(repo, "a.txt"), "a\n");
+  run(["add", "-A"]);
+  run(["commit", "--quiet", "-m", "change"]);
+  const commit = run(["rev-parse", "HEAD"]);
+  const issue = { title: "t", body: "b", state: "OPEN", labels: [] };
+
+  /** failed：マージの操作が失敗で返る。reads：その後の PR の読み取りごとの状態（最後のものが続く） */
+  const outcomeOf = async (
+    failed: boolean,
+    stop: string | null,
+    reads: readonly Partial<PullRequestView>[],
+  ) => {
+    let sent = false;
+    let read = 0;
+    let halted = 0;
+    const comments: string[] = [];
+    const issueLabels: string[] = [];
+    const result = await autoMerge({
+      runId: "run-a",
+      runDir: place,
+      repoRoot: repo,
+      worktree: repo,
+      projectDir: ".",
+      baseBranch: "main",
+      branch: "okloom/issue-1-run",
+      headCommit: commit,
+      issueNumber: 1,
+      issueDigest: issueDigest(issue as never),
+      issueAnswers: [],
+      pullRequest: "pr",
+      e2e: { passedCommands: 1, evidenceFiles: 1 },
+      recordedBaseline: null,
+      baseRewrites: null,
+      judgedE2eTests: [],
+      trailers: "",
+      env: process.env,
+      timing: { pollMs: 1, timeoutMs: 60_000, issueCloseTimeoutMs: 1 },
+      clock: fakeClock(),
+      stop: () => null,
+      confirmedStop: () => stop,
+      halted: () => halted++,
+      output: { stdout: () => {}, stderr: () => {} },
+      forge: {
+        ci: { requiredStatusChecks: () => [], definitions: GITHUB_ACTIONS, workflowRuns: () => [] },
+        issueContent: () => issue,
+        viewPullRequest: () => {
+          const now = sent ? reads[Math.min(read++, reads.length - 1)] : {};
+          return view({ headRefOid: commit, checks: [], ...now });
+        },
+        mergePullRequest: () => {
+          sent = true;
+          if (failed) throw new ForgeError("HTTP 502");
+        },
+        editLabels: (_: number, { add }: { add: string[] }) => issueLabels.push(...add),
+        addPullRequestLabels: () => {},
+        commentPullRequest: (_: string, body: string) => comments.push(body),
+      },
+    } as unknown as AutoMergeOptions);
+    return { result, halted, issueLabels, comment: comments.join("\n") };
+  };
+
+  const closed = await outcomeOf(true, "合図", [{}, { state: "CLOSED" }]);
+  assert.deepEqual([closed.result.status, closed.halted], ["stopped", 0], closed.comment);
+  assert.match(closed.result.reason ?? "", /閉じられていました/);
+
+  const other = { state: "MERGED", headRefOid: "b".repeat(40), mergeCommit: "c".repeat(40) };
+  const elsewhere = await outcomeOf(true, "合図", [{}, other]);
+  assert.deepEqual([elsewhere.result.status, elsewhere.halted], ["stopped", 0]);
+  assert.equal(elsewhere.result.mergeCommit, null);
+  assert.deepEqual(elsewhere.issueLabels, ["okloom:needs-human"]);
+  assert.match(elsewhere.comment, /違う形でマージされていました/);
+
+  const stopped = await outcomeOf(true, "合図", [{}]);
+  assert.deepEqual([stopped.result.status, stopped.halted], ["stopped", 1]);
+  assert.equal(stopped.result.reason, "合図");
+
+  const queued = await outcomeOf(false, null, [{}]);
+  assert.deepEqual([queued.result.status, queued.halted], ["unknown", 0]);
+  assert.match(queued.result.reason ?? "", /受け付けられましたが、PR はまだマージされていません/);
+  assert.deepEqual(queued.issueLabels, ["okloom:needs-human"]);
+  assert.match(queued.comment, /マージキューに入っているか/);
 });
 
 test("マージの後は、どの例外でも、確かめられなかったこととマージのコミットを残す（#461）", async () => {

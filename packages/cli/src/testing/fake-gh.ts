@@ -72,8 +72,7 @@
  * 状態の issueEdits で、ほかの人が Issue の題名や本文、replies のコメントを書き換えたり消したりしたことにできる
  * （取り込んだ後の書き換えの試験）。addLabels で、ほかの人が Issue にラベルを付けたことにも、close で閉じたことにもできる。
  * 状態の failOnce で、引数が決まった並びで始まる次の呼び出しを、決まったエラー出力と終了コードで 1 回だけ失敗させる
- * （自動マージの途中の失敗の試験）。状態の loseMergeReply で、pr merge がマージした後に失敗で返り、queueMerge で、
- * マージせずに成功で返る。
+ * （自動マージの途中の失敗の試験）。状態の loseMergeReply で、pr merge がマージした後に失敗で返る。
  *
  * origin は手元の bare リポジトリ（パス）であること。状態の読み書きは、同時に動く複数のランナーから
  * 呼ばれても壊れないよう、状態の隣の <状態>.lock で 1 つずつにする（state-lock.ts）。
@@ -273,11 +272,7 @@ export type FakeGhState = {
   loseMergeReply?: {
     stderr: string;
     failNextViews?: number;
-    /** マージしたときの head をこのコミットにする（ほかの人が先に別の head をマージしていた） */
-    mergedHead?: string;
   };
-  /** 次の pr merge が、マージせずに成功で返る（マージキューに入っただけ。#467）。使ったら消す */
-  queueMerge?: boolean;
   /**
    * リポジトリの既定のブランチ。無ければ main。PR の `Closes #<番号>` は、ここへのマージでだけ効く。
    * `gh repo view --json defaultBranchRef` もこれを返す
@@ -904,11 +899,6 @@ function handle(statePath: string): void {
       if (moved.status !== 0) fail("raceBeforeMerge のコミットにベースを進められません");
       delete state.raceBeforeMerge;
     }
-    if (state.queueMerge === true) {
-      delete state.queueMerge;
-      writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
-      return;
-    }
     const base = remoteRef(pr.base);
     const tree = mergedTree(base, head);
     if (tree === null) {
@@ -946,8 +936,7 @@ function handle(statePath: string): void {
     const lost = state.loseMergeReply;
     if (lost !== undefined) {
       delete state.loseMergeReply;
-      const { stderr, failNextViews = 0, mergedHead } = lost;
-      if (mergedHead !== undefined) pr.mergedHeadCommit = mergedHead;
+      const { stderr, failNextViews = 0 } = lost;
       state.failOnce = [
         ...(state.failOnce ?? []),
         ...Array.from({ length: failNextViews }, () => ({

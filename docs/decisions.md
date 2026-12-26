@@ -3570,7 +3570,7 @@ CI を待つ間に人が Issue にしたことをマージの前に確かめ、�
 | PR が閉じられていたとき | `stopped` と記録して終える | 人が決めたので、することがない |
 | 判定と違う head かベースでマージされていたとき | `stopped` と記録し、PR にコメントして、Issue に `okloom:needs-human` を付ける | 判定していない中身が入ったことを人に知らせ、Issue を取り込み直さない |
 | `unknown` の後 | PR に `okloom:needs-review` とコメント、Issue に `okloom:needs-human` を付け、終了コード 1 にする。3 つは別々に試し、書けなければ標準エラーに人がすることを出す | マージ済みで Issue だけが開いていると、次の実行が同じ Issue を取り込み直すため |
-| 緊急停止 | マージの操作の前は、合図を読めなければ止まる。操作の後の読み直しでは、手元の停止のファイルか、実際に読めた停止の Issue があるときだけ、待たずにあと 1 回だけ読んで終える。止めた理由は、マージの結末と一緒に記録する | 操作の後は止めるものがなく、合図も読めないほどの接続の失敗こそ、待って確かめる場面だから |
+| 緊急停止 | マージの操作の前は、合図を読めなければ止まる。操作の後の読み直しでは、手元の停止のファイルか、実際に読めた停止の Issue があるときだけ、待たずにあと 1 回だけ読んで終える。止めた理由は、マージの結末と一緒に記録する。合図を見つけても、PR が閉じられたか違う形でマージされていたと分かれば、緊急停止とは記録しない | 操作の後は止めるものがなく、合図も読めないほどの接続の失敗こそ、待って確かめる場面だから |
 | 記録の順番 | 結末を `run.json` に残してから、マージの順番の印を放す | 次の実行が進む前に事実を残す |
 | 数え方 | `unknown` の実行の PR がマージされていれば、`okloom metrics` は結末と判断した側を `unknown` に数え（JSON の版は 7）、部署と会社の集計のマージの数には入れない。原因は `merge.unknown` | Okloom と人のどちらがマージしたか分からないものを、どちらかに数えない |
 | PR のベース | 待つ間に PR のベースが変えられていたら、マージせずにやめる | 判定したのは元のベースへの変更だけ |
@@ -3582,7 +3582,7 @@ CI を待つ間に人が Issue にしたことをマージの前に確かめ、�
 
 レビューの指摘で、成功で返ったときの照合・`locked`・違う形のマージの知らせ・緊急停止の合図の分け方を、同じ日に足した。
 
-確かめ：`merge.test.ts`（読み直しの場合分けと、緊急停止・接続の失敗を偽の時計で、記録と印の順番、長いパスの worktree）・`trust.test.ts`・`approval.test.ts`・`github.test.ts`・`gitlab.test.ts`・`metrics.test.ts`・`summary.test.ts`。通しは `merge-escalate.e2e.test.ts`・`merge.e2e.test.ts`・`merge-order.e2e.test.ts`（成功で返っても開いたまま・違う head でマージされていた、も）・`parallel-limits.e2e.test.ts`（`unknown` の後にほかの Issue が進み、次の実行が取り込み直さない）・`run-gitlab.e2e.test.ts`・`run-trust.e2e.test.ts`。
+確かめ：`merge.test.ts`（読み直しの場合分けと、緊急停止・接続の失敗を偽の時計で、成功で返っても開いたまま・閉じられた・違う形でマージされていた・緊急停止の結末を本物の git と置き場所の代わりで、記録と印の順番、長いパスの worktree）・`trust.test.ts`・`approval.test.ts`・`github.test.ts`・`gitlab.test.ts`・`metrics.test.ts`・`summary.test.ts`。通しは `merge-escalate.e2e.test.ts`・`merge.e2e.test.ts`・`merge-order.e2e.test.ts`・`parallel-limits.e2e.test.ts`（`unknown` の後にほかの Issue が進み、次の実行が取り込み直さない）・`run-gitlab.e2e.test.ts`・`run-trust.e2e.test.ts`。
 
 限界：置き場所に届かず Issue のラベルも付けられなければ、次の実行が取り込み直すことがある。標準エラーの案内に従って人が付ける。0.4.3 までの Okloom で `okloom metrics` などを動かすと、`unknown` の実行記録は読めないものとして理由付きで飛ばす。
 

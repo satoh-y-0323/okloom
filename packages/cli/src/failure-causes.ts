@@ -164,7 +164,7 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "merge.checks_failed": "自動マージ：CI のチェックが落ちた",
   "merge.timeout": "自動マージ：待ち時間の上限に達した",
   "merge.error": "自動マージ：gh か git が失敗した",
-  "merge.unknown": "自動マージ：マージの操作が失敗で返り、マージされたかが分からない",
+  "merge.unknown": "自動マージ：マージの操作の後に読み直しても、マージされたと分からない",
   "merge.base_failed": "自動マージ：マージ後のベースブランチの検証で落ちた",
   "grading.checks_failed":
     "採点：結末は合ったが、正解の確かめ方で落ちた（検証の見落としか、事例の誤り）",
