@@ -36,6 +36,9 @@ export const CACHE_FAILURE_KIND = "sandbox_cache_unusable";
 /** コマンドの出力のログを書けなかった（safe-write.ts の LogWriteError。#461） */
 export const LOG_FAILURE_KIND = "log_unwritable";
 
+/** 同じ実行の中で使えていたサンドボックスを使えなくなった（sandbox.ts の SandboxLostError。#461） */
+export const SANDBOX_LOST_KIND = "sandbox_lost";
+
 /** 隔離の回数に数える種類 */
 export const QUARANTINE_KINDS: readonly string[] = [
   "crashed",
@@ -43,6 +46,7 @@ export const QUARANTINE_KINDS: readonly string[] = [
   SETUP_FAILURE_KIND,
   CACHE_FAILURE_KIND,
   LOG_FAILURE_KIND,
+  SANDBOX_LOST_KIND,
 ];
 
 /** この回数続けて戻ったら隔離する */

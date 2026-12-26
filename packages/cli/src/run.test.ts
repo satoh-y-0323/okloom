@@ -231,3 +231,11 @@ test("既定のブランチへの自動マージで、待つ上限を過ぎて�
   assert.deepEqual([unknown.waitedMs, unknown.closed], [0, [6]]);
   assert.match(unknown.stdout, /既定のブランチを読めず/);
 });
+
+test("自動マージした後の Issue を、ディスクの側の理由で閉じられなくても、マージの結果は変えず人に知らせる（#461）", async () => {
+  const { closed, stderr } = await closeAfterMerge(null, () => {
+    throw Object.assign(new Error("full"), { code: "ENOSPC" });
+  });
+  assert.deepEqual(closed, []);
+  assert.match(stderr, /マージした Issue #6 を閉じられませんでした.*ENOSPC/);
+});

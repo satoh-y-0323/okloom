@@ -570,6 +570,23 @@ test("macOS では、印の違反が届くまで待つ。届かなければ、�
   assert.ok(never.record().unverified.some((text) => text.includes("読めているか")));
 });
 
+test("macOS で印を起こせずに例外になっても、srt を片付け、確かめられなかったことを残す（#461）", async () => {
+  const fake = fakeSrt(() => {});
+  const manager = fake.srt.SandboxManager;
+  const { wrapWithSandbox } = manager;
+  let resets = 0;
+  manager.reset = async () => void resets++;
+  const session = await openFake(fake.srt, "darwin");
+  await session.wrapper("check", dir)?.wrap("check command");
+  manager.wrapWithSandbox = async (...args) => {
+    if (args[4]?.commandText === "okloom-sandbox-mark") throw new Error("起こせない");
+    return wrapWithSandbox(...args);
+  };
+  assert.equal(await session.close(), null);
+  assert.equal(resets, 1);
+  assert.ok(session.record().unverified.some((text) => text.includes("読めているか")));
+});
+
 /** 印のコマンドが本当に動いたときだけ、印の違反を届ける偽の srt */
 function markingSrt(place: string) {
   const fake = fakeSrt(() => {});

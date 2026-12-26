@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { ciProgress, judgeCiExpectation } from "./ci-expectation.ts";
 import type { PullRequestView } from "./forge.ts";
 import {
+  type AutoMergeOptions,
   acquireMergeLock,
+  autoMerge,
   DEFAULT_MERGE_TIMING,
   formatMergeTimeoutHeadline,
   mergeTimingFromEnv,
@@ -270,14 +272,47 @@ test("マージの順番：印を書けなければ、持ち主を読めない�
   const lockPath = join(mkdtempSync(join(tmpdir(), "okloom-merge-full-")), "merge.lock");
   const restore = failRecordWrites(/"nonce"/);
   try {
-    await assert.rejects(acquireMergeLock(lockPath, "run-a", { pollMs: 1, timeoutMs: 1 }), {
-      code: "ENOSPC",
-    });
+    await assert.rejects(
+      acquireMergeLock(lockPath, "run-a", { pollMs: 1, timeoutMs: 1 }),
+      /順番の印（merge\.lock）を書けませんでした（ENOSPC）/,
+    );
   } finally {
     restore();
   }
   assert.equal(existsSync(lockPath), false);
   rmSync(dirname(lockPath), { recursive: true });
+});
+
+test("自動マージ：共有の順番の印を消せなくても、決まった結末を返す（#461）", async () => {
+  const place = mkdtempSync(join(tmpdir(), "okloom-merge-release-"));
+  const runDir = join(place, "runs", "run-a");
+  mkdirSync(runDir, { recursive: true });
+  const errors: string[] = [];
+  const locks = {
+    where: () => "共有の印",
+    holder: () => undefined,
+    tryTake: () => ({
+      kind: "taken",
+      release: async () => {
+        throw Object.assign(new Error("full"), { code: "ENOSPC" });
+      },
+    }),
+  };
+  const result = await autoMerge({
+    runId: "run-a",
+    runDir,
+    pullRequest: "pr",
+    stop: () => "止める合図",
+    locks,
+    timing: { pollMs: 1, timeoutMs: 1000, issueCloseTimeoutMs: 1 },
+    forge: { addPullRequestLabels: () => {}, commentPullRequest: () => {} },
+    output: { stdout: () => {}, stderr: (text: string) => errors.push(text) },
+  } as unknown as AutoMergeOptions);
+  assert.equal(result.status, "stopped");
+  assert.equal(result.reason, "止める合図");
+  assert.match(errors.join(""), /順番の印を消せませんでした.*ENOSPC/);
+  assert.equal(existsSync(join(place, "merge.lock")), false);
+  rmSync(place, { recursive: true });
 });
 
 test("マージの順番：止まった実行（もういないプロセス）の印は消して取り直す", async () => {

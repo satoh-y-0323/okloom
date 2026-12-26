@@ -26,7 +26,9 @@ import { isLink } from "./real-path.ts";
 import {
   appendInside,
   copyInside,
+  createLockFile,
   freshDirInside,
+  LogWriteError,
   linkInside,
   makeDirInside,
   openLog,
@@ -367,4 +369,48 @@ test("書いている途中で止められても、前の中身か新しい中�
     const read = JSON.parse(readFileSync(file, "utf8")) as { n: number; fill: string };
     assert.equal(read.fill, String(read.n % 10).repeat(200_000));
   }
+});
+
+test("印のファイル：書き切れなければ、印も開いたままの口も残さず、もとの理由を投げる（#461）", () => {
+  const { root } = place();
+  const path = join(root, "merge.lock");
+  const original = { writeSync: fs.writeSync, closeSync: fs.closeSync, unlinkSync: fs.unlinkSync };
+  const closed: number[] = [];
+  const patch = (over: Partial<typeof fs>): void => {
+    Object.assign(fs, over);
+    syncBuiltinESMExports();
+  };
+  try {
+    patch({
+      writeSync: ((fd: number, text: string) =>
+        original.writeSync(fd, text.slice(0, 1))) as typeof fs.writeSync,
+      closeSync: (fd) => {
+        closed.push(fd);
+        original.closeSync(fd);
+      },
+    });
+    assert.throws(() => createLockFile(path, "持ち主"), /順番の印（merge\.lock）.*9 バイトのうち/);
+    assert.equal(closed.length, 1);
+    assert.equal(existsSync(path), false);
+    // 後始末も失敗したとき
+    patch({
+      writeSync: () => {
+        throw Object.assign(new Error("full"), { code: "ENOSPC" });
+      },
+      unlinkSync: () => {
+        throw new Error("消せない");
+      },
+    });
+    assert.throws(
+      () => createLockFile(path, "持ち主"),
+      (error) => error instanceof LogWriteError && /ENOSPC/.test(error.message),
+    );
+    assert.equal(closed.length, 2);
+  } finally {
+    patch(original);
+  }
+  rmSync(path);
+  createLockFile(path, "持ち主");
+  assert.equal(readFileSync(path, "utf8"), "持ち主");
+  assert.throws(() => createLockFile(path, "次"), { code: "EEXIST" });
 });

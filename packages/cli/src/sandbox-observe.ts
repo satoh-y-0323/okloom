@@ -11,6 +11,7 @@ import { type SandboxSettings, sandboxHostProblem } from "./config.ts";
 import { coveredBy, insideHostReason } from "./hosts.ts";
 import type { LockReader } from "./lock-hosts.ts";
 import type { Attempt, CommandResult, Executor } from "./readiness.ts";
+import { logWriteErrorOf } from "./safe-write.ts";
 import {
   broadAllowed,
   type openSandbox,
@@ -145,9 +146,10 @@ export async function openObserver(options: {
             scope.wrapper(source.stage, cwd) ?? undefined,
           );
         } catch (error) {
-          say(
-            `  サンドボックスで包めません: ${error instanceof Error ? error.message : String(error)}\n`,
-          );
+          const message = error instanceof Error ? error.message : String(error);
+          // 包めたかどうかとは別の失敗
+          const unwritable = logWriteErrorOf(error);
+          say(`  ${unwritable?.message ?? `サンドボックスで包めません: ${message}`}\n`);
           return null;
         } finally {
           current = null;

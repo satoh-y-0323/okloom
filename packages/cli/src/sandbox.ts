@@ -513,6 +513,21 @@ export function broadAllowed(allow: readonly string[]): string[] {
 export const SANDBOX_LOST =
   "同じ okloom の実行の中では使えていたサンドボックスを、この Issue では使えず、包まずに動かしました";
 
+/** enforce で、使えていた srt を使えなくなったので、何も動かさずに止めた。record は、包まずに動かしたとは書かない記録（#461） */
+export class SandboxLostError extends Error {
+  override name = "SandboxLostError";
+  readonly record: SandboxRecord;
+  constructor(record: SandboxRecord) {
+    super(
+      `同じ okloom の実行の中では使えていたサンドボックスを使えなくなったので、包まずには動かさず、ここで止めました: ${record.reason ?? "理由の記録なし"}`,
+    );
+    this.record = {
+      ...record,
+      unverified: record.unverified.filter((item) => item !== SANDBOX_LOST),
+    };
+  }
+}
+
 /** 防げていないこと（確かめていない版の srt・共通のもの・広すぎる許可） */
 function unverifiedOf(
   settings: SandboxSettings,
@@ -918,6 +933,8 @@ async function leaveShared(use: SharedUse, user: object, limitMs: number): Promi
   try {
     if (await endsWithin(done, limitMs)) return null;
   } catch (error) {
+    // 途中まで片付けた srt の残りが、CLI を終わらせないことがある
+    markLeftOpen();
     return `サンドボックスの片付けに失敗しました: ${messageOf(error)}`;
   }
   markLeftOpen();
@@ -1493,6 +1510,15 @@ async function openShared(
   const settle = async (): Promise<void> => {
     if (platform !== "darwin" || mode !== "enforce" || closed) return;
     if (!entries.some((entry) => entry.status === "sandboxed")) return;
+    try {
+      await readUpToNow();
+    } catch {
+      // 印を起こせなかった。記録を読めているかを確かめられなかったことにして、片付けは続ける（#461）
+      settled = false;
+    }
+  };
+  /** OS のログを、いままでに止めた分まで読む。読めたかを settled に残す */
+  const readUpToNow = async (): Promise<void> => {
     const waiting = [...entries];
     const limit = Date.now() + (options.settleLimitMs ?? SETTLE_LIMIT_MS);
     let arrived = false;
@@ -1839,8 +1865,12 @@ async function openShared(
       if (closed) return null;
       await settle();
       closed = true;
-      unsubscribe();
       srt.sessions.delete(state);
+      try {
+        unsubscribe();
+      } catch {
+        // 形の違う版の srt でも、利用者から必ず外れる
+      }
       if (options.keepCache !== true) {
         try {
           caches.remove();

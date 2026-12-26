@@ -119,6 +119,7 @@ import {
   LogWriteError,
   makeDirInside,
   openLog,
+  UnsafePathError,
   writeJsonRecord,
 } from "./safe-write.ts";
 import type { CommandWrapper, SandboxFailureNote, SandboxSession } from "./sandbox.ts";
@@ -738,7 +739,8 @@ function tryOpenLog(path: string): ReturnType<typeof openLog> | null {
   try {
     return openLog(path);
   } catch (error) {
-    if (!(error instanceof LogWriteError)) throw error;
+    // 置き場所がリンクなどに替わっていれば、その先には書かない
+    if (!(error instanceof LogWriteError || error instanceof UnsafePathError)) throw error;
     return null;
   }
 }

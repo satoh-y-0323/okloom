@@ -25,8 +25,10 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  unlinkSync,
   type WriteStream,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isLink, isPlainFileInside } from "./real-path.ts";
@@ -66,6 +68,34 @@ export function logWriteErrorOf(error: unknown): LogWriteError | null {
   const { code, path } = error as NodeJS.ErrnoException;
   if (code === undefined || !DISK_ERRORS.includes(code)) return null;
   return new LogWriteError(path ?? "実行記録の置き場所", error, null, "記録");
+}
+
+/**
+ * 印（ロック）のファイルを、排他で新しく作る。前からあれば、openSync の EEXIST をそのまま投げる。中身を書き切れなければ、持ち主を
+ * 読めない印と開いたままの口を残さず、もとの理由の LogWriteError を投げる（docs/decisions.md「#461」）
+ */
+export function createLockFile(path: string, content: string): void {
+  const fd = openSync(path, "wx");
+  let open = true;
+  try {
+    const written = writeSync(fd, content);
+    const size = Buffer.byteLength(content);
+    if (written !== size) throw new Error(`${size} バイトのうち ${written} バイトだけ書けた`);
+    open = false;
+    closeSync(fd);
+  } catch (error) {
+    try {
+      if (open) closeSync(fd);
+    } catch {
+      // もとの理由を伝える
+    }
+    try {
+      unlinkSync(path);
+    } catch {
+      // 同じ
+    }
+    throw new LogWriteError(path, error, null, "順番の印");
+  }
 }
 
 /** 利用者が指した場所の実体。そこへ行くまでの置き方（リンク）は、利用者の決めたものに従う。まだなければそのまま返す */

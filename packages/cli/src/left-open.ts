@@ -9,6 +9,11 @@ export function markLeftOpen(): void {
   leftOpen = true;
 }
 
+/** 待つのをやめた処理が残っているか */
+export function hasLeftOpen(): boolean {
+  return leftOpen;
+}
+
 /** 残っていれば、決めた終了コード（process.exitCode）で、出力を書き終えてから終える。残っていなければ何もしない */
 export function exitIfLeftOpen(): void {
   if (!leftOpen) return;

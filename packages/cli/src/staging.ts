@@ -290,7 +290,7 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
     } catch (error) {
       // 投げると、片付けの結果が呼ぶ側に伝わらない
       const problem = logWriteErrorOf(error);
-      if (problem === null) throw error;
+      if (problem === null) throw withCleanupNote(error, cleanup);
       logError ??= problem;
     }
     return { record, failureOutput, logError };
@@ -409,7 +409,10 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
       } catch (error) {
         // 投げたままにせず、デプロイしたものを片付ける
         logError = logWriteErrorOf(error);
-        if (logError === null) throw error;
+        if (logError === null) {
+          cleanup = await runCleanup(settings, workDir, env, outDir, redact, steps, now, encoding);
+          throw withCleanupNote(error, cleanup);
+        }
         outcome = failedOutcome(phase);
         reason = logError.message;
         break run;
@@ -444,7 +447,15 @@ function failedOutcome(phase: StagingPhase): StagingOutcome {
   return phase === "verify" ? "verify_failed" : "deploy_failed";
 }
 
-/** 片付けのコマンドを、1 つが落ちても残りも順に動かす。上限は Issue の上限の外で数える */
+/** 片付けも落ちていれば、残った資源のことをエラーの文に足す */
+function withCleanupNote(error: unknown, cleanup: StagingRecord["cleanup"]): unknown {
+  if (error instanceof Error && cleanup.status === "failed") {
+    error.message += `。ステージングの一時環境の片付けも落ちました（${cleanup.failedCommands.join("、")}）。残った資源を片付けてください`;
+  }
+  return error;
+}
+
+/** 片付けのコマンドを、1 つが落ちても（起動や記録の失敗で例外になっても）残りも順に動かす。上限は Issue の上限の外で数える */
 async function runCleanup(
   settings: StagingSettings,
   workDir: string,
@@ -466,12 +477,24 @@ async function runCleanup(
     }
     const log = `cleanup-${index + 1}.log`;
     const begun = now();
-    const exit = await executeCommand(command, workDir, env, left, join(outDir, log), encoding, {
-      sealedEnv: true,
-      redact,
-      // 途中で止めると、クラウドに資源が残る（decisions.md「#461」）
-      logOptional: true,
-    });
+    let exit: CommandExit;
+    try {
+      exit = await executeCommand(command, workDir, env, left, join(outDir, log), encoding, {
+        sealedEnv: true,
+        redact,
+        // 途中で止めると、クラウドに資源が残る（decisions.md「#461」）
+        logOptional: true,
+      });
+    } catch (error) {
+      exit = {
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        logIncomplete: true,
+        spawnError: error instanceof Error ? error.message : String(error),
+        outputTail: "",
+      };
+    }
     steps.push(stepOf("cleanup", command, exit, Math.max(0, now() - begun), log));
     if (exit.exitCode !== 0 || exit.timedOut || exit.spawnError !== null)
       failedCommands.push(command);

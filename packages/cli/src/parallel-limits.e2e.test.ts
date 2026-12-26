@@ -1,6 +1,6 @@
 /**
  * ビルドした CLI（dist/okloom.js）の `okloom run` で、Issue 単位の並列（decisions.md「M5 #168」）のうち、同時に進める数を
- * 絞る場面を通す：1 件が人に回っても、1 件がログを、1 件が実行記録を書けずに戻っても（#461）、ほかの Issue は統合まで進むこと・上限を設定の maxParallelIssues で変えられること。
+ * 絞る場面を通す：1 件が人に回っても、1 件がログを、1 件が実行記録を書けずに人に回っても（#461）、ほかの Issue は統合まで進むこと・上限を設定の maxParallelIssues で変えられること。
  * 同時に進めて統合する本筋は parallel.e2e.test.ts、プロファイルが waterfall なら 1 件だけを進めることは
  * run-modes.e2e.test.ts。共通の準備は testing/parallel-e2e-fixture.ts（#360）
  */
@@ -18,7 +18,7 @@ import {
   worker,
 } from "./testing/parallel-e2e-fixture.ts";
 
-test("並列：1 件が人に回り、1 件がコマンドのログを、1 件が実行記録を書けずに戻っても、ほかの Issue は統合まで進む。上限は設定の maxParallelIssues で変えられる", async (t) => {
+test("並列：1 件が人に回り、1 件がコマンドのログを、1 件が実行記録を書けずに人に回っても、ほかの Issue は統合まで進む。上限は設定の maxParallelIssues で変えられる", async (t) => {
   const f = fixture("one-fails", { maxParallelIssues: 5 }, () => ({
     // check が中身を出力し、#3 の作業役の書いた行でログの書き込みが失敗する
     "app/check.mjs":
@@ -65,11 +65,7 @@ test("並列：1 件が人に回り、1 件がコマンドのログを、1 件�
   assert.equal(unwritable.status, "returned", result.detail);
   assert.equal(unwritable.environmentFailure?.kind, "log_unwritable", result.detail);
   assert.match(unwritable.reason ?? "", /check-1\.log.*ENOSPC/, result.detail);
-  assert.match(
-    result.stdout,
-    /^ {2}Issue #4: 取り込む前に戻しました.*終了コード 1$/m,
-    result.detail,
-  );
+  assert.match(result.stdout, /^ {2}Issue #4: 人に回しました.*終了コード 1$/m, result.detail);
   assert.match(
     result.stderr,
     /^\[#4\] okloom: 実行記録（run\.json）を書けませんでした（ENOSPC）/m,
@@ -91,9 +87,14 @@ test("並列：1 件が人に回り、1 件がコマンドのログを、1 件�
   );
   assert.equal(runsOf(f).length, 5);
   const issues = f.state().issues;
-  assert.ok(issues.find((i) => i.number === 1)?.labels.includes("okloom:needs-human"));
-  // 戻した #3・#4 と、PR を作った #5、上限を超えて取り込まなかった #6
-  for (const number of [3, 4, 5, 6]) {
+  // 終わりまで実行記録を書けなかった #4 も、戻してくり返さずに人に回す
+  for (const number of [1, 4]) {
+    const labels = issues.find((i) => i.number === number)?.labels ?? [];
+    assert.ok(labels.includes("okloom:needs-human"), result.detail);
+    assert.equal(labels.includes("okloom:in-progress"), false, result.detail);
+  }
+  // 戻した #3 と、PR を作った #5、上限を超えて取り込まなかった #6
+  for (const number of [3, 5, 6]) {
     assert.deepEqual(issues.find((i) => i.number === number)?.labels, ["okloom", "example:app"]);
   }
   assert.equal(

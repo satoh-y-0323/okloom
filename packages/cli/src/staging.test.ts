@@ -7,9 +7,12 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,6 +22,8 @@ import { withoutCloudCredentials } from "./cloud-env.ts";
 import { type StagingSettings, validateConfig } from "./config.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { deniedCommandsIn } from "./production-commands.ts";
+import { isLink } from "./real-path.ts";
+import { UnsafePathError } from "./safe-write.ts";
 import {
   formatStagingFeedback,
   formatStagingSection,
@@ -96,7 +101,10 @@ function setup(extraEnv: Record<string, string> = {}) {
     FAKE_CLOUD_DIR: cloud,
     ...extraEnv,
   };
-  const run = (overrides: Partial<StagingSettings> = {}, remainingMs = 600_000) =>
+  const run = (
+    overrides: Partial<StagingSettings> = {},
+    remainingMs: number | (() => number) = 600_000,
+  ) =>
     runStaging({
       settings: { ...settings, ...overrides },
       deny: ["node danger.mjs"],
@@ -106,7 +114,7 @@ function setup(extraEnv: Record<string, string> = {}) {
       runnerEnv,
       name: "okloom-test-1",
       headCommit: "abc",
-      remainingMs: () => remainingMs,
+      remainingMs: typeof remainingMs === "number" ? () => remainingMs : remainingMs,
     });
   return { dir, work, cloud, out: join(dir, "out"), run };
 }
@@ -498,4 +506,26 @@ test("デプロイのログを書けなければ、段を止めて片付けを�
   } finally {
     restore();
   }
+});
+
+test("ログの置き場所がリンクに替わっていたら、リンクの先に書かずに止め、片付けはログなしで最後まで動かす（#461）", async () => {
+  const s = setup();
+  const outside = join(s.dir, "outside");
+  mkdirSync(outside);
+  /** デプロイの後、起動の確かめの前に替える */
+  const swapped = (): number => {
+    if (existsSync(join(s.cloud, "okloom-test-1")) && !isLink(s.out)) {
+      renameSync(s.out, `${s.out}-moved`);
+      symlinkSync(outside, s.out, "junction");
+    }
+    return 600_000;
+  };
+  await assert.rejects(
+    s.run({ cleanup: ["node missing.mjs", "node cleanup.mjs"] }, swapped),
+    (error) =>
+      error instanceof UnsafePathError &&
+      /リンク.*片付けも落ちました（node missing\.mjs）/.test(error.message),
+  );
+  assert.equal(existsSync(join(s.cloud, "okloom-test-1")), false);
+  assert.deepEqual(readdirSync(outside), []);
 });

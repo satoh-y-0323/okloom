@@ -18,7 +18,7 @@
  * 人に回すときは、PR に `okloom:needs-review` を付けて理由をコメントする。人に回した PR は人がマージする。
  */
 import { randomBytes } from "node:crypto";
-import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -86,7 +86,7 @@ import {
   type StageRewrites,
   unexplainedRewrites,
 } from "./rewrites.ts";
-import { logWriteErrorOf } from "./safe-write.ts";
+import { createLockFile, logWriteErrorOf } from "./safe-write.ts";
 import { type SandboxSession, sandboxOutsideItems, sandboxUnverifiedItems } from "./sandbox.ts";
 import { CacheUnusableError } from "./sandbox-cache.ts";
 import { type AnswerRef, readIssueEdit } from "./trust.ts";
@@ -211,16 +211,7 @@ export async function acquireMergeLock(
       nonce: randomBytes(8).toString("hex"),
     })}\n`;
     try {
-      const fd = openSync(lockPath, "wx");
-      try {
-        writeSync(fd, content);
-      } catch (error) {
-        // 持ち主を読めない印を残すと、ほかの Issue が上限まで待つ（docs/decisions.md「#461」）
-        closeSync(fd);
-        unlinkSync(lockPath);
-        throw error;
-      }
-      closeSync(fd);
+      createLockFile(lockPath, content);
       return {
         waitedMs: clock.now() - started,
         release: () => {
@@ -579,7 +570,16 @@ function sandboxSettingsChanged(options: AutoMergeOptions, base: string): boolea
 const isLockFailure = (error: unknown): error is Error =>
   error instanceof LockError ||
   error instanceof WorktreeChangedError ||
-  error instanceof GitObjectError;
+  error instanceof GitObjectError ||
+  logWriteErrorOf(error) !== null;
+
+/** PR や Issue に書けなかったときの文。置き場所かディスクの側の理由でなければ、そのまま投げる */
+function unwrittenReason(error: unknown): string {
+  const unwritable = logWriteErrorOf(error);
+  if (unwritable !== null) return unwritable.message;
+  if (!(error instanceof ForgeError)) throw error;
+  return error.message;
+}
 
 /** 持ち主の表示。読めなければ、読めないことを示す */
 function shownHolder(locks: LockStore): string {
@@ -620,8 +620,7 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
         formatMergeHandOffComment({ runId: options.runId, reason, details, rounds }),
       );
     } catch (error) {
-      if (!(error instanceof ForgeError)) throw error;
-      output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${error.message}\n`);
+      output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${unwrittenReason(error)}\n`);
     }
     return done("needs_review", reason, { lockWaitMs });
   };
@@ -671,7 +670,7 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
         if (!isLockFailure(error)) throw error;
         return handOff(
           "自動マージの順番の印を取れませんでした",
-          clipError(error.message),
+          clipError((logWriteErrorOf(error) ?? error).message),
           Date.now() - startedAt.getTime(),
         );
       }
@@ -689,7 +688,14 @@ export async function autoMerge(options: AutoMergeOptions): Promise<MergeRecord>
     try {
       return await mergeRounds(options, rounds, lockWaitMs, done, handOff);
     } finally {
-      await shared?.release();
+      try {
+        await shared?.release();
+      } catch (error) {
+        // 決まった結末は変えない
+        output.stderr(
+          `okloom: 自動マージの順番の印を消せませんでした。残っていれば okloom clean --merge-lock で消してください: ${clipError((logWriteErrorOf(error) ?? (error instanceof Error ? error : new Error(String(error)))).message)}\n`,
+        );
+      }
     }
   } finally {
     lock.release();
@@ -744,8 +750,7 @@ async function mergeRounds(
         ].join("\n"),
       );
     } catch (error) {
-      if (!(error instanceof ForgeError)) throw error;
-      output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${error.message}\n`);
+      output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${unwrittenReason(error)}\n`);
     }
     return done("stopped", reason, { lockWaitMs });
   };
@@ -1003,7 +1008,7 @@ async function mergeRounds(
           try {
             mergeCommit = forge.viewPullRequest(pullRequest).mergeCommit;
           } catch (error) {
-            if (!(error instanceof ForgeError)) throw error;
+            unwrittenReason(error);
           }
           output.stdout(`PR をマージしました（${mergeCommit?.slice(0, 7) ?? "コミットは不明"}）\n`);
           return await checkAfterMerge(options, mergeCommit, lockWaitMs, done);
@@ -1125,8 +1130,7 @@ async function checkAfterMerge(
     });
     output.stderr(`${reason}。Issue を作りました: ${issue}\n`);
   } catch (error) {
-    if (!(error instanceof ForgeError)) throw error;
-    output.stderr(`${reason}。Issue を作れませんでした: ${error.message}\n`);
+    output.stderr(`${reason}。Issue を作れませんでした: ${unwrittenReason(error)}\n`);
   }
   return done("base_failed", reason, {
     lockWaitMs,

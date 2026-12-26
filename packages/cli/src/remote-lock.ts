@@ -14,10 +14,11 @@
  * 公開のリポジトリでは参照は誰でも読めるので、持ち主にはホスト名などの手元の情報を書かない
  */
 
-import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { type Clock, systemClock } from "./clock.ts";
 import { mkdirPrivate } from "./private-dir.ts";
+import { createLockFile } from "./safe-write.ts";
 import {
   captureConnection,
   pushWithConnection,
@@ -268,9 +269,7 @@ export function localLocks(repoRoot: string): LockStore {
       mkdirPrivate(dirname(path));
       const content = JSON.stringify(owner);
       try {
-        const fd = openSync(path, "wx");
-        writeSync(fd, content);
-        closeSync(fd);
+        createLockFile(path, content);
       } catch (error) {
         // Windows では、消している途中のファイルを作ろうとすると EPERM になる
         const code = (error as NodeJS.ErrnoException).code;
