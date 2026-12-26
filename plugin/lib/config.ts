@@ -3833,20 +3833,75 @@ export function passedTestKeys(env: Readonly<Record<string, string | undefined>>
   return (env[TEST_KEYS_ENV] ?? "").split(",").filter((name) => name !== "");
 }
 
+/** これより短い値は伏せない（短い値は普通の文字列と見分けられず、ほかの文字列まで消してしまう） */
+export const MIN_SECRET_LENGTH = 8;
+/** base64 の形は、これより短ければ照らさない（ほかの文字列に偶然当たる） */
+const MIN_ENCODED_LENGTH = 12;
+
+export const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** 値が base64 の列の中のどの位置から始まっても現れる部分（前後の文字に左右されない所だけ） */
+function base64Forms(value: string): string[] {
+  const bytes = Buffer.from(value, "utf8");
+  const forms = [0, 1, 2].map((offset) => {
+    const encoded = Buffer.concat([Buffer.alloc(offset), bytes]).toString("base64");
+    const start = Math.ceil((offset * 8) / 6);
+    return encoded.slice(start, Math.floor(((offset + bytes.length) * 8) / 6));
+  });
+  return forms
+    .flatMap((form) => [form, form.replaceAll("+", "-").replaceAll("/", "_")])
+    .filter((form) => form.length >= MIN_ENCODED_LENGTH);
+}
+
+/** 値の書き方の違い。改行のある値は、行ごとにも照らす（出力は行ごとに伏せる） */
+export function secretValueForms(value: string): string[] {
+  const lines = value
+    .split(/\r?\n/)
+    .filter((line) => line.length >= MIN_SECRET_LENGTH && !line.startsWith("-----"));
+  const plain = value.includes("\n") ? [value, ...lines] : [value];
+  const url = (text: string): string => {
+    try {
+      return encodeURIComponent(text);
+    } catch {
+      // 対にならないサロゲートは符号化できない
+      return text;
+    }
+  };
+  return [
+    ...new Set([
+      ...plain.flatMap((text) => [text, url(text), JSON.stringify(text).slice(1, -1)]),
+      ...base64Forms(value),
+    ]),
+  ];
+}
+
+/** 秘密の値のどれか（長いものを先に）に当たる正規表現と、値の形から名前を引く表。値がなければ null */
+export function secretValuePattern(
+  values: readonly (readonly [name: string, value: string])[],
+): { readonly pattern: RegExp; readonly names: ReadonlyMap<string, string> } | null {
+  const names = new Map<string, string>();
+  for (const [name, value] of values)
+    for (const form of secretValueForms(value)) if (!names.has(form)) names.set(form, name);
+  if (names.size === 0) return null;
+  const forms = [...names.keys()].sort((a, b) => b.length - a.length);
+  return { pattern: new RegExp(forms.map(escapeRegExp).join("|"), "g"), names };
+}
+
 /**
- * 別名（読み取り専用のトークンと LLM の鍵）から渡した値を伏せる。渡していなければ null。コマンドの出力をログや記録に
- * 書く前に当てる
+ * 別名（読み取り専用のトークンと LLM の鍵）から渡した値を、符号化した形も含めて伏せる。渡していなければ null。コマンドの
+ * 出力をログや記録に書く前に当てる
  */
 export function readTokenRedactor(
   env: Readonly<Record<string, string | undefined>>,
 ): ((text: string) => string) | null {
-  const values = [...passedReadTokens(env), ...passedTestKeys(env)]
-    .map((name) => [name, env[name] ?? ""] as const)
-    .filter(([, value]) => value.length >= 4)
-    .sort((a, b) => b[1].length - a[1].length);
-  if (values.length === 0) return null;
+  const found = secretValuePattern(
+    [...passedReadTokens(env), ...passedTestKeys(env)]
+      .map((name) => [name, env[name] ?? ""] as const)
+      .filter(([, value]) => value.length >= 4),
+  );
+  if (found === null) return null;
   return (text) =>
-    values.reduce((out, [name, value]) => out.split(value).join(`[REDACTED:${name}]`), text);
+    text.replace(found.pattern, (value) => `[REDACTED:${found.names.get(value) ?? "env"}]`);
 }
 
 /** env から RUNNER_ENV_NAMES の変数を除いた写し */

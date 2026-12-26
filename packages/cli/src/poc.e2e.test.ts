@@ -712,7 +712,7 @@ test("okloom poc smoke は、ベースのコミットの設定の production.den
   identity(repo);
   writeFileSync(
     join(app, "deploy.mjs"),
-    'import { writeFileSync } from "node:fs";\nwriteFileSync("deployed.txt", "x");\n',
+    'import { writeFileSync } from "node:fs";\nwriteFileSync("deployed.txt", JSON.stringify([process.env.OPENAI_API_KEY ?? null, process.env.GEMINI_API_KEY ?? null]));\n',
   );
   writeFileSync(join(app, "poc", "smoke.json"), JSON.stringify({ smoke: ["node deploy.mjs"] }));
   git(["add", "-A"], repo);
@@ -734,7 +734,11 @@ test("okloom poc smoke は、ベースのコミットの設定の production.den
     join(app, ".okloom", "config.json"),
     JSON.stringify({ ...config, production: { deny: [] } }),
   );
-  const smoke = (base: string): CliRun => runCli(["poc", "smoke", "--base", base], { cwd: app });
+  const smoke = (base: string): CliRun =>
+    runCli(["poc", "smoke", "--base", base], {
+      cwd: app,
+      env: { ...baseEnv, OKLOOM_TEST_OPENAI_API_KEY: "fake-test", GEMINI_API_KEY: "fake-own" },
+    });
 
   const denied = smoke(withConfig);
   assert.equal(denied.status, 1, denied.detail);
@@ -745,7 +749,8 @@ test("okloom poc smoke は、ベースのコミットの設定の production.den
   // 設定のない（新規アプリの）ベースでは、組み込みの規則だけを当てる
   const allowed = smoke(withoutConfig);
   assert.equal(allowed.status, 0, allowed.detail);
-  assert.equal(existsSync(join(app, "deployed.txt")), true);
+  // 検証ゲートのコマンドと同じ環境で動かす（#460）
+  assert.equal(readFileSync(join(app, "deployed.txt"), "utf8"), '["fake-test",null]');
 
   // --base がなければ動かさない
   const missing = runCli(["poc", "smoke"], { cwd: app });

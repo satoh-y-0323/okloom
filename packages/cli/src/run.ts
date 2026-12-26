@@ -2021,6 +2021,9 @@ export type LoopInvestigation = {
   readonly dir: string;
 };
 
+/** 前の版のプラグインの警告を出したか。Issue や試行が続いても、1 回の実行で 1 回だけ知らせる（#460） */
+let outdatedPluginNoted = false;
+
 /**
  * 作業役 → ①② → ③ を、合格するか人に回すまで繰り返す。`okloom run` と `okloom eval` が共通に使い、
  * 出口（outlet）だけが違う
@@ -2465,6 +2468,11 @@ async function runAttempts(
       maxBudgetUsd: workerLimits.maxBudgetUsd,
       ...effortOption(context.strategy.worker),
       agent: WORKER_AGENT,
+      onOutdatedPlugin: (warning) => {
+        if (outdatedPluginNoted) return;
+        outdatedPluginNoted = true;
+        output.stderr(`okloom: 警告: ${warning}\n`);
+      },
       allowedTools: security
         ? WORKER_ALLOWED_TOOLS.filter((tool) => !SECURITY_DISALLOWED_TOOLS.includes(tool))
         : WORKER_ALLOWED_TOOLS,

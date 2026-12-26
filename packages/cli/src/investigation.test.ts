@@ -125,6 +125,14 @@ test("ふつうの伏せ方と調査キットの伏せ方のどちらも、1 行
     `--password ${token}${first}`,
     `DB_PASS=${first} STRIPE_KEY=${token}${second}`,
     `Bearer ${token}${first}`,
+    // 伏せた跡の後ろに、値に使える文字や、違う種類の引用符が続く
+    ...["!", ":", "#", "%2B", "$", "+", "/", "*"].map((c) => `password=${token}${c}${first}`),
+    `"password": "${token}' ${first}"`,
+    `password='${token}" ${first}'`,
+    `https://${token}_ro:${first}@h.example/x`,
+    `https://${token}${first}@h.example/x`,
+    `https://u:${token}${first}@h.example/x`,
+    `?sig=${token}#${first} credentials: "${second}"`,
   ];
   for (const [name, redact] of Object.entries(redactors)) {
     for (const line of lines) {
@@ -152,6 +160,8 @@ test("伏せる：後ろに文の終わりの点や記号が続く IP アドレ�
     ["203.0.113.5... 203.0.113.5:443", "[REDACTED:ipv4]... [REDACTED:ipv4]:443"],
     ["from 2001:db8::1.", "from [REDACTED:ipv6]."],
     ["mail a@b.example. tel 03-1234-5678.", "mail [REDACTED:email]. tel [REDACTED:phone]."],
+    ["alice@example.com%2Cbob@example.com", "[REDACTED:email][REDACTED:email]"],
+    ["alice@example.com_bob@example.com", "[REDACTED:email][REDACTED:email]"],
     ["version 1.2.3.4.5", "version 1.2.3.4.5"],
   ] as const;
   for (const [text, expected] of cases) assert.equal(redact(text).text, expected);
@@ -159,12 +169,23 @@ test("伏せる：後ろに文の終わりの点や記号が続く IP アドレ�
 
 // 時間は合否の目安ではなく、量の 2 乗で伸びたことを見分けるための上限（比例なら 1 秒もかからない）
 test("伏せる：区切りのない長い入力でも、量に比例した時間で終わる（#460）", () => {
-  const redact = createInvestigationRedactor(settingsOf([]), {});
-  for (const unit of ["a", "1.", "a-", "a@", "aB3x+", "[REDACTED]", "token=[REDACTED]"]) {
-    const start = process.hrtime.bigint();
-    redact(unit.repeat(400_000 / unit.length));
-    const seconds = Number(process.hrtime.bigint() - start) / 1e9;
-    assert.ok(seconds < 20, `${unit}: ${seconds} 秒`);
+  const env = { LOG_TOKEN: token };
+  const investigation = createInvestigationRedactor(settingsOf([]), env);
+  const units = ["a", "1.", "a-", "a@", "aB3x+", "[REDACTED]", "token=[REDACTED]"];
+  units.push(
+    "authorization: [REDACTED] ",
+    `authorization: ${token} `,
+    "a@b.example_",
+    "a@b.example%2C",
+  );
+  units.push(`password=${token}!`, `https://${token}:`, `cookie: "[REDACTED] `);
+  for (const redact of [investigation, createRedactor(env)]) {
+    for (const unit of units) {
+      const start = process.hrtime.bigint();
+      redact(unit.repeat(200_000 / unit.length));
+      const seconds = Number(process.hrtime.bigint() - start) / 1e9;
+      assert.ok(seconds < 20, `${unit}: ${seconds} 秒`);
+    }
   }
 });
 

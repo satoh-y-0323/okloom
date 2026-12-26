@@ -1,5 +1,5 @@
 {
-  "about": "LLM の API の鍵が入る環境変数の名前（docs/decisions.md「#460」）。読むのは llm-keys.ts。claude は Claude Code が認証に読むもの（true はいつも、名前があればその環境変数で提供元を選んだときだけ、false は claude の起動に要らないので渡さない）。keys は、プロジェクトのコマンドが使うもの。endpoints は鍵ではない接続先の URL で、プロジェクトのコマンドには利用者名とパスワードの部分を除いて渡す",
+  "about": "LLM の API の鍵が入る環境変数の名前（docs/decisions.md「#460」）。読むのは llm-keys.ts。claude は Claude Code が認証に読むもの（true はいつも、名前があればその環境変数で提供元を選んだときだけ、false は claude の起動に要らないので渡さない。authOnly は、そのうち Claude Code の認証にだけ使い、プロジェクトのテストは使わないもの）。keys は、プロジェクトのコマンドが使うもの。endpoints は鍵ではない接続先の URL で、プロジェクトのコマンドには利用者名とパスワードの部分を除いて渡す",
   "howToUpdate": [
     "claude と endpoints は、Claude Code の環境変数の一覧と認証のページを読み直して直す",
     "models.dev の分は https://models.dev/api.json の各提供元の env から、名前の終わりが KEY・TOKEN・PAT のものを取り出し、名前の順に並べる",
@@ -34,7 +34,16 @@
       "ANTHROPIC_FOUNDRY_AUTH_TOKEN": "CLAUDE_CODE_USE_FOUNDRY",
       "ANTHROPIC_AWS_API_KEY": "CLAUDE_CODE_USE_ANTHROPIC_AWS",
       "CLAUDE_CODE_OAUTH_REFRESH_TOKEN": false
-    }
+    },
+    "authOnly": [
+      "ANTHROPIC_CUSTOM_HEADERS",
+      "ANTHROPIC_IDENTITY_TOKEN",
+      "ANTHROPIC_IDENTITY_TOKEN_FILE",
+      "CLAUDE_CODE_CLIENT_KEY",
+      "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE",
+      "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+      "CLAUDE_CODE_OAUTH_TOKEN"
+    ]
   },
   "keys": [
     {

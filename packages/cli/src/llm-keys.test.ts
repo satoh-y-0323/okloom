@@ -11,7 +11,7 @@ import {
   withoutCloudCredentials,
 } from "./cloud-env.ts";
 import { readTokenRedactor, TEST_KEYS_ENV } from "./config.ts";
-import { LLM_KEY_NAMES, testKeysOf, withoutLlmKeys } from "./llm-keys.ts";
+import { isClaudeAuthOnly, LLM_KEY_NAMES, testKeysOf, withoutLlmKeys } from "./llm-keys.ts";
 import { createRedactor, isSecretEnvName } from "./redact.ts";
 
 const linux = { platform: "linux" } as const;
@@ -66,14 +66,20 @@ test("鍵はプロジェクトのコマンドに渡さず、別名の値だけ�
   // 現在の動作の記録とランナーの git には、置いた鍵も、前に渡した鍵も渡さない
   for (const env of [source, command])
     assert.deepEqual(keysIn(withoutCloudCredentials(env, { ...linux, testKeys: false })), {});
-  // Windows では大文字小文字を問わず、同じ名前を 2 つにしない
-  const windows = withoutLlmKeys(
-    { openai_api_key: "own-secret", okloom_test_openai_api_key: "test-secret" },
-    { platform: "win32" },
-  );
-  assert.deepEqual(keysIn(windows), {
-    OPENAI_API_KEY: "test-secret",
-    [TEST_KEYS_ENV]: "OPENAI_API_KEY",
+  // どの OS でも大文字小文字を問わず、別名に書かれたままの名前で、1 つだけ渡す
+  const lower = { openai_api_key: "own-secret", Gemini_Api_Key: "own-secret" };
+  assert.deepEqual(keysIn(withoutLlmKeys(lower)), {});
+  const mixed = withoutLlmKeys({
+    ...lower,
+    OPENAI_API_KEY: "own-secret",
+    okloom_test_openai_api_key: "test-secret",
+  });
+  const passed = { openai_api_key: "test-secret", [TEST_KEYS_ENV]: "openai_api_key" };
+  assert.deepEqual(keysIn(mixed), passed);
+  assert.deepEqual(keysIn(withoutLlmKeys(mixed)), passed);
+  assert.deepEqual(testKeysOf({ ...lower, okloom_test_openai_api_key: "test-secret" }), {
+    passed: ["OPENAI_API_KEY"],
+    withheld: ["GEMINI_API_KEY"],
   });
 });
 
@@ -100,7 +106,7 @@ test("claude には認証に要る鍵だけを渡し、別名の値は作業役�
     /secret/,
   );
   // 作業役の中の Stop hook が check に渡すものは、検証ゲートと同じ
-  assert.deepEqual(keysIn(withoutLlmKeys(worker, linux)), keysIn(withoutLlmKeys(source, linux)));
+  assert.deepEqual(keysIn(withoutLlmKeys(worker)), keysIn(withoutLlmKeys(source)));
   // 提供元を選んだときだけ、その鍵を残す
   for (const [on, kept] of [
     ["1", "own-secret"],
@@ -127,6 +133,15 @@ test("接続先の URL は残し、プロジェクトのコマンドには利用
   assert.equal(command.OLLAMA_HOST, "host.example.test:11434");
   // LLM の接続先ではないもの（プロキシ）は変えない
   assert.equal(command.HTTPS_PROXY, source.HTTPS_PROXY);
+  for (const [url, expected] of [
+    ["https://user:pa/ss@gw.example.test/v1", "https://gw.example.test/v1"],
+    ["//user:pass@gw.example.test/", "//gw.example.test/"],
+    ["user:pa/ss@gw.example.test:443", "gw.example.test:443"],
+    ["http://[::1]:8080/@me", "http://[::1]:8080/@me"],
+    ["gw.example.test:8080/@me", "gw.example.test:8080/@me"],
+    ["https://gw.example.test/v1?x=a@b", "https://gw.example.test/v1?x=a@b"],
+  ])
+    assert.equal(withoutLlmKeys({ OPENAI_BASE_URL: url }).OPENAI_BASE_URL, expected);
   const claude = withoutCloudCredentials(source, { ...linux, forClaude: true });
   assert.equal(claude.ANTHROPIC_BASE_URL, source.ANTHROPIC_BASE_URL);
   assert.doesNotMatch(createRedactor({})(`url=${source.ANTHROPIC_BASE_URL}`), /pa%40ss/);
@@ -138,12 +153,15 @@ test("調査キットの情報源には鍵を渡さず、credentials に書い�
     OPENAI_API_KEY: "own-secret",
     ANTHROPIC_API_KEY: "own-secret",
     OKLOOM_TEST_OPENAI_API_KEY: "test-secret",
+    OKLOOM_TEST_GITHUB_TOKEN: "test-secret",
+    OKLOOM_TEST_LOG_TOKEN: "log-secret",
     OKLOOM_READ_NPM_TOKEN: "read-secret",
     AWS_PROFILE: "logs",
   };
-  assert.deepEqual(sourceCommandEnv(source, ["OPENAI_API_KEY"], "linux"), {
+  assert.deepEqual(sourceCommandEnv(source, ["OPENAI_API_KEY", "OKLOOM_TEST_LOG_TOKEN"], "linux"), {
     PATH: "/bin",
     OPENAI_API_KEY: "own-secret",
+    OKLOOM_TEST_LOG_TOKEN: "log-secret",
     AWS_PROFILE: "logs",
   });
 });
@@ -157,7 +175,7 @@ test("鍵の別名の使われ方は名前だけで示し、渡さなかった�
     OKLOOM_TEST_GITHUB_TOKEN: "test-secret",
     OKLOOM_TEST_CACHE: "dir",
   };
-  assert.deepEqual(testKeysOf(source, "linux"), {
+  assert.deepEqual(testKeysOf(source), {
     passed: ["OPENAI_API_KEY"],
     withheld: ["GEMINI_API_KEY"],
   });
@@ -177,6 +195,32 @@ test("鍵の別名の使われ方は名前だけで示し、渡さなかった�
   assert.equal(withheldKeysNote({ PATH: "/bin" }), null);
   assert.equal(baselineKeysNote({ PATH: "/bin" }), null);
 
-  const many = Object.fromEntries(LLM_KEY_NAMES.slice(0, 12).map((name) => [name, "own-secret"]));
+  // claude の認証にだけ使う名前は、記録には残し、案内には出さない
+  const auth = { CLAUDE_CODE_OAUTH_TOKEN: "own-secret", ANTHROPIC_CUSTOM_HEADERS: "own-secret" };
+  assert.deepEqual(testKeysOf(auth).withheld, Object.keys(auth).sort());
+  assert.equal(withheldKeysNote(auth), null);
+  assert.equal(baselineKeysNote(auth), null);
+
+  const many = Object.fromEntries(
+    LLM_KEY_NAMES.filter((name) => !isClaudeAuthOnly(name))
+      .slice(0, 12)
+      .map((name) => [name, "own-secret"]),
+  );
   assert.match(withheldKeysNote(many) ?? "", / ほか 7 件 は、/);
+});
+
+test("別名で渡した鍵は、短くても、符号化した形でも伏せる", () => {
+  const command = withoutCloudCredentials({ OKLOOM_TEST_OPENAI_API_KEY: "k9/+" }, linux);
+  const long = withoutCloudCredentials({ OKLOOM_TEST_OPENAI_API_KEY: "ab/cd+ef=gh/12" }, linux);
+  for (const make of [createRedactor, readTokenRedactor]) {
+    assert.doesNotMatch(make(command)?.("a k9/+ b") ?? "k9", /k9/, make.name);
+    const text = `url=${encodeURIComponent("ab/cd+ef=gh/12")} b64=${Buffer.from("x:ab/cd+ef=gh/12").toString("base64")}`;
+    const out = make(long)?.(text) ?? text;
+    assert.doesNotMatch(out, /ab%2Fcd|YWIvY2|FiL2Nk|hYi9jZ/, `${make.name}: ${out}`);
+  }
+  // 封じる前の環境でも、別名の短い値を伏せる
+  assert.equal(
+    createRedactor({ OKLOOM_TEST_OPENAI_API_KEY: "k9/+" })("k9/+").includes("k9"),
+    false,
+  );
 });

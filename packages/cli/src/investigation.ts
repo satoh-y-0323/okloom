@@ -33,9 +33,9 @@ import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.t
 import { mkdirPrivate } from "./private-dir.ts";
 import {
   declareSecretEnvNames,
-  isSecretEnvName,
-  MIN_SECRET_LENGTH,
+  MARKED_PATTERNS,
   SECRET_PATTERNS,
+  secretEnvEntries,
   secretValuePattern,
   withoutPartialLine,
 } from "./redact.ts";
@@ -146,10 +146,10 @@ function looksLikeIpv6(text: string): boolean {
 const PII_RULES: readonly Rule[] = [
   {
     kind: "email",
-    // 先頭の条件で、名前の途中からは試さない。区切りのない長い文字の並びでも、長さに比例した時間で終わる
-    pattern:
-      /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g,
-    replace: () => mark("email"),
+    // 名前に使える文字の並びを必ず最後まで読み、後ろに @ とドメインが続くものだけを伏せる。途中から試し直さないので、
+    // 区切りのない長い並びでも長さに比例した時間で終わり、続けて並んだアドレスも 1 つずつ当たる
+    pattern: /[A-Za-z0-9._%+-]+(@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})?/g,
+    replace: (_match, [domain]) => (domain === undefined ? null : mark("email")),
   },
   {
     kind: "card",
@@ -185,16 +185,27 @@ const PII_RULES: readonly Rule[] = [
 const ONLY_MARKS = /^(?:\[REDACTED(?::[^\]\r\n]*)?\]\s*)+$/;
 
 /** redact.ts の秘密の形。置き換えの `$1` は残す部分 */
-const SECRET_RULES: readonly Rule[] = SECRET_PATTERNS.map(([pattern, replacement]) => ({
+const secretRule = (
+  [pattern, replacement]: (typeof SECRET_PATTERNS)[number],
+  keeps: (value: string, match: string) => boolean,
+): Rule => ({
   kind: "secret",
   pattern,
   replace: (match, groups) => {
     const kept = replacement.startsWith("$1") ? (groups[0] ?? "") : "";
-    // 値の全体が先に伏せた跡（Bearer [REDACTED:credential] など）なら、種類の名前を残す。跡のほかにも文字があれば、
-    // 1 行に並んだ別の値かもしれないので、redact.ts と同じく範囲ごと伏せる（docs/decisions.md「#460」）
-    return ONLY_MARKS.test(match.slice(kept.length)) ? null : `${kept}${mark("secret")}`;
+    return keeps(match.slice(kept.length), match) ? null : `${kept}${mark("secret")}`;
   },
-}));
+});
+
+const SECRET_RULES: readonly Rule[] = [
+  // 認証情報の値として先に伏せた跡（Bearer [REDACTED:credential] など）を含むものは、次の回に任せる
+  ...SECRET_PATTERNS.map((item) =>
+    secretRule(item, (_value, match) => match.includes("[REDACTED:")),
+  ),
+  // 値の全体が跡なら、種類の名前を残す。跡のほかにも文字があれば、1 行に並んだ別の値かもしれないので、範囲ごと
+  // 伏せる（docs/decisions.md「#460」）
+  ...MARKED_PATTERNS.map((item) => secretRule(item, (value) => ONLY_MARKS.test(value))),
+];
 
 export type Redactor = (text: string) => {
   readonly text: string;
@@ -217,14 +228,13 @@ export function createInvestigationRedactor(
   } = {},
 ): Redactor {
   const credentials = new Set(investigationCredentialNames(settings).map(envKey));
-  const values = secretValuePattern(
-    Object.entries(env).filter(
+  const values = secretValuePattern([
+    ...secretEnvEntries(env),
+    ...Object.entries(env).filter(
       (entry): entry is [string, string] =>
-        typeof entry[1] === "string" &&
-        ((credentials.has(envKey(entry[0])) && entry[1].length >= 4) ||
-          (isSecretEnvName(entry[0]) && entry[1].length >= MIN_SECRET_LENGTH)),
+        typeof entry[1] === "string" && credentials.has(envKey(entry[0])) && entry[1].length >= 4,
     ),
-  );
+  ]);
   const rules: Rule[] = [];
   if (values !== null) {
     rules.push({
@@ -256,7 +266,8 @@ export function createInvestigationRedactor(
         ) as (string | undefined)[];
         const replaced = rule.replace(match, groups);
         if (replaced === null) return match;
-        counts[rule.kind] = (counts[rule.kind] ?? 0) + 1;
+        // 1 回目に数えた値を 2 回目に広げて伏せ直すときは、もう数えない
+        if (!match.includes(mark(rule.kind))) counts[rule.kind] = (counts[rule.kind] ?? 0) + 1;
         return replaced;
       });
     }

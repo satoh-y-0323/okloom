@@ -34,7 +34,7 @@ import { BASE_FAILING_OK_TAG } from "./base-check.ts";
 import { boundChild, boundNote } from "./bounded-child.ts";
 import { Budget, bashTimeoutEnv, evaluatorTimeoutMs } from "./budget.ts";
 import type { Output } from "./cli.ts";
-import { withoutCloudCredentials } from "./cloud-env.ts";
+import { withheldKeysNote, withoutCloudCredentials } from "./cloud-env.ts";
 import { commitIdOf } from "./commit-view.ts";
 import {
   ConfigError,
@@ -99,6 +99,7 @@ import {
   type TestQualityAttemptSummary,
   totalCostUsd,
 } from "./records.ts";
+import { createOutputRedactor, StreamRedactor } from "./redact.ts";
 import {
   attemptLoop,
   environmentFailureReason,
@@ -1178,7 +1179,10 @@ type CheckContext = {
 
 type CommandOutput = {
   readonly exitCode: number | null;
+  /** 期待と比べる標準出力。そのまま残すと秘密が残るので、記録には redact を通したものだけを書く */
   readonly stdout: string;
+  /** 記録に書く前に、秘密と渡した鍵の値を伏せる（#460） */
+  readonly redact: (text: string) => string;
   readonly timedOut: boolean;
   readonly spawnError: string | null;
   /** 標準出力が途中で切れているかもしれない理由。最後まで読めていれば null */
@@ -1224,6 +1228,10 @@ async function spawnCheckCommand(
   // 検証ゲートのコマンドと同じく、クラウドと GitHub の認証情報とランナーの内部の変数を渡さない（#383）。採点は依存を
   // 取らないので、読み取り専用のトークンも渡さない（#418）
   const childEnv = projectCommandEnv(withoutCloudCredentials(env, { readTokens: false }), command);
+  // 検証ゲートのログと同じ伏せ方。期待と比べる標準出力だけは、伏せずに返す（#460）
+  const redact = createOutputRedactor(env, childEnv);
+  const outLog = new StreamRedactor(redact);
+  const errLog = new StreamRedactor(redact);
   let stdout = "";
   const child = guard.spawnShell(launched, { cwd, env: childEnv });
   const fallback = systemFallbackEncoding();
@@ -1236,14 +1244,14 @@ async function spawnCheckCommand(
     onStdout: (chunk) => {
       const text = out.write(chunk);
       stdout += text;
-      log.write(text);
+      log.write(outLog.push(text));
     },
-    onStderr: (chunk) => log.write(err.write(chunk)),
+    onStderr: (chunk) => log.write(errLog.push(err.write(chunk))),
   });
   guard.release();
   const rest = out.end();
   stdout += rest;
-  log.write(rest + err.end());
+  log.write(outLog.push(rest) + outLog.end() + errLog.push(err.end()) + errLog.end());
   const note = boundNote(end);
   if (note !== null) log.write(`\n(${note})\n`);
   log.write(`\n(終了コード ${end.exitCode})\n`);
@@ -1251,6 +1259,7 @@ async function spawnCheckCommand(
   return {
     exitCode: end.exitCode,
     stdout,
+    redact,
     timedOut: end.timedOut,
     spawnError: end.spawnError,
     cut: end.overflowed || end.held || end.lost ? note : null,
@@ -1501,7 +1510,7 @@ async function runChecks(context: CheckContext): Promise<{
       normalizeNewlines(out.stdout) !== normalizeNewlines(check.stdout)
     ) {
       problems.push(
-        `標準出力が違います（期待 ${JSON.stringify(check.stdout)}、実際 ${JSON.stringify(normalizeNewlines(out.stdout))}）`,
+        `標準出力が違います（期待 ${JSON.stringify(check.stdout)}、実際 ${JSON.stringify(out.redact(normalizeNewlines(out.stdout)))}）`,
       );
     }
     if (problems.length > 0) noteDenials(index);
@@ -1873,6 +1882,12 @@ async function runCase(
         evalId: context.evalId,
         sandbox: scope,
       }));
+      if (
+        checks.some(({ kind, status }) => kind === "command" && /^(?:failed|error)$/.test(status))
+      ) {
+        const note = withheldKeysNote(gradingEnv);
+        if (note !== null) context.output.stderr(`okloom eval: ${note}\n`);
+      }
     } finally {
       scope.release();
       await sandbox.close();

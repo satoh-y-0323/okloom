@@ -90,7 +90,7 @@ test("集める：伏せるのは認証情報の値と秘密の形だけで、�
     [
       "2026-12-10T01:00:00Z login user=attacker@example.net from 203.0.113.7 tel +81 90-1234-5678",
       "2026-12-10T01:00:05Z GET /admin/export from 2001:db8::7 order ORD-123456",
-      "2026-12-10T01:00:06Z Authorization: Bearer [REDACTED:secret]",
+      "2026-12-10T01:00:06Z Authorization: Bearer [REDACTED:secret] token=[REDACTED:credential]",
       "2026-12-10T01:00:07Z key [REDACTED:secret]",
       "",
     ].join("\n"),

@@ -18,7 +18,10 @@ import { passedTestKeys, TEST_KEYS_ENV } from "./config.ts";
 type Env = Readonly<Record<string, string | undefined>>;
 
 type LlmKeysData = {
-  readonly claude: { readonly names: Readonly<Record<string, boolean | string>> };
+  readonly claude: {
+    readonly names: Readonly<Record<string, boolean | string>>;
+    readonly authOnly: readonly string[];
+  };
   readonly keys: readonly { readonly names: readonly string[] }[];
   readonly endpoints: { readonly names: readonly string[] };
 };
@@ -41,21 +44,23 @@ const ENDPOINT_NAMES: ReadonlySet<string> = new Set(DATA.endpoints.names);
 /** プロジェクトのコマンドに渡す鍵の別名の頭。`OKLOOM_TEST_OPENAI_API_KEY` の値を `OPENAI_API_KEY` に写して渡す */
 export const TEST_ALIAS_PREFIX = "OKLOOM_TEST_";
 
-/** 比べる形。Windows の環境変数の名前は大文字小文字を区別しない */
-const keyOf = (name: string, platform: NodeJS.Platform): string =>
-  platform === "win32" ? name.toUpperCase() : name;
+/** Claude Code の認証にだけ使う名前か。プロジェクトのテストが使うものではないので、別名の案内には出さない */
+const CLAUDE_AUTH_ONLY: ReadonlySet<string> = new Set(DATA.claude.authOnly);
+export const isClaudeAuthOnly = (name: string): boolean => CLAUDE_AUTH_ONLY.has(keyOf(name));
+
+/** 比べる形。小文字で書かれた鍵も見落とさないよう、どの OS でも大文字小文字を区別しない */
+const keyOf = (name: string): string => name.toUpperCase();
 
 /** LLM の鍵の環境変数か */
-export function isLlmKeyName(name: string, platform: NodeJS.Platform = process.platform): boolean {
-  return KEY_NAMES.has(keyOf(name, platform));
+export function isLlmKeyName(name: string): boolean {
+  return KEY_NAMES.has(keyOf(name));
 }
 
-/** 別名なら、比べる形の元の名前。LLM の鍵の別名でなければ null */
-function aliasTarget(name: string, platform: NodeJS.Platform): string | null {
-  const key = keyOf(name, platform);
-  if (!key.startsWith(TEST_ALIAS_PREFIX)) return null;
-  const target = key.slice(TEST_ALIAS_PREFIX.length);
-  return KEY_NAMES.has(target) ? target : null;
+/** 別名なら、元の名前（別名に書かれたままの大文字小文字）。LLM の鍵の別名でなければ null */
+function aliasTarget(name: string): string | null {
+  if (!keyOf(name).startsWith(TEST_ALIAS_PREFIX)) return null;
+  const target = name.slice(TEST_ALIAS_PREFIX.length);
+  return isLlmKeyName(target) ? target : null;
 }
 
 const isSet = (value: string | undefined): value is string => value !== undefined && value !== "";
@@ -71,14 +76,14 @@ export type TestKeys = {
 };
 
 /** 鍵の別名の使われ方。名前だけを返し、値は返さない */
-export function testKeysOf(env: Env, platform: NodeJS.Platform = process.platform): TestKeys {
-  const passed = new Set(passedTestKeys(env).map((name) => keyOf(name, platform)));
+export function testKeysOf(env: Env): TestKeys {
+  const passed = new Set(passedTestKeys(env).map((name) => keyOf(name)));
   const found = new Set<string>();
   for (const [name, value] of Object.entries(env)) {
     if (!isSet(value)) continue;
-    const target = aliasTarget(name, platform);
-    if (target !== null) passed.add(target);
-    else if (isLlmKeyName(name, platform)) found.add(keyOf(name, platform));
+    const target = aliasTarget(name);
+    if (target !== null) passed.add(keyOf(target));
+    else if (isLlmKeyName(name)) found.add(keyOf(name));
   }
   return {
     passed: [...passed].filter((name) => KEY_NAMES.has(name)).sort(),
@@ -91,12 +96,19 @@ export type LlmKeyOptions = {
   readonly forClaude?: boolean;
   /** 別名の値を渡すか。省略時は、プロジェクトのコマンドなら渡し、claude なら渡さない（作業役だけが渡す） */
   readonly testKeys?: boolean;
-  readonly platform?: NodeJS.Platform;
 };
 
-/** URL の利用者名とパスワードの部分を除く */
-const withoutUserinfo = (url: string): string =>
-  url.replace(/^([a-z][a-z0-9+.-]*:\/\/)?[^/?#]*@/i, "$1");
+/** URL の利用者名とパスワードの部分を除く。方式のない書き方（`//u:p@h`・`u:p@h`）と、`/` を含むパスワードも */
+function withoutUserinfo(url: string): string {
+  const head = /^(?:[a-z][a-z0-9+.-]*:)?\/\//i.exec(url)?.[0] ?? "";
+  const rest = url.slice(head.length);
+  const authority = /^[^/?#]*/.exec(rest)?.[0] ?? "";
+  const at = authority.lastIndexOf("@");
+  if (at !== -1) return head + rest.slice(at + 1);
+  // `:` の後ろがポート番号でなければ、パスワードの途中で切れている（`u:p/w@h`）。`[::1]:8080` は除く
+  const cut = /^[^:[\]]*:(?!\d*$)/.test(authority) ? rest.indexOf("@") : -1;
+  return cut === -1 ? url : head + rest.slice(cut + 1);
+}
 
 /**
  * LLM の鍵を、渡してよいものだけにした環境を返す。渡した環境変数の名前を TEST_KEYS_ENV に入れるので、中で動く
@@ -106,32 +118,29 @@ export function withoutLlmKeys(
   env: Env,
   options: LlmKeyOptions = {},
 ): Record<string, string | undefined> {
-  const platform = options.platform ?? process.platform;
   const forClaude = options.forClaude === true;
   const passing = options.testKeys ?? !forClaude;
-  const lookup = new Map(
-    Object.entries(env).map(([name, value]) => [keyOf(name, platform), value]),
-  );
+  const lookup = new Map(Object.entries(env).map(([name, value]) => [keyOf(name), value]));
   /** Claude Code が認証に読む鍵のうち、この起動の認証に要るもの */
   const claudeNeeds = (key: string): boolean => {
     const when = CLAUDE_KEYS.get(key);
     return typeof when === "string" ? isOn(lookup.get(when)) : when === true;
   };
   /** 元の名前に写す別名（キーは比べる形の元の名前） */
-  const aliases = new Map<string, string>();
-  const already = new Set(passing ? passedTestKeys(env).map((name) => keyOf(name, platform)) : []);
+  const aliases = new Map<string, { readonly name: string; readonly value: string }>();
+  const already = new Set(passing ? passedTestKeys(env).map((name) => keyOf(name)) : []);
   const passed = new Set<string>();
   const result: Record<string, string | undefined> = {};
   for (const [name, value] of Object.entries(env)) {
-    const key = keyOf(name, platform);
+    const key = keyOf(name);
     if (key === TEST_KEYS_ENV) continue;
-    const target = aliasTarget(name, platform);
+    const target = aliasTarget(name);
     if (target !== null) {
       if (!passing || !isSet(value)) continue;
-      if (forClaude && CLAUDE_KEYS.has(target)) {
+      if (forClaude && CLAUDE_KEYS.has(keyOf(target))) {
         result[name] = value;
         passed.add(name);
-      } else aliases.set(target, value);
+      } else aliases.set(keyOf(target), { name: target, value });
     } else if (!KEY_NAMES.has(key)) {
       result[name] =
         !forClaude && ENDPOINT_NAMES.has(key) && value !== undefined
@@ -144,10 +153,9 @@ export function withoutLlmKeys(
       passed.add(name);
     }
   }
-  for (const [name, value] of aliases) {
+  for (const [key, { name, value }] of aliases) {
     // 前に渡した値が別の書き方の名前で残っていれば、別名の値に置き換える
-    for (const other of Object.keys(result))
-      if (keyOf(other, platform) === name) delete result[other];
+    for (const other of Object.keys(result)) if (keyOf(other) === key) delete result[other];
     result[name] = value;
     passed.add(name);
   }

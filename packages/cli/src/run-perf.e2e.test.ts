@@ -14,7 +14,15 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -158,6 +166,7 @@ const INDEXED = notesWithGet(
 
 const PERF = `import { writeFileSync } from "node:fs";
 import { createNoteStore, perfStats } from "./src/notes.ts";
+if (process.env.FAKE_PERF_FAIL === "1") { console.error("key " + process.env.OPENAI_API_KEY); process.exit(3); }
 const store = createNoteStore();
 for (let i = 0; i < 200; i++) store.create({ title: "n" + i });
 for (let id = 1; id <= 200; id++) if (store.get(id) === undefined) process.exit(1);
@@ -282,7 +291,12 @@ function evaluator(commands: string[][] = []): FakeRun {
   };
 }
 
-function scenario(name: string, project: keyof typeof configs, runs: FakeRun[]) {
+function scenario(
+  name: string,
+  project: keyof typeof configs,
+  runs: FakeRun[],
+  extraEnv: Record<string, string> = {},
+) {
   const dir = join(workDir, name);
   mkdirSync(dir, { recursive: true });
   const ghState = join(dir, "gh-state.json");
@@ -312,6 +326,7 @@ function scenario(name: string, project: keyof typeof configs, runs: FakeRun[]) 
         OKLOOM_FAKE_GH_STATE: ghState,
         OKLOOM_CLAUDE: fakeClaude,
         OKLOOM_FAKE_CLAUDE_SCRIPT: script,
+        ...extraEnv,
       },
     });
   const record = () => {
@@ -414,6 +429,26 @@ test("ほかの指標が許す幅を超えて悪くなれば却下し、理由�
     { metric: "storedObjects", maxRegressionPercent: 5, regressionPercent: 100, ok: false },
   ]);
   assert.equal(run.attempts[0]?.outcome, "perf_failed");
+});
+
+test("性能のテストが落ちたら人に回す。別名の LLM の鍵は性能のテストにも渡り、渡さなかった鍵は端末に知らせる（#460）", () => {
+  const s = scenario("fail", "once", [worker(BINARY, "取得を二分探索にする"), evaluator()], {
+    FAKE_PERF_FAIL: "1",
+    OKLOOM_TEST_OPENAI_API_KEY: "fake-test-0123456789",
+    GEMINI_API_KEY: "fake-own-0123456789",
+  });
+  const result = s.run();
+  assert.equal(result.status, 1, result.detail);
+  assert.match(result.stderr, /^okloom: 環境変数 GEMINI_API_KEY は、/m, result.detail);
+  const { run, dir } = s.record();
+  assert.equal(run.status, "needs_human", result.detail);
+  const perfDir = join(dir, "perf-1");
+  const logs = readdirSync(perfDir, { recursive: true, withFileTypes: true })
+    .filter((item) => item.isFile())
+    .map((item) => readFileSync(join(item.parentPath, item.name), "utf8"))
+    .join("\n");
+  assert.match(logs, /key \[REDACTED:OPENAI_API_KEY\]/, result.detail);
+  assert.doesNotMatch(logs, /fake-test/, result.detail);
 });
 
 test("設定に perf がなければ、性能の改善の Issue を取り込まずに人に回す", () => {

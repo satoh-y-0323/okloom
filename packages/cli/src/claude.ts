@@ -87,6 +87,8 @@ export type ClaudeOptions = {
    * 決まった仕事だけをする起動には渡さない
    */
   readonly testKeys?: boolean;
+  /** 前の版の okloom のプラグインを読み込んだが、止めずに続けるときに、利用者に見せる文を受け取る（#460） */
+  readonly onOutdatedPlugin?: (warning: string) => void;
   /** 実行記録を書くファイル。省略時は書かない */
   readonly recordFile?: string;
   /** トレース（trace.ts）を書くファイル。省略時はトレースを組み立てない */
@@ -530,12 +532,15 @@ function execute(
     const refusal = new AbortController();
     const takeLine = (raw: string): void => {
       const line = redact(raw);
-      if (options.sandbox?.limitsWrites === true && !started) {
-        // 見るのは、最初の init の行だけ
-        const reason = outdatedPluginReason(raw);
+      if (!started) {
+        // 見るのは、最初の init の行だけ。書ける場所を絞らなければ、前の版の hook も記録を書けるので、知らせて続ける
+        const stops = options.sandbox?.limitsWrites === true;
+        const reason = outdatedPluginReason(raw, stops);
         started = reason !== undefined;
-        refused = reason ?? null;
-        if (refused !== null) refusal.abort();
+        if (typeof reason === "string" && stops) {
+          refused = reason;
+          refusal.abort();
+        } else if (typeof reason === "string") options.onOutdatedPlugin?.(reason);
       }
       if (isResultLine(line)) resultLine = line;
       else trace?.addLine(line);

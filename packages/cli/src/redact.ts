@@ -5,18 +5,38 @@
  *   （`packages/cli/packs/common/secret-patterns.json`。出典付き）を `[REDACTED]` に置き換える
  * - 長さで切ると、秘密の途中で切れて形で見分けられなくなる。切る前に伏せる（`redactBeforeCut`・`StreamRedactor`）
  */
-import { READ_TOKENS_ENV, readTokenRedactor, TEST_KEYS_ENV } from "./config.ts";
+import {
+  escapeRegExp,
+  MIN_SECRET_LENGTH,
+  passedReadTokens,
+  passedTestKeys,
+  READ_TOKENS_ENV,
+  readTokenRedactor,
+  secretValueForms,
+  secretValuePattern,
+  TEST_KEYS_ENV,
+} from "./config.ts";
 import { gitCredentialValues } from "./git-env.ts";
 import { isLlmKeyName, TEST_ALIAS_PREFIX } from "./llm-keys.ts";
 import {
   certainShapesIn,
   looksOrdinary,
+  MARKED_PATTERN_DATA,
+  MARKED_PATTERNS,
   SECRET_DATA,
   SECRET_PATTERN_DATA,
   SECRET_PATTERNS,
 } from "./secret-shapes.ts";
 
-export { SECRET_PATTERN_DATA, SECRET_PATTERNS };
+export {
+  escapeRegExp,
+  MARKED_PATTERN_DATA,
+  MARKED_PATTERNS,
+  SECRET_PATTERN_DATA,
+  SECRET_PATTERNS,
+  secretValueForms,
+  secretValuePattern,
+};
 
 const SECRET_NAME =
   /(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|CREDENTIAL|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|AUTH(?!OR(?!I[ZT]))|COOKIE|SESSION)/i;
@@ -58,73 +78,26 @@ export const declaredSecretEnvCount = (): number => declaredNames.size;
 
 /** env の、値を伏せる環境変数と、環境変数で渡された git の設定の中の認証情報 */
 export function secretEnvEntries(env: NodeJS.ProcessEnv): [string, string][] {
-  const named = Object.entries(env).filter(
-    (entry): entry is [string, string] =>
-      typeof entry[1] === "string" &&
-      ((declaredNames.has(entry[0].toUpperCase()) && entry[1].length >= MIN_DECLARED_LENGTH) ||
-        (isSecretEnvName(entry[0]) && entry[1].length >= MIN_SECRET_LENGTH)),
-  );
+  const passed = new Set([...passedReadTokens(env), ...passedTestKeys(env)]);
+  const named = Object.entries(env).filter((entry): entry is [string, string] => {
+    const [name, value] = entry;
+    if (typeof value !== "string") return false;
+    if (passed.has(name) || declaredNames.has(name.toUpperCase()))
+      return value.length >= MIN_DECLARED_LENGTH;
+    const min = ALIAS_NAME.test(name) ? MIN_DECLARED_LENGTH : MIN_SECRET_LENGTH;
+    return isSecretEnvName(name) && value.length >= min;
+  });
   return [
     ...named,
     ...gitCredentialValues(env).filter(([, value]) => value.length >= MIN_SECRET_LENGTH),
   ];
 }
 
-/** これより短い値は伏せない（短い値は普通の文字列と見分けられず、ほかの文字列まで消してしまう） */
-export const MIN_SECRET_LENGTH = 8;
-/** 設定で認証情報と書かれた環境変数は、短い値も伏せる */
+/** 設定で認証情報と書かれた環境変数と、鍵やトークンの別名（人が置いたもの）は、短い値も伏せる */
 const MIN_DECLARED_LENGTH = 4;
-/** base64 の形は、これより短ければ照らさない（ほかの文字列に偶然当たる） */
-const MIN_ENCODED_LENGTH = 12;
 
-export const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-
-/** 値が base64 の列の中のどの位置から始まっても現れる部分（前後の文字に左右されない所だけ） */
-function base64Forms(value: string): string[] {
-  const bytes = Buffer.from(value, "utf8");
-  const forms = [0, 1, 2].map((offset) => {
-    const encoded = Buffer.concat([Buffer.alloc(offset), bytes]).toString("base64");
-    const start = Math.ceil((offset * 8) / 6);
-    return encoded.slice(start, Math.floor(((offset + bytes.length) * 8) / 6));
-  });
-  return forms
-    .flatMap((form) => [form, form.replaceAll("+", "-").replaceAll("/", "_")])
-    .filter((form) => form.length >= MIN_ENCODED_LENGTH);
-}
-
-/** 値の書き方の違い。改行のある値は、行ごとにも照らす（出力は行ごとに伏せる） */
-export function secretValueForms(value: string): string[] {
-  const lines = value
-    .split(/\r?\n/)
-    .filter((line) => line.length >= MIN_SECRET_LENGTH && !line.startsWith("-----"));
-  const plain = value.includes("\n") ? [value, ...lines] : [value];
-  const url = (text: string): string => {
-    try {
-      return encodeURIComponent(text);
-    } catch {
-      // 対にならないサロゲートは符号化できない
-      return text;
-    }
-  };
-  return [
-    ...new Set([
-      ...plain.flatMap((text) => [text, url(text), JSON.stringify(text).slice(1, -1)]),
-      ...base64Forms(value),
-    ]),
-  ];
-}
-
-/** 秘密の値のどれか（長いものを先に）に当たる正規表現と、値の形から名前を引く表。値がなければ null */
-export function secretValuePattern(
-  values: readonly (readonly [name: string, value: string])[],
-): { readonly pattern: RegExp; readonly names: ReadonlyMap<string, string> } | null {
-  const names = new Map<string, string>();
-  for (const [name, value] of values)
-    for (const form of secretValueForms(value)) if (!names.has(form)) names.set(form, name);
-  if (names.size === 0) return null;
-  const forms = [...names.keys()].sort((a, b) => b.length - a.length);
-  return { pattern: new RegExp(forms.map(escapeRegExp).join("|"), "g"), names };
-}
+/** 鍵とトークンの別名の頭（読み取り専用は cloud-env.ts、LLM の鍵は llm-keys.ts） */
+const ALIAS_NAME = new RegExp(`^(?:OKLOOM_READ_|${TEST_ALIAS_PREFIX})`, "i");
 
 /**
  * 文字列から秘密を伏せる関数を作る。名前が秘密らしい環境変数（`isSecretEnvName`）の値は `[REDACTED:<名前>]`、
@@ -138,7 +111,8 @@ export function createRedactor(...envs: readonly NodeJS.ProcessEnv[]): (text: st
     if (found !== null) {
       out = out.replace(found.pattern, (value) => `[REDACTED:${found.names.get(value) ?? "env"}]`);
     }
-    for (const [pattern, replacement] of SECRET_PATTERNS) out = out.replace(pattern, replacement);
+    for (const [pattern, replacement] of [...SECRET_PATTERNS, ...MARKED_PATTERNS])
+      out = out.replace(pattern, replacement);
     return out;
   };
 }

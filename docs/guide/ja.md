@@ -836,7 +836,7 @@ okloom run
 
 #### LLM の API を呼ぶテストの鍵
 
-`OPENAI_API_KEY`・`ANTHROPIC_API_KEY`・`GEMINI_API_KEY` のような LLM の API の鍵は、claude の起動に要るものを claude に渡すだけで、プロジェクトのコマンド（setup・check・E2E・性能のテスト・ステージング、作業役が終わるときの check、`okloom init --commands --run`）には渡しません。テストが LLM の API を呼ぶときは、テスト専用の鍵を作り、`OKLOOM_TEST_` を頭に付けた名前で、`okloom` を動かす環境に置きます。Okloom は、その値だけを元の名前に写して渡します。
+`OPENAI_API_KEY`・`ANTHROPIC_API_KEY`・`GEMINI_API_KEY` のような LLM の API の鍵は、claude の起動に要るものを claude に渡すだけで、プロジェクトのコマンド（setup・check・E2E・性能のテスト・ステージング・評価セットの採点、作業役が終わるときの check、`okloom init --commands --run`）には渡しません。テストが LLM の API を呼ぶときは、テスト専用の鍵を作り、`OKLOOM_TEST_` を頭に付けた名前で、`okloom` を動かす環境に置きます。Okloom は、その値だけを元の名前に写して渡します。
 
 ```sh
 export OKLOOM_TEST_OPENAI_API_KEY="$MY_LOW_LIMIT_KEY"
@@ -845,17 +845,19 @@ okloom run
 
 - 上限額の低い専用の鍵を使います。作業役が自分で動かすコマンドからも読めます
 - テストを動かすたびに料金がかかります。検証は 1 つの Issue で何度も動き、ミューテーションテスト（設定の `testQuality`）はテストを変異の数だけ動かします。ふだんのテストでは応答を差し替え、本物の API を呼ぶテストは少なくすることを勧めます
-- 使える名前は、Claude Code が認証に読む変数と、主な提供元の鍵の変数です（一覧と出典は [llm-keys.json](../../plugin/lib/llm-keys.json)）。一覧にない鍵らしい名前の別名は、使わないことを `okloom run` の始めに表示します。クラウドの認証情報と `GITHUB_TOKEN` には効きません
+- 使える名前は、Claude Code が認証に読む変数と、主な提供元の鍵の変数です（一覧と出典は [llm-keys.json](../../plugin/lib/llm-keys.json)）。一覧にない鍵らしい名前の別名は、使わないことを `okloom run` の始めに表示します。クラウドの認証情報と `GITHUB_TOKEN` には効きません。名前の大文字小文字は、どの OS でも区別しません
 - `ANTHROPIC_API_KEY` のように Claude Code が認証に読む名前は、作業役の環境では `OKLOOM_TEST_ANTHROPIC_API_KEY` のままです。元の名前で渡すと、作業役の claude がその鍵で動いてしまうためです。検証のコマンドには元の名前で渡ります
 - 評価役には渡しません。評価役が動かし直したテストは、鍵がないために落ちるか飛ばされます。そのときは検証ゲートの記録で判定するよう、評価役に伝えます
 - 現在の動作の記録（`okloom init --baseline --run`）と差分テスト（`okloom baseline`）にも渡しません。LLM の応答は毎回変わるので、LLM の API を呼ばない入力だけを記録します
-- 渡した名前は `run.json` の `testKeys`、環境にあったのに渡さなかった名前は `withheldKeys` に残します。値は残さず、コマンドの出力と claude の応答からも伏せます。コマンドが落ちたときは、渡さなかった名前と別名の置き方を端末にだけ表示します（Issue と PR には書きません）
+- 渡した名前は `run.json` の `testKeys`、環境にあったのに渡さなかった名前は `withheldKeys` に残します。値は残さず、コマンドの出力と claude の応答からも伏せます。コマンドが落ちたときは、渡さなかった名前（claude の認証にだけ使うものを除く）と別名の置き方を端末にだけ表示します（Issue と PR には書きません）
 - 接続先の URL（`ANTHROPIC_BASE_URL`・`OPENAI_BASE_URL` など）は渡しますが、プロジェクトのコマンドには、URL の中の利用者名とパスワードを除いて渡します
 
 更新するとき：
 
-- テストが LLM の API を呼ぶプロジェクトでは、更新の前に別名を置いてください。鍵がないとテストを飛ばす作りのプロジェクトは、check が緑のまま、確かめていないことが増えます。飛ばしたテストの数を見てください
-- CLI とプラグインを一緒に上げてください（`claude plugin marketplace update okloom` と `claude plugin update okloom@okloom`）。プラグインが古いと、作業役が終わるときの check にだけ、検証ゲートと違う環境が渡ります。サンドボックスの enforce では、古いプラグインを見つけて起動の直後に止めます。ほかのモードでは止めません
+- テストが LLM の API を呼ぶプロジェクトでは、鍵は別名で置いたものだけがテストに渡ります。鍵がないとテストを飛ばす作りなら、別名を置かなくても check は緑のままで、その分は確かめていません。飛ばしたテストの数を見てください
+- CLI とプラグインを一緒に上げてください（`claude plugin marketplace update okloom` と `claude plugin update okloom@okloom`）。プラグインが古いと、作業役が終わるときの check にだけ、検証ゲートと違う環境が渡ります。サンドボックスの enforce では、古いプラグインを見つけて起動の直後に止めます。ほかのモードでは止めず、端末に 1 回だけ警告します
+- Claude Code の `apiKeyHelper` のスクリプトや MCP サーバーが、LLM の鍵を環境変数から読んでいるなら、`okloom` が起動する claude の中では、claude の認証に要る鍵しか読めません。鍵のファイルや OS の資格情報の保管場所から読む形にしてください
+- claude を Microsoft Foundry で動かすとき、鍵（`ANTHROPIC_FOUNDRY_API_KEY` など）は、`okloom` を動かす環境に `CLAUDE_CODE_USE_FOUNDRY` があるときだけ claude に渡します。`CLAUDE_CODE_USE_FOUNDRY` を `settings.json` の `env` にだけ書いているなら、`okloom` を動かす環境にも置いてください
 - 自分で `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` を設定していると、Claude Code が、作業役のコマンドと hook の環境から名前が鍵らしい変数を除きます。別名で置いた鍵も届かなくなり、作業役が終わるときの check は検証ゲートと違う結果になります。Okloom はこの変数を設定しません
 
 #### 環境変数で渡した git の認証情報

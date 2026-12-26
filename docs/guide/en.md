@@ -836,7 +836,7 @@ okloom run
 
 #### Keys for tests that call an LLM API
 
-LLM API keys such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `GEMINI_API_KEY` are given only to claude, and only the ones it needs to start. They are not given to your project's commands (setup, check, E2E, performance tests, staging, the check that runs when the worker finishes, and `okloom init --commands --run`). If your tests call an LLM API, create a key just for tests and put it in the environment that runs `okloom`, under the name prefixed with `OKLOOM_TEST_`. Okloom copies only that value to the original name.
+LLM API keys such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and `GEMINI_API_KEY` are given only to claude, and only the ones it needs to start. They are not given to your project's commands (setup, check, E2E, performance tests, staging, grading of the evaluation set, the check that runs when the worker finishes, and `okloom init --commands --run`). If your tests call an LLM API, create a key just for tests and put it in the environment that runs `okloom`, under the name prefixed with `OKLOOM_TEST_`. Okloom copies only that value to the original name.
 
 ```sh
 export OKLOOM_TEST_OPENAI_API_KEY="$MY_LOW_LIMIT_KEY"
@@ -845,17 +845,19 @@ okloom run
 
 - Use a dedicated key with a low spending limit. Commands the worker runs on its own can read it too
 - Every test run costs money. Verification runs many times for one Issue, and mutation testing (`testQuality` in the config) runs the tests once per mutant. We suggest replacing the responses in everyday tests and keeping tests that call the real API few
-- The names that work are the variables Claude Code reads for authentication and the key variables of the main providers (the list and its sources are in [llm-keys.json](../../plugin/lib/llm-keys.json)). If an alias looks like a key but is not on the list, `okloom run` says at the start that it is not used. It does not work for cloud credentials or `GITHUB_TOKEN`
+- The names that work are the variables Claude Code reads for authentication and the key variables of the main providers (the list and its sources are in [llm-keys.json](../../plugin/lib/llm-keys.json)). If an alias looks like a key but is not on the list, `okloom run` says at the start that it is not used. It does not work for cloud credentials or `GITHUB_TOKEN`. Names are matched without regard to case on every OS
 - Names Claude Code reads for authentication, such as `ANTHROPIC_API_KEY`, stay as `OKLOOM_TEST_ANTHROPIC_API_KEY` in the worker's environment, because under the original name the worker's claude would run on that key. The verification commands get the original name
 - The evaluator does not get these keys. Tests it runs again fail or are skipped without the key, so it is told to judge by the verification gate's records in that case
 - Recording current behavior (`okloom init --baseline --run`) and the regression check (`okloom baseline`) do not get them either. LLM responses change every time, so record only inputs that do not call an LLM API
-- The names passed are kept in `testKeys` in `run.json`, and the names that were set but not passed in `withheldKeys`. The values are not kept, and are masked in command output and claude's responses. When a command fails, the names not passed and how to set the alias are shown only in the terminal (not in Issues or PRs)
+- The names passed are kept in `testKeys` in `run.json`, and the names that were set but not passed in `withheldKeys`. The values are not kept, and are masked in command output and claude's responses. When a command fails, the names not passed (except those used only for claude's authentication) and how to set the alias are shown only in the terminal (not in Issues or PRs)
 - Endpoint URLs (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` and so on) are passed, but your project's commands get them without the user name and password in the URL
 
 When you update:
 
-- If your tests call an LLM API, set the alias before you update. If your tests are written to skip when there is no key, check stays green while less is verified. Look at the number of skipped tests
-- Update the CLI and the plugin together (`claude plugin marketplace update okloom` and `claude plugin update okloom@okloom`). With an old plugin, only the check that runs when the worker finishes gets a different environment from the verification gate. With the sandbox on enforce, Okloom finds an old plugin and stops right after launch. In other modes it does not stop
+- If your tests call an LLM API, they get only the keys you set with the alias. If your tests are written to skip when there is no key, check stays green without the alias, but those tests verify nothing. Look at the number of skipped tests
+- Update the CLI and the plugin together (`claude plugin marketplace update okloom` and `claude plugin update okloom@okloom`). With an old plugin, only the check that runs when the worker finishes gets a different environment from the verification gate. With the sandbox on enforce, Okloom finds an old plugin and stops right after launch. In other modes it does not stop, and warns once in the terminal
+- If a Claude Code `apiKeyHelper` script or an MCP server reads LLM keys from environment variables, inside the claude that `okloom` launches it can read only the keys claude needs for authentication. Have it read them from a key file or the OS credential store
+- When claude runs on Microsoft Foundry, its keys (`ANTHROPIC_FOUNDRY_API_KEY` and so on) are given to claude only if `CLAUDE_CODE_USE_FOUNDRY` is set in the environment that runs `okloom`. If you set `CLAUDE_CODE_USE_FOUNDRY` only in `env` in `settings.json`, also set it in the environment that runs `okloom`
 - If you set `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` yourself, Claude Code removes variables whose names look like keys from the worker's commands and hooks. Keys set with the alias do not arrive either, and the check that runs when the worker finishes gives different results from the verification gate. Okloom does not set this variable
 
 #### Git credentials passed in environment variables

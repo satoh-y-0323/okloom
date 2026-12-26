@@ -10,6 +10,7 @@ import {
   createOutputRedactor,
   createRedactor,
   isSecretEnvName,
+  MARKED_PATTERN_DATA,
   SECRET_PATTERN_DATA,
   StreamRedactor,
   secretValueForms,
@@ -172,7 +173,8 @@ test("コミットの作者と画面の種類の環境変数は、秘密に数�
 });
 
 test("秘密の形のデータには、すべて出典がある", () => {
-  for (const { id, sources, pattern, flags } of SECRET_PATTERN_DATA) {
+  for (const { id, sources, pattern, flags } of [...SECRET_PATTERN_DATA, ...MARKED_PATTERN_DATA]) {
+    assert.doesNotMatch(pattern, /\{\{/, id);
     assert.ok(sources.length > 0, id);
     for (const source of sources) {
       assert.match(source.url, /^https?:\/\//, id);

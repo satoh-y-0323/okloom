@@ -103,7 +103,7 @@ const status = value === "good" ? 200 : 503;
 writeFileSync(join(process.env.OKLOOM_STAGING_EVIDENCE, "health.har"), JSON.stringify({ log: { entries: [
   { request: { method: "GET", url: "https://staging.invalid/health" }, response: { status } },
 ] } }));
-if (status !== 200) { console.error("health check returned " + status + " (value: " + value + ")"); process.exit(1); }
+if (status !== 200) { console.error("health check returned " + status + " (value: " + value + ", key: " + process.env.OPENAI_API_KEY + ")"); process.exit(1); }
 `;
 // 片付け：一時環境を消す。FAKE_CLEANUP_FAIL が 1 なら落ちる
 const CLEANUP = `import { rmSync } from "node:fs";
@@ -329,15 +329,26 @@ function assertSealed(s: ReturnType<typeof scenario>, detail: string): void {
 }
 
 test("ステージングでの確かめが落ちたら、片付けてから出力を作業役に返してやり直させ、確かめられたら片付けて PR にする。認証情報はデプロイの段にだけ渡る", () => {
-  const s = scenario("retry", "staged", [
-    worker("works-locally"),
-    evaluator(),
-    worker("good", ["ステージングへのデプロイ", "health check returned 503"]),
-    evaluator(),
-  ]);
+  const s = scenario(
+    "retry",
+    "staged",
+    [
+      worker("works-locally"),
+      evaluator(),
+      // 別名で置いた LLM の鍵は段のコマンドにも渡り、出力では伏せる（#460）
+      worker("good", [
+        "ステージングへのデプロイ",
+        "health check returned 503",
+        "key: [REDACTED:OPENAI_API_KEY]",
+      ]),
+      evaluator(),
+    ],
+    { OKLOOM_TEST_OPENAI_API_KEY: "fake-test-0123456789", GEMINI_API_KEY: "fake-own-0123456789" },
+  );
   const result = s.run();
   assert.equal(result.status, 0, result.detail);
   assert.match(result.stdout, /1 回目：ステージングにデプロイして起動を確かめます/, result.detail);
+  assert.match(result.stderr, /^okloom: 環境変数 GEMINI_API_KEY は、/m, result.detail);
   assert.match(
     result.stdout,
     /2 回目：ステージングで起動を確かめました。片付け: done/,

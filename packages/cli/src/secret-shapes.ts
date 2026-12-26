@@ -26,6 +26,8 @@ export const SECRET_DATA = JSON.parse(readFileSync(DATA_FILE, "utf8")) as {
     readonly flags: string;
     /** 名前や文脈がなくても秘密とみなせる強い形。`random` は、ふつうの語だけでできた見本を除く */
     readonly certain?: "always" | "random";
+    /** 前に伏せた跡のある所だけの形。2 回目にだけ当てる */
+    readonly secondOnly?: boolean;
     readonly sources: readonly {
       readonly url: string;
       readonly title: string;
@@ -37,21 +39,36 @@ export const SECRET_DATA = JSON.parse(readFileSync(DATA_FILE, "utf8")) as {
 /** 前に伏せた跡（`[REDACTED]`・`[REDACTED:<名前か種類>]`）の形。`secret-patterns.json` の `{{redacted}}` */
 const REDACTED_MARK = "\\[REDACTED(?::[^\\]\\r\\n]{0,120})?\\]";
 
-export const SECRET_PATTERN_DATA = SECRET_DATA.patterns.map((item) => ({
-  ...item,
-  pattern: item.pattern
+/** もう伏せた値を飛ばす所。1 回目は跡で始まる値をすべて飛ばし、2 回目は中の形（跡だけの値）だけを飛ばす */
+const MARKED = /\{\{marked\}\}(.*?)\{\{\/marked\}\}/g;
+
+const expand = (pattern: string): string =>
+  pattern
     .replaceAll("{{redacted}}", REDACTED_MARK)
     .replaceAll("{{notSecretKeys}}", SECRET_DATA.notSecretKeys.join("|"))
-    .replaceAll("{{notSecretPasses}}", SECRET_DATA.notSecretPasses.join("|")),
-}));
+    .replaceAll("{{notSecretPasses}}", SECRET_DATA.notSecretPasses.join("|"));
+
+/** 1 回目に当てる形 */
+export const SECRET_PATTERN_DATA = SECRET_DATA.patterns
+  .filter((item) => item.secondOnly !== true)
+  .map((item) => ({ ...item, pattern: expand(item.pattern.replace(MARKED, () => "\\[REDACTED")) }));
+
+/** 2 回目に当てる形。跡の後ろに文字が続く値を、範囲ごと伏せる（docs/decisions.md「#460」） */
+export const MARKED_PATTERN_DATA = SECRET_DATA.patterns
+  .filter((item) => item.secondOnly === true || item.pattern.includes("{{marked}}"))
+  .map((item) => ({ ...item, pattern: expand(item.pattern.replace(MARKED, "$1")) }));
+
+type SecretPattern = readonly [pattern: RegExp, replacement: string];
+
+const compile = ({ pattern, flags }: { pattern: string; flags: string }): SecretPattern => {
+  const keeps = /^\((?!\?)/.test(pattern);
+  return [new RegExp(pattern, flags), keeps ? "$1[REDACTED]" : "[REDACTED]"];
+};
 
 /** 形で見分ける秘密。置き換えの `$1` は残す部分（1 つめの括弧がなければ空） */
-export const SECRET_PATTERNS: readonly (readonly [RegExp, string])[] = SECRET_PATTERN_DATA.map(
-  ({ pattern, flags }) => {
-    const keeps = /^\((?!\?)/.test(pattern);
-    return [new RegExp(pattern, flags), keeps ? "$1[REDACTED]" : "[REDACTED]"];
-  },
-);
+export const SECRET_PATTERNS: readonly SecretPattern[] = SECRET_PATTERN_DATA.map(compile);
+/** SECRET_PATTERNS をすべて当てた後に、続けて当てる形 */
+export const MARKED_PATTERNS: readonly SecretPattern[] = MARKED_PATTERN_DATA.map(compile);
 
 /** ふつうの語（短い英単語・略語・末尾の短い番号・日付やポートの数字・同じ文字の繰り返し） */
 const WORD = /^(?:[A-Z]?[a-z]{0,12}\d{0,4}|[A-Z]{1,12}\d{0,4}|\d{1,8}|(.)\1*)$/;

@@ -82,7 +82,7 @@ if (values.some(([, value]) => value === "broken")) {
 }
 export const rules = existsSync("src/rules.txt") ? readFileSync("src/rules.txt", "utf8").trim() : "";
 if (rules === "no-ok" && values.some(([, value]) => value === "ok")) {
-  console.error("check: ok is not allowed");
+  console.error("check: ok is not allowed (key " + (process.env.OPENAI_API_KEY ?? "none") + ")");
   process.exit(1);
 }
 console.log("check: " + values.map(([name, value]) => name + "=" + value).join(" "));

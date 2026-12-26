@@ -469,7 +469,7 @@ test("①② がすべて合格なら、合格と書く", () => {
   assert.doesNotMatch(prompt, /LLM の API の鍵/);
   assert.match(
     buildEvaluatorPrompt({ ...promptInput, testKeysWithheld: true }),
-    /あなたの環境にはその鍵がありません/,
+    /あなたの環境にはその鍵がありません.*出力とコードの両方で確かめたときに限ります.*鍵があるときに完了条件を本当に確かめているか.*合格の根拠にしない/,
   );
 });
 

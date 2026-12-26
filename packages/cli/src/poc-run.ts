@@ -30,6 +30,7 @@ import { parseArgs } from "node:util";
 import { Budget } from "./budget.ts";
 import { assertUnchanged, inOkloomHome } from "./clean.ts";
 import type { Output } from "./cli.ts";
+import { withoutCloudCredentials } from "./cloud-env.ts";
 import { commitFilesOn } from "./commit-files.ts";
 import { assertReadyToPush } from "./commit-view.ts";
 import {
@@ -39,6 +40,7 @@ import {
   type OkloomConfig,
   POC_ENV,
   POC_EVIDENCE_DIR,
+  projectCommandEnv,
   readResolvedConfigAtRef,
   validateConfig,
 } from "./config.ts";
@@ -1471,7 +1473,14 @@ function smokeCommand(args: readonly string[], output: Output, cwd: string): num
       return 1;
     }
     output.stdout(`$ ${command}\n`);
-    const result = spawnSync(command, { cwd, shell: true, stdio: "inherit", windowsHide: true });
+    const result = spawnSync(command, {
+      cwd,
+      // 直接動かしたときも、検証ゲートのコマンドと同じ環境にする（#460）
+      env: projectCommandEnv(withoutCloudCredentials(process.env), command),
+      shell: true,
+      stdio: "inherit",
+      windowsHide: true,
+    });
     if (result.error !== undefined) {
       output.stderr(`okloom poc smoke: 起動できません: ${result.error.message}\n`);
       return 1;
