@@ -1777,7 +1777,7 @@ function dropTexts<T extends object>(found: Found<T>[], drop: boolean): void {
 const SMALL_BRACES = 16;
 
 /**
- * 波かっこを展開した語の大きさの合計を、上限までにする（MAX_BRACE_FORMS_SIZE）。引用符の中の大きなものは、超えたら、受け取った
+ * 波かっこを展開した語の大きさの合計を、上限までにする（MAX_BRACE_FORMS_SIZE）。引用符の中の大きなものは、合計か 1 語の上限を超えたら、受け取った
  * コマンドが展開しうるものと、残りが名前だけのものを何にでもなりうるとし、空白か `"` のあるもの（コードや JSON のことが多い）は
  * `*` にして照らす。全体が 1 つの波かっこなら、中の項目も 1 つずつ照らす
  */
@@ -1785,9 +1785,11 @@ function settleBraces(reads: readonly Found<ReadTarget>[], state: Expansion): Re
   let quoted = 0;
   return reads.flatMap(({ braces, ...read }) => {
     if (braces === "shell") countShellBraces(state, read.path);
-    else if (braceFormCount(read.path) > SMALL_BRACES) {
-      quoted += braceSize(read.path);
-      if (quoted > MAX_BRACE_FORMS_SIZE) {
+    else {
+      const overflows = braceListOverflows(read.path);
+      if (braceFormCount(read.path) > SMALL_BRACES) quoted += braceSize(read.path);
+      else if (!overflows) return [read];
+      if (overflows || quoted > MAX_BRACE_FORMS_SIZE) {
         const rest = withoutBraces(read.path);
         const code =
           braces !== "tool" &&

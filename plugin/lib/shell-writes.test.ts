@@ -380,4 +380,19 @@ test("長いコマンドと閉じていないコマンドでも解析が終わ�
       last.slice(0, 40),
     );
   }
+  // 1 語だけで上限を超えるものも、同じに照らす
+  const alone: [string, boolean][] = [
+    [`fd -g '{conf/.env,${"x,".repeat(300)}}'`, true],
+    [`cat '{conf/.env,x y,${"x".repeat(600_000)}}'`, true],
+    [`node -e '${"const { a, b } = f(); ".repeat(300)}'`, false],
+    [`curl -d '{"a": ".env", ${'"c": 1, '.repeat(300)}}' u`, false],
+  ];
+  for (const [command, stops] of alone) {
+    const found = analyzeShell(command, options(), false).reads;
+    assert.equal(
+      found.some(({ path }) => matchSecretPath(secrets, path) !== null),
+      stops,
+      command.slice(0, 40),
+    );
+  }
 });

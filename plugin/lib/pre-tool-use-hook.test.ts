@@ -1224,7 +1224,10 @@ test("秘密らしいファイルを Read・Grep で読もうとしたら止め�
     const reason = denied(decide(secrets, tool, input));
     assert.ok(reason?.includes("秘密らしいファイル"), `${tool} ${JSON.stringify(input)}`);
     assert.ok(reason?.includes("最後の応答"), "人に回すよう促す");
-    assert.ok(reason?.includes("単独で呼び出し"), "検索語なら、分ければ通ると知らせる");
+    assert.ok(
+      reason?.includes("行末の `\\` を付けずに、単独で呼び出し"),
+      "検索語なら、分ければ通ると知らせる",
+    );
     assert.ok(reason?.includes("Bash のツール"), "PowerShell なら、Bash で通ると知らせる");
   }
 });
