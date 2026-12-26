@@ -16,7 +16,8 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { LINK_KINDS, linkTarget } from "./testing/outside-link.ts";
-import { pidAlive, waitUntil } from "./testing/wait.ts";
+import { waitStopped } from "./testing/process-log.ts";
+import { waitUntil } from "./testing/wait.ts";
 import {
   assertCloneSettled,
   assertRefsExpected,
@@ -926,7 +927,7 @@ setTimeout(() => {}, 120_000);`,
   const { pid, args, prompt, askpass } = JSON.parse(readFileSync(seen, "utf8"));
   assert.equal(args[0], "example.invalid");
   assert.deepEqual([prompt, askpass], ["0", "never"]);
-  await waitUntil("控えた接続の ssh が止まるの", () => !pidAlive(pid));
+  await waitStopped("控えた接続の ssh", [{ pid, expected: { marker: "hang.cjs" } }]);
 });
 
 test("作業役が一度でも動いた後のベースの setup では、hook のほかの設定を控え直さない（#438・#446）", async () => {

@@ -6,7 +6,7 @@
  * `okloom clean` が途中で止まった実行の残りを消すことを確かめる。人が直す場面は run-sandbox-cache-help.e2e.test.ts
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { runCli } from "./testing/cli-run.ts";
@@ -67,9 +67,11 @@ test("設定の sandbox.cacheEnv だけで依存の準備が通り、作業役�
     assert.ok(visitsOf(visits, "evaluator").length > 0, detail);
     assert.deepEqual(readdirSync(victim), ["keep.txt"], detail);
     // 残ったプロセスは、次の段の前に止めてある（Linux は名前空間ごと終わる。macOS は探して止める）
-    const lingered = readFileSync(join(p.f.dir, "linger.pid"), "utf8");
+    const lingered = join(p.f.dir, "linger.pid");
+    assert.ok(existsSync(lingered), detail);
     if (process.platform === "darwin") {
-      assert.equal(leftProcessState(join(p.f.dir, "linger.pid")).alive, false, lingered);
+      const state = leftProcessState(lingered);
+      assert.equal(state.alive, false, state.detail);
     }
     // 終われば消える
     assert.equal(existsSync(left), false, detail);
