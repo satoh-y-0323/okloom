@@ -519,6 +519,7 @@ test("マージの操作を送った後の結末：緊急停止と記録する�
   };
   run(["init", "--quiet", "--bare", remote], place);
   run(["init", "--quiet", "-b", "main", repo], place);
+  mkdirSync(join(place, "runs", "run-a"), { recursive: true });
   mkdirSync(join(repo, ".okloom"));
   const config = {
     version: 1,
@@ -552,7 +553,7 @@ test("マージの操作を送った後の結末：緊急停止と記録する�
     const issueLabels: string[] = [];
     const result = await autoMerge({
       runId: "run-a",
-      runDir: place,
+      runDir: join(place, "runs", "run-a"),
       repoRoot: repo,
       worktree: repo,
       projectDir: ".",
