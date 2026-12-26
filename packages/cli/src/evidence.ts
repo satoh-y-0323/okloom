@@ -94,7 +94,7 @@ export type EvidenceEntry = {
   /** 写しの SHA-256。写しがなければ null */
   readonly sha256: string | null;
   readonly truncated: boolean;
-  /** 伏せた数（種類ごと。credential と secret だけ） */
+  /** 伏せた数（種類ごと。credential と secret だけ。数え方は investigation.ts の redactions と同じ） */
   readonly redactions: Readonly<Record<string, number>>;
 };
 

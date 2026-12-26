@@ -94,6 +94,7 @@ const VALUES = {
   jwt: ["eyJ", ".", "."].map((head) => head + "aB3x".repeat(4)).join(""),
 };
 const { user, token, first, second, jwt } = VALUES;
+const pem = (edge: string): string => `-----${edge} PRIVATE KEY-----`;
 
 test("ふつうの伏せ方と調査キットの伏せ方のどちらも、1 行に並んだ値を残さない（#460）", () => {
   const env = { PGUSER: user, LOG_TOKEN: token };
@@ -133,6 +134,19 @@ test("ふつうの伏せ方と調査キットの伏せ方のどちらも、1 行
     `https://${token}${first}@h.example/x`,
     `https://u:${token}${first}@h.example/x`,
     `?sig=${token}#${first} credentials: "${second}"`,
+    // Cookie の一覧の後ろに、別の名前と値が続く
+    `set-cookie: ["sid=${token}; Path=/"] token="${first}"`,
+    `Set-Cookie: ['sid=${token}'], api_key='${first}'`,
+    `{ cookie: ["a=${token}"], token="${first}" }`,
+    `cookie: [a=${token}] password="${first}"`,
+    `cookie: ${token} password="${first}"`,
+    `cookie: " a=${first}`,
+    `cookie: [a=[REDACTED] password="${first}"\ntoken=${token}\n]`,
+    `set-cookie: ["sid=${token}]${first}"]`,
+    // PEM の途中に既知の値がある（改行を文字で書いた形と、終わりの行がない形も）
+    `${pem("BEGIN")}\n${first}\n${token}\n${second}\n${pem("END")}`,
+    `${pem("BEGIN")}\\n${first}${token}${second}\\n${pem("END")}`,
+    `${pem("BEGIN")}\n${first}\n${token}\n${second}`,
   ];
   for (const [name, redact] of Object.entries(redactors)) {
     for (const line of lines) {
@@ -151,6 +165,15 @@ test("ふつうの伏せ方と調査キットの伏せ方のどちらも、1 行
     redactors.investigation(`postgres://${user}:${first}@db/app`),
     "postgres://[REDACTED:credential]:[REDACTED:secret]@db/app",
   );
+  // 引用符の中の行に書いたヘッダーの後ろの、ほかの項目は消さない
+  for (const name of ["Authorization", "Cookie"]) {
+    assert.equal(
+      redactors.investigation(`{"msg":"got ${name}: ${token}","status":200,"path":"/?a=b"}`),
+      `{"msg":"got ${name}: [REDACTED:credential]","status":200,"path":"/?a=b"}`,
+    );
+  }
+  // 1 つの所を既知の値と秘密の形の両方で伏せると、両方に数える
+  assert.deepEqual(investigation(`password=${token}!abcd`).counts, { credential: 1, secret: 1 });
 });
 
 test("伏せる：後ろに文の終わりの点や記号が続く IP アドレスなどの個人情報も伏せる（#460）", () => {

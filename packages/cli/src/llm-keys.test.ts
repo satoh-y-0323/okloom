@@ -124,12 +124,14 @@ test("接続先の URL は残し、プロジェクトのコマンドには利用
   const source = {
     ANTHROPIC_BASE_URL: "https://user:pa%40ss@gw.example.test/v1?x=a@b",
     OPENAI_BASE_URL: "http://127.0.0.1:8080/v1/@me",
+    OPENAI_API_BASE: "https://user:pass@gw.example.test/v1",
     OLLAMA_HOST: "user:pass@host.example.test:11434",
     HTTPS_PROXY: "http://user:pass@proxy.example.test:3128",
   };
   const command = withoutCloudCredentials(source, linux);
   assert.equal(command.ANTHROPIC_BASE_URL, "https://gw.example.test/v1?x=a@b");
   assert.equal(command.OPENAI_BASE_URL, source.OPENAI_BASE_URL);
+  assert.equal(command.OPENAI_API_BASE, "https://gw.example.test/v1");
   assert.equal(command.OLLAMA_HOST, "host.example.test:11434");
   // LLM の接続先ではないもの（プロキシ）は変えない
   assert.equal(command.HTTPS_PROXY, source.HTTPS_PROXY);
@@ -137,6 +139,8 @@ test("接続先の URL は残し、プロジェクトのコマンドには利用
     ["https://user:pa/ss@gw.example.test/v1", "https://gw.example.test/v1"],
     ["//user:pass@gw.example.test/", "//gw.example.test/"],
     ["user:pa/ss@gw.example.test:443", "gw.example.test:443"],
+    // ポート番号のある、名前だけのホスト（コンテナなど）の URL は変えない
+    ["http://ollama:8080/v1/@me", "http://ollama:8080/v1/@me"],
     ["http://[::1]:8080/@me", "http://[::1]:8080/@me"],
     ["gw.example.test:8080/@me", "gw.example.test:8080/@me"],
     ["https://gw.example.test/v1?x=a@b", "https://gw.example.test/v1?x=a@b"],

@@ -428,6 +428,10 @@
         "retrievedAt": "2026-12-26"
       },
       {
+        "url": "https://github.com/openai/openai-python/blob/v0.28.1/openai/__init__.py",
+        "retrievedAt": "2026-12-26"
+      },
+      {
         "url": "https://github.com/openai/openai-python/blob/main/src/openai/lib/azure.py",
         "retrievedAt": "2026-12-26"
       },
@@ -456,6 +460,7 @@
       "CO_API_URL",
       "GOOGLE_GEMINI_BASE_URL",
       "OLLAMA_HOST",
+      "OPENAI_API_BASE",
       "OPENAI_BASE_URL"
     ]
   }

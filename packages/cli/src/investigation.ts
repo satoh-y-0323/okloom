@@ -34,6 +34,7 @@ import { mkdirPrivate } from "./private-dir.ts";
 import {
   declareSecretEnvNames,
   MARKED_PATTERNS,
+  SECRET_PATTERN_DATA,
   SECRET_PATTERNS,
   secretEnvEntries,
   secretValuePattern,
@@ -63,7 +64,7 @@ export type InvestigationSourceRecord = {
   /** 渡した中身の大きさ（バイト。伏せて切り詰めた後。見出しを除く） */
   readonly bytes: number;
   readonly truncated: boolean;
-  /** 伏せた数（種類ごと） */
+  /** 当てた形ごとに数えた、伏せた数（種類ごと）。同じ所を既知の値と秘密の形の両方で伏せると、両方に数える */
   readonly redactions: Readonly<Record<string, number>>;
 };
 
@@ -197,10 +198,18 @@ const secretRule = (
   },
 });
 
+/** 始まりと終わりで決まる、行をまたぐ範囲の形。途中に伏せた跡があっても、1 回目に範囲ごと伏せる */
+const RANGE_IDS: ReadonlySet<string> = new Set(["private-key", "cookie-list"]);
+
 const SECRET_RULES: readonly Rule[] = [
   // 認証情報の値として先に伏せた跡（Bearer [REDACTED:credential] など）を含むものは、次の回に任せる
-  ...SECRET_PATTERNS.map((item) =>
-    secretRule(item, (_value, match) => match.includes("[REDACTED:")),
+  // （範囲の形を除く）
+  ...SECRET_PATTERNS.map((item, index) =>
+    secretRule(item, (value, match) =>
+      RANGE_IDS.has(SECRET_PATTERN_DATA[index]?.id ?? "")
+        ? ONLY_MARKS.test(value)
+        : match.includes("[REDACTED:"),
+    ),
   ),
   // 値の全体が跡なら、種類の名前を残す。跡のほかにも文字があれば、1 行に並んだ別の値かもしれないので、範囲ごと
   // 伏せる（docs/decisions.md「#460」）

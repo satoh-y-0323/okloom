@@ -844,6 +844,7 @@ okloom run
 ```
 
 - Use a dedicated key with a low spending limit. Commands the worker runs on its own can read it too
+- Do not use a short ordinary word such as `test` as a placeholder value. Values of 4 characters or more are masked in output, so every occurrence of that word becomes `[REDACTED:…]`
 - Every test run costs money. Verification runs many times for one Issue, and mutation testing (`testQuality` in the config) runs the tests once per mutant. We suggest replacing the responses in everyday tests and keeping tests that call the real API few
 - The names that work are the variables Claude Code reads for authentication and the key variables of the main providers (the list and its sources are in [llm-keys.json](../../plugin/lib/llm-keys.json)). If an alias looks like a key but is not on the list, `okloom run` says at the start that it is not used. It does not work for cloud credentials or `GITHUB_TOKEN`. Names are matched without regard to case on every OS
 - Names Claude Code reads for authentication, such as `ANTHROPIC_API_KEY`, stay as `OKLOOM_TEST_ANTHROPIC_API_KEY` in the worker's environment, because under the original name the worker's claude would run on that key. The verification commands get the original name
