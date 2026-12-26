@@ -6,9 +6,6 @@
 // 並びかを確かめ（callShape）、次に、コマンドごとのオプションの表で引数の位置を決める。表にないオプション、省略した長い名前、
 // 1 語が複数の引数に割れうる語が前にあるとき、決めた形に当たらない式は外さない。
 
-/** 展開できない部分（shell-writes.ts の ANY と同じ） */
-const UNKNOWN = "\u0000";
-
 /** 区切り delimiter までの正規表現か置き換える文字列。`[…]` は、区切りも `[` も `\` も含まないものだけ */
 const section = (delimiter: string): string =>
   `(?:[^${delimiter}\\\\\\n[]|\\\\[^\\n\\0]|\\[[^${delimiter}[\\]\\\\\\n]+\\])*`;
@@ -220,7 +217,7 @@ const JQ: Spec = {
   longValues: "indent library-path",
   longPairs: "arg argjson slurpfile rawfile argfile",
   // モジュールは、ファイルから読む
-  first: (program) => !/\b(?:import|include|modulemeta)\b|\0/.test(program),
+  first: (program) => !/\b(?:import|include|modulemeta)\b/.test(program),
 };
 
 /** 出典：https://pubs.opengroup.org/onlinepubs/9799919799/utilities/awk.html ・https://www.gnu.org/software/gawk/manual/gawk.html （2026-12-26 に確かめた） */

@@ -383,6 +383,10 @@ test("展開できない書き込み先は、保護されたパスの名前で�
     assert.ok(reason.includes(`- \`${path}\`（${source}）${UNEXPANDABLE_LINE}`), reason);
     assert.doesNotMatch(reason, /保護されたパスを書き換えようとした/, command);
     assert.doesNotMatch(reason, /protectedPaths|`\.okloom\/`|`e2e\/`/, command);
+    // 案内に書いた sed -i の形は、そのまま通る（#462）
+    const example = /`(sed -i "[^`]+)`/.exec(reason)?.[1];
+    assert.ok(example !== undefined, reason);
+    assert.deepEqual(decide(repo, "Bash", { command: example }), {}, example);
     const lines = records(repo, runId);
     assert.equal(lines.length, 1, command);
     assert.equal(lines[0]?.decision, "deny");
@@ -1220,6 +1224,7 @@ test("秘密らしいファイルを Read・Grep で読もうとしたら止め�
     const reason = denied(decide(secrets, tool, input));
     assert.ok(reason?.includes("秘密らしいファイル"), `${tool} ${JSON.stringify(input)}`);
     assert.ok(reason?.includes("最後の応答"), "人に回すよう促す");
+    assert.ok(reason?.includes("単独で呼び出し"), "検索語なら、分ければ通ると知らせる");
   }
 });
 

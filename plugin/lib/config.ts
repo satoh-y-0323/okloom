@@ -3507,6 +3507,13 @@ const tooManyBraces = (word: string, count: number): boolean =>
 /** どの名前にも当たりうるパス（`.` で始まるものと、始まらないもの）。何になるかを決められない語の代わりに照らす（#462） */
 export const ANY_NAMES: readonly string[] = [".*", "[x]*"];
 
+/** 語の波かっこを展開した結果（expandBraces）の数 */
+export function braceFormCount(word: string): number {
+  if (!word.includes("{")) return 1;
+  const { count } = braceGroups(word);
+  return tooManyBraces(word, count) ? 1 : count;
+}
+
 /** 選択肢を並べた波かっこ（`{a,b}`）の展開が上限を超えて、何になるかを決められないか（#462） */
 export function braceListOverflows(word: string): boolean {
   const { groups, count } = braceGroups(word);
