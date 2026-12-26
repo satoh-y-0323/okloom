@@ -162,7 +162,9 @@
     "packages/cli/src/investigation.test.ts",
     "packages/cli/src/redact.test.ts",
     "packages/cli/src/attempt-loop.test.ts",
-    "packages/cli/src/testing/fake-srt-manager.ts"
+    "packages/cli/src/testing/fake-srt-manager.ts",
+    "packages/cli/src/testing/secret-e2e.ts",
+    "packages/cli/src/run-read-token.e2e.test.ts"
   ],
   "issueLabels": ["okloom", "self"],
   "maxFailures": 3,
