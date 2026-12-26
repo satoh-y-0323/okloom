@@ -148,4 +148,30 @@ test("自動マージの途中の失敗：失敗した操作と元のエラー�
 
   // 同時に動く 2 つの okloom run のテストが落ちたときの失敗の文にも出る
   assert.match(describeMerge(f, merge, [result]), expected);
+
+  // マージの操作が成功で返っても、PR が開いたままなら（マージキューなど）、マージ済みとせずに人に回す（#467）
+  const before = f.remoteMain();
+  f.gh([issueOf(12)], [], { queueMerge: true });
+  const queued = runSync(f, "app", [worker("ok"), evaluator]);
+  assert.equal(queued.status, 1, queued.detail);
+  const waiting = runOf(f, 12).merge;
+  assert.equal(waiting?.status, "unknown", queued.detail);
+  assert.match(waiting?.reason ?? "", /受け付けられましたが、PR はまだマージされていません/);
+  assert.equal(f.remoteMain(), before);
+  assert.ok(f.state().issues[0]?.labels.includes("okloom:needs-human"), queued.detail);
+  assert.match(f.state().pullRequests?.[0]?.comments?.at(-1) ?? "", /マージキューに入っているか/);
+
+  // 判定と違う head でマージされていたら、PR と Issue で人に知らせ、Issue は閉じない（#467）
+  f.gh([issueOf(13)], [], {
+    defaultBranch: "develop",
+    loseMergeReply: { stderr: "HTTP 502: Bad Gateway", mergedHead: "b".repeat(40) },
+  });
+  const elsewhere = runSync(f, "app", [worker("ok"), evaluator]);
+  assert.equal(elsewhere.status, 0, elsewhere.detail);
+  assert.equal(runOf(f, 13).merge?.status, "stopped", elsewhere.detail);
+  assert.equal(runOf(f, 13).merge?.mergeCommit, null);
+  const [issue] = f.state().issues;
+  assert.equal(issue?.state ?? "OPEN", "OPEN");
+  assert.ok(issue?.labels.includes("okloom:needs-human"), elsewhere.detail);
+  assert.match(f.state().pullRequests?.[0]?.comments?.at(-1) ?? "", /違う形でマージされていました/);
 });

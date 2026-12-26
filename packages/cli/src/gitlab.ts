@@ -46,6 +46,7 @@ import {
   type LabelDefinition,
   type LabelEvent,
   labelsUnreadNotice,
+  MERGE_IN_PROGRESS,
   type MergeRequest,
   type NewIssue,
   type NewPullRequest,
@@ -856,9 +857,12 @@ export class GitLab implements RawForge, ForgeCi {
 
   // ---- MR（PR） ----
 
-  /** 開いている MR のブランチ名。フォークのプロジェクトから出した MR は数えない（#441） */
+  /** 開いている MR のブランチ名。マージを処理している途中（locked）のものも含める（#467）。フォークのプロジェクトから出した MR は数えない（#441） */
   listOpenPullRequestHeads(): string[] {
-    const { items } = this.#pages(`${this.#projectApi()}/merge_requests?state=opened`, MR_PAGES);
+    // opened を先に読む。読む間に opened から locked に移ったものも、後の一覧で見つかる
+    const items = ["opened", "locked"].flatMap(
+      (state) => this.#pages(`${this.#projectApi()}/merge_requests?state=${state}`, MR_PAGES).items,
+    );
     return items.flatMap((mr) =>
       isObject(mr) &&
       typeof mr.source_branch === "string" &&
@@ -917,7 +921,7 @@ export class GitLab implements RawForge, ForgeCi {
       labels: labelNames(mr.labels),
       headRefOid: mr.sha,
       baseRefName: mr.target_branch,
-      mergeStateStatus: status.mergeStateStatus,
+      mergeStateStatus: mr.state === "locked" ? MERGE_IN_PROGRESS : status.mergeStateStatus,
       reviewDecision: status.reviewDecision,
       checks,
       mergeCommit: mergeCommitOf(mr),

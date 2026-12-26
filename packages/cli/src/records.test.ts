@@ -533,6 +533,22 @@ test("緊急停止（stop）を読む。status の stopped と、自動マージ
     parseRunRecord({ ...runRecord("r"), stop: { ...stop, checkpoint: "merge" } }).ok,
     false,
   );
+  // 自動マージの結末と止めた理由は、実行を閉じる前（running）にも一緒に残せる（#467）
+  const merged = mergedRecord("r");
+  const merge = {
+    ...merged.merge,
+    status: "stopped" as const,
+    reason: "x",
+    mergeCommit: null,
+    afterMerge: null,
+  };
+  const running = { ...merged, status: "running", finishedAt: null, stop } as const;
+  assert.deepEqual(
+    [merge, { ...merge, status: "needs_review" as const }, null].map(
+      (kept) => parseRunRecord({ ...running, merge: kept }).ok,
+    ),
+    [true, false, false],
+  );
 });
 
 test("知らない項目は無視して読む（同じ版のうちに項目を足せる）", () => {

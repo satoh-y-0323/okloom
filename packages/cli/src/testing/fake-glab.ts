@@ -105,7 +105,8 @@ export type FakeGlabMergeRequest = {
   readonly title: string;
   readonly description: string;
   labels: string[];
-  state: "opened" | "closed" | "merged";
+  /** locked は、マージを処理している途中 */
+  state: "opened" | "closed" | "merged" | "locked";
   readonly web_url: string;
   readonly created_at: string;
   merged_at?: string;

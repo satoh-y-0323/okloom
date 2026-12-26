@@ -232,7 +232,10 @@ test("人が止める・入力の安全対策：CI を待つ間に Issue に okl
     result.detail,
   );
   const [pr] = f.state().pullRequests ?? [];
-  assert.match(pr?.comments?.[0] ?? "", /`issue_closed`：実行中に Issue が閉じられた/);
+  const comment = pr?.comments?.[0] ?? "";
+  assert.match(comment, /`issue_closed`：実行中に Issue が閉じられた/);
+  assert.match(comment, /開き直さなければ Okloom は取り込みません/);
+  assert.doesNotMatch(comment, /次の `okloom run` が/);
   assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
   assert.equal(pr?.state ?? "OPEN", "OPEN");
   const run = runOf(f, 6);

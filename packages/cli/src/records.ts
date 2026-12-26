@@ -445,8 +445,8 @@ export type ApprovalRecord = {
  * merged：マージし、マージ後のベースブランチの検証にも合格した。base_failed：マージしたが、マージ後の
  * ベースブランチの検証で落ちたか、検証できなかった（どちらかは reason に書く。Issue を作って人に知らせた）。needs_review：マージせずに PR を人に回した
  * （衝突・取り込み後の不合格・承認判定・CI・時間切れ・gh や git の失敗）。stopped：人が止めた
- * （PR に okloom:needs-review を付けた・PR を閉じた・人がマージした）。unknown：マージの操作が失敗で返り、読み直しても
- * マージされたかが分からない。マージしたとも、しなかったとも数えない（decisions.md「#467」）
+ * （PR に okloom:needs-review を付けた・PR を閉じた・人がマージした。判定と違う形でマージされていたときも）。unknown：マージの操作を送った後に読み直しても、
+ * マージされたと分からない。マージしたとも、しなかったとも数えない（decisions.md「#467」）
  */
 export const MERGE_STATUSES = [
   "merged",
@@ -491,7 +491,7 @@ export type MergeRoundRecord = {
    */
   readonly ci: CiExpectation | null;
   /**
-   * outcome が error の巡で、失敗した操作と元のエラーの文（git・gh のコマンド・終了コード・エラー出力の要点）。
+   * outcome が error の巡で、失敗した操作と元のエラーの文（git・gh のコマンド・終了コード・エラー出力の要点）か、マージの操作の後に読み直して分かったこと。
    * マージの操作が失敗で返り、読み直して結末を決めた巡（merged・stopped）にも、その失敗の文が入る（decisions.md「#467」）。
    * ほかの巡と、この項目を足す前の記録は null（decisions.md「M7 #286」）
    */
@@ -645,7 +645,7 @@ export type RunRecord = {
   readonly firstE2e?: FirstE2eRunRef | null;
   /**
    * 緊急停止で止まったとき（stop.ts。M7 #227 で足した項目）の、止まった区切り・見つけた時刻・合図（止めた人・時刻・
-   * 理由）。status が stopped か、自動マージを止めた pr_created の実行だけが持つ。それ以外とこの項目を足す前の
+   * 理由）。status が stopped か、自動マージを止めた pr_created（閉じる前は running）の実行だけが持つ。それ以外とこの項目を足す前の
    * 記録は null（読むときは、無ければ null とみなす）
    */
   readonly stop: StopRecord | null;
@@ -2242,9 +2242,12 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
           "run.json の security（セキュリティ事案の修正）なのに、eval があるか issue.number が 0 ではありません",
       };
     }
+    // 自動マージの結末は、実行を閉じる前（running）に残す。止めた理由も一緒に持てる（#467）
+    const mergeKept = record.status === "running" && record.merge !== null;
     if (
       (record.status === "stopped") !== (record.stop !== null) &&
-      record.status !== "pr_created"
+      record.status !== "pr_created" &&
+      !mergeKept
     ) {
       return {
         ok: false,
@@ -2252,7 +2255,7 @@ export function parseRunRecord(value: unknown): Check<RunRecord> {
       };
     }
     if (
-      record.status === "pr_created" &&
+      (record.status === "pr_created" || mergeKept) &&
       record.stop !== null &&
       record.merge?.status !== "stopped"
     ) {

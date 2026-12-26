@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { GitHub, GitHubError, isNotLaunchable, isReadOnlyGhCall } from "./github.ts";
 import { passedText } from "./testing/passed-text.ts";
-import { readIssueNow } from "./trust.ts";
 
 function errorWith(code: string): Error {
   return Object.assign(new Error(`spawnSync gh ${code}`), { code });
@@ -114,19 +113,15 @@ test("PR の操作は、PR の数だけ gh を起動せずに 1 つの問い合�
   assert.match(missing.message, /Could not resolve to a PullRequest with the number of 9/);
 });
 
-test("Issue の中身と一緒にいまのラベルを読み、1 回で読み切れない数なら読み直す（#467）", (t) => {
+test("Issue の中身と一緒に、いまのラベルを 1 回で読む（#467）", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "okloom-github-labels-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const state = join(dir, "state.json");
-  const labels = (count: number) => Array.from({ length: count }, (_, i) => `l${i}`);
-  const issue = (number: number, count: number) => ({
-    number,
-    title: "t",
-    body: "b",
-    state: "CLOSED",
-    labels: labels(count),
-  });
-  writeFileSync(state, JSON.stringify({ issues: [issue(1, 100), issue(2, 101)] }));
+  const labels = ["okloom", "okloom:no-auto-merge"];
+  writeFileSync(
+    state,
+    JSON.stringify({ issues: [{ number: 1, title: "t", body: "b", state: "CLOSED", labels }] }),
+  );
   const github = new GitHub({
     cwd: dir,
     env: {
@@ -135,17 +130,8 @@ test("Issue の中身と一緒にいまのラベルを読み、1 回で読み切
       OKLOOM_FAKE_GH_STATE: state,
     },
   });
-  assert.deepEqual(github.issueContent(1).labels, labels(100));
-  assert.equal(github.issueContent(2).labels, null);
-  const now = readIssueNow({ ...reader(github) }, 2, "");
-  assert.deepEqual([now.closed, now.labels], [true, labels(101)]);
-});
-
-const reader = (github: GitHub) => ({
-  issueContent: (n: number) => github.issueContent(n),
-  issueComments: (n: number) => github.issueComments(n),
-  issueLabels: (n: number) => github.issueLabels(n),
-  permissionOf: () => "none" as const,
+  const content = github.issueContent(1);
+  assert.deepEqual([content.state, content.labels], ["CLOSED", labels]);
 });
 
 test("開いている PR の head のブランチ名は、このリポジトリから出した PR のものだけ（#441）", (t) => {

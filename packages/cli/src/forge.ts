@@ -224,6 +224,9 @@ export type PullRequestCheck = {
   readonly bucket: "pass" | "fail" | "pending";
 };
 
+/** PullRequestView の mergeStateStatus：置き場所がマージを処理している途中（GitLab の locked。#467） */
+export const MERGE_IN_PROGRESS = "MERGING";
+
 export type PullRequestView = {
   /** OPEN・CLOSED・MERGED */
   readonly state: string;
@@ -233,7 +236,10 @@ export type PullRequestView = {
   readonly headRefOid: string;
   /** マージする先のブランチ */
   readonly baseRefName: string;
-  /** GitHub の mergeStateStatus の言葉（CLEAN・BLOCKED・BEHIND・DIRTY・UNSTABLE・HAS_HOOKS・UNKNOWN など） */
+  /**
+   * GitHub の mergeStateStatus の言葉（CLEAN・BLOCKED・BEHIND・DIRTY・UNSTABLE・HAS_HOOKS・UNKNOWN など）。置き場所が
+   * マージを処理している途中なら MERGE_IN_PROGRESS
+   */
   readonly mergeStateStatus: string;
   /** レビューの状態（APPROVED・REVIEW_REQUIRED・CHANGES_REQUESTED、なければ空） */
   readonly reviewDecision: string;

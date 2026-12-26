@@ -294,6 +294,7 @@ import {
 } from "./staging.ts";
 import {
   CHECKPOINT_LABELS,
+  confirmedStopOf,
   createStopGuard,
   formatStoppedIssueComment,
   formatStopReason,
@@ -443,7 +444,7 @@ worktree・ブランチ・PR を残して、Issue を取り込む前に戻す（
 
 終了コード: 0 = PR を作った（マージした・人に回した PR を含む）、または取り込む Issue がない。
             1 = Issue を人に回した・戻した・隔離した、マージ後のベースブランチの検証で落ちた、
-                または失敗した。同時に進めたときは、1 件でも 1 なら 1
+                自動マージされたかを確かめられなかった、または失敗した。同時に進めたときは、1 件でも 1 なら 1
             3 = 緊急停止の合図があったので、取り込まなかったか途中で止めた（1 に当たるものがなければ）
 
 オプション:
@@ -4230,7 +4231,11 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
         forge,
         output,
         timing: context.timing,
-        keep: (merge) => log.keep({ merge }),
+        keep: (merge) => {
+          // 監査ログが途中で読んでも、止めた理由が欠けないようにする
+          const stop = merge.status === "stopped" ? found.stop : null;
+          log.keep(stop === null ? { merge } : { merge, stop });
+        },
         e2eTurn: context.e2eTurn,
         locks: context.locks,
         by: context.by,
@@ -4241,6 +4246,10 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
         },
         stop: () => {
           found.stop = context.stopGuard("merge");
+          return found.stop === null ? null : formatStopReason(found.stop);
+        },
+        confirmedStop: () => {
+          found.stop = confirmedStopOf(context.stopGuard("merge"));
           return found.stop === null ? null : formatStopReason(found.stop);
         },
       });

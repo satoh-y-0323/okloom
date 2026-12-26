@@ -60,6 +60,13 @@ test("合格：進んだベースを merge で取り込んで ①② を回し�
   );
   assert.match(result.stdout, /マージ後のベースブランチは検証ゲートに合格しました/, result.detail);
 
+  // ふつうの成功では、マージの後の PR の読み直しは 1 回だけ（#467）
+  const firstCalls = f.calls().map((args) => args.slice(0, 2).join(" "));
+  const views = firstCalls
+    .slice(firstCalls.indexOf("pr merge"))
+    .filter((call) => call === "pr view");
+  assert.equal(views.length, 1, result.detail);
+
   const run = runOf(f, 1);
   const main = f.remoteMain();
   const [pr] = f.state().pullRequests ?? [];

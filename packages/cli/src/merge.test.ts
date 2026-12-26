@@ -5,7 +5,7 @@ import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { ciProgress, GITHUB_ACTIONS, judgeCiExpectation } from "./ci-expectation.ts";
-import { ForgeError, type PullRequestView } from "./forge.ts";
+import { ForgeError, MERGE_IN_PROGRESS, type PullRequestView } from "./forge.ts";
 import {
   type AutoMergeOptions,
   acquireMergeLock,
@@ -19,8 +19,13 @@ import {
   readCiExpectation,
   readMergeResult,
 } from "./merge.ts";
-import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
+import {
+  formatBaseFailedIssue,
+  formatMergedElsewhereComment,
+  formatMergeHandOffComment,
+} from "./report.ts";
 import { UnsafePathError } from "./safe-write.ts";
+import { confirmedStopOf, createStopGuard, formatStopReason, type StopReader } from "./stop.ts";
 import { failRecordWrites } from "./testing/fail-log-writes.ts";
 import { fakeClock } from "./testing/fake-clock.ts";
 
@@ -110,6 +115,7 @@ test("GitHub が head を反映するまで・マージできるかわかるま�
   assert.equal(nextMergeStep(view({ headRefOid: "b".repeat(40) }), settled).kind, "wait");
   assert.equal(nextMergeStep(view({ mergeStateStatus: "UNKNOWN" }), settled).kind, "wait");
   assert.equal(nextMergeStep(view({ mergeStateStatus: "BLOCKED" }), settled).kind, "wait");
+  assert.equal(nextMergeStep(view({ mergeStateStatus: MERGE_IN_PROGRESS }), settled).kind, "wait");
   const review = nextMergeStep(
     view({ mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED" }),
     settled,
@@ -217,7 +223,7 @@ test("チェックが 1 つもないとき：来るはずなら待ち、来な�
   );
 });
 
-test("マージの操作が失敗で返った後の読み直し：判定したコミットが対象のブランチに入ったときだけマージ済みとし、分からなければ分からないと返す（#467）", async () => {
+test("マージの操作を送った後の読み直し：判定したコミットが対象のブランチに入ったときだけマージ済みとし、分からなければ分からないと返す（#467）", async () => {
   const merged = { state: "MERGED", mergeCommit: "c".repeat(40) };
   const lost = new ForgeError("つながらない");
   type Read = Partial<PullRequestView> | Error;
@@ -249,14 +255,14 @@ test("マージの操作が失敗で返った後の読み直し：判定した�
   assert.deepEqual(await resultOf([lost, {}, merged]), { result: done, reads: 3, waited: 2000 });
 
   // 判定していないコミット・別のブランチ・閉じられた PR は、マージ済みと認めない
-  for (const [change, reason] of [
-    [{ ...merged, headRefOid: "b".repeat(40) }, /head：bbbbbbb/],
-    [{ ...merged, baseRefName: "release" }, /ベース：release/],
-    [{ state: "CLOSED" }, /閉じられていました/],
+  for (const [change, kind, reason] of [
+    [{ ...merged, headRefOid: "b".repeat(40) }, "elsewhere", /head：bbbbbbb/],
+    [{ ...merged, baseRefName: "release" }, "elsewhere", /ベース：release/],
+    [{ state: "CLOSED" }, "closed", /閉じられていました/],
   ] as const) {
     const { result, reads } = await resultOf([change]);
-    assert.equal(result.kind, "stop");
-    if (result.kind === "stop") assert.match(result.reason, reason);
+    assert.equal(result.kind, kind);
+    if ("reason" in result) assert.match(result.reason, reason);
     assert.equal(reads, 1);
   }
 
@@ -268,11 +274,20 @@ test("マージの操作が失敗で返った後の読み直し：判定した�
   });
   // 最後の読み直しが失敗したら、前に開いていても、いまは分からない
   assert.deepEqual(await resultOf([{}, lost]), {
-    result: { kind: "unknown", error: "つながらない" },
+    result: { kind: "unknown", error: "PR を読めません: つながらない" },
     reads: MERGE_RESULT_READS,
     waited,
   });
-  await assert.rejects(resultOf([new TypeError("想定外")]), TypeError);
+  // 操作は送った後なので、どの例外でも投げない
+  assert.equal((await resultOf([new TypeError("想定外")])).result.kind, "unknown");
+  // 置き場所がマージを処理している途中なら、開いたままとは言わない
+  const merging = { mergeStateStatus: MERGE_IN_PROGRESS };
+  assert.deepEqual(await resultOf([merging]), {
+    result: { kind: "unknown", error: "置き場所がまだマージを処理しています" },
+    reads: MERGE_RESULT_READS,
+    waited,
+  });
+  assert.deepEqual(await resultOf([merging, merged]), { result: done, reads: 2, waited: 1000 });
 
   // 緊急停止：待たずにあと 1 回だけ読み、分かった事実を返す
   assert.deepEqual(await resultOf([lost, merged], 1), { result: done, reads: 2, waited: 0 });
@@ -282,6 +297,52 @@ test("マージの操作が失敗で返った後の読み直し：判定した�
     waited: 0,
   });
   assert.equal((await resultOf([lost], 1)).result.kind, "unknown");
+});
+
+test("マージの操作を送った後の読み直し：停止の合図も一緒に読めないだけなら待ち、手元の停止のファイルか読めた停止の Issue があれば待たない（#467）", async () => {
+  const merged = { state: "MERGED", mergeCommit: "c".repeat(40) };
+  const file = join(root, "STOP");
+  /** 接続が切れていて、until ミリ秒で戻る置き場所 */
+  const resultOf = async (until: number, stopIssue = false) => {
+    const clock = fakeClock();
+    const reach = <T>(value: T): T => {
+      if (clock.now() < until) throw new ForgeError("つながらない");
+      return value;
+    };
+    const issue = {
+      number: 9,
+      title: "止める",
+      url: "https://github.com/o/r/issues/9",
+      labels: [],
+    };
+    const actor = { login: "dev", type: "User", role: "author" };
+    const forge = {
+      kind: "github",
+      listOpenIssues: () => (stopIssue ? [issue] : reach([])),
+      labelEvents: () => [{ actor, createdAt: "2026-12-26T00:00:00Z" }],
+      permissionOf: () => "write",
+    } as unknown as StopReader;
+    const guard = createStopGuard(file, forge, { stdout: () => {}, stderr: () => {} });
+    // マージの操作の前の確かめは、読めなければ止まる
+    assert.ok(until === 0 || guard("merge") !== null);
+    const result = await readMergeResult({
+      view: () => reach(view(merged)),
+      headCommit: head,
+      baseBranch: "main",
+      pollMs: 1000,
+      stop: () => {
+        const stop = confirmedStopOf(guard("merge"));
+        return stop === null ? null : formatStopReason(stop);
+      },
+      clock,
+    });
+    return [result.kind, clock.now()];
+  };
+  assert.deepEqual(await resultOf(1500), ["merged", 2000]);
+  assert.deepEqual(await resultOf(1500, true), ["unknown", 0]);
+  writeFileSync(file, "{}");
+  assert.deepEqual(await resultOf(1500), ["unknown", 0]);
+  rmSync(file);
 });
 
 test("CI の定義とコミットのメッセージを、パスの長い worktree でも読む（#467）", (t) => {
@@ -554,6 +615,13 @@ test("自動マージをやめるときの PR のコメントと、マージ後�
     comment,
     /`okloom:needs-review` を付けたので、Okloom はこの PR をもうマージしません/,
   );
+
+  const elsewhere = formatMergedElsewhereComment({
+    runId: "r1",
+    issueNumber: 8,
+    reason: "違う形でマージされていました",
+  });
+  assert.match(elsewhere, /中身を判定しておらず[\s\S]*Issue #8 が片付いていれば閉じて/);
 
   const failed = {
     runId: "r1",

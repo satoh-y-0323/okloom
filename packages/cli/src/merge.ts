@@ -11,8 +11,8 @@
  * 4. 取り込んだコミットを PR のブランチに push し、GitHub の CI（PR の head に付くチェックと、ブランチ保護が
  *    求めるもの）を待つ。落ちたら人に回す
  * 5. マージの直前にベースが進んでいたら 2 に戻る（3 巡まで）。Issue を読み直し（ラベル・閉じられたか・題名と本文）、
- *    承認判定をやり直して、規則に当たれば人に回す。どちらでもなければ squash でマージする。マージの操作が失敗で
- *    返ったら、PR を読み直して事実を確かめる（decisions.md「#467」）
+ *    承認判定をやり直して、規則に当たれば人に回す。どちらでもなければ squash でマージする。マージの操作を
+ *    送ったら、返事によらず PR を読み直して事実を確かめる（decisions.md「#467」）
  * 6. マージの後、ベースブランチの先端で ①② をもう一度回す。落ちたら Issue を作って人に知らせる。
  *    自動ではリバートしない
  *
@@ -49,6 +49,7 @@ import {
   ForgeError,
   LABEL_NEEDS_HUMAN,
   LABEL_NEEDS_REVIEW,
+  MERGE_IN_PROGRESS,
   type PullRequestView,
 } from "./forge.ts";
 import {
@@ -81,6 +82,7 @@ import {
 import { fetchBranch } from "./repo-remote.ts";
 import {
   formatBaseFailedIssue,
+  formatMergedElsewhereComment,
   formatMergeHandOffComment,
   formatMergeUnknownComment,
 } from "./report.ts";
@@ -105,7 +107,7 @@ const REMOTE = "origin";
 export const MERGE_LOCK_FILE = "merge.lock";
 /** ベースが進み続けたときに、取り込み直す回数の上限 */
 export const MAX_MERGE_ROUNDS = 3;
-/** マージの操作が失敗で返ったときに、結果が決まるまで PR を読み直す回数の上限 */
+/** マージの操作を送った後に、結果が決まるまで PR を読む回数の上限 */
 export const MERGE_RESULT_READS = 3;
 
 export type MergeTiming = {
@@ -304,6 +306,9 @@ export function nextMergeStep(
   if (view.baseRefName !== expected.baseBranch) {
     return { kind: "stop", reason: `PR のベースが ${view.baseRefName} に変えられていました` };
   }
+  if (view.mergeStateStatus === MERGE_IN_PROGRESS) {
+    return { kind: "wait", reason: "置き場所がマージを処理しているのを待っています" };
+  }
   if (expected.ci.kind === "hand_off") {
     return { kind: "hand_off", outcome: "escalated", reason: expected.ci.reason };
   }
@@ -353,19 +358,21 @@ export function nextMergeStep(
   return { kind: "merge" };
 }
 
-/** マージの操作が失敗で返った後に、PR を読み直して分かったこと */
+/** マージの操作を送った後に、PR を読み直して分かったこと */
 export type MergeResult =
   | { readonly kind: "merged"; readonly mergeCommit: string | null }
-  /** 人が閉じた、または判定したコミットか対象のブランチと違う形でマージした */
-  | { readonly kind: "stop"; readonly reason: string }
+  /** 判定したコミットか対象のブランチと違う形でマージされていた */
+  | { readonly kind: "elsewhere"; readonly reason: string }
+  | { readonly kind: "closed"; readonly reason: string }
   /** 開いたまま。stopped は、読み直す間に見つけた緊急停止の理由 */
   | { readonly kind: "open"; readonly stopped: string | null }
   | { readonly kind: "unknown"; readonly error: string };
 
 /**
- * マージの操作が失敗で返った後に、PR を読み直して事実を確かめる（decisions.md「#467」）。置き場所の中でマージがまだ
- * 進んでいることがあるので、マージされたか閉じられたと分かるまで、MERGE_RESULT_READS 回まで読む。緊急停止の合図が
- * あれば、待たずにあと 1 回だけ読んで終える
+ * マージの操作を送った後に、PR を読み直して事実を確かめる（decisions.md「#467」）。置き場所の中でマージがまだ
+ * 進んでいることがあるので、マージされたか閉じられたと分かるまで、MERGE_RESULT_READS 回まで読む。緊急停止の合図
+ * （stop。読めなかっただけのものは含めない）があれば、待たずにあと 1 回だけ読んで終える。操作は送った後なので、
+ * 読み直しのどの例外も投げずに unknown にする
  */
 export async function readMergeResult(options: {
   readonly view: () => PullRequestView;
@@ -381,25 +388,27 @@ export async function readMergeResult(options: {
     try {
       view = options.view();
     } catch (error) {
-      if (!(error instanceof ForgeError)) throw error;
-      return { kind: "unknown", error: error.message };
+      return { kind: "unknown", error: `PR を読めません: ${afterMergeProblem(error)}` };
     }
     if (view.state === "MERGED") {
       if (view.headRefOid === headCommit && view.baseRefName === baseBranch) {
         return { kind: "merged", mergeCommit: view.mergeCommit };
       }
       return {
-        kind: "stop",
+        kind: "elsewhere",
         reason: `PR は、Okloom が判定したものと違う形でマージされていました（head：${view.headRefOid.slice(0, 7)}、ベース：${view.baseRefName}）`,
       };
     }
-    if (view.state !== "OPEN") return { kind: "stop", reason: "PR が閉じられていました" };
+    if (view.state !== "OPEN") return { kind: "closed", reason: "PR が閉じられていました" };
+    if (view.mergeStateStatus === MERGE_IN_PROGRESS) {
+      return { kind: "unknown", error: "置き場所がまだマージを処理しています" };
+    }
     return { kind: "open", stopped: null };
   };
   let stopped: string | null = null;
   for (let reads = 1; ; reads++) {
     const result = read();
-    if (result.kind === "merged" || result.kind === "stop") return result;
+    if (result.kind !== "open" && result.kind !== "unknown") return result;
     if (stopped !== null || reads >= MERGE_RESULT_READS) {
       return result.kind === "open" ? { kind: "open", stopped } : result;
     }
@@ -610,6 +619,11 @@ export type AutoMergeOptions = {
   readonly timing: MergeTiming;
   /** 結末を実行記録に残す。マージの順番の印を放す前に呼ぶ（次の実行が進む前に事実を残す。decisions.md「#467」） */
   readonly keep?: ((merge: MergeRecord) => void) | undefined;
+  /**
+   * 読めた緊急停止の合図だけの理由（置き場所の合図を読めなかっただけなら null）。マージの操作を送った後は止めるものが
+   * ないので、結果の読み直しを待つかどうかだけに使う（#467）
+   */
+  readonly confirmedStop?: (() => string | null) | undefined;
   /** マージの結果を読み直すときに待つ時計。省略時は本物 */
   readonly clock?: Clock;
   /**
@@ -871,32 +885,27 @@ async function mergeRounds(
     return reason === null ? null : halt(reason, { base, commit, gate, approval });
   };
   /**
-   * マージされたかが分からないまま、人に回す。印とコメントは 1 つずつ書き、書けないものがあっても残りを書く。マージ
-   * 済みなら Issue だけが開いたまま残ることがあるので、次の実行が取り込み直さないよう Issue にも印を付ける
+   * マージの操作を送った後に、印とコメントを 1 つずつ書く。書けないものがあっても残りを書く。Issue だけが開いたまま
+   * 残ることがあるので、次の実行が取り込み直さないよう、Issue の印を最初に付ける
    */
-  const leaveUnknown = (details: string): MergeRecord => {
-    const reason =
-      "マージの操作が失敗で返り、読み直しても、PR がマージされたかを確かめられませんでした";
-    output.stderr(`okloom: ${reason}: ${details}\n`);
+  const notifyAfterMerge = (comment: string, markPullRequest: boolean): void => {
     const { issueNumber } = options;
     const writes: [string, () => void][] = [
       [
         `Issue #${issueNumber} に ${LABEL_NEEDS_HUMAN} を付けられませんでした。次の okloom run が取り込み直すことがあるので、PR の状態を見て、マージ済みなら Issue を閉じ、そうでなければこのラベルを付けてください`,
         () => forge.editLabels(issueNumber, { add: [LABEL_NEEDS_HUMAN] }),
       ],
-      [
+    ];
+    if (markPullRequest) {
+      writes.push([
         `PR に ${LABEL_NEEDS_REVIEW} を付けられませんでした`,
         () => forge.addPullRequestLabels(pullRequest, [LABEL_NEEDS_REVIEW]),
-      ],
-      [
-        "PR にコメントを書けませんでした",
-        () =>
-          forge.commentPullRequest(
-            pullRequest,
-            formatMergeUnknownComment({ runId: options.runId, issueNumber, details }),
-          ),
-      ],
-    ];
+      ]);
+    }
+    writes.push([
+      "PR にコメントを書けませんでした",
+      () => forge.commentPullRequest(pullRequest, comment),
+    ]);
     for (const [problem, write] of writes) {
       try {
         write();
@@ -904,7 +913,33 @@ async function mergeRounds(
         output.stderr(`okloom: ${problem}: ${unwrittenReason(error)}\n`);
       }
     }
+  };
+  /** マージされたかが分からないまま、人に回す */
+  const leaveUnknown = (reason: string, details: string): MergeRecord => {
+    output.stderr(`okloom: ${reason}: ${details}\n`);
+    notifyAfterMerge(
+      formatMergeUnknownComment({
+        runId: options.runId,
+        issueNumber: options.issueNumber,
+        reason,
+        details,
+      }),
+      true,
+    );
     return done("unknown", reason, { lockWaitMs });
+  };
+  /** 判定と違う形でマージされていたので、マージ後の検証も Issue を閉じる処理もせずに、人に知らせる */
+  const leaveMergedElsewhere = (reason: string): MergeRecord => {
+    output.stderr(`okloom: ${reason}\n`);
+    notifyAfterMerge(
+      formatMergedElsewhereComment({
+        runId: options.runId,
+        issueNumber: options.issueNumber,
+        reason,
+      }),
+      false,
+    );
+    return done("stopped", reason, { lockWaitMs });
   };
 
   for (let round = 1; round <= MAX_MERGE_ROUNDS; round++) {
@@ -1155,49 +1190,61 @@ async function mergeRounds(
             if (!(error instanceof ForgeError)) throw error;
             failure = clipError(error.message);
           }
-          if (failure === null) {
-            record({ base, commit, gate: gateSummary, approval, outcome: "merged" });
-            try {
-              mergeCommit = forge.viewPullRequest(pullRequest).mergeCommit;
-            } catch (error) {
-              output.stderr(
-                `okloom: マージでできたコミットを読めませんでした: ${afterMergeProblem(error)}\n`,
-              );
-            }
-          } else {
-            // 失敗で返っても、置き場所の中ではマージされていることがある。読み直した事実で決める（#467）
+          if (failure !== null) {
             output.stderr(
               `okloom: マージの操作が失敗で返ったので、PR を読み直して確かめます: ${failure}\n`,
             );
-            const result = await readMergeResult({
-              view: () => forge.viewPullRequest(pullRequest),
-              headCommit: commit,
-              baseBranch: options.baseBranch,
-              pollMs: timing.pollMs,
-              stop: () => options.stop?.() ?? null,
-              clock: options.clock ?? systemClock,
-            });
-            const at = { base, commit, gate: gateSummary, approval, error: failure };
-            if (result.kind === "unknown") {
-              const error = clipError(`${failure}\n読み直しの失敗: ${result.error}`);
-              record({ ...at, outcome: "error", error });
-              return leaveUnknown(error);
-            }
-            if (result.kind === "stop") {
-              record({ ...at, outcome: "stopped" });
-              output.stdout(`自動マージをやめました: ${result.reason}\n`);
-              return done("stopped", result.reason, { lockWaitMs });
-            }
-            if (result.kind === "open") {
-              if (result.stopped !== null) return halt(result.stopped, at);
-              throw new MergeError(
-                `${failure}\n読み直した時点では、PR は開いたままで、マージされていませんでした`,
-              );
-            }
-            record({ ...at, outcome: "merged" });
-            mergeCommit = result.mergeCommit;
-            output.stdout("読み直すと、判定したコミットでマージ済みでした\n");
           }
+          // 操作の返事ではなく、読み直した事実で決める（#467）。失敗で返ってもマージされていることがあり、成功で返っても
+          // マージキューに入っただけのことがある
+          const result = await readMergeResult({
+            view: () => forge.viewPullRequest(pullRequest),
+            headCommit: commit,
+            baseBranch: options.baseBranch,
+            pollMs: timing.pollMs,
+            stop: () => options.confirmedStop?.() ?? null,
+            clock: options.clock ?? systemClock,
+          });
+          const at = {
+            base,
+            commit,
+            gate: gateSummary,
+            approval,
+            ...(failure === null ? {} : { error: failure }),
+          };
+          if (result.kind === "closed") {
+            record({ ...at, outcome: "stopped" });
+            output.stdout(`自動マージをやめました: ${result.reason}\n`);
+            return done("stopped", result.reason, { lockWaitMs });
+          }
+          if (result.kind === "elsewhere") {
+            record({ ...at, outcome: "stopped" });
+            return leaveMergedElsewhere(result.reason);
+          }
+          if (result.kind === "open" && failure !== null) {
+            if (result.stopped !== null) return halt(result.stopped, at);
+            throw new MergeError(
+              `${failure}\n読み直した時点では、PR は開いたままで、マージされていませんでした`,
+            );
+          }
+          if (result.kind !== "merged") {
+            const reason =
+              failure !== null
+                ? "マージの操作が失敗で返り、読み直しても、PR がマージされたかを確かめられませんでした"
+                : result.kind === "open"
+                  ? "マージの操作は受け付けられましたが、PR はまだマージされていません"
+                  : "マージの操作は受け付けられましたが、PR がマージされたかを確かめられませんでした";
+            const last =
+              result.kind === "open"
+                ? "読み直した時点では、PR は開いたままでした（マージキューに入ったなど）"
+                : result.error;
+            const error = clipError([failure, last].filter((line) => line !== null).join("\n"));
+            record({ ...at, outcome: "error", error });
+            return leaveUnknown(reason, error);
+          }
+          record({ ...at, outcome: "merged" });
+          mergeCommit = result.mergeCommit;
+          if (failure !== null) output.stdout("読み直すと、判定したコミットでマージ済みでした\n");
           output.stdout(`PR をマージしました（${mergeCommit?.slice(0, 7) ?? "コミットは不明"}）\n`);
           return await checkAfterMerge(options, mergeCommit, lockWaitMs, done);
         }
