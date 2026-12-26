@@ -493,7 +493,13 @@ function perfMetricsOf(run: RunRecord): PerfMetrics | null {
 
 /** Issue の実行記録からステージングの段の結果を数える。段を動かしていなければ null */
 function stagingMetricsOf(issueRuns: readonly RunRecord[]): StagingMetrics | null {
-  const lastStaged = issueRuns.findLast((run) => run.staging !== undefined && run.staging !== null);
+  // 実行中の段の途中の記録（interrupted）は、まだ結果ではない（#468）
+  const lastStaged = issueRuns.findLast(
+    (run) =>
+      run.staging !== undefined &&
+      run.staging !== null &&
+      !(run.status === "running" && run.staging.outcome === "interrupted"),
+  );
   const staging = lastStaged?.staging ?? null;
   if (staging === null) return null;
   const retries = staging.cleanup.retries ?? [];
@@ -662,7 +668,9 @@ export function computeMetrics(input: MetricsInput): Metrics {
       failed: perIssue.filter(
         (issue) => issue.staging !== null && issue.staging.outcome !== "passed",
       ).length,
-      cleanupPending: perIssue.filter((issue) => issue.staging?.cleanup === "failed").length,
+      cleanupPending: perIssue.filter(
+        (issue) => issue.staging?.cleanup === "failed" || issue.staging?.cleanup === "pending",
+      ).length,
       cleanedByRetry: perIssue.filter((issue) => issue.staging?.cleanedByRetry === true).length,
     },
     perIssue,
@@ -679,6 +687,7 @@ const STAGING_OUTCOME_LABELS: Readonly<Record<StagingOutcome, string>> = {
   deploy_failed: "デプロイが落ちた",
   verify_failed: "確かめが落ちた",
   budget_exceeded: "上限",
+  interrupted: "途中で止まった",
 };
 const STAGING_IDENTITY_LABELS: Readonly<Record<StagingIdentityStatus, string>> = {
   matched: "合った",
@@ -691,6 +700,7 @@ const STAGING_CLEANUP_LABELS: Readonly<Record<StagingCleanupStatus, string>> = {
   done: "済み",
   failed: "残っている",
   not_needed: "不要",
+  pending: "残っている",
 };
 
 const usd = (value: number | null): string => (value === null ? "-" : `$${value.toFixed(2)}`);

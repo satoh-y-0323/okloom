@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,12 +8,22 @@ import { EVAL_RESULT_FILE_COPY, evalLiveness } from "./clean.ts";
 import { EVAL_RESULT_FILE } from "./eval.ts";
 import {
   BOOT_MARGIN_MS,
+  currentProbe,
+  currentProcess,
   type HostState,
   isProcessAlive,
   judgeLiveness,
+  judgeProcess,
   PROCESS_FILE,
+  type ProcessIdentity,
   type ProcessMark,
+  type ProcessProbe,
+  parseLstart,
+  parseStatStart,
+  processStateOf,
   readProcessMark,
+  START_MARGIN_MS,
+  writeProcessIdentity,
   writeProcessMark,
 } from "./liveness.ts";
 
@@ -90,4 +100,91 @@ test("evalLiveness：result.json があれば終わった採点。なければ�
   assert.equal(evalLiveness(evalDir).state, "alive");
   writeFileSync(join(evalDir, EVAL_RESULT_FILE), "{}");
   assert.equal(evalLiveness(evalDir).state, "finished");
+});
+
+const probe = (change: Partial<ProcessProbe> = {}): ProcessProbe => ({
+  host: "pc",
+  platform: "linux",
+  bootId: "boot-1",
+  pidNamespace: "pid:[1]",
+  gone: () => false,
+  startOf: () => 500,
+  ...change,
+});
+const identity: ProcessIdentity = {
+  pid: 2 ** 30,
+  host: "pc",
+  platform: "linux",
+  start: 500,
+  bootId: "boot-1",
+  pidNamespace: "pid:[1]",
+};
+
+test("judgeProcess：止まったと言うのは、同じ機械・OS・名前空間で、いないか別のプロセスだと確かめられたときだけ（#468）", () => {
+  const gone = { gone: () => true };
+  const cases: [string, unknown, Partial<ProcessProbe>, string][] = [
+    ["同じプロセス", identity, {}, "alive"],
+    ["PID がない", identity, gone, "stopped"],
+    ["PID を別のプロセスが使っている", identity, { startOf: () => 501 }, "stopped"],
+    ["調べている間に終わった", identity, { startOf: () => "gone" }, "stopped"],
+    ["OS が起動し直した", identity, { bootId: "boot-2" }, "stopped"],
+    ["開始時刻を読めない", identity, { startOf: () => null }, "unknown"],
+    ["別の機械", identity, { ...gone, host: "mac" }, "unknown"],
+    ["別の OS", identity, { ...gone, platform: "win32" }, "unknown"],
+    ["別の名前空間", identity, { ...gone, pidNamespace: "pid:[2]" }, "unknown"],
+    ["名前空間を読めない", { ...identity, pidNamespace: null }, gone, "unknown"],
+    ["起動の ID を読めない", identity, { ...gone, bootId: null }, "unknown"],
+    ["印がない", undefined, gone, "unknown"],
+    ["開始のない印", { ...identity, start: undefined }, gone, "unknown"],
+  ];
+  for (const [name, mark, change, expected] of cases) {
+    assert.equal(judgeProcess(mark, probe(change)).state, expected, name);
+  }
+  // Windows と macOS は、起動の間と丸めの分だけ新しくても同じプロセスとみなす
+  const mac = { ...identity, platform: "darwin", bootId: null, pidNamespace: null };
+  const at = (start: number) =>
+    judgeProcess(
+      mac,
+      probe({ platform: "darwin", bootId: null, pidNamespace: null, startOf: () => start }),
+    ).state;
+  assert.equal(at(500 + START_MARGIN_MS), "alive");
+  assert.equal(at(501 + START_MARGIN_MS), "stopped");
+  assert.equal(at(-1000), "alive");
+});
+
+test("OS の答えから開始を読む：名前に空白と括弧があっても数え違えない。読めなければ null（#468）", () => {
+  const fields = Array.from({ length: 30 }, (_, i) => String(i + 3));
+  assert.equal(parseStatStart(`12 (a) b (c)) ${fields.join(" ")}`), 22);
+  assert.equal(parseStatStart("12 (a) S 1"), null);
+  assert.equal(
+    parseLstart("Sun Dec  6 01:02:03 2026    \n"),
+    Date.parse("2026-12-06T01:02:03.000Z"),
+  );
+  assert.equal(parseLstart(""), null);
+});
+
+test("本物のプロセスで見分ける：動いている子は alive、開始の違う印と終わった子は stopped。書いた印も読める（#468）", async () => {
+  const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  const exited = new Promise((resolve) => child.on("exit", resolve));
+  const own = currentProcess();
+  assert.ok(own !== null && child.pid !== undefined);
+  try {
+    const start = currentProbe().startOf(child.pid);
+    assert.ok(typeof start === "number", String(start));
+    const mark = { ...own, pid: child.pid, start };
+    assert.equal(judgeProcess(mark).state, "alive");
+    assert.equal(judgeProcess({ ...mark, start: start - 60_000 }).state, "stopped");
+    child.stdin.end();
+    await exited;
+    assert.equal(judgeProcess(mark).state, "stopped");
+  } finally {
+    child.stdin.end();
+  }
+  const place = mkdtempSync(join(dir, "identity-"));
+  assert.equal(processStateOf(place).state, "unknown");
+  writeProcessIdentity(place);
+  assert.equal(processStateOf(place).state, "alive");
+  assert.equal(readProcessMark(place)?.pid, process.pid);
 });

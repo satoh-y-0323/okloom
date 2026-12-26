@@ -48,6 +48,8 @@ export const STAGING_OUTCOMES = [
   "verify_failed",
   /** Issue の時間の上限で止めた */
   "budget_exceeded",
+  /** デプロイを始めて、まだ終わっていない。動いている間と、途中で止まった実行の記録に残る（#468） */
+  "interrupted",
 ] as const;
 export type StagingOutcome = (typeof STAGING_OUTCOMES)[number];
 
@@ -61,8 +63,8 @@ export const STAGING_IDENTITY_STATUSES = [
 ] as const;
 export type StagingIdentityStatus = (typeof STAGING_IDENTITY_STATUSES)[number];
 
-/** 片付け。not_needed はデプロイのコマンドを 1 つも動かさなかった */
-export const STAGING_CLEANUP_STATUSES = ["done", "failed", "not_needed"] as const;
+/** 片付け。not_needed はデプロイのコマンドを 1 つも動かさなかった。pending はデプロイを始めて、まだ片付けていない（#468） */
+export const STAGING_CLEANUP_STATUSES = ["done", "failed", "not_needed", "pending"] as const;
 export type StagingCleanupStatus = (typeof STAGING_CLEANUP_STATUSES)[number];
 
 export const STAGING_PHASES = ["identity", "deploy", "verify", "cleanup"] as const;
@@ -149,6 +151,11 @@ export type StagingOptions = {
   readonly headCommit: string;
   /** Issue の時間の残り（ミリ秒）。呼ぶたびに今の残りを返す */
   readonly remainingMs: () => number;
+  /**
+   * 最初のデプロイのコマンドの直前に 1 回だけ呼ぶ。渡した記録（名前・コミット・片付けは pending）を呼ぶ側が残す。途中で
+   * 止まっても、後から見つけて片付けられるようにするため（#468）。投げたらデプロイせず、結果の error で返す
+   */
+  readonly onDeploy?: (record: StagingRecord) => void;
   /**
    * 段のコマンドの出力のうち、UTF-8 として読めない行を読み直す文字コード（WHATWG Encoding の名前）。null なら
    * 読み直さない。省略時はこの OS の文字コード（Windows は ANSI コードページ、Linux・macOS はロケール。
@@ -268,6 +275,23 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
   let failureOutput: string | null = null;
   let problem: Error | null = null;
 
+  const recordOf = (
+    outcome: StagingOutcome,
+    reason: string | null,
+    evidence: readonly StagingEvidence[],
+  ): StagingRecord => ({
+    dir: options.dir,
+    name,
+    headCommit: options.headCommit,
+    outcome,
+    reason,
+    identity,
+    steps: [...steps],
+    cleanup,
+    evidence,
+    startedAt,
+    durationMs: Math.max(0, now() - startedAtMs),
+  });
   const finish = (outcome: StagingOutcome, reason: string | null): StagingResult => {
     let evidence: StagingEvidence[] = [];
     try {
@@ -275,19 +299,7 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
     } catch (error) {
       problem ??= problemOf(error);
     }
-    const record: StagingRecord = {
-      dir: options.dir,
-      name,
-      headCommit: options.headCommit,
-      outcome,
-      reason,
-      identity,
-      steps,
-      cleanup,
-      evidence,
-      startedAt,
-      durationMs: Math.max(0, now() - startedAtMs),
-    };
+    const record = recordOf(outcome, reason, evidence);
     try {
       writeJsonRecord(outDir, STAGING_RESULT_FILE, record);
     } catch (error) {
@@ -397,7 +409,22 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
           : `ステージングの段の時間の上限（${settings.timeoutMinutes} 分）に達しました`;
         break run;
       }
-      if (phase === "deploy") deployed = true;
+      if (phase === "deploy" && !deployed) {
+        cleanup = { status: "pending", failedCommands: [] };
+        try {
+          options.onDeploy?.(
+            recordOf("interrupted", "デプロイを始めましたが、段の終わりの記録がまだありません", []),
+          );
+        } catch (error) {
+          // 残せないままデプロイすると、途中で止まったときに一時環境を見失う
+          cleanup = { status: "not_needed", failedCommands: [] };
+          problem = problemOf(error);
+          outcome = "deploy_failed";
+          reason = `デプロイの前の記録を書けなかったので、デプロイしませんでした: ${problem.message}`;
+          break run;
+        }
+        deployed = true;
+      }
       const log = `${phase}-${index + 1}.log`;
       const begun = now();
       let exit: CommandExit;
@@ -662,6 +689,7 @@ const CLEANUP_LABELS: Readonly<Record<StagingCleanupStatus, string>> = {
   done: "済みました",
   failed: "落ちました（人が片付けてください）",
   not_needed: "デプロイしていないので要りません",
+  pending: "まだ終わっていません",
 };
 
 /** 片付けのやり直しの結果。done：片付けた。failed：片付けのコマンドが落ちた。skipped：身元・別名・production.deny で動かさなかった */

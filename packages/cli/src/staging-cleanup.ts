@@ -1,7 +1,9 @@
 /**
  * `okloom clean --staging`：ステージングの段で片付けが落ちた実行の、片付けだけをやり直す（docs/decisions.md「#311」）。
  *
- * 対象は、終わった実行（status が running でない）のうち、run.json の staging.cleanup.status が failed のもの。
+ * 対象は、run.json の staging.cleanup.status が failed か pending（デプロイを始めて、片付けを終えていない）の実行。
+ * status が running の実行は、始めたプロセスが止まったと確かめられ（liveness.ts の processStateOf）、実行の worktree で
+ * 起動されたまま残ったプロセスもないときだけ片付ける。どちらかが分からなければ、理由を示すだけにする（docs/decisions.md「#468」）。
  * 段を動かしたコミット（staging.headCommit）の一時的な worktree（`<実行の worktree>-staging-cleanup`）を作り、
  * ベースのコミットの設定の setup を動かしてから、段と同じ守り（production.deny・別名・身元の確かめ）で片付けの
  * コマンドを動かす（staging.ts の retryStagingCleanup）。一時環境の名前は run.json の staging.name を渡す。
@@ -17,6 +19,8 @@ import { withheldTokensNote } from "./cloud-env.ts";
 import { type OkloomConfig, readConfigAtRef } from "./config.ts";
 import { executeCommand } from "./gate.ts";
 import { withoutCredentials } from "./investigation.ts";
+import { findProcessesIn } from "./leftover-processes.ts";
+import { type Liveness, processStateOf } from "./liveness.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { mkdirPrivate } from "./private-dir.ts";
 import { parseRunRecord, RUN_RECORD_FILE, type RunRecord } from "./records.ts";
@@ -41,9 +45,38 @@ import { discardWorktree } from "./worktree-removal.ts";
 /** 片付けのやり直しに使う一時的な worktree の、実行の worktree からの名前の後ろ */
 export const STAGING_CLEANUP_WORKTREE_SUFFIX = "-staging-cleanup";
 
-/** 片付けが残っている（段の片付けが落ち、やり直しでも片付いていない）実行か */
-export function hasPendingStagingCleanup(run: RunRecord): boolean {
-  return run.status !== "running" && run.staging?.cleanup.status === "failed";
+/** ステージングの一時環境が残っているか。none は残っていないか、実行がまだ動いている */
+export type LeftStaging =
+  | { readonly kind: "none" }
+  /** 片付けてよい */
+  | { readonly kind: "left" }
+  /** 残っているかもしれないが、片付けてよいと確かめられない */
+  | { readonly kind: "unsure"; readonly reason: string };
+
+/** 片付けが残っている（段の片付けが落ちたか終わらず、やり直しでも片付いていない）実行か */
+export function leftStagingOf(
+  run: RunRecord,
+  runDir: string,
+  look: {
+    readonly process: (runDir: string) => Liveness;
+    readonly inWorktree: (dir: string) => ReturnType<typeof findProcessesIn>;
+  } = { process: processStateOf, inWorktree: findProcessesIn },
+): LeftStaging {
+  const status = run.staging?.cleanup.status;
+  if (status !== "failed" && status !== "pending") return { kind: "none" };
+  if (run.status !== "running") return { kind: "left" };
+  const { state, reason } = look.process(runDir);
+  if (state === "alive") return { kind: "none" };
+  if (state === "unknown") return { kind: "unsure", reason };
+  // 止まった実行のデプロイのコマンドだけが、まだ動いていることがある
+  const { found, warning } = look.inWorktree(run.worktree);
+  if (found.length > 0) {
+    return {
+      kind: "unsure",
+      reason: `実行の worktree で起動されたプロセス（PID ${found.map((f) => f.pid).join("、")}）がまだ動いています。終わるのを待つか、確かめてから止めてください`,
+    };
+  }
+  return warning === null ? { kind: "left" } : { kind: "unsure", reason: warning };
 }
 
 function git(args: readonly string[], cwd: string): { ok: boolean; out: string } {

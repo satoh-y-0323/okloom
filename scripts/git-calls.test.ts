@@ -41,6 +41,7 @@ const VARIABLE_PROGRAMS: Readonly<Record<string, string>> = {
   "leftover-processes.ts: command":
     "設定のコマンド・記録の対象・事例の check・ステージングのコマンド",
   "limited-command.ts: command": "設定の check",
+  "liveness.ts: command": "プロセスの開始時刻を読む ps・powershell.exe",
   "mobile-platforms.ts: command": "simctl・adb・emulator",
   "poc-run.ts: command": "片付けのコマンド（設定）",
   'quality-tool-run.ts: launched ?? (viaShell ? [program, ...args].map(quoteForCmd).join(" ") : program)':

@@ -4,9 +4,9 @@
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import {
   claimLockName,
@@ -202,4 +202,79 @@ test("持ち主の表示", () => {
     "実行 ID 20261220T000000Z-abcdef・alice・2026-12-20T00:00:00.000Z に取った",
   );
   assert.equal(formatOwner(null), "持ち主は読めません");
+});
+
+/** origin の git-receive-pack を、受け取って済ませた後に返事を捨てて失敗で終わるものに替える */
+function loseReplies(clone: string): void {
+  const script = join(dirname(clone), "lost.mjs");
+  writeFileSync(
+    script,
+    `import { spawn } from "node:child_process";
+const child = spawn("git", ["receive-pack", process.argv.at(-1)], { stdio: ["pipe", "pipe", "inherit"] });
+let received = false;
+process.stdin.on("data", (data) => { received = true; child.stdin.write(data); });
+process.stdin.on("end", () => child.stdin.end());
+child.stdout.on("data", (data) => { if (!received) process.stdout.write(data); });
+child.on("close", () => process.exit(1));
+`,
+  );
+  const slash = (path: string): string => path.replaceAll("\\", "/");
+  git(
+    ["config", "remote.origin.receivepack", `"${slash(process.execPath)}" "${slash(script)}"`],
+    clone,
+  );
+}
+
+test("origin の印：push の返事だけが失われても、参照が自分の作ったものなら取れたと扱い、外すときも消えていれば終わる（#468）", async () => {
+  const { a, b } = clones("lost-reply");
+  loseReplies(a);
+  const name = claimLockName(5);
+  const clock = fakeClock();
+  const locks = originLocks(a, process.env, assert.fail, clock);
+  const taken = locks.tryTake(name, owner("run-a"));
+  assert.equal(taken.kind, "taken");
+  assert.deepEqual(originLocks(b).holder(name), owner("run-a"));
+  if (taken.kind === "taken") await taken.release();
+  assert.equal(originLocks(b).holder(name), undefined);
+  assert.equal(clock.sleeps(), 0);
+
+  // ほかの実行の印なら、同じ持ち主の文でも取れたとは扱わない
+  assert.equal(originLocks(b).tryTake(name, owner("run-a")).kind, "taken");
+  assert.deepEqual(locks.tryTake(name, owner("run-a")), { kind: "held", owner: owner("run-a") });
+});
+
+test("origin の印：外せなければ 3 回まで試し、okloom clean のコマンドを示す（#468）", async () => {
+  const { a, b } = clones("stuck");
+  const clock = fakeClock();
+  const warned: string[] = [];
+  const locks = originLocks(a, process.env, (text) => warned.push(text), clock);
+  const claim = locks.tryTake(claimLockName(12), owner("run-a"));
+  assert.equal(claim.kind, "taken");
+  // origin が push を受け付けなくなった
+  const hook = join(
+    git(["rev-parse", "--absolute-git-dir"], join(dirname(a), "remote.git")),
+    "hooks",
+  );
+  mkdirSync(hook, { recursive: true });
+  writeFileSync(join(hook, "pre-receive"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  if (claim.kind === "taken") await claim.release();
+  assert.equal(clock.now(), 2_000);
+  assert.equal(warned.length, 1);
+  assert.match(warned[0] ?? "", /okloom clean --claim 12 で外してください/);
+  assert.deepEqual(originLocks(b).holder(claimLockName(12)), owner("run-a"));
+});
+
+test("印を消す：示した持ち主と違っていれば消さない（#468）", () => {
+  const { a, b } = clones("shown");
+  const dir = join(workDir, "shown-local");
+  git(["init", "--quiet", dir], workDir);
+  for (const [take, clean] of [
+    [originLocks(a), originLocks(b)],
+    [localLocks(dir), localLocks(dir)],
+  ] as const) {
+    assert.equal(take.tryTake(MERGE_LOCK_NAME, owner("new")).kind, "taken");
+    assert.equal(clean.remove(MERGE_LOCK_NAME, owner("old")), false, clean.kind);
+    assert.deepEqual(clean.holder(MERGE_LOCK_NAME), owner("new"), clean.kind);
+    assert.equal(clean.remove(MERGE_LOCK_NAME, owner("new")), true, clean.kind);
+  }
 });

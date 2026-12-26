@@ -23,16 +23,19 @@ import { type StagingSettings, validateConfig } from "./config.ts";
 import { systemFallbackEncoding } from "./output-encoding.ts";
 import { deniedCommandsIn } from "./production-commands.ts";
 import { isLink } from "./real-path.ts";
+import type { RunRecord } from "./records.ts";
 import { UnsafePathError } from "./safe-write.ts";
 import {
   formatStagingFeedback,
   formatStagingSection,
   retryStagingCleanup,
   runStaging,
+  type StagingRecord,
   stagingEnv,
   stagingName,
   withoutStagingAliases,
 } from "./staging.ts";
+import { leftStagingOf } from "./staging-cleanup.ts";
 import { failLogWrites, failRecordWrites } from "./testing/fail-log-writes.ts";
 
 const root = realpathSync.native(mkdtempSync(join(tmpdir(), "okloom-staging-")));
@@ -104,6 +107,7 @@ function setup(extraEnv: Record<string, string> = {}) {
   const run = (
     overrides: Partial<StagingSettings> = {},
     remainingMs: number | (() => number) = 600_000,
+    onDeploy: (record: StagingRecord) => void = () => {},
   ) =>
     runStaging({
       settings: { ...settings, ...overrides },
@@ -115,6 +119,7 @@ function setup(extraEnv: Record<string, string> = {}) {
       name: "okloom-test-1",
       headCommit: "abc",
       remainingMs: typeof remainingMs === "number" ? () => remainingMs : remainingMs,
+      onDeploy,
     });
   return { dir, work, cloud, out: join(dir, "out"), run };
 }
@@ -530,4 +535,56 @@ test("ログの置き場所がリンクに替わっていたら、リンクの�
   assert.deepEqual(record.cleanup, { status: "failed", failedCommands: ["node missing.mjs"] });
   assert.equal(existsSync(join(s.cloud, "okloom-test-1")), false);
   assert.deepEqual(readdirSync(outside), []);
+});
+
+test("最初のデプロイの直前に 1 回だけ、名前とコミットを pending で渡す。残せなければデプロイしない（#468）", async () => {
+  const s = setup();
+  const told: StagingRecord[] = [];
+  const deployed = join(s.cloud, "deploy-env.json");
+  const { record } = await s.run(
+    { deploy: ["node deploy.mjs", "node deploy.mjs"] },
+    600_000,
+    (r) => {
+      assert.equal(existsSync(deployed), false);
+      told.push(r);
+    },
+  );
+  assert.equal(record.outcome, "passed");
+  assert.deepEqual(
+    told.map((r) => [r.name, r.headCommit, r.outcome, r.cleanup.status]),
+    [["okloom-test-1", "abc", "interrupted", "pending"]],
+  );
+
+  const failing = setup();
+  const result = await failing.run({}, 600_000, () => {
+    throw Object.assign(new Error("full"), { code: "ENOSPC" });
+  });
+  assert.equal(existsSync(join(failing.cloud, "deploy-env.json")), false);
+  assert.equal(result.record.cleanup.status, "not_needed");
+  assert.equal(result.error?.name, "LogWriteError");
+  // 身元が合わないなど、デプロイに進まなければ呼ばない
+  await setup({ OKLOOM_STAGING_FAKE_TOKEN: "" }).run({}, 600_000, () => assert.fail("呼んだ"));
+});
+
+test("残った一時環境：終わった実行か、止まったと確かめられて何も残っていない実行だけを片付ける（#468）", () => {
+  const run = (status: string, cleanup: string): RunRecord =>
+    ({ status, worktree: "w", staging: { cleanup: { status: cleanup } } }) as unknown as RunRecord;
+  const look = (state: "alive" | "stopped" | "unknown", pids: number[] = [], warning = "") => ({
+    process: () => ({ state, reason: state }),
+    inWorktree: () => ({
+      found: pids.map((pid) => ({ pid, command: "deploy", foundBy: "cwd" as const })),
+      warning: warning === "" ? null : warning,
+    }),
+  });
+  const kind = (r: RunRecord, l = look("alive")) => leftStagingOf(r, "dir", l).kind;
+  assert.equal(kind(run("needs_human", "failed")), "left");
+  assert.equal(kind(run("failed", "pending")), "left");
+  assert.equal(kind(run("needs_human", "done"), look("stopped")), "none");
+  assert.equal(kind(run("running", "pending"), look("alive")), "none");
+  assert.equal(kind(run("running", "pending"), look("stopped")), "left");
+  assert.equal(kind(run("running", "failed"), look("stopped")), "left");
+  assert.equal(kind(run("running", "pending"), look("unknown")), "unsure");
+  assert.equal(kind(run("running", "pending"), look("stopped", [], "読めない")), "unsure");
+  const busy = leftStagingOf(run("running", "pending"), "dir", look("stopped", [41, 42]));
+  assert.ok(busy.kind === "unsure" && /PID 41、42/.test(busy.reason), JSON.stringify(busy));
 });

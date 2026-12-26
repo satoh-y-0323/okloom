@@ -119,6 +119,16 @@ import {
   LABEL_WAITING_INFO,
 } from "./forge.ts";
 import {
+  changeLabels,
+  labelCommand,
+  RELEASE_IN_PROGRESS,
+  readAgain,
+  refuseIssue,
+  settleIssue,
+  settleLabels,
+  settlePullRequest,
+} from "./forge-writes.ts";
+import {
   type BaselineUpdate,
   createE2eTurn,
   type E2eTestChange,
@@ -166,6 +176,7 @@ import {
   parseIssueBody,
 } from "./issue.ts";
 import { formatSweep, type LeftoverSweep } from "./leftover-processes.ts";
+import { writeProcessIdentity } from "./liveness.ts";
 import { testKeysOf } from "./llm-keys.ts";
 import { LOCAL_INBOX_DIR, LOCAL_OUTBOX_DIR, type LocalForge } from "./local-forge.ts";
 import { type LockReader, lockNotes } from "./lock-hosts.ts";
@@ -248,6 +259,8 @@ import {
   formatMergedIssueComment,
   formatNoChangesFeedback,
   formatPullRequestBody,
+  formatPullRequestFailedComment,
+  formatRunFailedComment,
   type MergedIssueCloseReason,
   pullRequestTitle,
 } from "./report.ts";
@@ -338,6 +351,7 @@ import {
   commentWriters,
   formatRejected,
   type IssueContent,
+  type IssueNow,
   issueDigest,
   issueWriters,
   judgeIssue,
@@ -443,8 +457,8 @@ ${REMOTE} に取り込みの印（参照 refs/okloom/claims/issue-<番号>）を
 worktree・ブランチ・PR を残して、Issue を取り込む前に戻す（自動マージを止めた PR は人に回す）。
 
 終了コード: 0 = PR を作った（マージした・人に回した PR を含む）、または取り込む Issue がない。
-            1 = Issue を人に回した・戻した・隔離した、マージ後のベースブランチの検証で落ちた、
-                自動マージされたかを確かめられなかった、または失敗した。同時に進めたときは、1 件でも 1 なら 1
+            1 = Issue を人に回した・戻した・隔離した、取り込めない Issue があった、マージ後のベースブランチの検証で
+                落ちた、自動マージされたかを確かめられなかった、または失敗した。同時に進めたときは、1 件でも 1 なら 1
             3 = 緊急停止の合図があったので、取り込まなかったか途中で止めた（1 に当たるものがなければ）
 
 オプション:
@@ -672,7 +686,8 @@ type Picked = {
  * Issue がほかの Issue と同時に進めてよくなければ（戦略セレクタの parallelAllowed。waterfall なら常に）それだけを
  * 返す。同時に進めてよければ、ほかの同時に進めてよい Issue を、合わせて設定の maxParallelIssues 件まで足す。
  * 同時に進めない Issue はそのあいだ飛ばし、取り込み中の印を付けない（次の実行で取り込む）。書き込み権限のない人が
- * 書いた Issue と、見出しの足りない Issue は人に回す。返す Issue の題名と本文は、権限を確かめたときに読んだもの
+ * 書いた Issue と、見出しの足りない Issue は人に回す。返す Issue の題名と本文は、権限を確かめたときに読んだもの。
+ * 1 件の取り込みに失敗したら、その Issue のラベルと印を戻し、理由を出して次に進む（failed が true。decisions.md「#468」）
  */
 async function pickIssues(
   forge: Forge,
@@ -681,24 +696,27 @@ async function pickIssues(
   output: Output,
   choose: (picked: Picked) => StrategyRecord,
   team: TeamPick,
-): Promise<Chosen[]> {
+): Promise<{ readonly chosen: Chosen[]; readonly failed: boolean }> {
   const issues = forge.listOpenIssues(
     config.issueLabels,
     team.assignee === undefined ? {} : { assignee: team.assignee },
   );
   const heads = issues.length === 0 ? [] : forge.listOpenPullRequestHeads();
   const candidates = issues.filter((issue) => isPickable(issue, heads));
-  if (candidates.length === 0) return [];
+  if (candidates.length === 0) return { chosen: [], failed: false };
   forge.ensureLabels();
   const permissions = new Map<string, Permission>();
   const chosen: Chosen[] = [];
+  let failed = false;
   for (const candidate of candidates) {
     // 別の clone・別のマシンの実行と取り合わないよう、受け付けるかを決める前に取り込みの印を取る（decisions.md「#334」）
     const runId = newRunId();
-    const claim = takeClaim(team, candidate.number, runId, output);
-    if (claim === undefined) continue;
+    let claim: (() => Promise<void>) | undefined;
+    let marked = false;
     let keep = false;
     try {
+      claim = takeClaim(team, candidate.number, runId, output);
+      if (claim === undefined) continue;
       // 印を取る前に読んだ一覧は古いかもしれない（ほかの実行が終えて印を放した直後など）。読み直して確かめる
       const labels = forge.issueLabels(candidate.number);
       const listed: Issue = { ...candidate, labels };
@@ -714,6 +732,7 @@ async function pickIssues(
         listed,
         permissions,
         output,
+        runId,
       );
       if (picked === undefined) continue;
       const strategy = choose(picked);
@@ -723,15 +742,60 @@ async function pickIssues(
         );
         continue;
       }
+      marked = true;
       forge.editLabels(picked.issue.number, { add: [LABEL_IN_PROGRESS] });
       chosen.push({ picked, strategy, runId, releaseClaim: claim });
       keep = true;
       if (strategy.parallelAllowed !== true || chosen.length >= config.maxParallelIssues) break;
+    } catch (error) {
+      // 答えがそろって外した返事待ちの印も戻す
+      restoreLabels(forge, candidate, marked, [LABEL_WAITING_INFO], runId, output);
+      if (!isRunnerError(error)) {
+        for (const taken of chosen) {
+          settleLabels(
+            forge,
+            taken.picked.issue.number,
+            RELEASE_IN_PROGRESS,
+            taken.runId,
+            output.stderr,
+          );
+        }
+        await releaseClaims(chosen, output);
+        throw error;
+      }
+      failed = true;
+      output.stderr(
+        `okloom run: Issue #${candidate.number} を取り込めませんでした。取り込む前に戻して、ほかの Issue に進みます: ${messageOf(logWriteErrorOf(error) ?? error)}\n`,
+      );
     } finally {
-      if (!keep) await claim();
+      if (!keep && claim !== undefined) await releaseClaim(candidate.number, claim, output);
     }
   }
-  return chosen;
+  return { chosen, failed };
+}
+
+/**
+ * 取り込みの途中で失敗した Issue のラベルを、取り込む前（before.labels）に戻す。marked は取り込み中の印を付けようとしたか、
+ * restored は、取り込みの間に外すことのあるラベル
+ */
+function restoreLabels(
+  forge: Forge,
+  before: { readonly number: number; readonly labels: readonly string[] },
+  marked: boolean,
+  restored: readonly string[],
+  runId: string,
+  output: Output,
+): void {
+  const add = restored.filter((label) => before.labels.includes(label));
+  const remove = marked && !add.includes(LABEL_IN_PROGRESS) ? [LABEL_IN_PROGRESS] : [];
+  if (add.length === 0 && remove.length === 0) return;
+  settleLabels(
+    forge,
+    before.number,
+    { ...(add.length > 0 ? { add } : {}), ...(remove.length > 0 ? { remove } : {}) },
+    runId,
+    output.stderr,
+  );
 }
 
 /** 動かした Okloom の版（#349）。プラグインの場所はマシンのパスなので残さない */
@@ -804,15 +868,18 @@ function admitIssue(
   listed: Issue,
   permissions: Map<string, Permission>,
   output: Output,
+  runId: string,
 ): Picked | undefined {
+  /** 取り込まずに人に回す。印を付けられなければ投げる（呼ぶ側が取り込む前に戻す） */
+  const refuse = (body: string): void =>
+    refuseIssue(forge, listed.number, { body, runId }, output.stderr);
   const content = forge.issueContent(listed.number);
   if (content.state !== "OPEN") return undefined;
   // セキュリティの事案（decisions.md「M6 #199」）：中身を使わず、引用もしない決まったコメントで人に回す。
   // 公開の Issue に中身を書くこと自体が漏えいになり、無人の作業役に再現や調査をさせると危ない
   const security = securityLabelsOf(listed.labels, incident);
   if (security.length > 0) {
-    forge.comment(listed.number, securityIssueComment(LABEL_NEEDS_HUMAN));
-    forge.editLabels(listed.number, { add: [LABEL_NEEDS_HUMAN] });
+    refuse(securityIssueComment(LABEL_NEEDS_HUMAN));
     output.stdout(
       `Issue #${listed.number} はセキュリティの事案のラベル（${security.join("・")}）が付いているので取り込まず、人に回しました\n`,
     );
@@ -821,8 +888,7 @@ function admitIssue(
   // 入力の安全対策（decisions.md M2 #58）：書き手を読み、全員の権限を確かめる
   const trust = judgeIssue(content, readPermissions(forge, issueWriters(content), permissions));
   if (!trust.accepted) {
-    forge.comment(listed.number, untrustedIssueComment(trust.rejected, LABEL_NEEDS_HUMAN));
-    forge.editLabels(listed.number, { add: [LABEL_NEEDS_HUMAN] });
+    refuse(untrustedIssueComment(trust.rejected, LABEL_NEEDS_HUMAN));
     output.stdout(
       `Issue #${listed.number} は書き込み権限のない人が書いているので取り込まず、人に回しました（${formatRejected(trust.rejected).join("、")}）\n`,
     );
@@ -833,8 +899,7 @@ function admitIssue(
   // 書いていなければ改善のループを動かさず、人に回す
   const perf = issue.labels.includes(LABEL_PERF);
   if (perf && perfSettings === null) {
-    forge.comment(issue.number, perfNotConfiguredComment());
-    forge.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN] });
+    refuse(perfNotConfiguredComment());
     output.stdout(
       `Issue #${issue.number} は性能の改善の Issue ですが、設定に perf（目標の指標）がないので取り込まず、人に回しました\n`,
     );
@@ -853,11 +918,9 @@ function admitIssue(
       return undefined;
     }
     if (admitted.kind === "human") {
-      forge.comment(
-        issue.number,
+      refuse(
         `Okloom はこの Issue を取り込まず、人に回します（\`${LABEL_NEEDS_HUMAN}\`）。\n\n理由: ${admitted.reason}\n`,
       );
-      forge.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN] });
       output.stdout(`Issue #${issue.number} を取り込まず、人に回しました（${admitted.reason}）\n`);
       return undefined;
     }
@@ -876,7 +939,7 @@ function admitIssue(
   const incidentLabels = incidentLabelsOf(issue.labels, incident);
   if (incident !== null && incidentLabels.length > 0) {
     const severity = incidentSeverityOf(issue.labels, incident);
-    const answered = readIncidentAnswers(forge, incident, issue, permissions, output);
+    const answered = readIncidentAnswers(forge, incident, issue, permissions, output, runId);
     if (answered === undefined) return undefined;
     return {
       issue,
@@ -897,8 +960,7 @@ function admitIssue(
   }
   const parsed = parseIssueBody(issue.body);
   if (!parsed.ok) {
-    forge.comment(issue.number, missingHeadingsComment(parsed.missing));
-    forge.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN] });
+    refuse(missingHeadingsComment(parsed.missing));
     output.stdout(
       `Issue #${issue.number} は見出しが足りないので取り込まず、人に回しました（${parsed.missing.join("、")}）\n`,
     );
@@ -943,6 +1005,7 @@ function readIncidentAnswers(
   issue: Issue,
   permissions: Map<string, Permission>,
   output: Output,
+  runId: string,
 ): { fields: IncidentFields; answers: readonly AnswerRef[] } | undefined {
   const parsed = parseIncidentBody(issue.body);
   const waiting = issue.labels.includes(LABEL_WAITING_INFO);
@@ -996,17 +1059,19 @@ function readIncidentAnswers(
       );
       return undefined;
     case "give_up":
-      forge.comment(
+      refuseIssue(
+        forge,
         issue.number,
-        giveUpComment(decision, {
-          answerWaitDays: incident.answerWaitDays,
-          needsHumanLabel: LABEL_NEEDS_HUMAN,
-        }),
+        {
+          body: giveUpComment(decision, {
+            answerWaitDays: incident.answerWaitDays,
+            needsHumanLabel: LABEL_NEEDS_HUMAN,
+          }),
+          runId,
+          ...(waiting ? { remove: [LABEL_WAITING_INFO] } : {}),
+        },
+        output.stderr,
       );
-      forge.editLabels(issue.number, {
-        add: [LABEL_NEEDS_HUMAN],
-        ...(waiting ? { remove: [LABEL_WAITING_INFO] } : {}),
-      });
       output.stdout(
         `Issue #${issue.number} は障害の Issue で、答えがそろわないので人に回しました（${decision.reason}: ${missing(decision.missing)}）\n`,
       );
@@ -1027,7 +1092,8 @@ async function pickRetryIssue(
   output: Output,
   team: TeamPick,
   runId: string,
-): Promise<{ readonly picked: Picked; readonly release: () => Promise<void> } | undefined> {
+  choose: (picked: Picked) => StrategyRecord,
+): Promise<Chosen | undefined> {
   const number = target.issueNumber;
   const labels = forge.issueLabels(number);
   const missing = config.issueLabels.filter((label) => !labels.includes(label));
@@ -1050,7 +1116,7 @@ async function pickRetryIssue(
   const name = claimLockName(number);
   if (target.force) {
     const owner = team.locks.holder(name);
-    if (owner !== undefined && team.locks.remove(name)) {
+    if (owner !== undefined && team.locks.remove(name, owner)) {
       output.stdout(
         `Issue #${number} の取り込みの印を消しました（${formatOwner(owner)}。印: ${team.locks.where(name)}）\n`,
       );
@@ -1062,13 +1128,26 @@ async function pickRetryIssue(
       `Issue #${number} はほかの実行が取り込んでいます（${formatOwner(taken.owner)}。印: ${team.locks.where(name)}）。その実行が止まっていることを確かめてから、--force を付けてやり直してください`,
     );
   }
+  const releaseOwn = () => taken.release();
   let keep = false;
   try {
-    const picked = admitRetryIssue(forge, config, projectDir, number, labels, output);
-    keep = picked !== undefined;
-    return picked === undefined ? undefined : { picked, release: () => taken.release() };
+    const picked = admitRetryIssue(forge, config, projectDir, number, labels, output, runId);
+    if (picked === undefined) return undefined;
+    const chosen = { picked, strategy: choose(picked), runId, releaseClaim: releaseOwn };
+    keep = true;
+    return chosen;
+  } catch (error) {
+    restoreLabels(
+      forge,
+      { number, labels },
+      true,
+      [...SKIP_LABELS, LABEL_WAITING_INFO],
+      runId,
+      output,
+    );
+    throw error;
   } finally {
-    if (!keep) await taken.release();
+    if (!keep) await releaseClaim(number, releaseOwn, output);
   }
 }
 
@@ -1079,6 +1158,7 @@ function admitRetryIssue(
   number: number,
   labels: readonly string[],
   output: Output,
+  runId: string,
 ): Picked | undefined {
   forge.ensureLabels();
   const stale = labels.filter((label) => SKIP_LABELS.includes(label));
@@ -1094,6 +1174,7 @@ function admitRetryIssue(
     { number, title: "", body: "", url: "", labels: labels.filter((l) => !stale.includes(l)) },
     new Map(),
     output,
+    runId,
   );
   if (admitted === undefined) return undefined;
   forge.editLabels(number, { add: [LABEL_IN_PROGRESS] });
@@ -1269,28 +1350,41 @@ async function executeRun(
     locks: remote.kind === "local" ? localLocks(repoRoot) : originLocks(repoRoot, env),
     by: launchedBy.login,
   };
+  // Issue を取り込んでから落ちないよう、環境変数の誤りなどは先に確かめる
+  // コマンドの上限を延ばした設定では、取り込み後とマージ後の検証ゲートの分も待つ（decisions.md「#410」）
+  const timing = mergeTimingFromEnv(env, mergeExtraMs(config));
+  const harness = harnessRecord(env);
   let chosen: Chosen[];
+  let pickFailed = false;
   if (retry === undefined) {
     // 依存の脆弱性の知らせ（#298）：取り込みの前に、Dependabot alert ごとの Issue を作る
     syncVulnerabilityAlerts({ forge, config, projectDir, output });
-    chosen = await pickIssues(forge, config, projectDir, output, choose, team);
+    ({ chosen, failed: pickFailed } = await pickIssues(
+      forge,
+      config,
+      projectDir,
+      output,
+      choose,
+      team,
+    ));
   } else {
     const runId = newRunId();
-    const taken = await pickRetryIssue(forge, config, projectDir, retry, output, team, runId);
-    chosen =
-      taken === undefined
-        ? []
-        : [
-            {
-              picked: taken.picked,
-              strategy: choose(taken.picked),
-              runId,
-              releaseClaim: taken.release,
-            },
-          ];
+    const taken = await pickRetryIssue(
+      forge,
+      config,
+      projectDir,
+      retry,
+      output,
+      team,
+      runId,
+      choose,
+    );
+    chosen = taken === undefined ? [] : [taken];
   }
+  // 取り込めなかった Issue があれば、ほかの Issue がどう終わっても 1
+  if (pickFailed && chosen.length === 0) return 1;
   try {
-    return await runChosen(
+    const exitCode = await runChosen(
       chosen,
       {
         options,
@@ -1305,16 +1399,16 @@ async function executeRun(
         stackNotes,
         forge,
         remote,
-        // コマンドの上限を延ばした設定では、取り込み後とマージ後の検証ゲートの分も待つ（decisions.md「#410」）
-        timing: mergeTimingFromEnv(env, mergeExtraMs(config)),
+        timing,
         stopGuard,
         locks: team.locks,
         by: team.by,
         launchedBy,
-        harness: harnessRecord(env),
+        harness,
       },
       output,
     );
+    return pickFailed ? 1 : exitCode;
   } finally {
     // 取り込みの印は、Issue ごとの実行が終わったら（人に回した・失敗したときも）放す
     await releaseClaims(chosen, output);
@@ -1329,15 +1423,23 @@ export async function releaseClaims(
   }[],
   output: Output,
 ): Promise<void> {
-  for (const { picked, releaseClaim } of chosen) {
-    try {
-      await releaseClaim();
-    } catch (error) {
-      const { number } = picked.issue;
-      output.stderr(
-        `okloom: Issue #${number} の取り込みの印を消せませんでした。残っていれば okloom clean --claim ${number} で消してください: ${messageOf(error)}\n`,
-      );
-    }
+  for (const { picked, releaseClaim: release } of chosen) {
+    await releaseClaim(picked.issue.number, release, output);
+  }
+}
+
+/** 取り込みの印を 1 つ放す。放せなくても投げず、直すコマンドを示す */
+async function releaseClaim(
+  number: number,
+  release: () => Promise<void>,
+  output: Output,
+): Promise<void> {
+  try {
+    await release();
+  } catch (error) {
+    output.stderr(
+      `okloom: Issue #${number} の取り込みの印を消せませんでした。残っていれば okloom clean --claim ${number} で消してください: ${messageOf(error)}\n`,
+    );
   }
 }
 
@@ -1516,6 +1618,58 @@ export function formatIssueOutcome(
 }
 
 /**
+ * ランナー自身の失敗を人に知らせる（decisions.md「#468」）。PR があれば PR を、なければ Issue を人に回す。自動マージの
+ * 結末（merge）が決まっていれば、そちらで知らせてあるので何も書かない（「#467」）
+ */
+export function reportRunFailure(input: {
+  readonly forge: Pick<
+    Forge,
+    | "kind"
+    | "editLabels"
+    | "comment"
+    | "issueComments"
+    | "viewPullRequest"
+    | "addPullRequestLabels"
+    | "commentPullRequest"
+  >;
+  readonly record: Pick<RunRecord, "runId" | "issue" | "branch" | "pullRequest" | "merge">;
+  readonly reason: string;
+  readonly output: Output;
+}): void {
+  const { forge, record, reason, output } = input;
+  const { runId, branch, pullRequest } = record;
+  const { number } = record.issue;
+  if (record.merge !== null) return;
+  if (pullRequest === null) {
+    const labeled = settleIssue(
+      forge,
+      number,
+      {
+        body: formatRunFailedComment({ runId, branch, reason }),
+        labels: { add: [LABEL_NEEDS_HUMAN], remove: [LABEL_IN_PROGRESS] },
+        notice: { runId, kind: "failed" },
+      },
+      output.stderr,
+    );
+    if (labeled) output.stderr(`Issue #${number} を人に回しました\n`);
+    return;
+  }
+  // 閉じた・マージ済みの PR と、もう人に回してある PR には書かない。読めなければ、書いておく
+  try {
+    const view = readAgain(() => forge.viewPullRequest(pullRequest));
+    if (view.state !== "OPEN" || view.labels.includes(LABEL_NEEDS_REVIEW)) return;
+  } catch (error) {
+    output.stderr(`okloom: PR の状態を読めませんでした: ${messageOf(error)}\n`);
+  }
+  settlePullRequest(
+    forge,
+    pullRequest,
+    formatPullRequestFailedComment({ runId, reason }),
+    output.stderr,
+  );
+}
+
+/**
  * 取り込んだ Issue 1 件を、worktree を作って作業役 → 検証 → PR → 自動マージまで進める。並べるときは Issue ごとに
  * 呼び、worktree・ブランチ・実行記録・費用と時間の上限はそれぞれで持つ
  */
@@ -1541,7 +1695,7 @@ async function runIssue(
     git(["worktree", "add", "--quiet", "-b", branch, worktree, baseCommit], repoRoot);
     guardWorktree(worktree);
   } catch (error) {
-    forge.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
+    settleLabels(forge, issue.number, RELEASE_IN_PROGRESS, runId, output.stderr);
     throw error;
   }
   output.stdout(
@@ -1551,9 +1705,16 @@ async function runIssue(
     `worktree: ${worktree}\nブランチ: ${branch}\nスタックの注意点: ${stackNotes.reason}\n`,
   );
   output.stdout(`構成と effort: ${formatStrategy(strategy)}（${strategy.reason}）\n`);
+  /** 片付けられなくても、Issue を戻すなどの続きを止めない */
   const removeOwnWorktree = (): void => {
-    removeWorktree(repoRoot, worktree, { force: true });
-    git(["branch", "-D", branch], repoRoot);
+    try {
+      removeWorktree(repoRoot, worktree, { force: true });
+      git(["branch", "-D", branch], repoRoot);
+    } catch (error) {
+      output.stderr(
+        `okloom: worktree とブランチ ${branch} を片付けられませんでした。okloom clean で片付けてください: ${messageOf(error)}\n`,
+      );
+    }
   };
   const first: RunRecord = {
     version: RUN_RECORD_VERSION,
@@ -1603,7 +1764,7 @@ async function runIssue(
     log = new RunLog(runDir, first, output.stderr);
   } catch (error) {
     // 何も始めていないので、取り込む前に戻す
-    forge.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
+    settleLabels(forge, issue.number, RELEASE_IN_PROGRESS, runId, output.stderr);
     removeOwnWorktree();
     throw error;
   }
@@ -1614,18 +1775,6 @@ async function runIssue(
   const childEnv = withoutStagingAliases(withoutCredentials(env, config.investigation));
 
   const finish = finishOf(log, baseCommit, worktree);
-  /** 置き場所に書く。ディスクの側の理由で書けなければ（お試しモード）、標準エラーに出して false を返す。結末は変えない */
-  const wrote = (what: string, write: () => void): boolean => {
-    try {
-      write();
-      return true;
-    } catch (error) {
-      const unwritable = logWriteErrorOf(error);
-      if (unwritable === null) throw error;
-      output.stderr(`okloom: ${what}: ${unwritable.message}\n`);
-      return false;
-    }
-  };
   const handOff = (
     headline: string,
     pushed = false,
@@ -1635,27 +1784,27 @@ async function runIssue(
     finish("needs_human", headline, extra);
     // ベースで check が落ちて作業役を起動しなかったときは、落ちたコマンドとログの場所を書く（decisions.md「#321」）
     const baseCheck = log.record.baseCheck ?? null;
-    wrote(`Issue #${issue.number} にコメントを書けませんでした`, () =>
-      forge.comment(
-        issue.number,
-        baseCheck !== null && baseCheck.status === "failed" && log.record.attempts.length === 0
-          ? formatBaseCheckComment({ runId, headline, record: baseCheck })
-          : formatHandOffComment({
-              runId,
-              branch,
-              attempts: log.record.attempts,
-              ...refreshesOf(log.record),
-              headline,
-              pushed,
-              noCommits,
-            }),
-      ),
-    );
-    // 付けられなければ取り込み中の印が残るので、次の実行も取り込まない
-    const labeled = wrote(
-      `Issue #${issue.number} に ${LABEL_NEEDS_HUMAN} を付けられませんでした`,
-      () =>
-        forge.editLabels(issue.number, { add: [LABEL_NEEDS_HUMAN], remove: [LABEL_IN_PROGRESS] }),
+    // ラベルを変えられなければ取り込み中の印が残るので、次の実行も取り込まない
+    const labeled = settleIssue(
+      forge,
+      issue.number,
+      {
+        body:
+          baseCheck !== null && baseCheck.status === "failed" && log.record.attempts.length === 0
+            ? formatBaseCheckComment({ runId, headline, record: baseCheck })
+            : formatHandOffComment({
+                runId,
+                branch,
+                attempts: log.record.attempts,
+                ...refreshesOf(log.record),
+                headline,
+                pushed,
+                noCommits,
+              }),
+        labels: { add: [LABEL_NEEDS_HUMAN], remove: [LABEL_IN_PROGRESS] },
+        notice: { runId, kind: "hand-off" },
+      },
+      output.stderr,
     );
     output.stderr(
       `${headline}\n${labeled ? `Issue #${issue.number} を人に回しました。` : ""}実行記録: ${runDir}\n`,
@@ -1670,15 +1819,8 @@ async function runIssue(
   const returnIssue = (failure: EnvironmentFailureRecord, headCommit: string): number => {
     finish("returned", environmentFailureReason(failure), { environmentFailure: failure });
     if (headCommit === baseCommit) {
-      try {
-        removeOwnWorktree();
-      } catch (error) {
-        // ディスクがいっぱいだと、git も書けずに落ちることがある。ラベルは戻す
-        if (failure.kind !== LOG_FAILURE_KIND) throw error;
-        output.stderr(
-          `okloom: worktree とブランチ ${branch} を片付けられませんでした。okloom clean で片付けてください: ${error instanceof Error ? error.message : String(error)}\n`,
-        );
-      }
+      // ディスクがいっぱいだと、git も書けずに落ちることがある
+      removeOwnWorktree();
     } else {
       output.stderr(
         `作業役のコミットは手元のブランチ ${branch} に残しました（worktree は okloom clean で片付けられます）\n`,
@@ -1699,28 +1841,24 @@ async function runIssue(
     const runs = readRunRecords(dirname(runDir)).runs.map((loaded) => loaded.run);
     if (shouldQuarantine(runs, issue.number)) {
       log.keep({ quarantined: true });
-      wrote(`Issue #${issue.number} にコメントを書けませんでした`, () =>
-        forge.comment(
-          issue.number,
-          formatQuarantineComment(consecutiveEnvironmentFailures(runs, issue.number)),
-        ),
+      const quarantined = settleIssue(
+        forge,
+        issue.number,
+        {
+          body: formatQuarantineComment(consecutiveEnvironmentFailures(runs, issue.number)),
+          labels: { add: [LABEL_QUARANTINED], remove: [LABEL_IN_PROGRESS] },
+          notice: { runId, kind: "quarantined" },
+        },
+        output.stderr,
       );
-      if (
-        wrote(`Issue #${issue.number} に ${LABEL_QUARANTINED} を付けられませんでした`, () =>
-          forge.editLabels(issue.number, { add: [LABEL_QUARANTINED], remove: [LABEL_IN_PROGRESS] }),
-        )
-      ) {
+      if (quarantined) {
         output.stderr(
           `Issue #${issue.number} を隔離しました（${LABEL_QUARANTINED}）。実行記録: ${runDir}\n`,
         );
       }
       return 1;
     }
-    if (
-      wrote(`Issue #${issue.number} の ${LABEL_IN_PROGRESS} を外せませんでした`, () =>
-        forge.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] }),
-      )
-    ) {
+    if (settleLabels(forge, issue.number, RELEASE_IN_PROGRESS, runId, output.stderr)) {
       output.stderr(`Issue #${issue.number} を取り込む前に戻しました\n`);
     }
     return 1;
@@ -1728,25 +1866,21 @@ async function runIssue(
 
   /**
    * 緊急停止の合図で止まった（decisions.md「M7 #227」）。worktree とブランチは残し、Issue は取り込む前に戻す。
-   * GitHub に書けなくても（合図を読めなかったのが GitHub の失敗のこともある）、記録は先に閉じる。お試しモードで手元に
-   * 書けないときも、止めた結末と終了コードは変えない
+   * 置き場所に書けなくても（合図を読めなかったのが置き場所の失敗のこともある）、止めた結末と終了コードは変えない
    */
   const stopRun = (stop: StopRecord): number => {
     finish("stopped", formatStopReason(stop), { stop });
-    try {
-      wrote(`Issue #${issue.number} に止めたことを書けませんでした`, () =>
-        forge.comment(issue.number, formatStoppedIssueComment({ runId, branch, stop })),
-      );
-      wrote(
-        `Issue #${issue.number} の ${LABEL_IN_PROGRESS} を外せませんでした。再開の前に外してください`,
-        () => forge.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] }),
-      );
-    } catch (error) {
-      if (!(error instanceof ForgeError)) throw error;
-      output.stderr(
-        `okloom: Issue #${issue.number} に止めたことを書けませんでした。再開の前に ${LABEL_IN_PROGRESS} を外してください: ${error.message}\n`,
-      );
-    }
+    const released = settleIssue(
+      forge,
+      issue.number,
+      {
+        body: formatStoppedIssueComment({ runId, branch, stop }),
+        labels: RELEASE_IN_PROGRESS,
+        notice: { runId, kind: "stopped" },
+      },
+      output.stderr,
+    );
+    if (!released) output.stderr(`再開の前に ${LABEL_IN_PROGRESS} を外してください\n`);
     output.stderr(
       `${formatStopReason(stop)}\nworktree とブランチ ${branch} は残しました。実行記録: ${runDir}\n`,
     );
@@ -1828,20 +1962,31 @@ async function runIssue(
     if (unwritable !== null && log.record.pullRequest !== null) {
       // PR があるので、取り込む前には戻さない
       output.stderr(`okloom: ${unwritable.message}\n`);
+      reportRunFailure({ forge, record: log.record, reason: unwritable.message, output });
       if (log.record.status === "running") finish("pr_created", null);
       return { exitCode: 1, record: log.record };
     }
     if (unwritable !== null && log.record.status === "running") {
-      output.stderr(`okloom: ${unwritable.message}\n`);
-      const exitCode = returnIssue(
-        { role: "setup", kind: LOG_FAILURE_KIND, reason: unwritable.message },
-        git(["rev-parse", "HEAD"], worktree),
-      );
-      return { exitCode, record: log.record };
+      let head: string | null = null;
+      try {
+        head = git(["rev-parse", "HEAD"], worktree);
+      } catch (unread) {
+        output.stderr(`okloom: ${messageOf(unread)}\n`);
+      }
+      if (head !== null) {
+        output.stderr(`okloom: ${unwritable.message}\n`);
+        const exitCode = returnIssue(
+          { role: "setup", kind: LOG_FAILURE_KIND, reason: unwritable.message },
+          head,
+        );
+        return { exitCode, record: log.record };
+      }
     }
-    // ランナー自身の失敗（git・gh など）。結末を記録に残してから、呼ぶ側に返す
+    // ランナー自身の失敗（git・gh など）。結末を記録に残し、人に知らせてから、呼ぶ側に返す
     if (log.record.status === "running") {
-      finish("failed", error instanceof Error ? error.message : String(error));
+      const reason = messageOf(unwritable ?? error);
+      finish("failed", reason);
+      reportRunFailure({ forge, record: log.record, reason, output });
     }
     throw error;
   }
@@ -2229,11 +2374,16 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     const stopped = environmentStopOf(error);
     // クラウドに資源が残っていれば、どの理由で止まっても、人に知らせる（docs/decisions.md「#461」）
     const { staging, pullRequest, status } = context.log.record;
-    if (staging?.cleanup.status === "failed" && pullRequest === null && status === "running") {
+    const left = staging?.cleanup.status === "failed" || staging?.cleanup.status === "pending";
+    if (left && pullRequest === null && status === "running") {
       const reason = stopped?.reason ?? messageOf(error);
       context.output.stderr(`okloom: ${reason}\n`);
       return context.outlet.handOff(
-        `途中で止めました: ${reason}。ステージングの一時環境（${staging.name}）の片付けも落ちました（${staging.cleanup.failedCommands.join("、")}）。残った資源を片付けてください。`,
+        `途中で止めました: ${reason}。ステージングの一時環境（${staging.name}）の${
+          staging.cleanup.status === "failed"
+            ? `片付けも落ちました（${staging.cleanup.failedCommands.join("、")}）`
+            : "片付けも終わっていません"
+        }。残った資源を片付けてください。`,
       );
     }
     // 作業役の動いた worktree の設定が変わっていたら、git を動かさずに人に回す。claude が記録を書く場所が
@@ -3489,6 +3639,11 @@ async function runAttempts(
             name: stagingName(`${runId}-${attempt}`),
             headCommit,
             remainingMs: () => budget.status().remainingMs,
+            onDeploy: (staging) => {
+              // 途中で止まっても、okloom clean が見つけて片付けられるようにする（decisions.md「#468」）
+              writeProcessIdentity(runDir);
+              log.update({ staging });
+            },
           });
           const { record: stagingRecord } = staged;
           log.keep({ staging: stagingRecord });
@@ -4095,12 +4250,18 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   const { forge, output, log, runDir, headCommit } = context;
   const summary = log.record;
   const { worktree, branch } = summary;
-  const issueNow = readIssueNow(
-    forge,
-    summary.issue.number,
-    context.issueDigest,
-    context.issueAnswers,
-  );
+  // 合格した後の一時的な失敗で、作業を無駄にしない。読めないままなら、書き換えられたかを確かめられないので人に回す
+  let issueNow: IssueNow;
+  try {
+    issueNow = readAgain(() =>
+      readIssueNow(forge, summary.issue.number, context.issueDigest, context.issueAnswers),
+    );
+  } catch (error) {
+    if (!(error instanceof ForgeError)) throw error;
+    return context.handOff(
+      `検証には合格しましたが、Issue を読み直せなかったので、PR を作りませんでした: ${error.message}`,
+    );
+  }
   const { approval, verification, changes, commits, e2e } = judgePassed({
     ...context,
     // 取り込んだ後に Issue が書き換えられたか、閉じられていれば人に回す（decisions.md「M2 #58」「#467」）
@@ -4171,12 +4332,14 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   // ここからは PR があるので、記録を書けなくても、Issue を取り込む前には戻さない
   log.keep({ pullRequest });
   let unwritable = log.problem;
-  try {
-    forge.editLabels(summary.issue.number, { remove: [LABEL_IN_PROGRESS] });
-  } catch (error) {
-    const problem = logWriteErrorOf(error);
-    if (problem === null) throw error;
-    unwritable ??= problem;
+  // PR が開いている間は Issue を取り込み直さないので、外せなくても進む
+  const labelsLeft = changeLabels(forge, summary.issue.number, RELEASE_IN_PROGRESS);
+  if (labelsLeft instanceof LogWriteError) {
+    unwritable ??= labelsLeft;
+  } else if (labelsLeft !== null) {
+    output.stderr(
+      `okloom: Issue #${summary.issue.number} の ${LABEL_IN_PROGRESS} を外せませんでした: ${labelsLeft.message}\n  次のコマンドで外してください: ${labelCommand(forge.kind, summary.issue.number, RELEASE_IN_PROGRESS, summary.runId)}\n`,
+    );
   }
   output.stdout(
     context.local
@@ -4194,17 +4357,12 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   const leaveToHuman = (problem: LogWriteError): void => {
     exitCode = 1;
     output.stderr(`okloom: ${problem.message}。自動マージせずに、PR を人に回します\n`);
-    try {
-      forge.addPullRequestLabels(pullRequest, [LABEL_NEEDS_REVIEW]);
-      forge.commentPullRequest(
-        pullRequest,
-        `Okloom は実行記録を書けなくなったので、この PR を自動マージしません（実行 ID \`${summary.runId}\`）。中身を確かめて、人がマージするか閉じてください。`,
-      );
-    } catch (error) {
-      const failed = logWriteErrorOf(error) ?? error;
-      if (!(failed instanceof ForgeError || failed instanceof LogWriteError)) throw error;
-      output.stderr(`okloom: PR に人に回す印を付けられませんでした: ${failed.message}\n`);
-    }
+    settlePullRequest(
+      forge,
+      pullRequest,
+      `Okloom は実行記録を書けなくなったので、この PR を自動マージしません（実行 ID \`${summary.runId}\`）。中身を確かめて、人がマージするか閉じてください。`,
+      output.stderr,
+    );
   };
   const merging = approval.autoMerge && context.merge && !context.local;
   let merge: MergeRecord | null = null;

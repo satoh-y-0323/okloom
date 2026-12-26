@@ -103,9 +103,9 @@ const REMOVES: Readonly<Record<string, readonly [count: number, reason: string]>
     1,
     "記録し直しの子が、前の結果を消す。ランナーではなく、サンドボックスの中で動く",
   ],
-  "packages/cli/src/merge.ts": [2, NEW_LOCK],
+  "packages/cli/src/merge.ts": [3, NEW_LOCK],
   "packages/cli/src/prune.ts": [1, "自分が作った、名前が乱数の一時的な index"],
-  "packages/cli/src/remote-lock.ts": [2, NEW_LOCK],
+  "packages/cli/src/remote-lock.ts": [1, NEW_LOCK],
   "packages/cli/src/safe-write.ts": [7, "共通の処理そのもの"],
   "packages/cli/src/sandbox.ts": [
     1,

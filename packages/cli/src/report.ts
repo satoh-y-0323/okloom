@@ -407,6 +407,39 @@ export function formatHandOffComment(input: HandOffInput): string {
   return lines.join("\n");
 }
 
+/** ランナー自身の失敗（git・gh など）で止まり、PR がないときに Issue に書くコメント（#468） */
+export function formatRunFailedComment(input: {
+  readonly runId: string;
+  readonly branch: string;
+  readonly reason: string;
+}): string {
+  return [
+    `Okloom はこの Issue の作業の途中で失敗したので、人に回しました（実行 ID \`${input.runId}\`）。`,
+    "",
+    "理由：",
+    "",
+    fence(clip(input.reason, FEEDBACK_MAX_CHARS)),
+    "",
+    `作業役のコミットがあれば、手元のブランチ \`${input.branch}\` に残っています。理由を確かめてから \`${LABEL_NEEDS_HUMAN}\` ラベルを外すと、次の \`okloom run\` でベースの最新から取り込み直します。`,
+  ].join("\n");
+}
+
+/** ランナー自身の失敗で止まり、PR があるときに PR に書くコメント（#468） */
+export function formatPullRequestFailedComment(input: {
+  readonly runId: string;
+  readonly reason: string;
+}): string {
+  return [
+    `Okloom はこの PR を作った後に失敗したので、人に回しました。自動マージしません（実行 ID \`${input.runId}\`）。`,
+    "",
+    "理由：",
+    "",
+    fence(clip(input.reason, FEEDBACK_MAX_CHARS)),
+    "",
+    "PR の状態と中身を確かめて、人がマージするか閉じてください。",
+  ].join("\n");
+}
+
 const MERGE_ROUND_LABELS: Readonly<Record<MergeRoundOutcome, string>> = {
   merged: "マージした",
   base_moved: "ベースが進んだので取り込み直し",

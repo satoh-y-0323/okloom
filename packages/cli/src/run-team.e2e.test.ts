@@ -152,12 +152,13 @@ function team(name: string) {
     remote,
     alice: member("alice"),
     bob: member("bob"),
-    gh(issues: FakeGhIssue[], viewer = "alice"): void {
+    gh(issues: FakeGhIssue[], viewer = "alice", failOnce: FakeGhState["failOnce"] = []): void {
       const labels = ["okloom", "example:app", "security"].map((n) => ({ name: n }));
       const state: FakeGhState = {
         labels,
         issues,
         viewer,
+        failOnce,
         permissions: { alice: "write", bob: "write", maintainer: "admin" },
       };
       writeFileSync(ghState, JSON.stringify(state));
@@ -270,13 +271,21 @@ test("チーム：--assignee で、自分の担当の Issue だけを取り込�
   );
   assert.equal(t.remoteLocks(), "refs/okloom/claims/issue-1", cleaned.detail);
 
-  // 自分（@me）で絞る。印の残る #1 は飛ばし、印を消した #4 を取り込む
+  // 自分（@me）で絞る。印の残る #1 は飛ばし、取り込みの途中で置き場所が失敗した #2 は戻して次に進み（#468）、
+  // 印を消した #4 を取り込む。取り込めなかった Issue があるので、終了コードは 1
+  const state = t.state();
+  t.gh(
+    state.issues.map((i) => (i.number === 2 ? { ...i, assignees: ["alice"] } : i)),
+    "alice",
+    [{ args: ["issue", "edit", "2"], stderr: "HTTP 502", exitCode: 1 }],
+  );
   const result = t.alice.run({ [keyOf(4)]: [worker(3, "alice"), evaluator] }, [
     "--assignee",
     "@me",
     "--no-merge",
   ]);
-  assert.equal(result.status, 0, result.detail);
+  assert.equal(result.status, 1, result.detail);
+  assert.match(result.stderr, /Issue #2 を取り込めませんでした。.*HTTP 502/, result.detail);
   assert.ok(result.stdout.includes(skipped(1)), result.detail);
   assert.match(result.stdout, /Issue #4「行を変える（4）」を取り込みました/, result.detail);
   assert.deepEqual(

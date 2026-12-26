@@ -684,9 +684,17 @@ test("ステージングの段の最後の結末・身元・片付けのやり�
           }),
         }),
         run("r4", 4, "2026-12-10T03:00:00Z"),
+        // 動いている実行のデプロイの途中の記録は、結果に数えない（#468）
+        run("r5", 5, "2026-12-10T04:00:00Z", {
+          status: "running",
+          finishedAt: null,
+          durationMs: null,
+          staging: staging("interrupted", { status: "pending", failedCommands: [] }),
+        }),
       ],
     }),
   );
+  assert.equal(m.perIssue[4]?.staging, null);
   assert.deepEqual(m.staging, {
     total: 3,
     passed: 1,
