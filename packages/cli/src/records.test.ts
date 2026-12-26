@@ -288,6 +288,19 @@ test("自動マージの記録（merge）を読む。足す前の版 3 の記録
   if (parsed.ok) assert.equal(parsed.value.merge, null);
 });
 
+test("自動マージされたか分からない記録（unknown）を読み、マージのコミットを持つものは断る（#467）", () => {
+  const merged = mergedRecord("r");
+  const unknown = {
+    ...merged,
+    merge: { ...merged.merge, status: "unknown", reason: "x", mergeCommit: null, afterMerge: null },
+  };
+  assert.deepEqual(parseRunRecord(unknown), { ok: true, value: unknown });
+  assert.equal(
+    parseRunRecord({ ...unknown, merge: { ...merged.merge, status: "unknown", reason: "x" } }).ok,
+    false,
+  );
+});
+
 test("自動マージの巡の、CI が来るはずかの判定（ci）を読む。足す前の記録は null として読む（M7 #244）", () => {
   const merged = mergedRecord("r");
   const rounds = merged.merge?.rounds ?? [];

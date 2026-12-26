@@ -128,6 +128,7 @@ test("書き手の権限は置き場所の名前の形で読み、読めた名�
     bodyEditors: [],
     titleEditors: [],
     complete: true,
+    labels: [],
   };
   assert.equal(judgeIssue(issue, permissions).accepted, true);
   // 権限を読んでいない（GitHub の形でもない）名前は受け付けない
@@ -264,6 +265,31 @@ test("GitLab CI の定義：読み取れない書き方でも「来ない」に�
     });
     assert.notEqual(judged.verdict, "none", source);
   }
+});
+
+test("Issue の中身と一緒にいまのラベルを読み、1 回で読み切れない数なら null にする（#467）", () => {
+  const state = join(work, "labels-state.json");
+  const labels = (count: number) => Array.from({ length: count }, (_, i) => `l${i}`);
+  const issue = (iid: number, count: number) => ({
+    iid,
+    title: "t",
+    description: "b",
+    labels: labels(count),
+  });
+  writeFileSync(state, JSON.stringify({ issues: [issue(1, 100), issue(2, 101)] }));
+  const gitlab = new GitLab({
+    cwd: work,
+    host: "gitlab.example.test",
+    project: "group/app",
+    env: {
+      ...process.env,
+      OKLOOM_GLAB: join(import.meta.dirname, "testing", "fake-glab.ts"),
+      OKLOOM_FAKE_GLAB_STATE: state,
+    },
+  });
+  assert.deepEqual(gitlab.issueContent(1).labels, labels(100));
+  assert.equal(gitlab.issueContent(2).labels, null);
+  assert.equal(gitlab.issueLabels(2).length, 101);
 });
 
 test("開いている MR のブランチ名は、このプロジェクトから出した MR のものだけ（#441）", () => {

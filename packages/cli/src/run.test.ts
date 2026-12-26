@@ -133,6 +133,10 @@ test("並べた Issue の結末を、実行記録から 1 行で示す（M5 #168
     formatIssueOutcome(1, record({ merge: merge("base_failed", { afterMerge: { gate } }) }), 1),
     /マージ後のベースブランチの検証で落ちました/,
   );
+  assert.match(
+    formatIssueOutcome(1, record({ merge: merge("unknown") }), 1),
+    /自動マージされたかを確かめられず、人に回しました/,
+  );
   // 検証を動かせなかったときは、落ちたと書かない
   assert.match(
     formatIssueOutcome(1, record({ merge: merge("base_failed", { afterMerge: null }) }), 1),

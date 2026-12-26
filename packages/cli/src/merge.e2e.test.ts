@@ -291,10 +291,12 @@ test("CI が来るかが分からない：必須チェックが読めず、チ�
   assert.equal(merge?.rounds[0]?.ci?.verdict, "unknown");
 });
 
-test("既定でないベースブランチ：来ないはずの CI でも付いているチェックは待ってからマージし（M7 #244）、GitHub が Closes で閉じない Issue を、自動マージの後に Okloom がコメントして閉じる（M2 #62）", () => {
+test("既定でないベースブランチ：来ないはずの CI でも付いているチェックは待ってからマージし（M7 #244）、GitHub が Closes で閉じない Issue を、自動マージの後に Okloom がコメントして閉じる（M2 #62）。マージの返事だけが失敗しても、PR を読み直して同じところまで進む（#467）", () => {
   const f = fixture("non-default-base");
   git(["push", "--quiet", "origin", "main:trial"], f.user);
-  f.gh([issueOf(1)], [{ name: "ci", conclusion: "SUCCESS", pendingViews: 2 }]);
+  f.gh([issueOf(1)], [{ name: "ci", conclusion: "SUCCESS", pendingViews: 2 }], {
+    loseMergeReply: { stderr: "HTTP 502: Bad Gateway", failNextViews: 1 },
+  });
   const result = runSync(f, "app", [worker("ok"), evaluator], ["--base", "trial"]);
   assert.equal(result.status, 0, result.detail);
   assert.match(result.stdout, /PR をマージしました/, result.detail);
@@ -304,6 +306,13 @@ test("既定でないベースブランチ：来ないはずの CI でも付い�
   assert.match(result.stdout, /Issue #1 を閉じました/, result.detail);
   const run = runOf(f, 1);
   assert.equal(run.merge?.status, "merged");
+  // 失敗で返ったマージは 1 回だけ。失敗の文を残し、マージのコミットとマージ後の検証はいつもどおり
+  assert.equal(f.calls().filter((args) => args[0] === "pr" && args[1] === "merge").length, 1);
+  assert.match(run.merge?.rounds.at(-1)?.error ?? "", /gh pr merge .*HTTP 502/);
+  const trial = git(["rev-parse", "refs/heads/trial"], f.remote);
+  assert.equal(run.merge?.mergeCommit, trial);
+  assert.equal(run.merge?.afterMerge?.gate?.ok, true, result.detail);
+  assert.deepEqual(f.state().pullRequests?.[0]?.labels ?? [], []);
   assert.equal(run.merge?.rounds[0]?.ci?.verdict, "none");
   assert.equal(git(["show", "refs/heads/trial:app/src/value.txt"], f.remote), "ok");
   const issue = f.state().issues.find((i) => i.number === 1);

@@ -84,6 +84,8 @@ export const APPROVAL_RULES = [
    * なくても人に回す（#288）
    */
   "no_auto_merge_label",
+  /** 実行中に Issue が閉じられた。規則に関係なく人に回す（#467） */
+  "issue_closed",
   /** 設定に approval がない。何も書かなければ、すべて人に回す */
   "not_configured",
   /** プロジェクトのディレクトリの外のファイルを変えた */
@@ -122,6 +124,7 @@ export const APPROVAL_RULE_LABELS: Readonly<Record<ApprovalRule, string>> = {
   incident_high_severity: "重大度が high の障害",
   security_issue: "セキュリティの事案のラベルがある",
   no_auto_merge_label: "自動マージをさせないラベルがある",
+  issue_closed: "実行中に Issue が閉じられた",
   not_configured: "設定に承認の規則（approval）がない",
   outside_project: "プロジェクトの外のファイルを変えた",
   dependency_files: "依存の定義ファイルを変えた",
@@ -152,10 +155,12 @@ export type ApprovalInput = {
   readonly issueLabels: readonly string[];
   /**
    * 取り込んだ後に Issue の題名か本文か、答えに使ったコメント（障害の Issue の返事待ち）が変わったか
-   * （trust.ts の readIssueEdit）。変わっていなければ null。untrusted は書き込み権限のない書き手、answers は
+   * （trust.ts の readIssueNow）。変わっていなければ null。untrusted は書き込み権限のない書き手、answers は
    * 書き換えられたか消された答えのコメントの数
    */
   readonly issueEdit: { readonly untrusted: readonly string[]; readonly answers?: number } | null;
+  /** 実行中に Issue が閉じられたか（trust.ts の readIssueNow。#467）。省略時は閉じられていない */
+  readonly issueClosed?: boolean;
   /** 検証ゲート ② の結果 */
   readonly e2e: {
     /** 終了コード 0 で終わった E2E のコマンドの数 */
@@ -351,6 +356,14 @@ export function judgeApproval(input: ApprovalInput): ApprovalDecision {
       rule: "no_auto_merge_label",
       detail: `Issue に ${LABEL_NO_AUTO_MERGE} が付いているので、規則に関係なく自動マージせず、${LABEL_NEEDS_REVIEW} を付けて人に回します`,
       items: [LABEL_NO_AUTO_MERGE],
+    });
+  }
+  if (input.issueClosed === true) {
+    hits.push({
+      rule: "issue_closed",
+      detail:
+        "実行中に Issue が閉じられたので、規則に関係なく自動マージしません。変更を入れるなら PR を見てマージし、取りやめるなら PR を閉じてください",
+      items: [],
     });
   }
   if (rules === null) {

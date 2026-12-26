@@ -112,6 +112,9 @@ export type FailureItem = {
   readonly reports: readonly ReportedCause[];
 };
 
+/** 自動マージされたかが分からない実行の原因。集めた行では、マージした側を決めない印にもなる（metrics.ts の outcomeOf。#467） */
+export const MERGE_UNKNOWN_CAUSE = "merge.unknown";
+
 export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "runner.failed": "ランナーの失敗（git・gh・事例を始められないなど）",
   "environment.setup_failed": "環境：作業役の起動の前の setup が落ちた",
@@ -161,6 +164,7 @@ export const CAUSE_LABELS: Readonly<Record<string, string>> = {
   "merge.checks_failed": "自動マージ：CI のチェックが落ちた",
   "merge.timeout": "自動マージ：待ち時間の上限に達した",
   "merge.error": "自動マージ：gh か git が失敗した",
+  "merge.unknown": "自動マージ：マージの操作が失敗で返り、マージされたかが分からない",
   "merge.base_failed": "自動マージ：マージ後のベースブランチの検証で落ちた",
   "grading.checks_failed":
     "採点：結末は合ったが、正解の確かめ方で落ちた（検証の見落としか、事例の誤り）",
@@ -219,8 +223,12 @@ function mergeFailure(run: RunRecord): Cause | null {
       ? cause("environment.base_unverified", detail)
       : cause("merge.base_failed", detail);
   }
-  if (merge.status !== "needs_review") return null;
   const last = merge.rounds[merge.rounds.length - 1];
+  if (merge.status === "unknown") {
+    const detail = merge.reason ?? "マージされたかが分からない";
+    return cause(MERGE_UNKNOWN_CAUSE, last?.error == null ? detail : `${detail}: ${last.error}`);
+  }
+  if (merge.status !== "needs_review") return null;
   if (last === undefined || !MERGE_FAILURE_ROUNDS.has(last.outcome)) return null;
   const detail = merge.reason ?? `${last.round} 巡目: ${last.outcome}`;
   if (last.gate?.kind === "base_setup_failed") {

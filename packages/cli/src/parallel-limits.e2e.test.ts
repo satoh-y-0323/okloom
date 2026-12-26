@@ -5,6 +5,7 @@
  * run-modes.e2e.test.ts。共通の準備は testing/parallel-e2e-fixture.ts（#360）
  */
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   BASE_LIST,
@@ -101,4 +102,58 @@ test("並列：1 件が人に回り、1 件がコマンドのログを、1 件�
     git(["show", `${f.remoteMain()}:app/src/list.txt`], f.remote),
     BASE_LIST.replace("line-2", "two").trimEnd(),
   );
+});
+
+test("並列：1 件の自動マージの結果を確かめられなければ、分からないと記録して人に回し、ほかの Issue は統合まで進む。次の実行は取り込み直さない（#467）", async (t) => {
+  const f = fixture("merge-unknown");
+  f.gh([issueOf(1), issueOf(2)]);
+  // 先にマージした方の返事と、続く読み直しがすべて失敗する。main は既定のブランチではないので、マージされても
+  // Issue は開いたまま残る
+  const stderr = "HTTP 502: Bad Gateway";
+  writeFileSync(
+    f.ghState,
+    JSON.stringify({
+      ...f.state(),
+      defaultBranch: "develop",
+      loseMergeReply: { stderr, failNextViews: 3 },
+    }),
+  );
+  const result = await f.run(
+    { [keyOf(1)]: [worker(1, "one"), evaluator], [keyOf(2)]: [worker(2, "two"), evaluator] },
+    t.signal,
+  );
+  assert.equal(result.status, 1, result.detail);
+  const lost = [1, 2].find((n) => runOf(f, n).merge?.status === "unknown");
+  assert.ok(lost, result.detail);
+  const other = lost === 1 ? 2 : 1;
+  const run = runOf(f, lost);
+  assert.equal(run.status, "pr_created");
+  assert.equal(run.merge?.mergeCommit, null);
+  assert.equal(run.merge?.rounds.at(-1)?.outcome, "error");
+  assert.match(
+    run.merge?.rounds.at(-1)?.error ?? "",
+    /gh pr merge .*HTTP 502[\s\S]*読み直しの失敗/,
+  );
+  assert.match(
+    result.stdout,
+    new RegExp(`Issue #${lost}: .*自動マージされたかを確かめられず.*終了コード 1`),
+    result.detail,
+  );
+  const pr = f.state().pullRequests?.find((p) => p.url === run.pullRequest);
+  assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
+  assert.match(pr?.comments?.at(-1) ?? "", /マージされたかを確かめられませんでした/);
+
+  // ほかの Issue は、実際にはマージされていた変更を取り込んで進む
+  assert.equal(runOf(f, other).merge?.status, "merged", result.detail);
+  assert.equal(
+    git(["show", `${f.remoteMain()}:app/src/list.txt`], f.remote),
+    BASE_LIST.replace("line-1", "one").replace("line-2", "two").trimEnd(),
+  );
+
+  const issue = f.state().issues.find((i) => i.number === lost);
+  assert.equal(issue?.state ?? "OPEN", "OPEN");
+  assert.ok(issue?.labels.includes("okloom:needs-human"), result.detail);
+  const again = await f.run({}, t.signal);
+  assert.equal(again.status, 0, again.detail);
+  assert.match(again.stdout, /取り込む Issue はありません/, again.detail);
 });

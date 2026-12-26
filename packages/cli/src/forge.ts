@@ -229,8 +229,10 @@ export type PullRequestView = {
   readonly state: string;
   readonly isDraft: boolean;
   readonly labels: readonly string[];
-  /** 置き場所が見ている head のコミット */
+  /** 置き場所が見ている head のコミット（マージ済みなら、マージしたときの head） */
   readonly headRefOid: string;
+  /** マージする先のブランチ */
+  readonly baseRefName: string;
   /** GitHub の mergeStateStatus の言葉（CLEAN・BLOCKED・BEHIND・DIRTY・UNSTABLE・HAS_HOOKS・UNKNOWN など） */
   readonly mergeStateStatus: string;
   /** レビューの状態（APPROVED・REVIEW_REQUIRED・CHANGES_REQUESTED、なければ空） */
@@ -414,7 +416,7 @@ export type Forge = {
    * 置き場所にログインしている人を指す `@me`）が担当者に含まれる Issue だけを返す（decisions.md「#334」）
    */
   listOpenIssues(labels: readonly string[], filter?: IssueFilter): Issue[];
-  /** Issue の題名・本文と、その書き手（作った人・本文を書き換えた人・題名を変えた人） */
+  /** Issue の題名・本文・状態・ラベルと、その書き手（作った人・本文を書き換えた人・題名を変えた人） */
   issueContent(issue: number): IssueContent;
   /** Issue のコメントと、その書き手 */
   issueComments(issue: number): IssueComments;

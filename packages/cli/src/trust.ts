@@ -173,6 +173,8 @@ export type IssueContent = {
   readonly titleEditors: readonly Writer[];
   /** 書き換えの履歴をすべて読めたか */
   readonly complete: boolean;
+  /** いまのラベル。この読み取りですべては読めなければ null（置き場所の issueLabels で読み直す） */
+  readonly labels: readonly string[] | null;
 };
 
 /** Issue の題名と本文を受け付けるか */
@@ -323,19 +325,44 @@ export type IssueEdit = {
   readonly answers?: number;
 };
 
+/** いまの Issue。承認判定が使う */
+export type IssueNow = {
+  /** 閉じられているか */
+  readonly closed: boolean;
+  readonly labels: readonly string[];
+  readonly edit: IssueEdit | null;
+};
+
 /**
- * Issue を読み直し、取り込んだときの指紋（issueDigest）と比べる。変わっていれば、いまの書き手を
+ * 承認判定の前に Issue を読み直す（decisions.md「#467」）。閉じられたか・いまのラベル・書き換えを 1 回の読み取りで
+ * そろえる。ラベルをすべては読めなかったときだけ読み直し、それも失敗したら置き場所の失敗のまま投げる
+ */
+export function readIssueNow(
+  reader: TrustReader & { issueLabels(issue: number): readonly string[] },
+  issueNumber: number,
+  digest: string,
+  answers: readonly AnswerRef[] = [],
+): IssueNow {
+  const current = reader.issueContent(issueNumber);
+  return {
+    closed: current.state !== "OPEN",
+    labels: current.labels ?? reader.issueLabels(issueNumber),
+    edit: issueEditOf(reader, current, digest, answers),
+  };
+}
+
+/**
+ * 読み直した Issue を、取り込んだときの指紋（issueDigest）と比べる。変わっていれば、いまの書き手を
  * 権限で判定し直した結果を返す。答えに使ったコメント（answers）があれば、それも読み直し、書き換えられたか
  * 消されたかを確かめる。作業役と評価役に渡したのは取り込んだときの内容のままなので、
  * 変わった内容は使わず、承認判定で人に回す（approval.ts の issue_edited）
  */
-export function readIssueEdit(
+function issueEditOf(
   reader: TrustReader,
-  issueNumber: number,
+  current: IssueContent,
   digest: string,
-  answers: readonly AnswerRef[] = [],
+  answers: readonly AnswerRef[],
 ): IssueEdit | null {
-  const current = reader.issueContent(issueNumber);
   const untrusted: string[] = [];
   let edited = false;
   if (issueDigest(current) !== digest) {
@@ -345,7 +372,7 @@ export function readIssueEdit(
   }
   let changedAnswers = 0;
   if (answers.length > 0) {
-    const comments = reader.issueComments(issueNumber).comments;
+    const comments = reader.issueComments(current.number).comments;
     for (const answer of answers) {
       const comment = comments.find((c) => c.id === answer.id);
       if (comment !== undefined && commentDigest(comment.body) === answer.digest) continue;

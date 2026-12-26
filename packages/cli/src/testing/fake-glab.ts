@@ -38,10 +38,10 @@
  *
  * 状態の issueEdits で、ほかの人が Issue の題名や本文、コメントを書き換えたり消したりしたことにできる（取り込んだ後の
  * 書き換えの試験）。on は `<メソッド> <パス>`（プロジェクトの部分を除き、番号を :n にしたもの。例：`POST merge_requests`）で、
- * それが最初に呼ばれた後に当て、使ったら消す。
+ * それが最初に呼ばれた後に当て、使ったら消す。addLabels でラベルを付けたことに、close で Issue を閉じたことにもできる。
  *
  * 状態の failOnce で、`<メソッド> <パス>`（プロジェクトの部分と問い合わせを除く）が合う次の呼び出しを、決まった HTTP の
- * 失敗で 1 回だけ終わらせる。labelsAfterList は、次のラベルの一覧の後に、ほかの okloom が作ったことにするラベル。
+ * 失敗で 1 回だけ終わらせる。loseMergeReply で、MR のマージがマージした後に失敗で返る。labelsAfterList は、次のラベルの一覧の後に、ほかの okloom が作ったことにするラベル。
  *
  * origin は手元の bare リポジトリ（insteadOf で GitLab の URL から書き換えたものでもよい）であること。状態の読み書きは、
  * 状態の隣の <状態>.lock で 1 つずつにする。npm の依存を持たず、ビルドもしない。公開する tarball には入れない。
@@ -137,6 +137,8 @@ export type FakeGlabIssueEdit = {
   /** notes のコメントを書き換える（body が null なら消す） */
   readonly note?: { readonly id: string; readonly body: string | null };
   readonly addLabels?: readonly string[];
+  /** Issue を閉じる */
+  readonly close?: boolean;
   readonly editor: FakeGlabUser;
 };
 
@@ -168,6 +170,8 @@ export type FakeGlabState = {
   labelsAfterList?: FakeGlabLabel[];
   /** 次に on（例：`GET labels`）が呼ばれたときに、1 回だけこの HTTP の失敗で終わる。使ったら消す */
   failOnce?: Array<{ on: string; status: number; message: string }>;
+  /** 次の MR のマージが、マージした後に、この HTTP の失敗で返る（マージの返事だけが届かない。#467）。使ったら消す */
+  loseMergeReply?: { status: number; message: string };
   issues: FakeGlabIssue[];
   mergeRequests?: FakeGlabMergeRequest[];
   issueEdits?: FakeGlabIssueEdit[];
@@ -401,6 +405,10 @@ function handleGraphql(state: FakeGlabState, body: Json): void {
           description: issue.description,
           webUrl: json.web_url,
           state: issue.state ?? "opened",
+          labels: {
+            pageInfo: { hasNextPage: issue.labels.length > 100 },
+            nodes: issue.labels.slice(0, 100).map((title) => ({ title })),
+          },
           author: json.author,
           notes: {
             pageInfo,
@@ -705,6 +713,12 @@ function handle(statePath: string): void {
         else issue.closeAfterViews = after;
       }
     }
+    const lost = state.loseMergeReply;
+    if (lost !== undefined) {
+      delete state.loseMergeReply;
+      writeFileSync(statePath, JSON.stringify(state, null, 2));
+      httpError(lost.status, lost.message);
+    }
     out(mrJson(state, mr));
   } else if (key === "GET merge_requests/:n/approvals") {
     const mr = findMr(state, parts[1]);
@@ -760,6 +774,7 @@ function handle(statePath: string): void {
         note.lastEditedBy = edit.editor;
       }
     }
+    if (edit.close === true) issue.state = "closed";
     for (const label of edit.addLabels ?? []) {
       if (!issue.labels.includes(label)) issue.labels.push(label);
       issue.labelEvents = [

@@ -341,7 +341,7 @@ import {
   issueWriters,
   judgeIssue,
   type Permission,
-  readIssueEdit,
+  readIssueNow,
   readPermissions,
   untrustedIssueComment,
 } from "./trust.ts";
@@ -1496,9 +1496,11 @@ export function formatIssueOutcome(
                 : "PR をマージしましたが、マージ後のベースブランチの検証で落ちました"
               : merge.status === "needs_review"
                 ? "PR を作り、自動マージせずに人に回しました"
-                : record.stop !== null
-                  ? "PR を作りました（緊急停止で自動マージを止めました）"
-                  : "PR を作りました（人が自動マージを止めました）";
+                : merge.status === "unknown"
+                  ? "PR を作りましたが、自動マージされたかを確かめられず、人に回しました"
+                  : record.stop !== null
+                    ? "PR を作りました（緊急停止で自動マージを止めました）"
+                    : "PR を作りました（人が自動マージを止めました）";
       return `Issue #${number}: ${what}: ${record.pullRequest ?? ""}${where}${tail}`;
     }
     case "needs_human":
@@ -3963,6 +3965,8 @@ export function judgePassed(input: {
   readonly observed: readonly Observation[];
   readonly issueLabels: readonly string[];
   readonly issueEdit: { readonly untrusted: readonly string[] } | null;
+  /** 実行中に Issue が閉じられたか。省略時は閉じられていない */
+  readonly issueClosed?: boolean;
   /** テストの品質の硬いルールの結果（#347）。動かしていなければ null か省略 */
   readonly testQuality?: TestQualityResult | null;
 }): PassedJudgment {
@@ -3994,6 +3998,7 @@ export function judgePassed(input: {
     projectDir: input.projectDir,
     changes,
     issueLabels: input.issueLabels,
+    issueClosed: input.issueClosed ?? false,
     issueEdit: input.issueEdit,
     e2e,
     unverifiedPlatforms: gate.mobilePlatforms?.unverified ?? [],
@@ -4089,15 +4094,17 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
   const { forge, output, log, runDir, headCommit } = context;
   const summary = log.record;
   const { worktree, branch } = summary;
+  const issueNow = readIssueNow(
+    forge,
+    summary.issue.number,
+    context.issueDigest,
+    context.issueAnswers,
+  );
   const { approval, verification, changes, commits, e2e } = judgePassed({
     ...context,
-    // 取り込んだ後に Issue が書き換えられていれば人に回す（decisions.md M2 #58）
-    issueEdit: readIssueEdit(
-      forge,
-      summary.issue.number,
-      context.issueDigest,
-      context.issueAnswers,
-    ),
+    // 取り込んだ後に Issue が書き換えられたか、閉じられていれば人に回す（decisions.md「M2 #58」「#467」）
+    issueEdit: issueNow.edit,
+    issueClosed: issueNow.closed,
   });
   output.stdout(
     approval.autoMerge
@@ -4223,6 +4230,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
         forge,
         output,
         timing: context.timing,
+        keep: (merge) => log.keep({ merge }),
         e2eTurn: context.e2eTurn,
         locks: context.locks,
         by: context.by,
@@ -4245,7 +4253,7 @@ async function openPullRequest(context: PullRequestContext): Promise<number> {
     leaveToHuman(unwritable);
   } else if (merge !== null) {
     log.keep({ merge });
-    if (merge.status === "base_failed") exitCode = 1;
+    if (merge.status === "base_failed" || merge.status === "unknown") exitCode = 1;
     if (merge.status === "stopped" && found.stop !== null) {
       // PR は人に回した（merge.ts）。実行は PR を作ったまま、止めたことを結末と一緒に残す
       exitCode = STOP_EXIT_CODE;

@@ -327,10 +327,19 @@ function labelNames(labels: unknown): string[] {
   );
 }
 
+/** Issue の GraphQL のラベル。すべては読めていなければ null */
+function allLabelTitles(value: unknown): string[] | null {
+  if (!isObject(value) || !Array.isArray(value.nodes)) return null;
+  if (!isObject(value.pageInfo) || value.pageInfo.hasNextPage !== false) return null;
+  const titles = value.nodes.map((node) => (isObject(node) ? node.title : null));
+  return titles.every((title) => typeof title === "string") ? titles : null;
+}
+
 const NOTES_QUERY = `query($path: ID!, $iid: String!, $after: String) {
   project(fullPath: $path) {
     issue(iid: $iid) {
       iid title description webUrl state
+      labels(first: ${PER_PAGE}) { pageInfo { hasNextPage } nodes { title } }
       author { username bot }
       notes(first: ${PER_PAGE}, after: $after) {
         pageInfo { hasNextPage endCursor }
@@ -752,6 +761,7 @@ export class GitLab implements RawForge, ForgeCi {
       bodyEditors: editors("description", "task"),
       titleEditors: editors("title"),
       complete: read.complete,
+      labels: allLabelTitles(v.labels),
     };
   }
 
@@ -888,9 +898,9 @@ export class GitLab implements RawForge, ForgeCi {
   viewPullRequest(pr: string): PullRequestView {
     const mr = this.#mergeRequest(pr);
     const state = STATES[String(mr.state)];
-    if (state === undefined || typeof mr.sha !== "string") {
+    if (state === undefined || typeof mr.sha !== "string" || typeof mr.target_branch !== "string") {
       throw new GitLabError(
-        `マージリクエストの出力に、state・sha の足りないものがあります（${pr}）`,
+        `マージリクエストの出力に、state・sha・target_branch の足りないものがあります（${pr}）`,
       );
     }
     const status = mergeStatusOf(
@@ -906,6 +916,7 @@ export class GitLab implements RawForge, ForgeCi {
       isDraft: mr.draft === true || mr.work_in_progress === true,
       labels: labelNames(mr.labels),
       headRefOid: mr.sha,
+      baseRefName: mr.target_branch,
       mergeStateStatus: status.mergeStateStatus,
       reviewDecision: status.reviewDecision,
       checks,

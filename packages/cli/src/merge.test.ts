@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
-import { ciProgress, judgeCiExpectation } from "./ci-expectation.ts";
-import type { PullRequestView } from "./forge.ts";
+import { ciProgress, GITHUB_ACTIONS, judgeCiExpectation } from "./ci-expectation.ts";
+import { ForgeError, type PullRequestView } from "./forge.ts";
 import {
   type AutoMergeOptions,
   acquireMergeLock,
@@ -13,8 +13,11 @@ import {
   checkAfterMerge,
   DEFAULT_MERGE_TIMING,
   formatMergeTimeoutHeadline,
+  MERGE_RESULT_READS,
   mergeTimingFromEnv,
   nextMergeStep,
+  readCiExpectation,
+  readMergeResult,
 } from "./merge.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
 import { UnsafePathError } from "./safe-write.ts";
@@ -29,6 +32,7 @@ const view = (change: Partial<PullRequestView> = {}): PullRequestView => ({
   state: "OPEN",
   isDraft: false,
   labels: [],
+  baseRefName: "main",
   headRefOid: head,
   mergeStateStatus: "CLEAN",
   reviewDecision: "",
@@ -36,7 +40,7 @@ const view = (change: Partial<PullRequestView> = {}): PullRequestView => ({
   mergeCommit: null,
   ...change,
 });
-const settled = { headCommit: head, ci: { kind: "done" } as const };
+const settled = { headCommit: head, baseBranch: "main", ci: { kind: "done" } as const };
 
 test("時間切れの見出しは、上限を分に丸めず実際の値どおりに出す（#362）", () => {
   const cases: Array<[number, string]> = [
@@ -67,6 +71,7 @@ test("人が止めた PR はマージしない：okloom:needs-review・閉じた
     [{ state: "CLOSED" }, /閉じられていました/],
     [{ state: "MERGED" }, /すでにマージされていました/],
     [{ isDraft: true }, /下書き/],
+    [{ baseRefName: "release" }, /ベースが release に変えられていました/],
   ];
   for (const [change, reason] of cases) {
     const step = nextMergeStep(view(change), settled);
@@ -128,7 +133,7 @@ test("CI がそろうのを待つ間は待ち、ワークフローが落ちた�
     kind: "wait",
     reason: "ワークフローの実行が現れるのを待っています: CI",
   } as const;
-  assert.deepEqual(nextMergeStep(none, { headCommit: head, ci: waiting }), {
+  assert.deepEqual(nextMergeStep(none, { headCommit: head, baseBranch: "main", ci: waiting }), {
     kind: "wait",
     reason: waiting.reason,
   });
@@ -140,6 +145,7 @@ test("CI がそろうのを待つ間は待ち、ワークフローが落ちた�
   assert.deepEqual(
     nextMergeStep(view({ checks: [{ name: "e2e", bucket: "pending" }] }), {
       headCommit: head,
+      baseBranch: "main",
       ci: failed,
     }),
     { kind: "hand_off", outcome: "checks_failed", reason: failed.reason },
@@ -148,6 +154,7 @@ test("CI がそろうのを待つ間は待ち、ワークフローが落ちた�
   assert.equal(
     nextMergeStep(view({ checks: [], mergeStateStatus: "BEHIND" }), {
       headCommit: head,
+      baseBranch: "main",
       ci: waiting,
     }).kind,
     "base_moved",
@@ -163,9 +170,15 @@ test("CI の定義がなくなっていれば、待たずに人に回す。閉�
     { checks: [{ name: "e2e", bucket: "pending" as const }] },
     { mergeStateStatus: "BLOCKED" },
   ]) {
-    assert.deepEqual(nextMergeStep(view(overrides), { headCommit: head, ci }), expected);
+    assert.deepEqual(
+      nextMergeStep(view(overrides), { headCommit: head, baseBranch: "main", ci }),
+      expected,
+    );
   }
-  assert.equal(nextMergeStep(view({ state: "CLOSED" }), { headCommit: head, ci }).kind, "stop");
+  assert.equal(
+    nextMergeStep(view({ state: "CLOSED" }), { headCommit: head, baseBranch: "main", ci }).kind,
+    "stop",
+  );
 });
 
 test("チェックが 1 つもないとき：来るはずなら待ち、来ないはずならマージし、分からなければ待つ（M7 #244）", () => {
@@ -173,6 +186,7 @@ test("チェックが 1 つもないとき：来るはずなら待ち、来な�
   const stepOf = (input: Parameters<typeof judgeCiExpectation>[0]) =>
     nextMergeStep(noChecks, {
       headCommit: head,
+      baseBranch: "main",
       ci: ciProgress(judgeCiExpectation(input), noChecks.checks, []),
     });
   const base = {
@@ -201,6 +215,111 @@ test("チェックが 1 つもないとき：来るはずなら待ち、来な�
       .kind,
     "wait",
   );
+});
+
+test("マージの操作が失敗で返った後の読み直し：判定したコミットが対象のブランチに入ったときだけマージ済みとし、分からなければ分からないと返す（#467）", async () => {
+  const merged = { state: "MERGED", mergeCommit: "c".repeat(40) };
+  const lost = new ForgeError("つながらない");
+  type Read = Partial<PullRequestView> | Error;
+  /** reads を順に返し、最後のものをくり返す。stopAt 回目に確かめたときから緊急停止の合図がある */
+  const resultOf = async (reads: Read[], stopAt = Number.POSITIVE_INFINITY) => {
+    const clock = fakeClock();
+    let count = 0;
+    let asked = 0;
+    const result = await readMergeResult({
+      view: () => {
+        const read = reads[Math.min(count, reads.length - 1)] as Read;
+        count += 1;
+        if (read instanceof Error) throw read;
+        return view(read);
+      },
+      headCommit: head,
+      baseBranch: "main",
+      pollMs: 1000,
+      stop: () => {
+        asked += 1;
+        return asked >= stopAt ? "止める合図" : null;
+      },
+      clock,
+    });
+    return { result, reads: count, waited: clock.now() };
+  };
+  const done = { kind: "merged", mergeCommit: merged.mergeCommit };
+  assert.deepEqual(await resultOf([merged]), { result: done, reads: 1, waited: 0 });
+  assert.deepEqual(await resultOf([lost, {}, merged]), { result: done, reads: 3, waited: 2000 });
+
+  // 判定していないコミット・別のブランチ・閉じられた PR は、マージ済みと認めない
+  for (const [change, reason] of [
+    [{ ...merged, headRefOid: "b".repeat(40) }, /head：bbbbbbb/],
+    [{ ...merged, baseRefName: "release" }, /ベース：release/],
+    [{ state: "CLOSED" }, /閉じられていました/],
+  ] as const) {
+    const { result, reads } = await resultOf([change]);
+    assert.equal(result.kind, "stop");
+    if (result.kind === "stop") assert.match(result.reason, reason);
+    assert.equal(reads, 1);
+  }
+
+  const waited = (MERGE_RESULT_READS - 1) * 1000;
+  assert.deepEqual(await resultOf([{}]), {
+    result: { kind: "open", stopped: null },
+    reads: MERGE_RESULT_READS,
+    waited,
+  });
+  // 最後の読み直しが失敗したら、前に開いていても、いまは分からない
+  assert.deepEqual(await resultOf([{}, lost]), {
+    result: { kind: "unknown", error: "つながらない" },
+    reads: MERGE_RESULT_READS,
+    waited,
+  });
+  await assert.rejects(resultOf([new TypeError("想定外")]), TypeError);
+
+  // 緊急停止：待たずにあと 1 回だけ読み、分かった事実を返す
+  assert.deepEqual(await resultOf([lost, merged], 1), { result: done, reads: 2, waited: 0 });
+  assert.deepEqual(await resultOf([{}], 1), {
+    result: { kind: "open", stopped: "止める合図" },
+    reads: 2,
+    waited: 0,
+  });
+  assert.equal((await resultOf([lost], 1)).result.kind, "unknown");
+});
+
+test("CI の定義とコミットのメッセージを、パスの長い worktree でも読む（#467）", (t) => {
+  const place = mkdtempSync(join(tmpdir(), "okloom-merge-long-"));
+  t.after(() => rmSync(place, { recursive: true, force: true }));
+  const run = (args: string[], cwd: string): string => {
+    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+    return result.stdout.trim();
+  };
+  const repo = join(place, "repo");
+  const file = ".github/workflows/continuous-integration.yml";
+  mkdirSync(join(repo, dirname(file)), { recursive: true });
+  run(["init", "--quiet"], repo);
+  writeFileSync(join(repo, file), "name: CI\non: pull_request\njobs: {}\n");
+  run(["add", "-A"], repo);
+  const who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+  run([...who, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "init"], repo);
+  const commit = run(["rev-parse", "HEAD"], repo);
+  // worktree は作れて、中のファイルのパスが Windows の上限（260）に届く長さ。名前は短くし（git の管理の場所の
+  // パスにも入る）、親のディレクトリで長さをそろえる
+  let parent = place;
+  while (parent.length < 180) parent = join(parent, "d".repeat(20));
+  const worktree = join(parent, "w".repeat(225 - parent.length - 1));
+  mkdirSync(parent, { recursive: true });
+  run(["worktree", "add", "--quiet", "--detach", "--no-checkout", worktree, commit], repo);
+  const expectation = readCiExpectation(
+    {
+      worktree,
+      baseBranch: "main",
+      branch: "okloom/issue-1-run",
+      forge: { ci: { requiredStatusChecks: () => [], definitions: GITHUB_ACTIONS } },
+    } as unknown as AutoMergeOptions,
+    commit,
+    commit,
+  );
+  assert.equal(expectation.verdict, "expected", JSON.stringify(expectation));
+  assert.deepEqual(expectation.workflows, ["CI"]);
 });
 
 test("待ち時間は環境変数で変えられ、不正な値は例外にする", () => {
@@ -290,12 +409,14 @@ test("自動マージ：共有の順番の印を消せなくても、決まっ�
   const runDir = join(place, "runs", "run-a");
   mkdirSync(runDir, { recursive: true });
   const errors: string[] = [];
+  const events: string[] = [];
   const locks = {
     where: () => "共有の印",
     holder: () => undefined,
     tryTake: () => ({
       kind: "taken",
       release: async () => {
+        events.push("release");
         throw Object.assign(new Error("full"), { code: "ENOSPC" });
       },
     }),
@@ -305,6 +426,7 @@ test("自動マージ：共有の順番の印を消せなくても、決まっ�
     runDir,
     pullRequest: "pr",
     stop: () => "止める合図",
+    keep: (merge: { status: string }) => events.push(`keep ${merge.status}`),
     locks,
     timing: { pollMs: 1, timeoutMs: 1000, issueCloseTimeoutMs: 1 },
     forge: { addPullRequestLabels: () => {}, commentPullRequest: () => {} },
@@ -312,6 +434,8 @@ test("自動マージ：共有の順番の印を消せなくても、決まっ�
   } as unknown as AutoMergeOptions);
   assert.equal(result.status, "stopped");
   assert.equal(result.reason, "止める合図");
+  // 結末は、次の実行に順番を譲る前に記録する（#467）
+  assert.deepEqual(events, ["keep stopped", "release"]);
   assert.match(errors.join(""), /順番の印を消せませんでした.*ENOSPC/);
   assert.equal(existsSync(join(place, "merge.lock")), false);
   rmSync(place, { recursive: true });

@@ -506,6 +506,25 @@ export function formatMergeHandOffComment(input: MergeHandOffInput): string {
   return lines.join("\n");
 }
 
+/** 自動マージの結果を確かめられなかったときの、PR のコメント（decisions.md「#467」） */
+export function formatMergeUnknownComment(input: {
+  readonly runId: string;
+  readonly issueNumber: number;
+  /** 失敗したマージの操作と、読み直しのエラーの文 */
+  readonly details: string;
+}): string {
+  return [
+    `Okloom はこの PR の自動マージを試みましたが、マージされたかを確かめられませんでした（実行 ID \`${input.runId}\`）。`,
+    "",
+    clip(input.details, FEEDBACK_MAX_CHARS),
+    "",
+    "この PR の状態を見て、次のとおりにしてください。",
+    "",
+    `- マージされていれば：Okloom はマージ後の検証をしていないので、ベースブランチで検証のコマンドが通ることを確かめ、Issue #${input.issueNumber} が開いたままなら閉じる`,
+    `- 開いていれば：中身を確かめて、マージするか閉じる。もう一度 Okloom に任せるなら、PR を閉じて、Issue の \`${LABEL_NEEDS_HUMAN}\` を外す`,
+  ].join("\n");
+}
+
 export type BaseFailedInput = {
   readonly runId: string;
   readonly baseBranch: string;
