@@ -10,6 +10,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -22,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import { INCIDENT_FIELDS } from "../incident.ts";
 import { readRunRecords, runsDirOf } from "../records.ts";
 import { type CliRun, cliEntry, fakeLogs, runCli } from "./cli-run.ts";
-import type { FakeCall, FakeRun } from "./fake-claude.ts";
+import type { FakeCall, FakeRun, FakeTry } from "./fake-claude.ts";
 import type { FakeGhIssue, FakeGhState } from "./fake-gh.ts";
 
 export const baseEnv = (() => {
@@ -83,7 +84,6 @@ export const RUNNER_ENV_NAMES = [
 
 /** 調査キットのファイルの情報源（本番のログの代わり。リポジトリの外）。M6 #202 */
 export const PROD_LOG = join(workDir, "prod-logs", "app.log");
-/** 調査キットのコマンドの情報源に渡す認証情報（ランナーの環境にだけ置く） */
 /** 読み取り専用のトークンとして置く偽の値（#418） */
 export const NPM_READ_TOKEN = "fake-read-0123456789abcdef";
 /** テスト用として置く偽の LLM の鍵（#460） */
@@ -91,6 +91,7 @@ export const LLM_TEST_KEYS = {
   OPENAI_API_KEY: "fake-test-openai-0123456789",
   ANTHROPIC_API_KEY: "fake-test-anthropic-0123456789",
 };
+/** 調査キットのコマンドの情報源に渡す認証情報（ランナーの環境にだけ置く） */
 export const LOG_API_TOKEN = "logtoken-e2e-0123456789abcdef";
 
 export const config = {
@@ -652,6 +653,15 @@ export function scenario(
             .filter(Boolean)
             .map((line) => JSON.parse(line) as FakeCall)
         : [],
+    /** 偽の claude が、作業役と評価役の環境で動かしたコマンド（台本の tryCommands）の名前と終了コード */
+    tries: () =>
+      existsSync(`${script}.tries.jsonl`)
+        ? readFileSync(`${script}.tries.jsonl`, "utf8")
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line) as FakeTry)
+            .map(({ name, status }) => [name, status])
+        : [],
     run: (...args: string[]) => cli("run", ...args),
     /** okloom のほかのコマンド（retry・clean） */
     cli,
@@ -700,3 +710,32 @@ export function incidentBody(values: Readonly<Record<string, string>>): string {
 
 export const runsOf = (issue: number) =>
   readRunRecords(runsDirOf(user)).runs.filter((r) => r.run.issue.number === issue);
+
+/** 環境変数が決めた値（undefined なら、ない）かを確かめるコマンド（偽の claude の台本の tryCommands に渡す） */
+export const expectEnv = (
+  name: string,
+  expected: Readonly<Record<string, string | undefined>>,
+) => ({
+  name,
+  command: [
+    process.execPath,
+    "-e",
+    `const wrong = ${JSON.stringify(Object.entries(expected).map(([k, v]) => [k, v ?? null]))}.filter(([k, v]) => (process.env[k] ?? null) !== v); if (wrong.length > 0) { console.error(wrong.map(([k]) => k).join(",")); process.exit(1); }`,
+  ],
+});
+
+/** 秘密の値が、実行記録のファイル・偽の gh の状態（Issue と PR）・端末の出力のどこにも残っていないことを確かめる */
+export function assertNotLeaked(
+  values: readonly string[],
+  { dir, state, result }: { dir: string; state: FakeGhState; result: CliRun },
+): void {
+  const files = readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile())
+    .map((entry) => join(entry.parentPath, entry.name));
+  for (const value of values) {
+    const found = files.filter((path) => readFileSync(path).includes(value));
+    assert.deepEqual(found, [], result.detail);
+    assert.ok(!JSON.stringify(state).includes(value), result.detail);
+    assert.ok(!`${result.stdout}${result.stderr}`.includes(value));
+  }
+}

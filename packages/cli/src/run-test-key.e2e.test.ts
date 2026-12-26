@@ -4,32 +4,24 @@
  * `okloom run` で確かめる（docs/decisions.md「#460」）。共通の準備は testing/run-e2e-fixture.ts にある。
  */
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { readRunRecords, runsDirOf } from "./records.ts";
+import { runsDirOf } from "./records.ts";
 import {
+  assertNotLeaked,
   evaluator,
+  expectEnv,
   issueOf,
   LLM_TEST_KEYS,
   pluginDir,
+  runsOf,
   scenario,
   user,
-  workDir,
   worker,
 } from "./testing/run-e2e-fixture.ts";
 
 const OWN_KEY = "fake-own-0123456789abcdef";
-
-/** 環境変数が決めた値（undefined なら、ない）かを確かめるコマンド */
-const expectEnv = (name: string, expected: Readonly<Record<string, string | undefined>>) => ({
-  name,
-  command: [
-    process.execPath,
-    "-e",
-    `const wrong = ${JSON.stringify(Object.entries(expected).map(([k, v]) => [k, v ?? null]))}.filter(([k, v]) => (process.env[k] ?? null) !== v); if (wrong.length > 0) { console.error(wrong.map(([k]) => k).join(",")); process.exit(1); }`,
-  ],
-});
 
 test("LLM の鍵：別名で置いたものだけを作業役・hook・ゲートに渡し、評価役には渡さず、名前は手元だけに残す", () => {
   const s = scenario(
@@ -82,8 +74,7 @@ test("LLM の鍵：別名で置いたものだけを作業役・hook・ゲート
   const result = s.run("--no-merge");
   assert.equal(result.status, 0, result.detail);
   assert.match(result.stdout, /渡します: ANTHROPIC_API_KEY・OPENAI_API_KEY（/, result.detail);
-  const runs = readRunRecords(runsDirOf(user)).runs.map((loaded) => loaded.run);
-  const run = runs.find((r) => r.issue.number === 460);
+  const run = runsOf(460)[0]?.run;
   assert.ok(run, result.detail);
   assert.deepEqual(
     run.attempts.map((a) => a.outcome),
@@ -93,12 +84,8 @@ test("LLM の鍵：別名で置いたものだけを作業役・hook・ゲート
   assert.deepEqual(run.testKeys, ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"], result.detail);
   assert.deepEqual(run.withheldKeys, ["GEMINI_API_KEY"], result.detail);
 
-  const tries = readFileSync(join(workDir, "test-key", "claude-script.json.tries.jsonl"), "utf8")
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
   assert.deepEqual(
-    tries.map(({ name, status }) => [name, status]),
+    s.tries(),
     [
       ["worker", 0],
       ["evaluator", 0],
@@ -118,19 +105,6 @@ test("LLM の鍵：別名で置いたものだけを作業役・hook・ゲート
   const feedback = run.attempts.map((a) => a.feedback ?? "").join("\n");
   assert.match(feedback, /show \[REDACTED:OPENAI_API_KEY\]/, result.detail);
   assert.doesNotMatch(feedback, /GEMINI_API_KEY/, result.detail);
-  const published = JSON.stringify(s.state());
-  assert.doesNotMatch(published, /GEMINI_API_KEY/, result.detail);
-
-  const files = readdirSync(dir, { recursive: true, withFileTypes: true })
-    .filter((entry) => entry.isFile())
-    .map((entry) => join(entry.parentPath, entry.name));
-  for (const value of [OWN_KEY, ...Object.values(LLM_TEST_KEYS)]) {
-    assert.deepEqual(
-      files.filter((path) => readFileSync(path).includes(value)),
-      [],
-      result.detail,
-    );
-    assert.ok(!published.includes(value), result.detail);
-    assert.ok(!`${result.stdout}${result.stderr}`.includes(value));
-  }
+  assert.doesNotMatch(JSON.stringify(s.state()), /GEMINI_API_KEY/, result.detail);
+  assertNotLeaked([OWN_KEY, ...Object.values(LLM_TEST_KEYS)], { dir, state: s.state(), result });
 });

@@ -3523,6 +3523,7 @@ Windows の CI で、検証ゲートの時間切れの E2E が、止まったは
 | 接続先の URL | `ANTHROPIC_BASE_URL` などは渡し、プロジェクトのコマンドには利用者名とパスワードの部分を除いて渡す。`:` の後ろが数字だけなら、URL の決まりどおりポート番号として扱う（パスワードの `/` は `%2F` と書く）。クエリの `?key=…` は接続先の一部とみなし、除かない | 接続先は鍵ではなく、手元のモデルに向けたテストに要る。`名前:数字/…@…` は、ホストとポートの正しい URL と見分けられない |
 | hook の取り決めの版 | 2 に上げる。サンドボックスの enforce では、版の古いプラグインを起動の直後に止める。ほかのモードでは止めず、作業役の起動で、上げ方を端末に 1 回だけ警告する | 古いプラグインでは、Stop hook の check に渡る環境が検証ゲートとそろわない |
 | `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` | Okloom は設定しない。利用者が設定した値はそのまま通す | Claude Code 2.1.345 で確かめると、別名で置いた鍵も hook と Bash から消えた。公式の説明によると、Linux ではプロセスの分離の働きも変わる |
+| Okloom 自身の守りの一覧 | ルートの `.okloom/config.json` の `approval.escalatePaths` に 11 件（印と後始末の `left-open.ts`・`remote-lock.ts`、`staging.ts`・`staging-cleanup.ts`、記録の `records.ts`、鍵の `llm-keys.ts`・`llm-keys.json`、`investigation.ts`・`evidence.ts`・`quality-tool-run.ts`・`baseline.ts`）、`protectedPaths` に 16 件（これらと伏せる処理・サンドボックス・書き込みを確かめるテストと、その部品）を足す。2026-12-26、satoh-y-0323 が了承した | 認証情報・記録・後始末を扱う処理の変更は人が見る。それを確かめるテストは、作業役が書き換えられないようにする |
 
 限り：作業役のコマンドは claude の環境を受け継ぐので、claude の認証の鍵と、別名で置いた鍵を読める。鍵らしい名前でも一覧にないものは除かない。
 

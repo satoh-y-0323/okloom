@@ -1443,10 +1443,10 @@ type SharedRun = {
 /** Issue 1 件の実行の結果。record は実行記録を作る前に失敗したら null */
 type IssueRunResult = { readonly exitCode: number; readonly record: RunRecord | null };
 
-/** ランナーが利用者に理由を示して止まる失敗（git・gh・設定）か */
 const messageOf = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
+/** ランナーが利用者に理由を示して止まる失敗（git・gh・設定）か */
 function isRunnerError(error: unknown): error is Error {
   return (
     error instanceof RunError ||
