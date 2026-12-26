@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  commandNames,
   describedE2eCommands,
   type ProbeRun,
   platformAvailability,
   platformCommands,
   probePlatform,
+  testsOnlyOnUnverified,
 } from "./mobile-platforms.ts";
 
 /** 道具ごとの終了コードと出力を決めた偽物。表にない道具は起動できない（null） */
@@ -113,4 +115,46 @@ test("作業役に見せる E2E のコマンドには、OS ごとのものに OS
     "dart run tool/e2e.dart android（Android の E2E。検証ゲートは、この機械で Android を動かせるときだけ動かす）",
     "dart run tool/e2e.dart ios（iOS の E2E。検証ゲートは、この機械で iOS を動かせるときだけ動かす）",
   ]);
+});
+
+test("コマンドの引数が指すのは、ファイルそのものか上のディレクトリだけ（#469）", () => {
+  const path = "e2e/ios/login.yaml";
+  for (const command of [
+    "maestro test e2e/ios",
+    "maestro test ./e2e/ios/",
+    "maestro test e2e",
+    "maestro test e2e\\ios\\login.yaml",
+    'maestro test "e2e/ios/login.yaml"',
+    "run --flows=e2e/ios && echo ok",
+  ]) {
+    assert.equal(commandNames(command, path), true, command);
+  }
+  for (const command of [
+    "maestro test .",
+    "maestro test ./",
+    "maestro test e2e/io",
+    "maestro test e2e/ios/login",
+    "maestro test app/e2e/ios",
+    "maestro test ../e2e/ios",
+    "dart run e2e/run.dart ios",
+    "",
+  ]) {
+    assert.equal(commandNames(command, path), false, command);
+  }
+});
+
+test("動かせない OS の E2E だけの再現テストを見分け、動かした E2E のものは含めない（#469）", () => {
+  const e2e = {
+    ...config.e2e,
+    platforms: {
+      android: { commands: ["maestro test e2e/shared e2e/android"] },
+      ios: { commands: ["maestro test e2e/shared e2e/ios"] },
+    },
+  };
+  const ios = [{ platform: "ios" as const, reason: "macOS でだけ動く" }];
+  const tests = ["e2e/shared/a.yaml", "e2e/android/b.yaml", "e2e/ios/c.yaml", "e2e/web/d.ts"];
+  const ran = ["npm run e2e:web", "maestro test e2e/shared e2e/android"];
+  assert.deepEqual(testsOnlyOnUnverified({ e2e }, ios, ran, tests), ["e2e/ios/c.yaml"]);
+  assert.deepEqual(testsOnlyOnUnverified({ e2e }, ios, [], tests), tests, "E2E を動かしていない");
+  assert.deepEqual(testsOnlyOnUnverified({ e2e }, [], [], tests), [], "動かせない OS がない");
 });

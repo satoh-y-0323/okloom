@@ -14,6 +14,7 @@
  * 確かめずにそれを動かせる OS とする。テストと、この機械で動かす OS を利用者が絞るときに使う。
  */
 import { spawnSync } from "node:child_process";
+import { posix } from "node:path";
 import { MOBILE_PLATFORMS, type MobilePlatform, type OkloomConfig } from "./config.ts";
 
 export const MOBILE_PLATFORMS_ENV = "OKLOOM_MOBILE_PLATFORMS";
@@ -156,4 +157,39 @@ export function describedE2eCommands(config: Pick<OkloomConfig, "e2e">): string[
       ),
     ),
   ];
+}
+
+/**
+ * コマンドの引数のどれかが、path（プロジェクトからの相対、`/` 区切り）のファイルそのものか、上のディレクトリを指しているか。
+ * プロジェクトの直下（`.` など）だけを指すものは、指していると数えない
+ */
+export function commandNames(command: string, path: string): boolean {
+  const words = command.match(/"[^"]*"|'[^']*'|[^\s"';&|()<>=]+/g) ?? [];
+  return words.some((word) => {
+    const named = posix
+      .normalize(word.replace(/^(["'])(.*)\1$/, "$2").replaceAll("\\", "/"))
+      .replace(/\/+$/, "");
+    return named !== "" && named !== "." && (path === named || path.startsWith(`${named}/`));
+  });
+}
+
+/**
+ * E2E の置き場所の中の再現テストのうち、動かせない OS の E2E だけのもの（docs/decisions.md「#469」）。E2E のコマンドを
+ * 1 つも動かしていなければ、すべて。動かしたものがあれば、動かせない OS のコマンドだけが名指ししているもの
+ */
+export function testsOnlyOnUnverified(
+  config: Pick<OkloomConfig, "e2e">,
+  unverified: readonly UnverifiedPlatform[],
+  ran: readonly string[],
+  tests: readonly string[],
+): string[] {
+  if (unverified.length === 0) return [];
+  if (ran.length === 0) return [...tests];
+  const missed = platformCommands(
+    config,
+    unverified.map(({ platform }) => platform),
+  );
+  const named = (commands: readonly string[], path: string): boolean =>
+    commands.some((command) => commandNames(command, path));
+  return tests.filter((path) => named(missed, path) && !named(ran, path));
 }

@@ -81,7 +81,10 @@ const issue = { number: 24, title: "評価役", url: "https://example.invalid/is
 let count = 0;
 
 /** ベースのコミットと、作業役の変更をコミットしたリポジトリを作り、検証ゲートに通す */
-async function passedGate() {
+async function passedGate(
+  files: Record<string, string> = {},
+  changes: Record<string, string> = { "app/src/value.txt": "ok\n" },
+) {
   count += 1;
   const repo = join(workDir, `repo-${count}`);
   mkdirSync(repo, { recursive: true });
@@ -102,9 +105,10 @@ async function passedGate() {
     "app/check.mjs": CHECK,
     "app/e2e.mjs": E2E,
     "app/src/value.txt": "base\n",
+    ...files,
   });
   const base = commit(repo, "base");
-  write(repo, { "app/src/value.txt": "ok\n" });
+  write(repo, changes);
   const head = commit(repo, "value を ok にする");
   const gate = await runGate({
     sandbox: null,
@@ -136,7 +140,7 @@ async function sharedGate(): ReturnType<typeof passedGate> {
 async function run(
   fake: FakeRun,
   extraEnv: NodeJS.ProcessEnv = {},
-  prepare: typeof passedGate = passedGate,
+  prepare: () => ReturnType<typeof passedGate> = passedGate,
 ) {
   const ctx = await prepare();
   const script = join(ctx.runDir, "script.json");
@@ -308,6 +312,55 @@ test("書き換え：評価役がファイルを変えたら、合格の判定�
   assert.equal(result.passed, false);
   assert.equal(result.verdict, null);
   assert.deepEqual(result.problems, ["worktree:  M app/src/value.txt", "worktree: ?? app/new.txt"]);
+});
+
+/** 毎回違う名前の証拠を残す E2E と、管理しているファイルを書き換える check。証拠は .gitignore に入れない */
+const REWRITING = {
+  "app/.gitignore": "",
+  "app/gen.txt": "生成前\n",
+  "app/check.mjs": `import { writeFileSync } from "node:fs";
+writeFileSync("gen.txt", "生成した中身\\n");
+`,
+  "app/e2e.mjs": `import { mkdirSync, writeFileSync } from "node:fs";
+mkdirSync("evidence", { recursive: true });
+writeFileSync("evidence/result-" + process.pid + ".txt", "ok");
+`,
+};
+const RERUN = [
+  ["node", "check.mjs"],
+  ["node", "e2e.mjs"],
+];
+
+test("書き換え：動かし直したテストが、証拠とゲートの同じ段が書き換えるファイルだけを変えたら、戻して判定を使う（#469）", async () => {
+  const { repo, head, result } = await run(
+    { commands: RERUN, structuredOutput: passVerdict },
+    {},
+    () => passedGate(REWRITING),
+  );
+  assert.equal(result.status, "pass", result.problems.join("\n"));
+  assert.deepEqual(result.restored, ["app/gen.txt"]);
+  assert.equal(readFileSync(join(repo, "app/gen.txt"), "utf8"), "生成前\n");
+  assert.equal(git(["status", "--porcelain", "--untracked-files=no"], repo), "");
+  assert.equal(git(["rev-parse", "HEAD"], repo).trim(), head);
+  assert.match(formatEvaluationReport(result), /コミットの中身に戻しました: app\/gen\.txt/);
+});
+
+test("書き換え：ほかの変化が混ざるか、作業役の差分に含まれるファイルなら、戻さずに止める（#469）", async () => {
+  const mixed = await run(
+    { commands: RERUN, writeFiles: { "new.txt": "x" }, structuredOutput: passVerdict },
+    {},
+    () => passedGate(REWRITING),
+  );
+  assert.equal(mixed.result.status, "worktree_modified");
+  assert.deepEqual(mixed.result.problems, ["worktree:  M app/gen.txt", "worktree: ?? app/new.txt"]);
+  assert.equal(mixed.result.restored, undefined);
+  assert.equal(readFileSync(join(mixed.repo, "app/gen.txt"), "utf8"), "生成した中身\n");
+
+  const own = await run({ commands: RERUN, structuredOutput: passVerdict }, {}, () =>
+    passedGate(REWRITING, { "app/src/value.txt": "ok\n", "app/gen.txt": "作業役が変えた\n" }),
+  );
+  assert.equal(own.result.status, "worktree_modified");
+  assert.deepEqual(own.result.problems, ["worktree:  M app/gen.txt"]);
 });
 
 test("書き換え：コミットや検証ゲートの記録の書き換えも見つける", async () => {

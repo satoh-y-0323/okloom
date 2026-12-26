@@ -773,6 +773,8 @@ symlinkSync(${JSON.stringify(outside.dir)}, "evidence", "junction");
     const result = await gate(repo, base);
     assert.equal(result.failure?.kind, "evidence_missing", result.failure?.reason);
     assert.deepEqual(result.evidence, []);
+    assert.deepEqual(result.evidenceSkipped, [{ path: "evidence", reason: "link" }]);
+    assert.match(result.failure?.reason ?? "", /数えていません: evidence（リンク）/);
     outside.assertKept();
   }
 });

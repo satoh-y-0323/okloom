@@ -44,7 +44,16 @@
  * 使い方の誤り（出力先が空でないなど）は例外を投げ、それ以外の失敗は例外ではなく結果で返す。
  */
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import type { BaselineFormatting } from "./baseline-format.ts";
@@ -83,6 +92,7 @@ import {
   REPO_PROTECTED_PATHS,
   readConfigAtRef,
 } from "./config.ts";
+import { listEvidenceFiles, type SkippedEvidence } from "./evidence-files.ts";
 import { GitObjectError } from "./git.ts";
 import {
   formatHttpSummary,
@@ -96,6 +106,7 @@ import {
   PLATFORM_LABELS,
   platformAvailability,
   platformCommands,
+  testsOnlyOnUnverified,
   type UnverifiedPlatform,
 } from "./mobile-platforms.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
@@ -112,6 +123,7 @@ import {
   splitSubmodules,
   stageRewrites,
   unexplainedRewrites,
+  visiblePath,
 } from "./rewrites.ts";
 import {
   closeLog,
@@ -177,7 +189,10 @@ export type GateFailureKind =
   | "reproduction_failing_after_fix"
   /** ベースのコミットの setup が落ちた（再現テストを動かす前の環境の失敗） */
   | "reproduction_setup_failed"
-  /** 再現テストを載せたベースのコミットで、コマンドが最後まで動いたか分からない（見張りが途中で終わった。#441） */
+  /**
+   * 再現テストがベースのコミットで落ちるかを確かめられない（見張りが途中で終わった（#441）か、この機械で動かせない OS の E2E に
+   * だけある（#469））
+   */
   | "reproduction_unverified";
 
 /**
@@ -520,6 +535,10 @@ type GateResultBase = {
   readonly baseRewrites?: BaseRewrites | null;
   /** 集めた証拠。E2E が落ちたときも、作業役が原因を読めるよう集める */
   readonly evidence: readonly EvidenceFile[];
+  /** 証拠の置き場所の中の、証拠に数えなかったリンクと読めないもの（evidence-files.ts。#469）。なければ省略 */
+  readonly evidenceSkipped?: readonly SkippedEvidence[];
+  /** 設定の証拠の置き場所（e2e.evidence）。設定を読む前に終わったなら空 */
+  readonly evidencePlaces: readonly string[];
   /**
    * 差分テストで記録と違った入力（baselineChanges が allow のときだけ入る）。空でなければ、合格しても
    * 評価役が意図したものかを判定し、ランナーが記録し直すまで PR にしない
@@ -836,19 +855,6 @@ function evidenceKind(
   return { kind: "other" };
 }
 
-/** 証拠の置き場所の下のファイルを集める（シンボリックリンクはたどらない）。プロジェクトからの相対パス */
-function listFiles(projectAbs: string, path: string): string[] {
-  // 末尾の / を外し、リンクの先ではなくリンクそのものを見る
-  const abs = resolve(projectAbs, path);
-  const stat = lstatSync(abs, { throwIfNoEntry: false });
-  if (stat === undefined || isLink(abs) || !staysInside(projectAbs, abs)) return [];
-  if (stat.isFile()) return [toSlash(path)];
-  if (!stat.isDirectory()) return [];
-  return readdirSync(abs, { withFileTypes: true })
-    .sort((a, b) => (a.name < b.name ? -1 : 1))
-    .flatMap((entry) => listFiles(projectAbs, join(path, entry.name)));
-}
-
 /** 出力先を用意する。worktree の中や空でないディレクトリなら例外を投げる。評価役（evaluator.ts）も使う */
 export function prepareOutDir(outDir: string, worktreeDir: string): void {
   if (isInside(outDir, worktreeDir)) {
@@ -919,6 +925,8 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
   const observed: GateObservation[] = [];
   const commands: CommandRun[] = [];
   let evidence: EvidenceFile[] = [];
+  let evidenceSkipped: SkippedEvidence[] = [];
+  let evidencePlaces: readonly string[] = [];
   const baselineChanges: BaselineChange[] = [];
   const e2eTestChanges: E2eTestChange[] = [];
   let modes: GateModes = { check: "enforce", e2e: "enforce" };
@@ -947,6 +955,8 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
       rewrites,
       ...(options.baseRewrites === undefined ? {} : { baseRewrites }),
       evidence,
+      ...(evidenceSkipped.length === 0 ? {} : { evidenceSkipped }),
+      evidencePlaces,
       baselineChanges,
       e2eTestChanges,
       e2eRetry,
@@ -991,6 +1001,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     return fail("config", "config_invalid", error instanceof Error ? error.message : String(error));
   }
   modes = { check: config.modes.check, e2e: config.modes.e2e };
+  evidencePlaces = config.e2e.evidence;
   const tracked = git(["ls-files", "-z", "--", ...config.e2e.evidence.map(literal)], projectAbs);
   if (!tracked.ok) return fail("config", "git_error", tracked.error);
   const trackedEvidence = nulList(tracked.stdout);
@@ -1557,7 +1568,11 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
         e2eRetry = { firstFailure: failure, firstCommands, passed: retried === null };
         failure = retried;
       }
-      if (stage === "e2e") evidence = collectEvidence(projectAbs, outDir, config.e2e.evidence);
+      if (stage === "e2e") {
+        const collected = collectEvidence(projectAbs, outDir, config.e2e.evidence);
+        evidence = collected.evidence;
+        evidenceSkipped = collected.skipped;
+      }
     } finally {
       release?.();
     }
@@ -1588,7 +1603,7 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     const missing: GateFailure = {
       stage: "evidence",
       kind: "evidence_missing",
-      reason: `E2E は通りましたが、証拠が 1 つもありません（置き場所: ${config.e2e.evidence.join(", ")}）。E2E が証拠を書き出すようにしてください`,
+      reason: `E2E は通りましたが、証拠が 1 つもありません（置き場所: ${config.e2e.evidence.join(", ")}）。E2E が証拠を書き出すようにしてください${evidenceSkipped.length === 0 ? "" : `。次のものは、リンクか読めないものなので数えていません: ${listSkipped(evidenceSkipped, 5)}`}`,
       command: null,
       paths: [],
       outputTail: null,
@@ -1769,9 +1784,28 @@ async function gateIn(options: GateOptions, outer: SandboxSession | null): Promi
     confirmed: failedRun !== null,
   };
   if (baseFailure === null) {
+    const { unverified } = platforms;
+    // 単体テストの置き場所にも入るものは、check で動くとみなす
+    const unitOnly = { ...config, e2e: { ...config.e2e, tests: [] } };
+    const e2eTests = testPaths
+      .map((path) => path.slice(projectPrefix.length))
+      .filter((path) => isE2eTestPath(config, path) && !isTestPath(unitOnly, path));
+    const notRun =
+      modes.e2e === "off" ? [] : testsOnlyOnUnverified(config, unverified, e2eCommands, e2eTests);
+    if (notRun.length > 0) {
+      return reproduceFail(
+        "reproduction_unverified",
+        `再現テストが、この機械で動かせない OS の E2E にあるので、障害を再現するかを確かめられませんでした（${unverified.map((u) => `${PLATFORM_LABELS[u.platform]}：${u.reason}`).join("、")}）。その OS を動かせる機械で確かめてください`,
+        { paths: notRun.map((path) => `${projectPrefix}${path}`) },
+      );
+    }
+    const missed =
+      modes.e2e === "off" || unverified.length === 0
+        ? ""
+        : `。この機械で動かせない ${unverified.map((u) => PLATFORM_LABELS[u.platform]).join("・")} の E2E は動かしていません`;
     return reproduceFail(
       "reproduction_passed_at_base",
-      "再現テストを載せたベースのコミット（修正の前のコード）でも、check と e2e がすべて通りました。再現テストが報告の障害を再現していません。修正の前のコードで、報告の現象のために落ちるテストにしてください",
+      `再現テストを載せたベースのコミット（修正の前のコード）でも、check と e2e がすべて通りました。再現テストが報告の障害を再現していません。修正の前のコードで、報告の現象のために落ちるテストにしてください${missed}`,
       { paths: testPaths },
     );
   }
@@ -1813,21 +1847,42 @@ function removeTempWorktree(repoDir: string, dir: string, scratch: string): void
 function collectEvidence(
   projectAbs: string,
   outDir: string,
-  paths: readonly string[],
-): EvidenceFile[] {
-  const files = [...new Set(paths.flatMap((path) => listFiles(projectAbs, path)))];
-  return files.map((path) => {
+  places: readonly string[],
+): { readonly evidence: EvidenceFile[]; readonly skipped: SkippedEvidence[] } {
+  const { files, skipped } = listEvidenceFiles(projectAbs, places);
+  const unreadable: SkippedEvidence[] = [];
+  const evidence = files.flatMap((path): EvidenceFile[] => {
+    const source = join(projectAbs, path);
+    try {
+      accessSync(source, constants.R_OK);
+    } catch {
+      unreadable.push({ path, reason: "unreadable" });
+      return [];
+    }
     const stored = `evidence/${path}`;
-    const target = copyInside(outDir, stored, join(projectAbs, path));
+    const target = copyInside(outDir, stored, source);
     const content = readFileSync(target);
-    return {
-      path,
-      stored,
-      bytes: content.length,
-      sha256: createHash("sha256").update(content).digest("hex"),
-      ...evidenceKind(path, content),
-    };
+    return [
+      {
+        path,
+        stored,
+        bytes: content.length,
+        sha256: createHash("sha256").update(content).digest("hex"),
+        ...evidenceKind(path, content),
+      },
+    ];
   });
+  return { evidence, skipped: [...skipped, ...unreadable] };
+}
+
+/** 証拠に数えなかったものの一覧。limit 件まで */
+function listSkipped(skipped: readonly SkippedEvidence[], limit: number): string {
+  const shown = skipped
+    .slice(0, limit)
+    .map(
+      ({ path, reason }) => `${visiblePath(path)}（${reason === "link" ? "リンク" : "読めない"}）`,
+    );
+  return `${shown.join("、")}${skipped.length > limit ? ` ほか ${skipped.length - limit} 件` : ""}`;
 }
 
 /** 作業役への返事に書く、段が書き換えて元に戻したファイル */
@@ -2053,6 +2108,10 @@ export function formatGateReport(result: GateResult, maxChars = DEFAULT_REPORT_M
   }
   const total = result.evidence.reduce((sum, file) => sum + file.bytes, 0);
   lines.push(`**証拠**：${result.evidence.length} 件、計 ${formatBytes(total)}`, "");
+  const skipped = result.evidenceSkipped ?? [];
+  if (skipped.length > 0) {
+    lines.push(`証拠に数えなかったもの: ${cell(listSkipped(skipped, REWRITES_SHOWN))}`, "");
+  }
   const evidenceRows = result.evidence.map(
     (file) =>
       `| \`${cell(file.path)}\` | ${file.http === undefined ? file.kind : `${file.kind}：${formatHttpSummary(file.http)}`} | ${formatBytes(file.bytes)} | \`${file.sha256.slice(0, 12)}\` |`,

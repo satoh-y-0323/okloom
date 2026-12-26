@@ -10,7 +10,7 @@
  * 当てはまるものがなく、確かめようがない）。
  */
 
-import { readdirSync, statSync } from "node:fs";
+import { lstatSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   ANY_NAMES,
@@ -24,6 +24,7 @@ import {
   type OkloomConfig,
   secretPathCandidates,
 } from "./config.ts";
+import { listEvidenceFiles } from "./evidence-files.ts";
 import { allPlatformCommands } from "./mobile-platforms.ts";
 import type { ReportRole } from "./problem-report.ts";
 import { withRealPath } from "./real-path.ts";
@@ -665,23 +666,17 @@ export function inspectTrace(
  */
 export type EvidenceSnapshot = ReadonlyMap<string, string>;
 
-/** E2E の証拠の置き場所の中のファイルの状態を控える */
+/** E2E の証拠の置き場所の中のファイルの状態を控える。リンクと読めないものは数えない（evidence-files.ts） */
 export function snapshotEvidence(workDir: string, evidence: readonly string[]): EvidenceSnapshot {
   const found = new Map<string, string>();
-  const visit = (rel: string): void => {
-    let stat: ReturnType<typeof statSync>;
+  for (const path of listEvidenceFiles(workDir, evidence).files) {
     try {
-      stat = statSync(join(workDir, rel));
+      const stat = lstatSync(join(workDir, path));
+      found.set(path, `${stat.size}:${stat.mtimeMs}`);
     } catch {
-      return;
+      // 一覧の後に消えたか読めなくなったものは、証拠に数えない
     }
-    if (stat.isDirectory()) {
-      for (const name of readdirSync(join(workDir, rel))) visit(join(rel, name));
-    } else {
-      found.set(rel.replaceAll("\\", "/"), `${stat.size}:${stat.mtimeMs}`);
-    }
-  };
-  for (const place of evidence) visit(place.replace(/\/+$/, ""));
+  }
   return found;
 }
 

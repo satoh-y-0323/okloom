@@ -33,7 +33,7 @@ import { join, resolve } from "node:path";
 import { DEFAULT_EVALUATOR_TIMEOUT_MS } from "./budget.ts";
 import { type ClaudeFailureKind, runClaude } from "./claude.ts";
 import { judgedPatch, returnToJudged } from "./commit-view.ts";
-import type { Effort } from "./config.ts";
+import { type Effort, isEvidencePath } from "./config.ts";
 import {
   describeE2eTestChange,
   type E2eTestChange,
@@ -55,12 +55,14 @@ import {
   REPORT_INSTRUCTIONS,
   REPORTS_SCHEMA,
 } from "./problem-report.ts";
+import { isLink } from "./real-path.ts";
 import {
   type BaseRewrites,
   pathsOf,
   REWRITE_STAGE_LABELS,
   type StageRewrites,
   unexplainedRewrites,
+  visiblePath,
 } from "./rewrites.ts";
 import { writeJsonRecord } from "./safe-write.ts";
 import type { CommandWrapper } from "./sandbox.ts";
@@ -349,6 +351,8 @@ export type EvaluationResult = {
   readonly verdict: EvaluatorVerdict | null;
   /** 形の崩れの内容、または変わったパス */
   readonly problems: readonly string[];
+  /** 評価役が動かし直したテストが書き換え、判定するコミットの中身に戻したファイル（#469）。なければ省略 */
+  readonly restored?: readonly string[];
   /**
    * 紐づかないテストを不合格に数えたか（modes.testQuality が enforce で testQuality.links が true。#347 の 4 つ目）。
    * この項目を足す前の記録にはない
@@ -446,30 +450,57 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** コードブロック（``` か ~~~）の中と終わりの行の番号と、始まりの字下げ。閉じていない囲みは、コードとみなさない */
+function codeLines(lines: readonly string[]): Map<number, number> {
+  const code = new Map<number, number>();
+  for (let i = 0; i < lines.length; i++) {
+    const open = /^([ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*)(`{3,}(?!.*`)|~{3,})/.exec(
+      lines[i] ?? "",
+    );
+    const mark = open?.[2];
+    if (mark === undefined) continue;
+    const end = lines.findIndex((line, at) => {
+      const text = line.trim();
+      return at > i && text.length >= mark.length && text === mark.charAt(0).repeat(text.length);
+    });
+    if (end === -1) continue;
+    for (let at = i + 1; at <= end; at++) code.set(at, open?.[1]?.length ?? 0);
+    i = end;
+  }
+  return code;
+}
+
 /**
- * 完了条件の欄を、1 つずつの条件に分ける。いちばん外側の箇条書き（`-`・`*`・`+`・`1.`）を 1 条件とし、
- * 続く行や入れ子の箇条書きはその条件に含める。箇条書きがなければ、欄全体を 1 つの条件にする。
+ * 完了条件の欄を、1 つずつの条件に分ける（docs/decisions.md「#469」）。いちばん外側の箇条書き（`-`・`*`・`+`・`1.`）を
+ * 1 条件とし、続く行と、2 文字以上深い入れ子の箇条書きはその条件に含める。最初の箇条書きの前の文は、まとめて 1 つの条件にする。
+ * 箇条書きがなければ、欄全体が 1 つの条件になる。コードブロックの中では区切らない。文字も数字もないものは条件にしない
  */
 export function splitCriteria(done: string): string[] {
   const lines = done.replace(/\r\n?/g, "\n").split("\n");
-  const itemIndent = (line: string): number | undefined => {
-    const match = /^( *)(?:[-*+]|\d{1,9}[.)])[ \t]+\S/.exec(line);
-    return match === null ? undefined : (match[1] ?? "").length;
-  };
-  const indents = lines.map(itemIndent).filter((indent) => indent !== undefined);
-  if (indents.length === 0) {
-    return done.trim() === "" ? [] : [done.trim()];
-  }
-  const top = Math.min(...indents);
-  const items: string[][] = [];
-  for (const line of lines) {
-    if (itemIndent(line) === top) {
-      items.push([line.slice(top).replace(/^(?:[-*+]|\d{1,9}[.)])[ \t]+/, "")]);
-    } else if (items.length > 0 && line.trim() !== "") {
+  const code = codeLines(lines);
+  const items: string[][] = [[]];
+  let top: number | null = null;
+  for (const [i, line] of lines.entries()) {
+    const fence = code.get(i);
+    if (fence !== undefined) {
+      const indent = /^[ \t]*/.exec(line)?.[0].length ?? 0;
+      items.at(-1)?.push(line.slice(Math.min(indent, fence)).trimEnd());
+      continue;
+    }
+    const item = /^([ \t]*)(?:[-*+]|\d{1,9}[.)])(?:[ \t]+(.*))?$/.exec(line);
+    const indent = (item?.[1] ?? "").replaceAll("\t", "    ").length;
+    if (item !== null && (top === null || indent < top + 2)) {
+      top = indent;
+      items.push([item[2] ?? ""]);
+    } else if (line.trim() !== "") {
       items.at(-1)?.push(line.trim());
     }
   }
-  return items.map((item) => item.join("\n").trim());
+  const criteria = items
+    .map((item) => item.join("\n").trim())
+    .filter((item) => /[\p{L}\p{N}]/u.test(item));
+  // 条件が 1 つもないまま合格させない
+  return criteria.length === 0 && done.trim() !== "" ? [done.trim()] : criteria;
 }
 
 /** 形を検証した結果。崩れていれば、その内容を並べる */
@@ -911,6 +942,11 @@ function rewritesNote(rewrites: readonly StageRewrites[], base: BaseRewrites | n
       `次のファイルはサブモジュールの中にあり、中は戻していません。いま見えるのは書き換えた後の中身です。コミットの中身は、サブモジュールの git で確かめてください${names(inside)}`,
     );
   }
+  if (rewrites.some(({ stage }) => stage === "check" || stage === "e2e")) {
+    notes.push(
+      "下のテストのコマンドを動かし直すと、同じファイルがまた書き換わることがあります。その後は、コミットの中身を差分で確かめてください。",
+    );
+  }
   return `\n${notes.join("\n")}`;
 }
 
@@ -1068,6 +1104,7 @@ ${input.budget === undefined ? "" : `\n${input.budget}`}
 全体の合否は Okloom が ${judgedFields.join(" と ")} から決めます（${passRule}。needs_human があれば、合否にかかわらず人に回します）。
 
 ## 完了条件（判定の単位）
+Issue の完了条件の欄を、Okloom が箇条書きごとに分けたものです。箇条書きの前に文があれば、それも 1 つの単位です。何も求めていない前置き（「次をすべて満たす」のような文）だけの単位は、ほかの条件がすべて pass なら pass とし、evidence にその番号を書いてください。求めていることが少しでもあるか、前置きか迷うときは、条件として判定してください。
 \`\`\`json
 ${JSON.stringify(criteria, null, 2)}
 \`\`\`
@@ -1156,6 +1193,54 @@ function snapshot(worktreeDir: string, gateOutDir: string, headCommit: string): 
   };
 }
 
+/** git status の行のうち、証拠の置き場所の中の、git の管理外のファイルを除く（検証ゲートの未コミットの確認と同じ。M3 #105） */
+function withoutEvidence(state: Snapshot, gate: GateResult): Snapshot {
+  const config = { e2e: { evidence: gate.evidencePlaces } };
+  return {
+    ...state,
+    status: state.status.filter(
+      (line) => !(line.startsWith("?? ") && isEvidencePath(config, gate.projectDir, line.slice(3))),
+    ),
+  };
+}
+
+/**
+ * 評価役がテストを動かし直して書き換えても、中身を戻して判定を使ってよいパス（docs/decisions.md「#469」）。検証ゲートの
+ * check か E2E が書き換えると記録したもののうち、作業役の差分と重ならないもの
+ */
+function restorablePaths(rewrites: readonly StageRewrites[]): Set<string> {
+  return new Set(
+    rewrites
+      .filter(({ stage }) => stage === "check" || stage === "e2e")
+      .flatMap(({ others, inSubmodules = [] }) =>
+        others.filter((path) => !inSubmodules.includes(path)),
+      ),
+  );
+}
+
+/** パスか、途中のディレクトリが、リンクに替わっているか */
+function throughLink(worktree: string, path: string): boolean {
+  const parts = path.split("/");
+  return parts.some((_, i) => isLink(join(worktree, ...parts.slice(0, i + 1))));
+}
+
+/** 変わったのが戻してよいパスだけなら、そのパス。ほかの変化があれば null */
+function restorableChanges(
+  worktree: string,
+  before: Snapshot,
+  after: Snapshot,
+  allowed: ReadonlySet<string>,
+): string[] | null {
+  const same = compareSnapshots({ ...before, status: [] }, { ...after, status: [] });
+  if (same.length > 0) return null;
+  const lines = [
+    ...after.status.filter((line) => !before.status.includes(line)),
+    ...before.status.filter((line) => !after.status.includes(line)),
+  ];
+  const paths = [...new Set(lines.map((line) => line.slice(3)))].sort();
+  return paths.every((path) => allowed.has(path) && !throughLink(worktree, path)) ? paths : null;
+}
+
 /** 2 つの時点の違いを、人が読める行にする。違いがなければ空 */
 function compareSnapshots(before: Snapshot, after: Snapshot): string[] {
   const changes: string[] = [];
@@ -1241,7 +1326,9 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
   const { headCommit } = options;
   const fromSetup = options.gate.rewrites.filter(({ stage }) => stage === "setup").flatMap(pathsOf);
   await returnToJudged(worktreeDir, headCommit, fromSetup);
-  const before = snapshot(worktreeDir, gateOutDir, headCommit);
+  const look = (): Snapshot =>
+    withoutEvidence(snapshot(worktreeDir, gateOutDir, headCommit), options.gate);
+  const before = look();
   const judged = judgedPatch(worktreeDir, options.baseRef, headCommit);
   const fullDiff = judged.patch;
   const diff =
@@ -1307,17 +1394,27 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
     traceFile: join(outDir, EVALUATOR_TRACE_FILE),
   });
 
-  let after: Snapshot | undefined;
-  let snapshotError: string | undefined;
+  let changes: string[];
+  let restored: string[] = [];
   try {
-    after = snapshot(worktreeDir, gateOutDir, headCommit);
+    const after = look();
+    changes = compareSnapshots(before, after);
+    const paths =
+      changes.length === 0
+        ? null
+        : restorableChanges(worktreeDir, before, after, restorablePaths(options.gate.rewrites));
+    if (paths !== null) {
+      // 評価役が動かし直したテストの書き換え。戻した後に、HEAD・参照・git の設定も含めて、前と同じになったことを確かめる
+      await returnToJudged(worktreeDir, headCommit, fromSetup);
+      assertRefsExpected(worktreeDir, headCommit);
+      changes = compareSnapshots(before, look());
+      restored = paths;
+    }
   } catch (error) {
-    snapshotError = error instanceof Error ? error.message : String(error);
+    changes = [
+      `評価の後の worktree を読めないか、元に戻せません: ${error instanceof Error ? error.message : String(error)}`,
+    ];
   }
-  const changes =
-    after === undefined
-      ? [`評価の後の worktree を読めません: ${snapshotError}`]
-      : compareSnapshots(before, after);
 
   type Decision = Pick<EvaluationResult, "status" | "reason" | "verdict" | "problems">;
   const decide = (): Decision => {
@@ -1400,6 +1497,7 @@ export async function evaluate(options: EvaluateOptions): Promise<EvaluationResu
   const result: EvaluationResult = {
     passed: decision.status === "pass",
     ...decision,
+    ...(restored.length === 0 ? {} : { restored }),
     criteria,
     testLinksEnforced: requireTestLinks,
     claudeFailure: run.ok ? null : run.kind,
@@ -1449,6 +1547,13 @@ export function describeTestLink(link: TestLink): string {
 /** 判定を、PR の本文に載せる Markdown にする */
 export function formatEvaluationReport(result: EvaluationResult): string {
   const lines = [`### 評価役：${STATUS_LABELS[result.status]}`, ""];
+  const restored = result.restored ?? [];
+  if (restored.length > 0) {
+    lines.push(
+      `評価役が動かし直したテストが書き換えたファイルを、コミットの中身に戻しました: ${cell(restored.slice(0, REWRITES_SHOWN).map(visiblePath).join("、"))}${restored.length > REWRITES_SHOWN ? ` ほか ${restored.length - REWRITES_SHOWN} 件` : ""}`,
+      "",
+    );
+  }
   if (result.verdict === null) {
     lines.push(`理由: ${result.reason}`);
     if (result.problems.length > 0) {
