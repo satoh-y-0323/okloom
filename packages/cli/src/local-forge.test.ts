@@ -217,3 +217,25 @@ test("手元の PR は、ブランチが残れば開いている・ベースに�
   assert.equal(forge.pullRequestTimeline(closed).mergeCommit, null);
   assert.notEqual(forge.pullRequestTimeline(closed).closedAt, null);
 });
+
+test("ラベルの直し方：示したファイルの示した所を直すと、ラベルが変わる（#468）", () => {
+  const repo = repoWithCommit("label-fix");
+  const forge = new LocalForge({ repoRoot: repo, projectDir: ".", issueLabels: [] });
+  mkdirSync(forge.inboxDir, { recursive: true });
+  writeFileSync(join(forge.inboxDir, "1-a.md"), "# A\n");
+  forge.editLabels(1, { add: [LABEL_IN_PROGRESS] });
+  const fix = forge.labelFix(
+    { issue: 1 },
+    { add: [LABEL_NEEDS_HUMAN], remove: [LABEL_IN_PROGRESS] },
+  );
+  const shown = /^(.+) の issues の "(\d+)" の labels を直す（"(.+)" を足す、"(.+)" を消す）$/.exec(
+    fix,
+  );
+  assert.ok(shown !== null, fix);
+  const [, file = "", number = "", add, remove] = shown;
+  assert.deepEqual([add, remove], [LABEL_NEEDS_HUMAN, LABEL_IN_PROGRESS]);
+  const state = JSON.parse(readFileSync(file, "utf8"));
+  state.issues[number].labels = [add];
+  writeFileSync(file, JSON.stringify(state));
+  assert.deepEqual(forge.issueLabels(1), [LABEL_NEEDS_HUMAN]);
+});

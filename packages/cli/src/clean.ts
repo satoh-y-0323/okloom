@@ -23,7 +23,7 @@
  * `--worktree <パス>` は、上の対象にならないものも含めて、Okloom が作った worktree を 1 つだけ片付ける（骨組み・
  * セキュリティ事案・動いているか分からない採点。docs/decisions.md「#435」）。
  *
- * ステージングの段で片付けが落ちた実行は、`--staging` を付けたときだけ片付けをやり直す（staging-cleanup.ts。
+ * ステージングの段で片付けが落ちたか、片付けの前に止まった実行は、`--staging` を付けたときだけ片付けをやり直す（staging-cleanup.ts。
  * docs/decisions.md「#311」）。付けなければ、片付けが残っている実行と、やり直し方を示すだけにする。
  */
 import { existsSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -53,7 +53,7 @@ import {
 } from "./remote-lock.ts";
 import { leftCacheOf, removeTree } from "./sandbox-cache.ts";
 import { scratchRoot } from "./scratch-dir.ts";
-import { hasPendingStagingCleanup, retryRunStagingCleanup } from "./staging-cleanup.ts";
+import { leftStagingOf, retryRunStagingCleanup } from "./staging-cleanup.ts";
 import { checkedCwd, guardLeftWorktree, runGit } from "./worktree-guard.ts";
 import {
   assertRemovable,
@@ -83,16 +83,18 @@ okloom eval・okloom compare の採点（okloom/evals/）が残した worktree �
 採点（PC の再起動より前に始めたか、採点のプロセスがもうない）。動いている採点と、動いているか
 分からない採点（別の機械で動かした・この版より前の okloom で動かした）のものは消さない。
 
-ステージングの段（設定の staging）で一時環境の片付けが落ちた実行は、--staging を付けたときだけ
-片付けをやり直す。段を動かしたコミットの一時的な worktree を作り、ベースのコミットの設定の setup を
+ステージングの段（設定の staging）で一時環境の片付けが落ちたか、片付ける前に途中で止まった実行は、
+--staging を付けたときだけ片付けをやり直す。段を動かしたコミットの一時的な worktree を作り、ベースのコミットの設定の setup を
 動かしてから、段と同じく production.deny・認証情報の別名（OKLOOM_STAGING_）・身元を確かめて、
 片付けのコマンドを動かす。結果は run.json の staging.cleanup.retries に残す。付けなければ、
-片付けが残っている実行を示すだけにする。
+片付けが残っている実行を示すだけにする。途中で止まった実行は、始めたプロセスが止まり、その worktree で
+起動されたプロセスも残っていないと確かめられたときだけ片付ける。確かめられなければ、名前と理由を示すだけにする
+（別の機械で動かした実行など。--force でも片付けない）。
 
 チームで使う印（origin の参照 refs/okloom/。docs/decisions.md「#334」）は、止まった実行が残したときだけ人が
 消す。--merge-lock は自動マージの順番の印を、--claim <番号> はその Issue の取り込みの印を、持ち主を表示して
-から消す（origin がなければ、お試しモードの git の共通ディレクトリの下の印）。どちらかを付けたときは、印だけを
-消して worktree は片付けない。まだ動いている実行の印を消すと、マージが重なったり Issue を二重に取り込んだり
+から消す。お試しモードの Issue は origin の Issue と番号が重なるので、その印は --claim <番号> --local で消す。
+どちらかを付けたときは、印だけを消して worktree は片付けない。まだ動いている実行の印を消すと、マージが重なったり Issue を二重に取り込んだり
 するので、持ち主の実行が止まっていることを確かめてから使う。
 
 --worktree で消すのは、このリポジトリに登録された worktree のうち、Okloom が作ったもの（Okloom のホームの
@@ -106,13 +108,14 @@ worktree も消さない。実行記録が実行中（running）か読めない�
   --branches   worktree に加えて、手元のブランチ（okloom/issue-<番号>-<実行 ID>）も消す。
                push していないコミットは消える（採点のブランチは、これがなくても消す）
   --force      コミットされていない変更があっても worktree を消す
-  --staging    ステージングの一時環境の片付けが落ちた実行の、片付けをやり直す
+  --staging    ステージングの一時環境の片付けが落ちたか途中で止まった実行の、片付けをやり直す
   --worktree <パス>
                指定した worktree を 1 つだけ片付ける。調べられるよう残した骨組み・セキュリティ事案の worktree や、
                動いているか分からない採点のものに使う。--force・--branches・--dry-run と組み合わせられる
   --merge-lock 止まった実行が残した、自動マージの順番の印（origin の refs/okloom/merge-lock）を消す
   --claim <番号>
                止まった実行が残した、Issue の取り込みの印（origin の refs/okloom/claims/issue-<番号>）を消す
+  --local      --claim と一緒に使い、origin ではなくお試しモードの Issue の印を消す
   --dry-run    消さずに、消すものを表示する
   -h, --help   この説明を表示する
 `;
@@ -329,6 +332,7 @@ export function cleanCommand(
     staging?: boolean;
     "merge-lock"?: boolean;
     claim?: string[];
+    local?: boolean;
     worktree?: string;
     help?: boolean;
   };
@@ -342,6 +346,7 @@ export function cleanCommand(
         staging: { type: "boolean" },
         "merge-lock": { type: "boolean" },
         claim: { type: "string", multiple: true },
+        local: { type: "boolean" },
         worktree: { type: "string" },
         help: { type: "boolean", short: "h" },
       },
@@ -367,9 +372,17 @@ export function cleanCommand(
     );
     return 1;
   }
+  if (values.local === true && values.claim === undefined) {
+    output.stderr("okloom clean: --local は --claim と一緒に使ってください\n");
+    return 1;
+  }
   if (values["merge-lock"] === true || values.claim !== undefined) {
     return cleanLocks(
-      { mergeLock: values["merge-lock"] === true, claims: values.claim ?? [] },
+      {
+        mergeLock: values["merge-lock"] === true,
+        claims: values.claim ?? [],
+        local: values.local === true,
+      },
       values["dry-run"] === true,
       output,
       cwd,
@@ -398,7 +411,12 @@ export function cleanCommand(
 
 /** チームで使う印を消す（decisions.md「#334」）。持ち主を表示してから消す */
 function cleanLocks(
-  target: { readonly mergeLock: boolean; readonly claims: readonly string[] },
+  target: {
+    readonly mergeLock: boolean;
+    readonly claims: readonly string[];
+    /** 取り込みの印を、お試しモードの手元のものにする */
+    readonly local: boolean;
+  },
   dryRun: boolean,
   output: Output,
   cwd: string,
@@ -418,26 +436,46 @@ function cleanLocks(
   try {
     const top = git(["rev-parse", "--show-toplevel"], cwd);
     if (!top.ok) throw new LockError(top.out);
-    const locks = git(["remote", "get-url", "origin"], top.out).ok
-      ? originLocks(top.out)
-      : localLocks(top.out);
-    for (const name of names) {
-      const owner = locks.holder(name);
-      const where = locks.where(name);
-      if (owner === undefined) {
-        output.stdout(`印はありません: ${where}\n`);
-        continue;
-      }
-      if (dryRun) {
-        output.stdout(`消す印: ${where}（${formatOwner(owner)}）\n`);
-        continue;
-      }
-      output.stdout(
-        locks.remove(name)
-          ? `印を消しました: ${where}（${formatOwner(owner)}）\n`
-          : `印はもうありませんでした: ${where}\n`,
+    const hasOrigin = git(["remote", "get-url", "origin"], top.out).ok;
+    if (numbers.length > 0 && !target.local && !hasOrigin) {
+      throw new LockError(
+        "origin がないので、取り込みの印を消せません。お試しモードの印なら、--claim に --local を付けてください",
       );
     }
+    const origin = hasOrigin ? [originLocks(top.out)] : [];
+    const local = [localLocks(top.out)];
+    let failed = false;
+    for (const name of names) {
+      // 順番の印は 1 つのものなので、手元に残ったものも見る。取り込みの印は、お試しモードと origin で同じ番号が別の Issue を指す
+      const stores =
+        name === MERGE_LOCK_NAME ? [...origin, ...local] : target.local ? local : origin;
+      for (const locks of stores) {
+        const where = locks.where(name);
+        try {
+          const owner = locks.holder(name);
+          if (owner === undefined) {
+            if (locks === stores[0]) output.stdout(`印はありません: ${where}\n`);
+            continue;
+          }
+          if (dryRun) {
+            output.stdout(`消す印: ${where}（${formatOwner(owner)}）\n`);
+            continue;
+          }
+          output.stdout(
+            locks.remove(name, owner)
+              ? `印を消しました: ${where}（${formatOwner(owner)}）\n`
+              : locks.holder(name) === undefined
+                ? `印はもうありませんでした: ${where}\n`
+                : `印は別の実行のものに変わっていたので、消していません: ${where}\n`,
+          );
+        } catch (error) {
+          if (!(error instanceof LockError)) throw error;
+          output.stderr(`okloom clean: ${error.message}\n`);
+          failed = true;
+        }
+      }
+    }
+    if (failed) return 1;
   } catch (error) {
     if (!(error instanceof LockError)) throw error;
     output.stderr(`okloom clean: ${error.message}\n`);
@@ -457,8 +495,19 @@ async function cleanAll(
   let failedCount = 0;
   // 片付けのやり直しは、実行の worktree を消す前に済ませる（どちらも互いに使わないが、出力の順をそろえる）
   for (const { run, dir } of runs) {
-    if (!hasPendingStagingCleanup(run)) continue;
+    const left = leftStagingOf(run, dir);
+    if (left.kind === "none") continue;
     const label = `${run.runId}（Issue #${run.issue.number}）のステージングの一時環境 ${run.staging?.name ?? "?"}`;
+    if (left.kind === "unsure") {
+      const text = `実行が止まったと確かめられないので、片付けません: ${label}（${left.reason}）\n`;
+      if (options.staging !== true) {
+        output.stdout(text);
+      } else {
+        output.stderr(text);
+        failedCount += 1;
+      }
+      continue;
+    }
     if (options.staging !== true) {
       output.stdout(
         `片付けが残っています: ${label}。okloom clean --staging で片付けをやり直せます\n`,

@@ -344,3 +344,18 @@ test("開いている MR のブランチ名は、このプロジェクトから�
   const { state: shown, mergeStateStatus } = gitlab.viewPullRequest(mr(3).web_url);
   assert.deepEqual([shown, mergeStateStatus], ["OPEN", MERGE_IN_PROGRESS]);
 });
+
+test("ラベルの直し方：対象のプロジェクトを付けたコマンドにする（#468）", () => {
+  const change = { add: ["okloom:needs-human"], remove: ["okloom:in-progress"] };
+  const gitlab = new GitLab({ cwd: work, host: "gitlab.example.test", project: "group/sub/app" });
+  assert.equal(
+    gitlab.labelFix({ issue: 7 }, change),
+    "glab issue update 7 -R https://gitlab.example.test/group/sub/app --label okloom:needs-human --unlabel okloom:in-progress",
+  );
+  const pullRequest = "https://gitlab.example.test/group/sub/app/-/merge_requests/9";
+  assert.equal(
+    gitlab.labelFix({ pullRequest }, { add: ["okloom:needs-review"] }),
+    "glab mr update 9 -R https://gitlab.example.test/group/sub/app --label okloom:needs-review",
+  );
+  assert.equal(gitlab.labelFix({ pullRequest: "https://example.invalid/x" }, change), null);
+});

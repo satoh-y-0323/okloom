@@ -29,7 +29,9 @@ import {
   LABEL_NEEDS_HUMAN,
   LABEL_QUARANTINED,
   LABEL_WAITING_INFO,
+  type LabelChange,
   type LabelEvent,
+  type LabelTarget,
   type MergeRequest,
   type NewIssue,
   type NewPullRequest,
@@ -618,6 +620,19 @@ export class LocalForge implements RawForge {
   ): Map<string, PullRequestActivity[] | ForgeError> {
     // 手元の PR には、人の操作の記録がない（取り込みもブランチの操作で、記録は残らない）
     return new Map(prUrls.map((url) => [url, []]));
+  }
+
+  labelFix(target: LabelTarget, { add = [], remove = [] }: LabelChange): string {
+    if (!("issue" in target)) {
+      return "手元の PR は自動マージしないので、このままで構いません";
+    }
+    const quote = (labels: readonly string[]): string =>
+      labels.map((label) => `"${label}"`).join("・");
+    const steps = [
+      ...(add.length > 0 ? [`${quote(add)} を足す`] : []),
+      ...(remove.length > 0 ? [`${quote(remove)} を消す`] : []),
+    ].join("、");
+    return `${this.#stateFile} の issues の "${target.issue}" の labels を直す（${steps}）`;
   }
 
   addPullRequestLabels(url: string, labels: readonly string[]): void {

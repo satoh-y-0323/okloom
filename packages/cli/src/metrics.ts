@@ -26,6 +26,7 @@
  * 2. 本文の行頭に `Reverts <owner>/<repo>#<番号>` か `Reverts #<番号>`（GitHub の Revert ボタンの PR の本文）
  * 3. 件名が `Revert "<PR のマージのコミットの件名>"` で始まる（本文を消したリバート）
  */
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
 import { MERGE_UNKNOWN_CAUSE } from "./failure-causes.ts";
@@ -41,7 +42,12 @@ import {
   runsDirOf,
   totalCostUsd,
 } from "./records.ts";
-import type { StagingCleanupStatus, StagingIdentityStatus, StagingOutcome } from "./staging.ts";
+import type {
+  StagingCleanupStatus,
+  StagingIdentityStatus,
+  StagingRecordOutcome,
+} from "./staging.ts";
+import { leftStagingOf } from "./staging-cleanup.ts";
 import { type InspectionTally, tallyInspections } from "./trace-inspection.ts";
 import { runGit } from "./worktree-guard.ts";
 
@@ -112,6 +118,8 @@ export type MetricsInput = {
   readonly commits: readonly BaseCommit[];
   readonly period: Period;
   readonly now: Date;
+  /** 段の途中で止まり、片付けの残っている実行の ID（#468） */
+  readonly stoppedStaging?: ReadonlySet<string>;
 };
 
 /** 数の要約。件数が 0 なら null */
@@ -160,8 +168,8 @@ export type IssueMetrics = {
 
 /** ステージングへのデプロイの段の、Issue ごとの結果（run.json の staging と試行の結末） */
 export type StagingMetrics = {
-  /** 最後の段の結末（staging.ts の STAGING_OUTCOMES） */
-  readonly outcome: StagingOutcome;
+  /** 最後の段の結末（staging.ts の STAGING_RECORD_OUTCOMES） */
+  readonly outcome: StagingRecordOutcome;
   readonly identity: StagingIdentityStatus;
   /** 最後の段の片付け。やり直して片付けたら done */
   readonly cleanup: StagingCleanupStatus;
@@ -491,9 +499,27 @@ function perfMetricsOf(run: RunRecord): PerfMetrics | null {
   };
 }
 
+/**
+ * ステージングの段の途中の記録のまま、終わっていない実行か（動いているか、止まったか）。片付けをやり直した実行は、
+ * そのときに止まったと確かめてあるので除く
+ */
+const isMidStaging = (run: RunRecord): boolean =>
+  run.status === "running" &&
+  run.staging?.outcome === "interrupted" &&
+  (run.staging.cleanup.retries ?? []).length === 0;
+
 /** Issue の実行記録からステージングの段の結果を数える。段を動かしていなければ null */
-function stagingMetricsOf(issueRuns: readonly RunRecord[]): StagingMetrics | null {
-  const lastStaged = issueRuns.findLast((run) => run.staging !== undefined && run.staging !== null);
+function stagingMetricsOf(
+  issueRuns: readonly RunRecord[],
+  stopped: ReadonlySet<string>,
+): StagingMetrics | null {
+  // 段の途中の記録（interrupted）は、実行が止まったと確かめられたときだけ結果に数える（#468）
+  const lastStaged = issueRuns.findLast(
+    (run) =>
+      run.staging !== undefined &&
+      run.staging !== null &&
+      (!isMidStaging(run) || stopped.has(run.runId)),
+  );
   const staging = lastStaged?.staging ?? null;
   if (staging === null) return null;
   const retries = staging.cleanup.retries ?? [];
@@ -554,7 +580,7 @@ export function computeMetrics(input: MetricsInput): Metrics {
       pullRequests: issueRuns.flatMap((r) => (r.pullRequest === null ? [] : [r.pullRequest])),
       vulnerability: vulnerabilityMetricsOf(last),
       perf: perfMetricsOf(last),
-      staging: stagingMetricsOf(issueRuns),
+      staging: stagingMetricsOf(issueRuns, input.stoppedStaging ?? new Set()),
     };
   });
   perIssue.sort((a, b) => a.issue - b.issue || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
@@ -662,7 +688,9 @@ export function computeMetrics(input: MetricsInput): Metrics {
       failed: perIssue.filter(
         (issue) => issue.staging !== null && issue.staging.outcome !== "passed",
       ).length,
-      cleanupPending: perIssue.filter((issue) => issue.staging?.cleanup === "failed").length,
+      cleanupPending: perIssue.filter(
+        (issue) => issue.staging?.cleanup === "failed" || issue.staging?.cleanup === "pending",
+      ).length,
       cleanedByRetry: perIssue.filter((issue) => issue.staging?.cleanedByRetry === true).length,
     },
     perIssue,
@@ -672,13 +700,14 @@ export function computeMetrics(input: MetricsInput): Metrics {
 
 // ---- 表（人が読む。Markdown の表） ----
 
-const STAGING_OUTCOME_LABELS: Readonly<Record<StagingOutcome, string>> = {
+const STAGING_OUTCOME_LABELS: Readonly<Record<StagingRecordOutcome, string>> = {
   passed: "合格",
   denied: "production.deny に当たった",
   identity_failed: "身元が合わない",
   deploy_failed: "デプロイが落ちた",
   verify_failed: "確かめが落ちた",
   budget_exceeded: "上限",
+  interrupted: "途中で止まった",
 };
 const STAGING_IDENTITY_LABELS: Readonly<Record<StagingIdentityStatus, string>> = {
   matched: "合った",
@@ -691,6 +720,7 @@ const STAGING_CLEANUP_LABELS: Readonly<Record<StagingCleanupStatus, string>> = {
   done: "済み",
   failed: "残っている",
   not_needed: "不要",
+  pending: "残っている",
 };
 
 const usd = (value: number | null): string => (value === null ? "-" : `$${value.toFixed(2)}`);
@@ -1109,7 +1139,14 @@ export function metricsCommand(
     commits.push(...read.commits);
   }
 
-  const metrics = computeMetrics({ runs, pullRequests, commits, period, now });
+  const stoppedStaging = new Set(
+    runs
+      .filter(
+        (run) => isMidStaging(run) && leftStagingOf(run, join(runsDir, run.runId)).kind === "left",
+      )
+      .map((run) => run.runId),
+  );
+  const metrics = computeMetrics({ runs, pullRequests, commits, period, now, stoppedStaging });
   output.stdout(
     values.json === true
       ? `${JSON.stringify(metrics, null, 2)}\n`

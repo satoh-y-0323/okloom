@@ -19,7 +19,10 @@ import {
   type ForgeVulnerabilityAlerts,
   type Issue,
   type IssueFilter,
+  type LabelChange,
   type LabelEvent,
+  type LabelTarget,
+  labelFixCommand,
   labelsUnreadNotice,
   type MergeRequest,
   type NewIssue,
@@ -970,6 +973,21 @@ export class GitHub implements RawForge, ForgeCi, ForgeVulnerabilityAlerts {
       mergeCommit: typeof mergeCommit?.oid === "string" ? mergeCommit.oid : null,
       reviews,
     };
+  }
+
+  labelFix(target: LabelTarget, change: LabelChange): string | null {
+    const { repo } = this.#options;
+    return labelFixCommand(
+      [
+        "gh",
+        ...("issue" in target
+          ? ["issue", "edit", String(target.issue)]
+          : ["pr", "edit", target.pullRequest]),
+        ...(repo === undefined ? [] : ["--repo", repo]),
+      ],
+      change,
+      { add: "--add-label", remove: "--remove-label" },
+    );
   }
 
   addPullRequestLabels(pr: string, labels: readonly string[]): void {

@@ -429,6 +429,7 @@ export const FORGE_OPERATIONS = {
   issueState: "other",
   issueLabels: "other",
   editLabels: "other",
+  labelFix: "other",
   closeIssue: "other",
   listOpenPullRequestHeads: "other",
   viewPullRequest: "other",

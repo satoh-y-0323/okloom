@@ -386,6 +386,26 @@ export type RawForge = Omit<
   readonly mergePullRequest: (pr: string, merge: MergeRequest<OutgoingText>) => void;
 };
 
+export type LabelChange = { readonly add?: readonly string[]; readonly remove?: readonly string[] };
+export type LabelTarget = { readonly issue: number } | { readonly pullRequest: string };
+
+/**
+ * 人がシェルに貼るラベルのコマンドを組む。値はどれも、引用符がなくてもシェルが読み替えない文字だけのときに使い、
+ * 違えば null
+ */
+export function labelFixCommand(
+  command: readonly string[],
+  change: LabelChange,
+  options: { readonly add: string; readonly remove: string },
+): string | null {
+  const words = [
+    ...command,
+    ...(change.add?.length ? [options.add, change.add.join(",")] : []),
+    ...(change.remove?.length ? [options.remove, change.remove.join(",")] : []),
+  ];
+  return words.every((word) => /^[A-Za-z0-9._:/@,-]+$/.test(word)) ? words.join(" ") : null;
+}
+
 /** Issue と PR の置き場所の口。失敗はどれも ForgeError を投げる */
 export type Forge = {
   /** 置き場所の種類（監査ログの書き手の種類に使う。なければ GitHub として扱う） */
@@ -436,6 +456,11 @@ export type Forge = {
     issue: number,
     change: { readonly add?: readonly string[]; readonly remove?: readonly string[] },
   ): void;
+  /**
+   * 人が Issue か PR のラベルを直すときの、コマンドか直し方の文。対象のリポジトリもここに入れる。置き場所には問い合わせない
+   * （ラベルを書けなかった直後に使う）。言えなければ null
+   */
+  readonly labelFix?: ((target: LabelTarget, change: LabelChange) => string | null) | undefined;
   readonly comment: (issue: number, body: string) => void;
   /** Issue を「完了」として閉じる */
   closeIssue(issue: number): void;

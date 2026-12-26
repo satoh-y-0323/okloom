@@ -28,7 +28,7 @@ import {
 } from "./config.ts";
 import { type CommandExit, executeCommand } from "./gate.ts";
 import { HAR_EXTENSION, type HttpSummary, summarizeHar } from "./http-evidence.ts";
-import { guardCommand } from "./leftover-processes.ts";
+import { type CommandTie, guardCommand } from "./leftover-processes.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { deniedCommandsIn } from "./production-commands.ts";
 import { createRedactor } from "./redact.ts";
@@ -51,6 +51,13 @@ export const STAGING_OUTCOMES = [
 ] as const;
 export type StagingOutcome = (typeof STAGING_OUTCOMES)[number];
 
+/**
+ * run.json の `staging` の結末。interrupted は、デプロイを始めて、まだ終わっていない。動いている間と、途中で止まった実行の
+ * 記録にだけ残り、試行の結末にはならない（#468）
+ */
+export const STAGING_RECORD_OUTCOMES = [...STAGING_OUTCOMES, "interrupted"] as const;
+export type StagingRecordOutcome = (typeof STAGING_RECORD_OUTCOMES)[number];
+
 /** 身元の確かめ。not_run は確かめる前に止まった（production.deny） */
 export const STAGING_IDENTITY_STATUSES = [
   "matched",
@@ -61,8 +68,8 @@ export const STAGING_IDENTITY_STATUSES = [
 ] as const;
 export type StagingIdentityStatus = (typeof STAGING_IDENTITY_STATUSES)[number];
 
-/** 片付け。not_needed はデプロイのコマンドを 1 つも動かさなかった */
-export const STAGING_CLEANUP_STATUSES = ["done", "failed", "not_needed"] as const;
+/** 片付け。not_needed はデプロイのコマンドを 1 つも動かさなかった。pending はデプロイを始めて、まだ片付けていない（#468） */
+export const STAGING_CLEANUP_STATUSES = ["done", "failed", "not_needed", "pending"] as const;
 export type StagingCleanupStatus = (typeof STAGING_CLEANUP_STATUSES)[number];
 
 export const STAGING_PHASES = ["identity", "deploy", "verify", "cleanup"] as const;
@@ -98,7 +105,7 @@ export type StagingRecord = {
   /** 一時環境の名前（段に OKLOOM_STAGING_NAME で渡したもの） */
   readonly name: string;
   readonly headCommit: string;
-  readonly outcome: StagingOutcome;
+  readonly outcome: StagingRecordOutcome;
   /** 合格でないときの理由。合格なら null */
   readonly reason: string | null;
   readonly identity: StagingIdentityStatus;
@@ -150,6 +157,13 @@ export type StagingOptions = {
   /** Issue の時間の残り（ミリ秒）。呼ぶたびに今の残りを返す */
   readonly remainingMs: () => number;
   /**
+   * 最初のデプロイのコマンドの直前に 1 回だけ呼ぶ。渡した記録（名前・コミット・片付けは pending）を呼ぶ側が残す。途中で
+   * 止まっても、後から見つけて片付けられるようにするため（#468）。投げたらデプロイせず、結果の error で返す
+   */
+  readonly onDeploy?: (record: StagingRecord) => void;
+  /** デプロイから片付けまでのコマンドを、Okloom が落ちたら一緒に終わらせる（Windows。#468） */
+  readonly tie?: CommandTie | undefined;
+  /**
    * 段のコマンドの出力のうち、UTF-8 として読めない行を読み直す文字コード（WHATWG Encoding の名前）。null なら
    * 読み直さない。省略時はこの OS の文字コード（Windows は ANSI コードページ、Linux・macOS はロケール。
    * output-encoding.ts の systemFallbackEncoding）。UTF-8 として読める行はどちらでもそのまま残す
@@ -159,7 +173,7 @@ export type StagingOptions = {
 };
 
 export type StagingResult = {
-  readonly record: StagingRecord;
+  readonly record: StagingRecord & { readonly outcome: StagingOutcome };
   /** 落ちたコマンドの伏せた出力の末尾（作業役に返す材料）。なければ null */
   readonly failureOutput: string | null;
   /**
@@ -268,6 +282,23 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
   let failureOutput: string | null = null;
   let problem: Error | null = null;
 
+  const recordOf = <T extends StagingRecordOutcome>(
+    outcome: T,
+    reason: string | null,
+    evidence: readonly StagingEvidence[],
+  ): StagingRecord & { readonly outcome: T } => ({
+    dir: options.dir,
+    name,
+    headCommit: options.headCommit,
+    outcome,
+    reason,
+    identity,
+    steps: [...steps],
+    cleanup,
+    evidence,
+    startedAt,
+    durationMs: Math.max(0, now() - startedAtMs),
+  });
   const finish = (outcome: StagingOutcome, reason: string | null): StagingResult => {
     let evidence: StagingEvidence[] = [];
     try {
@@ -275,19 +306,7 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
     } catch (error) {
       problem ??= problemOf(error);
     }
-    const record: StagingRecord = {
-      dir: options.dir,
-      name,
-      headCommit: options.headCommit,
-      outcome,
-      reason,
-      identity,
-      steps,
-      cleanup,
-      evidence,
-      startedAt,
-      durationMs: Math.max(0, now() - startedAtMs),
-    };
+    const record = recordOf(outcome, reason, evidence);
     try {
       writeJsonRecord(outDir, STAGING_RESULT_FILE, record);
     } catch (error) {
@@ -397,7 +416,22 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
           : `ステージングの段の時間の上限（${settings.timeoutMinutes} 分）に達しました`;
         break run;
       }
-      if (phase === "deploy") deployed = true;
+      if (phase === "deploy" && !deployed) {
+        cleanup = { status: "pending", failedCommands: [] };
+        try {
+          options.onDeploy?.(
+            recordOf("interrupted", "デプロイを始めましたが、段の終わりの記録がまだありません", []),
+          );
+        } catch (error) {
+          // 残せないままデプロイすると、途中で止まったときに一時環境を見失う
+          cleanup = { status: "not_needed", failedCommands: [] };
+          problem = problemOf(error);
+          outcome = "deploy_failed";
+          reason = `デプロイの前の記録を書けなかったので、デプロイしませんでした: ${problem.message}`;
+          break run;
+        }
+        deployed = true;
+      }
       const log = `${phase}-${index + 1}.log`;
       const begun = now();
       let exit: CommandExit;
@@ -405,6 +439,7 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
         exit = await executeCommand(command, workDir, env, limit.ms, join(outDir, log), encoding, {
           sealedEnv: true,
           redact,
+          tie: options.tie,
         });
       } catch (error) {
         // 投げたままにせず、デプロイしたものを片付ける
@@ -427,8 +462,24 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
     }
   }
 
-  if (deployed)
-    cleanup = await runCleanup(settings, workDir, env, outDir, redact, steps, now, encoding);
+  if (deployed) {
+    cleanup = await runCleanup(
+      settings,
+      workDir,
+      env,
+      outDir,
+      redact,
+      steps,
+      now,
+      encoding,
+      options.tie,
+    );
+    try {
+      await options.tie?.end();
+    } catch (error) {
+      problem ??= problemOf(error);
+    }
+  }
   return finish(outcome, reason);
 }
 
@@ -457,6 +508,7 @@ async function runCleanup(
   steps: StagingStep[],
   now: () => number,
   encoding: string | null,
+  tie?: CommandTie,
 ): Promise<StagingRecord["cleanup"]> {
   const limitMs = settings.cleanupTimeoutMinutes * 60_000;
   const begunAll = now();
@@ -476,6 +528,7 @@ async function runCleanup(
         redact,
         // 途中で止めると、クラウドに資源が残る（decisions.md「#461」）
         logOptional: true,
+        tie: tie === undefined ? undefined : unfailing(tie),
       });
     } catch (error) {
       exit = {
@@ -493,6 +546,18 @@ async function runCleanup(
   }
   return { status: failedCommands.length === 0 ? "done" : "failed", failedCommands };
 }
+
+/** 印を残せなくても、片付けは動かす */
+const unfailing = (tie: CommandTie): CommandTie => ({
+  ...tie,
+  starting: () => {
+    try {
+      tie.starting();
+    } catch (error) {
+      if (logWriteErrorOf(error) === null) throw error;
+    }
+  },
+});
 
 function stepOf(
   phase: StagingPhase,
@@ -662,6 +727,7 @@ const CLEANUP_LABELS: Readonly<Record<StagingCleanupStatus, string>> = {
   done: "済みました",
   failed: "落ちました（人が片付けてください）",
   not_needed: "デプロイしていないので要りません",
+  pending: "まだ終わっていません",
 };
 
 /** 片付けのやり直しの結果。done：片付けた。failed：片付けのコマンドが落ちた。skipped：身元・別名・production.deny で動かさなかった */

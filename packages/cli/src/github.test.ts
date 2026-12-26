@@ -159,3 +159,22 @@ test("開いている PR の head のブランチ名は、このリポジトリ�
   });
   assert.deepEqual(github.listOpenPullRequestHeads(), ["okloom/issue-1-run"]);
 });
+
+test("ラベルの直し方：対象のリポジトリを付けたコマンドにする。シェルが読み替える値が混ざれば言わない（#468）", () => {
+  const change = { add: ["okloom:needs-human"], remove: ["okloom:in-progress"] };
+  const repo = new GitHub({ cwd: process.cwd(), repo: "o/r" });
+  assert.equal(
+    repo.labelFix({ issue: 7 }, change),
+    "gh issue edit 7 --repo o/r --add-label okloom:needs-human --remove-label okloom:in-progress",
+  );
+  const pullRequest = "https://github.com/o/r/pull/9";
+  assert.equal(
+    repo.labelFix({ pullRequest }, { add: ["okloom:needs-review"] }),
+    `gh pr edit ${pullRequest} --repo o/r --add-label okloom:needs-review`,
+  );
+  assert.equal(
+    new GitHub({ cwd: process.cwd() }).labelFix({ issue: 7 }, { remove: ["okloom:in-progress"] }),
+    "gh issue edit 7 --remove-label okloom:in-progress",
+  );
+  assert.equal(repo.labelFix({ issue: 7 }, { add: ["a;b"] }), null);
+});

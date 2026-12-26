@@ -448,6 +448,16 @@ test("片付けが落ちたら、PR は作って okloom:needs-review で人に�
   assert.equal(failed.status, 1, failed.detail);
   assert.deepEqual(readdirSync(s.cloud), [name]);
 
+  // デプロイの後に止まった実行（終わりを書けず、running のまま）にする。始めたプロセスの印は、実行が残したもの（#468）
+  const recordFile = join(s.record().dir, "run.json");
+  const stopped = JSON.parse(readFileSync(recordFile, "utf8"));
+  Object.assign(stopped, { status: "running", finishedAt: null, durationMs: null });
+  stopped.staging.outcome = "interrupted";
+  stopped.staging.cleanup.status = "pending";
+  writeFileSync(recordFile, JSON.stringify(stopped));
+  const found = s.cliWith({}, "clean");
+  assert.match(found.stdout, new RegExp(`片付けが残っています: .*${name}`), found.detail);
+
   // 片付ける。段を動かしたコミットの一時的な worktree で動かし、終わったら消す
   const done = s.cliWith({ FAKE_CLEANUP_FAIL: "0" }, "clean", "--staging");
   assert.equal(done.status, 0, done.detail);

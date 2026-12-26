@@ -69,6 +69,7 @@ import {
   STAGING_IDENTITY_STATUSES,
   STAGING_OUTCOMES,
   STAGING_PHASES,
+  STAGING_RECORD_OUTCOMES,
   type StagingAttemptSummary,
   type StagingCleanupRetry,
   type StagingRecord,
@@ -1349,7 +1350,7 @@ function stagingOf(value: unknown, path: string): StagingRecord {
     dir: stringAt(o, "dir", path),
     name: stringAt(o, "name", path),
     headCommit: stringAt(o, "headCommit", path),
-    outcome: oneOf(o, "outcome", path, STAGING_OUTCOMES),
+    outcome: oneOf(o, "outcome", path, STAGING_RECORD_OUTCOMES),
     reason: nullableStringAt(o, "reason", path),
     identity: oneOf(o, "identity", path, STAGING_IDENTITY_STATUSES),
     steps: arrayAt(o, "steps", path).map((item, i): StagingStep => {
