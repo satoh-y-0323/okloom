@@ -28,6 +28,7 @@
  */
 import { parseArgs } from "node:util";
 import type { Output } from "./cli.ts";
+import { MERGE_UNKNOWN_CAUSE } from "./failure-causes.ts";
 import { type Forge, ForgeError, type PullRequestTimeline } from "./forge.ts";
 import { mergeRequestRefOf } from "./gitlab.ts";
 import { isLocalPullRequestUrl } from "./local-forge.ts";
@@ -45,7 +46,7 @@ import { type InspectionTally, tallyInspections } from "./trace-inspection.ts";
 import { runGit } from "./worktree-guard.ts";
 
 /** JSON の出力の版。形を変えたら上げる */
-export const METRICS_VERSION = 6;
+export const METRICS_VERSION = 7;
 
 /**
  * Issue の結末。期間の中の、その Issue の最後の実行で決める。
@@ -53,7 +54,8 @@ export const METRICS_VERSION = 6;
  * escalated：人に回した（Issue を人に回した、または PR が開いたまま人の判断を待っている）。
  * rejected：PR を人がマージせずに閉じた。failed：ランナーが失敗した、または claude が環境のせいで動かず戻した。
  * in_progress：実行中。stopped：緊急停止（M7 #227）で PR を作る前に止め、取り込む前に戻した（再開の後の実行で決まる）。
- * unknown：PR を作ったが、PR の経過を読めなかった（M7 #265。版 3 で足した）
+ * unknown：PR を作ったが、PR の経過を読めなかった（M7 #265。版 3 で足した）か、マージされていても、Okloom と人の
+ * どちらがマージしたか分からない（自動マージの結末が unknown。#467）
  */
 export const ISSUE_OUTCOMES = [
   "auto_merged",
@@ -75,7 +77,7 @@ export const OUTCOME_LABELS: Readonly<Record<IssueOutcome, string>> = {
   failed: "失敗",
   in_progress: "処理中",
   stopped: "緊急停止で止めた",
-  unknown: "PR の経過を読めない",
+  unknown: "PR の経過か、マージした側が分からない",
 };
 
 /** リバートを見分けた規則（上の 1・2・3） */
@@ -183,7 +185,7 @@ export type PerfMetrics = {
   readonly pValue: number;
 };
 
-/** okloom：Okloom が自動マージした。human：人がマージした・閉じた。null：判断待ち */
+/** okloom：Okloom が自動マージした。human：人がマージした・閉じた。unknown：マージした側が分からない（#467。版 7 で足した）。null：判断待ち */
 /** 依存の脆弱性の対応の Issue の、アラートと上げた版（最後の実行の run.json の vulnerability） */
 export type VulnerabilityMetrics = {
   readonly alert: number;
@@ -197,7 +199,7 @@ export type VulnerabilityMetrics = {
   readonly bump: string | null;
 };
 
-export type Decider = "okloom" | "human";
+export type Decider = "okloom" | "human" | "unknown";
 
 export type PullRequestMetrics = {
   readonly url: string;
@@ -403,9 +405,15 @@ const ISSUE_RUN_STATUSES = RUN_STATUSES.filter(
 );
 type IssueRunStatus = (typeof ISSUE_RUN_STATUSES)[number];
 
-/** 実行の結末と PR の経過から、Issue の結末を決める（Issue の最後の実行を渡す） */
+/**
+ * 実行の結末と PR の経過から、Issue の結末を決める（Issue の最後の実行を渡す）。cause は実行の失敗の原因の id で、
+ * 自動マージされたかが分からない実行を見分ける
+ */
 export function outcomeOf(
-  run: Pick<RunRecord, "runId" | "status" | "pullRequest"> & { readonly mergedByOkloom: boolean },
+  run: Pick<RunRecord, "runId" | "status" | "pullRequest"> & {
+    readonly mergedByOkloom: boolean;
+    readonly cause: string | null;
+  },
   pullRequests: ReadonlyMap<string, PullRequestTimeline>,
 ): IssueOutcome {
   switch (run.status) {
@@ -421,7 +429,10 @@ export function outcomeOf(
     case "pr_created": {
       const pr = run.pullRequest === null ? undefined : pullRequests.get(run.pullRequest);
       if (pr === undefined) return "unknown";
-      if (pr.state === "MERGED") return run.mergedByOkloom ? "auto_merged" : "human_merged";
+      if (pr.state === "MERGED") {
+        if (run.cause === MERGE_UNKNOWN_CAUSE) return "unknown";
+        return run.mergedByOkloom ? "auto_merged" : "human_merged";
+      }
       return pr.state === "CLOSED" ? "rejected" : "escalated";
     }
     case "passed":
@@ -431,6 +442,9 @@ export function outcomeOf(
 
 /** Okloom の自動マージがマージした（merge.ts がマージのコミットを残した） */
 const mergedByOkloom = (run: RunRecord): boolean => (run.merge?.mergeCommit ?? null) !== null;
+
+/** 自動マージされたかが分からない（#467） */
+const mergeUnknown = (run: RunRecord): boolean => run.merge?.status === "unknown";
 
 const secondsBetween = (from: string, to: string | Date): number =>
   Math.max(
@@ -523,7 +537,14 @@ export function computeMetrics(input: MetricsInput): Metrics {
       issue: last.issue.number,
       title: last.issue.title,
       url: last.issue.url,
-      outcome: outcomeOf({ ...last, mergedByOkloom: mergedByOkloom(last) }, input.pullRequests),
+      outcome: outcomeOf(
+        {
+          ...last,
+          mergedByOkloom: mergedByOkloom(last),
+          cause: mergeUnknown(last) ? MERGE_UNKNOWN_CAUSE : null,
+        },
+        input.pullRequests,
+      ),
       runs: issueRuns.length,
       attempts: issueRuns.reduce((sum, r) => sum + r.attempts.length, 0),
       costUsd: issueRuns.reduce((sum, r) => sum + totalCostUsd(r), 0),
@@ -563,9 +584,11 @@ export function computeMetrics(input: MetricsInput): Metrics {
     const decidedBy: Decider | null =
       pr.state === "OPEN"
         ? null
-        : pr.state === "MERGED" && mergedByOkloom(run)
-          ? "okloom"
-          : "human";
+        : pr.state === "MERGED" && mergeUnknown(run)
+          ? "unknown"
+          : pr.state === "MERGED" && mergedByOkloom(run)
+            ? "okloom"
+            : "human";
     const mergeCommit =
       pr.state === "MERGED" ? (pr.mergeCommit ?? run.merge?.mergeCommit ?? null) : null;
     return {
@@ -869,7 +892,7 @@ export const METRICS_HELP = `使い方: okloom metrics [オプション]
 \`Reverts <owner>/<repo>#<番号>\`・\`Revert "<件名>"\` で見分ける（docs/decisions.md「M2 #61」）。
 お試しモード（okloom run --local）の手元の PR は、ブランチが残っていれば判断待ち、ベースのブランチに取り込んで
 いれば人がマージした、ブランチを消していれば人が閉じた、として数える（取り込んだ・捨てた時刻は、Okloom が初めて
-それを読んだ時刻）。経過を読めない PR は、理由を出して結末「PR の経過を読めない」に数える。
+それを読んだ時刻）。経過を読めない PR は、理由を出して結末「PR の経過か、マージした側が分からない」に数える。
 実行記録・PR・Issue は書き換えない。
 
 終了コード: 0 = 出した、1 = 出せなかった（実行記録の置き場所がわからない、引数の誤り）

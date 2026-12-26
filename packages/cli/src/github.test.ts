@@ -113,6 +113,27 @@ test("PR の操作は、PR の数だけ gh を起動せずに 1 つの問い合�
   assert.match(missing.message, /Could not resolve to a PullRequest with the number of 9/);
 });
 
+test("Issue の中身と一緒に、いまのラベルを 1 回で読む（#467）", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "okloom-github-labels-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const state = join(dir, "state.json");
+  const labels = ["okloom", "okloom:no-auto-merge"];
+  writeFileSync(
+    state,
+    JSON.stringify({ issues: [{ number: 1, title: "t", body: "b", state: "CLOSED", labels }] }),
+  );
+  const github = new GitHub({
+    cwd: dir,
+    env: {
+      ...process.env,
+      OKLOOM_GH: join(import.meta.dirname, "testing", "fake-gh.ts"),
+      OKLOOM_FAKE_GH_STATE: state,
+    },
+  });
+  const content = github.issueContent(1);
+  assert.deepEqual([content.state, content.labels], ["CLOSED", labels]);
+});
+
 test("開いている PR の head のブランチ名は、このリポジトリから出した PR のものだけ（#441）", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "okloom-github-heads-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

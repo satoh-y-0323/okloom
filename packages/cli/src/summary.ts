@@ -17,6 +17,7 @@
  */
 
 import type { EvalRow } from "./eval-rows.ts";
+import { MERGE_UNKNOWN_CAUSE } from "./failure-causes.ts";
 import type { PullRequestTimeline } from "./forge.ts";
 import {
   type BaseCommit,
@@ -303,6 +304,8 @@ function countBuckets(
     const totals = decidedAt === null ? undefined : at(decidedAt)?.totals;
     if (decidedAt === null || totals === undefined) continue;
     if (pr.state === "MERGED") {
+      // マージした側が分からない PR は、Okloom にも人にも数えない（#467）
+      if (row.cause === MERGE_UNKNOWN_CAUSE) continue;
       totals.merged[row.mergedByOkloom ? "okloom" : "human"] += 1;
       if (findRevert(pr, input.commits) !== null) totals.merged.reverted += 1;
       if (row.mergedByOkloom) continue;

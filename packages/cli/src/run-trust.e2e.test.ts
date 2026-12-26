@@ -323,6 +323,14 @@ test("retry：人に回した実行の Issue を、前の worktree とブラン�
   const again = s.cli("retry", previous.runId);
   assert.equal(again.status, 1, again.detail);
   assert.match(again.stderr, /Okloom の PR が開いています/, again.detail);
+  // Issue が閉じられていれば、作業役を起動せずに終わる（#467）
+  s.setState((state) => {
+    for (const pr of state.pullRequests ?? []) pr.state = "CLOSED";
+    for (const issue of state.issues) issue.state = "CLOSED";
+  });
+  const closed = s.cli("retry", previous.runId);
+  assert.equal(closed.status, 1, closed.detail);
+  assert.match(closed.stderr, /Issue #22 を取り込めませんでした/, closed.detail);
   assert.equal(s.calls().length, 3);
 });
 

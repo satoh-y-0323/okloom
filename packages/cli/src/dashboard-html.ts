@@ -108,7 +108,7 @@ export const OUTCOMES: Readonly<Record<IssueOutcome, { tone: Tone; label: string
   failed: { tone: "bad", label: "失敗" },
   in_progress: { tone: "idle", label: "処理中" },
   stopped: { tone: "idle", label: "緊急停止で止めた" },
-  unknown: { tone: "idle", label: "PR の経過を読めない" },
+  unknown: { tone: "idle", label: "PR の経過か、マージした側が分からない" },
 };
 export const mark = (outcome: IssueOutcome): Markup =>
   html`<span class="mark ${OUTCOMES[outcome].tone}">${OUTCOMES[outcome].label}</span>`;

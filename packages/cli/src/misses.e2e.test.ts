@@ -341,7 +341,7 @@ test("okloom metrics：自動マージしてリバートされた PR と、人�
   const json = okloom(["metrics", "--json"]);
   assert.equal(json.status, 0, json.detail);
   const m = JSON.parse(json.stdout) as Metrics;
-  assert.equal(m.version, 6);
+  assert.equal(m.version, 7);
   assert.equal(m.issues.total, 2);
   assert.equal(m.issues.outcomes.auto_merged, 1);
   assert.equal(m.issues.outcomes.human_merged, 1);

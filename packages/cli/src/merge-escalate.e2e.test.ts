@@ -207,22 +207,35 @@ if (readFileSync("src/value.txt", "utf8").trim() !== "ok") process.exit(1);
   );
 });
 
-test("入力の安全対策：CI を待つ間に Issue が書き換えられたら、マージの直前に読み直して人に回す（M2 #58）", () => {
+test("人が止める・入力の安全対策：CI を待つ間に Issue に okloom:no-auto-merge が付き、閉じられ、書き換えられたら、マージの直前に読み直してすべての規則を挙げ、人に回す（M2 #58・#467）", () => {
   const f = fixture("issue-edited-during-ci");
   f.gh([issueOf(6)], [{ name: "ci", conclusion: "SUCCESS", pendingViews: 1 }]);
   const state = f.state();
-  // CI を待つ間（PR を読み直したとき）に、書き込み権限のある人が題名を変える
+  // CI を待つ間（PR を読み直したとき）に、書き込み権限のある人がラベルを付け、題名を変え、閉じる
   state.permissions = { dev: "write" };
-  state.issueEdits = [{ on: "pr view", issue: 6, title: "別の題名", editor: "dev" }];
+  state.issueEdits = [
+    {
+      on: "pr view",
+      issue: 6,
+      title: "別の題名",
+      addLabels: ["okloom:no-auto-merge"],
+      close: true,
+      editor: "dev",
+    },
+  ];
   writeFileSync(f.ghState, JSON.stringify(state));
   const result = runSync(f, "app", [worker("ok"), evaluator]);
   assert.equal(result.status, 0, result.detail);
   assert.match(
     result.stdout,
-    /取り込んだ後に Issue の題名か本文が変わっていました（issue_edited）/,
+    /CI を待った後に Issue を読み直すと、人に回す規則に当たりました（no_auto_merge_label、issue_closed、issue_edited）/,
     result.detail,
   );
   const [pr] = f.state().pullRequests ?? [];
+  const comment = pr?.comments?.[0] ?? "";
+  assert.match(comment, /`issue_closed`：実行中に Issue が閉じられた/);
+  assert.match(comment, /開き直さなければ Okloom は取り込みません/);
+  assert.doesNotMatch(comment, /次の `okloom run` が/);
   assert.deepEqual(pr?.labels, ["okloom:needs-review"]);
   assert.equal(pr?.state ?? "OPEN", "OPEN");
   const run = runOf(f, 6);

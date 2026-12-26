@@ -134,6 +134,8 @@ test("自動マージの途中の失敗：失敗した操作と元のエラー�
   const last = merge.rounds.at(-1);
   assert.equal(last?.outcome, "error");
   assert.match(last?.error ?? "", expected, describeMerge(f, merge, [result]));
+  // 読み直して、マージされていないことを確かめている（#467）
+  assert.match(last?.error ?? "", /PR は開いたままで、マージされていませんでした/);
   assert.deepEqual(
     merge.rounds.filter((r) => r.outcome !== "error").map((r) => r.error),
     merge.rounds.slice(0, -1).map(() => null),

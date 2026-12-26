@@ -257,6 +257,15 @@ export function readStop(file: string, forge: StopReader | null): StopState {
   };
 }
 
+/**
+ * 見つけた合図のうち、置き場所の合図を読めなかっただけのもの（readStop が足す。Issue を持たない）を除く。残らなければ
+ * null。止まるかどうかには使わない（読めなければ止まる）。マージの操作を送った後に、待つのをやめるかだけに使う（#467）
+ */
+export function confirmedStopOf(stop: StopRecord | null): StopRecord | null {
+  const signals = (stop?.signals ?? []).filter((s) => s.source === "local" || s.issue !== null);
+  return stop === null || signals.length === 0 ? null : { ...stop, signals };
+}
+
 /** 合図 1 つの説明（1 行） */
 export function formatStopSignal(signal: StopSignal): string {
   const where =

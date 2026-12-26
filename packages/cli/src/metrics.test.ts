@@ -339,7 +339,7 @@ test("リバート率は、マージした PR を分母に、自動マージと�
   assert.equal(computeMetrics(input({})).pullRequests.reverts.all.rate, null);
 });
 
-test("経過を読めない PR は、結末「PR の経過を読めない」に数え、PR ごとの指標には入れない（M7 #265）", () => {
+test("経過を読めない PR は、結末 unknown に数え、PR ごとの指標には入れない（M7 #265）", () => {
   const runs = [
     run("a", 1, "2026-12-10T00:00:00Z", { status: "pr_created", pullRequest: prUrl(1) }),
     run("b", 2, "2026-12-10T00:01:00Z", { status: "pr_created", pullRequest: prUrl(2) }),
@@ -361,9 +361,35 @@ test("経過を読めない PR は、結末「PR の経過を読めない」に�
     [2],
   );
   const text = formatMetricsTable(m);
-  assert.match(text, /\| PR の経過を読めない \| 1 \|/);
+  assert.match(text, /\| PR の経過か、マージした側が分からない \| 1 \|/);
   assert.match(text, /経過を読めなかった PR（1 件。/);
   assert.match(text, new RegExp(`- ${prUrl(1)}`));
+});
+
+test("自動マージされたか分からない実行の、マージ済みの PR は、Okloom にも人にも数えない。開いていれば判断待ち（#467）", () => {
+  const unknown = { ...okloomMerge(sha("a")), status: "unknown", mergeCommit: null };
+  const runs = [1, 2].map((n) =>
+    run(`r${n}`, n, "2026-12-10T00:00:00Z", {
+      status: "pr_created",
+      pullRequest: prUrl(n),
+      merge: unknown as RunRecord["merge"],
+    }),
+  );
+  const pullRequests = new Map([
+    [prUrl(1), pr(1, "MERGED", "2026-12-10T00:10:00Z", "2026-12-10T00:15:00Z", sha("a"))],
+    [prUrl(2), pr(2, "OPEN", "2026-12-10T00:10:00Z")],
+  ]);
+  const m = computeMetrics(input({ runs, pullRequests }));
+  assert.deepEqual(
+    m.perIssue.map((i) => i.outcome),
+    ["unknown", "escalated"],
+  );
+  assert.deepEqual(
+    m.perPullRequest.map((p) => p.decidedBy),
+    ["unknown", null],
+  );
+  assert.equal(m.pullRequests.decisionSeconds.okloom.count, 0);
+  assert.equal(m.pullRequests.decisionSeconds.human.count, 0);
 });
 
 test("お試しモードの手元の PR：判断待ち・取り込んだ・捨てたを人の判断として数え、表には手元の連番を書く", () => {
@@ -480,7 +506,7 @@ test("トレースの検査の結果を、役と観点ごとに期間の中の�
     }),
   ];
   const m = computeMetrics(input({ runs }));
-  assert.equal(m.version, 6);
+  assert.equal(m.version, 7);
   assert.deepEqual(m.inspections, [
     { role: "worker", id: "check_before_finish", pass: 1, fail: 1, notApplicable: 0 },
     { role: "evaluator", id: "hook_blocked", pass: 1, fail: 0, notApplicable: 0 },

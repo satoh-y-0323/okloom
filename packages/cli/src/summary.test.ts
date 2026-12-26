@@ -147,6 +147,25 @@ test("マージ・リバート・判断までの時間を、起きた時刻の�
   assert.equal(second.decisions.longer, 1);
 });
 
+test("自動マージされたか分からない実行の PR は、Okloom と人のどちらのマージにも数えない（#467）", () => {
+  const s = summarize({
+    clones: [
+      [
+        row("r1", "2026-12-01T00:00:00Z", {
+          pullRequest: 1,
+          status: "pr_created",
+          cause: "merge.unknown",
+        }),
+      ],
+    ],
+    pullRequests: new Map([[1, timeline(1, "2026-12-01T00:00:00Z", "2026-12-01T00:10:00Z")]]),
+  });
+  const { merged, issues, decisions } = total(s.weeks);
+  assert.deepEqual(merged, { okloom: 0, human: 0, reverted: 0 });
+  assert.equal(issues.unknown, 1);
+  assert.equal(decisions.hour, 0);
+});
+
 test("ベースに入った変更は、リベースで何コミットになっても PR ごとに 1 件に数える", () => {
   const change = (n: number, pullRequest: number | null): BaseChange => ({
     sha: String(n).repeat(40),

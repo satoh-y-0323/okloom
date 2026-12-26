@@ -46,6 +46,7 @@ import {
   type LabelDefinition,
   type LabelEvent,
   labelsUnreadNotice,
+  MERGE_IN_PROGRESS,
   type MergeRequest,
   type NewIssue,
   type NewPullRequest,
@@ -327,10 +328,19 @@ function labelNames(labels: unknown): string[] {
   );
 }
 
+/** Issue の GraphQL のラベル。すべては読めていなければ null */
+function allLabelTitles(value: unknown): string[] | null {
+  if (!isObject(value) || !Array.isArray(value.nodes)) return null;
+  if (!isObject(value.pageInfo) || value.pageInfo.hasNextPage !== false) return null;
+  const titles = value.nodes.map((node) => (isObject(node) ? node.title : null));
+  return titles.every((title) => typeof title === "string") ? titles : null;
+}
+
 const NOTES_QUERY = `query($path: ID!, $iid: String!, $after: String) {
   project(fullPath: $path) {
     issue(iid: $iid) {
       iid title description webUrl state
+      labels(first: ${PER_PAGE}) { pageInfo { hasNextPage } nodes { title } }
       author { username bot }
       notes(first: ${PER_PAGE}, after: $after) {
         pageInfo { hasNextPage endCursor }
@@ -752,6 +762,7 @@ export class GitLab implements RawForge, ForgeCi {
       bodyEditors: editors("description", "task"),
       titleEditors: editors("title"),
       complete: read.complete,
+      labels: allLabelTitles(v.labels),
     };
   }
 
@@ -846,9 +857,12 @@ export class GitLab implements RawForge, ForgeCi {
 
   // ---- MR（PR） ----
 
-  /** 開いている MR のブランチ名。フォークのプロジェクトから出した MR は数えない（#441） */
+  /** 開いている MR のブランチ名。マージを処理している途中（locked）のものも含める（#467）。フォークのプロジェクトから出した MR は数えない（#441） */
   listOpenPullRequestHeads(): string[] {
-    const { items } = this.#pages(`${this.#projectApi()}/merge_requests?state=opened`, MR_PAGES);
+    // opened を先に読む。読む間に opened から locked に移ったものも、後の一覧で見つかる
+    const items = ["opened", "locked"].flatMap(
+      (state) => this.#pages(`${this.#projectApi()}/merge_requests?state=${state}`, MR_PAGES).items,
+    );
     return items.flatMap((mr) =>
       isObject(mr) &&
       typeof mr.source_branch === "string" &&
@@ -888,9 +902,9 @@ export class GitLab implements RawForge, ForgeCi {
   viewPullRequest(pr: string): PullRequestView {
     const mr = this.#mergeRequest(pr);
     const state = STATES[String(mr.state)];
-    if (state === undefined || typeof mr.sha !== "string") {
+    if (state === undefined || typeof mr.sha !== "string" || typeof mr.target_branch !== "string") {
       throw new GitLabError(
-        `マージリクエストの出力に、state・sha の足りないものがあります（${pr}）`,
+        `マージリクエストの出力に、state・sha・target_branch の足りないものがあります（${pr}）`,
       );
     }
     const status = mergeStatusOf(
@@ -906,7 +920,8 @@ export class GitLab implements RawForge, ForgeCi {
       isDraft: mr.draft === true || mr.work_in_progress === true,
       labels: labelNames(mr.labels),
       headRefOid: mr.sha,
-      mergeStateStatus: status.mergeStateStatus,
+      baseRefName: mr.target_branch,
+      mergeStateStatus: mr.state === "locked" ? MERGE_IN_PROGRESS : status.mergeStateStatus,
       reviewDecision: status.reviewDecision,
       checks,
       mergeCommit: mergeCommitOf(mr),

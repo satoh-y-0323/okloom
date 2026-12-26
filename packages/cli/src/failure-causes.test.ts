@@ -476,6 +476,8 @@ test("自動マージ：衝突・マージ後の不合格は失敗、承認判�
     });
   assert.equal(classify(created(merge("needs_review", "conflict"))).cause.id, "merge.conflict");
   assert.equal(classify(created(merge("base_failed", "merged"))).cause.id, "merge.base_failed");
+  // マージされたか分からないものは、途中の失敗と分ける（#467）
+  assert.equal(classify(created(merge("unknown", "error"))).cause.id, "merge.unknown");
   assert.equal(isRunFailure(created(merge("needs_review", "escalated")).run), false);
   assert.equal(isRunFailure(created(merge("stopped", "stopped")).run), false);
   assert.equal(isRunFailure(created(null).run), false);

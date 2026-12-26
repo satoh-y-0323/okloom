@@ -224,14 +224,22 @@ export type PullRequestCheck = {
   readonly bucket: "pass" | "fail" | "pending";
 };
 
+/** PullRequestView の mergeStateStatus：置き場所がマージを処理している途中（GitLab の locked。#467） */
+export const MERGE_IN_PROGRESS = "MERGING";
+
 export type PullRequestView = {
   /** OPEN・CLOSED・MERGED */
   readonly state: string;
   readonly isDraft: boolean;
   readonly labels: readonly string[];
-  /** 置き場所が見ている head のコミット */
+  /** 置き場所が見ている head のコミット（マージ済みなら、マージしたときの head） */
   readonly headRefOid: string;
-  /** GitHub の mergeStateStatus の言葉（CLEAN・BLOCKED・BEHIND・DIRTY・UNSTABLE・HAS_HOOKS・UNKNOWN など） */
+  /** マージする先のブランチ */
+  readonly baseRefName: string;
+  /**
+   * GitHub の mergeStateStatus の言葉（CLEAN・BLOCKED・BEHIND・DIRTY・UNSTABLE・HAS_HOOKS・UNKNOWN など）。置き場所が
+   * マージを処理している途中なら MERGE_IN_PROGRESS
+   */
   readonly mergeStateStatus: string;
   /** レビューの状態（APPROVED・REVIEW_REQUIRED・CHANGES_REQUESTED、なければ空） */
   readonly reviewDecision: string;
@@ -414,7 +422,7 @@ export type Forge = {
    * 置き場所にログインしている人を指す `@me`）が担当者に含まれる Issue だけを返す（decisions.md「#334」）
    */
   listOpenIssues(labels: readonly string[], filter?: IssueFilter): Issue[];
-  /** Issue の題名・本文と、その書き手（作った人・本文を書き換えた人・題名を変えた人） */
+  /** Issue の題名・本文・状態・ラベルと、その書き手（作った人・本文を書き換えた人・題名を変えた人） */
   issueContent(issue: number): IssueContent;
   /** Issue のコメントと、その書き手 */
   issueComments(issue: number): IssueComments;

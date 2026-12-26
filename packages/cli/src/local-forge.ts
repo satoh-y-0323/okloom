@@ -413,7 +413,10 @@ export class LocalForge implements RawForge {
 
   issueContent(number: number): IssueContent {
     const issue = this.#inboxIssue(number);
-    const closed = this.#update((state) => this.#storedIssue(state, issue, number).closed);
+    const { closed, labels } = this.#update((state) => {
+      const stored = this.#storedIssue(state, issue, number);
+      return { closed: stored.closed, labels: this.#labelsOf(stored) };
+    });
     return {
       number,
       title: issue.title,
@@ -424,6 +427,7 @@ export class LocalForge implements RawForge {
       bodyEditors: [],
       titleEditors: [],
       complete: true,
+      labels,
     };
   }
 
@@ -573,6 +577,7 @@ export class LocalForge implements RawForge {
       isDraft: false,
       labels: [...pull.labels],
       headRefOid: pull.headCommit,
+      baseRefName: pull.base,
       mergeStateStatus: state === "OPEN" ? "CLEAN" : "UNKNOWN",
       reviewDecision: "",
       checks: [],

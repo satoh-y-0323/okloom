@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
-import { ciProgress, judgeCiExpectation } from "./ci-expectation.ts";
-import type { PullRequestView } from "./forge.ts";
+import { ciProgress, GITHUB_ACTIONS, judgeCiExpectation } from "./ci-expectation.ts";
+import { ForgeError, MERGE_IN_PROGRESS, type PullRequestView } from "./forge.ts";
 import {
   type AutoMergeOptions,
   acquireMergeLock,
@@ -13,13 +13,22 @@ import {
   checkAfterMerge,
   DEFAULT_MERGE_TIMING,
   formatMergeTimeoutHeadline,
+  MERGE_RESULT_READS,
   mergeTimingFromEnv,
   nextMergeStep,
+  readCiExpectation,
+  readMergeResult,
 } from "./merge.ts";
-import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
+import {
+  formatBaseFailedIssue,
+  formatMergedElsewhereComment,
+  formatMergeHandOffComment,
+} from "./report.ts";
 import { UnsafePathError } from "./safe-write.ts";
+import { confirmedStopOf, createStopGuard, formatStopReason, type StopReader } from "./stop.ts";
 import { failRecordWrites } from "./testing/fail-log-writes.ts";
 import { fakeClock } from "./testing/fake-clock.ts";
+import { issueDigest } from "./trust.ts";
 
 const root = mkdtempSync(join(tmpdir(), "okloom-merge-"));
 after(() => rmSync(root, { recursive: true, force: true }));
@@ -29,6 +38,7 @@ const view = (change: Partial<PullRequestView> = {}): PullRequestView => ({
   state: "OPEN",
   isDraft: false,
   labels: [],
+  baseRefName: "main",
   headRefOid: head,
   mergeStateStatus: "CLEAN",
   reviewDecision: "",
@@ -36,7 +46,7 @@ const view = (change: Partial<PullRequestView> = {}): PullRequestView => ({
   mergeCommit: null,
   ...change,
 });
-const settled = { headCommit: head, ci: { kind: "done" } as const };
+const settled = { headCommit: head, baseBranch: "main", ci: { kind: "done" } as const };
 
 test("時間切れの見出しは、上限を分に丸めず実際の値どおりに出す（#362）", () => {
   const cases: Array<[number, string]> = [
@@ -67,6 +77,7 @@ test("人が止めた PR はマージしない：okloom:needs-review・閉じた
     [{ state: "CLOSED" }, /閉じられていました/],
     [{ state: "MERGED" }, /すでにマージされていました/],
     [{ isDraft: true }, /下書き/],
+    [{ baseRefName: "release" }, /ベースが release に変えられていました/],
   ];
   for (const [change, reason] of cases) {
     const step = nextMergeStep(view(change), settled);
@@ -105,6 +116,7 @@ test("GitHub が head を反映するまで・マージできるかわかるま�
   assert.equal(nextMergeStep(view({ headRefOid: "b".repeat(40) }), settled).kind, "wait");
   assert.equal(nextMergeStep(view({ mergeStateStatus: "UNKNOWN" }), settled).kind, "wait");
   assert.equal(nextMergeStep(view({ mergeStateStatus: "BLOCKED" }), settled).kind, "wait");
+  assert.equal(nextMergeStep(view({ mergeStateStatus: MERGE_IN_PROGRESS }), settled).kind, "wait");
   const review = nextMergeStep(
     view({ mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED" }),
     settled,
@@ -128,7 +140,7 @@ test("CI がそろうのを待つ間は待ち、ワークフローが落ちた�
     kind: "wait",
     reason: "ワークフローの実行が現れるのを待っています: CI",
   } as const;
-  assert.deepEqual(nextMergeStep(none, { headCommit: head, ci: waiting }), {
+  assert.deepEqual(nextMergeStep(none, { headCommit: head, baseBranch: "main", ci: waiting }), {
     kind: "wait",
     reason: waiting.reason,
   });
@@ -140,6 +152,7 @@ test("CI がそろうのを待つ間は待ち、ワークフローが落ちた�
   assert.deepEqual(
     nextMergeStep(view({ checks: [{ name: "e2e", bucket: "pending" }] }), {
       headCommit: head,
+      baseBranch: "main",
       ci: failed,
     }),
     { kind: "hand_off", outcome: "checks_failed", reason: failed.reason },
@@ -148,6 +161,7 @@ test("CI がそろうのを待つ間は待ち、ワークフローが落ちた�
   assert.equal(
     nextMergeStep(view({ checks: [], mergeStateStatus: "BEHIND" }), {
       headCommit: head,
+      baseBranch: "main",
       ci: waiting,
     }).kind,
     "base_moved",
@@ -163,9 +177,15 @@ test("CI の定義がなくなっていれば、待たずに人に回す。閉�
     { checks: [{ name: "e2e", bucket: "pending" as const }] },
     { mergeStateStatus: "BLOCKED" },
   ]) {
-    assert.deepEqual(nextMergeStep(view(overrides), { headCommit: head, ci }), expected);
+    assert.deepEqual(
+      nextMergeStep(view(overrides), { headCommit: head, baseBranch: "main", ci }),
+      expected,
+    );
   }
-  assert.equal(nextMergeStep(view({ state: "CLOSED" }), { headCommit: head, ci }).kind, "stop");
+  assert.equal(
+    nextMergeStep(view({ state: "CLOSED" }), { headCommit: head, baseBranch: "main", ci }).kind,
+    "stop",
+  );
 });
 
 test("チェックが 1 つもないとき：来るはずなら待ち、来ないはずならマージし、分からなければ待つ（M7 #244）", () => {
@@ -173,6 +193,7 @@ test("チェックが 1 つもないとき：来るはずなら待ち、来な�
   const stepOf = (input: Parameters<typeof judgeCiExpectation>[0]) =>
     nextMergeStep(noChecks, {
       headCommit: head,
+      baseBranch: "main",
       ci: ciProgress(judgeCiExpectation(input), noChecks.checks, []),
     });
   const base = {
@@ -201,6 +222,166 @@ test("チェックが 1 つもないとき：来るはずなら待ち、来な�
       .kind,
     "wait",
   );
+});
+
+test("マージの操作を送った後の読み直し：判定したコミットが対象のブランチに入ったときだけマージ済みとし、分からなければ分からないと返す（#467）", async () => {
+  const merged = { state: "MERGED", mergeCommit: "c".repeat(40) };
+  const lost = new ForgeError("つながらない");
+  type Read = Partial<PullRequestView> | Error;
+  /** reads を順に返し、最後のものをくり返す。stopAt 回目に確かめたときから緊急停止の合図がある */
+  const resultOf = async (reads: Read[], stopAt = Number.POSITIVE_INFINITY) => {
+    const clock = fakeClock();
+    let count = 0;
+    let asked = 0;
+    const result = await readMergeResult({
+      view: () => {
+        const read = reads[Math.min(count, reads.length - 1)] as Read;
+        count += 1;
+        if (read instanceof Error) throw read;
+        return view(read);
+      },
+      headCommit: head,
+      baseBranch: "main",
+      pollMs: 1000,
+      stop: () => {
+        asked += 1;
+        return asked >= stopAt ? "止める合図" : null;
+      },
+      clock,
+    });
+    return { result, reads: count, waited: clock.now() };
+  };
+  const done = { kind: "merged", mergeCommit: merged.mergeCommit };
+  assert.deepEqual(await resultOf([merged]), { result: done, reads: 1, waited: 0 });
+  assert.deepEqual(await resultOf([lost, {}, merged]), { result: done, reads: 3, waited: 2000 });
+
+  // 判定していないコミット・別のブランチ・閉じられた PR は、マージ済みと認めない
+  for (const [change, kind, reason] of [
+    [{ ...merged, headRefOid: "b".repeat(40) }, "elsewhere", /head：bbbbbbb/],
+    [{ ...merged, baseRefName: "release" }, "elsewhere", /ベース：release/],
+    [{ state: "CLOSED" }, "closed", /閉じられていました/],
+  ] as const) {
+    const { result, reads } = await resultOf([change]);
+    assert.equal(result.kind, kind);
+    if ("reason" in result) assert.match(result.reason, reason);
+    assert.equal(reads, 1);
+  }
+
+  const waited = (MERGE_RESULT_READS - 1) * 1000;
+  assert.deepEqual(await resultOf([{}]), {
+    result: { kind: "open", stopped: null },
+    reads: MERGE_RESULT_READS,
+    waited,
+  });
+  // 最後の読み直しが失敗したら、前に開いていても、いまは分からない
+  assert.deepEqual(await resultOf([{}, lost]), {
+    result: { kind: "unknown", error: "PR を読めません: つながらない" },
+    reads: MERGE_RESULT_READS,
+    waited,
+  });
+  // 操作は送った後なので、どの例外でも投げない
+  assert.equal((await resultOf([new TypeError("想定外")])).result.kind, "unknown");
+  // 置き場所がマージを処理している途中なら、開いたままとは言わない
+  const merging = { mergeStateStatus: MERGE_IN_PROGRESS };
+  assert.deepEqual(await resultOf([merging]), {
+    result: { kind: "unknown", error: "置き場所がまだマージを処理しています" },
+    reads: MERGE_RESULT_READS,
+    waited,
+  });
+  assert.deepEqual(await resultOf([merging, merged]), { result: done, reads: 2, waited: 1000 });
+
+  // 緊急停止：待たずにあと 1 回だけ読み、分かった事実を返す
+  assert.deepEqual(await resultOf([lost, merged], 1), { result: done, reads: 2, waited: 0 });
+  assert.deepEqual(await resultOf([{}], 1), {
+    result: { kind: "open", stopped: "止める合図" },
+    reads: 2,
+    waited: 0,
+  });
+  assert.equal((await resultOf([lost], 1)).result.kind, "unknown");
+});
+
+test("マージの操作を送った後の読み直し：停止の合図も一緒に読めないだけなら待ち、手元の停止のファイルか読めた停止の Issue があれば待たない（#467）", async () => {
+  const merged = { state: "MERGED", mergeCommit: "c".repeat(40) };
+  const file = join(root, "STOP");
+  /** 接続が切れていて、until ミリ秒で戻る置き場所 */
+  const resultOf = async (until: number, stopIssue = false) => {
+    const clock = fakeClock();
+    const reach = <T>(value: T): T => {
+      if (clock.now() < until) throw new ForgeError("つながらない");
+      return value;
+    };
+    const issue = {
+      number: 9,
+      title: "止める",
+      url: "https://github.com/o/r/issues/9",
+      labels: [],
+    };
+    const actor = { login: "dev", type: "User", role: "author" };
+    const forge = {
+      kind: "github",
+      listOpenIssues: () => (stopIssue ? [issue] : reach([])),
+      labelEvents: () => [{ actor, createdAt: "2026-12-26T00:00:00Z" }],
+      permissionOf: () => "write",
+    } as unknown as StopReader;
+    const guard = createStopGuard(file, forge, { stdout: () => {}, stderr: () => {} });
+    // マージの操作の前の確かめは、読めなければ止まる
+    assert.ok(until === 0 || guard("merge") !== null);
+    const result = await readMergeResult({
+      view: () => reach(view(merged)),
+      headCommit: head,
+      baseBranch: "main",
+      pollMs: 1000,
+      stop: () => {
+        const stop = confirmedStopOf(guard("merge"));
+        return stop === null ? null : formatStopReason(stop);
+      },
+      clock,
+    });
+    return [result.kind, clock.now()];
+  };
+  assert.deepEqual(await resultOf(1500), ["merged", 2000]);
+  assert.deepEqual(await resultOf(1500, true), ["unknown", 0]);
+  writeFileSync(file, "{}");
+  assert.deepEqual(await resultOf(1500), ["unknown", 0]);
+  rmSync(file);
+});
+
+test("CI の定義とコミットのメッセージを、パスの長い worktree でも読む（#467）", (t) => {
+  const place = mkdtempSync(join(tmpdir(), "okloom-merge-long-"));
+  t.after(() => rmSync(place, { recursive: true, force: true }));
+  const run = (args: string[], cwd: string): string => {
+    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+    return result.stdout.trim();
+  };
+  const repo = join(place, "repo");
+  const file = ".github/workflows/continuous-integration.yml";
+  mkdirSync(join(repo, dirname(file)), { recursive: true });
+  run(["init", "--quiet"], repo);
+  writeFileSync(join(repo, file), "name: CI\non: pull_request\njobs: {}\n");
+  run(["add", "-A"], repo);
+  const who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+  run([...who, "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "init"], repo);
+  const commit = run(["rev-parse", "HEAD"], repo);
+  // worktree は作れて、中のファイルのパスが Windows の上限（260）に届く長さ。名前は短くし（git の管理の場所の
+  // パスにも入る）、親のディレクトリで長さをそろえる
+  let parent = place;
+  while (parent.length < 180) parent = join(parent, "d".repeat(20));
+  const worktree = join(parent, "w".repeat(225 - parent.length - 1));
+  mkdirSync(parent, { recursive: true });
+  run(["worktree", "add", "--quiet", "--detach", "--no-checkout", worktree, commit], repo);
+  const expectation = readCiExpectation(
+    {
+      worktree,
+      baseBranch: "main",
+      branch: "okloom/issue-1-run",
+      forge: { ci: { requiredStatusChecks: () => [], definitions: GITHUB_ACTIONS } },
+    } as unknown as AutoMergeOptions,
+    commit,
+    commit,
+  );
+  assert.equal(expectation.verdict, "expected", JSON.stringify(expectation));
+  assert.deepEqual(expectation.workflows, ["CI"]);
 });
 
 test("待ち時間は環境変数で変えられ、不正な値は例外にする", () => {
@@ -290,12 +471,14 @@ test("自動マージ：共有の順番の印を消せなくても、決まっ�
   const runDir = join(place, "runs", "run-a");
   mkdirSync(runDir, { recursive: true });
   const errors: string[] = [];
+  const events: string[] = [];
   const locks = {
     where: () => "共有の印",
     holder: () => undefined,
     tryTake: () => ({
       kind: "taken",
       release: async () => {
+        events.push("release");
         throw Object.assign(new Error("full"), { code: "ENOSPC" });
       },
     }),
@@ -305,6 +488,7 @@ test("自動マージ：共有の順番の印を消せなくても、決まっ�
     runDir,
     pullRequest: "pr",
     stop: () => "止める合図",
+    keep: (merge: { status: string }) => events.push(`keep ${merge.status}`),
     locks,
     timing: { pollMs: 1, timeoutMs: 1000, issueCloseTimeoutMs: 1 },
     forge: { addPullRequestLabels: () => {}, commentPullRequest: () => {} },
@@ -312,9 +496,125 @@ test("自動マージ：共有の順番の印を消せなくても、決まっ�
   } as unknown as AutoMergeOptions);
   assert.equal(result.status, "stopped");
   assert.equal(result.reason, "止める合図");
+  // 結末は、次の実行に順番を譲る前に記録する（#467）
+  assert.deepEqual(events, ["keep stopped", "release"]);
   assert.match(errors.join(""), /順番の印を消せませんでした.*ENOSPC/);
   assert.equal(existsSync(join(place, "merge.lock")), false);
   rmSync(place, { recursive: true });
+});
+
+test("マージの操作を送った後の結末：緊急停止と記録するのは、それで止めたときだけ。成功で返っても開いたままなら unknown（#467）", async (t) => {
+  const place = mkdtempSync(join(tmpdir(), "okloom-merge-after-"));
+  t.after(() => rmSync(place, { recursive: true, force: true }));
+  const repo = join(place, "repo");
+  const remote = join(place, "remote.git");
+  const run = (args: string[], cwd = repo): string => {
+    const who = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    const result = spawnSync("git", [...who, "-c", "commit.gpgsign=false", ...args], {
+      cwd,
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+    return result.stdout.trim();
+  };
+  run(["init", "--quiet", "--bare", remote], place);
+  run(["init", "--quiet", "-b", "main", repo], place);
+  mkdirSync(join(place, "runs", "run-a"), { recursive: true });
+  mkdirSync(join(repo, ".okloom"));
+  const config = {
+    version: 1,
+    issueLabels: ["okloom"],
+    check: { commands: ["node --version"] },
+    e2e: { commands: ["node --version"], evidence: ["e2e-results/"] },
+    approval: { maxChangedFiles: 10, maxChangedLines: 300 },
+  };
+  writeFileSync(join(repo, ".okloom", "config.json"), JSON.stringify(config));
+  run(["add", "-A"]);
+  run(["commit", "--quiet", "-m", "base"]);
+  run(["remote", "add", "origin", remote]);
+  run(["push", "--quiet", "origin", "main"]);
+  run(["checkout", "--quiet", "-b", "okloom/issue-1-run"]);
+  writeFileSync(join(repo, "a.txt"), "a\n");
+  run(["add", "-A"]);
+  run(["commit", "--quiet", "-m", "change"]);
+  const commit = run(["rev-parse", "HEAD"]);
+  const issue = { title: "t", body: "b", state: "OPEN", labels: [] };
+
+  /** failed：マージの操作が失敗で返る。reads：その後の PR の読み取りごとの状態（最後のものが続く） */
+  const outcomeOf = async (
+    failed: boolean,
+    stop: string | null,
+    reads: readonly Partial<PullRequestView>[],
+  ) => {
+    let sent = false;
+    let read = 0;
+    let halted = 0;
+    const comments: string[] = [];
+    const issueLabels: string[] = [];
+    const result = await autoMerge({
+      runId: "run-a",
+      runDir: join(place, "runs", "run-a"),
+      repoRoot: repo,
+      worktree: repo,
+      projectDir: ".",
+      baseBranch: "main",
+      branch: "okloom/issue-1-run",
+      headCommit: commit,
+      issueNumber: 1,
+      issueDigest: issueDigest(issue as never),
+      issueAnswers: [],
+      pullRequest: "pr",
+      e2e: { passedCommands: 1, evidenceFiles: 1 },
+      recordedBaseline: null,
+      baseRewrites: null,
+      judgedE2eTests: [],
+      trailers: "",
+      env: process.env,
+      timing: { pollMs: 1, timeoutMs: 60_000, issueCloseTimeoutMs: 1 },
+      clock: fakeClock(),
+      stop: () => null,
+      confirmedStop: () => stop,
+      halted: () => halted++,
+      output: { stdout: () => {}, stderr: () => {} },
+      forge: {
+        ci: { requiredStatusChecks: () => [], definitions: GITHUB_ACTIONS, workflowRuns: () => [] },
+        issueContent: () => issue,
+        viewPullRequest: () => {
+          const now = sent ? reads[Math.min(read++, reads.length - 1)] : {};
+          return view({ headRefOid: commit, checks: [], ...now });
+        },
+        mergePullRequest: () => {
+          sent = true;
+          if (failed) throw new ForgeError("HTTP 502");
+        },
+        editLabels: (_: number, { add }: { add: string[] }) => issueLabels.push(...add),
+        addPullRequestLabels: () => {},
+        commentPullRequest: (_: string, body: string) => comments.push(body),
+      },
+    } as unknown as AutoMergeOptions);
+    return { result, halted, issueLabels, comment: comments.join("\n") };
+  };
+
+  const closed = await outcomeOf(true, "合図", [{}, { state: "CLOSED" }]);
+  assert.deepEqual([closed.result.status, closed.halted], ["stopped", 0], closed.comment);
+  assert.match(closed.result.reason ?? "", /閉じられていました/);
+
+  const other = { state: "MERGED", headRefOid: "b".repeat(40), mergeCommit: "c".repeat(40) };
+  const elsewhere = await outcomeOf(true, "合図", [{}, other]);
+  assert.deepEqual([elsewhere.result.status, elsewhere.halted], ["stopped", 0]);
+  assert.equal(elsewhere.result.mergeCommit, null);
+  assert.deepEqual(elsewhere.issueLabels, ["okloom:needs-human"]);
+  assert.match(elsewhere.comment, /違う形でマージされていました/);
+
+  const stopped = await outcomeOf(true, "合図", [{}]);
+  assert.deepEqual([stopped.result.status, stopped.halted], ["stopped", 1]);
+  assert.equal(stopped.result.reason, "合図");
+
+  const queued = await outcomeOf(false, null, [{}]);
+  assert.deepEqual([queued.result.status, queued.halted], ["unknown", 0]);
+  assert.match(queued.result.reason ?? "", /受け付けられましたが、PR はまだマージされていません/);
+  assert.deepEqual(queued.issueLabels, ["okloom:needs-human"]);
+  assert.match(queued.comment, /マージキューに入っているか/);
 });
 
 test("マージの後は、どの例外でも、確かめられなかったこととマージのコミットを残す（#461）", async () => {
@@ -430,6 +730,13 @@ test("自動マージをやめるときの PR のコメントと、マージ後�
     comment,
     /`okloom:needs-review` を付けたので、Okloom はこの PR をもうマージしません/,
   );
+
+  const elsewhere = formatMergedElsewhereComment({
+    runId: "r1",
+    issueNumber: 8,
+    reason: "違う形でマージされていました",
+  });
+  assert.match(elsewhere, /中身を判定しておらず[\s\S]*Issue #8 が片付いていれば閉じて/);
 
   const failed = {
     runId: "r1",

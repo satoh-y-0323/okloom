@@ -288,6 +288,19 @@ test("自動マージの記録（merge）を読む。足す前の版 3 の記録
   if (parsed.ok) assert.equal(parsed.value.merge, null);
 });
 
+test("自動マージされたか分からない記録（unknown）を読み、マージのコミットを持つものは断る（#467）", () => {
+  const merged = mergedRecord("r");
+  const unknown = {
+    ...merged,
+    merge: { ...merged.merge, status: "unknown", reason: "x", mergeCommit: null, afterMerge: null },
+  };
+  assert.deepEqual(parseRunRecord(unknown), { ok: true, value: unknown });
+  assert.equal(
+    parseRunRecord({ ...unknown, merge: { ...merged.merge, status: "unknown", reason: "x" } }).ok,
+    false,
+  );
+});
+
 test("自動マージの巡の、CI が来るはずかの判定（ci）を読む。足す前の記録は null として読む（M7 #244）", () => {
   const merged = mergedRecord("r");
   const rounds = merged.merge?.rounds ?? [];
@@ -519,6 +532,22 @@ test("緊急停止（stop）を読む。status の stopped と、自動マージ
   assert.equal(
     parseRunRecord({ ...runRecord("r"), stop: { ...stop, checkpoint: "merge" } }).ok,
     false,
+  );
+  // 自動マージの結末と止めた理由は、実行を閉じる前（running）にも一緒に残せる（#467）
+  const merged = mergedRecord("r");
+  const merge = {
+    ...merged.merge,
+    status: "stopped" as const,
+    reason: "x",
+    mergeCommit: null,
+    afterMerge: null,
+  };
+  const running = { ...merged, status: "running", finishedAt: null, stop } as const;
+  assert.deepEqual(
+    [merge, { ...merge, status: "needs_review" as const }, null].map(
+      (kept) => parseRunRecord({ ...running, merge: kept }).ok,
+    ),
+    [true, false, false],
   );
 });
 
