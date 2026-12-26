@@ -482,11 +482,11 @@ test("デプロイのログを書けなければ、段を止めて片付けを�
   );
   const restore = failLogWrites("no-space");
   try {
-    const { record, logError } = await s.run({
+    const { record, error } = await s.run({
       deploy: ["node said-deploy.mjs"],
       cleanup: ["node said-cleanup.mjs"],
     });
-    assert.match(logError?.message ?? "", /deploy-1\.log.*ENOSPC/);
+    assert.match(error?.message ?? "", /deploy-1\.log.*ENOSPC/);
     assert.equal(record.outcome, "deploy_failed");
     assert.equal(record.cleanup.status, "done");
     assert.deepEqual(
@@ -499,7 +499,7 @@ test("デプロイのログを書けなければ、段を止めて片付けを�
     try {
       const unsaved = await s.run({});
       assert.equal(unsaved.record.cleanup.status, "done");
-      assert.match(unsaved.logError?.message ?? "", /ENOSPC/);
+      assert.match(unsaved.error?.message ?? "", /ENOSPC/);
     } finally {
       restoreRecords();
     }
@@ -520,12 +520,14 @@ test("ログの置き場所がリンクに替わっていたら、リンクの�
     }
     return 600_000;
   };
-  await assert.rejects(
-    s.run({ cleanup: ["node missing.mjs", "node cleanup.mjs"] }, swapped),
-    (error) =>
-      error instanceof UnsafePathError &&
-      /リンク.*片付けも落ちました（node missing\.mjs）/.test(error.message),
+  const { record, error } = await s.run(
+    { cleanup: ["node missing.mjs", "node cleanup.mjs"] },
+    swapped,
   );
+  // 投げると、残った資源のことが実行記録に残らず、okloom clean --staging の対象にならない
+  assert.ok(error instanceof UnsafePathError, String(error));
+  assert.equal(record.outcome, "verify_failed");
+  assert.deepEqual(record.cleanup, { status: "failed", failedCommands: ["node missing.mjs"] });
   assert.equal(existsSync(join(s.cloud, "okloom-test-1")), false);
   assert.deepEqual(readdirSync(outside), []);
 });

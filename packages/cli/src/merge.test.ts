@@ -10,12 +10,14 @@ import {
   type AutoMergeOptions,
   acquireMergeLock,
   autoMerge,
+  checkAfterMerge,
   DEFAULT_MERGE_TIMING,
   formatMergeTimeoutHeadline,
   mergeTimingFromEnv,
   nextMergeStep,
 } from "./merge.ts";
 import { formatBaseFailedIssue, formatMergeHandOffComment } from "./report.ts";
+import { UnsafePathError } from "./safe-write.ts";
 import { failRecordWrites } from "./testing/fail-log-writes.ts";
 import { fakeClock } from "./testing/fake-clock.ts";
 
@@ -313,6 +315,38 @@ test("自動マージ：共有の順番の印を消せなくても、決まっ�
   assert.match(errors.join(""), /順番の印を消せませんでした.*ENOSPC/);
   assert.equal(existsSync(join(place, "merge.lock")), false);
   rmSync(place, { recursive: true });
+});
+
+test("マージの後は、どの例外でも、確かめられなかったこととマージのコミットを残す（#461）", async () => {
+  const errors: string[] = [];
+  const unexpected = (): never => {
+    throw new UnsafePathError("リンクに替わっていた");
+  };
+  const options = {
+    runId: "run-a",
+    baseBranch: "main",
+    pullRequest: "pr",
+    issueNumber: 1,
+    get repoRoot(): string {
+      return unexpected();
+    },
+    forge: { createIssue: unexpected },
+    output: { stdout: () => {}, stderr: (text: string) => errors.push(text) },
+  } as unknown as AutoMergeOptions;
+  const merged = "a".repeat(40);
+  const [status, , rest] = await checkAfterMerge(
+    options,
+    merged,
+    0,
+    ((...args: unknown[]) => args) as never,
+  ).then((result) => result as unknown as [string, string, object]);
+  assert.equal(status, "base_failed");
+  assert.deepEqual(rest, {
+    lockWaitMs: 0,
+    mergeCommit: merged,
+    afterMerge: { commit: merged, gate: null, issue: null },
+  });
+  assert.match(errors.join(""), /確かめられませんでした。Issue を作れませんでした: リンクに/);
 });
 
 test("マージの順番：止まった実行（もういないプロセス）の印は消して取り直す", async () => {

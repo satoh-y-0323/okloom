@@ -354,13 +354,14 @@ test("作業役と評価役の Okloom への報告を、PR の本文と人に回
 
 test("人に回すコメントに、各回の落ちた理由と、ラベルの外し方を書く", () => {
   const failed: AttemptRecord = { ...attempts[0], attempt: 2 } as AttemptRecord;
-  const comment = formatHandOffComment({
+  const input = {
     runId: "r1",
     branch: "okloom/issue-12-r1",
     attempts: [attempts[0] as AttemptRecord, failed],
     headline: "3 回直させましたが合格しませんでした。",
     pushed: false,
-  });
+  };
+  const comment = formatHandOffComment(input);
   assert.match(comment, /^3 回直させましたが合格しませんでした。（実行 ID `r1`）/);
   assert.match(comment, /### 1 回目：不合格（①②）/);
   assert.match(comment, /### 2 回目：不合格（①②）/);
@@ -368,6 +369,10 @@ test("人に回すコメントに、各回の落ちた理由と、ラベルの�
   assert.match(comment, /````text\n検証ゲート/);
   assert.match(comment, /手元のブランチ `okloom\/issue-12-r1`/);
   assert.match(comment, /`okloom:needs-human` ラベルを外す/);
+  // コミットがなく、ブランチも片付けたなら、残っているとは書かない（#461）
+  const empty = formatHandOffComment({ ...input, noCommits: true });
+  assert.doesNotMatch(empty, /作業役のコミットは/);
+  assert.match(empty, /`okloom:needs-human` ラベルを外す/);
 });
 
 test("作業役がコミットを作らなかった回は、作業役の申告を載せ、閉じるか書き足すかを人に促す（M4 #86）", () => {

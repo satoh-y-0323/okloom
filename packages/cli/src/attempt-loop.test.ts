@@ -11,7 +11,7 @@ import { after, test } from "node:test";
 import { validateConfig } from "./config.ts";
 import type { EnvironmentFailureRecord, RunRecord } from "./records.ts";
 import { attemptLoop, type LoopContext, openWorktreeSandbox, RunLog } from "./run.ts";
-import { LogWriteError } from "./safe-write.ts";
+import { LogWriteError, UnsafePathError } from "./safe-write.ts";
 import { SANDBOX_LOST, SandboxLostError } from "./sandbox.ts";
 import { failRecordWrites } from "./testing/fail-log-writes.ts";
 import { TRIAL_FAILURE_CASES } from "./testing/failure-cases.ts";
@@ -138,6 +138,52 @@ test("enforce でも、一度も使えていない srt なら、いままでど�
   const session = await openWorktreeSandbox(loop(fake.srt).context);
   assert.equal(session.status, "unavailable");
   assert.equal("lost" in session.record(), false);
+});
+
+test("どの例外で止まっても、ステージングの片付けが落ちていれば人に回す。片付いていれば、そのまま投げる（#461）", async () => {
+  for (const status of ["failed", "done"] as const) {
+    const { context, log } = loop(undefined);
+    const failedCommands = status === "failed" ? ["node cleanup.mjs"] : [];
+    log.update({
+      staging: {
+        dir: "staging-1",
+        name: "okloom-test-1",
+        headCommit: context.baseCommit,
+        outcome: "verify_failed",
+        reason: "リンクに替わっていた",
+        identity: "matched",
+        steps: [],
+        cleanup: { status, failedCommands },
+        evidence: [],
+        startedAt: running.startedAt,
+        durationMs: 1,
+      },
+    });
+    const headlines: string[] = [];
+    const stopped = attemptLoop({
+      ...context,
+      get env(): NodeJS.ProcessEnv {
+        throw new UnsafePathError("リンクに替わっていた");
+      },
+      outlet: {
+        ...context.outlet,
+        handOff: (headline: string) => {
+          headlines.push(headline);
+          return 1;
+        },
+      },
+    });
+    if (status === "failed") {
+      assert.equal(await stopped, 1);
+      assert.match(
+        headlines.join(""),
+        /リンクに替わっていた。.*okloom-test-1.*node cleanup\.mjs.*残った資源/,
+      );
+    } else {
+      await assert.rejects(stopped, UnsafePathError);
+      assert.deepEqual(headlines, []);
+    }
+  }
 });
 
 test("実行記録：前に書けなかったことで、別の失敗を飲み込まない（#461）", () => {

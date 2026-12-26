@@ -1315,7 +1315,27 @@ async function executeRun(
     );
   } finally {
     // 取り込みの印は、Issue ごとの実行が終わったら（人に回した・失敗したときも）放す
-    for (const c of chosen) await c.releaseClaim();
+    await releaseClaims(chosen, output);
+  }
+}
+
+/** 取り込みの印をすべて放す。1 件を放せなくても、残りの印と、決まった終了コードを失わない */
+export async function releaseClaims(
+  chosen: readonly {
+    readonly picked: { readonly issue: { readonly number: number } };
+    readonly releaseClaim: () => Promise<void>;
+  }[],
+  output: Output,
+): Promise<void> {
+  for (const { picked, releaseClaim } of chosen) {
+    try {
+      await releaseClaim();
+    } catch (error) {
+      const { number } = picked.issue;
+      output.stderr(
+        `okloom: Issue #${number} の取り込みの印を消せませんでした。残っていれば okloom clean --claim ${number} で消してください: ${messageOf(error)}\n`,
+      );
+    }
   }
 }
 
@@ -1423,6 +1443,9 @@ type SharedRun = {
 type IssueRunResult = { readonly exitCode: number; readonly record: RunRecord | null };
 
 /** ランナーが利用者に理由を示して止まる失敗（git・gh・設定）か */
+const messageOf = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
 function isRunnerError(error: unknown): error is Error {
   return (
     error instanceof RunError ||
@@ -1603,6 +1626,7 @@ async function runIssue(
     headline: string,
     pushed = false,
     extra: Partial<RunRecord> | undefined = undefined,
+    noCommits = false,
   ): number => {
     finish("needs_human", headline, extra);
     // ベースで check が落ちて作業役を起動しなかったときは、落ちたコマンドとログの場所を書く（decisions.md「#321」）
@@ -1619,6 +1643,7 @@ async function runIssue(
               ...refreshesOf(log.record),
               headline,
               pushed,
+              noCommits,
             }),
       ),
     );
@@ -1662,6 +1687,7 @@ async function runIssue(
           `${environmentFailureReason(failure)}。実行記録を残せず、続けて戻した回数を数えられないので、取り込む前には戻しません`,
           false,
           { environmentFailure: null },
+          headCommit === baseCommit,
         );
       }
       output.stderr("okloom: 実行記録を書き直しました\n");
@@ -1698,13 +1724,19 @@ async function runIssue(
 
   /**
    * 緊急停止の合図で止まった（decisions.md「M7 #227」）。worktree とブランチは残し、Issue は取り込む前に戻す。
-   * GitHub に書けなくても（合図を読めなかったのが GitHub の失敗のこともある）、記録は先に閉じる
+   * GitHub に書けなくても（合図を読めなかったのが GitHub の失敗のこともある）、記録は先に閉じる。お試しモードで手元に
+   * 書けないときも、止めた結末と終了コードは変えない
    */
   const stopRun = (stop: StopRecord): number => {
     finish("stopped", formatStopReason(stop), { stop });
     try {
-      forge.comment(issue.number, formatStoppedIssueComment({ runId, branch, stop }));
-      forge.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] });
+      wrote(`Issue #${issue.number} に止めたことを書けませんでした`, () =>
+        forge.comment(issue.number, formatStoppedIssueComment({ runId, branch, stop })),
+      );
+      wrote(
+        `Issue #${issue.number} の ${LABEL_IN_PROGRESS} を外せませんでした。再開の前に外してください`,
+        () => forge.editLabels(issue.number, { remove: [LABEL_IN_PROGRESS] }),
+      );
     } catch (error) {
       if (!(error instanceof ForgeError)) throw error;
       output.stderr(
@@ -2183,6 +2215,16 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     beginSetup(context.worktree);
     return await runAttempts(context, cleanups, sandbox);
   } catch (error) {
+    const stopped = environmentStopOf(error);
+    // クラウドに資源が残っていれば、どの理由で止まっても、人に知らせる（docs/decisions.md「#461」）
+    const { staging, pullRequest, status } = context.log.record;
+    if (staging?.cleanup.status === "failed" && pullRequest === null && status === "running") {
+      const reason = stopped?.reason ?? messageOf(error);
+      context.output.stderr(`okloom: ${reason}\n`);
+      return context.outlet.handOff(
+        `途中で止めました: ${reason}。ステージングの一時環境（${staging.name}）の片付けも落ちました（${staging.cleanup.failedCommands.join("、")}）。残った資源を片付けてください。`,
+      );
+    }
     // 作業役の動いた worktree の設定が変わっていたら、git を動かさずに人に回す。claude が記録を書く場所が
     // 置き換わっていたら、claude を起動せずに人に回す（docs/decisions.md「#441」）
     if (
@@ -2192,19 +2234,11 @@ export async function attemptLoop(context: LoopContext): Promise<number> {
     ) {
       return context.outlet.handOff(error.message);
     }
-    const stopped = environmentStopOf(error);
     // PR を作った後の失敗は、取り込む前に戻す理由にしない
-    if (stopped === null || context.log.record.pullRequest !== null) throw error;
+    if (stopped === null || pullRequest !== null) throw error;
     const { kind, reason } = stopped;
     context.output.stderr(`okloom: ${reason}\n`);
     if (error instanceof SandboxLostError) context.log.keep({ sandbox: error.record });
-    // クラウドに資源が残っていれば、戻さずに人に知らせる
-    const staging = context.log.record.staging ?? null;
-    if (staging?.cleanup.status === "failed") {
-      return context.outlet.handOff(
-        `途中で止めました: ${reason}。ステージングの一時環境（${staging.name}）の片付けも落ちました（${staging.cleanup.failedCommands.join("、")}）。残った資源を片付けてください。`,
-      );
-    }
     let head: string;
     try {
       head = git(["rev-parse", "HEAD"], context.worktree);
@@ -3429,11 +3463,11 @@ async function runAttempts(
           });
           const { record: stagingRecord } = staged;
           log.keep({ staging: stagingRecord });
-          const unwritable = staged.logError ?? log.problem;
-          if (unwritable !== null) {
-            // 片付けの結果を残してから、環境の失敗として戻す（decisions.md「#461」）
+          const problem = staged.error ?? log.problem;
+          if (problem !== null) {
+            // 片付けの結果を残してから止める。片付けも落ちていれば、attemptLoop が人に回す（decisions.md「#461」）
             try {
-              stagingBlocked(unwritable.message, {
+              stagingBlocked(problem.message, {
                 dir: stagingDir,
                 outcome: stagingRecord.outcome,
                 cleanup: stagingRecord.cleanup.status,
@@ -3441,7 +3475,7 @@ async function runAttempts(
             } catch (error) {
               if (logWriteErrorOf(error) === null) throw error;
             }
-            throw unwritable;
+            throw problem;
           }
           await settleAfter("staging", gateSummary, evaluatorSummary);
           stagingSummary = {
@@ -4275,10 +4309,8 @@ export async function closeMergedIssue(
       `Issue #${merged.issue} を閉じました（${formatMergedIssueCloseReason(reason)}）\n`,
     );
   } catch (error) {
-    const failed = logWriteErrorOf(error) ?? error;
-    if (!(failed instanceof ForgeError || failed instanceof LogWriteError)) throw error;
     output.stderr(
-      `okloom: マージした Issue #${merged.issue} を閉じられませんでした。人が閉じてください: ${failed.message}\n`,
+      `okloom: マージした Issue #${merged.issue} を閉じられませんでした。人が閉じてください: ${messageOf(logWriteErrorOf(error) ?? error)}\n`,
     );
   }
 }

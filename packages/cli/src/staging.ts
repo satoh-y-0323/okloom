@@ -32,13 +32,7 @@ import { guardCommand } from "./leftover-processes.ts";
 import { createOutputDecoder, systemFallbackEncoding } from "./output-encoding.ts";
 import { deniedCommandsIn } from "./production-commands.ts";
 import { createRedactor } from "./redact.ts";
-import {
-  type LogWriteError,
-  logWriteErrorOf,
-  makeDirInside,
-  writeInside,
-  writeJsonRecord,
-} from "./safe-write.ts";
+import { logWriteErrorOf, makeDirInside, writeInside, writeJsonRecord } from "./safe-write.ts";
 
 /** 段の結末 */
 export const STAGING_OUTCOMES = [
@@ -168,8 +162,11 @@ export type StagingResult = {
   readonly record: StagingRecord;
   /** 落ちたコマンドの伏せた出力の末尾（作業役に返す材料）。なければ null */
   readonly failureOutput: string | null;
-  /** デプロイか確かめのログか、段の記録を書けなかった（片付けは動かした）。環境の失敗で、作業役には直せない */
-  readonly logError: LogWriteError | null;
+  /**
+   * デプロイを始めてから段の記録を書くまでに起きた例外（片付けは動かした）。ログか記録を書けなかったときは LogWriteError。
+   * 投げると片付けの結果が呼ぶ側に伝わらないので、ここで返す。作業役には直せない
+   */
+  readonly error: Error | null;
 };
 
 /** 環境変数の名前を比べる形。Windows の環境変数の名前は大文字小文字を区別しない */
@@ -269,9 +266,15 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
   let identity: StagingIdentityStatus = "not_run";
   let cleanup: StagingRecord["cleanup"] = { status: "not_needed", failedCommands: [] };
   let failureOutput: string | null = null;
-  let logError: LogWriteError | null = null;
+  let problem: Error | null = null;
 
   const finish = (outcome: StagingOutcome, reason: string | null): StagingResult => {
+    let evidence: StagingEvidence[] = [];
+    try {
+      evidence = listEvidence(evidenceDir);
+    } catch (error) {
+      problem ??= problemOf(error);
+    }
     const record: StagingRecord = {
       dir: options.dir,
       name,
@@ -281,19 +284,16 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
       identity,
       steps,
       cleanup,
-      evidence: listEvidence(evidenceDir),
+      evidence,
       startedAt,
       durationMs: Math.max(0, now() - startedAtMs),
     };
     try {
       writeJsonRecord(outDir, STAGING_RESULT_FILE, record);
     } catch (error) {
-      // 投げると、片付けの結果が呼ぶ側に伝わらない
-      const problem = logWriteErrorOf(error);
-      if (problem === null) throw withCleanupNote(error, cleanup);
-      logError ??= problem;
+      problem ??= problemOf(error);
     }
-    return { record, failureOutput, logError };
+    return { record, failureOutput, error: problem };
   };
 
   // 字句の判定（設定の production.deny だけ）。当たれば何も動かさない
@@ -408,13 +408,9 @@ export async function runStaging(options: StagingOptions): Promise<StagingResult
         });
       } catch (error) {
         // 投げたままにせず、デプロイしたものを片付ける
-        logError = logWriteErrorOf(error);
-        if (logError === null) {
-          cleanup = await runCleanup(settings, workDir, env, outDir, redact, steps, now, encoding);
-          throw withCleanupNote(error, cleanup);
-        }
+        problem = problemOf(error);
         outcome = failedOutcome(phase);
-        reason = logError.message;
+        reason = problem.message;
         break run;
       }
       steps.push(stepOf(phase, command, exit, Math.max(0, now() - begun), log));
@@ -447,13 +443,9 @@ function failedOutcome(phase: StagingPhase): StagingOutcome {
   return phase === "verify" ? "verify_failed" : "deploy_failed";
 }
 
-/** 片付けも落ちていれば、残った資源のことをエラーの文に足す */
-function withCleanupNote(error: unknown, cleanup: StagingRecord["cleanup"]): unknown {
-  if (error instanceof Error && cleanup.status === "failed") {
-    error.message += `。ステージングの一時環境の片付けも落ちました（${cleanup.failedCommands.join("、")}）。残った資源を片付けてください`;
-  }
-  return error;
-}
+/** 呼ぶ側に返すエラー。ディスクの側の理由なら LogWriteError */
+const problemOf = (error: unknown): Error =>
+  logWriteErrorOf(error) ?? (error instanceof Error ? error : new Error(String(error)));
 
 /** 片付けのコマンドを、1 つが落ちても（起動や記録の失敗で例外になっても）残りも順に動かす。上限は Issue の上限の外で数える */
 async function runCleanup(

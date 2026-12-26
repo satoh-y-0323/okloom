@@ -25,6 +25,7 @@ import type { TeamDashboard } from "./dashboard.ts";
 import { LABEL_NEEDS_HUMAN } from "./forge.ts";
 import type { Metrics } from "./metrics.ts";
 import { readRunRecords, runsDirOf } from "./records.ts";
+import { STOP_EXIT_CODE } from "./stop.ts";
 import { type CliRun, cliEntry, fakeLogs, runCli } from "./testing/cli-run.ts";
 import type { FakeRun } from "./testing/fake-claude.ts";
 
@@ -372,4 +373,21 @@ test("お試しモード：手元の PR を作った後に状態を書けなく�
   const again = local([], "run", "--local");
   assert.match(again.stdout, /取り込む Issue はありません/, again.detail);
   assert.equal(callsOf(again.script), 0, again.detail);
+
+  // 緊急停止で止めたことをコメントに書けなくても、止めた結末と終了コードは変えない
+  write(inbox, { "4-stop.md": issueText("止める", "src/value.txt を ok にする") });
+  const work = worker("ok", ["Issue #4"]);
+  const stopping = [process.execPath, cliEntry, "stop", "--local", "--reason", "試験"];
+  const stopped = localWith(
+    {
+      NODE_OPTIONS: `--import=${new URL("./testing/fail-log-writes.ts", import.meta.url).href}`,
+      TEST_FAIL_RECORD_WRITES: "Okloom は緊急停止の合図を見つけたので",
+    },
+    [{ ...work, commands: [...(work.commands ?? []), stopping] }],
+    "run",
+    "--local",
+  );
+  assert.equal(stopped.status, STOP_EXIT_CODE, stopped.detail);
+  assert.match(stopped.stderr, /Issue #4 に止めたことを書けませんでした.*ENOSPC/, stopped.detail);
+  assert.equal(runsOf(4)[0]?.run.status, "stopped", stopped.detail);
 });

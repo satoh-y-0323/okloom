@@ -857,13 +857,14 @@ type SessionState = {
   onObservedHost?: ((host: string) => void) | undefined;
 };
 
-/** srt を始められなかった理由。srt は、この OS と道具で使おうとしたときだけ。manager は、読み込めたときだけ */
+/**
+ * srt を始められなかった理由。srt は、この OS と道具で使おうとしたときだけ。manager は、読み込めたときと、前の片付けが
+ * 終わらずに始めなかったとき（片付けている srt）だけ
+ */
 type StartFailure = {
   readonly reason: string;
   readonly srt: SrtUse | null;
-  readonly manager?: Manager;
-  /** 前の片付けが上限までに終わらず、始めなかった */
-  readonly stuck?: true;
+  readonly manager?: Manager | undefined;
 };
 
 /**
@@ -877,6 +878,8 @@ type SharedUse = {
 let current: SharedUse | null = null;
 /** 前の srt の片付けの終わり。失敗しても、次に開くものは始め直す（使えるかは開くときに確かめる）。終わらない間は始めない */
 let released: Promise<void> = Promise.resolve();
+/** 最後に片付け始めた srt */
+let releasing: Manager | undefined;
 /** このプロセスで一度は包めた srt。ここにあるのに包めなければ、環境のせいではない */
 const workedManagers = new WeakSet<Manager>();
 
@@ -904,7 +907,7 @@ async function startAfter(
   return {
     reason: `前の Issue のサンドボックスの片付けが ${limitMs / 1000} 秒を過ぎても終わらないので、srt を始められません`,
     srt: srt(),
-    stuck: true,
+    manager: releasing,
   };
 }
 
@@ -926,7 +929,11 @@ async function leaveShared(use: SharedUse, user: object, limitMs: number): Promi
   if (!use.users.delete(user) || use.users.size > 0) return null;
   // 片付けの終わりを控えてから待つ。ここまでの間に、ほかの利用者は加われない
   current = null;
-  const done = use.started.then((srt) => ("reason" in srt ? undefined : srt.manager.reset()));
+  const done = use.started.then((srt) => {
+    if ("reason" in srt) return undefined;
+    releasing = srt.manager;
+    return srt.manager.reset();
+  });
   // 前の片付けが終わらずに始められなかったときは、その片付けの終わりを引き続き待たせる
   const before = released;
   released = done.catch(() => {}).then(() => before);
@@ -1253,22 +1260,16 @@ export async function openSandbox(options: OpenSandboxOptions): Promise<SandboxS
   const leave = (): Promise<string | null> => leaveShared(use, user, limitMs);
   try {
     const srt = await use.started;
-    const unusable = async (
-      reason: string,
-      worked = (): boolean => srt.manager !== undefined && workedManagers.has(srt.manager),
-    ): Promise<SandboxSession> => {
+    /** 一度も包めていない srt なら、どの理由で使えなくても、初めから使えない機械と同じに扱う */
+    const worked = (): boolean => srt.manager !== undefined && workedManagers.has(srt.manager);
+    const unusable = async (reason: string): Promise<SandboxSession> => {
       await leave();
       return plainSession(mode, "unavailable", platform, reason, settings, srt.srt, worked);
     };
-    if ("reason" in srt) {
-      return srt.stuck === true
-        ? await unusable(srt.reason, () => true)
-        : await unusable(srt.reason);
-    }
+    if ("reason" in srt) return await unusable(srt.reason);
     if (srt.mode !== mode) {
       return await unusable(
         `同じ実行の中で、ほかの Issue がサンドボックスを ${srt.mode} で動かしています`,
-        () => true,
       );
     }
     return await openShared(options, srt, unusable, leave);

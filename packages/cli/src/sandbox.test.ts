@@ -2073,6 +2073,31 @@ test("片付けが終わらなければ、待つのをやめて、重ねて始�
   assert.equal(await again.close(), null);
 });
 
+test("一度も包めていない srt なら、片付けが終わらなくても、モードが違っても、初めから使えない機械と同じに扱う（#461）", async () => {
+  const srt = lifecycleSrt();
+  srt.manager.wrapWithSandbox = async () => {
+    srt.events.push("確かめる");
+    await srt.hold.probe;
+    throw new Error("動かない");
+  };
+  const probing = gate();
+  srt.hold.probe = probing.passed;
+  const opening = srt.open({ releaseLimitMs: 20 });
+  const other = await srt.open({ mode: "observe" });
+  assert.match(other.record().reason ?? "", /ほかの Issue がサンドボックスを enforce で/);
+  const resetting = gate();
+  srt.hold.reset = resetting.passed;
+  probing.open();
+  const first = await opening;
+  const stuck = await srt.open({ releaseLimitMs: 20 });
+  assert.match(stuck.record().reason ?? "", /前の Issue のサンドボックスの片付け/);
+  for (const session of [other, first, stuck]) {
+    assert.equal(session.status, "unavailable");
+    assert.equal("lost" in session.record(), false, session.record().reason ?? "");
+  }
+  resetting.open();
+});
+
 test("片付けが例外で終わっても、閉じる側は理由を返し、次に開く側は始め直す（#461）", async () => {
   const srt = lifecycleSrt();
   const { reset } = srt.manager;

@@ -12,6 +12,7 @@ import {
   isPickable,
   newRunId,
   prefixedOutput,
+  releaseClaims,
   repoStateDir,
 } from "./run.ts";
 import { fakeClock } from "./testing/fake-clock.ts";
@@ -238,4 +239,22 @@ test("自動マージした後の Issue を、ディスクの側の理由で閉�
   });
   assert.deepEqual(closed, []);
   assert.match(stderr, /マージした Issue #6 を閉じられませんでした.*ENOSPC/);
+});
+
+test("取り込みの印を 1 件放せなくても、残りの印を放し、例外にしない（#461）", async () => {
+  const released: number[] = [];
+  const errors: string[] = [];
+  const claim = (number: number) => ({
+    picked: { issue: { number } },
+    releaseClaim: async () => {
+      if (number === 1) throw new Error("放せない");
+      released.push(number);
+    },
+  });
+  await releaseClaims([claim(1), claim(2), claim(3)], {
+    stdout: () => {},
+    stderr: (text) => errors.push(text),
+  });
+  assert.deepEqual(released, [2, 3]);
+  assert.match(errors.join(""), /Issue #1 の取り込みの印.*--claim 1 .*放せない/);
 });
