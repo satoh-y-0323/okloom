@@ -146,6 +146,12 @@ test("ふつうの伏せ方と調査キットの伏せ方のどちらも、1 行
     `cookie:[a=${token}]password:${first}`,
     `{"log":"{\\"cookie\\":[\\"a=${token}\\"]\\"password\\":\\"${first}\\"}"}`,
     `Cookie:["a=${token}"]password\\":${first}`,
+    // 引用符の中の ] は、一覧の終わりではない
+    `Set-Cookie: ["cart=[1,2]","sid=${first}; HttpOnly"]`,
+    `"set-cookie":["cart=[]; Path=/","sid=${first}; HttpOnly"]`,
+    `'set-cookie': [ 'cart=[]', 'sid=${first}; HttpOnly' ]`,
+    `{"log":"{\\"set-cookie\\":[\\"cart=[${token}]\\",\\"sid=${first}\\"]}"}`,
+    `set-cookie: ["cart=[]","sid=${first}"] password="${second}"`,
     // PEM の途中に既知の値がある（改行を文字で書いた形と、終わりの行がない形も）
     `${pem("BEGIN")}\n${first}\n${token}\n${second}\n${pem("END")}`,
     `${pem("BEGIN")}\\n${first}${token}${second}\\n${pem("END")}`,
